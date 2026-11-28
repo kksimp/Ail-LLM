@@ -100,6 +100,7 @@ src/llm/stop.ail       stop rules on the generated text
 src/llm/chat.ail       chat templates (the ChatML family)
 src/llm/generate.ail   the generation loop that the command line and the server share
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
+tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX does
 tools/check.sh         checks tokens and generations against the reference
 tools/trace.py         keystroke trace: serve against fresh runs, timings and equality
 ```

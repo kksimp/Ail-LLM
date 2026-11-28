@@ -197,3 +197,28 @@ The runtime's estimate of "about 65536 operations" per iteration is the same
 for every loop here (conc.par.17), so it never chooses fewer workers for a
 small loop. ail-llm now stacks q, k and v (and gate and up) into one `par`,
 and runs attention in parallel only from 128 positions.
+
+## 8. The 8-bit kernel
+
+`row8` uses row4's two-lane multiply with bytes: one u64 word holds eight
+weights, masked as bytes `k` and `k + 4` (`0xff000000ff`) times the packed pair,
+so four multiplies per word. Same micro-benchmark (8960 x 1536, group 64, 8-bit,
+best of 50), in two runs: the container at load 8 and at load 3 (other lanes):
+
+| Kernel form | 1 thread | `par` |
+|---|---|---|
+| float, as before (u32 words) | 11.6 / 9.9 ms | 4.7 / 3.4 ms |
+| int two-lane, one u64 word per pass (kept) | 8.3 / 5.6 ms | 3.6 / 1.8 ms |
+| the same, two words per pass | 8.4 / 6.0 ms | 3.4 / 1.8 ms |
+| 4-bit row4 on the same machine, for scale | 5.0 / 4.3 ms | 3.0 / 1.4 ms |
+
+Two words per pass gains nothing: the extra live word and the second load's
+bounds check cost what the shorter loop saves (weaknesses 1 and 3). The 8-bit
+kernel does half as many weights per load and per check as row4, so its
+time per weight stays above row4's.
+
+Precision: with q up to 255, scaling x by the group's largest `|x|` leaves 17
+bits (`|xi| <= 2^31 / (255 * 64)`). pack_x instead scales the group's sum of
+`|x|` to `2^31 / 255`, the bound the lane sums need; on the benchmark's input
+(uniform values with one outlier of 20x in 97) the largest output error fell
+from 2.3e-5 to 1.4e-6 of the largest output. Both kernels use it.
