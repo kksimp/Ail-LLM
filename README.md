@@ -22,7 +22,9 @@ architectures, sampling, the server and speed work come next; Windows comes last
 `MODEL_DIR` holds `config.json`, `model.safetensors` and `tokenizer.json` (an MLX model
 directory). `run.sh` builds with the AIL commit pinned in `.ail-version`. Timings go to
 standard error: load time, prompt tokens per second, time to the first token, and
-generated tokens per second.
+generated tokens per second. The prompt goes through the model in blocks of 64 tokens, so
+each weight is decoded once per block; `--stepwise` feeds it one token at a time instead,
+and `--logits FILE` writes the logits after the prompt, to compare the two.
 
 The first run with a `tokenizer.json` reads it and caches the tokenizer as a flat table in
 `$XDG_CACHE_HOME/ail-llm` (else `~/.cache/ail-llm`, else `ail-llm` in the temporary
@@ -35,8 +37,9 @@ directory is never written to; delete the cache directory to rebuild.
 ```
 src/main.ail           command line
 src/llm/st.ail         safetensors header
-src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector kernels
+src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
+src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
 src/llm/tok.ail        byte-level BPE tokenizer: pre-tokenizer, BPE over token ids
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
