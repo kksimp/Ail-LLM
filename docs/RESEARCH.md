@@ -24,6 +24,7 @@ Exactness classes: **(a)** the same bits as today's computation; **(b)** the sam
 | Prefix caches in files | a | 220-token prompt, 200 from a file: first token 2.6 s against 14.5 s | `--save-cache`, `--load-cache`, `serve --prefix` |
 | Exact speculation | a, greedy and seeded sampling | 100 tokens with a right draft 12.6 s against 30.9 s; half-right 25.2 s; same tokens | `--draft`, `--lookup` |
 | No head for fed tokens that are not last | a | 13% of each such token | `feed`, stepwise |
+| Greedy memo in the engine | a | a request that types through the last answer: 0 ms for the remembered tokens | `Engine.complete` |
 
 ## The frame: what bounds speed
 
@@ -142,7 +143,7 @@ bit-identical halves a 4-bit model.
 
 | # | Idea | Class | Gain | Status |
 |---|---|---|---|---|
-| 1 | Greedy memo along the cache: the chosen next token stored per cached position, plus the last logits | a | a request that types through cached output costs nothing for those tokens (246 ms each today) | next |
+| 1 | Greedy memo along the cache: the chosen next token stored per cached position, plus the last logits | a | a request that types through cached output costs nothing for those tokens (246 ms each today) | built for the last answer |
 | 2 | No head for non-final fed tokens; the last layer computes only k and v for them | a | 13% and 3.5% of such tokens | first half built |
 | 3 | Speculation with the real seeded sampler replayed over the block | a | sampling is exact too; drafts from the previous completion, or from the inexact GPU path verified exactly | built (`spec.ail`); GPU drafter later |
 | 4 | Several sequences in one block, each independent of its batch-mates | a | 3 to 4x total tokens a second from about 8 streams on a CPU (estimate from 62 against 246 ms a token) | next after the block's fixed cost falls |
@@ -204,7 +205,7 @@ Prefill reaches 500 to 800 tok/s with a tile matmul (#1651).
 
 ## Order of work
 
-In ail-llm now, needing nothing from AIL: the greedy memo; reused prefill buffers; the
+In ail-llm now, needing nothing from AIL: reused prefill buffers; the
 experiments below; the format layer (`Shape`, the normal form, a GGUF reader) against
 tiny models; several sequences in one block.
 
