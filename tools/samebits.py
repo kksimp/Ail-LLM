@@ -140,6 +140,32 @@ def main():
             drafts = drafts and got == plain and len(took) == 1
         got, _ = gen(sampling + ["--lookup"])
         drafts = drafts and got == plain
+    # The resident engine: requests that type through earlier output (answered from
+    # the greedy memo), that leave it, and one with a half-right draft, each against
+    # a fresh run.
+    served = True
+    if builtin:
+        base = [int(t) for t in ids.split()]
+        full = [int(t) for t in gen([])[0].split()]
+        bad = full[:40] + [(full[40] + 1) % (vocab - 8)] + full[41:]
+        reqs = [(base, 30, None), (base + full[:10], 8, None), (base + full[:12], 40, None),
+                (base + full[:30], 30, None), (base + full[:5] + [3], 6, None),
+                (base + full[:5], 20, None), (base, 60, bad)]
+        lines = []
+        for k, (i, n, d) in enumerate(reqs):
+            r = {"id": k, "ids": i, "max_tokens": n}
+            if d:
+                r["draft_ids"] = d
+            lines.append(json.dumps(r))
+        p = subprocess.run([exe, "serve", model], input="\n".join(lines) + "\n", capture_output=True, text=True)
+        done = [json.loads(l) for l in p.stdout.splitlines() if '"done"' in l]
+        served = len(done) == len(reqs)
+        for (i, n, d), got in zip(reqs, done):
+            p = subprocess.run([exe, model, "x", "--ids", " ".join(map(str, i)), "-n", str(n), "--quiet"],
+                               capture_output=True, text=True)
+            want = [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:]
+            served = served and " ".join(map(str, got["ids"])) == want
+        print("fresh runs and a resident engine (memo, drafts): " + ("same tokens" if served else "DIFFERENT"))
     text = "".join("%s %s\n" % (h, k) for k, h in rows)
     print(text, end="")
     ok = rows[0][1] == rows[2][1] and rows[1][1] == rows[3][1]
@@ -147,7 +173,7 @@ def main():
     pre = rows[0][1] == rows[5][1] and rows[1][1] == rows[6][1]
     print("fresh run and run from a prefix file: " + ("same bits" if pre else "DIFFERENT"))
     print("plain decoding and decoding with drafts: " + ("same tokens" if drafts else "DIFFERENT"))
-    ok = ok and pre and drafts
+    ok = ok and pre and drafts and served
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":
             open(EXPECT, "w").write(text)

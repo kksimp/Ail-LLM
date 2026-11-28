@@ -1,0 +1,225 @@
+# Research round, 2026-11-28: any model, fastest, smallest
+
+Five research lanes (CPU kernels, memory, exact shortcuts, GPU, any model) worked from the
+owner's direction: run any model better than other runners do, tokens per second first,
+memory second, no tricks tied to one model, opt-in modes welcome, shortcuts wanted when the
+output stays identical. This file is what they found, what was built from it, and what is
+next. [EDGE.md](EDGE.md) holds the first 13 ideas and their status; [notes/gaps.md](../notes/gaps.md)
+the kernel-level gaps.
+
+Measured means on the cloud container (4 Xeon cores, shared, so timings are good to about
+15%) with the synthetic model of `tools/synth_model.py`. Nothing ran on the Mac, on ARM64
+or on a GPU; those numbers are estimates and say so. Prior art is from memory unless
+"checked".
+
+Exactness classes: **(a)** the same bits as today's computation; **(b)** the same tokens;
+**(c)** approximate, so an opt-in mode; **(r)** a new reference: the numbers change once,
+`tools/ref` with them, and are then again the same bits on every machine and path.
+
+## Built in this round
+
+| What | Class | Result | Where |
+|---|---|---|---|
+| Same-bits test | | block path, one-token path, a prefix file and drafts give recorded hashes; equal on the pinned AIL and AIL main, 1 and 4 threads | `./run.sh samebits` |
+| Prefix caches in files | a | 220-token prompt, 200 from a file: first token 2.6 s against 14.5 s | `--save-cache`, `--load-cache`, `serve --prefix` |
+| Exact speculation | a, greedy and seeded sampling | 100 tokens with a right draft 12.6 s against 30.9 s; half-right 25.2 s; same tokens | `--draft`, `--lookup` |
+| No head for fed tokens that are not last | a | 13% of each such token | `feed`, stepwise |
+| Greedy memo in the engine | a | a request that types through the last answer: 0 ms for the remembered tokens | `Engine.complete` |
+
+## The frame: what bounds speed
+
+- **Decode is bound by reading the weights.** Each token reads the whole file once
+  (0.87 GB for the 1.5B coder model at 4 bits). On an M2 (100 GB/s) that is about 98
+  tok/s for any runner; another runner's published 7B figures already sit at 83 to 90% of
+  the bus (checked). Nobody wins decode by a better kernel alone once at the bus: only by
+  reading fewer bytes (a head restricted to legal tokens) or by getting several tokens out
+  of one pass (drafts verified in a block, several sequences in a block).
+- **Prefill is bound by arithmetic.** The same published figures scale to 500 to 800 tok/s
+  for the 1.5B model on the M2's GPU.
+- **On the CPU today ail-llm is 6x under the hardware** (3.1 against 20 to 30 GMAC/s a
+  core), and that gap is AIL kernel work (kksimp/ail#1629, #1647).
+- **There is no exact shortcut inside a weight product.** Bounds that drop dimensions are
+  about sqrt(1536) = 39 times looser than the typical sum, while the best logit sits only
+  6 to 10 sigma above the rest (synthetic hidden states). Lookup tables measured 3.1 to
+  3.6 GMAC/s, 6 to 8x behind SIMD. The exact wins are around the products.
+
+## 1. Any model: one normal form for every quantized format
+
+Checked against the `gguf` package (16 formats rebuilt from layout tables, 9.3 M random
+weights, 0 mismatches; six IQ formats by an integrality check only): every quantized format
+in GGUF and MLX is
+
+```
+w[i] = d * sc[j] * (u[i] - z) - dmin * mn[j]
+```
+
+with `u` an integer code of at most 8 bits, `sc` and `mn` integer sub-scales, and one or
+two floats per block. With activations quantized to `i8` per block, a row's block is an
+exact integer sum, and the only float step is one multiply-add per block:
+
+```
+I[j] = sum of u[i] * xq[i]            the kernel: unsigned byte times signed byte
+S[j] = sum of xq[i]                   once per input, shared by every row
+y   += dx * (d * sum(sc[j] * (I[j] - z * S[j])) - dmin * sum(mn[j] * S[j]))
+```
+
+A format differs only in a 2 to 6 instruction unpack of 32 codes. One C kernel with
+per-shape unpackers, one core, 8960 x 1536:
+
+| Shape | GMAC/s |
+|---|---|
+| MLX 4-bit, group 64 | 24.8 to 26.3 |
+| Q4_0, full integer sum per block, 8 rows reduced together | 20.1 to 23.0 |
+| Q4_0, one horizontal sum per 32-weight block | 10.3 to 11.4 |
+| Q4_K (integer sub-scales ride in the multiply) | 24.8 to 29.1 |
+| Q5_K | 19.5 to 21.4 |
+| Q6_K | 14.0 to 18.3 |
+| Q8_0 | 13.7 to 19.2 |
+| `row4` today | 3.1 |
+
+Decisions this suggests (r, to be confirmed on the real model):
+
+- **Definition A.** A row's value is the float chain over blocks, in order, of
+  `d * I` with the full integer `I`. It is the obvious scalar loop, has no vector width in
+  it, is what a GPU thread computes, and the 8-rows-at-once reduction equals it bit for bit
+  (0 of 8,960 rows differ). The lane-ordered alternative is 10 to 23% faster and writes
+  AVX2's shape into the model's meaning: rejected.
+- **Quantized prefill uses the integer kernel**, not a dequantize-to-f32 `matmul`
+  (kksimp/ail#1630 stays for plain float tensors). Then decode and prefill compute the same
+  integers and "a token alone equals a token in a block" holds for every format by
+  construction.
+- **Activations: `i8` per block** (`dx = max|x| / 127`), which is what the runners being
+  raced do, replacing `pack_x`'s 21 bits. Experiment on the real model: greedy tokens and
+  perplexity on the check prompts at 8 and 16 bits against today's reference. Under 1% of
+  tokens changed with top-two margins under 0.1: 8 bits is the default and 16 an opt-in.
+- **Architecture.** Shapes come from the tensors; the config supplies only what tensors
+  cannot say. Products that share an input are one group (q, k, v; gate, up; fused tensors;
+  a router's chosen experts). The graph must parameterise: norm kind and placement, heads
+  and KV heads with `head_dim` not always `dim / heads`, q/k norm, rope layout and theta
+  (per layer in some families), a window per layer, soft caps, gated or plain or expert
+  feed-forward, activation, embedding scale and tying, and a mixer/memory split for state
+  models (no KV cache; `truncate` must return the position it could restore).
+- **Tests with no download.** Tiny models need dim 256 for the K, IQ and TQ formats (rows
+  are a multiple of 256). The layout oracle is the normal form against the `gguf` package;
+  the kernel oracle is definition A in NumPy with int64 sums and a float32 chain in a
+  Python loop (NumPy's own `sum` is pairwise).
+
+Two corrections to [PLAN.md](PLAN.md): the dim-64 tiny models, and L10's "context shift
+keeps greedy output equal to a recomputed context", which cannot hold (the kept positions'
+keys and values were computed while the dropped tokens were visible). The exact options
+are to recompute or to keep a prefix cache of the kept part.
+
+Needs from AIL: byte-lane operations or a declarative block dot (kksimp/ail#1647), so the
+kernel is AIL code for all formats rather than a std function per format.
+
+## 2. Memory
+
+The "half the RAM" mode exists, but it is not a recoding of the weights. At editor context
+lengths it is the KV cache and the collector's heap, and it costs no speed.
+
+| # | Idea | Class | Gain | Speed cost | Needs |
+|---|---|---|---|---|---|
+| 1 | Scalar lists not scanned by the collector, bounded headroom | a | 258 MB of live `List[float]` costs 870 MB resident, 306 MB as `bytes` (measured); a 4,096-position cache can hold 1.6 GB | none | kksimp/ail#1644 |
+| 2 | KV cache in f16 | r | 4x: 115 KB to 29 KB a position; a 7B model at 32k context 7.5 GB to 1.9 GB | none | kksimp/ail#1633; a quality check |
+| 3 | Every saved cache is a mapped file named by a hash chain of weights and ids | a | saved caches leave the heap (up to 470 MB), are shared between processes, survive restarts, and are dropped free under memory pressure | none until pages are dropped | kksimp/ail#1645; the file format of `kvfile.ail` is the first half |
+| 4 | Reused prefill buffers | a | heap 196 MB to about 30 MB; 70 collections per 200 tokens to about none | negative (8.4% of prefill waits on the allocator) | ail-llm, or kksimp/ail#1642 |
+| 5 | No second copy of the weights for the GPU | a | 0.87 GB; 4.3 GB for a 7B, which otherwise cannot run on 8 GB | none | kksimp/ail#1623, #1651 |
+| 6 | `--mem-budget`: a pinned set of layers plus a streamed tail | a, opt-in | a model one size too large runs at all | passes per second at most disk rate / unpinned bytes | kksimp/ail#1645 |
+| 7 | 8-bit KV cache | c, opt-in | 8x against today | none | a quality measurement |
+
+Idea 6, measured on Linux (829 MB file, 500 MB limit): plain mmap reads 828 MB a pass;
+with the first 416 MB locked, 412 MB a pass and 1.7x faster; `madvise` on the tail does
+not help. Estimate for a 7B model on the 8 GB Mac with a 3 GB weights budget: 1.2 to 2.3
+passes a second against 0.35 to 0.7 under system paging. A pass is not a token: the prompt
+goes 128 tokens a pass and drafts make decode several tokens a pass, with identical
+output. That pairing is the part no runner has.
+
+Rejected for memory: entropy-coded weights. MLX-style 4-bit codes carry 3.6 to 3.75 bits
+for Gaussian, Laplace and Student-t weights; with scales and biases 4.5 bits become 3.8 to
+4.0 (12 to 15%), and decoding the file every token costs more than a token. Nothing
+bit-identical halves a 4-bit model.
+
+## 3. Exact shortcuts
+
+| # | Idea | Class | Gain | Status |
+|---|---|---|---|---|
+| 1 | Greedy memo along the cache: the chosen next token stored per cached position, plus the last logits | a | a request that types through cached output costs nothing for those tokens (246 ms each today) | built for the last answer |
+| 2 | No head for non-final fed tokens; the last layer computes only k and v for them | a | 13% and 3.5% of such tokens | first half built |
+| 3 | Speculation with the real seeded sampler replayed over the block | a | sampling is exact too; drafts from the previous completion, or from the inexact GPU path verified exactly | built (`spec.ail`); GPU drafter later |
+| 4 | Several sequences in one block, each independent of its batch-mates | a | 3 to 4x total tokens a second from about 8 streams on a CPU (estimate from 62 against 246 ms a token) | next after the block's fixed cost falls |
+| 5 | Grammar engine: forced tokens are appended with no head product; a few thousand legal tokens need only those head rows | a for greedy; a for sampling when the mask is first | head share (13% here, 1 to 6% for other vocabularies) and one step per forced token | with EDGE idea 3 |
+| 6 | Certified head: a narrow-activation pass plus a bound | a for what the sampler reads | at most half the head; greedy needs 1 to 2 exact rows of 20,000 | after kksimp/ail#1629 |
+| 7 | Counter-based random numbers per position | r | sampled output independent of batching | small |
+
+Rejected, each with a counterexample or a measurement: attention pruning (exact only when
+a weight is exactly 0.0; scores [0, 0, -45] with values [1, -1, 1] give 1.43e-20 against
+0), lookup tables, zero-column skipping (break-even is 50% zeros, not 30%; synthetic
+SwiGLU gives 7 to 16% at 8 bits), SwiGLU saturation, Winograd, Strassen, token deltas,
+suffix reuse, early-exit self-drafting.
+
+What speculation costs today: a block has a fixed cost of several steps (33 tokens cost
+about 15 steps, 65 about 25), so a draft of 32 breaks even at about 14 accepted tokens.
+That fixed cost is `block_x`, allocation and the parallel regions; it falls with
+kksimp/ail#1631, #1642 and the integer block kernel.
+
+## 4. GPU (Metal), all estimates
+
+Staged plan for the 1.5B model on an M2:
+
+| Stage | What lands | Decode tok/s |
+|---|---|---|
+| 0 | today's `--accel` | 5 to 20 |
+| 1 | kksimp/ail#1623 | 20 to 35 |
+| 2 | results stay on the device, one command buffer a token (#1649) | 35 to 50 |
+| 3 | SIMD-group row kernel (#1651) | 60 to 80 |
+| 4 | fused kernels, argmax on the device, no copy (#1650, #1651) | 75 to 90 |
+| 6 | restricted head, drafts verified in blocks | 105 to 115 plain, more with accepted drafts |
+
+Prefill reaches 500 to 800 tok/s with a tile matmul (#1651).
+
+- **Where AIL can pass the others in plain decode:** dispatch count. They issue roughly 800
+  to 1,000 dispatches a token; fused AIL kernels need about 170. Worth 10 to 30% for a
+  small model.
+- **Exactness.** Carry integer weights and integer activations in f32 below 2^24: every
+  multiply-add is exact, so the result equals the CPU's integer kernel under any order,
+  fma or fast math. Cost 0 to 5% decode, 10 to 20% prefill. This corrects EDGE idea 5:
+  "fast math off, only `+` and `*`" is not a guarantee (the Metal spec fixes neither the
+  rounding mode nor denormals, and contracts `a*b+c` even in safe mode; checked), so the
+  design must not need it, and the float glue needs a startup probe.
+- **Found in AIL's code:** both Metal hosts compile with default options, so fast math is
+  on today; kernels cannot call functions, return only `float`, and every result is read
+  back; the offload test is `n >= 4096` whatever a pass costs (#1649, #1650).
+- **On 8 GB:** everything on the GPU. CPU and GPU together on one product gains at most 10
+  to 15% (the bus is shared). The CPU's useful work is drafting and encoding.
+
+## 5. Beyond kernels
+
+| Area | What ail-llm can do that others do not |
+|---|---|
+| Many requests | one block for all streams, shared copy-on-write prefixes, output proven independent of load |
+| Structured output | forced tokens skip the model's head; the AIL checker as one more constraint source |
+| Prompt caching | a content-addressed store of KV blocks on disk, valid across builds, back ends and machines |
+| Machine tuning | core classes and a worker count per phase learned by the pool (kksimp/ail#1648) |
+| Cold first token | read-ahead in graph order while the prompt is tokenized (kksimp/ail#1645) |
+| Server | interactive requests pre-empt bulk ones at a token boundary |
+
+## Order of work
+
+In ail-llm now, needing nothing from AIL: reused prefill buffers; the
+experiments below; the format layer (`Shape`, the normal form, a GGUF reader) against
+tiny models; several sequences in one block.
+
+When AIL lands: #1629/#1647 (the integer kernel: decode 4.75 to 20 to 30 tok/s on the
+cloud cores, and every format), #1631 and #1641 (regions), #1644 (collector), #1633 (f16
+KV), then the GPU issues in the order of the table above.
+
+## Experiments that need the real model
+
+1. `./run.sh samebits MODEL_DIR` on the PC, the Mac and the cloud: the same hashes.
+2. Activations at 8, 10, 12, 14 and 16 bits against the reference: tokens changed and
+   margins (decides the kernel's definition).
+3. KV cache rounded to f16 in the reference: tokens changed over 256 generated tokens.
+4. Lookup drafts on real completions: accepted share (`drafts:` line of `--lookup`).
+5. The share of generated tokens with exactly one legal choice under a JSON schema and
+   under the AIL checker.
+6. On the Mac: 4 against 8 workers per phase; cost per GPU dispatch; the float probe.

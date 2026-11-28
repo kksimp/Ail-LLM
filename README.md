@@ -121,7 +121,10 @@ through the one-token path, which is faster for so few than a block. The engine 
 up to four earlier caches (at most 4096 positions together, 112 KiB per position for a
 28-layer model with two 128-wide KV heads), saved whenever a request would throw away 32
 positions or more, so an undo after a mid-prompt edit, or a request from another file,
-reuses its old prefix. The cache is kept in blocks of 16 positions, and caches share the
+reuses its old prefix. Greedy output is a function of the ids before it, so the engine
+also remembers its last greedy answer: a request that is the same prompt plus some of that
+answer (the user typed what was suggested) gets the rest from memory, with no model work
+until the answer runs out. The cache is kept in blocks of 16 positions, and caches share the
 full blocks of the prefix they have in common, so a saved cache costs only the positions
 after the point where it differs. Greedy output is identical to a fresh run (`./run.sh trace`
 checks it).
@@ -170,7 +173,8 @@ tools/samebits.py      same-bits test: logits and tokens of a tiny built-in mode
 tools/synth_model.py   a random model with the 1.5B coder model's shapes, for timing without a download
 tools/ceiling/         C reference kernels (measurement only): what the hardware does, for notes/gaps.md
 notes/gaps.md          profile and the list of what ail-llm needs from AIL, with the issues filed
-docs/EDGE.md           ideas where AIL's design gives ail-llm an edge, ranked
+docs/EDGE.md           ideas where AIL's design gives ail-llm an edge, ranked, with their status
+docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
 ```
 
 ## Licence
