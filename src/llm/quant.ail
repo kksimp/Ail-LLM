@@ -115,3 +115,127 @@ pub fn dequant_row(d bytes, m QLin, bf List[float], r int) List[float]
             b := bf[d.u16_le(m.boff + (r * gpr + g) * 2)]
             out.push(((v >> (m.bits * j)) & mask).to_float() * s + b)
     out
+
+## Rows per task of `matmul`. Their accumulators and one group of input
+## columns stay in cache while every row of the block works through the group.
+ROWS := 16
+
+## Adds `w * x[c]` to `acc` for the `group` weights of one row's group at byte
+## `at`, 4-bit, starting at input column `c`; `w = q * s + z` is dequantized
+## once per weight. Eight columns go into each pass over the accumulators, a
+## plain loop over the tokens that runs on vector lanes (native.vec.4-5).
+fn group4(mut acc List[float], d bytes, at int, c int, words int, s float, z float, x List[List[float]])
+    nt := acc.len()
+    for k in 0..words
+        v := d.u32_le(at + 4 * k)
+        w0 := (v & 15).to_float() * s + z
+        w1 := ((v >> 4) & 15).to_float() * s + z
+        w2 := ((v >> 8) & 15).to_float() * s + z
+        w3 := ((v >> 12) & 15).to_float() * s + z
+        w4 := ((v >> 16) & 15).to_float() * s + z
+        w5 := ((v >> 20) & 15).to_float() * s + z
+        w6 := ((v >> 24) & 15).to_float() * s + z
+        w7 := ((v >> 28) & 15).to_float() * s + z
+        b := c + 8 * k
+        x0 := x[b]
+        x1 := x[b + 1]
+        x2 := x[b + 2]
+        x3 := x[b + 3]
+        x4 := x[b + 4]
+        x5 := x[b + 5]
+        x6 := x[b + 6]
+        x7 := x[b + 7]
+        for t in 0..nt
+            acc[t] = acc[t] + w0 * x0[t] + w1 * x1[t] + w2 * x2[t] + w3 * x3[t] + w4 * x4[t] + w5 * x5[t] + w6 * x6[t] + w7 * x7[t]
+
+## `group4` for 8-bit weights: two words, eight columns, per pass.
+fn group8(mut acc List[float], d bytes, at int, c int, words int, s float, z float, x List[List[float]])
+    nt := acc.len()
+    for k in 0..words / 2
+        v := d.u32_le(at + 8 * k)
+        u := d.u32_le(at + 8 * k + 4)
+        w0 := (v & 255).to_float() * s + z
+        w1 := ((v >> 8) & 255).to_float() * s + z
+        w2 := ((v >> 16) & 255).to_float() * s + z
+        w3 := ((v >> 24) & 255).to_float() * s + z
+        w4 := (u & 255).to_float() * s + z
+        w5 := ((u >> 8) & 255).to_float() * s + z
+        w6 := ((u >> 16) & 255).to_float() * s + z
+        w7 := ((u >> 24) & 255).to_float() * s + z
+        b := c + 8 * k
+        x0 := x[b]
+        x1 := x[b + 1]
+        x2 := x[b + 2]
+        x3 := x[b + 3]
+        x4 := x[b + 4]
+        x5 := x[b + 5]
+        x6 := x[b + 6]
+        x7 := x[b + 7]
+        for t in 0..nt
+            acc[t] = acc[t] + w0 * x0[t] + w1 * x1[t] + w2 * x2[t] + w3 * x3[t] + w4 * x4[t] + w5 * x5[t] + w6 * x6[t] + w7 * x7[t]
+
+## Rows `ROWS * b` up to `ROWS * (b + 1)` of `m` times every column of `x`.
+## The block walks the input one quantization group at a time and runs each
+## of its rows through the group, so the group's columns of `x` are loaded
+## from memory once per block rather than once per row.
+fn row_block(d bytes, m QLin, bf List[float], b int, x List[List[float]]) List[List[float]]
+    nt := x[0].len()
+    r0 := ROWS * b
+    n := ROWS.min(m.rows - r0)
+    gpr := m.cols / m.group
+    words := m.group * m.bits / 32
+    stride := m.cols * m.bits / 8
+    mut acc := [[0.0 for _t in 0..nt] for _r in 0..n]
+    for g in 0..gpr
+        for i in 0..n
+            r := r0 + i
+            s := bf[d.u16_le(m.soff + (r * gpr + g) * 2)]
+            z := bf[d.u16_le(m.boff + (r * gpr + g) * 2)]
+            at := m.woff + r * stride + g * words * 4
+            if m.bits == 4
+                group4(mut acc[i], d, at, g * m.group, words, s, z, x)
+            else
+                group8(mut acc[i], d, at, g * m.group, words, s, z, x)
+    acc
+
+## `m` times a block of tokens, plus the layer's bias when it has one. `x[c]`
+## holds input feature `c` for every token and so does each row of the result:
+## `matmul(..)[r][t]` is output `r` of token `t`. Every weight is read once for
+## the whole block, where `matvec` reads it once per token.
+pub fn matmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[float]]
+    nb := (m.rows + ROWS - 1) / ROWS
+    mut out := [row_block(d, m, bf, b, x) par for b in 0..nb].flatten()
+    if m.bias.len() > 0
+        for r in 0..m.rows
+            br := m.bias[r]
+            row := out[r]
+            out[r] = [v + br for v in row]
+    out
+
+## A `rows` by `cols` layer of `bits`-bit weights with group 32 in made-up
+## bytes, for the tests: weights, then scales, then biases.
+fn test_layer(rows int, cols int, bits int) (bytes, QLin)
+    mut raw := List[u8]()
+    mut s := 7
+    for _w in 0..rows * cols * bits / 32
+        s = (s * 1103515245 + 12345) % 2147483648
+        raw.push_u32_le(s % 4294967296)
+    soff := raw.len()
+    for i in 0..rows * cols / 32
+        raw.push_u16_le(0x3c00 + i % 97)
+    boff := raw.len()
+    for i in 0..rows * cols / 32
+        raw.push_u16_le(0xbc80 + i % 89)
+    m := QLin(woff: 0, soff: soff, boff: boff, rows: rows, cols: cols, bits: bits, group: 32, bias: [0.25 * r.to_float() for r in 0..rows])
+    (bytes.from_list(raw), m)
+
+@test fn matmul_matches_matvec()
+    bf := bf16_table()
+    for bits in [4, 8]
+        d, m := test_layer(21, 96, bits)
+        xt := [[((7 * c + 3 * t) % 11).to_float() * 0.125 - 0.5 for c in 0..96] for t in 0..3]
+        y := matmul(d, m, bf, [[xt[t][c] for t in 0..3] for c in 0..96])
+        for t in 0..3
+            yt := matvec(d, m, bf, xt[t])
+            for r in 0..21
+                assert_near(y[r][t], yt[r], 0.000000001)

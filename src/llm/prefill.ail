@@ -1,0 +1,106 @@
+# Batched prompt processing: a block of prompt tokens goes through each layer
+# together, so every weight is decoded once per block instead of once per
+# token. Activations are kept feature-major, `x[f][t]` for feature `f` of the
+# block's token `t`, which is the layout `matmul` takes and gives.
+
+## Prompt tokens per block: bounds the activations (`ffn * CHUNK` floats) and
+## repays each weight's decoding over this many tokens.
+CHUNK := 64
+
+## `x` with rows and columns swapped.
+fn transpose(x List[List[float]]) List[List[float]]
+    nr := x.len()
+    [[x[r][c] for r in 0..nr] for c in 0..x[0].len()]
+
+## `rms` of every token's column of `x`, with the same rounding as `rms`.
+fn rms_cols(x List[List[float]], w List[float], eps float) List[List[float]]
+    nt := x[0].len()
+    mut ss := [0.0 for _t in 0..nt]
+    for xf in x
+        for t in 0..nt
+            ss[t] = ss[t] + xf[t] * xf[t]
+    n := x.len().to_float()
+    k := [1.0 / (s / n + eps).sqrt() for s in ss]
+    [scale_row(x[f], k, w[f]) for f in 0..x.len()]
+
+fn scale_row(xf List[float], k List[float], wf float) List[float]
+    [xf[t] * k[t] * wf for t in 0..xf.len()]
+
+## `rope` on every token of a block: `cs[i][t]` and `sn[i][t]` are the
+## rotation of frequency `i` at the block's token `t`.
+fn rope_cols(mut v List[List[float]], nh int, hd int, cs List[List[float]], sn List[List[float]])
+    half := hd / 2
+    for h in 0..nh
+        b := h * hd
+        for i in 0..half
+            a := v[b + i]
+            c := v[b + i + half]
+            ci := cs[i]
+            si := sn[i]
+            v[b + i] = [a[t] * ci[t] - c[t] * si[t] for t in 0..a.len()]
+            v[b + i + half] = [c[t] * ci[t] + a[t] * si[t] for t in 0..a.len()]
+
+fn add_cols(x List[List[float]], y List[List[float]]) List[List[float]]
+    [add_row(x[f], y[f]) for f in 0..x.len()]
+
+fn add_row(a List[float], b List[float]) List[float]
+    [a[t] + b[t] for t in 0..a.len()]
+
+fn swiglu_row(g List[float], u List[float]) List[float]
+    [g[t] / (1.0 + (-g[t]).exp()) * u[t] for t in 0..g.len()]
+
+## One layer over a block of `nt` tokens at positions `pos..pos + nt`; the
+## block's keys and values are appended to the layer's cache.
+fn layer_block(m Model, l Layer, x List[List[float]], mut kc List[float], mut vc List[float], pos int, cs List[List[float]], sn List[List[float]]) List[List[float]]
+    cfg := m.cfg
+    nt := x[0].len()
+    h := rms_cols(x, l.ln1, cfg.eps)
+    mut q := matmul(m.d, l.q, m.bf, h)
+    mut k := matmul(m.d, l.k, m.bf, h)
+    v := matmul(m.d, l.v, m.bf, h)
+    rope_cols(mut q, cfg.n_heads, cfg.hd, cs, sn)
+    rope_cols(mut k, cfg.n_kv, cfg.hd, cs, sn)
+    kt := transpose(k)
+    vt := transpose(v)
+    for t in 0..nt
+        kc.extend(kt[t])
+        vc.extend(vt[t])
+    qt := transpose(q)
+    nh := cfg.n_heads
+    rep := nh / cfg.n_kv
+    heads := [head_out(qt[j / nh], kc, vc, pos + j / nh + 1, j % nh, rep, cfg.n_kv, cfg.hd) par for j in 0..nt * nh]
+    att := transpose([heads[t * nh..(t + 1) * nh].flatten() for t in 0..nt])
+    o := matmul(m.d, l.o, m.bf, att)
+    x2 := add_cols(x, o)
+    h2 := rms_cols(x2, l.ln2, cfg.eps)
+    g := matmul(m.d, l.gate, m.bf, h2)
+    u := matmul(m.d, l.up, m.bf, h2)
+    a := [swiglu_row(g[f], u[f]) par for f in 0..cfg.ffn]
+    dn := matmul(m.d, l.down, m.bf, a)
+    add_cols(x2, dn)
+
+## Feeds `toks` at positions `c.pos..` through every layer together and returns
+## the last token's hidden state.
+fn prefill_block(m Model, mut c Cache, toks List[int]) List[float]
+    pos := c.pos
+    nt := toks.len()
+    cs := [[((pos + t).to_float() * f).cos() for t in 0..nt] for f in m.inv_freq]
+    sn := [[((pos + t).to_float() * f).sin() for t in 0..nt] for f in m.inv_freq]
+    mut x := transpose([dequant_row(m.d, m.embed, m.bf, tok) for tok in toks])
+    for li in 0..m.cfg.n_layers
+        x = layer_block(m, m.layers[li], x, mut c.k[li], mut c.v[li], pos, cs, sn)
+    c.pos += nt
+    [xf[nt - 1] for xf in x]
+
+## Feeds the prompt `toks` (at least one) at position `c.pos` in blocks of
+## `CHUNK` tokens and returns the logits of the token after the last. The same
+## result as `step` on each token in turn, up to the rounding of reordered sums.
+pub fn prefill(m Model, mut c Cache, toks List[int]) List[float]
+    requires toks.len() > 0
+    mut last := List[float]()
+    mut i := 0
+    while i < toks.len()
+        end := (i + CHUNK).min(toks.len())
+        last = prefill_block(m, mut c, toks[i..end])
+        i = end
+    matvec(m.d, m.head, m.bf, rms(last, m.norm, m.cfg.eps))
