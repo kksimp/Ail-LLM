@@ -3,10 +3,12 @@
 
 Takes the first CHARS characters of an AIL file as the prompt, then 20 requests
 that each add 1 to 5 characters of the file's continuation at the end, then 5
-that change one character in the middle. Every request goes to one resident
+that change one character in the middle, then 3 undos of those edits. Every
+request goes to one resident
 `ail-llm serve` process and to a fresh `ail-llm MODEL_DIR PROMPT` process; the
-greedy tokens must be identical. Prints time to the first token for both and
-the prompt tokens the engine reused.
+greedy tokens must be identical. Prints time to the first token for both, the
+prompt tokens the engine reused and the engine's resident memory after each
+request.
 
 usage: tools/trace.py BIN MODEL_DIR [FILE] [--chars N] [-n N] [--no-fresh]
 """
@@ -37,6 +39,9 @@ def requests(text, chars):
         new = "x" if c != "x" else "y"
         prompt = prompt[:pos] + new + prompt[pos + 1:]
         out.append(("edit @{}".format(pos), prompt))
+    edits = [p for kind, p in out if kind.startswith("edit")]
+    for i in range(3):
+        out.append(("undo", edits[-2 - i]))
     return out
 
 
@@ -48,6 +53,17 @@ def fresh(binary, model, prompt, n):
     first = int(re.search(r"first token at (\d+) ms", r.stderr).group(1))
     ids = re.search(r"^ids ?(.*)$", r.stderr, re.M).group(1).split()
     return first, wall, [int(x) for x in ids]
+
+
+def rss_mb(pid):
+    try:
+        with open("/proc/{}/status".format(pid)) as f:
+            for ln in f:
+                if ln.startswith("VmRSS:"):
+                    return int(ln.split()[1]) // 1024
+    except OSError:
+        pass
+    return "-"
 
 
 def main():
@@ -86,15 +102,16 @@ def main():
                 sys.exit("request {}: {}".format(k, line["error"]))
             if line.get("done"):
                 break
-        rows.append((kind, prompt, line, first_seen))
+        rows.append((kind, prompt, line, rss_mb(srv.pid)))
     srv.stdin.close()
     srv.wait()
 
-    print("{:>3} {:<10} {:>6} {:>6} {:>9} {:>9} {:>9}  {}".format(
-        "req", "change", "prompt", "reused", "eng_first", "fresh_1st", "fresh_wall", "same"))
+    print("{:>3} {:<10} {:>6} {:>6} {:>9} {:>9} {:>9} {:>6}  {}".format(
+        "req", "change", "prompt", "reused", "eng_first", "fresh_1st", "fresh_wall", "rss_mb", "same"))
     fails = 0
     tot_e = tot_f = 0
-    for k, (kind, prompt, done, seen) in enumerate(rows):
+    sums = {}
+    for k, (kind, prompt, done, rss) in enumerate(rows):
         f_first = f_wall = "-"
         same = "-"
         if do_fresh:
@@ -103,16 +120,21 @@ def main():
             if f_ids != done["ids"]:
                 fails += 1
                 print("  engine {}\n  fresh  {}".format(done["ids"], f_ids))
-            if k > 0:
+            if k > 0 and kind != "undo":
                 tot_f += f_first
-        if k > 0:
+        if k > 0 and kind != "undo":
             tot_e += done["ms_first"]
-        print("{:>3} {:<10} {:>6} {:>6} {:>9} {:>9} {:>9}  {}".format(
+        if k > 0:
+            e, n_ = sums.get(kind.split()[0], (0, 0))
+            sums[kind.split()[0]] = (e + done["ms_first"], n_ + 1)
+        print("{:>3} {:<10} {:>6} {:>6} {:>9} {:>9} {:>9} {:>6}  {}".format(
             k, kind, done["prompt_tokens"], done["reused_tokens"], done["ms_first"],
-            f_first, f_wall, same), flush=True)
-    m = len(rows) - 1
+            f_first, f_wall, rss, same), flush=True)
+    m = len([r for r in rows[1:] if r[0] != "undo"])
     print("mean first token over requests 1..{}: engine {} ms{}".format(
         m, tot_e // m, ", fresh {} ms".format(tot_f // m) if do_fresh else ""))
+    print("engine mean first token by change: " + ", ".join(
+        "{} {} ms".format(k, e // n_) for k, (e, n_) in sums.items()))
     if do_fresh:
         print("all match" if fails == 0 else "{} differ".format(fails))
         sys.exit(1 if fails else 0)

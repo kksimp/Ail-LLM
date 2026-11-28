@@ -50,7 +50,9 @@ directory). `run.sh` builds with the AIL commit pinned in `.ail-version`. Timing
 standard error: load time, prompt tokens per second, time to the first token, and
 generated tokens per second. The prompt goes through the model in blocks of 64 tokens, so
 each weight is decoded once per block; `--stepwise` feeds it one token at a time instead,
-and `--logits FILE` writes the logits after the prompt, to compare the two.
+and `--logits FILE` writes the logits after the prompt, to compare the two. They are
+identical bit for bit: the block kernel quantizes each token's inputs as the one-token
+kernel does and adds the same products in the same order.
 
 The first run with a `tokenizer.json` reads it and caches the tokenizer as a flat table in
 `$XDG_CACHE_HOME/ail-llm` (else `~/.cache/ail-llm`, else `ail-llm` in the temporary
@@ -63,8 +65,12 @@ directory is never written to; delete the cache directory to rebuild.
 `serve` keeps the model, tokenizer and KV cache loaded for an editor that sends nearly the
 same prompt on every keystroke. Each request keeps the longest common prefix of token ids
 with what the cache holds, cuts the cache back to it and feeds only the rest, so a typed
-character costs one or two tokens instead of the whole prompt. Greedy output is
-identical to a fresh run (`./run.sh trace` checks it).
+character costs one or two tokens instead of the whole prompt. Up to six new tokens go
+through the one-token path, which is faster for so few than a block. The engine also keeps
+up to four earlier caches (at most 4096 positions together, 112 KiB per position for a
+28-layer model with two 128-wide KV heads), saved whenever a request would throw away 32
+positions or more, so an undo after a mid-prompt edit, or a request from another file,
+reuses its old prefix. Greedy output is identical to a fresh run (`./run.sh trace` checks it).
 
 One JSON object per line on standard input:
 
@@ -91,7 +97,7 @@ src/llm/st.ail         safetensors header
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
-src/llm/engine.ail     resident engine: KV prefix reuse across requests, stops
+src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
 src/llm/tok.ail        byte-level BPE tokenizer: pre-tokenizer, BPE over token ids
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
