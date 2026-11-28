@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+# Same-bits test: do two machines compute the same numbers?
+#
+#   ./run.sh samebits              a tiny built-in model; compares with tools/samebits.expect
+#   ./run.sh samebits MODEL_DIR    a real model: prints the hashes to compare between machines
+#
+# It feeds one fixed list of token ids through the block path and through the one-token
+# path, writes the logits after the prompt (every digit, so equal text means equal bits),
+# generates 24 greedy tokens, and prints a SHA-256 of each. The same hashes on x86-64 and
+# ARM64, Linux and macOS, mean a KV cache or a score made on one machine is valid on another
+# (docs/EDGE.md ideas 1 and 4). The tiny model needs no download and no NumPy: its weights
+# are SHAKE-256 output. `--accel` builds use f32 on the GPU and are not expected to match.
+import hashlib, json, os, struct, subprocess, sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXPECT = os.path.join(ROOT, "tools", "samebits.expect")
+
+
+def bf16(x):
+    return struct.unpack("<I", struct.pack("<f", x))[0] >> 16
+
+
+def tiny_model(out):
+    """A 4-layer MLX 4-bit model, dim 256, from SHAKE-256: the same bytes everywhere."""
+    os.makedirs(out, exist_ok=True)
+    dim, layers, heads, kv, ffn, vocab, group = 256, 4, 4, 2, 1024, 1024, 64
+    hd = dim // heads
+    tensors = []
+
+    def lin(name, rows, cols, bias=False):
+        seed = name.encode()
+        w = hashlib.shake_256(b"w" + seed).digest(rows * cols // 2)
+        g = rows * cols // group
+        pick = hashlib.shake_256(b"s" + seed).digest(g)
+        sc, bi = bytearray(), bytearray()
+        for i in range(g):
+            s = 0.012 + 0.00002 * pick[i]
+            s = struct.unpack("<f", struct.pack("<I", bf16(s) << 16))[0]
+            sc += struct.pack("<H", bf16(s))
+            bi += struct.pack("<H", bf16(-7.5 * s))
+        tensors.append((name + ".weight", "U32", [rows, cols // 8], w))
+        tensors.append((name + ".scales", "BF16", [rows, cols // group], bytes(sc)))
+        tensors.append((name + ".biases", "BF16", [rows, cols // group], bytes(bi)))
+        if bias:
+            pb = hashlib.shake_256(b"b" + seed).digest(rows)
+            tensors.append((name + ".bias", "BF16", [rows],
+                            b"".join(struct.pack("<H", bf16((v - 127.5) / 4096.0)) for v in pb)))
+
+    ones = struct.pack("<H", bf16(1.0)) * dim
+    for i in range(layers):
+        p = "model.layers.%d" % i
+        lin(p + ".self_attn.q_proj", dim, dim, True)
+        lin(p + ".self_attn.k_proj", kv * hd, dim, True)
+        lin(p + ".self_attn.v_proj", kv * hd, dim, True)
+        lin(p + ".self_attn.o_proj", dim, dim)
+        lin(p + ".mlp.gate_proj", ffn, dim)
+        lin(p + ".mlp.up_proj", ffn, dim)
+        lin(p + ".mlp.down_proj", dim, ffn)
+        tensors.append((p + ".input_layernorm.weight", "BF16", [dim], ones))
+        tensors.append((p + ".post_attention_layernorm.weight", "BF16", [dim], ones))
+    lin("model.embed_tokens", vocab, dim)
+    tensors.append(("model.norm.weight", "BF16", [dim], ones))
+    hdr, off = {}, 0
+    for name, dt, shape, data in tensors:
+        hdr[name] = {"dtype": dt, "shape": shape, "data_offsets": [off, off + len(data)]}
+        off += len(data)
+    h = json.dumps(hdr, sort_keys=True).encode()
+    h += b" " * ((8 - len(h) % 8) % 8)
+    with open(os.path.join(out, "model.safetensors"), "wb") as f:
+        f.write(struct.pack("<Q", len(h)))
+        f.write(h)
+        for _, _, _, data in tensors:
+            f.write(data)
+    cfg = {"hidden_size": dim, "num_hidden_layers": layers, "num_attention_heads": heads,
+           "num_key_value_heads": kv, "intermediate_size": ffn, "vocab_size": vocab,
+           "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "eos_token_id": vocab + 1,
+           "quantization": {"bits": 4, "group_size": group}}
+    json.dump(cfg, open(os.path.join(out, "config.json"), "w"))
+    voc = {(chr(b) if 33 <= b < 127 and b not in (34, 92) else chr(0x100 + b)): b for b in range(256)}
+    json.dump({"model": {"type": "BPE", "vocab": voc, "merges": []}, "added_tokens": []},
+              open(os.path.join(out, "tokenizer.json"), "w"))
+    return vocab
+
+
+def sha(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def main():
+    exe = sys.argv[1]
+    work = os.path.join(ROOT, "build", "samebits")
+    os.makedirs(work, exist_ok=True)
+    builtin = len(sys.argv) < 3
+    if builtin:
+        model = os.path.join(work, "model")
+        vocab = tiny_model(model)
+    else:
+        model = sys.argv[2]
+        vocab = json.load(open(os.path.join(model, "config.json")))["vocab_size"]
+    # 150 ids: more than one prefill block (128), so both block sizes and the cache are covered.
+    ids = " ".join(str((7919 * i + 13) % (vocab - 8)) for i in range(150))
+    rows = []
+    for label, extra in (("block", []), ("stepwise", ["--stepwise"])):
+        lf = os.path.join(work, label + ".logits")
+        p = subprocess.run([exe, model, "x", "--ids", ids, "-n", "24", "--quiet", "--logits", lf] + extra,
+                           capture_output=True, text=True)
+        if p.returncode != 0:
+            sys.exit("samebits: ail-llm failed:\n" + p.stderr)
+        gen = [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1]
+        rows.append((label + " logits", sha(lf)))
+        rows.append((label + " tokens", hashlib.sha256(gen.encode()).hexdigest()))
+    text = "".join("%s %s\n" % (h, k) for k, h in rows)
+    print(text, end="")
+    ok = rows[0][1] == rows[2][1] and rows[1][1] == rows[3][1]
+    print("block path and one-token path: " + ("same bits" if ok else "DIFFERENT"))
+    if builtin:
+        if os.environ.get("SAMEBITS_WRITE") == "1":
+            open(EXPECT, "w").write(text)
+            print("wrote " + EXPECT)
+        elif os.path.exists(EXPECT):
+            same = open(EXPECT).read() == text
+            print("this machine against tools/samebits.expect: " + ("same bits" if same else "DIFFERENT"))
+            ok = ok and same
+    else:
+        print("compare these hashes with another machine's run on the same model files")
+    sys.exit(0 if ok else 1)
+
+
+main()

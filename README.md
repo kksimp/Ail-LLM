@@ -21,6 +21,7 @@ architectures, the server and speed work come next; Windows comes last.
 ./run.sh serve MODEL_DIR                         # resident engine: JSON lines on stdin/stdout
 ./run.sh serve MODEL_DIR --http 127.0.0.1:8080   # POST /v1/completions
 ./run.sh trace MODEL_DIR                         # keystroke trace: prefix reuse against fresh runs
+./run.sh samebits                                # same-bits test: this machine against the recorded hashes
 ./run.sh --accel MODEL_DIR "fn fib(n int) int"   # the GPU build (macOS, experimental)
 ```
 
@@ -68,6 +69,16 @@ The first run with a `tokenizer.json` reads it and caches the tokenizer as a fla
 directory), named by the file's size and a hash of samples of it (its modification time is
 checked too). Later runs map that table and start in a few milliseconds. The model
 directory is never written to; delete the cache directory to rebuild.
+
+## Same bits on every machine
+
+`./run.sh samebits` builds a tiny model from SHAKE-256 output (no download), feeds 150 token
+ids through the block path and the one-token path, and compares SHA-256 hashes of the logits
+and of 24 greedy tokens with `tools/samebits.expect`, recorded on x86-64 Linux. "same bits"
+on another machine means its numbers are those of every other machine that says so: scores
+and KV caches can move between them. `./run.sh samebits MODEL_DIR` prints the hashes for a
+real model, to compare by eye. The `--accel` build uses `f32` on the GPU and is not expected
+to match.
 
 ## Serve
 
@@ -122,6 +133,7 @@ tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX do
 tools/check.sh         checks tokens and generations against the reference
 tools/trace.py         keystroke trace: serve against fresh runs, timings and equality
 tools/trace-prompt.txt the trace's fixed prompt text
+tools/samebits.py      same-bits test: logits and tokens of a tiny built-in model, hashed (samebits.expect)
 tools/synth_model.py   a random model with the 1.5B coder model's shapes, for timing without a download
 tools/ceiling/         C reference kernels (measurement only): what the hardware does, for notes/gaps.md
 notes/gaps.md          profile and the list of what ail-llm needs from AIL, with the issues filed
