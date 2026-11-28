@@ -225,7 +225,7 @@ from 2.3e-5 to 1.4e-6 of the largest output. Both kernels use it.
 
 ## 9. The GPU offload (`--accel`, AIL ADR 1319/1322, kksimp/ail#1599)
 
-Lane H, 2026-11-28, AIL main 497a8b44 on x86-64 Linux, so nothing here has run
+Lane H, 2026-11-28, AIL main 497a8b44 and then c4973b4d (seed-2026.11.28b) on x86-64 Linux, so nothing here has run
 on Metal yet. What offloads, read from `compiler/mir/lower_gpu.ail` and
 `compiler/msl/msl.ail`: a comprehension `[f(a, b, i) par for i in 0..n]` with one
 `par` clause, a range from 0 whose end is a name, a field or a literal, every
@@ -233,18 +233,25 @@ argument a name, `p.field` or an integer literal, and `f` returning `float`
 with a body in the MSL subset (no calls, `bytes` loads `u8 u16_le u32_le
 i32_le` only, lists only as `List[float]` reads, scalar struct fields as
 constants, operands of one type). The host (`compiler/rt/native/gpu.ail`)
-declines under 256 threads, without Metal, or when anything fails, and the CPU
-comprehension runs instead.
+declines under 4096 threads (`GPU_MIN_N`; 256 at 497a8b44), without Metal, or
+when anything fails, and the CPU comprehension runs instead.
 
 ail-llm's shape (`src/llm/quant.ail`): `qmul` runs `[qdot4(d, m, bf, i, x, xs,
 nt) par for i in 0..n]` (and `qdot8`), element `i` being output `i / nt` of
 token `i % nt`, so one kernel serves matvec (`nt` 1) and the prefill matmul.
-`QLin.accel` (set from `AIL_LLM_ACCEL=1` at load) picks it; the default build
-and `accel` false keep the integer kernels, so `./run.sh check` is unchanged.
+`QLin.accel` (set from `AIL_LLM_ACCEL=1` at load) picks it for products of at
+least 4096 outputs (`ACCEL_MIN`, the runtime's threshold: below it the float
+kernel would only run on the CPU, slower than the integer one). In the decode
+step that is gate, up and the head; q, k, v, o and down (256 to 1536 rows)
+keep the integer kernels; in prefill every product of a block of 3 or more
+tokens. The default build and `accel` false keep the integer kernels, so
+`./run.sh check` is unchanged. With `accel`, a token alone and the same token
+in a block can differ in rounding (the engine's step/prefill equality of #12
+holds only for the CPU build).
 `ail gpu-msl src/llm/quant.ail` prints `qmul_qdot40: offloaded` and
 `qmul_qdot81: offloaded`; `AIL_ACCEL=1 ail build` embeds `k_qdot4` and `k_qdot8`,
-and with `AIL_PAR_LOG=1` every matvec and matmul logs `gpu: k_qdot4, N threads
--> the CPU (declined: no Metal ...)` on Linux (N = 256, 1536, 8960, 151936 per
+and with `AIL_PAR_LOG=1` each offered product logs `gpu: k_qdot4, N threads,
+.. -> the CPU (declined: no Metal ...)` on Linux (N = 8960 and 151936 per
 token; 9216 and 53760 for a 6-token prompt block). The CPU fallback of that
 build (f64) gave the same greedy tokens as the default build on both test models.
 
@@ -300,8 +307,9 @@ Metal buffer and kept), the constants `m_boff m_cols m_group m_soff m_woff nt`.
 5. **One synchronous dispatch per comprehension.** `gpu_run` commits and
    `waitUntilCompleted` each call, converts `x` to f32 and the result back, and
    hashes `bf` (every 8th of 65536 words) to find its kept buffer. ail-llm's
-   decode step makes 7 x 28 + 1 = 197 such calls per token (matvecs runs its
-   matrices one by one on this path). Batching several kernels in one command
+   decode step offers 2 x 28 + 1 = 57 such calls per token (gate and up one
+   by one, then the head), the rest staying on the CPU under the threshold;
+   if the threshold falls, 7 x 28 + 1 = 197. Batching several kernels in one command
    buffer, or keeping activations on the GPU between kernels, is what mlx does.
 6. **Kept-buffer cache and activations.** A `List[float]` of 4096 elements or
    more is kept by (address, length, hash of every eighth word). ail-llm's
