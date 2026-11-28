@@ -1,0 +1,206 @@
+# `ail-llm serve MODEL_DIR`: a resident engine for editors. The model stays
+# loaded and the KV cache keeps the last prompt, so a request that shares a
+# prefix with the one before feeds only the tokens after it.
+#
+# Standard input and output carry one JSON object per line. A request:
+#   {"id": 1, "prompt": "fn fib(", "max_tokens": 32, "stop": ["\n\n"], "stop_line": false}
+# (`"ids": [..]` instead of `"prompt"` gives the token ids; `stop_block`, and
+# `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed` for
+# sampling, are optional: greedy otherwise). The answer is a
+# line {"id": 1, "token": "PIECE"} per piece of text as it is generated, then
+# {"id": 1, "done": true, "text", "ids", "finish", "prompt_tokens",
+# "reused_tokens", "ms_first", "ms_total"}, or {"id": 1, "error": "..."}.
+#
+# With `--http ADDR`, it answers `POST /v1/completions` in the OpenAI form
+# instead: {"prompt", "max_tokens", "stop"} in, {"choices": [{"text"}],
+# "usage": {..}} out, the whole response at once.
+
+use llm
+
+## Tokens to generate when a request names no `max_tokens`.
+DEFAULT_MAX := 64
+
+## A request, read from its JSON: the prompt's token ids and how to generate.
+struct Job
+    ids List[int]
+    opts llm.GenOpts
+
+fn num(n int) Json
+    Json.Num(n.to_float())
+
+## Writes `line` and a newline to standard output at once, so a client reading
+## the pipe sees each line as it is made. Falls back to `print` (which buffers)
+## where `/dev/stdout` cannot be opened.
+fn send(line str)
+    mut w := file.append("/dev/stdout") else
+        print(line)
+        return
+    w.write_line(line) else return
+    w.close() else return
+
+## The members `stop` may name: a string or an array of strings.
+fn stop_list(j Json) List[str]
+    if one := j.str("stop")
+        return [one]
+    items := j.arr("stop") else return []
+    [s.as_str() else "" for s in items]
+
+## The sampling chain a request names: greedy when it names no sampling
+## member, else the model's defaults with the members it names.
+fn sample_opts(e llm.Engine, j Json) llm.SampleOpts
+    keys := ["temperature", "top_k", "top_p", "min_p", "repeat_penalty", "seed"]
+    if not keys.any(|k| j.get(k) != none)
+        return llm.greedy_opts()
+    mut o := llm.gen_defaults(e.dir)
+    o.temp = j.num("temperature") else o.temp
+    o.top_k = j.int("top_k") else o.top_k
+    o.top_p = j.num("top_p") else o.top_p
+    o.min_p = j.num("min_p") else o.min_p
+    o.repeat_penalty = j.num("repeat_penalty") else o.repeat_penalty
+    o.seed = j.int("seed") else o.seed
+    o
+
+## Reads a request: `ids` (token ids) or `prompt` (text), `max_tokens`, the
+## stop rules (`stop`, `stop_line`, `stop_block`) and the sampling members.
+fn read_job(e llm.Engine, j Json) Job ! Fail
+    mut ids := List[int]()
+    if arr := j.arr("ids")
+        for v in arr
+            ids.push(v.as_int() else return Fail(msg: "ids: expected integers"))
+    elif p := j.str("prompt")
+        ids = llm.encode(e.tok, p)
+    else
+        return Fail(msg: "expected \"prompt\" or \"ids\"")
+    if ids.is_empty()
+        return Fail(msg: "empty prompt")
+    max := j.int("max_tokens") else DEFAULT_MAX
+    if max < 1
+        return Fail(msg: "max_tokens must be at least 1")
+    mut o := llm.gen_opts(e.model, e.dir, max)
+    o.sample = sample_opts(e, j)
+    o.stops = llm.StopRules(strs: stop_list(j), line: j.flag("stop_line", false), block: j.flag("stop_block", false))
+    Job(ids: ids, opts: o)
+
+## The final line of a request answered over standard output.
+fn done_json(id Json, c llm.Completion) Json
+    mut r := Json.Obj([])
+    r.set("id", id)
+    r.set("done", Json.Bool(true))
+    r.set("text", Json.Str(c.gen.text))
+    r.set("ids", Json.Arr([num(t) for t in c.gen.ids]))
+    r.set("finish", Json.Str(c.gen.finish.name().to_lower()))
+    r.set("prompt_tokens", num(c.prompt_tokens))
+    r.set("reused_tokens", num(c.reused))
+    r.set("ms_first", num(c.ms_first))
+    r.set("ms_total", num(c.ms_total))
+    r
+
+fn error_json(id Json, msg str) str
+    mut r := Json.Obj([])
+    r.set("id", id)
+    r.set("error", Json.Str(msg))
+    r.to_text()
+
+## One request line over standard input, answered on standard output.
+fn serve_line(mut e llm.Engine, line str)
+    j := parse_json(line) else err
+        send(error_json(Json.Null, "bad JSON: {err}"))
+        return
+    id := j.get("id") else Json.Null
+    job := read_job(e, j) else err
+        send(error_json(id, err.msg))
+        return
+    idt := id.to_text()
+    c := e.complete(job.ids, job.opts, |piece| stream(idt, piece))
+    send(done_json(id, c).to_text())
+
+## Sends one streamed piece of request `idt` (the id's JSON text).
+fn stream(idt str, piece bytes) bool
+    send("\{\"id\":{idt},\"token\":{Json.Str(piece.text()).to_text()}}")
+    true
+
+fn serve_stdio(mut e llm.Engine)
+    while line := io.read_line()
+        if line.trim() != ""
+            serve_line(mut e, line)
+
+## Throws away streamed text (the HTTP answer comes whole).
+fn drop_text(_piece bytes) bool
+    true
+
+fn json_response(status int, j Json) net.Response
+    net.Response(status: status, headers: {"content-type": "application/json"}, body: j.to_text())
+
+fn http_error(status int, msg str) net.Response
+    mut err := Json.Obj([])
+    err.set("message", Json.Str(msg))
+    mut r := Json.Obj([])
+    r.set("error", err)
+    json_response(status, r)
+
+## `POST /v1/completions`: a prompt (text, or an array of token ids) to an
+## OpenAI-style completion, generated whole.
+fn completions(mut e llm.Engine, body str) net.Response
+    j := parse_json(body) else err
+        return http_error(400, "bad JSON: {err}")
+    mut req := j
+    if ids := j.arr("prompt")
+        req.set("ids", Json.Arr(ids))
+    job := read_job(e, req) else err
+        return http_error(400, err.msg)
+    c := e.complete(job.ids, job.opts, drop_text)
+    n := c.gen.ids.len()
+    mut choice := Json.Obj([])
+    choice.set("text", Json.Str(c.gen.text))
+    choice.set("index", num(0))
+    choice.set("finish_reason", Json.Str(if c.gen.finish == Length then "length" else "stop"))
+    mut usage := Json.Obj([])
+    usage.set("prompt_tokens", num(c.prompt_tokens))
+    usage.set("completion_tokens", num(n))
+    usage.set("total_tokens", num(c.prompt_tokens + n))
+    usage.set("reused_tokens", num(c.reused))
+    usage.set("ms_first", num(c.ms_first))
+    usage.set("ms_total", num(c.ms_total))
+    mut r := Json.Obj([])
+    r.set("object", Json.Str("text_completion"))
+    r.set("choices", Json.Arr([choice]))
+    r.set("usage", usage)
+    json_response(200, r)
+
+## Answers the requests to `srv` one at a time: the engine has one cache.
+fn serve_http(mut e llm.Engine, srv net.Server)
+    io.eprint("listening on http://{srv.addr()}")
+    while true
+        ex := srv.accept() else continue
+        rq := ex.request
+        res := if rq.path != "/v1/completions"
+            http_error(404, "not found: {rq.path}")
+        elif rq.method != "POST"
+            http_error(405, "use POST")
+        else
+            completions(mut e, rq.body)
+        ex.respond(res) else continue
+
+fn fail(msg str) never
+    io.eprint("error: {msg}")
+    io.exit(1)
+
+## `ail-llm serve MODEL_DIR [--http ADDR]`: `args` are the words after the
+## program's name, `serve` first.
+pub fn run(args List[str]) never
+    if args.len() != 2 and not (args.len() == 4 and args[2] == "--http")
+        io.eprint("usage: ail-llm serve MODEL_DIR [--http ADDR]")
+        io.exit(2)
+    if args.len() == 2
+        mut e := llm.open_engine(args[1]) else err
+            fail(err.msg)
+        serve_stdio(mut e)
+        io.exit(0)
+    # Listen before loading: in the AIL runtime of 2026-11, the first socket after
+    # a garbage collection can wait forever on the socket table's lock.
+    srv := net.serve(args[3]) else err
+        fail("cannot listen on {args[3]}: {err}")
+    mut e := llm.open_engine(args[1]) else err
+        fail(err.msg)
+    serve_http(mut e, srv)
+    io.exit(0)

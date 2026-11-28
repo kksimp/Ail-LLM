@@ -5,6 +5,8 @@
 #   ./run.sh MODEL_DIR "prompt" [options]  generate (-n N, --chat, --sample, --stop...; see README)
 #   ./run.sh tokenize MODEL_DIR FILE       print token ids
 #   ./run.sh check MODEL_DIR               compare with the NumPy reference
+#   ./run.sh serve MODEL_DIR [--http ADDR] resident engine: JSON lines on stdin/stdout
+#   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
 # Set AIL=/path/to/ail to use an AIL you already have.
 set -euo pipefail
@@ -35,7 +37,7 @@ build() {
 cmd="${1:-}"
 case "$cmd" in
     "" | -h | --help)
-        sed -n '2,10p' "$0"
+        sed -n '2,12p' "$0"
         ;;
     build)
         build
@@ -45,6 +47,11 @@ case "$cmd" in
         build
         shift
         exec tools/bench/bench.sh "$@"
+        ;;
+    trace)
+        build
+        shift
+        exec python3 tools/trace.py build/ail-llm "$@"
         ;;
     check)
         build
