@@ -1,0 +1,150 @@
+# Exact speculation: guess the next tokens, feed the guess as one block, and
+# keep the tokens the model itself then chooses.
+#
+# A token fed in a block gets the same bits as a token fed alone, so the
+# logits after each drafted token are exactly what `step` would have given.
+# The generation loop picks from them with its own sampler, in order, and the
+# first pick that differs from the draft throws the rest of the block away
+# (the cache is cut back). The output is therefore the output of plain
+# decoding, token for token, greedy or sampled with a seed; drafting only
+# changes how long it takes. A good draft costs a block instead of a step per
+# token; a bad one costs a block for nothing.
+#
+# Drafts come from the caller (`GenOpts.draft`: the text an edit is expected
+# to keep, a previous answer) and, with `GenOpts.lookup`, from repeats: the
+# tokens that followed the last earlier occurrence of the most recent tokens.
+
+## The shortest and longest run of recent tokens `lookup` matches.
+MATCH_MIN := 3
+MATCH_MAX := 12
+
+## Drafted tokens per block: the first size, and the most. A block that is
+## accepted whole doubles the next one; one that mostly fails resets the size
+## and pauses lookups for `PAUSE` tokens. A block has a fixed cost of several
+## steps today (4 cloud cores: 33 tokens cost 15 steps, 65 cost 25), so short
+## drafts lose even when right.
+DRAFT_MIN := 32
+DRAFT_MAX := 96
+PAUSE := 16
+
+## The state of drafting in one generation.
+struct Spec
+    ## The caller's draft and whether the output still follows it.
+    draft List[int]
+    on_draft bool
+    lookup bool
+    ## The prompt and every token chosen so far (kept for `lookup` only), and
+    ## the number chosen.
+    hist List[int]
+    n_out int
+    ## The drafted tokens fed past the last chosen one, the hidden state after
+    ## each, how many the model has chosen, and the cache position of the first.
+    toks List[int]
+    hidden List[List[float]]
+    at int
+    base int
+    size int
+    pause int
+    drafted int
+    accepted int
+
+fn new_spec(o GenOpts, prompt List[int]) Spec
+    Spec(
+        draft: o.draft,
+        on_draft: not o.draft.is_empty(),
+        lookup: o.lookup,
+        hist: if o.lookup then prompt else [],
+        n_out: 0,
+        toks: [],
+        hidden: [],
+        at: 0,
+        base: 0,
+        size: DRAFT_MIN,
+        pause: 0,
+        drafted: 0,
+        accepted: 0,
+    )
+
+## The tokens that followed the most recent earlier occurrence of the last
+## `n` tokens of `h`, for the longest `n` from `MATCH_MAX` down to `MATCH_MIN`
+## that has one; at most `k`.
+fn lookup_draft(h List[int], k int) List[int]
+    len := h.len()
+    mut best := -1
+    mut best_n := 0
+    mut e := len - 2
+    # `e` is the last index of a candidate earlier occurrence.
+    while e >= MATCH_MIN - 1 and best_n < MATCH_MAX
+        if h[e] == h[len - 1]
+            mut n := 1
+            while n < MATCH_MAX and e - n >= 0 and h[e - n] == h[len - 1 - n]
+                n += 1
+            if n > best_n
+                best_n = n
+                best = e
+        e -= 1
+    if best_n < MATCH_MIN
+        return []
+    h[best + 1..(best + 1 + k).min(len)]
+
+## The next draft after `out_len` tokens are chosen, at most `k` tokens.
+fn Spec.propose(self, out_len int, k int) List[int]
+    if k <= 0
+        return []
+    if self.on_draft and out_len < self.draft.len()
+        return self.draft[out_len..(out_len + k).min(self.draft.len())]
+    if self.lookup and self.pause == 0
+        return lookup_draft(self.hist, k)
+    []
+
+## Drops what is left of the block: the cache keeps only the chosen tokens.
+fn Spec.drop(mut self, mut c Cache)
+    if self.at < self.toks.len()
+        truncate(mut c, self.base + self.at)
+    if not self.toks.is_empty()
+        if self.at == self.toks.len()
+            self.size = (self.size * 2).min(DRAFT_MAX)
+        elif self.at * 4 < self.toks.len()
+            self.size = DRAFT_MIN
+            self.pause = PAUSE
+    self.toks = []
+    self.hidden = []
+    self.at = 0
+
+## The logits after the chosen token `nxt`, of which `left` more picks may be
+## made after this one's: from the block when `nxt` is the token drafted
+## next, else by feeding `nxt`, with a new draft behind it when there is one.
+fn Spec.next(mut self, m Model, mut c Cache, nxt int, left int) List[float]
+    if self.on_draft and (self.n_out >= self.draft.len() or self.draft[self.n_out] != nxt)
+        self.on_draft = false
+    self.n_out += 1
+    if self.lookup
+        self.hist.push(nxt)
+    if self.at < self.toks.len() and self.toks[self.at] == nxt
+        self.at += 1
+        self.accepted += 1
+        return head_logits(m, self.hidden[self.at])
+    self.drop(mut c)
+    if self.pause > 0
+        self.pause -= 1
+    d := self.propose(self.n_out, (left - 1).min(self.size).min(CHUNK - 1))
+    if d.is_empty()
+        return step(m, mut c, nxt)
+    hs := prefill_hidden(m, mut c, [nxt].concat(d))
+    self.base = c.pos - d.len()
+    self.toks = d
+    self.hidden = hs
+    self.at = 0
+    self.drafted += d.len()
+    head_logits(m, hs[0])
+
+## Ends drafting: the cache holds the chosen tokens only.
+fn Spec.finish(mut self, mut c Cache)
+    self.drop(mut c)
+
+@test fn lookup_finds_longest_recent_repeat()
+    assert_eq(lookup_draft([1, 2, 3, 4, 5, 9, 1, 2, 3], 2), [4, 5])
+    assert_eq(lookup_draft([1, 2, 3, 4, 5, 9, 1, 2, 3], 10), [4, 5, 9, 1, 2, 3])
+    assert_eq(lookup_draft([1, 2, 3, 4, 7, 2, 3], 4), List[int]())
+    # The longer match wins over the more recent shorter one.
+    assert_eq(lookup_draft([5, 1, 2, 3, 4, 8, 1, 2, 3, 6, 0, 5, 1, 2, 3], 1), [4])
