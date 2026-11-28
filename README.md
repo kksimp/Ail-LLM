@@ -75,7 +75,7 @@ directory is never written to; delete the cache directory to rebuild.
 ## Same bits on every machine
 
 `./run.sh samebits` builds a tiny model from SHAKE-256 output (no download), feeds 150 token
-ids through the block path, the one-token path and a prefix file, and compares SHA-256 hashes of the logits
+ids through the block path, the one-token path and a prefix file (each also with `--kv f16`), and compares SHA-256 hashes of the logits
 and of 24 greedy tokens with `tools/samebits.expect`, recorded on x86-64 Linux. "same bits"
 on another machine means its numbers are those of every other machine that says so: scores
 and KV caches can move between them. `./run.sh samebits MODEL_DIR` prints the hashes for a
@@ -95,7 +95,25 @@ machine: `./run.sh samebits` checks the file's own hash and the logits after loa
 So a long system prompt, a codebase preamble or a set of few-shot examples can be computed
 once and handed out with the model. On the synthetic 1.5B-shaped model (4 cloud cores), a
 220-token prompt whose first 200 tokens come from a file reaches its first token in 2.6 s
-instead of 14.5 s. A file takes 16 bytes per float: 112 KiB per position for that shape.
+instead of 14.5 s. A file takes 16 bytes per float: 112 KiB per position for that shape
+(4 bytes and 28 KiB with `--kv f16`).
+
+## A quarter of the cache memory: `--kv f16`
+
+`--kv f16` (also `serve ... --kv f16`) keeps the keys and values of the KV cache in half
+precision, 2 bytes a number instead of 8, in `bytes` the collector neither scans nor counts
+in full. Attention reads them in place (`dot_f16_le`; the values are stored by feature so
+that a head's output is one such dot per feature). It is opt-in because its numbers are
+its own: rounding the cache moves the logits a little, so tokens can differ from the
+default mode's. Inside the mode everything else holds: the same bits on every machine, a
+token alone equals a token in a block, and a prefix file (which records the mode, and is
+refused by the other one) loads to the same bits. `./run.sh samebits` checks all three.
+
+Measured on the synthetic 1.5B-shaped model, a serve session of five requests with
+600-token prompts (4 cloud cores): the heap ends at 197 MB instead of 832 MB (peak 274 MB)
+and the requests take the same time or slightly less. A position costs 29 KiB instead of
+112 KiB, so a 4,096-token context is 117 MB instead of 470 MB. Not yet measured: how often
+tokens change on the real model (docs/RESEARCH.md, experiment 3).
 
 ## Drafts
 

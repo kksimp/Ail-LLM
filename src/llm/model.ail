@@ -35,6 +35,11 @@ pub struct Model
     head QLin
     norm List[float]
     inv_freq List[float]
+    ## The low-memory KV cache (`--kv f16`): keys and values are kept in half
+    ## precision, a quarter of the bytes. Its numbers are its own: the same on
+    ## every machine and for a token alone or in a block, but not those of
+    ## the default cache.
+    pub kv_f16 bool
 
 ## Positions per KV block.
 KV_BLOCK := 16
@@ -45,9 +50,18 @@ KV_BLOCK := 16
 ## hold one copy of the prefix they have in common. A block that is not full
 ## belongs to one cache alone (`truncate` and `sealed` copy it), since only
 ## that one appends to it.
+##
+## A cache keeps either `k` and `v`, or, in the low-memory mode, `kh` and `vh`
+## as little-endian half-precision numbers (the other pair stays empty). `kh`
+## has the layout of `k`. `vh` is by feature: for each of the `w` values, the
+## `KV_BLOCK` positions' numbers side by side (zero where there is no position
+## yet), so that a head's output is one `dot_f16_le` of the positions' weights
+## per feature.
 pub struct KvBlock
     k List[float]
     v List[float]
+    kh bytes
+    vh bytes
 
 ## The KV cache of one generation: per layer, `pos` positions of `w = n_kv * hd`
 ## keys and values, in blocks of `KV_BLOCK` positions.
@@ -55,22 +69,64 @@ pub struct Cache
     kv List[List[ref KvBlock]]
     w int
     pub pos int
+    ## Keys and values are half precision (`Model.kv_f16`).
+    pub f16 bool
 
 pub fn new_cache(m Model) Cache
-    Cache(kv: [List[ref KvBlock]() for _a in 0..m.cfg.n_layers], w: m.cfg.n_kv * m.cfg.hd, pos: 0)
+    Cache(
+        kv: [List[ref KvBlock]() for _a in 0..m.cfg.n_layers],
+        w: m.cfg.n_kv * m.cfg.hd,
+        pos: 0,
+        f16: m.kv_f16,
+    )
+
+## A half-precision block of `w` values a position: `kh` and the bytes of `vh`.
+fn f16_block(kh bytes, vh bytes) ref KvBlock
+    ref KvBlock(k: List[float](), v: List[float](), kh: kh, vh: vh)
+
+## Bytes per feature in `vh`: `KV_BLOCK` half-precision numbers.
+VH_ROW := 2 * KV_BLOCK
+
+## `kh` and `vh` with one more position (number `t` of its block) holding
+## `k` and `v`. The two are built again, at most 12 bytes a value.
+fn f16_push(b ref KvBlock, k List[float], v List[float], t int)
+    mut kh := List[u8]()
+    kh.push_bytes(b.kh)
+    for x in k
+        kh.push_f16_le(x)
+    mut vh := List[u8]()
+    for j in 0..v.len()
+        vh.push_bytes(b.vh[j * VH_ROW..j * VH_ROW + 2 * t])
+        vh.push_f16_le(v[j])
+        vh.push_bytes(b.vh[j * VH_ROW + 2 * t + 2..(j + 1) * VH_ROW])
+    b.kh = bytes.from_list(kh)
+    b.vh = bytes.from_list(vh)
 
 ## Appends one position's keys `k` and values `v` (`w` floats each) to a
 ## layer's blocks.
-fn kv_push(mut bs List[ref KvBlock], k List[float], v List[float], w int)
+fn kv_push(mut bs List[ref KvBlock], k List[float], v List[float], w int, f16 bool)
+    if f16
+        if bs.is_empty() or bs[bs.len() - 1].kh.len() == 2 * KV_BLOCK * w
+            mut z := List[u8]()
+            for _i in 0..w * KV_BLOCK
+                z.push_u16_le(0)
+            bs.push(f16_block(b"", bytes.from_list(z)))
+        b := bs[bs.len() - 1]
+        f16_push(b, k, v, b.kh.len() / (2 * w))
+        return
     if bs.is_empty() or bs[bs.len() - 1].k.len() == KV_BLOCK * w
-        bs.push(ref KvBlock(k: List[float](), v: List[float]()))
+        bs.push(ref KvBlock(k: List[float](), v: List[float](), kh: b"", vh: b""))
     b := bs[bs.len() - 1]
     b.k.extend(k)
     b.v.extend(v)
 
-## A new block holding the first `n` positions of `b`.
+## A new block holding the first `n` positions of `b`. In `vh` the later
+## positions keep their numbers: they are not read (`head_out` gives them the
+## weight zero) and the next push writes over them.
 fn block_head(b ref KvBlock, n int, w int) ref KvBlock
-    ref KvBlock(k: b.k[0..n * w], v: b.v[0..n * w])
+    if b.vh.len() > 0
+        return f16_block(b.kh[0..2 * n * w], b.vh)
+    ref KvBlock(k: b.k[0..n * w], v: b.v[0..n * w], kh: b"", vh: b"")
 
 ## Cuts the cache back to its first `n` positions.
 pub fn truncate(mut c Cache, n int)
@@ -209,6 +265,7 @@ pub fn load(dir str) Model ! Fail
         head: head,
         norm: vec(d, bf, h, "model.norm.weight")?,
         inv_freq: inv,
+        kv_f16: false,
     )
 
 fn rms(x List[float], w List[float], eps float) List[float]
@@ -266,15 +323,64 @@ fn block_mix(
         for i in 0..hd
             out[i] += w * vc[b + i]
 
+## `block_scores` for half-precision keys `kc`: the same sum with the keys
+## widened exactly (`dot_f16_le` has `dot`'s order of partial sums).
+fn block_scores16(
+    mut sc List[float],
+    q List[float],
+    qb int,
+    kc bytes,
+    n int,
+    kvh int,
+    nkv int,
+    hd int,
+    scale float,
+)
+    for t in 0..n
+        b := 2 * (t * nkv + kvh) * hd
+        sc.push(q[qb..qb + hd].dot_f16_le(kc[b..b + 2 * hd]) * scale)
+
+## Adds to `out` a half-precision block's values weighted by `wt[t0..t0 +
+## KV_BLOCK]`, the weights of its positions (zero for those not attended).
+fn block_mix16(mut out List[float], wt List[float], t0 int, vc bytes, kvh int, hd int)
+    for i in 0..hd
+        b := (kvh * hd + i) * VH_ROW
+        out[i] += wt[t0..t0 + KV_BLOCK].dot_f16_le(vc[b..b + VH_ROW])
+
 ## One query head's attention over positions `0..n`.
 fn head_out(q List[float], bs List[ref KvBlock], n int, h int, rep int, nkv int, hd int) List[float]
     kvh := h / rep
     scale := 1.0 / hd.to_float().sqrt()
     qb := h * hd
     nb := (n + KV_BLOCK - 1) / KV_BLOCK
+    f16 := bs[0].vh.len() > 0
     mut sc := List[float]()
-    for j in 0..nb
-        block_scores(mut sc, q, qb, bs[j].k, KV_BLOCK.min(n - j * KV_BLOCK), kvh, nkv, hd, scale)
+    if f16
+        for j in 0..nb
+            block_scores16(
+                mut sc,
+                q,
+                qb,
+                bs[j].kh,
+                KV_BLOCK.min(n - j * KV_BLOCK),
+                kvh,
+                nkv,
+                hd,
+                scale,
+            )
+    else
+        for j in 0..nb
+            block_scores(
+                mut sc,
+                q,
+                qb,
+                bs[j].k,
+                KV_BLOCK.min(n - j * KV_BLOCK),
+                kvh,
+                nkv,
+                hd,
+                scale,
+            )
     mut mx := -1.0e300
     for s in sc
         if s > mx
@@ -285,6 +391,13 @@ fn head_out(q List[float], bs List[ref KvBlock], n int, h int, rep int, nkv int,
         sc[t] = e
         sum += e
     mut out := [0.0 for _i in 0..hd]
+    if f16
+        mut wt := [sc[t] / sum for t in 0..n]
+        while wt.len() < nb * KV_BLOCK
+            wt.push(0.0)
+        for j in 0..nb
+            block_mix16(mut out, wt, j * KV_BLOCK, bs[j].vh, kvh, hd)
+        return out
     for j in 0..nb
         block_mix(
             mut out,
@@ -316,7 +429,7 @@ fn layer_fwd(
     v := qkv[2]
     rope(mut q, cfg.n_heads, cfg.hd, cs, sn)
     rope(mut k, cfg.n_kv, cfg.hd, cs, sn)
-    kv_push(mut kv, k, v, cfg.n_kv * cfg.hd)
+    kv_push(mut kv, k, v, cfg.n_kv * cfg.hd, m.kv_f16)
     rep := cfg.n_heads / cfg.n_kv
     # Below about 128 positions a pool dispatch costs more than the heads.
     n := pos + 1
