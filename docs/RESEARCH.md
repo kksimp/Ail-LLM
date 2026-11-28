@@ -43,6 +43,61 @@ Exactness classes: **(a)** the same bits as today's computation; **(b)** the sam
   6 to 10 sigma above the rest (synthetic hidden states). Lookup tables measured 3.1 to
   3.6 GMAC/s, 6 to 8x behind SIMD. The exact wins are around the products.
 
+## 0. CPU kernels: the wall, and tokens per pass
+
+C measurements on the cloud cores (a Sapphire Rapids Xeon; shared, so 4-core numbers are
+good to about 20%). Nothing on ARM64.
+
+**Decode is bound by memory as soon as the kernel is a plain AVX2 one.**
+
+| | 1 core | 4 cores |
+|---|---|---|
+| Pure read of 1 GB (the ceiling) | 11 to 15 GB/s | 42 to 55 GB/s when quiet |
+| Exact 4-bit kernel, matrix in L3 | 34 to 38 GMAC/s | 110 to 130 |
+| The same kernel walking 805 MB (one token of the 1.5B model) | 13 to 17 GMAC/s | 50 to 60 GMAC/s = 28 to 34 GB/s |
+
+That is 29 to 34 tok/s on these 4 cores against 4.75 today, and AVX2, AVX-VNNI 256 and
+AVX-512 VNNI land within 10 to 20% of each other there. Any runner with a decent kernel
+sits at the same wall. Past it there are two ways: read fewer bytes, or get more tokens out
+of each pass.
+
+**Tokens per pass is the lever.** The cores are 2 to 3 times faster than the memory
+feeding them, so more tokens through the same pass are nearly free:
+
+| Tokens a pass | 1 | 2 | 3 | 4 | 8 |
+|---|---|---|---|---|---|
+| ms a pass | 28.6 | 33.2 | 36.5 | 44.1 | 70.4 |
+| ms a token | 28.6 | 16.6 | 12.2 | 11.0 | 8.8 |
+
+A second token costs 16%. So with the integer kernel, a draft of k tokens costs about
+`1 + 0.2 (k - 1)` token-times, speculation pays from about 20% acceptance and from blocks
+of 2 (today: from about 14 accepted of 32), and two requests decoded together cost little
+more than one. With integer sums a token in a block is the token alone, bit for bit. This
+is where ail-llm can be faster than a runner that sits at the same wall: its drafts and
+batches are exact, so they can be on by default.
+
+- **Exact group sums are free at the wall.** Reducing to one integer per group costs 13 to
+  22% in cache and nothing on the whole-model walk, and makes x86-64 and ARM64 agree by
+  construction. The float-lane kernel of `tools/ceiling` is not ISA-independent and no
+  cheaper: dropped as the target.
+- **Block kernel with tokens in the lanes** (weights broadcast, no repack, no reduction):
+  190 to 216 GMAC/s on 4 cores with AVX-512 VNNI, 138 to 163 with AVX2, 460 to 700 with
+  AMX, against 80 to 87 for an f32 block and 10.8 for `group4` today. Prefill by kernel
+  rate: 16 to about 80 tok/s on AVX2 (kksimp/ail#1653).
+- **Activation precision by byte planes.** 16 bits costs 13 to 20% in cache and 5 to 15%
+  on the walk; three planes would reproduce today's `pack_x` sums bit for bit, which makes
+  the new kernel class (a) against the current reference (not measured). Float activations
+  are 2.6x slower on the walk.
+- **The pool.** A sleeping pool loses 20 to 45 us a region: 0.73x at 16 us and 1.2x at
+  78 us, where spinning gives 2.8x and 3.6x. Spin about 200 us then sleep, let the caller
+  work, set the chunk count from the region's learned cost (numbers on kksimp/ail#1631).
+- **Zero skipping** as a kernel: the exact column-major form is 1.5 to 1.7x dearer per
+  multiply, so it wins above about 40% zeros in cache and above about 0 to 20% at the wall,
+  and needs a column-major copy of `down`. The real sparsity decides.
+- Rejected with measurements: AVX-512 width for decode, rows sharing activation loads, a
+  row-interleaved repack (0% on the walk, and it ends the 5 ms mapped load), prefetch. Huge
+  pages gave at most 5 to 8%.
+
 ## 1. Any model: one normal form for every quantized format
 
 Checked against the `gguf` package (16 formats rebuilt from layout tables, 9.3 M random
@@ -209,8 +264,8 @@ In ail-llm now, needing nothing from AIL: reused prefill buffers; the
 experiments below; the format layer (`Shape`, the normal form, a GGUF reader) against
 tiny models; several sequences in one block.
 
-When AIL lands: #1629/#1647 (the integer kernel: decode 4.75 to 20 to 30 tok/s on the
-cloud cores, and every format), #1631 and #1641 (regions), #1644 (collector), #1633 (f16
+When AIL lands: #1629/#1647/#1653 (the integer kernels: decode 4.75 to about 30 tok/s on
+the cloud cores, every format, and extra tokens per pass at a fifth of the cost), #1631 and #1641 (regions), #1644 (collector), #1633 (f16
 KV), then the GPU issues in the order of the table above.
 
 ## Experiments that need the real model
@@ -222,4 +277,7 @@ KV), then the GPU issues in the order of the table above.
 4. Lookup drafts on real completions: accepted share (`drafts:` line of `--lookup`).
 5. The share of generated tokens with exactly one legal choice under a JSON schema and
    under the AIL checker.
-6. On the Mac: 4 against 8 workers per phase; cost per GPU dispatch; the float probe.
+6. On the Mac: the NEON `sdot` row kernel's GB/s per core against a pure read (is the Mac
+   at the memory wall?); 4 against 8 workers per phase; cost per GPU dispatch; the float
+   probe.
+7. The share of `down` inputs that round to zero at 8 and 16 bits.
