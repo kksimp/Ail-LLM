@@ -1,15 +1,17 @@
 # ail-llm
 
-A local language-model runner written in [AIL](https://github.com/kksimp/ail): it loads an
-MLX-quantized model, tokenizes, runs the transformer and generates text, with no Python
-and no ML framework. It is a proof of concept for AIL as a systems language and a race
-against the usual Python-fronted stacks on start-up time, first-token latency, memory and
-tokens per second.
+A twin of [llama.cpp](https://github.com/ggml-org/llama.cpp) written entirely in
+[AIL](https://github.com/kksimp/ail): load a model, tokenize, run the transformer, sample
+and serve text, with no C, no Python and no ML framework. The goal is llama.cpp's reach
+(model formats, quantization types, architectures, command-line tools and an
+OpenAI-compatible server) and to beat it, and the Python-fronted stacks, on start-up time,
+first-token latency, memory and tokens per second. GPU support comes from the AIL compiler
+itself (kksimp/ail#1599), not from hand-written shaders.
 
 Status: the pure-AIL path works on Linux and macOS. It reads the Qwen2 architecture as
 MLX writes it (affine 4-bit or 8-bit weights, group size from `config.json`), and its
-output matches a NumPy reference token for token. Platform math libraries (Accelerate on
-macOS, OpenBLAS on Linux) and speed work come next; Windows comes last.
+output matches a NumPy reference token for token. GGUF, more quantization types and
+architectures, sampling, the server and speed work come next; Windows comes last.
 
 ## Run
 
