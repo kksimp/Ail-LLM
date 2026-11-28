@@ -37,29 +37,79 @@ pub fn group_sums(x List[float], group int) List[float]
         i += group
     out
 
-fn row4(d bytes, m QLin, bf List[float], r int, x List[float], xs List[float]) float
+## `x` as integers for the 4-bit kernel (row4): each group of `group` values
+## is scaled by `sx[g]` so that `x[i] ~ sx[g] * xi` with `|xi| <= lim`, where
+## `group * 15 * lim < 2^31` keeps every lane sum of row4 inside 32 bits
+## (22 bits of precision at group 64). For each 16 values `c..c + 16` (one
+## u64 word of nibbles), `pk[c / 2 + k]` holds `xi[c + k] * 2^32 + xi[c + k + 8]`
+## for `k` in `0..8`.
+pub struct PackedX
+    pk List[int]
+    sx List[float]
+
+## Packs `x` for row4; `group` is a multiple of 16.
+pub fn pack_x(x List[float], group int) PackedX
+    lim := 2147483647 / (15 * group)
+    mut pk := List[int]()
+    mut sx := List[float]()
+    mut g := 0
+    while g < x.len()
+        mut mx := 0.0
+        for j in g..g + group
+            mx = mx.max(x[j].abs())
+        s := if mx > 0.0 then mx / lim.to_float() else 1.0
+        inv := 1.0 / s
+        sx.push(s)
+        mut c := g
+        while c < g + group
+            for k in 0..8
+                hi := (x[c + k] * inv).round().to_int()
+                lo := (x[c + k + 8] * inv).round().to_int()
+                pk.push(hi * 4294967296 + lo)
+            c += 16
+        g += group
+    PackedX(pk: pk, sx: sx)
+
+## The high 32-bit lane of a row4 group sum: the low lane, sign-extended, is
+## taken off first so its borrow does not reach the high lane.
+fn high_lane(s int) float
+    mut lo := s & 4294967295
+    if lo >= 2147483648
+        lo -= 4294967296
+    (s.wrapping_sub(lo) >> 32).to_float()
+
+## Row `r` of a 4-bit `m` times x, with x packed by pack_x. Each step masks
+## two nibbles, `k` and `k + 8` of a u64 word, into the two 32-bit lanes of one
+## int and multiplies it by the packed pair `xi[k] * 2^32 + xi[k + 8]`: the
+## high lane of the product gets `q[k] * xi[k] + q[k + 8] * xi[k + 8]`, and
+## the cross term `q[k + 8] * xi[k] * 2^64` falls off the top. So one integer
+## multiply does two multiply-adds, with no float conversion. The arithmetic
+## wraps on purpose; the bound in pack_x keeps both lane sums in 32 bits.
+## Kept unrolled and with few live values: the native register allocator
+## spills loop-carried values once a loop has more live values than this.
+fn row4(d bytes, m QLin, bf List[float], r int, pk List[int], sx List[float], xs List[float]) float
     gpr := m.cols / m.group
-    wpg := m.group / 8
+    wpg := m.group / 16
     mut at := m.woff + r * (m.cols / 2)
     mut sat := m.soff + r * gpr * 2
     mut bat := m.boff + r * gpr * 2
     mut c := 0
     mut acc := 0.0
     for g in 0..gpr
-        mut s := 0.0
+        mut s := 0
         for _w in 0..wpg
-            v := d.u32_le(at)
-            s += (v & 15).to_float() * x[c]
-            s += ((v >> 4) & 15).to_float() * x[c + 1]
-            s += ((v >> 8) & 15).to_float() * x[c + 2]
-            s += ((v >> 12) & 15).to_float() * x[c + 3]
-            s += ((v >> 16) & 15).to_float() * x[c + 4]
-            s += ((v >> 20) & 15).to_float() * x[c + 5]
-            s += ((v >> 24) & 15).to_float() * x[c + 6]
-            s += ((v >> 28) & 15).to_float() * x[c + 7]
-            at += 4
+            v := d.i64_le(at)
+            s = s.wrapping_add((v & 64424509455).wrapping_mul(pk[c]))
+            s = s.wrapping_add(((v >> 4) & 64424509455).wrapping_mul(pk[c + 1]))
+            s = s.wrapping_add(((v >> 8) & 64424509455).wrapping_mul(pk[c + 2]))
+            s = s.wrapping_add(((v >> 12) & 64424509455).wrapping_mul(pk[c + 3]))
+            s = s.wrapping_add(((v >> 16) & 64424509455).wrapping_mul(pk[c + 4]))
+            s = s.wrapping_add(((v >> 20) & 64424509455).wrapping_mul(pk[c + 5]))
+            s = s.wrapping_add(((v >> 24) & 64424509455).wrapping_mul(pk[c + 6]))
+            s = s.wrapping_add(((v >> 28) & 64424509455).wrapping_mul(pk[c + 7]))
+            at += 8
             c += 8
-        acc += bf[d.u16_le(sat)] * s + bf[d.u16_le(bat)] * xs[g]
+        acc += bf[d.u16_le(sat)] * sx[g] * high_lane(s) + bf[d.u16_le(bat)] * xs[g]
         sat += 2
         bat += 2
     acc
@@ -87,11 +137,53 @@ fn row8(d bytes, m QLin, bf List[float], r int, x List[float], xs List[float]) f
         bat += 2
     acc
 
+## Row `r` of the matrices `ms` stacked on top of each other, times x.
+fn row_of(
+    d bytes,
+    ms List[QLin],
+    bf List[float],
+    r int,
+    x List[float],
+    p PackedX,
+    xs List[float],
+) float
+    mut i := r
+    for m in ms
+        if i < m.rows
+            if m.bits == 4
+                return row4(d, m, bf, i, p.pk, p.sx, xs)
+            return row8(d, m, bf, i, x, xs)
+        i -= m.rows
+    unreachable("row {r} is past the stacked matrices")
+
+## Each of `ms` times the same `x`, plus each layer's bias, in one parallel
+## loop over all their rows (one pool dispatch instead of one per matrix). The
+## matrices share `cols`, `bits` and `group`.
+pub fn matvecs(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[float]]
+    m0 := ms[0]
+    xs := group_sums(x, m0.group)
+    p := if m0.bits == 4 then pack_x(x, m0.group) else PackedX(pk: [], sx: [])
+    mut total := 0
+    for m in ms
+        total += m.rows
+    all := [row_of(d, ms, bf, r, x, p, xs) par for r in 0..total]
+    mut outs := List[List[float]]()
+    mut at := 0
+    for m in ms
+        mut out := all[at..at + m.rows]
+        if m.bias.len() > 0
+            for r in 0..m.rows
+                out[r] += m.bias[r]
+        outs.push(out)
+        at += m.rows
+    outs
+
 ## `m` times `x`, plus the layer's bias when it has one.
 pub fn matvec(d bytes, m QLin, bf List[float], x List[float]) List[float]
     xs := group_sums(x, m.group)
     mut out := if m.bits == 4
-        [row4(d, m, bf, r, x, xs) par for r in 0..m.rows]
+        p := pack_x(x, m.group)
+        [row4(d, m, bf, r, p.pk, p.sx, xs) par for r in 0..m.rows]
     else
         [row8(d, m, bf, r, x, xs) par for r in 0..m.rows]
     if m.bias.len() > 0
