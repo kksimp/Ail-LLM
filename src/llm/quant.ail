@@ -37,40 +37,46 @@ pub fn group_sums(x List[float], group int) List[float]
         i += group
     out
 
-## `x` as integers for the 4-bit kernel (row4): each group of `group` values
-## is scaled by `sx[g]` so that `x[i] ~ sx[g] * xi` with `|xi| <= lim`, where
-## `group * 15 * lim < 2^31` keeps every lane sum of row4 inside 32 bits
-## (22 bits of precision at group 64). For each 16 values `c..c + 16` (one
-## u64 word of nibbles), `pk[c / 2 + k]` holds `xi[c + k] * 2^32 + xi[c + k + 8]`
-## for `k` in `0..8`.
+## `x` as integers for the integer kernels (row4, row8): each group of
+## `group` values is scaled by `sx[g]` so that `x[i] ~ sx[g] * xi`. A lane sum
+## of a group is at most `qmax * sum(|xi|)` with `qmax = 2^bits - 1`, so
+## scaling the group's sum of `|x|` to `2^31 / qmax` (less `group / 2` for the
+## rounding of each `xi`) keeps every lane inside 32 bits whatever the
+## weights. That gives a step of `sum(|x|) / 8.4M` at 8 bits (`/ 143M` at 4),
+## finer than scaling by the group's largest `|x|` (`64 * max(|x|) / 8.4M` at
+## group 64) by as much as the activations' outliers stand out. One u64 word
+## holds `n = 64 / bits` weights; for the `n` values `c..c + n` of each word,
+## `pk[c / 2 + k]` holds `xi[c + k] * 2^32 + xi[c + k + n / 2]` for `k` in
+## `0..n / 2`.
 pub struct PackedX
     pk List[int]
     sx List[float]
 
-## Packs `x` for row4; `group` is a multiple of 16.
-pub fn pack_x(x List[float], group int) PackedX
-    lim := 2147483647 / (15 * group)
+## Packs `x` for row4 or row8; `group` is a multiple of 16.
+pub fn pack_x(x List[float], group int, bits int) PackedX
+    lim := 2147483647 / ((1 << bits) - 1) - group / 2
+    half := 32 / bits
     mut pk := List[int]()
     mut sx := List[float]()
     mut g := 0
     while g < x.len()
-        mut mx := 0.0
+        mut sa := 0.0
         for j in g..g + group
-            mx = mx.max(x[j].abs())
-        s := if mx > 0.0 then mx / lim.to_float() else 1.0
+            sa += x[j].abs()
+        s := if sa > 0.0 then sa / lim.to_float() else 1.0
         inv := 1.0 / s
         sx.push(s)
         mut c := g
         while c < g + group
-            for k in 0..8
+            for k in 0..half
                 hi := (x[c + k] * inv).round().to_int()
-                lo := (x[c + k + 8] * inv).round().to_int()
+                lo := (x[c + k + half] * inv).round().to_int()
                 pk.push(hi * 4294967296 + lo)
-            c += 16
+            c += 2 * half
         g += group
     PackedX(pk: pk, sx: sx)
 
-## The high 32-bit lane of a row4 group sum: the low lane, sign-extended, is
+## The high 32-bit lane of a row4 or row8 group sum: the low lane, sign-extended, is
 ## taken off first so its borrow does not reach the high lane.
 fn high_lane(s int) float
     mut lo := s & 4294967295
@@ -114,45 +120,43 @@ fn row4(d bytes, m QLin, bf List[float], r int, pk List[int], sx List[float], xs
         bat += 2
     acc
 
-fn row8(d bytes, m QLin, bf List[float], r int, x List[float], xs List[float]) float
+## Row `r` of an 8-bit `m` times x, with x packed by pack_x: row4's scheme
+## with bytes. The mask takes bytes `k` and `k + 4` of a u64 word into the two
+## 32-bit lanes, and the packed pair `xi[k] * 2^32 + xi[k + 4]` puts
+## `q[k] * xi[k] + q[k + 4] * xi[k + 4]` in the high lane: four multiplies per
+## word of eight weights. One word per pass: two words per pass (as row4 does
+## with nibbles) measured slower, as more live values spill.
+fn row8(d bytes, m QLin, bf List[float], r int, pk List[int], sx List[float], xs List[float]) float
     gpr := m.cols / m.group
-    wpg := m.group / 4
+    wpg := m.group / 8
     mut at := m.woff + r * m.cols
     mut sat := m.soff + r * gpr * 2
     mut bat := m.boff + r * gpr * 2
     mut c := 0
     mut acc := 0.0
     for g in 0..gpr
-        mut s := 0.0
+        mut s := 0
         for _w in 0..wpg
-            v := d.u32_le(at)
-            s += (v & 255).to_float() * x[c]
-            s += ((v >> 8) & 255).to_float() * x[c + 1]
-            s += ((v >> 16) & 255).to_float() * x[c + 2]
-            s += ((v >> 24) & 255).to_float() * x[c + 3]
-            at += 4
+            v := d.i64_le(at)
+            s = s.wrapping_add((v & 1095216660735).wrapping_mul(pk[c]))
+            s = s.wrapping_add(((v >> 8) & 1095216660735).wrapping_mul(pk[c + 1]))
+            s = s.wrapping_add(((v >> 16) & 1095216660735).wrapping_mul(pk[c + 2]))
+            s = s.wrapping_add(((v >> 24) & 1095216660735).wrapping_mul(pk[c + 3]))
+            at += 8
             c += 4
-        acc += bf[d.u16_le(sat)] * s + bf[d.u16_le(bat)] * xs[g]
+        acc += bf[d.u16_le(sat)] * sx[g] * high_lane(s) + bf[d.u16_le(bat)] * xs[g]
         sat += 2
         bat += 2
     acc
 
 ## Row `r` of the matrices `ms` stacked on top of each other, times x.
-fn row_of(
-    d bytes,
-    ms List[QLin],
-    bf List[float],
-    r int,
-    x List[float],
-    p PackedX,
-    xs List[float],
-) float
+fn row_of(d bytes, ms List[QLin], bf List[float], r int, p PackedX, xs List[float]) float
     mut i := r
     for m in ms
         if i < m.rows
             if m.bits == 4
                 return row4(d, m, bf, i, p.pk, p.sx, xs)
-            return row8(d, m, bf, i, x, xs)
+            return row8(d, m, bf, i, p.pk, p.sx, xs)
         i -= m.rows
     unreachable("row {r} is past the stacked matrices")
 
@@ -162,11 +166,11 @@ fn row_of(
 pub fn matvecs(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[float]]
     m0 := ms[0]
     xs := group_sums(x, m0.group)
-    p := if m0.bits == 4 then pack_x(x, m0.group) else PackedX(pk: [], sx: [])
+    p := pack_x(x, m0.group, m0.bits)
     mut total := 0
     for m in ms
         total += m.rows
-    all := [row_of(d, ms, bf, r, x, p, xs) par for r in 0..total]
+    all := [row_of(d, ms, bf, r, p, xs) par for r in 0..total]
     mut outs := List[List[float]]()
     mut at := 0
     for m in ms
@@ -181,11 +185,11 @@ pub fn matvecs(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[
 ## `m` times `x`, plus the layer's bias when it has one.
 pub fn matvec(d bytes, m QLin, bf List[float], x List[float]) List[float]
     xs := group_sums(x, m.group)
+    p := pack_x(x, m.group, m.bits)
     mut out := if m.bits == 4
-        p := pack_x(x, m.group)
         [row4(d, m, bf, r, p.pk, p.sx, xs) par for r in 0..m.rows]
     else
-        [row8(d, m, bf, r, x, xs) par for r in 0..m.rows]
+        [row8(d, m, bf, r, p.pk, p.sx, xs) par for r in 0..m.rows]
     if m.bias.len() > 0
         for r in 0..m.rows
             out[r] += m.bias[r]
@@ -216,7 +220,16 @@ ROWS := 16
 ## `at`, 4-bit, starting at input column `c`; `w = q * s + z` is dequantized
 ## once per weight. Eight columns go into each pass over the accumulators, a
 ## plain loop over the tokens that runs on vector lanes (native.vec.4-5).
-fn group4(mut acc List[float], d bytes, at int, c int, words int, s float, z float, x List[List[float]])
+fn group4(
+    mut acc List[float],
+    d bytes,
+    at int,
+    c int,
+    words int,
+    s float,
+    z float,
+    x List[List[float]],
+)
     nt := acc.len()
     for k in 0..words
         v := d.u32_le(at + 4 * k)
@@ -238,10 +251,27 @@ fn group4(mut acc List[float], d bytes, at int, c int, words int, s float, z flo
         x6 := x[b + 6]
         x7 := x[b + 7]
         for t in 0..nt
-            acc[t] = acc[t] + w0 * x0[t] + w1 * x1[t] + w2 * x2[t] + w3 * x3[t] + w4 * x4[t] + w5 * x5[t] + w6 * x6[t] + w7 * x7[t]
+            acc[t] = acc[t]
+                + w0 * x0[t]
+                + w1 * x1[t]
+                + w2 * x2[t]
+                + w3 * x3[t]
+                + w4 * x4[t]
+                + w5 * x5[t]
+                + w6 * x6[t]
+                + w7 * x7[t]
 
 ## `group4` for 8-bit weights: two words, eight columns, per pass.
-fn group8(mut acc List[float], d bytes, at int, c int, words int, s float, z float, x List[List[float]])
+fn group8(
+    mut acc List[float],
+    d bytes,
+    at int,
+    c int,
+    words int,
+    s float,
+    z float,
+    x List[List[float]],
+)
     nt := acc.len()
     for k in 0..words / 2
         v := d.u32_le(at + 8 * k)
@@ -264,7 +294,15 @@ fn group8(mut acc List[float], d bytes, at int, c int, words int, s float, z flo
         x6 := x[b + 6]
         x7 := x[b + 7]
         for t in 0..nt
-            acc[t] = acc[t] + w0 * x0[t] + w1 * x1[t] + w2 * x2[t] + w3 * x3[t] + w4 * x4[t] + w5 * x5[t] + w6 * x6[t] + w7 * x7[t]
+            acc[t] = acc[t]
+                + w0 * x0[t]
+                + w1 * x1[t]
+                + w2 * x2[t]
+                + w3 * x3[t]
+                + w4 * x4[t]
+                + w5 * x5[t]
+                + w6 * x6[t]
+                + w7 * x7[t]
 
 ## Rows `ROWS * b` up to `ROWS * (b + 1)` of `m` times every column of `x`.
 ## The block walks the input one quantization group at a time and runs each
@@ -306,7 +344,7 @@ pub fn matmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[fl
 
 ## A `rows` by `cols` layer of `bits`-bit weights with group 32 in made-up
 ## bytes, for the tests: weights, then scales, then biases.
-fn test_layer(rows int, cols int, bits int) (bytes, QLin)
+fn test_layer(rows int, cols int, bits int)(bytes, QLin)
     mut raw := List[u8]()
     mut s := 7
     for _w in 0..rows * cols * bits / 32
@@ -318,7 +356,16 @@ fn test_layer(rows int, cols int, bits int) (bytes, QLin)
     boff := raw.len()
     for i in 0..rows * cols / 32
         raw.push_u16_le(0xbc80 + i % 89)
-    m := QLin(woff: 0, soff: soff, boff: boff, rows: rows, cols: cols, bits: bits, group: 32, bias: [0.25 * r.to_float() for r in 0..rows])
+    m := QLin(
+        woff: 0,
+        soff: soff,
+        boff: boff,
+        rows: rows,
+        cols: cols,
+        bits: bits,
+        group: 32,
+        bias: [0.25 * r.to_float() for r in 0..rows],
+    )
     (bytes.from_list(raw), m)
 
 @test fn matmul_matches_matvec()
@@ -328,6 +375,42 @@ fn test_layer(rows int, cols int, bits int) (bytes, QLin)
         xt := [[((7 * c + 3 * t) % 11).to_float() * 0.125 - 0.5 for c in 0..96] for t in 0..3]
         y := matmul(d, m, bf, [[xt[t][c] for t in 0..3] for c in 0..96])
         for t in 0..3
+            # matvec rounds x to integers, a step of sum(|x|) / 8.4M per group
+            # at 8 bits, so the two agree to about 1e-6 of the result.
             yt := matvec(d, m, bf, xt[t])
             for r in 0..21
-                assert_near(y[r][t], yt[r], 0.000000001)
+                assert_near(y[r][t], yt[r], 0.00001 * (1.0 + yt[r].abs()))
+
+## The lane sums stay inside 32 bits at the bound: every weight at its largest
+## `q` (all bits set) and every `x` of one sign, or one outlier in a group.
+@test fn matvec_lanes_hold_at_the_bound()
+    bf := bf16_table()
+    for bits in [4, 8]
+        # Three rows of 64 weights, group 32, every q at its largest; scales and biases 1.0.
+        mut raw := List[u8]()
+        for _w in 0..3 * 64 * bits / 32
+            raw.push_u32_le(4294967295)
+        soff := raw.len()
+        for _g in 0..2 * 3 * 2
+            raw.push_u16_le(0x3f80)
+        m := QLin(
+            woff: 0,
+            soff: soff,
+            boff: soff + 12,
+            rows: 3,
+            cols: 64,
+            bits: bits,
+            group: 32,
+            bias: [],
+        )
+        d := bytes.from_list(raw)
+        w := ((1 << bits) - 1).to_float() + 1.0
+        for x in [
+            [1000.0 for _c in 0..64],
+            [-3.5 for _c in 0..64],
+            [if c == 7 then 90000.0 else 0.001 for c in 0..64],
+        ]
+            y := matvec(d, m, bf, x)
+            want := x.fold(0.0, |a, v| a + v * w)
+            for r in 0..3
+                assert_near(y[r], want, 0.00001 * want.abs())
