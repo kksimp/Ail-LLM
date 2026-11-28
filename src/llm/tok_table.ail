@@ -1,0 +1,251 @@
+# The tokenizer as one flat table of little-endian numbers, built from
+# tokenizer.json once and cached on disk, so a later start maps the cache file
+# and reads it in place (no parse, no maps to fill).
+#
+# Layout (offsets in bytes; numbers are u32 unless noted):
+#   0     magic "AILTOK1\n"
+#   8     i64 source size, 16 i64 source modified ms, 24 i64 source sample hash
+#   32    ids, 36 specials, 40 merge-table slots (a power of two), 44 piece bytes
+#   64    the id of each byte's single-byte token, 256 of them
+#   1088  the special tokens' ids, in tokenizer.json order
+#   then  ids + 1 offsets into the piece bytes: token `i` is [off[i], off[i + 1])
+#   then  the merge table, open addressing with linear probing, 16 bytes a slot:
+#         left id + 1 (0 marks an empty slot), right id, rank, merged id
+#   then  the piece bytes: each token's own bytes (a special token's text)
+
+MAGIC := b"AILTOK1\n"
+HEAD := 64
+BYTE_IDS := 64
+SPECIALS := 1088
+SLOT := 16
+ID_LIMIT := 1048576
+
+## What identifies a tokenizer.json: its size, modification time and a hash of
+## samples spread through it.
+struct SourceKey
+    size int
+    modified int
+    hash int
+
+## FNV-1a over 32 blocks of 4 KiB spread evenly through `b` (all of a small file).
+fn sample_hash(b bytes) int
+    mut h := -3750763034362895579
+    n := b.len()
+    block := 4096
+    count := 32
+    mut starts := List[int]()
+    if n <= block * count
+        starts.push(0)
+    else
+        for k in 0..count
+            starts.push((n - block) / (count - 1) * k)
+    for s in starts
+        e := if n <= block * count then n else s + block
+        for i in s..e
+            h = (h ^ b[i].to_int()).wrapping_mul(1099511628211)
+    h
+
+## GPT-2's map from each byte to a printable character's code point.
+fn byte_codes() List[int]
+    mut out := List[int]()
+    mut n := 0
+    for b in 0..256
+        if (b >= 33 and b <= 126) or (b >= 161 and b <= 172) or (b >= 174 and b <= 255)
+            out.push(b)
+        else
+            out.push(256 + n)
+            n += 1
+    out
+
+## The bytes a byte-level piece stands for: each character of `key` (UTF-8)
+## mapped back through `code_byte`; a character outside the map gives `?`.
+fn piece_bytes(key bytes, code_byte List[int], mut out List[u8])
+    mut i := 0
+    n := key.len()
+    while i < n
+        c := key[i].to_int()
+        mut cp := c
+        mut w := 1
+        if c >= 0xF0
+            w = 4
+            cp = c & 0x07
+        elif c >= 0xE0
+            w = 3
+            cp = c & 0x0F
+        elif c >= 0xC0
+            w = 2
+            cp = c & 0x1F
+        if i + w > n
+            w = n - i
+        for k in 1..w
+            cp = (cp << 6) | (key[i + k].to_int() & 0x3F)
+        i += w
+        v := if cp < code_byte.len() then code_byte[cp] else -1
+        out.push((if v >= 0 then v else 63).to_u8())
+
+fn slot_of(a int, b int, mask int) int
+    ((a * ID_LIMIT + b).wrapping_mul(-7046029254386353131) >> 29) & mask
+
+## The flat table for `tj`, stamped with `key`.
+fn build_table(tj TokJson, key SourceKey) bytes ! Fail
+    if tj.kind != "BPE"
+        return Fail(msg: "only BPE tokenizers are supported")
+    mut size := 0
+    for _k, id in tj.vocab
+        size = size.max(id + 1)
+    for sp in tj.specials
+        size = size.max(sp.1 + 1)
+    if size >= ID_LIMIT or tj.merges.len() >= ID_LIMIT
+        return Fail(msg: "vocabulary too large")
+    mut keys := [b"" for _i in 0..size]
+    mut is_special := [false for _j in 0..size]
+    for k, id in tj.vocab
+        if id >= 0
+            keys[id] = k
+    for sp in tj.specials
+        keys[sp.1] = sp.0
+        is_special[sp.1] = true
+    codes := byte_codes()
+    mut code_byte := [-1 for _c in 0..512]
+    for b in 0..256
+        code_byte[codes[b]] = b
+    mut raw := List[u8]()
+    mut offs := List[int]()
+    for id in 0..size
+        offs.push(raw.len())
+        if is_special[id]
+            raw.push_bytes(keys[id])
+        else
+            piece_bytes(keys[id], code_byte, mut raw)
+    offs.push(raw.len())
+    mut cap := 16
+    while cap * 3 < tj.merges.len() * 4
+        cap *= 2
+    mask := cap - 1
+    mut slots := [0 for _s in 0..cap * 4]
+    for rank, mg in tj.merges.enumerate()
+        a := tj.vocab.get(mg.0) else continue
+        b := tj.vocab.get(mg.1) else continue
+        m := tj.vocab.get(mg.0 + mg.1) else continue
+        mut s := slot_of(a, b, mask)
+        while slots[s * 4] != 0 and not (slots[s * 4] == a + 1 and slots[s * 4 + 1] == b)
+            s = (s + 1) & mask
+        slots[s * 4] = a + 1
+        slots[s * 4 + 1] = b
+        slots[s * 4 + 2] = rank
+        slots[s * 4 + 3] = m
+    mut out := List[u8]()
+    out.push_bytes(MAGIC)
+    out.push_i64_le(key.size)
+    out.push_i64_le(key.modified)
+    out.push_i64_le(key.hash)
+    out.push_u32_le(size)
+    out.push_u32_le(tj.specials.len())
+    out.push_u32_le(cap)
+    out.push_u32_le(raw.len())
+    while out.len() < HEAD
+        out.push(0)
+    for b in 0..256
+        single := codes[b]
+        mut one := List[u8]()
+        push_utf8(mut one, single)
+        out.push_u32_le(tj.vocab.get(bytes.from_list(one)) else 0)
+    for sp in tj.specials
+        out.push_u32_le(sp.1)
+    for o in offs
+        out.push_u32_le(o)
+    for v in slots
+        out.push_u32_le(v)
+    out.push_bytes(bytes.from_list(raw))
+    bytes.from_list(out)
+
+## A tokenizer reading `data` in place, or `none` when `data` is not a table
+## for `key` (another version, another source, or cut short).
+fn open_table(data bytes, key SourceKey) Tokenizer?
+    if data.len() < SPECIALS or data[0..8] != MAGIC
+        return none
+    if data.i64_le(8) != key.size or data.i64_le(16) != key.modified or data.i64_le(24) != key.hash
+        return none
+    size := data.u32_le(32)
+    n_sp := data.u32_le(36)
+    cap := data.u32_le(40)
+    raw_len := data.u32_le(44)
+    at_idx := SPECIALS + 4 * n_sp
+    at_tab := at_idx + 4 * (size + 1)
+    at_raw := at_tab + SLOT * cap
+    if at_raw + raw_len != data.len() or data.u32_le(at_tab - 4) != raw_len
+        return none
+    mut byte_ids := List[int]()
+    for b in 0..256
+        byte_ids.push(data.u32_le(BYTE_IDS + 4 * b))
+    mut t := Tokenizer(
+        data: data,
+        size: size,
+        mask: cap - 1,
+        at_idx: at_idx,
+        at_tab: at_tab,
+        at_raw: at_raw,
+        byte_ids: byte_ids,
+        specials: [],
+    )
+    for k in 0..n_sp
+        id := data.u32_le(SPECIALS + 4 * k)
+        t.specials.push((bytes.from_list(token_bytes(t, id)).text(), id))
+    t
+
+## The merge of ids `a` and `b` as rank * 2^20 + merged id, or -1 when they
+## don't merge.
+fn Tokenizer.merge(self, a int, b int) int
+    mut s := slot_of(a, b, self.mask)
+    while true
+        at := self.at_tab + s * SLOT
+        k := self.data.u32_le(at)
+        if k == 0
+            return -1
+        if k == a + 1 and self.data.u32_le(at + 4) == b
+            return self.data.u32_le(at + 8) * ID_LIMIT + self.data.u32_le(at + 12)
+        s = (s + 1) & self.mask
+    -1
+
+## Where cached tables go, best first: the user's cache directory, then the
+## temporary directory.
+fn cache_dirs() List[str]
+    mut out := List[str]()
+    if x := env.get("XDG_CACHE_HOME")
+        if x != ""
+            out.push("{x}/ail-llm")
+    if h := env.home()
+        out.push("{h}/.cache/ail-llm")
+    out.push("{fs.temp_dir()}/ail-llm")
+    out
+
+## Writes `data` as `name` in the first cache directory that takes it, through
+## a temporary file and a rename so readers never see half a table. A cache
+## that can't be written is not an error: the next start builds it again.
+fn save_cache(name str, data bytes)
+    for dir in cache_dirs()
+        fs.make_dir(dir) else continue
+        tmp := "{dir}/{name}.{proc.pid()}.tmp"
+        fs.write_bytes(tmp, data) else continue
+        fs.rename(tmp, "{dir}/{name}") else
+            fs.remove(tmp) else continue
+            continue
+        return
+
+## The tokenizer of the tokenizer.json at `path`, from the cache when it holds
+## a table for this file, else built from the JSON and cached.
+pub fn load_tokenizer(path str) Tokenizer ! Fail
+    meta := fs.metadata(path) else return Fail(msg: "cannot read {path}")
+    src := fs.map(path) else return Fail(msg: "cannot read {path}")
+    key := SourceKey(size: meta.size, modified: meta.modified_ms, hash: sample_hash(src))
+    name := "tok-{key.size}-{(key.hash & 0xFFFFFFFFFFFF).to_hex()}.bin"
+    for dir in cache_dirs()
+        data := fs.map("{dir}/{name}") else continue
+        if t := open_table(data, key)
+            return t
+    tj := scan_tokenizer_json(src) else err
+        return Fail(msg: "{path}: {err.msg}")
+    table := build_table(tj, key) else err
+        return Fail(msg: "{path}: {err.msg}")
+    save_cache(name, table)
+    open_table(table, key) else return Fail(msg: "{path}: bad table")
