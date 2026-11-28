@@ -2,31 +2,71 @@
 # Checks ail-llm against the NumPy reference (tools/ref/ref.py) on a few
 # prompts: the tokenizer's ids and the greedy tokens must be identical.
 # Needs python3 with numpy and tokenizers (installed into .venv-ref if missing).
+#
+#   tools/check.sh MODEL_DIR            the CPU build: every token identical ("all match")
+#   tools/check.sh MODEL_DIR --accel    the GPU build (build/ail-llm-accel, f32 on the GPU):
+#       the ids must still be identical, and the greedy tokens identical up to the first
+#       token where the reference's top two logits are closer than ACCEL_MARGIN (default
+#       0.25); the GPU's f32 rounding may pick the other one there, and the rest of that
+#       generation is not compared. Prints "all within margin".
 set -euo pipefail
 cd "$(dirname "$0")/.."
-model="${1:?usage: tools/check.sh MODEL_DIR}"
+model="${1:?usage: tools/check.sh MODEL_DIR [--accel]}"
+bin=build/ail-llm
+accel=
+if [ "${2:-}" = --accel ]; then
+    accel=1
+    bin=build/ail-llm-accel
+    export AIL_LLM_ACCEL=1
+fi
+margin="${ACCEL_MARGIN:-0.25}"
 py=python3
 if ! $py -c 'import numpy, tokenizers' 2>/dev/null; then
     [ -d .venv-ref ] || python3 -m venv .venv-ref
     .venv-ref/bin/pip -q install numpy tokenizers
     py=.venv-ref/bin/python
 fi
+# Whether the first differing token is one where the reference's top two logits are closer
+# than the margin (reads ref.py's "tok ID logit L margin M" lines on stdin).
+near_prog='
+import sys
+want, got, margin = sys.argv[1].split(), sys.argv[2].split(), float(sys.argv[3])
+margins = [float(l.split()[-1]) for l in sys.stdin if l.startswith("tok ")]
+for j, (w, g) in enumerate(zip(want, got)):
+    if w != g:
+        if margins[j] < margin:
+            print(f"diverges at token {j}, reference margin {margins[j]}")
+            sys.exit(0)
+        sys.exit(1)
+sys.exit(1)
+'
 n=8
 fails=0
+near=0
 while IFS= read -r prompt; do
     [ -z "$prompt" ] && continue
     printf '%s' "$prompt" > build/check-prompt.txt
     want_ids="$($py -c 'import sys; from tokenizers import Tokenizer; t = Tokenizer.from_file(sys.argv[1] + "/tokenizer.json"); print(" ".join(map(str, t.encode(open(sys.argv[2]).read()).ids)))' "$model" build/check-prompt.txt)"
-    got_ids="$(build/ail-llm tokenize "$model" build/check-prompt.txt)"
+    got_ids="$($bin tokenize "$model" build/check-prompt.txt)"
     if [ "$want_ids" != "$got_ids" ]; then
         echo "FAIL tokenize: $prompt"; fails=$((fails + 1)); continue
     fi
-    want="$($py tools/ref/ref.py "$model" "$prompt" "$n" | sed -n 's/^gen_ids //p')"
-    got="$(build/ail-llm "$model" --ids "$got_ids" -n "$n" --quiet 2>&1 | sed -n 's/^ids //p')"
+    ref="$($py tools/ref/ref.py "$model" "$prompt" "$n")"
+    want="$(sed -n 's/^gen_ids //p' <<< "$ref")"
+    got="$($bin "$model" --ids "$got_ids" -n "$n" --quiet 2>&1 | sed -n 's/^ids //p')"
     if [ "$want" == "$got" ]; then
         echo "ok   $prompt"
+    elif [ -n "$accel" ] && verdict="$(python3 -c "$near_prog" "$want" "$got" "$margin" <<< "$ref")"; then
+        echo "near $prompt ($verdict)"; near=$((near + 1))
     else
         echo "FAIL $prompt"; echo "  want $want"; echo "  got  $got"; fails=$((fails + 1))
     fi
 done < tools/check-prompts.txt
-[ "$fails" -eq 0 ] && echo "all match" || { echo "$fails failed"; exit 1; }
+if [ "$fails" -ne 0 ]; then
+    echo "$fails failed"; exit 1
+fi
+if [ -n "$accel" ]; then
+    echo "all within margin ($near near)"
+else
+    echo "all match"
+fi
