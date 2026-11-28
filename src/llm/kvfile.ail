@@ -1,0 +1,149 @@
+# A KV cache as a file: the keys and values of a token prefix, computed once
+# and loaded by any later run, on any machine.
+#
+# AIL's floats are the same bits on every machine, and a token fed alone, in a
+# block or by another machine fills the cache identically (`./run.sh samebits`),
+# so a loaded prefix is not "close to" a fresh run: the logits after it are the
+# same bits. A file made on one computer serves every other one that has the
+# same weights, which the file names by their SHA-256.
+#
+# Layout (little-endian):
+#   0    magic "AILKV1\n\0"
+#   8    u32 layers, 12 u32 floats per position and layer (`w`), 16 u32 positions,
+#        20 u32 zero
+#   24   32 bytes: SHA-256 of model.safetensors
+#   56   positions x i32: the token ids
+#   then per layer: i64 `hash64` of the layer's data, then its keys and its
+#        values, each positions x w f64
+
+use std.file
+use std.hash
+
+KV_MAGIC := b"AILKV1\n\x00"
+KV_HEAD := 56
+
+## A prefix read from a file: its ids and the keys and values of each.
+pub struct Prefix
+    pub ids List[int]
+    pub cache Cache
+
+## The SHA-256 of the model's weights file, as 32 bytes. Hashing takes seconds
+## for a gigabyte, so the digest is kept in the cache directory under the
+## file's size, modification time and sample hash.
+pub fn model_id(dir str, m Model) bytes
+    path := "{dir}/model.safetensors"
+    meta := fs.metadata(path) else return hash.sha256_bytes(m.d)
+    h := (sample_hash(m.d) & 0xFFFFFFFFFFFF).to_hex()
+    name := "id-{meta.size}-{meta.modified_ms}-{h}.bin"
+    for cd in cache_dirs()
+        got := fs.read_bytes("{cd}/{name}") else continue
+        if got.len() == 32
+            return got
+    id := hash.sha256_bytes(m.d)
+    save_cache(name, id)
+    id
+
+fn floats_le(xs List[float]) bytes
+    mut out := List[u8]()
+    for x in xs
+        out.push_f64_le(x)
+    bytes.from_list(out)
+
+## One layer's data as it is stored: all keys, then all values.
+fn layer_bytes(bs List[ref KvBlock]) bytes
+    mut out := List[u8]()
+    for b in bs
+        for x in b.k
+            out.push_f64_le(x)
+    for b in bs
+        for x in b.v
+            out.push_f64_le(x)
+    bytes.from_list(out)
+
+## Writes cache `c`, which holds `ids`, to `path` for the model with `id`
+## (`model_id`). The file appears under its name only when complete.
+pub fn save_prefix(path str, id bytes, ids List[int], c Cache) ! Fail
+    requires ids.len() == c.pos and id.len() == 32
+    tmp := "{path}.{proc.pid()}.tmp"
+    write_prefix(tmp, id, ids, c) else err
+        fs.remove(tmp) else return Fail(msg: "cannot write {path}: {err}")
+        return Fail(msg: "cannot write {path}: {err}")
+    fs.rename(tmp, path) else err
+        return Fail(msg: "cannot write {path}: {err}")
+
+fn write_prefix(path str, id bytes, ids List[int], c Cache) ! fs.IoError
+    mut w := file.create(path)?
+    mut head := List[u8]()
+    head.push_bytes(KV_MAGIC)
+    head.push_u32_le(c.kv.len())
+    head.push_u32_le(c.w)
+    head.push_u32_le(c.pos)
+    head.push_u32_le(0)
+    head.push_bytes(id)
+    for t in ids
+        head.push_i32_le(t)
+    w.write_bytes(bytes.from_list(head))?
+    for bs in c.kv
+        data := layer_bytes(bs)
+        mut sum := List[u8]()
+        sum.push_i64_le(hash.hash64(data))
+        w.write_bytes(bytes.from_list(sum))?
+        w.write_bytes(data)?
+    w.close()?
+
+## Reads the prefix file at `path`, made for the model with `id`.
+pub fn load_prefix(path str, id bytes, m Model) Prefix ! Fail
+    d := fs.map(path) else return Fail(msg: "cannot read {path}")
+    if d.len() < KV_HEAD or d[0..8] != KV_MAGIC
+        return Fail(msg: "{path} is not a prefix cache")
+    layers := d.u32_le(8)
+    w := d.u32_le(12)
+    n := d.u32_le(16)
+    if d[24..56] != id
+        return Fail(msg: "{path} was made with other weights")
+    if layers != m.cfg.n_layers or w != m.cfg.n_kv * m.cfg.hd
+        return Fail(msg: "{path} does not fit this model")
+    per := 8 + 2 * n * w * 8
+    if d.len() != KV_HEAD + 4 * n + layers * per
+        return Fail(msg: "{path} is cut short or damaged")
+    ids := [d.i32_le(KV_HEAD + 4 * i) for i in 0..n]
+    mut c := new_cache(m)
+    for li in 0..layers
+        at := KV_HEAD + 4 * n + li * per
+        if hash.hash64(d[at + 8..at + per]) != d.i64_le(at)
+            return Fail(msg: "{path} is damaged (layer {li})")
+        ks := at + 8
+        vs := ks + n * w * 8
+        mut p := 0
+        while p < n
+            e := (p + KV_BLOCK).min(n)
+            c.kv[li].push(ref KvBlock(
+                k: [d.f64_le(ks + 8 * i) for i in p * w..e * w],
+                v: [d.f64_le(vs + 8 * i) for i in p * w..e * w],
+            ))
+            p = e
+    c.pos = n
+    Prefix(ids: ids, cache: c)
+
+## Makes cache `c`, which holds `have`, hold `ids` (at least one) and returns
+## the logits after the last of them and how many of `ids` were reused, as
+## `Engine.prime` does for its own caches.
+pub fn resume(m Model, mut c Cache, have List[int], ids List[int], stepwise bool)(List[float], int)
+    requires ids.len() > 0
+    mut keep := common_prefix(have, ids)
+    if keep == ids.len()
+        keep -= 1
+    truncate(mut c, keep)
+    (feed(m, mut c, ids[keep..], stepwise), keep)
+
+@test fn prefix_file_layout()
+    mut c := Cache(kv: [List[ref KvBlock](), List[ref KvBlock]()], w: 2, pos: 19)
+    for li in 0..2
+        for p in 0..19
+            x := p.to_float() / 3.0 + li.to_float()
+            kv_push(mut c.kv[li], [x, -x], [x * 0.5, 1.0 / (x + 1.0)], 2)
+    a := layer_bytes(c.kv[1])
+    assert_eq(a.len(), 19 * 2 * 2 * 8)
+    assert_eq(a.f64_le(0), 1.0)
+    assert_eq(a.f64_le(19 * 2 * 8 + 8), 1.0 / 2.0)
+    assert_eq(floats_le([1.5]).f64_le(0), 1.5)

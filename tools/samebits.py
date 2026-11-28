@@ -100,12 +100,24 @@ def main():
     # 150 ids: more than one prefill block (128), so both block sizes and the cache are covered.
     ids = " ".join(str((7919 * i + 13) % (vocab - 8)) for i in range(150))
     rows = []
-    for label, extra in (("block", []), ("stepwise", ["--stepwise"])):
+    first = " ".join(ids.split()[:100])
+    kv = os.path.join(work, "prefix.kv")
+    runs = (
+        ("block", ids, []),
+        ("stepwise", ids, ["--stepwise"]),
+        # A prefix cache of the first 100 ids goes to a file; the last run loads it.
+        ("save", first, ["--save-cache", kv]),
+        ("prefix", ids, ["--load-cache", kv]),
+    )
+    for label, feed, extra in runs:
         lf = os.path.join(work, label + ".logits")
-        p = subprocess.run([exe, model, "x", "--ids", ids, "-n", "24", "--quiet", "--logits", lf] + extra,
+        p = subprocess.run([exe, model, "x", "--ids", feed, "-n", "24", "--quiet", "--logits", lf] + extra,
                            capture_output=True, text=True)
         if p.returncode != 0:
             sys.exit("samebits: ail-llm failed:\n" + p.stderr)
+        if label == "save":
+            rows.append(("prefix file", sha(kv)))
+            continue
         gen = [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1]
         rows.append((label + " logits", sha(lf)))
         rows.append((label + " tokens", hashlib.sha256(gen.encode()).hexdigest()))
@@ -113,6 +125,9 @@ def main():
     print(text, end="")
     ok = rows[0][1] == rows[2][1] and rows[1][1] == rows[3][1]
     print("block path and one-token path: " + ("same bits" if ok else "DIFFERENT"))
+    pre = rows[0][1] == rows[5][1] and rows[1][1] == rows[6][1]
+    print("fresh run and run from a prefix file: " + ("same bits" if pre else "DIFFERENT"))
+    ok = ok and pre
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":
             open(EXPECT, "w").write(text)
