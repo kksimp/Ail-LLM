@@ -55,11 +55,13 @@ can take it back.
 `MODEL_DIR` holds `config.json`, `model.safetensors` and `tokenizer.json` (an MLX model
 directory). `run.sh` builds with the AIL commit pinned in `.ail-version`. Timings go to
 standard error: load time, prompt tokens per second, time to the first token, and
-generated tokens per second. The prompt goes through the model in blocks of 64 tokens, so
+generated tokens per second. The prompt goes through the model in blocks of 128 tokens, so
 each weight is decoded once per block; `--stepwise` feeds it one token at a time instead,
 and `--logits FILE` writes the logits after the prompt, to compare the two. They are
 identical bit for bit: the block kernel quantizes each token's inputs as the one-token
-kernel does and adds the same products in the same order.
+kernel does and gets the same exact integer sums per group. With 4-bit weights the inputs
+are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
+tokens in each float lane (one multiply-add does both) and still be exact.
 
 The first run with a `tokenizer.json` reads it and caches the tokenizer as a flat table in
 `$XDG_CACHE_HOME/ail-llm` (else `~/.cache/ail-llm`, else `ail-llm` in the temporary

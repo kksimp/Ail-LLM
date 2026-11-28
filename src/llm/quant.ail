@@ -43,11 +43,12 @@ pub fn group_sums(x List[float], group int) List[float]
 ## `x` as integers for the integer kernels (row4, row8): each group of
 ## `group` values is scaled by `sx[g]` so that `x[i] ~ sx[g] * xi`. A lane sum
 ## of a group is at most `qmax * sum(|xi|)` with `qmax = 2^bits - 1`, so
-## scaling the group's sum of `|x|` to `2^31 / qmax` (less `group / 2` for the
-## rounding of each `xi`) keeps every lane inside 32 bits whatever the
-## weights. That gives a step of `sum(|x|) / 8.4M` at 8 bits (`/ 143M` at 4),
-## finer than scaling by the group's largest `|x|` (`64 * max(|x|) / 8.4M` at
-## group 64) by as much as the activations' outliers stand out. One u64 word
+## scaling the group's sum of `|x|` to `x_lim` keeps every lane sum below
+## `LANE_8` (8-bit) or `LANE_4` (4-bit) whatever the weights: inside 32 bits,
+## and at 4 bits small enough that `matmul` can carry two tokens in one float
+## (`block_x`). That gives a step of `sum(|x|) / 8.4M` at 8 bits (`/ 2.2M` at
+## 4), finer than scaling by the group's largest `|x|` by as much as the
+## activations' outliers stand out. One u64 word
 ## holds `n = 64 / bits` weights; for the `n` values `c..c + n` of each word,
 ## `pk[c / 2 + k]` holds `xi[c + k] * 2^32 + xi[c + k + n / 2]` for `k` in
 ## `0..n / 2`.
@@ -55,9 +56,21 @@ pub struct PackedX
     pk List[int]
     sx List[float]
 
+## The bounds on a group's lane sum `qmax * sum(|xi|)`: below 2^31 at 8 bits,
+## below 2^25 at 4 bits (`block_x` packs two such sums into one float).
+LANE_8 := 2147483647
+LANE_4 := 33554431
+
+## The sum of `|xi|` a group of `group` inputs is scaled to: each `xi` rounds
+## by at most 1/2, so `qmax * (x_lim + group / 2)` stays within the lane bound.
+fn x_lim(group int, bits int) int
+    if bits == 4
+        return LANE_4 / 15 - group / 2
+    LANE_8 / 255 - group / 2
+
 ## Packs `x` for row4 or row8; `group` is a multiple of 16.
 pub fn pack_x(x List[float], group int, bits int) PackedX
-    lim := 2147483647 / ((1 << bits) - 1) - group / 2
+    lim := x_lim(group, bits)
     half := 32 / bits
     mut pk := List[int]()
     mut sx := List[float]()
@@ -332,23 +345,50 @@ pub fn dequant_row(d bytes, m QLin, bf List[float], r int) List[float]
 ## columns stay in cache while every row of the block works through the group.
 ROWS := 16
 
-## A block of tokens prepared for `matmul`, feature-major like `x`: `xs[g][t]`
-## is token `t`'s sum over group `g` (`group_sums`), and `xq` and `sx` are
-## `pack_x` of every token: `x[c][t] ~ sx[g][t] * xq[c][t]` with `xq` an
-## integer held as a float.
+## 2^27, and 1.5 * 2^52: `(v + ROUNDER) - ROUNDER` is `v` rounded to an integer
+## for `|v| < 2^51`, in operations that run on vector lanes.
+P27 := 134217728.0
+INV27 := 0.000000007450580596923828125
+ROUNDER := 6755399441055744.0
+
+## A block of tokens prepared for `matmul`, feature-major like `x`, in lanes.
+## With 8-bit weights a lane is a token: `xq[c][t]` and `sx[g][t]` are
+## `pack_x` of token `t` (`x[c][t] ~ sx[g][t] * xq[c][t]`, `xq` an integer
+## held as a float) and `xs[g][t]` its sum over group `g` (`group_sums`).
+## With 4-bit weights lane `p` carries tokens `2p` and `2p + 1`:
+## `xq[c][p] = xq(2p) * 2^27 + xq(2p + 1)` (0 for a token past the end), and
+## `sx`, `xs` hold the even tokens, `sxo`, `xso` the odd ones. A group's sum
+## `sum(q * xq[c][p])` is then `S(2p) * 2^27 + S(2p + 1)` exactly: every
+## lane sum is below 2^25 (`x_lim`), so every product and partial sum is an
+## integer below 2^53. One float multiply-add does two tokens' work.
 struct BlockX
+    nt int
     xq List[List[float]]
     sx List[List[float]]
     xs List[List[float]]
+    sxo List[List[float]]
+    xso List[List[float]]
+
+## Every other element of `v` from `start`, padded with zeros to `n`.
+fn every_other(v List[float], start int, n int) List[float]
+    [if 2 * p + start < v.len() then v[2 * p + start] else 0.0 for p in 0..n]
+
+## Tokens `t` and `t + 1` of `x`, rounded by `inv`, in one lane.
+fn pair(x List[float], inv List[float], t int, nt int) float
+    lo := if t + 1 < nt then (x[t + 1] * inv[t + 1]).round() else 0.0
+    (x[t] * inv[t]).round() * P27 + lo
 
 ## Prepares `x` for `matmul` with `bits`-bit weights, the same numbers as
 ## `group_sums` and `pack_x` give for each token alone.
 fn block_x(x List[List[float]], group int, bits int) BlockX
     nt := x[0].len()
-    lim := (2147483647 / ((1 << bits) - 1) - group / 2).to_float()
+    lim := x_lim(group, bits).to_float()
+    np := (nt + 1) / 2
     mut xq := List[List[float]]()
     mut sx := List[List[float]]()
     mut xs := List[List[float]]()
+    mut sxo := List[List[float]]()
+    mut xso := List[List[float]]()
     mut g := 0
     while g < x.len()
         mut sum := [0.0 for _a in 0..nt]
@@ -358,20 +398,29 @@ fn block_x(x List[List[float]], group int, bits int) BlockX
             for t in 0..nt
                 sum[t] = sum[t] + xj[t]
                 sa[t] = sa[t] + xj[t].abs()
-        xs.push(sum)
         s := [if v > 0.0 then v / lim else 1.0 for v in sa]
         inv := [1.0 / v for v in s]
         for j in g..g + group
             xj := x[j]
-            xq.push([(xj[t] * inv[t]).round() for t in 0..nt])
-        sx.push(s)
+            if bits == 4
+                xq.push([pair(xj, inv, 2 * p, nt) for p in 0..np])
+            else
+                xq.push([(xj[t] * inv[t]).round() for t in 0..nt])
+        if bits == 4
+            sx.push(every_other(s, 0, np))
+            sxo.push(every_other(s, 1, np))
+            xs.push(every_other(sum, 0, np))
+            xso.push(every_other(sum, 1, np))
+        else
+            sx.push(s)
+            xs.push(sum)
         g += group
-    BlockX(xq: xq, sx: sx, xs: xs)
+    BlockX(nt: nt, xq: xq, sx: sx, xs: xs, sxo: sxo, xso: xso)
 
 ## The sums `q * xq[c]` over the `words` u32 words of 4-bit weights at byte
 ## `at`, from input column `c`, for every token, into `gs`. Every product and
-## partial sum is an integer below 2^31 (`pack_x`'s bound), so the float sum
-## is exact and equals `row4`'s integer lane sum. Eight columns go into each pass, a plain loop
+## partial sum is an integer below 2^53 (`x_lim`'s bound), so the float sum
+## is exact: per token, `row4`'s integer lane sum. Eight columns go into each pass, a plain loop
 ## over the tokens that runs on vector lanes (native.vec.4-5).
 fn group4(mut gs List[float], d bytes, at int, c int, words int, xq List[List[float]])
     nt := gs.len()
@@ -449,21 +498,41 @@ fn fold(mut acc List[float], s float, z float, k List[float], gs List[float], xs
     for t in 0..acc.len()
         acc[t] = acc[t] + (s * k[t] * gs[t] + z * xs[t])
 
+## `fold` for 4-bit lanes of two tokens: splits each lane's `S * 2^27 + S'`
+## into the even token's `S` (`acc`) and the odd token's `S'` (`ao`).
+fn fold2(
+    mut acc List[float],
+    mut ao List[float],
+    s float,
+    z float,
+    k List[float],
+    ko List[float],
+    gs List[float],
+    xs List[float],
+    xo List[float],
+)
+    for p in 0..acc.len()
+        v := gs[p]
+        hi := (v * INV27 + ROUNDER) - ROUNDER
+        lo := v - hi * P27
+        acc[p] = acc[p] + (s * k[p] * hi + z * xs[p])
+        ao[p] = ao[p] + (s * ko[p] * lo + z * xo[p])
+
 ## Rows `ROWS * b` up to `ROWS * (b + 1)` of `m` times every token of `bx`.
 ## The block walks the input one quantization group at a time and runs each
 ## of its rows through the group, so the group's columns are loaded from
 ## memory once per block rather than once per row.
 fn row_block(d bytes, m QLin, bf List[float], b int, bx BlockX) List[List[float]]
-    nt := bx.xs[0].len()
+    nl := bx.xq[0].len()
     r0 := ROWS * b
     n := ROWS.min(m.rows - r0)
     gpr := m.cols / m.group
     words := m.group * m.bits / 32
     stride := m.cols * m.bits / 8
-    mut acc := [[0.0 for _t in 0..nt] for _r in 0..n]
-    mut gs := [0.0 for _u in 0..nt]
+    mut acc := [[0.0 for _t in 0..nl] for _r in 0..n]
+    mut ao := [[0.0 for _o in 0..nl] for _s in 0..(if m.bits == 4 then n else 0)]
+    mut gs := [0.0 for _u in 0..nl]
     for g in 0..gpr
-        xsg := bx.xs[g]
         for i in 0..n
             r := r0 + i
             s := bf[d.u16_le(m.soff + (r * gpr + g) * 2)]
@@ -471,10 +540,21 @@ fn row_block(d bytes, m QLin, bf List[float], b int, bx BlockX) List[List[float]
             at := m.woff + r * stride + g * words * 4
             if m.bits == 4
                 group4(mut gs, d, at, g * m.group, words, bx.xq)
+                fold2(mut acc[i], mut ao[i], s, z, bx.sx[g], bx.sxo[g], gs, bx.xs[g], bx.xso[g])
             else
                 group8(mut gs, d, at, g * m.group, words, bx.xq)
-            fold(mut acc[i], s, z, bx.sx[g], gs, xsg)
-    acc
+                fold(mut acc[i], s, z, bx.sx[g], gs, bx.xs[g])
+    br := if m.bias.len() > 0 then m.bias[r0..r0 + n] else [0.0 for _z in 0..n]
+    if m.bits != 4
+        if m.bias.len() > 0
+            return [[v + br[i] for v in acc[i]] for i in 0..n]
+        return acc
+    nt := bx.nt
+    [interleave(acc[i], ao[i], nt, br[i]) for i in 0..n]
+
+## Tokens `0..nt` from the even ones `e` and the odd ones `o`, plus `b`.
+fn interleave(e List[float], o List[float], nt int, b float) List[float]
+    [(if t % 2 == 0 then e[t / 2] else o[t / 2]) + b for t in 0..nt]
 
 ## `m` times a block of tokens, plus the layer's bias when it has one. `x[c]`
 ## holds input feature `c` for every token and so does each row of the result:
@@ -490,15 +570,27 @@ pub fn matmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[fl
         if m.bias.len() == 0
             return out
         return [[v + m.bias[r] for v in out[r]] for r in 0..m.rows]
-    bx := block_x(x, m.group, m.bits)
-    nb := (m.rows + ROWS - 1) / ROWS
-    mut out := [row_block(d, m, bf, b, bx) par for b in 0..nb].flatten()
-    if m.bias.len() > 0
-        for r in 0..m.rows
-            br := m.bias[r]
-            row := out[r]
-            out[r] = [v + br for v in row]
-    out
+    matmuls(d, [m], bf, x)[0]
+
+## Each of `ms` times the same block `x`, as `matmul`: the block is prepared
+## once and all their row blocks go through one parallel loop. The matrices
+## share `cols`, `bits` and `group`.
+pub fn matmuls(d bytes, ms List[QLin], bf List[float], x List[List[float]]) List[List[List[float]]]
+    if ms.any(|m| m.accel and m.rows * x[0].len() >= ACCEL_MIN)
+        return [matmul(d, m, bf, x) for m in ms]
+    bx := block_x(x, ms[0].group, ms[0].bits)
+    mut which := List[int]()
+    mut first := List[int]()
+    for mi in 0..ms.len()
+        first.push(which.len())
+        for _b in 0..(ms[mi].rows + ROWS - 1) / ROWS
+            which.push(mi)
+    blocks := [row_block(d, ms[which[j]], bf, j - first[which[j]], bx) par for j in 0..which.len()]
+    mut outs := List[List[List[float]]]()
+    for mi in 0..ms.len()
+        end := if mi + 1 < ms.len() then first[mi + 1] else which.len()
+        outs.push(blocks[first[mi]..end].flatten())
+    outs
 
 ## A `rows` by `cols` layer of `bits`-bit weights with group 32 in made-up
 ## bytes, for the tests: weights, then scales, then biases.
@@ -570,15 +662,20 @@ fn test_layer(rows int, cols int, bits int)(bytes, QLin)
         )
         d := bytes.from_list(raw)
         w := ((1 << bits) - 1).to_float() + 1.0
-        for x in [
+        xs := [
             [1000.0 for _c in 0..64],
             [-3.5 for _c in 0..64],
             [if c == 7 then 90000.0 else 0.001 for c in 0..64],
         ]
+        # The three as one block too: at 4 bits two of them share each lane.
+        yb := matmul(d, m, bf, [[xs[t][c] for t in 0..3] for c in 0..64])
+        for t in 0..3
+            x := xs[t]
             y := matvec(d, m, bf, x)
             want := x.fold(0.0, |a, v| a + v * w)
             for r in 0..3
                 assert_near(y[r], want, 0.00001 * want.abs())
+                assert_eq(yb[r][t], y[r])
 
 ## The `--accel` kernels (qdot4, qdot8) against the integer ones, for one token
 ## and for a block. On the CPU they run in f64; on the GPU in f32.
