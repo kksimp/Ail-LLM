@@ -18,6 +18,9 @@ architectures, the server and speed work come next; Windows comes last.
 ./run.sh MODEL_DIR "Write hello world in AIL" --chat
 ./run.sh MODEL_DIR "Write hello world in AIL" --chat --sample --seed 7
 ./run.sh check MODEL_DIR                         # compare with the NumPy reference
+./run.sh serve MODEL_DIR                         # resident engine: JSON lines on stdin/stdout
+./run.sh serve MODEL_DIR --http 127.0.0.1:8080   # POST /v1/completions
+./run.sh trace MODEL_DIR                         # keystroke trace: prefix reuse against fresh runs
 ```
 
 Generation is greedy unless `--sample` or any sampling flag is given (`--temp T`, `--top-k K`,
@@ -55,14 +58,40 @@ directory), named by the file's size and a hash of samples of it (its modificati
 checked too). Later runs map that table and start in a few milliseconds. The model
 directory is never written to; delete the cache directory to rebuild.
 
+## Serve
+
+`serve` keeps the model, tokenizer and KV cache loaded for an editor that sends nearly the
+same prompt on every keystroke. Each request keeps the longest common prefix of token ids
+with what the cache holds, cuts the cache back to it and feeds only the rest, so a typed
+character costs one or two tokens instead of the whole prompt. Greedy output is
+identical to a fresh run (`./run.sh trace` checks it).
+
+One JSON object per line on standard input:
+
+```json
+{"id": 1, "prompt": "fn fib(n int) int", "max_tokens": 32, "stop": ["\n\n"], "stop_line": false}
+```
+
+`"ids": [..]` may replace `"prompt"`. The answer is a line `{"id": 1, "token": "..."}` per
+piece of text as it is generated, then `{"id": 1, "done": true, "text", "ids", "finish",
+"prompt_tokens", "reused_tokens", "ms_first", "ms_total"}`, or `{"id": 1, "error": "..."}`.
+`finish` is `eos`, `stop`, `length` or `cancelled`. The stop rules are those of the command
+line: `stop` strings, `stop_line` and `stop_block`. Decoding is greedy unless the request
+names `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` or `seed`; the others then
+come from `generation_config.json`. With `--http ADDR` the same engine answers
+`POST /v1/completions` (the same members, `prompt` text or token ids) with
+`{"choices": [{"text", "finish_reason"}], "usage": {..}}`, whole.
+
 ## Layout
 
 ```
 src/main.ail           command line
+src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/llm/st.ail         safetensors header
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
+src/llm/engine.ail     resident engine: KV prefix reuse across requests, stops
 src/llm/tok.ail        byte-level BPE tokenizer: pre-tokenizer, BPE over token ids
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
@@ -72,6 +101,7 @@ src/llm/chat.ail       chat templates (the ChatML family)
 src/llm/generate.ail   the generation loop that the command line and the server share
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
 tools/check.sh         checks tokens and generations against the reference
+tools/trace.py         keystroke trace: serve against fresh runs, timings and equality
 ```
 
 ## Licence
