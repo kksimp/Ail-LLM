@@ -1,0 +1,269 @@
+# The sampling chain: from one step's logits to the next token id.
+#
+# The order is Hugging Face `generate`'s: repetition penalty on the raw logits,
+# then temperature, top-k, top-p and min-p, then a draw from what is left.
+# Temperature 0 is greedy: the largest logit after the penalty, no draw.
+# The random numbers are our own xoshiro256** (Blackman and Vigna, 2018),
+# seeded through splitmix64, so a seed gives the same tokens on every host.
+
+## Settings of the sampling chain. `temp` 0 is greedy; `top_k` 0, `top_p` 1,
+## `min_p` 0 and `repeat_penalty` 1 turn that step off.
+pub struct SampleOpts
+    pub temp float
+    pub top_k int
+    pub top_p float
+    pub min_p float
+    pub repeat_penalty float
+    pub seed int
+
+## Greedy with no penalty: what `tools/check.sh` compares with the reference.
+pub fn greedy_opts() SampleOpts
+    SampleOpts(temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repeat_penalty: 1.0, seed: 0)
+
+## The sampling defaults of model directory `dir`: Hugging Face's own defaults
+## (temperature 1, top-k 50, top-p 1, penalty 1), replaced by the values its
+## `generation_config.json` holds. Min-p is 0 and the seed 0 (callers set it).
+pub fn gen_defaults(dir str) SampleOpts
+    mut o := SampleOpts(temp: 1.0, top_k: 50, top_p: 1.0, min_p: 0.0, repeat_penalty: 1.0, seed: 0)
+    text := fs.read_text("{dir}/generation_config.json") else return o
+    g := parse_json(text) else return o
+    o.temp = g.num("temperature") else o.temp
+    o.top_k = (g.num("top_k") else o.top_k.to_float()).to_int()
+    o.top_p = g.num("top_p") else o.top_p
+    o.min_p = g.num("min_p") else o.min_p
+    o.repeat_penalty = g.num("repetition_penalty") else o.repeat_penalty
+    o
+
+## The end-of-sequence ids that `generation_config.json` in `dir` names, if any.
+pub fn gen_eos(dir str) List[int]
+    text := fs.read_text("{dir}/generation_config.json") else return []
+    g := parse_json(text) else return []
+    mut out := List[int]()
+    if one := g.int("eos_token_id")
+        out.push(one)
+    for e in g.arr("eos_token_id") else []
+        if v := e.as_int()
+            out.push(v)
+    out
+
+# ---- random numbers ----
+
+## `x` shifted right by `k` (1 to 63) with zeros coming in at the top.
+fn lsr(x int, k int) int
+    (x >> k) & ~(-1 << (64 - k))
+
+fn rotl(x int, k int) int
+    (x << k) | lsr(x, 64 - k)
+
+## splitmix64's increment and multipliers (64-bit constants written as two halves).
+GOLDEN := (0x9E3779B9 << 32) | 0x7F4A7C15
+MIX1 := (0xBF58476D << 32) | 0x1CE4E5B9
+MIX2 := (0x94D049BB << 32) | 0x133111EB
+
+## The xoshiro256** state: four 64-bit words, never all zero.
+pub struct Rng
+    s0 int
+    s1 int
+    s2 int
+    s3 int
+
+## splitmix64's next output for `state`; the state is `state + GOLDEN`.
+fn splitmix(state int) int
+    mut z := state.wrapping_add(GOLDEN)
+    z = (z ^ lsr(z, 30)).wrapping_mul(MIX1)
+    z = (z ^ lsr(z, 27)).wrapping_mul(MIX2)
+    z ^ lsr(z, 31)
+
+## A generator whose four words are splitmix64's first four outputs from `seed`,
+## as Vigna recommends for seeding xoshiro.
+pub fn Rng.seeded(seed int) Rng
+    a := seed.wrapping_add(GOLDEN)
+    b := a.wrapping_add(GOLDEN)
+    c := b.wrapping_add(GOLDEN)
+    Rng(s0: splitmix(seed), s1: splitmix(a), s2: splitmix(b), s3: splitmix(c))
+
+## The next 64 random bits (as a two's-complement `int`): xoshiro256**.
+pub fn Rng.next(mut self) int
+    out := rotl(self.s1.wrapping_mul(5), 7).wrapping_mul(9)
+    t := self.s1 << 17
+    self.s2 = self.s2 ^ self.s0
+    self.s3 = self.s3 ^ self.s1
+    self.s1 = self.s1 ^ self.s2
+    self.s0 = self.s0 ^ self.s3
+    self.s2 = self.s2 ^ t
+    self.s3 = rotl(self.s3, 45)
+    out
+
+## A uniform float in [0, 1): the top 53 bits of `next()` times 2^-53.
+pub fn Rng.float(mut self) float
+    lsr(self.next(), 11).to_float() / 9007199254740992.0
+
+# ---- the chain ----
+
+## A token still in the running: its id and its logit.
+pub struct Cand
+    pub id int
+    pub logit float
+
+## Hugging Face's repetition penalty: each token in `seen` (prompt and output)
+## has a positive logit divided by `penalty` and a negative one multiplied by it.
+pub fn repeat_penalty(mut logits List[float], seen Set[int], penalty float)
+    if penalty == 1.0
+        return
+    for id in seen
+        if id >= 0 and id < logits.len()
+            l := logits[id]
+            logits[id] = if l > 0.0 then l / penalty else l * penalty
+
+fn by_logit(cs List[Cand]) List[Cand]
+    cs.sorted(by: |c| (-c.logit, c.id))
+
+## The candidates, largest logit first (ties by id). With `k` > 0 only the
+## top `k` are kept, and every token tied with the `k`-th.
+pub fn top_k(logits List[float], k int) List[Cand]
+    if k <= 0 or k >= logits.len()
+        return by_logit([Cand(id: i, logit: l) for i, l in logits.enumerate()])
+    # The k largest so far, smallest first; most logits fail the first test.
+    mut best := List[float]()
+    for l in logits
+        if best.len() < k or l > best[0]
+            mut at := 0
+            while at < best.len() and best[at] < l
+                at += 1
+            best.insert(at, l)
+            if best.len() > k
+                best.remove_at(0)
+    floor := best[0]
+    by_logit([Cand(id: i, logit: l) for i, l in logits.enumerate() if l >= floor])
+
+## The probabilities of sorted candidates `cs` at temperature `temp` (> 0).
+pub fn softmax(cs List[Cand], temp float) List[float]
+    if cs.is_empty()
+        return []
+    mx := cs[0].logit
+    es := [((c.logit - mx) / temp).exp() for c in cs]
+    sum := es.sum()
+    [e / sum for e in es]
+
+## How many of the sorted probabilities `ps` top-p keeps: a token stays while
+## the probability before it is below `p`, and the first always stays.
+pub fn top_p_len(ps List[float], p float) int
+    if p >= 1.0
+        return ps.len()
+    mut before := 0.0
+    for i, q in ps.enumerate()
+        if i > 0 and before >= p
+            return i
+        before += q
+    ps.len()
+
+## How many of the sorted probabilities `ps` min-p keeps: those at least
+## `p` times the largest.
+pub fn min_p_len(ps List[float], p float) int
+    if p <= 0.0 or ps.is_empty()
+        return ps.len()
+    floor := ps[0] * p
+    mut n := 1
+    while n < ps.len() and ps[n] >= floor
+        n += 1
+    n
+
+## The index that the uniform draw `u` in [0, 1) picks from weights `ps`.
+pub fn pick_index(ps List[float], u float) int
+    mut total := 0.0
+    for q in ps
+        total += q
+    target := u * total
+    mut acc := 0.0
+    for i, q in ps.enumerate()
+        acc += q
+        if target < acc
+            return i
+    ps.len() - 1
+
+## A sampler: the settings and the random generator that runs through them.
+pub struct Sampler
+    pub opts SampleOpts
+    rng Rng
+
+pub fn new_sampler(o SampleOpts) Sampler
+    Sampler(opts: o, rng: Rng.seeded(o.seed))
+
+## The next token from `logits`, given the tokens `seen` so far.
+pub fn Sampler.pick(mut self, logits List[float], seen Set[int]) int
+    o := self.opts
+    mut ls := logits
+    repeat_penalty(mut ls, seen, o.repeat_penalty)
+    if o.temp <= 0.0
+        return argmax(ls)
+    cs := top_k(ls, o.top_k)
+    ps := softmax(cs, o.temp)
+    n1 := top_p_len(ps, o.top_p)
+    n := min_p_len(ps[..n1], o.min_p)
+    cs[pick_index(ps[..n], self.rng.float())].id
+
+@test fn rng_first_values()
+    # Reference: xoshiro256** seeded by splitmix64(0), as in Vigna's C code.
+    mut r := Rng.seeded(0)
+    assert_eq(splitmix(0), -2152535657050944081)
+    assert_eq(r.next(), -7355399402456485196)
+    assert_eq(r.next(), -4652746763540216534)
+    assert_eq(r.next(), 1900383378846508768)
+    mut s := Rng.seeded(42)
+    assert_eq(s.next(), 1546998764402558742)
+    mut r7 := Rng.seeded(7)
+    f := r7.float()
+    assert(f >= 0.0 and f < 1.0, "float in [0, 1)")
+
+@test fn penalty_divides_and_multiplies()
+    mut ls := [2.0, -2.0, 1.0, 0.0]
+    repeat_penalty(mut ls, {0, 1, 3, 9}, 2.0)
+    assert_eq(ls, [1.0, -4.0, 1.0, 0.0])
+
+@test fn top_k_keeps_ties()
+    ls := [0.5, 3.0, 1.0, 3.0, 2.0, 1.0]
+    assert_eq([c.id for c in top_k(ls, 2)], [1, 3])
+    assert_eq([c.id for c in top_k(ls, 4)], [1, 3, 4, 2, 5])
+    assert_eq([c.id for c in top_k(ls, 0)], [1, 3, 4, 2, 5, 0])
+
+@test fn top_p_and_min_p_cut()
+    ps := [0.5, 0.3, 0.15, 0.05]
+    assert_eq(top_p_len(ps, 0.5), 1)
+    assert_eq(top_p_len(ps, 0.6), 2)
+    assert_eq(top_p_len(ps, 0.8), 2)
+    assert_eq(top_p_len(ps, 0.81), 3)
+    assert_eq(top_p_len(ps, 0.01), 1)
+    assert_eq(top_p_len(ps, 1.0), 4)
+    assert_eq(min_p_len(ps, 0.3), 3)
+    assert_eq(min_p_len(ps, 0.6), 2)
+    assert_eq(min_p_len(ps, 0.0), 4)
+
+@test fn softmax_and_pick()
+    cs := [Cand(id: 7, logit: 2.0), Cand(id: 3, logit: 0.0)]
+    ps := softmax(cs, 1.0)
+    assert_near(ps[0], 1.0 / (1.0 + (-2.0).exp()), 0.000000001)
+    assert_eq(pick_index([0.25, 0.25, 0.5], 0.0), 0)
+    assert_eq(pick_index([0.25, 0.25, 0.5], 0.3), 1)
+    assert_eq(pick_index([0.25, 0.25, 0.5], 0.99), 2)
+
+@test fn greedy_and_seeded_sampling()
+    ls := [0.1, 2.5, 2.4, -1.0]
+    mut g := new_sampler(greedy_opts())
+    assert_eq(g.pick(ls, Set[int]()), 1)
+    # The penalty turns greedy to the runner-up.
+    mut gp := new_sampler(SampleOpts(
+        temp: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        repeat_penalty: 1.2,
+        seed: 0,
+    ))
+    assert_eq(gp.pick(ls, {1}), 2)
+    o := SampleOpts(temp: 0.8, top_k: 3, top_p: 0.95, min_p: 0.05, repeat_penalty: 1.0, seed: 11)
+    mut a := new_sampler(o)
+    mut b := new_sampler(o)
+    xs := [a.pick(ls, Set[int]()) for _i in 0..20]
+    ys := [b.pick(ls, Set[int]()) for _j in 0..20]
+    assert_eq(xs, ys)
+    assert(xs.all(|x| x == 1 or x == 2 or x == 0), "only the top 3")

@@ -54,13 +54,13 @@ Mark: **v0.1** must-have, **later**, **skip**. "Today" is what ail-llm has now.
 | Tokenizer: SentencePiece (`llama`), byte fallback | v0.1 | none |
 | Tokenizer: Unigram (`t5`), WordPiece, RWKV | skip | none |
 | Special tokens, BOS/EOS rules, `--special`, detokenize with partial UTF-8 | v0.1 | partial |
-| Sampling chain: temperature, top-k, top-p, min-p, repeat/frequency/presence penalties, seed, logit bias | v0.1 | greedy only |
+| Sampling chain: temperature, top-k, top-p, min-p, repeat/frequency/presence penalties, seed, logit bias | v0.1 | all but frequency/presence penalties and logit bias |
 | Samplers: typical, top-n-sigma, XTC, DRY, mirostat 1/2, dynatemp | later | none |
 | Grammars (GBNF), JSON schema to grammar | v0.1 (GBNF), later (lazy grammars) | none |
 | KV cache with sequences, remove/shift, context shift | v0.1 | append only |
 | Batch decode (many positions per call), prefill | v0.1 | one token per call |
 | Parallel sequences in one batch (`-np`) | later | none |
-| Chat templates: built-in formats chosen from `tokenizer.chat_template` | v0.1 | one, hard-coded |
+| Chat templates: built-in formats chosen from `tokenizer.chat_template` | v0.1 | ChatML family |
 | Full Jinja templates, tool calls, reasoning formats | later | none |
 | `llama-cli`: prompt, file, `-n`, `-c`, `-s`, sampling flags, conversation mode, reverse prompt | v0.1 | `-n`, `--chat` |
 | `llama-server`: `/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`, streaming, `/tokenize`, `/detokenize`, `/completion` | v0.1 | none |
