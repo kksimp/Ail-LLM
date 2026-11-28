@@ -339,3 +339,33 @@ closer than `ACCEL_MARGIN` (0.25); the GPU may pick the other one there, and
 the rest of that generation is not compared ("all within margin"). The CPU
 check is unchanged. A logits comparison (`--logits FILE` against the
 reference's logits, relative tolerance) would be the stricter next step.
+
+## 10. List `dot` and `mul_add` (AIL ADR 1316, seed-2026.11.28b)
+
+Adopted in one place: the attention scores (`block_scores`), as
+`q[qb..qb + hd].dot(kc[b..b + hd])`, slices read in place. In a micro bench
+of the real shape (hd 128, 16-position blocks) it is 0.27 ns per multiply-add
+against 0.70 for the loop. `step` and `prefill` share the function, so the
+block and the one-token path stay equal bit for bit. On the cloud Xeon (4
+cores): prefill of 1225 tokens 12.0 to 13.1 tok/s (+8%); at 298 tokens and in
+the 64-token decode bench the gain is within the machine's noise.
+
+Tried and not kept:
+
+- **Value mix** (`out[i] += w * vc[b + i]`): it stays scalar, 0.55-0.60 ns,
+  because native.vec.4 takes no access at an offset (`b + i`). With
+  `w.mul_add(..)` it is slower (0.70): one more latency on the chain and still
+  scalar. Copying the slice first (`vs := vc[b..b + hd]`) costs 1.4. V stored
+  transposed per block, so each output is a 16-long `dot` of the weights,
+  measured 0.53-0.80: no gain worth a new cache layout.
+- **matmul's group sums** (`group4`, `group8`) as one `dot` per lane over
+  token-major inputs (the weights dequantized to a 64-float buffer once per
+  row and group; exact, as every partial sum is an integer below 2^53):
+  prefill 15.1 to 11.3 tok/s at 4 bits. The feature-major loop already runs
+  four tokens per vector with no horizontal sum, and a 64-long `dot` per lane
+  pays a reduction and a call each time.
+- **matvec** (`row4`, `row8`): integer kernels; a float `dot` would need the
+  weights dequantized to floats first, more work per weight than the two-lane
+  integer multiply. Waits for an integer `dot`.
+- **RMSNorm**: about 0.05% of a token, and `rms_cols` would have to change
+  with it to keep the block path bit-equal.
