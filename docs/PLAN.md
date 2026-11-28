@@ -1,8 +1,9 @@
-# ail-llm: plan for llama.cpp parity in AIL
+# ail-llm: roadmap
 
 Date: 2026-11-28. Status: proposal from the planning lane; nothing here is built yet.
 
-Goal: ail-llm becomes a full twin of llama.cpp written only in AIL. No C shims, no
+Goal: run our coder model in pure AIL as far as it can go, then reach the breadth of
+features that runners like llama.cpp offer, written only in AIL. No C shims, no
 platform math libraries, no hand-written GPU shaders. GPU support comes from the AIL
 compiler (kksimp/ail#1599). Exactness against a reference stays the rule for every change.
 
