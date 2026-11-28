@@ -20,6 +20,8 @@ architectures, the server and speed work come next; Windows comes last.
 ./run.sh check MODEL_DIR                         # compare with the NumPy reference
 ./run.sh serve MODEL_DIR                         # resident engine: JSON lines on stdin/stdout
 ./run.sh serve MODEL_DIR --http 127.0.0.1:8080   # POST /v1/completions
+./run.sh MODEL_DIR "$(cat system.txt)" --save-cache sys.kv   # keep the prompt's KV cache in a file
+./run.sh MODEL_DIR "$(cat system.txt) fn main" --load-cache sys.kv   # feed only what follows it
 ./run.sh trace MODEL_DIR                         # keystroke trace: prefix reuse against fresh runs
 ./run.sh samebits                                # same-bits test: this machine against the recorded hashes
 ./run.sh --accel MODEL_DIR "fn fib(n int) int"   # the GPU build (macOS, experimental)
@@ -73,12 +75,27 @@ directory is never written to; delete the cache directory to rebuild.
 ## Same bits on every machine
 
 `./run.sh samebits` builds a tiny model from SHAKE-256 output (no download), feeds 150 token
-ids through the block path and the one-token path, and compares SHA-256 hashes of the logits
+ids through the block path, the one-token path and a prefix file, and compares SHA-256 hashes of the logits
 and of 24 greedy tokens with `tools/samebits.expect`, recorded on x86-64 Linux. "same bits"
 on another machine means its numbers are those of every other machine that says so: scores
 and KV caches can move between them. `./run.sh samebits MODEL_DIR` prints the hashes for a
 real model, to compare by eye. The `--accel` build uses `f32` on the GPU and is not expected
 to match.
+
+## Prefix caches in files
+
+`--save-cache FILE` writes the KV cache of the prompt to a file, and `--load-cache FILE`
+(or `serve ... --prefix FILE`, any number of them) starts from it: only the tokens after
+the longest common prefix with the file's ids are fed. The file names the weights by
+their SHA-256 (computed once per weights file, then kept in the cache directory) and
+carries a checksum per layer; a file for other weights is refused.
+
+A fresh run and a run from a file give the same bits, and so does a file made on another
+machine: `./run.sh samebits` checks the file's own hash and the logits after loading it.
+So a long system prompt, a codebase preamble or a set of few-shot examples can be computed
+once and handed out with the model. On the synthetic 1.5B-shaped model (4 cloud cores), a
+220-token prompt whose first 200 tokens come from a file reaches its first token in 2.6 s
+instead of 14.5 s. A file takes 16 bytes per float: 112 KiB per position for that shape.
 
 ## Serve
 
@@ -121,6 +138,7 @@ src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matr
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
+src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256
 src/llm/tok.ail        byte-level BPE tokenizer: pre-tokenizer, BPE over token ids
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
