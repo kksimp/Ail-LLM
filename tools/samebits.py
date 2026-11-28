@@ -121,13 +121,33 @@ def main():
         gen = [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1]
         rows.append((label + " logits", sha(lf)))
         rows.append((label + " tokens", hashlib.sha256(gen.encode()).hexdigest()))
+    # Drafts: the right tokens, tokens that go wrong half way, and sampling with a seed.
+    # Each must give the tokens of the run without a draft.
+    def gen(extra):
+        p = subprocess.run([exe, model, "x", "--ids", ids, "-n", "80", "--quiet"] + extra,
+                           capture_output=True, text=True)
+        if p.returncode != 0:
+            sys.exit("samebits: ail-llm failed:\n" + p.stderr)
+        took = [l for l in p.stderr.splitlines() if l.startswith("drafts: ")]
+        return [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:], took
+    drafts = True
+    for sampling in ([], ["--sample", "--seed", "7", "--temp", "0.8"]):
+        plain, _ = gen(sampling)
+        half = plain.split()
+        half[40] = str((int(half[40]) + 1) % (vocab - 8))
+        for d in (plain, " ".join(half)):
+            got, took = gen(sampling + ["--draft", d])
+            drafts = drafts and got == plain and len(took) == 1
+        got, _ = gen(sampling + ["--lookup"])
+        drafts = drafts and got == plain
     text = "".join("%s %s\n" % (h, k) for k, h in rows)
     print(text, end="")
     ok = rows[0][1] == rows[2][1] and rows[1][1] == rows[3][1]
     print("block path and one-token path: " + ("same bits" if ok else "DIFFERENT"))
     pre = rows[0][1] == rows[5][1] and rows[1][1] == rows[6][1]
     print("fresh run and run from a prefix file: " + ("same bits" if pre else "DIFFERENT"))
-    ok = ok and pre
+    print("plain decoding and decoding with drafts: " + ("same tokens" if drafts else "DIFFERENT"))
+    ok = ok and pre and drafts
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":
             open(EXPECT, "w").write(text)

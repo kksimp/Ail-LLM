@@ -97,6 +97,20 @@ once and handed out with the model. On the synthetic 1.5B-shaped model (4 cloud 
 220-token prompt whose first 200 tokens come from a file reaches its first token in 2.6 s
 instead of 14.5 s. A file takes 16 bytes per float: 112 KiB per position for that shape.
 
+## Drafts
+
+`--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
+the code an edit will mostly keep, a previous answer. `--lookup` (server: `"lookup": true`)
+drafts from repeats instead: the tokens that followed the last earlier occurrence of the
+most recent ones. Drafted tokens are fed as one block and the model's own choices are read
+from it; the first that differs from the draft throws the rest of the block away. Because a
+token in a block gets the same bits as a token alone, the output is the output of plain
+decoding, greedy or sampled with a seed (`./run.sh samebits` checks it), so a draft can
+only change the time. On the synthetic 1.5B-shaped model (4 cloud cores, under load), 100
+tokens with a right draft took 12.6 s against 30.9 s, and 25.2 s with a draft right for
+the first half. A block has a fixed cost of several steps today, so drafts are off unless
+asked for and blocks start at 32 tokens ([src/llm/spec.ail](src/llm/spec.ail)).
+
 ## Serve
 
 `serve` keeps the model, tokenizer and KV cache loaded for an editor that sends nearly the
@@ -139,6 +153,7 @@ src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
 src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256
+src/llm/spec.ail       drafts: guessed tokens fed as a block, kept while the model agrees
 src/llm/tok.ail        byte-level BPE tokenizer: pre-tokenizer, BPE over token ids
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
