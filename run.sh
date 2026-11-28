@@ -7,6 +7,7 @@
 #   ./run.sh check MODEL_DIR               compare with the NumPy reference
 #   ./run.sh serve MODEL_DIR [--http ADDR] resident engine: JSON lines on stdin/stdout
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
+#   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
 #   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
 # Set AIL=/path/to/ail to use an AIL you already have.
@@ -54,7 +55,7 @@ build() {
 cmd="${1:-}"
 case "$cmd" in
     "" | -h | --help)
-        sed -n '2,12p' "$0"
+        sed -n '2,13p' "$0"
         ;;
     build)
         build
@@ -69,6 +70,11 @@ case "$cmd" in
         build
         shift
         exec python3 tools/trace.py "$exe" "$@"
+        ;;
+    samebits)
+        build
+        shift
+        exec python3 tools/samebits.py "$exe" "$@"
         ;;
     check)
         build
