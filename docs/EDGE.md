@@ -49,7 +49,7 @@ Do first: 4 (a test), then 1 and the measurement for 2 and 11. They need nothing
 | # | State |
 |---|---|
 | 1 | Built: `--save-cache`, `--load-cache`, `serve --prefix` (`src/llm/kvfile.ail`). A file's own hash is the same on every machine. Next: a content-addressed store ([RESEARCH.md](RESEARCH.md) section 2) |
-| 2 | Built, off unless asked for: `--draft`, `--lookup` (`src/llm/spec.ail`). 2.4x with a right draft on the synthetic model, same tokens, greedy and seeded sampling. Acceptance on real output not measured |
+| 2 | Built, off unless asked for: `--draft`, `--lookup` (`src/llm/spec.ail`). 2.4x with a right draft on the synthetic model, same tokens, greedy and seeded sampling. Acceptance on real output not measured. With the integer kernel a second token in a pass costs 16% (kksimp/ail#1653), so drafts pay from about 20% acceptance |
 | 3 | Filed: kksimp/ail#1637 (the checker as a library) |
 | 4 | Test built: `./run.sh samebits`. PC and Mac runs to do |
 | 5 | Filed: kksimp/ail#1638, #1650. Corrected: Metal does not guarantee CPU-equal float adds even with fast math off, so the kernel carries integers in f32 below 2^24 (exact under any order) and the glue needs a device probe |
