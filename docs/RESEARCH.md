@@ -258,6 +258,29 @@ Prefill reaches 500 to 800 tok/s with a tile matmul (#1651).
 | Cold first token | read-ahead in graph order while the prompt is tokenized (kksimp/ail#1645) |
 | Server | interactive requests pre-empt bulk ones at a token boundary |
 
+## 6. Disk: does AIL reach the drive's speed?
+
+Asked by the owner. An 868 MB file on the cloud disk, page cache dropped before each cold
+run; C baselines beside each (details and programs in kksimp/ail#1663).
+
+| Path | AIL, cold | C, cold | Verdict |
+|---|---|---|---|
+| `fs.map`, every page touched (how ail-llm loads weights) | 2.2 to 2.6 GB/s | 2.1 to 2.7 (mmap) | at C's speed |
+| `fs.read_range`, 4 MB at a time | 2.8 GB/s | 2.9 to 3.1 (`read`) | at the disk |
+| `fs.read_bytes`, file under 1 GiB | 1.4 to 1.7 GB/s | 2.0 to 2.1 | close |
+| `fs.read_bytes`, 2.6 GB file | 0.60 to 0.64 GB/s, 4.5 GB resident | 1.7 to 1.8 | AIL: 2.8x |
+| `file.Reader.read`, 1 MiB chunks | 0.71 to 0.75 GB/s | 2.9 to 3.1 | AIL: 4x |
+| `fs.write_bytes`, one buffer (no fsync) | 0.95 GB/s | 1.65 to 2.1 | AIL: 2x |
+| bytes to floats, `f64_le` per element (warm) | 0.8 GB/s | a memory copy | AIL |
+
+ail-llm's own paths: the weights are mapped, and a cold first token costs 0.27 s more than
+a warm one for the 868 MB file, which is the file at about 3 GB/s, so loading a model is
+at the disk already. The tokenizer table is mapped too. The one slow path is a prefix cache
+file: it decodes at about 0.8 GB/s and encodes at 0.7, where the disk gives 3; that is
+bulk byte-to-float conversion, filed with the rest. Parallel `pread` reaches 3.5 to 3.9
+GB/s here against 2.2 to 2.7 for any mmap, so page hints or a reading helper could add up
+to 40% to a cold load (kksimp/ail#1645); to be measured on the Mac's SSD.
+
 ## Order of work
 
 In ail-llm now, needing nothing from AIL: reused prefill buffers; the

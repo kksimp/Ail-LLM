@@ -137,6 +137,7 @@ From the research round ([docs/RESEARCH.md](../docs/RESEARCH.md)), all on kksimp
 | #1650 | GPU float semantics (fast math is on today), a device probe, calls in kernels |
 | #1651 | GPU SIMD-group reductions, tile matmul, no-copy slices, warm pipelines, f16 storage |
 | #1652 | `hash.sha256` at 119 MB/s |
+| #1663 | file I/O under disk speed: `file.Reader` 4x, `fs.read_bytes` over 1 GiB 2.8x, writes 2x, bytes to floats under 1 GB/s |
 | #1653 | integer block product with tokens in the lanes: 8 tokens in one pass cost 2.5 passes |
 
 ## How to repeat
