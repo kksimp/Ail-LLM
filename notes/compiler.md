@@ -222,3 +222,112 @@ bits (`|xi| <= 2^31 / (255 * 64)`). pack_x instead scales the group's sum of
 `|x|` to `2^31 / 255`, the bound the lane sums need; on the benchmark's input
 (uniform values with one outlier of 20x in 97) the largest output error fell
 from 2.3e-5 to 1.4e-6 of the largest output. Both kernels use it.
+
+## 9. The GPU offload (`--accel`, AIL ADR 1319/1322, kksimp/ail#1599)
+
+Lane H, 2026-11-28, AIL main 497a8b44 on x86-64 Linux, so nothing here has run
+on Metal yet. What offloads, read from `compiler/mir/lower_gpu.ail` and
+`compiler/msl/msl.ail`: a comprehension `[f(a, b, i) par for i in 0..n]` with one
+`par` clause, a range from 0 whose end is a name, a field or a literal, every
+argument a name, `p.field` or an integer literal, and `f` returning `float`
+with a body in the MSL subset (no calls, `bytes` loads `u8 u16_le u32_le
+i32_le` only, lists only as `List[float]` reads, scalar struct fields as
+constants, operands of one type). The host (`compiler/rt/native/gpu.ail`)
+declines under 256 threads, without Metal, or when anything fails, and the CPU
+comprehension runs instead.
+
+ail-llm's shape (`src/llm/quant.ail`): `qmul` runs `[qdot4(d, m, bf, i, x, xs,
+nt) par for i in 0..n]` (and `qdot8`), element `i` being output `i / nt` of
+token `i % nt`, so one kernel serves matvec (`nt` 1) and the prefill matmul.
+`QLin.accel` (set from `AIL_LLM_ACCEL=1` at load) picks it; the default build
+and `accel` false keep the integer kernels, so `./run.sh check` is unchanged.
+`ail gpu-msl src/llm/quant.ail` prints `qmul_qdot40: offloaded` and
+`qmul_qdot81: offloaded`; `AIL_ACCEL=1 ail build` embeds `k_qdot4` and `k_qdot8`,
+and with `AIL_PAR_LOG=1` every matvec and matmul logs `gpu: k_qdot4, N threads
+-> the CPU (declined: no Metal ...)` on Linux (N = 256, 1536, 8960, 151936 per
+token; 9216 and 53760 for a 6-token prompt block). The CPU fallback of that
+build (f64) gave the same greedy tokens as the default build on both test models.
+
+Kernel arguments: `_out`, `bf` (the 65536-entry bf16 table, as f32, kept),
+`x`, `xs` (f32 per call), `d` (the mapped weights file, copied once into one
+Metal buffer and kept), the constants `m_boff m_cols m_group m_soff m_woff nt`.
+
+### Blockers and costs, smallest examples
+
+1. **The CPU kernel cannot be the GPU kernel.** row4/row8 use `d.i64_le` and the
+   packed `List[int]` of pack_x. `i64_le` is not in the bytes subset, and the
+   lowering takes only `List[float]` buffers (`p.ty != "float"` in
+   `gpu_offload`), although `ail gpu-msl` emits a kernel for an int list:
+
+   ```ail
+   fn row3(d bytes, r int, pk List[int]) float
+       pk[r].to_float()
+   # ail gpu-msl: offloaded; the lowering: not offloaded (int list)
+   fn row4(d bytes, r int, x List[float]) float
+       v := d.i64_le(8 * r)
+       (v & 15).to_float() * x[r]
+   # not offloaded: the method `i64_le` on bytes
+   ```
+
+   So the GPU build runs a float kernel (dequantize in float), whose results
+   differ from the CPU build's in rounding (f32). That is why the accel build
+   has its own check mode (below).
+2. **All integer math is `long`.** Every index, counter and loaded word is MSL
+   `long`; Apple GPUs have no 64-bit integer ALU, so each `+ * >> &` on them is
+   several 32-bit ops. A kernel cannot opt into 32 bits: a sized-int local is
+   rejected by both sides:
+
+   ```ail
+   fn row(d bytes, r int, x List[float]) float
+       v := d.u32_le(4 * r).to_u32()
+       (v & 15).to_float() * x[r]
+   # ail check: error[expr.name.1]: `u32` has no method `bit_and`
+   # ail gpu-msl: not offloaded: the method `to_u32`
+   ```
+
+   Ask: emit `int`/`uint` for values the emitter can bound (loop counters
+   under a 32-bit `_n`, byte offsets under the buffer length), or allow `u32`
+   bit operations and `to_u32`/`to_i32` in AIL and the subset.
+3. **Byte loads are assembled from single bytes.** `ld_u32_le` does four
+   `uchar` loads, shifts and ors in `long`. A `device const uint*` view of the
+   same buffer (offset known to be a multiple of 4, as `at` is here) would be
+   one load.
+4. **One thread per output, no cooperation.** Each thread walks a whole row
+   (1536 or 8960 weights) alone, and neighbouring threads read addresses a row
+   apart, so loads do not coalesce. A matvec on a GPU wants a SIMD-group per
+   row (32 threads splitting the row, then `simd_sum`). The subset has no way to
+   say that; the comprehension shape fixes one thread per element.
+5. **One synchronous dispatch per comprehension.** `gpu_run` commits and
+   `waitUntilCompleted` each call, converts `x` to f32 and the result back, and
+   hashes `bf` (every 8th of 65536 words) to find its kept buffer. ail-llm's
+   decode step makes 7 x 28 + 1 = 197 such calls per token (matvecs runs its
+   matrices one by one on this path). Batching several kernels in one command
+   buffer, or keeping activations on the GPU between kernels, is what mlx does.
+6. **Kept-buffer cache and activations.** A `List[float]` of 4096 elements or
+   more is kept by (address, length, hash of every eighth word). ail-llm's
+   activations are that long (8960 for down_proj, `1536 * nt` in prefill), so
+   each new one takes a table slot (512, shared with the weights) until it is
+   full, and a new activation at a recycled address that agrees on every eighth
+   word would reuse a stale buffer. Ask: keep only lists the program marks
+   constant, or compare the whole contents.
+7. **Memory.** `d` (the mmap of model.safetensors, 0.9 GB at 4-bit, 1.7 GB at
+   8-bit) is copied into a new Metal buffer, so the weights are resident twice;
+   ADR 1319 lists no-copy buffers from `fs.map` as next.
+8. Small: `ail build --accel` is a usage error (only `ail run` parses
+   `--accel`); `AIL_ACCEL=1 ail build` works and is what run.sh uses.
+   `ail gpu-msl` lists comprehensions only in `let` and expression statements,
+   not in `return [..]`, and matches the loop parameter by name, so qmul
+   binds the result with `y := if ..` and names its loop variable `i` as
+   the kernel's parameter.
+
+### Mac run
+
+`./run.sh --accel build` builds `build/ail-llm-accel` (`AIL_ACCEL=1`), and
+`./run.sh --accel MODEL_DIR "prompt"`, `--accel bench`, `--accel check` run it
+with `AIL_LLM_ACCEL=1`; `AIL_PAR_LOG=1` shows each dispatch (`-> the GPU`).
+`./run.sh --accel check MODEL_DIR` compares ids exactly and greedy tokens
+exactly up to the first token where the NumPy reference's top two logits are
+closer than `ACCEL_MARGIN` (0.25); the GPU may pick the other one there, and
+the rest of that generation is not compared ("all within margin"). The CPU
+check is unchanged. A logits comparison (`--logits FILE` against the
+reference's logits, relative tolerance) would be the stricter next step.

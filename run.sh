@@ -8,10 +8,23 @@
 #   ./run.sh serve MODEL_DIR [--http ADDR] resident engine: JSON lines on stdin/stdout
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
+#   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
 # Set AIL=/path/to/ail to use an AIL you already have.
 set -euo pipefail
 cd "$(dirname "$0")"
 pin="$(cat .ail-version)"
+
+# --accel: the matrix kernels in their GPU shape (quant.ail, qdot4), built with AIL's
+# `accel` offload, which runs them as Metal kernels on macOS and on the CPU elsewhere.
+# Results differ from the CPU build by f32 rounding, so `check` compares within a margin.
+exe=build/ail-llm
+accel=
+if [ "${1:-}" = --accel ]; then
+    accel=1
+    exe=build/ail-llm-accel
+    export AIL_LLM_ACCEL=1
+    shift
+fi
 
 ail_bin() {
     if [ -n "${AIL:-}" ]; then echo "$AIL"; return; fi
@@ -28,9 +41,13 @@ ail_bin() {
 build() {
     mkdir -p build
     local src_new
-    src_new="$(find src -name '*.ail' -newer build/ail-llm 2>/dev/null | head -1 || true)"
-    if [ ! -x build/ail-llm ] || [ -n "$src_new" ] || [ .ail-version -nt build/ail-llm ]; then
-        "$(ail_bin)" build src/main.ail -o build/ail-llm >&2
+    src_new="$(find src -name '*.ail' -newer "$exe" 2>/dev/null | head -1 || true)"
+    if [ ! -x "$exe" ] || [ -n "$src_new" ] || [ .ail-version -nt "$exe" ]; then
+        if [ -n "$accel" ]; then
+            AIL_ACCEL=1 "$(ail_bin)" build src/main.ail -o "$exe" >&2
+        else
+            env -u AIL_ACCEL "$(ail_bin)" build src/main.ail -o "$exe" >&2
+        fi
     fi
 }
 
@@ -41,24 +58,24 @@ case "$cmd" in
         ;;
     build)
         build
-        echo "built build/ail-llm" >&2
+        echo "built $exe" >&2
         ;;
     bench)
         build
         shift
-        exec tools/bench/bench.sh "$@"
+        AIL_LLM_BIN="$exe" exec tools/bench/bench.sh "$@"
         ;;
     trace)
         build
         shift
-        exec python3 tools/trace.py build/ail-llm "$@"
+        exec python3 tools/trace.py "$exe" "$@"
         ;;
     check)
         build
-        exec tools/check.sh "${2:?MODEL_DIR}"
+        exec tools/check.sh "${2:?MODEL_DIR}" ${accel:+--accel}
         ;;
     *)
         build
-        exec build/ail-llm "$@"
+        exec "$exe" "$@"
         ;;
 esac

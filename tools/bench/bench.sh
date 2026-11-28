@@ -9,6 +9,7 @@
 #   MLX_PY=/path/to/python   a Python with mlx-lm (default ~/ail-train-work/venv/bin/python if present)
 #   LLAMA_CLI=/path/to/llama-cli and GGUF=/path/to/model.gguf   for llama.cpp
 #   REPS=3                   runs per engine (the median is reported)
+#   AIL_LLM_BIN=build/ail-llm-accel   the GPU build (./run.sh --accel bench)
 # Writes results/bench-HOST-DATE.md and prints it.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -48,6 +49,10 @@ PY
 
 median() { sort -n | awk '{a[NR] = $1} END {if (NR == 0) print "-"; else print a[int((NR + 1) / 2)]}'; }
 
+ail_bin="${AIL_LLM_BIN:-build/ail-llm}"
+ail_label="ail-llm (CPU, pure AIL)"
+[ "$ail_bin" = build/ail-llm ] || ail_label="ail-llm (--accel, pure AIL)"
+
 rows=()
 row() { rows+=("| $1 | $2 | $3 | $4 | $5 | $6 |"); }
 
@@ -55,14 +60,14 @@ row() { rows+=("| $1 | $2 | $3 | $4 | $5 | $6 |"); }
 bench_ail() {
     local w=() pp=() ft=() tg=() m=()
     for _ in $(seq "$reps"); do
-        read -r wall rss < <(timed build/bench/ail.out build/ail-llm "$model" "$prompt" -n "$n" --quiet)
+        read -r wall rss < <(timed build/bench/ail.out "$ail_bin" "$model" "$prompt" -n "$n" --quiet)
         line="$(grep '^load' build/bench/ail.out.err)"
         w+=("$wall"); m+=("$rss")
         pp+=("$(sed -E 's/.*tok in [0-9]+ ms \(([0-9.]+|-) tok\/s\) \| first.*/\1/' <<< "$line")")
         ft+=("$(sed -E 's/.*first token at ([0-9]+) ms.*/\1/' <<< "$line")")
         tg+=("$(sed -E 's/.*generated [0-9]+ tok in [0-9]+ ms \(([0-9.]+|-) tok\/s\).*/\1/' <<< "$line")")
     done
-    row "ail-llm (CPU, pure AIL)" "$(printf '%s\n' "${w[@]}" | median)" "$(printf '%s\n' "${ft[@]}" | median)" \
+    row "$ail_label" "$(printf '%s\n' "${w[@]}" | median)" "$(printf '%s\n' "${ft[@]}" | median)" \
         "$(printf '%s\n' "${pp[@]}" | median)" "$(printf '%s\n' "${tg[@]}" | median)" "$(printf '%s\n' "${m[@]}" | median)"
 }
 

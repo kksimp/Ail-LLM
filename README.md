@@ -21,7 +21,14 @@ architectures, the server and speed work come next; Windows comes last.
 ./run.sh serve MODEL_DIR                         # resident engine: JSON lines on stdin/stdout
 ./run.sh serve MODEL_DIR --http 127.0.0.1:8080   # POST /v1/completions
 ./run.sh trace MODEL_DIR                         # keystroke trace: prefix reuse against fresh runs
+./run.sh --accel MODEL_DIR "fn fib(n int) int"   # the GPU build (macOS, experimental)
 ```
+
+`--accel` before any command uses `build/ail-llm-accel`: the matrix kernels in the float
+shape that AIL's `accel` offload runs as Metal kernels on macOS (on the CPU elsewhere), see
+[notes/compiler.md](notes/compiler.md) section 9. Its results differ from the CPU build by
+`f32` rounding, so `./run.sh --accel check MODEL_DIR` allows a different token where the
+reference's top two logits are within `ACCEL_MARGIN` (0.25).
 
 Generation is greedy unless `--sample` or any sampling flag is given (`--temp T`, `--top-k K`,
 `--top-p P`, `--min-p P`, `--repeat-penalty R`, `--seed S`). Then the values not given come
