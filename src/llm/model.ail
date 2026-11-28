@@ -36,20 +36,79 @@ pub struct Model
     norm List[float]
     inv_freq List[float]
 
-## The KV cache of one generation: per layer, `pos` positions of
-## `n_kv * hd` keys and values.
+## Positions per KV block.
+KV_BLOCK := 16
+
+## The keys and values of up to `KV_BLOCK` positions of one layer, `w` floats
+## each. A full block never changes again, so caches share it: a copy of a
+## `Cache` copies only the lists of references, and the engine's saved caches
+## hold one copy of the prefix they have in common. A block that is not full
+## belongs to one cache alone (`truncate` and `sealed` copy it), since only
+## that one appends to it.
+pub struct KvBlock
+    k List[float]
+    v List[float]
+
+## The KV cache of one generation: per layer, `pos` positions of `w = n_kv * hd`
+## keys and values, in blocks of `KV_BLOCK` positions.
 pub struct Cache
-    k List[List[float]]
-    v List[List[float]]
+    kv List[List[ref KvBlock]]
+    w int
     pub pos int
 
 pub fn new_cache(m Model) Cache
-    Cache(k: [List[float]() for _a in 0..m.cfg.n_layers], v: [List[float]() for _b in 0..m.cfg.n_layers], pos: 0)
+    Cache(kv: [List[ref KvBlock]() for _a in 0..m.cfg.n_layers], w: m.cfg.n_kv * m.cfg.hd, pos: 0)
+
+## Appends one position's keys `k` and values `v` (`w` floats each) to a
+## layer's blocks.
+fn kv_push(mut bs List[ref KvBlock], k List[float], v List[float], w int)
+    if bs.is_empty() or bs[bs.len() - 1].k.len() == KV_BLOCK * w
+        bs.push(ref KvBlock(k: List[float](), v: List[float]()))
+    b := bs[bs.len() - 1]
+    b.k.extend(k)
+    b.v.extend(v)
+
+## A new block holding the first `n` positions of `b`.
+fn block_head(b ref KvBlock, n int, w int) ref KvBlock
+    ref KvBlock(k: b.k[0..n * w], v: b.v[0..n * w])
+
+## Cuts the cache back to its first `n` positions.
+pub fn truncate(mut c Cache, n int)
+    requires n >= 0 and n <= c.pos
+    if n == c.pos
+        return
+    nb := (n + KV_BLOCK - 1) / KV_BLOCK
+    r := n % KV_BLOCK
+    for li in 0..c.kv.len()
+        mut bs := c.kv[li][0..nb]
+        if r != 0
+            bs[nb - 1] = block_head(bs[nb - 1], r, c.w)
+        c.kv[li] = bs
+    c.pos = n
+
+## A copy of `c` that shares no block either may append to: its last block,
+## when not full, is copied.
+pub fn sealed(c Cache) Cache
+    mut out := c
+    r := c.pos % KV_BLOCK
+    if r != 0
+        for li in 0..out.kv.len()
+            last := out.kv[li].len() - 1
+            out.kv[li][last] = block_head(c.kv[li][last], r, c.w)
+    out
 
 fn need(h Map[str, TensorInfo], name str) TensorInfo ! Fail
     h.get(name) else return Fail(msg: "missing tensor {name}")
 
-fn qlin(d bytes, bf List[float], h Map[str, TensorInfo], name str, bits int, group int, accel bool) QLin ! Fail
+fn qlin(
+    d bytes,
+    bf List[float],
+    h Map[str, TensorInfo],
+    name str,
+    bits int,
+    group int,
+    accel bool,
+) QLin ! Fail
     w := need(h, "{name}.weight")?
     s := need(h, "{name}.scales")?
     b := need(h, "{name}.biases")?
@@ -60,8 +119,17 @@ fn qlin(d bytes, bf List[float], h Map[str, TensorInfo], name str, bits int, gro
     mut bias := List[float]()
     if lb := h.get("{name}.bias")
         bias = bf16_list(d, bf, lb.off, rows)
-    QLin(woff: w.off, soff: s.off, boff: b.off, rows: rows, cols: cols, bits: bits, group: group, bias: bias,
-        accel: accel)
+    QLin(
+        woff: w.off,
+        soff: s.off,
+        boff: b.off,
+        rows: rows,
+        cols: cols,
+        bits: bits,
+        group: group,
+        bias: bias,
+        accel: accel,
+    )
 
 fn vec(d bytes, bf List[float], h Map[str, TensorInfo], name str) List[float] ! Fail
     t := need(h, name)?
@@ -83,11 +151,20 @@ fn read_config(dir str) Config ! Fail
         eos.push(one)
     for e in c.arr("eos_token_id") else []
         eos.push(e.as_int() else -1)
-    Config(dim: dim, n_layers: c.int("num_hidden_layers") else 0, n_heads: heads,
-        n_kv: c.int("num_key_value_heads") else heads, hd: dim / heads,
-        ffn: c.int("intermediate_size") else 0, vocab: c.int("vocab_size") else 0,
-        eps: c.num("rms_norm_eps") else 0.000001, theta: theta,
-        bits: q.int("bits") else 4, group: q.int("group_size") else 64, eos: eos)
+    Config(
+        dim: dim,
+        n_layers: c.int("num_hidden_layers") else 0,
+        n_heads: heads,
+        n_kv: c.int("num_key_value_heads") else heads,
+        hd: dim / heads,
+        ffn: c.int("intermediate_size") else 0,
+        vocab: c.int("vocab_size") else 0,
+        eps: c.num("rms_norm_eps") else 0.000001,
+        theta: theta,
+        bits: q.int("bits") else 4,
+        group: q.int("group_size") else 64,
+        eos: eos,
+    )
 
 ## Maps `dir/model.safetensors` and reads its config. Nothing is copied but the
 ## small vectors (norms, biases). `AIL_LLM_ACCEL=1` picks the float kernels
@@ -115,15 +192,24 @@ pub fn load(dir str) Model ! Fail
             up: qlin(d, bf, h, "{p}.mlp.up_proj", cfg.bits, cfg.group, accel)?,
             down: qlin(d, bf, h, "{p}.mlp.down_proj", cfg.bits, cfg.group, accel)?,
             ln1: vec(d, bf, h, "{p}.input_layernorm.weight")?,
-            ln2: vec(d, bf, h, "{p}.post_attention_layernorm.weight")?))
+            ln2: vec(d, bf, h, "{p}.post_attention_layernorm.weight")?,
+        ))
     embed := qlin(d, bf, h, "model.embed_tokens", cfg.bits, cfg.group, accel)?
     mut head := embed
     if h.contains("lm_head.weight")
         head = qlin(d, bf, h, "lm_head", cfg.bits, cfg.group, accel)?
     half := cfg.hd / 2
     inv := [1.0 / cfg.theta.pow(2.0 * i.to_float() / cfg.hd.to_float()) for i in 0..half]
-    Model(cfg: cfg, d: d, bf: bf, layers: layers, embed: embed, head: head,
-        norm: vec(d, bf, h, "model.norm.weight")?, inv_freq: inv)
+    Model(
+        cfg: cfg,
+        d: d,
+        bf: bf,
+        layers: layers,
+        embed: embed,
+        head: head,
+        norm: vec(d, bf, h, "model.norm.weight")?,
+        inv_freq: inv,
+    )
 
 fn rms(x List[float], w List[float], eps float) List[float]
     mut ss := 0.0
@@ -142,13 +228,19 @@ fn rope(mut v List[float], nh int, hd int, cs List[float], sn List[float])
             v[b + i] = a * cs[i] - c * sn[i]
             v[b + i + half] = c * cs[i] + a * sn[i]
 
-## One query head's attention over positions `0..n`.
-fn head_out(q List[float], kc List[float], vc List[float], n int, h int, rep int, nkv int, hd int) List[float]
-    kvh := h / rep
-    scale := 1.0 / hd.to_float().sqrt()
-    qb := h * hd
-    mut sc := List[float]()
-    mut mx := -1.0e300
+## Pushes to `sc` the scores of the query head at `qb` (KV head `kvh`)
+## against the first `n` positions of a block's keys `kc`.
+fn block_scores(
+    mut sc List[float],
+    q List[float],
+    qb int,
+    kc List[float],
+    n int,
+    kvh int,
+    nkv int,
+    hd int,
+    scale float,
+)
     for t in 0..n
         b := (t * nkv + kvh) * hd
         mut s := 0.0
@@ -156,6 +248,37 @@ fn head_out(q List[float], kc List[float], vc List[float], n int, h int, rep int
             s += q[qb + i] * kc[b + i]
         s *= scale
         sc.push(s)
+
+## Adds to `out` the values of a block's first `n` positions, weighted by
+## `sc[t0 + t] / sum`.
+fn block_mix(
+    mut out List[float],
+    sc List[float],
+    t0 int,
+    sum float,
+    vc List[float],
+    n int,
+    kvh int,
+    nkv int,
+    hd int,
+)
+    for t in 0..n
+        w := sc[t0 + t] / sum
+        b := (t * nkv + kvh) * hd
+        for i in 0..hd
+            out[i] += w * vc[b + i]
+
+## One query head's attention over positions `0..n`.
+fn head_out(q List[float], bs List[ref KvBlock], n int, h int, rep int, nkv int, hd int) List[float]
+    kvh := h / rep
+    scale := 1.0 / hd.to_float().sqrt()
+    qb := h * hd
+    nb := (n + KV_BLOCK - 1) / KV_BLOCK
+    mut sc := List[float]()
+    for j in 0..nb
+        block_scores(mut sc, q, qb, bs[j].k, KV_BLOCK.min(n - j * KV_BLOCK), kvh, nkv, hd, scale)
+    mut mx := -1.0e300
+    for s in sc
         if s > mx
             mx = s
     mut sum := 0.0
@@ -164,14 +287,29 @@ fn head_out(q List[float], kc List[float], vc List[float], n int, h int, rep int
         sc[t] = e
         sum += e
     mut out := [0.0 for _i in 0..hd]
-    for t in 0..n
-        w := sc[t] / sum
-        b := (t * nkv + kvh) * hd
-        for i in 0..hd
-            out[i] += w * vc[b + i]
+    for j in 0..nb
+        block_mix(
+            mut out,
+            sc,
+            j * KV_BLOCK,
+            sum,
+            bs[j].v,
+            KV_BLOCK.min(n - j * KV_BLOCK),
+            kvh,
+            nkv,
+            hd,
+        )
     out
 
-fn layer_fwd(m Model, l Layer, x List[float], mut kc List[float], mut vc List[float], pos int, cs List[float], sn List[float]) List[float]
+fn layer_fwd(
+    m Model,
+    l Layer,
+    x List[float],
+    mut kv List[ref KvBlock],
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[float]
     cfg := m.cfg
     h := rms(x, l.ln1, cfg.eps)
     qkv := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
@@ -180,15 +318,14 @@ fn layer_fwd(m Model, l Layer, x List[float], mut kc List[float], mut vc List[fl
     v := qkv[2]
     rope(mut q, cfg.n_heads, cfg.hd, cs, sn)
     rope(mut k, cfg.n_kv, cfg.hd, cs, sn)
-    kc.extend(k)
-    vc.extend(v)
+    kv_push(mut kv, k, v, cfg.n_kv * cfg.hd)
     rep := cfg.n_heads / cfg.n_kv
     # Below about 128 positions a pool dispatch costs more than the heads.
     n := pos + 1
     heads := if n >= 128
-        [head_out(q, kc, vc, n, hh, rep, cfg.n_kv, cfg.hd) par for hh in 0..cfg.n_heads]
+        [head_out(q, kv, n, hh, rep, cfg.n_kv, cfg.hd) par for hh in 0..cfg.n_heads]
     else
-        [head_out(q, kc, vc, n, hh, rep, cfg.n_kv, cfg.hd) for hh in 0..cfg.n_heads]
+        [head_out(q, kv, n, hh, rep, cfg.n_kv, cfg.hd) for hh in 0..cfg.n_heads]
     att := heads.flatten()
     o := matvec(m.d, l.o, m.bf, att)
     x2 := [x[i] + o[i] for i in 0..cfg.dim]
@@ -207,7 +344,7 @@ pub fn step(m Model, mut c Cache, tok int) List[float]
     sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
     mut x := dequant_row(m.d, m.embed, m.bf, tok)
     for li in 0..m.cfg.n_layers
-        x = layer_fwd(m, m.layers[li], x, mut c.k[li], mut c.v[li], pos, cs, sn)
+        x = layer_fwd(m, m.layers[li], x, mut c.kv[li], pos, cs, sn)
     c.pos += 1
     matvec(m.d, m.head, m.bf, rms(x, m.norm, m.cfg.eps))
 

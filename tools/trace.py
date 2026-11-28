@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Keystroke trace for `ail-llm serve`: the prefix-reuse engine against fresh runs.
 
-Takes the first CHARS characters of an AIL file as the prompt, then 20 requests
+Takes the first CHARS characters of FILE (AIL source; default
+tools/trace-prompt.txt, a frozen copy so that source edits do not change the
+trace's prompts) as the prompt, then 20 requests
 that each add 1 to 5 characters of the file's continuation at the end, then 5
 that change one character in the middle, then 3 undos of those edits. Every
 request goes to one resident
@@ -83,7 +85,7 @@ def main():
     if len(pos) < 2:
         sys.exit(__doc__)
     binary, model = pos[0], pos[1]
-    path = pos[2] if len(pos) > 2 else "src/llm/model.ail"
+    path = pos[2] if len(pos) > 2 else "tools/trace-prompt.txt"
     reqs = requests(open(path, encoding="utf-8").read(), chars)
 
     srv = subprocess.Popen([binary, "serve", model], stdin=subprocess.PIPE,

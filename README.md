@@ -77,7 +77,10 @@ through the one-token path, which is faster for so few than a block. The engine 
 up to four earlier caches (at most 4096 positions together, 112 KiB per position for a
 28-layer model with two 128-wide KV heads), saved whenever a request would throw away 32
 positions or more, so an undo after a mid-prompt edit, or a request from another file,
-reuses its old prefix. Greedy output is identical to a fresh run (`./run.sh trace` checks it).
+reuses its old prefix. The cache is kept in blocks of 16 positions, and caches share the
+full blocks of the prefix they have in common, so a saved cache costs only the positions
+after the point where it differs. Greedy output is identical to a fresh run (`./run.sh trace`
+checks it).
 
 One JSON object per line on standard input:
 
@@ -116,6 +119,7 @@ tools/ref/ref.py       NumPy reference forward pass (test oracle only)
 tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX does
 tools/check.sh         checks tokens and generations against the reference
 tools/trace.py         keystroke trace: serve against fresh runs, timings and equality
+tools/trace-prompt.txt the trace's fixed prompt text
 ```
 
 ## Licence
