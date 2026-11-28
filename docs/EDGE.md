@@ -44,6 +44,24 @@ payoff appears once built.
 
 Do first: 4 (a test), then 1 and the measurement for 2 and 11. They need nothing from AIL.
 
+## Status, 2026-11-28 (later the same day)
+
+| # | State |
+|---|---|
+| 1 | Built: `--save-cache`, `--load-cache`, `serve --prefix` (`src/llm/kvfile.ail`). A file's own hash is the same on every machine. Next: a content-addressed store ([RESEARCH.md](RESEARCH.md) section 2) |
+| 2 | Built, off unless asked for: `--draft`, `--lookup` (`src/llm/spec.ail`). 2.4x with a right draft on the synthetic model, same tokens, greedy and seeded sampling. Acceptance on real output not measured |
+| 3 | Filed: kksimp/ail#1637 (the checker as a library) |
+| 4 | Test built: `./run.sh samebits`. PC and Mac runs to do |
+| 5 | Filed: kksimp/ail#1638, #1650. Corrected: Metal does not guarantee CPU-equal float adds even with fast math off, so the kernel carries integers in f32 below 2^24 (exact under any order) and the glue needs a device probe |
+| 6 | Filed: kksimp/ail#1639 |
+| 7 | Filed: kksimp/ail#1640, and #1648 for worker counts and core classes |
+| 8 | Filed: kksimp/ail#1641 |
+| 9 | Filed: kksimp/ail#1632 item 3, with the other families' functions added |
+| 10 | Filed: kksimp/ail#1642 |
+| 11 | Mostly refuted: break-even is 50% zeros, not 30%, and synthetic SwiGLU gives 7 to 16% at 8 bits. One measurement on the real model left |
+| 12 | Held back: tied to one model, which the owner ruled out as a direction |
+| 13 | Narrowed: bounds from the weights' high bits fail (100% of rows survive); a narrow-activation pass with a bound works but is worth at most half the head |
+
 ## 1. Shipped prefix caches
 
 **What.** The KV cache of a fixed prefix (the system text, the AIL language card, a

@@ -241,7 +241,8 @@ then runs each suite and prints only failures. Each lane adds one suite file und
 3. **GGUF reader.** Files written by `gguf.GGUFWriter` with every metadata type, arrays,
    odd alignments, v2 and v3; the reader's dump must equal `gguf.GGUFReader`'s. Truncated
    and corrupt files must fail with a message, never trap.
-4. **Tiny models** (`tools/ref/gen_tiny.py`). Seeded random weights, 2 layers, dim 64,
+4. **Tiny models** (`tools/ref/gen_tiny.py`). Seeded random weights, 2 layers, dim 64
+   (dim 256 for the K, IQ and TQ formats, whose rows are a multiple of 256 weights),
    vocab 300 to 600, one per family and per option that changes the graph (tied head,
    qkv bias, qk norm, fused qkv, soft cap, sliding window, post norms), each written in
    F32, Q8_0, Q4_0 and, by random valid blocks, the K formats; also as an MLX directory.
@@ -338,8 +339,10 @@ windows, post norms, fused qkv and gate/up. Done when test 5 passes for each opt
 **L10 Engine.** Owns `engine/kv.ail`, `ctx.ail`, `state.ail`. Consumes `arch.forward`,
 `tok`, `sample`. Provides `Context`, `Batch`, `decode`, sequence operations, context
 shift, `generate`, and state save/load. Done when batch decode equals stepwise decode
-on every tiny model, shifting keeps greedy output equal to a recomputed context, and a
-saved state resumes to identical tokens.
+on every tiny model, a shift that recomputes the kept part (or restores it from a prefix
+cache) equals a fresh run on the shifted context, and a saved state resumes to identical
+tokens. (A shift that keeps the old keys and values cannot equal a recomputed context:
+they were computed while the dropped tokens were visible. See [RESEARCH.md](RESEARCH.md).)
 
 **L11 Chat templates.** Owns `chat/template.ail`. Recognises the common formats from
 `tokenizer.chat_template` text (as llama.cpp's built-in list does) and formats

@@ -170,7 +170,8 @@ tools/samebits.py      same-bits test: logits and tokens of a tiny built-in mode
 tools/synth_model.py   a random model with the 1.5B coder model's shapes, for timing without a download
 tools/ceiling/         C reference kernels (measurement only): what the hardware does, for notes/gaps.md
 notes/gaps.md          profile and the list of what ail-llm needs from AIL, with the issues filed
-docs/EDGE.md           ideas where AIL's design gives ail-llm an edge, ranked
+docs/EDGE.md           ideas where AIL's design gives ail-llm an edge, ranked, with their status
+docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
 ```
 
 ## Licence

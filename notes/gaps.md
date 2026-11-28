@@ -117,6 +117,27 @@ to 8 or 16 bits, and `tools/ref/ref.py` with them); 2, dequantize a row block to
 call `matmul`, dropping `group4`/`fold2`/`block_x`; 3, nothing; 5, delete the copies and
 thresholds that work around the vectoriser.
 
+## Filed later the same day
+
+From the research round ([docs/RESEARCH.md](../docs/RESEARCH.md)), all on kksimp/ail:
+
+| Issue | What |
+|---|---|
+| #1637 | the checker as a library |
+| #1638 | integer-result GPU kernels equal to the CPU's without `--accel` |
+| #1639 | value ranges choose lane widths and instructions |
+| #1640 | the runtime picks between forms known to give the same bits |
+| #1641 | back-to-back parallel regions fused |
+| #1642 | rectangular nested lists as one block; comprehension results reuse the destination |
+| #1644 | the collector scans and fully counts `List[float]`: 258 MB live costs 870 MB resident |
+| #1645 | `fs.map`: unmap, lock / advise / drop ranges, a writable shared mapping |
+| #1647 | byte-lane operations or a declarative block dot: one kernel for every quantized format |
+| #1648 | `par`: core classes, worker count per site, chunks claimed from a counter |
+| #1649 | GPU results that stay on the device; one command buffer a pass |
+| #1650 | GPU float semantics (fast math is on today), a device probe, calls in kernels |
+| #1651 | GPU SIMD-group reductions, tile matmul, no-copy slices, warm pipelines, f16 storage |
+| #1652 | `hash.sha256` at 119 MB/s |
+
 ## How to repeat
 
 ```sh
