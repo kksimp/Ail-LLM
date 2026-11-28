@@ -122,6 +122,10 @@ tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX do
 tools/check.sh         checks tokens and generations against the reference
 tools/trace.py         keystroke trace: serve against fresh runs, timings and equality
 tools/trace-prompt.txt the trace's fixed prompt text
+tools/synth_model.py   a random model with the 1.5B coder model's shapes, for timing without a download
+tools/ceiling/         C reference kernels (measurement only): what the hardware does, for notes/gaps.md
+notes/gaps.md          profile and the list of what ail-llm needs from AIL, with the issues filed
+docs/EDGE.md           ideas where AIL's design gives ail-llm an edge, ranked
 ```
 
 ## Licence
