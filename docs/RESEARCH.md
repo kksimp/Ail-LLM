@@ -175,7 +175,7 @@ lengths it is the KV cache and the collector's heap, and it costs no speed.
 | # | Idea | Class | Gain | Speed cost | Needs |
 |---|---|---|---|---|---|
 | 1 | Scalar lists not scanned by the collector, bounded headroom | a | 258 MB of live `List[float]` costs 870 MB resident, 306 MB as `bytes` (measured); a 4,096-position cache can hold 1.6 GB | none | kksimp/ail#1644 |
-| 2 | KV cache in f16 | r | 4x: 115 KB to 29 KB a position; a 7B model at 32k context 7.5 GB to 1.9 GB | none | kksimp/ail#1633; a quality check |
+| 2 | KV cache in f16 | r | 4x: 115 KB to 29 KB a position; a 7B model at 32k context 7.5 GB to 1.9 GB. **Built: `--kv f16`** (opt-in): a five-request serve session ends at 197 MB of heap instead of 832 MB | none measured | AIL's `push_f16_le` and `dot_f16_le` (kksimp/ail#1633, ADR 1331); the quality check on the real model is open |
 | 3 | Every saved cache is a mapped file named by a hash chain of weights and ids | a | saved caches leave the heap (up to 470 MB), are shared between processes, survive restarts, and are dropped free under memory pressure | none until pages are dropped | kksimp/ail#1645; the file format of `kvfile.ail` is the first half |
 | 4 | Reused prefill buffers | a | heap 196 MB to about 30 MB; 70 collections per 200 tokens to about none | negative (8.4% of prefill waits on the allocator) | ail-llm, or kksimp/ail#1642 |
 | 5 | No second copy of the weights for the GPU | a | 0.87 GB; 4.3 GB for a 7B, which otherwise cannot run on 8 GB | none | kksimp/ail#1623, #1651 |

@@ -102,21 +102,28 @@ def main():
     rows = []
     first = " ".join(ids.split()[:100])
     kv = os.path.join(work, "prefix.kv")
+    kv16 = os.path.join(work, "prefix16.kv")
     runs = (
         ("block", ids, []),
         ("stepwise", ids, ["--stepwise"]),
         # A prefix cache of the first 100 ids goes to a file; the last run loads it.
         ("save", first, ["--save-cache", kv]),
         ("prefix", ids, ["--load-cache", kv]),
+        # The half-precision cache (--kv f16): other numbers than the default, but the same
+        # on every machine, on both paths and from its own prefix file.
+        ("f16 block", ids, ["--kv", "f16"]),
+        ("f16 stepwise", ids, ["--kv", "f16", "--stepwise"]),
+        ("f16 save", first, ["--kv", "f16", "--save-cache", kv16]),
+        ("f16 prefix", ids, ["--kv", "f16", "--load-cache", kv16]),
     )
     for label, feed, extra in runs:
-        lf = os.path.join(work, label + ".logits")
+        lf = os.path.join(work, label.replace(" ", "-") + ".logits")
         p = subprocess.run([exe, model, "x", "--ids", feed, "-n", "24", "--quiet", "--logits", lf] + extra,
                            capture_output=True, text=True)
         if p.returncode != 0:
             sys.exit("samebits: ail-llm failed:\n" + p.stderr)
-        if label == "save":
-            rows.append(("prefix file", sha(kv)))
+        if label.endswith("save"):
+            rows.append((label.replace("save", "prefix file"), sha(kv16 if "f16" in label else kv)))
             continue
         gen = [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1]
         rows.append((label + " logits", sha(lf)))
@@ -173,7 +180,9 @@ def main():
     pre = rows[0][1] == rows[5][1] and rows[1][1] == rows[6][1]
     print("fresh run and run from a prefix file: " + ("same bits" if pre else "DIFFERENT"))
     print("plain decoding and decoding with drafts: " + ("same tokens" if drafts else "DIFFERENT"))
-    ok = ok and pre and drafts and served
+    lo = rows[7][1] == rows[9][1] == rows[12][1] and rows[8][1] == rows[10][1] == rows[13][1]
+    print("half-precision cache (--kv f16), block, one-token and prefix file: " + ("same bits" if lo else "DIFFERENT"))
+    ok = ok and pre and drafts and served and lo
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":
             open(EXPECT, "w").write(text)
