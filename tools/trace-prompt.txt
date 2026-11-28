@@ -1,0 +1,215 @@
+# The decoder: pre-norm attention with grouped KV heads and rotary
+# positions, then a SwiGLU MLP, 28 times; tied or separate output head.
+
+pub struct Config
+    pub dim int
+    pub n_layers int
+    pub n_heads int
+    pub n_kv int
+    pub hd int
+    pub ffn int
+    pub vocab int
+    pub eps float
+    pub theta float
+    pub bits int
+    pub group int
+    pub eos List[int]
+
+struct Layer
+    q QLin
+    k QLin
+    v QLin
+    o QLin
+    gate QLin
+    up QLin
+    down QLin
+    ln1 List[float]
+    ln2 List[float]
+
+pub struct Model
+    pub cfg Config
+    d bytes
+    bf List[float]
+    layers List[Layer]
+    embed QLin
+    head QLin
+    norm List[float]
+    inv_freq List[float]
+
+## The KV cache of one generation: per layer, `pos` positions of
+## `n_kv * hd` keys and values.
+pub struct Cache
+    k List[List[float]]
+    v List[List[float]]
+    pub pos int
+
+pub fn new_cache(m Model) Cache
+    Cache(k: [List[float]() for _a in 0..m.cfg.n_layers], v: [List[float]() for _b in 0..m.cfg.n_layers], pos: 0)
+
+fn need(h Map[str, TensorInfo], name str) TensorInfo ! Fail
+    h.get(name) else return Fail(msg: "missing tensor {name}")
+
+fn qlin(d bytes, bf List[float], h Map[str, TensorInfo], name str, bits int, group int) QLin ! Fail
+    w := need(h, "{name}.weight")?
+    s := need(h, "{name}.scales")?
+    b := need(h, "{name}.biases")?
+    if w.dtype != "U32" or s.dtype != "BF16" or b.dtype != "BF16"
+        return Fail(msg: "{name}: expected U32 weights and BF16 scales and biases")
+    rows := w.shape[0]
+    cols := w.shape[1] * (32 / bits)
+    mut bias := List[float]()
+    if lb := h.get("{name}.bias")
+        bias = bf16_list(d, bf, lb.off, rows)
+    QLin(woff: w.off, soff: s.off, boff: b.off, rows: rows, cols: cols, bits: bits, group: group, bias: bias)
+
+fn vec(d bytes, bf List[float], h Map[str, TensorInfo], name str) List[float] ! Fail
+    t := need(h, name)?
+    if t.dtype != "BF16"
+        return Fail(msg: "{name}: expected BF16")
+    bf16_list(d, bf, t.off, t.nbytes / 2)
+
+fn read_config(dir str) Config ! Fail
+    text := fs.read_text("{dir}/config.json") else return Fail(msg: "cannot read {dir}/config.json")
+    c := parse_json(text) else return Fail(msg: "config.json is not JSON")
+    q := c.get("quantization") else return Fail(msg: "the model is not MLX-quantized (no \"quantization\")")
+    dim := c.int("hidden_size") else return Fail(msg: "config: no hidden_size")
+    heads := c.int("num_attention_heads") else return Fail(msg: "config: no num_attention_heads")
+    mut theta := c.num("rope_theta") else 10000.0
+    if rp := c.get("rope_parameters")
+        theta = rp.num("rope_theta") else theta
+    mut eos := List[int]()
+    if one := c.int("eos_token_id")
+        eos.push(one)
+    for e in c.arr("eos_token_id") else []
+        eos.push(e.as_int() else -1)
+    Config(dim: dim, n_layers: c.int("num_hidden_layers") else 0, n_heads: heads,
+        n_kv: c.int("num_key_value_heads") else heads, hd: dim / heads,
+        ffn: c.int("intermediate_size") else 0, vocab: c.int("vocab_size") else 0,
+        eps: c.num("rms_norm_eps") else 0.000001, theta: theta,
+        bits: q.int("bits") else 4, group: q.int("group_size") else 64, eos: eos)
+
+## Maps `dir/model.safetensors` and reads its config. Nothing is copied but the
+## small vectors (norms, biases).
+pub fn load(dir str) Model ! Fail
+    cfg := read_config(dir)?
+    if cfg.bits != 4 and cfg.bits != 8
+        return Fail(msg: "{cfg.bits}-bit weights are not supported (4 or 8)")
+    if cfg.group % 16 != 0 or cfg.group > 128
+        return Fail(msg: "group size {cfg.group} is not supported (a multiple of 16, at most 128)")
+    d := fs.map("{dir}/model.safetensors") else return Fail(msg: "cannot map {dir}/model.safetensors")
+    h := read_header(d)?
+    bf := bf16_table()
+    mut layers := List[Layer]()
+    for i in 0..cfg.n_layers
+        p := "model.layers.{i}"
+        layers.push(Layer(
+            q: qlin(d, bf, h, "{p}.self_attn.q_proj", cfg.bits, cfg.group)?,
+            k: qlin(d, bf, h, "{p}.self_attn.k_proj", cfg.bits, cfg.group)?,
+            v: qlin(d, bf, h, "{p}.self_attn.v_proj", cfg.bits, cfg.group)?,
+            o: qlin(d, bf, h, "{p}.self_attn.o_proj", cfg.bits, cfg.group)?,
+            gate: qlin(d, bf, h, "{p}.mlp.gate_proj", cfg.bits, cfg.group)?,
+            up: qlin(d, bf, h, "{p}.mlp.up_proj", cfg.bits, cfg.group)?,
+            down: qlin(d, bf, h, "{p}.mlp.down_proj", cfg.bits, cfg.group)?,
+            ln1: vec(d, bf, h, "{p}.input_layernorm.weight")?,
+            ln2: vec(d, bf, h, "{p}.post_attention_layernorm.weight")?))
+    embed := qlin(d, bf, h, "model.embed_tokens", cfg.bits, cfg.group)?
+    mut head := embed
+    if h.contains("lm_head.weight")
+        head = qlin(d, bf, h, "lm_head", cfg.bits, cfg.group)?
+    half := cfg.hd / 2
+    inv := [1.0 / cfg.theta.pow(2.0 * i.to_float() / cfg.hd.to_float()) for i in 0..half]
+    Model(cfg: cfg, d: d, bf: bf, layers: layers, embed: embed, head: head,
+        norm: vec(d, bf, h, "model.norm.weight")?, inv_freq: inv)
+
+fn rms(x List[float], w List[float], eps float) List[float]
+    mut ss := 0.0
+    for v in x
+        ss += v * v
+    k := 1.0 / (ss / x.len().to_float() + eps).sqrt()
+    [x[i] * k * w[i] for i in 0..x.len()]
+
+fn rope(mut v List[float], nh int, hd int, cs List[float], sn List[float])
+    half := hd / 2
+    for h in 0..nh
+        b := h * hd
+        for i in 0..half
+            a := v[b + i]
+            c := v[b + i + half]
+            v[b + i] = a * cs[i] - c * sn[i]
+            v[b + i + half] = c * cs[i] + a * sn[i]
+
+## One query head's attention over positions `0..n`.
+fn head_out(q List[float], kc List[float], vc List[float], n int, h int, rep int, nkv int, hd int) List[float]
+    kvh := h / rep
+    scale := 1.0 / hd.to_float().sqrt()
+    qb := h * hd
+    mut sc := List[float]()
+    mut mx := -1.0e300
+    for t in 0..n
+        b := (t * nkv + kvh) * hd
+        mut s := 0.0
+        for i in 0..hd
+            s += q[qb + i] * kc[b + i]
+        s *= scale
+        sc.push(s)
+        if s > mx
+            mx = s
+    mut sum := 0.0
+    for t in 0..n
+        e := (sc[t] - mx).exp()
+        sc[t] = e
+        sum += e
+    mut out := [0.0 for _i in 0..hd]
+    for t in 0..n
+        w := sc[t] / sum
+        b := (t * nkv + kvh) * hd
+        for i in 0..hd
+            out[i] += w * vc[b + i]
+    out
+
+fn layer_fwd(m Model, l Layer, x List[float], mut kc List[float], mut vc List[float], pos int, cs List[float], sn List[float]) List[float]
+    cfg := m.cfg
+    h := rms(x, l.ln1, cfg.eps)
+    qkv := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+    mut q := qkv[0]
+    mut k := qkv[1]
+    v := qkv[2]
+    rope(mut q, cfg.n_heads, cfg.hd, cs, sn)
+    rope(mut k, cfg.n_kv, cfg.hd, cs, sn)
+    kc.extend(k)
+    vc.extend(v)
+    rep := cfg.n_heads / cfg.n_kv
+    # Below about 128 positions a pool dispatch costs more than the heads.
+    n := pos + 1
+    heads := if n >= 128
+        [head_out(q, kc, vc, n, hh, rep, cfg.n_kv, cfg.hd) par for hh in 0..cfg.n_heads]
+    else
+        [head_out(q, kc, vc, n, hh, rep, cfg.n_kv, cfg.hd) for hh in 0..cfg.n_heads]
+    att := heads.flatten()
+    o := matvec(m.d, l.o, m.bf, att)
+    x2 := [x[i] + o[i] for i in 0..cfg.dim]
+    h2 := rms(x2, l.ln2, cfg.eps)
+    gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
+    g := gu[0]
+    u := gu[1]
+    a := [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in 0..cfg.ffn]
+    dn := matvec(m.d, l.down, m.bf, a)
+    [x2[i] + dn[i] for i in 0..cfg.dim]
+
+## Feeds token `tok` at position `c.pos` and returns the next token's logits.
+pub fn step(m Model, mut c Cache, tok int) List[float]
+    pos := c.pos
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    mut x := dequant_row(m.d, m.embed, m.bf, tok)
+    for li in 0..m.cfg.n_layers
+        x = layer_fwd(m, m.layers[li], x, mut c.k[li], mut c.v[li], pos, cs, sn)
+    c.pos += 1
+    matvec(m.d, m.head, m.bf, rms(x, m.norm, m.cfg.eps))
+
+pub fn argmax(xs List[float]) int
+    mut best := 0
+    for i in 1..xs.len()
+        if xs[i] > xs[best]
+            best = i
+    best
