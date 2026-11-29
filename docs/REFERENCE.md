@@ -14,20 +14,24 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 
 | | reference | current | change |
 |---|---|---|---|
-| decode, exact | 11.1 tok/s | 13.9 tok/s (48e3c0d) | +25% |
-| decode, `--act 8` | 18.8 tok/s | 23.1 tok/s (48e3c0d) | +23% |
-| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 27.4 tok/s (48e3c0d) | +1% |
-| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 34.5 tok/s (48e3c0d) | |
-| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 33.6 tok/s (48e3c0d) | +12% |
-| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 41.7 tok/s (48e3c0d) | +11% |
-| products of one token, exact | 72 ms | 61 ms (48e3c0d) | -15% |
-| products of one token, `--act 8` | 36 ms | 29 ms (48e3c0d) | -19% |
+| decode, exact | 11.1 tok/s | 19.6 tok/s (chain 42) | +77% |
+| decode, `--act 8` | 18.8 tok/s | 27.7 tok/s (chain 42) | +47% |
+| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 23.0 tok/s (chain 42) | -15% |
+| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 32.4 tok/s (chain 42) | -6% |
+| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 27.5 tok/s (chain 42) | -8% |
+| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 38.4 tok/s (chain 42) | +2% |
+| products of one token, exact | 72 ms | 43 ms (chain 42) | -40% |
+| products of one token, `--act 8` | 36 ms | 29 ms (chain 42) | -19% |
 | peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | |
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
 
-48e3c0d is the first Mac run on AIL 555977a9 (seed-2026.11.29b) and with the 128-row
-step of PR 34.
+"chain 42" is the Mac run of 2026-11-29 on AIL 48ec4a51 (one-token `sdot` kernels, the
+default pool of 4 P-core workers). A whole token is 47 ms exact and 33 ms with `--act 8`.
+Prompts fell against the run on AIL 555977a9 (seed 29b: 27.4, 34.5, 33.6 and 41.7 tok/s in
+the four prompt rows), first seen on seed 29d. A decoded token at `AIL_THREADS=8` is 45.4
+ms exact and 35.5 ms with `--act 8`, level with the default. Reported on kksimp/ail issue
+1698.
 
 ## Mac (M2, 8 GB), Q4_K_M file
 
@@ -36,17 +40,17 @@ First measured 2026-11-29 at 48e3c0d, which is its reference.
 
 | | reference | current | change |
 |---|---|---|---|
-| decode, exact | 11.9 tok/s | 11.9 tok/s (48e3c0d) | |
-| decode, `--act 8` | 19.0 tok/s | 19.0 tok/s (48e3c0d) | |
-| prompt of 161 tokens, exact | 29.1 tok/s | 29.1 tok/s (48e3c0d) | |
-| prompt of 161 tokens, `--act 8` | 46.0 tok/s | 46.0 tok/s (48e3c0d) | |
+| decode, exact | 11.9 tok/s | 12.7 tok/s (chain 42) | +7% |
+| decode, `--act 8` | 19.0 tok/s | 21.8 tok/s (chain 42) | +15% |
+| prompt of 161 tokens, exact | 29.1 tok/s | 24.9 tok/s (chain 42) | -14% |
+| prompt of 161 tokens, `--act 8` | 46.0 tok/s | 42.5 tok/s (chain 42) | -8% |
 | prompt of 821 tokens, exact | 29.2 tok/s | 29.2 tok/s (48e3c0d) | |
 | prompt of 821 tokens, `--act 8` | 47.3 tok/s | 47.3 tok/s (48e3c0d) | |
-| peak memory footprint, exact | 613 MiB | 613 MiB (48e3c0d) | |
-| peak memory footprint, `--act 8` | 719 MiB | 719 MiB (48e3c0d) | |
+| peak memory footprint, exact | 613 MiB | 153 MiB (chain 42) | -75% |
+| peak memory footprint, `--act 8` | 719 MiB | 194 MiB (chain 42) | -73% |
 
-The footprint is the Q6_K matrices unpacked at load (8.5 bits a weight in memory, on top
-of the mapped file); a Q6_K kernel in AIL (kksimp/ail issue 1698) removes it.
+The reference footprint was the Q6_K matrices unpacked at load; they are now read in place
+with `sums_q6_k` (AIL 48ec4a51). The 821-token rows were not re-run.
 
 ## Mac (M2, 8 GB), the other engines
 
@@ -56,13 +60,14 @@ Q4_K_M file.
 
 | | prompt | decode | peak resident size |
 |---|---|---|---|
-| ail-llm, exact (CPU) | 33.1 tok/s | 13.9 tok/s | 916 MB |
-| ail-llm, `--act 8` (CPU) | 41.7 tok/s | 23.1 tok/s | |
+| ail-llm, exact (CPU) | 27.5 tok/s | 19.6 tok/s | 916 MB |
+| ail-llm, `--act 8` (CPU) | 38.4 tok/s | 27.7 tok/s | |
 | llama.cpp, CPU | 100 tok/s | 47.2 tok/s | 2,836 MB |
 | llama.cpp, GPU | 701 tok/s | 74.6 tok/s | 2,101 MB |
 | mlx-lm, GPU | 621 tok/s | 83.0 tok/s | 1,209 MB |
 
-The `--act 8` row is from the generation runs above, not from the bench script.
+The ail-llm rows are the chain 42 generation runs above (821-token prompt), not the bench
+script; the other engines were not re-run.
 
 Earlier points, for the trend: exact decode was 5.2 tok/s before `block_u4i8`
 (2026-11-28) and 10.9 with it; `--act 8` was 10.6 before its kernel path.
