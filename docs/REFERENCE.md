@@ -14,19 +14,55 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 
 | | reference | current | change |
 |---|---|---|---|
-| decode, exact | 11.1 tok/s | 11.1 tok/s (083a9cd) | |
-| decode, `--act 8` | 18.8 tok/s | 18.8 tok/s (083a9cd) | |
-| prompt of 47 tokens, exact | 27.0 tok/s | 27.0 tok/s (083a9cd) | |
-| prompt of 47 tokens, `--act 8` | 34.4 tok/s | 34.4 tok/s (083a9cd) | |
-| prompt of 750 tokens, exact | 29.9 tok/s | 29.9 tok/s (5474d81) | |
-| prompt of 750 tokens, `--act 8` | 37.7 tok/s | 37.7 tok/s (5474d81) | |
-| products of one token, exact | 72 ms | 72 ms (083a9cd) | |
-| products of one token, `--act 8` | 36 ms | 36 ms (083a9cd) | |
+| decode, exact | 11.1 tok/s | 13.9 tok/s (48e3c0d) | +25% |
+| decode, `--act 8` | 18.8 tok/s | 23.1 tok/s (48e3c0d) | +23% |
+| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 27.4 tok/s (48e3c0d) | +1% |
+| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 34.5 tok/s (48e3c0d) | |
+| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 33.6 tok/s (48e3c0d) | +12% |
+| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 41.7 tok/s (48e3c0d) | +11% |
+| products of one token, exact | 72 ms | 61 ms (48e3c0d) | -15% |
+| products of one token, `--act 8` | 36 ms | 29 ms (48e3c0d) | -19% |
 | peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | |
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
-| mlx-lm, decode and prompt | to measure (mlx-lm is not installed on the Mac) | | |
-| llama.cpp, decode and prompt | to measure (no llama.cpp and no GGUF file on the Mac) | | |
+
+48e3c0d is the first Mac run on AIL 555977a9 (seed-2026.11.29b) and with the 128-row
+step of PR 34.
+
+## Mac (M2, 8 GB), Q4_K_M file
+
+The public 1.5B coder model as a Q4_K_M GGUF file (no GGUF of the trained model exists).
+First measured 2026-11-29 at 48e3c0d, which is its reference.
+
+| | reference | current | change |
+|---|---|---|---|
+| decode, exact | 11.9 tok/s | 11.9 tok/s (48e3c0d) | |
+| decode, `--act 8` | 19.0 tok/s | 19.0 tok/s (48e3c0d) | |
+| prompt of 161 tokens, exact | 29.1 tok/s | 29.1 tok/s (48e3c0d) | |
+| prompt of 161 tokens, `--act 8` | 46.0 tok/s | 46.0 tok/s (48e3c0d) | |
+| prompt of 821 tokens, exact | 29.2 tok/s | 29.2 tok/s (48e3c0d) | |
+| prompt of 821 tokens, `--act 8` | 47.3 tok/s | 47.3 tok/s (48e3c0d) | |
+| peak memory footprint, exact | 613 MiB | 613 MiB (48e3c0d) | |
+| peak memory footprint, `--act 8` | 719 MiB | 719 MiB (48e3c0d) | |
+
+The footprint is the Q6_K matrices unpacked at load (8.5 bits a weight in memory, on top
+of the mapped file); a Q6_K kernel in AIL (kksimp/ail issue 1698) removes it.
+
+## Mac (M2, 8 GB), the other engines
+
+`./run.sh bench MODEL_DIR 96`, 161-token prompt, median of 3 cold runs, 2026-11-29.
+mlx-lm 0.32.2 runs the same MLX 4-bit directory; llama.cpp 1.0.0 (Homebrew) runs the
+Q4_K_M file.
+
+| | prompt | decode | peak resident size |
+|---|---|---|---|
+| ail-llm, exact (CPU) | 33.1 tok/s | 13.9 tok/s | 916 MB |
+| ail-llm, `--act 8` (CPU) | 41.7 tok/s | 23.1 tok/s | |
+| llama.cpp, CPU | 100 tok/s | 47.2 tok/s | 2,836 MB |
+| llama.cpp, GPU | 701 tok/s | 74.6 tok/s | 2,101 MB |
+| mlx-lm, GPU | 621 tok/s | 83.0 tok/s | 1,209 MB |
+
+The `--act 8` row is from the generation runs above, not from the bench script.
 
 Earlier points, for the trend: exact decode was 5.2 tok/s before `block_u4i8`
 (2026-11-28) and 10.9 with it; `--act 8` was 10.6 before its kernel path.

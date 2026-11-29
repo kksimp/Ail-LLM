@@ -448,6 +448,13 @@ multi-token Q4_K kernel on `sdot`. In the x86 cloud box the two pins are level (
 of one token 94 against 102 ms exact, inside the noise).
 
 - The read-back of `rows4` through `fold_planes` instead of `wrapping_add` on the three
-  sums: no gain on x86 (106 against 102 ms); measured again on the Mac before deciding.
+  sums: no gain on x86 (106 against 102 ms) and none on the M2 (every layer in turn 66 against
+  63 ms, same tokens); not kept.
 - `Reader.read_into`: nothing here reads a large file through a reader. The weights, the
   tokenizer tables and prefix caches are mapped (`fs.map`), and a model loads in 4 ms.
+
+On the M2 the new pin with the 128-row step gives exact decode 11.1 to 13.9 tok/s and
+`--act 8` 18.8 to 23.1 (products of one token 72 to 61 ms and 36 to 29 ms). Against the
+other engines on the same Mac (`docs/REFERENCE.md`): llama.cpp on the CPU decodes at 47
+tok/s and reads a prompt at 100, so the CPU gap is 3.4 times on decode exact, 2 times with
+`--act 8`, and 3 times on prompts.
