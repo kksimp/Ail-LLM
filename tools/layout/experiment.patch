@@ -1,0 +1,647 @@
+diff --git a/src/llm/model.ail b/src/llm/model.ail
+index fef53a7..5636766 100644
+--- a/src/llm/model.ail
++++ b/src/llm/model.ail
+@@ -172,6 +172,26 @@ fn qlin(
+     accel bool,
+     half str,
+ ) QLin ! Fail
++    if pk := h.get("{name}.packed")
++        prows := pk.shape[0]
++        pcols := (pk.shape[1] * 8 * group) / (4 * group + 32)
++        mut pbias := List[float]()
++        if lb := h.get("{name}.bias")
++            pbias = bf16_list(d, bf, lb.off, prows)
++        return QLin(
++            woff: pk.off,
++            soff: -1,
++            boff: (1536 / (4 * (pcols / group))).max(1),
++            rows: prows,
++            cols: pcols,
++            bits: bits,
++            group: group,
++            bias: pbias,
++            accel: accel,
++            act8: false,
++            fmt: FMT_MLX,
++            aux: [],
++        )
+     w := need(h, "{name}.weight")?
+     s := need(h, "{name}.scales")?
+     b := need(h, "{name}.biases")?
+@@ -485,10 +505,13 @@ fn layer_fwd(
+     gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
+     g := gu[0]
+     u := gu[1]
+-    a := [
+-        swiglu(g, u, c * cfg.ffn / ACT_PARTS, (c + 1) * cfg.ffn / ACT_PARTS) par
+-        for c in 0..ACT_PARTS
+-    ].flatten()
++    a := if (env.get("AIL_LLM_SWIG") else "") == "1"
++        swiglu(g, u, 0, cfg.ffn)
++    else
++        [
++            swiglu(g, u, c * cfg.ffn / ACT_PARTS, (c + 1) * cfg.ffn / ACT_PARTS) par
++            for c in 0..ACT_PARTS
++        ].flatten()
+     dn := matvec(m.d, l.down, m.bf, a)
+     [x2[i] + dn[i] for i in 0..cfg.dim]
+ 
+diff --git a/src/llm/quant.ail b/src/llm/quant.ail
+index 8ce61c7..93eb4bd 100644
+--- a/src/llm/quant.ail
++++ b/src/llm/quant.ail
+@@ -134,6 +134,85 @@ pub struct Planes
+     planes int
+     ## One plane: the group's rounding correction (`Q_MID`).
+     cx List[float]
++    ## EXPERIMENT: the planes one by one (one-token layouts), or empty.
++    xp List[bytes]
++    tl int
++
++fn touch_lines() int
++    (env.get("AIL_LLM_TOUCH") else "0").to_int() else 0
++
++## EXPERIMENT: reads the first `n` cache lines of every 4 KiB page that starts
++## in bytes `lo..hi` of `d`, so the page's stream is running when the kernel
++## gets there (the hardware's stream stops at each page end).
++fn touch(d bytes, lo int, hi int, n int) int
++    mut sum := 0
++    mut pg := (lo + 4095) / 4096 * 4096
++    while pg + 64 * n < hi
++        for i in 0..n
++            sum += d.u16_le(pg + 64 * i)
++        pg += 4096
++    sum
++
++fn rows_step() int
++    (env.get("AIL_LLM_ROWS") else "128").to_int() else 128
++
++## EXPERIMENT: a block-interleaved matrix (`soff < 0`): blocks of `boff` rows,
++## each the rows' weights, then their scales, then their biases.
++fn blk_bytes(m QLin) int
++    m.boff * (m.cols / 2 + 4 * (m.cols / m.group))
++
++fn rows4_blk(mut ys List[float], d bytes, m QLin, bf List[float], r0 int, r1 int, p Planes, xs List[float])
++    gpr := m.cols / m.group
++    rb := m.cols / 2
++    bb := m.boff
++    bs := blk_bytes(m)
++    mut out := List[int]()
++    mut o1 := List[int]()
++    mut o2 := List[int]()
++    mut a := r0
++    while a < r1
++        base := m.woff + a / bb * bs
++        nb := bb.min(r1 - a)
++        mut sat := base + bb * rb
++        mut bat := sat + bb * gpr * 2
++        mut o := 0
++        if p.xp.len() == 3
++            out.block_u4i8(d[base..base + bb * rb], p.xp[0], rb, m.group / 2, 0, nb)
++            o1.block_u4i8(d[base..base + bb * rb], p.xp[1], rb, m.group / 2, 0, nb)
++            o2.block_u4i8(d[base..base + bb * rb], p.xp[2], rb, m.group / 2, 0, nb)
++            for _r in 0..nb
++                mut acc := 0.0
++                for g in 0..gpr
++                    s := out[o].wrapping_add(o1[o] << 8).wrapping_add(o2[o] << 16)
++                    acc += bf[d.u16_le(sat)] * p.sx[g] * s.to_float() + bf[d.u16_le(bat)] * xs[g]
++                    sat += 2
++                    bat += 2
++                    o += 1
++                ys.push(acc)
++        else
++            out.block_u4i8(d[base..base + bb * rb], p.xt, rb, m.group / 2, 0, nb)
++            tw := out.len() / (nb * gpr)
++            for _r in 0..nb
++                mut acc := 0.0
++                if p.planes == 1
++                    for g in 0..gpr
++                        acc += bf[d.u16_le(sat)] * (p.sx[g] * out[o].to_float() + p.cx[g])
++                            + bf[d.u16_le(bat)] * xs[g]
++                        sat += 2
++                        bat += 2
++                        o += tw
++                else
++                    for g in 0..gpr
++                        s := out[o].wrapping_add(out[o + 1] << 8).wrapping_add(out[o + 2] << 16)
++                        acc += bf[d.u16_le(sat)] * p.sx[g] * s.to_float() + bf[d.u16_le(bat)] * xs[g]
++                        sat += 2
++                        bat += 2
++                        o += tw
++                ys.push(acc)
++        a += nb
++
++fn split_max() int
++    (env.get("AIL_LLM_SPLIT") else "0").to_int() else 0
+ 
+ ## The inputs from which packing runs in parts on the pool, and the parts.
+ PACK_PAR := 4096
+@@ -186,9 +265,11 @@ pub fn pack_planes(x List[float], group int) Planes
+     if n < PACK_PAR
+         p := planes_part(x, group, 0, n)
+         mut a := p.a
++        if split_max() >= 3
++            return Planes(xt: b"", sx: p.sx, planes: 3, cx: [], xp: [bytes.from_list(p.a), bytes.from_list(p.b), bytes.from_list(p.c)], tl: touch_lines())
+         a.extend(p.b)
+         a.extend(p.c)
+-        return Planes(xt: bytes.from_list(a).block_i8(n), sx: p.sx, planes: 3, cx: [])
++        return Planes(xt: bytes.from_list(a).block_i8(n), sx: p.sx, planes: 3, cx: [], xp: [], tl: touch_lines())
+     ps := [
+         planes_part(x, group, part_at(n, group, i), part_at(n, group, i + 1)) par
+         for i in 0..PACK_PARTS
+@@ -198,11 +279,18 @@ pub fn pack_planes(x List[float], group int) Planes
+     for p in ps
+         a.extend(p.a)
+         sx.extend(p.sx)
++    if split_max() >= 3
++        mut b := List[u8]()
++        mut c := List[u8]()
++        for p in ps
++            b.extend(p.b)
++            c.extend(p.c)
++        return Planes(xt: b"", sx: sx, planes: 3, cx: [], xp: [bytes.from_list(a), bytes.from_list(b), bytes.from_list(c)], tl: touch_lines())
+     for p in ps
+         a.extend(p.b)
+     for p in ps
+         a.extend(p.c)
+-    Planes(xt: bytes.from_list(a).block_i8(n), sx: sx, planes: 3, cx: [])
++    Planes(xt: bytes.from_list(a).block_i8(n), sx: sx, planes: 3, cx: [], xp: [], tl: touch_lines())
+ 
+ ## The largest `i8` an activation of the 8-bit mode rounds to.
+ ACT8 := 127.0
+@@ -222,7 +310,7 @@ pub fn pack_act8(x List[float], group int) Planes
+     n := x.len()
+     if n < PACK_PAR
+         p := act8_part(x, group, 0, n)
+-        return Planes(xt: bytes.from_list(p.a).block_i8(n), sx: p.sx, planes: 1, cx: p.cx)
++        return Planes(xt: bytes.from_list(p.a).block_i8(n), sx: p.sx, planes: 1, cx: p.cx, xp: [], tl: touch_lines())
+     ps := [
+         act8_part(x, group, part_at(n, group, i), part_at(n, group, i + 1)) par
+         for i in 0..PACK_PARTS
+@@ -234,7 +322,7 @@ pub fn pack_act8(x List[float], group int) Planes
+         a.extend(p.a)
+         sx.extend(p.sx)
+         cx.extend(p.cx)
+-    Planes(xt: bytes.from_list(a).block_i8(n), sx: sx, planes: 1, cx: cx)
++    Planes(xt: bytes.from_list(a).block_i8(n), sx: sx, planes: 1, cx: cx, xp: [], tl: touch_lines())
+ 
+ fn act8_part(x List[float], group int, g0 int, g1 int) PackPart
+     mut a := List[u8]()
+@@ -284,16 +372,49 @@ fn rows4(
+     p Planes,
+     xs List[float],
+ )
++    if m.soff < 0
++        rows4_blk(mut ys, d, m, bf, r0, r1, p, xs)
++        return
+     gpr := m.cols / m.group
+     rb := m.cols / 2
+     mut out := List[int]()
+     mut sat := m.soff + r0 * gpr * 2
+     mut bat := m.boff + r0 * gpr * 2
++    if p.xp.len() == 3
++        mut o1 := List[int]()
++        mut o2 := List[int]()
++        stp := (SUMS_CALL / (3 * gpr)).max(1)
++        mut a := r0
++        while a < r1
++            b := r1.min(a + stp)
++            out.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xp[0], rb, m.group / 2, a, b)
++            o1.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xp[1], rb, m.group / 2, a, b)
++            o2.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xp[2], rb, m.group / 2, a, b)
++            mut o := 0
++            for _r in a..b
++                mut acc := 0.0
++                for g in 0..gpr
++                    s := out[o].wrapping_add(o1[o] << 8).wrapping_add(o2[o] << 16)
++                    acc += bf[d.u16_le(sat)] * p.sx[g] * s.to_float() + bf[d.u16_le(bat)] * xs[g]
++                    sat += 2
++                    bat += 2
++                    o += 1
++                ys.push(acc)
++            a = b
++        return
+     step := (SUMS_CALL / ((if p.planes == 1 then 1 else 4) * gpr)).max(1)
++    tl := p.tl
++    mut tsum := 0
++    if tl > 0
++        tsum += touch(d, m.woff + r0 * rb, m.woff + r1.min(r0 + step) * rb, tl)
+     mut a := r0
+     while a < r1
+         b := r1.min(a + step)
++        if tl > 0
++            tsum += touch(d, m.woff + b * rb, m.woff + r1.min(b + step) * rb, tl)
+         out.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xt, rb, m.group / 2, a, b)
++        if tsum == -77
++            ys.push(0.0)
+         tw := out.len() / ((b - a) * gpr)
+         mut o := 0
+         for _r in a..b
+@@ -358,7 +479,7 @@ struct Packed
+ 
+ fn pack(x List[float], m QLin) Packed
+     no8 := PackedX(pk: [], sx: [])
+-    no4 := Planes(xt: b"", sx: [], planes: 0, cx: [])
++    no4 := Planes(xt: b"", sx: [], planes: 0, cx: [], xp: [], tl: 0)
+     nog := GPack(x0: b"", x1: b"", x2: b"", sx: [], cx: [], planes: 0)
+     no6 := G6Pack(a0: b"", a1: b"", a2: b"", b0: b"", b1: b"", b2: b"", sx: [], cx: [], planes: 0)
+     if m.fmt == FMT_Q6_K
+@@ -423,9 +544,10 @@ pub fn matvecs(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[
+     mut total := 0
+     for m in ms
+         total += m.rows
+-    steps := (total + ROWS_STEP - 1) / ROWS_STEP
++    rs := rows_step()
++    steps := (total + rs - 1) / rs
+     parts := [
+-        stack_rows(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), p, xs) par
++        stack_rows(d, ms, bf, i * rs, total.min((i + 1) * rs), p, xs) par
+         for i in 0..steps
+     ]
+     mut all := List[float]()
+@@ -462,6 +584,8 @@ struct PackedK
+     sx List[float]
+     xs List[float]
+     cx List[float]
++    ## EXPERIMENT: every token's planes one by one (one-token layouts), or empty.
++    xp List[bytes]
+ 
+ fn pack_k(xs List[List[float]], m QLin) PackedK
+     nt := xs.len()
+@@ -489,6 +613,14 @@ fn pack_k(xs List[List[float]], m QLin) PackedK
+             sums.push(gsum[t][g])
+             if act8
+                 cx.push(ps[t].cx[g])
++    if split_max() >= nt * (if act8 then 1 else 3)
++        mut xp := List[bytes]()
++        for q in ps
++            xp.push(bytes.from_list(q.a))
++            if not act8
++                xp.push(bytes.from_list(q.b))
++                xp.push(bytes.from_list(q.c))
++        return PackedK(xt: b"", nt: nt, planes: if act8 then 1 else 3, sx: sx, xs: sums, cx: cx, xp: xp)
+     PackedK(
+         xt: bytes.from_list(a).block_i8(n),
+         nt: nt,
+@@ -496,6 +628,7 @@ fn pack_k(xs List[List[float]], m QLin) PackedK
+         sx: sx,
+         xs: sums,
+         cx: cx,
++        xp: [],
+     )
+ 
+ pub fn pack_k_len(xs List[List[float]], m QLin) int
+@@ -514,11 +647,58 @@ fn rows4_k(mut ys List[float], d bytes, m QLin, bf List[float], r0 int, r1 int,
+     mut acc := [0.0 for _t in 0..nt]
+     mut sat := m.soff + r0 * gpr * 2
+     mut bat := m.boff + r0 * gpr * 2
+-    step := (SUMS_CALL / (16 * gpr)).max(1)
++    if p.xp.len() > 0 and m.soff >= 0
++        nl := p.xp.len()
++        mut outs := [List[int]() for _i in 0..nl]
++        stp := (SUMS_CALL / (nl * gpr)).max(1)
++        mut a := r0
++        while a < r1
++            b := r1.min(a + stp)
++            for j in 0..nl
++                outs[j].block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xp[j], rb, m.group / 2, a, b)
++            mut o := 0
++            for _r in a..b
++                for t in 0..nt
++                    acc[t] = 0.0
++                mut q := 0
++                if p.planes == 1
++                    for g in 0..gpr
++                        s := bf[d.u16_le(sat)]
++                        z := bf[d.u16_le(bat)]
++                        for t in 0..nt
++                            acc[t] = acc[t]
++                                + (s * (p.sx[q + t] * outs[t][o].to_float() + p.cx[q + t]) + z * p.xs[q + t])
++                        sat += 2
++                        bat += 2
++                        o += 1
++                        q += nt
++                else
++                    for g in 0..gpr
++                        s := bf[d.u16_le(sat)]
++                        z := bf[d.u16_le(bat)]
++                        for t in 0..nt
++                            v := outs[3 * t][o].wrapping_add(outs[3 * t + 1][o] << 8).wrapping_add(outs[3 * t + 2][o] << 16)
++                            acc[t] = acc[t] + (s * p.sx[q + t] * v.to_float() + z * p.xs[q + t])
++                        sat += 2
++                        bat += 2
++                        o += 1
++                        q += nt
++                for t in 0..nt
++                    ys.push(acc[t])
++            a = b
++        return
++    pk := m.soff < 0
++    step := if pk then m.boff else (SUMS_CALL / (16 * gpr)).max(1)
+     mut a := r0
+     while a < r1
+         b := r1.min(a + step)
+-        out.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xt, rb, m.group / 2, a, b)
++        if pk
++            base := m.woff + a / step * blk_bytes(m)
++            out.block_u4i8(d[base..base + step * rb], p.xt, rb, m.group / 2, 0, b - a)
++            sat = base + step * rb
++            bat = sat + step * gpr * 2
++        else
++            out.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xt, rb, m.group / 2, a, b)
+         fs.fold_planes(out, out.len() / ((b - a) * gpr), nt, p.planes)
+         mut o := 0
+         for _r in a..b
+@@ -580,9 +760,10 @@ pub fn matvecs_k(
+     mut total := 0
+     for m in ms
+         total += m.rows
+-    steps := (total + ROWS_STEP - 1) / ROWS_STEP
++    rs := rows_step()
++    steps := (total + rs - 1) / rs
+     parts := [
+-        stack_rows_k(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), p) par
++        stack_rows_k(d, ms, bf, i * rs, total.min((i + 1) * rs), p) par
+         for i in 0..steps
+     ]
+     mut all := List[float]()
+@@ -726,13 +907,21 @@ pub fn dequant_row(d bytes, m QLin, bf List[float], r int) List[float]
+     gpr := m.cols / m.group
+     words := m.cols / per
+     mut out := List[float]()
++    mut wat := m.woff + r * words * 4
++    mut sat := m.soff + r * gpr * 2
++    mut bat := m.boff + r * gpr * 2
++    if m.soff < 0
++        base := m.woff + r / m.boff * blk_bytes(m)
++        wat = base + r % m.boff * words * 4
++        sat = base + m.boff * words * 4 + r % m.boff * gpr * 2
++        bat = sat + m.boff * gpr * 2
+     for wi in 0..words
+-        v := d.u32_le(m.woff + (r * words + wi) * 4)
++        v := d.u32_le(wat + wi * 4)
+         for j in 0..per
+             c := wi * per + j
+             g := c / m.group
+-            s := bf[d.u16_le(m.soff + (r * gpr + g) * 2)]
+-            b := bf[d.u16_le(m.boff + (r * gpr + g) * 2)]
++            s := bf[d.u16_le(sat + g * 2)]
++            b := bf[d.u16_le(bat + g * 2)]
+             out.push(((v >> (m.bits * j)) & mask).to_float() * s + b)
+     out
+ 
+diff --git a/src/llm/shape.ail b/src/llm/shape.ail
+new file mode 100644
+index 0000000..2735386
+--- /dev/null
++++ b/src/llm/shape.ail
+@@ -0,0 +1,213 @@
++# EXPERIMENT (lane ideas-layout): where one product's time goes, one thread,
++# in order, the fastest of many short runs.
++use std.time
++
++fn kern_only(d bytes, m QLin, xts List[bytes], r0 int, r1 int, step int) int
++    rb := m.cols / 2
++    mut out := List[int]()
++    mut sum := 0
++    mut a := r0
++    while a < r1
++        b := r1.min(a + step)
++        for xt in xts
++            out.block_u4i8(d[m.woff..m.woff + m.rows * rb], xt, rb, m.group / 2, a, b)
++            sum += out[0]
++        a = b
++    sum
++
++## The float chain of `rows4` over the scales and biases with a made-up sum.
++fn fold_only(d bytes, m QLin, bf List[float], r0 int, r1 int, sx List[float], xs List[float]) float
++    gpr := m.cols / m.group
++    mut sat := m.soff + r0 * gpr * 2
++    mut bat := m.boff + r0 * gpr * 2
++    mut tot := 0.0
++    for _r in r0..r1
++        mut acc := 0.0
++        for g in 0..gpr
++            acc += bf[d.u16_le(sat)] * sx[g] * 12345.0 + bf[d.u16_le(bat)] * xs[g]
++            sat += 2
++            bat += 2
++        tot += acc
++    tot
++
++pub fn bench_shape(m Model, reps int) List[str]
++    l := m.layers[0]
++    d := m.d
++    bf := m.bf
++    mut lines := List[str]()
++    names := ["o", "gate", "down", "head first 8960 rows", "head, all rows"]
++    ms := [l.o, l.gate, l.down, m.head, m.head]
++    for which in 0..5
++        q := ms[which]
++        n := q.cols
++        x := [(0.37 * i.to_float()).sin() * (1.0 + (i % 7).to_float()) for i in 0..n]
++        xs := group_sums(x, q.group)
++        gpr := n / q.group
++        rows := if which == 3 then 8960 else q.rows
++        pp := planes_part(x, q.group, 0, n)
++        mut all := pp.a[0..pp.a.len()]
++        all.extend(pp.b)
++        all.extend(pp.c)
++        xt4 := bytes.from_list(all).block_i8(n)
++        x0 := bytes.from_list(pp.a)
++        x1 := bytes.from_list(pp.b)
++        x2 := bytes.from_list(pp.c)
++        p8 := act8_part(x, q.group, 0, n)
++        a8 := bytes.from_list(p8.a)
++        pl4 := Planes(xt: xt4, sx: pp.sx, planes: 3, cx: [], xp: [], tl: 0)
++        pl3 := Planes(xt: b"", sx: pp.sx, planes: 3, cx: [], xp: [x0, x1, x2], tl: 0)
++        pl1 := Planes(xt: a8, sx: p8.sx, planes: 1, cx: p8.cx, xp: [], tl: 0)
++        pl1a := Planes(xt: a8, sx: p8.sx, planes: 1, cx: p8.cx, xp: [], tl: 2)
++        pl1b := Planes(xt: a8, sx: p8.sx, planes: 1, cx: p8.cx, xp: [], tl: 4)
++        pl4a := Planes(xt: xt4, sx: pp.sx, planes: 3, cx: [], xp: [], tl: 2)
++        mut best := [1000000000000 for _i in 0..12]
++        rr := if which == 4 then reps / 4 + 1 else reps
++        s4 := (SUMS_CALL / (4 * gpr)).max(1)
++        s3 := (SUMS_CALL / (3 * gpr)).max(1)
++        s1 := (SUMS_CALL / gpr).max(1)
++        mut sink := 0.0
++        for _r in 0..rr
++            t0 := time.mono_ns()
++            sink += kern_only(d, q, [xt4], 0, rows, s4).to_float()
++            t1 := time.mono_ns()
++            sink += kern_only(d, q, [x0, x1, x2], 0, rows, s3).to_float()
++            t2 := time.mono_ns()
++            sink += kern_only(d, q, [a8], 0, rows, s1).to_float()
++            t3 := time.mono_ns()
++            sink += fold_only(d, q, bf, 0, rows, pp.sx, xs)
++            t4 := time.mono_ns()
++            mut ys := List[float]()
++            rows4(mut ys, d, q, bf, 0, rows, pl4, xs)
++            t5 := time.mono_ns()
++            mut y3 := List[float]()
++            rows4(mut y3, d, q, bf, 0, rows, pl3, xs)
++            t6 := time.mono_ns()
++            mut y1 := List[float]()
++            rows4(mut y1, d, q, bf, 0, rows, pl1, xs)
++            t7 := time.mono_ns()
++            mut ya := List[float]()
++            rows4(mut ya, d, q, bf, 0, rows, pl1a, xs)
++            t8 := time.mono_ns()
++            mut yb := List[float]()
++            rows4(mut yb, d, q, bf, 0, rows, pl1b, xs)
++            t9 := time.mono_ns()
++            mut yc := List[float]()
++            rows4(mut yc, d, q, bf, 0, rows, pl4a, xs)
++            t10 := time.mono_ns()
++            best[7] = best[7].min(t8 - t7)
++            best[8] = best[8].min(t9 - t8)
++            best[9] = best[9].min(t10 - t9)
++            if ya != y1 or yb != y1 or yc != ys
++                lines.push("TOUCH DIFFERS")
++            if ys != y3
++                lines.push("SPLIT DIFFERS")
++            sink += y1[0]
++            ts := [t0, t1, t2, t3, t4, t5, t6, t7]
++            for i in 0..7
++                best[i] = best[i].min(ts[i + 1] - ts[i])
++        if sink == 0.5
++            lines.push("sink")
++        mb := rows * (n / 2 + 4 * gpr) / 1048576
++        lines.push("{names[which]}: {rows} rows x {n}, {mb} MB; ns a row: kernel 4 lanes {best[0] / rows}, kernel 3 x 1 lane {best[1] / rows}, kernel 1 lane {best[2] / rows}, fold alone {best[3] / rows}, rows4 exact {best[4] / rows}, rows4 exact split {best[5] / rows}, rows4 act8 {best[6] / rows}; with page touch: act8 2 lines {best[7] / rows}, act8 4 lines {best[8] / rows}, exact 2 lines {best[9] / rows}")
++    lines
++
++## A checksum of the hidden states of three single steps and of one pass of
++## three tokens: equal text means equal numbers across files and knobs.
++pub fn shape_sum(m Model) List[str]
++    mut c1 := new_cache(m)
++    mut c2 := new_cache(m)
++    toks := [300, 307, 314]
++    mut s1 := 0.0
++    mut same := true
++    a := steps_hidden(m, mut c2, toks)
++    for t in 0..3
++        h := step_hidden(m, mut c1, toks[t])
++        if h != a[t]
++            same = false
++        for i in 0..h.len()
++            s1 += h[i] * (1 + i % 17).to_float()
++    lg := head_logits(m, a[2])
++    mut s2 := 0.0
++    for i in 0..lg.len()
++        s2 += lg[i] * (1 + i % 13).to_float()
++    ["checksum hidden {s1} logits {s2} argmax {argmax(lg)} steps equal {same}"]
++
++## One pass of `k` tokens against one step, the fastest of `reps`.
++pub fn bench_steps(m Model, reps int) List[str]
++    mut c := new_cache(m)
++    mut lines := List[str]()
++    for t in 0..8
++        if step_hidden(m, mut c, 100 + t).len() == 0
++            lines.push("?")
++    mut one := 1000000000000
++    mut txt := "steps_hidden us, k = 1..: "
++    for k in 0..steps_max(m.act8) + 1
++        mut best := 1000000000000
++        for _r in 0..reps
++            t0 := time.mono_ns()
++            if k == 0
++                if step_hidden(m, mut c, 300).len() > 0
++                    best = best.min(time.mono_ns() - t0)
++            else
++                if steps_hidden(m, mut c, [200 + t for t in 0..k]).len() > 0
++                    best = best.min(time.mono_ns() - t0)
++            truncate(mut c, 8)
++        if k == 0
++            one = best
++            lines.push("step_hidden: {best / 1000} us")
++        else
++            txt = "{txt} {best / 1000} ({best * 100 / one}%)"
++    lines.push(txt)
++    lines
++
++## Every product of a token in pass order, `reps` times: the fastest whole
++## walk, the middle one, and the sum over the 113 products of each one's
++## fastest run (which leaves out what other programs took from single runs).
++## Then `reps` whole steps the same way.
++pub fn bench_walk(m Model, reps int) List[str]
++    x := [(0.37 * i.to_float()).sin() * (1.0 + (i % 7).to_float()) for i in 0..m.cfg.dim]
++    a := [(0.11 * i.to_float()).cos() for i in 0..m.cfg.ffn]
++    nl := m.layers.len()
++    mut slot := [1000000000000 for _i in 0..4 * nl + 1]
++    mut walks := List[int]()
++    mut n := 0
++    for _r in 0..reps
++        w0 := time.mono_ns()
++        for li in 0..nl
++            ly := m.layers[li]
++            t0 := time.mono_ns()
++            n += matvecs(m.d, [ly.q, ly.k, ly.v], m.bf, x)[0].len()
++            t1 := time.mono_ns()
++            n += matvec(m.d, ly.o, m.bf, x).len()
++            t2 := time.mono_ns()
++            n += matvecs(m.d, [ly.gate, ly.up], m.bf, x)[0].len()
++            t3 := time.mono_ns()
++            n += matvec(m.d, ly.down, m.bf, a).len()
++            t4 := time.mono_ns()
++            slot[4 * li] = slot[4 * li].min(t1 - t0)
++            slot[4 * li + 1] = slot[4 * li + 1].min(t2 - t1)
++            slot[4 * li + 2] = slot[4 * li + 2].min(t3 - t2)
++            slot[4 * li + 3] = slot[4 * li + 3].min(t4 - t3)
++        t5 := time.mono_ns()
++        n += matvec(m.d, m.head, m.bf, x).len()
++        t6 := time.mono_ns()
++        slot[4 * nl] = slot[4 * nl].min(t6 - t5)
++        walks.push(t6 - w0)
++    mut kinds := [0, 0, 0, 0]
++    mut sum := 0
++    for i in 0..4 * nl
++        kinds[i % 4] = kinds[i % 4] + slot[i]
++        sum += slot[i]
++    sum += slot[4 * nl]
++    ws := walks.sorted()
++    mut lines := List[str]()
++    lines.push("walk us: fastest {ws[0] / 1000}, middle {ws[reps / 2] / 1000}, sum of fastest products {sum / 1000} (q,k,v {kinds[0] / 1000}, o {kinds[1] / 1000}, gate,up {kinds[2] / 1000}, down {kinds[3] / 1000}, head {slot[4 * nl] / 1000}) [{n}]")
++    mut c := new_cache(m)
++    mut steps := List[int]()
++    for t in 0..reps + 4
++        t0 := time.mono_ns()
++        if step(m, mut c, 100 + t).len() > 0 and t >= 4
++            steps.push(time.mono_ns() - t0)
++    ss := steps.sorted()
++    lines.push("step us: fastest {ss[0] / 1000}, middle {ss[reps / 2] / 1000}")
++    lines
+diff --git a/src/main.ail b/src/main.ail
+index 604c4c1..d827cfa 100644
+--- a/src/main.ail
++++ b/src/main.ail
+@@ -82,6 +82,21 @@ fn kernels_cmd(args List[str])
+         elif n := args[i].to_int()
+             if n > 0
+                 reps = n
++    if args[0] == "walk"
++        for line in llm.bench_walk(m, reps)
++            print(line)
++        return
++    if args[0] == "ksteps"
++        for line in llm.bench_steps(m, reps)
++            print(line)
++        return
++    if args[0] == "shape"
++        for line in llm.shape_sum(m)
++            print(line)
++        if reps > 0
++            for line in llm.bench_shape(m, reps)
++                print(line)
++        return
+     if args[0] == "blocks"
+         for line in llm.bench_blocks(m, reps)
+             print(line)
+@@ -288,7 +303,7 @@ fn main()
+     if args.len() > 0 and args[0] == "tokenize"
+         tokenize_cmd(args)
+         return
+-    if args.len() > 0 and (args[0] == "kernels" or args[0] == "blocks")
++    if args.len() > 0 and (args[0] == "kernels" or args[0] == "blocks" or args[0] == "shape" or args[0] == "ksteps" or args[0] == "walk")
+         kernels_cmd(args)
+         return
+     if args.len() > 0 and args[0] == "gguf"
