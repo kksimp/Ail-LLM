@@ -55,9 +55,26 @@ def bf16_round(x):
     return bf16_to_f32(f32_to_bf16(x))
 
 
-def dequant(w, scales, biases, bits, group):
-    """The bf16 weights of a quantized tensor, as float32, the way MLX's `dequantize`
-    computes them in bf16: `q * scale` and then `+ bias` are each rounded to bf16."""
+def f16_to_f32(u16):
+    return u16.view(np.float16).astype(np.float32)
+
+
+def f32_to_f16(x):
+    return np.ascontiguousarray(x, dtype=np.float32).astype(np.float16).view(np.uint16)
+
+
+def f16_round(x):
+    return f16_to_f32(f32_to_f16(x))
+
+
+# The file's 16-bit float type (BF16 or F16): decode, encode, round.
+HALF = {"BF16": (bf16_to_f32, f32_to_bf16, bf16_round), "F16": (f16_to_f32, f32_to_f16, f16_round)}
+
+
+def dequant(w, scales, biases, bits, group, half="BF16"):
+    """The bf16 (or f16) weights of a quantized tensor, as float32, the way MLX's `dequantize`
+    computes them in that type: `q * scale` and then `+ bias` are each rounded to it."""
+    to_f32, _, rnd = HALF[half]
     per = 32 // bits
     mask = (1 << bits) - 1
     rows = w.shape[0]
@@ -65,11 +82,11 @@ def dequant(w, scales, biases, bits, group):
     for j in range(per):
         q[:, j::per] = ((w >> np.uint32(bits * j)) & np.uint32(mask)).astype(np.float32)
     q = q.reshape(rows, -1, group)
-    out = bf16_round(bf16_round(q * bf16_to_f32(scales)[:, :, None]) + bf16_to_f32(biases)[:, :, None])
+    out = rnd(rnd(q * to_f32(scales)[:, :, None]) + to_f32(biases)[:, :, None])
     return out.reshape(rows, -1)
 
 
-def quantize(w, bits, group):
+def quantize(w, bits, group, half="BF16"):
     """MLX affine quantization of float32 `w` (rows x cols): packed U32, bf16 scales and biases."""
     n_bins = np.float32((1 << bits) - 1)
     rows = w.shape[0]
@@ -91,7 +108,8 @@ def quantize(w, bits, group):
     packed = np.zeros((rows, q.shape[1] // per), dtype=np.uint32)
     for j in range(per):
         packed |= q[:, j::per] << np.uint32(bits * j)
-    return packed, f32_to_bf16(scale), f32_to_bf16(bias)
+    enc = HALF[half][1]
+    return packed, enc(scale), enc(bias)
 
 
 def main():
@@ -119,7 +137,7 @@ def main():
         if prefix in quantized and leaf == "weight":
             shape[1] = shape[1] * BITS // bits
         out_info[name] = (info["dtype"], shape)
-    size = {"BF16": 2, "U32": 4, "F32": 4}
+    size = {"BF16": 2, "F16": 2, "U32": 4, "F32": 4}
     new_header = {"__metadata__": header.get("__metadata__", {"format": "mlx"})}
     at = 0
     for name in names:
@@ -141,7 +159,8 @@ def main():
                     w = raw(prefix + ".weight").view(np.uint32).reshape(header[prefix + ".weight"]["shape"])
                     s = raw(prefix + ".scales").view(np.uint16).reshape(header[prefix + ".scales"]["shape"])
                     b = raw(prefix + ".biases").view(np.uint16).reshape(header[prefix + ".biases"]["shape"])
-                    pw, ps, pb = quantize(dequant(w, s, b, bits, group), BITS, group)
+                    half = header[prefix + ".scales"]["dtype"]
+                    pw, ps, pb = quantize(dequant(w, s, b, bits, group, half), BITS, group, half)
                     done[prefix] = {"weight": pw, "scales": ps, "biases": pb}
                     print(f"{prefix} {list(pw.shape)}", flush=True)
                 f.write(done[prefix].pop(leaf).tobytes())
