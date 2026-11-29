@@ -519,3 +519,29 @@ The seed's `sums_q6_k` reads a Q6_K row in place (16 sums a super-block). With i
 tok/s against 4.9 (exact) and holds 1,014 MiB resident against 1,619, the unpacked copy gone. `block_q6_k` with
 more than one lane runs at scalar speed on x86-64 in this seed (a 137-token prompt 0.42 tok/s against 14.4), and
 `block_q5_k`, `block_q3_k`, `block_q2_k` at every width; reported on kksimp/ail issue 1698 with a repro.
+
+## Chain 42 (AIL 48ec4a51) on the M2
+
+A decoded token, `kernels`, ms, "every layer in turn" / "a whole token":
+
+| | default pool | `AIL_THREADS=4` | `AIL_THREADS=8` |
+|---|---|---|---|
+| seed 29d, exact | 72 / 78.1 | 74 / 79.1 | 64 / 70.1 |
+| seed 29d, `--act 8` | 35 / 39.2 | 34 / 39.2 | 32 / 37.3 |
+| chain 42, exact | 43 / 47.2 | 43 / 48.3 | 40 / 45.4 |
+| chain 42, `--act 8` | 29 / 33.2 | 29 / 33.6 | 30 / 35.5 |
+
+The one-token `sdot` kernels take exact decode from 12.3 to 19.6 tok/s and `--act 8` from about 22 to 27.7. The
+head is 6.3 ms exact and 4.0 ms with `--act 8`.
+
+- `rows_u4i8` in `rows4` made no difference on the Mac's model directory (its scales are probably bf16, which the
+  kernel does not read; not checked). `rows_q4_0` was slower than `sums_q4_0` and the fold in AIL on a Q4_0 file
+  (12.7 against 13.2 tok/s, 16.2 against 19.1 with `--act 8`), so `GROWS_KERNEL` is off.
+- Q6_K in place (`sums_q6_k`) is fast on ARM64 in chain 42: a Q4_K_M file decodes at 12.7 tok/s (13.2 with the
+  unpacked copy) and its peak footprint falls from 638 MB to 160 MB.
+- The head on the GPU (`--gpu-head`, notes/gpu-head.md): the pass itself is 3.5 to 4 ms for the exact `u4x` kernel,
+  but reading 3.6M sums back takes 240 ms (`Buffer.read_sums` copies a byte at a time), so the exact mode decodes at
+  3 tok/s; the `f32` mode is 12.7 ms against the CPU's 6.3 (9.2 ms of it reading 152K floats back), 15.2 tok/s
+  against 19.1. Same bits in the exact mode, same top row in `f32`. Waits on kksimp/ail issue 1599.
+- Several tokens a pass (PR 41's `blocks`): 2, 3, 4, 5 tokens cost 2.1, 3.3, 3.7, 4.1 steps exact, and the heads of
+  5 cost 4.0 heads, so drafts do not pay on the M2 yet (in the cloud box 5 tokens cost 2.8 steps).
