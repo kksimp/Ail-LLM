@@ -309,6 +309,8 @@ src/llm/sample.ail     the sampling chain and its seeded random generator
 src/llm/stop.ail       stop rules on the generated text
 src/llm/chat.ail       chat templates (the ChatML family)
 src/llm/generate.ail   the generation loop that the command line and the server share
+src/llm/gate.ail       the checker gate: each finished AIL line checked, an error spliced or banned, the cache kept
+src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion, the survey of false errors
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
 tools/ref/gguf_ref.py  the same on a GGUF file: Q4_0, Q8_0, Q4_K, Q6_K, F32 and F16 tensors dequantized
 tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX does
@@ -321,6 +323,8 @@ tools/synth_model.py   a random model with the 1.5B coder model's shapes, for ti
 tools/ceiling/         C reference kernels (measurement only): what the hardware does, for notes/gaps.md
 notes/gaps.md          profile and the list of what ail-llm needs from AIL, with the issues filed
 docs/EDGE.md           ideas where AIL's design gives ail-llm an edge, ranked, with their status
+docs/GATE.md           the checker gate: what it does, measured against a re-prompt, limits
+tools/gate/            the gate's 20 tasks, run.sh and summary.py
 docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
 ```
 
