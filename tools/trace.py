@@ -12,7 +12,7 @@ greedy tokens must be identical. Prints time to the first token for both, the
 prompt tokens the engine reused and the engine's resident memory after each
 request.
 
-usage: tools/trace.py BIN MODEL_DIR [FILE] [--chars N] [-n N] [--no-fresh]
+usage: tools/trace.py BIN MODEL_DIR [FILE] [--chars N] [-n N] [--no-fresh] [--ahead N]
 """
 import json
 import random
@@ -70,7 +70,7 @@ def rss_mb(pid):
 
 def main():
     args = sys.argv[1:]
-    n, chars, do_fresh = 8, 1000, True
+    n, chars, do_fresh, ahead = 8, 1000, True, []
     pos = []
     i = 0
     while i < len(args):
@@ -78,6 +78,8 @@ def main():
             n = int(args[i + 1]); i += 2
         elif args[i] == "--chars":
             chars = int(args[i + 1]); i += 2
+        elif args[i] == "--ahead":
+            ahead = ["--ahead", args[i + 1]]; i += 2
         elif args[i] == "--no-fresh":
             do_fresh = False; i += 1
         else:
@@ -88,7 +90,7 @@ def main():
     path = pos[2] if len(pos) > 2 else "tools/trace-prompt.txt"
     reqs = requests(open(path, encoding="utf-8").read(), chars)
 
-    srv = subprocess.Popen([binary, "serve", model], stdin=subprocess.PIPE,
+    srv = subprocess.Popen([binary, "serve", model] + ahead, stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE, text=True)
     rows = []
     for k, (kind, prompt) in enumerate(reqs):
