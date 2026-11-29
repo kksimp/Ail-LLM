@@ -1,0 +1,177 @@
+# Measurements for drafts the model makes for itself (`ail-llm selfdraft`):
+# how often a cheap predictor names the token exact greedy decoding then
+# chooses. Debug only: nothing here changes generation.
+#
+# For each prompt, exact greedy decoding runs token by token; before each
+# step, on the same exact prefix (re-synchronised after every miss):
+# - the 8-bit activation step (`--act 8`) on the exact cache, its argmax;
+# - the head on the hidden state after layer L, its argmax, over the whole
+#   vocabulary and over the ids below `LOW_IDS` only;
+# - the most frequent successor of the last token (bigram) and of the last
+#   two (trigram) in the text so far, prompt and output, and in the output
+#   alone.
+
+## The layers whose hidden state is tried as an early exit.
+TAPS := [8, 12, 16, 20, 24]
+
+## A restricted head: ids below this (the tokenizer's earliest merges).
+LOW_IDS := 4096
+
+## `step_hidden` that also returns the hidden state after each layer of
+## `TAPS` (the final state last).
+fn step_taps(m Model, mut c Cache, tok int) List[List[float]]
+    pos := c.pos
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    mut x := dequant_row(m.d, m.embed, m.bf, tok)
+    mut out := List[List[float]]()
+    for li in 0..m.cfg.n_layers
+        x = layer_fwd(m, m.layers[li], x, mut c.kv[li], pos, cs, sn)
+        if TAPS.contains(li + 1)
+            out.push(x)
+    c.pos += 1
+    out.push(x)
+    out
+
+fn argmax_below(xs List[float], n int) int
+    mut best := 0
+    for i in 1..n.min(xs.len())
+        if xs[i] > xs[best]
+            best = i
+    best
+
+## The most frequent value in `counts`, ties to the earliest seen (-1: none).
+fn top_next(counts Map[int, Map[int, int]], key int) int
+    nx := counts.get(key) else return -1
+    mut best := -1
+    mut bc := 0
+    for k in nx.keys().sorted()
+        if nx[k] > bc
+            bc = nx[k]
+            best = k
+    best
+
+fn bump(mut counts Map[int, Map[int, int]], key int, val int)
+    mut nx := counts.get(key) else Map[int, int]()
+    nx[val] = (nx.get(val) else 0) + 1
+    counts[key] = nx
+
+## One prompt's agreement record: per generated token after the first,
+## whether each predictor named it (1) or not (0), as rows of `names`.
+pub struct Agree
+    pub names List[str]
+    pub hits List[List[int]]
+    pub ids List[int]
+    ## Tokens of the exact output that are below `LOW_IDS`.
+    pub low int
+    ## The output of plain greedy decoding in the 8-bit activation mode (its
+    ## own cache, prompt included).
+    pub ids8 List[int]
+
+## Greedy exact decoding of up to `n` tokens after `prompt`, with every
+## predictor tried before each step.
+pub fn self_draft_agree(m Model, prompt List[int], n int, eos List[int]) Agree
+    mut m8 := m
+    set_act8(mut m8, true)
+    mut names := ["act8"]
+    for l in TAPS
+        names.push("exit{l}")
+    for l in TAPS
+        names.push("exit{l}/low")
+    names.push("last/low")
+    names.push("bigram")
+    names.push("trigram")
+    names.push("bigram-out")
+    names.push("trigram-out")
+    names.push("bigram-has")
+    names.push("trigram-has")
+    names.push("lookup")
+    names.push("lookup-has")
+    mut hits := [List[int]() for _n in 0..names.len()]
+    mut c := new_cache(m)
+    mut logits := prefill(m, mut c, prompt)
+    mut hist := prompt
+    mut big := Map[int, Map[int, int]]()
+    mut tri := Map[int, Map[int, int]]()
+    mut bigo := Map[int, Map[int, int]]()
+    mut trio := Map[int, Map[int, int]]()
+    V := 1 << 20
+    for i in 1..prompt.len()
+        bump(mut big, prompt[i - 1], prompt[i])
+        if i >= 2
+            bump(mut tri, prompt[i - 2] * V + prompt[i - 1], prompt[i])
+    mut out := List[int]()
+    mut low := 0
+    while out.len() < n
+        y := argmax(logits)
+        if eos.contains(y)
+            break
+        if y < LOW_IDS
+            low += 1
+        out.push(y)
+        hist.push(y)
+        h := hist.len()
+        bump(mut big, hist[h - 2], y)
+        bump(mut tri, hist[h - 3] * V + hist[h - 2], y)
+        if out.len() >= 2
+            bump(mut bigo, out[out.len() - 2], y)
+        if out.len() >= 3
+            bump(mut trio, out[out.len() - 3] * V + out[out.len() - 2], y)
+        if out.len() == n
+            break
+        # Predict the token after `y`, then compute it exactly.
+        mut cc := sealed(c)
+        a8 := argmax(step(m8, mut cc, y))
+        taps := step_taps(m, mut c, y)
+        logits = head_logits(m, taps[taps.len() - 1])
+        nxt := argmax(logits)
+        mut row := [if a8 == nxt then 1 else 0]
+        mut lows := List[int]()
+        for k in 0..TAPS.len()
+            el := head_logits(m, taps[k])
+            row.push(if argmax(el) == nxt then 1 else 0)
+            lows.push(if argmax_below(el, LOW_IDS) == nxt then 1 else 0)
+        row.extend(lows)
+        row.push(if argmax_below(logits, LOW_IDS) == nxt then 1 else 0)
+        row.push(if top_next(big, y) == nxt then 1 else 0)
+        row.push(if top_next(tri, hist[h - 2] * V + y) == nxt then 1 else 0)
+        row.push(if top_next(bigo, y) == nxt then 1 else 0)
+        row.push(
+            if out.len() >= 2 and top_next(trio, out[out.len() - 2] * V + y) == nxt then 1 else 0,
+        )
+        row.push(if top_next(big, y) >= 0 then 1 else 0)
+        row.push(if top_next(tri, hist[h - 2] * V + y) >= 0 then 1 else 0)
+        ld := lookup_draft(hist, 1)
+        row.push(if ld.len() == 1 and ld[0] == nxt then 1 else 0)
+        row.push(if ld.len() == 1 then 1 else 0)
+        for k in 0..row.len()
+            hits[k].push(row[k])
+    mut c8 := new_cache(m8)
+    mut l8 := prefill(m8, mut c8, prompt)
+    mut out8 := List[int]()
+    while out8.len() < n
+        y := argmax(l8)
+        if eos.contains(y)
+            break
+        out8.push(y)
+        if out8.len() < n
+            l8 = step(m8, mut c8, y)
+    Agree(names: names, hits: hits, ids: out, low: low, ids8: out8)
+
+## Mean of `min(run, k)` over positions, where `run` is the number of hits in
+## a row starting there: the drafted tokens a round of `k` accepts, on average,
+## when the drafter is re-synchronised to the exact prefix after each round.
+pub fn mean_run(h List[int], k int) float
+    if h.is_empty()
+        return 0.0
+    mut s := 0
+    for i in 0..h.len()
+        mut r := 0
+        while r < k and i + r < h.len() and h[i + r] == 1
+            r += 1
+        s += r
+    s.to_float() / h.len().to_float()
+
+@test fn mean_run_counts_runs()
+    assert_eq(mean_run([1, 1, 0, 1], 2), 1.0)
+    assert_eq(mean_run([1, 1, 1, 1], 1), 1.0)
