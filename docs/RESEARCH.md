@@ -376,3 +376,67 @@ Three calls a row over the fixed kernels already equal one three-lane `block_u4i
 pass. `block_u4i8` with groups of 8 bytes leaves its fast path (one lane most of all),
 which is why the first Q6_K version lost. What is missing is in kksimp/ail issue 1698:
 K-format kernels, several planes and rows a call, and tokens in lanes for prompts.
+
+## Where a token's time goes, and the Mac's two kinds of core (2026-11-29)
+
+`ail-llm kernels` on the M2 (4 performance and 4 efficiency cores), AIL c19a10d0:
+
+| | exact | `--act 8` |
+|---|---|---|
+| all products of a token, layer 0 repeated | 72 to 76 ms | 36 to 38 ms |
+| every layer in turn (weights not in cache) | 80 ms | 41 ms |
+| a whole token when generating | 90 ms (11.1 tok/s) | 53 ms (18.8 tok/s) |
+
+So on the Mac memory is not the limit, and 10 to 12 ms of a token is outside the
+products (attention, norms, packing at 2 ms, the parallel steps' starts). In the x86
+cloud box `--act 8` loses a third to memory (60 ms against 92); 2 MB pages would give
+back 3 to 25 ms of it (C measurement), rows per kernel call do not matter.
+
+Small products cost more per row than large ones on the Mac (q, k, v: 111 ns a row;
+gate and up: 61), because a step of 256 rows gives 8 tasks to 8 unequal cores. Measured:
+
+| | exact products | `--act 8` |
+|---|---|---|
+| `ROWS_STEP` 64 | 69 ms | 36 ms |
+| `ROWS_STEP` 128 (now) | 65 ms | 35 ms |
+| `ROWS_STEP` 256 (before) | 72 ms | 36 ms |
+| `ROWS_STEP` 512 | 81 ms | 35 ms |
+| `AIL_PAR_CLASSES=1` | 82 ms, 10.2 tok/s | 37 ms, 19.0 tok/s |
+| `AIL_THREADS=4` | 90 ms, 9.6 tok/s | 42 ms, 18.3 tok/s |
+| `AIL_THREADS=6` | 80 ms, 10.5 tok/s | 38 ms, 18.5 tok/s |
+
+The default (all 8 threads) is best; the efficiency cores earn their place. In the cloud
+box 128 and 256 are level and 64 or less is slower.
+
+## GGUF block kernels (AIL chain 36, 2026-11-29)
+
+`block_q4_0`, `block_q8_0` and `block_q4_k` (type.bytes.30) in a micro-benchmark, one
+thread, ns a row of 1,536 columns:
+
+| | one-row kernel, a plane | block, 3 planes | block, 8 lanes | block, 16 lanes |
+|---|---|---|---|---|
+| Q4_0 | 64 | 171 | 187 | 349 |
+| Q8_0 | 80 | 225 | 299 | 565 |
+| Q4_K | 65 | 147 | 190 | 315 |
+
+For decode (three planes) the block form is level on small matrices and 40 to 50% slower
+where the weights are not in cache (a 248 MB head: 59 ms against 87 ms on one thread), so
+decode stays on the one-row kernels. For prompts 16 lanes carry five exact tokens a pass,
+and then the kernel is a fifth of the time: the rest is turning sums into floats
+(`fold_planes`, 19%) and the scale fold in AIL. Three layouts of that fold were measured
+on a 172-token prompt, Q4_0, exact:
+
+| fold | tok/s |
+|---|---|
+| one token at a time (no block) | 7.2 |
+| checked `s0 + 256 * s1 + 65536 * s2` on the kernel's sums | 3.9 (69% in a range scan of the sums) |
+| `fold_planes`, then a row and token at a time | 13.1 |
+| `fold_planes`, sums moved to a token-major table, a block for all tokens | 8.5 (the move costs more than the kernel) |
+| `fold_planes`, then a block for the run's tokens, run by run (kept) | 14.4 |
+
+A row's in-order sum over its blocks is 48 dependent additions; folding a block for
+several tokens (or rows) at once runs those chains side by side.
+
+Tried for decode on that idea: four rows folded side by side in `rows4` (same bits).
+In the cloud box it is level with one row at a time (99 against 104 ms exact, 61 against
+62 ms with `--act 8`), so the out-of-order core already overlaps the rows; not kept.

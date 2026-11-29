@@ -191,21 +191,24 @@ weights are read in place from the mapped file. What is there:
 - **F32** norms and biases.
 - The architecture `qwen2` (the decoder this program runs).
 
-Not there yet: the other K formats (Q5_K, Q3_K, Q2_K), and a block kernel, so a prompt is
-fed one token at a time (at the speed of decoding); prefix files work as usual.
+A prompt goes through the layers in blocks of tokens, as for an MLX directory: AIL's
+`block_q4_0`, `block_q8_0` and `block_q4_k` take 16 lanes, so one pass over a few rows
+carries five tokens of three digit planes each, or 16 tokens with `--act 8`. A token gives
+the same bits in a block as alone (`--stepwise`). Decoding stays on the one-row kernels:
+the block form measured slower there on weights that are not in cache.
+
+Not there yet: the other K formats (Q5_K, Q3_K, Q2_K), and a kernel for Q6_K, whose
+matrices also go a token at a time in a prompt.
 
 On the 4-core x86 cloud box, the same 1.5B model as a Q4_0 file (Q6_K head), a Q4_K_M
 file, a Q8_0 file and an MLX 4-bit directory:
 
-| | decode, exact | decode, `--act 8` | products of one token, exact | `--act 8` |
+| | decode, exact | decode, `--act 8` | prompt, exact | prompt, `--act 8` |
 |---|---|---|---|---|
-| Q4_0 file | 5.9 tok/s | 7.9 tok/s | 119 ms | 73 ms |
-| Q4_K_M file | 5.3 tok/s | 7.7 tok/s | 153 ms | 94 ms |
-| Q8_0 file | 5.8 tok/s | 7.4 tok/s | 109 ms | 73 ms |
-| MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 98 ms | 59 to 66 ms |
-
-A 172-token prompt goes in at 6.5 tok/s from the Q4_0 file, where the MLX directory's
-block path does 19.
+| Q4_0 file | 5.9 tok/s | 7.9 tok/s | 14 tok/s | 16 tok/s |
+| Q4_K_M file | 5.3 tok/s | 7.7 tok/s | 11 tok/s | 18 tok/s |
+| Q8_0 file | 5.8 tok/s | 7.4 tok/s | 12 tok/s | 13 tok/s |
+| MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 19 tok/s | |
 
 `tools/check.sh` gives "all match" for all three files: every greedy token equals the NumPy
 reference's, which dequantizes each tensor as its format defines it.
@@ -266,7 +269,7 @@ src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/llm/st.ail         safetensors header
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
-src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q4_K rows in place, Q6_K unpacked at load
+src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q4_K rows in place, one token or a block; Q6_K unpacked at load
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
