@@ -3,6 +3,7 @@
 # prompts: the tokenizer's ids and the greedy tokens must be identical.
 # Needs python3 with numpy and tokenizers (installed into .venv-ref if missing).
 #
+#   tools/check.sh FILE.gguf            the same for a GGUF file, tokens only (the ids are ail-llm's)
 #   tools/check.sh MODEL_DIR            the CPU build: every token identical ("all match"),
 #       with the exact cache (--kv f64) and with the default half-precision cache. With the
 #       default cache a generation may leave the reference only at a token where the
@@ -23,6 +24,10 @@ if [ "${2:-}" = --accel ]; then
     bin=build/ail-llm-accel
     export AIL_LLM_ACCEL=1
 fi
+# A GGUF file has no tokenizer.json to check the ids against: the reference
+# (tools/ref/gguf_ref.py) is given ail-llm's ids, and only the tokens are compared.
+gguf=
+case "$model" in *.gguf) gguf=1 ;; esac
 margin="${ACCEL_MARGIN:-0.25}"
 margin16="${F16_MARGIN:-0.05}"
 py=python3
@@ -51,12 +56,16 @@ near=0
 while IFS= read -r prompt; do
     [ -z "$prompt" ] && continue
     printf '%s' "$prompt" > build/check-prompt.txt
-    want_ids="$($py -c 'import sys; from tokenizers import Tokenizer; t = Tokenizer.from_file(sys.argv[1] + "/tokenizer.json"); print(" ".join(map(str, t.encode(open(sys.argv[2]).read()).ids)))' "$model" build/check-prompt.txt)"
     got_ids="$($bin tokenize "$model" build/check-prompt.txt)"
-    if [ "$want_ids" != "$got_ids" ]; then
-        echo "FAIL tokenize: $prompt"; fails=$((fails + 1)); continue
+    if [ -n "$gguf" ]; then
+        ref="$($py tools/ref/gguf_ref.py "$model" "$got_ids" "$n")"
+    else
+        want_ids="$($py -c 'import sys; from tokenizers import Tokenizer; t = Tokenizer.from_file(sys.argv[1] + "/tokenizer.json"); print(" ".join(map(str, t.encode(open(sys.argv[2]).read()).ids)))' "$model" build/check-prompt.txt)"
+        if [ "$want_ids" != "$got_ids" ]; then
+            echo "FAIL tokenize: $prompt"; fails=$((fails + 1)); continue
+        fi
+        ref="$($py tools/ref/ref.py "$model" "$prompt" "$n")"
     fi
-    ref="$($py tools/ref/ref.py "$model" "$prompt" "$n")"
     want="$(sed -n 's/^gen_ids //p' <<< "$ref")"
     got="$($bin "$model" --ids "$got_ids" -n "$n" --quiet --kv f64 2>&1 | sed -n 's/^ids //p')"
     got16="$($bin "$model" --ids "$got_ids" -n "$n" --quiet 2>&1 | sed -n 's/^ids //p')"
