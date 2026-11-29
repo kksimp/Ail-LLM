@@ -22,6 +22,10 @@ use llm
 ## Tokens to generate when a request names no `max_tokens`.
 DEFAULT_MAX := 64
 
+## Tokens each greedy memo may be extended by while idle (`--ahead N`; 0
+## turns the work ahead off). See src/llm/ahead.ail.
+AHEAD := 64
+
 ## A request, read from its JSON: the prompt's token ids and how to generate.
 struct Job
     ids List[int]
@@ -117,8 +121,17 @@ fn error_json(id Json, msg str) str
     r.set("error", Json.Str(msg))
     r.to_text()
 
-## One request line over standard input, answered on standard output.
-fn serve_line(mut e llm.Engine, line str)
+## The ids a client sends after accepting the output of request `j` (prompt
+## `ids`): the prompt's text and the output's, encoded again (a client
+## sending ids appends the output's), for `Engine.plan_ahead`.
+fn accept_ids(e llm.Engine, j Json, ids List[int], c llm.Completion) List[int]
+    if p := j.str("prompt")
+        return llm.encode(e.tok, "{p}{c.gen.text}")
+    ids.concat(llm.encode(e.tok, c.gen.text))
+
+## One request line over standard input, answered on standard output; then
+## the work ahead is planned with `ahead` tokens (0: none).
+fn serve_line(mut e llm.Engine, line str, ahead int)
     j := parse_json(line) else err
         send(error_json(Json.Null, "bad JSON: {err}"))
         return
@@ -129,16 +142,54 @@ fn serve_line(mut e llm.Engine, line str)
     idt := id.to_text()
     c := e.complete(job.ids, job.opts, |piece| stream(idt, piece))
     send(done_json(id, c).to_text())
+    if ahead > 0
+        e.plan_ahead(accept_ids(e, j, job.ids, c), ahead)
 
 ## Sends one streamed piece of request `idt` (the id's JSON text).
 fn stream(idt str, piece bytes) bool
     send("\{\"id\":{idt},\"token\":{Json.Str(piece.text()).to_text()}}")
     true
 
-fn serve_stdio(mut e llm.Engine)
-    while line := io.read_line()
+## Reads a line of standard input into `lines` each time `go` gives a turn,
+## and closes `lines` at the end of input. A thread blocked reading standard
+## input holds up the garbage collector of the AIL runtime of 2026-11 until a
+## line comes, so the engine gives the turn only once it has answered: a
+## collection then can only hold up work ahead, never a request.
+fn read_lines(lines Channel[str], go Channel[int])
+    while _turn := go.recv()
+        line := io.read_line() else break
+        lines.send(line)
+    lines.close()
+
+## With `ahead` tokens of work ahead (0: none), a task reads the requests so
+## that the engine can work between them and look for one after each pass:
+## a request waits at most one pass.
+fn serve_stdio(mut e llm.Engine, ahead int)
+    if ahead == 0
+        while line := io.read_line()
+            if line.trim() != ""
+                serve_line(mut e, line, 0)
+        return
+    lines := Channel[str](1)
+    go := Channel[int](1)
+    g := TaskGroup()
+    g.add(spawn read_lines(lines, go))
+    go.send(1)
+    while true
+        mut line := ""
+        if l := lines.try_recv()
+            line = l
+        elif e.idle_pass()
+            continue
+        elif l := lines.recv()
+            line = l
+        else
+            break
         if line.trim() != ""
-            serve_line(mut e, line)
+            serve_line(mut e, line, ahead)
+        go.send(1)
+    go.close()
+    g.wait_all() else return
 
 ## Throws away streamed text (the HTTP answer comes whole).
 fn drop_text(_piece bytes) bool
@@ -156,7 +207,7 @@ fn http_error(status int, msg str) net.Response
 
 ## `POST /v1/completions`: a prompt (text, or an array of token ids) to an
 ## OpenAI-style completion, generated whole.
-fn completions(mut e llm.Engine, body str) net.Response
+fn completions(mut e llm.Engine, body str, ahead int) net.Response
     j := parse_json(body) else err
         return http_error(400, "bad JSON: {err}")
     mut req := j
@@ -165,6 +216,8 @@ fn completions(mut e llm.Engine, body str) net.Response
     job := read_job(e, req) else err
         return http_error(400, err.msg)
     c := e.complete(job.ids, job.opts, drop_text)
+    if ahead > 0
+        e.plan_ahead(accept_ids(e, req, job.ids, c), ahead)
     n := c.gen.ids.len()
     mut choice := Json.Obj([])
     choice.set("text", Json.Str(c.gen.text))
@@ -183,26 +236,41 @@ fn completions(mut e llm.Engine, body str) net.Response
     r.set("usage", usage)
     json_response(200, r)
 
-## Answers the requests to `srv` one at a time: the engine has one cache.
-fn serve_http(mut e llm.Engine, srv net.Server)
-    io.eprint("listening on http://{srv.addr()}")
+## Sends each exchange `srv` accepts to `ch`.
+fn accept_all(srv net.Server, ch Channel[net.Exchange])
     while true
         ex := srv.accept() else continue
+        ch.send(ex)
+
+## Answers the requests to `srv` one at a time: the engine has one cache.
+## With `ahead` tokens of work ahead, a task accepts the connections and the
+## engine works between requests, as `serve_stdio` does.
+fn serve_http(mut e llm.Engine, srv net.Server, ahead int)
+    io.eprint("listening on http://{srv.addr()}")
+    ch := Channel[net.Exchange](16)
+    g := TaskGroup()
+    g.add(spawn accept_all(srv, ch))
+    while true
+        mut got := ch.try_recv()
+        if got == none and not (ahead > 0 and e.idle_pass())
+            got = ch.recv()
+        ex := got else continue
         rq := ex.request
         res := if rq.path != "/v1/completions"
             http_error(404, "not found: {rq.path}")
         elif rq.method != "POST"
             http_error(405, "use POST")
         else
-            completions(mut e, rq.body)
+            completions(mut e, rq.body, ahead)
         ex.respond(res) else continue
+    g.wait_all() else return
 
 fn fail(msg str) never
     io.eprint("error: {msg}")
     io.exit(1)
 
 fn usage() never
-    io.eprint("usage: ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8] [--memo FILE | --memo-trust FILE]")
+    io.eprint("usage: ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8] [--memo FILE | --memo-trust FILE] [--ahead N]")
     io.exit(2)
 
 fn open(dir str, prefixes List[str], kv_f16 bool, act8 bool, memo str, trust bool) llm.Engine
@@ -230,6 +298,7 @@ pub fn run(args List[str]) never
     mut act8 := false
     mut memo := ""
     mut trust := false
+    mut ahead := AHEAD
     mut i := 2
     while i < args.len()
         if args[i] == "--http"
@@ -247,17 +316,19 @@ pub fn run(args List[str]) never
             act8 = true
         elif args[i] == "--act" and args[i + 1] == "exact"
             act8 = false
+        elif args[i] == "--ahead"
+            ahead = args[i + 1].to_int() else usage()
         else
             usage()
         i += 2
     if addr == ""
         mut e := open(args[1], prefixes, kv_f16, act8, memo, trust)
-        serve_stdio(mut e)
+        serve_stdio(mut e, ahead)
         io.exit(0)
     # Listen before loading: in the AIL runtime of 2026-11, the first socket after
     # a garbage collection can wait forever on the socket table's lock.
     srv := net.serve(addr) else err
         fail("cannot listen on {addr}: {err}")
     mut e := open(args[1], prefixes, kv_f16, act8, memo, trust)
-    serve_http(mut e, srv)
+    serve_http(mut e, srv, ahead)
     io.exit(0)
