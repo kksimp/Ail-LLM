@@ -180,30 +180,34 @@ weights are read in place from the mapped file. What is there:
 - **Q4_0 and Q8_0** matrices, on AIL's `sums_q4_0` and `sums_q8_0` kernels. The inputs
   are the same exact integers as for an MLX file (three planes of base-256 digits, one
   kernel call a plane and row), so the default path is exact and `--act 8` is one call.
-- **Q6_K** matrices (the head of a Q4_0 file is often one). AIL has no kernel for the
+- **Q4_K** matrices, on AIL's `sums_q4_k`: the 256 inputs of a super-block share one
+  scale, since the kernel folds the eight sub-block scales itself. With Q6_K below, the
+  common `Q4_K_M` files run.
+- **Q6_K** matrices (the head of a Q4_0 file, and half of the value and down projections
+  of a `Q4_K_M` file). AIL has no kernel for the
   layout yet, so a Q6_K matrix is unpacked at load into Q8_0's layout (8.5 bits a weight
   in memory, about 0.2 s for a 150,000-row head) and each plane goes through the kernel
   twice, once for each half of a block, since Q6_K has a scale every 16 weights.
 - **F32** norms and biases.
 - The architecture `qwen2` (the decoder this program runs).
 
-Not there yet: the other K formats (Q4_K, Q5_K, ...), which the common `Q4_K_M` files
-use, and a block kernel, so a prompt is fed one token at a time (at the speed of decoding)
-and prefix files work as usual.
+Not there yet: the other K formats (Q5_K, Q3_K, Q2_K), and a block kernel, so a prompt is
+fed one token at a time (at the speed of decoding); prefix files work as usual.
 
-On the 4-core x86 cloud box, the same 1.5B model as a Q4_0 file (Q6_K head), as a Q8_0
-file and as an MLX 4-bit directory:
+On the 4-core x86 cloud box, the same 1.5B model as a Q4_0 file (Q6_K head), a Q4_K_M
+file, a Q8_0 file and an MLX 4-bit directory:
 
 | | decode, exact | decode, `--act 8` | products of one token, exact | `--act 8` |
 |---|---|---|---|---|
 | Q4_0 file | 5.9 tok/s | 7.9 tok/s | 119 ms | 73 ms |
+| Q4_K_M file | 5.3 tok/s | 7.7 tok/s | 153 ms | 94 ms |
 | Q8_0 file | 5.8 tok/s | 7.4 tok/s | 109 ms | 73 ms |
 | MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 98 ms | 59 to 66 ms |
 
 A 172-token prompt goes in at 6.5 tok/s from the Q4_0 file, where the MLX directory's
 block path does 19.
 
-`tools/check.sh` gives "all match" for both files: every greedy token equals the NumPy
+`tools/check.sh` gives "all match" for all three files: every greedy token equals the NumPy
 reference's, which dequantizes each tensor as its format defines it.
 
 ## Drafts
@@ -262,7 +266,7 @@ src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/llm/st.ail         safetensors header
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
-src/llm/gq.ail         GGUF block formats in place: Q4_0 and Q8_0 rows, Q6_K unpacked at load
+src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q4_K rows in place, Q6_K unpacked at load
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
@@ -277,7 +281,7 @@ src/llm/stop.ail       stop rules on the generated text
 src/llm/chat.ail       chat templates (the ChatML family)
 src/llm/generate.ail   the generation loop that the command line and the server share
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
-tools/ref/gguf_ref.py  the same on a GGUF file: Q4_0, Q8_0, Q6_K, F32 and F16 tensors dequantized
+tools/ref/gguf_ref.py  the same on a GGUF file: Q4_0, Q8_0, Q4_K, Q6_K, F32 and F16 tensors dequantized
 tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX does
 tools/check.sh         checks tokens and generations against the reference
 tools/trace.py         keystroke trace: serve against fresh runs, timings and equality

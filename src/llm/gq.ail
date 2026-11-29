@@ -11,6 +11,7 @@ FMT_MLX := 0
 FMT_Q4_0 := 1
 FMT_Q8_0 := 2
 FMT_Q6_K := 3
+FMT_Q4_K := 4
 
 ## Weights a block.
 GBLOCK := 32
@@ -47,7 +48,7 @@ fn gpack(x List[float], m QLin) GPack
     mut sx := List[float]()
     mut cx := List[float]()
     grp := m.group
-    lim := x_lim(grp, 4).to_float()
+    lim := if grp == Q4K_GROUP then Q4K_LIM else x_lim(grp, 4).to_float()
     mid := gmid(m.fmt)
     mut g := 0
     while g < x.len()
@@ -131,6 +132,8 @@ fn grows(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p GP
 fn gdequant_row(d bytes, m QLin, bf List[float], r int) List[float]
     if m.fmt == FMT_Q6_K
         return q6_row(d, m, bf, r)
+    if m.fmt == FMT_Q4_K
+        return q4k_row(d, m, bf, r)
     bs := gblock_bytes(m.fmt)
     nb := m.cols / GBLOCK
     mut out := List[float]()
@@ -276,6 +279,70 @@ fn q6_row(d bytes, m QLin, bf List[float], r int) List[float]
         out.push(ch.i8(at + c / GBLOCK * 34 + 2 + c % GBLOCK).to_float() * s)
     out
 
+# Q4_K: super-blocks of 256 weights in 144 bytes: half-precision `d` and
+# `dmin`, 12 bytes holding a 6-bit scale `sc[j]` and a 6-bit minimum `mn[j]`
+# for each of 8 sub-blocks of 32, then 128 bytes of nibbles `q` (chunk `c` of
+# 32 bytes holds sub-block `2c` in its low nibbles and `2c + 1` in its high
+# ones). The weight is `d * sc[j] * q - dmin * mn[j]`. `sums_q4_k` gives, per
+# super-block, `sum_j sc[j] * dot_j` and `sum_j mn[j] * xsum_j` against 256
+# `i8` inputs, so the inputs of a super-block share one scale.
+
+Q4K_BLOCK := 144
+Q4K_GROUP := 256
+
+## The sum of `|xi|` a group of 256 inputs is scaled to: as much as three
+## signed base-256 digits hold, which keeps the rounding of a group of 256 at
+## that of the 4-bit path's groups of 64.
+Q4K_LIM := 8000000.0
+
+## Rows `a` to `b - 1` of a Q4_K `m` times x (packed by `gpack` with groups of
+## 256), pushed to `ys`.
+fn rows4k(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p GPack)
+    nsb := m.cols / Q4K_GROUP
+    rb := nsb * Q4K_BLOCK
+    mut s0 := List[int]()
+    mut s1 := List[int]()
+    mut s2 := List[int]()
+    for r in a..b
+        off := m.woff + r * rb
+        s0.sums_q4_k(d[off..off + rb], p.x0)
+        if p.planes == 3
+            s1.sums_q4_k(d[off..off + rb], p.x1)
+            s2.sums_q4_k(d[off..off + rb], p.x2)
+        mut acc := 0.0
+        mut at := off
+        for sb in 0..nsb
+            mut dot := s0[2 * sb]
+            mut mins := s0[2 * sb + 1]
+            if p.planes == 3
+                dot += 256 * s1[2 * sb] + 65536 * s2[2 * sb]
+                mins += 256 * s1[2 * sb + 1] + 65536 * s2[2 * sb + 1]
+            acc += p.sx[sb]
+                * (bf[d.u16_le(at)] * dot.to_float() - bf[d.u16_le(at + 2)] * mins.to_float())
+            at += Q4K_BLOCK
+        ys.push(acc)
+
+## Row `r` of a Q4_K `m` as floats.
+fn q4k_row(d bytes, m QLin, bf List[float], r int) List[float]
+    nsb := m.cols / Q4K_GROUP
+    mut out := List[float]()
+    for sb in 0..nsb
+        at := m.woff + (r * nsb + sb) * Q4K_BLOCK
+        dd := bf[d.u16_le(at)]
+        dmin := bf[d.u16_le(at + 2)]
+        for j in 0..8
+            mut sc := d.u8(at + 4 + j) & 63
+            mut mn := d.u8(at + 8 + j) & 63
+            if j >= 4
+                sc = (d.u8(at + 8 + j) & 15) | ((d.u8(at + j) >> 6) << 4)
+                mn = (d.u8(at + 8 + j) >> 4) | ((d.u8(at + 4 + j) >> 6) << 4)
+            s := dd * sc.to_float()
+            lo := dmin * mn.to_float()
+            for i in 0..32
+                q := (d.u8(at + 16 + 32 * (j / 2) + i) >> (4 * (j % 2))) & 15
+                out.push(s * q.to_float() - lo)
+    out
+
 @test fn gguf_rows_match_dequantized()
     for fmt in [FMT_Q4_0, FMT_Q8_0]
         cols := 64
@@ -361,4 +428,44 @@ fn q6_row(d bytes, m QLin, bf List[float], r int) List[float]
                 want += w[c] * x[c]
                 mag += (w[c] * x[c]).abs()
             tol := if act8 then 0.02 else 0.00001
+            assert((y[r] - want).abs() <= tol * mag)
+
+@test fn q4_k_rows_match_dequantized()
+    cols := 512
+    rows := 3
+    mut raw := List[u8]()
+    mut s := 9
+    for r in 0..rows * cols / Q4K_GROUP
+        raw.push_u16_le(0x2c00 + 32 * r)
+        raw.push_u16_le(0x3000 + 16 * r)
+        for _k in 0..Q4K_BLOCK - 4
+            s = (s * 1103515245 + 12345) % 2147483648
+            raw.push(((s >> 16) & 255).to_u8())
+    d := bytes.from_list(raw)
+    bf := f16_table()
+    x := [((i * 37 % 101) - 50).to_float() / 7.0 for i in 0..cols]
+    for act8 in [false, true]
+        m := QLin(
+            woff: 0,
+            soff: 0,
+            boff: 0,
+            rows: rows,
+            cols: cols,
+            bits: 4,
+            group: Q4K_GROUP,
+            bias: [],
+            accel: false,
+            act8: act8,
+            fmt: FMT_Q4_K,
+            aux: [],
+        )
+        y := matvec(d, m, bf, x)
+        for r in 0..rows
+            w := dequant_row(d, m, bf, r)
+            mut want := 0.0
+            mut mag := 0.0
+            for c in 0..cols
+                want += w[c] * x[c]
+                mag += (w[c] * x[c]).abs()
+            tol := if act8 then 0.02 else 0.00002
             assert((y[r] - want).abs() <= tol * mag)
