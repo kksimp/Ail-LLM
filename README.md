@@ -232,6 +232,26 @@ in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of 
 over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
 head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)).
 
+## Memo files
+
+`--memo FILE` keeps a file of greedy continuations: for each token prefix a run has seen,
+the token that followed it (16 bytes a token, appended after each run). Greedy output is a
+function of the weights, the modes that change the numbers (`--kv`, `--act`) and the prefix
+ids, and AIL gives every machine the same bits, so the file's header pins the weights'
+SHA-256 and the modes and the file serves any run, on any machine, with the same ones. A
+run reads the tokens the file knows after its prompt (also when the prompt is an earlier
+prompt plus part of its output) and uses them as a draft: the model checks each one, so a
+stale or damaged file costs time, never output. `--memo-trust` emits them instead, with no
+model work at all; past the file's end the prompt and those tokens are fed in blocks and
+generation goes on. Greedy only: with sampling the file is not used. The server takes
+`--memo FILE` or `--memo-trust FILE` at startup ([src/llm/memo.ail](src/llm/memo.ail)).
+On the 1.5B coder model (edit prompt, 225 tokens, 4 shared cloud cores): a second run of
+60 tokens took 2 model passes as a draft instead of 59, and none trusted (the prompt is not
+fed either); 120 tokens over a memo of the first 60 drafted those 60 and decoded the rest;
+the ids were those of plain decoding every time.
+The cross-machine claim rests on `./run.sh samebits` giving the same hashes on x86-64 and
+ARM64.
+
 ## Serve
 
 `serve` keeps the model, tokenizer and KV cache loaded for an editor that sends nearly the
@@ -281,6 +301,7 @@ src/llm/prefill.ail    the prompt in blocks of tokens through each layer togethe
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
 src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256
 src/llm/spec.ail       drafts: guessed tokens fed as a block, kept while the model agrees
+src/llm/memo.ail       memo files: greedy continuations by a chain hash of the prefix, any machine
 src/llm/tok.ail        byte-level BPE tokenizer: pre-tokenizer, BPE over token ids
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped

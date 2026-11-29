@@ -152,6 +152,25 @@ def main():
             drafts = drafts and got == plain and len(took) == 1
         got, _ = gen(sampling)
         drafts = drafts and got == plain
+    # The memo file (memo.ail): written by a short run, then trusted (its tokens emitted,
+    # the model fed behind them in blocks), then as a draft, then damaged half way.
+    memo = os.path.join(work, "memo.bin")
+    if os.path.exists(memo):
+        os.remove(memo)
+    plain, _ = gen([])
+    short = subprocess.run([exe, model, "x", "--ids", ids, "-n", "40", "--quiet", "--memo", memo],
+                           capture_output=True, text=True)
+    memod = short.returncode == 0 and \
+        [l for l in short.stderr.splitlines() if l.startswith("ids ")][-1][4:] == " ".join(plain.split()[:40])
+    for extra in (["--memo", memo, "--memo-trust"], ["--memo", memo], ["--memo", memo, "--memo-trust"]):
+        got, _ = gen(extra)
+        memod = memod and got == plain
+    d = bytearray(open(memo, "rb").read())
+    d[48 + 16 * 20 + 13] ^= 1
+    open(memo, "wb").write(bytes(d))
+    for extra in (["--memo", memo], ["--memo", memo, "--memo-trust"]):
+        got, _ = gen(extra)
+        memod = memod and got == plain
     # The resident engine: requests that type through earlier output (answered from
     # the greedy memo), that leave it, and one with a half-right draft, each against
     # a fresh run.
@@ -169,15 +188,22 @@ def main():
             if d:
                 r["draft_ids"] = d
             lines.append(json.dumps(r))
-        p = subprocess.run([exe, "serve", model], input="\n".join(lines) + "\n", capture_output=True, text=True)
-        done = [json.loads(l) for l in p.stdout.splitlines() if '"done"' in l]
-        served = len(done) == len(reqs)
-        for (i, n, d), got in zip(reqs, done):
-            p = subprocess.run([exe, model, "x", "--ids", " ".join(map(str, i)), "-n", str(n), "--quiet",
-                                "--no-lookup"],
+        wants = []
+        for i, n, d in reqs:
+            p = subprocess.run([exe, model, "x", "--ids", " ".join(map(str, i)), "-n", str(n), "--quiet", "--no-lookup"],
                                capture_output=True, text=True)
-            want = [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:]
-            served = served and " ".join(map(str, got["ids"])) == want
+            wants.append([l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:])
+        # Plain, then with a new memo file as a draft (written), then trusted.
+        smemo = os.path.join(work, "serve-memo.bin")
+        if os.path.exists(smemo):
+            os.remove(smemo)
+        for extra in ([], ["--memo", smemo], ["--memo-trust", smemo]):
+            p = subprocess.run([exe, "serve", model] + extra, input="\n".join(lines) + "\n",
+                               capture_output=True, text=True)
+            done = [json.loads(l) for l in p.stdout.splitlines() if '"done"' in l]
+            served = served and len(done) == len(reqs)
+            for want, got in zip(wants, done):
+                served = served and " ".join(map(str, got["ids"])) == want
         print("fresh runs and a resident engine (memo, drafts): " + ("same tokens" if served else "DIFFERENT"))
     text = "".join("%s %s\n" % (h, k) for k, h in rows)
     print(text, end="")
@@ -186,11 +212,12 @@ def main():
     pre = rows[0][1] == rows[5][1] and rows[1][1] == rows[6][1]
     print("fresh run and run from a prefix file: " + ("same bits" if pre else "DIFFERENT"))
     print("plain decoding and decoding with drafts: " + ("same tokens" if drafts else "DIFFERENT"))
+    print("plain decoding and a memo file (written, trusted, drafted, damaged): " + ("same tokens" if memod else "DIFFERENT"))
     lo = rows[7][1] == rows[9][1] == rows[12][1] and rows[8][1] == rows[10][1] == rows[13][1]
     print("default half-precision cache, block, one-token and prefix file: " + ("same bits" if lo else "DIFFERENT"))
     a8 = rows[14][1] == rows[16][1] and rows[15][1] == rows[17][1]
     print("8-bit activation mode, block and one-token: " + ("same bits" if a8 else "DIFFERENT"))
-    ok = ok and pre and drafts and served and lo and a8
+    ok = ok and pre and drafts and memod and served and lo and a8
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":
             open(EXPECT, "w").write(text)
