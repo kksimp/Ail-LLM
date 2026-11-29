@@ -329,3 +329,13 @@ that carry two tokens each. What decided it:
   would win, but change the numbers: a new reference, not tried here.
 - Reading the sums back is scalar and costs about as much as the kernel, and inside a counted
   nest the compiler adds a range scan of all the sums after every call (kksimp/ail issue 1687).
+
+## 8-bit activations (2026-11-29)
+
+`--act 8` (README) is the "fewer planes" route: one `i8` lane a token. M2, real 1.5B: decode
+10.6 to 18.6 tok/s, prefill 29.7 to 38.1; 4 cloud x86-64 cores: decode 5.7 to 7.1, prefill
+16.6 to 20.4. Logits move by about 1 (KL up to 0.033). Tried and dropped: a scale for every
+32, 16 or 8 inputs instead of 64 (KL 0.010 to 0.007, 0.002, 0.003 on one prompt), because
+`block_u4i8` with groups under 16 bytes leaves its vector path (decode 6.4 to 4.6, 0.9,
+0.7 tok/s). Open: 16-bit activations need two lanes, which `block_u4i8` gives the cost of
+four; a kernel with `i16` activations would sit between the two modes.
