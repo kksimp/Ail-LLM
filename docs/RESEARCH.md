@@ -458,3 +458,27 @@ On the M2 the new pin with the 128-row step gives exact decode 11.1 to 13.9 tok/
 other engines on the same Mac (`docs/REFERENCE.md`): llama.cpp on the CPU decodes at 47
 tok/s and reads a prompt at 100, so the CPU gap is 3.4 times on decode exact, 2 times with
 `--act 8`, and 3 times on prompts.
+
+## One decoded token on the M2, outside the kernels (2026-11-29)
+
+`ail-llm kernels` now times a whole token (`step`) and the parts outside the products.
+M2, 8 threads: a token is 74.6 ms exact and 43.8 ms with `--act 8`; the products are 69
+and 37 ms of it, so about 6 ms is outside them (attention at 64 positions 48 us a layer,
+SwiGLU 44 us, norms and rotations 2 us each).
+
+A `sample` profile of an `--act 8` decode (9 threads, 29,000 samples): `rows4`, the fold
+of the kernel's sums in AIL, has more samples than the kernel (6,139 against 5,262);
+workers wait in `__ulock_wait` for 31% and spin for 12%, 7% of all samples are clock
+reads inside the spin; packing the 8,960 inputs of the down projection on the main
+thread is 6% of that thread. Products at 1, 2, 4 and 8 threads: 108, 58, 34 and 31 ms,
+and a whole token is slower at 8 than at 4 (42.5 against 41.4 ms).
+
+| tried in `rows4`, same bits | products of one token, x86, exact / `--act 8` |
+|---|---|
+| scales through the 65,536-entry table (kept) | 109 / 67 ms |
+| `d.f16_le(at)` for each scale | 117 / 77 ms |
+| `d.f16s_le` for the rows of a call, then lists | 210 / 82 ms |
+
+Kept: inputs of 4,096 or more are packed in four parts on the pool (8,960 inputs with
+`--act 8`: 73 to 37 us on x86). What is left is the runtime's and the kernel's, in
+kksimp/ail issues 1698, 1631 and 1648.
