@@ -69,18 +69,21 @@ class Gain:
     drafted or not: whether its tokens are then chosen is known for free."""
 
     def __init__(self, prompt, cost10=(0, 10, 17, 22, 26, 28), kmax=4, mmin=2, mmax=16,
-                 gain_min=104, priors=((8, 90), (5, 80), (3, 70), (0, 55)),
-                 weight=64, keep=(3, 4)):
+                 gain_min=100, priors=((16, 95), (12, 80), (3, 65), (0, 60)),
+                 weight=256, keep=(15, 16), split=0):
         self.h = list(prompt)
         self.toks, self.at = [], 0
         self.guess, self.g_at, self.g_miss = [], 0, False
         self.cost10, self.kmax, self.mmin, self.mmax = cost10, kmax, mmin, mmax
         self.gain_min, self.priors, self.weight, self.keep = gain_min, priors, weight, keep
-        self.hit, self.off = 0, 0
+        self.split = split
+        self.rec = [[0, 0], [0, 0]]
+        self.g_cls = 0
 
     def chance(self, n):
         prior = next(p for m, p in self.priors if n >= m)
-        return (prior * self.weight + self.hit * 100) // (self.weight + self.off)
+        hit, off = self.rec[1 if self.split and n >= self.split else 0]
+        return (prior * self.weight + hit * 100) // (self.weight + off)
 
     def draft_len(self, n, avail):
         p = self.chance(n) / 100.0
@@ -106,8 +109,9 @@ class Gain:
         if self.guess:
             tested = self.g_at + (1 if self.g_miss else 0)
             a, b = self.keep
-            self.hit = self.hit * a // b + 16 * self.g_at
-            self.off = self.off * a // b + 16 * tested
+            r = self.rec[self.g_cls]
+            r[0] = r[0] * a // b + 16 * self.g_at
+            r[1] = r[1] * a // b + 16 * tested
         self.toks, self.at = [], 0
         self.guess, self.g_at, self.g_miss = [], 0, False
         k = min(left - 1, self.kmax)
@@ -116,6 +120,7 @@ class Gain:
             cand, n = lookup(self.h, k, self.mmin, self.mmax)
             if cand:
                 self.guess = cand
+                self.g_cls = 1 if self.split and n >= self.split else 0
                 d = cand[: self.draft_len(n, len(cand))]
         self.toks = d
         return 1 + len(d)

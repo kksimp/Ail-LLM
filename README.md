@@ -230,7 +230,14 @@ tokens with a right draft took 12.6 s against 30.9 s, and 25.2 s with a draft ri
 the first half. A block has a fixed cost of several steps today, so a caller's draft goes
 in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of one pass
 over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
-head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)).
+head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)). How many to draft is an
+expected-gain rule: draft `d` tokens when `(1 + p + ... + p^d)` beats the cost of a pass of
+`1 + d` tokens in steps, where `p` comes from the match length and the record of recent
+guesses (drafted or not), and the costs are timed on the machine as it runs (the cloud
+table is only the prior); a draft that cannot pay is not fed. `./run.sh draftbench MODEL
+[N] [--reps R] [--act 8]` runs 12 editor prompts both ways, checks the ids are identical
+and prints tok/s, drafted and chosen tokens and the load-independent estimate;
+`AIL_LLM_PASS_SCALE=150` (testing only) makes multi-token passes 1.5x dearer.
 
 ## Memo files
 

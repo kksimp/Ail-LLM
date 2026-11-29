@@ -1,3 +1,6 @@
+use std.env
+use std.time
+
 # Exact speculation: guess the next tokens, feed the guess as one block, and
 # keep the tokens the model itself then chooses.
 #
@@ -37,10 +40,15 @@ SHORT_MAX := 5
 ## single steps, as much as 5.
 SHORT_MAX8 := 8
 
-## A draft from repeats must promise this many tokens a step, in 1/100ths
-## (100 is plain decoding): estimates err, and a pass that buys nothing must
-## not cost anything.
-GAIN_MIN := 104
+## A draft from repeats must promise more than this many tokens a step, in
+## 1/100ths (100 is plain decoding).
+GAIN_MIN := 100
+
+## The weight of `Spec.chance`'s prior against the record, in 1/16ths of a
+## guessed token (16 tokens), and how much of the record a guess keeps, in
+## 1/16ths (the record fades over about 16 guesses).
+PRIOR_WEIGHT := 256
+KEEP := 15
 
 ## The state of drafting in one generation.
 struct Spec
@@ -69,8 +77,8 @@ struct Spec
     guess List[int]
     g_at int
     g_miss bool
-    ## The recent record of guesses, in 1/16ths of a token, fading by a
-    ## quarter a guess: guessed tokens chosen, and guessed tokens put to the
+    ## The recent record of guesses, in 1/16ths of a token, fading by `KEEP`
+    ## a guess: guessed tokens chosen, and guessed tokens put to the
     ## test (those chosen and the first refused).
     hit int
     off int
@@ -122,26 +130,96 @@ fn lookup_draft(h List[int], k int)(List[int], int)
         return ([], 0)
     (h[best + 1..(best + 1 + k).min(len)], best_n)
 
-## The cost of one pass of `k` tokens (`steps_hidden` and `heads_logits`) in
-## 1/10ths of a single step, measured on 4 cloud cores (exact mode: 2 tokens
-## cost 1.7 steps, 5 cost 2.8; 8-bit activations, a lane a token, 8 cost 3.3).
-fn pass_cost(k int, act8 bool) int
+## The cost of one pass of `k` tokens (`steps_hidden` and `heads_logits`)
+## in 1/10ths of a single step, measured on 4 cloud cores (exact mode: 2
+## tokens cost 1.7 steps, 5 cost 2.8; 8-bit activations, a lane a token, 8
+## cost 3.3): the prior until `PassCosts` has timed a size on this machine.
+## The 8-bit sizes below 8 are not measured and take the exact mode's costs,
+## which are dearer: a prior that is too cheap loses time until it is timed
+## (an M2 in this mode chose 2 of 28 drafted tokens and lost 12%).
+fn table_cost(k int, act8 bool) int
     if act8
-        return [0, 10, 14, 17, 20, 23, 26, 29, 33][k.min(SHORT_MAX8)]
+        return [0, 10, 17, 22, 26, 28, 30, 32, 33][k.min(SHORT_MAX8)]
     [0, 10, 17, 22, 26, 28][k.min(SHORT_MAX)]
 
+## Passes timed on this machine, by mode (0 exact, 1 the 8-bit activations):
+## a fading average of a 1-token pass in nanoseconds, and for each size `k`
+## a fading average of its cost in 1/100ths of a 1-token pass, with the count
+## of passes timed. Timing only chooses which drafts are fed; the tokens are
+## those of plain decoding whatever it says.
+pub struct PassCosts
+    step_ns List[int]
+    rel List[List[int]]
+    seen List[List[int]]
+    ## Long matches not drafted because passes looked too dear, since the
+    ## last probe (`PROBE_EVERY`).
+    skipped int
+    ## For testing only: `AIL_LLM_PASS_SCALE`, in percent; a pass of more
+    ## than one token is made this much slower (by waiting), as on a machine
+    ## where such passes are dear.
+    scale int
+
+pub fn new_pass_costs() PassCosts
+    scale := (env.get("AIL_LLM_PASS_SCALE") else "100").to_int() else 100
+    PassCosts(
+        step_ns: [0, 0],
+        rel: [[0 for _k in 0..SHORT_MAX8 + 1] for _m in 0..2],
+        seen: [[0 for _k in 0..SHORT_MAX8 + 1] for _m in 0..2],
+        skipped: 0,
+        scale: scale.max(100),
+    )
+
+## After this many long matches left undrafted for dear passes, one is
+## drafted anyway, so a cost measured once on a busy moment is measured again.
+PROBE_EVERY := 64
+
+## The cost of a pass of `k` tokens in 1/100ths of a 1-token pass: measured
+## when this size has been timed, else the table's.
+fn pass_cost(costs ref PassCosts, k int, act8 bool) int
+    mode := if act8 then 1 else 0
+    if k > 1 and costs.seen[mode][k] > 0
+        return costs.rel[mode][k]
+    table_cost(k, act8) * 10
+
+## The measured costs of the mode in use, as `k:cost` in 1/100ths of a
+## 1-token pass, for the sizes timed so far.
+pub fn pass_costs_text(m Model) str
+    mode := if m.act8 then 1 else 0
+    [
+        "{k}:{m.costs.rel[mode][k]}"
+        for k in 2..m.costs.rel[mode].len() if m.costs.seen[mode][k] > 0
+    ].join(" ")
+
+## Records that a pass of `k` tokens took `ns` nanoseconds.
+fn note_pass(costs ref PassCosts, k int, act8 bool, ns int)
+    mode := if act8 then 1 else 0
+    if k == 1
+        old := costs.step_ns[mode]
+        costs.step_ns[mode] = if old == 0 then ns else (old * 7 + ns.min(old * 2)) / 8
+        return
+    one := costs.step_ns[mode]
+    if one == 0
+        return
+    r := ns * 100 / one
+    old := costs.rel[mode][k]
+    costs.rel[mode][k] = if costs.seen[mode][k] == 0 then r else (old * 3 + r.min(old * 2)) / 4
+    costs.seen[mode][k] += 1
+
 ## The chance, in 1/100ths, that a token drafted from a match of `n` tokens is
-## chosen: a prior by `n` (measured over editor prompts), weighed as four
-## tokens against the recent record.
+## chosen: a prior by `n`, weighed as `PRIOR_WEIGHT` against the recent record
+## of guesses. Measured over editor prompts (tools/draftbench): a match of
+## `MATCH_MAX` is a copy (99% chosen); shorter ones are chosen 50 to 80% of the
+## time, about where a draft stops paying (72%), so the record decides them.
 fn Spec.chance(self, n int) int
-    prior := if n >= 8 then 90 elif n >= 5 then 80 elif n >= 3 then 70 else 55
-    (prior * 64 + self.hit * 100) / (64 + self.off)
+    prior := if n >= MATCH_MAX then 95 elif n >= 12 then 80 elif n >= 3 then 65 else 60
+    (prior * PRIOR_WEIGHT + self.hit * 100) / (PRIOR_WEIGHT + self.off)
 
 ## How many of `avail` tokens drafted from a match of `n` to feed: the count
 ## that promises the most tokens a step, (1 + p + p^2 + ... + p^d) / cost(1 + d)
 ## for chance p each, when that clears `GAIN_MIN`; else none.
-fn Spec.draft_len(self, n int, avail int, act8 bool) int
-    p := self.chance(n).to_float() / 100.0
+fn Spec.draft_len(self, costs ref PassCosts, n int, avail int, act8 bool) int
+    pc := self.chance(n)
+    p := pc.to_float() / 100.0
     mut best := 0
     mut best_r := GAIN_MIN.to_float() / 100.0
     mut e := 1.0
@@ -149,14 +227,21 @@ fn Spec.draft_len(self, n int, avail int, act8 bool) int
     for d in 1..avail + 1
         pk *= p
         e += pk
-        r := e * 10.0 / pass_cost(1 + d, act8).to_float()
+        r := e * 100.0 / pass_cost(costs, 1 + d, act8).to_float()
         if r > best_r
             best = d
             best_r = r
+    if best == 0 and pc >= 90
+        # A likely draft refused for dear passes: now and then feed it
+        # anyway, to time the passes again.
+        costs.skipped += 1
+        if costs.skipped >= PROBE_EVERY
+            costs.skipped = 0
+            return avail
     best
 
 ## The next draft after `out_len` tokens are chosen, at most `k` tokens.
-fn Spec.propose(mut self, out_len int, k int, act8 bool) List[int]
+fn Spec.propose(mut self, costs ref PassCosts, out_len int, k int, act8 bool) List[int]
     if k <= 0
         return []
     if self.on_draft and out_len < self.draft.len()
@@ -165,7 +250,7 @@ fn Spec.propose(mut self, out_len int, k int, act8 bool) List[int]
         d, n := lookup_draft(self.hist, k)
         if not d.is_empty()
             self.guess = d
-            return d[..self.draft_len(n, d.len(), act8)]
+            return d[..self.draft_len(costs, n, d.len(), act8)]
     []
 
 ## Drops what is left of the block: the cache keeps only the chosen tokens.
@@ -205,8 +290,8 @@ fn Spec.next(mut self, m Model, mut c Cache, nxt int, left int) List[float]
     self.drop(mut c)
     if not self.guess.is_empty()
         tested := self.g_at + (if self.g_miss then 1 else 0)
-        self.hit = self.hit * 3 / 4 + 16 * self.g_at
-        self.off = self.off * 3 / 4 + 16 * tested
+        self.hit = self.hit * KEEP / 16 + 16 * self.g_at
+        self.off = self.off * KEEP / 16 + 16 * tested
         self.guess = []
         self.g_at = 0
         self.g_miss = false
@@ -215,10 +300,13 @@ fn Spec.next(mut self, m Model, mut c Cache, nxt int, left int) List[float]
     short := not (self.on_draft and self.n_out < self.draft.len())
     cap := if short then (if m.act8 then SHORT_MAX8 else SHORT_MAX) -
         1 else self.size.min(CHUNK - 1)
-    d := self.propose(self.n_out, (left - 1).min(cap), m.act8)
+    d := self.propose(m.costs, self.n_out, (left - 1).min(cap), m.act8)
     self.count(1 + d.len())
+    t0 := time.mono_ns()
     if d.is_empty()
-        return step(m, mut c, nxt)
+        ls := step(m, mut c, nxt)
+        note_pass(m.costs, 1, m.act8, time.mono_ns() - t0)
+        return ls
     hs := if short then steps_hidden(
         m,
         mut c,
@@ -232,6 +320,10 @@ fn Spec.next(mut self, m Model, mut c Cache, nxt int, left int) List[float]
         # The head for every token of the pass at once: its extra lanes cost
         # far less than a second head pass when a drafted token is accepted.
         self.logits = heads_logits(m, hs)
+        ns := time.mono_ns() - t0
+        if m.costs.scale > 100
+            time.sleep_ms(ns * (m.costs.scale - 100) / 100 / 1000000)
+        note_pass(m.costs, 1 + d.len(), m.act8, time.mono_ns() - t0)
         return self.logits[0]
     self.hidden = hs
     head_logits(m, hs[0])
@@ -267,11 +359,30 @@ fn Spec.finish(mut self, mut c Cache)
         ),
         [],
     )
+    pc := ref new_pass_costs()
     # A long match drafts the most; a short one with no record does not.
-    assert_eq(s.draft_len(12, 4, false), 4)
-    assert_eq(s.draft_len(2, 4, false), 0)
-    # A 3-token match that failed twice drafts nothing.
+    assert_eq(s.draft_len(pc, 12, 4, false), 4)
+    assert_eq(s.draft_len(pc, 2, 4, false), 0)
+    # A 3-token match that failed twice drafts nothing; after eight guesses
+    # chosen in full it drafts the most.
     mut f := s
+    f.off = 31
+    assert_eq(f.draft_len(pc, 3, 4, false), 0)
+    f.hit = 128
+    f.off = 128
+    assert_eq(f.draft_len(pc, 3, 4, false), 4)
+    # A copy drafts the most even after a failure.
     f.hit = 0
-    f.off = 16 + 12
-    assert_eq(f.draft_len(3, 4, false), 0)
+    f.off = 16
+    assert_eq(f.draft_len(pc, 16, 4, false), 4)
+    # Where passes of several tokens are timed as dear, even a copy is not
+    # drafted, but for a probe every `PROBE_EVERY` copies.
+    note_pass(pc, 1, false, 1000)
+    for k in 2..SHORT_MAX + 1
+        note_pass(pc, k, false, 1000 * k)
+    assert_eq(pass_cost(pc, 5, false), 500)
+    mut probes := 0
+    for _i in 0..PROBE_EVERY
+        if s.draft_len(pc, 16, 4, false) > 0
+            probes += 1
+    assert_eq(probes, 1)
