@@ -252,7 +252,21 @@ Built in `spec.ail`: `SHORT_MAX8 := 12`, `MATCH_MIN8 := 5`, `lookup_draft` takes
 shortest match. Exact mode is untouched. Output is unchanged by construction (drafts are
 checked); `./run.sh samebits` and the ids below say the same.
 
-A/B on the cloud box: queued behind the run lock when this was committed.
+A/B on the cloud box, `--act 8`, 120 tokens, the two builds in turn under the run lock,
+generated tok/s of each run and the engine's count of drafts kept:
+
+| Prompt | before (8 a pass, match 3) | now (12 a pass, match 5) | plain (`--no-lookup`) |
+|---|---|---|---|
+| rename a function in a 225-token file | 9.20, 10.86; 65 of 77 | 9.31, 11.45; 66 of 77 | 8.54 |
+| new code (an LRU cache class) | 8.54, 8.90; 7 of 27 | 9.10, 9.36; 5 of 11 | 9.41 |
+| translate a function to another language | 8.07, 8.14; 4 of 35 | 8.10, 8.25; 0 of 22 | 8.98 |
+
+Best of two: +5% on the edit, +5% on new code (from 5% under plain decoding to level),
++1% on the translation, which still loses 8% to plain decoding: two passes of 11 drafts
+from repeats of 5 and more were refused whole. The five runs of each prompt give one and
+the same ids line (120, 120 and 112 tokens). This edit has short repeats (the renamed
+function breaks them), so it shows little of the wider pass; the files copied whole,
+where the count gives the most, were not timed.
 
 ### 4. A drafter for new text
 
