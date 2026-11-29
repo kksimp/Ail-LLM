@@ -86,9 +86,19 @@ Earlier points, for the trend: exact decode was 5.2 tok/s before `block_u4i8`
 | Q8_0 file, decode `--act 8` | 7.4 tok/s | 7.4 tok/s | |
 | Q8_0 file, prompt exact | 5.6 tok/s | 11.6 tok/s | +107% |
 | Q8_0 file, prompt `--act 8` | 7.7 tok/s | 12.6 tok/s | +64% |
+| MLX 4-bit directory, decode exact, `--lookup`, edit prompt | 5.1 tok/s (no drafts) | 7.0 tok/s | +37% |
+| MLX 4-bit directory, decode `--act 8`, `--lookup`, edit prompt | 8.0 tok/s (no drafts) | 9.7 tok/s | +21% |
 | heap after load and one generation, MLX directory | 265 MB | 265 MB | |
 
 GGUF prompts are measured on 172 tokens, the MLX prompt on 750.
+
+The `--lookup` rows (2026-11-29) are 120 tokens after a 225-token prompt that asks for an
+edited copy of a 40-line file; the reference is the same run without `--lookup` in the
+same session, and the tokens are identical. Drafts from repeats ride in the kernel's
+lanes (`steps_hidden`): 60 of 64 drafted tokens were chosen. Two other prompts: a bug fix
+that returns the function 4.41 to 6.72 tok/s (93 of 100 chosen), a class written from
+nothing 4.62 to 4.45 (2 of 24). `ail-llm blocks MODEL` times it: 5 tokens in one pass
+cost 2.7 to 3.0 single steps, where a block of 5 costs 10.
 
 The box's speed moves between sessions, so a current number is the last one scaled by an
 A/B in one session. Q6_K matrices in blocks: the build before gave 13.8 and 19.7 tok/s
