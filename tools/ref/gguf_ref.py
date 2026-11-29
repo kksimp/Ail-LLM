@@ -5,7 +5,7 @@ float32 as the format defines it, then the same forward pass in float64.
     gguf_ref.py FILE.gguf "ID ID ..." [N]
 
 The prompt is given as token ids (`ail-llm tokenize FILE.gguf PROMPT_FILE`);
-the output has ref.py's lines. Formats: F32, F16, Q4_0, Q8_0, Q6_K.
+the output has ref.py's lines. Formats: F32, F16, Q4_0, Q8_0, Q4_K, Q6_K.
 """
 import struct
 import sys
@@ -15,8 +15,8 @@ import numpy as np
 from ref import Model
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 8: "Q8_0", 14: "Q6_K"}
-BLOCK = {"F32": (1, 4), "F16": (1, 2), "Q4_0": (32, 18), "Q8_0": (32, 34), "Q6_K": (256, 210)}
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 8: "Q8_0", 12: "Q4_K", 14: "Q6_K"}
+BLOCK = {"F32": (1, 4), "F16": (1, 2), "Q4_0": (32, 18), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210)}
 
 
 def read_gguf(path):
@@ -90,6 +90,18 @@ def dequant(data, info):
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
         q = b[:, 2:].copy().view(np.int8).astype(np.float32)
         return (q * d).reshape(shape)
+    if kind == "Q4_K":
+        # d, dmin, 12 bytes of 6-bit scales and minimums, 128 bytes of nibbles.
+        d = b[:, 0:2].copy().view(np.float16).astype(np.float64)
+        dmin = b[:, 2:4].copy().view(np.float16).astype(np.float64)
+        s = b[:, 4:16].astype(np.int64)
+        sc = np.concatenate([s[:, 0:4] & 63, (s[:, 8:12] & 15) | ((s[:, 0:4] >> 6) << 4)], axis=1)
+        mn = np.concatenate([s[:, 4:8] & 63, (s[:, 8:12] >> 4) | ((s[:, 4:8] >> 6) << 4)], axis=1)
+        qs = b[:, 16:].reshape(-1, 4, 32)
+        q = np.stack([qs & 15, qs >> 4], axis=2).reshape(-1, 8, 32).astype(np.float64)
+        # One rounding to float32 of the exact value, as the usual f32 code gives.
+        w = (d * sc)[:, :, None] * q - (dmin * mn)[:, :, None]
+        return w.astype(np.float32).reshape(shape)
     # Q6_K: 128 bytes of low nibbles, 64 of high 2-bit pairs, 16 i8 scales, d.
     ql, qh = b[:, :128], b[:, 128:192]
     sc = b[:, 192:208].copy().view(np.int8).astype(np.float32)
