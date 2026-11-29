@@ -134,8 +134,12 @@ output on the reference's numbers. `--act 8` (also `serve ... --act 8`) rounds e
 of 64 inputs to `i8` by its largest magnitude instead. One token is then one lane of AIL's
 `block_u4i8` kernel instead of three, in decode and in prefill.
 
-It is faster and it is not the reference any more: the logits move by about 1, so greedy
-output usually leaves the default's within some tens of tokens. Inside the mode everything
+What rounding takes from a group's inputs is known exactly (`sum(x) - sx * sum(xi)`), so
+the mode gives it back at the middle weight, 7.5; only each input's rounding error times
+its weight's distance from the middle is left. That cut the drift about 15 times.
+
+It is faster and it is not the reference any more: the logits move by about 0.4, so greedy
+output can leave the default's where two tokens are close. Inside the mode everything
 still holds (same bits on every machine, a token alone equals a token in a block, a prefix
 file records the mode); `./run.sh samebits` checks it.
 
@@ -144,15 +148,16 @@ Measured with `tools/modecheck.py MODEL_DIR 96 -- --act 8` on the real 1.5B 4-bi
 
 | | default | `--act 8` |
 |---|---|---|
-| decode, mean over the prompts | 10.6 tok/s | 18.6 tok/s |
-| decode after the 750-token prompt | 9.4 tok/s | 15.8 tok/s |
-| prefill, 750 tokens | 29.7 tok/s | 38.1 tok/s |
+| decode, mean over the prompts | 10.6 tok/s | 18.3 tok/s |
+| decode after the 750-token prompt | 9.8 tok/s | 15.9 tok/s |
+| prefill, 750 tokens | 29.0 tok/s | 35.9 tok/s |
 
-3 of 12 outputs are identical to the default's and 302 of 966 tokens come before the first
+6 of 12 outputs are identical to the default's and 549 of 966 tokens come before the first
 difference. After the prompt the top token is the same for 12 of 12, the logits differ by
-1.0 to 1.8 where the top two are 0.7 to 9.8 apart, and the KL divergence of the next-token
-distribution is 0.00003 to 0.033. Whether the answers are as good has not been scored;
-`tools/check.sh` does not cover this mode.
+0.31 to 0.57 where the top two are 0.7 to 9.8 apart, and the KL divergence of the next-token
+distribution is at most 0.0018 (without the correction: 3 of 12, 1.0 to 1.8 and 0.033).
+Whether the answers are as good has not been scored; `tools/check.sh` does not cover this
+mode.
 
 ## GGUF files (started)
 
