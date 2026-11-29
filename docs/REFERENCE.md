@@ -42,8 +42,8 @@ Earlier points, for the trend: exact decode was 5.2 tok/s before `block_u4i8`
 | Q4_0 file, prompt `--act 8` | 9.4 tok/s | 15.6 tok/s | +66% |
 | Q4_K_M file, decode exact | 5.3 tok/s | 5.3 tok/s | |
 | Q4_K_M file, decode `--act 8` | 7.7 tok/s | 7.7 tok/s | |
-| Q4_K_M file, prompt exact | 6.8 tok/s | 11.2 tok/s | +65% |
-| Q4_K_M file, prompt `--act 8` | 8.9 tok/s | 18.4 tok/s | +107% |
+| Q4_K_M file, prompt exact | 6.8 tok/s | 12.5 tok/s | +84% |
+| Q4_K_M file, prompt `--act 8` | 8.9 tok/s | 21 tok/s | +136% |
 | Q8_0 file, decode exact | 5.8 tok/s | 5.8 tok/s | |
 | Q8_0 file, decode `--act 8` | 7.4 tok/s | 7.4 tok/s | |
 | Q8_0 file, prompt exact | 5.6 tok/s | 11.6 tok/s | +107% |
@@ -51,3 +51,7 @@ Earlier points, for the trend: exact decode was 5.2 tok/s before `block_u4i8`
 | heap after load and one generation, MLX directory | 265 MB | 265 MB | |
 
 GGUF prompts are measured on 172 tokens, the MLX prompt on 750.
+
+The box's speed moves between sessions, so a current number is the last one scaled by an
+A/B in one session. Q6_K matrices in blocks: the build before gave 13.8 and 19.7 tok/s
+(exact, `--act 8`) and the build with it 15.1 and 22.6, on 166 tokens of a Q4_K_M file.

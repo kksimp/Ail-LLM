@@ -197,8 +197,10 @@ carries five tokens of three digit planes each, or 16 tokens with `--act 8`. A t
 the same bits in a block as alone (`--stepwise`). Decoding stays on the one-row kernels:
 the block form measured slower there on weights that are not in cache.
 
-Not there yet: the other K formats (Q5_K, Q3_K, Q2_K), and a kernel for Q6_K, whose
-matrices also go a token at a time in a prompt.
+Q6_K matrices take the same road on `block_q8_0` over their unpacked rows, two passes a
+run of tokens.
+
+Not there yet: the other K formats (Q5_K, Q3_K, Q2_K), and a kernel for Q6_K.
 
 On the 4-core x86 cloud box, the same 1.5B model as a Q4_0 file (Q6_K head), a Q4_K_M
 file, a Q8_0 file and an MLX 4-bit directory:
@@ -206,7 +208,7 @@ file, a Q8_0 file and an MLX 4-bit directory:
 | | decode, exact | decode, `--act 8` | prompt, exact | prompt, `--act 8` |
 |---|---|---|---|---|
 | Q4_0 file | 5.9 tok/s | 7.9 tok/s | 14 tok/s | 16 tok/s |
-| Q4_K_M file | 5.3 tok/s | 7.7 tok/s | 11 tok/s | 18 tok/s |
+| Q4_K_M file | 5.3 tok/s | 7.7 tok/s | 12.5 tok/s | 21 tok/s |
 | Q8_0 file | 5.8 tok/s | 7.4 tok/s | 12 tok/s | 13 tok/s |
 | MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 19 tok/s | |
 
@@ -269,7 +271,7 @@ src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/llm/st.ail         safetensors header
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
-src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q4_K rows in place, one token or a block; Q6_K unpacked at load
+src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q4_K rows in place, Q6_K unpacked at load; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
