@@ -502,3 +502,20 @@ On the M2 the four-lane `sdot` form is 15% faster on weights in cache (81 to 67 
 these rates") and level once every layer is read in turn, so decode does not move. The
 one-row kernels stay. The M2 was running an AIL gate during these runs, so they compare
 the forms with each other and are not reference numbers.
+
+## Seed 2026.11.29d (AIL 5f52cd5a): cheaper par regions, K-format kernels
+
+Cloud box (x86-64, 4 threads), MLX 4-bit directory, `kernels`, the least of 4 alternating runs, the same source
+built with 29c and with 29d:
+
+| | 29c | 29d |
+|---|---|---|
+| a whole token, exact | 133.5 ms | 121.0 ms |
+| a whole token, `--act 8` | 89.7 ms | 80.1 ms |
+
+The gain is the par regions (workers stay hot, one clock read in 256 spins); the kernels' own rates are level.
+
+The seed's `sums_q6_k` reads a Q6_K row in place (16 sums a super-block). With it a Q4_K_M file decodes at 7.1
+tok/s against 4.9 (exact) and holds 1,014 MiB resident against 1,619, the unpacked copy gone. `block_q6_k` with
+more than one lane runs at scalar speed on x86-64 in this seed (a 137-token prompt 0.42 tok/s against 14.4), and
+`block_q5_k`, `block_q3_k`, `block_q2_k` at every width; reported on kksimp/ail issue 1698 with a repro.
