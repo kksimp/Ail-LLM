@@ -482,3 +482,23 @@ and a whole token is slower at 8 than at 4 (42.5 against 41.4 ms).
 Kept: inputs of 4,096 or more are packed in four parts on the pool (8,960 inputs with
 `--act 8`: 73 to 37 us on x86). What is left is the runtime's and the kernel's, in
 kksimp/ail issues 1698, 1631 and 1648.
+
+## Seed 2026.11.29c (AIL acd10ebd): one token on the block kernels, again
+
+With the advice from kksimp/ail issue 1698 (one reused output list, `block_q4_0` on 32
+rows a call), one token through Q4_0 rows on the block kernel against three `sums_q4_0`
+calls a row. Same tokens in every form.
+
+| Q4_0 file, products of the layers | `sums_q4_0` (kept) | block | block, one i8 plane in 4 lanes |
+|---|---|---|---|
+| x86, exact, every layer in turn | 139 ms | 161 ms | 159 ms |
+| x86, `--act 8`, every layer in turn | 97 ms | 106 ms | 148 ms |
+| M2 under load, exact, every layer in turn | 81 ms | 84 ms | 83 ms |
+| M2 under load, `--act 8`, every layer in turn | 47 ms | 51 ms | 77 ms |
+| M2 under load, exact decode | 10.2 tok/s | 10.2 tok/s | 10.4 tok/s |
+| M2 under load, `--act 8` decode | 16.7 tok/s | 15.5 tok/s | 12.4 tok/s |
+
+On the M2 the four-lane `sdot` form is 15% faster on weights in cache (81 to 67 ms "at
+these rates") and level once every layer is read in turn, so decode does not move. The
+one-row kernels stay. The M2 was running an AIL gate during these runs, so they compare
+the forms with each other and are not reference numbers.
