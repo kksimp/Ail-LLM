@@ -232,6 +232,16 @@ in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of 
 over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
 head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)).
 
+Structure drafts ([src/llm/template.ail](src/llm/template.ail)) ride in the same lanes.
+`--draft-template TEXT` (server: `"draft_template"`) is the expected output with holes
+`{?}`, such as a JSON object's keys, quotes and indentation with a hole for each value: while
+the output is in a fixed part, or once its tail starts the next fixed part after a hole, the
+part's remaining tokens are drafted. A wrong or loose template only costs lanes. On by
+default, a line start drafts the expected indentation: the previous line's width, a unit
+deeper after a line ending in `:`, `{`, `(` or `[`, a unit shallower after one starting with
+`return`, `break`, `continue`, `pass` or `raise`; `--no-indent` (server: `"indent": false`)
+turns it off. The `drafts by source` line counts drafted and chosen tokens per source.
+
 ## Memo files
 
 `--memo FILE` keeps a file of greedy continuations: for each token prefix a run has seen,
