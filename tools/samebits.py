@@ -116,6 +116,10 @@ def main():
         ("f16 stepwise", ids, ["--kv", "f16", "--stepwise"]),
         ("f16 save", first, ["--kv", "f16", "--save-cache", kv16]),
         ("f16 prefix", ids, ["--kv", "f16", "--load-cache", kv16]),
+        # The opt-in 8-bit activation mode (--act 8): other numbers again, the same on every
+        # machine and on both paths.
+        ("act8 block", ids, ["--kv", "f64", "--act", "8"]),
+        ("act8 stepwise", ids, ["--kv", "f64", "--act", "8", "--stepwise"]),
     )
     for label, feed, extra in runs:
         lf = os.path.join(work, label.replace(" ", "-") + ".logits")
@@ -183,7 +187,9 @@ def main():
     print("plain decoding and decoding with drafts: " + ("same tokens" if drafts else "DIFFERENT"))
     lo = rows[7][1] == rows[9][1] == rows[12][1] and rows[8][1] == rows[10][1] == rows[13][1]
     print("default half-precision cache, block, one-token and prefix file: " + ("same bits" if lo else "DIFFERENT"))
-    ok = ok and pre and drafts and served and lo
+    a8 = rows[14][1] == rows[16][1] and rows[15][1] == rows[17][1]
+    print("8-bit activation mode, block and one-token: " + ("same bits" if a8 else "DIFFERENT"))
+    ok = ok and pre and drafts and served and lo and a8
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":
             open(EXPECT, "w").write(text)
