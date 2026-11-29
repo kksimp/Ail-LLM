@@ -12,11 +12,20 @@
 #
 # Drafts come from the caller (`GenOpts.draft`: the text an edit is expected
 # to keep, a previous answer) and, with `GenOpts.lookup`, from repeats: the
-# tokens that followed the last earlier occurrence of the most recent tokens.
+# tokens that followed an earlier occurrence of the most recent tokens, in the
+# prompt and output or in reference text (`GenOpts.refs`: other files of the
+# project, the file before the edit) that is drafted from but never fed.
+# An index of every 3 tokens finds them (`Index`). When the model leaves the
+# source it was following by a token or two (a rename, an inserted word),
+# drafting picks the source up again a few tokens on (`Spec.resync`).
 
 ## The shortest and longest run of recent tokens `lookup` matches.
 MATCH_MIN := 3
 MATCH_MAX := 12
+
+## Earlier occurrences of a run of `MATCH_MIN` tokens that a lookup compares,
+## the most recent first.
+SCAN_MAX := 256
 
 ## Drafted tokens per block: the first size, and the most. A block that is
 ## accepted whole doubles the next one; one that mostly fails resets the size
@@ -26,6 +35,11 @@ MATCH_MAX := 12
 DRAFT_MIN := 32
 DRAFT_MAX := 96
 PAUSE := 16
+
+## After the model leaves the source of a draft, the tokens for which drafting
+## looks for it again (`Spec.resync`), and how far ahead in the source.
+SYNC_TOKENS := 8
+SYNC_AHEAD := 8
 
 ## Tokens in one pass over the weights for a draft from repeats: the chosen
 ## token and up to four drafted ones (`steps_hidden`; three digit planes a
@@ -37,15 +51,162 @@ SHORT_MAX := 5
 ## single steps, as much as 5.
 SHORT_MAX8 := 8
 
+## Token sequences with every run of `MATCH_MIN` tokens indexed by where it
+## ends. `-1` separates sequences and never matches.
+pub struct Index
+    toks List[int]
+    ends Map[int, List[int]]
+
+## A run of 3 tokens as one key (token ids below 2^20).
+fn key3(a int, b int, c int) int
+    (a * 1048576 + b) * 1048576 + c
+
+pub fn new_index() Index
+    Index(toks: [], ends: {})
+
+## Appends token `t` and indexes the run it ends.
+fn Index.add(mut self, t int)
+    self.toks.push(t)
+    n := self.toks.len()
+    if n >= MATCH_MIN and t >= 0 and self.toks[n - 2] >= 0 and self.toks[n - 3] >= 0
+        self.ends.push(key3(self.toks[n - 3], self.toks[n - 2], t), n - 1)
+
+## An index of `seqs`, each followed by a separator.
+fn index_of(seqs List[List[int]]) Index
+    mut ix := new_index()
+    for s in seqs
+        for t in s
+            ix.add(t)
+        ix.add(-1)
+    ix
+
+## A draft and where it came from: source `src` (0 the prompt and output, 1
+## the reference text), the position there of its first token, and how many
+## tokens before it matched the most recent ones.
+pub struct Draft
+    toks List[int]
+    src int
+    at int
+    n int
+
+## A candidate earlier occurrence: its source, last index and match length.
+struct Hit
+    src int
+    end int
+    n int
+
+## Whether hit `a` ranks above `b`: the longer match, then the prompt and
+## output over the reference text, then the more recent.
+fn Hit.above(self, b Hit) bool
+    if self.n != b.n
+        return self.n > b.n
+    if self.src != b.src
+        return self.src < b.src
+    self.end > b.end
+
+## The earlier occurrences in `ix` (ending at or before `last`) of the run of
+## `MATCH_MIN` or more tokens that ends `h`, with their match lengths.
+fn hits_in(ix Index, src int, last int, h List[int], mut out List[Hit])
+    len := h.len()
+    if len < MATCH_MIN
+        return
+    ends := ix.ends.get(key3(h[len - 3], h[len - 2], h[len - 1])) else return
+    mut i := ends.len() - 1
+    mut seen := 0
+    while i >= 0 and seen < SCAN_MAX
+        e := ends[i]
+        i -= 1
+        if e > last
+            continue
+        seen += 1
+        mut n := MATCH_MIN
+        while n < MATCH_MAX and e - n >= 0 and ix.toks[e - n] == h[len - 1 - n]
+            n += 1
+        out.push(Hit(src: src, end: e, n: n))
+
+## The tokens of source `ix` from `at`, at most `k`, up to a separator.
+fn take_from(ix Index, at int, k int) List[int]
+    mut d := List[int]()
+    mut i := at
+    while i < ix.toks.len() and d.len() < k and ix.toks[i] >= 0
+        d.push(ix.toks[i])
+        i += 1
+    d
+
+## The two best drafts of at most `k` tokens from the earlier occurrences of
+## the last tokens of `hist` (`hist.toks`) in it and in `refs`: first the
+## continuation of the best occurrence (longest match, then the prompt and
+## output over the reference text, then most recent); second, the best
+## continuation that starts with another token, ranked by its longest match,
+## then by how many occurrences it follows, then by recency. Fewer when there
+## are fewer.
+pub fn lookup_top(hist Index, refs Index, k int) List[Draft]
+    h := hist.toks
+    mut hits := List[Hit]()
+    hits_in(hist, 0, h.len() - 2, h, mut hits)
+    hits_in(refs, 1, refs.toks.len(), h, mut hits)
+    # Group the occurrences by the first token they continue with.
+    mut groups := Map[int, List[Hit]]()
+    for x in hits
+        src := if x.src == 0 then hist else refs
+        if x.end + 1 < src.toks.len() and src.toks[x.end + 1] >= 0
+            groups.push(src.toks[x.end + 1], x)
+    mut firsts := List[Hit]()
+    mut counts := List[int]()
+    for _, g in groups
+        mut b := g[0]
+        for x in g
+            if x.above(b)
+                b = x
+        firsts.push(b)
+        counts.push(g.len())
+    if firsts.is_empty()
+        return []
+    mut i1 := 0
+    for i in 1..firsts.len()
+        if firsts[i].above(firsts[i1])
+            i1 = i
+    mut out := [draft_of(hist, refs, firsts[i1], k)]
+    mut i2 := -1
+    for i in 0..firsts.len()
+        if i == i1
+            continue
+        if i2 < 0
+            i2 = i
+            continue
+        a := firsts[i]
+        b := firsts[i2]
+        if a.n > b.n
+            or (a.n == b.n and (counts[i] > counts[i2] or (counts[i] == counts[i2] and a.above(b))))
+            i2 = i
+    if i2 >= 0
+        out.push(draft_of(hist, refs, firsts[i2], k))
+    out
+
+fn draft_of(hist Index, refs Index, x Hit, k int) Draft
+    src := if x.src == 0 then hist else refs
+    Draft(toks: take_from(src, x.end + 1, k), src: x.src, at: x.end + 1, n: x.n)
+
+## The tokens that followed the most recent earlier occurrence of the last
+## `n` tokens of `h`, for the longest `n` from `MATCH_MAX` down to `MATCH_MIN`
+## that has one; at most `k`.
+fn lookup_draft(h List[int], k int) List[int]
+    mut ix := new_index()
+    for t in h
+        ix.add(t)
+    d := lookup_top(ix, new_index(), k)
+    if d.is_empty() then [] else d[0].toks
+
 ## The state of drafting in one generation.
 struct Spec
     ## The caller's draft and whether the output still follows it.
     draft List[int]
     on_draft bool
     lookup bool
-    ## The prompt and every token chosen so far (kept for `lookup` only), and
-    ## the number chosen.
-    hist List[int]
+    ## The prompt and every token chosen so far (kept for `lookup` only), the
+    ## reference text, and the number chosen.
+    hist Index
+    refs Index
     n_out int
     ## The drafted tokens fed past the last chosen one, the hidden state after
     ## each (a block) or the logits after each (one pass, `heads_logits`), how
@@ -57,15 +218,48 @@ struct Spec
     base int
     size int
     pause int
+    ## Where the drafted tokens come from in a lookup source (`src` -1: not
+    ## from one): where the source goes on before the first and after each.
+    src int
+    src_at int
+    next_at List[int]
+    ## After a draft from a source was chosen whole: the source position that
+    ## follows it (-1: none).
+    follow_src int
+    follow_at int
+    ## After the model left a source: the source position it left at, the
+    ## index in `hist` of the first token it chose instead, and the tokens left
+    ## to look for the source again (`resync`).
+    sync_src int
+    sync_at int
+    sync_hist int
+    sync_left int
+    resync_on bool
+    from_sync bool
+    ## What the model wrote in place of a source's tokens (a rename), learnt
+    ## when it picked the source up again: drafts from sources carry the new
+    ## tokens in place of the old (`read`). `learnt`: the pair the current
+    ## draft learnt, dropped if none of it is chosen.
+    subs_old List[List[int]]
+    subs_new List[List[int]]
+    learnt bool
     drafted int
     accepted int
+    ## Drafts from re-synchronising, and tokens drafted from the reference text.
+    resyncs int
+    ref_drafted int
 
 fn new_spec(o GenOpts, prompt List[int]) Spec
+    mut hist := new_index()
+    if o.lookup
+        for t in prompt
+            hist.add(t)
     Spec(
         draft: o.draft,
         on_draft: not o.draft.is_empty(),
         lookup: o.lookup,
-        hist: if o.lookup then prompt else [],
+        hist: hist,
+        refs: if o.lookup then index_of(o.refs) else new_index(),
         n_out: 0,
         toks: [],
         hidden: [],
@@ -74,93 +268,226 @@ fn new_spec(o GenOpts, prompt List[int]) Spec
         base: 0,
         size: DRAFT_MIN,
         pause: 0,
+        src: -1,
+        src_at: 0,
+        next_at: [],
+        follow_src: -1,
+        follow_at: 0,
+        sync_src: -1,
+        sync_at: 0,
+        sync_hist: 0,
+        sync_left: 0,
+        resync_on: true,
+        from_sync: false,
+        subs_old: [],
+        subs_new: [],
+        learnt: false,
         drafted: 0,
         accepted: 0,
+        resyncs: 0,
+        ref_drafted: 0,
     )
 
-## The tokens that followed the most recent earlier occurrence of the last
-## `n` tokens of `h`, for the longest `n` from `MATCH_MAX` down to `MATCH_MIN`
-## that has one; at most `k`.
-fn lookup_draft(h List[int], k int) List[int]
-    len := h.len()
-    mut best := -1
-    mut best_n := 0
-    mut e := len - 2
-    # `e` is the last index of a candidate earlier occurrence.
-    while e >= MATCH_MIN - 1 and best_n < MATCH_MAX
-        if h[e] == h[len - 1]
-            mut n := 1
-            while n < MATCH_MAX and e - n >= 0 and h[e - n] == h[len - 1 - n]
-                n += 1
-            if n > best_n
-                best_n = n
-                best = e
-        e -= 1
-    if best_n < MATCH_MIN
+## The source `src` of a lookup draft.
+fn Spec.source(self, src int) Index
+    if src == 0 then self.hist else self.refs
+
+## At most `k` tokens of source `src` from `at`, up to a separator, with the
+## learnt replacements made; and for each, where the source goes on after it.
+fn Spec.read(self, src int, at int, k int)(List[int], List[int])
+    ix := self.source(src)
+    mut d := List[int]()
+    mut nx := List[int]()
+    mut i := at
+    while i < ix.toks.len() and d.len() < k and ix.toks[i] >= 0
+        mut hit := -1
+        for s in 0..self.subs_old.len()
+            old := self.subs_old[s]
+            if i + old.len() <= ix.toks.len() and ix.toks[i..i + old.len()] == old
+                hit = s
+                break
+        if hit < 0
+            d.push(ix.toks[i])
+            i += 1
+            nx.push(i)
+            continue
+        new := self.subs_new[hit]
+        if not d.is_empty() and d.len() + new.len() > k
+            # Whole replacements only, so that a draft ends at a source position.
+            break
+        i += self.subs_old[hit].len()
+        for t in new
+            d.push(t)
+            nx.push(i)
+    if d.len() > k
+        return (d[..k], nx[..k])
+    (d, nx)
+
+## A draft that picks up source `sync_src` again after the model left it: the
+## first place from where it left that holds the token just chosen and lies no
+## further on than the tokens chosen since, plus two (dropped tokens).
+## What the model wrote in place of the source's tokens there is learnt.
+fn Spec.resync(mut self, k int) List[int]
+    if self.sync_left <= 0 or not self.resync_on
         return []
-    h[best + 1..(best + 1 + k).min(len)]
+    ix := self.source(self.sync_src)
+    h := self.hist.toks
+    since := h.len() - self.sync_hist
+    for q in self.sync_at..(self.sync_at + since + 2).min(ix.toks.len())
+        if ix.toks[q] < 0
+            return []
+        if ix.toks[q] != h[h.len() - 1]
+            continue
+        old := ix.toks[self.sync_at..q]
+        new := h[self.sync_hist..h.len() - 1]
+        self.learnt = false
+        if not old.is_empty() and not new.is_empty() and not self.subs_old.contains(old)
+            self.subs_old.push(old)
+            self.subs_new.push(new)
+            self.learnt = true
+        d := self.use(self.sync_src, q + 1, k)
+        if d.is_empty()
+            return []
+        self.resyncs += 1
+        self.sync_left = 0
+        self.from_sync = true
+        return d
+    []
 
 ## The next draft after `out_len` tokens are chosen, at most `k` tokens.
-fn Spec.propose(self, out_len int, k int) List[int]
+fn Spec.propose(mut self, out_len int, k int) List[int]
+    self.src = -1
+    self.from_sync = false
+    self.learnt = false
     if k <= 0
         return []
     if self.on_draft and out_len < self.draft.len()
         return self.draft[out_len..(out_len + k).min(self.draft.len())]
-    if self.lookup and self.pause == 0
-        return lookup_draft(self.hist, k)
-    []
+    if not self.lookup
+        return []
+    if self.follow_src >= 0 and self.resync_on
+        # The token just chosen came after a draft chosen whole: when it is
+        # the source's next one, draft what follows it there.
+        d, nx := self.read(self.follow_src, self.follow_at, k + 1)
+        last := self.hist.toks.len() - 1
+        if d.len() > 1 and d[0] == self.hist.toks[last]
+            self.src = self.follow_src
+            self.src_at = nx[0]
+            self.next_at = nx[1..]
+            if self.src == 1
+                self.ref_drafted += d.len() - 1
+            return d[1..]
+        if not d.is_empty() and d[0] != self.hist.toks[last]
+            self.sync_src = self.follow_src
+            self.sync_at = self.follow_at
+            self.sync_hist = last
+            self.sync_left = SYNC_TOKENS
+    if self.pause == 0
+        ds := lookup_top(self.hist, self.refs, k)
+        if not ds.is_empty() and not ds[0].toks.is_empty()
+            if self.resync_on
+                return self.use(ds[0].src, ds[0].at, k)
+            self.src = ds[0].src
+            self.src_at = ds[0].at
+            self.next_at = [ds[0].at + i + 1 for i in 0..ds[0].toks.len()]
+            return ds[0].toks
+    self.resync(k)
 
-## Drops what is left of the block: the cache keeps only the chosen tokens.
-fn Spec.drop(mut self, mut c Cache)
-    if self.at < self.toks.len()
-        truncate(mut c, self.base + self.at)
+## Drafts from source `src` at `at`.
+fn Spec.use(mut self, src int, at int, k int) List[int]
+    d, nx := self.read(src, at, k)
+    self.src = src
+    self.src_at = at
+    self.next_at = nx
+    if src == 1
+        self.ref_drafted += d.len()
+    d
+
+## Records chosen token `nxt`; true when it is the token drafted next, whose
+## logits are then ready.
+fn Spec.take(mut self, nxt int) bool
+    if self.on_draft and (self.n_out >= self.draft.len() or self.draft[self.n_out] != nxt)
+        self.on_draft = false
+    self.n_out += 1
+    if self.lookup
+        self.hist.add(nxt)
+    if self.at < self.toks.len() and self.toks[self.at] == nxt
+        self.at += 1
+        self.accepted += 1
+        return true
+    if self.sync_left > 0
+        self.sync_left -= 1
+    if self.src >= 0 and self.at < self.toks.len() and not (self.from_sync and self.at == 0)
+        # The model left the source here: look for it again from there, at
+        # once (the token may be the source's next one) and for a few tokens.
+        self.sync_src = self.src
+        self.sync_at = if self.at == 0 then self.src_at else self.next_at[self.at - 1]
+        self.sync_hist = self.hist.toks.len() - 1
+        self.sync_left = SYNC_TOKENS
+    false
+
+## Ends the block (the model chose its drafted tokens up to `at`) and adapts
+## the next draft's size and the pause.
+fn Spec.reset(mut self)
+    self.follow_src = -1
     if not self.toks.is_empty()
         if self.at == self.toks.len()
             self.size = (self.size * 2).min(DRAFT_MAX)
+            if self.src >= 0
+                self.follow_src = self.src
+                self.follow_at = self.next_at[self.at - 1]
         elif self.at * 4 < self.toks.len()
             self.size = DRAFT_MIN
             self.pause = PAUSE
+        if self.learnt and self.at == 0
+            _ := self.subs_old.pop()
+            _ := self.subs_new.pop()
+    self.learnt = false
     self.toks = []
     self.hidden = []
     self.logits = []
     self.at = 0
 
+## Drops what is left of the block: the cache keeps only the chosen tokens.
+fn Spec.drop(mut self, mut c Cache)
+    if self.at < self.toks.len()
+        truncate(mut c, self.base + self.at)
+    self.reset()
+
+## After a chosen token that was not drafted (the block is reset), the draft
+## to feed behind it, of at most `left - 1` tokens, and whether it rides in one
+## pass (a draft from repeats) rather than a block (a caller's long draft).
+fn Spec.plan(mut self, left int, act8 bool)(List[int], bool)
+    if self.pause > 0
+        self.pause -= 1
+    short := not (self.on_draft and self.n_out < self.draft.len())
+    cap := if short then (if act8 then SHORT_MAX8 else SHORT_MAX) - 1 else self.size.min(CHUNK - 1)
+    d := self.propose(self.n_out, (left - 1).min(cap))
+    self.toks = d
+    self.at = 0
+    self.drafted += d.len()
+    (d, short)
+
 ## The logits after the chosen token `nxt`, of which `left` more picks may be
 ## made after this one's: from the block when `nxt` is the token drafted
 ## next, else by feeding `nxt`, with a new draft behind it when there is one.
 fn Spec.next(mut self, m Model, mut c Cache, nxt int, left int) List[float]
-    if self.on_draft and (self.n_out >= self.draft.len() or self.draft[self.n_out] != nxt)
-        self.on_draft = false
-    self.n_out += 1
-    if self.lookup
-        self.hist.push(nxt)
-    if self.at < self.toks.len() and self.toks[self.at] == nxt
-        self.at += 1
-        self.accepted += 1
+    if self.take(nxt)
         if not self.logits.is_empty()
             return self.logits[self.at]
         return head_logits(m, self.hidden[self.at])
     self.drop(mut c)
-    if self.pause > 0
-        self.pause -= 1
-    # A draft from repeats rides in the lanes of one pass over the weights
-    # (`steps_hidden`); a caller's long draft goes through `feed_hidden`
-    # (passes or a block, whichever is faster for its length).
-    short := not (self.on_draft and self.n_out < self.draft.len())
-    cap := if short then (if m.act8 then SHORT_MAX8 else SHORT_MAX) -
-        1 else self.size.min(CHUNK - 1)
-    d := self.propose(self.n_out, (left - 1).min(cap))
+    d, short := self.plan(left, m.act8)
     if d.is_empty()
         return step(m, mut c, nxt)
+    # A draft from repeats rides in the lanes of one pass over the weights
+    # (`steps_hidden`); a caller's long draft goes through a block.
     hs := if short then steps_hidden(
         m,
         mut c,
         [nxt].concat(d),
     ) else feed_hidden(m, mut c, [nxt].concat(d))
     self.base = c.pos - d.len()
-    self.toks = d
-    self.at = 0
-    self.drafted += d.len()
     if short
         # The head for every token of the pass at once: its extra lanes cost
         # far less than a second head pass when a drafted token is accepted.
@@ -173,9 +500,94 @@ fn Spec.next(mut self, m Model, mut c Cache, nxt int, left int) List[float]
 fn Spec.finish(mut self, mut c Cache)
     self.drop(mut c)
 
+## What drafting would do for a generation whose output is `out` (the output
+## of plain decoding, which drafting never changes), without the model:
+## the tokens fed in each pass after the first token.
+pub struct Replay
+    pub passes List[int]
+    ## A line for each draft (where in the output, from where, its tokens) and
+    ## how many of its tokens were chosen.
+    pub trace List[str]
+    pub drafted int
+    pub accepted int
+    pub resyncs int
+    pub ref_drafted int
+
+## `resync` false drafts as before re-synchronising was added.
+pub fn replay(o GenOpts, prompt List[int], out List[int], act8 bool, resync bool) Replay
+    mut sp := new_spec(o, prompt)
+    sp.resync_on = resync
+    mut passes := List[int]()
+    mut trace := List[str]()
+    for i in 0..out.len() - 1
+        if sp.take(out[i])
+            continue
+        if sp.toks.len() > 0
+            trace.push("  chose {sp.at} of {sp.toks.len()}")
+        sp.reset()
+        r0 := sp.resyncs
+        d, _ := sp.plan(out.len() - 1 - i, act8)
+        passes.push(1 + d.len())
+        if not d.is_empty()
+            how := if sp.resyncs > r0 then "resync" elif sp.src == 1 then "refs" else "lookup"
+            trace.push("@{i} {how} {d.join(" ")}")
+    Replay(
+        passes: passes,
+        trace: trace,
+        drafted: sp.drafted,
+        accepted: sp.accepted,
+        resyncs: sp.resyncs,
+        ref_drafted: sp.ref_drafted,
+    )
+
 @test fn lookup_finds_longest_recent_repeat()
     assert_eq(lookup_draft([1, 2, 3, 4, 5, 9, 1, 2, 3], 2), [4, 5])
     assert_eq(lookup_draft([1, 2, 3, 4, 5, 9, 1, 2, 3], 10), [4, 5, 9, 1, 2, 3])
     assert_eq(lookup_draft([1, 2, 3, 4, 7, 2, 3], 4), List[int]())
     # The longer match wins over the more recent shorter one.
     assert_eq(lookup_draft([5, 1, 2, 3, 4, 8, 1, 2, 3, 6, 0, 5, 1, 2, 3], 1), [4])
+
+@test fn lookup_drafts_from_reference_text()
+    mut h := new_index()
+    for t in [7, 1, 2, 3]
+        h.add(t)
+    refs := index_of([[9, 1, 2, 3, 4, 5], [1, 2, 3, 6]])
+    ds := lookup_top(h, refs, 3)
+    # Equal matches: the later sequence is more recent; the other is second.
+    assert_eq(ds.len(), 2)
+    assert_eq(ds[0].toks, [6])
+    assert_eq(ds[1].toks, [4, 5])
+    # A longer match in the prompt and output ranks above the references.
+    for t in [4, 0, 7, 1, 2, 3]
+        h.add(t)
+    assert_eq(lookup_top(h, refs, 2)[0].toks, [4, 0])
+
+@test fn second_draft_prefers_frequent_continuation()
+    mut h := new_index()
+    for t in [1, 2, 3, 8, 0, 1, 2, 3, 8, 0, 1, 2, 3, 9, 0, 1, 2, 3, 7, 0, 1, 2, 3]
+        h.add(t)
+    ds := lookup_top(h, new_index(), 1)
+    assert_eq(ds[0].toks, [7])
+    assert_eq(ds[1].toks, [8])
+
+@test fn resync_after_a_replaced_token()
+    o := GenOpts(
+        max_tokens: 64,
+        sample: greedy_opts(),
+        stops: no_stops(),
+        eos: [],
+        stepwise: false,
+        draft: [],
+        lookup: true,
+        refs: [],
+        known: [],
+        known_eos: false,
+    )
+    # The prompt holds a line the output copies with one token replaced.
+    prompt := [50, 51, 52, 10, 11, 12, 13, 14, 15, 16, 17, 99]
+    out := [50, 51, 52, 10, 11, 40, 13, 14, 15, 16, 17]
+    r := replay(o, prompt, out, false, true)
+    # Drafted from the prompt after 50 51 52, left at 40, picked up at 13.
+    assert_eq(r.resyncs, 1)
+    assert_eq(r.passes, [1, 1, 5, 1, 4])
+    assert_eq(r.accepted, 5)
