@@ -248,6 +248,17 @@ in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of 
 over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
 head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)).
 
+Repeats are found through an index of every 3 tokens of the prompt and output, and of
+reference text that is drafted from but never fed, so it costs no prompt time:
+`--draft-file FILE` (repeatable; server: `--draft-file` at start and `"draft_files": [PATH..]`
+in a request), such as the project's other files or the file before an edit. After a draft
+is chosen whole the next one follows the same place; when the model leaves it for a token
+or two (a rename, an inserted word) drafting finds the place again a few tokens on and
+learns what the model wrote instead, so later drafts from there carry the new name.
+`ail-llm replay MODEL_DIR PROMPT --out "IDS" [--draft-file FILE]... [--trace]` replays
+drafting over the ids of a plain run without the model: passes, drafted and chosen tokens,
+and an estimate of the passes' cost (`--no-resync`: drafting as before the index).
+
 ## Memo files
 
 `--memo FILE` keeps a file of greedy continuations: for each token prefix a run has seen,
