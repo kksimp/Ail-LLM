@@ -218,16 +218,19 @@ reference's, which dequantizes each tensor as its format defines it.
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
-the code an edit will mostly keep, a previous answer. `--lookup` (server: `"lookup": true`)
-drafts from repeats instead: the tokens that followed the last earlier occurrence of the
-most recent ones. Drafted tokens are fed as one block and the model's own choices are read
+the code an edit will mostly keep, a previous answer. Without one, the next few tokens are
+drafted from repeats: the tokens that followed the last earlier occurrence of the most
+recent ones. This is on by default; `--no-lookup` (server: `"lookup": false`) turns it off
+(`--lookup` is still accepted). Drafted tokens are fed as one block and the model's own choices are read
 from it; the first that differs from the draft throws the rest of the block away. Because a
 token in a block gets the same bits as a token alone, the output is the output of plain
 decoding, greedy or sampled with a seed (`./run.sh samebits` checks it), so a draft can
 only change the time. On the synthetic 1.5B-shaped model (4 cloud cores, under load), 100
 tokens with a right draft took 12.6 s against 30.9 s, and 25.2 s with a draft right for
-the first half. A block has a fixed cost of several steps today, so drafts are off unless
-asked for and blocks start at 32 tokens ([src/llm/spec.ail](src/llm/spec.ail)).
+the first half. A block has a fixed cost of several steps today, so a caller's draft goes
+in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of one pass
+over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
+head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)).
 
 ## Serve
 

@@ -144,13 +144,13 @@ def main():
         return [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:], took
     drafts = True
     for sampling in ([], ["--sample", "--seed", "7", "--temp", "0.8"]):
-        plain, _ = gen(sampling)
+        plain, _ = gen(sampling + ["--no-lookup"])
         half = plain.split()
         half[40] = str((int(half[40]) + 1) % (vocab - 8))
         for d in (plain, " ".join(half)):
-            got, took = gen(sampling + ["--draft", d])
+            got, took = gen(sampling + ["--no-lookup", "--draft", d])
             drafts = drafts and got == plain and len(took) == 1
-        got, _ = gen(sampling + ["--lookup"])
+        got, _ = gen(sampling)
         drafts = drafts and got == plain
     # The resident engine: requests that type through earlier output (answered from
     # the greedy memo), that leave it, and one with a half-right draft, each against
@@ -158,7 +158,7 @@ def main():
     served = True
     if builtin:
         base = [int(t) for t in ids.split()]
-        full = [int(t) for t in gen([])[0].split()]
+        full = [int(t) for t in gen(["--no-lookup"])[0].split()]
         bad = full[:40] + [(full[40] + 1) % (vocab - 8)] + full[41:]
         reqs = [(base, 30, None), (base + full[:10], 8, None), (base + full[:12], 40, None),
                 (base + full[:30], 30, None), (base + full[:5] + [3], 6, None),
@@ -173,7 +173,8 @@ def main():
         done = [json.loads(l) for l in p.stdout.splitlines() if '"done"' in l]
         served = len(done) == len(reqs)
         for (i, n, d), got in zip(reqs, done):
-            p = subprocess.run([exe, model, "x", "--ids", " ".join(map(str, i)), "-n", str(n), "--quiet"],
+            p = subprocess.run([exe, model, "x", "--ids", " ".join(map(str, i)), "-n", str(n), "--quiet",
+                                "--no-lookup"],
                                capture_output=True, text=True)
             want = [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:]
             served = served and " ".join(map(str, got["ids"])) == want
