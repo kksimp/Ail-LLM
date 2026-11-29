@@ -1,0 +1,127 @@
+# A model from one GGUF file: the config from its metadata, the layers in
+# their block formats read in place (gq.ail), the norms and biases as floats.
+
+## Whether `model` names a GGUF file (else a model directory).
+pub fn is_gguf(model str) bool
+    model.ends_with(".gguf")
+
+## The weights file of `model`.
+pub fn weights_path(model str) str
+    if is_gguf(model)
+        return model
+    "{model}/model.safetensors"
+
+## The tokenizer of a model directory (`tokenizer.json`) or of a GGUF file
+## (its metadata).
+pub fn model_tokenizer(model str) Tokenizer ! Fail
+    if not is_gguf(model)
+        return load_tokenizer("{model}/tokenizer.json")
+    d := fs.map(model) else return Fail(msg: "cannot map {model}")
+    g := read_gguf(d)?
+    load_gguf_tokenizer(model, d, g)
+
+## The chat template in a GGUF file's metadata, "" for none.
+fn gguf_template(path str) str
+    d := fs.map(path) else return ""
+    g := read_gguf(d) else return ""
+    v := g.meta.get("tokenizer.chat_template") else return ""
+    v.s
+
+fn meta_int(g Gguf, key str) int ! Fail
+    v := g.meta.get(key) else return Fail(msg: "the GGUF metadata has no {key}")
+    v.i
+
+fn gvec(d bytes, g Gguf, name str) List[float] ! Fail
+    t := need(g.tensors, name)?
+    if t.dtype != "F32"
+        return Fail(msg: "{name}: expected F32, found {t.dtype}")
+    [d.f32_le(t.off + 4 * i) for i in 0..t.nbytes / 4]
+
+fn glin(d bytes, g Gguf, name str) QLin ! Fail
+    w := need(g.tensors, "{name}.weight")?
+    fmt := match w.dtype
+        "Q4_0" => FMT_Q4_0
+        "Q8_0" => FMT_Q8_0
+        "Q6_K" => FMT_Q6_K
+        _ => return Fail(msg: "{name}.weight: {w.dtype} weights are not supported yet (Q4_0, Q8_0 and Q6_K are)")
+    per := if fmt == FMT_Q6_K then 256 else GBLOCK
+    if w.shape.len() != 2 or w.shape[1] % per != 0
+        return Fail(msg: "{name}.weight: expected a matrix with a multiple of {per} columns")
+    mut bias := List[float]()
+    if g.tensors.contains("{name}.bias")
+        bias = gvec(d, g, "{name}.bias")?
+    QLin(
+        woff: w.off,
+        soff: 0,
+        boff: 0,
+        rows: w.shape[0],
+        cols: w.shape[1],
+        bits: if fmt == FMT_Q8_0 then 8 else 4,
+        group: if fmt == FMT_Q6_K then Q6_GROUP else GBLOCK,
+        bias: bias,
+        accel: false,
+        act8: false,
+        fmt: fmt,
+        aux: if fmt == FMT_Q6_K then q6_aux(d, w.off, w.shape[0], w.shape[1]) else [],
+    )
+
+## Maps the GGUF file at `path`. Nothing is copied but the norms and biases.
+## Only the decoder this program runs is accepted (architecture `qwen2`).
+pub fn load_gguf(path str) Model ! Fail
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := read_gguf(d)?
+    arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
+    if arch != "qwen2"
+        return Fail(msg: "{path}: architecture {arch} is not supported yet (qwen2 is)")
+    dim := meta_int(g, "{arch}.embedding_length")?
+    heads := meta_int(g, "{arch}.attention.head_count")?
+    n_layers := meta_int(g, "{arch}.block_count")?
+    mut layers := List[Layer]()
+    for i in 0..n_layers
+        p := "blk.{i}"
+        layers.push(Layer(
+            q: glin(d, g, "{p}.attn_q")?,
+            k: glin(d, g, "{p}.attn_k")?,
+            v: glin(d, g, "{p}.attn_v")?,
+            o: glin(d, g, "{p}.attn_output")?,
+            gate: glin(d, g, "{p}.ffn_gate")?,
+            up: glin(d, g, "{p}.ffn_up")?,
+            down: glin(d, g, "{p}.ffn_down")?,
+            ln1: gvec(d, g, "{p}.attn_norm.weight")?,
+            ln2: gvec(d, g, "{p}.ffn_norm.weight")?,
+        ))
+    embed := glin(d, g, "token_embd")?
+    mut head := embed
+    if g.tensors.contains("output.weight")
+        head = glin(d, g, "output")?
+    mut eos := List[int]()
+    if e := g.meta.get("tokenizer.ggml.eos_token_id")
+        eos.push(e.i)
+    hd := dim / heads
+    theta := if t := g.meta.get("{arch}.rope.freq_base") then t.f else 10000.0
+    cfg := Config(
+        dim: dim,
+        n_layers: n_layers,
+        n_heads: heads,
+        n_kv: if k := g.meta.get("{arch}.attention.head_count_kv") then k.i else heads,
+        hd: hd,
+        ffn: meta_int(g, "{arch}.feed_forward_length")?,
+        vocab: embed.rows,
+        eps: if e := g.meta.get("{arch}.attention.layer_norm_rms_epsilon") then e.f else 0.000001,
+        theta: theta,
+        bits: layers[0].q.bits,
+        group: GBLOCK,
+        eos: eos,
+    )
+    Model(
+        cfg: cfg,
+        d: d,
+        bf: f16_table(),
+        layers: layers,
+        embed: embed,
+        head: head,
+        norm: gvec(d, g, "output_norm.weight")?,
+        inv_freq: [1.0 / theta.pow(2.0 * i.to_float() / hd.to_float()) for i in 0..hd / 2],
+        kv_f16: false,
+        act8: false,
+    )

@@ -86,6 +86,7 @@ class Model:
             L["ln2"] = t[p + "post_attention_layernorm.weight"]
             self.layers.append(L)
         self.norm = t["model.norm.weight"]
+        self.head = self.embed
         self.k = [[] for _ in range(self.n_layers)]
         self.v = [[] for _ in range(self.n_layers)]
 
@@ -129,7 +130,7 @@ class Model:
             u = L["up_proj"] @ h
             x = x + L["down_proj"] @ (g / (1.0 + np.exp(-g)) * u)
         x = self.rms(x, self.norm)
-        return self.embed @ x
+        return self.head @ x
 
 
 def main():

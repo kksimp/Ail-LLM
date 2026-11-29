@@ -358,3 +358,21 @@ scale itself and returns one float a row (asked in kksimp/ail issue 1687).
 A sample of the main thread at 4 threads: about 6% is the wait for the `par` step
 (futex and clock calls) and about 5% is waking workers, over roughly 170 `par` steps a
 token. Fewer, larger steps is the lever on our side.
+
+## GGUF formats on the fixed kernels (2026-11-29)
+
+Per row, exact (three digit planes), 4 threads on the cloud box, against the MLX 4-bit
+path on `block_u4i8`:
+
+| | 1,536 columns | 8,960 columns | head, 151,936 rows |
+|---|---|---|---|
+| MLX 4-bit, `block_u4i8` | 100 ns | 604 ns | 104 ns (88 with `--act 8`) |
+| Q4_0, `sums_q4_0` three times | 100 to 106 ns | 625 ns | |
+| Q8_0, `sums_q8_0` three times | 100 to 125 ns | 671 ns | 125 ns (96) |
+| Q6_K unpacked to two rows of nibbles, `block_u4i8` with 8-byte groups | | | 388 ns (1,005) |
+| Q6_K unpacked to Q8_0 blocks, `sums_q8_0` twice a plane | | | 217 ns (141) |
+
+Three calls a row over the fixed kernels already equal one three-lane `block_u4i8`
+pass. `block_u4i8` with groups of 8 bytes leaves its fast path (one lane most of all),
+which is why the first Q6_K version lost. What is missing is in kksimp/ail issue 1698:
+K-format kernels, several planes and rows a call, and tokens in lanes for prompts.
