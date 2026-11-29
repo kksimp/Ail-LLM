@@ -18,7 +18,9 @@ serialised by a lock, but compiles of other lanes ran beside them. So:
 Tools: `tools/layout/readbench.c` (pure read), `tools/layout/repack.py` (re-packer),
 `tools/layout/experiment.patch` (the knobs and benches used here, on the lane's base
 commit 575ef95: `ail-llm shape|walk|ksteps MODEL_DIR`, `AIL_LLM_SPLIT`, `AIL_LLM_ROWS`,
-`AIL_LLM_SWIG`, `AIL_LLM_TOUCH`, and the `NAME.packed` loader path).
+`AIL_LLM_SWIG`, `AIL_LLM_TOUCH`, and the `NAME.packed` loader path) and
+`tools/layout/fold.patch` (the fold knob of section 4b, on the first commit of this
+branch).
 
 ## Summary
 
@@ -44,6 +46,8 @@ commit 575ef95: `ail-llm shape|walk|ksteps MODEL_DIR`, `AIL_LLM_SPLIT`, `AIL_LLM
    row (343 to 280 ns), 15% of a token's product time on one thread, 3 to 5% of a step at
    4 threads here. It is chosen by a timing at load, so a machine where the four-lane
    kernel is faster keeps it.
+   A second, smaller one: a pass of exactly two tokens folds with two sums in registers
+   and is 22 to 27% shorter on one thread.
 6. **Lane budget.** Exact: a pass of 2, 3, 4, 5 tokens costs about 1.55, 2.05, 2.2, 2.3
    steps: the price is paid at the kernel's widths (4, 8, 16 lanes), so the fourth and
    fifth token cost 10 to 15% each and a draft should fill the 16 lanes or not start.
@@ -257,6 +261,35 @@ used. `--act 8`: 2 tokens 191 and 215 against 206 and 231, 3 tokens 231 and 238 
 232 and 289, 4 tokens 289 and 278 against 267 and 279, more tokens worse: a gain only
 at 2 and 3 tokens, inside the noise of this box.
 
+## 4b. Built: the fold of a pass of two tokens
+
+`rows4_k` folds a group for every token through a loop over a list of sums. For two
+tokens two sums in registers run the same chains (the same expression a token, so the
+same bits). Measured with the knob `AIL_LLM_UN` of `tools/layout/fold.patch` (0: the
+list loop; 2: tokens two at a time; 1: one at a time), `ksteps`, a pass of 2 in ms:
+
+| | list loop | two at a time | one at a time |
+|---|---|---|---|
+| exact, 1 thread (one reading) | 689.5 | 506.1 | |
+| `--act 8`, 1 thread (one reading) | 644.5 | 505.5 | |
+| exact, 4 threads, two rounds | 251.0, 216.8 | 233.3, 176.8 | 192.0, 213.3 |
+| `--act 8`, 4 threads, two rounds | 214.8, 202.4 | 227.0, 177.1 | 187.0, 184.0 |
+
+So a pass of 2 falls from about 2.0 to 1.5 steps exact and from 2.9 to 2.3 with
+`--act 8` on one thread (22 to 27%), and in three of four 4-thread pairs. Walking the
+groups again for each pair loses from 3 tokens on (one thread, exact, 3 to 5 tokens:
+772.9, 856.7, 876.5 against 804.9, 819.4, 976.6 ms; `--act 8`, 16 tokens: 1,923 against
+2,392 ms), so only the pass of exactly two tokens takes the new fold (the `nt == 2`
+branch of `rows4_k`). Unit test `tokens_in_a_pass_match_one_token` (2, 3 and 5 tokens,
+both modes; `ail test`: 31 passed).
+
+The built form against the commit before it (`blocks`, fastest of 2, 4 threads, one
+locked run): a pass of 2 exact 221.8 to 190.1 ms, `--act 8` 209.8 to 199.0 ms. Gate with
+it: `tools/samebits.py` every line "same bits" or "same tokens"; `blocks` in both modes
+"steps_hidden equals step_hidden: true" and "heads_logits equals head_logits: true"; the
+80-token `ids` line has the MD5 of section 7 with and without lookup drafts, exact and
+`--act 8` (which chose the same tokens on this prompt).
+
 ## 5. Lane budget
 
 `ail-llm ksteps`: one pass of k tokens (`steps_hidden`) against one step
@@ -281,6 +314,10 @@ at 2 and 3 tokens, inside the noise of this box.
 
 (11, 13 and 15: 527.4/534.8, 593.0/655.8, 688.7/693.0 ms.) One-thread readings are in
 section 7.
+
+These readings are from before section 4b; with it a pass of 2 costs about 1.3 to 1.5
+steps exact and 1.9 to 2.3 with `--act 8`, and the thresholds for k = 2 below fall to
+about p > 0.4 exact, while `--act 8` still cannot gain from a pass of 2.
 
 **Exact.** The cost follows the kernel's widths: 1 token is 3 lanes in the 4-lane
 kernel (xmm), 2 tokens are 6 lanes in the 8-lane kernel (one ymm), 3 to 5 tokens are 9,
@@ -344,6 +381,7 @@ further token +35 to 40% of that; `--act 8` each further token +30%; with 4 as w
 | # | Change | Kind | Gain here | Status |
 |---|---|---|---|---|
 | 1 | One-lane form of exact one-token products, chosen by a timing at load | ail-llm, same bits | 18% of a row in cache; 15% of one thread's product time; 3 to 5% of a step at 4 threads | **built on this branch** |
+| 1b | Two sums in registers for a pass of two tokens | ail-llm, same bits | a pass of 2: 22 to 27% on one thread (2.0 to 1.5 steps exact, 2.9 to 2.3 `--act 8`) | **built on this branch** |
 | 2 | Draft policy from the measured budget: exact fills 5 or does not draft; `--act 8` never passes 2, prefers 8, and needs p > 0.8 | ail-llm, same bits | exact at p = 0.94: 1.9 tokens a step at k = 5 against 1.4 at k = 3 | numbers handed to the drafts lane; not built |
 | 3 | gate, up, SwiGLU and the packing of down's input as one region (each parallel step computes the same rows of gate and of up, applies SwiGLU and packs whole groups) | ail-llm, same bits | 56 of 169 regions a token; estimate 2 to 4% of a step at 4 threads (two regions of 70 to 150 us a layer), more where wake-ups are dear | not built: under this box's noise |
 | 4 | Kernel: prefetch inside the row loop | AIL (issue A) | up to the memory share: 17% exact, about 35% `--act 8` on one thread; unknown at 4 | proposed |
