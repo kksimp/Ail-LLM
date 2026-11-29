@@ -440,3 +440,14 @@ several tokens (or rows) at once runs those chains side by side.
 Tried for decode on that idea: four rows folded side by side in `rows4` (same bits).
 In the cloud box it is level with one row at a time (99 against 104 ms exact, 61 against
 62 ms with `--act 8`), so the out-of-order core already overlaps the rows; not kept.
+
+## Seed 2026.11.29b (AIL 555977a9)
+
+Between the last pin (b40345c0) and this one the kernels changed for ARM64 only: the
+multi-token Q4_K kernel on `sdot`. In the x86 cloud box the two pins are level (products
+of one token 94 against 102 ms exact, inside the noise).
+
+- The read-back of `rows4` through `fold_planes` instead of `wrapping_add` on the three
+  sums: no gain on x86 (106 against 102 ms); measured again on the Mac before deciding.
+- `Reader.read_into`: nothing here reads a large file through a reader. The weights, the
+  tokenizer tables and prefix caches are mapped (`fs.map`), and a model loads in 4 ms.
