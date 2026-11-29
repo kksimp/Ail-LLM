@@ -2,7 +2,7 @@
 # One entry point for macOS and Linux. Builds ail-llm with the AIL commit pinned
 # in .ail-version (cloned into .ail-src on first use), then:
 #   ./run.sh build                         build only
-#   ./run.sh MODEL_DIR "prompt" [options]  generate (-n N, --chat, --sample, --stop...; see README)
+#   ./run.sh MODEL_DIR "prompt" [options]  generate (-n N, --chat, --sample, --stop, --gpu-head...; see README)
 #   ./run.sh tokenize MODEL_DIR FILE       print token ids
 #   ./run.sh check MODEL_DIR               compare with the NumPy reference
 #   ./run.sh serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8]  resident engine: JSON lines on stdin/stdout
