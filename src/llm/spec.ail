@@ -14,28 +14,33 @@
 # to keep, a previous answer) and, with `GenOpts.lookup`, from repeats: the
 # tokens that followed the last earlier occurrence of the most recent tokens.
 
-## The shortest and longest run of recent tokens `lookup` matches.
-MATCH_MIN := 3
-MATCH_MAX := 12
+## The shortest and longest run of recent tokens `lookup` matches. A short
+## match is drafted from only while the record says such drafts are chosen
+## (`Spec.chance`); a long one is matched in full so its length can vouch for it.
+MATCH_MIN := 2
+MATCH_MAX := 16
 
-## Drafted tokens per block: the first size, and the most. A block that is
-## accepted whole doubles the next one; one that mostly fails resets the size
-## and pauses lookups for `PAUSE` tokens. A block has a fixed cost of several
-## steps today (4 cloud cores: 33 tokens cost 15 steps, 65 cost 25), so short
-## drafts lose even when right.
+## Drafted tokens per block for a caller's draft: the first size, and the
+## most. A block that is accepted whole doubles the next one; one that mostly
+## fails resets the size. A block has a fixed cost of several steps today (4
+## cloud cores: 33 tokens cost 15 steps, 65 cost 25), so short drafts lose
+## even when right.
 DRAFT_MIN := 32
 DRAFT_MAX := 96
-PAUSE := 16
 
 ## Tokens in one pass over the weights for a draft from repeats: the chosen
 ## token and up to four drafted ones (`steps_hidden`; three digit planes a
-## token in the kernel's 16 lanes). Cloud box, 4 cores: 5 tokens cost 2.7 to
-## 3.0 single steps, 2 cost 1.7, where a block of 2 to 5 costs 8 to 10.
+## token in the kernel's 16 lanes). Its cost is `pass_cost`.
 SHORT_MAX := 5
 
 ## The same in the 8-bit activation mode, a lane a token: 8 tokens cost 3.3
 ## single steps, as much as 5.
 SHORT_MAX8 := 8
+
+## A draft from repeats must promise this many tokens a step, in 1/100ths
+## (100 is plain decoding): estimates err, and a pass that buys nothing must
+## not cost anything.
+GAIN_MIN := 104
 
 ## The state of drafting in one generation.
 struct Spec
@@ -56,9 +61,21 @@ struct Spec
     at int
     base int
     size int
-    pause int
     drafted int
     accepted int
+    ## The last guess from repeats, drafted or not, how many of its tokens
+    ## were then chosen, and whether one was refused: the record learns from
+    ## every guess for free, so a policy that stops drafting can start again.
+    guess List[int]
+    g_at int
+    g_miss bool
+    ## The recent record of guesses, in 1/16ths of a token, fading by a
+    ## quarter a guess: guessed tokens chosen, and guessed tokens put to the
+    ## test (those chosen and the first refused).
+    hit int
+    off int
+    ## Passes fed by `next`, by the number of tokens in each: `sizes[k]`.
+    sizes List[int]
 
 fn new_spec(o GenOpts, prompt List[int]) Spec
     Spec(
@@ -73,15 +90,20 @@ fn new_spec(o GenOpts, prompt List[int]) Spec
         at: 0,
         base: 0,
         size: DRAFT_MIN,
-        pause: 0,
+        guess: [],
+        g_at: 0,
+        g_miss: false,
+        hit: 0,
+        off: 0,
         drafted: 0,
         accepted: 0,
+        sizes: [],
     )
 
 ## The tokens that followed the most recent earlier occurrence of the last
 ## `n` tokens of `h`, for the longest `n` from `MATCH_MAX` down to `MATCH_MIN`
-## that has one; at most `k`.
-fn lookup_draft(h List[int], k int) List[int]
+## that has one, at most `k` of them; and `n` (0 when none).
+fn lookup_draft(h List[int], k int)(List[int], int)
     len := h.len()
     mut best := -1
     mut best_n := 0
@@ -97,17 +119,53 @@ fn lookup_draft(h List[int], k int) List[int]
                 best = e
         e -= 1
     if best_n < MATCH_MIN
-        return []
-    h[best + 1..(best + 1 + k).min(len)]
+        return ([], 0)
+    (h[best + 1..(best + 1 + k).min(len)], best_n)
+
+## The cost of one pass of `k` tokens (`steps_hidden` and `heads_logits`) in
+## 1/10ths of a single step, measured on 4 cloud cores (exact mode: 2 tokens
+## cost 1.7 steps, 5 cost 2.8; 8-bit activations, a lane a token, 8 cost 3.3).
+fn pass_cost(k int, act8 bool) int
+    if act8
+        return [0, 10, 14, 17, 20, 23, 26, 29, 33][k.min(SHORT_MAX8)]
+    [0, 10, 17, 22, 26, 28][k.min(SHORT_MAX)]
+
+## The chance, in 1/100ths, that a token drafted from a match of `n` tokens is
+## chosen: a prior by `n` (measured over editor prompts), weighed as four
+## tokens against the recent record.
+fn Spec.chance(self, n int) int
+    prior := if n >= 8 then 90 elif n >= 5 then 80 elif n >= 3 then 70 else 55
+    (prior * 64 + self.hit * 100) / (64 + self.off)
+
+## How many of `avail` tokens drafted from a match of `n` to feed: the count
+## that promises the most tokens a step, (1 + p + p^2 + ... + p^d) / cost(1 + d)
+## for chance p each, when that clears `GAIN_MIN`; else none.
+fn Spec.draft_len(self, n int, avail int, act8 bool) int
+    p := self.chance(n).to_float() / 100.0
+    mut best := 0
+    mut best_r := GAIN_MIN.to_float() / 100.0
+    mut e := 1.0
+    mut pk := 1.0
+    for d in 1..avail + 1
+        pk *= p
+        e += pk
+        r := e * 10.0 / pass_cost(1 + d, act8).to_float()
+        if r > best_r
+            best = d
+            best_r = r
+    best
 
 ## The next draft after `out_len` tokens are chosen, at most `k` tokens.
-fn Spec.propose(self, out_len int, k int) List[int]
+fn Spec.propose(mut self, out_len int, k int, act8 bool) List[int]
     if k <= 0
         return []
     if self.on_draft and out_len < self.draft.len()
         return self.draft[out_len..(out_len + k).min(self.draft.len())]
-    if self.lookup and self.pause == 0
-        return lookup_draft(self.hist, k)
+    if self.lookup
+        d, n := lookup_draft(self.hist, k)
+        if not d.is_empty()
+            self.guess = d
+            return d[..self.draft_len(n, d.len(), act8)]
     []
 
 ## Drops what is left of the block: the cache keeps only the chosen tokens.
@@ -119,7 +177,6 @@ fn Spec.drop(mut self, mut c Cache)
             self.size = (self.size * 2).min(DRAFT_MAX)
         elif self.at * 4 < self.toks.len()
             self.size = DRAFT_MIN
-            self.pause = PAUSE
     self.toks = []
     self.hidden = []
     self.logits = []
@@ -134,6 +191,11 @@ fn Spec.next(mut self, m Model, mut c Cache, nxt int, left int) List[float]
     self.n_out += 1
     if self.lookup
         self.hist.push(nxt)
+    if self.g_at < self.guess.len() and not self.g_miss
+        if self.guess[self.g_at] == nxt
+            self.g_at += 1
+        else
+            self.g_miss = true
     if self.at < self.toks.len() and self.toks[self.at] == nxt
         self.at += 1
         self.accepted += 1
@@ -141,14 +203,20 @@ fn Spec.next(mut self, m Model, mut c Cache, nxt int, left int) List[float]
             return self.logits[self.at]
         return head_logits(m, self.hidden[self.at])
     self.drop(mut c)
-    if self.pause > 0
-        self.pause -= 1
+    if not self.guess.is_empty()
+        tested := self.g_at + (if self.g_miss then 1 else 0)
+        self.hit = self.hit * 3 / 4 + 16 * self.g_at
+        self.off = self.off * 3 / 4 + 16 * tested
+        self.guess = []
+        self.g_at = 0
+        self.g_miss = false
     # A draft from repeats rides in the lanes of one pass over the weights
     # (`steps_hidden`); a caller's long draft goes through a block.
     short := not (self.on_draft and self.n_out < self.draft.len())
     cap := if short then (if m.act8 then SHORT_MAX8 else SHORT_MAX) -
         1 else self.size.min(CHUNK - 1)
-    d := self.propose(self.n_out, (left - 1).min(cap))
+    d := self.propose(self.n_out, (left - 1).min(cap), m.act8)
+    self.count(1 + d.len())
     if d.is_empty()
         return step(m, mut c, nxt)
     hs := if short then steps_hidden(
@@ -168,13 +236,42 @@ fn Spec.next(mut self, m Model, mut c Cache, nxt int, left int) List[float]
     self.hidden = hs
     head_logits(m, hs[0])
 
+fn Spec.count(mut self, k int)
+    while self.sizes.len() <= k
+        self.sizes.push(0)
+    self.sizes[k] += 1
+
 ## Ends drafting: the cache holds the chosen tokens only.
 fn Spec.finish(mut self, mut c Cache)
     self.drop(mut c)
 
 @test fn lookup_finds_longest_recent_repeat()
-    assert_eq(lookup_draft([1, 2, 3, 4, 5, 9, 1, 2, 3], 2), [4, 5])
-    assert_eq(lookup_draft([1, 2, 3, 4, 5, 9, 1, 2, 3], 10), [4, 5, 9, 1, 2, 3])
-    assert_eq(lookup_draft([1, 2, 3, 4, 7, 2, 3], 4), List[int]())
+    assert_eq(lookup_draft([1, 2, 3, 4, 5, 9, 1, 2, 3], 2), ([4, 5], 3))
+    assert_eq(lookup_draft([1, 2, 3, 4, 5, 9, 1, 2, 3], 10), ([4, 5, 9, 1, 2, 3], 3))
+    assert_eq(lookup_draft([1, 2, 3, 4, 7, 1, 3], 4), (List[int](), 0))
     # The longer match wins over the more recent shorter one.
-    assert_eq(lookup_draft([5, 1, 2, 3, 4, 8, 1, 2, 3, 6, 0, 5, 1, 2, 3], 1), [4])
+    assert_eq(lookup_draft([5, 1, 2, 3, 4, 8, 1, 2, 3, 6, 0, 5, 1, 2, 3], 1), ([4], 4))
+
+@test fn draft_len_follows_the_expected_gain()
+    s := new_spec(
+        GenOpts(
+            max_tokens: 10,
+            sample: greedy_opts(),
+            stops: no_stops(),
+            eos: [],
+            stepwise: false,
+            draft: [],
+            lookup: true,
+            known: [],
+            known_eos: false,
+        ),
+        [],
+    )
+    # A long match drafts the most; a short one with no record does not.
+    assert_eq(s.draft_len(12, 4, false), 4)
+    assert_eq(s.draft_len(2, 4, false), 0)
+    # A 3-token match that failed twice drafts nothing.
+    mut f := s
+    f.hit = 0
+    f.off = 16 + 12
+    assert_eq(f.draft_len(3, 4, false), 0)
