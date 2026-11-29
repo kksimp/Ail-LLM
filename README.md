@@ -66,6 +66,10 @@ kernel does and gets the same exact integer sums per group. With 4-bit weights t
 are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
 tokens in each float lane (one multiply-add does both) and still be exact.
 
+`./run.sh kernels MODEL_DIR [--act 8] [REPS]` times each one-token product of the first
+layer and the head alone, best of REPS (ns a row, and the total for one token). It is
+steadier than a whole generation, so use it to compare kernel changes.
+
 The first run with a `tokenizer.json` reads it and caches the tokenizer as a flat table in
 `$XDG_CACHE_HOME/ail-llm` (else `~/.cache/ail-llm`, else `ail-llm` in the temporary
 directory), named by the file's size and a hash of samples of it (its modification time is
