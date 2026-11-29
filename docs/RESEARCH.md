@@ -482,3 +482,65 @@ and a whole token is slower at 8 than at 4 (42.5 against 41.4 ms).
 Kept: inputs of 4,096 or more are packed in four parts on the pool (8,960 inputs with
 `--act 8`: 73 to 37 us on x86). What is left is the runtime's and the kernel's, in
 kksimp/ail issues 1698, 1631 and 1648.
+
+## Several streams in one pass (2026-11-29)
+
+`steps_multi(m, mut caches, toks)` (model.ail) feeds the next token of up to `steps_max`
+independent streams, each with its own cache and position, through one pass over the
+weights: the products go through `matvecs_k`, attention runs per stream on its own cache.
+Every stream gets the bits `step_hidden` gives it alone, so its output never depends on
+what it is batched with. `decode_batch` (batch.ail) decodes greedily in shared passes,
+`steps_max` streams at a time; `ail-llm batch MODEL FILE [--widths "1 2 5"] [--act 8]`
+runs each line alone, then the first `w` lines together, and prints `k of w streams same
+ids`. `./run.sh samebits` checks 7 streams of different lengths at widths 1, 2, 5, 7
+(exact) and 7 (`--act 8`), and that a stream alone gives the ids of a plain run.
+
+Real model, 4-core x86 box shared with other lanes (model runs one at a time), chat
+prompts, `-n 60`, exact mode, one session (alone, then together):
+
+| streams | tokens | alone | together | gain |
+|---|---|---|---|---|
+| 1 | 60 | 4.75 tok/s | 5.08 tok/s | (noise) |
+| 2 | 97 | 4.76 | 5.99 | 1.26x |
+| 3 | 157 | 4.87 | 6.71 | 1.38x |
+| 5 | 277 | 4.89 | 9.84 | 2.01x |
+
+With `--act 8` (16 prompts, widths 1, 2, 4, 8, 16, one session):
+
+| streams | tokens | alone | together | gain |
+|---|---|---|---|---|
+| 1 | 60 | 8.45 tok/s | 8.66 tok/s | (noise) |
+| 2 | 94 | 8.32 | 7.71 | 0.93x |
+| 4 | 214 | 8.47 | 10.27 | 1.21x |
+| 8 | 454 | 8.44 | 14.03 | 1.66x |
+| 16 | 934 | 8.21 | 17.11 | 2.08x |
+
+Two `--act 8` streams gain nothing in this run (one reading, noisy box): the shared pass
+pays what is outside the products for both streams (packing, attention, SwiGLU, the per-
+stream lists) while one stream's 8-bit products are already cheap. Exact mode gains more
+per stream because each token fills three lanes.
+
+59 passes in every case (60 tokens, the first from the prompt's logits); every stream had
+the same ids alone and together, and stream 0 alone had the ids of a plain `--no-lookup`
+run. The pass widens as streams end (stream 1 stops at 37 tokens).
+
+**The resident server.** `serve` answers one request at a time (`Engine.complete` runs
+`generate_after` to the end), so sharing passes is not a small change. The design:
+`generate_after`'s loop becomes a `Stream` value (sampler, stop state, drafts, output so
+far) with `feed(logits) -> token or finish`; the engine keeps a list of live streams,
+each with its own cache taken from the prefix logic (`sealed` copies of the best saved
+cache, as `prime` does); a scheduler loop reads requests without blocking (a reader task
+handing lines over), prefills new prompts in blocks, then runs one `steps_multi` and one
+`heads_logits` over the live streams and hands each its logits. Sampling stays per
+stream (its own seeded sampler), so a sampled stream is as independent as a greedy one.
+
+**Streams and drafts in one pass.** A pass has `steps_max` token slots (5 exact, 16 with
+`--act 8`) and its cost grows slowly with the slots used (5 tokens cost 2.8 steps). Each
+live stream takes one slot for its next token first; spare slots go to drafts, to the
+stream whose drafts are most likely to be chosen (its running acceptance rate `p`,
+94% on edit prompts): the `d`-th draft token of a stream is worth `p^d` tokens, so slots
+go one at a time to the highest `p^d` while it beats the slot's marginal cost (about 0.3
+to 0.5 of a step exact, less with `--act 8`). One stream alone gets all spare slots (the
+present lookup drafts); five exact streams get none. This needs `steps_multi` to take a
+few tokens per stream (`steps_hidden` per stream, joined in one `matvecs_k`), the same
+code with the attention of token `j` of stream `s` at `caches[s].pos + j`.
