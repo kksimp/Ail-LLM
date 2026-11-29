@@ -339,3 +339,22 @@ that carry two tokens each. What decided it:
 `block_u4i8` with groups under 16 bytes leaves its vector path (decode 6.4 to 4.6, 0.9,
 0.7 tok/s). Open: 16-bit activations need two lanes, which `block_u4i8` gives the cost of
 four; a kernel with `i16` activations would sit between the two modes.
+
+## `fold_planes` for the read back (2026-11-29, AIL c19a10d0)
+
+`fs.fold_planes(out, tw, 1, planes)` (type.bytes.29) turns the kernel's lane sums into
+floats in one call. Measured with `ail-llm kernels` (all products of one token, best of
+runs, 4-core x86 cloud box, noise about 5%):
+
+| | 1 thread exact | 1 thread `--act 8` | 4 threads exact | 4 threads `--act 8` |
+|---|---|---|---|---|
+| read back in AIL (kept) | 281 to 293 ms | 151 to 166 ms | 95 to 103 ms | 59 ms |
+| `fold_planes` | 289 to 295 ms | 163 to 176 ms | 101 to 106 ms | 65 to 72 ms |
+
+No gain, and a second pass over the sums costs a little, so `rows4` keeps its own loop.
+The read back is still a quarter of decode: the win is a kernel that applies the group
+scale itself and returns one float a row (asked in kksimp/ail issue 1687).
+
+A sample of the main thread at 4 threads: about 6% is the wait for the `par` step
+(futex and clock calls) and about 5% is waking workers, over roughly 170 `par` steps a
+token. Fewer, larger steps is the lever on our side.
