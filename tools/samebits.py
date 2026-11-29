@@ -208,6 +208,25 @@ def main():
             for want, got in zip(wants, done):
                 served = served and " ".join(map(str, got["ids"])) == want
         print("fresh runs and a resident engine (memo, drafts): " + ("same tokens" if served else "DIFFERENT"))
+    # Several streams in shared passes (`steps_multi`): each stream's tokens are those it
+    # gets alone, at every width, more streams than one pass takes included; and a
+    # stream alone gives the tokens of a plain run.
+    plist = [" ".join(ids.split()[:40 + 13 * s]) for s in range(7)]
+    pf = os.path.join(work, "batch.txt")
+    open(pf, "w").write("\n".join(plist) + "\n")
+    batched = True
+    for extra in (["--widths", "1 2 5 7"], ["--act", "8", "--widths", "7"]):
+        p = subprocess.run([exe, "batch", model, pf, "--ids", "-n", "30"] + extra, capture_output=True, text=True)
+        lines = p.stderr.splitlines()
+        tot = [l for l in lines if l.startswith("streams ")]
+        batched = batched and p.returncode == 0 and len(tot) > 0 and all(
+            l.endswith("%s of %s streams same ids" % (l.split()[1], l.split()[1])) for l in tot)
+        for s in (0, 6):
+            q = subprocess.run([exe, model, "x", "--ids", plist[s], "-n", "30", "--quiet", "--no-lookup"] + extra[:-2],
+                               capture_output=True, text=True)
+            want = [l for l in q.stderr.splitlines() if l.startswith("ids ")][-1][4:]
+            got = [l for l in lines if l.startswith("ids %d " % s)]
+            batched = batched and len(got) == 1 and got[0][len("ids %d " % s):] == want
     text = "".join("%s %s\n" % (h, k) for k, h in rows)
     print(text, end="")
     ok = rows[0][1] == rows[2][1] and rows[1][1] == rows[3][1]
@@ -220,7 +239,8 @@ def main():
     print("default half-precision cache, block, one-token and prefix file: " + ("same bits" if lo else "DIFFERENT"))
     a8 = rows[14][1] == rows[16][1] and rows[15][1] == rows[17][1]
     print("8-bit activation mode, block and one-token: " + ("same bits" if a8 else "DIFFERENT"))
-    ok = ok and pre and drafts and memod and served and lo and a8
+    print("streams alone and in shared passes (exact and 8-bit): " + ("same tokens" if batched else "DIFFERENT"))
+    ok = ok and pre and drafts and memod and served and lo and a8 and batched
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":
             open(EXPECT, "w").write(text)
