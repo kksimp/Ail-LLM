@@ -154,6 +154,12 @@ difference. After the prompt the top token is the same for 12 of 12, the logits 
 distribution is 0.00003 to 0.033. Whether the answers are as good has not been scored;
 `tools/check.sh` does not cover this mode.
 
+## GGUF files (started)
+
+`./run.sh gguf FILE.gguf` reads a GGUF file's header and prints its metadata and its
+tensors by type. Running such a file is not there yet: the tokenizer from the metadata and
+layers on AIL's fixed `dot_q4_0`, `dot_q8_0` and `dot_q4_k` kernels come next.
+
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
@@ -208,6 +214,7 @@ come from `generation_config.json`. With `--http ADDR` the same engine answers
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/llm/st.ail         safetensors header
+src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
@@ -226,6 +233,7 @@ tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX do
 tools/check.sh         checks tokens and generations against the reference
 tools/trace.py         keystroke trace: serve against fresh runs, timings and equality
 tools/trace-prompt.txt the trace's fixed prompt text
+tools/modecheck.py     how far an opt-in mode moves tokens and logits from the default, and the speeds
 tools/samebits.py      same-bits test: logits and tokens of a tiny built-in model, hashed (samebits.expect)
 tools/synth_model.py   a random model with the 1.5B coder model's shapes, for timing without a download
 tools/ceiling/         C reference kernels (measurement only): what the hardware does, for notes/gaps.md
