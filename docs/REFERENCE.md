@@ -22,9 +22,11 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | prompt of 750 tokens, `--act 8` | 37.7 tok/s | 37.7 tok/s (5474d81) | |
 | products of one token, exact | 72 ms | 72 ms (083a9cd) | |
 | products of one token, `--act 8` | 36 ms | 36 ms (083a9cd) | |
-| peak memory | to measure | | |
-| mlx-lm, decode and prompt | to measure | | |
-| llama.cpp, decode and prompt | to measure | | |
+| peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | |
+| peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
+| peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
+| mlx-lm, decode and prompt | to measure (mlx-lm is not installed on the Mac) | | |
+| llama.cpp, decode and prompt | to measure (no llama.cpp and no GGUF file on the Mac) | | |
 
 Earlier points, for the trend: exact decode was 5.2 tok/s before `block_u4i8`
 (2026-11-28) and 10.9 with it; `--act 8` was 10.6 before its kernel path.
