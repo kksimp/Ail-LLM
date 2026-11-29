@@ -118,19 +118,74 @@ fn prefill_block(m Model, mut c Cache, toks List[int]) List[List[float]]
     c.pos += nt
     x
 
-## Feeds the prompt `toks` (at least one) at position `c.pos` in blocks of
-## `CHUNK` tokens and returns the logits of the token after the last. The same
-## result as `step` on each token in turn, up to the rounding of reordered sums.
+## Most tokens fed in passes of `steps_hidden` rather than as a block, in exact
+## mode and in the 8-bit activation mode. A block's kernel (`group4`, float
+## lanes of token pairs) has a fixed cost of about seven steps whatever the
+## block's length up to 6 tokens, then about a third of a step a token; a pass
+## of `steps_max` tokens costs about 2.5 steps. 4 cloud cores, exact
+## (`ail-llm blocks`): 32 tokens as a block 19 steps, in passes 17; 48 tokens
+## 22 against 28.
+FEED_PASSES := 40
+FEED_PASSES8 := 64
+
+## Whether `steps_hidden` puts several tokens in one pass over `m`'s weights
+## (`matvecs_k`: MLX 4-bit on the CPU); otherwise it runs them one by one.
+fn passes_batch(m Model) bool
+    q := m.layers[0].q
+    q.fmt == FMT_MLX and q.bits == 4 and not q.accel
+
+## The most tokens `feed_run` gives to passes of `steps_hidden`.
+fn passes_max(m Model) int
+    if not passes_batch(m)
+        return STEP_ALONE
+    if m.act8 then FEED_PASSES8 else FEED_PASSES
+
+## Tokens fed one by one when `steps_hidden` cannot batch them: a block of
+## so few costs more than the steps.
+STEP_ALONE := 6
+
+## Feeds `toks` at `c.pos..` and returns the last hidden state of each (`all`)
+## or of the last only. Runs longer than `passes_max` go in blocks of up to
+## `CHUNK`, the rest in passes of `steps_max`: the same bits either way, so the
+## choice is only one of speed.
+fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
+    n := toks.len()
+    k := steps_max(m.act8)
+    pm := passes_max(m)
+    mut out := List[List[float]]()
+    mut i := 0
+    while i < n
+        left := n - i
+        if left > pm
+            end := i + left.min(CHUNK)
+            x := prefill_block(m, mut c, toks[i..end])
+            if all
+                out.extend(transpose(x))
+            else
+                out = [[xf[end - i - 1] for xf in x]]
+            i = end
+        else
+            end := i + left.min(k)
+            hs := steps_hidden(m, mut c, toks[i..end])
+            if all
+                out.extend(hs)
+            else
+                out = [hs.last() else []]
+            i = end
+    out
+
+## Feeds `toks` (at least one) at `c.pos..` and returns every token's last
+## hidden state, the numbers `step_hidden` gives for each in turn, by whichever
+## of blocks and passes is faster for this many (`feed_run`).
+pub fn feed_hidden(m Model, mut c Cache, toks List[int]) List[List[float]]
+    requires toks.len() > 0
+    feed_run(m, mut c, toks, true)
+
+## Feeds the prompt `toks` (at least one) at position `c.pos` and returns the
+## logits of the token after the last: the same as `step` on each in turn.
 pub fn prefill(m Model, mut c Cache, toks List[int]) List[float]
     requires toks.len() > 0
-    mut last := List[float]()
-    mut i := 0
-    while i < toks.len()
-        end := (i + CHUNK).min(toks.len())
-        x := prefill_block(m, mut c, toks[i..end])
-        last = [xf[end - i - 1] for xf in x]
-        i = end
-    head_logits(m, last)
+    head_logits(m, feed_run(m, mut c, toks, false)[0])
 
 ## Feeds `toks` (1 to `CHUNK`) at position `c.pos` as one block and returns
 ## every token's last hidden state, the same numbers `step_hidden` gives for
@@ -154,15 +209,28 @@ pub fn bench_blocks(m Model, reps int) List[str]
             step_ns = step_ns.min(time.mono_ns() - t0)
         truncate(mut c, 64)
     lines.push("step: {step_ns / 1000} us")
-    for k in [1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 64]
+    # A block against passes of `steps_max` for the same tokens: where
+    # `feed_run` switches (`passes_max`).
+    sm := steps_max(m.act8)
+    for k in [1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128]
         mut best := 1000000000000
+        mut bp := 1000000000000
         for _r in 0..reps
             t0 := time.mono_ns()
             hs := prefill_hidden(m, mut c, [200 + t for t in 0..k])
-            if hs.len() > 0
-                best = best.min(time.mono_ns() - t0)
+            t1 := time.mono_ns()
+            mut n := 0
+            mut i := 0
+            while i < k
+                e := (i + sm).min(k)
+                n += steps_hidden(m, mut c, [200 + t for t in i..e]).len()
+                i = e
+            t2 := time.mono_ns()
+            if hs.len() + n > 0
+                best = best.min(t1 - t0)
+                bp = bp.min(t2 - t1)
             truncate(mut c, 64)
-        lines.push("block of {k}: {best / 1000} us, {best / k / 1000} us a token, {best * 100 / step_ns} % of a step")
+        lines.push("block of {k}: {best / 1000} us, {best * 100 / step_ns} % of a step; passes: {bp / 1000} us, {bp * 100 / step_ns} %")
     for k in 1..steps_max(m.act8) + 1
         mut best := 1000000000000
         for _r in 0..reps
@@ -203,6 +271,17 @@ pub fn bench_blocks(m Model, reps int) List[str]
         if step_hidden(m, mut c2, toks[t]) != a[t]
             same = false
     lines.push("steps_hidden equals step_hidden: {same}")
+    # `feed_hidden` in passes, and as a block with a pass behind it.
+    mut fsame := true
+    for n in [13, CHUNK + 6]
+        mut c3 := new_cache(m)
+        mut c4 := new_cache(m)
+        ft := [500 + 11 * t for t in 0..n]
+        fh := feed_hidden(m, mut c3, ft)
+        for t in 0..n
+            if step_hidden(m, mut c4, ft[t]) != fh[t]
+                fsame = false
+    lines.push("feed_hidden equals step_hidden: {fsame}")
     # The head for one token against `heads_logits` for a pass's tokens.
     mut h1 := 1000000000000
     for _r in 0..reps
