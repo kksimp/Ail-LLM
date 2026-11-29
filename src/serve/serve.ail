@@ -18,6 +18,12 @@
 # "usage": {..}} out, the whole response at once.
 
 use llm
+use std.mem
+
+# Standard input without blocking (`Input`): the C library's `poll` and `read`,
+# as std.term uses them.
+extern c fn poll(fds *u8, n int, ms i32) i32
+extern c fn read(fd i32, buf *u8, n int) int
 
 ## Tokens to generate when a request names no `max_tokens`.
 DEFAULT_MAX := 64
@@ -150,46 +156,79 @@ fn stream(idt str, piece bytes) bool
     send("\{\"id\":{idt},\"token\":{Json.Str(piece.text()).to_text()}}")
     true
 
-## Reads a line of standard input into `lines` each time `go` gives a turn,
-## and closes `lines` at the end of input. A thread blocked reading standard
-## input holds up the garbage collector of the AIL runtime of 2026-11 until a
-## line comes, so the engine gives the turn only once it has answered: a
-## collection then can only hold up work ahead, never a request.
-fn read_lines(lines Channel[str], go Channel[int])
-    while _turn := go.recv()
-        line := io.read_line() else break
-        lines.send(line)
-    lines.close()
+## Standard input read by `poll` and `read` with its own buffer, so that the
+## engine can ask whether a request is waiting without blocking (`ready`).
+## `io.read_line` has no such check, and a task blocked in it holds up every
+## garbage collection of the AIL runtime of 2026-11 until a line comes.
+struct Input
+    buf List[u8]
+    eof bool
 
-## With `ahead` tokens of work ahead (0: none), a task reads the requests so
-## that the engine can work between them and look for one after each pass:
-## a request waits at most one pass.
+## Whether standard input has bytes within `ms` milliseconds (negative: wait).
+fn wait_input(ms int) bool
+    unsafe
+        fds := mem.alloc(8, 0.to_u8())
+        fds.offset(4).write(1.to_u8())
+        n := poll(fds, 1, ms.to_i32())
+        mem.free(fds)
+        n > 0
+
+## Reads what standard input has (at least a byte, or the end) into the buffer.
+fn Input.fill(mut self)
+    unsafe
+        p := mem.alloc(65536, 0.to_u8())
+        n := read(0.to_i32(), p, 65536)
+        if n <= 0
+            self.eof = true
+        for i in 0..n.max(0)
+            self.buf.push(p.offset(i).read())
+        mem.free(p)
+
+## Whether a whole line, or the end of input, is waiting: never blocks.
+fn Input.ready(mut self) bool
+    if self.eof or self.buf.contains(10.to_u8())
+        return true
+    if wait_input(0)
+        self.fill()
+    self.eof or self.buf.contains(10.to_u8())
+
+## The next line without its `\n` or `\r\n`, waiting for it; `none` at the end.
+fn Input.line(mut self) str?
+    while not self.eof and not self.buf.contains(10.to_u8())
+        if wait_input(0 - 1)
+            self.fill()
+    if self.buf.is_empty()
+        return none
+    mut n := self.buf.len()
+    mut rest := List[u8]()
+    for i in 0..self.buf.len()
+        if self.buf[i] == 10.to_u8()
+            n = i
+            rest = self.buf[i + 1..]
+            break
+    mut line := self.buf[0..n]
+    if not line.is_empty() and line[line.len() - 1] == 13.to_u8()
+        line = line[0..line.len() - 1]
+    self.buf = rest
+    bytes.from_list(line).text()
+
+## With `ahead` tokens of work ahead (0: none), the engine works between
+## requests and looks for one after each pass: a request waits at most one
+## pass. Windows has no `poll` for a pipe: there it reads as with `ahead` 0
+## and never works ahead over standard input (`--http` does).
 fn serve_stdio(mut e llm.Engine, ahead int)
-    if ahead == 0
+    if ahead == 0 or (env.get("OS") else "") == "Windows_NT"
         while line := io.read_line()
             if line.trim() != ""
                 serve_line(mut e, line, 0)
         return
-    lines := Channel[str](1)
-    go := Channel[int](1)
-    g := TaskGroup()
-    g.add(spawn read_lines(lines, go))
-    go.send(1)
+    mut inp := Input(buf: [], eof: false)
     while true
-        mut line := ""
-        if l := lines.try_recv()
-            line = l
-        elif e.idle_pass()
+        if not inp.ready() and e.idle_pass()
             continue
-        elif l := lines.recv()
-            line = l
-        else
-            break
+        line := inp.line() else break
         if line.trim() != ""
             serve_line(mut e, line, ahead)
-        go.send(1)
-    go.close()
-    g.wait_all() else return
 
 ## Throws away streamed text (the HTTP answer comes whole).
 fn drop_text(_piece bytes) bool

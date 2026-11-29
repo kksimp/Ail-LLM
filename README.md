@@ -275,9 +275,11 @@ off). It keeps decoding the last greedy answer past its end, and it prefetches t
 next request, prompt plus shown completion encoded again ("accept"), into a cache of its own
 with the first tokens after it. A request that asks for more, or that accepts and completes
 again, then gets those tokens with no model work. The work goes one pass at a time (one
-token, or three of the accepted text), and a task reads the requests so that the engine
-looks for one after every pass: a request waits at most one pass. Everything computed ahead
-is what the request would compute itself (`tools/ahead.py` checks it and times it).
+token, or three of the accepted text), and the engine looks for a waiting request after
+every pass (`poll` on standard input; with `--http` a task accepts the connections): a
+request waits at most one pass. Everything computed ahead is what the request would compute
+itself (`tools/ahead.py` checks it and times it). On Windows the work ahead is off over
+standard input (no `poll` for a pipe).
 
 One JSON object per line on standard input:
 
