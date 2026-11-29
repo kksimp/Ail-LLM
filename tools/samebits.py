@@ -10,7 +10,7 @@
 # ARM64, Linux and macOS, mean a KV cache or a score made on one machine is valid on another
 # (docs/EDGE.md ideas 1 and 4). The tiny model needs no download and no NumPy: its weights
 # are SHAKE-256 output. `--accel` builds use f32 on the GPU and are not expected to match.
-import hashlib, json, os, struct, subprocess, sys
+import hashlib, json, os, struct, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXPECT = os.path.join(ROOT, "tools", "samebits.expect")
@@ -204,6 +204,19 @@ def main():
             served = served and len(done) == len(reqs)
             for want, got in zip(wants, done):
                 served = served and " ".join(map(str, got["ids"])) == want
+        # Paced: the engine works ahead between requests (src/llm/ahead.ail).
+        srv = subprocess.Popen([exe, "serve", model], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, text=True)
+        for want, line in zip(wants, lines):
+            time.sleep(0.4)
+            srv.stdin.write(line + "\n")
+            srv.stdin.flush()
+            got = json.loads(srv.stdout.readline())
+            while "done" not in got and "error" not in got:
+                got = json.loads(srv.stdout.readline())
+            served = served and " ".join(map(str, got.get("ids", []))) == want
+        srv.stdin.close()
+        served = served and srv.wait() == 0
         print("fresh runs and a resident engine (memo, drafts): " + ("same tokens" if served else "DIFFERENT"))
     # Several streams in shared passes (`steps_multi`): each stream's tokens are those it
     # gets alone, at every width, more streams than one pass takes included; and a
