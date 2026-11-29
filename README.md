@@ -229,7 +229,7 @@ only change the time. On the synthetic 1.5B-shaped model (4 cloud cores, under l
 tokens with a right draft took 12.6 s against 30.9 s, and 25.2 s with a draft right for
 the first half. A block has a fixed cost of several steps today, so a caller's draft goes
 in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of one pass
-over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
+over the weights: the chosen token and up to 4 drafted ones (11 with `--act 8`, from a repeat of 5 tokens instead of 3), with one
 head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)).
 
 ## Memo files

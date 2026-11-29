@@ -10,7 +10,7 @@ policy, the passes and their cost in single steps from a measured cost table
 (cost[k-1] = a pass of k tokens, in steps). No model runs here, so the result
 does not depend on the machine's load.
 
-    tools/replay/replay.py RUNS.jsonl [--cost exact|act8|wall|1,1.7,...]
+    tools/replay/replay.py RUNS.jsonl [--cost exact|act8|act8-16|wall|1,1.7,...]
                            [--stats] [--per-run] [--hypo]
 
 Policies:
@@ -25,6 +25,9 @@ Policies:
   gated tree    several candidates for a position, each with its own chain:
                 nodes added best first by the chance their path is the true
                 one, cut the same way
+  shipped capN  the exact mode's rule with at most N drafts a pass (cost tables
+                of 7 or more)
+  m5 cap11 pause  spec.ail's rule for `--act 8`: shortest match 5, 11 drafts
   ramp from N   chain m3 drafting N tokens, twice as many after each pass kept
                 whole, N again after a miss (cost tables of 7 or more only)
   resync M wN   chain m3, and for N passes after a draft was cut short with no
@@ -43,9 +46,12 @@ import sys
 COSTS = {
     # Measured, 4 cloud x86-64 cores, exact mode (three lanes a token).
     "exact": [1.0, 1.7, 2.2, 2.6, 2.8],
-    # `--act 8`, a lane a token: 5 and 8 tokens measured (2.8 and 3.3), the
-    # rest on the line between.
-    "act8": [1.0, 1.7, 2.2, 2.6, 2.8, 2.97, 3.13, 3.3],
+    # `--act 8`, a lane a token, in steps of that mode: `ail-llm blocks --act 8`
+    # timed once on the same box (hidden states plus heads; heads of 4, 6, 7
+    # between the timed ones, of 9 to 16 at 10 ms a token more; a width never
+    # dearer than the next). One noisy reading: time it again before use.
+    "act8": [1.0, 2.29, 3.01, 3.34, 3.74, 4.48, 4.56, 5.28],
+    "act8-16": [1.0, 2.29, 3.01, 3.34, 3.74, 4.48, 4.56, 5.28, 5.35, 5.43, 5.51, 5.9, 6.31, 6.66, 7.34, 7.42],
     # A C kernel at the memory wall (docs/RESEARCH.md section 0): 1, 2, 3, 4
     # and 8 tokens measured, 5 to 7 on the line between.
     "wall": [1.0, 1.16, 1.28, 1.54, 1.77, 2.0, 2.23, 2.46],
@@ -124,10 +130,10 @@ def simulate(run, cost, policy):
         # Follow the true continuation down the tree.
         kept = 0
         cur = -1
-        while True:
+        while i + 1 + kept < len(out):
             want = out[i + 1 + kept]
             nxt = next((j for j, (p, t) in enumerate(nodes) if p == cur and t == want), None)
-            if nxt is None or i + 1 + kept >= len(out) - 1:
+            if nxt is None:
                 break
             kept += 1
             cur = nxt
@@ -160,8 +166,9 @@ class NoDraft(Policy):
 
 
 class Chain(Policy):
-    def __init__(self, min_n, pause=False):
+    def __init__(self, min_n, pause=False, cap=1000):
         self.min_n = min_n
+        self.cap = cap
         self.pause_rule = pause
         self.pause = 0
 
@@ -169,14 +176,15 @@ class Chain(Policy):
         if self.pause_rule and self.pause > 0:
             self.pause -= 1
             return []
-        toks, _ = lookup_chain(h, room, self.min_n)
+        toks, _ = lookup_chain(h, min(room, self.cap), self.min_n)
         return [(j - 1, t) for j, t in enumerate(toks)]
 
     def result(self, drafted, kept):
-        # spec.ail: a pass that kept under a quarter pauses lookups for 16
-        # tokens; the counter runs down once for every pass (`Spec.next`).
+        # spec.ail: a pass that kept under a quarter sets the pause to 16, and
+        # `Spec.next` counts it down once before every later pass, the next
+        # one included: 15 passes without a lookup.
         if self.pause_rule and drafted > 0 and kept * 4 < drafted:
-            self.pause = 16
+            self.pause = 15
 
 
 class Ramp(Policy):
@@ -469,6 +477,11 @@ def main():
     for m in (1, 2, 3, 4, 6, 8):
         rows.append((f"chain m{m}", run_policy(runs, cost, lambda r, m=m: Chain(m))))
     if len(cost) > 6:
+        for cap in (4, 7, 11):
+            if cap < len(cost) - 1:
+                rows.append((f"shipped cap{cap}", run_policy(runs, cost, lambda r, cap=cap: Chain(3, pause=True, cap=cap))))
+        if len(cost) > 11:
+            rows.append(("m5 cap11 pause", run_policy(runs, cost, lambda r: Chain(5, pause=True, cap=11))))
         for first in (2, 4):
             rows.append((f"ramp from {first}", run_policy(runs, cost, lambda r, first=first: Ramp(first))))
     for modes, w in ((("sub",), 1), (("sub",), 3), (("ins",), 3), (("sub", "ins"), 1), (("sub", "ins"), 3), (("sub", "ins"), 6)):
