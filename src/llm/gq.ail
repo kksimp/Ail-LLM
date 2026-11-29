@@ -13,6 +13,10 @@ FMT_Q8_0 := 2
 FMT_Q6_K := 3
 FMT_Q4_K := 4
 
+## A layout's name, for bench lines.
+fn fmt_name(fmt int) str
+    ["mlx", "q4_0", "q8_0", "q6_k", "q4_k"][fmt]
+
 ## Weights a block.
 GBLOCK := 32
 
@@ -602,6 +606,142 @@ fn gmatmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[float
     if m.bias.len() == 0
         return out
     [[v + m.bias[r] for v in out[r]] for r in 0..m.rows]
+
+# A few decode tokens (a draft): `matvecs_k` for GGUF formats. Each matrix's
+# tokens are packed as a prompt block's are (`gblock_of`, one run of up to
+# five tokens, 16 in the 8-bit mode), and all the matrices' rows are one
+# parallel loop, as `matvecs` runs them for one token; so every weight is read
+# once for all the tokens, and each token's numbers are `grows_block`'s, the
+# bits `grows`, `rows4k` and `rows6` give it alone.
+
+## A matrix's tokens for `gstack_k`: `a` the block, and for Q6_K `a` and `b`
+## the tokens with the odd and the even groups of 16 zeroed.
+struct GKPack
+    a GBlock
+    b GBlock
+
+## Rows a kernel call of `gstack_k` takes.
+GROWS_K := 16
+
+fn gkpack(xs List[List[float]], m QLin) GKPack
+    packs := [gpack(xs[t], m) par for t in 0..xs.len()]
+    if m.fmt == FMT_Q6_K
+        return GKPack(a: gblock_of(packs, m.cols, m, 0), b: gblock_of(packs, m.cols, m, 1))
+    a := gblock_of(packs, m.cols, m, -1)
+    GKPack(a: a, b: a)
+
+## Rows `a` to `b - 1` of `ms` stacked, times the tokens: row by row, a row's
+## tokens side by side. A Q6_K call stays in one chunk of `aux`.
+fn gstack_k(d bytes, ms List[QLin], bf List[float], a int, b int, ps List[GKPack]) List[float]
+    mut out := List[float]()
+    mut base := 0
+    for i in 0..ms.len()
+        m := ms[i]
+        mut lo := a.max(base) - base
+        hi := b.min(base + m.rows) - base
+        while lo < hi
+            mut e := hi.min(lo + GROWS_K)
+            if m.fmt == FMT_Q6_K
+                e = e.min((lo / Q6_CHUNK + 1) * Q6_CHUNK)
+            ys := if m.fmt == FMT_Q6_K
+                grows_block6(d, m, bf, lo, e, ps[i].a, ps[i].b)
+            else
+                grows_block(d, m, bf, lo, e, ps[i].a)
+            for y in ys
+                out.extend(y)
+            lo = e
+        base += m.rows
+    out
+
+## `matvecs_k` for GGUF-format `ms` (formats may mix, as in a `Q4_K_M` file):
+## `[mi][t]`, each token's numbers those of `matvecs` for it alone.
+fn gmatvecs_k(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) List[List[List[float]]]
+    nt := xs.len()
+    mut ps := List[GKPack]()
+    for i in 0..ms.len()
+        if i > 0 and ms[i].fmt == ms[i - 1].fmt and ms[i].group == ms[i - 1].group
+            ps.push(ps[i - 1])
+        else
+            ps.push(gkpack(xs, ms[i]))
+    mut total := 0
+    for m in ms
+        total += m.rows
+    steps := (total + ROWS_STEP - 1) / ROWS_STEP
+    parts := [
+        gstack_k(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), ps) par
+        for i in 0..steps
+    ]
+    mut all := List[float]()
+    for part in parts
+        all.extend(part)
+    mut outs := List[List[List[float]]]()
+    mut at := 0
+    for m in ms
+        mut mo := List[List[float]]()
+        for t in 0..nt
+            mut y := [all[(at + r) * nt + t] for r in 0..m.rows]
+            if m.bias.len() > 0
+                for r in 0..m.rows
+                    y[r] += m.bias[r]
+            mo.push(y)
+        outs.push(mo)
+        at += m.rows
+    outs
+
+@test fn gguf_k_matches_one_token()
+    cols := 512
+    bf := f16_table()
+    nt := 5
+    xs := [[((c * 37 + t * 11) % 101 - 50).to_float() / 7.0 for c in 0..cols] for t in 0..nt]
+    # A Q4_0, a Q8_0, a Q4_K and a Q6_K matrix in one file, rows not a
+    # multiple of the call sizes.
+    fmts := [FMT_Q4_K, FMT_Q4_K, FMT_Q6_K, FMT_Q4_0, FMT_Q8_0]
+    rowss := [37, 5, 300, 21, 13]
+    mut raw := List[u8]()
+    mut offs := List[int]()
+    mut s := 7
+    for i in 0..fmts.len()
+        offs.push(raw.len())
+        fmt := fmts[i]
+        if fmt == FMT_Q6_K
+            for b in 0..rowss[i] * cols / 256
+                for _k in 0..208
+                    s = (s * 1103515245 + 12345) % 2147483648
+                    raw.push(((s >> 16) & 255).to_u8())
+                raw.push_u16_le(0x3000 + 8 * (b % 60))
+        else
+            bs := if fmt == FMT_Q4_K then Q4K_BLOCK else gblock_bytes(fmt)
+            for b in 0..rowss[i] * cols / (if fmt == FMT_Q4_K then Q4K_GROUP else GBLOCK)
+                raw.push_u16_le(0x3800 + 8 * (b % 60))
+                raw.push_u16_le(0x3400 + 8 * (b % 50))
+                for _k in 0..bs - 4
+                    s = (s * 1103515245 + 12345) % 2147483648
+                    raw.push(((s >> 16) & 255).to_u8())
+    d := bytes.from_list(raw)
+    for act8 in [false, true]
+        ms := [
+            QLin(
+                woff: offs[i],
+                soff: 0,
+                boff: 0,
+                rows: rowss[i],
+                cols: cols,
+                bits: 4,
+                group: [Q4K_GROUP, Q4K_GROUP, Q6_GROUP, GBLOCK, GBLOCK][i],
+                bias: if i == 0 then [0.25 for _r in 0..rowss[i]] else [],
+                accel: false,
+                act8: act8,
+                fmt: fmts[i],
+                aux: if fmts[i] == FMT_Q6_K then q6_aux(d, offs[i], rowss[i], cols) else [],
+            )
+            for i in 0..fmts.len()
+        ]
+        for k in [2, 3, 5]
+            y := matvecs_k(d, ms, bf, xs[0..k])
+            for t in 0..k
+                one := matvecs(d, ms, bf, xs[t])
+                for mi in 0..ms.len()
+                    assert(y[mi][t] == one[mi])
 
 @test fn gguf_rows_match_dequantized()
     for fmt in [FMT_Q4_0, FMT_Q8_0]
