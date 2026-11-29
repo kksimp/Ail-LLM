@@ -70,13 +70,20 @@ class Gain:
 
     def __init__(self, prompt, cost10=(0, 10, 17, 22, 26, 28), kmax=4, mmin=2, mmax=16,
                  gain_min=100, priors=((16, 95), (12, 80), (3, 65), (0, 60)),
-                 weight=256, keep=(15, 16), split=0):
+                 weight=256, keep=(15, 16), split=0, budget=(2, 100), long_n=16, worst=True, count_long=False):
         self.h = list(prompt)
         self.toks, self.at = [], 0
         self.guess, self.g_at, self.g_miss = [], 0, False
         self.cost10, self.kmax, self.mmin, self.mmax = cost10, kmax, mmin, mmax
         self.gain_min, self.priors, self.weight, self.keep = gain_min, priors, weight, keep
         self.split = split
+        # Loss budget for drafts from short matches: net steps gained, in
+        # 1/100ths, and the pass in flight (cost, from a short match).
+        self.budget, self.long_n = budget, long_n
+        self.net, self.flight = 0, None
+        self.worst = worst
+        self.count_long = count_long
+        self.n_out = 0
         self.rec = [[0, 0], [0, 0]]
         self.g_cls = 0
 
@@ -98,6 +105,7 @@ class Gain:
 
     def next(self, nxt, left):
         self.h.append(nxt)
+        self.n_out += 1
         if self.g_at < len(self.guess) and not self.g_miss:
             if self.guess[self.g_at] == nxt:
                 self.g_at += 1
@@ -112,6 +120,9 @@ class Gain:
             r = self.rec[self.g_cls]
             r[0] = r[0] * a // b + 16 * self.g_at
             r[1] = r[1] * a // b + 16 * tested
+        if self.flight is not None:
+            self.net += 100 * (1 + self.at) - self.flight
+            self.flight = None
         self.toks, self.at = [], 0
         self.guess, self.g_at, self.g_miss = [], 0, False
         k = min(left - 1, self.kmax)
@@ -121,7 +132,19 @@ class Gain:
             if cand:
                 self.guess = cand
                 self.g_cls = 1 if self.split and n >= self.split else 0
-                d = cand[: self.draft_len(n, len(cand))]
+                dl = self.draft_len(n, len(cand))
+                if self.budget is not None and n < self.long_n:
+                    allow = self.budget[0] * self.n_out + self.budget[1]
+                    if self.worst:
+                        while dl > 0 and self.net - (self.cost10[1 + dl] * 10 - 100) < -allow:
+                            dl -= 1
+                    elif self.net < -allow:
+                        dl = 0
+                    if dl > 0:
+                        self.flight = self.cost10[1 + dl] * 10
+                elif self.count_long and dl > 0:
+                    self.flight = self.cost10[1 + dl] * 10
+                d = cand[:dl]
         self.toks = d
         return 1 + len(d)
 

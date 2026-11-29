@@ -48,6 +48,7 @@ def run(binary, model, prompt, chat, n, flags):
     ids = re.search(r"^ids ?(.*)$", err, re.M)
     d = re.search(r"drafts: (\d+) of (\d+)", err)
     sz = re.search(r"^pass sizes: ?(.*)$", err, re.M)
+    pc = re.search(r"^pass costs: ?(.*)$", err, re.M)
     sizes = {}
     if sz:
         for part in sz.group(1).split():
@@ -61,6 +62,7 @@ def run(binary, model, prompt, chat, n, flags):
         "drafted": int(d.group(2)) if d else 0,
         "sizes": sizes,
         "err": err,
+        "costs": pc.group(1) if pc else "",
     }
 
 
@@ -128,6 +130,7 @@ def main():
     bad = []
     acc = {name: {"r": [], "e": [], "d": 0, "c": 0, "p": 0} for name, _ in cols}
     tok = 0
+    timed = []
     for f in files:
         text = open(os.path.join(pdir, f)).read()
         chat = f.endswith(".chat.txt")
@@ -157,11 +160,15 @@ def main():
             s["d"] += best["drafted"]; s["c"] += best["acc"]; s["p"] += passes
             row += f"{tb:>8.2f}{tb / ta:>7.2f}{best['drafted']:>8}{best['acc']:>7}{passes:>7}{est:>6.2f}"
         print(row + ("  IDS DIFFER" if f in bad else ""), flush=True)
+        timed.append(f"{f[:-4]}: {runs['default'][-1]['costs'] or '-'}")
     row = f"{'geomean':<22}{tok:>5}{'':>9}"
     for name, _ in cols:
         s = acc[name]
         row += f"{'':>8}{geo(s['r']):>7.2f}{s['d']:>8}{s['c']:>7}{s['p']:>7}{geo(s['e']):>6.2f}"
     print(row)
+    print("pass costs timed by the default (k:cost in 1/100ths of a 1-token pass):")
+    for line in timed:
+        print("  " + line)
     print("ratio: tok/s over plain (best of reps; depends on load). est: plain passes over the")
     print("cost in steps of the side's passes (pass sizes and the cost table; does not)")
     if bad:
