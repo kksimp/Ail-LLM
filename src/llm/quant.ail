@@ -315,6 +315,216 @@ fn rows4(
             ys.push(acc)
         a = b
 
+## The inputs of a few tokens for `picks4`'s first pass: each token's exact
+## integers `xi` of `pack_planes` cut to one `i8` a group, `xi = c * 2^k + e`
+## with `k` the smallest shift that keeps every `c` of the group within 127
+## and `|e| <= 2^(k - 1)`. A row's exact group sum is then
+## `2^k * sum(q * c) + sum(q * e)`, and `sum(q * e) = Q_MID * sum(e) +
+## sum((q - Q_MID) * e)` lies within `Q_MID * sum(|e|)` of `Q_MID * sum(e)`,
+## whatever the 4-bit weights are. Per group and token (`g * nt + t`):
+## `ga = sx * 2^k`, `gb = sx * Q_MID * sum(e)`, `gt = sx * Q_MID * sum(|e|)`
+## and `xs`, the sum of the inputs. `xt` holds a lane a token.
+struct Coarse
+    xt bytes
+    nt int
+    ga List[float]
+    gb List[float]
+    gt List[float]
+    xs List[float]
+
+## One token's part of `Coarse`: its lane and its `ga`, `gb`, `gt` by group.
+fn coarse_tok(x List[float], group int) PackPart
+    lim := x_lim(group, 4)
+    mut a := List[u8]()
+    mut ga := List[float]()
+    mut gb := List[float]()
+    mut gt := List[float]()
+    mut g := 0
+    while g < x.len()
+        mut sa := 0.0
+        for j in g..g + group
+            sa += x[j].abs()
+        s := if sa > 0.0 then sa / lim.to_float() else 1.0
+        inv := 1.0 / s
+        xi := [(x[j] * inv).round().to_int() for j in g..g + group]
+        mut mx := 0
+        for v in xi
+            mx = mx.max(v.abs())
+        mut k := 0
+        while ((mx + ((1 << k) >> 1)) >> k) > 127
+            k += 1
+        half := (1 << k) >> 1
+        mut se := 0
+        mut ae := 0
+        for odd in 0..2
+            mut j := odd
+            while j < group
+                c := (xi[j] + half) >> k
+                e := xi[j] - (c << k)
+                se += e
+                ae += e.abs()
+                a.push((c & 255).to_u8())
+                j += 2
+        ga.push(s * (1 << k).to_float())
+        gb.push(s * Q_MID * se.to_float())
+        gt.push(s * Q_MID * ae.to_float())
+        g += group
+    PackPart(a: a, b: [], c: [], sx: ga, cx: gb.concat(gt))
+
+fn pack_coarse(xs List[List[float]], group int) Coarse
+    nt := xs.len()
+    n := xs[0].len()
+    gpr := n / group
+    ps := [coarse_tok(xs[t], group) par for t in 0..nt]
+    gsum := [group_sums(xs[t], group) for t in 0..nt]
+    mut a := List[u8]()
+    for p in ps
+        a.extend(p.a)
+    mut ga := List[float]()
+    mut gb := List[float]()
+    mut gt := List[float]()
+    mut sums := List[float]()
+    for g in 0..gpr
+        for t in 0..nt
+            ga.push(ps[t].sx[g])
+            gb.push(ps[t].cx[g])
+            gt.push(ps[t].cx[gpr + g])
+            sums.push(gsum[t][g])
+    Coarse(xt: bytes.from_list(a).block_i8(n), nt: nt, ga: ga, gb: gb, gt: gt, xs: sums)
+
+## What `rows_coarse` adds to a row's interval for float rounding, as a share
+## of the sum of the magnitudes of the row's terms: 2^-40, where the chain of
+## `rows4` and the one here each round by less than 2^-45 of that sum (three
+## multiplications and two additions a group, each within 2^-53, for at most
+## some hundred groups).
+PICK_EPS := 0.0000000000009094947017729282
+
+## For rows `r0` to `r1 - 1` of a 4-bit `m` and each token of `cz`, an upper
+## and a lower bound of what `rows4` gives the row for that token's input:
+## one lane of `block_u4i8` a token instead of three. Pushed to `ys` row by
+## row, a row's tokens side by side, as pairs, upper first.
+fn rows_coarse(mut ys List[float], d bytes, m QLin, bf List[float], r0 int, r1 int, cz Coarse)
+    gpr := m.cols / m.group
+    rb := m.cols / 2
+    nt := cz.nt
+    mut out := List[int]()
+    mut fs := List[float]()
+    mut acc := [0.0 for _t in 0..nt]
+    mut dev := [0.0 for _t in 0..nt]
+    mut mag := [0.0 for _t in 0..nt]
+    mut sat := m.soff + r0 * gpr * 2
+    mut bat := m.boff + r0 * gpr * 2
+    step := (SUMS_CALL / (nt * gpr)).max(1)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        out.block_u4i8(d[m.woff..m.woff + m.rows * rb], cz.xt, rb, m.group / 2, a, b)
+        fs.fold_planes(out, out.len() / ((b - a) * gpr), nt, 1)
+        mut o := 0
+        for _r in a..b
+            for t in 0..nt
+                acc[t] = 0.0
+                dev[t] = 0.0
+                mag[t] = 0.0
+            mut q := 0
+            for g in 0..gpr
+                s := bf[d.u16_le(sat)]
+                z := bf[d.u16_le(bat)]
+                sa := s.abs()
+                for t in 0..nt
+                    v := s * (cz.ga[q + t] * fs[o + t] + cz.gb[q + t])
+                    zx := z * cz.xs[q + t]
+                    acc[t] = acc[t] + (v + zx)
+                    dev[t] = dev[t] + sa * cz.gt[q + t]
+                    mag[t] = mag[t] + (v.abs() + zx.abs())
+                sat += 2
+                bat += 2
+                o += nt
+                q += nt
+            for t in 0..nt
+                w := dev[t] + (mag[t] + dev[t]) * PICK_EPS
+                ys.push(acc[t] + w)
+                ys.push(acc[t] - w)
+        a = b
+
+fn coarse_part(d bytes, m QLin, bf List[float], r0 int, r1 int, cz Coarse) List[float]
+    mut ys := List[float]()
+    rows_coarse(mut ys, d, m, bf, r0, r1, cz)
+    ys
+
+## For each input of `xs` (at most 16), the first largest element of `m`
+## times it (`first_max` of `matvec`), and after the picks the number of rows
+## computed exactly for each. For a 4-bit MLX layer with no bias every row
+## first gets, from one `i8` lane a token (`rows_coarse`: one pass over the
+## weights for all the inputs), an interval that holds its exact value; only
+## rows whose upper bound reaches the best lower bound can hold the largest
+## value, and those are computed by `rows4`. The choice is the one of the
+## full product, tie rule included.
+pub fn picks4(d bytes, m QLin, bf List[float], xs List[List[float]]) List[int]
+    requires xs.len() > 0 and xs.len() <= 16
+    nt := xs.len()
+    if m.fmt != FMT_MLX or m.bits != 4 or m.act8 or m.accel or m.bias.len() > 0
+        mut out := [first_max(matvec(d, m, bf, x)) for x in xs]
+        out.extend([m.rows for _t in 0..nt])
+        return out
+    cz := pack_coarse(xs, m.group)
+    steps := (m.rows + ROWS_STEP - 1) / ROWS_STEP
+    parts := [
+        coarse_part(d, m, bf, i * ROWS_STEP, m.rows.min((i + 1) * ROWS_STEP), cz) par
+        for i in 0..steps
+    ]
+    mut floor := [parts[0][2 * t + 1] for t in 0..nt]
+    mut sound := [true for _t in 0..nt]
+    for part in parts
+        mut i := 0
+        while i < part.len()
+            for t in 0..nt
+                # A row with no ordered bounds (a NaN) cannot be judged here.
+                if not (part[i] >= part[i + 1])
+                    sound[t] = false
+                if part[i + 1] > floor[t]
+                    floor[t] = part[i + 1]
+                i += 2
+    mut keep := [List[int]() for _t in 0..nt]
+    mut r := 0
+    for part in parts
+        mut i := 0
+        while i < part.len()
+            for t in 0..nt
+                if part[i] >= floor[t]
+                    keep[t].push(r)
+                i += 2
+            r += 1
+    mut picks := List[int]()
+    mut counts := List[int]()
+    for t in 0..nt
+        if not sound[t] or keep[t].len() * 8 > m.rows
+            picks.push(first_max(matvec(d, m, bf, xs[t])))
+            counts.push(m.rows)
+        else
+            p := pack_planes(xs[t], m.group)
+            gs := group_sums(xs[t], m.group)
+            mut ys := List[float]()
+            for row in keep[t]
+                rows4(mut ys, d, m, bf, row, row + 1, p, gs)
+            picks.push(keep[t][first_max(ys)])
+            counts.push(keep[t].len())
+    picks.extend(counts)
+    picks
+
+## `picks4` for one input: the pick and the rows computed exactly.
+pub fn pick4(d bytes, m QLin, bf List[float], x List[float])(int, int)
+    p := picks4(d, m, bf, [x])
+    (p[0], p[1])
+
+## The index of the first largest element.
+fn first_max(xs List[float]) int
+    mut best := 0
+    for i in 1..xs.len()
+        if xs[i] > xs[best]
+            best = i
+    best
+
 ## Row `r` of an 8-bit `m` times x, with x packed by pack_x: row4's scheme
 ## with bytes. The mask takes bytes `k` and `k + 4` of a u64 word into the two
 ## 32-bit lanes, and the packed pair `xi[k] * 2^32 + xi[k + 4]` puts
@@ -447,10 +657,17 @@ pub fn matvecs(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[
         at += m.rows
     outs
 
-## The most tokens `matvecs_k` takes in one pass: the 16 lanes of
-## `block_u4i8` hold five tokens of three digit planes, or sixteen of one.
-pub fn steps_max(act8 bool) int
+## The most tokens one `block_u4i8` call takes: its 16 lanes hold five tokens
+## of three digit planes, or sixteen of one.
+pub fn call_max(act8 bool) int
     if act8 then 16 else 5
+
+## The most tokens `matvecs_k` takes in one pass over the weights. Past
+## `call_max` the kernel runs again over the same few rows for the next
+## tokens while those rows are still in the first-level cache (`rows4_kk`),
+## so the weights come from memory once whatever the number of tokens.
+pub fn steps_max(act8 bool) int
+    if act8 then 16 else 15
 
 ## A few tokens packed for one `block_u4i8` pass: every token's planes one
 ## after the other in the lanes, and per group the tokens' scales, sums and
@@ -550,14 +767,81 @@ fn rows4_k(mut ys List[float], d bytes, m QLin, bf List[float], r0 int, r1 int, 
                 ys.push(acc[t])
         a = b
 
-fn stack_rows_k(d bytes, ms List[QLin], bf List[float], a int, b int, p PackedK) List[float]
+## `rows4_k` for more tokens than one kernel call holds: `ps` are the tokens
+## in runs of at most `call_max`, `nt` of them in all. Each kernel call's rows
+## get one call per run before the next rows are read, so a row's weights are
+## fetched from memory once; a token's row is the float chain of `rows4`.
+fn rows4_kk(
+    mut ys List[float],
+    d bytes,
+    m QLin,
+    bf List[float],
+    r0 int,
+    r1 int,
+    ps List[PackedK],
+    nt int,
+)
+    gpr := m.cols / m.group
+    rb := m.cols / 2
+    mut out := List[int]()
+    mut fs := List[float]()
+    step := (SUMS_CALL / (16 * gpr)).max(1)
+    mut tmp := [0.0 for _i in 0..step * nt]
+    mut acc := [0.0 for _t in 0..nt]
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        mut t0 := 0
+        for p in ps
+            out.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xt, rb, m.group / 2, a, b)
+            fs.fold_planes(out, out.len() / ((b - a) * gpr), p.nt, p.planes)
+            mut sat := m.soff + a * gpr * 2
+            mut bat := m.boff + a * gpr * 2
+            mut o := 0
+            for r in a..b
+                for t in 0..p.nt
+                    acc[t] = 0.0
+                mut q := 0
+                for g in 0..gpr
+                    s := bf[d.u16_le(sat)]
+                    z := bf[d.u16_le(bat)]
+                    if p.planes == 1
+                        for t in 0..p.nt
+                            acc[t] = acc[t]
+                                + (s * (p.sx[q + t] * fs[o + t] + p.cx[q + t]) + z * p.xs[q + t])
+                    else
+                        for t in 0..p.nt
+                            acc[t] = acc[t] + (s * p.sx[q + t] * fs[o + t] + z * p.xs[q + t])
+                    sat += 2
+                    bat += 2
+                    o += p.nt
+                    q += p.nt
+                for t in 0..p.nt
+                    tmp[(r - a) * nt + t0 + t] = acc[t]
+            t0 += p.nt
+        for i in 0..(b - a) * nt
+            ys.push(tmp[i])
+        a = b
+
+fn stack_rows_k(
+    d bytes,
+    ms List[QLin],
+    bf List[float],
+    a int,
+    b int,
+    ps List[PackedK],
+    nt int,
+) List[float]
     mut out := List[float]()
     mut base := 0
     for m in ms
         lo := a.max(base) - base
         hi := b.min(base + m.rows) - base
         if lo < hi
-            rows4_k(mut out, d, m, bf, lo, hi, p)
+            if ps.len() == 1
+                rows4_k(mut out, d, m, bf, lo, hi, ps[0])
+            else
+                rows4_kk(mut out, d, m, bf, lo, hi, ps, nt)
         base += m.rows
     out
 
@@ -576,13 +860,14 @@ pub fn matvecs_k(
     if nt == 1 or m0.fmt != FMT_MLX or m0.bits != 4 or m0.accel or ms.any(|m| m.fmt != m0.fmt)
         per := [matvecs(d, ms, bf, x) for x in xs]
         return [[per[t][mi] for t in 0..nt] for mi in 0..ms.len()]
-    p := pack_k(xs, m0)
+    cm := call_max(m0.act8)
+    ps := [pack_k(xs[i * cm..nt.min((i + 1) * cm)], m0) for i in 0..(nt + cm - 1) / cm]
     mut total := 0
     for m in ms
         total += m.rows
     steps := (total + ROWS_STEP - 1) / ROWS_STEP
     parts := [
-        stack_rows_k(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), p) par
+        stack_rows_k(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), ps, nt) par
         for i in 0..steps
     ]
     mut all := List[float]()
@@ -1181,6 +1466,61 @@ fn test_layer(rows int, cols int, bits int)(bytes, QLin)
             for r in 0..21
                 assert_eq(y[r][t], yt[r])
                 assert_eq(y1[r][0], yt[r])
+
+## More tokens than one kernel call holds (`rows4_kk`) get the bits each has
+## alone, exact and in the 8-bit activation mode, for one matrix and for two.
+@test fn matvecs_k_past_one_call_matches_one_token()
+    bf := bf16_table()
+    d, m0 := test_layer(21, 96, 4)
+    mut m8 := m0
+    m8.act8 = true
+    for m in [m0, m8]
+        for nt in [6, 10, 13, 2 * call_max(m.act8) + 1]
+            xt := [
+                [
+                    (1.7 * c.to_float() + 0.37 * t.to_float()).sin() * (1.0 + t.to_float())
+                    for c in 0..96
+                ]
+                for t in 0..nt
+            ]
+            y := matvecs_k(d, [m, m], bf, xt)
+            for t in 0..nt
+                yt := matvec(d, m, bf, xt[t])
+                assert_eq(y[0][t], yt)
+                assert_eq(y[1][t], yt)
+
+## `picks4` chooses what `matvec` and a first-largest scan choose, for one
+## input and for several in one pass, from few exact rows, and every row's
+## interval holds its exact value.
+@test fn picks4_matches_full_product()
+    bf := bf16_table()
+    d, m0 := test_layer(700, 96, 4)
+    mut m := m0
+    m.bias = []
+    xt := [
+        [
+            (1.7 * c.to_float() + 0.37 * t.to_float()).sin()
+                * (1.0 + (c % (t + 2)).to_float() * 40.0)
+            for c in 0..96
+        ]
+        for t in 0..12
+    ]
+    ys := [matvec(d, m, bf, x) for x in xt]
+    all := picks4(d, m, bf, xt)
+    mut fewer := 0
+    for t in 0..12
+        got, n := pick4(d, m, bf, xt[t])
+        assert_eq(got, first_max(ys[t]))
+        assert_eq(all[t], got)
+        assert_eq(all[12 + t], n)
+        if n * 8 <= m.rows
+            fewer += 1
+    assert(fewer > 0)
+    mut iv := List[float]()
+    rows_coarse(mut iv, d, m, bf, 0, m.rows, pack_coarse(xt, m.group))
+    for r in 0..m.rows
+        for t in 0..12
+            assert(iv[(r * 12 + t) * 2] >= ys[t][r] and ys[t][r] >= iv[(r * 12 + t) * 2 + 1])
 
 ## The 8-bit activation mode gives a token the same numbers alone or in a
 ## block (more tokens than one pass of `RUN8`), and stays near the exact ones.

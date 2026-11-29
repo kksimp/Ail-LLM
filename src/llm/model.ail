@@ -1,4 +1,5 @@
 use std.time
+use std.file
 # The Qwen2 decoder: pre-norm attention with grouped KV heads and rotary
 # positions, then a SwiGLU MLP, 28 times; tied or separate output head.
 
@@ -464,6 +465,7 @@ fn layer_fwd(
 ) List[float]
     cfg := m.cfg
     h := rms(x, l.ln1, cfg.eps)
+    dump("h", h)
     qkv := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
     mut q := qkv[0]
     mut k := qkv[1]
@@ -479,9 +481,11 @@ fn layer_fwd(
     else
         [head_out(q, kv, n, hh, rep, cfg.n_kv, cfg.hd) for hh in 0..cfg.n_heads]
     att := heads.flatten()
+    dump("att", att)
     o := matvec(m.d, l.o, m.bf, att)
     x2 := [x[i] + o[i] for i in 0..cfg.dim]
     h2 := rms(x2, l.ln2, cfg.eps)
+    dump("h2", h2)
     gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
     g := gu[0]
     u := gu[1]
@@ -489,8 +493,22 @@ fn layer_fwd(
         swiglu(g, u, c * cfg.ffn / ACT_PARTS, (c + 1) * cfg.ffn / ACT_PARTS) par
         for c in 0..ACT_PARTS
     ].flatten()
+    dump("a", a)
     dn := matvec(m.d, l.down, m.bf, a)
     [x2[i] + dn[i] for i in 0..cfg.dim]
+
+fn dump(tag str, x List[float])
+    dir := env.get("AIL_LLM_DUMP") else ""
+    if dir == ""
+        return
+    if tag != "head" and (env.get("AIL_LLM_DUMP_LAYERS") else "") != "1"
+        return
+    mut raw := List[u8]()
+    for v in x
+        raw.push_f64_le(v)
+    mut w := file.append("{dir}/{tag}.f64") else return
+    w.write_bytes(bytes.from_list(raw)) else return
+    w.close() else return
 
 ## Feeds token `tok` at position `c.pos` and returns its last hidden state,
 ## which `head_logits` turns into the next token's logits.
@@ -573,7 +591,9 @@ pub fn steps_hidden(m Model, mut c Cache, toks List[int]) List[List[float]]
 
 ## The next token's logits from a token's last hidden state.
 pub fn head_logits(m Model, x List[float]) List[float]
-    matvec(m.d, m.head, m.bf, rms(x, m.norm, m.cfg.eps))
+    hx := rms(x, m.norm, m.cfg.eps)
+    dump("head", hx)
+    matvec(m.d, m.head, m.bf, hx)
 
 ## `head_logits` for each of a few hidden states (at most `steps_max`): the
 ## head is read once for all of them (`matvecs_k`), and each gets the bits
@@ -581,6 +601,89 @@ pub fn head_logits(m Model, x List[float]) List[float]
 pub fn heads_logits(m Model, hs List[List[float]]) List[List[float]]
     requires hs.len() > 0 and hs.len() <= steps_max(m.act8)
     matvecs_k(m.d, [m.head], m.bf, [rms(x, m.norm, m.cfg.eps) for x in hs])[0]
+
+## The token greedy decoding picks from a token's last hidden state,
+## `argmax(head_logits(m, x))`, and the number of head rows computed exactly
+## for it: one lane of the kernel for every row instead of three, then the few
+## rows that can hold the largest logit (`pick4`).
+pub fn head_argmax(m Model, x List[float])(int, int)
+    pick4(m.d, m.head, m.bf, rms(x, m.norm, m.cfg.eps))
+
+## `head_argmax` for each of a few hidden states (at most 16) in one pass
+## over the head, a lane a state: the picks only.
+pub fn heads_argmax(m Model, hs List[List[float]]) List[int]
+    requires hs.len() > 0 and hs.len() <= 16
+    picks4(m.d, m.head, m.bf, [rms(x, m.norm, m.cfg.eps) for x in hs])[..hs.len()]
+
+## `pick4` against the full head on recorded head inputs (`AIL_LLM_DUMP`'s
+## `head.f64`: the normed hidden states of a generation, `dim` floats each):
+## the picks must be equal; the exact rows a pick needed and the time of each
+## way, the fastest of `reps` runs a state, summed over the states.
+pub fn check_picks(m Model, raw bytes, reps int) List[str]
+    dim := m.cfg.dim
+    n := raw.len() / (8 * dim)
+    mut same := 0
+    mut rows := List[int]()
+    mut full_ns := 0
+    mut pick_ns := 0
+    for i in 0..n
+        hx := [raw.f64_le((i * dim + j) * 8) for j in 0..dim]
+        mut bf := 1000000000000
+        mut bp := 1000000000000
+        mut want := -1
+        mut got := -2
+        mut k := 0
+        for _r in 0..reps
+            t0 := time.mono_ns()
+            want = argmax(matvec(m.d, m.head, m.bf, hx))
+            t1 := time.mono_ns()
+            g, kk := pick4(m.d, m.head, m.bf, hx)
+            t2 := time.mono_ns()
+            got = g
+            k = kk
+            bf = bf.min(t1 - t0)
+            bp = bp.min(t2 - t1)
+        if want == got
+            same += 1
+        rows.push(k)
+        full_ns += bf
+        pick_ns += bp
+    # Five states in one pass, as after a short draft: `heads_logits`' product
+    # and a scan against `picks4`.
+    mut full5 := 0
+    mut pick5 := 0
+    mut same5 := 0
+    mut n5 := 0
+    while n5 + 5 <= n
+        hs := [[raw.f64_le(((n5 + t) * dim + j) * 8) for j in 0..dim] for t in 0..5]
+        mut bf := 1000000000000
+        mut bp := 1000000000000
+        mut eq := true
+        for _r in 0..reps
+            t0 := time.mono_ns()
+            ls := matvecs_k(m.d, [m.head], m.bf, hs)[0]
+            want := [argmax(l) for l in ls]
+            t1 := time.mono_ns()
+            got := picks4(m.d, m.head, m.bf, hs)
+            t2 := time.mono_ns()
+            bf = bf.min(t1 - t0)
+            bp = bp.min(t2 - t1)
+            eq = eq and got[..5] == want
+        if eq
+            same5 += 5
+        full5 += bf
+        pick5 += bp
+        n5 += 5
+    rows.sort()
+    mut total := 0
+    for k in rows
+        total += k
+    [
+        "states: {n}, equal picks: {same}",
+        "exact rows a pick: median {rows[n / 2]}, mean {total / n}, most {rows[n - 1]} of {m.head.rows}",
+        "full head: {full_ns / n / 1000} us a state; one-lane pick: {pick_ns / n / 1000} us a state ({pick_ns * 100 / full_ns} %)",
+        "five states a pass: {n5} states, equal picks: {same5}; full heads {full5 * 5 / n5.max(1) / 1000} us a pass, one-lane picks {pick5 * 5 / n5.max(1) / 1000} us a pass ({pick5 * 100 / full5.max(1)} %)",
+    ]
 
 ## Feeds token `tok` at position `c.pos` and returns the next token's logits.
 pub fn step(m Model, mut c Cache, tok int) List[float]
