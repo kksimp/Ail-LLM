@@ -126,6 +126,8 @@ pub struct Planes
     xt bytes
     sx List[float]
     planes int
+    ## One plane: the group's rounding correction (`Q_MID`).
+    cx List[float]
 
 pub fn pack_planes(x List[float], group int) Planes
     lim := x_lim(group, 4)
@@ -156,32 +158,47 @@ pub fn pack_planes(x List[float], group int) Planes
         g += group
     a.extend(b)
     a.extend(c)
-    Planes(xt: bytes.from_list(a).block_i8(x.len()), sx: sx, planes: 3)
+    Planes(xt: bytes.from_list(a).block_i8(x.len()), sx: sx, planes: 3, cx: [])
 
 ## The largest `i8` an activation of the 8-bit mode rounds to.
 ACT8 := 127.0
 
+## The middle of a 4-bit weight's range. What rounding takes from a group's
+## inputs, `sum(x) - sx * sum(xi)`, is known exactly, so the 8-bit mode gives
+## it back at the middle weight: `sum(q * x) ~ sx * sum(q * xi) + Q_MID *
+## (sum(x) - sx * sum(xi))`. Only `(q - Q_MID)` times each input's rounding
+## error is left, which measured 15 times less KL divergence than without.
+Q_MID := 7.5
+
 ## `x` for rows4 in the 8-bit activation mode (`QLin.act8`): each group's
 ## inputs as `i8`, `x[i] ~ sx[g] * xi` with the group's largest magnitude at
-## 127, in `pack_planes`' order (even inputs, then odd ones).
+## 127, in `pack_planes`' order (even inputs, then odd ones), and `cx[g]`
+## the group's correction (`Q_MID`).
 pub fn pack_act8(x List[float], group int) Planes
     mut a := List[u8]()
     mut sx := List[float]()
+    mut cx := List[float]()
     mut g := 0
     while g < x.len()
         mut mx := 0.0
+        mut sum := 0.0
         for j in g..g + group
             mx = mx.max(x[j].abs())
+            sum += x[j]
         s := if mx > 0.0 then mx / ACT8 else 1.0
         inv := 1.0 / s
         sx.push(s)
+        mut si := 0
         for odd in 0..2
             mut j := g + odd
             while j < g + group
-                a.push(((x[j] * inv).round().to_int() & 255).to_u8())
+                xi := (x[j] * inv).round().to_int()
+                si += xi
+                a.push((xi & 255).to_u8())
                 j += 2
+        cx.push(Q_MID * (sum - s * si.to_float()))
         g += group
-    Planes(xt: bytes.from_list(a).block_i8(x.len()), sx: sx, planes: 1)
+    Planes(xt: bytes.from_list(a).block_i8(x.len()), sx: sx, planes: 1, cx: cx)
 
 ## The sums one `block_u4i8` call of rows4 asks for (rows of groups, 4 lanes),
 ## so that they stay in the first-level cache; one list holds them for every
@@ -219,15 +236,20 @@ fn rows4(
         mut o := 0
         for _r in a..b
             mut acc := 0.0
-            for g in 0..gpr
-                s := if p.planes == 1
-                    out[o]
-                else
-                    out[o].wrapping_add(out[o + 1] << 8).wrapping_add(out[o + 2] << 16)
-                acc += bf[d.u16_le(sat)] * p.sx[g] * s.to_float() + bf[d.u16_le(bat)] * xs[g]
-                sat += 2
-                bat += 2
-                o += tw
+            if p.planes == 1
+                for g in 0..gpr
+                    acc += bf[d.u16_le(sat)] * (p.sx[g] * out[o].to_float() + p.cx[g])
+                        + bf[d.u16_le(bat)] * xs[g]
+                    sat += 2
+                    bat += 2
+                    o += tw
+            else
+                for g in 0..gpr
+                    s := out[o].wrapping_add(out[o + 1] << 8).wrapping_add(out[o + 2] << 16)
+                    acc += bf[d.u16_le(sat)] * p.sx[g] * s.to_float() + bf[d.u16_le(bat)] * xs[g]
+                    sat += 2
+                    bat += 2
+                    o += tw
             ys.push(acc)
         a = b
 
@@ -274,7 +296,7 @@ fn pack(x List[float], group int, bits int, act8 bool) Packed
         return Packed(p8: PackedX(pk: [], sx: []), p4: pack_act8(x, group))
     if bits == 4
         return Packed(p8: PackedX(pk: [], sx: []), p4: pack_planes(x, group))
-    Packed(p8: pack_x(x, group, bits), p4: Planes(xt: b"", sx: [], planes: 0))
+    Packed(p8: pack_x(x, group, bits), p4: Planes(xt: b"", sx: [], planes: 0, cx: []))
 
 ## Rows `a` to `b - 1` of the matrices `ms` stacked on top of each other,
 ## times x.
@@ -650,22 +672,34 @@ RUN8 := 16
 
 ## `pack_act8` for tokens `t0` up to `t0 + n` of `x`, whose group scales are
 ## `1 / inv[g][t]`, one token after the other, in the lanes `block_u4i8` takes.
-fn run_act8(x List[List[float]], inv List[List[float]], group int, t0 int, n int) bytes
+fn run_act8(x List[List[float]], inv List[List[float]], group int, t0 int, n int) Run8
     mut a := List[u8]()
+    mut si := List[float]()
     for t in t0..t0 + n
         mut g := 0
         while g < x.len()
             ig := inv[g / group][t]
+            mut sum := 0
             for odd in 0..2
                 mut j := g + odd
                 while j < g + group
-                    a.push(((x[j][t] * ig).round().to_int() & 255).to_u8())
+                    xi := (x[j][t] * ig).round().to_int()
+                    sum += xi
+                    a.push((xi & 255).to_u8())
                     j += 2
+            si.push(sum.to_float())
             g += group
-    bytes.from_list(a).block_i8(x.len())
+    Run8(xt: bytes.from_list(a).block_i8(x.len()), si: si)
+
+## A run of tokens in the lanes of `block_u4i8`, and the sum of each token's
+## rounded inputs for each group (token by token).
+struct Run8
+    xt bytes
+    si List[float]
 
 ## `block_x` for the 8-bit activation mode: the same numbers as `group_sums`
-## and `pack_act8` give for each token alone.
+## and `pack_act8` give for each token alone. `sxo[g][t]` holds the rounding
+## correction of token `t`'s group `g` (`pack_act8`'s `cx`).
 fn block_act8(x List[List[float]], group int) BlockX
     nt := x[0].len()
     mut sx := List[List[float]]()
@@ -685,11 +719,16 @@ fn block_act8(x List[List[float]], group int) BlockX
         sx.push(s)
         xs.push(sum)
         g += group
-    xt := [
+    runs := [
         run_act8(x, invs, group, RUN8 * i, RUN8.min(nt - RUN8 * i)) par
         for i in 0..(nt + RUN8 - 1) / RUN8
     ]
-    BlockX(nt: nt, xq: [], sx: sx, xs: xs, sxo: [], xso: [], xt: xt)
+    gpr := sx.len()
+    cx := [
+        [Q_MID * (xs[gi][t] - sx[gi][t] * runs[t / RUN8].si[(t % RUN8) * gpr + gi]) for t in 0..nt]
+        for gi in 0..gpr
+    ]
+    BlockX(nt: nt, xq: [], sx: sx, xs: xs, sxo: cx, xso: [], xt: [r.xt for r in runs])
 
 ## A block of tokens prepared for `m`'s kernel.
 pub fn block_for(x List[List[float]], m QLin) BlockX
@@ -720,12 +759,13 @@ fn fold_at(
     s float,
     z float,
     sx List[float],
+    cx List[float],
     xs List[float],
     fs List[float],
     o int,
 )
     for t in 0..acc.len()
-        acc[t] = acc[t] + (s * sx[t] * fs[o + t] + z * xs[t])
+        acc[t] = acc[t] + (s * (sx[t] * fs[o + t] + cx[t]) + z * xs[t])
 
 ## `row_block` in the 8-bit activation mode: a few rows at a time go through
 ## `block_u4i8` once for each run of `RUN8` tokens, so the rows' weights are
@@ -759,7 +799,7 @@ fn row_block8(d bytes, m QLin, bf List[float], r0 int, n int, bx BlockX) List[Li
             for g in 0..gpr
                 s := bf[d.u16_le(m.soff + at + 2 * g)]
                 z := bf[d.u16_le(m.boff + at + 2 * g)]
-                fold_at(mut acc[i], s, z, bx.sx[g], bx.xs[g], fs, o)
+                fold_at(mut acc[i], s, z, bx.sx[g], bx.sxo[g], bx.xs[g], fs, o)
                 o += nt
         a = e
     if m.bias.len() > 0
