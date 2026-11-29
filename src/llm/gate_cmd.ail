@@ -1,0 +1,147 @@
+# `ail-llm gate`: one completion of an AIL file with the checker gate
+# (gate.ail), or without it, or with the repair a runner does today: the
+# diagnostics sent back as a new chat turn and the function generated again.
+# The three share the prompt, so their costs can be compared.
+
+GATE_USER := "Continue this AIL file. Write only the body of its last function."
+
+fn report_of(ds List[Diag]) str
+    mut out := ["`ail check` reports:"]
+    for d in ds
+        help := if d.help == "" then "" else " ({d.help})"
+        out.push("error[{d.rule}]: {d.message}{help}")
+    out.push("Write the body of the function again with this fixed.")
+    out.join("\n")
+
+## Runs mode `mode` (`plain`, `gate`, `reprompt`, or `verify`: `gate` and a
+## check of the cache against a fresh run) on the AIL file `file`,
+## whose last paragraph is the header of the function to write, and returns
+## the report's lines. `rounds`: the most new turns of `reprompt`.
+pub fn gate_run(dir str, file str, mode str, n int, ail str, rounds int) List[str] ! Fail
+    m := load(dir)?
+    tk := model_tokenizer(dir)?
+    tpl := load_chat_template(dir, tk)?
+    raw := fs.read_text(file) else return Fail(msg: "cannot read {file}")
+    code := "{raw.trim_end()}\n"
+    lines := code.split("\n")
+    mut k := lines.len() - 2
+    while k > 0 and lines[k - 1].trim() != ""
+        k -= 1
+    header := lines[k..].join("\n")
+    o := GateOpts(
+        ail: ail,
+        tmp: "{fs.temp_dir()}/ail-llm-gate-{proc.pid()}.ail",
+        max_tokens: n,
+        eos: gen_opts(m, dir, n).eos,
+        stops: StopRules(strs: ["<|im_end|>"], line: false, block: true),
+        repair: mode == "gate" or mode == "verify",
+        max_repairs: 3,
+        max_bans: 6,
+        strict_names: true,
+    )
+    mut msgs := one_shot("", GATE_USER)
+    mut ids := encode(tk, "{render_chat(tpl, msgs)}{code}")
+    mut c := new_cache(m)
+    t0 := time.mono_ns()
+    logits := feed(m, mut c, ids, false)
+    pre_ms := time.since_ms(t0)
+    mut st := new_gate_stats()
+    g := generate_gated(m, mut c, tk, ids, logits, code, o, mut st)?
+    mut out := [
+        "mode {mode} | prompt {ids.len()} tok in {pre_ms} ms | generated {g.ids.len()} tok in {g.ms} ms | end {g.finish.name()}",
+        "work: steps {st.steps} lane_passes {st.lane_passes} lane_tokens {st.lane_tokens} heads {st.heads} discarded {st.discarded}",
+        "checks: {st.checks} in {st.check_ms} ms, {st.skipped} prefixes not checked",
+        "lines: bad {st.bad_lines} spliced {st.spliced} banned {st.banned} stood {st.stood} | final_errors {st.final_errors}",
+    ]
+    out.extend(st.log)
+    out.push("ids {g.ids.join(" ")}")
+    mut text := g.text
+    mut have := ids.concat(g.ids)
+    if mode == "verify"
+        # After its cuts and splices the cache must be the cache of the final
+        # tokens: the next logits from it against a fresh run's, bit for bit.
+        truncate(mut c, c.pos.min(have.len() - 1))
+        mut la := List[float]()
+        for t in have[c.pos..]
+            la = step(m, mut c, t)
+        mut fresh := new_cache(m)
+        lb := feed(m, mut fresh, have, false)
+        verdict := if la == lb then "equal" else "DIFFERENT"
+        out.push("verify: next logits after the gated cache and after a fresh run of the {have.len()} final tokens: {verdict}")
+    mut errs := output_errors(o, code, text)?
+    mut round := 0
+    mut said := "{code}{text}"
+    while mode == "reprompt" and not errs.is_empty() and round < rounds
+        round += 1
+        msgs.push(Message(role: "assistant", content: said))
+        msgs.push(Message(role: "user", content: report_of(errs)))
+        ids = encode(tk, "{render_chat(tpl, msgs)}{header}")
+        keep := common_prefix(have, ids).min(c.pos).min(ids.len() - 1)
+        truncate(mut c, keep)
+        t1 := time.mono_ns()
+        l2 := feed(m, mut c, ids[keep..], false)
+        fed_ms := time.since_ms(t1)
+        mut o2 := gen_opts(m, dir, n)
+        o2.stops = o.stops
+        o2.draft = g.ids
+        g2 := generate_after(m, mut c, tk, ids, l2, o2, |p| true)
+        text = g2.text
+        have = ids.concat(g2.ids)
+        said = "{header}{text}"
+        errs = output_errors(o, code, text)?
+        out.push("round {round} | fed {ids.len() - keep} tok in {fed_ms} ms | generated {g2.ids.len()} tok in {g2.ms} ms | passes {g2.passes} | drafts {g2.accepted} of {g2.drafted} | final_errors {errs.len()}")
+        for d in errs
+            out.push("final: {d.rule} {d.message}")
+    out.push("text:")
+    out.push(text)
+    out
+
+## `ail-llm closure AIL FILE...`: every line prefix of each (valid) AIL file,
+## closed by `close_prefix` and checked: how many prefixes check clean, and
+## the rules of the errors on the others (all of them false errors).
+pub fn closure_survey(ail str, files List[str]) List[str] ! Fail
+    o := GateOpts(
+        ail: ail,
+        tmp: "{fs.temp_dir()}/ail-llm-closure-{proc.pid()}.ail",
+        max_tokens: 0,
+        eos: [],
+        stops: no_stops(),
+        repair: false,
+        max_repairs: 0,
+        max_bans: 0,
+        strict_names: false,
+    )
+    mut st := new_gate_stats()
+    mut total := 0
+    mut skipped := 0
+    mut clean := 0
+    mut pending := 0
+    mut rules := Map[str, int]()
+    mut out := List[str]()
+    for f in files
+        text := fs.read_text(f) else return Fail(msg: "cannot read {f}")
+        lines := text.trim_end().split("\n")
+        for k in 1..=lines.len()
+            if lines[k - 1].trim().is_empty()
+                continue
+            total += 1
+            pre := lines[..k].join("\n")
+            before := st.checks
+            hit := first_error(o, mut st, "{pre}\n", 0, 0, pre.byte_len() + 1)?
+            if hit.skipped
+                skipped += 1
+            elif not hit.found
+                if st.checks - before == 1
+                    clean += 1
+                else
+                    pending += 1
+            else
+                rules[hit.d.rule] = (rules.get(hit.d.rule) else 0) + 1
+                if out.len() < 40
+                    out.push("{f}:{k}: {hit.d.rule} {hit.d.message}")
+    checked := total - skipped
+    out.push("prefixes {total} | not checked (open bracket or string) {skipped} | checked {checked} with {st.checks} checks in {st.check_ms} ms")
+    out.push("no error to act on at the first check {clean}, at the second {pending} | false errors the gate would act on {checked - clean - pending}")
+    for r in rules.keys().sorted()
+        out.push("  {r}: {rules[r]}")
+    out
