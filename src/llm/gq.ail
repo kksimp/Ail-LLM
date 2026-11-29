@@ -343,6 +343,165 @@ fn q4k_row(d bytes, m QLin, bf List[float], r int) List[float]
                 out.push(s * q.to_float() - lo)
     out
 
+# A block of tokens (a prompt): the block kernels `block_q4_0`, `block_q8_0`
+# and `block_q4_k` (type.bytes.30) take up to 16 lanes, so a pass over a few
+# rows carries five tokens of three digit planes each, or 16 tokens of one
+# plane in the 8-bit mode, and every weight is read once a pass in place of
+# once a token and plane. A token's sums are those of the one-row kernels and
+# the fold is `grows`' own, so a token gives the same bits in a block or alone.
+
+## Rows a task of `gmatmul` takes, and a kernel call with them.
+GROWS := 8
+
+## A block of tokens packed for `grows_block`: the planes of up to five tokens
+## (16 in the 8-bit mode) a run, as lanes, and each run's scales by group:
+## `sx[run][g * n + j]` (and `cx`) is the scale of the run's token `j` for
+## group `g`, `n` the tokens of the run.
+struct GBlock
+    runs List[bytes]
+    ## Tokens in each run.
+    n List[int]
+    sx List[List[float]]
+    cx List[List[float]]
+    planes int
+    nt int
+
+fn gblock(x List[List[float]], m QLin) GBlock
+    nt := x[0].len()
+    cols := x.len()
+    groups := cols / m.group
+    packs := [gpack([x[c][t] for c in 0..cols], m) par for t in 0..nt]
+    planes := if m.act8 then 1 else 3
+    per := if m.act8 then 16 else 5
+    mut runs := List[bytes]()
+    mut ns := List[int]()
+    mut sx := List[List[float]]()
+    mut cx := List[List[float]]()
+    mut t := 0
+    while t < nt
+        e := nt.min(t + per)
+        mut all := packs[t].x0
+        if planes == 3
+            all = all.concat(packs[t].x1).concat(packs[t].x2)
+        for i in t + 1..e
+            all = all.concat(packs[i].x0)
+            if planes == 3
+                all = all.concat(packs[i].x1).concat(packs[i].x2)
+        runs.push(all.block_i8(cols))
+        ns.push(e - t)
+        sx.push([packs[t + q % (e - t)].sx[q / (e - t)] for q in 0..groups * (e - t)])
+        if m.act8
+            cx.push([packs[t + q % (e - t)].cx[q / (e - t)] for q in 0..groups * (e - t)])
+        t = e
+    GBlock(runs: runs, n: ns, sx: sx, cx: cx, planes: planes, nt: nt)
+
+## `acc[t0 + j] += s * sx[so + j] * fr[o + j]` for the `n` tokens of a run:
+## one block of a row, each token's term the one `grows` adds.
+fn gfold(mut acc List[float], t0 int, n int, s float, sx List[float], so int, fr List[float], o int)
+    for j in 0..n
+        acc[t0 + j] = acc[t0 + j] + s * sx[so + j] * fr[o + j]
+
+## `gfold` in the 8-bit mode, with the rounding correction `cx`.
+fn gfold8(
+    mut acc List[float],
+    t0 int,
+    n int,
+    s float,
+    sx List[float],
+    cx List[float],
+    so int,
+    fr List[float],
+    o int,
+)
+    for j in 0..n
+        acc[t0 + j] = acc[t0 + j] + s * (sx[so + j] * fr[o + j] + cx[so + j])
+
+## `gfold` for a Q4_K super-block: its two sums are `n` apart.
+fn gfold4k(
+    mut acc List[float],
+    t0 int,
+    n int,
+    dd float,
+    dmin float,
+    sx List[float],
+    so int,
+    fr List[float],
+    o int,
+)
+    for j in 0..n
+        acc[t0 + j] = acc[t0 + j] + sx[so + j] * (dd * fr[o + j] - dmin * fr[o + n + j])
+
+## Rows `r0` to `r1 - 1` of a Q4_0, Q8_0 or Q4_K `m` times every token of the
+## block: `[r - r0][t]`. Each run of tokens is one kernel pass over the rows,
+## read in place; then each block of each row is folded for the run's tokens.
+fn grows_block(d bytes, m QLin, bf List[float], r0 int, r1 int, gb GBlock) List[List[float]]
+    k4 := m.fmt == FMT_Q4_K
+    nb := if k4 then m.cols / Q4K_GROUP else m.cols / GBLOCK
+    bs := if k4 then Q4K_BLOCK else gblock_bytes(m.fmt)
+    rb := nb * bs
+    per := if k4 then 2 else 1
+    mut acc := [[0.0 for _t in 0..gb.nt] for _r in r0..r1]
+    mut out := List[int]()
+    mut fr := List[float]()
+    mut t0 := 0
+    for j in 0..gb.runs.len()
+        xt := gb.runs[j]
+        n := gb.n[j]
+        sx := gb.sx[j]
+        if k4
+            out.block_q4_k(d[m.woff..m.woff + m.rows * rb], xt, nb, r0, r1)
+        elif m.fmt == FMT_Q4_0
+            out.block_q4_0(d[m.woff..m.woff + m.rows * rb], xt, nb, r0, r1)
+        else
+            out.block_q8_0(d[m.woff..m.woff + m.rows * rb], xt, nb, r0, r1)
+        # One float a token and block: the planes folded with no checked
+        # arithmetic on this side (type.bytes.29).
+        fr.fold_planes(out, out.len() / ((r1 - r0) * nb * per), n, gb.planes)
+        mut o := 0
+        for r in r0..r1
+            mut at := m.woff + r * rb
+            mut so := 0
+            for _g in 0..nb
+                if k4
+                    gfold4k(
+                        mut acc[r - r0],
+                        t0,
+                        n,
+                        bf[d.u16_le(at)],
+                        bf[d.u16_le(at + 2)],
+                        sx,
+                        so,
+                        fr,
+                        o,
+                    )
+                elif gb.planes == 1
+                    gfold8(mut acc[r - r0], t0, n, bf[d.u16_le(at)], sx, gb.cx[j], so, fr, o)
+                else
+                    gfold(mut acc[r - r0], t0, n, bf[d.u16_le(at)], sx, so, fr, o)
+                at += bs
+                so += n
+                o += per * n
+        t0 += n
+    acc
+
+## A GGUF-format `m` times a block of tokens `x[c][t]`, plus the bias:
+## `[r][t]`, each token's numbers those of `matvec`. A Q6_K matrix has no
+## block kernel and goes a token at a time.
+fn gmatmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[float]]
+    nt := x[0].len()
+    if m.fmt == FMT_Q6_K
+        ys := [matvec(d, m, bf, [x[c][t] for c in 0..x.len()]) for t in 0..nt]
+        return [[ys[t][r] for t in 0..nt] for r in 0..m.rows]
+    gb := gblock(x, m)
+    tasks := (m.rows + GROWS - 1) / GROWS
+    out := [
+        grows_block(d, m, bf, i * GROWS, m.rows.min((i + 1) * GROWS), gb) par
+        for i in 0..tasks
+    ].flatten()
+    if m.bias.len() == 0
+        return out
+    [[v + m.bias[r] for v in out[r]] for r in 0..m.rows]
+
 @test fn gguf_rows_match_dequantized()
     for fmt in [FMT_Q4_0, FMT_Q8_0]
         cols := 64
@@ -469,3 +628,43 @@ fn q4k_row(d bytes, m QLin, bf List[float], r int) List[float]
                 mag += (w[c] * x[c]).abs()
             tol := if act8 then 0.02 else 0.00002
             assert((y[r] - want).abs() <= tol * mag)
+
+@test fn gguf_block_matches_one_token()
+    cols := 512
+    rows := 5
+    bf := f16_table()
+    nt := 19
+    x := [[((c * 37 + t * 11) % 101 - 50).to_float() / 7.0 for t in 0..nt] for c in 0..cols]
+    for fmt in [FMT_Q4_0, FMT_Q8_0, FMT_Q4_K]
+        # Random blocks, each starting with two half-precision numbers near 1
+        # (the scale; for Q4_K also the minimum's scale).
+        bs := if fmt == FMT_Q4_K then Q4K_BLOCK else gblock_bytes(fmt)
+        mut raw := List[u8]()
+        mut s := 3
+        for b in 0..rows * cols / (if fmt == FMT_Q4_K then Q4K_GROUP else GBLOCK)
+            raw.push_u16_le(0x3800 + 8 * (b % 60))
+            raw.push_u16_le(0x3400 + 8 * (b % 50))
+            for _k in 0..bs - 4
+                s = (s * 1103515245 + 12345) % 2147483648
+                raw.push(((s >> 16) & 255).to_u8())
+        d := bytes.from_list(raw)
+        for act8 in [false, true]
+            m := QLin(
+                woff: 0,
+                soff: 0,
+                boff: 0,
+                rows: rows,
+                cols: cols,
+                bits: 4,
+                group: if fmt == FMT_Q4_K then Q4K_GROUP else GBLOCK,
+                bias: [0.5 for _r in 0..rows],
+                accel: false,
+                act8: act8,
+                fmt: fmt,
+                aux: [],
+            )
+            y := matmul(d, m, bf, x)
+            for t in 0..nt
+                one := matvec(d, m, bf, [x[c][t] for c in 0..cols])
+                for r in 0..rows
+                    assert(y[r][t] == one[r])
