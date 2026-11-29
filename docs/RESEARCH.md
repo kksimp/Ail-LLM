@@ -482,3 +482,66 @@ and a whole token is slower at 8 than at 4 (42.5 against 41.4 ms).
 Kept: inputs of 4,096 or more are packed in four parts on the pool (8,960 inputs with
 `--act 8`: 73 to 37 us on x86). What is left is the runtime's and the kernel's, in
 kksimp/ail issues 1698, 1631 and 1648.
+
+## Seed 2026.11.29c (AIL acd10ebd): one token on the block kernels, again
+
+With the advice from kksimp/ail issue 1698 (one reused output list, `block_q4_0` on 32
+rows a call), one token through Q4_0 rows on the block kernel against three `sums_q4_0`
+calls a row. Same tokens in every form.
+
+| Q4_0 file, products of the layers | `sums_q4_0` (kept) | block | block, one i8 plane in 4 lanes |
+|---|---|---|---|
+| x86, exact, every layer in turn | 139 ms | 161 ms | 159 ms |
+| x86, `--act 8`, every layer in turn | 97 ms | 106 ms | 148 ms |
+| M2 under load, exact, every layer in turn | 81 ms | 84 ms | 83 ms |
+| M2 under load, `--act 8`, every layer in turn | 47 ms | 51 ms | 77 ms |
+| M2 under load, exact decode | 10.2 tok/s | 10.2 tok/s | 10.4 tok/s |
+| M2 under load, `--act 8` decode | 16.7 tok/s | 15.5 tok/s | 12.4 tok/s |
+
+On the M2 the four-lane `sdot` form is 15% faster on weights in cache (81 to 67 ms "at
+these rates") and level once every layer is read in turn, so decode does not move. The
+one-row kernels stay. The M2 was running an AIL gate during these runs, so they compare
+the forms with each other and are not reference numbers.
+
+## Seed 2026.11.29d (AIL 5f52cd5a): cheaper par regions, K-format kernels
+
+Cloud box (x86-64, 4 threads), MLX 4-bit directory, `kernels`, the least of 4 alternating runs, the same source
+built with 29c and with 29d:
+
+| | 29c | 29d |
+|---|---|---|
+| a whole token, exact | 133.5 ms | 121.0 ms |
+| a whole token, `--act 8` | 89.7 ms | 80.1 ms |
+
+The gain is the par regions (workers stay hot, one clock read in 256 spins); the kernels' own rates are level.
+
+The seed's `sums_q6_k` reads a Q6_K row in place (16 sums a super-block). With it a Q4_K_M file decodes at 7.1
+tok/s against 4.9 (exact) and holds 1,014 MiB resident against 1,619, the unpacked copy gone. `block_q6_k` with
+more than one lane runs at scalar speed on x86-64 in this seed (a 137-token prompt 0.42 tok/s against 14.4), and
+`block_q5_k`, `block_q3_k`, `block_q2_k` at every width; reported on kksimp/ail issue 1698 with a repro.
+
+## Chain 42 (AIL 48ec4a51) on the M2
+
+A decoded token, `kernels`, ms, "every layer in turn" / "a whole token":
+
+| | default pool | `AIL_THREADS=4` | `AIL_THREADS=8` |
+|---|---|---|---|
+| seed 29d, exact | 72 / 78.1 | 74 / 79.1 | 64 / 70.1 |
+| seed 29d, `--act 8` | 35 / 39.2 | 34 / 39.2 | 32 / 37.3 |
+| chain 42, exact | 43 / 47.2 | 43 / 48.3 | 40 / 45.4 |
+| chain 42, `--act 8` | 29 / 33.2 | 29 / 33.6 | 30 / 35.5 |
+
+The one-token `sdot` kernels take exact decode from 12.3 to 19.6 tok/s and `--act 8` from about 22 to 27.7. The
+head is 6.3 ms exact and 4.0 ms with `--act 8`.
+
+- `rows_u4i8` in `rows4` made no difference on the Mac's model directory (its scales are probably bf16, which the
+  kernel does not read; not checked). `rows_q4_0` was slower than `sums_q4_0` and the fold in AIL on a Q4_0 file
+  (12.7 against 13.2 tok/s, 16.2 against 19.1 with `--act 8`), so `GROWS_KERNEL` is off.
+- Q6_K in place (`sums_q6_k`) is fast on ARM64 in chain 42: a Q4_K_M file decodes at 12.7 tok/s (13.2 with the
+  unpacked copy) and its peak footprint falls from 638 MB to 160 MB.
+- The head on the GPU (`--gpu-head`, notes/gpu-head.md): the pass itself is 3.5 to 4 ms for the exact `u4x` kernel,
+  but reading 3.6M sums back takes 240 ms (`Buffer.read_sums` copies a byte at a time), so the exact mode decodes at
+  3 tok/s; the `f32` mode is 12.7 ms against the CPU's 6.3 (9.2 ms of it reading 152K floats back), 15.2 tok/s
+  against 19.1. Same bits in the exact mode, same top row in `f32`. Waits on kksimp/ail issue 1599.
+- Several tokens a pass (PR 41's `blocks`): 2, 3, 4, 5 tokens cost 2.1, 3.3, 3.7, 4.1 steps exact, and the heads of
+  5 cost 4.0 heads, so drafts do not pay on the M2 yet (in the cloud box 5 tokens cost 2.8 steps).

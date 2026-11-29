@@ -25,7 +25,19 @@ architectures, the server and speed work come next; Windows comes last.
 ./run.sh trace MODEL_DIR                         # keystroke trace: prefix reuse against fresh runs
 ./run.sh samebits                                # same-bits test: this machine against the recorded hashes
 ./run.sh --accel MODEL_DIR "fn fib(n int) int"   # the GPU build (macOS, experimental)
+./run.sh MODEL_DIR "fn fib(n int) int" --gpu-head exact   # the output head on the GPU (macOS, experimental)
 ```
+
+`--gpu-head exact` (also `serve ... --gpu-head exact`) runs the output head's 4-bit product
+on the GPU through AIL's Metal integer kernel (`std.gpu`): the weights are uploaded once at
+load, and each token's exact integer group sums come back and are folded on the CPU as the
+CPU kernel folds them, so the logits are the CPU's bit for bit (`SAMEBITS_EXTRA="--gpu-head
+exact" ./run.sh samebits` checks it). One made-up token is compared with the CPU at load;
+if they differ, or there is no Metal, the head stays on the CPU and standard error says why.
+`--gpu-head f32` folds on the GPU in single precision too: faster, but not the CPU's bits.
+Only a 4-bit MLX head runs there. `ail-llm kernels MODEL_DIR` adds lines timing the head on
+the GPU against the CPU, split into the GPU's work, reading back and the fold (see
+[notes/gpu-head.md](notes/gpu-head.md)).
 
 `--accel` before any command uses `build/ail-llm-accel`: the matrix kernels in the float
 shape that AIL's `accel` offload runs as Metal kernels on macOS (on the CPU elsewhere), see
@@ -66,7 +78,7 @@ kernel does and gets the same exact integer sums per group. With 4-bit weights t
 are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
 tokens in each float lane (one multiply-add does both) and still be exact.
 
-`./run.sh kernels MODEL_DIR [--act 8] [REPS]` times each one-token product of the first
+`./run.sh kernels MODEL_DIR [--act 8] [--gpu-head exact|f32] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token). It is
 steadier than a whole generation, so use it to compare kernel changes.
 
@@ -180,14 +192,13 @@ weights are read in place from the mapped file. What is there:
 - **Q4_0 and Q8_0** matrices, on AIL's `sums_q4_0` and `sums_q8_0` kernels. The inputs
   are the same exact integers as for an MLX file (three planes of base-256 digits, one
   kernel call a plane and row), so the default path is exact and `--act 8` is one call.
-- **Q4_K** matrices, on AIL's `sums_q4_k`: the 256 inputs of a super-block share one
-  scale, since the kernel folds the eight sub-block scales itself. With Q6_K below, the
-  common `Q4_K_M` files run.
-- **Q6_K** matrices (the head of a Q4_0 file, and half of the value and down projections
-  of a `Q4_K_M` file). AIL has no kernel for the
-  layout yet, so a Q6_K matrix is unpacked at load into Q8_0's layout (8.5 bits a weight
-  in memory, about 0.2 s for a 150,000-row head) and each plane goes through the kernel
-  twice, once for each half of a block, since Q6_K has a scale every 16 weights.
+- **Q4_K, Q5_K and Q2_K** matrices, on AIL's `sums_q4_k`, `sums_q5_k` and `sums_q2_k`:
+  each gives two sums a super-block (the scaled dot and the scaled minimums), so the 256
+  inputs of a super-block share one scale and one fold serves the three formats.
+- **Q6_K and Q3_K** matrices, on AIL's `sums_q6_k` and `sums_q3_k`: 16 sums a super-block,
+  one per group of 16 weights, so the inputs are packed in groups of 16 and each group's
+  scale (an `i8`, or six bits of Q3_K's 12 packed scale bytes) is applied here. With these,
+  the common `Q4_K_M`, `Q5_K_M`, `Q3_K_M` and `Q2_K` files run, read in place.
 - **F32** norms and biases.
 - The architecture `qwen2` (the decoder this program runs).
 
@@ -197,22 +208,27 @@ carries five tokens of three digit planes each, or 16 tokens with `--act 8`. A t
 the same bits in a block as alone (`--stepwise`). Decoding stays on the one-row kernels:
 the block form measured slower there on weights that are not in cache.
 
-Q6_K matrices take the same road on `block_q8_0` over their unpacked rows, two passes a
-run of tokens.
+The K formats other than Q4_K take a prompt a token after another on the one-row kernels
+while a task's rows are in cache: AIL's `block_q6_k`, `block_q5_k`, `block_q3_k` and
+`block_q2_k` run at scalar speed on x86-64 for now.
 
-Not there yet: the other K formats (Q5_K, Q3_K, Q2_K), and a kernel for Q6_K.
+Not there yet: Q4_1, Q5_0, Q5_1 and the I-quants.
 
 On the 4-core x86 cloud box, the same 1.5B model as a Q4_0 file (Q6_K head), a Q4_K_M
-file, a Q8_0 file and an MLX 4-bit directory:
+file, a Q8_0 file, Q5_K_M, Q3_K_M and Q2_K files (measured 2026-11-29 with other jobs on the
+box, a 36-token prompt) and an MLX 4-bit directory:
 
 | | decode, exact | decode, `--act 8` | prompt, exact | prompt, `--act 8` |
 |---|---|---|---|---|
 | Q4_0 file | 5.9 tok/s | 7.9 tok/s | 14 tok/s | 16 tok/s |
 | Q4_K_M file | 5.3 tok/s | 7.7 tok/s | 12.5 tok/s | 21 tok/s |
 | Q8_0 file | 5.8 tok/s | 7.4 tok/s | 12 tok/s | 13 tok/s |
+| Q5_K_M file | 5.4 tok/s | 8.0 tok/s | 6.8 tok/s | 14 tok/s |
+| Q3_K_M file | 5.5 tok/s | 8.2 tok/s | 6.5 tok/s | 10 tok/s |
+| Q2_K file | 4.8 tok/s | 7.8 tok/s | 7.2 tok/s | 12 tok/s |
 | MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 19 tok/s | |
 
-`tools/check.sh` gives "all match" for all three files: every greedy token equals the NumPy
+`tools/check.sh` gives "all match" for all these files: every greedy token equals the NumPy
 reference's, which dequantizes each tensor as its format defines it.
 
 ## Drafts
@@ -294,7 +310,7 @@ src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/llm/st.ail         safetensors header
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
-src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q4_K rows in place, Q6_K unpacked at load; one token or a block
+src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together

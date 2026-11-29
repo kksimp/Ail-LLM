@@ -88,6 +88,9 @@ def sha(path):
 
 def main():
     exe = sys.argv[1]
+    # SAMEBITS_EXTRA: flags added to every generation, such as "--gpu-head exact", which must
+    # leave every hash unchanged.
+    more = os.environ.get("SAMEBITS_EXTRA", "").split()
     work = os.path.join(ROOT, "build", "samebits")
     os.makedirs(work, exist_ok=True)
     builtin = len(sys.argv) < 3
@@ -123,7 +126,7 @@ def main():
     )
     for label, feed, extra in runs:
         lf = os.path.join(work, label.replace(" ", "-") + ".logits")
-        p = subprocess.run([exe, model, "x", "--ids", feed, "-n", "24", "--quiet", "--logits", lf] + extra,
+        p = subprocess.run([exe, model, "x", "--ids", feed, "-n", "24", "--quiet", "--logits", lf] + extra + more,
                            capture_output=True, text=True)
         if p.returncode != 0:
             sys.exit("samebits: ail-llm failed:\n" + p.stderr)
@@ -136,7 +139,7 @@ def main():
     # Drafts: the right tokens, tokens that go wrong half way, and sampling with a seed.
     # Each must give the tokens of the run without a draft.
     def gen(extra):
-        p = subprocess.run([exe, model, "x", "--ids", ids, "-n", "80", "--quiet"] + extra,
+        p = subprocess.run([exe, model, "x", "--ids", ids, "-n", "80", "--quiet"] + extra + more,
                            capture_output=True, text=True)
         if p.returncode != 0:
             sys.exit("samebits: ail-llm failed:\n" + p.stderr)
@@ -190,7 +193,7 @@ def main():
             lines.append(json.dumps(r))
         wants = []
         for i, n, d in reqs:
-            p = subprocess.run([exe, model, "x", "--ids", " ".join(map(str, i)), "-n", str(n), "--quiet", "--no-lookup"],
+            p = subprocess.run([exe, model, "x", "--ids", " ".join(map(str, i)), "-n", str(n), "--quiet", "--no-lookup"] + more,
                                capture_output=True, text=True)
             wants.append([l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:])
         # Plain, then with a new memo file as a draft (written), then trusted.

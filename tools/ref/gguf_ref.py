@@ -5,7 +5,7 @@ float32 as the format defines it, then the same forward pass in float64.
     gguf_ref.py FILE.gguf "ID ID ..." [N]
 
 The prompt is given as token ids (`ail-llm tokenize FILE.gguf PROMPT_FILE`);
-the output has ref.py's lines. Formats: F32, F16, Q4_0, Q8_0, Q4_K, Q6_K.
+the output has ref.py's lines. Formats: F32, F16, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K.
 """
 import struct
 import sys
@@ -15,8 +15,9 @@ import numpy as np
 from ref import Model
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 8: "Q8_0", 12: "Q4_K", 14: "Q6_K"}
-BLOCK = {"F32": (1, 4), "F16": (1, 2), "Q4_0": (32, 18), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210)}
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K"}
+BLOCK = {"F32": (1, 4), "F16": (1, 2), "Q4_0": (32, 18), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
+         "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176)}
 
 
 def read_gguf(path):
@@ -90,17 +91,46 @@ def dequant(data, info):
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
         q = b[:, 2:].copy().view(np.int8).astype(np.float32)
         return (q * d).reshape(shape)
-    if kind == "Q4_K":
-        # d, dmin, 12 bytes of 6-bit scales and minimums, 128 bytes of nibbles.
+    if kind in ("Q4_K", "Q5_K"):
+        # d, dmin, 12 bytes of 6-bit scales and minimums, then (Q5_K) 32 bytes
+        # of fifth bits, then 128 bytes of nibbles.
         d = b[:, 0:2].copy().view(np.float16).astype(np.float64)
         dmin = b[:, 2:4].copy().view(np.float16).astype(np.float64)
         s = b[:, 4:16].astype(np.int64)
         sc = np.concatenate([s[:, 0:4] & 63, (s[:, 8:12] & 15) | ((s[:, 0:4] >> 6) << 4)], axis=1)
         mn = np.concatenate([s[:, 4:8] & 63, (s[:, 8:12] >> 4) | ((s[:, 4:8] >> 6) << 4)], axis=1)
-        qs = b[:, 16:].reshape(-1, 4, 32)
-        q = np.stack([qs & 15, qs >> 4], axis=2).reshape(-1, 8, 32).astype(np.float64)
+        qs = b[:, size - 128:].reshape(-1, 4, 32).astype(np.int64)
+        q = np.stack([qs & 15, qs >> 4], axis=2).reshape(-1, 8, 32)
+        if kind == "Q5_K":
+            # Bit j of qh[l] is the fifth bit of weight l of sub-block j.
+            qh = b[:, 16:48].astype(np.int64)
+            q = q + 16 * np.stack([(qh >> j) & 1 for j in range(8)], axis=1)
+        q = q.astype(np.float64)
         # One rounding to float32 of the exact value, as the usual f32 code gives.
         w = (d * sc)[:, :, None] * q - (dmin * mn)[:, :, None]
+        return w.astype(np.float32).reshape(shape)
+    if kind in ("Q2_K", "Q3_K"):
+        # Weight k = 128n + 32j + l is bits 2j, 2j + 1 of qs[32n + l]; scale k // 16.
+        qoff = 16 if kind == "Q2_K" else 32
+        qs = b[:, qoff:qoff + 64].astype(np.int64).reshape(-1, 2, 1, 32)
+        q = ((qs >> (2 * np.arange(4)).reshape(1, 1, 4, 1)) & 3).reshape(-1, 256)
+        if kind == "Q2_K":
+            # 16 bytes: a 4-bit scale low, a 4-bit minimum high; qs; d; dmin.
+            s = b[:, :16].astype(np.int64)
+            d = b[:, 80:82].copy().view(np.float16).astype(np.float64)
+            dmin = b[:, 82:84].copy().view(np.float16).astype(np.float64)
+            w = np.repeat(d * (s & 15), 16, axis=1) * q - np.repeat(dmin * (s >> 4), 16, axis=1)
+        else:
+            # hmask 32, qs 64, 12 bytes of 6-bit scales, d. A weight is q - 4
+            # where bit 4n + j of hmask[l] is clear.
+            hm = b[:, :32].astype(np.int64).reshape(-1, 1, 1, 32)
+            bit = (4 * np.arange(2).reshape(1, 2, 1, 1) + np.arange(4).reshape(1, 1, 4, 1))
+            q = q - 4 * (1 - ((hm >> bit) & 1)).reshape(-1, 256)
+            s = b[:, 96:108].astype(np.int64)
+            i = np.arange(16)
+            sc = (((s[:, i % 8] >> (4 * (i // 8))) & 15) | (((s[:, 8 + i % 4] >> (2 * (i // 4))) & 3) << 4)) - 32
+            d = b[:, 108:110].copy().view(np.float16).astype(np.float64)
+            w = np.repeat(d * sc, 16, axis=1) * q
         return w.astype(np.float32).reshape(shape)
     # Q6_K: 128 bytes of low nibbles, 64 of high 2-bit pairs, 16 i8 scales, d.
     ql, qh = b[:, :128], b[:, 128:192]
