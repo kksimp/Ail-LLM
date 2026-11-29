@@ -304,3 +304,28 @@ KV), then the GPU issues in the order of the table above.
    at the memory wall?); 4 against 8 workers per phase; cost per GPU dispatch; the float
    probe.
 7. The share of `down` inputs that round to zero at 8 and 16 bits.
+
+## `block_u4i8` at seed 29a (2026-11-29)
+
+AIL main 886a8413 reads the weight slice of `block_u4i8` in place. Measured with the three
+digit planes of the exact 22-bit activations as three tokens (same bits as before in every row
+of `tools/samebits.expect`):
+
+| | old kernel | `block_u4i8` |
+|---|---|---|
+| decode, M2, 750-token prompt | 10.7 to 11.0 tok/s | 11.4 to 11.5 tok/s |
+| decode, M2, short prompt | 11.4 tok/s | 12.2 tok/s |
+| decode, 4 cloud x86-64 cores | 5.2 tok/s | 6.2 tok/s |
+| prefill, M2, 750 tokens | 32 to 34 tok/s | 23.4 tok/s |
+| prefill, 4 cloud x86-64 cores | 15.9 tok/s | 13.2 tok/s |
+
+So decode (`matvec`, `matvecs`) uses `block_u4i8` and prefill (`matmul`) keeps the float lanes
+that carry two tokens each. What decided it:
+
+- One sums list for each step of the parallel loop. A new list for each call put the workers
+  on the allocator's lock (4.2 tok/s on the cloud against 5.2 for the old kernel).
+- Three planes cost three lanes a token. Five tokens fill the 16 lanes, 73 ns a token and row
+  on x86-64 against about 50 for the float lanes. Fewer planes (8-bit or 16-bit activations)
+  would win, but change the numbers: a new reference, not tried here.
+- Reading the sums back is scalar and costs about as much as the kernel, and inside a counted
+  nest the compiler adds a range scan of all the sums after every call (kksimp/ail issue 1687).
