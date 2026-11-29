@@ -104,13 +104,14 @@ def main():
     kv = os.path.join(work, "prefix.kv")
     kv16 = os.path.join(work, "prefix16.kv")
     runs = (
-        ("block", ids, []),
-        ("stepwise", ids, ["--stepwise"]),
+        # The exact cache (--kv f64).
+        ("block", ids, ["--kv", "f64"]),
+        ("stepwise", ids, ["--kv", "f64", "--stepwise"]),
         # A prefix cache of the first 100 ids goes to a file; the last run loads it.
-        ("save", first, ["--save-cache", kv]),
-        ("prefix", ids, ["--load-cache", kv]),
-        # The half-precision cache (--kv f16): other numbers than the default, but the same
-        # on every machine, on both paths and from its own prefix file.
+        ("save", first, ["--kv", "f64", "--save-cache", kv]),
+        ("prefix", ids, ["--kv", "f64", "--load-cache", kv]),
+        # The default, half-precision cache (--kv f16): other numbers than the exact one, but
+        # the same on every machine, on both paths and from its own prefix file.
         ("f16 block", ids, ["--kv", "f16"]),
         ("f16 stepwise", ids, ["--kv", "f16", "--stepwise"]),
         ("f16 save", first, ["--kv", "f16", "--save-cache", kv16]),
@@ -181,7 +182,7 @@ def main():
     print("fresh run and run from a prefix file: " + ("same bits" if pre else "DIFFERENT"))
     print("plain decoding and decoding with drafts: " + ("same tokens" if drafts else "DIFFERENT"))
     lo = rows[7][1] == rows[9][1] == rows[12][1] and rows[8][1] == rows[10][1] == rows[13][1]
-    print("half-precision cache (--kv f16), block, one-token and prefix file: " + ("same bits" if lo else "DIFFERENT"))
+    print("default half-precision cache, block, one-token and prefix file: " + ("same bits" if lo else "DIFFERENT"))
     ok = ok and pre and drafts and served and lo
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":

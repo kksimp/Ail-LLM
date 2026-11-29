@@ -3,7 +3,11 @@
 # prompts: the tokenizer's ids and the greedy tokens must be identical.
 # Needs python3 with numpy and tokenizers (installed into .venv-ref if missing).
 #
-#   tools/check.sh MODEL_DIR            the CPU build: every token identical ("all match")
+#   tools/check.sh MODEL_DIR            the CPU build: every token identical ("all match"),
+#       with the exact cache (--kv f64) and with the default half-precision cache. With the
+#       default cache a generation may leave the reference only at a token where the
+#       reference's top two logits are closer than F16_MARGIN (default 0.05), reported as
+#       "near"; the logits move by about 0.03 at most.
 #   tools/check.sh MODEL_DIR --accel    the GPU build (build/ail-llm-accel, f32 on the GPU):
 #       the ids must still be identical, and the greedy tokens identical up to the first
 #       token where the reference's top two logits are closer than ACCEL_MARGIN (default
@@ -20,6 +24,7 @@ if [ "${2:-}" = --accel ]; then
     export AIL_LLM_ACCEL=1
 fi
 margin="${ACCEL_MARGIN:-0.25}"
+margin16="${F16_MARGIN:-0.05}"
 py=python3
 if ! $py -c 'import numpy, tokenizers' 2>/dev/null; then
     [ -d .venv-ref ] || python3 -m venv .venv-ref
@@ -53,8 +58,15 @@ while IFS= read -r prompt; do
     fi
     ref="$($py tools/ref/ref.py "$model" "$prompt" "$n")"
     want="$(sed -n 's/^gen_ids //p' <<< "$ref")"
-    got="$($bin "$model" --ids "$got_ids" -n "$n" --quiet 2>&1 | sed -n 's/^ids //p')"
-    if [ "$want" == "$got" ]; then
+    got="$($bin "$model" --ids "$got_ids" -n "$n" --quiet --kv f64 2>&1 | sed -n 's/^ids //p')"
+    got16="$($bin "$model" --ids "$got_ids" -n "$n" --quiet 2>&1 | sed -n 's/^ids //p')"
+    if [ "$want" == "$got" ] && [ -z "$accel" ] && [ "$want" != "$got16" ]; then
+        if verdict="$(python3 -c "$near_prog" "$want" "$got16" "$margin16" <<< "$ref")"; then
+            echo "near $prompt (default cache: $verdict)"; near=$((near + 1))
+        else
+            echo "FAIL $prompt (default cache)"; echo "  want $want"; echo "  got  $got16"; fails=$((fails + 1))
+        fi
+    elif [ "$want" == "$got" ]; then
         echo "ok   $prompt"
     elif [ -n "$accel" ] && verdict="$(python3 -c "$near_prog" "$want" "$got" "$margin" <<< "$ref")"; then
         echo "near $prompt ($verdict)"; near=$((near + 1))
@@ -67,6 +79,8 @@ if [ "$fails" -ne 0 ]; then
 fi
 if [ -n "$accel" ]; then
     echo "all within margin ($near near)"
+elif [ "$near" -ne 0 ]; then
+    echo "all match ($near near with the default cache)"
 else
     echo "all match"
 fi
