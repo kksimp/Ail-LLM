@@ -28,6 +28,8 @@ def load(path):
         if info["dtype"] == "BF16":
             u16 = raw.view(np.uint16).astype(np.uint32) << 16
             arr = u16.view(np.float32)
+        elif info["dtype"] == "F16":
+            arr = raw.view(np.float16).astype(np.float32)
         elif info["dtype"] == "U32":
             arr = raw.view(np.uint32)
         elif info["dtype"] == "F32":
