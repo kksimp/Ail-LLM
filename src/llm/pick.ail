@@ -1,0 +1,874 @@
+use std.time
+# The greedy head: the token `argmax(head_logits)` picks, found without the
+# exact value of most rows. The exact head multiplies each weight by a 22-bit
+# integer `xi` in three `i8` digit planes. Cut each group's `xi` to one `i8`,
+# `xi = c * 2^k + e` with `k` the group's smallest shift that keeps every `c`
+# within 127, so `|e| <= 2^(k - 1)`. For weights `q` in `lo..hi`, with `mid`
+# and `rad` the middle and half width of that range,
+#
+#     sum(q * xi) = 2^k * sum(q * c) + mid * sum(e) + sum((q - mid) * e)
+#     |sum((q - mid) * e)| <= rad * sum(|e|)
+#
+# whatever the weights are. So one lane a row gives every row an interval that
+# holds its exact value (plus a margin for float rounding in both chains); a
+# row can hold the largest logit only if its upper bound reaches the best
+# lower bound, and only those rows are computed exactly, by the head's own
+# kernel. The first largest of them is the first largest of the full head, tie
+# rule included. When a bound is not ordered (a NaN), an exact value is a NaN,
+# or more than an eighth of the rows survive, the full head runs. The interval
+# is an integer statement about the planes, so it is the same on every machine.
+
+## What a row's interval adds for float rounding, as a share of a bound of
+## the sum of the magnitudes of its terms: 2^-40. Each chain (the one-lane
+## fold here and the exact fold) has at most `PICK_GROUPS + 6` rounded
+## operations a group sum away from the real number, under 2^-42 each with
+## the unit roundoff 2^-53, and the few roundings of the bounds themselves
+## stay well inside the rest.
+PICK_EPS := 0.0000000000009094947017729282
+
+## The most groups a head row may have for `PICK_EPS` to hold.
+PICK_GROUPS := 2048
+
+## Head rows a task of the one-lane pass takes.
+PICK_ROWS := 512
+
+## A pick runs the full head when more than one row in `PICK_FALLBACK`
+## survives the intervals.
+PICK_FALLBACK := 8
+
+## For a 4-bit MLX head: per row the largest `|scale|` (`f32`, exact for a
+## 16-bit float), and the largest `|scale|` and `|bias|` of the whole head.
+## The one-lane pass then runs `rows4`'s one-lane fold (on `rows_u4i8` for
+## half-precision scales), which keeps no per-group magnitudes: a row's
+## deviation is bounded by its largest scale times the input's `gts`, the
+## rounding by the head's largest scale and bias. Empty `smax` for any other
+## head, or one with a scale or bias that is not finite.
+pub struct HeadBound
+    smax bytes
+    s_all float
+    b_all float
+
+pub fn no_head_bound() HeadBound
+    HeadBound(smax: b"", s_all: 0.0, b_all: 0.0)
+
+## The largest `|scale|` of each of rows `r0` to `r1 - 1` (as `f32` bytes),
+## then the largest `|scale|` and `|bias|` of those rows (two `f64`). A
+## non-finite scale or bias gives a NaN for both.
+fn bound_part(d bytes, m QLin, f16 bool, r0 int, r1 int) bytes
+    gpr := m.cols / m.group
+    n := (r1 - r0) * gpr
+    sc := if f16 then d.f16s_le(m.soff + r0 * gpr * 2, n) else d.bf16s_le(m.soff + r0 * gpr * 2, n)
+    bi := if f16 then d.f16s_le(m.boff + r0 * gpr * 2, n) else d.bf16s_le(m.boff + r0 * gpr * 2, n)
+    mut out := List[u8]()
+    mut sa := 0.0
+    mut ba := 0.0
+    mut ok := true
+    mut i := 0
+    for _r in r0..r1
+        mut mx := 0.0
+        for _g in 0..gpr
+            s := sc[i].abs()
+            b := bi[i].abs()
+            if not (s < 1.0e300 and b < 1.0e300)
+                ok = false
+            mx = mx.max(s)
+            ba = ba.max(b)
+            i += 1
+        out.push_f32_le(mx)
+        sa = sa.max(mx)
+    nan := 0.0 / 0.0
+    out.push_f64_le(if ok then sa else nan)
+    out.push_f64_le(if ok then ba else nan)
+    bytes.from_list(out)
+
+## The `HeadBound` of `m` (empty when its head does not take the one-lane
+## pass).
+pub fn head_bound(d bytes, m QLin, bf List[float]) HeadBound
+    if m.fmt != FMT_MLX or m.bits != 4 or m.cols / m.group > PICK_GROUPS
+        return no_head_bound()
+    f16 := bf[0x3c00] == 1.0
+    steps := (m.rows + PICK_ROWS * 8 - 1) / (PICK_ROWS * 8)
+    parts := [
+        bound_part(d, m, f16, i * PICK_ROWS * 8, m.rows.min((i + 1) * PICK_ROWS * 8)) par
+        for i in 0..steps
+    ]
+    mut raw := List[u8]()
+    mut sa := 0.0
+    mut ba := 0.0
+    for p in parts
+        k := p.len() - 16
+        raw.push_bytes(p[..k])
+        s := p.f64_le(k)
+        b := p.f64_le(k + 8)
+        if not (s >= 0.0 and b >= 0.0)
+            return no_head_bound()
+        sa = sa.max(s)
+        ba = ba.max(b)
+    HeadBound(smax: bytes.from_list(raw), s_all: sa, b_all: ba)
+
+## The one-lane inputs of a few tokens. Per group and token (`g * nt + t`):
+## `ga = sx * 2^k`, `gb = sx * mid * sum(e)`, `gt = sx * rad * sum(|e|)` and
+## `xs`, the group's sum of inputs (MLX only), and `mg`, a bound of the
+## inner terms' magnitudes of both chains (`|ga * v + gb| + |sx * v_exact|
+## + gt`, by the weights' largest magnitude). Per token: `gts` and `mag`,
+## the sums of its `gt` and `mg`, and `xa`, the sum of `|xs|`. `xt` is the
+## lanes for `block_u4i8` (MLX), `x0` each token's lane bytes (GGUF).
+struct Coarse
+    xt bytes
+    x0 List[bytes]
+    nt int
+    ga List[float]
+    gb List[float]
+    gt List[float]
+    xs List[float]
+    mg List[float]
+    gts List[float]
+    mag List[float]
+    xa List[float]
+
+## The range of a head's weights as the sums see them: (mid, rad, largest
+## magnitude). MLX 4-bit 0 to 15; Q4_0 -8 to 7; Q8_0 -128 to 127; Q6_K -32 to
+## 31 (before the scales).
+fn wrange(fmt int)(float, float, float)
+    if fmt == FMT_Q8_0
+        return (-0.5, 127.5, 128.0)
+    if fmt == FMT_Q6_K
+        return (-0.5, 31.5, 32.0)
+    if fmt == FMT_Q4_0
+        return (-0.5, 7.5, 8.0)
+    (7.5, 7.5, 15.0)
+
+## One token's lane (`a`, in the head's order) and per group `ga`, `gb`,
+## `gt`, `xs` and the group's share of `mag` (`mg`). The integers `xi` are
+## those of the exact packing (`planes_part`, `gpack`): the same scale and
+## rounding.
+struct CoarseTok
+    a List[u8]
+    ga List[float]
+    gb List[float]
+    gt List[float]
+    xs List[float]
+    mg List[float]
+
+fn coarse_tok(x List[float], m QLin) CoarseTok
+    group := m.group
+    mlx := m.fmt == FMT_MLX
+    lim := if group == Q4K_GROUP then Q4K_LIM else x_lim(group, 4).to_float()
+    mid, rad, qmax := wrange(if mlx then FMT_MLX else m.fmt)
+    mut a := List[u8]()
+    mut ga := List[float]()
+    mut gb := List[float]()
+    mut gt := List[float]()
+    mut xs := List[float]()
+    mut mg := List[float]()
+    mut xi := [0 for _j in 0..group]
+    mut g := 0
+    while g < x.len()
+        mut sa := 0.0
+        mut sum := 0.0
+        for j in g..g + group
+            sa += x[j].abs()
+            sum += x[j]
+        s := if sa > 0.0 then sa / lim else 1.0
+        inv := 1.0 / s
+        mut mx := 0
+        mut ai := 0
+        for j in 0..group
+            xi[j] = (x[g + j] * inv).round().to_int()
+            mx = mx.max(xi[j].abs())
+            ai += xi[j].abs()
+        mut k := 0
+        while ((mx + ((1 << k) >> 1)) >> k) > 127
+            k += 1
+        half := (1 << k) >> 1
+        mut se := 0
+        mut ae := 0
+        mut ac := 0
+        for odd in 0..(if mlx then 2 else 1)
+            mut j := odd
+            while j < group
+                c := (xi[j] + half) >> k
+                e := xi[j] - (c << k)
+                se += e
+                ae += e.abs()
+                ac += c.abs()
+                a.push((c & 255).to_u8())
+                j += if mlx then 2 else 1
+        p2 := (1 << k).to_float()
+        ga.push(s * p2)
+        b := s * mid * se.to_float()
+        t := s * rad * ae.to_float()
+        gb.push(b)
+        gt.push(t)
+        if mlx
+            xs.push(sum)
+        mg.push(s * p2 * qmax * ac.to_float() + b.abs() + s * qmax * ai.to_float() + t)
+        g += group
+    CoarseTok(a: a, ga: ga, gb: gb, gt: gt, xs: xs, mg: mg)
+
+fn pack_coarse(xs List[List[float]], m QLin) Coarse
+    nt := xs.len()
+    n := xs[0].len()
+    ps := [coarse_tok(xs[t], m) par for t in 0..nt]
+    gpr := ps[0].ga.len()
+    mut a := List[u8]()
+    for p in ps
+        a.extend(p.a)
+    mut ga := List[float]()
+    mut gb := List[float]()
+    mut gt := List[float]()
+    mut sums := List[float]()
+    mut mg := List[float]()
+    for g in 0..gpr
+        for t in 0..nt
+            mg.push(ps[t].mg[g])
+            ga.push(ps[t].ga[g])
+            gb.push(ps[t].gb[g])
+            gt.push(ps[t].gt[g])
+            if m.fmt == FMT_MLX
+                sums.push(ps[t].xs[g])
+    mut gts := List[float]()
+    mut mag := List[float]()
+    mut xa := List[float]()
+    for p in ps
+        mut st := 0.0
+        mut sm := 0.0
+        mut sx := 0.0
+        for g in 0..gpr
+            st += p.gt[g]
+            sm += p.mg[g]
+        for v in p.xs
+            sx += v.abs()
+        gts.push(st)
+        mag.push(sm)
+        xa.push(sx)
+    Coarse(
+        xt: if m.fmt == FMT_MLX then bytes.from_list(a).block_i8(n) else b"",
+        x0: if m.fmt == FMT_MLX then [] else [bytes.from_list(p.a) for p in ps],
+        nt: nt,
+        ga: ga,
+        gb: gb,
+        gt: gt,
+        xs: sums,
+        mg: mg,
+        gts: gts,
+        mag: mag,
+        xa: xa,
+    )
+
+## What one task of the one-lane pass gives: per token the best lower bound
+## of its rows, and the rows whose upper bound reaches it with those bounds;
+## `bad` when a bound was not ordered.
+struct PickPart
+    floor List[float]
+    rows List[List[int]]
+    ups List[List[float]]
+    bad bool
+
+## Rows `r0` to `r1 - 1`'s bounds, `nt` tokens a row (upper, lower), into a
+## `PickPart`.
+fn part_of(bounds List[float], r0 int, r1 int, nt int) PickPart
+    mut floor := [bounds[2 * t + 1] for t in 0..nt]
+    mut bad := false
+    mut i := 0
+    for _r in r0..r1
+        for t in 0..nt
+            up := bounds[i]
+            lo := bounds[i + 1]
+            if not (up >= lo)
+                bad = true
+            if lo > floor[t]
+                floor[t] = lo
+            i += 2
+    mut rows := [List[int]() for _t in 0..nt]
+    mut ups := [List[float]() for _t in 0..nt]
+    i = 0
+    for r in r0..r1
+        for t in 0..nt
+            if bounds[i] >= floor[t]
+                rows[t].push(r)
+                ups[t].push(bounds[i])
+            i += 2
+    PickPart(floor: floor, rows: rows, ups: ups, bad: bad)
+
+## The one-lane pass on `rows_u4i8` (an MLX head with half-precision scales,
+## or their copies of a bf16 file's, `QLin.aux`):
+## the fold gives each row's one-lane value, and the deviation is at most the
+## row's largest `|scale|` times the input's `gts`.
+fn bounds_u4rows(d bytes, m QLin, hb HeadBound, r0 int, r1 int, cz Coarse) List[float]
+    gpr := m.cols / m.group
+    rb := m.cols / 2
+    nt := cz.nt
+    mut ys := List[float]()
+    if has_halves(m)
+        ys.rows_u4i8(
+            d[m.woff..m.woff + m.rows * rb],
+            m.aux[0],
+            m.aux[1],
+            cz.xt,
+            cz.ga,
+            cz.gb,
+            cz.xs,
+            rb,
+            m.group / 2,
+            r0,
+            r1,
+        )
+    else
+        ys.rows_u4i8(
+            d[m.woff..m.woff + m.rows * rb],
+            d[m.soff..m.soff + m.rows * gpr * 2],
+            d[m.boff..m.boff + m.rows * gpr * 2],
+            cz.xt,
+            cz.ga,
+            cz.gb,
+            cz.xs,
+            rb,
+            m.group / 2,
+            r0,
+            r1,
+        )
+    eps := [(hb.s_all * cz.mag[t] + 2.0 * hb.b_all * cz.xa[t]) * PICK_EPS for t in 0..nt]
+    mut bounds := List[float]()
+    mut i := 0
+    for r in r0..r1
+        sm := hb.smax.f32_le(4 * r)
+        for t in 0..nt
+            w := sm * cz.gts[t] + eps[t]
+            bounds.push(ys[i] + w)
+            bounds.push(ys[i] - w)
+            i += 1
+    bounds
+
+## The one-lane pass on `block_u4i8` with the fold here (an MLX head with
+## bf16 scales, which `rows_u4i8` does not read): `rows4`'s one-lane fold,
+## and the bounds of `bounds_u4rows`.
+fn bounds_block(
+    d bytes,
+    m QLin,
+    bf List[float],
+    hb HeadBound,
+    r0 int,
+    r1 int,
+    cz Coarse,
+) List[float]
+    gpr := m.cols / m.group
+    rb := m.cols / 2
+    nt := cz.nt
+    eps := [(hb.s_all * cz.mag[t] + 2.0 * hb.b_all * cz.xa[t]) * PICK_EPS for t in 0..nt]
+    mut out := List[int]()
+    mut bounds := List[float]()
+    mut acc := [0.0 for _t in 0..nt]
+    mut sat := m.soff + r0 * gpr * 2
+    mut bat := m.boff + r0 * gpr * 2
+    step := (SUMS_CALL / (nt * gpr)).max(1)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        out.block_u4i8(d[m.woff..m.woff + m.rows * rb], cz.xt, rb, m.group / 2, a, b)
+        tw := out.len() / ((b - a) * gpr)
+        mut o := 0
+        if nt == 1
+            # One token: the same chain on scalars.
+            for r in a..b
+                mut acc1 := 0.0
+                for g in 0..gpr
+                    acc1 += bf[d.u16_le(sat)] * (cz.ga[g] * out[o].to_float() + cz.gb[g])
+                        + bf[d.u16_le(bat)] * cz.xs[g]
+                    sat += 2
+                    bat += 2
+                    o += tw
+                w := hb.smax.f32_le(4 * r) * cz.gts[0] + eps[0]
+                bounds.push(acc1 + w)
+                bounds.push(acc1 - w)
+            a = b
+            continue
+        for r in a..b
+            for t in 0..nt
+                acc[t] = 0.0
+            mut q := 0
+            for _g in 0..gpr
+                s := bf[d.u16_le(sat)]
+                z := bf[d.u16_le(bat)]
+                for t in 0..nt
+                    acc[t] = acc[t]
+                        + (s * (cz.ga[q + t] * out[o + t].to_float() + cz.gb[q + t]) + z * cz.xs[q + t])
+                sat += 2
+                bat += 2
+                o += tw
+                q += nt
+            sm := hb.smax.f32_le(4 * r)
+            for t in 0..nt
+                w := sm * cz.gts[t] + eps[t]
+                bounds.push(acc[t] + w)
+                bounds.push(acc[t] - w)
+        a = b
+    bounds
+
+## The one-lane pass for one token on a GGUF head (Q4_0, Q8_0, Q6_K): a
+## row's one-plane sums from its format's kernel, folded here with each
+## group's `|scale|` times its `gt`.
+fn bounds_gguf(d bytes, m QLin, bf List[float], r0 int, r1 int, cz Coarse) List[float]
+    x := cz.x0[0]
+    q6 := m.fmt == FMT_Q6_K
+    mut s0 := List[int]()
+    mut sc := [0.0 for _i in 0..16]
+    mut bounds := List[float]()
+    for r in r0..r1
+        mut acc := 0.0
+        mut dev := 0.0
+        mut mag := 0.0
+        if q6
+            nsb := m.cols / 256
+            rb := nsb * Q6_BLOCK
+            off := m.woff + r * rb
+            ksums(mut s0, FMT_Q6_K, d, off, rb, x)
+            mut g := 0
+            for sb in 0..nsb
+                base := off + sb * Q6_BLOCK
+                k16_scales(mut sc, d, false, base, bf[d.u16_le(base + Q6_BLOCK - 2)])
+                for j in 0..16
+                    s := sc[j]
+                    sa := s.abs()
+                    acc = acc + s * (cz.ga[g] * s0[g].to_float() + cz.gb[g])
+                    dev = dev + sa * cz.gt[g]
+                    mag = mag + sa * cz.mg[g]
+                    g += 1
+        else
+            bs := gblock_bytes(m.fmt)
+            nb := m.cols / GBLOCK
+            rb := nb * bs
+            off := m.woff + r * rb
+            if m.fmt == FMT_Q4_0
+                s0.sums_q4_0(d[off..off + rb], x)
+            else
+                s0.sums_q8_0(d[off..off + rb], x)
+            mut sat := off
+            for g in 0..nb
+                s := bf[d.u16_le(sat)]
+                sa := s.abs()
+                acc = acc + s * (cz.ga[g] * s0[g].to_float() + cz.gb[g])
+                dev = dev + sa * cz.gt[g]
+                mag = mag + sa * cz.mg[g]
+                sat += bs
+        w := dev + mag * PICK_EPS
+        bounds.push(acc + w)
+        bounds.push(acc - w)
+    bounds
+
+## How a head picks: not at all (`PICK_FULL`: the full head and its largest
+## logit), by the one-lane pass on `rows_u4i8`, on `block_u4i8` with the fold
+## in AIL, or on a GGUF format's sums (one token).
+PICK_FULL := 0
+PICK_U4ROWS := 1
+PICK_U4BLOCK := 2
+PICK_GGUF := 3
+
+## Whether any part of decoding runs on the GPU (`--gpu-head`,
+## `--gpu-layers`, `--gpu-token`): picks then come from the full head.
+fn gpu_on(m Model) bool
+    if _h := m.dhead
+        return true
+    if _g := m.ghead
+        return true
+    if _l := m.dlay
+        return true
+    if _t := m.dtok
+        return true
+    false
+
+## The way `m`'s head picks for `nt` tokens. The exact head only: the 8-bit
+## activation mode's head input is already one lane, so a pick there could
+## only add work (a coarser cut runs the same kernel).
+fn pick_way(m Model, nt int) int
+    h := m.head
+    if not m.pick or m.act8 or h.accel or h.bias.len() > 0 or gpu_on(m)
+        return PICK_FULL
+    if h.cols / h.group > PICK_GROUPS or nt > 16
+        return PICK_FULL
+    if h.fmt == FMT_MLX
+        if h.bits != 4
+            return PICK_FULL
+        if m.hb.smax.len() == 0
+            return PICK_FULL
+        return if m.bf[0x3c00] == 1.0 or has_halves(h) then PICK_U4ROWS else PICK_U4BLOCK
+    if nt == 1 and (h.fmt == FMT_Q8_0 or h.fmt == FMT_Q6_K or h.fmt == FMT_Q4_0)
+        return PICK_GGUF
+    PICK_FULL
+
+fn pick_part(
+    d bytes,
+    h QLin,
+    bf List[float],
+    hb HeadBound,
+    way int,
+    r0 int,
+    r1 int,
+    cz Coarse,
+) PickPart
+    part_of(bounds_of(d, h, bf, hb, way, r0, r1, cz), r0, r1, cz.nt)
+
+## Rows `r0` to `r1 - 1`'s intervals by `way`, `cz.nt` tokens a row
+## (upper, lower).
+fn bounds_of(
+    d bytes,
+    h QLin,
+    bf List[float],
+    hb HeadBound,
+    way int,
+    r0 int,
+    r1 int,
+    cz Coarse,
+) List[float]
+    if way == PICK_U4ROWS
+        return bounds_u4rows(d, h, hb, r0, r1, cz)
+    if way == PICK_U4BLOCK
+        return bounds_block(d, h, bf, hb, r0, r1, cz)
+    bounds_gguf(d, h, bf, r0, r1, cz)
+
+## For normed head inputs `xs` (1 to 16), by `way` (not `PICK_FULL`): the
+## first largest element of the head times each, and the rows computed
+## exactly for it (all of them when the full head ran).
+fn picks_with(m Model, xs List[List[float]], way int)(List[int], List[int])
+    head_picks(m.d, m.head, m.bf, m.hb, xs, way)
+
+## `picks_with` for head `h` in `d`.
+fn head_picks(
+    d bytes,
+    h QLin,
+    bf List[float],
+    hb HeadBound,
+    xs List[List[float]],
+    way int,
+)(List[int], List[int])
+    nt := xs.len()
+    cz := pack_coarse(xs, h)
+    steps := (h.rows + PICK_ROWS - 1) / PICK_ROWS
+    parts := [
+        pick_part(d, h, bf, hb, way, i * PICK_ROWS, h.rows.min((i + 1) * PICK_ROWS), cz) par
+        for i in 0..steps
+    ]
+    mut bad := false
+    for p in parts
+        bad = bad or p.bad
+    mut picks := List[int]()
+    mut counts := List[int]()
+    for t in 0..nt
+        mut floor := parts[0].floor[t]
+        for p in parts
+            if p.floor[t] > floor
+                floor = p.floor[t]
+        mut keep := List[int]()
+        for p in parts
+            for j in 0..p.rows[t].len()
+                if p.ups[t][j] >= floor
+                    keep.push(p.rows[t][j])
+        mut tok := -1
+        if not bad and keep.len() * PICK_FALLBACK <= h.rows
+            mut ys := List[float]()
+            if h.fmt == FMT_MLX
+                pl := pack_planes(xs[t], h.group)
+                gs := group_sums(xs[t], h.group)
+                for r in keep
+                    rows4(mut ys, d, h, bf, r, r + 1, pl, gs)
+            else
+                gp := gpack(xs[t], h)
+                for r in keep
+                    gfmt_rows(mut ys, d, h, bf, r, r + 1, gp)
+            if ys.all(|y| y == y)
+                tok = keep[argmax(ys)]
+        if tok >= 0
+            picks.push(tok)
+            counts.push(keep.len())
+        else
+            picks.push(argmax(matvec(d, h, bf, xs[t])))
+            counts.push(h.rows)
+    (picks, counts)
+
+## The token greedy decoding picks after hidden state `x`:
+## `argmax(head_logits(m, x))`, from the one-lane pass and a few exact rows
+## where the head allows it.
+pub fn head_pick(m Model, x List[float]) int
+    way := pick_way(m, 1)
+    if way == PICK_FULL
+        return argmax(head_logits(m, x))
+    picks, _n := picks_with(m, [rms(x, m.norm, m.cfg.eps)], way)
+    picks[0]
+
+## `head_pick` for each of a few hidden states (at most `steps_max`), in one
+## one-lane pass over the head: `argmax` of each of `heads_logits`.
+pub fn heads_pick(m Model, hs List[List[float]]) List[int]
+    requires hs.len() > 0 and hs.len() <= steps_max(m.act8)
+    way := pick_way(m, hs.len())
+    if way == PICK_FULL
+        return [argmax(l) for l in heads_logits(m, hs)]
+    picks, _n := picks_with(m, [rms(x, m.norm, m.cfg.eps) for x in hs], way)
+    picks
+
+## For top-`k` sampling certified the same way (measured, not used): the
+## rows whose upper bound reaches the `k`-th largest lower bound, which hold
+## every token the top `k` keep. One token, every row's interval.
+fn topk_rows(m Model, hx List[float], way int, k int) int
+    h := m.head
+    cz := pack_coarse([hx], h)
+    steps := (h.rows + PICK_ROWS - 1) / PICK_ROWS
+    parts := [
+        bounds_of(m.d, h, m.bf, m.hb, way, i * PICK_ROWS, h.rows.min((i + 1) * PICK_ROWS), cz) par
+        for i in 0..steps
+    ]
+    mut los := List[float]()
+    for p in parts
+        mut i := 1
+        while i < p.len()
+            los.push(p[i])
+            i += 2
+    los.sort()
+    floor := los[los.len() - k]
+    mut n := 0
+    for p in parts
+        mut i := 0
+        while i < p.len()
+            if p[i] >= floor
+                n += 1
+            i += 2
+    n
+
+## One token's pick by `way` and the rows computed exactly for it.
+fn pick_one(m Model, x List[float], hx List[float], way int)(int, int)
+    if way == PICK_FULL
+        return (head_pick(m, x), m.head.rows)
+    ps, ks := picks_with(m, [hx], way)
+    (ps[0], ks[0])
+
+## The picks against the full head on the real head inputs of a greedy
+## generation of `n` tokens after `prompt` (the full head chooses each next
+## token): equal picks, exact rows a pick, and the time of each, the best of
+## `reps` a state; then five states a pass (`heads_pick` against
+## `heads_logits`), and a made-up input with flat logits (the worst case).
+pub fn check_picks(m Model, prompt List[int], n int, reps int) List[str]
+    h := m.head
+    way := pick_way(m, 1)
+    names := [
+        "full head",
+        "one lane on rows_u4i8",
+        "one lane on block_u4i8",
+        "one lane on the GGUF sums",
+    ]
+    mut lines := ["head: {fmt_name(h.fmt)}, {h.rows} rows, {names[way]}"]
+    mut c := new_cache(m)
+    mut x := feed_hidden(m, mut c, prompt).last() else return ["empty prompt"]
+    mut states := List[List[float]]()
+    mut same := 0
+    mut same2 := 0
+    mut rows := List[int]()
+    mut full_ns := 0
+    mut pick_ns := 0
+    mut block_ns := 0
+    mut top50 := List[int]()
+    for _i in 0..n
+        hx := rms(x, m.norm, m.cfg.eps)
+        mut want := -1
+        mut bf := 1000000000000
+        mut bp := 1000000000000
+        mut bb := 1000000000000
+        mut got := -2
+        mut k := 0
+        mut g2 := -2
+        for _r in 0..reps
+            t0 := time.mono_ns()
+            want = argmax(matvec(m.d, h, m.bf, hx))
+            t1 := time.mono_ns()
+            g1, k1 := pick_one(m, x, hx, way)
+            got = g1
+            k = k1
+            t2 := time.mono_ns()
+            bf = bf.min(t1 - t0)
+            bp = bp.min(t2 - t1)
+            if way == PICK_U4ROWS
+                t3 := time.mono_ns()
+                ps, _ks := picks_with(m, [hx], PICK_U4BLOCK)
+                g2 = ps[0]
+                bb = bb.min(time.mono_ns() - t3)
+        if got == want
+            same += 1
+        if g2 == want
+            same2 += 1
+        full_ns += bf
+        pick_ns += bp
+        block_ns += bb
+        rows.push(k)
+        if way != PICK_FULL
+            top50.push(topk_rows(m, hx, way, 50))
+        states.push(x)
+        if m.cfg.eos.contains(want)
+            break
+        x = step_hidden(m, mut c, want)
+    ns := states.len()
+    rows.sort()
+    mut total := 0
+    for k in rows
+        total += k
+    lines.push("states: {ns}, equal picks: {same}")
+    lines.push("exact rows a pick: median {rows[ns / 2]}, mean {total / ns}, most {rows[ns - 1]}")
+    lines.push("full head: {full_ns / ns / 1000} us a state; pick: {pick_ns / ns / 1000} us ({pick_ns * 100 / full_ns} %)")
+    if top50.len() > 0
+        top50.sort()
+        lines.push("top-50 sampling certified the same way would need exact rows: median {top50[ns / 2]}, most {top50[ns - 1]}")
+    if way == PICK_U4ROWS
+        lines.push("one lane on block_u4i8 (the bf16 path): equal picks {same2}, {block_ns / ns / 1000} us ({block_ns * 100 / full_ns} %)")
+    k5 := 5.min(steps_max(m.act8))
+    mut f5 := 0
+    mut p5 := 0
+    mut s5 := 0
+    mut n5 := 0
+    while n5 + k5 <= ns
+        hs := states[n5..n5 + k5]
+        mut bf := 1000000000000
+        mut bp := 1000000000000
+        mut eq := 0
+        for _r in 0..reps
+            t0 := time.mono_ns()
+            want := [argmax(l) for l in heads_logits(m, hs)]
+            t1 := time.mono_ns()
+            got := heads_pick(m, hs)
+            t2 := time.mono_ns()
+            bf = bf.min(t1 - t0)
+            bp = bp.min(t2 - t1)
+            eq = 0
+            for t in 0..k5
+                if got[t] == want[t]
+                    eq += 1
+        s5 += eq
+        f5 += bf
+        p5 += bp
+        n5 += k5
+    lines.push("{k5} states a pass: {n5} states, equal picks {s5}; heads_logits {f5 * k5 / n5.max(1) / 1000} us a pass, heads_pick {p5 * k5 / n5.max(1) / 1000} us ({p5 * 100 / f5.max(1)} %)")
+    # A made-up input: flat logits, many rows survive, the full head runs.
+    xf := [(0.37 * i.to_float()).sin() * (1.0 + (i % 7).to_float()) for i in 0..m.cfg.dim]
+    hf := rms(xf, m.norm, m.cfg.eps)
+    mut ff := 1000000000000
+    mut pf := 1000000000000
+    mut wf := -1
+    mut gf := -2
+    mut kf := 0
+    for _r in 0..reps
+        t0 := time.mono_ns()
+        wf = argmax(matvec(m.d, h, m.bf, hf))
+        t1 := time.mono_ns()
+        g1, k1 := pick_one(m, xf, hf, way)
+        gf = g1
+        kf = k1
+        t2 := time.mono_ns()
+        ff = ff.min(t1 - t0)
+        pf = pf.min(t2 - t1)
+    lines.push("flat logits (made-up input): equal {gf == wf}, exact rows {kf}, full head {ff / 1000} us, pick {pf / 1000} us ({pf * 100 / ff} %)")
+    # The worst case: a zero input ties every row, all survive and the full
+    # head runs after the one-lane pass.
+    z := [0.0 for _i in 0..m.cfg.dim]
+    mut fz := 1000000000000
+    mut pz := 1000000000000
+    mut kz := 0
+    mut eqz := true
+    for _r in 0..reps
+        t0 := time.mono_ns()
+        wz := argmax(matvec(m.d, h, m.bf, z))
+        t1 := time.mono_ns()
+        g1, k1 := pick_one(m, z, z, way)
+        t2 := time.mono_ns()
+        eqz = g1 == wz
+        kz = k1
+        fz = fz.min(t1 - t0)
+        pz = pz.min(t2 - t1)
+    lines.push("all logits tied (zero input): equal {eqz}, exact rows {kz}, full head {fz / 1000} us, pick {pz / 1000} us ({pz * 100 / fz} %)")
+    lines
+
+## Spiky made-up inputs: a few large inputs a group, so that one row stands out.
+fn test_inputs(nt int, cols int) List[List[float]]
+    [
+        [
+            (1.7 * c.to_float() + 0.37 * t.to_float()).sin()
+                * (1.0 + (c % (t + 2)).to_float() * 40.0)
+            for c in 0..cols
+        ]
+        for t in 0..nt
+    ]
+
+## Every way of a 4-bit MLX head picks what `matvec` and `argmax` pick, one
+## input at a time and twelve in one pass, from few exact rows; a zero input
+## (every logit tied) runs the full head and picks row 0.
+@test fn mlx_picks_match_full_head()
+    d, m0 := test_layer(700, 96, 4)
+    mut m := m0
+    m.bias = []
+    xt := test_inputs(12, 96)
+    # bf16 scales with half-precision copies (`half_scales`) take `rows_u4i8` too.
+    mut mh := m
+    mh.aux = half_scales(d, m, bf16_half_table())
+    assert_eq(mh.aux.len(), 2)
+    for v in 0..3
+        f16 := v == 1
+        m = if v == 2 then mh else m0
+        m.bias = []
+        bf := if f16 then f16_table() else bf16_table()
+        hb := head_bound(d, m, bf)
+        assert(hb.smax.len() > 0)
+        ys := [matvec(d, m, bf, x) for x in xt]
+        ways := if v == 0 then [PICK_U4BLOCK] else [PICK_U4BLOCK, PICK_U4ROWS]
+        for way in ways
+            all, ns := head_picks(d, m, bf, hb, xt, way)
+            mut fewer := 0
+            for t in 0..12
+                one, n1 := head_picks(d, m, bf, hb, [xt[t]], way)
+                assert_eq(one[0], argmax(ys[t]))
+                assert_eq(all[t], one[0])
+                assert_eq(ns[t], n1[0])
+                if n1[0] * PICK_FALLBACK <= m.rows
+                    fewer += 1
+            assert(fewer > 6)
+            zero, nz := head_picks(d, m, bf, hb, [[0.0 for _c in 0..96]], way)
+            assert_eq(zero[0], 0)
+            assert_eq(nz[0], m.rows)
+
+## A Q8_0, Q4_0 and Q6_K head picks what `matvec` and `argmax` pick.
+@test fn gguf_picks_match_full_head()
+    bf := f16_table()
+    cols := 256
+    rows := 400
+    xt := test_inputs(8, cols)
+    for fmt in [FMT_Q8_0, FMT_Q4_0, FMT_Q6_K]
+        mut raw := List[u8]()
+        mut s := 11 + fmt
+        for r in 0..rows
+            if fmt == FMT_Q6_K
+                for _k in 0..208
+                    s = (s * 1103515245 + 12345) % 2147483648
+                    raw.push(((s >> 16) & 255).to_u8())
+                raw.push_u16_le(0x3000 + 64 * (r % 7))
+            else
+                for g in 0..cols / GBLOCK
+                    raw.push_u16_le(0x3800 + 16 * ((r + g) % 9))
+                    for _k in 0..gblock_bytes(fmt) - 2
+                        s = (s * 1103515245 + 12345) % 2147483648
+                        raw.push(((s >> 16) & 255).to_u8())
+        d := bytes.from_list(raw)
+        m := QLin(
+            woff: 0,
+            soff: 0,
+            boff: 0,
+            rows: rows,
+            cols: cols,
+            bits: if fmt == FMT_Q8_0 then 8 else 4,
+            group: ggroup(fmt),
+            bias: [],
+            accel: false,
+            act8: false,
+            fmt: fmt,
+            aux: [],
+        )
+        mut fewer := 0
+        for x in xt
+            got, n := head_picks(d, m, bf, no_head_bound(), [x], PICK_GGUF)
+            assert_eq(got[0], argmax(matvec(d, m, bf, x)))
+            if n[0] * PICK_FALLBACK <= rows
+                fewer += 1
+        assert(fewer > 4)

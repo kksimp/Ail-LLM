@@ -203,7 +203,7 @@ bit-identical halves a 4-bit model.
 | 3 | Speculation with the real seeded sampler replayed over the block | a | sampling is exact too; drafts from the previous completion, or from the inexact GPU path verified exactly | built (`spec.ail`); GPU drafter later |
 | 4 | Several sequences in one block, each independent of its batch-mates | a | 3 to 4x total tokens a second from about 8 streams on a CPU (estimate from 62 against 246 ms a token) | next after the block's fixed cost falls |
 | 5 | Grammar engine: forced tokens are appended with no head product; a few thousand legal tokens need only those head rows | a for greedy; a for sampling when the mask is first | head share (13% here, 1 to 6% for other vocabularies) and one step per forced token | with EDGE idea 3 |
-| 6 | Certified head: a narrow-activation pass plus a bound | a for what the sampler reads | at most half the head; greedy needs 1 to 2 exact rows of 20,000 | after kksimp/ail#1629 |
+| 6 | Certified head: a narrow-activation pass plus a bound | a for what the sampler reads | greedy: one `i8` lane, then median 1 to 2 exact rows of 151,936 (most 478 on 990 real states); 67% of a head for one token, 50% for five on x86 (f16 MLX), 78 to 85% on GGUF Q6_K and Q8_0 heads | greedy built, on by default (`src/llm/pick.ail`); top-50 sampling would need a median of 2,000 to 4,300 exact rows from one lane (180 to 500 on GGUF): not built |
 | 7 | Counter-based random numbers per position | r | sampled output independent of batching | small |
 
 Rejected, each with a counterexample or a measurement: attention pruning (exact only when

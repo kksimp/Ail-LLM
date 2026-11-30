@@ -85,6 +85,23 @@ Hugging Face's order: repetition penalty (over the prompt and the output), tempe
 top-k, top-p, min-p. Random numbers are xoshiro256** seeded through splitmix64, so a seed
 gives the same tokens everywhere; with no `--seed` the clock picks one and it is printed.
 
+Greedy decoding with no repeat penalty needs only the largest logit, so the generation loop
+asks for the pick alone (`head_pick`, `heads_pick` in `src/llm/pick.ail`) and the exact head
+computes only the rows that can hold it. Each group's exact 22-bit inputs are cut to one
+`i8` lane, which gives every row a sound interval around its exact value (integer
+arithmetic on the planes, plus a float-rounding margin); only rows whose upper bound reaches
+the best lower bound are computed exactly, by the head's own kernel, and the first largest
+of them is `argmax(head_logits)`, ties included. More than an eighth of the rows left, a
+bound that is not ordered or an exact value that is a NaN runs the full head. It covers
+4-bit MLX heads (half-precision scales, or a bf16 file's half-precision copies, on
+`rows_u4i8`; bf16 scales without copies on `block_u4i8`) and Q4_0,
+Q8_0 and Q6_K GGUF heads for one token; with `--act 8` (whose head input is already one
+lane), `--gpu-head`, `--gpu-layers`, `--gpu-token`, a head bias, sampling, a penalty, or
+GGUF passes of several tokens the full head runs. In `serve --http` a shared pass takes the
+picks when every request in it is greedy with no penalty, else every token's logits. `--full-head` turns it off for comparison (the same tokens).
+`./run.sh picks MODEL_DIR PROMPT [-n N] [--chat] [--act 8] [--reps R]` checks the picks
+against the full head on the head inputs of a real generation and times both.
+
 `--chat` renders the prompt with the model's chat template (`chat_template.jinja`, or
 `chat_template` in `tokenizer_config.json`), with `--system TEXT` as the system message.
 There is no Jinja engine: the ChatML family (a template that writes `<|im_start|>`) is
@@ -115,6 +132,18 @@ layer and the head alone, best of REPS (ns a row, and the total for one token), 
 token and one layer's parts outside the products, with attention over N positions (default
 64; past 64 the keys and values are made up) on the cache of `--kv` (default f16, as
 generation). It is steadier than a whole generation, so use it to compare kernel changes.
+Its line `the fold of the sums` says where the layers' and the head's 4-bit products fold
+their sums: in the kernel (`rows_u4i8`) or in AIL.
+
+**bf16 scales.** `rows_u4i8` reads half-precision scales only. For an MLX file whose scales
+and biases are bf16, `load` copies them to half precision, matrix by matrix, when every
+value converts exactly (a bf16 number has 8 significant bits and a half 11, so only values
+under 2^-24 with bits below it, over 65,504, or NaN do not; such a matrix keeps the fold in
+AIL), and the layers and the head then fold in the kernel with the numbers of the file: the
+same bits. The copies cost 1/9 of the 4-bit matrices' bytes, about 96 MB for a 1.5B model
+(81 MB the layers, 15 MB the head), and about 80 ms of load. `--bf16-fold ail` (run,
+`picks`, `kernels`, `blocks`) drops them and folds in AIL, for comparing. With
+`--gpu-token` the device holds its own halves and the CPU copies are dropped.
 
 The first run with a `tokenizer.json` reads it and caches the tokenizer as a flat table in
 `$XDG_CACHE_HOME/ail-llm` (else `~/.cache/ail-llm`, else `ail-llm` in the temporary
@@ -277,7 +306,11 @@ tokens with a right draft took 12.6 s against 30.9 s, and 25.2 s with a draft ri
 the first half. A block has a fixed cost of several steps today, so a caller's draft goes
 in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of one pass
 over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
-head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)).
+head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)). With half-precision
+scales (or a bf16 file's copies, above) such a pass folds every matrix's sums in AIL's
+`rows_u4i8` for all its tokens in one call (the expressions and order of the fold it
+replaces, so the same bits; bf16 scales without copies keep the fold in `scale_rows`), and greedy decoding takes the pass's picks from one one-lane head pass
+(`heads_pick`) instead of every token's logits.
 
 Repeats are found through an index of every 3 tokens of the prompt and output, and of
 reference text that is drafted from but never fed, so it costs no prompt time:
@@ -296,11 +329,38 @@ from the match length (a match of 16 tokens is a copy) and the record of recent 
 drafted or not, and the costs are timed on the machine as it runs (a table is only the
 prior; every 64th likely guess left out for dear passes is fed to time them again). Drafts
 from shorter matches may lose at most 2% of the tokens chosen and two steps, net, over a
-generation. `./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]` runs 12 editor
+generation. `./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]` runs 14 editor
 prompts both ways, checks the ids are identical and prints tok/s, drafted and chosen tokens
 and a load-independent estimate; stderr's `pass sizes:` and `pass costs:` lines show the
 passes fed and their timed costs. `AIL_LLM_PASS_SCALE=150` (testing only) makes
 multi-token passes 1.5x dearer.
+
+Drafts also come from the output's form ([src/llm/forms.ail](src/llm/forms.ail)), with
+the same policy and a record and loss budget of their own, and only with drafts on
+(`--no-lookup` turns every source but a caller's `--draft` off):
+
+- **Skeleton repeats**: a line is cut into fixed tokens (punctuation, spaces, the newline)
+  and runs of word tokens. The line being written is matched to the most recent earlier
+  line of its shape so far (the one whose line before matches the line before it best:
+  in records that span lines, the line after the same field), and its next tokens are
+  drafted up to the first run of words that the line of that shape before it does not
+  repeat: list items, table rows, JSON records with other values. In a run of words the
+  guess that the run ends there is its own class (`hole`), right less often.
+- **Indentation**: after a newline, the leading whitespace tokens of an earlier line of
+  the expected width: the previous line's, changed as it changed last after a line ending
+  in the same punctuation or starting with the same token.
+- **A declared format**: `--draft-template TEXT` (server: `"draft_template"`) is the
+  expected output with holes `{?}`; `--draft-schema FILE` (server: `"response_format":
+  {"type": "json_schema", "json_schema": {"schema": ..}}`) a JSON schema, whose keys are
+  drafted in order as the output reaches them (whitespace skipped; a top-level array's
+  item keys repeat). The format is never enforced: the sampler is not constrained.
+
+The guess that promises the most tokens a step is fed, but a guess from repeats that is
+fed keeps its place; the others are followed as the model chooses, for their records.
+`drafts:` on stderr and `replay`'s `by class:` give chosen/drafted tokens per class.
+`python3 tools/draftbench/replay.py BIN MODEL_DIR DIR [--base OLD_BIN]` replays saved plain
+runs (`draftbench.py --save DIR`) with no model; `AIL_LLM_FORMS=0` (testing only) turns
+the form's guesses off.
 
 ## Memo files
 

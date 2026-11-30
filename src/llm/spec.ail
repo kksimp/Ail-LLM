@@ -27,6 +27,11 @@ use std.time
 # length and the record of recent guesses, against the cost of a pass of that
 # many tokens, timed on the machine as it runs (`PassCosts`). Drafts from
 # short matches may lose at most `BUDGET`% and two steps, net (`Spec.budget`).
+#
+# With `GenOpts.lookup`, guesses from the output's form (forms.ail: skeleton
+# repeats, indentation, a declared format) are weighed by the same gain, each
+# class with its own record; the guess that promises the most is fed, and the
+# others are recorded as if guessed (`Spec.alts`), so their records stay true.
 
 ## The shortest and longest run of recent tokens `lookup` matches. A match
 ## of `MATCH_MAX` is a copy (`Spec.chance`).
@@ -80,6 +85,15 @@ BUDGET_BASE := 200
 ## drafting. And how much of the record a guess keeps, in 1/16ths (the
 ## record fades over about 16 guesses).
 PRIOR_WEIGHT := 32
+
+## The prior chance of a guess from the form, in 1/100ths, by class
+## (forms.ail `CLASSES`; the first two are `chance`'s), tuned on replays of
+## tools/draftbench's prompts.
+FORM_PRIOR := [0, 0, 50, 40, 60, 80]
+
+## The classes counted in `Generation.by_drafted`: forms.ail's, then a caller's draft.
+pub SOURCES := ["repeat", "copy", "skeleton", "hole", "indent", "format", "caller"]
+CLS_CALLER := 6
 COPY_WEIGHT := 256
 KEEP := 15
 
@@ -323,6 +337,9 @@ struct Spec
     toks List[int]
     hidden List[List[float]]
     logits List[List[float]]
+    ## The picks after each token of a pass when the loop asks for picks
+    ## alone (`Spec.feed_next`, `heads_pick`), in place of `logits`.
+    picks List[int]
     at int
     base int
     size int
@@ -379,14 +396,43 @@ struct Spec
     ## one of them.
     net int
     flight int
+    ## The same for guesses from the form, which have their own budget so
+    ## that their losses never stop drafts from repeats; whether the pass in
+    ## flight is one of them.
+    net_form int
+    flight_form bool
     ## Passes fed by `next`, by the number of tokens in each: `sizes[k]`.
     sizes List[int]
+    ## Guesses from the output's form (forms.ail), the tokenizer that gives
+    ## them each token's bytes (none: no guesses from the form), the guesses
+    ## not fed this pass, the class of the drafted tokens in flight (-1:
+    ## none), and drafted and chosen tokens by class (`SOURCES`).
+    forms Forms
+    tk Tokenizer?
+    alts List[Guess]
+    t_cls int
+    by_drafted List[int]
+    by_accepted List[int]
 
-fn new_spec(o GenOpts, prompt List[int]) Spec
+## A guess not fed, followed as the model chooses: its tokens, how many were
+## chosen, whether one was refused, its class.
+struct Guess
+    toks List[int]
+    at int
+    miss bool
+    cls int
+
+## The drafting state for a generation after `prompt`; `tk` none: no
+## guesses from the output's form.
+fn new_spec(o GenOpts, prompt List[int], tk Tokenizer?) Spec
     mut hist := new_index()
+    mut forms := new_forms(o.template)
     if o.lookup
         for t in prompt
             hist.add(t)
+        if k := tk
+            for t in prompt
+                forms.see(t, token_bytes(k, t), false)
     Spec(
         draft: o.draft,
         on_draft: not o.draft.is_empty(),
@@ -397,6 +443,7 @@ fn new_spec(o GenOpts, prompt List[int]) Spec
         toks: [],
         hidden: [],
         logits: [],
+        picks: [],
         at: 0,
         base: 0,
         size: DRAFT_MIN,
@@ -424,12 +471,20 @@ fn new_spec(o GenOpts, prompt List[int]) Spec
         guess: [],
         g_at: 0,
         g_miss: false,
-        hit: [0, 0],
-        off: [0, 0],
+        hit: [0 for _ in 0..CLASSES.len()],
+        off: [0 for _ in 0..CLASSES.len()],
         g_copy: 0,
         net: 0,
         flight: 0,
+        net_form: 0,
+        flight_form: false,
         sizes: [],
+        forms: forms,
+        tk: if o.lookup and env.get("AIL_LLM_FORMS") != "0" then tk else none,
+        alts: [],
+        t_cls: -1,
+        by_drafted: [0 for _ in 0..SOURCES.len()],
+        by_accepted: [0 for _ in 0..SOURCES.len()],
     )
 
 ## The source `src` of a lookup draft.
@@ -550,60 +605,83 @@ fn Spec.chance(self, n int) int
     prior := (50 + 3 * n).min(88)
     (prior * PRIOR_WEIGHT + self.hit[0] * 100) / (PRIOR_WEIGHT + self.off[0])
 
+## The chance, in 1/100ths, that a token of a guess of class `cls`
+## (forms.ail `CLASSES`) is chosen; `n` is a repeat's match length.
+fn Spec.chance_of(self, cls int, n int) int
+    if cls <= 1
+        return self.chance(n)
+    (FORM_PRIOR[cls] * PRIOR_WEIGHT + self.hit[cls] * 100) / (PRIOR_WEIGHT + self.off[cls])
+
 ## How many of `avail` tokens guessed from a match of `n` to feed: the count
 ## that promises the most tokens a step, (1 + p + p^2 + ... + p^d) / cost(1 + d)
 ## for chance p each, when that clears `GAIN_MIN`; else none.
 fn Spec.draft_len(self, costs ref PassCosts, n int, avail int, act8 bool) int
-    pc := self.chance(n)
+    cls := if n >= MATCH_MAX then 1 else 0
+    d, _ := self.gain(costs, cls, n, avail, act8)
+    d
+
+## `draft_len` for a guess of class `cls`, and the tokens a step it promises.
+fn Spec.gain(self, costs ref PassCosts, cls int, n int, avail int, act8 bool)(int, float)
+    pc := self.chance_of(cls, n)
     p := pc.to_float() / 100.0
+    # In a run of words the first token guesses that the run ends; the rest
+    # are fixed tokens.
+    later := if cls == CLS_HOLE then self.chance_of(CLS_SKEL, 0).to_float() / 100.0 else p
     mut best := 0
     mut best_r := GAIN_MIN.to_float() / 100.0
     mut e := 1.0
     mut pk := 1.0
     for d in 1..avail + 1
         # A drafted token after a chosen one extends the match.
-        pk *= if d == 1 then p else self.chance(n + d - 1).to_float() / 100.0
+        pk *= if d
+            == 1 then p elif cls
+            <= 1 then self.chance(n + d - 1).to_float() / 100.0 else later
         e += pk
         r := e * 100.0 / pass_cost(costs, 1 + d, act8).to_float()
         if r > best_r
             best = d
             best_r = r
-    if best == 0 and pc >= 90
+    if best == 0 and pc >= 90 and cls <= 1
         # A likely guess refused for dear passes: now and then feed it
         # anyway, to time the passes again.
         costs.skipped += 1
         if costs.skipped >= PROBE_EVERY
             costs.skipped = 0
-            return avail
-    best
+            return (avail, best_r)
+    (best, best_r)
 
 ## `dl` cut so that drafts from matches shorter than `MATCH_MAX` lose at most
 ## `BUDGET`% of the tokens chosen so far and two steps, net, over the
 ## generation, whatever `chance` says: a pass is counted lost in full until
 ## its tokens are chosen.
-fn Spec.budget(mut self, costs ref PassCosts, dl int, act8 bool) int
-    if self.src_n >= MATCH_MAX
+fn Spec.budget(mut self, costs ref PassCosts, dl int, act8 bool, cls int) int
+    if cls == 1
         return dl
     allow := BUDGET * self.n_out + BUDGET_BASE
+    net := if cls >= CLS_SKEL then self.net_form else self.net
     mut d := dl
-    while d > 0 and self.net - (pass_cost(costs, 1 + d, act8) - 100) < -allow
+    while d > 0 and net - (pass_cost(costs, 1 + d, act8) - 100) < -allow
         d -= 1
     if d > 0
         self.flight = pass_cost(costs, 1 + d, act8)
+        self.flight_form = cls >= CLS_SKEL
     d
 
 ## `budget` for a draft of `dl` tokens in a shared pass (engine.ail), where
 ## each drafted token costs `slot` (1/100ths of a step) on top of the pass
 ## the stream's chosen token rides in anyway.
 fn Spec.budget_shared(mut self, dl int, slot int) int
-    if dl == 0 or self.src < 0 or self.src_n >= MATCH_MAX
+    cls := self.t_cls
+    if dl == 0 or cls < 0 or cls == 1 or cls == CLS_CALLER
         return dl
     allow := BUDGET * self.n_out + BUDGET_BASE
+    net := if cls >= CLS_SKEL then self.net_form else self.net
     mut d := dl
-    while d > 0 and self.net - d * slot < -allow
+    while d > 0 and net - d * slot < -allow
         d -= 1
     if d > 0
         self.flight = 100 + d * slot
+        self.flight_form = cls >= CLS_SKEL
     d
 
 ## The cost of a pass of `k` tokens of several streams, in 1/100ths of a
@@ -632,6 +710,14 @@ fn Spec.take(mut self, nxt int) bool
     self.n_out += 1
     if self.lookup
         self.hist.add(nxt)
+    if tk := self.tk
+        self.forms.see(nxt, token_bytes(tk, nxt), true)
+    for mut a in self.alts
+        if not a.miss and a.at < a.toks.len()
+            if a.toks[a.at] == nxt
+                a.at += 1
+            else
+                a.miss = true
     mut left_src := false
     if self.g_at < self.guess.len() and not self.g_miss
         if self.guess[self.g_at] == nxt
@@ -642,6 +728,8 @@ fn Spec.take(mut self, nxt int) bool
     if self.at < self.toks.len() and self.toks[self.at] == nxt
         self.at += 1
         self.accepted += 1
+        if self.t_cls >= 0
+            self.by_accepted[self.t_cls] += 1
         return true
     if self.sync_left > 0
         self.sync_left -= 1
@@ -656,20 +744,36 @@ fn Spec.take(mut self, nxt int) bool
         self.sync_n = (self.src_n + self.g_at).min(MATCH_MAX)
     false
 
+## Adds a guess of class `c` to the record: `at` of its tokens chosen, and
+## one refused when `miss`.
+fn Spec.record(mut self, c int, at int, miss bool)
+    tested := at + (if miss then 1 else 0)
+    self.hit[c] = self.hit[c] * KEEP / 16 + 16 * at
+    self.off[c] = self.off[c] * KEEP / 16 + 16 * tested
+
 ## Ends the block (the model chose its drafted tokens up to `at`), counts
 ## what a budgeted pass gained, and adapts the next block's size.
 fn Spec.reset(mut self)
     self.follow_src = -1
     if self.flight > 0
-        self.net += 100 * (1 + self.at) - self.flight
+        if self.flight_form
+            self.net_form += 100 * (1 + self.at) - self.flight
+        else
+            self.net += 100 * (1 + self.at) - self.flight
         self.flight = 0
     if not self.toks.is_empty()
         if self.at == self.toks.len()
             self.size = (self.size * 2).min(DRAFT_MAX)
-            if self.src >= 0
+            if self.src >= 0 and self.t_cls <= 1
                 self.follow_src = self.src
                 self.follow_at = self.next_at[self.at - 1]
                 self.follow_n = (self.src_n + self.at).min(MATCH_MAX)
+            elif self.src >= 0 and self.g_at >= self.at and self.g_at <= self.next_at.len()
+                # A guess from the form was fed, and the source's guess
+                # held the same tokens: follow the source on from there.
+                self.follow_src = self.src
+                self.follow_at = self.next_at[self.g_at - 1]
+                self.follow_n = (self.src_n + self.g_at).min(MATCH_MAX)
         elif self.at * 4 < self.toks.len()
             self.size = DRAFT_MIN
     if self.learnt and self.g_at == 0 and not self.guess.is_empty()
@@ -680,6 +784,7 @@ fn Spec.reset(mut self)
     self.toks = []
     self.hidden = []
     self.logits = []
+    self.picks = []
     self.at = 0
 
 ## Drops what is left of the block: the cache keeps only the chosen tokens.
@@ -690,64 +795,130 @@ fn Spec.drop(mut self, mut c Cache)
 
 ## After a chosen token that was not drafted (the block is reset), the draft
 ## to feed behind it, of at most `left - 1` tokens, and whether it rides in one
-## pass (a draft from repeats) rather than a block (a caller's long draft).
-## A guess from repeats is fed only as far as it is expected to pay.
+## pass (a draft from repeats or the form) rather than a block (a caller's
+## long draft). A guess is fed only as far as it is expected to pay.
 fn Spec.plan(mut self, left int, costs ref PassCosts, act8 bool)(List[int], bool)
     short := not (self.on_draft and self.n_out < self.draft.len())
     cap := if short then (if act8 then SHORT_MAX8 else SHORT_MAX) - 1 else self.size.min(CHUNK - 1)
-    d := self.offer(left, cap, short)
-    dl := if short and self.src >= 0 and not d.is_empty()
-        self.budget(costs, self.draft_len(costs, self.src_n, d.len(), act8), act8)
-    else
-        d.len()
+    d, gl := self.offer(left, cap, short, costs, act8)
+    dl := if gl >= 0 then self.budget(costs, gl, act8, self.t_cls) else d.len()
     (self.choose(d, dl), short)
 
-## The first half of `plan`: learns from the last guess and proposes the
-## next draft, at most `cap` tokens and `left - 1`; a guess from repeats when
-## `short` is recorded for learning (`guess`) whether it is fed or not.
-fn Spec.offer(mut self, left int, cap int, short bool) List[int]
+## The first half of `plan`: learns from the last guesses and proposes the
+## next draft, at most `cap` tokens and `left - 1`, with the count of it
+## that promises the most tokens a step (`gain`; -1: a caller's draft or no
+## guess, fed whole). When `short`, the guesses from repeats and from the
+## output's form (forms.ail) compete: the one that promises the most is
+## offered (its class in `t_cls`), and the others are followed for their
+## records (`alts`); the guess from repeats is recorded for learning
+## (`guess`) whether it is fed or not.
+fn Spec.offer(
+    mut self,
+    left int,
+    cap int,
+    short bool,
+    costs ref PassCosts,
+    act8 bool,
+)(List[int], int)
     if not self.guess.is_empty()
-        tested := self.g_at + (if self.g_miss then 1 else 0)
-        c := self.g_copy
-        self.hit[c] = self.hit[c] * KEEP / 16 + 16 * self.g_at
-        self.off[c] = self.off[c] * KEEP / 16 + 16 * tested
+        self.record(self.g_copy, self.g_at, self.g_miss)
+    for a in self.alts
+        self.record(a.cls, a.at, a.miss)
+    self.alts = []
     self.guess = []
     self.g_at = 0
     self.g_miss = false
-    d := self.propose(self.n_out, (left - 1).min(cap))
+    k := (left - 1).min(cap)
+    d := self.propose(self.n_out, k)
+    self.t_cls = if short then -1 else CLS_CALLER
+    mut cands := List[FormGuess]()
     if short and self.src >= 0 and not d.is_empty()
-        self.guess = d
-        self.g_copy = if self.src_n >= MATCH_MAX then 1 else 0
-    d
+        cands.push(FormGuess(toks: d, cls: if self.src_n >= MATCH_MAX then 1 else 0))
+    if short and self.lookup and self.tk != none
+        cands.extend(self.forms.guesses(k))
+    if cands.is_empty()
+        return (d, -1)
+    # The guess that promises the most tokens a step; the others are
+    # followed for their records.
+    mut bi := 0
+    mut bl := 0
+    mut br := 0.0
+    for i in 0..cands.len()
+        c := cands[i]
+        dl, r := self.gain(costs, c.cls, self.src_n, c.toks.len(), act8)
+        # A guess from repeats that is fed stays first: it keeps the
+        # place in its source (`follow`, `resync`).
+        # A declared format comes before a repeat.
+        if i == 0
+            or (dl > 0 and (bl == 0 or (r > br and (cands[bi].cls >= CLS_SKEL or (c.cls == CLS_FORMAT and cands[bi].cls == 0)))))
+            bi = i
+            bl = dl
+            br = r
+    # The guess from repeats stays the one followed for its source
+    # (`take`, `resync`) even when another is fed.
+    pi := if cands[0].cls <= 1 then 0 else bi
+    for i in 0..cands.len()
+        if i != pi
+            self.alts.push(Guess(toks: cands[i].toks, at: 0, miss: false, cls: cands[i].cls))
+    self.guess = cands[pi].toks
+    self.g_copy = cands[pi].cls
+    self.t_cls = cands[bi].cls
+    (cands[bi].toks, bl)
 
 ## The second half of `plan`: the first `dl` tokens of the offered draft `d`
 ## become the block in flight.
 fn Spec.choose(mut self, d List[int], dl int) List[int]
-    if self.src == 1
+    if self.src == 1 and self.t_cls <= 1
         self.ref_drafted += dl
+    if self.t_cls >= 0
+        self.by_drafted[self.t_cls] += dl
     self.toks = d[..dl]
     self.at = 0
     self.drafted += dl
     self.toks
 
 ## The chance, in 1/100ths, of each token of the offered draft `d` being
-## chosen if all before it are, by `chance` as `draft_len` counts it (a
+## chosen if all before it are, by `chance_of` as `gain` counts it (a
 ## caller's draft: as a copy's).
 fn Spec.chances(self, d List[int]) List[int]
-    n := if self.src >= 0 then self.src_n else MATCH_MAX
+    cls := self.t_cls
+    if cls >= CLS_SKEL and cls < CLS_CALLER
+        # In a run of words the first token guesses that the run ends; the
+        # rest are fixed tokens.
+        later := if cls == CLS_HOLE then self.chance_of(CLS_SKEL, 0) else self.chance_of(cls, 0)
+        return [if i == 0 then self.chance_of(cls, 0) else later for i in 0..d.len()]
+    n := if self.src >= 0 and cls >= 0 and cls <= 1 then self.src_n else MATCH_MAX
     [self.chance(n + i) for i in 0..d.len()]
+
+## What a pass gives the generation loop: the next token's logits, or the
+## token greedy decoding picks (`tok`, the logits then empty) when the loop
+## asked for the pick alone.
+pub struct Next
+    pub logits List[float]
+    pub tok int
 
 ## The logits after the chosen token `nxt`, which was not drafted (the block
 ## is dropped), of which `left` more picks may be made after this one's: by
 ## feeding `nxt`, with a new draft behind it when there is one.
 fn Spec.feed(mut self, m Model, mut c Cache, nxt int, left int) List[float]
+    self.feed_next(m, mut c, nxt, left, false).logits
+
+## `Spec.feed`, and when `pick` (greedy decoding with no penalty) the next
+## token itself in place of the logits: `argmax` of the logits `feed` gives,
+## from the head's one-lane pick (`head_pick`, `heads_pick`) where the head
+## allows it.
+fn Spec.feed_next(mut self, m Model, mut c Cache, nxt int, left int, pick bool) Next
     d, short := self.plan(left, m.costs, m.act8)
     self.count(1 + d.len())
     t0 := time.mono_ns()
     if d.is_empty()
-        ls := step(m, mut c, nxt)
+        x := step_hidden(m, mut c, nxt)
+        out := if pick then Next(logits: [], tok: head_pick(m, x)) else Next(
+            logits: head_logits(m, x),
+            tok: -1,
+        )
         note_pass(m.costs, 1, m.act8, time.mono_ns() - t0)
-        return ls
+        return out
     # A draft from repeats rides in the lanes of one pass over the weights
     # (`steps_hidden`); a caller's long draft goes through a block.
     hs := if short then steps_hidden(
@@ -759,14 +930,22 @@ fn Spec.feed(mut self, m Model, mut c Cache, nxt int, left int) List[float]
     if short
         # The head for every token of the pass at once: its extra lanes cost
         # far less than a second head pass when a drafted token is accepted.
-        self.logits = heads_logits(m, hs)
+        mut out := Next(logits: [], tok: -1)
+        if pick
+            self.picks = heads_pick(m, hs)
+            out.tok = self.picks[0]
+        else
+            self.logits = heads_logits(m, hs)
+            out.logits = self.logits[0]
         ns := time.mono_ns() - t0
         if m.costs.scale > 100
             time.sleep_ms(ns * (m.costs.scale - 100) / 100 / 1000000)
         note_pass(m.costs, 1 + d.len(), m.act8, time.mono_ns() - t0)
-        return self.logits[0]
+        return out
     self.hidden = hs
-    head_logits(m, hs[0])
+    if pick
+        return Next(logits: [], tok: head_pick(m, hs[0]))
+    Next(logits: head_logits(m, hs[0]), tok: -1)
 
 fn Spec.count(mut self, k int)
     while self.sizes.len() <= k
@@ -790,10 +969,19 @@ pub struct Replay
     pub accepted int
     pub resyncs int
     pub ref_drafted int
+    pub by_drafted List[int]
+    pub by_accepted List[int]
 
 ## `resync` false drafts as before re-synchronising was added.
-pub fn replay(o GenOpts, prompt List[int], out List[int], act8 bool, resync bool) Replay
-    mut sp := new_spec(o, prompt)
+pub fn replay(
+    o GenOpts,
+    tk Tokenizer?,
+    prompt List[int],
+    out List[int],
+    act8 bool,
+    resync bool,
+) Replay
+    mut sp := new_spec(o, prompt, tk)
     sp.resync_on = resync
     costs := ref new_pass_costs()
     mut passes := List[int]()
@@ -808,10 +996,17 @@ pub fn replay(o GenOpts, prompt List[int], out List[int], act8 bool, resync bool
         d, _ := sp.plan(out.len() - 1 - i, costs, act8)
         passes.push(1 + d.len())
         if not sp.guess.is_empty()
-            how := if sp.resyncs > r0 then "resync" elif sp.src == 1 then "refs" else "lookup"
+            how := if sp.t_cls >= CLS_SKEL
+                CLASSES[sp.t_cls]
+            elif sp.resyncs > r0
+                "resync"
+            elif sp.src == 1
+                "refs"
+            else
+                "lookup"
             left := sp.guess.len() - d.len()
             more := if left > 0 then " (+{left} not fed)" else ""
-            trace.push("@{i} {how} n{sp.src_n} p{sp.chance(sp.src_n)}: {d.join(" ")}{more}")
+            trace.push("@{i} {how} n{sp.src_n} p{sp.chance_of(sp.t_cls.max(sp.g_copy), sp.src_n)}: {d.join(" ")}{more}")
     Replay(
         passes: passes,
         trace: trace,
@@ -819,6 +1014,8 @@ pub fn replay(o GenOpts, prompt List[int], out List[int], act8 bool, resync bool
         accepted: sp.accepted,
         resyncs: sp.resyncs,
         ref_drafted: sp.ref_drafted,
+        by_drafted: sp.by_drafted,
+        by_accepted: sp.by_accepted,
     )
 
 @test fn lookup_finds_longest_recent_repeat()
@@ -864,11 +1061,12 @@ pub fn replay(o GenOpts, prompt List[int], out List[int], act8 bool, resync bool
         refs: [],
         known: [],
         known_eos: false,
+        template: no_template(),
     )
     # The prompt holds a line the output copies with one token replaced.
     prompt := [50, 51, 52, 10, 11, 12, 13, 14, 15, 16, 17, 99]
     out := [50, 51, 52, 10, 11, 40, 13, 14, 15, 16, 17]
-    r := replay(o, prompt, out, false, true)
+    r := replay(o, none, prompt, out, false, true)
     # Drafted from the prompt after 50 51 52, left at 40, picked up at 13.
     # A guess from a 3-token match is fed only as far as the record and the
     # match length vouch for it: the first not, the next one token a pass.
@@ -895,10 +1093,11 @@ fn test_opts() GenOpts
         refs: [],
         known: [],
         known_eos: false,
+        template: no_template(),
     )
 
 @test fn draft_len_follows_the_expected_gain()
-    s := new_spec(test_opts(), [])
+    s := new_spec(test_opts(), [], none)
     pc := ref new_pass_costs()
     # A copy drafts the most; a short match with no record does not.
     assert_eq(s.draft_len(pc, MATCH_MAX, 4, false), 4)
@@ -929,7 +1128,7 @@ fn test_opts() GenOpts
 
 @test fn short_match_drafts_stay_within_the_loss_budget()
     pc := ref new_pass_costs()
-    mut s := new_spec(test_opts(), [1, 2, 3, 4, 5, 6, 7, 1, 2, 3])
+    mut s := new_spec(test_opts(), [1, 2, 3, 4, 5, 6, 7, 1, 2, 3], none)
     # A perfect record, but nothing gained yet: a draft whose pass can lose
     # two steps (five tokens, 3.0 steps) is fed.
     s.hit[0] = 1600
