@@ -351,6 +351,18 @@ Everything computed ahead is what the request would compute itself (`tools/ahead
 it and times it). Over standard input `--ahead` is accepted but does nothing: it waits on an
 AIL fix (a task blocked in `io.read_line` stalls the garbage collector).
 
+`--http` decodes concurrent requests together. Between passes the engine takes every request
+waiting and feeds its prompt (the first one takes the active cache with the prefix logic and
+the memo; the others get a sealed copy of the saved or live cache that shares the most with
+their prompt), then runs one pass over the weights for all live requests (`steps_streams`:
+up to 5 tokens exact, 16 with `--act 8`, each request on its own cache and with its own
+seeded sampler). Spare token slots of a pass go to drafts from repeats, one at a time to the
+request whose next drafted token is likeliest to be chosen, while that raises the tokens a
+pass is expected to give for its cost. A request alone is decoded exactly as before (the same
+passes and drafts), work ahead runs only when no request is live, and every answer is token
+for token the one the request gets alone (`./run.sh samebits` checks it; `tools/share.py`
+measures K clients, solo against shared).
+
 One JSON object per line on standard input:
 
 ```json
@@ -398,6 +410,7 @@ tools/check.sh         checks tokens and generations against the reference
 tools/trace.py         keystroke trace: serve against fresh runs, timings and equality
 tools/trace-prompt.txt the trace's fixed prompt text
 tools/ahead.py         work ahead over --http: paced sessions, off against on, equality
+tools/share.py         concurrent requests over --http: K clients, solo against shared, tok/s, latency, equality
 tools/modecheck.py     how far an opt-in mode moves tokens and logits from the default, and the speeds
 tools/samebits.py      same-bits test: logits and tokens of a tiny built-in model, hashed (samebits.expect)
 tools/synth_model.py   a random model with the 1.5B coder model's shapes, for timing without a download

@@ -225,6 +225,28 @@ def main():
             paced = False
         print("work ahead over HTTP, off and on (paced sessions): " + ("same tokens" if paced else "DIFFERENT"))
         served = served and paced
+        # Concurrent requests over HTTP (shared passes, src/llm/engine.ail): each answer
+        # has the ids of the same request alone, greedy and sampled, with drafts from
+        # repeats and a caller's draft, prompts that share prefixes, and more requests
+        # than one pass takes; exact and 8-bit.
+        import share
+        creqs = []
+        for s in range(7):
+            r = {"prompt": base[:40 + 13 * s], "max_tokens": 24 + 4 * s}
+            if s % 3 == 1:
+                r.update({"temperature": 0.8, "seed": 11 + s})
+            if s == 2:
+                r["draft_ids"] = full[:20]
+                r["prompt"] = base
+            creqs.append(r)
+        try:
+            together = share.compare(exe, model, [2, 7], creqs, more, show=False) == 0
+            together = together and share.compare(exe, model, [7], creqs, more + ["--act", "8"], show=False) == 0
+        except Exception as err:
+            print("concurrent requests over HTTP: " + str(err))
+            together = False
+        print("requests alone and concurrent over HTTP (exact and 8-bit): " + ("same tokens" if together else "DIFFERENT"))
+        served = served and together
     # Several streams in shared passes (`steps_multi`): each stream's tokens are those it
     # gets alone, at every width, more streams than one pass takes included; and a
     # stream alone gives the tokens of a plain run.
