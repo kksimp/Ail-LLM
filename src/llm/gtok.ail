@@ -57,12 +57,14 @@ pub fn tok_variant_ok(name str) bool
 
 ## A device buffer of the plan: `size` bytes (a multiple of 8) that start as
 ## the bytes `ranges` of the weights file one after the other, else `init`,
-## else zero.
+## else zero. `half`: the ranges are bfloat16 values uploaded as the IEEE
+## halves of the same values (`TPlan.halves`).
 struct TBuf
     name str
     size int
     ranges List[(int, int)]
     init bytes
+    half bool
 
 ## One dispatch: the kernel by its name in AIL's tools/gpu/msl (`u4i8` is
 ## `block_u4i8`), the buffers by number, the 32-bit constants, the threads and
@@ -114,6 +116,10 @@ pub struct TPlan
     var TokVar
     ## 0: half-precision scales, 1: bfloat16 (std.gpu.11's `sfmt`).
     sfmt int
+    ## A model's bfloat16 scales and biases as halves for the fused kernels,
+    ## which read halves only: each bfloat16 bit pattern's half, all exact
+    ## (`tok_halves`). Empty: uploaded as they are.
+    halves List[int]
     maxn int
     bufs List[TBuf]
     lays List[TLay]
@@ -137,11 +143,23 @@ pub struct TPlan
     tok int
 
 fn TPlan.zero(mut self, name str, size int) int
-    self.bufs.push(TBuf(name: name, size: (size.max(1) + 7) / 8 * 8, ranges: [], init: b""))
+    self.bufs.push(TBuf(
+        name: name,
+        size: (size.max(1) + 7) / 8 * 8,
+        ranges: [],
+        init: b"",
+        half: false,
+    ))
     self.bufs.len() - 1
 
 fn TPlan.data(mut self, name str, data bytes) int
-    self.bufs.push(TBuf(name: name, size: (data.len().max(1) + 7) / 8 * 8, ranges: [], init: data))
+    self.bufs.push(TBuf(
+        name: name,
+        size: (data.len().max(1) + 7) / 8 * 8,
+        ranges: [],
+        init: data,
+        half: false,
+    ))
     self.bufs.len() - 1
 
 fn TPlan.ranges(mut self, name str, rs List[(int, int)]) int
@@ -149,7 +167,13 @@ fn TPlan.ranges(mut self, name str, rs List[(int, int)]) int
     for r in rs
         a, b := r
         n += b - a
-    self.bufs.push(TBuf(name: name, size: (n.max(1) + 7) / 8 * 8, ranges: rs, init: b""))
+    self.bufs.push(TBuf(
+        name: name,
+        size: (n.max(1) + 7) / 8 * 8,
+        ranges: rs,
+        init: b"",
+        half: false,
+    ))
     self.bufs.len() - 1
 
 fn f32_bytes(xs List[float]) bytes
@@ -161,18 +185,71 @@ fn f32_bytes(xs List[float]) bytes
 fn TPlan.floats(mut self, name str, xs List[float]) int
     self.data(name, f32_bytes(xs))
 
-## The bytes a buffer starts with: its ranges of `d`, or `init`.
-fn tbuf_bytes(b TBuf, d bytes) bytes
+## The scales and biases of `ms` as ranges of the weights file.
+fn TPlan.scales(mut self, name str, rs List[(int, int)]) int
+    i := self.ranges(name, rs)
+    self.bufs[i].half = not self.halves.is_empty()
+    i
+
+## The bytes a buffer starts with: its ranges of `d` (converted to halves by
+## `halves` when the buffer says so), or `init`.
+fn tbuf_bytes(b TBuf, d bytes, halves List[int]) bytes
     if b.ranges.is_empty()
         return b.init
-    if b.ranges.len() == 1
+    if b.ranges.len() == 1 and not b.half
         a, e := b.ranges[0]
         return d[a..e]
     mut l := List[u8]()
     for r in b.ranges
         a, e := r
-        l.push_bytes(d[a..e])
+        if b.half
+            mut at := a
+            while at < e
+                l.push_u16_le(halves[d.u16_le(at)])
+                at += 2
+        else
+            l.push_bytes(d[a..e])
     bytes.from_list(l)
+
+## Each bfloat16 bit pattern's IEEE half when it is the same value (signed
+## zero, subnormals and infinities included), else -1 (NaN, or out of the
+## half's range or precision: the round trip through a half gives other bits).
+pub fn bf16_half_table() List[int]
+    bf := bf16_table()
+    mut hs := List[u8]()
+    for i in 0..65536
+        hs.push_f16_le(bf[i])
+    hb := bytes.from_list(hs)
+    mut fl := List[u8]()
+    for i in 0..65536
+        fl.push_f32_le(hb.f16_le(i * 2))
+    fb := bytes.from_list(fl)
+    [
+        if bf[i].is_nan() or fb.u32_le(i * 4) != i * 65536 then -1 else hb.u16_le(i * 2)
+        for i in 0..65536
+    ]
+
+## Every matrix the f32 token uploads.
+fn tok_mats(m Model) List[QLin]
+    mut ms := List[QLin]()
+    for l in m.layers
+        ms.extend([l.q, l.k, l.v, l.o, l.gate, l.up, l.down])
+    ms.push(m.head)
+    ms
+
+## For a model with bfloat16 scales and biases: the table of `bf16_half_table`
+## when every scale and bias of every matrix the token uploads is exactly a
+## half, else why not. Decided from the values only.
+pub fn tok_halves(m Model)(List[int], str)
+    t := bf16_half_table()
+    for q in tok_mats(m)
+        n := q.rows * (q.cols / q.group)
+        for base in [q.soff, q.boff]
+            for i in 0..n
+                u := m.d.u16_le(base + 2 * i)
+                if t[u] < 0
+                    return ([], "a bfloat16 scale or bias ({m.bf[u]}) is not exactly a half, and the fused kernels read halves only")
+    (t, "")
 
 ## `ms` (4-bit MLX, the same columns and group) stacked as one product.
 fn TPlan.mat(mut self, name str, ms List[QLin]) TMat ! Fail
@@ -201,8 +278,8 @@ fn TPlan.mat(mut self, name str, ms List[QLin]) TMat ! Fail
         cols: m0.cols,
         group: m0.group,
         w: self.ranges("{name}.w", wr),
-        sc: self.ranges("{name}.scales", sr),
-        bi: self.ranges("{name}.biases", br),
+        sc: self.scales("{name}.scales", sr),
+        bi: self.scales("{name}.biases", br),
         bias: if bias.is_empty() then -1 else self.floats("{name}.bias", bias),
         sums: self.zero("{name}.sums", rows * gpr * 16),
     )
@@ -236,9 +313,17 @@ fn tok_plan(m Model, v TokVar, maxn int, kv K32) TPlan ! Fail
     cfg := m.cfg
     w := cfg.n_kv * cfg.hd
     nbm := (maxn + 15) / 16
+    bf16 := m.bf[0x3f80] == 1.0
+    mut halves := List[int]()
+    if v.fused and bf16
+        t, why := tok_halves(m)
+        if why != ""
+            return Fail(msg: why)
+        halves = t
     mut p := TPlan(
         var: v,
-        sfmt: if m.bf[0x3f80] == 1.0 then 1 else 0,
+        sfmt: if bf16 and halves.is_empty() then 1 else 0,
+        halves: halves,
         maxn: maxn,
         bufs: [],
         lays: [],
@@ -317,6 +402,7 @@ fn TPlan.sized(mut self, name str, data bytes, size int) int
         size: (size.max(data.len()) + 7) / 8 * 8,
         ranges: [],
         init: data,
+        half: false,
     ))
     self.bufs.len() - 1
 
@@ -920,7 +1006,7 @@ fn tdev_open(m Model, v TokVar, maxn int) TDev ! Fail
     mut bufs := List[gpu.Buffer]()
     for i in 0..plan.bufs.len()
         b := plan.bufs[i]
-        data := tbuf_bytes(b, m.d)
+        data := tbuf_bytes(b, m.d, plan.halves)
         if data.len() == 0
             bufs.push(buf(dev, b.size)?)
         elif data.len() == b.size
@@ -1042,12 +1128,19 @@ pub fn use_gpu_token(mut m Model, name str) str
         return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
     mut note := ""
     if v.fused and m.bf[0x3f80] == 1.0
-        # fold_rows_f32 reads half-precision scales only (std.gpu.21).
-        v = TokVar(name: "plain", fused: false, planes: 3)
-        note = " (the fused kernels read half-precision scales and this model's are bfloat16: the plain form runs)"
+        # fold_rows_f32 reads half-precision scales only (std.gpu.21): the
+        # bfloat16 ones go up as the same values in halves, when they all are.
+        _, hwhy := tok_halves(m)
+        if hwhy == ""
+            note = " (bfloat16 scales and biases converted to halves exactly)"
+        else
+            v = TokVar(name: "plain", fused: false, planes: 3)
+            note = " ({hwhy}: the plain form runs)"
     if (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
         m.dtok = DTok(var: v, g: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
-        return "--gpu-token {name}: the f32 profile ({v.name}) on the CPU reference, no device (AIL_LLM_TOKEN_CPU=1){note}; not the exact path's numbers"
+        # The reference reads the bfloat16 originals: the same values.
+        cn := if note.starts_with(" (bfloat16") then " (bfloat16 scales and biases all exactly halves: a device would take them converted)" else note
+        return "--gpu-token {name}: the f32 profile ({v.name}) on the CPU reference, no device (AIL_LLM_TOKEN_CPU=1){cn}; not the exact path's numbers"
     td := tdev_open(m, v, TOK_CTX) else err
         return "--gpu-token {name}: not run: {err.msg}; decoding stays on the CPU's exact path"
     bad := tdev_check(m, td, v)
@@ -1293,8 +1386,6 @@ pub fn tok_dump(m Model, v TokVar, pos int, path str) str ! Fail
     why := tok_fits(m, v)
     if why != ""
         return Fail(msg: why)
-    if v.fused and m.bf[0x3f80] == 1.0
-        return Fail(msg: "the fused kernels read half-precision scales; this model's are bfloat16")
     mut kv := new_k32(m)
     for t in 0..pos
         _ := tok32_cpu(m, v, mut kv, 100 + t, false)
@@ -1318,7 +1409,7 @@ pub fn tok_dump(m Model, v TokVar, pos int, path str) str ! Fail
         elif i == p.sn
             f32_bytes(to64(sn))
         else
-            tbuf_bytes(b, m.d)
+            tbuf_bytes(b, m.d, p.halves)
         mut l := List[u8]()
         l.push_u32_le(b.name.byte_len())
         l.push_bytes(b.name.to_bytes())
@@ -1357,14 +1448,29 @@ pub fn tok_dump(m Model, v TokVar, pos int, path str) str ! Fail
         o.push_bytes(want_b)
     fs.append_bytes(path, bytes.from_list(o)) else err
         return Fail(msg: "cannot write {path}: {err}")
-    "{path}: the {v.name} token at position {pos}, {ss.len()} dispatches, {ex.len()} expected buffers (token {argmax32(want.logits)})"
+    conv := if p.halves.is_empty() then "" else ", bfloat16 scales and biases converted to halves exactly"
+    "{path}: the {v.name} token at position {pos}, {ss.len()} dispatches, {ex.len()} expected buffers (token {argmax32(want.logits)}){conv}"
 
 # ---- Tests ----
 
-## A made-up model of 4-bit MLX weights with half-precision scales (so every
-## form applies): `layers` layers of width `dim`, `nh` heads of which `nkv` KV
-## heads, `ffn` and `vocab`, group 32, biases on q, k and v.
+## A made-up model of 4-bit MLX weights with half-precision scales: `layers`
+## layers of width `dim`, `nh` heads of which `nkv` KV heads, `ffn` and
+## `vocab`, group 32, biases on q, k and v.
 fn test_model32(dim int, layers int, nh int, nkv int, ffn int, vocab int) Model
+    test_model32s(dim, layers, nh, nkv, ffn, vocab, false)
+
+## A 16-bit value of a made-up model's scales: a half, or a bfloat16 (the top
+## half of the f32, every one of which is also exactly a half here).
+fn push_scale(mut raw List[u8], x float, bf16 bool)
+    if not bf16
+        raw.push_f16_le(x)
+        return
+    mut l := List[u8]()
+    l.push_f32_le(x)
+    raw.push_u16_le(bytes.from_list(l).u16_le(2))
+
+## `test_model32`, with bfloat16 scales and biases when `bf16`.
+fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 bool) Model
     group := 32
     hd := dim / nh
     mut raw := List[u8]()
@@ -1383,10 +1489,10 @@ fn test_model32(dim int, layers int, nh int, nkv int, ffn int, vocab int) Model
             raw.push_u32_le(s * 2 % 4294967296)
         soff := raw.len()
         for i in 0..rows * cols / group
-            raw.push_f16_le(0.02 + 0.0001 * (i % 37).to_float())
+            push_scale(mut raw, 0.02 + 0.0001 * (i % 37).to_float(), bf16)
         boff := raw.len()
         for i in 0..rows * cols / group
-            raw.push_f16_le(-7.5 * (0.02 + 0.0001 * (i % 37).to_float()))
+            push_scale(mut raw, -7.5 * (0.02 + 0.0001 * (i % 37).to_float()), bf16)
         lins.push(QLin(
             woff: woff,
             soff: soff,
@@ -1436,7 +1542,7 @@ fn test_model32(dim int, layers int, nh int, nkv int, ffn int, vocab int) Model
             eos: [],
         ),
         d: bytes.from_list(raw),
-        bf: f16_table(),
+        bf: if bf16 then bf16_table() else f16_table(),
         layers: ls,
         embed: head,
         head: head,
@@ -1535,3 +1641,92 @@ fn test_model32(dim int, layers int, nh int, nkv int, ffn int, vocab int) Model
             assert_eq(tdev_check(m, td, v), "")
         else err
             assert(err.msg.len() > 0)
+
+## Model `m` (bfloat16 scales) with every scale and bias of its matrices and
+## embedding rewritten as the halves of `t`, and read as halves.
+fn halves_model(m Model, t List[int]) Model
+    mut conv := [false for _i in 0..m.d.len() / 2]
+    mut qs := tok_mats(m)
+    qs.push(m.embed)
+    for q in qs
+        n := q.rows * (q.cols / q.group)
+        for base in [q.soff, q.boff]
+            for i in 0..n
+                conv[base / 2 + i] = true
+    mut l := List[u8]()
+    for k in 0..m.d.len() / 2
+        u := m.d.u16_le(2 * k)
+        l.push_u16_le(if conv[k] then t[u] else u)
+    if m.d.len() % 2 == 1
+        l.push_bytes(m.d[m.d.len() - 1..m.d.len()])
+    mut c := m
+    c.d = bytes.from_list(l)
+    c.bf = f16_table()
+    c
+
+## The CPU reference's bits on model `m` with bfloat16 scales: the same
+## through the originals as through the converted halves, every form.
+fn same_on_halves(m Model)
+    t, why := tok_halves(m)
+    assert_eq(why, "")
+    h := halves_model(m, t)
+    for name in ["f32", "f32-fused", "f32-plain"]
+        v := tok_variant(name) else TokVar(name: "", fused: false, planes: 3)
+        mut a := new_k32(m)
+        mut b := new_k32(h)
+        for pos in 0..6
+            x := tok32_cpu(m, v, mut a, 5 + 7 * pos, true)
+            y := tok32_cpu(h, v, mut b, 5 + 7 * pos, true)
+            assert(same_bits(to64(x.logits), to64(y.logits)))
+
+## bfloat16 scales go up as halves only when every one is exactly a half,
+## and the CPU reference then gives the same bits on either.
+@test fn tok_halves_are_exact()
+    t := bf16_half_table()
+    assert_eq(t[0x0000], 0x0000)
+    assert_eq(t[0x8000], 0x8000)
+    assert_eq(t[0x3f80], 0x3c00)
+    assert_eq(t[0x7f80], 0x7c00)
+    assert_eq(t[0x7fc0], -1)
+    # 2^-24, the least half subnormal, and 2^-25, below it.
+    assert_eq(t[0x3380], 0x0001)
+    assert_eq(t[0x3300], -1)
+    # 65280 is a half; 2^16 and 1 + 2^-7 + 2^-8 ... out of range or precision.
+    assert_eq(t[0x477f], 0x7bf8)
+    assert_eq(t[0x4780], -1)
+    m := test_model32s(64, 2, 4, 2, 128, 96, true)
+    same_on_halves(m)
+    p := tok_plan(m, TokVar(name: "t", fused: true, planes: 1), 64, new_k32(m)) else err
+        assert_eq(err.msg, "")
+        return
+    assert_eq(p.sfmt, 0)
+    q := tok_plan(m, TokVar(name: "t", fused: false, planes: 3), 64, new_k32(m)) else err
+        assert_eq(err.msg, "")
+        return
+    assert_eq(q.sfmt, 1)
+    assert(q.halves.is_empty())
+    # One scale out of a half's range: no fused plan, and the reason.
+    mut bad := m
+    mut l := List[u8]()
+    l.push_bytes(m.d[0..m.layers[0].q.soff])
+    l.push_u16_le(0x4780)
+    l.push_bytes(m.d[m.layers[0].q.soff + 2..m.d.len()])
+    bad.d = bytes.from_list(l)
+    _, why := tok_halves(bad)
+    assert(why.contains("not exactly a half"))
+    r := tok_plan(bad, TokVar(name: "t", fused: true, planes: 1), 64, new_k32(bad)) else err
+        assert(err.msg.contains("not exactly a half"))
+        return
+    assert_eq(r.halves.len(), -1)
+
+## The same on the samebits model (bfloat16 scales), when `./run.sh samebits`
+## has made it.
+@needs(fs) @test fn tok_halves_samebits_model()
+    dir := "build/samebits/model"
+    if not fs.exists("{dir}/config.json")
+        return
+    m := load(dir) else err
+        assert_eq(err.msg, "")
+        return
+    if m.bf[0x3f80] == 1.0
+        same_on_halves(m)

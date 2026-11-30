@@ -90,8 +90,9 @@ case "$cmd" in
     replay)
         # The f32 token's plan of every form (src/llm/gtok.ail) against its CPU reference, through AIL's
         # tools/gpu/layer/replay.cpp: the device kernels compiled as C++, so no GPU is needed. Default: the
-        # samebits model, and a copy with half-precision scales for the fused forms. A 1.5B model takes
-        # hours there (an OS thread a GPU thread).
+        # samebits model (bfloat16 scales, which the fused forms take as the same values in halves) and a
+        # copy with half-precision scales in the file. A 1.5B model takes hours there (an OS thread a GPU
+        # thread).
         build
         model="${2:-build/samebits/model}"
         if [ -z "${2:-}" ]; then
@@ -103,7 +104,7 @@ case "$cmd" in
         c++ -O1 -std=c++17 -pthread -ffp-contract=off -o build/replay "$src/tools/gpu/layer/replay.cpp"
         "$exe" kernels "$model" --dump-plan build/plans
         if [ -z "${2:-}" ]; then
-            # The same model with half-precision scales, so the fused forms run too.
+            # The same model with half-precision scales in the file (sfmt 0 from the file).
             python3 tools/f16_model.py build/samebits/model build/samebits/model16
             mkdir -p build/plans/f16
             rm -f build/plans/f16/*.plan

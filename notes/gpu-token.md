@@ -28,8 +28,16 @@ each product's inputs are packed on the device:
 at position 255 against 89.0 plain and 103.5 fused; the seed 29h notes say 48 to 57 ms). It
 is also by far the least accurate (below). `plain` and `fused` give the same bits as each
 other (the fused jobs are the separate ops' expressions). The fused kernels read
-half-precision scales only (`fold_rows_f32` has no bfloat16 form), so on a model with
-bfloat16 scales the fused forms run as `plain`, and the load line says so.
+half-precision scales only (`fold_rows_f32` has no bfloat16 form). On a model with bfloat16
+scales and biases the fused forms upload each one as the IEEE half of the same value, when
+every scale and bias of every matrix the token uploads is exactly a half (bfloat16 has 7
+mantissa bits, so only the exponent range can fail; zero, subnormals and infinities are
+checked like the rest, NaN never converts). The values are the same, so the numbers are:
+the CPU reference gives the same bits through the bfloat16 originals as through the halves,
+and `plain` (on the original bfloat16 buffers, `sfmt` 1) still gives the bits of `fused` (on
+the halves, `sfmt` 0). The load line then says "bfloat16 scales and biases converted to
+halves exactly". If one value is not a half, the fused forms run as `plain` and the load line
+gives that reason. The decision reads the dtype and the values only (`tok_halves`).
 
 A prompt is fed one token a run through the same plan, without the head until the last
 token: P new prompt tokens cost about P layer passes (no block prefill). The device cache
@@ -70,9 +78,9 @@ on a GPU here. What did run:
 
 - **The plan, through AIL's kernels compiled as C++** (`replay.cpp`), against the AIL `f32`
   CPU reference, every layer's output, the logits and the token compared byte for byte:
-  - the samebits model (4 layers, bfloat16 scales), `plain`, token at position 17 (room
-    for 58 positions): 101
-    dispatches, 6 buffers, 0 differ (AIL's `replay.cpp` as it is);
+  - the samebits model (4 layers, bfloat16 scales), token at position 17 (room for 58
+    positions): `plain` on the bfloat16 buffers 101 dispatches, `fused` and `fused1` on the
+    converted halves 68, 6 buffers each, 0 differ (AIL's `replay.cpp` as it is);
   - the same model with half-precision scales (`tools/f16_model.py`), `plain`, `fused`,
     `fused1`: 0 differ each (AIL's `replay.cpp` as it is);
   - the real 1.5B model (28 layers, 151,936-row head, half-precision scales), token at
@@ -82,13 +90,24 @@ on a GPU here. What did run:
     in a scratch copy (a threadgroup's threads as user-level contexts switched at each barrier,
     in place of an OS thread a GPU thread; the kernels and the comparison as AIL's), since the
     original takes hours at that size. A byte flipped in an expected buffer is reported.
-- `$AIL test src`: 50 tests pass. New: `tok32_cpu_follows_the_exact_path` (the reference
+    No bfloat16 copy of it was replayed: 7,598,392 of its 48,236,544 half-precision scales
+    and biases are not bfloat16 values, so a copy would be another model.
+  - On the samebits model the expected buffers of `plain` (bfloat16 buffers) and `fused`
+    (converted halves, and the half-precision copy) are the same bytes.
+- `$AIL test src`: 52 tests pass. New: `tok_halves_are_exact` (the conversion table at zero,
+  -0, one, infinity, NaN, the least subnormal and the range's ends; a made-up bfloat16 model
+  gives the CPU reference's bits through the originals and the halves in every form, its fused
+  plans take `sfmt` 0 and `plain` 1, and one scale out of range refuses the fused plan),
+  `tok_halves_samebits_model` (the same on the samebits model, when it is built), `tok32_cpu_follows_the_exact_path` (the reference
   stays within 0.2% (three digits) and 5% (one digit) of the exact logits on a made-up model),
   `tok32_cut_matches_fresh`, `tok_plan_shape` (dispatch counts, kernel names, buffer
   numbers), `tok_device_matches_cpu` (every form against the reference where Metal opens; here
   it passes on the reason given).
 - `./run.sh samebits`: every line same bits, against `tools/samebits.expect` too (the exact
-  paths are untouched); its new f32 lines ran on the CPU reference.
+  paths are untouched); its new f32 lines ran on the CPU reference. With the conversion its
+  `f32` line is `fused1` itself (before, it fell back to `plain`): 0 of 80 greedy ids equal to
+  the exact path's on that made-up model, whose logits are close together, against 80 of 80
+  for `f32-plain` (reported, not required).
 - `serve --gpu-token f32-plain` (CPU reference): four requests that share prefixes give the
   ids of fresh runs.
 
@@ -141,7 +160,8 @@ From the repository root:
    as std.gpu.22 has for the exact ops, so the whole token runs on Linux GPUs (and is checked
    on lavapipe in the cloud).
 3. **A bfloat16 `fold_rows_f32`**: `Kernels32.fold_rows` reads half-precision scales only
-   (`e32_scale(.., 0)`), so MLX files with bfloat16 scales cannot take the fused forms. Wanted:
-   an `sfmt` constant as `Ops32.fold` has.
+   (`e32_scale(.., 0)`). ail-llm converts bfloat16 scales to halves at upload when every value
+   is exactly a half; a model with one that is not (outside the half's range, below 2^-24 or
+   above 65504) cannot take the fused forms. Wanted: an `sfmt` constant as `Ops32.fold` has.
 4. **Reading back at memory speed** (asked before): `read_f32` of the 151,936 logits goes a
    byte at a time through a `List[u8]`; sampling reads them every token.

@@ -761,6 +761,15 @@ layer's output, the logits and the token byte for byte: the samebits model (both
 types) and the real 1.5B model at position 17, 677 or 452 dispatches, 0 differences. The
 exact paths are unchanged (`samebits` against the recorded hashes).
 
+**bfloat16 scales on the fused forms.** On the M2 the mode ran (load check bit for bit,
+`plain`, 677 dispatches, 96 of 96 ids equal to exact) at 85 ms a token against the CPU's 50,
+but only `plain`: the Mac's model has bfloat16 scales and `fold_rows_f32` reads halves. The
+fused forms now upload each bfloat16 scale and bias as the half of the same value when every
+one of the model is exactly a half (decided from the values), so the numbers do not change:
+on the samebits model the CPU reference gives the same bits through either, and the
+`fused` and `fused1` plans on the converted halves replay with 0 differences, as `plain` on
+the originals does.
+
 **Quality.** One digit an activation (`f32`, the fastest form in AIL's numbers) is coarse:
 over a 58-token code prompt on the 1.5B model its logits differ from the exact path's by up
 to 3.6 (a quarter of the largest), and the top token differs at 4 of 58 positions (where the

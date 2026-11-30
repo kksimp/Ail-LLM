@@ -54,7 +54,9 @@ inputs to one digit (the fastest form, and coarse: on the 1.5B model its logits 
 the exact path's by up to a quarter of the largest), `f32-fused` and `f32-plain` to three
 digits (within 4e-4 of the largest logit). It checks three tokens at load against the same
 profile written in AIL on the CPU, every layer and logit bit for bit, and stays on the CPU's
-exact path otherwise. The prompt is fed one token a run; drafts, memos and prefix files are
+exact path otherwise. bfloat16 scales go up as halves of the same values for the fused forms
+when every one is exactly a half (else those forms run as `f32-plain`, and the load line says
+which). The prompt is fed one token a run; drafts, memos and prefix files are
 not used. Metal only at this AIL (on Vulkan it says so and stays on the CPU);
 `AIL_LLM_TOKEN_CPU=1` runs the CPU reference in the device's place, and `./run.sh replay`
 runs the plans through AIL's kernels compiled as C++ on any host. `./run.sh kernels MODEL_DIR
