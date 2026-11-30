@@ -1,0 +1,344 @@
+# A block of prompt tokens through the integer kernels of the multi-token
+# passes: the block is cut into chunks of `steps_max` tokens, each chunk is
+# packed as `pack_k` packs a pass (three digit planes a token, or one lane a
+# token in the 8-bit activation mode), and `rows_u4i8` gives each row's finished
+# float for every token of a chunk. A token's numbers are those of
+# `matvecs_k`, and so of `matvec`: the same integer group sums and the same
+# float chain `acc = acc + s * sx * v + b * xs` in group order. The float
+# kernel of `matmul` (`group4`, two tokens a float lane) gives the same bits,
+# more slowly except for exact blocks of 128 tokens and more (`kblock_ok`).
+
+## Bytes of weights a `rows_u4i8` call covers (the runtime steps through them
+## in pieces that stay in the first-level cache); the call is made once for
+## each chunk of the block over the same rows. 16, 32, 64, 128 KiB and 1 MiB
+## measured 31, 27, 24, 24 and 25 ms a token (128 tokens, 4 cloud cores).
+KROW_BYTES := 65536
+
+## The rows one task of the parallel loop takes.
+KROWS := 128
+
+## Whether `kmatmuls` serves `ms` for a block of `nt` tokens: MLX 4-bit
+## layers with half-precision scales, in the file (`bf` is the table of the
+## file's 16-bit type, and the half-precision 1.0 is 0x3C00) or as copies
+## (`has_halves`), on the CPU kernels. In the 8-bit activation mode every
+## block; in the exact mode (three digit planes a token, five tokens a chunk)
+## blocks of fewer than `KEXACT_MAX` tokens, the larger stay on `group4`.
+fn kblock_ok(ms List[QLin], bf List[float], nt int) bool
+    m0 := ms[0]
+    (m0.act8 or nt < KEXACT_MAX)
+        and m0.act16 == 0
+        and ms.all(|m| m.fmt == FMT_MLX and m.bits == 4 and not m.accel and m.group == m0.group)
+        and (rows_kernel(bf) or ms.all(|m| has_halves(m)))
+
+## Exact blocks of fewer tokens go through `kmatmuls`. `ail-llm prefill`, ms
+## a token over all the layers (1.5B shape, 4 cloud cores, seed 30a), `group4`
+## against `kmatmuls`: 16 tokens 138 against 63, 32 89 against 56, 64 66
+## against 49, 128 54 against 49, 256 46 against 50.
+KEXACT_MAX := 128
+
+## Tokens `t0..t1` of the feature-major block `x` packed for one pass
+## (`pack_k`'s layout).
+fn kchunk(x List[List[float]], t0 int, t1 int, m QLin) PackedK
+    pack_k_seq([[xf[t] for xf in x] for t in t0..t1], m)
+
+## Rows `a..b` of `ms` stacked, times every token of the chunks `ps` (`k`
+## tokens each, the last maybe fewer), as one list a row of `nt` floats.
+fn krows(
+    d bytes,
+    ms List[QLin],
+    a int,
+    b int,
+    ps List[PackedK],
+    k int,
+    nt int,
+    rowb int,
+) List[List[float]]
+    mut out := [[0.0 for _t in 0..nt] for _r in a..b]
+    mut ys := List[float]()
+    mut base := 0
+    for m in ms
+        lo := a.max(base) - base
+        hi := b.min(base + m.rows) - base
+        if lo < hi
+            rb := m.cols / 2
+            step := (rowb / rb).max(1)
+            mut r := lo
+            while r < hi
+                e := hi.min(r + step)
+                for c in 0..ps.len()
+                    p := ps[c]
+                    ys.clear()
+                    rows_kf(mut ys, d, m, r, e, p.xt, p.sx, p.cx, p.xs)
+                    kc := p.nt
+                    t0 := c * k
+                    mut i := 0
+                    for row in r..e
+                        for t in 0..kc
+                            out[base + row - a][t0 + t] = ys[i]
+                            i += 1
+                r = e
+        base += m.rows
+    out
+
+## `swiglu` of the gate and up products of the feature-major block `h`
+## (`ffn_act`'s result): each task takes the same rows of both and gives their
+## `swiglu` at once, from one packing of `h`.
+fn kffn(m Model, l Layer, h List[List[float]]) List[List[float]]
+    nt := h[0].len()
+    k := steps_max(l.gate.act8)
+    ps := [kchunk(h, c * k, nt.min((c + 1) * k), l.gate) par for c in 0..(nt + k - 1) / k]
+    ffn := m.cfg.ffn
+    kr := KROWS
+    rowb := KROW_BYTES
+    [
+        kgate_up(m.d, l, i * kr, ffn.min((i + 1) * kr), ps, k, nt, rowb) par
+        for i in 0..(ffn + kr - 1) / kr
+    ].flatten()
+
+## Rows `a..b` of `swiglu(gate, up)` for every token of the chunks `ps`.
+fn kgate_up(
+    d bytes,
+    l Layer,
+    a int,
+    b int,
+    ps List[PackedK],
+    k int,
+    nt int,
+    rowb int,
+) List[List[float]]
+    g := krows(d, [l.gate], a, b, ps, k, nt, rowb)
+    u := krows(d, [l.up], a, b, ps, k, nt, rowb)
+    gb := l.gate.bias.len() > 0
+    ub := l.up.bias.len() > 0
+    [
+        swiglu_row(
+            if gb then [v + l.gate.bias[a + r] for v in g[r]] else g[r],
+            if ub then [v + l.up.bias[a + r] for v in u[r]] else u[r],
+        )
+        for r in 0..b - a
+    ]
+
+## Each of `ms` times the feature-major block `x` (`matmuls`' shapes), through
+## the integer pass kernels: `x[c][t]` in, `out[mi][r][t]` out, plus each
+## layer's bias. The same bits as `matmuls`.
+fn kmatmuls(d bytes, ms List[QLin], x List[List[float]]) List[List[List[float]]]
+    mut ns := [0, 0, 0]
+    kmatmuls_t(d, ms, x, mut ns)
+
+## `kmatmuls` with its time added to `ns`: packing (`ns[0]`), the products
+## (`ns[1]`), the split and biases (`ns[2]`).
+fn kmatmuls_t(d bytes, ms List[QLin], x List[List[float]], mut ns List[int]) List[List[List[float]]]
+    t0 := time.mono_ns()
+    nt := x[0].len()
+    k := steps_max(ms[0].act8)
+    ps := [kchunk(x, c * k, nt.min((c + 1) * k), ms[0]) par for c in 0..(nt + k - 1) / k]
+    mut total := 0
+    for m in ms
+        total += m.rows
+    kr := KROWS
+    rowb := KROW_BYTES
+    t1 := time.mono_ns()
+    parts := [
+        krows(d, ms, i * kr, total.min((i + 1) * kr), ps, k, nt, rowb) par
+        for i in 0..(total + kr - 1) / kr
+    ]
+    t2 := time.mono_ns()
+    defer ns[2] += time.mono_ns() - t2
+    ns[0] += t1 - t0
+    ns[1] += t2 - t1
+    all := parts.flatten()
+    mut outs := List[List[List[float]]]()
+    mut at := 0
+    for m in ms
+        if m.bias.len() > 0
+            outs.push([[v + m.bias[r] for v in all[at + r]] for r in 0..m.rows])
+        else
+            outs.push(all[at..at + m.rows])
+        at += m.rows
+    outs
+
+## The stages `bench_prefill` times, in its order.
+PF_STAGES := [
+    "embed",
+    "rms",
+    "qkv pack",
+    "qkv rows",
+    "qkv split",
+    "rope",
+    "kv push",
+    "attention",
+    "o",
+    "residual",
+    "gate/up pack",
+    "gate/up rows",
+    "gate/up split",
+    "swiglu",
+    "down",
+]
+
+## `layer_block` with each stage's time added to `ns` (`PF_STAGES`).
+fn layer_block_t(
+    m Model,
+    l Layer,
+    x List[List[float]],
+    mut kv List[ref KvBlock],
+    pos int,
+    cs List[List[float]],
+    sn List[List[float]],
+    mut ns List[int],
+) List[List[float]]
+    cfg := m.cfg
+    nt := x[0].len()
+    k := kblock_ok([l.q], m.bf, nt)
+    t0 := time.mono_ns()
+    h := rms_cols(x, l.ln1, cfg.eps)
+    t1 := time.mono_ns()
+    ns[1] += t1 - t0
+    mut kn := [0, 0, 0]
+    qkv := if k then kmatmuls_t(
+        m.d,
+        [l.q, l.k, l.v],
+        h,
+        mut kn,
+    ) else matmuls(m.d, [l.q, l.k, l.v], m.bf, h)
+    t2 := time.mono_ns()
+    if k
+        ns[2] += kn[0]
+        ns[3] += kn[1]
+        ns[4] += kn[2]
+    else
+        ns[3] += t2 - t1
+    mut q := qkv[0]
+    mut kk := qkv[1]
+    v := qkv[2]
+    rope_cols(mut q, cfg.n_heads, cfg.hd, cs, sn)
+    rope_cols(mut kk, cfg.n_kv, cfg.hd, cs, sn)
+    t3 := time.mono_ns()
+    ns[5] += t3 - t2
+    kv_push_all(mut kv, transpose(kk), transpose(v), cfg.n_kv * cfg.hd, m.kv_f16)
+    qt := transpose(q)
+    t4 := time.mono_ns()
+    ns[6] += t4 - t3
+    g := cfg.n_heads / cfg.n_kv
+    nk := att_tasks(kv, cfg.n_heads, cfg.n_kv, g)
+    heads := [
+        att_task(qt[j / nk], kv, pos + j / nk + 1, j % nk, g, cfg.n_heads, cfg.n_kv, cfg.hd) par
+        for j in 0..nt * nk
+    ]
+    att := transpose([heads[t * nk..(t + 1) * nk].flatten() for t in 0..nt])
+    t5 := time.mono_ns()
+    ns[7] += t5 - t4
+    o := matmul(m.d, l.o, m.bf, att)
+    t6 := time.mono_ns()
+    ns[8] += t6 - t5
+    x2 := add_cols(x, o)
+    h2 := rms_cols(x2, l.ln2, cfg.eps)
+    t7 := time.mono_ns()
+    ns[9] += t7 - t6
+    mut a := List[List[float]]()
+    if k
+        a = kffn(m, l, h2)
+        ns[11] += time.mono_ns() - t7
+    else
+        a = ffn_act(m, l, h2)
+        ns[11] += time.mono_ns() - t7
+    t9 := time.mono_ns()
+    dn := matmul(m.d, l.down, m.bf, a)
+    out := add_cols(x2, dn)
+    ns[14] += time.mono_ns() - t9
+    out
+
+## Where a block of prompt tokens spends its time, over all the layers: for
+## each size, the fastest of `reps` blocks at position 64 for each stage
+## (`PF_STAGES`), and the whole `prefill_block` for the same tokens, as text
+## lines; with `check`, whether the timed blocks give `prefill_block`'s bits.
+pub fn bench_prefill(m Model, sizes List[int], reps int) List[str]
+    mut lines := List[str]()
+    mut c := new_cache(m)
+    warm := prefill_hidden(m, mut c, [100 + t for t in 0..64])
+    pos := c.pos
+    for nt in sizes
+        toks := [(300 + 7 * t) % 20000 for t in 0..nt]
+        mut best := [1000000000000 for _s in 0..PF_STAGES.len()]
+        mut whole := 1000000000000
+        mut same := warm.len() > 0
+        for _r in 0..reps
+            t0 := time.mono_ns()
+            y := prefill_block(m, mut c, toks)
+            whole = whole.min(time.mono_ns() - t0)
+            truncate(mut c, pos)
+            mut ns := [0 for _s in 0..PF_STAGES.len()]
+            e0 := time.mono_ns()
+            cs := [[((pos + t).to_float() * f).cos() for t in 0..nt] for f in m.inv_freq]
+            sn := [[((pos + t).to_float() * f).sin() for t in 0..nt] for f in m.inv_freq]
+            mut x := transpose([dequant_row(m.d, m.embed, m.bf, tok) for tok in toks])
+            ns[0] += time.mono_ns() - e0
+            for li in 0..m.cfg.n_layers
+                x = layer_block_t(m, m.layers[li], x, mut c.kv[li], pos, cs, sn, mut ns)
+            c.pos = pos + nt
+            truncate(mut c, pos)
+            if x != y
+                same = false
+            for s in 0..ns.len()
+                best[s] = best[s].min(ns[s])
+        mut sum := 0
+        for b in best
+            sum += b
+        mut line := "block of {nt}: {whole / 1000} us ({whole / nt / 1000} us a token); stages {sum / 1000} us:"
+        for s in 0..PF_STAGES.len()
+            if best[s] > 0
+                line = "{line} {PF_STAGES[s]} {best[s] / 1000}"
+        lines.push(line)
+        lines.push("timed block equals prefill_block: {same}")
+    lines
+
+## With half-precision scales a block goes through `kmatmuls` and a pass
+## through `rows_u4i8`; a token gets `matvec`'s numbers either way, exact and
+## in the 8-bit activation mode, in a block of several chunks and a pass.
+@test fn kblock_matches_one_token()
+    bf := f16_table()
+    d, m0 := test_layer(37, 96, 4)
+    for act8 in [false, true]
+        mut m := m0
+        m.act8 = act8
+        assert(kblock_ok([m], bf, 19))
+        assert(kblock_ok([m], bf, KEXACT_MAX) == act8)
+        xt := [
+            [(1.7 * c.to_float() + 0.37 * t.to_float()).sin() * (1.0 + t.to_float()) for c in 0..96]
+            for t in 0..19
+        ]
+        y := matmul(d, m, bf, [[xt[t][c] for t in 0..19] for c in 0..96])
+        k := steps_max(act8).min(4)
+        yk := matvecs_k(d, [m, m], bf, xt[0..k])
+        for t in 0..19
+            yt := matvec(d, m, bf, xt[t])
+            for r in 0..37
+                assert_eq(y[r][t], yt[r])
+                if t < k
+                    assert_eq(yk[0][t][r], yt[r])
+                    assert_eq(yk[1][t][r], yt[r])
+
+## Pushing positions together gives the blocks pushing them one by one gives,
+## from an empty layer and from a block cut short with stale values behind.
+@test fn kv_push_all_matches_kv_push()
+    w := 3
+    ks := [[(t * w + j).to_float() * 0.37 for j in 0..w] for t in 0..37]
+    vs := [[-(t * w + j).to_float() * 0.11 for j in 0..w] for t in 0..37]
+    for f16 in [false, true]
+        mut a := List[ref KvBlock]()
+        mut b := List[ref KvBlock]()
+        for t in 0..20
+            kv_push(mut a, ks[t], vs[t], w, f16)
+        kv_push_all(mut b, ks[0..20], vs[0..20], w, f16)
+        # Cut both back into their second block, as `truncate` does.
+        a[1] = block_head(a[1], 2, w)
+        b[1] = block_head(b[1], 2, w)
+        for t in 20..37
+            kv_push(mut a, ks[t], vs[t], w, f16)
+        kv_push_all(mut b, ks[20..37], vs[20..37], w, f16)
+        assert_eq(a.len(), b.len())
+        for i in 0..a.len()
+            assert_eq(a[i].k, b[i].k)
+            assert_eq(a[i].v, b[i].v)
+            assert_eq(a[i].kh, b[i].kh)
+            assert_eq(a[i].vh, b[i].vh)
