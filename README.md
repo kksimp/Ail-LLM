@@ -242,6 +242,34 @@ distribution is at most 0.0018 (without the correction: 3 of 12, 1.0 to 1.8 and 
 Whether the answers are as good has not been scored; `tools/check.sh` does not cover this
 mode.
 
+## 16-bit activations, an opt-in mode (`--act 16`)
+
+`--act 16` rounds each group of 64 inputs of a 4-bit layer to a 16-bit integer by its
+largest magnitude (at most 32,639), kept as two base-256 digit planes; the two planes'
+sums are joined as `s0 + 256 * s1` and folded with the default's terms and order. A
+product is two one-lane calls of `block_u4i8` and the fold in AIL; `AIL_LLM_ACT16=kernel`
+runs it as `rows_u4i8`'s three-plane form with a zero third plane instead (the same
+numbers, as fast as the default). Passes of several tokens use the default's
+three-plane kernel with the zero plane, so drafts keep the same tokens; a prompt is fed
+in passes (the block form has no 16-bit path), and the head is not the certified pick.
+Inside the mode everything holds as for `--act 8` (same bits on every machine, a token
+alone equals a token in a pass, a prefix or memo file records the mode).
+
+`tools/modecheck.py MODEL_DIR 96 -- --act 16` on the real 1.5B 4-bit model (x86 cloud, 4
+cores): 12 of 12 outputs identical to the default's (1,052 of 1,052 tokens), logits at
+most 0.005 apart (`--act 8` in the same run: 6 of 12, 724 of 1,052, 0.26 to 0.40, KL up to
+0.002), decode 7.87 to 8.75 tok/s (`--act 8` 8.01 to 11.82). Not measured on the Mac.
+
+## Task shape knobs (timing only, same bits)
+
+`AIL_LLM_TASKS=N` sets the rows a task of each product's parallel loop takes (default
+128), `AIL_LLM_TASKS=w` one contiguous run of rows a worker of the pool, and
+`AIL_LLM_FUSE=1` runs gate, up, SwiGLU and the packing of down's input as one parallel
+region (needs `w` or 512: with 128-row tasks it is slower). `./run.sh shape MODEL_DIR
+[--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
+each variant alternated in one process, with processor time and context switches a token,
+and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.
+
 ## GGUF files
 
 A model can be one GGUF file in place of a model directory, in every command:

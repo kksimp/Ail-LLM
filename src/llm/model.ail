@@ -1,3 +1,4 @@
+use std.env
 use std.time
 # The Qwen2 decoder: pre-norm attention with grouped KV heads and rotary
 # positions, then a SwiGLU MLP, 28 times; tied or separate output head.
@@ -60,6 +61,12 @@ pub struct Model
     ## it; off (`--full-head`), every pick is the largest of the full head's
     ## logits. The same tokens either way.
     pub pick bool
+    ## The MLP of a one-token step as one parallel region (`mlp_fused`):
+    ## gate, up, SwiGLU and the packing of down's input. Timing only, the
+    ## same bits (`AIL_LLM_FUSE=1`, `set_shape`).
+    pub fuse bool
+    ## The 16-bit activation mode is on (`set_act16`, `--act 16`).
+    pub act16 bool
     ## The head's bounds for the one-lane pass (pick.ail).
     hb HeadBound
 
@@ -95,6 +102,8 @@ pub struct Cache
     pub f16 bool
     ## Filled in the 8-bit activation mode (`Model.act8`).
     pub act8 bool
+    ## Filled in the 16-bit activation mode (`Model.act16`).
+    pub act16 bool
 
 pub fn new_cache(m Model) Cache
     Cache(
@@ -103,6 +112,7 @@ pub fn new_cache(m Model) Cache
         pos: 0,
         f16: m.kv_f16,
         act8: m.act8,
+        act16: m.act16,
     )
 
 ## A half-precision block of `w` values a position: `kh` and the bytes of `vh`.
@@ -214,6 +224,8 @@ fn qlin(
         bias: bias,
         accel: accel,
         act8: false,
+        act16: 0,
+        tasks: 0,
         fmt: FMT_MLX,
         aux: [],
     )
@@ -327,9 +339,12 @@ pub fn load(dir str) Model ! Fail
         dlay: none,
         dtok: none,
         pick: true,
+        fuse: false,
+        act16: false,
         hb: head_bound(d, head, bf),
     )
     _ := set_bf16_fold(mut model, true, HEAD_HALVES)
+    shape_from_env(mut model)
     model
 
 ## Whether a bf16 model's output head also gets half-precision copies of its
@@ -408,6 +423,198 @@ pub fn set_act8(mut m Model, on bool)
         m.layers[i].up.act8 = on
         m.layers[i].down.act8 = on
     m.head.act8 = on
+
+## Turns the 16-bit activation mode (`--act 16`, `QLin.act16`) on (`mode`
+## 1: `rows_u4i8` with a zero third plane; 2: two one-lane calls a product,
+## the same numbers) or off (0) for every 4-bit layer of `m` and its head.
+## MLX 4-bit products only; others keep their exact arithmetic.
+pub fn set_act16(mut m Model, mode int)
+    m.act16 = mode > 0
+    for i in 0..m.layers.len()
+        m.layers[i].q.act16 = mode
+        m.layers[i].k.act16 = mode
+        m.layers[i].v.act16 = mode
+        m.layers[i].o.act16 = mode
+        m.layers[i].gate.act16 = mode
+        m.layers[i].up.act16 = mode
+        m.layers[i].down.act16 = mode
+    m.head.act16 = mode
+
+## The rows a task of every product's parallel loop takes (`QLin.tasks`: 0
+## for `ROWS_STEP`, -1 for one run a worker). Only the time changes.
+pub fn set_tasks(mut m Model, rows int)
+    for i in 0..m.layers.len()
+        m.layers[i].q.tasks = rows
+        m.layers[i].k.tasks = rows
+        m.layers[i].v.tasks = rows
+        m.layers[i].o.tasks = rows
+        m.layers[i].gate.tasks = rows
+        m.layers[i].up.tasks = rows
+        m.layers[i].down.tasks = rows
+    m.head.tasks = rows
+
+## The task shape from the environment, for timing on a machine without a
+## rebuild: `AIL_LLM_TASKS` (rows a task, or `w` for one contiguous run a
+## worker; default `ROWS_STEP`) and `AIL_LLM_FUSE=1` (the one-token MLP as
+## one parallel region, `mlp_fused`). The same bits for every setting.
+pub fn shape_from_env(mut m Model)
+    t := env.get("AIL_LLM_TASKS") else ""
+    if t == "w"
+        set_tasks(mut m, -1)
+    elif n := t.to_int()
+        if n > 0
+            set_tasks(mut m, n)
+    m.fuse = (env.get("AIL_LLM_FUSE") else "") == "1"
+
+## The gate, up and down products of `l` can run as `mlp_fused`: MLX 4-bit,
+## no `--accel`, no biases, and down's inputs whole groups of gate's rows.
+fn mlp_fusable(m Model, l Layer) bool
+    g := l.gate
+    dn := l.down
+    m.fuse
+        and [
+            g,
+            l.up,
+            dn,
+        ].all(|q| q.fmt == FMT_MLX and q.bits == 4 and not q.accel and q.bias.len() == 0)
+        and l.up.rows == g.rows
+        and dn.cols == g.rows
+        and g.rows % dn.group == 0
+
+## One task of `mlp_fused`: rows `r0` to `r1 - 1` of gate and of up times
+## the packed `p`, SwiGLU of them, and those activations packed for down
+## (whole groups) with their group sums.
+struct MlpPart
+    pp PackPart
+    xs List[float]
+
+fn mlp_part(m Model, l Layer, p Packed, xs List[float], r0 int, r1 int) MlpPart
+    g := stack_rows(m.d, [l.gate], m.bf, r0, r1, p, xs)
+    u := stack_rows(m.d, [l.up], m.bf, r0, r1, p, xs)
+    a := g.silu_mul(u, 0, r1 - r0)
+    dn := l.down
+    gd := dn.group
+    pp := if dn.act8
+        act8_part(a, gd, 0, a.len())
+    elif dn.act16 > 0
+        act16_part(a, gd, 0, a.len())
+    else
+        planes_part(a, gd, 0, a.len())
+    MlpPart(pp: pp, xs: group_sums(a, gd))
+
+## The MLP of one token, `down(silu(gate(h)) * up(h))`, with gate, up,
+## SwiGLU and the packing of down's input in one parallel region (a task
+## takes whole groups of down's inputs) and down in a second: two regions
+## where `layer_fwd` has four. Every row, activation, digit and group sum
+## is computed by the same expression as there, so the bits are the same.
+fn mlp_fused(m Model, l Layer, h2 List[float]) List[float]
+    g0 := l.gate
+    dn := l.down
+    xs := group_sums(h2, g0.group)
+    p := pack(h2, g0)
+    gd := dn.group
+    ffn := g0.rows
+    rs := ((task_rows(g0, 2 * ffn) / 2 + gd - 1) / gd * gd).max(gd)
+    steps := (ffn + rs - 1) / rs
+    parts := [mlp_part(m, l, p, xs, i * rs, ffn.min((i + 1) * rs)) par for i in 0..steps]
+    mut a := List[u8]()
+    mut b := List[u8]()
+    mut c := List[u8]()
+    mut sx := List[float]()
+    mut cx := List[float]()
+    mut dxs := List[float]()
+    for q in parts
+        a.extend(q.pp.a)
+        b.extend(q.pp.b)
+        c.extend(q.pp.c)
+        sx.extend(q.pp.sx)
+        cx.extend(q.pp.cx)
+        dxs.extend(q.xs)
+    p4 := if dn.act8
+        Planes(xt: bytes.from_list(a).block_i8(ffn), sx: sx, planes: 1, cx: cx, xp: [])
+    elif dn.act16 > 0
+        planes_of16(a, b, sx, ffn, dn.act16 == 2)
+    else
+        planes_joined(a, b, c, sx, ffn)
+    pd := Packed(p8: PackedX(pk: [], sx: []), p4: p4, pg: no_gpack())
+    split_1(products_1(m.d, [dn], m.bf, pd, dxs, dn.rows), [dn])[0]
+
+## `mlp_part` for the tokens of a pass: each token's activations of rows
+## `r0` to `r1 - 1`, packed for down, one part a token.
+fn mlp_part_k(m Model, l Layer, p PackedK, r0 int, r1 int) List[MlpPart]
+    g := stack_rows_k(m.d, [l.gate], m.bf, r0, r1, p)
+    u := stack_rows_k(m.d, [l.up], m.bf, r0, r1, p)
+    n := r1 - r0
+    dn := l.down
+    gd := dn.group
+    mut out := List[MlpPart]()
+    for t in 0..p.nt
+        a := g[t * n..(t + 1) * n].silu_mul(u[t * n..(t + 1) * n], 0, n)
+        pp := if dn.act8
+            act8_part(a, gd, 0, n)
+        elif dn.act16 > 0
+            act16_part(a, gd, 0, n)
+        else
+            planes_part(a, gd, 0, n)
+        out.push(MlpPart(pp: pp, xs: group_sums(a, gd)))
+    out
+
+## `mlp_fused` for the tokens of a pass (`layer_fwd_k`, `layer_fwd_multi`):
+## gate, up, SwiGLU and down's packing in one region, down in a second; each
+## token gets the bits of the plain MLP, which are those it gets alone.
+fn mlp_fused_k(m Model, l Layer, h2 List[List[float]]) List[List[float]]
+    g0 := l.gate
+    dn := l.down
+    nt := h2.len()
+    p := pack_k(h2, g0)
+    gd := dn.group
+    ffn := g0.rows
+    rs := ((task_rows(g0, 2 * ffn) / 2 + gd - 1) / gd * gd).max(gd)
+    steps := (ffn + rs - 1) / rs
+    parts := [mlp_part_k(m, l, p, i * rs, ffn.min((i + 1) * rs)) par for i in 0..steps]
+    # pack_k's layout: each token's planes one after the other, and per
+    # group the tokens' scales, sums and corrections side by side.
+    mut all := List[u8]()
+    mut xts := List[bytes]()
+    for t in 0..nt
+        mut a := List[u8]()
+        mut b := List[u8]()
+        mut c := List[u8]()
+        for q in parts
+            a.extend(q[t].pp.a)
+            b.extend(q[t].pp.b)
+            c.extend(q[t].pp.c)
+        if dn.act8 and nt <= ONE_LANE_MAX
+            xts.push(bytes.from_list(a).block_i8(ffn))
+        all.extend(a)
+        if not dn.act8
+            all.extend(b)
+            if dn.act16 > 0
+                for _i in 0..ffn
+                    all.push(0)
+            else
+                all.extend(c)
+    mut sx := List[float]()
+    mut sums := List[float]()
+    mut cx := List[float]()
+    for q in parts
+        ng := q[0].pp.sx.len()
+        for j in 0..ng
+            for t in 0..nt
+                sx.push(q[t].pp.sx[j])
+                sums.push(q[t].xs[j])
+                if dn.act8
+                    cx.push(q[t].pp.cx[j])
+    pd := PackedK(
+        xt: bytes.from_list(all).block_i8(ffn),
+        nt: nt,
+        planes: if dn.act8 then 1 else 3,
+        xts: xts,
+        sx: sx,
+        xs: sums,
+        cx: cx,
+    )
+    products_k(m.d, [dn], m.bf, pd)[0]
 
 fn rms(x List[float], w List[float], eps float) List[float]
     mut ss := 0.0
@@ -684,6 +891,9 @@ fn layer_fwd(
     o := matvec(m.d, l.o, m.bf, att)
     x2 := [x[i] + o[i] for i in 0..cfg.dim]
     h2 := rms(x2, l.ln2, cfg.eps)
+    if mlp_fusable(m, l)
+        dn := mlp_fused(m, l, h2)
+        return [x2[i] + dn[i] for i in 0..cfg.dim]
     gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
     g := gu[0]
     u := gu[1]
@@ -753,6 +963,9 @@ fn layer_fwd_k(
     os := matvecs_k(m.d, [l.o], m.bf, atts)[0]
     x2 := [[xs[t][i] + os[t][i] for i in 0..cfg.dim] for t in 0..nt]
     h2 := [rms(x, l.ln2, cfg.eps) for x in x2]
+    if mlp_fusable(m, l) and one_pass_k([l.gate], nt)
+        dk := mlp_fused_k(m, l, h2)
+        return [[x2[t][i] + dk[t][i] for i in 0..cfg.dim] for t in 0..nt]
     gu := matvecs_k(m.d, [l.gate, l.up], m.bf, h2)
     parts := [
         swiglu(
@@ -843,6 +1056,9 @@ fn layer_fwd_multi(
     os := matvecs_k(m.d, [l.o], m.bf, atts)[0]
     x2 := [[xs[t][i] + os[t][i] for i in 0..cfg.dim] for t in 0..nt]
     h2 := [rms(x, l.ln2, cfg.eps) for x in x2]
+    if mlp_fusable(m, l) and one_pass_k([l.gate], nt)
+        dk := mlp_fused_k(m, l, h2)
+        return [[x2[t][i] + dk[t][i] for i in 0..cfg.dim] for t in 0..nt]
     gu := matvecs_k(m.d, [l.gate, l.up], m.bf, h2)
     parts := [
         swiglu(
