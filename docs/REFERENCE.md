@@ -107,6 +107,8 @@ Earlier points, for the trend: exact decode was 5.2 tok/s before `block_u4i8`
 | MLX 4-bit directory, decode `--act 8`, drafts, edit prompt | 8.0 tok/s (no drafts) | 13.5 tok/s | +69% |
 | Q4_K_M file, decode exact, drafts, edit prompt | 5.3 tok/s (no drafts) | 8.8 tok/s | +66% |
 | heap after load and one generation, MLX directory | 265 MB | 265 MB | |
+| `serve --http`, 5 concurrent chat requests, exact, decoding (total) | | 11.1 tok/s (e2485a4) | |
+| `serve --http`, 16 concurrent chat requests, `--act 8`, decoding (total) | | 17.4 tok/s (e2485a4) | |
 
 GGUF prompts are measured on 172 tokens, the MLX prompt on 750.
 
@@ -126,6 +128,10 @@ plain, 7.7 with drafts (the policy feeds a draft only when its expected gain is 
 step and caps a generation's loss at 2% plus two steps). Q4_K_M file, 80 tokens: 4.9 plain,
 8.8 with drafts (60 of 60). A pass of 2 / 3 / 5 exact tokens costs 1.6 / 2.2 / 3.0 steps.
 Five requests in one pass (`ail-llm batch`): 4.9 tok/s alone, 9.8 together.
+The `serve --http` rows (`tools/share.py`, 60 tokens each, prompts' feeding left out) are
+against 7.1 and 9.8 tok/s for the same requests one at a time in the same session; with
+the prompts included, 6.1 to 8.8 and 8.8 to 14.4 tok/s (docs/RESEARCH.md, "Several
+streams in one pass").
 
 The box's speed moves between sessions, so a current number is the last one scaled by an
 A/B in one session. Q6_K matrices in blocks: the build before gave 13.8 and 19.7 tok/s

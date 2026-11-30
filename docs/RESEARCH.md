@@ -587,26 +587,72 @@ per stream because each token fills three lanes.
 the same ids alone and together, and stream 0 alone had the ids of a plain `--no-lookup`
 run. The pass widens as streams end (stream 1 stops at 37 tokens).
 
-**The resident server.** `serve` answers one request at a time (`Engine.complete` runs
-`generate_after` to the end), so sharing passes is not a small change. The design:
-`generate_after`'s loop becomes a `Stream` value (sampler, stop state, drafts, output so
-far) with `feed(logits) -> token or finish`; the engine keeps a list of live streams,
-each with its own cache taken from the prefix logic (`sealed` copies of the best saved
-cache, as `prime` does); a scheduler loop reads requests without blocking (a reader task
-handing lines over), prefills new prompts in blocks, then runs one `steps_multi` and one
-`heads_logits` over the live streams and hands each its logits. Sampling stays per
-stream (its own seeded sampler), so a sampled stream is as independent as a greedy one.
+**The resident server (built, 2026-11-30).** `serve --http` decodes concurrent requests
+together. `generate_after`'s loop is a `Stream` value (generate.ail): `advance` picks tokens
+until the next needs the model, `feed_alone` feeds it as a request alone always did
+(`Spec.feed`: the same passes and drafts), `end` makes the `Generation`. The engine keeps
+the live requests (`Engine.start`, `Engine.work`): the first while the active cache is free
+takes it with the prefix logic, the memo and the work-ahead hand-off, exactly as a request
+alone; the others get a `sealed` copy of the saved or live cache that shares the longest
+prefix with their prompt (`own_cache`). A prompt that arrives while others are live is fed
+64 ids a pass (`feed_slices`), so they are not stalled for its whole prompt. Each `work`
+call feeds every waiting stream: one alone through `feed_alone`, several through one
+`steps_streams` and one `heads_logits` per group of `steps_max` (`share_pass`). The HTTP
+loop takes every waiting request between passes (`try_recv`); work ahead runs only when no
+request is live. Each stream has its own seeded sampler, so a sampled stream is as
+independent of its batch as a greedy one.
 
-**Streams and drafts in one pass.** A pass has `steps_max` token slots (5 exact, 16 with
-`--act 8`) and its cost grows slowly with the slots used (5 tokens cost 2.8 steps). Each
-live stream takes one slot for its next token first; spare slots go to drafts, to the
-stream whose drafts are most likely to be chosen (its running acceptance rate `p`,
-94% on edit prompts): the `d`-th draft token of a stream is worth `p^d` tokens, so slots
-go one at a time to the highest `p^d` while it beats the slot's marginal cost (about 0.3
-to 0.5 of a step exact, less with `--act 8`). One stream alone gets all spare slots (the
-present lookup drafts); five exact streams get none. This needs `steps_multi` to take a
-few tokens per stream (`steps_hidden` per stream, joined in one `matvecs_k`), the same
-code with the attention of token `j` of stream `s` at `caches[s].pos + j`.
+**Streams and drafts in one pass.** `steps_streams` takes several tokens per stream: token
+`j` of stream `s` at position `caches[s].pos + j`, one `matvecs_k` for all, attention per
+stream (`steps_multi` is its one-token case). Each stream takes a slot for its chosen
+token; the spare slots go one at a time to the stream whose next drafted token is likeliest
+to be chosen (the product of `Spec.chance` along its draft, as `draft_len` counts it), while
+that raises expected tokens per pass cost (`share_cost`: `pass_cost`, and 0.48 steps a token
+past 8 in the 8-bit mode). Drafts from short matches keep their loss budget
+(`Spec.budget_shared`, each slot at its marginal cost). Shared passes are not timed into
+`Model.costs`.
+
+Measured with `tools/share.py` (K clients: each request alone, then all K at once on a new
+server, so none is answered from the memo). Cloud box, 1.5B coder model, AIL 29h, one
+`llmrun` session; t/s is total tokens over the client's wall time, prompts included; "dec"
+leaves out the prompts' feeding (`ms_first`; meaningful only when no prompt is sliced);
+passes are the engine's (shared run: alone + shared); latency is the mean per request.
+Every shared answer had the ids of its solo answer.
+
+Chat prompts (16 short coding questions), `-n 60`:
+
+| K | mode | tokens | solo t/s | shared t/s | solo dec | shared dec | passes solo / shared | latency solo / shared |
+|---|---|---|---|---|---|---|---|---|
+| 1 | exact | 60 | 5.85 | 6.09 | 7.63 | 7.78 | 59 / 59+0 | 10.3 / 9.9 s |
+| 2 | exact | 120 | 6.28 | 6.96 | 7.61 | 8.68 | 109 / 1+58 | 9.6 / 17.2 s |
+| 3 | exact | 157 | 6.05 | 7.08 | 7.37 | 9.01 | 146 / 1+58 | 8.6 / 20.4 s |
+| 5 | exact | 277 | 6.07 | 8.84 | 7.13 | 11.07 | 264 / 0+59 | 9.1 / 29.0 s |
+| 8 | `--act 8` | 454 | 8.57 | 13.24 | 9.63 | 16.12 | 443 / 0+59 | 6.6 / 32.8 s |
+| 16 | `--act 8` | 917 | 8.75 | 14.42 | 9.77 | 17.38 | 897 / 0+59 | 6.5 / 61.3 s |
+
+Shared decoding gains 1.14x (2), 1.22x (3), 1.55x (5) exact and 1.67x (8), 1.78x (16) with
+`--act 8`; with the prompts' feeding included, 1.11x to 1.65x. Few drafts ride along on
+these prompts (fresh text): 1 of 5, 1 of 7 and 9 of 13 drafted tokens chosen at K = 2, 3, 5.
+`ail-llm batch` measured more (2.01x at 5 exact) because it decodes from caches already fed
+and its passes do nothing else; the gap is the per-pass work of the engine and noise.
+
+The edit, bug-fix and fresh prompts (the first two copy much of the prompt), `--chat`,
+`-n 100`, drafts on unless said:
+
+| K | mode | passes solo / shared | drafted chosen / fed (shared) | solo t/s | shared t/s |
+|---|---|---|---|---|---|
+| 1 | exact | 39 / 39+0 | 60 / 62 | 4.40 | 4.44 |
+| 2 | exact | 98 / 16+43 | 96 / 109 | 4.58 | 4.23 |
+| 3 | exact | 192 / 35+60 | 94 / 102 | 4.93 | 4.75 |
+| 2 | exact, no drafts | 198 / 6+96 | - | 3.85 | 3.81 |
+| 3 | exact, no drafts | 297 / 2+99 | - | 4.25 | 4.77 |
+| 2 | `--act 8` | 93 / 18+37 | 106 / 116 | 5.51 | 5.76 |
+| 3 | `--act 8` | 192 / 37+61 | 101 / 109 | 5.95 | 6.96 |
+
+Drafts in spare slots cut two shared edit streams from 102 passes to 59. Here the wall time
+is mostly the prompts (225 and 160 tokens fed one after the other, in slices while another
+request is live), so the totals move little; the "dec" column is not given because the
+sliced prompts' `ms_first` includes the passes they waited through.
 
 ## Attention on the decode-step kernels, and prompt memory (AIL 81e99899, 2026-11-30)
 
