@@ -26,6 +26,8 @@ architectures, the server and speed work come next; Windows comes last.
 ./run.sh samebits                                # same-bits test: this machine against the recorded hashes
 ./run.sh --accel MODEL_DIR "fn fib(n int) int"   # the GPU build (macOS, experimental)
 ./run.sh MODEL_DIR "fn fib(n int) int" --gpu-head greedy  # the output head on the GPU (Metal or Vulkan, experimental)
+./run.sh MODEL_DIR "fn fib(n int) int" --gpu-token f32-fused  # a whole token on the GPU, AIL's f32 profile (Metal, experimental)
+./run.sh replay                                  # the f32 token's plans through AIL's kernels as C++ (any host)
 ```
 
 `--gpu-head exact` (also `serve ... --gpu-head exact`) runs the output head's 4-bit product
@@ -43,6 +45,22 @@ with the bias, the residuals, both RMSNorms and SwiGLU as AIL's decode ops: four
 `run_all`s a layer (q, k, v; o; gate and up; down), each reading back only the vector the CPU
 packs for the next one. Attention stays on the CPU over the CPU's cache. The hidden states are
 the CPU's bit for bit (`SAMEBITS_EXTRA="--gpu-layers exact --gpu-head exact" ./run.sh samebits`).
+
+`--gpu-token f32` (also for `serve`) runs a whole decode token on the GPU as one plan: every
+layer, the final norm, the head and the argmax in one `run_all` on AIL's f32 profile, the KV
+cache on the device in half precision, only the token (or, when sampling, the logits) read
+back. Its numbers are AIL's f32 profile, **not** the exact path's: `f32` packs each product's
+inputs to one digit (the fastest form, and coarse: on the 1.5B model its logits differ from
+the exact path's by up to a quarter of the largest), `f32-fused` and `f32-plain` to three
+digits (within 4e-4 of the largest logit). It checks three tokens at load against the same
+profile written in AIL on the CPU, every layer and logit bit for bit, and stays on the CPU's
+exact path otherwise. The prompt is fed one token a run; drafts, memos and prefix files are
+not used. Metal only at this AIL (on Vulkan it says so and stays on the CPU);
+`AIL_LLM_TOKEN_CPU=1` runs the CPU reference in the device's place, and `./run.sh replay`
+runs the plans through AIL's kernels compiled as C++ on any host. `./run.sh kernels MODEL_DIR
+--gpu-token f32` prints only its lines: the quality against the exact path on a prompt, then
+ms a token at positions 64, 255 and 1023 (upload, GPU, read back) beside the CPU's exact
+token. See [notes/gpu-token.md](notes/gpu-token.md).
 
 `--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
 `src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the
@@ -90,7 +108,7 @@ kernel does and gets the same exact integer sums per group. With 4-bit weights t
 are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
 tokens in each float lane (one multiply-add does both) and still be exact.
 
-`./run.sh kernels MODEL_DIR [--act 8] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [REPS]` times each one-token product of the first
+`./run.sh kernels MODEL_DIR [--act 8] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
 token and one layer's parts outside the products, with attention over N positions (default
 64; past 64 the keys and values are made up) on the cache of `--kv` (default f16, as

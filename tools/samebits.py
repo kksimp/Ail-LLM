@@ -260,6 +260,31 @@ def main():
         gh = gh and got == cpu
     print("head on the CPU and greedy head on the GPU: " + ("same tokens" if gh else "DIFFERENT") + " (" + where + ")")
     ok_gh = gh
+    # The f32 token (--gpu-token, src/llm/gtok.ail) is AIL's f32 profile, not the exact path's numbers: its greedy
+    # ids are reported against the exact path's, not required to equal them. Where its kernels do not run (they
+    # are Metal only), AIL_LLM_TOKEN_CPU=1 runs the profile's CPU reference in the device's place.
+    exact = gen([])[0].split()
+    for form in ("f32", "f32-plain"):
+        env = dict(os.environ)
+        for attempt in (0, 1):
+            p = subprocess.run([exe, model, "x", "--ids", ids, "-n", "80", "--quiet"] + more + ["--gpu-token", form],
+                               capture_output=True, text=True, env=env)
+            if p.returncode != 0:
+                sys.exit("samebits: ail-llm failed:\n" + p.stderr)
+            said = ([l for l in p.stderr.splitlines() if l.startswith("--gpu-token")] or [""])[0]
+            if "not run" in said and attempt == 0:
+                env["AIL_LLM_TOKEN_CPU"] = "1"
+                continue
+            break
+        got = [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:].split()
+        k = 0
+        while k < min(len(got), len(exact)) and got[k] == exact[k]:
+            k += 1
+        where = "the device" if "Metal" in said else ("the CPU reference" if "CPU reference" in said else "NOT RUN")
+        tail = "all equal" if k == len(exact) == len(got) else "first difference at %d" % k
+        print("f32 token %s on %s: %d of %d greedy ids equal to the exact path's (%s; reported, not required)"
+              % (form, where, k, len(exact), tail))
+        print("  " + said)
     text = "".join("%s %s\n" % (h, k) for k, h in rows)
     print(text, end="")
     ok = rows[0][1] == rows[2][1] and rows[1][1] == rows[3][1]

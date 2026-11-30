@@ -744,3 +744,29 @@ Our f32-bounds head (`--gpu-head greedy-msl`) is 3.3 ms and gives the CPU's toke
 SIGSEGV in `std.file.Writer.write_bytes` (a 12-line program reproduces it), so `serve`
 over standard input crashes and plain `./run.sh samebits` fails its resident-engine line
 there. Linux is fine. Reported to kksimp/ail.
+
+## Seed 29h (AIL 4a94d01a8): a whole token in the f32 profile (`--gpu-token`, 2026-11-30)
+
+**Built.** `--gpu-token f32|f32-fused|f32-plain` ([notes/gpu-token.md](../notes/gpu-token.md),
+`src/llm/gtok.ail`): every layer, the final norm, the head and the argmax of a decode token
+in one `run_all` on AIL's f32 kernels (std.gpu.20, 21, 25), the KV cache on the device in
+half precision, the token (or the logits) read back. Beside it the same profile in AIL `f32`
+on the CPU, ported from AIL's `tools/gpu/layer/layer.ail`; the mode checks three tokens
+against it at load, every layer and logit bit for bit, or stays on the CPU's exact path.
+
+**Verified in the cloud, without Metal.** At this AIL the f32 kernels are MSL only, and on
+Vulkan `decode.open32` traps; so no f32 kernel ran on a GPU. The plans of all three forms
+ran through AIL's kernels compiled as C++ (`replay.cpp`) against the CPU reference, every
+layer's output, the logits and the token byte for byte: the samebits model (both scale
+types) and the real 1.5B model at position 17, 677 or 452 dispatches, 0 differences. The
+exact paths are unchanged (`samebits` against the recorded hashes).
+
+**Quality.** One digit an activation (`f32`, the fastest form in AIL's numbers) is coarse:
+over a 58-token code prompt on the 1.5B model its logits differ from the exact path's by up
+to 3.6 (a quarter of the largest), and the top token differs at 4 of 58 positions (where the
+exact path's own top two were 0.07 to 0.52 apart). Three digits (`f32-fused`, `f32-plain`)
+differ by at most 0.0072 (4e-4 of the largest), the same top token at 58 of 58. Greedy
+generations (CPU reference): a 12-token prompt, 48 tokens, both forms equal to the exact ids;
+a 32-token chat prompt, 96 tokens, three digits all equal, one digit equal for 86 then one
+different token. Not measured: any time on a GPU, and the load check on Metal. The Mac run
+decides: `./run.sh kernels MODEL_DIR --gpu-token f32` (and `f32-fused`).
