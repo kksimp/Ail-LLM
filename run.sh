@@ -10,7 +10,7 @@
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   ./run.sh replay [MODEL_DIR]            the f32 token's plans (--gpu-token) run by AIL's kernels compiled as C++, any host
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
-#   ./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]  drafts on against --no-lookup, 12 editor prompts
+#   ./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]  drafts on against --no-lookup, 14 editor prompts
 #   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
 # Set AIL=/path/to/ail to use an AIL you already have.
 set -euo pipefail
