@@ -203,14 +203,11 @@ weights are read in place from the mapped file. What is there:
 - The architecture `qwen2` (the decoder this program runs).
 
 A prompt goes through the layers in blocks of tokens, as for an MLX directory: AIL's
-`block_q4_0`, `block_q8_0` and `block_q4_k` take 16 lanes, so one pass over a few rows
-carries five tokens of three digit planes each, or 16 tokens with `--act 8`. A token gives
-the same bits in a block as alone (`--stepwise`). Decoding stays on the one-row kernels:
-the block form measured slower there on weights that are not in cache.
-
-The K formats other than Q4_K take a prompt a token after another on the one-row kernels
-while a task's rows are in cache: AIL's `block_q6_k`, `block_q5_k`, `block_q3_k` and
-`block_q2_k` run at scalar speed on x86-64 for now.
+`block_q4_0`, `block_q8_0`, `block_q4_k`, `block_q6_k`, `block_q5_k`, `block_q3_k` and
+`block_q2_k` take 16 lanes, so one pass over a few rows carries five tokens of three digit
+planes each, or 16 tokens with `--act 8`. A token gives the same bits in a block as alone
+(`--stepwise`). Decoding stays on the one-row kernels: the block form measured slower there
+on weights that are not in cache.
 
 Not there yet: Q4_1, Q5_0, Q5_1 and the I-quants.
 
