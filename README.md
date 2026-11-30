@@ -259,6 +259,18 @@ learns what the model wrote instead, so later drafts from there carry the new na
 drafting over the ids of a plain run without the model: passes, drafted and chosen tokens,
 and an estimate of the passes' cost (`--no-resync`: drafting as before the index).
 
+How much of a guess from repeats to feed is an expected gain: draft `d` tokens when
+`(1 + p + ... + p^d)` beats the cost of a pass of `1 + d` tokens in steps, where `p` comes
+from the match length (a match of 16 tokens is a copy) and the record of recent guesses,
+drafted or not, and the costs are timed on the machine as it runs (a table is only the
+prior; every 64th likely guess left out for dear passes is fed to time them again). Drafts
+from shorter matches may lose at most 2% of the tokens chosen and two steps, net, over a
+generation. `./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]` runs 12 editor
+prompts both ways, checks the ids are identical and prints tok/s, drafted and chosen tokens
+and a load-independent estimate; stderr's `pass sizes:` and `pass costs:` lines show the
+passes fed and their timed costs. `AIL_LLM_PASS_SCALE=150` (testing only) makes
+multi-token passes 1.5x dearer.
+
 ## Memo files
 
 `--memo FILE` keeps a file of greedy continuations: for each token prefix a run has seen,

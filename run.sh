@@ -9,6 +9,7 @@
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
+#   ./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]  drafts on against --no-lookup, 12 editor prompts
 #   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
 # Set AIL=/path/to/ail to use an AIL you already have.
 set -euo pipefail
@@ -55,11 +56,20 @@ build() {
 cmd="${1:-}"
 case "$cmd" in
     "" | -h | --help)
-        sed -n '2,13p' "$0"
+        sed -n '2,14p' "$0"
         ;;
     build)
         build
         echo "built $exe" >&2
+        ;;
+    draftbench)
+        build
+        shift
+        model="${1:?MODEL_DIR}"
+        shift
+        n=120
+        if [ $# -gt 0 ] && [[ "$1" =~ ^[0-9]+$ ]]; then n="$1"; shift; fi
+        exec python3 tools/draftbench/draftbench.py "$exe" "$model" -n "$n" "$@"
         ;;
     bench)
         build
