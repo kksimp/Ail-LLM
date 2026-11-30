@@ -104,7 +104,16 @@ lane), `--gpu-head`, `--gpu-layers`, `--gpu-token`, a head bias, sampling, a pen
 GGUF passes of several tokens the full head runs. In `serve --http` a shared pass takes the
 picks when every request in it is greedy with no penalty, else every token's logits. `--full-head` turns it off for comparison (the same tokens).
 `./run.sh picks MODEL_DIR PROMPT [-n N] [--chat] [--act 8] [--reps R]` checks the picks
-against the full head on the head inputs of a real generation and times both.
+against the full head on the head inputs of a real generation and times both, with the
+stages of a pick and a pass's picks together against one state at a time.
+On real text a pick computes about one row exactly; nearly all its cost is the one-lane pass,
+whose lanes are the tokens of the pass. A pass of two tokens picks its states one at a time
+and stops at a refused draft (`heads_pick_draft`): two one-lane passes cost what one pass of
+two lanes costs, and a refused draft costs half. Undecided tokens of a pass run the full head
+together, and many surviving rows are computed in runs over tasks. Measured and rejected: a
+first bound that reads fewer bytes (per-row or per-group norms, the scales alone, or the top
+2 bits of each weight) leaves 83 to 100 % of the rows even against the exact top logit, as its
+worst-case term is two to three times the top logit.
 
 `--chat` renders the prompt with the model's chat template (`chat_template.jinja`, or
 `chat_template` in `tokenizer_config.json`), with `--system TEXT` as the system message.
