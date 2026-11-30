@@ -625,83 +625,6 @@ fn mlp_fused(m Model, l Layer, h2 List[float]) List[float]
     pd := Packed(p8: PackedX(pk: [], sx: []), p4: p4, pg: no_gpack())
     split_1(products_1(m.d, [dn], m.bf, pd, dxs, dn.rows), [dn])[0]
 
-## `mlp_part` for the tokens of a pass: each token's activations of rows
-## `r0` to `r1 - 1`, packed for down, one part a token.
-fn mlp_part_k(m Model, l Layer, p PackedK, r0 int, r1 int) List[MlpPart]
-    g := stack_rows_k(m.d, [l.gate], m.bf, r0, r1, p)
-    u := stack_rows_k(m.d, [l.up], m.bf, r0, r1, p)
-    n := r1 - r0
-    dn := l.down
-    gd := dn.group
-    mut out := List[MlpPart]()
-    for t in 0..p.nt
-        a := g[t * n..(t + 1) * n].silu_mul(u[t * n..(t + 1) * n], 0, n)
-        pp := if dn.act8
-            act8_part(a, gd, 0, n)
-        elif dn.act16 > 0
-            act16_part(a, gd, 0, n)
-        else
-            planes_part(a, gd, 0, n)
-        out.push(MlpPart(pp: pp, xs: group_sums(a, gd)))
-    out
-
-## `mlp_fused` for the tokens of a pass (`layer_fwd_k`, `layer_fwd_multi`):
-## gate, up, SwiGLU and down's packing in one region, down in a second; each
-## token gets the bits of the plain MLP, which are those it gets alone.
-fn mlp_fused_k(m Model, l Layer, h2 List[List[float]]) List[List[float]]
-    g0 := l.gate
-    dn := l.down
-    nt := h2.len()
-    p := pack_k(h2, g0)
-    gd := dn.group
-    ffn := g0.rows
-    rs := ((task_rows(g0, 2 * ffn) / 2 + gd - 1) / gd * gd).max(gd)
-    steps := (ffn + rs - 1) / rs
-    parts := [mlp_part_k(m, l, p, i * rs, ffn.min((i + 1) * rs)) par for i in 0..steps]
-    # pack_k's layout: each token's planes one after the other, and per
-    # group the tokens' scales, sums and corrections side by side.
-    mut all := List[u8]()
-    mut xts := List[bytes]()
-    for t in 0..nt
-        mut a := List[u8]()
-        mut b := List[u8]()
-        mut c := List[u8]()
-        for q in parts
-            a.extend(q[t].pp.a)
-            b.extend(q[t].pp.b)
-            c.extend(q[t].pp.c)
-        if dn.act8 and nt <= ONE_LANE_MAX
-            xts.push(bytes.from_list(a).block_i8(ffn))
-        all.extend(a)
-        if not dn.act8
-            all.extend(b)
-            if dn.act16 > 0
-                for _i in 0..ffn
-                    all.push(0)
-            else
-                all.extend(c)
-    mut sx := List[float]()
-    mut sums := List[float]()
-    mut cx := List[float]()
-    for q in parts
-        ng := q[0].pp.sx.len()
-        for j in 0..ng
-            for t in 0..nt
-                sx.push(q[t].pp.sx[j])
-                sums.push(q[t].xs[j])
-                if dn.act8
-                    cx.push(q[t].pp.cx[j])
-    pd := PackedK(
-        xt: bytes.from_list(all).block_i8(ffn),
-        nt: nt,
-        planes: if dn.act8 then 1 else 3,
-        xts: xts,
-        sx: sx,
-        xs: sums,
-        cx: cx,
-    )
-    products_k(m.d, [dn], m.bf, pd)[0]
-
 fn rms(x List[float], w List[float], eps float) List[float]
     mut ss := 0.0
     for v in x
@@ -879,6 +802,10 @@ fn attention(q List[float], bs List[ref KvBlock], n int, nh int, nkv int, hd int
     g := STEP_TASK_HEADS
     [att_task(q, bs, n, k, g, nh, nkv, hd) par for k in 0..att_tasks(bs, nh, nkv, g)].flatten()
 
+## Heads a task of a pass's attention (`layer_fwd_multi`): its tokens give
+## the pool tasks enough.
+PASS_TASK_HEADS := 2
+
 ## Attention on a half-precision cache through the decode-step kernels
 ## (`heads16`); off, `head_out`'s loops. The two give the same bits.
 ATT_KERNELS := true
@@ -1009,84 +936,56 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
     c.pos += 1
     x
 
-## `layer_fwd` for a few tokens at positions `pos..`: each matrix is read once
-## for all of them (`matvecs_k`), and every token gets the numbers `layer_fwd`
-## gives it alone.
-fn layer_fwd_k(
-    m Model,
-    l Layer,
-    xs List[List[float]],
-    mut kv List[ref KvBlock],
-    pos int,
-    cs List[List[float]],
-    sn List[List[float]],
-) List[List[float]]
-    cfg := m.cfg
-    nt := xs.len()
-    hs := [rms(x, l.ln1, cfg.eps) for x in xs]
-    qkv := matvecs_k(m.d, [l.q, l.k, l.v], m.bf, hs)
-    mut qs := qkv[0]
-    mut ks := qkv[1]
-    for t in 0..nt
-        rope(mut qs[t], cfg.n_heads, cfg.hd, cs[t], sn[t])
-        rope(mut ks[t], cfg.n_kv, cfg.hd, cs[t], sn[t])
-        kv_push(mut kv, ks[t], qkv[2][t], cfg.n_kv * cfg.hd, m.kv_f16)
-    rep := cfg.n_heads / cfg.n_kv
-    nh := cfg.n_heads
-    # The heads of all the tokens in one parallel loop once their positions
-    # together reach `layer_fwd`'s bound.
-    heads := if nt * (pos + nt) >= 128
-        [
-            head_out(qs[j / nh], kv, pos + j / nh + 1, j % nh, rep, cfg.n_kv, cfg.hd) par
-            for j in 0..nt * nh
-        ]
-    else
-        [
-            head_out(qs[j / nh], kv, pos + j / nh + 1, j % nh, rep, cfg.n_kv, cfg.hd)
-            for j in 0..nt * nh
-        ]
-    atts := [heads[t * nh..(t + 1) * nh].flatten() for t in 0..nt]
-    os := matvecs_k(m.d, [l.o], m.bf, atts)[0]
-    x2 := [[xs[t][i] + os[t][i] for i in 0..cfg.dim] for t in 0..nt]
-    h2 := [rms(x, l.ln2, cfg.eps) for x in x2]
-    if mlp_fusable(m, l) and one_pass_k([l.gate], nt)
-        dk := mlp_fused_k(m, l, h2)
-        return [[x2[t][i] + dk[t][i] for i in 0..cfg.dim] for t in 0..nt]
-    gu := matvecs_k(m.d, [l.gate, l.up], m.bf, h2)
-    parts := [
-        swiglu(
-            gu[0][j / ACT_PARTS],
-            gu[1][j / ACT_PARTS],
-            (j % ACT_PARTS) * cfg.ffn / ACT_PARTS,
-            (j % ACT_PARTS + 1) * cfg.ffn / ACT_PARTS,
-        ) par
-        for j in 0..nt * ACT_PARTS
-    ]
-    acts := [parts[t * ACT_PARTS..(t + 1) * ACT_PARTS].flatten() for t in 0..nt]
-    dn := matvecs_k(m.d, [l.down], m.bf, acts)[0]
-    [[x2[t][i] + dn[t][i] for i in 0..cfg.dim] for t in 0..nt]
+## The stages of a pass that `ail-llm glue` times (`steps_ns`), in order:
+## the products' parallel loops, the packing of their inputs, the copy of
+## their results into a list a matrix and token, RMSNorm, RoPE, the KV
+## pushes, attention, SwiGLU, the residual adds, and the setup of the pass
+## (embedding rows, the rotation tables).
+pub PASS_STAGES := [
+    "products",
+    "pack",
+    "split",
+    "norms",
+    "rope",
+    "kv",
+    "attention",
+    "swiglu",
+    "residual",
+    "setup",
+]
 
-## Feeds `toks` (1 to `steps_max`) at positions `c.pos..` through one pass
-## over the weights and returns each token's last hidden state: the numbers
-## `step_hidden` gives for each in turn.
-pub fn steps_hidden(m Model, mut c Cache, toks List[int]) List[List[float]]
-    requires toks.len() > 0 and toks.len() <= steps_max(m.act8)
-    pos := c.pos
-    nt := toks.len()
-    cs := [[((pos + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
-    sn := [[((pos + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
-    mut xs := [dequant_row(m.d, m.embed, m.bf, tok) for tok in toks]
-    for li in 0..m.cfg.n_layers
-        xs = layer_fwd_k(m, m.layers[li], xs, mut c.kv[li], pos, cs, sn)
-    c.pos += nt
-    xs
+## Indexes into `PASS_STAGES`.
+ST_PROD := 0
+ST_PACK := 1
+ST_SPLIT := 2
+ST_NORM := 3
+ST_ROPE := 4
+ST_KV := 5
+ST_ATT := 6
+ST_ACT := 7
+ST_RES := 8
+ST_SETUP := 9
+
+## The clock for `lap`: 0 when `ns` is empty (no timing).
+fn clock(ns List[int]) int
+    if ns.is_empty() then 0 else time.mono_ns()
+
+## Adds the time since `t0` to stage `s` of `ns` when timing, and gives the
+## clock for the next stage.
+fn lap(mut ns List[int], s int, t0 int) int
+    if ns.is_empty()
+        return 0
+    t := time.mono_ns()
+    ns[s] += t - t0
+    t
 
 ## `layer_fwd` for the tokens of several streams: token `t` belongs to stream
 ## `owner[t]` and sits at position `at[t]` of that stream's cache (a stream's
 ## tokens come one after the other, in order). The products read each matrix
 ## once for all tokens (`matvecs_k`); attention runs per token against its own
-## stream's keys and values, as `layer_fwd_k` does for one stream. Every token
-## gets the numbers `layer_fwd` gives it alone.
+## stream's keys and values. Every token gets the numbers `layer_fwd` gives it
+## alone. With `ns` not empty, each stage's time is added to it
+## (`PASS_STAGES`).
 fn layer_fwd_multi(
     m Model,
     l Layer,
@@ -1097,55 +996,82 @@ fn layer_fwd_multi(
     at List[int],
     cs List[List[float]],
     sn List[List[float]],
+    mut ns List[int],
 ) List[List[float]]
     cfg := m.cfg
     nt := xs.len()
+    mut t := clock(ns)
     hs := [rms(x, l.ln1, cfg.eps) for x in xs]
-    qkv := matvecs_k(m.d, [l.q, l.k, l.v], m.bf, hs)
+    t = lap(mut ns, ST_NORM, t)
+    qkv := matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns)
+    t = clock(ns)
     mut qs := qkv[0]
     mut ks := qkv[1]
     mut work := 0
-    for t in 0..nt
-        rope(mut qs[t], cfg.n_heads, cfg.hd, cs[t], sn[t])
-        rope(mut ks[t], cfg.n_kv, cfg.hd, cs[t], sn[t])
-        kv_push(mut caches[owner[t]].kv[li], ks[t], qkv[2][t], cfg.n_kv * cfg.hd, m.kv_f16)
-        work += at[t] + 1
-    rep := cfg.n_heads / cfg.n_kv
+    for j in 0..nt
+        rope(mut qs[j], cfg.n_heads, cfg.hd, cs[j], sn[j])
+        rope(mut ks[j], cfg.n_kv, cfg.hd, cs[j], sn[j])
+        work += at[j] + 1
+    t = lap(mut ns, ST_ROPE, t)
+    # Each stream's tokens at once: a half-precision block is built once for
+    # the positions it takes (`kv_push_all`), the same blocks.
+    mut j0 := 0
+    while j0 < nt
+        mut j1 := j0 + 1
+        while j1 < nt and owner[j1] == owner[j0]
+            j1 += 1
+        kv_push_all(
+            mut caches[owner[j0]].kv[li],
+            ks[j0..j1],
+            qkv[2][j0..j1],
+            cfg.n_kv * cfg.hd,
+            m.kv_f16,
+        )
+        j0 = j1
+    t = lap(mut ns, ST_KV, t)
     nh := cfg.n_heads
-    heads := if work >= 128
-        [
-            head_out(
-                qs[j / nh],
-                caches[owner[j / nh]].kv[li],
-                at[j / nh] + 1,
-                j % nh,
-                rep,
-                cfg.n_kv,
-                cfg.hd,
+    nkv := cfg.n_kv
+    hd := cfg.hd
+    # The tokens' heads in one parallel loop once their positions together
+    # reach `attention`'s bound; below it, each token's on this thread.
+    atts := if work >= 128
+        tk := att_tasks(caches[owner[0]].kv[li], nh, nkv, PASS_TASK_HEADS)
+        heads := [
+            att_task(
+                qs[j / tk],
+                caches[owner[j / tk]].kv[li],
+                at[j / tk] + 1,
+                j % tk,
+                PASS_TASK_HEADS,
+                nh,
+                nkv,
+                hd,
             ) par
-            for j in 0..nt * nh
+            for j in 0..nt * tk
         ]
+        [heads[j * tk..(j + 1) * tk].flatten() for j in 0..nt]
     else
-        [
-            head_out(
-                qs[j / nh],
-                caches[owner[j / nh]].kv[li],
-                at[j / nh] + 1,
-                j % nh,
-                rep,
-                cfg.n_kv,
-                cfg.hd,
-            )
-            for j in 0..nt * nh
-        ]
-    atts := [heads[t * nh..(t + 1) * nh].flatten() for t in 0..nt]
-    os := matvecs_k(m.d, [l.o], m.bf, atts)[0]
-    x2 := [[xs[t][i] + os[t][i] for i in 0..cfg.dim] for t in 0..nt]
+        [attention(qs[j], caches[owner[j]].kv[li], at[j] + 1, nh, nkv, hd) for j in 0..nt]
+    t = lap(mut ns, ST_ATT, t)
+    os := matvecs_k_ns(m.d, [l.o], m.bf, atts, mut ns)[0]
+    t = clock(ns)
+    x2 := [[xs[j][i] + os[j][i] for i in 0..cfg.dim] for j in 0..nt]
+    t = lap(mut ns, ST_RES, t)
     h2 := [rms(x, l.ln2, cfg.eps) for x in x2]
-    if mlp_fusable(m, l) and one_pass_k([l.gate], nt)
-        dk := mlp_fused_k(m, l, h2)
-        return [[x2[t][i] + dk[t][i] for i in 0..cfg.dim] for t in 0..nt]
-    gu := matvecs_k(m.d, [l.gate, l.up], m.bf, h2)
+    t = lap(mut ns, ST_NORM, t)
+    dn := if mlp_k_ok(l, nt) then mlp_k(m, l, h2, mut ns) else mlp_split(m, l, h2, mut ns)
+    t = clock(ns)
+    out := [[x2[j][i] + dn[j][i] for i in 0..cfg.dim] for j in 0..nt]
+    t = lap(mut ns, ST_RES, t)
+    out
+
+## The MLP of a pass's tokens as `layer_fwd` runs it for one: gate and up,
+## each token's results copied out (`matvecs_k`), SwiGLU, then down.
+fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List[float]]
+    cfg := m.cfg
+    nt := h2.len()
+    gu := matvecs_k_ns(m.d, [l.gate, l.up], m.bf, h2, mut ns)
+    mut t := clock(ns)
     parts := [
         swiglu(
             gu[0][j / ACT_PARTS],
@@ -1155,9 +1081,78 @@ fn layer_fwd_multi(
         ) par
         for j in 0..nt * ACT_PARTS
     ]
-    acts := [parts[t * ACT_PARTS..(t + 1) * ACT_PARTS].flatten() for t in 0..nt]
-    dn := matvecs_k(m.d, [l.down], m.bf, acts)[0]
-    [[x2[t][i] + dn[t][i] for i in 0..cfg.dim] for t in 0..nt]
+    acts := [parts[j * ACT_PARTS..(j + 1) * ACT_PARTS].flatten() for j in 0..nt]
+    t = lap(mut ns, ST_ACT, t)
+    matvecs_k_ns(m.d, [l.down], m.bf, acts, mut ns)[0]
+
+## `mlp_k` serves the gate and up products of `l` for `nt` tokens: one pass
+## over MLX 4-bit weights (`one_pass_k`) with as many rows in each, and
+## down's inputs whole groups of them.
+fn mlp_k_ok(l Layer, nt int) bool
+    one_pass_k([l.gate, l.up, l.down], nt)
+        and l.gate.rows == l.up.rows
+        and l.down.cols == l.gate.rows
+        and l.gate.rows % l.down.group == 0
+
+## `mlp_split` without its copies: a task of the products' parallel loop
+## takes the same rows of gate and of up (the rows a task of `matvecs_k`
+## takes, of each, in whole groups of down's inputs), their SwiGLU, and
+## packs each token's activations of those rows for down. SwiGLU is a
+## function of each feature alone and a group's packing of the group alone,
+## and every row, activation and digit is computed by the same expression as
+## there, so the bits are the same.
+fn mlp_k(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List[float]]
+    nt := h2.len()
+    ffn := l.gate.rows
+    gd := l.down.group
+    mut t := clock(ns)
+    p := pack_k(h2, l.gate)
+    t = lap(mut ns, ST_PACK, t)
+    rs := ((task_rows(l.gate, ffn) + gd - 1) / gd * gd).max(gd)
+    steps := (ffn + rs - 1) / rs
+    parts := [gate_up_k(m, l, i * rs, ffn.min((i + 1) * rs), p) par for i in 0..steps]
+    t = lap(mut ns, ST_PROD, t)
+    pd := pack_k_joined(parts, l.down, ffn)
+    t = lap(mut ns, ST_PACK, t)
+    dparts := products_k_parts(m.d, [l.down], m.bf, pd)
+    t = lap(mut ns, ST_PROD, t)
+    out := split_k(dparts, [l.down], nt)[0]
+    t = lap(mut ns, ST_SPLIT, t)
+    out
+
+## SwiGLU of rows `a` to `b - 1` of gate and of up for every token of `p`
+## (each layer's bias added first, as `split_k` adds it), packed for down, a
+## part a token.
+fn gate_up_k(m Model, l Layer, a int, b int, p PackedK) List[PackTok]
+    nt := p.nt
+    mut g := List[float]()
+    rows4_k(mut g, m.d, l.gate, m.bf, a, b, p)
+    mut u := List[float]()
+    rows4_k(mut u, m.d, l.up, m.bf, a, b, p)
+    if l.gate.bias.len() > 0
+        for i in 0..g.len()
+            g[i] += l.gate.bias[a + i / nt]
+    if l.up.bias.len() > 0
+        for i in 0..u.len()
+            u[i] += l.up.bias[a + i / nt]
+    all := g.silu_mul(u, 0, g.len())
+    n := b - a
+    [pack_tok([all[r * nt + j] for r in 0..n], l.down, n) for j in 0..nt]
+
+## Feeds `toks` (1 to `steps_max`) at positions `c.pos..` through one pass
+## over the weights and returns each token's last hidden state: the numbers
+## `step_hidden` gives for each in turn.
+pub fn steps_hidden(m Model, mut c Cache, toks List[int]) List[List[float]]
+    mut no := List[int]()
+    steps_hidden_ns(m, mut c, toks, mut no)
+
+## `steps_hidden` with each stage's time added to `ns` when it is not empty.
+pub fn steps_hidden_ns(m Model, mut c Cache, toks List[int], mut ns List[int]) List[List[float]]
+    requires toks.len() > 0 and toks.len() <= steps_max(m.act8)
+    mut caches := [c]
+    hs := steps_streams_ns(m, mut caches, [toks], mut ns)
+    c = caches[0]
+    hs
 
 ## Feeds `toks[s]` to `caches[s]` at its position, for each of 1 to
 ## `steps_max` independent streams, through one pass over the weights, and
@@ -1174,7 +1169,18 @@ pub fn steps_multi(m Model, mut caches List[Cache], toks List[int]) List[List[fl
 ## every token, stream after stream: each the bits `steps_hidden` gives that
 ## stream's tokens alone.
 pub fn steps_streams(m Model, mut caches List[Cache], toks List[List[int]]) List[List[float]]
+    mut no := List[int]()
+    steps_streams_ns(m, mut caches, toks, mut no)
+
+## `steps_streams` with each stage's time added to `ns` when it is not empty.
+fn steps_streams_ns(
+    m Model,
+    mut caches List[Cache],
+    toks List[List[int]],
+    mut ns List[int],
+) List[List[float]]
     requires toks.len() > 0 and toks.len() == caches.len()
+    mut t := clock(ns)
     mut owner := List[int]()
     mut at := List[int]()
     mut flat := List[int]()
@@ -1185,11 +1191,12 @@ pub fn steps_streams(m Model, mut caches List[Cache], toks List[List[int]]) List
             flat.push(toks[s][j])
     nt := flat.len()
     assert(nt > 0 and nt <= steps_max(m.act8))
-    cs := [[(at[t].to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
-    sn := [[(at[t].to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
+    cs := [[(at[j].to_float() * f).cos() for f in m.inv_freq] for j in 0..nt]
+    sn := [[(at[j].to_float() * f).sin() for f in m.inv_freq] for j in 0..nt]
     mut xs := [dequant_row(m.d, m.embed, m.bf, tok) for tok in flat]
+    t = lap(mut ns, ST_SETUP, t)
     for li in 0..m.cfg.n_layers
-        xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn)
+        xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, mut ns)
     for s in 0..toks.len()
         caches[s].pos += toks[s].len()
     xs

@@ -456,7 +456,7 @@ arithmetic in every run.
 over 20 tokens): 197 exact and with `--act 8` today (28 layers of q,k,v, attention past
 128 positions, o, gate and up, SwiGLU, down's packing, down; and the head); 141 with
 `AIL_LLM_FUSE=1` (gate, up, SwiGLU and down's packing as one region: `mlp_fused`, and
-`mlp_fused_k` for passes). `AIL_LLM_TASKS` changes the tasks, not the regions. q, k, v
+`mlp_fused_k` for passes; passes now always take `mlp_k`, section 11). `AIL_LLM_TASKS` changes the tasks, not the regions. q, k, v
 were already one region (stacked rows). No other merge is possible for one token: every
 other pair of neighbouring regions has a whole-vector step between them (RMSNorm,
 attention over all of q, the residual).
@@ -538,3 +538,91 @@ products, on the M2 (one lane 199 us, four lanes 674 us for the gate rows) 2 x 1
 674 us of dot. Recommendation: keep it opt-in; it is worth a default only if the Mac shows
 the exact token bound by the four-lane kernel and the two-plane kernel exists.
 
+
+## 11. The glue of a pass (lane `glue2`, 2026-11-30)
+
+`ail-llm glue MODEL_DIR [--act 8] [--at N] [REPS]` now times a whole pass of `steps_hidden`
+(1, 2, 3, 5 exact tokens; 1, 4, 8, 16 with `--act 8`) stage by stage over all 28 layers
+(`PASS_STAGES`: products, pack, split, norms, rope, kv, attention, swiglu, residual, setup,
+and "other", the pass less the stages), then the head's picks for its tokens. The stages are
+timed inside the code a pass runs (`layer_fwd_multi`, `matvecs_k_ns`, an empty timer list
+costs nothing), not in a copy of it. x86 cloud box, 4 cores shared with another lane's
+builds (step 80 to 130 ms where a quiet box gives 90), seed 30a, position 64; medians of
+three alternated runs, each the fastest of 5, ms:
+
+| exact, 5 tokens | before | after |
+|---|---|---|
+| pass | 298 to 301 | 250 to 254 |
+| products (after: with SwiGLU and down's packing in the tasks) | 186 to 192 | 203 to 208 |
+| pack | 30 to 31 | 22.5 to 23 |
+| split (results into a list a matrix and token) | 38 to 41 | 7.2 to 7.5 |
+| SwiGLU region | 16 to 17 | 0 |
+| attention | 9.3 to 9.4 | 7.8 to 8.7 |
+| KV pushes | 3.3 to 3.6 | 1.8 |
+| norms, rope, residual, setup | 3.0 | 3.1 |
+| other | 6.5 to 8.3 | 2.4 |
+| head's picks for the 5 tokens | 95 | 93 to 107 |
+
+| `--act 8`, 16 tokens | before | after |
+|---|---|---|
+| pass | 456 to 480 | 338 to 339 |
+| products | 187 to 194 | 224 to 232 |
+| pack | 55 to 58 | 46 to 47 |
+| split | 109 to 123 | 20 to 23 |
+| SwiGLU region | 42 to 43 | 0 |
+| attention | 24 | 18 |
+| KV pushes | 11 | 3.6 |
+| other | 17 to 19 | 5.6 to 6.3 |
+
+Whole passes (`steps of k`, same runs): exact 2/3/5 tokens 0.82 to 0.95, 0.73 to 0.88,
+0.77 to 0.93 of before; `--act 8` 4/8/16 tokens 0.78 to 0.87, 0.75, 0.72 to 0.75. One token
+(`step`, the one-token path) unchanged within the noise.
+
+What changed, each the same bits (unit tests, `blocks` and `glue` equality lines on the
+half-precision and bf16 models, exact and `--act 8`, `AIL_LLM_FUSE=1`, `AIL_LLM_TASKS=w`,
+`--act 16`, `--kv f64`, a Q4_K_M file; samebits; `tools/share.py` K=3):
+
+1. **Results written once.** `rows4_k` pushes the kernel's order (a row's tokens side by
+   side) instead of a temporary list scattered token by token, and `split_k` copies a
+   matrix's rows for a token straight from the parts with the bias (`part_rows`): one copy
+   where there were a scatter, a per-token join and a per-matrix slice. Split 38.6 to 29
+   ms (5 tokens), 123 to 78 ms (16).
+2. **The MLP of a pass as one region (`mlp_k`).** A task takes the same 128 rows of gate
+   and of up, runs SwiGLU on them (a function of each feature alone, so on the kernel's
+   order directly) and packs each token's activations for down (whole groups); the gate
+   and up results are never split by token and there is no SwiGLU region. Passes take it
+   whatever `AIL_LLM_FUSE` says: `mlp_fused_k` (64 rows of each) measured 10 to 18% slower
+   a pass and is gone. Pass of 5 a further 0.83 to 0.86 of item 1.
+3. **Packing.** Group sums in each token's task; planes joined by `flatten` (a third of
+   the time of `extend` here).
+4. **Attention of a pass on the decode-step kernels** (`att_task`, `heads16`: the bits
+   of `head_out`) in one parallel loop over the tokens' heads, two heads a task, and a
+   stream's KV pushes at once (`kv_push_all`). At 300 positions, 5 tokens: one head a task
+   21.6 ms, two 17.8, six 16.6 (2 tokens: 9.4, 6.7, 7.1); two kept.
+5. **One token's split (`split_1`)**: `flatten` for one matrix without a bias, else one
+   copy a matrix.
+
+Tried and not kept: each attention task of a pass packing its heads' outputs for o
+(whole groups; the o packing region goes): pack 10% less, attention 15% more, the pass
+1.00 to 1.02 exact and 0.95 to 0.98 `--act 8` of before, inside the noise; the one-token MLP as `mlp_fused` with 128 rows of each
+(`AIL_LLM_FUSE=1`): a step 126.1 against 127.5 ms, inside the noise; passes of several
+tokens in parallel by token (`par` over 5 tokens of 1,536 inputs: 103 to 122 us against
+122 to 135 us on one thread); `round()` as truncation and a compare (1.7 against 2.6 ns an
+input on x86, but `frinta` is one instruction on the M2) and the digits from two shifts
+(no change). The split cost 8 to 10 ns a float inside a pass against 1 to 2 ns for the
+same loop in a single-thread test (the parts are made by other cores, on a loaded box):
+work moved into the task that made the numbers is what pays, more than faster copies.
+
+Generation, edit prompt, 100 tokens, drafts on, main against this branch alternated in one
+`llmrun` session (3 pairs, ids identical in every run, also fix and fresh, exact and
+`--act 8`): exact 12.29, 12.02, 12.24 against 10.79, 13.43, 13.21 tok/s (the 10.79 run
+drafted 42 tokens where the others drafted 66 to 68: the policy timed its passes in a load
+spike); `--act 8` 15.99, 15.34, 16.77 against 17.12, 16.78, 16.43. An earlier session of the
+same pairs: exact 11.69, 11.54, 11.04 against 12.48, 12.38, 11.21; `--act 8` 14.79, 15.14,
+12.93 against 16.63, 16.16, 16.73.
+
+What is left of a pass of 5 exact tokens outside the products: packing about 9%, attention
+3%, the split 3%, the rest 2 to 3%. Packing is now the planes loop itself (7 ns an input on
+one thread: `round`, three pushes); the packing kernel of section 7, issue D, is what
+removes it. The head's picks for a pass's tokens cost 2.8 to 3 times one token's (95 ms
+for 5 against 33) and are not glue: the one-lane bound pass runs once a token.
