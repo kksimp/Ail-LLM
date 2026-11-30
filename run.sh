@@ -8,6 +8,7 @@
 #   ./run.sh serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8] [--ahead N]  resident engine: JSON lines on stdin/stdout
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
+#   ./run.sh replay [MODEL_DIR]            the f32 token's plans (--gpu-token) run by AIL's kernels compiled as C++, any host
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
 #   ./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]  drafts on against --no-lookup, 12 editor prompts
 #   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
@@ -56,7 +57,7 @@ build() {
 cmd="${1:-}"
 case "$cmd" in
     "" | -h | --help)
-        sed -n '2,14p' "$0"
+        sed -n '2,15p' "$0"
         ;;
     build)
         build
@@ -85,6 +86,32 @@ case "$cmd" in
         build
         shift
         exec python3 tools/samebits.py "$exe" "$@"
+        ;;
+    replay)
+        # The f32 token's plan of every form (src/llm/gtok.ail) against its CPU reference, through AIL's
+        # tools/gpu/layer/replay.cpp: the device kernels compiled as C++, so no GPU is needed. Default: the
+        # samebits model (bfloat16 scales, which the fused forms take as the same values in halves) and a
+        # copy with half-precision scales in the file. A 1.5B model takes hours there (an OS thread a GPU
+        # thread).
+        build
+        model="${2:-build/samebits/model}"
+        if [ -z "${2:-}" ]; then
+            python3 -c 'g = {"__file__": "tools/samebits.py"}; exec(open("tools/samebits.py").read().replace("\nmain()\n", "\n"), g); g["tiny_model"]("build/samebits/model")'
+        fi
+        src="$(dirname "$(ail_bin)")"
+        mkdir -p build/plans
+        rm -f build/plans/*.plan
+        c++ -O1 -std=c++17 -pthread -ffp-contract=off -o build/replay "$src/tools/gpu/layer/replay.cpp"
+        "$exe" kernels "$model" --dump-plan build/plans
+        if [ -z "${2:-}" ]; then
+            # The same model with half-precision scales in the file (sfmt 0 from the file).
+            python3 tools/f16_model.py build/samebits/model build/samebits/model16
+            mkdir -p build/plans/f16
+            rm -f build/plans/f16/*.plan
+            "$exe" kernels build/samebits/model16 --dump-plan build/plans/f16
+            exec build/replay build/plans/*.plan build/plans/f16/*.plan
+        fi
+        exec build/replay build/plans/*.plan
         ;;
     check)
         build

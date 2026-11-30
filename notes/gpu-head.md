@@ -5,7 +5,8 @@ now has software Vulkan (Mesa lavapipe, the device `llvmpipe`): the built-in pat
 there, so its same-bits verdicts are real, but every time measured there is a CPU emulating a
 GPU and says nothing about a GPU. Code: [src/llm/gdev.ail](../src/llm/gdev.ail) (AIL's
 kernels, Metal and Vulkan) and [src/llm/ghead.ail](../src/llm/ghead.ail) (our own MSL,
-Metal only). The earlier versions are in this file's history.
+Metal only). The earlier versions are in this file's history. A whole token on the device in
+AIL's f32 profile (`--gpu-token`) is [gpu-token.md](gpu-token.md).
 
 ## What std.gpu has at f644df96d
 

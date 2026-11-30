@@ -744,3 +744,58 @@ Our f32-bounds head (`--gpu-head greedy-msl`) is 3.3 ms and gives the CPU's toke
 SIGSEGV in `std.file.Writer.write_bytes` (a 12-line program reproduces it), so `serve`
 over standard input crashes and plain `./run.sh samebits` fails its resident-engine line
 there. Linux is fine. Reported to kksimp/ail.
+
+## Seed 29h (AIL 4a94d01a8): a whole token in the f32 profile (`--gpu-token`, 2026-11-30)
+
+**Built.** `--gpu-token f32|f32-fused|f32-plain` ([notes/gpu-token.md](../notes/gpu-token.md),
+`src/llm/gtok.ail`): every layer, the final norm, the head and the argmax of a decode token
+in one `run_all` on AIL's f32 kernels (std.gpu.20, 21, 25), the KV cache on the device in
+half precision, the token (or the logits) read back. Beside it the same profile in AIL `f32`
+on the CPU, ported from AIL's `tools/gpu/layer/layer.ail`; the mode checks three tokens
+against it at load, every layer and logit bit for bit, or stays on the CPU's exact path.
+
+**Verified in the cloud, without Metal.** At this AIL the f32 kernels are MSL only, and on
+Vulkan `decode.open32` traps; so no f32 kernel ran on a GPU. The plans of all three forms
+ran through AIL's kernels compiled as C++ (`replay.cpp`) against the CPU reference, every
+layer's output, the logits and the token byte for byte: the samebits model (both scale
+types) and the real 1.5B model at position 17, 677 or 452 dispatches, 0 differences. The
+exact paths are unchanged (`samebits` against the recorded hashes).
+
+**bfloat16 scales on the fused forms.** On the M2 the mode ran (load check bit for bit,
+`plain`, 677 dispatches, 96 of 96 ids equal to exact) at 85 ms a token against the CPU's 50,
+but only `plain`: the Mac's model has bfloat16 scales and `fold_rows_f32` reads halves. The
+fused forms now upload each bfloat16 scale and bias as the half of the same value when every
+one of the model is exactly a half (decided from the values), so the numbers do not change:
+on the samebits model the CPU reference gives the same bits through either, and the
+`fused` and `fused1` plans on the converted halves replay with 0 differences, as `plain` on
+the originals does.
+
+**Quality.** One digit an activation (`f32`, the fastest form in AIL's numbers) is coarse:
+over a 58-token code prompt on the 1.5B model its logits differ from the exact path's by up
+to 3.6 (a quarter of the largest), and the top token differs at 4 of 58 positions (where the
+exact path's own top two were 0.07 to 0.52 apart). Three digits (`f32-fused`, `f32-plain`)
+differ by at most 0.0072 (4e-4 of the largest), the same top token at 58 of 58. Greedy
+generations (CPU reference): a 12-token prompt, 48 tokens, both forms equal to the exact ids;
+a 32-token chat prompt, 96 tokens, three digits all equal, one digit equal for 86 then one
+different token. Not measured: any time on a GPU, and the load check on Metal. The Mac run
+decides: `./run.sh kernels MODEL_DIR --gpu-token f32` (and `f32-fused`).
+
+**On the M2 (2026-11-30, b7259e7, another job's tests ran on and off).** All three forms
+passed the load check on Metal, bit for bit with the CPU's f32 profile.
+
+| form | ms a token at position 64 / 255 / 1023 | generation, 96 tokens | ids equal to exact |
+|---|---|---|---|
+| `f32` (one digit, 452 dispatches) | 51.2 / 53.5 / 60.1 | 18.6 to 18.9 tok/s | 18 of 96 |
+| `f32-fused` (three digits, 452) | 74.5 / 74.3 / 82.7 | 12.4 to 13.4 tok/s | 96 of 96 |
+| `f32-plain` (three digits, 677) | 84.7 / 84.9 / 95.1 | 11.6 to 11.9 tok/s | 96 of 96 |
+| CPU, exact | 50 | 19.8 tok/s | |
+| CPU, `--act 8` | 31 | 28.6 tok/s | |
+
+So the device token is level with the exact CPU token in its coarse form and slower in the
+form that keeps the exact path's tokens; it does not pass the CPU yet. Reading only the
+token back costs 0.01 ms; reading every logit back costs 100 ms (sampling). The upload is 10
+to 14 s at load and 1.4 GB of footprint. Prompts are fed a token a run: a 792-token prompt
+runs at 13.6 tok/s against the CPU's 24.7 to 29. What the device spends is not the products:
+at AIL's own kernel rate (130 GMAC/s at one lane) a token's 1.5 GMAC are about 12 ms, and
+the one-digit token is 50. Sent to kksimp/ail issue 1599.
+
