@@ -1,3 +1,4 @@
+use std.env
 use std.time
 # The greedy head: the token `argmax(head_logits)` picks, found without the
 # exact value of most rows. The exact head multiplies each weight by a 22-bit
@@ -291,14 +292,12 @@ fn part_of(bounds List[float], r0 int, r1 int, nt int) PickPart
             i += 2
     PickPart(floor: floor, rows: rows, ups: ups, bad: bad)
 
-## The one-lane pass on `rows_u4i8` (an MLX head with half-precision scales,
-## or their copies of a bf16 file's, `QLin.aux`):
-## the fold gives each row's one-lane value, and the deviation is at most the
-## row's largest `|scale|` times the input's `gts`.
-fn bounds_u4rows(d bytes, m QLin, hb HeadBound, r0 int, r1 int, cz Coarse) List[float]
+## The one-lane values of rows `r0` to `r1 - 1` on `rows_u4i8` (an MLX head
+## with half-precision scales, or their copies of a bf16 file's,
+## `QLin.aux`), `cz.nt` a row, the token the faster index.
+fn coarse_rows(d bytes, m QLin, r0 int, r1 int, cz Coarse) List[float]
     gpr := m.cols / m.group
     rb := m.cols / 2
-    nt := cz.nt
     mut ys := List[float]()
     if has_halves(m)
         ys.rows_u4i8(
@@ -328,6 +327,14 @@ fn bounds_u4rows(d bytes, m QLin, hb HeadBound, r0 int, r1 int, cz Coarse) List[
             r0,
             r1,
         )
+    ys
+
+## The one-lane pass on `rows_u4i8`: the fold gives each row's one-lane
+## value, and the deviation is at most the row's largest `|scale|` times the
+## input's `gts`.
+fn bounds_u4rows(d bytes, m QLin, hb HeadBound, r0 int, r1 int, cz Coarse) List[float]
+    ys := coarse_rows(d, m, r0, r1, cz)
+    nt := cz.nt
     eps := [(hb.s_all * cz.mag[t] + 2.0 * hb.b_all * cz.xa[t]) * PICK_EPS for t in 0..nt]
     mut bounds := List[float]()
     mut i := 0
@@ -339,6 +346,40 @@ fn bounds_u4rows(d bytes, m QLin, hb HeadBound, r0 int, r1 int, cz Coarse) List[
             bounds.push(ys[i] - w)
             i += 1
     bounds
+
+## `part_of(bounds_u4rows(..))` with no list of bounds: the same intervals
+## (the same floats), the best lower bound in a first walk over the one-lane
+## values, the rows that reach it in a second.
+fn part_u4rows(d bytes, m QLin, hb HeadBound, r0 int, r1 int, cz Coarse) PickPart
+    ys := coarse_rows(d, m, r0, r1, cz)
+    nt := cz.nt
+    eps := [(hb.s_all * cz.mag[t] + 2.0 * hb.b_all * cz.xa[t]) * PICK_EPS for t in 0..nt]
+    sm0 := hb.smax.f32_le(4 * r0)
+    mut floor := [ys[t] - (sm0 * cz.gts[t] + eps[t]) for t in 0..nt]
+    mut bad := false
+    mut i := 0
+    for r in r0..r1
+        sm := hb.smax.f32_le(4 * r)
+        for t in 0..nt
+            w := sm * cz.gts[t] + eps[t]
+            lo := ys[i] - w
+            if not (ys[i] + w >= lo)
+                bad = true
+            if lo > floor[t]
+                floor[t] = lo
+            i += 1
+    mut rows := [List[int]() for _t in 0..nt]
+    mut ups := [List[float]() for _t in 0..nt]
+    i = 0
+    for r in r0..r1
+        sm := hb.smax.f32_le(4 * r)
+        for t in 0..nt
+            up := ys[i] + (sm * cz.gts[t] + eps[t])
+            if up >= floor[t]
+                rows[t].push(r)
+                ups[t].push(up)
+            i += 1
+    PickPart(floor: floor, rows: rows, ups: ups, bad: bad)
 
 ## The one-lane pass on `block_u4i8` with the fold here (an MLX head with
 ## bf16 scales, which `rows_u4i8` does not read): `rows4`'s one-lane fold,
@@ -506,6 +547,8 @@ fn pick_part(
     r1 int,
     cz Coarse,
 ) PickPart
+    if way == PICK_U4ROWS
+        return part_u4rows(d, h, hb, r0, r1, cz)
     part_of(bounds_of(d, h, bf, hb, way, r0, r1, cz), r0, r1, cz.nt)
 
 ## Rows `r0` to `r1 - 1`'s intervals by `way`, `cz.nt` tokens a row
@@ -553,6 +596,7 @@ fn head_picks(
         bad = bad or p.bad
     mut picks := List[int]()
     mut counts := List[int]()
+    mut full := List[int]()
     for t in 0..nt
         mut floor := parts[0].floor[t]
         for p in parts
@@ -565,25 +609,77 @@ fn head_picks(
                     keep.push(p.rows[t][j])
         mut tok := -1
         if not bad and keep.len() * PICK_FALLBACK <= h.rows
-            mut ys := List[float]()
-            if h.fmt == FMT_MLX
-                pl := pack_planes(xs[t], h.group)
-                gs := group_sums(xs[t], h.group)
-                for r in keep
-                    rows4(mut ys, d, h, bf, r, r + 1, pl, gs)
-            else
-                gp := gpack(xs[t], h)
-                for r in keep
-                    gfmt_rows(mut ys, d, h, bf, r, r + 1, gp)
+            ys := exact_rows(d, h, bf, xs[t], keep)
             if ys.all(|y| y == y)
                 tok = keep[argmax(ys)]
         if tok >= 0
             picks.push(tok)
             counts.push(keep.len())
         else
-            picks.push(argmax(matvec(d, h, bf, xs[t])))
+            picks.push(-1)
             counts.push(h.rows)
+            full.push(t)
+    # The tokens the intervals could not decide: the full head, read once for
+    # all of them.
+    if full.len() == 1
+        picks[full[0]] = argmax(matvec(d, h, bf, xs[full[0]]))
+    else
+        mut a := 0
+        while a < full.len()
+            b := full.len().min(a + steps_max(false))
+            ls := matvecs_k(d, [h], bf, [xs[t] for t in full[a..b]])[0]
+            for j in a..b
+                picks[full[j]] = argmax(ls[j - a])
+            a = b
     (picks, counts)
+
+## Rows computed exactly a task of `exact_rows` when there are many.
+PICK_EXACT := 256
+
+## The exact values of rows `keep` (ascending) of head `h` times `x`, by the
+## head's own kernel: runs of neighbouring rows in one call, and many rows
+## split over tasks. A row's value does not depend on the rows computed with
+## it.
+fn exact_rows(d bytes, h QLin, bf List[float], x List[float], keep List[int]) List[float]
+    n := keep.len()
+    if n <= PICK_EXACT
+        return exact_run(d, h, bf, x, keep, 0, n)
+    steps := (n + PICK_EXACT - 1) / PICK_EXACT
+    parts := [
+        exact_run(d, h, bf, x, keep, i * PICK_EXACT, n.min((i + 1) * PICK_EXACT)) par
+        for i in 0..steps
+    ]
+    mut ys := List[float]()
+    for p in parts
+        ys.extend(p)
+    ys
+
+## `exact_rows` of `keep[a..b]` on one task.
+fn exact_run(
+    d bytes,
+    h QLin,
+    bf List[float],
+    x List[float],
+    keep List[int],
+    a int,
+    b int,
+) List[float]
+    mut ys := List[float]()
+    if h.fmt == FMT_MLX
+        pl := pack_planes(x, h.group)
+        gs := group_sums(x, h.group)
+        mut i := a
+        while i < b
+            mut j := i + 1
+            while j < b and keep[j] == keep[j - 1] + 1
+                j += 1
+            rows4(mut ys, d, h, bf, keep[i], keep[j - 1] + 1, pl, gs)
+            i = j
+    else
+        gp := gpack(x, h)
+        for r in keep[a..b]
+            gfmt_rows(mut ys, d, h, bf, r, r + 1, gp)
+    ys
 
 ## The token greedy decoding picks after hidden state `x`:
 ## `argmax(head_logits(m, x))`, from the one-lane pass and a few exact rows
@@ -604,6 +700,50 @@ pub fn heads_pick(m Model, hs List[List[float]]) List[int]
         return [argmax(l) for l in heads_logits(m, hs)]
     picks, _n := picks_with(m, [rms(x, m.norm, m.cfg.eps) for x in hs], way)
     picks
+
+## The picks of a pass that feeds token `nxt` and the draft `d` behind it
+## (`hs[t]` the state after the `t`-th token of the pass), as far as they are
+## read: the pick of state `t > 0` only when every pick before it chose the
+## drafted token. The first `pick_singles(hs.len())` states are picked one at
+## a time (one lane, the head's cheapest pass) and the pass stops at the
+## first refused draft; the states left are picked together (`heads_pick`).
+## An entry that is not read is -1. Each pick read is `heads_pick`'s.
+pub fn heads_pick_draft(m Model, hs List[List[float]], d List[int]) List[int]
+    requires hs.len() > 0 and hs.len() <= steps_max(m.act8) and d.len() + 1 == hs.len()
+    nt := hs.len()
+    singles := pick_singles(nt)
+    if singles == 0 or nt == 1 or pick_way(m, 1) == PICK_FULL
+        return heads_pick(m, hs)
+    mut picks := List[int]()
+    mut t := 0
+    while t < nt
+        if t > 0 and picks[t - 1] != d[t - 1]
+            break
+        if t >= singles
+            picks.extend(heads_pick(m, hs[t..]))
+            t = nt
+            break
+        picks.push(head_pick(m, hs[t]))
+        t += 1
+    while picks.len() < nt
+        picks.push(-1)
+    picks
+
+## How many states of a pass of `nt` picks `heads_pick_draft` takes one at a
+## time: `AIL_LLM_PICK_SINGLES` when set, else PICK_SINGLES's entry.
+fn pick_singles(nt int) int
+    if v := env.get("AIL_LLM_PICK_SINGLES")
+        return v.to_int() else 0
+    PICK_SINGLES[nt.min(PICK_SINGLES.len() - 1)]
+
+## `pick_singles` by pass size (0 to 5 tokens). Measured on 4 cloud x86
+## cores (edit prompt, `ail-llm picks`): two states one at a time cost what
+## they cost together (19.6 against 19.1 ms) and the first alone half (9.7
+## ms), so a pass of two stops early when its draft is refused. Three and five
+## states cost 21 and 29 ms together against 30 and 32 ms for the first
+## alone then the rest, which pays only when the first draft is refused more
+## than 45 and 14 % of the time: they stay together.
+PICK_SINGLES := [0, 0, 2, 0, 0, 0]
 
 ## For top-`k` sampling certified the same way (measured, not used): the
 ## rows whose upper bound reaches the `k`-th largest lower bound, which hold
@@ -742,6 +882,50 @@ pub fn check_picks(m Model, prompt List[int], n int, reps int) List[str]
         f5 += bf
         p5 += bp
         n5 += k5
+    # A pass's picks together (`heads_pick`) against one state at a time, and
+    # the first state alone (what a refused first draft costs with
+    # `heads_pick_draft`), interleaved so that load hits all alike.
+    for kk in [2, 3, 5]
+        if kk <= ns and way != PICK_FULL
+            mut tg := 0
+            mut ts := 0
+            mut t1 := 0
+            mut t14 := 0
+            mut nr := 0
+            mut at := 0
+            while at + kk <= ns
+                hx := [rms(x, m.norm, m.cfg.eps) for x in states[at..at + kk]]
+                for _r in 0..reps
+                    a0 := time.mono_ns()
+                    g, _c := picks_with(m, hx, way)
+                    a1 := time.mono_ns()
+                    mut one := List[int]()
+                    for hx1 in hx
+                        p1, _c1 := picks_with(m, [hx1], way)
+                        one.push(p1[0])
+                    a2 := time.mono_ns()
+                    f, _c2 := picks_with(m, [hx[0]], way)
+                    a3 := time.mono_ns()
+                    r4, _c4 := picks_with(m, hx[1..], way)
+                    a4 := time.mono_ns()
+                    if g != one or f[0] != g[0] or r4 != g[1..]
+                        lines.push("split picks differ")
+                    tg += a1 - a0
+                    ts += a2 - a1
+                    t1 += a3 - a2
+                    t14 += a4 - a2
+                    nr += 1
+                at += kk
+            if nr > 0
+                lines.push("{kk} states ({nr} runs): together {tg / nr / 1000} us, one at a time {ts / nr / 1000} us, first alone {t1 / nr / 1000} us, first alone then the rest together {t14 / nr / 1000} us")
+    for kk in [1, 2, 3, 5]
+        if kk <= ns and way == PICK_U4ROWS
+            mut best := [1000000000000 for _i in 0..5]
+            for _r in 0..reps.max(3)
+                st := pick_stages(m, [rms(x, m.norm, m.cfg.eps) for x in states[0..kk]], way)
+                for i in 0..5
+                    best[i] = best[i].min(st[i])
+            lines.push("stages {kk}: pack {best[0] / 1000}, kernel {best[1] / 1000}, kernel+bounds {best[2] / 1000}, pass {best[3] / 1000}, pick {best[4] / 1000} us")
     lines.push("{k5} states a pass: {n5} states, equal picks {s5}; heads_logits {f5 * k5 / n5.max(1) / 1000} us a pass, heads_pick {p5 * k5 / n5.max(1) / 1000} us ({p5 * 100 / f5.max(1)} %)")
     # A made-up input: flat logits, many rows survive, the full head runs.
     xf := [(0.37 * i.to_float()).sin() * (1.0 + (i % 7).to_float()) for i in 0..m.cfg.dim]
@@ -781,6 +965,46 @@ pub fn check_picks(m Model, prompt List[int], n int, reps int) List[str]
         pz = pz.min(t2 - t1)
     lines.push("all logits tied (zero input): equal {eqz}, exact rows {kz}, full head {fz / 1000} us, pick {pz / 1000} us ({pz * 100 / fz} %)")
     lines
+
+## Stage times of one pick of `xs` by `way` (ns): packing the one-lane
+## inputs, the kernel alone over every row, the kernel with the bounds, the
+## whole one-lane pass (bounds and survivors), the whole pick.
+fn pick_stages(m Model, xs List[List[float]], way int) List[int]
+    h := m.head
+    steps := (h.rows + PICK_ROWS - 1) / PICK_ROWS
+    t0 := time.mono_ns()
+    cz := pack_coarse(xs, h)
+    t1 := time.mono_ns()
+    ks := [
+        kernel_only(m.d, h, i * PICK_ROWS, h.rows.min((i + 1) * PICK_ROWS), cz) par
+        for i in 0..steps
+    ]
+    t2 := time.mono_ns()
+    bs := [
+        bounds_of(
+            m.d,
+            h,
+            m.bf,
+            m.hb,
+            way,
+            i * PICK_ROWS,
+            h.rows.min((i + 1) * PICK_ROWS),
+            cz,
+        ).len() par
+        for i in 0..steps
+    ]
+    t3 := time.mono_ns()
+    ps := [
+        pick_part(m.d, h, m.bf, m.hb, way, i * PICK_ROWS, h.rows.min((i + 1) * PICK_ROWS), cz) par
+        for i in 0..steps
+    ]
+    t4 := time.mono_ns()
+    _p, _n := head_picks(m.d, h, m.bf, m.hb, xs, way)
+    t5 := time.mono_ns()
+    [t1 - t0, t2 - t1 + ks.len() * 0, t3 - t2 + bs.len() * 0, t4 - t3 + ps.len() * 0, t5 - t4]
+
+fn kernel_only(d bytes, m QLin, r0 int, r1 int, cz Coarse) int
+    coarse_rows(d, m, r0, r1, cz).len()
 
 ## Spiky made-up inputs: a few large inputs a group, so that one row stands out.
 fn test_inputs(nt int, cols int) List[List[float]]
@@ -874,3 +1098,52 @@ fn test_inputs(nt int, cols int) List[List[float]]
             if n[0] * PICK_FALLBACK <= rows
                 fewer += 1
         assert(fewer > 4)
+
+## Ties go to the lowest id as in the full head: the winning row of an input
+## copied to an earlier row; and tokens the intervals cannot decide (zero
+## inputs) among others in one pass run the full head together.
+@test fn picks_keep_the_tie_rule()
+    d0, m0 := test_layer(700, 96, 4)
+    mut m := m0
+    m.bias = []
+    bf := f16_table()
+    gpr := m.cols / m.group
+    rb := m.cols / 2
+    xt := test_inputs(4, 96)
+    mut tied := 0
+    for x in xt
+        w := argmax(matvec(d0, m, bf, x))
+        if w <= 5
+            continue
+        tied += 1
+        mut raw := d0.to_list()
+        for k in 0..rb
+            raw[m.woff + 5 * rb + k] = d0[m.woff + w * rb + k]
+        for k in 0..gpr * 2
+            raw[m.soff + 5 * gpr * 2 + k] = d0[m.soff + w * gpr * 2 + k]
+            raw[m.boff + 5 * gpr * 2 + k] = d0[m.boff + w * gpr * 2 + k]
+        d := bytes.from_list(raw)
+        ys := matvec(d, m, bf, x)
+        assert_eq(ys[5], ys[w])
+        assert_eq(argmax(ys), 5)
+        hb := head_bound(d, m, bf)
+        for way in [PICK_U4BLOCK, PICK_U4ROWS]
+            got, n := head_picks(d, m, bf, hb, [x], way)
+            assert_eq(got[0], 5)
+            assert(n[0] >= 2)
+    assert(tied > 0)
+    hb := head_bound(d0, m, bf)
+    z := [0.0 for _c in 0..96]
+    for way in [PICK_U4BLOCK, PICK_U4ROWS]
+        got, n := head_picks(d0, m, bf, hb, [z, xt[0], z, xt[1], z, z, z], way)
+        assert_eq(got, [
+            0,
+            argmax(matvec(d0, m, bf, xt[0])),
+            0,
+            argmax(matvec(d0, m, bf, xt[1])),
+            0,
+            0,
+            0,
+        ])
+        assert_eq(n[0], m.rows)
+        assert(n[1] < m.rows)
