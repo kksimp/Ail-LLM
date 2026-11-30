@@ -225,8 +225,9 @@ In this mode a prompt block goes through the same integer kernel as a multi-toke
 the block is cut into chunks of 16 tokens, each chunk packed once for the matrices that
 share its input (q, k and v; gate and up), and AIL's `rows_u4i8` gives each row's finished
 float for the chunk (src/llm/kblock.ail; blocks of up to 256 tokens). A token's numbers are
-the same as alone. The default mode keeps the float block kernel: with three digit planes a
-token, a chunk holds only five tokens and measured slower.
+the same as alone. bf16 scales take it through their half-precision copies. The default
+mode takes it for blocks of fewer than 128 tokens: with three digit planes a token a chunk
+holds five tokens, and larger blocks are as fast or faster on the float block kernel.
 
 What rounding takes from a group's inputs is known exactly (`sum(x) - sx * sum(xi)`), so
 the mode gives it back at the middle weight, 7.5; only each input's rounding error times
