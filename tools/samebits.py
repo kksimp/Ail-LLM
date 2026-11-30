@@ -208,6 +208,17 @@ def main():
             for want, got in zip(wants, done):
                 served = served and " ".join(map(str, got["ids"])) == want
         print("fresh runs and a resident engine (memo, drafts): " + ("same tokens" if served else "DIFFERENT"))
+        # Paced over HTTP: the engine works ahead between requests (src/llm/ahead.ail),
+        # and every session's answers have the ids of the same session with it off.
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import ahead
+        try:
+            paced = ahead.compare(exe, model, 12, 0.5, base, show=False) == 0
+        except Exception as err:
+            print("work ahead over HTTP: " + str(err))
+            paced = False
+        print("work ahead over HTTP, off and on (paced sessions): " + ("same tokens" if paced else "DIFFERENT"))
+        served = served and paced
     # Several streams in shared passes (`steps_multi`): each stream's tokens are those it
     # gets alone, at every width, more streams than one pass takes included; and a
     # stream alone gives the tokens of a plain run.

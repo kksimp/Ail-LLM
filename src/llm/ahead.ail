@@ -1,0 +1,148 @@
+# Work done ahead of the next request, while the engine is idle (between an
+# editor's keystrokes). A greedy continuation is a function of the ids before
+# it, so whatever is computed ahead is exactly what a later request would
+# compute: using it never changes an output, only when it comes.
+#
+# After a greedy request the engine has two jobs, done one pass at a time by
+# `Engine.idle_pass` so that the server can look for a new request between
+# passes:
+# - continue ahead: decode past the end of the answer, extending the greedy
+#   memo, so that a request for more of it (or one that types through it)
+#   gets those tokens at once;
+# - prefetch: the editor most likely accepts the completion next, so the ids
+#   of prompt and completion (`accept`) get a cache of their own and a memo
+#   that starts after them; "accept, then complete again" then feeds no
+#   prompt and starts with known tokens.
+# The second memo (`Ahead`) is swapped in when a request matches it, and
+# otherwise kept as a saved cache.
+
+## Ids of the accepted text fed in one pass (`steps_hidden`) while
+## prefetching: 3 cost about 2.2 one-token steps, so a request that arrives
+## meanwhile waits at most that long.
+PRIME_CHUNK := 3
+
+## A greedy memo and the cache it is made in: the cache holds `cached`, and
+## `memo[from..]` is the greedy output after `memo[0..from]` (see
+## `Engine.memo`); `eos` when an EOS ends it. `left` counts the tokens it may
+## still be extended by.
+struct Ahead
+    cache Cache
+    cached List[int]
+    memo List[int]
+    from int
+    eos bool
+    left int
+
+fn no_ahead(m Model) Ahead
+    Ahead(cache: new_cache(m), cached: [], memo: [], from: 0, eos: false, left: 0)
+
+## Whether greedy request `ids` is answered from the memo `memo` (output after
+## `from`, `eos`) with the cache `c` that holds `cached`: the request is the
+## memo's prompt plus some of its output, and the cache is still the memo's.
+fn memo_hit(memo List[int], from int, eos bool, c Cache, cached List[int], ids List[int]) bool
+    n := ids.len()
+    from > 0
+        and n >= from
+        and n <= memo.len()
+        and (n < memo.len() or eos)
+        and common_prefix(memo, ids) == n
+        and c.pos + 1 >= memo.len()
+        and common_prefix(memo, cached) == cached.len()
+
+## One pass of work on memo `memo` in cache `c`: feeds what the cache lacks of
+## the memo (up to `PRIME_CHUNK` ids), and when that reaches its end, appends
+## the greedy next token. Returns true when the next token is one of `stop`
+## (the memo ends there).
+fn extend_pass(m Model, stop List[int], mut c Cache, mut memo List[int]) bool
+    requires c.pos < memo.len()
+    k := (memo.len() - c.pos).min(PRIME_CHUNK).min(steps_max(m.act8))
+    x := if k == 1
+        step_hidden(m, mut c, memo[c.pos])
+    else
+        steps_hidden(m, mut c, memo[c.pos..c.pos + k])[k - 1]
+    if c.pos < memo.len()
+        return false
+    nxt := argmax(head_logits(m, x))
+    if stop.contains(nxt)
+        return true
+    memo.push(nxt)
+    false
+
+## Plans the work ahead after a request: the active memo may grow by `budget`
+## tokens, and `accept` (the request's ids and the shown output's, as the
+## client would send them after accepting it; empty for none) gets its own
+## cache and memo unless the active memo already covers it.
+pub fn Engine.plan_ahead(mut self, accept List[int], budget int)
+    self.ahead_left = if self.memo_from > 0 and not self.memo_eos then budget else 0
+    self.alt = no_ahead(self.model)
+    if budget <= 0 or self.memo_from == 0 or accept.is_empty()
+        return
+    if common_prefix(self.memo, accept) == accept.len() and accept.len() >= self.memo_from
+        return
+    keep := common_prefix(self.cached, accept).min(accept.len() - 1)
+    mut c := sealed(self.cache)
+    truncate(mut c, keep)
+    self.alt = Ahead(
+        cache: c,
+        cached: accept[0..keep],
+        memo: accept,
+        from: accept.len(),
+        eos: false,
+        left: budget,
+    )
+
+## Does one pass of the work ahead (about one step, at most `PRIME_CHUNK`
+## tokens' pass) and returns true, or returns false when there is none left.
+## The prefetch goes first until its memo has a token, then the two memos
+## take turns.
+pub fn Engine.idle_pass(mut self) bool
+    alt_due := self.alt.from > 0 and not self.alt.eos and self.alt.left > 0
+    alt_first := alt_due and self.alt.memo.len() == self.alt.from
+    act_due := self.ahead_left > 0
+        and not self.memo_eos
+        and self.cache.pos < self.memo.len()
+        and common_prefix(self.memo, self.cached) == self.cached.len()
+    if alt_due and (alt_first or not act_due or self.ahead_turn)
+        n := self.alt.memo.len()
+        if extend_pass(self.model, self.eos, mut self.alt.cache, mut self.alt.memo)
+            self.alt.eos = true
+        if self.alt.memo.len() > n or self.alt.eos
+            self.alt.left -= 1
+        self.alt.cached = self.alt.memo[0..self.alt.cache.pos]
+        self.ahead_turn = false
+        return true
+    if act_due
+        n := self.memo.len()
+        if extend_pass(self.model, self.eos, mut self.cache, mut self.memo)
+            self.memo_eos = true
+        if self.memo.len() > n or self.memo_eos
+            self.ahead_left -= 1
+        self.cached = self.memo[0..self.cache.pos]
+        self.ahead_turn = true
+        return true
+    false
+
+## Before a request: when the prefetched memo answers `ids` and the active
+## one does not, the two swap. The other is kept as a saved cache.
+fn Engine.take_ahead(mut self, ids List[int], greedy bool)
+    if self.alt.from == 0
+        return
+    a := self.alt
+    self.alt = no_ahead(self.model)
+    self.ahead_left = 0
+    if greedy and not memo_hit(
+        self.memo,
+        self.memo_from,
+        self.memo_eos,
+        self.cache,
+        self.cached,
+        ids,
+    ) and memo_hit(a.memo, a.from, a.eos, a.cache, a.cached, ids)
+        self.save(Saved(ids: self.cached, cache: sealed(self.cache)))
+        self.cache = a.cache
+        self.cached = a.cached
+        self.memo = a.memo
+        self.memo_from = a.from
+        self.memo_eos = a.eos
+        return
+    self.save(Saved(ids: a.cached, cache: a.cache))

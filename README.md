@@ -309,6 +309,17 @@ full blocks of the prefix they have in common, so a saved cache costs only the p
 after the point where it differs. Greedy output is identical to a fresh run (`./run.sh trace`
 checks it).
 
+With `--http`, the engine works ahead between requests (`--ahead N`, 64 tokens by default,
+`--ahead 0` off). It keeps decoding the last greedy answer past its end, and it prefetches
+the likely next request, prompt plus shown completion encoded again ("accept"), into a cache
+of its own with the first tokens after it. A request that asks for more, or that accepts and
+completes again, then gets those tokens with no model work. The work goes one pass at a time
+(one token, or three of the accepted text); a task accepts the connections and the engine
+looks for a waiting request after every pass, so a request waits at most one pass.
+Everything computed ahead is what the request would compute itself (`tools/ahead.py` checks
+it and times it). Over standard input `--ahead` is accepted but does nothing: it waits on an
+AIL fix (a task blocked in `io.read_line` stalls the garbage collector).
+
 One JSON object per line on standard input:
 
 ```json
@@ -323,7 +334,7 @@ line: `stop` strings, `stop_line` and `stop_block`. Decoding is greedy unless th
 names `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` or `seed`; the others then
 come from `generation_config.json`. With `--http ADDR` the same engine answers
 `POST /v1/completions` (the same members, `prompt` text or token ids) with
-`{"choices": [{"text", "finish_reason"}], "usage": {..}}`, whole.
+`{"choices": [{"text", "ids", "finish_reason"}], "usage": {..}}`, whole.
 
 ## Layout
 
@@ -338,6 +349,7 @@ src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matr
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
+src/llm/ahead.ail      work ahead while idle: continue the last answer, prefetch the accepted one
 src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256
 src/llm/spec.ail       drafts: guessed tokens fed as a block, kept while the model agrees
 src/llm/memo.ail       memo files: greedy continuations by a chain hash of the prefix, any machine
@@ -354,6 +366,7 @@ tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX do
 tools/check.sh         checks tokens and generations against the reference
 tools/trace.py         keystroke trace: serve against fresh runs, timings and equality
 tools/trace-prompt.txt the trace's fixed prompt text
+tools/ahead.py         work ahead over --http: paced sessions, off against on, equality
 tools/modecheck.py     how far an opt-in mode moves tokens and logits from the default, and the speeds
 tools/samebits.py      same-bits test: logits and tokens of a tiny built-in model, hashed (samebits.expect)
 tools/synth_model.py   a random model with the 1.5B coder model's shapes, for timing without a download

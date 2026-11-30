@@ -23,6 +23,10 @@ use llm
 ## Tokens to generate when a request names no `max_tokens`.
 DEFAULT_MAX := 64
 
+## Tokens each greedy memo may be extended by while idle (`--ahead N`; 0
+## turns the work ahead off). `--http` only. See src/llm/ahead.ail.
+AHEAD := 64
+
 ## A request, read from its JSON: the prompt's token ids and how to generate.
 struct Job
     ids List[int]
@@ -124,6 +128,14 @@ fn error_json(id Json, msg str) str
     r.set("error", Json.Str(msg))
     r.to_text()
 
+## The ids a client sends after accepting the output of request `j` (prompt
+## `ids`): the prompt's text and the output's, encoded again (a client
+## sending ids appends the output's), for `Engine.plan_ahead`.
+fn accept_ids(e llm.Engine, j Json, ids List[int], c llm.Completion) List[int]
+    if p := j.str("prompt")
+        return llm.encode(e.tok, "{p}{c.gen.text}")
+    ids.concat(llm.encode(e.tok, c.gen.text))
+
 ## One request line over standard input, answered on standard output.
 fn serve_line(mut e llm.Engine, line str)
     j := parse_json(line) else err
@@ -142,6 +154,11 @@ fn stream(idt str, piece bytes) bool
     send("\{\"id\":{idt},\"token\":{Json.Str(piece.text()).to_text()}}")
     true
 
+## Over standard input the engine does no work ahead (`--ahead` has no effect):
+## looking for a waiting request between passes needs a read that does not
+## block, and a task blocked in `io.read_line` holds up every garbage
+## collection of the AIL runtime of 2026-11 until a line comes. Standard input
+## works ahead once AIL fixes that; `--http` does now (`serve_http`).
 fn serve_stdio(mut e llm.Engine)
     while line := io.read_line()
         if line.trim() != ""
@@ -163,7 +180,7 @@ fn http_error(status int, msg str) net.Response
 
 ## `POST /v1/completions`: a prompt (text, or an array of token ids) to an
 ## OpenAI-style completion, generated whole.
-fn completions(mut e llm.Engine, body str) net.Response
+fn completions(mut e llm.Engine, body str, ahead int) net.Response
     j := parse_json(body) else err
         return http_error(400, "bad JSON: {err}")
     mut req := j
@@ -172,9 +189,12 @@ fn completions(mut e llm.Engine, body str) net.Response
     job := read_job(e, req) else err
         return http_error(400, err.msg)
     c := e.complete(job.ids, job.opts, drop_text)
+    if ahead > 0
+        e.plan_ahead(accept_ids(e, req, job.ids, c), ahead)
     n := c.gen.ids.len()
     mut choice := Json.Obj([])
     choice.set("text", Json.Str(c.gen.text))
+    choice.set("ids", Json.Arr([num(t) for t in c.gen.ids]))
     choice.set("index", num(0))
     choice.set("finish_reason", Json.Str(if c.gen.finish == Length then "length" else "stop"))
     mut usage := Json.Obj([])
@@ -190,26 +210,42 @@ fn completions(mut e llm.Engine, body str) net.Response
     r.set("usage", usage)
     json_response(200, r)
 
-## Answers the requests to `srv` one at a time: the engine has one cache.
-fn serve_http(mut e llm.Engine, srv net.Server)
-    io.eprint("listening on http://{srv.addr()}")
+## Sends each exchange `srv` accepts to `ch`.
+fn accept_all(srv net.Server, ch Channel[net.Exchange])
     while true
         ex := srv.accept() else continue
+        ch.send(ex)
+
+## Answers the requests to `srv` one at a time: the engine has one cache. A
+## task accepts the connections; with `ahead` tokens of work ahead (0: none)
+## the engine works between requests and looks for one after each pass
+## (`Engine.idle_pass`), so a request waits at most one pass.
+fn serve_http(mut e llm.Engine, srv net.Server, ahead int)
+    io.eprint("listening on http://{srv.addr()}")
+    ch := Channel[net.Exchange](16)
+    g := TaskGroup()
+    g.add(spawn accept_all(srv, ch))
+    while true
+        mut got := ch.try_recv()
+        if got == none and not (ahead > 0 and e.idle_pass())
+            got = ch.recv()
+        ex := got else continue
         rq := ex.request
         res := if rq.path != "/v1/completions"
             http_error(404, "not found: {rq.path}")
         elif rq.method != "POST"
             http_error(405, "use POST")
         else
-            completions(mut e, rq.body)
+            completions(mut e, rq.body, ahead)
         ex.respond(res) else continue
+    g.wait_all() else return
 
 fn fail(msg str) never
     io.eprint("error: {msg}")
     io.exit(1)
 
 fn usage() never
-    io.eprint("usage: ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8] [--gpu-head exact|f32] [--memo FILE | --memo-trust FILE] [--draft-file FILE]...")
+    io.eprint("usage: ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8] [--gpu-head exact|f32] [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]")
     io.exit(2)
 
 fn open(
@@ -238,12 +274,14 @@ fn open(
     e
 
 ## `ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8]
-## [--gpu-head exact|f32] [--memo FILE | --memo-trust FILE] [--draft-file FILE]...`:
+## [--gpu-head exact|f32] [--memo FILE | --memo-trust FILE] [--draft-file FILE]...
+## [--ahead N]`:
 ## `args` are the words after the program's name, `serve` first. Each `--draft-file`
 ## is reference text every request drafts from (spec.ail). Each `--prefix` is a
 ## prefix cache (`--save-cache`) the engine starts with; `--memo` a memo file
 ## (memo.ail) whose tokens greedy requests draft from, and `--memo-trust` one whose
-## tokens they emit.
+## tokens they emit. `--ahead N` is the work ahead between HTTP requests
+## (ahead.ail; 0 turns it off); it has no effect over standard input.
 pub fn run(args List[str]) never
     if args.len() < 2 or args.len() % 2 != 0
         usage()
@@ -255,6 +293,7 @@ pub fn run(args List[str]) never
     mut trust := false
     mut gpu_head := ""
     mut refs := List[str]()
+    mut ahead := AHEAD
     mut i := 2
     while i < args.len()
         if args[i] == "--http"
@@ -276,6 +315,8 @@ pub fn run(args List[str]) never
             act8 = false
         elif args[i] == "--gpu-head" and (args[i + 1] == "exact" or args[i + 1] == "f32")
             gpu_head = args[i + 1]
+        elif args[i] == "--ahead"
+            ahead = args[i + 1].to_int() else usage()
         else
             usage()
         i += 2
@@ -288,5 +329,5 @@ pub fn run(args List[str]) never
     srv := net.serve(addr) else err
         fail("cannot listen on {addr}: {err}")
     mut e := open(args[1], prefixes, kv_f16, act8, gpu_head, memo, trust, refs)
-    serve_http(mut e, srv)
+    serve_http(mut e, srv, ahead)
     io.exit(0)
