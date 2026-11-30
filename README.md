@@ -145,8 +145,12 @@ value converts exactly (a bf16 number has 8 significant bits and a half 11, so o
 under 2^-24 with bits below it, over 65,504, or NaN do not; such a matrix keeps the fold in
 AIL), and the layers and the head then fold in the kernel with the numbers of the file: the
 same bits. The copies cost 1/9 of the 4-bit matrices' bytes, about 96 MB for a 1.5B model
-(81 MB the layers, 15 MB the head), and about 80 ms of load. `--bf16-fold ail` (run,
-`picks`, `kernels`, `blocks`) drops them and folds in AIL, for comparing. With
+(81 MB the layers, 15 MB the head), and about 80 ms of load. Passes of several tokens
+always fold in the kernel. For one token the kernel is faster on some machines and matrix
+shapes and slower on others, so `load` times each kind of matrix both ways (a few
+milliseconds) and keeps the faster; `kernels` prints the choice. `--bf16-fold kernel`
+puts every fold in the kernel, and `--bf16-fold ail` (run, `picks`, `kernels`, `blocks`)
+drops the copies and folds in AIL, for comparing. With
 `--gpu-token` the device holds its own halves and the CPU copies are dropped.
 
 The first run with a `tokenizer.json` reads it and caches the tokenizer as a flat table in
