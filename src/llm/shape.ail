@@ -1,0 +1,151 @@
+use std.fs
+use std.time
+
+# `ail-llm shape`: the task shape of a decode step (IDEAS-m2 idea 4) and the
+# arithmetic of `--act 16` (idea 9), timed in one process with the variants
+# alternated, so that a noisy machine moves them all alike.
+
+## The voluntary context switches of all the threads of this process so far
+## (Linux `/proc`; 0 elsewhere).
+fn ctx_switches() int
+    mut n := 0
+    for p in fs.glob("/proc/self/task/*/status")
+        text := fs.read_text(p) else continue
+        for line in text.lines()
+            if line.starts_with("voluntary_ctxt_switches:")
+                n += line.split(":")[1].trim().to_int() else 0
+    n
+
+## Sets `m` to variant `v`: keys joined by `+`: `t128`, `t256`, `t512` (rows a
+## task), `tw` (one run a worker), `fuse` (`mlp_fused`), `a8`, `a16k`, `a16l`
+## (arithmetic; exact otherwise). Returns the arithmetic's name.
+fn set_variant(mut m Model, v str) str
+    mut tasks := 0
+    mut fuse := false
+    mut arith := "exact"
+    for k in v.split("+")
+        if k == "tw"
+            tasks = -1
+        elif k == "fuse"
+            fuse = true
+        elif k == "a8" or k == "a16k" or k == "a16l"
+            arith = k
+        elif k.starts_with("t")
+            tasks = k.chars()[1..].join("").to_int() else 0
+    set_tasks(mut m, tasks)
+    m.fuse = fuse
+    set_act8(mut m, arith == "a8")
+    set_act16(mut m, if arith == "a16k" then 1 elif arith == "a16l" then 2 else 0)
+    if arith == "a16k" or arith == "a16l"
+        return "a16"
+    arith
+
+## Each variant of `vs` timed over `rounds` rounds, the variants alternated in
+## every round: `reps` whole tokens a round (a step at position 64 and the
+## full head), with processor time and context switches a token, and whether
+## its logits are those of the first variant of the same arithmetic.
+pub fn bench_shape(m0 Model, vs List[str], rounds int, reps int) List[str]
+    mut m := m0
+    mut c := new_cache(m)
+    _ := prefill_hidden(m, mut c, [100 + t for t in 0..64])
+    pos := c.pos
+    nv := vs.len()
+    mut ms := [List[int]() for _v in 0..nv]
+    mut cpu := [0 for _v in 0..nv]
+    mut ctx := [0 for _v in 0..nv]
+    mut same := [true for _v in 0..nv]
+    mut base := Map[str, List[float]]()
+    for _r in 0..rounds
+        for i in 0..nv
+            arith := set_variant(mut m, vs[i])
+            y0 := step(m, mut c, 300)
+            truncate(mut c, pos)
+            if b := base.get(arith)
+                if b != y0
+                    same[i] = false
+            else
+                base[arith] = y0
+            c0 := time.cpu_ms()
+            x0 := ctx_switches()
+            for _k in 0..reps
+                t0 := time.mono_ns()
+                y := step(m, mut c, 300)
+                if y.len() > 0
+                    ms[i].push(time.mono_ns() - t0)
+                truncate(mut c, pos)
+            cpu[i] += time.cpu_ms() - c0
+            ctx[i] += ctx_switches() - x0
+    mut lines := ["variant: best, median ms a token; cpu ms a token; voluntary switches a token; logits as the first of its arithmetic"]
+    n := rounds * reps
+    for i in 0..nv
+        s := ms[i].sorted()
+        lines.push("{vs[i]}: {s[0] / 10000} {s[s.len() / 2] / 10000} (x0.01 ms); cpu {cpu[i] * 10 / n} (x0.1 ms); switches {ctx[i] / n}; same {same[i]}")
+    lines
+
+## `--act 16`'s two forms give the same numbers, alone and in passes of
+## several tokens, with bf16 scales (fold in AIL) and half-precision ones
+## (`rows_u4i8`), and stay near the exact path.
+@test fn act16_forms_agree()
+    for bf in [bf16_table(), f16_table()]
+        d, m0 := test_layer(300, 128, 4)
+        xs := [
+            [
+                (1.3 * c.to_float() + 0.41 * t.to_float()).sin() * (1.0 + t.to_float())
+                for c in 0..128
+            ]
+            for t in 0..5
+        ]
+        mut mk := m0
+        mk.act16 = 1
+        mut ml := m0
+        ml.act16 = 2
+        mut m8 := m0
+        m8.act8 = true
+        for x in xs
+            want := matvec(d, m0, bf, x)
+            a := matvec(d, mk, bf, x)
+            assert_eq(matvec(d, ml, bf, x), a)
+            # Nearer the exact numbers than the 8-bit mode, row by row in sum.
+            e8 := matvec(d, m8, bf, x)
+            mut d16 := 0.0
+            mut d8 := 0.0
+            for r in 0..300
+                d16 += (a[r] - want[r]).abs()
+                d8 += (e8[r] - want[r]).abs()
+            assert(d16 * 4.0 < d8)
+        for nt in [2, 3, 5]
+            y := matvecs_k(d, [mk], bf, xs[0..nt])[0]
+            assert_eq(y, [matvec(d, ml, bf, x) for x in xs[0..nt]])
+
+## The rows a task takes never change a product's numbers.
+@test fn task_rows_keep_the_bits()
+    bf := f16_table()
+    d, m0 := test_layer(300, 128, 4)
+    x := [(0.7 * c.to_float()).cos() for c in 0..128]
+    want := matvecs(d, [m0, m0], bf, x)
+    for t in [-1, 16, 256, 512]
+        mut m := m0
+        m.tasks = t
+        assert_eq(matvecs(d, [m, m], bf, x), want)
+
+## The MLP as one region (`mlp_fused`) gives the logits of the plain step, in
+## every arithmetic and task shape.
+@test fn fused_mlp_keeps_the_bits()
+    for bf16 in [false, true]
+        m0 := test_model32s(64, 2, 4, 2, 128, 96, bf16)
+        for v in ["t128", "a8", "a16k", "a16l"]
+            mut m := m0
+            _ := set_variant(mut m, v)
+            assert(not mlp_fusable(m, m.layers[0]))
+            mut c := new_cache(m)
+            want := [step(m, mut c, 5 + 3 * p) for p in 0..6]
+            for f in ["fuse", "tw+fuse", "t512+fuse", "tw"]
+                _ := set_variant(mut m, if v == "t128" then f else "{v}+{f}")
+                assert(mlp_fusable(m, m.layers[0]) == f.contains("fuse"))
+                mut c2 := new_cache(m)
+                assert_eq([step(m, mut c2, 5 + 3 * p) for p in 0..6], want)
+                # Passes of several tokens: the bits of the tokens alone.
+                for k in [2, 3, 5]
+                    mut c3 := new_cache(m)
+                    hs := steps_hidden(m, mut c3, [5 + 3 * p for p in 0..k])
+                    assert_eq([head_logits(m, h) for h in hs], want[0..k])
