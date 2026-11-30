@@ -696,3 +696,51 @@ against 15.8 with `--act 8`): not conclusive, still off.
 
 `ail-llm serve` crashed (SIGSEGV in `std.file.Writer.write_bytes` under `serve.send`) in that session for this build
 and for two older builds that had passed the same check hours before; to be re-run before reporting it.
+
+## Seed 29g (AIL 0982d9d15) on the M2: the device's block sums, exact layers, pass costs
+
+Run of 2026-11-30 at 29cc04d, quiet machine, the 1.5B model. Everything here gave the
+CPU's bits or sums.
+
+**Normal decode did not move.** A whole token is 46.9 ms exact and 30.7 ms with `--act 8`
+(seed 29e in the same session: 47.7 ms). `rope` and `swiglu` now call AIL's kernels; they
+were already under 0.1 ms a layer.
+
+**Passes of several tokens still cost near full steps** (`blocks MODEL 3`), in single
+steps: exact 2 / 3 / 4 / 5 tokens 1.94 / 3.26 / 3.62 / 4.07; `--act 8` 2 / 3 / 4 / 5 / 6 /
+8 / 16 tokens 1.94 / 2.59 / 3.01 / 4.02 / 4.41 / 7.43 / 11.84. The kernel alone on one
+thread: 1 lane 199 us, 4 lanes 674, 8 lanes 1118, 16 lanes 1905. On this machine the
+weights are not the cost, the lanes are, so drafts break even at best (19.7 tok/s with
+drafts, 19.8 without, on a prompt with little to copy). kksimp/ail issue 1799.
+
+**The Metal block kernels of the GGUF formats are sublinear in lanes** (`kernels
+FILE.gguf`, layer 0's seven matrices in one `run_all`, std.gpu.quant):
+
+| lanes | Q4_K_M file | Q4_0 file | Q4_K_M, 28 layers |
+|---|---|---|---|
+| 1 | 1.50 ms | 1.03 ms | 41 ms |
+| 4 | 3.13 ms | 2.16 ms | 87 ms |
+| 8 | 4.51 ms | 2.78 ms | 126 ms |
+| 16 | 8.60 ms | 7.94 ms | 240 ms |
+
+The CPU's one-token products for that file are 94 ms. So prompts and drafts of GGUF files
+belong on the device, but there is no device fold for these formats yet, and reading the
+sums back costs 0.1 s (1 lane) to 3.6 s (16 lanes), 90 to 200 ns a word. Asked for on
+kksimp/ail issue 1599.
+
+**Exact layers on the device lose by a wide margin today** (`--gpu-layers exact`, MLX
+4-bit): 0.24 tok/s against 19.8. Three separate costs: the 28 layers take 24 to 36 s to
+upload; each of a layer's four `run_all`s reads a small vector back at about 2.7 us a word
+(2.0 s a token); and the binary64 folds are software on Metal, so a token's 448 jobs in
+one `run_all` with nothing read back are still 221 ms against the CPU's 43 ms token. The
+integer sums themselves are fast: seven products a layer with f32 folds in one command
+buffer are 43 ms for 28 layers.
+
+**Heads.** CPU 5.5 ms. AIL's exact kernels with `argmax` on the device: 8.4 ms (6.7 with
+`--act 8`), slower, and generation with `--gpu-head greedy` is 18.1 tok/s against 19.8.
+Our f32-bounds head (`--gpu-head greedy-msl`) is 3.3 ms and gives the CPU's token.
+
+**A crash in AIL on this Mac.** `file.append("/dev/stdout")` then `write_line` dies with
+SIGSEGV in `std.file.Writer.write_bytes` (a 12-line program reproduces it), so `serve`
+over standard input crashes and plain `./run.sh samebits` fails its resident-engine line
+there. Linux is fine. Reported to kksimp/ail.

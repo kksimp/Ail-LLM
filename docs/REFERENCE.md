@@ -14,17 +14,25 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 
 | | reference | current | change |
 |---|---|---|---|
-| decode, exact | 11.1 tok/s | 20.5 tok/s (6731e26) | +85% |
-| decode, `--act 8` | 18.8 tok/s | 30.0 tok/s (6731e26) | +60% |
-| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 23.4 tok/s (6731e26) | -13% |
-| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 38.5 tok/s (6731e26) | +12% |
-| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 28.9 tok/s (6731e26) | -3% |
-| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 40.9 tok/s (6731e26) | +8% |
-| products of one token, exact | 72 ms | 43 ms (chain 42) | -40% |
+| decode, exact | 11.1 tok/s | 19.8 tok/s (29cc04d) | +78% |
+| decode, `--act 8` | 18.8 tok/s | 28.6 tok/s (29cc04d) | +52% |
+| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 24.1 tok/s (29cc04d) | -11% |
+| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 30.7 tok/s (29cc04d) | -11% |
+| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 29.1 tok/s (29cc04d) | -3% |
+| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 40.7 tok/s (29cc04d) | +8% |
+| products of one token, exact | 72 ms | 38 ms (29cc04d) | -47% |
 | products of one token, `--act 8` | 36 ms | 28 ms (6731e26) | -22% |
 | peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | |
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
+
+29cc04d is the Mac run of 2026-11-30 on AIL 0982d9d15 (seed 29g), best of 3 on a quiet
+machine, drafts off (`--no-lookup`), a 45-token chat prompt and 96 generated tokens; with
+drafts on (the default) the same prompt decodes at 19.7 tok/s. Seed 29g did not move the
+M2: a whole token is 46.9 ms exact (47.7 on seed 29e in the same session's check) and
+30.7 ms with `--act 8`. The 45-token prompt is slower with `--act 8` than the run before
+it (38.5 tok/s); a 35-token prompt in the same session gave 27.6 exact and 46.5 with
+`--act 8`, so short prompts depend on how the tokens fall into runs of 16.
 
 6731e26 is the Mac run of 2026-11-29 evening on AIL 81e998991 (seed 29e): attention on the
 f16 kernels, prefill attention as tasks of one KV head and token. A whole token is 47.7 ms
@@ -39,17 +47,20 @@ First measured 2026-11-29 at 48e3c0d, which is its reference.
 
 | | reference | current | change |
 |---|---|---|---|
-| decode, exact | 11.9 tok/s | 12.7 tok/s (chain 42) | +7% |
-| decode, `--act 8` | 19.0 tok/s | 21.8 tok/s (chain 42) | +15% |
+| decode, exact | 11.9 tok/s | 12.0 tok/s (29cc04d) | +1% |
+| decode, `--act 8` | 19.0 tok/s | 19.1 tok/s (29cc04d) | +1% |
 | prompt of 161 tokens, exact | 29.1 tok/s | 24.9 tok/s (chain 42) | -14% |
 | prompt of 161 tokens, `--act 8` | 46.0 tok/s | 42.5 tok/s (chain 42) | -8% |
 | prompt of 821 tokens, exact | 29.2 tok/s | 29.2 tok/s (48e3c0d) | |
 | prompt of 821 tokens, `--act 8` | 47.3 tok/s | 47.3 tok/s (48e3c0d) | |
-| peak memory footprint, exact | 613 MiB | 153 MiB (chain 42) | -75% |
-| peak memory footprint, `--act 8` | 719 MiB | 194 MiB (chain 42) | -73% |
+| peak memory footprint, exact | 613 MiB | 58 MiB (29cc04d) | -91% |
+| peak memory footprint, `--act 8` | 719 MiB | 93 MiB (29cc04d) | -87% |
 
 The reference footprint was the Q6_K matrices unpacked at load; they are now read in place
-with `sums_q6_k` (AIL 48ec4a51). The 821-token rows were not re-run.
+with `sums_q6_k` (AIL 48ec4a51). The 821-token rows were not re-run. The 29cc04d rows
+are a 45-token prompt and 96 tokens, drafts off; that prompt ran at 27.1 tok/s exact and
+39.4 with `--act 8` (not the 161-token prompt of the table, so those rows are kept). The
+Q4_0 file in the same run: decode 12.4 and 18.6 tok/s, prompt 18.7 and 28.4.
 
 ## Mac (M2, 8 GB), the other engines
 
@@ -59,13 +70,13 @@ Q4_K_M file.
 
 | | prompt | decode | peak resident size |
 |---|---|---|---|
-| ail-llm, exact (CPU) | 28.9 tok/s | 20.5 tok/s | 916 MB |
-| ail-llm, `--act 8` (CPU) | 40.9 tok/s | 30.0 tok/s | |
+| ail-llm, exact (CPU) | 29.1 tok/s | 19.8 tok/s | 929 MB |
+| ail-llm, `--act 8` (CPU) | 40.7 tok/s | 28.6 tok/s | 932 MB |
 | llama.cpp, CPU | 100 tok/s | 47.2 tok/s | 2,836 MB |
 | llama.cpp, GPU | 701 tok/s | 74.6 tok/s | 2,101 MB |
 | mlx-lm, GPU | 621 tok/s | 83.0 tok/s | 1,209 MB |
 
-The ail-llm rows are the 6731e26 generation runs above (821-token prompt), not the bench
+The ail-llm rows are the 29cc04d generation runs above (792-token prompt), not the bench
 script; the other engines were not re-run.
 
 Earlier points, for the trend: exact decode was 5.2 tok/s before `block_u4i8`
