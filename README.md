@@ -276,8 +276,9 @@ most 0.005 apart (`--act 8` in the same run: 6 of 12, 724 of 1,052, 0.26 to 0.40
 
 `AIL_LLM_TASKS=N` sets the rows a task of each product's parallel loop takes (default
 128), `AIL_LLM_TASKS=w` one contiguous run of rows a worker of the pool, and
-`AIL_LLM_FUSE=1` runs gate, up, SwiGLU and the packing of down's input as one parallel
-region (needs `w` or 512: with 128-row tasks it is slower). `./run.sh shape MODEL_DIR
+`AIL_LLM_FUSE=1` runs a one-token step's gate, up, SwiGLU and the packing of down's input
+as one parallel region (needs `w` or 512: with 128-row tasks it is slower). Passes of
+several tokens always do (`mlp_k`, 128 rows of gate and of up a task). `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.
