@@ -85,6 +85,21 @@ Hugging Face's order: repetition penalty (over the prompt and the output), tempe
 top-k, top-p, min-p. Random numbers are xoshiro256** seeded through splitmix64, so a seed
 gives the same tokens everywhere; with no `--seed` the clock picks one and it is printed.
 
+Greedy decoding with no repeat penalty needs only the largest logit, so the generation loop
+asks for the pick alone (`head_pick`, `heads_pick` in `src/llm/pick.ail`) and the exact head
+computes only the rows that can hold it. Each group's exact 22-bit inputs are cut to one
+`i8` lane, which gives every row a sound interval around its exact value (integer
+arithmetic on the planes, plus a float-rounding margin); only rows whose upper bound reaches
+the best lower bound are computed exactly, by the head's own kernel, and the first largest
+of them is `argmax(head_logits)`, ties included. More than an eighth of the rows left, a
+bound that is not ordered or an exact value that is a NaN runs the full head. It covers
+4-bit MLX heads (half-precision scales on `rows_u4i8`, bf16 on `block_u4i8`) and Q4_0,
+Q8_0 and Q6_K GGUF heads for one token; with `--act 8` (whose head input is already one
+lane), `--gpu-head`, a head bias, sampling, a penalty, or GGUF passes of several tokens the
+full head runs. `--full-head` turns it off for comparison (the same tokens).
+`./run.sh picks MODEL_DIR PROMPT [-n N] [--chat] [--act 8] [--reps R]` checks the picks
+against the full head on the head inputs of a real generation and times both.
+
 `--chat` renders the prompt with the model's chat template (`chat_template.jinja`, or
 `chat_template` in `tokenizer_config.json`), with `--system TEXT` as the system message.
 There is no Jinja engine: the ChatML family (a template that writes `<|im_start|>`) is
@@ -277,7 +292,11 @@ tokens with a right draft took 12.6 s against 30.9 s, and 25.2 s with a draft ri
 the first half. A block has a fixed cost of several steps today, so a caller's draft goes
 in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of one pass
 over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
-head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)).
+head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)). With half-precision
+scales such a pass folds every matrix's sums in AIL's `rows_u4i8` for all its tokens (the
+expressions and order of the fold it replaces, so the same bits; bf16 scales keep the fold
+in `scale_rows`), and greedy decoding takes the pass's picks from one one-lane head pass
+(`heads_pick`) instead of every token's logits.
 
 Repeats are found through an index of every 3 tokens of the prompt and output, and of
 reference text that is drafted from but never fed, so it costs no prompt time:
