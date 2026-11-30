@@ -72,8 +72,8 @@ Q4_K_M file.
 |---|---|---|---|
 | ail-llm, exact (CPU) | 29.1 tok/s | 19.8 tok/s | 929 MB |
 | ail-llm, `--act 8` (CPU) | 40.7 tok/s | 28.6 tok/s | 932 MB |
-| ail-llm, `--gpu-token f32-fused` (GPU, f32 profile, the exact path's tokens on the test prompt) | 13.6 tok/s | 13.4 tok/s | 1,810 MB |
-| ail-llm, `--gpu-token f32` (GPU, one digit an activation) | 20.2 tok/s (45 tokens) | 18.9 tok/s | |
+| ail-llm, `--gpu-token f32-fused` (GPU, f32 profile, the exact path's tokens on the test prompt; seed 30a) | 34.5 tok/s | 21.5 tok/s | |
+| ail-llm, `--gpu-token f32` (GPU, one digit an activation; seed 30a) | 79.9 tok/s (45 tokens) | 38.0 tok/s | |
 | llama.cpp, CPU | 100 tok/s | 47.2 tok/s | 2,836 MB |
 | llama.cpp, GPU | 701 tok/s | 74.6 tok/s | 2,101 MB |
 | mlx-lm, GPU | 621 tok/s | 83.0 tok/s | 1,209 MB |

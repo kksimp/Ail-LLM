@@ -885,3 +885,19 @@ same top token. A 48-token code generation: both forms all 48 ids equal to the e
 **Not measured:** any time on a GPU. The Mac run decides: `./run.sh kernels MODEL_DIR
 --gpu-token f32` (and `f32-fused`) prints ms a token at positions 64, 255 and 1023 and the
 prompt lines for 16, 64 and 128 tokens.
+
+**On the M2 at seed 30a (2026-11-30, 14dc70b).** Both forms passed the load check on Metal
+(4 prompt blocks and tokens bit-equal to the CPU's f32 profile). Generation, 96 tokens
+after a 45-token chat prompt, two runs each:
+
+| form | prompt | decode | ids equal to the exact path |
+|---|---|---|---|
+| `f32-fused` (three digits, blocks of 64) | 34.7 tok/s | 21.5 tok/s | 96 of 96 |
+| `f32` (one digit, blocks of 128) | 79.9 tok/s | 38.0 tok/s | 5 of 96 |
+| CPU exact, seed 29h build, same session | 20.6 tok/s | 15.7 to 16.0 tok/s (19.8 quiet) | |
+
+A 792-token prompt with `f32-fused`: 34.5 tok/s, then 21.4 tok/s. Load is 13 s (the upload).
+At seed 29h the same forms decoded at 13.4 and 18.9 tok/s and fed prompts a token a run.
+The `kernels --gpu-token` lines did not finish there: AIL 30a breaks the CPU's parallel
+tasks on macOS arm64 (kksimp/ail issue 1914), and that command compares with the CPU.
+
