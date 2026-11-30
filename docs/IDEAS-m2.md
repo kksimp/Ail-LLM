@@ -146,12 +146,12 @@ change is; issue texts are in section 7.
 | 1b | passes of several tokens through `rows_u4i8` (sums and fold in the runtime, 1 to 16 tokens) | same bits | the M2's pass of 5 exact tokens is 4.07 steps with the fold in AIL; its kernel is 2.83 one-token kernels (1,905 against 674 us), so with the fold in the runtime a pass of 5 should cost 2.6 to 3.1 steps and drafts pay from about 60% accepted: 1.4 to 1.7 times on edit prompts | ail-llm | none found | **built**, x86: a pass of 5 exact tokens 323 to 514 ms to 260 to 278 ms, 16 one-plane tokens 7.5 to 5 steps; drafts 9.75 to 10.64 and 12.01 to 13.78 tok/s, same ids |
 | 2 | dot and fold fused in one CPU kernel, four rows side by side, scales read as halves in place | same bits | fold 15.5 + 3 micro-ops a term to about 5, no sums stored: 6 ms to 2 ms of a token in both modes; with idea 1 `--act 8` reaches about 17 to 19 ms (53 to 59 tok/s), past llama.cpp | AIL | low: the order of a row's adds does not change | proposed, issue A |
 | 3 | three planes, weights loaded once (12 `sdot` a group) | same bits | exact dot from 3.4 lane units to 1.8: 19 ms to 10 ms; exact with 1 and 2: about 22 to 24 ms (42 to 45 tok/s) | AIL | low | proposed, issue B |
-| 4 | fewer, longer tasks: a worker takes one contiguous run of rows; gate, up, SwiGLU and packing as one region | same bits | unknown until section 6's numbers; up to the 5 to 16 ms that is neither dot nor fold | ail-llm (regions), AIL (static runs, hold) | on x86 it was inside the noise (IDEAS-pass-shape); the M2 has unequal cores | not built |
+| 4 | fewer, longer tasks: a worker takes one contiguous run of rows; gate, up, SwiGLU and packing as one region | same bits | unknown until section 6's numbers; up to the 5 to 16 ms that is neither dot nor fold | ail-llm (regions), AIL (static runs, hold) | on x86 it was inside the noise (IDEAS-pass-shape); the M2 has unequal cores | **built** behind `AIL_LLM_TASKS`, `AIL_LLM_FUSE` (section 10): x86 +5 to 8% exact, +13 to 33% `--act 8`, same bits |
 | 5 | drafts on the device: block sums on Metal are sublinear in lanes (4 lanes 2.1 times one, 16 lanes 5.7 times) | same bits inside a profile | at mlx-lm's 12 ms a token, 4 tokens a pass at 94% accepted are 3.8 tokens for 2.1 passes: about 150 tok/s on edit prompts; no other runner's drafts are exact | AIL (device fold for every format) then ail-llm | the device path is at 48 to 57 ms today | waits on 6 |
 | 6 | the `f32` profile defined for speed on both sides before it freezes: integer one-digit dot, fold as a fixed tree, one kernel a product | new reference | the GPU plan from 48 to 57 ms toward 12 ms (section 4.1); the same definition on the CPU is idea 2 with 4 `f32` rows a register | AIL | a third set of hashes; quality check below | proposed, issue C |
 | 7 | packing as a std kernel (the planes and the one-digit form) | same bits | 2 ms a token to about 0.2 ms | AIL | low | proposed, issue D |
 | 8 | certified greedy head (one lane and an interval, IDEAS-fewer-bytes) | same tokens | exact head 5.5 to about 4 ms: 1.5 ms of 42.9 | ail-llm | built on another branch | relied on, not repeated |
-| 9 | two planes of 8 bits (16-bit activations) as a third arithmetic | new reference | 2 lane units: 30.7 + 5 ms, 28 tok/s where exact gives 23; near-exact tokens | AIL (a two-plane fold) | small gain for a third reference | not worth it |
+| 9 | two planes of 8 bits (16-bit activations) as a third arithmetic | new reference | 2 lane units: 30.7 + 5 ms, 28 tok/s where exact gives 23; near-exact tokens | AIL (a two-plane fold) | small gain for a third reference | **built** as `--act 16` (section 10): x86 +11% over exact, 12 of 12 outputs identical |
 | - | a cheap pass plus a certified correction for the layers; intervals through the layers | | none: every bit of a group's sum enters a double that later layers read, and an interval through 28 layers of attention and norms is wider than the logit gaps by orders of magnitude; a certified token would still leave an uncertified cache | | | dead |
 | - | `--act 8` as the drafter of the exact path on the same cores | | refuted in IDEAS-ail-only | | | dead, relied on |
 
@@ -442,3 +442,99 @@ quality of any new profile; ggml's source (its kernel shape is from memory); why
 head's rows are slower with copied scales; `--act 8` and exact ids differ on other
 prompts (on the edit prompt used here both modes and both models chose the same 100
 tokens, so "same ids" was checked on one prompt only, plus the gate and the unit tests).
+
+## 10. Ideas 4 and 9 built (lane `tasks`, 2026-11-30)
+
+x86 cloud box (4 cores, shared with another lane's kernel work), the public 1.5B model
+(half-precision scales), AIL seed 30a. `ail-llm shape` times whole tokens (a step at
+position 64 and the full head) of each variant alternated in one process; "cpu" is
+`time.cpu_ms` a token, "switches" the voluntary context switches of all threads a token
+(`/proc/self/task/*/status`). Every variant's logits were equal to the first of its
+arithmetic in every run.
+
+**Regions a token** (`AIL_PAR_LOG=1`, edit prompt of 225 tokens, `-n 21` minus `-n 1`,
+over 20 tokens): 197 exact and with `--act 8` today (28 layers of q,k,v, attention past
+128 positions, o, gate and up, SwiGLU, down's packing, down; and the head); 141 with
+`AIL_LLM_FUSE=1` (gate, up, SwiGLU and down's packing as one region: `mlp_fused`, and
+`mlp_fused_k` for passes). `AIL_LLM_TASKS` changes the tasks, not the regions. q, k, v
+were already one region (stacked rows). No other merge is possible for one token: every
+other pair of neighbouring regions has a whole-vector step between them (RMSNorm,
+attention over all of q, the residual).
+
+**Rows a task** (`AIL_LLM_TASKS`: 128 today, 256, 512, `w` = one contiguous run a worker,
+`task.threads()` tasks). `shape`, ms a token best and median, then cpu ms and switches a
+token, two runs (4 and 8 rounds of 5 tokens):
+
+| variant | exact | `--act 8` |
+|---|---|---|
+| 128 (today) | 122/133, 118/139; cpu 420, 415; 1,126, 1,089 | 79/99, 70/84; cpu 241, 247; 1,255, 1,417 |
+| 256 | 122/128; cpu 396; 803 | 73/94; cpu 227; 950 |
+| 512 | 119/131, 123/147; cpu 388, 385; 691, 669 | 66/87, 62/75; cpu 205, 208; 678, 721 |
+| `w` | 115/129, 112/147; cpu 379, 383; 703, 678 | 64/93, 57/75; cpu 198, 207; 655, 663 |
+| fuse with 128 | 136/151, 140/156; cpu 467, 465; 2,013, 2,002 | 89/103, 83/94; cpu 250, 265; 1,930, 2,269 |
+| fuse with 512 | 121/145; cpu 381; 489 | 60/74; cpu 207; 660 |
+| fuse with `w` | 109/133, 113/142; cpu 373, 358; 481, 477 | 74/84, 53/64; cpu 178, 183; 423, 476 |
+| fuse with 1024 | 144/160; cpu 358; 311 | |
+
+Wall times move 10 to 20% between rounds here; processor time and switches do not. Fewer,
+longer tasks cut both: `w` with fuse takes 14% (exact) and 26% (`--act 8`) of the processor
+time and 57% of the switches off a token. Fuse with 128-row tasks is worse than nothing:
+140 tasks of 64 gate and 64 up rows are 280 `rows_u4i8` calls of half the size, and the
+calls' fixed costs show.
+
+Generation, edit prompt, 100 tokens, two rounds alternated in one locked run (two such
+runs for the first rows), tok/s; the 21 runs of the second session all gave the same ids:
+
+| | 128 (today) | `w` | `w` + fuse | 512 + fuse |
+|---|---|---|---|---|
+| exact, `--no-lookup` | 7.16, 7.62; 7.87, 7.42 | 8.11, 7.84 | 7.99, 7.90; 8.29, 8.03 | 7.85, 7.50 |
+| exact, drafts on | 12.60, 12.48; 12.42, 12.76 | 12.17, 12.39 | 12.97, 12.85 | |
+| `--act 8`, `--no-lookup` | 10.93, 10.63; 11.22, 11.64 | 13.34, 12.23 | 14.97, 13.10 | |
+
+So on x86: `w` + fuse is +5 to 8% exact without drafts, +13 to 33% with `--act 8`,
+level with drafts (passes of several tokens are already few and long). On x86 evidence
+alone it should be the default (same bits, the gate and unit tests run all shapes). It is
+not made the default here because the M2's pool is its performance cores only when
+`AIL_THREADS` is unset (conc.par.24), and a contiguous run a worker is what an unequal
+pool punishes; the Mac decides:
+
+```
+./run.sh shape MODEL_DIR 6 5
+./run.sh shape MODEL_DIR --variants "a8+t128 a8+t512 a8+tw a8+t512+fuse a8+tw+fuse" 6 5
+AIL_LLM_TASKS=w AIL_LLM_FUSE=1 ./run.sh MODEL_DIR "$(cat PROMPT)" -n 100 --chat --quiet --no-lookup
+./run.sh MODEL_DIR "$(cat PROMPT)" -n 100 --chat --quiet --no-lookup
+```
+
+(the default variant list is `t128 t256 t512 tw fuse tw+fuse`; add `AIL_THREADS=8` to
+both to see the slow cores' effect.)
+
+**`--act 16`** (idea 9): two `i8` planes, `s0 + 256 * s1`, folded with the exact form's
+terms. 30a's `rows_u4i8` has no two-plane form, so two forms are built with the same
+numbers: `lanes` (default; two one-lane `block_u4i8` calls a product and the fold in AIL,
+`rows4_lanes`) and `kernel` (`AIL_LLM_ACT16=kernel`: `rows_u4i8`'s three-plane form with a
+zero third plane, the four-lane kernel). `shape`, ms a token best/median and cpu ms:
+`lanes` 103/120 and 93/109 (cpu 343, 338), `kernel` 126/151 and 124/138 (cpu 418, 428),
+exact 125/139 and 118/139, `--act 8` 76/91 (cpu 245). With `w` + fuse: `lanes` 89/100
+(cpu 290). Generation (`--no-lookup`, 100 tokens): 8.50 and 8.63 tok/s (`w` + fuse) where
+exact gave 7.4 to 8.3 and `--act 8` 10.6 to 15.0. Quality, `tools/modecheck.py MODEL 96`,
+one run each:
+
+| | `--act 16` | `--act 8` |
+|---|---|---|
+| outputs identical to exact | 12 of 12 | 6 of 12 |
+| tokens before the first difference | 1,052 of 1,052 | 724 of 1,052 |
+| logits after the prompt, largest difference | 0.003 to 0.005 | 0.26 to 0.40 |
+| KL | 0.00000 (5 digits) | up to 0.00199 |
+| decode, mean over the prompts | 7.87 to 8.75 tok/s | 8.01 to 11.82 tok/s |
+| prefill of the long prompt | 19.6 to 16.6 tok/s (passes, no block form) | 20.7 to 24.8 |
+
+So `--act 16` is near-exact (on these prompts indistinguishable) and about 11% faster
+than exact here, against `--act 8`'s 48%. What the kernel would save: the fold in AIL is
+about 40% of a `lanes` row (one-lane dot 2 x 63 ns, fold about 100 ns, IDEAS-pass-shape);
+a `rows_u4i8` that takes two one-lane planes (`cx` empty, `planes` 2: the dot of each
+plane by the one-lane kernel over rows in cache, joined and folded in the kernel) would
+make a row about 2 x 63 + 50 ns against exact's 233 + 50: on x86 about 40% off exact's
+products, on the M2 (one lane 199 us, four lanes 674 us for the gate rows) 2 x 199 against
+674 us of dot. Recommendation: keep it opt-in; it is worth a default only if the Mac shows
+the exact token bound by the four-lane kernel and the two-plane kernel exists.
+

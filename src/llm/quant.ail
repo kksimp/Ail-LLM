@@ -19,6 +19,17 @@ pub struct QLin
     ## group of inputs is rounded to `i8` by its largest magnitude, one lane a
     ## token in `block_u4i8`. Faster, and no longer the reference's numbers.
     pub act8 bool
+    ## The opt-in 16-bit activation mode (`--act 16`) for 4-bit weights: each
+    ## group of inputs is rounded to a 16-bit integer by its largest
+    ## magnitude, as two `i8` digit planes, and the planes' sums are joined as
+    ## `s0 + 256 * s1` and folded as the exact mode folds. Its own numbers.
+    ## 0 off, 1 `rows_u4i8` with a zero third plane, 2 two one-lane calls
+    ## (`rows4_lanes`): the same numbers (`set_act16`).
+    pub act16 int
+    ## Rows of a task of the parallel loop over a product's rows (`task_rows`):
+    ## 0 for `ROWS_STEP`, -1 for one contiguous run a worker of the pool.
+    ## Timing only: the bits never depend on it.
+    pub tasks int
     ## The layout of the weights: `FMT_MLX` (the affine groups above, with
     ## `soff` and `boff`), or a GGUF block format read in place (gq.ail), where
     ## `woff` is the tensor's first block and `group` is 32.
@@ -135,6 +146,9 @@ pub struct Planes
     planes int
     ## One plane: the group's rounding correction (`Q_MID`).
     cx List[float]
+    ## `--act 16` in its lanes form (`QLin.act16` 2): the two digit planes,
+    ## each in the one-token layout, for two one-lane `block_u4i8` calls.
+    xp List[bytes]
 
 ## The inputs from which packing runs in parts on the pool, and the parts.
 PACK_PAR := 4096
@@ -182,6 +196,14 @@ fn planes_part(x List[float], group int, g0 int, g1 int) PackPart
         g += group
     PackPart(a: a, b: b, c: c, sx: sx, cx: [])
 
+## The `Planes` of the exact form from its three digit planes, each in
+## group order.
+fn planes_joined(a List[u8], b List[u8], c List[u8], sx List[float], n int) Planes
+    mut all := a
+    all.extend(b)
+    all.extend(c)
+    Planes(xt: bytes.from_list(all).block_i8(n), sx: sx, planes: 3, cx: [], xp: [])
+
 pub fn pack_planes(x List[float], group int) Planes
     n := x.len()
     if n < PACK_PAR
@@ -189,7 +211,7 @@ pub fn pack_planes(x List[float], group int) Planes
         mut a := p.a
         a.extend(p.b)
         a.extend(p.c)
-        return Planes(xt: bytes.from_list(a).block_i8(n), sx: p.sx, planes: 3, cx: [])
+        return Planes(xt: bytes.from_list(a).block_i8(n), sx: p.sx, planes: 3, cx: [], xp: [])
     ps := [
         planes_part(x, group, part_at(n, group, i), part_at(n, group, i + 1)) par
         for i in 0..PACK_PARTS
@@ -203,7 +225,7 @@ pub fn pack_planes(x List[float], group int) Planes
         a.extend(p.b)
     for p in ps
         a.extend(p.c)
-    Planes(xt: bytes.from_list(a).block_i8(n), sx: sx, planes: 3, cx: [])
+    Planes(xt: bytes.from_list(a).block_i8(n), sx: sx, planes: 3, cx: [], xp: [])
 
 ## The largest `i8` an activation of the 8-bit mode rounds to.
 ACT8 := 127.0
@@ -223,7 +245,7 @@ pub fn pack_act8(x List[float], group int) Planes
     n := x.len()
     if n < PACK_PAR
         p := act8_part(x, group, 0, n)
-        return Planes(xt: bytes.from_list(p.a).block_i8(n), sx: p.sx, planes: 1, cx: p.cx)
+        return Planes(xt: bytes.from_list(p.a).block_i8(n), sx: p.sx, planes: 1, cx: p.cx, xp: [])
     ps := [
         act8_part(x, group, part_at(n, group, i), part_at(n, group, i + 1)) par
         for i in 0..PACK_PARTS
@@ -235,7 +257,7 @@ pub fn pack_act8(x List[float], group int) Planes
         a.extend(p.a)
         sx.extend(p.sx)
         cx.extend(p.cx)
-    Planes(xt: bytes.from_list(a).block_i8(n), sx: sx, planes: 1, cx: cx)
+    Planes(xt: bytes.from_list(a).block_i8(n), sx: sx, planes: 1, cx: cx, xp: [])
 
 fn act8_part(x List[float], group int, g0 int, g1 int) PackPart
     mut a := List[u8]()
@@ -262,6 +284,104 @@ fn act8_part(x List[float], group int, g0 int, g1 int) PackPart
         cx.push(Q_MID * (sum - s * si.to_float()))
         g += group
     PackPart(a: a, b: [], c: [], sx: sx, cx: cx)
+
+## The largest magnitude a 16-bit activation (`--act 16`) rounds to: `127 *
+## 256 + 127`, so both base-256 digits stay in -127..127.
+ACT16 := 32639.0
+
+## `x` for rows4 in the 16-bit activation mode (`QLin.act16`): each group's
+## inputs as integers `xi`, `x[i] ~ sx[g] * xi` with the group's largest
+## magnitude at `ACT16`, as two planes of signed base-256 digits `xi = d0 +
+## 256 * d1` in `pack_planes`' order, and a third plane of zeros: so the
+## exact form of `rows_u4i8` (three planes, `s0 + 256 * s1 + 65536 * s2`)
+## gives the mode's numbers. With `lanes`, also each plane alone (`xp`) for
+## two one-lane calls (`rows4_lanes`), the same numbers.
+pub fn pack_act16(x List[float], group int, lanes bool) Planes
+    n := x.len()
+    ps := if n < PACK_PAR then [act16_part(x, group, 0, n)] else [
+        act16_part(x, group, part_at(n, group, i), part_at(n, group, i + 1)) par
+        for i in 0..PACK_PARTS
+    ]
+    mut a := List[u8]()
+    mut b := List[u8]()
+    mut sx := List[float]()
+    for p in ps
+        a.extend(p.a)
+        b.extend(p.b)
+        sx.extend(p.sx)
+    planes_of16(a, b, sx, n, lanes)
+
+## The `Planes` of `--act 16` from its two digit planes.
+fn planes_of16(a List[u8], b List[u8], sx List[float], n int, lanes bool) Planes
+    xp := if lanes then [bytes.from_list(a).block_i8(n), bytes.from_list(b).block_i8(n)] else []
+    mut all := a
+    all.extend(b)
+    for _i in 0..n
+        all.push(0)
+    Planes(xt: bytes.from_list(all).block_i8(n), sx: sx, planes: 3, cx: [], xp: xp)
+
+fn act16_part(x List[float], group int, g0 int, g1 int) PackPart
+    mut a := List[u8]()
+    mut b := List[u8]()
+    mut sx := List[float]()
+    mut g := g0
+    while g < g1
+        mut mx := 0.0
+        for j in g..g + group
+            mx = mx.max(x[j].abs())
+        s := if mx > 0.0 then mx / ACT16 else 1.0
+        inv := 1.0 / s
+        sx.push(s)
+        for odd in 0..2
+            mut j := g + odd
+            while j < g + group
+                xi := (x[j] * inv).round().to_int()
+                d0 := ((xi + 128) & 255) - 128
+                d1 := (xi - d0) >> 8
+                a.push((d0 & 255).to_u8())
+                b.push((d1 & 255).to_u8())
+                j += 2
+        g += group
+    PackPart(a: a, b: b, c: [], sx: sx, cx: [])
+
+## Rows `r0` to `r1 - 1` of a 4-bit `m` times x in `--act 16`'s lanes form:
+## each digit plane through the one-lane kernel (`block_u4i8`, one token),
+## the two sums joined as `s0 + 256 * s1` and folded in AIL with the terms
+## and order of `rows_u4i8`'s exact form, so the numbers are those of
+## `rows_kf` with the zero third plane.
+fn rows4_lanes(
+    mut ys List[float],
+    d bytes,
+    m QLin,
+    bf List[float],
+    r0 int,
+    r1 int,
+    p Planes,
+    xs List[float],
+)
+    gpr := m.cols / m.group
+    rb := m.cols / 2
+    mut s0 := List[int]()
+    mut s1 := List[int]()
+    mut sat := m.soff + r0 * gpr * 2
+    mut bat := m.boff + r0 * gpr * 2
+    step := (SUMS_CALL / gpr).max(1)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        s0.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xp[0], rb, m.group / 2, a, b)
+        s1.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xp[1], rb, m.group / 2, a, b)
+        mut o := 0
+        for _r in a..b
+            mut acc := 0.0
+            for g in 0..gpr
+                v := s0[o].wrapping_add(s1[o] << 8)
+                acc = acc + (bf[d.u16_le(sat)] * p.sx[g] * v.to_float() + bf[d.u16_le(bat)] * xs[g])
+                sat += 2
+                bat += 2
+                o += 1
+            ys.push(acc)
+        a = b
 
 ## The sums one `block_u4i8` call of rows4 asks for (rows of groups, 4 lanes),
 ## so that they stay in the first-level cache; one list holds them for every
@@ -296,6 +416,9 @@ fn rows4(
     p Planes,
     xs List[float],
 )
+    if p.xp.len() == 2
+        rows4_lanes(mut ys, d, m, bf, r0, r1, p, xs)
+        return
     gpr := m.cols / m.group
     rb := m.cols / 2
     # Half-precision scales (`f16_table`): the sums and the fold in one kernel
@@ -365,6 +488,19 @@ fn row8(d bytes, m QLin, bf List[float], r int, pk List[int], sx List[float], xs
 ## The rows one step of the parallel loop takes.
 ROWS_STEP := 128
 
+## The rows a task of the parallel loop over `total` rows of `m`'s product
+## takes: `m.tasks`, `ROWS_STEP` when that is 0, or with -1 a whole number
+## of groups of 16 rows such that each worker of the pool takes one
+## contiguous run (`task.threads()` tasks). Only the time changes: a row's
+## number never depends on its task (`AIL_LLM_TASKS`, `set_tasks`).
+fn task_rows(m QLin, total int) int
+    if m.tasks > 0
+        return m.tasks
+    if m.tasks == 0
+        return ROWS_STEP
+    w := task.threads().max(1)
+    ((total + w - 1) / w + 15) / 16 * 16
+
 ## The 8-bit packing, empty for a 4-bit layer, and the 4-bit one, empty for an
 ## 8-bit layer.
 struct Packed
@@ -373,14 +509,19 @@ struct Packed
     ## For a GGUF block format, the others empty.
     pg GPack
 
+fn no_gpack() GPack
+    GPack(x0: b"", x1: b"", x2: b"", xt: b"", sx: [], cx: [], planes: 0)
+
 fn pack(x List[float], m QLin) Packed
     no8 := PackedX(pk: [], sx: [])
-    no4 := Planes(xt: b"", sx: [], planes: 0, cx: [])
-    nog := GPack(x0: b"", x1: b"", x2: b"", xt: b"", sx: [], cx: [], planes: 0)
+    no4 := Planes(xt: b"", sx: [], planes: 0, cx: [], xp: [])
+    nog := no_gpack()
     if m.fmt != FMT_MLX
         return Packed(p8: no8, p4: no4, pg: gpack(x, m))
     if m.bits == 4 and m.act8
         return Packed(p8: no8, p4: pack_act8(x, m.group), pg: nog)
+    if m.bits == 4 and m.act16 > 0
+        return Packed(p8: no8, p4: pack_act16(x, m.group, m.act16 == 2), pg: nog)
     if m.bits == 4
         return Packed(p8: no8, p4: pack_planes(x, m.group), pg: nog)
     Packed(p8: pack_x(x, m.group, m.bits), p4: no4, pg: nog)
@@ -433,12 +574,21 @@ pub fn matvecs(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[
     mut total := 0
     for m in ms
         total += m.rows
-    steps := (total + ROWS_STEP - 1) / ROWS_STEP
-    parts := [
-        stack_rows(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), p, xs) par
-        for i in 0..steps
-    ]
-    split_1(parts, ms)
+    split_1(products_1(d, ms, bf, p, xs, total), ms)
+
+## The rows of `ms` stacked, `total` of them, times the packed `p`, as the
+## parts of one parallel loop (tasks of `task_rows` rows).
+fn products_1(
+    d bytes,
+    ms List[QLin],
+    bf List[float],
+    p Packed,
+    xs List[float],
+    total int,
+) List[List[float]]
+    rs := task_rows(ms[0], total)
+    steps := (total + rs - 1) / rs
+    [stack_rows(d, ms, bf, i * rs, total.min((i + 1) * rs), p, xs) par for i in 0..steps]
 
 ## `split_k` for one token.
 fn split_1(parts List[List[float]], ms List[QLin]) List[List[float]]
@@ -487,7 +637,7 @@ fn pack_k(xs List[List[float]], m QLin) PackedK
     group := m.group
     act8 := m.act8
     ps := [
-        (if act8 then act8_part(xs[t], group, 0, n) else planes_part(xs[t], group, 0, n)) par
+        (if act8 then act8_part(xs[t], group, 0, n) elif m.act16 > 0 then act16_part(xs[t], group, 0, n) else planes_part(xs[t], group, 0, n)) par
         for t in 0..nt
     ]
     gsum := [group_sums(xs[t], group) for t in 0..nt]
@@ -496,7 +646,11 @@ fn pack_k(xs List[List[float]], m QLin) PackedK
         a.extend(p.a)
         if not act8
             a.extend(p.b)
-            a.extend(p.c)
+            if m.act16 > 0
+                for _i in 0..n
+                    a.push(0)
+            else
+                a.extend(p.c)
     gpr := n / group
     mut sx := List[float]()
     mut sums := List[float]()
@@ -772,11 +926,9 @@ fn products_k(d bytes, ms List[QLin], bf List[float], p PackedK) List[List[List[
     mut total := 0
     for m in ms
         total += m.rows
-    steps := (total + ROWS_STEP - 1) / ROWS_STEP
-    parts := [
-        stack_rows_k(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), p) par
-        for i in 0..steps
-    ]
+    rs := task_rows(ms[0], total)
+    steps := (total + rs - 1) / rs
+    parts := [stack_rows_k(d, ms, bf, i * rs, total.min((i + 1) * rs), p) par for i in 0..steps]
     split_k(parts, ms, p.nt)
 
 ## The parts of `matvecs_k`'s parallel loop (rows in order, one list a token)
@@ -1359,6 +1511,8 @@ fn test_layer(rows int, cols int, bits int)(bytes, QLin)
         bias: [0.25 * r.to_float() for r in 0..rows],
         accel: false,
         act8: false,
+        act16: 0,
+        tasks: 0,
         fmt: FMT_MLX,
         aux: [],
     )
@@ -1424,6 +1578,8 @@ fn test_layer(rows int, cols int, bits int)(bytes, QLin)
             bias: [],
             accel: false,
             act8: false,
+            act16: 0,
+            tasks: 0,
             fmt: FMT_MLX,
             aux: [],
         )
@@ -1542,6 +1698,8 @@ fn matvecs_k_one_token(bf List[float])
         bias: [],
         accel: false,
         act8: false,
+        act16: 0,
+        tasks: 0,
         fmt: FMT_MLX,
         aux: [],
     )
