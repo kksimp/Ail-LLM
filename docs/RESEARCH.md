@@ -607,3 +607,30 @@ and on a Q4_K_M file with `--act 8` it was level (167 against 171 ms). Alone, on
 `rows_q4_0` and `rows_q8_0` with three lanes are 1.6 and 1.2 times faster than three `sums_*` and the fold. Off
 until the M2 is measured again. `rows_q4_k` still takes one lane a token only (type.bytes.33), and `rows_u4i8` reads
 half-precision scales only (type.bytes.32): no bf16 form in this AIL.
+
+## Seed 29e (AIL 81e998991) on the M2: attention kernels, the GPU head, one layer on the GPU
+
+Quiet Mac, `kernels`, a whole token: 47.7 ms exact, 32.1 ms with `--act 8` (chain 42 build in the same session: 49.4
+and 33.9). Generation: 20.5 tok/s exact, 30.0 with `--act 8`; a 38-token prompt 23.4 and 38.5 tok/s; an 814-token
+prompt 28.9 and 40.9. Attention of one layer: 44 us at 64 positions, 114 us at 512. Same ids as every earlier build.
+
+`kernels --gpu-head greedy` (notes/gpu-head.md), Apple M2 GPU, no Metal errors:
+
+| head | exact | `--act 8` |
+|---|---|---|
+| CPU | 7.1 ms | 4.5 ms |
+| GPU, every sum read back, fold on the CPU | 310 ms (303 ms reading 3.6M words) | 336 ms |
+| GPU, greedy: f32 bounds on the device, 90 words read back | 4.2 ms (1.70x), same largest logit and row | 3.8 ms (1.16x) |
+| GPU, f32 fold, every logit read back | 17.6 ms (13.3 ms reading) | 19.0 ms |
+
+Layer 0's seven products: CPU 1.6 ms (1.05 ms with `--act 8`); on the GPU with the sums read back 143 ms; with f32
+folds on the device and the floats read back 12.6 ms (4 waits, 4.7 ms reading 23,040 words); with all seven products
+and folds in one command buffer and nothing read back 1.9 ms, and 28 layers that way 48 ms. So the M2 GPU doing only
+the products is level with the CPU (45 ms): a GPU decode pays only if the whole token stays on the device and the
+kernels get faster than ours (AIL's fast u4i8 kernel is 2.6 to 3.4 ms for the head alone).
+
+`GROWS_KERNEL` on a Q4_0 file was measured while another job ran (exact 11 to 12 tok/s on against 6 to 9 off, 14.4
+against 15.8 with `--act 8`): not conclusive, still off.
+
+`ail-llm serve` crashed (SIGSEGV in `std.file.Writer.write_bytes` under `serve.send`) in that session for this build
+and for two older builds that had passed the same check hours before; to be re-run before reporting it.
