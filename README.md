@@ -221,6 +221,13 @@ output on the reference's numbers. `--act 8` (also `serve ... --act 8`) rounds e
 of 64 inputs to `i8` by its largest magnitude instead. One token is then one lane of AIL's
 `block_u4i8` kernel instead of three, in decode and in prefill.
 
+In this mode a prompt block goes through the same integer kernel as a multi-token pass:
+the block is cut into chunks of 16 tokens, each chunk packed once for the matrices that
+share its input (q, k and v; gate and up), and AIL's `rows_u4i8` gives each row's finished
+float for the chunk (src/llm/kblock.ail; blocks of up to 256 tokens). A token's numbers are
+the same as alone. The default mode keeps the float block kernel: with three digit planes a
+token, a chunk holds only five tokens and measured slower.
+
 What rounding takes from a group's inputs is known exactly (`sum(x) - sx * sum(xi)`), so
 the mode gives it back at the middle weight, 7.5; only each input's rounding error times
 its weight's distance from the middle is left. That cut the drift about 15 times.
@@ -488,6 +495,7 @@ src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in pl
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
+src/llm/kblock.ail     prompt blocks of the 8-bit mode on the pass kernels; `ail-llm prefill` stage timer
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
 src/llm/ahead.ail      work ahead while idle: continue the last answer, prefetch the accepted one
 src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256

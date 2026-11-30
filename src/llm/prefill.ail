@@ -55,6 +55,8 @@ fn swiglu_row(g List[float], u List[float]) List[float]
 ## takes the same rows of both and gives their `swiglu` at once, so neither
 ## product is ever held whole.
 fn ffn_act(m Model, l Layer, h List[List[float]]) List[List[float]]
+    if KBLOCK and kblock_ok([l.gate, l.up], m.bf)
+        return kffn(m, l, h)
     if l.gate.fmt != FMT_MLX or (l.gate.accel and l.gate.rows * h[0].len() >= ACCEL_MIN)
         gu := matmuls(m.d, [l.gate, l.up], m.bf, h)
         return [swiglu_row(gu[0][f], gu[1][f]) par for f in 0..m.cfg.ffn]
@@ -86,10 +88,7 @@ fn layer_block(
     v := qkv[2]
     rope_cols(mut q, cfg.n_heads, cfg.hd, cs, sn)
     rope_cols(mut k, cfg.n_kv, cfg.hd, cs, sn)
-    kt := transpose(k)
-    vt := transpose(v)
-    for t in 0..nt
-        kv_push(mut kv, kt[t], vt[t], cfg.n_kv * cfg.hd, m.kv_f16)
+    kv_push_all(mut kv, transpose(k), transpose(v), cfg.n_kv * cfg.hd, m.kv_f16)
     qt := transpose(q)
     # A block has tasks enough for the pool: one a KV head and token, reading
     # each key once for every pair of its query heads.
@@ -120,6 +119,64 @@ fn prefill_block(m Model, mut c Cache, toks List[int]) List[List[float]]
     c.pos += nt
     x
 
+## The keys and values of a block of tokens `x` (feature-major) at positions
+## `pos..` in layer `l`, appended to the layer's cache: `layer_block`'s up to
+## its attention, without the queries. The products of the key and value
+## matrices give each row the numbers they give beside the query's.
+fn kv_block(
+    m Model,
+    l Layer,
+    x List[List[float]],
+    mut kv List[ref KvBlock],
+    cs List[List[float]],
+    sn List[List[float]],
+)
+    cfg := m.cfg
+    h := rms_cols(x, l.ln1, cfg.eps)
+    kvm := matmuls(m.d, [l.k, l.v], m.bf, h)
+    mut k := kvm[0]
+    rope_cols(mut k, cfg.n_kv, cfg.hd, cs, sn)
+    kv_push_all(mut kv, transpose(k), transpose(kvm[1]), cfg.n_kv * cfg.hd, m.kv_f16)
+
+## `prefill_block` when only the cache, and with `last` the last token's
+## hidden state, are wanted: the last layer computes the keys and values of
+## the block and runs its attention and feed-forward for the last token only
+## (`layer_fwd`, the numbers it gets in the block), or for none. Returns the
+## last token's hidden state, or an empty list without `last`.
+fn prefill_block_last(m Model, mut c Cache, toks List[int], last bool) List[float]
+    pos := c.pos
+    nt := toks.len()
+    nl := m.cfg.n_layers
+    cs := [[((pos + t).to_float() * f).cos() for t in 0..nt] for f in m.inv_freq]
+    sn := [[((pos + t).to_float() * f).sin() for t in 0..nt] for f in m.inv_freq]
+    mut x := transpose([dequant_row(m.d, m.embed, m.bf, tok) for tok in toks])
+    for li in 0..nl - 1
+        x = layer_block(m, m.layers[li], x, mut c.kv[li], pos, cs, sn)
+    l := m.layers[nl - 1]
+    c.pos += nt
+    if not last
+        kv_block(m, l, x, mut c.kv[nl - 1], cs, sn)
+        return []
+    n1 := nt - 1
+    if n1 > 0
+        kv_block(
+            m,
+            l,
+            [xf[0..n1] for xf in x],
+            mut c.kv[nl - 1],
+            [r[0..n1] for r in cs],
+            [r[0..n1] for r in sn],
+        )
+    layer_fwd(
+        m,
+        l,
+        [xf[n1] for xf in x],
+        mut c.kv[nl - 1],
+        pos + n1,
+        [r[n1] for r in cs],
+        [r[n1] for r in sn],
+    )
+
 ## Most tokens fed in passes of `steps_hidden` rather than as a block. A
 ## block's kernel (`group4`, float lanes of token pairs) has a fixed cost of
 ## about seven steps up to 6 tokens, then about a third of a step a token; a
@@ -144,9 +201,23 @@ fn passes_max(m Model) int
         return 1 << 30
     FEED_PASSES
 
+## Tokens a block takes at most (`CHUNK`, or `KCHUNK` when blocks go through
+## the pass kernels: their activations are packed per chunk of 16 tokens, and
+## 256 tokens measured 5% faster a token than 128).
+fn chunk_max(m Model) int
+    if kblock_ok([m.layers[0].gate], m.bf)
+        return KCHUNK
+    CHUNK
+
+KCHUNK := 256
+
 ## Tokens fed one by one when `steps_hidden` cannot batch them: a block of
 ## so few costs more than the steps.
 STEP_ALONE := 6
+
+## A prompt's blocks skip the last layer's work for every token but the
+## prompt's last (`prefill_block_last`): the same bits.
+LAST_ONLY := true
 
 ## Feeds `toks` at `c.pos..` and returns the last hidden state of each (`all`)
 ## or of the last only. Runs longer than `passes_max` go in blocks of up to
@@ -156,16 +227,23 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
     n := toks.len()
     k := steps_max(m.act8)
     pm := passes_max(m)
+    cm := chunk_max(m)
     mut out := List[List[float]]()
     mut i := 0
     while i < n
         left := n - i
         if left > pm
-            end := i + left.min(CHUNK)
-            x := prefill_block(m, mut c, toks[i..end])
+            end := i + left.min(cm)
             if all
-                out.extend(transpose(x))
+                out.extend(transpose(prefill_block(m, mut c, toks[i..end])))
+            elif LAST_ONLY
+                # Only the last token's hidden state is wanted, and only
+                # after the last block.
+                h := prefill_block_last(m, mut c, toks[i..end], end == n)
+                if end == n
+                    out = [h]
             else
+                x := prefill_block(m, mut c, toks[i..end])
                 out = [[xf[end - i - 1] for xf in x]]
             i = end
         else
