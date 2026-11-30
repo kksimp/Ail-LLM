@@ -1,0 +1,172 @@
+use std.gpu
+use std.gpu.quant as gquant
+use std.time
+
+# GGUF block formats on the GPU, timed for `ail-llm kernels FILE.gguf`:
+# layer 0's seven matrices as block kernel jobs of std.gpu.quant (std.gpu.14,
+# 15, 23, 24) in one `run_all`, for 1, 4, 8 and 16 lanes, against the CPU's
+# block kernels on the same inputs. The sums are integers, so they must be
+# equal; only the sums are timed (the folds are the same work either way).
+
+## The pipeline of `fmt` for `tw` lanes and the rows a thread it was made with
+## (0: not a rows kernel).
+fn gq_pipe(dev gpu.Device, fmt int, tw int)(gpu.Pipeline, int) ! gpu.GpuError
+    # Vulkan has the one-row kernels of Q4_0, Q8_0 and Q4_K only (rpt -1).
+    if dev.vulkan()
+        if fmt == FMT_Q4_0
+            return (gquant.q4_0_pipeline(dev)?, -1)
+        if fmt == FMT_Q8_0
+            return (gquant.q8_0_pipeline(dev)?, -1)
+        if fmt == FMT_Q4_K
+            return (gquant.q4_k_pipeline(dev)?, -1)
+    if fmt == FMT_Q4_0
+        r := gquant.q4_0_default_rpt(tw)
+        return (gquant.q4_0_rows_pipeline(dev, r)?, r)
+    if fmt == FMT_Q8_0
+        r := gquant.q8_0_default_rpt(tw)
+        return (gquant.q8_0_rows_f_pipeline(dev, r)?, r)
+    if fmt == FMT_Q4_K
+        r := gquant.q4_k_default_rpt(tw)
+        return (gquant.q4_k_rows_pipeline(dev, r)?, r)
+    if fmt == FMT_Q6_K
+        return (gquant.q6_k_pipeline(dev)?, 0)
+    if fmt == FMT_Q5_K
+        return (gquant.q5_k_pipeline(dev)?, 0)
+    if fmt == FMT_Q3_K
+        return (gquant.q3_k_pipeline(dev)?, 0)
+    (gquant.q2_k_pipeline(dev)?, 0)
+
+fn gq_job(
+    fmt int,
+    p gpu.Pipeline,
+    rpt int,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    nb int,
+    rows int,
+    tw int,
+) gpu.Job
+    if fmt == FMT_Q4_0
+        if rpt < 0
+            return gquant.q4_0_job(p, w, xt, out, nb, 0, rows, tw)
+        return gquant.q4_0_rows_job(p, w, xt, out, nb, 0, rows, tw, rpt)
+    if fmt == FMT_Q8_0
+        if rpt < 0
+            return gquant.q8_0_job(p, w, xt, out, nb, 0, rows, tw)
+        return gquant.q8_0_rows_job(p, w, xt, out, nb, 0, rows, tw, rpt)
+    if fmt == FMT_Q4_K
+        if rpt < 0
+            return gquant.q4_k_job(p, w, xt, out, nb, 0, rows, tw)
+        return gquant.q4_k_rows_job(p, w, xt, out, nb, 0, rows, tw, rpt)
+    if fmt == FMT_Q6_K
+        return gquant.q6_k_job(p, w, xt, out, nb, 0, rows, tw)
+    if fmt == FMT_Q5_K
+        return gquant.q5_k_job(p, w, xt, out, nb, 0, rows, tw)
+    if fmt == FMT_Q3_K
+        return gquant.q3_k_job(p, w, xt, out, nb, 0, rows, tw)
+    gquant.q2_k_job(p, w, xt, out, nb, 0, rows, tw)
+
+## `tw` lanes of `cols` test activations as the block kernels take them.
+fn gq_acts(cols int, tw int) bytes
+    mut all := List[u8]()
+    for t in 0..tw
+        for c in 0..cols
+            all.push((((c * 37 + t * 101 + c / 7) % 255 - 127) & 255).to_u8())
+    bytes.from_list(all).block_i8(cols)
+
+## The CPU's sums of all of `m` for the run `xt`, rows in parallel as
+## `gmatmul` runs them.
+fn gq_cpu(d bytes, m QLin, xt bytes, nb int, bs int) List[int]
+    tasks := (m.rows + GROWS - 1) / GROWS
+    [
+        gq_cpu_part(d, m, xt, nb, bs, i * GROWS, m.rows.min((i + 1) * GROWS)) par
+        for i in 0..tasks
+    ].flatten()
+
+fn gq_cpu_part(d bytes, m QLin, xt bytes, nb int, bs int, a int, b int) List[int]
+    mut out := List[int]()
+    gk_call(mut out, d, m, xt, nb, bs, a, b)
+    out
+
+pub fn bench_gquant(m Model, reps int) List[str]
+    l := m.layers[0]
+    ms := [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
+    for q in ms
+        if q.fmt == FMT_MLX
+            return List[str]()
+    dev := gpu.open() else err
+        return ["layer 0's block sums on the GPU (std.gpu.quant): not run: {err}"]
+    vk := dev.vulkan()
+    mut lines := ["layer 0's block sums on the GPU (std.gpu.quant): {dev.name()} ({if vk then "Vulkan" else "Metal"}); formats {[fmt_name(q.fmt) for q in ms].join(" ")}"]
+    mut ws := List[gpu.Buffer]()
+    mut nbs := List[int]()
+    mut bss := List[int]()
+    for q in ms
+        kf := is_kfmt(q.fmt)
+        nb := if kf then q.cols / 256 else q.cols / GBLOCK
+        bs := if kf then kblock_bytes(q.fmt) else gblock_bytes(q.fmt)
+        w := dev.upload(m.d[q.woff..q.woff + q.rows * nb * bs]) else err
+            return ["layer 0's block sums on the GPU: upload failed: {err}"]
+        ws.push(w)
+        nbs.push(nb)
+        bss.push(bs)
+    # A software Vulkan device reads back slowly: two widths are enough there.
+    for tw in (if vk then [1, 4] else [1, 4, 8, 16])
+        mut xts := List[bytes]()
+        mut jobs := List[gpu.Job]()
+        mut outs := List[gpu.Buffer]()
+        mut ns := List[int]()
+        mut why := ""
+        for i in 0..ms.len()
+            q := ms[i]
+            xt := gq_acts(q.cols, tw)
+            xts.push(xt)
+            n := q.rows * nbs[i] * gk_per(q.fmt) * tw
+            pr := gq_pipe(dev, q.fmt, tw) else err
+                why = "{err}"
+                break
+            p, rpt := pr
+            xb := dev.upload(xt) else err
+                why = "{err}"
+                break
+            ob := dev.buffer(4 * n) else err
+                why = "{err}"
+                break
+            jobs.push(gq_job(q.fmt, p, rpt, ws[i], xb, ob, nbs[i], q.rows, tw))
+            outs.push(ob)
+            ns.push(n)
+        if why != ""
+            lines.push("{tw} lanes: not run: {why}")
+            continue
+        mut cpu := 1000000000000
+        mut want := List[List[int]]()
+        for _r in 0..reps
+            t0 := time.mono_ns()
+            ys := [gq_cpu(m.d, ms[i], xts[i], nbs[i], bss[i]) for i in 0..ms.len()]
+            cpu = cpu.min(time.mono_ns() - t0)
+            want = ys
+        mut g := 1000000000000
+        for _r in 0..reps
+            t0 := time.mono_ns()
+            dev.run_all(jobs) else err
+                why = "{err}"
+                break
+            g = g.min(time.mono_ns() - t0)
+        if why != ""
+            lines.push("{tw} lanes: failed: {why}")
+            continue
+        t1 := time.mono_ns()
+        mut same := true
+        mut words := 0
+        for i in 0..ms.len()
+            got := outs[i].read_sums(ns[i])
+            words += ns[i]
+            if got != want[i]
+                same = false
+        rd := time.mono_ns() - t1
+        nl := m.cfg.n_layers
+        lines.push("{tw} lanes, 7 matrices in one run_all: GPU {us(g)} us, CPU {us(cpu)} us ({cpu.to_float() / g.max(1).to_float():.2}x; x{nl} layers GPU {g * nl / 1000000} ms, CPU {cpu * nl / 1000000} ms); same sums: {if same then "yes" else "NO"}; reading all {words} words back {us(rd)} us")
+        for b in outs
+            b.release()
+    lines

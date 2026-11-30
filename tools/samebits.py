@@ -124,12 +124,18 @@ def main():
         ("act8 block", ids, ["--kv", "f64", "--act", "8"]),
         ("act8 stepwise", ids, ["--kv", "f64", "--act", "8", "--stepwise"]),
     )
+    said_gpu = []
     for label, feed, extra in runs:
         lf = os.path.join(work, label.replace(" ", "-") + ".logits")
         p = subprocess.run([exe, model, "x", "--ids", feed, "-n", "24", "--quiet", "--logits", lf] + extra + more,
                            capture_output=True, text=True)
         if p.returncode != 0:
             sys.exit("samebits: ail-llm failed:\n" + p.stderr)
+        # What SAMEBITS_EXTRA's GPU flags did, once: the device, or why they stayed on the CPU.
+        for l in p.stderr.splitlines():
+            if more and l.startswith(("--gpu-head", "--gpu-layers")) and l not in said_gpu:
+                said_gpu.append(l)
+                print(label + ": " + l)
         if label.endswith("save"):
             rows.append((label.replace("save", "prefix file"), sha(kv16 if "f16" in label else kv)))
             continue
