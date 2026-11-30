@@ -14,17 +14,27 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 
 | | reference | current | change |
 |---|---|---|---|
-| decode, exact | 11.1 tok/s | 19.8 tok/s (29cc04d) | +78% |
-| decode, `--act 8` | 18.8 tok/s | 28.6 tok/s (29cc04d) | +52% |
-| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 24.1 tok/s (29cc04d) | -11% |
-| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 30.7 tok/s (29cc04d) | -11% |
-| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 29.1 tok/s (29cc04d) | -3% |
-| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 40.7 tok/s (29cc04d) | +8% |
-| products of one token, exact | 72 ms | 38 ms (29cc04d) | -47% |
-| products of one token, `--act 8` | 36 ms | 28 ms (6731e26) | -22% |
+| decode, exact | 11.1 tok/s | 20.4 tok/s (485852b) | +84% |
+| decode, `--act 8` | 18.8 tok/s | 24.2 tok/s (485852b); 29.0 with `--bf16-fold ail` | +29%; +54% |
+| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 24.7 tok/s (485852b) | -9% |
+| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 41.1 tok/s (485852b) | +19% |
+| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 29.8 tok/s (485852b) | 0% |
+| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 34.4 tok/s (485852b) | -9% |
+| products of one token, exact | 72 ms | 39 ms (485852b) | -46% |
+| products of one token, `--act 8` | 36 ms | 29 ms (485852b) | -19% |
 | peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | |
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
+
+485852b is the Mac run of 2026-11-30, built with AIL 4a94d01a8 (seed 29h) because seed
+30a breaks the CPU task paths on macOS (kksimp/ail 1914): best of 3 on a quiet machine,
+drafts off (`--no-lookup`), a 45-token chat prompt and 96 generated tokens (drafts on:
+20.2 tok/s; `--full-head`: 19.4). It has the certified head pick (39 % of a full head) and
+the fold of the sums in the kernel. On this chip the kernel fold costs the one-token step
+(a whole token 50.9 ms against 46.9 ms with `--bf16-fold ail`; with `--act 8` 39.5 against
+33.1 ms, so decode 24.2 against 29.0 tok/s) and pays in passes of several tokens (exact
+steps of 5 cost 3.22 steps against 4.00; `--act 8` steps of 8 cost 3.23 against 5.19),
+which is where the 45-token `--act 8` prompt gains. The 792-token rows are the better of 2.
 
 29cc04d is the Mac run of 2026-11-30 on AIL 0982d9d15 (seed 29g), best of 3 on a quiet
 machine, drafts off (`--no-lookup`), a 45-token chat prompt and 96 generated tokens; with
