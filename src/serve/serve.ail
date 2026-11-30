@@ -178,19 +178,38 @@ fn http_error(status int, msg str) net.Response
     r.set("error", err)
     json_response(status, r)
 
-## `POST /v1/completions`: a prompt (text, or an array of token ids) to an
-## OpenAI-style completion, generated whole.
-fn completions(mut e llm.Engine, body str, ahead int) net.Response
-    j := parse_json(body) else err
-        return http_error(400, "bad JSON: {err}")
+## A completion request being decoded: the engine's id for it, the exchange
+## to answer, the request (with `ids` when the prompt was token ids) and its
+## prompt ids.
+struct Pending
+    id int
+    ex net.Exchange
+    req Json
+    ids List[int]
+
+## Starts `POST /v1/completions` (a prompt, text or an array of token ids) on
+## the engine, or answers it at once when it is malformed.
+fn start_completion(mut e llm.Engine, mut pend List[Pending], ex net.Exchange)
+    j := parse_json(ex.request.body) else err
+        ex.respond(http_error(400, "bad JSON: {err}")) else return
+        return
     mut req := j
     if ids := j.arr("prompt")
         req.set("ids", Json.Arr(ids))
     job := read_job(e, req) else err
-        return http_error(400, err.msg)
-    c := e.complete(job.ids, job.opts, drop_text)
-    if ahead > 0
-        e.plan_ahead(accept_ids(e, req, job.ids, c), ahead)
+        ex.respond(http_error(400, err.msg)) else return
+        return
+    if e.model.dtok != none
+        # `--gpu-token` decodes on the device one request at a time
+        # (`Engine.complete`); it has no shared passes.
+        c := e.complete(job.ids, job.opts, drop_text)
+        ex.respond(completion_json(e, c)) else return
+        return
+    id := e.start(job.ids, job.opts)
+    pend.push(Pending(id: id, ex: ex, req: req, ids: job.ids))
+
+## The OpenAI-style answer to a completion, generated whole.
+fn completion_json(e llm.Engine, c llm.Completion) net.Response
     n := c.gen.ids.len()
     mut choice := Json.Obj([])
     choice.set("text", Json.Str(c.gen.text))
@@ -202,13 +221,31 @@ fn completions(mut e llm.Engine, body str, ahead int) net.Response
     usage.set("completion_tokens", num(n))
     usage.set("total_tokens", num(c.prompt_tokens + n))
     usage.set("reused_tokens", num(c.reused))
+    usage.set("passes", num(c.gen.passes))
+    usage.set("drafted_tokens", num(c.gen.drafted))
+    usage.set("accepted_tokens", num(c.gen.accepted))
     usage.set("ms_first", num(c.ms_first))
     usage.set("ms_total", num(c.ms_total))
+    # The engine's passes so far: one stream alone, shared, and the tokens of
+    # the shared ones (counts since the server started, for tools/share.py).
+    usage.set("engine_alone", num(e.alone))
+    usage.set("engine_shared", num(e.shared))
+    usage.set("engine_shared_tokens", num(e.shared_toks))
     mut r := Json.Obj([])
     r.set("object", Json.Str("text_completion"))
     r.set("choices", Json.Arr([choice]))
     r.set("usage", usage)
     json_response(200, r)
+
+## Answers one exchange that is not a completion, or starts the completion.
+fn take_exchange(mut e llm.Engine, mut pend List[Pending], ex net.Exchange)
+    rq := ex.request
+    if rq.path != "/v1/completions"
+        ex.respond(http_error(404, "not found: {rq.path}")) else return
+    elif rq.method != "POST"
+        ex.respond(http_error(405, "use POST")) else return
+    else
+        start_completion(mut e, mut pend, ex)
 
 ## Sends each exchange `srv` accepts to `ch`.
 fn accept_all(srv net.Server, ch Channel[net.Exchange])
@@ -216,28 +253,36 @@ fn accept_all(srv net.Server, ch Channel[net.Exchange])
         ex := srv.accept() else continue
         ch.send(ex)
 
-## Answers the requests to `srv` one at a time: the engine has one cache. A
-## task accepts the connections; with `ahead` tokens of work ahead (0: none)
-## the engine works between requests and looks for one after each pass
-## (`Engine.idle_pass`), so a request waits at most one pass.
+## Answers the requests to `srv`, several at once: a task accepts the
+## connections, and between passes over the weights the engine takes every
+## request waiting (feeding its prompt), then decodes all live requests in
+## shared passes (`Engine.work`), each with its own cache and sampler, so
+## that every answer is the one the request gets alone. With `ahead` tokens
+## of work ahead (0: none) the engine works while no request is live and
+## looks for one after each pass (`Engine.idle_pass`).
 fn serve_http(mut e llm.Engine, srv net.Server, ahead int)
     io.eprint("listening on http://{srv.addr()}")
     ch := Channel[net.Exchange](16)
     g := TaskGroup()
     g.add(spawn accept_all(srv, ch))
+    mut pend := List[Pending]()
     while true
-        mut got := ch.try_recv()
-        if got == none and not (ahead > 0 and e.idle_pass())
-            got = ch.recv()
-        ex := got else continue
-        rq := ex.request
-        res := if rq.path != "/v1/completions"
-            http_error(404, "not found: {rq.path}")
-        elif rq.method != "POST"
-            http_error(405, "use POST")
-        else
-            completions(mut e, rq.body, ahead)
-        ex.respond(res) else continue
+        while got := ch.try_recv()
+            take_exchange(mut e, mut pend, got)
+        if e.live_count() == 0
+            if ahead > 0 and e.idle_pass()
+                continue
+            ex := ch.recv() else continue
+            take_exchange(mut e, mut pend, ex)
+            continue
+        for d in e.work(drop_text)
+            k := [i for i in 0..pend.len() if pend[i].id == d.id]
+            if k.is_empty()
+                continue
+            p := pend.remove_at(k[0])
+            if ahead > 0 and e.live_count() == 0
+                e.plan_ahead(accept_ids(e, p.req, p.ids, d.c), ahead)
+            p.ex.respond(completion_json(e, d.c)) else continue
     g.wait_all() else return
 
 fn fail(msg str) never

@@ -108,75 +108,137 @@ pub fn generate_after(
     o GenOpts,
     on_text fn(bytes) bool,
 ) Generation
-    t0 := time.mono_ns()
-    mut sampler := new_sampler(o.sample)
+    mut s := new_stream(tk, prompt, logits, o)
+    while s.advance(m, mut c, tk, on_text)
+        s.feed_alone(m, mut c)
+    s.end(mut c, on_text)
+
+## One generation as a value, so that several can share passes over the
+## weights (engine.ail): `advance` picks tokens from the logits it has until
+## it needs the model, `feed_alone` (or a shared pass, `share_pass`) gives it
+## the next logits, and `end` makes the `Generation`. Each stream has its own
+## sampler and drafting state, so its tokens never depend on the others'.
+pub struct Stream
+    o GenOpts
+    prompt List[int]
+    sampler Sampler
+    seen Set[int]
+    line_start bool
+    ## The logits the next pick reads.
+    ls List[float]
+    pub out List[int]
+    text List[u8]
+    shown int
+    finish Finish
+    sp Spec
+    passes int
+    t0 int
+    ## The chosen token that waits to be fed (`advance` returned true).
+    nxt int
+
+## A stream from `logits`, the logits after `prompt` (see `generate_after`).
+pub fn new_stream(tk Tokenizer, prompt List[int], logits List[float], o GenOpts) Stream
+    last := token_bytes(tk, prompt.last() else -1)
     mut seen := Set[int]()
     if o.sample.repeat_penalty != 1.0
         for t in prompt
             seen.add(t)
-    last := token_bytes(tk, prompt.last() else -1)
-    line_start := last.is_empty() or last[last.len() - 1] == 10
-    mut ls := logits
-    mut out := List[int]()
-    mut text := List[u8]()
-    mut shown := 0
-    mut finish := Finish.Length
-    mut sp := new_spec(o, prompt)
-    mut passes := 0
-    while out.len() < o.max_tokens
-        if o.known_eos and out.len() == o.known.len()
-            finish = Finish.Eos
-            break
-        nxt := if out.len() < o.known.len() then o.known[out.len()] else sampler.pick(ls, seen)
+    Stream(
+        o: o,
+        prompt: prompt,
+        sampler: new_sampler(o.sample),
+        seen: seen,
+        line_start: last.is_empty() or last[last.len() - 1] == 10,
+        ls: logits,
+        out: [],
+        text: [],
+        shown: 0,
+        finish: Finish.Length,
+        sp: new_spec(o, prompt),
+        passes: 0,
+        t0: time.mono_ns(),
+        nxt: -1,
+    )
+
+## Picks tokens until the next one needs a pass of the model, and returns
+## true with that token in `nxt` (fed by `feed_alone` or a shared pass), or
+## false when the generation is over. Known tokens, a caller's draft block
+## and the logits of drafted tokens the model chose need no pass of its own.
+pub fn Stream.advance(mut self, m Model, mut c Cache, tk Tokenizer, on_text fn(bytes) bool) bool
+    o := self.o
+    while self.out.len() < o.max_tokens
+        n := self.out.len()
+        if o.known_eos and n == o.known.len()
+            self.finish = Finish.Eos
+            return false
+        nxt := if n < o.known.len() then o.known[n] else self.sampler.pick(self.ls, self.seen)
         if o.eos.contains(nxt)
-            finish = Finish.Eos
-            break
-        out.push(nxt)
-        seen.add(nxt)
-        text.extend(token_bytes(tk, nxt))
-        tb := bytes.from_list(text)
-        if cut := stop_at(tb, o.stops, line_start)
-            if cut > shown
-                _ := on_text(tb[shown..cut])
-            text = text[..cut]
-            shown = cut
-            finish = Finish.Stop
-            break
+            self.finish = Finish.Eos
+            return false
+        self.out.push(nxt)
+        self.seen.add(nxt)
+        self.text.extend(token_bytes(tk, nxt))
+        tb := bytes.from_list(self.text)
+        if cut := stop_at(tb, o.stops, self.line_start)
+            if cut > self.shown
+                _ := on_text(tb[self.shown..cut])
+            self.text = self.text[..cut]
+            self.shown = cut
+            self.finish = Finish.Stop
+            return false
         safe := safe_len(tb, o.stops)
-        if safe > shown
-            if not on_text(tb[shown..safe])
-                shown = safe
-                finish = Finish.Cancelled
-                break
-            shown = safe
-        if out.len() == o.max_tokens
-            break
-        if out.len() < o.known.len() or (o.known_eos and out.len() == o.known.len())
+        if safe > self.shown
+            if not on_text(tb[self.shown..safe])
+                self.shown = safe
+                self.finish = Finish.Cancelled
+                return false
+            self.shown = safe
+        if self.out.len() == o.max_tokens
+            return false
+        if self.out.len() < o.known.len() or (o.known_eos and self.out.len() == o.known.len())
             # The next token is known too, or the output ends here.
             continue
-        if out.len() == o.known.len() and not o.known.is_empty()
+        if self.out.len() == o.known.len() and not o.known.is_empty()
             # The last known token: feed what the cache lacks of the output so
             # far (`prefill` picks passes or blocks; the same bits).
-            all := prompt.concat(out)
+            all := self.prompt.concat(self.out)
             if c.pos >= all.len()
                 truncate(mut c, all.len() - 1)
-            ls = feed(m, mut c, all[c.pos..], o.stepwise)
-            passes += 1
+            self.ls = feed(m, mut c, all[c.pos..], o.stepwise)
+            self.passes += 1
             continue
-        acc := sp.accepted
-        ls = sp.next(m, mut c, nxt, o.max_tokens - out.len())
-        if sp.accepted == acc
-            passes += 1
-    sp.finish(mut c)
-    if finish != Finish.Stop and finish != Finish.Cancelled and shown < text.len()
-        _ := on_text(bytes.from_list(text[shown..]))
+        if self.sp.take(nxt)
+            # A drafted token the model chose: its logits are ready.
+            self.ls = if not self.sp.logits.is_empty()
+                self.sp.logits[self.sp.at]
+            else
+                head_logits(m, self.sp.hidden[self.sp.at])
+            continue
+        self.sp.drop(mut c)
+        self.nxt = nxt
+        return true
+    false
+
+## Feeds the token `advance` left in `nxt`, alone or with a draft behind it
+## (`Spec.feed`).
+pub fn Stream.feed_alone(mut self, m Model, mut c Cache)
+    self.ls = self.sp.feed(m, mut c, self.nxt, self.o.max_tokens - self.out.len())
+    self.passes += 1
+
+## Ends the stream: the cache keeps only the chosen tokens, and the text no
+## stop rule took back goes to `on_text`.
+pub fn Stream.end(mut self, mut c Cache, on_text fn(bytes) bool) Generation
+    self.sp.finish(mut c)
+    f := self.finish
+    if f != Finish.Stop and f != Finish.Cancelled and self.shown < self.text.len()
+        _ := on_text(bytes.from_list(self.text[self.shown..]))
     Generation(
-        ids: out,
-        text: bytes.from_list(text).text(),
-        finish: finish,
-        ms: time.since_ms(t0),
-        drafted: sp.drafted,
-        accepted: sp.accepted,
-        passes: passes,
-        sizes: sp.sizes,
+        ids: self.out,
+        text: bytes.from_list(self.text).text(),
+        finish: f,
+        ms: time.since_ms(self.t0),
+        drafted: self.sp.drafted,
+        accepted: self.sp.accepted,
+        passes: self.passes,
+        sizes: self.sp.sizes,
     )

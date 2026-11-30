@@ -19,6 +19,11 @@
 SAVED_MAX := 4
 SAVED_POSITIONS := 4096
 
+## The prompt ids a new request feeds at a time while others are live, between
+## their passes (`Engine.feed_slices`): a block of 65 costs about 25 steps on
+## 4 cloud cores, so a live request waits that long at most per pass.
+PROMPT_SLICE := 64
+
 ## A cache is kept when switching away from it would throw away at least
 ## this many positions.
 SAVE_MIN := 32
@@ -69,6 +74,18 @@ pub struct Engine
     ahead_left int
     ahead_turn bool
     eos List[int]
+    ## Requests being decoded (`start`, `work`), the id the next one gets, and
+    ## whether one of them holds the active cache (`cache`, `cached`, the
+    ## memo): the first request while none does. The others get caches of
+    ## their own (`own_cache`).
+    live List[Live]
+    next_id int
+    home_busy bool
+    ## Passes run by `work` for a stream alone and shared by several
+    ## (`share_pass`), and the tokens fed in the shared ones.
+    pub alone int
+    pub shared int
+    pub shared_toks int
 
 ## Loads the model directory `dir` (`config.json`, `model.safetensors`,
 ## `tokenizer.json`) with an empty cache.
@@ -96,6 +113,12 @@ pub fn open_engine(dir str, kv_f16 bool, act8 bool) Engine ! Fail
         ahead_left: 0,
         ahead_turn: false,
         eos: gen_opts(m, dir, 1).eos,
+        live: [],
+        next_id: 0,
+        home_busy: false,
+        alone: 0,
+        shared: 0,
+        shared_toks: 0,
     )
 
 ## Adds the prefix file at `path` to the saved caches, so a request that
@@ -166,30 +189,83 @@ fn Engine.pick_cache(mut self, ids List[int]) int
 ## that logits exist: when all of `ids` is cached, the last is fed again.
 fn Engine.prime(mut self, ids List[int])(List[float], int)
     requires ids.len() > 0
+    keep := self.prime_cache(ids)
+    logits := feed(self.model, mut self.cache, ids[keep..], false)
+    (logits, keep)
+
+## `prime` up to the feed: makes the active cache the best one for `ids`, cut
+## back to what it shares with them (at most all but the last), and returns
+## that length; `ids[keep..]` is left to feed.
+fn Engine.prime_cache(mut self, ids List[int]) int
+    requires ids.len() > 0
     mut keep := self.pick_cache(ids)
     if keep == ids.len()
         keep -= 1
     truncate(mut self.cache, keep)
-    logits := feed(self.model, mut self.cache, ids[keep..], false)
     self.cached = ids
-    (logits, keep)
+    keep
 
 ## Generates from the prompt `ids` (at least one) by `o`, reusing the cache;
-## `on_text` gets the output as `generate_after` gives it.
+## `on_text` gets the output as `generate_after` gives it. Requests already
+## started (`start`) share its passes.
 pub fn Engine.complete(mut self, ids List[int], o GenOpts, on_text fn(bytes) bool) Completion
     if dt := self.model.dtok
         if c := self.complete_tok(dt, ids, o, on_text)
             return c
+    id := self.start(ids, o)
+    mut got := List[Done]()
+    while got.is_empty()
+        got = [d for d in self.work(on_text) if d.id == id]
+    got[0].c
+
+## A request being decoded: its stream and the cache it owns, and whether
+## that is the engine's active cache (`home`).
+struct Live
+    id int
+    s Stream
+    cache Cache
+    home bool
+    ids List[int]
+    hit bool
+    greedy bool
+    from_file int
+    reused int
+    t0 int
+    ms_first int
+    ## Whether `s` waits for a pass (`Stream.advance` returned true).
+    waiting bool
+    ## Prompt ids not fed yet: fed `PROMPT_SLICE` at a time by `work`, between
+    ## the passes of the other requests.
+    pending List[int]
+
+## A request `work` finished: the id `start` gave it, and what it produced.
+pub struct Done
+    pub id int
+    pub c Completion
+
+## The number of requests being decoded.
+pub fn Engine.live_count(self) int
+    self.live.len()
+
+## Starts generating from the prompt `ids` (at least one) by `o` and returns
+## the request's id; `work` decodes it with the others and says when it is
+## done. The prompt is fed now (what the cache lacks of it). The first
+## request while no other holds the active cache takes it, with the prefix
+## logic and the memo exactly as a request alone; another gets a cache of its
+## own from the best saved or live one (`own_cache`).
+pub fn Engine.start(mut self, ids List[int], o GenOpts) int
     t0 := time.mono_ns()
     greedy := o.sample.temp <= 0.0 and o.sample.repeat_penalty == 1.0
     n := ids.len()
-    self.take_ahead(ids, greedy)
+    home := not self.home_busy
+    if home
+        self.take_ahead(ids, greedy)
     mut o2 := o
     mut logits := List[float]()
     mut reused := n
     # The memo applies when the request is the memo's prompt plus some of its
     # output and the active cache is still the memo's.
-    hit := greedy and memo_hit(
+    hit := home and greedy and memo_hit(
         self.memo,
         self.memo_from,
         self.memo_eos,
@@ -198,6 +274,7 @@ pub fn Engine.complete(mut self, ids List[int], o GenOpts, on_text fn(bytes) boo
         ids,
     )
     mut from_file := 0
+    mut c := new_cache(self.model)
     if hit
         o2.known = self.memo[n..]
         o2.known_eos = self.memo_eos
@@ -209,9 +286,12 @@ pub fn Engine.complete(mut self, ids List[int], o GenOpts, on_text fn(bytes) boo
                 o2.known = known
                 o2.known_eos = known_eos
     else
-        ls, kept := self.prime(ids)
-        logits = ls
-        reused = kept
+        if home
+            reused = self.prime_cache(ids)
+        else
+            oc, keep := self.own_cache(ids)
+            c = oc
+            reused = keep
         if greedy
             known, known_eos := self.file_memo.follow(ids, o.max_tokens)
             from_file = known.len()
@@ -220,35 +300,246 @@ pub fn Engine.complete(mut self, ids List[int], o GenOpts, on_text fn(bytes) boo
                 o2.known_eos = known_eos
             elif o2.draft.is_empty()
                 o2.draft = known
-    ms_first := time.since_ms(t0)
-    g := generate_after(self.model, mut self.cache, self.tok, ids, logits, o2, on_text)
+    if home
+        c = self.cache
+        self.cache = new_cache(self.model)
+        self.home_busy = true
+    # A long prompt is fed in slices while other requests are live, so their
+    # passes go on (`work`); the cache and logits are the same either way.
+    mut pending := List[int]()
+    if not hit
+        rest := ids[reused..]
+        if self.live.is_empty() or rest.len() <= PROMPT_SLICE
+            logits = feed(self.model, mut c, rest, false)
+        else
+            pending = rest
+    id := self.next_id
+    self.next_id += 1
+    self.live.push(Live(
+        id: id,
+        s: new_stream(self.tok, ids, logits, o2),
+        cache: c,
+        home: home,
+        ids: ids,
+        hit: hit,
+        greedy: greedy,
+        from_file: from_file,
+        reused: reused,
+        t0: t0,
+        ms_first: time.since_ms(t0),
+        waiting: false,
+        pending: pending,
+    ))
+    id
+
+## A cache for `ids` while the active one is in use: a sealed copy of the
+## saved or live cache that shares the longest prefix with `ids`, cut back to
+## it (at most all of `ids` but the last), and that length.
+fn Engine.own_cache(self, ids List[int])(Cache, int)
+    mut best := 0
+    mut from := -1
+    mut live := false
+    for i in 0..self.saved.len()
+        p := common_prefix(self.saved[i].ids, ids)
+        if p > best
+            best = p
+            from = i
+    for i in 0..self.live.len()
+        lv := self.live[i]
+        # The cache holds the prompt and the chosen tokens fed so far.
+        held := lv.ids.concat(lv.s.out)
+        p := common_prefix(held[0..held.len().min(lv.cache.pos)], ids)
+        if p > best
+            best = p
+            from = i
+            live = true
+    keep := best.min(ids.len() - 1)
+    if from < 0
+        return (new_cache(self.model), 0)
+    mut c := sealed(if live then self.live[from].cache else self.saved[from].cache)
+    truncate(mut c, keep)
+    (c, keep)
+
+## Decodes the live requests by one pass over the weights (one per group of
+## `steps_max` streams), and returns those that are done. A stream alone is
+## fed as a request alone is (`Stream.feed_alone`: the same passes and
+## drafts); several share passes (`share_pass`).
+pub fn Engine.work(mut self, on_text fn(bytes) bool) List[Done]
+    self.feed_slices()
+    mut done := self.advance_all(on_text)
+    mut lives := self.live
+    self.live = []
+    waiting := [i for i in 0..lives.len() if lives[i].waiting]
+    if waiting.len() == 1
+        i := waiting[0]
+        mut c := lives[i].cache
+        lives[i].s.feed_alone(self.model, mut c)
+        self.alone += 1
+        lives[i].cache = c
+        lives[i].waiting = false
+    elif waiting.len() > 1
+        width := steps_max(self.model.act8)
+        mut at := 0
+        while at < waiting.len()
+            group := waiting[at..(at + width).min(waiting.len())]
+            at += group.len()
+            self.share_pass(mut lives, group)
+    self.live = lives
+    done.extend(self.advance_all(on_text))
+    done
+
+## Feeds the next `PROMPT_SLICE` ids of each prompt not fed yet; after its
+## last slice a stream has its first logits.
+fn Engine.feed_slices(mut self)
+    mut lives := self.live
+    self.live = []
+    for i in 0..lives.len()
+        p := lives[i].pending
+        if p.is_empty()
+            continue
+        n := p.len().min(PROMPT_SLICE)
+        mut c := lives[i].cache
+        ls := feed(self.model, mut c, p[..n], false)
+        lives[i].cache = c
+        lives[i].pending = p[n..]
+        if n == p.len()
+            lives[i].s.ls = ls
+            lives[i].ms_first = time.since_ms(lives[i].t0)
+    self.live = lives
+
+## Advances every stream that does not wait for a pass, and finishes those
+## that are over.
+fn Engine.advance_all(mut self, on_text fn(bytes) bool) List[Done]
+    mut lives := self.live
+    self.live = []
+    mut over := List[Live]()
+    mut keep := List[Live]()
+    for i in 0..lives.len()
+        if not lives[i].waiting and lives[i].pending.is_empty()
+            mut c := lives[i].cache
+            more := lives[i].s.advance(self.model, mut c, self.tok, on_text)
+            lives[i].cache = c
+            if not more
+                over.push(lives[i])
+                continue
+            lives[i].waiting = true
+        keep.push(lives[i])
+    self.live = keep
+    [self.finish(lv, on_text) for lv in over]
+
+## One pass over the weights for the waiting streams `group` of `lives` (at
+## most `steps_max`): each feeds its chosen token, and the spare slots of the
+## pass go to drafts, one at a time to the stream whose next drafted token is
+## the likeliest to be chosen, while that raises the tokens a pass is
+## expected to give per its cost (`Spec.chances`, `share_cost`). Every stream
+## gets the bits it gets alone (`steps_streams`).
+fn Engine.share_pass(mut self, mut lives List[Live], group List[int])
+    m := self.model
+    width := steps_max(m.act8)
+    g := group.len()
+    cap := (if m.act8 then SHORT_MAX8 else SHORT_MAX) - 1
+    spare := width - g
+    mut offers := List[List[int]]()
+    mut chances := List[List[int]]()
+    for i in group
+        left := lives[i].s.o.max_tokens - lives[i].s.out.len()
+        d := lives[i].s.sp.offer(left, cap.min(spare), true)
+        chances.push(lives[i].s.sp.chances(d))
+        offers.push(d)
+    mut take := [0 for _i in 0..g]
+    mut pv := [1.0 for _i in 0..g]
+    mut e := g.to_float()
+    mut k := g
+    while k < width
+        mut best := -1
+        mut bv := 0.0
+        for i in 0..g
+            if take[i] < offers[i].len()
+                v := pv[i] * chances[i][take[i]].to_float() / 100.0
+                if v > bv
+                    best = i
+                    bv = v
+        if best < 0
+            break
+        c0 := share_cost(m.costs, k, m.act8).to_float()
+        c1 := share_cost(m.costs, k + 1, m.act8).to_float()
+        if (e + bv) * c0 <= e * c1
+            break
+        take[best] += 1
+        pv[best] = bv
+        e += bv
+        k += 1
+    slot := if k > g then (share_cost(m.costs, k, m.act8) - share_cost(m.costs, g, m.act8))
+        / (k - g) else 0
+    mut toks := List[List[int]]()
+    mut caches := List[Cache]()
+    for j in 0..g
+        i := group[j]
+        dl := lives[i].s.sp.budget_shared(take[j], slot)
+        d := lives[i].s.sp.choose(offers[j], dl)
+        lives[i].s.sp.count(1 + d.len())
+        toks.push([lives[i].s.nxt].concat(d))
+        caches.push(lives[i].cache)
+    hs := steps_streams(m, mut caches, toks)
+    ls := heads_logits(m, hs)
+    self.shared += 1
+    self.shared_toks += hs.len()
+    mut at := 0
+    for j in 0..g
+        i := group[j]
+        n := toks[j].len()
+        lives[i].cache = caches[j]
+        lives[i].s.sp.logits = if n > 1 then ls[at..at + n] else []
+        lives[i].s.sp.base = caches[j].pos - (n - 1)
+        lives[i].s.ls = ls[at]
+        lives[i].s.passes += 1
+        lives[i].waiting = false
+        at += n
+
+## Ends request `lv`: its cache becomes the active one when no other request
+## holds that (as a request alone leaves it, with the greedy memo), else it is
+## kept as a saved cache.
+fn Engine.finish(mut self, lv Live, on_text fn(bytes) bool) Done
+    mut c := lv.cache
+    mut s := lv.s
+    g := s.end(mut c, on_text)
+    ids := lv.ids
+    n := ids.len()
     all := ids.concat(g.ids)
-    if greedy
+    if lv.greedy
         self.file_memo.append(ids, g.ids, g.finish == Finish.Eos) else err
             io.eprint("memo: {err.msg}")
-    if hit and all.len() < self.memo.len()
-        # Stopped inside the memo: the cache and the memo still hold the rest.
-        self.cached = self.memo[0..self.cache.pos]
+    if not lv.home and self.home_busy
+        self.save(Saved(ids: all[0..c.pos], cache: c))
     else
-        # The cache now holds the prompt and the generated tokens it stepped
-        # through: all but the last, or all of them when an EOS ended it.
-        self.cached = all[0..self.cache.pos]
-        if greedy
-            self.memo_from = if hit then self.memo_from else n
-            self.memo = all
-            self.memo_eos = g.finish == Finish.Eos
+        if not lv.home
+            self.save(Saved(ids: self.cached, cache: self.cache))
+        self.cache = c
+        self.home_busy = false
+        hit := lv.hit
+        if hit and all.len() < self.memo.len()
+            # Stopped inside the memo: the cache and the memo still hold the rest.
+            self.cached = self.memo[0..self.cache.pos]
         else
-            self.memo = []
-            self.memo_from = 0
-            self.memo_eos = false
-    Completion(
+            # The cache now holds the prompt and the generated tokens it stepped
+            # through: all but the last, or all of them when an EOS ended it.
+            self.cached = all[0..self.cache.pos]
+            if lv.greedy
+                self.memo_from = if hit then self.memo_from else n
+                self.memo = all
+                self.memo_eos = g.finish == Finish.Eos
+            else
+                self.memo = []
+                self.memo_from = 0
+                self.memo_eos = false
+    Done(id: lv.id, c: Completion(
         gen: g,
         prompt_tokens: n,
-        reused: reused,
-        memo: from_file,
-        ms_first: ms_first,
-        ms_total: time.since_ms(t0),
-    )
+        reused: lv.reused,
+        memo: lv.from_file,
+        ms_first: lv.ms_first,
+        ms_total: time.since_ms(lv.t0),
+    ))
 
 ## `complete` through `--gpu-token` (gtok.ail): the device cache keeps its own
 ## ids, so a request feeds only what follows the prefix it shares with them.
