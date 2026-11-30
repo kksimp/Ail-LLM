@@ -545,3 +545,30 @@ head is 6.3 ms exact and 4.0 ms with `--act 8`.
   against 19.1. Same bits in the exact mode, same top row in `f32`. Waits on kksimp/ail issue 1599.
 - Several tokens a pass (PR 41's `blocks`): 2, 3, 4, 5 tokens cost 2.1, 3.3, 3.7, 4.1 steps exact, and the heads of
   5 cost 4.0 heads, so drafts do not pay on the M2 yet (in the cloud box 5 tokens cost 2.8 steps).
+
+## Attention on the decode-step kernels, and prompt memory (AIL 81e99899, 2026-11-30)
+
+`heads16` (src/llm/model.ail) runs the query heads of one KV head through `scores_f16`, `softmax_rows` and
+`mix_f16` (AIL ADR 1361) on the default half-precision cache. The kernels' order of operations is `head_out`'s: each
+score is `dot_f16_le * scale`; the rows are padded to whole blocks with minus infinity, whose `exp` is 0.0, so the
+largest element, the sum in position order and the division are unchanged; each block's values are added as
+`block_mix16` adds them. Same bits: `samebits` (expect file unchanged), `check.sh` all match, and the test
+`attention_kernels_match_head_out`. Decode steps from 128 positions and prefill blocks run attention as tasks:
+one head a task in a step (two heads, which widen a key once for both, were level or slower on 4 threads), one KV
+head of a token a task in a block. `kernels` now times the half-precision cache (`--kv f64` for the exact one) and
+`--at N` positions.
+
+x86-64 cloud box, 4 shared cores (noisy), one layer's attention, least of 3 to 5 alternating runs:
+
+| positions | loops | kernels | loops, 1 thread | kernels, 1 thread |
+|---|---|---|---|---|
+| 64 (serial) | 71 us | 49 us | | |
+| 512 | 143-163 us | 119-131 us | 539 us | 361 us |
+| 2,000 | 572-590 us | 490-528 us | 2,175 us | 1,459 us |
+
+Prompt memory: the prompt already goes in blocks of `CHUNK` tokens (128). Peak resident memory of a generation
+with 4 new tokens (weights 828 MiB mapped): 9 tokens 881 MiB; 454 tokens 936 MiB in blocks of 128, 920 in blocks of
+32, 916 one token at a time; 750 tokens 964-973 MiB in blocks of 128, 961 in blocks of 32 (exact). So the growth
+with prompt length is mostly not the block's temporaries (at most 16 MiB at 128 tokens) but the cache (28 KiB a
+token at half precision) and the collector's heap around it. Smaller blocks cost prompt speed (750 tokens, best of
+3: 32, 64, 128 tokens a block 10.1, 13.9, 17.3 tok/s exact; 14.6, 20.4, 19.4 with `--act 8`), so `CHUNK` stays 128.
