@@ -4,7 +4,8 @@ use std.gpu.layer as glay
 use std.time
 
 # `--gpu-token f32`: a whole decode token on the device as one plan (AIL's
-# std.gpu.21, ADR 1369). The CPU makes the embedding row and writes it as
+# std.gpu.21, ADR 1369), and a prompt fed in blocks of tokens (std.gpu.27 to
+# std.gpu.36, ADR 1370). The CPU makes the embedding rows and writes them as
 # `f32`; every layer, the final norm, the head and the argmax then run in one
 # `run_all`, and only the token (greedy) or the logits come back. The keys and
 # values live on the device as halves. The numbers are AIL's f32 profile
@@ -14,35 +15,48 @@ use std.time
 #
 # `tok32_cpu` below is the same profile written in AIL `f32` over the model's
 # weights, ported from AIL's tools/gpu/layer/layer.ail (`tlayer_cpu`). The mode
-# checks itself against it at load, every layer's output and every logit bit
-# for bit, and stays on the CPU's exact path if one bit differs.
+# checks itself against it at load (prompt blocks and decode tokens, every
+# layer's output and every logit bit for bit) and stays on the CPU's exact path
+# if one bit differs.
 #
-# The plan is data (`TPlan`: buffers by number, steps by kernel name), so the
-# plan that runs on Metal can also be written to a file for AIL's
+# The plans are data (`TPlan`: buffers by number, steps by kernel name), so the
+# plans that run on Metal can also be written to files for AIL's
 # tools/gpu/layer/replay.cpp, which runs the same kernels compiled as C++ on
-# any host (`kernels MODEL --gpu-token f32 --dump-plan DIR`).
+# any host (`kernels MODEL --dump-plan DIR`).
 #
-# Only AIL's kernels run (std.gpu.9, std.gpu.20, std.gpu.21, std.gpu.25), and
-# at this AIL the f32 ones are Metal only: on Vulkan `decode.open32` is not
-# offered, and the mode says so and stays on the CPU.
+# Only AIL's kernels run (std.gpu.9, std.gpu.20, std.gpu.21, std.gpu.25,
+# std.gpu.27 to std.gpu.36), and at this AIL the f32 ones are Metal only: on
+# Vulkan `decode.open32` traps, so the mode checks for Vulkan first, says so and
+# stays on the CPU.
 
 ## Positions the device cache holds (keys and values of every layer as halves:
 ## 4 bytes a number of `n_kv * hd` a position and layer, 112 MiB for 28 layers
 ## of two 128-wide heads).
 TOK_CTX := 4096
 
+## The most prompt tokens a block (`Prefill32`), and the device memory the
+## block's integer sums and its attention scratch may take; the block is
+## halved until its sums fit, and a block at a late position takes fewer
+## tokens so that its scratch fits.
+PF_BLOCK := 128
+PF_SUMS := 384 * 1048576
+PF_SCRATCH := 64 * 1048576
+
 ## A form of the token (AIL's `layer.ail token` names): `plain` (24 dispatches
-## a layer, any scale type), `fused` (std.gpu.21's fused jobs, 16) and `fused1`
-## (fused, activations packed to one digit from -127 to 127: a third of the
-## integer work, and coarser numbers).
+## a layer, any scale type, every sum of the profile in order), `fused`
+## (std.gpu.21's fused jobs and `Kernels32.product`, 12 a layer, three digits)
+## and `fused1` (the same with activations packed to one digit from -127 to
+## 127: a third of the integer work, and coarser numbers). The fused forms take
+## two sums in the 16-lane order of `dot32`: the RMSNorm's sum of squares
+## (mode 1) and the softmax's sum (`attn_softmax16`).
 pub struct TokVar
     pub name str
     fused bool
     planes int
 
 ## The form of `--gpu-token NAME`: `f32` is `fused1`, the fastest in AIL's
-## measurements (ADR 1369: 73.0 ms against 89.0 plain and 103.5 fused on an
-## M2); `f32-fused` and `f32-plain` pick the others.
+## measurements (ADR 1369, sixteenth run on an M2: 24.3 ms at position 255
+## against 43.9 for three digits); `f32-fused` and `f32-plain` pick the others.
 pub fn tok_variant(name str) TokVar?
     if name == "f32" or name == "f32-fused1"
         return TokVar(name: "fused1", fused: true, planes: 1)
@@ -54,6 +68,16 @@ pub fn tok_variant(name str) TokVar?
 
 pub fn tok_variant_ok(name str) bool
     tok_variant(name) != none
+
+## The RMSNorm's mode of form `v`: 1 (the 16-lane order) in the fused forms.
+fn tv_rm(v TokVar) int
+    if v.fused then 1 else 0
+
+## The softmax of a token of form `v`: 1 is `attn_softmax16` (the fused forms'
+## decode token), 0 the in-order sum of `Ops32.attn_fast`, which the prompt
+## blocks of every form take (`Prefill32.attn` has no other, std.gpu.34).
+fn tv_sm(v TokVar, prompt bool) int
+    if v.fused and not prompt then 1 else 0
 
 ## A device buffer of the plan: `size` bytes (a multiple of 8) that start as
 ## the bytes `ranges` of the weights file one after the other, else `init`,
@@ -87,13 +111,21 @@ struct TMat
     bi int
     ## The rows' bias as `f32`, -1: none.
     bias int
+    ## The integer sums of the plain form, -1 in the others.
     sums int
 
-## The buffers a packing writes: the digits and, a group each, the scale and sum.
+## The buffers a packing writes. The plain form and the prompt blocks: `xt`,
+## the digits as `block_u4i8` lanes. The fused forms: a buffer a digit plane
+## (`x0`; `x1` and `x2` are `x0` for one digit) and a zero correction `cx` for
+## mode 1 of the fold. Both: a scale and a sum a group.
 struct TPack
     xt int
+    x0 int
+    x1 int
+    x2 int
     sx int
     xs int
+    cx int
 
 ## One layer's buffers: its norms, its four products (q, k and v stacked; gate
 ## and up stacked), its half-precision cache and its output.
@@ -108,17 +140,40 @@ struct TLay
     vc int
     out int
 
+## The buffers of a prompt block of up to `block` tokens (std.gpu.27 to
+## std.gpu.36), token-major, shared by the layers but for each layer's output
+## (`outs`); the caches and the weights are the token's.
+struct TPre
+    block int
+    scr_bytes int
+    x int
+    cs int
+    sn int
+    h int
+    qkv int
+    scr int
+    att int
+    ob int
+    x2 int
+    gu int
+    a int
+    dn int
+    outs List[int]
+    pk TPack
+    sums int
+
 ## A whole token of a model as buffers; `TPlan.steps` gives its dispatches at a
-## position. The activations are one set of buffers every layer uses in turn
-## (`run_all` waits for a dispatch before the next: a compute barrier on
-## Vulkan, a serial encoder on Metal), and each layer writes its own output.
+## position and `TPlan.pf_steps` those of a prompt block. The activations are
+## one set of buffers every layer uses in turn (`run_all` waits for a dispatch
+## before the next: a compute barrier on Vulkan, a serial encoder on Metal),
+## and each layer writes its own output.
 pub struct TPlan
     var TokVar
     ## 0: half-precision scales, 1: bfloat16 (std.gpu.11's `sfmt`).
     sfmt int
-    ## A model's bfloat16 scales and biases as halves for the fused kernels,
-    ## which read halves only: each bfloat16 bit pattern's half, all exact
-    ## (`tok_halves`). Empty: uploaded as they are.
+    ## A model's bfloat16 scales and biases as halves for the fused kernels
+    ## (`Kernels32.product` takes half-precision scales): each bfloat16 bit
+    ## pattern's half, all exact (`tok_halves`). Empty: uploaded as they are.
     halves List[int]
     maxn int
     bufs List[TBuf]
@@ -135,12 +190,13 @@ pub struct TPlan
     gu int
     a int
     dn int
-    pd TPack
-    pf TPack
+    pdim TPack
+    pffn TPack
     lnf int
     head TMat
     logits int
     tok int
+    pre TPre
 
 fn TPlan.zero(mut self, name str, size int) int
     self.bufs.push(TBuf(
@@ -251,8 +307,9 @@ pub fn tok_halves(m Model)(List[int], str)
                     return ([], "a bfloat16 scale or bias ({m.bf[u]}) is not exactly a half, and the fused kernels read halves only")
     (t, "")
 
-## `ms` (4-bit MLX, the same columns and group) stacked as one product.
-fn TPlan.mat(mut self, name str, ms List[QLin]) TMat ! Fail
+## `ms` (4-bit MLX, the same columns and group) stacked as one product; the
+## plain form's room for its integer sums when `sums`.
+fn TPlan.mat(mut self, name str, ms List[QLin], sums bool) TMat ! Fail
     m0 := ms[0]
     rb := m0.cols / 2
     gpr := m0.cols / m0.group
@@ -281,15 +338,31 @@ fn TPlan.mat(mut self, name str, ms List[QLin]) TMat ! Fail
         sc: self.scales("{name}.scales", sr),
         bi: self.scales("{name}.biases", br),
         bias: if bias.is_empty() then -1 else self.floats("{name}.bias", bias),
-        sums: self.zero("{name}.sums", rows * gpr * 16),
+        sums: if sums then self.zero("{name}.sums", rows * gpr * 16) else -1,
     )
 
-fn TPlan.pack_bufs(mut self, name str, cols int, group int) TPack
+## The decode token's packing buffers for `cols` numbers in form `v`.
+fn TPlan.pack_bufs(mut self, name str, cols int, group int, v TokVar) TPack
     groups := cols / group
+    if not v.fused
+        return TPack(
+            xt: self.zero("{name}.xt", cols * 4),
+            x0: -1,
+            x1: -1,
+            x2: -1,
+            sx: self.zero("{name}.sx", groups * 4),
+            xs: self.zero("{name}.xs", groups * 4),
+            cx: -1,
+        )
+    x0 := self.zero("{name}.x0", cols)
     TPack(
-        xt: self.zero("{name}.xt", cols * 4),
+        xt: -1,
+        x0: x0,
+        x1: if v.planes == 3 then self.zero("{name}.x1", cols) else x0,
+        x2: if v.planes == 3 then self.zero("{name}.x2", cols) else x0,
         sx: self.zero("{name}.sx", groups * 4),
         xs: self.zero("{name}.xs", groups * 4),
+        cx: self.zero("{name}.cx", groups * 4),
     )
 
 ## Why model `m` cannot run as an f32 token, or "".
@@ -299,17 +372,43 @@ fn tok_fits(m Model, v TokVar) str
         return "only 4-bit MLX models run as an f32 token"
     if cfg.n_heads * cfg.hd != cfg.dim or cfg.hd % 2 != 0
         return "the heads must fill the hidden size"
+    if cfg.n_heads % cfg.n_kv != 0
+        return "the query heads must share the KV heads evenly"
     if cfg.group < 16 or cfg.group % 16 != 0 or cfg.group > 64
         return "group size {cfg.group}: the fused kernels take 16 to 64 (std.gpu.21)"
+    if v.fused and cfg.group % 32 != 0
+        return "group size {cfg.group}: the fused product reads groups of a multiple of 32 weights (std.gpu.21)"
+    if v.fused and cfg.hd % 4 != 0
+        return "head size {cfg.hd}: the fused attention makes four outputs a thread (std.gpu.21)"
     if v.fused and cfg.dim > 4096
         return "hidden size {cfg.dim}: the fused RMSNorm takes at most 4096 (std.gpu.21)"
     if cfg.dim % cfg.group != 0 or cfg.ffn % cfg.group != 0
         return "the widths must be whole groups"
     ""
 
-## The plan of model `m` in form `v` with room for `maxn` positions; the caches
-## start as `kh` and `vh` (the CPU reference's, `tok32_cpu`) or zero.
-fn tok_plan(m Model, v TokVar, maxn int, kv K32) TPlan ! Fail
+## The largest number of integer sums a prompt token's products write (`rows
+## * groups` of the largest stacked matrix).
+fn pf_biggest(cfg Config) int
+    w := cfg.n_kv * cfg.hd
+    gd := cfg.dim / cfg.group
+    [
+        (cfg.dim + 2 * w) * gd,
+        cfg.dim * gd,
+        2 * cfg.ffn * gd,
+        cfg.dim * (cfg.ffn / cfg.group),
+    ].max() else 0
+
+## Bytes of attention scratch a block of `ntok` tokens at `pos0` takes
+## (std.gpu.32).
+fn pf_scratch(cfg Config, pos0 int, ntok int) int
+    mx := pos0 + ntok
+    ntok * cfg.n_heads * (mx + cfg.hd * ((mx + 15) / 16)) * 4
+
+## The plan of model `m` in form `v` with room for `maxn` positions and prompt
+## blocks of up to `block` tokens (fewer when their sums would pass
+## `PF_SUMS`); the caches start as `kv` (the CPU reference's, `tok32_cpu`) or
+## zero.
+fn tok_plan(m Model, v TokVar, maxn int, kv K32, block int) TPlan ! Fail
     cfg := m.cfg
     w := cfg.n_kv * cfg.hd
     nbm := (maxn + 15) / 16
@@ -320,6 +419,7 @@ fn tok_plan(m Model, v TokVar, maxn int, kv K32) TPlan ! Fail
         if why != ""
             return Fail(msg: why)
         halves = t
+    no_pack := TPack(xt: -1, x0: -1, x1: -1, x2: -1, sx: -1, xs: -1, cx: -1)
     mut p := TPlan(
         var: v,
         sfmt: if bf16 and halves.is_empty() then 1 else 0,
@@ -339,27 +439,47 @@ fn tok_plan(m Model, v TokVar, maxn int, kv K32) TPlan ! Fail
         gu: -1,
         a: -1,
         dn: -1,
-        pd: TPack(xt: -1, sx: -1, xs: -1),
-        pf: TPack(xt: -1, sx: -1, xs: -1),
+        pdim: no_pack,
+        pffn: no_pack,
         lnf: -1,
         head: TMat(rows: 0, cols: 0, group: 0, w: -1, sc: -1, bi: -1, bias: -1, sums: -1),
         logits: -1,
         tok: -1,
+        pre: TPre(
+            block: 0,
+            scr_bytes: 0,
+            x: -1,
+            cs: -1,
+            sn: -1,
+            h: -1,
+            qkv: -1,
+            scr: -1,
+            att: -1,
+            ob: -1,
+            x2: -1,
+            gu: -1,
+            a: -1,
+            dn: -1,
+            outs: [],
+            pk: no_pack,
+            sums: -1,
+        ),
     )
     p.x = p.zero("x", cfg.dim * 4)
     p.cs = p.zero("cos", cfg.hd / 2 * 4)
     p.sn = p.zero("sin", cfg.hd / 2 * 4)
-    p.h = p.zero("h", cfg.dim * 4)
     p.qkv = p.zero("qkv out", (cfg.dim + 2 * w) * 4)
     p.fast = p.zero("attn scratch", cfg.n_heads * (maxn + cfg.hd * nbm) * 4)
-    p.att = p.zero("att", cfg.dim * 4)
-    p.ob = p.zero("o out", cfg.dim * 4)
     p.x2 = p.zero("x2", cfg.dim * 4)
     p.gu = p.zero("gu out", 2 * cfg.ffn * 4)
-    p.a = p.zero("a", cfg.ffn * 4)
-    p.dn = p.zero("down out", cfg.dim * 4)
-    p.pd = p.pack_bufs("pack dim", cfg.dim, cfg.group)
-    p.pf = p.pack_bufs("pack ffn", cfg.ffn, cfg.group)
+    if not v.fused
+        p.h = p.zero("h", cfg.dim * 4)
+        p.att = p.zero("att", cfg.dim * 4)
+        p.ob = p.zero("o out", cfg.dim * 4)
+        p.a = p.zero("a", cfg.ffn * 4)
+        p.dn = p.zero("down out", cfg.dim * 4)
+    p.pdim = p.pack_bufs("pack dim", cfg.dim, cfg.group, v)
+    p.pffn = p.pack_bufs("pack ffn", cfg.ffn, cfg.group, v)
     for li in 0..cfg.n_layers
         l := m.layers[li]
         pre := "L{li} "
@@ -373,10 +493,10 @@ fn tok_plan(m Model, v TokVar, maxn int, kv K32) TPlan ! Fail
         p.lays.push(TLay(
             ln1: p.floats("{pre}ln1", l.ln1),
             ln2: p.floats("{pre}ln2", l.ln2),
-            qkv: p.mat("{pre}qkv", [l.q, l.k, l.v])?,
-            o: p.mat("{pre}o", [l.o])?,
-            gu: p.mat("{pre}gu", [l.gate, l.up])?,
-            down: p.mat("{pre}down", [l.down])?,
+            qkv: p.mat("{pre}qkv", [l.q, l.k, l.v], not v.fused)?,
+            o: p.mat("{pre}o", [l.o], not v.fused)?,
+            gu: p.mat("{pre}gu", [l.gate, l.up], not v.fused)?,
+            down: p.mat("{pre}down", [l.down], not v.fused)?,
             kc: if kinit.is_empty() then p.zero("{pre}kcache", maxn * w * 2) else p.sized(
                 "{pre}kcache",
                 bytes.from_list(kinit),
@@ -390,10 +510,52 @@ fn tok_plan(m Model, v TokVar, maxn int, kv K32) TPlan ! Fail
             out: p.zero("{pre}out", cfg.dim * 4),
         ))
     p.lnf = p.floats("lnf", m.norm)
-    p.head = p.mat("head", [m.head])?
+    p.head = p.mat("head", [m.head], not v.fused)?
     p.logits = p.zero("logits", m.head.rows * 4)
     p.tok = p.zero("token", 8)
+    p.pre = p.pre_bufs(cfg, v, block.max(1))
     p
+
+## The prompt block's buffers for up to `want` tokens (fewer when the sums of
+## its largest product would pass `PF_SUMS`).
+fn TPlan.pre_bufs(mut self, cfg Config, v TokVar, want int) TPre
+    w := cfg.n_kv * cfg.hd
+    gd := cfg.dim / cfg.group
+    big := pf_biggest(cfg)
+    mut b := want
+    while b > 1 and big * v.planes * 4 * b > PF_SUMS
+        b = b / 2
+    cmax := cfg.dim.max(cfg.ffn)
+    scr := PF_SCRATCH
+        .min(pf_scratch(cfg, (self.maxn - b).max(0), b))
+        .max(pf_scratch(cfg, self.maxn - 1, 1))
+    TPre(
+        block: b,
+        scr_bytes: scr,
+        x: self.zero("pf x", b * cfg.dim * 4),
+        cs: self.zero("pf cos", b * (cfg.hd / 2) * 4),
+        sn: self.zero("pf sin", b * (cfg.hd / 2) * 4),
+        h: self.zero("pf h", b * cfg.dim * 4),
+        qkv: self.zero("pf qkv out", b * (cfg.dim + 2 * w) * 4),
+        scr: self.zero("pf attn scratch", scr),
+        att: self.zero("pf att", b * cfg.dim * 4),
+        ob: self.zero("pf o out", b * cfg.dim * 4),
+        x2: self.zero("pf x2", b * cfg.dim * 4),
+        gu: self.zero("pf gu out", b * 2 * cfg.ffn * 4),
+        a: self.zero("pf a", b * cfg.ffn * 4),
+        dn: self.zero("pf down out", b * cfg.dim * 4),
+        outs: [self.zero("L{li} pf out", b * cfg.dim * 4) for li in 0..cfg.n_layers],
+        pk: TPack(
+            xt: self.zero("pf pack.xt", cmax * v.planes * b),
+            x0: -1,
+            x1: -1,
+            x2: -1,
+            sx: self.zero("pf pack.sx", b * (cmax / cfg.group) * 4),
+            xs: self.zero("pf pack.xs", b * (cmax / cfg.group) * 4),
+            cx: -1,
+        ),
+        sums: self.zero("pf sums", (big * b).max(self.head.rows * gd) * v.planes * 4),
+    )
 
 ## A buffer of `size` bytes that starts with `data`.
 fn TPlan.sized(mut self, name str, data bytes, size int) int
@@ -410,54 +572,74 @@ fn tstep(mut ss List[TStep], label str, kernel str, bufs List[int], consts List[
     ss.push(TStep(label: label, kernel: kernel, bufs: bufs, consts: consts, n: n, tg: tg))
 
 ## The integer sums of `m` times the packed input (`block_u4i8`, std.gpu.9).
-fn sums_step(mut ss List[TStep], m TMat, p TPack, tw int)
+fn sums_step(mut ss List[TStep], m TMat, xt int, sums int, tw int)
     groups := m.cols / m.group
     tstep(
         mut ss,
         "u4i8",
         "u4i8",
-        [m.w, p.xt, m.sums],
+        [m.w, xt, sums],
         [m.cols / 2, m.group / 2, 0, groups, tw],
         m.rows * groups * tw,
         0,
     )
 
-## A product with the fused fold (std.gpu.21): the sums, then a threadgroup a
-## row folds them, adds the bias, and adds the sum to the residual `res` (-1:
-## none).
+## The layout of `Kernels32.product` for rows of `groups` groups: threads a
+## row, rows a threadgroup and rounds. The choice AIL's layer.ail `token` plan
+## measured best on an M2 (ADR 1369, fifteenth and sixteenth runs): 4 threads
+## a row and 8 rows for a row of up to 32 groups, 16 threads and 2 rows for a
+## longer one, the rows cut so that a threadgroup holds at most 512 terms;
+## rounds of 16 groups for a row of more than 512 groups (std.gpu.21).
+fn prod_layout(groups int)(int, int, bool)
+    if groups > 512
+        return (16, 2, true)
+    tpr := if groups <= 32 then 4 else 16
+    want := if groups <= 32 then 8 else 2
+    (tpr, want.min(512 / groups).min(1024 / tpr).max(1), false)
+
+## A product of the fused forms as one job (`Kernels32.product`, std.gpu.21 and
+## std.gpu.37): the integer dot and the fold of `pk`'s planes (mode 0, three
+## digits; mode 1, one), the bias left to `rope_qkv`, and `res[row]` added
+## when `res` >= 0.
 fn TPlan.product(self, mut ss List[TStep], m TMat, p TPack, out int, res int)
-    tw := if self.var.planes == 1 then 1 else 4
-    sums_step(mut ss, m, p, tw)
+    groups := m.cols / m.group
+    tpr, rpt, rounds := prod_layout(groups)
+    slot := glay.product_slot(rpt * (if rounds then tpr else groups))
     tstep(
         mut ss,
-        "fold",
-        "fold_rows_f32",
+        "product",
+        "product_u4i8_f32_c{32 << slot}",
+        [m.w, p.x0, p.x1, p.x2, m.sc, m.bi, p.sx, p.cx, p.xs, out, if res >= 0 then res else out],
         [
-            m.sums,
-            m.sc,
-            m.bi,
-            p.sx,
-            p.xs,
-            if m.bias >= 0 then m.bias else p.sx,
-            if res >= 0 then res else p.sx,
-            out,
-        ],
-        [
-            m.cols / m.group,
-            tw,
-            self.var.planes,
-            if m.bias >= 0 then 1 else 0,
+            groups,
+            1,
+            if self.var.planes == 1 then 1 else 0,
+            0,
+            groups,
+            1,
+            0,
+            groups,
+            1,
+            self.sfmt,
+            0,
+            m.cols / 2,
+            m.group / 2,
+            tpr,
+            rpt,
+            m.rows,
+            0,
             if res >= 0 then 1 else 0,
+            if rounds then 1 else 0,
         ],
-        m.rows * 32,
-        32,
+        (m.rows + rpt - 1) / rpt * rpt * tpr,
+        rpt * tpr,
     )
 
 ## A product of the plain form: the sums, `Ops32.fold` (mode 0, the model's
 ## scale type) and the bias.
 fn TPlan.matvec(self, mut ss List[TStep], m TMat, p TPack, out int)
     groups := m.cols / m.group
-    sums_step(mut ss, m, p, 4)
+    sums_step(mut ss, m, p.xt, m.sums, 4)
     tstep(
         mut ss,
         "fold",
@@ -482,8 +664,14 @@ fn pack_step(mut ss List[TStep], x int, p TPack, cols int, group int)
         0,
     )
 
+## A fused packing job (`rms_pack`, `swiglu_pack`, `attn_sum_pack`): its first
+## buffers, then the planes and the scales of `p`.
+fn plane_bufs(first List[int], p TPack) List[int]
+    first.concat([p.x0, p.x1, p.x2, p.sx, p.xs])
+
 ## The dispatches of a token at position `pos` (`pos + 1` positions after it),
-## the head and the argmax with `head`.
+## the head and the argmax with `head`. Fused forms: 12 a layer and 3 for the
+## head; plain: 24 and 5.
 fn TPlan.steps(self, cfg Config, pos int, head bool) List[TStep]
     mut ss := List[TStep]()
     w := cfg.n_kv * cfg.hd
@@ -496,53 +684,113 @@ fn TPlan.steps(self, cfg Config, pos int, head bool) List[TStep]
     group := cfg.group
     lim := glay.pack_lim(group)
     pl := self.var.planes
+    rm := tv_rm(self.var)
     eb := gdec.f32_bits(cfg.eps.to_f32())
     sb := gdec.f32_bits(1.0.to_f32() / hd.to_f32().sqrt())
+    four := hd % 4 == 0
     mut xin := self.x
     for l in self.lays
         scores := [n, cfg.n_kv, rep, hd, self.maxn, sb]
         if self.var.fused
+            pd := self.pdim
             tstep(
                 mut ss,
                 "rms+pack",
                 "rms_pack_f32",
-                [xin, l.ln1, self.pd.xt, self.pd.sx, self.pd.xs],
-                [dim, eb, group, lim, pl],
+                plane_bufs([xin, l.ln1], pd),
+                [dim, eb, rm, group, lim, pl],
                 dim,
                 group,
             )
-            self.product(mut ss, l.qkv, self.pd, self.qkv, -1)
+            self.product(mut ss, l.qkv, pd, self.qkv, -1)
             tstep(
                 mut ss,
                 "rope+kv",
                 "rope_qkv_f32",
-                [self.qkv, self.cs, self.sn, l.kc, l.vc],
-                [hd, pos, nh, w],
-                (nh + cfg.n_kv) * hd / 2,
-                0,
-            )
-        else
-            tstep(mut ss, "rms", "rms_f32", [xin, l.ln1, self.h], [dim, eb, 0], 64, 64)
-            pack_step(mut ss, self.h, self.pd, dim, group)
-            self.matvec(mut ss, l.qkv, self.pd, self.qkv)
-            tstep(
-                mut ss,
-                "rope",
-                "rope_f32",
-                [self.qkv, self.cs, self.sn],
-                [hd],
+                [
+                    self.qkv,
+                    self.cs,
+                    self.sn,
+                    l.kc,
+                    l.vc,
+                    if l.qkv.bias >= 0 then l.qkv.bias else self.qkv,
+                ],
+                [hd, pos, nh, w, if l.qkv.bias >= 0 then 1 else 0],
                 (nh + cfg.n_kv) * hd / 2,
                 0,
             )
             tstep(
                 mut ss,
-                "kv_append",
-                "kv_append_at_f32",
-                [self.qkv, l.kc, l.vc],
-                [pos, w, dim],
-                w,
+                "attn",
+                "attn_scores_f32",
+                [self.qkv, l.kc, self.fast],
+                scores,
+                nh * ((n + 3) / 4) * 64,
+                64,
+            )
+            tstep(
+                mut ss,
+                "attn",
+                "attn_softmax16_f32",
+                [self.fast],
+                [n, hd, self.maxn],
+                nh * 64,
+                64,
+            )
+            tstep(
+                mut ss,
+                "attn",
+                "attn_blocks4_f32",
+                [l.vc, self.fast],
+                [n, cfg.n_kv, rep, hd, self.maxn],
+                nh * (hd / 4) * nb,
                 0,
             )
+            tstep(
+                mut ss,
+                "attn+pack",
+                "attn_sum_pack_f32",
+                plane_bufs([self.fast], pd),
+                [n, hd, self.maxn, group, lim, pl],
+                dim,
+                group,
+            )
+            self.product(mut ss, l.o, pd, self.x2, xin)
+            tstep(
+                mut ss,
+                "rms+pack",
+                "rms_pack_f32",
+                plane_bufs([self.x2, l.ln2], pd),
+                [dim, eb, rm, group, lim, pl],
+                dim,
+                group,
+            )
+            self.product(mut ss, l.gu, pd, self.gu, -1)
+            tstep(
+                mut ss,
+                "swiglu+pack",
+                "swiglu_pack_f32",
+                plane_bufs([self.gu], self.pffn),
+                [cfg.ffn, group, lim, pl],
+                cfg.ffn,
+                group,
+            )
+            self.product(mut ss, l.down, self.pffn, l.out, self.x2)
+            xin = l.out
+            continue
+        tstep(mut ss, "rms", "rms_f32", [xin, l.ln1, self.h], [dim, eb, 0], 64, 64)
+        pack_step(mut ss, self.h, self.pdim, dim, group)
+        self.matvec(mut ss, l.qkv, self.pdim, self.qkv)
+        tstep(
+            mut ss,
+            "rope",
+            "rope_f32",
+            [self.qkv, self.cs, self.sn],
+            [hd],
+            (nh + cfg.n_kv) * hd / 2,
+            0,
+        )
+        tstep(mut ss, "kv_append", "kv_append_at_f32", [self.qkv, l.kc, l.vc], [pos, w, dim], w, 0)
         tstep(
             mut ss,
             "attn",
@@ -553,66 +801,27 @@ fn TPlan.steps(self, cfg Config, pos int, head bool) List[TStep]
             64,
         )
         tstep(mut ss, "attn", "attn_softmax_f32", [self.fast], [n, hd, self.maxn], nh * 64, 64)
+        # Four outputs a thread where the head allows: the same bits (std.gpu.21).
         tstep(
             mut ss,
             "attn",
-            "attn_blocks_f32",
+            if four then "attn_blocks4_f32" else "attn_blocks_f32",
             [l.vc, self.fast],
             [n, cfg.n_kv, rep, hd, self.maxn],
-            nh * hd * nb,
+            nh * (if four then hd / 4 else hd) * nb,
             0,
         )
-        if self.var.fused
-            tstep(
-                mut ss,
-                "attn",
-                "attn_sum_pack_f32",
-                [self.fast, self.pd.xt, self.pd.sx, self.pd.xs],
-                [n, hd, self.maxn, group, lim, pl],
-                dim,
-                group,
-            )
-            self.product(mut ss, l.o, self.pd, self.x2, xin)
-            tstep(
-                mut ss,
-                "rms+pack",
-                "rms_pack_f32",
-                [self.x2, l.ln2, self.pd.xt, self.pd.sx, self.pd.xs],
-                [dim, eb, group, lim, pl],
-                dim,
-                group,
-            )
-            self.product(mut ss, l.gu, self.pd, self.gu, -1)
-            tstep(
-                mut ss,
-                "swiglu+pack",
-                "swiglu_pack_f32",
-                [self.gu, self.pf.xt, self.pf.sx, self.pf.xs],
-                [cfg.ffn, group, lim, pl],
-                cfg.ffn,
-                group,
-            )
-            self.product(mut ss, l.down, self.pf, l.out, self.x2)
-        else
-            tstep(
-                mut ss,
-                "attn",
-                "attn_sum_f32",
-                [self.fast, self.att],
-                [n, hd, self.maxn],
-                nh * hd,
-                0,
-            )
-            pack_step(mut ss, self.att, self.pd, dim, group)
-            self.matvec(mut ss, l.o, self.pd, self.ob)
-            tstep(mut ss, "add", "add_f32", [xin, self.ob, self.x2], [], dim, 0)
-            tstep(mut ss, "rms", "rms_f32", [self.x2, l.ln2, self.h], [dim, eb, 0], 64, 64)
-            pack_step(mut ss, self.h, self.pd, dim, group)
-            self.matvec(mut ss, l.gu, self.pd, self.gu)
-            tstep(mut ss, "swiglu", "swiglu_at_f32", [self.gu, self.a], [cfg.ffn], cfg.ffn, 0)
-            pack_step(mut ss, self.a, self.pf, cfg.ffn, group)
-            self.matvec(mut ss, l.down, self.pf, self.dn)
-            tstep(mut ss, "add", "add_f32", [self.x2, self.dn, l.out], [], dim, 0)
+        tstep(mut ss, "attn", "attn_sum_f32", [self.fast, self.att], [n, hd, self.maxn], nh * hd, 0)
+        pack_step(mut ss, self.att, self.pdim, dim, group)
+        self.matvec(mut ss, l.o, self.pdim, self.ob)
+        tstep(mut ss, "add", "add_f32", [xin, self.ob, self.x2], [], dim, 0)
+        tstep(mut ss, "rms", "rms_f32", [self.x2, l.ln2, self.h], [dim, eb, 0], 64, 64)
+        pack_step(mut ss, self.h, self.pdim, dim, group)
+        self.matvec(mut ss, l.gu, self.pdim, self.gu)
+        tstep(mut ss, "swiglu", "swiglu_at_f32", [self.gu, self.a], [cfg.ffn], cfg.ffn, 0)
+        pack_step(mut ss, self.a, self.pffn, cfg.ffn, group)
+        self.matvec(mut ss, l.down, self.pffn, self.dn)
+        tstep(mut ss, "add", "add_f32", [self.x2, self.dn, l.out], [], dim, 0)
         xin = l.out
     if not head
         return ss
@@ -621,18 +830,155 @@ fn TPlan.steps(self, cfg Config, pos int, head bool) List[TStep]
             mut ss,
             "rms+pack",
             "rms_pack_f32",
-            [xin, self.lnf, self.pd.xt, self.pd.sx, self.pd.xs],
-            [dim, eb, group, lim, pl],
+            plane_bufs([xin, self.lnf], self.pdim),
+            [dim, eb, rm, group, lim, pl],
             dim,
             group,
         )
-        self.product(mut ss, self.head, self.pd, self.logits, -1)
+        self.product(mut ss, self.head, self.pdim, self.logits, -1)
     else
         tstep(mut ss, "rms", "rms_f32", [xin, self.lnf, self.h], [dim, eb, 0], 64, 64)
-        pack_step(mut ss, self.h, self.pd, dim, group)
-        self.matvec(mut ss, self.head, self.pd, self.logits)
+        pack_step(mut ss, self.h, self.pdim, dim, group)
+        self.matvec(mut ss, self.head, self.pdim, self.logits)
     tstep(mut ss, "argmax", "argmax_f32", [self.logits, self.tok], [self.head.rows], 256, 256)
     ss
+
+## A product of a prompt block (std.gpu.28, std.gpu.29): rows `tok0 ..` of `x`
+## packed for `planes * ntok` lanes, the integer sums, the fold to finished
+## floats with `m`'s bias, token-major into `out`.
+fn TPlan.pf_product(self, mut ss List[TStep], m TMat, x int, out int, ntok int, tok0 int)
+    pre := self.pre
+    pl := self.var.planes
+    groups := m.cols / m.group
+    tstep(
+        mut ss,
+        "pack",
+        "pack_tok_f32",
+        [x, pre.pk.xt, pre.pk.sx, pre.pk.xs],
+        [m.group, glay.pack_lim(m.group), m.cols, ntok, tok0, pl],
+        ntok * groups,
+        0,
+    )
+    sums_step(mut ss, m, pre.pk.xt, pre.sums, pl * ntok)
+    tstep(
+        mut ss,
+        "fold",
+        "fold_tok_f32",
+        [pre.sums, m.sc, m.bi, pre.pk.sx, pre.pk.xs, if m.bias >= 0 then m.bias else pre.pk.sx, out],
+        [groups, ntok, m.rows, if m.bias >= 0 then 1 else 0, self.sfmt, pl],
+        m.rows * ntok,
+        0,
+    )
+
+## The dispatches of a prompt block: `ntok` tokens at positions `pos0 ..`
+## (their embedding rows in `pre.x`, their cosines and sines in `pre.cs` and
+## `pre.sn`) through every layer into the caches, then with `head` the last
+## token's final norm, head and argmax into `logits` and `tok`. 23 a layer and
+## 5 for the head. Every token gets the numbers of the decode token at its
+## position with the softmax's sum in order (std.gpu.27, std.gpu.34): the plain
+## form's exactly; in the fused forms the RMSNorm also sums in the 16-lane
+## order (mode 1), but the softmax does not.
+fn TPlan.pf_steps(self, cfg Config, pos0 int, ntok int, head bool) List[TStep]
+    requires ntok >= 1 and ntok <= self.pre.block
+    mut ss := List[TStep]()
+    pre := self.pre
+    w := cfg.n_kv * cfg.hd
+    stride := cfg.dim + 2 * w
+    nh := cfg.n_heads
+    hd := cfg.hd
+    dim := cfg.dim
+    rep := nh / cfg.n_kv
+    maxn := pos0 + ntok
+    nbm := (maxn + 15) / 16
+    rm := tv_rm(self.var)
+    eb := gdec.f32_bits(cfg.eps.to_f32())
+    sb := gdec.f32_bits(1.0.to_f32() / hd.to_f32().sqrt())
+    mut xin := pre.x
+    for li in 0..self.lays.len()
+        l := self.lays[li]
+        tstep(mut ss, "rms", "rms_tok_f32", [xin, l.ln1, pre.h], [dim, eb, rm, 0], ntok * 64, 64)
+        self.pf_product(mut ss, l.qkv, pre.h, pre.qkv, ntok, 0)
+        tstep(
+            mut ss,
+            "rope",
+            "rope_tok_f32",
+            [pre.qkv, pre.cs, pre.sn],
+            [hd, stride, nh + cfg.n_kv],
+            ntok * (nh + cfg.n_kv) * (hd / 2),
+            0,
+        )
+        tstep(
+            mut ss,
+            "kv_append",
+            "kv_append_tok_f32",
+            [pre.qkv, l.kc, l.vc],
+            [pos0, w, dim, stride],
+            ntok * w,
+            0,
+        )
+        tstep(
+            mut ss,
+            "attn",
+            "attn_scores_tok_f32",
+            [pre.qkv, l.kc, pre.scr],
+            [pos0, cfg.n_kv, rep, hd, maxn, sb, nh, stride],
+            ntok * nh * ((maxn + 3) / 4) * 64,
+            64,
+        )
+        tstep(
+            mut ss,
+            "attn",
+            "attn_softmax_tok_f32",
+            [pre.scr],
+            [pos0, hd, maxn, nh],
+            ntok * nh * 64,
+            64,
+        )
+        tstep(
+            mut ss,
+            "attn",
+            "attn_blocks_tok_f32",
+            [l.vc, pre.scr],
+            [pos0, cfg.n_kv, rep, hd, maxn, nh],
+            ntok * nh * hd * nbm,
+            0,
+        )
+        tstep(
+            mut ss,
+            "attn",
+            "attn_sum_tok_f32",
+            [pre.scr, pre.att],
+            [pos0, hd, maxn, nh],
+            ntok * nh * hd,
+            0,
+        )
+        self.pf_product(mut ss, l.o, pre.att, pre.ob, ntok, 0)
+        tstep(mut ss, "add", "add_f32", [xin, pre.ob, pre.x2], [], ntok * dim, 0)
+        tstep(mut ss, "rms", "rms_tok_f32", [pre.x2, l.ln2, pre.h], [dim, eb, rm, 0], ntok * 64, 64)
+        self.pf_product(mut ss, l.gu, pre.h, pre.gu, ntok, 0)
+        tstep(mut ss, "swiglu", "swiglu_tok_f32", [pre.gu, pre.a], [cfg.ffn], ntok * cfg.ffn, 0)
+        self.pf_product(mut ss, l.down, pre.a, pre.dn, ntok, 0)
+        tstep(mut ss, "add", "add_f32", [pre.x2, pre.dn, pre.outs[li]], [], ntok * dim, 0)
+        xin = pre.outs[li]
+    if not head
+        return ss
+    tstep(mut ss, "rms", "rms_tok_f32", [xin, self.lnf, pre.h], [dim, eb, rm, ntok - 1], 64, 64)
+    self.pf_product(mut ss, self.head, pre.h, self.logits, 1, ntok - 1)
+    tstep(mut ss, "argmax", "argmax_f32", [self.logits, self.tok], [self.head.rows], 256, 256)
+    ss
+
+## The size of the next prompt block at `pos0` with `left` tokens to feed: the
+## largest power of two up to the plan's block and `left` whose attention
+## scratch fits. Powers of two keep the lanes of the integer kernel to a few
+## values, and so the pipelines compiled for them.
+fn TPlan.pf_take(self, cfg Config, pos0 int, left int) int
+    requires left >= 1
+    mut n := 1
+    while n * 2 <= left.min(self.pre.block)
+        n *= 2
+    while n > 1 and pf_scratch(cfg, pos0, n) > self.pre.scr_bytes
+        n = n / 2
+    n
 
 # ---- The CPU reference of the f32 profile (std.gpu.25, std.gpu.26) ----
 
@@ -724,13 +1070,17 @@ fn pack32(x List[f32], group int, planes int) Pk32
 ## Rows per `block_u4i8` call of `rows32`.
 ROWS32 := 1024
 
-## `m` times the packed input in the f32 profile, appended to `out`: mode 0 of
-## `Ops32.fold` (the group terms `s * sx * float(v) + b * xs` added in order
-## from 0.0), then `+ bias[row]`.
+## `m` times the packed input in the f32 profile, appended to `out`: the group
+## terms of `Ops32.fold` added in order from 0.0 (`fold32_term` of AIL's
+## tools/gpu/msl/fold32.h: three digits mode 0, `s * sx * float(v) + b * xs`;
+## one digit mode 1, `s * (sx * float(v) + cx) + b * xs` with `cx` 0, which is
+## what the fused product and the prompt block's fold take, std.gpu.37 and
+## ADR 1396), then `+ bias[row]`.
 fn rows32(mut out List[f32], d bytes, m QLin, bf List[float], p Pk32)
     gpr := m.cols / m.group
     rb := m.cols / 2
     wts := d[m.woff..m.woff + m.rows * rb]
+    cx := [0.0.to_f32() for _g in 0..gpr]
     mut a := 0
     while a < m.rows
         b := m.rows.min(a + ROWS32)
@@ -742,10 +1092,13 @@ fn rows32(mut out List[f32], d bytes, m QLin, bf List[float], p Pk32)
             mut acc := 0.0.to_f32()
             mut at := r * gpr * 2
             for g in 0..gpr
-                s := if tw == 1 then sums[o] else sums[o] + sums[o + 1] * 256 + sums[o + 2] * 65536
-                term := bf[d.u16_le(m.soff + at)].to_f32() * p.sx[g] * s.to_f32()
-                    + bf[d.u16_le(m.boff + at)].to_f32() * p.xs[g]
-                acc = acc + term
+                sc := bf[d.u16_le(m.soff + at)].to_f32()
+                bi := bf[d.u16_le(m.boff + at)].to_f32()
+                if tw == 1
+                    acc = acc + (sc * (p.sx[g] * sums[o].to_f32() + cx[g]) + bi * p.xs[g])
+                else
+                    s := sums[o] + sums[o + 1] * 256 + sums[o + 2] * 65536
+                    acc = acc + (sc * p.sx[g] * s.to_f32() + bi * p.xs[g])
                 at += 2
                 o += tw
             if m.bias.len() > 0
@@ -753,10 +1106,15 @@ fn rows32(mut out List[f32], d bytes, m QLin, bf List[float], p Pk32)
             out.push(acc)
         a = b
 
-fn rms32(x List[f32], w List[f32], eps f32) List[f32]
+## RMSNorm of the f32 profile: `mode` 0 adds the squares in order, 1 in the
+## order of `dot32` (std.gpu.25).
+fn rms32(x List[f32], w List[f32], eps f32, mode int) List[f32]
     mut ss := 0.0.to_f32()
-    for v in x
-        ss = ss + v * v
+    if mode == 1
+        ss = gdec.dot32(x, x)
+    else
+        for v in x
+            ss = ss + v * v
     k := 1.0.to_f32() / (ss / x.len().to_f32() + eps).sqrt()
     [x[i] * k * w[i] for i in 0..x.len()]
 
@@ -770,8 +1128,10 @@ fn rope32(mut v List[f32], nh int, hd int, cs List[f32], sn List[f32])
             v[b + i] = a * cs[i] - c * sn[i]
             v[b + i + half] = c * cs[i] + a * sn[i]
 
-## Query head `h` of `q` over `n` positions of a half-precision cache (`Ops32.attn_fast`).
-fn head32(q List[f32], n int, kh bytes, vp bytes, h int, cfg Config) List[f32]
+## Query head `h` of `q` over `n` positions of a half-precision cache
+## (`Ops32.attn_fast`); `sm` 1 takes the softmax's sum in the 16-lane order
+## (`Kernels32.attn_softmax16`, std.gpu.21).
+fn head32(q List[f32], n int, kh bytes, vp bytes, h int, cfg Config, sm int) List[f32]
     kvh := h / (cfg.n_heads / cfg.n_kv)
     hd := cfg.hd
     nkv := cfg.n_kv
@@ -792,6 +1152,8 @@ fn head32(q List[f32], n int, kh bytes, vp bytes, h int, cfg Config) List[f32]
         e := gdec.exp32(sc[t] - mx)
         sc[t] = e
         sum = sum + e
+    if sm == 1
+        sum = gdec.dot32(sc, [1.0.to_f32() for _t in 0..n])
     mut wt := [sc[t] / sum for t in 0..n]
     while wt.len() % 16 != 0
         wt.push(zero)
@@ -808,11 +1170,14 @@ fn head32(q List[f32], n int, kh bytes, vp bytes, h int, cfg Config) List[f32]
     out
 
 ## Layer `li` in the f32 profile at position `kv.n` (its keys and values join
-## the cache): the expressions of AIL's `tlayer_cpu`.
+## the cache): the expressions of AIL's `tlayer_cpu`, the RMSNorm in mode `rm`
+## and the softmax's sum in order `sm`.
 fn layer32(
     m Model,
     li int,
     planes int,
+    rm int,
+    sm int,
     x List[f32],
     mut kv K32,
     cs List[f32],
@@ -824,7 +1189,7 @@ fn layer32(
     dim := cfg.dim
     one := 1.0.to_f32()
     eps := cfg.eps.to_f32()
-    h := rms32(x, to32(l.ln1), eps)
+    h := rms32(x, to32(l.ln1), eps, rm)
     p1 := pack32(h, cfg.group, planes)
     mut qkv := List[f32]()
     rows32(mut qkv, m.d, l.q, m.bf, p1)
@@ -838,11 +1203,11 @@ fn layer32(
     n := kv.kh[li].len() / (2 * w)
     kh := bytes.from_list(kv.kh[li])
     vp := bytes.from_list(kv.vp[li])
-    att := [head32(qkv, n, kh, vp, hh, cfg) for hh in 0..cfg.n_heads].flatten()
+    att := [head32(qkv, n, kh, vp, hh, cfg, sm) for hh in 0..cfg.n_heads].flatten()
     mut o := List[f32]()
     rows32(mut o, m.d, l.o, m.bf, pack32(att, cfg.group, planes))
     x2 := [x[i] + o[i] for i in 0..dim]
-    h2 := rms32(x2, to32(l.ln2), eps)
+    h2 := rms32(x2, to32(l.ln2), eps, rm)
     p2 := pack32(h2, cfg.group, planes)
     mut g := List[f32]()
     rows32(mut g, m.d, l.gate, m.bf, p2)
@@ -863,18 +1228,21 @@ struct Tok32
 fn rope_tables32(m Model, pos int)(List[f32], List[f32])
     (to32([(pos.to_float() * f).cos() for f in m.inv_freq]), to32([(pos.to_float() * f).sin() for f in m.inv_freq]))
 
-## Token `tok` at position `kv.n` in the f32 profile, form `v`, on the CPU.
-fn tok32_cpu(m Model, v TokVar, mut kv K32, tok int, head bool) Tok32
+## Token `tok` at position `kv.n` in the f32 profile, form `v`, on the CPU: a
+## decode token, or with `prompt` a token of a prompt block (`tv_sm`).
+fn tok32_cpu(m Model, v TokVar, mut kv K32, tok int, head bool, prompt bool) Tok32
     cs, sn := rope_tables32(m, kv.n)
+    rm := tv_rm(v)
+    sm := tv_sm(v, prompt)
     mut x := to32(dequant_row(m.d, m.embed, m.bf, tok))
     mut outs := List[List[f32]]()
     for li in 0..m.cfg.n_layers
-        x = layer32(m, li, v.planes, x, mut kv, cs, sn)
+        x = layer32(m, li, v.planes, rm, sm, x, mut kv, cs, sn)
         outs.push(x)
     kv.n += 1
     if not head
         return Tok32(outs: outs, logits: [])
-    hn := rms32(x, to32(m.norm), m.cfg.eps.to_f32())
+    hn := rms32(x, to32(m.norm), m.cfg.eps.to_f32(), rm)
     mut lg := List[f32]()
     rows32(mut lg, m.d, m.head, m.bf, pack32(hn, m.cfg.group, v.planes))
     Tok32(outs: outs, logits: lg)
@@ -887,20 +1255,45 @@ fn argmax32(xs List[f32]) int
             best = i
     best
 
+## A prompt block on the CPU reference: `toks` at positions `kv.n ..`, the
+## logits of the last with `head`; `outs[li]` is layer `li`'s output of every
+## token, token-major, as the device's `pre.outs[li]`.
+struct Blk32
+    outs List[List[f32]]
+    logits List[f32]
+
+fn blk32_cpu(m Model, v TokVar, mut kv K32, toks List[int], head bool) Blk32
+    mut outs := [List[f32]() for _l in 0..m.cfg.n_layers]
+    mut lg := List[f32]()
+    for i in 0..toks.len()
+        r := tok32_cpu(m, v, mut kv, toks[i], head and i + 1 == toks.len(), true)
+        for li in 0..outs.len()
+            outs[li].extend(r.outs[li])
+        lg = r.logits
+    Blk32(outs: outs, logits: lg)
+
 # ---- The device ----
+
+## Pipelines compiled when a plan first names them (`block_u4i8` for each
+## product's lanes and rows).
+struct PipeBox
+    m Map[str, gpu.Pipeline]
 
 ## The plan on a device: its buffers and the pipelines its kernels name.
 struct TDev
     dev gpu.Device
     plan TPlan
     bufs List[gpu.Buffer]
-    pipes Map[str, gpu.Pipeline]
+    pipes ref PipeBox
     upload_ms int
 
-## What the cache holds: the ids of its positions in order (a request that
-## starts with them feeds only the rest), and in the CPU mode the CPU's cache.
+## What the cache holds: the ids of its positions in order, how many of the
+## first of them a prompt block wrote (`fed`; the rest are decode tokens), and
+## in the CPU mode the CPU's cache. A request that starts with them feeds only
+## the rest (`tok_feed`).
 struct TokState
     ids List[int]
+    fed int
     kv K32
 
 ## `--gpu-token f32`: the form, the device (`none`: the CPU reference runs in
@@ -911,8 +1304,8 @@ pub struct DTok
     st ref TokState
     pub maxn int
 
-## The time of a token: writing its inputs, the device (the jobs and the wait),
-## reading back.
+## The time of a token or a block: writing its inputs, the device (the jobs
+## and the wait), reading back.
 pub struct TTimes
     pub up int
     pub gpu int
@@ -922,11 +1315,13 @@ fn no_times() TTimes
     TTimes(up: 0, gpu: 0, read: 0)
 
 ## The pipeline of every kernel a plan names, from the compiled libraries of
-## the f32 profile, and `block_u4i8`'s for each product's shape.
-fn tok_pipes(dev gpu.Device, p TPlan) Map[str, gpu.Pipeline] ! Fail
+## the f32 profile and of prefill (`block_u4i8` is compiled when first used).
+fn tok_pipes(dev gpu.Device) Map[str, gpu.Pipeline] ! Fail
     o32 := gdec.open32(dev) else err
         return gerr(err)
     k32 := glay.open32(dev) else err
+        return gerr(err)
+    pf := glay.open_prefill(dev) else err
         return gerr(err)
     mut pipes := Map[str, gpu.Pipeline]()
     pipes["rms_f32"] = o32.rms_p
@@ -944,34 +1339,46 @@ fn tok_pipes(dev gpu.Device, p TPlan) Map[str, gpu.Pipeline] ! Fail
     pipes["rms_pack_f32"] = k32.rms_pack_p
     pipes["swiglu_pack_f32"] = k32.swiglu_pack_p
     pipes["attn_sum_pack_f32"] = k32.sum_pack_p
-    pipes["fold_rows_f32"] = k32.fold_rows_p
     pipes["rope_qkv_f32"] = k32.rope_qkv_p
-    l0 := p.lays[0]
-    tw := if p.var.planes == 1 then 1 else 4
-    for mt in [l0.qkv, l0.o, l0.gu, l0.down, p.head]
-        key := "u4i8 {tw} {mt.rows}"
-        if (mt.group / 2) % 16 == 0
-            if not pipes.contains(key)
-                fp := dev.u4i8_pipeline_fast(tw, mt.rows) else err
-                    return gerr(err)
-                pipes[key] = fp
-        elif not pipes.contains("u4i8")
-            up := dev.u4i8_pipeline() else err
-                return gerr(err)
-            pipes["u4i8"] = up
+    pipes["attn_blocks4_f32"] = k32.blocks4_p
+    pipes["attn_softmax16_f32"] = k32.softmax16_p
+    for slot in 0..k32.product_ps.len()
+        pipes["product_u4i8_f32_c{32 << slot}"] = k32.product_ps[slot]
+    pipes["rms_tok_f32"] = pf.rms_p
+    pipes["pack_tok_f32"] = pf.pack_p
+    pipes["fold_tok_f32"] = pf.fold_p
+    pipes["rope_tok_f32"] = pf.rope_p
+    pipes["kv_append_tok_f32"] = pf.kv_p
+    pipes["attn_scores_tok_f32"] = pf.scores_p
+    pipes["attn_softmax_tok_f32"] = pf.softmax_p
+    pipes["attn_blocks_tok_f32"] = pf.blocks_p
+    pipes["attn_sum_tok_f32"] = pf.asum_p
+    pipes["swiglu_tok_f32"] = pf.swiglu_p
     pipes
 
-## The job of a step on the device. A product takes the fastest measured kernel
-## (`u4i8_fast_job`, std.gpu.9) where its groups allow, as AIL's layer.ail does.
-fn tjob(td TDev, s TStep) gpu.Job
+## The job of a step on the device. A product's integer sums take the fastest
+## measured kernel (`u4i8_fast_job`, std.gpu.9) where its groups allow, as AIL's
+## layer.ail does, compiled the first time its lanes and rows are seen.
+fn tjob(td TDev, s TStep) gpu.Job ! Fail
     sb := [td.bufs[i] for i in s.bufs]
     if s.kernel == "u4i8"
         tw := s.consts[4]
         rows := s.n / (s.consts[3] * tw)
         r0 := s.consts[2]
-        if s.consts[1] % 16 == 0
+        fast := s.consts[1] % 16 == 0
+        key := if fast then "u4i8 {tw} {rows}" else "u4i8"
+        if not td.pipes.m.contains(key)
+            if fast
+                fp := td.dev.u4i8_pipeline_fast(tw, rows) else err
+                    return gerr(err)
+                td.pipes.m[key] = fp
+            else
+                up := td.dev.u4i8_pipeline() else err
+                    return gerr(err)
+                td.pipes.m[key] = up
+        if fast
             return gpu.u4i8_fast_job(
-                td.pipes["u4i8 {tw} {rows}"],
+                td.pipes.m[key],
                 sb[0],
                 sb[1],
                 sb[2],
@@ -982,7 +1389,7 @@ fn tjob(td TDev, s TStep) gpu.Job
                 tw,
             )
         return gpu.u4i8_job(
-            td.pipes["u4i8"],
+            td.pipes.m[key],
             sb[0],
             sb[1],
             sb[2],
@@ -992,7 +1399,13 @@ fn tjob(td TDev, s TStep) gpu.Job
             r0 + rows,
             tw,
         )
-    gpu.Job(p: td.pipes[s.kernel], bufs: sb, consts: s.consts, n: s.n, tg: s.tg)
+    gpu.Job(p: td.pipes.m[s.kernel], bufs: sb, consts: s.consts, n: s.n, tg: s.tg)
+
+fn tjobs(td TDev, ss List[TStep]) List[gpu.Job] ! Fail
+    mut jobs := List[gpu.Job]()
+    for s in ss
+        jobs.push(tjob(td, s)?)
+    jobs
 
 ## Opens the device and uploads model `m` for form `v`: every buffer of the
 ## plan, one at a time.
@@ -1000,9 +1413,9 @@ fn tdev_open(m Model, v TokVar, maxn int) TDev ! Fail
     dev := gpu.open() else err
         return gerr(err)
     if dev.vulkan()
-        return Fail(msg: "{dev.name()} is a Vulkan device, and the f32 profile's kernels (std.gpu.20, std.gpu.25) are Metal only at this AIL")
+        return Fail(msg: "{dev.name()} is a Vulkan device, and the f32 profile's kernels (std.gpu.20, std.gpu.25, std.gpu.27) are Metal only at this AIL")
     t0 := time.mono_ns()
-    mut plan := tok_plan(m, v, maxn, new_k32(m))?
+    mut plan := tok_plan(m, v, maxn, new_k32(m), PF_BLOCK)?
     mut bufs := List[gpu.Buffer]()
     for i in 0..plan.bufs.len()
         b := plan.bufs[i]
@@ -1023,8 +1436,14 @@ fn tdev_open(m Model, v TokVar, maxn int) TDev ! Fail
             bufs.push(up)
         plan.bufs[i].init = b""
         plan.bufs[i].ranges = []
-    pipes := tok_pipes(dev, plan)?
-    TDev(dev: dev, plan: plan, bufs: bufs, pipes: pipes, upload_ms: (time.mono_ns() - t0) / 1000000)
+    pipes := tok_pipes(dev)?
+    TDev(
+        dev: dev,
+        plan: plan,
+        bufs: bufs,
+        pipes: ref PipeBox(m: pipes),
+        upload_ms: (time.mono_ns() - t0) / 1000000,
+    )
 
 ## What a token gives back: with `want` 2 every logit, with 1 the argmax (the
 ## other logits `-inf`; `logits[tok]` is 0.0), with 0 nothing (a prompt token).
@@ -1033,21 +1452,9 @@ struct TokOut
     tok int
     t TTimes
 
-## Token `tok` at position `pos` on the device.
-fn tdev_token(m Model, td TDev, tok int, pos int, want int) TokOut ! Fail
-    if pos >= td.plan.maxn
-        return Fail(msg: "the device cache holds {td.plan.maxn} positions")
-    t0 := time.mono_ns()
+## The logits or the token of the plan's head after a run (`want` as in `TokOut`).
+fn tdev_read(td TDev, want int, t0 int, t1 int, t2 int) TokOut ! Fail
     p := td.plan
-    cs, sn := rope_tables32(m, pos)
-    td.bufs[p.x].write_f32(to64(to32(dequant_row(m.d, m.embed, m.bf, tok))))
-    td.bufs[p.cs].write_f32(to64(cs))
-    td.bufs[p.sn].write_f32(to64(sn))
-    jobs := [tjob(td, s) for s in p.steps(m.cfg, pos, want > 0)]
-    t1 := time.mono_ns()
-    td.dev.run_all(jobs) else err
-        return gerr(err)
-    t2 := time.mono_ns()
     vocab := p.head.rows
     if want == 0
         return TokOut(logits: [], tok: -1, t: TTimes(up: t1 - t0, gpu: t2 - t1, read: 0))
@@ -1063,6 +1470,66 @@ fn tdev_token(m Model, td TDev, tok int, pos int, want int) TokOut ! Fail
     t3 := time.mono_ns()
     TokOut(logits: ys, tok: argmax(ys), t: TTimes(up: t1 - t0, gpu: t2 - t1, read: t3 - t2))
 
+## Token `tok` at position `pos` on the device.
+fn tdev_token(m Model, td TDev, tok int, pos int, want int) TokOut ! Fail
+    if pos >= td.plan.maxn
+        return Fail(msg: "the device cache holds {td.plan.maxn} positions")
+    t0 := time.mono_ns()
+    p := td.plan
+    cs, sn := rope_tables32(m, pos)
+    td.bufs[p.x].write_f32(to64(to32(dequant_row(m.d, m.embed, m.bf, tok))))
+    td.bufs[p.cs].write_f32(to64(cs))
+    td.bufs[p.sn].write_f32(to64(sn))
+    jobs := tjobs(td, p.steps(m.cfg, pos, want > 0))?
+    t1 := time.mono_ns()
+    td.dev.run_all(jobs) else err
+        return gerr(err)
+    t2 := time.mono_ns()
+    tdev_read(td, want, t0, t1, t2)
+
+## One prompt block of `toks` (at most the plan's block) at positions `pos0 ..`
+## on the device, the head on the last token with `want` > 0.
+fn tdev_block(m Model, td TDev, toks List[int], pos0 int, want int) TokOut ! Fail
+    requires toks.len() >= 1 and toks.len() <= td.plan.pre.block
+    p := td.plan
+    if pos0 + toks.len() > p.maxn
+        return Fail(msg: "the device cache holds {p.maxn} positions")
+    t0 := time.mono_ns()
+    mut xs := List[float]()
+    mut css := List[float]()
+    mut sns := List[float]()
+    for i in 0..toks.len()
+        xs.extend(to64(to32(dequant_row(m.d, m.embed, m.bf, toks[i]))))
+        cs, sn := rope_tables32(m, pos0 + i)
+        css.extend(to64(cs))
+        sns.extend(to64(sn))
+    td.bufs[p.pre.x].write_f32(xs)
+    td.bufs[p.pre.cs].write_f32(css)
+    td.bufs[p.pre.sn].write_f32(sns)
+    jobs := tjobs(td, p.pf_steps(m.cfg, pos0, toks.len(), want > 0))?
+    t1 := time.mono_ns()
+    td.dev.run_all(jobs) else err
+        return gerr(err)
+    t2 := time.mono_ns()
+    tdev_read(td, want, t0, t1, t2)
+
+## `toks` at positions `pos0 ..` on the device in prompt blocks (`pf_take`),
+## the head on the last token with `want` > 0; the times are the blocks' sums.
+fn tdev_prefill(m Model, td TDev, toks List[int], pos0 int, want int) TokOut ! Fail
+    requires toks.len() >= 1
+    if pos0 + toks.len() > td.plan.maxn
+        return Fail(msg: "the device cache holds {td.plan.maxn} positions")
+    mut at := 0
+    mut t := no_times()
+    mut out := TokOut(logits: [], tok: -1, t: no_times())
+    while at < toks.len()
+        n := td.plan.pf_take(m.cfg, pos0 + at, toks.len() - at)
+        last := at + n == toks.len()
+        out = tdev_block(m, td, toks[at..at + n], pos0 + at, if last then want else 0)?
+        t = TTimes(up: t.up + out.t.up, gpu: t.gpu + out.t.gpu, read: t.read + out.t.read)
+        at += n
+    TokOut(logits: out.logits, tok: out.tok, t: t)
+
 ## Token `tok` at position `pos` through `--gpu-token`: on the device, or on
 ## the CPU reference in the CPU mode (whose cache must hold `pos` positions).
 fn dtok_token(m Model, dt DTok, tok int, pos int, want int) TokOut ! Fail
@@ -1072,7 +1539,25 @@ fn dtok_token(m Model, dt DTok, tok int, pos int, want int) TokOut ! Fail
     if kv.n != pos
         k32_cut(mut kv, pos, m.cfg.n_kv * m.cfg.hd)
     t0 := time.mono_ns()
-    r := tok32_cpu(m, dt.var, mut kv, tok, want > 0)
+    r := tok32_cpu(m, dt.var, mut kv, tok, want > 0, false)
+    dt.st.kv = kv
+    t1 := time.mono_ns()
+    if want == 0
+        return TokOut(logits: [], tok: -1, t: TTimes(up: 0, gpu: t1 - t0, read: 0))
+    ys := to64(r.logits)
+    TokOut(logits: ys, tok: argmax(ys), t: TTimes(up: 0, gpu: t1 - t0, read: 0))
+
+## Prompt tokens `toks` at positions `pos0 ..` through `--gpu-token`: device
+## blocks, or the CPU reference's prompt tokens (the same numbers, whatever the
+## blocks: std.gpu.27).
+fn dtok_prefill(m Model, dt DTok, toks List[int], pos0 int, want int) TokOut ! Fail
+    if td := dt.g
+        return tdev_prefill(m, td, toks, pos0, want)
+    mut kv := dt.st.kv
+    if kv.n != pos0
+        k32_cut(mut kv, pos0, m.cfg.n_kv * m.cfg.hd)
+    t0 := time.mono_ns()
+    r := blk32_cpu(m, dt.var, mut kv, toks, want > 0)
     dt.st.kv = kv
     t1 := time.mono_ns()
     if want == 0
@@ -1091,31 +1576,53 @@ fn first_bad_layer(td TDev, want Tok32, dim int) int
             return li
     -1
 
-## Tokens of the load-time check: three made-up ids, positions 0 to 2.
-CHECK_TOKENS := [1, 2, 3]
+## The first layer whose block output (`n` tokens) is not the CPU's, or -1.
+fn first_bad_block_layer(td TDev, want Blk32, n int, dim int) int
+    for li in 0..td.plan.lays.len()
+        if not same32(td.bufs[td.plan.pre.outs[li]].read_f32(n * dim), want.outs[li])
+            return li
+    -1
 
-## Runs `CHECK_TOKENS` through the device and the CPU reference from an empty
-## cache: every layer's output, every logit and the argmax must be the CPU's,
-## bit for bit. "" when they are, else what differed.
+## The load-time check: prompt blocks and decode tokens from an empty cache,
+## each a list of ids; a block of one id is a decode token. Positions 0 to 5:
+## a block of two (an empty cache), a decode token reading it, a block of two
+## after it (a cache filled by both), a decode token.
+CHECK_RUNS := [[1, 2], [3], [4, 5], [6]]
+
+## Runs `CHECK_RUNS` through the device and the CPU reference: every layer's
+## output (every token of a block), every logit and the argmax must be the
+## CPU's, bit for bit. "" when they are, else what differed.
 fn tdev_check(m Model, td TDev, v TokVar) str
     mut kv := new_k32(m)
-    for pos in 0..CHECK_TOKENS.len()
-        tok := CHECK_TOKENS[pos]
-        want := tok32_cpu(m, v, mut kv, tok, true)
-        got := tdev_token(m, td, tok, pos, 2) else err
-            return err.msg
-        bad := first_bad_layer(td, want, m.cfg.dim)
-        if bad >= 0
-            return "layer {bad}'s output differs from the CPU's at position {pos}"
-        if not same32(got.logits, want.logits)
-            return "the logits differ from the CPU's at position {pos}"
-        r := td.bufs[td.plan.tok].read_i32(1)[0]
-        if r != argmax32(want.logits)
-            return "the argmax differs from the CPU's at position {pos}"
+    mut pos := 0
+    for run in CHECK_RUNS
+        if run.len() == 1
+            want := tok32_cpu(m, v, mut kv, run[0], true, false)
+            got := tdev_token(m, td, run[0], pos, 2) else err
+                return err.msg
+            bad := first_bad_layer(td, want, m.cfg.dim)
+            if bad >= 0
+                return "layer {bad}'s output differs from the CPU's at position {pos}"
+            if not same32(got.logits, want.logits)
+                return "the logits differ from the CPU's at position {pos}"
+            if td.bufs[td.plan.tok].read_i32(1)[0] != argmax32(want.logits)
+                return "the argmax differs from the CPU's at position {pos}"
+        else
+            want := blk32_cpu(m, v, mut kv, run, true)
+            got := tdev_block(m, td, run, pos, 2) else err
+                return err.msg
+            bad := first_bad_block_layer(td, want, run.len(), m.cfg.dim)
+            if bad >= 0
+                return "layer {bad}'s output of the prompt block at positions {pos} to {pos + run.len() - 1} differs from the CPU's"
+            if not same32(got.logits, want.logits)
+                return "the logits after the prompt block at positions {pos} to {pos + run.len() - 1} differ from the CPU's"
+            if td.bufs[td.plan.tok].read_i32(1)[0] != argmax32(want.logits)
+                return "the argmax after the prompt block at positions {pos} to {pos + run.len() - 1} differs from the CPU's"
+        pos += run.len()
     ""
 
 ## Turns `--gpu-token f32` (`f32-fused`, `f32-plain`) on for `m`: uploads the
-## model, checks `CHECK_TOKENS` against the f32 profile on the CPU bit for bit,
+## model, checks `CHECK_RUNS` against the f32 profile on the CPU bit for bit,
 ## and keeps the device only if every number is the CPU's. The text says what
 ## happened. `AIL_LLM_TOKEN_CPU=1` runs the CPU reference in the device's place
 ## (slow; for checking the profile's numbers where there is no Metal).
@@ -1123,12 +1630,9 @@ pub fn use_gpu_token(mut m Model, name str) str
     v0 := tok_variant(name) else
         return "--gpu-token takes f32, f32-fused or f32-plain; decoding stays on the CPU's exact path"
     mut v := v0
-    why := tok_fits(m, v)
-    if why != ""
-        return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
     mut note := ""
     if v.fused and m.bf[0x3f80] == 1.0
-        # fold_rows_f32 reads half-precision scales only (std.gpu.21): the
+        # Kernels32.product takes half-precision scales (std.gpu.21): the
         # bfloat16 ones go up as the same values in halves, when they all are.
         _, hwhy := tok_halves(m)
         if hwhy == ""
@@ -1136,8 +1640,20 @@ pub fn use_gpu_token(mut m Model, name str) str
         else
             v = TokVar(name: "plain", fused: false, planes: 3)
             note = " ({hwhy}: the plain form runs)"
+    plain := TokVar(name: "plain", fused: false, planes: 3)
+    if v.fused and tok_fits(m, v) != "" and tok_fits(m, plain) == ""
+        note = " ({tok_fits(m, v)}: the plain form runs)"
+        v = plain
+    why := tok_fits(m, v)
+    if why != ""
+        return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
     if (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
-        m.dtok = DTok(var: v, g: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
+        m.dtok = DTok(
+            var: v,
+            g: none,
+            st: ref TokState(ids: [], fed: 0, kv: new_k32(m)),
+            maxn: TOK_CTX,
+        )
         # The reference reads the bfloat16 originals: the same values.
         cn := if note.starts_with(" (bfloat16") then " (bfloat16 scales and biases all exactly halves: a device would take them converted)" else note
         return "--gpu-token {name}: the f32 profile ({v.name}) on the CPU reference, no device (AIL_LLM_TOKEN_CPU=1){cn}; not the exact path's numbers"
@@ -1146,31 +1662,38 @@ pub fn use_gpu_token(mut m Model, name str) str
     bad := tdev_check(m, td, v)
     if bad != ""
         return "--gpu-token {name}: {bad}; decoding stays on the CPU's exact path"
-    m.dtok = DTok(var: v, g: td, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
+    m.dtok = DTok(var: v, g: td, st: ref TokState(ids: [], fed: 0, kv: new_k32(m)), maxn: TOK_CTX)
     # The device holds its own halves: the CPU's copies (`set_bf16_fold`) go,
     # so the scales are not held twice; a fallback to the CPU folds in AIL
     # (the same bits).
     _ := set_bf16_fold(mut m, false, false)
-    "--gpu-token {name} on {td.dev.name()} (Metal): f32 profile, {v.name} form, uploaded in {td.upload_ms} ms, {CHECK_TOKENS.len()} tokens the same bits as the f32 profile on the CPU{note}; not the exact path's numbers"
+    "--gpu-token {name} on {td.dev.name()} (Metal): f32 profile, {v.name} form, prompts in blocks of up to {td.plan.pre.block} tokens, uploaded in {td.upload_ms} ms, {CHECK_RUNS.len()} prompt blocks and tokens the same bits as the f32 profile on the CPU{note}; not the exact path's numbers"
 
 # ---- Generation ----
 
 ## Feeds `ids` (at least one) through `--gpu-token`, reusing the positions the
-## cache already holds for a common prefix, one token a run with the head only
-## on the last (a prompt of P new tokens costs P layer passes). `want` as in
-## `TokOut`. Returns the logits after the last and how many ids were reused.
+## cache already holds for a common prefix; the rest go in prompt blocks
+## (`Prefill32`), the head only on the last. In the fused forms only positions
+## a prompt block wrote are reused: a decode token's keys and values have the
+## 16-lane softmax's numbers, which a prompt block does not give (`tv_sm`), so
+## a request gets the bits of a fresh run whatever came before. The plain
+## form's prompt and decode numbers are the same, and every position is
+## reused. `want` as in `TokOut`. Returns the logits after the last and how
+## many ids were reused.
 pub fn tok_feed(m Model, dt DTok, ids List[int], want int)(List[float], int) ! Fail
     requires ids.len() > 0
     mut keep := common_prefix(dt.st.ids, ids)
+    if tv_sm(dt.var, false) != tv_sm(dt.var, true)
+        keep = keep.min(dt.st.fed)
     if keep == ids.len()
         keep -= 1
     if ids.len() > dt.maxn
         return Fail(msg: "the prompt is longer than the device cache ({dt.maxn} positions)")
     dt.st.ids = ids[0..keep]
-    mut out := TokOut(logits: [], tok: -1, t: no_times())
-    for pos in keep..ids.len()
-        out = dtok_token(m, dt, ids[pos], pos, if pos + 1 == ids.len() then want else 0)?
-        dt.st.ids = ids[0..pos + 1]
+    dt.st.fed = keep
+    out := dtok_prefill(m, dt, ids[keep..], keep, want)?
+    dt.st.ids = ids
+    dt.st.fed = ids.len()
     (out.logits, keep)
 
 ## What to read back for sampling options `s`: the argmax alone for greedy
@@ -1296,29 +1819,38 @@ fn top_gap(xs List[float]) float
             second = xs[i]
     xs[t] - second
 
+## The largest difference of a logit of `got` from `exact`, and the largest
+## |exact logit|.
+fn logit_gap(got List[float], exact List[float])(float, float)
+    mut d := 0.0
+    mut top := 0.0
+    for i in 0..exact.len()
+        d = d.max((got[i] - exact[i]).abs())
+        top = top.max(exact[i].abs())
+    (d, top)
+
 ## The quality of the f32 profile against the exact path over the prompt
 ## `ids`, each token fed to both: the largest difference of a logit against the
 ## largest |exact logit| at any position, and at how many positions the largest
 ## logit is the same row (where it is not, the exact path's own margin between
-## its top two). The f32 numbers come from `dt` (the device, or the CPU
-## reference).
+## its top two). Then the prompt fed in prompt blocks: the last token's logits
+## against the exact path's. The f32 numbers come from `dt` (the device, or
+## the CPU reference).
 fn tok_quality(m Model, dt DTok, ids List[int]) List[str] ! Fail
     mut c := new_cache(m)
     mut worst := 0.0
     mut worst_rel := 0.0
     mut same := 0
     mut gaps := List[str]()
+    mut exact := List[float]()
     dt.st.ids = []
+    dt.st.fed = 0
     for pos in 0..ids.len()
         tok := ids[pos]
-        exact := step(m, mut c, tok)
+        exact = step(m, mut c, tok)
         got := dtok_token(m, dt, tok, pos, 2)?
         dt.st.ids.push(tok)
-        mut d := 0.0
-        mut top := 0.0
-        for i in 0..exact.len()
-            d = d.max((got.logits[i] - exact[i]).abs())
-            top = top.max(exact[i].abs())
+        d, top := logit_gap(got.logits, exact)
         worst = worst.max(d)
         worst_rel = worst_rel.max(d / top.max(1.0e-30))
         if argmax(got.logits) == argmax(exact)
@@ -1327,14 +1859,21 @@ fn tok_quality(m Model, dt DTok, ids List[int]) List[str] ! Fail
             gaps.push("{pos} ({top_gap(exact):.3})")
     n := ids.len()
     other := if gaps.is_empty() then "" else "; other top token at positions {gaps.join(", ")} (the exact path's margin between its top two)"
-    ["f32 token ({dt.var.name}) against the exact path over a {n}-token prompt: largest logit difference {worst:.5} ({worst_rel:.2e} of the largest |logit|); same top token at {same} of {n} positions{other}"]
+    mut lines := ["f32 token ({dt.var.name}) against the exact path over a {n}-token prompt, one decode token a position: largest logit difference {worst:.5} ({worst_rel:.2e} of the largest |logit|); same top token at {same} of {n} positions{other}"]
+    blk := dtok_prefill(m, dt, ids, 0, 2)?
+    dt.st.ids = ids
+    dt.st.fed = ids.len()
+    bd, btop := logit_gap(blk.logits, exact)
+    lines.push("f32 prompt blocks ({dt.var.name}) over the same prompt: the last token's largest logit difference from the exact path {bd:.5} ({(bd / btop.max(1.0e-30)):.2e} of the largest |logit|); same top token: {if argmax(blk.logits) == argmax(exact) then "yes" else "no"}")
+    lines
 
-## `ail-llm kernels MODEL --gpu-token f32`: the quality line over the prompt
-## `ids` (`tok_quality`), and the time of a token on the device at
-## positions 64, 255 and 1023 (the cache's earlier positions hold whatever is
-## there: the time does not depend on the numbers), split into writing the
-## inputs, the device and reading back, for the greedy token and with every
-## logit read back, beside the CPU's exact token at the same positions.
+## `ail-llm kernels MODEL --gpu-token f32`: the quality lines over the prompt
+## `ids` (`tok_quality`), the time of a token on the device at positions 64,
+## 255 and 1023 (the cache's earlier positions hold whatever is there: the time
+## does not depend on the numbers), split into writing the inputs, the device
+## and reading back, for the greedy token and with every logit read back,
+## beside the CPU's exact token at the same positions; then a prompt of 16, 64
+## and 128 tokens fed in prompt blocks from position 0.
 pub fn bench_tok(m Model, reps int, ids List[int]) List[str]
     dt := m.dtok else
         return ["f32 token (--gpu-token f32): not run: see the --gpu-token line above"]
@@ -1343,11 +1882,12 @@ pub fn bench_tok(m Model, reps int, ids List[int]) List[str]
         return ["f32 token: failed: {err.msg}"]
     lines.extend(q)
     dt.st.ids = []
+    dt.st.fed = 0
     td := dt.g else
         lines.push("f32 token on the device: not run (the CPU reference runs in its place)")
         return lines
     p := td.plan
-    lines.push("f32 token ({p.var.name}) on {td.dev.name()}: {p.steps(m.cfg, 0, true).len()} dispatches in one command buffer, uploaded in {td.upload_ms} ms")
+    lines.push("f32 token ({p.var.name}) on {td.dev.name()}: {p.steps(m.cfg, 0, true).len()} dispatches in one command buffer ({p.steps(m.cfg, 0, false).len() / p.lays.len()} a layer), uploaded in {td.upload_ms} ms")
     for pos in [64, 255, 1023]
         if pos >= p.maxn
             continue
@@ -1371,36 +1911,50 @@ pub fn bench_tok(m Model, reps int, ids List[int]) List[str]
         total := g.up + g.gpu + g.read
         tps := 1000000000.0 / total.max(1).to_float()
         lines.push("f32 token at position {pos}: greedy {ms3(total)} ms = upload {ms3(g.up)} + GPU {ms3(g.gpu)} + read back {ms3(g.read)} ({tps:.1} tok/s); every logit read back {ms3(a.up + a.gpu + a.read)} ms (read back {ms3(a.read)}); CPU exact token {ms3(cpu)} ms")
-    # A prompt token: no head.
+    # A prompt token one at a time: the decode plan without the head.
     mut feed_ns := 1000000000000
     for _r in 0..3
         r := tdev_token(m, td, 100, 255.min(p.maxn - 1), 0) else err
             return lines.concat(["f32 prompt token: failed: {err.msg}"])
         feed_ns = feed_ns.min(r.t.up + r.t.gpu)
-    lines.push("f32 prompt token (no head) at position 255: {ms3(feed_ns)} ms: a prompt is fed one token a run, so P new prompt tokens cost about P times this")
+    lines.push("f32 prompt token one at a time (the decode plan, no head) at position 255: {ms3(feed_ns)} ms ({1000000000.0 / feed_ns.max(1).to_float():.1} tok/s)")
+    lines.push("f32 prompt blocks: up to {p.pre.block} tokens a block, {p.pf_steps(m.cfg, 0, 1, true).len()} dispatches a block ({p.pf_steps(m.cfg, 0, 1, false).len() / p.lays.len()} a layer)")
+    for n in [16, 64, 128]
+        if n > p.maxn
+            continue
+        toks := [100 + (7 * i) % 1000 for i in 0..n]
+        mut best := 1000000000000
+        mut bt := no_times()
+        for _r in 0..reps.min(5).max(2)
+            r := tdev_prefill(m, td, toks, 0, 1) else err
+                return lines.concat(["f32 prompt of {n} tokens: failed: {err.msg}"])
+            total := r.t.up + r.t.gpu + r.t.read
+            if total < best
+                best = total
+                bt = r.t
+        mut blocks := 0
+        mut at := 0
+        while at < n
+            at += p.pf_take(m.cfg, at, n - at)
+            blocks += 1
+        lines.push("f32 prompt of {n} tokens from position 0 in {blocks} block{if blocks == 1 then "" else "s"}, greedy head on the last: {ms3(best)} ms = upload {ms3(bt.up)} + GPU {ms3(bt.gpu)} + read back {ms3(bt.read)} ({n.to_float() * 1000000000.0 / best.max(1).to_float():.1} prompt tok/s)")
     dt.st.ids = []
+    dt.st.fed = 0
     lines
 
-# ---- The plan as a file, for AIL's tools/gpu/layer/replay.cpp ----
+# ---- The plans as files, for AIL's tools/gpu/layer/replay.cpp ----
 
-## Writes the plan of a token of form `v` at position `pos` (the first `pos`
-## made-up tokens fed by the CPU reference fill the cache) to `path`, with every
-## layer's output, the logits and the token of the CPU reference as the
-## expected buffers: AIL's `layer.ail dump` format (AILPLAN1), which
-## `replay FILE` runs with the kernels compiled as C++.
-pub fn tok_dump(m Model, v TokVar, pos int, path str) str ! Fail
-    why := tok_fits(m, v)
-    if why != ""
-        return Fail(msg: why)
-    mut kv := new_k32(m)
-    for t in 0..pos
-        _ := tok32_cpu(m, v, mut kv, 100 + t, false)
-    # Room for more positions than the token attends to, as at run time.
-    maxn := pos + 41
-    p := tok_plan(m, v, maxn, kv)?
-    tok := 100 + pos
-    cs, sn := rope_tables32(m, pos)
-    want := tok32_cpu(m, v, mut kv, tok, true)
+## Writes plan `p` to `path` in AIL's `layer.ail dump` format (AILPLAN1):
+## its buffers (those of `over` starting with the bytes given), the dispatches
+## `ss` and the expected buffers `ex`.
+fn write_plan(
+    path str,
+    m Model,
+    p TPlan,
+    over List[(int, bytes)],
+    ss List[TStep],
+    ex List[(int, bytes)],
+) ! Fail
     mut h := List[u8]()
     h.push_bytes(b"AILPLAN1")
     h.push_u32_le(p.bufs.len())
@@ -1408,14 +1962,11 @@ pub fn tok_dump(m Model, v TokVar, pos int, path str) str ! Fail
         return Fail(msg: "cannot write {path}: {err}")
     for i in 0..p.bufs.len()
         b := p.bufs[i]
-        data := if i == p.x
-            f32_bytes(to64(to32(dequant_row(m.d, m.embed, m.bf, tok))))
-        elif i == p.cs
-            f32_bytes(to64(cs))
-        elif i == p.sn
-            f32_bytes(to64(sn))
-        else
-            tbuf_bytes(b, m.d, p.halves)
+        mut data := tbuf_bytes(b, m.d, p.halves)
+        for o in over
+            oi, ob := o
+            if oi == i
+                data = ob
         mut l := List[u8]()
         l.push_u32_le(b.name.byte_len())
         l.push_bytes(b.name.to_bytes())
@@ -1425,7 +1976,6 @@ pub fn tok_dump(m Model, v TokVar, pos int, path str) str ! Fail
             return Fail(msg: "cannot write {path}: {err}")
         fs.append_bytes(path, data) else err
             return Fail(msg: "cannot write {path}: {err}")
-    ss := p.steps(m.cfg, pos, true)
     mut o := List[u8]()
     o.push_u32_le(ss.len())
     for s in ss
@@ -1439,13 +1989,6 @@ pub fn tok_dump(m Model, v TokVar, pos int, path str) str ! Fail
             o.push_i32_le(k)
         o.push_u32_le(s.n)
         o.push_u32_le(s.tg)
-    mut ex := List[(int, bytes)]()
-    for li in 0..p.lays.len()
-        ex.push((p.lays[li].out, f32_bytes(to64(want.outs[li]))))
-    ex.push((p.logits, f32_bytes(to64(want.logits))))
-    mut tb := List[u8]()
-    tb.push_i32_le(argmax32(want.logits))
-    ex.push((p.tok, bytes.from_list(tb)))
     o.push_u32_le(ex.len())
     for e in ex
         bi, want_b := e
@@ -1454,9 +1997,102 @@ pub fn tok_dump(m Model, v TokVar, pos int, path str) str ! Fail
         o.push_bytes(want_b)
     fs.append_bytes(path, bytes.from_list(o)) else err
         return Fail(msg: "cannot write {path}: {err}")
+
+fn i32_bytes(x int) bytes
+    mut tb := List[u8]()
+    tb.push_i32_le(x)
+    bytes.from_list(tb)
+
+## Writes the plan of a decode token of form `v` at position `pos` (the first
+## `pos` made-up tokens fed by the CPU reference as prompt tokens fill the
+## cache) to `path`, with every layer's output, the logits and the token of the
+## CPU reference as the expected buffers.
+pub fn tok_dump(m Model, v TokVar, pos int, path str) str ! Fail
+    why := tok_fits(m, v)
+    if why != ""
+        return Fail(msg: why)
+    mut kv := new_k32(m)
+    if pos > 0
+        _ := blk32_cpu(m, v, mut kv, [100 + t for t in 0..pos], false)
+    # Room for more positions than the token attends to, as at run time.
+    maxn := pos + 41
+    p := tok_plan(m, v, maxn, kv, 1)?
+    tok := 100 + pos
+    cs, sn := rope_tables32(m, pos)
+    want := tok32_cpu(m, v, mut kv, tok, true, false)
+    ss := p.steps(m.cfg, pos, true)
+    mut ex := List[(int, bytes)]()
+    for li in 0..p.lays.len()
+        ex.push((p.lays[li].out, f32_bytes(to64(want.outs[li]))))
+    ex.push((p.logits, f32_bytes(to64(want.logits))))
+    ex.push((p.tok, i32_bytes(argmax32(want.logits))))
+    over := [
+        (p.x, f32_bytes(to64(to32(dequant_row(m.d, m.embed, m.bf, tok))))),
+        (p.cs, f32_bytes(to64(cs))),
+        (p.sn, f32_bytes(to64(sn))),
+    ]
+    write_plan(path, m, p, over, ss, ex)?
     conv := if p.halves.is_empty() then "" else ", bfloat16 scales and biases converted to halves exactly"
     "{path}: the {v.name} token at position {pos}, {ss.len()} dispatches, {ex.len()} expected buffers (token {argmax32(want.logits)}){conv}"
 
+## Writes the plan of one prompt block of form `v`: `ntok` made-up tokens at
+## positions `pos0 ..` after `pos0` fed by the CPU reference, with every
+## layer's output of every token, the last token's logits and its argmax of
+## the CPU reference as the expected buffers.
+pub fn tok_dump_prefill(m Model, v TokVar, pos0 int, ntok int, path str) str ! Fail
+    why := tok_fits(m, v)
+    if why != ""
+        return Fail(msg: why)
+    mut kv := new_k32(m)
+    if pos0 > 0
+        _ := blk32_cpu(m, v, mut kv, [100 + t for t in 0..pos0], false)
+    maxn := pos0 + ntok + 41
+    p := tok_plan(m, v, maxn, kv, ntok)?
+    if p.pre.block < ntok
+        return Fail(msg: "a block holds {p.pre.block} tokens here")
+    toks := [100 + pos0 + t for t in 0..ntok]
+    want := blk32_cpu(m, v, mut kv, toks, true)
+    ss := p.pf_steps(m.cfg, pos0, ntok, true)
+    mut xs := List[float]()
+    mut css := List[float]()
+    mut sns := List[float]()
+    for i in 0..ntok
+        xs.extend(to64(to32(dequant_row(m.d, m.embed, m.bf, toks[i]))))
+        cs, sn := rope_tables32(m, pos0 + i)
+        css.extend(to64(cs))
+        sns.extend(to64(sn))
+    mut ex := List[(int, bytes)]()
+    for li in 0..p.lays.len()
+        ex.push((p.pre.outs[li], f32_bytes(to64(want.outs[li]))))
+    ex.push((p.logits, f32_bytes(to64(want.logits))))
+    ex.push((p.tok, i32_bytes(argmax32(want.logits))))
+    write_plan(
+        path,
+        m,
+        p,
+        [(p.pre.x, f32_bytes(xs)), (p.pre.cs, f32_bytes(css)), (p.pre.sn, f32_bytes(sns))],
+        ss,
+        ex,
+    )?
+    conv := if p.halves.is_empty() then "" else ", bfloat16 scales and biases converted to halves exactly"
+    "{path}: the {v.name} prompt block of {ntok} tokens at positions {pos0} to {pos0 + ntok - 1}, {ss.len()} dispatches, {ex.len()} expected buffers (token {argmax32(want.logits)}){conv}"
+
+## `kernels --dump-plan DIR`: for every form that applies to the model, the
+## decode token at position `pos` (`token-FORM.plan`) and a prompt block of 7
+## tokens at positions `pos ..` (`prefill-FORM.plan`). One line each.
+pub fn tok_dump_plans(m Model, dir str, pos int) List[str]
+    mut lines := List[str]()
+    for name in ["f32-plain", "f32-fused", "f32"]
+        v := tok_variant(name) else continue
+        said := tok_dump(m, v, pos, "{dir}/token-{v.name}.plan") else err
+            lines.push("{v.name}: not written: {err.msg}")
+            continue
+        lines.push(said)
+        said2 := tok_dump_prefill(m, v, pos, 7, "{dir}/prefill-{v.name}.plan") else err
+            lines.push("{v.name} prefill: not written: {err.msg}")
+            continue
+        lines.push(said2)
+    lines
 # ---- Tests ----
 
 ## A made-up model of 4-bit MLX weights with half-precision scales: `layers`
@@ -1579,7 +2215,7 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
         mut kv := new_k32(m)
         mut c := new_cache(m)
         for pos in 0..20
-            got := to64(tok32_cpu(m, v, mut kv, 5 + 3 * pos, true).logits)
+            got := to64(tok32_cpu(m, v, mut kv, 5 + 3 * pos, true, pos < 5).logits)
             want := step(m, mut c, 5 + 3 * pos)
             mut d := 0.0
             mut top := 0.0
@@ -1595,17 +2231,18 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
     v := TokVar(name: "t", fused: true, planes: 1)
     mut a := new_k32(m)
     for t in [7, 8, 9, 10, 11]
-        _ := tok32_cpu(m, v, mut a, t, false)
+        _ := tok32_cpu(m, v, mut a, t, false, true)
     k32_cut(mut a, 2, m.cfg.n_kv * m.cfg.hd)
-    x := tok32_cpu(m, v, mut a, 30, true)
+    x := tok32_cpu(m, v, mut a, 30, true, false)
     mut b := new_k32(m)
     for t in [7, 8]
-        _ := tok32_cpu(m, v, mut b, t, false)
-    y := tok32_cpu(m, v, mut b, 30, true)
+        _ := tok32_cpu(m, v, mut b, t, false, true)
+    y := tok32_cpu(m, v, mut b, 30, true, false)
     assert(same_bits(to64(x.logits), to64(y.logits)))
 
-## The plan has every form's dispatch count (24 a layer plain, 16 fused, as in
-## AIL's ADR 1369) and names only kernels the device path knows.
+## The plans have every form's dispatch count (a decode token 24 a layer and 5
+## for the head plain, 12 and 3 fused, as AIL's layer.ail `token`; a prompt
+## block 23 and 5) and name only kernels the device path knows.
 @test fn tok_plan_shape()
     m := test_model32(64, 2, 4, 2, 128, 96)
     known := [
@@ -1616,7 +2253,9 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
         "fold_f32",
         "attn_scores_f32",
         "attn_softmax_f32",
+        "attn_softmax16_f32",
         "attn_blocks_f32",
+        "attn_blocks4_f32",
         "attn_sum_f32",
         "argmax_f32",
         "pack_planes_f32",
@@ -1625,22 +2264,144 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
         "rms_pack_f32",
         "swiglu_pack_f32",
         "attn_sum_pack_f32",
-        "fold_rows_f32",
         "rope_qkv_f32",
+        "product_u4i8_f32_c32",
+        "product_u4i8_f32_c64",
+        "product_u4i8_f32_c128",
+        "product_u4i8_f32_c256",
+        "product_u4i8_f32_c512",
+        "rms_tok_f32",
+        "pack_tok_f32",
+        "fold_tok_f32",
+        "rope_tok_f32",
+        "kv_append_tok_f32",
+        "attn_scores_tok_f32",
+        "attn_softmax_tok_f32",
+        "attn_blocks_tok_f32",
+        "attn_sum_tok_f32",
+        "swiglu_tok_f32",
     ]
     for name in ["f32", "f32-fused", "f32-plain"]
         v := tok_variant(name) else TokVar(name: "", fused: false, planes: 3)
-        p := tok_plan(m, v, 64, new_k32(m)) else err
+        p := tok_plan(m, v, 64, new_k32(m), 8) else err
             assert_eq(err.msg, "")
             return
-        per := if v.fused then 16 else 24
-        head := if v.fused then 4 else 5
+        per := if v.fused then 12 else 24
+        head := if v.fused then 3 else 5
         assert_eq(p.steps(m.cfg, 5, true).len(), 2 * per + head)
         assert_eq(p.steps(m.cfg, 5, false).len(), 2 * per)
-        for s in p.steps(m.cfg, 40, true)
+        assert_eq(p.pf_steps(m.cfg, 5, 8, true).len(), 2 * 23 + 5)
+        assert_eq(p.pf_steps(m.cfg, 0, 1, false).len(), 2 * 23)
+        mut ss := p.steps(m.cfg, 40, true)
+        ss.extend(p.pf_steps(m.cfg, 40, 8, true))
+        for s in ss
             assert(known.contains(s.kernel))
             for b in s.bufs
                 assert(b >= 0 and b < p.bufs.len())
+
+## The product layout follows the shape: 4 threads a row and 8 rows up to 32
+## groups, 16 and 2 above, a threadgroup at most 512 terms, rounds past 512.
+@test fn tok_product_layout()
+    assert_eq(prod_layout(24), (4, 8, false))
+    assert_eq(prod_layout(32), (4, 8, false))
+    assert_eq(prod_layout(140), (16, 2, false))
+    assert_eq(prod_layout(300), (16, 1, false))
+    assert_eq(prod_layout(600), (16, 2, true))
+    for g in [1, 4, 16, 24, 33, 140, 256, 512]
+        tpr, rpt, rounds := prod_layout(g)
+        assert(not rounds and rpt * g <= 512 and rpt * tpr <= 1024)
+
+## Prompt blocks: powers of two, at most the plan's block, their scratch within
+## the plan's, covering the prompt; the block is halved until its sums fit.
+@test fn tok_prompt_blocks()
+    m := test_model32(64, 2, 4, 2, 128, 96)
+    for name in ["f32", "f32-fused", "f32-plain"]
+        v := tok_variant(name) else TokVar(name: "", fused: false, planes: 3)
+        p := tok_plan(m, v, 300, new_k32(m), 32) else err
+            assert_eq(err.msg, "")
+            return
+        assert_eq(p.pre.block, 32)
+        for start in [0, 5, 200]
+            for left in [1, 3, 32, 77]
+                mut at := 0
+                while at < left
+                    n := p.pf_take(m.cfg, start + at, left - at)
+                    assert(n >= 1 and n <= 32 and n <= left - at and (n & (n - 1)) == 0)
+                    assert(pf_scratch(m.cfg, start + at, n) <= p.pre.scr_bytes)
+                    at += n
+    big := Config(
+        dim: 1536,
+        n_layers: 1,
+        n_heads: 12,
+        n_kv: 2,
+        hd: 128,
+        ffn: 8960,
+        vocab: 10,
+        eps: 0.000001,
+        theta: 10000.0,
+        bits: 4,
+        group: 64,
+        eos: [],
+    )
+    for planes in [1, 3]
+        mut b := PF_BLOCK
+        while b > 1 and pf_biggest(big) * planes * 4 * b > PF_SUMS
+            b = b / 2
+        assert(pf_biggest(big) * planes * 4 * b <= PF_SUMS)
+        assert_eq(b, if planes == 1 then 128 else 64)
+
+## The plain form's prompt tokens are its decode tokens (every sum in order in
+## both): a block on the CPU reference gives the bits of decode tokens.
+@test fn tok_plain_prompt_is_decode()
+    m := test_model32(64, 2, 4, 2, 128, 96)
+    v := tok_variant("f32-plain") else TokVar(name: "", fused: false, planes: 3)
+    mut a := new_k32(m)
+    blk := blk32_cpu(m, v, mut a, [3, 9, 27, 5, 11], true)
+    mut b := new_k32(m)
+    mut outs := [List[f32]() for _l in 0..m.cfg.n_layers]
+    mut lg := List[f32]()
+    for t in [3, 9, 27, 5, 11]
+        r := tok32_cpu(m, v, mut b, t, true, false)
+        for li in 0..outs.len()
+            outs[li].extend(r.outs[li])
+        lg = r.logits
+    for li in 0..outs.len()
+        assert(same_bits(to64(blk.outs[li]), to64(outs[li])))
+    assert(same_bits(to64(blk.logits), to64(lg)))
+
+## A request that extends an earlier one and its output (as `serve` sends)
+## gets the bits of a fresh run in every form (CPU reference): the fused forms
+## feed again the positions decode tokens wrote.
+@test fn tok_feed_reuse_matches_fresh()
+    m := test_model32(64, 2, 4, 2, 128, 96)
+    first := [5, 9, 13, 2, 7, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43]
+    for name in ["f32", "f32-fused", "f32-plain"]
+        v := tok_variant(name) else TokVar(name: "", fused: false, planes: 3)
+        dt := DTok(var: v, g: none, st: ref TokState(ids: [], fed: 0, kv: new_k32(m)), maxn: 64)
+        r0 := tok_feed(m, dt, first, 2) else err
+            assert_eq(err.msg, "")
+            return
+        _, k0 := r0
+        assert_eq(k0, 0)
+        mut ids := first
+        for t in [44, 45, 46]
+            _ := dtok_token(m, dt, t, ids.len(), 2) else err
+                assert_eq(err.msg, "")
+                return
+            dt.st.ids.push(t)
+            ids.push(t)
+        ids.extend([50, 51])
+        r1 := tok_feed(m, dt, ids, 2) else err
+            assert_eq(err.msg, "")
+            return
+        got, kept := r1
+        assert_eq(kept, if v.fused then first.len() else first.len() + 3)
+        fresh := DTok(var: v, g: none, st: ref TokState(ids: [], fed: 0, kv: new_k32(m)), maxn: 64)
+        r2 := tok_feed(m, fresh, ids, 2) else err
+            assert_eq(err.msg, "")
+            return
+        want, _ := r2
+        assert(same_bits(got, want))
 
 ## On a Metal device every form gives the CPU reference's bits on the made-up
 ## model (`tdev_check`: every layer, every logit, the argmax); with no device,
@@ -1651,6 +2412,14 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
         v := tok_variant(name) else TokVar(name: "", fused: false, planes: 3)
         if td := tdev_open(m, v, 64)
             assert_eq(tdev_check(m, td, v), "")
+            # A prompt in blocks gives the CPU reference's logits.
+            ids := [7, 3, 9, 4, 1, 8, 2, 6, 5, 11, 12]
+            got := tdev_prefill(m, td, ids, 0, 2) else err
+                assert_eq(err.msg, "")
+                return
+            mut kv := new_k32(m)
+            want := blk32_cpu(m, v, mut kv, ids, true)
+            assert(same32(got.logits, want.logits))
         else err
             assert(err.msg.len() > 0)
 
@@ -1687,8 +2456,8 @@ fn same_on_halves(m Model)
         mut a := new_k32(m)
         mut b := new_k32(h)
         for pos in 0..6
-            x := tok32_cpu(m, v, mut a, 5 + 7 * pos, true)
-            y := tok32_cpu(h, v, mut b, 5 + 7 * pos, true)
+            x := tok32_cpu(m, v, mut a, 5 + 7 * pos, true, pos % 2 == 0)
+            y := tok32_cpu(h, v, mut b, 5 + 7 * pos, true, pos % 2 == 0)
             assert(same_bits(to64(x.logits), to64(y.logits)))
 
 ## bfloat16 scales go up as halves only when every one is exactly a half,
@@ -1708,11 +2477,11 @@ fn same_on_halves(m Model)
     assert_eq(t[0x4780], -1)
     m := test_model32s(64, 2, 4, 2, 128, 96, true)
     same_on_halves(m)
-    p := tok_plan(m, TokVar(name: "t", fused: true, planes: 1), 64, new_k32(m)) else err
+    p := tok_plan(m, TokVar(name: "t", fused: true, planes: 1), 64, new_k32(m), 4) else err
         assert_eq(err.msg, "")
         return
     assert_eq(p.sfmt, 0)
-    q := tok_plan(m, TokVar(name: "t", fused: false, planes: 3), 64, new_k32(m)) else err
+    q := tok_plan(m, TokVar(name: "t", fused: false, planes: 3), 64, new_k32(m), 4) else err
         assert_eq(err.msg, "")
         return
     assert_eq(q.sfmt, 1)
@@ -1726,7 +2495,7 @@ fn same_on_halves(m Model)
     bad.d = bytes.from_list(l)
     _, why := tok_halves(bad)
     assert(why.contains("not exactly a half"))
-    r := tok_plan(bad, TokVar(name: "t", fused: true, planes: 1), 64, new_k32(bad)) else err
+    r := tok_plan(bad, TokVar(name: "t", fused: true, planes: 1), 64, new_k32(bad), 4) else err
         assert(err.msg.contains("not exactly a half"))
         return
     assert_eq(r.halves.len(), -1)
