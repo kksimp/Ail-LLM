@@ -227,14 +227,17 @@ def main():
         served = served and paced
         # Concurrent requests over HTTP (shared passes, src/llm/engine.ail): each answer
         # has the ids of the same request alone, greedy and sampled, with drafts from
-        # repeats and a caller's draft, prompts that share prefixes, and more requests
-        # than one pass takes; exact and 8-bit.
+        # repeats and a caller's draft, prompts that share prefixes, a long prompt fed in
+        # slices, and more requests than one pass takes; exact and 8-bit.
         import share
         creqs = []
         for s in range(7):
             r = {"prompt": base[:40 + 13 * s], "max_tokens": 24 + 4 * s}
             if s % 3 == 1:
                 r.update({"temperature": 0.8, "seed": 11 + s})
+            if s == 6:
+                # A long prompt sharing nothing: fed in slices between the others' passes.
+                r["prompt"] = base[::-1]
             if s == 0:
                 # Drafted in the spare slots of the shared passes (checked below).
                 r["draft_ids"] = full[:20]

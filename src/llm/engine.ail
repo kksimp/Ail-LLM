@@ -19,6 +19,11 @@
 SAVED_MAX := 4
 SAVED_POSITIONS := 4096
 
+## The prompt ids a new request feeds at a time while others are live, between
+## their passes (`Engine.feed_slices`): a block of 65 costs about 25 steps on
+## 4 cloud cores, so a live request waits that long at most per pass.
+PROMPT_SLICE := 64
+
 ## A cache is kept when switching away from it would throw away at least
 ## this many positions.
 SAVE_MIN := 32
@@ -184,13 +189,21 @@ fn Engine.pick_cache(mut self, ids List[int]) int
 ## that logits exist: when all of `ids` is cached, the last is fed again.
 fn Engine.prime(mut self, ids List[int])(List[float], int)
     requires ids.len() > 0
+    keep := self.prime_cache(ids)
+    logits := feed(self.model, mut self.cache, ids[keep..], false)
+    (logits, keep)
+
+## `prime` up to the feed: makes the active cache the best one for `ids`, cut
+## back to what it shares with them (at most all but the last), and returns
+## that length; `ids[keep..]` is left to feed.
+fn Engine.prime_cache(mut self, ids List[int]) int
+    requires ids.len() > 0
     mut keep := self.pick_cache(ids)
     if keep == ids.len()
         keep -= 1
     truncate(mut self.cache, keep)
-    logits := feed(self.model, mut self.cache, ids[keep..], false)
     self.cached = ids
-    (logits, keep)
+    keep
 
 ## Generates from the prompt `ids` (at least one) by `o`, reusing the cache;
 ## `on_text` gets the output as `generate_after` gives it. Requests already
@@ -221,6 +234,9 @@ struct Live
     ms_first int
     ## Whether `s` waits for a pass (`Stream.advance` returned true).
     waiting bool
+    ## Prompt ids not fed yet: fed `PROMPT_SLICE` at a time by `work`, between
+    ## the passes of the other requests.
+    pending List[int]
 
 ## A request `work` finished: the id `start` gave it, and what it produced.
 pub struct Done
@@ -271,13 +287,10 @@ pub fn Engine.start(mut self, ids List[int], o GenOpts) int
                 o2.known_eos = known_eos
     else
         if home
-            ls, kept := self.prime(ids)
-            logits = ls
-            reused = kept
+            reused = self.prime_cache(ids)
         else
             oc, keep := self.own_cache(ids)
             c = oc
-            logits = feed(self.model, mut c, ids[keep..], false)
             reused = keep
         if greedy
             known, known_eos := self.file_memo.follow(ids, o.max_tokens)
@@ -291,6 +304,15 @@ pub fn Engine.start(mut self, ids List[int], o GenOpts) int
         c = self.cache
         self.cache = new_cache(self.model)
         self.home_busy = true
+    # A long prompt is fed in slices while other requests are live, so their
+    # passes go on (`work`); the cache and logits are the same either way.
+    mut pending := List[int]()
+    if not hit
+        rest := ids[reused..]
+        if self.live.is_empty() or rest.len() <= PROMPT_SLICE
+            logits = feed(self.model, mut c, rest, false)
+        else
+            pending = rest
     id := self.next_id
     self.next_id += 1
     self.live.push(Live(
@@ -306,6 +328,7 @@ pub fn Engine.start(mut self, ids List[int], o GenOpts) int
         t0: t0,
         ms_first: time.since_ms(t0),
         waiting: false,
+        pending: pending,
     ))
     id
 
@@ -342,6 +365,7 @@ fn Engine.own_cache(self, ids List[int])(Cache, int)
 ## fed as a request alone is (`Stream.feed_alone`: the same passes and
 ## drafts); several share passes (`share_pass`).
 pub fn Engine.work(mut self, on_text fn(bytes) bool) List[Done]
+    self.feed_slices()
     mut done := self.advance_all(on_text)
     mut lives := self.live
     self.live = []
@@ -364,6 +388,25 @@ pub fn Engine.work(mut self, on_text fn(bytes) bool) List[Done]
     done.extend(self.advance_all(on_text))
     done
 
+## Feeds the next `PROMPT_SLICE` ids of each prompt not fed yet; after its
+## last slice a stream has its first logits.
+fn Engine.feed_slices(mut self)
+    mut lives := self.live
+    self.live = []
+    for i in 0..lives.len()
+        p := lives[i].pending
+        if p.is_empty()
+            continue
+        n := p.len().min(PROMPT_SLICE)
+        mut c := lives[i].cache
+        ls := feed(self.model, mut c, p[..n], false)
+        lives[i].cache = c
+        lives[i].pending = p[n..]
+        if n == p.len()
+            lives[i].s.ls = ls
+            lives[i].ms_first = time.since_ms(lives[i].t0)
+    self.live = lives
+
 ## Advances every stream that does not wait for a pass, and finishes those
 ## that are over.
 fn Engine.advance_all(mut self, on_text fn(bytes) bool) List[Done]
@@ -372,7 +415,7 @@ fn Engine.advance_all(mut self, on_text fn(bytes) bool) List[Done]
     mut over := List[Live]()
     mut keep := List[Live]()
     for i in 0..lives.len()
-        if not lives[i].waiting
+        if not lives[i].waiting and lives[i].pending.is_empty()
             mut c := lives[i].cache
             more := lives[i].s.advance(self.model, mut c, self.tok, on_text)
             lives[i].cache = c

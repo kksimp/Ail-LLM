@@ -354,7 +354,8 @@ AIL fix (a task blocked in `io.read_line` stalls the garbage collector).
 `--http` decodes concurrent requests together. Between passes the engine takes every request
 waiting and feeds its prompt (the first one takes the active cache with the prefix logic and
 the memo; the others get a sealed copy of the saved or live cache that shares the most with
-their prompt), then runs one pass over the weights for all live requests (`steps_streams`:
+their prompt; while others are live a long prompt is fed 64 ids at a time between their
+passes), then runs one pass over the weights for all live requests (`steps_streams`:
 up to 5 tokens exact, 16 with `--act 8`, each request on its own cache and with its own
 seeded sampler). Spare token slots of a pass go to drafts from repeats, one at a time to the
 request whose next drafted token is likeliest to be chosen, while that raises the tokens a
