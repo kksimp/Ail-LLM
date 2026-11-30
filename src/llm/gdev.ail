@@ -1,0 +1,903 @@
+use std.gpu
+use std.gpu.decode as gdec
+use std.time
+
+# The GPU path on AIL's own kernels only (std.gpu.9, std.gpu.10 to std.gpu.13,
+# std.gpu.22), so the same code runs on Metal and on Vulkan: `--gpu-head exact`
+# and `greedy`, and `--gpu-layers exact`. A token's integer group sums come
+# from AIL's `block_u4i8` kernel (`u4i8_pipeline_fast` on Metal,
+# `u4i8_pipeline` on Vulkan), and the finished float of each row from AIL's
+# `fold` op of `std.gpu.decode`, which adds the groups in order with
+# `rows4`'s expression in binary64: the CPU's bits, not an `f32` estimate.
+# The bias, the residual, RMSNorm (mode 0: the sum of squares in order, as
+# `rms`) and SwiGLU are `std.gpu.decode` ops too, with the CPU's bits, and
+# `argmax` finds the greedy token on the device.
+#
+# What still needs the CPU is packing a product's inputs (`pack_planes`,
+# `pack_act8`: std.gpu has no kernel for it), so a layer is four chained
+# `run_all`s (q, k, v; o; gate and up; down), each reading back one vector:
+# the inputs of the next packing. Attention stays on the CPU, over the
+# CPU's cache, so caches, prefix files and the engine work as before.
+
+## A part of a matrix on the device: rows `r0` to `r1 - 1` of its stacked
+## weights, their sums, the fold's output, and the bias added (`y`; `out`
+## itself when the rows have no bias).
+struct DPart
+    r0 int
+    r1 int
+    sums gpu.Buffer
+    out gpu.Buffer
+    y gpu.Buffer
+    bias gpu.Buffer
+    hasb bool
+
+## One or more matrices with the same inputs, their weights, scales and
+## biases stacked in one upload, as parts (each read or used on its own).
+struct DMat
+    cols int
+    gpr int
+    rb int
+    g int
+    ## The lanes of the activations (4 for the three planes, 1 for `--act 8`)
+    ## and the fold's mode (0 and 1 of std.gpu.11).
+    tw int
+    mode int
+    w gpu.Buffer
+    sc gpu.Buffer
+    bi gpu.Buffer
+    parts List[DPart]
+    ## The `block_u4i8` pipeline for this shape.
+    p gpu.Pipeline
+
+## A product's inputs on the device: the packed activations and the three
+## numbers of each group the fold reads, as binary64.
+struct DIn
+    xt gpu.Buffer
+    sx gpu.Buffer
+    cx gpu.Buffer
+    xs gpu.Buffer
+
+## The open device: its decode ops, whether it is a Vulkan one, and whether
+## the scales are bfloat16 (1) or halves (0).
+struct GDev
+    dev gpu.Device
+    ops gdec.Ops
+    vk bool
+    sfmt int
+
+## The head on the GPU through the built-in kernels (`--gpu-head exact` or
+## `greedy`).
+pub struct DHead
+    g GDev
+    ## `MODE_EXACT` or `MODE_GREEDY`.
+    mode int
+    act8 bool
+    mat DMat
+    din DIn
+    ## The greedy row, one 32-bit integer.
+    idx gpu.Buffer
+    pub upload_ms int
+
+## One layer on the device: q, k and v stacked (one part when all three
+## have a bias), o, gate and up stacked (two parts, which SwiGLU takes), down,
+## and the two norms' weights.
+struct DLay
+    qkv DMat
+    o DMat
+    gu DMat
+    down DMat
+    ln1 gpu.Buffer
+    ln2 gpu.Buffer
+
+## Every layer on the device (`--gpu-layers exact`), with the buffers a
+## token flows through: the residual `x` and `x2`, the normed `h`, the
+## activation `a`, and the inputs of the `dim`-wide and `ffn`-wide products.
+pub struct DLayers
+    g GDev
+    act8 bool
+    lays List[DLay]
+    dind DIn
+    dinf DIn
+    x gpu.Buffer
+    x2 gpu.Buffer
+    h gpu.Buffer
+    a gpu.Buffer
+    pub upload_ms int
+
+fn gerr(e gpu.GpuError) Fail
+    Fail(msg: "{e}")
+
+fn gdev_open(bf List[float]) GDev ! Fail
+    dev := gpu.open() else err
+        return gerr(err)
+    # `AIL_LLM_SOFT_F64=1`: the decode ops in software binary64 (std.gpu.22) on a Vulkan device
+    # that has native doubles, to test here the arithmetic Metal and most integrated GPUs run.
+    if (env.get("AIL_LLM_SOFT_F64") else "") == "1"
+        dev.force_soft_f64()
+    ops := gdec.open(dev) else err
+        return gerr(err)
+    GDev(dev: dev, ops: ops, vk: dev.vulkan(), sfmt: if bf[0x3f80] == 1.0 then 1 else 0)
+
+## The name of the device and its host, for the messages.
+fn gdev_name(g GDev) str
+    "{g.dev.name()} ({if g.vk then "Vulkan" else "Metal"})"
+
+## `xs` in a new device buffer of binary64.
+fn f64_buf(g GDev, xs List[float]) gpu.Buffer ! Fail
+    b := buf(g.dev, 8 * xs.len().max(1))?
+    if xs.len() > 0
+        b.write_f64(xs)
+    b
+
+## `d[a..b]` of each range, one after the other, uploaded once.
+fn upload_ranges(g GDev, d bytes, rs List[(int, int)]) gpu.Buffer ! Fail
+    if rs.len() == 1
+        a, b := rs[0]
+        out := g.dev.upload(d[a..b]) else err
+            return gerr(err)
+        return out
+    mut l := List[u8]()
+    for r in rs
+        a, b := r
+        l.push_bytes(d[a..b])
+    out := g.dev.upload(bytes.from_list(l)) else err
+        return gerr(err)
+    out
+
+## The `block_u4i8` pipeline for `tw` lanes over `rows` rows: the fastest
+## measured one on Metal, the SPIR-V kernel on Vulkan.
+fn u4_pipe(g GDev, tw int, rows int) gpu.Pipeline ! Fail
+    if g.vk
+        p := g.dev.u4i8_pipeline() else err
+            return gerr(err)
+        return p
+    p := g.dev.u4i8_pipeline_fast(tw, rows) else err
+        return gerr(err)
+    p
+
+## The matrices `ms` (same `cols` and `group`, 4-bit MLX) stacked, as parts
+## of consecutive matrices: `groups` lists the matrices of each part, and a
+## part whose matrices do not all have a bias, or all lack one, is split.
+fn dmat_open(g GDev, d bytes, ms List[QLin], groups List[List[int]], act8 bool) DMat ! Fail
+    m0 := ms[0]
+    for m in ms
+        why := gpu_head_fits(m)
+        if why != ""
+            return Fail(msg: why)
+        if m.cols != m0.cols or m.group != m0.group
+            return Fail(msg: "stacked matrices must share their inputs")
+    rb := m0.cols / 2
+    gpr := m0.cols / m0.group
+    mut wr := List[(int, int)]()
+    mut sr := List[(int, int)]()
+    mut br := List[(int, int)]()
+    mut first := List[int]()
+    mut total := 0
+    for m in ms
+        first.push(total)
+        wr.push((m.woff, m.woff + m.rows * rb))
+        sr.push((m.soff, m.soff + m.rows * gpr * 2))
+        br.push((m.boff, m.boff + m.rows * gpr * 2))
+        total += m.rows
+    tw := if act8 then 1 else 4
+    mut parts := List[DPart]()
+    for grp in groups
+        mut run := List[int]()
+        for k, j in grp.enumerate()
+            run.push(j)
+            last := k + 1 == grp.len()
+            if last or (ms[grp[k + 1]].bias.len() > 0) != (ms[j].bias.len() > 0)
+                parts.push(dpart_open(g, ms, first, run, gpr, tw)?)
+                run = []
+    DMat(
+        cols: m0.cols,
+        gpr: gpr,
+        rb: rb,
+        g: m0.group / 2,
+        tw: tw,
+        mode: if act8 then 1 else 0,
+        w: upload_ranges(g, d, wr)?,
+        sc: upload_ranges(g, d, sr)?,
+        bi: upload_ranges(g, d, br)?,
+        parts: parts,
+        p: u4_pipe(g, tw, total)?,
+    )
+
+## The part of the matrices `run` (consecutive) of `ms`, whose stacked rows
+## start at `first`.
+fn dpart_open(g GDev, ms List[QLin], first List[int], run List[int], gpr int, tw int) DPart ! Fail
+    r0 := first[run[0]]
+    last := run[run.len() - 1]
+    r1 := first[last] + ms[last].rows
+    n := r1 - r0
+    hasb := ms[run[0]].bias.len() > 0
+    mut bias := List[float]()
+    if hasb
+        for j in run
+            bias.extend(ms[j].bias)
+    out := buf(g.dev, 8 * n)?
+    DPart(
+        r0: r0,
+        r1: r1,
+        sums: buf(g.dev, 4 * n * gpr * tw)?,
+        out: out,
+        y: if hasb then buf(g.dev, 8 * n)? else out,
+        bias: f64_buf(g, bias)?,
+        hasb: hasb,
+    )
+
+fn din_new(g GDev, cols int, group int) DIn ! Fail
+    gpr := cols / group
+    DIn(
+        xt: buf(g.dev, 4 * cols)?,
+        sx: buf(g.dev, 8 * gpr)?,
+        cx: buf(g.dev, 8 * gpr)?,
+        xs: buf(g.dev, 8 * gpr)?,
+    )
+
+## The packed inputs of `x` for `m`, in the activation mode of `m`.
+fn planes_for(x List[float], m QLin) Planes
+    if m.act8 then pack_act8(x, m.group) else pack_planes(x, m.group)
+
+## Writes a token's packed inputs.
+fn din_write(di DIn, p Planes, xs List[float])
+    di.xt.write_i32(words(p.xt))
+    di.sx.write_f64(p.sx)
+    if p.planes == 1
+        di.cx.write_f64(p.cx)
+    di.xs.write_f64(xs)
+
+## The jobs of `mt` times the inputs `di`: for each part, the sums, the fold
+## and the bias.
+fn dmat_jobs(g GDev, mt DMat, di DIn) List[gpu.Job]
+    mut jobs := List[gpu.Job]()
+    for pt in mt.parts
+        if g.vk
+            jobs.push(gpu.u4i8_job(mt.p, mt.w, di.xt, pt.sums, mt.rb, mt.g, pt.r0, pt.r1, mt.tw))
+        else
+            jobs.push(gpu.u4i8_fast_job(
+                mt.p,
+                mt.w,
+                di.xt,
+                pt.sums,
+                mt.rb,
+                mt.g,
+                pt.r0,
+                pt.r1,
+                mt.tw,
+            ))
+        s := gdec.FoldScales(
+            soff: pt.r0 * mt.gpr,
+            srow: mt.gpr,
+            sgrp: 1,
+            boff: pt.r0 * mt.gpr,
+            brow: mt.gpr,
+            bgrp: 1,
+        )
+        cx := if mt.mode == 1 then di.cx else di.sx
+        jobs.push(g.ops.fold(
+            pt.sums,
+            mt.sc,
+            mt.bi,
+            di.sx,
+            cx,
+            di.xs,
+            pt.out,
+            pt.r1 - pt.r0,
+            mt.gpr,
+            mt.tw,
+            1,
+            mt.mode,
+            1,
+            s,
+            g.sfmt,
+        ))
+        if pt.hasb
+            jobs.push(g.ops.add(pt.out, pt.bias, pt.y, pt.r1 - pt.r0))
+    jobs
+
+## Every part's numbers, read back, one after the other.
+fn dmat_read(mt DMat) List[float]
+    mut ys := List[float]()
+    for pt in mt.parts
+        ys.extend(pt.y.read_f64(pt.r1 - pt.r0))
+    ys
+
+fn run_jobs(g GDev, jobs List[gpu.Job]) ! Fail
+    g.dev.run_all(jobs) else err
+        return gerr(err)
+
+## Opens the GPU and uploads the head for the built-in kernels.
+pub fn dhead_open(d bytes, m QLin, bf List[float], mode int) DHead ! Fail
+    g := gdev_open(bf)?
+    t0 := time.mono_ns()
+    mat := dmat_open(g, d, [m], [[0]], m.act8)?
+    DHead(
+        g: g,
+        mode: mode,
+        act8: m.act8,
+        mat: mat,
+        din: din_new(g, m.cols, m.group)?,
+        idx: buf(g.dev, 4)?,
+        upload_ms: (time.mono_ns() - t0) / 1000000,
+    )
+
+## `m` times `x` through `h` in `mode`, with the timings: `exact` reads every
+## logit back, `greedy` only the row of the largest (`argmax` on the device),
+## whose logit the CPU then makes alone (`rows4` for one row, the same
+## bits); the other logits are `-inf`.
+pub fn dhead_timed(
+    h DHead,
+    d bytes,
+    m QLin,
+    bf List[float],
+    x List[float],
+    mode int,
+)(List[float], GTimes) ! Fail
+    if m.act8 != h.act8
+        return Fail(msg: "the GPU head was opened for another activation mode")
+    c0 := time.mono_ns()
+    p := planes_for(x, m)
+    xs := group_sums(x, m.group)
+    t0 := time.mono_ns()
+    din_write(h.din, p, xs)
+    mut jobs := dmat_jobs(h.g, h.mat, h.din)
+    pt := h.mat.parts[0]
+    if mode == MODE_GREEDY
+        jobs.push(h.g.ops.argmax(pt.y, h.idx, m.rows))
+    run_jobs(h.g, jobs)?
+    t1 := time.mono_ns()
+    if mode == MODE_GREEDY
+        r := h.idx.read_i32(1)[0]
+        t2 := time.mono_ns()
+        if r < 0 or r >= m.rows
+            return Fail(msg: "the GPU's argmax is out of range")
+        mut one := List[float]()
+        rows4(mut one, d, m, bf, r, r + 1, p, xs)
+        mut ys := [-float.INF for _r in 0..m.rows]
+        ys[r] = if m.bias.len() > 0 then one[0] + m.bias[r] else one[0]
+        return (ys, GTimes(gpu: t1 - t0, read: t2 - t1, fold: (t0 - c0) + (time.mono_ns() - t2), n: 1))
+    ys := pt.y.read_f64(m.rows)
+    t2 := time.mono_ns()
+    (ys, GTimes(gpu: t1 - t0, read: t2 - t1, fold: t0 - c0, n: 2 * m.rows))
+
+pub fn dhead(h DHead, d bytes, m QLin, bf List[float], x List[float]) List[float] ! Fail
+    ys, _t := dhead_timed(h, d, m, bf, x, h.mode)?
+    ys
+
+## `a` and `b` hold the same bits (so `-0.0` differs from `0.0`).
+fn same_bits(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    mut la := List[u8]()
+    la.push_f64s_le(a)
+    mut lb := List[u8]()
+    lb.push_f64s_le(b)
+    bytes.from_list(la) == bytes.from_list(lb)
+
+## Uploads every layer of `m` for `--gpu-layers` (4-bit MLX weights).
+pub fn dlayers_open(m Model) DLayers ! Fail
+    g := gdev_open(m.bf)?
+    t0 := time.mono_ns()
+    mut lays := List[DLay]()
+    for l in m.layers
+        lays.push(DLay(
+            qkv: dmat_open(g, m.d, [l.q, l.k, l.v], [[0, 1, 2]], m.act8)?,
+            o: dmat_open(g, m.d, [l.o], [[0]], m.act8)?,
+            gu: dmat_open(g, m.d, [l.gate, l.up], [[0], [1]], m.act8)?,
+            down: dmat_open(g, m.d, [l.down], [[0]], m.act8)?,
+            ln1: f64_buf(g, l.ln1)?,
+            ln2: f64_buf(g, l.ln2)?,
+        ))
+    cfg := m.cfg
+    l0 := m.layers[0]
+    DLayers(
+        g: g,
+        act8: m.act8,
+        lays: lays,
+        dind: din_new(g, cfg.dim, l0.q.group)?,
+        dinf: din_new(g, cfg.ffn, l0.down.group)?,
+        x: buf(g.dev, 8 * cfg.dim)?,
+        x2: buf(g.dev, 8 * cfg.dim)?,
+        h: buf(g.dev, 8 * cfg.dim)?,
+        a: buf(g.dev, 8 * cfg.ffn)?,
+        upload_ms: (time.mono_ns() - t0) / 1000000,
+    )
+
+## Cuts layer `li` of `c` back to `n` positions (`truncate` for one layer),
+## after a failed step pushed its position.
+fn cut_layer(mut c Cache, li int, n int)
+    nb := (n + KV_BLOCK - 1) / KV_BLOCK
+    r := n % KV_BLOCK
+    mut bs := c.kv[li][0..nb]
+    if r != 0
+        bs[nb - 1] = block_head(bs[nb - 1], r, c.w)
+    c.kv[li] = bs
+
+## `step_hidden` with the layers on the device, and the time it spent
+## (`gpu`: writing the inputs, the jobs and the waits; `read`: reading back;
+## `fold`: the CPU's part, packing and attention). A failure leaves the
+## cache as it was.
+pub fn dstep_timed(m Model, dl DLayers, mut c Cache, tok int)(List[float], GTimes) ! Fail
+    pos := c.pos
+    mut t := GTimes(gpu: 0, read: 0, fold: 0, n: 0)
+    mut pushed := 0
+    run := dstep_layers(m, dl, mut c, tok, mut t, mut pushed) else err
+        for li in 0..pushed
+            cut_layer(mut c, li, pos)
+        return err
+    c.pos += 1
+    (run, t)
+
+fn dstep_layers(
+    m Model,
+    dl DLayers,
+    mut c Cache,
+    tok int,
+    mut t GTimes,
+    mut pushed int,
+) List[float] ! Fail
+    if m.act8 != dl.act8
+        return Fail(msg: "the GPU layers were opened for another activation mode")
+    cfg := m.cfg
+    g := dl.g
+    ops := g.ops
+    pos := c.pos
+    c0 := time.mono_ns()
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    x0 := dequant_row(m.d, m.embed, m.bf, tok)
+    mut h := rms(x0, m.layers[0].ln1, cfg.eps)
+    t.fold += time.mono_ns() - c0
+    g0 := time.mono_ns()
+    dl.x.write_f64(x0)
+    t.gpu += time.mono_ns() - g0
+    last := cfg.n_layers - 1
+    for li in 0..cfg.n_layers
+        pushed = li + 1
+        h = dlayer(m, dl, li, h, mut c.kv[li], pos, cs, sn, li < last, mut t)?
+    h
+
+## Layer `li` with the residual stream in `dl.x` and `h` its normed input
+## (`rms` of the input with the layer's first norm): `layer_fwd` on the
+## device, the attention on the CPU over `kv`. Gives the next layer's normed
+## input when `more`, else the layer's output.
+fn dlayer(
+    m Model,
+    dl DLayers,
+    li int,
+    h List[float],
+    mut kv List[ref KvBlock],
+    pos int,
+    cs List[float],
+    sn List[float],
+    more bool,
+    mut t GTimes,
+) List[float] ! Fail
+    cfg := m.cfg
+    g := dl.g
+    ops := g.ops
+    w := cfg.n_kv * cfg.hd
+    qd := cfg.n_heads * cfg.hd
+    l := m.layers[li]
+    dv := dl.lays[li]
+    # q, k and v.
+    dseg(g, dv.qkv, dl.dind, h, l.q, [], mut t)?
+    r0 := time.mono_ns()
+    ys := dmat_read(dv.qkv)
+    r1 := time.mono_ns()
+    mut q := ys[0..qd]
+    mut k := ys[qd..qd + w]
+    v := ys[qd + w..qd + 2 * w]
+    rope(mut q, cfg.n_heads, cfg.hd, cs, sn)
+    rope(mut k, cfg.n_kv, cfg.hd, cs, sn)
+    kv_push(mut kv, k, v, w, m.kv_f16)
+    att := attention(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd)
+    t.read += r1 - r0
+    t.n += 2 * ys.len()
+    t.fold += time.mono_ns() - r1
+    dlayer_rest(m, dl, li, att, more, mut t)
+
+## The rest of layer `li` from the attention's output `att`: o, the
+## residual, the second norm, gate and up, SwiGLU, down, the residual, and
+## the next layer's norm when `more`.
+fn dlayer_rest(
+    m Model,
+    dl DLayers,
+    li int,
+    att List[float],
+    more bool,
+    mut t GTimes,
+) List[float] ! Fail
+    cfg := m.cfg
+    g := dl.g
+    ops := g.ops
+    l := m.layers[li]
+    dv := dl.lays[li]
+    # o, the residual and the second norm.
+    o := dv.o.parts[0]
+    dseg(
+        g,
+        dv.o,
+        dl.dind,
+        att,
+        l.o,
+        [ops.add(dl.x, o.y, dl.x2, cfg.dim), ops.rms(dl.x2, dv.ln2, dl.h, cfg.dim, cfg.eps, 0)],
+        mut t,
+    )?
+    h2 := dread(dl.h, cfg.dim, mut t)
+    # gate and up, and SwiGLU.
+    gu := dv.gu
+    dseg(
+        g,
+        gu,
+        dl.dind,
+        h2,
+        l.gate,
+        [ops.swiglu(gu.parts[0].y, gu.parts[1].y, dl.a, cfg.ffn)],
+        mut t,
+    )?
+    a := dread(dl.a, cfg.ffn, mut t)
+    # down, the residual and the next layer's norm.
+    dn := dv.down.parts[0]
+    mut tail := [ops.add(dl.x2, dn.y, dl.x, cfg.dim)]
+    if more
+        tail.push(ops.rms(dl.x, dl.lays[li + 1].ln1, dl.h, cfg.dim, cfg.eps, 0))
+    dseg(g, dv.down, dl.dinf, a, l.down, tail, mut t)?
+    if more
+        return dread(dl.h, cfg.dim, mut t)
+    dread(dl.x, cfg.dim, mut t)
+
+## Packs `x` for `m` (the CPU), writes it, and runs `mt`'s jobs and then
+## `more` in one command buffer.
+fn dseg(g GDev, mt DMat, di DIn, x List[float], m QLin, more List[gpu.Job], mut t GTimes) ! Fail
+    c0 := time.mono_ns()
+    p := planes_for(x, m)
+    xs := group_sums(x, m.group)
+    c1 := time.mono_ns()
+    din_write(di, p, xs)
+    mut jobs := dmat_jobs(g, mt, di)
+    jobs.extend(more)
+    run_jobs(g, jobs)?
+    t.fold += c1 - c0
+    t.gpu += time.mono_ns() - c1
+
+fn dread(b gpu.Buffer, n int, mut t GTimes) List[float]
+    r0 := time.mono_ns()
+    ys := b.read_f64(n)
+    t.read += time.mono_ns() - r0
+    t.n += 2 * n
+    ys
+
+## For `bench_dattn`: every layer's attention on the device too. q, k and v
+## are three parts (RoPE and the cache take them apart), each layer has a
+## half-precision cache of `maxn` positions on the device, and `att` is the
+## heads' output.
+struct DAtt
+    qkv List[DMat]
+    kc List[gpu.Buffer]
+    vc List[gpu.Buffer]
+    sc gpu.Buffer
+    att gpu.Buffer
+    cs gpu.Buffer
+    sn gpu.Buffer
+    maxn int
+
+fn datt_open(m Model, dl DLayers, maxn int) DAtt ! Fail
+    cfg := m.cfg
+    g := dl.g
+    w := cfg.n_kv * cfg.hd
+    mut qkv := List[DMat]()
+    mut kc := List[gpu.Buffer]()
+    mut vc := List[gpu.Buffer]()
+    for l in m.layers
+        qkv.push(dmat_open(g, m.d, [l.q, l.k, l.v], [[0], [1], [2]], m.act8)?)
+        kc.push(buf(g.dev, 2 * w * maxn)?)
+        vc.push(buf(g.dev, 2 * w * maxn)?)
+    DAtt(
+        qkv: qkv,
+        kc: kc,
+        vc: vc,
+        sc: buf(g.dev, 8 * cfg.n_heads * maxn)?,
+        att: buf(g.dev, 8 * cfg.n_heads * cfg.hd)?,
+        cs: buf(g.dev, 8 * cfg.hd / 2)?,
+        sn: buf(g.dev, 8 * cfg.hd / 2)?,
+        maxn: maxn,
+    )
+
+## `step_hidden` of token `tok` at position `pos` with the attention on the
+## device too (RoPE, the half-precision cache and `attn` of std.gpu.12), over
+## `da`'s own caches: the CPU only packs the products' inputs.
+fn dstep_att(m Model, dl DLayers, da DAtt, pos int, tok int, mut t GTimes) List[float] ! Fail
+    if pos >= da.maxn
+        return Fail(msg: "the device cache holds {da.maxn} positions")
+    cfg := m.cfg
+    g := dl.g
+    ops := g.ops
+    w := cfg.n_kv * cfg.hd
+    c0 := time.mono_ns()
+    x0 := dequant_row(m.d, m.embed, m.bf, tok)
+    mut h := rms(x0, m.layers[0].ln1, cfg.eps)
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    t.fold += time.mono_ns() - c0
+    g0 := time.mono_ns()
+    dl.x.write_f64(x0)
+    da.cs.write_f64(cs)
+    da.sn.write_f64(sn)
+    t.gpu += time.mono_ns() - g0
+    last := cfg.n_layers - 1
+    for li in 0..cfg.n_layers
+        mt := da.qkv[li]
+        q := mt.parts[0].y
+        k := mt.parts[1].y
+        v := mt.parts[2].y
+        dseg(
+            g,
+            mt,
+            dl.dind,
+            h,
+            m.layers[li].q,
+            [
+                ops.rope(q, da.cs, da.sn, cfg.n_heads, cfg.hd),
+                ops.rope(k, da.cs, da.sn, cfg.n_kv, cfg.hd),
+                ops.kv_append(k, v, da.kc[li], da.vc[li], pos, w),
+                ops.attn(
+                    q,
+                    da.kc[li],
+                    da.vc[li],
+                    da.sc,
+                    da.att,
+                    pos + 1,
+                    cfg.n_heads,
+                    cfg.n_kv,
+                    cfg.hd,
+                    da.maxn,
+                ),
+            ],
+            mut t,
+        )?
+        att := dread(da.att, cfg.n_heads * cfg.hd, mut t)
+        h = dlayer_rest(m, dl, li, att, li < last, mut t)?
+    h
+
+## A whole token with the attention on the device too, against the CPU's
+## `step_hidden` (half-precision cache), for `ail-llm kernels`.
+pub fn bench_dattn(m Model, toks int) List[str]
+    act := if m.act8 then "--act 8" else "exact activations"
+    if not m.kv_f16
+        return ["a whole token with the attention on the GPU: not run: the device cache is half precision (--kv f16)"]
+    dl := have_dlayers(m) else err
+        return ["a whole token with the attention on the GPU ({act}): not run: {err.msg}"]
+    da := datt_open(m, dl, toks) else err
+        return ["a whole token with the attention on the GPU ({act}): not run: {err.msg}"]
+    mut cc := new_cache(m)
+    mut cpu := 1000000000000
+    mut best := GTimes(gpu: 1000000000000, read: 0, fold: 0, n: 0)
+    mut same := true
+    for pos in 0..toks
+        tok := 100 + pos
+        t0 := time.mono_ns()
+        want := cpu_step_hidden(m, mut cc, tok)
+        cpu = cpu.min(time.mono_ns() - t0)
+        mut t := GTimes(gpu: 0, read: 0, fold: 0, n: 0)
+        got := dstep_att(m, dl, da, pos, tok, mut t) else err
+            return ["a whole token with the attention on the GPU: failed: {err.msg}"]
+        same = same and same_bits(got, want)
+        if t.gpu + t.read + t.fold < best.gpu + best.read + best.fold
+            best = t
+    total := best.gpu + best.read + best.fold
+    nl := m.cfg.n_layers
+    ["a whole token's layers with the attention on the GPU too ({act}, {4 * nl} waits, {toks} tokens): total {us(total)} us = GPU {us(best.gpu)} + read back {us(best.read)} ({best.n} words) + CPU {us(best.fold)} us (packing); CPU alone {us(cpu)} us ({cpu.to_float() / total.max(1).to_float():.2}x); same bits: {if same then "yes" else "NO"}"]
+
+## `step_hidden` with the layers on the device.
+pub fn dstep(m Model, dl DLayers, mut c Cache, tok int) List[float] ! Fail
+    x, _t := dstep_timed(m, dl, mut c, tok)?
+    x
+
+## Turns `--gpu-layers exact` on for `m`, after the activation and cache
+## modes are set: uploads every layer, then feeds two made-up tokens through
+## the device and the CPU, each on a fresh cache, and keeps the device only
+## if every number is the CPU's. The text says what happened.
+pub fn use_gpu_layers(mut m Model, name str) str
+    if name != "exact"
+        return "--gpu-layers takes exact; the layers stay on the CPU"
+    dl := dlayers_open(m) else err
+        return "--gpu-layers: the layers stay on the CPU: {err.msg}"
+    mut cc := new_cache(m)
+    mut cg := new_cache(m)
+    for tok in [1, 2]
+        want := cpu_step_hidden(m, mut cc, tok)
+        got := dstep(m, dl, mut cg, tok) else err
+            return "--gpu-layers: the layers stay on the CPU: {err.msg}"
+        if not same_bits(got, want)
+            return "--gpu-layers: the GPU's numbers differ from the CPU's; the layers stay on the CPU"
+    m.dlay = dl
+    "--gpu-layers exact on {gdev_name(dl.g)}: {m.cfg.n_layers} layers uploaded in {dl.upload_ms} ms, the same bits as the CPU"
+
+## The built-in head for `--gpu-head exact` or `greedy`: checks a made-up
+## token against the CPU first. `none` with the reason when it cannot.
+fn use_dhead(mut m Model, mode int) str
+    h := dhead_open(m.d, m.head, m.bf, mode) else err
+        return "--gpu-head: the head stays on the CPU: {err.msg}"
+    x := probe_input(m.cfg.dim)
+    want := matvec(m.d, m.head, m.bf, x)
+    every := dhead_timed(h, m.d, m.head, m.bf, x, MODE_EXACT) else err
+        return "--gpu-head: the head stays on the CPU: {err.msg}"
+    ys, _t := every
+    if not same_bits(ys, want)
+        return "--gpu-head: the GPU's logits differ from the CPU's; the head stays on the CPU"
+    if mode == MODE_GREEDY
+        got := dhead(h, m.d, m.head, m.bf, x) else err
+            return "--gpu-head: the head stays on the CPU: {err.msg}"
+        if not same_top(got, want)
+            return "--gpu-head greedy: the largest logit differs from the CPU's; the head stays on the CPU"
+    m.dhead = h
+    if mode == MODE_GREEDY
+        return "--gpu-head greedy on {gdev_name(h.g)} (AIL's kernels): the CPU's largest logit; the others are not computed"
+    "--gpu-head exact on {gdev_name(h.g)} (AIL's kernels): the same bits as the CPU"
+
+## The head through the built-in kernels against the CPU, for `ail-llm
+## kernels`: best of `reps`, split into the GPU, reading back and the CPU.
+pub fn bench_dhead(m Model, reps int) List[str]
+    act := if m.act8 then "--act 8" else "exact activations"
+    h := dhead_open(m.d, m.head, m.bf, MODE_EXACT) else err
+        return ["head on the GPU, AIL's kernels ({act}): not run: {err.msg}"]
+    mut lines := ["head on the GPU, AIL's kernels ({act}): {gdev_name(h.g)}, uploaded in {h.upload_ms} ms"]
+    x := probe_input(m.cfg.dim)
+    mut cpu := 1000000000000
+    mut want := List[float]()
+    for _r in 0..reps
+        t0 := time.mono_ns()
+        want = matvec(m.d, m.head, m.bf, x)
+        cpu = cpu.min(time.mono_ns() - t0)
+    for mode in [MODE_EXACT, MODE_GREEDY]
+        mut best := GTimes(gpu: 1000000000000, read: 0, fold: 0, n: 0)
+        mut got := List[float]()
+        mut why := ""
+        for _r in 0..reps
+            run := dhead_timed(h, m.d, m.head, m.bf, x, mode) else err
+                why = err.msg
+                break
+            ys, t := run
+            if t.gpu + t.read + t.fold < best.gpu + best.read + best.fold
+                best = t
+            got = ys
+        name := if mode == MODE_EXACT
+            "exact (sums, binary64 fold, every logit read back)"
+        else
+            "greedy (sums, binary64 fold, argmax; one row read back)"
+        if why != ""
+            lines.push("head on the GPU, {name}: failed: {why}")
+            continue
+        total := best.gpu + best.read + best.fold
+        check := if mode == MODE_EXACT
+            "same bits: {if same_bits(got, want) then "yes" else "NO"}"
+        else
+            "same largest logit and row: {if same_top(got, want) then "yes" else "NO"}"
+        lines.push("head on the GPU, {name}: total {us(total)} us = GPU {us(best.gpu)} + read back {us(best.read)} ({best.n} words) + CPU {us(best.fold)} us; CPU alone {us(cpu)} us ({cpu.to_float() / total.max(1).to_float():.2}x); {check}")
+    lines
+
+## The layers already on the device, or uploaded now.
+fn have_dlayers(m Model) DLayers ! Fail
+    if dl := m.dlay
+        return dl
+    dlayers_open(m)
+
+## The layers through the built-in kernels against the CPU, for `ail-llm
+## kernels`: `toks` tokens (positions 0 to `toks - 1`) through `step_hidden`
+## and `dstep`, each on its own cache. Prints one layer's share and a whole
+## token's (`total = GPU + read back + CPU`), same bits yes/no, and the
+## GPU's part alone: every layer's jobs in one command buffer with nothing
+## read back (the floor of a token once the packing is on the device).
+pub fn bench_dlayers(m Model, toks int) List[str]
+    act := if m.act8 then "--act 8" else "exact activations"
+    dl := have_dlayers(m) else err
+        return ["layers on the GPU, AIL's kernels ({act}): not run: {err.msg}"]
+    nl := m.cfg.n_layers
+    mut lines := ["layers on the GPU, AIL's kernels ({act}): {gdev_name(dl.g)}, {nl} layers uploaded in {dl.upload_ms} ms"]
+    # Layer 0 alone, at positions 0 to `toks - 1`, against `layer_fwd`.
+    mut kc := new_cache(m)
+    mut kg := new_cache(m)
+    mut lcpu := 1000000000000
+    mut lbest := GTimes(gpu: 1000000000000, read: 0, fold: 0, n: 0)
+    mut lsame := true
+    l0 := m.layers[0]
+    for pos in 0..toks
+        x := [
+            (0.37 * (i + pos).to_float()).sin() * (1.0 + (i % 7).to_float())
+            for i in 0..m.cfg.dim
+        ]
+        cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+        sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+        t0 := time.mono_ns()
+        want := layer_fwd(m, l0, x, mut kc.kv[0], pos, cs, sn)
+        lcpu = lcpu.min(time.mono_ns() - t0)
+        mut t := GTimes(gpu: 0, read: 0, fold: 0, n: 0)
+        c0 := time.mono_ns()
+        h := rms(x, l0.ln1, m.cfg.eps)
+        t.fold += time.mono_ns() - c0
+        g0 := time.mono_ns()
+        dl.x.write_f64(x)
+        t.gpu += time.mono_ns() - g0
+        got := dlayer(m, dl, 0, h, mut kg.kv[0], pos, cs, sn, false, mut t) else err
+            return lines.concat(["layer 0 on the GPU: failed: {err.msg}"])
+        lsame = lsame and same_bits(got, want)
+        if t.gpu + t.read + t.fold < lbest.gpu + lbest.read + lbest.fold
+            lbest = t
+    lt := lbest.gpu + lbest.read + lbest.fold
+    lines.push("layer 0 on the GPU (4 waits, {toks} positions): total {us(lt)} us = GPU {us(lbest.gpu)} + read back {us(lbest.read)} ({lbest.n} words) + CPU {us(lbest.fold)} us (packing, rope, attention); CPU alone {us(lcpu)} us ({lcpu.to_float() / lt.max(1).to_float():.2}x); same bits: {if lsame then "yes" else "NO"}")
+    mut cc := new_cache(m)
+    mut cg := new_cache(m)
+    mut cpu := 1000000000000
+    mut best := GTimes(gpu: 1000000000000, read: 0, fold: 0, n: 0)
+    mut same := true
+    for k in 0..toks
+        tok := 100 + k
+        t0 := time.mono_ns()
+        want := cpu_step_hidden(m, mut cc, tok)
+        cpu = cpu.min(time.mono_ns() - t0)
+        run := dstep_timed(m, dl, mut cg, tok) else err
+            return lines.concat(["layers on the GPU: failed: {err.msg}"])
+        got, t := run
+        same = same and same_bits(got, want)
+        if t.gpu + t.read + t.fold < best.gpu + best.read + best.fold
+            best = t
+    total := best.gpu + best.read + best.fold
+    v := if same then "yes" else "NO"
+    lines.push("a whole token's layers on the GPU ({4 * nl} waits, {toks} tokens): total {us(total)} us = GPU {us(best.gpu)} + read back {us(best.read)} ({best.n} words) + CPU {us(best.fold)} us; CPU alone {us(cpu)} us ({cpu.to_float() / total.max(1).to_float():.2}x); same bits: {v}")
+    # The GPU's part of a token alone: every product and op in one run_all.
+    g := dl.g
+    ops := g.ops
+    mut jobs := List[gpu.Job]()
+    for li in 0..nl
+        dv := dl.lays[li]
+        jobs.extend(dmat_jobs(g, dv.qkv, dl.dind))
+        jobs.extend(dmat_jobs(g, dv.o, dl.dind))
+        jobs.push(ops.add(dl.x, dv.o.parts[0].y, dl.x2, m.cfg.dim))
+        jobs.push(ops.rms(dl.x2, dv.ln2, dl.h, m.cfg.dim, m.cfg.eps, 0))
+        jobs.extend(dmat_jobs(g, dv.gu, dl.dind))
+        jobs.push(ops.swiglu(dv.gu.parts[0].y, dv.gu.parts[1].y, dl.a, m.cfg.ffn))
+        jobs.extend(dmat_jobs(g, dv.down, dl.dinf))
+        jobs.push(ops.add(dl.x2, dv.down.parts[0].y, dl.x, m.cfg.dim))
+        jobs.push(ops.rms(dl.x, dv.ln1, dl.h, m.cfg.dim, m.cfg.eps, 0))
+    mut one := 1000000000000
+    for _r in 0..3
+        t0 := time.mono_ns()
+        run_jobs(g, jobs) else err
+            return lines.concat(["a token's jobs in one command buffer: failed: {err.msg}"])
+        one = one.min(time.mono_ns() - t0)
+    lines.push("a token's {jobs.len()} jobs (products, folds, norms, SwiGLU, residuals; no attention) in one run_all, nothing read back: {us(one)} us (the GPU's floor once packing is on the device)")
+    lines
+
+## The built-in path against `matvec` and `step_hidden`, on the GPU when one
+## opens (Metal or Vulkan): the head's every logit bit for bit and its
+## greedy row, and two layers' tokens, in both activation modes. Without a
+## GPU the test checks only that the reason is given.
+@needs(fs) @test fn dev_path_matches_cpu()
+    bf := bf16_table()
+    d0, m0 := test_layer(37, 128, 4)
+    for act8 in [false, true]
+        mut m := m0
+        m.act8 = act8
+        if h := dhead_open(d0, m, bf, MODE_EXACT)
+            for t in 0..3
+                x := [
+                    (1.3 * c.to_float() + 0.7 * t.to_float()).sin() * (1.0 + (c % 5).to_float())
+                    for c in 0..m.cols
+                ]
+                want := matvec(d0, m, bf, x)
+                ys := dhead(h, d0, m, bf, x) else []
+                assert(same_bits(ys, want))
+                gy := dhead_timed(
+                    h,
+                    d0,
+                    m,
+                    bf,
+                    x,
+                    MODE_GREEDY,
+                ) else ([], GTimes(gpu: 0, read: 0, fold: 0, n: 0))
+                got, _t := gy
+                assert(same_top(got, want))
+        else err
+            assert(err.msg.len() > 0)
