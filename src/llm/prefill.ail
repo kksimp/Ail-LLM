@@ -414,132 +414,6 @@ pub fn bench_blocks(m Model, reps int) List[str]
     lines.extend(bench_glue(m, reps, false))
     lines
 
-## The stages `glue_split` times, in its order.
-GLUE_STAGES := ["rms", "pack", "products", "split", "rope+kv", "attention", "residual", "swiglu"]
-
-## `matvecs_k` with its time added to `ns`: packing (`ns[1]`), the parallel
-## products (`ns[2]`) and the copy into per-token lists (`ns[3]`).
-fn matvecs_k_timed(
-    d bytes,
-    ms List[QLin],
-    bf List[float],
-    xs List[List[float]],
-    mut ns List[int],
-) List[List[List[float]]]
-    m0 := ms[0]
-    nt := xs.len()
-    mut total := 0
-    for m in ms
-        total += m.rows
-    steps := (total + ROWS_STEP - 1) / ROWS_STEP
-    # GGUF passes, and one token of mixed formats (`matvecs` packs each its way).
-    if gguf_k(ms, nt) or nt == 1 and ms.any(|m| m.fmt != m0.fmt)
-        t0 := time.mono_ns()
-        outs := matvecs_k(d, ms, bf, xs)
-        ns[2] += time.mono_ns() - t0
-        return outs
-    if nt == 1
-        x := xs[0]
-        t0 := time.mono_ns()
-        gs := group_sums(x, m0.group)
-        p := pack(x, m0)
-        t1 := time.mono_ns()
-        parts := [
-            stack_rows(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), p, gs) par
-            for i in 0..steps
-        ]
-        t2 := time.mono_ns()
-        outs := split_1(parts, ms)
-        t3 := time.mono_ns()
-        ns[1] += t1 - t0
-        ns[2] += t2 - t1
-        ns[3] += t3 - t2
-        return [[o] for o in outs]
-    t0 := time.mono_ns()
-    p := pack_k(xs, m0)
-    t1 := time.mono_ns()
-    parts := [
-        stack_rows_k(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), p) par
-        for i in 0..steps
-    ]
-    t2 := time.mono_ns()
-    outs := split_k(parts, ms, nt)
-    t3 := time.mono_ns()
-    ns[1] += t1 - t0
-    ns[2] += t2 - t1
-    ns[3] += t3 - t2
-    outs
-
-## `layer_fwd_k` on layer 0 with each stage's time added to `ns` (in the
-## order of `GLUE_STAGES`).
-fn layer_timed(
-    m Model,
-    xs List[List[float]],
-    mut kv List[ref KvBlock],
-    pos int,
-    cs List[List[float]],
-    sn List[List[float]],
-    mut ns List[int],
-) List[List[float]]
-    cfg := m.cfg
-    l := m.layers[0]
-    nt := xs.len()
-    t0 := time.mono_ns()
-    hs := [rms(x, l.ln1, cfg.eps) for x in xs]
-    ns[0] += time.mono_ns() - t0
-    qkv := matvecs_k_timed(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns)
-    t1 := time.mono_ns()
-    mut qs := qkv[0]
-    mut ks := qkv[1]
-    for t in 0..nt
-        rope(mut qs[t], cfg.n_heads, cfg.hd, cs[t], sn[t])
-        rope(mut ks[t], cfg.n_kv, cfg.hd, cs[t], sn[t])
-        kv_push(mut kv, ks[t], qkv[2][t], cfg.n_kv * cfg.hd, m.kv_f16)
-    t2 := time.mono_ns()
-    rep := cfg.n_heads / cfg.n_kv
-    nh := cfg.n_heads
-    heads := if pos + nt >= 128
-        [
-            head_out(qs[j / nh], kv, pos + j / nh + 1, j % nh, rep, cfg.n_kv, cfg.hd) par
-            for j in 0..nt * nh
-        ]
-    else
-        [
-            head_out(qs[j / nh], kv, pos + j / nh + 1, j % nh, rep, cfg.n_kv, cfg.hd)
-            for j in 0..nt * nh
-        ]
-    atts := [heads[t * nh..(t + 1) * nh].flatten() for t in 0..nt]
-    t3 := time.mono_ns()
-    ns[4] += t2 - t1
-    ns[5] += t3 - t2
-    os := matvecs_k_timed(m.d, [l.o], m.bf, atts, mut ns)[0]
-    t4 := time.mono_ns()
-    x2 := [[xs[t][i] + os[t][i] for i in 0..cfg.dim] for t in 0..nt]
-    t5 := time.mono_ns()
-    h2 := [rms(x, l.ln2, cfg.eps) for x in x2]
-    t6 := time.mono_ns()
-    ns[6] += t5 - t4
-    ns[0] += t6 - t5
-    gu := matvecs_k_timed(m.d, [l.gate, l.up], m.bf, h2, mut ns)
-    t7 := time.mono_ns()
-    parts := [
-        swiglu(
-            gu[0][j / ACT_PARTS],
-            gu[1][j / ACT_PARTS],
-            (j % ACT_PARTS) * cfg.ffn / ACT_PARTS,
-            (j % ACT_PARTS + 1) * cfg.ffn / ACT_PARTS,
-        ) par
-        for j in 0..nt * ACT_PARTS
-    ]
-    acts := [parts[t * ACT_PARTS..(t + 1) * ACT_PARTS].flatten() for t in 0..nt]
-    t8 := time.mono_ns()
-    ns[7] += t8 - t7
-    dn := matvecs_k_timed(m.d, [l.down], m.bf, acts, mut ns)[0]
-    t9 := time.mono_ns()
-    out := [[x2[t][i] + dn[t][i] for i in 0..cfg.dim] for t in 0..nt]
-    ns[6] += time.mono_ns() - t9
-    out
-
 ## The serial parts of `rows4_k` over all of `m`'s rows for the tokens of
 ## `p`, `step` rows a kernel call: the kernel calls, `fold_planes`, and the
 ## scale and bias loop, in ns. `mode` 0 is the loop with the tokens inside,
@@ -626,26 +500,28 @@ fn rows4_k_split(d bytes, m QLin, bf List[float], p PackedK, step int, mode int)
         a = b
     [tk, tf, ts, ys.len()]
 
-## Where a pass of `k` tokens spends its time outside the kernel: layer 0 at
-## position 64, each stage's fastest of `reps` runs, as text lines; and the
-## serial split of one gate product into kernel, `fold_planes` and the scale
-## loop.
-## With `steps`, first a step and `steps_hidden` of each size, and the
-## equality of the two.
+## Where a pass of `k` tokens spends its time: `steps_hidden` at position
+## 64 with each stage timed (`PASS_STAGES`, over all the layers), the run of
+## `reps` with the fastest pass, then the head's picks for its tokens
+## (`heads_pick`), as text lines in microseconds and per cent of the pass;
+## "other" is the pass less its stages. With `steps`, first a step and
+## `steps_hidden` of each size, and the equality of the two; without (in
+## `blocks`), last the serial split of one gate product into kernel,
+## `fold_planes` and the scale loop.
 pub fn bench_glue(m Model, reps int, steps bool) List[str]
     mut c := new_cache(m)
     warm := prefill_hidden(m, mut c, [100 + t for t in 0..64])
     mut lines := List[str]()
     pos := c.pos
+    mut step_ns := 1000000000000
+    for _r in 0..reps
+        t0 := time.mono_ns()
+        y := step_hidden(m, mut c, 300)
+        if y.len() > 0
+            step_ns = step_ns.min(time.mono_ns() - t0)
+        truncate(mut c, pos)
+    lines.push("step: {step_ns / 1000} us")
     if steps
-        mut step_ns := 1000000000000
-        for _r in 0..reps
-            t0 := time.mono_ns()
-            y := step_hidden(m, mut c, 300)
-            if y.len() > 0
-                step_ns = step_ns.min(time.mono_ns() - t0)
-            truncate(mut c, pos)
-        lines.push("step: {step_ns / 1000} us")
         for k in 1..steps_max(m.act8) + 1
             mut best := 1000000000000
             for _r in 0..reps
@@ -664,29 +540,57 @@ pub fn bench_glue(m Model, reps int, steps bool) List[str]
             if step_hidden(m, mut c2, toks[t]) != a[t]
                 same = false
         lines.push("steps_hidden equals step_hidden: {same}")
-    for k in [1, 2, 3, 5, 8, 16]
-        if k <= steps_max(m.act8) and warm.len() > 0
-            cs := [[((pos + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..k]
-            sn := [[((pos + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..k]
-            xs := [warm[60 + t % 4] for t in 0..k]
-            mut best := [1000000000000 for _s in 0..GLUE_STAGES.len() + 1]
+    sizes := if m.act8 then [1, 4, 8, 16] else [1, 2, 3, 5]
+    for k in sizes
+        if k <= steps_max(m.act8)
+            toks := [200 + 3 * t for t in 0..k]
+            mut best := List[int]()
+            mut bt := 1000000000000
+            mut bh := 0
             for _r in 0..reps
-                mut ns := [0 for _s in 0..GLUE_STAGES.len()]
-                mut kv := c.kv[0]
+                mut ns := [0 for _s in 0..PASS_STAGES.len()]
                 t0 := time.mono_ns()
-                y := layer_timed(m, xs, mut kv, pos, cs, sn, mut ns)
+                hs := steps_hidden_ns(m, mut c, toks, mut ns)
                 t1 := time.mono_ns()
-                if y.len() > 0
-                    for s in 0..ns.len()
-                        best[s] = best[s].min(ns[s])
-                    best[ns.len()] = best[ns.len()].min(t1 - t0)
-            mut line := "glue, {k} tokens, layer 0: all {best[GLUE_STAGES.len()] / 1000} us"
-            for s in 0..GLUE_STAGES.len()
-                line = "{line}; {GLUE_STAGES[s]} {best[s] / 1000}"
-            lines.push(line)
+                ps := heads_pick(m, hs)
+                t2 := time.mono_ns()
+                truncate(mut c, pos)
+                if ps.len() > 0 and t1 - t0 < bt
+                    bt = t1 - t0
+                    bh = t2 - t1
+                    best = ns
+            mut line := "pass of {k}: {bt / 1000} us, {bt * 100 / step_ns} % of a step; head {bh / 1000} us"
+            mut rest := bt
+            for s in 0..PASS_STAGES.len()
+                rest -= best[s]
+                line = "{line}; {PASS_STAGES[s]} {best[s] / 1000} ({best[s] * 100 / bt} %)"
+            lines.push("{line}; other {rest / 1000} ({rest * 100 / bt} %)")
     l := m.layers[0]
-    # The rest times `rows4_k`'s parts: MLX 4-bit layers only.
-    if l.gate.fmt != FMT_MLX or l.gate.bits != 4
+    # The packing of a pass's inputs alone: the model's width (q, k, v; o;
+    # gate, up) and the MLP's (down), on the pool and on one thread.
+    for k in sizes
+        if k <= steps_max(m.act8) and k > 1
+            xs := [warm[60 + t % 4] for t in 0..k]
+            av := [[(0.11 * (i + t).to_float()).cos() for i in 0..m.cfg.ffn] for t in 0..k]
+            mut b := [1000000000000 for _i in 0..4]
+            for _r in 0..reps * 4
+                t0 := time.mono_ns()
+                p0 := pack_k(xs, l.gate)
+                t1 := time.mono_ns()
+                p1 := pack_k(av, l.down)
+                t2 := time.mono_ns()
+                p2 := pack_k_seq(xs, l.gate)
+                t3 := time.mono_ns()
+                p3 := pack_k_seq(av, l.down)
+                t4 := time.mono_ns()
+                if p0.nt + p1.nt + p2.nt + p3.nt > 0
+                    b[0] = b[0].min(t1 - t0)
+                    b[1] = b[1].min(t2 - t1)
+                    b[2] = b[2].min(t3 - t2)
+                    b[3] = b[3].min(t4 - t3)
+            lines.push("pack of {k}: {m.cfg.dim} inputs {b[0] / 1000} us ({b[2] / 1000} us on one thread), {m.cfg.ffn} inputs {b[1] / 1000} us ({b[3] / 1000} us)")
+    # The rest (`blocks` only) times `rows4_k`'s parts: MLX 4-bit layers only.
+    if steps or l.gate.fmt != FMT_MLX or l.gate.bits != 4
         return lines
     gpr := l.gate.cols / l.gate.group
     base := (SUMS_CALL / (16 * gpr)).max(1)
