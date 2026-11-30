@@ -572,3 +572,38 @@ with 4 new tokens (weights 828 MiB mapped): 9 tokens 881 MiB; 454 tokens 936 MiB
 with prompt length is mostly not the block's temporaries (at most 16 MiB at 128 tokens) but the cache (28 KiB a
 token at half precision) and the collector's heap around it. Smaller blocks cost prompt speed (750 tokens, best of
 3: 32, 64, 128 tokens a block 10.1, 13.9, 17.3 tok/s exact; 14.6, 20.4, 19.4 with `--act 8`), so `CHUNK` stays 128.
+## AIL 81e99899 (seed 29e line): K-format prompts on the block kernels
+
+Cloud box (x86-64 with AVX-VNNI, 4 threads shared with other jobs, load 5 to 6). The block kernels against
+`block_q4_k`, 512 rows of 2,048 columns, 8 rows a call, the least of 15, in GMAC/s, with the one-row `sums_*`
+kernel a token at a time beside them:
+
+| | 1 lane | 4 lanes | 8 lanes | 16 lanes | `sums_*` |
+|---|---|---|---|---|---|
+| `block_q4_k` | 25.9 | 45.5 | 80.7 | 83.0 | 21 to 24 |
+| `block_q6_k` | 21.9 | 40.2 | 55.3 | 58.9 | 20 to 21 |
+| `block_q5_k` | 12.7 | 32.6 | 55.8 | 64.7 | 12 to 13 |
+| `block_q3_k` | 19.0 | 32.8 | 53.6 | 58.9 | 17 to 18 |
+| `block_q2_k` | 17.0 | 32.5 | 60.5 | 68.7 | 16 to 17 |
+
+So Q6_K, Q5_K, Q3_K and Q2_K prompts now run on the block kernels (`grows_block`, `per` 16 or 2), with the fold of
+`rows16` and `rows4k`, the same bits as a token alone. A 137-token prompt, the better of two alternating runs:
+
+| prompt tok/s | before, exact | after, exact | before, `--act 8` | after, `--act 8` |
+|---|---|---|---|---|
+| Q4_K_M file (Q6_K layers) | 7.5 | 12.2 | 13.5 | 15.1 |
+| Q5_K_M file | 3.2 | 7.5 | 6.2 | 12.8 |
+| Q3_K_M file | 3.3 | 6.2 | 5.6 | 6.3 |
+| Q2_K file | 4.2 | 8.1 | 7.8 | 11.5 |
+
+Tried and dropped: one decoded token's K-format rows on the block kernels (the three planes as three lanes, or one
+lane with `--act 8`, 8 rows a call) in place of a `sums_*` call a row and plane. The same bits, but slower at every
+file and mode (a Q4_K_M file 4.8 against 5.5 tok/s exact, 6.3 against 7.4 with `--act 8`).
+
+`GROWS_KERNEL` (`rows_q4_0`, `rows_q8_0`, `rows_q4_k` for one token): a Q4_0 file decodes 32 tokens in 5.3 s against
+6.2 s exact (least of 3) and `kernels` puts every layer at 187 to 206 ms against 221 to 236; with `--act 8` the two
+are level (147 to 157 ms). On Q8_0 one `kernels` pair was 321 against 194 ms and the next level (295 against 298),
+and on a Q4_K_M file with `--act 8` it was level (167 against 171 ms). Alone, one thread, weights out of cache,
+`rows_q4_0` and `rows_q8_0` with three lanes are 1.6 and 1.2 times faster than three `sums_*` and the fold. Off
+until the M2 is measured again. `rows_q4_k` still takes one lane a token only (type.bytes.33), and `rows_u4i8` reads
+half-precision scales only (type.bytes.32): no bf16 form in this AIL.
