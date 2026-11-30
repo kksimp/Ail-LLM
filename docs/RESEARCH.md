@@ -779,3 +779,23 @@ generations (CPU reference): a 12-token prompt, 48 tokens, both forms equal to t
 a 32-token chat prompt, 96 tokens, three digits all equal, one digit equal for 86 then one
 different token. Not measured: any time on a GPU, and the load check on Metal. The Mac run
 decides: `./run.sh kernels MODEL_DIR --gpu-token f32` (and `f32-fused`).
+
+**On the M2 (2026-11-30, b7259e7, another job's tests ran on and off).** All three forms
+passed the load check on Metal, bit for bit with the CPU's f32 profile.
+
+| form | ms a token at position 64 / 255 / 1023 | generation, 96 tokens | ids equal to exact |
+|---|---|---|---|
+| `f32` (one digit, 452 dispatches) | 51.2 / 53.5 / 60.1 | 18.6 to 18.9 tok/s | 18 of 96 |
+| `f32-fused` (three digits, 452) | 74.5 / 74.3 / 82.7 | 12.4 to 13.4 tok/s | 96 of 96 |
+| `f32-plain` (three digits, 677) | 84.7 / 84.9 / 95.1 | 11.6 to 11.9 tok/s | 96 of 96 |
+| CPU, exact | 50 | 19.8 tok/s | |
+| CPU, `--act 8` | 31 | 28.6 tok/s | |
+
+So the device token is level with the exact CPU token in its coarse form and slower in the
+form that keeps the exact path's tokens; it does not pass the CPU yet. Reading only the
+token back costs 0.01 ms; reading every logit back costs 100 ms (sampling). The upload is 10
+to 14 s at load and 1.4 GB of footprint. Prompts are fed a token a run: a 792-token prompt
+runs at 13.6 tok/s against the CPU's 24.7 to 29. What the device spends is not the products:
+at AIL's own kernel rate (130 GMAC/s at one lane) a token's 1.5 GMAC are about 12 ms, and
+the one-digit token is 50. Sent to kksimp/ail issue 1599.
+
