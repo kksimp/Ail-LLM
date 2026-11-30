@@ -14,17 +14,28 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 
 | | reference | current | change |
 |---|---|---|---|
-| decode, exact | 11.1 tok/s | 20.4 tok/s (485852b) | +84% |
-| decode, `--act 8` | 18.8 tok/s | 24.2 tok/s (485852b); 29.0 with `--bf16-fold ail` | +29%; +54% |
-| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 24.7 tok/s (485852b) | -9% |
-| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 41.1 tok/s (485852b) | +19% |
-| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 29.8 tok/s (485852b) | 0% |
-| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 34.4 tok/s (485852b) | -9% |
+| decode, exact | 11.1 tok/s | 20.6 tok/s (9f9e2da) | +86% |
+| decode, `--act 8` | 18.8 tok/s | 27.5 tok/s (9f9e2da) | +46% |
+| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 34.9 tok/s (9f9e2da) | +29% |
+| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 74.0 tok/s (9f9e2da) | +115% |
+| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 30.4 tok/s (9f9e2da) | +2% |
+| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 72.4 tok/s (9f9e2da) | +92% |
 | products of one token, exact | 72 ms | 39 ms (485852b) | -46% |
 | products of one token, `--act 8` | 36 ms | 29 ms (485852b) | -19% |
 | peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | |
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
+
+9f9e2da is the Mac run of the evening of 2026-11-30 (prompt blocks on the integer kernels,
+fold of the sums chosen per product at load), built with AIL 4a94d01a8 (seed 29h, see
+below) with the `--gpu-token` file of 485852b: best of 3 on a quiet machine, drafts off,
+the 45-token chat prompt and 96 generated tokens; the 792-token rows are the better of 2.
+That session read about 4 % slower than the afternoon one (`--act 8 --bf16-fold ail`
+27.9 tok/s against 29.0). At 305f8b1 passes of several tokens are cheaper: with `--act 8`,
+16 tokens take 192 ms (232 ms before), 12.0 ms a token; 5 exact tokens 148 ms (159 ms).
+Not on main yet: ARM64 forms of the fused kernels (a patched AIL) give a whole token of
+24.5 ms with `--act 8` and 27.6 ms exact at 4 threads, against 35.3 and 47.6 ms; the M2 is
+fastest at 4 threads (its performance cores), and all 8 cost 2 to 7 ms a token.
 
 485852b is the Mac run of 2026-11-30, built with AIL 4a94d01a8 (seed 29h) because seed
 30a breaks the CPU task paths on macOS (kksimp/ail 1914): best of 3 on a quiet machine,
