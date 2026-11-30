@@ -93,10 +93,12 @@ arithmetic on the planes, plus a float-rounding margin); only rows whose upper b
 the best lower bound are computed exactly, by the head's own kernel, and the first largest
 of them is `argmax(head_logits)`, ties included. More than an eighth of the rows left, a
 bound that is not ordered or an exact value that is a NaN runs the full head. It covers
-4-bit MLX heads (half-precision scales on `rows_u4i8`, bf16 on `block_u4i8`) and Q4_0,
+4-bit MLX heads (half-precision scales, or a bf16 file's half-precision copies, on
+`rows_u4i8`; bf16 scales without copies on `block_u4i8`) and Q4_0,
 Q8_0 and Q6_K GGUF heads for one token; with `--act 8` (whose head input is already one
-lane), `--gpu-head`, a head bias, sampling, a penalty, or GGUF passes of several tokens the
-full head runs. `--full-head` turns it off for comparison (the same tokens).
+lane), `--gpu-head`, `--gpu-layers`, `--gpu-token`, a head bias, sampling, a penalty, or
+GGUF passes of several tokens the full head runs. In `serve --http` a shared pass takes the
+picks when every request in it is greedy with no penalty, else every token's logits. `--full-head` turns it off for comparison (the same tokens).
 `./run.sh picks MODEL_DIR PROMPT [-n N] [--chat] [--act 8] [--reps R]` checks the picks
 against the full head on the head inputs of a real generation and times both.
 
@@ -130,6 +132,18 @@ layer and the head alone, best of REPS (ns a row, and the total for one token), 
 token and one layer's parts outside the products, with attention over N positions (default
 64; past 64 the keys and values are made up) on the cache of `--kv` (default f16, as
 generation). It is steadier than a whole generation, so use it to compare kernel changes.
+Its line `the fold of the sums` says where the layers' and the head's 4-bit products fold
+their sums: in the kernel (`rows_u4i8`) or in AIL.
+
+**bf16 scales.** `rows_u4i8` reads half-precision scales only. For an MLX file whose scales
+and biases are bf16, `load` copies them to half precision, matrix by matrix, when every
+value converts exactly (a bf16 number has 8 significant bits and a half 11, so only values
+under 2^-24 with bits below it, over 65,504, or NaN do not; such a matrix keeps the fold in
+AIL), and the layers and the head then fold in the kernel with the numbers of the file: the
+same bits. The copies cost 1/9 of the 4-bit matrices' bytes, about 96 MB for a 1.5B model
+(81 MB the layers, 15 MB the head), and about 80 ms of load. `--bf16-fold ail` (run,
+`picks`, `kernels`, `blocks`) drops them and folds in AIL, for comparing. With
+`--gpu-token` the device holds its own halves and the CPU copies are dropped.
 
 The first run with a `tokenizer.json` reads it and caches the tokenizer as a flat table in
 `$XDG_CACHE_HOME/ail-llm` (else `~/.cache/ail-llm`, else `ail-llm` in the temporary
@@ -293,9 +307,9 @@ the first half. A block has a fixed cost of several steps today, so a caller's d
 in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of one pass
 over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
 head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)). With half-precision
-scales such a pass folds every matrix's sums in AIL's `rows_u4i8` for all its tokens (the
-expressions and order of the fold it replaces, so the same bits; bf16 scales keep the fold
-in `scale_rows`), and greedy decoding takes the pass's picks from one one-lane head pass
+scales (or a bf16 file's copies, above) such a pass folds every matrix's sums in AIL's
+`rows_u4i8` for all its tokens in one call (the expressions and order of the fold it
+replaces, so the same bits; bf16 scales without copies keep the fold in `scale_rows`), and greedy decoding takes the pass's picks from one one-lane head pass
 (`heads_pick`) instead of every token's logits.
 
 Repeats are found through an index of every 3 tokens of the prompt and output, and of

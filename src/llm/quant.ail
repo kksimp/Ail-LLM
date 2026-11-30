@@ -301,20 +301,8 @@ fn rows4(
     # Half-precision scales (`f16_table`): the sums and the fold in one kernel
     # (type.bytes.32), the terms and their order those of the loop below. The
     # kernel does not read bf16 scales.
-    if bf[0x3c00] == 1.0
-        ys.rows_u4i8(
-            d[m.woff..m.woff + m.rows * rb],
-            d[m.soff..m.soff + m.rows * gpr * 2],
-            d[m.boff..m.boff + m.rows * gpr * 2],
-            p.xt,
-            p.sx,
-            p.cx,
-            xs,
-            rb,
-            m.group / 2,
-            r0,
-            r1,
-        )
+    if bf[0x3c00] == 1.0 or has_halves(m)
+        rows_kf(mut ys, d, m, r0, r1, p.xt, p.sx, p.cx, xs)
         return
     mut out := List[int]()
     mut sat := m.soff + r0 * gpr * 2
@@ -537,9 +525,6 @@ pub fn pack_k_len(xs List[List[float]], m QLin) int
         return gkblock(xs, m).sx[0].len()
     pack_k(xs, m).sx.len()
 
-## `rows4_k` on `rows_u4i8` for a matrix with half-precision scales.
-ROWS_K_KERNEL := true
-
 ## `rows4` for the tokens of `p`: rows `r0` to `r1 - 1` of `m` times each
 ## token, row `r` of token `t` written to `ys[t * n + at + r - r0]`. One pass
 ## over the rows' weights gives every token's group sums; each token's row is
@@ -559,29 +544,8 @@ fn rows4_k(
     gpr := m.cols / m.group
     rb := m.cols / 2
     nt := p.nt
-    # Half-precision scales: `rows_u4i8` for all the tokens, the sums and the
-    # fold in one call (type.bytes.32), the terms and their order those of
-    # `scale_rows`.
-    if ROWS_K_KERNEL and bf[0x3c00] == 1.0
-        mut tmp := List[float]()
-        tmp.rows_u4i8(
-            d[m.woff..m.woff + m.rows * rb],
-            d[m.soff..m.soff + m.rows * gpr * 2],
-            d[m.boff..m.boff + m.rows * gpr * 2],
-            p.xt,
-            p.sx,
-            p.cx,
-            p.xs,
-            rb,
-            m.group / 2,
-            r0,
-            r1,
-        )
-        mut i := 0
-        for r in 0..r1 - r0
-            for t in 0..nt
-                ys[t * n + at + r] = tmp[i]
-                i += 1
+    if rows_kernel(bf) or has_halves(m)
+        rows4_kf(mut ys, n, at, d, m, r0, r1, p)
         return
     step := (SUMS_K / (16 * gpr)).max(1)
     mut out := List[int]()
@@ -608,6 +572,123 @@ fn rows4_k(
             tw := out.len() / ((b - a) * gpr)
             for t in 0..nt
                 scale_rows(mut ys, t * n + y0, out, tw, p.planes * t, t, b - a, gpr, sv, zv, p)
+        a = b
+
+## The `n` bf16 numbers at byte `at` of `d` written as half precision by
+## `t` (`bf16_half_table`), or nothing when one of them is not a half (NaN,
+## or out of the half's range or precision). A bf16 number has 8 significant
+## bits and a half-precision one 11, so every other value is the same number
+## in both.
+pub fn bf16_as_f16(d bytes, at int, n int, t List[int]) bytes
+    mut raw := List[u8]()
+    for i in 0..n
+        h := t[d.u16_le(at + 2 * i)]
+        if h < 0
+            return bytes.from_list([])
+        raw.push_u16_le(h)
+    bytes.from_list(raw)
+
+## The bf16 scales and biases of a 4-bit matrix as half-precision copies
+## (`[scales, biases]`, for `QLin.aux`), converted by `t`
+## (`bf16_half_table`), so that `rows4` and `rows4_k` run the kernel that
+## reads half-precision scales (`rows_u4i8`) with the numbers of the file;
+## empty when a value does not convert. The copy is 1/9 of the matrix's
+## bytes, in memory the collector does not scan.
+pub fn half_scales(d bytes, m QLin, t List[int]) List[bytes]
+    if m.fmt != FMT_MLX or m.bits != 4 or m.accel or t.is_empty()
+        return []
+    n := m.rows * (m.cols / m.group)
+    sc := bf16_as_f16(d, m.soff, n, t)
+    if sc.len() == 0
+        return []
+    bi := bf16_as_f16(d, m.boff, n, t)
+    if bi.len() == 0
+        return []
+    [sc, bi]
+
+## Whether 4-bit matrix `m` has half-precision copies of its bf16 scales
+## and biases (`half_scales`) in `aux`.
+pub fn has_halves(m QLin) bool
+    m.bits == 4 and m.fmt == FMT_MLX and m.aux.len() == 2
+
+## Whether the sums and the fold of a 4-bit product run in one kernel
+## (`rows_u4i8`, type.bytes.32): half-precision scales (`f16_table`; the
+## kernel does not read bf16 ones). A table with one more entry keeps passes
+## of several tokens on `block_u4i8` and the fold in AIL (a test compares
+## the two).
+pub fn rows_kernel(bf List[float]) bool
+    bf.len() == 65536 and bf[0x3c00] == 1.0
+
+## `rows4_k` with the sums and the fold in one kernel (`rows_u4i8` for `nt`
+## tokens: the terms and their order are `scale_rows`'s, type.bytes.32), so
+## the fold of a pass of several tokens is the runtime's, not a loop here.
+## The kernel gives a row's tokens side by side; `ys` wants a token's rows.
+## One call for all the tokens, also for two of one plane (`--act 8`): a call
+## a token there measured 5% slower for passes of two (`blocks`).
+fn rows4_kf(mut ys List[float], n int, at int, d bytes, m QLin, r0 int, r1 int, p PackedK)
+    nt := p.nt
+    mut tmp := List[float]()
+    rows_kf(mut tmp, d, m, r0, r1, p.xt, p.sx, p.cx, p.xs)
+    for t in 0..nt
+        mut i := t
+        y := t * n + at
+        for r in 0..r1 - r0
+            ys[y + r] = tmp[i]
+            i += nt
+
+## The group sums of a row range one `rows_u4i8` call of `rows_kf` takes (per
+## lane), or 0 for the whole range of a task in one call. 1536 (64 rows of 24
+## groups) measured slower on x86 for every matrix (docs/IDEAS-m2.md, 5.3).
+KF_SUMS := 0
+
+## One `rows_u4i8` call for rows `r0` to `r1 - 1` of `m`, with the scales of
+## the file (half precision) or their copies (`half_scales`). The slices of
+## `d` stay inside the call: bound to a name, a slice is a copy.
+fn rows_kf(
+    mut ys List[float],
+    d bytes,
+    m QLin,
+    r0 int,
+    r1 int,
+    xt bytes,
+    sx List[float],
+    cx List[float],
+    xs List[float],
+)
+    gpr := m.cols / m.group
+    rb := m.cols / 2
+    step := if KF_SUMS == 0 then (r1 - r0).max(1) else (KF_SUMS / gpr).max(1)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        if has_halves(m)
+            ys.rows_u4i8(
+                d[m.woff..m.woff + m.rows * rb],
+                m.aux[0],
+                m.aux[1],
+                xt,
+                sx,
+                cx,
+                xs,
+                rb,
+                m.group / 2,
+                a,
+                b,
+            )
+        else
+            ys.rows_u4i8(
+                d[m.woff..m.woff + m.rows * rb],
+                d[m.soff..m.soff + m.rows * gpr * 2],
+                d[m.boff..m.boff + m.rows * gpr * 2],
+                xt,
+                sx,
+                cx,
+                xs,
+                rb,
+                m.group / 2,
+                a,
+                b,
+            )
         a = b
 
 ## Token `t`'s rows of one `block_u4i8` call into `ys` from `y`: its group
@@ -1406,3 +1487,86 @@ fn matvecs_k_one_token(bf List[float])
             y := matvecs_k(d, [m, m], bf, xs)
             for mi in 0..2
                 assert_eq(y[mi], [matvec(d, m, bf, x) for x in xs])
+
+## A pass of several tokens with the sums and the fold in `rows_u4i8`
+## (half-precision scales) gives the bits of the fold in AIL and of each
+## token alone, exact and in the 8-bit mode, for every kernel width.
+@test fn kernel_fold_matches_fold_in_ail()
+    bf := f16_table()
+    mut plain := f16_table()
+    plain.push(0.0)
+    assert(rows_kernel(bf) and not rows_kernel(plain))
+    d, m0 := test_layer(300, 128, 4)
+    for act8 in [false, true]
+        for nt in [2, 3, 4, 5, 7, 9, 16]
+            if nt <= steps_max(act8)
+                mut m := m0
+                m.act8 = act8
+                xs := [
+                    [
+                        (1.3 * c.to_float() + 0.41 * t.to_float()).sin() * (1.0 + t.to_float())
+                        for c in 0..128
+                    ]
+                    for t in 0..nt
+                ]
+                y := matvecs_k(d, [m, m], bf, xs)
+                assert_eq(y, matvecs_k(d, [m, m], plain, xs))
+                for mi in 0..2
+                    assert_eq(y[mi], [matvec(d, m, bf, x) for x in xs])
+
+## bf16 scales copied to half precision (`half_scales`) give the bits of the
+## bf16 path, one token and several, exact and in the 8-bit mode; a value
+## half precision cannot hold keeps the matrix on the bf16 path.
+@test fn half_scales_match_bf16_scales()
+    bf := bf16_table()
+    mut raw := List[u8]()
+    mut s := 7
+    for _w in 0..300 * 128 / 8
+        s = (s * 1103515245 + 12345) % 2147483648
+        raw.push_u32_le(s % 4294967296)
+    soff := raw.len()
+    for i in 0..300 * 2
+        raw.push_u16_le(0x3c00 + i % 97)
+    boff := raw.len()
+    for i in 0..300 * 2
+        raw.push_u16_le(0xbc80 + i % 89)
+    d := bytes.from_list(raw)
+    m0 := QLin(
+        woff: 0,
+        soff: soff,
+        boff: boff,
+        rows: 300,
+        cols: 128,
+        bits: 4,
+        group: 64,
+        bias: [],
+        accel: false,
+        act8: false,
+        fmt: FMT_MLX,
+        aux: [],
+    )
+    mut mk := m0
+    mk.aux = half_scales(d, m0, bf16_half_table())
+    assert_eq(mk.aux.len(), 2)
+    for act8 in [false, true]
+        mut a := m0
+        a.act8 = act8
+        mut b := mk
+        b.act8 = act8
+        for nt in [1, 2, 3, 5]
+            xs := [
+                [
+                    (1.3 * c.to_float() + 0.41 * t.to_float()).sin() * (1.0 + t.to_float())
+                    for c in 0..128
+                ]
+                for t in 0..nt
+            ]
+            assert_eq(matvecs_k(d, [b], bf, xs), matvecs_k(d, [a], bf, xs))
+            assert_eq(matvec(d, b, bf, xs[0]), matvec(d, a, bf, xs[0]))
+    # 2^-30 is a bf16 number and not a half-precision one.
+    mut tiny := List[u8]()
+    tiny.push_u16_le(0x3080)
+    tiny.push_u16_le(0x3f80)
+    t := bf16_half_table()
+    assert_eq(bf16_as_f16(bytes.from_list(tiny), 0, 2, t).len(), 0)
+    assert_eq(bf16_as_f16(bytes.from_list(tiny), 2, 1, t).len(), 2)
