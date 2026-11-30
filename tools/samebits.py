@@ -235,12 +235,17 @@ def main():
             r = {"prompt": base[:40 + 13 * s], "max_tokens": 24 + 4 * s}
             if s % 3 == 1:
                 r.update({"temperature": 0.8, "seed": 11 + s})
-            if s == 2:
+            if s == 0:
+                # Drafted in the spare slots of the shared passes (checked below).
                 r["draft_ids"] = full[:20]
                 r["prompt"] = base
             creqs.append(r)
         try:
-            together = share.compare(exe, model, [2, 7], creqs, more, show=False) == 0
+            srows = []
+            together = share.compare(exe, model, [2, 7], creqs, more, show=False, rows=srows) == 0
+            # Two streams in passes of 5 slots: the first one's draft rides in them
+            # (more tokens fed than two a shared pass).
+            together = together and srows[0][6] > 0 and srows[0][7] > 2 * srows[0][6]
             together = together and share.compare(exe, model, [7], creqs, more + ["--act", "8"], show=False) == 0
         except Exception as err:
             print("concurrent requests over HTTP: " + str(err))

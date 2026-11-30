@@ -8,9 +8,14 @@ request's latency, the engine's passes (alone and shared, from `usage`), and
 whether every shared answer has the ids of its solo answer.
 
 usage: tools/share.py BIN MODEL_DIR [-k "1 2 3 5"] [-n N] [--chat] [--ids] [--act 8]
-                      [--prompts FILE] [--ahead N] [--sample]
+                      [--prompts FILE] [--file FILE]... [--ahead N] [--sample] [--no-lookup]
   --prompts: one prompt a line (default: built-in coding prompts); with --ids
              each line is token ids.
+  --file:    one whole file is one prompt (repeatable; replaces the others).
+  --no-lookup: no drafts from repeats (to time what they add).
+  Columns: total tokens a second over the client's wall time (t/s) and over the time
+  outside prompt feeding (dec); the engine's passes (solo; shared run: alone + shared),
+  tokens fed in shared passes, drafted tokens chosen/fed, latency per request.
   --chat:    wrap each prompt in ChatML turns (the model's chat template shape).
   --sample:  every other request samples (seeded), to check sampled streams too.
 """
@@ -108,24 +113,26 @@ def run_k(port, reqs):
     return out, lat, wall
 
 
-def make_reqs(prompts, n, sample):
+def make_reqs(prompts, n, sample, lookup=True):
     reqs = []
     for i, p in enumerate(prompts):
         r = {"prompt": p, "max_tokens": n}
+        if not lookup:
+            r["lookup"] = False
         if sample and i % 2 == 1:
             r.update({"temperature": 0.8, "seed": 100 + i})
         reqs.append(r)
     return reqs
 
 
-def compare(binary, model, ks, reqs, extra, show=True):
+def compare(binary, model, ks, reqs, extra, show=True, rows=None):
     """Solo, then shared, for each K in `ks`; returns how many answers differ.
 
     Each K's shared run gets a new server, so that no answer comes from the
     greedy memo of an earlier identical request."""
     srv, port = start(binary, model, extra)
     fails = 0
-    rows = []
+    rows = [] if rows is None else rows
     try:
         reqs = reqs[:max(ks)]
         # Solo: every request alone, one after the other (the first warms up).
@@ -137,7 +144,8 @@ def compare(binary, model, ks, reqs, extra, show=True):
             a, s, st = passes(u)
             pa = a - (last[0] if last else 0)
             ps = s - (last[1] if last else 0)
-            solo.append((got["choices"][0]["ids"], ms, len(got["choices"][0]["ids"]), pa + ps))
+            solo.append((got["choices"][0]["ids"], ms, len(got["choices"][0]["ids"]), pa + ps,
+                         u["ms_first"] / 1000.0))
             last = (a, s)
         srv.kill()
         srv.wait()
@@ -152,21 +160,25 @@ def compare(binary, model, ks, reqs, extra, show=True):
             same = sum(1 for i, o in enumerate(out) if o["choices"][0]["ids"] == solo[i][0])
             fails += k - same
             solo_s = sum(solo[i][1] for i in range(k))
+            # Decoding only: prompts are fed one after the other in both runs, so
+            # their time (`ms_first`) comes off the wall time.
+            solo_d = toks / max(1e-9, solo_s - sum(solo[i][4] for i in range(k)))
+            share_d = toks / max(1e-9, wall - sum(o["usage"]["ms_first"] for o in out) / 1000.0)
             solo_p = sum(solo[i][3] for i in range(k))
             drafted = sum(o["usage"]["drafted_tokens"] for o in out)
             chosen = sum(o["usage"]["accepted_tokens"] for o in out)
-            rows.append((k, toks, toks / solo_s, toks / wall, solo_p, da, ds, st, drafted, chosen,
+            rows.append((k, toks, toks / solo_s, toks / wall, solo_p, da, ds, st, drafted, chosen, solo_d, share_d,
                          sum(solo[i][1] for i in range(k)) / k, sum(lat) / k, max(lat), same))
     finally:
         srv.kill()
         srv.wait()
     if show:
-        print("{:>3} {:>6} {:>9} {:>9} {:>6} {:>11} {:>7} {:>9} {:>9} {:>9} {:>9}  {}".format(
-            "K", "tokens", "solo t/s", "share t/s", "solo p", "share a+s p", "fed", "drafts",
-            "solo lat", "mean lat", "max lat", "same ids"))
-        for k, toks, sr, tr, sp, da, ds, st, dr, ch, sl, ml, xl, same in rows:
-            print("{:>3} {:>6} {:>9.2f} {:>9.2f} {:>6} {:>11} {:>7} {:>9} {:>8.1f}s {:>8.1f}s {:>8.1f}s  {} of {}".format(
-                k, toks, sr, tr, sp, "%d+%d" % (da, ds), st, "%d/%d" % (ch, dr), sl, ml, xl, same, k),
+        print("{:>3} {:>6} {:>9} {:>9} {:>9} {:>9} {:>6} {:>11} {:>7} {:>9} {:>9} {:>9} {:>9}  {}".format(
+            "K", "tokens", "solo t/s", "share t/s", "solo dec", "share dec", "solo p", "share a+s p",
+            "fed", "drafts", "solo lat", "mean lat", "max lat", "same ids"))
+        for k, toks, sr, tr, sp, da, ds, st, dr, ch, sd, td, sl, ml, xl, same in rows:
+            print("{:>3} {:>6} {:>9.2f} {:>9.2f} {:>9.2f} {:>9.2f} {:>6} {:>11} {:>7} {:>9} {:>8.1f}s {:>8.1f}s {:>8.1f}s  {} of {}".format(
+                k, toks, sr, tr, sd, td, sp, "%d+%d" % (da, ds), st, "%d/%d" % (ch, dr), sl, ml, xl, same, k),
                 flush=True)
     return fails
 
@@ -175,6 +187,8 @@ def main():
     args = sys.argv[1:]
     ks, n, use_chat, as_ids, extra, pfile, sample = [1, 2, 3, 5], 60, False, False, [], None, False
     ahead = "0"
+    files = []
+    lookup = True
     pos = []
     i = 0
     while i < len(args):
@@ -187,6 +201,10 @@ def main():
             use_chat = True; i += 1
         elif a == "--ids":
             as_ids = True; i += 1
+        elif a == "--file":
+            files.append(args[i + 1]); i += 2
+        elif a == "--no-lookup":
+            lookup = False; i += 1
         elif a == "--sample":
             sample = True; i += 1
         elif a == "--act":
@@ -202,13 +220,15 @@ def main():
     prompts = PROMPTS
     if pfile:
         prompts = [l.rstrip("\n") for l in open(pfile) if l.strip()]
+    if files:
+        prompts = [open(f).read() for f in files]
     if as_ids:
         prompts = [[int(t) for t in p.split()] for p in prompts]
     elif use_chat:
         prompts = [chat(p) for p in prompts]
     if max(ks) > len(prompts):
         sys.exit("share: more clients than prompts")
-    fails = compare(pos[0], pos[1], ks, make_reqs(prompts, n, sample), extra + ["--ahead", ahead])
+    fails = compare(pos[0], pos[1], ks, make_reqs(prompts, n, sample, lookup), extra + ["--ahead", ahead])
     print("all match" if fails == 0 else "{} differ".format(fails))
     sys.exit(1 if fails else 0)
 
