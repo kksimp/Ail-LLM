@@ -8,7 +8,7 @@
 #   ./run.sh serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8] [--ahead N]  resident engine: JSON lines on stdin/stdout
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
-#   ./run.sh replay [MODEL_DIR]            the f32 token's plans (--gpu-token) run by AIL's kernels compiled as C++, any host
+#   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
 #   ./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]  drafts on against --no-lookup, 14 editor prompts
 #   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
@@ -88,7 +88,7 @@ case "$cmd" in
         exec python3 tools/samebits.py "$exe" "$@"
         ;;
     replay)
-        # The f32 token's plan of every form (src/llm/gtok.ail) against its CPU reference, through AIL's
+        # The f32 token's plan and a prompt block's plan of every form (src/llm/gtok.ail) against its CPU reference, through AIL's
         # tools/gpu/layer/replay.cpp: the device kernels compiled as C++, so no GPU is needed. Default: the
         # samebits model (bfloat16 scales, which the fused forms take as the same values in halves) and a
         # copy with half-precision scales in the file. A 1.5B model takes hours there (an OS thread a GPU

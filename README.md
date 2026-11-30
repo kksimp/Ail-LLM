@@ -27,7 +27,7 @@ architectures, the server and speed work come next; Windows comes last.
 ./run.sh --accel MODEL_DIR "fn fib(n int) int"   # the GPU build (macOS, experimental)
 ./run.sh MODEL_DIR "fn fib(n int) int" --gpu-head greedy  # the output head on the GPU (Metal or Vulkan, experimental)
 ./run.sh MODEL_DIR "fn fib(n int) int" --gpu-token f32-fused  # a whole token on the GPU, AIL's f32 profile (Metal, experimental)
-./run.sh replay                                  # the f32 token's plans through AIL's kernels as C++ (any host)
+./run.sh replay                                  # the f32 token's and prompt blocks' plans through AIL's kernels as C++ (any host)
 ```
 
 `--gpu-head exact` (also `serve ... --gpu-head exact`) runs the output head's 4-bit product
@@ -47,22 +47,26 @@ packs for the next one. Attention stays on the CPU over the CPU's cache. The hid
 the CPU's bit for bit (`SAMEBITS_EXTRA="--gpu-layers exact --gpu-head exact" ./run.sh samebits`).
 
 `--gpu-token f32` (also for `serve`) runs a whole decode token on the GPU as one plan: every
-layer, the final norm, the head and the argmax in one `run_all` on AIL's f32 profile, the KV
-cache on the device in half precision, only the token (or, when sampling, the logits) read
-back. Its numbers are AIL's f32 profile, **not** the exact path's: `f32` packs each product's
-inputs to one digit (the fastest form, and coarse: on the 1.5B model its logits differ from
-the exact path's by up to a quarter of the largest), `f32-fused` and `f32-plain` to three
-digits (within 4e-4 of the largest logit). It checks three tokens at load against the same
-profile written in AIL on the CPU, every layer and logit bit for bit, and stays on the CPU's
-exact path otherwise. bfloat16 scales go up as halves of the same values for the fused forms
-when every one is exactly a half (else those forms run as `f32-plain`, and the load line says
-which). The prompt is fed one token a run; drafts, memos and prefix files are
-not used. Metal only at this AIL (on Vulkan it says so and stays on the CPU);
+layer, the final norm, the head and the argmax in one `run_all` on AIL's f32 profile (AIL's
+fastest token plan of seed 30a: 12 dispatches a layer), the KV cache on the device in half
+precision, only the token (or, when sampling, the logits) read back. The prompt goes in blocks
+of up to 128 tokens (64 with three digits on a 1.5B model), each block one `run_all` of every
+layer for all its tokens (AIL's `Prefill32`). Its numbers are AIL's f32 profile, **not** the
+exact path's: `f32` packs each product's inputs to one digit (the fastest form, and coarse: on
+the 1.5B model its logits differ from the exact path's by up to a sixth of the largest),
+`f32-fused` and `f32-plain` to three digits (within 4e-4 of the largest logit; `plain` is the
+slower form with every sum in order, for bfloat16 scales that are not all halves). It checks
+two prompt blocks and two tokens at load against the same profile written in AIL on the CPU,
+every layer and logit bit for bit, and stays on the CPU's exact path otherwise. bfloat16 scales
+go up as halves of the same values for the fused forms when every one is exactly a half (else
+those forms run as `f32-plain`, and the load line says which). Drafts, memos and prefix files
+are not used. Metal only at this AIL (on Vulkan it says so and stays on the CPU);
 `AIL_LLM_TOKEN_CPU=1` runs the CPU reference in the device's place, and `./run.sh replay`
-runs the plans through AIL's kernels compiled as C++ on any host. `./run.sh kernels MODEL_DIR
---gpu-token f32` prints only its lines: the quality against the exact path on a prompt, then
-ms a token at positions 64, 255 and 1023 (upload, GPU, read back) beside the CPU's exact
-token. See [notes/gpu-token.md](notes/gpu-token.md).
+runs the plans (a token and a prompt block of each form) through AIL's kernels compiled as C++
+on any host. `./run.sh kernels MODEL_DIR --gpu-token f32` prints only its lines: the quality
+against the exact path on a prompt, ms a token at positions 64, 255 and 1023 (upload, GPU,
+read back) beside the CPU's exact token, then a prompt of 16, 64 and 128 tokens in blocks (ms
+and prompt tokens a second). See [notes/gpu-token.md](notes/gpu-token.md).
 
 `--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
 `src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the

@@ -845,3 +845,43 @@ runs at 13.6 tok/s against the CPU's 24.7 to 29. What the device spends is not t
 at AIL's own kernel rate (130 GMAC/s at one lane) a token's 1.5 GMAC are about 12 ms, and
 the one-digit token is 50. Sent to kksimp/ail issue 1599.
 
+## Seed 30a (AIL fcbfea2cc): AIL's faster token plan and prompt blocks (`--gpu-token`, 2026-11-30)
+
+**Built.** `--gpu-token` takes the 30a token plan of AIL's `layer.ail token`
+([notes/gpu-token.md](../notes/gpu-token.md)): `f32` (one digit) and `f32-fused` (three) are 12
+dispatches a layer and 3 for the head, 339 a token on the 1.5B model, from 452 (16 and 4):
+`Kernels32.product` with the residual inside it and AIL's measured per-shape layout, `rope_qkv`
+with the q, k, v bias, `attn_softmax16`, `attn_blocks` four outputs a thread, and the RMSNorm
+in the 16-lane order. AIL measured that plan on the M2 at 24.3 ms a token at position 255 (one
+digit, 41 tok/s) and 43.9 (three digits); ail-llm's 29h plans measured 53.5 and 74.3 ms there. `f32-plain` keeps 24 and 5 (677) and the 29h numbers. A prompt now goes in blocks
+(`Prefill32`, std.gpu.27 to 36): 23 dispatches a layer and 5 for the head a block, up to 128
+tokens a block for one digit and 64 for three on the 1.5B model (the integer sums of gate and
+up, 1.7 and 5.2 MB a token, held under 384 MiB); AIL measured 86 prompt tok/s for 128 tokens in
+one block on the M2 (one digit, 28 layers; 38 with three digits, ADR 1396), where a prompt token
+was one decode token before.
+
+**Block feed and token feed.** By std.gpu.27 and 34 a token in a block has the bits of the
+one-token op at its position with the softmax's sum in order, whatever the block size. So the
+plain form's blocks equal its decode tokens bit for bit, and the fused forms' do not: their
+decode token sums the softmax in the 16-lane order, which `Prefill32` has not. The CPU reference
+has both (prompt tokens and decode tokens), the load check runs two blocks and two tokens
+against it, and in the fused forms a request reuses only the cache positions a block wrote,
+so a request still gets the bits of a fresh run (sent to AIL as a request: a 16-lane softmax
+for blocks).
+
+**Verified in the cloud, without Metal** (the f32 and prefill kernels still trap on Vulkan): all
+six plans (decode token and a 7-token block, three forms) through AIL's kernels as C++ against
+the CPU reference, byte for byte, 0 differences, on the samebits model with both scale types and
+on the real 1.5B model (677, 339 and 649 dispatches); negative controls (each of the softmax
+order, the RMSNorm mode and the one-digit fold mode changed on one side) are all caught. The
+exact paths are unchanged (`samebits` against the recorded hashes).
+
+**Quality** (CPU reference, 1.5B model, 58-token code prompt, one decode token a position):
+one digit 2.34 largest logit difference (0.17 of the largest; 3.60 and 0.26 at 29h), the same
+top token at 57 of 58 positions (54 at 29h); three digits 0.0055 and 58 of 58. Fed in blocks,
+the last token's logits are within 0.82 (one digit) and 0.0024 (three) of the exact path's, the
+same top token. A 48-token code generation: both forms all 48 ids equal to the exact path's.
+
+**Not measured:** any time on a GPU. The Mac run decides: `./run.sh kernels MODEL_DIR
+--gpu-token f32` (and `f32-fused`) prints ms a token at positions 64, 255 and 1023 and the
+prompt lines for 16, 64 and 128 tokens.

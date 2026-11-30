@@ -294,7 +294,7 @@ def main():
     # ids are reported against the exact path's, not required to equal them. Where its kernels do not run (they
     # are Metal only), AIL_LLM_TOKEN_CPU=1 runs the profile's CPU reference in the device's place.
     exact = gen([])[0].split()
-    for form in ("f32", "f32-plain"):
+    for form in ("f32", "f32-fused", "f32-plain"):
         env = dict(os.environ)
         for attempt in (0, 1):
             p = subprocess.run([exe, model, "x", "--ids", ids, "-n", "80", "--quiet"] + more + ["--gpu-token", form],
@@ -312,8 +312,11 @@ def main():
             k += 1
         where = "the device" if "Metal" in said else ("the CPU reference" if "CPU reference" in said else "NOT RUN")
         tail = "all equal" if k == len(exact) == len(got) else "first difference at %d" % k
-        print("f32 token %s on %s: %d of %d greedy ids equal to the exact path's (%s; reported, not required)"
-              % (form, where, k, len(exact), tail))
+        # The ids' hash is the same on the device and on the CPU reference (the load check holds them to the same
+        # bits), so it compares a Mac's device run with a Linux box's CPU reference run.
+        idh = hashlib.sha256(" ".join(got).encode()).hexdigest()[:16]
+        print("f32 token %s on %s: %d of %d greedy ids equal to the exact path's (%s; reported, not required); ids %s"
+              % (form, where, k, len(exact), tail, idh))
         print("  " + said)
     text = "".join("%s %s\n" % (h, k) for k, h in rows)
     print(text, end="")
