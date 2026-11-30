@@ -181,6 +181,22 @@ def main():
             want = [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:]
             served = served and " ".join(map(str, got["ids"])) == want
         print("fresh runs and a resident engine (memo, drafts): " + ("same tokens" if served else "DIFFERENT"))
+    # The greedy head on the GPU (`--gpu-head greedy`, macOS): the CPU's tokens, in both
+    # activation modes. Elsewhere the head stays on the CPU, and the line says so.
+    gh = True
+    where = ""
+    for act in ([], ["--act", "8"]):
+        cpu, _ = gen(act)
+        p = subprocess.run([exe, model, "x", "--ids", ids, "-n", "80", "--quiet"] + act + more
+                           + ["--gpu-head", "greedy"], capture_output=True, text=True)
+        if p.returncode != 0:
+            sys.exit("samebits: ail-llm failed:\n" + p.stderr)
+        got = [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:]
+        said = [l for l in p.stderr.splitlines() if l.startswith("--gpu-head")]
+        where = where or (said[0] if said else "")
+        gh = gh and got == cpu
+    print("head on the CPU and greedy head on the GPU: " + ("same tokens" if gh else "DIFFERENT") + " (" + where + ")")
+    ok_gh = gh
     text = "".join("%s %s\n" % (h, k) for k, h in rows)
     print(text, end="")
     ok = rows[0][1] == rows[2][1] and rows[1][1] == rows[3][1]
@@ -192,7 +208,7 @@ def main():
     print("default half-precision cache, block, one-token and prefix file: " + ("same bits" if lo else "DIFFERENT"))
     a8 = rows[14][1] == rows[16][1] and rows[15][1] == rows[17][1]
     print("8-bit activation mode, block and one-token: " + ("same bits" if a8 else "DIFFERENT"))
-    ok = ok and pre and drafts and served and lo and a8
+    ok = ok and pre and drafts and served and lo and a8 and ok_gh
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":
             open(EXPECT, "w").write(text)

@@ -1,99 +1,120 @@
 use std.gpu
 use std.time
 
-# The output head on the GPU (`--gpu-head exact|f32`, opt-in, macOS only):
-# the head's 4-bit weights are uploaded once, and each token's `block_u4i8`
-# group sums are computed by AIL's Metal integer kernel (std.gpu.9). The sums
-# are exact integers equal to the CPU's, so in `exact` mode they are read back
-# and folded on the CPU by `fold_rows`, the expression of `rows4` in the same
-# order: the logits are those of the CPU bit for bit, and `samebits` holds.
-# In `f32` mode the fold also runs on the GPU in single precision
-# (`FOLD_MSL`) and only the logits are read back: faster, not the CPU's bits.
+# The output head on the GPU (`--gpu-head exact|greedy|f32`, opt-in, macOS
+# only), and the timing of one layer's products there (`bench_gpu_layer`).
+# A 4-bit matrix's weights, scales and biases are uploaded once; a token's
+# exact integer group sums are made by a Metal kernel: AIL's fastest
+# `block_u4i8` kernel for the one `i8` plane of `--act 8` (std.gpu.9,
+# `u4i8_pipeline_fast`), or this file's `u4xr` for the exact activations
+# (32-bit integers, one pass instead of three planes). The sums equal the
+# CPU's (integer math), and then:
 #
-# Three ways to get the sums (`KERN_*`), all timed by `bench_gpu_head`: AIL's
-# one-lane kernel once a digit plane, then a combining kernel that adds
-# `s0 + 256 s1 + 65536 s2`; AIL's four-lane kernel over the three planes at
-# once, then the same combining; or this file's own kernel (`u4x`), which
-# takes the activations as 32-bit integers and needs one pass whatever the
-# mode. `x_lim` keeps every exact sum, and every partial sum, below 2^25, so
-# 32-bit integer math on the GPU is exact in all three. With `--act 8` there
-# is one plane and nothing to combine.
+# - `exact` reads every sum back and folds on the CPU (`fold_rows`, the
+#   expression of `rows4` in its order): the CPU's logits bit for bit.
+# - `greedy` folds on the GPU in `f32` with a bound on its error, finds the
+#   rows whose logit could be the largest (`foldb`, `maxlo`, `maxall`,
+#   `cands`) and reads back only their sums (`gather`), which the CPU folds
+#   exactly. The largest logit, and so the greedy token, is the CPU's; the
+#   other logits are not computed (`-inf`), so it is only for greedy decoding
+#   with no penalty.
+# - `f32` folds on the GPU in `f32` and reads back every logit: not the
+#   CPU's bits.
+#
+# Reading a buffer back costs about 15 ns a byte on the M2 with std.gpu as it
+# is (`Buffer.read_sums` copies a byte at a time), so what is read back
+# decides the speed; `greedy` reads a few KiB.
 
-## What the head on the GPU holds: the device, the uploaded weights (and, for
-## the `f32` fold, scales and biases), the buffers a token uses, and the
-## pipelines. Made by `gpu_head_open`.
-pub struct GHead
-    dev gpu.Device
-    ## Fold on the GPU in f32 (`--gpu-head f32`) instead of on the CPU.
-    pub f32 bool
-    ## The activation mode the buffers were made for (`QLin.act8`).
-    act8 bool
-    ## The one-lane SIMD-group kernel fits (`g` a power of two, 16 to 512).
-    simd bool
+## How the head on the GPU gives the logits (`--gpu-head`).
+MODE_EXACT := 0
+MODE_F32 := 1
+MODE_GREEDY := 2
+
+## How the sums are made: AIL's fastest kernel on the one `i8` plane of
+## `--act 8`, or `u4x` (a thread a group) or `u4xr` (four rows a thread) on
+## 32-bit activations.
+KERN_FAST := 0
+KERN_X1 := 1
+KERN_X4 := 2
+
+## The most rows `greedy` reads back; more candidates read every sum.
+KMAX := 64
+
+## Threads of the first step of the search for the largest lower bound.
+MAX_PARTS := 1024
+
+## A 4-bit matrix on the GPU: the uploaded weights, scales and biases, the
+## sums of a token, the `f32` fold's output, and the bias as `f32`.
+struct GMat
     rows int
     gpr int
     rb int
     g int
-    ## 1 for a bf16 model file, 0 for f16 (the scales' 16-bit type).
-    bf16 int
     w gpu.Buffer
-    ## The activations, one buffer a plane (`xs[0]` only with `--act 8`), the
-    ## three planes as the four lanes of `block_i8` (`xt4`), for `lanes`, and
-    ## as 32-bit integers (`xi`), for `u4x`.
-    xp List[gpu.Buffer]
-    xt4 gpu.Buffer
-    xi gpu.Buffer
-    ## The sums of each plane, one buffer a plane, and those of the four-lane
-    ## kernel; `sums` the combined sums (the plane's own with `--act 8`).
-    ps List[gpu.Buffer]
-    lanes gpu.Buffer
-    sums gpu.Buffer
     sc gpu.Buffer
     bi gpu.Buffer
-    gx gpu.Buffer
+    sums gpu.Buffer
     out gpu.Buffer
-    pu gpu.Pipeline
-    p1 gpu.Pipeline
-    pc3 gpu.Pipeline
-    pc4 gpu.Pipeline
-    pf gpu.Pipeline
-    px gpu.Pipeline
+    bias gpu.Buffer
+    hasb int
+
+## The inputs of a product on the GPU: the `i8` plane (`--act 8`), the
+## activations as 32-bit integers, and the three numbers of each group the
+## fold needs (`sx`, `cx`, `xs`) as `f32`.
+struct GIn
+    x8 gpu.Buffer
+    xi gpu.Buffer
+    gx gpu.Buffer
+
+## The pipelines: AIL's fast kernel and this file's kernels (`HEAD_MSL`).
+struct GPipes
+    fast gpu.Pipeline
+    x1 gpu.Pipeline
+    x4 gpu.Pipeline
+    fold gpu.Pipeline
+    foldb gpu.Pipeline
+    maxlo gpu.Pipeline
+    maxall gpu.Pipeline
+    cands gpu.Pipeline
+    gather gpu.Pipeline
+
+## The head on the GPU (made by `gpu_head_open`).
+pub struct GHead
+    dev gpu.Device
+    ## `MODE_EXACT`, `MODE_F32` or `MODE_GREEDY`.
+    mode int
+    ## The activation mode the buffers were made for (`QLin.act8`).
+    act8 bool
+    ## 1 for a bf16 model file, 0 for f16 (the scales' 16-bit type).
+    bf16 int
+    mat GMat
+    xin GIn
+    pp GPipes
+    ## `greedy`: each row's lower and upper bound, the first step's maxima
+    ## and then the largest lower bound, and what is read back: the count of
+    ## candidates, a flag for a number that is not finite, `KMAX` rows and
+    ## their sums.
+    lo gpu.Buffer
+    hi gpu.Buffer
+    parts int
+    part gpu.Buffer
+    res gpu.Buffer
     ## Milliseconds the weights took to upload, for `bench_gpu_head`.
     pub upload_ms int
 
-## How the sums are made: AIL's one-lane kernel a plane, AIL's four-lane
-## kernel, or `u4x` (one pass, 32-bit activations).
-KERN_AIL := 0
-KERN_AIL4 := 1
-KERN_I32 := 2
-
-## The combining kernels, the f32 fold and `u4x` (std.gpu.4 source). Unsigned math,
-## so the C++ rules on signed overflow and shifts do not apply; the true sums
-## fit in 32 bits, so the result is the CPU's `wrapping_add` of the planes.
-FOLD_MSL := """
+## This file's kernels (std.gpu.4 source). `u4x` and `u4xr`: the exact sums
+## of `block_u4i8` with 32-bit activations (`x_lim` keeps every sum and
+## partial sum below 2^25), the low nibbles against the group's first `g`
+## inputs and the high ones against the next `g`. `fold`: a row's logit in
+## `f32` from its sums. `foldb`: the same plus a bound on its error against
+## the CPU's `f64` fold (see `bound_note`), as the row's lower and upper
+## bounds. `maxlo` and `maxall`: the largest lower bound, in two steps.
+## `cands`: the rows whose upper bound reaches it. `gather`: their sums.
+HEAD_MSL := """
     #include <metal_stdlib>
     using namespace metal;
-    kernel void comb3(device const int* a [[buffer(0)]], device const int* b [[buffer(1)]], device const int* c [[buffer(2)]], device int* s [[buffer(3)]], constant int& n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
-        if (i >= uint(n)) return;
-        s[i] = as_type<int>(as_type<uint>(a[i]) + (as_type<uint>(b[i]) << 8) + (as_type<uint>(c[i]) << 16));
-    }
-    kernel void comb4(device const int* l [[buffer(0)]], device int* s [[buffer(1)]], constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) \{
-        if (i >= uint(n)) return;
-        uint k = i * 4u;
-        s[i] = as_type<int>(as_type<uint>(l[k]) + (as_type<uint>(l[k + 1u]) << 8) + (as_type<uint>(l[k + 2u]) << 16));
-    }
     static float h16(ushort h, int bf16) \{
         return bf16 != 0 ? as_type<float>(uint(h) << 16) : float(as_type<half>(h));
-    }
-    kernel void fold(device const int* s [[buffer(0)]], device const ushort* sc [[buffer(1)]], device const ushort* bi [[buffer(2)]], device const float* gx [[buffer(3)]], device float* out [[buffer(4)]], constant int& gpr [[buffer(5)]], constant int& rows [[buffer(6)]], constant int& bf16 [[buffer(7)]], uint r [[thread_position_in_grid]]) \{
-        if (r >= uint(rows)) return;
-        ulong at = ulong(r) * ulong(gpr);
-        float acc = 0.0f;
-        for (int k = 0; k < gpr; k++) \{
-            float z = h16(bi[at + ulong(k)], bf16);
-            acc += h16(sc[at + ulong(k)], bf16) * (gx[3 * k] * float(s[at + ulong(k)]) + gx[3 * k + 1]) + z * gx[3 * k + 2];
-        }
-        out[r] = acc;
     }
     static int dot8(uint w, int4 lo, int4 hi) \{
         int4 a = int4(int(w & 15u), int((w >> 8) & 15u), int((w >> 16) & 15u), int(w >> 24 & 15u)) * lo
@@ -116,100 +137,117 @@ FOLD_MSL := """
         }
         out[i] = acc;
     }
+    kernel void u4xr(device const uint4* w [[buffer(0)]], device const int4* x [[buffer(1)]], device int* out [[buffer(2)]], constant int& rb [[buffer(3)]], constant int& g [[buffer(4)]], constant int& rows [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        uint groups = uint(rb) / uint(g);
+        uint group = i % groups;
+        uint row0 = (i / groups) * 4u;
+        if (row0 >= uint(rows)) return;
+        device const int4* xl = x + group * 2u * uint(g) / 4u;
+        device const int4* xh = xl + uint(g) / 4u;
+        device const uint4* wr[4];
+        int acc[4];
+        for (uint r = 0; r < 4u; r++) \{
+            uint rr = min(row0 + r, uint(rows) - 1u);
+            wr[r] = w + (ulong(rr) * ulong(rb) + ulong(group) * ulong(g)) / 16ul;
+            acc[r] = 0;
+        }
+        for (uint k = 0; k < uint(g) / 16u; k++) \{
+            uint b = 4u * k;
+            int4 l0 = xl[b]; int4 l1 = xl[b + 1u]; int4 l2 = xl[b + 2u]; int4 l3 = xl[b + 3u];
+            int4 h0 = xh[b]; int4 h1 = xh[b + 1u]; int4 h2 = xh[b + 2u]; int4 h3 = xh[b + 3u];
+            for (uint r = 0; r < 4u; r++) \{
+                uint4 v = wr[r][k];
+                acc[r] += dot8(v.x, l0, h0) + dot8(v.y, l1, h1) + dot8(v.z, l2, h2) + dot8(v.w, l3, h3);
+            }
+        }
+        for (uint r = 0; r < 4u; r++)
+            if (row0 + r < uint(rows))
+                out[(row0 + r) * groups + group] = acc[r];
+    }
+    kernel void fold(device const int* s [[buffer(0)]], device const ushort* sc [[buffer(1)]], device const ushort* bi [[buffer(2)]], device const float* gx [[buffer(3)]], device float* out [[buffer(4)]], constant int& gpr [[buffer(5)]], constant int& rows [[buffer(6)]], constant int& bf16 [[buffer(7)]], uint r [[thread_position_in_grid]]) \{
+        if (r >= uint(rows)) return;
+        ulong at = ulong(r) * ulong(gpr);
+        float acc = 0.0f;
+        for (int k = 0; k < gpr; k++) \{
+            float z = h16(bi[at + ulong(k)], bf16);
+            acc += h16(sc[at + ulong(k)], bf16) * (gx[3 * k] * float(s[at + ulong(k)]) + gx[3 * k + 1]) + z * gx[3 * k + 2];
+        }
+        out[r] = acc;
+    }
+    kernel void foldb(device const int* s [[buffer(0)]], device const ushort* sc [[buffer(1)]], device const ushort* bi [[buffer(2)]], device const float* gx [[buffer(3)]], device const float* bias [[buffer(4)]], device float* lo [[buffer(5)]], device float* hi [[buffer(6)]], device int* res [[buffer(7)]], constant int& gpr [[buffer(8)]], constant int& rows [[buffer(9)]], constant int& bf16 [[buffer(10)]], constant int& hasb [[buffer(11)]], uint r [[thread_position_in_grid]]) \{
+        if (r >= uint(rows)) return;
+        ulong at = ulong(r) * ulong(gpr);
+        float acc = 0.0f;
+        float a = 0.0f;
+        for (int k = 0; k < gpr; k++) \{
+            float c = h16(sc[at + ulong(k)], bf16);
+            float z = h16(bi[at + ulong(k)], bf16);
+            float sxs = gx[3 * k] * float(s[at + ulong(k)]);
+            float t2 = z * gx[3 * k + 2];
+            acc += c * (sxs + gx[3 * k + 1]) + t2;
+            a += fabs(c) * (fabs(sxs) + fabs(gx[3 * k + 1])) + fabs(t2);
+        }
+        if (hasb != 0) \{
+            acc += bias[r];
+            a += fabs(bias[r]);
+        }
+        float e = float(2 * (gpr + 8)) * 5.9604645e-08f * a + 1.0e-30f;
+        if ((as_type<uint>(acc) & 0x7f800000u) == 0x7f800000u || (as_type<uint>(a) & 0x7f800000u) == 0x7f800000u || (as_type<uint>(e) & 0x7f800000u) == 0x7f800000u)
+            res[1] = 1;
+        lo[r] = acc - e;
+        hi[r] = acc + e;
+    }
+    kernel void maxlo(device const float* lo [[buffer(0)]], device float* part [[buffer(1)]], constant int& rows [[buffer(2)]], constant int& parts [[buffer(3)]], uint t [[thread_position_in_grid]]) \{
+        if (t >= uint(parts)) return;
+        float m = lo[t];
+        for (uint r = t + uint(parts); r < uint(rows); r += uint(parts))
+            m = max(m, lo[r]);
+        part[t] = m;
+    }
+    kernel void maxall(device float* part [[buffer(0)]], constant int& parts [[buffer(1)]], uint t [[thread_position_in_grid]]) \{
+        if (t != 0u) return;
+        float m = part[0];
+        for (int i = 1; i < parts; i++)
+            m = max(m, part[i]);
+        part[parts] = m;
+    }
+    kernel void cands(device const float* hi [[buffer(0)]], device const float* part [[buffer(1)]], device int* res [[buffer(2)]], constant int& rows [[buffer(3)]], constant int& parts [[buffer(4)]], constant int& kmax [[buffer(5)]], uint r [[thread_position_in_grid]]) \{
+        if (r >= uint(rows)) return;
+        if (hi[r] >= part[parts]) \{
+            int k = atomic_fetch_add_explicit((device atomic_int*)res, 1, memory_order_relaxed);
+            if (k < kmax) res[2 + k] = int(r);
+        }
+    }
+    kernel void gather(device const int* s [[buffer(0)]], device int* res [[buffer(1)]], constant int& gpr [[buffer(2)]], constant int& kmax [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        uint k = i / uint(gpr);
+        uint g = i % uint(gpr);
+        if (k >= uint(kmax) || int(k) >= min(res[0], kmax)) return;
+        res[2 + kmax + int(i)] = s[ulong(res[2 + int(k)]) * ulong(gpr) + ulong(g)];
+    }
     """
 
-## Why the head stays on the CPU, or `""` when `m` can go to the GPU: a 4-bit
-## MLX matrix whose group of packed bytes the kernels take.
+# How `foldb`'s bound is made (`bound_note`). The GPU's `f32` logit of a row
+# rounds the inputs `sx`, `cx`, `xs` and the sum `s` (each once), then does
+# at most 6 operations a group and one add a group into the row's sum, and
+# two for the bias: every term carries at most `gpr + 8` roundings of
+# relative size `u = 2^-24`, so the logit is within `gamma(gpr + 8) * A` of
+# the true one, with `A` the sum of the terms' magnitudes; the CPU's `f64`
+# fold is within `2^-29` times that. `foldb` takes twice `(gpr + 8) * u * A`,
+# which also covers the rounding of `A` and of `acc -+ e`, and `1e-30` for
+# flushed denormals. The largest true logit is at least the largest lower
+# bound `L`, so every row whose CPU logit could be the largest has an upper
+# bound of at least `L`: those rows, folded exactly on the CPU, give the
+# CPU's largest logit and its first row. A number that is not finite sets a
+# flag, and the head then runs on the CPU.
+
+## Why `m` stays on the CPU, or `""` when it can go to the GPU: a 4-bit MLX
+## matrix whose group of packed bytes the kernels take.
 fn gpu_head_fits(m QLin) str
     if m.fmt != FMT_MLX or m.bits != 4
-        return "only a 4-bit MLX head runs on the GPU"
+        return "only a 4-bit MLX matrix runs on the GPU"
     if (m.group / 2) % 16 != 0 or m.cols % m.group != 0
         return "group size {m.group} does not fit the GPU kernel"
     ""
-
-## Opens the GPU and uploads `m`, the head, for the activation mode of
-## `m.act8`. A failure is the reason as text; nothing is kept then.
-pub fn gpu_head_open(d bytes, m QLin, bf List[float], f32 bool) GHead ! Fail
-    why := gpu_head_fits(m)
-    if why != ""
-        return Fail(msg: why)
-    dev := gpu.open() else err
-        return Fail(msg: "{err}")
-    rb := m.cols / 2
-    g := m.group / 2
-    gpr := m.cols / m.group
-    n := m.rows * gpr
-    t0 := time.mono_ns()
-    w := dev.upload(d[m.woff..m.woff + m.rows * rb]) else err
-        return Fail(msg: "{err}")
-    sc := dev.upload(d[m.soff..m.soff + n * 2]) else err
-        return Fail(msg: "{err}")
-    bi := dev.upload(d[m.boff..m.boff + n * 2]) else err
-        return Fail(msg: "{err}")
-    upload_ms := (time.mono_ns() - t0) / 1000000
-    simd := g >= 16 and g <= 512 and (g & (g - 1)) == 0
-    planes := if m.act8 then 1 else 3
-    mut xp := List[gpu.Buffer]()
-    mut ps := List[gpu.Buffer]()
-    for _p in 0..planes
-        xp.push(buf(dev, m.cols)?)
-        ps.push(buf(dev, n * 4)?)
-    xt4 := buf(dev, if m.act8 then 4 else 4 * m.cols)?
-    xi := buf(dev, 4 * m.cols)?
-    lanes := buf(dev, if m.act8 then 4 else 4 * n * 4)?
-    sums := if m.act8 then ps[0] else buf(dev, n * 4)?
-    gx := buf(dev, 3 * gpr * 4)?
-    out := buf(dev, m.rows * 4)?
-    pu := dev.u4i8_pipeline() else err
-        return Fail(msg: "{err}")
-    p1 := pipe1(dev, simd)?
-    pc3 := dev.pipeline(FOLD_MSL, "comb3") else err
-        return Fail(msg: "{err}")
-    pc4 := dev.pipeline(FOLD_MSL, "comb4") else err
-        return Fail(msg: "{err}")
-    pf := dev.pipeline(FOLD_MSL, "fold") else err
-        return Fail(msg: "{err}")
-    px := dev.pipeline(FOLD_MSL, "u4x") else err
-        return Fail(msg: "{err}")
-    GHead(
-        dev: dev,
-        f32: f32,
-        act8: m.act8,
-        simd: simd,
-        rows: m.rows,
-        gpr: gpr,
-        rb: rb,
-        g: g,
-        bf16: if bf[0x3f80] == 1.0 then 1 else 0,
-        w: w,
-        xp: xp,
-        xt4: xt4,
-        xi: xi,
-        ps: ps,
-        lanes: lanes,
-        sums: sums,
-        sc: sc,
-        bi: bi,
-        gx: gx,
-        out: out,
-        pu: pu,
-        p1: p1,
-        pc3: pc3,
-        pc4: pc4,
-        pf: pf,
-        px: px,
-        upload_ms: upload_ms,
-    )
-
-## The one-lane product's pipeline: the SIMD-group kernel when `simd`.
-fn pipe1(dev gpu.Device, simd bool) gpu.Pipeline ! Fail
-    if simd
-        p := dev.u4i8_pipeline_simd() else err
-            return Fail(msg: "{err}")
-        return p
-    p := dev.u4i8_pipeline() else err
-        return Fail(msg: "{err}")
-    p
 
 ## A buffer of `size` bytes on `dev`.
 fn buf(dev gpu.Device, size int) gpu.Buffer ! Fail
@@ -217,53 +255,103 @@ fn buf(dev gpu.Device, size int) gpu.Buffer ! Fail
         return Fail(msg: "{err}")
     b
 
+fn pipe(dev gpu.Device, entry str) gpu.Pipeline ! Fail
+    p := dev.pipeline(HEAD_MSL, entry) else err
+        return Fail(msg: "{err}")
+    p
+
+## Uploads `m` (weights, scales, biases) to `dev` and makes its buffers.
+fn gmat_open(dev gpu.Device, d bytes, m QLin) GMat ! Fail
+    why := gpu_head_fits(m)
+    if why != ""
+        return Fail(msg: why)
+    rb := m.cols / 2
+    gpr := m.cols / m.group
+    n := m.rows * gpr
+    w := dev.upload(d[m.woff..m.woff + m.rows * rb]) else err
+        return Fail(msg: "{err}")
+    sc := dev.upload(d[m.soff..m.soff + n * 2]) else err
+        return Fail(msg: "{err}")
+    bi := dev.upload(d[m.boff..m.boff + n * 2]) else err
+        return Fail(msg: "{err}")
+    hasb := m.bias.len() > 0
+    bias := buf(dev, if hasb then 4 * m.rows else 4)?
+    if hasb
+        bias.write_f32(m.bias)
+    GMat(
+        rows: m.rows,
+        gpr: gpr,
+        rb: rb,
+        g: m.group / 2,
+        w: w,
+        sc: sc,
+        bi: bi,
+        sums: buf(dev, 4 * n)?,
+        out: buf(dev, 4 * m.rows)?,
+        bias: bias,
+        hasb: if hasb then 1 else 0,
+    )
+
+## The input buffers of a product over `cols` inputs in groups of `group`.
+fn gin_new(dev gpu.Device, cols int, group int) GIn ! Fail
+    GIn(x8: buf(dev, cols)?, xi: buf(dev, 4 * cols)?, gx: buf(dev, 12 * (cols / group))?)
+
+fn pipes_open(dev gpu.Device, rows int) GPipes ! Fail
+    fast := dev.u4i8_pipeline_fast(1, rows) else err
+        return Fail(msg: "{err}")
+    GPipes(
+        fast: fast,
+        x1: pipe(dev, "u4x")?,
+        x4: pipe(dev, "u4xr")?,
+        fold: pipe(dev, "fold")?,
+        foldb: pipe(dev, "foldb")?,
+        maxlo: pipe(dev, "maxlo")?,
+        maxall: pipe(dev, "maxall")?,
+        cands: pipe(dev, "cands")?,
+        gather: pipe(dev, "gather")?,
+    )
+
+## Opens the GPU and uploads `m`, the head, for the activation mode of
+## `m.act8`. A failure is the reason as text; nothing is kept then.
+pub fn gpu_head_open(d bytes, m QLin, bf List[float], mode int) GHead ! Fail
+    why := gpu_head_fits(m)
+    if why != ""
+        return Fail(msg: why)
+    dev := gpu.open() else err
+        return Fail(msg: "{err}")
+    t0 := time.mono_ns()
+    mat := gmat_open(dev, d, m)?
+    upload_ms := (time.mono_ns() - t0) / 1000000
+    parts := m.rows.min(MAX_PARTS)
+    GHead(
+        dev: dev,
+        mode: mode,
+        act8: m.act8,
+        bf16: if bf[0x3f80] == 1.0 then 1 else 0,
+        mat: mat,
+        xin: gin_new(dev, m.cols, m.group)?,
+        pp: pipes_open(dev, m.rows)?,
+        lo: buf(dev, 4 * m.rows)?,
+        hi: buf(dev, 4 * m.rows)?,
+        parts: parts,
+        part: buf(dev, 4 * (parts + 1))?,
+        res: buf(dev, 4 * (2 + KMAX + KMAX * mat.gpr))?,
+        upload_ms: upload_ms,
+    )
+
 ## `b` as the little-endian 32-bit words `Buffer.write_i32` stores (its length
 ## is a multiple of 4).
 fn words(b bytes) List[int]
     [b.i32_le(4 * k) for k in 0..b.len() / 4]
 
-## Plane `l` of the three-plane `xt` of `pack_planes` (`block_i8`, four lanes):
-## the one-lane layout, which is the plane's bytes themselves.
-fn plane_of(xt bytes, l int, n int) bytes
-    bytes.from_list([xt.u8((c / 4 * 4 + l) * 4 + c % 4).to_u8() for c in 0..n])
-
-## How a token's head ran on the GPU, in nanoseconds: the dispatches, reading
-## the results back, and the fold on the CPU (0 with the f32 fold).
+## How a token's product ran on the GPU, in nanoseconds: writing the inputs,
+## the dispatches and the wait (`gpu`), reading back (`read`), and the CPU's
+## part after it (`fold`); `n` the 32-bit words read back.
 pub struct GTimes
     pub gpu int
     pub read int
     pub fold int
-
-## The one-lane product of plane `l`: the SIMD-group kernel when it fits.
-fn job1(h GHead, l int) gpu.Job
-    if h.simd
-        return gpu.u4i8_simd_job(h.p1, h.w, h.xp[l], h.ps[l], h.rb, h.g, 0, h.rows)
-    gpu.u4i8_job(h.p1, h.w, h.xp[l], h.ps[l], h.rb, h.g, 0, h.rows, 1)
-
-## The jobs of one token: the products as `kern` says, the combining, and
-## the f32 fold when `f32`.
-fn gpu_jobs(h GHead, kern int, f32 bool) List[gpu.Job]
-    n := h.rows * h.gpr
-    mut jobs := List[gpu.Job]()
-    if kern == KERN_I32
-        jobs.push(gpu.Job(p: h.px, bufs: [h.w, h.xi, h.sums], consts: [h.rb, h.g, n], n: n))
-    elif h.act8
-        jobs.push(job1(h, 0))
-    elif kern == KERN_AIL4
-        jobs.push(gpu.u4i8_job(h.pu, h.w, h.xt4, h.lanes, h.rb, h.g, 0, h.rows, 4))
-        jobs.push(gpu.Job(p: h.pc4, bufs: [h.lanes, h.sums], consts: [n], n: n))
-    else
-        for l in 0..3
-            jobs.push(job1(h, l))
-        jobs.push(gpu.Job(p: h.pc3, bufs: [h.ps[0], h.ps[1], h.ps[2], h.sums], consts: [n], n: n))
-    if f32
-        jobs.push(gpu.Job(
-            p: h.pf,
-            bufs: [h.sums, h.sc, h.bi, h.gx, h.out],
-            consts: [h.gpr, h.rows, h.bf16],
-            n: h.rows,
-        ))
-    jobs
+    pub n int
 
 ## The activations of `p` as integers in the planes' order (even inputs, then
 ## odd ones, a group at a time): `d0 + 256 d1 + 65536 d2` of the planes'
@@ -278,9 +366,74 @@ fn act_ints(p Planes, n int) List[int]
         for c in 0..n
     ]
 
-## The sums `u4x` computes, on the CPU, for the test: each group of each row,
-## low nibbles against the group's first `g` activations, high nibbles
-## against the next `g`.
+## The three numbers of each group the GPU's fold reads: `sx`, `cx` (0 for
+## the exact planes) and the group's sum of inputs `xs`.
+fn fold_inputs(p Planes, xs List[float]) List[float]
+    mut gx := List[float]()
+    for k in 0..xs.len()
+        gx.push(p.sx[k])
+        gx.push(if p.planes == 1 then p.cx[k] else 0.0)
+        gx.push(xs[k])
+    gx
+
+## Writes a token's inputs for `kern` (and for a fold on the GPU when `fold`).
+fn gin_write(gi GIn, p Planes, xs List[float], cols int, kern int, fold bool)
+    if kern == KERN_FAST
+        gi.x8.write_i32(words(p.xt))
+    else
+        gi.xi.write_i32(act_ints(p, cols))
+    if fold
+        gi.gx.write_f32(fold_inputs(p, xs))
+
+## The product of `mt` with the inputs of `gi`, as `kern` says, into `mt.sums`.
+fn prod_job(pp GPipes, mt GMat, gi GIn, kern int) gpu.Job
+    if kern == KERN_FAST
+        return gpu.u4i8_fast_job(pp.fast, mt.w, gi.x8, mt.sums, mt.rb, mt.g, 0, mt.rows, 1)
+    if kern == KERN_X1
+        n := mt.rows * mt.gpr
+        return gpu.Job(p: pp.x1, bufs: [mt.w, gi.xi, mt.sums], consts: [mt.rb, mt.g, n], n: n)
+    gpu.Job(
+        p: pp.x4,
+        bufs: [mt.w, gi.xi, mt.sums],
+        consts: [mt.rb, mt.g, mt.rows],
+        n: (mt.rows + 3) / 4 * mt.gpr,
+    )
+
+## The `f32` fold of `mt.sums` into `mt.out` (no bias).
+fn fold_job(pp GPipes, mt GMat, gi GIn, bf16 int) gpu.Job
+    gpu.Job(
+        p: pp.fold,
+        bufs: [mt.sums, mt.sc, mt.bi, gi.gx, mt.out],
+        consts: [mt.gpr, mt.rows, bf16],
+        n: mt.rows,
+    )
+
+## The jobs of `greedy` after the product: bounds, the largest lower bound,
+## the candidates and their sums.
+fn greedy_jobs(h GHead) List[gpu.Job]
+    mt := h.mat
+    pp := h.pp
+    [
+        gpu.Job(
+            p: pp.foldb,
+            bufs: [mt.sums, mt.sc, mt.bi, h.xin.gx, mt.bias, h.lo, h.hi, h.res],
+            consts: [mt.gpr, mt.rows, h.bf16, mt.hasb],
+            n: mt.rows,
+        ),
+        gpu.Job(p: pp.maxlo, bufs: [h.lo, h.part], consts: [mt.rows, h.parts], n: h.parts),
+        gpu.Job(p: pp.maxall, bufs: [h.part], consts: [h.parts], n: 1),
+        gpu.Job(
+            p: pp.cands,
+            bufs: [h.hi, h.part, h.res],
+            consts: [mt.rows, h.parts, KMAX],
+            n: mt.rows,
+        ),
+        gpu.Job(p: pp.gather, bufs: [mt.sums, h.res], consts: [mt.gpr, KMAX], n: KMAX * mt.gpr),
+    ]
+
+## The sums `u4x` and `u4xr` compute, on the CPU, for the test: each group of
+## each row, low nibbles against the group's first `g` activations, high
+## nibbles against the next `g`.
 fn u4x_cpu(w bytes, xi List[int], rows int, rb int, g int) List[int]
     mut out := List[int]()
     for r in 0..rows
@@ -292,9 +445,9 @@ fn u4x_cpu(w bytes, xi List[int], rows int, rb int, g int) List[int]
             out.push(acc)
     out
 
-## Rows `r0` to `r1 - 1` of the head from its group sums `s` (one a group of a
-## row, from row 0; the planes already combined), pushed to `ys`: `rows4`'s
-## fold, the same expression in the same order, so the same bits.
+## Rows `r0` to `r1 - 1` of `m` from group sums `s`, row `r0`'s first at
+## `s[so]` (the planes already combined), pushed to `ys`: `rows4`'s fold, the
+## same expression in the same order, so the same bits.
 fn fold_rows(
     mut ys List[float],
     d bytes,
@@ -303,13 +456,14 @@ fn fold_rows(
     r0 int,
     r1 int,
     s List[int],
+    so int,
     p Planes,
     xs List[float],
 )
     gpr := m.cols / m.group
     mut sat := m.soff + r0 * gpr * 2
     mut bat := m.boff + r0 * gpr * 2
-    mut o := r0 * gpr
+    mut o := so
     for _r in r0..r1
         mut acc := 0.0
         if p.planes == 1
@@ -341,11 +495,11 @@ fn fold_part(
     xs List[float],
 ) List[float]
     mut ys := List[float]()
-    fold_rows(mut ys, d, m, bf, r0, r1, s, p, xs)
+    fold_rows(mut ys, d, m, bf, r0, r1, s, r0 * (m.cols / m.group), p, xs)
     ys
 
-## The head `m` times `x` from group sums `s`, folded on the CPU in parallel,
-## plus the head's bias: `matvec`'s numbers.
+## `m` times `x` from group sums `s`, folded on the CPU in parallel, plus
+## the bias: `matvec`'s numbers.
 fn fold_all(d bytes, m QLin, bf List[float], s List[int], p Planes, xs List[float]) List[float]
     steps := (m.rows + FOLD_STEP - 1) / FOLD_STEP
     parts := [
@@ -363,8 +517,33 @@ fn add_head_bias(m QLin, mut ys List[float])
         for r in 0..m.rows
             ys[r] += m.bias[r]
 
-## `m` (the head `h` was opened for) times `x` on the GPU, with the timings:
-## the sums made as `kern` says, folded on the GPU when `f32`.
+## The logits of `greedy`: rows `cand` folded exactly on the CPU from their
+## sums `cs` (`gpr` a row, in `cand`'s order), every other row `-inf`. The
+## largest is `matvec`'s largest, at the same first row.
+fn cand_logits(
+    d bytes,
+    m QLin,
+    bf List[float],
+    cand List[int],
+    cs List[int],
+    p Planes,
+    xs List[float],
+) List[float]
+    gpr := m.cols / m.group
+    mut ys := [-float.INF for _r in 0..m.rows]
+    for k, r in cand.enumerate()
+        mut one := List[float]()
+        fold_rows(mut one, d, m, bf, r, r + 1, cs, k * gpr, p, xs)
+        ys[r] = if m.bias.len() > 0 then one[0] + m.bias[r] else one[0]
+    ys
+
+## The default way to make the sums: AIL's fast kernel for `--act 8`,
+## `u4xr` for the exact activations.
+fn kern_of(m QLin) int
+    if m.act8 then KERN_FAST else KERN_X4
+
+## `m` (the head `h` was opened for) times `x` on the GPU in `mode`, the sums
+## made as `kern` says, with the timings.
 pub fn gpu_head_timed(
     h GHead,
     d bytes,
@@ -372,141 +551,97 @@ pub fn gpu_head_timed(
     bf List[float],
     x List[float],
     kern int,
-    f32 bool,
+    mode int,
 )(List[float], GTimes) ! Fail
     if m.act8 != h.act8
         return Fail(msg: "the GPU head was opened for another activation mode")
+    if kern == KERN_FAST and not m.act8
+        return Fail(msg: "AIL's i8 kernel takes the one plane of --act 8 only")
     p := if m.act8 then pack_act8(x, m.group) else pack_planes(x, m.group)
     xs := group_sums(x, m.group)
+    mt := h.mat
     t0 := time.mono_ns()
-    if kern == KERN_I32
-        h.xi.write_i32(act_ints(p, m.cols))
-    elif m.act8
-        h.xp[0].write_i32(words(p.xt))
-    elif kern == KERN_AIL4
-        h.xt4.write_i32(words(p.xt))
-    else
-        for l in 0..3
-            h.xp[l].write_i32(words(plane_of(p.xt, l, m.cols)))
-    if f32
-        mut gx := List[float]()
-        for k in 0..h.gpr
-            gx.push(p.sx[k])
-            gx.push(if m.act8 then p.cx[k] else 0.0)
-            gx.push(xs[k])
-        h.gx.write_f32(gx)
-    h.dev.run_all(gpu_jobs(h, kern, f32)) else err
+    gin_write(h.xin, p, xs, m.cols, kern, mode != MODE_EXACT)
+    mut jobs := [prod_job(h.pp, mt, h.xin, kern)]
+    if mode == MODE_F32
+        jobs.push(fold_job(h.pp, mt, h.xin, h.bf16))
+    elif mode == MODE_GREEDY
+        h.res.write_i32([0, 0])
+        jobs.extend(greedy_jobs(h))
+    h.dev.run_all(jobs) else err
         return Fail(msg: "{err}")
     t1 := time.mono_ns()
-    if f32
-        mut ys := h.out.read_f32(h.rows)
+    if mode == MODE_F32
+        mut ys := mt.out.read_f32(mt.rows)
+        t2 := time.mono_ns()
         add_head_bias(m, mut ys)
-        return (ys, GTimes(gpu: t1 - t0, read: time.mono_ns() - t1, fold: 0))
-    s := h.sums.read_sums(h.rows * h.gpr)
+        return (ys, GTimes(gpu: t1 - t0, read: t2 - t1, fold: time.mono_ns() - t2, n: mt.rows))
+    if mode == MODE_GREEDY
+        top := h.res.read_i32(2)
+        if top[1] != 0
+            return Fail(msg: "a logit on the GPU is not finite")
+        cnt := top[0]
+        if cnt <= KMAX
+            n := 2 + KMAX + cnt * mt.gpr
+            all := h.res.read_i32(n)
+            t2 := time.mono_ns()
+            ys := cand_logits(d, m, bf, all[2..2 + cnt], all[2 + KMAX..], p, xs)
+            return (ys, GTimes(gpu: t1 - t0, read: t2 - t1, fold: time.mono_ns() - t2, n: n))
+    s := mt.sums.read_sums(mt.rows * mt.gpr)
     t2 := time.mono_ns()
     ys := fold_all(d, m, bf, s, p, xs)
-    (ys, GTimes(gpu: t1 - t0, read: t2 - t1, fold: time.mono_ns() - t2))
+    (ys, GTimes(gpu: t1 - t0, read: t2 - t1, fold: time.mono_ns() - t2, n: s.len()))
 
-## The way `gpu_head` makes the sums: one pass of `u4x` for the exact
-## activations, AIL's one-lane kernel for `--act 8`.
-fn kern_of(m QLin) int
-    if m.act8 then KERN_AIL else KERN_I32
-
-## `m` times `x` on the GPU as `h` says (`exact` or `f32`); a failure is the
-## reason, and the caller then runs the head on the CPU.
+## `m` times `x` on the GPU as `h` says; a failure is the reason, and the
+## caller then runs the head on the CPU.
 pub fn gpu_head(h GHead, d bytes, m QLin, bf List[float], x List[float]) List[float] ! Fail
-    ys, _t := gpu_head_timed(h, d, m, bf, x, kern_of(m), h.f32)?
+    ys, _t := gpu_head_timed(h, d, m, bf, x, kern_of(m), h.mode)?
     ys
 
-## The sums `out.block_u4i8` gives for the four-lane `xt` of `pack_planes`,
-## combined as `comb4` does on the GPU: `s0 + 256 s1 + 65536 s2` in 32 bits.
-fn comb4_cpu(lanes List[int]) List[int]
-    [comb32(lanes[4 * i], lanes[4 * i + 1], lanes[4 * i + 2]) for i in 0..lanes.len() / 4]
+## The mode of `--gpu-head NAME`, or -1.
+pub fn gpu_head_mode(name str) int
+    if name == "exact"
+        return MODE_EXACT
+    if name == "f32"
+        return MODE_F32
+    if name == "greedy"
+        return MODE_GREEDY
+    -1
 
-fn comb32(a int, b int, c int) int
-    v := a.wrapping_add(b << 8).wrapping_add(c << 16) & 4294967295
-    if v >= 2147483648 then v - 4294967296 else v
-
-## The GPU's data flow on the CPU: the products by `block_u4i8` (four lanes
-## for the planes, as `comb4` reads them, or one plane at a time, as `comb3`
-## does), the 32-bit combining, then `fold_all`, equal bit for bit to
-## `matvec` for both activation modes.
-@test fn gpu_flow_matches_matvec()
-    bf := bf16_table()
-    d, m0 := test_layer(37, 128, 4)
-    # A layer of group 32 has 16 bytes a group: the smallest `u4x` takes.
-    for act8 in [false, true]
-        mut m := m0
-        m.act8 = act8
-        assert_eq(gpu_head_fits(m), "")
-        rb := m.cols / 2
-        for t in 0..3
-            x := [
-                (1.3 * c.to_float() + 0.7 * t.to_float()).sin() * (1.0 + (c % 5).to_float())
-                for c in 0..m.cols
-            ]
-            p := if act8 then pack_act8(x, m.group) else pack_planes(x, m.group)
-            xs := group_sums(x, m.group)
-            want := matvec(d, m, bf, x)
-            mut lanes := List[int]()
-            lanes.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xt, rb, m.group / 2, 0, m.rows)
-            s := if act8 then lanes else comb4_cpu(lanes)
-            assert_eq(fold_all(d, m, bf, s, p, xs), want)
-            assert_eq(
-                u4x_cpu(
-                    d[m.woff..m.woff + m.rows * rb],
-                    act_ints(p, m.cols),
-                    m.rows,
-                    rb,
-                    m.group / 2,
-                ),
-                s,
-            )
-            if not act8
-                mut sp := List[List[int]]()
-                for l in 0..3
-                    mut one := List[int]()
-                    one.block_u4i8(
-                        d[m.woff..m.woff + m.rows * rb],
-                        plane_of(p.xt, l, m.cols),
-                        rb,
-                        m.group / 2,
-                        0,
-                        m.rows,
-                    )
-                    sp.push(one)
-                s3 := [comb32(sp[0][i], sp[1][i], sp[2][i]) for i in 0..sp[0].len()]
-                assert_eq(s3, s)
-
-## The GPU is opened only on a host with Metal; elsewhere the reason says so,
-## and nothing else changes.
-@needs(fs) @test fn gpu_head_open_says_why()
-    bf := bf16_table()
-    d, m := test_layer(5, 64, 4)
-    if h := gpu_head_open(d, m, bf, false)
-        x := [c.to_float() * 0.01 for c in 0..64]
-        assert_eq(gpu_head(h, d, m, bf, x) else [], matvec(d, m, bf, x))
-    else err
-        assert(err.msg.starts_with("std.gpu.1"))
-
-## Turns the head on the GPU on for `m` (`--gpu-head exact` or `f32`), after
-## the activation mode is set. Checks one made-up token against the CPU first:
-## `exact` must give the same bits, or the head stays on the CPU. The text
-## says what happened, for standard error.
-pub fn use_gpu_head(mut m Model, mode str) str
-    f32 := mode == "f32"
-    h := gpu_head_open(m.d, m.head, m.bf, f32) else err
+## Turns the head on the GPU on for `m` (`--gpu-head exact`, `greedy` or
+## `f32`), after the activation mode is set. Checks one made-up token against
+## the CPU first: every sum (and so `exact`'s logits) must be the CPU's, and
+## `greedy` must give the CPU's largest logit at the same row, or the head
+## stays on the CPU. The text says what happened, for standard error.
+pub fn use_gpu_head(mut m Model, name str) str
+    mode := gpu_head_mode(name)
+    if mode < 0
+        return "--gpu-head takes exact, greedy or f32; the head stays on the CPU"
+    h := gpu_head_open(m.d, m.head, m.bf, mode) else err
         return "--gpu-head: the head stays on the CPU: {err.msg}"
     x := probe_input(m.cfg.dim)
     want := matvec(m.d, m.head, m.bf, x)
+    # Every sum, read back once: the slow way, but it checks the kernel.
+    run := gpu_head_timed(h, m.d, m.head, m.bf, x, kern_of(m.head), MODE_EXACT) else err
+        return "--gpu-head: the head stays on the CPU: {err.msg}"
+    every, _t := run
+    if every != want
+        return "--gpu-head: the GPU's sums differ from the CPU's; the head stays on the CPU"
     got := gpu_head(h, m.d, m.head, m.bf, x) else err
         return "--gpu-head: the head stays on the CPU: {err.msg}"
-    if not f32 and got != want
-        return "--gpu-head: the GPU's sums differ from the CPU's; the head stays on the CPU"
+    if mode == MODE_GREEDY and not same_top(got, want)
+        return "--gpu-head greedy: the largest logit differs from the CPU's; the head stays on the CPU"
     m.ghead = h
-    if f32
+    if mode == MODE_F32
         return "--gpu-head f32 on {h.dev.name()}: {diff_text(got, want)}"
+    if mode == MODE_GREEDY
+        return "--gpu-head greedy on {h.dev.name()}: the CPU's largest logit; the others are not computed"
     "--gpu-head exact on {h.dev.name()}: the same bits as the CPU"
+
+## `got` has `want`'s largest logit, bit for bit, at the same first row.
+fn same_top(got List[float], want List[float]) bool
+    a := argmax(got)
+    a == argmax(want) and got[a] == want[a]
 
 ## A made-up input with a spread of magnitudes, as `bench_kernels` uses.
 fn probe_input(n int) List[float]
@@ -521,17 +656,20 @@ fn diff_text(got List[float], want List[float]) str
         d = d.max((got[i] - want[i]).abs())
         top = top.max(want[i].abs())
     same := argmax(got) == argmax(want)
-    "largest difference {d:.6} against largest logit {top:.3}, same top row: {if same then "yes" else "no"}"
+    "largest difference {d:.6} against largest value {top:.3}, same top row: {if same then "yes" else "no"}"
+
+fn us(ns int) str
+    "{ns / 1000}"
 
 ## The head on the GPU against the CPU, for `ail-llm kernels`: best of `reps`
-## of each way, split into the GPU's dispatches (writing the activations,
-## the kernels, waiting), reading back, and the fold on the CPU.
+## of each way, split into the GPU (writing the inputs, the kernels, the
+## wait), reading back, and the CPU's part after it.
 pub fn bench_gpu_head(m Model, reps int) List[str]
-    mode := if m.act8 then "--act 8" else "exact"
-    h := gpu_head_open(m.d, m.head, m.bf, false) else err
-        return ["head on the GPU ({mode}): not run: {err.msg}"]
+    act := if m.act8 then "--act 8" else "exact activations"
+    h := gpu_head_open(m.d, m.head, m.bf, MODE_EXACT) else err
+        return ["head on the GPU ({act}): not run: {err.msg}"]
     mb := m.head.rows * m.head.cols / 2 / 1048576
-    mut lines := ["head on the GPU ({mode}): {h.dev.name()}, {mb} MiB of weights (and the scales) uploaded in {h.upload_ms} ms"]
+    mut lines := ["head on the GPU ({act}): {h.dev.name()}, {mb} MiB of weights (and the scales) uploaded in {h.upload_ms} ms"]
     x := probe_input(m.cfg.dim)
     mut cpu := 1000000000000
     mut want := List[float]()
@@ -539,21 +677,23 @@ pub fn bench_gpu_head(m Model, reps int) List[str]
         t0 := time.mono_ns()
         want = matvec(m.d, m.head, m.bf, x)
         cpu = cpu.min(time.mono_ns() - t0)
-    lines.push("head on the CPU: {cpu / 1000} us")
-    mut ways := [
-        (KERN_AIL, false, "AIL's one-lane kernel{if m.act8 then "" else " a plane"}, fold on the CPU"),
-        (KERN_I32, false, "u4x, i32 activations in one pass, fold on the CPU"),
-    ]
-    if not m.act8
-        ways.push((KERN_AIL4, false, "AIL's four-lane kernel, fold on the CPU"))
-    ways.push((kern_of(m.head), true, "{if m.act8 then "AIL's one-lane kernel" else "u4x"}, fold on the GPU in f32"))
+    lines.push("head on the CPU: {us(cpu)} us")
+    mut ways := List[(int, int, str)]()
+    if m.act8
+        ways.push((KERN_FAST, MODE_EXACT, "AIL's fast i8 kernel, every sum read back, fold on the CPU"))
+    ways.push((KERN_X1, MODE_EXACT, "u4x, every sum read back, fold on the CPU"))
+    ways.push((KERN_X4, MODE_EXACT, "u4xr, every sum read back, fold on the CPU"))
+    k := kern_of(m.head)
+    kn := if m.act8 then "AIL's fast i8 kernel" else "u4xr"
+    ways.push((k, MODE_GREEDY, "{kn}, greedy: f32 bounds on the GPU, candidates' sums read back"))
+    ways.push((k, MODE_F32, "{kn}, fold on the GPU in f32, every logit read back"))
     for way in ways
-        kern, f32, name := way
-        mut best := GTimes(gpu: 1000000000000, read: 0, fold: 0)
+        kern, mode, name := way
+        mut best := GTimes(gpu: 1000000000000, read: 0, fold: 0, n: 0)
         mut got := List[float]()
         mut why := ""
         for _r in 0..reps
-            run := gpu_head_timed(h, m.d, m.head, m.bf, x, kern, f32) else err
+            run := gpu_head_timed(h, m.d, m.head, m.bf, x, kern, mode) else err
                 why = err.msg
                 break
             ys, t := run
@@ -564,9 +704,337 @@ pub fn bench_gpu_head(m Model, reps int) List[str]
             lines.push("head on the GPU, {name}: failed: {why}")
             continue
         total := best.gpu + best.read + best.fold
-        check := if f32
+        check := if mode == MODE_F32
             diff_text(got, want)
+        elif mode == MODE_GREEDY
+            "same largest logit and row as the CPU: {if same_top(got, want) then "yes" else "NO"}"
         else
             "same bits as the CPU: {if got == want then "yes" else "NO"}"
-        lines.push("head on the GPU, {name}: {total / 1000} us = GPU {best.gpu / 1000} + read back {best.read / 1000} + CPU fold {best.fold / 1000} us ({cpu.to_float() / total.max(1).to_float():.2}x the CPU; {check})")
+        lines.push("head on the GPU, {name}: {us(total)} us = GPU {us(best.gpu)} + read back {us(best.read)} ({best.n} words) + CPU {us(best.fold)} us ({cpu.to_float() / total.max(1).to_float():.2}x the CPU; {check})")
     lines
+
+## One layer's seven products on the GPU against the CPU, for `ail-llm
+## kernels`: layer 0's q, k, v, o, gate, up and down on made-up inputs, run
+## as a token needs them (four waits: q, k and v; o; gate and up; down, since
+## the CPU's attention, norm and activation sit between them), in three ways:
+## every sum read back and folded on the CPU (the CPU's bits), folded on the
+## GPU in `f32` with the floats read back, and all seven with their folds in
+## one command buffer with nothing read back (the GPU's own time, what a
+## layer costs once nothing comes back to the CPU between products).
+pub fn bench_gpu_layer(m Model, reps int) List[str]
+    l := m.layers[0]
+    ms := [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
+    act := if m.act8 then "--act 8" else "exact activations"
+    dev := gpu.open() else err
+        return ["layer 0 on the GPU ({act}): not run: {err}"]
+    mut gm := List[GMat]()
+    for q in ms
+        g := gmat_open(dev, m.d, q) else err
+            return ["layer 0 on the GPU ({act}): not run: {err.msg}"]
+        gm.push(g)
+    gd := gin_new(dev, m.cfg.dim, m.layers[0].q.group) else err
+        return ["layer 0 on the GPU: not run: {err.msg}"]
+    gf := gin_new(dev, m.cfg.ffn, m.layers[0].down.group) else err
+        return ["layer 0 on the GPU: not run: {err.msg}"]
+    pp := pipes_open(dev, m.cfg.ffn) else err
+        return ["layer 0 on the GPU: not run: {err.msg}"]
+    bf16 := if m.bf[0x3f80] == 1.0 then 1 else 0
+    x := probe_input(m.cfg.dim)
+    a := [(0.11 * i.to_float()).cos() for i in 0..m.cfg.ffn]
+    steps := [[0, 1, 2], [3], [4, 5], [6]]
+    kern := kern_of(l.q)
+    # The CPU, as `layer_fwd` calls it.
+    mut cpu := 1000000000000
+    mut want := List[List[float]]()
+    for _r in 0..reps
+        t0 := time.mono_ns()
+        mut ys := matvecs(m.d, [l.q, l.k, l.v], m.bf, x)
+        ys.push(matvec(m.d, l.o, m.bf, x))
+        ys.extend(matvecs(m.d, [l.gate, l.up], m.bf, x))
+        ys.push(matvec(m.d, l.down, m.bf, a))
+        cpu = cpu.min(time.mono_ns() - t0)
+        want = ys
+    nl := m.cfg.n_layers
+    mut lines := ["layer 0's products on the CPU: {us(cpu)} us (x{nl} layers: {cpu * nl / 1000000} ms)"]
+    for f32 in [false, true]
+        mut best := GTimes(gpu: 1000000000000, read: 0, fold: 0, n: 0)
+        mut got := List[List[float]]()
+        mut why := ""
+        for _r in 0..reps
+            mut t := GTimes(gpu: 0, read: 0, fold: 0, n: 0)
+            mut ys := List[List[float]]()
+            for st in steps
+                xin := if st[0] == 6 then a else x
+                gi := if st[0] == 6 then gf else gd
+                q0 := ms[st[0]]
+                c0 := time.mono_ns()
+                p := if q0.act8 then pack_act8(xin, q0.group) else pack_planes(xin, q0.group)
+                xs := group_sums(xin, q0.group)
+                c1 := time.mono_ns()
+                gin_write(gi, p, xs, q0.cols, kern, f32)
+                mut jobs := List[gpu.Job]()
+                for j in st
+                    jobs.push(prod_job(pp, gm[j], gi, kern))
+                    if f32
+                        jobs.push(fold_job(pp, gm[j], gi, bf16))
+                dev.run_all(jobs) else err
+                    why = "{err}"
+                    break
+                g1 := time.mono_ns()
+                mut outs := List[List[int]]()
+                mut fl := List[List[float]]()
+                for j in st
+                    if f32
+                        fl.push(gm[j].out.read_f32(gm[j].rows))
+                        t.n += gm[j].rows
+                    else
+                        outs.push(gm[j].sums.read_sums(gm[j].rows * gm[j].gpr))
+                        t.n += gm[j].rows * gm[j].gpr
+                r1 := time.mono_ns()
+                for k, j in st.enumerate()
+                    if f32
+                        mut y := fl[k]
+                        add_head_bias(ms[j], mut y)
+                        ys.push(y)
+                    else
+                        ys.push(fold_all(m.d, ms[j], m.bf, outs[k], p, xs))
+                t.gpu += g1 - c1
+                t.read += r1 - g1
+                t.fold += (c1 - c0) + (time.mono_ns() - r1)
+            if why != ""
+                break
+            if t.gpu + t.read + t.fold < best.gpu + best.read + best.fold
+                best = t
+            got = ys
+        name := if f32 then "f32 folds on the GPU, floats read back" else "every sum read back, folded on the CPU"
+        if why != ""
+            lines.push("layer 0 on the GPU, {name}: failed: {why}")
+            continue
+        total := best.gpu + best.read + best.fold
+        mut check := ""
+        if f32
+            mut d := 0.0
+            for i in 0..want.len()
+                for r in 0..want[i].len()
+                    d = d.max((got[i][r] - want[i][r]).abs())
+            check = "largest difference {d:.6}"
+        else
+            check = "same bits as the CPU: {if got == want then "yes" else "NO"}"
+        lines.push("layer 0 on the GPU, {name}: {us(total)} us = GPU {us(best.gpu)} (4 waits) + read back {us(best.read)} ({best.n} words) + CPU {us(best.fold)} us (x{nl} layers: {total * nl / 1000000} ms; {check})")
+    # The GPU alone: the seven products and folds in one command buffer.
+    p := if l.q.act8 then pack_act8(x, l.q.group) else pack_planes(x, l.q.group)
+    pa := if l.down.act8 then pack_act8(a, l.down.group) else pack_planes(a, l.down.group)
+    gin_write(gd, p, group_sums(x, l.q.group), l.q.cols, kern, true)
+    gin_write(gf, pa, group_sums(a, l.down.group), l.down.cols, kern, true)
+    mut jobs := List[gpu.Job]()
+    for j in 0..7
+        gi := if j == 6 then gf else gd
+        jobs.push(prod_job(pp, gm[j], gi, kern))
+        jobs.push(fold_job(pp, gm[j], gi, bf16))
+    mut one := 1000000000000
+    mut all := 1000000000000
+    for _r in 0..reps
+        t0 := time.mono_ns()
+        dev.run_all(jobs) else err
+            return lines.concat(["layer 0 on the GPU, one command buffer: failed: {err}"])
+        t1 := time.mono_ns()
+        mut every := List[gpu.Job]()
+        for _l in 0..nl
+            every.extend(jobs)
+        dev.run_all(every) else err
+            return lines.concat(["layer 0 on the GPU, {nl} layers' jobs: failed: {err}"])
+        one = one.min(t1 - t0)
+        all = all.min(time.mono_ns() - t1)
+    lines.push("layer 0 on the GPU, 7 products and f32 folds in one command buffer, nothing read back: {us(one)} us; {nl} times over in one command buffer: {all / 1000000} ms")
+    lines
+
+## What the GPU's `greedy` kernels compute, on the CPU in `f32` (each
+## operation rounded to `f32` as the GPU does): the count of candidates and
+## the first `kmax` of them, in row order. For the test.
+fn greedy_cpu(
+    d bytes,
+    m QLin,
+    bf List[float],
+    s List[int],
+    p Planes,
+    xs List[float],
+    kmax int,
+)(int, List[int])
+    lo, hi := bounds_cpu(d, m, bf, s, p, xs)
+    mut big := lo[0]
+    for v in lo
+        big = big.max(v)
+    mut cand := List[int]()
+    mut cnt := 0
+    for r in 0..m.rows
+        if hi[r] >= big
+            if cnt < kmax
+                cand.push(r)
+            cnt += 1
+    (cnt, cand)
+
+## What `foldb` computes, on the CPU in `f32`: each row's lower and upper
+## bound.
+fn bounds_cpu(
+    d bytes,
+    m QLin,
+    bf List[float],
+    s List[int],
+    p Planes,
+    xs List[float],
+)(List[float], List[float])
+    gpr := m.cols / m.group
+    gx := [v.to_f32().to_float() for v in fold_inputs(p, xs)]
+    eps := f32r((2 * (gpr + 8)).to_float() * f32r(5.9604645e-08))
+    mut lo := List[float]()
+    mut hi := List[float]()
+    for r in 0..m.rows
+        mut acc := 0.0
+        mut a := 0.0
+        for k in 0..gpr
+            c := bf[d.u16_le(m.soff + 2 * (r * gpr + k))]
+            z := bf[d.u16_le(m.boff + 2 * (r * gpr + k))]
+            sxs := f32r(gx[3 * k] * f32r(s[r * gpr + k].to_float()))
+            t2 := f32r(z * gx[3 * k + 2])
+            acc = f32r(acc + f32r(f32r(c * f32r(sxs + gx[3 * k + 1])) + t2))
+            a = f32r(a + f32r(f32r(c.abs() * f32r(sxs.abs() + gx[3 * k + 1].abs())) + t2.abs()))
+        if m.bias.len() > 0
+            b := f32r(m.bias[r])
+            acc = f32r(acc + b)
+            a = f32r(a + b.abs())
+        e := f32r(f32r(eps * a) + f32r(1.0e-30))
+        lo.push(f32r(acc - e))
+        hi.push(f32r(acc + e))
+    (lo, hi)
+
+fn f32r(x float) float
+    x.to_f32().to_float()
+
+## The GPU's data flow on the CPU: the sums `block_u4i8` gives (the planes
+## combined in 32 bits as `u4x` adds them, or the one plane), equal to
+## `u4x`'s; `fold_all` of them equal bit for bit to `matvec` for both
+## activation modes; and `greedy`'s candidates, folded by `cand_logits`,
+## give `matvec`'s largest logit at its first row, also when rows tie.
+@test fn gpu_flow_matches_matvec()
+    bf := bf16_table()
+    d0, m0 := test_layer(37, 128, 4)
+    # Rows 30 and 5 become copies of rows 3 and 9: equal logits, so the
+    # first row of the largest must survive the candidates.
+    rb := m0.cols / 2
+    gpr := m0.cols / m0.group
+    mut raw := [d0.u8(i).to_u8() for i in 0..d0.len()]
+    for pair in [(3, 30), (9, 5)]
+        src, dst := pair
+        for j in 0..rb
+            raw[dst * rb + j] = raw[src * rb + j]
+        for j in 0..2 * gpr
+            raw[m0.soff + dst * gpr * 2 + j] = raw[m0.soff + src * gpr * 2 + j]
+            raw[m0.boff + dst * gpr * 2 + j] = raw[m0.boff + src * gpr * 2 + j]
+    d := bytes.from_list(raw)
+    mut mb := m0
+    mb.bias[30] = mb.bias[3]
+    mb.bias[5] = mb.bias[9]
+    for act8 in [false, true]
+        mut m := mb
+        m.act8 = act8
+        assert_eq(gpu_head_fits(m), "")
+        for t in 0..6
+            x := if t < 3
+                [
+                    (1.3 * c.to_float() + 0.7 * t.to_float()).sin() * (1.0 + (c % 5).to_float())
+                    for c in 0..m.cols
+                ]
+            else
+                # Inputs that make row 3 (and its copy, row 30) or row 9 (row 5) the largest.
+                row := if t == 3 then 3 else 9
+                [
+                    ((d.u8(row * rb + c / 2) >> (4 * (c % 2))) & 15).to_float() - 7.5
+                    for c in 0..m.cols
+                ]
+            p := if act8 then pack_act8(x, m.group) else pack_planes(x, m.group)
+            xs := group_sums(x, m.group)
+            want := matvec(d, m, bf, x)
+            mut lanes := List[int]()
+            lanes.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xt, rb, m.group / 2, 0, m.rows)
+            s := if act8 then lanes else [
+                comb32(lanes[4 * i], lanes[4 * i + 1], lanes[4 * i + 2])
+                for i in 0..lanes.len() / 4
+            ]
+            assert_eq(fold_all(d, m, bf, s, p, xs), want)
+            assert_eq(
+                u4x_cpu(
+                    d[m.woff..m.woff + m.rows * rb],
+                    act_ints(p, m.cols),
+                    m.rows,
+                    rb,
+                    m.group / 2,
+                ),
+                s,
+            )
+            lo, hi := bounds_cpu(d, m, bf, s, p, xs)
+            for r in 0..m.rows
+                assert(lo[r] <= want[r] and want[r] <= hi[r])
+            cnt, cand := greedy_cpu(d, m, bf, s, p, xs, KMAX)
+            assert(cnt >= 1 and cnt <= KMAX)
+            mut cs := List[int]()
+            for r in cand
+                cs.extend(s[r * gpr..(r + 1) * gpr])
+            got := cand_logits(d, m, bf, cand, cs, p, xs)
+            assert(same_top(got, want))
+            for r in cand
+                assert_eq(got[r], want[r])
+            if t == 3
+                assert(cand.contains(3) and cand.contains(30))
+                assert_eq(argmax(want), 3)
+            if t == 4
+                assert(cand.contains(5) and cand.contains(9))
+                assert_eq(argmax(want), 5)
+
+## `s0 + 256 s1 + 65536 s2` in 32 bits, as the planes add up.
+fn comb32(a int, b int, c int) int
+    v := a.wrapping_add(b << 8).wrapping_add(c << 16) & 4294967295
+    if v >= 2147483648 then v - 4294967296 else v
+
+## More rows than `KMAX` tie: `greedy_cpu` counts them all and keeps the
+## first `KMAX`, and the head then reads every sum (`fold_all`).
+@test fn greedy_counts_past_kmax()
+    bf := bf16_table()
+    d0, m0 := test_layer(12, 64, 4)
+    rb := m0.cols / 2
+    gpr := m0.cols / m0.group
+    mut raw := [d0.u8(i).to_u8() for i in 0..d0.len()]
+    for r in 1..m0.rows
+        for j in 0..rb
+            raw[r * rb + j] = raw[j]
+        for j in 0..2 * gpr
+            raw[m0.soff + r * gpr * 2 + j] = raw[m0.soff + j]
+            raw[m0.boff + r * gpr * 2 + j] = raw[m0.boff + j]
+    d := bytes.from_list(raw)
+    mut m := m0
+    m.bias = [0.5 for _r in 0..m.rows]
+    x := [(0.3 * c.to_float()).cos() for c in 0..m.cols]
+    p := pack_planes(x, m.group)
+    xs := group_sums(x, m.group)
+    mut lanes := List[int]()
+    lanes.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xt, rb, m.group / 2, 0, m.rows)
+    s := [comb32(lanes[4 * i], lanes[4 * i + 1], lanes[4 * i + 2]) for i in 0..lanes.len() / 4]
+    cnt, cand := greedy_cpu(d, m, bf, s, p, xs, 4)
+    assert_eq(cnt, 12)
+    assert_eq(cand, [0, 1, 2, 3])
+
+## The GPU is opened only on a host with Metal; elsewhere the reason says so,
+## and nothing else changes.
+@needs(fs) @test fn gpu_head_open_says_why()
+    bf := bf16_table()
+    d, m := test_layer(5, 64, 4)
+    for mode in [MODE_EXACT, MODE_GREEDY]
+        if h := gpu_head_open(d, m, bf, mode)
+            x := [c.to_float() * 0.01 for c in 0..64]
+            got := gpu_head(h, d, m, bf, x) else []
+            want := matvec(d, m, bf, x)
+            if mode == MODE_EXACT
+                assert_eq(got, want)
+            else
+                assert(same_top(got, want))
+        else err
+            assert(err.msg.starts_with("std.gpu.1"))

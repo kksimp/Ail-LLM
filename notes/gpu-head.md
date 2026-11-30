@@ -1,125 +1,150 @@
-# The output head on the GPU (`--gpu-head`)
+# The output head and the layers on the GPU (`--gpu-head`)
 
-Lane metal, 2026-11-29. AIL 48ec4a51 (chain42: `std.gpu.9`, ADR 1349 of AIL). Written and
-tested in the Linux cloud box, which has no GPU: everything on the GPU side is untested
-until the first Mac run. Code: [src/llm/ghead.ail](../src/llm/ghead.ail).
+Lane gpu2, 2026-11-30, AIL 81e998991 (seed 29e line). Written and tested in the Linux cloud
+box, which has no GPU: the kernels and every GPU number below are untested until the Mac
+run. Code: [src/llm/ghead.ail](../src/llm/ghead.ail). The first version (lane metal, AIL
+48ec4a51) is in this file's history.
 
-## Design
+## What std.gpu has now (AIL 81e998991)
 
-The head is the largest product of a token: 151,936 rows of 1,536 4-bit weights (group 64)
-for the 1.5B model, 9 ms of the M2's CPU with `--act 8` and 20 ms exact. The GPU computes
-only the exact integer group sums. They equal the CPU's (integer math, no rounding), so:
-
-- `--gpu-head exact` reads the sums back and folds them on the CPU with `rows4`'s
-  expression in its order (`fold_rows`): the logits are the CPU's bit for bit, in both
-  activation modes. `samebits` holds with the flag on.
-- `--gpu-head f32` also folds on the GPU in `f32` (kernel `fold`) and reads back only the
-  151,936 logits: faster, not the CPU's bits (like `--accel`).
-
-At load (`use_gpu_head`) the weights, scales and biases are uploaded once
-(`dev.upload`), the buffers and pipelines are made, and one made-up token is run on both;
-`exact` must give the same bits or the head stays on the CPU. Any later GPU failure runs
-that token's head on the CPU. Only a 4-bit MLX head with 16 or more bytes a group goes to
-the GPU; any other model ignores the flag with a message.
-
-Per token (`gpu_head_timed`), one command buffer (`run_all`), one wait:
-
-| step | `exact` activations | `--act 8` |
+| rule | what | matters to us |
 |---|---|---|
-| CPU | `pack_planes` (unchanged) | `pack_act8` (unchanged) |
-| write | 1,536 `i32` activations (`xi`, 6 KiB) | 1,536 `i8` (one plane, 1.5 KiB) |
-| GPU | `u4x`: one thread a (row, group), 32-bit activations, one pass | AIL's SIMD-group `block_u4i8` kernel |
-| read | 3,646,464 sums (`read_sums`) | the same |
-| CPU | `fold_all`: `fold_rows` on the pool, 2,048 rows a step, plus the bias | the same |
+| std.gpu.9 | `dev.u4i8_pipeline_fast(tw, rows)`, `gpu.u4i8_fast_job(...)`: 4 rows a thread, 16-bit products; 130 GMAC/s at 1 token on the M2 (85 for `_1`), 232 at 8 | yes: the `--act 8` sums |
+| std.gpu.9 | `u4i8_pipeline_rows/row/rowsw`, `u4i8_rows_job/...` | the variants behind `_fast` |
+| std.gpu.14, 15, 16 | `std.gpu.quant`: Q4_0, Q8_0, Q4_K integer kernels, same sums as the CPU | GGUF files later |
+| std.gpu.23 | the same with `rpt` rows a thread; `q8_0_rows_f` does Q8_0 products in `float` (exact) | GGUF files later |
+| std.gpu.8 | `gpu.Vec` read-back trap on large vectors fixed (4ccf39dff) | no (see below) |
 
-`u4x` is this repository's kernel: AIL's kernels take `i8` lanes, so the exact mode would
-need three passes over the weights (one a digit plane) and a combining kernel. With the
-activations as 32-bit integers one pass does it: `x_lim` keeps every sum and partial sum
-below 2^25. `kernels` also times the AIL-kernel ways (three one-lane passes plus `comb3`,
-the four-lane kernel plus `comb4`) so the Mac run can choose.
+Not changed, and what decides the speed: `Buffer.read_sums`, `read_i32`, `read_f32` and
+`Vec.to_list` still go through `copy_out`, which pushes a byte at a time into a `List[u8]`
+(measured on the M2: 240 ms for 3.6M sums, 9.2 ms for 152K floats: about 15 ns a byte);
+`Device.upload` still assembles 8 bytes a store; a `Job` still binds buffers at offset 0;
+no fold over sums on the device or in place; `Buffer.base` is private, so a program cannot
+read a buffer by pointer either. None of our five requests of the first version is in.
 
-Buffers for 151,936 x 1,536, group 64 (`rb` 768 bytes a row, `g` 32 bytes, 24 groups a row):
+## The head: three modes
 
-| buffer | bytes | when |
+The sums are made by AIL's `u4i8_pipeline_fast` for `--act 8` (one `i8` plane) and by this
+file's `u4xr` for the exact activations (32-bit activations, four rows a thread, one pass;
+the first version's `u4x`, a thread a group, measured 3.5 to 4 ms on the M2). They equal the
+CPU's.
+
+- `exact`: every sum read back (14.6 MB), folded on the CPU by `fold_rows` (`rows4`'s
+  expression in its order): the logits bit for bit. Bound by the read back: about 250 ms a
+  token on the M2, against 6.3 ms on the CPU. Kept for `samebits` and for when AIL reads at
+  memory speed.
+- `greedy` (new): the GPU folds in `f32` and bounds the error (`foldb`), finds the largest
+  lower bound (`maxlo`, `maxall`), marks the rows whose upper bound reaches it (`cands`, at
+  most `KMAX` = 64) and copies their sums (`gather`). The CPU reads about 100 words (one
+  candidate in the tests, two when rows tie) and folds those rows exactly: the largest
+  logit, its first row, and so the greedy token, are the CPU's. The other logits are
+  `-inf`, so the generation command takes it only for greedy decoding with no repeat
+  penalty and no `--logits`; otherwise the head stays on the CPU and standard error says
+  why. More than 64 candidates, or a number that is not finite, falls back to every sum
+  (exact) or to the CPU.
+- `f32`: the fold on the GPU, every logit read back (607 KB, 9.2 ms): not the CPU's bits.
+
+The bound (`foldb`, comment `bound_note` in the code): a row's `f32` logit is within
+`gamma(gpr + 8) * A` of the true one, `A` the sum of its terms' magnitudes (inputs rounded
+once each, at most 6 operations a group, one add a group, two for the bias); the CPU's
+`f64` fold is within `2^-29` of that. `foldb` takes `2 (gpr + 8) 2^-24 A + 1e-30`. The
+true largest logit is at least the largest lower bound, so every row that could hold the
+CPU's largest has an upper bound at least that large. The test emulates the kernels in
+`f32` on the CPU (`bounds_cpu`, `greedy_cpu`) and checks, for both activation modes, that
+every CPU logit lies inside its bounds, that the candidates folded by `cand_logits` give
+`matvec`'s largest logit at its first row (also with two pairs of identical rows), and the
+count past `KMAX`.
+
+### Expected on the M2 (estimates from the first version's measurements)
+
+| part | `greedy`, exact activations | `greedy`, `--act 8` |
 |---|---|---|
-| weights | 116,686,848 (111.3 MiB) | always |
-| scales, biases | 7,292,928 each | always (used by the `f32` fold) |
-| sums | 14,585,856 (13.9 MiB) | always |
-| one plane's sums | 14,585,856 each | three exact, one (the sums) with `--act 8` |
-| four-lane sums | 58,343,424 | exact only (the four-lane way) |
-| activations | 6,144 (`xi`), 1,536 a plane, 6,144 four-lane | |
-| logits | 607,744 | `f32` fold |
+| sums | `u4xr` 2.5 to 4 ms (`u4x` measured 3.5 to 4) | fast kernel 1.8 ms (233M MACs at 130 GMAC/s) |
+| `foldb` and the search | 0.4 to 0.7 ms (29 MB read) | the same |
+| read back | under 0.1 ms (about 100 words) | the same |
+| CPU | 0.2 to 0.3 ms (the `-inf` list and a few rows) | the same |
+| **head** | **3.2 to 5 ms against 6.3 on the CPU** | **2.5 to 3 ms against 4.0** |
 
-About 240 MiB exact and 140 MiB with `--act 8`, a copy of the weights next to the mapped
-file (the zero-copy upload is kksimp/ail#1623).
+A token: about 47 to 44-45 ms exact, 33 to 31.5-32 ms with `--act 8`: a 5 to 7% gain.
 
-## Expected latency on the M2 (estimates)
+## The layers' products
 
-| part | now (std.gpu at 48ec4a51) | with a fast read back | with a fold on the device's sums |
-|---|---|---|---|
-| GPU, one pass over 111 MiB at 85 to 130 GMAC/s | 1.8 to 2.7 ms | same | same |
-| read back 3.6M sums | about 25 to 50 ms | about 1 ms | none |
-| fold on the CPU | about 3.5 to 4 ms | same | 1 to 1.5 ms (vector fold) |
-| **head, exact or act8 (bit-identical)** | **30 to 55 ms: slower than the CPU's 9 / 20** | **6 to 8 ms** | **3 to 4 ms** |
-| head, `f32` fold | 4 to 6 ms (2 to 3 ms reading 152K floats) | 2 to 3 ms | |
+Per token: 28 layers, each q, k, v (1536, 256, 256 rows of 1536), o (1536 x 1536), gate and
+up (8960 x 1536), down (1536 x 8960): 46.8M weights a layer, 1.31G a token. Between them
+sit the norm, rope, attention and SwiGLU, on the CPU; so the products of a layer need four
+GPU round trips (q k v; o; gate up; down), 112 a token.
 
-Measured in the cloud box (x86-64, 4 cores) with the same loops as std.gpu: reading
-3,646,464 sums the way `Buffer.read_sums` does (a byte at a time into a `List[u8]`, then
-`i32_le`) takes 48 ms, 14.6M sums 217 ms; reading 151,936 floats 3.2 ms; the upload loop
-of `dev.upload` over 111 MiB 260 ms (once, at load). The fold alone (`fold_all`) took 17 to
-22 ms against 45 to 52 ms for the whole CPU head, so about 40% of the CPU head is the fold,
-which the exact GPU path still pays. The M2 numbers scale these by the CPU head's 9 / 20 ms.
+| way, per token | GPU | waits | read back | CPU | total | against 33 / 47 |
+|---|---|---|---|---|---|---|
+| products on the GPU, every sum back, CPU fold (bit-exact) | 10 to 20 ms | 112 | 20.5M sums: about 1.35 s | 14 ms fold | about 1.4 s | 30x slower |
+| products and `f32` folds on the GPU, floats back | 10 to 20 ms | 112 | 645K floats: about 39 ms | 3 ms | 60 to 90 ms | slower |
+| the same with a memcpy read back (request 1) | 10 to 20 ms | 112 | under 1 ms | 3 ms | 25 to 55 ms | about even |
+| whole layers on the GPU (`f32`), one command buffer a token | 12 to 22 ms | 1 | the head's | | 15 to 25 ms | 1.5 to 3x faster, not the CPU's bits |
 
-So with std.gpu as it is, `--gpu-head exact` is correct but slower than the CPU; it gains
-when AIL reads a buffer back at memory speed (request 1 below), and gains most with
-request 2. `--gpu-head f32` should gain now.
+(GPU: 1.31G MACs at 65 to 130 GMAC/s; a wait is a commit and a wait on the queue, 0.1 to
+0.3 ms on Apple GPUs; read back at the M2's measured 15 ns a byte.) So with today's std.gpu
+the layers' products alone cannot beat the CPU in any mode, and I did not wire them into
+decoding. Only whole layers on the GPU win, and they are a separate `f32` mode: norm, rope,
+the KV cache, attention, SwiGLU and the `i8` quantising of activations as kernels, nothing
+coming back but the head's candidates. std.gpu allows writing it today (MSL source and
+`run_all` chains with no read back), but no bound makes a whole `f32` decode give the
+CPU's token: errors pass through 28 nonlinear layers. Its check would be a margin one (the
+greedy token's lead over the second, as `check.sh --accel` does).
+
+`gpu.Vec` and `--accel` do not give this path: the `par` emitter has no calls and no `exp`,
+reads `bytes` a `u8` at a time in 64-bit integer math (a thread a row, far from the packed
+kernels' 16-byte loads; not measured), keeps a `bytes`
+argument by its object (so each matrix must be its own `bytes` object), hashes long `float`
+lists on every call, and reads a vector back by the same byte loop.
+
+`ail-llm kernels` times one layer (`bench_gpu_layer`): layer 0's products on the CPU, then
+on the GPU with four waits in the two read-back ways (split into GPU, read back, CPU), then
+the seven products and their `f32` folds in one command buffer with nothing read back, once
+and 28 times over: the floor of the whole-layer mode's products.
 
 ## Requests to AIL (std.gpu)
 
-1. **A fast read of a buffer.** `Buffer.read_sums(n)`, `read_i32` and `read_f32` copy a
-   byte at a time into a `List[u8]` (`copy_out`) and then decode: 13 ns a sum. Wanted:
-   `out.read_sums_into(mut xs List[int], n)` (or `read_sums` itself) as one `memcpy` and a
-   widening loop in the runtime, and a `bytes` copy of a buffer (`Buffer.bytes(n)`) in one
-   `memcpy`. Repro: `tools/perfbench`-style, `b := dev.buffer(14585856)?` then
-   `b.read_sums(3646464)` on the M2; the same loop on x86-64 Linux is 48 ms.
-2. **The fold of `type.bytes.32` over sums the program already has.** `ys.rows_u4i8`
-   computes and folds in one call; wanted the fold half alone, reading the sums from a
-   `gpu.Buffer` in place: `ys.fold_u4i8(sums gpu.Buffer, sc, bi, sx, cx, xs, gpr, r0, r1)`
-   with `rows_u4i8`'s order and terms, so the exact GPU head never copies the sums and
-   folds them with the vector kernel instead of `fold_rows`.
-3. **`Device.upload` at memory speed.** It assembles 8 bytes a store from `data.u8(p)`:
-   260 ms for the head's 111 MiB (x86-64 loop). One `memcpy` from the `bytes`.
-4. **Offsets into a buffer.** `setBuffer:offset:atIndex:` always gets offset 0, so three
-   planes need three buffers and a separate combining kernel. A `Job` buffer with an
-   offset (or `gpu.view(buf, offset)`) would let one sums buffer hold all planes.
-5. **`gpu.open()` under the test sandbox traps** (`eff.allow.3`, `fs.exists` of
-   `/System/Library/CoreServices/SystemVersion.plist`) instead of failing with
-   `GpuError`; a test that opens the GPU needs `@needs(fs)`. Repro: a `@test` calling
-   `gpu.open() else ...` under `ail test`.
-6. **`ail check` accepts what the native build rejects.** `p := if c then
-   dev.u4i8_pipeline_simd() else dev.u4i8_pipeline() else err` checks `ok`, then
-   `ail test` / `ail build` fail with `native.subset.1: else on a std.gpu.Pipeline, which is
-   neither optional nor can fail`. Either the checker should reject it or the native
-   build accept it.
+1. **Read a buffer at memory speed.** `copy_out` pushes byte by byte; wanted `read_sums`,
+   `read_i32`, `read_f32` and `Vec.to_list` as one `memcpy` and a widening loop, or
+   `Buffer.read_sums_into(mut xs List[int], at, n)` with an offset. Repro: `b :=
+   dev.buffer(14585856)?` then `b.read_sums(3646464)`: 240 ms on the M2.
+2. **Bind a buffer at an offset in a `Job`** (`setBuffer:offset:atIndex:`, e.g.
+   `gpu.view(buf, offset)`): one buffer for the KV cache of all layers, sums of several
+   matrices, reading back a slice.
+3. **Device-side activation quantising and the finished float of a row** (ADR 1349's "not
+   done yet" list): `i8` groups and the fold of `type.bytes.32` as dispatches, so a chain of
+   products needs no CPU between them.
+4. **A recorded pass**: `dev.record(jobs) Pass`, `dev.replay(pass)` (Metal indirect command
+   buffers or a cached encoder), so a token's 300 to 400 dispatches are not encoded again
+   each token.
+5. **The planned `f32` decode profile, the same bits on the CPU and the GPU**: one order of
+   adds, no contraction, the same `exp` and `sqrt` code on both. Then a whole-layer GPU
+   decode could be checked by `samebits` against the CPU's `f32` profile.
+6. **`Device.upload` at memory speed** (one `memcpy` from the `bytes`; 260 ms for the head
+   in the x86-64 loop).
+7. Still open from the first version: `gpu.open()` under `ail test` traps on
+   `fs.exists` (`eff.allow.3`) instead of failing with `GpuError`, so the test needs
+   `@needs(fs)`.
 
 ## On the Mac
 
-From the repository root, on the branch:
+From the repository root on the branch:
 
 ```sh
-./run.sh build                                              # builds AIL 48ec4a51 (the new pin) first
-SAMEBITS_EXTRA="--gpu-head exact" ./run.sh samebits         # must end "same bits" on every line
-./build/ail-llm kernels MODEL_DIR                           # the "head on the GPU" lines at the end
+./run.sh build
+./run.sh samebits                                   # every line "same bits"/"same tokens"; the greedy line names the GPU
+SAMEBITS_EXTRA="--gpu-head exact" ./run.sh samebits
+./build/ail-llm kernels MODEL_DIR                   # "head on the GPU, ..." and "layer 0 on the GPU, ..." lines at the end
 ./build/ail-llm kernels MODEL_DIR --act 8
-./build/ail-llm kernels MODEL_DIR --gpu-head exact               # "a whole token" with the head on the GPU
-./build/ail-llm kernels MODEL_DIR --act 8 --gpu-head f32
-./build/ail-llm MODEL_DIR "Write hello world in AIL" -n 96 --chat --gpu-head exact
-./build/ail-llm MODEL_DIR "Write hello world in AIL" -n 96 --chat --act 8 --gpu-head exact
-./build/ail-llm MODEL_DIR "Write hello world in AIL" -n 96 --chat --gpu-head f32
+./build/ail-llm kernels MODEL_DIR --gpu-head greedy           # "a whole token" with the greedy head
+./build/ail-llm kernels MODEL_DIR --act 8 --gpu-head greedy
+./build/ail-llm MODEL_DIR "Write hello world in AIL" -n 96 --chat
+./build/ail-llm MODEL_DIR "Write hello world in AIL" -n 96 --chat --gpu-head greedy   # same ids line
+./build/ail-llm MODEL_DIR "Write hello world in AIL" -n 96 --chat --act 8
+./build/ail-llm MODEL_DIR "Write hello world in AIL" -n 96 --chat --act 8 --gpu-head greedy
 ```
 
-Each `kernels` GPU line gives the total and its split (`GPU` = writing the activations, the
-dispatches and the wait; `read back`; `CPU fold`), the speed against the CPU head, and
-"same bits as the CPU: yes" or, for `f32`, the largest difference and whether the top row
-is the same. The generation runs print `--gpu-head ...: the same bits as the CPU` at load
-and their `ids` line must equal the run without the flag.
+Each GPU line of `kernels` gives the total and its split (`GPU`: writing the inputs, the
+dispatches and the wait; `read back` with the words read; `CPU`: the fold or the candidates'
+fold), the speed against the CPU, and "same bits", "same largest logit and row" or the
+largest difference. If `u4xr` is slower than `u4x`, `kern_of` picks `KERN_X1` (one line).

@@ -25,19 +25,23 @@ architectures, the server and speed work come next; Windows comes last.
 ./run.sh trace MODEL_DIR                         # keystroke trace: prefix reuse against fresh runs
 ./run.sh samebits                                # same-bits test: this machine against the recorded hashes
 ./run.sh --accel MODEL_DIR "fn fib(n int) int"   # the GPU build (macOS, experimental)
-./run.sh MODEL_DIR "fn fib(n int) int" --gpu-head exact   # the output head on the GPU (macOS, experimental)
+./run.sh MODEL_DIR "fn fib(n int) int" --gpu-head greedy  # the output head on the GPU (macOS, experimental)
 ```
 
 `--gpu-head exact` (also `serve ... --gpu-head exact`) runs the output head's 4-bit product
-on the GPU through AIL's Metal integer kernel (`std.gpu`): the weights are uploaded once at
-load, and each token's exact integer group sums come back and are folded on the CPU as the
-CPU kernel folds them, so the logits are the CPU's bit for bit (`SAMEBITS_EXTRA="--gpu-head
-exact" ./run.sh samebits` checks it). One made-up token is compared with the CPU at load;
-if they differ, or there is no Metal, the head stays on the CPU and standard error says why.
-`--gpu-head f32` folds on the GPU in single precision too: faster, but not the CPU's bits.
-Only a 4-bit MLX head runs there. `ail-llm kernels MODEL_DIR` adds lines timing the head on
-the GPU against the CPU, split into the GPU's work, reading back and the fold (see
-[notes/gpu-head.md](notes/gpu-head.md)).
+on the GPU through Metal integer kernels (`std.gpu`): the weights are uploaded once at load,
+and each token's exact integer group sums come back and are folded on the CPU as the CPU
+kernel folds them, so the logits are the CPU's bit for bit (`SAMEBITS_EXTRA="--gpu-head
+exact" ./run.sh samebits` checks it); reading every sum back makes it slower than the CPU
+for now. `--gpu-head greedy` folds on the GPU in single precision with an error bound and
+reads back only the rows that could hold the largest logit, which the CPU folds exactly: the
+greedy token is the CPU's, and the other logits are not computed, so it is taken only for
+greedy decoding with no repeat penalty and no `--logits`. `--gpu-head f32` reads every
+single-precision logit back: not the CPU's bits. One made-up token is compared with the CPU
+at load; if they differ, or there is no Metal, the head stays on the CPU and standard error
+says why. Only a 4-bit MLX head runs there. `ail-llm kernels MODEL_DIR` adds lines timing the
+head and layer 0's products on the GPU against the CPU, split into the GPU's work, reading
+back and the CPU's part (see [notes/gpu-head.md](notes/gpu-head.md)).
 
 `--accel` before any command uses `build/ail-llm-accel`: the matrix kernels in the float
 shape that AIL's `accel` offload runs as Metal kernels on macOS (on the CPU elsewhere), see
@@ -78,7 +82,7 @@ kernel does and gets the same exact integer sums per group. With 4-bit weights t
 are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
 tokens in each float lane (one multiply-add does both) and still be exact.
 
-`./run.sh kernels MODEL_DIR [--act 8] [--gpu-head exact|f32] [REPS]` times each one-token product of the first
+`./run.sh kernels MODEL_DIR [--act 8] [--gpu-head exact|greedy|f32] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token). It is
 steadier than a whole generation, so use it to compare kernel changes.
 
