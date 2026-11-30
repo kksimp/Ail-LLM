@@ -404,6 +404,115 @@ fn block_mix16(mut out List[float], wt List[float], t0 int, vc bytes, kvh int, h
         b := (kvh * hd + i) * VH_ROW
         out[i] += wt[t0..t0 + KV_BLOCK].dot_f16_le(vc[b..b + VH_ROW])
 
+## Heads `h0..h0 + cnt` of query `q` (one KV head's, `cnt` from 1) over a
+## half-precision cache's positions `0..n`, each head's `hd` numbers in turn.
+## The decode-step kernels make the numbers of `head_out`'s loops bit for bit:
+## `scores_f16` is `block_scores16` (each key widened once for two heads), the
+## rows padded to whole blocks with minus infinity, whose `exp` is a weight of
+## 0.0, so `softmax_rows` gives `head_out`'s weights (the shift by the largest,
+## the sum in position order, then the division) and `mix_f16` is
+## `block_mix16`.
+fn heads16(
+    q List[float],
+    bs List[ref KvBlock],
+    n int,
+    h0 int,
+    cnt int,
+    rep int,
+    nkv int,
+    hd int,
+) List[float]
+    kvh := h0 / rep
+    scale := 1.0 / hd.to_float().sqrt()
+    nb := (n + KV_BLOCK - 1) / KV_BLOCK
+    w := nb * KV_BLOCK
+    mut sc := List[float]()
+    if cnt == 1
+        for j in 0..nb
+            sc.scores_f16(
+                q,
+                h0 * hd,
+                1,
+                bs[j].kh,
+                2 * kvh * hd,
+                2 * nkv * hd,
+                hd,
+                KV_BLOCK.min(n - j * KV_BLOCK),
+                scale,
+            )
+        while sc.len() < w
+            sc.push(-float.INF)
+    else
+        sc = [-float.INF for _i in 0..cnt * w]
+        mut tmp := List[float]()
+        for j in 0..nb
+            nj := KV_BLOCK.min(n - j * KV_BLOCK)
+            tmp.clear()
+            tmp.scores_f16(q, h0 * hd, cnt, bs[j].kh, 2 * kvh * hd, 2 * nkv * hd, hd, nj, scale)
+            for r in 0..cnt
+                for t in 0..nj
+                    sc[r * w + j * KV_BLOCK + t] = tmp[r * nj + t]
+    sc.softmax_rows(w)
+    mut out := [0.0 for _i in 0..cnt * hd]
+    for j in 0..nb
+        out.mix_f16(sc, j * KV_BLOCK, w, cnt, bs[j].vh, kvh * hd * VH_ROW, KV_BLOCK)
+    out
+
+## Attention runs as tasks, each a few heads of one token. On a
+## half-precision cache with the kernels (`ATT_KERNELS`) a task is up to `g`
+## heads of one KV head (the kernels read a key once for two); else a task is
+## one head (`head_out`).
+fn att_kernels(bs List[ref KvBlock]) bool
+    ATT_KERNELS and bs[0].vh.len() > 0
+
+## The number of tasks of one token (`att_task`) of up to `g` heads.
+fn att_tasks(bs List[ref KvBlock], nh int, nkv int, g int) int
+    if att_kernels(bs)
+        return nkv * ((nh / nkv + g - 1) / g)
+    nh
+
+## Task `k` of query `q` (`nh` heads of `hd`) over positions `0..n`, of up to
+## `g` heads: the outputs of its heads in turn. The tasks' outputs in order are
+## the heads'.
+fn att_task(
+    q List[float],
+    bs List[ref KvBlock],
+    n int,
+    k int,
+    g int,
+    nh int,
+    nkv int,
+    hd int,
+) List[float]
+    rep := nh / nkv
+    if att_kernels(bs)
+        per := (rep + g - 1) / g
+        p := g * (k % per)
+        return heads16(q, bs, n, k / per * rep + p, g.min(rep - p), rep, nkv, hd)
+    head_out(q, bs, n, k, rep, nkv, hd)
+
+## Heads a task of one decode step from 128 positions. A step has few tasks
+## to spread over the pool: one head a task measured level with or faster than
+## two (which widen each key once for both) on 4 threads at 512 and 2,000
+## positions.
+STEP_TASK_HEADS := 1
+
+## The attention of query `q` (`nh` heads of `hd`) over positions `0..n` of a
+## layer's cache, the heads' outputs in turn.
+fn attention(q List[float], bs List[ref KvBlock], n int, nh int, nkv int, hd int) List[float]
+    # Below about 128 positions a pool dispatch costs more than the heads.
+    if n < 128
+        if att_kernels(bs)
+            rep := nh / nkv
+            return [heads16(q, bs, n, g * rep, rep, rep, nkv, hd) for g in 0..nkv].flatten()
+        return [att_task(q, bs, n, k, 1, nh, nkv, hd) for k in 0..nh].flatten()
+    g := STEP_TASK_HEADS
+    [att_task(q, bs, n, k, g, nh, nkv, hd) par for k in 0..att_tasks(bs, nh, nkv, g)].flatten()
+
+## Attention on a half-precision cache through the decode-step kernels
+## (`heads16`); off, `head_out`'s loops. The two give the same bits.
+ATT_KERNELS := true
+
 ## One query head's attention over positions `0..n`.
 fn head_out(q List[float], bs List[ref KvBlock], n int, h int, rep int, nkv int, hd int) List[float]
     kvh := h / rep
@@ -494,14 +603,7 @@ fn layer_fwd(
     rope(mut q, cfg.n_heads, cfg.hd, cs, sn)
     rope(mut k, cfg.n_kv, cfg.hd, cs, sn)
     kv_push(mut kv, k, v, cfg.n_kv * cfg.hd, m.kv_f16)
-    rep := cfg.n_heads / cfg.n_kv
-    # Below about 128 positions a pool dispatch costs more than the heads.
-    n := pos + 1
-    heads := if n >= 128
-        [head_out(q, kv, n, hh, rep, cfg.n_kv, cfg.hd) par for hh in 0..cfg.n_heads]
-    else
-        [head_out(q, kv, n, hh, rep, cfg.n_kv, cfg.hd) for hh in 0..cfg.n_heads]
-    att := heads.flatten()
+    att := attention(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd)
     o := matvec(m.d, l.o, m.bf, att)
     x2 := [x[i] + o[i] for i in 0..cfg.dim]
     h2 := rms(x2, l.ln2, cfg.eps)
@@ -715,7 +817,9 @@ pub fn argmax(xs List[float]) int
 ## the fastest of `reps` runs of each, as text lines (nanoseconds a row, and
 ## the milliseconds one token spends in all the layers' products at that
 ## rate). For comparing kernels without the noise of a whole generation.
-pub fn bench_kernels(m Model, reps int) List[str]
+## Attention is timed at `at` positions (from 64; past 64 the later keys and
+## values are made up).
+pub fn bench_kernels(m Model, reps int, at int) List[str]
     l := m.layers[0]
     x := [(0.37 * i.to_float()).sin() * (1.0 + (i % 7).to_float()) for i in 0..m.cfg.dim]
     a := [(0.11 * i.to_float()).cos() for i in 0..m.cfg.ffn]
@@ -783,8 +887,17 @@ pub fn bench_kernels(m Model, reps int) List[str]
     cfg := m.cfg
     cs := [(63.0 * f).cos() for f in m.inv_freq]
     sn := [(63.0 * f).sin() for f in m.inv_freq]
-    kv := c.kv[0]
-    rep := cfg.n_heads / cfg.n_kv
+    mut kv := c.kv[0]
+    w := cfg.n_kv * cfg.hd
+    for t in 64..at
+        kv_push(
+            mut kv,
+            [(0.013 * (t * w + i).to_float()).sin() for i in 0..w],
+            [(0.007 * (t * w + i).to_float()).cos() for i in 0..w],
+            w,
+            m.kv_f16,
+        )
+    na := at.max(64)
     mut parts := [1000000000000 for _i in 0..5]
     for _r in 0..reps * 4
         t0 := time.mono_ns()
@@ -793,7 +906,7 @@ pub fn bench_kernels(m Model, reps int) List[str]
         mut q := [h[i] for i in 0..cfg.n_heads * cfg.hd]
         rope(mut q, cfg.n_heads, cfg.hd, cs, sn)
         t2 := time.mono_ns()
-        heads := [head_out(q, kv, 64, hh, rep, cfg.n_kv, cfg.hd) for hh in 0..cfg.n_heads].flatten()
+        heads := attention(q, kv, na, cfg.n_heads, cfg.n_kv, cfg.hd)
         t3 := time.mono_ns()
         act := [
             swiglu(a, a, k * cfg.ffn / ACT_PARTS, (k + 1) * cfg.ffn / ACT_PARTS) par
@@ -808,5 +921,41 @@ pub fn bench_kernels(m Model, reps int) List[str]
             parts[2] = parts[2].min(t3 - t2)
             parts[3] = parts[3].min(t4 - t3)
             parts[4] = parts[4].min(t5 - t4)
-    lines.push("one layer outside the products: norm {parts[0] / 1000} us (twice), rope {parts[1] / 1000} us (twice), attention at 64 positions {parts[2] / 1000} us, swiglu {parts[3] / 1000} us, residual {parts[4] / 1000} us (twice)")
+    lines.push("one layer outside the products: norm {parts[0] / 1000} us (twice), rope {parts[1] / 1000} us (twice), attention at {na} positions {parts[2] / 1000} us, swiglu {parts[3] / 1000} us, residual {parts[4] / 1000} us (twice)")
     lines
+
+## `heads16` and `att_task` against `head_out` on made-up half-precision
+## caches: every head of 1 to 3 per KV head (odd groups make a one-head task),
+## lengths around a block, a cut last block whose later values stay, and both
+## paths of `attention`. Bit for bit.
+@test fn attention_kernels_match_head_out()
+    hd := 24
+    for nkv in 1..3
+        for rep in 1..4
+            nh := nkv * rep
+            w := nkv * hd
+            q := [(0.31 * i.to_float()).sin() * 2.0 for i in 0..nh * hd]
+            mut bs := List[ref KvBlock]()
+            for t in 0..140
+                k := [(0.017 * (t * w + i).to_float()).cos() * 3.0 for i in 0..w]
+                v := [(0.023 * (t * w + i).to_float()).sin() - 0.25 for i in 0..w]
+                kv_push(mut bs, k, v, w, true)
+            for n in [1, 15, 16, 17, 33, 64, 129, 140]
+                want := [head_out(q, bs, n, h, rep, nkv, hd) for h in 0..nh].flatten()
+                got := attention(q, bs, n, nh, nkv, hd)
+                for i in 0..want.len()
+                    assert_eq("{got[i]}", "{want[i]}")
+                for g in 1..4
+                    tasks := [
+                        att_task(q, bs, n, k, g, nh, nkv, hd)
+                        for k in 0..att_tasks(bs, nh, nkv, g)
+                    ].flatten()
+                    for i in 0..want.len()
+                        assert_eq("{tasks[i]}", "{want[i]}")
+            # Cut to 37 positions: the last block keeps its later values.
+            mut cut := bs[0..3]
+            cut[2] = block_head(cut[2], 5, w)
+            want := [head_out(q, cut, 37, h, rep, nkv, hd) for h in 0..nh].flatten()
+            got := attention(q, cut, 37, nh, nkv, hd)
+            for i in 0..want.len()
+                assert_eq("{got[i]}", "{want[i]}")
