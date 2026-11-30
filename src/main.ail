@@ -9,11 +9,16 @@ fn usage(why str) never
                               [--stop STR]... [--stop-line] [--stop-block]
                               [--stepwise] [--logits FILE]
                               [--save-cache FILE] [--load-cache FILE]
-                              [--lookup] [--draft "1 2 3"] [--kv f64] [--act 8]
-                              [--gpu-head exact|greedy|f32]
+                              [--no-lookup] [--draft "1 2 3"] [--draft-file FILE]...
+                              [--kv f64] [--act 8]
+                              [--memo FILE [--memo-trust]] [--gpu-head exact|greedy|f32]
+               ail-llm replay MODEL_DIR PROMPT --out "IDS" [--no-resync] [--trace] [options as above]
                ail-llm tokenize MODEL_DIR|FILE.gguf TEXT_FILE
                ail-llm gguf FILE.gguf
                ail-llm kernels MODEL_DIR [--act 8] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|f32] [REPS]
+               ail-llm blocks MODEL_DIR [--act 8] [REPS]
+               ail-llm batch MODEL_DIR PROMPTS_FILE [-n N] [--chat] [--act 8] [--kv f64] [--widths "1 2 5"]
+               ail-llm glue MODEL_DIR [--act 8] [REPS]
         MODEL_DIR may be a GGUF file (Q4_0, Q8_0, Q2_K to Q6_K) wherever it appears.
         Greedy unless --sample or a sampling flag is given; then the values not given
         come from the model's generation_config.json. --temp 0 is greedy.
@@ -96,17 +101,125 @@ fn kernels_cmd(args List[str])
             gpu_head = args[i + 1]
             i += 1
         elif n := args[i].to_int()
-            if n > 8
+            if n > 0
                 reps = n
         i += 1
     if gpu_head != ""
         print(llm.use_gpu_head(mut m, gpu_head))
+    if args[0] == "sampler"
+        for line in llm.bench_sampler(m, reps)
+            print(line)
+        return
+    if args[0] == "glue"
+        for line in llm.bench_glue(m, reps, true)
+            print(line)
+        return
+    if args[0] == "blocks"
+        for line in llm.bench_blocks(m, reps)
+            print(line)
+        return
     for line in llm.bench_kernels(m, reps, at)
         print(line)
     for line in llm.bench_gpu_head(m, reps)
         print(line)
     for line in llm.bench_gpu_layer(m, reps)
         print(line)
+
+## `ail-llm batch MODEL_DIR FILE`: each non-empty line of FILE is a prompt
+## (with `--ids`, token ids).
+## They are decoded greedily one at a time, then the first `w` of them
+## together for each `w` of `--widths` (all by default; `decode_batch`, up to
+## `steps_max` streams a pass). Prints each stream's ids alone, any stream
+## whose ids differ together, and the decode rates.
+fn batch_cmd(args List[str])
+    if args.len() < 3
+        usage("batch takes MODEL_DIR PROMPTS_FILE [-n N] [--chat] [--act 8] [--kv f64] [--widths LIST] [--ids]")
+    dir := args[1]
+    mut n := 64
+    mut chat := false
+    mut act8 := false
+    mut kv16 := true
+    mut widths := List[int]()
+    mut as_ids := false
+    mut i := 3
+    while i < args.len()
+        f := args[i]
+        v := if i + 1 < args.len() then args[i + 1] else ""
+        if f == "-n"
+            n = int_arg(f, v)
+            i += 1
+        elif f == "--act"
+            act8 = v == "8"
+            i += 1
+        elif f == "--kv"
+            kv16 = v != "f64"
+            i += 1
+        elif f == "--widths"
+            for x in v.words()
+                widths.push(int_arg(f, x))
+            i += 1
+        elif f == "--chat"
+            chat = true
+        elif f == "--ids"
+            as_ids = true
+        else
+            usage("unknown option {f}")
+        i += 1
+    mut m := llm.load(dir) else err
+        fail(err.msg)
+    m.kv_f16 = kv16
+    llm.set_act8(mut m, act8)
+    tk := tokenizer_of(dir)
+    text := fs.read_text(args[2]) else fail("cannot read {args[2]}")
+    mut prompts := List[List[int]]()
+    for line in text.lines()
+        if line.trim() == ""
+            continue
+        if as_ids
+            prompts.push([int_arg("id", w) for w in line.words()])
+        elif chat
+            tpl := llm.load_chat_template(dir, tk) else err
+                fail(err.msg)
+            prompts.push(llm.encode(tk, llm.render_chat(tpl, llm.one_shot("", line))))
+        else
+            prompts.push(llm.encode(tk, line))
+    if prompts.is_empty()
+        usage("no prompts in {args[2]}")
+    eos := llm.gen_opts(m, dir, n).eos
+    if widths.is_empty()
+        widths.push(prompts.len())
+    # Every prompt fed once; each run decodes from a sealed copy of its cache.
+    mut base := List[llm.Cache]()
+    mut firsts := List[List[float]]()
+    for p in prompts
+        mut c := llm.new_cache(m)
+        firsts.push(llm.feed(m, mut c, p, false))
+        base.push(c)
+    # Alone: each stream decoded as a batch of one.
+    mut solo := List[List[int]]()
+    mut solo_ms := List[int]()
+    for s in 0..prompts.len()
+        mut one := [llm.sealed(base[s])]
+        b := llm.decode_batch(m, mut one, [firsts[s]], n, eos)
+        solo.push(b.ids[0])
+        solo_ms.push(b.ms)
+        io.eprint("ids {s} {b.ids[0].join(" ")}")
+    # Together: the first `w` streams in shared passes, for each width asked.
+    for w0 in widths
+        w := w0.min(prompts.len())
+        mut caches := [llm.sealed(base[s]) for s in 0..w]
+        b := llm.decode_batch(m, mut caches, firsts[0..w], n, eos)
+        mut total := 0
+        mut alone := 0
+        mut same := 0
+        for s in 0..w
+            total += b.ids[s].len()
+            alone += solo_ms[s]
+            if b.ids[s] == solo[s]
+                same += 1
+            else
+                io.eprint("stream {s} of {w}: DIFFERENT ids {b.ids[s].join(" ")}")
+        io.eprint("streams {w} | alone: {total} tok in {alone} ms ({rate(total, alone)} tok/s) | together: {total} tok in {b.ms} ms ({rate(total, b.ms)} tok/s, {b.passes} passes) | {same} of {w} streams same ids")
 
 fn rate(n int, ms int) str
     if ms <= 0
@@ -133,6 +246,12 @@ struct Args
     ## `--gpu-head exact|greedy|f32`, or `""` for the head on the CPU.
     gpu_head str
     draft List[int]
+    draft_files List[str]
+    out_ids List[int]
+    no_resync bool
+    trace bool
+    memo str
+    memo_trust bool
     sample bool
     temp float?
     top_k int?
@@ -168,8 +287,14 @@ fn parse_args(args List[str]) Args
         logits_file: "",
         save_cache: "",
         load_cache: "",
-        lookup: false,
+        lookup: true,
         draft: [],
+        draft_files: [],
+        out_ids: [],
+        no_resync: false,
+        trace: false,
+        memo: "",
+        memo_trust: false,
         sample: false,
         temp: none,
         top_k: none,
@@ -204,6 +329,13 @@ fn parse_args(args List[str]) Args
             for w in v.words()
                 a.draft.push(int_arg("draft id", w))
             took = 2
+        elif has and f == "--draft-file"
+            a.draft_files.push(v)
+            took = 2
+        elif has and f == "--out"
+            for w in v.words()
+                a.out_ids.push(int_arg("output id", w))
+            took = 2
         elif has and f == "--kv"
             if v != "f16" and v != "f64"
                 usage("--kv takes f16 or f64")
@@ -213,6 +345,9 @@ fn parse_args(args List[str]) Args
             if v != "8" and v != "exact"
                 usage("--act takes 8 or exact")
             a.act8 = v == "8"
+            took = 2
+        elif has and f == "--memo"
+            a.memo = v
             took = 2
         elif has and f == "--gpu-head"
             if v != "exact" and v != "greedy" and v != "f32"
@@ -248,8 +383,17 @@ fn parse_args(args List[str]) Args
             took = 2
         elif f == "--chat"
             a.chat = true
+        elif f == "--memo-trust"
+            a.memo_trust = true
         elif f == "--lookup"
+            # The default now; still accepted.
             a.lookup = true
+        elif f == "--no-lookup"
+            a.lookup = false
+        elif f == "--trace"
+            a.trace = true
+        elif f == "--no-resync"
+            a.no_resync = true
         elif f == "--quiet"
             a.quiet = true
         elif f == "--stepwise"
@@ -267,6 +411,8 @@ fn parse_args(args List[str]) Args
         i += took
     if a.system != "" and not a.chat
         usage("--system needs --chat")
+    if a.memo_trust and a.memo == ""
+        usage("--memo-trust needs --memo FILE")
     a
 
 ## The sampling settings: greedy, unless sampling was asked for; then the
@@ -302,16 +448,81 @@ fn show(quiet bool, piece bytes) bool
         io.write_bytes(piece)
     true
 
+## The prompt's token ids: the text, rendered as one chat turn with `--chat`,
+## or `--ids`.
+fn prompt_ids(a Args, tk llm.Tokenizer) List[int]
+    if not a.ids.is_empty()
+        return a.ids
+    text := if a.chat
+        tpl := llm.load_chat_template(a.dir, tk) else err
+            fail(err.msg)
+        llm.render_chat(tpl, llm.one_shot(a.system, a.prompt))
+    else
+        a.prompt
+    ids := llm.encode(tk, text)
+    if ids.is_empty()
+        usage("empty prompt")
+    ids
+
+## The `--draft-file` texts as token ids: reference text drafts may come from.
+fn draft_refs(a Args, tk llm.Tokenizer) List[List[int]]
+    mut refs := List[List[int]]()
+    for f in a.draft_files
+        text := fs.read_text(f) else fail("cannot read {f}")
+        refs.push(llm.encode(tk, text))
+    refs
+
+## `ail-llm replay MODEL_DIR PROMPT --out "IDS" ...`: what drafting from
+## repeats does for a generation whose plain output is IDS, without the model:
+## the passes, drafted and chosen tokens, and the passes' estimated cost.
+fn replay_cmd(args List[str])
+    a := parse_args(args[1..])
+    tk := tokenizer_of(a.dir)
+    ids := prompt_ids(a, tk)
+    if a.out_ids.len() < 2
+        usage("replay needs --out with the plain output's ids")
+    o := llm.GenOpts(
+        max_tokens: a.out_ids.len(),
+        sample: llm.greedy_opts(),
+        stops: llm.no_stops(),
+        eos: [],
+        stepwise: false,
+        draft: [],
+        lookup: true,
+        refs: draft_refs(a, tk),
+        known: [],
+        known_eos: false,
+    )
+    r := llm.replay(o, ids, a.out_ids, a.act8, not a.no_resync)
+    mut cost := 0.0
+    mut sizes := [0 for _ in 0..9]
+    for p in r.passes
+        sizes[p.min(8)] += 1
+        cost += llm.pass_prior(p, a.act8).to_float() / 100.0
+    fed := a.out_ids.len() - 1
+    print("prompt {ids.len()} tok | fed {fed} | passes {r.passes.len()} | drafted {r.drafted} chosen {r.accepted} | resyncs {r.resyncs} | from refs {r.ref_drafted} | est. steps {cost} = {fed.to_float() / cost}x")
+    print("pass sizes 1..8: {sizes[1..].join(" ")}")
+    if a.trace
+        for line in r.trace
+            print(line)
+
 fn main()
     args := env.args()
+    if args.len() > 0 and args[0] == "replay"
+        replay_cmd(args)
+        return
     if args.len() > 0 and args[0] == "tokenize"
         tokenize_cmd(args)
         return
-    if args.len() > 0 and args[0] == "kernels"
+    if args.len() > 0
+        and (args[0] == "kernels" or args[0] == "blocks" or args[0] == "sampler" or args[0] == "glue")
         kernels_cmd(args)
         return
     if args.len() > 0 and args[0] == "gguf"
         gguf_cmd(args)
+        return
+    if args.len() > 0 and args[0] == "batch"
+        batch_cmd(args)
         return
     if args.len() > 0 and args[0] == "serve"
         serve.run(args)
@@ -328,26 +539,41 @@ fn main()
         io.eprint(llm.use_gpu_head(mut m, a.gpu_head))
     tk := tokenizer_of(dir)
     load_ms := time.since_ms(t0)
-    mut ids := a.ids
-    if ids.is_empty()
-        text := if a.chat
-            tpl := llm.load_chat_template(dir, tk) else err
-                fail(err.msg)
-            llm.render_chat(tpl, llm.one_shot(a.system, a.prompt))
-        else
-            a.prompt
-        ids = llm.encode(tk, text)
-    if ids.is_empty()
-        usage("empty prompt")
+    ids := prompt_ids(a, tk)
     mut o := llm.gen_opts(m, dir, a.n)
     o.sample = sample_opts(a)
     o.stops = llm.StopRules(strs: a.stops, line: a.stop_line, block: a.stop_block)
     o.stepwise = a.stepwise
     o.lookup = a.lookup
     o.draft = a.draft
+    o.refs = draft_refs(a, tk)
     s := o.sample
     if s.temp > 0.0
         io.eprint("sampling: temp {s.temp} top-k {s.top_k} top-p {s.top_p} min-p {s.min_p} repeat-penalty {s.repeat_penalty} seed {s.seed}")
+    # The memo (memo.ail): greedy tokens known to follow the prompt, a draft
+    # the model checks, or with --memo-trust the output itself.
+    greedy := s.temp <= 0.0 and s.repeat_penalty == 1.0
+    mut memo := llm.no_memo()
+    mut from_memo := 0
+    if a.memo != ""
+        if greedy
+            memo = llm.open_memo(a.memo, llm.model_id(dir, m), m) else err
+                fail(err.msg)
+            known, known_eos := memo.follow(ids, a.n)
+            from_memo = known.len()
+            if a.memo_trust
+                o.known = known
+                o.known_eos = known_eos
+            elif o.draft.is_empty()
+                o.draft = known
+        else
+            io.eprint("memo: not used when sampling")
+    # Trusted memo tokens need no logits after the prompt: the prompt is fed
+    # with them, in blocks, only if generation goes on past them.
+    skip := (not o.known.is_empty() or o.known_eos)
+        and a.load_cache == ""
+        and a.save_cache == ""
+        and a.logits_file == ""
     mut c := llm.new_cache(m)
     t1 := time.mono_ns()
     mut have := List[int]()
@@ -356,7 +582,13 @@ fn main()
             fail(err.msg)
         c = p.cache
         have = p.ids
-    logits, reused := llm.resume(m, mut c, have, ids, a.stepwise)
+    logits, reused := if skip then (List[float](), 0) else llm.resume(
+        m,
+        mut c,
+        have,
+        ids,
+        a.stepwise,
+    )
     first_ms := time.since_ms(t0)
     pre_ms := time.since_ms(t1)
     if a.save_cache != ""
@@ -372,6 +604,14 @@ fn main()
     io.eprint("load {load_ms} ms | prompt {ids.len()} tok in {pre_ms} ms ({rate(ids.len(), pre_ms)} tok/s) | first token at {first_ms} ms | generated {g.ids.len()} tok in {g.ms} ms ({rate(g.ids.len(), g.ms)} tok/s) | end {g.finish.name()}")
     if g.drafted > 0
         io.eprint("drafts: {g.accepted} of {g.drafted} drafted tokens chosen")
+    io.eprint("pass sizes: {["{k}:{g.sizes[k]}" for k in 1..g.sizes.len() if g.sizes[k] > 0].join(" ")}")
+    if a.memo != "" and greedy
+        memo.append(ids, g.ids, g.finish == llm.Finish.Eos) else err
+            fail(err.msg)
+        how := if a.memo_trust then "emitted" else "drafted"
+        io.eprint("memo: {from_memo} tokens {how} from memo ({memo.records} records read, {memo.added} added) | {g.passes} model passes")
     if a.load_cache != ""
         io.eprint("prefix cache: {reused} of {ids.len()} prompt tokens loaded")
+    io.eprint("pass costs: {llm.pass_costs_text(m)}")
+    io.eprint("prompt ids {ids.join(" ")}")
     io.eprint("ids {g.ids.join(" ")}")

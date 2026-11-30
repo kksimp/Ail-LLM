@@ -1,0 +1,261 @@
+# MLX 8-bit weights for several tokens in one pass. AIL has no block kernel
+# for unsigned bytes in lanes (MLX 8-bit rows) yet, so an 8-bit matrix is
+# copied at load into Q8_0's layout: blocks of 32 `i8` weights `q - 128`,
+# each after two scale bytes that stay unused, for `block_q8_0` (type.bytes.30).
+# A token's inputs are `pack_x`'s integers `xi` (8-bit scaling, `|xi|` under
+# 2^23) as three planes of signed base-256 digits; a group's integer sum is
+# then `sum(q * xi) = sum((q - 128) * xi) + 128 * sum(xi)`, exactly the high
+# lane of `row8`, and the same float chain follows, so a token's numbers do
+# not depend on the pass or the machine.
+#
+# Three signed digits reach -8421504 to 8355711, and `xi` may reach 8421504:
+# one input that holds nearly all of its group's magnitude. Then the group's
+# inputs go in negated (every other `|xi|` of the group is under 65793) and
+# its sum is negated back.
+
+## The largest `xi` three signed base-256 digits hold.
+DIGITS3_MAX := 8355711
+
+## `0x80` in every byte: `q ^ FLIP8` is `q - 128` as `i8`, a byte at a time.
+FLIP8 := -9187201950435737472
+
+## Rows `r0` to `r1 - 1` of the MLX 8-bit `m` as rows of Q8_0 blocks.
+fn q8_unpack(d bytes, m QLin, r0 int, r1 int) bytes
+    nb := m.cols / GBLOCK
+    mut out := List[u8]()
+    for r in r0..r1
+        ws := d.i64s_le(m.woff + r * m.cols, m.cols / 8)
+        mut k := 0
+        for _b in 0..nb
+            out.push_u16_le(0)
+            for _w in 0..4
+                out.push_i64_le(ws[k] ^ FLIP8)
+                k += 1
+    bytes.from_list(out)
+
+## Rows per chunk of the copy.
+Q8_CHUNK := 256
+
+## The Q8_0 copy of an MLX 8-bit matrix (`QLin.aux`), in chunks of `Q8_CHUNK` rows.
+pub fn q8_aux(d bytes, m QLin) List[bytes]
+    chunks := (m.rows + Q8_CHUNK - 1) / Q8_CHUNK
+    [q8_unpack(d, m, i * Q8_CHUNK, m.rows.min((i + 1) * Q8_CHUNK)) par for i in 0..chunks]
+
+## Whether `m` takes the 8-bit block path.
+pub fn is_q8(m QLin) bool
+    m.fmt == FMT_MLX and m.bits == 8 and m.aux.len() > 0 and not m.accel
+
+## One token's three digit planes, and per group its scale, its sum of `x`,
+## its sign (1.0, or -1.0 when the planes hold `-xi`) and `128 * sum(xi)`.
+struct Pack8
+    a List[u8]
+    sx List[float]
+    xs List[float]
+    sg List[float]
+    c128 List[float]
+
+fn pack8(x List[float], group int) Pack8
+    lim := x_lim(group, 8)
+    n := x.len()
+    mut p0 := List[u8]()
+    mut p1 := List[u8]()
+    mut p2 := List[u8]()
+    mut sx := List[float]()
+    mut xs := List[float]()
+    mut sg := List[float]()
+    mut c128 := List[float]()
+    mut xi := [0 for _j in 0..group]
+    mut g := 0
+    while g < n
+        mut sa := 0.0
+        mut sum := 0.0
+        for j in g..g + group
+            sa += x[j].abs()
+            sum += x[j]
+        s := if sa > 0.0 then sa / lim.to_float() else 1.0
+        inv := 1.0 / s
+        mut si := 0
+        mut flip := false
+        for j in 0..group
+            v := (x[g + j] * inv).round().to_int()
+            xi[j] = v
+            si += v
+            if v > DIGITS3_MAX
+                flip = true
+        for j in 0..group
+            v := if flip then -xi[j] else xi[j]
+            d0 := ((v + 128) & 255) - 128
+            r1 := (v - d0) >> 8
+            d1 := ((r1 + 128) & 255) - 128
+            d2 := (r1 - d1) >> 8
+            p0.push((d0 & 255).to_u8())
+            p1.push((d1 & 255).to_u8())
+            p2.push((d2 & 255).to_u8())
+        sx.push(s)
+        xs.push(sum)
+        sg.push(if flip then -1.0 else 1.0)
+        c128.push(128.0 * si.to_float())
+        g += group
+    p0.extend(p1)
+    p0.extend(p2)
+    Pack8(a: p0, sx: sx, xs: xs, sg: sg, c128: c128)
+
+## Up to five tokens in the lanes of `block_q8_0` (token `t`'s planes in lanes
+## `3t` to `3t + 2`), and per group the tokens' numbers side by side
+## (`sx[g * nt + t]`).
+pub struct PackedQ8
+    xt bytes
+    nt int
+    sx List[float]
+    xs List[float]
+    sg List[float]
+    c128 List[float]
+
+pub fn pack_q8(xs List[List[float]], m QLin) PackedQ8
+    nt := xs.len()
+    ps := [pack8(xs[t], m.group) par for t in 0..nt]
+    mut a := List[u8]()
+    for p in ps
+        a.extend(p.a)
+    gpr := m.cols / m.group
+    mut sx := List[float]()
+    mut sums := List[float]()
+    mut sg := List[float]()
+    mut c128 := List[float]()
+    for g in 0..gpr
+        for t in 0..nt
+            sx.push(ps[t].sx[g])
+            sums.push(ps[t].xs[g])
+            sg.push(ps[t].sg[g])
+            c128.push(ps[t].c128[g])
+    PackedQ8(xt: bytes.from_list(a).block_i8(m.cols), nt: nt, sx: sx, xs: sums, sg: sg, c128: c128)
+
+## Rows a `block_q8_0` call of `rows8_k` takes.
+Q8_ROWS := 16
+
+## Rows `r0` to `r1 - 1` of the MLX 8-bit `m` times each token of `p`, pushed
+## to `ys` row by row, a row's tokens side by side: per token the float chain
+## of `row8`, `acc + (s * sx * S + z * xs)` group by group, with `S` the exact
+## integer group sum.
+pub fn rows8_k(mut ys List[float], d bytes, m QLin, bf List[float], r0 int, r1 int, p PackedQ8)
+    gpr := m.cols / m.group
+    nb := m.cols / GBLOCK
+    bpg := m.group / GBLOCK
+    nt := p.nt
+    mut out := List[int]()
+    mut fs := List[float]()
+    mut acc := [0.0 for _t in 0..nt]
+    mut lo := r0
+    while lo < r1
+        ci := lo / Q8_CHUNK
+        e := r1.min(lo + Q8_ROWS).min((ci + 1) * Q8_CHUNK)
+        ch := m.aux[ci]
+        out.block_q8_0(ch[0..ch.len()], p.xt, nb, lo - ci * Q8_CHUNK, e - ci * Q8_CHUNK)
+        fs.fold_planes(out, out.len() / ((e - lo) * nb), nt, 3)
+        mut o := 0
+        for r in lo..e
+            mut sat := m.soff + r * gpr * 2
+            mut bat := m.boff + r * gpr * 2
+            for t in 0..nt
+                acc[t] = 0.0
+            mut q := 0
+            for _g in 0..gpr
+                s := bf[d.u16_le(sat)]
+                z := bf[d.u16_le(bat)]
+                for t in 0..nt
+                    mut tsum := 0.0
+                    for b in 0..bpg
+                        tsum += fs[o + b * nt + t]
+                    sum := p.sg[q + t] * tsum + p.c128[q + t]
+                    acc[t] = acc[t] + (s * p.sx[q + t] * sum + z * p.xs[q + t])
+                sat += 2
+                bat += 2
+                o += bpg * nt
+                q += nt
+            for t in 0..nt
+                ys.push(acc[t])
+        lo = e
+
+fn q8_stack_k(d bytes, ms List[QLin], bf List[float], a int, b int, p PackedQ8) List[float]
+    mut out := List[float]()
+    mut base := 0
+    for m in ms
+        lo := a.max(base) - base
+        hi := b.min(base + m.rows) - base
+        if lo < hi
+            rows8_k(mut out, d, m, bf, lo, hi, p)
+        base += m.rows
+    out
+
+## `matvecs_k` for MLX 8-bit `ms` (each with its Q8_0 copy): every weight is
+## read once for all the tokens, and `[mi][t]` is bit for bit what `matvecs`
+## (`row8`) gives token `t` alone.
+pub fn q8_matvecs_k(
+    d bytes,
+    ms List[QLin],
+    bf List[float],
+    xs List[List[float]],
+) List[List[List[float]]]
+    nt := xs.len()
+    p := pack_q8(xs, ms[0])
+    mut total := 0
+    for m in ms
+        total += m.rows
+    steps := (total + ROWS_STEP - 1) / ROWS_STEP
+    parts := [
+        q8_stack_k(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), p) par
+        for i in 0..steps
+    ]
+    mut all := List[float]()
+    for part in parts
+        all.extend(part)
+    mut outs := List[List[List[float]]]()
+    mut at := 0
+    for m in ms
+        mut mo := List[List[float]]()
+        for t in 0..nt
+            mut y := [all[(at + r) * nt + t] for r in 0..m.rows]
+            if m.bias.len() > 0
+                for r in 0..m.rows
+                    y[r] += m.bias[r]
+            mo.push(y)
+        outs.push(mo)
+        at += m.rows
+    outs
+
+## An 8-bit layer of `test_layer`'s made-up bytes with its Q8_0 copy.
+fn test_q8(rows int, cols int)(bytes, QLin)
+    d, m0 := test_layer(rows, cols, 8)
+    mut m := m0
+    m.aux = q8_aux(d, m0)
+    (d, m)
+
+## Every token of a pass gets the numbers `row8` gives it alone, bit for bit,
+## with the sign flip (one input holding nearly all of a group) among them.
+@test fn q8_k_matches_row8()
+    bf := bf16_table()
+    d, m := test_q8(300, 96)
+    mut plain := m
+    plain.aux = []
+    xs := [
+        [(1.7 * c.to_float() + 0.37 * t.to_float()).sin() * (1.0 + t.to_float()) for c in 0..96]
+        for t in 0..4
+    ]
+    mut all := xs
+    all.push([if c == 7 then 90000.0 else 0.001 for c in 0..96])
+    ys := matvecs_k(d, [m], bf, all)[0]
+    for t in 0..all.len()
+        want := matvecs(d, [plain], bf, all[t])[0]
+        one := matvecs(d, [m], bf, all[t])[0]
+        for r in 0..300
+            assert_eq(ys[t][r], want[r])
+            assert_eq(one[r], want[r])
+
+## `AIL_LLM_Q8=1` makes the copy: 1.06 times the 8-bit weights in memory
+## (peak resident size 1.6 to 3.4 GB for a 1.5B model, both copies kept) and a
+## second or two at load, for multi-token passes at 3.0 steps for 5 tokens
+## instead of 4.8. Off unless asked: every token then goes through `row8`
+## alone. One token alone keeps `row8` either way: through `block_q8_0` it
+## measured slower (head 40 ms against 29, a step 268 ms against 218, cloud box).
+fn q8_copy() bool
+    (env.get("AIL_LLM_Q8") else "0") == "1"

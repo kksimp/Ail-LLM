@@ -147,21 +147,40 @@ def main():
         return [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:], took
     drafts = True
     for sampling in ([], ["--sample", "--seed", "7", "--temp", "0.8"]):
-        plain, _ = gen(sampling)
+        plain, _ = gen(sampling + ["--no-lookup"])
         half = plain.split()
         half[40] = str((int(half[40]) + 1) % (vocab - 8))
         for d in (plain, " ".join(half)):
-            got, took = gen(sampling + ["--draft", d])
+            got, took = gen(sampling + ["--no-lookup", "--draft", d])
             drafts = drafts and got == plain and len(took) == 1
-        got, _ = gen(sampling + ["--lookup"])
+        got, _ = gen(sampling)
         drafts = drafts and got == plain
+    # The memo file (memo.ail): written by a short run, then trusted (its tokens emitted,
+    # the model fed behind them in blocks), then as a draft, then damaged half way.
+    memo = os.path.join(work, "memo.bin")
+    if os.path.exists(memo):
+        os.remove(memo)
+    plain, _ = gen([])
+    short = subprocess.run([exe, model, "x", "--ids", ids, "-n", "40", "--quiet", "--memo", memo],
+                           capture_output=True, text=True)
+    memod = short.returncode == 0 and \
+        [l for l in short.stderr.splitlines() if l.startswith("ids ")][-1][4:] == " ".join(plain.split()[:40])
+    for extra in (["--memo", memo, "--memo-trust"], ["--memo", memo], ["--memo", memo, "--memo-trust"]):
+        got, _ = gen(extra)
+        memod = memod and got == plain
+    d = bytearray(open(memo, "rb").read())
+    d[48 + 16 * 20 + 13] ^= 1
+    open(memo, "wb").write(bytes(d))
+    for extra in (["--memo", memo], ["--memo", memo, "--memo-trust"]):
+        got, _ = gen(extra)
+        memod = memod and got == plain
     # The resident engine: requests that type through earlier output (answered from
     # the greedy memo), that leave it, and one with a half-right draft, each against
     # a fresh run.
     served = True
     if builtin:
         base = [int(t) for t in ids.split()]
-        full = [int(t) for t in gen([])[0].split()]
+        full = [int(t) for t in gen(["--no-lookup"])[0].split()]
         bad = full[:40] + [(full[40] + 1) % (vocab - 8)] + full[41:]
         reqs = [(base, 30, None), (base + full[:10], 8, None), (base + full[:12], 40, None),
                 (base + full[:30], 30, None), (base + full[:5] + [3], 6, None),
@@ -172,15 +191,53 @@ def main():
             if d:
                 r["draft_ids"] = d
             lines.append(json.dumps(r))
-        p = subprocess.run([exe, "serve", model], input="\n".join(lines) + "\n", capture_output=True, text=True)
-        done = [json.loads(l) for l in p.stdout.splitlines() if '"done"' in l]
-        served = len(done) == len(reqs)
-        for (i, n, d), got in zip(reqs, done):
-            p = subprocess.run([exe, model, "x", "--ids", " ".join(map(str, i)), "-n", str(n), "--quiet"] + more,
+        wants = []
+        for i, n, d in reqs:
+            p = subprocess.run([exe, model, "x", "--ids", " ".join(map(str, i)), "-n", str(n), "--quiet", "--no-lookup"] + more,
                                capture_output=True, text=True)
-            want = [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:]
-            served = served and " ".join(map(str, got["ids"])) == want
+            wants.append([l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:])
+        # Plain, then with a new memo file as a draft (written), then trusted.
+        smemo = os.path.join(work, "serve-memo.bin")
+        if os.path.exists(smemo):
+            os.remove(smemo)
+        for extra in ([], ["--memo", smemo], ["--memo-trust", smemo]):
+            p = subprocess.run([exe, "serve", model] + extra, input="\n".join(lines) + "\n",
+                               capture_output=True, text=True)
+            done = [json.loads(l) for l in p.stdout.splitlines() if '"done"' in l]
+            served = served and len(done) == len(reqs)
+            for want, got in zip(wants, done):
+                served = served and " ".join(map(str, got["ids"])) == want
         print("fresh runs and a resident engine (memo, drafts): " + ("same tokens" if served else "DIFFERENT"))
+        # Paced over HTTP: the engine works ahead between requests (src/llm/ahead.ail),
+        # and every session's answers have the ids of the same session with it off.
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import ahead
+        try:
+            paced = ahead.compare(exe, model, 12, 0.5, base, show=False) == 0
+        except Exception as err:
+            print("work ahead over HTTP: " + str(err))
+            paced = False
+        print("work ahead over HTTP, off and on (paced sessions): " + ("same tokens" if paced else "DIFFERENT"))
+        served = served and paced
+    # Several streams in shared passes (`steps_multi`): each stream's tokens are those it
+    # gets alone, at every width, more streams than one pass takes included; and a
+    # stream alone gives the tokens of a plain run.
+    plist = [" ".join(ids.split()[:40 + 13 * s]) for s in range(7)]
+    pf = os.path.join(work, "batch.txt")
+    open(pf, "w").write("\n".join(plist) + "\n")
+    batched = True
+    for extra in (["--widths", "1 2 5 7"], ["--act", "8", "--widths", "7"]):
+        p = subprocess.run([exe, "batch", model, pf, "--ids", "-n", "30"] + extra, capture_output=True, text=True)
+        lines = p.stderr.splitlines()
+        tot = [l for l in lines if l.startswith("streams ")]
+        batched = batched and p.returncode == 0 and len(tot) > 0 and all(
+            l.endswith("%s of %s streams same ids" % (l.split()[1], l.split()[1])) for l in tot)
+        for s in (0, 6):
+            q = subprocess.run([exe, model, "x", "--ids", plist[s], "-n", "30", "--quiet", "--no-lookup"] + extra[:-2],
+                               capture_output=True, text=True)
+            want = [l for l in q.stderr.splitlines() if l.startswith("ids ")][-1][4:]
+            got = [l for l in lines if l.startswith("ids %d " % s)]
+            batched = batched and len(got) == 1 and got[0][len("ids %d " % s):] == want
     # The greedy head on the GPU (`--gpu-head greedy`, macOS): the CPU's tokens, in both
     # activation modes. Elsewhere the head stays on the CPU, and the line says so.
     gh = True
@@ -204,11 +261,13 @@ def main():
     pre = rows[0][1] == rows[5][1] and rows[1][1] == rows[6][1]
     print("fresh run and run from a prefix file: " + ("same bits" if pre else "DIFFERENT"))
     print("plain decoding and decoding with drafts: " + ("same tokens" if drafts else "DIFFERENT"))
+    print("plain decoding and a memo file (written, trusted, drafted, damaged): " + ("same tokens" if memod else "DIFFERENT"))
     lo = rows[7][1] == rows[9][1] == rows[12][1] and rows[8][1] == rows[10][1] == rows[13][1]
     print("default half-precision cache, block, one-token and prefix file: " + ("same bits" if lo else "DIFFERENT"))
     a8 = rows[14][1] == rows[16][1] and rows[15][1] == rows[17][1]
     print("8-bit activation mode, block and one-token: " + ("same bits" if a8 else "DIFFERENT"))
-    ok = ok and pre and drafts and served and lo and a8 and ok_gh
+    print("streams alone and in shared passes (exact and 8-bit): " + ("same tokens" if batched else "DIFFERENT"))
+    ok = ok and pre and drafts and memod and served and lo and a8 and batched and ok_gh
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":
             open(EXPECT, "w").write(text)

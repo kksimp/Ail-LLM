@@ -23,6 +23,9 @@ pub struct QLin
     ## `soff` and `boff`), or a GGUF block format read in place (gq.ail), where
     ## `woff` is the tensor's first block and `group` is 32.
     pub fmt int
+    ## An MLX 8-bit matrix copied to Q8_0 layout at load for multi-token passes
+    ## (q8.ail), in chunks of `Q8_CHUNK` rows; empty otherwise.
+    pub aux List[bytes]
 
 ## Every bf16 bit pattern as a float, so a bf16 at `at` is `bf[d.u16_le(at)]`.
 pub fn bf16_table() List[float]
@@ -265,6 +268,17 @@ fn act8_part(x List[float], group int, g0 int, g1 int) PackPart
 ## call of a step of the parallel loop.
 SUMS_CALL := 1536
 
+## The sums one `block_u4i8` call of `rows4_k` asks for (rows of groups, 16
+## lanes): 32 rows of 1536 inputs, 5 of 8960. Fewer measured slower: the
+## calls' fixed costs outweigh keeping the sums in the first-level cache.
+SUMS_K := 12288
+
+## The most tokens the 8-bit activation mode gives a `block_u4i8` call each
+## in `rows4_k` (a one-lane call each, over the same rows) instead of one
+## call of 4 lanes: on 4 cloud cores a one-lane call costs 0.3 of a 4-lane
+## one.
+ONE_LANE_MAX := 2
+
 ## Rows `r0` to `r1 - 1` of a 4-bit `m` times x, with x packed by pack_planes,
 ## pushed to `ys`. A group's integer sum `sum(q[k] * xi[k])` comes from a
 ## `block_u4i8` pass over the rows' packed weights, read in place, with the
@@ -436,6 +450,11 @@ pub fn matvecs(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[
         stack_rows(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), p, xs) par
         for i in 0..steps
     ]
+    split_1(parts, ms)
+
+## `split_k` for one token.
+fn split_1(parts List[List[float]], ms List[QLin]) List[List[float]]
+    m0 := ms[0]
     mut all := List[float]()
     for part in parts
         all.extend(part)
@@ -453,6 +472,226 @@ pub fn matvecs(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[
                 out[r] += m.bias[r]
         outs.push(out)
         at += m.rows
+    outs
+
+## The most tokens `matvecs_k` takes in one pass: the 16 lanes of
+## `block_u4i8` hold five tokens of three digit planes, or sixteen of one.
+pub fn steps_max(act8 bool) int
+    if act8 then 16 else 5
+
+## A few tokens packed for one `block_u4i8` pass: every token's planes one
+## after the other in the lanes, and per group the tokens' scales, sums and
+## corrections side by side (`sx[g * nt + t]`).
+struct PackedK
+    xt bytes
+    nt int
+    planes int
+    ## In the 8-bit activation mode with at most `ONE_LANE_MAX` tokens, each
+    ## token's layout for a one-lane call (empty otherwise).
+    xts List[bytes]
+    sx List[float]
+    xs List[float]
+    cx List[float]
+
+fn pack_k(xs List[List[float]], m QLin) PackedK
+    nt := xs.len()
+    n := xs[0].len()
+    group := m.group
+    act8 := m.act8
+    ps := [
+        (if act8 then act8_part(xs[t], group, 0, n) else planes_part(xs[t], group, 0, n)) par
+        for t in 0..nt
+    ]
+    gsum := [group_sums(xs[t], group) for t in 0..nt]
+    mut a := List[u8]()
+    for p in ps
+        a.extend(p.a)
+        if not act8
+            a.extend(p.b)
+            a.extend(p.c)
+    gpr := n / group
+    mut sx := List[float]()
+    mut sums := List[float]()
+    mut cx := List[float]()
+    for g in 0..gpr
+        for t in 0..nt
+            sx.push(ps[t].sx[g])
+            sums.push(gsum[t][g])
+            if act8
+                cx.push(ps[t].cx[g])
+    PackedK(
+        xt: bytes.from_list(a).block_i8(n),
+        nt: nt,
+        planes: if act8 then 1 else 3,
+        xts: if act8 and nt <= ONE_LANE_MAX then [
+            bytes.from_list(p.a).block_i8(n)
+            for p in ps
+        ] else [],
+        sx: sx,
+        xs: sums,
+        cx: cx,
+    )
+
+pub fn pack_k_len(xs List[List[float]], m QLin) int
+    if m.fmt != FMT_MLX
+        return gkblock(xs, m).sx[0].len()
+    pack_k(xs, m).sx.len()
+
+## `rows4` for the tokens of `p`: rows `r0` to `r1 - 1` of `m` times each
+## token, row `r` of token `t` written to `ys[t * n + at + r - r0]`. One pass
+## over the rows' weights gives every token's group sums; each token's row is
+## then the same float chain as `rows4` runs for it alone. The slice of `d`
+## stays inside the `block_u4i8` call: bound to a name, it is a copy.
+fn rows4_k(
+    mut ys List[float],
+    n int,
+    at int,
+    d bytes,
+    m QLin,
+    bf List[float],
+    r0 int,
+    r1 int,
+    p PackedK,
+)
+    gpr := m.cols / m.group
+    rb := m.cols / 2
+    nt := p.nt
+    step := (SUMS_K / (16 * gpr)).max(1)
+    mut out := List[int]()
+    # The scales and biases of a call's rows, read once for all the tokens.
+    mut sv := [0.0 for _g in 0..step * gpr]
+    mut zv := [0.0 for _h in 0..step * gpr]
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        mut sat := m.soff + a * gpr * 2
+        mut bat := m.boff + a * gpr * 2
+        for i in 0..(b - a) * gpr
+            sv[i] = bf[d.u16_le(sat)]
+            zv[i] = bf[d.u16_le(bat)]
+            sat += 2
+            bat += 2
+        y0 := at + a - r0
+        if p.xts.len() > 0
+            for t in 0..nt
+                out.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xts[t], rb, m.group / 2, a, b)
+                scale_rows(mut ys, t * n + y0, out, 1, 0, t, b - a, gpr, sv, zv, p)
+        else
+            out.block_u4i8(d[m.woff..m.woff + m.rows * rb], p.xt, rb, m.group / 2, a, b)
+            tw := out.len() / ((b - a) * gpr)
+            for t in 0..nt
+                scale_rows(mut ys, t * n + y0, out, tw, p.planes * t, t, b - a, gpr, sv, zv, p)
+        a = b
+
+## Token `t`'s rows of one `block_u4i8` call into `ys` from `y`: its group
+## sums are lanes `lane..lane + planes` of `out` (`tw` a group), folded from
+## digit planes, scaled, in group order: `rows4`'s chain for the token.
+fn scale_rows(
+    mut ys List[float],
+    y int,
+    out List[int],
+    tw int,
+    lane int,
+    t int,
+    rows int,
+    gpr int,
+    sv List[float],
+    zv List[float],
+    p PackedK,
+)
+    nt := p.nt
+    mut e := lane
+    mut v := 0
+    for r in 0..rows
+        mut acc := 0.0
+        mut q := t
+        if p.planes == 1
+            for _g in 0..gpr
+                acc = acc + (sv[v] * (p.sx[q] * out[e].to_float() + p.cx[q]) + zv[v] * p.xs[q])
+                q += nt
+                e += tw
+                v += 1
+        else
+            for _g in 0..gpr
+                s := out[e].wrapping_add(out[e + 1] << 8).wrapping_add(out[e + 2] << 16)
+                acc = acc + (sv[v] * p.sx[q] * s.to_float() + zv[v] * p.xs[q])
+                q += nt
+                e += tw
+                v += 1
+        ys[y + r] = acc
+
+## Rows `a` to `b - 1` of `ms` stacked, times each token of `p`, token by
+## token: row `a + i` of token `t` at `t * (b - a) + i`.
+fn stack_rows_k(d bytes, ms List[QLin], bf List[float], a int, b int, p PackedK) List[float]
+    mut out := [0.0 for _i in 0..p.nt * (b - a)]
+    mut base := 0
+    for m in ms
+        lo := a.max(base) - base
+        hi := b.min(base + m.rows) - base
+        if lo < hi
+            rows4_k(mut out, b - a, lo + base - a, d, m, bf, lo, hi, p)
+        base += m.rows
+    out
+
+## Whether `matvecs_k` reads the weights once for the `nt` tokens: MLX 4-bit
+## layers of one format, more than one token, no `--accel`.
+fn one_pass_k(ms List[QLin], nt int) bool
+    m0 := ms[0]
+    not (nt == 1 or m0.fmt != FMT_MLX or m0.bits != 4 or m0.accel or ms.any(|m| m.fmt != m0.fmt))
+
+## `matvecs` for a few tokens at once (at most `steps_max`): `xs[t]` is token
+## `t`'s input and `matvecs_k(..)[mi][t]` is `ms[mi]` times it, bit for bit
+## what `matvecs` gives for that token alone. For MLX 4-bit layers and the
+## GGUF formats (`gmatvecs_k`) the weights are read once for all the tokens.
+pub fn matvecs_k(
+    d bytes,
+    ms List[QLin],
+    bf List[float],
+    xs List[List[float]],
+) List[List[List[float]]]
+    nt := xs.len()
+    if nt > 1 and ms.all(|m| is_q8(m))
+        return q8_matvecs_k(d, ms, bf, xs)
+    if gguf_k(ms, nt)
+        return gmatvecs_k(d, ms, bf, xs)
+    if not one_pass_k(ms, nt)
+        per := [matvecs(d, ms, bf, x) for x in xs]
+        return [[per[t][mi] for t in 0..nt] for mi in 0..ms.len()]
+    products_k(d, ms, bf, pack_k(xs, ms[0]))
+
+## `matvecs_k` of tokens already packed.
+fn products_k(d bytes, ms List[QLin], bf List[float], p PackedK) List[List[List[float]]]
+    mut total := 0
+    for m in ms
+        total += m.rows
+    steps := (total + ROWS_STEP - 1) / ROWS_STEP
+    parts := [
+        stack_rows_k(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), p) par
+        for i in 0..steps
+    ]
+    split_k(parts, ms, p.nt)
+
+## The parts of `matvecs_k`'s parallel loop (rows in order, one list a token)
+## as one list per matrix and token, plus each layer's bias.
+fn split_k(parts List[List[float]], ms List[QLin], nt int) List[List[List[float]]]
+    mut outs := [List[List[float]]() for _m in 0..ms.len()]
+    for t in 0..nt
+        mut all := List[float]()
+        for part in parts
+            n := part.len() / nt
+            all.extend(part[t * n..(t + 1) * n])
+        if ms.len() == 1 and ms[0].bias.len() == 0
+            outs[0].push(all)
+        else
+            mut at := 0
+            for mi in 0..ms.len()
+                m := ms[mi]
+                mut y := all[at..at + m.rows]
+                if m.bias.len() > 0
+                    for r in 0..m.rows
+                        y[r] += m.bias[r]
+                outs[mi].push(y)
+                at += m.rows
     outs
 
 ## `m` times `x`, plus the layer's bias when it has one.
@@ -1013,6 +1252,7 @@ fn test_layer(rows int, cols int, bits int)(bytes, QLin)
         accel: false,
         act8: false,
         fmt: FMT_MLX,
+        aux: [],
     )
     (bytes.from_list(raw), m)
 
@@ -1077,6 +1317,7 @@ fn test_layer(rows int, cols int, bits int)(bytes, QLin)
             accel: false,
             act8: false,
             fmt: FMT_MLX,
+            aux: [],
         )
         d := bytes.from_list(raw)
         w := ((1 << bits) - 1).to_float() + 1.0
@@ -1112,3 +1353,25 @@ fn test_layer(rows int, cols int, bits int)(bytes, QLin)
                 assert_near(y[r * 3 + t] + m.bias[r], want[r], 0.00001 * (1.0 + want[r].abs()))
                 # The same sums in the same order, alone or in a block.
                 assert_eq(y[r * 3 + t] + m.bias[r], got[r])
+
+## `matvecs_k` gives each token the bits of the one-token path, exact and in
+## the 8-bit mode, with one call for all the tokens or one call a token.
+@test fn matvecs_k_matches_one_token()
+    bf := bf16_table()
+    # More rows than one task of the parallel loop takes (`ROWS_STEP`).
+    d, m0 := test_layer(300, 64, 4)
+    for act8 in [false, true]
+        for nt in [2, 3]
+            mut m := m0
+            m.act8 = act8
+            xs := [
+                [
+                    (1.3 * c.to_float() + 0.41 * t.to_float()).sin() * (1.0 + t.to_float())
+                    for c in 0..64
+                ]
+                for t in 0..nt
+            ]
+            assert_eq(pack_k(xs, m).xts.len(), if act8 and nt <= ONE_LANE_MAX then nt else 0)
+            y := matvecs_k(d, [m, m], bf, xs)
+            for mi in 0..2
+                assert_eq(y[mi], [matvec(d, m, bf, x) for x in xs])

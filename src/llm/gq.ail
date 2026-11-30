@@ -16,6 +16,10 @@ FMT_Q5_K := 5
 FMT_Q3_K := 6
 FMT_Q2_K := 7
 
+## A layout's name, for bench lines.
+fn fmt_name(fmt int) str
+    ["mlx", "q4_0", "q8_0", "q6_k", "q4_k", "q5_k", "q3_k", "q2_k"][fmt]
+
 ## Weights a block.
 GBLOCK := 32
 
@@ -488,8 +492,10 @@ fn gpacks(x List[List[float]], m QLin) List[GPack]
     [gpack([x[c][t] for c in 0..cols], m) par for t in 0..x[0].len()]
 
 fn gblock(x List[List[float]], m QLin) GBlock
-    cols := x.len()
-    packs := gpacks(x, m)
+    gblock_of(gpacks(x, m), x.len(), m)
+
+## The block of tokens already packed by `gpack` (`cols` inputs each).
+fn gblock_of(packs List[GPack], cols int, m QLin) GBlock
     nt := packs.len()
     groups := cols / m.group
     planes := if m.act8 then 1 else 3
@@ -710,6 +716,235 @@ fn gmatmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[float
         return out
     [[v + m.bias[r] for v in out[r]] for r in 0..m.rows]
 
+# A few decode tokens (a draft): `matvecs_k` for GGUF formats. All the
+# matrices' rows are one parallel loop, as `matvecs` runs them for one token,
+# and each step of it reads its rows' weights once for all the tokens: one
+# block kernel call a few rows (type.bytes.30, type.bytes.35), the tokens in
+# its lanes (one run of up to five tokens, 16 in the 8-bit mode). Each token's
+# terms and their order are those of `grows`, `rows4k` and `rows16` for it
+# alone, so the bits are the same.
+
+## The sums one block kernel call of `gk_rows` asks for (rows of blocks, 16
+## lanes).
+GK_SUMS := 12288
+
+## Sums a block of `fmt` gives a token in a block kernel.
+fn gk_per(fmt int) int
+    if fmt == FMT_Q6_K or fmt == FMT_Q3_K
+        return 16
+    if is_kfmt(fmt)
+        return 2
+    1
+
+## One block kernel call: rows `a` to `b - 1` of `m` (rows of `nb` blocks of
+## `bs` bytes) against the run `xt`, the weights read in place.
+fn gk_call(mut out List[int], d bytes, m QLin, xt bytes, nb int, bs int, a int, b int)
+    w := m.woff
+    e := w + m.rows * nb * bs
+    f := m.fmt
+    if f == FMT_Q4_0
+        out.block_q4_0(d[w..e], xt, nb, a, b)
+    elif f == FMT_Q8_0
+        out.block_q8_0(d[w..e], xt, nb, a, b)
+    elif f == FMT_Q4_K
+        out.block_q4_k(d[w..e], xt, nb, a, b)
+    elif f == FMT_Q6_K
+        out.block_q6_k(d[w..e], xt, nb, a, b)
+    elif f == FMT_Q5_K
+        out.block_q5_k(d[w..e], xt, nb, a, b)
+    elif f == FMT_Q3_K
+        out.block_q3_k(d[w..e], xt, nb, a, b)
+    else
+        out.block_q2_k(d[w..e], xt, nb, a, b)
+
+## Rows `r0` to `r1 - 1` of a GGUF-format `m` times the one run of `gb`,
+## pushed to `ys` row by row, a row's tokens side by side. A row's sums for
+## token `t` are `fr[o + (block * gk_per + h) * n + t]`, its input scales
+## `sx[group * n + t]`.
+fn gk_rows(mut ys List[float], d bytes, m QLin, bf List[float], r0 int, r1 int, gb GBlock)
+    f := m.fmt
+    kf := is_kfmt(f)
+    nb := if kf then m.cols / 256 else m.cols / GBLOCK
+    bs := if kf then kblock_bytes(f) else gblock_bytes(f)
+    rb := nb * bs
+    per := gk_per(f)
+    # Where `d` and `dmin` lie in a two-sum super-block (`rows4k`).
+    dat := if f == FMT_Q2_K then Q2K_BLOCK - 4 else 0
+    q3 := f == FMT_Q3_K
+    n := gb.n[0]
+    sx := gb.sx[0]
+    cx := if gb.planes == 1 then gb.cx[0] else sx
+    one := gb.planes == 1
+    mut out := List[int]()
+    mut fr := List[float]()
+    # A row's scales, read once for all the tokens: a block's `d` (and
+    # `dmin` in `sm`), or for Q6_K and Q3_K a group's `d` times its scale.
+    mut sv := [0.0 for _i in 0..nb * per]
+    mut sm := [0.0 for _i in 0..nb]
+    mut sc := [0.0 for _i in 0..16]
+    step := (GK_SUMS / (16 * nb * per)).max(1)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        gk_call(mut out, d, m, gb.runs[0], nb, bs, a, b)
+        fr.fold_planes(out, out.len() / ((b - a) * nb * per), n, gb.planes)
+        for r in a..b
+            o := (r - a) * nb * per * n
+            mut at := m.woff + r * rb
+            for g in 0..nb
+                if per == 16
+                    k16_scales(mut sc, d, q3, at, bf[d.u16_le(at + bs - 2)])
+                    for h in 0..16
+                        sv[16 * g + h] = sc[h]
+                elif per == 2
+                    sv[g] = bf[d.u16_le(at + dat)]
+                    sm[g] = bf[d.u16_le(at + dat + 2)]
+                else
+                    sv[g] = bf[d.u16_le(at)]
+                at += bs
+            # Token by token, each the chain its one-token kernel adds.
+            for t in 0..n
+                mut acc := 0.0
+                mut e := o + t
+                if per == 16
+                    mut q := t
+                    for j in 0..nb * 8
+                        sa := sv[2 * j]
+                        sb2 := sv[2 * j + 1]
+                        if one
+                            acc = acc + sa * (sx[q] * fr[e] + cx[q])
+                            acc = acc + sb2 * (sx[q + n] * fr[e + n] + cx[q + n])
+                        else
+                            acc = acc + (sa * sx[q] * fr[e] + sb2 * sx[q + n] * fr[e + n])
+                        q += 2 * n
+                        e += 2 * n
+                elif per == 2
+                    mut q := t
+                    for g in 0..nb
+                        acc = acc + sx[q] * (sv[g] * fr[e] - sm[g] * fr[e + n])
+                        q += n
+                        e += 2 * n
+                elif one
+                    for g in 0..nb
+                        acc = acc + sv[g] * (sx[e - o] * fr[e] + cx[e - o])
+                        e += n
+                else
+                    for g in 0..nb
+                        acc = acc + sv[g] * sx[e - o] * fr[e]
+                        e += n
+                ys.push(acc)
+        a = b
+
+## Rows `a` to `b - 1` of `ms` stacked, times the tokens: row by row, a row's
+## tokens side by side.
+fn gstack_k(d bytes, ms List[QLin], bf List[float], a int, b int, gbs List[GBlock]) List[float]
+    mut out := List[float]()
+    mut base := 0
+    for i in 0..ms.len()
+        m := ms[i]
+        lo := a.max(base) - base
+        hi := b.min(base + m.rows) - base
+        if lo < hi
+            gk_rows(mut out, d, m, bf, lo, hi, gbs[i])
+        base += m.rows
+    out
+
+## Whether `matvecs_k` takes `gmatvecs_k` for `ms` and `nt` tokens: GGUF
+## formats (they may mix, as in a `Q4_K_M` file), 2 to `steps_max` tokens,
+## no `--accel`.
+fn gguf_k(ms List[QLin], nt int) bool
+    m0 := ms[0]
+    nt > 1 and nt <= steps_max(m0.act8) and ms.all(|m| m.fmt != FMT_MLX and not m.accel)
+
+## The tokens `xs` packed by `gpack` as one block (`gblock_of`).
+fn gkblock(xs List[List[float]], m QLin) GBlock
+    gblock_of([gpack(xs[t], m) par for t in 0..xs.len()], m.cols, m)
+
+## `matvecs_k` for GGUF-format `ms`: `[mi][t]`, each token's numbers those
+## of `matvecs` for it alone.
+fn gmatvecs_k(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) List[List[List[float]]]
+    nt := xs.len()
+    # Matrices whose inputs pack alike share their packing.
+    mut ps := List[GBlock]()
+    for i in 0..ms.len()
+        m := ms[i]
+        if i > 0 and m.group == ms[i - 1].group and gmid(m.fmt) == gmid(ms[i - 1].fmt)
+            ps.push(ps[i - 1])
+        else
+            ps.push(gkblock(xs, m))
+    mut total := 0
+    for m in ms
+        total += m.rows
+    steps := (total + ROWS_STEP - 1) / ROWS_STEP
+    parts := [
+        gstack_k(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), ps) par
+        for i in 0..steps
+    ]
+    mut all := List[float]()
+    for part in parts
+        all.extend(part)
+    mut outs := List[List[List[float]]]()
+    mut at := 0
+    for m in ms
+        mut mo := List[List[float]]()
+        for t in 0..nt
+            mut y := [all[(at + r) * nt + t] for r in 0..m.rows]
+            if m.bias.len() > 0
+                for r in 0..m.rows
+                    y[r] += m.bias[r]
+            mo.push(y)
+        outs.push(mo)
+        at += m.rows
+    outs
+
+@test fn gguf_k_matches_one_token()
+    cols := 512
+    bf := f16_table()
+    xs := [[((c * 37 + t * 11) % 101 - 50).to_float() / 7.0 for c in 0..cols] for t in 0..16]
+    # Every format in one call, rows not a multiple of the call sizes.
+    fmts := [FMT_Q4_K, FMT_Q4_K, FMT_Q6_K, FMT_Q4_0, FMT_Q8_0, FMT_Q5_K, FMT_Q3_K, FMT_Q2_K]
+    rowss := [37, 5, 300, 21, 13, 9, 11, 7]
+    mut d := b""
+    mut offs := List[int]()
+    for i in 0..fmts.len()
+        offs.push(d.len())
+        fmt := fmts[i]
+        if is_kfmt(fmt)
+            d = d.concat(test_kblocks(fmt, rowss[i] * cols / 256, 3 + i))
+        else
+            mut raw := List[u8]()
+            mut s := 7 + i
+            for b in 0..rowss[i] * cols / GBLOCK
+                raw.push_u16_le(0x3800 + 8 * (b % 60))
+                for _k in 0..gblock_bytes(fmt) - 2
+                    s = (s * 1103515245 + 12345) % 2147483648
+                    raw.push(((s >> 16) & 255).to_u8())
+            d = d.concat(bytes.from_list(raw))
+    for act8 in [false, true]
+        ms := [
+            QLin(
+                woff: offs[i],
+                soff: 0,
+                boff: 0,
+                rows: rowss[i],
+                cols: cols,
+                bits: 4,
+                group: ggroup(fmts[i]),
+                bias: if i == 0 then [0.25 for _r in 0..rowss[i]] else [],
+                accel: false,
+                act8: act8,
+                fmt: fmts[i],
+                aux: [],
+            )
+            for i in 0..fmts.len()
+        ]
+        for k in [2, 3, steps_max(act8)]
+            y := matvecs_k(d, ms, bf, xs[0..k])
+            for t in 0..k
+                one := matvecs(d, ms, bf, xs[t])
+                for mi in 0..ms.len()
+                    assert(y[mi][t] == one[mi])
+
 @test fn gguf_rows_match_dequantized()
     for fmt in [FMT_Q4_0, FMT_Q8_0]
         cols := 64
@@ -738,6 +973,7 @@ fn gmatmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[float
                 accel: false,
                 act8: act8,
                 fmt: fmt,
+                aux: [],
             )
             y := matvec(d, m, bf, x)
             for r in 0..rows
@@ -776,6 +1012,7 @@ fn gmatmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[float
             accel: false,
             act8: act8,
             fmt: FMT_Q6_K,
+            aux: [],
         )
         # One weight read straight from the format: weight 37 of row 1 is
         # sub-block 1 of the first half, four bits from `ql[5]`'s low nibble
@@ -822,6 +1059,7 @@ fn gmatmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[float
             accel: false,
             act8: act8,
             fmt: FMT_Q4_K,
+            aux: [],
         )
         y := matvec(d, m, bf, x)
         for r in 0..rows
@@ -866,6 +1104,7 @@ fn gmatmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[float
                 accel: false,
                 act8: act8,
                 fmt: fmt,
+                aux: [],
             )
             y := matmul(d, m, bf, x)
             for t in 0..nt
@@ -900,6 +1139,7 @@ fn gmatmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[float
             accel: false,
             act8: act8,
             fmt: FMT_Q6_K,
+            aux: [],
         )
         y := matmul(d, m, bf, x)
         for t in 0..nt
@@ -947,6 +1187,7 @@ fn test_kblocks(fmt int, n int, seed int) bytes
                 accel: false,
                 act8: act8,
                 fmt: fmt,
+                aux: [],
             )
             y := matvec(d, m, bf, x)
             for r in 0..rows
@@ -978,6 +1219,7 @@ fn test_kblocks(fmt int, n int, seed int) bytes
         accel: false,
         act8: false,
         fmt: FMT_Q5_K,
+        aux: [],
     )
     # Sub-block 1: scale and minimum the low six bits of bytes 5 and 9; the
     # nibble the high one of `qs[12]`, bit 1 of `qh[12]` the fifth bit.
@@ -999,6 +1241,7 @@ fn test_kblocks(fmt int, n int, seed int) bytes
         accel: false,
         act8: false,
         fmt: FMT_Q3_K,
+        aux: [],
     )
     # Bits 2 and 3 of `qs[12]`, minus 4 unless bit 1 of `hmask[12]`; scale 2:
     # the low nibble of scale byte 2, bits 0 and 1 of byte 10 above it.
@@ -1020,6 +1263,7 @@ fn test_kblocks(fmt int, n int, seed int) bytes
         accel: false,
         act8: false,
         fmt: FMT_Q2_K,
+        aux: [],
     )
     q2 := (d2.u8(b2 + 16 + 12) >> 2) & 3
     lo2 := bf[d2.u16_le(b2 + 82)] * (d2.u8(b2 + 2) >> 4).to_float()
@@ -1047,6 +1291,7 @@ fn test_kblocks(fmt int, n int, seed int) bytes
                 accel: false,
                 act8: act8,
                 fmt: fmt,
+                aux: [],
             )
             y := matmul(d, m, bf, x)
             for t in 0..nt

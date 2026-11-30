@@ -237,16 +237,62 @@ reference's, which dequantizes each tensor as its format defines it.
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
-the code an edit will mostly keep, a previous answer. `--lookup` (server: `"lookup": true`)
-drafts from repeats instead: the tokens that followed the last earlier occurrence of the
-most recent ones. Drafted tokens are fed as one block and the model's own choices are read
+the code an edit will mostly keep, a previous answer. Without one, the next few tokens are
+drafted from repeats: the tokens that followed the last earlier occurrence of the most
+recent ones. This is on by default; `--no-lookup` (server: `"lookup": false`) turns it off
+(`--lookup` is still accepted). Drafted tokens are fed as one block and the model's own choices are read
 from it; the first that differs from the draft throws the rest of the block away. Because a
 token in a block gets the same bits as a token alone, the output is the output of plain
 decoding, greedy or sampled with a seed (`./run.sh samebits` checks it), so a draft can
 only change the time. On the synthetic 1.5B-shaped model (4 cloud cores, under load), 100
 tokens with a right draft took 12.6 s against 30.9 s, and 25.2 s with a draft right for
-the first half. A block has a fixed cost of several steps today, so drafts are off unless
-asked for and blocks start at 32 tokens ([src/llm/spec.ail](src/llm/spec.ail)).
+the first half. A block has a fixed cost of several steps today, so a caller's draft goes
+in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of one pass
+over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
+head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)).
+
+Repeats are found through an index of every 3 tokens of the prompt and output, and of
+reference text that is drafted from but never fed, so it costs no prompt time:
+`--draft-file FILE` (repeatable; server: `--draft-file` at start and `"draft_files": [PATH..]`
+in a request), such as the project's other files or the file before an edit. After a draft
+is chosen whole the next one follows the same place; when the model leaves it for a token
+or two (a rename, an inserted word) drafting finds the place again a few tokens on and
+learns what the model wrote instead, so later drafts from there carry the new name.
+`ail-llm replay MODEL_DIR PROMPT --out "IDS" [--draft-file FILE]... [--trace]` replays
+drafting over the ids of a plain run without the model: passes, drafted and chosen tokens,
+and an estimate of the passes' cost (`--no-resync`: drafting as before the index).
+
+How much of a guess from repeats to feed is an expected gain: draft `d` tokens when
+`(1 + p + ... + p^d)` beats the cost of a pass of `1 + d` tokens in steps, where `p` comes
+from the match length (a match of 16 tokens is a copy) and the record of recent guesses,
+drafted or not, and the costs are timed on the machine as it runs (a table is only the
+prior; every 64th likely guess left out for dear passes is fed to time them again). Drafts
+from shorter matches may lose at most 2% of the tokens chosen and two steps, net, over a
+generation. `./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]` runs 12 editor
+prompts both ways, checks the ids are identical and prints tok/s, drafted and chosen tokens
+and a load-independent estimate; stderr's `pass sizes:` and `pass costs:` lines show the
+passes fed and their timed costs. `AIL_LLM_PASS_SCALE=150` (testing only) makes
+multi-token passes 1.5x dearer.
+
+## Memo files
+
+`--memo FILE` keeps a file of greedy continuations: for each token prefix a run has seen,
+the token that followed it (16 bytes a token, appended after each run). Greedy output is a
+function of the weights, the modes that change the numbers (`--kv`, `--act`) and the prefix
+ids, and AIL gives every machine the same bits, so the file's header pins the weights'
+SHA-256 and the modes and the file serves any run, on any machine, with the same ones. A
+run reads the tokens the file knows after its prompt (also when the prompt is an earlier
+prompt plus part of its output) and uses them as a draft: the model checks each one, so a
+stale or damaged file costs time, never output. `--memo-trust` emits them instead, with no
+model work at all; past the file's end the prompt and those tokens are fed in blocks and
+generation goes on. Greedy only: with sampling the file is not used. The server takes
+`--memo FILE` or `--memo-trust FILE` at startup ([src/llm/memo.ail](src/llm/memo.ail)).
+On the 1.5B coder model (edit prompt, 225 tokens, 4 shared cloud cores): a second run of
+60 tokens took 2 model passes as a draft instead of 59, and none trusted (the prompt is not
+fed either); 120 tokens over a memo of the first 60 drafted those 60 and decoded the rest;
+the ids were those of plain decoding every time.
+The cross-machine claim rests on `./run.sh samebits` giving the same hashes on x86-64 and
+ARM64.
 
 ## Serve
 
@@ -266,6 +312,17 @@ full blocks of the prefix they have in common, so a saved cache costs only the p
 after the point where it differs. Greedy output is identical to a fresh run (`./run.sh trace`
 checks it).
 
+With `--http`, the engine works ahead between requests (`--ahead N`, 64 tokens by default,
+`--ahead 0` off). It keeps decoding the last greedy answer past its end, and it prefetches
+the likely next request, prompt plus shown completion encoded again ("accept"), into a cache
+of its own with the first tokens after it. A request that asks for more, or that accepts and
+completes again, then gets those tokens with no model work. The work goes one pass at a time
+(one token, or three of the accepted text); a task accepts the connections and the engine
+looks for a waiting request after every pass, so a request waits at most one pass.
+Everything computed ahead is what the request would compute itself (`tools/ahead.py` checks
+it and times it). Over standard input `--ahead` is accepted but does nothing: it waits on an
+AIL fix (a task blocked in `io.read_line` stalls the garbage collector).
+
 One JSON object per line on standard input:
 
 ```json
@@ -280,7 +337,7 @@ line: `stop` strings, `stop_line` and `stop_block`. Decoding is greedy unless th
 names `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` or `seed`; the others then
 come from `generation_config.json`. With `--http ADDR` the same engine answers
 `POST /v1/completions` (the same members, `prompt` text or token ids) with
-`{"choices": [{"text", "finish_reason"}], "usage": {..}}`, whole.
+`{"choices": [{"text", "ids", "finish_reason"}], "usage": {..}}`, whole.
 
 ## Layout
 
@@ -295,8 +352,10 @@ src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matr
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
+src/llm/ahead.ail      work ahead while idle: continue the last answer, prefetch the accepted one
 src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256
 src/llm/spec.ail       drafts: guessed tokens fed as a block, kept while the model agrees
+src/llm/memo.ail       memo files: greedy continuations by a chain hash of the prefix, any machine
 src/llm/tok.ail        byte-level BPE tokenizer: pre-tokenizer, BPE over token ids
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
@@ -310,6 +369,7 @@ tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX do
 tools/check.sh         checks tokens and generations against the reference
 tools/trace.py         keystroke trace: serve against fresh runs, timings and equality
 tools/trace-prompt.txt the trace's fixed prompt text
+tools/ahead.py         work ahead over --http: paced sessions, off against on, equality
 tools/modecheck.py     how far an opt-in mode moves tokens and logits from the default, and the speeds
 tools/samebits.py      same-bits test: logits and tokens of a tiny built-in model, hashed (samebits.expect)
 tools/synth_model.py   a random model with the 1.5B coder model's shapes, for timing without a download
