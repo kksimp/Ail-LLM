@@ -14,24 +14,23 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 
 | | reference | current | change |
 |---|---|---|---|
-| decode, exact | 11.1 tok/s | 19.6 tok/s (chain 42) | +77% |
-| decode, `--act 8` | 18.8 tok/s | 27.7 tok/s (chain 42) | +47% |
-| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 23.0 tok/s (chain 42) | -15% |
-| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 32.4 tok/s (chain 42) | -6% |
-| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 27.5 tok/s (chain 42) | -8% |
-| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 38.4 tok/s (chain 42) | +2% |
+| decode, exact | 11.1 tok/s | 20.5 tok/s (6731e26) | +85% |
+| decode, `--act 8` | 18.8 tok/s | 30.0 tok/s (6731e26) | +60% |
+| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 23.4 tok/s (6731e26) | -13% |
+| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 38.5 tok/s (6731e26) | +12% |
+| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 28.9 tok/s (6731e26) | -3% |
+| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 40.9 tok/s (6731e26) | +8% |
 | products of one token, exact | 72 ms | 43 ms (chain 42) | -40% |
-| products of one token, `--act 8` | 36 ms | 29 ms (chain 42) | -19% |
+| products of one token, `--act 8` | 36 ms | 28 ms (6731e26) | -22% |
 | peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | |
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
 
-"chain 42" is the Mac run of 2026-11-29 on AIL 48ec4a51 (one-token `sdot` kernels, the
-default pool of 4 P-core workers). A whole token is 47 ms exact and 33 ms with `--act 8`.
-Prompts fell against the run on AIL 555977a9 (seed 29b: 27.4, 34.5, 33.6 and 41.7 tok/s in
-the four prompt rows), first seen on seed 29d. A decoded token at `AIL_THREADS=8` is 45.4
-ms exact and 35.5 ms with `--act 8`, level with the default. Reported on kksimp/ail issue
-1698.
+6731e26 is the Mac run of 2026-11-29 evening on AIL 81e998991 (seed 29e): attention on the
+f16 kernels, prefill attention as tasks of one KV head and token. A whole token is 47.7 ms
+exact and 32.1 ms with `--act 8`. The run before it ("chain 42", AIL 48ec4a51) had decode
+19.6 and 27.7 tok/s, prompts 23.0, 32.4, 27.5 and 38.4. Exact prompts are still under the
+seed 29b run (27.4 and 33.6 tok/s), reported on kksimp/ail issue 1698.
 
 ## Mac (M2, 8 GB), Q4_K_M file
 
@@ -60,13 +59,13 @@ Q4_K_M file.
 
 | | prompt | decode | peak resident size |
 |---|---|---|---|
-| ail-llm, exact (CPU) | 27.5 tok/s | 19.6 tok/s | 916 MB |
-| ail-llm, `--act 8` (CPU) | 38.4 tok/s | 27.7 tok/s | |
+| ail-llm, exact (CPU) | 28.9 tok/s | 20.5 tok/s | 916 MB |
+| ail-llm, `--act 8` (CPU) | 40.9 tok/s | 30.0 tok/s | |
 | llama.cpp, CPU | 100 tok/s | 47.2 tok/s | 2,836 MB |
 | llama.cpp, GPU | 701 tok/s | 74.6 tok/s | 2,101 MB |
 | mlx-lm, GPU | 621 tok/s | 83.0 tok/s | 1,209 MB |
 
-The ail-llm rows are the chain 42 generation runs above (821-token prompt), not the bench
+The ail-llm rows are the 6731e26 generation runs above (821-token prompt), not the bench
 script; the other engines were not re-run.
 
 Earlier points, for the trend: exact decode was 5.2 tok/s before `block_u4i8`

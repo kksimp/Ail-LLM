@@ -545,3 +545,92 @@ head is 6.3 ms exact and 4.0 ms with `--act 8`.
   against 19.1. Same bits in the exact mode, same top row in `f32`. Waits on kksimp/ail issue 1599.
 - Several tokens a pass (PR 41's `blocks`): 2, 3, 4, 5 tokens cost 2.1, 3.3, 3.7, 4.1 steps exact, and the heads of
   5 cost 4.0 heads, so drafts do not pay on the M2 yet (in the cloud box 5 tokens cost 2.8 steps).
+
+## Attention on the decode-step kernels, and prompt memory (AIL 81e99899, 2026-11-30)
+
+`heads16` (src/llm/model.ail) runs the query heads of one KV head through `scores_f16`, `softmax_rows` and
+`mix_f16` (AIL ADR 1361) on the default half-precision cache. The kernels' order of operations is `head_out`'s: each
+score is `dot_f16_le * scale`; the rows are padded to whole blocks with minus infinity, whose `exp` is 0.0, so the
+largest element, the sum in position order and the division are unchanged; each block's values are added as
+`block_mix16` adds them. Same bits: `samebits` (expect file unchanged), `check.sh` all match, and the test
+`attention_kernels_match_head_out`. Decode steps from 128 positions and prefill blocks run attention as tasks:
+one head a task in a step (two heads, which widen a key once for both, were level or slower on 4 threads), one KV
+head of a token a task in a block. `kernels` now times the half-precision cache (`--kv f64` for the exact one) and
+`--at N` positions.
+
+x86-64 cloud box, 4 shared cores (noisy), one layer's attention, least of 3 to 5 alternating runs:
+
+| positions | loops | kernels | loops, 1 thread | kernels, 1 thread |
+|---|---|---|---|---|
+| 64 (serial) | 71 us | 49 us | | |
+| 512 | 143-163 us | 119-131 us | 539 us | 361 us |
+| 2,000 | 572-590 us | 490-528 us | 2,175 us | 1,459 us |
+
+Prompt memory: the prompt already goes in blocks of `CHUNK` tokens (128). Peak resident memory of a generation
+with 4 new tokens (weights 828 MiB mapped): 9 tokens 881 MiB; 454 tokens 936 MiB in blocks of 128, 920 in blocks of
+32, 916 one token at a time; 750 tokens 964-973 MiB in blocks of 128, 961 in blocks of 32 (exact). So the growth
+with prompt length is mostly not the block's temporaries (at most 16 MiB at 128 tokens) but the cache (28 KiB a
+token at half precision) and the collector's heap around it. Smaller blocks cost prompt speed (750 tokens, best of
+3: 32, 64, 128 tokens a block 10.1, 13.9, 17.3 tok/s exact; 14.6, 20.4, 19.4 with `--act 8`), so `CHUNK` stays 128.
+## AIL 81e99899 (seed 29e line): K-format prompts on the block kernels
+
+Cloud box (x86-64 with AVX-VNNI, 4 threads shared with other jobs, load 5 to 6). The block kernels against
+`block_q4_k`, 512 rows of 2,048 columns, 8 rows a call, the least of 15, in GMAC/s, with the one-row `sums_*`
+kernel a token at a time beside them:
+
+| | 1 lane | 4 lanes | 8 lanes | 16 lanes | `sums_*` |
+|---|---|---|---|---|---|
+| `block_q4_k` | 25.9 | 45.5 | 80.7 | 83.0 | 21 to 24 |
+| `block_q6_k` | 21.9 | 40.2 | 55.3 | 58.9 | 20 to 21 |
+| `block_q5_k` | 12.7 | 32.6 | 55.8 | 64.7 | 12 to 13 |
+| `block_q3_k` | 19.0 | 32.8 | 53.6 | 58.9 | 17 to 18 |
+| `block_q2_k` | 17.0 | 32.5 | 60.5 | 68.7 | 16 to 17 |
+
+So Q6_K, Q5_K, Q3_K and Q2_K prompts now run on the block kernels (`grows_block`, `per` 16 or 2), with the fold of
+`rows16` and `rows4k`, the same bits as a token alone. A 137-token prompt, the better of two alternating runs:
+
+| prompt tok/s | before, exact | after, exact | before, `--act 8` | after, `--act 8` |
+|---|---|---|---|---|
+| Q4_K_M file (Q6_K layers) | 7.5 | 12.2 | 13.5 | 15.1 |
+| Q5_K_M file | 3.2 | 7.5 | 6.2 | 12.8 |
+| Q3_K_M file | 3.3 | 6.2 | 5.6 | 6.3 |
+| Q2_K file | 4.2 | 8.1 | 7.8 | 11.5 |
+
+Tried and dropped: one decoded token's K-format rows on the block kernels (the three planes as three lanes, or one
+lane with `--act 8`, 8 rows a call) in place of a `sums_*` call a row and plane. The same bits, but slower at every
+file and mode (a Q4_K_M file 4.8 against 5.5 tok/s exact, 6.3 against 7.4 with `--act 8`).
+
+`GROWS_KERNEL` (`rows_q4_0`, `rows_q8_0`, `rows_q4_k` for one token): a Q4_0 file decodes 32 tokens in 5.3 s against
+6.2 s exact (least of 3) and `kernels` puts every layer at 187 to 206 ms against 221 to 236; with `--act 8` the two
+are level (147 to 157 ms). On Q8_0 one `kernels` pair was 321 against 194 ms and the next level (295 against 298),
+and on a Q4_K_M file with `--act 8` it was level (167 against 171 ms). Alone, one thread, weights out of cache,
+`rows_q4_0` and `rows_q8_0` with three lanes are 1.6 and 1.2 times faster than three `sums_*` and the fold. Off
+until the M2 is measured again. `rows_q4_k` still takes one lane a token only (type.bytes.33), and `rows_u4i8` reads
+half-precision scales only (type.bytes.32): no bf16 form in this AIL.
+
+## Seed 29e (AIL 81e998991) on the M2: attention kernels, the GPU head, one layer on the GPU
+
+Quiet Mac, `kernels`, a whole token: 47.7 ms exact, 32.1 ms with `--act 8` (chain 42 build in the same session: 49.4
+and 33.9). Generation: 20.5 tok/s exact, 30.0 with `--act 8`; a 38-token prompt 23.4 and 38.5 tok/s; an 814-token
+prompt 28.9 and 40.9. Attention of one layer: 44 us at 64 positions, 114 us at 512. Same ids as every earlier build.
+
+`kernels --gpu-head greedy` (notes/gpu-head.md), Apple M2 GPU, no Metal errors:
+
+| head | exact | `--act 8` |
+|---|---|---|
+| CPU | 7.1 ms | 4.5 ms |
+| GPU, every sum read back, fold on the CPU | 310 ms (303 ms reading 3.6M words) | 336 ms |
+| GPU, greedy: f32 bounds on the device, 90 words read back | 4.2 ms (1.70x), same largest logit and row | 3.8 ms (1.16x) |
+| GPU, f32 fold, every logit read back | 17.6 ms (13.3 ms reading) | 19.0 ms |
+
+Layer 0's seven products: CPU 1.6 ms (1.05 ms with `--act 8`); on the GPU with the sums read back 143 ms; with f32
+folds on the device and the floats read back 12.6 ms (4 waits, 4.7 ms reading 23,040 words); with all seven products
+and folds in one command buffer and nothing read back 1.9 ms, and 28 layers that way 48 ms. So the M2 GPU doing only
+the products is level with the CPU (45 ms): a GPU decode pays only if the whole token stays on the device and the
+kernels get faster than ours (AIL's fast u4i8 kernel is 2.6 to 3.4 ms for the head alone).
+
+`GROWS_KERNEL` on a Q4_0 file was measured while another job ran (exact 11 to 12 tok/s on against 6 to 9 off, 14.4
+against 15.8 with `--act 8`): not conclusive, still off.
+
+`ail-llm serve` crashed (SIGSEGV in `std.file.Writer.write_bytes` under `serve.send`) in that session for this build
+and for two older builds that had passed the same check hours before; to be re-run before reporting it.
