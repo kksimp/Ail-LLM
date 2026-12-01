@@ -30,8 +30,7 @@ architectures, the server and speed work come next; Windows comes last.
 ./run.sh replay                                  # the f32 token's and prompt blocks' plans through AIL's kernels as C++ (any host)
 ```
 
-On macOS `run.sh` sets `AIL_THREADS` to the performance cores (`hw.perflevel0.physicalcpu`)
-when it is unset: on an M2 a token measured about 20% faster on 4 threads than on all 8 cores.
+`run.sh` leaves `AIL_THREADS` alone: on macOS AIL's pool stays on the performance cores by itself.
 
 `--gpu-head exact` (also `serve ... --gpu-head exact`) runs the output head's 4-bit product
 on the GPU through AIL's own kernels only (`std.gpu`: the `block_u4i8` integer kernel and the

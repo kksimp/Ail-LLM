@@ -17,16 +17,6 @@ set -euo pipefail
 cd "$(dirname "$0")"
 pin="$(cat .ail-version)"
 
-# macOS: the worker pool on the performance cores only, unless AIL_THREADS is set. On an M2
-# (4 performance and 4 efficiency cores) one 8-bit token measured 24.5 ms with 4 threads against
-# 31.3 ms with the default 8 (the fused kernels; exact 27.6 ms with 4). If the sysctl fails the
-# variable stays unset. Linux is unchanged.
-if [ "$(uname -s)" = Darwin ] && [ -z "${AIL_THREADS:-}" ]; then
-    if perf="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null)" && [ -n "$perf" ]; then
-        export AIL_THREADS="$perf"
-    fi
-fi
-
 # --accel: the matrix kernels in their GPU shape (quant.ail, qdot4), built with AIL's
 # `accel` offload, which runs them as Metal kernels on macOS and on the CPU elsewhere.
 # Results differ from the CPU build by f32 rounding, so `check` compares within a margin.
