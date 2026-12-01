@@ -53,9 +53,9 @@ precision, only the token (or, when sampling, the logits) read back. The prompt 
 of up to 128 tokens (64 with three digits on a 1.5B model), each block one `run_all` of every
 layer for all its tokens (AIL's `Prefill32`). Its numbers are AIL's f32 profile, **not** the
 exact path's: `f32` packs each product's inputs to one digit (the fastest form, and coarse: on
-the 1.5B model its logits differ from the exact path's by up to a sixth of the largest),
+the 1.5B model its logits differ from the exact path's by up to a fifth of the largest),
 `f32-fused` and `f32-plain` to three digits (within 4e-4 of the largest logit; `plain` is the
-slower form with every sum in order, for bfloat16 scales that are not all halves). It checks
+slower form of separate ops, for bfloat16 scales that are not all halves). It checks
 two prompt blocks and two tokens at load against the same profile written in AIL on the CPU,
 every layer and logit bit for bit, and stays on the CPU's exact path otherwise. bfloat16 scales
 go up as halves of the same values for the fused forms when every one is exactly a half (else

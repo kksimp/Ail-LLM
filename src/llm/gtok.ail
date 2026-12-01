@@ -10,8 +10,10 @@ use std.time
 # `run_all`, and only the token (greedy) or the logits come back. The keys and
 # values live on the device as halves. The numbers are AIL's f32 profile
 # (std.gpu.25, std.gpu.26), NOT the exact path's: every `+ - * /` one `f32`
-# operation, `exp32`, `dot32`, and the products' inputs packed on the device
-# (three digits, or one digit in `fused1`).
+# operation, `exp32`, `dot32`, the sums of a row's terms, an RMSNorm's squares
+# (mode 1) and a head's softmax weights as trees (std.gpu.42, std.gpu.43), and
+# the products' inputs packed on the device (three digits, or one digit in
+# `fused1`).
 #
 # `tok32_cpu` below is the same profile written in AIL `f32` over the model's
 # weights, ported from AIL's tools/gpu/layer/layer.ail (`tlayer_cpu`). The mode
@@ -43,12 +45,12 @@ PF_SUMS := 384 * 1048576
 PF_SCRATCH := 64 * 1048576
 
 ## A form of the token (AIL's `layer.ail token` names): `plain` (24 dispatches
-## a layer, any scale type, every sum of the profile in order), `fused`
+## a layer, any scale type, the RMSNorm's sum in order), `fused`
 ## (std.gpu.21's fused jobs and `Kernels32.product`, 12 a layer, three digits)
 ## and `fused1` (the same with activations packed to one digit from -127 to
 ## 127: a third of the integer work, and coarser numbers). The fused forms take
-## two sums in the 16-lane order of `dot32`: the RMSNorm's sum of squares
-## (mode 1) and the softmax's sum (`attn_softmax16`).
+## the RMSNorm's sum of squares as a tree (mode 1, std.gpu.43); the plain form
+## in order (mode 0).
 pub struct TokVar
     pub name str
     fused bool
@@ -69,15 +71,9 @@ pub fn tok_variant(name str) TokVar?
 pub fn tok_variant_ok(name str) bool
     tok_variant(name) != none
 
-## The RMSNorm's mode of form `v`: 1 (the 16-lane order) in the fused forms.
+## The RMSNorm's mode of form `v`: 1 (the tree, std.gpu.43) in the fused forms.
 fn tv_rm(v TokVar) int
     if v.fused then 1 else 0
-
-## The softmax of a token of form `v`: 1 is `attn_softmax16` (the fused forms'
-## decode token), 0 the in-order sum of `Ops32.attn_fast`, which the prompt
-## blocks of every form take (`Prefill32.attn` has no other, std.gpu.34).
-fn tv_sm(v TokVar, prompt bool) int
-    if v.fused and not prompt then 1 else 0
 
 ## A device buffer of the plan: `size` bytes (a multiple of 8) that start as
 ## the bytes `ranges` of the weights file one after the other, else `init`,
@@ -874,10 +870,10 @@ fn TPlan.pf_product(self, mut ss List[TStep], m TMat, x int, out int, ntok int, 
 ## (their embedding rows in `pre.x`, their cosines and sines in `pre.cs` and
 ## `pre.sn`) through every layer into the caches, then with `head` the last
 ## token's final norm, head and argmax into `logits` and `tok`. 23 a layer and
-## 5 for the head. Every token gets the numbers of the decode token at its
-## position with the softmax's sum in order (std.gpu.27, std.gpu.34): the plain
-## form's exactly; in the fused forms the RMSNorm also sums in the 16-lane
-## order (mode 1), but the softmax does not.
+## 5 for the head. Every token gets the numbers of the form's decode token at
+## its position (std.gpu.27): the RMSNorm in the form's mode, the one-digit
+## fold in mode 1, and the softmax's sum the tree, as `attn_softmax16_f32`'s
+## (std.gpu.43).
 fn TPlan.pf_steps(self, cfg Config, pos0 int, ntok int, head bool) List[TStep]
     requires ntok >= 1 and ntok <= self.pre.block
     mut ss := List[TStep]()
@@ -1016,6 +1012,7 @@ struct Pk32
     xt bytes
     sx List[f32]
     xs List[f32]
+    planes int
 
 ## The packing of std.gpu.20 (`planes` 3) and std.gpu.21 (`planes` 1: one digit
 ## from -127 to 127 scaled by the group's largest magnitude), each operation one
@@ -1065,22 +1062,63 @@ fn pack32(x List[f32], group int, planes int) Pk32
     if planes == 3
         d0s.extend(d1s)
         d0s.extend(d2s)
-    Pk32(xt: bytes.from_list(d0s).block_i8(n), sx: sx, xs: xs)
+    Pk32(xt: bytes.from_list(d0s).block_i8(n), sx: sx, xs: xs, planes: planes)
 
 ## Rows per `block_u4i8` call of `rows32`.
 ROWS32 := 1024
 
+## The tree sum of std.gpu.42 over `t`, in place (`t` is used up): `t` padded
+## with `+0.0` to the least power of two that is at least 4 and at least its
+## length, then adjacent pairs added level by level. The bits of
+## `decode.tree32`, without a list a level.
+fn tree32_in(mut t List[f32]) f32
+    mut p := 4
+    while p < t.len()
+        p *= 2
+    while t.len() < p
+        t.push(0.0.to_f32())
+    mut w := p
+    while w > 1
+        for i in 0..w / 2
+            t[i] = t[2 * i] + t[2 * i + 1]
+        w = w / 2
+    t[0]
+
 ## `m` times the packed input in the f32 profile, appended to `out`: the group
-## terms of `Ops32.fold` added in order from 0.0 (`fold32_term` of AIL's
-## tools/gpu/msl/fold32.h: three digits mode 0, `s * sx * float(v) + b * xs`;
-## one digit mode 1, `s * (sx * float(v) + cx) + b * xs` with `cx` 0, which is
-## what the fused product and the prompt block's fold take, std.gpu.37 and
-## ADR 1396), then `+ bias[row]`.
+## terms of `Ops32.fold` (`fold32_term` of AIL's tools/gpu/msl/fold32.h: three
+## digits mode 0, `s * sx * float(v) + b * xs`; one digit mode 1,
+## `s * (sx * float(v) + cx) + b * xs` with `cx` 0, which is what the fused
+## product and the prompt block's fold take, std.gpu.37 and ADR 1396) summed as
+## the tree of std.gpu.42, then `+ bias[row]`. `rows32_ail` below writes it
+## out; AIL's native `rows_u4i8_f32` (type.bytes.50, `rows32_native`) is the
+## same bits, which a test holds it to, but on ARM64 it overwrites the heap at
+## AIL 33eb3bfa7 (kksimp/ail issue 1969), so the twin stays on the written-out
+## form until that is fixed.
 fn rows32(mut out List[f32], d bytes, m QLin, bf List[float], p Pk32)
+    rows32_ail(mut out, d, m, bf, p)
+
+fn rows32_native(mut out List[f32], d bytes, m QLin, bf List[float], p Pk32)
+    gpr := m.cols / m.group
+    rb := m.cols / 2
+    w := d[m.woff..m.woff + m.rows * rb]
+    sc := d[m.soff..m.soff + m.rows * gpr * 2]
+    bi := d[m.boff..m.boff + m.rows * gpr * 2]
+    cx := if p.planes == 1 then [0.0.to_f32() for _g in 0..gpr] else List[f32]()
+    at := out.len()
+    if bf[0x3f80] == 1.0
+        out.rows_u4i8_f32_bf16(w, sc, bi, p.xt, p.sx, cx, p.xs, rb, m.group / 2, 0, m.rows)
+    else
+        out.rows_u4i8_f32(w, sc, bi, p.xt, p.sx, cx, p.xs, rb, m.group / 2, 0, m.rows)
+    if m.bias.len() > 0
+        for r in 0..m.rows
+            out[at + r] = out[at + r] + m.bias[r].to_f32()
+
+fn rows32_ail(mut out List[f32], d bytes, m QLin, bf List[float], p Pk32)
     gpr := m.cols / m.group
     rb := m.cols / 2
     wts := d[m.woff..m.woff + m.rows * rb]
     cx := [0.0.to_f32() for _g in 0..gpr]
+    mut terms := List[f32]()
     mut a := 0
     while a < m.rows
         b := m.rows.min(a + ROWS32)
@@ -1089,29 +1127,31 @@ fn rows32(mut out List[f32], d bytes, m QLin, bf List[float], p Pk32)
         tw := sums.len() / ((b - a) * gpr)
         mut o := 0
         for r in a..b
-            mut acc := 0.0.to_f32()
+            terms.clear()
             mut at := r * gpr * 2
             for g in 0..gpr
                 sc := bf[d.u16_le(m.soff + at)].to_f32()
                 bi := bf[d.u16_le(m.boff + at)].to_f32()
                 if tw == 1
-                    acc = acc + (sc * (p.sx[g] * sums[o].to_f32() + cx[g]) + bi * p.xs[g])
+                    terms.push(sc * (p.sx[g] * sums[o].to_f32() + cx[g]) + bi * p.xs[g])
                 else
                     s := sums[o] + sums[o + 1] * 256 + sums[o + 2] * 65536
-                    acc = acc + (sc * p.sx[g] * s.to_f32() + bi * p.xs[g])
+                    terms.push(sc * p.sx[g] * s.to_f32() + bi * p.xs[g])
                 at += 2
                 o += tw
+            mut acc := tree32_in(mut terms)
             if m.bias.len() > 0
                 acc = acc + m.bias[r].to_f32()
             out.push(acc)
         a = b
 
-## RMSNorm of the f32 profile: `mode` 0 adds the squares in order, 1 in the
-## order of `dot32` (std.gpu.25).
+## RMSNorm of the f32 profile: `mode` 0 adds the squares in order, 1 as the
+## tree (std.gpu.25, std.gpu.43).
 fn rms32(x List[f32], w List[f32], eps f32, mode int) List[f32]
     mut ss := 0.0.to_f32()
     if mode == 1
-        ss = gdec.dot32(x, x)
+        mut sq := [v * v for v in x]
+        ss = tree32_in(mut sq)
     else
         for v in x
             ss = ss + v * v
@@ -1129,9 +1169,10 @@ fn rope32(mut v List[f32], nh int, hd int, cs List[f32], sn List[f32])
             v[b + i + half] = c * cs[i] + a * sn[i]
 
 ## Query head `h` of `q` over `n` positions of a half-precision cache
-## (`Ops32.attn_fast`); `sm` 1 takes the softmax's sum in the 16-lane order
-## (`Kernels32.attn_softmax16`, std.gpu.21).
-fn head32(q List[f32], n int, kh bytes, vp bytes, h int, cfg Config, sm int) List[f32]
+## (`Ops32.attn_fast`): the softmax's sum is the tree of the weights
+## (std.gpu.43), in `attn_softmax_f32`, `attn_softmax16_f32` and the prompt
+## block's `attn_softmax_tok_f32` alike.
+fn head32(q List[f32], n int, kh bytes, vp bytes, h int, cfg Config) List[f32]
     kvh := h / (cfg.n_heads / cfg.n_kv)
     hd := cfg.hd
     nkv := cfg.n_kv
@@ -1147,13 +1188,9 @@ fn head32(q List[f32], n int, kh bytes, vp bytes, h int, cfg Config, sm int) Lis
     for s in sc
         if s > mx
             mx = s
-    mut sum := zero
     for t in 0..n
-        e := gdec.exp32(sc[t] - mx)
-        sc[t] = e
-        sum = sum + e
-    if sm == 1
-        sum = gdec.dot32(sc, [1.0.to_f32() for _t in 0..n])
+        sc[t] = gdec.exp32(sc[t] - mx)
+    sum := gdec.tree32(sc)
     mut wt := [sc[t] / sum for t in 0..n]
     while wt.len() % 16 != 0
         wt.push(zero)
@@ -1170,14 +1207,12 @@ fn head32(q List[f32], n int, kh bytes, vp bytes, h int, cfg Config, sm int) Lis
     out
 
 ## Layer `li` in the f32 profile at position `kv.n` (its keys and values join
-## the cache): the expressions of AIL's `tlayer_cpu`, the RMSNorm in mode `rm`
-## and the softmax's sum in order `sm`.
+## the cache): the expressions of AIL's `tlayer_cpu`, the RMSNorm in mode `rm`.
 fn layer32(
     m Model,
     li int,
     planes int,
     rm int,
-    sm int,
     x List[f32],
     mut kv K32,
     cs List[f32],
@@ -1203,7 +1238,7 @@ fn layer32(
     n := kv.kh[li].len() / (2 * w)
     kh := bytes.from_list(kv.kh[li])
     vp := bytes.from_list(kv.vp[li])
-    att := [head32(qkv, n, kh, vp, hh, cfg, sm) for hh in 0..cfg.n_heads].flatten()
+    att := [head32(qkv, n, kh, vp, hh, cfg) for hh in 0..cfg.n_heads].flatten()
     mut o := List[f32]()
     rows32(mut o, m.d, l.o, m.bf, pack32(att, cfg.group, planes))
     x2 := [x[i] + o[i] for i in 0..dim]
@@ -1229,15 +1264,15 @@ fn rope_tables32(m Model, pos int)(List[f32], List[f32])
     (to32([(pos.to_float() * f).cos() for f in m.inv_freq]), to32([(pos.to_float() * f).sin() for f in m.inv_freq]))
 
 ## Token `tok` at position `kv.n` in the f32 profile, form `v`, on the CPU: a
-## decode token, or with `prompt` a token of a prompt block (`tv_sm`).
-fn tok32_cpu(m Model, v TokVar, mut kv K32, tok int, head bool, prompt bool) Tok32
+## decode token, or a token of a prompt block, which has the same numbers
+## (std.gpu.27; every sum of the softmax is the tree, std.gpu.43).
+fn tok32_cpu(m Model, v TokVar, mut kv K32, tok int, head bool) Tok32
     cs, sn := rope_tables32(m, kv.n)
     rm := tv_rm(v)
-    sm := tv_sm(v, prompt)
     mut x := to32(dequant_row(m.d, m.embed, m.bf, tok))
     mut outs := List[List[f32]]()
     for li in 0..m.cfg.n_layers
-        x = layer32(m, li, v.planes, rm, sm, x, mut kv, cs, sn)
+        x = layer32(m, li, v.planes, rm, x, mut kv, cs, sn)
         outs.push(x)
     kv.n += 1
     if not head
@@ -1266,7 +1301,7 @@ fn blk32_cpu(m Model, v TokVar, mut kv K32, toks List[int], head bool) Blk32
     mut outs := [List[f32]() for _l in 0..m.cfg.n_layers]
     mut lg := List[f32]()
     for i in 0..toks.len()
-        r := tok32_cpu(m, v, mut kv, toks[i], head and i + 1 == toks.len(), true)
+        r := tok32_cpu(m, v, mut kv, toks[i], head and i + 1 == toks.len())
         for li in 0..outs.len()
             outs[li].extend(r.outs[li])
         lg = r.logits
@@ -1287,13 +1322,11 @@ struct TDev
     pipes ref PipeBox
     upload_ms int
 
-## What the cache holds: the ids of its positions in order, how many of the
-## first of them a prompt block wrote (`fed`; the rest are decode tokens), and
-## in the CPU mode the CPU's cache. A request that starts with them feeds only
-## the rest (`tok_feed`).
+## What the cache holds: the ids of its positions in order and, in the CPU
+## mode, the CPU's cache. A request that starts with them feeds only the rest
+## (`tok_feed`).
 struct TokState
     ids List[int]
-    fed int
     kv K32
 
 ## `--gpu-token f32`: the form, the device (`none`: the CPU reference runs in
@@ -1539,7 +1572,7 @@ fn dtok_token(m Model, dt DTok, tok int, pos int, want int) TokOut ! Fail
     if kv.n != pos
         k32_cut(mut kv, pos, m.cfg.n_kv * m.cfg.hd)
     t0 := time.mono_ns()
-    r := tok32_cpu(m, dt.var, mut kv, tok, want > 0, false)
+    r := tok32_cpu(m, dt.var, mut kv, tok, want > 0)
     dt.st.kv = kv
     t1 := time.mono_ns()
     if want == 0
@@ -1597,7 +1630,7 @@ fn tdev_check(m Model, td TDev, v TokVar) str
     mut pos := 0
     for run in CHECK_RUNS
         if run.len() == 1
-            want := tok32_cpu(m, v, mut kv, run[0], true, false)
+            want := tok32_cpu(m, v, mut kv, run[0], true)
             got := tdev_token(m, td, run[0], pos, 2) else err
                 return err.msg
             bad := first_bad_layer(td, want, m.cfg.dim)
@@ -1648,12 +1681,7 @@ pub fn use_gpu_token(mut m Model, name str) str
     if why != ""
         return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
     if (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
-        m.dtok = DTok(
-            var: v,
-            g: none,
-            st: ref TokState(ids: [], fed: 0, kv: new_k32(m)),
-            maxn: TOK_CTX,
-        )
+        m.dtok = DTok(var: v, g: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
         # The reference reads the bfloat16 originals: the same values.
         cn := if note.starts_with(" (bfloat16") then " (bfloat16 scales and biases all exactly halves: a device would take them converted)" else note
         return "--gpu-token {name}: the f32 profile ({v.name}) on the CPU reference, no device (AIL_LLM_TOKEN_CPU=1){cn}; not the exact path's numbers"
@@ -1662,7 +1690,7 @@ pub fn use_gpu_token(mut m Model, name str) str
     bad := tdev_check(m, td, v)
     if bad != ""
         return "--gpu-token {name}: {bad}; decoding stays on the CPU's exact path"
-    m.dtok = DTok(var: v, g: td, st: ref TokState(ids: [], fed: 0, kv: new_k32(m)), maxn: TOK_CTX)
+    m.dtok = DTok(var: v, g: td, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
     # The device holds its own halves: the CPU's copies (`set_bf16_fold`) go,
     # so the scales are not held twice; a fallback to the CPU folds in AIL
     # (the same bits).
@@ -1673,27 +1701,21 @@ pub fn use_gpu_token(mut m Model, name str) str
 
 ## Feeds `ids` (at least one) through `--gpu-token`, reusing the positions the
 ## cache already holds for a common prefix; the rest go in prompt blocks
-## (`Prefill32`), the head only on the last. In the fused forms only positions
-## a prompt block wrote are reused: a decode token's keys and values have the
-## 16-lane softmax's numbers, which a prompt block does not give (`tv_sm`), so
-## a request gets the bits of a fresh run whatever came before. The plain
-## form's prompt and decode numbers are the same, and every position is
-## reused. `want` as in `TokOut`. Returns the logits after the last and how
-## many ids were reused.
+## (`Prefill32`), the head only on the last. A prompt token and a decode token
+## at the same position have the same numbers in every form (std.gpu.27, the
+## softmax's sum the tree in both, std.gpu.43), so every position is reused and
+## a request gets the bits of a fresh run whatever came before. `want` as in
+## `TokOut`. Returns the logits after the last and how many ids were reused.
 pub fn tok_feed(m Model, dt DTok, ids List[int], want int)(List[float], int) ! Fail
     requires ids.len() > 0
     mut keep := common_prefix(dt.st.ids, ids)
-    if tv_sm(dt.var, false) != tv_sm(dt.var, true)
-        keep = keep.min(dt.st.fed)
     if keep == ids.len()
         keep -= 1
     if ids.len() > dt.maxn
         return Fail(msg: "the prompt is longer than the device cache ({dt.maxn} positions)")
     dt.st.ids = ids[0..keep]
-    dt.st.fed = keep
     out := dtok_prefill(m, dt, ids[keep..], keep, want)?
     dt.st.ids = ids
-    dt.st.fed = ids.len()
     (out.logits, keep)
 
 ## What to read back for sampling options `s`: the argmax alone for greedy
@@ -1844,7 +1866,6 @@ fn tok_quality(m Model, dt DTok, ids List[int]) List[str] ! Fail
     mut gaps := List[str]()
     mut exact := List[float]()
     dt.st.ids = []
-    dt.st.fed = 0
     for pos in 0..ids.len()
         tok := ids[pos]
         exact = step(m, mut c, tok)
@@ -1862,7 +1883,6 @@ fn tok_quality(m Model, dt DTok, ids List[int]) List[str] ! Fail
     mut lines := ["f32 token ({dt.var.name}) against the exact path over a {n}-token prompt, one decode token a position: largest logit difference {worst:.5} ({worst_rel:.2e} of the largest |logit|); same top token at {same} of {n} positions{other}"]
     blk := dtok_prefill(m, dt, ids, 0, 2)?
     dt.st.ids = ids
-    dt.st.fed = ids.len()
     bd, btop := logit_gap(blk.logits, exact)
     lines.push("f32 prompt blocks ({dt.var.name}) over the same prompt: the last token's largest logit difference from the exact path {bd:.5} ({(bd / btop.max(1.0e-30)):.2e} of the largest |logit|); same top token: {if argmax(blk.logits) == argmax(exact) then "yes" else "no"}")
     lines
@@ -1882,7 +1902,6 @@ pub fn bench_tok(m Model, reps int, ids List[int]) List[str]
         return ["f32 token: failed: {err.msg}"]
     lines.extend(q)
     dt.st.ids = []
-    dt.st.fed = 0
     td := dt.g else
         lines.push("f32 token on the device: not run (the CPU reference runs in its place)")
         return lines
@@ -1939,7 +1958,6 @@ pub fn bench_tok(m Model, reps int, ids List[int]) List[str]
             blocks += 1
         lines.push("f32 prompt of {n} tokens from position 0 in {blocks} block{if blocks == 1 then "" else "s"}, greedy head on the last: {ms3(best)} ms = upload {ms3(bt.up)} + GPU {ms3(bt.gpu)} + read back {ms3(bt.read)} ({n.to_float() * 1000000000.0 / best.max(1).to_float():.1} prompt tok/s)")
     dt.st.ids = []
-    dt.st.fed = 0
     lines
 
 # ---- The plans as files, for AIL's tools/gpu/layer/replay.cpp ----
@@ -2019,7 +2037,7 @@ pub fn tok_dump(m Model, v TokVar, pos int, path str) str ! Fail
     p := tok_plan(m, v, maxn, kv, 1)?
     tok := 100 + pos
     cs, sn := rope_tables32(m, pos)
-    want := tok32_cpu(m, v, mut kv, tok, true, false)
+    want := tok32_cpu(m, v, mut kv, tok, true)
     ss := p.steps(m.cfg, pos, true)
     mut ex := List[(int, bytes)]()
     for li in 0..p.lays.len()
@@ -2215,7 +2233,7 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
         mut kv := new_k32(m)
         mut c := new_cache(m)
         for pos in 0..20
-            got := to64(tok32_cpu(m, v, mut kv, 5 + 3 * pos, true, pos < 5).logits)
+            got := to64(tok32_cpu(m, v, mut kv, 5 + 3 * pos, true).logits)
             want := step(m, mut c, 5 + 3 * pos)
             mut d := 0.0
             mut top := 0.0
@@ -2231,13 +2249,13 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
     v := TokVar(name: "t", fused: true, planes: 1)
     mut a := new_k32(m)
     for t in [7, 8, 9, 10, 11]
-        _ := tok32_cpu(m, v, mut a, t, false, true)
+        _ := tok32_cpu(m, v, mut a, t, false)
     k32_cut(mut a, 2, m.cfg.n_kv * m.cfg.hd)
-    x := tok32_cpu(m, v, mut a, 30, true, false)
+    x := tok32_cpu(m, v, mut a, 30, true)
     mut b := new_k32(m)
     for t in [7, 8]
-        _ := tok32_cpu(m, v, mut b, t, false, true)
-    y := tok32_cpu(m, v, mut b, 30, true, false)
+        _ := tok32_cpu(m, v, mut b, t, false)
+    y := tok32_cpu(m, v, mut b, 30, true)
     assert(same_bits(to64(x.logits), to64(y.logits)))
 
 ## The plans have every form's dispatch count (a decode token 24 a layer and 5
@@ -2350,34 +2368,49 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
         assert(pf_biggest(big) * planes * 4 * b <= PF_SUMS)
         assert_eq(b, if planes == 1 then 128 else 64)
 
-## The plain form's prompt tokens are its decode tokens (every sum in order in
-## both): a block on the CPU reference gives the bits of decode tokens.
-@test fn tok_plain_prompt_is_decode()
-    m := test_model32(64, 2, 4, 2, 128, 96)
-    v := tok_variant("f32-plain") else TokVar(name: "", fused: false, planes: 3)
-    mut a := new_k32(m)
-    blk := blk32_cpu(m, v, mut a, [3, 9, 27, 5, 11], true)
-    mut b := new_k32(m)
-    mut outs := [List[f32]() for _l in 0..m.cfg.n_layers]
-    mut lg := List[f32]()
-    for t in [3, 9, 27, 5, 11]
-        r := tok32_cpu(m, v, mut b, t, true, false)
-        for li in 0..outs.len()
-            outs[li].extend(r.outs[li])
-        lg = r.logits
-    for li in 0..outs.len()
-        assert(same_bits(to64(blk.outs[li]), to64(outs[li])))
-    assert(same_bits(to64(blk.logits), to64(lg)))
+## The in-place tree is AIL's `decode.tree32`, bit for bit, at every length
+## up to 70 (the padding to at least 4 and to powers of two), and not the sum
+## in order.
+@test fn tok_tree_is_decode_tree32()
+    mut order_differs := false
+    for n in 0..71
+        xs := [(((i * 7919) % 1000).to_float() / 7.0 - 60.0).to_f32() for i in 0..n]
+        mut t := xs
+        got := tree32_in(mut t)
+        assert_eq(gdec.f32_bits(got), gdec.f32_bits(gdec.tree32(xs)))
+        mut seq := 0.0.to_f32()
+        for x in xs
+            seq = seq + x
+        if gdec.f32_bits(seq) != gdec.f32_bits(got)
+            order_differs = true
+    assert(order_differs)
+
+## `rows32_native` (AIL's native `rows_u4i8_f32`) is the fold written out in AIL, bit
+## for bit, both digit forms, bfloat16 and half-precision scales, with a bias,
+## rows of 10 and 20 groups.
+@test fn tok_rows32_native_is_ail()
+    for bf16 in [true, false]
+        m := test_model32s(320, 1, 4, 2, 640, 96, bf16)
+        l := m.layers[0]
+        for planes in [1, 3]
+            for q in [l.q, l.k, l.o, l.down, m.head]
+                x := [((((i * 37) % 101).to_float() - 50.0) / 13.0).to_f32() for i in 0..q.cols]
+                p := pack32(x, m.cfg.group, planes)
+                mut a := List[f32]()
+                rows32_native(mut a, m.d, q, m.bf, p)
+                mut b := List[f32]()
+                rows32_ail(mut b, m.d, q, m.bf, p)
+                assert(same_bits(to64(a), to64(b)))
 
 ## A request that extends an earlier one and its output (as `serve` sends)
-## gets the bits of a fresh run in every form (CPU reference): the fused forms
-## feed again the positions decode tokens wrote.
+## gets the bits of a fresh run in every form (CPU reference), reusing every
+## position, those decode tokens wrote too.
 @test fn tok_feed_reuse_matches_fresh()
     m := test_model32(64, 2, 4, 2, 128, 96)
     first := [5, 9, 13, 2, 7, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43]
     for name in ["f32", "f32-fused", "f32-plain"]
         v := tok_variant(name) else TokVar(name: "", fused: false, planes: 3)
-        dt := DTok(var: v, g: none, st: ref TokState(ids: [], fed: 0, kv: new_k32(m)), maxn: 64)
+        dt := DTok(var: v, g: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 64)
         r0 := tok_feed(m, dt, first, 2) else err
             assert_eq(err.msg, "")
             return
@@ -2395,8 +2428,8 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
             assert_eq(err.msg, "")
             return
         got, kept := r1
-        assert_eq(kept, if v.fused then first.len() else first.len() + 3)
-        fresh := DTok(var: v, g: none, st: ref TokState(ids: [], fed: 0, kv: new_k32(m)), maxn: 64)
+        assert_eq(kept, first.len() + 3)
+        fresh := DTok(var: v, g: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 64)
         r2 := tok_feed(m, fresh, ids, 2) else err
             assert_eq(err.msg, "")
             return
@@ -2456,8 +2489,8 @@ fn same_on_halves(m Model)
         mut a := new_k32(m)
         mut b := new_k32(h)
         for pos in 0..6
-            x := tok32_cpu(m, v, mut a, 5 + 7 * pos, true, pos % 2 == 0)
-            y := tok32_cpu(h, v, mut b, 5 + 7 * pos, true, pos % 2 == 0)
+            x := tok32_cpu(m, v, mut a, 5 + 7 * pos, true)
+            y := tok32_cpu(h, v, mut b, 5 + 7 * pos, true)
             assert(same_bits(to64(x.logits), to64(y.logits)))
 
 ## bfloat16 scales go up as halves only when every one is exactly a half,
