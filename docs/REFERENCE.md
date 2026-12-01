@@ -14,10 +14,10 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 
 | | reference | current | change |
 |---|---|---|---|
-| decode, exact | 11.1 tok/s | 22.0 tok/s (7d2fb91) | +98% |
-| decode, `--act 8` | 18.8 tok/s | 29.2 tok/s (7d2fb91) | +55% |
-| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 37.5 tok/s (7d2fb91) | +39% |
-| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 75.9 tok/s (7d2fb91) | +121% |
+| decode, exact | 11.1 tok/s | 21.7 tok/s (e4d58b5) | +95% |
+| decode, `--act 8` | 18.8 tok/s | 41.3 tok/s (e4d58b5) | +120% |
+| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 43.4 tok/s (e4d58b5) | +61% |
+| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 87.6 tok/s (e4d58b5) | +155% |
 | prompt of 750 to 820 tokens, exact | 29.9 tok/s | 30.9 tok/s (7d2fb91) | +3% |
 | prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 75.0 tok/s (7d2fb91) | +99% |
 | products of one token, exact | 72 ms | 39 ms (485852b) | -46% |
@@ -25,6 +25,15 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | |
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
+
+e4d58b5 is the Mac run of 2026-12-01 (about 3:30 AM ET) on AIL 61d60d92a (main after chain 64),
+best of 3, drafts off, the 45-token chat prompt and 96 generated tokens, load average 2 to 4.
+No ail-llm kernel code changed against 7d2fb91: AIL's own `rows_u4i8` paths are the fused
+kernels now, which moves `--act 8` (a whole token 23.1 ms, 4.5 ms of it outside the products;
+exact 56.9 ms and 5.2 ms) and the short prompts; exact decode waits on ail-llm calling the
+fused three-plane form. `--gpu-token` on Metal, 45-token prompt and 64 tokens: `f32-fused`
+35.5 tok/s prompt and 16.7 decode, `f32` 70.8 and 24.8, `std` 17.2 and 17.2, `std1` 25.3 and
+24.9 (the std forms feed a prompt a step a token); all four the same bits as the CPU twin.
 
 7d2fb91 is the Mac run of 2026-12-01 (about 1 AM ET) on AIL 2b130fc39: best of 3 (the 792-token
 rows the better of 2), drafts off, the 45-token chat prompt and 96 generated tokens, load
