@@ -89,6 +89,10 @@ Q4_0 file in the same run: decode 12.4 and 18.6 tok/s, prompt 18.7 and 28.4.
 mlx-lm 0.32.2 runs the same MLX 4-bit directory; llama.cpp 1.0.0 (Homebrew) runs the
 Q4_K_M file.
 
+AIL 33eb3bfa7 (the pin since 2026-11-30) changed the f32 profile's sums to trees (ADR 1417, 1419), so `--gpu-token`
+finds its load check unequal and decodes on the CPU's exact path until its CPU twin is ported; the two `--gpu-token` rows
+below are the seed 30a readings.
+
 | | prompt | decode | peak resident size |
 |---|---|---|---|
 | ail-llm, exact (CPU) | 29.1 tok/s | 19.8 tok/s | 929 MB |
