@@ -63,8 +63,13 @@ pub struct Model
     pub pick bool
     ## The MLP of a one-token step as one parallel region (`mlp_fused`):
     ## gate, up, SwiGLU and the packing of down's input. Timing only, the
-    ## same bits (`AIL_LLM_FUSE=1`, `set_shape`).
+    ## same bits (`AIL_LLM_FUSE`, `shape_from_env`).
     pub fuse bool
+    ## With `fuse` and the runtime's packing (`pack_std`): each task of
+    ## `mlp_fused` packs its own activations for down, and the parts' planes
+    ## are joined, instead of all of them packed after the region on one
+    ## thread. The same bytes (`AIL_LLM_FUSE_PARTS`).
+    pub fuse_parts bool
     ## The 16-bit activation mode is on (`set_act16`, `--act 16`).
     pub act16 bool
     ## The head's bounds for the one-lane pass (pick.ail).
@@ -379,6 +384,7 @@ pub fn load(dir str) Model ! Fail
         dtok: none,
         pick: true,
         fuse: false,
+        fuse_parts: false,
         act16: false,
         hb: head_bound(d, head, bf),
     )
@@ -555,7 +561,11 @@ pub fn shape_from_env(mut m Model)
     elif n := t.to_int()
         if n > 0
             set_tasks(mut m, n)
-    m.fuse = (env.get("AIL_LLM_FUSE") else "") == "1"
+    # Where the kernels are fused the MLP is one region by default:
+    # `AIL_LLM_FUSE=0` turns it off, `1` on everywhere.
+    f := env.get("AIL_LLM_FUSE") else ""
+    m.fuse = f == "1" or (f != "0" and fused())
+    m.fuse_parts = (env.get("AIL_LLM_FUSE_PARTS") else "1") != "0"
 
 ## The gate, up and down products of `l` can run as `mlp_fused`: MLX 4-bit,
 ## no `--accel`, no biases, and down's inputs whole groups of gate's rows.
@@ -588,7 +598,7 @@ fn mlp_part(m Model, l Layer, p Packed, xs List[float], r0 int, r1 int) MlpPart
     a := g.silu_mul(u, 0, r1 - r0)
     dn := l.down
     gd := dn.group
-    if pack_std() and dn.act16 == 0
+    if pack_std() and dn.act16 == 0 and not m.fuse_parts
         return MlpPart(pp: no_part(), xs: [], x: a)
     pp := if dn.act8
         act8_part(a, gd, 0, a.len())
@@ -619,13 +629,15 @@ fn mlp_fused(m Model, l Layer, h2 List[float]) List[float]
             products_1(m.d, [dn], m.bf, pack(acts, dn), group_sums(acts, gd), dn.rows),
             [dn],
         )[0]
+    if pack_std() and dn.act16 == 0
+        return mlp_down_parts(m, dn, parts, ffn)
     pp := join_parts([q.pp for q in parts], if dn.act8 then 1 elif dn.act16 > 0 then 2 else 3)
     mut dxs := List[float]()
     for q in parts
         dxs.extend(q.xs)
     p4 := if dn.act8
         Planes(
-            xt: part_bytes(pp, 1).block_i8(ffn),
+            xt: part_bytes(pp, 1),
             raw: b"",
             sx: pp.sx,
             planes: 1,
@@ -636,6 +648,31 @@ fn mlp_fused(m Model, l Layer, h2 List[float]) List[float]
         planes_of16(pp.a, pp.b, pp.sx, ffn, dn.act16 == 2)
     else
         planes_joined(part_bytes(pp, 3), pp.sx, ffn)
+    pd := Packed(p8: PackedX(pk: [], sx: []), p4: p4, pg: no_gpack())
+    split_1(products_1(m.d, [dn], m.bf, pd, dxs, dn.rows), [dn])[0]
+
+## Down of `mlp_fused` from parts each packed by the runtime in its task
+## (`fuse_parts`): the parts' planes joined plane by plane, their scales,
+## corrections and group sums in order, the bytes `pack` gives the whole.
+fn mlp_down_parts(m Model, dn QLin, parts List[MlpPart], ffn int) List[float]
+    np := if dn.act8 then 1 else 3
+    mut raw := List[u8]()
+    for k in 0..np
+        for q in parts
+            n := q.pp.raw.len() / np
+            raw.push_bytes(q.pp.raw[k * n..(k + 1) * n])
+    mut sx := List[float]()
+    mut cx := List[float]()
+    mut dxs := List[float]()
+    for q in parts
+        sx.extend(q.pp.sx)
+        cx.extend(q.pp.cx)
+        dxs.extend(q.xs)
+    b := bytes.from_list(raw)
+    p4 := if dn.act8
+        Planes(xt: b, raw: b"", sx: sx, planes: 1, cx: cx, xp: [])
+    else
+        Planes(xt: b"", raw: b, sx: sx, planes: 3, cx: [], xp: [])
     pd := Packed(p8: PackedX(pk: [], sx: []), p4: p4, pg: no_gpack())
     split_1(products_1(m.d, [dn], m.bf, pd, dxs, dn.rows), [dn])[0]
 
