@@ -105,8 +105,7 @@ mid-generation feeds the ids so far to the CPU's exact path and goes on there.
 
 `tok32_cpu` is the profile written in AIL `f32` over the model's own weights, ported from
 AIL's `tools/gpu/layer/layer.ail` (`tlayer_cpu`, `pack32p`, `matvec32m`, `rms32m`,
-`head_out32`). Its products are `rows32_ail`, the fold written out in AIL, while AIL's kernel overwrites the heap on ARM64
-(kksimp/ail issue 1969); the kernel form (`rows32_native`) is AIL's native `rows_u4i8_f32` (`_bf16` for bfloat16 scales,
+`head_out32`). Its products are AIL's native `rows_u4i8_f32` (`_bf16` for bfloat16 scales,
 type.bytes.50: the integer sums, `fold32_term` and the tree), plus the bias; `rows32_ail` is
 the same written out in AIL and `tok_rows32_native_is_ail` holds the two equal. The RMSNorm's
 mode 1 and the softmax's sum are `decode.tree32`'s tree (`tree32_in`, in place, is held equal to
@@ -174,7 +173,8 @@ last token's logits).
 
 | form | largest logit difference, decode tokens | of the largest logit | same top token | prompt blocks, last token |
 |---|---|---|---|---|
-| `fused1` (`f32`) | 2.589 (30a: 2.337, 29h: 3.597) | 0.19 (30a: 0.17) | 56 of 58 (30a: 57); the others at margins of 0.263 and 0.072 | 0.759, same top token |
+| `fused1` (`f32`) and `std1`, with the correction (lane gstd) | 1.038 | 7.5e-2 | 57 of 58; the other at a margin of 0.072 | 0.479, same top token |
+| `fused1` (`f32`) before the correction | 2.589 (30a: 2.337, 29h: 3.597) | 0.19 (30a: 0.17) | 56 of 58 (30a: 57); the others at margins of 0.263 and 0.072 | 0.759, same top token |
 | `fused` | 0.00575 (30a: 0.00545) | 3.0e-4 | 58 of 58 | 0.00181, same top token |
 | `plain` | 0.00622 (30a: 0.00721) | 3.3e-4 | 58 of 58 | 0.00202, same top token |
 
@@ -182,6 +182,95 @@ Measured on the CPU reference (`AIL_LLM_TOKEN_CPU=1`) at 33eb3bfa7; the 30a colu
 f32b's. The trees move the numbers a little either way. The one-digit form's numbers changed with the 30a profile (the RMSNorm's and softmax's sums in
 the 16-lane order, the one-digit term `s * (sx * v + 0)`) and are closer to the exact path's on
 this prompt; which change did it was not measured.
+
+## `--gpu-token std` and `std1`: AIL's `std.gpu.token` (lane gstd)
+
+Lane gstd, 2026-12-01, written against AIL pull request 1986 at 6265e2bb0; the module is on AIL
+main since 61d60d92a, which `.ail-version` names. On the M2 (Metal) both forms give the CPU twin's
+logits bit for bit: a token is 57.6 ms with three digits and 38.8 ms with one (17.4 and 25.8 tok/s),
+the speed of the `f32-fused` and `f32` forms (58.4 and 38.7 ms); prompts go a step a token (17 and
+26 tok/s against 37 and 82 for the blocks). Code:
+[src/llm/gstd.ail](../src/llm/gstd.ail).
+
+**What the forms are.** `std` and `std1` run a decode token through AIL's own decoder,
+`std.gpu.token` (std.gpu.45 to std.gpu.49, ADR 1438 of AIL), not through this file's plan.
+`std` packs each product's inputs to three digits, `std1` to one digit with the rounding
+correction of std.gpu.44. ail-llm opens a `token.Decoder` from the loaded 4-bit MLX model:
+`TokenCfg` from the model's config (`sfmt` 1 for bfloat16 scales, 0 for halves; `mid` 7.5; the
+vocabulary is the head's rows; 4,096 positions), each matrix a `QPart` sliced from the weights
+file as the file holds it (q, k and v stacked with their biases; gate and up stacked; o; down;
+the head, which is the embedding when the model ties them), the norms by `upload_f32`. For each
+token the CPU makes the embedding row (as `--gpu-token f32` does) and calls `step`: one command
+buffer, four bytes back; `read_logits` only when sampling, a penalty or `--logits` needs them.
+The module has no prefill pass, so a prompt is one `step` a token (each runs the head too). A
+request that shares a prefix with what the device cache holds steps on from the first new
+position: `step` writes the cache at `pos` and attends to positions 0 to `pos` (read in
+std/gpu/token.ail: `rope_qkv` writes `pos`, the attention takes `n = pos + 1`; std.gpu.46 only
+says positions are fed in order). A position past the cache, a `GpuError`, or a model the
+module cannot take falls back to the CPU's exact path with a message, as the other forms do.
+The module traps on a bad shape or position (`assert`), so ail-llm checks first (`std_fits`:
+the fused forms' limits and at most 512 groups a row, std.gpu.47).
+
+**The numbers.** std.gpu.49 gives the fused form of the f32 profile: RMSNorm in mode 1, the
+weights of the attention by `attn_softmax16`, the device trees, and with one digit the
+correction. That is ail-llm's CPU reference for `f32-fused` and `f32` (`tok32_cpu`), once the
+reference has the correction (below). Read job by job, `Decoder.jobs` is this file's fused plan:
+12 jobs a layer and 3 for the head, the same kernels, constants and product layouts; it reads
+the scales in the file's format (`sfmt`), where this file's fused forms upload bfloat16 scales
+as halves. So the twin can and does compare bit for bit, with no exception by design.
+
+**The one-digit correction (AIL a500b1b3f and dff2e1da0, std.gpu.44, ADR 1427).** It changed
+the kernels' arguments: `rms_pack_f32`, `swiglu_pack_f32` and `attn_sum_pack_f32` take a `cx`
+buffer after `xs` and the middle weight's bits last; `pack_tok_f32` a `cx` after `xs` and `mid`
+last; `fold_tok_f32` a `cx` after `xs` and `mid` last. This file's plans name kernels by their
+positions, so at any AIL past those commits the old plans bound the wrong buffers. The plans now
+pass them, and the CPU reference adds the correction to every one-digit product (`pack32`'s
+`cx`, `mid * (xs - sx * float(d))`, each one `f32` operation), so `f32` (`fused1`) now has
+the corrected numbers too, equal to `std1`'s. Its earlier numbers (`cx` 0) are gone with the
+kernels that gave them.
+
+**The load check.** On open, ids 1 to 6 are stepped from position 0 through the decoder and
+through the CPU reference in the decoder's form: at every position the logits must be equal bit
+for bit and the token the decoder chose must be the reference's argmax, else the form is refused
+with the position and the largest logit difference. The decoder gives no layer's output, so
+unlike this file's check (every layer) only the logits and the token are compared; the load line
+says so. `AIL_LLM_TOKEN_CPU=1` puts the CPU reference behind the same calls in the decoder's
+place (embedding, one step a token, the cache cut back to a reused prefix, the four-byte greedy
+token as a list with one finite logit), which is how the cloud exercises the generation path.
+
+**What was verified here (no Metal).** At 6265e2bb0 with `AIL=` that AIL:
+
+- `ail check src/main.ail`, the build, and `$AIL test src`: 78 tests pass, 7 of them new:
+  `std_cfg_follows_the_model`, `std_parts_are_the_matrices` (the parts' lengths, and the rows of
+  each stack read back as the rows of the matrices it joins, both scale formats),
+  `std_embed_is_the_twins`, `std_rope_tables_are_the_twins` (the module's `rope_tables` written
+  out, since it is private, against the reference's tables), `std_fits_rows`,
+  `std_feed_reuse_matches_fresh` (both forms through the twin standing in: greedy is the argmax
+  of the read-back logits, a request extending an earlier one and its output reuses every
+  position with the bits of a fresh run, the bits equal `f32-fused`'s and `f32`'s, a position past
+  the cache fails), `std_device_matches_cpu` (on lavapipe: "Vulkan device", as expected).
+  `tok_rows32_native_is_ail` now holds AIL's native `rows_u4i8_f32` with a real `cx` equal to
+  the written-out fold.
+- `./run.sh replay` with the PR's `replay.cpp`: 16 plans, 0 differ, every layer's output, the
+  logits and the token: the six forms' plans as before (with the new arguments) and, new, the
+  `std` and `std1` decode tokens (`token-std.plan`, `token-std1.plan`: this file's fused plan in
+  std.gpu.token's configuration, bfloat16 scales read with `sfmt` 1), on the samebits model and
+  its half-scale copy. That is the kernels std.gpu.token runs, compiled as C++, against the twin
+  the load check uses; it is not the module's own job list, which only a device can build.
+- `./run.sh samebits`: every line same bits, and against `tools/samebits.expect`. Its token lines
+  on the CPU reference: `std` 80 of 80 ids equal to the exact path's (ids `c88be6f2e7960e99`,
+  as `f32-fused`), `std1` 0 of 80 (ids `58802b07216f5291`, as `f32` now; `f32` was
+  `2cb8386edb68b082` before the correction).
+
+- Quality on the real 1.5B model, CPU reference (`AIL_LLM_TOKEN_CPU=1 ail-llm kernels MODEL
+  --gpu-token std1`, the 58-token prompt of the table below): with the correction one digit's
+  largest logit difference from the exact path is 1.038 (7.5e-2 of the largest |logit|; 2.589
+  and 0.19 without it), the same top token at 57 of 58 positions (the other at a margin of
+  0.072), and 0.479 for the prompt's last token, same top token. `std` is `f32-fused`'s numbers.
+- `tools/check.sh` on the 1.5B model: all match (the exact path is unchanged).
+
+Not verified: anything on Metal (the module's upload, `open_decoder`, a `step`, the load check
+on a device, the product's thread layouts), and every time.
 
 ## On the Mac
 
@@ -194,6 +283,18 @@ From the repository root:
 ./run.sh MODEL_DIR "fn fib(n int) int" -n 96 --gpu-token f32
 ./run.sh samebits                                   # the f32 lines should say "on the device", with the ids hashes of a CPU-reference run
 ./run.sh replay                                     # the plans through AIL's kernels as C++ (no GPU needed)
+```
+
+The std forms need an AIL with std.gpu.token (pull request 1986) as `AIL=`, and so do the
+others on this branch (the plans take the correction's arguments):
+
+```sh
+AIL=PATH/TO/ail ./run.sh samebits                   # std and std1 lines "on the device", ids hashes as above
+AIL=PATH/TO/ail ./run.sh kernels MODEL_DIR --gpu-token std    # load check, quality, ms a token at 64/255/1023, prompts one step a token
+AIL=PATH/TO/ail ./run.sh kernels MODEL_DIR --gpu-token std1
+AIL=PATH/TO/ail ./run.sh kernels MODEL_DIR --gpu-token f32-fused
+AIL=PATH/TO/ail ./run.sh kernels MODEL_DIR --gpu-token f32
+AIL=PATH/TO/ail ./run.sh MODEL_DIR "fn fib(n int) int" -n 96 --gpu-token std1
 ```
 
 ## Requests to AIL
@@ -234,3 +335,31 @@ From the repository root:
    step) as a `Kernels32` job: the only change in sight that takes the token below 12 dispatches
    a layer (the packing jobs `rms_pack`, `attn_sum_pack` and `swiglu_pack` would feed the
    product without a separate read of the activations).
+10. **A step without the head** (`Decoder.feed(x, pos)`): every prompt token now runs the final
+    norm, the head (the largest product, 151,936 rows on the 1.5B model) and the argmax for
+    nothing.
+11. **A prefill pass in std.gpu.token** over the decoder's caches (`Prefill32` blocks, as this
+    file's plan does), so a prompt is not one command buffer a token.
+12. **State in the spec that `step` may go back**: a `step` at a position below the last one
+    writes the caches there and attends to positions 0 to `pos` only. ail-llm relies on it to
+    reuse a common prefix (std.gpu.46 says only that positions are fed in order from 0).
+13. **Errors instead of traps** for what a program can get wrong at run time: `step` past
+    `maxn` or with a wrong input length, `open_decoder` on a shape it does not take, a row of
+    more than 512 groups in `product` (the head of a wide model). Or a public
+    `token.fits(cfg) str` so a program does not copy the rules.
+14. **A layer's output for checking** (e.g. `Decoder.read_hidden(layer)` after a `step` in a
+    debug mode), so a load check can say which layer differs, as this file's check does.
+15. **Rotation tables from the caller** (or `rope_tables` public, or inverse frequencies in
+    `TokenCfg`): `step` computes `1 / theta^(2 i / hd)` itself, so a model with scaled RoPE
+    cannot use the module, and a reference has to copy the private formula.
+16. **Upload from ranges of one `bytes`**: `upload_qmat` joins the parts with `concat` in AIL,
+    so the head (116 MB on the 1.5B model) and every matrix is copied twice before the device
+    copy. A part that is an offset and a length into the weights file would copy once.
+17. **The jobs of a position built once**: `step` rebuilds the list of every job (339 on the
+    1.5B model) each token; only `pos` and `n` change. To be measured on the Mac (the `step`
+    time against the GPU time of this file's plan).
+18. **An ABI guard for hand-built jobs**: the correction added buffers in the middle of the
+    packing kernels' arguments and this file's plans (kernels by name, buffers and constants by
+    position) kept compiling and would have bound the wrong buffers on Metal; only the replay
+    showed it. A version number of the f32 profile's kernel arguments, checked by
+    `Device.run_all` or exposed for a program to compare, would make that fail loudly.

@@ -52,8 +52,9 @@ fastest token plan of seed 30a: 12 dispatches a layer), the KV cache on the devi
 precision, only the token (or, when sampling, the logits) read back. The prompt goes in blocks
 of up to 128 tokens (64 with three digits on a 1.5B model), each block one `run_all` of every
 layer for all its tokens (AIL's `Prefill32`). Its numbers are AIL's f32 profile, **not** the
-exact path's: `f32` packs each product's inputs to one digit (the fastest form, and coarse: on
-the 1.5B model its logits differ from the exact path's by up to a fifth of the largest),
+exact path's: `f32` packs each product's inputs to one digit with AIL's rounding correction
+(the fastest form, and coarse: on the 1.5B model its logits differ from the exact path's by up
+to a thirteenth of the largest),
 `f32-fused` and `f32-plain` to three digits (within 4e-4 of the largest logit; `plain` is the
 slower form of separate ops, for bfloat16 scales that are not all halves). It checks
 two prompt blocks and two tokens at load against the same profile written in AIL on the CPU,
@@ -67,6 +68,14 @@ on any host. `./run.sh kernels MODEL_DIR --gpu-token f32` prints only its lines:
 against the exact path on a prompt, ms a token at positions 64, 255 and 1023 (upload, GPU,
 read back) beside the CPU's exact token, then a prompt of 16, 64 and 128 tokens in blocks (ms
 and prompt tokens a second). See [notes/gpu-token.md](notes/gpu-token.md).
+
+`--gpu-token std` and `--gpu-token std1` run the same kind of token through AIL's standard
+module `std.gpu.token` (AIL pull request 1986; this branch needs an AIL with it) instead of
+ail-llm's own plan: `std` three digits, `std1` one digit with the rounding correction of AIL's
+std.gpu.44. Their numbers are those of `f32-fused` and `f32` (the same CPU reference); bfloat16
+scales are read as they are. The load check compares six positions' logits bit for bit and
+each token with that reference. The module has no prefill pass yet, so a prompt goes one
+token a step.
 
 `--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
 `src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the
@@ -140,7 +149,7 @@ kernel does and gets the same exact integer sums per group. With 4-bit weights t
 are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
 tokens in each float lane (one multiply-add does both) and still be exact.
 
-`./run.sh kernels MODEL_DIR [--act 8] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain] [--dump-plan DIR] [REPS]` times each one-token product of the first
+`./run.sh kernels MODEL_DIR [--act 8] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
 token and one layer's parts outside the products, with attention over N positions (default
 64; past 64 the keys and values are made up) on the cache of `--kv` (default f16, as
