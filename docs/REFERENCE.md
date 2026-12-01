@@ -14,17 +14,30 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 
 | | reference | current | change |
 |---|---|---|---|
-| decode, exact | 11.1 tok/s | 20.6 tok/s (9f9e2da) | +86% |
-| decode, `--act 8` | 18.8 tok/s | 27.5 tok/s (9f9e2da) | +46% |
-| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 34.9 tok/s (9f9e2da) | +29% |
-| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 74.0 tok/s (9f9e2da) | +115% |
-| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 30.4 tok/s (9f9e2da) | +2% |
-| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 72.4 tok/s (9f9e2da) | +92% |
+| decode, exact | 11.1 tok/s | 22.0 tok/s (7d2fb91) | +98% |
+| decode, `--act 8` | 18.8 tok/s | 29.2 tok/s (7d2fb91) | +55% |
+| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 37.5 tok/s (7d2fb91) | +39% |
+| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 75.9 tok/s (7d2fb91) | +121% |
+| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 30.9 tok/s (7d2fb91) | +3% |
+| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 75.0 tok/s (7d2fb91) | +99% |
 | products of one token, exact | 72 ms | 39 ms (485852b) | -46% |
 | products of one token, `--act 8` | 36 ms | 29 ms (485852b) | -19% |
 | peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | |
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
+
+7d2fb91 is the Mac run of 2026-12-01 (about 1 AM ET) on AIL 2b130fc39: best of 3 (the 792-token
+rows the better of 2), drafts off, the 45-token chat prompt and 96 generated tokens, load
+average 4 to 6 (the machine was not fully quiet). The new AIL keeps the pool on the fast
+cores by itself: `AIL_THREADS` unset and `AIL_THREADS=4` read the same (exact 21.0 to 22.0
+tok/s both; `--act 8` 25.5 to 29.2 both), and the same tree on AIL 33eb3bfa7 read the same
+too. The 792-token prompt of this run is a new text (the start of `tools/trace-prompt.txt`
+cut to 792 ids with `--chat`); the earlier one was not kept. `--gpu-token` on Metal, same
+bits as its CPU twin in all three forms, 45-token prompt and 64 tokens: `f32-fused` 34.3
+tok/s prompt and 17.1 decode, `f32` (one digit) 76.1 and 26.1, `f32-plain` 33.7 and 15.4;
+a token is 57.9 ms fused and 37.9 ms one digit at position 64 (339 dispatches), the upload
+10 to 14 s. Seed 30a read 21.5 and 38.0 tok/s decode for the first two, so the tree sums
+of AIL 33eb3bfa7 cost the GPU token about a quarter to a third of its speed.
 
 9f9e2da is the Mac run of the evening of 2026-11-30 (prompt blocks on the integer kernels,
 fold of the sums chosen per product at load), built with AIL 4a94d01a8 (seed 29h, see
@@ -89,16 +102,15 @@ Q4_0 file in the same run: decode 12.4 and 18.6 tok/s, prompt 18.7 and 28.4.
 mlx-lm 0.32.2 runs the same MLX 4-bit directory; llama.cpp 1.0.0 (Homebrew) runs the
 Q4_K_M file.
 
-AIL 33eb3bfa7 (the pin since 2026-11-30) changed the f32 profile's sums to trees (ADR 1417, 1419), so `--gpu-token`
-finds its load check unequal and decodes on the CPU's exact path until its CPU twin is ported; the two `--gpu-token` rows
-below are the seed 30a readings.
+AIL 33eb3bfa7 changed the f32 profile's sums to trees (ADR 1417, 1419); `--gpu-token` follows them since b1c7197. The
+`--gpu-token` rows below give the seed 30a readings and, after them, those of 7d2fb91 on AIL 2b130fc39 (2026-12-01).
 
 | | prompt | decode | peak resident size |
 |---|---|---|---|
 | ail-llm, exact (CPU) | 29.1 tok/s | 19.8 tok/s | 929 MB |
 | ail-llm, `--act 8` (CPU) | 40.7 tok/s | 28.6 tok/s | 932 MB |
-| ail-llm, `--gpu-token f32-fused` (GPU, f32 profile, the exact path's tokens on the test prompt; seed 30a) | 34.5 tok/s | 21.5 tok/s | |
-| ail-llm, `--gpu-token f32` (GPU, one digit an activation; seed 30a) | 79.9 tok/s (45 tokens) | 38.0 tok/s | |
+| ail-llm, `--gpu-token f32-fused` (GPU, f32 profile, the exact path's tokens on the test prompt; seed 30a, then 7d2fb91) | 34.5, 34.3 tok/s | 21.5, 17.1 tok/s | |
+| ail-llm, `--gpu-token f32` (GPU, one digit an activation; seed 30a, then 7d2fb91) | 79.9, 76.1 tok/s (45 tokens) | 38.0, 26.1 tok/s | |
 | llama.cpp, CPU | 100 tok/s | 47.2 tok/s | 2,836 MB |
 | llama.cpp, GPU | 701 tok/s | 74.6 tok/s | 2,101 MB |
 | mlx-lm, GPU | 621 tok/s | 83.0 tok/s | 1,209 MB |
