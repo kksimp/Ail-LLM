@@ -89,7 +89,8 @@ pass and from how often drafts held; `--no-lookup` turns drafts off and
 dequantised in registers and multiplied with `f32` (`stdf`) or half-precision (`stdh`, groups
 of 64 only) activations, no packing. They are the fast forms and are not bit exact: the load
 check asks for logits near the three-digit CPU twin's and for each token to be the argmax of
-the device's own logits. No drafts in these two, and their prompts go a step a token.
+the device's own logits. No drafts in these two; their prompts go through the batched pass, which runs the one-digit
+integer product.
 
 `--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
 `src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the
