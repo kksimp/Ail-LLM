@@ -78,6 +78,12 @@ std.gpu.44. Their numbers are those of `f32-fused` and `f32` (the same CPU refer
 scales are read as they are. The load check compares six positions' logits bit for bit and
 each token with that reference. A prompt goes through the module's batched pass
 (`Prefiller`, std.gpu.51) in batches of up to 64 tokens.
+Greedy decoding in these two forms drafts repeats of the prompt and output, as the CPU path
+does, and checks a draft in one batch behind the chosen token (the batched pass with a pick
+after every token): the output is that of a step a token, in fewer weight reads where the
+text repeats. How long a draft may be is decided from the measured times of a step and of a
+pass and from how often drafts held; `--no-lookup` turns drafts off and
+`AIL_LLM_GPU_DRAFT=N` fixes their length (0: none).
 
 `--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
 `src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the

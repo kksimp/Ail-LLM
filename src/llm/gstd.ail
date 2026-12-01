@@ -1,3 +1,4 @@
+use std.env
 use std.gpu
 use std.gpu.token as gtk
 use std.time
@@ -236,6 +237,126 @@ fn sdev_prefill(m Model, dt DTok, sd SDev, toks List[int], pos0 int, want int) T
         out = sdev_token(m, dt, sd, toks[i], pos0 + i, if i + 1 == toks.len() then want else 0)?
         t = TTimes(up: t.up + out.t.up, gpu: t.gpu + out.t.gpu, read: t.read + out.t.read)
     TokOut(logits: out.logits, tok: out.tok, t: t)
+
+## A draft pass: `toks` (the chosen token, then drafted ones) at positions
+## `pos0 ..` in one batch of std.gpu.token's `Prefiller` with `all`, the
+## weights read once for all of them: the token the model chooses after each.
+## The numbers at every position are those of `step` (std.gpu.49, std.gpu.51),
+## so the picks are those of feeding the same tokens a step each; the caches
+## past a refused draft are written again by whatever is fed there next. The
+## CPU twin, standing in, takes a step a token.
+fn sdev_draft(m Model, dt DTok, sd SDev, toks List[int], pos0 int) List[int] ! Fail
+    requires toks.len() >= 1 and toks.len() <= STD_BATCH
+    if pos0 + toks.len() > dt.maxn
+        return Fail(msg: "the device cache holds {dt.maxn} positions")
+    vocab := m.head.rows
+    mut picks := List[int]()
+    if pf0 := sd.pf
+        mut pf := pf0
+        xs := [std_embed(m, t) for t in toks]
+        got := pf.run(xs, pos0, true) else err
+            return gerr(err)
+        picks = got
+    else
+        for i in 0..toks.len()
+            o := sdev_token(m, dt, sd, toks[i], pos0 + i, 1)?
+            picks.push(o.tok)
+    if picks.len() != toks.len()
+        return Fail(msg: "the draft pass gave {picks.len()} tokens for {toks.len()}")
+    for r in picks
+        if r < 0 or r >= vocab
+            return Fail(msg: "the device's argmax {r} is out of range")
+    picks
+
+## Drafted tokens a draft pass may carry behind the chosen one.
+STD_DRAFT_MAX := 15
+
+## Drafted tokens of a pass tried before any was timed, and of the pass tried
+## again after `DRAFT_RETRY` drafts were left unfed.
+DRAFT_TRY := 4
+DRAFT_RETRY := 8
+
+## How long a draft pays, from what this generation has measured: the time of
+## a step, the time each further token adds to a pass, and how often a drafted
+## token was the model's choice.
+struct DraftPol
+    ## `AIL_LLM_GPU_DRAFT`: -1 unset (the policy decides), 0 no drafts, else
+    ## every draft at up to this many tokens.
+    fixed int
+    step_ns float
+    more_ns float
+    tried int
+    hit int
+    ## Draft passes run (the first is not timed: it pays for the pass's
+    ## pipelines) and drafts left unfed since the last one.
+    passes int
+    skipped int
+
+fn new_draft_pol() DraftPol
+    f := (env.get("AIL_LLM_GPU_DRAFT") else "").to_int() else -1
+    DraftPol(
+        fixed: f.min(STD_DRAFT_MAX),
+        step_ns: 0.0,
+        more_ns: 0.0,
+        tried: 0,
+        hit: 0,
+        passes: 0,
+        skipped: 0,
+    )
+
+## The number of drafted tokens (0 to `avail`) with the most expected tokens
+## a second: a pass with k drafted tokens costs a step and `more_ns` for each
+## of the k and yields 1 + p + p^2 + .. + p^k tokens, `p` the share of drafted
+## tokens chosen so far among those reached (2 of 3 before any). Before a step
+## was timed: none. Until a pass was timed, and again after `DRAFT_RETRY`
+## drafts in a row were left unfed (a cost measured on a busy moment, or text
+## that started to repeat): `DRAFT_TRY`.
+fn DraftPol.size(mut self, avail int) int
+    if avail <= 0 or self.fixed == 0
+        return 0
+    if self.fixed > 0
+        return avail.min(self.fixed)
+    if self.step_ns <= 0.0
+        return 0
+    if self.more_ns <= 0.0
+        return avail.min(DRAFT_TRY)
+    p := (self.hit + 2).to_float() / (self.tried + 3).to_float()
+    top := avail.min(STD_DRAFT_MAX)
+    mut best := 0
+    mut rate := 1.0 / self.step_ns
+    mut e := 1.0
+    mut pk := 1.0
+    for k in 1..top + 1
+        pk *= p
+        e += pk
+        r := e / (self.step_ns + self.more_ns * k.to_float())
+        if r > rate
+            rate = r
+            best = k
+    if best > 0
+        self.skipped = 0
+        return best
+    self.skipped += 1
+    if self.skipped >= DRAFT_RETRY
+        self.skipped = 0
+        return avail.min(DRAFT_TRY)
+    0
+
+fn DraftPol.note_step(mut self, ns int)
+    x := ns.to_float()
+    self.step_ns = if self.step_ns <= 0.0 then x else 0.75 * self.step_ns + 0.25 * x
+
+## A draft pass of `k` drafted tokens took `ns`; the model chose the first `a`.
+fn DraftPol.note_pass(mut self, k int, a int, ns int)
+    self.tried += (a + 1).min(k)
+    self.hit += a
+    self.passes += 1
+    if self.passes == 1
+        return
+    # What each drafted token added to a step; a pass faster than a step still
+    # counts a little, so the estimate stays above zero.
+    x := ((ns.to_float() - self.step_ns) / k.to_float()).max(0.02 * self.step_ns)
+    self.more_ns = if self.more_ns <= 0.0 then x else 0.75 * self.more_ns + 0.25 * x
 
 ## The ids of the load check, fed one step each from position 0.
 STD_CHECK_IDS := [1, 2, 3, 4, 5, 6]
@@ -527,3 +648,39 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
                 assert_eq(sdev_check(m, sd, TokVar(name: "t", fused: true, planes: planes)), "")
             else err
                 assert(err.msg.len() > 0)
+
+@test fn draft_pol_sizes()
+    mut p := new_draft_pol()
+    p.fixed = -1
+    # No step timed yet: no draft.
+    assert_eq(p.size(8), 0)
+    p.note_step(40000000)
+    # No pass timed yet: a try.
+    assert_eq(p.size(8), DRAFT_TRY)
+    assert_eq(p.size(2), 2)
+    assert_eq(p.size(0), 0)
+    # The first pass is not timed.
+    p.note_pass(4, 4, 900000000)
+    assert_eq(p.size(8), DRAFT_TRY)
+    # Drafts that hold at a cheap batch: as long as there is room.
+    for _ in 0..10
+        p.note_pass(4, 4, 50000000)
+    assert_eq(p.size(8), 8)
+    assert_eq(p.size(40), STD_DRAFT_MAX)
+    # Drafts that never hold: none, but one more try after DRAFT_RETRY.
+    mut q := new_draft_pol()
+    q.fixed = -1
+    q.note_step(40000000)
+    for _ in 0..10
+        q.note_pass(2, 0, 60000000)
+    for _ in 1..DRAFT_RETRY
+        assert_eq(q.size(8), 0)
+    assert_eq(q.size(8), DRAFT_TRY)
+    assert_eq(q.size(8), 0)
+    mut off := new_draft_pol()
+    off.fixed = 0
+    off.step_ns = 1.0
+    assert_eq(off.size(8), 0)
+    mut fix := new_draft_pol()
+    fix.fixed = 4
+    assert_eq(fix.size(8), 4)
