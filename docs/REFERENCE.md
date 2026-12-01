@@ -15,16 +15,24 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | | reference | current | change |
 |---|---|---|---|
 | decode, exact | 11.1 tok/s | 43.5 tok/s (cd55092) | +292% |
-| decode, `--act 8` | 18.8 tok/s | 48.2 tok/s (cd55092) | +156% |
+| decode, `--act 8` | 18.8 tok/s | 49.2 tok/s (1c3c906) | +162% |
 | prompt of 38 to 47 tokens, exact | 27.0 tok/s | 72.3 tok/s (cd55092, 74 tokens) | +168% |
 | prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 137.6 tok/s (cd55092, 74 tokens) | +300% |
-| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 63.8 tok/s (cd55092) | +113% |
-| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 117.1 tok/s (cd55092) | +211% |
+| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 67.0 tok/s (1c3c906) | +124% |
+| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 124.9 tok/s (1c3c906) | +231% |
 | products of one token, exact | 72 ms | 39 ms (485852b) | -46% |
 | products of one token, `--act 8` | 36 ms | 29 ms (485852b) | -19% |
 | peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | |
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
+
+1c3c906 is the Mac run of 2026-12-01 (about 12:10 PM ET) on AIL a0f9fae0f (the attention
+kernels `mix_f16` and `scores_f16`), against the cd55092 binary run in turn with it: best of
+3, drafts off, threads unset, load average 3 to 4. After the 792-token prompt the decode is
+37.9 tok/s exact (cd55092: 35.7) and 41.9 with `--act 8` (39.8), the prompt itself 67.0
+(65.7) and 124.9 (119.0). The 74-token prompt is level: exact 73.1 tok/s prompt and 42.4
+decode (73.0 and 42.3), `--act 8` 139.1 and 49.2 (137.3 and 48.0). The same ids in every
+pair. `--gpu-token std` 37.2 and 21.9, `std1` 74.5 and 38.8 (this AIL changes no GPU code).
 
 cd55092 is the Mac run of 2026-12-01 (about 10 AM ET) on AIL d0b28465e (the tree of seed
 12.01c), the tree of pull request 70: best of 3 (the 792-token rows the better of 2), drafts
@@ -136,8 +144,11 @@ Q4_0 file in the same run: decode 12.4 and 18.6 tok/s, prompt 18.7 and 28.4.
 ## Mac (M2, 8 GB), the other engines
 
 `./run.sh bench MODEL_DIR 96`, 161-token prompt, median of 3 cold runs, 2026-11-29.
-mlx-lm 0.32.2 runs the same MLX 4-bit directory; llama.cpp 1.0.0 (Homebrew) runs the
-Q4_K_M file.
+mlx-lm 0.32.2 runs the same MLX 4-bit directory; llama.cpp 1.0.0 (Homebrew, build 12359, commit
+b1b770d90) runs the Q4_K_M file of the public base model (1,117,320,768 bytes; no GGUF of the
+trained model exists): `llama-cli -m FILE -p PROMPT -n 96 --temp 0 -ngl 0` and `-ngl 99`, with
+`-no-cnv --no-warmup`, no `-t` (its default threads), a fresh process each run, decode at
+context positions 161 to 257. The raw GPU run: 1.43 ms a prompt token, 13.40 ms a decode token.
 
 AIL 33eb3bfa7 changed the f32 profile's sums to trees (ADR 1417, 1419); `--gpu-token` follows them since b1c7197. The
 `--gpu-token` rows below give the seed 30a readings and, after them, those of 7d2fb91 on AIL 2b130fc39 (2026-12-01).
