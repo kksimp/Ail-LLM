@@ -301,7 +301,8 @@ most 0.005 apart (`--act 8` in the same run: 6 of 12, 724 of 1,052, 0.26 to 0.40
 ## Task shape knobs (timing only, same bits)
 
 `AIL_LLM_TASKS=N` sets the rows a task of each product's parallel loop takes (`0`: 128),
-`AIL_LLM_TASKS=w` one contiguous run of rows a worker of the pool, and `AIL_LLM_FUSE=1`
+`AIL_LLM_TASKS=w` one contiguous run of rows a worker of the pool (`wN`: a run for each
+of N workers, as the main model gets beside a helper on its own task), and `AIL_LLM_FUSE=1`
 runs a one-token step's gate, up, SwiGLU and the packing of down's input as one parallel
 region (needs `w` or 512: with 128-row tasks it is slower); passes of several tokens
 always do (`mlp_k`, 128 rows of gate and of up a task). Where AIL's fused kernels run
@@ -442,6 +443,58 @@ fed keeps its place; the others are followed as the model chooses, for their rec
 runs (`draftbench.py --save DIR`) with no model; `AIL_LLM_FORMS=0` (testing only) turns
 the form's guesses off.
 
+## A helper model drafts (`--helper MODEL_DIR`)
+
+`--helper MODEL_DIR` loads a second, smaller model with the main model's tokenizer (its
+vocabulary must be the same size) and its own KV cache ([src/llm/helper.ail](src/llm/helper.ail)).
+Where repeats and the form offer no draft worth a pass, the helper runs greedily ahead of
+the exact prefix, up to `--helper-k` tokens (default 8), stopping before a token whose
+probability under the helper is below `--helper-p` (default 0.5); the main model feeds the
+tokens in one multi-token pass and keeps the ones it chooses itself, exactly as it verifies
+drafts from repeats. The helper only proposes, so the output ids are those of plain
+decoding (`--no-lookup`), greedy or sampled with a seed (`./run.sh samebits` checks a tiny
+pair whose helper is right and one whose helper is mostly wrong, in turn and on its own
+task, exact and `--act 8`). How many of its tokens to feed is the expected gain of the
+other drafts, with each token's chance taken from its probability through a record by
+bucket that starts from measured precisions and learns from every draft (`helper record:`
+on stderr, `bucket:chosen/tested`). The helper reads the prompt once before generation
+(a token at a time: see below), keeps the tokens it ran ahead, and after a refusal is cut
+back to the agreeing prefix and fed the corrected token. `--helper-act 8|exact` sets its
+activations (default 8: it is not the judge). stderr's `helper:` line gives proposals,
+tokens drafted and chosen, main passes for the tokens, the main model's time in passes and
+the helper's time apart.
+
+The engine is the `Drafter` trait (`propose` after an exact prefix, `accept`, `reset`), so
+a helper on another unit can replace the CPU one without touching the policy. On the CPU it
+shares the main model's cores: **on one device the gain is small or negative by design**;
+the point is exactness and the passes a token. `--helper-threads N` runs the helper on its
+own task with `N` pool workers (the main model's products keep the others), drafting on after
+each pass's tokens while the pass runs; the main model takes what it has ready and waits up
+to two of its token times for one token when it has fallen behind.
+
+On 4 x86-64 cloud cores, a 1.5B 4-bit main model and its 0.5B sibling, five fresh-text chat
+prompts, 100 tokens each (every run's ids equal to `--no-lookup`):
+
+| | tokens a main pass | tok/s | main model's time a token |
+|---|---|---|---|
+| exact, plain | 1.01 | 19.5-20.1 | 50 ms |
+| exact, helper in turn | 2.79-2.82 | 13.7-13.9 | 40-41 ms (1.22-1.24 times) |
+| exact, helper on its own task, 3 + 1 workers | 1.44 | 14.5 | 62 ms |
+| `--act 8`, plain | 1.01 | 24.2-24.6 | 41 ms |
+| `--act 8`, helper in turn | 3.16-3.23 | 16.5-16.9 | 29-30 ms (1.40-1.45 times) |
+| `--act 8`, helper on its own task, 3 + 1 workers | 1.18 | 15.5 | 55 ms |
+
+The helper costs 0.45 of an exact main step a token on the same cores (it is a third of the
+main model's bytes, but its 151,936-row head and fixed costs a layer weigh more), and a pass
+of 3 / 5 tokens costs 2.65 / 3.85 steps here, so in turn it loses; on its own task one
+worker's token (44 ms) is not faster than three workers' main step (59 ms), so it seldom
+gets ahead. A helper whose time is off the main model's path (a Neural Engine, a GPU, a far
+smaller model) keeps the main-model column: 1.2 to 1.45 times here, more where a pass's
+extra tokens cost less. At this AIL a pass of several tokens over a matrix whose rows hold a
+number of groups that is not a multiple of four (the helper's 896 columns in groups of 64)
+takes the kernel's slow per-row path (a 56-token prompt block took 57 s), so the helper is
+fed one token at a time.
+
 ## Memo files
 
 `--memo FILE` keeps a file of greedy continuations: for each token prefix a run has seen,
@@ -537,6 +590,7 @@ src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved c
 src/llm/ahead.ail      work ahead while idle: continue the last answer, prefetch the accepted one
 src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256
 src/llm/spec.ail       drafts: guessed tokens fed as a block, kept while the model agrees
+src/llm/helper.ail     a helper model's drafts: the Drafter trait, the CPU engine, the helper on its own task
 src/llm/memo.ail       memo files: greedy continuations by a chain hash of the prefix, any machine
 src/llm/tok.ail        byte-level BPE tokenizer: pre-tokenizer, BPE over token ids
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
