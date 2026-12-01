@@ -94,8 +94,10 @@ PRIOR_WEIGHT := 32
 FORM_PRIOR := [0, 0, 50, 40, 60, 80]
 
 ## The classes counted in `Generation.by_drafted`: forms.ail's, then a caller's draft.
-pub SOURCES := ["repeat", "copy", "skeleton", "hole", "indent", "format", "caller"]
+## `helper`: a helper model's draft (helper.ail).
+pub SOURCES := ["repeat", "copy", "skeleton", "hole", "indent", "format", "caller", "helper"]
 CLS_CALLER := 6
+pub CLS_HELPER := 7
 COPY_WEIGHT := 256
 KEEP := 15
 
@@ -655,6 +657,12 @@ struct Spec
     t_cls int
     by_drafted List[int]
     by_accepted List[int]
+    ## The helper model (helper.ail; no engine: none), the exact prefix it
+    ## drafts after (the prompt and every chosen token; kept with a helper
+    ## only), and the helper's probabilities of the drafted tokens in flight.
+    helper Helper
+    hseq List[int]
+    hprobs List[int]
 
 ## A guess not fed, followed as the model chooses: its tokens, how many were
 ## chosen, whether one was refused, its class.
@@ -727,6 +735,9 @@ fn new_spec(o GenOpts, prompt List[int], tk Tokenizer?) Spec
         t_cls: -1,
         by_drafted: [0 for _ in 0..SOURCES.len()],
         by_accepted: [0 for _ in 0..SOURCES.len()],
+        helper: o.helper,
+        hseq: if o.helper.eng.is_empty() then [] else prompt,
+        hprobs: [],
     )
 
 ## The source `src` of a lookup draft.
@@ -952,6 +963,8 @@ fn Spec.take(mut self, nxt int) bool
     self.n_out += 1
     if self.lookup
         self.hist.add(nxt)
+    if not self.helper.eng.is_empty()
+        self.hseq.push(nxt)
     if tk := self.tk
         self.forms.see(nxt, token_bytes(tk, nxt), true)
     for mut a in self.alts
@@ -997,6 +1010,9 @@ fn Spec.record(mut self, c int, at int, miss bool)
 ## what a budgeted pass gained, and adapts the next block's size.
 fn Spec.reset(mut self)
     self.follow_src = -1
+    if self.t_cls == CLS_HELPER and not self.toks.is_empty()
+        note_helper(self.helper.rec, self.hprobs, self.at)
+    self.hprobs = []
     if self.flight > 0
         if self.flight_form
             self.net_form += 100 * (1 + self.at) - self.flight
@@ -1150,10 +1166,71 @@ fn Spec.feed(mut self, m Model, mut c Cache, nxt int, left int) List[float]
 ## from the head's one-lane pick (`head_pick`, `heads_pick`) where the head
 ## allows it.
 fn Spec.feed_next(mut self, m Model, mut c Cache, nxt int, left int, pick bool) Next
-    if self.lookup
+    self.feed_linked(m, mut c, nxt, left, pick, [])
+
+## `feed_next` with the link to a helper on its own task (`link`, one or
+## none; `generate_after`).
+fn Spec.feed_linked(
+    mut self,
+    m Model,
+    mut c Cache,
+    nxt int,
+    left int,
+    pick bool,
+    link List[Shared],
+) Next
+    helped := not self.helper.eng.is_empty()
+    if self.lookup or helped
         start_costs(m, pick)
-    d, short := self.plan(left, m.costs, m.act8)
+    mut d, short := self.plan(left, m.costs, m.act8)
+    if helped and short and d.is_empty() and left > 1
+        d = self.helper_draft(m, left, link)
     self.count(1 + d.len())
+    # A helper on its own task drafts on after this pass's tokens while the
+    # pass runs, as if every drafted token is chosen.
+    for sh in link
+        self.helper.rec.ahead_runs += 1
+        sh.aim(self.hseq.concat(d))
+    self.pass(m, mut c, nxt, d, short, pick)
+
+## Drafts from the helper model after the exact prefix (`hseq`): its
+## proposal, fed as far as the expected gain says, each token's chance from
+## its probability as the record calibrates it (`HelperRecord.chance`).
+fn Spec.helper_draft(mut self, m Model, left int, link List[Shared]) List[int]
+    h := self.helper
+    t0 := time.mono_ns()
+    # On its own task the helper's proposal is taken as far as it has got.
+    p := if link.is_empty() then h.eng[0].propose(
+        self.hseq,
+        h.k,
+        h.min_p,
+        Atomic(false),
+    ) else link[0].ready(self.hseq)
+    h.rec.wait_ns += time.mono_ns() - t0
+    h.rec.asked += 1
+    h.rec.proposed += p.toks.len()
+    cap := (if m.act8 then SHORT_MAX8 else SHORT_MAX) - 1
+    avail := p.toks.len().min(cap).min(left - 1)
+    mut best := 0
+    mut best_r := GAIN_MIN.to_float() / 100.0
+    mut e := 1.0
+    mut pk := 1.0
+    for d in 1..avail + 1
+        pk *= h.rec.chance(p.probs[d - 1]).to_float() / 100.0
+        e += pk
+        r := e * 100.0 / pass_cost(m.costs, 1 + d, m.act8).to_float()
+        if r > best_r
+            best = d
+            best_r = r
+    if best == 0
+        return []
+    self.t_cls = CLS_HELPER
+    self.src = -1
+    self.hprobs = p.probs[..best]
+    self.choose(p.toks, best)
+
+## One pass of the main model: `nxt` alone, or with the draft `d` behind it.
+fn Spec.pass(mut self, m Model, mut c Cache, nxt int, d List[int], short bool, pick bool) Next
     t0 := time.mono_ns()
     if d.is_empty()
         x := step_hidden(m, mut c, nxt)
@@ -1162,6 +1239,7 @@ fn Spec.feed_next(mut self, m Model, mut c Cache, nxt int, left int, pick bool) 
             tok: -1,
         )
         note_pass(m.costs, 1, m.act8, time.mono_ns() - t0)
+        self.helper.rec.main_ns += time.mono_ns() - t0
         return out
     # A draft from repeats rides in the lanes of one pass over the weights
     # (`steps_hidden`); a caller's long draft goes through a block.
@@ -1188,6 +1266,7 @@ fn Spec.feed_next(mut self, m Model, mut c Cache, nxt int, left int, pick bool) 
         # whole pass: not a time of its size.
         if not pick or self.picks.all(|p| p >= 0)
             note_pass(m.costs, 1 + d.len(), m.act8, time.mono_ns() - t0)
+        self.helper.rec.main_ns += time.mono_ns() - t0
         return out
     self.hidden = hs
     if pick
@@ -1320,6 +1399,7 @@ fn replay_costs(
         known: [],
         known_eos: false,
         template: no_template(),
+        helper: no_helper(),
     )
     # The prompt holds a line the output copies with one token replaced.
     prompt := [50, 51, 52, 10, 11, 12, 13, 14, 15, 16, 17, 99]
@@ -1368,6 +1448,7 @@ fn test_opts() GenOpts
         known: [],
         known_eos: false,
         template: no_template(),
+        helper: no_helper(),
     )
 
 @test fn draft_len_follows_the_expected_gain()
