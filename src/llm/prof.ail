@@ -1,0 +1,229 @@
+use std.task
+use std.time
+
+# `ail-llm stages`: one decode step timed by stage on the pool as it is
+# (AIL_THREADS), for finding what keeps a token from scaling with threads:
+# the products of each kind of matrix, their packing, attention, norms and
+# the head, with each product's bytes and its rate against the same product
+# with its weights in the cache.
+
+## The stages of `stage_step`, in order.
+TOKEN_STAGES := [
+    "setup",
+    "norms",
+    "pack",
+    "q,k,v",
+    "rope",
+    "kv",
+    "attention",
+    "o",
+    "residual",
+    "gate,up",
+    "swiglu",
+    "down",
+    "head pack",
+    "head",
+]
+
+S_SETUP := 0
+S_NORM := 1
+S_PACK := 2
+S_QKV := 3
+S_ROPE := 4
+S_KV := 5
+S_ATT := 6
+S_O := 7
+S_RES := 8
+S_GU := 9
+S_ACT := 10
+S_DOWN := 11
+S_HPACK := 12
+S_HEAD := 13
+
+## The bytes of weights, scales and biases one product of `m` reads.
+fn qlin_bytes(m QLin) int
+    m.rows * (m.cols * m.bits / 8 + 4 * (m.cols / m.group))
+
+## `ms` times `x` as `matvecs` runs it for MLX layers, with the packing
+## timed apart from the products (stage `s`).
+fn timed_matvecs(
+    m Model,
+    ms List[QLin],
+    x List[float],
+    s int,
+    sp int,
+    mut ns List[int],
+) List[List[float]]
+    mut t := time.mono_ns()
+    m0 := ms[0]
+    xs := group_sums(x, m0.group)
+    p := pack(x, m0)
+    t = lap(mut ns, sp, t)
+    mut total := 0
+    for q in ms
+        total += q.rows
+    out := split_1(products_1(m.d, ms, m.bf, p, xs, total), ms)
+    _ := lap(mut ns, s, t)
+    out
+
+## `layer_fwd` with every stage timed into `ns` (MLX 4-bit layers, the
+## split MLP: the same calls, so the same bits; `stage_step` checks).
+fn stage_layer(
+    m Model,
+    l Layer,
+    x List[float],
+    mut kv List[ref KvBlock],
+    pos int,
+    cs List[float],
+    sn List[float],
+    mut ns List[int],
+) List[float]
+    cfg := m.cfg
+    mut t := time.mono_ns()
+    h := rms(x, l.ln1, cfg.eps)
+    _ := lap(mut ns, S_NORM, t)
+    qkv := timed_matvecs(m, [l.q, l.k, l.v], h, S_QKV, S_PACK, mut ns)
+    t = time.mono_ns()
+    mut q := qkv[0]
+    mut k := qkv[1]
+    v := qkv[2]
+    rope(mut q, cfg.n_heads, cfg.hd, cs, sn)
+    rope(mut k, cfg.n_kv, cfg.hd, cs, sn)
+    t = lap(mut ns, S_ROPE, t)
+    kv_push(mut kv, k, v, cfg.n_kv * cfg.hd, m.kv_f16)
+    t = lap(mut ns, S_KV, t)
+    att := attention(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd)
+    _ := lap(mut ns, S_ATT, t)
+    o := timed_matvecs(m, [l.o], att, S_O, S_PACK, mut ns)[0]
+    t = time.mono_ns()
+    x2 := [x[i] + o[i] for i in 0..cfg.dim]
+    t = lap(mut ns, S_RES, t)
+    h2 := rms(x2, l.ln2, cfg.eps)
+    _ := lap(mut ns, S_NORM, t)
+    if mlp_fusable(m, l)
+        t = time.mono_ns()
+        dn := mlp_fused(m, l, h2)
+        t = lap(mut ns, S_GU, t)
+        out := [x2[i] + dn[i] for i in 0..cfg.dim]
+        _ := lap(mut ns, S_RES, t)
+        return out
+    gu := timed_matvecs(m, [l.gate, l.up], h2, S_GU, S_PACK, mut ns)
+    t = time.mono_ns()
+    g := gu[0]
+    u := gu[1]
+    a := [
+        swiglu(g, u, c * cfg.ffn / ACT_PARTS, (c + 1) * cfg.ffn / ACT_PARTS) par
+        for c in 0..ACT_PARTS
+    ].flatten()
+    _ := lap(mut ns, S_ACT, t)
+    dn := timed_matvecs(m, [l.down], a, S_DOWN, S_PACK, mut ns)[0]
+    t = time.mono_ns()
+    out := [x2[i] + dn[i] for i in 0..cfg.dim]
+    _ := lap(mut ns, S_RES, t)
+    out
+
+## One decode step by stage (`cpu_step_hidden` and `head_logits`, or the
+## greedy pick with `pick`), its logits or pick as the step's.
+fn stage_step(m Model, mut c Cache, tok int, pick bool, mut ns List[int]) List[float]
+    mut t := time.mono_ns()
+    pos := c.pos
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    mut x := dequant_row(m.d, m.embed, m.bf, tok)
+    _ := lap(mut ns, S_SETUP, t)
+    for li in 0..m.cfg.n_layers
+        x = stage_layer(m, m.layers[li], x, mut c.kv[li], pos, cs, sn, mut ns)
+    c.pos += 1
+    t = time.mono_ns()
+    xn := rms(x, m.norm, m.cfg.eps)
+    t = lap(mut ns, S_HPACK, t)
+    if pick
+        y := [head_pick(m, x).to_float()]
+        _ := lap(mut ns, S_HEAD, t)
+        return y
+    timed_matvecs(m, [m.head], xn, S_HEAD, S_HPACK, mut ns)[0]
+
+## `ail-llm stages MODEL [--act 8] [REPS] [--at N]`: `reps` decode steps at
+## position `at` (a prompt of made-up ids first) timed by stage, the median
+## of each stage over the steps; then each product kind's rate in the real
+## step (weights from memory, as a token meets them) against the same
+## product of layer 0 repeated (weights in the cache), and the bytes of
+## weights a token reads.
+pub fn bench_stages(m Model, reps int, ids List[int], pick bool) List[str]
+    mut c := new_cache(m)
+    mut p0 := 0
+    mut hs := List[List[float]]()
+    while p0 < ids.len()
+        p1 := ids.len().min(p0 + 64)
+        hs = prefill_hidden(m, mut c, ids[p0..p1])
+        p0 = p1
+    # The token greedy decoding feeds next, so the head sees a real input.
+    tok := head_pick(m, hs[hs.len() - 1])
+    pos := c.pos
+    ns0 := TOKEN_STAGES.len()
+    mut all := [List[int]() for _s in 0..ns0]
+    mut whole := List[int]()
+    mut plain := List[int]()
+    mut same := true
+    mut cpu := 0
+    mut ctx := 0
+    for _r in 0..reps
+        # The plain step, then the timed one: the same output.
+        t0 := time.mono_ns()
+        want := if pick then [head_pick(m, step_hidden(m, mut c, tok)).to_float()] else step(m, mut c, tok)
+        plain.push(time.mono_ns() - t0)
+        truncate(mut c, pos)
+        mut ns := [0 for _s in 0..ns0]
+        c0 := time.cpu_ms()
+        x0 := ctx_switches()
+        t1 := time.mono_ns()
+        got := stage_step(m, mut c, tok, pick, mut ns)
+        whole.push(time.mono_ns() - t1)
+        cpu += time.cpu_ms() - c0
+        ctx += ctx_switches() - x0
+        truncate(mut c, pos)
+        if got != want
+            same = false
+        for s in 0..ns0
+            all[s].push(ns[s])
+    mut lines := ["stages of one step at position {pos}, {task.threads()} threads, median of {reps} (us); timed output as the plain step's: {same}"]
+    mut sum := 0
+    for s in 0..ns0
+        v := median_of(all[s])
+        sum += v
+        lines.push("  {TOKEN_STAGES[s]}: {v / 1000}")
+    lines.push("  sum of stages {sum / 1000}; timed step {median_of(whole) / 1000}; plain step {median_of(plain) / 1000}; cpu {cpu * 1000 / reps} us a step; voluntary switches {ctx / reps} a step")
+    # Bytes a token reads and the rate of each kind.
+    l := m.layers[0]
+    nl := m.cfg.n_layers
+    kinds := [[l.q, l.k, l.v], [l.o], [l.gate, l.up], [l.down], [m.head]]
+    names := ["q,k,v", "o", "gate,up", "down", "head (full)"]
+    stg := [S_QKV, S_O, S_GU, S_DOWN, S_HEAD]
+    x := [(0.37 * i.to_float()).sin() * (1.0 + (i % 7).to_float()) for i in 0..m.cfg.dim]
+    a := [(0.11 * i.to_float()).cos() for i in 0..m.cfg.ffn]
+    mut tb := 0
+    lines.push("product kind: bytes a token; in the step us and GB/s; layer 0 repeated (in cache) us and GB/s")
+    for k in 0..kinds.len()
+        ms := kinds[k]
+        mut b := 0
+        for q in ms
+            b += qlin_bytes(q)
+        per := if k == 4 then 1 else nl
+        tb += b * per
+        inp := if k == 3 then a else x
+        mut best := 1000000000000
+        for _r in 0..reps
+            t0 := time.mono_ns()
+            y := matvecs(m.d, ms, m.bf, inp)
+            if y.len() > 0
+                best = best.min(time.mono_ns() - t0)
+        st := median_of(all[stg[k]])
+        mut line := "  {names[k]}: {b * per / 1000000} MB"
+        if not (k == 4 and pick)
+            line = "{line}; step {st / 1000} us, {b * per / st.max(1)} GB/s"
+        lines.push("{line}; cache {best * per / 1000} us, {b / best.max(1)} GB/s")
+    lines.push("weights a token reads: {tb / 1000000} MB (the head once, full)")
+    lines
+
+fn median_of(xs List[int]) int
+    xs.sorted()[xs.len() / 2]
