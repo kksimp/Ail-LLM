@@ -185,9 +185,11 @@ this prompt; which change did it was not measured.
 
 ## `--gpu-token std` and `std1`: AIL's `std.gpu.token` (lane gstd)
 
-Lane gstd, 2026-12-01, AIL pull request 1986 (6265e2bb0, not merged; `.ail-version` names
-2b130fc39, which has neither the module nor the correction's kernel arguments, so this branch
-builds and runs only with `AIL=` set to an AIL that has the PR). Code:
+Lane gstd, 2026-12-01, written against AIL pull request 1986 at 6265e2bb0; the module is on AIL
+main since 61d60d92a, which `.ail-version` names. On the M2 (Metal) both forms give the CPU twin's
+logits bit for bit: a token is 57.6 ms with three digits and 38.8 ms with one (17.4 and 25.8 tok/s),
+the speed of the `f32-fused` and `f32` forms (58.4 and 38.7 ms); prompts go a step a token (17 and
+26 tok/s against 37 and 82 for the blocks). Code:
 [src/llm/gstd.ail](../src/llm/gstd.ail).
 
 **What the forms are.** `std` and `std1` run a decode token through AIL's own decoder,
