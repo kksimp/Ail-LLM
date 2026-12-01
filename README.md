@@ -465,35 +465,35 @@ tokens drafted and chosen, main passes for the tokens, the main model's time in 
 the helper's time apart.
 
 The engine is the `Drafter` trait (`propose` after an exact prefix, `accept`, `reset`), so
-a helper on another unit can replace the CPU one without touching the policy. On the CPU it
-shares the main model's cores: **on one device the gain is small or negative by design**;
-the point is exactness and the passes a token. `--helper-threads N` runs the helper on its
-own task with `N` pool workers (the main model's products keep the others), drafting on after
-each pass's tokens while the pass runs; the main model takes what it has ready and waits up
-to two of its token times for one token when it has fallen behind.
+a helper on another unit can replace the CPU one without touching the policy.
 
-On 4 x86-64 cloud cores, a 1.5B 4-bit main model and its 0.5B sibling, five fresh-text chat
-prompts, 100 tokens each (every run's ids equal to `--no-lookup`):
+**Placement.** The helper runs only on a unit the main model does not use. At start
+`--helper` tries, in order, a neural engine (not available until AIL has `std.neural`), a
+separate GPU (no engine yet), then spare CPU cores: the cores AIL's pool may use minus the
+main model's workers (`--threads N`, default all). With spare cores the helper runs on its
+own task on them, loading and owning its model there, drafting on after each pass's tokens
+while the pass runs. With none, stderr says so in one line and decoding goes on without a
+helper, at no cost (the helper is not loaded). `--helper-force` runs it on the main model's
+cores anyway: in turn, or `--helper-threads N` workers taken from the pool (for tests).
 
-| | tokens a main pass | tok/s | main model's time a token |
-|---|---|---|---|
-| exact, plain | 1.01 | 19.5-20.1 | 50 ms |
-| exact, helper in turn | 2.79-2.82 | 13.7-13.9 | 40-41 ms (1.22-1.24 times) |
-| exact, helper on its own task, 3 + 1 workers | 1.44 | 14.5 | 62 ms |
-| `--act 8`, plain | 1.01 | 24.2-24.6 | 41 ms |
-| `--act 8`, helper in turn | 3.16-3.23 | 16.5-16.9 | 29-30 ms (1.40-1.45 times) |
-| `--act 8`, helper on its own task, 3 + 1 workers | 1.18 | 15.5 | 55 ms |
+**Self-check.** Over each window of 48 output tokens with the helper on, the wall-clock time
+is set against what plain decoding would take (the median one-token pass); a gain under 1.0
+turns the helper off for 192 tokens, then it tries again (`self-check:` on stderr).
 
-The helper costs 0.45 of an exact main step a token on the same cores (it is a third of the
-main model's bytes, but its 151,936-row head and fixed costs a layer weigh more), and a pass
-of 3 / 5 tokens costs 2.65 / 3.85 steps here, so in turn it loses; on its own task one
-worker's token (44 ms) is not faster than three workers' main step (59 ms), so it seldom
-gets ahead. A helper whose time is off the main model's path (a Neural Engine, a GPU, a far
-smaller model) keeps the main-model column: 1.2 to 1.45 times here, more where a pass's
-extra tokens cost less. At this AIL a pass of several tokens over a matrix whose rows hold a
-number of groups that is not a multiple of four (the helper's 896 columns in groups of 64)
-takes the kernel's slow per-row path (a 56-token prompt block took 57 s), so the helper is
-fed one token at a time.
+**Padded rows.** The helper's matrices are copied with each row padded to a multiple of four
+groups of 64 (zero weights, scales and biases; the same logits), since rows of 14 groups (896
+inputs) miss AIL's fused one-token and lanes kernels (kksimp/ail#2074). A helper token went
+from 0.55 to 0.39 of a main `--act 8` step on 4 x86-64 cloud cores, and its prompt goes in
+passes (46 tokens in 0.5 s instead of one at a time).
+
+On 4 x86-64 cloud cores, a 1.5B 4-bit main model and its 0.5B sibling, 100 tokens, every
+run's ids equal to `--no-lookup`: in turn (`--helper-force`), a main pass carries 2.8-3.7
+tokens, but the helper's time on the same cores still costs more than it saves (0.85 times
+plain at `--act 8` on a fresh prompt, from 0.69). Beside the main model on its own core
+(`--threads 3`, the box has no truly spare core) the gain is about 1.0. A helper whose time
+is off the main model's path (a neural engine, truly spare cores) gives the main model's
+pass gain: 1.2 (exact) to 1.45 (`--act 8`) times here, more where a pass's extra tokens cost
+less.
 
 ## Memo files
 
