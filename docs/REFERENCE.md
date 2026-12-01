@@ -26,6 +26,20 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
 
+5ffa1f2 (pull request 75) is the Mac run of 2026-12-01 (about 2:30 PM ET) on AIL a0f9fae0f,
+load average 3 to 5: drafts on the GPU (`--gpu-token std`, `std1`: repeats checked in one
+batch behind the chosen token). An edit prompt (four short functions, "add a docstring to
+each"), 160 tokens, the same ids in every run and both forms: `std1` 38.1 tok/s with
+`--no-lookup`, 39.4 with drafts (42 of 50 drafted tokens chosen), 41.5 with
+`AIL_LLM_GPU_DRAFT=4` (63 of 91); `std` 21.4, 22.3 and 21.9. A drafted token adds about 14.5
+ms to a 26 ms step at one digit, so a batch pays little until AIL's batches get cheaper (AIL
+pull request 2056). Fresh text (the 74-token prompt): 38.7 without drafts, 37.2 with (two
+passes of 5 tried, 1 of 8 drafted tokens chosen). Memory of this run (`/usr/bin/time -l`,
+74-token prompt, 64 tokens): `std1` peak resident 2,045 MB and peak footprint 1,405 MB,
+`std` 2,048 and 1,627 MB; the CPU path 963 MB resident and 88 MB footprint exact, 920 and 44
+MB with `--act 8`. Beside a `std1` decode loop a CPU step takes 30.5 ms against 22.4 alone
+and a block of 16 tokens 354 against 275 ms (`blocks MODEL 3`); the GPU loop read 33.6 tok/s.
+
 1c3c906 is the Mac run of 2026-12-01 (about 12:10 PM ET) on AIL a0f9fae0f (the attention
 kernels `mix_f16` and `scores_f16`), against the cd55092 binary run in turn with it: best of
 3, drafts off, threads unset, load average 3 to 4. After the 792-token prompt the decode is
@@ -162,6 +176,8 @@ AIL 33eb3bfa7 changed the f32 profile's sums to trees (ADR 1417, 1419); `--gpu-t
 | llama.cpp, CPU | 100 tok/s | 47.2 tok/s | 2,836 MB |
 | llama.cpp, GPU | 701 tok/s | 74.6 tok/s | 2,101 MB |
 | mlx-lm, GPU | 621 tok/s | 83.0 tok/s | 1,209 MB |
+| ail-llm, `--gpu-token std1` (5ffa1f2, 74-token prompt) | 74.5 tok/s | 38.7 tok/s | 2,045 MB |
+| ail-llm, `--gpu-token std` (5ffa1f2, 74-token prompt) | 37.2 tok/s | 21.9 tok/s | 2,048 MB |
 
 The ail-llm rows are the 29cc04d generation runs above (792-token prompt), not the bench
 script; the other engines were not re-run.
