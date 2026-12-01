@@ -14,10 +14,10 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 
 | | reference | current | change |
 |---|---|---|---|
-| decode, exact | 11.1 tok/s | 21.7 tok/s (e4d58b5) | +95% |
-| decode, `--act 8` | 18.8 tok/s | 41.3 tok/s (e4d58b5) | +120% |
-| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 43.4 tok/s (e4d58b5) | +61% |
-| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 87.6 tok/s (e4d58b5) | +155% |
+| decode, exact | 11.1 tok/s | 42.8 tok/s (65041d8) | +286% |
+| decode, `--act 8` | 18.8 tok/s | 47.5 tok/s (65041d8) | +153% |
+| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 71.6 tok/s (65041d8, 74 tokens) | +165% |
+| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 136.5 tok/s (65041d8, 74 tokens) | +297% |
 | prompt of 750 to 820 tokens, exact | 29.9 tok/s | 30.9 tok/s (7d2fb91) | +3% |
 | prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 75.0 tok/s (7d2fb91) | +99% |
 | products of one token, exact | 72 ms | 39 ms (485852b) | -46% |
@@ -26,12 +26,24 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
 
+65041d8 is the Mac run of 2026-12-01 (about 4:30 AM ET) on AIL 61d60d92a, the tree of pull
+request 68 (ail-llm's products on AIL's fused kernels, the three-plane exact form included):
+best of 3, drafts off, 96 generated tokens, load average 4 to 6. The prompt of this run and
+of e4d58b5 is a 74-token chat prompt (a request for a short Python function), not the
+45-token one of the earlier runs. The model loads in 16 to 20 ms (e4d58b5: 105 to 114 ms).
+On this machine llama.cpp's CPU decode is 47.2 tok/s and its prompt 100 tok/s. With drafts
+(`tools/draftbench`, 120 tokens, 14 prompts): edit prompts decode at 55.5 to 57.9 tok/s
+exact and 82.5 to 86.0 with `--act 8` (1.37 to 1.38 and 1.78 to 1.80 times plain), fix
+prompts 1.12 to 1.35 times, fresh text 0.95 to 1.09; the geometric mean is 1.08 exact and
+1.17 with `--act 8`. A pass of 2, 3, 4, 5 exact tokens costs about 1.9, 2.7, 2.7, 3.7 steps;
+with `--act 8` a pass of 2, 4, 8 costs about 1.8, 2.4, 3.9.
+
 e4d58b5 is the Mac run of 2026-12-01 (about 3:30 AM ET) on AIL 61d60d92a (main after chain 64),
 best of 3, drafts off, the 45-token chat prompt and 96 generated tokens, load average 2 to 4.
 No ail-llm kernel code changed against 7d2fb91: AIL's own `rows_u4i8` paths are the fused
 kernels now, which moves `--act 8` (a whole token 23.1 ms, 4.5 ms of it outside the products;
-exact 56.9 ms and 5.2 ms) and the short prompts; exact decode waits on ail-llm calling the
-fused three-plane form. `--gpu-token` on Metal, 45-token prompt and 64 tokens: `f32-fused`
+exact 56.9 ms and 5.2 ms) and the short prompts; exact decode waited on ail-llm calling the
+fused three-plane form (65041d8). Its prompt is the 74-token one. `--gpu-token` on Metal, 45-token prompt and 64 tokens: `f32-fused`
 35.5 tok/s prompt and 16.7 decode, `f32` 70.8 and 24.8, `std` 17.2 and 17.2, `std1` 25.3 and
 24.9 (the std forms feed a prompt a step a token); all four the same bits as the CPU twin.
 
