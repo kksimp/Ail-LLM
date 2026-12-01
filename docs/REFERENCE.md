@@ -3,8 +3,8 @@
 The fixed baseline every speed report is given against: "current vs reference". The
 reference column is frozen (2026-11-29, commit 505ff6b, AIL c19a10d0) and changes only
 when Kaleb says so; the current column is updated by the pull request that changes a
-number, with the commit it was measured at. All runs are greedy, 8 threads on the Mac and
-4 in the cloud box, the default half-precision KV cache, the 1.5B coder model.
+number, with the commit it was measured at. All runs are greedy, AIL's own thread choice on the Mac (8 in the
+reference column) and 4 in the cloud box, the default half-precision KV cache, the 1.5B coder model.
 
 How to measure: `./build/ail-llm MODEL "PROMPT" -n 96 --chat` prints prompt and generated
 tokens a second (twice, the better one); `./run.sh bench MODEL_DIR 96` adds mlx-lm and
@@ -14,17 +14,33 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 
 | | reference | current | change |
 |---|---|---|---|
-| decode, exact | 11.1 tok/s | 42.8 tok/s (65041d8) | +286% |
-| decode, `--act 8` | 18.8 tok/s | 47.5 tok/s (65041d8) | +153% |
-| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 71.6 tok/s (65041d8, 74 tokens) | +165% |
-| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 136.5 tok/s (65041d8, 74 tokens) | +297% |
-| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 30.9 tok/s (7d2fb91) | +3% |
-| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 75.0 tok/s (7d2fb91) | +99% |
+| decode, exact | 11.1 tok/s | 43.5 tok/s (cd55092) | +292% |
+| decode, `--act 8` | 18.8 tok/s | 48.2 tok/s (cd55092) | +156% |
+| prompt of 38 to 47 tokens, exact | 27.0 tok/s | 72.3 tok/s (cd55092, 74 tokens) | +168% |
+| prompt of 38 to 47 tokens, `--act 8` | 34.4 tok/s | 137.6 tok/s (cd55092, 74 tokens) | +300% |
+| prompt of 750 to 820 tokens, exact | 29.9 tok/s | 63.8 tok/s (cd55092) | +113% |
+| prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 117.1 tok/s (cd55092) | +211% |
 | products of one token, exact | 72 ms | 39 ms (485852b) | -46% |
 | products of one token, `--act 8` | 36 ms | 29 ms (485852b) | -19% |
 | peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | |
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
+
+cd55092 is the Mac run of 2026-12-01 (about 10 AM ET) on AIL d0b28465e (the tree of seed
+12.01c), the tree of pull request 70: best of 3 (the 792-token rows the better of 2), drafts
+off, the 74-token chat prompt and 96 generated tokens, load average 3 to 5. `AIL_THREADS`
+unset is the best setting now: exact decode 43.5 tok/s unset, 43.5 at 4 and 32.0 at 8; `--act 8`
+48.2, 48.5 and 37.9; the exact prompt 72.3 tok/s unset, 62.9 at 4 and 78.2 at 8; the `--act 8`
+prompt 137.6, 137.6 and 131.9. So all 8 threads cost a quarter of the decode speed and give
+the exact prompt 8 %. The 792-token prompt: exact 63.8 tok/s unset, 55.5 at 4, 69.5 at 8;
+`--act 8` 117.1, 113.3, 113.0. `--gpu-token` on Metal, the same prompt and 64 tokens, every
+form the same bits as its CPU twin: `std` 37.1 tok/s prompt and 22.5 decode, `std1` 74.2 and
+38.6, `f32-fused` 36.4 and 20.5, `f32` 72.1 and 34.2 (at 61d60d92a: 17.2, 24.9, 16.7, 24.8
+decode); the std forms feed a prompt through `token.Prefiller` in batches of 64 (a step a
+token before: 17 tok/s). A 792-token prompt reads 34.7 and 21.0 with `std`, 63.0 and 36.2
+with `std1`. A `std` token is 44.7 ms at position 64 and 46.4 at 1023, 43 ms of it the GPU
+run; `std1` 25.0 and 26.6 ms, the same top token as the exact path at 57 of 58 positions
+(`std`: 58 of 58). On this machine llama.cpp's GPU decode is 74.6 tok/s and mlx-lm's 83.0.
 
 65041d8 is the Mac run of 2026-12-01 (about 4:30 AM ET) on AIL 61d60d92a, the tree of pull
 request 68 (ail-llm's products on AIL's fused kernels, the three-plane exact form included):
