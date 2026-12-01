@@ -174,7 +174,8 @@ last token's logits).
 
 | form | largest logit difference, decode tokens | of the largest logit | same top token | prompt blocks, last token |
 |---|---|---|---|---|
-| `fused1` (`f32`) | 2.589 (30a: 2.337, 29h: 3.597) | 0.19 (30a: 0.17) | 56 of 58 (30a: 57); the others at margins of 0.263 and 0.072 | 0.759, same top token |
+| `fused1` (`f32`) and `std1`, with the correction (lane gstd) | 1.038 | 7.5e-2 | 57 of 58; the other at a margin of 0.072 | 0.479, same top token |
+| `fused1` (`f32`) before the correction | 2.589 (30a: 2.337, 29h: 3.597) | 0.19 (30a: 0.17) | 56 of 58 (30a: 57); the others at margins of 0.263 and 0.072 | 0.759, same top token |
 | `fused` | 0.00575 (30a: 0.00545) | 3.0e-4 | 58 of 58 | 0.00181, same top token |
 | `plain` | 0.00622 (30a: 0.00721) | 3.3e-4 | 58 of 58 | 0.00202, same top token |
 
@@ -258,6 +259,13 @@ token as a list with one finite logit), which is how the cloud exercises the gen
   on the CPU reference: `std` 80 of 80 ids equal to the exact path's (ids `c88be6f2e7960e99`,
   as `f32-fused`), `std1` 0 of 80 (ids `58802b07216f5291`, as `f32` now; `f32` was
   `2cb8386edb68b082` before the correction).
+
+- Quality on the real 1.5B model, CPU reference (`AIL_LLM_TOKEN_CPU=1 ail-llm kernels MODEL
+  --gpu-token std1`, the 58-token prompt of the table below): with the correction one digit's
+  largest logit difference from the exact path is 1.038 (7.5e-2 of the largest |logit|; 2.589
+  and 0.19 without it), the same top token at 57 of 58 positions (the other at a margin of
+  0.072), and 0.479 for the prompt's last token, same top token. `std` is `f32-fused`'s numbers.
+- `tools/check.sh` on the 1.5B model: all match (the exact path is unchanged).
 
 Not verified: anything on Metal (the module's upload, `open_decoder`, a `step`, the load check
 on a device, the product's thread layouts), and every time.

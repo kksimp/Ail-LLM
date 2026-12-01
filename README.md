@@ -52,8 +52,9 @@ fastest token plan of seed 30a: 12 dispatches a layer), the KV cache on the devi
 precision, only the token (or, when sampling, the logits) read back. The prompt goes in blocks
 of up to 128 tokens (64 with three digits on a 1.5B model), each block one `run_all` of every
 layer for all its tokens (AIL's `Prefill32`). Its numbers are AIL's f32 profile, **not** the
-exact path's: `f32` packs each product's inputs to one digit (the fastest form, and coarse: on
-the 1.5B model its logits differ from the exact path's by up to a fifth of the largest),
+exact path's: `f32` packs each product's inputs to one digit with AIL's rounding correction
+(the fastest form, and coarse: on the 1.5B model its logits differ from the exact path's by up
+to a thirteenth of the largest),
 `f32-fused` and `f32-plain` to three digits (within 4e-4 of the largest logit; `plain` is the
 slower form of separate ops, for bfloat16 scales that are not all halves). It checks
 two prompt blocks and two tokens at load against the same profile written in AIL on the CPU,
