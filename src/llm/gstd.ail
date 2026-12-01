@@ -18,14 +18,27 @@ use std.time
 # CPU twin of the fused forms (`tok32_cpu` with `fused` and the form's planes),
 # so the load check compares the logits bit for bit.
 
-## The digit planes of `--gpu-token NAME` through std.gpu.token: `std` three
-## (the exact packing), `std1` one (std.gpu.44's packing and correction).
+## The `planes` of `--gpu-token NAME` through std.gpu.token: `std` three (the
+## exact packing), `std1` one (std.gpu.44's packing and correction), and the
+## float modes of std.gpu.52, which are not bit exact: `stdf` 0 (the weights
+## dequantised in registers, `f32` activations, fused multiply-adds, no
+## packing) and `stdh` -1 (the same with half-precision activations).
 pub fn std_planes(name str) int?
     if name == "std"
         return 3
     if name == "std1"
         return 1
+    if name == "stdf"
+        return 0
+    if name == "stdh"
+        return -1
     none
+
+## The digit planes of the CPU twin that stands for std.gpu.token's `planes`:
+## the float modes have no twin of their own and are compared with, and where
+## there is no device replaced by, the three-digit one.
+fn twin_planes(planes int) int
+    if planes <= 0 then 3 else planes
 
 ## The std.gpu.token decoder (`dec`), or `none` where the CPU twin stands in
 ## for it (`AIL_LLM_TOKEN_CPU=1`): the same calls, the twin's numbers.
@@ -34,6 +47,8 @@ pub struct SDev
     ## The batched prompt pass over `dec` (std.gpu.51), batches of up to
     ## `STD_BATCH` tokens.
     pf gtk.Prefiller?
+    ## The decoder's `planes` (`std_planes`).
+    planes int
     dev_name str
     upload_ms int
 
@@ -141,9 +156,26 @@ fn std_open(m Model, planes int, maxn int) SDev ! Fail
     head := qmat(dev, c.dim, [std_part(m, m.head)])?
     dec := gtk.open_decoder(dev, std_cfg(m, planes, maxn), ls, lnf, head) else err
         return gerr(err)
+    # The float modes get no batched pass at this AIL: `open_prefiller` sizes a
+    # buffer by `planes` (0 or -1 there) and traps or fails. Their prompts go a
+    # step a token.
+    if planes <= 0
+        return SDev(
+            dec: dec,
+            pf: none,
+            planes: planes,
+            dev_name: dev.name(),
+            upload_ms: (time.mono_ns() - t0) / 1000000,
+        )
     pf := gtk.open_prefiller(dec, STD_BATCH) else err
         return gerr(err)
-    SDev(dec: dec, pf: pf, dev_name: dev.name(), upload_ms: (time.mono_ns() - t0) / 1000000)
+    SDev(
+        dec: dec,
+        pf: pf,
+        planes: planes,
+        dev_name: dev.name(),
+        upload_ms: (time.mono_ns() - t0) / 1000000,
+    )
 
 ## Token `tok` at position `pos` through std.gpu.token: the embedding on the
 ## CPU (`up`), one `step` (`gpu`: the write, the command buffer, the four
@@ -291,6 +323,10 @@ struct DraftPol
     ## pipelines) and drafts left unfed since the last one.
     passes int
     skipped int
+    ## The time of a pass by its drafted tokens, where one of that size was
+    ## timed (0: not yet): batches are not linear in their size (AIL's
+    ## matrix-unit product starts at 4 tokens).
+    cost List[float]
 
 fn new_draft_pol() DraftPol
     f := (env.get("AIL_LLM_GPU_DRAFT") else "").to_int() else -1
@@ -302,11 +338,13 @@ fn new_draft_pol() DraftPol
         hit: 0,
         passes: 0,
         skipped: 0,
+        cost: [0.0 for _ in 0..STD_DRAFT_MAX + 1],
     )
 
 ## The number of drafted tokens (0 to `avail`) with the most expected tokens
 ## a second: a pass with k drafted tokens costs a step and `more_ns` for each
-## of the k and yields 1 + p + p^2 + .. + p^k tokens, `p` the share of drafted
+## of the k and yields 1 + p + p^2 + .. + p^k tokens (a size already timed costs what it
+## took), `p` the share of drafted
 ## tokens chosen so far among those reached (2 of 3 before any). Before a step
 ## was timed: none. Until a pass was timed, and again after `DRAFT_RETRY`
 ## drafts in a row were left unfed (a cost measured on a busy moment, or text
@@ -329,7 +367,8 @@ fn DraftPol.size(mut self, avail int) int
     for k in 1..top + 1
         pk *= p
         e += pk
-        r := e / (self.step_ns + self.more_ns * k.to_float())
+        c := if self.cost[k] > 0.0 then self.cost[k] else self.step_ns + self.more_ns * k.to_float()
+        r := e / c
         if r > rate
             rate = r
             best = k
@@ -353,6 +392,9 @@ fn DraftPol.note_pass(mut self, k int, a int, ns int)
     self.passes += 1
     if self.passes == 1
         return
+    if k <= STD_DRAFT_MAX
+        self.cost[k] = if self.cost[k]
+            <= 0.0 then ns.to_float() else 0.75 * self.cost[k] + 0.25 * ns.to_float()
     # What each drafted token added to a step; a pass faster than a step still
     # counts a little, so the estimate stays above zero.
     x := ((ns.to_float() - self.step_ns) / k.to_float()).max(0.02 * self.step_ns)
@@ -370,6 +412,7 @@ STD_CHECK_IDS := [1, 2, 3, 4, 5, 6]
 fn sdev_check(m Model, sd SDev, v TokVar) str
     dec := sd.dec else
         return ""
+    exact := sd.planes > 0
     mut kv := new_k32(m)
     mut steps := List[int]()
     for pos in 0..STD_CHECK_IDS.len()
@@ -379,35 +422,66 @@ fn sdev_check(m Model, sd SDev, v TokVar) str
             return "{err}"
         lg := dec.read_logits() else err
             return "{err}"
-        if not same32(lg, want.logits)
+        if exact and not same32(lg, want.logits)
             mut worst := 0.0
             for i in 0..lg.len().min(want.logits.len())
                 worst = worst.max((lg[i] - want.logits[i].to_float()).abs())
             return "the logits differ from the CPU twin's at position {pos} (largest difference {worst:.6}; token {got}, twin {argmax32(want.logits)})"
-        if got != argmax32(want.logits)
+        if exact and got != argmax32(want.logits)
             return "the token differs from the CPU twin's argmax at position {pos} ({got} against {argmax32(want.logits)})"
+        if not exact
+            # A float mode: near the twin, and the token it chose its own argmax.
+            if lg.len() != want.logits.len()
+                return "the device gave {lg.len()} logits, not {want.logits.len()}"
+            mut worst := 0.0
+            mut top := 0.0
+            for i in 0..lg.len()
+                if lg[i].is_nan()
+                    return "a logit is not a number at position {pos}"
+                worst = worst.max((lg[i] - want.logits[i].to_float()).abs())
+                top = top.max(want.logits[i].to_float().abs())
+            if worst > FLOAT_TOL * top
+                return "the logits are far from the three-digit CPU twin's at position {pos} (largest difference {worst:.4} of {top:.4})"
+            if got != argmax(lg)
+                return "the token {got} is not the argmax {argmax(lg)} of the device's logits at position {pos}"
         steps.push(got)
     # The same ids as one batch of the prompt pass from position 0 (it rewrites
-    # the caches): the token after each must be the step's.
+    # the caches): the token after each must be the step's. A float mode's
+    # batches run the one-digit integer product (std.gpu.52), other numbers.
     if pf0 := sd.pf
         mut pf := pf0
         xs := [std_embed(m, STD_CHECK_IDS[i] % m.head.rows) for i in 0..STD_CHECK_IDS.len()]
         got := pf.run(xs, 0, true) else err
             return "{err}"
-        if got != steps
+        if exact and got != steps
             return "the prompt pass's tokens {got} differ from the steps' {steps}"
+        if got.len() != steps.len()
+            return "the prompt pass gave {got.len()} tokens for {steps.len()}"
     ""
+
+## The largest logit difference a float mode may show against the three-digit
+## twin at the load check, as a share of the largest logit: a broken kernel
+## shows far more, the modes' rounding far less.
+FLOAT_TOL := 0.1
 
 ## Turns `--gpu-token std` or `std1` on for `m` (`use_gpu_token`).
 fn use_std_token(mut m Model, name str, planes int) str
-    v := TokVar(name: name, fused: true, planes: planes)
-    digits := if planes
-        == 3 then "three digits" else "one digit with the rounding correction of std.gpu.44"
-    why := std_fits(m, v)
+    v := TokVar(name: name, fused: true, planes: twin_planes(planes))
+    digits := if planes == 3
+        "three digits"
+    elif planes == 1
+        "one digit with the rounding correction of std.gpu.44"
+    elif planes == 0
+        "the float mode of std.gpu.52 (f32 activations)"
+    else
+        "the float mode of std.gpu.52 with half-precision activations"
+    mut why := std_fits(m, v)
+    if why == "" and planes == -1 and m.cfg.group != 64
+        why = "group size {m.cfg.group}: half-precision activations take a group of 64 (std.gpu.52)"
     if why != ""
         return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
     if (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
-        sd := SDev(dec: none, pf: none, dev_name: "", upload_ms: 0)
+        sd := SDev(dec: none, pf: none, planes: planes, dev_name: "", upload_ms: 0)
         m.dtok = DTok(
             var: v,
             g: none,
@@ -415,7 +489,8 @@ fn use_std_token(mut m Model, name str, planes int) str
             st: ref TokState(ids: [], kv: new_k32(m)),
             maxn: TOK_CTX,
         )
-        return "--gpu-token {name}: std.gpu.token's numbers (std.gpu.49, {digits}) on the CPU reference in the device's place, no device (AIL_LLM_TOKEN_CPU=1); not the exact path's numbers"
+        stand := if planes > 0 then "" else " (the three-digit twin stands in for the float mode)"
+        return "--gpu-token {name}: std.gpu.token's numbers (std.gpu.49, {digits}) on the CPU reference in the device's place, no device (AIL_LLM_TOKEN_CPU=1){stand}; not the exact path's numbers"
     sd := std_open(m, planes, TOK_CTX) else err
         return "--gpu-token {name}: not run: {err.msg}; decoding stays on the CPU's exact path"
     bad := sdev_check(m, sd, v)
@@ -424,7 +499,12 @@ fn use_std_token(mut m Model, name str, planes int) str
     m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
     _ := set_bf16_fold(mut m, false, false)
     sf := if m.bf[0x3f80] == 1.0 then "bfloat16" else "half-precision"
-    "--gpu-token {name} on {sd.dev_name} (Metal): AIL's std.gpu.token, {digits}, {sf} scales read as the file holds them, one command buffer a token, uploaded and compiled in {sd.upload_ms} ms; load check: the logits of {STD_CHECK_IDS.len()} positions bit for bit and each token equal to the argmax of ail-llm's CPU twin of the profile, the prompt pass's tokens equal to the steps'; prompts in batches of up to {STD_BATCH} tokens (std.gpu.51); not the exact path's numbers"
+    check := if planes > 0
+        "the logits of {STD_CHECK_IDS.len()} positions bit for bit and each token equal to the argmax of ail-llm's CPU twin of the profile, the prompt pass's tokens equal to the steps'"
+    else
+        "the logits of {STD_CHECK_IDS.len()} positions within {FLOAT_TOL} of the largest logit of ail-llm's three-digit CPU twin, each token the argmax of the device's own logits; not bit exact, no drafts"
+    pr := if planes > 0 then "prompts in batches of up to {STD_BATCH} tokens (std.gpu.51)" else "prompts a step a token"
+    "--gpu-token {name} on {sd.dev_name} (Metal): AIL's std.gpu.token, {digits}, {sf} scales read as the file holds them, uploaded and compiled in {sd.upload_ms} ms; load check: {check}; {pr}; not the exact path's numbers"
 
 ## `ail-llm kernels MODEL --gpu-token std|std1` on the device: the time of a
 ## greedy token (embedding, `step`) and of one with every logit read back at
@@ -435,7 +515,7 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
     _dec := sd.dec else
         return ["std token on the device: not run (the CPU reference runs in its place)"]
     c := m.cfg
-    mut lines := ["std token ({dt.var.name}, {dt.var.planes} digit planes) on {sd.dev_name}: one command buffer a token, {12 * c.n_layers + 3} jobs (12 a layer and 3 for the head, std.gpu.token), uploaded and compiled in {sd.upload_ms} ms"]
+    mut lines := ["std token ({dt.var.name}, {dt.var.planes} digit planes) on {sd.dev_name}: std.gpu.token's jobs, uploaded and compiled in {sd.upload_ms} ms"]
     for pos in [64, 255, 1023]
         if pos >= dt.maxn
             continue
@@ -585,7 +665,7 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
     for name in ["std", "std1"]
         planes := std_planes(name) else 3
         v := TokVar(name: name, fused: true, planes: planes)
-        sd := SDev(dec: none, pf: none, dev_name: "", upload_ms: 0)
+        sd := SDev(dec: none, pf: none, planes: planes, dev_name: "", upload_ms: 0)
         dt := DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 32)
         r0 := tok_feed(m, dt, first, 2) else err
             assert_eq(err.msg, "")
