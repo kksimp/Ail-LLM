@@ -186,8 +186,9 @@ this prompt; which change did it was not measured.
 
 ## `--gpu-token std` and `std1`: AIL's `std.gpu.token` (lane gstd)
 
-Lane gstd, 2026-12-01, AIL pull request 1986 (6265e2bb0, not merged; `.ail-version` still names
-33eb3bfa7, so this branch builds only with `AIL=` set to an AIL that has the PR). Code:
+Lane gstd, 2026-12-01, AIL pull request 1986 (6265e2bb0, not merged; `.ail-version` names
+2b130fc39, which has neither the module nor the correction's kernel arguments, so this branch
+builds and runs only with `AIL=` set to an AIL that has the PR). Code:
 [src/llm/gstd.ail](../src/llm/gstd.ail).
 
 **What the forms are.** `std` and `std1` run a decode token through AIL's own decoder,
