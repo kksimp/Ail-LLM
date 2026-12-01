@@ -105,7 +105,8 @@ mid-generation feeds the ids so far to the CPU's exact path and goes on there.
 
 `tok32_cpu` is the profile written in AIL `f32` over the model's own weights, ported from
 AIL's `tools/gpu/layer/layer.ail` (`tlayer_cpu`, `pack32p`, `matvec32m`, `rms32m`,
-`head_out32`). Its products are AIL's native `rows_u4i8_f32` (`_bf16` for bfloat16 scales,
+`head_out32`). Its products are `rows32_ail`, the fold written out in AIL, while AIL's kernel overwrites the heap on ARM64
+(kksimp/ail issue 1969); the kernel form (`rows32_native`) is AIL's native `rows_u4i8_f32` (`_bf16` for bfloat16 scales,
 type.bytes.50: the integer sums, `fold32_term` and the tree), plus the bias; `rows32_ail` is
 the same written out in AIL and `tok_rows32_native_is_ail` holds the two equal. The RMSNorm's
 mode 1 and the softmax's sum are `decode.tree32`'s tree (`tree32_in`, in place, is held equal to
