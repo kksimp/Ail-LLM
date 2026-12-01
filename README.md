@@ -392,12 +392,11 @@ How much of a guess from repeats to feed is an expected gain: draft `d` tokens w
 `(1 + p + ... + p^d)` beats the cost of a pass of `1 + d` tokens in steps, where `p` comes
 from the match length (a match of 16 tokens is a copy) and the record of recent guesses,
 drafted or not, and the costs are timed on the machine as it runs, from the passes fed
-(a table is only the prior; the costs are cached by model, mode and threads; a size not yet
-timed twice in the run, or not for 64 passes, is weighed 15% cheaper, so a size read too dear is fed and timed
-again; every 64th likely guess left out for dear passes is fed too).
-`AIL_LLM_TIME_PASSES=new` starts from the table, `0` also keeps no cache, `bench` times every
-size up front. Drafts
-from shorter matches may lose at most 2% of the tokens chosen and two steps, net, over a
+(a table is only the prior; the costs are cached by model, mode and threads; a size not
+timed twice in the run, or not for 64 passes, is weighed 15% cheaper, so a size read too
+dear is fed and timed again; every 64th likely guess left out for dear passes is fed too).
+`AIL_LLM_TIME_PASSES=new` starts from the table, `0` also keeps no cache, `bench` times
+every size up front. Drafts from shorter matches may lose at most 2% of the tokens chosen and two steps, net, over a
 generation. `./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]` runs 14 editor
 prompts both ways, checks the ids are identical and prints tok/s, drafted and chosen tokens
 and a load-independent estimate; stderr's `pass sizes:` and `pass costs:` lines show the
