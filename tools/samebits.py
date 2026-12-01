@@ -174,7 +174,7 @@ def main():
                 plain, _ = gen(act + sampling + ["--no-lookup"])
                 for hm in (model, other):
                     for how in ([], ["--helper-threads", "1"], ["--helper-act", "exact"]):
-                        got, _ = gen(act + sampling + ["--helper", hm, "--helper-p", "0"] + how)
+                        got, _ = gen(act + sampling + ["--helper", hm, "--helper-p", "0", "--helper-force"] + how)
                         helped = helped and got == plain
     # The memo file (memo.ail): written by a short run, then trusted (its tokens emitted,
     # the model fed behind them in blocks), then as a draft, then damaged half way.
