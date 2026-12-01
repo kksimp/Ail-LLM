@@ -339,6 +339,12 @@ weights are read in place from the mapped file. What is there:
   one per group of 16 weights, so the inputs are packed in groups of 16 and each group's
   scale (an `i8`, or six bits of Q3_K's 12 packed scale bytes) is applied here. With these,
   the common `Q4_K_M`, `Q5_K_M`, `Q3_K_M` and `Q2_K` files run, read in place.
+- One token's **Q4_K and Q6_K** rows go through AIL's fused `rows_q4_k` and `rows_q6_k`
+  (the sums and the fold in one call, four rows a kernel; three raw digit planes or one
+  `--act 8` plane) where `bytes.rows_fused()` is true (x86-64 with AVX-VNNI, ARM64 with
+  `sdot`); `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so the
+  bits are the same either way. Prompt blocks and passes of several tokens keep the block
+  kernels.
 - **F32** norms and biases.
 - The architecture `qwen2` (the decoder this program runs).
 
