@@ -872,8 +872,25 @@ fn TPlan.pf_product(self, mut ss List[TStep], m TMat, x int, out int, ntok int, 
         mut ss,
         "fold",
         "fold_tok_f32",
-        [pre.sums, m.sc, m.bi, pre.pk.sx, pre.pk.xs, pre.pk.cx, if m.bias >= 0 then m.bias else pre.pk.sx, out],
-        [groups, ntok, m.rows, if m.bias >= 0 then 1 else 0, self.sfmt, pl, gdec.f32_bits(TOK_MID.to_f32())],
+        [
+            pre.sums,
+            m.sc,
+            m.bi,
+            pre.pk.sx,
+            pre.pk.xs,
+            pre.pk.cx,
+            if m.bias >= 0 then m.bias else pre.pk.sx,
+            out,
+        ],
+        [
+            groups,
+            ntok,
+            m.rows,
+            if m.bias >= 0 then 1 else 0,
+            self.sfmt,
+            pl,
+            gdec.f32_bits(TOK_MID.to_f32()),
+        ],
         m.rows * ntok,
         0,
     )
@@ -1714,7 +1731,13 @@ pub fn use_gpu_token(mut m Model, name str) str
     if why != ""
         return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
     if (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
-        m.dtok = DTok(var: v, g: none, sd: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
+        m.dtok = DTok(
+            var: v,
+            g: none,
+            sd: none,
+            st: ref TokState(ids: [], kv: new_k32(m)),
+            maxn: TOK_CTX,
+        )
         # The reference reads the bfloat16 originals: the same values.
         cn := if note.starts_with(" (bfloat16") then " (bfloat16 scales and biases all exactly halves: a device would take them converted)" else note
         return "--gpu-token {name}: the f32 profile ({v.name}) on the CPU reference, no device (AIL_LLM_TOKEN_CPU=1){cn}; not the exact path's numbers"
@@ -1762,8 +1785,12 @@ pub fn tok_want(s SampleOpts, logits_file bool) int
 ## (`tok_feed`). Greedy decoding reads back only the token. The output's tokens
 ## join the device cache. If the device fails, or the output would pass the
 ## device cache, the generation goes on on the CPU's exact path from the ids so
-## far (fed again), and says so on standard error. Drafts, memos and prefix
-## files are not used.
+## far (fed again), and says so on standard error. Memos and prefix files are
+## not used. With `o.lookup`, greedy decoding and a std form (`std`, `std1`),
+## repeats of the prompt and output are drafted as on the CPU (`lookup_top`) and
+## checked in one batch behind the chosen token (`sdev_draft`): the output is
+## that of a step a token, in fewer weight reads when the drafts hold
+## (`DraftPol` sizes them; `AIL_LLM_GPU_DRAFT`).
 pub fn tok_generate_after(
     m Model,
     dt DTok,
@@ -1790,8 +1817,24 @@ pub fn tok_generate_after(
     mut passes := 0
     mut cpu := false
     mut c := new_cache(m)
+    # Drafting: the tokens already known to come next (`ready`), of which the
+    # first `fed` are in the device cache (drafted tokens the model chose).
+    drafting := o.lookup and want == 1 and dt.sd != none
+    mut hist := new_index()
+    if drafting
+        for t in prompt
+            hist.add(t)
+    mut pol := new_draft_pol()
+    mut ready := List[int]()
+    mut fed := 0
+    mut drafted := 0
+    mut accepted := 0
+    mut sizes := [0, 0]
     while out.len() < o.max_tokens
-        nxt := sampler.pick(ls, seen)
+        known := ready.len() > 0
+        nxt := if known then ready[0] else sampler.pick(ls, seen)
+        if known
+            ready = ready[1..]
         if o.eos.contains(nxt)
             finish = Finish.Eos
             break
@@ -1816,9 +1859,49 @@ pub fn tok_generate_after(
         if out.len() == o.max_tokens
             break
         pos := prompt.len() + out.len() - 1
+        if drafting and not cpu
+            hist.add(nxt)
+            if known and fed > 0
+                # A drafted token the model chose: the cache holds it.
+                fed -= 1
+                dt.st.ids.push(nxt)
+                continue
         passes += 1
         if not cpu
+            mut d := List[int]()
+            if drafting
+                room := (o.max_tokens - out.len() - 1).min(dt.maxn - pos - 1).min(STD_BATCH - 1)
+                k := pol.size(room)
+                if k > 0
+                    top := lookup_top(hist, new_index(), k)
+                    if not top.is_empty()
+                        d = top[0].toks
+            if not d.is_empty()
+                if sd := dt.sd
+                    tp := time.mono_ns()
+                    if picks := sdev_draft(m, dt, sd, [nxt].concat(d), pos)
+                        mut a := 0
+                        while a < d.len() and d[a] == picks[a]
+                            a += 1
+                        pol.note_pass(d.len(), a, time.mono_ns() - tp)
+                        dt.st.ids.push(nxt)
+                        ready = picks[0..a + 1]
+                        fed = a
+                        drafted += d.len()
+                        accepted += a
+                        while sizes.len() <= 1 + d.len()
+                            sizes.push(0)
+                        sizes[1 + d.len()] += 1
+                        continue
+                    else err
+                        io.eprint("--gpu-token: {err.msg}; the generation goes on on the CPU's exact path")
+                        cpu = true
+                        ls = feed(m, mut c, prompt.concat(out), false)
+                        continue
+            ts := time.mono_ns()
             if r := dtok_token(m, dt, nxt, pos, want)
+                pol.note_step(time.mono_ns() - ts)
+                sizes[1] += 1
                 dt.st.ids.push(nxt)
                 ls = r.logits
                 continue
@@ -1827,20 +1910,25 @@ pub fn tok_generate_after(
                 cpu = true
                 ls = feed(m, mut c, prompt.concat(out), false)
                 continue
+        sizes[1] += 1
         ls = step(m, mut c, nxt)
     if finish != Finish.Stop and finish != Finish.Cancelled and shown < text.len()
         _ := on_text(bytes.from_list(text[shown..]))
+    mut by_d := [0 for _ in 0..SOURCES.len()]
+    mut by_a := [0 for _ in 0..SOURCES.len()]
+    by_d[0] = drafted
+    by_a[0] = accepted
     Generation(
         ids: out,
         text: bytes.from_list(text).text(),
         finish: finish,
         ms: time.since_ms(t0),
-        drafted: 0,
-        accepted: 0,
+        drafted: drafted,
+        accepted: accepted,
         passes: passes,
-        sizes: [0, passes],
-        by_drafted: [0 for _ in 0..SOURCES.len()],
-        by_accepted: [0 for _ in 0..SOURCES.len()],
+        sizes: sizes,
+        by_drafted: by_d,
+        by_accepted: by_a,
     )
 
 # ---- `ail-llm kernels --gpu-token` ----
@@ -2477,7 +2565,13 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
             return
         got, kept := r1
         assert_eq(kept, first.len() + 3)
-        fresh := DTok(var: v, g: none, sd: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 64)
+        fresh := DTok(
+            var: v,
+            g: none,
+            sd: none,
+            st: ref TokState(ids: [], kv: new_k32(m)),
+            maxn: 64,
+        )
         r2 := tok_feed(m, fresh, ids, 2) else err
             assert_eq(err.msg, "")
             return
