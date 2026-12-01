@@ -30,6 +30,8 @@ architectures, the server and speed work come next; Windows comes last.
 ./run.sh replay                                  # the f32 token's and prompt blocks' plans through AIL's kernels as C++ (any host)
 ```
 
+`run.sh` leaves `AIL_THREADS` alone: on macOS AIL's pool stays on the performance cores by itself.
+
 `--gpu-head exact` (also `serve ... --gpu-head exact`) runs the output head's 4-bit product
 on the GPU through AIL's own kernels only (`std.gpu`: the `block_u4i8` integer kernel and the
 binary64 `fold` of `std.gpu.decode`), so it runs on Metal (macOS) and on Vulkan (Linux) alike:
@@ -292,11 +294,17 @@ most 0.005 apart (`--act 8` in the same run: 6 of 12, 724 of 1,052, 0.26 to 0.40
 
 ## Task shape knobs (timing only, same bits)
 
-`AIL_LLM_TASKS=N` sets the rows a task of each product's parallel loop takes (default
-128), `AIL_LLM_TASKS=w` one contiguous run of rows a worker of the pool, and
-`AIL_LLM_FUSE=1` runs a one-token step's gate, up, SwiGLU and the packing of down's input
-as one parallel region (needs `w` or 512: with 128-row tasks it is slower). Passes of
-several tokens always do (`mlp_k`, 128 rows of gate and of up a task). `./run.sh shape MODEL_DIR
+`AIL_LLM_TASKS=N` sets the rows a task of each product's parallel loop takes (`0`: 128),
+`AIL_LLM_TASKS=w` one contiguous run of rows a worker of the pool, and `AIL_LLM_FUSE=1`
+runs a one-token step's gate, up, SwiGLU and the packing of down's input as one parallel
+region (needs `w` or 512: with 128-row tasks it is slower); passes of several tokens
+always do (`mlp_k`, 128 rows of gate and of up a task). Where AIL's fused kernels run
+(`bytes.rows_fused()`: x86-64 with AVX-VNNI, ARM64 with `sdot`; `AIL_ROWS4=0` turns them
+off) `w` and the fused region are the default (`AIL_LLM_TASKS=0`, `AIL_LLM_FUSE=0` turn
+them off), else 128-row tasks and no fused region. `AIL_LLM_FUSE_PARTS=1` packs down's
+input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
+`AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
+tokens, in blocks, or passes for runs of up to N tokens). `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.
@@ -389,14 +397,17 @@ and an estimate of the passes' cost (`--no-resync`: drafting as before the index
 How much of a guess from repeats to feed is an expected gain: draft `d` tokens when
 `(1 + p + ... + p^d)` beats the cost of a pass of `1 + d` tokens in steps, where `p` comes
 from the match length (a match of 16 tokens is a copy) and the record of recent guesses,
-drafted or not, and the costs are timed on the machine as it runs (a table is only the
-prior; every 64th likely guess left out for dear passes is fed to time them again). Drafts
-from shorter matches may lose at most 2% of the tokens chosen and two steps, net, over a
-generation. `./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]` runs 14 editor
+drafted or not, and the costs are timed on the machine as it runs, from the passes fed
+(a table is only the prior; the costs are cached by model, mode and threads; a size not
+timed twice in the run, or not for 64 passes, is weighed 15% cheaper, so a size read too
+dear is fed and timed again; every 64th likely guess left out for dear passes is fed too).
+`AIL_LLM_TIME_PASSES=new` starts from the table, `0` also keeps no cache, `bench` times
+every size up front. Drafts from shorter matches may lose at most 2% of the tokens chosen
+and two steps, net, over a generation. `./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]` runs 14 editor
 prompts both ways, checks the ids are identical and prints tok/s, drafted and chosen tokens
 and a load-independent estimate; stderr's `pass sizes:` and `pass costs:` lines show the
-passes fed and their timed costs. `AIL_LLM_PASS_SCALE=150` (testing only) makes
-multi-token passes 1.5x dearer.
+passes fed and the costs in use (`k:cost/passes timed in this run`, `t` where still the
+table's). `AIL_LLM_PASS_SCALE=150` (testing only) makes multi-token passes 1.5x dearer.
 
 Drafts also come from the output's form ([src/llm/forms.ail](src/llm/forms.ail)), with
 the same policy and a record and loss budget of their own, and only with drafts on

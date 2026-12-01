@@ -63,8 +63,13 @@ pub struct Model
     pub pick bool
     ## The MLP of a one-token step as one parallel region (`mlp_fused`):
     ## gate, up, SwiGLU and the packing of down's input. Timing only, the
-    ## same bits (`AIL_LLM_FUSE=1`, `set_shape`).
+    ## same bits (`AIL_LLM_FUSE`, `shape_from_env`).
     pub fuse bool
+    ## With `fuse` and the runtime's packing (`pack_std`): each task of
+    ## `mlp_fused` packs its own activations for down, and the parts' planes
+    ## are joined, instead of all of them packed after the region on one
+    ## thread. The same bytes (`AIL_LLM_FUSE_PARTS=1`; measured level, so off).
+    pub fuse_parts bool
     ## The 16-bit activation mode is on (`set_act16`, `--act 16`).
     pub act16 bool
     ## The head's bounds for the one-lane pass (pick.ail).
@@ -379,11 +384,15 @@ pub fn load(dir str) Model ! Fail
         dtok: none,
         pick: true,
         fuse: false,
+        fuse_parts: false,
         act16: false,
         hb: head_bound(d, head, bf),
     )
-    _ := set_bf16_fold(mut model, true, HEAD_HALVES)
-    _ := split_folds(mut model)
+    # Where the kernels are fused they read bf16 scales in place
+    # (`in_place`): no copies to build, and no fold to time.
+    if not fused()
+        _ := set_bf16_fold(mut model, true, HEAD_HALVES)
+        _ := split_folds(mut model)
     shape_from_env(mut model)
     model
 
@@ -405,14 +414,14 @@ pub fn set_bf16_fold(mut m Model, layers bool, head bool) str
         return "the fold of the sums: no bf16 scales to copy"
     if not layers and not head
         for i in 0..m.layers.len()
-            m.layers[i].q.aux = []
-            m.layers[i].k.aux = []
-            m.layers[i].v.aux = []
-            m.layers[i].o.aux = []
-            m.layers[i].gate.aux = []
-            m.layers[i].up.aux = []
-            m.layers[i].down.aux = []
-        m.head.aux = []
+            m.layers[i].q = fold_in_ail(m.layers[i].q)
+            m.layers[i].k = fold_in_ail(m.layers[i].k)
+            m.layers[i].v = fold_in_ail(m.layers[i].v)
+            m.layers[i].o = fold_in_ail(m.layers[i].o)
+            m.layers[i].gate = fold_in_ail(m.layers[i].gate)
+            m.layers[i].up = fold_in_ail(m.layers[i].up)
+            m.layers[i].down = fold_in_ail(m.layers[i].down)
+        m.head = fold_in_ail(m.head)
         return "the fold of the sums: in AIL, no half-precision copies of the bf16 scales"
     t := if layers or head then bf16_half_table() else []
     mut ms := List[QLin]()
@@ -490,6 +499,8 @@ fn fold_name(m Model, q QLin) str
         return "in AIL (not 4-bit MLX weights)"
     if rows_kernel(m.bf)
         return "in the kernel (half-precision scales)"
+    if in_place(q, m.bf)
+        return "in the kernel (bf16 scales read in place)"
     if one_in_ail(q)
         return "one token in AIL, passes in the kernel (bf16 scales copied to half precision; timed at load)"
     if has_halves(q)
@@ -539,18 +550,26 @@ pub fn set_tasks(mut m Model, rows int)
         m.layers[i].down.tasks = rows
     m.head.tasks = rows
 
-## The task shape from the environment, for timing on a machine without a
-## rebuild: `AIL_LLM_TASKS` (rows a task, or `w` for one contiguous run a
-## worker; default `ROWS_STEP`) and `AIL_LLM_FUSE=1` (the one-token MLP as
-## one parallel region, `mlp_fused`). The same bits for every setting.
+## The task shape: where the kernels are fused (`fused`) one contiguous run
+## of rows a worker and the one-token MLP as one region (`mlp_fused`), which
+## measured fastest at 1, 2 and 4 threads (4-core x86-64: exact level to 10%,
+## 8-bit 9% at 4 threads; the M2: 10 to 12%); else `ROWS_STEP` rows a task.
+## For timing on a machine without a rebuild: `AIL_LLM_TASKS` (rows a task,
+## `0` for `ROWS_STEP`, or `w` for a run a worker) and `AIL_LLM_FUSE` (`0`
+## off, `1` on everywhere). The same bits for every setting.
 pub fn shape_from_env(mut m Model)
     t := env.get("AIL_LLM_TASKS") else ""
-    if t == "w"
+    if t == "w" or (t == "" and fused())
         set_tasks(mut m, -1)
     elif n := t.to_int()
-        if n > 0
-            set_tasks(mut m, n)
-    m.fuse = (env.get("AIL_LLM_FUSE") else "") == "1"
+        set_tasks(mut m, n.max(0))
+    # Where the kernels are fused the MLP is one region by default:
+    # `AIL_LLM_FUSE=0` turns it off, `1` on everywhere.
+    f := env.get("AIL_LLM_FUSE") else ""
+    m.fuse = f == "1" or (f != "0" and fused())
+    # Each task packing its part for down measured level with packing after
+    # the region (4 cores): off unless `AIL_LLM_FUSE_PARTS=1`.
+    m.fuse_parts = (env.get("AIL_LLM_FUSE_PARTS") else "") == "1"
 
 ## The gate, up and down products of `l` can run as `mlp_fused`: MLX 4-bit,
 ## no `--accel`, no biases, and down's inputs whole groups of gate's rows.
@@ -573,6 +592,9 @@ fn mlp_fusable(m Model, l Layer) bool
 struct MlpPart
     pp PackPart
     xs List[float]
+    ## Where `pack_std`: the activations, packed whole by `mlp_fused` (`pp`
+    ## and `xs` empty).
+    x List[float]
 
 fn mlp_part(m Model, l Layer, p Packed, xs List[float], r0 int, r1 int) MlpPart
     g := stack_rows(m.d, [l.gate], m.bf, r0, r1, p, xs)
@@ -580,13 +602,15 @@ fn mlp_part(m Model, l Layer, p Packed, xs List[float], r0 int, r1 int) MlpPart
     a := g.silu_mul(u, 0, r1 - r0)
     dn := l.down
     gd := dn.group
+    if pack_std() and dn.act16 == 0 and not m.fuse_parts
+        return MlpPart(pp: no_part(), xs: [], x: a)
     pp := if dn.act8
         act8_part(a, gd, 0, a.len())
     elif dn.act16 > 0
         act16_part(a, gd, 0, a.len())
     else
         planes_part(a, gd, 0, a.len())
-    MlpPart(pp: pp, xs: group_sums(a, gd))
+    MlpPart(pp: pp, xs: group_sums(a, gd), x: [])
 
 ## The MLP of one token, `down(silu(gate(h)) * up(h))`, with gate, up,
 ## SwiGLU and the packing of down's input in one parallel region (a task
@@ -603,25 +627,49 @@ fn mlp_fused(m Model, l Layer, h2 List[float]) List[float]
     rs := ((task_rows(g0, 2 * ffn) / 2 + gd - 1) / gd * gd).max(gd)
     steps := (ffn + rs - 1) / rs
     parts := [mlp_part(m, l, p, xs, i * rs, ffn.min((i + 1) * rs)) par for i in 0..steps]
-    mut a := List[u8]()
-    mut b := List[u8]()
-    mut c := List[u8]()
+    if parts[0].x.len() > 0
+        acts := [q.x for q in parts].flatten()
+        return split_1(
+            products_1(m.d, [dn], m.bf, pack(acts, dn), group_sums(acts, gd), dn.rows),
+            [dn],
+        )[0]
+    if pack_std() and dn.act16 == 0
+        return mlp_down_parts(m, dn, parts, ffn)
+    pp := join_parts([q.pp for q in parts], if dn.act8 then 1 elif dn.act16 > 0 then 2 else 3)
+    mut dxs := List[float]()
+    for q in parts
+        dxs.extend(q.xs)
+    p4 := if dn.act8
+        Planes(xt: part_bytes(pp, 1), raw: b"", sx: pp.sx, planes: 1, cx: pp.cx, xp: [])
+    elif dn.act16 > 0
+        planes_of16(pp.a, pp.b, pp.sx, ffn, dn.act16 == 2)
+    else
+        planes_joined(part_bytes(pp, 3), pp.sx, ffn)
+    pd := Packed(p8: PackedX(pk: [], sx: []), p4: p4, pg: no_gpack())
+    split_1(products_1(m.d, [dn], m.bf, pd, dxs, dn.rows), [dn])[0]
+
+## Down of `mlp_fused` from parts each packed by the runtime in its task
+## (`fuse_parts`): the parts' planes joined plane by plane, their scales,
+## corrections and group sums in order, the bytes `pack` gives the whole.
+fn mlp_down_parts(m Model, dn QLin, parts List[MlpPart], ffn int) List[float]
+    np := if dn.act8 then 1 else 3
+    mut raw := List[u8]()
+    for k in 0..np
+        for q in parts
+            n := q.pp.raw.len() / np
+            raw.push_bytes(q.pp.raw[k * n..(k + 1) * n])
     mut sx := List[float]()
     mut cx := List[float]()
     mut dxs := List[float]()
     for q in parts
-        a.extend(q.pp.a)
-        b.extend(q.pp.b)
-        c.extend(q.pp.c)
         sx.extend(q.pp.sx)
         cx.extend(q.pp.cx)
         dxs.extend(q.xs)
+    b := bytes.from_list(raw)
     p4 := if dn.act8
-        Planes(xt: bytes.from_list(a).block_i8(ffn), sx: sx, planes: 1, cx: cx, xp: [])
-    elif dn.act16 > 0
-        planes_of16(a, b, sx, ffn, dn.act16 == 2)
+        Planes(xt: b, raw: b"", sx: sx, planes: 1, cx: cx, xp: [])
     else
-        planes_joined(a, b, c, sx, ffn)
+        Planes(xt: b"", raw: b, sx: sx, planes: 3, cx: [], xp: [])
     pd := Packed(p8: PackedX(pk: [], sx: []), p4: p4, pg: no_gpack())
     split_1(products_1(m.d, [dn], m.bf, pd, dxs, dn.rows), [dn])[0]
 
@@ -1137,6 +1185,8 @@ fn gate_up_k(m Model, l Layer, a int, b int, p PackedK) List[PackTok]
             u[i] += l.up.bias[a + i / nt]
     all := g.silu_mul(u, 0, g.len())
     n := b - a
+    if pack_std()
+        return [PackTok(p: no_part(), gs: [], x: [all[r * nt + j] for r in 0..n]) for j in 0..nt]
     [pack_tok([all[r * nt + j] for r in 0..n], l.down, n) for j in 0..nt]
 
 ## Feeds `toks` (1 to `steps_max`) at positions `c.pos..` through one pass

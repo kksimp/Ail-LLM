@@ -1,4 +1,6 @@
 use std.env
+use std.fs
+use std.task
 use std.time
 
 # Exact speculation: guess the next tokens, feed the guess as one block, and
@@ -108,70 +110,310 @@ PROBE_EVERY := 64
 fn table_cost(k int, act8 bool) int
     if act8
         return [0, 100, 190, 245, 270, 310, 330, 380, 450][k.min(SHORT_MAX8)]
-    [0, 100, 160, 220, 260, 300][k.min(SHORT_MAX)]
+    # Exact: as measured on the M2 (2026-12-01, 1.84-1.94 / 2.53-2.74 /
+    # 2.65-2.83 / 3.69-3.93 steps) and on 4 cloud cores (2.05-2.25 / 2.77-2.92
+    # / 2.72-2.91 / 3.87-4.21): the lanes of 5 tokens cost a step more than 4.
+    [0, 100, 190, 265, 275, 385][k.min(SHORT_MAX)]
 
 ## Passes timed on this machine, by mode (0 exact, 1 the 8-bit activations):
-## a fading average of a 1-token pass in nanoseconds, and for each size `k`
-## a fading average of its cost in 1/100ths of a 1-token pass, with the count
-## of passes timed. Timing only chooses which drafts are fed; the tokens are
-## those of plain decoding whatever it says.
+## for each size `k` its cost in 1/100ths of a 1-token pass (`rel`, used
+## where `seen`), how many passes of that size this process has timed in use
+## (`reads`), and the last few 1-token passes in nanoseconds (`recent`),
+## which a pass in use is weighed against. A pass is always compared with
+## 1-token passes timed next to it, never with the fastest 1-token pass ever
+## seen: a box's speed drifts by a third between minutes, and the hundreds
+## of 1-token passes of a run find a faster moment than the few passes of a
+## size do (on 4 cloud cores the lowest 1-token pass of a run, 41.6 ms against
+## 60 to 70 ms typical, read every size 15 to 20% too dear). Timing only
+## chooses which drafts are fed; the tokens are plain decoding's whatever it
+## says.
 pub struct PassCosts
-    step_ns List[int]
     rel List[List[int]]
     seen List[List[int]]
+    reads List[List[int]]
+    ## By mode, passes of more than one token timed in use, and by size the
+    ## count when that size was last timed (`confirmed` lapses after `STALE`).
+    passes List[int]
+    last List[List[int]]
+    recent List[List[int]]
     ## Likely guesses not drafted because passes looked too dear, since the
     ## last probe (`PROBE_EVERY`).
     skipped int
     ## For testing only: `AIL_LLM_PASS_SCALE`, in percent; a pass of more
     ## than one token is made this much slower (by waiting), as on a machine
-    ## where such passes are dear.
+    ## where such passes are dear. Above 100 it also lifts `sane`'s bounds.
     scale int
+    ## By mode: whether `start_costs` has run, the cache file the costs are
+    ## kept in ("": none) and the costs it holds, written again when a size's
+    ## cost in use moves `SAVE_MOVE`% from it.
+    timed List[bool]
+    names List[str]
+    saved List[List[int]]
+
+## Rounds of the up-front timing (`AIL_LLM_TIME_PASSES=bench`): each times
+## one pass of every size, after one round that warms the kernels and pages
+## up and is not counted.
+TIME_ROUNDS := 5
+
+## 1-token passes kept in `PassCosts.recent`, the middle of which a pass in
+## use is weighed against (`note_pass`).
+RECENT := 4
+
+## How far, in percent, a cost in use moves from the cached one before the
+## cache is written again.
+SAVE_MOVE := 5
+
+## Passes of a size timed in use before its cost is trusted (`confirmed`).
+## Until then, once another size is confirmed, the policy weighs the size at
+## `EXPLORE`% of its cost, and never dearer than a confirmed larger size, so
+## a size read too dear once (a busy moment, or a stale cache) is still fed
+## now and then and timed again; else the policy would avoid it for good and
+## its cost would never move (on the M2 an exact pass of 3 read 2.93 steps,
+## dearer than 4 at 2.68, against a careful 2.53 to 2.74, and stayed there on
+## every prompt). A size not timed for `STALE` passes of other sizes is no
+## longer confirmed, so a size beaten on a noisy reading is timed again now
+## and then; one pass of it confirms it again.
+READ_MIN := 2
+EXPLORE := 85
+STALE := 64
 
 pub fn new_pass_costs() PassCosts
     scale := (env.get("AIL_LLM_PASS_SCALE") else "100").to_int() else 100
     PassCosts(
-        step_ns: [0, 0],
         rel: [[0 for _k in 0..SHORT_MAX8 + 1] for _m in 0..2],
         seen: [[0 for _k in 0..SHORT_MAX8 + 1] for _m in 0..2],
+        reads: [[0 for _k in 0..SHORT_MAX8 + 1] for _m in 0..2],
+        passes: [0, 0],
+        last: [[0 for _k in 0..SHORT_MAX8 + 1] for _m in 0..2],
+        recent: [[], []],
         skipped: 0,
         scale: scale.max(100),
+        timed: [false, false],
+        names: ["", ""],
+        saved: [[0 for _k in 0..SHORT_MAX8 + 1] for _m in 0..2],
     )
 
 ## `table_cost` for `ail-llm replay`'s estimate.
 pub fn pass_prior(k int, act8 bool) int
     table_cost(k, act8)
 
-## The cost of a pass of `k` tokens in 1/100ths of a 1-token pass: measured
-## when this size has been timed, else the table's.
-fn pass_cost(costs ref PassCosts, k int, act8 bool) int
-    mode := if act8 then 1 else 0
+## The cost of a pass of `k` tokens in 1/100ths of a 1-token pass, as known:
+## measured when this size has been timed (or cached), else the table's.
+fn known_cost(costs ref PassCosts, mode int, k int, act8 bool) int
     if k > 1 and k < costs.seen[mode].len() and costs.seen[mode][k] > 0
         return costs.rel[mode][k]
     table_cost(k, act8)
 
-## The measured costs of the mode in use, as `k:cost` in 1/100ths of a
-## 1-token pass, for the sizes timed so far.
+## Whether size `k`'s cost is trusted: 1, or `READ_MIN` passes of it timed in
+## use by this process, the last within `STALE` passes.
+fn confirmed(costs ref PassCosts, mode int, k int) bool
+    if k <= 1
+        return true
+    k < costs.reads[mode].len()
+        and costs.reads[mode][k] >= READ_MIN
+        and costs.passes[mode] - costs.last[mode][k] <= STALE
+
+## The cost of a pass of `k` tokens the policy weighs, in 1/100ths of a
+## 1-token pass: `known_cost`, or for a size not `confirmed` while another
+## is, at most the cost of the nearest confirmed larger size (a pass of fewer
+## tokens is not dearer), times `EXPLORE`%.
+fn pass_cost(costs ref PassCosts, k int, act8 bool) int
+    mode := if act8 then 1 else 0
+    c := known_cost(costs, mode, k, act8)
+    kmax := if act8 then SHORT_MAX8 else SHORT_MAX
+    if k <= 1 or k > kmax or confirmed(costs, mode, k)
+        return c
+    mut others := false
+    mut cap := c
+    mut capped := false
+    for j in 2..kmax + 1
+        if j != k and confirmed(costs, mode, j)
+            others = true
+            if j > k and not capped
+                cap = cap.min(known_cost(costs, mode, j, act8))
+                capped = true
+    if not others
+        return c
+    cap * EXPLORE / 100
+
+## The costs of the mode in use, as `k:cost` in 1/100ths of a 1-token pass,
+## each with the passes of its size timed in use (`k:cost/reads`); a size
+## still on the table's cost is marked `t`.
 pub fn pass_costs_text(m Model) str
     mode := if m.act8 then 1 else 0
-    [
-        "{k}:{m.costs.rel[mode][k]}"
-        for k in 2..m.costs.rel[mode].len() if m.costs.seen[mode][k] > 0
-    ].join(" ")
+    kmax := if m.act8 then SHORT_MAX8 else SHORT_MAX
+    mut parts := List[str]()
+    for k in 2..kmax + 1
+        mark := if m.costs.seen[mode][k] > 0 then "" else "t"
+        parts.push("{k}:{known_cost(m.costs, mode, k, m.act8)}{mark}/{m.costs.reads[mode][k]}")
+    parts.join(" ")
 
-## Records that a pass of `k` tokens took `ns` nanoseconds.
+## Whether a timed cost `r` of a pass of `k` tokens is believable: within 70%
+## to 125% of `table_cost`, which was measured with care on the M2 and on
+## cloud cores. A cached or bench timing outside (a cold start, a busy
+## machine) is not used; a cost in use is held at the nearest bound
+## (`bounded`).
+fn sane(costs ref PassCosts, k int, act8 bool, r int) bool
+    if costs.scale > 100
+        return true
+    p := table_cost(k, act8)
+    r * 100 <= p * 125 and r * 100 >= p * 70
+
+## `r` held inside `sane`'s bounds.
+fn bounded(costs ref PassCosts, k int, act8 bool, r int) int
+    if costs.scale > 100
+        return r
+    p := table_cost(k, act8)
+    r.min(p * 125 / 100).max((p * 70 + 99) / 100)
+
+## Starts the costs of a mode, once, before the first draft is weighed: from
+## the cache directory (`cache_dirs`, by model, mode and threads), where an
+## earlier run saved them, else from `table_cost`; passes in use refine them
+## (`note_pass`). Nothing is timed up front by default: the old timing of
+## every size (6 rounds, about 75 steps exact or 130 in the 8-bit mode) cost a
+## 120-token run about a third of its speed on the M2, and its two-sample and
+## median readings could be wrong by a fifth anyway. `AIL_LLM_TIME_PASSES`:
+## `0` keeps no cache (table, then passes in use); `new` ignores the cache
+## and starts from the table (and saves what it learns); `bench` times every
+## size up front (`time_passes`) as before.
+fn start_costs(m Model, pick bool)
+    mode := if m.act8 then 1 else 0
+    if m.costs.timed[mode]
+        return
+    m.costs.timed[mode] = true
+    tp := env.get("AIL_LLM_TIME_PASSES") else ""
+    if tp == "0"
+        return
+    kmax := if m.act8 then SHORT_MAX8 else SHORT_MAX
+    # passes3: costs from passes in use (passes2 held the up-front timing).
+    name := "passes3-{m.d.len()}-{if m.act8 then 8 else 0}-{if pick then 1 else 0}-{task.threads()}.txt"
+    m.costs.names[mode] = name
+    if tp == "bench"
+        time_passes(m, pick, mode, kmax)
+        return
+    if tp != "new"
+        _ := load_pass_costs(m.costs, mode, kmax, name, m.act8)
+
+## Times a pass of each size from 1 to `kmax` tokens on `m` (the lanes
+## kernels step at register multiples: on the M2 an exact pass of 5 measured
+## 3.8 steps against 2.7 for 4). One round of every size warms the kernels,
+## the pages and the cache's memory up and is not counted; then each of
+## `TIME_ROUNDS` rounds times every size one after the other at the same
+## position, with the head as `feed_next` runs it, and gives each size's cost
+## against the 1-token pass of its round; a size's cost is the median of its
+## rounds. Timing only: the tokens are plain decoding's.
+fn time_passes(m Model, pick bool, mode int, kmax int)
+    toks := [PROBE_TOK + 13 * t for t in 0..kmax]
+    mut c := new_cache(m)
+    mut rs := [List[int]() for _k in 0..kmax + 1]
+    for r in 0..TIME_ROUNDS + 1
+        mut one := 0
+        for k in 1..kmax + 1
+            ns := time_pass(m, mut c, toks[0..k], pick)
+            if k == 1
+                one = ns.max(1)
+            elif r > 0
+                rs[k].push(ns * 100 / one)
+    for k in 2..kmax + 1
+        v := rs[k].sorted()
+        set_cost(m.costs, mode, k, m.act8, (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2)
+    save_pass_costs(m.costs, mode, kmax)
+
+## The time of one pass of `toks` on `c` from position 0, with the head as
+## `feed_next` runs it; `c` is emptied again.
+fn time_pass(m Model, mut c Cache, toks List[int], pick bool) int
+    t0 := time.mono_ns()
+    if toks.len() == 1
+        x := step_hidden(m, mut c, toks[0])
+        if pick
+            _ := head_pick(m, x)
+        else
+            _ := head_logits(m, x)
+    else
+        hs := steps_hidden(m, mut c, toks)
+        if pick
+            _ := heads_pick(m, hs)
+        else
+            _ := heads_logits(m, hs)
+    ns := time.mono_ns() - t0
+    truncate(mut c, 0)
+    ns
+
+## Sets size `k`'s cost to `r` (cached or timed up front) when `sane`.
+fn set_cost(costs ref PassCosts, mode int, k int, act8 bool, r int)
+    if sane(costs, k, act8, r)
+        costs.rel[mode][k] = r
+        costs.seen[mode][k] = 1
+
+## Writes the costs of sizes 2 to `kmax` of `mode` (0: none known) to its
+## cache file.
+fn save_pass_costs(costs ref PassCosts, mode int, kmax int)
+    if costs.names[mode] == ""
+        return
+    vs := [if costs.seen[mode][k] > 0 then costs.rel[mode][k] else 0 for k in 2..kmax + 1]
+    for k in 2..kmax + 1
+        costs.saved[mode][k] = vs[k - 2]
+    save_cache(costs.names[mode], [v.to_str() for v in vs].join(" ").to_bytes())
+
+## The costs saved as `name` (sizes 2 to `kmax`, 0 where none is known);
+## false when no cache directory holds them.
+fn load_pass_costs(costs ref PassCosts, mode int, kmax int, name str, act8 bool) bool
+    for dir in cache_dirs()
+        text := fs.read_text("{dir}/{name}") else continue
+        vs := text.trim().split(" ")
+        if vs.len() != kmax - 1
+            continue
+        mut ns := List[int]()
+        for v in vs
+            ns.push(v.to_int() else -1)
+        if ns.any(|n| n < 0)
+            continue
+        for k in 2..kmax + 1
+            costs.saved[mode][k] = ns[k - 2]
+            if ns[k - 2] > 0
+                set_cost(costs, mode, k, act8, ns[k - 2])
+        return true
+    false
+
+## A token id the timing passes of `time_passes` feed (any id of the vocabulary).
+PROBE_TOK := 300
+
+## Records that a pass of `k` tokens took `ns` nanoseconds: a 1-token pass
+## joins `recent`; a larger one, weighed against the middle of `recent` (the
+## mean of its two middle values: against the fastest, passes in use read 6
+## to 13% dearer than the up-front timing on 4 cloud cores, 141 passes),
+## moves its size's cost half way (the first pass of the size in use: what
+## was known is the table, the cache or the bench, each worth about one
+## reading) or a quarter of the way (later ones), a reading counted at most
+## half again or two thirds of the cost (single passes in use read from 0.7
+## to 2.0 times their size's median, most 0.85 to 1.25), the result held
+## inside `sane`'s bounds
+## (`bounded`). The cache is written when a size is first `confirmed` with
+## nothing saved for it, and when a cost moves `SAVE_MOVE`% from the saved one.
 fn note_pass(costs ref PassCosts, k int, act8 bool, ns int)
     mode := if act8 then 1 else 0
     if k == 1
-        old := costs.step_ns[mode]
-        costs.step_ns[mode] = if old == 0 then ns else (old * 7 + ns.min(old * 2)) / 8
+        costs.recent[mode].push(ns)
+        if costs.recent[mode].len() > RECENT
+            _ := costs.recent[mode].remove_at(0)
         return
-    one := costs.step_ns[mode]
-    if one == 0 or k >= costs.seen[mode].len()
+    if costs.recent[mode].is_empty() or k >= costs.seen[mode].len()
         return
-    r := ns * 100 / one
-    old := costs.rel[mode][k]
-    costs.rel[mode][k] = if costs.seen[mode][k] == 0 then r else (old * 3 + r.min(old * 2)) / 4
-    costs.seen[mode][k] += 1
+    rs := costs.recent[mode].sorted()
+    one := (rs[(rs.len() - 1) / 2] + rs[rs.len() / 2]) / 2
+    old := known_cost(costs, mode, k, act8)
+    r := (ns * 100 / one.max(1)).max(old * 2 / 3).min(old * 3 / 2)
+    n := costs.reads[mode][k]
+    v := if n == 0 then (old + r) / 2 else (old * 3 + r) / 4
+    costs.rel[mode][k] = bounded(costs, k, act8, v)
+    costs.seen[mode][k] = 1
+    costs.reads[mode][k] = n + 1
+    costs.passes[mode] += 1
+    costs.last[mode][k] = costs.passes[mode]
+    sv := costs.saved[mode][k]
+    moved := sv > 0 and (costs.rel[mode][k] - sv).abs() * 100 > sv * SAVE_MOVE
+    if moved or (sv == 0 and n + 1 == READ_MIN)
+        save_pass_costs(costs, mode, if act8 then SHORT_MAX8 else SHORT_MAX)
 
 ## Token sequences with every run of `MATCH_MIN` tokens indexed by where it
 ## ends. `-1` separates sequences and never matches.
@@ -908,6 +1150,8 @@ fn Spec.feed(mut self, m Model, mut c Cache, nxt int, left int) List[float]
 ## from the head's one-lane pick (`head_pick`, `heads_pick`) where the head
 ## allows it.
 fn Spec.feed_next(mut self, m Model, mut c Cache, nxt int, left int, pick bool) Next
+    if self.lookup
+        start_costs(m, pick)
     d, short := self.plan(left, m.costs, m.act8)
     self.count(1 + d.len())
     t0 := time.mono_ns()
@@ -940,7 +1184,10 @@ fn Spec.feed_next(mut self, m Model, mut c Cache, nxt int, left int, pick bool) 
         ns := time.mono_ns() - t0
         if m.costs.scale > 100
             time.sleep_ms(ns * (m.costs.scale - 100) / 100 / 1000000)
-        note_pass(m.costs, 1 + d.len(), m.act8, time.mono_ns() - t0)
+        # A pass whose picks stopped at a refused draft did less than a
+        # whole pass: not a time of its size.
+        if not pick or self.picks.all(|p| p >= 0)
+            note_pass(m.costs, 1 + d.len(), m.act8, time.mono_ns() - t0)
         return out
     self.hidden = hs
     if pick
@@ -981,9 +1228,20 @@ pub fn replay(
     act8 bool,
     resync bool,
 ) Replay
+    replay_costs(o, tk, prompt, out, act8, resync, ref new_pass_costs())
+
+## `replay` under the pass costs `costs`.
+fn replay_costs(
+    o GenOpts,
+    tk Tokenizer?,
+    prompt List[int],
+    out List[int],
+    act8 bool,
+    resync bool,
+    costs ref PassCosts,
+) Replay
     mut sp := new_spec(o, prompt, tk)
     sp.resync_on = resync
-    costs := ref new_pass_costs()
     mut passes := List[int]()
     mut trace := List[str]()
     for i in 0..out.len() - 1
@@ -1066,7 +1324,7 @@ pub fn replay(
     # The prompt holds a line the output copies with one token replaced.
     prompt := [50, 51, 52, 10, 11, 12, 13, 14, 15, 16, 17, 99]
     out := [50, 51, 52, 10, 11, 40, 13, 14, 15, 16, 17]
-    r := replay(o, none, prompt, out, false, true)
+    r := replay_costs(o, none, prompt, out, false, true, flat_costs())
     # Drafted from the prompt after 50 51 52, left at 40, picked up at 13.
     # A guess from a 3-token match is fed only as far as the record and the
     # match length vouch for it: the first not, the next one token a pass.
@@ -1080,6 +1338,22 @@ pub fn replay(
         "@8 lookup n7 p77: 16",
     ])
     assert_eq(r.accepted, 3)
+
+## Exact pass costs of 1.6, 2.2, 2.6 and 3.0 steps for 2 to 5 tokens, as if
+## timed and confirmed: the policy's tests do not depend on `table_cost`.
+fn flat_costs() ref PassCosts
+    timed_costs([0, 0, 160, 220, 260, 300], 100)
+
+## Costs `cs` (by size, 1/100ths) of the exact mode, every size `confirmed`,
+## under `AIL_LLM_PASS_SCALE` `scale`.
+fn timed_costs(cs List[int], scale int) ref PassCosts
+    pc := ref new_pass_costs()
+    pc.scale = scale
+    for k in 2..cs.len()
+        pc.rel[0][k] = cs[k]
+        pc.seen[0][k] = 1
+        pc.reads[0][k] = READ_MIN
+    pc
 
 fn test_opts() GenOpts
     GenOpts(
@@ -1098,7 +1372,7 @@ fn test_opts() GenOpts
 
 @test fn draft_len_follows_the_expected_gain()
     s := new_spec(test_opts(), [], none)
-    pc := ref new_pass_costs()
+    pc := flat_costs()
     # A copy drafts the most; a short match with no record does not.
     assert_eq(s.draft_len(pc, MATCH_MAX, 4, false), 4)
     assert_eq(s.draft_len(pc, 3, 4, false), 0)
@@ -1116,18 +1390,17 @@ fn test_opts() GenOpts
     assert_eq(f.draft_len(pc, MATCH_MAX, 4, false), 4)
     # Where passes of several tokens are timed as dear, even a copy is not
     # drafted, but for a probe every `PROBE_EVERY` copies.
-    note_pass(pc, 1, false, 1000)
-    for k in 2..SHORT_MAX + 1
-        note_pass(pc, k, false, 1000 * k)
-    assert_eq(pass_cost(pc, 5, false), 500)
+    # As with `AIL_LLM_PASS_SCALE`, past `sane`'s bounds.
+    dear := timed_costs([0, 0, 200, 300, 400, 500], 101)
+    assert_eq(pass_cost(dear, 5, false), 500)
     mut probes := 0
     for _i in 0..PROBE_EVERY
-        if s.draft_len(pc, MATCH_MAX, 4, false) > 0
+        if s.draft_len(dear, MATCH_MAX, 4, false) > 0
             probes += 1
     assert_eq(probes, 1)
 
 @test fn short_match_drafts_stay_within_the_loss_budget()
-    pc := ref new_pass_costs()
+    pc := flat_costs()
     mut s := new_spec(test_opts(), [1, 2, 3, 4, 5, 6, 7, 1, 2, 3], none)
     # A perfect record, but nothing gained yet: a draft whose pass can lose
     # two steps (five tokens, 3.0 steps) is fed.
@@ -1146,3 +1419,36 @@ fn test_opts() GenOpts
     s.net = -200
     d3, _ := s.plan(10, pc, false)
     assert_eq(d3, List[int]())
+
+@test fn a_size_read_too_dear_is_weighed_cheaper_until_timed_in_use()
+    # The M2's case: 3 cached dearer than 4, never fed, so never timed again.
+    pc := timed_costs([0, 0, 190, 293, 268, 465], 100)
+    pc.reads[0][3] = 0
+    pc.reads[0][5] = 0
+    assert_eq(pass_cost(pc, 2, false), 190)
+    assert_eq(pass_cost(pc, 4, false), 268)
+    # No dearer than the confirmed 4, then `EXPLORE`%.
+    assert_eq(pass_cost(pc, 3, false), 268 * EXPLORE / 100)
+    assert_eq(pass_cost(pc, 5, false), 465 * EXPLORE / 100)
+    # A pass of 3 in use moves its cost half way, then a quarter; after
+    # `READ_MIN` passes the cost is its own.
+    note_pass(pc, 1, false, 1000)
+    note_pass(pc, 3, false, 2600)
+    assert_eq(pc.rel[0][3], (293 + 260) / 2)
+    note_pass(pc, 3, false, 2600)
+    assert_eq(pc.rel[0][3], (276 * 3 + 260) / 4)
+    assert_eq(pass_cost(pc, 3, false), 272)
+    # Not timed for `STALE` passes of other sizes, it is weighed cheaper again
+    # (and no dearer than 4).
+    for _i in 0..STALE + 1
+        note_pass(pc, 4, false, 2680)
+    assert_eq(pass_cost(pc, 3, false), 268 * EXPLORE / 100)
+    # With no size confirmed the costs are as known.
+    fresh := timed_costs([0, 0, 190, 293, 268, 465], 100)
+    for k in 2..SHORT_MAX + 1
+        fresh.reads[0][k] = 0
+    assert_eq(pass_cost(fresh, 3, false), 293)
+    # A reading far out is held at the bounds of the table.
+    note_pass(fresh, 1, false, 1000)
+    note_pass(fresh, 5, false, 9000)
+    assert_eq(fresh.rel[0][5], table_cost(5, false) * 125 / 100)

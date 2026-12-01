@@ -25,15 +25,19 @@ KROWS := 128
 ## blocks of fewer than `KEXACT_MAX` tokens, the larger stay on `group4`.
 fn kblock_ok(ms List[QLin], bf List[float], nt int) bool
     m0 := ms[0]
-    (m0.act8 or nt < KEXACT_MAX)
+    (m0.act8 or nt < KEXACT_MAX or fused())
         and m0.act16 == 0
         and ms.all(|m| m.fmt == FMT_MLX and m.bits == 4 and not m.accel and m.group == m0.group)
-        and (rows_kernel(bf) or ms.all(|m| has_halves(m)))
+        and (rows_kernel(bf) or ms.all(|m| has_halves(m) or in_place(m, bf)))
 
 ## Exact blocks of fewer tokens go through `kmatmuls`. `ail-llm prefill`, ms
 ## a token over all the layers (1.5B shape, 4 cloud cores, seed 30a), `group4`
 ## against `kmatmuls`: 16 tokens 138 against 63, 32 89 against 56, 64 66
-## against 49, 128 54 against 49, 256 46 against 50.
+## against 49, 128 54 against 49, 256 46 against 50. Where the kernels are
+## fused (`fused`) exact blocks of every size go through `kmatmuls` (lanes):
+## 128 tokens on `group4` measured 5.9 s against 4.0 s in passes (`blocks`,
+## bf16 scales read in place), and a prompt of 746 tokens 30.2-30.9 tok/s
+## in blocks on `kmatmuls` against 28.6-29.6 in passes.
 KEXACT_MAX := 128
 
 ## Tokens `t0..t1` of the feature-major block `x` packed for one pass
@@ -46,6 +50,7 @@ fn kchunk(x List[List[float]], t0 int, t1 int, m QLin) PackedK
 fn krows(
     d bytes,
     ms List[QLin],
+    bf List[float],
     a int,
     b int,
     ps List[PackedK],
@@ -61,14 +66,16 @@ fn krows(
         hi := b.min(base + m.rows) - base
         if lo < hi
             rb := m.cols / 2
-            step := (rowb / rb).max(1)
+            # The fused kernels take four rows at a time; rows past the
+            # last four of a call run their definition in AIL, which is slow.
+            step := if fused() then (rowb / rb / 4 * 4).max(4) else (rowb / rb).max(1)
             mut r := lo
             while r < hi
                 e := hi.min(r + step)
                 for c in 0..ps.len()
                     p := ps[c]
                     ys.clear()
-                    rows_kf(mut ys, d, m, r, e, p.xt, p.sx, p.cx, p.xs)
+                    rows_kf(mut ys, d, m, bf, r, e, p.xt, p.sx, p.cx, p.xs)
                     kc := p.nt
                     t0 := c * k
                     mut i := 0
@@ -91,13 +98,14 @@ fn kffn(m Model, l Layer, h List[List[float]]) List[List[float]]
     kr := KROWS
     rowb := KROW_BYTES
     [
-        kgate_up(m.d, l, i * kr, ffn.min((i + 1) * kr), ps, k, nt, rowb) par
+        kgate_up(m.d, m.bf, l, i * kr, ffn.min((i + 1) * kr), ps, k, nt, rowb) par
         for i in 0..(ffn + kr - 1) / kr
     ].flatten()
 
 ## Rows `a..b` of `swiglu(gate, up)` for every token of the chunks `ps`.
 fn kgate_up(
     d bytes,
+    bf List[float],
     l Layer,
     a int,
     b int,
@@ -106,8 +114,8 @@ fn kgate_up(
     nt int,
     rowb int,
 ) List[List[float]]
-    g := krows(d, [l.gate], a, b, ps, k, nt, rowb)
-    u := krows(d, [l.up], a, b, ps, k, nt, rowb)
+    g := krows(d, [l.gate], bf, a, b, ps, k, nt, rowb)
+    u := krows(d, [l.up], bf, a, b, ps, k, nt, rowb)
     gb := l.gate.bias.len() > 0
     ub := l.up.bias.len() > 0
     [
@@ -121,13 +129,19 @@ fn kgate_up(
 ## Each of `ms` times the feature-major block `x` (`matmuls`' shapes), through
 ## the integer pass kernels: `x[c][t]` in, `out[mi][r][t]` out, plus each
 ## layer's bias. The same bits as `matmuls`.
-fn kmatmuls(d bytes, ms List[QLin], x List[List[float]]) List[List[List[float]]]
+fn kmatmuls(d bytes, ms List[QLin], bf List[float], x List[List[float]]) List[List[List[float]]]
     mut ns := [0, 0, 0]
-    kmatmuls_t(d, ms, x, mut ns)
+    kmatmuls_t(d, ms, bf, x, mut ns)
 
 ## `kmatmuls` with its time added to `ns`: packing (`ns[0]`), the products
 ## (`ns[1]`), the split and biases (`ns[2]`).
-fn kmatmuls_t(d bytes, ms List[QLin], x List[List[float]], mut ns List[int]) List[List[List[float]]]
+fn kmatmuls_t(
+    d bytes,
+    ms List[QLin],
+    bf List[float],
+    x List[List[float]],
+    mut ns List[int],
+) List[List[List[float]]]
     t0 := time.mono_ns()
     nt := x[0].len()
     k := steps_max(ms[0].act8)
@@ -139,7 +153,7 @@ fn kmatmuls_t(d bytes, ms List[QLin], x List[List[float]], mut ns List[int]) Lis
     rowb := KROW_BYTES
     t1 := time.mono_ns()
     parts := [
-        krows(d, ms, i * kr, total.min((i + 1) * kr), ps, k, nt, rowb) par
+        krows(d, ms, bf, i * kr, total.min((i + 1) * kr), ps, k, nt, rowb) par
         for i in 0..(total + kr - 1) / kr
     ]
     t2 := time.mono_ns()
@@ -198,6 +212,7 @@ fn layer_block_t(
     qkv := if k then kmatmuls_t(
         m.d,
         [l.q, l.k, l.v],
+        m.bf,
         h,
         mut kn,
     ) else matmuls(m.d, [l.q, l.k, l.v], m.bf, h)
@@ -302,7 +317,7 @@ pub fn bench_prefill(m Model, sizes List[int], reps int) List[str]
         mut m := m0
         m.act8 = act8
         assert(kblock_ok([m], bf, 19))
-        assert(kblock_ok([m], bf, KEXACT_MAX) == act8)
+        assert(kblock_ok([m], bf, KEXACT_MAX) == (act8 or fused()))
         xt := [
             [(1.7 * c.to_float() + 0.37 * t.to_float()).sin() * (1.0 + t.to_float()) for c in 0..96]
             for t in 0..19
