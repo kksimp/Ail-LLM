@@ -9,7 +9,7 @@ use std.time
 # from the weights file), the norms, and for each token the embedding row,
 # which it makes on the CPU. A token is one `Decoder.step`: one command buffer
 # and a read of four bytes (the argmax); `read_logits` when sampling needs
-# them. The module has no prefill pass yet, so a prompt goes one step a token.
+# them. A prompt goes through the module's `Prefiller` (std.gpu.51) in batches.
 #
 # The numbers are std.gpu.49's: the f32 profile in its fused form (RMSNorm in
 # mode 1, `attn_softmax16`, the device trees, and with one digit the packing's
@@ -30,6 +30,9 @@ pub fn std_planes(name str) int?
 ## for it (`AIL_LLM_TOKEN_CPU=1`): the same calls, the twin's numbers.
 pub struct SDev
     dec gtk.Decoder?
+    ## The batched prompt pass over `dec` (std.gpu.51), batches of up to
+    ## `STD_BATCH` tokens.
+    pf gtk.Prefiller?
     dev_name str
     upload_ms int
 
@@ -137,7 +140,9 @@ fn std_open(m Model, planes int, maxn int) SDev ! Fail
     head := qmat(dev, c.dim, [std_part(m, m.head)])?
     dec := gtk.open_decoder(dev, std_cfg(m, planes, maxn), ls, lnf, head) else err
         return gerr(err)
-    SDev(dec: dec, dev_name: dev.name(), upload_ms: (time.mono_ns() - t0) / 1000000)
+    pf := gtk.open_prefiller(dec, STD_BATCH) else err
+        return gerr(err)
+    SDev(dec: dec, pf: pf, dev_name: dev.name(), upload_ms: (time.mono_ns() - t0) / 1000000)
 
 ## Token `tok` at position `pos` through std.gpu.token: the embedding on the
 ## CPU (`up`), one `step` (`gpu`: the write, the command buffer, the four
@@ -186,15 +191,48 @@ fn sdev_token(m Model, dt DTok, sd SDev, tok int, pos int, want int) TokOut ! Fa
         return TokOut(logits: only, tok: r, t: t)
     TokOut(logits: ys, tok: r, t: t)
 
-## Prompt tokens `toks` at positions `pos0 ..`, one `step` each (std.gpu.token
-## has no prefill pass; every step runs the head too), `want` on the last.
+## Tokens a batch of the prompt pass (std.gpu.51 allows up to 64).
+STD_BATCH := 64
+
+## Prompt tokens `toks` at positions `pos0 ..`, `want` on the last. On the
+## device they go through std.gpu.token's `Prefiller` in batches of up to
+## `STD_BATCH` (the weights read once a batch, the head only for a batch's last
+## token; the numbers of `step` at every position, std.gpu.51). The pass gives
+## the chosen token and no logits, so with `want` 2 the last token goes as a
+## `step`. The CPU twin, standing in, takes a step a token.
 fn sdev_prefill(m Model, dt DTok, sd SDev, toks List[int], pos0 int, want int) TokOut ! Fail
     requires toks.len() >= 1
     if pos0 + toks.len() > dt.maxn
         return Fail(msg: "the device cache holds {dt.maxn} positions")
     mut t := no_times()
     mut out := TokOut(logits: [], tok: -1, t: no_times())
-    for i in 0..toks.len()
+    mut done := 0
+    if pf0 := sd.pf
+        mut pf := pf0
+        # With every logit wanted the last token is a step; else the pass ends on it.
+        upto := if want == 2 then toks.len() - 1 else toks.len()
+        mut last := -1
+        while done < upto
+            n := (upto - done).min(STD_BATCH)
+            t0 := time.mono_ns()
+            xs := [std_embed(m, toks[done + i]) for i in 0..n]
+            t1 := time.mono_ns()
+            got := pf.run(xs, pos0 + done, false) else err
+                return gerr(err)
+            t2 := time.mono_ns()
+            t = TTimes(up: t.up + t1 - t0, gpu: t.gpu + t2 - t1, read: t.read)
+            last = got.last() else -1
+            done += n
+        if done == toks.len()
+            if want == 0
+                return TokOut(logits: [], tok: -1, t: t)
+            vocab := m.head.rows
+            if last < 0 or last >= vocab
+                return Fail(msg: "the device's argmax {last} is out of range")
+            mut only := [-float.INF for _i in 0..vocab]
+            only[last] = 0.0
+            return TokOut(logits: only, tok: last, t: t)
+    for i in done..toks.len()
         out = sdev_token(m, dt, sd, toks[i], pos0 + i, if i + 1 == toks.len() then want else 0)?
         t = TTimes(up: t.up + out.t.up, gpu: t.gpu + out.t.gpu, read: t.read + out.t.read)
     TokOut(logits: out.logits, tok: out.tok, t: t)
@@ -212,6 +250,7 @@ fn sdev_check(m Model, sd SDev, v TokVar) str
     dec := sd.dec else
         return ""
     mut kv := new_k32(m)
+    mut steps := List[int]()
     for pos in 0..STD_CHECK_IDS.len()
         id := STD_CHECK_IDS[pos] % m.head.rows
         want := tok32_cpu(m, v, mut kv, id, true)
@@ -226,18 +265,35 @@ fn sdev_check(m Model, sd SDev, v TokVar) str
             return "the logits differ from the CPU twin's at position {pos} (largest difference {worst:.6}; token {got}, twin {argmax32(want.logits)})"
         if got != argmax32(want.logits)
             return "the token differs from the CPU twin's argmax at position {pos} ({got} against {argmax32(want.logits)})"
+        steps.push(got)
+    # The same ids as one batch of the prompt pass from position 0 (it rewrites
+    # the caches): the token after each must be the step's.
+    if pf0 := sd.pf
+        mut pf := pf0
+        xs := [std_embed(m, STD_CHECK_IDS[i] % m.head.rows) for i in 0..STD_CHECK_IDS.len()]
+        got := pf.run(xs, 0, true) else err
+            return "{err}"
+        if got != steps
+            return "the prompt pass's tokens {got} differ from the steps' {steps}"
     ""
 
 ## Turns `--gpu-token std` or `std1` on for `m` (`use_gpu_token`).
 fn use_std_token(mut m Model, name str, planes int) str
     v := TokVar(name: name, fused: true, planes: planes)
-    digits := if planes == 3 then "three digits" else "one digit with the rounding correction of std.gpu.44"
+    digits := if planes
+        == 3 then "three digits" else "one digit with the rounding correction of std.gpu.44"
     why := std_fits(m, v)
     if why != ""
         return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
     if (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
-        sd := SDev(dec: none, dev_name: "", upload_ms: 0)
-        m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
+        sd := SDev(dec: none, pf: none, dev_name: "", upload_ms: 0)
+        m.dtok = DTok(
+            var: v,
+            g: none,
+            sd: sd,
+            st: ref TokState(ids: [], kv: new_k32(m)),
+            maxn: TOK_CTX,
+        )
         return "--gpu-token {name}: std.gpu.token's numbers (std.gpu.49, {digits}) on the CPU reference in the device's place, no device (AIL_LLM_TOKEN_CPU=1); not the exact path's numbers"
     sd := std_open(m, planes, TOK_CTX) else err
         return "--gpu-token {name}: not run: {err.msg}; decoding stays on the CPU's exact path"
@@ -247,7 +303,7 @@ fn use_std_token(mut m Model, name str, planes int) str
     m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
     _ := set_bf16_fold(mut m, false, false)
     sf := if m.bf[0x3f80] == 1.0 then "bfloat16" else "half-precision"
-    "--gpu-token {name} on {sd.dev_name} (Metal): AIL's std.gpu.token, {digits}, {sf} scales read as the file holds them, one command buffer a token, uploaded and compiled in {sd.upload_ms} ms; load check: the logits of {STD_CHECK_IDS.len()} positions bit for bit and each token equal to the argmax of ail-llm's CPU twin of the profile; prompts go one step a token (no prefill pass in std.gpu.token); not the exact path's numbers"
+    "--gpu-token {name} on {sd.dev_name} (Metal): AIL's std.gpu.token, {digits}, {sf} scales read as the file holds them, one command buffer a token, uploaded and compiled in {sd.upload_ms} ms; load check: the logits of {STD_CHECK_IDS.len()} positions bit for bit and each token equal to the argmax of ail-llm's CPU twin of the profile, the prompt pass's tokens equal to the steps'; prompts in batches of up to {STD_BATCH} tokens (std.gpu.51); not the exact path's numbers"
 
 ## `ail-llm kernels MODEL --gpu-token std|std1` on the device: the time of a
 ## greedy token (embedding, `step`) and of one with every logit read back at
@@ -291,7 +347,7 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
             r := sdev_prefill(m, dt, sd, toks, 0, 1) else err
                 return lines.concat(["std prompt of {n} tokens: failed: {err.msg}"])
             best = best.min(r.t.up + r.t.gpu + r.t.read)
-        lines.push("std prompt of {n} tokens from position 0, one step a token (std.gpu.token has no prefill pass): {ms3(best)} ms ({n.to_float() * 1000000000.0 / best.max(1).to_float():.1} prompt tok/s)")
+        lines.push("std prompt of {n} tokens from position 0, batches of up to {STD_BATCH} (std.gpu.51): {ms3(best)} ms ({n.to_float() * 1000000000.0 / best.max(1).to_float():.1} prompt tok/s)")
     dt.st.ids = []
     lines
 
@@ -358,7 +414,10 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
                 mut r := 0
                 for q in mats[k]
                     for i in [0, q.rows / 2, q.rows - 1]
-                        assert(same_bits(dequant_row(d, st, m.bf, r + i), dequant_row(m.d, q, m.bf, i)))
+                        assert(same_bits(
+                            dequant_row(d, st, m.bf, r + i),
+                            dequant_row(m.d, q, m.bf, i),
+                        ))
                     r += q.rows
         hp := std_part(m, m.head)
         assert_eq(hp.rows, 96)
@@ -405,7 +464,7 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
     for name in ["std", "std1"]
         planes := std_planes(name) else 3
         v := TokVar(name: name, fused: true, planes: planes)
-        sd := SDev(dec: none, dev_name: "", upload_ms: 0)
+        sd := SDev(dec: none, pf: none, dev_name: "", upload_ms: 0)
         dt := DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 32)
         r0 := tok_feed(m, dt, first, 2) else err
             assert_eq(err.msg, "")
@@ -440,7 +499,13 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
         assert(same_bits(got, want))
         # The std forms' twin is the fused forms' (std is f32-fused's, std1 is f32's).
         other := tok_variant(if planes == 3 then "f32-fused" else "f32") else v
-        ot := DTok(var: other, g: none, sd: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 32)
+        ot := DTok(
+            var: other,
+            g: none,
+            sd: none,
+            st: ref TokState(ids: [], kv: new_k32(m)),
+            maxn: 32,
+        )
         r3 := tok_feed(m, ot, ids, 2) else err
             assert_eq(err.msg, "")
             return

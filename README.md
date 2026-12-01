@@ -76,8 +76,8 @@ module `std.gpu.token` (AIL pull request 1986; this branch needs an AIL with it)
 ail-llm's own plan: `std` three digits, `std1` one digit with the rounding correction of AIL's
 std.gpu.44. Their numbers are those of `f32-fused` and `f32` (the same CPU reference); bfloat16
 scales are read as they are. The load check compares six positions' logits bit for bit and
-each token with that reference. The module has no prefill pass yet, so a prompt goes one
-token a step.
+each token with that reference. A prompt goes through the module's batched pass
+(`Prefiller`, std.gpu.51) in batches of up to 64 tokens.
 
 `--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
 `src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the
