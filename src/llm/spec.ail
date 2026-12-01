@@ -1,4 +1,6 @@
 use std.env
+use std.fs
+use std.task
 use std.time
 
 # Exact speculation: guess the next tokens, feed the guess as one block, and
@@ -108,7 +110,10 @@ PROBE_EVERY := 64
 fn table_cost(k int, act8 bool) int
     if act8
         return [0, 100, 190, 245, 270, 310, 330, 380, 450][k.min(SHORT_MAX8)]
-    [0, 100, 160, 220, 260, 300][k.min(SHORT_MAX)]
+    # Exact: as measured on the M2 (2026-12-01, 1.84-1.94 / 2.53-2.74 /
+    # 2.65-2.83 / 3.69-3.93 steps) and on 4 cloud cores (2.05-2.25 / 2.77-2.92
+    # / 2.72-2.91 / 3.87-4.21): the lanes of 5 tokens cost a step more than 4.
+    [0, 100, 190, 265, 275, 385][k.min(SHORT_MAX)]
 
 ## Passes timed on this machine, by mode (0 exact, 1 the 8-bit activations):
 ## a fading average of a 1-token pass in nanoseconds, and for each size `k`
@@ -126,6 +131,8 @@ pub struct PassCosts
     ## than one token is made this much slower (by waiting), as on a machine
     ## where such passes are dear.
     scale int
+    ## By mode: whether `time_passes` has run (or was turned off).
+    timed List[bool]
 
 pub fn new_pass_costs() PassCosts
     scale := (env.get("AIL_LLM_PASS_SCALE") else "100").to_int() else 100
@@ -135,6 +142,7 @@ pub fn new_pass_costs() PassCosts
         seen: [[0 for _k in 0..SHORT_MAX8 + 1] for _m in 0..2],
         skipped: 0,
         scale: scale.max(100),
+        timed: [false, false],
     )
 
 ## `table_cost` for `ail-llm replay`'s estimate.
@@ -157,6 +165,81 @@ pub fn pass_costs_text(m Model) str
         "{k}:{m.costs.rel[mode][k]}"
         for k in 2..m.costs.rel[mode].len() if m.costs.seen[mode][k] > 0
     ].join(" ")
+
+## Times a pass of each size from 1 to `SHORT_MAX` tokens (`SHORT_MAX8` in the
+## 8-bit mode) on `m` once a mode, before the first draft is weighed, so that
+## `gain` sees this machine's costs from the start rather than `table_cost`'s
+## (the lanes kernels step at register multiples: on the M2 an exact pass of 5
+## measured 3.8 steps against 2.7 for 4). One pass a size on a cache of its
+## own, with the head as `feed_next` runs it, after one to warm up: about 15
+## steps (exact) or 25 (8-bit), so the costs are kept in the cache directory
+## (`cache_dirs`) by model, mode and threads, and timed once on a machine.
+## Timing only: the tokens are plain decoding's. `AIL_LLM_TIME_PASSES=0` keeps
+## the table until passes are timed in use; `new` times again.
+fn time_passes(m Model, pick bool)
+    mode := if m.act8 then 1 else 0
+    if m.costs.timed[mode]
+        return
+    m.costs.timed[mode] = true
+    tp := env.get("AIL_LLM_TIME_PASSES") else ""
+    if tp == "0"
+        return
+    kmax := if m.act8 then SHORT_MAX8 else SHORT_MAX
+    name := "passes-{m.d.len()}-{if m.act8 then 8 else 0}-{if pick then 1 else 0}-{task.threads()}.txt"
+    if tp != "new" and load_pass_costs(m.costs, mode, kmax, name)
+        return
+    toks := [PROBE_TOK + 13 * t for t in 0..kmax]
+    mut c := new_cache(m)
+    # The first pass warms up and is not noted.
+    ks := [1].concat([k for k in 1..kmax + 1])
+    for i in 0..ks.len()
+        k := ks[i]
+        t0 := time.mono_ns()
+        if k == 1
+            x := step_hidden(m, mut c, toks[0])
+            if pick
+                _ := head_pick(m, x)
+            else
+                _ := head_logits(m, x)
+        else
+            hs := steps_hidden(m, mut c, toks[0..k])
+            if pick
+                _ := heads_pick(m, hs)
+            else
+                _ := heads_logits(m, hs)
+        if i > 0
+            note_pass(m.costs, k, m.act8, time.mono_ns() - t0)
+        truncate(mut c, 0)
+    vals := [m.costs.step_ns[mode]].concat([m.costs.rel[mode][k] for k in 2..kmax + 1])
+    save_cache(name, [v.to_str() for v in vals].join(" ").to_bytes())
+
+## The costs `time_passes` saved as `name` (a 1-token pass in nanoseconds,
+## then sizes 2 to `kmax` in 1/100ths of it), noted as timed once; false when
+## no cache directory holds them.
+fn load_pass_costs(costs ref PassCosts, mode int, kmax int, name str) bool
+    for dir in cache_dirs()
+        text := fs.read_text("{dir}/{name}") else continue
+        vs := text.trim().split(" ")
+        if vs.len() != kmax
+            continue
+        mut ok := true
+        mut ns := List[int]()
+        for v in vs
+            n := v.to_int() else 0
+            if n <= 0
+                ok = false
+            ns.push(n)
+        if not ok
+            continue
+        costs.step_ns[mode] = ns[0]
+        for k in 2..kmax + 1
+            costs.rel[mode][k] = ns[k - 1]
+            costs.seen[mode][k] = 1
+        return true
+    false
+
+## A token id the timing passes of `time_passes` feed (any id of the vocabulary).
+PROBE_TOK := 300
 
 ## Records that a pass of `k` tokens took `ns` nanoseconds.
 fn note_pass(costs ref PassCosts, k int, act8 bool, ns int)
@@ -908,6 +991,8 @@ fn Spec.feed(mut self, m Model, mut c Cache, nxt int, left int) List[float]
 ## from the head's one-lane pick (`head_pick`, `heads_pick`) where the head
 ## allows it.
 fn Spec.feed_next(mut self, m Model, mut c Cache, nxt int, left int, pick bool) Next
+    if self.lookup
+        time_passes(m, pick)
     d, short := self.plan(left, m.costs, m.act8)
     self.count(1 + d.len())
     t0 := time.mono_ns()
