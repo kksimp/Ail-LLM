@@ -68,6 +68,14 @@ against the exact path on a prompt, ms a token at positions 64, 255 and 1023 (up
 read back) beside the CPU's exact token, then a prompt of 16, 64 and 128 tokens in blocks (ms
 and prompt tokens a second). See [notes/gpu-token.md](notes/gpu-token.md).
 
+`--gpu-token std` and `--gpu-token std1` run the same kind of token through AIL's standard
+module `std.gpu.token` (AIL pull request 1986; this branch needs an AIL with it) instead of
+ail-llm's own plan: `std` three digits, `std1` one digit with the rounding correction of AIL's
+std.gpu.44. Their numbers are those of `f32-fused` and `f32` (the same CPU reference); bfloat16
+scales are read as they are. The load check compares six positions' logits bit for bit and
+each token with that reference. The module has no prefill pass yet, so a prompt goes one
+token a step.
+
 `--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
 `src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the
 CPU at load; if they differ, or there is no GPU, it stays on the CPU and standard error says
@@ -140,7 +148,7 @@ kernel does and gets the same exact integer sums per group. With 4-bit weights t
 are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
 tokens in each float lane (one multiply-add does both) and still be exact.
 
-`./run.sh kernels MODEL_DIR [--act 8] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain] [--dump-plan DIR] [REPS]` times each one-token product of the first
+`./run.sh kernels MODEL_DIR [--act 8] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
 token and one layer's parts outside the products, with attention over N positions (default
 64; past 64 the keys and values are made up) on the cache of `--kv` (default f16, as

@@ -1,0 +1,464 @@
+use std.gpu
+use std.gpu.token as gtk
+use std.time
+
+# `--gpu-token std` and `--gpu-token std1`: a whole decode token through AIL's
+# standard module `std.gpu.token` (std.gpu.45 to std.gpu.49, ADR 1438 of AIL)
+# instead of ail-llm's own plan (gtok.ail). The module owns the jobs, the
+# caches and the scratch; ail-llm gives it the model's bytes (`QPart`s sliced
+# from the weights file), the norms, and for each token the embedding row,
+# which it makes on the CPU. A token is one `Decoder.step`: one command buffer
+# and a read of four bytes (the argmax); `read_logits` when sampling needs
+# them. The module has no prefill pass yet, so a prompt goes one step a token.
+#
+# The numbers are std.gpu.49's: the f32 profile in its fused form (RMSNorm in
+# mode 1, `attn_softmax16`, the device trees, and with one digit the packing's
+# rounding correction of std.gpu.44). These are the numbers of ail-llm's own
+# CPU twin of the fused forms (`tok32_cpu` with `fused` and the form's planes),
+# so the load check compares the logits bit for bit.
+
+## The digit planes of `--gpu-token NAME` through std.gpu.token: `std` three
+## (the exact packing), `std1` one (std.gpu.44's packing and correction).
+pub fn std_planes(name str) int?
+    if name == "std"
+        return 3
+    if name == "std1"
+        return 1
+    none
+
+## The std.gpu.token decoder (`dec`), or `none` where the CPU twin stands in
+## for it (`AIL_LLM_TOKEN_CPU=1`): the same calls, the twin's numbers.
+pub struct SDev
+    dec gtk.Decoder?
+    dev_name str
+    upload_ms int
+
+## The decoder's config for model `m` with `planes` digits and `maxn` cached
+## positions: `sfmt` 1 for bfloat16 scales and biases, 0 for halves; the MLX
+## middle weight 7.5 (std.gpu.44); the vocabulary is the head's rows.
+fn std_cfg(m Model, planes int, maxn int) gtk.TokenCfg
+    c := m.cfg
+    gtk.TokenCfg(
+        dim: c.dim,
+        nh: c.n_heads,
+        nkv: c.n_kv,
+        hd: c.hd,
+        ffn: c.ffn,
+        layers: c.n_layers,
+        vocab: m.head.rows,
+        group: c.group,
+        maxn: maxn,
+        planes: planes,
+        sfmt: if m.bf[0x3f80] == 1.0 then 1 else 0,
+        eps: c.eps,
+        theta: c.theta,
+        mid: TOK_MID,
+    )
+
+## Matrix `q` of the weights file as a `QPart` (std.gpu.45): `rows * cols / 2`
+## bytes of packed 4-bit weights, `rows * cols / group` two-byte scales and as
+## many biases, in the file's format, and the output bias.
+fn std_part(m Model, q QLin) gtk.QPart
+    gpr := q.cols / q.group
+    gtk.QPart(
+        rows: q.rows,
+        w: m.d[q.woff..q.woff + q.rows * (q.cols / 2)],
+        sc: m.d[q.soff..q.soff + q.rows * gpr * 2],
+        bi: m.d[q.boff..q.boff + q.rows * gpr * 2],
+        bias: q.bias,
+    )
+
+## The parts of each of a layer's four products as the decoder stacks them:
+## q, k and v; o; gate and up; down.
+fn std_layer_parts(m Model, li int) List[List[gtk.QPart]]
+    l := m.layers[li]
+    [
+        [std_part(m, l.q), std_part(m, l.k), std_part(m, l.v)],
+        [std_part(m, l.o)],
+        [std_part(m, l.gate), std_part(m, l.up)],
+        [std_part(m, l.down)],
+    ]
+
+## Why model `m` cannot run through std.gpu.token, or "": the fused forms'
+## limits (`tok_fits`) and a row of at most 512 groups (std.gpu.47, which the
+## module asserts).
+fn std_fits(m Model, v TokVar) str
+    why := tok_fits(m, v)
+    if why != ""
+        return why
+    c := m.cfg
+    if c.dim / c.group > 512 or c.ffn / c.group > 512
+        return "a row of more than 512 groups (std.gpu.47)"
+    if m.head.fmt != FMT_MLX or m.head.bits != 4
+        return "only 4-bit MLX weights run in std.gpu.token"
+    for l in m.layers
+        for q in [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
+            if q.fmt != FMT_MLX or q.bits != 4 or q.group != c.group
+                return "only 4-bit MLX weights of the model's group run in std.gpu.token"
+    ""
+
+## The embedded input of token `tok` as the device takes it: the dequantized
+## row, rounded to `f32` (the twin's `x`).
+fn std_embed(m Model, tok int) List[float]
+    to64(to32(dequant_row(m.d, m.embed, m.bf, tok)))
+
+fn qmat(dev gpu.Device, cols int, parts List[gtk.QPart]) gtk.QMat ! Fail
+    q := gtk.upload_qmat(dev, cols, parts) else err
+        return gerr(err)
+    q
+
+fn f32buf(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
+    b := gtk.upload_f32(dev, xs) else err
+        return gerr(err)
+    b
+
+## Opens the device and the decoder of model `m`: the matrices uploaded as the
+## file holds them, then `open_decoder` (the kernels and the caches).
+fn std_open(m Model, planes int, maxn int) SDev ! Fail
+    dev := gpu.open() else err
+        return gerr(err)
+    if dev.vulkan()
+        return Fail(msg: "{dev.name()} is a Vulkan device, and std.gpu.token's kernels (the f32 profile) are Metal only at this AIL")
+    t0 := time.mono_ns()
+    c := m.cfg
+    mut ls := List[gtk.TokenLayer]()
+    for li in 0..c.n_layers
+        ps := std_layer_parts(m, li)
+        l := m.layers[li]
+        ls.push(gtk.TokenLayer(
+            qkv: qmat(dev, c.dim, ps[0])?,
+            o: qmat(dev, c.dim, ps[1])?,
+            gu: qmat(dev, c.dim, ps[2])?,
+            down: qmat(dev, c.ffn, ps[3])?,
+            ln1: f32buf(dev, l.ln1)?,
+            ln2: f32buf(dev, l.ln2)?,
+        ))
+    lnf := f32buf(dev, m.norm)?
+    head := qmat(dev, c.dim, [std_part(m, m.head)])?
+    dec := gtk.open_decoder(dev, std_cfg(m, planes, maxn), ls, lnf, head) else err
+        return gerr(err)
+    SDev(dec: dec, dev_name: dev.name(), upload_ms: (time.mono_ns() - t0) / 1000000)
+
+## Token `tok` at position `pos` through std.gpu.token: the embedding on the
+## CPU (`up`), one `step` (`gpu`: the write, the command buffer, the four
+## bytes) and with `want` 2 `read_logits` (`read`). `want` as in `TokOut`. With
+## no decoder the CPU twin runs in its place from the same input, its cache cut
+## back to `pos` (std's `step` overwrites the cache at `pos` the same way).
+fn sdev_token(m Model, dt DTok, sd SDev, tok int, pos int, want int) TokOut ! Fail
+    if pos < 0 or pos >= dt.maxn
+        return Fail(msg: "the device cache holds {dt.maxn} positions")
+    vocab := m.head.rows
+    t0 := time.mono_ns()
+    x := std_embed(m, tok)
+    t1 := time.mono_ns()
+    mut r := -1
+    mut ys := List[float]()
+    mut t2 := t1
+    if dec := sd.dec
+        r = dec.step(x, pos) else err
+            return gerr(err)
+        t2 = time.mono_ns()
+        if want == 2
+            got := dec.read_logits() else err
+                return gerr(err)
+            ys = got
+    else
+        mut kv := dt.st.kv
+        if kv.n > pos
+            k32_cut(mut kv, pos, m.cfg.n_kv * m.cfg.hd)
+        if kv.n != pos
+            return Fail(msg: "the CPU twin's cache holds {kv.n} positions, not {pos}")
+        o := tok32_cpu_x(m, dt.var, mut kv, to32(x), true)
+        dt.st.kv = kv
+        r = argmax32(o.logits)
+        t2 = time.mono_ns()
+        if want == 2
+            ys = to64(o.logits)
+    t3 := time.mono_ns()
+    t := TTimes(up: t1 - t0, gpu: t2 - t1, read: t3 - t2)
+    if want == 0
+        return TokOut(logits: [], tok: -1, t: t)
+    if r < 0 or r >= vocab
+        return Fail(msg: "the device's argmax {r} is out of range")
+    if want == 1
+        mut only := [-float.INF for _i in 0..vocab]
+        only[r] = 0.0
+        return TokOut(logits: only, tok: r, t: t)
+    TokOut(logits: ys, tok: r, t: t)
+
+## Prompt tokens `toks` at positions `pos0 ..`, one `step` each (std.gpu.token
+## has no prefill pass; every step runs the head too), `want` on the last.
+fn sdev_prefill(m Model, dt DTok, sd SDev, toks List[int], pos0 int, want int) TokOut ! Fail
+    requires toks.len() >= 1
+    if pos0 + toks.len() > dt.maxn
+        return Fail(msg: "the device cache holds {dt.maxn} positions")
+    mut t := no_times()
+    mut out := TokOut(logits: [], tok: -1, t: no_times())
+    for i in 0..toks.len()
+        out = sdev_token(m, dt, sd, toks[i], pos0 + i, if i + 1 == toks.len() then want else 0)?
+        t = TTimes(up: t.up + out.t.up, gpu: t.gpu + out.t.gpu, read: t.read + out.t.read)
+    TokOut(logits: out.logits, tok: out.tok, t: t)
+
+## The ids of the load check, fed one step each from position 0.
+STD_CHECK_IDS := [1, 2, 3, 4, 5, 6]
+
+## The load check: `STD_CHECK_IDS` (modulo the vocabulary) through the decoder
+## from position 0 and through the CPU twin (`tok32_cpu`, the fused form with
+## the decoder's planes): at every position the logits bit for bit and the
+## token the decoder chose equal to the twin's argmax. The decoder gives no
+## layer's output, so only the logits and the token are compared. "" when equal,
+## else what differed.
+fn sdev_check(m Model, sd SDev, v TokVar) str
+    dec := sd.dec else
+        return ""
+    mut kv := new_k32(m)
+    for pos in 0..STD_CHECK_IDS.len()
+        id := STD_CHECK_IDS[pos] % m.head.rows
+        want := tok32_cpu(m, v, mut kv, id, true)
+        got := dec.step(std_embed(m, id), pos) else err
+            return "{err}"
+        lg := dec.read_logits() else err
+            return "{err}"
+        if not same32(lg, want.logits)
+            mut worst := 0.0
+            for i in 0..lg.len().min(want.logits.len())
+                worst = worst.max((lg[i] - want.logits[i].to_float()).abs())
+            return "the logits differ from the CPU twin's at position {pos} (largest difference {worst:.6}; token {got}, twin {argmax32(want.logits)})"
+        if got != argmax32(want.logits)
+            return "the token differs from the CPU twin's argmax at position {pos} ({got} against {argmax32(want.logits)})"
+    ""
+
+## Turns `--gpu-token std` or `std1` on for `m` (`use_gpu_token`).
+fn use_std_token(mut m Model, name str, planes int) str
+    v := TokVar(name: name, fused: true, planes: planes)
+    digits := if planes == 3 then "three digits" else "one digit with the rounding correction of std.gpu.44"
+    why := std_fits(m, v)
+    if why != ""
+        return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
+    if (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
+        sd := SDev(dec: none, dev_name: "", upload_ms: 0)
+        m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
+        return "--gpu-token {name}: std.gpu.token's numbers (std.gpu.49, {digits}) on the CPU reference in the device's place, no device (AIL_LLM_TOKEN_CPU=1); not the exact path's numbers"
+    sd := std_open(m, planes, TOK_CTX) else err
+        return "--gpu-token {name}: not run: {err.msg}; decoding stays on the CPU's exact path"
+    bad := sdev_check(m, sd, v)
+    if bad != ""
+        return "--gpu-token {name}: {bad}; decoding stays on the CPU's exact path"
+    m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
+    _ := set_bf16_fold(mut m, false, false)
+    sf := if m.bf[0x3f80] == 1.0 then "bfloat16" else "half-precision"
+    "--gpu-token {name} on {sd.dev_name} (Metal): AIL's std.gpu.token, {digits}, {sf} scales read as the file holds them, one command buffer a token, uploaded and compiled in {sd.upload_ms} ms; load check: the logits of {STD_CHECK_IDS.len()} positions bit for bit and each token equal to the argmax of ail-llm's CPU twin of the profile; prompts go one step a token (no prefill pass in std.gpu.token); not the exact path's numbers"
+
+## `ail-llm kernels MODEL --gpu-token std|std1` on the device: the time of a
+## greedy token (embedding, `step`) and of one with every logit read back at
+## positions 64, 255 and 1023 (the cache's earlier positions hold whatever is
+## there), beside the CPU's exact token; then prompts of 16, 64 and 128 tokens
+## one step a token from position 0.
+fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
+    _dec := sd.dec else
+        return ["std token on the device: not run (the CPU reference runs in its place)"]
+    c := m.cfg
+    mut lines := ["std token ({dt.var.name}, {dt.var.planes} digit planes) on {sd.dev_name}: one command buffer a token, {12 * c.n_layers + 3} jobs (12 a layer and 3 for the head, std.gpu.token), uploaded and compiled in {sd.upload_ms} ms"]
+    for pos in [64, 255, 1023]
+        if pos >= dt.maxn
+            continue
+        mut best := [
+            TTimes(up: 0, gpu: 1000000000000, read: 0),
+            TTimes(up: 0, gpu: 1000000000000, read: 0),
+        ]
+        for want in [1, 2]
+            for _r in 0..reps.min(5).max(2)
+                r := sdev_token(m, dt, sd, 100 % m.head.rows, pos, want) else err
+                    return lines.concat(["std token at position {pos}: failed: {err.msg}"])
+                b := best[want - 1]
+                if r.t.up + r.t.gpu + r.t.read < b.up + b.gpu + b.read
+                    best[want - 1] = r.t
+        g := best[0]
+        a := best[1]
+        mut cc := made_up_cache(m, pos)
+        t0 := time.mono_ns()
+        _ := step(m, mut cc, 100 % m.head.rows)
+        cpu := time.mono_ns() - t0
+        total := g.up + g.gpu + g.read
+        tps := 1000000000.0 / total.max(1).to_float()
+        lines.push("std token at position {pos}: greedy {ms3(total)} ms = embedding {ms3(g.up)} + step (write, GPU, 4 bytes back) {ms3(g.gpu)} ({tps:.1} tok/s); every logit read back {ms3(a.up + a.gpu + a.read)} ms (read back {ms3(a.read)}); CPU exact token {ms3(cpu)} ms")
+    for n in [16, 64, 128]
+        if n > dt.maxn
+            continue
+        toks := [(100 + (7 * i) % 1000) % m.head.rows for i in 0..n]
+        mut best := 1000000000000
+        for _r in 0..reps.min(5).max(2)
+            r := sdev_prefill(m, dt, sd, toks, 0, 1) else err
+                return lines.concat(["std prompt of {n} tokens: failed: {err.msg}"])
+            best = best.min(r.t.up + r.t.gpu + r.t.read)
+        lines.push("std prompt of {n} tokens from position 0, one step a token (std.gpu.token has no prefill pass): {ms3(best)} ms ({n.to_float() * 1000000000.0 / best.max(1).to_float():.1} prompt tok/s)")
+    dt.st.ids = []
+    lines
+
+# ---- Tests (no device: the CPU-side pieces and the twin standing in) ----
+
+## The config follows the model: its shape, the head's rows as the
+## vocabulary, `sfmt` from the scales' format, MLX's middle weight.
+@test fn std_cfg_follows_the_model()
+    for bf16 in [false, true]
+        m := test_model32s(64, 2, 4, 2, 128, 96, bf16)
+        for planes in [3, 1]
+            c := std_cfg(m, planes, 77)
+            assert_eq(c.dim, 64)
+            assert_eq(c.nh, 4)
+            assert_eq(c.nkv, 2)
+            assert_eq(c.hd, 16)
+            assert_eq(c.ffn, 128)
+            assert_eq(c.layers, 2)
+            assert_eq(c.vocab, 96)
+            assert_eq(c.group, 32)
+            assert_eq(c.maxn, 77)
+            assert_eq(c.planes, planes)
+            assert_eq(c.sfmt, if bf16 then 1 else 0)
+            assert_eq(c.mid, 7.5)
+    assert_eq(std_planes("std"), 3)
+    assert_eq(std_planes("std1"), 1)
+    assert(std_planes("f32") == none)
+    assert(tok_variant_ok("std") and tok_variant_ok("std1") and tok_variant_ok("f32"))
+
+## The parts are the file's bytes of each matrix: their lengths are std.gpu.45's,
+## and the rows of a stack, read back with the stack's own offsets, are the
+## rows of the matrices it joins (q, k and v; gate and up).
+@test fn std_parts_are_the_matrices()
+    for bf16 in [false, true]
+        m := test_model32s(64, 2, 4, 2, 128, 96, bf16)
+        for li in 0..2
+            l := m.layers[li]
+            ps := std_layer_parts(m, li)
+            mats := [[l.q, l.k, l.v], [l.o], [l.gate, l.up], [l.down]]
+            for k in 0..4
+                mut w := b""
+                mut sc := b""
+                mut bi := b""
+                mut rows := 0
+                for i in 0..mats[k].len()
+                    q := mats[k][i]
+                    p := ps[k][i]
+                    assert_eq(p.rows, q.rows)
+                    assert_eq(p.w.len(), q.rows * q.cols / 2)
+                    assert_eq(p.sc.len(), q.rows * q.cols / q.group * 2)
+                    assert_eq(p.bi.len(), p.sc.len())
+                    assert_eq(p.bias.len(), q.bias.len())
+                    w = w.concat(p.w)
+                    sc = sc.concat(p.sc)
+                    bi = bi.concat(p.bi)
+                    rows += p.rows
+                d := w.concat(sc).concat(bi)
+                q0 := mats[k][0]
+                mut st := q0
+                st.woff = 0
+                st.soff = w.len()
+                st.boff = w.len() + sc.len()
+                st.rows = rows
+                mut r := 0
+                for q in mats[k]
+                    for i in [0, q.rows / 2, q.rows - 1]
+                        assert(same_bits(dequant_row(d, st, m.bf, r + i), dequant_row(m.d, q, m.bf, i)))
+                    r += q.rows
+        hp := std_part(m, m.head)
+        assert_eq(hp.rows, 96)
+        assert_eq(hp.w.len(), 96 * 32)
+
+## The embedded input is the twin's: the dequantized row rounded to `f32`.
+@test fn std_embed_is_the_twins()
+    m := test_model32(64, 2, 4, 2, 128, 96)
+    for tok in [0, 5, 95]
+        x := std_embed(m, tok)
+        assert_eq(x.len(), 64)
+        assert(same32(x, to32(dequant_row(m.d, m.embed, m.bf, tok))))
+
+## The rotation tables std.gpu.token's `step` writes (`rope_tables` of
+## std/gpu/token.ail: `1 / theta^(2 i / hd)` in `float`, `cos` and `sin` of
+## `pos` times it, rounded to `f32`) are the twin's (`rope_tables32` over the
+## model's `inv_freq`). Written out here: the module's function is private.
+@test fn std_rope_tables_are_the_twins()
+    m := test_model32(64, 2, 4, 2, 128, 96)
+    c := std_cfg(m, 3, 64)
+    half := c.hd / 2
+    inv := [1.0 / c.theta.pow(2.0 * i.to_float() / c.hd.to_float()) for i in 0..half]
+    for pos in [0, 1, 17, 255, 4095]
+        cs, sn := rope_tables32(m, pos)
+        assert(same32([(pos.to_float() * f).cos().to_f32().to_float() for f in inv], cs))
+        assert(same32([(pos.to_float() * f).sin().to_f32().to_float() for f in inv], sn))
+
+## A model with a row of more than 512 groups does not run (std.gpu.47 would
+## trap); the made-up models do.
+@test fn std_fits_rows()
+    m := test_model32(64, 2, 4, 2, 128, 96)
+    assert_eq(std_fits(m, TokVar(name: "std", fused: true, planes: 3)), "")
+    mut wide := m
+    wide.cfg.ffn = 513 * 32
+    assert(std_fits(wide, TokVar(name: "std", fused: true, planes: 3)).contains("512 groups"))
+
+## Through the std forms' calls with the CPU twin standing in for the decoder:
+## a greedy token is the argmax of the logits read back; a request that
+## extends an earlier one and its output reuses every position and gets the
+## bits of a fresh run; a position past the cache fails instead of trapping.
+@test fn std_feed_reuse_matches_fresh()
+    m := test_model32(64, 2, 4, 2, 128, 96)
+    first := [5, 9, 13, 2, 7, 30, 31, 32, 33]
+    for name in ["std", "std1"]
+        planes := std_planes(name) else 3
+        v := TokVar(name: name, fused: true, planes: planes)
+        sd := SDev(dec: none, dev_name: "", upload_ms: 0)
+        dt := DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 32)
+        r0 := tok_feed(m, dt, first, 2) else err
+            assert_eq(err.msg, "")
+            return
+        l0, k0 := r0
+        assert_eq(k0, 0)
+        mut ids := first
+        mut nxt := argmax(l0)
+        for _i in 0..3
+            g := dtok_token(m, dt, nxt, ids.len(), 1) else err
+                assert_eq(err.msg, "")
+                return
+            a := dtok_token(m, dt, nxt, ids.len(), 2) else err
+                assert_eq(err.msg, "")
+                return
+            assert_eq(g.tok, argmax(a.logits))
+            assert_eq(g.logits[g.tok], 0.0)
+            dt.st.ids.push(nxt)
+            ids.push(nxt)
+            nxt = g.tok
+        ids.extend([50, 51])
+        r1 := tok_feed(m, dt, ids, 2) else err
+            assert_eq(err.msg, "")
+            return
+        got, kept := r1
+        assert_eq(kept, first.len() + 3)
+        fresh := DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 32)
+        r2 := tok_feed(m, fresh, ids, 2) else err
+            assert_eq(err.msg, "")
+            return
+        want, _ := r2
+        assert(same_bits(got, want))
+        # The std forms' twin is the fused forms' (std is f32-fused's, std1 is f32's).
+        other := tok_variant(if planes == 3 then "f32-fused" else "f32") else v
+        ot := DTok(var: other, g: none, sd: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 32)
+        r3 := tok_feed(m, ot, ids, 2) else err
+            assert_eq(err.msg, "")
+            return
+        o3, _ := r3
+        assert(same_bits(got, o3))
+        _over := dtok_token(m, dt, 1, 32, 1) else err
+            assert(err.msg.contains("32 positions"))
+            continue
+        assert(false, "a position past the cache must fail")
+
+## On a Metal device the decoder gives the CPU twin's logits and tokens bit
+## for bit on the made-up models (half and bfloat16 scales, both planes); with
+## no device, or a Vulkan one, the reason is given.
+@needs(fs) @test fn std_device_matches_cpu()
+    for bf16 in [false, true]
+        m := test_model32s(64, 2, 4, 2, 128, 96, bf16)
+        for planes in [3, 1]
+            if sd := std_open(m, planes, 64)
+                assert_eq(sdev_check(m, sd, TokVar(name: "t", fused: true, planes: planes)), "")
+            else err
+                assert(err.msg.len() > 0)

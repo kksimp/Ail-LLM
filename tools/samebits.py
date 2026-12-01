@@ -294,7 +294,7 @@ def main():
     # ids are reported against the exact path's, not required to equal them. Where its kernels do not run (they
     # are Metal only), AIL_LLM_TOKEN_CPU=1 runs the profile's CPU reference in the device's place.
     exact = gen([])[0].split()
-    for form in ("f32", "f32-fused", "f32-plain"):
+    for form in ("f32", "f32-fused", "f32-plain", "std", "std1"):
         env = dict(os.environ)
         for attempt in (0, 1):
             p = subprocess.run([exe, model, "x", "--ids", ids, "-n", "80", "--quiet"] + more + ["--gpu-token", form],

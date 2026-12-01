@@ -44,6 +44,11 @@ PF_BLOCK := 128
 PF_SUMS := 384 * 1048576
 PF_SCRATCH := 64 * 1048576
 
+## The middle weight of the 4-bit MLX codes (0 to 15): the one-digit packing's
+## rounding correction gives back what rounding took at this weight
+## (std.gpu.44, ADR 1427 of AIL).
+TOK_MID := 7.5
+
 ## A form of the token (AIL's `layer.ail token` names): `plain` (24 dispatches
 ## a layer, any scale type, the RMSNorm's sum in order), `fused`
 ## (std.gpu.21's fused jobs and `Kernels32.product`, 12 a layer, three digits)
@@ -68,8 +73,10 @@ pub fn tok_variant(name str) TokVar?
         return TokVar(name: "plain", fused: false, planes: 3)
     none
 
+## Every name `--gpu-token` takes: this file's forms and the std.gpu.token
+## forms of gstd.ail (`std`, `std1`).
 pub fn tok_variant_ok(name str) bool
-    tok_variant(name) != none
+    tok_variant(name) != none or std_planes(name) != none
 
 ## The RMSNorm's mode of form `v`: 1 (the tree, std.gpu.43) in the fused forms.
 fn tv_rm(v TokVar) int
@@ -112,8 +119,9 @@ struct TMat
 
 ## The buffers a packing writes. The plain form and the prompt blocks: `xt`,
 ## the digits as `block_u4i8` lanes. The fused forms: a buffer a digit plane
-## (`x0`; `x1` and `x2` are `x0` for one digit) and a zero correction `cx` for
-## mode 1 of the fold. Both: a scale and a sum a group.
+## (`x0`; `x1` and `x2` are `x0` for one digit). Both: a scale, a sum and,
+## with one digit, the rounding correction `cx` of std.gpu.44 a group (mode 1
+## of the fold).
 struct TPack
     xt int
     x0 int
@@ -410,7 +418,9 @@ fn tok_plan(m Model, v TokVar, maxn int, kv K32, block int) TPlan ! Fail
     nbm := (maxn + 15) / 16
     bf16 := m.bf[0x3f80] == 1.0
     mut halves := List[int]()
-    if v.fused and bf16
+    # The std forms' plan (dumped for replay only) reads bfloat16 scales as the
+    # file holds them, as std.gpu.token does (`sfmt` 1, std.gpu.47).
+    if v.fused and bf16 and std_planes(v.name) == none
         t, why := tok_halves(m)
         if why != ""
             return Fail(msg: why)
@@ -548,7 +558,7 @@ fn TPlan.pre_bufs(mut self, cfg Config, v TokVar, want int) TPre
             x2: -1,
             sx: self.zero("pf pack.sx", b * (cmax / cfg.group) * 4),
             xs: self.zero("pf pack.xs", b * (cmax / cfg.group) * 4),
-            cx: -1,
+            cx: self.zero("pf pack.cx", b * (cmax / cfg.group) * 4),
         ),
         sums: self.zero("pf sums", (big * b).max(self.head.rows * gd) * v.planes * 4),
     )
@@ -661,9 +671,10 @@ fn pack_step(mut ss List[TStep], x int, p TPack, cols int, group int)
     )
 
 ## A fused packing job (`rms_pack`, `swiglu_pack`, `attn_sum_pack`): its first
-## buffers, then the planes and the scales of `p`.
+## buffers, then the planes, the scales and sums of `p` and its one-digit
+## correction `cx` (std.gpu.44: the packing writes it with one digit).
 fn plane_bufs(first List[int], p TPack) List[int]
-    first.concat([p.x0, p.x1, p.x2, p.sx, p.xs])
+    first.concat([p.x0, p.x1, p.x2, p.sx, p.xs, p.cx])
 
 ## The dispatches of a token at position `pos` (`pos + 1` positions after it),
 ## the head and the argmax with `head`. Fused forms: 12 a layer and 3 for the
@@ -683,6 +694,7 @@ fn TPlan.steps(self, cfg Config, pos int, head bool) List[TStep]
     rm := tv_rm(self.var)
     eb := gdec.f32_bits(cfg.eps.to_f32())
     sb := gdec.f32_bits(1.0.to_f32() / hd.to_f32().sqrt())
+    midb := gdec.f32_bits(TOK_MID.to_f32())
     four := hd % 4 == 0
     mut xin := self.x
     for l in self.lays
@@ -694,7 +706,7 @@ fn TPlan.steps(self, cfg Config, pos int, head bool) List[TStep]
                 "rms+pack",
                 "rms_pack_f32",
                 plane_bufs([xin, l.ln1], pd),
-                [dim, eb, rm, group, lim, pl],
+                [dim, eb, rm, group, lim, pl, midb],
                 dim,
                 group,
             )
@@ -747,7 +759,7 @@ fn TPlan.steps(self, cfg Config, pos int, head bool) List[TStep]
                 "attn+pack",
                 "attn_sum_pack_f32",
                 plane_bufs([self.fast], pd),
-                [n, hd, self.maxn, group, lim, pl],
+                [n, hd, self.maxn, group, lim, pl, midb],
                 dim,
                 group,
             )
@@ -757,7 +769,7 @@ fn TPlan.steps(self, cfg Config, pos int, head bool) List[TStep]
                 "rms+pack",
                 "rms_pack_f32",
                 plane_bufs([self.x2, l.ln2], pd),
-                [dim, eb, rm, group, lim, pl],
+                [dim, eb, rm, group, lim, pl, midb],
                 dim,
                 group,
             )
@@ -767,7 +779,7 @@ fn TPlan.steps(self, cfg Config, pos int, head bool) List[TStep]
                 "swiglu+pack",
                 "swiglu_pack_f32",
                 plane_bufs([self.gu], self.pffn),
-                [cfg.ffn, group, lim, pl],
+                [cfg.ffn, group, lim, pl, midb],
                 cfg.ffn,
                 group,
             )
@@ -827,7 +839,7 @@ fn TPlan.steps(self, cfg Config, pos int, head bool) List[TStep]
             "rms+pack",
             "rms_pack_f32",
             plane_bufs([xin, self.lnf], self.pdim),
-            [dim, eb, rm, group, lim, pl],
+            [dim, eb, rm, group, lim, pl, midb],
             dim,
             group,
         )
@@ -850,8 +862,8 @@ fn TPlan.pf_product(self, mut ss List[TStep], m TMat, x int, out int, ntok int, 
         mut ss,
         "pack",
         "pack_tok_f32",
-        [x, pre.pk.xt, pre.pk.sx, pre.pk.xs],
-        [m.group, glay.pack_lim(m.group), m.cols, ntok, tok0, pl],
+        [x, pre.pk.xt, pre.pk.sx, pre.pk.xs, pre.pk.cx],
+        [m.group, glay.pack_lim(m.group), m.cols, ntok, tok0, pl, gdec.f32_bits(TOK_MID.to_f32())],
         ntok * groups,
         0,
     )
@@ -860,8 +872,8 @@ fn TPlan.pf_product(self, mut ss List[TStep], m TMat, x int, out int, ntok int, 
         mut ss,
         "fold",
         "fold_tok_f32",
-        [pre.sums, m.sc, m.bi, pre.pk.sx, pre.pk.xs, if m.bias >= 0 then m.bias else pre.pk.sx, out],
-        [groups, ntok, m.rows, if m.bias >= 0 then 1 else 0, self.sfmt, pl],
+        [pre.sums, m.sc, m.bi, pre.pk.sx, pre.pk.xs, pre.pk.cx, if m.bias >= 0 then m.bias else pre.pk.sx, out],
+        [groups, ntok, m.rows, if m.bias >= 0 then 1 else 0, self.sfmt, pl, gdec.f32_bits(TOK_MID.to_f32())],
         m.rows * ntok,
         0,
     )
@@ -1012,6 +1024,8 @@ struct Pk32
     xt bytes
     sx List[f32]
     xs List[f32]
+    ## The rounding correction of one digit (std.gpu.44), zero for three.
+    cx List[f32]
     planes int
 
 ## The packing of std.gpu.20 (`planes` 3) and std.gpu.21 (`planes` 1: one digit
@@ -1028,6 +1042,8 @@ fn pack32(x List[f32], group int, planes int) Pk32
     mut d2s := List[u8]()
     mut sx := List[f32]()
     mut xs := List[f32]()
+    mut cx := List[f32]()
+    mid := TOK_MID.to_f32()
     mut g := 0
     while g < n
         mut sa := zero
@@ -1046,10 +1062,12 @@ fn pack32(x List[f32], group int, planes int) Pk32
         inv := one / s
         sx.push(s)
         xs.push(sum)
+        mut si := 0
         for odd in 0..2
             mut j := g + odd
             while j < g + group
                 xi := (x[j] * inv).to_float().round().to_int()
+                si += xi
                 d0 := ((xi + 128) & 255) - 128
                 r1 := (xi - d0) >> 8
                 d1 := ((r1 + 128) & 255) - 128
@@ -1058,11 +1076,13 @@ fn pack32(x List[f32], group int, planes int) Pk32
                 d1s.push_u8(d1 & 255)
                 d2s.push_u8(d2 & 255)
                 j += 2
+        # std.gpu.44: `mid * (xs - sx * float(d))`, `d` the digits' sum, each one `f32` operation.
+        cx.push(if planes == 1 then mid * (sum - s * si.to_f32()) else zero)
         g += group
     if planes == 3
         d0s.extend(d1s)
         d0s.extend(d2s)
-    Pk32(xt: bytes.from_list(d0s).block_i8(n), sx: sx, xs: xs, planes: planes)
+    Pk32(xt: bytes.from_list(d0s).block_i8(n), sx: sx, xs: xs, cx: cx, planes: planes)
 
 ## Rows per `block_u4i8` call of `rows32`.
 ROWS32 := 1024
@@ -1087,8 +1107,9 @@ fn tree32_in(mut t List[f32]) f32
 ## `m` times the packed input in the f32 profile, appended to `out`: the group
 ## terms of `Ops32.fold` (`fold32_term` of AIL's tools/gpu/msl/fold32.h: three
 ## digits mode 0, `s * sx * float(v) + b * xs`; one digit mode 1,
-## `s * (sx * float(v) + cx) + b * xs` with `cx` 0, which is what the fused
-## product and the prompt block's fold take, std.gpu.37 and ADR 1396) summed as
+## `s * (sx * float(v) + cx) + b * xs` with the packing's correction `cx`
+## (std.gpu.44, ADR 1427 of AIL), which is what the fused product and the
+## prompt block's fold take, std.gpu.37 and ADR 1396) summed as
 ## the tree of std.gpu.42, then `+ bias[row]`. `rows32_ail` below writes it
 ## out; AIL's native `rows_u4i8_f32` (type.bytes.50, `rows32_native`) is the
 ## same bits, which a test holds it to, but on ARM64 it overwrites the heap at
@@ -1103,7 +1124,7 @@ fn rows32_native(mut out List[f32], d bytes, m QLin, bf List[float], p Pk32)
     w := d[m.woff..m.woff + m.rows * rb]
     sc := d[m.soff..m.soff + m.rows * gpr * 2]
     bi := d[m.boff..m.boff + m.rows * gpr * 2]
-    cx := if p.planes == 1 then [0.0.to_f32() for _g in 0..gpr] else List[f32]()
+    cx := if p.planes == 1 then p.cx else List[f32]()
     at := out.len()
     if bf[0x3f80] == 1.0
         out.rows_u4i8_f32_bf16(w, sc, bi, p.xt, p.sx, cx, p.xs, rb, m.group / 2, 0, m.rows)
@@ -1117,7 +1138,7 @@ fn rows32_ail(mut out List[f32], d bytes, m QLin, bf List[float], p Pk32)
     gpr := m.cols / m.group
     rb := m.cols / 2
     wts := d[m.woff..m.woff + m.rows * rb]
-    cx := [0.0.to_f32() for _g in 0..gpr]
+    cx := p.cx
     mut terms := List[f32]()
     mut a := 0
     while a < m.rows
@@ -1267,9 +1288,13 @@ fn rope_tables32(m Model, pos int)(List[f32], List[f32])
 ## decode token, or a token of a prompt block, which has the same numbers
 ## (std.gpu.27; every sum of the softmax is the tree, std.gpu.43).
 fn tok32_cpu(m Model, v TokVar, mut kv K32, tok int, head bool) Tok32
+    tok32_cpu_x(m, v, mut kv, to32(dequant_row(m.d, m.embed, m.bf, tok)), head)
+
+## `tok32_cpu` from the embedded input `x0` (`dim` numbers).
+fn tok32_cpu_x(m Model, v TokVar, mut kv K32, x0 List[f32], head bool) Tok32
     cs, sn := rope_tables32(m, kv.n)
     rm := tv_rm(v)
-    mut x := to32(dequant_row(m.d, m.embed, m.bf, tok))
+    mut x := x0
     mut outs := List[List[f32]]()
     for li in 0..m.cfg.n_layers
         x = layer32(m, li, v.planes, rm, x, mut kv, cs, sn)
@@ -1334,6 +1359,9 @@ struct TokState
 pub struct DTok
     pub var TokVar
     g TDev?
+    ## `--gpu-token std|std1`: AIL's std.gpu.token decoder (gstd.ail), or its
+    ## CPU stand-in; `none` in this file's forms.
+    sd SDev?
     st ref TokState
     pub maxn int
 
@@ -1566,6 +1594,8 @@ fn tdev_prefill(m Model, td TDev, toks List[int], pos0 int, want int) TokOut ! F
 ## Token `tok` at position `pos` through `--gpu-token`: on the device, or on
 ## the CPU reference in the CPU mode (whose cache must hold `pos` positions).
 fn dtok_token(m Model, dt DTok, tok int, pos int, want int) TokOut ! Fail
+    if sd := dt.sd
+        return sdev_token(m, dt, sd, tok, pos, want)
     if td := dt.g
         return tdev_token(m, td, tok, pos, want)
     mut kv := dt.st.kv
@@ -1584,6 +1614,8 @@ fn dtok_token(m Model, dt DTok, tok int, pos int, want int) TokOut ! Fail
 ## blocks, or the CPU reference's prompt tokens (the same numbers, whatever the
 ## blocks: std.gpu.27).
 fn dtok_prefill(m Model, dt DTok, toks List[int], pos0 int, want int) TokOut ! Fail
+    if sd := dt.sd
+        return sdev_prefill(m, dt, sd, toks, pos0, want)
     if td := dt.g
         return tdev_prefill(m, td, toks, pos0, want)
     mut kv := dt.st.kv
@@ -1660,8 +1692,10 @@ fn tdev_check(m Model, td TDev, v TokVar) str
 ## happened. `AIL_LLM_TOKEN_CPU=1` runs the CPU reference in the device's place
 ## (slow; for checking the profile's numbers where there is no Metal).
 pub fn use_gpu_token(mut m Model, name str) str
+    if planes := std_planes(name)
+        return use_std_token(mut m, name, planes)
     v0 := tok_variant(name) else
-        return "--gpu-token takes f32, f32-fused or f32-plain; decoding stays on the CPU's exact path"
+        return "--gpu-token takes f32, f32-fused, f32-plain, std or std1; decoding stays on the CPU's exact path"
     mut v := v0
     mut note := ""
     if v.fused and m.bf[0x3f80] == 1.0
@@ -1681,7 +1715,7 @@ pub fn use_gpu_token(mut m Model, name str) str
     if why != ""
         return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
     if (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
-        m.dtok = DTok(var: v, g: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
+        m.dtok = DTok(var: v, g: none, sd: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
         # The reference reads the bfloat16 originals: the same values.
         cn := if note.starts_with(" (bfloat16") then " (bfloat16 scales and biases all exactly halves: a device would take them converted)" else note
         return "--gpu-token {name}: the f32 profile ({v.name}) on the CPU reference, no device (AIL_LLM_TOKEN_CPU=1){cn}; not the exact path's numbers"
@@ -1690,7 +1724,7 @@ pub fn use_gpu_token(mut m Model, name str) str
     bad := tdev_check(m, td, v)
     if bad != ""
         return "--gpu-token {name}: {bad}; decoding stays on the CPU's exact path"
-    m.dtok = DTok(var: v, g: td, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
+    m.dtok = DTok(var: v, g: td, sd: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
     # The device holds its own halves: the CPU's copies (`set_bf16_fold`) go,
     # so the scales are not held twice; a fallback to the CPU folds in AIL
     # (the same bits).
@@ -1902,6 +1936,8 @@ pub fn bench_tok(m Model, reps int, ids List[int]) List[str]
         return ["f32 token: failed: {err.msg}"]
     lines.extend(q)
     dt.st.ids = []
+    if sd := dt.sd
+        return lines.concat(bench_std(m, dt, sd, reps))
     td := dt.g else
         lines.push("f32 token on the device: not run (the CPU reference runs in its place)")
         return lines
@@ -2110,6 +2146,17 @@ pub fn tok_dump_plans(m Model, dir str, pos int) List[str]
             lines.push("{v.name} prefill: not written: {err.msg}")
             continue
         lines.push(said2)
+    # std.gpu.token's token (gstd.ail) is this file's fused plan job for job
+    # (`Decoder.jobs` of AIL's std/gpu/token.ail: 12 a layer, 3 for the head,
+    # the same kernels, constants and layouts), with the scales read in the
+    # file's format. Its decode token only: the module has no prompt blocks.
+    for name in ["std", "std1"]
+        planes := std_planes(name) else continue
+        v := TokVar(name: name, fused: true, planes: planes)
+        said := tok_dump(m, v, pos, "{dir}/token-{name}.plan") else err
+            lines.push("{name}: not written: {err.msg}")
+            continue
+        lines.push(said)
     lines
 # ---- Tests ----
 
@@ -2410,7 +2457,7 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
     first := [5, 9, 13, 2, 7, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43]
     for name in ["f32", "f32-fused", "f32-plain"]
         v := tok_variant(name) else TokVar(name: "", fused: false, planes: 3)
-        dt := DTok(var: v, g: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 64)
+        dt := DTok(var: v, g: none, sd: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 64)
         r0 := tok_feed(m, dt, first, 2) else err
             assert_eq(err.msg, "")
             return
@@ -2429,7 +2476,7 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
             return
         got, kept := r1
         assert_eq(kept, first.len() + 3)
-        fresh := DTok(var: v, g: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 64)
+        fresh := DTok(var: v, g: none, sd: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 64)
         r2 := tok_feed(m, fresh, ids, 2) else err
             assert_eq(err.msg, "")
             return
