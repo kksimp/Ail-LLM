@@ -85,6 +85,12 @@ text repeats. How long a draft may be is decided from the measured times of a st
 pass and from how often drafts held; `--no-lookup` turns drafts off and
 `AIL_LLM_GPU_DRAFT=N` fixes their length (0: none).
 
+`--gpu-token stdf` and `stdh` are std.gpu.token's float modes (AIL's std.gpu.52): the weights
+dequantised in registers and multiplied with `f32` (`stdf`) or half-precision (`stdh`, groups
+of 64 only) activations, no packing. They are the fast forms and are not bit exact: the load
+check asks for logits near the three-digit CPU twin's and for each token to be the argmax of
+the device's own logits. No drafts in these two, and their prompts go a step a token.
+
 `--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
 `src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the
 CPU at load; if they differ, or there is no GPU, it stays on the CPU and standard error says
