@@ -237,16 +237,11 @@ pub struct NeState
     chunk_ns int
     head_ns int
 
-## The Neural Engine engine (`Drafter`): the loaded models (handles that
-## never change) beside the state.
-pub struct NeDrafter
-    st ref NeState
-    chunks List[neural.Model]
-    head neural.Model
-
-## The helper `m` on the Neural Engine: its models are built into the cache
-## the first time (a minute or so, said on stderr) and loaded.
-pub fn ne_drafter(m Model) NeDrafter ! Fail
+## The helper `m`'s models on the Neural Engine, the chunk models in order
+## and the head last: built into the cache the first time (said on stderr)
+## and loaded. They are handles that never change; their input buffers hold
+## the cache.
+pub fn ne_models(m Model) List[neural.Model] ! Fail
     why := ne_available()
     if why != ""
         return Fail(msg: "neural engine: {why}")
@@ -259,18 +254,25 @@ pub fn ne_drafter(m Model) NeDrafter ! Fail
         io.eprint("helper: neural engine models written in {(time.mono_ns() - t0) / 1000000} ms")
     per := ne_per(m.cfg.n_layers)
     t1 := time.mono_ns()
-    mut chunks := List[neural.Model]()
+    mut ms := List[neural.Model]()
     for i in 0..m.cfg.n_layers / per
         cm := neural.load("{dir}/c{i}.mlmodelc", neural.Units.NeuralEngine) else e
             return Fail(msg: e.why)
-        chunks.push(cm)
+        ms.push(cm)
     head := neural.load("{dir}/head.mlmodelc", neural.Units.NeuralEngine) else e
         return Fail(msg: e.why)
-    io.eprint("helper: neural engine models loaded in {(time.mono_ns() - t1) / 1000000} ms ({chunks.len()} of {per} layers and the head, {ctx} positions)")
-    st := ref NeState(
+    ms.push(head)
+    io.eprint("helper: neural engine models loaded in {(time.mono_ns() - t1) / 1000000} ms ({ms.len() - 1} of {per} layers and the head, {ctx} positions)")
+    ms
+
+## A new state for the helper `m`. It is a plain value that its task keeps
+## in a variable and passes `mut` (`ne_worker`): on the M2 a `ref` to it read
+## back overwritten (kksimp/ail#2113).
+pub fn ne_state(m Model) NeState
+    NeState(
         m: m,
-        per: per,
-        ctx: ctx,
+        per: ne_per(m.cfg.n_layers),
+        ctx: NE_CTX,
         ids: [],
         pr: [],
         nxt: -1,
@@ -287,23 +289,23 @@ pub fn ne_drafter(m Model) NeDrafter ! Fail
         chunk_ns: 0,
         head_ns: 0,
     )
-    io.eprint("helper: neural engine state made (check {st.check}, dead {st.dead}, {st.ctx} positions)")
-    NeDrafter(st: st, chunks: chunks, head: head)
 
 ## Runs token `tok` at the next position and sets the greedy token after it.
-fn NeState.step(mut self, chunks List[neural.Model], head neural.Model, tok int) ! neural.NeuralError
+fn NeState.step(mut self, ms List[neural.Model], tok int) ! neural.NeuralError
+    nc := ms.len() - 1
+    head := ms[nc]
     c := self.m.cfg
     t := self.ids.len()
     half := c.hd / 2
     cs := [(t.to_float() * self.m.inv_freq[i % half]).cos() for i in 0..c.hd]
     sn := [(t.to_float() * self.m.inv_freq[i % half]).sin() for i in 0..c.hd]
     mask := [(if i < t then 0.0 else NE_MASK) for i in 0..self.ctx]
-    for i in 0..chunks.len()
-        cm := chunks[i]
+    for i in 0..nc
+        cm := ms[i]
         if i == 0
             cm.input("x").write(embed_row(self.m, tok))
         else
-            cm.input("x").copy_from(chunks[i - 1].output("y"))
+            cm.input("x").copy_from(ms[i - 1].output("y"))
         cm.input("cos").write(cs)
         cm.input("sin").write(sn)
         cm.input("mask").write(mask)
@@ -318,7 +320,7 @@ fn NeState.step(mut self, chunks List[neural.Model], head neural.Model, tok int)
                 at := (g * self.ctx + t) * c.hd
                 cm.input("k{l}").copy_part(at, cm.output("nk{l}"), g * c.hd, c.hd)
                 cm.input("v{l}").copy_part(at, cm.output("nv{l}"), g * c.hd, c.hd)
-    head.input("x").copy_from(chunks[chunks.len() - 1].output("y"))
+    head.input("x").copy_from(ms[nc - 1].output("y"))
     h0 := time.mono_ns()
     head.run()?
     self.head_ns += time.mono_ns() - h0
@@ -351,20 +353,13 @@ fn NeState.cut(mut self, n int)
             truncate(mut self.cc, n)
 
 ## Feeds `toks` with their probabilities `ps`, a token a run, until `stop`.
-fn NeState.feed(
-    mut self,
-    chunks List[neural.Model],
-    head neural.Model,
-    toks List[int],
-    ps List[int],
-    stop Atomic[bool],
-)
+fn NeState.feed(mut self, ms List[neural.Model], toks List[int], ps List[int], stop Atomic[bool])
     t0 := time.mono_ns()
     for j in 0..toks.len()
         if self.dead or self.ids.len() >= self.ctx or stop.load()
             self.nxt = -1
             break
-        self.step(chunks, head, toks[j]) else e
+        self.step(ms, toks[j]) else e
             io.eprint("helper: neural engine: {e.why}; decoding goes on without it")
             self.dead = true
             self.nxt = -1
@@ -372,79 +367,96 @@ fn NeState.feed(
         self.pr.push(ps[j])
     self.ns += time.mono_ns() - t0
 
-impl Drafter for NeDrafter
-    fn propose(self, seq List[int], k int, min_p int, stop Atomic[bool]) Proposal
-        st := self.st
-        mut out := Proposal(toks: [], probs: [])
-        if st.asked < 3
-            io.eprint("helper: neural engine asked after {seq.len()} tokens (has {st.ids.len()}, check {st.check}, dead {st.dead})")
-            st.asked += 1
-        if st.dead or seq.len() >= st.ctx
+## Up to `k` tokens the helper expects after `seq`, greedy, each with its
+## probability; it stops before one under `min_p` and when `stop` is set
+## (`Drafter.propose`).
+fn NeState.propose(
+    mut self,
+    ms List[neural.Model],
+    seq List[int],
+    k int,
+    min_p int,
+    stop Atomic[bool],
+) Proposal
+    mut out := Proposal(toks: [], probs: [])
+    if self.asked < 3
+        io.eprint("helper: neural engine asked after {seq.len()} tokens (has {self.ids.len()}, check {self.check}, dead {self.dead})")
+        self.asked += 1
+    if self.dead or seq.len() >= self.ctx
+        return out
+    mut n := 0
+    lim := self.ids.len().min(seq.len())
+    while n < lim and self.ids[n] == seq[n]
+        n += 1
+    if n < seq.len()
+        self.cut(n)
+    elif n == self.ids.len() and self.nxt < 0 and n > 0
+        # The cache ends where the prefix does, with no token after it.
+        self.cut(n - 1)
+    if self.ids.len() < seq.len()
+        rest := seq[self.ids.len()..]
+        self.feed(ms, rest, [-1 for _t in rest], stop)
+    if self.ids.len() < seq.len()
+        return out
+    # Tokens run ahead before, then the model.
+    for i in seq.len()..self.ids.len()
+        if out.toks.len() >= k or self.pr[i] < min_p
             return out
-        mut n := 0
-        lim := st.ids.len().min(seq.len())
-        while n < lim and st.ids[n] == seq[n]
-            n += 1
-        if n < seq.len()
-            st.cut(n)
-        elif n == st.ids.len() and st.nxt < 0 and n > 0
-            # The cache ends where the prefix does, with no token after it.
-            st.cut(n - 1)
-        if st.ids.len() < seq.len()
-            rest := seq[st.ids.len()..]
-            st.feed(self.chunks, self.head, rest, [-1 for _t in rest], stop)
-        if st.ids.len() < seq.len()
-            return out
-        # Tokens run ahead before, then the model.
-        for i in seq.len()..st.ids.len()
-            if out.toks.len() >= k or st.pr[i] < min_p
-                return out
-            out.toks.push(st.ids[i])
-            out.probs.push(st.pr[i])
-        while out.toks.len() < k and st.nxt >= 0 and st.nxp >= min_p and not stop.load()
-            out.toks.push(st.nxt)
-            out.probs.push(st.nxp)
-            if out.toks.len() < k
-                st.feed(self.chunks, self.head, [st.nxt], [st.nxp], stop)
-        out
+        out.toks.push(self.ids[i])
+        out.probs.push(self.pr[i])
+    while out.toks.len() < k and self.nxt >= 0 and self.nxp >= min_p and not stop.load()
+        out.toks.push(self.nxt)
+        out.probs.push(self.nxp)
+        if out.toks.len() < k
+            self.feed(ms, [self.nxt], [self.nxp], stop)
+    out
 
-    fn accept(self, seq List[int])
-        st := self.st
-        mut n := 0
-        lim := st.ids.len().min(seq.len())
-        while n < lim and st.ids[n] == seq[n]
-            n += 1
-        st.cut(n)
+## `helper_worker` for the Neural Engine, the state a value of the caller's:
+## until `Shared.stop`, a token at a time it lengthens its proposal after
+## the latest target and publishes it, then waits for a new target.
+pub fn ne_worker(sh Shared, mut st NeState, ms List[neural.Model], k int, min_p int)
+    mut seen := -1
+    mut n := 0
+    while not sh.done.load()
+        v := sh.ver.load()
+        if v != seen
+            seen = v
+            n = 0
+        target := sh.target.get()
+        t0 := time.mono_ns()
+        p := st.propose(ms, target, n + 1, min_p, sh.done)
+        mut tn := time.mono_ns() - t0
+        if p.toks.len() <= n
+            tn = sh.run.get().tok_ns
+        sh.run.set(Run(target: target, toks: p.toks, probs: p.probs, tok_ns: tn))
+        if p.toks.len() > n and p.toks.len() < k
+            n = p.toks.len()
+            continue
+        n = p.toks.len()
+        # Nothing more to do for this target: wait for the next one.
+        select
+            _w := sh.kick.recv() =>
+                n += 0
+            closed => break
+            after 20 =>
+                n += 0
 
-    fn reset(self)
-        self.st.cut(0)
-
-    fn spent(self) HelperSpent
-        HelperSpent(ns: self.st.ns, fed: self.st.fed, passes: self.st.passes)
+## What the engine spent (`Drafter.spent`).
+pub fn NeState.spent(self) HelperSpent
+    HelperSpent(ns: self.ns, fed: self.fed, passes: self.passes)
 
 ## Where the engine's time went: the models' runs against the whole.
-pub fn NeDrafter.times(self) str
-    ne_times(self.st)
-
-## The engine's state, for a holder that keeps it in a variable of its own
-## (`helper_task`).
-pub fn NeDrafter.state(self) ref NeState
-    self.st
-
-## `NeDrafter.times` of a state.
-pub fn ne_times(st ref NeState) str
-    n := st.fed.max(1)
-    "{st.fed} tokens in {st.ns / 1000000} ms: {st.chunk_ns / n / 1000} us a token in the layer models, {st.head_ns / n / 1000} us in the head, {(st.ns - st.chunk_ns - st.head_ns) / n / 1000} us around them"
+pub fn NeState.times(self) str
+    n := self.fed.max(1)
+    "{self.fed} tokens in {self.ns / 1000000} ms: {self.chunk_ns / n / 1000} us a token in the layer models, {self.head_ns / n / 1000} us in the head, {(self.ns - self.chunk_ns - self.head_ns) / n / 1000} us around them"
 
 ## What `AIL_LLM_NE_CHECK=1` counted: "" without it.
-pub fn NeDrafter.checked(self) str
-    st := self.st
-    if not st.check
+pub fn NeState.checked_line(self) str
+    if not self.check
         return ""
-    "neural engine against the helper on the CPU: the same next token at {st.agree} of {st.checked} positions"
+    "neural engine against the helper on the CPU: the same next token at {self.agree} of {self.checked} positions"
 
 ## Frees the models and their buffers.
-pub fn NeDrafter.release(self)
-    for cm in self.chunks
+pub fn ne_release(ms List[neural.Model])
+    for cm in ms
         cm.release()
-    self.head.release()
