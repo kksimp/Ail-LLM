@@ -568,5 +568,6 @@ notes/gaps.md          profile and the list of what ail-llm needs from AIL, with
 docs/EDGE.md           ideas where AIL's design gives ail-llm an edge, ranked, with their status
 docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
 docs/USAGE.md          this file
+docs/BENCHMARKS.md     the measured tables: machine, models, commands
 docs/REFERENCE.md      every timed run: machine, commit, AIL commit, prompt, current against reference
 ```
