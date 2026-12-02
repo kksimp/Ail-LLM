@@ -65,10 +65,10 @@ fn std_cfg(m Model, planes int, maxn int) gtk.TokenCfg
         ffn: c.ffn,
         layers: c.n_layers,
         vocab: m.head.rows,
-        group: c.group,
+        group: if std_kq(m) then 64 else c.group,
         maxn: maxn,
         planes: planes,
-        sfmt: if m.bf[0x3f80] == 1.0 then 1 else 0,
+        sfmt: if not std_kq(m) and m.bf[0x3f80] == 1.0 then 1 else 0,
         eps: c.eps,
         theta: c.theta,
         mid: TOK_MID,
@@ -87,6 +87,37 @@ fn std_part(m Model, q QLin) gtk.QPart
         bias: q.bias,
     )
 
+## Whether every matrix of `m` is a GGUF Q4_K or Q6_K one: the K-quant
+## products of std.gpu.53 (the float modes only), the blocks as the file
+## holds them.
+fn std_kq(m Model) bool
+    if m.head.fmt != FMT_Q4_K and m.head.fmt != FMT_Q6_K
+        return false
+    for l in m.layers
+        for q in [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
+            if q.fmt != FMT_Q4_K and q.fmt != FMT_Q6_K
+                return false
+    true
+
+## Matrix `q` of a GGUF file as a `KPart` (std.gpu.53): `rows * cols / 256`
+## super-blocks of 144 (Q4_K) or 210 (Q6_K) bytes, and the output bias.
+fn std_kpart(m Model, q QLin) gtk.KPart
+    gtk.KPart(
+        fmt: if q.fmt == FMT_Q4_K then 4 else 6,
+        rows: q.rows,
+        w: m.d[q.woff..q.woff + q.rows * (q.cols / 256) * kblock_bytes(q.fmt)],
+        bias: q.bias,
+    )
+
+## The matrices `qs` stacked on the device as one product of `cols` columns:
+## MLX parts (std.gpu.45) or K-quant ones (std.gpu.53).
+fn std_mat(dev gpu.Device, m Model, cols int, qs List[QLin]) gtk.QMat ! Fail
+    if qs[0].fmt == FMT_MLX
+        return qmat(dev, cols, [std_part(m, q) for q in qs])
+    k := gtk.upload_kmat(dev, cols, [std_kpart(m, q) for q in qs]) else err
+        return gerr(err)
+    k
+
 ## The parts of each of a layer's four products as the decoder stacks them:
 ## q, k and v; o; gate and up; down.
 fn std_layer_parts(m Model, li int) List[List[gtk.QPart]]
@@ -102,6 +133,8 @@ fn std_layer_parts(m Model, li int) List[List[gtk.QPart]]
 ## limits (`tok_fits`) and a row of at most 512 groups (std.gpu.47, which the
 ## module asserts).
 fn std_fits(m Model, v TokVar) str
+    if std_kq(m)
+        return std_fits_kq(m)
     why := tok_fits(m, v)
     if why != ""
         return why
@@ -114,6 +147,18 @@ fn std_fits(m Model, v TokVar) str
         for q in [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
             if q.fmt != FMT_MLX or q.bits != 4 or q.group != c.group
                 return "only 4-bit MLX weights of the model's group run in std.gpu.token"
+    ""
+
+## `std_fits` for a GGUF file of Q4_K and Q6_K matrices (std.gpu.53): whole
+## super-blocks of 256 columns, the heads as std.gpu.46 takes them.
+fn std_fits_kq(m Model) str
+    c := m.cfg
+    if c.n_heads * c.hd != c.dim or c.hd % 4 != 0
+        return "the heads must fill the hidden size, a head a multiple of 4 wide"
+    if c.n_heads % c.n_kv != 0
+        return "the query heads must share the KV heads evenly"
+    if c.dim % 256 != 0 or c.ffn % 256 != 0
+        return "a K-quant row is whole blocks of 256 columns (std.gpu.53)"
     ""
 
 ## The embedded input of token `tok` as the device takes it: the dequantized
@@ -142,18 +187,17 @@ fn std_open(m Model, planes int, maxn int) SDev ! Fail
     c := m.cfg
     mut ls := List[gtk.TokenLayer]()
     for li in 0..c.n_layers
-        ps := std_layer_parts(m, li)
         l := m.layers[li]
         ls.push(gtk.TokenLayer(
-            qkv: qmat(dev, c.dim, ps[0])?,
-            o: qmat(dev, c.dim, ps[1])?,
-            gu: qmat(dev, c.dim, ps[2])?,
-            down: qmat(dev, c.ffn, ps[3])?,
+            qkv: std_mat(dev, m, c.dim, [l.q, l.k, l.v])?,
+            o: std_mat(dev, m, c.dim, [l.o])?,
+            gu: std_mat(dev, m, c.dim, [l.gate, l.up])?,
+            down: std_mat(dev, m, c.ffn, [l.down])?,
             ln1: f32buf(dev, l.ln1)?,
             ln2: f32buf(dev, l.ln2)?,
         ))
     lnf := f32buf(dev, m.norm)?
-    head := qmat(dev, c.dim, [std_part(m, m.head)])?
+    head := std_mat(dev, m, c.dim, [m.head])?
     dec := gtk.open_decoder(dev, std_cfg(m, planes, maxn), ls, lnf, head) else err
         return gerr(err)
     # The float modes get no batched pass at this AIL: `open_prefiller` sizes a
@@ -413,6 +457,8 @@ STD_CHECK_IDS := [1, 2, 3, 4, 5, 6]
 fn sdev_check(m Model, sd SDev, v TokVar) str
     dec := sd.dec else
         return ""
+    if std_kq(m)
+        return sdev_check_kq(m, dec)
     exact := sd.planes > 0
     mut kv := new_k32(m)
     mut steps := List[int]()
@@ -460,6 +506,33 @@ fn sdev_check(m Model, sd SDev, v TokVar) str
             return "the prompt pass gave {got.len()} tokens for {steps.len()}"
     ""
 
+## The load check of a K-quant file (float modes only, no twin): each step's
+## logits near the CPU exact path's at the same ids, and the token the device
+## chose the argmax of its own logits.
+fn sdev_check_kq(m Model, dec gtk.Decoder) str
+    mut c := new_cache(m)
+    for pos in 0..STD_CHECK_IDS.len()
+        id := STD_CHECK_IDS[pos] % m.head.rows
+        want := step(m, mut c, id)
+        got := dec.step(std_embed(m, id), pos) else err
+            return "{err}"
+        lg := dec.read_logits() else err
+            return "{err}"
+        if lg.len() != want.len()
+            return "the device gave {lg.len()} logits, not {want.len()}"
+        mut worst := 0.0
+        mut top := 0.0
+        for i in 0..lg.len()
+            if lg[i].is_nan()
+                return "a logit is not a number at position {pos}"
+            worst = worst.max((lg[i] - want[i]).abs())
+            top = top.max(want[i].abs())
+        if worst > FLOAT_TOL * top
+            return "the logits are far from the CPU exact path's at position {pos} (largest difference {worst:.4} of {top:.4})"
+        if got != argmax(lg)
+            return "the token {got} is not the argmax {argmax(lg)} of the device's logits at position {pos}"
+    ""
+
 ## The largest logit difference a float mode may show against the three-digit
 ## twin at the load check, as a share of the largest logit: a broken kernel
 ## shows far more, the modes' rounding far less.
@@ -476,11 +549,16 @@ fn use_std_token(mut m Model, name str, planes int) str
         "the float mode of std.gpu.52 (f32 activations)"
     else
         "the float mode of std.gpu.52 with half-precision activations"
+    kq := std_kq(m)
     mut why := std_fits(m, v)
-    if why == "" and planes == -1 and m.cfg.group != 64
+    if why == "" and kq and planes > 0
+        why = "Q4_K and Q6_K matrices run in the float modes (`stdf`, `stdh`; std.gpu.53)"
+    if why == "" and not kq and planes == -1 and m.cfg.group != 64
         why = "group size {m.cfg.group}: half-precision activations take a group of 64 (std.gpu.52)"
     if why != ""
         return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
+    if kq and (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
+        return "--gpu-token {name}: not run: a K-quant file has no CPU twin of the device (AIL_LLM_TOKEN_CPU=1); decoding stays on the CPU's exact path"
     if (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
         sd := SDev(dec: none, pf: none, planes: planes, dev_name: "", upload_ms: 0)
         m.dtok = DTok(
@@ -498,6 +576,8 @@ fn use_std_token(mut m Model, name str, planes int) str
     if bad != ""
         return "--gpu-token {name}: {bad}; decoding stays on the CPU's exact path"
     m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
+    if kq
+        return "--gpu-token {name} on {sd.dev_name} (Metal): AIL's std.gpu.token, {digits}, the file's Q4_K and Q6_K blocks as they are (std.gpu.53), uploaded and compiled in {sd.upload_ms} ms; load check: the logits of {STD_CHECK_IDS.len()} positions within {FLOAT_TOL} of the largest logit of the CPU exact path, each token the argmax of the device's own logits; not bit exact, no drafts; prompts a step a token; not the exact path's numbers"
     _ := set_bf16_fold(mut m, false, false)
     sf := if m.bf[0x3f80] == 1.0 then "bfloat16" else "half-precision"
     check := if planes > 0
