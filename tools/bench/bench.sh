@@ -7,7 +7,7 @@
 # MODEL_DIR is an MLX model directory (used by ail-llm and mlx-lm).
 # Optional, by environment:
 #   MLX_PY=/path/to/python   a Python with mlx-lm (default ~/ail-train-work/venv/bin/python if present)
-#   LLAMA_CLI=/path/to/llama-cli and GGUF=/path/to/model.gguf   for llama.cpp
+#   LLAMA_CLI=/path/to/llama-completion (or an older llama-cli) and GGUF=/path/to/model.gguf   for llama.cpp
 #   REPS=3                   runs per engine (the median is reported)
 #   AIL_LLM_BIN=build/ail-llm-accel   the GPU build (./run.sh --accel bench)
 # Writes results/bench-HOST-DATE.md and prints it.
@@ -93,13 +93,16 @@ bench_mlx() {
 # llama.cpp: run once on the CPU (-ngl 0) and once with its default offload.
 bench_llama() {
     [ -n "${LLAMA_CLI:-}" ] && [ -n "${GGUF:-}" ] || return 0
+    # llama-cli 1.0.0 rejects -no-cnv; llama-completion never chats, so it needs no switch.
+    local cnv=-no-cnv
+    case "$(basename "$LLAMA_CLI")" in llama-completion*) cnv= ;; esac
     local label ngl
     for ngl in 0 99; do
         label="llama.cpp ($([ $ngl = 0 ] && echo CPU || echo GPU), C++)"
         local w=() pp=() tg=() m=() ft=()
         for _ in $(seq "$reps"); do
             read -r wall rss < <(timed build/bench/llama.out "$LLAMA_CLI" -m "$GGUF" -p "$prompt" -n "$n" \
-                --temp 0 -ngl "$ngl" -no-cnv --no-warmup)
+                --temp 0 -ngl "$ngl" $cnv --no-warmup)
             w+=("$wall"); m+=("$rss")
             p="$(sed -nE 's/.*prompt eval time = +([0-9.]+) ms .* ([0-9.]+) tokens per second.*/\2/p' build/bench/llama.out.err | head -1)"
             ld="$(sed -nE 's/.*load time = +([0-9.]+) ms.*/\1/p' build/bench/llama.out.err | head -1)"

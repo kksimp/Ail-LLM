@@ -117,15 +117,25 @@ numbers come from; the earlier 7B readings from a busy machine and the USB disk 
 
 ## Reproduce
 
+The prompt of every table here is [tools/bench/chat-prompt.txt](../tools/bench/chat-prompt.txt)
+(224 bytes, no final newline; 74 tokens with `--chat`). The 1.5B rows generate 96 tokens,
+the 7B rows 48. Each run was wrapped in `/usr/bin/time -l` for the memory columns
+("maximum resident set size" and "peak memory footprint").
+
 ```sh
 ./run.sh build
-./build/ail-llm MODEL_DIR "PROMPT" -n 96 --chat --gpu-token stdh   # GPU, MLX directory
-./build/ail-llm MODEL.gguf "PROMPT" -n 96 --chat --gpu-token stdh  # GPU, GGUF file
-./build/ail-llm MODEL_DIR "PROMPT" -n 96 --chat                    # CPU, exact
-./build/ail-llm MODEL_DIR "PROMPT" -n 96 --chat --act 8            # CPU, 8-bit activations
-./run.sh bench MODEL_DIR 96          # ail-llm against mlx-lm and llama.cpp (LLAMA_CLI=..., GGUF=...)
+P="$(cat tools/bench/chat-prompt.txt)"
+./build/ail-llm MODEL_DIR "$P" -n 96 --chat --no-lookup --gpu-token stdh   # GPU, MLX directory
+./build/ail-llm MODEL.gguf "$P" -n 96 --chat --no-lookup --gpu-token stdh  # GPU, GGUF file
+./build/ail-llm MODEL_DIR "$P" -n 96 --chat --no-lookup                    # CPU, exact
+./build/ail-llm MODEL_DIR "$P" -n 96 --chat --no-lookup --act 8            # CPU, 8-bit activations
+mlx_lm.generate --model MODEL_DIR --prompt "$P" --max-tokens 96 --temp 0   # mlx-lm 0.32.2
+llama-completion -m MODEL.gguf -p "$P" -n 96 --temp 0 -ngl 99 --no-warmup  # llama.cpp 1.0.0 (-ngl 0: CPU)
 ./run.sh kernels MODEL_DIR --gpu-token stdh   # ms a token at positions 64, 255, 1023
 ```
+
+`./run.sh bench MODEL_DIR 96 tools/bench/chat-prompt.txt` runs ail-llm, mlx-lm and
+llama.cpp in turn (`MLX_PY=...`, `LLAMA_CLI=.../llama-completion`, `GGUF=...`).
 
 Timings go to standard error (load, prompt tok/s, first token, generated tok/s). Every run
 behind these tables, with its commit, AIL commit, prompt and the machine's state, is in
