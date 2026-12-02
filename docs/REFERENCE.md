@@ -26,6 +26,13 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
 
+cf645d7 is the Mac run of 2026-12-02 (about 1:10 AM ET) on AIL 9c51d9df9, other projects' jobs
+beside it (load 3 to 5; the MLX model's `stdh` read 74 to 76 tok/s in the same minutes, not
+80): the Q4_K_M GGUF file on the GPU through std.gpu.53, `--gpu-token stdh` 68.5 tok/s decode
+and 68.7 prompt in the quietest of three runs (62.3 and 63.0 in the others), `stdf` 59.6 and
+58.7, the CPU exact path's ids in every run; the CPU on the same file 18 to 20 tok/s. Peak
+resident size 2,209 MB, peak footprint 1,210 MB. llama.cpp's GPU rows below are this file.
+
 838fd1c is the Mac run of 2026-12-02 (about 2:30 AM ET) on AIL 9c51d9df9 (one GPU job an
 attention head), 1-minute load under 3: `--gpu-token stdh` decode 80.1, 80.1 and 80.3 tok/s on
 the 74-token prompt against 77.4, 77.5 and 77.5 with the binary before it by turns, the same
@@ -207,6 +214,7 @@ AIL 33eb3bfa7 changed the f32 profile's sums to trees (ADR 1417, 1419); `--gpu-t
 | llama.cpp, CPU | 100 tok/s | 47.2 tok/s | 2,836 MB |
 | llama.cpp, GPU | 701 tok/s | 74.6 tok/s | 2,101 MB |
 | mlx-lm, GPU | 621 tok/s | 83.0 tok/s | 1,209 MB |
+| ail-llm, `--gpu-token stdh` on the Q4_K_M GGUF file (cf645d7, busy machine) | 68.7 tok/s | 68.5 tok/s | 2,209 MB |
 | ail-llm, `--gpu-token stdh` (838fd1c on AIL 9c51d9df9, 74-token prompt; float, half activations) | 80.7 tok/s | 80.2 tok/s | |
 | ail-llm, `--gpu-token stdh` (f74fa36 on AIL f6e376622, 74-token prompt; float, half activations) | 72.5 tok/s | 73.6 tok/s | 1,039 MB |
 | ail-llm, `--gpu-token stdf` (f74fa36; float) | 58.5 tok/s | 59.4 tok/s | 2,045 MB |
