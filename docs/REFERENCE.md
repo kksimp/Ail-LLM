@@ -26,6 +26,26 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
 
+f74fa36 and 4701fb3 (pull request 77) are the Mac runs of 2026-12-01 (6:20 to 8:00 PM ET) on
+AIL f6e376622, load average 2.5 to 4, other jobs beside them at times. `--gpu-token stdh` and
+`stdf` are std.gpu.token's float modes: on 10 of 10 prompts (64 to 96 tokens each) both gave
+the CPU exact path's ids, and `kernels` reads a largest logit difference of 0.015 and 0.011
+against the exact path with the same top token at 58 of 58 positions. Decode on the 74-token
+prompt, 96 tokens, three runs each, old binary (4701fb3) and new (f74fa36) by turns: `stdh`
+69.4, 69.9, 69.2 then 72.3, 73.5, 74.9; `stdf` 56.6, 56.9, 56.9 then 59.4, 58.9, 59.9; `std1`
+43.9, 44.7, 44.4 then 44.9, 45.7, 45.9; the same ids old and new. The gain of f74fa36 is the
+greedy step taking the device's pick with no list of the vocabulary's size a token. A `stdh`
+kernel step is 12.89 ms at position 64 (77.5 tok/s), 13.18 at 255 and 14.81 at 1023; `stdf`
+16.22, 16.70, 19.32; `std1` 21.90, 22.02, 23.15; `std` about 41. After the 792-token prompt
+(4701fb3): `stdh` 69.8 tok/s prompt and 63.3 decode, `stdf` 55.8 and 50.1, `std1` 95.9 and
+40.5, `std` 63.8 and 22.9. The float forms run a prompt a step a token (kksimp/ail 2091).
+Drafts on the edit prompt (160 tokens, `std1`, f74fa36): 51.5 and 49.3 tok/s against 43.7 and
+44.7 with `--no-lookup`, the same ids; `std` at 4701fb3 28.2 against 24.0. Peak resident size
+and peak footprint: `stdh` 1,039 MB (1,448 at 4701fb3) and 1,161; `stdf` 2,045 and 1,162;
+`std1` 1,798 and 1,412. On the Q4_K_M GGUF file pull request 78 (the fused `rows_q4_k` and
+`rows_q6_k` kernels) lifts decode from 11.7 to 18.7 tok/s exact and from 16.6 to 26.3 with
+`--act 8`, the same ids, the prompt as before (32 and 49 tok/s).
+
 5ffa1f2 (pull request 75) is the Mac run of 2026-12-01 (about 2:30 PM ET) on AIL a0f9fae0f,
 load average 3 to 5: drafts on the GPU (`--gpu-token std`, `std1`: repeats checked in one
 batch behind the chosen token). An edit prompt (four short functions, "add a docstring to
@@ -176,6 +196,10 @@ AIL 33eb3bfa7 changed the f32 profile's sums to trees (ADR 1417, 1419); `--gpu-t
 | llama.cpp, CPU | 100 tok/s | 47.2 tok/s | 2,836 MB |
 | llama.cpp, GPU | 701 tok/s | 74.6 tok/s | 2,101 MB |
 | mlx-lm, GPU | 621 tok/s | 83.0 tok/s | 1,209 MB |
+| ail-llm, `--gpu-token stdh` (f74fa36 on AIL f6e376622, 74-token prompt; float, half activations) | 72.5 tok/s | 73.6 tok/s | 1,039 MB |
+| ail-llm, `--gpu-token stdf` (f74fa36; float) | 58.5 tok/s | 59.4 tok/s | 2,045 MB |
+| ail-llm, `--gpu-token std1` (f74fa36; one digit) | 115.0 tok/s | 45.5 tok/s | 1,798 MB |
+| ail-llm, `--gpu-token std` (4701fb3 on AIL f6e376622; three digits) | 70.8 tok/s | 23.7 tok/s | |
 | ail-llm, `--gpu-token std1` (5ffa1f2, 74-token prompt) | 74.5 tok/s | 38.7 tok/s | 2,045 MB |
 | ail-llm, `--gpu-token std` (5ffa1f2, 74-token prompt) | 37.2 tok/s | 21.9 tok/s | 2,048 MB |
 
