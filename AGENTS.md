@@ -1,6 +1,6 @@
 # AGENTS.md
 
-ail-llm runs local language models in AIL. Read [README.md](README.md) first.
+ail-llm runs local language models in AIL. Read [README.md](README.md) first; every option is in [docs/USAGE.md](docs/USAGE.md).
 
 - AIL is pinned in `.ail-version` (a kksimp/ail commit). Build with that version; the
   AIL repository is read-only from here (issues and PRs only).

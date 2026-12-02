@@ -6,579 +6,67 @@ and no ML framework. It is a proof of concept for AIL as a systems language and 
 against the usual Python-fronted stacks on start-up time, first-token latency, memory and
 tokens per second.
 
-Status: the pure-AIL path works on Linux and macOS. It reads the Qwen2 architecture as
-MLX writes it (affine 4-bit or 8-bit weights, group size from `config.json`), and its
-output matches a NumPy reference token for token. GGUF, more quantization types and
-architectures, the server and speed work come next; Windows comes last.
+**Fast, efficient, and the runner is written entirely in AIL.** No C, no Python, no hand-written GPU shaders.
 
-## Run
+## Speed
 
-```sh
-./run.sh MODEL_DIR "fn fib(n int) int" -n 64     # complete a prompt
-./run.sh MODEL_DIR "Write hello world in AIL" --chat
-./run.sh MODEL_DIR "Write hello world in AIL" --chat --sample --seed 7
-./run.sh check MODEL_DIR                         # compare with the NumPy reference
-./run.sh serve MODEL_DIR                         # resident engine: JSON lines on stdin/stdout
-./run.sh serve MODEL_DIR --http 127.0.0.1:8080   # POST /v1/completions
-./run.sh MODEL_DIR "$(cat system.txt)" --save-cache sys.kv   # keep the prompt's KV cache in a file
-./run.sh MODEL_DIR "$(cat system.txt) fn main" --load-cache sys.kv   # feed only what follows it
-./run.sh trace MODEL_DIR                         # keystroke trace: prefix reuse against fresh runs
-./run.sh samebits                                # same-bits test: this machine against the recorded hashes
-./run.sh --accel MODEL_DIR "fn fib(n int) int"   # the GPU build (macOS, experimental)
-./run.sh MODEL_DIR "fn fib(n int) int" --gpu-head greedy  # the output head on the GPU (Metal or Vulkan, experimental)
-./run.sh MODEL_DIR "fn fib(n int) int" --gpu-token f32-fused  # a whole token on the GPU, AIL's f32 profile (Metal, experimental)
-./run.sh replay                                  # the f32 token's and prompt blocks' plans through AIL's kernels as C++ (any host)
-```
+GPU decode on an Apple M2 (8 GB), same model files for every engine:
 
-`run.sh` leaves `AIL_THREADS` alone: on macOS AIL's pool stays on the performance cores by itself.
+| model | ail-llm | mlx-lm | llama.cpp |
+|---|---|---|---|
+| Qwen2.5-Coder-1.5B (AIL-tuned), MLX 4-bit | **89.7 to 96.8 tok/s** | 83.0 tok/s | |
+| Qwen2.5-Coder-1.5B, Q4_K_M GGUF | **74.8 to 77.3 tok/s** | | 74.6 tok/s |
+| Qwen2.5-Coder-7B (AIL-tuned), MLX 4-bit | **21.9 to 22.0 tok/s** | 18.6 to 21.6 tok/s | |
+| Qwen2.5-Coder-7B (AIL-tuned), Q4_K_M GGUF | **19.3 to 19.4 tok/s** | | 17.3 to 19.0 tok/s |
 
-`--gpu-head exact` (also `serve ... --gpu-head exact`) runs the output head's 4-bit product
-on the GPU through AIL's own kernels only (`std.gpu`: the `block_u4i8` integer kernel and the
-binary64 `fold` of `std.gpu.decode`), so it runs on Metal (macOS) and on Vulkan (Linux) alike:
-the weights are uploaded once at load, and each token's logits are folded on the GPU with the
-CPU's expression in the CPU's order, so they are the CPU's bit for bit
-(`SAMEBITS_EXTRA="--gpu-head exact" ./run.sh samebits` checks it). `--gpu-head greedy` adds
-AIL's `argmax` on the device and reads back one row number; the CPU then makes that row's logit
-itself: the greedy token and its logit are the CPU's, the other logits are not computed, so it
-is taken only for greedy decoding with no repeat penalty and no `--logits`.
+| | ail-llm | mlx-lm | llama.cpp |
+|---|---|---|---|
+| Memory, Q4_K_M on the GPU (peak resident) | **1,477 MB** | | 2,101 MB |
+| Memory, MLX 4-bit on the GPU (peak resident) | 2,045 MB | **1,209 MB** | |
 
-`--gpu-layers exact` (also for `serve`) puts every layer's products on the GPU the same way,
-with the bias, the residuals, both RMSNorms and SwiGLU as AIL's decode ops: four chained
-`run_all`s a layer (q, k, v; o; gate and up; down), each reading back only the vector the CPU
-packs for the next one. Attention stays on the CPU over the CPU's cache. The hidden states are
-the CPU's bit for bit (`SAMEBITS_EXTRA="--gpu-layers exact --gpu-head exact" ./run.sh samebits`).
+Exact models, commands, CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-`--gpu-token f32` (also for `serve`) runs a whole decode token on the GPU as one plan: every
-layer, the final norm, the head and the argmax in one `run_all` on AIL's f32 profile (AIL's
-fastest token plan of seed 30a: 12 dispatches a layer), the KV cache on the device in half
-precision, only the token (or, when sampling, the logits) read back. The prompt goes in blocks
-of up to 128 tokens (64 with three digits on a 1.5B model), each block one `run_all` of every
-layer for all its tokens (AIL's `Prefill32`). Its numbers are AIL's f32 profile, **not** the
-exact path's: `f32` packs each product's inputs to one digit with AIL's rounding correction
-(the fastest form, and coarse: on the 1.5B model its logits differ from the exact path's by up
-to a thirteenth of the largest),
-`f32-fused` and `f32-plain` to three digits (within 4e-4 of the largest logit; `plain` is the
-slower form of separate ops, for bfloat16 scales that are not all halves). It checks
-two prompt blocks and two tokens at load against the same profile written in AIL on the CPU,
-every layer and logit bit for bit, and stays on the CPU's exact path otherwise. bfloat16 scales
-go up as halves of the same values for the fused forms when every one is exactly a half (else
-those forms run as `f32-plain`, and the load line says which). Drafts, memos and prefix files
-are not used. Metal only at this AIL (on Vulkan it says so and stays on the CPU);
-`AIL_LLM_TOKEN_CPU=1` runs the CPU reference in the device's place, and `./run.sh replay`
-runs the plans (a token and a prompt block of each form) through AIL's kernels compiled as C++
-on any host. `./run.sh kernels MODEL_DIR --gpu-token f32` prints only its lines: the quality
-against the exact path on a prompt, ms a token at positions 64, 255 and 1023 (upload, GPU,
-read back) beside the CPU's exact token, then a prompt of 16, 64 and 128 tokens in blocks (ms
-and prompt tokens a second). See [notes/gpu-token.md](notes/gpu-token.md).
+## Where it is behind
 
-`--gpu-token std` and `--gpu-token std1` run the same kind of token through AIL's standard
-module `std.gpu.token` (AIL pull request 1986; this branch needs an AIL with it) instead of
-ail-llm's own plan: `std` three digits, `std1` one digit with the rounding correction of AIL's
-std.gpu.44. Their numbers are those of `f32-fused` and `f32` (the same CPU reference); bfloat16
-scales are read as they are. The load check compares six positions' logits bit for bit and
-each token with that reference. A prompt goes through the module's batched pass
-(`Prefiller`, std.gpu.51) in batches of up to 64 tokens.
-Greedy decoding in these two forms drafts repeats of the prompt and output, as the CPU path
-does, and checks a draft in one batch behind the chosen token (the batched pass with a pick
-after every token): the output is that of a step a token, in fewer weight reads where the
-text repeats. How long a draft may be is decided from the measured times of a step and of a
-pass and from how often drafts held; `--no-lookup` turns drafts off and
-`AIL_LLM_GPU_DRAFT=N` fixes their length (0: none).
+- **Prompt processing on the GPU:** one token a step, about 96 tok/s against llama.cpp's 701.
+  Waits on [kksimp/ail#2091](https://github.com/kksimp/ail/issues/2091).
+- **7B start-up and memory:** 75 to 99 s to load against a few seconds, and the GPU path
+  holds its own copy of the weights (4.6 to 4.9 GB) where llama.cpp maps the file.
+- **CPU decode on GGUF files:** about half llama.cpp's speed.
+- **Breadth:** one architecture (Qwen2), macOS and Linux only for now.
 
-`--gpu-token stdf` and `stdh` are std.gpu.token's float modes (AIL's std.gpu.52): the weights
-dequantised in registers and multiplied with `f32` (`stdf`) or half-precision (`stdh`, groups
-of 64 only) activations, no packing. They are the fast forms and are not bit exact: the load
-check asks for logits near the three-digit CPU twin's and for each token to be the argmax of
-the device's own logits. No drafts in these two, and their prompts go a step a token.
-A GGUF file whose matrices are all Q4_K or Q6_K (a Q4_K_M file) runs in these two forms as
-well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
-compares the logits with the CPU exact path's.
-In these two forms the load check stops once its CPU side has taken 5 seconds (one position
-at least; the load line says how many it compared), so a file larger than free memory does
-not page in for minutes; `AIL_LLM_GPU_CHECK=0` leaves the check out, for any form.
-
-`--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
-`src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the
-CPU at load; if they differ, or there is no GPU, it stays on the CPU and standard error says
-why. Only 4-bit MLX matrices run there. `ail-llm kernels MODEL_DIR` adds lines timing the head,
-layer 0 and a whole token on the GPU against the CPU, each split as total = GPU + read back +
-CPU with a same-bits verdict (see [notes/gpu-head.md](notes/gpu-head.md)).
-
-`--accel` before any command uses `build/ail-llm-accel`: the matrix kernels in the float
-shape that AIL's `accel` offload runs as Metal kernels on macOS (on the CPU elsewhere), see
-[notes/compiler.md](notes/compiler.md) section 9. Its results differ from the CPU build by
-`f32` rounding, so `./run.sh --accel check MODEL_DIR` allows a different token where the
-reference's top two logits are within `ACCEL_MARGIN` (0.25).
-
-Generation is greedy unless `--sample` or any sampling flag is given (`--temp T`, `--top-k K`,
-`--top-p P`, `--min-p P`, `--repeat-penalty R`, `--seed S`). Then the values not given come
-from the model's `generation_config.json`, else Hugging Face's defaults (temperature 1, top-k
-50, top-p 1, no penalty), and `--temp 0` is greedy after the penalty. The chain runs in
-Hugging Face's order: repetition penalty (over the prompt and the output), temperature,
-top-k, top-p, min-p. Random numbers are xoshiro256** seeded through splitmix64, so a seed
-gives the same tokens everywhere; with no `--seed` the clock picks one and it is printed.
-
-Greedy decoding with no repeat penalty needs only the largest logit, so the generation loop
-asks for the pick alone (`head_pick`, `heads_pick` in `src/llm/pick.ail`) and the exact head
-computes only the rows that can hold it. Each group's exact 22-bit inputs are cut to one
-`i8` lane, which gives every row a sound interval around its exact value (integer
-arithmetic on the planes, plus a float-rounding margin); only rows whose upper bound reaches
-the best lower bound are computed exactly, by the head's own kernel, and the first largest
-of them is `argmax(head_logits)`, ties included. More than an eighth of the rows left, a
-bound that is not ordered or an exact value that is a NaN runs the full head. It covers
-4-bit MLX heads (half-precision scales, or a bf16 file's half-precision copies, on
-`rows_u4i8`; bf16 scales without copies on `block_u4i8`) and Q4_0,
-Q8_0 and Q6_K GGUF heads for one token; with `--act 8` (whose head input is already one
-lane), `--gpu-head`, `--gpu-layers`, `--gpu-token`, a head bias, sampling, a penalty, or
-GGUF passes of several tokens the full head runs. In `serve --http` a shared pass takes the
-picks when every request in it is greedy with no penalty, else every token's logits. `--full-head` turns it off for comparison (the same tokens).
-`./run.sh picks MODEL_DIR PROMPT [-n N] [--chat] [--act 8] [--reps R]` checks the picks
-against the full head on the head inputs of a real generation and times both, with the
-stages of a pick and a pass's picks together against one state at a time.
-On real text a pick computes about one row exactly; nearly all its cost is the one-lane pass,
-whose lanes are the tokens of the pass. A pass of two tokens picks its states one at a time
-and stops at a refused draft (`heads_pick_draft`): two one-lane passes cost what one pass of
-two lanes costs, and a refused draft costs half. Undecided tokens of a pass run the full head
-together, and many surviving rows are computed in runs over tasks. Measured and rejected: a
-first bound that reads fewer bytes (per-row or per-group norms, the scales alone, or the top
-2 bits of each weight) leaves 83 to 100 % of the rows even against the exact top logit, as its
-worst-case term is two to three times the top logit.
-
-`--chat` renders the prompt with the model's chat template (`chat_template.jinja`, or
-`chat_template` in `tokenizer_config.json`), with `--system TEXT` as the system message.
-There is no Jinja engine: the ChatML family (a template that writes `<|im_start|>`) is
-rendered by hand, with a default system text the template spells out as one literal, and
-a model with no template whose tokenizer has `<|im_start|>` and `<|im_end|>` is taken as
-ChatML. Any other template is an error.
-
-Generation ends at an end-of-sequence id (`config.json` and `generation_config.json`), at
-`-n` tokens, or at a stop rule; the text that fires a rule is not output.
-`--stop STR` (repeatable) stops before `STR`; `--stop-line` at the first newline after
-non-whitespace output; `--stop-block` before the first line indented less than the first
-generated line (the end of an AIL or Python block). Output is streamed as soon as no rule
-can take it back.
-
-`MODEL_DIR` holds `config.json`, `model.safetensors` and `tokenizer.json` (an MLX model
-directory). `run.sh` builds with the AIL commit pinned in `.ail-version`. Timings go to
-standard error: load time, prompt tokens per second, time to the first token, and
-generated tokens per second. The prompt goes through the model in blocks of 128 tokens, so
-each weight is decoded once per block; `--stepwise` feeds it one token at a time instead,
-and `--logits FILE` writes the logits after the prompt, to compare the two. They are
-identical bit for bit: the block kernel quantizes each token's inputs as the one-token
-kernel does and gets the same exact integer sums per group. With 4-bit weights the inputs
-are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
-tokens in each float lane (one multiply-add does both) and still be exact.
-
-`./run.sh kernels MODEL_DIR [--act 8] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
-layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
-token and one layer's parts outside the products, with attention over N positions (default
-64; past 64 the keys and values are made up) on the cache of `--kv` (default f16, as
-generation). It is steadier than a whole generation, so use it to compare kernel changes.
-Its line `the fold of the sums` says where the layers' and the head's 4-bit products fold
-their sums: in the kernel (`rows_u4i8`) or in AIL.
-
-**bf16 scales.** `rows_u4i8` reads half-precision scales only. For an MLX file whose scales
-and biases are bf16, `load` copies them to half precision, matrix by matrix, when every
-value converts exactly (a bf16 number has 8 significant bits and a half 11, so only values
-under 2^-24 with bits below it, over 65,504, or NaN do not; such a matrix keeps the fold in
-AIL), and the layers and the head then fold in the kernel with the numbers of the file: the
-same bits. The copies cost 1/9 of the 4-bit matrices' bytes, about 96 MB for a 1.5B model
-(81 MB the layers, 15 MB the head), and about 80 ms of load. Passes of several tokens
-always fold in the kernel. For one token the kernel is faster on some machines and matrix
-shapes and slower on others, so `load` times each kind of matrix both ways (a few
-milliseconds) and keeps the faster; `kernels` prints the choice. `--bf16-fold kernel`
-puts every fold in the kernel, and `--bf16-fold ail` (run, `picks`, `kernels`, `blocks`)
-drops the copies and folds in AIL, for comparing. With
-`--gpu-token` the device holds its own halves and the CPU copies are dropped.
-
-The first run with a `tokenizer.json` reads it and caches the tokenizer as a flat table in
-`$XDG_CACHE_HOME/ail-llm` (else `~/.cache/ail-llm`, else `ail-llm` in the temporary
-directory), named by the file's size and a hash of samples of it (its modification time is
-checked too). Later runs map that table and start in a few milliseconds. The model
-directory is never written to; delete the cache directory to rebuild.
-
-## Same bits on every machine
-
-`./run.sh samebits` builds a tiny model from SHAKE-256 output (no download), feeds 150 token
-ids through the block path, the one-token path and a prefix file, with the exact cache (`--kv f64`) and the default one, and compares SHA-256 hashes of the logits
-and of 24 greedy tokens with `tools/samebits.expect`, recorded on x86-64 Linux. "same bits"
-on another machine means its numbers are those of every other machine that says so: scores
-and KV caches can move between them. `./run.sh samebits MODEL_DIR` prints the hashes for a
-real model, to compare by eye. The `--accel` build uses `f32` on the GPU and is not expected
-to match.
-
-## Prefix caches in files
-
-`--save-cache FILE` writes the KV cache of the prompt to a file, and `--load-cache FILE`
-(or `serve ... --prefix FILE`, any number of them) starts from it: only the tokens after
-the longest common prefix with the file's ids are fed. The file names the weights by
-their SHA-256 (computed once per weights file, then kept in the cache directory) and
-carries a checksum per layer; a file for other weights is refused.
-
-A fresh run and a run from a file give the same bits, and so does a file made on another
-machine: `./run.sh samebits` checks the file's own hash and the logits after loading it.
-So a long system prompt, a codebase preamble or a set of few-shot examples can be computed
-once and handed out with the model. On the synthetic 1.5B-shaped model (4 cloud cores), a
-220-token prompt whose first 200 tokens come from a file reaches its first token in 2.6 s
-instead of 14.5 s. A file takes 16 bytes per float: 112 KiB per position for that shape
-with `--kv f64`, and 4 bytes and 28 KiB with the default cache.
-
-## The KV cache is half precision
-
-The keys and values of the KV cache are kept in half precision, 2 bytes a number instead
-of 8, in `bytes` the collector neither scans nor counts in full. Attention reads them in
-place (`dot_f16_le`; the values are stored by feature so that a head's output is one such
-dot per feature). `--kv f64` (also `serve ... --kv f64`) keeps them exact instead: that
-mode is bit-equal to the block-free reference arithmetic and is what `tools/check.sh`
-holds to "every token identical".
-
-Rounding the cache moves the logits a little, so the two modes have their own numbers.
-Inside each mode everything holds: the same bits on every machine, a token alone equals a
-token in a block, and a prefix file (which records the mode, and is refused by the other
-one) loads to the same bits. `./run.sh samebits` checks all three for both.
-
-Measured on the real 1.5B 4-bit model (M2, 8 GB; 12 prompts of code and English, greedy,
-up to 128 tokens, one prompt of 1,277 tokens): 12 of 12 outputs identical to `--kv f64`,
-1,164 of 1,164 tokens. The logits after the prompt differ by 0.010 to 0.026 where the top
-two tokens are 2.7 to 10.7 apart. For the 1,277-token prompt and 64 tokens:
-
-| | `--kv f64` | default (f16) |
-|---|---|---|
-| peak resident memory | 1,594 MB | 1,134 MB |
-| prefill | 24.2 tok/s | 24.6 tok/s |
-| decode | 6.54 tok/s | 7.01 tok/s |
-
-On the synthetic 1.5B-shaped model, a serve session of five requests with 600-token
-prompts (4 cloud cores) ends with a heap of 205 MB instead of 824 MB. A position costs
-29 KiB instead of 112 KiB, so a 4,096-token context is 117 MB instead of 470 MB.
-
-## 8-bit activations, an opt-in mode (`--act 8`)
-
-By default the inputs of every 4-bit layer are rounded to 22-bit integers, which keeps the
-output on the reference's numbers. `--act 8` (also `serve ... --act 8`) rounds each group
-of 64 inputs to `i8` by its largest magnitude instead. One token is then one lane of AIL's
-`block_u4i8` kernel instead of three, in decode and in prefill.
-
-In this mode a prompt block goes through the same integer kernel as a multi-token pass:
-the block is cut into chunks of 16 tokens, each chunk packed once for the matrices that
-share its input (q, k and v; gate and up), and AIL's `rows_u4i8` gives each row's finished
-float for the chunk (src/llm/kblock.ail; blocks of up to 256 tokens). A token's numbers are
-the same as alone. bf16 scales take it through their half-precision copies. The default
-mode takes it for blocks of fewer than 128 tokens: with three digit planes a token a chunk
-holds five tokens, and larger blocks are as fast or faster on the float block kernel.
-
-What rounding takes from a group's inputs is known exactly (`sum(x) - sx * sum(xi)`), so
-the mode gives it back at the middle weight, 7.5; only each input's rounding error times
-its weight's distance from the middle is left. That cut the drift about 15 times.
-
-It is faster and it is not the reference any more: the logits move by about 0.4, so greedy
-output can leave the default's where two tokens are close. Inside the mode everything
-still holds (same bits on every machine, a token alone equals a token in a block, a prefix
-file records the mode); `./run.sh samebits` checks it.
-
-Measured with `tools/modecheck.py MODEL_DIR 96 -- --act 8` on the real 1.5B 4-bit model
-(M2, 8 GB; 12 prompts of code and English, greedy, one prompt of 750 tokens):
-
-| | default | `--act 8` |
-|---|---|---|
-| decode, mean over the prompts | 10.6 tok/s | 18.3 tok/s |
-| decode after the 750-token prompt | 9.8 tok/s | 15.9 tok/s |
-| prefill, 750 tokens | 29.0 tok/s | 35.9 tok/s |
-
-6 of 12 outputs are identical to the default's and 549 of 966 tokens come before the first
-difference. After the prompt the top token is the same for 12 of 12, the logits differ by
-0.31 to 0.57 where the top two are 0.7 to 9.8 apart, and the KL divergence of the next-token
-distribution is at most 0.0018 (without the correction: 3 of 12, 1.0 to 1.8 and 0.033).
-Whether the answers are as good has not been scored; `tools/check.sh` does not cover this
-mode.
-
-## 16-bit activations, an opt-in mode (`--act 16`)
-
-`--act 16` rounds each group of 64 inputs of a 4-bit layer to a 16-bit integer by its
-largest magnitude (at most 32,639), kept as two base-256 digit planes; the two planes'
-sums are joined as `s0 + 256 * s1` and folded with the default's terms and order. A
-product is two one-lane calls of `block_u4i8` and the fold in AIL; `AIL_LLM_ACT16=kernel`
-runs it as `rows_u4i8`'s three-plane form with a zero third plane instead (the same
-numbers, as fast as the default). Passes of several tokens use the default's
-three-plane kernel with the zero plane, so drafts keep the same tokens; a prompt is fed
-in passes (the block form has no 16-bit path), and the head is not the certified pick.
-Inside the mode everything holds as for `--act 8` (same bits on every machine, a token
-alone equals a token in a pass, a prefix or memo file records the mode).
-
-`tools/modecheck.py MODEL_DIR 96 -- --act 16` on the real 1.5B 4-bit model (x86 cloud, 4
-cores): 12 of 12 outputs identical to the default's (1,052 of 1,052 tokens), logits at
-most 0.005 apart (`--act 8` in the same run: 6 of 12, 724 of 1,052, 0.26 to 0.40, KL up to
-0.002), decode 7.87 to 8.75 tok/s (`--act 8` 8.01 to 11.82). Not measured on the Mac.
-
-## Task shape knobs (timing only, same bits)
-
-`AIL_LLM_TASKS=N` sets the rows a task of each product's parallel loop takes (`0`: 128),
-`AIL_LLM_TASKS=w` one contiguous run of rows a worker of the pool, and `AIL_LLM_FUSE=1`
-runs a one-token step's gate, up, SwiGLU and the packing of down's input as one parallel
-region (needs `w` or 512: with 128-row tasks it is slower); passes of several tokens
-always do (`mlp_k`, 128 rows of gate and of up a task). Where AIL's fused kernels run
-(`bytes.rows_fused()`: x86-64 with AVX-VNNI, ARM64 with `sdot`; `AIL_ROWS4=0` turns them
-off) `w` and the fused region are the default (`AIL_LLM_TASKS=0`, `AIL_LLM_FUSE=0` turn
-them off), else 128-row tasks and no fused region. `AIL_LLM_FUSE_PARTS=1` packs down's
-input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
-`AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
-tokens, in blocks, or passes for runs of up to N tokens). `./run.sh shape MODEL_DIR
-[--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
-each variant alternated in one process, with processor time and context switches a token,
-and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.
-
-## GGUF files
-
-A model can be one GGUF file in place of a model directory, in every command:
+## Quick start
 
 ```sh
-./run.sh FILE.gguf "Write hello world in AIL" --chat
-./run.sh serve FILE.gguf
-./run.sh gguf FILE.gguf            # print the metadata and the tensors by type
-tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
+./run.sh MODEL_DIR "Write hello world in AIL" --chat                    # CPU
+./run.sh MODEL_DIR "Write hello world in AIL" --chat --gpu-token stdh   # GPU (Metal)
+./run.sh model.gguf "Write hello world in AIL" --chat                   # a GGUF file
+./run.sh serve MODEL_DIR --http 127.0.0.1:8080                          # HTTP server
 ```
 
-The config, the tokenizer and the chat template come from the file's metadata, and the
-weights are read in place from the mapped file. What is there:
+`run.sh` builds ail-llm with the AIL version pinned in `.ail-version` on first use.
+`MODEL_DIR` is an MLX model directory. Every command and option: [docs/USAGE.md](docs/USAGE.md).
 
-- **Q4_0 and Q8_0** matrices, on AIL's `sums_q4_0` and `sums_q8_0` kernels. The inputs
-  are the same exact integers as for an MLX file (three planes of base-256 digits, one
-  kernel call a plane and row), so the default path is exact and `--act 8` is one call.
-- **Q4_K, Q5_K and Q2_K** matrices, on AIL's `sums_q4_k`, `sums_q5_k` and `sums_q2_k`:
-  each gives two sums a super-block (the scaled dot and the scaled minimums), so the 256
-  inputs of a super-block share one scale and one fold serves the three formats.
-- **Q6_K and Q3_K** matrices, on AIL's `sums_q6_k` and `sums_q3_k`: 16 sums a super-block,
-  one per group of 16 weights, so the inputs are packed in groups of 16 and each group's
-  scale (an `i8`, or six bits of Q3_K's 12 packed scale bytes) is applied here. With these,
-  the common `Q4_K_M`, `Q5_K_M`, `Q3_K_M` and `Q2_K` files run, read in place.
-- One token's **Q4_K and Q6_K** rows go through AIL's fused `rows_q4_k` and `rows_q6_k`
-  (the sums and the fold in one call, four rows a kernel; three raw digit planes or one
-  `--act 8` plane) where `bytes.rows_fused()` is true (x86-64 with AVX-VNNI, ARM64 with
-  `sdot`); `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so the
-  bits are the same either way. Prompt blocks and passes of several tokens keep the block
-  kernels.
-- **F32** norms and biases.
-- The architecture `qwen2` (the decoder this program runs).
+## How it works
 
-A prompt goes through the layers in blocks of tokens, as for an MLX directory: AIL's
-`block_q4_0`, `block_q8_0`, `block_q4_k`, `block_q6_k`, `block_q5_k`, `block_q3_k` and
-`block_q2_k` take 16 lanes, so one pass over a few rows carries five tokens of three digit
-planes each, or 16 tokens with `--act 8`. A token gives the same bits in a block as alone
-(`--stepwise`). Decoding stays on the one-row kernels: the block form measured slower there
-on weights that are not in cache.
+- **Weights stay quantized.** The model file is memory-mapped and read in place, never unpacked.
+- **CPU:** AIL's integer kernels over the performance cores. Token for token the same as a
+  NumPy reference, and the same bits on every machine.
+- **GPU:** a whole token (every layer, head and pick) runs on the device as one plan, with
+  only the chosen token read back.
+- **Decode is a memory read:** each token streams every weight once, so speed tracks
+  memory bandwidth.
+- **Exact shortcuts:** greedy decoding skips head rows that cannot win, and repeated text is
+  drafted and checked several tokens at once, with the same output.
 
-Not there yet: Q4_1, Q5_0, Q5_1 and the I-quants.
+## Docs
 
-On the 4-core x86 cloud box, the same 1.5B model as a Q4_0 file (Q6_K head), a Q4_K_M
-file, a Q8_0 file, Q5_K_M, Q3_K_M and Q2_K files (measured 2026-11-29 with other jobs on the
-box, a 36-token prompt) and an MLX 4-bit directory:
-
-| | decode, exact | decode, `--act 8` | prompt, exact | prompt, `--act 8` |
-|---|---|---|---|---|
-| Q4_0 file | 5.9 tok/s | 7.9 tok/s | 14 tok/s | 16 tok/s |
-| Q4_K_M file | 5.3 tok/s | 7.7 tok/s | 12.5 tok/s | 21 tok/s |
-| Q8_0 file | 5.8 tok/s | 7.4 tok/s | 12 tok/s | 13 tok/s |
-| Q5_K_M file | 5.4 tok/s | 8.0 tok/s | 6.8 tok/s | 14 tok/s |
-| Q3_K_M file | 5.5 tok/s | 8.2 tok/s | 6.5 tok/s | 10 tok/s |
-| Q2_K file | 4.8 tok/s | 7.8 tok/s | 7.2 tok/s | 12 tok/s |
-| MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 19 tok/s | |
-
-`tools/check.sh` gives "all match" for all these files: every greedy token equals the NumPy
-reference's, which dequantizes each tensor as its format defines it.
-
-## Drafts
-
-`--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
-the code an edit will mostly keep, a previous answer. Without one, the next few tokens are
-drafted from repeats: the tokens that followed the last earlier occurrence of the most
-recent ones. This is on by default; `--no-lookup` (server: `"lookup": false`) turns it off
-(`--lookup` is still accepted). Drafted tokens are fed as one block and the model's own choices are read
-from it; the first that differs from the draft throws the rest of the block away. Because a
-token in a block gets the same bits as a token alone, the output is the output of plain
-decoding, greedy or sampled with a seed (`./run.sh samebits` checks it), so a draft can
-only change the time. On the synthetic 1.5B-shaped model (4 cloud cores, under load), 100
-tokens with a right draft took 12.6 s against 30.9 s, and 25.2 s with a draft right for
-the first half. A block has a fixed cost of several steps today, so a caller's draft goes
-in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of one pass
-over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
-head pass for all of them ([src/llm/spec.ail](src/llm/spec.ail)). With half-precision
-scales (or a bf16 file's copies, above) such a pass folds every matrix's sums in AIL's
-`rows_u4i8` for all its tokens in one call (the expressions and order of the fold it
-replaces, so the same bits; bf16 scales without copies keep the fold in `scale_rows`), and greedy decoding takes the pass's picks from one one-lane head pass
-(`heads_pick`) instead of every token's logits.
-
-Repeats are found through an index of every 3 tokens of the prompt and output, and of
-reference text that is drafted from but never fed, so it costs no prompt time:
-`--draft-file FILE` (repeatable; server: `--draft-file` at start and `"draft_files": [PATH..]`
-in a request), such as the project's other files or the file before an edit. After a draft
-is chosen whole the next one follows the same place; when the model leaves it for a token
-or two (a rename, an inserted word) drafting finds the place again a few tokens on and
-learns what the model wrote instead, so later drafts from there carry the new name.
-`ail-llm replay MODEL_DIR PROMPT --out "IDS" [--draft-file FILE]... [--trace]` replays
-drafting over the ids of a plain run without the model: passes, drafted and chosen tokens,
-and an estimate of the passes' cost (`--no-resync`: drafting as before the index).
-
-How much of a guess from repeats to feed is an expected gain: draft `d` tokens when
-`(1 + p + ... + p^d)` beats the cost of a pass of `1 + d` tokens in steps, where `p` comes
-from the match length (a match of 16 tokens is a copy) and the record of recent guesses,
-drafted or not, and the costs are timed on the machine as it runs, from the passes fed
-(a table is only the prior; the costs are cached by model, mode and threads; a size not
-timed twice in the run, or not for 64 passes, is weighed 15% cheaper, so a size read too
-dear is fed and timed again; every 64th likely guess left out for dear passes is fed too).
-`AIL_LLM_TIME_PASSES=new` starts from the table, `0` also keeps no cache, `bench` times
-every size up front. Drafts from shorter matches may lose at most 2% of the tokens chosen
-and two steps, net, over a generation. `./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]` runs 14 editor
-prompts both ways, checks the ids are identical and prints tok/s, drafted and chosen tokens
-and a load-independent estimate; stderr's `pass sizes:` and `pass costs:` lines show the
-passes fed and the costs in use (`k:cost/passes timed in this run`, `t` where still the
-table's). `AIL_LLM_PASS_SCALE=150` (testing only) makes multi-token passes 1.5x dearer.
-
-Drafts also come from the output's form ([src/llm/forms.ail](src/llm/forms.ail)), with
-the same policy and a record and loss budget of their own, and only with drafts on
-(`--no-lookup` turns every source but a caller's `--draft` off):
-
-- **Skeleton repeats**: a line is cut into fixed tokens (punctuation, spaces, the newline)
-  and runs of word tokens. The line being written is matched to the most recent earlier
-  line of its shape so far (the one whose line before matches the line before it best:
-  in records that span lines, the line after the same field), and its next tokens are
-  drafted up to the first run of words that the line of that shape before it does not
-  repeat: list items, table rows, JSON records with other values. In a run of words the
-  guess that the run ends there is its own class (`hole`), right less often.
-- **Indentation**: after a newline, the leading whitespace tokens of an earlier line of
-  the expected width: the previous line's, changed as it changed last after a line ending
-  in the same punctuation or starting with the same token.
-- **A declared format**: `--draft-template TEXT` (server: `"draft_template"`) is the
-  expected output with holes `{?}`; `--draft-schema FILE` (server: `"response_format":
-  {"type": "json_schema", "json_schema": {"schema": ..}}`) a JSON schema, whose keys are
-  drafted in order as the output reaches them (whitespace skipped; a top-level array's
-  item keys repeat). The format is never enforced: the sampler is not constrained.
-
-The guess that promises the most tokens a step is fed, but a guess from repeats that is
-fed keeps its place; the others are followed as the model chooses, for their records.
-`drafts:` on stderr and `replay`'s `by class:` give chosen/drafted tokens per class.
-`python3 tools/draftbench/replay.py BIN MODEL_DIR DIR [--base OLD_BIN]` replays saved plain
-runs (`draftbench.py --save DIR`) with no model; `AIL_LLM_FORMS=0` (testing only) turns
-the form's guesses off.
-
-## Memo files
-
-`--memo FILE` keeps a file of greedy continuations: for each token prefix a run has seen,
-the token that followed it (16 bytes a token, appended after each run). Greedy output is a
-function of the weights, the modes that change the numbers (`--kv`, `--act`) and the prefix
-ids, and AIL gives every machine the same bits, so the file's header pins the weights'
-SHA-256 and the modes and the file serves any run, on any machine, with the same ones. A
-run reads the tokens the file knows after its prompt (also when the prompt is an earlier
-prompt plus part of its output) and uses them as a draft: the model checks each one, so a
-stale or damaged file costs time, never output. `--memo-trust` emits them instead, with no
-model work at all; past the file's end the prompt and those tokens are fed in blocks and
-generation goes on. Greedy only: with sampling the file is not used. The server takes
-`--memo FILE` or `--memo-trust FILE` at startup ([src/llm/memo.ail](src/llm/memo.ail)).
-On the 1.5B coder model (edit prompt, 225 tokens, 4 shared cloud cores): a second run of
-60 tokens took 2 model passes as a draft instead of 59, and none trusted (the prompt is not
-fed either); 120 tokens over a memo of the first 60 drafted those 60 and decoded the rest;
-the ids were those of plain decoding every time.
-The cross-machine claim rests on `./run.sh samebits` giving the same hashes on x86-64 and
-ARM64.
-
-## Serve
-
-`serve` keeps the model, tokenizer and KV cache loaded for an editor that sends nearly the
-same prompt on every keystroke. Each request keeps the longest common prefix of token ids
-with what the cache holds, cuts the cache back to it and feeds only the rest, so a typed
-character costs one or two tokens instead of the whole prompt. Up to six new tokens go
-through the one-token path, which is faster for so few than a block. The engine also keeps
-up to four earlier caches (at most 4096 positions together, 112 KiB per position for a
-28-layer model with two 128-wide KV heads), saved whenever a request would throw away 32
-positions or more, so an undo after a mid-prompt edit, or a request from another file,
-reuses its old prefix. Greedy output is a function of the ids before it, so the engine
-also remembers its last greedy answer: a request that is the same prompt plus some of that
-answer (the user typed what was suggested) gets the rest from memory, with no model work
-until the answer runs out. The cache is kept in blocks of 16 positions, and caches share the
-full blocks of the prefix they have in common, so a saved cache costs only the positions
-after the point where it differs. Greedy output is identical to a fresh run (`./run.sh trace`
-checks it).
-
-With `--http`, the engine works ahead between requests (`--ahead N`, 64 tokens by default,
-`--ahead 0` off). It keeps decoding the last greedy answer past its end, and it prefetches
-the likely next request, prompt plus shown completion encoded again ("accept"), into a cache
-of its own with the first tokens after it. A request that asks for more, or that accepts and
-completes again, then gets those tokens with no model work. The work goes one pass at a time
-(one token, or three of the accepted text); a task accepts the connections and the engine
-looks for a waiting request after every pass, so a request waits at most one pass.
-Everything computed ahead is what the request would compute itself (`tools/ahead.py` checks
-it and times it). Over standard input `--ahead` is accepted but does nothing: it waits on an
-AIL fix (a task blocked in `io.read_line` stalls the garbage collector).
-
-`--http` decodes concurrent requests together. Between passes the engine takes every request
-waiting and feeds its prompt (the first one takes the active cache with the prefix logic and
-the memo; the others get a sealed copy of the saved or live cache that shares the most with
-their prompt; while others are live a long prompt is fed 64 ids at a time between their
-passes), then runs one pass over the weights for all live requests (`steps_streams`:
-up to 5 tokens exact, 16 with `--act 8`, each request on its own cache and with its own
-seeded sampler). Spare token slots of a pass go to drafts from repeats, one at a time to the
-request whose next drafted token is likeliest to be chosen, while that raises the tokens a
-pass is expected to give for its cost. A request alone is decoded exactly as before (the same
-passes and drafts), work ahead runs only when no request is live, and every answer is token
-for token the one the request gets alone (`./run.sh samebits` checks it; `tools/share.py`
-measures K clients, solo against shared).
-
-One JSON object per line on standard input:
-
-```json
-{"id": 1, "prompt": "fn fib(n int) int", "max_tokens": 32, "stop": ["\n\n"], "stop_line": false}
-```
-
-`"ids": [..]` may replace `"prompt"`. The answer is a line `{"id": 1, "token": "..."}` per
-piece of text as it is generated, then `{"id": 1, "done": true, "text", "ids", "finish",
-"prompt_tokens", "reused_tokens", "ms_first", "ms_total"}`, or `{"id": 1, "error": "..."}`.
-`finish` is `eos`, `stop`, `length` or `cancelled`. The stop rules are those of the command
-line: `stop` strings, `stop_line` and `stop_block`. Decoding is greedy unless the request
-names `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` or `seed`; the others then
-come from `generation_config.json`. With `--http ADDR` the same engine answers
-`POST /v1/completions` (the same members, `prompt` text or token ids) with
-`{"choices": [{"text", "ids", "finish_reason"}], "usage": {..}}`, whole.
-
-## Layout
-
-```
-src/main.ail           command line
-src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
-src/llm/st.ail         safetensors header
-src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
-src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
-src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
-src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
-src/llm/model.ail      config, loading, the decoder and its KV cache
-src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
-src/llm/kblock.ail     prompt blocks of the 8-bit mode on the pass kernels; `ail-llm prefill` stage timer
-src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
-src/llm/ahead.ail      work ahead while idle: continue the last answer, prefetch the accepted one
-src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256
-src/llm/spec.ail       drafts: guessed tokens fed as a block, kept while the model agrees
-src/llm/memo.ail       memo files: greedy continuations by a chain hash of the prefix, any machine
-src/llm/tok.ail        byte-level BPE tokenizer: pre-tokenizer, BPE over token ids
-src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
-src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
-src/llm/sample.ail     the sampling chain and its seeded random generator
-src/llm/stop.ail       stop rules on the generated text
-src/llm/chat.ail       chat templates (the ChatML family)
-src/llm/generate.ail   the generation loop that the command line and the server share
-tools/ref/ref.py       NumPy reference forward pass (test oracle only)
-tools/ref/gguf_ref.py  the same on a GGUF file: Q4_0, Q8_0, Q4_K, Q6_K, F32 and F16 tensors dequantized
-tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX does
-tools/check.sh         checks tokens and generations against the reference
-tools/trace.py         keystroke trace: serve against fresh runs, timings and equality
-tools/trace-prompt.txt the trace's fixed prompt text
-tools/ahead.py         work ahead over --http: paced sessions, off against on, equality
-tools/share.py         concurrent requests over --http: K clients, solo against shared, tok/s, latency, equality
-tools/modecheck.py     how far an opt-in mode moves tokens and logits from the default, and the speeds
-tools/samebits.py      same-bits test: logits and tokens of a tiny built-in model, hashed (samebits.expect)
-tools/synth_model.py   a random model with the 1.5B coder model's shapes, for timing without a download
-tools/ceiling/         C reference kernels (measurement only): what the hardware does, for notes/gaps.md
-notes/gaps.md          profile and the list of what ail-llm needs from AIL, with the issues filed
-docs/EDGE.md           ideas where AIL's design gives ail-llm an edge, ranked, with their status
-docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
-```
+| | |
+|---|---|
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | full tables, models, machine, reproduce |
+| [docs/USAGE.md](docs/USAGE.md) | every command and option, GGUF, drafts, serve, source layout |
+| [docs/REFERENCE.md](docs/REFERENCE.md) | log of every timed run |
+| [docs/RESEARCH.md](docs/RESEARCH.md), [docs/EDGE.md](docs/EDGE.md), [docs/PLAN.md](docs/PLAN.md) | research, ideas, plan |
 
 ## Licence
 
