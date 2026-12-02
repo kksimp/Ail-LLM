@@ -14,8 +14,10 @@ GPU decode on an Apple M2 (8 GB), same model files for every engine:
 
 | model | ail-llm | mlx-lm | llama.cpp |
 |---|---|---|---|
-| Qwen2.5-Coder-1.5B (AIL-tuned), MLX 4-bit | **89.7 to 95.2 tok/s** | 83.0 tok/s | |
-| Qwen2.5-Coder-1.5B, Q4_K_M GGUF | **75.3 to 77.3 tok/s** | | 74.6 tok/s |
+| Qwen2.5-Coder-1.5B (AIL-tuned), MLX 4-bit | **89.7 to 96.8 tok/s** | 83.0 tok/s | |
+| Qwen2.5-Coder-1.5B, Q4_K_M GGUF | **74.8 to 77.3 tok/s** | | 74.6 tok/s |
+| Qwen2.5-Coder-7B (AIL-tuned), MLX 4-bit | **21.9 to 22.0 tok/s** | 18.6 to 21.6 tok/s | |
+| Qwen2.5-Coder-7B (AIL-tuned), Q4_K_M GGUF | **19.3 to 19.4 tok/s** | | 17.3 to 19.0 tok/s |
 
 | | ail-llm | mlx-lm | llama.cpp |
 |---|---|---|---|
@@ -28,6 +30,8 @@ Exact models, commands, CPU numbers and how to reproduce: [docs/BENCHMARKS.md](d
 
 - **Prompt processing on the GPU:** one token a step, about 96 tok/s against llama.cpp's 701.
   Waits on [kksimp/ail#2091](https://github.com/kksimp/ail/issues/2091).
+- **7B start-up and memory:** 75 to 99 s to load against a few seconds, and the GPU path
+  holds its own copy of the weights (4.6 to 4.9 GB) where llama.cpp maps the file.
 - **CPU decode on GGUF files:** about half llama.cpp's speed.
 - **Breadth:** one architecture (Qwen2), macOS and Linux only for now.
 

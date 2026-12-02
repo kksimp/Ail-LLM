@@ -26,6 +26,18 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
 
+a948117 (pull request 86, the float forms' load check limited to 5 s of CPU time) is the Mac
+run of 2026-12-02 (about 1 PM ET), no gate, load under 3: `--gpu-token stdh` 96.6 to 96.8
+tok/s decode and 94.9 to 95.0 prompt on the MLX 1.5B, 74.8 to 74.9 decode on the Q4_K_M GGUF
+file, the same tokens. The 7B on the same machine (1:09 to 2:11 PM ET, internal disk, 5 to 6.5
+GB of swap in use before each run; 74-token prompt, 48 tokens, two runs each): MLX 4-bit
+`stdh` 21.9 to 22.0 tok/s decode, 21.2 to 21.5 prompt, load 75 to 99 s (381 to 445 s at
+ef98c71), peak footprint 4,634 MB; mlx-lm 0.32.2 18.6 cold and 21.6 warm, footprint 4,660 to
+4,743 MB; CPU exact 10.2 and 5.0 tok/s, footprint 166 MB. Q4_K_M: `stdh` 19.3 to 19.4 decode,
+18.6 to 19.1 prompt, load 76 to 84 s, footprint 4,893 MB; llama.cpp `-ngl 99` 17.3 and 19.0
+decode, load 1.8 to 4.1 s, footprint 325 to 337 MB (resident 2.2 to 2.5 GB). Summary in
+[BENCHMARKS.md](BENCHMARKS.md).
+
 9daf04f is the Mac run of 2026-12-02 (10:30 to 11:15 AM ET) on AIL b40e6f8b1 (the code of
 seed-2026.12.02b: the next GPU token encoded while this one runs). On a quiet machine
 `--gpu-token stdh` decodes the MLX model at 95.2, 93.4 and 89.7 tok/s (prompt, a step a token,

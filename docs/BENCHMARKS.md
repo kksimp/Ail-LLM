@@ -8,7 +8,7 @@ ail-llm is behind. Every run, with its commit and the machine's state, is logged
 
 **Machine:** Apple M2, 8 GB unified memory, macOS, nothing else running (no other job
 beside the timed runs; busy-machine readings are never reported). **ail-llm** commit
-9daf04f, built with AIL b40e6f8b1 (the code of seed `seed-2026.12.02b`, pinned in
+9daf04f (the 1.5B GPU readings of 96.6 to 96.8 and 74.8 to 74.9 tok/s: a948117), built with AIL b40e6f8b1 (the code of seed `seed-2026.12.02b`, pinned in
 [.ail-version](../.ail-version)). Greedy decoding, a 74-token chat prompt, 96 new tokens, the
 model on the internal disk. Each ail-llm number is one of three runs; the range is given.
 
@@ -29,9 +29,9 @@ runs, a 161-token prompt, so their decode runs a little further into the context
 
 | engine | model | decode | prompt |
 |---|---|---|---|
-| **ail-llm** | 1.5B MLX 4-bit | **89.7 to 95.2 tok/s** | 95.6 tok/s |
+| **ail-llm** | 1.5B MLX 4-bit | **89.7 to 96.8 tok/s** | 94.9 to 95.6 tok/s |
 | mlx-lm | 1.5B MLX 4-bit | 83.0 tok/s | 621 tok/s |
-| **ail-llm** | 1.5B Q4_K_M | **75.3 to 77.3 tok/s** | 70.4 tok/s |
+| **ail-llm** | 1.5B Q4_K_M | **74.8 to 77.3 tok/s** | 70.4 tok/s |
 | llama.cpp | 1.5B Q4_K_M | 74.6 tok/s | 701 tok/s |
 
 `stdh` keeps the weights quantized on the device, dequantizes them in registers and
@@ -83,7 +83,37 @@ file, so its own footprint stays under 100 MB on this model (see
 
 ## 7B
 
-The 7B timings on a quiet Mac are being run now and will be added here.
+Same M2, 2026-12-02 (1:09 to 2:11 PM ET): no other job, load average under 3, the model
+copied to the internal disk. The 8 GB machine already had 5 to 6.5 GB of swap in use before
+every run, since a 7B model at 4 bits fills most of its memory. ail-llm a948117 (the
+load-check limit of pull request 86; ef98c71 decodes the same) on AIL b40e6f8b1. A 74-token
+chat prompt (53 tokens with llama.cpp's own template), 48 new tokens, greedy, two runs each.
+
+| name | model | file |
+|---|---|---|
+| 7B MLX 4-bit | [Qwen2.5-Coder-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct) with ail-train's AIL LoRA (PC run 1, final) merged, 4 bits, group size 64 | MLX directory, 4,284,346,792 bytes (not published) |
+| 7B Q4_K_M | Qwen2.5-Coder-7B-Instruct with ail-train's AIL LoRA (PC run 3, final) merged | `model-Q4_K_M.gguf`, 4,683,073,536 bytes (not published) |
+
+| engine | model | decode | prompt | load | peak footprint |
+|---|---|---|---|---|---|
+| **ail-llm** `stdh` (GPU) | 7B MLX 4-bit | **21.9 to 22.0 tok/s** | 21.2 to 21.5 tok/s | 75 to 99 s | 4,634 MB |
+| mlx-lm 0.32.2 (GPU) | 7B MLX 4-bit | 18.6 (cold), 21.6 (warm) tok/s | 76.2 (cold), 10.0 (warm) tok/s | whole run 10.5 to 18 s | 4,660 to 4,743 MB |
+| **ail-llm** `stdh` (GPU) | 7B Q4_K_M | **19.3 to 19.4 tok/s** | 18.6 to 19.1 tok/s | 76 to 84 s | 4,893 MB |
+| llama.cpp 1.0.0 (GPU, `-ngl 99`) | 7B Q4_K_M | 17.3, 19.0 tok/s | 14.4 (cold), 33.8 (warm) tok/s | 1.8 to 4.1 s | 325 to 337 MB (weights mapped; resident 2.2 to 2.5 GB) |
+| ail-llm, exact (CPU) | 7B MLX 4-bit | 10.2 tok/s | 5.0 tok/s | 0.2 s | 166 MB |
+
+Behind on the 7B today:
+
+- **Load time.** ail-llm uploads the weights and compiles its GPU plan at start (28 to 39 s of
+  the load), then checks the device against the CPU; on this machine that is 75 to 99 s
+  against a few seconds for the other two (kksimp/ail issue 2119).
+- **Memory on the GPU.** ail-llm's GPU forms hold their own copy of the weights, so the
+  footprint is the model's size; llama.cpp maps the file and owns about 330 MB.
+- **Prompts on the GPU** go one token a step, as on the 1.5B.
+- `--act 8` on the CPU does not fit: it thrashes (1.7 tok/s) on this 8 GB machine.
+
+The full per-run table (load ms, wall time, resident size, the ids) is in the run log the
+numbers come from; the earlier 7B readings from a busy machine and the USB disk are not used.
 
 ## Reproduce
 
