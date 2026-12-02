@@ -175,7 +175,7 @@ lengths it is the KV cache and the collector's heap, and it costs no speed.
 | # | Idea | Class | Gain | Speed cost | Needs |
 |---|---|---|---|---|---|
 | 1 | Scalar lists not scanned by the collector, bounded headroom | a | 258 MB of live `List[float]` costs 870 MB resident, 306 MB as `bytes` (measured); a 4,096-position cache can hold 1.6 GB | none | kksimp/ail#1644 |
-| 2 | KV cache in f16 | r | 4x: 115 KB to 29 KB a position; a 7B model at 32k context 7.5 GB to 1.9 GB. **Built and the default since 2026-11-28** (`--kv f64` is the exact mode): a five-request serve session ends at 205 MB of heap instead of 824 MB; on the real 1.5B model 12 of 12 greedy outputs are token-identical | none measured | AIL's `push_f16_le` and `dot_f16_le` (kksimp/ail#1633, ADR 1331); README, "The KV cache is half precision" |
+| 2 | KV cache in f16 | r | 4x: 115 KB to 29 KB a position; a 7B model at 32k context 7.5 GB to 1.9 GB. **Built and the default since 2026-11-28** (`--kv f64` is the exact mode): a five-request serve session ends at 205 MB of heap instead of 824 MB; on the real 1.5B model 12 of 12 greedy outputs are token-identical | none measured | AIL's `push_f16_le` and `dot_f16_le` (kksimp/ail#1633, ADR 1331); docs/USAGE.md, "The KV cache is half precision" |
 | 3 | Every saved cache is a mapped file named by a hash chain of weights and ids | a | saved caches leave the heap (up to 470 MB), are shared between processes, survive restarts, and are dropped free under memory pressure | none until pages are dropped | kksimp/ail#1645; the file format of `kvfile.ail` is the first half |
 | 4 | Reused prefill buffers | a | heap 196 MB to about 30 MB; 70 collections per 200 tokens to about none | negative (8.4% of prefill waits on the allocator) | ail-llm, or kksimp/ail#1642 |
 | 5 | No second copy of the weights for the GPU | a | 0.87 GB; 4.3 GB for a 7B, which otherwise cannot run on 8 GB | none | kksimp/ail#1623, #1651 |
@@ -332,7 +332,7 @@ that carry two tokens each. What decided it:
 
 ## 8-bit activations (2026-11-29)
 
-`--act 8` (README) is the "fewer planes" route: one `i8` lane a token. M2, real 1.5B: decode
+`--act 8` (docs/USAGE.md) is the "fewer planes" route: one `i8` lane a token. M2, real 1.5B: decode
 10.6 to 18.6 tok/s, prefill 29.7 to 38.1; 4 cloud x86-64 cores: decode 5.7 to 7.1, prefill
 16.6 to 20.4. Logits move by about 1 (KL up to 0.033). Tried and dropped: a scale for every
 32, 16 or 8 inputs instead of 64 (KL 0.010 to 0.007, 0.002, 0.003 on one prompt), because
