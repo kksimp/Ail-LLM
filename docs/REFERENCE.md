@@ -26,6 +26,21 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
 
+9daf04f is the Mac run of 2026-12-02 (10:30 to 11:15 AM ET) on AIL b40e6f8b1 (the code of
+seed-2026.12.02b: the next GPU token encoded while this one runs). On a quiet machine
+`--gpu-token stdh` decodes the MLX model at 95.2, 93.4 and 89.7 tok/s (prompt, a step a token,
+95.6) and the Q4_K_M GGUF file at 75.3, 76.9 and 77.3 (prompt 70.4); beside another project's
+gate jobs the same binary read 75 to 81 and 62 to 66. A step is 10.99 ms at position 64, 11.04
+at 255 and 12.00 at 1023 on the MLX model (12.44, 12.81, 14.82 on the pin before) and 12.81,
+13.14 and 13.97 on the GGUF file, whose Q6_K head is 2.28 ms against 1.58. With
+`AIL_GPU_TOKEN_TIMING=1` the device's run is all of a decode token (median 10.65 to 10.99 ms
+and 12.91 to 12.97 ms; inputs 0.08, read 0.01, nothing measurable outside the step). The ids
+are those of the pin before in every form. Largest logit difference from the exact path 0.021
+(MLX) and 0.011 (GGUF), the same top token at 58 of 58 positions. Peak resident size 2,045 MB
+(MLX; 1,039 on the pin before in one reading) and 1,477 MB (GGUF), peak footprint 1,163 and
+1,211 MB. CPU, the same binary: MLX exact 44.9 tok/s decode and 74 prompt, `--act 8` 50.2 and
+144 to 149; GGUF exact 24.3 and 37.7, `--act 8` 33.9 and 57.
+
 cf645d7 is the Mac run of 2026-12-02 (about 1:10 AM ET) on AIL 9c51d9df9, other projects' jobs
 beside it (load 3 to 5; the MLX model's `stdh` read 74 to 76 tok/s in the same minutes, not
 80): the Q4_K_M GGUF file on the GPU through std.gpu.53, `--gpu-token stdh` 68.5 tok/s decode
@@ -214,6 +229,8 @@ AIL 33eb3bfa7 changed the f32 profile's sums to trees (ADR 1417, 1419); `--gpu-t
 | llama.cpp, CPU | 100 tok/s | 47.2 tok/s | 2,836 MB |
 | llama.cpp, GPU | 701 tok/s | 74.6 tok/s | 2,101 MB |
 | mlx-lm, GPU | 621 tok/s | 83.0 tok/s | 1,209 MB |
+| ail-llm, `--gpu-token stdh` (9daf04f on AIL b40e6f8b1, 74-token prompt; float, half activations) | 95.6 tok/s | 92.8 tok/s (89.7 to 95.2) | 2,045 MB |
+| ail-llm, `--gpu-token stdh` on the Q4_K_M GGUF file (9daf04f on AIL b40e6f8b1) | 70.4 tok/s | 76.5 tok/s (75.3 to 77.3) | 1,477 MB |
 | ail-llm, `--gpu-token stdh` on the Q4_K_M GGUF file (cf645d7, busy machine) | 68.7 tok/s | 68.5 tok/s | 2,209 MB |
 | ail-llm, `--gpu-token stdh` (838fd1c on AIL 9c51d9df9, 74-token prompt; float, half activations) | 80.7 tok/s | 80.2 tok/s | |
 | ail-llm, `--gpu-token stdh` (f74fa36 on AIL f6e376622, 74-token prompt; float, half activations) | 72.5 tok/s | 73.6 tok/s | 1,039 MB |
