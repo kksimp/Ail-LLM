@@ -54,16 +54,127 @@ fn ne_tables(d bytes, m QLin, bf List[float], r0 int, r1 int) bytes
                 b.push_f16_le(q.to_float() * s + o)
     bytes.from_list(b)
 
-## Rows `r0..r1` of `m` as a palettized weight `[rows, cols, 1, 1]`.
-fn ne_weight(mut p neural.Program, d bytes, m QLin, bf List[float], r0 int, r1 int) neural.Val
+## Rows that share a table in the grouped form: the form AIL measured fast
+## on the Neural Engine (ADR 1451: a table per 16 rows).
+NE_PAL_ROWS := 16
+
+## Bins of the histogram the tables are fitted on.
+NE_PAL_BINS := 2048
+
+## The indices and the table of one block of rows.
+struct PalBlock
+    idx bytes
+    tab bytes
+
+## Rows `r0..r1` of `m` with one table of sixteen values for all of them:
+## the values are fitted to the rows' weights (one-dimensional k-means on a
+## histogram, twelve rounds from evenly spaced values), and each weight
+## takes the nearest. Not the file's numbers any more: a little rounding
+## for a form the Neural Engine runs as it is.
+fn ne_pal_block(d bytes, m QLin, bf List[float], r0 int, r1 int) PalBlock
+    gpr := m.cols / m.group
     rb := m.cols / 2
-    p.weight_palette(
-        d[m.woff + r0 * rb..m.woff + r1 * rb],
-        4,
-        ne_tables(d, m, bf, r0, r1),
-        [r1 - r0, m.cols, 1, 1],
-        [1, m.group, 1, 1],
-    )
+    mut w := List[float]()
+    for r in r0..r1
+        for g in 0..gpr
+            s := bf[d.u16_le(m.soff + (r * gpr + g) * 2)]
+            o := bf[d.u16_le(m.boff + (r * gpr + g) * 2)]
+            for i in g * m.group..(g + 1) * m.group
+                q := (d.u8(m.woff + r * rb + i / 2) >> (4 * (i % 2))) & 15
+                w.push(q.to_float() * s + o)
+    mut lo := w[0]
+    mut hi := w[0]
+    for x in w
+        lo = lo.min(x)
+        hi = hi.max(x)
+    mut c := [lo + (hi - lo) * (i.to_float() + 0.5) / 16.0 for i in 0..16]
+    if hi > lo
+        mut cnt := [0 for _b in 0..NE_PAL_BINS]
+        mut sum := [0.0 for _b in 0..NE_PAL_BINS]
+        sc := NE_PAL_BINS.to_float() / (hi - lo)
+        for x in w
+            b := ((x - lo) * sc).to_int().min(NE_PAL_BINS - 1)
+            cnt[b] = cnt[b] + 1
+            sum[b] = sum[b] + x
+        for _round in 0..12
+            mut cs := [0.0 for _i in 0..16]
+            mut cn := [0 for _i in 0..16]
+            mut j := 0
+            for b in 0..NE_PAL_BINS
+                if cnt[b] == 0
+                    continue
+                mean := sum[b] / cnt[b].to_float()
+                while j < 15 and (mean - c[j]).abs() > (c[j + 1] - mean).abs()
+                    j += 1
+                cs[j] = cs[j] + sum[b]
+                cn[j] = cn[j] + cnt[b]
+            for i in 0..16
+                if cn[i] > 0
+                    c[i] = cs[i] / cn[i].to_float()
+    # The nearest value of each weight: the values are in order, so it is
+    # the count of midpoints below the weight.
+    mid := [(c[i] + c[i + 1]) / 2.0 for i in 0..15]
+    mut idx := List[u8]()
+    mut at := 0
+    while at < w.len()
+        mut byte := 0
+        for h in 0..2
+            x := w[at + h]
+            mut q := 0
+            if x > mid[7]
+                q = 8
+            if x > mid[q + 3]
+                q += 4
+            if x > mid[q + 1]
+                q += 2
+            if x > mid[q]
+                q += 1
+            byte += q << (4 * h)
+        idx.push(byte.to_u8())
+        at += 2
+    mut tab := List[u8]()
+    for v in c
+        tab.push_f16_le(v)
+    PalBlock(idx: bytes.from_list(idx), tab: bytes.from_list(tab))
+
+## The most rows of `NE_PAL_ROWS`, 8, 4, 2 and 1 that divide `n`.
+fn ne_rows_block(n int) int
+    mut g := NE_PAL_ROWS
+    while g > 1 and n % g != 0
+        g = g / 2
+    g
+
+## Rows `r0..r1` of `m` as a palettized weight `[rows, cols, 1, 1]`: with
+## `exact` a table for each group of a row as the file has them (the file's
+## numbers; Core ML expands them to half precision), else a fitted table
+## for each block of rows (`ne_pal_block`).
+fn ne_weight(
+    mut p neural.Program,
+    d bytes,
+    m QLin,
+    bf List[float],
+    r0 int,
+    r1 int,
+    exact bool,
+) neural.Val
+    rows := r1 - r0
+    if exact
+        rb := m.cols / 2
+        return p.weight_palette(
+            d[m.woff + r0 * rb..m.woff + r1 * rb],
+            4,
+            ne_tables(d, m, bf, r0, r1),
+            [rows, m.cols, 1, 1],
+            [1, m.group, 1, 1],
+        )
+    g := ne_rows_block(rows)
+    parts := [ne_pal_block(d, m, bf, r0 + i * g, r0 + (i + 1) * g) par for i in 0..rows / g]
+    mut idx := List[u8]()
+    mut tab := List[u8]()
+    for pb in parts
+        idx.push_bytes(pb.idx)
+        tab.push_bytes(pb.tab)
+    p.weight_palette(bytes.from_list(idx), 4, bytes.from_list(tab), [rows, m.cols, 1, 1], [g, m.cols, 1, 1])
 
 ## `xs` as a constant `[1, n, 1, 1]`.
 fn ne_vec(mut p neural.Program, xs List[float]) neural.Val
@@ -73,8 +184,8 @@ fn ne_vec(mut p neural.Program, xs List[float]) neural.Val
     p.weight_f16(bytes.from_list(b), [1, xs.len(), 1, 1])
 
 ## The product of `m` with `x` `[1, cols, 1, 1]`, plus its bias if it has one.
-fn ne_lin(mut p neural.Program, md Model, m QLin, x neural.Val) neural.Val
-    y := p.conv(x, ne_weight(mut p, md.d, m, md.bf, 0, m.rows))
+fn ne_lin(mut p neural.Program, md Model, m QLin, x neural.Val, exact bool) neural.Val
+    y := p.conv(x, ne_weight(mut p, md.d, m, md.bf, 0, m.rows, exact))
     if m.bias.is_empty()
         return y
     p.add(y, ne_vec(mut p, m.bias))
@@ -93,7 +204,7 @@ fn ne_rope(mut p neural.Program, x neural.Val, cos neural.Val, sin neural.Val, h
 ## before it, `NE_MASK` from it on) and each layer's cache `kL` and `vL`
 ## (`L` counted from `l0`). Outputs: `y`, and the token's key and value of
 ## each layer, `nkL` and `nvL`.
-fn ne_layers(m Model, l0 int, l1 int, ctx int) neural.Program
+fn ne_layers(m Model, l0 int, l1 int, ctx int, exact bool) neural.Program
     c := m.cfg
     g := c.n_heads / c.n_kv
     mut p := neural.program()
@@ -107,9 +218,9 @@ fn ne_layers(m Model, l0 int, l1 int, ctx int) neural.Program
         ly := m.layers[l]
         i := l - l0
         n1 := p.rms_norm(h, ne_vec(mut p, ly.ln1), 1, c.eps)
-        q := ne_lin(mut p, m, ly.q, n1)
-        k := ne_lin(mut p, m, ly.k, n1)
-        v := ne_lin(mut p, m, ly.v, n1)
+        q := ne_lin(mut p, m, ly.q, n1, exact)
+        k := ne_lin(mut p, m, ly.k, n1, exact)
+        v := ne_lin(mut p, m, ly.v, n1, exact)
         qr := ne_rope(mut p, p.reshape(q, [c.n_kv, g, c.hd]), cos, sin, c.hd)
         kh := ne_rope(mut p, p.reshape(k, [c.n_kv, 1, c.hd]), cos, sin, c.hd)
         vh := p.reshape(v, [c.n_kv, 1, c.hd])
@@ -126,30 +237,31 @@ fn ne_layers(m Model, l0 int, l1 int, ctx int) neural.Program
         past := p.matmul(p.slice(att, [0, 0, 0], [c.n_kv, g, ctx]), vin, false, false)
         mine := p.mul(p.slice(att, [0, 0, ctx], [c.n_kv, g, ctx + 1]), vh)
         a := p.reshape(p.add(past, mine), [1, c.dim, 1, 1])
-        h = p.add(h, ne_lin(mut p, m, ly.o, a))
+        h = p.add(h, ne_lin(mut p, m, ly.o, a, exact))
         n2 := p.rms_norm(h, ne_vec(mut p, ly.ln2), 1, c.eps)
-        gate := ne_lin(mut p, m, ly.gate, n2)
-        up := ne_lin(mut p, m, ly.up, n2)
-        h = p.add(h, ne_lin(mut p, m, ly.down, p.mul(p.silu(gate), up)))
+        gate := ne_lin(mut p, m, ly.gate, n2, exact)
+        up := ne_lin(mut p, m, ly.up, n2, exact)
+        h = p.add(h, ne_lin(mut p, m, ly.down, p.mul(p.silu(gate), up), exact))
     p.output("y", h)
     p
 
 ## The head: the final norm and the head's rows in products of at most
 ## `NE_HEAD_ROWS`. Outputs: `tok`, the greedy token, and `se`, the sum of
 ## `exp(logit - largest logit)`, whose inverse is the token's probability.
-fn ne_head(m Model) neural.Program
+fn ne_head(m Model, exact bool) neural.Program
     c := m.cfg
     mut p := neural.program()
     x := p.input("x", [1, c.dim, 1, 1])
     n := p.rms_norm(x, ne_vec(mut p, m.norm), 1, c.eps)
     rows := m.head.rows
     np := (rows + NE_HEAD_ROWS - 1) / NE_HEAD_ROWS
-    per := (rows + np - 1) / np
+    # Whole blocks of rows a product.
+    per := ((rows + np - 1) / np + NE_PAL_ROWS - 1) / NE_PAL_ROWS * NE_PAL_ROWS
     mut parts := List[neural.Val]()
     mut r := 0
     while r < rows
         e := rows.min(r + per)
-        parts.push(p.conv(n, ne_weight(mut p, m.d, m.head, m.bf, r, e)))
+        parts.push(p.conv(n, ne_weight(mut p, m.d, m.head, m.bf, r, e, exact)))
         r = e
     mut y := parts[0]
     if parts.len() > 1
@@ -182,7 +294,7 @@ fn ne_emit(p neural.Program, base str) ! Fail
 
 ## Writes and compiles the helper `m`'s models into `dir`: `cI.mlmodelc`
 ## for each chunk of layers and `head.mlmodelc`, then the mark `ok`.
-fn ne_build(m Model, dir str, ctx int) ! Fail
+fn ne_build(m Model, dir str, ctx int, exact bool) ! Fail
     c := m.cfg
     if c.bits != 4 or m.head.fmt != FMT_MLX
         return Fail(msg: "the neural engine takes a helper with MLX 4-bit weights")
@@ -190,15 +302,15 @@ fn ne_build(m Model, dir str, ctx int) ! Fail
         return Fail(msg: "the neural engine takes the helper's rows as the file has them")
     per := ne_per(c.n_layers)
     for i in 0..c.n_layers / per
-        ne_emit(ne_layers(m, i * per, (i + 1) * per, ctx), "{dir}/c{i}")?
-    ne_emit(ne_head(m), "{dir}/head")?
+        ne_emit(ne_layers(m, i * per, (i + 1) * per, ctx, exact), "{dir}/c{i}")?
+    ne_emit(ne_head(m, exact), "{dir}/head")?
     fs.write_text("{dir}/ok", "1") else e
         return Fail(msg: "cannot write {dir}: {e}")
 
 ## Where the compiled models of `m` are or go: a directory of the cache
 ## (`cache_dirs`) named by the weights' size and the context.
-fn ne_home(m Model, ctx int) str
-    name := "ne1-{m.d.len()}-{ctx}"
+fn ne_home(m Model, ctx int, exact bool) str
+    name := "{if exact then "ne1" else "ne2"}-{m.d.len()}-{ctx}"
     for dir in cache_dirs()
         if fs.exists("{dir}/{name}/ok")
             return "{dir}/{name}"
@@ -246,11 +358,14 @@ pub fn ne_models(m Model) List[neural.Model] ! Fail
     if why != ""
         return Fail(msg: "neural engine: {why}")
     ctx := NE_CTX
-    dir := ne_home(m, ctx)
+    # `AIL_LLM_NE_FORM=exact`: the file's own tables (slow on the M2: 24 to
+    # 29 ms a token), else fitted tables for blocks of rows.
+    exact := (env.get("AIL_LLM_NE_FORM") else "") == "exact"
+    dir := ne_home(m, ctx, exact)
     if not fs.exists("{dir}/ok")
         t0 := time.mono_ns()
         io.eprint("helper: writing the neural engine models into {dir} (once)")
-        ne_build(m, dir, ctx)?
+        ne_build(m, dir, ctx, exact)?
         io.eprint("helper: neural engine models written in {(time.mono_ns() - t0) / 1000000} ms")
     per := ne_per(m.cfg.n_layers)
     t1 := time.mono_ns()
