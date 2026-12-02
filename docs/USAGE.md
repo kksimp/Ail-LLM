@@ -347,8 +347,11 @@ weights are read in place from the mapped file. What is there:
   (the sums and the fold in one call, four rows a kernel; three raw digit planes or one
   `--act 8` plane) where `bytes.rows_fused()` is true (x86-64 with AVX-VNNI, ARM64 with
   `sdot`); `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so the
-  bits are the same either way. Prompt blocks and passes of several tokens keep the block
-  kernels.
+  bits are the same either way. Prompt blocks and passes of several tokens go through the
+  same calls with the tokens in lanes (the fold in token lanes): Q6_K in both modes, and
+  Q4_K with `--act 8` for runs of a multiple of four tokens (other counts take the
+  runtime's padded path, which gave wrong sums under load on the M2, kksimp/ail#2116).
+  Exact-mode Q4_K blocks keep the block kernels.
 - **F32** norms and biases.
 - The architecture `qwen2` (the decoder this program runs).
 
