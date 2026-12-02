@@ -134,8 +134,9 @@ llama-completion -m MODEL.gguf -p "$P" -n 96 --temp 0 -ngl 99 --no-warmup  # lla
 ./run.sh kernels MODEL_DIR --gpu-token stdh   # ms a token at positions 64, 255, 1023
 ```
 
-`./run.sh bench MODEL_DIR 96 tools/bench/chat-prompt.txt` runs ail-llm, mlx-lm and
-llama.cpp in turn (`MLX_PY=...`, `LLAMA_CLI=.../llama-completion`, `GGUF=...`).
+`./run.sh bench MODEL_DIR 96` is the script that timed the other engines' rows (2026-11-29,
+its own 161-token prompt, ail-llm without `--chat`); set `MLX_PY=...`,
+`LLAMA_CLI=.../llama-completion` and `GGUF=...` for those engines.
 
 Timings go to standard error (load, prompt tok/s, first token, generated tok/s). Every run
 behind these tables, with its commit, AIL commit, prompt and the machine's state, is in
