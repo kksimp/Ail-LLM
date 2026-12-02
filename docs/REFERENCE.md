@@ -26,6 +26,17 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
 
+838fd1c is the Mac run of 2026-12-02 (about 2:30 AM ET) on AIL 9c51d9df9 (one GPU job an
+attention head), 1-minute load under 3: `--gpu-token stdh` decode 80.1, 80.1 and 80.3 tok/s on
+the 74-token prompt against 77.4, 77.5 and 77.5 with the binary before it by turns, the same
+ids; `stdf` 61.8, `std1` 46.8; after the 792-token prompt `stdh` 75.1 tok/s prompt and 69.5
+decode. A `stdh` step is 12.44 ms at position 64 (80.3 tok/s), 12.81 at 255 and 14.82 at
+1023; largest logit difference from the exact path 0.016, the same top token at 58 of 58
+positions. The CPU on the same binary: exact 44.9 and `--act 8` 48.7 tok/s decode. A pure read
+probe on this machine (a Metal XOR reduce, checked against the CPU) reads 98.5 GB/s on the
+GPU alone, 66.7 on the CPU alone and 100 to 105 with both; the decoder's large products read
+at 71 to 79 GB/s (kksimp/ail 2099).
+
 f74fa36 and 4701fb3 (pull request 77) are the Mac runs of 2026-12-01 (6:20 to 8:00 PM ET) on
 AIL f6e376622, load average 2.5 to 4, other jobs beside them at times. `--gpu-token stdh` and
 `stdf` are std.gpu.token's float modes: on 10 of 10 prompts (64 to 96 tokens each) both gave
@@ -196,6 +207,7 @@ AIL 33eb3bfa7 changed the f32 profile's sums to trees (ADR 1417, 1419); `--gpu-t
 | llama.cpp, CPU | 100 tok/s | 47.2 tok/s | 2,836 MB |
 | llama.cpp, GPU | 701 tok/s | 74.6 tok/s | 2,101 MB |
 | mlx-lm, GPU | 621 tok/s | 83.0 tok/s | 1,209 MB |
+| ail-llm, `--gpu-token stdh` (838fd1c on AIL 9c51d9df9, 74-token prompt; float, half activations) | 80.7 tok/s | 80.2 tok/s | |
 | ail-llm, `--gpu-token stdh` (f74fa36 on AIL f6e376622, 74-token prompt; float, half activations) | 72.5 tok/s | 73.6 tok/s | 1,039 MB |
 | ail-llm, `--gpu-token stdf` (f74fa36; float) | 58.5 tok/s | 59.4 tok/s | 2,045 MB |
 | ail-llm, `--gpu-token std1` (f74fa36; one digit) | 115.0 tok/s | 45.5 tok/s | 1,798 MB |
