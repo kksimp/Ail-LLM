@@ -1,0 +1,407 @@
+use std.env
+use std.fs
+use std.neural
+use std.time
+
+# The helper model on the Apple Neural Engine (`std.neural`, Core ML): the
+# first placement of `--helper`, a unit the main model does not use.
+#
+# The helper's MLX 4-bit weights go in as they are: a group of 64 weights
+# with its scale and bias is a table of sixteen half-precision values
+# (`q * scale + bias`) and the file's 4-bit integers are the indices
+# (`weight_palette`). Each token runs through chunk models of a few layers
+# (Core ML loads at most 14 layers a model) and a head model that ends in
+# the greedy token and the sum that gives its probability. The key/value
+# cache sits in the chunk models' input buffers: a token's own key and
+# value are one more attention slot, and are copied into row `pos` of the
+# buffers after the run, so cutting the cache back is only a smaller mask.
+#
+# Its numbers are half precision and not the CPU's. That is all a drafter
+# needs: the main model verifies every token.
+
+## Positions of the helper's cache on the Neural Engine. Past them it
+## proposes nothing.
+NE_CTX := 1024
+
+## The most output channels the Neural Engine takes in one product.
+NE_HEAD_ROWS := 16384
+
+## The mask of a position not yet written.
+NE_MASK := -30000.0
+
+## Whether a helper can run on the Neural Engine here: "" when it can, else
+## why not.
+pub fn ne_available() str
+    if neural.available() then "" else "not available (no Core ML on this system)"
+
+## Layers a chunk model: the largest divisor of `n` that Core ML loads.
+fn ne_per(n int) int
+    for per in [14, 12, 10, 8, 7, 6, 5, 4, 3, 2]
+        if n % per == 0
+            return per
+    1
+
+## The tables of rows `r0..r1` of `m`: for each group of a row, the sixteen
+## values `q * scale + bias` in half precision.
+fn ne_tables(d bytes, m QLin, bf List[float], r0 int, r1 int) bytes
+    gpr := m.cols / m.group
+    mut b := List[u8]()
+    for r in r0..r1
+        for g in 0..gpr
+            s := bf[d.u16_le(m.soff + (r * gpr + g) * 2)]
+            o := bf[d.u16_le(m.boff + (r * gpr + g) * 2)]
+            for q in 0..16
+                b.push_f16_le(q.to_float() * s + o)
+    bytes.from_list(b)
+
+## Rows `r0..r1` of `m` as a palettized weight `[rows, cols, 1, 1]`.
+fn ne_weight(mut p neural.Program, d bytes, m QLin, bf List[float], r0 int, r1 int) neural.Val
+    rb := m.cols / 2
+    p.weight_palette(
+        d[m.woff + r0 * rb..m.woff + r1 * rb],
+        4,
+        ne_tables(d, m, bf, r0, r1),
+        [r1 - r0, m.cols, 1, 1],
+        [1, m.group, 1, 1],
+    )
+
+## `xs` as a constant `[1, n, 1, 1]`.
+fn ne_vec(mut p neural.Program, xs List[float]) neural.Val
+    mut b := List[u8]()
+    for x in xs
+        b.push_f16_le(x)
+    p.weight_f16(bytes.from_list(b), [1, xs.len(), 1, 1])
+
+## The product of `m` with `x` `[1, cols, 1, 1]`, plus its bias if it has one.
+fn ne_lin(mut p neural.Program, md Model, m QLin, x neural.Val) neural.Val
+    y := p.conv(x, ne_weight(mut p, md.d, m, md.bf, 0, m.rows))
+    if m.bias.is_empty()
+        return y
+    p.add(y, ne_vec(mut p, m.bias))
+
+## Rotary positions of `x` `[a, b, hd]`: `x * cos + rotate_half(x) * sin`.
+fn ne_rope(mut p neural.Program, x neural.Val, cos neural.Val, sin neural.Val, hd int) neural.Val
+    a := x.shape[0]
+    b := x.shape[1]
+    x1 := p.slice(x, [0, 0, 0], [a, b, hd / 2])
+    x2 := p.slice(x, [0, 0, hd / 2], [a, b, hd])
+    rot := p.concat([p.mul(x2, p.scalar(-1.0, neural.DType.F16)), x1], 2)
+    p.add(p.mul(x, cos), p.mul(rot, sin))
+
+## Layers `l0..l1` of `m` for one token. Inputs: `x` (the hidden state),
+## `cos` and `sin` of the token's position, `mask` (0 for the positions
+## before it, `NE_MASK` from it on) and each layer's cache `kL` and `vL`
+## (`L` counted from `l0`). Outputs: `y`, and the token's key and value of
+## each layer, `nkL` and `nvL`.
+fn ne_layers(m Model, l0 int, l1 int, ctx int) neural.Program
+    c := m.cfg
+    g := c.n_heads / c.n_kv
+    mut p := neural.program()
+    x := p.input("x", [1, c.dim, 1, 1])
+    cos := p.input("cos", [1, 1, c.hd])
+    sin := p.input("sin", [1, 1, c.hd])
+    mask := p.input("mask", [1, 1, ctx])
+    scale := p.scalar(1.0 / c.hd.to_float().sqrt(), neural.DType.F16)
+    mut h := x
+    for l in l0..l1
+        ly := m.layers[l]
+        i := l - l0
+        n1 := p.rms_norm(h, ne_vec(mut p, ly.ln1), 1, c.eps)
+        q := ne_lin(mut p, m, ly.q, n1)
+        k := ne_lin(mut p, m, ly.k, n1)
+        v := ne_lin(mut p, m, ly.v, n1)
+        qr := ne_rope(mut p, p.reshape(q, [c.n_kv, g, c.hd]), cos, sin, c.hd)
+        kh := ne_rope(mut p, p.reshape(k, [c.n_kv, 1, c.hd]), cos, sin, c.hd)
+        vh := p.reshape(v, [c.n_kv, 1, c.hd])
+        # The queries are scaled before the products, so the scores stay
+        # well inside half precision.
+        qh := p.mul(qr, scale)
+        kin := p.input("k{i}", [c.n_kv, ctx, c.hd])
+        vin := p.input("v{i}", [c.n_kv, ctx, c.hd])
+        p.output("nk{i}", kh)
+        p.output("nv{i}", vh)
+        sc := p.add(p.matmul(qh, kin, false, true), mask)
+        own := p.reduce_sum(p.mul(qh, kh), [2])
+        att := p.softmax(p.concat([sc, own], 2), -1)
+        past := p.matmul(p.slice(att, [0, 0, 0], [c.n_kv, g, ctx]), vin, false, false)
+        mine := p.mul(p.slice(att, [0, 0, ctx], [c.n_kv, g, ctx + 1]), vh)
+        a := p.reshape(p.add(past, mine), [1, c.dim, 1, 1])
+        h = p.add(h, ne_lin(mut p, m, ly.o, a))
+        n2 := p.rms_norm(h, ne_vec(mut p, ly.ln2), 1, c.eps)
+        gate := ne_lin(mut p, m, ly.gate, n2)
+        up := ne_lin(mut p, m, ly.up, n2)
+        h = p.add(h, ne_lin(mut p, m, ly.down, p.mul(p.silu(gate), up)))
+    p.output("y", h)
+    p
+
+## The head: the final norm and the head's rows in products of at most
+## `NE_HEAD_ROWS`. Outputs: `tok`, the greedy token, and `se`, the sum of
+## `exp(logit - largest logit)`, whose inverse is the token's probability.
+fn ne_head(m Model) neural.Program
+    c := m.cfg
+    mut p := neural.program()
+    x := p.input("x", [1, c.dim, 1, 1])
+    n := p.rms_norm(x, ne_vec(mut p, m.norm), 1, c.eps)
+    rows := m.head.rows
+    np := (rows + NE_HEAD_ROWS - 1) / NE_HEAD_ROWS
+    per := (rows + np - 1) / np
+    mut parts := List[neural.Val]()
+    mut r := 0
+    while r < rows
+        e := rows.min(r + per)
+        parts.push(p.conv(n, ne_weight(mut p, m.d, m.head, m.bf, r, e)))
+        r = e
+    mut y := parts[0]
+    if parts.len() > 1
+        y = p.concat(parts, 1)
+    mx := p.reduce_max(y, [1])
+    p.output("tok", p.argmax(y, 1))
+    p.output("se", p.reduce_sum(p.exp(p.sub(y, mx)), [1]))
+    p
+
+## Writes `p` as `base.mlpackage`, compiles it to `base.mlmodelc` and
+## removes the package (the compiled model holds the weights again).
+fn ne_emit(p neural.Program, base str) ! Fail
+    pkg := "{base}.mlpackage"
+    p.save(pkg) else e
+        return Fail(msg: e.why)
+    neural.compile(pkg, "{base}.mlmodelc") else e
+        return Fail(msg: e.why)
+    data := "{pkg}/Data/com.apple.CoreML"
+    olds := [
+        "{data}/weights/weight.bin",
+        "{data}/weights",
+        "{data}/model.mlmodel",
+        data,
+        "{pkg}/Data",
+        "{pkg}/Manifest.json",
+        pkg,
+    ]
+    for f in olds
+        fs.remove(f) else continue
+
+## Writes and compiles the helper `m`'s models into `dir`: `cI.mlmodelc`
+## for each chunk of layers and `head.mlmodelc`, then the mark `ok`.
+fn ne_build(m Model, dir str, ctx int) ! Fail
+    c := m.cfg
+    if c.bits != 4 or m.head.fmt != FMT_MLX
+        return Fail(msg: "the neural engine takes a helper with MLX 4-bit weights")
+    if m.head.cols != c.dim
+        return Fail(msg: "the neural engine takes the helper's rows as the file has them")
+    per := ne_per(c.n_layers)
+    for i in 0..c.n_layers / per
+        ne_emit(ne_layers(m, i * per, (i + 1) * per, ctx), "{dir}/c{i}")?
+    ne_emit(ne_head(m), "{dir}/head")?
+    fs.write_text("{dir}/ok", "1") else e
+        return Fail(msg: "cannot write {dir}: {e}")
+
+## Where the compiled models of `m` are or go: a directory of the cache
+## (`cache_dirs`) named by the weights' size and the context.
+fn ne_home(m Model, ctx int) str
+    name := "ne1-{m.d.len()}-{ctx}"
+    for dir in cache_dirs()
+        if fs.exists("{dir}/{name}/ok")
+            return "{dir}/{name}"
+    for dir in cache_dirs()
+        fs.make_dir("{dir}/{name}") else continue
+        return "{dir}/{name}"
+    "{fs.temp_dir()}/{name}"
+
+## The helper's state on the Neural Engine: the loaded chunk models (their
+## input buffers hold the cache) and head, the tokens in the cache (`ids`)
+## with the probability each was drafted at (-1: fed from the prefix), the
+## greedy token after them (`nxt`, -1 unknown) and its probability. `m` is
+## the helper's file on the CPU, for its embedding rows and, with
+## `AIL_LLM_NE_CHECK=1`, the CPU's token after each position (`cc`,
+## `agree` of `checked`).
+pub struct NeState
+    m Model
+    chunks List[neural.Model]
+    head neural.Model
+    per int
+    ctx int
+    ids List[int]
+    pr List[int]
+    nxt int
+    nxp int
+    ns int
+    fed int
+    passes int
+    ## A run failed: the helper proposes nothing more.
+    dead bool
+    check bool
+    cc Cache
+    agree int
+    checked int
+
+## The Neural Engine engine (`Drafter`).
+pub struct NeDrafter
+    st ref NeState
+
+## The helper `m` on the Neural Engine: its models are built into the cache
+## the first time (a minute or so, said on stderr) and loaded.
+pub fn ne_drafter(m Model) NeDrafter ! Fail
+    why := ne_available()
+    if why != ""
+        return Fail(msg: "neural engine: {why}")
+    ctx := NE_CTX
+    dir := ne_home(m, ctx)
+    if not fs.exists("{dir}/ok")
+        t0 := time.mono_ns()
+        io.eprint("helper: writing the neural engine models into {dir} (once)")
+        ne_build(m, dir, ctx)?
+        io.eprint("helper: neural engine models written in {(time.mono_ns() - t0) / 1000000} ms")
+    per := ne_per(m.cfg.n_layers)
+    t1 := time.mono_ns()
+    mut chunks := List[neural.Model]()
+    for i in 0..m.cfg.n_layers / per
+        cm := neural.load("{dir}/c{i}.mlmodelc", neural.Units.NeuralEngine) else e
+            return Fail(msg: e.why)
+        chunks.push(cm)
+    head := neural.load("{dir}/head.mlmodelc", neural.Units.NeuralEngine) else e
+        return Fail(msg: e.why)
+    io.eprint("helper: neural engine models loaded in {(time.mono_ns() - t1) / 1000000} ms ({chunks.len()} of {per} layers and the head, {ctx} positions)")
+    NeDrafter(st: ref NeState(
+        m: m,
+        chunks: chunks,
+        head: head,
+        per: per,
+        ctx: ctx,
+        ids: [],
+        pr: [],
+        nxt: -1,
+        nxp: 0,
+        ns: 0,
+        fed: 0,
+        passes: 0,
+        dead: false,
+        check: (env.get("AIL_LLM_NE_CHECK") else "") == "1",
+        cc: new_cache(m),
+        agree: 0,
+        checked: 0,
+    ))
+
+## Runs token `tok` at the next position and sets the greedy token after it.
+fn NeState.step(mut self, tok int) ! neural.NeuralError
+    c := self.m.cfg
+    t := self.ids.len()
+    half := c.hd / 2
+    cs := [(t.to_float() * self.m.inv_freq[i % half]).cos() for i in 0..c.hd]
+    sn := [(t.to_float() * self.m.inv_freq[i % half]).sin() for i in 0..c.hd]
+    mask := [(if i < t then 0.0 else NE_MASK) for i in 0..self.ctx]
+    for i in 0..self.chunks.len()
+        cm := self.chunks[i]
+        if i == 0
+            cm.input("x").write(embed_row(self.m, tok))
+        else
+            cm.input("x").copy_from(self.chunks[i - 1].output("y"))
+        cm.input("cos").write(cs)
+        cm.input("sin").write(sn)
+        cm.input("mask").write(mask)
+        cm.run()?
+        # The token's keys and values become row `t` of the cache inputs.
+        for l in 0..self.per
+            for g in 0..c.n_kv
+                at := (g * self.ctx + t) * c.hd
+                cm.input("k{l}").copy_part(at, cm.output("nk{l}"), g * c.hd, c.hd)
+                cm.input("v{l}").copy_part(at, cm.output("nv{l}"), g * c.hd, c.hd)
+    self.head.input("x").copy_from(self.chunks[self.chunks.len() - 1].output("y"))
+    self.head.run()?
+    self.nxt = self.head.output("tok").read_ints()[0]
+    se := self.head.output("se").read()[0]
+    # An overflowed or broken sum gives probability 0: nothing is drafted.
+    self.nxp = if se >= 1.0 then (1000.0 / se).to_int() else 0
+    self.ids.push(tok)
+    self.fed += 1
+    self.passes += 1
+    if self.check
+        hx := step_hidden(self.m, mut self.cc, tok)
+        want, _p := top(head_logits(self.m, hx))
+        self.checked += 1
+        if want == self.nxt
+            self.agree += 1
+
+## Cuts the cache back to its first `n` tokens: the rows after them stay
+## in the buffers and the mask hides them.
+fn NeState.cut(mut self, n int)
+    if n < self.ids.len()
+        self.ids = self.ids[..n]
+        self.pr = self.pr[..n]
+        self.nxt = -1
+        if self.check
+            truncate(mut self.cc, n)
+
+## Feeds `toks` with their probabilities `ps`, a token a run.
+fn NeState.feed(mut self, toks List[int], ps List[int])
+    t0 := time.mono_ns()
+    for j in 0..toks.len()
+        if self.dead or self.ids.len() >= self.ctx
+            self.nxt = -1
+            break
+        self.step(toks[j]) else e
+            io.eprint("helper: neural engine: {e.why}; decoding goes on without it")
+            self.dead = true
+            self.nxt = -1
+            break
+        self.pr.push(ps[j])
+    self.ns += time.mono_ns() - t0
+
+impl Drafter for NeDrafter
+    fn propose(self, seq List[int], k int, min_p int, stop Atomic[bool]) Proposal
+        st := self.st
+        mut out := Proposal(toks: [], probs: [])
+        if st.dead or seq.len() >= st.ctx
+            return out
+        mut n := 0
+        lim := st.ids.len().min(seq.len())
+        while n < lim and st.ids[n] == seq[n]
+            n += 1
+        if n < seq.len()
+            st.cut(n)
+        elif n == st.ids.len() and st.nxt < 0 and n > 0
+            # The cache ends where the prefix does, with no token after it.
+            st.cut(n - 1)
+        if st.ids.len() < seq.len()
+            rest := seq[st.ids.len()..]
+            st.feed(rest, [-1 for _t in rest])
+        if st.ids.len() < seq.len()
+            return out
+        # Tokens run ahead before, then the model.
+        for i in seq.len()..st.ids.len()
+            if out.toks.len() >= k or st.pr[i] < min_p
+                return out
+            out.toks.push(st.ids[i])
+            out.probs.push(st.pr[i])
+        while out.toks.len() < k and st.nxt >= 0 and st.nxp >= min_p and not stop.load()
+            out.toks.push(st.nxt)
+            out.probs.push(st.nxp)
+            if out.toks.len() < k
+                st.feed([st.nxt], [st.nxp])
+        out
+
+    fn accept(self, seq List[int])
+        st := self.st
+        mut n := 0
+        lim := st.ids.len().min(seq.len())
+        while n < lim and st.ids[n] == seq[n]
+            n += 1
+        st.cut(n)
+
+    fn reset(self)
+        self.st.cut(0)
+
+    fn spent(self) HelperSpent
+        HelperSpent(ns: self.st.ns, fed: self.st.fed, passes: self.st.passes)
+
+## What `AIL_LLM_NE_CHECK=1` counted: "" without it.
+pub fn NeDrafter.checked(self) str
+    st := self.st
+    if not st.check
+        return ""
+    "neural engine against the helper on the CPU: the same next token at {st.agree} of {st.checked} positions"
+
+## Frees the models and their buffers.
+pub fn NeDrafter.release(self)
+    for cm in self.st.chunks
+        cm.release()
+    self.st.head.release()

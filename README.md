@@ -480,7 +480,9 @@ The engine is the `Drafter` trait (`propose` after an exact prefix, `accept`, `r
 a helper on another unit can replace the CPU one without touching the policy.
 
 **Placement.** The helper runs only on a unit the main model does not use. At start
-`--helper` tries, in order, a neural engine (not available until AIL has `std.neural`), a
+`--helper` tries, in order, the Apple Neural Engine (src/llm/ne.ail, through AIL's
+`std.neural`: the helper's 4-bit weights as they are, its models written into the cache
+once, up to 1,024 positions; `AIL_LLM_HELPER_NE=0` skips it; not yet measured), a
 separate GPU (no engine yet), then spare CPU cores: the cores AIL's pool may use minus the
 main model's workers (`--threads N`, default all). With spare cores the helper runs on its
 own task on them, loading and owning its model there, drafting on after each pass's tokens
