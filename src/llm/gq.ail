@@ -23,13 +23,23 @@ fn fmt_name(fmt int) str
 ## Weights a block.
 GBLOCK := 32
 
-## One token's rows on the `rows_*` kernels (type.bytes.33) in place of
-## `sums_*` and a fold in AIL. Off: on the M2 with AIL 48ec4a51 a Q4_0 file
+## One token's Q4_0 and Q8_0 rows on `rows_q4_0` and `rows_q8_0`
+## (type.bytes.33) in place of `sums_*` and a fold in AIL (Q4_K and Q6_K:
+## `kfused`). Off: on the M2 with AIL 48ec4a51 a Q4_0 file
 ## decoded at 12.7 tok/s with them against 13.2 (16.2 against 19.1 in the
 ## 8-bit mode). On the x86 cloud box with AIL 81e99899 it was about 13%
 ## faster on a Q4_0 file exact, level with `--act 8` and not clearly faster on
 ## Q8_0 or Q4_K. The bits are the same either way.
 GROWS_KERNEL := false
+
+## One token's Q4_K and Q6_K rows on AIL's fused `rows_q4_k` and `rows_q6_k`
+## (type.bytes.33, type.bytes.54: the sums and the fold in one call, four rows
+## a kernel) where `bytes.rows_fused()` says they are assembled (x86-64 with
+## AVX-VNNI, ARM64 with `sdot`; `AIL_ROWS4=0` turns them off), else the loops
+## of `rows4k` and `rows16`. The terms and their order are those loops', so
+## the bits are the same either way.
+fn kfused(m QLin, a int, b int) bool
+    b - a >= 4 and (m.fmt == FMT_Q4_K or m.fmt == FMT_Q6_K) and bytes.rows_fused()
 
 ## Bytes of one block of `fmt`.
 fn gblock_bytes(fmt int) int
@@ -54,6 +64,9 @@ struct GPack
     x2 bytes
     ## The planes as lanes for the `rows_*` kernels (type.bytes.33).
     xt bytes
+    ## The planes as they are, one after the other: one token for the fused
+    ## `rows_q4_k` and `rows_q6_k` (type.bytes.33, type.bytes.54).
+    xr bytes
     sx List[float]
     cx List[float]
     planes int
@@ -103,11 +116,13 @@ fn gpack(x List[float], m QLin) GPack
     x0 := bytes.from_list(a)
     x1 := bytes.from_list(b)
     x2 := bytes.from_list(c)
+    xr := if m.act8 then x0 else x0.concat(x1).concat(x2)
     GPack(
         x0: x0,
         x1: x1,
         x2: x2,
-        xt: (if m.act8 then x0 else x0.concat(x1).concat(x2)).block_i8(x.len()),
+        xt: xr.block_i8(x.len()),
+        xr: xr,
         sx: sx,
         cx: cx,
         planes: if m.act8 then 1 else 3,
@@ -249,6 +264,9 @@ fn rows16(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p G
     bs := kblock_bytes(m.fmt)
     nsb := m.cols / 256
     rb := nsb * bs
+    if kfused(m, a, b)
+        ys.rows_q6_k(d[m.woff..m.woff + m.rows * rb], p.xr, p.sx, p.cx, nsb, a, b)
+        return
     mut s0 := List[int]()
     mut s1 := List[int]()
     mut s2 := List[int]()
@@ -350,9 +368,8 @@ fn rows4k(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p G
     dat := if m.fmt == FMT_Q2_K then Q2K_BLOCK - 4 else 0
     nsb := m.cols / Q4K_GROUP
     rb := nsb * bs
-    # One lane a token only: the 8-bit mode.
-    if GROWS_KERNEL and p.planes == 1 and m.fmt == FMT_Q4_K
-        ys.rows_q4_k(d[m.woff..m.woff + m.rows * rb], p.xt, p.sx, [], nsb, a, b)
+    if kfused(m, a, b)
+        ys.rows_q4_k(d[m.woff..m.woff + m.rows * rb], p.xr, p.sx, [], nsb, a, b)
         return
     mut s0 := List[int]()
     mut s1 := List[int]()
@@ -1320,3 +1337,55 @@ fn test_kblocks(fmt int, n int, seed int) bytes
                 one := matvec(d, m, bf, [x[c][t] for c in 0..cols])
                 for r in 0..rows
                     assert(y[r][t] == one[r])
+
+## One token's Q4_K and Q6_K rows give the same bits on AIL's fused
+## `rows_q4_k` and `rows_q6_k` (`kfused`, four or more rows) as on the loops of
+## `rows4k` and `rows16` (one row a call), in both activation modes, from any
+## first row and with rows past the last group of four.
+@test fn k_fused_rows_keep_the_bits()
+    cols := 512
+    rows := 11
+    bf := f16_table()
+    x := [((i * 37 % 101) - 50).to_float() / 7.0 for i in 0..cols]
+    for fmt in [FMT_Q4_K, FMT_Q6_K]
+        bs := kblock_bytes(fmt)
+        mut raw := List[u8]()
+        mut s := 3 + fmt
+        for r in 0..rows * cols / 256
+            if fmt == FMT_Q4_K
+                raw.push_u16_le(0x2c00 + 8 * r)
+                raw.push_u16_le(0x3000 + 4 * r)
+            for _k in 0..bs - 4
+                s = (s * 1103515245 + 12345) % 2147483648
+                raw.push(((s >> 16) & 255).to_u8())
+            if fmt == FMT_Q6_K
+                s = (s * 1103515245 + 12345) % 2147483648
+                raw.push(((s >> 16) & 255).to_u8())
+                raw.push(((s >> 8) & 255).to_u8())
+                raw.push_u16_le(0x3000 + 8 * r)
+        d := bytes.from_list(raw)
+        for act8 in [false, true]
+            m := QLin(
+                woff: 0,
+                soff: 0,
+                boff: 0,
+                rows: rows,
+                cols: cols,
+                bits: 4,
+                group: ggroup(fmt),
+                bias: [],
+                accel: false,
+                act8: act8,
+                act16: 0,
+                tasks: 0,
+                fmt: fmt,
+                aux: [],
+            )
+            p := gpack(x, m)
+            mut one := List[float]()
+            for r in 0..rows
+                gfmt_rows(mut one, d, m, bf, r, r + 1, p)
+            for a in [0, 1, 3]
+                mut ys := List[float]()
+                gfmt_rows(mut ys, d, m, bf, a, rows, p)
+                assert_eq(ys, one[a..rows])
