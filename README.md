@@ -93,6 +93,9 @@ the device's own logits. No drafts in these two, and their prompts go a step a t
 A GGUF file whose matrices are all Q4_K or Q6_K (a Q4_K_M file) runs in these two forms as
 well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
 compares the logits with the CPU exact path's.
+In these two forms the load check stops once its CPU side has taken 5 seconds (one position
+at least; the load line says how many it compared), so a file larger than free memory does
+not page in for minutes; `AIL_LLM_GPU_CHECK=0` leaves the check out, for any form.
 
 `--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
 `src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the

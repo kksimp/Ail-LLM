@@ -448,6 +448,28 @@ fn DraftPol.note_pass(mut self, k int, a int, ns int)
 ## The ids of the load check, fed one step each from position 0.
 STD_CHECK_IDS := [1, 2, 3, 4, 5, 6]
 
+## The CPU time a float mode's load check may spend, in nanoseconds: after a
+## position that takes the sum past it the check stops (one position at
+## least). A file larger than free memory pages in for every CPU token, and
+## the check would otherwise take minutes. The exact modes check every
+## position whatever it costs.
+STD_CHECK_NS := 5000000000
+
+## What a load check found: "" or what differed, and the positions compared.
+struct Chk
+    bad str
+    n int
+
+## `AIL_LLM_GPU_CHECK=0`: no load check at all (the load line says so).
+fn std_check_off() bool
+    (env.get("AIL_LLM_GPU_CHECK") else "") == "0"
+
+## "6 positions", or "the first 2 of 6 positions (the CPU side passed 5 s)".
+fn std_check_span(n int) str
+    if n >= STD_CHECK_IDS.len()
+        return "{n} positions"
+    "the first {n} of {STD_CHECK_IDS.len()} positions (the CPU side passed {STD_CHECK_NS / 1000000000} s)"
+
 ## The load check: `STD_CHECK_IDS` (modulo the vocabulary) through the decoder
 ## from position 0 and through the CPU twin (`tok32_cpu`, the fused form with
 ## the decoder's planes): at every position the logits bit for bit and the
@@ -455,16 +477,32 @@ STD_CHECK_IDS := [1, 2, 3, 4, 5, 6]
 ## layer's output, so only the logits and the token are compared. "" when equal,
 ## else what differed.
 fn sdev_check(m Model, sd SDev, v TokVar) str
+    sdev_check_n(m, sd, v, 0).bad
+
+## `sdev_check` with a limit on the CPU side's time for the float modes
+## (`budget` nanoseconds, 0: none), and the positions it compared.
+fn sdev_check_n(m Model, sd SDev, v TokVar, budget int) Chk
     dec := sd.dec else
-        return ""
+        return Chk(bad: "", n: 0)
     if std_kq(m)
-        return sdev_check_kq(m, dec)
+        return sdev_check_kq(m, dec, budget)
+    mut n := 0
+    bad := sdev_check_run(m, sd, dec, v, budget, mut n)
+    Chk(bad: bad, n: n)
+
+fn sdev_check_run(m Model, sd SDev, dec gtk.Decoder, v TokVar, budget int, mut n int) str
     exact := sd.planes > 0
     mut kv := new_k32(m)
     mut steps := List[int]()
+    mut spent := 0
     for pos in 0..STD_CHECK_IDS.len()
+        if not exact and budget > 0 and spent > budget
+            break
         id := STD_CHECK_IDS[pos] % m.head.rows
+        t0 := time.mono_ns()
         want := tok32_cpu(m, v, mut kv, id, true)
+        spent += time.mono_ns() - t0
+        n = pos + 1
         got := dec.step(std_embed(m, id), pos) else err
             return "{err}"
         lg := dec.read_logits() else err
@@ -509,11 +547,22 @@ fn sdev_check(m Model, sd SDev, v TokVar) str
 ## The load check of a K-quant file (float modes only, no twin): each step's
 ## logits near the CPU exact path's at the same ids, and the token the device
 ## chose the argmax of its own logits.
-fn sdev_check_kq(m Model, dec gtk.Decoder) str
+fn sdev_check_kq(m Model, dec gtk.Decoder, budget int) Chk
+    mut n := 0
+    bad := sdev_check_kq_run(m, dec, budget, mut n)
+    Chk(bad: bad, n: n)
+
+fn sdev_check_kq_run(m Model, dec gtk.Decoder, budget int, mut n int) str
     mut c := new_cache(m)
+    mut spent := 0
     for pos in 0..STD_CHECK_IDS.len()
+        if budget > 0 and spent > budget
+            break
         id := STD_CHECK_IDS[pos] % m.head.rows
+        t0 := time.mono_ns()
         want := step(m, mut c, id)
+        spent += time.mono_ns() - t0
+        n = pos + 1
         got := dec.step(std_embed(m, id), pos) else err
             return "{err}"
         lg := dec.read_logits() else err
@@ -572,18 +621,28 @@ fn use_std_token(mut m Model, name str, planes int) str
         return "--gpu-token {name}: std.gpu.token's numbers (std.gpu.49, {digits}) on the CPU reference in the device's place, no device (AIL_LLM_TOKEN_CPU=1){stand}; not the exact path's numbers"
     sd := std_open(m, planes, TOK_CTX) else err
         return "--gpu-token {name}: not run: {err.msg}; decoding stays on the CPU's exact path"
-    bad := sdev_check(m, sd, v)
-    if bad != ""
-        return "--gpu-token {name}: {bad}; decoding stays on the CPU's exact path"
+    off := std_check_off()
+    chk := if off then Chk(bad: "", n: 0) else sdev_check_n(m, sd, v, STD_CHECK_NS)
+    if chk.bad != ""
+        return "--gpu-token {name}: {chk.bad}; decoding stays on the CPU's exact path"
+    span := std_check_span(chk.n)
     m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
     if kq
-        return "--gpu-token {name} on {sd.dev_name} (Metal): AIL's std.gpu.token, {digits}, the file's Q4_K and Q6_K blocks as they are (std.gpu.53), uploaded and compiled in {sd.upload_ms} ms; load check: the logits of {STD_CHECK_IDS.len()} positions within {FLOAT_TOL} of the largest logit of the CPU exact path, each token the argmax of the device's own logits; not bit exact, no drafts; prompts a step a token; not the exact path's numbers"
+        kcheck := if off
+            "none (AIL_LLM_GPU_CHECK=0)"
+        else
+            "the logits of {span} within {FLOAT_TOL} of the largest logit of the CPU exact path, each token the argmax of the device's own logits"
+        return "--gpu-token {name} on {sd.dev_name} (Metal): AIL's std.gpu.token, {digits}, the file's Q4_K and Q6_K blocks as they are (std.gpu.53), uploaded and compiled in {sd.upload_ms} ms; load check: {kcheck}; not bit exact, no drafts; prompts a step a token; not the exact path's numbers"
     _ := set_bf16_fold(mut m, false, false)
     sf := if m.bf[0x3f80] == 1.0 then "bfloat16" else "half-precision"
-    check := if planes > 0
-        "the logits of {STD_CHECK_IDS.len()} positions bit for bit and each token equal to the argmax of ail-llm's CPU twin of the profile, the prompt pass's tokens equal to the steps'"
+    check := if off and planes > 0
+        "none (AIL_LLM_GPU_CHECK=0)"
+    elif off
+        "none (AIL_LLM_GPU_CHECK=0); not bit exact, no drafts"
+    elif planes > 0
+        "the logits of {span} bit for bit and each token equal to the argmax of ail-llm's CPU twin of the profile, the prompt pass's tokens equal to the steps'"
     else
-        "the logits of {STD_CHECK_IDS.len()} positions within {FLOAT_TOL} of the largest logit of ail-llm's three-digit CPU twin, each token the argmax of the device's own logits; not bit exact, no drafts"
+        "the logits of {span} within {FLOAT_TOL} of the largest logit of ail-llm's three-digit CPU twin, each token the argmax of the device's own logits; not bit exact, no drafts"
     pr := if planes > 0 then "prompts in batches of up to {STD_BATCH} tokens (std.gpu.51)" else "prompts a step a token"
     "--gpu-token {name} on {sd.dev_name} (Metal): AIL's std.gpu.token, {digits}, {sf} scales read as the file holds them, uploaded and compiled in {sd.upload_ms} ms; load check: {check}; {pr}; not the exact path's numbers"
 
