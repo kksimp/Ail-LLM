@@ -1,0 +1,509 @@
+use std.time
+
+# A helper model drafts, the main model verifies (`--helper MODEL_DIR`).
+#
+# A smaller model with the main model's tokenizer runs greedily ahead of the
+# exact prefix and offers its tokens as a draft; the main model feeds them in
+# one multi-token pass (`steps_hidden`) and keeps the tokens it chooses itself,
+# exactly as drafts from repeats (spec.ail). The helper only proposes: the
+# output is that of plain decoding, token for token, whatever it guesses. On
+# fresh text, where repeats give nothing, the main model then reads its
+# weights once for several tokens.
+#
+# The helper's engine sits behind `Drafter`, so that another one (a Neural
+# Engine model through `std.neural`, a GPU) can replace the CPU one without
+# touching the policy. The CPU engine here shares the main model's thread
+# pool: on one device the helper's tokens cost time the main model would have
+# used, so the gain on a CPU-only machine is small by design; the point is
+# correctness, the acceptance numbers and the passes a token. With
+# `Helper.ahead` the helper runs on its own task during the main model's
+# pass (`Spec.feed_next`), speculating that its draft is chosen whole.
+
+## A helper's proposal: tokens and each one's probability under the helper,
+## in 1/1000ths.
+pub struct Proposal
+    pub toks List[int]
+    pub probs List[int]
+
+## A drafting engine. `seq` is always the exact prefix (the prompt and the
+## chosen tokens); the engine keeps whatever state it likes between calls
+## (its own KV cache, the tokens it ran ahead) and must give the same tokens
+## for the same `seq` whatever it was asked before.
+pub trait Drafter
+    ## Up to `k` tokens the engine expects after `seq`, greedy, each with its
+    ## probability; it stops before a token whose probability is under
+    ## `min_p` (1/1000ths), and early when `stop` is set (a run ahead).
+    fn propose(self, seq List[int], k int, min_p int, stop Atomic[bool]) Proposal
+    ## The exact prefix is `seq`: keep what agrees with it, drop the rest.
+    fn accept(self, seq List[int])
+    ## Forgets everything (a new generation that shares nothing).
+    fn reset(self)
+    ## Nanoseconds spent and tokens fed through the engine's model so far.
+    fn spent(self) HelperSpent
+
+pub struct HelperSpent
+    pub ns int
+    pub fed int
+    pub passes int
+
+## The neural-engine (NPU) placement of a helper, first in the order: ""
+## where it can run (`ne_worker`, ne.ail: Core ML through `std.neural`),
+## else why not.
+pub fn neural_engine() str
+    ne_available()
+
+## The separate-GPU placement, second: not available yet (no GPU engine for
+## a whole helper model behind `Drafter`).
+pub fn gpu_engine() str
+    "not available (no GPU engine for a helper model yet)"
+
+## The helper as the policy sees it: the engine (none: no helper), how far it
+## runs ahead (`k`), the probability under which it stops (`min_p`,
+## 1/1000ths), whether it runs on its own task beside the main model
+## (`ahead`, `helper_worker`) and what it shares with it then, and the record
+## of its drafts, kept across generations.
+pub struct Helper
+    pub eng List[any Drafter]
+    ## A helper on its own task (`ahead`): what that task loads itself
+    ## (`helper_task`), so no `ref` of the main task reaches it. Then `eng`
+    ## stays empty.
+    pub task List[HelperLoad]
+    pub k int
+    pub min_p int
+    pub ahead bool
+    pub rec ref HelperRecord
+
+## What the main model and a helper on its own task share (`helper_worker`;
+## made by `generate_after` and passed down, as a value holding channels and
+## mutexes can't sit in a struct that a contract may print):
+## the prefix the helper drafts after (`target`: the exact prefix and the
+## draft in flight, as if chosen) and a count of its changes, the helper's
+## latest proposal after it (`run`), a channel that wakes an idle helper, and
+## the flag that ends it.
+pub struct Shared
+    target Mutex[List[int]]
+    ver Atomic[int]
+    run Mutex[Run]
+    kick Channel[int]
+    done Atomic[bool]
+
+## A proposal and the prefix it follows.
+struct Run
+    target List[int]
+    toks List[int]
+    probs List[int]
+    ## The time of the helper's last token, ns (0: none yet).
+    tok_ns int
+
+pub fn new_shared() Shared
+    Shared(
+        target: Mutex(List[int]()),
+        ver: Atomic(0),
+        run: Mutex(Run(target: [], toks: [], probs: [], tok_ns: 0)),
+        kick: Channel[int](1),
+        done: Atomic(false),
+    )
+
+## Calibration of the helper's probabilities: by bucket of probability
+## (`BUCKETS`), drafted tokens put to the test (chosen, or the first refused)
+## and those chosen. Plus counts for the report.
+pub struct HelperRecord
+    pub tested List[int]
+    pub chosen List[int]
+    ## Proposals asked for, tokens proposed, the main model's time in passes
+    ## that carried a helper draft and in all passes (ns), and the time the
+    ## policy waited for the helper (sequential proposals, and waits on a run
+    ## ahead), ns.
+    pub asked int
+    pub proposed int
+    pub main_ns int
+    pub wait_ns int
+    pub ahead_runs int
+    ## What a helper on its own task spent (`helper_task`).
+    pub task_ns int
+    pub task_fed int
+    pub task_passes int
+    ## The self-check (`Spec.helper_check`): windows checked, windows that
+    ## turned the helper off, the last window's gain in percent.
+    pub checks int
+    pub offs int
+    pub last_gain int
+
+## Lower edges of the probability buckets, in 1/1000ths.
+pub BUCKETS := [0, 300, 500, 700, 800, 900, 950, 990]
+
+## The prior chance that a drafted token of each bucket is chosen (if all
+## before it were), in 1/1000ths: measured for a 0.5B helper of a 1.5B model
+## on fresh text, greedy (a top probability of 0.7 or more: 97.1% chosen; 0.9
+## or more: 99.3%), and weighed as `CAL_WEIGHT` tokens against the record.
+CAL_PRIOR := [350, 550, 720, 840, 900, 965, 988, 996]
+CAL_WEIGHT := 8
+
+## The default run ahead and threshold (`--helper-k`, `--helper-p`).
+pub HELPER_K := 8
+pub HELPER_P := 500
+
+## Tokens a helper on its own task must have ready before the main model's
+## next pass, waited for (`Shared.wait_ready`).
+pub HELPER_WANT := 1
+
+pub fn no_helper() Helper
+    Helper(eng: [], task: [], k: HELPER_K, min_p: HELPER_P, ahead: false, rec: new_helper_record())
+
+pub fn new_helper_record() ref HelperRecord
+    ref HelperRecord(
+        tested: [0 for _b in BUCKETS],
+        chosen: [0 for _b in BUCKETS],
+        asked: 0,
+        proposed: 0,
+        main_ns: 0,
+        wait_ns: 0,
+        ahead_runs: 0,
+        task_ns: 0,
+        task_fed: 0,
+        task_passes: 0,
+        checks: 0,
+        offs: 0,
+        last_gain: 0,
+    )
+
+fn bucket(p int) int
+    mut b := 0
+    for i in 0..BUCKETS.len()
+        if p >= BUCKETS[i]
+            b = i
+    b
+
+## The chance, in 1/100ths, that a drafted token of probability `p`
+## (1/1000ths) is chosen if all before it are: the prior of its bucket
+## weighed against the record.
+pub fn HelperRecord.chance(self, p int) int
+    b := bucket(p)
+    (CAL_PRIOR[b] * CAL_WEIGHT + self.chosen[b] * 1000) / (CAL_WEIGHT + self.tested[b]) / 10
+
+## Records a draft of probabilities `probs` of which the first `at` were
+## chosen (and the next refused, if there is one).
+pub fn note_helper(r ref HelperRecord, probs List[int], at int)
+    for i in 0..probs.len().min(at + 1)
+        b := bucket(probs[i])
+        r.tested[b] += 1
+        if i < at
+            r.chosen[b] += 1
+
+## The record as text: `bucket:chosen/tested` for buckets with tests.
+pub fn HelperRecord.text(self) str
+    mut parts := List[str]()
+    for b in 0..BUCKETS.len()
+        if self.tested[b] > 0
+            parts.push(".{BUCKETS[b] / 10}:{self.chosen[b]}/{self.tested[b]}")
+    parts.join(" ")
+
+## The helper's state on the CPU: its model and KV cache, the tokens in the
+## cache (`ids`), the greedy token after them and its probability (`nxt`,
+## -1 unknown), and each fed token's probability when the helper drafted it
+## (-1 for exact tokens fed from the prefix), so that tokens it ran ahead
+## are proposed again without running the model.
+pub struct HelperState
+    m Model
+    c Cache
+    ids List[int]
+    pr List[int]
+    nxt int
+    nxp int
+    ns int
+    fed int
+    passes int
+    ## Feed several tokens a pass (`steps_hidden`): the rows are padded.
+    blocks bool
+
+## The CPU engine (`Drafter`): the helper model on this process's pool.
+pub struct CpuDrafter
+    st ref HelperState
+
+pub fn cpu_drafter(m Model, blocks bool) CpuDrafter
+    CpuDrafter(st: ref HelperState(
+        m: m,
+        c: new_cache(m),
+        ids: [],
+        pr: [],
+        nxt: -1,
+        nxp: 0,
+        ns: 0,
+        fed: 0,
+        passes: 0,
+        blocks: blocks,
+    ))
+
+## The greedy token of `logits` and its probability in 1/1000ths, from the
+## logits within `TOP_SPAN` of the largest: a logit further down adds under
+## e^-12 of the top's weight, so the sum leaves out a tail that only lowers a
+## flat distribution's probability a little, and the rest of the head costs a
+## comparison a logit instead of an exponential (the full softmax was about a
+## tenth of a helper token). Any monotone confidence will do: the record
+## calibrates it (`HelperRecord.chance`).
+fn top(logits List[float])(int, int)
+    t := argmax(logits)
+    mx := logits[t]
+    cut := mx - TOP_SPAN
+    mut s := 0.0
+    for x in logits
+        if x > cut
+            s += (x - mx).exp()
+    (t, (1000.0 / s).to_int())
+
+## How far below the largest logit `top` still counts a logit.
+TOP_SPAN := 12.0
+
+## Cuts the helper's cache back to its first `n` tokens.
+fn HelperState.cut(mut self, n int)
+    if n < self.ids.len()
+        truncate(mut self.c, n)
+        self.ids = self.ids[..n]
+        self.pr = self.pr[..n]
+        self.nxt = -1
+
+## Feeds `toks` (with their probabilities `ps`) and sets the greedy token
+## after them. The helper's prompt too goes a token at a time: at this AIL a
+## pass of several tokens over a matrix whose rows hold a number of groups
+## that is not a multiple of four (896 columns in groups of 64) runs the
+## kernel's slow per-row path, 20 to 40 times a step (blocks and
+## `steps_hidden` alike), and one token at a time is fast on every shape.
+fn HelperState.feed(mut self, toks List[int], ps List[int])
+    t0 := time.mono_ns()
+    mut last := List[float]()
+    # Several tokens go in passes of up to `steps_max` (fast once the rows
+    # are padded to whole fours of groups, `pad_groups`: a catch-up after a
+    # refusal or after the self-check turned the helper off).
+    mx := if self.blocks then steps_max(self.m.act8) else 1
+    mut i := 0
+    while i < toks.len()
+        j := toks.len().min(i + mx)
+        if j - i == 1
+            last = step_hidden(self.m, mut self.c, toks[i])
+        else
+            hs := steps_hidden(self.m, mut self.c, toks[i..j])
+            last = hs[hs.len() - 1]
+        self.passes += 1
+        i = j
+    self.ids.extend(toks)
+    self.pr.extend(ps)
+    self.fed += toks.len()
+    t, p := top(head_logits(self.m, last))
+    self.nxt = t
+    self.nxp = p
+    self.ns += time.mono_ns() - t0
+
+impl Drafter for CpuDrafter
+    fn propose(self, seq List[int], k int, min_p int, stop Atomic[bool]) Proposal
+        st := self.st
+        mut n := 0
+        lim := st.ids.len().min(seq.len())
+        while n < lim and st.ids[n] == seq[n]
+            n += 1
+        if n < seq.len()
+            st.cut(n)
+        elif n == st.ids.len() and st.nxt < 0 and n > 0
+            # The cache ends where the prefix does, with no logits after it.
+            st.cut(n - 1)
+        if st.ids.len() < seq.len()
+            rest := seq[st.ids.len()..]
+            st.feed(rest, [-1 for _t in rest])
+        # Tokens run ahead before, then the model.
+        mut out := Proposal(toks: [], probs: [])
+        for i in seq.len()..st.ids.len()
+            if out.toks.len() >= k or st.pr[i] < min_p
+                return out
+            out.toks.push(st.ids[i])
+            out.probs.push(st.pr[i])
+        while out.toks.len() < k and st.nxt >= 0 and st.nxp >= min_p and not stop.load()
+            out.toks.push(st.nxt)
+            out.probs.push(st.nxp)
+            if out.toks.len() < k
+                st.feed([st.nxt], [st.nxp])
+        out
+
+    fn accept(self, seq List[int])
+        st := self.st
+        mut n := 0
+        lim := st.ids.len().min(seq.len())
+        while n < lim and st.ids[n] == seq[n]
+            n += 1
+        st.cut(n)
+
+    fn reset(self)
+        self.st.cut(0)
+
+    fn spent(self) HelperSpent
+        HelperSpent(ns: self.st.ns, fed: self.st.fed, passes: self.st.passes)
+
+## Whether there is a helper (in turn or on its own task).
+pub fn Helper.on(self) bool
+    not self.eng.is_empty() or not self.task.is_empty()
+
+## What a helper on its own task loads (`helper_task`): its directory, its
+## activations, KV cache kind, head rows (0: all) and workers.
+pub struct HelperLoad
+    pub dir str
+    pub act8 bool
+    pub kv_f16 bool
+    pub head int
+    pub workers int
+    ## On the Neural Engine (`ne_worker`) instead of the CPU's cores.
+    pub ne bool
+    ## For timing: the generation waits up to this many ms for the helper's
+    ## first token before its first pass (`AIL_LLM_HELPER_WAIT`; 0: no wait),
+    ## so a short run measures the steady state and not the helper's start.
+    pub wait_ms int
+
+## A helper on its own task that owns everything it uses: it loads its model
+## (padded, `pad_groups`), its cache and state, and talks to the main model
+## only over `sh` (`helper_worker`); what it spent comes back as the task's
+## value. A model that does not load gives nothing to draft (`ns` -1).
+pub fn helper_task(sh Shared, hl HelperLoad, k int, min_p int) HelperSpent
+    mut hm := load(hl.dir) else return HelperSpent(ns: -1, fed: 0, passes: 0)
+    if hl.ne
+        # The file as it is: the Neural Engine reads the rows unpadded. The
+        # state is a value of this task (`ne_state`).
+        ms := ne_models(hm) else err
+            io.eprint("helper: {err.msg}; decoding goes on without it")
+            return HelperSpent(ns: -1, fed: 0, passes: 0)
+        mut st := ne_state(hm)
+        ne_worker(sh, mut st, ms, k, min_p)
+        io.eprint("helper: neural engine: {st.times()}")
+        note := st.checked_line()
+        if note != ""
+            io.eprint("helper: {note}")
+        ne_release(ms)
+        return st.spent()
+    pad := pad_groups(mut hm)
+    hm.kv_f16 = hl.kv_f16
+    set_act8(mut hm, hl.act8)
+    cut_head(mut hm, hl.head)
+    if hl.workers > 0
+        set_workers(mut hm, hl.workers)
+    e := cpu_drafter(hm, pad.contains(" a row, ") or pad.contains("none needed"))
+    _ := helper_worker(sh, e, k, min_p)
+    e.spent()
+
+## The helper on its own task (`Helper.ahead`), until `Shared.stop`: one
+## token at a time it lengthens its proposal after the latest target, up to
+## `k` tokens or a token under `min_p`, publishes it after each token
+## (`Shared.ready` reads it), then waits for a new target. A new target
+## (`Shared.aim`) is taken at the next token; what agrees with it is kept.
+pub fn helper_worker(sh Shared, e any Drafter, k int, min_p int) int
+    mut seen := -1
+    mut n := 0
+    while not sh.done.load()
+        v := sh.ver.load()
+        if v != seen
+            seen = v
+            n = 0
+        target := sh.target.get()
+        t0 := time.mono_ns()
+        p := e.propose(target, n + 1, min_p, sh.done)
+        mut tn := time.mono_ns() - t0
+        if p.toks.len() <= n
+            tn = sh.run.get().tok_ns
+        sh.run.set(Run(target: target, toks: p.toks, probs: p.probs, tok_ns: tn))
+        if p.toks.len() > n and p.toks.len() < k
+            n = p.toks.len()
+            continue
+        n = p.toks.len()
+        # Nothing more to do for this target: wait for the next one.
+        select
+            _w := sh.kick.recv() =>
+                n += 0
+            closed => break
+            after 20 =>
+                n += 0
+    0
+
+## Aims `helper_worker` at `target` (the exact prefix and the draft in
+## flight) and wakes it if idle.
+pub fn Shared.aim(self, target List[int])
+    self.target.set(target)
+    _ := self.ver.add(1)
+    select
+        self.kick.send(1) =>
+            _ := 0
+        after 0 =>
+            _ := 0
+
+## Waits up to `ms` for the helper's first token; the ms waited.
+pub fn Shared.wait_first(self, ms int) int
+    t0 := time.mono_ns()
+    while self.run.get().tok_ns == 0 and time.mono_ns() - t0 < ms * 1000000
+        time.sleep_ms(5)
+    (time.mono_ns() - t0) / 1000000
+
+## Ends `helper_worker`.
+pub fn Shared.stop(self)
+    self.done.store(true)
+    self.kick.close()
+
+## `ready`, waiting for at least `want` tokens up to two of the helper's
+## token times (none known: no wait): when the helper has fallen behind the
+## main model (after a refusal, or at a pass too short for it to get
+## ahead), one drafted token gets the pipeline going again. A proposal that
+## does not follow `seq` aims the helper at `seq` first.
+pub fn Shared.wait_ready(self, seq List[int], want int) Proposal
+    mut p := self.ready(seq)
+    if p.toks.len() >= want
+        return p
+    if p.toks.is_empty()
+        self.aim(seq)
+    t0 := time.mono_ns()
+    tn := self.run.get().tok_ns
+    # No token from the helper yet (it is still loading, or it is gone):
+    # the main model does not wait for it.
+    limit := if tn > 0 then 2 * tn else 0
+    while time.mono_ns() - t0 < limit
+        time.sleep_ms(1)
+        p = self.ready(seq)
+        if p.toks.len() >= want
+            return p
+    p
+
+## The part of `helper_worker`'s latest proposal that follows `seq`, the
+## exact prefix: none when its target is not a prefix of `seq` followed by
+## the proposal's first tokens.
+pub fn Shared.ready(self, seq List[int]) Proposal
+    r := self.run.get()
+    t := r.target
+    empty := Proposal(toks: [], probs: [])
+    if t.len() > seq.len() or seq[..t.len()] != t
+        return empty
+    off := seq.len() - t.len()
+    if off > r.toks.len() or r.toks[..off] != seq[t.len()..]
+        return empty
+    Proposal(toks: r.toks[off..], probs: r.probs[off..])
+
+@test fn helper_record_calibrates_by_bucket()
+    r := new_helper_record()
+    # The prior alone: a top probability of 0.95 or more is chosen 98.8% of the time.
+    assert_eq(r.chance(960), 98)
+    assert_eq(r.chance(100), 35)
+    # Refusals in a bucket pull its chance down; the others keep their prior.
+    for _i in 0..8
+        note_helper(r, [960, 960], 0)
+    assert_eq(r.tested[bucket(960)], 8)
+    assert_eq(r.chosen[bucket(960)], 0)
+    assert_eq(r.chance(960), 49)
+    assert_eq(r.chance(999), 99)
+    # A draft chosen whole tests each of its tokens once.
+    note_helper(r, [999, 999, 999], 3)
+    assert_eq(r.tested[bucket(999)], 3)
+    assert_eq(r.text(), ".95:0/8 .99:3/3")
+
+@test fn a_run_ahead_is_taken_where_the_prefix_follows_it()
+    sh := new_shared()
+    sh.run.set(Run(target: [1, 2, 3], toks: [4, 5, 6], probs: [900, 800, 700], tok_ns: 0))
+    # The prefix the run follows, then the run's tokens it already holds.
+    assert_eq(sh.ready([1, 2, 3]).toks, [4, 5, 6])
+    assert_eq(sh.ready([1, 2, 3, 4, 5]).toks, [6])
+    assert_eq(sh.ready([1, 2, 3, 4, 5]).probs, [700])
+    # A prefix that left the run, or that the run's target does not start.
+    assert_eq(sh.ready([1, 2, 3, 9]).toks, List[int]())
+    assert_eq(sh.ready([1, 2]).toks, List[int]())
+    assert_eq(sh.ready([7, 2, 3, 4]).toks, List[int]())
+    assert_eq(sh.ready([1, 2, 3, 4, 5, 6, 7]).toks, List[int]())
