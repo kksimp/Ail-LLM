@@ -82,8 +82,8 @@ dequantised in registers and multiplied with `f32` (`stdf`) or half-precision (`
 of 64 only) activations, no packing. They are the fast forms and are not bit exact: the load
 check asks for logits near the three-digit CPU twin's and for each token to be the argmax of
 the device's own logits. No drafts in these two. Their prompts go in batches through the
-one-digit integer product (std.gpu.51), which are other numbers than their steps, with the
-last prompt token a step; `AIL_LLM_GPU_PREFILL=0` feeds the prompt a step a token instead. The `std` forms give the device the
+float batched product (AIL's std.gpu.55: the steps' tokens within the float mode's error), with
+the last prompt token a step; `AIL_LLM_GPU_PREFILL=0` feeds the prompt a step a token instead. The `std` forms give the device the
 model file's own pages where they can (AIL's std.gpu.54: on Metal every matrix of one part and
 every K-quant block, no copy; a stacked MLX matrix is copied once); `AIL_LLM_GPU_MAP=0` copies
 them all as before. A
