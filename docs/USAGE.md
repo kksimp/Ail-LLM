@@ -268,8 +268,11 @@ prompts (4 cloud cores) ends with a heap of 205 MB instead of 824 MB. A position
 
 ## An 8-bit KV cache, an opt-in mode (`--kv i8`)
 
-`--kv i8` (also `serve ... --kv i8` and `batch ... --kv i8`) keeps the values, and in most
-forms the keys, as 8-bit integers. Each number is rounded to half precision first, then a
+`--kv i8` (also `serve ... --kv i8` and `batch ... --kv i8`) keeps the values as 8-bit
+integers, and by default the keys in half precision, as the default cache does: a quarter
+less memory, and 13 of 14 test prompts give the f16 cache's tokens. `AIL_LLM_KV8=g16` makes
+the keys 8-bit too, in groups of 16 numbers: about half the memory of the f16 cache, with a
+larger change in the output (table below). The other forms stay selectable for measurement. Each number is rounded to half precision first, then a
 run of them (see the forms) is scaled by its largest magnitude to -127..127 with one `f32`
 scale (`s = max|x| / 127`). Attention reads them with integer dots: the query head rounded
 to 16 bits by its largest magnitude, each score `(sq * sum of sk * dot(qi, ki) over the
@@ -279,8 +282,8 @@ block of 16 positions, then one integer dot per output feature. Every rounding i
 (kksimp/ail#2148) must give the same bits. The speed comes with those kernels; the loops now
 give the memory and the quality line.
 
-The values always have one scale per position and KV head. The keys' form is chosen for
-measurement by `AIL_LLM_KV8` (read once at load; `head` when unset):
+The values always have one scale per position and KV head. The keys' form is chosen by
+`AIL_LLM_KV8` (read once at load; `kf16` when unset):
 
 | `AIL_LLM_KV8` | keys | bytes a position and layer | 1.5B shape (28 layers, 2 x 128) | 4,096 positions | 32,768 positions |
 |---|---|---|---|---|---|
@@ -290,7 +293,7 @@ measurement by `AIL_LLM_KV8` (read once at load; `head` when unset):
 | `g32` | i8, a scale per 32 numbers | `2 w + w / 8 + 4 n_kv` | 15.1 KiB | 63 MB | 506 MB |
 | `g16` | i8, a scale per 16 numbers | `2 w + w / 4 + 4 n_kv` | 16.0 KiB | 67 MB | 536 MB |
 | `g8` | i8, a scale per 8 numbers | `2 w + w / 2 + 4 n_kv` | 17.7 KiB | 74 MB | 595 MB |
-| `kf16` | f16 (the f16 cache's keys) | `3 w + 4 n_kv` | 21.2 KiB | 89 MB | 712 MB |
+| `kf16` (default) | f16 (the f16 cache's keys) | `3 w + 4 n_kv` | 21.2 KiB | 89 MB | 712 MB |
 | `chan` | i8 after a fixed scale per channel | `2 w + 8 n_kv` | 14.4 KiB | 61 MB | 484 MB |
 
 `w = n_kv * hd`. `chan` also keeps the first 16 positions' keys in half precision and `4 w`
@@ -319,8 +322,8 @@ keeps its device cache in half precision (one line says so; the 8-bit cache is u
 decoding falls back to the CPU). With `--kv` given, a run ends with a line
 `kv cache: --kv MODE, N positions, B bytes` (the cache's blocks as held).
 
-`./run.sh kvcheck [MODEL_DIR] [-n N] [--variants head,g32,g16,g8,kf16,chan] [--long 4096,16384]`
-checks the forms (all by default); without a model directory it uses the tiny samebits
+`./run.sh kvcheck [MODEL_DIR] [-n N] [--variants kf16,g16,head,g32,g8,chan] [--long 4096,16384]`
+checks the forms (all by default, `kf16` first); without a model directory it uses the tiny samebits
 model. For each form it compares a prompt fed in blocks with one fed a token at a time, a
 run from its prefix file, and a half-wrong draft with plain decoding (each must be the same
 bits), and checks that an f16 run and a run of another form refuse its prefix file. Then
@@ -331,9 +334,27 @@ logit difference and the KL divergence after the prompt. `--long` adds prompts o
 that many tokens (this repository's sources, through `--prompt-file FILE`, which reads the
 prompt text from a file) with each form's cache bytes, peak memory and speeds.
 
-First measurement (MLX 1.5B 4-bit, M2, `-n 96`, `head` against f16): of 14 prompts, 3
-identical, first differences from output token 3; largest logit difference 0.5 to 1.9, KL
-up to 0.054 (f16 against f64 was 12 of 12 identical). The other forms are for the next run.
+Quality against the f16 cache, 2026-12-03, M2, AIL eae20bf9b, the MLX 1.5B 4-bit model,
+greedy, `-n 96` (`./run.sh kvcheck MODEL_DIR -n 96`): the 3 check prompts and the 11 chat
+prompts of `tools/modecheck.py`; outputs identical, output tokens before the first
+difference (chat set), the largest logit difference after the prompt, and the KL
+divergence there (mean and largest). For comparison the f16 cache against the exact one
+gave 12 of 12 identical. The read path is plain AIL loops until the kernels of
+kksimp/ail#2148, so these runs measure quality and memory, not speed.
+
+| form | check set: identical | logits max diff | KL mean | chat set: identical | tokens before first difference | logits max diff | KL mean / max |
+|---|---|---|---|---|---|---|---|
+| `head` | 1 of 3 | 1.310 | 0.0123 | 2 of 11 | 166 of 870 | 1.906 | 0.0144 / 0.0544 |
+| `g32` | 3 of 3 | 1.069 | 0.0032 | 5 of 11 | 469 of 870 | 0.813 | 0.0024 / 0.0120 |
+| `g16` | 3 of 3 | 0.649 | 0.0025 | 7 of 11 | 669 of 870 | 0.564 | 0.0012 / 0.0054 |
+| `g8` | 2 of 3 | 0.613 | 0.0019 | 6 of 11 | 596 of 870 | 0.287 | 0.00031 / 0.0019 |
+| `kf16` | 3 of 3 | 0.106 | 0.00005 | 10 of 11 (one differs at token 1) | 796 of 870 | 0.144 | 0.00002 / 0.00007 |
+| `chan` | 3 of 3 | 0.106 | 0.00005 | 4 of 11 | 459 of 870 | 0.519 | 0.0009 / 0.0027 |
+
+One scale over a head's 128 keys is too coarse for this model family, whose keys have a
+few large outlier channels; smaller groups help, and keeping the keys in half precision
+leaves only the values' rounding, which moves the logits about as much as the f16 cache
+itself does. Hence the default `kf16`, with `g16` the half-memory form.
 
 ## 8-bit activations, an opt-in mode (`--act 8`)
 

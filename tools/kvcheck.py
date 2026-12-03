@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # The 8-bit KV cache (--kv i8) against the half-precision one (--kv f16), for each form of
-# its keys (AIL_LLM_KV8: head, g32, g16, g8, kf16, chan).
+# its keys (AIL_LLM_KV8: kf16, the default, then g16, head, g32, g8, chan).
 #
-#   ./run.sh kvcheck [MODEL_DIR] [-n N] [--variants head,g32,...] [--long 4096,16384]
+#   ./run.sh kvcheck [MODEL_DIR] [-n N] [--variants kf16,g16,...] [--long 4096,16384]
 #
 # 1. Exactness (any model; without MODEL_DIR the tiny samebits model), for each form: a
 #    prompt fed in blocks and one token at a time gives the same logits and tokens, a
@@ -20,7 +20,7 @@ import json, math, os, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-FORMS = ["head", "g32", "g16", "g8", "kf16", "chan"]
+FORMS = ["kf16", "g16", "head", "g32", "g8", "chan"]
 
 
 def load_tool(name, *names):

@@ -7,7 +7,7 @@
 #   ./run.sh align MODEL_DIR               pad model.safetensors so the GPU forms map its weights with no copy
 #   ./run.sh check MODEL_DIR               compare with the NumPy reference
 #   ./run.sh serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64|i8] [--act 8] [--ahead N]  resident engine: JSON lines on stdin/stdout
-#   ./run.sh kvcheck [MODEL_DIR] [-n N] [--variants head,g32,g16,g8,kf16,chan] [--long 4096,16384]  --kv i8 forms against f16
+#   ./run.sh kvcheck [MODEL_DIR] [-n N] [--variants kf16,g16,head,g32,g8,chan] [--long 4096,16384]  --kv i8 forms against f16
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
