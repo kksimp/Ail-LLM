@@ -1,5 +1,6 @@
 use std.env
 use std.fs
+use std.io
 use std.task
 use std.time
 
@@ -34,6 +35,12 @@ use std.time
 # repeats, indentation, a declared format) are weighed by the same gain, each
 # class with its own record; the guess that promises the most is fed, and the
 # others are recorded as if guessed (`Spec.alts`), so their records stay true.
+#
+# With `AIL_LLM_DRAFT_TREE` (opt-in, CPU passes only) a pass may be a tree:
+# behind the chosen token, the fed draft and a branch, the best guess from
+# repeats that starts with another token (`Spec.branch`). One pass gives
+# every node the bits of its path alone (`steps_tree`), and the cache keeps
+# the path the model chose.
 
 ## The shortest and longest run of recent tokens `lookup` matches. A match
 ## of `MATCH_MAX` is a copy (`Spec.chance`).
@@ -100,6 +107,11 @@ CLS_CALLER := 6
 pub CLS_HELPER := 7
 COPY_WEIGHT := 256
 KEEP := 15
+
+## The prior chance, in 1/100ths, that a token of a tree's branch (the guess
+## from repeats that starts with another token than the fed draft) is
+## chosen; the branch's own record soon decides (`Spec.branch_chance`).
+BRANCH_PRIOR := 20
 
 ## After this many likely guesses left undrafted for dear passes, one is
 ## drafted anyway, so a cost measured once on a busy moment is measured again.
@@ -669,6 +681,31 @@ struct Spec
     h_t0 int
     h_n0 int
     h_off_until int
+    ## Trees (`AIL_LLM_DRAFT_TREE`, `Spec.branch`): the mode (0 off, 1 the
+    ## policy may add a branch, 2 one is added wherever there is one), the
+    ## tree in flight's tokens (node 0 the chosen token fed, the fed draft's
+    ## nodes `1..` in order; empty: no tree) and parents, each node's cache
+    ## after its path (`steps_tree`), and the node the chosen tokens reached.
+    tree int
+    t_tok List[int]
+    t_par List[int]
+    t_caches List[Cache]
+    node int
+    ## Drafted tokens of the pass in flight chosen, on any branch.
+    got int
+    ## The branch's guess, followed as the model chooses whether fed or not
+    ## (`b_at` of its tokens chosen, `b_miss` one refused), its record (as
+    ## `hit` and `off`), its class (0 or 1); tree passes, branch tokens fed
+    ## and chosen.
+    b_toks List[int]
+    b_at int
+    b_miss bool
+    b_hit int
+    b_off int
+    b_cls int
+    trees int
+    b_fed int
+    b_got int
 
 ## A guess not fed, followed as the model chooses: its tokens, how many were
 ## chosen, whether one was refused, its class.
@@ -747,7 +784,31 @@ fn new_spec(o GenOpts, prompt List[int], tk Tokenizer?) Spec
         h_t0: 0,
         h_n0: 0,
         h_off_until: 0,
+        tree: if o.lookup then tree_mode() else 0,
+        t_tok: [],
+        t_par: [],
+        t_caches: [],
+        node: 0,
+        got: 0,
+        b_toks: [],
+        b_at: 0,
+        b_miss: false,
+        b_hit: 0,
+        b_off: 0,
+        b_cls: 0,
+        trees: 0,
+        b_fed: 0,
+        b_got: 0,
     )
+
+## `AIL_LLM_DRAFT_TREE`: `1` lets the policy add a branch to a pass
+## (`Spec.branch`), `force` adds one wherever there is one (testing only);
+## unset or anything else, no trees.
+fn tree_mode() int
+    v := env.get("AIL_LLM_DRAFT_TREE") else ""
+    if v == "force"
+        return 2
+    if v == "1" then 1 else 0
 
 ## The source `src` of a lookup draft.
 fn Spec.source(self, src int) Index
@@ -989,8 +1050,31 @@ fn Spec.take(mut self, nxt int) bool
         else
             self.g_miss = true
             left_src = true
-    if self.at < self.toks.len() and self.toks[self.at] == nxt
+    if self.b_at < self.b_toks.len() and not self.b_miss
+        if self.b_toks[self.b_at] == nxt
+            self.b_at += 1
+        else
+            self.b_miss = true
+    # A tree pass: the child of the node reached that holds `nxt`.
+    mut child := -1
+    for i in 0..self.t_tok.len()
+        if child < 0 and self.t_par[i] == self.node and self.t_tok[i] == nxt
+            child = i
+    if child > 0
+        if self.node == self.at and self.at < self.toks.len() and self.toks[self.at] == nxt
+            self.at += 1
+            if self.t_cls >= 0
+                self.by_accepted[self.t_cls] += 1
+        else
+            self.b_got += 1
+            self.by_accepted[self.b_cls] += 1
+        self.node = child
+        self.got += 1
+        self.accepted += 1
+        return true
+    if self.t_tok.is_empty() and self.at < self.toks.len() and self.toks[self.at] == nxt
         self.at += 1
+        self.got += 1
         self.accepted += 1
         if self.t_cls >= 0
             self.by_accepted[self.t_cls] += 1
@@ -1024,9 +1108,9 @@ fn Spec.reset(mut self)
     self.hprobs = []
     if self.flight > 0
         if self.flight_form
-            self.net_form += 100 * (1 + self.at) - self.flight
+            self.net_form += 100 * (1 + self.got) - self.flight
         else
-            self.net += 100 * (1 + self.at) - self.flight
+            self.net += 100 * (1 + self.got) - self.flight
         self.flight = 0
     if not self.toks.is_empty()
         if self.at == self.toks.len()
@@ -1053,12 +1137,27 @@ fn Spec.reset(mut self)
     self.logits = []
     self.picks = []
     self.at = 0
+    self.got = 0
+    self.t_tok = []
+    self.t_par = []
+    self.t_caches = []
+    self.node = 0
 
 ## Drops what is left of the block: the cache keeps only the chosen tokens.
+## After a tree pass it becomes the cache of the path chosen, which is the
+## cache feeding that path one token at a time gives (`steps_tree`).
 fn Spec.drop(mut self, mut c Cache)
-    if self.at < self.toks.len()
+    if not self.t_tok.is_empty()
+        c = self.t_caches[self.node]
+    elif self.at < self.toks.len()
         truncate(mut c, self.base + self.at)
     self.reset()
+
+## Where the logits (or pick) after the last chosen token are, once `take`
+## said they are ready: the drafted token's place in the pass, or in a tree
+## pass its node.
+fn Spec.ready(self) int
+    if self.t_tok.is_empty() then self.at else self.node
 
 ## After a chosen token that was not drafted (the block is reset), the draft
 ## to feed behind it, of at most `left - 1` tokens, and whether it rides in one
@@ -1194,7 +1293,9 @@ fn Spec.feed_linked(
     mut d, short := self.plan(left, m.costs, m.act8)
     if helped and short and d.is_empty() and left > 1 and self.helper_check(m)
         d = self.helper_draft(m, left, link)
-    self.count(1 + d.len())
+    if self.tree > 0 and short and self.t_cls != CLS_HELPER and m.dlay == none
+        d = self.branch(m.costs, nxt, d, left, m.act8)
+    self.count(if self.t_tok.is_empty() then 1 + d.len() else self.t_tok.len())
     # A helper on its own task drafts on after this pass's tokens while the
     # pass runs, as if every drafted token is chosen. Not while the
     # self-check has it off: an idle helper leaves its core alone, and
@@ -1283,6 +1384,8 @@ fn Spec.helper_draft(mut self, m Model, left int, link List[Shared]) List[int]
 ## One pass of the main model: `nxt` alone, or with the draft `d` behind it.
 fn Spec.pass(mut self, m Model, mut c Cache, nxt int, d List[int], short bool, pick bool) Next
     t0 := time.mono_ns()
+    if not self.t_tok.is_empty()
+        return self.pass_tree(m, c, pick, t0)
     if d.is_empty()
         x := step_hidden(m, mut c, nxt)
         out := if pick then Next(logits: [], tok: head_pick(m, x)) else Next(
@@ -1324,6 +1427,157 @@ fn Spec.pass(mut self, m Model, mut c Cache, nxt int, d List[int], short bool, p
         return Next(logits: [], tok: head_pick(m, hs[0]))
     Next(logits: head_logits(m, hs[0]), tok: -1)
 
+## A tree pass (`branch`): every node's state from one pass (`steps_tree`),
+## each node's cache kept for `drop`, and the head for every node at once.
+## Timed as a pass of its size.
+fn Spec.pass_tree(mut self, m Model, c Cache, pick bool, t0 int) Next
+    tp := steps_tree(m, c, self.t_tok, self.t_par)
+    self.t_caches = tp.caches
+    self.node = 0
+    mut out := Next(logits: [], tok: -1)
+    if pick
+        self.picks = heads_pick(m, tp.hidden)
+        out.tok = self.picks[0]
+    else
+        self.logits = heads_logits(m, tp.hidden)
+        out.logits = self.logits[0]
+    ns := time.mono_ns() - t0
+    if m.costs.scale > 100
+        time.sleep_ms(ns * (m.costs.scale - 100) / 100 / 1000000)
+    note_pass(m.costs, self.t_tok.len(), m.act8, time.mono_ns() - t0)
+    self.helper.rec.main_ns += time.mono_ns() - t0
+    out
+
+## Adds a branch to the draft `d` fed behind the chosen token `nxt`, so that
+## the pass is a tree: the best guess from repeats (`lookup_top`) whose first
+## token is not the draft's. A tree costs a pass of all its tokens. The
+## policy adds as many of the branch's tokens as raise the tokens a step the
+## pass promises (`branch_len`); `force` adds all that fit, with the draft cut
+## to half the pass (and a guess from repeats the policy left out fed). The
+## branch is followed for its record whether fed or not. Returns the draft
+## fed on the main branch.
+fn Spec.branch(mut self, costs ref PassCosts, nxt int, d List[int], left int, act8 bool) List[int]
+    if not self.b_toks.is_empty()
+        tested := self.b_at + (if self.b_miss then 1 else 0)
+        self.b_hit = self.b_hit * KEEP / 16 + 16 * self.b_at
+        self.b_off = self.b_off * KEEP / 16 + 16 * tested
+    self.b_toks = []
+    self.b_at = 0
+    self.b_miss = false
+    kmax := if act8 then SHORT_MAX8 else SHORT_MAX
+    room := (left - 1).min(kmax - 1)
+    if room < 2
+        return d
+    mut md := d
+    if md.is_empty()
+        if self.tree < 2 or self.guess.is_empty() or self.g_copy > 1 or self.src < 0
+            return d
+        self.t_cls = self.g_copy
+        md = self.choose(self.guess, self.guess.len().min(room / 2))
+    elif self.tree >= 2 and md.len() > room / 2
+        md = self.cut(room / 2)
+        if self.flight > 0
+            self.flight = pass_cost(costs, 1 + md.len(), act8)
+    ds := lookup_top(self.hist, self.refs, room)
+    mut alt := List[int]()
+    mut alt_n := 0
+    for x in ds
+        if alt.is_empty() and not x.toks.is_empty() and x.toks[0] != md[0]
+            alt = x.toks
+            alt_n = x.n
+    if alt.is_empty()
+        return md
+    self.b_toks = alt
+    self.b_cls = if alt_n >= MATCH_MAX then 1 else 0
+    n1 := 1 + md.len()
+    fit := alt.len().min(kmax - n1)
+    nb := if self.tree >= 2 then fit else self.branch_len(costs, md, alt_n, fit, act8)
+    if nb <= 0
+        return md
+    if self.flight > 0
+        self.flight = pass_cost(costs, n1 + nb, act8)
+    tt, tp := tree_of(nxt, [md, alt[..nb]])
+    self.t_tok = tt
+    self.t_par = tp
+    self.drafted += nb
+    self.by_drafted[self.b_cls] += nb
+    self.b_fed += nb
+    self.trees += 1
+    md
+
+## How many of the branch's first `avail` tokens to add to a pass of the
+## chosen token and the draft `md`: the count that promises the most tokens
+## a step, `(1 + p1 + p1 p2 + ... + q + q q2 + ...)` over the cost of a pass
+## of them all, where the `p` are the draft's chances (`chances`), `q` the
+## branch record's (`branch_chance`) and `q2`, ... its match's (`chance`, from
+## its match length `n`), when that beats the pass without them; then cut to
+## the loss budget (`budget`) for a draft that is not a copy.
+fn Spec.branch_len(self, costs ref PassCosts, md List[int], n int, avail int, act8 bool) int
+    mut e := 1.0
+    mut pk := 1.0
+    for p in self.chances(md)
+        pk *= p.to_float() / 100.0
+        e += pk
+    n1 := 1 + md.len()
+    mut best := 0
+    mut best_r := e * 100.0 / pass_cost(costs, n1, act8).to_float()
+    mut qk := self.branch_chance().to_float() / 100.0
+    for j in 1..avail + 1
+        if j > 1
+            qk *= self.chance(n + j - 1).to_float() / 100.0
+        e += qk
+        r := e * 100.0 / pass_cost(costs, n1 + j, act8).to_float()
+        if r > best_r
+            best = j
+            best_r = r
+    cls := self.t_cls
+    if cls == 1 or cls < 0 or cls == CLS_CALLER
+        return best
+    allow := BUDGET * self.n_out + BUDGET_BASE
+    net := if cls >= CLS_SKEL then self.net_form else self.net
+    while best > 0 and net - (pass_cost(costs, n1 + best, act8) - 100) < -allow
+        best -= 1
+    best
+
+## The chance, in 1/100ths, that a token of a tree's branch is chosen:
+## `BRANCH_PRIOR` weighed against the branch's record.
+fn Spec.branch_chance(self) int
+    (BRANCH_PRIOR * PRIOR_WEIGHT + self.b_hit * 100) / (PRIOR_WEIGHT + self.b_off)
+
+## The fed draft cut to its first `n` tokens, its counts with it.
+fn Spec.cut(mut self, n int) List[int]
+    k := self.toks.len() - n
+    if k > 0
+        self.drafted -= k
+        if self.t_cls >= 0
+            self.by_drafted[self.t_cls] -= k
+        if self.src == 1 and self.t_cls <= 1
+            self.ref_drafted -= k
+        self.toks = self.toks[..n]
+    self.toks
+
+## The token tree of the drafts `ds` behind the token `root` (node 0): each
+## draft a path from the root, a prefix drafts share made once. For each node
+## its token and its parent (-1 for the root); a parent comes before its
+## children, and the first draft's nodes are `1..` in order.
+fn tree_of(root int, ds List[List[int]])(List[int], List[int])
+    mut toks := [root]
+    mut par := [-1]
+    for d in ds
+        mut at := 0
+        for t in d
+            mut nx := -1
+            for i in at + 1..toks.len()
+                if par[i] == at and toks[i] == t
+                    nx = i
+                    break
+            if nx < 0
+                toks.push(t)
+                par.push(at)
+                nx = toks.len() - 1
+            at = nx
+    (toks, par)
+
 fn Spec.count(mut self, k int)
     while self.sizes.len() <= k
         self.sizes.push(0)
@@ -1332,6 +1586,8 @@ fn Spec.count(mut self, k int)
 ## Ends drafting: the cache holds the chosen tokens only.
 fn Spec.finish(mut self, mut c Cache)
     self.drop(mut c)
+    if self.tree > 0
+        io.eprint("draft tree: {self.trees} tree passes, {self.b_got} of {self.b_fed} branch tokens chosen")
 
 ## What drafting would do for a generation whose output is `out` (the output
 ## of plain decoding, which drafting never changes), without the model:
@@ -1584,3 +1840,38 @@ fn test_opts() GenOpts
     note_pass(fresh, 1, false, 1000)
     note_pass(fresh, 5, false, 9000)
     assert_eq(fresh.rel[0][5], table_cost(5, false) * 125 / 100)
+
+@test fn tree_of_shares_prefixes()
+    toks, par := tree_of(9, [[1, 2, 3], [1, 4], [5, 6]])
+    assert_eq(toks, [9, 1, 2, 3, 4, 5, 6])
+    assert_eq(par, [-1, 0, 1, 2, 1, 0, 5])
+
+@test fn a_tree_pass_follows_the_branch_the_model_chooses()
+    # 7 8 9 went on with 1 2 once and, more recently, with 4 5.
+    mut s := new_spec(test_opts(), [7, 8, 9, 1, 2, 0, 7, 8, 9, 4, 5, 0, 7, 8, 9], none)
+    s.tree = 2
+    s.hit[0] = 1600
+    s.off[0] = 1600
+    pc := flat_costs()
+    d, _ := s.plan(10, pc, false)
+    assert_eq(d, [4, 5, 0, 7])
+    # `force`: the draft cut to half the pass, the other guess beside it.
+    md := s.branch(pc, 9, d, 10, false)
+    assert_eq(md, [4, 5])
+    assert_eq(s.t_tok, [9, 4, 5, 1, 2])
+    assert_eq(s.t_par, [-1, 0, 1, 0, 3])
+    assert_eq(s.drafted, 4)
+    # The model chooses the branch: its nodes' logits are the ones read.
+    assert(s.take(1))
+    assert_eq(s.ready(), 3)
+    assert(s.take(2))
+    assert_eq(s.ready(), 4)
+    assert(not s.take(0))
+    assert_eq(s.accepted, 2)
+    assert_eq(s.b_got, 2)
+    assert_eq(s.at, 0)
+    # The policy adds nothing to a pass that is full already.
+    s.reset()
+    s.tree = 1
+    assert_eq(s.branch(pc, 0, [4, 5, 0, 7], 10, false), [4, 5, 0, 7])
+    assert(s.t_tok.is_empty())
