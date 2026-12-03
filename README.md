@@ -61,6 +61,7 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 ./run.sh MODEL_DIR "Write hello world in AIL" --chat --gpu-token stdh   # GPU (Metal)
 ./run.sh model.gguf "Write hello world in AIL" --chat                   # a GGUF file
 ./run.sh serve MODEL_DIR --http 127.0.0.1:8080                          # HTTP server
+./run.sh chat                                                           # chat window (docs/CHAT.md)
 ```
 
 `run.sh` builds ail-llm with the AIL version pinned in `.ail-version` on first use.
@@ -84,6 +85,7 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 |---|---|
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | full tables, models, machine, reproduce |
 | [docs/USAGE.md](docs/USAGE.md) | every command and option, GGUF, drafts, serve, source layout |
+| [docs/CHAT.md](docs/CHAT.md) | the chat window: models, Simple and Advanced modes, code checks |
 | [docs/REFERENCE.md](docs/REFERENCE.md) | log of every timed run |
 | [docs/RESEARCH.md](docs/RESEARCH.md), [docs/EDGE.md](docs/EDGE.md), [docs/PLAN.md](docs/PLAN.md) | research, ideas, plan |
 

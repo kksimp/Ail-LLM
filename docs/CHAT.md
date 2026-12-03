@@ -1,0 +1,61 @@
+# The chat window
+
+`./run.sh chat` opens a chat window for local models. It is written in AIL on
+`std.app`: the window is one canvas drawn by the program, and AIL's own app
+host (SwiftUI on macOS, GTK on Linux) puts it on screen. The first run builds
+the host. Nothing goes over the network: the window starts this build's
+`serve` with the chosen model and streams its answers.
+
+## What it has
+
+- **Chats** on the left, kept in `~/.ail-llm-chat/chats/` as JSON. Right-click
+  one to delete it. The search box filters them by title.
+- **Models**: the chip at the top switches models; *Manage models…* opens the
+  models sheet, where *Add an MLX model folder…* and *Add a GGUF file…* open
+  the system's file dialog. Files stay where they are. The sheet shows each
+  model's format, size, layers, bits and the speeds measured on this computer.
+- **Answers** stream as they are written, with Markdown, code blocks and
+  their colors. Under each answer: time to the first token, tokens, tok/s and
+  the mode. Copy and Retry sit beside them. Esc or the stop button stops an
+  answer (the engine stays loaded).
+- **AIL code blocks** get *Check* (`ail check`), *Run* (`ail run`, 20 s at
+  most) and, when a check fails, *Fix it*, which sends the diagnostics back to
+  the model and asks for the corrected program.
+- **The engine panel** (the icon at the top right) shows decode and prompt
+  speed, the engine's resident memory, the context used and the speed of the
+  last answers.
+
+## Simple and Advanced
+
+The switch sits under the box you type in and at the top of the engine panel
+(⌘. or Ctrl+. flips it).
+
+- **Simple** runs every option at its default: on a Mac the whole token on the
+  GPU (`--gpu-token stdh`), otherwise the CPU's exact path; a half-precision KV
+  cache; drafts from repeats; and the model's own sampling from its
+  `generation_config.json`.
+- **Advanced** lists every option of ail-llm, grouped as Device, Drafts,
+  Helper model, Sampling, Output and Caches. Engine options are `serve` flags:
+  when they differ from the running engine a *Restart the engine* button
+  appears. Request options (sampling, stop rules, drafts, max tokens, system
+  prompt) apply to the next question. *Reset every option* returns to the
+  defaults. Switching back to Simple keeps the values for later.
+
+## How it fits together
+
+| file | what it does |
+|---|---|
+| `src/chat_main.ail` | the program: starts the worker tasks and the window |
+| `src/chat/app.ail` | the state and how each event changes it; headless tests |
+| `src/chat/view.ail`, `panel.ail`, `draw.ail` | drawing: rail, conversation, composer, panel, sheet |
+| `src/chat/layout.ail` | Markdown and code layout with widths the host measures |
+| `src/chat/engine.ail` | `serve` as a child process; `ail check` and `ail run` jobs |
+| `src/chat/opts.ail` | every option: label, group, flag or request member |
+| `src/chat/store.ail` | models, settings and chats on disk |
+
+The window talks to `serve` over its standard input and output
+(docs/USAGE.md, Serve): `"messages"` carries the conversation and the model's
+chat template renders it, `--hello` says when the model is loaded, and
+`--cancel-file` stops an answer.
+
+`ail test src/chat_main.ail` runs the window's logic with no window.
