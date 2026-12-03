@@ -593,9 +593,39 @@ piece of text as it is generated, then `{"id": 1, "done": true, "text", "ids", "
 `finish` is `eos`, `stop`, `length` or `cancelled`. The stop rules are those of the command
 line: `stop` strings, `stop_line` and `stop_block`. Decoding is greedy unless the request
 names `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` or `seed`; the others then
-come from `generation_config.json`. With `--http ADDR` the same engine answers
+come from `generation_config.json`; `"sample": true` samples with those defaults alone (the
+command line's `--sample`). `"stepwise": true` feeds the prompt one token at a time (the same
+cache and logits; the default is the server's `--stepwise`), and `"helper": false` keeps the
+`--helper` model out of the request. With `--http ADDR` the same engine answers
 `POST /v1/completions` (the same members, `prompt` text or token ids) with
 `{"choices": [{"text", "ids", "finish_reason"}], "usage": {..}}`, whole.
+
+The server takes the command line's model flags, at startup, for every request:
+
+```
+ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|exact]
+    [--bf16-fold kernel|ail] [--full-head] [--stepwise]
+    [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact]
+    [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh]
+    [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]
+    [--helper MODEL_DIR [--helper-k K] [--helper-p P] [--helper-threads N]
+        [--helper-act 8|exact] [--helper-head N] [--threads N] [--helper-force]]
+    [--hello] [--cancel-file PATH]
+```
+
+- `--act 16`, `--bf16-fold kernel|ail` and `--full-head` set up the model as on the command
+  line (the same tokens).
+- `--gpu-head greedy` (or `greedy-msl`) computes only the largest logit, so it serves the
+  requests that are greedy with no repeat penalty; while a request that samples or has a
+  penalty is live, the head runs on the CPU (the same tokens for the greedy ones).
+- `--stepwise` is the default of each request's `"stepwise"`.
+- `--helper MODEL_DIR` and the flags after it place the helper by the command line's rule
+  (Neural Engine first, then spare CPU cores, never the main model's cores unless
+  `--helper-force`; stderr says where, or that there is no spare unit and no helper). The
+  helper loads once and lives as long as the server; a request drafts from it while it
+  decodes alone (over standard input, always; with `--http`, shared passes draft from
+  repeats only), and the output is that of plain decoding. The `--hello` line says
+  `"helper": true` when one was placed.
 
 ## Layout
 
