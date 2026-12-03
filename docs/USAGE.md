@@ -81,7 +81,10 @@ pass and from how often drafts held; `--no-lookup` turns drafts off and
 dequantised in registers and multiplied with `f32` (`stdf`) or half-precision (`stdh`, groups
 of 64 only) activations, no packing. They are the fast forms and are not bit exact: the load
 check asks for logits near the three-digit CPU twin's and for each token to be the argmax of
-the device's own logits. No drafts in these two, and their prompts go a step a token.
+the device's own logits. No drafts in these two. Their prompts go in batches through the
+one-digit integer product (std.gpu.51), which are other numbers than their steps, with the
+last prompt token a step; `AIL_LLM_GPU_PREFILL=0` feeds the prompt a step a token instead. A
+GGUF file's prompt goes a step a token (K-quant matrices have no batched pass yet).
 A GGUF file whose matrices are all Q4_K or Q6_K (a Q4_K_M file) runs in these two forms as
 well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
 compares the logits with the CPU exact path's.
