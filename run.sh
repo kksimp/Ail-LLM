@@ -6,7 +6,8 @@
 #   ./run.sh tokenize MODEL_DIR FILE       print token ids
 #   ./run.sh align MODEL_DIR               pad model.safetensors so the GPU forms map its weights with no copy
 #   ./run.sh check MODEL_DIR               compare with the NumPy reference
-#   ./run.sh serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8] [--ahead N]  resident engine: JSON lines on stdin/stdout
+#   ./run.sh serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64|i8] [--act 8] [--ahead N]  resident engine: JSON lines on stdin/stdout
+#   ./run.sh kvcheck [MODEL_DIR] [-n N] [--long 4096,16384]  the 8-bit KV cache (--kv i8) against f16: exactness, tokens, memory
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
@@ -58,7 +59,7 @@ build() {
 cmd="${1:-}"
 case "$cmd" in
     "" | -h | --help)
-        sed -n '2,15p' "$0"
+        sed -n '2,16p' "$0"
         ;;
     build)
         build
@@ -82,6 +83,11 @@ case "$cmd" in
         build
         shift
         exec python3 tools/trace.py "$exe" "$@"
+        ;;
+    kvcheck)
+        build
+        shift
+        exec python3 tools/kvcheck.py "$exe" "$@"
         ;;
     samebits)
         build

@@ -266,6 +266,53 @@ On the synthetic 1.5B-shaped model, a serve session of five requests with 600-to
 prompts (4 cloud cores) ends with a heap of 205 MB instead of 824 MB. A position costs
 29 KiB instead of 112 KiB, so a 4,096-token context is 117 MB instead of 470 MB.
 
+## An 8-bit KV cache, an opt-in mode (`--kv i8`)
+
+`--kv i8` (also `serve ... --kv i8` and `batch ... --kv i8`) keeps the keys and values as
+8-bit integers, half the bytes of the default cache. Each position's numbers are rounded to
+half precision first, then, per KV head, scaled by their largest magnitude to -127..127 with
+one `f32` scale (`s = max|x| / 127`). Attention reads them with integer dots: the query
+head rounded to 16 bits by its largest magnitude, each score
+`((sq * sk) * dot(qi, ki)) * scale`; the softmax weights times each value scale, rounded to
+16 bits per block of 16 positions, then one integer dot per output feature. Every rounding
+is stated in `src/llm/kv8.ail`: those loops define the numbers, and the kernels AIL is to
+provide (kksimp/ail#2148) must give the same bits. The speed comes with those kernels; the
+loops now give the memory and the quality line.
+
+Bytes a position for a model of `L` layers and `n_kv` KV heads of `hd` (`w = n_kv * hd`):
+
+| cache | a position, a layer | 1.5B shape (28 layers, 2 x 128) | 4,096 positions | 32,768 positions |
+|---|---|---|---|---|
+| `--kv f64` | `16 w` | 112 KiB | 470 MB | 3.76 GB |
+| default (f16) | `4 w` | 28 KiB | 117 MB | 940 MB |
+| `--kv i8` | `2 w + 8 n_kv` | 14.4 KiB | 61 MB | 484 MB |
+
+Every position is written once, when it is pushed, from its own numbers only. So, as in the
+other modes, a token alone equals a token in a block or a pass, a cache cut back (a refused
+draft, the engine's prefix reuse) equals a fresh one, and caches share full blocks. A window
+of recent positions kept in half precision was considered and left out: a cache can be cut
+back by any number of positions (the engine reuses the longest common prefix), after which
+old positions would be recent again and need half-precision bytes already dropped, or the
+cache would keep both forms and lose the memory.
+
+The mode changes the numbers, so it is a mode of its own, like the others: prefix files and
+memo files record it (flag 8), a prefix file made with `--kv i8` loads only with `--kv i8`
+and one made without is refused by it, with a message naming the flag. The GPU forms have
+no 8-bit cache: `--gpu-layers` stays on the CPU with `--kv i8` (one line says so), and
+`--gpu-token` keeps its device cache in half precision (one line says so; the 8-bit cache
+is used where decoding falls back to the CPU). With `--kv` given, a run ends with a line
+`kv cache: --kv MODE, N positions, B bytes` (the cache's blocks as held).
+
+`./run.sh kvcheck [MODEL_DIR] [-n N] [--long 4096,16384]` checks the mode: without a model
+directory, on the tiny samebits model. In `--kv i8` it compares a prompt fed in blocks with
+one fed a token at a time, a run from an i8 prefix file, and a half-wrong draft with plain
+decoding (each must be the same bits), and that an f16 run refuses an i8 prefix file. Then
+it decodes the check prompts (and, with a real model, the modecheck prompts with `--chat`)
+with f16 and i8 and prints for each whether the tokens are identical, the first output
+token that differs, and the KL divergence after the prompt. `--long` adds prompts of about
+that many tokens (this repository's sources, through `--prompt-file FILE`, which reads the
+prompt text from a file) with each mode's cache bytes, peak memory and speeds.
+
 ## 8-bit activations, an opt-in mode (`--act 8`)
 
 By default the inputs of every 4-bit layer are rounded to 22-bit integers, which keeps the
@@ -612,6 +659,7 @@ src/llm/prefill.ail    the prompt in blocks of tokens through each layer togethe
 src/llm/kblock.ail     prompt blocks of the 8-bit mode on the pass kernels; `ail-llm prefill` stage timer
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
 src/llm/ahead.ail      work ahead while idle: continue the last answer, prefetch the accepted one
+src/llm/kv8.ail        the 8-bit KV cache (`--kv i8`): writing, attention by integer dots, its tests
 src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256
 src/llm/spec.ail       drafts: guessed tokens fed as a block, kept while the model agrees
 src/llm/memo.ail       memo files: greedy continuations by a chain hash of the prefix, any machine
@@ -631,6 +679,7 @@ tools/trace-prompt.txt the trace's fixed prompt text
 tools/ahead.py         work ahead over --http: paced sessions, off against on, equality
 tools/share.py         concurrent requests over --http: K clients, solo against shared, tok/s, latency, equality
 tools/modecheck.py     how far an opt-in mode moves tokens and logits from the default, and the speeds
+tools/kvcheck.py       `--kv i8` against f16: exactness, tokens, long prompts' memory and speed
 tools/samebits.py      same-bits test: logits and tokens of a tiny built-in model, hashed (samebits.expect)
 tools/synth_model.py   a random model with the 1.5B coder model's shapes, for timing without a download
 tools/ceiling/         C reference kernels (measurement only): what the hardware does, for notes/gaps.md
