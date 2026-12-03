@@ -20,15 +20,16 @@ def bf16(x):
     return struct.unpack("<I", struct.pack("<f", x))[0] >> 16
 
 
-def tiny_model(out):
-    """A 4-layer MLX 4-bit model, dim 256, from SHAKE-256: the same bytes everywhere."""
+def tiny_model(out, salt=b""):
+    """A 4-layer MLX 4-bit model, dim 256, from SHAKE-256: the same bytes everywhere
+    (`salt`: other weights of the same shapes, a helper that guesses wrong)."""
     os.makedirs(out, exist_ok=True)
     dim, layers, heads, kv, ffn, vocab, group = 256, 4, 4, 2, 1024, 1024, 64
     hd = dim // heads
     tensors = []
 
     def lin(name, rows, cols, bias=False):
-        seed = name.encode()
+        seed = salt + name.encode()
         w = hashlib.shake_256(b"w" + seed).digest(rows * cols // 2)
         g = rows * cols // group
         pick = hashlib.shake_256(b"s" + seed).digest(g)
@@ -161,6 +162,20 @@ def main():
             drafts = drafts and got == plain and len(took) == 1
         got, _ = gen(sampling)
         drafts = drafts and got == plain
+    # A helper model (--helper, src/llm/helper.ail): the model itself (every draft right)
+    # and other weights (mostly wrong), in turn and on its own task, greedy and sampled,
+    # exact and 8-bit. Each must give the tokens of plain decoding.
+    helped = True
+    if builtin:
+        other = os.path.join(work, "helper")
+        tiny_model(other, b"helper")
+        for act in ([], ["--act", "8"]):
+            for sampling in ([], ["--sample", "--seed", "7", "--temp", "0.8"]):
+                plain, _ = gen(act + sampling + ["--no-lookup"])
+                for hm in (model, other):
+                    for how in ([], ["--helper-threads", "1"], ["--helper-act", "exact"]):
+                        got, _ = gen(act + sampling + ["--helper", hm, "--helper-p", "0", "--helper-force"] + how)
+                        helped = helped and got == plain
     # The memo file (memo.ail): written by a short run, then trusted (its tokens emitted,
     # the model fed behind them in blocks), then as a draft, then damaged half way.
     memo = os.path.join(work, "memo.bin")
@@ -325,13 +340,14 @@ def main():
     pre = rows[0][1] == rows[5][1] and rows[1][1] == rows[6][1]
     print("fresh run and run from a prefix file: " + ("same bits" if pre else "DIFFERENT"))
     print("plain decoding and decoding with drafts: " + ("same tokens" if drafts else "DIFFERENT"))
+    print("plain decoding and decoding with a helper model: " + ("same tokens" if helped else "DIFFERENT"))
     print("plain decoding and a memo file (written, trusted, drafted, damaged): " + ("same tokens" if memod else "DIFFERENT"))
     lo = rows[7][1] == rows[9][1] == rows[12][1] and rows[8][1] == rows[10][1] == rows[13][1]
     print("default half-precision cache, block, one-token and prefix file: " + ("same bits" if lo else "DIFFERENT"))
     a8 = rows[14][1] == rows[16][1] and rows[15][1] == rows[17][1]
     print("8-bit activation mode, block and one-token: " + ("same bits" if a8 else "DIFFERENT"))
     print("streams alone and in shared passes (exact and 8-bit): " + ("same tokens" if batched else "DIFFERENT"))
-    ok = ok and pre and drafts and memod and served and lo and a8 and batched and ok_gh
+    ok = ok and pre and drafts and helped and memod and served and lo and a8 and batched and ok_gh
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":
             open(EXPECT, "w").write(text)

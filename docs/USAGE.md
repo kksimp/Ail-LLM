@@ -461,6 +461,47 @@ fed keeps its place; the others are followed as the model chooses, for their rec
 runs (`draftbench.py --save DIR`) with no model; `AIL_LLM_FORMS=0` (testing only) turns
 the form's guesses off.
 
+## A helper model drafts, an opt-in mode (`--helper MODEL_DIR`)
+
+Off unless asked for. `--helper MODEL_DIR` loads a second, smaller model with the main
+model's tokenizer (the same vocabulary size) and lets it draft ahead of the main model
+([src/llm/helper.ail](../src/llm/helper.ail)): up to `--helper-k` tokens (default 8),
+stopping before a token whose probability under the helper is below `--helper-p` (default
+0.5). The main model feeds the draft in one multi-token pass and keeps the tokens it
+chooses itself, as it does for drafts from repeats, so the output ids are those of plain
+decoding (`./run.sh samebits` checks it). `--helper-act 8|exact` sets the helper's
+activations (default 8: it is not the judge).
+
+**Placement.** The helper runs only on a unit the main model does not use. In order:
+
+- the Apple Neural Engine ([src/llm/ne.ail](../src/llm/ne.ail), through AIL's
+  `std.neural`): the helper's layers as Core ML models written once into
+  `~/.cache/ail-llm/` (4-bit weights refitted to one table of sixteen values for each 16
+  rows, the form the engine runs as it is; `AIL_LLM_NE_FORM=exact` keeps the file's own
+  tables, which ran 2.5 times slower), up to 1,024 positions. `AIL_LLM_HELPER_NE=0` skips
+  it; `AIL_LLM_NE_CHECK=1` counts how often it gives the CPU helper's token;
+- a separate GPU (no engine yet);
+- spare CPU cores: those AIL's pool may use minus the main model's workers
+  (`--threads N`).
+
+The engine's models load in about 0.2 s once the system has compiled them; the first
+load after they are written, or after a restart, compiled for 11 s on the M2 and slowed
+the main model's decode all that time. With none of these units, stderr says so in one line and decoding goes on without a helper, which is then
+not loaded. `--helper-force` runs it on the main model's cores anyway (tests).
+
+**Self-check.** Over each window of 48 output tokens the time is set against what plain
+decoding would take; when the helper does not pay it is switched off for the next 192
+tokens and drafts nothing meanwhile.
+
+**What it measured** (M2, a 1.5B main model with a 0.5B helper, CPU decode, 100 tokens,
+the wait for the helper's first token taken off): the helper on the Neural Engine takes
+about 10 ms a token and gives the CPU helper's token at 77% of positions; decode was 34 to
+46 tok/s against 45 to 51 plain, so it does not pay there: a pass of several tokens on
+the CPU costs nearly as much as the tokens one by one. On spare or efficiency cores it
+lost more. It is kept for machines where the main model is much slower than the helper
+and a several-token pass is cheap. `AIL_LLM_HELPER_WAIT=MS` makes the generation wait for
+the helper's first token (timing).
+
 ## Memo files
 
 `--memo FILE` keeps a file of greedy continuations: for each token prefix a run has seen,
