@@ -26,6 +26,19 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | - |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | - |
 
+20d2152 (main 7358b25 with opt-in float drafts and `ail-llm align`, AIL eae20bf9b) is the Mac
+run of 2026-12-03 (1:48 to 1:52 PM ET), load under 3 before each run, MLX 1.5B, `--chat -n
+100`, lookup on, the same ids with and without drafts on every prompt. `stdh` decode without
+and with `AIL_LLM_GPU_FLOAT_DRAFT=1`: edit prompt 94.3 and 94.3 against 98.2 and 91.3 (26 of
+35 and 14 of 26 drafted tokens chosen); 74-token prompt 94.5 and 94.8 against 87.6 and 89.9
+(1 of 12, 1 of 8); a 696-token prompt (the start of docs/USAGE.md, 23 tokens out) 87.8 and
+85.8 against 92.4 and 91.3 (12 of 17). Fixed lengths cost: `AIL_LLM_GPU_DRAFT=8` 76.9 and
+77.2, `=15` 72.4. `stdf` on the edit prompt 60.7 against 63.8. `align` on a copy of the
+1.5B directory: header padded by 6 bytes (data from byte 81,498 to 81,504), data bytes
+identical by md5, mlx-lm loads it; `stdh` upload 82 ms (187 to 363 unaligned), load 1.8 s
+(1.5 to 1.8), resident 1.53 GB (1.92), peak footprint 1,159 MB (1,158), decode 93.2 to 95.1
+(95.1 to 95.4), the same ids.
+
 288ddae (the same code as a33f871, AIL eae20bf9b) on the 7B is the Mac run of 2026-12-03
 (1:14 to 1:34 PM ET): models copied to the internal disk, no gate, load 2.3 to 2.9 before each
 run, 4.9 to 6.9 GB of swap in use, `--gpu-token stdh`, 74-token prompt, 48 new tokens, the ids
