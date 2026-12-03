@@ -476,7 +476,22 @@ fed keeps its place; the others are followed as the model chooses, for their rec
 `drafts:` on stderr and `replay`'s `by class:` give chosen/drafted tokens per class.
 `python3 tools/draftbench/replay.py BIN MODEL_DIR DIR [--base OLD_BIN]` replays saved plain
 runs (`draftbench.py --save DIR`) with no model; `AIL_LLM_FORMS=0` (testing only) turns
-the form's guesses off.
+the form's guesses off. `--draft-ids-file FILE` (repeatable) is reference text given as
+token ids, whitespace-separated.
+
+**Draft trees** (opt-in, `AIL_LLM_DRAFT_TREE=1`, off until measured): a pass may feed, beside
+the draft, a branch: the best guess from repeats whose first token is not the draft's (the
+other continuation of the most recent tokens). The candidates are merged into one tree
+(shared prefixes once) and fed in one CPU pass; each node's attention reads the cache and its
+own ancestors in position order, at the position after them, so every node gets the bits of
+its path decoded alone, and the cache keeps the path the model chose as if fed one token at a
+time ([src/llm/model.ail](../src/llm/model.ail) `steps_tree`). A tree of N nodes costs a pass
+of N tokens; the policy adds the branch's tokens only when they raise the tokens a step the
+pass promises, from the branch's own acceptance record (prior 20%) and the measured pass
+costs, within the loss budget. `AIL_LLM_DRAFT_TREE=force` (testing only) adds a branch
+wherever there is one, with the draft cut to half the pass. stderr's `draft tree:` line gives
+tree passes and branch tokens fed and chosen. Not with `--gpu-layers` (the GPU forms are
+untouched); the output is plain decoding's either way (`./run.sh samebits` checks it).
 
 ## A helper model drafts, an opt-in mode (`--helper MODEL_DIR`)
 

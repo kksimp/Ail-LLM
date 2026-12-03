@@ -176,6 +176,49 @@ def main():
                     for how in ([], ["--helper-threads", "1"], ["--helper-act", "exact"]):
                         got, _ = gen(act + sampling + ["--helper", hm, "--helper-p", "0", "--helper-force"] + how)
                         helped = helped and got == plain
+    # Draft trees (AIL_LLM_DRAFT_TREE, src/llm/spec.ail): a branch beside the fed draft, all
+    # in one pass. Reference ids hold the plain output twice: as it is, then (more recent, so
+    # drafted first) with a token changed every 20, so that a pass's draft goes wrong where its
+    # branch is right. Forced and by the policy, greedy and sampled, exact and 8-bit, both
+    # caches: each must give the tokens of plain decoding, and the forced runs must feed trees.
+    treed = True
+    trees = [0, 0, 0]
+    if builtin:
+        for act in ([], ["--act", "8"]):
+            for kv in ([], ["--kv", "f64"]):
+                for sampling in ([], ["--sample", "--seed", "7", "--temp", "0.8"]):
+                    flags = act + kv + sampling
+                    def tree_gen(extra, mode):
+                        env = dict(os.environ)
+                        if mode:
+                            env["AIL_LLM_DRAFT_TREE"] = mode
+                        p = subprocess.run([exe, model, "x", "--ids", ids, "-n", "120", "--quiet"] + flags + extra
+                                           + more, capture_output=True, text=True, env=env)
+                        if p.returncode != 0:
+                            sys.exit("samebits: ail-llm failed:\n" + p.stderr)
+                        said = [l for l in p.stderr.splitlines() if l.startswith("draft tree: ")]
+                        return [l for l in p.stderr.splitlines() if l.startswith("ids ")][-1][4:], said
+                    plain, _ = tree_gen(["--no-lookup"], "")
+                    right = plain.split()
+                    wrong = list(right)
+                    for j in range(20, len(wrong), 20):
+                        wrong[j] = str((int(wrong[j]) + 1) % (vocab - 8))
+                    rf = os.path.join(work, "tree-right.ids")
+                    wf = os.path.join(work, "tree-wrong.ids")
+                    open(rf, "w").write(" ".join(right) + "\n")
+                    open(wf, "w").write(" ".join(wrong) + "\n")
+                    for mode in ("force", "1"):
+                        got, said = tree_gen(["--draft-ids-file", rf, "--draft-ids-file", wf], mode)
+                        treed = treed and got == plain and len(said) == 1
+                        # "draft tree: N tree passes, B of F branch tokens chosen"
+                        w = said[0].split() if said else ["", "", "0", "", "", "0", "", "0"]
+                        if mode == "force":
+                            trees[0] += int(w[2])
+                            trees[1] += int(w[5])
+                            trees[2] += int(w[7])
+        treed = treed and trees[0] > 0
+        print("plain decoding and draft trees (forced: %d tree passes, %d of %d branch tokens chosen): %s"
+              % (trees[0], trees[1], trees[2], "same tokens" if treed else "DIFFERENT"))
     # The memo file (memo.ail): written by a short run, then trusted (its tokens emitted,
     # the model fed behind them in blocks), then as a draft, then damaged half way.
     memo = os.path.join(work, "memo.bin")
@@ -347,7 +390,7 @@ def main():
     a8 = rows[14][1] == rows[16][1] and rows[15][1] == rows[17][1]
     print("8-bit activation mode, block and one-token: " + ("same bits" if a8 else "DIFFERENT"))
     print("streams alone and in shared passes (exact and 8-bit): " + ("same tokens" if batched else "DIFFERENT"))
-    ok = ok and pre and drafts and helped and memod and served and lo and a8 and batched and ok_gh
+    ok = ok and pre and drafts and helped and treed and memod and served and lo and a8 and batched and ok_gh
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":
             open(EXPECT, "w").write(text)
