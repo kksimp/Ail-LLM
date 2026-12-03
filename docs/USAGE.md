@@ -282,7 +282,10 @@ key's groups) * scale`; the softmax weights times each value scale, rounded to 1
 block of 16 positions, then one integer dot per output feature. Every rounding is stated in
 `src/llm/kv8.ail`: those loops define the numbers, and the kernels AIL is to provide
 (kksimp/ail#2148) must give the same bits. The speed comes with those kernels; the loops now
-give the memory and the quality line.
+give the memory and the quality line, and are slow: a 4,640-token prompt on the M2 (MLX
+1.5B, 2026-12-03) ran prompt / decode at 51.2 / 20.7 tok/s with the f16 cache (133.9 MB),
+7.1 / 2.5 with `kf16` (101.5 MB) and 3.6 / 1.3 with `g16` (76.4 MB). Use it only where the
+memory matters more than the time, until the kernels land.
 
 The values always have one scale per position and KV head. The keys' form is chosen by
 `AIL_LLM_KV8` (read once at load; `kf16` when unset):
