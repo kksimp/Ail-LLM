@@ -1143,8 +1143,10 @@ fn lap(mut ns List[int], s int, t0 int) int
 ## tokens come one after the other, in order). The products read each matrix
 ## once for all tokens (`matvecs_k`); attention runs per token against its own
 ## stream's keys and values. Every token gets the numbers `layer_fwd` gives it
-## alone. With `ns` not empty, each stage's time is added to it
-## (`PASS_STAGES`).
+## alone. With `anc` not empty the tokens are a tree (`steps_tree`): each
+## token is its own stream, and its cache takes the keys and values of its
+## ancestors `anc[t]` (tokens of the pass, in position order) and then its own.
+## With `ns` not empty, each stage's time is added to it (`PASS_STAGES`).
 fn layer_fwd_multi(
     m Model,
     l Layer,
@@ -1155,6 +1157,7 @@ fn layer_fwd_multi(
     at List[int],
     cs List[List[float]],
     sn List[List[float]],
+    anc List[List[int]],
     mut ns List[int],
 ) List[List[float]]
     cfg := m.cfg
@@ -1174,7 +1177,16 @@ fn layer_fwd_multi(
     t = lap(mut ns, ST_ROPE, t)
     # Each stream's tokens at once: a half-precision block is built once for
     # the positions it takes (`kv_push_all`), the same blocks.
-    mut j0 := 0
+    mut j0 := if anc.is_empty() then 0 else nt
+    for j in 0..anc.len()
+        path := anc[j].concat([j])
+        kv_push_all(
+            mut caches[j].kv[li],
+            [ks[a] for a in path],
+            [qkv[2][a] for a in path],
+            cfg.n_kv * cfg.hd,
+            m.kv_f16,
+        )
     while j0 < nt
         mut j1 := j0 + 1
         while j1 < nt and owner[j1] == owner[j0]
@@ -1357,10 +1369,47 @@ fn steps_streams_ns(
     mut xs := [embed_row(m, tok) for tok in flat]
     t = lap(mut ns, ST_SETUP, t)
     for li in 0..m.cfg.n_layers
-        xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, mut ns)
+        xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, [], mut ns)
     for s in 0..toks.len()
         caches[s].pos += toks[s].len()
     xs
+
+## What a pass of a token tree gives (`steps_tree`): for each token, its last
+## hidden state and the cache after its path.
+pub struct TreePass
+    pub hidden List[List[float]]
+    pub caches List[Cache]
+
+## Feeds a tree of tokens after cache `c` through one pass over the weights:
+## `toks[i]` follows `toks[parent[i]]` (the root, `parent` -1, follows the
+## cache; a parent comes before its children), at the position after its
+## ancestors. Each token's attention reads a cache of its own: `c`'s full
+## blocks, shared, and a copy of its open one, to which its ancestors' keys
+## and values and then its own are pushed in position order. So each token
+## gets, bit for bit, the hidden state and the cache that feeding its path
+## alone, one token at a time, gives (the products are per token already).
+## `c` itself is not changed: the caller keeps the cache of the branch it
+## accepts (`TreePass.caches`).
+pub fn steps_tree(m Model, c Cache, toks List[int], parent List[int]) TreePass
+    requires toks.len() > 0 and toks.len() <= steps_max(m.act8) and parent.len() == toks.len()
+    nt := toks.len()
+    mut anc := List[List[int]]()
+    for i in 0..nt
+        p := parent[i]
+        assert(p < i and (p >= 0 or i == 0))
+        anc.push(if p < 0 then List[int]() else anc[p].concat([p]))
+    mut caches := [sealed(c) for _i in 0..nt]
+    owner := [i for i in 0..nt]
+    at := [c.pos + anc[i].len() for i in 0..nt]
+    cs := [[(at[j].to_float() * f).cos() for f in m.inv_freq] for j in 0..nt]
+    sn := [[(at[j].to_float() * f).sin() for f in m.inv_freq] for j in 0..nt]
+    mut xs := [embed_row(m, tok) for tok in toks]
+    mut no := List[int]()
+    for li in 0..m.cfg.n_layers
+        xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, anc, mut no)
+    for i in 0..nt
+        caches[i].pos = at[i] + 1
+    TreePass(hidden: xs, caches: caches)
 
 ## The next token's logits from a token's last hidden state.
 ## With the head on the GPU (`--gpu-head`) a failed dispatch runs it on the
@@ -1539,3 +1588,57 @@ pub fn bench_kernels(m Model, reps int, at int) List[str]
             got := attention(q, cut, 37, nh, nkv, hd)
             for i in 0..want.len()
                 assert_eq("{got[i]}", "{want[i]}")
+
+## A pass of a token tree (`steps_tree`) gives each token the hidden state
+## and the cache that feeding its path alone, one token at a time, gives, bit
+## for bit: half-precision and exact caches, exact and 8-bit activations,
+## trees that cross a block's end, start a block or sit inside one. The cache
+## the tree hangs from is not changed.
+@test fn tree_pass_matches_paths_alone()
+    m0 := test_model32(64, 2, 4, 2, 128, 96)
+    for f16 in [true, false]
+        for act8 in [false, true]
+            mut m := m0
+            m.kv_f16 = f16
+            set_act8(mut m, act8)
+            # Two branches from the root, then (8-bit: 16 lanes) a third
+            # and a branch further down.
+            toks := if act8 then [5, 7, 9, 11, 13, 17, 19, 23] else [5, 7, 9, 11, 13]
+            par := if act8 then [-1, 0, 1, 0, 3, 1, 5, 4] else [-1, 0, 1, 0, 3]
+            for pre in [13, 15, 16, 30]
+                mut c := new_cache(m)
+                for p in 0..pre
+                    _ := step_hidden(m, mut c, (3 + 5 * p) % 90)
+                before := sealed(c)
+                tp := steps_tree(m, c, toks, par)
+                assert_eq(c.pos, pre)
+                for li in 0..m.cfg.n_layers
+                    last := c.kv[li].len() - 1
+                    assert_eq(c.kv[li][last].k, before.kv[li][last].k)
+                    assert_eq(c.kv[li][last].kh, before.kv[li][last].kh)
+                    assert_eq(c.kv[li][last].vh, before.kv[li][last].vh)
+                for i in 0..toks.len()
+                    # Node `i`'s path, from the leaf up.
+                    mut back := List[int]()
+                    mut j := i
+                    while j >= 0
+                        back.push(toks[j])
+                        j = par[j]
+                    mut cc := sealed(c)
+                    mut x := List[float]()
+                    for k in 0..back.len()
+                        x = step_hidden(m, mut cc, back[back.len() - 1 - k])
+                    assert_eq(tp.hidden[i], x)
+                    assert_eq(head_logits(m, tp.hidden[i]), head_logits(m, x))
+                    got := tp.caches[i]
+                    assert_eq(got.pos, cc.pos)
+                    for li in 0..m.cfg.n_layers
+                        assert_eq(got.kv[li].len(), cc.kv[li].len())
+                        for b in 0..cc.kv[li].len()
+                            assert_eq(got.kv[li][b].k, cc.kv[li][b].k)
+                            assert_eq(got.kv[li][b].v, cc.kv[li][b].v)
+                            assert_eq(got.kv[li][b].kh, cc.kv[li][b].kh)
+                            assert_eq(got.kv[li][b].vh, cc.kv[li][b].vh)
+                    # Decoding goes on from the tree's cache as from the path's.
+                    mut gc := got
+                    assert_eq(step_hidden(m, mut gc, 41), step_hidden(m, mut cc, 41))
