@@ -7,8 +7,9 @@
 #
 # MODEL is what ail-llm runs: an MLX model directory or a .gguf file.
 # By environment:
-#   LLAMA_CLI=path\to\llama-completion.exe (or an older llama-cli) and GGUF=path\to\model.gguf   for llama.cpp
-#   LLAMA_NGL="0 99"   llama.cpp offload settings to run (default: 0 = CPU, then 99 = its GPU build's default)
+#   GGUF=path\to\model.gguf, and either LLAMA_BUILDS="cpu=PATH;vulkan=PATH;cuda=PATH" (llama-completion or
+#   llama-cli of each llama.cpp build; cpu runs -ngl 0, the others -ngl 99) or LLAMA_CLI=PATH with
+#   LLAMA_NGL="0 99" (the offload settings to run, default 0 = CPU then 99)
 #   REPS=3             runs per engine (the median is reported)
 #   AIL_LLM_ARGS="--act 8"   extra ail-llm flags (a second ail-llm row is not made; run again)
 # Writes results/bench-HOST-DATE.md and prints it.
@@ -103,23 +104,34 @@ def main():
     label = "ail-llm (CPU, pure AIL" + (", " + " ".join(extra) if extra else "") + ")"
     rows.append((label, med(w), med(ft), med(pp), med(tg), med(m)))
 
-    cli, gguf = os.environ.get("LLAMA_CLI"), os.environ.get("GGUF")
-    if cli and gguf:
-        cnv = [] if os.path.basename(cli).startswith("llama-completion") else ["-no-cnv"]
+    # llama.cpp builds: LLAMA_BUILDS="cpu=PATH;vulkan=PATH;cuda=PATH" (each a llama-completion or llama-cli),
+    # the CPU one run with -ngl 0 and the others with -ngl 99; or LLAMA_CLI=PATH with LLAMA_NGL (default "0 99").
+    gguf = os.environ.get("GGUF")
+    runs = []
+    if os.environ.get("LLAMA_BUILDS"):
+        for part in os.environ["LLAMA_BUILDS"].split(";"):
+            if "=" in part:
+                name, path = part.split("=", 1)
+                runs.append((name.strip(), path.strip(), "0" if name.strip() == "cpu" else "99"))
+    elif os.environ.get("LLAMA_CLI"):
         for ngl in os.environ.get("LLAMA_NGL", "0 99").split():
-            w, m, pp, ft, tg = [], [], [], [], []
-            for _ in range(reps):
-                wall, mb = timed("build/bench/llama.out", [cli, "-m", gguf, "-p", prompt, "-n", str(n), "--temp", "0",
-                                                           "-ngl", ngl, "--no-warmup"] + cnv)
-                e = open("build/bench/llama.out.err", encoding="utf-8", errors="replace").read()
-                w.append(wall); m.append(mb)
-                pp.append(num(r"prompt eval time = +[0-9.]+ ms .* ([0-9.]+) tokens per second", e))
-                ld = num(r"load time = +([0-9.]+) ms", e) or 0
-                pe = num(r"prompt eval time = +([0-9.]+) ms", e) or 0
-                ft.append(int(ld + pe))
-                tg.append(num(r"^.* eval time = .* ([0-9.]+) tokens per second", e, last=True))
-            rows.append((f"llama.cpp ({'CPU' if ngl == '0' else 'GPU, -ngl ' + ngl}, C++)", med(w), "~" + med(ft),
-                         med(pp), med(tg), med(m)))
+            runs.append(("CPU" if ngl == "0" else "GPU, -ngl " + ngl, os.environ["LLAMA_CLI"], ngl))
+    if not gguf:
+        runs = []
+    for name, cli, ngl in runs:
+        cnv = [] if os.path.basename(cli).startswith("llama-completion") else ["-no-cnv"]
+        w, m, pp, ft, tg = [], [], [], [], []
+        for _ in range(reps):
+            wall, mb = timed("build/bench/llama.out", [cli, "-m", gguf, "-p", prompt, "-n", str(n), "--temp", "0",
+                                                       "-ngl", ngl, "--no-warmup"] + cnv)
+            e = open("build/bench/llama.out.err", encoding="utf-8", errors="replace").read()
+            w.append(wall); m.append(mb)
+            pp.append(num(r"prompt eval time = +[0-9.]+ ms .* ([0-9.]+) tokens per second", e))
+            ld = num(r"load time = +([0-9.]+) ms", e) or 0
+            pe = num(r"prompt eval time = +([0-9.]+) ms", e) or 0
+            ft.append(int(ld + pe))
+            tg.append(num(r"^.* eval time = .* ([0-9.]+) tokens per second", e, last=True))
+        rows.append((f"llama.cpp ({name}, C++)", med(w), "~" + med(ft), med(pp), med(tg), med(m)))
 
     host = socket.gethostname().split(".")[0]
     stamp = datetime.date.today().isoformat()
@@ -137,7 +149,7 @@ def main():
     mname = os.path.basename(model.rstrip("/\\"))
     lines = [f"# Benchmark {host} {stamp}", "",
              f"{cpu}, {os.cpu_count()} logical cores, {platform.system()} {platform.release()}. "
-             f"ail-llm model: {mname}" + (f"; llama.cpp model: {os.path.basename(gguf)}" if cli and gguf else "") + ".",
+             f"ail-llm model: {mname}" + (f"; llama.cpp model: {os.path.basename(gguf)}" if runs else "") + ".",
              f"Prompt: {prompt_file}, {n} new tokens, greedy, median of {reps} cold runs.", "",
              "| Engine | Whole run (ms) | First token (ms) | Prompt (tok/s) | Generate (tok/s) | Peak memory (MB) |",
              "|---|---|---|---|---|---|"]

@@ -8,7 +8,8 @@
 #   .\run.ps1 trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   .\run.ps1 draftbench MODEL [N] [...]    drafts on against --no-lookup, 14 editor prompts
 #   .\run.ps1 check MODEL                   compare with the NumPy reference (tools\check.py)
-#   .\run.ps1 bench MODEL [N] [PROMPT_FILE] race against llama.cpp (tools\bench\bench.py; set LLAMA_CLI and GGUF)
+#   .\run.ps1 bench-setup                  fetch llama.cpp's Windows builds (cpu, vulkan, cuda) and a Q4_K_M GGUF file
+#   .\run.ps1 bench [MODEL] [N] [PROMPT]    race against llama.cpp (tools\bench\bench.py), on bench-setup's files by default
 #
 # MODEL is an MLX model directory or a .gguf file. It builds ail-llm with the AIL commit pinned in .ail-version
 # (cloned into .ail-src on first use; AIL's own ail.ps1 fetches and checks its seed). Set $env:AIL to an ail.ps1
@@ -75,13 +76,34 @@ $cmd = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
 $rest = @($args | Select-Object -Skip 1)
 
 switch ($cmd) {
-    { $_ -in '', '-h', '--help' } { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 15; exit 0 }
+    { $_ -in '', '-h', '--help' } { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 16; exit 0 }
     '--accel' { Fail '--accel is the Metal build (macOS only)' }
     'build' { Build; [Console]::Error.WriteLine("built $exe"); exit 0 }
     'samebits' { Build; Run-Py 'tools/samebits.py' (@($exe) + $rest) }
     'trace' { Build; Run-Py 'tools/trace.py' (@($exe) + $rest) }
     'check' { Build; Run-Py 'tools/check.py' $rest }
-    'bench' { Build; Run-Py 'tools/bench/bench.py' (@('--bin', $exe) + $rest) }
+    'bench-setup' { & powershell -NoProfile -ExecutionPolicy Bypass -File tools\bench\get-llama.ps1; exit $LASTEXITCODE }
+    'bench' {
+        Build
+        # With no LLAMA_BUILDS / LLAMA_CLI given, race the builds .\run.ps1 bench-setup fetched, on its GGUF file
+        # (and ail-llm runs that same file when no MODEL is named).
+        $deps = 'build\bench-deps'
+        if (-not $env:LLAMA_BUILDS -and -not $env:LLAMA_CLI -and (Test-Path $deps)) {
+            $b = @()
+            foreach ($f in 'cpu', 'vulkan', 'cuda') {
+                $c = Get-ChildItem -Recurse "$deps\llama-$f" -Filter llama-completion.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+                if (-not $c) { $c = Get-ChildItem -Recurse "$deps\llama-$f" -Filter llama-cli.exe -ErrorAction SilentlyContinue | Select-Object -First 1 }
+                if ($c) { $b += "$f=$($c.FullName)" }
+            }
+            $env:LLAMA_BUILDS = $b -join ';'
+            if (-not $env:GGUF) { $env:GGUF = (Resolve-Path "$deps\qwen2.5-coder-1.5b-instruct-q4_k_m.gguf").Path }
+        }
+        if ($rest.Count -eq 0 -or $rest[0] -match '^\d+$') {
+            if (-not $env:GGUF) { Fail 'usage: .\run.ps1 bench MODEL [N] [PROMPT_FILE] (or run .\run.ps1 bench-setup first)' }
+            $rest = @($env:GGUF) + $rest
+        }
+        Run-Py 'tools/bench/bench.py' (@('--bin', $exe) + $rest)
+    }
     'draftbench' {
         Build
         if ($rest.Count -lt 1) { Fail 'usage: .\run.ps1 draftbench MODEL [N] [--reps R] [--act 8]' }
