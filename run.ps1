@@ -96,7 +96,11 @@ switch ($cmd) {
                 if ($c) { $b += "$f=$($c.FullName)" }
             }
             $env:LLAMA_BUILDS = $b -join ';'
-            if (-not $env:GGUF) { $env:GGUF = (Resolve-Path "$deps\qwen2.5-coder-1.5b-instruct-q4_k_m.gguf").Path }
+        }
+        # llama.cpp runs the MODEL given when it is a GGUF file, else bench-setup's file.
+        if (-not $env:GGUF) {
+            if ($rest.Count -gt 0 -and $rest[0] -like '*.gguf') { $env:GGUF = $rest[0] }
+            elseif (Test-Path "$deps\qwen2.5-coder-1.5b-instruct-q4_k_m.gguf") { $env:GGUF = (Resolve-Path "$deps\qwen2.5-coder-1.5b-instruct-q4_k_m.gguf").Path }
         }
         if ($rest.Count -eq 0 -or $rest[0] -match '^\d+$') {
             if (-not $env:GGUF) { Fail 'usage: .\run.ps1 bench MODEL [N] [PROMPT_FILE] (or run .\run.ps1 bench-setup first)' }

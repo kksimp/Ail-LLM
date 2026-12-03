@@ -116,7 +116,10 @@ def main():
     elif os.environ.get("LLAMA_CLI"):
         for ngl in os.environ.get("LLAMA_NGL", "0 99").split():
             runs.append(("CPU" if ngl == "0" else "GPU, -ngl " + ngl, os.environ["LLAMA_CLI"], ngl))
-    if not gguf:
+    if not gguf and model.endswith(".gguf"):
+        gguf = model
+    if runs and not gguf:
+        print("bench: no GGUF file for llama.cpp (set GGUF); its rows are left out", file=sys.stderr)
         runs = []
     for name, cli, ngl in runs:
         cnv = [] if os.path.basename(cli).startswith("llama-completion") else ["-no-cnv"]

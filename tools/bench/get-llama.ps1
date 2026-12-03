@@ -9,9 +9,16 @@ $dir = 'build\bench-deps'
 New-Item -ItemType Directory -Force $dir | Out-Null
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$api = if ($env:LLAMA_TAG) { "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/$($env:LLAMA_TAG)" }
-       else { 'https://api.github.com/repos/ggml-org/llama.cpp/releases/latest' }
-$rel = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'ail-llm-bench' }
+# llama.cpp's build releases (bNNNNN) are marked prerelease, so releases/latest can name a tag with no binaries:
+# take the newest release that has a Windows CPU build, or $env:LLAMA_TAG.
+$hdr = @{ 'User-Agent' = 'ail-llm-bench' }
+if ($env:LLAMA_TAG) {
+    $rel = Invoke-RestMethod -Headers $hdr -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/$($env:LLAMA_TAG)"
+} else {
+    $rel = Invoke-RestMethod -Headers $hdr -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30' |
+        Where-Object { $_.assets | Where-Object { $_.name -match '-bin-win-cpu-x64\.zip$' } } | Select-Object -First 1
+}
+if (-not $rel) { Write-Error 'no llama.cpp release with Windows builds found (set $env:LLAMA_TAG)'; exit 1 }
 $tag = $rel.tag_name
 Set-Content "$dir\llama-tag.txt" $tag
 Write-Host "llama.cpp $tag"
@@ -30,7 +37,7 @@ function Get-Asset([string]$pattern, [string]$into) {
     return $true
 }
 
-$null = Get-Asset '^llama-.*-bin-win-cpu-x64\.zip$' "$dir\llama-cpu"
+if (-not (Get-Asset '^llama-.*-bin-win-cpu-x64\.zip$' "$dir\llama-cpu")) { Write-Error "release $tag has no Windows CPU build"; exit 1 }
 $null = Get-Asset '^llama-.*-bin-win-vulkan-x64\.zip$' "$dir\llama-vulkan"
 if (Get-Asset '^llama-.*-bin-win-cuda-12\.[0-9]+-x64\.zip$' "$dir\llama-cuda") {
     $null = Get-Asset '^cudart-llama-bin-win-cuda-12\.[0-9]+-x64\.zip$' "$dir\llama-cuda"
@@ -42,5 +49,10 @@ if (-not (Test-Path $gguf)) {
     Invoke-WebRequest -UseBasicParsing -OutFile "$gguf.part" `
         -Uri 'https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf'
     Move-Item "$gguf.part" $gguf
+}
+# llama.cpp's Windows builds need the Visual C++ runtime (ail-llm does not).
+if (-not (Test-Path "$env:SystemRoot\System32\vcruntime140_1.dll")) {
+    Write-Host 'note: the Visual C++ 2015-2022 runtime is missing, so llama.cpp will not start (exit 0xC0000135).'
+    Write-Host '      Install it with: winget install Microsoft.VCRedist.2015+.x64'
 }
 Write-Host "ready in $dir"
