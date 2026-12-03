@@ -484,7 +484,9 @@ activations (default 8: it is not the judge).
 - spare CPU cores: those AIL's pool may use minus the main model's workers
   (`--threads N`).
 
-With none, stderr says so in one line and decoding goes on without a helper, which is then
+The engine's models load in about 0.2 s once the system has compiled them; the first
+load after they are written, or after a restart, compiled for 11 s on the M2 and slowed
+the main model's decode all that time. With none of these units, stderr says so in one line and decoding goes on without a helper, which is then
 not loaded. `--helper-force` runs it on the main model's cores anyway (tests).
 
 **Self-check.** Over each window of 48 output tokens the time is set against what plain
