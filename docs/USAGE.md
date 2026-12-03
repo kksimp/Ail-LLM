@@ -268,50 +268,72 @@ prompts (4 cloud cores) ends with a heap of 205 MB instead of 824 MB. A position
 
 ## An 8-bit KV cache, an opt-in mode (`--kv i8`)
 
-`--kv i8` (also `serve ... --kv i8` and `batch ... --kv i8`) keeps the keys and values as
-8-bit integers, half the bytes of the default cache. Each position's numbers are rounded to
-half precision first, then, per KV head, scaled by their largest magnitude to -127..127 with
-one `f32` scale (`s = max|x| / 127`). Attention reads them with integer dots: the query
-head rounded to 16 bits by its largest magnitude, each score
-`((sq * sk) * dot(qi, ki)) * scale`; the softmax weights times each value scale, rounded to
-16 bits per block of 16 positions, then one integer dot per output feature. Every rounding
-is stated in `src/llm/kv8.ail`: those loops define the numbers, and the kernels AIL is to
-provide (kksimp/ail#2148) must give the same bits. The speed comes with those kernels; the
-loops now give the memory and the quality line.
+`--kv i8` (also `serve ... --kv i8` and `batch ... --kv i8`) keeps the values, and in most
+forms the keys, as 8-bit integers. Each number is rounded to half precision first, then a
+run of them (see the forms) is scaled by its largest magnitude to -127..127 with one `f32`
+scale (`s = max|x| / 127`). Attention reads them with integer dots: the query head rounded
+to 16 bits by its largest magnitude, each score `(sq * sum of sk * dot(qi, ki) over the
+key's groups) * scale`; the softmax weights times each value scale, rounded to 16 bits per
+block of 16 positions, then one integer dot per output feature. Every rounding is stated in
+`src/llm/kv8.ail`: those loops define the numbers, and the kernels AIL is to provide
+(kksimp/ail#2148) must give the same bits. The speed comes with those kernels; the loops now
+give the memory and the quality line.
 
-Bytes a position for a model of `L` layers and `n_kv` KV heads of `hd` (`w = n_kv * hd`):
+The values always have one scale per position and KV head. The keys' form is chosen for
+measurement by `AIL_LLM_KV8` (read once at load; `head` when unset):
 
-| cache | a position, a layer | 1.5B shape (28 layers, 2 x 128) | 4,096 positions | 32,768 positions |
-|---|---|---|---|---|
-| `--kv f64` | `16 w` | 112 KiB | 470 MB | 3.76 GB |
-| default (f16) | `4 w` | 28 KiB | 117 MB | 940 MB |
-| `--kv i8` | `2 w + 8 n_kv` | 14.4 KiB | 61 MB | 484 MB |
+| `AIL_LLM_KV8` | keys | bytes a position and layer | 1.5B shape (28 layers, 2 x 128) | 4,096 positions | 32,768 positions |
+|---|---|---|---|---|---|
+| (`--kv f64`) | f64 | `16 w` | 112 KiB | 470 MB | 3.76 GB |
+| (default f16) | f16 | `4 w` | 28.0 KiB | 117 MB | 940 MB |
+| `head` | i8, a scale per head (`hd` numbers) | `2 w + 8 n_kv` | 14.4 KiB | 61 MB | 484 MB |
+| `g32` | i8, a scale per 32 numbers | `2 w + w / 8 + 4 n_kv` | 15.1 KiB | 63 MB | 506 MB |
+| `g16` | i8, a scale per 16 numbers | `2 w + w / 4 + 4 n_kv` | 16.0 KiB | 67 MB | 536 MB |
+| `g8` | i8, a scale per 8 numbers | `2 w + w / 2 + 4 n_kv` | 17.7 KiB | 74 MB | 595 MB |
+| `kf16` | f16 (the f16 cache's keys) | `3 w + 4 n_kv` | 21.2 KiB | 89 MB | 712 MB |
+| `chan` | i8 after a fixed scale per channel | `2 w + 8 n_kv` | 14.4 KiB | 61 MB | 484 MB |
 
-Every position is written once, when it is pushed, from its own numbers only. So, as in the
-other modes, a token alone equals a token in a block or a pass, a cache cut back (a refused
-draft, the engine's prefix reuse) equals a fresh one, and caches share full blocks. A window
-of recent positions kept in half precision was considered and left out: a cache can be cut
-back by any number of positions (the engine reuses the longest common prefix), after which
-old positions would be recent again and need half-precision bytes already dropped, or the
-cache would keep both forms and lose the memory.
+`w = n_kv * hd`. `chan` also keeps the first 16 positions' keys in half precision and `4 w`
+bytes of channel scales per layer, a fixed cost of under 0.5 MB for that shape. Its channel
+scales are fixed when the first block of 16 positions is full: per channel (feature of a KV
+head), the largest magnitude over those positions, rounded down to a power of two. Every
+later key is divided by its channel's scale (exact), which evens out the few outlier
+channels, and then written as `head`; the query is multiplied by the same scales.
 
-The mode changes the numbers, so it is a mode of its own, like the others: prefix files and
-memo files record it (flag 8), a prefix file made with `--kv i8` loads only with `--kv i8`
-and one made without is refused by it, with a message naming the flag. The GPU forms have
-no 8-bit cache: `--gpu-layers` stays on the CPU with `--kv i8` (one line says so), and
-`--gpu-token` keeps its device cache in half precision (one line says so; the 8-bit cache
-is used where decoding falls back to the CPU). With `--kv` given, a run ends with a line
+Every position is written once, when it is pushed, from its own numbers (and for `chan`
+the first 16 positions, which exist before any later one), so in every form, as in the
+other modes, a token alone equals a token in a block or a pass, a cache cut back (a
+refused draft, the engine's prefix reuse) equals a fresh one (a first block cut short drops
+its channel scales and fills again to the same ones), and caches share full blocks. A
+window of recent positions kept in half precision was considered and left out: a cache can
+be cut back by any number of positions (the engine reuses the longest common prefix), after
+which old positions would be recent again and need half-precision bytes already dropped,
+or the cache would keep both forms and lose the memory.
+
+The mode changes the numbers, so it is a mode of its own, like the others: prefix files
+and memo files record it and the keys' form (flag 8, the form in bits 4 to 7). A prefix
+file made with `--kv i8` loads only with `--kv i8` and the same form, and one made without
+is refused by it, with a message naming the flag or the form. The GPU forms have no 8-bit
+cache: `--gpu-layers` stays on the CPU with `--kv i8` (one line says so), and `--gpu-token`
+keeps its device cache in half precision (one line says so; the 8-bit cache is used where
+decoding falls back to the CPU). With `--kv` given, a run ends with a line
 `kv cache: --kv MODE, N positions, B bytes` (the cache's blocks as held).
 
-`./run.sh kvcheck [MODEL_DIR] [-n N] [--long 4096,16384]` checks the mode: without a model
-directory, on the tiny samebits model. In `--kv i8` it compares a prompt fed in blocks with
-one fed a token at a time, a run from an i8 prefix file, and a half-wrong draft with plain
-decoding (each must be the same bits), and that an f16 run refuses an i8 prefix file. Then
+`./run.sh kvcheck [MODEL_DIR] [-n N] [--variants head,g32,g16,g8,kf16,chan] [--long 4096,16384]`
+checks the forms (all by default); without a model directory it uses the tiny samebits
+model. For each form it compares a prompt fed in blocks with one fed a token at a time, a
+run from its prefix file, and a half-wrong draft with plain decoding (each must be the same
+bits), and checks that an f16 run and a run of another form refuse its prefix file. Then
 it decodes the check prompts (and, with a real model, the modecheck prompts with `--chat`)
-with f16 and i8 and prints for each whether the tokens are identical, the first output
-token that differs, and the KL divergence after the prompt. `--long` adds prompts of about
+with f16 once and with each form, and prints one line a form: outputs identical, tokens
+before the first difference, each prompt's first differing output token, the largest
+logit difference and the KL divergence after the prompt. `--long` adds prompts of about
 that many tokens (this repository's sources, through `--prompt-file FILE`, which reads the
-prompt text from a file) with each mode's cache bytes, peak memory and speeds.
+prompt text from a file) with each form's cache bytes, peak memory and speeds.
+
+First measurement (MLX 1.5B 4-bit, M2, `-n 96`, `head` against f16): of 14 prompts, 3
+identical, first differences from output token 3; largest logit difference 0.5 to 1.9, KL
+up to 0.054 (f16 against f64 was 12 of 12 identical). The other forms are for the next run.
 
 ## 8-bit activations, an opt-in mode (`--act 8`)
 
