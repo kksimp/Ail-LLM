@@ -1,130 +1,179 @@
 # Benchmarks
 
-The measured numbers behind the [README](../README.md): machine, models, commands, and where
-ail-llm is behind. Every run, with its commit and the machine's state, is logged in
-[REFERENCE.md](REFERENCE.md).
+ail-llm against [mlx-lm](https://github.com/ml-explore/mlx-lm) and
+[llama.cpp](https://github.com/ggml-org/llama.cpp) on one Apple M2 with 8 GB. Each engine
+runs the same model file as ail-llm: mlx-lm the MLX 4-bit directory, llama.cpp the Q4_K_M
+GGUF file. All numbers are tokens per second unless a unit is given; higher is better for
+speed, lower for load time and memory.
 
-## Setup
+- [At a glance](#at-a-glance)
+- [1.5B model](#15b-model): [against mlx-lm](#15b-against-mlx-lm-mlx-4-bit-file),
+  [against llama.cpp](#15b-against-llamacpp-q4_k_m-gguf-file), [ail-llm's CPU modes](#15b-ail-llms-cpu-modes)
+- [7B model](#7b-model): [against mlx-lm](#7b-against-mlx-lm-mlx-4-bit-file),
+  [against llama.cpp](#7b-against-llamacpp-q4_k_m-gguf-file)
+- [Where it is behind](#where-it-is-behind)
+- [How it was measured](#how-it-was-measured) and [how to reproduce](#reproduce)
 
-**Machine:** Apple M2, 8 GB unified memory, macOS, nothing else running (no other job
-beside the timed runs; busy-machine readings are never reported). **ail-llm** commit
-9daf04f (the 1.5B GPU readings of 96.6 to 96.8 and 74.8 to 74.9 tok/s: a948117), built with AIL b40e6f8b1 (the code of seed `seed-2026.12.02b`, pinned in
-[.ail-version](../.ail-version)). Greedy decoding, a 74-token chat prompt, 96 new tokens, the
-model on the internal disk. Each ail-llm number is one of three runs; the range is given.
+## At a glance
 
-**Models:**
+GPU, generating text (decode):
 
-| name below | model | file |
+| model | file | ail-llm | other engine |
+|---|---|---|---|
+| 1.5B | MLX 4-bit | **96.0 to 96.8** | mlx-lm 83.0 |
+| 1.5B | Q4_K_M GGUF | **77.5 to 79.1** | llama.cpp 74.6 |
+| 7B | MLX 4-bit | **21.0 to 21.6** | mlx-lm 18.5 to 21.5 |
+| 7B | Q4_K_M GGUF | 18.8 | **llama.cpp 19.8 to 19.9** |
+
+GPU, reading the prompt:
+
+| model | file | ail-llm | other engine |
+|---|---|---|---|
+| 1.5B | MLX 4-bit | 327 to 468 | **mlx-lm 621** |
+| 1.5B | Q4_K_M GGUF | 77 to 78 | **llama.cpp 701** |
+| 7B | MLX 4-bit | 46 to 79 | **mlx-lm 88 to 90** |
+| 7B | Q4_K_M GGUF | 18 to 19 | **llama.cpp 52 to 117** |
+
+ail-llm generates faster on three of the four files and is 5% behind llama.cpp on the 7B
+GGUF file. The other engines read prompts faster on every file.
+
+## 1.5B model
+
+Qwen2.5-Coder-1.5B-Instruct. ail-llm's GPU rows use `--gpu-token stdh`.
+
+### 1.5B against mlx-lm (MLX 4-bit file)
+
+| GPU | ail-llm | mlx-lm |
 |---|---|---|
-| 1.5B MLX 4-bit | [Qwen2.5-Coder-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct) with the AIL LoRA of [ail-train](https://github.com/kksimp/ail-train) (PC run 1) merged, converted with `mlx_lm.convert` to 4 bits, group size 64, bf16 scales | an MLX model directory (not published) |
-| 1.5B Q4_K_M | [Qwen2.5-Coder-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF), the public base model, no training | `qwen2.5-coder-1.5b-instruct-q4_k_m.gguf` from Qwen's GGUF repository, 1,117,320,768 bytes |
+| decode | **96.0 to 96.8** | 83.0 |
+| prompt, 74 tokens | 327 to 356 | **621** (161 tokens) |
+| prompt, 792 tokens | 468 | not measured |
+| peak resident memory | 1.9 GB | **1.2 GB** |
 
-The other engines: [mlx-lm](https://github.com/ml-explore/mlx-lm) 0.32.2 on the same MLX
-directory; [llama.cpp](https://github.com/ggml-org/llama.cpp) 1.0.0 (Homebrew, build 12359,
-commit b1b770d90) on the same Q4_K_M file, `-ngl 99` for the GPU and `-ngl 0` for the CPU.
-They were timed on the same Mac with `./run.sh bench` (2026-11-29, median of three cold
-runs, a 161-token prompt, so their decode runs a little further into the context).
+ail-llm loads this file in 1.5 s, and its peak footprint (the memory the process owns) is
+1,154 to 1,163 MB.
 
-## GPU decode (`--gpu-token stdh`)
+### 1.5B against llama.cpp (Q4_K_M GGUF file)
 
-| engine | model | decode | prompt |
+| GPU | ail-llm | llama.cpp |
+|---|---|---|
+| decode | **77.5 to 79.1** | 74.6 |
+| prompt, 74 tokens | 77 to 78 | **701** (161 tokens) |
+| peak resident memory | **1.04 GB** | 2.1 GB |
+
+| CPU only | ail-llm, exact | ail-llm, `--act 8` | llama.cpp |
 |---|---|---|---|
-| **ail-llm** | 1.5B MLX 4-bit | **89.7 to 96.8 tok/s** | 94.9 to 95.6 tok/s |
-| mlx-lm | 1.5B MLX 4-bit | 83.0 tok/s | 621 tok/s |
-| **ail-llm** | 1.5B Q4_K_M | **74.8 to 77.3 tok/s** | 70.4 tok/s |
-| llama.cpp | 1.5B Q4_K_M | 74.6 tok/s | 701 tok/s |
+| decode | 24.4 to 24.7 | 35.1 to 35.3 | **47.2** |
+| prompt, 74 tokens | 38.6 to 39.2 | 96.9 to 100.0 | **100** (161 tokens) |
 
-`stdh` keeps the weights quantized on the device, dequantizes them in registers and
-multiplies with half-precision activations. It is not bit exact: its logits differ from the
-CPU exact path's by at most 0.021 (MLX) and 0.011 (GGUF), and it chose the same token as the
-exact path at 58 of 58 measured positions and gave the same tokens on every timed prompt.
-A decode token is 11.0 ms at position 64, 11.0 at 255 and 12.0 at 1023 (MLX).
+### 1.5B, ail-llm's CPU modes
 
-## CPU (no GPU)
+No other engine in this table: these are ail-llm's two CPU modes on both files.
 
-| engine | model | decode | prompt |
-|---|---|---|---|
-| ail-llm, exact | 1.5B MLX 4-bit | 44.9 tok/s | 74 tok/s |
-| ail-llm, `--act 8` | 1.5B MLX 4-bit | 50.2 tok/s | 144 to 149 tok/s |
-| ail-llm, exact | 1.5B Q4_K_M | 24.3 tok/s | 37.7 tok/s |
-| ail-llm, `--act 8` | 1.5B Q4_K_M | 33.9 tok/s | 57 tok/s |
-| llama.cpp | 1.5B Q4_K_M | 47.2 tok/s | 100 tok/s |
+| file | mode | decode | prompt, 74 tokens | prompt, 792 tokens |
+|---|---|---|---|---|
+| MLX 4-bit | exact | 45.4 to 46.1 | 61.5 to 73.6 | 66.2 to 67.4 |
+| MLX 4-bit | `--act 8` | 51.6 to 51.9 | 152.6 | 129.5 to 133.2 |
+| Q4_K_M GGUF | exact | 24.4 to 24.7 | 38.6 to 39.2 | 36.8 to 38.7 |
+| Q4_K_M GGUF | `--act 8` | 35.1 to 35.3 | 96.9 to 100.0 | 87.8 to 94.9 |
 
-"Exact" is the default path: the same tokens as the NumPy reference. `--act 8` is an
-opt-in mode with 8-bit activations (a rounding correction keeps the logits within about
-0.3 to 0.6 of the exact ones; not the same tokens on every prompt).
+On the CPU ail-llm reads the weights in place from the mapped file, so the memory it owns
+stays under 100 MB on this model.
 
-## Memory
+## 7B model
 
-| engine | model | peak resident size | peak footprint |
-|---|---|---|---|
-| ail-llm `stdh` (GPU) | 1.5B MLX 4-bit | 2,045 MB | 1,163 MB |
-| mlx-lm (GPU) | 1.5B MLX 4-bit | 1,209 MB | |
-| ail-llm `stdh` (GPU) | 1.5B Q4_K_M | 1,477 MB | 1,211 MB |
-| llama.cpp (GPU) | 1.5B Q4_K_M | 2,101 MB | |
-| llama.cpp (CPU) | 1.5B Q4_K_M | 2,836 MB | |
+Qwen2.5-Coder-7B-Instruct at 4 bits, which fills most of this 8 GB machine: 5 to 6.5 GB of
+swap is already in use before each run. ail-llm's GPU rows use `--gpu-token stdh`.
 
-Peak resident size counts the mapped model file; the footprint is the memory the process
-owns (`/usr/bin/time -l`). On the CPU ail-llm reads the weights in place from the mapped
-file, so its own footprint stays under 100 MB on this model (see
-[docs/REFERENCE.md](REFERENCE.md)).
+### 7B against mlx-lm (MLX 4-bit file)
+
+| GPU | ail-llm | mlx-lm |
+|---|---|---|
+| decode | **21.0 to 21.6** | 18.5 to 21.5 |
+| prompt, 74 tokens | 46 to 79 | **88 to 90** |
+| whole run, start to last token | 105 to 125 s | **10 to 12 s** |
+| peak memory footprint | **4.63 GB** | 4.77 GB |
+
+ail-llm's start is slow here: 31 to 33 s to copy the weights to the device, the rest
+compiling its GPU plan and checking the device against the CPU while the machine swaps.
+
+### 7B against llama.cpp (Q4_K_M GGUF file)
+
+| GPU | ail-llm | llama.cpp |
+|---|---|---|
+| decode | 18.8 | **19.8 to 19.9** |
+| prompt | 18 to 19 (74 tokens) | **52 to 117** (53 tokens, its own chat template) |
+| whole run, start to last token | 26 to 28 s | **4.5 to 17 s** |
+| peak memory footprint | **0.27 GB** | 0.33 GB |
+
+Both engines map the file, so neither owns a copy of the weights. Before ail-llm mapped
+them (`AIL_LLM_GPU_MAP=0`) the same run took 111 s and owned 4.89 GB.
+
+A 7B model on the CPU alone (ail-llm exact, MLX file, measured 2026-12-02): decode 10.2,
+prompt 5.0, 166 MB owned. `--act 8` does not fit in 8 GB at this size.
 
 ## Where it is behind
 
-- **Prompts on the GPU.** `stdh` feeds the prompt one token a step, so a prompt runs at
-  decode speed (70 to 96 tok/s) where llama.cpp reads 701 tok/s and mlx-lm 621. A batched
-  float prompt pass waits on AIL ([kksimp/ail#2091](https://github.com/kksimp/ail/issues/2091)).
-  The exact GPU forms (`std`, `std1`) batch prompts but decode slower.
-- **CPU decode.** On the Q4_K_M file the exact path runs at half llama.cpp's speed, and
-  the 8-bit mode at 72%. On the MLX file the exact path is 5% under llama.cpp's Q4_K_M
-  number (different files, so not a strict comparison).
-- **Memory on the MLX file with `stdh`**: more resident memory than mlx-lm.
-- **Breadth.** One architecture, no Windows build yet.
+- **Prompts on the GPU.** ail-llm reads a prompt at 327 to 468 tok/s on the MLX file, where
+  mlx-lm reads 621 and llama.cpp 701. Short prompts are slowest: a batch of 9 to 31 tokens
+  costs as much as 32. On GGUF files the GPU still reads the prompt one token a step, at
+  decode speed. Both wait on AIL ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
+- **Starting a 7B model.** 26 to 28 s on the GGUF file and 105 to 125 s on the MLX file,
+  against 5 to 17 s for the other engines. The MLX file's weights are still copied to the
+  device ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
+- **7B decode on the GGUF file.** 18.8 against llama.cpp's 19.8 to 19.9.
+- **CPU decode on GGUF files.** The exact mode runs at about half llama.cpp's speed and
+  `--act 8` at about three quarters.
+- **Memory on the MLX file on the GPU.** More resident memory than mlx-lm: an MLX matrix
+  is stored in several parts, which ail-llm copies once into one device buffer.
+- **Breadth.** One architecture (Qwen2), and no Windows build yet.
 
-## 7B
+## How it was measured
 
-Same M2, 2026-12-02 (1:09 to 2:11 PM ET): no other job, load average under 3, the model
-copied to the internal disk. The 8 GB machine already had 5 to 6.5 GB of swap in use before
-every run, since a 7B model at 4 bits fills most of its memory. ail-llm a948117 (the
-load-check limit of pull request 86; ef98c71 decodes the same) on AIL b40e6f8b1. A 74-token
-chat prompt (53 tokens with llama.cpp's own template), 48 new tokens, greedy, two runs each.
+**Machine.** Apple M2, 8 GB unified memory, macOS. Nothing else running: readings from a
+busy machine are never reported. Models on the internal disk.
+
+**Runs.** Greedy decoding, a 74-token chat prompt
+([tools/bench/chat-prompt.txt](../tools/bench/chat-prompt.txt)), 96 new tokens for the
+1.5B and 48 for the 7B, two runs each; a range gives both. The 792-token rows use a long
+prompt of the same kind. Memory is from `/usr/bin/time -l`: "maximum resident set size"
+counts the mapped model file, "peak memory footprint" is what the process owns.
+
+**ail-llm.** Commit 288ddae, built with AIL eae20bf9b (the code of seed
+`seed-2026.12.03a`, pinned in [.ail-version](../.ail-version)), measured 2026-12-03.
+
+**The other engines.** mlx-lm 0.32.2 and llama.cpp 1.0.0 (Homebrew, build 12359, commit
+b1b770d90; `-ngl 99` for the GPU, `-ngl 0` for the CPU). Their 1.5B rows are from
+2026-11-29 on the same Mac: the median of three cold runs with a 161-token prompt, so
+their decode runs a little further into the context. Their 7B rows were timed beside
+ail-llm's on 2026-12-03, two runs each, in fresh processes.
+
+**Models.**
 
 | name | model | file |
 |---|---|---|
+| 1.5B MLX 4-bit | [Qwen2.5-Coder-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct) with the AIL LoRA of [ail-train](https://github.com/kksimp/ail-train) (PC run 1) merged, converted with `mlx_lm.convert` to 4 bits, group size 64, bf16 scales | an MLX model directory (not published) |
+| 1.5B Q4_K_M | [Qwen2.5-Coder-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF), the public base model, no training | `qwen2.5-coder-1.5b-instruct-q4_k_m.gguf` from Qwen's GGUF repository, 1,117,320,768 bytes |
 | 7B MLX 4-bit | [Qwen2.5-Coder-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct) with ail-train's AIL LoRA (PC run 1, final) merged, 4 bits, group size 64 | MLX directory, 4,284,346,792 bytes (not published) |
 | 7B Q4_K_M | Qwen2.5-Coder-7B-Instruct with ail-train's AIL LoRA (PC run 3, final) merged | `model-Q4_K_M.gguf`, 4,683,073,536 bytes (not published) |
 
-| engine | model | decode | prompt | load | peak footprint |
-|---|---|---|---|---|---|
-| **ail-llm** `stdh` (GPU) | 7B MLX 4-bit | **21.9 to 22.0 tok/s** | 21.2 to 21.5 tok/s | 75 to 99 s | 4,634 MB |
-| mlx-lm 0.32.2 (GPU) | 7B MLX 4-bit | 18.6 (cold), 21.6 (warm) tok/s | 76.2 (cold), 10.0 (warm) tok/s | whole run 10.5 to 18 s | 4,660 to 4,743 MB |
-| **ail-llm** `stdh` (GPU) | 7B Q4_K_M | **19.3 to 19.4 tok/s** | 18.6 to 19.1 tok/s | 76 to 84 s | 4,893 MB |
-| llama.cpp 1.0.0 (GPU, `-ngl 99`) | 7B Q4_K_M | 17.3, 19.0 tok/s | 14.4 (cold), 33.8 (warm) tok/s | 1.8 to 4.1 s | 325 to 337 MB (weights mapped; resident 2.2 to 2.5 GB) |
-| ail-llm, exact (CPU) | 7B MLX 4-bit | 10.2 tok/s | 5.0 tok/s | 0.2 s | 166 MB |
+**The modes.**
 
-Behind on the 7B today:
-
-- **Load time.** ail-llm uploads the weights and compiles its GPU plan at start (28 to 39 s of
-  the load), then checks the device against the CPU; on this machine that is 75 to 99 s
-  against a few seconds for the other two (kksimp/ail issue 2119).
-- **Memory on the GPU.** ail-llm's GPU forms hold their own copy of the weights, so the
-  footprint is the model's size; llama.cpp maps the file and owns about 330 MB.
-- **Prompts on the GPU** go one token a step, as on the 1.5B.
-- `--act 8` on the CPU does not fit: it thrashes (1.7 tok/s) on this 8 GB machine.
-
-The full per-run table (load ms, wall time, resident size, the ids) is in the run log the
-numbers come from; the earlier 7B readings from a busy machine and the USB disk are not used.
+- `--gpu-token stdh` keeps the weights quantized on the device, dequantizes them in
+  registers and multiplies with half-precision activations. It is not bit exact: its
+  logits differ from the CPU exact path's by at most 0.021 (MLX) and 0.011 (GGUF). It chose
+  the same token as the exact path at 58 of 58 measured positions and gave the same tokens
+  on every timed prompt. A decode token takes 10.4 ms at position 64, 10.7 at 255 and 11.6
+  at 1023 (1.5B MLX).
+- **Exact** is the default CPU path: the same tokens as the NumPy reference.
+- `--act 8` is an opt-in CPU mode with 8-bit activations. A rounding correction keeps the
+  logits within about 0.3 to 0.6 of the exact ones; not the same tokens on every prompt.
 
 ## Reproduce
 
-The prompt of every table here is [tools/bench/chat-prompt.txt](../tools/bench/chat-prompt.txt)
-(224 bytes, no final newline; 74 tokens with `--chat`). The 1.5B rows generate 96 tokens,
-the 7B rows 48. Each run was wrapped in `/usr/bin/time -l` for the memory columns
-("maximum resident set size" and "peak memory footprint").
-
 ```sh
 ./run.sh build
-P="$(cat tools/bench/chat-prompt.txt)"
+P="$(cat tools/bench/chat-prompt.txt)"   # 224 bytes, no final newline; 74 tokens with --chat
 ./build/ail-llm MODEL_DIR "$P" -n 96 --chat --no-lookup --gpu-token stdh   # GPU, MLX directory
 ./build/ail-llm MODEL.gguf "$P" -n 96 --chat --no-lookup --gpu-token stdh  # GPU, GGUF file
 ./build/ail-llm MODEL_DIR "$P" -n 96 --chat --no-lookup                    # CPU, exact
@@ -134,11 +183,10 @@ llama-completion -m MODEL.gguf -p "$P" -n 96 --temp 0 -ngl 99 --no-warmup  # lla
 ./run.sh kernels MODEL_DIR --gpu-token stdh   # ms a token at positions 64, 255, 1023
 ```
 
-`./run.sh bench MODEL_DIR 96` is the script that timed the other engines' rows (2026-11-29,
-its own 161-token prompt, ail-llm without `--chat`); set `MLX_PY=...`,
+Wrap a run in `/usr/bin/time -l` for the memory rows. Timings go to standard error (load,
+prompt tok/s, first token, generated tok/s). `./run.sh bench MODEL_DIR 96` is the script
+that timed the other engines' 1.5B rows (its own 161-token prompt); set `MLX_PY=...`,
 `LLAMA_CLI=.../llama-completion` and `GGUF=...` for those engines.
 
-Timings go to standard error (load, prompt tok/s, first token, generated tok/s). Every run
-behind these tables, with its commit, AIL commit, prompt and the machine's state, is in
-[docs/REFERENCE.md](REFERENCE.md), next to the frozen reference column of 2026-11-29.
-
+Every timed run, with its commit, AIL commit, prompt and the machine's state, is logged in
+[REFERENCE.md](REFERENCE.md), next to the frozen reference column of 2026-11-29.
