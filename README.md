@@ -18,8 +18,8 @@ Against [mlx-lm](https://github.com/ml-explore/mlx-lm), MLX 4-bit files:
 |---|---|---|---|
 | Qwen2.5-Coder-1.5B | decode | **96.0 to 96.8** | 83.0 |
 | Qwen2.5-Coder-1.5B | prompt | 327 to 468 | **621** |
-| Qwen2.5-Coder-7B | decode | **21.0 to 21.6** | 18.5 to 21.5 |
-| Qwen2.5-Coder-7B | prompt | 46 to 79 | **88 to 90** |
+| Qwen2.5-Coder-7B | decode | **21.7 to 22.4** | 18.5 to 21.5 |
+| Qwen2.5-Coder-7B | prompt | 77 to 82 | **88 to 90** |
 
 Against [llama.cpp](https://github.com/ggml-org/llama.cpp), Q4_K_M GGUF files:
 
@@ -36,10 +36,11 @@ Peak memory on the GPU:
 |---|---|---|---|
 | Qwen2.5-Coder-1.5B | MLX 4-bit | 1.9 GB resident | **mlx-lm 1.2 GB** resident |
 | Qwen2.5-Coder-1.5B | Q4_K_M GGUF | **1.04 GB** resident | llama.cpp 2.1 GB resident |
-| Qwen2.5-Coder-7B | MLX 4-bit | **4.63 GB** owned | mlx-lm 4.77 GB owned |
+| Qwen2.5-Coder-7B | MLX 4-bit | **3.05 GB** owned | mlx-lm 4.77 GB owned |
 | Qwen2.5-Coder-7B | Q4_K_M GGUF | **0.27 GB** owned | llama.cpp 0.33 GB owned |
 
-The MLX models carry the AIL LoRA of [ail-train](https://github.com/kksimp/ail-train), as
+The 7B MLX row is with the directory passed once through `./run.sh align` (see
+[docs/USAGE.md](docs/USAGE.md)). The MLX models carry the AIL LoRA of [ail-train](https://github.com/kksimp/ail-train), as
 does the 7B GGUF file; the 1.5B GGUF file is the public base model. Exact files, commands,
 CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -48,9 +49,10 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **Prompts on the GPU:** 327 to 468 tok/s on the 1.5B MLX file against 621 and 701 for the
   other engines, and still one token a step on GGUF files
   ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
-- **Starting a 7B model:** 26 to 28 s on the GGUF file and 105 to 125 s on the MLX file,
-  against 5 to 17 s ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
-- **7B decode on the GGUF file:** 5% behind llama.cpp.
+- **Starting a 7B model:** 26 to 28 s on the GGUF file and 42 to 47 s on the MLX file after
+  `./run.sh align`, against 5 to 17 s ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
+- **7B decode on the GGUF file:** 5% behind llama.cpp
+  ([kksimp/ail#2171](https://github.com/kksimp/ail/issues/2171)).
 - **CPU decode on GGUF files:** about half llama.cpp's speed in the exact mode.
 - **Breadth:** one architecture (Qwen2), macOS and Linux only for now.
 

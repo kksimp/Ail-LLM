@@ -13,11 +13,17 @@
 #        20 u32 flags: 1 = made with the low-memory cache (`--kv f16`), whose
 #        keys and values are half precision here too; such a file serves
 #        only that mode; 2 = made in the 8-bit activation mode (`--act 8`),
-#        and serves only that mode
+#        and serves only that mode; 4 = made in the 16-bit activation mode;
+#        8 = made with the 8-bit cache (`--kv i8`, with 1 set too), and serves
+#        only that mode; bits 4 to 7 then hold the keys' form (`KV8_NAMES`),
+#        which must match too
 #   24   32 bytes: SHA-256 of model.safetensors
 #   56   positions x i32: the token ids
 #   then per layer: i64 `hash64` of the layer's data, then its keys and its
-#        values, each positions x w f64 (f16 with flag 1)
+#        values, each positions x w f64 (f16 with flag 1); with flag 8 instead
+#        an i64 hash and an i64 length, then per block: u32 positions, the
+#        block's `kh`, `ki`, `ks` and `vs`, each a u32 length and its bytes,
+#        then the values (positions x w i8, position after position)
 
 use std.file
 use std.hash
@@ -54,6 +60,8 @@ fn floats_le(xs List[float]) bytes
 
 ## One layer's data as it is stored: all keys, then all values.
 fn layer_bytes(bs List[ref KvBlock], w int) bytes
+    if not bs.is_empty() and bs[0].vi.len() > 0
+        return i8_layer_bytes(bs, w)
     mut out := List[u8]()
     for b in bs
         for x in b.k
@@ -66,6 +74,61 @@ fn layer_bytes(bs List[ref KvBlock], w int) bytes
             for j in 0..w
                 out.push_bytes(b.vh[j * VH_ROW + 2 * t..j * VH_ROW + 2 * t + 2])
     bytes.from_list(out)
+
+## One layer of an 8-bit cache as it is stored: per block its positions,
+## `kh`, `ki`, `ks` and `vs` with their lengths, then its values position after
+## position.
+fn i8_layer_bytes(bs List[ref KvBlock], w int) bytes
+    mut out := List[u8]()
+    for b in bs
+        n := i8_count(b, w)
+        out.push_u32_le(n)
+        for f in [b.kh, b.ki, b.ks, b.vs]
+            out.push_u32_le(f.len())
+            out.push_bytes(f)
+        for t in 0..n
+            for j in 0..w
+                out.push(b.vi[j * KV_BLOCK + t])
+    bytes.from_list(out)
+
+## The 8-bit blocks of `d[at..end]` (`i8_layer_bytes`), `w` numbers a
+## position.
+fn i8_layer_at(d bytes, at int, end int, w int) List[ref KvBlock] ! Fail
+    mut bs := List[ref KvBlock]()
+    mut p := at
+    while p < end
+        if p + 4 > end
+            return Fail(msg: "an 8-bit layer is cut short")
+        n := d.u32_le(p)
+        p += 4
+        mut f := List[bytes]()
+        for _i in 0..4
+            if p + 4 > end or p + 4 + d.u32_le(p) > end
+                return Fail(msg: "an 8-bit layer is cut short")
+            ln := d.u32_le(p)
+            f.push(d[p + 4..p + 4 + ln])
+            p += 4 + ln
+        if n < 1 or n > KV_BLOCK or p + n * w > end
+            return Fail(msg: "an 8-bit block is damaged")
+        mut vi := List[u8]()
+        for j in 0..w
+            for t in 0..KV_BLOCK
+                if t < n
+                    vi.push(d[p + t * w + j])
+                else
+                    vi.push_u8(0)
+        p += n * w
+        bs.push(ref KvBlock(
+            k: List[float](),
+            v: List[float](),
+            kh: f[0],
+            vh: b"",
+            ki: f[1],
+            ks: f[2],
+            vi: bytes.from_list(vi),
+            vs: f[3],
+        ))
+    bs
 
 ## The half-precision block of positions `p..e` of a layer whose keys start
 ## at `ks` and values at `vs` in `d`.
@@ -99,7 +162,8 @@ fn write_prefix(path str, id bytes, ids List[int], c Cache) ! fs.IoError
     head.push_u32_le(c.kv.len())
     head.push_u32_le(c.w)
     head.push_u32_le(c.pos)
-    head.push_u32_le((if c.f16 then 1 else 0) + (if c.act8 then 2 else 0) + (if c.act16 then 4 else 0))
+    flags := (if c.f16 then 1 else 0) + (if c.act8 then 2 else 0) + (if c.act16 then 4 else 0)
+    head.push_u32_le(flags + (if c.i8 then 8 + 16 * c.kv8 else 0))
     head.push_bytes(id)
     for t in ids
         head.push_i32_le(t)
@@ -108,6 +172,8 @@ fn write_prefix(path str, id bytes, ids List[int], c Cache) ! fs.IoError
         data := layer_bytes(bs, c.w)
         mut sum := List[u8]()
         sum.push_i64_le(hash.hash64(data))
+        if c.i8
+            sum.push_i64_le(data.len())
         w.write_bytes(bytes.from_list(sum))?
         w.write_bytes(data)?
     w.close()?
@@ -131,8 +197,14 @@ pub fn load_prefix(path str, id bytes, m Model) Prefix ! Fail
     if ((flags & 4) != 0) != m.act16
         how := if (flags & 4) != 0 then "with" else "without"
         return Fail(msg: "{path} was made {how} --act 16")
+    i8 := (flags & 8) != 0
+    if i8 != m.kv_i8
+        how := if i8 then "with" else "without"
+        return Fail(msg: "{path} was made {how} --kv i8; a prefix file serves only the cache mode it was made in")
+    if i8
+        return load_i8(path, d, n, w, (flags >> 4) & 15, m)
     f16 := (flags & 1) == 1
-    if f16 != m.kv_f16
+    if not i8 and f16 != m.kv_f16
         how := if f16 then "with" else "without"
         return Fail(msg: "{path} was made {how} --kv f16")
     sz := if f16 then 2 else 8
@@ -158,8 +230,43 @@ pub fn load_prefix(path str, id bytes, m Model) Prefix ! Fail
                     v: [d.f64_le(vs + 8 * i) for i in p * w..e * w],
                     kh: b"",
                     vh: b"",
+                    ki: b"",
+                    ks: b"",
+                    vi: b"",
+                    vs: b"",
                 ))
             p = e
+    c.pos = n
+    Prefix(ids: ids, cache: c)
+
+## `load_prefix` of an 8-bit file (`d`, `n` positions of `w` numbers) whose
+## keys have form `var`.
+fn load_i8(path str, d bytes, n int, w int, var int, m Model) Prefix ! Fail
+    if var != m.kv8
+        made := if var < KV8_NAMES.len() then KV8_NAMES[var] else "{var}"
+        return Fail(msg: "{path} was made with AIL_LLM_KV8={made}, this run uses {KV8_NAMES[m.kv8]}")
+    if d.len() < KV_HEAD + 4 * n
+        return Fail(msg: "{path} is cut short or damaged")
+    ids := [d.i32_le(KV_HEAD + 4 * i) for i in 0..n]
+    mut c := new_cache(m)
+    mut at := KV_HEAD + 4 * n
+    for li in 0..c.kv.len()
+        if at + 16 > d.len() or d.i64_le(at + 8) < 0 or at + 16 + d.i64_le(at + 8) > d.len()
+            return Fail(msg: "{path} is cut short or damaged")
+        end := at + 16 + d.i64_le(at + 8)
+        if hash.hash64(d[at + 16..end]) != d.i64_le(at)
+            return Fail(msg: "{path} is damaged (layer {li})")
+        bs := i8_layer_at(d, at + 16, end, w) else err
+            return Fail(msg: "{path}: {err.msg} (layer {li})")
+        mut got := 0
+        for b in bs
+            got += i8_count(b, w)
+        if got != n
+            return Fail(msg: "{path} is damaged (layer {li})")
+        c.kv[li] = bs
+        at = end
+    if at != d.len()
+        return Fail(msg: "{path} is cut short or damaged")
     c.pos = n
     Prefix(ids: ids, cache: c)
 
@@ -180,6 +287,7 @@ pub fn resume(m Model, mut c Cache, have List[int], ids List[int], stepwise bool
         w: 2,
         pos: 19,
         f16: false,
+        i8: false,
         act8: false,
         act16: false,
     )
