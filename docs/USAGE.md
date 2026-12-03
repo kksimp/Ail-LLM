@@ -352,8 +352,7 @@ weights are read in place from the mapped file. What is there:
   `sdot`); `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so the
   bits are the same either way. Prompt blocks and passes of several tokens go through the
   same calls with the tokens in lanes (the fold in token lanes): Q6_K in both modes, and
-  Q4_K with `--act 8` for runs of a multiple of four tokens (other counts take the
-  runtime's padded path, which gave wrong sums under load on the M2, kksimp/ail#2116).
+  Q4_K with `--act 8`.
   Exact-mode Q4_K blocks keep the block kernels.
 - **F32** norms and biases.
 - The architecture `qwen2` (the decoder this program runs).
