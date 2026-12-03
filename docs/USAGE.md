@@ -109,7 +109,9 @@ matrix is copied to the device (the load line says so). `./run.sh align MODEL_DI
 `model.safetensors` once with the header padded by up to 15 spaces, which the format allows
 and other readers accept. It writes the new file beside the old one (so it needs the file's
 size in free disk space for a moment) and renames it over the old one. Saved prompt caches
-of the model stop matching, because they are keyed by the file's hash.
+of the model stop matching, because they are keyed by the file's hash. `./run.sh align MODEL_DIR OUT_DIR` writes the
+aligned model to a new directory instead (the small files copied beside it) and leaves
+MODEL_DIR as it is.
 
 `--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
 `src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the
@@ -350,7 +352,7 @@ A model can be one GGUF file in place of a model directory, in every command:
 ./run.sh FILE.gguf "Write hello world in AIL" --chat
 ./run.sh serve FILE.gguf
 ./run.sh gguf FILE.gguf            # print the metadata and the tensors by type
-./run.sh align MODEL_DIR           # MLX directory: pad the weight file's header so the GPU can map it (below)
+./run.sh align MODEL_DIR [OUT_DIR] # MLX directory: pad the weight file's header so the GPU can map it (below)
 tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
 ```
 
