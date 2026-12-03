@@ -42,6 +42,13 @@ pub struct Model
     ## bytes. Its numbers are its own: the same on every machine and for a
     ## token alone or in a block, but not those of the exact cache.
     pub kv_f16 bool
+    ## The 8-bit KV cache (`--kv i8`, kv8.ail): keys and values as 8-bit
+    ## integers with a scale per position and KV head, from their
+    ## half-precision numbers, so `kv_f16` is on too (the GPU forms, which
+    ## have no 8-bit cache, keep half precision on the device). Its numbers
+    ## are its own, as `kv_f16`'s are, and the same for a token alone or in a
+    ## block.
+    pub kv_i8 bool = false
     ## The 8-bit activation mode is on (`set_act8`).
     pub act8 bool
     ## What passes of a few tokens cost on this machine, timed while drafting
@@ -86,16 +93,25 @@ KV_BLOCK := 16
 ## that one appends to it.
 ##
 ## A cache keeps either `k` and `v`, or, in the low-memory mode, `kh` and `vh`
-## as little-endian half-precision numbers (the other pair stays empty). `kh`
-## has the layout of `k`. `vh` is by feature: for each of the `w` values, the
-## `KV_BLOCK` positions' numbers side by side (zero where there is no position
-## yet), so that a head's output is one `dot_f16_le` of the positions' weights
-## per feature.
+## as little-endian half-precision numbers, or in the 8-bit mode `ki`, `ks`,
+## `vi` and `vs` (kv8.ail); the other fields stay empty. `kh` has the layout
+## of `k`. `vh` is by feature: for each of the `w` values, the `KV_BLOCK`
+## positions' numbers side by side (zero where there is no position yet), so
+## that a head's output is one `dot_f16_le` of the positions' weights per
+## feature.
 pub struct KvBlock
     k List[float]
     v List[float]
     kh bytes
     vh bytes
+    ## The 8-bit keys, one byte a number in the layout of `k`, and their
+    ## scales, an `f32` per position and KV head (`4 * (t * n_kv + h)`).
+    ki bytes
+    ks bytes
+    ## The 8-bit values by feature as `vh` (`KV_BLOCK` bytes a feature), and
+    ## their scales as `ks`.
+    vi bytes
+    vs bytes
 
 ## The KV cache of one generation: per layer, `pos` positions of `w = n_kv * hd`
 ## keys and values, in blocks of `KV_BLOCK` positions.
@@ -105,6 +121,8 @@ pub struct Cache
     pub pos int
     ## Keys and values are half precision (`Model.kv_f16`).
     pub f16 bool
+    ## Keys and values are 8-bit (`Model.kv_i8`).
+    pub i8 bool
     ## Filled in the 8-bit activation mode (`Model.act8`).
     pub act8 bool
     ## Filled in the 16-bit activation mode (`Model.act16`).
@@ -116,13 +134,14 @@ pub fn new_cache(m Model) Cache
         w: m.cfg.n_kv * m.cfg.hd,
         pos: 0,
         f16: m.kv_f16,
+        i8: m.kv_i8,
         act8: m.act8,
         act16: m.act16,
     )
 
 ## A half-precision block of `w` values a position: `kh` and the bytes of `vh`.
 fn f16_block(kh bytes, vh bytes) ref KvBlock
-    ref KvBlock(k: List[float](), v: List[float](), kh: kh, vh: vh)
+    ref KvBlock(k: List[float](), v: List[float](), kh: kh, vh: vh, ki: b"", ks: b"", vi: b"", vs: b"")
 
 ## Bytes per feature in `vh`: `KV_BLOCK` half-precision numbers.
 VH_ROW := 2 * KV_BLOCK
@@ -155,7 +174,16 @@ fn kv_push(mut bs List[ref KvBlock], k List[float], v List[float], w int, f16 bo
         f16_push(b, k, v, b.kh.len() / (2 * w))
         return
     if bs.is_empty() or bs[bs.len() - 1].k.len() == KV_BLOCK * w
-        bs.push(ref KvBlock(k: List[float](), v: List[float](), kh: b"", vh: b""))
+        bs.push(ref KvBlock(
+            k: List[float](),
+            v: List[float](),
+            kh: b"",
+            vh: b"",
+            ki: b"",
+            ks: b"",
+            vi: b"",
+            vs: b"",
+        ))
     b := bs[bs.len() - 1]
     b.k.extend(k)
     b.v.extend(v)
@@ -199,13 +227,24 @@ fn kv_push_all(
         b.vh = bytes.from_list(vh)
         i += n
 
-## A new block holding the first `n` positions of `b`. In `vh` the later
-## positions keep their numbers: they are not read (`head_out` gives them the
-## weight zero) and the next push writes over them.
+## A new block holding the first `n` positions of `b`. In `vh` (and `vi`) the
+## later positions keep their numbers: they are not read (`head_out` gives
+## them the weight zero) and the next push writes over them.
 fn block_head(b ref KvBlock, n int, w int) ref KvBlock
     if b.vh.len() > 0
         return f16_block(b.kh[0..2 * n * w], b.vh)
-    ref KvBlock(k: b.k[0..n * w], v: b.v[0..n * w], kh: b"", vh: b"")
+    if b.vi.len() > 0
+        return i8_head(b, n, w)
+    ref KvBlock(
+        k: b.k[0..n * w],
+        v: b.v[0..n * w],
+        kh: b"",
+        vh: b"",
+        ki: b"",
+        ks: b"",
+        vi: b"",
+        vs: b"",
+    )
 
 ## Cuts the cache back to its first `n` positions.
 pub fn truncate(mut c Cache, n int)
@@ -963,8 +1002,11 @@ PASS_TASK_HEADS := 2
 ## (`heads16`); off, `head_out`'s loops. The two give the same bits.
 ATT_KERNELS := true
 
-## One query head's attention over positions `0..n`.
+## One query head's attention over positions `0..n` (`head_out8` for an
+## 8-bit cache).
 fn head_out(q List[float], bs List[ref KvBlock], n int, h int, rep int, nkv int, hd int) List[float]
+    if bs[0].vi.len() > 0
+        return head_out8(q, bs, n, h, rep, nkv, hd)
     kvh := h / rep
     scale := 1.0 / hd.to_float().sqrt()
     qb := h * hd
@@ -1052,7 +1094,7 @@ fn layer_fwd(
     v := qkv[2]
     rope(mut q, cfg.n_heads, cfg.hd, cs, sn)
     rope(mut k, cfg.n_kv, cfg.hd, cs, sn)
-    kv_push(mut kv, k, v, cfg.n_kv * cfg.hd, m.kv_f16)
+    kv_add1(mut kv, k, v, m)
     att := attention(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd)
     o := matvec(m.d, l.o, m.bf, fit(att, l.o.cols))
     x2 := [x[i] + o[i] for i in 0..cfg.dim]
@@ -1179,13 +1221,7 @@ fn layer_fwd_multi(
         mut j1 := j0 + 1
         while j1 < nt and owner[j1] == owner[j0]
             j1 += 1
-        kv_push_all(
-            mut caches[owner[j0]].kv[li],
-            ks[j0..j1],
-            qkv[2][j0..j1],
-            cfg.n_kv * cfg.hd,
-            m.kv_f16,
-        )
+        kv_add(mut caches[owner[j0]].kv[li], ks[j0..j1], qkv[2][j0..j1], m)
         j0 = j1
     t = lap(mut ns, ST_KV, t)
     nh := cfg.n_heads

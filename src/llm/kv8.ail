@@ -1,0 +1,365 @@
+# The 8-bit KV cache (`--kv i8`): keys and values as 8-bit integers with an
+# `f32` scale per position and KV head, read by integer dots. Half the bytes of
+# the half-precision cache (`--kv f16`), which is a quarter of the exact one's.
+#
+# The loops here define the numbers; kernels that replace them (AIL issue
+# 2148) must give the same bits, so every rounding is stated.
+#
+# Writing (`q8_head`), for the `hd` numbers of one KV head at one position:
+#   1. each number is rounded to half precision (nearest, ties to even, as
+#      `push_f16_le`), so the 8-bit form is a function of the f16 cache's
+#      numbers;
+#   2. `m` is the largest magnitude of those; the scale is `s = f32(m) / 127`,
+#      an `f32` division (correctly rounded), or 1.0 when `m` is 0 or not
+#      finite (then every integer is 0);
+#   3. each integer is `f32(x) / s` (an `f32` division), rounded to the
+#      nearest integer with halves away from zero, then held to -127..127.
+# Every position is written once, when it is pushed, from its own numbers
+# only: a token in a block and alone write the same bytes, a cut cache
+# (`truncate`) keeps exactly the bytes of its positions, and caches may share
+# full blocks as they do in the other modes.
+#
+# Reading one query head (`head_out8`), all in `float` (f64), in this order:
+#   1. the query's `hd` numbers are rounded to 16-bit integers by their
+#      largest magnitude `mq`: `sq = mq / 32767.0`, `qi = round(q / sq)` (halves
+#      away from zero, held to -32767..32767); `sq = 1.0` and every `qi` 0 when
+#      `mq` is 0 or not finite;
+#   2. the score of position `t` is `((sq * sk) * d) * scale`, `d` the exact
+#      integer sum of `qi * ki` over the head (`sk` the key's scale widened
+#      from `f32`, `scale = 1 / sqrt(hd)`); `sq * sk` is exact in f64;
+#   3. the weights are `head_out`'s softmax: the largest score subtracted,
+#      `exp`, the sum in position order, each `exp` divided by the sum;
+#   4. per block, `u[t] = weight[t] * sv[t]` (one f64 product, `sv` the value's
+#      scale), 0.0 past the positions attended; `mu` the largest `u`; a block
+#      whose `mu` is 0.0 adds nothing; else `sw = mu / 32767.0`,
+#      `wi[t] = round(u[t] / sw)` as for the query, and each output feature `i`
+#      gets `out[i] += sw * e`, `e` the exact integer sum of `wi[t] * vi[t][i]`
+#      over the block's 16 positions; blocks are added in position order.
+# The 16-bit integers are read as a signed high byte and an unsigned low byte
+# (`x = 256 * hi + lo`), so each integer sum is `256 * dot_i8 + dot_u8i8`.
+
+## The largest magnitude of an 8-bit number of the cache.
+Q8_MAX := 127
+
+## The largest magnitude of a 16-bit query or weight.
+Q16_MAX := 32767
+
+## `x` rounded to the nearest integer, halves away from zero, held to
+## `-lim..lim`; 0 for a NaN.
+fn round_to(x float, lim int) int
+    r := x.round()
+    if r.is_nan()
+        return 0
+    if r >= lim.to_float()
+        return lim
+    if r <= (-lim).to_float()
+        return -lim
+    r.to_int()
+
+## Appends to `qs` the 8-bit form of the `hd` numbers `xs[at..at + hd]` (each
+## first rounded to half precision) and returns its scale, an `f32` value.
+fn q8_head(mut qs List[u8], xs List[float], at int, hd int) float
+    mut h := List[u8]()
+    for j in at..at + hd
+        h.push_f16_le(xs[j])
+    x := bytes.from_list(h).f16s_le(0, hd)
+    mut mx := 0.0
+    for v in x
+        if v.abs() > mx
+            mx = v.abs()
+    if mx == 0.0 or not mx.is_finite()
+        for _j in 0..hd
+            qs.push_i8(0)
+        return 1.0
+    s := mx.to_f32() / 127.0
+    for v in x
+        qs.push_i8(round_to((v.to_f32() / s).to_float(), Q8_MAX))
+    s.to_float()
+
+## An empty 8-bit block for `w` numbers a position: `vi` holds zeros.
+fn i8_block(w int) ref KvBlock
+    mut z := List[u8]()
+    for _i in 0..w * KV_BLOCK
+        z.push_u8(0)
+    ref KvBlock(
+        k: List[float](),
+        v: List[float](),
+        kh: b"",
+        vh: b"",
+        ki: b"",
+        ks: b"",
+        vi: bytes.from_list(z),
+        vs: b"",
+    )
+
+## Appends the keys `ks` and values `vs` of positions in turn (`nkv * hd`
+## numbers each) to a layer's 8-bit blocks, each block built once for the
+## positions it takes.
+fn i8_push_all(
+    mut bs List[ref KvBlock],
+    ks List[List[float]],
+    vs List[List[float]],
+    nkv int,
+    hd int,
+)
+    w := nkv * hd
+    mut i := 0
+    while i < ks.len()
+        if bs.is_empty() or bs[bs.len() - 1].ki.len() == KV_BLOCK * w
+            bs.push(i8_block(w))
+        b := bs[bs.len() - 1]
+        t0 := b.ki.len() / w
+        n := (KV_BLOCK - t0).min(ks.len() - i)
+        mut ki := List[u8]()
+        ki.push_bytes(b.ki)
+        mut ksc := List[u8]()
+        ksc.push_bytes(b.ks)
+        mut vsc := List[u8]()
+        vsc.push_bytes(b.vs)
+        # The new positions' values, position after position.
+        mut vq := List[u8]()
+        for t in i..i + n
+            for h in 0..nkv
+                ksc.push_f32_le(q8_head(mut ki, ks[t], h * hd, hd))
+                vsc.push_f32_le(q8_head(mut vq, vs[t], h * hd, hd))
+        mut vi := List[u8]()
+        for j in 0..w
+            vi.push_bytes(b.vi[j * KV_BLOCK..j * KV_BLOCK + t0])
+            for r in 0..n
+                vi.push(vq[r * w + j])
+            vi.push_bytes(b.vi[j * KV_BLOCK + t0 + n..(j + 1) * KV_BLOCK])
+        b.ki = bytes.from_list(ki)
+        b.ks = bytes.from_list(ksc)
+        b.vi = bytes.from_list(vi)
+        b.vs = bytes.from_list(vsc)
+        i += n
+
+## `block_head` of an 8-bit block: its first `n` positions.
+fn i8_head(b ref KvBlock, n int, w int) ref KvBlock
+    per := b.ks.len() / (b.ki.len() / w)
+    ref KvBlock(
+        k: List[float](),
+        v: List[float](),
+        kh: b"",
+        vh: b"",
+        ki: b.ki[0..n * w],
+        ks: b.ks[0..n * per],
+        vi: b.vi,
+        vs: b.vs[0..n * per],
+    )
+
+## Appends the keys `ks` and values `vs` of positions in turn to a layer's
+## blocks in the cache form of model `m`.
+fn kv_add(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], m Model)
+    if m.kv_i8
+        i8_push_all(mut bs, ks, vs, m.cfg.n_kv, m.cfg.hd)
+        return
+    kv_push_all(mut bs, ks, vs, m.cfg.n_kv * m.cfg.hd, m.kv_f16)
+
+## `kv_add` of one position.
+fn kv_add1(mut bs List[ref KvBlock], k List[float], v List[float], m Model)
+    if m.kv_i8
+        i8_push_all(mut bs, [k], [v], m.cfg.n_kv, m.cfg.hd)
+        return
+    kv_push(mut bs, k, v, m.cfg.n_kv * m.cfg.hd, m.kv_f16)
+
+## The query head at `q[qb..qb + hd]` as 16-bit integers, and their scale.
+fn q16_head(q List[float], qb int, hd int)(List[int], float)
+    mut mx := 0.0
+    for j in qb..qb + hd
+        if q[j].abs() > mx
+            mx = q[j].abs()
+    if mx == 0.0 or not mx.is_finite()
+        return ([0 for _j in 0..hd], 1.0)
+    s := mx / 32767.0
+    ([round_to(q[j] / s, Q16_MAX) for j in qb..qb + hd], s)
+
+## 16-bit integers as their high bytes (signed) and low bytes (unsigned):
+## `x = 256 * hi + lo`.
+fn split16(xs List[int])(bytes, bytes)
+    mut hi := List[u8]()
+    mut lo := List[u8]()
+    for x in xs
+        hi.push_i8(x >> 8)
+        lo.push_u8(x & 255)
+    (bytes.from_list(hi), bytes.from_list(lo))
+
+## One query head's attention over positions `0..n` of an 8-bit cache: the
+## numbers of the file's header.
+fn head_out8(q List[float], bs List[ref KvBlock], n int, h int, rep int, nkv int, hd int) List[float]
+    kvh := h / rep
+    scale := 1.0 / hd.to_float().sqrt()
+    nb := (n + KV_BLOCK - 1) / KV_BLOCK
+    qi, sq := q16_head(q, h * hd, hd)
+    qh, ql := split16(qi)
+    mut sc := List[float]()
+    for j in 0..nb
+        b := bs[j]
+        for t in 0..KV_BLOCK.min(n - j * KV_BLOCK)
+            r := t * nkv + kvh
+            kb := r * hd
+            d := 256 * qh.dot_i8(b.ki[kb..kb + hd]) + ql.dot_u8i8(b.ki[kb..kb + hd])
+            sc.push(sq * b.ks.f32_le(4 * r) * d.to_float() * scale)
+    mut mx := -1.0e300
+    for s in sc
+        if s > mx
+            mx = s
+    mut sum := 0.0
+    for t in 0..n
+        e := (sc[t] - mx).exp()
+        sc[t] = e
+        sum += e
+    mut out := [0.0 for _i in 0..hd]
+    mut u := [0.0 for _t in 0..KV_BLOCK]
+    for j in 0..nb
+        b := bs[j]
+        nj := KV_BLOCK.min(n - j * KV_BLOCK)
+        mut mu := 0.0
+        for t in 0..KV_BLOCK
+            u[t] = 0.0
+            if t < nj
+                u[t] = sc[j * KV_BLOCK + t] / sum * b.vs.f32_le(4 * (t * nkv + kvh))
+            if u[t] > mu
+                mu = u[t]
+        if mu == 0.0
+            continue
+        sw := mu / 32767.0
+        wh, wl := split16([round_to(u[t] / sw, Q16_MAX) for t in 0..KV_BLOCK])
+        for i in 0..hd
+            rb := (kvh * hd + i) * KV_BLOCK
+            e := 256 * wh.dot_i8(b.vi[rb..rb + KV_BLOCK]) + wl.dot_u8i8(b.vi[rb..rb + KV_BLOCK])
+            out[i] += sw * e.to_float()
+    out
+
+## The bytes a cache's blocks hold (a block two caches share counted in each).
+pub fn kv_bytes(c Cache) int
+    mut n := 0
+    for bs in c.kv
+        for b in bs
+            n += 8 * (b.k.len() + b.v.len()) + b.kh.len() + b.vh.len()
+            n += b.ki.len() + b.ks.len() + b.vi.len() + b.vs.len()
+    n
+
+## The half-precision value of `x`, widened back.
+fn f16_of(x float) float
+    mut b := List[u8]()
+    b.push_f16_le(x)
+    bytes.from_list(b).f16_le(0)
+
+## Every number of a head comes back from its 8-bit form within half a step
+## of its half-precision value, the largest exactly (127 steps), and a zero
+## head is zeros with the scale 1.0.
+@test fn q8_round_trip_within_half_a_step()
+    hd := 64
+    for k in 0..5
+        xs := [(0.37 * (i + 11 * k).to_float()).sin() * (1.0 + k.to_float() * 7.0) for i in 0..2 * hd]
+        for h in 0..2
+            mut qs := List[u8]()
+            s := q8_head(mut qs, xs, h * hd, hd)
+            b := bytes.from_list(qs)
+            assert_eq(b.len(), hd)
+            mut top := 0
+            mut big := 0.0
+            for j in 0..hd
+                x := f16_of(xs[h * hd + j])
+                assert((x - s * b.i8(j).to_float()).abs() <= 0.5000001 * s)
+                top = top.max(b.i8(j).abs())
+                big = big.max(x.abs())
+            assert_eq(top, Q8_MAX)
+            assert((s - big / 127.0).abs() <= s * 0.0000001)
+    mut qs := List[u8]()
+    assert_eq(q8_head(mut qs, [0.0 for _i in 0..8], 0, 8), 1.0)
+    assert_eq(bytes.from_list(qs), bytes.from_list([0.to_u8() for _i in 0..8]))
+    # The query's 16-bit form and its split bytes.
+    qi, sq := q16_head([3.0, -1.0, 0.0, 0.75], 0, 4)
+    assert_eq(qi, [32767, -10922, 0, 8192])
+    assert_eq(sq, 3.0 / 32767.0)
+    xs16 := [32767, -16384, -1, 255, -32767]
+    hi, lo := split16(xs16)
+    for j in 0..xs16.len()
+        assert_eq(256 * hi.i8(j) + lo.u8(j), xs16[j])
+    assert_eq(round_to(2.5, 127), 3)
+    assert_eq(round_to(-2.5, 127), -3)
+    assert_eq(round_to(400.0, 127), 127)
+    assert_eq(round_to(float.NAN, 127), 0)
+
+## Pushed one by one or together, cut into a block with stale values behind,
+## the 8-bit blocks hold the same bytes; their attention stays near the
+## half-precision cache's; and the task paths of `attention` give
+## `head_out8`'s bits.
+@test fn i8_blocks_and_attention()
+    nkv := 2
+    hd := 24
+    w := nkv * hd
+    rep := 2
+    nh := nkv * rep
+    ks := [[(0.017 * (t * w + i).to_float()).cos() * 3.0 for i in 0..w] for t in 0..150]
+    vs := [[(0.023 * (t * w + i).to_float()).sin() - 0.25 for i in 0..w] for t in 0..150]
+    mut a := List[ref KvBlock]()
+    mut b := List[ref KvBlock]()
+    mut f := List[ref KvBlock]()
+    for t in 0..20
+        i8_push_all(mut a, [ks[t]], [vs[t]], nkv, hd)
+        kv_push(mut f, ks[t], vs[t], w, true)
+    i8_push_all(mut b, ks[0..20], vs[0..20], nkv, hd)
+    a[1] = block_head(a[1], 2, w)
+    b[1] = block_head(b[1], 2, w)
+    f[1] = block_head(f[1], 2, w)
+    for t in 18..150
+        i8_push_all(mut a, [ks[t]], [vs[t]], nkv, hd)
+        kv_push(mut f, ks[t], vs[t], w, true)
+    i8_push_all(mut b, ks[18..150], vs[18..150], nkv, hd)
+    assert_eq(a.len(), b.len())
+    for i in 0..a.len()
+        assert_eq(a[i].ki, b[i].ki)
+        assert_eq(a[i].ks, b[i].ks)
+        assert_eq(a[i].vi, b[i].vi)
+        assert_eq(a[i].vs, b[i].vs)
+        assert(a[i].kh.len() == 0 and a[i].vh.len() == 0)
+    q := [(0.31 * i.to_float()).sin() * 2.0 for i in 0..nh * hd]
+    for n in [1, 16, 17, 33, 129, 150]
+        want := [head_out8(q, a, n, h, rep, nkv, hd) for h in 0..nh].flatten()
+        near := [head_out(q, f, n, h, rep, nkv, hd) for h in 0..nh].flatten()
+        got := attention(q, a, n, nh, nkv, hd)
+        for i in 0..want.len()
+            assert_eq("{got[i]}", "{want[i]}")
+            assert((want[i] - near[i]).abs() < 0.1)
+        for g in 1..3
+            tasks := [att_task(q, a, n, k, g, nh, nkv, hd) for k in 0..att_tasks(a, nh, nkv, g)].flatten()
+            for i in 0..want.len()
+                assert_eq("{tasks[i]}", "{want[i]}")
+
+## A model in the 8-bit mode gives a token the same hidden state one step at
+## a time, in passes and in a block, and the caches hold the same bytes; a
+## cache cut back and fed again equals a fresh one.
+@test fn i8_token_in_a_block_equals_alone()
+    mut m := test_model32(64, 2, 4, 2, 128, 96)
+    m.kv_i8 = true
+    toks := [5 + (7 * t) % 90 for t in 0..40]
+    mut c1 := new_cache(m)
+    mut alone := List[List[float]]()
+    for t in toks
+        alone.push(step_hidden(m, mut c1, t))
+    mut c2 := new_cache(m)
+    block := prefill_hidden(m, mut c2, toks)
+    mut c3 := new_cache(m)
+    mut passes := List[List[float]]()
+    mut i := 0
+    while i < toks.len()
+        e := (i + steps_max(m.act8)).min(toks.len())
+        passes.extend(steps_hidden(m, mut c3, toks[i..e]))
+        i = e
+    for t in 0..toks.len()
+        assert(same_bits(block[t], alone[t]))
+        assert(same_bits(passes[t], alone[t]))
+    for li in 0..m.cfg.n_layers
+        for j in 0..c1.kv[li].len()
+            assert_eq(c1.kv[li][j].ki, c2.kv[li][j].ki)
+            assert_eq(c1.kv[li][j].vi, c2.kv[li][j].vi)
+            assert_eq(c1.kv[li][j].vs, c3.kv[li][j].vs)
+    assert(kv_bytes(c1) > 0)
+    truncate(mut c1, 21)
+    x := step_hidden(m, mut c1, 77)
+    mut c4 := new_cache(m)
+    _ := prefill_hidden(m, mut c4, toks[0..21])
+    assert(same_bits(x, step_hidden(m, mut c4, 77)))
