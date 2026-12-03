@@ -10,6 +10,7 @@
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
+#   ./run.sh chat                          the chat window (std.app; builds the app host on first use)
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
 #   ./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]  drafts on against --no-lookup, 14 editor prompts
 #   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
@@ -63,6 +64,23 @@ case "$cmd" in
     build)
         build
         echo "built $exe" >&2
+        ;;
+    chat)
+        # The chat window (src/chat_main.ail): a std.app program that starts this build's
+        # `serve`. The host that draws the window comes with AIL (tools/app-host).
+        build
+        ail="$(ail_bin)"
+        root="$(dirname "$ail")"
+        chat=build/ail-llm-chat
+        if [ ! -x "$chat" ] || [ -n "$(find src/chat src/chat_main.ail -newer "$chat" 2>/dev/null | head -1)" ] || [ .ail-version -nt "$chat" ]; then
+            env -u AIL_ACCEL "$ail" build src/chat_main.ail -o "$chat" >&2
+        fi
+        case "$(uname -s)" in
+            Darwin) "$root/tools/app-host/macos/run.sh" >&2 ;;
+            Linux) "$root/tools/app-host/linux/run.sh" >&2 ;;
+        esac
+        shift
+        AIL_ROOT="$root" exec "$chat" --engine "$PWD/$exe" --ail "$ail" "$@"
         ;;
     draftbench)
         build
