@@ -26,6 +26,26 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
 
+a33f871 (AIL eae20bf9b, the code of seed `seed-2026.12.03a`: the float batched product of
+std.gpu.55 in the float forms' prompt, the matrices from the mapped file, std.gpu.54; main
+e3c5a3b's CPU code) is the Mac run of 2026-12-03 (11:28 to 11:50 AM ET), no gate, load under
+3 before each run, two runs each, beside 372308e's build on AIL ee765bab5; the same tokens on
+every path. MLX 1.5B, 74-token prompt: `stdh` prompt 327 to 356 tok/s (114.2 before), decode
+96.0 to 96.8, load 1.5 s (2.8 s), upload and compile 148 to 190 ms (1,450); `stdf` prompt 303
+to 320, decode 62.8; `std` 73 and 25.0; CPU exact 61.5 to 73.6 and 45.4 to 46.1, `--act 8`
+152.6 and 51.6 to 51.9. 792-token prompt: `stdh` prompt 468.1 (95.6 to 95.8), decode 88.6 to
+89.7; `stdf` 237; CPU exact 66.2 to 67.4 and 39.3, `--act 8` 129.5 to 133.2 and 44.0 to 44.3.
+Peak footprint of `stdh` 1,154 to 1,163 MB (1,292), resident 1.9 GB (2.05).
+`kernels` in `stdh`: the step 10.42, 10.66 and 11.56 ms at positions 64, 255 and 1023; prompt
+batches of 16, 64 and 128 tokens at 193, 476 and 492 tok/s; a checked pass of 2, 4 and 8
+tokens 33.1, 33.6 and 34.5 ms; the batched prompt's last logits 2.4e-4 of the largest from
+the exact path (5.7e-3 with the integer batches). Q4_K_M GGUF file: `stdh` 76.7 to 78.3
+prompt (a step a token) and 77.5 to 79.1 decode at 74 tokens, 74.1 to 75.4 and 73.2 to 74.3
+at 792; with the file mapped the upload is 13 to 37 ms (1,550), resident 1.04 GB (2.2), peak
+footprint 1,129 MB (1,210). CPU on the GGUF file: exact 38.6 to 39.2 and 24.4 to 24.7,
+`--act 8` 96.9 to 100.0 and 35.1 to 35.3 at 74 tokens; 36.8 to 38.7 and 21.8 to 22.7, 87.8
+to 94.9 and 31.3 to 31.4 at 792.
+
 62449b9 (AIL ee765bab5, the code of seed `seed-2026.12.02d`; the float forms' prompts in
 batches) is the Mac run of 2026-12-02 (8:01 to 8:27 PM ET), no gate, load under 3.5, two runs
 each, beside main baad325 built on AIL b40e6f8b1, the same tokens on every path of both. MLX
