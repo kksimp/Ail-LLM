@@ -26,6 +26,16 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | - |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | - |
 
+708f24d (`align MODEL_DIR OUT_DIR`) on the 7B is the Mac run of 2026-12-03 (2:56 to 3:12 PM ET),
+quiet, internal disk, 5 to 7 GB of swap in use. The 7B MLX directory aligned (header padded by
+8 bytes): `stdh` upload 16.1 and 10.6 s (31 to 33 unaligned), load 46.6 and 42.1 s (101 to
+122), peak footprint 3,046 MB (4,626), decode 22.4 and 21.7 (21.0 to 21.6), prompt 81.6 and
+77.1, the same ids; the stacked matrices are still copied (kksimp/ail issue 2145). The 7B
+Q4_K_M file, `kernels --gpu-token stdh`: the step 54.2, 63.1 and 58.7 ms at positions 64, 255
+and 1023; a layer's jobs 2,054 µs, of which gate_up 986 and down 673; the head 5.7 ms; the
+weight jobs read at 77 to 83 GB/s (kksimp/ail issue 2171); a pass of 2, 4 and 8 tokens 109,
+222 and 445 ms (a step a token); prompts 17 to 18 tok/s.
+
 20d2152 (main 7358b25 with opt-in float drafts and `ail-llm align`, AIL eae20bf9b) is the Mac
 run of 2026-12-03 (1:48 to 1:52 PM ET), load under 3 before each run, MLX 1.5B, `--chat -n
 100`, lookup on, the same ids with and without drafts on every prompt. `stdh` decode without
