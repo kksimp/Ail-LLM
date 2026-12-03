@@ -71,6 +71,33 @@ fn gate_up_block(m Model, l Layer, b int, bx BlockX) List[List[float]]
     u := row_block(m.d, l.up, m.bf, b, bx)
     [swiglu_row(g[i], u[i]) for i in 0..g.len()]
 
+# Where a prompt block's time goes (`AIL_LLM_TIME_PROMPT=1`): slots of the
+# list `layer_block` adds nanoseconds to. An empty list times nothing.
+TM_NORM := 0
+TM_QKV := 1
+TM_KV := 2
+TM_ATT := 3
+TM_O := 4
+TM_FFN := 5
+TM_DOWN := 6
+TM_PACK := 7
+TM_PACK_DOWN := 8
+TM_SLOTS := 9
+
+## Adds the time since `t0` to slot `i` of `tm` (nothing when `tm` is empty)
+## and returns the time now.
+fn tmark(mut tm List[int], i int, t0 int) int
+    if tm.is_empty()
+        return t0
+    t := time.mono_ns()
+    tm[i] = tm[i] + (t - t0)
+    t
+
+## The line `AIL_LLM_TIME_PROMPT=1` prints for the blocks of a prompt.
+fn tm_line(tm List[int], ntok int) str
+    ms := [v / 1000000 for v in tm]
+    "prompt blocks, {ntok} tokens, ms: norms and adds {ms[TM_NORM]}, q/k/v products {ms[TM_QKV]}, rope and cache {ms[TM_KV]}, attention {ms[TM_ATT]}, o product {ms[TM_O]}, gate/up and activation {ms[TM_FFN]}, down product {ms[TM_DOWN]}; beside them, packing once more: layer input {ms[TM_PACK]} (packed 3 + 1 + 2 times in the products above), down input {ms[TM_PACK_DOWN]} (once)"
+
 ## One layer over a block of `nt` tokens at positions `pos..pos + nt`; the
 ## block's keys and values are appended to the layer's cache.
 fn layer_block(
@@ -81,11 +108,15 @@ fn layer_block(
     pos int,
     cs List[List[float]],
     sn List[List[float]],
+    mut tm List[int],
 ) List[List[float]]
     cfg := m.cfg
     nt := x[0].len()
+    mut t0 := time.mono_ns()
     h := rms_cols(x, l.ln1, cfg.eps)
+    t0 = tmark(mut tm, TM_NORM, t0)
     qkv := matmuls(m.d, [l.q, l.k, l.v], m.bf, h)
+    t0 = tmark(mut tm, TM_QKV, t0)
     mut q := qkv[0]
     mut k := qkv[1]
     v := qkv[2]
@@ -93,6 +124,7 @@ fn layer_block(
     rope_cols(mut k, cfg.n_kv, cfg.hd, cs, sn)
     kv_push_all(mut kv, transpose(k), transpose(v), cfg.n_kv * cfg.hd, m.kv_f16)
     qt := transpose(q)
+    t0 = tmark(mut tm, TM_KV, t0)
     # A block has tasks enough for the pool: one a KV head and token, reading
     # each key once for every pair of its query heads.
     g := cfg.n_heads / cfg.n_kv
@@ -102,23 +134,42 @@ fn layer_block(
         for j in 0..nt * nk
     ]
     att := transpose([heads[t * nk..(t + 1) * nk].flatten() for t in 0..nt])
+    t0 = tmark(mut tm, TM_ATT, t0)
     o := matmul(m.d, l.o, m.bf, att)
+    t0 = tmark(mut tm, TM_O, t0)
     x2 := add_cols(x, o)
     h2 := rms_cols(x2, l.ln2, cfg.eps)
+    t0 = tmark(mut tm, TM_NORM, t0)
     a := ffn_act(m, l, h2)
+    t0 = tmark(mut tm, TM_FFN, t0)
     dn := matmul(m.d, l.down, m.bf, a)
-    add_cols(x2, dn)
+    t0 = tmark(mut tm, TM_DOWN, t0)
+    y := add_cols(x2, dn)
+    t0 = tmark(mut tm, TM_NORM, t0)
+    if not tm.is_empty() and l.q.fmt != FMT_MLX
+        # Beside the layer, not part of it: what packing costs, once for an
+        # input of the layer's width and once for down's.
+        _pq := gpacks(h, l.q)
+        t0 = tmark(mut tm, TM_PACK, t0)
+        _pd := gpacks(a, l.down)
+        _t := tmark(mut tm, TM_PACK_DOWN, t0)
+    y
 
 ## Feeds `toks` at positions `c.pos..` through every layer together and returns
 ## the last hidden state of every feature and token (`x[f][t]`).
 fn prefill_block(m Model, mut c Cache, toks List[int]) List[List[float]]
+    mut off := List[int]()
+    prefill_block_tm(m, mut c, toks, mut off)
+
+## `prefill_block`, adding each stage's time to `tm` unless it is empty.
+fn prefill_block_tm(m Model, mut c Cache, toks List[int], mut tm List[int]) List[List[float]]
     pos := c.pos
     nt := toks.len()
     cs := [[((pos + t).to_float() * f).cos() for t in 0..nt] for f in m.inv_freq]
     sn := [[((pos + t).to_float() * f).sin() for t in 0..nt] for f in m.inv_freq]
     mut x := transpose([dequant_row(m.d, m.embed, m.bf, tok) for tok in toks])
     for li in 0..m.cfg.n_layers
-        x = layer_block(m, m.layers[li], x, mut c.kv[li], pos, cs, sn)
+        x = layer_block(m, m.layers[li], x, mut c.kv[li], pos, cs, sn, mut tm)
     c.pos += nt
     x
 
@@ -153,8 +204,9 @@ fn prefill_block_last(m Model, mut c Cache, toks List[int], last bool) List[floa
     cs := [[((pos + t).to_float() * f).cos() for t in 0..nt] for f in m.inv_freq]
     sn := [[((pos + t).to_float() * f).sin() for t in 0..nt] for f in m.inv_freq]
     mut x := transpose([dequant_row(m.d, m.embed, m.bf, tok) for tok in toks])
+    mut off := List[int]()
     for li in 0..nl - 1
-        x = layer_block(m, m.layers[li], x, mut c.kv[li], pos, cs, sn)
+        x = layer_block(m, m.layers[li], x, mut c.kv[li], pos, cs, sn, mut off)
     l := m.layers[nl - 1]
     c.pos += nt
     if not last
@@ -267,6 +319,10 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
     pm := feed_max(m)
     cm := chunk_max(m)
     mut out := List[List[float]]()
+    mut tm := List[int]()
+    if (env.get("AIL_LLM_TIME_PROMPT") else "") == "1"
+        tm = [0 for _s in 0..TM_SLOTS]
+    mut timed := 0
     mut i := 0
     while i < n
         left := n - i
@@ -281,7 +337,8 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
                 if end == n
                     out = [h]
             else
-                x := prefill_block(m, mut c, toks[i..end])
+                x := prefill_block_tm(m, mut c, toks[i..end], mut tm)
+                timed += end - i
                 out = [[xf[end - i - 1] for xf in x]]
             i = end
         else
@@ -292,6 +349,8 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
             else
                 out = [hs.last() else []]
             i = end
+    if timed > 0 and not tm.is_empty()
+        io.eprint(tm_line(tm, timed))
     out
 
 ## Feeds `toks` (at least one) at `c.pos..` and returns every token's last
