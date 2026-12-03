@@ -14,6 +14,7 @@ fn usage(why str) never
                               [--memo FILE [--memo-trust]] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact]
                               [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh] [--bf16-fold kernel|ail]
                               [--helper MODEL_DIR [--helper-k K] [--helper-p P] [--helper-threads N] [--helper-act 8|exact] [--helper-head N] [--threads N] [--helper-force]]
+                              [--gate]
                ail-llm replay MODEL_DIR PROMPT --out "IDS" [--no-resync] [--trace] [options as above]
                ail-llm tokenize MODEL_DIR|FILE.gguf TEXT_FILE
                ail-llm gguf FILE.gguf
@@ -25,6 +26,8 @@ fn usage(why str) never
                ail-llm glue MODEL_DIR [--act 8] [--at N] [REPS]
                ail-llm shape MODEL_DIR [--variants "t128 tw+fuse a8 a16l ..."] [ROUNDS] [REPS]
                ail-llm picks MODEL_DIR PROMPT [-n N] [--chat] [--act 8] [--reps R]
+               ail-llm gate MODEL_DIR FILE.ail [plain|gate|reprompt|verify] [N] [AIL_COMMAND]
+               ail-llm closure AIL_COMMAND FILE.ail...
         MODEL_DIR may be a GGUF file (Q4_0, Q8_0, Q2_K to Q6_K) wherever it appears.
         Greedy unless --sample or a sampling flag is given; then the values not given
         come from the model's generation_config.json. --temp 0 is greedy.
@@ -376,6 +379,27 @@ fn batch_cmd(args List[str])
                 io.eprint("stream {s} of {w}: DIFFERENT ids {b.ids[s].join(" ")}")
         io.eprint("streams {w} | alone: {total} tok in {alone} ms ({rate(total, alone)} tok/s) | together: {total} tok in {b.ms} ms ({rate(total, b.ms)} tok/s, {b.passes} passes) | {same} of {w} streams same ids")
 
+## `ail-llm gate MODEL_DIR FILE.ail [MODE] [N] [AIL]`: completes the last
+## function of an AIL file with the checker gate, plainly, or with a re-prompt
+## (`llm.gate_run`). The `ail` command is `llm.find_ail`'s when not given.
+fn gate_cmd(args List[str])
+    if args.len() < 3
+        usage("gate takes MODEL_DIR FILE.ail [plain|gate|reprompt|verify] [N] [AIL_COMMAND]")
+    mode := if args.len() > 3 then args[3] else "gate"
+    if not ["plain", "gate", "reprompt", "verify"].contains(mode)
+        usage("gate mode is plain, gate, reprompt or verify")
+    n := if args.len() > 4 then int_arg("N", args[4]) else 120
+    ail := if args.len() > 5 then args[5] else ail_command()
+    lines := llm.gate_run(args[1], args[2], mode, n, ail, 2) else err
+        fail(err.msg)
+    for line in lines
+        print(line)
+
+## The `ail` command the checker gate runs (`llm.find_ail`), or the reason
+## there is none.
+fn ail_command() str
+    llm.find_ail() else fail("the checker gate cannot find `ail`: set AIL_LLM_AIL=/path/to/ail, or run through ./run.sh, which clones the pinned AIL into .ail-src")
+
 fn rate(n int, ms int) str
     if ms <= 0
         return "-"
@@ -522,6 +546,10 @@ struct Args
     ## `--threads N`: the main model's workers when a helper takes the
     ## others (0: every core).
     threads int
+    ## `--gate`: the checker gate (llm/gate.ail) on the CPU decode path, and
+    ## the `ail` command it runs (`gate_args`).
+    gate bool
+    gate_ail str
 
 fn num_arg(flag str, v str) float
     v.to_float() else usage("bad {flag} {v}")
@@ -581,6 +609,8 @@ fn parse_args(args List[str]) Args
         helper_head: 0,
         helper_force: false,
         threads: 0,
+        gate: false,
+        gate_ail: "",
     )
     mut i := 1
     while i < args.len()
@@ -724,6 +754,8 @@ fn parse_args(args List[str]) Args
             a.quiet = true
         elif f == "--helper-force"
             a.helper_force = true
+        elif f == "--gate"
+            a.gate = true
         elif f == "--stepwise"
             a.stepwise = true
         elif f == "--sample"
@@ -742,6 +774,81 @@ fn parse_args(args List[str]) Args
     if a.memo_trust and a.memo == ""
         usage("--memo-trust needs --memo FILE")
     a
+
+## `--gate` decodes greedily on the CPU in a loop of its own: sampling is
+## refused, drafts, memos and the helper are dropped with one line on
+## standard error, and the `ail` command is found before the model loads.
+fn gate_args(a0 Args) Args
+    if not a0.gate
+        return a0
+    s := sample_opts(a0)
+    if s.temp > 0.0 or s.repeat_penalty != 1.0
+        usage("--gate decodes greedily: it takes no sampling flags but --temp 0")
+    mut a := a0
+    if a.memo != ""
+        or a.helper != ""
+        or not a.draft.is_empty()
+        or not a.draft_files.is_empty()
+        or a.template != ""
+        or a.schema != ""
+        io.eprint("--gate: drafts, memos and the helper are not used in this mode")
+    a.memo = ""
+    a.memo_trust = false
+    a.helper = ""
+    a.draft = []
+    a.draft_files = []
+    a.template = ""
+    a.schema = ""
+    a.gate_ail = ail_command()
+    a
+
+## The AIL text a gated output continues: the prompt without `--chat` (with
+## `--ids`, its tokens' text), nothing with it (the output is then checked as
+## a program of its own).
+fn gate_code(a Args, tk llm.Tokenizer) str
+    if a.chat
+        return ""
+    if not a.ids.is_empty()
+        mut b := List[u8]()
+        for t in a.ids
+            b.extend(llm.token_bytes(tk, t))
+        return bytes.from_list(b).text()
+    a.prompt
+
+## Removes the file `p`, if it is there.
+fn drop_file(p str)
+    fs.remove(p) else
+        return
+
+## Generation with the checker gate (`--gate`, llm/gate.ail) after the
+## prompt's `logits`: greedy on the CPU, each finished line checked as part of
+## the program `gate_code` starts. The output is printed whole at the end,
+## since a repair may change an earlier line, then the summary lines.
+fn gate_mode(
+    a Args,
+    m llm.Model,
+    mut c llm.Cache,
+    tk llm.Tokenizer,
+    ids List[int],
+    logits List[float],
+    o llm.GenOpts,
+    load_ms int,
+    pre_ms int,
+    first_ms int,
+)
+    gopts := llm.cli_gate_opts(a.gate_ail, o.max_tokens, o.eos, o.stops)
+    mut st := llm.new_gate_stats()
+    g := llm.generate_gated(m, mut c, tk, ids, logits, gate_code(a, tk), gopts, mut st) else err
+        drop_file(gopts.tmp)
+        fail(err.msg)
+    drop_file(gopts.tmp)
+    if not a.quiet
+        print(g.text)
+    io.eprint("load {load_ms} ms | prompt {ids.len()} tok in {pre_ms} ms ({rate(ids.len(), pre_ms)} tok/s) | first token at {first_ms} ms | generated {g.ids.len()} tok in {g.ms} ms ({rate(g.ids.len(), g.ms)} tok/s) | end {g.finish.name()} | checker gate ({a.gate_ail})")
+    for line in llm.gate_report(st)
+        io.eprint(line)
+    io.eprint("prompt ids {ids.join(" ")}")
+    io.eprint("ids {g.ids.join(" ")}")
 
 ## The sampling settings: greedy, unless sampling was asked for; then the
 ## model's defaults with the flags given on top, and a seed from the clock
@@ -766,10 +873,10 @@ fn sample_opts(a Args) llm.SampleOpts
     o
 
 ## `--gpu-head greedy` gives the same tokens: greedy picks with no penalty,
-## and no logits written out.
+## no logits written out, and no checker gate (a ban needs the next best).
 fn greedy_head_ok(a Args) bool
     s := sample_opts(a)
-    s.temp <= 0.0 and s.repeat_penalty == 1.0 and a.logits_file == ""
+    s.temp <= 0.0 and s.repeat_penalty == 1.0 and a.logits_file == "" and not a.gate
 
 fn show(quiet bool, piece bytes) bool
     if not quiet
@@ -875,6 +982,8 @@ fn token_mode(
         or a.template != ""
         or a.schema != ""
         io.eprint("--gpu-token: prefix files, memos and drafts are not used in this mode")
+    if a.gate
+        io.eprint("--gpu-token: the checker gate (--gate) is not used in this mode; decoding goes on without it")
     mut o := llm.gen_opts(m, a.dir, a.n)
     o.sample = sample_opts(a)
     o.stops = llm.StopRules(strs: a.stops, line: a.stop_line, block: a.stop_block)
@@ -974,9 +1083,18 @@ fn main()
     if args.len() > 0 and args[0] == "batch"
         batch_cmd(args)
         return
+    if args.len() > 2 and args[0] == "closure"
+        lines := llm.closure_survey(args[1], args[2..]) else err
+            fail(err.msg)
+        for line in lines
+            print(line)
+        return
+    if args.len() > 0 and args[0] == "gate"
+        gate_cmd(args)
+        return
     if args.len() > 0 and args[0] == "serve"
         serve.run(args)
-    a := parse_args(args)
+    a := gate_args(parse_args(args))
     dir := a.dir
     t0 := time.mono_ns()
     mut m := llm.load(dir) else err
@@ -990,7 +1108,7 @@ fn main()
     if a.gpu_layers != ""
         io.eprint(llm.use_gpu_layers(mut m, a.gpu_layers))
     if a.gpu_head.starts_with("greedy") and not greedy_head_ok(a)
-        io.eprint("--gpu-head greedy computes only the largest logit: it needs greedy decoding with no repeat penalty and no --logits; the head stays on the CPU")
+        io.eprint("--gpu-head greedy computes only the largest logit: it needs greedy decoding with no repeat penalty, no --logits and no --gate; the head stays on the CPU")
     elif a.gpu_head != ""
         io.eprint(llm.use_gpu_head(mut m, a.gpu_head))
     if a.gpu_token != ""
@@ -1064,6 +1182,9 @@ fn main()
     if a.logits_file != ""
         fs.write_text(a.logits_file, logits.join("\n")) else err
             fail("cannot write {a.logits_file}: {err}")
+    if a.gate
+        gate_mode(a, m, mut c, tk, ids, logits, o, load_ms, pre_ms, first_ms)
+        return
     quiet := a.quiet
     # The helper reads the prompt first (timed apart: a prefill of its own).
     mut helper_ms := 0

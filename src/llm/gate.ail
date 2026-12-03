@@ -1,0 +1,739 @@
+# The checker gate (docs/GATE.md): while AIL code is generated, each finished
+# line is checked by `ail check`. The unfinished program is closed with `todo`
+# holes first, so the checker reads it as a whole program. An error on the
+# line just written is repaired at once, with the KV cache kept:
+#
+# - the compiler's own fix, when the diagnostic carries one, is spliced in:
+#   the cache is cut back to the first changed token and the corrected text is
+#   fed as forced tokens, a few a pass, with no head but the last;
+# - else the cache is cut back to the token at the start of the error's span
+#   and that token is banned at that position; decoding goes on from there.
+#
+# The rule is a function of the tokens before it, so the output is the same on
+# every machine. It is an opt-in mode (`--gate` on the command line's CPU
+# decode path, and `ail-llm gate` for measuring it): the output differs from
+# plain greedy decoding exactly where the checker found an error.
+
+## The `ail` command the gate runs: `AIL_LLM_AIL`, else `AIL` (the AIL
+## `run.sh` builds with when it is set), else the pinned AIL that `run.sh`
+## clones into `.ail-src` (the working directory is the repository's root
+## under `run.sh`), else `ail` on the `PATH`. `none` when none of them is a
+## program `proc.run` can start.
+pub fn find_ail() str?
+    for name in ["AIL_LLM_AIL", "AIL"]
+        v := env.get(name) else ""
+        if v != ""
+            return proc.which(v)
+    if fs.exists(".ail-src/ail")
+        return proc.which(path.abs(".ail-src/ail"))
+    proc.which("ail")
+
+## One edit of a compiler fix: `text` replaces the span. Lines and columns
+## count from 1; the end column is the first one after the span.
+struct Edit
+    line int
+    col int
+    end_line int
+    end_col int
+    text str
+
+## One error of `ail check --json`, with the edits of its first certain fix.
+pub struct Diag
+    pub rule str
+    pub line int
+    pub col int
+    pub message str
+    pub help str
+    edits List[Edit]
+
+## What the gate needs.
+pub struct GateOpts
+    ## The `ail` command.
+    pub ail str
+    ## A scratch file the closed program is written to for each check.
+    pub tmp str
+    pub max_tokens int
+    pub eos List[int]
+    pub stops StopRules
+    ## false: check and count only (plain greedy decoding).
+    pub repair bool
+    ## Repairs of one line, at most; then the line stands and is counted.
+    pub max_repairs int
+    ## Bans of one generation, at most.
+    pub max_bans int
+    ## A name not found is an error to act on. Off, it is taken for a function
+    ## still to be declared further down.
+    pub strict_names bool
+
+## What a gated generation did. A plain decode of `n` tokens is `n` steps.
+pub struct GateStats
+    ## One-token passes over the weights.
+    pub steps int
+    ## Passes that fed forced tokens (2 to `steps_max` each) and their tokens.
+    pub lane_passes int
+    pub lane_tokens int
+    ## Heads computed again from a kept hidden state (a ban with no token to feed).
+    pub heads int
+    pub checks int
+    pub check_ms int
+    ## Prefixes not checked (an open bracket or string).
+    pub skipped int
+    ## Lines that had an error when finished, before any repair.
+    pub bad_lines int
+    pub spliced int
+    pub banned int
+    ## Lines left with their error after `max_repairs`, or with `repair` off.
+    pub stood int
+    ## Tokens decoded and then cut by a repair.
+    pub discarded int
+    ## Errors of the finished text, on generated lines.
+    pub final_errors int
+    pub log List[str]
+
+pub fn new_gate_stats() GateStats
+    GateStats(
+        steps: 0,
+        lane_passes: 0,
+        lane_tokens: 0,
+        heads: 0,
+        checks: 0,
+        check_ms: 0,
+        skipped: 0,
+        bad_lines: 0,
+        spliced: 0,
+        banned: 0,
+        stood: 0,
+        discarded: 0,
+        final_errors: 0,
+        log: [],
+    )
+
+## Rules that fire on a prefix only because the rest is not written yet (a
+## later method of an `impl`, a block still open, an empty literal typed by a
+## later line): never a reason to repair.
+PENDING := [
+    "trait.impl.3",
+    "lex.block.1",
+    "type.coll.13",
+    "err.use.2",
+    "trait.decl.1",
+    "expr.hole.1",
+]
+
+fn int_of(d Json, key str) int
+    (d.num(key) else 0.0).to_int()
+
+fn diag_of(d Json) Diag?
+    if (d.str("severity") else "") != "error"
+        return none
+    mut edits := List[Edit]()
+    for f in d.arr("fixes") else []
+        if not f.flag("certain", false) or not edits.is_empty()
+            continue
+        for e in f.arr("edits") else []
+            edits.push(Edit(
+                line: int_of(e, "line"),
+                col: int_of(e, "col"),
+                end_line: int_of(e, "end_line"),
+                end_col: int_of(e, "end_col"),
+                text: e.str("text") else "",
+            ))
+    Diag(
+        rule: d.str("rule") else "",
+        line: int_of(d, "line"),
+        col: int_of(d, "col"),
+        message: d.str("message") else "",
+        help: d.str("help") else "",
+        edits: edits,
+    )
+
+## The errors `ail check` reports for program `text` (its diagnostics are the
+## JSON lines of its standard error).
+pub fn check_program(ail str, tmp str, text str) List[Diag] ! Fail
+    fs.write_text(tmp, text) else err
+        return Fail(msg: "cannot write {tmp}: {err}")
+    r := proc.run(ail, ["check", "--json", "--no-tests", tmp]) else err
+        return Fail(msg: "cannot run {ail}: {err}")
+    mut out := List[Diag]()
+    for d in parse_json_lines(r.err)
+        if g := diag_of(d)
+            out.push(g)
+    out
+
+## The bracket depth and the multi-line string state after `line`.
+fn scan_line(line str, depth int, triple bool)(int, bool)
+    cs := line.chars()
+    n := cs.len()
+    mut d := depth
+    mut t := triple
+    mut i := 0
+    while i < n
+        c := cs[i]
+        q3 := c == '"' and i + 2 < n and cs[i + 1] == '"' and cs[i + 2] == '"'
+        if t
+            if q3
+                t = false
+                i += 3
+            else
+                i += 1
+            continue
+        if c == '#'
+            break
+        if q3
+            t = true
+            i += 3
+            continue
+        if c == '"'
+            i += 1
+            while i < n and cs[i] != '"'
+                if cs[i] == '\\'
+                    i += 1
+                i += 1
+            i += 1
+            continue
+        if c == '\''
+            i += if i + 1 < n and cs[i + 1] == '\\' then 4 else 3
+            continue
+        if c == '(' or c == '[' or c == '{'
+            d += 1
+        elif c == ')' or c == ']' or c == '}'
+            d -= 1
+        i += 1
+    (d, t)
+
+## An open block: its header's indent and what closes it. Kind 0 takes a
+## `todo`, 1 (a `match`) an arm `_ => todo`, 2 (fields, variants, signatures,
+## a `match` that has its `_` arm) nothing, 3 is an `impl` (methods).
+struct Open
+    indent int
+    kind int
+
+fn first_word(body str) str
+    mut b := body
+    while b.starts_with("@") and b.contains(" ")
+        b = b.split(" ", 2)[1]
+    b = b.strip_prefix("pub ") else b
+    (b.split(" ").first() else "").split("(").first() else ""
+
+fn block_kind(body str) int
+    w := first_word(body)
+    if w == "struct" or w == "enum" or w == "trait"
+        return 2
+    if w == "impl"
+        return 3
+    if w == "match" or body.contains("= match ") or body.contains("return match ")
+        return 1
+    0
+
+HEADERS := [
+    "fn",
+    "if",
+    "elif",
+    "else",
+    "for",
+    "while",
+    "match",
+    "struct",
+    "enum",
+    "trait",
+    "impl",
+    "par",
+    "with",
+    "unsafe",
+    "test",
+]
+
+## Whether `body`, the last line so far, is a header whose block is still to
+## come. `parent` is the kind of the block it is in, -1 at the top.
+fn opens_block(body str, parent int) bool
+    w := first_word(body)
+    if parent == 2
+        return false
+    if parent == 3
+        return w == "fn"
+    if w.starts_with("@")
+        return false
+    if body.ends_with("=>") or body.ends_with(" else") or body.ends_with(" else err")
+        return true
+    if body.contains(" then ")
+        return false
+    if HEADERS.contains(w)
+        return true
+    body.contains("= if ") or body.contains("= match ") or body.contains("return match ")
+
+## `text` (whole lines of an unfinished AIL program) closed so that the
+## checker can read it: a `todo` in every block still open, `_ => todo` in an
+## open `match`, a `main` when there is none. `none` when a bracket or a
+## multi-line string is open: such a prefix is not checked.
+##
+## The last line may be its block's value or a statement with more to come,
+## and the two need different closures: with `tail`, a `todo` follows it in its
+## block; without, the block ends with it. An error is real only when both
+## closures report it (`first_error`).
+pub fn close_prefix(text str, tail bool) str?
+    mut depth := 0
+    mut triple := false
+    mut stack := List[Open]()
+    mut last := ""
+    mut last_indent := -1
+    mut has_main := false
+    for line in text.split("\n")
+        logical := depth == 0 and not triple
+        d, t := scan_line(line, depth, triple)
+        depth = d
+        triple = t
+        if not logical
+            continue
+        body := line.trim()
+        if body.is_empty() or body.starts_with("#")
+            continue
+        indent := line.len() - line.trim_start().len()
+        if last_indent >= 0 and indent > last_indent
+            stack.push(Open(indent: last_indent, kind: block_kind(last)))
+        while not stack.is_empty() and stack[stack.len() - 1].indent >= indent
+            stack = stack[..stack.len() - 1]
+        if body.starts_with("_ =>") and not stack.is_empty() and stack[stack.len() - 1].kind == 1
+            stack[stack.len() - 1].kind = 2
+        if indent == 0 and (body.starts_with("fn main(") or body.starts_with("pub fn main("))
+            has_main = true
+        last = body
+        last_indent = indent
+    if depth != 0 or triple
+        return none
+    mut header := false
+    if last_indent >= 0
+        parent := if stack.is_empty() then -1 else stack[stack.len() - 1].kind
+        if opens_block(last, parent)
+            stack.push(Open(indent: last_indent, kind: block_kind(last)))
+            header = true
+    mut out := [text.trim_end()]
+    mut i := stack.len() - 1
+    while i >= 0
+        o := stack[i]
+        pad := " ".repeat(o.indent + 4)
+        if o.kind == 0 and (tail or (header and i == stack.len() - 1))
+            out.push("{pad}todo")
+        elif o.kind == 1
+            out.push("{pad}_ => todo")
+        i -= 1
+    if not has_main
+        out.push("")
+        out.push("fn main()")
+        out.push("    todo")
+    out.push("")
+    out.join("\n")
+
+## The index of the first of `ls` that is largest, the ids in `banned` left out.
+fn argmax_without(ls List[float], banned List[int]) int
+    if banned.is_empty()
+        return argmax(ls)
+    mut best := -1
+    for i in 0..ls.len()
+        if (best < 0 or ls[i] > ls[best]) and not banned.contains(i)
+            best = i
+    best
+
+## The byte offset where line `line` (from 1) of `t` starts, or -1.
+fn line_start(t bytes, line int) int
+    mut at := 0
+    mut k := 1
+    while k < line
+        nl := t[at..].find(b"\n") else return -1
+        at += nl + 1
+        k += 1
+    at
+
+## The byte after the last newline of `t[from..]`, or -1 when it has none.
+fn last_line_end(t List[u8], from int) int
+    mut i := t.len()
+    while i > from
+        if t[i - 1] == 10
+            return i
+        i -= 1
+    -1
+
+## The state of a gated generation: the output's tokens, where each starts in
+## the output's bytes, and the hidden state after each one the cache holds.
+struct Gated
+    out List[int]
+    offs List[int]
+    text List[u8]
+    hs List[List[float]]
+    ## Tokens banned at an output position.
+    bans Map[int, List[int]]
+    ## The output's bytes before this are checked, or stand.
+    checked int
+    repairs int
+
+## The token of `g.out` that holds byte `at` of the output.
+fn Gated.token_at(self, at int) int
+    mut j := self.out.len() - 1
+    while j > 0 and self.offs[j] > at
+        j -= 1
+    j
+
+## Cuts the output back to its first `j` tokens.
+fn Gated.cut(mut self, j int)
+    self.text = self.text[..self.offs[j]]
+    self.out = self.out[..j]
+    self.offs = self.offs[..j]
+    if self.hs.len() > j
+        self.hs = self.hs[..j]
+    for p in self.bans.keys()
+        if p > j
+            self.bans.remove(p)
+    e := last_line_end(self.text, 0)
+    self.checked = self.checked.min(if e < 0 then 0 else e)
+
+## Whether the type a message names first (in backquotes) is declared in the
+## program: its methods may be declared further down.
+fn own_type(prog bytes, message str) bool
+    parts := message.split("`")
+    if parts.len() < 2
+        return false
+    name := parts[1].split("[")[0]
+    text := prog.text()
+    text.contains("struct {name}") or text.contains("enum {name}") or text.contains("trait {name}")
+
+## What `first_error` found: `found` is false when the lines pass or the
+## prefix cannot be checked (`skipped`); else `d` at byte `at` of the output.
+struct CheckHit
+    found bool
+    skipped bool
+    d Diag
+    at int
+    prog bytes
+
+fn no_hit(skipped bool) CheckHit
+    CheckHit(
+        found: false,
+        skipped: skipped,
+        d: Diag(rule: "", line: 0, col: 0, message: "", help: "", edits: []),
+        at: 0,
+        prog: b"",
+    )
+
+## Checks `text`, whole lines of an unfinished program whose first `code_len`
+## bytes are not the output's, and gives the first error to act on in the
+## output's bytes `from..end`: one that both closures of `close_prefix` report.
+fn first_error(o GateOpts, mut st GateStats, text str, code_len int, from int, end int) CheckHit ! Fail
+    closed := close_prefix(text, true) else return no_hit(true)
+    t0 := time.mono_ns()
+    ds := check_program(o.ail, o.tmp, closed)?
+    st.checks += 1
+    prog := closed.to_bytes()
+    mut hit := no_hit(false)
+    if a := actionable(ds, prog, code_len, from, end, o.strict_names)
+        other := close_prefix(text, false) else closed
+        mut both := other == closed
+        if not both
+            st.checks += 1
+            for d in check_program(o.ail, o.tmp, other)?
+                if d.rule == a.0.rule and d.line == a.0.line and d.col == a.0.col
+                    both = true
+        if both
+            hit = CheckHit(found: true, skipped: false, d: a.0, at: a.1, prog: prog)
+    st.check_ms += time.since_ms(t0)
+    hit
+
+## The first error to act on: in the output's bytes `g.checked..end`, of a
+## rule that is not pending. Returns it and its byte offset in the output.
+fn actionable(ds List[Diag], prog bytes, code_len int, from int, end int, strict bool)(Diag, int)?
+    for d in ds
+        if PENDING.contains(d.rule)
+            continue
+        # A name not found may be a function declared further down.
+        if d.rule == "expr.name.1"
+            if d.message.contains("has no ")
+                if own_type(prog, d.message)
+                    continue
+            elif not strict
+                continue
+        ls := line_start(prog, d.line)
+        if ls < 0
+            continue
+        at := ls + d.col - 1 - code_len
+        if at >= from and at < end
+            return (d, at)
+    none
+
+## Applies `d`'s fix to the output when all its edits lie in the output's
+## first `end` bytes (the fix of an error may be on an earlier line, as `mut`
+## at a declaration is): the tokens from the first changed one on are replaced by
+## the corrected text's. Returns false, and changes nothing, when it cannot.
+fn Gated.splice(mut self, tk Tokenizer, d Diag, prog bytes, code_len int, end int) bool
+    if d.edits.is_empty()
+        return false
+    mut spans := List[(int, int, str)]()
+    for e in d.edits
+        ls := line_start(prog, e.line)
+        le := line_start(prog, e.end_line)
+        if ls < 0 or le < 0
+            return false
+        a := ls + e.col - 1 - code_len
+        b := le + e.end_col - 1 - code_len
+        if a < 0 or b < a or b > end
+            return false
+        spans.push((a, b, e.text))
+    spans = spans.sorted(by: |s| -s.0)
+    mut t := self.text
+    for s in spans
+        t = t[..s.0].concat(s.2.to_bytes().to_list()).concat(t[s.1..])
+    first := spans[spans.len() - 1].0
+    j := self.token_at(first)
+    from := self.offs[j]
+    tail := bytes.from_list(t[from..]).to_str() else return false
+    self.cut(j)
+    for id in encode(tk, tail)
+        self.out.push(id)
+        self.offs.push(self.text.len())
+        self.text.extend(token_bytes(tk, id))
+    true
+
+## Makes the cache hold the prompt and all of `g.out`, feeding what it lacks:
+## one token as a step, more as forced tokens in the lanes of a pass. Returns
+## the next token's logits (`first` when the output is empty).
+fn Gated.sync(
+    mut self,
+    m Model,
+    mut c Cache,
+    base int,
+    first List[float],
+    mut st GateStats,
+) List[float]
+    if c.pos > base + self.hs.len()
+        truncate(mut c, base + self.hs.len())
+    need := self.out.len() - self.hs.len()
+    if need == 1
+        self.hs.push(step_hidden(m, mut c, self.out[self.out.len() - 1]))
+        st.steps += 1
+    elif need == 0 and not self.out.is_empty()
+        st.heads += 1
+    while self.hs.len() < self.out.len()
+        k := (self.out.len() - self.hs.len()).min(steps_max(m.act8))
+        hs := steps_hidden(m, mut c, self.out[self.hs.len()..self.hs.len() + k])
+        self.hs.extend(hs)
+        st.lane_passes += 1
+        st.lane_tokens += k
+    if self.out.is_empty()
+        return first
+    head_logits(m, self.hs[self.hs.len() - 1])
+
+## Checks the output's lines up to byte `end` (program: `code` then the
+## output) and repairs the text until the lines pass, stand, or a token is
+## banned. Model work is left to `sync`.
+fn Gated.gate(mut self, tk Tokenizer, code str, o GateOpts, mut st GateStats, end0 int) ! Fail
+    mut end := end0
+    mut fresh := true
+    # The output's last line may lack its newline when the output has ended.
+    whole := end0 == self.text.len() and (self.text.last() else 10) != 10
+    nl := if whole then "\n" else ""
+    while true
+        hit := first_error(
+            o,
+            mut st,
+            "{code}{bytes.from_list(self.text[..end]).text()}{nl}",
+            code.byte_len(),
+            self.checked,
+            end,
+        )?
+        if hit.skipped
+            st.skipped += 1
+            return
+        if not hit.found
+            self.checked = end
+            self.repairs = 0
+            return
+        d := hit.d
+        prog := hit.prog
+        if fresh
+            st.bad_lines += 1
+            fresh = false
+        where := "{d.rule} {d.message}"
+        if not o.repair or self.repairs >= o.max_repairs
+            st.stood += 1
+            st.log.push("stands: {where}")
+            self.checked = end
+            self.repairs = 0
+            return
+        self.repairs += 1
+        before := self.out.len()
+        kept := self.hs.len()
+        if self.splice(tk, d, prog, code.byte_len(), end)
+            st.spliced += 1
+            st.discarded += kept - self.hs.len()
+            st.log.push("splice: {where}")
+            end = if whole then self.text.len() else last_line_end(self.text, 0)
+            continue
+        # An error of a binding (immutable, declared twice) is not at the token
+        # it is reported on: without a fix the line stands.
+        if d.rule.starts_with("expr.bind.") or st.banned >= o.max_bans
+            st.stood += 1
+            st.log.push("stands: {where}")
+            self.checked = end
+            self.repairs = 0
+            return
+        j := self.token_at(hit.at)
+        tok := self.out[j]
+        self.cut(j)
+        mut b := self.bans.get(j) else []
+        b.push(tok)
+        self.bans[j] = b
+        st.banned += 1
+        st.discarded += kept - self.hs.len()
+        st.log.push("ban {tok} at {j} of {before}: {where}")
+        return
+
+## The gate's options for the command line's `--gate`: repairs on, at most 3
+## a line and 6 bans a generation, a name not found taken for a function
+## still to be written. The closed program goes to a file in the temp
+## directory, named by the process.
+pub fn cli_gate_opts(ail str, max_tokens int, eos List[int], stops StopRules) GateOpts
+    GateOpts(
+        ail: ail,
+        tmp: "{fs.temp_dir()}/ail-llm-gate-{proc.pid()}.ail",
+        max_tokens: max_tokens,
+        eos: eos,
+        stops: stops,
+        repair: true,
+        max_repairs: 3,
+        max_bans: 6,
+        strict_names: false,
+    )
+
+## The lines a gated generation reports on standard error: its work, its
+## checks, its lines, and what it did to each bad line.
+pub fn gate_report(st GateStats) List[str]
+    mut out := [
+        "gate: checks {st.checks} in {st.check_ms} ms, {st.skipped} prefixes not checked (an open bracket or string) | lines: bad {st.bad_lines} spliced {st.spliced} banned {st.banned} stood {st.stood} | final errors {st.final_errors}",
+        "gate: work: steps {st.steps} forced passes {st.lane_passes} of {st.lane_tokens} tokens, heads {st.heads}, discarded {st.discarded}",
+    ]
+    for line in st.log
+        out.push("gate: {line}")
+    out
+
+## The errors `ail check` reports on the lines of `text`, a finished output
+## after `code`.
+pub fn output_errors(o GateOpts, code str, text str) List[Diag] ! Fail
+    closed := close_prefix("{code}{text}\n", false) else return List[Diag]()
+    prog := closed.to_bytes()
+    mut out := List[Diag]()
+    for d in check_program(o.ail, o.tmp, closed)?
+        at := line_start(prog, d.line) + d.col - 1 - code.byte_len()
+        if at >= 0 and at < text.byte_len()
+            out.push(d)
+    out
+
+## Generates after `prompt` (already fed to `c`, `logits` after it) with the
+## gate on: greedy, each finished line checked as part of the program `code`
+## followed by the output. `code` is the AIL text the prompt ends with.
+pub fn generate_gated(
+    m Model,
+    mut c Cache,
+    tk Tokenizer,
+    prompt List[int],
+    logits List[float],
+    code str,
+    o GateOpts,
+    mut st GateStats,
+) Generation ! Fail
+    t0 := time.mono_ns()
+    base := c.pos
+    line0 := code.is_empty() or code.ends_with("\n")
+    mut g := Gated(
+        out: [],
+        offs: [],
+        text: [],
+        hs: [],
+        bans: Map[int, List[int]](),
+        checked: 0,
+        repairs: 0,
+    )
+    mut ls := logits
+    mut finish := Finish.Length
+    while g.out.len() < o.max_tokens
+        nxt := argmax_without(ls, g.bans.get(g.out.len()) else [])
+        mut cut := -1
+        if o.eos.contains(nxt)
+            finish = Finish.Eos
+            cut = g.text.len()
+        else
+            g.out.push(nxt)
+            g.offs.push(g.text.len())
+            g.text.extend(token_bytes(tk, nxt))
+            if at := stop_at(bytes.from_list(g.text), o.stops, line0)
+                finish = Finish.Stop
+                cut = at
+        if cut >= 0
+            # The output has ended. Its last line is checked too when it has
+            # no newline yet; after a repair the generation goes on.
+            mut j := g.out.len()
+            while j > 0 and g.offs[j - 1] >= cut
+                j -= 1
+            rest := bytes.from_list(g.text[g.checked.min(cut)..cut]).text()
+            done := g
+            repairs := st.spliced + st.banned
+            if j < g.out.len()
+                g.cut(j)
+            # A token that holds the stop and text after it cannot be cut in two.
+            past := bytes.from_list(g.text[cut.min(g.text.len())..]).text()
+            if not rest.trim().is_empty() and past.trim().is_empty()
+                g.gate(tk, code, o, mut st, g.text.len())?
+            if st.spliced + st.banned == repairs
+                g = done
+                g.text = g.text[..cut]
+                break
+            finish = Finish.Length
+            ls = g.sync(m, mut c, base, logits, mut st)
+            continue
+        end := last_line_end(g.text, g.checked)
+        if end >= 0
+            if bytes.from_list(g.text[g.checked..end]).text().trim().is_empty()
+                g.checked = end
+            else
+                g.gate(tk, code, o, mut st, end)?
+        if g.out.len() < o.max_tokens
+            ls = g.sync(m, mut c, base, logits, mut st)
+    text := bytes.from_list(g.text).text()
+    for d in output_errors(o, code, text)?
+        st.final_errors += 1
+        st.log.push("final: {d.rule} {d.message}")
+    Generation(
+        ids: g.out,
+        text: text,
+        finish: finish,
+        ms: time.since_ms(t0),
+        drafted: 0,
+        accepted: 0,
+        passes: st.steps + st.lane_passes,
+        sizes: [],
+        by_drafted: [0 for _ in 0..SOURCES.len()],
+        by_accepted: [0 for _ in 0..SOURCES.len()],
+    )
+
+@test fn closes_open_blocks()
+    assert_eq(
+        close_prefix("fn f(x int) int\n    if x > 0\n", false),
+        "fn f(x int) int\n    if x > 0\n        todo\n\nfn main()\n    todo\n",
+    )
+    assert_eq(
+        close_prefix("fn main()\n    match 3\n        1 => print(1)\n", true),
+        "fn main()\n    match 3\n        1 => print(1)\n        _ => todo\n    todo\n",
+    )
+    assert_eq(close_prefix("fn main()\n    f(1,\n", true), none)
+    assert_eq(
+        close_prefix("struct P\n    x int\n", true),
+        "struct P\n    x int\n\nfn main()\n    todo\n",
+    )
+    assert_eq(
+        close_prefix("fn f() int\n    x := 1\n", true),
+        "fn f() int\n    x := 1\n    todo\n\nfn main()\n    todo\n",
+    )
+    assert_eq(
+        close_prefix("fn f() int\n    x := 1\n", false),
+        "fn f() int\n    x := 1\n\nfn main()\n    todo\n",
+    )
+
+@test fn bans_leave_the_next_best()
+    assert_eq(argmax_without([1.0, 3.0, 2.0], []), 1)
+    assert_eq(argmax_without([1.0, 3.0, 2.0], [1]), 2)
