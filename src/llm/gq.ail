@@ -513,8 +513,14 @@ fn q2k_row(d bytes, m QLin, bf List[float], r int) List[float]
 ## Rows a task of `gmatmul` takes, and a kernel call with them.
 GROWS := 8
 
-## Rows a step of `gmatmul` where the fused rows calls take every run.
-GROWS_FUSED := 64
+## Rows a step of `gmatmul` where the fused rows calls take every run. A
+## Q4_K_M 1.5B file on an M2, `--act 8`, ms a prompt token at blocks of 16,
+## 64 and 74: 12.1, 10.0 and 10.1 with 64 rows; 11.4, 9.6 and 9.9 with 128.
+GROWS_FUSED := 128
+
+## `GROWS_FUSED` for three planes a token (the exact mode): 32 measured best
+## on the M2.
+GROWS_FUSED3 := 32
 
 ## A block of tokens packed for `grows_block`: the planes of up to five tokens
 ## (16 in the 8-bit mode) a run, as lanes, and each run's scales by group:
@@ -755,6 +761,98 @@ fn grows_block(d bytes, m QLin, bf List[float], r0 int, r1 int, gb GBlock) List[
         t0 += n
     acc
 
+## Whether `a` and `b` take the same `gpack` of an input: the same columns,
+## groups, rounding middle and mode, so one packing of a block serves both.
+fn gsame_pack(a QLin, b QLin) bool
+    a.cols == b.cols and a.group == b.group and gmid(a.fmt) == gmid(b.fmt) and a.act8 == b.act8
+
+## Rows a task of `gmatmuls` and `gffn` takes for `m` against `gb`: more
+## where the fused rows calls take every run (`gmatmul`). `AIL_LLM_GROWS`
+## sets the fused number for timing; only the time changes.
+fn grows_per(m QLin, gb GBlock) int
+    if not gb.n.all(|n| kfused_n(m, gb.planes, n))
+        return GROWS
+    n := (env.get("AIL_LLM_GROWS") else "").to_int() else (if gb.planes == 1 then GROWS_FUSED else GROWS_FUSED3)
+    n.max(4)
+
+## Each of `ms` (GGUF formats, the same columns) times the block `x`, plus each
+## one's bias, as `gmatmul` gives them: the block is packed once for the
+## matrices that share a packing (`gsame_pack`), and the row tasks of all of
+## them go through one parallel loop, so small matrices (k and v) share the
+## pool with the large one. The same bits as `gmatmul`.
+fn gmatmuls(d bytes, ms List[QLin], bf List[float], x List[List[float]]) List[List[List[float]]]
+    mut gbs := List[GBlock]()
+    mut pk := List[int]()
+    for i in 0..ms.len()
+        mut at := -1
+        for j in 0..i
+            if at < 0 and gsame_pack(ms[i], ms[j])
+                at = pk[j]
+        if at < 0
+            gbs.push(gblock(x, ms[i]))
+            at = gbs.len() - 1
+        pk.push(at)
+    mut tm := List[int]()
+    mut ta := List[int]()
+    mut tb := List[int]()
+    mut first := List[int]()
+    for i in 0..ms.len()
+        first.push(tm.len())
+        per := grows_per(ms[i], gbs[pk[i]])
+        mut a := 0
+        while a < ms[i].rows
+            tm.push(i)
+            ta.push(a)
+            tb.push(ms[i].rows.min(a + per))
+            a += per
+    parts := [grows_block(d, ms[tm[j]], bf, ta[j], tb[j], gbs[pk[tm[j]]]) par for j in 0..tm.len()]
+    mut outs := List[List[List[float]]]()
+    for i in 0..ms.len()
+        end := if i + 1 < ms.len() then first[i + 1] else tm.len()
+        out := parts[first[i]..end].flatten()
+        m := ms[i]
+        if m.bias.len() == 0
+            outs.push(out)
+        else
+            outs.push([[v + m.bias[r] for v in out[r]] for r in 0..m.rows])
+    outs
+
+## `swiglu` of the gate and up products of the GGUF-format block `h`
+## (`ffn_act`'s result): the block is packed once for both where they share a
+## packing, and each task takes the same rows of both and gives their
+## `swiglu` at once, so there is no second parallel loop over the rows. The
+## same bits as `gmatmul` of each and `swiglu_row`.
+fn gffn(d bytes, gate QLin, up QLin, bf List[float], h List[List[float]]) List[List[float]]
+    gg := gblock(h, gate)
+    gu := if gsame_pack(gate, up) then gg else gblock(h, up)
+    per := grows_per(gate, gg).min(grows_per(up, gu))
+    [
+        gffn_rows(d, gate, up, bf, i * per, gate.rows.min((i + 1) * per), gg, gu) par
+        for i in 0..(gate.rows + per - 1) / per
+    ].flatten()
+
+fn gffn_rows(
+    d bytes,
+    gate QLin,
+    up QLin,
+    bf List[float],
+    a int,
+    b int,
+    gg GBlock,
+    gu GBlock,
+) List[List[float]]
+    g := grows_block(d, gate, bf, a, b, gg)
+    u := grows_block(d, up, bf, a, b, gu)
+    gb := gate.bias.len() > 0
+    ub := up.bias.len() > 0
+    [
+        swiglu_row(
+            if gb then [v + gate.bias[a + r] for v in g[r]] else g[r],
+            if ub then [v + up.bias[a + r] for v in u[r]] else u[r],
+        )
+        for r in 0..b - a
+    ]
+
 ## A GGUF-format `m` times a block of tokens `x[c][t]`, plus the bias:
 ## `[r][t]`, each token's numbers those of `matvec`.
 fn gmatmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[float]]
@@ -765,7 +863,7 @@ fn gmatmul(d bytes, m QLin, bf List[float], x List[List[float]]) List[List[float
     # Three planes a token (the exact mode) measured best at 32 on the M2,
     # one plane at 64 or more.
     fused := gb.n.all(|n| kfused_n(m, gb.planes, n))
-    per := if not fused then GROWS elif gb.planes == 1 then GROWS_FUSED else GROWS_FUSED / 2
+    per := if not fused then GROWS elif gb.planes == 1 then GROWS_FUSED else GROWS_FUSED3
     tasks := (m.rows + per - 1) / per
     out := [
         grows_block(d, m, bf, i * per, m.rows.min((i + 1) * per), gb) par
@@ -1240,6 +1338,54 @@ fn test_kblocks(fmt int, n int, seed int) bytes
             raw[at + hat + 2 * h] = (v & 255).to_u8()
             raw[at + hat + 2 * h + 1] = (v >> 8).to_u8()
     bytes.from_list(raw)
+
+## `gmatmuls` (q, k and v of mixed formats, one packing shared) and `gffn`
+## give each token what `matvec` gives it alone, in blocks of 19 and of 37 (a
+## run cut short), both modes.
+@test fn gguf_shared_forms_match_one_token()
+    cols := 512
+    bf := f16_table()
+    for nt in [19, 37]
+        x := [[((c * 37 + t * 11) % 101 - 50).to_float() / 7.0 for t in 0..nt] for c in 0..cols]
+        for act8 in [false, true]
+            mut ms := List[QLin]()
+            mut ds := List[bytes]()
+            for i in 0..4
+                fmt := if i == 2 then FMT_Q6_K else FMT_Q4_K
+                rows := [13, 9, 9, 13][i]
+                ds.push(test_kblocks(fmt, rows * cols / 256, 7 + i))
+                ms.push(QLin(
+                    woff: 0,
+                    soff: 0,
+                    boff: 0,
+                    rows: rows,
+                    cols: cols,
+                    bits: 4,
+                    group: if fmt == FMT_Q6_K then Q6_GROUP else Q4K_GROUP,
+                    bias: if i == 3 then [] else [0.25 * i.to_float() for _r in 0..rows],
+                    accel: false,
+                    act8: act8,
+                    act16: 0,
+                    tasks: 0,
+                    fmt: fmt,
+                    aux: [],
+                ))
+            # One file: each matrix at its own offset.
+            mut all := ds[0]
+            for i in 1..4
+                ms[i].woff = all.len()
+                all = all.concat(ds[i])
+            ys := gmatmuls(all, ms[0..3], bf, x)
+            a := gffn(all, ms[0], ms[3], bf, x)
+            for t in 0..nt
+                xt := [x[c][t] for c in 0..cols]
+                ones := [matvec(all, ms[i], bf, xt) for i in 0..4]
+                for i in 0..3
+                    for r in 0..ms[i].rows
+                        assert(ys[i][r][t] == ones[i][r])
+                sw := swiglu_row(ones[0], ones[3])
+                for r in 0..13
+                    assert(a[r][t] == sw[r])
 
 @test fn k_formats_rows_match_dequantized()
     bf := f16_table()
