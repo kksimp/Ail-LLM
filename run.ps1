@@ -1,0 +1,98 @@
+# One entry point for Windows (the twin of run.sh). From the repository root:
+#
+#   .\run.ps1 build                         build only
+#   .\run.ps1 MODEL "prompt" [options]      generate (-n N, --chat, --sample, --stop...; see docs/USAGE.md)
+#   .\run.ps1 tokenize MODEL FILE           print token ids
+#   .\run.ps1 serve MODEL [--http ADDR] ... resident engine: JSON lines on stdin/stdout
+#   .\run.ps1 samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
+#   .\run.ps1 trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
+#   .\run.ps1 draftbench MODEL [N] [...]    drafts on against --no-lookup, 14 editor prompts
+#   .\run.ps1 check MODEL                   compare with the NumPy reference (tools\check.py)
+#   .\run.ps1 bench MODEL [N] [PROMPT_FILE] race against llama.cpp (tools\bench\bench.py; set LLAMA_CLI and GGUF)
+#
+# MODEL is an MLX model directory or a .gguf file. It builds ail-llm with the AIL commit pinned in .ail-version
+# (cloned into .ail-src on first use; AIL's own ail.ps1 fetches and checks its seed). Set $env:AIL to an ail.ps1
+# you already have. The python tools need Python 3 on PATH (`py -3` or `python`).
+# If scripts are blocked: powershell -ExecutionPolicy Bypass -File .\run.ps1 build
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+Set-Location $PSScriptRoot
+$pin = (Get-Content .ail-version -Raw).Trim()
+$exe = 'build\ail-llm.exe'
+
+function Fail([string]$m) { [Console]::Error.WriteLine("run.ps1: $m"); exit 2 }
+
+function Ail-Bin {
+    if ($env:AIL) { return $env:AIL }
+    if (-not (Test-Path .ail-src\.git)) {
+        git clone -q https://github.com/kksimp/ail .ail-src
+        if ($LASTEXITCODE -ne 0) { Fail 'git clone of kksimp/ail failed' }
+    }
+    $head = (git -C .ail-src rev-parse HEAD).Trim()
+    if ($head -ne $pin) {
+        git -C .ail-src fetch -q origin
+        git -C .ail-src checkout -q $pin
+        if ($LASTEXITCODE -ne 0) { Fail "cannot check out AIL $pin" }
+    }
+    return (Join-Path $PWD '.ail-src\ail.ps1')
+}
+
+function Build {
+    New-Item -ItemType Directory -Force build | Out-Null
+    $stale = -not (Test-Path $exe)
+    if (-not $stale) {
+        $t = (Get-Item $exe).LastWriteTime
+        if ((Get-Item .ail-version).LastWriteTime -gt $t) { $stale = $true }
+        elseif (Get-ChildItem -Recurse src -Filter *.ail | Where-Object { $_.LastWriteTime -gt $t } | Select-Object -First 1) { $stale = $true }
+    }
+    if ($stale) {
+        Remove-Item Env:AIL_ACCEL -ErrorAction SilentlyContinue
+        $ail = Ail-Bin
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $ail build src/main.ail -o build/ail-llm.exe
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { Fail 'build failed' }
+    }
+}
+
+function Python {
+    foreach ($c in @(@('py', '-3'), @('python3'), @('python'))) {
+        if (Get-Command $c[0] -ErrorAction SilentlyContinue) {
+            $extra = @($c | Select-Object -Skip 1)
+            & $c[0] @($extra + '--version') *> $null
+            if ($LASTEXITCODE -eq 0) { return $c }
+        }
+    }
+    Fail 'this command needs Python 3 (install it from python.org or `winget install Python.Python.3.12`)'
+}
+
+function Run-Py([string]$script, $rest) {
+    $py = Python
+    $pyArgs = @($py | Select-Object -Skip 1)
+    & $py[0] @($pyArgs + $script + $rest)
+    exit $LASTEXITCODE
+}
+
+$cmd = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
+$rest = @($args | Select-Object -Skip 1)
+
+switch ($cmd) {
+    { $_ -in '', '-h', '--help' } { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 15; exit 0 }
+    '--accel' { Fail '--accel is the Metal build (macOS only)' }
+    'build' { Build; [Console]::Error.WriteLine("built $exe"); exit 0 }
+    'samebits' { Build; Run-Py 'tools/samebits.py' (@($exe) + $rest) }
+    'trace' { Build; Run-Py 'tools/trace.py' (@($exe) + $rest) }
+    'check' { Build; Run-Py 'tools/check.py' $rest }
+    'bench' { Build; Run-Py 'tools/bench/bench.py' (@('--bin', $exe) + $rest) }
+    'draftbench' {
+        Build
+        if ($rest.Count -lt 1) { Fail 'usage: .\run.ps1 draftbench MODEL [N] [--reps R] [--act 8]' }
+        $model = $rest[0]; $more = @($rest | Select-Object -Skip 1); $n = '120'
+        if ($more.Count -gt 0 -and $more[0] -match '^\d+$') { $n = $more[0]; $more = @($more | Select-Object -Skip 1) }
+        Run-Py 'tools/draftbench/draftbench.py' (@($exe, $model, '-n', $n) + $more)
+    }
+    { $_ -in 'align', 'replay' } { Fail "$_ is for the macOS GPU forms; use ./run.sh there" }
+    default {
+        Build
+        & $exe @args
+        exit $LASTEXITCODE
+    }
+}

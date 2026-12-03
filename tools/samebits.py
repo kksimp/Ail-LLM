@@ -275,7 +275,7 @@ def main():
     # stream alone gives the tokens of a plain run.
     plist = [" ".join(ids.split()[:40 + 13 * s]) for s in range(7)]
     pf = os.path.join(work, "batch.txt")
-    open(pf, "w").write("\n".join(plist) + "\n")
+    open(pf, "w", newline="").write("\n".join(plist) + "\n")
     batched = True
     for extra in (["--widths", "1 2 5 7"], ["--act", "8", "--widths", "7"]):
         p = subprocess.run([exe, "batch", model, pf, "--ids", "-n", "30"] + extra, capture_output=True, text=True)
@@ -350,7 +350,7 @@ def main():
     ok = ok and pre and drafts and helped and memod and served and lo and a8 and batched and ok_gh
     if builtin:
         if os.environ.get("SAMEBITS_WRITE") == "1":
-            open(EXPECT, "w").write(text)
+            open(EXPECT, "w", newline="").write(text)
             print("wrote " + EXPECT)
         elif os.path.exists(EXPECT):
             same = open(EXPECT).read() == text
