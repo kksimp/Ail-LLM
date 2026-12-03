@@ -102,6 +102,15 @@ is why it is opt-in. On an M2 a checked pass of 2 to 8 tokens costs about 33 ms 
 for a step, so the policy drafts only where four or more drafted tokens are likely to hold
 (repeats and edits).
 
+**`align`.** The GPU forms map a range of the model file with no copy only when it starts on
+a multiple of 16 bytes (std.gpu.54). A GGUF file is laid out that way. A safetensors file
+written by MLX usually is not: its data starts wherever the JSON header ends, and then every
+matrix is copied to the device (the load line says so). `./run.sh align MODEL_DIR` rewrites
+`model.safetensors` once with the header padded by up to 15 spaces, which the format allows
+and other readers accept. It writes the new file beside the old one (so it needs the file's
+size in free disk space for a moment) and renames it over the old one. Saved prompt caches
+of the model stop matching, because they are keyed by the file's hash.
+
 `--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
 `src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the
 CPU at load; if they differ, or there is no GPU, it stays on the CPU and standard error says
@@ -341,6 +350,7 @@ A model can be one GGUF file in place of a model directory, in every command:
 ./run.sh FILE.gguf "Write hello world in AIL" --chat
 ./run.sh serve FILE.gguf
 ./run.sh gguf FILE.gguf            # print the metadata and the tensors by type
+./run.sh align MODEL_DIR           # MLX directory: pad the weight file's header so the GPU can map it (below)
 tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
 ```
 

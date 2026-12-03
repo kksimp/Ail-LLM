@@ -4,6 +4,7 @@
 #   ./run.sh build                         build only
 #   ./run.sh MODEL_DIR "prompt" [options]  generate (-n N, --chat, --sample, --stop, --gpu-head...; see docs/USAGE.md)
 #   ./run.sh tokenize MODEL_DIR FILE       print token ids
+#   ./run.sh align MODEL_DIR               pad model.safetensors so the GPU forms map its weights with no copy
 #   ./run.sh check MODEL_DIR               compare with the NumPy reference
 #   ./run.sh serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8] [--ahead N]  resident engine: JSON lines on stdin/stdout
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
