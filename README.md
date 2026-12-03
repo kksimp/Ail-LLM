@@ -10,29 +10,48 @@ tokens per second.
 
 ## Speed
 
-GPU decode on an Apple M2 (8 GB), same model files for every engine:
+Tokens per second on the GPU of an Apple M2 (8 GB). Each engine runs the same model file.
 
-| model | ail-llm | mlx-lm | llama.cpp |
+Against [mlx-lm](https://github.com/ml-explore/mlx-lm), MLX 4-bit files:
+
+| model | measure | ail-llm | mlx-lm |
 |---|---|---|---|
-| Qwen2.5-Coder-1.5B (AIL-tuned), MLX 4-bit | **89.7 to 96.8 tok/s** | 83.0 tok/s | |
-| Qwen2.5-Coder-1.5B, Q4_K_M GGUF | **74.8 to 77.3 tok/s** | | 74.6 tok/s |
-| Qwen2.5-Coder-7B (AIL-tuned), MLX 4-bit | **21.9 to 22.0 tok/s** | 18.6 to 21.6 tok/s | |
-| Qwen2.5-Coder-7B (AIL-tuned), Q4_K_M GGUF | **19.3 to 19.4 tok/s** | | 17.3 to 19.0 tok/s |
+| Qwen2.5-Coder-1.5B | decode | **96.0 to 96.8** | 83.0 |
+| Qwen2.5-Coder-1.5B | prompt | 327 to 468 | **621** |
+| Qwen2.5-Coder-7B | decode | **21.0 to 21.6** | 18.5 to 21.5 |
+| Qwen2.5-Coder-7B | prompt | 46 to 79 | **88 to 90** |
 
-| | ail-llm | mlx-lm | llama.cpp |
+Against [llama.cpp](https://github.com/ggml-org/llama.cpp), Q4_K_M GGUF files:
+
+| model | measure | ail-llm | llama.cpp |
 |---|---|---|---|
-| Memory, Q4_K_M on the GPU (peak resident) | **1,477 MB** | | 2,101 MB |
-| Memory, MLX 4-bit on the GPU (peak resident) | 2,045 MB | **1,209 MB** | |
+| Qwen2.5-Coder-1.5B | decode | **77.5 to 79.1** | 74.6 |
+| Qwen2.5-Coder-1.5B | prompt | 77 to 78 | **701** |
+| Qwen2.5-Coder-7B | decode | 18.8 | **19.8 to 19.9** |
+| Qwen2.5-Coder-7B | prompt | 18 to 19 | **52 to 117** |
 
-Exact models, commands, CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Peak memory on the GPU:
+
+| model | file | ail-llm | other engine |
+|---|---|---|---|
+| Qwen2.5-Coder-1.5B | MLX 4-bit | 1.9 GB resident | **mlx-lm 1.2 GB** resident |
+| Qwen2.5-Coder-1.5B | Q4_K_M GGUF | **1.04 GB** resident | llama.cpp 2.1 GB resident |
+| Qwen2.5-Coder-7B | MLX 4-bit | **4.63 GB** owned | mlx-lm 4.77 GB owned |
+| Qwen2.5-Coder-7B | Q4_K_M GGUF | **0.27 GB** owned | llama.cpp 0.33 GB owned |
+
+The MLX models carry the AIL LoRA of [ail-train](https://github.com/kksimp/ail-train), as
+does the 7B GGUF file; the 1.5B GGUF file is the public base model. Exact files, commands,
+CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Where it is behind
 
-- **Prompt processing on the GPU:** one token a step, about 96 tok/s against llama.cpp's 701.
-  Waits on [kksimp/ail#2091](https://github.com/kksimp/ail/issues/2091).
-- **7B start-up and memory:** 75 to 99 s to load against a few seconds, and the GPU path
-  holds its own copy of the weights (4.6 to 4.9 GB) where llama.cpp maps the file.
-- **CPU decode on GGUF files:** about half llama.cpp's speed.
+- **Prompts on the GPU:** 327 to 468 tok/s on the 1.5B MLX file against 621 and 701 for the
+  other engines, and still one token a step on GGUF files
+  ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
+- **Starting a 7B model:** 26 to 28 s on the GGUF file and 105 to 125 s on the MLX file,
+  against 5 to 17 s ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
+- **7B decode on the GGUF file:** 5% behind llama.cpp.
+- **CPU decode on GGUF files:** about half llama.cpp's speed in the exact mode.
 - **Breadth:** one architecture (Qwen2), macOS and Linux only for now.
 
 ## Quick start
@@ -61,7 +80,7 @@ Exact models, commands, CPU numbers and how to reproduce: [docs/BENCHMARKS.md](d
 
 ## Docs
 
-| | |
+| doc | what is in it |
 |---|---|
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | full tables, models, machine, reproduce |
 | [docs/USAGE.md](docs/USAGE.md) | every command and option, GGUF, drafts, serve, source layout |

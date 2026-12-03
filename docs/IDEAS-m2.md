@@ -57,11 +57,11 @@ One lane is 1.54 G multiply-adds.
 | Per group of 64 weights | loads | SIMD and float ops | all micro-ops | dependent float adds a row of 1,536 | stored between dot and float |
 |---|---|---|---|---|---|
 | ggml Q4_K against Q8_K, `sdot` (from memory) | 6 | 4 nibble, 4 `sdot`, 2 `addv`, 2 integer scale multiply-adds; a quarter of one float multiply-add and of the scale unpack | about 27 | 6 (`f32`) | nothing |
-| ours, one lane: `vec_blk_u4i8_1_dp`, groups of 32 bytes | 6 | 4 nibble, 4 `sdot`, 1 clear; 6 `addp`, 4 `sxtl` and 4 stores per 8 groups | 17 | | 8 bytes a sum |
-| ours, fold of one lane: `vec_fold_mlx`, two rows a pass | 5 | `scvtf`, 3 `fmul`, 3 `fadd` a row and group; 9 loop and reload ops per two rows | 15.5 | 24 (`f64`) | |
-| ours, scales and biases widened to doubles (`rows_halves`) | | 2 conversions | about 3 | | 16 bytes |
-| ours, exact, three planes in the 4-lane `smmla` kernel | | 8 `smmla` plus `zip`s; measured 3.4 times the one-lane kernel (M2: 674 against 199 us for the gate rows) | about 58 | | 32 bytes |
-| ours, fold in AIL (`rows4` with bf16 scales) | 5, two of them in a 512 KB table | the same float ops, bounds checks, a list push a row | 30 to 40 (estimate) | 24 | |
+| ours, one lane: `vec_blk_u4i8_1_dp`, groups of 32 bytes | 6 | 4 nibble, 4 `sdot`, 1 clear; 6 `addp`, 4 `sxtl` and 4 stores per 8 groups | 17 | - | 8 bytes a sum |
+| ours, fold of one lane: `vec_fold_mlx`, two rows a pass | 5 | `scvtf`, 3 `fmul`, 3 `fadd` a row and group; 9 loop and reload ops per two rows | 15.5 | 24 (`f64`) | - |
+| ours, scales and biases widened to doubles (`rows_halves`) | - | 2 conversions | about 3 | - | 16 bytes |
+| ours, exact, three planes in the 4-lane `smmla` kernel | - | 8 `smmla` plus `zip`s; measured 3.4 times the one-lane kernel (M2: 674 against 199 us for the gate rows) | about 58 | - | 32 bytes |
+| ours, fold in AIL (`rows4` with bf16 scales) | 5, two of them in a 512 KB table | the same float ops, bounds checks, a list push a row | 30 to 40 (estimate) | 24 | - |
 
 A performance core of the M2 has four SIMD and float pipes at about 3.5 GHz (from
 memory), so a group cannot go faster than its SIMD and float ops divided by four: the
@@ -152,8 +152,8 @@ change is; issue texts are in section 7.
 | 7 | packing as a std kernel (the planes and the one-digit form) | same bits | 2 ms a token to about 0.2 ms | AIL | low | proposed, issue D |
 | 8 | certified greedy head (one lane and an interval, IDEAS-fewer-bytes) | same tokens | exact head 5.5 to about 4 ms: 1.5 ms of 42.9 | ail-llm | built on another branch | relied on, not repeated |
 | 9 | two planes of 8 bits (16-bit activations) as a third arithmetic | new reference | 2 lane units: 30.7 + 5 ms, 28 tok/s where exact gives 23; near-exact tokens | AIL (a two-plane fold) | small gain for a third reference | **built** as `--act 16` (section 10): x86 +11% over exact, 12 of 12 outputs identical |
-| - | a cheap pass plus a certified correction for the layers; intervals through the layers | | none: every bit of a group's sum enters a double that later layers read, and an interval through 28 layers of attention and norms is wider than the logit gaps by orders of magnitude; a certified token would still leave an uncertified cache | | | dead |
-| - | `--act 8` as the drafter of the exact path on the same cores | | refuted in IDEAS-ail-only | | | dead, relied on |
+| - | a cheap pass plus a certified correction for the layers; intervals through the layers | - | none: every bit of a group's sum enters a double that later layers read, and an interval through 28 layers of attention and norms is wider than the logit gaps by orders of magnitude; a certified token would still leave an uncertified cache | - | - | dead |
+| - | `--act 8` as the drafter of the exact path on the same cores | - | refuted in IDEAS-ail-only | - | - | dead, relied on |
 
 ### 4.1 Why the device plan gives about 20 tok/s where mlx-lm gives 83
 
@@ -242,9 +242,9 @@ true", "matvecs_k equals matvecs (mlx): true" and "heads_logits equals head_logi
 | 3 | 288, 236 | 209, 229 | 177, 194 | 161, 157 |
 | 4 | 496, 319 | 223, 247 | 207, 230 | 156, 168 |
 | 5 | 514, 323 | 260, 278 | 292, 253 | 223, 200 |
-| 8 | | | 369, 341 | 306, 244 |
-| 12 | | | 519, 543 | 431, 354 |
-| 16 | | | 675, 700 | 442, 469 |
+| 8 | - | - | 369, 341 | 306, 244 |
+| 12 | - | - | 519, 543 | 431, 354 |
+| 16 | - | - | 675, 700 | 442, 469 |
 
 With `--act 8` (a step of 90 ms): 4 tokens from 2.3 to 2.6 steps to 1.7 to 1.9, 8 from
 3.8 to 4.1 to 2.7 to 3.4, 16 from 7.5 to 7.8 to 4.9 to 5.2. Exact, 5 tokens: 323 to 514
@@ -474,7 +474,7 @@ token, two runs (4 and 8 rounds of 5 tokens):
 | fuse with 128 | 136/151, 140/156; cpu 467, 465; 2,013, 2,002 | 89/103, 83/94; cpu 250, 265; 1,930, 2,269 |
 | fuse with 512 | 121/145; cpu 381; 489 | 60/74; cpu 207; 660 |
 | fuse with `w` | 109/133, 113/142; cpu 373, 358; 481, 477 | 74/84, 53/64; cpu 178, 183; 423, 476 |
-| fuse with 1024 | 144/160; cpu 358; 311 | |
+| fuse with 1024 | 144/160; cpu 358; 311 | - |
 
 Wall times move 10 to 20% between rounds here; processor time and switches do not. Fewer,
 longer tasks cut both: `w` with fuse takes 14% (exact) and 26% (`--act 8`) of the processor
@@ -488,8 +488,8 @@ runs for the first rows), tok/s; the 21 runs of the second session all gave the 
 | | 128 (today) | `w` | `w` + fuse | 512 + fuse |
 |---|---|---|---|---|
 | exact, `--no-lookup` | 7.16, 7.62; 7.87, 7.42 | 8.11, 7.84 | 7.99, 7.90; 8.29, 8.03 | 7.85, 7.50 |
-| exact, drafts on | 12.60, 12.48; 12.42, 12.76 | 12.17, 12.39 | 12.97, 12.85 | |
-| `--act 8`, `--no-lookup` | 10.93, 10.63; 11.22, 11.64 | 13.34, 12.23 | 14.97, 13.10 | |
+| exact, drafts on | 12.60, 12.48; 12.42, 12.76 | 12.17, 12.39 | 12.97, 12.85 | - |
+| `--act 8`, `--no-lookup` | 10.93, 10.63; 11.22, 11.64 | 13.34, 12.23 | 14.97, 13.10 | - |
 
 So on x86: `w` + fuse is +5 to 8% exact without drafts, +13 to 33% with `--act 8`,
 level with drafts (passes of several tokens are already few and long). On x86 evidence

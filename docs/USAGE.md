@@ -382,7 +382,7 @@ box, a 36-token prompt) and an MLX 4-bit directory:
 | Q5_K_M file | 5.4 tok/s | 8.0 tok/s | 6.8 tok/s | 14 tok/s |
 | Q3_K_M file | 5.5 tok/s | 8.2 tok/s | 6.5 tok/s | 10 tok/s |
 | Q2_K file | 4.8 tok/s | 7.8 tok/s | 7.2 tok/s | 12 tok/s |
-| MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 19 tok/s | |
+| MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 19 tok/s | - |
 
 `tools/check.sh` gives "all match" for all these files: every greedy token equals the NumPy
 reference's, which dequantizes each tensor as its format defines it.
