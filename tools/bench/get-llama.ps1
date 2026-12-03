@@ -15,8 +15,9 @@ $hdr = @{ 'User-Agent' = 'ail-llm-bench' }
 if ($env:LLAMA_TAG) {
     $rel = Invoke-RestMethod -Headers $hdr -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/$($env:LLAMA_TAG)"
 } else {
-    $rel = Invoke-RestMethod -Headers $hdr -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30' |
-        Where-Object { $_.assets | Where-Object { $_.name -match '-bin-win-cpu-x64\.zip$' } } | Select-Object -First 1
+    # Windows PowerShell 5.1 hands a JSON array down a pipeline as one object: keep it in a variable first.
+    $all = Invoke-RestMethod -Headers $hdr -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30'
+    $rel = $all | Where-Object { $_.assets | Where-Object { $_.name -match '-bin-win-cpu-x64\.zip$' } } | Select-Object -First 1
 }
 if (-not $rel) { Write-Error 'no llama.cpp release with Windows builds found (set $env:LLAMA_TAG)'; exit 1 }
 $tag = $rel.tag_name
