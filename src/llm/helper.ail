@@ -336,6 +336,154 @@ impl Drafter for CpuDrafter
     fn spent(self) HelperSpent
         HelperSpent(ns: self.st.ns, fed: self.st.fed, passes: self.st.passes)
 
+## The helper's flags (`--helper MODEL_DIR` and those after it), as the
+## command line and the server read them (`HelperArgs.set`).
+pub struct HelperArgs
+    ## `--helper MODEL_DIR` ("": no helper).
+    pub dir str
+    ## How far it runs ahead (`--helper-k`) and its threshold in 1/1000ths
+    ## (`--helper-p`).
+    pub k int
+    pub p int
+    ## The pool threads it may use running ahead on its own task
+    ## (`--helper-threads`, 0: it runs in turn with the main model).
+    pub threads int
+    ## Its activations (`--helper-act 8|exact`).
+    pub act8 bool
+    ## `--helper-head N`: its head cut to its first N rows (0: whole).
+    pub head int
+    ## `--helper-force`: run it on the main model's cores (in turn, or
+    ## `--helper-threads N` of them) although no spare unit was found.
+    pub force bool
+    ## `--threads N`: the main model's workers when the helper takes the
+    ## others (0: every core).
+    pub main_threads int
+
+## No helper, and the defaults of its flags.
+pub fn no_helper_args() HelperArgs
+    HelperArgs(
+        dir: "",
+        k: HELPER_K,
+        p: HELPER_P,
+        threads: 0,
+        act8: true,
+        head: 0,
+        force: false,
+        main_threads: 0,
+    )
+
+## Whether `f` is one of the helper's flags that take a value
+## (`HelperArgs.set`); `--helper-force` takes none.
+pub fn helper_flag(f str) bool
+    [
+        "--helper",
+        "--helper-k",
+        "--helper-p",
+        "--helper-threads",
+        "--threads",
+        "--helper-head",
+        "--helper-act",
+    ].contains(f)
+
+## Reads the value `v` of the helper's flag `f` (`helper_flag`); a value that
+## does not parse fails with the reason.
+pub fn HelperArgs.set(mut self, f str, v str) ! Fail
+    if f == "--helper"
+        self.dir = v
+    elif f == "--helper-p"
+        x := v.to_float() else return Fail(msg: "bad {f} {v}")
+        self.p = (x * 1000.0).to_int()
+    elif f == "--helper-act"
+        if v != "8" and v != "exact"
+            return Fail(msg: "--helper-act takes 8 or exact")
+        self.act8 = v == "8"
+    else
+        n := v.to_int() else return Fail(msg: "bad {f} {v}")
+        if f == "--helper-k"
+            self.k = n.max(1)
+        elif f == "--helper-threads"
+            self.threads = n.max(0)
+        elif f == "--threads"
+            self.main_threads = n.max(1)
+        elif f == "--helper-head"
+            self.head = n.max(0)
+        else
+            return Fail(msg: "{f} is not a helper flag")
+
+## The helper of `a` for main model `m`: loaded with the same KV cache kind,
+## its activations as `--helper-act` says; with `--helper-threads N` it runs
+## ahead on its own task with `N` of the pool's threads and the main model's
+## products keep the others. Where it runs goes to standard error. Fails
+## when the helper does not load or its vocabulary is not `m`'s. The command
+## line and the server share it.
+pub fn helper_of(a HelperArgs, mut m Model) Helper ! Fail
+    # Placement (the designer's rule): the helper runs only on a unit the
+    # main model does not use, tried in order; none found, decoding goes on
+    # without it at no cost (the helper is not even loaded).
+    # `--helper-force` keeps the shared-core modes (in turn, or
+    # `--helper-threads N` carved out of the pool) for tests and measurement.
+    cores := task.threads()
+    main_w := if a.main_threads > 0 then a.main_threads.min(cores) else cores
+    spare := cores - main_w
+    mut threads := a.threads
+    hwait := (env.get("AIL_LLM_HELPER_WAIT") else "").to_int() else 0
+    mut on_ne := false
+    ne_off := (env.get("AIL_LLM_HELPER_NE") else "") == "0"
+    if not a.force and not ne_off and neural_engine() == ""
+        # The first placement: the Neural Engine, and the main model keeps
+        # every core.
+        io.eprint("helper: on the neural engine, the main model on {main_w} cores")
+        on_ne = true
+    if not a.force and not on_ne
+        ne := if ne_off then "off (AIL_LLM_HELPER_NE=0)" else neural_engine()
+        gpu := gpu_engine()
+        if spare < 1
+            io.eprint("helper: no spare unit for it (neural engine: {ne}; GPU: {gpu}; CPU: the main model uses all {cores} cores, `--threads N` leaves the rest to the helper); decoding without a helper")
+            return no_helper()
+        io.eprint("helper: on {spare} spare CPU cores, the main model on {main_w} (neural engine: {ne}; GPU: {gpu})")
+        threads = spare
+    mut hm := load(a.dir)?
+    if hm.cfg.vocab != m.cfg.vocab
+        return Fail(msg: "the helper's vocabulary ({hm.cfg.vocab}) is not the main model's ({m.cfg.vocab})")
+    n := threads
+    mut h := no_helper()
+    if on_ne
+        # Its task waits on the Neural Engine: the pool stays the main model's.
+        h.task = [HelperLoad(
+            dir: a.dir,
+            act8: false,
+            kv_f16: m.kv_f16,
+            head: 0,
+            workers: 0,
+            ne: true,
+            wait_ms: hwait,
+        )]
+    elif n > 0
+        # On its own task the helper loads and owns its model there
+        # (`helper_task`): nothing of this task's reaches it.
+        set_workers(mut m, if a.force then (cores - n).max(1) else main_w)
+        h.task = [HelperLoad(
+            dir: a.dir,
+            act8: a.act8,
+            kv_f16: m.kv_f16,
+            head: a.head,
+            workers: n.min(cores),
+            ne: false,
+            wait_ms: hwait,
+        )]
+    else
+        hm.kv_f16 = m.kv_f16
+        # Rows of 14 groups take the kernels' slow path: pad them (`pad_groups`).
+        pad := pad_groups(mut hm)
+        io.eprint("helper: {pad}")
+        set_act8(mut hm, a.act8)
+        cut_head(mut hm, a.head)
+        h.eng = [cpu_drafter(hm, pad.contains(" a row, ") or pad.contains("none needed"))]
+    h.k = a.k
+    h.min_p = a.p
+    h.ahead = n > 0 or on_ne
+    h
+
 ## Whether there is a helper (in turn or on its own task).
 pub fn Helper.on(self) bool
     not self.eng.is_empty() or not self.task.is_empty()
