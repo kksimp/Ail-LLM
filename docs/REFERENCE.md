@@ -26,6 +26,23 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
 | peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
 
+62449b9 (AIL ee765bab5, the code of seed `seed-2026.12.02d`; the float forms' prompts in
+batches) is the Mac run of 2026-12-02 (8:01 to 8:27 PM ET), no gate, load under 3.5, two runs
+each, beside main baad325 built on AIL b40e6f8b1, the same tokens on every path of both. MLX
+1.5B, 74-token prompt: `stdh` prompt 113.9 to 114.0 tok/s (94.4 to 95.4 a step a token),
+decode 95.4 to 96.2; `stdf` prompt 112.8 to 113.3 (61.7), decode 62.4 to 62.7; `std` 73.3
+and 25.0; CPU exact 72.4 to 72.8 and 44.5 to 44.8, `--act 8` 147.7 to 148.0 and 49.3 to
+50.5. 792-token prompt: `stdh` prompt 95.7 to 95.9 (90.0 to 91.0), decode 88.6; `stdf` 95.7
+(57.5); CPU exact 63.8 to 65.9 and 37.7 to 38.2, `--act 8` 131.1 to 131.9 and 42.8 to 43.1.
+`kernels`: the `stdh` step 10.47, 10.67 and 11.56 ms at positions 64, 255 and 1023; prompt
+batches of 16, 64 and 128 tokens at 134.7, 109.7 and 112.7 tok/s (77 to 78 a step a token
+before); the batched prompt's last logits 5.7e-3 of the largest from the exact path (2.7e-4
+a step a token), the same top token. Q4_K_M GGUF file (internal disk), 74 tokens: CPU exact
+37.7 and 23.5 to 24.3, `--act 8` 69.6 to 69.9 and 32.9 to 34.0, `stdh` 73.1 to 77.4 and 75.4
+to 78.8 (its prompt a step a token); 792 tokens: 37.1 to 37.3 and 22.2, 63.7 to 68.1 and 30.1
+to 30.6, 74.1 to 74.6 and 71.4 to 73.5. The new AIL changes no speed on a path the old one
+had.
+
 a948117 (pull request 86, the float forms' load check limited to 5 s of CPU time) is the Mac
 run of 2026-12-02 (about 1 PM ET), no gate, load under 3: `--gpu-token stdh` 96.6 to 96.8
 tok/s decode and 94.9 to 95.0 prompt on the MLX 1.5B, 74.8 to 74.9 decode on the Q4_K_M GGUF
