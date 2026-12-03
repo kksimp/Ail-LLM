@@ -519,6 +519,29 @@ lost more. It is kept for machines where the main model is much slower than the 
 and a several-token pass is cheap. `AIL_LLM_HELPER_WAIT=MS` makes the generation wait for
 the helper's first token (timing).
 
+## The checker gate, an opt-in mode (`--gate`)
+
+Off unless asked for. With `--gate` each finished line of generated AIL is checked by
+`ail check --json` on the program so far, closed with `todo` holes. A certain fix from the
+checker is spliced in (the KV cache cut back to the first changed token, the corrected text
+fed as forced tokens); otherwise the token where the error starts is banned at its position
+and decoding goes on from there. At most 3 repairs a line and 6 bans a generation. Without
+`--chat` the prompt's text is the start of the program; with it the output alone is.
+
+```sh
+./run.sh MODEL_DIR "$(cat part.ail)" --gate -n 200 --stop-block
+tools/gate/run.sh MODEL_DIR     # 20 tasks: the gate against a re-prompt (docs/GATE.md)
+```
+
+Greedy on the CPU decode path only: sampling flags are refused; drafts, memos and the helper
+are dropped with one line; `--gpu-token` runs without the gate and says so. The output is
+printed whole at the end (a repair may change an earlier line), then `gate:` lines on
+standard error. With no error the tokens are plain greedy decoding's. The `ail` it runs is
+`AIL_LLM_AIL`, else `AIL`, else the pinned `.ail-src/ail` that `./run.sh` clones, else `ail`
+on the `PATH`. Details and the measurement (4 of 20 outputs check clean plainly, 15 of 20
+gated, on a model not trained on AIL, measured 2026-11-29 on the first version):
+[GATE.md](GATE.md).
+
 ## Memo files
 
 `--memo FILE` keeps a file of greedy continuations: for each token prefix a run has seen,
@@ -622,6 +645,8 @@ src/llm/sample.ail     the sampling chain and its seeded random generator
 src/llm/stop.ail       stop rules on the generated text
 src/llm/chat.ail       chat templates (the ChatML family)
 src/llm/generate.ail   the generation loop that the command line and the server share
+src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
+src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
 tools/ref/gguf_ref.py  the same on a GGUF file: Q4_0, Q8_0, Q4_K, Q6_K, F32 and F16 tensors dequantized
 tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX does
@@ -636,6 +661,8 @@ tools/synth_model.py   a random model with the 1.5B coder model's shapes, for ti
 tools/ceiling/         C reference kernels (measurement only): what the hardware does, for notes/gaps.md
 notes/gaps.md          profile and the list of what ail-llm needs from AIL, with the issues filed
 docs/EDGE.md           ideas where AIL's design gives ail-llm an edge, ranked, with their status
+docs/GATE.md           the checker gate: use, what it does, measured against a re-prompt, limits
+tools/gate/            the gate's 20 tasks, run.sh and summary.py
 docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
 docs/USAGE.md          this file
 docs/BENCHMARKS.md     the measured tables: machine, models, commands
