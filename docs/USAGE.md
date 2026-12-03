@@ -95,6 +95,13 @@ In these two forms the load check stops once its CPU side has taken 5 seconds (o
 at least; the load line says how many it compared), so a file larger than free memory does
 not page in for minutes; `AIL_LLM_GPU_CHECK=0` leaves the check out, for any form.
 
+`AIL_LLM_GPU_FLOAT_DRAFT=1` lets the float forms draft too (MLX files, greedy decoding): a
+draft is checked by one batched pass, as in the exact forms. A pass's numbers are a step's
+within the float mode's error, so a near tie can choose another token than steps would; that
+is why it is opt-in. On an M2 a checked pass of 2 to 8 tokens costs about 33 ms against 10 ms
+for a step, so the policy drafts only where four or more drafted tokens are likely to hold
+(repeats and edits).
+
 `--gpu-head exact-msl`, `greedy-msl` and `f32` are the earlier Metal-only kernels of
 `src/llm/ghead.ail` (`f32` is not the CPU's bits). Each mode compares made-up tokens with the
 CPU at load; if they differ, or there is no GPU, it stays on the CPU and standard error says
