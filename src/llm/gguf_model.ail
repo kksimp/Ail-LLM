@@ -96,11 +96,15 @@ fn gqkv(d bytes, g Gguf, p str, nq int, nk int) (QLin, QLin, QLin) ! Fail
 
 ## The gate and up matrices of layer prefix `p`: two tensors, or an `ffn_up`
 ## of twice `ffn` rows with the gate's first (Phi 3, llama.cpp's `swiglu`
-## of a fused tensor).
+## of a fused tensor), or `ffn_up` alone for the plain MLP (the gate then
+## up itself, unused).
 fn ggate_up(d bytes, g Gguf, p str, ffn int) (QLin, QLin) ! Fail
     up := glin(d, g, "{p}.ffn_up")?
     if g.tensors.contains("{p}.ffn_gate.weight")
         return (glin(d, g, "{p}.ffn_gate")?, up)
+    if up.rows == ffn
+        # No gate (GPT-2's kind, `Layer.gated`): the gate is up, unused.
+        return (up, up)
     if up.rows != 2 * ffn
         return Fail(msg: "{p}: no ffn_gate, and ffn_up has {up.rows} rows, not twice {ffn}")
     dt := need(g.tensors, "{p}.ffn_up.weight")?.dtype
@@ -112,7 +116,44 @@ ROPE_NORM_ARCHS := ["llama", "mistral3", "granite", "smollm3", "arcee", "internl
 
 ## The architectures this program runs: the plain decoder of `model.ail`,
 ## each told apart only by what its metadata says.
-ARCHS := ["qwen2", "llama", "qwen3", "gemma2", "gemma3", "phi3", "olmo2", "exaone4", "smollm3", "granite", "mistral3"]
+ARCHS := [
+    "qwen2",
+    "llama",
+    "qwen3",
+    "gemma2",
+    "gemma3",
+    "phi3",
+    "olmo2",
+    "exaone4",
+    "smollm3",
+    "granite",
+    "mistral3",
+    "gpt2",
+    "gptneox",
+    "phi2",
+    "stablelm",
+    "starcoder",
+    "starcoder2",
+    "falcon",
+    "bloom",
+    "mpt",
+    "refact",
+    "command-r",
+    "cohere2",
+]
+
+## Architectures whose norms are LayerNorm (`Config.norm_ln`, llama.cpp's
+## `LLM_NORM`).
+LN_ARCHS := ["gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r", "cohere2"]
+
+## Architectures whose attention and MLP read the same input
+## (`Config.parallel`); GPT-NeoX by its `use_parallel_residual`, StableLM
+## where its layers have no MLP norm.
+PARALLEL_ARCHS := ["phi2", "falcon", "command-r", "cohere2"]
+
+## Architectures without rotation: learned positions (GPT-2, StarCoder) or
+## ALiBi (BLOOM, MPT, Refact).
+NO_ROPE_ARCHS := ["gpt2", "starcoder", "bloom", "mpt", "refact"]
 
 ## The sliding-window pattern of each architecture that has one by default
 ## (llama.cpp's `load_swa_pattern`): of every `n` layers the last attends to
@@ -123,15 +164,19 @@ fn swa_pattern(arch str) int
         "gemma3" => 6
         "olmo2" => 4
         "exaone4" => 4
+        "cohere2" => 4
         _ => 0
 
 ## Whether layer `i` rotates its queries and keys (llama.cpp's
 ## `rope_pattern`): SmolLM 3 leaves out every fourth layer, EXAONE 4 with a
-## window rotates only its sliding-window layers.
+## window rotates only its sliding-window layers, and so does Cohere 2; the
+## architectures of `NO_ROPE_ARCHS` rotate none.
 fn layer_rotates(arch str, i int, swa_layer bool, swa int) bool
+    if NO_ROPE_ARCHS.contains(arch)
+        return false
     if arch == "smollm3"
         return (i + 1) % 4 != 0
-    if arch == "exaone4" and swa > 0
+    if (arch == "exaone4" or arch == "cohere2") and swa > 0
         return swa_layer
     true
 
@@ -226,11 +271,14 @@ pub fn load_gguf(path str) Model ! Fail
         if pt.ty == 9
             flags := gguf_ints(d, pt)?
             swa_layer = [swa > 0 and i < flags.len() and flags[i] != 0 for i in 0..n_layers]
+    ln := LN_ARCHS.contains(arch)
     mut layers := List[Layer]()
     for i in 0..n_layers
         p := "blk.{i}"
         lq, lk, lv := gqkv(d, g, p, heads * hd, n_kv * hd)?
         lg, lu := ggate_up(d, g, p, ffn)?
+        # The MLP's norm: `ffn_norm`, else Falcon 40B's `attn_norm_2`.
+        n2 := if g.tensors.contains("{p}.ffn_norm.weight") then "{p}.ffn_norm" else "{p}.attn_norm_2"
         layers.push(Layer(
             q: lq,
             k: lk,
@@ -240,7 +288,11 @@ pub fn load_gguf(path str) Model ! Fail
             up: lu,
             down: glin(d, g, "{p}.ffn_down")?,
             ln1: gvec_opt(d, g, "{p}.attn_norm.weight")?,
-            ln2: gvec_opt(d, g, "{p}.ffn_norm.weight")?,
+            ln2: gvec_opt(d, g, "{n2}.weight")?,
+            ln1b: gvec_opt(d, g, "{p}.attn_norm.bias")?,
+            ln2b: gvec_opt(d, g, "{n2}.bias")?,
+            qk_each: (if t := g.tensors.get("{p}.attn_q_norm.weight") then t.shape.len() == 2 else false),
+            gated: g.tensors.contains("{p}.ffn_gate.weight") or lu.rows != ffn or lg.woff != lu.woff,
             qn: gvec_opt(d, g, "{p}.attn_q_norm.weight")?,
             kn: gvec_opt(d, g, "{p}.attn_k_norm.weight")?,
             post1: gvec_opt(d, g, "{p}.post_attention_norm.weight")?,
@@ -249,6 +301,9 @@ pub fn load_gguf(path str) Model ! Fail
             rope: layer_rotates(arch, i, swa_layer[i], swa),
         ))
     embed := glin(d, g, "token_embd")?
+    mut pos := List[QLin]()
+    if g.tensors.contains("position_embd.weight")
+        pos.push(glin(d, g, "position_embd")?)
     mut head := embed
     if g.tensors.contains("output.weight")
         head = glin(d, g, "output")?
@@ -301,6 +356,19 @@ pub fn load_gguf(path str) Model ! Fail
     # Gemma 2's caps default to llama.cpp's 50 and 30; Gemma 3 has none.
     att_cap := meta_float(g, "{arch}.attn_logit_softcapping", if arch == "gemma2" then 50.0 else 0.0)
     fin_cap := meta_float(g, "{arch}.final_logit_softcapping", if arch == "gemma2" then 30.0 else 0.0)
+    # The logits' scale: Granite divides by it, Command R multiplies.
+    ls := nonzero(meta_float(g, "{arch}.logit_scale", 1.0))
+    logit_div := if arch == "command-r" or arch == "cohere2" then 1.0 / ls else ls
+    # llama.cpp's ALiBi: BLOOM's and Refact's bias of 8, MPT's from its file.
+    alibi := meta_float(g, "{arch}.attention.max_alibi_bias", if arch == "bloom" or arch == "refact" then 8.0 else 0.0)
+    parallel := PARALLEL_ARCHS.contains(arch)
+        or (arch == "gptneox" and (if u := g.meta.get("gptneox.use_parallel_residual") then u.i != 0 else true))
+        or (arch == "stablelm" and layers[0].ln2.is_empty())
+    mut eps := 0.000001
+    if e := g.meta.get("{arch}.attention.layer_norm_rms_epsilon")
+        eps = e.f
+    elif e := g.meta.get("{arch}.attention.layer_norm_epsilon")
+        eps = e.f
     cfg := Config(
         dim: dim,
         n_layers: n_layers,
@@ -309,7 +377,7 @@ pub fn load_gguf(path str) Model ! Fail
         hd: hd,
         ffn: ffn,
         vocab: embed.rows,
-        eps: if e := g.meta.get("{arch}.attention.layer_norm_rms_epsilon") then e.f else 0.000001,
+        eps: eps,
         theta: theta,
         bits: layers[0].q.bits,
         group: GBLOCK,
@@ -325,7 +393,11 @@ pub fn load_gguf(path str) Model ! Fail
         n_rot: n_rot,
         rope_mscale: mscale,
         residual_scale: nonzero(meta_float(g, "{arch}.residual_scale", 1.0)),
-        logit_scale: nonzero(meta_float(g, "{arch}.logit_scale", 1.0)),
+        logit_scale: logit_div,
+        norm_ln: ln,
+        parallel: parallel,
+        alibi: alibi,
+        clamp_kqv: meta_float(g, "{arch}.attention.clamp_kqv", 0.0),
     )
     mut model := Model(
         cfg: cfg,
@@ -335,6 +407,10 @@ pub fn load_gguf(path str) Model ! Fail
         embed: embed,
         head: head,
         norm: gvec(d, g, "output_norm.weight")?,
+        norm_b: gvec_opt(d, g, "output_norm.bias")?,
+        pos: pos,
+        embd_norm: gvec_opt(d, g, "token_embd_norm.weight")?,
+        embd_norm_b: gvec_opt(d, g, "token_embd_norm.bias")?,
         inv_freq: inv,
         inv_swa: inv_swa,
         kv_f16: false,
