@@ -15,8 +15,8 @@ import numpy as np
 from ref import Model
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K"}
-BLOCK = {"F32": (1, 4), "F16": (1, 2), "Q4_0": (32, 18), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K"}
+BLOCK = {"F32": (1, 4), "F16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
          "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176)}
 
 
@@ -87,6 +87,20 @@ def dequant(data, info):
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
         q = np.concatenate([b[:, 2:] & 15, b[:, 2:] >> 4], axis=1).astype(np.float32) - 8.0
         return (q * d).reshape(shape)
+    if kind in ("Q4_1", "Q5_0", "Q5_1"):
+        # d (and m for _1), then (Q5) 32 fifth bits, then 16 bytes of nibbles:
+        # weight j < 16 the low nibble of byte j, weight j + 16 the high one.
+        d = b[:, :2].copy().view(np.float16).astype(np.float32)
+        at = 4 if kind != "Q5_0" else 2
+        m = b[:, 2:4].copy().view(np.float16).astype(np.float32) if kind != "Q5_0" else None
+        qs = b[:, size - 16:].astype(np.int64)
+        q = np.concatenate([qs & 15, qs >> 4], axis=1)
+        if kind != "Q4_1":
+            qh = b[:, at:at + 4].copy().view(np.uint32).astype(np.int64)
+            q = q | (((qh >> np.arange(32)) & 1) << 4)
+        if kind == "Q5_0":
+            return ((q - 16).astype(np.float32) * d).reshape(shape)
+        return (q.astype(np.float32) * d + m).reshape(shape)
     if kind == "Q8_0":
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
         q = b[:, 2:].copy().view(np.int8).astype(np.float32)
