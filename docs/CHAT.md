@@ -35,7 +35,8 @@ The switch sits under the box you type in and at the top of the engine panel
   cache; drafts from repeats; and the model's own sampling from its
   `generation_config.json`.
 - **Advanced** lists every option of ail-llm, grouped as Device, Drafts,
-  Helper model, Sampling, Output and Caches. Engine options are `serve` flags:
+  Helper model, Sampling, Output, Caches and Tuning (the engine's `AIL_LLM_*`
+  environment switches from docs/USAGE.md, set on the engine it starts). Engine options are `serve` flags:
   when they differ from the running engine a *Restart the engine* button
   appears. Request options (sampling, stop rules, drafts, max tokens, system
   prompt) apply to the next question. *Reset every option* returns to the
