@@ -15,10 +15,112 @@ FMT_Q4_K := 4
 FMT_Q5_K := 5
 FMT_Q3_K := 6
 FMT_Q2_K := 7
+## Formats with no integer kernels of their own: a product is each row
+## dequantized to floats and dotted with the input (`dq_matvec`), half
+## precision through `dot_f16_le` in place. Exact, and slower than the
+## kernels: for files that have such matrices (F16 and F32 models, the odd
+## Q4_1 or Q5_1 tensor).
+FMT_F16 := 8
+FMT_F32 := 9
+FMT_BF16 := 10
+FMT_Q4_1 := 11
+FMT_Q5_1 := 12
+## gpt-oss's experts: blocks of 32 weights, an E8M0 exponent byte `e` and 16
+## bytes of nibbles (weight `j` the low nibble of byte `j`, `j + 16` the
+## high one), the weight `MXFP4_VALUES[nibble] * 2^(e - 128)` (ggml's
+## `kvalues_mxfp4` and `GGML_E8M0_TO_FP32_HALF`), each exact in a float.
+FMT_MXFP4 := 13
+## Q5_0 matrices of three dimensions (a mixture's experts): `widen_gguf`
+## turns the others into Q8_0, but these are most of such a file, and a
+## widened copy would not fit beside it. A half `d`, 32 fifth bits (`qh`)
+## and 16 bytes of nibbles; the weight `(q - 16) * d`.
+FMT_Q5_0 := 14
+
+MXFP4_VALUES := [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0]
 
 ## A layout's name, for bench lines.
 fn fmt_name(fmt int) str
-    ["mlx", "q4_0", "q8_0", "q6_k", "q4_k", "q5_k", "q3_k", "q2_k"][fmt]
+    ["mlx", "q4_0", "q8_0", "q6_k", "q4_k", "q5_k", "q3_k", "q2_k", "f16", "f32", "bf16", "q4_1", "q5_1", "mxfp4", "q5_0"][fmt]
+
+## Whether `fmt` has no kernels of its own (`FMT_F16` and after): products
+## by dequantized rows.
+pub fn is_dq(fmt int) bool
+    fmt >= FMT_F16
+
+## The bytes of one row of `cols` weights of a dequantized-row `fmt`.
+fn dq_row_bytes(fmt int, cols int) int
+    if fmt == FMT_F32
+        return 4 * cols
+    if fmt == FMT_F16 or fmt == FMT_BF16
+        return 2 * cols
+    if fmt == FMT_MXFP4
+        return (cols / GBLOCK) * 17
+    if fmt == FMT_Q5_0
+        return (cols / GBLOCK) * 22
+    (cols / GBLOCK) * (if fmt == FMT_Q4_1 then 20 else 24)
+
+## Row `r` of a dequantized-row `m` as floats. Q4_1 blocks are a half `d`,
+## a half `m` and 16 bytes of nibbles (weight `j` the low nibble of byte
+## `j`, weight `j + 16` the high one); Q5_1 has 32 fifth bits (`qh`) after
+## `m`, as Q5_0; the weight is `q * d + m`.
+fn dq_row(d bytes, m QLin, r int) List[float]
+    at := m.woff + r * dq_row_bytes(m.fmt, m.cols)
+    if m.fmt == FMT_F32
+        return [d.f32_le(at + 4 * c) for c in 0..m.cols]
+    if m.fmt == FMT_F16
+        return [d.f16_le(at + 2 * c) for c in 0..m.cols]
+    if m.fmt == FMT_BF16
+        return [d.bf16_le(at + 2 * c) for c in 0..m.cols]
+    if m.fmt == FMT_MXFP4
+        mut w := List[float]()
+        for g in 0..m.cols / GBLOCK
+            b := at + g * 17
+            s := 2.0.pow((d.u8(b) - 128).to_float())
+            for j in 0..GBLOCK
+                w.push(MXFP4_VALUES[(d.u8(b + 1 + j % 16) >> (4 * (j / 16))) & 15] * s)
+        return w
+    if m.fmt == FMT_Q5_0
+        mut w := List[float]()
+        for g in 0..m.cols / GBLOCK
+            b := at + g * 22
+            s := d.f16_le(b)
+            qh := d.u32_le(b + 2)
+            for j in 0..GBLOCK
+                q := ((d.u8(b + 6 + j % 16) >> (4 * (j / 16))) & 15) | (((qh >> j) & 1) << 4)
+                w.push((q - 16).to_float() * s)
+        return w
+    q5 := m.fmt == FMT_Q5_1
+    bs := if q5 then 24 else 20
+    qs := if q5 then 8 else 4
+    mut out := List[float]()
+    for g in 0..m.cols / GBLOCK
+        b := at + g * bs
+        s := d.f16_le(b)
+        mn := d.f16_le(b + 2)
+        qh := if q5 then d.u32_le(b + 4) else 0
+        for j in 0..GBLOCK
+            q := ((d.u8(b + qs + j % 16) >> (4 * (j / 16))) & 15) | (((qh >> j) & 1) << 4)
+            out.push(q.to_float() * s + mn)
+    out
+
+## Rows `r0` to `r1 - 1` of a dequantized-row `m` times `x`, each with its
+## bias.
+fn dq_rows(d bytes, m QLin, x List[float], r0 int, r1 int) List[float]
+    mut out := List[float]()
+    for r in r0..r1
+        y := if m.fmt == FMT_F16
+            at := m.woff + r * 2 * m.cols
+            x.dot_f16_le(d[at..at + 2 * m.cols])
+        else
+            x.dot(dq_row(d, m, r))
+        out.push(if m.bias.is_empty() then y else y + m.bias[r])
+    out
+
+## `m` (a dequantized-row format) times `x`, its rows in parallel parts.
+pub fn dq_matvec(d bytes, m QLin, x List[float]) List[float]
+    step := 64
+    n := (m.rows + step - 1) / step
+    [dq_rows(d, m, x, i * step, m.rows.min((i + 1) * step)) par for i in 0..n].flatten()
 
 ## Weights a block.
 GBLOCK := 32
@@ -309,7 +411,7 @@ fn is_q6f(m QLin) bool
 ## no biases, gate and up packed alike, down's inputs gate's rows in whole
 ## super-blocks; and `AIL_LLM_GMLP` is not `0`.
 fn gmlp_ok(gate QLin, up QLin, dn QLin) bool
-    [gate, up, dn].all(|q| q.fmt != FMT_MLX and not q.accel and q.bias.len() == 0)
+    [gate, up, dn].all(|q| q.fmt != FMT_MLX and not is_dq(q.fmt) and not q.accel and q.bias.len() == 0)
         and same_gpack(gate, up)
         and up.rows == gate.rows
         and dn.cols == gate.rows
@@ -404,7 +506,7 @@ fn gfmt_rows(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, 
 
 ## Whether `fmt` is a K-quant (super-blocks of 256 weights).
 fn is_kfmt(fmt int) bool
-    fmt >= FMT_Q6_K
+    fmt >= FMT_Q6_K and fmt <= FMT_Q2_K
 
 ## Bytes of one super-block of a K-quant `fmt`.
 fn kblock_bytes(fmt int) int
@@ -443,6 +545,8 @@ fn ksums(mut out List[int], fmt int, d bytes, off int, rb int, x bytes)
 
 ## Row `r` of a GGUF-format `m` as floats (the embedding lookup).
 fn gdequant_row(d bytes, m QLin, bf List[float], r int) List[float]
+    if is_dq(m.fmt)
+        return dq_row(d, m, r)
     if m.fmt == FMT_Q6_K
         return q6_row(d, m, bf, r)
     if m.fmt == FMT_Q4_K or m.fmt == FMT_Q5_K
@@ -1252,7 +1356,7 @@ fn gstack_k(d bytes, ms List[QLin], bf List[float], a int, b int, gbs List[GBloc
 ## no `--accel`.
 fn gguf_k(ms List[QLin], nt int) bool
     m0 := ms[0]
-    nt > 1 and nt <= steps_max(m0.act8) and ms.all(|m| m.fmt != FMT_MLX and not m.accel)
+    nt > 1 and nt <= steps_max(m0.act8) and ms.all(|m| m.fmt != FMT_MLX and not is_dq(m.fmt) and not m.accel)
 
 ## The tokens `xs` packed by `gpack` as one block (`gblock_of`).
 fn gkblock(xs List[List[float]], m QLin) GBlock
@@ -1918,3 +2022,35 @@ fn test_glin(off int, rows int, cols int, fmt int, mode int, tasks int) QLin
         aux: [],
         q6f: mode == 2,
     )
+
+@test fn dq_formats_read_like_llama_cpp()
+    # One Q5_1 block: d = 0.5 (0x3800), m = -1.0 (0xbc00), qh bit 0 and bit
+    # 16 set, nibbles j low and 15 - j high: weight 0 is (0 | 16) * 0.5 - 1,
+    # weight 1 is 1 * 0.5 - 1, weight 16 is (15 | 16) * 0.5 - 1.
+    mut raw := [(0x00).to_u8(), (0x38).to_u8(), (0x00).to_u8(), (0xbc).to_u8()]
+    for b in [1, 0, 1, 0]
+        raw.push(b.to_u8())
+    for j in 0..16
+        raw.push((j | ((15 - j) << 4)).to_u8())
+    d := bytes.from_list(raw)
+    q := test_glin(0, 1, 32, FMT_Q5_1, 0, 0)
+    w := dq_row(d, q, 0)
+    assert_eq(w[0], 7.0)
+    assert_eq(w[1], -0.5)
+    assert_eq(w[16], 14.5)
+    assert_eq(w[17], 6.0)
+    # The same 20 bytes less `qh` as Q4_1.
+    d41 := bytes.from_list(raw[..4].concat(raw[8..]))
+    w41 := dq_row(d41, test_glin(0, 1, 32, FMT_Q4_1, 0, 0), 0)
+    assert_eq(w41[0], -1.0)
+    assert_eq(w41[16], 6.5)
+    # F16 rows: the in-place dot is the dot of the row read as floats.
+    mut hb := List[u8]()
+    for c in 0..64
+        hb.push_f16_le((c % 7 - 3).to_float() / 4.0)
+    dh := bytes.from_list(hb)
+    m := test_glin(0, 2, 32, FMT_F16, 0, 0)
+    x := [(c % 5).to_float() - 2.0 for c in 0..32]
+    y := dq_matvec(dh, m, x)
+    assert_eq(y[0], x.dot(dq_row(dh, m, 0)))
+    assert_eq(y[1], x.dot(dq_row(dh, m, 1)))

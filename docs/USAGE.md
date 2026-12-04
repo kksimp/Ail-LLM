@@ -223,6 +223,43 @@ directory), named by the file's size and a hash of samples of it (its modificati
 checked too). Later runs map that table and start in a few milliseconds. The model
 directory is never written to; delete the cache directory to rebuild.
 
+### Tokenizer models
+
+The tokenizer follows llama.cpp's rules for each model kind, from the metadata alone, and
+gives llama.cpp's ids (or Hugging Face's for a `tokenizer.json`):
+
+| model | from | how |
+|---|---|---|
+| byte-level BPE | GGUF `gpt2`, `tokenizer.json` with ByteLevel | the pre-tokenizer of `tokenizer.ggml.pre`, then merges by rank |
+| SentencePiece | GGUF `llama` (Llama 2, Mistral, Gemma 1-3, Phi-3, TinyLlama) | spaces as `▁`, adjacent pieces joined by the score of the token they make, `<0xXX>` byte tokens for the rest |
+| unigram | GGUF `t5` | the charsmap normalizer, then the split whose scores add up highest |
+| BPE over characters | `tokenizer.json` without ByteLevel (`Prepend`/`Replace` normalizer or `Metaspace`, byte fallback) | merges by rank over characters, `<0xXX>` byte tokens for the rest |
+
+Special tokens (types control, user-defined and unknown, and the end-of-turn and
+fill-in-the-middle texts llama.cpp takes as control) are cut out first, longest first;
+`tokenizer.ggml.add_bos_token`, `add_eos_token`, `add_space_prefix`,
+`remove_extra_whitespaces` and `metaspace.prepend_scheme` are honoured. Not yet: GGUF
+`gemma4` (it needs its regex pre-tokenizer), `bert` (WordPiece), `rwkv`, `plamo2`.
+
+`./run.sh tokcheck MODEL...` (`.\run.ps1 tokcheck` on Windows) checks the ids text by text
+over `tools/tok-cases.txt` against llama.cpp's `llama-tokenize` (named by `LLAMA_TOKENIZE`)
+for a GGUF file, or the `tokenizers` package for a model directory, and against llama.cpp's
+`ggml-vocab-*.gguf.inp`/`.out` files when they sit next to the GGUF file.
+`ail-llm tokenize MODEL FILE --cases` prints one line of ids a text of such a file.
+
+Pre-tokenizers: every `tokenizer.ggml.pre` name llama.cpp knows (`src/llm/pre_data.ail`,
+written by `tools/unicode/gen_pre.py` from llama.cpp's sources at the tag it names) splits
+as llama.cpp does: its hand-written splitters ported, the other regexes run by a
+backtracking engine in AIL (`src/llm/rx.ail`) over the Unicode 15.1 categories of
+`src/llm/ucat_data.ail` (`tools/unicode/gen_ucat.py`). The name also sets llama.cpp's
+`ignore_merges` and BOS defaults. A `tokenizer.json` pre-tokenizer runs its own
+normalizers, Split regexes, ByteLevel, Digits, Whitespace and Punctuation steps. Names
+whose pieces are raw UTF-8 rather than bytes are refused for now. `python3
+tools/pre_sweep.py MODEL.gguf` gives one vocabulary every name in turn and compares each
+with `llama-tokenize`. Windows builds of llama.cpp cut code points above U+FFFF in regexes
+with no Unicode class, so `afmoe` differs there on some emoji; take a Linux or macOS
+`llama-tokenize` as the reference for it.
+
 ## Same bits on every machine
 
 `./run.sh samebits` builds a tiny model from SHAKE-256 output (no download), feeds 150 token
@@ -793,7 +830,11 @@ src/llm/kv8.ail        the 8-bit KV cache (`--kv i8`): writing, attention by int
 src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256
 src/llm/spec.ail       drafts: guessed tokens fed as a block, kept while the model agrees
 src/llm/memo.ail       memo files: greedy continuations by a chain hash of the prefix, any machine
-src/llm/tok.ail        byte-level BPE tokenizer: pre-tokenizer, BPE over token ids
+src/llm/tok.ail        tokenizer: special tokens cut out, byte-level BPE (pre-tokenizer, merges)
+src/llm/pre.ail        pre-tokenizers: llama.cpp's by name, a tokenizer.json's steps
+src/llm/rx.ail         the regex engine the pre-tokenizers run on
+src/llm/ucat.ail       Unicode categories, white space and lowercase (tables in ucat_data.ail)
+src/llm/tok_spm.ail    SentencePiece (by score), unigram (Viterbi) and BPE over characters
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
 src/llm/sample.ail     the sampling chain and its seeded random generator

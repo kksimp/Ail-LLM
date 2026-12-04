@@ -1,0 +1,656 @@
+# A small backtracking regex engine for pre-tokenizer patterns (pre.ail).
+#
+# It matches as ECMAScript's std::regex does in llama.cpp and as Oniguruma does
+# in Hugging Face tokenizers: the alternatives in order, greedy quantifiers that
+# give back one step at a time, atomic lookaheads. Text and patterns are lists
+# of code units (code points, or llama.cpp's one-byte "collapsed" classes).
+#
+# Two kinds of classes: ECMAScript's (`uni` false), where \s \d \w are ASCII
+# and \p{..} was rewritten away by the caller as llama.cpp does, and Unicode
+# ones (`uni` true, tokenizer.json patterns): \s is White_Space, \d is Nd, \w
+# letters, marks, Nd and Pc, and \p{..} \P{..} name general categories.
+#
+# Supported: | ( ) (?: ) (?= ) (?! ) (?> ) (?i: ) (?i) * + ? {n} {n,} {n,m}, the
+# lazy (`*?`) and possessive (`*+`) forms, [..] [^..] with ranges, . ^ $ \b \B,
+# \s \S \d \D \w \W \p{X} \P{X} \t \n \r \v \f \0 \xHH \uHHHH \u{H..} and
+# escaped punctuation.
+
+RX_SET := 1
+RX_SPLIT := 2
+RX_JMP := 3
+RX_BOL := 4
+RX_EOL := 5
+RX_WORDB := 6
+RX_NWORDB := 7
+RX_LOOK := 8
+RX_NLOOK := 9
+RX_ATOMIC := 10
+RX_MATCH := 11
+
+## Kinds of class items besides ranges.
+RK_SPACE := 1
+RK_DIGIT := 2
+RK_WORD := 3
+## A general-category mask (bit `GC_*`) for \p{..}.
+RK_CATS := 4
+
+## A character class: ranges and special items, each with its own negation,
+## and the negation of the whole.
+struct RxSet
+    neg bool
+    icase bool
+    lo List[int]
+    hi List[int]
+    kinds List[int]
+    args List[int]
+    nots List[bool]
+
+## A compiled pattern: one instruction is (op, x, y); jumps are relative.
+pub struct Rx
+    op List[int]
+    x List[int]
+    y List[int]
+    sets List[RxSet]
+    uni bool
+
+## A program fragment while compiling; its jumps are relative, so fragments
+## join by concatenation.
+struct Frag
+    op List[int]
+    x List[int]
+    y List[int]
+
+fn frag() Frag
+    Frag(op: [], x: [], y: [])
+
+fn Frag.add(mut self, op int, x int, y int)
+    self.op.push(op)
+    self.x.push(x)
+    self.y.push(y)
+
+fn Frag.append(mut self, f Frag)
+    self.op.extend(f.op)
+    self.x.extend(f.x)
+    self.y.extend(f.y)
+
+fn Frag.len(self) int
+    self.op.len()
+
+## The parser's state over the pattern's code units.
+struct RxParser
+    p List[int]
+    at int
+    uni bool
+    icase bool
+    sets List[RxSet]
+
+fn new_set(icase bool) RxSet
+    RxSet(neg: false, icase: icase, lo: [], hi: [], kinds: [], args: [], nots: [])
+
+fn RxSet.range(mut self, a int, b int)
+    self.lo.push(a)
+    self.hi.push(b)
+
+fn RxSet.kind(mut self, k int, arg int, neg bool)
+    self.kinds.push(k)
+    self.args.push(arg)
+    self.nots.push(neg)
+
+fn RxParser.peek(self) int
+    if self.at < self.p.len() then self.p[self.at] else -1
+
+fn RxParser.peek_at(self, k int) int
+    if self.at + k < self.p.len() then self.p[self.at + k] else -1
+
+fn RxParser.fail(self, why str) Fail
+    Fail(msg: "regex: {why} at {self.at} in {codes_text(self.p)}")
+
+fn codes_text(cs List[int]) str
+    [char.from_code(c) else '?' for c in cs].join("")
+
+## Compiles `pattern` (code units) to a program; `uni` picks Unicode classes.
+pub fn rx_compile(pattern List[int], uni bool) Rx ! Fail
+    mut ps := RxParser(p: pattern, at: 0, uni: uni, icase: false, sets: [])
+    body := ps.alt()?
+    if ps.at < pattern.len()
+        return ps.fail("unexpected )")
+    mut f := body
+    f.add(RX_MATCH, 0, 0)
+    Rx(op: f.op, x: f.x, y: f.y, sets: ps.sets, uni: uni)
+
+## Compiles the text of a pattern.
+pub fn rx_compile_str(pattern str, uni bool) Rx ! Fail
+    rx_compile([c.code() for c in pattern.chars()], uni)
+
+## alt := seq ('|' seq)*
+fn RxParser.alt(mut self) Frag ! Fail
+    mut first := self.seq()?
+    if self.peek() != '|'.code()
+        return first
+    mut alts := [first]
+    while self.peek() == '|'.code()
+        self.at += 1
+        alts.push(self.seq()?)
+    # SPLIT a, next; a; JMP end; SPLIT b, next; b; JMP end; ...; last
+    mut total := 0
+    for k, a in alts.enumerate()
+        total += a.len() + (if k + 1 < alts.len() then 2 else 0)
+    mut out := frag()
+    for k, a in alts.enumerate()
+        if k + 1 < alts.len()
+            out.add(RX_SPLIT, 1, a.len() + 2)
+            out.append(a)
+            out.add(RX_JMP, total - out.len(), 0)
+        else
+            out.append(a)
+    out
+
+## seq := (atom quantifier?)*
+fn RxParser.seq(mut self) Frag ! Fail
+    mut out := frag()
+    while true
+        c := self.peek()
+        if c < 0 or c == '|'.code() or c == ')'.code()
+            break
+        a := self.atom()?
+        out.append(self.quantified(a)?)
+    out
+
+## The digits at the parser's position as a number, or -1 when there are none.
+fn RxParser.number(mut self) int
+    mut n := -1
+    while true
+        c := self.peek()
+        if c < '0'.code() or c > '9'.code()
+            break
+        n = (if n < 0 then 0 else n) * 10 + c - '0'.code()
+        self.at += 1
+    n
+
+## The quantifier after an atom, applied to its fragment `a`.
+fn RxParser.quantified(mut self, a Frag) Frag ! Fail
+    c := self.peek()
+    mut lo := 1
+    mut hi := 1
+    if c == '*'.code()
+        lo = 0
+        hi = -1
+        self.at += 1
+    elif c == '+'.code()
+        lo = 1
+        hi = -1
+        self.at += 1
+    elif c == '?'.code()
+        lo = 0
+        hi = 1
+        self.at += 1
+    elif c == '{'.code()
+        save := self.at
+        self.at += 1
+        n := self.number()
+        if n < 0
+            self.at = save
+            return a
+        lo = n
+        hi = n
+        if self.peek() == ','.code()
+            self.at += 1
+            m := self.number()
+            hi = m
+        if self.peek() != '}'.code()
+            self.at = save
+            return a
+        self.at += 1
+        if hi >= 0 and hi < lo
+            return self.fail("bad {n} quantifier")
+    else
+        return a
+    mut lazy := false
+    mut possessive := false
+    if self.peek() == '?'.code()
+        lazy = true
+        self.at += 1
+    elif self.peek() == '+'.code()
+        possessive = true
+        self.at += 1
+    mut out := frag()
+    for _i in 0..lo
+        out.append(a)
+    if hi < 0
+        out.append(star(a, lazy))
+    else
+        mut opt := frag()
+        for _j in 0..hi - lo
+            mut inner := a
+            inner.append(opt)
+            opt = optional(inner, lazy)
+        out.append(opt)
+    if possessive
+        return atomic(out)
+    out
+
+fn star(a Frag, lazy bool) Frag
+    n := a.len()
+    mut out := frag()
+    if lazy
+        out.add(RX_SPLIT, n + 2, 1)
+    else
+        out.add(RX_SPLIT, 1, n + 2)
+    out.append(a)
+    out.add(RX_JMP, -(n + 1), 0)
+    out
+
+fn optional(a Frag, lazy bool) Frag
+    n := a.len()
+    mut out := frag()
+    if lazy
+        out.add(RX_SPLIT, n + 1, 1)
+    else
+        out.add(RX_SPLIT, 1, n + 1)
+    out.append(a)
+    out
+
+## A sub-program run on its own at the current position: `op` is RX_LOOK,
+## RX_NLOOK or RX_ATOMIC; the body follows the instruction and ends in
+## RX_MATCH, and the program goes on after it.
+fn sub_program(op int, body Frag) Frag
+    mut out := frag()
+    out.add(op, body.len() + 2, 0)
+    out.append(body)
+    out.add(RX_MATCH, 0, 0)
+    out
+
+fn atomic(a Frag) Frag
+    sub_program(RX_ATOMIC, a)
+
+fn RxParser.one_set(mut self, s RxSet) Frag
+    self.sets.push(s)
+    mut out := frag()
+    out.add(RX_SET, self.sets.len() - 1, 0)
+    out
+
+## atom := group | class | escape | . | ^ | $ | literal
+fn RxParser.atom(mut self) Frag ! Fail
+    c := self.peek()
+    self.at += 1
+    if c == '('.code()
+        mut op := 0
+        save_icase := self.icase
+        if self.peek() == '?'.code()
+            k := self.peek_at(1)
+            if k == ':'.code()
+                self.at += 2
+            elif k == '='.code()
+                op = RX_LOOK
+                self.at += 2
+            elif k == '!'.code()
+                op = RX_NLOOK
+                self.at += 2
+            elif k == '>'.code()
+                op = RX_ATOMIC
+                self.at += 2
+            elif k == 'i'.code()
+                self.at += 2
+                self.icase = true
+                if self.peek() == ')'.code()
+                    # (?i) turns case folding on for the rest of the group.
+                    self.at += 1
+                    return frag()
+                if self.peek() != ':'.code()
+                    return self.fail("unsupported group flag")
+                self.at += 1
+            else
+                return self.fail("unsupported group")
+        body := self.alt()?
+        if self.peek() != ')'.code()
+            return self.fail("missing )")
+        self.at += 1
+        self.icase = save_icase
+        if op == 0
+            return body
+        return sub_program(op, body)
+    if c == '['.code()
+        s := self.class()?
+        return self.one_set(s)
+    if c == '.'.code()
+        mut s := new_set(false)
+        s.neg = true
+        s.range(10, 10)
+        s.range(13, 13)
+        if self.uni
+            s.range(0x2028, 0x2029)
+        return self.one_set(s)
+    if c == '^'.code()
+        mut out := frag()
+        out.add(RX_BOL, 0, 0)
+        return out
+    if c == '$'.code()
+        mut out := frag()
+        out.add(RX_EOL, 0, 0)
+        return out
+    if c == '\\'.code()
+        k := self.peek()
+        if k == 'b'.code() or k == 'B'.code()
+            self.at += 1
+            mut out := frag()
+            out.add(if k == 'b'.code() then RX_WORDB else RX_NWORDB, 0, 0)
+            return out
+        mut s := new_set(self.icase)
+        self.escape(mut s)?
+        return self.one_set(s)
+    if c < 0
+        return self.fail("pattern ends early")
+    if c == '*'.code() or c == '+'.code() or c == '?'.code()
+        return self.fail("nothing to repeat")
+    mut s := new_set(self.icase)
+    s.range(c, c)
+    self.one_set(s)
+
+## The escape after a backslash, added to `s`.
+fn RxParser.escape(mut self, mut s RxSet) ! Fail
+    k := self.peek()
+    if k < 0
+        return self.fail("pattern ends in \\")
+    self.at += 1
+    kc := char.from_code(k) else return self.fail("bad escape")
+    match kc
+        's' => s.kind(RK_SPACE, 0, false)
+        'S' => s.kind(RK_SPACE, 0, true)
+        'd' => s.kind(RK_DIGIT, 0, false)
+        'D' => s.kind(RK_DIGIT, 0, true)
+        'w' => s.kind(RK_WORD, 0, false)
+        'W' => s.kind(RK_WORD, 0, true)
+        'p' | 'P' if self.uni and self.peek() == '{'.code() =>
+            close := self.p[self.at..].index_of('}'.code()) else return self.fail("missing }")
+            mut name := codes_text(self.p[self.at + 1..self.at + close])
+            self.at += close + 1
+            mut neg := kc == 'P'
+            if name.starts_with("^")
+                neg = not neg
+                name = name.slice(1)
+            mask := category_mask(name) else return self.fail("unknown property {name}")
+            s.kind(RK_CATS, mask, neg)
+        't' => s.range(9, 9)
+        'n' => s.range(10, 10)
+        'v' => s.range(11, 11)
+        'f' => s.range(12, 12)
+        'r' => s.range(13, 13)
+        '0' => s.range(0, 0)
+        'x' =>
+            v := self.hex(2)?
+            s.range(v, v)
+        'u' =>
+            mut v := 0
+            if self.peek() == '{'.code()
+                self.at += 1
+                while self.peek() != '}'.code()
+                    if self.peek() < 0
+                        return self.fail("missing }")
+                    v = v * 16 + self.hex(1)?
+                self.at += 1
+            else
+                v = self.hex(4)?
+            s.range(v, v)
+        _ => s.range(k, k)
+
+fn RxParser.hex(mut self, n int) int ! Fail
+    mut v := 0
+    for _i in 0..n
+        c := self.peek()
+        d := if c >= '0'.code() and c <= '9'.code()
+            c - '0'.code()
+        elif c >= 'a'.code() and c <= 'f'.code()
+            c - 'a'.code() + 10
+        elif c >= 'A'.code() and c <= 'F'.code()
+            c - 'A'.code() + 10
+        else
+            return self.fail("bad hex digit")
+        v = v * 16 + d
+        self.at += 1
+    v
+
+## class := '[' '^'? item* ']' with item := unit ('-' unit)? | escape
+fn RxParser.class(mut self) RxSet ! Fail
+    mut s := new_set(self.icase)
+    if self.peek() == '^'.code()
+        s.neg = true
+        self.at += 1
+    mut first := true
+    while true
+        c := self.peek()
+        if c < 0
+            return self.fail("missing ]")
+        if c == ']'.code() and not first
+            self.at += 1
+            break
+        first = false
+        self.at += 1
+        mut lo := c
+        if c == '\\'.code()
+            mut one := new_set(false)
+            self.escape(mut one)?
+            if one.kinds.len() > 0
+                s.kind(one.kinds[0], one.args[0], one.nots[0])
+                continue
+            lo = one.lo[0]
+        if self.peek() == '-'.code() and self.peek_at(1) != ']'.code() and self.peek_at(1) >= 0
+            self.at += 1
+            mut hi := self.peek()
+            self.at += 1
+            if hi == '\\'.code()
+                mut one := new_set(false)
+                self.escape(mut one)?
+                if one.kinds.len() > 0
+                    return self.fail("class in a range")
+                hi = one.lo[0]
+            if hi < lo
+                return self.fail("range out of order")
+            s.range(lo, hi)
+        else
+            s.range(lo, lo)
+    s
+
+## The general categories (as a mask of `GC_*` bits) a property name stands for.
+fn category_mask(name str) int?
+    groups := [
+        ("L", ["Ll", "Lm", "Lo", "Lt", "Lu"]),
+        ("Letter", ["Ll", "Lm", "Lo", "Lt", "Lu"]),
+        ("LC", ["Ll", "Lt", "Lu"]),
+        ("M", ["Mc", "Me", "Mn"]),
+        ("Mark", ["Mc", "Me", "Mn"]),
+        ("N", ["Nd", "Nl", "No"]),
+        ("Number", ["Nd", "Nl", "No"]),
+        ("P", ["Pc", "Pd", "Pe", "Pf", "Pi", "Po", "Ps"]),
+        ("Punctuation", ["Pc", "Pd", "Pe", "Pf", "Pi", "Po", "Ps"]),
+        ("S", ["Sc", "Sk", "Sm", "So"]),
+        ("Symbol", ["Sc", "Sk", "Sm", "So"]),
+        ("Z", ["Zl", "Zp", "Zs"]),
+        ("Separator", ["Zl", "Zp", "Zs"]),
+        ("C", ["Cc", "Cf", "Cn", "Co", "Cs"]),
+        ("Other", ["Cc", "Cf", "Cn", "Co", "Cs"]),
+    ]
+    mut names := [name]
+    for g in groups
+        if g.0 == name
+            names = g.1
+    mut mask := 0
+    for n in names
+        k := GC_NAMES.index_of(n) else return none
+        mask = mask | (1 << k)
+    mask
+
+## The general category names by `GC_*` number.
+GC_NAMES := ["Cn", "Cc", "Cf", "Co", "Cs", "Ll", "Lm", "Lo", "Lt", "Lu", "Mc", "Me", "Mn", "Nd", "Nl", "No", "Pc", "Pd", "Pe", "Pf", "Pi", "Po", "Ps", "Sc", "Sk", "Sm", "So", "Zl", "Zp", "Zs"]
+
+fn is_word_unit(c int, uni bool) bool
+    if not uni
+        return (c >= 'a'.code() and c <= 'z'.code()) or (c >= 'A'.code() and c <= 'Z'.code()) or (c >= '0'.code() and c <= '9'.code()) or c == '_'.code()
+    g := gen_cat(c)
+    (g >= GC_LL and g <= GC_ND) or g == GC_PC
+
+fn kind_has(k int, arg int, c int, uni bool) bool
+    match k
+        1 =>
+            if uni
+                is_white(c)
+            else
+                c == 32 or (c >= 9 and c <= 13)
+        2 =>
+            if uni
+                gen_cat(c) == GC_ND
+            else
+                c >= '0'.code() and c <= '9'.code()
+        3 => is_word_unit(c, uni)
+        _ => ((arg >> gen_cat(c)) & 1) == 1
+
+fn ranges_have(s RxSet, c int) bool
+    for i in 0..s.lo.len()
+        if c >= s.lo[i] and c <= s.hi[i]
+            return true
+    false
+
+fn set_has(s RxSet, c int, uni bool) bool
+    mut hit := ranges_have(s, c)
+    if not hit and s.icase
+        lc := cpt_lower(c)
+        hit = (lc != c and ranges_have(s, lc)) or (c < 128 and c >= 'a'.code() and c <= 'z'.code() and ranges_have(s, c - 32))
+        if not hit and c >= 128
+            for i in 0..s.lo.len()
+                if s.lo[i] == s.hi[i] and cpt_lower(s.lo[i]) == lc
+                    hit = true
+                    break
+    if not hit
+        for i in 0..s.kinds.len()
+            if kind_has(s.kinds[i], s.args[i], c, uni) != s.nots[i]
+                hit = true
+                break
+    hit != s.neg
+
+fn word_at(r Rx, t List[int], i int, begin int, end int) bool
+    i >= begin and i < end and is_word_unit(t[i], r.uni)
+
+## Runs the program from `pc0` at `start` of `t`, which ends at `end` (no
+## look past it) and may be looked behind back to `begin`. The end of the first
+## match in priority order, or -1. With `not_null`, an empty match does not count.
+fn rx_run(r Rx, t List[int], begin int, start int, end int, pc0 int, not_null bool) int
+    mut st_pc := List[int]()
+    mut st_pos := List[int]()
+    mut pc := pc0
+    mut pos := start
+    while true
+        op := r.op[pc]
+        mut ok := true
+        if op == RX_SET
+            if pos < end and set_has(r.sets[r.x[pc]], t[pos], r.uni)
+                pos += 1
+                pc += 1
+            else
+                ok = false
+        elif op == RX_SPLIT
+            st_pc.push(pc + r.y[pc])
+            st_pos.push(pos)
+            pc += r.x[pc]
+        elif op == RX_JMP
+            pc += r.x[pc]
+        elif op == RX_MATCH
+            if not (not_null and pos == start)
+                return pos
+            ok = false
+        elif op == RX_EOL
+            ok = pos == end
+            pc += 1
+        elif op == RX_BOL
+            ok = pos == begin
+            pc += 1
+        elif op == RX_WORDB or op == RX_NWORDB
+            edge := word_at(r, t, pos - 1, begin, end) != word_at(r, t, pos, begin, end)
+            ok = edge == (op == RX_WORDB)
+            pc += 1
+        else
+            got := rx_run(r, t, begin, pos, end, pc + 1, false)
+            if op == RX_ATOMIC
+                if got >= 0
+                    pos = got
+                else
+                    ok = false
+            else
+                ok = (got >= 0) == (op == RX_LOOK)
+            pc += r.x[pc]
+        if not ok
+            if st_pc.is_empty()
+                return -1
+            pc = st_pc.pop() else -1
+            pos = st_pos.pop() else -1
+    -1
+
+## The first match of `r` in `t[from..end]`, searching as std::regex_search does
+## from each position in turn: (start, end), or none.
+pub fn rx_find(r Rx, t List[int], begin int, from int, end int) (int, int)?
+    for s in from..end + 1
+        e := rx_run(r, t, begin, s, end, 0, false)
+        if e >= 0
+            return (s, e)
+    none
+
+## The lengths of the pieces of `t[begin..end]` as llama.cpp's
+## `unicode_regex_split_stl` cuts it with std::regex_iterator: each match a
+## piece, and the text between matches a piece. After an empty match the next
+## search first tries the same position for a non-empty match, then goes on
+## from the next one, as the iterator does; empty matches give empty pieces.
+pub fn rx_split_lengths(r Rx, t List[int], begin int, end int, mut out List[int])
+    mut at := begin
+    mut done := begin
+    mut after_empty := false
+    while at <= end
+        mut s := -1
+        mut e := -1
+        if after_empty
+            got := rx_run(r, t, begin, at, end, 0, true)
+            if got >= 0
+                s = at
+                e = got
+            else
+                at += 1
+                after_empty = false
+                if at > end
+                    break
+        if s < 0
+            if m := rx_find(r, t, begin, at, end)
+                s = m.0
+                e = m.1
+            else
+                break
+        if s > done
+            out.push(s - done)
+        out.push(e - s)
+        done = e
+        at = e
+        after_empty = e == s
+    if done < end
+        out.push(end - done)
+
+@test fn regex_matches_like_ecmascript()
+    r := rx_compile_str(r"'s|'t| ?\p{L}+| ?[^\s\p{L}]+|\s+(?!\S)|\s+", true)?
+    t := [c.code() for c in "it's  ok!".chars()]
+    mut lens := List[int]()
+    rx_split_lengths(r, t, 0, t.len(), mut lens)
+    assert_eq(lens, [2, 2, 1, 3, 1])
+    d := rx_compile_str(r"\d{1,3}", false)?
+    u := [c.code() for c in "1234567".chars()]
+    mut dl := List[int]()
+    rx_split_lengths(d, u, 0, u.len(), mut dl)
+    assert_eq(dl, [3, 3, 1])
+    z := rx_compile_str(r"(?=(\d{3})+(?!\d))", false)?
+    mut zl := List[int]()
+    rx_split_lengths(z, u, 0, u.len(), mut zl)
+    assert_eq(zl, [1, 0, 3, 0, 3])
+    q := rx_compile_str(r"[^(\s|.,!?)]+", false)?
+    v := [c.code() for c in "ab, (cd)".chars()]
+    mut ql := List[int]()
+    rx_split_lengths(q, v, 0, v.len(), mut ql)
+    assert_eq(ql, [2, 3, 2, 1])
+    i := rx_compile_str(r"(?i:'s|'re)|x{2,}+", true)?
+    w := [c.code() for c in "'S'Rexxx".chars()]
+    mut il := List[int]()
+    rx_split_lengths(i, w, 0, w.len(), mut il)
+    assert_eq(il, [2, 3, 3])

@@ -1,0 +1,344 @@
+use std.unicode
+
+# The SentencePiece-style tokenizers, as llama.cpp runs them: `KIND_SPM`
+# merges adjacent pieces by the score of the token they make
+# (`llm_tokenizer_spm_session`), `KIND_BPE_SPACE` by merge rank over
+# characters (its BPE session without byte-level pieces), `KIND_UGM` picks the
+# best-scoring split (`llm_tokenizer_ugm_session`, Viterbi). The texts come in
+# with U+2581 for spaces already (`encode`); what no token covers becomes
+# byte tokens (`<0xXX>`), or the unknown token.
+
+## The bytes of the UTF-8 character that starts with byte `c` (llama.cpp's
+## `unicode_len_utf8`: a stray continuation byte counts as one).
+fn utf8_len(c int) int
+    h := c >> 4
+    if h < 12
+        return 1
+    if h < 14
+        return 2
+    if h == 14
+        return 3
+    4
+
+## The pieces of a text being merged, a linked list in place: piece `k` is
+## the bytes [st[k], st[k] + ln[k]) (ln 0 once merged into the piece before
+## it), `pv` and `nx` its neighbours (-1 at the ends), `ids` its token (-1
+## for none).
+struct Syms
+    st List[int]
+    ln List[int]
+    pv List[int]
+    nx List[int]
+    ids List[int]
+
+## The priority (lower first) and token of joining pieces `l` and `r`, or
+## (-1, -1) when they don't join: by the rank of the score of the token
+## their bytes make (`by_score`), else by the rank of the merge of their two
+## tokens.
+fn pair_of(t Tokenizer, s bytes, by_score bool, y Syms, l int, r int) (int, int)
+    if by_score
+        id := t.find(s, y.st[l], y.st[r] + y.ln[r])
+        if id < 0
+            return (-1, -1)
+        return (t.rank(id), id)
+    a := y.ids[l]
+    b := y.ids[r]
+    if a < 0 or b < 0
+        return (-1, -1)
+    m := t.merge(a, b)
+    if m < 0
+        return (-1, -1)
+    (m / ID_LIMIT, m % ID_LIMIT)
+
+## A binary min-heap of keys in a list (`Heap` isn't in the native subset):
+## `key` added.
+fn heap_push(mut h List[int], key int)
+    h.push(key)
+    mut i := h.len() - 1
+    while i > 0
+        p := (i - 1) / 2
+        if h[p] <= h[i]
+            break
+        v := h[p]
+        h[p] = h[i]
+        h[i] = v
+        i = p
+
+## The smallest key of heap `h`, taken out, or none when it is empty.
+fn heap_pop(mut h List[int]) int?
+    n := h.len()
+    if n == 0
+        return none
+    top := h[0]
+    h[0] = h[n - 1]
+    _ := h.pop()
+    m := n - 1
+    mut i := 0
+    while true
+        a := 2 * i + 1
+        if a >= m
+            break
+        mut c := a
+        if a + 1 < m and h[a + 1] < h[a]
+            c = a + 1
+        if h[i] <= h[c]
+            break
+        v := h[c]
+        h[c] = h[i]
+        h[i] = v
+        i = c
+    top
+
+fn push_pair(t Tokenizer, s bytes, by_score bool, y Syms, l int, r int, mut heap List[int])
+    if l < 0 or r < 0
+        return
+    p := pair_of(t, s, by_score, y, l, r)
+    if p.0 >= 0
+        heap_push(mut heap, p.0 * 4294967296 + l)
+
+## Merges the characters of `s` into tokens and adds their ids to `out`:
+## always the best pair first (the lowest priority, then the leftmost), as
+## llama.cpp's queue takes them.
+fn rank_merge(t Tokenizer, s bytes, by_score bool, mut out List[int])
+    n := s.len()
+    if n == 0
+        return
+    mut y := Syms(st: [], ln: [], pv: [], nx: [], ids: [])
+    mut i := 0
+    while i < n
+        w := utf8_len(s[i].to_int()).min(n - i)
+        k := y.st.len()
+        y.st.push(i)
+        y.ln.push(w)
+        y.pv.push(k - 1)
+        y.nx.push(if i + w == n then -1 else k + 1)
+        y.ids.push(t.find(s, i, i + w))
+        i += w
+    mut heap := List[int]()
+    for k in 1..y.st.len()
+        push_pair(t, s, by_score, y, k - 1, k, mut heap)
+    while true
+        key := heap_pop(mut heap) else break
+        l := key & 4294967295
+        prio := key >> 32
+        if y.ln[l] == 0
+            continue
+        r := y.nx[l]
+        if r < 0
+            continue
+        # A queued pair whose pieces changed since is stale: the pair the
+        # pieces make now was queued when they changed.
+        p := pair_of(t, s, by_score, y, l, r)
+        if p.0 != prio
+            continue
+        y.ln[l] += y.ln[r]
+        y.ln[r] = 0
+        y.ids[l] = p.1
+        y.nx[l] = y.nx[r]
+        if y.nx[r] >= 0
+            y.pv[y.nx[r]] = l
+        push_pair(t, s, by_score, y, y.pv[l], l, mut heap)
+        push_pair(t, s, by_score, y, l, y.nx[l], mut heap)
+    mut k := 0
+    while k != -1
+        if y.ids[k] >= 0
+            out.push(y.ids[k])
+        else
+            for j in y.st[k]..y.st[k] + y.ln[k]
+                b := t.byte_ids[s[j].to_int()]
+                if b >= 0
+                    out.push(b)
+                elif t.unk >= 0
+                    out.push(t.unk)
+        k = y.nx[k]
+
+## `s` with each space as U+2581.
+fn escape_spaces(s bytes) List[u8]
+    mut out := List[u8]()
+    for x in s
+        if x == 32
+            out.push_bytes(SPACE_MARK)
+        else
+            out.push(x)
+    out
+
+## The tokens of a SentencePiece-style model (`KIND_SPM`, `KIND_BPE_SPACE`)
+## for the pieces of `b` cut at special tokens (`partition`): spaces as
+## U+2581 and, with `add_space`, one before the first text and after each
+## special token (only at the very start with `prepend_first`, and not where
+## the text already starts with one).
+fn encode_spm(t Tokenizer, b bytes, frags List[(int, int, int)], mut out List[int])
+    mut prepend := t.add_space
+    for f in frags
+        if f.0 >= 0
+            out.push(f.0)
+            prepend = t.add_space and not t.prepend_first
+            continue
+        mut x := List[u8]()
+        esc := escape_spaces(b[f.1..f.2])
+        starts := esc.len() >= 3 and esc[0] == 0xE2 and esc[1] == 0x96 and esc[2] == 0x81
+        if prepend and (not t.prepend_first or not starts)
+            x.push_bytes(SPACE_MARK)
+        x.extend(esc)
+        text := bytes.from_list(x)
+        if not t.split_words
+            rank_merge(t, text, t.kind == KIND_SPM, mut out)
+        else
+            # Words start at each U+2581.
+            mut from := 0
+            mut i := if text.len() > 0 then utf8_len(text[0].to_int()) else 0
+            while i < text.len()
+                if i + 3 <= text.len() and text[i..i + 3] == SPACE_MARK
+                    rank_merge(t, text[from..i], t.kind == KIND_SPM, mut out)
+                    from = i
+                i += utf8_len(text[i].to_int())
+            if from < text.len()
+                rank_merge(t, text[from..], t.kind == KIND_SPM, mut out)
+        prepend = false
+
+## A UGM model's score for a character no token covers: the lowest normal
+## token's score less 10, in f32 as llama.cpp keeps it.
+fn ugm_unknown_score(t Tokenizer) float
+    mut lo := 3.4028234663852886e38
+    for id in 0..t.size
+        if t.type_of(id) == TT_NORMAL
+            lo = lo.min(t.score(id))
+    (lo - 10.0).to_f32().to_float()
+
+fn cmap_node(t Tokenizer, i int) int
+    t.data.u32_le(t.at_cmap + 4 + 4 * i)
+
+## The normalized form of the start of `s[off..]` and the bytes it takes: a
+## user-defined token as it is, else the longest match in the precompiled
+## charsmap (its replacement), else one character as it is.
+fn ugm_prefix(t Tokenizer, s bytes, off int) (bytes, int)
+    n := s.len()
+    if t.max_user > 0
+        mut best := 0
+        mut h := FNV_START
+        for l in 1..t.max_user.min(n - off) + 1
+            h = fnv_step(h, s[off + l - 1].to_int())
+            id := t.find_hashed(s, off, off + l, h)
+            if id >= 0 and t.type_of(id) == TT_USER
+                best = l
+        if best > 0
+            return (s[off..off + best], best)
+    if t.cmap_len > 4
+        blob := t.data.u32_le(t.at_cmap)
+        size := blob / 4
+        reps := t.at_cmap + 4 + blob
+        reps_len := t.cmap_len - 4 - blob
+        # The XOR-compressed double array: BASE in bits 10-30 (shifted by
+        # bit 9), LCHECK in bits 0-7 and 31, LEAF in bit 8.
+        base := |v int| (v >> 10) << ((v & 512) >> 6)
+        mut longest := 0
+        mut at := 0
+        if size > 0
+            mut node := base(cmap_node(t, 0))
+            mut p := off
+            while p < n
+                c := s[p].to_int()
+                if c == 0
+                    break
+                node = node ^ c
+                if node >= size
+                    break
+                v := cmap_node(t, node)
+                if (v & 2147483903) != c
+                    break
+                leaf := (v >> 8) & 1
+                node = node ^ base(v)
+                if node >= size
+                    break
+                if leaf == 1
+                    longest = p - off + 1
+                    at = cmap_node(t, node) & 2147483647
+                p += 1
+        if longest > 0 and at < reps_len
+            mut e := reps + at
+            while e < reps + reps_len and t.data[e] != 0
+                e += 1
+            return (t.data[reps + at..e], longest)
+    w := utf8_len(s[off].to_int()).min(n - off)
+    (s[off..off + w], w)
+
+## `s` normalized as a UGM model does (llama.cpp's `normalize`): charsmap
+## replacements, spaces as U+2581, one before the text with `add_space` (and
+## before every word, runs of spaces dropped, with `remove_ws`).
+fn ugm_normalize(t Tokenizer, s bytes) bytes
+    mut out := List[u8]()
+    mut prepended := false
+    mut in_word := false
+    mut off := 0
+    while off < s.len()
+        r := ugm_prefix(t, s, off)
+        for c in r.0
+            if c != 32
+                if not in_word
+                    in_word = true
+                    if (t.add_space and not prepended) or t.remove_ws
+                        out.push_bytes(SPACE_MARK)
+                        prepended = true
+                out.push(c)
+            else
+                in_word = false
+                if not t.remove_ws
+                    out.push_bytes(SPACE_MARK)
+        off += r.1
+    bytes.from_list(out)
+
+## A UGM model's tokens for `text`: the split whose scores add up highest
+## (user-defined tokens score 0, a character no token covers the unknown
+## token's score); runs of unknown tokens come out as one.
+fn ugm_encode(t Tokenizer, text bytes, mut out List[int])
+    src := if t.nfc then unicode.nfc(text.text()).to_bytes() else text
+    s := ugm_normalize(t, src)
+    n := s.len()
+    if n == 0
+        return
+    mut best := [-1.7976931348623157e308 for _a in 0..n + 1]
+    mut best_id := [t.unk for _b in 0..n + 1]
+    mut best_from := [0 for _c in 0..n + 1]
+    best[0] = 0.0
+    mut i := 0
+    while i < n
+        w := utf8_len(s[i].to_int()).min(n - i)
+        cur := best[i]
+        mut single := false
+        mut h := FNV_START
+        for l in 1..t.max_len.min(n - i) + 1
+            h = fnv_step(h, s[i + l - 1].to_int())
+            id := t.find_hashed(s, i, i + l, h)
+            if id < 0
+                continue
+            ty := t.type_of(id)
+            if ty != TT_NORMAL and ty != TT_USER and ty != TT_UNUSED
+                continue
+            if l == w
+                single = true
+            c := cur + (if ty == TT_USER then 0.0 else t.score(id))
+            if c > best[i + l]
+                best[i + l] = c
+                best_id[i + l] = id
+                best_from[i + l] = i
+        if not single
+            c := cur + t.unk_score
+            if c > best[i + w]
+                best[i + w] = c
+                best_id[i + w] = t.unk
+                best_from[i + w] = i
+        i += w
+    mut rev := List[int]()
+    mut pos := n
+    mut prev_unk := false
+    while true
+        id := best_id[pos]
+        is_unk := id == t.unk
+        if not (prev_unk and is_unk)
+            rev.push(id)
+        if best_from[pos] == 0
+            break
+        prev_unk = is_unk
+        pos = best_from[pos]
+    rev.reverse()
+    out.extend(rev)

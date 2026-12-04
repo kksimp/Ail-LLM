@@ -90,6 +90,7 @@ On Windows, the same commands go through `run.ps1` from PowerShell: `.\run.ps1 m
 |---|---|
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | full tables, models, machine, reproduce |
 | [docs/USAGE.md](docs/USAGE.md) | every command and option, GGUF, drafts, serve, source layout |
+| [docs/ARCHITECTURES.md](docs/ARCHITECTURES.md) | which of llama.cpp's architectures run, and which models were checked |
 | [docs/REFERENCE.md](docs/REFERENCE.md) | log of every timed run |
 | [docs/RESEARCH.md](docs/RESEARCH.md), [docs/EDGE.md](docs/EDGE.md), [docs/PLAN.md](docs/PLAN.md) | research, ideas, plan |
 

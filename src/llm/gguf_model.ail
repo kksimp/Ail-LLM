@@ -47,10 +47,21 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         "Q5_K" => FMT_Q5_K
         "Q3_K" => FMT_Q3_K
         "Q2_K" => FMT_Q2_K
-        _ => return Fail(msg: "{name}.weight: {w.dtype} weights are not supported yet (Q4_0, Q8_0 and Q2_K to Q6_K are)")
-    per := if is_kfmt(fmt) then 256 else GBLOCK
-    if w.shape.len() != 2 or w.shape[1] % per != 0
+        "F16" => FMT_F16
+        "F32" => FMT_F32
+        "BF16" => FMT_BF16
+        "Q4_1" => FMT_Q4_1
+        "Q5_1" => FMT_Q5_1
+        "MXFP4" => FMT_MXFP4
+        "Q5_0" => FMT_Q5_0
+        _ => return Fail(msg: "{name}.weight: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q2_K to Q6_K are)")
+    per := if is_kfmt(fmt) then 256 else (if fmt == FMT_F16 or fmt == FMT_F32 or fmt == FMT_BF16 then 1 else GBLOCK)
+    # A 3-D tensor (the experts of a mixture, moe.ail) is a matrix of all
+    # its experts' rows, one expert after the other.
+    nd := w.shape.len()
+    if nd < 2 or nd > 3 or w.shape[nd - 1] % per != 0
         return Fail(msg: "{name}.weight: expected a matrix with a multiple of {per} columns")
+    rows := if nd == 3 then w.shape[0] * w.shape[1] else w.shape[0]
     mut bias := List[float]()
     if g.tensors.contains("{name}.bias")
         bias = gvec(d, g, "{name}.bias")?
@@ -58,8 +69,8 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         woff: w.off,
         soff: 0,
         boff: 0,
-        rows: w.shape[0],
-        cols: w.shape[1],
+        rows: rows,
+        cols: w.shape[nd - 1],
         bits: if fmt == FMT_Q8_0 then 8 else 4,
         group: ggroup(fmt),
         bias: bias,
@@ -71,53 +82,524 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         aux: [],
     )
 
-## Maps the GGUF file at `path`. Nothing is copied but the norms and biases.
-## Only the decoder this program runs is accepted (architecture `qwen2`).
+## Rows `r0` to `r1 - 1` of the GGUF matrix `q` (of the type named
+## `dtype`) as a matrix of its own: a GGUF row is whole blocks, so it starts
+## `r0` rows' bytes into the tensor; the bias is cut alike. For fused
+## tensors (`attn_qkv`, a gate and up in one `ffn_up`).
+fn glin_rows(q QLin, dtype str, r0 int, r1 int) QLin
+    mut out := q
+    out.woff = q.woff + r0 * gguf_nbytes(dtype, q.cols)
+    out.rows = r1 - r0
+    if q.bias.len() > 0
+        out.bias = q.bias[r0..r1]
+    out
+
+## The query, key and value matrices of layer prefix `p`: three tensors, or
+## one `attn_qkv` cut into them (Phi 3).
+fn gqkv(d bytes, g Gguf, p str, nq int, nk int) (QLin, QLin, QLin) ! Fail
+    if not g.tensors.contains("{p}.attn_qkv.weight")
+        return (glin(d, g, "{p}.attn_q")?, glin(d, g, "{p}.attn_k")?, glin(d, g, "{p}.attn_v")?)
+    w := glin(d, g, "{p}.attn_qkv")?
+    if w.rows != nq + 2 * nk
+        return Fail(msg: "{p}.attn_qkv: {w.rows} rows, expected {nq + 2 * nk}")
+    dt := need(g.tensors, "{p}.attn_qkv.weight")?.dtype
+    (glin_rows(w, dt, 0, nq), glin_rows(w, dt, nq, nq + nk), glin_rows(w, dt, nq + nk, nq + 2 * nk))
+
+## The gate and up matrices of layer prefix `p`: two tensors, or an `ffn_up`
+## of twice `ffn` rows with the gate's first (Phi 3, llama.cpp's `swiglu`
+## of a fused tensor), or `ffn_up` alone for the plain MLP (the gate then
+## up itself, unused).
+fn ggate_up(d bytes, g Gguf, p str, ffn int) (QLin, QLin) ! Fail
+    up := glin(d, g, "{p}.ffn_up")?
+    if g.tensors.contains("{p}.ffn_gate.weight")
+        return (glin(d, g, "{p}.ffn_gate")?, up)
+    if up.rows == ffn
+        # No gate (GPT-2's kind, `Layer.gated`): the gate is up, unused.
+        return (up, up)
+    if up.rows != 2 * ffn
+        return Fail(msg: "{p}: no ffn_gate, and ffn_up has {up.rows} rows, not twice {ffn}")
+    dt := need(g.tensors, "{p}.ffn_up.weight")?.dtype
+    (glin_rows(up, dt, 0, ffn), glin_rows(up, dt, ffn, 2 * ffn))
+
+## Architectures whose GGUF query and key rows are in llama.cpp's order for
+## its "normal" rotation, pairs side by side (`llama_model_rope_type`, its
+## LLAMA_ROPE_TYPE_NORM list; chatglm too, as before).
+ROPE_NORM_ARCHS := [
+    "llama",
+    "llada",
+    "llama4",
+    "deci",
+    "baichuan",
+    "internlm2",
+    "minicpm",
+    "xverse",
+    "command-r",
+    "cohere2",
+    "cohere2moe",
+    "olmo",
+    "arctic",
+    "deepseek",
+    "deepseek2",
+    "deepseek2-ocr",
+    "deepseek32",
+    "deepseek4",
+    "deepseek41",
+    "muse-glimmer",
+    "xing4_0",
+    "muse-spark",
+    "plm",
+    "chatglm",
+    "granite",
+    "granitemoe",
+    "granitemoeshared",
+    "granitehybrid",
+    "graniteswitch",
+    "granite_swa",
+    "chameleon",
+    "bailingmoe",
+    "neo-bert",
+    "smollm3",
+    "arcee",
+    "ernie4_5",
+    "ernie4_5-moe",
+    "mistral3",
+    "eagle3",
+    "mistral4",
+    "mistral-large4",
+    "llama-embed",
+    "maincoder",
+    "glm-dsa",
+    "dots3note",
+    "nanbeige",
+    "pockettts",
+    "moshi",
+    "zonos3",
+    "limite",
+    "tiny-voca",
+    "ergo",
+    "hy_v4",
+]
+
+## The architectures this program runs: the plain decoder of `model.ail`,
+## each told apart only by what its metadata says.
+ARCHS := [
+    "qwen2",
+    "llama",
+    "qwen3",
+    "gemma2",
+    "gemma3",
+    "phi3",
+    "olmo2",
+    "exaone4",
+    "smollm3",
+    "granite",
+    "mistral3",
+    "gpt2",
+    "gptneox",
+    "phi2",
+    "stablelm",
+    "starcoder",
+    "starcoder2",
+    "falcon",
+    "bloom",
+    "mpt",
+    "refact",
+    "command-r",
+    "cohere2",
+    "internlm2",
+    "xverse",
+    "exaone",
+    "seed_oss",
+    "orion",
+    "arcee",
+    "nemotron",
+    "codeshell",
+    "olmo",
+    "minicpm",
+    "plamo",
+    "baichuan",
+    "gemma",
+    "qwen",
+    "jais",
+    "glm4",
+    "hunyuan-dense",
+    "qwen3moe",
+    "qwen2moe",
+    "olmoe",
+    "granitemoe",
+    "granitemoeshared",
+    "gpt-oss",
+    "openai-moe",
+    "deepseek2",
+]
+
+## Architectures whose norms are LayerNorm (`Config.norm_ln`, llama.cpp's
+## `LLM_NORM`).
+LN_ARCHS := [
+    "gpt2",
+    "gptneox",
+    "phi2",
+    "stablelm",
+    "starcoder",
+    "starcoder2",
+    "falcon",
+    "bloom",
+    "mpt",
+    "command-r",
+    "cohere2",
+    "orion",
+    "nemotron",
+    "codeshell",
+    "olmo",
+    "jais",
+]
+
+## Architectures whose attention and MLP read the same input
+## (`Config.parallel`); GPT-NeoX by its `use_parallel_residual`, StableLM
+## where its layers have no MLP norm.
+PARALLEL_ARCHS := ["phi2", "falcon", "command-r", "cohere2", "plamo"]
+
+## Architectures without rotation: learned positions (GPT-2, StarCoder) or
+## ALiBi (BLOOM, MPT, Refact).
+NO_ROPE_ARCHS := ["gpt2", "starcoder", "bloom", "mpt", "refact", "jais"]
+
+## The sliding-window pattern of each architecture that has one by default
+## (llama.cpp's `load_swa_pattern`): of every `n` layers the last attends to
+## all positions and the others through the window.
+fn swa_pattern(arch str) int
+    match arch
+        "gemma2" => 2
+        "gemma3" => 6
+        "olmo2" => 4
+        "exaone4" => 4
+        "cohere2" => 4
+        "gpt-oss" => 2
+        "openai-moe" => 2
+        _ => 0
+
+## Whether layer `i` rotates its queries and keys (llama.cpp's
+## `rope_pattern`): SmolLM 3 leaves out every fourth layer, EXAONE 4 with a
+## window rotates only its sliding-window layers, and so does Cohere 2; the
+## architectures of `NO_ROPE_ARCHS` rotate none.
+fn layer_rotates(arch str, i int, swa_layer bool, swa int, n_layers int) bool
+    if NO_ROPE_ARCHS.contains(arch)
+        return false
+    if arch == "baichuan"
+        # llama.cpp: only Baichuan's 7B (32 layers) rotates; the 13B has ALiBi.
+        return n_layers == 32
+    if arch == "smollm3"
+        return (i + 1) % 4 != 0
+    if (arch == "exaone4" or arch == "cohere2") and swa > 0
+        return swa_layer
+    true
+
+## The vector `name` of `g` if the file has it, else an empty list.
+fn gvec_opt(d bytes, g Gguf, name str) List[float] ! Fail
+    if not g.tensors.contains(name)
+        return List[float]()
+    gvec(d, g, name)
+
+## `x`, or 1.0 for 0.0: llama.cpp skips a scale of 0.
+fn nonzero(x float) float
+    if x == 0.0 then 1.0 else x
+
+fn meta_float(g Gguf, key str, dflt float) float
+    v := g.meta.get(key) else return dflt
+    if v.ty == 6 or v.ty == 12 then v.f else v.i.to_float()
+
+## A Q5_0 matrix as Q8_0, value for value. A Q5_0 block is a half-precision
+## `d`, 32 fifth bits (`qh`, little-endian) and 16 bytes of nibbles: weight
+## `j < 16` is the low nibble of byte `j` with bit `j` of `qh` above it,
+## weight `j + 16` the high nibble with bit `j + 16`, the weight `(q - 16) *
+## d`. A Q8_0 block of the same `d` holds `q - 16` as an `i8`.
+fn q5_0_as_q8_0(d bytes, t TensorInfo) List[u8]
+    mut out := List[u8]()
+    for b in 0..t.nbytes / 22
+        at := t.off + b * 22
+        out.push(d.u8(at).to_u8())
+        out.push(d.u8(at + 1).to_u8())
+        qh := d.u32_le(at + 2)
+        for j in 0..32
+            nib := (d.u8(at + 6 + j % 16) >> (4 * (j / 16))) & 15
+            q := nib | (((qh >> j) & 1) << 4)
+            out.push(((q - 16) & 255).to_u8())
+    out
+
+## `ps` as one `bytes`, joined in pairs: about log2 of the count copies of
+## each byte.
+fn join_pairs(ps List[bytes]) bytes
+    if ps.is_empty()
+        return b""
+    mut cur := ps
+    while cur.len() > 1
+        cur = [if 2 * i + 1 < cur.len() then cur[2 * i].concat(cur[2 * i + 1]) else cur[2 * i] for i in 0..(cur.len() + 1) / 2]
+    cur[0]
+
+## The file's bytes and header with the matrices of a format the kernels
+## lack turned into one they have, value for value: each Q5_0 matrix as
+## Q8_0, after the file's bytes (experts stay Q5_0: `FMT_Q5_0`). With none the file stays mapped as it is;
+## with any, the file is copied into memory with them.
+fn widen_gguf(d bytes, g Gguf) (bytes, Gguf)
+    names := [n for n in g.names if g.tensors[n].dtype == "Q5_0" and g.tensors[n].shape.len() == 2]
+    if names.is_empty()
+        return (d, g)
+    # Each part as `bytes` in its own task (its list freed there), joined in
+    # pairs so each byte is copied a few times, not once a part.
+    parts := [bytes.from_list(q5_0_as_q8_0(d, g.tensors[n])) par for n in names]
+    mut out := g
+    mut at := d.len()
+    for i in 0..names.len()
+        t := g.tensors[names[i]]
+        out.tensors[names[i]] = TensorInfo(dtype: "Q8_0", shape: t.shape, off: at, nbytes: parts[i].len())
+        at += parts[i].len()
+    all := d.concat(join_pairs(parts))
+    (all, out)
+
+## Maps the GGUF file at `path`. Nothing is copied but the norms and biases
+## (and the file, when `widen_gguf` adds to it). Its config comes from the
+## metadata, keyed by `general.architecture`.
 pub fn load_gguf(path str) Model ! Fail
-    d := fs.map(path) else return Fail(msg: "cannot map {path}")
-    g := read_gguf(d)?
+    d0 := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g0 := read_gguf(d0)?
+    d, g := widen_gguf(d0, g0)
     arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
-    if arch != "qwen2"
-        return Fail(msg: "{path}: architecture {arch} is not supported yet (qwen2 is)")
+    if not ARCHS.contains(arch)
+        return Fail(msg: "{path}: architecture {arch} is not supported yet ({ARCHS.join(", ")} are)")
     dim := meta_int(g, "{arch}.embedding_length")?
     heads := meta_int(g, "{arch}.attention.head_count")?
-    n_layers := meta_int(g, "{arch}.block_count")?
+    # The last `nextn_predict_layers` blocks are multi-token prediction
+    # heads (GLM 4.5 and the like) that llama.cpp's graph leaves out.
+    n_layers := meta_int(g, "{arch}.block_count")? - (if nx := g.meta.get("{arch}.nextn_predict_layers") then nx.i else 0)
+    hd := if k := g.meta.get("{arch}.attention.key_length") then k.i else dim / heads
+    # Latent attention (mla.ail) has values narrower than its keys.
+    mla := g.tensors.contains("blk.0.attn_kv_a_mqa.weight") or g.tensors.contains("blk.1.attn_kv_a_mqa.weight")
+    vd := if v := g.meta.get("{arch}.attention.value_length") then v.i else hd
+    if v := g.meta.get("{arch}.attention.value_length")
+        if v.i != hd and not mla
+            return Fail(msg: "{path}: value heads of {v.i} and key heads of {hd} are not supported yet")
+    n_rot := if r := g.meta.get("{arch}.rope.dimension_count") then r.i else hd
+    if n_rot > hd or n_rot % 2 != 0
+        return Fail(msg: "{path}: a rotation of {n_rot} of {hd} features a head")
+    # A mixture of experts may have no dense width: its experts' then.
+    ffn := if f := g.meta.get("{arch}.feed_forward_length") then f.i else meta_int(g, "{arch}.expert_feed_forward_length")?
+    # Latent attention runs as one key and value head a query head.
+    mut n_kv := heads
+    if k := g.meta.get("{arch}.attention.head_count_kv")
+        n_kv = k.i
+    if mla
+        n_kv = heads
+    gemma := arch == "gemma" or arch == "gemma2" or arch == "gemma3"
+    # The sliding window and the layers that use it.
+    # Only where llama.cpp's graph has the window: it ignores the key for
+    # other architectures (Mistral, Phi 3), and so does this.
+    mut swa := 0
+    if swa_pattern(arch) > 0
+        if w := g.meta.get("{arch}.attention.sliding_window")
+            swa = w.i
+        elif arch == "gemma2"
+            swa = 4096
+    mut pattern := swa_pattern(arch)
+    if pt := g.meta.get("{arch}.attention.sliding_window_pattern")
+        if pt.ty != 9
+            pattern = pt.i
+    mut swa_layer := [swa > 0 and pattern != 1 and (pattern == 0 or i % pattern < pattern - 1) for i in 0..n_layers]
+    if pt := g.meta.get("{arch}.attention.sliding_window_pattern")
+        if pt.ty == 9
+            flags := gguf_ints(d, pt)?
+            swa_layer = [swa > 0 and i < flags.len() and flags[i] != 0 for i in 0..n_layers]
+    embed0 := glin(d, g, "token_embd")?
+    ln := LN_ARCHS.contains(arch)
     mut layers := List[Layer]()
     for i in 0..n_layers
         p := "blk.{i}"
+        mut lmla := none
+        mut lq := embed0
+        mut lk := embed0
+        mut lv := embed0
+        if mla
+            a := gmla(d, g, arch, p, heads, hd, n_rot, vd)?
+            lq = a.q[0]
+            lk = a.kv_a
+            lv = a.kv_b
+            lmla = a
+        else
+            qkv := gqkv(d, g, p, heads * hd, n_kv * hd)?
+            lq = qkv.0
+            lk = qkv.1
+            lv = qkv.2
+        # A mixture of experts where the layer has a router (moe.ail); its
+        # first expert stands in for the dense matrices, which it lacks.
+        mut mo := none
+        if g.tensors.contains("{p}.ffn_gate_inp.weight")
+            mo = gmoe(d, g, arch, p, i, dim)?
+        mut lg := embed0
+        mut lu := embed0
+        mut ld := embed0
+        if e := mo
+            lg = expert_gate(e, 0)
+            lu = expert_up(e, 0)
+            ld = expert_down(e, 0)
+        else
+            gu := ggate_up(d, g, p, ffn)?
+            lg = gu.0
+            lu = gu.1
+            ld = glin(d, g, "{p}.ffn_down")?
+        # The MLP's norm: `ffn_norm`, else Falcon 40B's `attn_norm_2`, else
+        # (gpt-oss, Seed-OSS) `post_attention_norm`, which is then not a post
+        # norm.
+        mut n2 := if g.tensors.contains("{p}.ffn_norm.weight") then "{p}.ffn_norm" else "{p}.attn_norm_2"
+        mut p1 := "{p}.post_attention_norm.weight"
+        if OSS_ARCHS.contains(arch) or (arch == "seed_oss" and not g.tensors.contains("{p}.ffn_norm.weight"))
+            n2 = "{p}.post_attention_norm"
+            p1 = "{p}.no_post_attention_norm.weight"
         layers.push(Layer(
-            q: glin(d, g, "{p}.attn_q")?,
-            k: glin(d, g, "{p}.attn_k")?,
-            v: glin(d, g, "{p}.attn_v")?,
+            q: lq,
+            k: lk,
+            v: lv,
             o: glin(d, g, "{p}.attn_output")?,
-            gate: glin(d, g, "{p}.ffn_gate")?,
-            up: glin(d, g, "{p}.ffn_up")?,
-            down: glin(d, g, "{p}.ffn_down")?,
-            ln1: gvec(d, g, "{p}.attn_norm.weight")?,
-            ln2: gvec(d, g, "{p}.ffn_norm.weight")?,
+            gate: lg,
+            up: lu,
+            down: ld,
+            ln1: gvec_opt(d, g, "{p}.attn_norm.weight")?,
+            ln2: gvec_opt(d, g, "{n2}.weight")?,
+            ln1b: gvec_opt(d, g, "{p}.attn_norm.bias")?,
+            ln2b: gvec_opt(d, g, "{n2}.bias")?,
+            qk_each: (if t := g.tensors.get("{p}.attn_q_norm.weight") then t.shape.len() == 2 else false),
+            gated: g.tensors.contains("{p}.ffn_gate.weight") or lu.rows != ffn or lg.woff != lu.woff,
+            qn: gvec_opt(d, g, "{p}.attn_q_norm.weight")?,
+            kn: gvec_opt(d, g, "{p}.attn_k_norm.weight")?,
+            post1: gvec_opt(d, g, p1)?,
+            post2: gvec_opt(d, g, "{p}.post_ffw_norm.weight")?,
+            swa: swa_layer[i],
+            rope: layer_rotates(arch, i, swa_layer[i], swa, n_layers),
+            moe: mo,
+            sinks: gvec_opt(d, g, "{p}.attn_sinks.weight")?,
+            mla: lmla,
         ))
-    embed := glin(d, g, "token_embd")?
+    # CodeShell's files may keep only `output` for both.
+    embed := glin(d, g, if g.tensors.contains("token_embd.weight") then "token_embd" else "output")?
+    mut pos := List[QLin]()
+    if g.tensors.contains("position_embd.weight")
+        pos.push(glin(d, g, "position_embd")?)
     mut head := embed
     if g.tensors.contains("output.weight")
         head = glin(d, g, "output")?
     mut eos := List[int]()
     if e := g.meta.get("tokenizer.ggml.eos_token_id")
         eos.push(e.i)
-    hd := dim / heads
     theta := if t := g.meta.get("{arch}.rope.freq_base") then t.f else 10000.0
+    mut inv := [1.0 / theta.pow(2.0 * i.to_float() / n_rot.to_float()) for i in 0..n_rot / 2]
+    # Llama 3's long-context frequencies: llama.cpp's converter writes the
+    # factor of each frequency as `rope_freqs.weight`, and divides by it.
+    if g.tensors.contains("rope_freqs.weight")
+        ff := gvec(d, g, "rope_freqs.weight")?
+        if ff.len() != inv.len()
+            return Fail(msg: "{path}: rope_freqs.weight has {ff.len()} factors for {inv.len()} frequencies")
+        inv = [inv[i] / ff[i] for i in 0..inv.len()]
+    # The sliding-window layers' own frequencies (llama.cpp:
+    # `rope.freq_base_swa`, 10000 for Gemma 3 without it; Gemma 2's are the
+    # others'), unscaled.
+    mut inv_swa := List[float]()
+    if arch == "gemma3" or g.meta.contains("{arch}.rope.freq_base_swa")
+        bs := meta_float(g, "{arch}.rope.freq_base_swa", 10000.0)
+        inv_swa = [1.0 / bs.pow(2.0 * i.to_float() / n_rot.to_float()) for i in 0..n_rot / 2]
+    # LongRoPE (Phi 3's long-context files): llama.cpp divides by the short
+    # factors up to the original context, which is all this program uses,
+    # and scales the rotation by `rope.scaling.attn_factor`.
+    mut mscale := 1.0
+    if g.tensors.contains("rope_factors_short.weight")
+        ff := gvec(d, g, "rope_factors_short.weight")?
+        if ff.len() != inv.len()
+            return Fail(msg: "{path}: rope_factors_short has {ff.len()} factors for {inv.len()} frequencies")
+        inv = [inv[i] / ff[i] for i in 0..inv.len()]
+        mscale = meta_float(g, "{arch}.rope.scaling.attn_factor", 1.0)
+    # Linear scaling: positions divided by the factor, so the frequencies are.
+    mut factor := meta_float(g, "{arch}.rope.scaling.factor", 0.0)
+    if factor == 0.0
+        factor = meta_float(g, "{arch}.rope.scale_linear", 0.0)
+    stype := if s := g.meta.get("{arch}.rope.scaling.type") then s.s else ""
+    if stype == "yarn" and factor != 0.0 and factor != 1.0
+        yr := yarn_of(g, arch, n_rot, theta, factor)
+        inv = yarn_inv(inv, yr)
+        if not inv_swa.is_empty()
+            inv_swa = yarn_inv(inv_swa, yr)
+        mscale = yr.mscale
+    if stype != "yarn" and factor != 0.0 and factor != 1.0 and not g.tensors.contains("rope_freqs.weight") and not g.tensors.contains("rope_factors_short.weight")
+        if stype == "linear" or stype == ""
+            inv = [f / factor for f in inv]
+        else
+            return Fail(msg: "{path}: rope scaling {stype} is not supported yet")
+    # The attention's scale: the file's, else Gemma's (llama.cpp: 1 / sqrt of
+    # dim / heads for the 27B models, of the head's width otherwise), else
+    # 1 / sqrt(hd).
+    mut att_scale := meta_float(g, "{arch}.attention.scale", 0.0)
+    # Latent attention: llama.cpp scales the scores by mscale squared, where
+    # mscale is YaRN's `1 + 0.1 * log_mul * ln(factor)` times the attention
+    # factor (the rotation itself then has none, `yarn_of`).
+    if att_scale == 0.0 and mla
+        mut msc := meta_float(g, "{arch}.rope.scaling.attn_factor", 1.0)
+        if stype == "yarn" and factor != 0.0 and factor != 1.0
+            msc = msc * (1.0 + 0.1 * (meta_float(g, "{arch}.rope.scaling.yarn_log_multiplier", 0.0) / 0.1) * factor.ln())
+        att_scale = msc * msc / hd.to_float().sqrt()
+    if att_scale == 0.0 and gemma
+        big := (arch == "gemma2" and n_layers == 46) or (arch == "gemma3" and n_layers == 62)
+        att_scale = 1.0 / (if big then (dim / heads).to_float() else hd.to_float()).sqrt()
+    if att_scale == 0.0 and arch == "jais"
+        # Jais scales by 1 / hd, not its root (llama.cpp's graph).
+        att_scale = 1.0 / hd.to_float()
+    # Gemma 2's caps default to llama.cpp's 50 and 30; Gemma 3 has none.
+    att_cap := meta_float(g, "{arch}.attn_logit_softcapping", if arch == "gemma2" then 50.0 else 0.0)
+    fin_cap := meta_float(g, "{arch}.final_logit_softcapping", if arch == "gemma2" then 30.0 else 0.0)
+    # The logits' scale: Granite divides by it, Command R multiplies.
+    # MiniCPM's defaults where its file has no keys (llama.cpp): embeddings
+    # times 12, each residual branch times 1.4 / sqrt(layers), logits over
+    # 256 / dim (its graph is Granite's).
+    minicpm := arch == "minicpm"
+    ls := nonzero(meta_float(g, "{arch}.logit_scale", if minicpm then 256.0 / dim.to_float() else 1.0))
+    logit_div := if arch == "command-r" or arch == "cohere2" then 1.0 / ls else ls
+    # llama.cpp's ALiBi: BLOOM's and Refact's bias of 8, MPT's from its file.
+    # Baichuan's 13B (40 layers) by llama.cpp's rule.
+    alibi_dflt := if arch == "bloom" or arch == "refact" or (arch == "baichuan" and n_layers == 40) then 8.0 else 0.0
+    alibi := meta_float(g, "{arch}.attention.max_alibi_bias", alibi_dflt)
+    parallel := PARALLEL_ARCHS.contains(arch)
+        or (arch == "gptneox" and (if u := g.meta.get("gptneox.use_parallel_residual") then u.i != 0 else true))
+        or (arch == "stablelm" and layers[0].ln2.is_empty())
+    mut eps := 0.000001
+    if e := g.meta.get("{arch}.attention.layer_norm_rms_epsilon")
+        eps = e.f
+    elif e := g.meta.get("{arch}.attention.layer_norm_epsilon")
+        eps = e.f
     cfg := Config(
         dim: dim,
         n_layers: n_layers,
         n_heads: heads,
-        n_kv: if k := g.meta.get("{arch}.attention.head_count_kv") then k.i else heads,
+        n_kv: n_kv,
         hd: hd,
-        ffn: meta_int(g, "{arch}.feed_forward_length")?,
+        ffn: layers[0].up.rows,
         vocab: embed.rows,
-        eps: if e := g.meta.get("{arch}.attention.layer_norm_rms_epsilon") then e.f else 0.000001,
+        eps: eps,
         theta: theta,
         bits: layers[0].q.bits,
         group: GBLOCK,
         eos: eos,
+        arch: arch,
+        rope_perm: ROPE_NORM_ARCHS.contains(arch),
+        act: if gemma then ACT_GELU_TANH else ACT_SILU,
+        emb_scale: if gemma then dim.to_float().sqrt() else nonzero(meta_float(g, "{arch}.embedding_scale", if minicpm then 12.0 else 1.0)),
+        att_scale: att_scale,
+        att_softcap: att_cap,
+        final_softcap: fin_cap,
+        swa: swa,
+        n_rot: n_rot,
+        rope_mscale: mscale,
+        qk_norm_after: arch == "hunyuan-dense",
+        residual_scale: nonzero(meta_float(g, "{arch}.residual_scale", if minicpm then 1.4 / n_layers.to_float().sqrt() else 1.0)),
+        act_plain: if arch == "arcee" or arch == "nemotron" then PLAIN_RELU_SQR else PLAIN_GELU,
+        logit_scale: logit_div,
+        norm_ln: ln,
+        parallel: parallel,
+        alibi: alibi,
+        clamp_kqv: meta_float(g, "{arch}.attention.clamp_kqv", 0.0),
     )
     mut model := Model(
         cfg: cfg,
@@ -126,8 +608,13 @@ pub fn load_gguf(path str) Model ! Fail
         layers: layers,
         embed: embed,
         head: head,
-        norm: gvec(d, g, "output_norm.weight")?,
-        inv_freq: [1.0 / theta.pow(2.0 * i.to_float() / hd.to_float()) for i in 0..hd / 2],
+        norm: if ln then gvec_opt(d, g, "output_norm.weight")? else gvec(d, g, "output_norm.weight")?,
+        norm_b: gvec_opt(d, g, "output_norm.bias")?,
+        pos: pos,
+        embd_norm: gvec_opt(d, g, "token_embd_norm.weight")?,
+        embd_norm_b: gvec_opt(d, g, "token_embd_norm.bias")?,
+        inv_freq: inv,
+        inv_swa: inv_swa,
         kv_f16: false,
         act8: false,
         costs: ref new_pass_costs(),
@@ -146,3 +633,24 @@ pub fn load_gguf(path str) Model ! Fail
     # The same bits for every setting.
     shape_from_env(mut model)
     model
+
+@test fn q5_0_loads_as_q8_0_value_for_value()
+    # d = 1.0 (0x3c00), qh with bits 0 and 17 set, nibbles 0..15 low and
+    # 15..0 high: weight 0 is 0|16 - 16 = 0, weight 1 is 1 - 16, weight 16
+    # is 15 - 16, weight 17 is 14|16 - 16 = 14.
+    mut raw := [(0x00).to_u8(), (0x3c).to_u8(), (0x01).to_u8(), (0x00).to_u8(), (0x02).to_u8(), (0x00).to_u8()]
+    for j in 0..16
+        raw.push((j | ((15 - j) << 4)).to_u8())
+    d := bytes.from_list(raw)
+    q8 := bytes.from_list(q5_0_as_q8_0(d, TensorInfo(dtype: "Q5_0", shape: [32, 1], off: 0, nbytes: 22)))
+    assert_eq(q8.len(), 34)
+    assert_eq(q8.u16_le(0), 0x3c00)
+    assert_eq(q8.i8(2), 0)
+    assert_eq(q8.i8(3), -15)
+    assert_eq(q8.i8(2 + 16), -1)
+    assert_eq(q8.i8(2 + 17), 14)
+    assert_eq(q8.i8(2 + 31), -16)
+    # Read in place (experts, `FMT_Q5_0`): the same values times d.
+    w := dq_row(d, test_glin(0, 1, 32, FMT_Q5_0, 0, 0), 0)
+    for j in 0..32
+        assert_eq(w[j], q8.i8(2 + j).to_float())
