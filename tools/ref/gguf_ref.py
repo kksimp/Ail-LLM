@@ -304,6 +304,9 @@ class GModel(Model):
             "sel_b": bias(f"{p}.exp_probs_b.bias"),
             "sh": None, "sh_inp": bias(f"{p}.ffn_gate_inp_shexp.weight"),
         }
+        # Dequantized experts kept for later tokens: about 3 GB of float32 over all layers.
+        per = 3 * ffn * self.dim * 4
+        M["cache_max"] = max(1, int(3e9 / (per * self.n_layers)))
         if f"{p}.ffn_down_shexp.weight" in t:
             M["sh"] = [dequant(data, t[f"{p}.ffn_{w}_shexp.weight"]).astype(np.float64) for w in ("gate", "up", "down")]
         return M
@@ -334,8 +337,16 @@ class GModel(Model):
         ffn = M["ffn"]
         for j, e in enumerate(ids):
             r0 = e * M["gstride"]
-            gt = dequant_rows(data, M["gate"], r0, r0 + ffn) @ h
-            u = dequant_rows(data, M["up"], r0 + M["uoff"], r0 + M["uoff"] + ffn) @ h
+            cache = M.setdefault("cache", {})
+            if e not in cache:
+                if len(cache) >= M["cache_max"]:
+                    cache.pop(next(iter(cache)))
+                cache[e] = (dequant_rows(data, M["gate"], r0, r0 + ffn),
+                            dequant_rows(data, M["up"], r0 + M["uoff"], r0 + M["uoff"] + ffn),
+                            dequant_rows(data, M["down"], e * dim, (e + 1) * dim))
+            wg, wu, wd = cache[e]
+            gt = wg @ h
+            u = wu @ h
             if M["gate_b"] is not None:
                 gt = gt + M["gate_b"][e]
             if M["up_b"] is not None:
@@ -346,7 +357,7 @@ class GModel(Model):
                 a = xg / (1.0 + np.exp(-1.702 * xg)) * (y + 1.0)
             else:
                 a = gt / (1.0 + np.exp(-gt)) * u
-            y = dequant_rows(data, M["down"], e * dim, (e + 1) * dim) @ a
+            y = wd @ a
             if M["down_b"] is not None:
                 y = y + M["down_b"][e]
             out = out + y * w[j]
