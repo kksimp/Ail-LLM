@@ -125,7 +125,9 @@ def main():
             py = os.path.join(venv, "Scripts", "python.exe") if WIN else os.path.join(venv, "bin", "python")
             if not os.path.exists(py):
                 subprocess.check_call([sys.executable, "-m", "venv", venv])
-            subprocess.check_call([py, "-m", "pip", "-q", "install", "tokenizers"])
+            if subprocess.call([py, "-c", "import tokenizers"], stderr=subprocess.DEVNULL) != 0:
+                subprocess.check_call([py, "-m", "pip", "-q", "--disable-pip-version-check", "--no-cache-dir",
+                                       "install", "tokenizers"])
             sys.exit(subprocess.call([py, os.path.abspath(__file__)] + sys.argv[1:]))
     total = sum(check(m, cases) for m in args)
     sys.exit(1 if total else 0)
