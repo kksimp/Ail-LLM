@@ -185,7 +185,7 @@ kernel does and gets the same exact integer sums per group. With 4-bit weights t
 are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
 tokens in each float lane (one multiply-add does both) and still be exact.
 
-`./run.sh kernels MODEL_DIR [--act 8] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
+`./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
 token and one layer's parts outside the products, with attention over N positions (default
 64; past 64 the keys and values are made up) on the cache of `--kv` (default f16, as
@@ -418,6 +418,48 @@ alone equals a token in a pass, a prefix or memo file records the mode).
 cores): 12 of 12 outputs identical to the default's (1,052 of 1,052 tokens), logits at
 most 0.005 apart (`--act 8` in the same run: 6 of 12, 724 of 1,052, 0.26 to 0.40, KL up to
 0.002), decode 7.87 to 8.75 tok/s (`--act 8` 8.01 to 11.82). Not measured on the Mac.
+
+## Fast Q6_K products, an opt-in mode (`--q6 fast`)
+
+`--act 8 --q6 fast` (also for `serve`, `batch` and `kernels`) runs one token's Q6_K
+products of a GGUF file on the CPU on AIL's `rows_q6_k_fast` (its spec rule
+type.bytes.55, its ADR 1463) instead of the exact `rows_q6_k`. In a Q4_K_M file those are
+`ffn_down`, `attn_v` and the head, the largest share of a decode token. Every other
+product is as `--act 8` has it. The kernel takes a token's inputs at one `i8` scale for
+each super-block of 256: the largest magnitude over 127, each input rounded as `--act 8`
+rounds, with no correction term. Each product's input is packed once and shared by the
+Q6_K products that read it. Without `--act 8`, on an MLX model, on a file with no Q6_K
+matrices, or with `--gpu-layers` or `--gpu-token`, the mode prints one line on standard
+error and is ignored.
+
+The mode has its own numbers. The kernel's order and precision of the sum are its own, so
+results may differ between targets (ARM64, x86-64 with VNNI, the AIL definition elsewhere)
+and from `--act 8`. A prefix or memo file records the mode. The kernel takes one token,
+so a pass of several tokens (a draft, shared streams in `serve` and `batch`, work ahead,
+a prompt's last few tokens) runs them one at a time, and each token gets the numbers of
+a step alone. Drafts would then save nothing, so they are off: no lookup, no `--draft`,
+no helper. This keeps "drafts never change output" true. Prompt blocks keep the `--act
+8` path, so a prompt fed as a block and the same tokens fed one at a time (`--stepwise`)
+may differ in the last bits.
+
+The kernel alone, from ADR 1463 (M2, one token, `rows_q6_k` against `rows_q6_k_fast`;
+"par" is jobs of 256 rows):
+
+| Q6_K product | one thread | par | largest difference, of the largest output |
+|---|---|---|---|
+| down, 1,536 x 8,960 | 702 -> 430 us | 265 -> 176 us | 1.9e-7 |
+| head, 151,936 x 1,536 | 12.6 -> 7.7 ms | 3,150 -> 2,940 us | 1.2e-7 |
+
+The head in "par" is bound by memory bandwidth; down gains 1.5x. M2 timing of whole
+tokens pending.
+
+`./run.sh q6check MODEL.gguf [-n N]` is the acceptance test. It checks that the mode is
+on. It then decodes the check prompts and the modecheck prompts (`--chat`) greedily with
+`--act 8` and with `--act 8 --q6 fast`, and for each prompt reports whether the tokens
+are identical, the first differing position, the largest logit difference after the
+prompt and whether top-1 agrees, then both modes' median prompt and decode speeds.
+Finally, inside the mode, it checks that lookup and a half-wrong `--draft` give the
+tokens of `--no-lookup`.
 
 ## Task shape knobs (timing only, same bits)
 
