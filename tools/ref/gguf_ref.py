@@ -15,8 +15,8 @@ import numpy as np
 from ref import Model
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 30: "BF16"}
-BLOCK = {"F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 30: "BF16", 39: "MXFP4"}
+BLOCK = {"MXFP4": (32, 17), "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
          "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176)}
 
 
@@ -99,6 +99,12 @@ def dequant(data, info):
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
         q = np.concatenate([b[:, 2:] & 15, b[:, 2:] >> 4], axis=1).astype(np.float32) - 8.0
         return (q * d).reshape(shape)
+    if kind == "MXFP4":
+        # An E8M0 exponent e, 16 bytes of nibbles; weight kvalues[nibble] * 2^(e - 128).
+        kv = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=np.float64)
+        s = np.ldexp(1.0, b[:, 0].astype(np.int64) - 128)
+        q = np.concatenate([b[:, 1:] & 15, b[:, 1:] >> 4], axis=1)
+        return (kv[q] * s[:, None]).astype(np.float32).reshape(shape)
     if kind in ("Q4_1", "Q5_0", "Q5_1"):
         # d (and m for _1), then (Q5) 32 fifth bits, then 16 bytes of nibbles:
         # weight j < 16 the low nibble of byte j, weight j + 16 the high one.
@@ -187,7 +193,7 @@ def get_opt(data, t, name):
 
 ROPE_NORM = {"llama", "granitemoe", "granitemoeshared", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan",
              "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"}
-SWA_PATTERN = {"gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4}
+SWA_PATTERN = {"gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4}
 LN_ARCHS = {"gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2"}
@@ -261,11 +267,31 @@ class GModel(Model):
             self.mscale = g("rope.scaling.attn_factor", 1.0)
         else:
             factor = g("rope.scaling.factor", 0.0) or g("rope.scale_linear", 0.0)
-            if factor and factor != 1.0:
+            if factor and factor != 1.0 and g("rope.scaling.type") != "yarn":
                 self.inv = self.inv / factor
         self.inv_swa = None
         if arch == "gemma3" or g("rope.freq_base_swa") is not None:
             self.inv_swa = 1.0 / (g("rope.freq_base_swa", 10000.0) ** ar)
+        factor = g("rope.scaling.factor", 0.0)
+        if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
+            # ggml's rope_yarn, ext_factor 1, truncated correction dims; the magnitude as
+            # llama-context works it out (see src/llm/yarn.ail).
+            n_orig = g("rope.scaling.original_context_length", g("context_length"))
+            corr = lambda beta: self.n_rot * np.log(n_orig / (beta * 2 * np.pi)) / (2 * np.log(self.theta))
+            lo = max(0.0, np.floor(corr(g("rope.scaling.yarn_beta_fast", 32.0))))
+            hi = min(self.n_rot - 1.0, np.ceil(corr(g("rope.scaling.yarn_beta_slow", 1.0))))
+            ramp = 1.0 - np.clip((np.arange(half) - lo) / max(0.001, hi - lo), 0.0, 1.0)
+            mix = (1.0 / factor) * (1.0 - ramp) + ramp
+            self.inv = self.inv * mix
+            if self.inv_swa is not None:
+                self.inv_swa = self.inv_swa * mix
+            ms = 1.0 + 0.1 * np.log(factor)
+            raw = g("rope.scaling.yarn_log_multiplier", 0.0)
+            if raw and arch == "deepseek2":
+                ms = 1.0
+            elif raw:
+                ms = (1.0 + 0.1 * np.log(factor)) / (1.0 + 0.1 * raw * np.log(factor))
+            self.mscale = ms * g("rope.scaling.attn_factor", 1.0)
         self.embed = get("token_embd.weight")
         self.head = get("output.weight") if "output.weight" in t else self.embed
         names = {"q_proj": "attn_q", "k_proj": "attn_k", "v_proj": "attn_v", "o_proj": "attn_output",
@@ -299,12 +325,16 @@ class GModel(Model):
                 L[ours + ".b"] = get(bias) if bias in t else 0.0
             L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
             n2 = "ffn_norm" if f"blk.{i}.ffn_norm.weight" in t else "attn_norm_2"
+            oss = arch in ("gpt-oss", "openai-moe")
+            if oss:
+                n2 = "post_attention_norm"
             L["ln2"] = opt(f"blk.{i}.{n2}.weight")
             L["ln1b"] = opt(f"blk.{i}.attn_norm.bias")
             L["ln2b"] = opt(f"blk.{i}.{n2}.bias")
             L["qn"] = opt(f"blk.{i}.attn_q_norm.weight")
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
-            L["post1"] = opt(f"blk.{i}.post_attention_norm.weight")
+            L["post1"] = None if oss else opt(f"blk.{i}.post_attention_norm.weight")
+            L["sinks"] = opt(f"blk.{i}.attn_sinks.weight")
             L["post2"] = opt(f"blk.{i}.post_ffw_norm.weight")
             L["moe"] = self.load_moe(arch, meta, t, data, i) if f"blk.{i}.ffn_gate_inp.weight" in t else None
             self.layers.append(L)
@@ -334,7 +364,7 @@ class GModel(Model):
         ffn = rows // (2 * n if fused else n)
         bias = lambda name: get_opt(data, t, name)
         gating = g("expert_gating_func", 0) or 1
-        if arch == "openai-moe":
+        if arch in ("gpt-oss", "openai-moe"):
             gating = 3
         M = {
             "n": n, "used": used, "ffn": ffn, "data": data,
@@ -347,7 +377,7 @@ class GModel(Model):
             "gating": gating,
             "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3") or bool(g("expert_weights_norm", False)),
             "scale": g("expert_weights_scale", 0.0),
-            "oai": arch == "openai-moe",
+            "oai": arch in ("gpt-oss", "openai-moe"),
             "sel_b": bias(f"{p}.exp_probs_b.bias"),
             "sh": None, "sh_inp": bias(f"{p}.ffn_gate_inp_shexp.weight"),
         }
@@ -506,8 +536,10 @@ class GModel(Model):
                     sc = sc + self.slope(hh) * (np.arange(start, pos + 1) - pos)
                 if self.att_cap:
                     sc = self.att_cap * np.tanh(sc / self.att_cap)
-                sc = np.exp(sc - sc.max())
-                sc /= sc.sum()
+                mx = sc.max() if L["sinks"] is None else max(sc.max(), L["sinks"][hh])
+                sc = np.exp(sc - mx)
+                tot = sc.sum() + (0.0 if L["sinks"] is None else np.exp(L["sinks"][hh] - mx))
+                sc /= tot
                 out[hh] = sc @ V[start:, kv, :]
             o = L["o_proj"] @ out.reshape(-1) + L["o_proj.b"]
             if L["post1"] is not None:
