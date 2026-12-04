@@ -83,6 +83,11 @@ def check(model, cases_path):
         path = os.path.join(tmp, f"case{i}.txt")
         want = llama_ids(model, path, True) if gguf else hf_ids(model, cases[i], True)
         g = ail_prompt(model, path)
+        # llama-tokenize turns every special token off when the model adds no BOS, so a
+        # model that adds only an EOS (T5) shows no EOS there; llama.cpp's runs do add it.
+        if gguf and want == llama_ids(model, path, False) and g.split()[:-1] == want.split() and g != want:
+            print(f"note {os.path.basename(model)} prompt {i}: EOS {g.split()[-1]} added; llama-tokenize adds no special token without a BOS")
+            continue
         if want != g:
             fails += 1
             print(f"FAIL {os.path.basename(model)} prompt {i} {cases[i][:60]!r}\n  want {want}\n  got  {g}")
