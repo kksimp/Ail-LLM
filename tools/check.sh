@@ -60,7 +60,7 @@ while IFS= read -r prompt; do
     got_ids="$($bin tokenize "$model" build/check-prompt.txt)"
     if [ -n "$gguf" ] && [ -n "${LLAMA_TOKENIZE:-}" ]; then
         # llama.cpp's own ids for the prompt (BOS included as it adds it).
-        want_ids="$("$LLAMA_TOKENIZE" -m "$model" -f build/check-prompt.txt --ids --log-disable 2>/dev/null | tr -d '[],\r' | xargs)"
+        want_ids="$("$LLAMA_TOKENIZE" -m "$model" -f build/check-prompt.txt --ids --no-escape --log-disable 2>/dev/null | tr -d '[],\r' | xargs)"
         if [ "$want_ids" != "$got_ids" ]; then
             echo "FAIL tokenize: $prompt"; echo "  want $want_ids"; echo "  got  $got_ids"; fails=$((fails + 1)); continue
         fi
