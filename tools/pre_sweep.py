@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Every llama.cpp pre-tokenizer against llama.cpp itself, on one vocabulary.
 
-    python3 tools/pre_sweep.py MODEL.gguf [--names a,b,...] [--texts FILE.json] [--work DIR]
+    python3 tools/pre_sweep.py MODEL.gguf [--names a,b,...] [--texts FILE.json] [--work DIR] [--jobs N]
 
 For each `tokenizer.ggml.pre` name llama.cpp knows (src/llm/pre_data.ail), this
 writes a vocabulary-only copy of MODEL.gguf (its metadata, no tensors) with that
 name, tokenizes every text of the texts file (tools/unicode/pre_texts.json, a
-JSON list of strings) with llama.cpp's llama-tokenize ($LLAMA_TOKENIZE) and with
+JSON list of strings) with llama.cpp's llama-tokenize ($LLAMA_TOKENIZE, --no-escape: the text as is) and with
 ail-llm ($AIL_LLM, else build/ail-llm or build/ail-llm.exe), and compares the
 ids. Prints one line a name and the first differing text; exits 1 on a mismatch.
 Names whose pieces are raw UTF-8 (not byte-level) are skipped. Needs no packages.
 """
+import concurrent.futures
 import json
 import os
 import re
@@ -108,6 +109,7 @@ def ids_of(cmd):
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     args = sys.argv[1:]
     if not args:
         raise SystemExit(__doc__)
@@ -129,27 +131,34 @@ def main():
         want = opt["--names"].split(",")
         names = [n for n in names if n[0] in want]
     ail = ail_bin()
-    bad = 0
-    for name, raw in names:
+
+    def sweep(entry):
+        name, raw = entry
         if raw:
-            print(f"skip  {name}: raw UTF-8 pieces (not byte-level)")
-            continue
+            return False, [f"skip  {name}: raw UTF-8 pieces (not byte-level)"]
         vocab = os.path.join(work, f"vocab-{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}.gguf")
         write_vocab(vocab, version, kvs, name)
         fails = []
         for i, tf in enumerate(tfiles):
-            want = ids_of([llama, "-m", vocab, "-f", tf, "--ids", "--log-disable"])
+            want = ids_of([llama, "-m", vocab, "-f", tf, "--ids", "--no-escape", "--log-disable"])
             got = ids_of([ail, "tokenize", vocab, tf])
             if want != got:
                 fails.append((i, want, got))
-        if fails:
-            bad += 1
-            i, want, got = fails[0]
-            print(f"FAIL  {name}: {len(fails)} of {len(tfiles)} texts differ; first text {i} {texts[i][:60]!r}")
-            print(f"      llama.cpp {want[:300]}")
-            print(f"      ail-llm   {got[:300]}")
-        else:
-            print(f"ok    {name}: {len(tfiles)} texts")
+        if not fails:
+            return False, [f"ok    {name}: {len(tfiles)} texts"]
+        i, want, got = fails[0]
+        return True, [f"FAIL  {name}: {len(fails)} of {len(tfiles)} texts differ ({' '.join(str(f[0]) for f in fails)}); first text {i} {texts[i][:60]!r}",
+                      f"      llama.cpp {want[:300]}",
+                      f"      ail-llm   {got[:300]}"]
+
+    # One name a worker: a name's texts run in turn, so ail-llm builds the
+    # vocabulary's table cache once.
+    jobs = int(opt.get("--jobs", str(max(1, (os.cpu_count() or 2) // 2))))
+    bad = 0
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        for failed, lines in pool.map(sweep, names):
+            bad += failed
+            print("\n".join(lines), flush=True)
     print("all match" if bad == 0 else f"{bad} names differ")
     sys.exit(1 if bad else 0)
 
