@@ -149,6 +149,18 @@ with `Sleep(1)` ([kksimp/ail#2196](https://github.com/kksimp/ail/issues/2196)). 
 GPU path until AIL's `std.gpu` loads Vulkan there ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
 The numbers come out bit for bit the same as on macOS and Linux (`.\run.ps1 samebits`).
 
+On a desktop PC (Ryzen 9 5900X, 12 cores and 24 threads, RTX 3070, Windows), the same file,
+llama.cpp b12973, 96 tokens, median of 3 cold runs:
+
+| decode | ail-llm | llama.cpp |
+|---|---|---|
+| CPU, exact | 2.1 | **25 to 31** |
+| CPU, `--act 8` | 2.7 to 3.5 | **25 to 31** |
+| GPU (RTX 3070) | no GPU path yet | **254** (Vulkan), 236 (CUDA) |
+| peak memory | **1.1 GB** | 2.5 GB |
+
+Twenty-four threads decode no faster than the 4-core machine: the same slow wake-up (#2196).
+
 ## How it was measured
 
 **Machine.** Apple M2, 8 GB unified memory, macOS. Nothing else running: readings from a
