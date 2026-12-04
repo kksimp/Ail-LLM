@@ -92,7 +92,12 @@ def main():
         want = next((l[8:].strip() for l in ref.splitlines() if l.startswith("gen_ids ")), "")
         got = ail_ids(model, ["--kv", "f64"])
         got16 = ail_ids(model, [])
-        if want == got and want != got16:
+        if not want or not got:
+            # A run that printed no tokens (a missing model, a crash) is a
+            # failure, not two empty lists that agree.
+            print(f"FAIL {prompt} (no tokens)\n  want {want or '-'}\n  got  {got or '-'}")
+            fails += 1
+        elif want == got and want != got16:
             v = near(want, got16, ref, margin16)
             if v:
                 print(f"near {prompt} (default cache: {v})")
