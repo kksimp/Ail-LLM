@@ -244,6 +244,19 @@ for a GGUF file, or the `tokenizers` package for a model directory, and against 
 `ggml-vocab-*.gguf.inp`/`.out` files when they sit next to the GGUF file.
 `ail-llm tokenize MODEL FILE --cases` prints one line of ids a text of such a file.
 
+Pre-tokenizers: every `tokenizer.ggml.pre` name llama.cpp knows (`src/llm/pre_data.ail`,
+written by `tools/unicode/gen_pre.py` from llama.cpp's sources at the tag it names) splits
+as llama.cpp does: its hand-written splitters ported, the other regexes run by a
+backtracking engine in AIL (`src/llm/rx.ail`) over the Unicode 15.1 categories of
+`src/llm/ucat_data.ail` (`tools/unicode/gen_ucat.py`). The name also sets llama.cpp's
+`ignore_merges` and BOS defaults. A `tokenizer.json` pre-tokenizer runs its own
+normalizers, Split regexes, ByteLevel, Digits, Whitespace and Punctuation steps. Names
+whose pieces are raw UTF-8 rather than bytes are refused for now. `python3
+tools/pre_sweep.py MODEL.gguf` gives one vocabulary every name in turn and compares each
+with `llama-tokenize`. Windows builds of llama.cpp cut code points above U+FFFF in regexes
+with no Unicode class, so `afmoe` differs there on some emoji; take a Linux or macOS
+`llama-tokenize` as the reference for it.
+
 ## Same bits on every machine
 
 `./run.sh samebits` builds a tiny model from SHAKE-256 output (no download), feeds 150 token
@@ -815,6 +828,9 @@ src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256
 src/llm/spec.ail       drafts: guessed tokens fed as a block, kept while the model agrees
 src/llm/memo.ail       memo files: greedy continuations by a chain hash of the prefix, any machine
 src/llm/tok.ail        tokenizer: special tokens cut out, byte-level BPE (pre-tokenizer, merges)
+src/llm/pre.ail        pre-tokenizers: llama.cpp's by name, a tokenizer.json's steps
+src/llm/rx.ail         the regex engine the pre-tokenizers run on
+src/llm/ucat.ail       Unicode categories, white space and lowercase (tables in ucat_data.ail)
 src/llm/tok_spm.ail    SentencePiece (by score), unigram (Viterbi) and BPE over characters
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
