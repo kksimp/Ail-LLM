@@ -16,12 +16,23 @@
 # MODEL is an MLX model directory or a .gguf file. It builds ail-llm with the AIL commit pinned in .ail-version
 # (cloned into .ail-src on first use; AIL's own ail.ps1 fetches and checks its seed). Set $env:AIL to an ail.ps1
 # you already have. The python tools need Python 3 on PATH (`py -3` or `python`).
+#   .\run.ps1 --accel ...                  any of these with the GPU build (CUDA or Vulkan): build\ail-llm-accel.exe
 # If scripts are blocked: powershell -ExecutionPolicy Bypass -File .\run.ps1 build
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 Set-Location $PSScriptRoot
 $pin = (Get-Content .ail-version -Raw).Trim()
 $exe = 'build\ail-llm.exe'
+# --accel first: the GPU build (build\ail-llm-accel.exe), AIL's `accel` offload of the matrix kernels in their GPU
+# shape, on CUDA or Vulkan (AIL seed 12.04b on); `check` then compares within a margin, as on macOS.
+$accel = $false
+$argv = @($args)
+if ($argv.Count -gt 0 -and $argv[0] -eq '--accel') {
+    $accel = $true
+    $exe = 'build\ail-llm-accel.exe'
+    $env:AIL_LLM_ACCEL = '1'
+    $argv = @($argv | Select-Object -Skip 1)
+}
 
 function Fail([string]$m) { [Console]::Error.WriteLine("run.ps1: $m"); exit 2 }
 
@@ -49,9 +60,9 @@ function Build {
         elseif (Get-ChildItem -Recurse src -Filter *.ail | Where-Object { $_.LastWriteTime -gt $t } | Select-Object -First 1) { $stale = $true }
     }
     if ($stale) {
-        Remove-Item Env:AIL_ACCEL -ErrorAction SilentlyContinue
+        if ($accel) { $env:AIL_ACCEL = '1' } else { Remove-Item Env:AIL_ACCEL -ErrorAction SilentlyContinue }
         $ail = Ail-Bin
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $ail build src/main.ail -o build/ail-llm.exe
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $ail build src/main.ail -o ($exe -replace '\\', '/')
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { Fail 'build failed' }
     }
 }
@@ -74,12 +85,11 @@ function Run-Py([string]$script, $rest) {
     exit $LASTEXITCODE
 }
 
-$cmd = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
-$rest = @($args | Select-Object -Skip 1)
+$cmd = if ($argv.Count -gt 0) { [string]$argv[0] } else { '' }
+$rest = @($argv | Select-Object -Skip 1)
 
 switch ($cmd) {
     { $_ -in '', '-h', '--help' } { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 17; exit 0 }
-    '--accel' { Fail '--accel is the Metal build (macOS only)' }
     'build' { Build; [Console]::Error.WriteLine("built $exe"); exit 0 }
     'samebits' { Build; Run-Py 'tools/samebits.py' (@($exe) + $rest) }
     'trace' { Build; Run-Py 'tools/trace.py' (@($exe) + $rest) }
@@ -122,7 +132,7 @@ switch ($cmd) {
     { $_ -in 'align', 'replay' } { Fail "$_ is for the macOS GPU forms; use ./run.sh there" }
     default {
         Build
-        & $exe @args
+        & $exe @argv
         exit $LASTEXITCODE
     }
 }
