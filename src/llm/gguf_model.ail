@@ -122,7 +122,7 @@ fn ggate_up(d bytes, g Gguf, p str, ffn int) (QLin, QLin) ! Fail
 
 ## Architectures whose GGUF query and key rows are in llama.cpp's order for
 ## its "normal" rotation, pairs side by side (`llama_model_rope_type`).
-ROPE_NORM_ARCHS := ["llama", "granitemoe", "granitemoeshared", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan", "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"]
+ROPE_NORM_ARCHS := ["llama", "deepseek2", "granitemoe", "granitemoeshared", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan", "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"]
 
 ## The architectures this program runs: the plain decoder of `model.ail`,
 ## each told apart only by what its metadata says.
@@ -157,6 +157,7 @@ ARCHS := [
     "granitemoeshared",
     "gpt-oss",
     "openai-moe",
+    "deepseek2",
 ]
 
 ## Architectures whose norms are LayerNorm (`Config.norm_ln`, llama.cpp's
@@ -275,15 +276,23 @@ pub fn load_gguf(path str) Model ! Fail
     heads := meta_int(g, "{arch}.attention.head_count")?
     n_layers := meta_int(g, "{arch}.block_count")?
     hd := if k := g.meta.get("{arch}.attention.key_length") then k.i else dim / heads
+    # Latent attention (mla.ail) has values narrower than its keys.
+    mla := g.tensors.contains("blk.0.attn_kv_a_mqa.weight") or g.tensors.contains("blk.1.attn_kv_a_mqa.weight")
+    vd := if v := g.meta.get("{arch}.attention.value_length") then v.i else hd
     if v := g.meta.get("{arch}.attention.value_length")
-        if v.i != hd
+        if v.i != hd and not mla
             return Fail(msg: "{path}: value heads of {v.i} and key heads of {hd} are not supported yet")
     n_rot := if r := g.meta.get("{arch}.rope.dimension_count") then r.i else hd
     if n_rot > hd or n_rot % 2 != 0
         return Fail(msg: "{path}: a rotation of {n_rot} of {hd} features a head")
     # A mixture of experts may have no dense width: its experts' then.
     ffn := if f := g.meta.get("{arch}.feed_forward_length") then f.i else meta_int(g, "{arch}.expert_feed_forward_length")?
-    n_kv := if k := g.meta.get("{arch}.attention.head_count_kv") then k.i else heads
+    # Latent attention runs as one key and value head a query head.
+    mut n_kv := heads
+    if k := g.meta.get("{arch}.attention.head_count_kv")
+        n_kv = k.i
+    if mla
+        n_kv = heads
     gemma := arch == "gemma2" or arch == "gemma3"
     # The sliding window and the layers that use it.
     # Only where llama.cpp's graph has the window: it ignores the key for
@@ -308,7 +317,21 @@ pub fn load_gguf(path str) Model ! Fail
     mut layers := List[Layer]()
     for i in 0..n_layers
         p := "blk.{i}"
-        lq, lk, lv := gqkv(d, g, p, heads * hd, n_kv * hd)?
+        mut lmla := none
+        mut lq := embed0
+        mut lk := embed0
+        mut lv := embed0
+        if mla
+            a := gmla(d, g, arch, p, heads, hd, n_rot, vd)?
+            lq = a.q[0]
+            lk = a.kv_a
+            lv = a.kv_b
+            lmla = a
+        else
+            qkv := gqkv(d, g, p, heads * hd, n_kv * hd)?
+            lq = qkv.0
+            lk = qkv.1
+            lv = qkv.2
         # A mixture of experts where the layer has a router (moe.ail); its
         # first expert stands in for the dense matrices, which it lacks.
         mut mo := none
@@ -355,6 +378,7 @@ pub fn load_gguf(path str) Model ! Fail
             rope: layer_rotates(arch, i, swa_layer[i], swa),
             moe: mo,
             sinks: gvec_opt(d, g, "{p}.attn_sinks.weight")?,
+            mla: lmla,
         ))
     embed := glin(d, g, "token_embd")?
     mut pos := List[QLin]()
@@ -412,6 +436,14 @@ pub fn load_gguf(path str) Model ! Fail
     # dim / heads for the 27B models, of the head's width otherwise), else
     # 1 / sqrt(hd).
     mut att_scale := meta_float(g, "{arch}.attention.scale", 0.0)
+    # Latent attention: llama.cpp scales the scores by mscale squared, where
+    # mscale is YaRN's `1 + 0.1 * log_mul * ln(factor)` times the attention
+    # factor (the rotation itself then has none, `yarn_of`).
+    if att_scale == 0.0 and mla
+        mut msc := meta_float(g, "{arch}.rope.scaling.attn_factor", 1.0)
+        if stype == "yarn" and factor != 0.0 and factor != 1.0
+            msc = msc * (1.0 + 0.1 * (meta_float(g, "{arch}.rope.scaling.yarn_log_multiplier", 0.0) / 0.1) * factor.ln())
+        att_scale = msc * msc / hd.to_float().sqrt()
     if att_scale == 0.0 and gemma
         big := (arch == "gemma2" and n_layers == 46) or (arch == "gemma3" and n_layers == 62)
         att_scale = 1.0 / (if big then (dim / heads).to_float() else hd.to_float()).sqrt()

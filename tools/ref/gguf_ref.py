@@ -191,7 +191,7 @@ def get_opt(data, t, name):
     return dequant(data, t[name]).astype(np.float64) if name in t else None
 
 
-ROPE_NORM = {"llama", "granitemoe", "granitemoeshared", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan",
+ROPE_NORM = {"llama", "deepseek2", "granitemoe", "granitemoeshared", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan",
              "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"}
 SWA_PATTERN = {"gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4}
 LN_ARCHS = {"gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
@@ -335,6 +335,19 @@ class GModel(Model):
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
             L["post1"] = None if oss else opt(f"blk.{i}.post_attention_norm.weight")
             L["sinks"] = opt(f"blk.{i}.attn_sinks.weight")
+            L["mla"] = None
+            if f"blk.{i}.attn_kv_a_mqa.weight" in t:
+                p = f"blk.{i}"
+                M = {"rank": g("attention.kv_lora_rank"), "rope": self.n_rot, "vd": g("attention.value_length")}
+                if f"{p}.attn_q_a.weight" in t:
+                    M["q"] = [get(f"{p}.attn_q_a.weight"), get(f"{p}.attn_q_b.weight")]
+                    M["qn"] = opt(f"{p}.attn_q_a_norm.weight")
+                else:
+                    M["q"] = [get(f"{p}.attn_q.weight")]
+                M["kv_a"] = get(f"{p}.attn_kv_a_mqa.weight")
+                M["kvn"] = opt(f"{p}.attn_kv_a_norm.weight")
+                M["kv_b"] = get(f"{p}.attn_kv_b.weight")
+                L["mla"] = M
             L["post2"] = opt(f"blk.{i}.post_ffw_norm.weight")
             L["moe"] = self.load_moe(arch, meta, t, data, i) if f"blk.{i}.ffn_gate_inp.weight" in t else None
             self.layers.append(L)
@@ -345,8 +358,35 @@ class GModel(Model):
         self.embd_norm = (opt("token_embd_norm.weight"), opt("token_embd_norm.bias"))
         self.parallel = (arch in PARALLEL or (arch == "gptneox" and meta.get("gptneox.use_parallel_residual", True))
                          or (arch == "stablelm" and self.layers[0]["ln2"] is None))
+        if any(L["mla"] is not None for L in self.layers):
+            # Latent attention: one key and value head a query head, scores scaled by
+            # mscale squared (llama.cpp's deepseek2 graph).
+            self.n_kv = self.n_heads
+            msc = g("rope.scaling.attn_factor", 1.0)
+            factor = g("rope.scaling.factor", 0.0)
+            if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
+                msc *= 1.0 + 0.1 * (g("rope.scaling.yarn_log_multiplier", 0.0) / 0.1) * np.log(factor)
+            if not g("attention.scale", 0.0):
+                self.scale = msc * msc / np.sqrt(self.hd)
         self.k = [[] for _ in range(self.n_layers)]
         self.v = [[] for _ in range(self.n_layers)]
+
+    def mla_qkv(self, M, h):
+        """DeepSeek 2's latent attention without absorption, each head as [rotated part,
+        the rest] for q and k and the value padded to the key's width (as mla.ail)."""
+        q = M["q"][0] @ h
+        if len(M["q"]) == 2:
+            q = M["q"][1] @ self.rms(q, M["qn"])
+        kva = M["kv_a"] @ h
+        rank, rope, vd, nh, hk = M["rank"], M["rope"], M["vd"], self.n_heads, self.hd
+        nope = hk - rope
+        kv = (M["kv_b"] @ self.rms(kva[:rank], M["kvn"])).reshape(nh, nope + vd)
+        q = q.reshape(nh, hk)
+        q = np.concatenate([q[:, nope:], q[:, :nope]], axis=1)
+        pe = np.tile(kva[rank:rank + rope], (nh, 1))
+        k = np.concatenate([pe, kv[:, :nope]], axis=1)
+        v = np.concatenate([kv[:, nope:], np.zeros((nh, hk - vd))], axis=1)
+        return q.reshape(-1), k.reshape(-1), v
 
     def load_moe(self, arch, meta, t, data, i):
         """llama.cpp's build_moe_ffn: the router, the experts' tensors (dequantized one
@@ -500,9 +540,12 @@ class GModel(Model):
         for i, L in enumerate(self.layers):
             h = self.norm(x, L["ln1"], L["ln1b"]) if L["ln1"] is not None else x
             clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
-            q = clip(L["q_proj"] @ h + L["q_proj.b"])
-            k = clip(L["k_proj"] @ h + L["k_proj.b"])
-            v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
+            if L["mla"] is not None:
+                q, k, v = self.mla_qkv(L["mla"], h)
+            else:
+                q = clip(L["q_proj"] @ h + L["q_proj.b"])
+                k = clip(L["k_proj"] @ h + L["k_proj.b"])
+                v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
             for name, vec, nh in (("qn", "q", self.n_heads), ("kn", "k", self.n_kv)):
                 w = L[name]
                 cur = q if vec == "q" else k
@@ -541,6 +584,8 @@ class GModel(Model):
                 tot = sc.sum() + (0.0 if L["sinks"] is None else np.exp(L["sinks"][hh] - mx))
                 sc /= tot
                 out[hh] = sc @ V[start:, kv, :]
+            if L["mla"] is not None:
+                out = out[:, :L["mla"]["vd"]]
             o = L["o_proj"] @ out.reshape(-1) + L["o_proj.b"]
             if L["post1"] is not None:
                 o = self.rms(o, L["post1"])
