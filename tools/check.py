@@ -2,7 +2,8 @@
 # tools/check.sh in Python, for Windows (.\run.ps1 check MODEL); the same prompts, rules and verdicts:
 # the tokenizer's ids and the greedy tokens must equal the NumPy reference's (tools/ref/ref.py),
 # with the exact cache (--kv f64) and, within F16_MARGIN, with the default half-precision cache.
-# A .gguf file has no tokenizer.json: the reference takes ail-llm's ids and only tokens compare.
+# A .gguf file has no tokenizer.json: the reference takes ail-llm's ids; with LLAMA_TOKENIZE naming
+# llama.cpp's llama-tokenize, the ids are checked against llama.cpp's.
 # Needs numpy and tokenizers (installed into .venv-ref if missing).
 import os, subprocess, sys
 
@@ -69,6 +70,14 @@ def main():
             f.write(prompt)
         got_ids = out([BIN, "tokenize", model, "build/check-prompt.txt"]).strip()
         got_ids_cache = got_ids
+        if gguf and os.environ.get("LLAMA_TOKENIZE"):
+            # llama.cpp's own ids for the prompt (BOS included as it adds it).
+            lt = out([os.environ["LLAMA_TOKENIZE"], "-m", model, "-f", "build/check-prompt.txt", "--ids", "--log-disable"])
+            want_ids = " ".join(lt.replace("[", " ").replace("]", " ").replace(",", " ").split())
+            if want_ids != got_ids:
+                print(f"FAIL tokenize: {prompt}\n  want {want_ids}\n  got  {got_ids}")
+                fails += 1
+                continue
         if gguf:
             ref = out([py, "tools/ref/gguf_ref.py", model, got_ids, str(N)])
         else:
