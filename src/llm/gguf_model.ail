@@ -77,7 +77,26 @@ ROPE_NORM_ARCHS := ["llama", "mistral3", "granite", "smollm3", "arcee", "internl
 
 ## The architectures this program runs: the plain decoder of `model.ail`,
 ## each told apart only by what its metadata says.
-ARCHS := ["qwen2", "llama"]
+ARCHS := ["qwen2", "llama", "qwen3", "gemma2", "gemma3"]
+
+## The sliding-window pattern of each architecture that has one by default
+## (llama.cpp's `load_swa_pattern`): of every `n` layers the last attends to
+## all positions and the others through the window.
+fn swa_pattern(arch str) int
+    match arch
+        "gemma2" => 2
+        "gemma3" => 6
+        _ => 0
+
+## The vector `name` of `g` if the file has it, else an empty list.
+fn gvec_opt(d bytes, g Gguf, name str) List[float] ! Fail
+    if not g.tensors.contains(name)
+        return []
+    gvec(d, g, name)
+
+fn meta_float(g Gguf, key str, dflt float) float
+    v := g.meta.get(key) else return dflt
+    if v.ty == 6 or v.ty == 12 then v.f else v.i.to_float()
 
 ## Maps the GGUF file at `path`. Nothing is copied but the norms and biases.
 ## Its config comes from the metadata, keyed by `general.architecture`.
@@ -97,6 +116,22 @@ pub fn load_gguf(path str) Model ! Fail
     if r := g.meta.get("{arch}.rope.dimension_count")
         if r.i != hd
             return Fail(msg: "{path}: a rotation of {r.i} of {hd} features a head is not supported yet")
+    gemma := arch == "gemma2" or arch == "gemma3"
+    # The sliding window and the layers that use it.
+    mut swa := 0
+    if w := g.meta.get("{arch}.attention.sliding_window")
+        swa = w.i
+    elif arch == "gemma2"
+        swa = 4096
+    mut pattern := swa_pattern(arch)
+    if pt := g.meta.get("{arch}.attention.sliding_window_pattern")
+        if pt.ty != 9
+            pattern = pt.i
+    mut swa_layer := [swa > 0 and pattern != 1 and (pattern == 0 or i % pattern < pattern - 1) for i in 0..n_layers]
+    if pt := g.meta.get("{arch}.attention.sliding_window_pattern")
+        if pt.ty == 9
+            flags := gguf_ints(d, pt)?
+            swa_layer = [swa > 0 and i < flags.len() and flags[i] != 0 for i in 0..n_layers]
     mut layers := List[Layer]()
     for i in 0..n_layers
         p := "blk.{i}"
@@ -110,6 +145,11 @@ pub fn load_gguf(path str) Model ! Fail
             down: glin(d, g, "{p}.ffn_down")?,
             ln1: gvec(d, g, "{p}.attn_norm.weight")?,
             ln2: gvec(d, g, "{p}.ffn_norm.weight")?,
+            qn: gvec_opt(d, g, "{p}.attn_q_norm.weight")?,
+            kn: gvec_opt(d, g, "{p}.attn_k_norm.weight")?,
+            post1: gvec_opt(d, g, "{p}.post_attention_norm.weight")?,
+            post2: gvec_opt(d, g, "{p}.post_ffw_norm.weight")?,
+            swa: swa_layer[i],
         ))
     embed := glin(d, g, "token_embd")?
     mut head := embed
@@ -127,11 +167,33 @@ pub fn load_gguf(path str) Model ! Fail
         if ff.len() != inv.len()
             return Fail(msg: "{path}: rope_freqs.weight has {ff.len()} factors for {inv.len()} frequencies")
         inv = [inv[i] / ff[i] for i in 0..inv.len()]
-    if s := g.meta.get("{arch}.rope.scaling.type")
-        if s.s != "none" and s.s != "" and not g.tensors.contains("rope_freqs.weight")
-            if f := g.meta.get("{arch}.rope.scaling.factor")
-                if f.f != 1.0 and f.f != 0.0
-                    return Fail(msg: "{path}: rope scaling {s.s} is not supported yet")
+    # The sliding-window layers' own frequencies (llama.cpp:
+    # `rope.freq_base_swa`, 10000 for Gemma 3 without it; Gemma 2's are the
+    # others'), unscaled.
+    mut inv_swa := List[float]()
+    if arch == "gemma3" or g.meta.contains("{arch}.rope.freq_base_swa")
+        bs := meta_float(g, "{arch}.rope.freq_base_swa", 10000.0)
+        inv_swa = [1.0 / bs.pow(2.0 * i.to_float() / hd.to_float()) for i in 0..hd / 2]
+    # Linear scaling: positions divided by the factor, so the frequencies are.
+    mut factor := meta_float(g, "{arch}.rope.scaling.factor", 0.0)
+    if factor == 0.0
+        factor = meta_float(g, "{arch}.rope.scale_linear", 0.0)
+    stype := if s := g.meta.get("{arch}.rope.scaling.type") then s.s else ""
+    if factor != 0.0 and factor != 1.0 and not g.tensors.contains("rope_freqs.weight")
+        if stype == "linear" or stype == ""
+            inv = [f / factor for f in inv]
+        else
+            return Fail(msg: "{path}: rope scaling {stype} is not supported yet")
+    # The attention's scale: the file's, else Gemma's (llama.cpp: 1 / sqrt of
+    # dim / heads for the 27B models, of the head's width otherwise), else
+    # 1 / sqrt(hd).
+    mut att_scale := meta_float(g, "{arch}.attention.scale", 0.0)
+    if att_scale == 0.0 and gemma
+        big := (arch == "gemma2" and n_layers == 46) or (arch == "gemma3" and n_layers == 62)
+        att_scale = 1.0 / (if big then (dim / heads).to_float() else hd.to_float()).sqrt()
+    # Gemma 2's caps default to llama.cpp's 50 and 30; Gemma 3 has none.
+    att_cap := meta_float(g, "{arch}.attn_logit_softcapping", if arch == "gemma2" then 50.0 else 0.0)
+    fin_cap := meta_float(g, "{arch}.final_logit_softcapping", if arch == "gemma2" then 30.0 else 0.0)
     cfg := Config(
         dim: dim,
         n_layers: n_layers,
@@ -147,6 +209,12 @@ pub fn load_gguf(path str) Model ! Fail
         eos: eos,
         arch: arch,
         rope_perm: ROPE_NORM_ARCHS.contains(arch),
+        act: if gemma then ACT_GELU_TANH else ACT_SILU,
+        emb_scale: if gemma then dim.to_float().sqrt() else meta_float(g, "{arch}.embedding_scale", 1.0),
+        att_scale: att_scale,
+        att_softcap: att_cap,
+        final_softcap: fin_cap,
+        swa: swa,
     )
     mut model := Model(
         cfg: cfg,
@@ -157,6 +225,7 @@ pub fn load_gguf(path str) Model ! Fail
         head: head,
         norm: gvec(d, g, "output_norm.weight")?,
         inv_freq: inv,
+        inv_swa: inv_swa,
         kv_f16: false,
         act8: false,
         costs: ref new_pass_costs(),
