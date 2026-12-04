@@ -2,7 +2,8 @@
 # tools/check.sh in Python, for Windows (.\run.ps1 check MODEL); the same prompts, rules and verdicts:
 # the tokenizer's ids and the greedy tokens must equal the NumPy reference's (tools/ref/ref.py),
 # with the exact cache (--kv f64) and, within F16_MARGIN, with the default half-precision cache.
-# A .gguf file has no tokenizer.json: the reference takes ail-llm's ids and only tokens compare.
+# A .gguf file has no tokenizer.json: the reference takes ail-llm's ids; with LLAMA_TOKENIZE naming
+# llama.cpp's llama-tokenize, the ids are checked against llama.cpp's.
 # Needs numpy and tokenizers (installed into .venv-ref if missing).
 import os, subprocess, sys
 
@@ -40,11 +41,14 @@ def ail_ids(model, extra):
     return ""
 
 
-def near(want, got, ref, margin):
-    margins = [float(l.split()[-1]) for l in ref.splitlines() if l.startswith("tok ")]
+def near(want, got, ref, margin, rel=0.0):
+    # Tolerated where the reference's top two are closer than the margin, or than `rel`
+    # times the top logit (F16_REL: models with large logits, as Pythia's near 16).
+    toks = [l.split() for l in ref.splitlines() if l.startswith("tok ")]
     for j, (w, g) in enumerate(zip(want.split(), got.split())):
         if w != g:
-            return f"diverges at token {j}, reference margin {margins[j]}" if margins[j] < margin else None
+            m, top = float(toks[j][-1]), abs(float(toks[j][3]))
+            return f"diverges at token {j}, reference margin {m}" if m < max(margin, rel * top) else None
     return None
 
 
@@ -59,6 +63,7 @@ def main():
     model = sys.argv[1]
     gguf = model.endswith(".gguf")
     margin16 = float(os.environ.get("F16_MARGIN", "0.05"))
+    rel16 = float(os.environ.get("F16_REL", "0.01"))
     py = ref_python()
     os.makedirs("build", exist_ok=True)
     fails = nears = 0
@@ -69,6 +74,14 @@ def main():
             f.write(prompt)
         got_ids = out([BIN, "tokenize", model, "build/check-prompt.txt"]).strip()
         got_ids_cache = got_ids
+        if gguf and os.environ.get("LLAMA_TOKENIZE"):
+            # llama.cpp's own ids for the prompt (BOS included as it adds it).
+            lt = out([os.environ["LLAMA_TOKENIZE"], "-m", model, "-f", "build/check-prompt.txt", "--ids", "--no-escape", "--log-disable"])
+            want_ids = " ".join(lt.replace("[", " ").replace("]", " ").replace(",", " ").split())
+            if want_ids != got_ids:
+                print(f"FAIL tokenize: {prompt}\n  want {want_ids}\n  got  {got_ids}")
+                fails += 1
+                continue
         if gguf:
             ref = out([py, "tools/ref/gguf_ref.py", model, got_ids, str(N)])
         else:
@@ -83,8 +96,13 @@ def main():
         want = next((l[8:].strip() for l in ref.splitlines() if l.startswith("gen_ids ")), "")
         got = ail_ids(model, ["--kv", "f64"])
         got16 = ail_ids(model, [])
-        if want == got and want != got16:
-            v = near(want, got16, ref, margin16)
+        if not want or not got:
+            # A run that printed no tokens (a missing model, a crash) is a
+            # failure, not two empty lists that agree.
+            print(f"FAIL {prompt} (no tokens)\n  want {want or '-'}\n  got  {got or '-'}")
+            fails += 1
+        elif want == got and want != got16:
+            v = near(want, got16, ref, margin16, rel16)
             if v:
                 print(f"near {prompt} (default cache: {v})")
                 nears += 1

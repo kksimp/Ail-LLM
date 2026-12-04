@@ -111,23 +111,42 @@ fn std_kpart(m Model, q QLin) gtk.KPart
 
 ## The matrices `qs` stacked on the device as one product of `cols` columns:
 ## MLX parts (std.gpu.45) or K-quant ones (std.gpu.53).
-fn std_mat(dev gpu.Device, m Model, cols int, qs List[QLin]) gtk.QMat ! Fail
+fn std_mat(dev gpu.Device, m Model, cols int, qs List[QLin], parts bool) gtk.QMat ! Fail
     if std_map_off()
         if qs[0].fmt == FMT_MLX
             return qmat(dev, cols, [std_part(m, q) for q in qs])
         k := gtk.upload_kmat(dev, cols, [std_kpart(m, q) for q in qs]) else err
             return gerr(err)
         return k
-    # From the mapped file (std.gpu.54): on Metal a matrix of one part and
-    # every K-quant part are the file's own pages, with no copy; the parts of
-    # a stacked MLX matrix are copied once into one buffer.
+    # From the mapped file (std.gpu.54): on Metal every part is the file's own
+    # pages, with no copy, when its offset is a multiple of 16 (`ail-llm
+    # align`). A stacked MLX matrix (q, k, v; gate, up) is copied once into one
+    # buffer (one product); `AIL_LLM_GPU_PARTS=1` keeps it in its mapped parts
+    # instead, a product a part (`upload_qmat_parts_at`): on an M2 the 7B
+    # owns 0.64 GB rather than 3.05 and loads in 16 s rather than 25 to 30,
+    # and decodes 2 to 4% slower. Parts run only in the float modes with
+    # groups of a multiple of 32 (`parts`).
     if qs[0].fmt == FMT_MLX
-        q := gtk.upload_qmat_at(dev, m.d, cols, [std_span(q) for q in qs]) else err
+        spans := [std_span(q) for q in qs]
+        mut ok64 := true
+        for i in 0..qs.len() - 1
+            ok64 = ok64 and qs[i].rows % 64 == 0
+        if not std_parts_on() or not ok64 or not parts
+            q := gtk.upload_qmat_at(dev, m.d, cols, spans) else err
+                return gerr(err)
+            return q
+        q := gtk.upload_qmat_parts_at(dev, m.d, cols, spans) else err
             return gerr(err)
         return q
     k := gtk.upload_kmat_at(dev, m.d, cols, [std_kspan(q) for q in qs]) else err
         return gerr(err)
     k
+
+## `AIL_LLM_GPU_PARTS=1`: a stacked MLX matrix kept as mapped parts (a
+## product a part, no copy) rather than copied into one buffer: the memory
+## mode for a model near the machine's memory.
+fn std_parts_on() bool
+    (env.get("AIL_LLM_GPU_PARTS") else "") == "1"
 
 ## `AIL_LLM_GPU_MAP=0`: the matrices copied to the device through `bytes`, as
 ## before std.gpu.54 (to time the two against each other).
@@ -221,26 +240,26 @@ fn std_open(m Model, planes int, maxn int) SDev ! Fail
         return Fail(msg: "{dev.name()} is a Vulkan device, and std.gpu.token's kernels (the f32 profile) are Metal only at this AIL")
     t0 := time.mono_ns()
     c := m.cfg
+    parts := planes <= 0 and c.group % 32 == 0
     mut ls := List[gtk.TokenLayer]()
     for li in 0..c.n_layers
         l := m.layers[li]
         ls.push(gtk.TokenLayer(
-            qkv: std_mat(dev, m, c.dim, [l.q, l.k, l.v])?,
-            o: std_mat(dev, m, c.dim, [l.o])?,
-            gu: std_mat(dev, m, c.dim, [l.gate, l.up])?,
-            down: std_mat(dev, m, c.ffn, [l.down])?,
+            qkv: std_mat(dev, m, c.dim, [l.q, l.k, l.v], parts)?,
+            o: std_mat(dev, m, c.dim, [l.o], parts)?,
+            gu: std_mat(dev, m, c.dim, [l.gate, l.up], parts)?,
+            down: std_mat(dev, m, c.ffn, [l.down], parts)?,
             ln1: f32buf(dev, l.ln1)?,
             ln2: f32buf(dev, l.ln2)?,
         ))
     lnf := f32buf(dev, m.norm)?
-    head := std_mat(dev, m, c.dim, [m.head])?
+    head := std_mat(dev, m, c.dim, [m.head], parts)?
     dec := gtk.open_decoder(dev, std_cfg(m, planes, maxn), ls, lnf, head) else err
         return gerr(err)
-    # K-quant matrices have no batched pass at this AIL (std.gpu.53), and
     # `AIL_LLM_GPU_PREFILL=0` keeps a float mode's prompt a step a token (its
-    # batches are the float batched product, std.gpu.55: the steps' tokens
-    # within the float mode's error).
-    if std_kq(m) or (planes <= 0 and std_prefill_off())
+    # batches are the float batched product, std.gpu.55, K-quant matrices
+    # included: the steps' tokens within the float mode's error).
+    if planes <= 0 and std_prefill_off()
         return SDev(
             dec: dec,
             pf: none,
@@ -676,18 +695,22 @@ fn use_std_token(mut m Model, name str, planes int) str
         return "--gpu-token {name}: {chk.bad}; decoding stays on the CPU's exact path"
     span := std_check_span(chk.n)
     m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
-    if kq
-        kcheck := if off
-            "none (AIL_LLM_GPU_CHECK=0)"
-        else
-            "the logits of {span} within {FLOAT_TOL} of the largest logit of the CPU exact path, each token the argmax of the device's own logits"
-        return "--gpu-token {name} on {sd.dev_name} (Metal): AIL's std.gpu.token, {digits}, the file's Q4_K and Q6_K blocks as they are (std.gpu.53), uploaded and compiled in {sd.upload_ms} ms; load check: {kcheck}; not bit exact, no drafts; prompts a step a token; not the exact path's numbers"
-    _ := set_bf16_fold(mut m, false, false)
-    sf := if m.bf[0x3f80] == 1.0 then "bfloat16" else "half-precision"
     fd := if std_float_draft() and not std_prefill_off()
         "drafts checked by a batched pass (AIL_LLM_GPU_FLOAT_DRAFT=1)"
     else
         "no drafts"
+    if kq
+        kpr := if std_prefill_off()
+            "prompts a step a token (AIL_LLM_GPU_PREFILL=0)"
+        else
+            "prompts in batches of up to {STD_BATCH} tokens through the float batched product over the K-quant blocks (std.gpu.55), the last prompt token a step"
+        kcheck := if off
+            "none (AIL_LLM_GPU_CHECK=0)"
+        else
+            "the logits of {span} within {FLOAT_TOL} of the largest logit of the CPU exact path, each token the argmax of the device's own logits"
+        return "--gpu-token {name} on {sd.dev_name} (Metal): AIL's std.gpu.token, {digits}, the file's Q4_K and Q6_K blocks as they are (std.gpu.53), uploaded and compiled in {sd.upload_ms} ms; load check: {kcheck}; not bit exact, {fd}; {kpr}; not the exact path's numbers"
+    _ := set_bf16_fold(mut m, false, false)
+    sf := if m.bf[0x3f80] == 1.0 then "bfloat16" else "half-precision"
     check := if off and planes > 0
         "none (AIL_LLM_GPU_CHECK=0)"
     elif off

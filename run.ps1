@@ -3,6 +3,7 @@
 #   .\run.ps1 build                         build only
 #   .\run.ps1 MODEL "prompt" [options]      generate (-n N, --chat, --sample, --stop...; see docs/USAGE.md)
 #   .\run.ps1 tokenize MODEL FILE           print token ids
+#   .\run.ps1 templatecheck [MODEL]...      chat template engine against jinja2 (and llama-server with $env:LLAMA_SERVER)
 #   .\run.ps1 serve MODEL [--http ADDR] ... resident engine: JSON lines on stdin/stdout
 #   .\run.ps1 chat                          the chat window (std.app; builds AIL's app host on first use)
 #   .\run.ps1 chat-shots [DIR]              the window's demo states as PNGs (no model needed)
@@ -10,6 +11,7 @@
 #   .\run.ps1 trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   .\run.ps1 draftbench MODEL [N] [...]    drafts on against --no-lookup, 14 editor prompts
 #   .\run.ps1 check MODEL                   compare with the NumPy reference (tools\check.py)
+#   .\run.ps1 tokcheck MODEL...             token ids against llama.cpp's (GGUF) or Hugging Face's (tools\tokcheck.py)
 #   .\run.ps1 bench-setup                  fetch llama.cpp's Windows builds (cpu, vulkan, cuda) and a Q4_K_M GGUF file
 #   .\run.ps1 bench [MODEL] [N] [PROMPT]    race against llama.cpp (tools\bench\bench.py), on bench-setup's files by default
 #
@@ -78,12 +80,14 @@ $cmd = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
 $rest = @($args | Select-Object -Skip 1)
 
 switch ($cmd) {
-    { $_ -in '', '-h', '--help' } { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 16; exit 0 }
+    { $_ -in '', '-h', '--help' } { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 17; exit 0 }
     '--accel' { Fail '--accel is the Metal build (macOS only)' }
     'build' { Build; [Console]::Error.WriteLine("built $exe"); exit 0 }
     'samebits' { Build; Run-Py 'tools/samebits.py' (@($exe) + $rest) }
     'trace' { Build; Run-Py 'tools/trace.py' (@($exe) + $rest) }
     'check' { Build; Run-Py 'tools/check.py' $rest }
+    'templatecheck' { Build; Run-Py 'tools/chat/check.py' (@($exe) + $rest) }
+    'tokcheck' { Build; Run-Py 'tools/tokcheck.py' $rest }
     'bench-setup' { & powershell -NoProfile -ExecutionPolicy Bypass -File tools\bench\get-llama.ps1; exit $LASTEXITCODE }
     'bench' {
         Build

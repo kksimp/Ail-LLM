@@ -1,0 +1,331 @@
+# Mixture-of-experts MLPs, as llama.cpp's `build_moe_ffn` computes them: a
+# router scores the `n` experts for each token, the best `used` run (each a
+# gated MLP of its own, read from one 3-D GGUF tensor per matrix) and their
+# outputs are summed with the router's weights; a shared expert, where the
+# layer has one, runs on every token and is added. What differs between
+# architectures (the gating function, whether the picked weights are
+# normalised or scaled, the experts' activation) comes from the GGUF
+# metadata or, where llama.cpp hard-codes it for an architecture, from the
+# same table (`moe_gating`, `moe_norm`).
+
+## How the router's logits become the experts' weights (llama.cpp's
+## `expert_gating_func`): softmax over all experts, a sigmoid each, or the
+## top logits picked and then a softmax over just those (gpt-oss).
+pub GATE_SOFTMAX := 1
+pub GATE_SIGMOID := 2
+pub GATE_SOFTMAX_WEIGHT := 3
+
+## The experts' activation: SwiGLU, or gpt-oss's clamped form
+## (`ggml_swiglu_oai`, alpha 1.702, limit 7).
+pub MOE_SILU := 0
+pub MOE_OAI := 1
+
+## The router: `rows` (experts) by `cols` floats read in place (F32 or F16,
+## `dtype`) from `off`, or a quantized matrix (`q`); `bias` added to its
+## logits where the file has one (gpt-oss).
+struct Router
+    off int
+    dtype str
+    rows int
+    cols int
+    q List[QLin]
+    bias List[float]
+
+## One layer's experts. Expert `e`'s gate is rows `e * gstride + goff` to
+## `+ ffn` of `gate`, its up the same of `up` with `uoff`, its down rows
+## `e * dim` to `+ dim` of `down` (a fused `ffn_gate_up_exps` is `gate` and
+## `up` both, with `uoff` = `ffn`).
+pub struct Moe
+    n int
+    used int
+    ffn int
+    dim int
+    router Router
+    gate QLin
+    up QLin
+    down QLin
+    gate_dt str
+    up_dt str
+    down_dt str
+    gstride int
+    goff int
+    uoff int
+    gating int
+    norm bool
+    scale float
+    act int
+    ## Added to the probabilities to pick the experts, not to weigh them
+    ## (DeepSeek V3's `exp_probs_b`); empty for none.
+    sel_bias List[float]
+    ## The shared expert's gate, up and down (`ffn_*_shexp`); empty for none.
+    sh List[QLin]
+    ## The shared expert's output times the sigmoid of this vector's dot
+    ## product with the input (Qwen2-MoE's `ffn_gate_inp_shexp`); empty for
+    ## none.
+    sh_inp List[float]
+
+## Whether `l` is a mixture-of-experts layer.
+fn has_moe(l Layer) bool
+    if mo := l.moe
+        return mo.n > 0
+    false
+
+## Rows `r0` to `r0 + n - 1` of the expert tensor `q` as a matrix.
+fn moe_rows(q QLin, dt str, r0 int, n int) QLin
+    glin_rows(q, dt, r0, r0 + n)
+
+## Expert `e`'s gate, up and down matrices.
+fn expert_gate(mo Moe, e int) QLin
+    moe_rows(mo.gate, mo.gate_dt, e * mo.gstride + mo.goff, mo.ffn)
+
+fn expert_up(mo Moe, e int) QLin
+    moe_rows(mo.up, mo.up_dt, e * mo.gstride + mo.uoff, mo.ffn)
+
+fn expert_down(mo Moe, e int) QLin
+    moe_rows(mo.down, mo.down_dt, e * mo.dim, mo.dim)
+
+## The router's logits for `x`, one an expert.
+fn router_logits(m Model, r Router, x List[float]) List[float]
+    if r.q.len() > 0
+        return matvec(m.d, r.q[0], m.bf, x)
+    mut out := List[float]()
+    for e in 0..r.rows
+        mut s := 0.0
+        if r.dtype == "F32"
+            ws := m.d.f32s_le(r.off + 4 * e * r.cols, r.cols)
+            for i in 0..r.cols
+                s += ws[i].to_float() * x[i]
+        else
+            at := r.off + 2 * e * r.cols
+            for i in 0..r.cols
+                s += m.bf[m.d.u16_le(at + 2 * i)] * x[i]
+        if r.bias.len() > 0
+            s += r.bias[e]
+        out.push(s)
+    out
+
+fn softmax_of(v List[float]) List[float]
+    mut mx := v[0]
+    for a in v
+        if a > mx
+            mx = a
+    ex := [(a - mx).exp() for a in v]
+    mut s := 0.0
+    for a in ex
+        s += a
+    [a / s for a in ex]
+
+fn sigmoid(x float) float
+    1.0 / (1.0 + (-x).exp())
+
+## The indexes of the `k` largest of `p`, largest first; of equal values
+## the first.
+fn expert_top_k(p List[float], k int) List[int]
+    mut taken := [false for _i in 0..p.len()]
+    mut out := List[int]()
+    for _j in 0..k
+        mut best := -1
+        for e in 0..p.len()
+            if not taken[e] and (best < 0 or p[e] > p[best])
+                best = e
+        taken[best] = true
+        out.push(best)
+    out
+
+## The experts the router picks for logits `lg` and their weights, as
+## llama.cpp's `build_moe_ffn` weighs them.
+fn moe_pick(mo Moe, lg List[float])(List[int], List[float])
+    probs := if mo.gating == GATE_SOFTMAX
+        softmax_of(lg)
+    elif mo.gating == GATE_SIGMOID
+        [sigmoid(a) for a in lg]
+    else
+        lg
+    sel := if mo.sel_bias.is_empty() then probs else [probs[e] + mo.sel_bias[e] for e in 0..probs.len()]
+    ids := expert_top_k(sel, mo.used)
+    mut w := [probs[e] for e in ids]
+    if mo.gating == GATE_SOFTMAX_WEIGHT
+        w = softmax_of(w)
+    if mo.norm
+        mut s := 0.0
+        for a in w
+            s += a
+        # llama.cpp clamps the sum to the smallest normal half.
+        if s < 0.00006103515625
+            s = 0.00006103515625
+        w = [a / s for a in w]
+    if mo.scale != 0.0 and mo.scale != 1.0
+        w = [a * mo.scale for a in w]
+    (ids, w)
+
+## The activation of an expert's gate `g` and up `u`.
+fn moe_act(mo Moe, g List[float], u List[float]) List[float]
+    if mo.act == MOE_SILU
+        return g.silu_mul(u, 0, g.len())
+    mut out := List[float]()
+    for i in 0..g.len()
+        x := if g[i] > 7.0 then 7.0 else g[i]
+        y := if u[i] > 7.0 then 7.0 elif u[i] < -7.0 then -7.0 else u[i]
+        out.push(x / (1.0 + (-1.702 * x).exp()) * (y + 1.0))
+    out
+
+## The mixture-of-experts MLP of one token's normed input `x`: `dim`
+## numbers to add to the residual.
+pub fn moe_fwd(m Model, mo Moe, x List[float]) List[float]
+    ids, w := moe_pick(mo, router_logits(m, mo.router, x))
+    k := ids.len()
+    sh := mo.sh.len() == 3
+    # Every picked expert's gate and up, and the shared expert's, in one
+    # parallel loop over their rows; then every down in a second.
+    mut ms := List[QLin]()
+    for e in ids
+        ms.push(expert_gate(mo, e))
+        ms.push(expert_up(mo, e))
+    if sh
+        ms.push(mo.sh[0])
+        ms.push(mo.sh[1])
+    gu := matvecs(m.d, ms, m.bf, x)
+    mut downs := [expert_down(mo, e) for e in ids]
+    mut acts := [moe_act(mo, gu[2 * j], gu[2 * j + 1]) for j in 0..k]
+    if sh
+        downs.push(mo.sh[2])
+        acts.push(gu[2 * k].silu_mul(gu[2 * k + 1], 0, gu[2 * k].len()))
+    ys := matvecs_each(m.d, downs, m.bf, acts)
+    mut out := [ys[0][i] * w[0] for i in 0..mo.dim]
+    for j in 1..k
+        for i in 0..mo.dim
+            out[i] += ys[j][i] * w[j]
+    if sh
+        mut gt := 1.0
+        if mo.sh_inp.len() > 0
+            mut z := 0.0
+            for i in 0..mo.sh_inp.len()
+                z += mo.sh_inp[i] * x[i]
+            gt = sigmoid(z)
+        for i in 0..mo.dim
+            out[i] += ys[k][i] * gt
+    out
+
+## Each of `ms` times its own input `xs[i]`, plus its bias: the numbers
+## `matvec` gives each, from one parallel loop over all their rows (GGUF
+## block formats, each input packed for its matrix as `gmixed_matvecs`
+## packs).
+fn matvecs_each(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) List[List[float]]
+    if ms.any(|q| q.fmt == FMT_MLX or q.accel or is_dq(q.fmt))
+        return [matvec(d, ms[i], bf, xs[i]) for i in 0..ms.len()]
+    # Each input packed whole in a task of one parallel loop (`gpack` gives
+    # the bytes `gpack_par` gives); `--q6 fast` packs its own way.
+    ps := if ms.any(|q| is_q6f(q))
+        [pack(xs[i], ms[i]).pg for i in 0..ms.len()]
+    else
+        [gpack(xs[i], ms[i]) par for i in 0..ms.len()]
+    mut total := 0
+    for q in ms
+        total += q.rows
+    rs := task_rows(ms[0], total)
+    steps := (total + rs - 1) / rs
+    split_1([gstack_rows(d, ms, bf, i * rs, total.min((i + 1) * rs), ps) par for i in 0..steps], ms)
+
+## The MLP of a pass's tokens (`layer_fwd_multi`): each token's experts as
+## `moe_fwd` runs them alone, else the dense forms.
+fn mlp_tokens(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List[float]]
+    if mo := l.moe
+        return [moe_fwd(m, mo, h) for h in h2]
+    if l.gated and mlp_k_ok(l, h2.len()) and m.cfg.act == ACT_SILU
+        return mlp_k(m, l, h2, mut ns)
+    mlp_split(m, l, h2, mut ns)
+
+## gpt-oss (`openai-moe` in older files): attention sinks, biased experts
+## with the clamped SwiGLU, the top logits' softmax as their weights.
+OSS_ARCHS := ["gpt-oss", "openai-moe"]
+
+## How architecture `arch` weighs its experts: the file's
+## `expert_gating_func` where it has one, else llama.cpp's choice for it.
+fn moe_gating(g Gguf, arch str) int ! Fail
+    if OSS_ARCHS.contains(arch)
+        return GATE_SOFTMAX_WEIGHT
+    if v := g.meta.get("{arch}.expert_gating_func")
+        if v.i == GATE_SOFTMAX or v.i == GATE_SIGMOID or v.i == GATE_SOFTMAX_WEIGHT
+            return v.i
+        if v.i != 0
+            return Fail(msg: "expert gating function {v.i} is not supported yet")
+    GATE_SOFTMAX
+
+## Whether the picked experts' weights are divided by their sum: llama.cpp
+## does it for these architectures always, for others where the file's
+## `expert_weights_norm` says so.
+MOE_NORM_ARCHS := ["qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3"]
+
+fn moe_norm(g Gguf, arch str) bool
+    if MOE_NORM_ARCHS.contains(arch)
+        return true
+    if v := g.meta.get("{arch}.expert_weights_norm")
+        return v.i != 0
+    false
+
+## A per-layer integer of the metadata: an array's element `i`, or the one
+## value for all.
+fn meta_layer_int(d bytes, g Gguf, key str, i int) int ! Fail
+    v := g.meta.get(key) else return Fail(msg: "the GGUF metadata has no {key}")
+    if v.ty == 9
+        xs := gguf_ints(d, v)?
+        return xs[i]
+    v.i
+
+## The router of layer prefix `p`.
+fn grouter(d bytes, g Gguf, p str, n int) Router ! Fail
+    name := "{p}.ffn_gate_inp"
+    t := need(g.tensors, "{name}.weight")?
+    if t.shape.len() != 2 or t.shape[0] != n
+        return Fail(msg: "{name}.weight: expected {n} rows")
+    bias := gvec_opt(d, g, "{name}.bias")?
+    if t.dtype == "F32" or t.dtype == "F16"
+        return Router(off: t.off, dtype: t.dtype, rows: n, cols: t.shape[1], q: List[QLin](), bias: bias)
+    q := glin(d, g, name)?
+    Router(off: 0, dtype: t.dtype, rows: n, cols: t.shape[1], q: [q], bias: List[float]())
+
+## The experts of layer `i` (prefix `p`) of a GGUF file of architecture
+## `arch` with `dim` wide hidden states.
+fn gmoe(d bytes, g Gguf, arch str, p str, i int, dim int) Moe ! Fail
+    n := meta_int(g, "{arch}.expert_count")?
+    used := meta_layer_int(d, g, "{arch}.expert_used_count", i)?
+    if used < 1 or used > n
+        return Fail(msg: "{p}: {used} of {n} experts")
+    fused := g.tensors.contains("{p}.ffn_gate_up_exps.weight")
+    gname := if fused then "{p}.ffn_gate_up_exps" else "{p}.ffn_gate_exps"
+    uname := if fused then "{p}.ffn_gate_up_exps" else "{p}.ffn_up_exps"
+    gate := glin(d, g, gname)?
+    up := glin(d, g, uname)?
+    down := glin(d, g, "{p}.ffn_down_exps")?
+    per := if fused then 2 * n else n
+    if gate.rows % per != 0 or up.rows != gate.rows
+        return Fail(msg: "{gname}: {gate.rows} rows for {n} experts")
+    ffn := gate.rows / per
+    if down.rows != n * dim or down.cols != ffn
+        return Fail(msg: "{p}.ffn_down_exps: {down.rows} by {down.cols}, expected {n * dim} by {ffn}")
+    mut sh := List[QLin]()
+    if g.tensors.contains("{p}.ffn_down_shexp.weight")
+        sh = [glin(d, g, "{p}.ffn_gate_shexp")?, glin(d, g, "{p}.ffn_up_shexp")?, glin(d, g, "{p}.ffn_down_shexp")?]
+    Moe(
+        n: n,
+        used: used,
+        ffn: ffn,
+        dim: dim,
+        router: grouter(d, g, p, n)?,
+        gate: gate,
+        up: up,
+        down: down,
+        gate_dt: need(g.tensors, "{gname}.weight")?.dtype,
+        up_dt: need(g.tensors, "{uname}.weight")?.dtype,
+        down_dt: need(g.tensors, "{p}.ffn_down_exps.weight")?.dtype,
+        gstride: if fused then 2 * ffn else ffn,
+        goff: 0,
+        uoff: if fused then ffn else 0,
+        gating: moe_gating(g, arch)?,
+        norm: moe_norm(g, arch),
+        scale: meta_float(g, "{arch}.expert_weights_scale", 0.0),
+        act: if OSS_ARCHS.contains(arch) then MOE_OAI else MOE_SILU,
+        sel_bias: gvec_opt(d, g, "{p}.exp_probs_b.bias")?,
+        sh: sh,
+        sh_inp: gvec_opt(d, g, "{p}.ffn_gate_inp_shexp.weight")?,
+    )
