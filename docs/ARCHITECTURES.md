@@ -5,17 +5,21 @@ What `ail-llm` runs from GGUF files, against the 185 architectures llama.cpp nam
 file's metadata, with no per-model code, and checked with `tools/check.py`: token for
 token against `tools/ref/gguf_ref.py`, and the ids against `llama-tokenize`.
 
-Architectures beyond the plain decoder (Qwen 2, Llama) run on the CPU only for now; the
-GPU and Neural Engine options refuse them with a note. Weights: Q2_K to Q6_K, Q4_0, Q5_0,
+Architectures beyond the plain decoder (Qwen 2) run on the CPU only for now, and the GPU
+and Neural Engine options refuse them with a note, with one exception: `--gpu-token stdf`
+and `stdh` run a GGUF file of Q4_K and Q6_K matrices in llama.cpp's rotation order (Llama,
+Mistral, SmolLM2, Falcon 3) or with an embedding scale, the q and k rows put in Hugging
+Face's order at upload. Files that scale their rotation frequencies (Llama 3's
+`rope_freqs`, YaRN) stay on the CPU until std.gpu.token takes them (kksimp/ail#2293). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
 Q8_0 on the integer kernels; F32, F16, BF16, Q4_1, Q5_1, MXFP4 and Q5_0 experts by dequantized
 rows (kernels asked for in kksimp/ail#2270). Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, shared experts;
 DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, not the absorbed
 `attn_k_b` form yet.
 
-## Runs (46)
+## Runs (47)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`
 
 ## Encoders and embedding models, no text generation (15)
 
@@ -37,9 +41,9 @@ DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, n
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
-## Other decoders, not yet (66)
+## Other decoders, not yet (65)
 
-`deci`, `gptj`, `qwen2vl`, `sensenova_u1`, `flint`, `qwen3vl`, `qwen35`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `plamo3`, `minicpm3`, `gemma3n`, `gemma4`, `gemma4-assistant`, `maple`, `muse-glimmer`, `muse-spark`, `openelm`, `deepseek2-ocr`, `xing4_0`, `chatglm`, `glm-dsa`, `bitnet`, `jais2`, `metis16`, `graniteswitch`, `granite_swa`, `chameleon`, `plm`, `dots3note`, `laguna`, `ernie4_5`, `hunyuan_vl`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `lfm3`, `zaya1`, `apertus`, `hrm_text`, `limite`, `cogvlm`, `eagle3`, `dflash`, `paddleocr`, `mimo2`, `step35`, `spark2_5`, `maincoder`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `mellum`, `nanbeige`, `tiny-voca`, `k2-horizon`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`, `domynedge`
+`deci`, `gptj`, `qwen2vl`, `sensenova_u1`, `flint`, `qwen3vl`, `qwen35`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `plamo3`, `minicpm3`, `gemma3n`, `gemma4`, `gemma4-assistant`, `maple`, `muse-glimmer`, `muse-spark`, `openelm`, `deepseek2-ocr`, `xing4_0`, `chatglm`, `glm-dsa`, `bitnet`, `jais2`, `metis16`, `graniteswitch`, `granite_swa`, `chameleon`, `plm`, `dots3note`, `laguna`, `hunyuan_vl`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `lfm3`, `zaya1`, `apertus`, `hrm_text`, `limite`, `cogvlm`, `eagle3`, `dflash`, `paddleocr`, `mimo2`, `step35`, `spark2_5`, `maincoder`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `mellum`, `nanbeige`, `tiny-voca`, `k2-horizon`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`, `domynedge`
 
 ## Checked on the PC
 
@@ -61,8 +65,14 @@ DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, n
 | OLMo 1B 0724 | `olmo` | Q4_K_M | all match |
 | InternLM 2.5 1.8B Chat | `internlm2` | Q4_K_M | all match |
 | MiniCPM 2B dpo | `minicpm` | Q4_K_M | all match |
+| Phi-4-mini Instruct | `phi3` | Q4_K_M | all match |
+| ERNIE 4.5 0.3B PT | `ernie4_5` | Q8_0 | all match |
 | Hunyuan 0.5B Instruct | `hunyuan-dense` | Q4_K_M | all match |
 | Jais family 590M chat | `jais` | Q4_K_M | all match |
+| Gemma 1.1 2B it | `gemma` | Q4_K_M | all match |
+| EXAONE 3.5 2.4B Instruct | `exaone` | Q4_K_M | all match |
+| Phi-2 | `phi2` | Q4_K_M | all match (one near tie) |
+| StarCoder2 3B | `starcoder2` | Q4_K_M | all match |
 | Granite 3.1 1B A400M Instruct | `granitemoe` | Q4_K_M | all match |
 | TinyMixtral 4x248M MoE | `llama` with experts | Q8_0 | all match |
 | OLMoE 1B-7B 0924 Instruct | `olmoe` | Q4_K_M | all match |
@@ -71,7 +81,6 @@ DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, n
 | DeepSeek-V2-Lite Chat | `deepseek2` | Q4_K_M with Q5_0 experts | all match |
 | Qwen3 30B A3B | `qwen3moe` | Q4_K_M | text equals llama.cpp's (no reference: too big) |
 
-Gemma 1.1 2B, EXAONE 3.5 2.4B, Phi-2 and StarCoder2 3B load with the same ids as llama.cpp; their
-references did not fit in memory beside other work yet. Pythia (`gptneox`) matches exactly with `--kv f64`; with the default cache it leaves the
+Pythia (`gptneox`) matches exactly with `--kv f64`; with the default cache it leaves the
 reference only at near ties (`F16_REL` in `tools/check.py`), where llama.cpp's own f32-cache
 run picks the other token too.

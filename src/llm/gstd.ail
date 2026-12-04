@@ -109,6 +109,39 @@ fn std_kpart(m Model, q QLin) gtk.KPart
         bias: q.bias,
     )
 
+## The file row that row `r` of a query or key matrix comes from in
+## Hugging Face's order, the file in llama.cpp's (`Config.rope_perm`): in each
+## head of `hd` rows, row `i` of the first half is the file's row `2 i` and row
+## `half + i` its row `2 i + 1` (`unperm` on the rows).
+fn hf_row(r int, hd int) int
+    j := r % hd
+    half := hd / 2
+    r - j + (if j < half then 2 * j else 2 * (j - half) + 1)
+
+## `std_kpart` of a query or key matrix of a file in llama.cpp's rotation
+## order, its rows (and bias) put in Hugging Face's (`hf_row`): the device's
+## rotation then turns the pairs the CPU's turns after `unperm`. A K-quant row
+## is whole super-blocks, so the rows move as they are, value for value.
+fn std_kpart_hf(m Model, q QLin) gtk.KPart
+    rb := (q.cols / 256) * kblock_bytes(q.fmt)
+    src := [hf_row(r, m.cfg.hd) for r in 0..q.rows]
+    gtk.KPart(
+        fmt: if q.fmt == FMT_Q4_K then 4 else 6,
+        rows: q.rows,
+        w: join_pairs([m.d[q.woff + s * rb..q.woff + (s + 1) * rb] for s in src]),
+        bias: if q.bias.is_empty() then q.bias else [q.bias[s] for s in src],
+    )
+
+## A layer's q, k and v stacked on the device (`std_mat`); with the file in
+## llama.cpp's rotation order the q and k rows are copied in Hugging Face's
+## (`std_kpart_hf`), and v stays as the file holds it.
+fn std_qkv(dev gpu.Device, m Model, l Layer, parts bool) gtk.QMat ! Fail
+    if not m.cfg.rope_perm
+        return std_mat(dev, m, m.cfg.dim, [l.q, l.k, l.v], parts)
+    k := gtk.upload_kmat(dev, m.cfg.dim, [std_kpart_hf(m, l.q), std_kpart_hf(m, l.k), std_kpart(m, l.v)]) else err
+        return gerr(err)
+    k
+
 ## The matrices `qs` stacked on the device as one product of `cols` columns:
 ## MLX parts (std.gpu.45) or K-quant ones (std.gpu.53).
 fn std_mat(dev gpu.Device, m Model, cols int, qs List[QLin], parts bool) gtk.QMat ! Fail
@@ -214,12 +247,28 @@ fn std_fits_kq(m Model) str
         return "the query heads must share the KV heads evenly"
     if c.dim % 256 != 0 or c.ffn % 256 != 0
         return "a K-quant row is whole blocks of 256 columns (std.gpu.53)"
+    if not std_plain_freqs(m)
+        return "the file scales its rotation frequencies (`rope_freqs`, YaRN), and std.gpu.token builds them from `theta` alone"
     ""
 
+## Whether `m`'s rotation frequencies are `theta`'s alone, as std.gpu.token
+## builds its tables: not where the file scales them (Llama 3's
+## `rope_freqs`, YaRN).
+fn std_plain_freqs(m Model) bool
+    c := m.cfg
+    half := c.hd / 2
+    if m.inv_freq.len() != half
+        return false
+    for i in 0..half
+        if m.inv_freq[i] != 1.0 / c.theta.pow(2.0 * i.to_float() / c.hd.to_float())
+            return false
+    true
+
 ## The embedded input of token `tok` as the device takes it: the dequantized
-## row, rounded to `f32` (the twin's `x`).
+## row times the model's embedding scale (`scale_emb`), rounded to `f32` (the
+## twin's `x`).
 fn std_embed(m Model, tok int) List[float]
-    to64(to32(dequant_row(m.d, m.embed, m.bf, tok)))
+    to64(to32(scale_emb(m, dequant_row(m.d, m.embed, m.bf, tok))))
 
 fn qmat(dev gpu.Device, cols int, parts List[gtk.QPart]) gtk.QMat ! Fail
     q := gtk.upload_qmat(dev, cols, parts) else err
@@ -245,7 +294,7 @@ fn std_open(m Model, planes int, maxn int) SDev ! Fail
     for li in 0..c.n_layers
         l := m.layers[li]
         ls.push(gtk.TokenLayer(
-            qkv: std_mat(dev, m, c.dim, [l.q, l.k, l.v], parts)?,
+            qkv: std_qkv(dev, m, l, parts)?,
             o: std_mat(dev, m, c.dim, [l.o], parts)?,
             gu: std_mat(dev, m, c.dim, [l.gate, l.up], parts)?,
             down: std_mat(dev, m, c.ffn, [l.down], parts)?,
@@ -1022,3 +1071,11 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
     mut fix := new_draft_pol()
     fix.fixed = 4
     assert_eq(fix.size(8), 4)
+
+## A query or key row in Hugging Face's order is the file's row `hf_row`:
+## the rows `unperm` gives.
+@test fn hf_row_is_unperm()
+    v := [i.to_float() for i in 0..24]
+    u := unperm(v, 3, 8, 0)
+    for r in 0..24
+        assert_eq(u[r], v[hf_row(r, 8)])
