@@ -3,17 +3,20 @@
 # and reads it in place (no parse, no maps to fill).
 #
 # Layout (offsets in bytes; numbers are u32 unless noted):
-#   0     magic "AILTOK1\n"
+#   0     magic "AILTOK2\n"
 #   8     i64 source size, 16 i64 source modified ms, 24 i64 source sample hash
-#   32    ids, 36 specials, 40 merge-table slots (a power of two), 44 piece bytes
+#   32    ids, 36 specials, 40 merge-table slots (a power of two), 44 piece bytes,
+#   48    piece-table slots (a power of two)
 #   64    the id of each byte's single-byte token, 256 of them
 #   1088  the special tokens' ids, in tokenizer.json order
 #   then  ids + 1 offsets into the piece bytes: token `i` is [off[i], off[i + 1])
 #   then  the merge table, open addressing with linear probing, 16 bytes a slot:
 #         left id + 1 (0 marks an empty slot), right id, rank, merged id
+#   then  the piece table, open addressing by `bytes_hash` of a token's bytes:
+#         id + 1 (0 marks an empty slot); of tokens with the same bytes, the last
 #   then  the piece bytes: each token's own bytes (a special token's text)
 
-MAGIC := b"AILTOK1\n"
+MAGIC := b"AILTOK2\n"
 HEAD := 64
 BYTE_IDS := 64
 SPECIALS := 1088
@@ -83,6 +86,16 @@ fn piece_bytes(key bytes, code_byte List[int], mut out List[u8])
         v := if cp < code_byte.len() then code_byte[cp] else -1
         out.push((if v >= 0 then v else 63).to_u8())
 
+## FNV-1a over `b[a..e]`.
+fn bytes_hash(b bytes, a int, e int) int
+    mut h := -3750763034362895579
+    for i in a..e
+        h = (h ^ b[i].to_int()).wrapping_mul(1099511628211)
+    h
+
+fn piece_slot(h int, mask int) int
+    (h.wrapping_mul(-7046029254386353131) >> 29) & mask
+
 fn slot_of(a int, b int, mask int) int
     ((a * ID_LIMIT + b).wrapping_mul(-7046029254386353131) >> 29) & mask
 
@@ -134,6 +147,22 @@ fn build_table(tj TokJson, key SourceKey) bytes ! Fail
         slots[s * 4 + 1] = b
         slots[s * 4 + 2] = rank
         slots[s * 4 + 3] = m
+    raw_b := bytes.from_list(raw)
+    mut pcap := 16
+    while pcap * 3 < size * 4
+        pcap *= 2
+    pmask := pcap - 1
+    mut pslots := [0 for _p in 0..pcap]
+    for id in 0..size
+        a := offs[id]
+        e := offs[id + 1]
+        mut s := piece_slot(bytes_hash(raw_b, a, e), pmask)
+        while pslots[s] != 0
+            o := pslots[s] - 1
+            if offs[o + 1] - offs[o] == e - a and raw_b[offs[o]..offs[o + 1]] == raw_b[a..e]
+                break
+            s = (s + 1) & pmask
+        pslots[s] = id + 1
     mut out := List[u8]()
     out.push_bytes(MAGIC)
     out.push_i64_le(key.size)
@@ -143,6 +172,7 @@ fn build_table(tj TokJson, key SourceKey) bytes ! Fail
     out.push_u32_le(tj.specials.len())
     out.push_u32_le(cap)
     out.push_u32_le(raw.len())
+    out.push_u32_le(pcap)
     while out.len() < HEAD
         out.push(0)
     for b in 0..256
@@ -156,7 +186,9 @@ fn build_table(tj TokJson, key SourceKey) bytes ! Fail
         out.push_u32_le(o)
     for v in slots
         out.push_u32_le(v)
-    out.push_bytes(bytes.from_list(raw))
+    for v in pslots
+        out.push_u32_le(v)
+    out.push_bytes(raw_b)
     bytes.from_list(out)
 
 ## A tokenizer reading `data` in place, or `none` when `data` is not a table
@@ -170,9 +202,11 @@ fn open_table(data bytes, key SourceKey) Tokenizer?
     n_sp := data.u32_le(36)
     cap := data.u32_le(40)
     raw_len := data.u32_le(44)
+    pcap := data.u32_le(48)
     at_idx := SPECIALS + 4 * n_sp
     at_tab := at_idx + 4 * (size + 1)
-    at_raw := at_tab + SLOT * cap
+    at_piece := at_tab + SLOT * cap
+    at_raw := at_piece + 4 * pcap
     if at_raw + raw_len != data.len() or data.u32_le(at_tab - 4) != raw_len
         return none
     mut byte_ids := List[int]()
@@ -185,6 +219,8 @@ fn open_table(data bytes, key SourceKey) Tokenizer?
         at_idx: at_idx,
         at_tab: at_tab,
         at_raw: at_raw,
+        at_piece: at_piece,
+        pmask: pcap - 1,
         byte_ids: byte_ids,
         specials: [],
     )
@@ -205,6 +241,23 @@ fn Tokenizer.merge(self, a int, b int) int
         if k == a + 1 and self.data.u32_le(at + 4) == b
             return self.data.u32_le(at + 8) * ID_LIMIT + self.data.u32_le(at + 12)
         s = (s + 1) & self.mask
+    -1
+
+## The id of the token whose bytes are `b` (llama.cpp's `text_to_token`), or -1.
+fn Tokenizer.piece_id(self, b bytes) int
+    if self.pmask < 0
+        return -1
+    mut s := piece_slot(bytes_hash(b, 0, b.len()), self.pmask)
+    while true
+        v := self.data.u32_le(self.at_piece + 4 * s)
+        if v == 0
+            return -1
+        id := v - 1
+        lo := self.data.u32_le(self.at_idx + 4 * id)
+        hi := self.data.u32_le(self.at_idx + 4 * id + 4)
+        if hi - lo == b.len() and self.data[self.at_raw + lo..self.at_raw + hi] == b
+            return id
+        s = (s + 1) & self.pmask
     -1
 
 ## Where cached tables go, best first: the user's cache directory, then the
@@ -240,7 +293,14 @@ pub fn load_tokenizer(path str) Tokenizer ! Fail
     key := SourceKey(size: meta.size, modified: meta.modified_ms, hash: sample_hash(src))
     name := "tok-{key.size}-{(key.hash & 0xFFFFFFFFFFFF).to_hex()}.bin"
     mut t := json_table(path, src, key, name)?
-    t.pre = json_pre(src)
+    norm := json_member(src, "normalizer") else err
+        return Fail(msg: "{path}: {err.msg}")
+    pt := json_member(src, "pre_tokenizer") else err
+        return Fail(msg: "{path}: {err.msg}")
+    t.pre = pre_of_json(norm, pt) else err
+        return Fail(msg: "{path}: {err.msg}")
+    im := json_member(src, "ignore_merges") else Json.Null
+    t.ignore_merges = im == Json.Bool(true)
     t.bos = json_bos(src, t)
     set_eog(mut t)
     t
@@ -256,25 +316,6 @@ fn json_table(path str, src bytes, key SourceKey, name str) Tokenizer ! Fail
         return Fail(msg: "{path}: {err.msg}")
     save_cache(name, table)
     open_table(table, key) else return Fail(msg: "{path}: bad table")
-
-## The pre-tokenizer of a tokenizer.json, by what its `pre_tokenizer` holds:
-## a `Digits` step with single digits before a byte-level one is
-## `PRE_SMOLLM`; a split on `\p{N}{1,3}` is `PRE_LLAMA3`; a split on GPT-2's
-## pattern, or a byte-level step with its own regex, is `PRE_GPT2`; else
-## `PRE_QWEN2`.
-fn json_pre(src bytes) int
-    at := src.find(b"\"pre_tokenizer\"") else return PRE_QWEN2
-    end := (src[at..].find(b"\"post_processor\"") else src.len() - at) + at
-    p := src[at..end]
-    if p.contains(b"\"Digits\"") and p.contains(b"\"individual_digits\": true")
-        return PRE_SMOLLM
-    if p.contains(b"\\p{N}{1,3}")
-        return PRE_LLAMA3
-    if p.contains(b"\\p{N}|")
-        return PRE_QWEN2
-    if p.contains(b" ?\\p{N}+") or not p.contains(b"\"Split\"")
-        return PRE_GPT2
-    PRE_QWEN2
 
 ## The token a tokenizer.json's post-processor puts first for one sequence
 ## (`TemplateProcessing`'s first special token in `single`), -1 for none.
@@ -301,26 +342,46 @@ fn json_bos(src bytes, t Tokenizer) int
 ## The tokenizer in the metadata of the GGUF file at `path` (mapped as `d`,
 ## read as `g`): byte-level BPE (`tokenizer.ggml.model` "gpt2") with the
 ## tokens, the merges and, as special tokens, the tokens of type control (3)
-## or user-defined (4); its pre-tokenizer from `tokenizer.ggml.pre`, its BOS
-## token where `tokenizer.ggml.add_bos_token` (or the pre-tokenizer's
-## default, as llama.cpp has it) puts one first, and the end-of-generation
-## tokens. The table from the cache when it holds one for this file.
+## or user-defined (4). Its pre-tokenizer, `ignore_merges`, BOS and EOS come
+## as llama.cpp's llama_vocab::impl::load sets them: from `tokenizer.ggml.pre`
+## (pre_data.ail), then the file's `tokenizer.ggml.add_bos_token`,
+## `add_eos_token`, `bos_token_id` and `eos_token_id`. The end-of-generation
+## tokens too. The table from the cache when it holds one for this file.
 pub fn load_gguf_tokenizer(path str, d bytes, g Gguf) Tokenizer ! Fail
     kind := (g.meta.get("tokenizer.ggml.model") else return Fail(msg: "{path}: no tokenizer in the metadata")).s
     if kind != "gpt2"
         return Fail(msg: "{path}: tokenizer model {kind} is not supported yet (byte-level BPE, gpt2, is)")
-    pname := if p := g.meta.get("tokenizer.ggml.pre") then p.s else "qwen2"
+    pname := if p := g.meta.get("tokenizer.ggml.pre") then p.s else ""
     pre := pre_named(pname) else err
         return Fail(msg: "{path}: {err.msg}")
+    if pre.raw
+        return Fail(msg: "{path}: pre-tokenizer {pname} works on raw UTF-8 tokens, not byte-level ones; not supported yet")
     mut t := gguf_table(path, d, g)?
     t.pre = pre
-    # llama.cpp's defaults: a BOS token first for the Llama 3 family.
-    mut add_bos := pre == PRE_LLAMA3
+    t.ignore_merges = (pre.flags & PF_IGNORE_MERGES) != 0
+    # llama.cpp's BPE defaults: BOS and EOS are token 11 unless the file says.
+    mut bos := if (pre.flags & PF_NO_BOS_TOKEN) != 0 then -1 else 11
+    mut eos := 11
+    if bos >= t.size
+        bos = -1
+    if eos >= t.size
+        eos = -1
+    if b := g.meta.get("tokenizer.ggml.bos_token_id")
+        if b.i >= 0 and b.i < t.size
+            bos = b.i
+    if e := g.meta.get("tokenizer.ggml.eos_token_id")
+        if e.i >= 0 and e.i < t.size
+            eos = e.i
+    mut add_bos := (pre.flags & PF_ADD_BOS) != 0
     if a := g.meta.get("tokenizer.ggml.add_bos_token")
         add_bos = a.i != 0
+    mut add_eos := false
+    if a := g.meta.get("tokenizer.ggml.add_eos_token")
+        add_eos = a.i != 0
     if add_bos
-        if b := g.meta.get("tokenizer.ggml.bos_token_id")
-            t.bos = b.i
+        t.bos = bos
+    if add_eos
+        t.eos_last = eos
     for key in ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"]
         if e := g.meta.get(key)
             if e.i >= 0 and not t.eog.contains(e.i)
