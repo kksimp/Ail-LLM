@@ -3,7 +3,8 @@
 # prompts: the tokenizer's ids and the greedy tokens must be identical.
 # Needs python3 with numpy and tokenizers (installed into .venv-ref if missing).
 #
-#   tools/check.sh FILE.gguf            the same for a GGUF file, tokens only (the ids are ail-llm's)
+#   tools/check.sh FILE.gguf            the same for a GGUF file: the tokens, and the ids against llama.cpp's
+#       when LLAMA_TOKENIZE names its llama-tokenize (else the ids are ail-llm's)
 #   tools/check.sh MODEL_DIR            the CPU build: every token identical ("all match"),
 #       with the exact cache (--kv f64) and with the default half-precision cache. With the
 #       default cache a generation may leave the reference only at a token where the
@@ -57,6 +58,13 @@ while IFS= read -r prompt; do
     [ -z "$prompt" ] && continue
     printf '%s' "$prompt" > build/check-prompt.txt
     got_ids="$($bin tokenize "$model" build/check-prompt.txt)"
+    if [ -n "$gguf" ] && [ -n "${LLAMA_TOKENIZE:-}" ]; then
+        # llama.cpp's own ids for the prompt (BOS included as it adds it).
+        want_ids="$("$LLAMA_TOKENIZE" -m "$model" -f build/check-prompt.txt --ids --log-disable 2>/dev/null | tr -d '[],\r' | xargs)"
+        if [ "$want_ids" != "$got_ids" ]; then
+            echo "FAIL tokenize: $prompt"; echo "  want $want_ids"; echo "  got  $got_ids"; fails=$((fails + 1)); continue
+        fi
+    fi
     if [ -n "$gguf" ]; then
         ref="$($py tools/ref/gguf_ref.py "$model" "$got_ids" "$n")"
     else

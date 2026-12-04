@@ -159,15 +159,23 @@ class GModel(Model):
     def __init__(self, path):
         data, meta, t = read_gguf(path)
         arch = meta["general.architecture"]
-        self.cfg = {"eos_token_id": [meta.get("tokenizer.ggml.eos_token_id", -1)]}
+        eos = [meta.get(k, -1) for k in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"]]
+        self.cfg = {"eos_token_id": eos}
         self.n_layers = meta[f"{arch}.block_count"]
         self.n_heads = meta[f"{arch}.attention.head_count"]
         self.n_kv = meta.get(f"{arch}.attention.head_count_kv", self.n_heads)
         self.dim = meta[f"{arch}.embedding_length"]
-        self.hd = self.dim // self.n_heads
+        self.hd = meta.get(f"{arch}.attention.key_length", self.dim // self.n_heads)
         self.eps = meta.get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)
         self.theta = meta.get(f"{arch}.rope.freq_base", 10000.0)
+        # llama.cpp's "normal" rotation (pairs side by side) for these
+        # architectures, as its rope kernel computes it on the file's rows.
+        self.rope_norm = arch in ROPE_NORM
         get = lambda name: dequant(data, t[name])
+        half = self.hd // 2
+        self.inv = 1.0 / (self.theta ** (np.arange(half, dtype=np.float64) * 2.0 / self.hd))
+        if "rope_freqs.weight" in t:
+            self.inv = self.inv / get("rope_freqs.weight").astype(np.float64)
         self.embed = get("token_embd.weight")
         self.head = get("output.weight") if "output.weight" in t else self.embed
         names = {"q_proj": "attn_q", "k_proj": "attn_k", "v_proj": "attn_v", "o_proj": "attn_output",
@@ -184,6 +192,27 @@ class GModel(Model):
         self.norm = get("output_norm.weight")
         self.k = [[] for _ in range(self.n_layers)]
         self.v = [[] for _ in range(self.n_layers)]
+
+
+ROPE_NORM = {"llama", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan",
+             "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"}
+
+
+def rope(self, x, pos):
+    ang = pos * self.inv
+    c, s = np.cos(ang), np.sin(ang)
+    if self.rope_norm:
+        a, b = x[..., 0::2], x[..., 1::2]
+        out = np.empty_like(x)
+        out[..., 0::2] = a * c - b * s
+        out[..., 1::2] = b * c + a * s
+        return out
+    half = self.hd // 2
+    a, b = x[..., :half], x[..., half:]
+    return np.concatenate([a * c - b * s, b * c + a * s], axis=-1)
+
+
+GModel.rope = rope
 
 
 def main():
