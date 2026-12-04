@@ -468,9 +468,10 @@ def main():
         nxt = int(np.argmax(logits))
         top = np.sort(logits)[-2:]
         print(f"tok {nxt} logit {logits[nxt]:.4f} margin {top[1] - top[0]:.4f}", flush=True)
-        out.append(nxt)
         if nxt in m.cfg["eos_token_id"]:
+            # ail-llm stops before an end token and does not print it.
             break
+        out.append(nxt)
         logits = m.step(nxt, pos)
         pos += 1
     print("gen_ids", " ".join(map(str, out)))
