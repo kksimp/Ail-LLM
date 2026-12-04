@@ -1,34 +1,71 @@
 # The tokenizer as one flat table of little-endian numbers, built from
-# tokenizer.json once and cached on disk, so a later start maps the cache file
-# and reads it in place (no parse, no maps to fill).
+# tokenizer.json or a GGUF file's metadata once and cached on disk, so a later
+# start maps the cache file and reads it in place (no parse, no maps to fill).
 #
 # Layout (offsets in bytes; numbers are u32 unless noted):
 #   0     magic "AILTOK2\n"
 #   8     i64 source size, 16 i64 source modified ms, 24 i64 source sample hash
 #   32    ids, 36 specials, 40 merge-table slots (a power of two), 44 piece bytes,
-#   48    piece-table slots (a power of two)
-#   64    the id of each byte's single-byte token, 256 of them
-#   1088  the special tokens' ids, in tokenizer.json order
+#   48    model kind (`KIND_BPE` and the others), 52 text-table slots (a power
+#         of two), 56 vocabulary text bytes, 60 charsmap bytes, 64 the longest
+#         token text a UGM model matches, 68 the longest user-defined token
+#   128   the id of each byte's token, 256 of them (0xFFFFFFFF for none)
+#   1152  the special tokens' ids: those of type unknown, control or user-defined
 #   then  ids + 1 offsets into the piece bytes: token `i` is [off[i], off[i + 1])
 #   then  the merge table, open addressing with linear probing, 16 bytes a slot:
 #         left id + 1 (0 marks an empty slot), right id, rank, merged id
-#   then  the piece table, open addressing by `bytes_hash` of a token's bytes:
-#         id + 1 (0 marks an empty slot); of tokens with the same bytes, the last
-#   then  the piece bytes: each token's own bytes (a special token's text)
+#   then  the piece bytes: what each token prints (a special token's own text)
+#   then  ids + 1 offsets into the vocabulary text bytes
+#   then  the text table: id + 1 of the token with each text (0 marks an empty
+#         slot), open addressing on `text_hash`; a text held by several tokens
+#         gives the last, as llama.cpp's map does
+#   then  each token's score (f32), its rank by score (0 for the highest; equal
+#         scores share a rank) and its GGUF token type
+#   then  the vocabulary text bytes, then a UGM model's precompiled charsmap
 
 MAGIC := b"AILTOK2\n"
-HEAD := 64
-BYTE_IDS := 64
-SPECIALS := 1088
+HEAD := 128
+BYTE_IDS := 128
+SPECIALS := 1152
 SLOT := 16
 ID_LIMIT := 1048576
+NO_ID := 4294967295
 
-## What identifies a tokenizer.json: its size, modification time and a hash of
-## samples spread through it.
+## The tokenizer models (GGUF `tokenizer.ggml.model`): `KIND_BPE` byte-level
+## BPE ("gpt2"), `KIND_SPM` SentencePiece by scores ("llama"), `KIND_UGM`
+## SentencePiece unigram ("t5"), `KIND_BPE_SPACE` BPE over characters with
+## U+2581 for spaces and `<0xXX>` byte tokens (tokenizer.json without ByteLevel).
+pub KIND_BPE := 0
+pub KIND_SPM := 1
+pub KIND_UGM := 2
+pub KIND_BPE_SPACE := 3
+
+## GGUF token types (llama.cpp's `llama_token_type`).
+TT_NORMAL := 1
+TT_UNKNOWN := 2
+TT_CONTROL := 3
+TT_USER := 4
+TT_UNUSED := 5
+TT_BYTE := 6
+
+## What identifies a tokenizer source: its size, modification time and a hash
+## of samples spread through it.
 struct SourceKey
     size int
     modified int
     hash int
+
+## A vocabulary to build a table from: each token's text, GGUF type and score
+## by id, the merges (BPE kinds) and the charsmap (UGM).
+struct VocabSrc
+    kind int
+    texts List[bytes]
+    types List[int]
+    scores List[float]
+    merges List[(bytes, bytes)]
+    cmap bytes
+    ## Texts taken as control tokens whatever their type (`gguf_auto_control`).
+    auto_control List[bytes] = []
 
 ## FNV-1a over 32 blocks of 4 KiB spread evenly through `b` (all of a small file).
 fn sample_hash(b bytes) int
@@ -47,6 +84,22 @@ fn sample_hash(b bytes) int
         for i in s..e
             h = (h ^ b[i].to_int()).wrapping_mul(1099511628211)
     h
+
+FNV_START := -3750763034362895579
+
+## One byte more of an FNV-1a hash.
+fn fnv_step(h int, x int) int
+    (h ^ x).wrapping_mul(1099511628211)
+
+## The FNV-1a hash of `b[from..to]`.
+fn text_hash(b bytes, from int, to int) int
+    mut h := FNV_START
+    for i in from..to
+        h = fnv_step(h, b[i].to_int())
+    h
+
+fn text_slot(h int, mask int) int
+    (h.wrapping_mul(-7046029254386353131) >> 29) & mask
 
 ## GPT-2's map from each byte to a printable character's code point.
 fn byte_codes() List[int]
@@ -86,23 +139,49 @@ fn piece_bytes(key bytes, code_byte List[int], mut out List[u8])
         v := if cp < code_byte.len() then code_byte[cp] else -1
         out.push((if v >= 0 then v else 63).to_u8())
 
-## FNV-1a over `b[a..e]`.
-fn bytes_hash(b bytes, a int, e int) int
-    mut h := -3750763034362895579
-    for i in a..e
-        h = (h ^ b[i].to_int()).wrapping_mul(1099511628211)
-    h
+## U+2581, SentencePiece's mark for a space.
+SPACE_MARK := b"\xE2\x96\x81"
 
-fn piece_slot(h int, mask int) int
-    (h.wrapping_mul(-7046029254386353131) >> 29) & mask
+## What a SentencePiece-style token prints (llama.cpp's `token_to_piece`): a
+## special token its text, a normal one its text with U+2581 as a space, a
+## byte token `<0xXX>` its byte, an unused one nothing.
+fn spm_piece(text bytes, ty int, mut out List[u8])
+    if ty == TT_UNKNOWN or ty == TT_CONTROL or ty == TT_USER
+        out.push_bytes(text)
+    elif ty == TT_NORMAL
+        mut i := 0
+        while i < text.len()
+            if i + 3 <= text.len() and text[i..i + 3] == SPACE_MARK
+                out.push(32)
+                i += 3
+            else
+                out.push(text[i])
+                i += 1
+    elif ty == TT_BYTE
+        if v := byte_token_value(text)
+            out.push(v.to_u8())
+
+## The byte of a `<0xXX>` token's text, none for another text.
+fn byte_token_value(text bytes) int?
+    if text.len() != 6 or text[0..3] != b"<0x" or text[5] != 62
+        return none
+    hi := (char.from_code(text[3].to_int()) else 'x').to_digit(16) else return none
+    lo := (char.from_code(text[4].to_int()) else 'x').to_digit(16) else return none
+    hi * 16 + lo
 
 fn slot_of(a int, b int, mask int) int
     ((a * ID_LIMIT + b).wrapping_mul(-7046029254386353131) >> 29) & mask
 
-## The flat table for `tj`, stamped with `key`.
-fn build_table(tj TokJson, key SourceKey) bytes ! Fail
+fn hex2(v int) str
+    digits := "0123456789ABCDEF"
+    "{digits.slice(v >> 4, (v >> 4) + 1)}{digits.slice(v & 15, (v & 15) + 1)}"
+
+## A `VocabSrc` for a tokenizer.json's BPE model: the vocabulary, and its
+## added tokens as control tokens; byte-level (`KIND_BPE`), or with `space`
+## over characters with `<0xXX>` byte tokens (`KIND_BPE_SPACE`).
+fn json_src(tj TokJson, space bool) VocabSrc ! Fail
     if tj.kind != "BPE"
-        return Fail(msg: "only BPE tokenizers are supported")
+        return Fail(msg: "tokenizer model {tj.kind} is not supported (BPE is)")
     mut size := 0
     for _k, id in tj.vocab
         size = size.max(id + 1)
@@ -110,14 +189,53 @@ fn build_table(tj TokJson, key SourceKey) bytes ! Fail
         size = size.max(sp.1 + 1)
     if size >= ID_LIMIT or tj.merges.len() >= ID_LIMIT
         return Fail(msg: "vocabulary too large")
-    mut keys := [b"" for _i in 0..size]
-    mut is_special := [false for _j in 0..size]
+    mut src := VocabSrc(
+        kind: if space then KIND_BPE_SPACE else KIND_BPE,
+        texts: [b"" for _i in 0..size],
+        types: [TT_NORMAL for _j in 0..size],
+        scores: [0.0 for _s in 0..size],
+        merges: tj.merges,
+        cmap: b"",
+    )
     for k, id in tj.vocab
         if id >= 0
-            keys[id] = k
+            src.texts[id] = k
+            if space and byte_token_value(k) != none
+                src.types[id] = TT_BYTE
     for sp in tj.specials
-        keys[sp.1] = sp.0
-        is_special[sp.1] = true
+        src.texts[sp.1] = sp.0
+        src.types[sp.1] = TT_CONTROL
+    src
+
+## The flat table for `src`, stamped with `key`.
+fn build_table(src VocabSrc, key SourceKey) bytes ! Fail
+    size := src.texts.len()
+    if size >= ID_LIMIT or src.merges.len() >= ID_LIMIT
+        return Fail(msg: "vocabulary too large")
+    mut texts := src.texts
+    for id in 0..size
+        if texts[id].len() == 0
+            texts[id] = "[EMPTY_{id}]".to_bytes()
+    # The text table, the last token with a text winning (llama.cpp's
+    # `token_to_id`).
+    mut hcap := 16
+    while hcap < size * 2
+        hcap *= 2
+    hmask := hcap - 1
+    mut hslots := [0 for _h in 0..hcap]
+    mut by_text := Map[bytes, int]()
+    for id in 0..size
+        t := texts[id]
+        by_text[t] = id
+        mut s := text_slot(text_hash(t, 0, t.len()), hmask)
+        while hslots[s] != 0 and texts[hslots[s] - 1] != t
+            s = (s + 1) & hmask
+        hslots[s] = id + 1
+    mut specials := List[int]()
+    for id in 0..size
+        ty := src.types[id]
+        if ty == TT_UNKNOWN or ty == TT_CONTROL or ty == TT_USER or src.auto_control.contains(texts[id])
+            specials.push(id)
     codes := byte_codes()
     mut code_byte := [-1 for _c in 0..512]
     for b in 0..256
@@ -126,70 +244,146 @@ fn build_table(tj TokJson, key SourceKey) bytes ! Fail
     mut offs := List[int]()
     for id in 0..size
         offs.push(raw.len())
-        if is_special[id]
-            raw.push_bytes(keys[id])
+        ty := src.types[id]
+        if src.kind == KIND_BPE
+            if ty == TT_UNKNOWN or ty == TT_CONTROL or ty == TT_USER
+                raw.push_bytes(texts[id])
+            else
+                piece_bytes(texts[id], code_byte, mut raw)
         else
-            piece_bytes(keys[id], code_byte, mut raw)
+            spm_piece(texts[id], ty, mut raw)
     offs.push(raw.len())
     mut cap := 16
-    while cap * 3 < tj.merges.len() * 4
+    while cap * 3 < src.merges.len() * 4
         cap *= 2
     mask := cap - 1
     mut slots := [0 for _s in 0..cap * 4]
-    for rank, mg in tj.merges.enumerate()
-        a := tj.vocab.get(mg.0) else continue
-        b := tj.vocab.get(mg.1) else continue
-        m := tj.vocab.get(mg.0 + mg.1) else continue
+    for rank, mg in src.merges.enumerate()
+        a := by_text.get(mg.0) else continue
+        b := by_text.get(mg.1) else continue
+        m := by_text.get(mg.0 + mg.1) else continue
         mut s := slot_of(a, b, mask)
         while slots[s * 4] != 0 and not (slots[s * 4] == a + 1 and slots[s * 4 + 1] == b)
             s = (s + 1) & mask
-        slots[s * 4] = a + 1
-        slots[s * 4 + 1] = b
-        slots[s * 4 + 2] = rank
-        slots[s * 4 + 3] = m
-    raw_b := bytes.from_list(raw)
-    mut pcap := 16
-    while pcap * 3 < size * 4
-        pcap *= 2
-    pmask := pcap - 1
-    mut pslots := [0 for _p in 0..pcap]
+        # A pair listed twice keeps its first (lowest) rank.
+        if slots[s * 4] == 0
+            slots[s * 4] = a + 1
+            slots[s * 4 + 1] = b
+            slots[s * 4 + 2] = rank
+            slots[s * 4 + 3] = m
+    # Ranks by score, highest first; equal scores share a rank.
+    order := [i for i in 0..size].sorted(by: |i| -src.scores[i])
+    mut ranks := [0 for _r in 0..size]
+    mut r := 0
+    for k, id in order.enumerate()
+        if k > 0 and src.scores[id] != src.scores[order[k - 1]]
+            r += 1
+        ranks[id] = r
+    mut max_len := 0
+    mut max_user := 0
     for id in 0..size
-        a := offs[id]
-        e := offs[id + 1]
-        mut s := piece_slot(bytes_hash(raw_b, a, e), pmask)
-        while pslots[s] != 0
-            o := pslots[s] - 1
-            if offs[o + 1] - offs[o] == e - a and raw_b[offs[o]..offs[o + 1]] == raw_b[a..e]
-                break
-            s = (s + 1) & pmask
-        pslots[s] = id + 1
+        ty := src.types[id]
+        if ty == TT_NORMAL or ty == TT_USER or ty == TT_UNUSED
+            max_len = max_len.max(texts[id].len())
+        if ty == TT_USER
+            max_user = max_user.max(texts[id].len())
     mut out := List[u8]()
     out.push_bytes(MAGIC)
     out.push_i64_le(key.size)
     out.push_i64_le(key.modified)
     out.push_i64_le(key.hash)
     out.push_u32_le(size)
-    out.push_u32_le(tj.specials.len())
+    out.push_u32_le(specials.len())
     out.push_u32_le(cap)
     out.push_u32_le(raw.len())
-    out.push_u32_le(pcap)
+    out.push_u32_le(src.kind)
+    out.push_u32_le(hcap)
+    mut txt_len := 0
+    for t in texts
+        txt_len += t.len()
+    out.push_u32_le(txt_len)
+    out.push_u32_le(src.cmap.len())
+    out.push_u32_le(max_len)
+    out.push_u32_le(max_user)
     while out.len() < HEAD
         out.push(0)
     for b in 0..256
-        single := codes[b]
-        mut one := List[u8]()
-        push_utf8(mut one, single)
-        out.push_u32_le(tj.vocab.get(bytes.from_list(one)) else 0)
-    for sp in tj.specials
-        out.push_u32_le(sp.1)
+        mut id := -1
+        if src.kind == KIND_BPE
+            mut one := List[u8]()
+            push_utf8(mut one, codes[b])
+            id = by_text.get(bytes.from_list(one)) else -1
+        else
+            # llama.cpp's `byte_to_token`: the `<0xXX>` token, else the byte
+            # as a one-byte text.
+            id = by_text.get("<0x{hex2(b)}>".to_bytes()) else -1
+            if id < 0 and src.kind == KIND_SPM
+                id = by_text.get(bytes.from_list([b.to_u8()])) else -1
+        out.push_u32_le(if id >= 0 then id else NO_ID)
+    for id in specials
+        out.push_u32_le(id)
     for o in offs
         out.push_u32_le(o)
     for v in slots
         out.push_u32_le(v)
-    for v in pslots
+    out.push_bytes(bytes.from_list(raw))
+    mut at := 0
+    for t in texts
+        out.push_u32_le(at)
+        at += t.len()
+    out.push_u32_le(at)
+    for v in hslots
         out.push_u32_le(v)
-    out.push_bytes(raw_b)
+    for x in src.scores
+        out.push_f32_le(x)
+    for x in ranks
+        out.push_u32_le(x)
+    for x in src.types
+        out.push_u32_le(x)
+    for t in texts
+        out.push_bytes(t)
+    out.push_bytes(src.cmap)
     bytes.from_list(out)
+
+## End-of-generation texts llama.cpp always takes as control tokens.
+EOG_CONTROL := [
+    "<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<|flush|>",
+    "<|calls|>", "<end_of_turn>", "<|endoftext|>", "</s>", "<|eom_id|>", "<EOT>", "_<EOT>",
+    "[EOT]", "[EOS]", "<|end_of_text|>", "<end_of_utterance>", "<eos>", "<turn|>",
+    "<|tool_response>", "<｜end▁of▁sentence｜>", "[e~[", "<|ifm|im_end|>",
+]
+
+## Texts llama.cpp takes as control tokens when the metadata has no id for
+## their role: the key, then the texts.
+ROLE_CONTROL := [
+    ("tokenizer.ggml.eot_token_id", ["<|eot_id|>", "<|im_end|>", "<|end|>", "<end_of_turn>", "<|endoftext|>",
+        "<|end_of_text|>", "<EOT>", "_<EOT>", "[EOT]", "<｜end▁of▁sentence｜>", "<end_of_utterance>"]),
+    ("tokenizer.ggml.eom_token_id", ["<|eom_id|>"]),
+    ("tokenizer.ggml.fim_pre_token_id", ["<|fim_prefix|>", "<fim-prefix>", "<fim_prefix>", "<｜fim▁begin｜>", "<PRE>",
+        "▁<PRE>", "<|code_prefix|>", "<|prefix|>", "<|plamo:fim_prefix|>"]),
+    ("tokenizer.ggml.fim_suf_token_id", ["<|fim_suffix|>", "<fim-suffix>", "<fim_suffix>", "<｜fim▁hole｜>", "<SUF>",
+        "▁<SUF>", "<|code_suffix|>", "<|suffix|>", "<|plamo:fim_suffix|>"]),
+    ("tokenizer.ggml.fim_mid_token_id", ["<|fim_middle|>", "<fim-middle>", "<fim_middle>", "<｜fim▁end｜>", "<MID>",
+        "▁<MID>", "<|code_middle|>", "<|middle|>", "<|plamo:fim_middle|>"]),
+    ("tokenizer.ggml.fim_pad_token_id", ["<|fim_pad|>", "<fim-pad>", "<fim_pad>", "<PAD>", "[PAD]"]),
+    ("tokenizer.ggml.fim_rep_token_id", ["<|fim_repo|>", "<|repo_name|>", "<fim-repo>", "<REPO>", "<reponame>"]),
+    ("tokenizer.ggml.fim_sep_token_id", ["<|file_sep|>", "<|plamo:file_separator|>"]),
+]
+
+## The texts a GGUF file's tokens are control tokens by, whatever their type
+## (llama.cpp's load): the end-of-generation texts, and each role's texts
+## when the metadata has no id for that role. `</s>` stays normal in a
+## vocabulary that also has `<|tool_response>`, `<|plamo:eos|>` or a
+## `<rfl:parameter name="` token.
+fn gguf_auto_control(g Gguf, texts List[bytes]) List[bytes]
+    mut out := [t.to_bytes() for t in EOG_CONTROL]
+    for role in ROLE_CONTROL
+        if g.meta.get(role.0) == none
+            for t in role.1
+                out.push(t.to_bytes())
+    if texts.contains(b"<|tool_response>") or texts.contains(b"<|plamo:eos|>") or texts.contains("<rfl:parameter name=\"".to_bytes())
+        out = [t for t in out if t != b"</s>"]
+    out
 
 ## A tokenizer reading `data` in place, or `none` when `data` is not a table
 ## for `key` (another version, another source, or cut short).
@@ -202,16 +396,25 @@ fn open_table(data bytes, key SourceKey) Tokenizer?
     n_sp := data.u32_le(36)
     cap := data.u32_le(40)
     raw_len := data.u32_le(44)
-    pcap := data.u32_le(48)
+    hcap := data.u32_le(52)
+    txt_len := data.u32_le(56)
+    cmap_len := data.u32_le(60)
     at_idx := SPECIALS + 4 * n_sp
     at_tab := at_idx + 4 * (size + 1)
-    at_piece := at_tab + SLOT * cap
-    at_raw := at_piece + 4 * pcap
-    if at_raw + raw_len != data.len() or data.u32_le(at_tab - 4) != raw_len
+    at_raw := at_tab + SLOT * cap
+    at_txt := at_raw + raw_len
+    at_hash := at_txt + 4 * (size + 1)
+    at_score := at_hash + 4 * hcap
+    at_rank := at_score + 4 * size
+    at_type := at_rank + 4 * size
+    at_txtb := at_type + 4 * size
+    at_cmap := at_txtb + txt_len
+    if at_cmap + cmap_len != data.len() or data.u32_le(at_tab - 4) != raw_len or data.u32_le(at_hash - 4) != txt_len
         return none
     mut byte_ids := List[int]()
     for b in 0..256
-        byte_ids.push(data.u32_le(BYTE_IDS + 4 * b))
+        v := data.u32_le(BYTE_IDS + 4 * b)
+        byte_ids.push(if v == NO_ID then -1 else v)
     mut t := Tokenizer(
         data: data,
         size: size,
@@ -219,14 +422,26 @@ fn open_table(data bytes, key SourceKey) Tokenizer?
         at_idx: at_idx,
         at_tab: at_tab,
         at_raw: at_raw,
-        at_piece: at_piece,
-        pmask: pcap - 1,
         byte_ids: byte_ids,
         specials: [],
+        kind: data.u32_le(48),
+        at_txt: at_txt,
+        at_txtb: at_txtb,
+        at_hash: at_hash,
+        hmask: hcap - 1,
+        at_score: at_score,
+        at_rank: at_rank,
+        at_type: at_type,
+        at_cmap: at_cmap,
+        cmap_len: cmap_len,
+        max_len: data.u32_le(64),
+        max_user: data.u32_le(68),
     )
     for k in 0..n_sp
         id := data.u32_le(SPECIALS + 4 * k)
-        t.specials.push((bytes.from_list(token_bytes(t, id)).text(), id))
+        t.specials.push((t.text_of(id).text(), id))
+    # llama.cpp's order for cutting special tokens out: the longest text first.
+    t.order = [k for k in 0..n_sp].sorted(by: |k| (-t.text_of(t.specials[k].1).len(), t.specials[k].1))
     t
 
 ## The merge of ids `a` and `b` as rank * 2^20 + merged id, or -1 when they
@@ -243,22 +458,43 @@ fn Tokenizer.merge(self, a int, b int) int
         s = (s + 1) & self.mask
     -1
 
-## The id of the token whose bytes are `b` (llama.cpp's `text_to_token`), or -1.
-fn Tokenizer.piece_id(self, b bytes) int
-    if self.pmask < 0
-        return -1
-    mut s := piece_slot(bytes_hash(b, 0, b.len()), self.pmask)
+## Token `id`'s vocabulary text (with U+2581 for a space, `<0x0A>` for a byte
+## token, a byte-level token's printable characters).
+fn Tokenizer.text_of(self, id int) bytes
+    lo := self.data.u32_le(self.at_txt + 4 * id)
+    hi := self.data.u32_le(self.at_txt + 4 * id + 4)
+    self.data[self.at_txtb + lo..self.at_txtb + hi]
+
+## The id of the token whose text is `b[from..to]` (FNV-1a hash `h`), -1 for none.
+fn Tokenizer.find_hashed(self, b bytes, from int, to int, h int) int
+    n := to - from
+    mut s := text_slot(h, self.hmask)
     while true
-        v := self.data.u32_le(self.at_piece + 4 * s)
+        v := self.data.u32_le(self.at_hash + 4 * s)
         if v == 0
             return -1
-        id := v - 1
-        lo := self.data.u32_le(self.at_idx + 4 * id)
-        hi := self.data.u32_le(self.at_idx + 4 * id + 4)
-        if hi - lo == b.len() and self.data[self.at_raw + lo..self.at_raw + hi] == b
-            return id
-        s = (s + 1) & self.pmask
+        lo := self.data.u32_le(self.at_txt + 4 * (v - 1))
+        hi := self.data.u32_le(self.at_txt + 4 * v)
+        if hi - lo == n and self.data[self.at_txtb + lo..self.at_txtb + hi] == b[from..to]
+            return v - 1
+        s = (s + 1) & self.hmask
     -1
+
+## The id of the token whose text is `b[from..to]`, -1 for none.
+fn Tokenizer.find(self, b bytes, from int, to int) int
+    self.find_hashed(b, from, to, text_hash(b, from, to))
+
+## Token `id`'s score.
+fn Tokenizer.score(self, id int) float
+    self.data.f32_le(self.at_score + 4 * id)
+
+## Token `id`'s rank by score: 0 for the highest.
+fn Tokenizer.rank(self, id int) int
+    self.data.u32_le(self.at_rank + 4 * id)
+
+## Token `id`'s GGUF token type (`TT_NORMAL` and the others).
+fn Tokenizer.type_of(self, id int) int
+    self.data.u32_le(self.at_type + 4 * id)
 
 ## Where cached tables go, best first: the user's cache directory, then the
 ## temporary directory.
@@ -293,17 +529,42 @@ pub fn load_tokenizer(path str) Tokenizer ! Fail
     key := SourceKey(size: meta.size, modified: meta.modified_ms, hash: sample_hash(src))
     name := "tok-{key.size}-{(key.hash & 0xFFFFFFFFFFFF).to_hex()}.bin"
     mut t := json_table(path, src, key, name)?
-    norm := json_member(src, "normalizer") else err
-        return Fail(msg: "{path}: {err.msg}")
-    pt := json_member(src, "pre_tokenizer") else err
-        return Fail(msg: "{path}: {err.msg}")
-    t.pre = pre_of_json(norm, pt) else err
-        return Fail(msg: "{path}: {err.msg}")
-    im := json_member(src, "ignore_merges") else Json.Null
-    t.ignore_merges = im == Json.Bool(true)
+    if t.kind == KIND_BPE
+        norm := json_member(src, "normalizer") else err
+            return Fail(msg: "{path}: {err.msg}")
+        pt := json_member(src, "pre_tokenizer") else err
+            return Fail(msg: "{path}: {err.msg}")
+        t.pre = pre_of_json(norm, pt) else err
+            return Fail(msg: "{path}: {err.msg}")
+        im := json_member(src, "ignore_merges") else Json.Null
+        t.ignore_merges = im == Json.Bool(true)
     t.bos = json_bos(src, t)
+    t.nfc = json_nfc(src)
+    if t.kind == KIND_BPE_SPACE
+        json_space(src, mut t)
+    json_rstrip(src, mut t)
     set_eog(mut t)
     t
+
+## Added tokens with `"rstrip": true` take the white space after them
+## (tokenizers' `AddedToken.rstrip`, llama.cpp's RSTRIP attribute).
+fn json_rstrip(src bytes, mut t Tokenizer)
+    at := src.find(b"\"added_tokens\"") else return
+    end := (src[at..].find(b"\"normalizer\"") else (src.len() - at)) + at
+    mut i := at
+    while i < end
+        o := src[i..end].find(b"{") else break
+        from := i + o
+        c := src[from..end].find(b"}") else break
+        obj := src[from..from + c + 1]
+        i = from + c + 1
+        rs := json_value(obj, "rstrip") else continue
+        if rs != "true"
+            continue
+        text := json_value(obj, "content") else continue
+        for s in t.specials
+            if s.0 == text and not t.rstrip.contains(s.1)
+                t.rstrip.push(s.1)
 
 fn json_table(path str, src bytes, key SourceKey, name str) Tokenizer ! Fail
     for dir in cache_dirs()
@@ -312,18 +573,63 @@ fn json_table(path str, src bytes, key SourceKey, name str) Tokenizer ! Fail
             return t
     tj := scan_tokenizer_json(src) else err
         return Fail(msg: "{path}: {err.msg}")
-    table := build_table(tj, key) else err
+    vs := json_src(tj, not src.contains(b"\"ByteLevel\"")) else err
+        return Fail(msg: "{path}: {err.msg}")
+    table := build_table(vs, key) else err
         return Fail(msg: "{path}: {err.msg}")
     save_cache(name, table)
     open_table(table, key) else return Fail(msg: "{path}: bad table")
+
+## The string or word after the first `"key":` in `src`, none for no such key.
+fn json_value(src bytes, key str) str?
+    at := src.find("\"{key}\"".to_bytes()) else return none
+    mut i := at + key.len() + 2
+    while i < src.len() and (src[i] == 32 or src[i] == 58 or src[i] == 10 or src[i] == 13 or src[i] == 9)
+        i += 1
+    if i >= src.len()
+        return none
+    if src[i] == 34
+        e := src[i + 1..].find(b"\"") else return none
+        return src[i + 1..i + 1 + e].text()
+    mut e := i
+    while e < src.len() and src[e] != 44 and src[e] != 125 and src[e] != 93 and src[e] != 32 and src[e] != 10 and src[e] != 13
+        e += 1
+    src[i..e].text()
+
+## The SentencePiece-style options of a tokenizer.json without ByteLevel:
+## a space before the text from a `Prepend` normalizer or a `Metaspace`
+## pre-tokenizer (its prepend scheme, its `split`), and the unknown token.
+fn json_space(src bytes, mut t Tokenizer)
+    if src.contains(b"\"Prepend\"")
+        t.add_space = true
+    if src.contains(b"\"Metaspace\"")
+        scheme := json_value(src, "prepend_scheme") else ""
+        add := json_value(src, "add_prefix_space") else "true"
+        t.add_space = if scheme != "" then scheme != "never" else add == "true"
+        t.prepend_first = scheme == "first"
+        t.split_words = (json_value(src, "split") else "true") == "true"
+    if u := json_value(src, "unk_token")
+        if u != "null"
+            b := u.to_bytes()
+            t.unk = t.find(b, 0, b.len())
+
+## Whether a tokenizer.json's normalizer has an NFC step.
+fn json_nfc(src bytes) bool
+    at := src.find(b"\"normalizer\"") else return false
+    rest := src[at..]
+    end := rest.find(b"\"pre_tokenizer\"") else rest.len()
+    body := rest[..end]
+    body.contains(b"\"NFC\"")
 
 ## The token a tokenizer.json's post-processor puts first for one sequence
 ## (`TemplateProcessing`'s first special token in `single`), -1 for none.
 fn json_bos(src bytes, t Tokenizer) int
     at := src.find(b"\"post_processor\"") else return -1
-    rest := src[at..]
+    # Only the post-processor's own section: a vocabulary has keys "single"
+    # and "pair" too (a ByteLevel post-processor has neither).
+    rest := src[at..at + (src[at..].find(b"\"decoder\"") else (src.len() - at))]
     single := rest.find(b"\"single\"") else return -1
-    pair := rest.find(b"\"pair\"") else rest.len()
+    pair := (rest[single..].find(b"\"pair\"") else (rest.len() - single)) + single
     body := rest[single..pair]
     sp := body.find(b"\"SpecialToken\"") else return -1
     seq := body.find(b"\"Sequence\"") else body.len()
@@ -340,57 +646,99 @@ fn json_bos(src bytes, t Tokenizer) int
     -1
 
 ## The tokenizer in the metadata of the GGUF file at `path` (mapped as `d`,
-## read as `g`): byte-level BPE (`tokenizer.ggml.model` "gpt2") with the
-## tokens, the merges and, as special tokens, the tokens of type control (3)
-## or user-defined (4). Its pre-tokenizer, `ignore_merges`, BOS and EOS come
-## as llama.cpp's llama_vocab::impl::load sets them: from `tokenizer.ggml.pre`
-## (pre_data.ail), then the file's `tokenizer.ggml.add_bos_token`,
-## `add_eos_token`, `bos_token_id` and `eos_token_id`. The end-of-generation
-## tokens too. The table from the cache when it holds one for this file.
+## read as `g`), with llama.cpp's rules for its model (`tokenizer.ggml.model`):
+## "gpt2" byte-level BPE with the pre-tokenizer of `tokenizer.ggml.pre`,
+## "llama" SentencePiece by scores, "t5" SentencePiece unigram. Special tokens
+## are those of type unknown, control or user-defined. The BOS token goes
+## first where `tokenizer.ggml.add_bos_token` (or the model's default) says,
+## the EOS token last where `tokenizer.ggml.add_eos_token` does. The table
+## from the cache when it holds one for this file.
 pub fn load_gguf_tokenizer(path str, d bytes, g Gguf) Tokenizer ! Fail
-    kind := (g.meta.get("tokenizer.ggml.model") else return Fail(msg: "{path}: no tokenizer in the metadata")).s
-    if kind != "gpt2"
-        return Fail(msg: "{path}: tokenizer model {kind} is not supported yet (byte-level BPE, gpt2, is)")
-    pname := if p := g.meta.get("tokenizer.ggml.pre") then p.s else ""
+    model := (g.meta.get("tokenizer.ggml.model") else return Fail(msg: "{path}: no tokenizer in the metadata")).s
+    kind := match model
+        "gpt2" => KIND_BPE
+        "llama" => KIND_SPM
+        "t5" => KIND_UGM
+        _ => -1
+    if kind < 0
+        return Fail(msg: "{path}: tokenizer model {model} is not supported yet (gpt2, llama and t5 are)")
+    # A BPE model's pre-tokenizer from `tokenizer.ggml.pre` ("" is
+    # llama.cpp's "default"), with that name's options (pre_data.ail).
+    mut pname := "default"
+    if kind == KIND_BPE
+        pname = if p := g.meta.get("tokenizer.ggml.pre") then p.s else ""
     pre := pre_named(pname) else err
         return Fail(msg: "{path}: {err.msg}")
-    if pre.raw
+    if kind == KIND_BPE and pre.raw
         return Fail(msg: "{path}: pre-tokenizer {pname} works on raw UTF-8 tokens, not byte-level ones; not supported yet")
-    mut t := gguf_table(path, d, g)?
-    t.pre = pre
-    t.ignore_merges = (pre.flags & PF_IGNORE_MERGES) != 0
-    # llama.cpp's BPE defaults: BOS and EOS are token 11 unless the file says.
-    mut bos := if (pre.flags & PF_NO_BOS_TOKEN) != 0 then -1 else 11
-    mut eos := 11
+    pflags := if kind == KIND_BPE then pre.flags else 0
+    mut t := gguf_table(path, d, g, kind)?
+    if kind == KIND_BPE
+        t.pre = pre
+    t.ignore_merges = (pflags & PF_IGNORE_MERGES) != 0
+    # llama.cpp's defaults by model (BPE: token 11 for BOS and EOS, BOS
+    # first for the names that set `add_bos`), then the metadata's flags.
+    mut add_bos := (kind == KIND_BPE and (pflags & PF_ADD_BOS) != 0) or kind == KIND_SPM
+    mut add_eos := kind == KIND_UGM
+    mut bos := if kind == KIND_SPM then 1 elif kind == KIND_BPE and (pflags & PF_NO_BOS_TOKEN) == 0 then 11 else -1
+    mut eos := if kind == KIND_SPM then 2 elif kind == KIND_UGM then 1 elif kind == KIND_BPE then 11 else -1
     if bos >= t.size
         bos = -1
     if eos >= t.size
         eos = -1
-    if b := g.meta.get("tokenizer.ggml.bos_token_id")
-        if b.i >= 0 and b.i < t.size
-            bos = b.i
-    if e := g.meta.get("tokenizer.ggml.eos_token_id")
-        if e.i >= 0 and e.i < t.size
-            eos = e.i
-    mut add_bos := (pre.flags & PF_ADD_BOS) != 0
+    t.unk = if kind == KIND_SPM then 0 else if kind == KIND_UGM then 2 else -1
+    t.add_space = kind == KIND_SPM
     if a := g.meta.get("tokenizer.ggml.add_bos_token")
         add_bos = a.i != 0
-    mut add_eos := false
     if a := g.meta.get("tokenizer.ggml.add_eos_token")
         add_eos = a.i != 0
+    if a := g.meta.get("tokenizer.ggml.add_space_prefix")
+        t.add_space = a.i != 0
+    if a := g.meta.get("tokenizer.ggml.remove_extra_whitespaces")
+        t.remove_ws = a.i != 0
+    # llama.cpp reads NFC for unigram models only.
+    if a := g.meta.get("tokenizer.ggml.normalizer.nfc")
+        t.nfc = kind == KIND_UGM and a.i != 0
+    if a := g.meta.get("tokenizer.ggml.metaspace.prepend_scheme")
+        t.prepend_first = a.s == "first"
+    # An id out of range keeps the default, as llama.cpp does.
+    if v := g.meta.get("tokenizer.ggml.bos_token_id")
+        if v.i >= 0 and v.i < t.size
+            bos = v.i
+    if v := g.meta.get("tokenizer.ggml.eos_token_id")
+        if v.i >= 0 and v.i < t.size
+            eos = v.i
+    if v := g.meta.get("tokenizer.ggml.unknown_token_id")
+        if v.i >= 0 and v.i < t.size
+            t.unk = v.i
     if add_bos
         t.bos = bos
     if add_eos
-        t.eos_last = eos
+        t.eos_add = eos
+    if kind == KIND_UGM
+        t.unk_score = ugm_unknown_score(t)
+    # llama.cpp's per-model token attributes: a Phi-3 model's special tokens
+    # (and `</s>`) take the spaces after them, except `<unk>`, `<s>` and
+    # `<|endoftext|>`.
+    gname := if v := g.meta.get("general.name") then v.s.to_lower() else ""
+    if gname.contains("phi-3") or gname.contains("phi3")
+        for sp in t.specials
+            if not ["<unk>", "<s>", "<|endoftext|>"].contains(sp.0)
+                t.rstrip.push(sp.1)
+        for sp in t.specials
+            if sp.0 == "</s>" and not t.rstrip.contains(sp.1)
+                t.rstrip.push(sp.1)
     for key in ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"]
         if e := g.meta.get(key)
             if e.i >= 0 and not t.eog.contains(e.i)
                 t.eog.push(e.i)
+    if eos >= 0 and kind != KIND_BPE and not t.eog.contains(eos)
+        t.eog.push(eos)
     set_eog(mut t)
     t
 
-## The flat table of a GGUF file's BPE tokenizer, from the cache or built.
-fn gguf_table(path str, d bytes, g Gguf) Tokenizer ! Fail
+## The flat table of a GGUF file's tokenizer (`kind`), from the cache or built.
+fn gguf_table(path str, d bytes, g Gguf, kind int) Tokenizer ! Fail
     meta := fs.metadata(path) else return Fail(msg: "cannot read {path}")
     key := SourceKey(size: meta.size, modified: meta.modified_ms, hash: sample_hash(d))
     name := "tok-{key.size}-{(key.hash & 0xFFFFFFFFFFFF).to_hex()}.bin"
@@ -399,24 +747,36 @@ fn gguf_table(path str, d bytes, g Gguf) Tokenizer ! Fail
         if t := open_table(data, key)
             return t
     tv := g.meta.get("tokenizer.ggml.tokens") else return Fail(msg: "{path}: no tokenizer.ggml.tokens")
-    mv := g.meta.get("tokenizer.ggml.merges") else return Fail(msg: "{path}: no tokenizer.ggml.merges")
-    toks := gguf_strings(d, tv)?
-    merges := gguf_strings(d, mv)?
-    mut types := List[int]()
+    toks := gguf_byte_strings(d, tv)?
+    n := toks.len()
+    mut src := VocabSrc(
+        kind: kind,
+        texts: toks,
+        types: [TT_NORMAL for _i in 0..n],
+        scores: [0.0 for _j in 0..n],
+        merges: [],
+        cmap: b"",
+    )
     if tt := g.meta.get("tokenizer.ggml.token_type")
-        types = gguf_ints(d, tt)?
-    mut tj := TokJson(kind: "BPE", vocab: Map[bytes, int](), merges: [], specials: [])
-    for i in 0..toks.len()
-        tb := toks[i].to_bytes()
-        if i < types.len() and (types[i] == 3 or types[i] == 4)
-            tj.specials.push((tb, i))
-        else
-            tj.vocab[tb] = i
-    for m in merges
-        mb := m.to_bytes()
-        sp := mb.find(b" ") else return Fail(msg: "{path}: merge without a space")
-        tj.merges.push((mb[..sp], mb[sp + 1..]))
-    table := build_table(tj, key) else err
+        types := gguf_ints(d, tt)?
+        if types.len() < n
+            return Fail(msg: "{path}: fewer token types than tokens")
+        src.types = types[..n]
+    if sv := g.meta.get("tokenizer.ggml.scores")
+        scores := gguf_floats(d, sv)?
+        if scores.len() < n
+            return Fail(msg: "{path}: fewer token scores than tokens")
+        src.scores = scores[..n]
+    if kind == KIND_BPE
+        mv := g.meta.get("tokenizer.ggml.merges") else return Fail(msg: "{path}: no tokenizer.ggml.merges")
+        for mb in gguf_byte_strings(d, mv)?
+            sp := mb.find(b" ") else return Fail(msg: "{path}: merge without a space")
+            src.merges.push((mb[..sp], mb[sp + 1..]))
+    src.auto_control = gguf_auto_control(g, toks)
+    if kind == KIND_UGM
+        if cv := g.meta.get("tokenizer.ggml.precompiled_charsmap")
+            src.cmap = gguf_blob(d, cv)?
+    table := build_table(src, key) else err
         return Fail(msg: "{path}: {err.msg}")
     save_cache(name, table)
     open_table(table, key) else return Fail(msg: "{path}: bad table")

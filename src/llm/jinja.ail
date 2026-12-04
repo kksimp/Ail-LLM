@@ -1,0 +1,1868 @@
+use std.time.date
+
+# Jinja templates, the subset Hugging Face chat templates use, rendered as
+# Python's jinja2 renders them in transformers (`trim_blocks` and
+# `lstrip_blocks` on, `keep_trailing_newline` off, `tojson` without sorted
+# keys or HTML escapes) and as llama.cpp's `--jinja` renders them.
+#
+# Statements: `if`/`elif`/`else`, `for` (tuple targets, `if` filter, `else`,
+# `loop.*`), `set` (names, tuples, `ns.attr`, blocks), `macro`, `break`,
+# `continue`, `generation`, `raw`. Expressions: literals, lists, dicts,
+# tuples, `.attr`, `[i]`, `[a:b:c]`, calls with keyword arguments, filters,
+# `is` tests, `a if c else b`, `and`/`or`/`not`, comparisons, `in`,
+# `+ - * / // % ** ~`. Globals: `range`, `namespace`, `dict`,
+# `raise_exception`, `strftime_now`. The filters, tests and string, dict
+# methods are listed at `JRun.filter`, `JRun.test` and `jn_method`.
+
+## A Jinja value. Tuples are lists; dicts keep their keys in insertion order.
+pub enum JV
+    Undef
+    Nil
+    Bool(b bool)
+    Int(i int)
+    Num(f float)
+    Str(s str)
+    Arr(xs List[JV])
+    ## A tuple: a list that prints in parentheses, as Python's `str()` writes it.
+    Tup(xs List[JV])
+    Dict(keys List[str], vals List[JV])
+    ## A `namespace()`: an index into `JRun.nss`, so `set ns.x` changes it.
+    Ns(id int)
+    ## A string, dict or list method bound to its value.
+    Method(recv JV, name str)
+    Macro(name str)
+    Func(name str)
+
+enum JE
+    Lit(v JV)
+    Name(name str)
+    Attr(obj JE, name str)
+    Item(obj JE, key JE)
+    Slice(obj JE, lo JE, hi JE, step JE)
+    Call(f JE, args List[JE], names List[str])
+    Filter(x JE, name str, args List[JE], names List[str])
+    Test(x JE, name str, args List[JE], neg bool)
+    Bin(op str, a JE, b JE)
+    Not(x JE)
+    Neg(x JE)
+    Cond(yes JE, test JE, no JE)
+    ListE(xs List[JE])
+    TupE(xs List[JE])
+    DictE(ks List[JE], vs List[JE])
+
+enum JS
+    Text(s str)
+    Out(e JE)
+    If(test JE, body List[JS], els List[JS])
+    For(vars List[str], seq JE, test JE, body List[JS], els List[JS])
+    Set(vars List[str], e JE)
+    SetAttr(obj str, attr str, e JE)
+    SetBlock(name str, body List[JS])
+    Def(name str, params List[str], defaults List[JE], body List[JS])
+    Break
+    Continue
+    Block(body List[JS])
+
+TK_NAME := 1
+TK_STR := 2
+TK_INT := 3
+TK_FLOAT := 4
+TK_OP := 5
+
+SEG_TEXT := 0
+SEG_OUT := 1
+SEG_STMT := 2
+
+struct JTok
+    kind int
+    s str
+    i int = 0
+    f float = 0.0
+
+struct JSeg
+    kind int
+    text str
+    toks List[JTok]
+
+JN_GLOBALS := {"range", "namespace", "dict", "raise_exception", "strftime_now"}
+JN_STR_METHODS := {
+    "startswith", "endswith", "strip", "lstrip", "rstrip", "split", "rsplit", "upper", "lower", "title",
+    "capitalize", "replace", "find", "count", "join", "splitlines", "isdigit", "isalpha", "isspace",
+}
+JN_DICT_METHODS := {"items", "keys", "values", "get"}
+
+## Renders the Jinja template `src` with the variables `vars`.
+pub fn render_jinja(src str, vars Map[str, JV]) str ! Fail
+    prog := parse_jinja(src)?
+    mut r := JRun(scopes: [vars])
+    r.exec(prog)?
+    r.out.join("")
+
+fn parse_jinja(src str) List[JS] ! Fail
+    mut p := JParser(segs: jn_split(src)?)
+    p.body([])
+
+# ---- Lexing ----------------------------------------------------------------
+
+## The template as text, output tags and statement tags, with the whitespace
+## controls (`-`, `+`, trim_blocks, lstrip_blocks) applied to the text.
+fn jn_split(src str) List[JSeg] ! Fail
+    mut cs := src.chars()
+    if cs.len() > 0 and cs[cs.len() - 1] == '\n'
+        _ := cs.pop()
+        if cs.len() > 0 and cs[cs.len() - 1] == '\r'
+            _ := cs.pop()
+    n := cs.len()
+    mut segs := List[JSeg]()
+    mut text := List[char]()
+    mut raw := false
+    mut i := 0
+    while i < n
+        c := cs[i]
+        if c != '{' or i + 1 >= n or (cs[i + 1] != '{' and cs[i + 1] != '%' and cs[i + 1] != '#')
+            text.push(c)
+            i += 1
+            continue
+        kind := cs[i + 1]
+        mut a := i + 2
+        mut lminus := false
+        mut lplus := false
+        if a < n and cs[a] == '-'
+            lminus = true
+            a += 1
+        elif a < n and cs[a] == '+'
+            lplus = true
+            a += 1
+        close := if kind == '{' then '}' else kind
+        k := jn_tag_end(cs, a, close, kind != '#')?
+        mut b := k
+        mut rminus := false
+        mut rplus := false
+        if b > a and cs[b - 1] == '-'
+            rminus = true
+            b -= 1
+        elif b > a and cs[b - 1] == '+'
+            rplus = true
+            b -= 1
+        mut toks := List[JTok]()
+        if kind != '#'
+            toks = jn_lex_tag(cs, a, b)?
+        is_word := |w str| kind == '%' and toks.len() == 1 and toks[0].kind == TK_NAME and toks[0].s == w
+        if raw and not is_word("endraw")
+            text.push(c)
+            i += 1
+            continue
+        if lminus
+            while text.len() > 0 and text[text.len() - 1].is_space()
+                _ := text.pop()
+        elif kind != '{' and not lplus
+            mut w := 0
+            while i - w - 1 >= 0 and (cs[i - w - 1] == ' ' or cs[i - w - 1] == '\t')
+                w += 1
+            if i - w == 0 or cs[i - w - 1] == '\n'
+                mut r := 0
+                while r < w and text.len() > 0 and (text[text.len() - 1] == ' ' or text[text.len() - 1] == '\t')
+                    _ := text.pop()
+                    r += 1
+        if text.len() > 0
+            segs.push(JSeg(kind: SEG_TEXT, text: text.join(""), toks: []))
+            text.clear()
+        if kind == '{'
+            segs.push(JSeg(kind: SEG_OUT, text: "", toks: toks))
+        elif kind == '%'
+            if is_word("raw")
+                raw = true
+            elif is_word("endraw")
+                raw = false
+            else
+                segs.push(JSeg(kind: SEG_STMT, text: "", toks: toks))
+        i = k + 2
+        if rminus
+            while i < n and cs[i].is_space()
+                i += 1
+        elif kind != '{' and not rplus
+            if i < n and cs[i] == '\n'
+                i += 1
+            elif i + 1 < n and cs[i] == '\r' and cs[i + 1] == '\n'
+                i += 2
+    if raw
+        return Fail(msg: "the chat template has \{% raw %} with no \{% endraw %}")
+    if text.len() > 0
+        segs.push(JSeg(kind: SEG_TEXT, text: text.join(""), toks: []))
+    segs
+
+## The index of the `close` character that, followed by `}`, ends the tag
+## whose inside starts at `a`; quoted strings are skipped when `quotes`.
+fn jn_tag_end(cs List[char], a int, close char, quotes bool) int ! Fail
+    mut i := a
+    mut q := ' '
+    while i + 1 < cs.len()
+        c := cs[i]
+        if q != ' '
+            if c == '\\'
+                i += 2
+                continue
+            if c == q
+                q = ' '
+        elif quotes and (c == '\'' or c == '"')
+            q = c
+        elif c == close and cs[i + 1] == '}'
+            return i
+        i += 1
+    Fail(msg: "the chat template has a tag with no end")
+
+fn jn_lex_tag(cs List[char], a int, b int) List[JTok] ! Fail
+    mut out := List[JTok]()
+    mut i := a
+    while i < b
+        c := cs[i]
+        if c.is_space()
+            i += 1
+            continue
+        if c.is_alpha() or c == '_'
+            mut j := i + 1
+            while j < b and (cs[j].is_alpha() or cs[j].is_digit() or cs[j] == '_')
+                j += 1
+            out.push(JTok(kind: TK_NAME, s: cs[i..j].join("")))
+            i = j
+            continue
+        if c.is_digit()
+            mut j := i
+            while j < b and (cs[j].is_digit() or cs[j] == '_')
+                j += 1
+            if j + 1 < b and cs[j] == '.' and cs[j + 1].is_digit()
+                j += 1
+                while j < b and (cs[j].is_digit() or cs[j] == '_')
+                    j += 1
+                text := cs[i..j].join("").replace("_", "")
+                f := text.to_float() else return Fail(msg: "the chat template has a bad number {text}")
+                out.push(JTok(kind: TK_FLOAT, s: text, f: f))
+            else
+                text := cs[i..j].join("").replace("_", "")
+                v := text.to_int() else return Fail(msg: "the chat template has a bad number {text}")
+                out.push(JTok(kind: TK_INT, s: text, i: v))
+            i = j
+            continue
+        if c == '\'' or c == '"'
+            r := jn_lex_str(cs, i, b)?
+            out.push(JTok(kind: TK_STR, s: r.0))
+            i = r.1
+            continue
+        if i + 1 < b
+            two := "{c}{cs[i + 1]}"
+            if two == "==" or two == "!=" or two == "<=" or two == ">=" or two == "//" or two == "**"
+                out.push(JTok(kind: TK_OP, s: two))
+                i += 2
+                continue
+        if "+-*/%~<>()[]\{}.,:|=".contains(c)
+            out.push(JTok(kind: TK_OP, s: "{c}"))
+            i += 1
+            continue
+        return Fail(msg: "the chat template has an unexpected character '{c}' in a tag")
+    out
+
+## A quoted string starting at `a`, with Python's escapes, and the index
+## after its closing quote.
+fn jn_lex_str(cs List[char], a int, b int) (str, int) ! Fail
+    q := cs[a]
+    mut out := List[char]()
+    mut i := a + 1
+    while i < b
+        c := cs[i]
+        if c == q
+            return (out.join(""), i + 1)
+        if c == '\\' and i + 1 < b
+            e := cs[i + 1]
+            i += 2
+            if e == 'n'
+                out.push('\n')
+            elif e == 't'
+                out.push('\t')
+            elif e == 'r'
+                out.push('\r')
+            elif e == '\\' or e == '\'' or e == '"'
+                out.push(e)
+            elif (e == 'u' and i + 4 <= b) or (e == 'x' and i + 2 <= b)
+                w := if e == 'u' then 4 else 2
+                code := jn_hex(cs[i..i + w].join("")) else -1
+                if code < 0
+                    out.push('\\')
+                    out.push(e)
+                else
+                    out.push(char.from_code(code) else '?')
+                    i += w
+            else
+                out.push('\\')
+                out.push(e)
+            continue
+        out.push(c)
+        i += 1
+    Fail(msg: "the chat template has a string with no closing quote")
+
+fn jn_hex(s str) int?
+    mut v := 0
+    for c in s.chars()
+        d := c.to_digit(16)?
+        v = v * 16 + d
+    v
+
+# ---- Parsing ---------------------------------------------------------------
+
+struct JParser
+    segs List[JSeg]
+    si int = 0
+    toks List[JTok] = []
+    ti int = 0
+    ## The end tag `body` stopped at.
+    last str = ""
+
+fn JParser.peek_op(self, s str) bool
+    self.ti < self.toks.len() and self.toks[self.ti].kind == TK_OP and self.toks[self.ti].s == s
+
+fn JParser.peek_name(self, s str) bool
+    self.ti < self.toks.len() and self.toks[self.ti].kind == TK_NAME and self.toks[self.ti].s == s
+
+fn JParser.next(mut self) JTok ! Fail
+    if self.ti >= self.toks.len()
+        return Fail(msg: "the chat template has a tag that ends too soon")
+    t := self.toks[self.ti]
+    self.ti += 1
+    t
+
+fn JParser.word(mut self) str ! Fail
+    t := self.next()?
+    if t.kind != TK_NAME
+        return Fail(msg: "the chat template has '{t.s}' where a name should be")
+    t.s
+
+fn JParser.expect_op(mut self, s str) ! Fail
+    if not self.peek_op(s)
+        found := if self.ti < self.toks.len() then self.toks[self.ti].s else "the end of the tag"
+        return Fail(msg: "the chat template has {found} where '{s}' should be")
+    self.ti += 1
+
+fn JParser.expect_name(mut self, s str) ! Fail
+    if not self.peek_name(s)
+        return Fail(msg: "the chat template is missing '{s}' in a tag")
+    self.ti += 1
+
+fn JParser.done(self) ! Fail
+    if self.ti < self.toks.len()
+        return Fail(msg: "the chat template has an unexpected '{self.toks[self.ti].s}' in a tag")
+
+## Statements up to one of the tags `ends` (left current, in `last`), or to
+## the end of the template when `ends` is empty.
+fn JParser.body(mut self, ends List[str]) List[JS] ! Fail
+    mut out := List[JS]()
+    while self.si < self.segs.len()
+        sg := self.segs[self.si]
+        if sg.kind == SEG_TEXT
+            out.push(JS.Text(sg.text))
+            self.si += 1
+            continue
+        self.toks = sg.toks
+        self.ti = 0
+        if sg.kind == SEG_OUT
+            e := self.expr()?
+            self.done()?
+            self.si += 1
+            out.push(JS.Out(e))
+            continue
+        kw := self.word()?
+        if ends.contains(kw)
+            self.last = kw
+            return out
+        if kw == "if"
+            out.push(self.if_rest()?)
+        elif kw == "for"
+            out.push(self.for_rest()?)
+        elif kw == "set"
+            out.push(self.set_rest()?)
+        elif kw == "macro"
+            out.push(self.macro_rest()?)
+        elif kw == "break" or kw == "continue"
+            self.done()?
+            self.si += 1
+            out.push(if kw == "break" then JS.Break else JS.Continue)
+        elif kw == "generation"
+            self.done()?
+            self.si += 1
+            b := self.body(["endgeneration"])?
+            self.si += 1
+            out.push(JS.Block(b))
+        else
+            return Fail(msg: "the chat template uses \{% {kw} %}, which ail-llm's template engine does not support")
+    if ends.len() > 0
+        return Fail(msg: "the chat template is missing \{% {ends[ends.len() - 1]} %}")
+    out
+
+fn JParser.if_rest(mut self) JS ! Fail
+    test := self.expr()?
+    self.done()?
+    self.si += 1
+    body := self.body(["elif", "else", "endif"])?
+    if self.last == "elif"
+        els := [self.if_rest()?]
+        return JS.If(test: test, body: body, els: els)
+    mut els := List[JS]()
+    if self.last == "else"
+        self.done()?
+        self.si += 1
+        els = self.body(["endif"])?
+    self.done()?
+    self.si += 1
+    JS.If(test: test, body: body, els: els)
+
+fn JParser.for_rest(mut self) JS ! Fail
+    mut vars := List[str]()
+    paren := self.peek_op("(")
+    if paren
+        self.ti += 1
+    vars.push(self.word()?)
+    while self.peek_op(",")
+        self.ti += 1
+        vars.push(self.word()?)
+    if paren
+        self.expect_op(")")?
+    self.expect_name("in")?
+    seq := self.cond_expr(false)?
+    mut test := JE.Lit(JV.Bool(true))
+    if self.peek_name("if")
+        self.ti += 1
+        test = self.cond_expr(false)?
+    if self.peek_name("recursive")
+        return Fail(msg: "the chat template uses a recursive loop, which ail-llm's template engine does not support")
+    self.done()?
+    self.si += 1
+    body := self.body(["else", "endfor"])?
+    mut els := List[JS]()
+    if self.last == "else"
+        self.done()?
+        self.si += 1
+        els = self.body(["endfor"])?
+    self.done()?
+    self.si += 1
+    JS.For(vars: vars, seq: seq, test: test, body: body, els: els)
+
+fn JParser.set_rest(mut self) JS ! Fail
+    first := self.word()?
+    if self.peek_op(".")
+        self.ti += 1
+        attr := self.word()?
+        self.expect_op("=")?
+        e := self.tuple_expr()?
+        self.done()?
+        self.si += 1
+        return JS.SetAttr(obj: first, attr: attr, e: e)
+    mut vars := [first]
+    while self.peek_op(",")
+        self.ti += 1
+        vars.push(self.word()?)
+    if self.peek_op("=")
+        self.ti += 1
+        e := self.tuple_expr()?
+        self.done()?
+        self.si += 1
+        return JS.Set(vars: vars, e: e)
+    self.done()?
+    self.si += 1
+    body := self.body(["endset"])?
+    self.done()?
+    self.si += 1
+    JS.SetBlock(name: first, body: body)
+
+fn JParser.macro_rest(mut self) JS ! Fail
+    name := self.word()?
+    self.expect_op("(")?
+    mut params := List[str]()
+    mut defaults := List[JE]()
+    while not self.peek_op(")")
+        params.push(self.word()?)
+        if self.peek_op("=")
+            self.ti += 1
+            defaults.push(self.expr()?)
+        else
+            defaults.push(JE.Lit(JV.Undef))
+        if not self.peek_op(",")
+            break
+        self.ti += 1
+    self.expect_op(")")?
+    self.done()?
+    self.si += 1
+    body := self.body(["endmacro"])?
+    self.si += 1
+    JS.Def(name: name, params: params, defaults: defaults, body: body)
+
+## An expression, or a tuple of them written without parentheses.
+fn JParser.tuple_expr(mut self) JE ! Fail
+    e := self.expr()?
+    if not self.peek_op(",")
+        return e
+    mut xs := [e]
+    while self.peek_op(",")
+        self.ti += 1
+        if self.ti >= self.toks.len()
+            break
+        xs.push(self.expr()?)
+    JE.TupE(xs)
+
+fn JParser.expr(mut self) JE ! Fail
+    self.cond_expr(true)
+
+fn JParser.cond_expr(mut self, allow bool) JE ! Fail
+    e := self.or_expr()?
+    if allow and self.peek_name("if")
+        self.ti += 1
+        test := self.or_expr()?
+        mut no := JE.Lit(JV.Undef)
+        if self.peek_name("else")
+            self.ti += 1
+            no = self.cond_expr(true)?
+        return JE.Cond(yes: e, test: test, no: no)
+    e
+
+fn JParser.or_expr(mut self) JE ! Fail
+    mut e := self.and_expr()?
+    while self.peek_name("or")
+        self.ti += 1
+        r := self.and_expr()?
+        e = JE.Bin(op: "or", a: e, b: r)
+    e
+
+fn JParser.and_expr(mut self) JE ! Fail
+    mut e := self.not_expr()?
+    while self.peek_name("and")
+        self.ti += 1
+        r := self.not_expr()?
+        e = JE.Bin(op: "and", a: e, b: r)
+    e
+
+fn JParser.not_expr(mut self) JE ! Fail
+    if self.peek_name("not")
+        self.ti += 1
+        return JE.Not(self.not_expr()?)
+    self.compare()
+
+fn JParser.compare(mut self) JE ! Fail
+    mut e := self.math1()?
+    while true
+        mut op := ""
+        if self.ti < self.toks.len() and self.toks[self.ti].kind == TK_OP
+            s := self.toks[self.ti].s
+            if s == "==" or s == "!=" or s == "<" or s == ">" or s == "<=" or s == ">="
+                op = s
+                self.ti += 1
+        if op == "" and self.peek_name("in")
+            op = "in"
+            self.ti += 1
+        if op == "" and self.peek_name("not") and self.ti + 1 < self.toks.len() and self.toks[self.ti + 1].kind == TK_NAME and self.toks[self.ti + 1].s == "in"
+            op = "notin"
+            self.ti += 2
+        if op == ""
+            break
+        r := self.math1()?
+        e = JE.Bin(op: op, a: e, b: r)
+    e
+
+fn JParser.math1(mut self) JE ! Fail
+    mut e := self.concat()?
+    while self.peek_op("+") or self.peek_op("-")
+        op := self.toks[self.ti].s
+        self.ti += 1
+        r := self.concat()?
+        e = JE.Bin(op: op, a: e, b: r)
+    e
+
+fn JParser.concat(mut self) JE ! Fail
+    mut e := self.math2()?
+    while self.peek_op("~")
+        self.ti += 1
+        r := self.math2()?
+        e = JE.Bin(op: "~", a: e, b: r)
+    e
+
+fn JParser.math2(mut self) JE ! Fail
+    mut e := self.power()?
+    while self.peek_op("*") or self.peek_op("/") or self.peek_op("//") or self.peek_op("%")
+        op := self.toks[self.ti].s
+        self.ti += 1
+        r := self.power()?
+        e = JE.Bin(op: op, a: e, b: r)
+    e
+
+fn JParser.power(mut self) JE ! Fail
+    mut e := self.unary(true)?
+    while self.peek_op("**")
+        self.ti += 1
+        r := self.unary(true)?
+        e = JE.Bin(op: "**", a: e, b: r)
+    e
+
+fn JParser.unary(mut self, filters bool) JE ! Fail
+    mut e := JE.Lit(JV.Undef)
+    if self.peek_op("-")
+        self.ti += 1
+        e = JE.Neg(self.unary(false)?)
+    elif self.peek_op("+")
+        self.ti += 1
+        e = self.unary(false)?
+    else
+        e = self.primary()?
+    e = self.postfix(e)?
+    if filters
+        e = self.filters(e)?
+    e
+
+fn JParser.primary(mut self) JE ! Fail
+    t := self.next()?
+    if t.kind == TK_STR
+        mut s := t.s
+        while self.ti < self.toks.len() and self.toks[self.ti].kind == TK_STR
+            s = "{s}{self.toks[self.ti].s}"
+            self.ti += 1
+        return JE.Lit(JV.Str(s))
+    if t.kind == TK_INT
+        return JE.Lit(JV.Int(t.i))
+    if t.kind == TK_FLOAT
+        return JE.Lit(JV.Num(t.f))
+    if t.kind == TK_NAME
+        if t.s == "true" or t.s == "True"
+            return JE.Lit(JV.Bool(true))
+        if t.s == "false" or t.s == "False"
+            return JE.Lit(JV.Bool(false))
+        if t.s == "none" or t.s == "None"
+            return JE.Lit(JV.Nil)
+        return JE.Name(t.s)
+    if t.s == "("
+        if self.peek_op(")")
+            self.ti += 1
+            return JE.TupE([])
+        e := self.expr()?
+        if not self.peek_op(",")
+            self.expect_op(")")?
+            return e
+        mut xs := [e]
+        while self.peek_op(",")
+            self.ti += 1
+            if self.peek_op(")")
+                break
+            xs.push(self.expr()?)
+        self.expect_op(")")?
+        return JE.TupE(xs)
+    if t.s == "["
+        mut xs := List[JE]()
+        while not self.peek_op("]")
+            xs.push(self.expr()?)
+            if not self.peek_op(",")
+                break
+            self.ti += 1
+        self.expect_op("]")?
+        return JE.ListE(xs)
+    if t.s == "\{"
+        mut ks := List[JE]()
+        mut vs := List[JE]()
+        while not self.peek_op("}")
+            ks.push(self.expr()?)
+            self.expect_op(":")?
+            vs.push(self.expr()?)
+            if not self.peek_op(",")
+                break
+            self.ti += 1
+        self.expect_op("}")?
+        return JE.DictE(ks: ks, vs: vs)
+    Fail(msg: "the chat template has an unexpected '{t.s}' in an expression")
+
+fn JParser.postfix(mut self, e0 JE) JE ! Fail
+    mut e := e0
+    while true
+        if self.peek_op(".")
+            self.ti += 1
+            t := self.next()?
+            if t.kind == TK_NAME
+                e = JE.Attr(obj: e, name: t.s)
+            elif t.kind == TK_INT
+                e = JE.Item(obj: e, key: JE.Lit(JV.Int(t.i)))
+            else
+                return Fail(msg: "the chat template has '.{t.s}'")
+        elif self.peek_op("[")
+            self.ti += 1
+            e = self.subscript(e)?
+        elif self.peek_op("(")
+            self.ti += 1
+            a := self.call_args()?
+            e = JE.Call(f: e, args: a.0, names: a.1)
+        else
+            break
+    e
+
+fn JParser.subscript(mut self, obj JE) JE ! Fail
+    mut parts := List[JE]()
+    mut cur := JE.Lit(JV.Undef)
+    mut slice := false
+    while true
+        if self.peek_op(":")
+            self.ti += 1
+            parts.push(cur)
+            cur = JE.Lit(JV.Undef)
+            slice = true
+        elif self.peek_op("]")
+            self.ti += 1
+            parts.push(cur)
+            break
+        else
+            cur = self.expr()?
+    if not slice
+        return JE.Item(obj: obj, key: parts[0])
+    while parts.len() < 3
+        parts.push(JE.Lit(JV.Undef))
+    JE.Slice(obj: obj, lo: parts[0], hi: parts[1], step: parts[2])
+
+## Arguments up to and with the closing `)`: the expressions and, for each,
+## its keyword ("" for a positional one).
+fn JParser.call_args(mut self) (List[JE], List[str]) ! Fail
+    mut args := List[JE]()
+    mut names := List[str]()
+    while not self.peek_op(")")
+        if self.ti + 1 < self.toks.len() and self.toks[self.ti].kind == TK_NAME and self.toks[self.ti + 1].kind == TK_OP and self.toks[self.ti + 1].s == "="
+            names.push(self.toks[self.ti].s)
+            self.ti += 2
+        else
+            names.push("")
+        args.push(self.expr()?)
+        if not self.peek_op(",")
+            break
+        self.ti += 1
+    self.expect_op(")")?
+    (args, names)
+
+fn JParser.filters(mut self, e0 JE) JE ! Fail
+    mut e := e0
+    while true
+        if self.peek_op("|")
+            self.ti += 1
+            name := self.word()?
+            mut args := List[JE]()
+            mut names := List[str]()
+            if self.peek_op("(")
+                self.ti += 1
+                a := self.call_args()?
+                args = a.0
+                names = a.1
+            e = JE.Filter(x: e, name: name, args: args, names: names)
+        elif self.peek_name("is")
+            self.ti += 1
+            mut neg := false
+            if self.peek_name("not")
+                neg = true
+                self.ti += 1
+            t := self.next()?
+            mut args := List[JE]()
+            if self.peek_op("(")
+                self.ti += 1
+                a := self.call_args()?
+                args = a.0
+            elif self.test_arg_follows()
+                p := self.primary()?
+                args = [self.postfix(p)?]
+            e = JE.Test(x: e, name: t.s, args: args, neg: neg)
+        elif self.peek_op("(")
+            self.ti += 1
+            a := self.call_args()?
+            e = JE.Call(f: e, args: a.0, names: a.1)
+        else
+            break
+    e
+
+## A test's one argument without parentheses follows (`is divisibleby 3`).
+fn JParser.test_arg_follows(self) bool
+    if self.ti >= self.toks.len()
+        return false
+    t := self.toks[self.ti]
+    if t.kind == TK_NAME
+        return not ["else", "or", "and", "if", "is", "not", "in", "for"].contains(t.s)
+    if t.kind == TK_OP
+        return t.s == "[" or t.s == "\{"
+    true
+
+# ---- Rendering -------------------------------------------------------------
+
+struct JMacro
+    params List[str]
+    defaults List[JE]
+    body List[JS]
+
+struct JRun
+    ## The variables: the globals and the template's own first, then one
+    ## frame per loop or macro call.
+    scopes List[Map[str, JV]]
+    nss List[Map[str, JV]] = []
+    macros Map[str, JMacro] = {}
+    out List[str] = []
+    ## 1 after `break`, 2 after `continue`, until the loop takes it.
+    ctl int = 0
+    depth int = 0
+
+fn JRun.exec(mut self, body List[JS]) ! Fail
+    for s in body
+        if self.ctl != 0
+            return
+        match s
+            Text(t) => self.out.push(t)
+            Out(e) =>
+                v := self.eval(e)?
+                self.out.push(jn_str(v))
+            If(test, b, els) =>
+                v := self.eval(test)?
+                if jn_truthy(v)
+                    self.exec(b)?
+                else
+                    self.exec(els)?
+            For(vars, seq, test, b, els) => self.run_for(vars, seq, test, b, els)?
+            Set(vars, e) =>
+                v := self.eval(e)?
+                self.assign(vars, v)?
+            SetAttr(obj, attr, e) =>
+                v := self.eval(e)?
+                match self.lookup(obj)
+                    Ns(id) => self.nss[id][attr] = v
+                    _ => return Fail(msg: "the chat template sets {obj}.{attr}, but {obj} is not a namespace")
+            SetBlock(name, b) =>
+                text := self.capture(b)?
+                self.assign([name], JV.Str(text))?
+            Def(name, params, defaults, b) =>
+                self.macros[name] = JMacro(params: params, defaults: defaults, body: b)
+            Break => self.ctl = 1
+            Continue => self.ctl = 2
+            Block(b) => self.exec(b)?
+
+fn JRun.capture(mut self, b List[JS]) str ! Fail
+    saved := self.out
+    self.out = []
+    self.exec(b)?
+    text := self.out.join("")
+    self.out = saved
+    text
+
+fn JRun.assign(mut self, vars List[str], v JV) ! Fail
+    top := self.scopes.len() - 1
+    if vars.len() == 1
+        self.scopes[top][vars[0]] = v
+        return
+    xs := jn_items(v)?
+    if xs.len() != vars.len()
+        return Fail(msg: "the chat template unpacks {xs.len()} values into {vars.len()} names")
+    for i in 0..vars.len()
+        self.scopes[top][vars[i]] = xs[i]
+
+fn JRun.lookup(self, name str) JV
+    mut k := self.scopes.len() - 1
+    while k >= 0
+        if v := self.scopes[k].get(name)
+            return v
+        k -= 1
+    if self.macros.contains(name)
+        return JV.Macro(name)
+    if JN_GLOBALS.contains(name)
+        return JV.Func(name)
+    JV.Undef
+
+fn JRun.run_for(mut self, vars List[str], seq JE, test JE, body List[JS], els List[JS]) ! Fail
+    all := jn_items(self.eval(seq)?)?
+    mut items := List[JV]()
+    always := match test
+        Lit(_) => true
+        _ => false
+    self.scopes.push(Map[str, JV]())
+    for x in all
+        if always
+            items.push(x)
+            continue
+        self.assign(vars, x)?
+        if jn_truthy(self.eval(test)?)
+            items.push(x)
+    n := items.len()
+    if n == 0
+        _ := self.scopes.pop()
+        self.exec(els)?
+        return
+    for i in 0..n
+        prev := if i > 0 then items[i - 1] else JV.Undef
+        nxt := if i + 1 < n then items[i + 1] else JV.Undef
+        loop := JV.Dict(
+            keys: ["index", "index0", "revindex", "revindex0", "first", "last", "length", "previtem", "nextitem"],
+            vals: [
+                JV.Int(i + 1), JV.Int(i), JV.Int(n - i), JV.Int(n - i - 1), JV.Bool(i == 0), JV.Bool(i == n - 1),
+                JV.Int(n), prev, nxt,
+            ],
+        )
+        top := self.scopes.len() - 1
+        self.scopes[top]["loop"] = loop
+        self.assign(vars, items[i])?
+        self.exec(body)?
+        stop := self.ctl == 1
+        self.ctl = 0
+        if stop
+            break
+    _ := self.scopes.pop()
+
+fn JRun.eval(mut self, e JE) JV ! Fail
+    match e
+        Lit(v) => v
+        Name(name) => self.lookup(name)
+        Attr(obj, name) =>
+            o := self.eval(obj)?
+            self.attr(o, name)
+        Item(obj, key) =>
+            o := self.eval(obj)?
+            k := self.eval(key)?
+            self.item(o, k)
+        Slice(obj, lo, hi, step) =>
+            o := self.eval(obj)?
+            a := self.eval(lo)?
+            b := self.eval(hi)?
+            c := self.eval(step)?
+            jn_slice(o, a, b, c)?
+        Call(f, args, names) =>
+            mut vals := List[JV]()
+            for a in args
+                vals.push(self.eval(a)?)
+            callee := self.eval(f)?
+            self.call(callee, vals, names)?
+        Filter(x, name, args, names) =>
+            v := self.eval(x)?
+            mut vals := List[JV]()
+            for a in args
+                vals.push(self.eval(a)?)
+            self.filter(name, v, vals, names)?
+        Test(x, name, args, neg) =>
+            v := self.eval(x)?
+            mut vals := List[JV]()
+            for a in args
+                vals.push(self.eval(a)?)
+            r := self.test(name, v, vals)?
+            JV.Bool(r != neg)
+        Bin(op, a, b) =>
+            l := self.eval(a)?
+            if op == "and"
+                if not jn_truthy(l)
+                    return l
+                return self.eval(b)?
+            if op == "or"
+                if jn_truthy(l)
+                    return l
+                return self.eval(b)?
+            r := self.eval(b)?
+            jn_bin(op, l, r)?
+        Not(x) =>
+            v := self.eval(x)?
+            JV.Bool(not jn_truthy(v))
+        Neg(x) =>
+            match self.eval(x)?
+                Int(i) => JV.Int(-i)
+                Num(f) => JV.Num(-f)
+                _ => return Fail(msg: "the chat template negates a value that is not a number")
+        Cond(yes, test, no) =>
+            t := self.eval(test)?
+            if jn_truthy(t)
+                return self.eval(yes)?
+            self.eval(no)?
+        ListE(xs) =>
+            mut vals := List[JV]()
+            for x in xs
+                vals.push(self.eval(x)?)
+            JV.Arr(vals)
+        TupE(xs) =>
+            mut vals := List[JV]()
+            for x in xs
+                vals.push(self.eval(x)?)
+            JV.Tup(vals)
+        DictE(ks, vs) =>
+            mut keys := List[str]()
+            mut vals := List[JV]()
+            for i in 0..ks.len()
+                k := jn_str(self.eval(ks[i])?)
+                v := self.eval(vs[i])?
+                jn_put(mut keys, mut vals, k, v)
+            JV.Dict(keys: keys, vals: vals)
+
+fn JRun.attr(self, o JV, name str) JV
+    match o
+        Dict(keys, vals) =>
+            if JN_DICT_METHODS.contains(name)
+                return JV.Method(recv: o, name: name)
+            jn_get(keys, vals, name) else JV.Undef
+        Str(_) =>
+            if JN_STR_METHODS.contains(name)
+                return JV.Method(recv: o, name: name)
+            JV.Undef
+        Ns(id) => self.nss[id].get(name) else JV.Undef
+        _ => JV.Undef
+
+fn JRun.item(self, o JV, k JV) JV
+    if xs := jn_tuple(o)
+        return self.item(JV.Arr(xs), k)
+    match o
+        Arr(xs) =>
+            match k
+                Int(i) =>
+                    j := if i < 0 then i + xs.len() else i
+                    if j < 0 or j >= xs.len()
+                        return JV.Undef
+                    xs[j]
+                _ => JV.Undef
+        Str(s) =>
+            match k
+                Int(i) =>
+                    cs := s.chars()
+                    j := if i < 0 then i + cs.len() else i
+                    if j < 0 or j >= cs.len()
+                        return JV.Undef
+                    JV.Str("{cs[j]}")
+                _ => JV.Undef
+        Dict(keys, vals) =>
+            match k
+                Str(s) =>
+                    if v := jn_get(keys, vals, s)
+                        return v
+                    self.attr(o, s)
+                _ => JV.Undef
+        Ns(id) =>
+            match k
+                Str(s) => self.nss[id].get(s) else JV.Undef
+                _ => JV.Undef
+        _ => JV.Undef
+
+fn JRun.call(mut self, callee JV, args List[JV], names List[str]) JV ! Fail
+    match callee
+        Method(recv, name) => jn_method(recv, name, args)?
+        Macro(name) => self.call_macro(name, args, names)?
+        Func(name) => self.global(name, args, names)?
+        _ => Fail(msg: "the chat template calls a value that is not a function")
+
+fn JRun.call_macro(mut self, name str, args List[JV], names List[str]) JV ! Fail
+    m := self.macros.get(name) else return Fail(msg: "the chat template calls an unknown macro {name}")
+    if self.depth > 200
+        return Fail(msg: "the chat template's macros nest too deep")
+    mut frame := Map[str, JV]()
+    mut pos := 0
+    for i in 0..m.params.len()
+        p := m.params[i]
+        mut v := JV.Undef
+        mut found := false
+        for j in 0..args.len()
+            if names[j] == p
+                v = args[j]
+                found = true
+        if not found
+            while pos < args.len() and names[pos] != ""
+                pos += 1
+            if pos < args.len()
+                v = args[pos]
+                pos += 1
+            else
+                v = self.eval(m.defaults[i])?
+        frame[p] = v
+    saved := self.scopes
+    self.scopes = [saved[0], frame]
+    self.depth += 1
+    text := self.capture(m.body)?
+    self.depth -= 1
+    self.scopes = saved
+    JV.Str(text)
+
+fn JRun.global(mut self, name str, args List[JV], names List[str]) JV ! Fail
+    if name == "raise_exception"
+        msg := if args.len() > 0 then jn_str(args[0]) else ""
+        return Fail(msg: "the chat template stopped: {msg}")
+    if name == "namespace" or name == "dict"
+        mut keys := List[str]()
+        mut vals := List[JV]()
+        for i in 0..args.len()
+            if names[i] != ""
+                jn_put(mut keys, mut vals, names[i], args[i])
+            else
+                match args[i]
+                    Dict(ks, vs) =>
+                        for j in 0..ks.len()
+                            jn_put(mut keys, mut vals, ks[j], vs[j])
+                    _ => return Fail(msg: "{name}() takes keyword arguments or a dict")
+        if name == "dict"
+            return JV.Dict(keys: keys, vals: vals)
+        mut m := Map[str, JV]()
+        for i in 0..keys.len()
+            m[keys[i]] = vals[i]
+        self.nss.push(m)
+        return JV.Ns(self.nss.len() - 1)
+    if name == "range"
+        mut nums := List[int]()
+        for a in args
+            match a
+                Int(i) => nums.push(i)
+                _ => return Fail(msg: "range() takes integers")
+        mut lo := 0
+        mut hi := 0
+        mut step := 1
+        if nums.len() == 1
+            hi = nums[0]
+        elif nums.len() >= 2
+            lo = nums[0]
+            hi = nums[1]
+        if nums.len() >= 3
+            step = nums[2]
+        if step == 0
+            return Fail(msg: "range() step is 0")
+        mut xs := List[JV]()
+        mut i := lo
+        while (step > 0 and i < hi) or (step < 0 and i > hi)
+            xs.push(JV.Int(i))
+            i += step
+        return JV.Arr(xs)
+    if name == "strftime_now"
+        fmt := if args.len() > 0 then jn_str(args[0]) else ""
+        return JV.Str(jn_now().format(fmt))
+    Fail(msg: "the chat template calls an unknown function {name}")
+
+## The time `strftime_now` formats: local time, or `AIL_LLM_NOW` (seconds
+## since 1970, read as UTC) for reproducible renders.
+fn jn_now() date.DateTime
+    if s := env.get("AIL_LLM_NOW")
+        if secs := s.trim().to_int()
+            return date.utc(secs * 1000)
+    date.now_local()
+
+## A positional or keyword argument of a filter: positional `pos` (counting
+## only positional ones), else the keyword `key`; `none` if neither is given.
+fn jn_arg(args List[JV], names List[str], pos int, key str) JV?
+    mut p := 0
+    for i in 0..args.len()
+        if names.len() > i and names[i] == key
+            return args[i]
+    for i in 0..args.len()
+        if names.len() <= i or names[i] == ""
+            if p == pos
+                return args[i]
+            p += 1
+    none
+
+fn JRun.filter(mut self, name str, v JV, args List[JV], names List[str]) JV ! Fail
+    if name == "trim"
+        if c := jn_arg(args, names, 0, "chars")
+            return JV.Str(jn_strip(jn_str(v), jn_str(c), true, true))
+        return JV.Str(jn_str(v).trim())
+    if name == "length" or name == "count"
+        return JV.Int(jn_len(v)?)
+    if name == "tojson"
+        mut indent := -1
+        if a := jn_arg(args, names, 0, "indent")
+            match a
+                Int(i) => indent = i
+                _ => indent = -1
+        return JV.Str(jn_json(v, indent, 0))
+    if name == "upper"
+        return JV.Str(jn_str(v).to_upper())
+    if name == "lower"
+        return JV.Str(jn_str(v).to_lower())
+    if name == "capitalize"
+        return JV.Str(jn_capitalize(jn_str(v)))
+    if name == "title"
+        return JV.Str(jn_title(jn_str(v)))
+    if name == "default" or name == "d"
+        d := jn_arg(args, names, 0, "default_value") else JV.Str("")
+        boolean := jn_truthy(jn_arg(args, names, 1, "boolean") else JV.Bool(false))
+        undef := jn_kind(v) == "undefined"
+        if undef or (boolean and not jn_truthy(v))
+            return d
+        return v
+    if name == "items"
+        return jn_method(v, "items", [])?
+    if name == "first"
+        xs := jn_items(v)?
+        return xs.first() else JV.Undef
+    if name == "last"
+        xs := jn_items(v)?
+        return xs.last() else JV.Undef
+    if name == "join"
+        sep := jn_str(jn_arg(args, names, 0, "d") else JV.Str(""))
+        mut parts := List[str]()
+        attr := jn_arg(args, names, 1, "attribute")
+        for x in jn_items(v)?
+            if a := attr
+                parts.push(jn_str(self.item(x, a)))
+            else
+                parts.push(jn_str(x))
+        return JV.Str(parts.join(sep))
+    if name == "replace"
+        old := jn_str(jn_arg(args, names, 0, "old") else JV.Str(""))
+        new := jn_str(jn_arg(args, names, 1, "new") else JV.Str(""))
+        return JV.Str(jn_str(v).replace(old, new))
+    if name == "list"
+        return JV.Arr(jn_items(v)?)
+    if name == "string"
+        return JV.Str(jn_str(v))
+    if name == "safe"
+        return v
+    if name == "escape" or name == "e"
+        s := jn_str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;").replace("'", "&#39;")
+        return JV.Str(s)
+    if name == "int"
+        match v
+            Int(_) => return v
+            Num(f) => return JV.Int(f.to_int())
+            Bool(b) => return JV.Int(if b then 1 else 0)
+            Str(s) => return JV.Int(s.trim().to_int() else 0)
+            _ => return JV.Int(0)
+    if name == "float"
+        match v
+            Int(i) => return JV.Num(i.to_float())
+            Num(_) => return v
+            Str(s) => return JV.Num(s.trim().to_float() else 0.0)
+            _ => return JV.Num(0.0)
+    if name == "abs"
+        match v
+            Int(i) => return JV.Int(i.abs())
+            Num(f) => return JV.Num(if f < 0.0 then -f else f)
+            _ => return Fail(msg: "abs of a value that is not a number")
+    if name == "round"
+        prec := jn_int(jn_arg(args, names, 0, "precision") else JV.Int(0), 0)
+        f := jn_num(v) else return Fail(msg: "round of a value that is not a number")
+        ten := 10.0
+        scale := ten.pow(prec.to_float())
+        return JV.Num((f * scale).round() / scale)
+    if name == "reverse"
+        match v
+            Str(s) =>
+                mut cs := s.chars()
+                cs.reverse()
+                return JV.Str(cs.join(""))
+            _ =>
+                mut xs := jn_items(v)?
+                xs.reverse()
+                return JV.Arr(xs)
+    if name == "unique"
+        mut out := List[JV]()
+        for x in jn_items(v)?
+            if not out.contains(x)
+                out.push(x)
+        return JV.Arr(out)
+    if name == "sum"
+        mut total := JV.Int(0)
+        for x in jn_items(v)?
+            total = jn_bin("+", total, x)?
+        return total
+    if name == "wordcount"
+        return JV.Int(jn_str(v).words().len())
+    if name == "indent"
+        w := jn_arg(args, names, 0, "width") else JV.Int(4)
+        width := if jn_kind(w) == "str" then jn_str(w) else " ".repeat(jn_int(w, 4))
+        first := jn_truthy(jn_arg(args, names, 1, "first") else JV.Bool(false))
+        blank := jn_truthy(jn_arg(args, names, 2, "blank") else JV.Bool(false))
+        lines := jn_str(v).split("\n")
+        mut out := List[str]()
+        for i in 0..lines.len()
+            l := lines[i]
+            if (i == 0 and not first) or (not blank and l.trim() == "")
+                out.push(l)
+            else
+                out.push("{width}{l}")
+        return JV.Str(out.join("\n"))
+    if name == "selectattr" or name == "rejectattr" or name == "select" or name == "reject"
+        keep := name == "selectattr" or name == "select"
+        by_attr := name.ends_with("attr")
+        mut pos := List[JV]()
+        for i in 0..args.len()
+            if names.len() <= i or names[i] == ""
+                pos.push(args[i])
+        mut out := List[JV]()
+        for x in jn_items(v)?
+            mut k := 0
+            mut subject := x
+            if by_attr
+                if pos.len() == 0
+                    return Fail(msg: "{name} needs an attribute name")
+                subject = self.item(x, pos[0])
+                k = 1
+            ok := if k < pos.len()
+                self.test(jn_str(pos[k]), subject, pos[k + 1..])?
+            else
+                jn_truthy(subject)
+            if ok == keep
+                out.push(x)
+        return JV.Arr(out)
+    if name == "map"
+        mut out := List[JV]()
+        if a := jn_arg(args, names, -1, "attribute")
+            d := jn_arg(args, names, -1, "default") else JV.Undef
+            for x in jn_items(v)?
+                y := self.item(x, a)
+                out.push(if jn_kind(y) == "undefined" then d else y)
+            return JV.Arr(out)
+        f := jn_str(jn_arg(args, names, 0, "") else JV.Str(""))
+        mut rest := List[JV]()
+        mut rest_names := List[str]()
+        for i in 1..args.len()
+            rest.push(args[i])
+            rest_names.push(if names.len() > i then names[i] else "")
+        for x in jn_items(v)?
+            out.push(self.filter(f, x, rest, rest_names)?)
+        return JV.Arr(out)
+    if name == "sort" or name == "dictsort"
+        rev := jn_truthy(jn_arg(args, names, 0, "reverse") else JV.Bool(false))
+        attr := jn_arg(args, names, 2, "attribute")
+        xs := if name == "dictsort" then jn_items(jn_method(v, "items", [])?)? else jn_items(v)?
+        mut keys := List[JV]()
+        for x in xs
+            if a := attr
+                keys.push(self.item(x, a))
+            elif name == "dictsort"
+                keys.push(self.item(x, JV.Int(0)))
+            else
+                keys.push(x)
+        mut order := [i for i in 0..xs.len()]
+        # Insertion sort: stable, and jn_cmp may fail.
+        for i in 1..order.len()
+            mut j := i
+            while j > 0
+                c := jn_cmp(keys[order[j - 1]], keys[order[j]])?
+                if (rev and c >= 0) or (not rev and c <= 0)
+                    break
+                order.swap(j - 1, j)
+                j -= 1
+        return JV.Arr([xs[i] for i in order])
+    Fail(msg: "the chat template uses the filter {name}, which ail-llm's template engine does not support")
+
+fn JRun.test(mut self, name str, v JV, args List[JV]) bool ! Fail
+    arg := args.first() else JV.Undef
+    k := jn_kind(v)
+    if name == "defined"
+        return k != "undefined"
+    if name == "undefined" or name == "none" or name == "string" or name == "integer" or name == "float" or name == "boolean" or name == "mapping" or name == "callable"
+        return k == name or (name == "string" and k == "str") or (name == "integer" and k == "int") or (name == "boolean" and k == "bool") or (name == "mapping" and k == "dict")
+    if name == "number"
+        return k == "int" or k == "float"
+    if name == "true" or name == "false"
+        return k == "bool" and jn_truthy(v) == (name == "true")
+    if name == "iterable" or name == "sequence"
+        return k == "list" or k == "dict" or k == "str"
+    if name == "equalto" or name == "eq" or name == "==" or name == "sameas"
+        return jn_eq(v, arg)
+    if name == "ne" or name == "!="
+        return not jn_eq(v, arg)
+    if name == "lt" or name == "lessthan" or name == "<"
+        return jn_cmp(v, arg)? < 0
+    if name == "le" or name == "<="
+        return jn_cmp(v, arg)? <= 0
+    if name == "gt" or name == "greaterthan" or name == ">"
+        return jn_cmp(v, arg)? > 0
+    if name == "ge" or name == ">="
+        return jn_cmp(v, arg)? >= 0
+    if name == "odd" or name == "even" or name == "divisibleby"
+        if k != "int"
+            return Fail(msg: "the test {name} needs an integer")
+        i := jn_int(v, 0)
+        d := if name == "divisibleby" then jn_int(arg, 0) else 2
+        if d == 0
+            return Fail(msg: "divisibleby 0")
+        r := ((i % d) + d) % d
+        return if name == "odd" then r == 1 else r == 0
+    if name == "in"
+        return jn_in(v, arg)?
+    if name == "lower"
+        return jn_str(v) == jn_str(v).to_lower()
+    if name == "upper"
+        return jn_str(v) == jn_str(v).to_upper()
+    Fail(msg: "the chat template uses the test {name}, which ail-llm's template engine does not support")
+
+## The kind of a value, as the tests name them.
+fn jn_kind(v JV) str
+    match v
+        Undef => "undefined"
+        Nil => "none"
+        Bool(_) => "bool"
+        Int(_) => "int"
+        Num(_) => "float"
+        Str(_) => "str"
+        Arr(_) => "list"
+        Tup(_) => "list"
+        Dict(_, _) => "dict"
+        Ns(_) => "namespace"
+        Method(_, _) => "callable"
+        Macro(_) => "callable"
+        Func(_) => "callable"
+
+fn jn_int(v JV, dflt int) int
+    match v
+        Int(i) => i
+        _ => dflt
+
+# ---- Values ----------------------------------------------------------------
+
+fn jn_get(keys List[str], vals List[JV], k str) JV?
+    for i in 0..keys.len()
+        if keys[i] == k
+            return vals[i]
+    none
+
+fn jn_put(mut keys List[str], mut vals List[JV], k str, v JV)
+    for i in 0..keys.len()
+        if keys[i] == k
+            vals[i] = v
+            return
+    keys.push(k)
+    vals.push(v)
+
+pub fn jn_truthy(v JV) bool
+    match v
+        Undef => false
+        Nil => false
+        Bool(b) => b
+        Int(i) => i != 0
+        Num(f) => f != 0.0
+        Str(s) => s != ""
+        Arr(xs) => xs.len() > 0
+        Tup(xs) => xs.len() > 0
+        Dict(keys, _) => keys.len() > 0
+        _ => true
+
+## The elements of a tuple; none for any other value.
+fn jn_tuple(v JV) List[JV]?
+    match v
+        Tup(xs) => xs
+        _ => none
+
+## The value as Python's `str()` writes it, which is how Jinja prints it.
+pub fn jn_str(v JV) str
+    match v
+        Undef => ""
+        Nil => "None"
+        Bool(b) => if b then "True" else "False"
+        Int(i) => "{i}"
+        Num(f) => jn_float(f)
+        Str(s) => s
+        Arr(xs) =>
+            inner := [jn_repr(x) for x in xs].join(", ")
+            "[{inner}]"
+        Tup(xs) =>
+            inner := [jn_repr(x) for x in xs].join(", ")
+            if xs.len() == 1 then "({inner},)" else "({inner})"
+        Dict(keys, vals) =>
+            mut parts := List[str]()
+            for i in 0..keys.len()
+                parts.push("{jn_repr(JV.Str(keys[i]))}: {jn_repr(vals[i])}")
+            inner := parts.join(", ")
+            "\{{inner}}"
+        Ns(_) => "<Namespace>"
+        Method(_, name) => "<built-in method {name}>"
+        Macro(name) => "<Macro '{name}'>"
+        Func(name) => "<function {name}>"
+
+fn jn_float(f float) str
+    if f.is_nan()
+        return "nan"
+    if f.is_infinite()
+        return if f > 0.0 then "inf" else "-inf"
+    "{f}"
+
+## Python's `repr()`: strings in quotes, the rest as `str()`.
+fn jn_repr(v JV) str
+    match v
+        Str(s) =>
+            q := if s.contains("'") and not s.contains("\"") then "\"" else "'"
+            mut out := List[str]()
+            for c in s.chars()
+                if c == '\\'
+                    out.push("\\\\")
+                elif c == '\n'
+                    out.push("\\n")
+                elif c == '\r'
+                    out.push("\\r")
+                elif c == '\t'
+                    out.push("\\t")
+                elif "{c}" == q
+                    out.push("\\{q}")
+                else
+                    out.push("{c}")
+            "{q}{out.join("")}{q}"
+        _ => jn_str(v)
+
+## JSON as Python's `json.dumps(v, ensure_ascii=False, indent=indent)`
+## writes it (`indent` -1 for none): the separators are `, ` and `: `
+## without an indent, `,` and `: ` with one.
+pub fn jn_json(v JV, indent int, level int) str
+    if xs := jn_tuple(v)
+        return jn_json(JV.Arr(xs), indent, level)
+    match v
+        Bool(b) => if b then "true" else "false"
+        Int(i) => "{i}"
+        Num(f) =>
+            if f.is_nan()
+                return "NaN"
+            if f.is_infinite()
+                return if f > 0.0 then "Infinity" else "-Infinity"
+            "{f}"
+        Str(s) => jn_json_str(s)
+        Arr(xs) =>
+            if xs.len() == 0
+                return "[]"
+            items := [jn_json(x, indent, level + 1) for x in xs]
+            if indent < 0
+                inner := items.join(", ")
+                return "[{inner}]"
+            pad := " ".repeat(indent * (level + 1))
+            end := " ".repeat(indent * level)
+            inner := items.join(",\n{pad}")
+            "[\n{pad}{inner}\n{end}]"
+        Dict(keys, vals) =>
+            if keys.len() == 0
+                return "\{}"
+            mut items := List[str]()
+            for i in 0..keys.len()
+                items.push("{jn_json_str(keys[i])}: {jn_json(vals[i], indent, level + 1)}")
+            if indent < 0
+                inner := items.join(", ")
+                return "\{{inner}}"
+            pad := " ".repeat(indent * (level + 1))
+            end := " ".repeat(indent * level)
+            inner := items.join(",\n{pad}")
+            "\{\n{pad}{inner}\n{end}}"
+        _ => "null"
+
+fn jn_json_str(s str) str
+    mut out := ["\""]
+    for c in s.chars()
+        n := c.code()
+        if c == '"'
+            out.push("\\\"")
+        elif c == '\\'
+            out.push("\\\\")
+        elif c == '\n'
+            out.push("\\n")
+        elif c == '\r'
+            out.push("\\r")
+        elif c == '\t'
+            out.push("\\t")
+        elif n == 8
+            out.push("\\b")
+        elif n == 12
+            out.push("\\f")
+        elif n < 32
+            hex := n.to_hex().pad_left(4, '0')
+            out.push("\\u{hex}")
+        else
+            out.push("{c}")
+    out.push("\"")
+    out.join("")
+
+## The elements a `for` loop or a filter goes through: a list's, a dict's
+## keys, a string's characters; none for an undefined value.
+fn jn_items(v JV) List[JV] ! Fail
+    match v
+        Arr(xs) => xs
+        Tup(xs) => xs
+        Dict(keys, _) => [JV.Str(k) for k in keys]
+        Str(s) => [JV.Str("{c}") for c in s.chars()]
+        Undef => List[JV]()
+        Ns(_) => List[JV]()
+        _ => Fail(msg: "the chat template loops over {jn_repr(v)}, which is not a list")
+
+fn jn_len(v JV) int ! Fail
+    match v
+        Arr(xs) => xs.len()
+        Tup(xs) => xs.len()
+        Dict(keys, _) => keys.len()
+        Str(s) => s.len()
+        Undef => 0
+        _ => Fail(msg: "the chat template takes the length of {jn_repr(v)}")
+
+fn jn_num(v JV) float?
+    match v
+        Int(i) => i.to_float()
+        Num(f) => f
+        Bool(b) => if b then 1.0 else 0.0
+        _ => none
+
+fn jn_eq(a JV, b JV) bool
+    if x := jn_num(a)
+        if y := jn_num(b)
+            return x == y
+    a == b
+
+## -1, 0 or 1 as `a` sorts before, with or after `b`.
+fn jn_cmp(a JV, b JV) int ! Fail
+    if x := jn_num(a)
+        if y := jn_num(b)
+            return if x < y then -1 elif x > y then 1 else 0
+    if xs := jn_tuple(a)
+        return jn_cmp(JV.Arr(xs), b)
+    if ys := jn_tuple(b)
+        return jn_cmp(a, JV.Arr(ys))
+    match (a, b)
+        (Str(x), Str(y)) => if x < y then -1 elif x > y then 1 else 0
+        (Arr(x), Arr(y)) =>
+            for i in 0..x.len().min(y.len())
+                c := jn_cmp(x[i], y[i])?
+                if c != 0
+                    return c
+            if x.len() < y.len() then -1 elif x.len() > y.len() then 1 else 0
+        _ => Fail(msg: "the chat template compares {jn_repr(a)} with {jn_repr(b)}")
+
+fn jn_in(a JV, b JV) bool ! Fail
+    match b
+        Str(s) =>
+            match a
+                Str(x) => s.contains(x)
+                _ => Fail(msg: "the chat template tests whether {jn_repr(a)} is in a string")
+        Arr(xs) => xs.any(|x| jn_eq(a, x))
+        Tup(xs) => xs.any(|x| jn_eq(a, x))
+        Dict(keys, _) =>
+            match a
+                Str(x) => keys.contains(x)
+                _ => false
+        Undef => false
+        _ => Fail(msg: "the chat template tests membership in {jn_repr(b)}")
+
+fn jn_bin(op str, a JV, b JV) JV ! Fail
+    if op == "=="
+        return JV.Bool(jn_eq(a, b))
+    if op == "!="
+        return JV.Bool(not jn_eq(a, b))
+    if op == "<" or op == ">" or op == "<=" or op == ">="
+        c := jn_cmp(a, b)?
+        r := if op == "<" then c < 0 elif op == ">" then c > 0 elif op == "<=" then c <= 0 else c >= 0
+        return JV.Bool(r)
+    if op == "in"
+        return JV.Bool(jn_in(a, b)?)
+    if op == "notin"
+        return JV.Bool(not jn_in(a, b)?)
+    if op == "~"
+        return JV.Str("{jn_str(a)}{jn_str(b)}")
+    exact := jn_bin_exact(op, a, b)?
+    if jn_kind(exact) != "undefined"
+        return exact
+    x := jn_num(a) else return Fail(msg: "the chat template applies {op} to {jn_repr(a)} and {jn_repr(b)}")
+    y := jn_num(b) else return Fail(msg: "the chat template applies {op} to {jn_repr(a)} and {jn_repr(b)}")
+    if op == "+"
+        return JV.Num(x + y)
+    if op == "-"
+        return JV.Num(x - y)
+    if op == "*"
+        return JV.Num(x * y)
+    if op == "/"
+        return JV.Num(x / y)
+    if op == "**"
+        return JV.Num(x.pow(y))
+    Fail(msg: "the chat template applies {op} to {jn_repr(a)} and {jn_repr(b)}")
+
+## `op` on two integers, two strings, two lists or a string and a count;
+## undefined for other operands.
+fn jn_bin_exact(op str, a JV, b JV) JV ! Fail
+    match (a, b)
+        (Int(x), Int(y)) =>
+            if op == "+"
+                return JV.Int(x + y)
+            if op == "-"
+                return JV.Int(x - y)
+            if op == "*"
+                return JV.Int(x * y)
+            if op == "/"
+                if y == 0
+                    return Fail(msg: "the chat template divides by zero")
+                return JV.Num(x.to_float() / y.to_float())
+            if op == "//" or op == "%"
+                if y == 0
+                    return Fail(msg: "the chat template divides by zero")
+                m := ((x % y) + y) % y
+                if op == "%"
+                    return JV.Int(m)
+                return JV.Int((x - m) / y)
+            if op == "**" and y >= 0
+                return JV.Int(x.pow(y))
+            JV.Undef
+        (Str(x), Str(y)) => if op == "+" then JV.Str("{x}{y}") else JV.Undef
+        (Arr(x), Arr(y)) => if op == "+" then JV.Arr(x.concat(y)) else JV.Undef
+        (Str(x), Int(y)) => if op == "*" and y > 0 then JV.Str(x.repeat(y)) elif op == "*" then JV.Str("") else JV.Undef
+        _ => JV.Undef
+
+## Python's slice `[lo:hi:step]` of a list or string.
+fn jn_slice(o JV, lo JV, hi JV, step JV) JV ! Fail
+    st := jn_int(step, 1)
+    if st == 0
+        return Fail(msg: "the chat template slices with step 0")
+    is_str := jn_kind(o) == "str"
+    xs := jn_items(o)?
+    n := xs.len()
+    a := if jn_kind(lo) == "int" then jn_clamp(jn_int(lo, 0), n, st) elif st > 0 then 0 else n - 1
+    b := if jn_kind(hi) == "int" then jn_clamp(jn_int(hi, 0), n, st) elif st > 0 then n else -1
+    mut out := List[JV]()
+    mut i := a
+    while (st > 0 and i < b) or (st < 0 and i > b)
+        out.push(xs[i])
+        i += st
+    if is_str
+        return JV.Str([jn_str(x) for x in out].join(""))
+    JV.Arr(out)
+
+fn jn_clamp(i int, n int, st int) int
+    mut j := if i < 0 then i + n else i
+    if st > 0
+        if j < 0
+            j = 0
+        if j > n
+            j = n
+    else
+        if j < 0
+            j = -1
+        if j >= n
+            j = n - 1
+    j
+
+## `s` with the characters of `chars` stripped from the start and/or end.
+fn jn_strip(s str, chars str, left bool, right bool) str
+    cs := s.chars()
+    set := chars.chars()
+    mut a := 0
+    mut b := cs.len()
+    if left
+        while a < b and set.contains(cs[a])
+            a += 1
+    if right
+        while b > a and set.contains(cs[b - 1])
+            b -= 1
+    cs[a..b].join("")
+
+fn jn_ws_strip(s str, left bool, right bool) str
+    if left and right
+        return s.trim()
+    if left
+        return s.trim_start()
+    s.trim_end()
+
+fn jn_capitalize(s str) str
+    cs := s.chars()
+    if cs.len() == 0
+        return s
+    rest := cs[1..].join("").to_lower()
+    "{cs[0].to_upper()}{rest}"
+
+fn jn_title(s str) str
+    mut out := List[str]()
+    mut prev := false
+    for c in s.chars()
+        if c.is_alpha()
+            out.push(if prev then "{c}".to_lower() else "{c.to_upper()}")
+            prev = true
+        else
+            out.push("{c}")
+            prev = false
+    out.join("")
+
+## Python's `str.split(sep, maxsplit)`; whitespace runs when `sep` is none.
+fn jn_split_str(s str, sep JV, maxsplit int, right bool) List[JV] ! Fail
+    match sep
+        Str(p) =>
+            if p == ""
+                return Fail(msg: "the chat template splits on an empty separator")
+            if maxsplit < 0
+                return [JV.Str(x) for x in s.split(p)]
+            if not right
+                return [JV.Str(x) for x in s.split(p, maxsplit + 1)]
+            mut parts := List[str]()
+            mut rest := s
+            while parts.len() < maxsplit
+                at := rest.rfind(p) else break
+                parts.push(rest.slice(at + p.len()))
+                rest = rest.slice(0, at)
+            parts.push(rest)
+            parts.reverse()
+            [JV.Str(x) for x in parts]
+        _ => [JV.Str(x) for x in s.words()]
+
+## A method of a string or dict (`x.startswith(...)`, `d.items()`).
+fn jn_method(recv JV, name str, args List[JV]) JV ! Fail
+    a0 := args.first() else JV.Undef
+    a1 := if args.len() > 1 then args[1] else JV.Undef
+    match recv
+        Str(s) => jn_str_method(s, name, a0, a1)
+        Dict(keys, vals) =>
+            if name == "items"
+                return JV.Arr([JV.Tup([JV.Str(keys[i]), vals[i]]) for i in 0..keys.len()])
+            if name == "keys"
+                return JV.Arr([JV.Str(k) for k in keys])
+            if name == "values"
+                return JV.Arr(vals)
+            if name == "get"
+                d := if args.len() > 1 then a1 else JV.Nil
+                return jn_get(keys, vals, jn_str(a0)) else d
+            Fail(msg: "the chat template calls .{name}() on a dict, which ail-llm's template engine does not support")
+        _ => Fail(msg: "the chat template calls .{name}() on {jn_repr(recv)}, which ail-llm's template engine does not support")
+
+fn jn_str_method(s str, name str, a0 JV, a1 JV) JV ! Fail
+    if name == "startswith" or name == "endswith"
+        subs := if jn_kind(a0) == "list" then jn_items(a0)? else [a0]
+        for x in subs
+            p := jn_str(x)
+            if (name == "startswith" and s.starts_with(p)) or (name == "endswith" and s.ends_with(p))
+                return JV.Bool(true)
+        return JV.Bool(false)
+    if name == "strip" or name == "lstrip" or name == "rstrip"
+        left := name != "rstrip"
+        right := name != "lstrip"
+        if jn_kind(a0) == "str"
+            return JV.Str(jn_strip(s, jn_str(a0), left, right))
+        return JV.Str(jn_ws_strip(s, left, right))
+    if name == "split" or name == "rsplit"
+        return JV.Arr(jn_split_str(s, a0, jn_int(a1, -1), name == "rsplit")?)
+    if name == "splitlines"
+        return JV.Arr([JV.Str(x) for x in s.lines()])
+    if name == "upper"
+        return JV.Str(s.to_upper())
+    if name == "lower"
+        return JV.Str(s.to_lower())
+    if name == "title"
+        return JV.Str(jn_title(s))
+    if name == "capitalize"
+        return JV.Str(jn_capitalize(s))
+    if name == "replace"
+        return JV.Str(s.replace(jn_str(a0), jn_str(a1)))
+    if name == "find"
+        return JV.Int(s.find(jn_str(a0)) else -1)
+    if name == "count"
+        return JV.Int(s.count(jn_str(a0)))
+    if name == "join"
+        parts := [jn_str(x) for x in jn_items(a0)?]
+        return JV.Str(parts.join(s))
+    if name == "isdigit"
+        return JV.Bool(s != "" and s.chars().all(|c| c.is_digit()))
+    if name == "isalpha"
+        return JV.Bool(s != "" and s.chars().all(|c| c.is_alpha()))
+    if name == "isspace"
+        return JV.Bool(s != "" and s.chars().all(|c| c.is_space()))
+    Fail(msg: "the chat template calls .{name}() on a string, which ail-llm's template engine does not support")
+
+## A JSON document as a Jinja value: whole numbers as integers.
+pub fn jn_from_json(j Json) JV
+    match j
+        Null => JV.Nil
+        Bool(b) => JV.Bool(b)
+        Num(n) =>
+            if n == n.round() and n < 9007199254740992.0 and n > -9007199254740992.0
+                return JV.Int(n.to_int())
+            JV.Num(n)
+        Str(s) => JV.Str(s)
+        Arr(items) => JV.Arr([jn_from_json(x) for x in items])
+        Obj(members) =>
+            mut keys := List[str]()
+            mut vals := List[JV]()
+            for m in members
+                jn_put(mut keys, mut vals, m.key, jn_from_json(m.value))
+            JV.Dict(keys: keys, vals: vals)
+
+@test fn jinja_basics()
+    vars := {"name": JV.Str("x"), "xs": JV.Arr([JV.Int(1), JV.Int(2), JV.Int(3)])}
+    assert_eq(render_jinja("a\{\{ name }}b", vars)?, "axb")
+    assert_eq(render_jinja("\{% for x in xs %}\{\{ x }}\{% if not loop.last %},\{% endif %}\{% endfor %}", vars)?, "1,2,3")
+    assert_eq(render_jinja("\{%- set ns = namespace(n=0) %}\{% for x in xs %}\{% set ns.n = ns.n + x %}\{% endfor %}\{\{ ns.n }}", vars)?, "6")
+    assert_eq(render_jinja("\{\{ 'a</think>b'.split('</think>')[-1] }}|\{\{ xs[::-1] }}|\{\{ xs | length }}", vars)?, "b|[3, 2, 1]|3")
+    assert_eq(render_jinja("\{\{ \{'a': [1, 'x', none, true]} | tojson }}", vars)?, "\{\"a\": [1, \"x\", null, true]}")
+    assert_eq(render_jinja("  \{% if true %}\n  yes\n  \{% endif %}\n", vars)?, "  yes\n")
+    assert_eq(render_jinja("\{% macro m(a, b='d') %}[\{\{ a }}\{\{ b }}]\{% endmacro %}\{\{ m(1) }}\{\{ m(2, b='e') }}", vars)?, "[1d][2e]")
+    assert_eq(render_jinja("\{\{ undefined_thing is defined }} \{\{ 7 // 2 }} \{\{ -7 % 3 }} \{\{ 'x' ~ 1 }}", vars)?, "False 3 2 x1")
