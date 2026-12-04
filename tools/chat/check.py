@@ -22,7 +22,9 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-NOW = 1764806400  # 2025-12-04 00:00:00 UTC
+# The clock of strftime_now: the local time now, as llama.cpp's own clock reads it while it
+# renders. ail-llm reads AIL_LLM_NOW as UTC, so the local offset is added in.
+NOW = int(time.time()) + int(datetime.now().astimezone().utcoffset().total_seconds())
 
 
 def need(mod, pkg):
@@ -30,6 +32,11 @@ def need(mod, pkg):
         return __import__(mod)
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "--user", pkg])
+        # The user site directory may not have existed when Python started.
+        import importlib
+        import site
+        site.addsitedir(site.getusersitepackages())
+        importlib.invalidate_caches()
         return __import__(mod)
 
 
@@ -165,12 +172,19 @@ def gguf_meta(path):
     bos = field("tokenizer.ggml.bos_token_id")
     eos = field("tokenizer.ggml.eos_token_id")
     add_bos = field("tokenizer.ggml.add_bos_token")
+    if add_bos is None:
+        # llama.cpp's default: SentencePiece tokenizers and the Llama 3 pre-tokenizer put a BOS first.
+        kind = field("tokenizer.ggml.model")
+        add_bos = kind == "llama" or (kind == "gpt2" and field("tokenizer.ggml.pre") in LLAMA3_PRES)
     return {
         "template": field("tokenizer.chat_template") or "",
         "bos": tok(bos) if bos is not None else "",
         "eos": tok(eos) if eos is not None else "",
-        "add_bos": bool(add_bos) if add_bos is not None else True,
+        "add_bos": bool(add_bos),
     }
+
+
+LLAMA3_PRES = {"llama3", "llama-v3", "llama-bpe", "falcon3", "dbrx", "smaug-bpe", "pixtral-llama"}
 
 
 def dir_meta(path):
