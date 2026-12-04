@@ -101,7 +101,9 @@ def main():
         pp.append(num(r"tok in \d+ ms \(([0-9.]+) tok/s\) \| first", e))
         ft.append(num(r"first token at (\d+) ms", e))
         tg.append(num(r"generated \d+ tok in \d+ ms \(([0-9.]+) tok/s\)", e))
-    label = "ail-llm (CPU, pure AIL" + (", " + " ".join(extra) if extra else "") + ")"
+    gpu = "accel" in os.path.basename(exe) or any(a.startswith("--gpu") for a in extra)
+    label = "ail-llm (" + ("GPU" if gpu else "CPU") + ", pure AIL" + (", --accel build" if "accel" in os.path.basename(exe) else "") + \
+        (", " + " ".join(extra) if extra else "") + (", " + os.environ["AIL_GPU"] if gpu and os.environ.get("AIL_GPU") else "") + ")"
     rows.append((label, med(w), med(ft), med(pp), med(tg), med(m)))
 
     # llama.cpp builds: LLAMA_BUILDS="cpu=PATH;vulkan=PATH;cuda=PATH" (each a llama-completion or llama-cli),
