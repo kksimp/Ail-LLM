@@ -116,6 +116,17 @@ def main():
         del args[k:k + 2]
     if not args:
         sys.exit("usage: tools/tokcheck.py MODEL... [--cases FILE]")
+    if any(not m.endswith(".gguf") for m in args):
+        try:
+            import tokenizers  # noqa: F401
+        except ImportError:
+            # The Hugging Face reference lives in .venv-ref (as tools/check.py makes it).
+            venv = os.path.join(ROOT, ".venv-ref")
+            py = os.path.join(venv, "Scripts", "python.exe") if WIN else os.path.join(venv, "bin", "python")
+            if not os.path.exists(py):
+                subprocess.check_call([sys.executable, "-m", "venv", venv])
+            subprocess.check_call([py, "-m", "pip", "-q", "install", "tokenizers"])
+            sys.exit(subprocess.call([py, os.path.abspath(__file__)] + sys.argv[1:]))
     total = sum(check(m, cases) for m in args)
     sys.exit(1 if total else 0)
 
