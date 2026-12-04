@@ -10,6 +10,11 @@ JSON list of strings) with llama.cpp's llama-tokenize ($LLAMA_TOKENIZE, --no-esc
 ail-llm ($AIL_LLM, else build/ail-llm or build/ail-llm.exe), and compares the
 ids. Prints one line a name and the first differing text; exits 1 on a mismatch.
 Names whose pieces are raw UTF-8 (not byte-level) are skipped. Needs no packages.
+
+llama.cpp's Windows build has a 16-bit wchar_t: a regex with no Unicode class runs on
+std::wregex with code points above U+FFFF cut to 16 bits, so afmoe (its CJK
+range 8C48-FAFF) splits some emoji off there and nowhere else. Take a Linux or
+macOS llama-tokenize as the reference for that name.
 """
 import concurrent.futures
 import json
