@@ -65,6 +65,7 @@ DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, n
 | OLMo 1B 0724 | `olmo` | Q4_K_M | all match |
 | InternLM 2.5 1.8B Chat | `internlm2` | Q4_K_M | all match |
 | MiniCPM 2B dpo | `minicpm` | Q4_K_M | all match |
+| Phi-4-mini Instruct | `phi3` | Q4_K_M | all match |
 | ERNIE 4.5 0.3B PT | `ernie4_5` | Q8_0 | all match |
 | Hunyuan 0.5B Instruct | `hunyuan-dense` | Q4_K_M | all match |
 | Jais family 590M chat | `jais` | Q4_K_M | all match |
@@ -80,6 +81,6 @@ DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, n
 | DeepSeek-V2-Lite Chat | `deepseek2` | Q4_K_M with Q5_0 experts | all match |
 | Qwen3 30B A3B | `qwen3moe` | Q4_K_M | text equals llama.cpp's (no reference: too big) |
 
-Phi-4-mini loads with the same ids as llama.cpp (gpt-4o pre-tokenizer); its reference did not fit in memory yet. Pythia (`gptneox`) matches exactly with `--kv f64`; with the default cache it leaves the
+Pythia (`gptneox`) matches exactly with `--kv f64`; with the default cache it leaves the
 reference only at near ties (`F16_REL` in `tools/check.py`), where llama.cpp's own f32-cache
 run picks the other token too.
