@@ -87,18 +87,19 @@ case "$cmd" in
         if [ "$1" = chat-shots ]; then
             dir="${2:-build/shots}"
             mkdir -p "$dir"
+            case "$dir" in /*) ;; *) dir="$PWD/$dir" ;; esac
             for s in welcome chat streaming advanced models; do
                 rm -f "$dir/$s.png"
                 AIL_ROOT="$root" AIL_LLM_CHAT_DEMO="$s" AIL_APP_SIZE="${AIL_APP_SIZE:-1280x820}" \
-                    AIL_APP_SHOT="$PWD/$dir/$s.png" AIL_APP_SHOT_EXIT=1 \
+                    AIL_APP_SHOT="$dir/$s.png" AIL_APP_SHOT_EXIT=1 \
                     "$chat" --engine "$PWD/$exe" --ail "$ail" >/dev/null 2>&1 &
                 pid=$!
                 for _ in $(seq 1 60); do
                     [ -f "$dir/$s.png" ] && break
                     sleep 0.5
                 done
-                kill "$pid" 2>/dev/null
-                wait "$pid" 2>/dev/null
+                kill "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
                 if [ -f "$dir/$s.png" ]; then echo "$dir/$s.png"; else echo "chat-shots: no picture for $s" >&2; fi
             done
             exit 0
