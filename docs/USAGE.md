@@ -457,8 +457,15 @@ The kernel alone, from ADR 1463 (M2, one token, `rows_q6_k` against `rows_q6_k_f
 | down, 1,536 x 8,960 | 702 -> 430 us | 265 -> 176 us | 1.9e-7 |
 | head, 151,936 x 1,536 | 12.6 -> 7.7 ms | 3,150 -> 2,940 us | 1.2e-7 |
 
-The head in "par" is bound by memory bandwidth; down gains 1.5x. M2 timing of whole
-tokens pending.
+The head in "par" is bound by memory bandwidth; down gains 1.5x.
+
+Whole tokens (M2, 2026-12-04, AIL eae20bf9b, 1.5B Q4_K_M, `--act 8`): `kernels` gives a
+token in 27.4 ms against 29.1 (down 276 to 183 us a layer, the head 3.8 to 3.2 ms,
+packing 2 to 1 ms); `--chat -n 128` decodes at 36.1 to 36.2 tok/s against 34.3 with
+`--no-lookup` (74-token prompt) and 31.8 against 30.1 (696 tokens), prompts level. The
+greedy tokens follow `--act 8` for 115 of 192 and 549 of 665 tokens of the check and chat
+prompts (7 of 14 prompts identical, the top token the same at every compared position).
+Since drafts are off, `--act 8` with its drafts can still be faster on text that repeats.
 
 `./run.sh q6check MODEL.gguf [-n N]` is the acceptance test. It checks that the mode is
 on. It then decodes the check prompts and the modecheck prompts (`--chat`) greedily with
