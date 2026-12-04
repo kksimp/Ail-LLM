@@ -143,32 +143,34 @@ prompt 5.0, 166 MB owned. `--act 8` does not fit in 8 GB at this size.
 
 ## Windows
 
-A first reading, on a test machine with a 4-core Intel i5-7500T (AVX2, no VNNI), the 1.5B
-Q4_K_M GGUF file, AIL eae20bf9b, llama.cpp b12969's CPU build, 64 tokens, median of 2 runs.
-The same machine ran Linux and Windows in turn:
-
-| CPU decode | Windows | Linux | llama.cpp (either) |
-|---|---|---|---|
-| exact | 1.6 | 5.6 | **23** |
-| `--act 8` | 2.9 | 8.7 | **23** |
-
-One thread takes the same time on both (a token 562 ms on Windows, 556 on Linux); with
-every thread Linux takes 172 ms and Windows 544, because AIL's pool on Windows polls for work
-with `Sleep(1)` ([kksimp/ail#2196](https://github.com/kksimp/ail/issues/2196)). Windows has no
-GPU path until AIL's `std.gpu` loads Vulkan there ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
-The numbers come out bit for bit the same as on macOS and Linux (`.\run.ps1 samebits`).
-
-On a desktop PC (Ryzen 9 5900X, 12 cores and 24 threads, RTX 3070, Windows), the same file,
-llama.cpp b12973, 96 tokens, median of 3 cold runs:
+Kaleb's desktop PC: Ryzen 9 5900X (12 cores, 24 threads), RTX 3070, Windows. AIL seed
+12.04b (code 266f882b), llama.cpp b12973, Qwen2.5-Coder-1.5B, 96 tokens, greedy, median of 3
+cold runs. llama.cpp runs the Q4_K_M GGUF file; ail-llm runs that file on the CPU and the MLX
+4-bit copy for its GPU forms (the GGUF file's GPU path, `--gpu-token`, is Metal only so far).
 
 | decode | ail-llm | llama.cpp |
 |---|---|---|
-| CPU, exact | 2.1 | **25 to 31** |
-| CPU, `--act 8` | 2.7 to 3.5 | **25 to 31** |
-| GPU (RTX 3070) | no GPU path yet | **254** (Vulkan), 236 (CUDA) |
-| peak memory | **1.1 GB** | 2.5 GB |
+| CPU, exact | 13.4 to 13.7 | **30.5** |
+| CPU, `--act 8` | 15.1 to 15.3 | **30.5** |
+| GPU, CUDA (`--act 8 --gpu-layers exact --gpu-head exact`) | 15.4 | **239** |
+| GPU, Vulkan (the same) | 3.2 | **277** |
 
-Twenty-four threads decode no faster than the 4-core machine: the same slow wake-up (#2196).
+| prompt | ail-llm | llama.cpp |
+|---|---|---|
+| CPU, exact / `--act 8` | 47 to 55 / 62 to 103 | **338** |
+| GPU, CUDA / Vulkan | 106 / 94 | **2,174 / 1,261** |
+
+Peak memory on the CPU is 1.1 to 1.2 GB against llama.cpp's 2.5 GB. Every run gives the same
+tokens as the CPU, and `.\run.ps1 samebits` (with and without the GPU forms) gives the same bits
+as macOS and Linux.
+
+Seed 12.04b fixed the thread wake-up on Windows ([kksimp/ail#2196](https://github.com/kksimp/ail/issues/2196)):
+the same CPU decoded at 2.1 tok/s on 12.03a. What is left is on the GPU: the portable forms wait
+for and read back the device 112 times a token, and AIL's whole-token plan (one wait a token,
+96 tok/s on the M2) runs only on Metal ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
+Vulkan on Windows reads back about 80 times slower than CUDA on the same card
+([kksimp/ail#2319](https://github.com/kksimp/ail/issues/2319)). `AIL_GPU=cuda` or `AIL_GPU=vulkan`
+picks the host; CUDA is the default on NVIDIA.
 
 ## How it was measured
 
