@@ -72,7 +72,7 @@ def main():
         got_ids_cache = got_ids
         if gguf and os.environ.get("LLAMA_TOKENIZE"):
             # llama.cpp's own ids for the prompt (BOS included as it adds it).
-            lt = out([os.environ["LLAMA_TOKENIZE"], "-m", model, "-f", "build/check-prompt.txt", "--ids", "--log-disable"])
+            lt = out([os.environ["LLAMA_TOKENIZE"], "-m", model, "-f", "build/check-prompt.txt", "--ids", "--no-escape", "--log-disable"])
             want_ids = " ".join(lt.replace("[", " ").replace("]", " ").replace(",", " ").split())
             if want_ids != got_ids:
                 print(f"FAIL tokenize: {prompt}\n  want {want_ids}\n  got  {got_ids}")

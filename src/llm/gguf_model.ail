@@ -71,13 +71,83 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         aux: [],
     )
 
+## Rows `r0` to `r1 - 1` of the GGUF matrix `q` (of the type named
+## `dtype`) as a matrix of its own: a GGUF row is whole blocks, so it starts
+## `r0` rows' bytes into the tensor; the bias is cut alike. For fused
+## tensors (`attn_qkv`, a gate and up in one `ffn_up`).
+fn glin_rows(q QLin, dtype str, r0 int, r1 int) QLin
+    mut out := q
+    out.woff = q.woff + r0 * gguf_nbytes(dtype, q.cols)
+    out.rows = r1 - r0
+    if q.bias.len() > 0
+        out.bias = q.bias[r0..r1]
+    out
+
+## The query, key and value matrices of layer prefix `p`: three tensors, or
+## one `attn_qkv` cut into them (Phi 3).
+fn gqkv(d bytes, g Gguf, p str, nq int, nk int) (QLin, QLin, QLin) ! Fail
+    if not g.tensors.contains("{p}.attn_qkv.weight")
+        return (glin(d, g, "{p}.attn_q")?, glin(d, g, "{p}.attn_k")?, glin(d, g, "{p}.attn_v")?)
+    w := glin(d, g, "{p}.attn_qkv")?
+    if w.rows != nq + 2 * nk
+        return Fail(msg: "{p}.attn_qkv: {w.rows} rows, expected {nq + 2 * nk}")
+    dt := need(g.tensors, "{p}.attn_qkv.weight")?.dtype
+    (glin_rows(w, dt, 0, nq), glin_rows(w, dt, nq, nq + nk), glin_rows(w, dt, nq + nk, nq + 2 * nk))
+
+## The gate and up matrices of layer prefix `p`: two tensors, or an `ffn_up`
+## of twice `ffn` rows with the gate's first (Phi 3, llama.cpp's `swiglu`
+## of a fused tensor).
+fn ggate_up(d bytes, g Gguf, p str, ffn int) (QLin, QLin) ! Fail
+    up := glin(d, g, "{p}.ffn_up")?
+    if g.tensors.contains("{p}.ffn_gate.weight")
+        return (glin(d, g, "{p}.ffn_gate")?, up)
+    if up.rows != 2 * ffn
+        return Fail(msg: "{p}: no ffn_gate, and ffn_up has {up.rows} rows, not twice {ffn}")
+    dt := need(g.tensors, "{p}.ffn_up.weight")?.dtype
+    (glin_rows(up, dt, 0, ffn), glin_rows(up, dt, ffn, 2 * ffn))
+
 ## Architectures whose GGUF query and key rows are in llama.cpp's order for
 ## its "normal" rotation, pairs side by side (`llama_model_rope_type`).
 ROPE_NORM_ARCHS := ["llama", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan", "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"]
 
 ## The architectures this program runs: the plain decoder of `model.ail`,
 ## each told apart only by what its metadata says.
-ARCHS := ["qwen2", "llama"]
+ARCHS := ["qwen2", "llama", "qwen3", "gemma2", "gemma3", "phi3", "olmo2", "exaone4", "smollm3", "granite", "mistral3"]
+
+## The sliding-window pattern of each architecture that has one by default
+## (llama.cpp's `load_swa_pattern`): of every `n` layers the last attends to
+## all positions and the others through the window.
+fn swa_pattern(arch str) int
+    match arch
+        "gemma2" => 2
+        "gemma3" => 6
+        "olmo2" => 4
+        "exaone4" => 4
+        _ => 0
+
+## Whether layer `i` rotates its queries and keys (llama.cpp's
+## `rope_pattern`): SmolLM 3 leaves out every fourth layer, EXAONE 4 with a
+## window rotates only its sliding-window layers.
+fn layer_rotates(arch str, i int, swa_layer bool, swa int) bool
+    if arch == "smollm3"
+        return (i + 1) % 4 != 0
+    if arch == "exaone4" and swa > 0
+        return swa_layer
+    true
+
+## The vector `name` of `g` if the file has it, else an empty list.
+fn gvec_opt(d bytes, g Gguf, name str) List[float] ! Fail
+    if not g.tensors.contains(name)
+        return []
+    gvec(d, g, name)
+
+## `x`, or 1.0 for 0.0: llama.cpp skips a scale of 0.
+fn nonzero(x float) float
+    if x == 0.0 then 1.0 else x
+
+fn meta_float(g Gguf, key str, dflt float) float
+    v := g.meta.get(key) else return dflt
+    if v.ty == 6 or v.ty == 12 then v.f else v.i.to_float()
 
 ## Maps the GGUF file at `path`. Nothing is copied but the norms and biases.
 ## Its config comes from the metadata, keyed by `general.architecture`.
@@ -94,22 +164,51 @@ pub fn load_gguf(path str) Model ! Fail
     if v := g.meta.get("{arch}.attention.value_length")
         if v.i != hd
             return Fail(msg: "{path}: value heads of {v.i} and key heads of {hd} are not supported yet")
-    if r := g.meta.get("{arch}.rope.dimension_count")
-        if r.i != hd
-            return Fail(msg: "{path}: a rotation of {r.i} of {hd} features a head is not supported yet")
+    n_rot := if r := g.meta.get("{arch}.rope.dimension_count") then r.i else hd
+    if n_rot > hd or n_rot % 2 != 0
+        return Fail(msg: "{path}: a rotation of {n_rot} of {hd} features a head")
+    ffn := meta_int(g, "{arch}.feed_forward_length")?
+    n_kv := if k := g.meta.get("{arch}.attention.head_count_kv") then k.i else heads
+    gemma := arch == "gemma2" or arch == "gemma3"
+    # The sliding window and the layers that use it.
+    # Only where llama.cpp's graph has the window: it ignores the key for
+    # other architectures (Mistral, Phi 3), and so does this.
+    mut swa := 0
+    if swa_pattern(arch) > 0
+        if w := g.meta.get("{arch}.attention.sliding_window")
+            swa = w.i
+        elif arch == "gemma2"
+            swa = 4096
+    mut pattern := swa_pattern(arch)
+    if pt := g.meta.get("{arch}.attention.sliding_window_pattern")
+        if pt.ty != 9
+            pattern = pt.i
+    mut swa_layer := [swa > 0 and pattern != 1 and (pattern == 0 or i % pattern < pattern - 1) for i in 0..n_layers]
+    if pt := g.meta.get("{arch}.attention.sliding_window_pattern")
+        if pt.ty == 9
+            flags := gguf_ints(d, pt)?
+            swa_layer = [swa > 0 and i < flags.len() and flags[i] != 0 for i in 0..n_layers]
     mut layers := List[Layer]()
     for i in 0..n_layers
         p := "blk.{i}"
+        lq, lk, lv := gqkv(d, g, p, heads * hd, n_kv * hd)?
+        lg, lu := ggate_up(d, g, p, ffn)?
         layers.push(Layer(
-            q: glin(d, g, "{p}.attn_q")?,
-            k: glin(d, g, "{p}.attn_k")?,
-            v: glin(d, g, "{p}.attn_v")?,
+            q: lq,
+            k: lk,
+            v: lv,
             o: glin(d, g, "{p}.attn_output")?,
-            gate: glin(d, g, "{p}.ffn_gate")?,
-            up: glin(d, g, "{p}.ffn_up")?,
+            gate: lg,
+            up: lu,
             down: glin(d, g, "{p}.ffn_down")?,
-            ln1: gvec(d, g, "{p}.attn_norm.weight")?,
-            ln2: gvec(d, g, "{p}.ffn_norm.weight")?,
+            ln1: gvec_opt(d, g, "{p}.attn_norm.weight")?,
+            ln2: gvec_opt(d, g, "{p}.ffn_norm.weight")?,
+            qn: gvec_opt(d, g, "{p}.attn_q_norm.weight")?,
+            kn: gvec_opt(d, g, "{p}.attn_k_norm.weight")?,
+            post1: gvec_opt(d, g, "{p}.post_attention_norm.weight")?,
+            post2: gvec_opt(d, g, "{p}.post_ffw_norm.weight")?,
+            swa: swa_layer[i],
+            rope: layer_rotates(arch, i, swa_layer[i], swa),
         ))
     embed := glin(d, g, "token_embd")?
     mut head := embed
@@ -119,7 +218,7 @@ pub fn load_gguf(path str) Model ! Fail
     if e := g.meta.get("tokenizer.ggml.eos_token_id")
         eos.push(e.i)
     theta := if t := g.meta.get("{arch}.rope.freq_base") then t.f else 10000.0
-    mut inv := [1.0 / theta.pow(2.0 * i.to_float() / hd.to_float()) for i in 0..hd / 2]
+    mut inv := [1.0 / theta.pow(2.0 * i.to_float() / n_rot.to_float()) for i in 0..n_rot / 2]
     # Llama 3's long-context frequencies: llama.cpp's converter writes the
     # factor of each frequency as `rope_freqs.weight`, and divides by it.
     if g.tensors.contains("rope_freqs.weight")
@@ -127,18 +226,50 @@ pub fn load_gguf(path str) Model ! Fail
         if ff.len() != inv.len()
             return Fail(msg: "{path}: rope_freqs.weight has {ff.len()} factors for {inv.len()} frequencies")
         inv = [inv[i] / ff[i] for i in 0..inv.len()]
-    if s := g.meta.get("{arch}.rope.scaling.type")
-        if s.s != "none" and s.s != "" and not g.tensors.contains("rope_freqs.weight")
-            if f := g.meta.get("{arch}.rope.scaling.factor")
-                if f.f != 1.0 and f.f != 0.0
-                    return Fail(msg: "{path}: rope scaling {s.s} is not supported yet")
+    # The sliding-window layers' own frequencies (llama.cpp:
+    # `rope.freq_base_swa`, 10000 for Gemma 3 without it; Gemma 2's are the
+    # others'), unscaled.
+    mut inv_swa := List[float]()
+    if arch == "gemma3" or g.meta.contains("{arch}.rope.freq_base_swa")
+        bs := meta_float(g, "{arch}.rope.freq_base_swa", 10000.0)
+        inv_swa = [1.0 / bs.pow(2.0 * i.to_float() / n_rot.to_float()) for i in 0..n_rot / 2]
+    # LongRoPE (Phi 3's long-context files): llama.cpp divides by the short
+    # factors up to the original context, which is all this program uses,
+    # and scales the rotation by `rope.scaling.attn_factor`.
+    mut mscale := 1.0
+    if g.tensors.contains("rope_factors_short.weight")
+        ff := gvec(d, g, "rope_factors_short.weight")?
+        if ff.len() != inv.len()
+            return Fail(msg: "{path}: rope_factors_short has {ff.len()} factors for {inv.len()} frequencies")
+        inv = [inv[i] / ff[i] for i in 0..inv.len()]
+        mscale = meta_float(g, "{arch}.rope.scaling.attn_factor", 1.0)
+    # Linear scaling: positions divided by the factor, so the frequencies are.
+    mut factor := meta_float(g, "{arch}.rope.scaling.factor", 0.0)
+    if factor == 0.0
+        factor = meta_float(g, "{arch}.rope.scale_linear", 0.0)
+    stype := if s := g.meta.get("{arch}.rope.scaling.type") then s.s else ""
+    if factor != 0.0 and factor != 1.0 and not g.tensors.contains("rope_freqs.weight") and not g.tensors.contains("rope_factors_short.weight")
+        if stype == "linear" or stype == ""
+            inv = [f / factor for f in inv]
+        else
+            return Fail(msg: "{path}: rope scaling {stype} is not supported yet")
+    # The attention's scale: the file's, else Gemma's (llama.cpp: 1 / sqrt of
+    # dim / heads for the 27B models, of the head's width otherwise), else
+    # 1 / sqrt(hd).
+    mut att_scale := meta_float(g, "{arch}.attention.scale", 0.0)
+    if att_scale == 0.0 and gemma
+        big := (arch == "gemma2" and n_layers == 46) or (arch == "gemma3" and n_layers == 62)
+        att_scale = 1.0 / (if big then (dim / heads).to_float() else hd.to_float()).sqrt()
+    # Gemma 2's caps default to llama.cpp's 50 and 30; Gemma 3 has none.
+    att_cap := meta_float(g, "{arch}.attn_logit_softcapping", if arch == "gemma2" then 50.0 else 0.0)
+    fin_cap := meta_float(g, "{arch}.final_logit_softcapping", if arch == "gemma2" then 30.0 else 0.0)
     cfg := Config(
         dim: dim,
         n_layers: n_layers,
         n_heads: heads,
-        n_kv: if k := g.meta.get("{arch}.attention.head_count_kv") then k.i else heads,
+        n_kv: n_kv,
         hd: hd,
-        ffn: meta_int(g, "{arch}.feed_forward_length")?,
+        ffn: ffn,
         vocab: embed.rows,
         eps: if e := g.meta.get("{arch}.attention.layer_norm_rms_epsilon") then e.f else 0.000001,
         theta: theta,
@@ -147,6 +278,16 @@ pub fn load_gguf(path str) Model ! Fail
         eos: eos,
         arch: arch,
         rope_perm: ROPE_NORM_ARCHS.contains(arch),
+        act: if gemma then ACT_GELU_TANH else ACT_SILU,
+        emb_scale: if gemma then dim.to_float().sqrt() else nonzero(meta_float(g, "{arch}.embedding_scale", 1.0)),
+        att_scale: att_scale,
+        att_softcap: att_cap,
+        final_softcap: fin_cap,
+        swa: swa,
+        n_rot: n_rot,
+        rope_mscale: mscale,
+        residual_scale: nonzero(meta_float(g, "{arch}.residual_scale", 1.0)),
+        logit_scale: nonzero(meta_float(g, "{arch}.logit_scale", 1.0)),
     )
     mut model := Model(
         cfg: cfg,
@@ -157,6 +298,7 @@ pub fn load_gguf(path str) Model ! Fail
         head: head,
         norm: gvec(d, g, "output_norm.weight")?,
         inv_freq: inv,
+        inv_swa: inv_swa,
         kv_f16: false,
         act8: false,
         costs: ref new_pass_costs(),
