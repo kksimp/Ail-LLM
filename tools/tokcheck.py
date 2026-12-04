@@ -38,7 +38,8 @@ def ail_prompt(model, path):
 
 
 def llama_ids(model, path, bos):
-    cmd = [os.environ["LLAMA_TOKENIZE"], "-m", model, "-f", path, "--ids", "--log-disable", "--no-escape", "--parse-special"]
+    # Special tokens are parsed by default (llama.cpp b12973 has only --no-parse-special).
+    cmd = [os.environ["LLAMA_TOKENIZE"], "-m", model, "-f", path, "--ids", "--log-disable", "--no-escape"]
     if not bos:
         cmd.append("--no-bos")
     p = subprocess.run(cmd, capture_output=True)
