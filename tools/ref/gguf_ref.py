@@ -242,7 +242,7 @@ class GModel(Model):
             self.rope_on = [bool(w) for w in self.swa]
         else:
             self.rope_on = [True] * self.n_layers
-        get = lambda name: self.cached(path, name, lambda: dequant(data, t[name]))
+        get = lambda name: self.cached(path, data, t[name])
         opt = lambda name: get(name).astype(np.float64) if name in t else None
         self.n_rot = g("rope.dimension_count", self.hd)
         half = self.n_rot // 2
@@ -311,23 +311,30 @@ class GModel(Model):
         self.v = [[] for _ in range(self.n_layers)]
 
     @staticmethod
-    def cached(path, name, make):
-        """A matrix dequantized once to float32 and kept in build/refcache as .npy, then mapped:
-        the OS pages it in and out, so a model's reference needs little committed memory
-        (REF_CACHE=0: in memory as before)."""
-        if os.environ.get("REF_CACHE", "1") == "0":
-            return make()
+    def cached(path, data, info):
+        """A tensor dequantized once to float32 into build/refcache as .npy, a few million
+        weights at a time, then mapped: the OS pages it in and out, so a model's reference
+        needs little committed memory (REF_CACHE=0: in memory as before)."""
+        kind, shape, off = info
+        if os.environ.get("REF_CACHE", "1") == "0" or len(shape) < 2:
+            return dequant(data, info)
         st = os.stat(path)
         d = os.path.join("build", "refcache", f"{os.path.basename(path)}-{st.st_size}-{int(st.st_mtime)}")
-        f = os.path.join(d, name + ".npy")
+        f = os.path.join(d, f"{off}.npy")
         if not os.path.exists(f):
             os.makedirs(d, exist_ok=True)
-            a = np.ascontiguousarray(make(), dtype=np.float32)
-            if a.ndim < 2:
-                return a
-            np.save(f + ".tmp.npy", a)
+            rows, cols = int(np.prod(shape[:-1])), shape[-1]
+            per, size = BLOCK[kind]
+            rb = cols // per * size
+            out = np.lib.format.open_memmap(f + ".tmp.npy", mode="w+", dtype=np.float32, shape=(rows, cols))
+            step = max(1, (1 << 22) // cols)
+            for r in range(0, rows, step):
+                n = min(step, rows - r)
+                out[r:r + n] = dequant(data, (kind, [n, cols], off + r * rb))
+            out.flush()
+            del out
             os.replace(f + ".tmp.npy", f)
-        return np.load(f, mmap_mode="r")
+        return np.load(f, mmap_mode="r").reshape(shape)
 
     def norm(self, x, w, b=None):
         if not self.ln:
