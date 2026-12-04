@@ -29,13 +29,14 @@ GPU, reading the prompt:
 
 | model | file | ail-llm | other engine |
 |---|---|---|---|
-| 1.5B | MLX 4-bit | 327 to 468 | **mlx-lm 621** |
-| 1.5B | Q4_K_M GGUF | 77 to 78 | **llama.cpp 701** |
+| 1.5B | MLX 4-bit | 409 to 489 | **mlx-lm 621** |
+| 1.5B | Q4_K_M GGUF | 316 to 460 | **llama.cpp 701** |
 | 7B | MLX 4-bit | 77 to 82 | **mlx-lm 88 to 90** |
-| 7B | Q4_K_M GGUF | 18 to 19 | **llama.cpp 52 to 117** |
+| 7B | Q4_K_M GGUF | 80 to 84 | llama.cpp 52 to 117 |
 
 ail-llm generates faster on three of the four files and is 5% behind llama.cpp on the 7B
-GGUF file. The other engines read prompts faster on every file.
+GGUF file. The other engines read prompts faster on the 1.5B files and the 7B MLX file; on
+the 7B GGUF file the two ranges overlap.
 
 ## 1.5B model
 
@@ -46,8 +47,8 @@ Qwen2.5-Coder-1.5B-Instruct. ail-llm's GPU rows use `--gpu-token stdh`.
 | GPU | ail-llm | mlx-lm |
 |---|---|---|
 | decode | **96.0 to 96.8** | 83.0 |
-| prompt, 74 tokens | 327 to 356 | **621** (161 tokens) |
-| prompt, 792 tokens | 468 | not measured |
+| prompt, 74 tokens | 409 to 413 | **621** (161 tokens) |
+| prompt, 696 tokens | 488 to 489 | not measured |
 | peak resident memory | 1.9 GB | **1.2 GB** |
 
 ail-llm loads this file in 1.5 s, and its peak footprint (the memory the process owns) is
@@ -58,7 +59,8 @@ ail-llm loads this file in 1.5 s, and its peak footprint (the memory the process
 | GPU | ail-llm | llama.cpp |
 |---|---|---|
 | decode | **77.5 to 79.1** | 74.6 |
-| prompt, 74 tokens | 77 to 78 | **701** (161 tokens) |
+| prompt, 74 tokens | 316 to 335 | **701** (161 tokens) |
+| prompt, 696 tokens | 442 to 460 | not measured |
 | peak resident memory | **1.04 GB** | 2.1 GB |
 
 | CPU only | ail-llm, exact | ail-llm, `--act 8` | llama.cpp |
@@ -100,12 +102,15 @@ GB). ail-llm's start is still slow: 11 to 16 s copying the matrices AIL stores i
 (q, k and v; gate and up), the rest compiling its GPU plan and checking the device against
 the CPU while the machine swaps.
 
+A memory mode, `AIL_LLM_GPU_PARTS=1`, maps those stacked matrices too: footprint 0.64 GB,
+load 16 to 17 s, decode 2 to 4% slower (19.9 to 22.2).
+
 ### 7B against llama.cpp (Q4_K_M GGUF file)
 
 | GPU | ail-llm | llama.cpp |
 |---|---|---|
 | decode | 18.8 | **19.8 to 19.9** |
-| prompt | 18 to 19 (74 tokens) | **52 to 117** (53 tokens, its own chat template) |
+| prompt | 80 to 84 (74 tokens) | 52 to 117 (53 tokens, its own chat template) |
 | whole run, start to last token | 26 to 28 s | **4.5 to 17 s** |
 | peak memory footprint | **0.27 GB** | 0.33 GB |
 
@@ -117,10 +122,10 @@ prompt 5.0, 166 MB owned. `--act 8` does not fit in 8 GB at this size.
 
 ## Where it is behind
 
-- **Prompts on the GPU.** ail-llm reads a prompt at 327 to 468 tok/s on the MLX file, where
-  mlx-lm reads 621 and llama.cpp 701. Short prompts are slowest: a batch of 9 to 31 tokens
-  costs as much as 32. On GGUF files the GPU still reads the prompt one token a step, at
-  decode speed. Both wait on AIL ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
+- **Prompts on the GPU.** ail-llm reads a 1.5B prompt at 409 to 489 tok/s on the MLX file
+  and 316 to 460 on the GGUF file, where mlx-lm reads 621 and llama.cpp 701. Short prompts
+  are slowest, since a short checked pass still costs about 33 ms
+  ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
 - **Starting a 7B model.** 26 to 28 s on the GGUF file and 42 to 47 s to load the aligned MLX file,
   against 5 to 17 s for the other engines. The MLX file's stacked matrices are still copied to the
   device ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).

@@ -63,6 +63,18 @@ footprint 266 and 267 MB (4,893). llama.cpp 1.0.0 `-ngl 99` beside it: decode 19
 prompt 51.7 and 117.0 (53 tokens), load 1.03 and 0.45 s, whole run 17.2 and 4.5 s, footprint
 329 and 337 MB.
 
+1afdea7 (AIL 39acac4c, kksimp/ail main with PRs 2161, 2162 and 2168: small GPU prompt
+batches, GGUF K-quant blocks in the GPU Prefiller, stacked MLX matrices as mapped parts) is
+the Mac run of 2026-12-04 (1:23 to 1:27 AM ET), no gate or AIL build, load under 3, two runs
+each beside main 3464a56 on AIL eae20bf9b; the same tokens on every path. `stdh`, -n 128:
+Q4_K_M GGUF 1.5B prompt 316.2 and 334.8 tok/s at 74 tokens (73.9 and 75.1, a step a token),
+441.9 and 460.0 at 696 (73.8 and 74.6), decode level (70.5 to 74.6 against 72.0 to 75.1).
+MLX 1.5B (aligned) prompt 408.8 and 413.4 at 74 (355.8 twice), 487.7 and 489.5 at 696 (472.2
+and 474.8), decode level (93.6 to 94.8 at 74). `AIL_LLM_GPU_PARTS=1` on the MLX 1.5B: upload
+16 ms, decode 91.9 (94.8 without). 7B with the same AIL code (AIL PR 2168's tree, 2026-12-03,
+quiet Mac): GGUF prompt 80 to 84 (18); MLX aligned with `AIL_LLM_GPU_PARTS=1` load 16 to 17 s,
+footprint 0.64 GB (3.05), decode 19.9 to 22.2 (22.3 to 22.8 without).
+
 a33f871 (AIL eae20bf9b, the code of seed `seed-2026.12.03a`: the float batched product of
 std.gpu.55 in the float forms' prompt, the matrices from the mapped file, std.gpu.54; main
 e3c5a3b's CPU code) is the Mac run of 2026-12-03 (11:28 to 11:50 AM ET), no gate, load under
