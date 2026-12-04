@@ -40,12 +40,20 @@ S_DOWN := 11
 S_HPACK := 12
 S_HEAD := 13
 
-## The bytes of weights, scales and biases one product of `m` reads.
+## The bytes of weights, scales and biases one product of `m` reads: an
+## MLX layer's packed weights and its scales and biases, a GGUF layer's
+## blocks.
 fn qlin_bytes(m QLin) int
+    if m.fmt != FMT_MLX
+        if is_kfmt(m.fmt)
+            return m.rows * (m.cols / 256) * kblock_bytes(m.fmt)
+        return m.rows * (m.cols / GBLOCK) * gblock_bytes(m.fmt)
     m.rows * (m.cols * m.bits / 8 + 4 * (m.cols / m.group))
 
-## `ms` times `x` as `matvecs` runs it for MLX layers, with the packing
-## timed apart from the products (stage `s`).
+## `ms` times `x` as `matvecs` runs it, with the packing timed apart from
+## the products (stage `s`). Where `matvecs` runs each matrix on its own
+## (`--accel`, or a GGUF file's mixed formats), the same, all of it as stage
+## `s`.
 fn timed_matvecs(
     m Model,
     ms List[QLin],
@@ -56,7 +64,37 @@ fn timed_matvecs(
 ) List[List[float]]
     mut t := time.mono_ns()
     m0 := ms[0]
-    xs := group_sums(x, m0.group)
+    whole := m0.accel and ms.any(|q| q.rows >= ACCEL_MIN)
+    mixed := ms.len() > 1 and ms.any(|q| q.fmt != m0.fmt)
+    if mixed and not whole and ms.all(|q| q.fmt != FMT_MLX)
+        # `gmixed_matvecs` in its stages.
+        mut ps := List[GPack]()
+        for i in 0..ms.len()
+            mut j := 0
+            while j < i and not same_gpack(ms[j], ms[i])
+                j += 1
+            if j < i
+                ps.push(ps[j])
+            else
+                ps.push(pack(x, ms[i]).pg)
+        t = lap(mut ns, sp, t)
+        mut total := 0
+        for q in ms
+            total += q.rows
+        rs := task_rows(m0, total)
+        steps := (total + rs - 1) / rs
+        parts := [
+            gstack_rows(m.d, ms, m.bf, i * rs, total.min((i + 1) * rs), ps) par
+            for i in 0..steps
+        ]
+        out := split_1(parts, ms)
+        _ := lap(mut ns, s, t)
+        return out
+    if whole or mixed
+        out := matvecs(m.d, ms, m.bf, x)
+        _ := lap(mut ns, s, t)
+        return out
+    xs := if m0.fmt == FMT_MLX then group_sums(x, m0.group) else []
     p := pack(x, m0)
     t = lap(mut ns, sp, t)
     mut total := 0
@@ -66,8 +104,9 @@ fn timed_matvecs(
     _ := lap(mut ns, s, t)
     out
 
-## `layer_fwd` with every stage timed into `ns` (MLX 4-bit layers, the
-## split MLP: the same calls, so the same bits; `stage_step` checks).
+## `layer_fwd` with every stage timed into `ns`: the same calls, so the same
+## bits (`stage_step` checks). A fused MLP (`mlp_fusable`) is one stage,
+## gate,up, with swiglu and down in it.
 fn stage_layer(
     m Model,
     l Layer,
@@ -195,35 +234,59 @@ pub fn bench_stages(m Model, reps int, ids List[int], pick bool) List[str]
         sum += v
         lines.push("  {TOKEN_STAGES[s]}: {v / 1000}")
     lines.push("  sum of stages {sum / 1000}; timed step {median_of(whole) / 1000}; plain step {median_of(plain) / 1000}; cpu {cpu * 1000 / reps} us a step; voluntary switches {ctx / reps} a step")
-    # Bytes a token reads and the rate of each kind.
+    # Bytes a token reads and the rate of each kind, summed over the layers
+    # (a GGUF file's layers may differ in format); the cache rate is layer 0's.
     l := m.layers[0]
-    nl := m.cfg.n_layers
+    fused := mlp_fusable(m, l)
     kinds := [[l.q, l.k, l.v], [l.o], [l.gate, l.up], [l.down], [m.head]]
-    names := ["q,k,v", "o", "gate,up", "down", "head (full)"]
+    names := [
+        "q,k,v",
+        "o",
+        if fused then "gate,up,down (fused)" else "gate,up",
+        "down",
+        "head (full)",
+    ]
     stg := [S_QKV, S_O, S_GU, S_DOWN, S_HEAD]
     x := [(0.37 * i.to_float()).sin() * (1.0 + (i % 7).to_float()) for i in 0..m.cfg.dim]
     a := [(0.11 * i.to_float()).cos() for i in 0..m.cfg.ffn]
     mut tb := 0
     lines.push("product kind: bytes a token; in the step us and GB/s; layer 0 repeated (in cache) us and GB/s")
     for k in 0..kinds.len()
+        if k == 3 and fused
+            continue
         ms := kinds[k]
-        mut b := 0
+        mut b0 := 0
         for q in ms
-            b += qlin_bytes(q)
-        per := if k == 4 then 1 else nl
-        tb += b * per
+            b0 += qlin_bytes(q)
+        if k == 2 and fused
+            b0 += qlin_bytes(l.down)
+        mut b := b0
+        if k < 4
+            b = 0
+            for ly in m.layers
+                lk := [[ly.q, ly.k, ly.v], [ly.o], [ly.gate, ly.up], [ly.down]][k]
+                for q in lk
+                    b += qlin_bytes(q)
+                if k == 2 and fused
+                    b += qlin_bytes(ly.down)
+        tb += b
+        n := if k == 4 then 1 else m.cfg.n_layers
         inp := if k == 3 then a else x
         mut best := 1000000000000
         for _r in 0..reps
             t0 := time.mono_ns()
-            y := matvecs(m.d, ms, m.bf, inp)
-            if y.len() > 0
+            mut got := 0
+            if k == 2 and fused
+                got = mlp_fused(m, l, x).len()
+            else
+                got = matvecs(m.d, ms, m.bf, inp)[0].len()
+            if got > 0
                 best = best.min(time.mono_ns() - t0)
         st := median_of(all[stg[k]])
-        mut line := "  {names[k]}: {b * per / 1000000} MB"
+        mut line := "  {names[k]}: {b / 1000000} MB"
         if not (k == 4 and pick)
-            line = "{line}; step {st / 1000} us, {b * per / st.max(1)} GB/s"
-        lines.push("{line}; cache {best * per / 1000} us, {b / best.max(1)} GB/s")
+            line = "{line}; step {st / 1000} us, {b / st.max(1)} GB/s"
+        lines.push("{line}; cache {best * n / 1000} us, {b0 / best.max(1)} GB/s")
     lines.push("weights a token reads: {tb / 1000000} MB (the head once, full)")
     lines
 
