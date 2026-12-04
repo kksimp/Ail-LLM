@@ -204,10 +204,15 @@ def dir_meta(path):
 
 
 def py_chat(meta, msgs):
+    if not meta["template"]:
+        return "ERROR: no chat template"
     v = {"messages": msgs, "add_generation_prompt": True, "bos_token": meta["bos"], "eos_token": meta["eos"]}
+    needle = "<System Needle>"
+    probe = py_render(meta["template"], dict(v, messages=[{"role": "system", "content": needle}, {"role": "user", "content": "Hey"}]))
     out = py_render(meta["template"], v)
-    if out.startswith("ERROR") and any(m["role"] == "system" for m in msgs):
-        # The template has no system role: the system text goes before the first user message's.
+    if needle not in probe and any(m["role"] == "system" for m in msgs):
+        # The template has no system role (llama.cpp's supports_system_role probe): the system text
+        # goes before the first user message's.
         merged, pending = [], ""
         for m in msgs:
             if m["role"] == "system":
@@ -232,11 +237,14 @@ class Server:
         self.p = subprocess.Popen([exe, "-m", model, "--jinja", "--port", str(port), "-c", "512", "-ngl", "0"],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(240):
+            if self.p.poll() is not None:
+                break
             try:
                 urllib.request.urlopen(self.url + "/health", timeout=1)
                 return
             except Exception:  # noqa: BLE001
                 time.sleep(0.5)
+        self.close()
         raise RuntimeError("llama-server did not start")
 
     def render(self, msgs):
@@ -273,7 +281,13 @@ def main():
     server_exe = os.environ.get("LLAMA_SERVER", "")
     for i, model in enumerate(sys.argv[2:]):
         meta = gguf_meta(model) if model.endswith(".gguf") else dir_meta(model)
-        srv = Server(server_exe, model, 18080 + i) if server_exe and model.endswith(".gguf") else None
+        srv = None
+        if server_exe and model.endswith(".gguf"):
+            try:
+                srv = Server(server_exe, model, 18080 + i)
+            except RuntimeError:
+                # A model llama.cpp cannot load (an encoder-decoder, say) is compared with jinja2 only.
+                print(f"--  {os.path.basename(model)}: llama-server did not start; jinja2 only")
         try:
             for cname, msgs in CONVERSATIONS:
                 mp = os.path.join(tmp, "m.json")
