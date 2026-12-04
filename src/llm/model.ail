@@ -25,6 +25,31 @@ pub struct Config
     ## its rotation): `unperm` puts them back in Hugging Face's order after the
     ## products, so every path rotates halves (`v.rope`) as for other models.
     pub rope_perm bool = false
+    ## The MLP's activation of the gate: `ACT_SILU` (SwiGLU) or
+    ## `ACT_GELU_TANH` (GeGLU with the tanh form, Gemma).
+    pub act int = 0
+    ## The embedding rows times this (Gemma: the square root of `dim`).
+    pub emb_scale float = 1.0
+    ## The attention scores' scale; 0.0 for 1 / sqrt(hd).
+    pub att_scale float = 0.0
+    ## Soft caps, `c * tanh(x / c)`, of the attention scores and of the
+    ## output logits (Gemma 2); 0.0 for none.
+    pub att_softcap float = 0.0
+    pub final_softcap float = 0.0
+    ## The output of each layer's attention and MLP times this before it
+    ## joins the residual (Granite); 1.0 for none.
+    pub residual_scale float = 1.0
+    ## The logits divided by this (Granite's `logit_scale`); 1.0 for none.
+    pub logit_scale float = 1.0
+    ## The features of a head that rotate (the first `n_rot`, in halves);
+    ## 0 for all of them.
+    pub n_rot int = 0
+    ## The rotation's cosines and sines times this (LongRoPE's attention
+    ## factor); 1.0 for none.
+    pub rope_mscale float = 1.0
+    ## The sliding window of the layers that have one (`Layer.swa`): a query
+    ## attends to the last `swa` positions, itself included; 0 for none.
+    pub swa int = 0
 
 struct Layer
     q QLin
@@ -36,6 +61,24 @@ struct Layer
     down QLin
     ln1 List[float]
     ln2 List[float]
+    ## Per-head RMSNorm weights of the queries and the keys (Qwen 3, Gemma
+    ## 3), applied before the rotation; empty for none.
+    qn List[float] = []
+    kn List[float] = []
+    ## Norms of the attention's and the MLP's outputs before they are added
+    ## to the residual (Gemma 2 and 3); empty for none.
+    post1 List[float] = []
+    post2 List[float] = []
+    ## The layer attends through the sliding window (`Config.swa`), and
+    ## rotates with `Model.inv_swa` where that is not empty.
+    swa bool = false
+    ## The layer rotates its queries and keys; false for the layers without
+    ## positions (SmolLM 3's every fourth, EXAONE 4's global ones).
+    rope bool = true
+
+## The gate's activations (`Config.act`).
+pub ACT_SILU := 0
+pub ACT_GELU_TANH := 1
 
 pub struct Model
     pub cfg Config
@@ -46,6 +89,9 @@ pub struct Model
     head QLin
     norm List[float]
     inv_freq List[float]
+    ## The rotation frequencies of the sliding-window layers where they
+    ## differ (Gemma 3's local layers); empty for `inv_freq`.
+    inv_swa List[float] = []
     ## The half-precision KV cache (the programs' default; `--kv f64` turns it
     ## off): keys and values are kept in half precision, a quarter of the
     ## bytes. Its numbers are its own: the same on every machine and for a
@@ -786,6 +832,8 @@ pub fn shape_from_env(mut m Model)
 fn mlp_fusable(m Model, l Layer) bool
     g := l.gate
     dn := l.down
+    if m.cfg.act != ACT_SILU
+        return false
     if g.fmt != FMT_MLX
         # A GGUF MLP: `gmlp`.
         return m.fuse and gmlp_ok(g, l.up, dn)
@@ -907,8 +955,28 @@ fn rope(mut v List[float], nh int, hd int, cs List[float], sn List[float])
 ## file has llama.cpp's (`Config.rope_perm`).
 fn rope_qk(cfg Config, mut v List[float], nh int, cs List[float], sn List[float])
     if cfg.rope_perm
-        v = unperm(v, nh, cfg.hd)
+        v = unperm(v, nh, cfg.hd, cfg.n_rot)
+    if cfg.rope_mscale != 1.0
+        ms := cfg.rope_mscale
+        rope_part(mut v, nh, cfg.hd, cfg.n_rot, [c * ms for c in cs], [x * ms for x in sn])
+        return
+    if cfg.n_rot != 0 and cfg.n_rot != cfg.hd
+        rope_part(mut v, nh, cfg.hd, cfg.n_rot, cs, sn)
+        return
     v.rope(nh, cfg.hd, cs, sn)
+
+## `v.rope` on the first `nr` features of each of the `nh` heads of `hd`
+## (all when `nr` is 0): `a` at `b + i` and `c` at `b + i + nr / 2` turn by
+## the angle of frequency `i`; the other features stay.
+fn rope_part(mut v List[float], nh int, hd int, nr int, cs List[float], sn List[float])
+    half := (if nr == 0 then hd else nr) / 2
+    for h in 0..nh
+        b := h * hd
+        for i in 0..half
+            a := v[b + i]
+            c := v[b + i + half]
+            v[b + i] = a * cs[i] - c * sn[i]
+            v[b + i + half] = c * cs[i] + a * sn[i]
 
 ## `s`, or `none` when it is empty.
 fn nonempty(s str) str?
@@ -919,15 +987,73 @@ fn nonempty(s str) str?
 ## run the plain decoder only, and a model that needs more stays on the CPU
 ## rather than give other numbers.
 pub fn arch_device_note(m Model) str
-    if m.cfg.rope_perm
-        return "architecture {m.cfg.arch} (llama.cpp's rotation order) runs on the CPU only for now"
+    if not arch_plain(m)
+        return "architecture {m.cfg.arch} runs on the CPU only for now"
     ""
 
-## The `nh` heads of `hd` numbers of `v` from llama.cpp's GGUF order (number
-## `2 * i + j` of a head) to Hugging Face's (`j * hd / 2 + i`), and the
-## numbers past them as they are.
-fn unperm(v List[float], nh int, hd int) List[float]
-    half := hd / 2
+## Whether `m` is the plain decoder that every path runs: SwiGLU, no
+## rotation order to undo, no scales, caps, windows or extra norms.
+pub fn arch_plain(m Model) bool
+    not m.cfg.rope_perm and m.cfg.emb_scale == 1.0 and arch_blocks(m)
+
+## Whether the prompt blocks (prefill.ail) run `m`: the plain decoder, or
+## one whose only difference is llama.cpp's rotation order, an embedding
+## scale or both. Other models feed their prompts in passes
+## (`steps_hidden`), which run every option.
+pub fn arch_blocks(m Model) bool
+    c := m.cfg
+    l := m.layers[0]
+    c.act == ACT_SILU
+        and (c.n_rot == 0 or c.n_rot == c.hd)
+        and c.rope_mscale == 1.0
+        and c.residual_scale == 1.0
+        and c.logit_scale == 1.0
+        and m.layers.all(|ly| ly.rope and not ly.ln1.is_empty() and not ly.ln2.is_empty())
+        and c.att_scale == 0.0
+        and c.att_softcap == 0.0
+        and c.final_softcap == 0.0
+        and c.swa == 0
+        and l.qn.is_empty()
+        and l.post1.is_empty()
+        and m.inv_swa.is_empty()
+
+## How one layer's attention weighs its keys: the scores are `scale` times
+## the dot product, then `cap * tanh(s / cap)` where `cap` is not 0, and
+## only the positions from `from` on are attended (a sliding window).
+pub struct AttOpt
+    scale float
+    cap float
+    from int
+
+## The options of the plain decoder, heads of `hd`.
+fn att_plain(hd int) AttOpt
+    AttOpt(scale: 1.0 / hd.to_float().sqrt(), cap: 0.0, from: 0)
+
+## The options of layer `l` of `cfg` for a query that attends to positions
+## `0..n`.
+fn att_opt(cfg Config, l Layer, n int) AttOpt
+    AttOpt(
+        scale: if cfg.att_scale > 0.0 then cfg.att_scale else 1.0 / cfg.hd.to_float().sqrt(),
+        cap: cfg.att_softcap,
+        from: if l.swa and cfg.swa > 0 then (n - cfg.swa).max(0) else 0,
+    )
+
+## `ao`'s cap and window on the scores `sc[b..b + n]` of positions `0..n`.
+fn shape_scores(mut sc List[float], b int, n int, ao AttOpt)
+    if ao.cap == 0.0 and ao.from == 0
+        return
+    for t in 0..n
+        if t < ao.from
+            sc[b + t] = -float.INF
+        elif ao.cap != 0.0
+            sc[b + t] = ao.cap * (sc[b + t] / ao.cap).tanh()
+
+## The `nh` heads of `hd` numbers of `v` from llama.cpp's GGUF order for
+## its rotation of the first `nr` features (number `2 * i + j` of a head,
+## `i` below `nr / 2`) to Hugging Face's (`j * nr / 2 + i`); the features
+## past `nr` and the numbers past the heads stay.
+fn unperm(v List[float], nh int, hd int, nr int) List[float]
+    half := (if nr == 0 then hd else nr) / 2
     mut out := v
     for h in 0..nh
         b := h * hd
@@ -1027,9 +1153,10 @@ fn heads16(
     rep int,
     nkv int,
     hd int,
+    ao AttOpt,
 ) List[float]
     kvh := h0 / rep
-    scale := 1.0 / hd.to_float().sqrt()
+    scale := ao.scale
     nb := (n + KV_BLOCK - 1) / KV_BLOCK
     w := nb * KV_BLOCK
     mut sc := List[float]()
@@ -1058,6 +1185,8 @@ fn heads16(
             for r in 0..cnt
                 for t in 0..nj
                     sc[r * w + j * KV_BLOCK + t] = tmp[r * nj + t]
+    for r in 0..cnt
+        shape_scores(mut sc, r * w, n, ao)
     sc.softmax_rows(w)
     mut out := [0.0 for _i in 0..cnt * hd]
     for j in 0..nb
@@ -1089,13 +1218,14 @@ fn att_task(
     nh int,
     nkv int,
     hd int,
+    ao AttOpt,
 ) List[float]
     rep := nh / nkv
     if att_kernels(bs)
         per := (rep + g - 1) / g
         p := g * (k % per)
-        return heads16(q, bs, n, k / per * rep + p, g.min(rep - p), rep, nkv, hd)
-    head_out(q, bs, n, k, rep, nkv, hd)
+        return heads16(q, bs, n, k / per * rep + p, g.min(rep - p), rep, nkv, hd, ao)
+    head_out(q, bs, n, k, rep, nkv, hd, ao)
 
 ## Heads a task of one decode step from 128 positions. A step has few tasks
 ## to spread over the pool: one head a task measured level with or faster than
@@ -1106,14 +1236,26 @@ STEP_TASK_HEADS := 1
 ## The attention of query `q` (`nh` heads of `hd`) over positions `0..n` of a
 ## layer's cache, the heads' outputs in turn.
 fn attention(q List[float], bs List[ref KvBlock], n int, nh int, nkv int, hd int) List[float]
+    attention_ao(q, bs, n, nh, nkv, hd, att_plain(hd))
+
+## `attention` with the options `ao` (`att_opt`).
+fn attention_ao(
+    q List[float],
+    bs List[ref KvBlock],
+    n int,
+    nh int,
+    nkv int,
+    hd int,
+    ao AttOpt,
+) List[float]
     # Below about 128 positions a pool dispatch costs more than the heads.
     if n < 128
         if att_kernels(bs)
             rep := nh / nkv
-            return [heads16(q, bs, n, g * rep, rep, rep, nkv, hd) for g in 0..nkv].flatten()
-        return [att_task(q, bs, n, k, 1, nh, nkv, hd) for k in 0..nh].flatten()
+            return [heads16(q, bs, n, g * rep, rep, rep, nkv, hd, ao) for g in 0..nkv].flatten()
+        return [att_task(q, bs, n, k, 1, nh, nkv, hd, ao) for k in 0..nh].flatten()
     g := STEP_TASK_HEADS
-    [att_task(q, bs, n, k, g, nh, nkv, hd) par for k in 0..att_tasks(bs, nh, nkv, g)].flatten()
+    [att_task(q, bs, n, k, g, nh, nkv, hd, ao) par for k in 0..att_tasks(bs, nh, nkv, g)].flatten()
 
 ## Heads a task of a pass's attention (`layer_fwd_multi`): its tokens give
 ## the pool tasks enough.
@@ -1125,11 +1267,20 @@ ATT_KERNELS := true
 
 ## One query head's attention over positions `0..n` (`head_out8` for an
 ## 8-bit cache).
-fn head_out(q List[float], bs List[ref KvBlock], n int, h int, rep int, nkv int, hd int) List[float]
+fn head_out(
+    q List[float],
+    bs List[ref KvBlock],
+    n int,
+    h int,
+    rep int,
+    nkv int,
+    hd int,
+    ao AttOpt,
+) List[float]
     if bs[0].vi.len() > 0
-        return head_out8(q, bs, n, h, rep, nkv, hd)
+        return head_out8(q, bs, n, h, rep, nkv, hd, ao)
     kvh := h / rep
-    scale := 1.0 / hd.to_float().sqrt()
+    scale := ao.scale
     qb := h * hd
     nb := (n + KV_BLOCK - 1) / KV_BLOCK
     f16 := bs[0].vh.len() > 0
@@ -1160,6 +1311,7 @@ fn head_out(q List[float], bs List[ref KvBlock], n int, h int, rep int, nkv int,
                 hd,
                 scale,
             )
+    shape_scores(mut sc, 0, n, ao)
     mut mx := -1.0e300
     for s in sc
         if s > mx
@@ -1198,6 +1350,63 @@ ACT_PARTS := 8
 fn swiglu(g List[float], u List[float], a int, b int) List[float]
     g.silu_mul(u, a, b)
 
+## The gated activation of `cfg` (`Config.act`) for features `a` to `b - 1`:
+## `act(g) * u`.
+fn act_mul(cfg Config, g List[float], u List[float], a int, b int) List[float]
+    if cfg.act == ACT_SILU
+        return g.silu_mul(u, a, b)
+    [gelu_tanh(g[i]) * u[i] for i in a..b]
+
+## GELU in its tanh form, as llama.cpp and PyTorch's `gelu_pytorch_tanh`
+## write it.
+fn gelu_tanh(x float) float
+    0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh())
+
+## The rotation tables of layer `l` at position `pos`: `cs` and `sn` (from
+## `Model.inv_freq`), or those of `Model.inv_swa` for a sliding-window layer
+## where the model has its own frequencies for them.
+fn layer_rot(m Model, l Layer, pos int, cs List[float], sn List[float])(List[float], List[float])
+    if not l.swa or m.inv_swa.is_empty()
+        return (cs, sn)
+    p := pos.to_float()
+    ([(p * f).cos() for f in m.inv_swa], [(p * f).sin() for f in m.inv_swa])
+
+## The queries or keys `v` (`nh` heads) of layer `l` ready for attention:
+## each head's RMSNorm where the layer has one (`nw`, `Layer.qn` or `kn`, in
+## the file's order), then `rope_qk`.
+fn qk_ready(m Model, l Layer, mut v List[float], nh int, nw List[float], cs List[float], sn List[float])
+    cfg := m.cfg
+    hd := cfg.hd
+    if nw.len() == nh * hd and nh > 1
+        # One norm over every head together (OLMo 2).
+        mut out := rms(v[..nh * hd], nw, cfg.eps)
+        out.extend(v[nh * hd..])
+        v = out
+    elif not nw.is_empty()
+        mut out := List[float]()
+        for h in 0..nh
+            out.extend(rms(v[h * hd..(h + 1) * hd], nw, cfg.eps))
+        out.extend(v[nh * hd..])
+        v = out
+    if l.rope
+        rope_qk(cfg, mut v, nh, cs, sn)
+    elif cfg.rope_perm
+        # No rotation in this layer (`Layer.rope`), but the order of the
+        # others, so that every layer's heads read alike.
+        v = unperm(v, nh, hd, cfg.n_rot)
+
+## `o`, the output of a layer's attention or MLP, through its norm `w` (the
+## layer's `post1` or `post2`) where it has one.
+fn post_norm(m Model, o List[float], w List[float]) List[float]
+    y := if w.is_empty() then o else rms(o[..m.cfg.dim], w, m.cfg.eps)
+    rs := m.cfg.residual_scale
+    if rs == 1.0 then y else [v * rs for v in y]
+
+## `x` through a layer's norm `w` before attention or the MLP; `x` itself
+## where the layer has none there (OLMo 2 and EXAONE 4 norm only after).
+fn pre_norm(m Model, x List[float], w List[float]) List[float]
+    if w.is_empty() then x else rms(x, w, m.cfg.eps)
+
 fn layer_fwd(
     m Model,
     l Layer,
@@ -1208,36 +1417,49 @@ fn layer_fwd(
     sn List[float],
 ) List[float]
     cfg := m.cfg
-    h := rms(x, l.ln1, cfg.eps)
+    h := pre_norm(m, x, l.ln1)
     qkv := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
     mut q := qkv[0]
     mut k := qkv[1]
     v := qkv[2]
-    rope_qk(cfg, mut q, cfg.n_heads, cs, sn)
-    rope_qk(cfg, mut k, cfg.n_kv, cs, sn)
+    lc, ls := layer_rot(m, l, pos, cs, sn)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
     kv_add1(mut kv, k, v, m)
-    att := attention(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd)
-    o := matvec(m.d, l.o, m.bf, fit(att, l.o.cols))
+    att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
+    o := post_norm(m, matvec(m.d, l.o, m.bf, fit(att, l.o.cols)), l.post1)
     x2 := [x[i] + o[i] for i in 0..cfg.dim]
-    h2 := rms(x2, l.ln2, cfg.eps)
+    h2 := pre_norm(m, x2, l.ln2)
     if mlp_fusable(m, l)
-        dn := mlp_fused(m, l, h2)
+        dn := post_norm(m, mlp_fused(m, l, h2), l.post2)
         return [x2[i] + dn[i] for i in 0..cfg.dim]
     gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
     g := gu[0]
     u := gu[1]
     a := [
-        swiglu(g, u, c * cfg.ffn / ACT_PARTS, (c + 1) * cfg.ffn / ACT_PARTS) par
+        act_mul(cfg, g, u, c * cfg.ffn / ACT_PARTS, (c + 1) * cfg.ffn / ACT_PARTS) par
         for c in 0..ACT_PARTS
     ].flatten()
-    dn := matvec(m.d, l.down, m.bf, a)
+    dn := post_norm(m, matvec(m.d, l.down, m.bf, a), l.post2)
     [x2[i] + dn[i] for i in 0..cfg.dim]
 
 ## Token `tok`'s embedding: `dim` numbers (a padded table's row cut,
 ## `pad_groups`).
 pub fn embed_row(m Model, tok int) List[float]
-    x := dequant_row(m.d, m.embed, m.bf, tok)
+    x := scale_emb(m, dequant_row(m.d, m.embed, m.bf, tok))
     if x.len() > m.cfg.dim then x[..m.cfg.dim] else x
+
+## An embedding row times the model's `emb_scale`.
+fn scale_emb(m Model, x List[float]) List[float]
+    s := m.cfg.emb_scale
+    if s == 1.0 then x else [v * s for v in x]
+
+## Logits through the model's final soft cap (`Config.final_softcap`).
+fn cap_logits(m Model, y0 List[float]) List[float]
+    ls := m.cfg.logit_scale
+    y := if ls == 1.0 then y0 else [v / ls for v in y0]
+    c := m.cfg.final_softcap
+    if c == 0.0 then y else [c * (v / c).tanh() for v in y]
 
 ## Feeds token `tok` at position `c.pos` and returns its last hidden state,
 ## which `head_logits` turns into the next token's logits.
@@ -1323,7 +1545,7 @@ fn layer_fwd_multi(
     cfg := m.cfg
     nt := xs.len()
     mut t := clock(ns)
-    hs := [rms(x, l.ln1, cfg.eps) for x in xs]
+    hs := [pre_norm(m, x, l.ln1) for x in xs]
     t = lap(mut ns, ST_NORM, t)
     qkv := matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns)
     t = clock(ns)
@@ -1331,8 +1553,9 @@ fn layer_fwd_multi(
     mut ks := qkv[1]
     mut work := 0
     for j in 0..nt
-        rope_qk(cfg, mut qs[j], cfg.n_heads, cs[j], sn[j])
-        rope_qk(cfg, mut ks[j], cfg.n_kv, cs[j], sn[j])
+        lc, ls := layer_rot(m, l, at[j], cs[j], sn[j])
+        qk_ready(m, l, mut qs[j], cfg.n_heads, l.qn, lc, ls)
+        qk_ready(m, l, mut ks[j], cfg.n_kv, l.kn, lc, ls)
         work += at[j] + 1
     t = lap(mut ns, ST_ROPE, t)
     # Each stream's tokens at once: a half-precision block is built once for
@@ -1362,20 +1585,25 @@ fn layer_fwd_multi(
                 nh,
                 nkv,
                 hd,
+                att_opt(cfg, l, at[j / tk] + 1),
             ) par
             for j in 0..nt * tk
         ]
         [heads[j * tk..(j + 1) * tk].flatten() for j in 0..nt]
     else
-        [attention(qs[j], caches[owner[j]].kv[li], at[j] + 1, nh, nkv, hd) for j in 0..nt]
+        [
+            attention_ao(qs[j], caches[owner[j]].kv[li], at[j] + 1, nh, nkv, hd, att_opt(cfg, l, at[j] + 1))
+            for j in 0..nt
+        ]
     t = lap(mut ns, ST_ATT, t)
-    os := matvecs_k_ns(m.d, [l.o], m.bf, [fit(a, l.o.cols) for a in atts], mut ns)[0]
+    os := [post_norm(m, o, l.post1) for o in matvecs_k_ns(m.d, [l.o], m.bf, [fit(a, l.o.cols) for a in atts], mut ns)[0]]
     t = clock(ns)
     x2 := [[xs[j][i] + os[j][i] for i in 0..cfg.dim] for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
-    h2 := [rms(x, l.ln2, cfg.eps) for x in x2]
+    h2 := [pre_norm(m, x, l.ln2) for x in x2]
     t = lap(mut ns, ST_NORM, t)
-    dn := if mlp_k_ok(l, nt) then mlp_k(m, l, h2, mut ns) else mlp_split(m, l, h2, mut ns)
+    dn0 := if mlp_k_ok(l, nt) and cfg.act == ACT_SILU then mlp_k(m, l, h2, mut ns) else mlp_split(m, l, h2, mut ns)
+    dn := [post_norm(m, y, l.post2) for y in dn0]
     t = clock(ns)
     out := [[x2[j][i] + dn[j][i] for i in 0..cfg.dim] for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
@@ -1389,7 +1617,8 @@ fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List
     gu := matvecs_k_ns(m.d, [l.gate, l.up], m.bf, h2, mut ns)
     mut t := clock(ns)
     parts := [
-        swiglu(
+        act_mul(
+            cfg,
             gu[0][j / ACT_PARTS],
             gu[1][j / ACT_PARTS],
             (j % ACT_PARTS) * cfg.ffn / ACT_PARTS,
@@ -1531,6 +1760,9 @@ fn steps_streams_ns(
 ## With the head on the GPU (`--gpu-head`) a failed dispatch runs it on the
 ## CPU instead.
 pub fn head_logits(m Model, x List[float]) List[float]
+    cap_logits(m, head_logits_raw(m, x))
+
+fn head_logits_raw(m Model, x List[float]) List[float]
     xn := rms(x, m.norm, m.cfg.eps)
     if dh := m.dhead
         return dhead(dh, m.d, m.head, m.bf, xn) else matvec(m.d, m.head, m.bf, xn)
@@ -1546,7 +1778,7 @@ pub fn heads_logits(m Model, hs List[List[float]]) List[List[float]]
     if m.q6_fast
         # One token at a time (`set_q6_fast`).
         return [head_logits(m, x) for x in hs]
-    matvecs_k(m.d, [m.head], m.bf, [rms(x, m.norm, m.cfg.eps) for x in hs])[0]
+    [cap_logits(m, y) for y in matvecs_k(m.d, [m.head], m.bf, [rms(x, m.norm, m.cfg.eps) for x in hs])[0]]
 
 ## Feeds token `tok` at position `c.pos` and returns the next token's logits.
 pub fn step(m Model, mut c Cache, tok int) List[float]

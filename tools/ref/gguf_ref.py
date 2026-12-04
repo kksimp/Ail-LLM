@@ -155,64 +155,178 @@ def dequant(data, info):
     return out.reshape(shape)
 
 
+ROPE_NORM = {"llama", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan",
+             "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"}
+SWA_PATTERN = {"gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4}
+
+
 class GModel(Model):
+    """The decoder as llama.cpp's graphs for these architectures compute it, in float64:
+    llama/qwen2/qwen3/gemma2/gemma3 (RMSNorm, GQA, rotary, gated MLP, optional q/k norms,
+    post norms, sliding windows and soft caps)."""
+
     def __init__(self, path):
         data, meta, t = read_gguf(path)
         arch = meta["general.architecture"]
+        g = lambda k, d=None: meta.get(f"{arch}.{k}", d)
         eos = [meta.get(k, -1) for k in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"]]
         self.cfg = {"eos_token_id": eos}
-        self.n_layers = meta[f"{arch}.block_count"]
-        self.n_heads = meta[f"{arch}.attention.head_count"]
-        self.n_kv = meta.get(f"{arch}.attention.head_count_kv", self.n_heads)
-        self.dim = meta[f"{arch}.embedding_length"]
-        self.hd = meta.get(f"{arch}.attention.key_length", self.dim // self.n_heads)
-        self.eps = meta.get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)
-        self.theta = meta.get(f"{arch}.rope.freq_base", 10000.0)
-        # llama.cpp's "normal" rotation (pairs side by side) for these
-        # architectures, as its rope kernel computes it on the file's rows.
+        self.n_layers = g("block_count")
+        self.n_heads = g("attention.head_count")
+        self.n_kv = g("attention.head_count_kv", self.n_heads)
+        self.dim = g("embedding_length")
+        self.hd = g("attention.key_length", self.dim // self.n_heads)
+        self.eps = g("attention.layer_norm_rms_epsilon", 1e-6)
+        self.theta = g("rope.freq_base", 10000.0)
+        gemma = arch in ("gemma2", "gemma3")
         self.rope_norm = arch in ROPE_NORM
+        self.gelu = gemma
+        self.emb_scale = float(np.sqrt(self.dim)) if gemma else g("embedding_scale", 1.0)
+        scale = g("attention.scale", 0.0)
+        if not scale and gemma:
+            big = (arch == "gemma2" and self.n_layers == 46) or (arch == "gemma3" and self.n_layers == 62)
+            scale = 1.0 / np.sqrt(self.dim / self.n_heads if big else self.hd)
+        self.scale = scale or 1.0 / np.sqrt(self.hd)
+        self.att_cap = g("attn_logit_softcapping", 50.0 if arch == "gemma2" else 0.0)
+        self.fin_cap = g("final_logit_softcapping", 30.0 if arch == "gemma2" else 0.0)
+        swa = g("attention.sliding_window", 4096 if arch == "gemma2" else 0) if arch in SWA_PATTERN else 0
+        pat = g("attention.sliding_window_pattern", SWA_PATTERN.get(arch, 0))
+        if isinstance(pat, list):
+            self.swa = [swa if (i < len(pat) and pat[i]) else 0 for i in range(self.n_layers)]
+        else:
+            self.swa = [swa if (pat == 0 or i % pat < pat - 1) and pat != 1 else 0 for i in range(self.n_layers)]
+        nz = lambda x: x or 1.0
+        self.res_scale = nz(g("residual_scale", 1.0))
+        self.logit_scale = nz(g("logit_scale", 1.0))
+        if not gemma:
+            self.emb_scale = nz(self.emb_scale)
+        if arch == "smollm3":
+            self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
+        elif arch == "exaone4" and swa:
+            self.rope_on = [bool(w) for w in self.swa]
+        else:
+            self.rope_on = [True] * self.n_layers
         get = lambda name: dequant(data, t[name])
-        half = self.hd // 2
-        self.inv = 1.0 / (self.theta ** (np.arange(half, dtype=np.float64) * 2.0 / self.hd))
+        opt = lambda name: get(name).astype(np.float64) if name in t else None
+        self.n_rot = g("rope.dimension_count", self.hd)
+        half = self.n_rot // 2
+        ar = np.arange(half, dtype=np.float64) * 2.0 / self.n_rot
+        self.inv = 1.0 / (self.theta ** ar)
+        self.mscale = 1.0
         if "rope_freqs.weight" in t:
             self.inv = self.inv / get("rope_freqs.weight").astype(np.float64)
+        elif "rope_factors_short.weight" in t:
+            self.inv = self.inv / get("rope_factors_short.weight").astype(np.float64)
+            self.mscale = g("rope.scaling.attn_factor", 1.0)
+        else:
+            factor = g("rope.scaling.factor", 0.0) or g("rope.scale_linear", 0.0)
+            if factor and factor != 1.0:
+                self.inv = self.inv / factor
+        self.inv_swa = None
+        if arch == "gemma3" or g("rope.freq_base_swa") is not None:
+            self.inv_swa = 1.0 / (g("rope.freq_base_swa", 10000.0) ** ar)
         self.embed = get("token_embd.weight")
         self.head = get("output.weight") if "output.weight" in t else self.embed
         names = {"q_proj": "attn_q", "k_proj": "attn_k", "v_proj": "attn_v", "o_proj": "attn_output",
                  "gate_proj": "ffn_gate", "up_proj": "ffn_up", "down_proj": "ffn_down"}
         self.layers = []
+        nq, nk, ffn = self.n_heads * self.hd, self.n_kv * self.hd, g("feed_forward_length")
         for i in range(self.n_layers):
-            L = {ours: get(f"blk.{i}.{theirs}.weight") for ours, theirs in names.items()}
+            L = {ours: get(f"blk.{i}.{theirs}.weight") for ours, theirs in names.items()
+                 if f"blk.{i}.{theirs}.weight" in t}
+            if f"blk.{i}.attn_qkv.weight" in t:
+                w = get(f"blk.{i}.attn_qkv.weight")
+                L["q_proj"], L["k_proj"], L["v_proj"] = w[:nq], w[nq:nq + nk], w[nq + nk:]
+            if "gate_proj" not in L:
+                L["gate_proj"], L["up_proj"] = L["up_proj"][:ffn], L["up_proj"][ffn:]
             for ours in ["q_proj", "k_proj", "v_proj"]:
                 bias = f"blk.{i}.{names[ours]}.bias"
                 L[ours + ".b"] = get(bias) if bias in t else 0.0
-            L["ln1"] = get(f"blk.{i}.attn_norm.weight")
-            L["ln2"] = get(f"blk.{i}.ffn_norm.weight")
+            L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
+            L["ln2"] = opt(f"blk.{i}.ffn_norm.weight")
+            L["qn"] = opt(f"blk.{i}.attn_q_norm.weight")
+            L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
+            L["post1"] = opt(f"blk.{i}.post_attention_norm.weight")
+            L["post2"] = opt(f"blk.{i}.post_ffw_norm.weight")
             self.layers.append(L)
         self.norm = get("output_norm.weight")
         self.k = [[] for _ in range(self.n_layers)]
         self.v = [[] for _ in range(self.n_layers)]
 
-
-ROPE_NORM = {"llama", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan",
-             "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"}
-
-
-def rope(self, x, pos):
-    ang = pos * self.inv
-    c, s = np.cos(ang), np.sin(ang)
-    if self.rope_norm:
-        a, b = x[..., 0::2], x[..., 1::2]
-        out = np.empty_like(x)
-        out[..., 0::2] = a * c - b * s
-        out[..., 1::2] = b * c + a * s
+    def rope_at(self, x, pos, inv):
+        ang = pos * inv
+        c, s = np.cos(ang) * self.mscale, np.sin(ang) * self.mscale
+        nr = self.n_rot
+        out = x.copy()
+        if self.rope_norm:
+            a, b = x[..., 0:nr:2], x[..., 1:nr:2]
+            out[..., 0:nr:2] = a * c - b * s
+            out[..., 1:nr:2] = b * c + a * s
+            return out
+        half = nr // 2
+        a, b = x[..., :half], x[..., half:nr]
+        out[..., :half] = a * c - b * s
+        out[..., half:nr] = b * c + a * s
         return out
-    half = self.hd // 2
-    a, b = x[..., :half], x[..., half:]
-    return np.concatenate([a * c - b * s, b * c + a * s], axis=-1)
 
-
-GModel.rope = rope
+    def step(self, tok, pos):
+        x = self.embed[tok].astype(np.float64) * self.emb_scale
+        for i, L in enumerate(self.layers):
+            h = self.rms(x, L["ln1"]) if L["ln1"] is not None else x
+            q = L["q_proj"] @ h + L["q_proj.b"]
+            k = L["k_proj"] @ h + L["k_proj.b"]
+            v = (L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
+            for name, vec, nh in (("qn", "q", self.n_heads), ("kn", "k", self.n_kv)):
+                w = L[name]
+                cur = q if vec == "q" else k
+                if w is not None and len(w) == nh * self.hd and nh > 1:
+                    cur = self.rms(cur, w)
+                cur = cur.reshape(nh, self.hd)
+                if w is not None and len(w) == self.hd:
+                    cur = np.stack([self.rms(r, w) for r in cur])
+                if vec == "q":
+                    q = cur
+                else:
+                    k = cur
+            inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
+            if self.rope_on[i]:
+                q = self.rope_at(q, pos, inv)
+                k = self.rope_at(k, pos, inv)
+            self.k[i].append(k)
+            self.v[i].append(v)
+            K = np.stack(self.k[i])
+            V = np.stack(self.v[i])
+            start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
+            rep = self.n_heads // self.n_kv
+            out = np.empty((self.n_heads, self.hd))
+            for hh in range(self.n_heads):
+                kv = hh // rep
+                sc = K[start:, kv, :] @ q[hh] * self.scale
+                if self.att_cap:
+                    sc = self.att_cap * np.tanh(sc / self.att_cap)
+                sc = np.exp(sc - sc.max())
+                sc /= sc.sum()
+                out[hh] = sc @ V[start:, kv, :]
+            o = L["o_proj"] @ out.reshape(-1)
+            if L["post1"] is not None:
+                o = self.rms(o, L["post1"])
+            x = x + o * self.res_scale
+            h = self.rms(x, L["ln2"]) if L["ln2"] is not None else x
+            gt = L["gate_proj"] @ h
+            u = L["up_proj"] @ h
+            if self.gelu:
+                a = 0.5 * gt * (1.0 + np.tanh(0.7978845608028654 * (gt + 0.044715 * gt ** 3))) * u
+            else:
+                a = gt / (1.0 + np.exp(-gt)) * u
+            dn = L["down_proj"] @ a
+            if L["post2"] is not None:
+                dn = self.rms(dn, L["post2"])
+            x = x + dn * self.res_scale
+        x = self.rms(x, self.norm)
+        y = self.head @ x / self.logit_scale
+        if self.fin_cap:
+            y = self.fin_cap * np.tanh(y / self.fin_cap)
+        return y
 
 
 def main():
