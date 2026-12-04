@@ -2,7 +2,7 @@
 
 `./run.sh chat` opens a chat window for local models. It is written in AIL on
 `std.app`: the window is one canvas drawn by the program, and AIL's own app
-host (SwiftUI on macOS, GTK on Linux) puts it on screen. The first run builds
+host (SwiftUI on macOS, GTK on Linux, Windows Forms on Windows: `.\run.ps1 chat`) puts it on screen. The first run builds
 the host. Nothing goes over the network: the window starts this build's
 `serve` with the chosen model and streams its answers.
 

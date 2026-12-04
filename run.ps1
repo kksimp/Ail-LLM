@@ -4,6 +4,8 @@
 #   .\run.ps1 MODEL "prompt" [options]      generate (-n N, --chat, --sample, --stop...; see docs/USAGE.md)
 #   .\run.ps1 tokenize MODEL FILE           print token ids
 #   .\run.ps1 serve MODEL [--http ADDR] ... resident engine: JSON lines on stdin/stdout
+#   .\run.ps1 chat                          the chat window (std.app; builds AIL's app host on first use)
+#   .\run.ps1 chat-shots [DIR]              the window's demo states as PNGs (no model needed)
 #   .\run.ps1 samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   .\run.ps1 trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   .\run.ps1 draftbench MODEL [N] [...]    drafts on against --no-lookup, 14 editor prompts
@@ -114,6 +116,50 @@ switch ($cmd) {
         $model = $rest[0]; $more = @($rest | Select-Object -Skip 1); $n = '120'
         if ($more.Count -gt 0 -and $more[0] -match '^\d+$') { $n = $more[0]; $more = @($more | Select-Object -Skip 1) }
         Run-Py 'tools/draftbench/draftbench.py' (@($exe, $model, '-n', $n) + $more)
+    }
+    { $_ -in 'chat', 'chat-shots' } {
+        # The chat window (src\chat_main.ail), drawn by AIL's Windows app host
+        # (tools\app-host\windows, built with the .NET Framework's csc.exe on first use).
+        # chat-shots [DIR] writes each demo state to DIR\STATE.png (default build\shots), no model needed.
+        Build
+        $ail = Ail-Bin
+        $root = Split-Path -Parent $ail
+        $chat = 'build\ail-llm-chat.exe'
+        $stale = -not (Test-Path $chat)
+        if (-not $stale) {
+            $t = (Get-Item $chat).LastWriteTime
+            if ((Get-Item .ail-version).LastWriteTime -gt $t) { $stale = $true }
+            elseif (Get-ChildItem -Recurse src\chat, src\chat_main.ail | Where-Object { $_.LastWriteTime -gt $t } | Select-Object -First 1) { $stale = $true }
+        }
+        if ($stale) {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $ail build src/chat_main.ail -o $chat
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $chat)) { Fail 'the chat window did not build' }
+        }
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\app-host\windows\run.ps1')
+        if ($LASTEXITCODE -ne 0) { Fail 'the app host did not build' }
+        $env:AIL_ROOT = $root
+        $env:AIL_APP_HOST = Join-Path $root 'tools\app-host\windows\build\AILAppHost.exe'
+        $engine = (Resolve-Path $exe).Path
+        if ($cmd -eq 'chat-shots') {
+            $dir = if ($rest.Count -gt 0) { $rest[0] } else { 'build\shots' }
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $dir = (Resolve-Path $dir).Path
+            if (-not $env:AIL_APP_SIZE) { $env:AIL_APP_SIZE = '1280x820' }
+            $env:AIL_APP_SHOT_EXIT = '1'
+            foreach ($s in 'welcome', 'chat', 'streaming', 'advanced', 'models') {
+                $png = Join-Path $dir "$s.png"
+                Remove-Item $png -ErrorAction SilentlyContinue
+                $env:AIL_LLM_CHAT_DEMO = $s
+                $env:AIL_APP_SHOT = $png
+                $p = Start-Process -FilePath $chat -ArgumentList @('--engine', $engine, '--ail', $ail) -PassThru -WindowStyle Hidden
+                for ($i = 0; $i -lt 60 -and -not (Test-Path $png); $i++) { Start-Sleep -Milliseconds 500 }
+                if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+                if (Test-Path $png) { Write-Output $png } else { [Console]::Error.WriteLine("chat-shots: no picture for $s") }
+            }
+            exit 0
+        }
+        & $chat --engine $engine --ail $ail @rest
+        exit $LASTEXITCODE
     }
     { $_ -in 'align', 'replay' } { Fail "$_ is for the macOS GPU forms; use ./run.sh there" }
     default {
