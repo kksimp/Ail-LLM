@@ -15,6 +15,7 @@ request.
 usage: tools/trace.py BIN MODEL_DIR [FILE] [--chars N] [-n N] [--no-fresh]
 """
 import json
+import os
 import random
 import re
 import subprocess
@@ -58,6 +59,31 @@ def fresh(binary, model, prompt, n):
 
 
 def rss_mb(pid):
+    if os.name == "nt":
+        # The working set of the process, through the Windows API (no /proc there).
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class PMC(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+                    (n, ctypes.c_size_t) for n in ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                                                   "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                                                   "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.restype = wintypes.HANDLE
+            h = k32.OpenProcess(0x1000 | 0x0010, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ
+            if h:
+                c = PMC()
+                c.cb = ctypes.sizeof(PMC)
+                ok = ctypes.windll.psapi.GetProcessMemoryInfo(wintypes.HANDLE(h), ctypes.byref(c), c.cb)
+                k32.CloseHandle(wintypes.HANDLE(h))
+                if ok:
+                    return c.WorkingSetSize // (1024 * 1024)
+        except (OSError, AttributeError):
+            pass
+        return "-"
     try:
         with open("/proc/{}/status".format(pid)) as f:
             for ln in f:
