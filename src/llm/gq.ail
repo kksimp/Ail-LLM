@@ -208,6 +208,10 @@ fn gpack_q6f(x List[float]) GPack
         ps = [q6f_part(x, 0, n)]
     else
         ps = [q6f_part(x, part_at(n, 256, i), part_at(n, 256, i + 1)) par for i in 0..PACK_PARTS]
+    q6f_join(n, ps)
+
+## The `GPack` of `gpack_q6f` for `n` inputs from its parts in order.
+fn q6f_join(n int, ps List[PackPart]) GPack
     mut a := ps[0].a
     mut sf := ps[0].sx
     for i in 1..ps.len()
@@ -243,6 +247,61 @@ fn q6f_part(x List[float], g0 int, g1 int) PackPart
         sf.push(s)
         g += 256
     PackPart(a: a, b: [], c: [], raw: b"", sx: sf, cx: [])
+
+## Whether `pack` packs `m`'s inputs as `gpack_q6f` (`--q6 fast`).
+fn is_q6f(m QLin) bool
+    m.fmt == FMT_Q6_K and m.q6f and m.act8
+
+## Whether the GGUF MLP `gate`, `up`, `dn` can run as `gmlp`: no `--accel`,
+## no biases, gate and up packed alike, down's inputs gate's rows in whole
+## super-blocks; and `AIL_LLM_GMLP` is not `0`.
+fn gmlp_ok(gate QLin, up QLin, dn QLin) bool
+    [gate, up, dn].all(|q| q.fmt != FMT_MLX and not q.accel and q.bias.len() == 0)
+        and same_gpack(gate, up)
+        and up.rows == gate.rows
+        and dn.cols == gate.rows
+        and gate.rows % 256 == 0
+        and (env.get("AIL_LLM_GMLP") else "") != "0"
+
+## One task of `gmlp`: rows `r0` to `r1 - 1` of gate and of up times `p`,
+## their SwiGLU, packed for down (whole super-blocks).
+fn gmlp_part(
+    d bytes,
+    bf List[float],
+    gate QLin,
+    up QLin,
+    dn QLin,
+    p GPack,
+    r0 int,
+    r1 int,
+) PackPart
+    mut g := List[float]()
+    mut u := List[float]()
+    gfmt_rows(mut g, d, gate, bf, r0, r1, p)
+    gfmt_rows(mut u, d, up, bf, r0, r1, p)
+    a := g.silu_mul(u, 0, r1 - r0)
+    if is_q6f(dn)
+        return q6f_part(a, 0, a.len())
+    gpack_part(a, dn, 0, a.len())
+
+## The GGUF MLP of one token, `down(silu(gate(h)) * up(h))`: gate, up,
+## SwiGLU and the packing of down's input in one parallel region (a task
+## takes whole super-blocks of down's inputs), and down in a second, where
+## the split form has four (two products, SwiGLU, and down's packing). Each
+## row, activation and packed group is computed as there, so the same bits.
+fn gmlp(d bytes, bf List[float], gate QLin, up QLin, dn QLin, h List[float]) List[float]
+    p := pack(h, gate).pg
+    ffn := gate.rows
+    rs := ((task_rows(gate, 2 * ffn) / 2 + 255) / 256 * 256).max(256)
+    steps := (ffn + rs - 1) / rs
+    parts := [
+        gmlp_part(d, bf, gate, up, dn, p, i * rs, ffn.min((i + 1) * rs)) par
+        for i in 0..steps
+    ]
+    pd := if is_q6f(dn) then q6f_join(ffn, parts) else gpack_join(ffn, dn, parts)
+    no8 := PackedX(pk: [], sx: [])
+    no4 := Planes(xt: b"", raw: b"", sx: [], planes: 0, cx: [], xp: [])
+    split_1(products_1(d, [dn], bf, Packed(p8: no8, p4: no4, pg: pd), [], dn.rows), [dn])[0]
 
 ## Rows `a` to `b - 1` of a GGUF-format `m` times x (packed by `gpack`),
 ## pushed to `ys`: a row is one kernel call a plane over its blocks, read in
@@ -1690,3 +1749,63 @@ fn test_kblocks(fmt int, n int, seed int) bytes
                 for r in 0..rows
                     gfmt_rows(mut alone, d, m, bf, r, r + 1, pt)
                 assert_eq([got[r][t] for r in 0..rows], alone)
+
+## `gmlp` gives the bits of the split MLP (`matvecs` of gate and up, SwiGLU,
+## `matvec` of down), and `gpack_par` and `gmixed_matvecs` those of `gpack`
+## and of each matrix alone: exact, `--act 8` and `--q6 fast`, Q4_K and
+## Q6_K down, several task sizes.
+@test fn gmlp_keeps_the_bits()
+    cols := 512
+    ffn := 1024
+    bf := f16_table()
+    gd := test_kblocks(FMT_Q4_K, ffn * cols / 256, 5)
+    ud := test_kblocks(FMT_Q4_K, ffn * cols / 256, 6)
+    d4 := test_kblocks(FMT_Q4_K, cols * ffn / 256, 7)
+    d6 := test_kblocks(FMT_Q6_K, cols * ffn / 256, 8)
+    d := gd.concat(ud).concat(d4).concat(d6)
+    h := [((c * 37 % 101) - 50).to_float() / 7.0 for c in 0..cols]
+    for mode in 0..3
+        for dfmt in [FMT_Q4_K, FMT_Q6_K]
+            for t in [0, 256, -1]
+                g := test_glin(0, ffn, cols, FMT_Q4_K, mode, t)
+                u := test_glin(gd.len(), ffn, cols, FMT_Q4_K, mode, t)
+                at4 := gd.len() + ud.len()
+                at := if dfmt == FMT_Q4_K then at4 else at4 + d4.len()
+                dn := test_glin(at, cols, ffn, dfmt, mode, t)
+                assert(gmlp_ok(g, u, dn))
+                gu := matvecs(d, [g, u], bf, h)
+                a := gu[0].silu_mul(gu[1], 0, ffn)
+                assert_eq(gmlp(d, bf, g, u, dn, h), matvec(d, dn, bf, a))
+                # Mixed formats in one product: each matrix as alone.
+                v := test_glin(at, cols, ffn, dfmt, mode, t)
+                w := test_glin(at4 + d4.len(), cols, ffn, FMT_Q6_K, mode, t)
+                ys := matvecs(d, [v, w], bf, a)
+                assert_eq(ys[0], matvec(d, v, bf, a))
+                assert_eq(ys[1], matvec(d, w, bf, a))
+                # Packing in parts: the bytes and numbers of packing whole.
+                if mode < 2
+                    pw := gpack(a, dn)
+                    pp := gpack_par(a, dn)
+                    assert_eq(pp.xr, pw.xr)
+                    assert_eq(pp.sx, pw.sx)
+                    assert_eq(pp.cx, pw.cx)
+
+## A GGUF matrix of the tests: `mode` 0 exact, 1 `--act 8`, 2 `--q6 fast`.
+fn test_glin(off int, rows int, cols int, fmt int, mode int, tasks int) QLin
+    QLin(
+        woff: off,
+        soff: 0,
+        boff: 0,
+        rows: rows,
+        cols: cols,
+        bits: 4,
+        group: ggroup(fmt),
+        bias: [],
+        accel: false,
+        act8: mode > 0,
+        act16: 0,
+        tasks: tasks,
+        fmt: fmt,
+        aux: [],
+        q6f: mode == 2,
+    )
