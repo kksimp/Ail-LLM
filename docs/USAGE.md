@@ -92,9 +92,11 @@ the device's own logits. No drafts in these two. Their prompts go in batches thr
 float batched product (AIL's std.gpu.55: the steps' tokens within the float mode's error), with
 the last prompt token a step; `AIL_LLM_GPU_PREFILL=0` feeds the prompt a step a token instead. The `std` forms give the device the
 model file's own pages where they can (AIL's std.gpu.54: on Metal every matrix of one part and
-every K-quant block, no copy; a stacked MLX matrix is copied once); `AIL_LLM_GPU_MAP=0` copies
-them all as before. A
-GGUF file's prompt goes a step a token (K-quant matrices have no batched pass yet).
+every K-quant block, no copy; a stacked MLX matrix, q, k and v or gate and up, stays in its
+mapped parts and runs a product a part); `AIL_LLM_GPU_PARTS=0` copies a stacked MLX matrix
+once into one buffer instead (one product, more memory), and `AIL_LLM_GPU_MAP=0` copies them
+all as before. A GGUF file's prompt goes through the same batched pass, over the K-quant
+blocks (std.gpu.55).
 A GGUF file whose matrices are all Q4_K or Q6_K (a Q4_K_M file) runs in these two forms as
 well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
 compares the logits with the CPU exact path's.
