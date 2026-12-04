@@ -23,7 +23,7 @@ GPU, generating text (decode):
 | 1.5B | MLX 4-bit | **96.0 to 96.8** | mlx-lm 83.0 |
 | 1.5B | Q4_K_M GGUF | **77.5 to 79.1** | llama.cpp 74.6 |
 | 7B | MLX 4-bit | **21.7 to 22.4** | mlx-lm 18.5 to 21.5 |
-| 7B | Q4_K_M GGUF | 18.8 | **llama.cpp 19.8 to 19.9** |
+| 7B | Q4_K_M GGUF | 19.9 to 20.1 | llama.cpp 19.8 to 19.9 |
 
 GPU, reading the prompt:
 
@@ -32,9 +32,9 @@ GPU, reading the prompt:
 | 1.5B | MLX 4-bit | 409 to 489 | **mlx-lm 621** |
 | 1.5B | Q4_K_M GGUF | 316 to 460 | **llama.cpp 701** |
 | 7B | MLX 4-bit | 77 to 82 | **mlx-lm 88 to 90** |
-| 7B | Q4_K_M GGUF | 80 to 84 | llama.cpp 52 to 117 |
+| 7B | Q4_K_M GGUF | 82 to 85 | llama.cpp 52 to 117 |
 
-ail-llm generates faster on three of the four files and is 5% behind llama.cpp on the 7B
+ail-llm generates faster on three of the four files and level with llama.cpp on the 7B
 GGUF file. The other engines read prompts faster on the 1.5B files and the 7B MLX file; on
 the 7B GGUF file the two ranges overlap.
 
@@ -114,8 +114,8 @@ load 16 to 17 s, decode 2 to 4% slower (19.9 to 22.2).
 
 | GPU | ail-llm | llama.cpp |
 |---|---|---|
-| decode | 18.8 | **19.8 to 19.9** |
-| prompt | 80 to 84 (74 tokens) | 52 to 117 (53 tokens, its own chat template) |
+| decode | 19.9 to 20.1 (19.2 at 1,222 tokens) | 19.8 to 19.9 |
+| prompt | 82 to 85 (74 tokens), 102 (1,222 tokens) | 52 to 117 (53 tokens, its own chat template) |
 | whole run, start to last token | 26 to 28 s | **4.5 to 17 s** |
 | peak memory footprint | **0.27 GB** | 0.33 GB |
 
@@ -134,8 +134,6 @@ prompt 5.0, 166 MB owned. `--act 8` does not fit in 8 GB at this size.
 - **Starting a 7B model.** 26 to 28 s on the GGUF file and 42 to 47 s to load the aligned MLX file,
   against 5 to 17 s for the other engines. The MLX file's stacked matrices are still copied to the
   device ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
-- **7B decode on the GGUF file.** 18.8 against llama.cpp's 19.8 to 19.9: AIL's K-quant
-  kernels read at 77 to 83 GB/s of this machine's 98 ([kksimp/ail#2171](https://github.com/kksimp/ail/issues/2171)).
 - **CPU decode on GGUF files.** The exact mode runs at 55 to 58% of llama.cpp's speed,
   `--act 8` at about 90%, and `--act 8 --q6 fast` 1 to 7% behind. Both 8-bit modes read the prompt faster than
   llama.cpp; the exact mode reads it slower.
