@@ -60,3 +60,8 @@ chat template renders it, `--hello` says when the model is loaded, and
 `--cancel-file` stops an answer.
 
 `ail test src/chat_main.ail` runs the window's logic with no window.
+
+`./run.sh chat-shots [DIR]` writes the window's demo states (`welcome`, `chat`,
+`streaming`, `advanced`, `models`; src/chat/demo.ail) to `DIR/STATE.png`
+(default `build/shots`) with no model, through the host's `AIL_APP_SHOT`.
+`AIL_LLM_CHAT_DEMO=STATE ./run.sh chat` opens one of them as a window.
