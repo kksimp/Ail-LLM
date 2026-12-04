@@ -9,6 +9,7 @@
 #   .\run.ps1 trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   .\run.ps1 draftbench MODEL [N] [...]    drafts on against --no-lookup, 14 editor prompts
 #   .\run.ps1 check MODEL                   compare with the NumPy reference (tools\check.py)
+#   .\run.ps1 tokcheck MODEL...             token ids against llama.cpp's (GGUF) or Hugging Face's (tools\tokcheck.py)
 #   .\run.ps1 bench-setup                  fetch llama.cpp's Windows builds (cpu, vulkan, cuda) and a Q4_K_M GGUF file
 #   .\run.ps1 bench [MODEL] [N] [PROMPT]    race against llama.cpp (tools\bench\bench.py), on bench-setup's files by default
 #
@@ -84,6 +85,7 @@ switch ($cmd) {
     'trace' { Build; Run-Py 'tools/trace.py' (@($exe) + $rest) }
     'check' { Build; Run-Py 'tools/check.py' $rest }
     'templatecheck' { Build; Run-Py 'tools/chat/check.py' (@($exe) + $rest) }
+    'tokcheck' { Build; Run-Py 'tools/tokcheck.py' $rest }
     'bench-setup' { & powershell -NoProfile -ExecutionPolicy Bypass -File tools\bench\get-llama.ps1; exit $LASTEXITCODE }
     'bench' {
         Build

@@ -6,6 +6,7 @@
 #   ./run.sh tokenize MODEL_DIR FILE       print token ids
 #   ./run.sh templatecheck [MODEL]...      the chat template engine against jinja2 (and llama-server's
 #                                          render with LLAMA_SERVER set); tools/chat/check.py
+#   ./run.sh tokcheck MODEL...             token ids against llama.cpp (GGUF) or Hugging Face (tools/tokcheck.py)
 #   ./run.sh align MODEL_DIR               pad model.safetensors so the GPU forms map its weights with no copy
 #   ./run.sh check MODEL_DIR               compare with the NumPy reference
 #   ./run.sh serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64|i8] [--act 8] [--ahead N]  resident engine: JSON lines on stdin/stdout
@@ -136,6 +137,11 @@ case "$cmd" in
     check)
         build
         exec tools/check.sh "${2:?MODEL_DIR}" ${accel:+--accel}
+        ;;
+    tokcheck)
+        build
+        shift
+        exec python3 tools/tokcheck.py "$@"
         ;;
     *)
         build
