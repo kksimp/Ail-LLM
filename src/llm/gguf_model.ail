@@ -49,8 +49,12 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         "Q2_K" => FMT_Q2_K
         _ => return Fail(msg: "{name}.weight: {w.dtype} weights are not supported yet (Q4_0, Q8_0 and Q2_K to Q6_K are)")
     per := if is_kfmt(fmt) then 256 else GBLOCK
-    if w.shape.len() != 2 or w.shape[1] % per != 0
+    # A 3-D tensor (the experts of a mixture, moe.ail) is a matrix of all
+    # its experts' rows, one expert after the other.
+    nd := w.shape.len()
+    if nd < 2 or nd > 3 or w.shape[nd - 1] % per != 0
         return Fail(msg: "{name}.weight: expected a matrix with a multiple of {per} columns")
+    rows := if nd == 3 then w.shape[0] * w.shape[1] else w.shape[0]
     mut bias := List[float]()
     if g.tensors.contains("{name}.bias")
         bias = gvec(d, g, "{name}.bias")?
@@ -58,8 +62,8 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         woff: w.off,
         soff: 0,
         boff: 0,
-        rows: w.shape[0],
-        cols: w.shape[1],
+        rows: rows,
+        cols: w.shape[nd - 1],
         bits: if fmt == FMT_Q8_0 then 8 else 4,
         group: ggroup(fmt),
         bias: bias,
@@ -108,11 +112,11 @@ fn ggate_up(d bytes, g Gguf, p str, ffn int) (QLin, QLin) ! Fail
 
 ## Architectures whose GGUF query and key rows are in llama.cpp's order for
 ## its "normal" rotation, pairs side by side (`llama_model_rope_type`).
-ROPE_NORM_ARCHS := ["llama", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan", "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"]
+ROPE_NORM_ARCHS := ["llama", "granitemoe", "granitemoeshared", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan", "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"]
 
 ## The architectures this program runs: the plain decoder of `model.ail`,
 ## each told apart only by what its metadata says.
-ARCHS := ["qwen2", "llama", "qwen3", "gemma2", "gemma3", "phi3", "olmo2", "exaone4", "smollm3", "granite", "mistral3"]
+ARCHS := ["qwen2", "llama", "qwen3", "gemma2", "gemma3", "phi3", "olmo2", "exaone4", "smollm3", "granite", "mistral3", "qwen3moe", "qwen2moe", "olmoe", "granitemoe", "granitemoeshared"]
 
 ## The sliding-window pattern of each architecture that has one by default
 ## (llama.cpp's `load_swa_pattern`): of every `n` layers the last attends to
@@ -167,7 +171,8 @@ pub fn load_gguf(path str) Model ! Fail
     n_rot := if r := g.meta.get("{arch}.rope.dimension_count") then r.i else hd
     if n_rot > hd or n_rot % 2 != 0
         return Fail(msg: "{path}: a rotation of {n_rot} of {hd} features a head")
-    ffn := meta_int(g, "{arch}.feed_forward_length")?
+    # A mixture of experts may have no dense width: its experts' then.
+    ffn := if f := g.meta.get("{arch}.feed_forward_length") then f.i else meta_int(g, "{arch}.expert_feed_forward_length")?
     n_kv := if k := g.meta.get("{arch}.attention.head_count_kv") then k.i else heads
     gemma := arch == "gemma2" or arch == "gemma3"
     # The sliding window and the layers that use it.
@@ -188,11 +193,28 @@ pub fn load_gguf(path str) Model ! Fail
         if pt.ty == 9
             flags := gguf_ints(d, pt)?
             swa_layer = [swa > 0 and i < flags.len() and flags[i] != 0 for i in 0..n_layers]
+    embed0 := glin(d, g, "token_embd")?
     mut layers := List[Layer]()
     for i in 0..n_layers
         p := "blk.{i}"
         lq, lk, lv := gqkv(d, g, p, heads * hd, n_kv * hd)?
-        lg, lu := ggate_up(d, g, p, ffn)?
+        # A mixture of experts where the layer has a router (moe.ail); its
+        # first expert stands in for the dense matrices, which it lacks.
+        mut mo := none
+        if g.tensors.contains("{p}.ffn_gate_inp.weight")
+            mo = gmoe(d, g, arch, p, i, dim)?
+        mut lg := embed0
+        mut lu := embed0
+        mut ld := embed0
+        if e := mo
+            lg = expert_gate(e, 0)
+            lu = expert_up(e, 0)
+            ld = expert_down(e, 0)
+        else
+            gu := ggate_up(d, g, p, ffn)?
+            lg = gu.0
+            lu = gu.1
+            ld = glin(d, g, "{p}.ffn_down")?
         layers.push(Layer(
             q: lq,
             k: lk,
@@ -200,7 +222,7 @@ pub fn load_gguf(path str) Model ! Fail
             o: glin(d, g, "{p}.attn_output")?,
             gate: lg,
             up: lu,
-            down: glin(d, g, "{p}.ffn_down")?,
+            down: ld,
             ln1: gvec_opt(d, g, "{p}.attn_norm.weight")?,
             ln2: gvec_opt(d, g, "{p}.ffn_norm.weight")?,
             qn: gvec_opt(d, g, "{p}.attn_q_norm.weight")?,
@@ -209,6 +231,7 @@ pub fn load_gguf(path str) Model ! Fail
             post2: gvec_opt(d, g, "{p}.post_ffw_norm.weight")?,
             swa: swa_layer[i],
             rope: layer_rotates(arch, i, swa_layer[i], swa),
+            moe: mo,
         ))
     embed := glin(d, g, "token_embd")?
     mut head := embed

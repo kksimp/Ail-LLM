@@ -73,6 +73,16 @@ def read_gguf(path):
     return data, meta, tensors
 
 
+def dequant_rows(data, info, r0, r1):
+    """Rows r0 to r1 - 1 of a 2-D or 3-D tensor seen as a matrix of all its rows
+    (a 3-D tensor of experts is n_expert * rows rows)."""
+    kind, shape, off = info
+    cols = shape[-1]
+    per, size = BLOCK[kind]
+    rowb = cols // per * size
+    return dequant(data, (kind, [r1 - r0, cols], off + r0 * rowb))
+
+
 def dequant(data, info):
     kind, shape, off = info
     n = int(np.prod(shape))
@@ -155,7 +165,11 @@ def dequant(data, info):
     return out.reshape(shape)
 
 
-ROPE_NORM = {"llama", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan",
+def get_opt(data, t, name):
+    return dequant(data, t[name]).astype(np.float64) if name in t else None
+
+
+ROPE_NORM = {"llama", "granitemoe", "granitemoeshared", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan",
              "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"}
 SWA_PATTERN = {"gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4}
 
@@ -237,9 +251,12 @@ class GModel(Model):
             if f"blk.{i}.attn_qkv.weight" in t:
                 w = get(f"blk.{i}.attn_qkv.weight")
                 L["q_proj"], L["k_proj"], L["v_proj"] = w[:nq], w[nq:nq + nk], w[nq + nk:]
-            if "gate_proj" not in L:
+            if f"blk.{i}.ffn_gate_inp.weight" in t:
+                L.pop("gate_proj", None)
+                L.pop("up_proj", None)
+            elif "gate_proj" not in L:
                 L["gate_proj"], L["up_proj"] = L["up_proj"][:ffn], L["up_proj"][ffn:]
-            for ours in ["q_proj", "k_proj", "v_proj"]:
+            for ours in ["q_proj", "k_proj", "v_proj", "o_proj"]:
                 bias = f"blk.{i}.{names[ours]}.bias"
                 L[ours + ".b"] = get(bias) if bias in t else 0.0
             L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
@@ -248,10 +265,99 @@ class GModel(Model):
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
             L["post1"] = opt(f"blk.{i}.post_attention_norm.weight")
             L["post2"] = opt(f"blk.{i}.post_ffw_norm.weight")
+            L["moe"] = self.load_moe(arch, meta, t, data, i) if f"blk.{i}.ffn_gate_inp.weight" in t else None
             self.layers.append(L)
         self.norm = get("output_norm.weight")
         self.k = [[] for _ in range(self.n_layers)]
         self.v = [[] for _ in range(self.n_layers)]
+
+    def load_moe(self, arch, meta, t, data, i):
+        """llama.cpp's build_moe_ffn: the router, the experts' tensors (dequantized one
+        expert at a time when picked), the shared expert."""
+        g = lambda k, d=None: meta.get(f"{arch}.{k}", d)
+        p = f"blk.{i}"
+        n = g("expert_count")
+        used = g("expert_used_count")
+        if isinstance(used, list):
+            used = used[i]
+        fused = f"{p}.ffn_gate_up_exps.weight" in t
+        gname = f"{p}.ffn_gate_up_exps.weight" if fused else f"{p}.ffn_gate_exps.weight"
+        uname = f"{p}.ffn_gate_up_exps.weight" if fused else f"{p}.ffn_up_exps.weight"
+        rows = t[gname][1][0] * t[gname][1][1]
+        ffn = rows // (2 * n if fused else n)
+        bias = lambda name: get_opt(data, t, name)
+        gating = g("expert_gating_func", 0) or 1
+        if arch == "openai-moe":
+            gating = 3
+        M = {
+            "n": n, "used": used, "ffn": ffn, "data": data,
+            "router": dequant(data, t[f"{p}.ffn_gate_inp.weight"]).astype(np.float64),
+            "router_b": bias(f"{p}.ffn_gate_inp.bias"),
+            "gate": t[gname], "up": t[uname], "down": t[f"{p}.ffn_down_exps.weight"],
+            "gate_b": bias(f"{p}.ffn_gate_exps.bias"), "up_b": bias(f"{p}.ffn_up_exps.bias"),
+            "down_b": bias(f"{p}.ffn_down_exps.bias"),
+            "gstride": 2 * ffn if fused else ffn, "uoff": ffn if fused else 0,
+            "gating": gating,
+            "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3") or bool(g("expert_weights_norm", False)),
+            "scale": g("expert_weights_scale", 0.0),
+            "oai": arch == "openai-moe",
+            "sel_b": bias(f"{p}.exp_probs_b.bias"),
+            "sh": None, "sh_inp": bias(f"{p}.ffn_gate_inp_shexp.weight"),
+        }
+        if f"{p}.ffn_down_shexp.weight" in t:
+            M["sh"] = [dequant(data, t[f"{p}.ffn_{w}_shexp.weight"]).astype(np.float64) for w in ("gate", "up", "down")]
+        return M
+
+    def moe_fwd(self, M, h):
+        data, dim = M["data"], self.dim
+        lg = M["router"] @ h
+        if M["router_b"] is not None:
+            lg = lg + M["router_b"]
+        if M["gating"] == 1:
+            e = np.exp(lg - lg.max())
+            probs = e / e.sum()
+        elif M["gating"] == 2:
+            probs = 1.0 / (1.0 + np.exp(-lg))
+        else:
+            probs = lg
+        sel = probs + M["sel_b"] if M["sel_b"] is not None else probs
+        ids = sorted(range(len(sel)), key=lambda e: (-sel[e], e))[:M["used"]]
+        w = np.array([probs[e] for e in ids])
+        if M["gating"] == 3:
+            w = np.exp(w - w.max())
+            w = w / w.sum()
+        if M["norm"]:
+            w = w / max(w.sum(), 6.103515625e-5)
+        if M["scale"] and M["scale"] != 1.0:
+            w = w * M["scale"]
+        out = np.zeros(dim)
+        ffn = M["ffn"]
+        for j, e in enumerate(ids):
+            r0 = e * M["gstride"]
+            gt = dequant_rows(data, M["gate"], r0, r0 + ffn) @ h
+            u = dequant_rows(data, M["up"], r0 + M["uoff"], r0 + M["uoff"] + ffn) @ h
+            if M["gate_b"] is not None:
+                gt = gt + M["gate_b"][e]
+            if M["up_b"] is not None:
+                u = u + M["up_b"][e]
+            if M["oai"]:
+                xg = np.minimum(gt, 7.0)
+                y = np.clip(u, -7.0, 7.0)
+                a = xg / (1.0 + np.exp(-1.702 * xg)) * (y + 1.0)
+            else:
+                a = gt / (1.0 + np.exp(-gt)) * u
+            y = dequant_rows(data, M["down"], e * dim, (e + 1) * dim) @ a
+            if M["down_b"] is not None:
+                y = y + M["down_b"][e]
+            out = out + y * w[j]
+        if M["sh"] is not None:
+            sg, su, sd = M["sh"]
+            gt, u = sg @ h, su @ h
+            y = sd @ (gt / (1.0 + np.exp(-gt)) * u)
+            if M["sh_inp"] is not None:
+                y = y / (1.0 + np.exp(-(M["sh_inp"] @ h)))
+            out = out + y
+        return out
 
     def rope_at(self, x, pos, inv):
         ang = pos * inv
@@ -307,11 +413,17 @@ class GModel(Model):
                 sc = np.exp(sc - sc.max())
                 sc /= sc.sum()
                 out[hh] = sc @ V[start:, kv, :]
-            o = L["o_proj"] @ out.reshape(-1)
+            o = L["o_proj"] @ out.reshape(-1) + L["o_proj.b"]
             if L["post1"] is not None:
                 o = self.rms(o, L["post1"])
             x = x + o * self.res_scale
             h = self.rms(x, L["ln2"]) if L["ln2"] is not None else x
+            if L["moe"] is not None:
+                dn = self.moe_fwd(L["moe"], h)
+                if L["post2"] is not None:
+                    dn = self.rms(dn, L["post2"])
+                x = x + dn * self.res_scale
+                continue
             gt = L["gate_proj"] @ h
             u = L["up_proj"] @ h
             if self.gelu:
