@@ -7,6 +7,7 @@ float32 as the format defines it, then the same forward pass in float64.
 The prompt is given as token ids (`ail-llm tokenize FILE.gguf PROMPT_FILE`);
 the output has ref.py's lines. Formats: F32, F16, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K.
 """
+import os
 import struct
 import sys
 
@@ -241,7 +242,7 @@ class GModel(Model):
             self.rope_on = [bool(w) for w in self.swa]
         else:
             self.rope_on = [True] * self.n_layers
-        get = lambda name: dequant(data, t[name])
+        get = lambda name: self.cached(path, name, lambda: dequant(data, t[name]))
         opt = lambda name: get(name).astype(np.float64) if name in t else None
         self.n_rot = g("rope.dimension_count", self.hd)
         half = self.n_rot // 2
@@ -308,6 +309,25 @@ class GModel(Model):
                          or (arch == "stablelm" and self.layers[0]["ln2"] is None))
         self.k = [[] for _ in range(self.n_layers)]
         self.v = [[] for _ in range(self.n_layers)]
+
+    @staticmethod
+    def cached(path, name, make):
+        """A matrix dequantized once to float32 and kept in build/refcache as .npy, then mapped:
+        the OS pages it in and out, so a model's reference needs little committed memory
+        (REF_CACHE=0: in memory as before)."""
+        if os.environ.get("REF_CACHE", "1") == "0":
+            return make()
+        st = os.stat(path)
+        d = os.path.join("build", "refcache", f"{os.path.basename(path)}-{st.st_size}-{int(st.st_mtime)}")
+        f = os.path.join(d, name + ".npy")
+        if not os.path.exists(f):
+            os.makedirs(d, exist_ok=True)
+            a = np.ascontiguousarray(make(), dtype=np.float32)
+            if a.ndim < 2:
+                return a
+            np.save(f + ".tmp.npy", a)
+            os.replace(f + ".tmp.npy", f)
+        return np.load(f, mmap_mode="r")
 
     def norm(self, x, w, b=None):
         if not self.ln:
