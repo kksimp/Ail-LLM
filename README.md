@@ -52,9 +52,9 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **Starting a 7B model:** 26 to 28 s on the GGUF file and 42 to 47 s on the MLX file after
   `./run.sh align`, against 5 to 17 s ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
 - **CPU decode on GGUF files:** about half llama.cpp's speed in the exact mode.
-- **Breadth:** one architecture (Qwen2). Windows runs the CPU path with the same bits as macOS and
-  Linux, but its threads are slow to wake ([kksimp/ail#2196](https://github.com/kksimp/ail/issues/2196))
-  and it has no GPU path yet ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
+- **Breadth:** one architecture (Qwen2). Windows runs with the same bits as macOS and Linux, on the
+  CPU and on CUDA or Vulkan, but its GPU forms are slow until AIL's whole-token plan runs there
+  ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
 
 ## Quick start
 
