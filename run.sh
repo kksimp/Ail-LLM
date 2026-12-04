@@ -4,6 +4,8 @@
 #   ./run.sh build                         build only
 #   ./run.sh MODEL_DIR "prompt" [options]  generate (-n N, --chat, --sample, --stop, --gpu-head...; see docs/USAGE.md)
 #   ./run.sh tokenize MODEL_DIR FILE       print token ids
+#   ./run.sh templatecheck [MODEL]...      the chat template engine against jinja2 (and llama-server's
+#                                          render with LLAMA_SERVER set); tools/chat/check.py
 #   ./run.sh tokcheck MODEL...             token ids against llama.cpp (GGUF) or Hugging Face (tools/tokcheck.py)
 #   ./run.sh align MODEL_DIR               pad model.safetensors so the GPU forms map its weights with no copy
 #   ./run.sh check MODEL_DIR               compare with the NumPy reference
@@ -95,6 +97,11 @@ case "$cmd" in
         build
         shift
         exec python3 tools/q6check.py "$@"
+        ;;
+    templatecheck)
+        build
+        shift
+        exec python3 tools/chat/check.py "$exe" "$@"
         ;;
     samebits)
         build

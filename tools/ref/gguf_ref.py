@@ -15,8 +15,8 @@ import numpy as np
 from ref import Model
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K"}
-BLOCK = {"F32": (1, 4), "F16": (1, 2), "Q4_0": (32, 18), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 30: "BF16"}
+BLOCK = {"F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
          "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176)}
 
 
@@ -92,11 +92,27 @@ def dequant(data, info):
         return raw.view(np.float32).reshape(shape)
     if kind == "F16":
         return raw.view(np.float16).astype(np.float32).reshape(shape)
+    if kind == "BF16":
+        return (raw.view(np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(shape)
     b = raw.reshape(-1, size)
     if kind == "Q4_0":
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
         q = np.concatenate([b[:, 2:] & 15, b[:, 2:] >> 4], axis=1).astype(np.float32) - 8.0
         return (q * d).reshape(shape)
+    if kind in ("Q4_1", "Q5_0", "Q5_1"):
+        # d (and m for _1), then (Q5) 32 fifth bits, then 16 bytes of nibbles:
+        # weight j < 16 the low nibble of byte j, weight j + 16 the high one.
+        d = b[:, :2].copy().view(np.float16).astype(np.float32)
+        at = 4 if kind != "Q5_0" else 2
+        m = b[:, 2:4].copy().view(np.float16).astype(np.float32) if kind != "Q5_0" else None
+        qs = b[:, size - 16:].astype(np.int64)
+        q = np.concatenate([qs & 15, qs >> 4], axis=1)
+        if kind != "Q4_1":
+            qh = b[:, at:at + 4].copy().view(np.uint32).astype(np.int64)
+            q = q | (((qh >> np.arange(32)) & 1) << 4)
+        if kind == "Q5_0":
+            return ((q - 16).astype(np.float32) * d).reshape(shape)
+        return (q.astype(np.float32) * d + m).reshape(shape)
     if kind == "Q8_0":
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
         q = b[:, 2:].copy().view(np.int8).astype(np.float32)
@@ -171,7 +187,11 @@ def get_opt(data, t, name):
 
 ROPE_NORM = {"llama", "granitemoe", "granitemoeshared", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan",
              "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"}
-SWA_PATTERN = {"gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4}
+SWA_PATTERN = {"gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4}
+LN_ARCHS = {"gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
+            "cohere2"}
+PARALLEL = {"phi2", "falcon", "command-r", "cohere2"}
+NO_ROPE = {"gpt2", "starcoder", "bloom", "mpt", "refact"}
 
 
 class GModel(Model):
@@ -190,7 +210,10 @@ class GModel(Model):
         self.n_kv = g("attention.head_count_kv", self.n_heads)
         self.dim = g("embedding_length")
         self.hd = g("attention.key_length", self.dim // self.n_heads)
-        self.eps = g("attention.layer_norm_rms_epsilon", 1e-6)
+        self.eps = g("attention.layer_norm_rms_epsilon", g("attention.layer_norm_epsilon", 1e-6))
+        self.ln = arch in LN_ARCHS
+        self.alibi = g("attention.max_alibi_bias", 8.0 if arch in ("bloom", "refact") else 0.0)
+        self.clamp = g("attention.clamp_kqv", 0.0)
         self.theta = g("rope.freq_base", 10000.0)
         gemma = arch in ("gemma2", "gemma3")
         self.rope_norm = arch in ROPE_NORM
@@ -212,11 +235,15 @@ class GModel(Model):
         nz = lambda x: x or 1.0
         self.res_scale = nz(g("residual_scale", 1.0))
         self.logit_scale = nz(g("logit_scale", 1.0))
+        if arch in ("command-r", "cohere2"):
+            self.logit_scale = 1.0 / self.logit_scale
         if not gemma:
             self.emb_scale = nz(self.emb_scale)
-        if arch == "smollm3":
+        if arch in NO_ROPE:
+            self.rope_on = [False] * self.n_layers
+        elif arch == "smollm3":
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
-        elif arch == "exaone4" and swa:
+        elif arch in ("exaone4", "cohere2") and swa:
             self.rope_on = [bool(w) for w in self.swa]
         else:
             self.rope_on = [True] * self.n_layers
@@ -255,19 +282,39 @@ class GModel(Model):
                 L.pop("gate_proj", None)
                 L.pop("up_proj", None)
             elif "gate_proj" not in L:
-                L["gate_proj"], L["up_proj"] = L["up_proj"][:ffn], L["up_proj"][ffn:]
-            for ours in ["q_proj", "k_proj", "v_proj", "o_proj"]:
+                if len(L["up_proj"]) == ffn:
+                    L["gate_proj"] = None
+                else:
+                    L["gate_proj"], L["up_proj"] = L["up_proj"][:ffn], L["up_proj"][ffn:]
+            if f"blk.{i}.attn_qkv.bias" in t:
+                b = get(f"blk.{i}.attn_qkv.bias").astype(np.float64)
+                L["q_proj.b"], L["k_proj.b"], L["v_proj.b"] = b[:nq], b[nq:nq + nk], b[nq + nk:]
+            for ours in ["o_proj", "up_proj", "down_proj"]:
+                bias = f"blk.{i}.{names[ours]}.bias"
+                L[ours + ".b"] = get(bias).astype(np.float64) if bias in t else 0.0
+            for ours in ["q_proj", "k_proj", "v_proj"]:
+                if ours + ".b" in L:
+                    continue
                 bias = f"blk.{i}.{names[ours]}.bias"
                 L[ours + ".b"] = get(bias) if bias in t else 0.0
             L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
-            L["ln2"] = opt(f"blk.{i}.ffn_norm.weight")
+            n2 = "ffn_norm" if f"blk.{i}.ffn_norm.weight" in t else "attn_norm_2"
+            L["ln2"] = opt(f"blk.{i}.{n2}.weight")
+            L["ln1b"] = opt(f"blk.{i}.attn_norm.bias")
+            L["ln2b"] = opt(f"blk.{i}.{n2}.bias")
             L["qn"] = opt(f"blk.{i}.attn_q_norm.weight")
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
             L["post1"] = opt(f"blk.{i}.post_attention_norm.weight")
             L["post2"] = opt(f"blk.{i}.post_ffw_norm.weight")
             L["moe"] = self.load_moe(arch, meta, t, data, i) if f"blk.{i}.ffn_gate_inp.weight" in t else None
             self.layers.append(L)
-        self.norm = get("output_norm.weight")
+        self.norm_w = get("output_norm.weight").astype(np.float64)
+        self.norm_b = opt("output_norm.bias")
+        self.head_b = opt("output.bias")
+        self.pos_embd = get("position_embd.weight") if "position_embd.weight" in t else None
+        self.embd_norm = (opt("token_embd_norm.weight"), opt("token_embd_norm.bias"))
+        self.parallel = (arch in PARALLEL or (arch == "gptneox" and meta.get("gptneox.use_parallel_residual", True))
+                         or (arch == "stablelm" and self.layers[0]["ln2"] is None))
         self.k = [[] for _ in range(self.n_layers)]
         self.v = [[] for _ in range(self.n_layers)]
 
@@ -370,6 +417,34 @@ class GModel(Model):
             out = out + y
         return out
 
+    def norm(self, x, w, b=None):
+        if not self.ln:
+            return self.rms(x, w)
+        x = x.astype(np.float64)
+        y = (x - x.mean()) / np.sqrt(np.var(x) + self.eps)
+        if w is not None:
+            y = y * w
+        return y + b if b is not None else y
+
+    def slope(self, h):
+        p = 1 << (self.n_heads.bit_length() - 1)
+        m0, m1 = 2.0 ** (-self.alibi / p), 2.0 ** (-self.alibi / 2.0 / p)
+        return m0 ** (h + 1) if h < p else m1 ** (2 * (h - p) + 1)
+
+    def mlp(self, L, h):
+        if L["moe"] is not None:
+            return self.moe_fwd(L["moe"], h)
+        u = L["up_proj"] @ h + L["up_proj.b"]
+        if L["gate_proj"] is None:
+            a = 0.5 * u * (1.0 + np.tanh(0.7978845608028654 * (u + 0.044715 * u ** 3)))
+        else:
+            gt = L["gate_proj"] @ h
+            if self.gelu:
+                a = 0.5 * gt * (1.0 + np.tanh(0.7978845608028654 * (gt + 0.044715 * gt ** 3))) * u
+            else:
+                a = gt / (1.0 + np.exp(-gt)) * u
+        return L["down_proj"] @ a + L["down_proj.b"]
+
     def rope_at(self, x, pos, inv):
         ang = pos * inv
         c, s = np.cos(ang) * self.mscale, np.sin(ang) * self.mscale
@@ -388,19 +463,27 @@ class GModel(Model):
 
     def step(self, tok, pos):
         x = self.embed[tok].astype(np.float64) * self.emb_scale
+        if self.pos_embd is not None:
+            x = x + self.pos_embd[pos]
+        if self.embd_norm[0] is not None:
+            x = self.norm(x, *self.embd_norm)
         for i, L in enumerate(self.layers):
-            h = self.rms(x, L["ln1"]) if L["ln1"] is not None else x
-            q = L["q_proj"] @ h + L["q_proj.b"]
-            k = L["k_proj"] @ h + L["k_proj.b"]
-            v = (L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
+            h = self.norm(x, L["ln1"], L["ln1b"]) if L["ln1"] is not None else x
+            clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
+            q = clip(L["q_proj"] @ h + L["q_proj.b"])
+            k = clip(L["k_proj"] @ h + L["k_proj.b"])
+            v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
             for name, vec, nh in (("qn", "q", self.n_heads), ("kn", "k", self.n_kv)):
                 w = L[name]
                 cur = q if vec == "q" else k
-                if w is not None and len(w) == nh * self.hd and nh > 1:
-                    cur = self.rms(cur, w)
+                each = w is not None and w.ndim == 2
+                if w is not None and not each and len(w) == nh * self.hd and nh > 1:
+                    cur = self.norm(cur, w)
                 cur = cur.reshape(nh, self.hd)
-                if w is not None and len(w) == self.hd:
-                    cur = np.stack([self.rms(r, w) for r in cur])
+                if each:
+                    cur = np.stack([self.norm(r, w[j]) for j, r in enumerate(cur)])
+                elif w is not None and len(w) == self.hd:
+                    cur = np.stack([self.norm(r, w) for r in cur])
                 if vec == "q":
                     q = cur
                 else:
@@ -419,6 +502,8 @@ class GModel(Model):
             for hh in range(self.n_heads):
                 kv = hh // rep
                 sc = K[start:, kv, :] @ q[hh] * self.scale
+                if self.alibi:
+                    sc = sc + self.slope(hh) * (np.arange(start, pos + 1) - pos)
                 if self.att_cap:
                     sc = self.att_cap * np.tanh(sc / self.att_cap)
                 sc = np.exp(sc - sc.max())
@@ -427,26 +512,21 @@ class GModel(Model):
             o = L["o_proj"] @ out.reshape(-1) + L["o_proj.b"]
             if L["post1"] is not None:
                 o = self.rms(o, L["post1"])
-            x = x + o * self.res_scale
-            h = self.rms(x, L["ln2"]) if L["ln2"] is not None else x
-            if L["moe"] is not None:
-                dn = self.moe_fwd(L["moe"], h)
-                if L["post2"] is not None:
-                    dn = self.rms(dn, L["post2"])
-                x = x + dn * self.res_scale
+            if self.parallel:
+                h2 = h if L["ln2"] is None else self.norm(x, L["ln2"], L["ln2b"])
+                x = x + (o + self.mlp(L, h2))
                 continue
-            gt = L["gate_proj"] @ h
-            u = L["up_proj"] @ h
-            if self.gelu:
-                a = 0.5 * gt * (1.0 + np.tanh(0.7978845608028654 * (gt + 0.044715 * gt ** 3))) * u
-            else:
-                a = gt / (1.0 + np.exp(-gt)) * u
-            dn = L["down_proj"] @ a
+            x = x + o * self.res_scale
+            h = self.norm(x, L["ln2"], L["ln2b"]) if L["ln2"] is not None else x
+            dn = self.mlp(L, h)
             if L["post2"] is not None:
                 dn = self.rms(dn, L["post2"])
             x = x + dn * self.res_scale
-        x = self.rms(x, self.norm)
-        y = self.head @ x / self.logit_scale
+        x = self.norm(x, self.norm_w, self.norm_b)
+        y = self.head @ x
+        if self.head_b is not None:
+            y = y + self.head_b
+        y = y / self.logit_scale
         if self.fin_cap:
             y = self.fin_cap * np.tanh(y / self.fin_cap)
         return y
