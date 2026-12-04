@@ -173,7 +173,7 @@ def dequant(data, info):
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek2-ocr", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
 SWA_PATTERN = {"gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4}
-LN_ARCHS = {"gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
+LN_ARCHS = {"jais", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
 RELU_SQR = {"arcee", "nemotron"}
@@ -191,7 +191,7 @@ class GModel(Model):
         g = lambda k, d=None: meta.get(f"{arch}.{k}", d)
         eos = [meta.get(k, -1) for k in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"]]
         self.cfg = {"eos_token_id": eos}
-        self.n_layers = g("block_count")
+        self.n_layers = g("block_count") - g("nextn_predict_layers", 0)
         self.n_heads = g("attention.head_count")
         self.n_kv = g("attention.head_count_kv", self.n_heads)
         self.dim = g("embedding_length")
@@ -203,7 +203,7 @@ class GModel(Model):
         self.relu_sqr = arch in RELU_SQR
         self.clamp = g("attention.clamp_kqv", 0.0)
         self.theta = g("rope.freq_base", 10000.0)
-        gemma = arch in ("gemma2", "gemma3")
+        gemma = arch in ("gemma", "gemma2", "gemma3")
         self.rope_norm = arch in ROPE_NORM
         self.gelu = gemma
         self.emb_scale = float(np.sqrt(self.dim)) if gemma else g("embedding_scale", 1.0)
@@ -211,7 +211,10 @@ class GModel(Model):
         if not scale and gemma:
             big = (arch == "gemma2" and self.n_layers == 46) or (arch == "gemma3" and self.n_layers == 62)
             scale = 1.0 / np.sqrt(self.dim / self.n_heads if big else self.hd)
+        if not scale and arch == "jais":
+            scale = 1.0 / self.hd
         self.scale = scale or 1.0 / np.sqrt(self.hd)
+        self.qk_after = arch == "hunyuan-dense"
         self.att_cap = g("attn_logit_softcapping", 50.0 if arch == "gemma2" else 0.0)
         self.fin_cap = g("final_logit_softcapping", 30.0 if arch == "gemma2" else 0.0)
         swa = g("attention.sliding_window", 4096 if arch == "gemma2" else 0) if arch in SWA_PATTERN else 0
@@ -315,6 +318,17 @@ class GModel(Model):
             y = y * w
         return y + b if b is not None else y
 
+    def qk_norm(self, cur, w, nh):
+        each = w is not None and w.ndim == 2
+        if w is not None and not each and len(w) == nh * self.hd and nh > 1:
+            cur = self.norm(cur, w)
+        cur = cur.reshape(nh, self.hd)
+        if each:
+            cur = np.stack([self.norm(r, w[j]) for j, r in enumerate(cur)])
+        elif w is not None and len(w) == self.hd:
+            cur = np.stack([self.norm(r, w) for r in cur])
+        return cur
+
     def slope(self, h):
         p = 1 << (self.n_heads.bit_length() - 1)
         m0, m1 = 2.0 ** (-self.alibi / p), 2.0 ** (-self.alibi / 2.0 / p)
@@ -362,23 +376,15 @@ class GModel(Model):
             q = clip(L["q_proj"] @ h + L["q_proj.b"])
             k = clip(L["k_proj"] @ h + L["k_proj.b"])
             v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
-            for name, vec, nh in (("qn", "q", self.n_heads), ("kn", "k", self.n_kv)):
-                w = L[name]
-                cur = q if vec == "q" else k
-                each = w is not None and w.ndim == 2
-                if w is not None and not each and len(w) == nh * self.hd and nh > 1:
-                    cur = self.norm(cur, w)
-                cur = cur.reshape(nh, self.hd)
-                if each:
-                    cur = np.stack([self.norm(r, w[j]) for j, r in enumerate(cur)])
-                elif w is not None and len(w) == self.hd:
-                    cur = np.stack([self.norm(r, w) for r in cur])
-                if vec == "q":
-                    q = cur
-                else:
-                    k = cur
+            q = q.reshape(self.n_heads, self.hd) if self.qk_after else q
+            k = k.reshape(self.n_kv, self.hd) if self.qk_after else k
             inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
-            if self.rope_on[i]:
+            if self.qk_after and self.rope_on[i]:
+                q = self.rope_at(q, pos, inv)
+                k = self.rope_at(k, pos, inv)
+            q = self.qk_norm(q.reshape(-1), L["qn"], self.n_heads)
+            k = self.qk_norm(k.reshape(-1), L["kn"], self.n_kv)
+            if not self.qk_after and self.rope_on[i]:
                 q = self.rope_at(q, pos, inv)
                 k = self.rope_at(k, pos, inv)
             self.k[i].append(k)
