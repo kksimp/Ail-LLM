@@ -27,8 +27,8 @@ Against [llama.cpp](https://github.com/ggml-org/llama.cpp), Q4_K_M GGUF files:
 |---|---|---|---|
 | Qwen2.5-Coder-1.5B | decode | **77.5 to 79.1** | 74.6 |
 | Qwen2.5-Coder-1.5B | prompt | 316 to 460 | **701** |
-| Qwen2.5-Coder-7B | decode | 18.8 | **19.8 to 19.9** |
-| Qwen2.5-Coder-7B | prompt | 80 to 84 | 52 to 117 |
+| Qwen2.5-Coder-7B | decode | 19.9 to 20.1 | 19.8 to 19.9 |
+| Qwen2.5-Coder-7B | prompt | 82 to 85 | 52 to 117 |
 
 Peak memory on the GPU:
 
@@ -51,8 +51,6 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
   ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
 - **Starting a 7B model:** 26 to 28 s on the GGUF file and 42 to 47 s on the MLX file after
   `./run.sh align`, against 5 to 17 s ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
-- **7B decode on the GGUF file:** 5% behind llama.cpp
-  ([kksimp/ail#2171](https://github.com/kksimp/ail/issues/2171)).
 - **CPU decode on GGUF files:** about half llama.cpp's speed in the exact mode.
 - **Breadth:** one architecture (Qwen2). Windows runs the CPU path with the same bits as macOS and
   Linux, but its threads are slow to wake ([kksimp/ail#2196](https://github.com/kksimp/ail/issues/2196))

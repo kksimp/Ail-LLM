@@ -63,6 +63,15 @@ footprint 266 and 267 MB (4,893). llama.cpp 1.0.0 `-ngl 99` beside it: decode 19
 prompt 51.7 and 117.0 (53 tokens), load 1.03 and 0.45 s, whole run 17.2 and 4.5 s, footprint
 329 and 337 MB.
 
+c89e9ce (AIL d38fadc3, the code of seed `seed-2026.12.04a`: Q4_K kernel picks for the 7B
+shapes, kksimp/ail#2207, and the decode attention split from position 640, #2211) is the Mac
+run of 2026-12-04 (10:42 to 10:52 AM ET), no gate or AIL build, load under 3, a warm-up run
+first, two runs each beside 1c1ec60 on AIL 39acac4c; the same tokens on every path. `stdh`:
+7B Q4_K_M GGUF, 74 tokens, -n 48: decode 19.86 and 20.07 (19.21 and 19.35), prompt 85.0 and
+82.0 (82.4 and 78.4), peak footprint about 0.30 GB on both; 1,222-token prompt: decode 19.18
+(18.46), prompt 102.1 (102.2). The 1.5B files are unchanged: GGUF 696 tokens 459 to 462 and
+72.5 to 72.9 on both; MLX 404 to 411 and 93.4 to 95.7 (397.9 to 413.4 and 85.7 to 95.0).
+
 1afdea7 (AIL 39acac4c, kksimp/ail main with PRs 2161, 2162 and 2168: small GPU prompt
 batches, GGUF K-quant blocks in the GPU Prefiller, stacked MLX matrices as mapped parts) is
 the Mac run of 2026-12-04 (1:23 to 1:27 AM ET), no gate or AIL build, load under 3, two runs
