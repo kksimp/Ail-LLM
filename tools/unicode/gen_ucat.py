@@ -116,6 +116,10 @@ def main():
     out.append("\n## Lowercase mappings: (code point - previous one, zigzag delta) pairs.\n")
     out.append(lines("T_LOWER", lnums))
     out.append("\n## White_Space (is_white checks it).\nUC_WHITE_LIST := [" + ", ".join(hex(c) for c in sorted(WHITE)) + "]\n")
+    # Written out, not computed in ucat.ail: a constant computed from a list
+    # constant of another file crashes the native build at startup.
+    ascii = [CAT[GCS[flags[c]]] | (0x100 if c in WHITE else 0) for c in range(128)]
+    out.append("\n## llama.cpp's flag word of each ASCII code point.\nUC_ASCII := [" + ", ".join(str(f) for f in ascii) + "]\n")
     open("src/llm/ucat_data.ail", "w", encoding="utf-8", newline="\n").write("".join(out))
     print(f"wrote src/llm/ucat_data.ail: {len(starts)} runs, {len(lower)} lowercase mappings, Unicode {UCD_VERSION}")
 
