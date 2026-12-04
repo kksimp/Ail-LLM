@@ -67,6 +67,10 @@ DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, n
 | MiniCPM 2B dpo | `minicpm` | Q4_K_M | all match |
 | Hunyuan 0.5B Instruct | `hunyuan-dense` | Q4_K_M | all match |
 | Jais family 590M chat | `jais` | Q4_K_M | all match |
+| Gemma 1.1 2B it | `gemma` | Q4_K_M | all match |
+| EXAONE 3.5 2.4B Instruct | `exaone` | Q4_K_M | all match |
+| Phi-2 | `phi2` | Q4_K_M | all match (one near tie) |
+| StarCoder2 3B | `starcoder2` | Q4_K_M | all match |
 | Granite 3.1 1B A400M Instruct | `granitemoe` | Q4_K_M | all match |
 | TinyMixtral 4x248M MoE | `llama` with experts | Q8_0 | all match |
 | OLMoE 1B-7B 0924 Instruct | `olmoe` | Q4_K_M | all match |
@@ -75,7 +79,6 @@ DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, n
 | DeepSeek-V2-Lite Chat | `deepseek2` | Q4_K_M with Q5_0 experts | all match |
 | Qwen3 30B A3B | `qwen3moe` | Q4_K_M | text equals llama.cpp's (no reference: too big) |
 
-Gemma 1.1 2B, EXAONE 3.5 2.4B, Phi-2 and StarCoder2 3B load with the same ids as llama.cpp; their
-references did not fit in memory beside other work yet. Pythia (`gptneox`) matches exactly with `--kv f64`; with the default cache it leaves the
+Phi-4-mini loads with the same ids as llama.cpp (gpt-4o pre-tokenizer); its reference did not fit in memory yet. Pythia (`gptneox`) matches exactly with `--kv f64`; with the default cache it leaves the
 reference only at near ties (`F16_REL` in `tools/check.py`), where llama.cpp's own f32-cache
 run picks the other token too.
