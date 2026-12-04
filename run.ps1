@@ -142,6 +142,7 @@ switch ($cmd) {
         & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\app-host\windows\run.ps1')
         if ($LASTEXITCODE -ne 0) { Fail 'the app host did not build' }
         $env:AIL_ROOT = $root
+        if (-not $env:AIL_APP_ICON) { $env:AIL_APP_ICON = (Resolve-Path 'assets\chat-icon-256.png').Path }
         $env:AIL_APP_HOST = Join-Path $root 'tools\app-host\windows\build\AILAppHost.exe'
         $engine = (Resolve-Path $exe).Path
         if ($cmd -eq 'chat-shots') {

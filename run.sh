@@ -87,6 +87,8 @@ case "$cmd" in
             Darwin) "$root/tools/app-host/macos/run.sh" >&2 ;;
             Linux) "$root/tools/app-host/linux/run.sh" >&2 ;;
         esac
+        # The window's Dock and taskbar icon (assets/chat-icon-*.png).
+        export AIL_APP_ICON="${AIL_APP_ICON:-$PWD/assets/chat-icon-512.png}"
         if [ "$1" = chat-shots ]; then
             dir="${2:-build/shots}"
             mkdir -p "$dir"

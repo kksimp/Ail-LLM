@@ -61,6 +61,9 @@ chat template renders it, `--hello` says when the model is loaded, and
 
 `ail test src/chat_main.ail` runs the window's logic with no window.
 
+The Dock and taskbar icon is `assets/chat-icon-512.png` (`chat-icon-256.png` on Windows),
+passed to the host as `AIL_APP_ICON`; set that variable to use another PNG.
+
 `./run.sh chat-shots [DIR]` writes the window's demo states (`welcome`, `chat`,
 `streaming`, `advanced`, `models`; src/chat/demo.ail) to `DIR/STATE.png`
 (default `build/shots`) with no model, through the host's `AIL_APP_SHOT`.
