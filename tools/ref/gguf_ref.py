@@ -157,7 +157,7 @@ def dequant(data, info):
 
 ROPE_NORM = {"llama", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan",
              "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"}
-SWA_PATTERN = {"gemma2": 2, "gemma3": 6}
+SWA_PATTERN = {"gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4}
 
 
 class GModel(Model):
@@ -189,12 +189,23 @@ class GModel(Model):
         self.scale = scale or 1.0 / np.sqrt(self.hd)
         self.att_cap = g("attn_logit_softcapping", 50.0 if arch == "gemma2" else 0.0)
         self.fin_cap = g("final_logit_softcapping", 30.0 if arch == "gemma2" else 0.0)
-        swa = g("attention.sliding_window", 4096 if arch == "gemma2" else 0)
+        swa = g("attention.sliding_window", 4096 if arch == "gemma2" else 0) if arch in SWA_PATTERN else 0
         pat = g("attention.sliding_window_pattern", SWA_PATTERN.get(arch, 0))
         if isinstance(pat, list):
             self.swa = [swa if (i < len(pat) and pat[i]) else 0 for i in range(self.n_layers)]
         else:
             self.swa = [swa if (pat == 0 or i % pat < pat - 1) and pat != 1 else 0 for i in range(self.n_layers)]
+        nz = lambda x: x or 1.0
+        self.res_scale = nz(g("residual_scale", 1.0))
+        self.logit_scale = nz(g("logit_scale", 1.0))
+        if not gemma:
+            self.emb_scale = nz(self.emb_scale)
+        if arch == "smollm3":
+            self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
+        elif arch == "exaone4" and swa:
+            self.rope_on = [bool(w) for w in self.swa]
+        else:
+            self.rope_on = [True] * self.n_layers
         get = lambda name: dequant(data, t[name])
         opt = lambda name: get(name).astype(np.float64) if name in t else None
         self.n_rot = g("rope.dimension_count", self.hd)
@@ -231,8 +242,8 @@ class GModel(Model):
             for ours in ["q_proj", "k_proj", "v_proj"]:
                 bias = f"blk.{i}.{names[ours]}.bias"
                 L[ours + ".b"] = get(bias) if bias in t else 0.0
-            L["ln1"] = get(f"blk.{i}.attn_norm.weight")
-            L["ln2"] = get(f"blk.{i}.ffn_norm.weight")
+            L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
+            L["ln2"] = opt(f"blk.{i}.ffn_norm.weight")
             L["qn"] = opt(f"blk.{i}.attn_q_norm.weight")
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
             L["post1"] = opt(f"blk.{i}.post_attention_norm.weight")
@@ -261,17 +272,26 @@ class GModel(Model):
     def step(self, tok, pos):
         x = self.embed[tok].astype(np.float64) * self.emb_scale
         for i, L in enumerate(self.layers):
-            h = self.rms(x, L["ln1"])
-            q = (L["q_proj"] @ h + L["q_proj.b"]).reshape(self.n_heads, self.hd)
-            k = (L["k_proj"] @ h + L["k_proj.b"]).reshape(self.n_kv, self.hd)
+            h = self.rms(x, L["ln1"]) if L["ln1"] is not None else x
+            q = L["q_proj"] @ h + L["q_proj.b"]
+            k = L["k_proj"] @ h + L["k_proj.b"]
             v = (L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
-            if L["qn"] is not None:
-                q = np.stack([self.rms(r, L["qn"]) for r in q])
-            if L["kn"] is not None:
-                k = np.stack([self.rms(r, L["kn"]) for r in k])
+            for name, vec, nh in (("qn", "q", self.n_heads), ("kn", "k", self.n_kv)):
+                w = L[name]
+                cur = q if vec == "q" else k
+                if w is not None and len(w) == nh * self.hd and nh > 1:
+                    cur = self.rms(cur, w)
+                cur = cur.reshape(nh, self.hd)
+                if w is not None and len(w) == self.hd:
+                    cur = np.stack([self.rms(r, w) for r in cur])
+                if vec == "q":
+                    q = cur
+                else:
+                    k = cur
             inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
-            q = self.rope_at(q, pos, inv)
-            k = self.rope_at(k, pos, inv)
+            if self.rope_on[i]:
+                q = self.rope_at(q, pos, inv)
+                k = self.rope_at(k, pos, inv)
             self.k[i].append(k)
             self.v[i].append(v)
             K = np.stack(self.k[i])
@@ -290,8 +310,8 @@ class GModel(Model):
             o = L["o_proj"] @ out.reshape(-1)
             if L["post1"] is not None:
                 o = self.rms(o, L["post1"])
-            x = x + o
-            h = self.rms(x, L["ln2"])
+            x = x + o * self.res_scale
+            h = self.rms(x, L["ln2"]) if L["ln2"] is not None else x
             gt = L["gate_proj"] @ h
             u = L["up_proj"] @ h
             if self.gelu:
@@ -301,9 +321,9 @@ class GModel(Model):
             dn = L["down_proj"] @ a
             if L["post2"] is not None:
                 dn = self.rms(dn, L["post2"])
-            x = x + dn
+            x = x + dn * self.res_scale
         x = self.rms(x, self.norm)
-        y = self.head @ x
+        y = self.head @ x / self.logit_scale
         if self.fin_cap:
             y = self.fin_cap * np.tanh(y / self.fin_cap)
         return y

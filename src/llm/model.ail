@@ -36,6 +36,11 @@ pub struct Config
     ## output logits (Gemma 2); 0.0 for none.
     pub att_softcap float = 0.0
     pub final_softcap float = 0.0
+    ## The output of each layer's attention and MLP times this before it
+    ## joins the residual (Granite); 1.0 for none.
+    pub residual_scale float = 1.0
+    ## The logits divided by this (Granite's `logit_scale`); 1.0 for none.
+    pub logit_scale float = 1.0
     ## The features of a head that rotate (the first `n_rot`, in halves);
     ## 0 for all of them.
     pub n_rot int = 0
@@ -67,6 +72,9 @@ struct Layer
     ## The layer attends through the sliding window (`Config.swa`), and
     ## rotates with `Model.inv_swa` where that is not empty.
     swa bool = false
+    ## The layer rotates its queries and keys; false for the layers without
+    ## positions (SmolLM 3's every fourth, EXAONE 4's global ones).
+    rope bool = true
 
 ## The gate's activations (`Config.act`).
 pub ACT_SILU := 0
@@ -998,6 +1006,9 @@ pub fn arch_blocks(m Model) bool
     c.act == ACT_SILU
         and (c.n_rot == 0 or c.n_rot == c.hd)
         and c.rope_mscale == 1.0
+        and c.residual_scale == 1.0
+        and c.logit_scale == 1.0
+        and m.layers.all(|ly| ly.rope and not ly.ln1.is_empty() and not ly.ln2.is_empty())
         and c.att_scale == 0.0
         and c.att_softcap == 0.0
         and c.final_softcap == 0.0
@@ -1363,23 +1374,38 @@ fn layer_rot(m Model, l Layer, pos int, cs List[float], sn List[float])(List[flo
 ## The queries or keys `v` (`nh` heads) of layer `l` ready for attention:
 ## each head's RMSNorm where the layer has one (`nw`, `Layer.qn` or `kn`, in
 ## the file's order), then `rope_qk`.
-fn qk_ready(m Model, mut v List[float], nh int, nw List[float], cs List[float], sn List[float])
+fn qk_ready(m Model, l Layer, mut v List[float], nh int, nw List[float], cs List[float], sn List[float])
     cfg := m.cfg
     hd := cfg.hd
-    if not nw.is_empty()
+    if nw.len() == nh * hd and nh > 1
+        # One norm over every head together (OLMo 2).
+        mut out := rms(v[..nh * hd], nw, cfg.eps)
+        out.extend(v[nh * hd..])
+        v = out
+    elif not nw.is_empty()
         mut out := List[float]()
         for h in 0..nh
             out.extend(rms(v[h * hd..(h + 1) * hd], nw, cfg.eps))
         out.extend(v[nh * hd..])
         v = out
-    rope_qk(cfg, mut v, nh, cs, sn)
+    if l.rope
+        rope_qk(cfg, mut v, nh, cs, sn)
+    elif cfg.rope_perm
+        # No rotation in this layer (`Layer.rope`), but the order of the
+        # others, so that every layer's heads read alike.
+        v = unperm(v, nh, hd, cfg.n_rot)
 
 ## `o`, the output of a layer's attention or MLP, through its norm `w` (the
 ## layer's `post1` or `post2`) where it has one.
 fn post_norm(m Model, o List[float], w List[float]) List[float]
-    if w.is_empty()
-        return o
-    rms(o[..m.cfg.dim], w, m.cfg.eps)
+    y := if w.is_empty() then o else rms(o[..m.cfg.dim], w, m.cfg.eps)
+    rs := m.cfg.residual_scale
+    if rs == 1.0 then y else [v * rs for v in y]
+
+## `x` through a layer's norm `w` before attention or the MLP; `x` itself
+## where the layer has none there (OLMo 2 and EXAONE 4 norm only after).
+fn pre_norm(m Model, x List[float], w List[float]) List[float]
+    if w.is_empty() then x else rms(x, w, m.cfg.eps)
 
 fn layer_fwd(
     m Model,
@@ -1391,19 +1417,19 @@ fn layer_fwd(
     sn List[float],
 ) List[float]
     cfg := m.cfg
-    h := rms(x, l.ln1, cfg.eps)
+    h := pre_norm(m, x, l.ln1)
     qkv := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
     mut q := qkv[0]
     mut k := qkv[1]
     v := qkv[2]
     lc, ls := layer_rot(m, l, pos, cs, sn)
-    qk_ready(m, mut q, cfg.n_heads, l.qn, lc, ls)
-    qk_ready(m, mut k, cfg.n_kv, l.kn, lc, ls)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
     kv_add1(mut kv, k, v, m)
     att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
     o := post_norm(m, matvec(m.d, l.o, m.bf, fit(att, l.o.cols)), l.post1)
     x2 := [x[i] + o[i] for i in 0..cfg.dim]
-    h2 := rms(x2, l.ln2, cfg.eps)
+    h2 := pre_norm(m, x2, l.ln2)
     if mlp_fusable(m, l)
         dn := post_norm(m, mlp_fused(m, l, h2), l.post2)
         return [x2[i] + dn[i] for i in 0..cfg.dim]
@@ -1429,7 +1455,9 @@ fn scale_emb(m Model, x List[float]) List[float]
     if s == 1.0 then x else [v * s for v in x]
 
 ## Logits through the model's final soft cap (`Config.final_softcap`).
-fn cap_logits(m Model, y List[float]) List[float]
+fn cap_logits(m Model, y0 List[float]) List[float]
+    ls := m.cfg.logit_scale
+    y := if ls == 1.0 then y0 else [v / ls for v in y0]
     c := m.cfg.final_softcap
     if c == 0.0 then y else [c * (v / c).tanh() for v in y]
 
@@ -1517,7 +1545,7 @@ fn layer_fwd_multi(
     cfg := m.cfg
     nt := xs.len()
     mut t := clock(ns)
-    hs := [rms(x, l.ln1, cfg.eps) for x in xs]
+    hs := [pre_norm(m, x, l.ln1) for x in xs]
     t = lap(mut ns, ST_NORM, t)
     qkv := matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns)
     t = clock(ns)
@@ -1526,8 +1554,8 @@ fn layer_fwd_multi(
     mut work := 0
     for j in 0..nt
         lc, ls := layer_rot(m, l, at[j], cs[j], sn[j])
-        qk_ready(m, mut qs[j], cfg.n_heads, l.qn, lc, ls)
-        qk_ready(m, mut ks[j], cfg.n_kv, l.kn, lc, ls)
+        qk_ready(m, l, mut qs[j], cfg.n_heads, l.qn, lc, ls)
+        qk_ready(m, l, mut ks[j], cfg.n_kv, l.kn, lc, ls)
         work += at[j] + 1
     t = lap(mut ns, ST_ROPE, t)
     # Each stream's tokens at once: a half-precision block is built once for
@@ -1572,7 +1600,7 @@ fn layer_fwd_multi(
     t = clock(ns)
     x2 := [[xs[j][i] + os[j][i] for i in 0..cfg.dim] for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
-    h2 := [rms(x, l.ln2, cfg.eps) for x in x2]
+    h2 := [pre_norm(m, x, l.ln2) for x in x2]
     t = lap(mut ns, ST_NORM, t)
     dn0 := if mlp_k_ok(l, nt) and cfg.act == ACT_SILU then mlp_k(m, l, h2, mut ns) else mlp_split(m, l, h2, mut ns)
     dn := [post_norm(m, y, l.post2) for y in dn0]
