@@ -3,6 +3,7 @@
 #   .\run.ps1 build                         build only
 #   .\run.ps1 MODEL "prompt" [options]      generate (-n N, --chat, --sample, --stop...; see docs/USAGE.md)
 #   .\run.ps1 tokenize MODEL FILE           print token ids
+#   .\run.ps1 templatecheck [MODEL]...      chat template engine against jinja2 (and llama-server with $env:LLAMA_SERVER)
 #   .\run.ps1 serve MODEL [--http ADDR] ... resident engine: JSON lines on stdin/stdout
 #   .\run.ps1 samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   .\run.ps1 trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
@@ -76,12 +77,13 @@ $cmd = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
 $rest = @($args | Select-Object -Skip 1)
 
 switch ($cmd) {
-    { $_ -in '', '-h', '--help' } { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 16; exit 0 }
+    { $_ -in '', '-h', '--help' } { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 17; exit 0 }
     '--accel' { Fail '--accel is the Metal build (macOS only)' }
     'build' { Build; [Console]::Error.WriteLine("built $exe"); exit 0 }
     'samebits' { Build; Run-Py 'tools/samebits.py' (@($exe) + $rest) }
     'trace' { Build; Run-Py 'tools/trace.py' (@($exe) + $rest) }
     'check' { Build; Run-Py 'tools/check.py' $rest }
+    'templatecheck' { Build; Run-Py 'tools/chat/check.py' (@($exe) + $rest) }
     'bench-setup' { & powershell -NoProfile -ExecutionPolicy Bypass -File tools\bench\get-llama.ps1; exit $LASTEXITCODE }
     'bench' {
         Build
