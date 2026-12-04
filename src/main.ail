@@ -10,19 +10,25 @@ fn usage(why str) never
                               [--stepwise] [--logits FILE]
                               [--save-cache FILE] [--load-cache FILE]
                               [--no-lookup] [--draft "1 2 3"] [--draft-file FILE]...
-                              [--draft-template TEXT] [--draft-schema FILE] [--kv f64] [--act 8|16] [--full-head]
+                              [--draft-template TEXT] [--draft-schema FILE] [--kv f64|i8] [--act 8|16] [--q6 fast] [--full-head]
+                              [--prompt-file FILE]
                               [--memo FILE [--memo-trust]] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact]
                               [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh] [--bf16-fold kernel|ail]
+                              [--helper MODEL_DIR [--helper-k K] [--helper-p P] [--helper-threads N] [--helper-act 8|exact] [--helper-head N] [--threads N] [--helper-force]]
+                              [--gate]
                ail-llm replay MODEL_DIR PROMPT --out "IDS" [--no-resync] [--trace] [options as above]
                ail-llm tokenize MODEL_DIR|FILE.gguf TEXT_FILE
                ail-llm gguf FILE.gguf
-               ail-llm kernels MODEL_DIR [--act 8|16] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact]
+               ail-llm align MODEL_DIR [OUT_DIR]
+               ail-llm kernels MODEL_DIR [--act 8|16] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact]
                               [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh] [--dump-plan DIR] [--bf16-fold kernel|ail] [REPS]
                ail-llm blocks MODEL_DIR [--act 8|16] [--bf16-fold kernel|ail] [REPS]
-               ail-llm batch MODEL_DIR PROMPTS_FILE [-n N] [--chat] [--act 8] [--kv f64] [--widths "1 2 5"]
+               ail-llm batch MODEL_DIR PROMPTS_FILE [-n N] [--chat] [--act 8] [--q6 fast] [--kv f64|i8] [--widths "1 2 5"]
                ail-llm glue MODEL_DIR [--act 8] [--at N] [REPS]
                ail-llm shape MODEL_DIR [--variants "t128 tw+fuse a8 a16l ..."] [ROUNDS] [REPS]
                ail-llm picks MODEL_DIR PROMPT [-n N] [--chat] [--act 8] [--reps R]
+               ail-llm gate MODEL_DIR FILE.ail [plain|gate|reprompt|verify] [N] [AIL_COMMAND]
+               ail-llm closure AIL_COMMAND FILE.ail...
         MODEL_DIR may be a GGUF file (Q4_0, Q8_0, Q2_K to Q6_K) wherever it appears.
         Greedy unless --sample or a sampling flag is given; then the values not given
         come from the model's generation_config.json. --temp 0 is greedy.
@@ -44,6 +50,15 @@ fn set_fold(mut m llm.Model, v str)
     elif v != ""
         usage("--bf16-fold takes kernel or ail")
 
+## The form of the 8-bit cache's keys (`AIL_LLM_KV8`, `llm.kv8_from_env`) when
+## `on`, else 0.
+fn kv8_form(on bool) int
+    if not on
+        return 0
+    v := llm.kv8_from_env() else err
+        fail(err.msg)
+    v
+
 fn fail(msg str) never
     io.eprint("error: {msg}")
     io.exit(1)
@@ -63,6 +78,65 @@ fn tokenize_cmd(args List[str])
 
 ## `ail-llm gguf FILE`: what a GGUF file holds: its metadata (arrays by their
 ## length) and its tensors by type.
+## `ail-llm align MODEL_DIR`: rewrites `model.safetensors` once so its data
+## starts on a multiple of 16 bytes (the JSON header padded with spaces, which
+## the format allows; every tensor keeps its offset from the data's start).
+## AIL maps a range of the file on the GPU with no copy only from such an
+## offset (std.gpu.54), so `--gpu-token` then holds no copy of those weights.
+## The new file is written beside the old one and renamed over it. With
+## OUT_DIR the aligned model goes there instead (the directory's other files
+## copied beside it) and MODEL_DIR is left as it is: a copy that needs the
+## model's size of disk once, not twice.
+fn align_cmd(args List[str])
+    if args.len() != 2 and args.len() != 3
+        usage("align takes MODEL_DIR [OUT_DIR]")
+    path := "{args[1]}/model.safetensors"
+    out := if args.len() == 3 then "{args[2]}/model.safetensors" else path
+    if args.len() == 3
+        fs.make_dir(args[2]) else err
+            fail("cannot make {args[2]}: {err}")
+        for f in fs.glob("{args[1]}/*")
+            name := f.split("/").last() else continue
+            if name == "model.safetensors"
+                continue
+            data := fs.read_bytes(f) else continue
+            fs.write_bytes("{args[2]}/{name}", data) else err
+                fail("cannot write {args[2]}/{name}: {err}")
+    d := fs.map(path) else fail("cannot map {path}")
+    if d.len() < 8
+        fail("{path} is too short for a safetensors header")
+    n := d.i64_le(0)
+    if n <= 0 or 8 + n > d.len()
+        fail("{path}: bad safetensors header length {n}")
+    pad := (16 - (8 + n) % 16) % 16
+    if pad == 0 and out == path
+        print("{path}: the data starts at byte {8 + n}, a multiple of 16; nothing to do")
+        return
+    tmp := "{out}.{proc.pid()}.tmp"
+    mut h := List[u8]()
+    h.push_u32_le(n + pad)
+    h.push_u32_le(0)
+    h.push_bytes(d[8..8 + n])
+    h.push_bytes(b"                "[0..pad])
+    fs.write_bytes(tmp, bytes.from_list(h)) else err
+        fail("cannot write {tmp}: {err}")
+    step := 64 * 1024 * 1024
+    mut at := 8 + n
+    while at < d.len()
+        to := (at + step).min(d.len())
+        fs.append_bytes(tmp, d[at..to]) else err
+            msg := "cannot write {tmp}: {err}"
+            fs.remove(tmp) else
+                fail(msg)
+            fail(msg)
+        at = to
+    fs.rename(tmp, out) else err
+        msg := "cannot write {out}: {err}"
+        fs.remove(tmp) else
+            fail(msg)
+        fail(msg)
+    print("{out}: header padded by {pad} bytes, the data now starts at byte {8 + n + pad}; {d.len() + pad} bytes written. Saved prompt caches of this model no longer match (the file's hash changed).")
+
 fn gguf_cmd(args List[str])
     if args.len() != 2
         usage("gguf takes FILE.gguf")
@@ -90,7 +164,7 @@ fn gguf_cmd(args List[str])
     for ty in count.keys().sorted()
         print("  {ty}: {count[ty]} tensors, {size[ty] / 1048576} MiB")
 
-## `ail-llm kernels MODEL_DIR [--act 8] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact]
+## `ail-llm kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact]
 ## [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh] [--dump-plan DIR] [REPS]`: the
 ## one-token products of layer 0 and the head, timed alone
 ## (`llm.bench_kernels`), then the head on the GPU against the CPU
@@ -101,7 +175,7 @@ fn gguf_cmd(args List[str])
 ## form, for AIL's tools/gpu/layer/replay.cpp (at position 17, or `--at N`).
 fn kernels_cmd(args List[str])
     if args.len() < 2
-        usage("kernels takes MODEL_DIR [--act 8] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh] [--dump-plan DIR] [REPS]")
+        usage("kernels takes MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh] [--dump-plan DIR] [REPS]")
     mut m := llm.load(args[1]) else err
         fail(err.msg)
     mut reps := 30
@@ -113,6 +187,7 @@ fn kernels_cmd(args List[str])
     mut at_set := false
     mut prompt := ""
     mut att := 0
+    mut q6 := false
     m.kv_f16 = true
     mut i := 2
     while i < args.len()
@@ -121,9 +196,14 @@ fn kernels_cmd(args List[str])
             i += 1
         elif args[i] == "--act"
             llm.set_act8(mut m, true)
+        elif args[i] == "--q6" and i + 1 < args.len()
+            q6 = q6_arg(args[i + 1])
+            i += 1
         elif args[i] == "--kv" and i + 1 < args.len()
             m.kv_f16 = args[i + 1] != "f64"
             i += 1
+        elif args[i] == "--pad"
+            print(llm.pad_groups(mut m))
         elif args[i] == "--at" and i + 1 < args.len()
             if n := args[i + 1].to_int()
                 at = n
@@ -158,6 +238,8 @@ fn kernels_cmd(args List[str])
         print(llm.use_gpu_head(mut m, gpu_head))
     if gpu_layers != ""
         print(llm.use_gpu_layers(mut m, gpu_layers))
+    if q6
+        print(llm.set_q6_fast(mut m))
     if dump != ""
         dump_plans(m, dump, if at_set then at else 17)
         return
@@ -239,12 +321,14 @@ fn dump_plans(m llm.Model, dir str, pos int)
 ## whose ids differ together, and the decode rates.
 fn batch_cmd(args List[str])
     if args.len() < 3
-        usage("batch takes MODEL_DIR PROMPTS_FILE [-n N] [--chat] [--act 8] [--kv f64] [--widths LIST] [--ids]")
+        usage("batch takes MODEL_DIR PROMPTS_FILE [-n N] [--chat] [--act 8] [--q6 fast] [--kv f64|i8] [--widths LIST] [--ids]")
     dir := args[1]
     mut n := 64
     mut chat := false
     mut act8 := false
+    mut q6 := false
     mut kv16 := true
+    mut kv8 := false
     mut widths := List[int]()
     mut as_ids := false
     mut i := 3
@@ -257,8 +341,12 @@ fn batch_cmd(args List[str])
         elif f == "--act"
             act8 = v == "8"
             i += 1
+        elif f == "--q6"
+            q6 = q6_arg(v)
+            i += 1
         elif f == "--kv"
             kv16 = v != "f64"
+            kv8 = v == "i8"
             i += 1
         elif f == "--widths"
             for x in v.words()
@@ -274,7 +362,11 @@ fn batch_cmd(args List[str])
     mut m := llm.load(dir) else err
         fail(err.msg)
     m.kv_f16 = kv16
+    m.kv_i8 = kv8
+    m.kv8 = kv8_form(kv8)
     llm.set_act8(mut m, act8)
+    if q6
+        io.eprint(llm.set_q6_fast(mut m))
     tk := tokenizer_of(dir)
     text := fs.read_text(args[2]) else fail("cannot read {args[2]}")
     mut prompts := List[List[int]]()
@@ -327,11 +419,105 @@ fn batch_cmd(args List[str])
                 io.eprint("stream {s} of {w}: DIFFERENT ids {b.ids[s].join(" ")}")
         io.eprint("streams {w} | alone: {total} tok in {alone} ms ({rate(total, alone)} tok/s) | together: {total} tok in {b.ms} ms ({rate(total, b.ms)} tok/s, {b.passes} passes) | {same} of {w} streams same ids")
 
+## `ail-llm gate MODEL_DIR FILE.ail [MODE] [N] [AIL]`: completes the last
+## function of an AIL file with the checker gate, plainly, or with a re-prompt
+## (`llm.gate_run`). The `ail` command is `llm.find_ail`'s when not given.
+fn gate_cmd(args List[str])
+    if args.len() < 3
+        usage("gate takes MODEL_DIR FILE.ail [plain|gate|reprompt|verify] [N] [AIL_COMMAND]")
+    mode := if args.len() > 3 then args[3] else "gate"
+    if not ["plain", "gate", "reprompt", "verify"].contains(mode)
+        usage("gate mode is plain, gate, reprompt or verify")
+    n := if args.len() > 4 then int_arg("N", args[4]) else 120
+    ail := if args.len() > 5 then args[5] else ail_command()
+    lines := llm.gate_run(args[1], args[2], mode, n, ail, 2) else err
+        fail(err.msg)
+    for line in lines
+        print(line)
+
+## The `ail` command the checker gate runs (`llm.find_ail`), or the reason
+## there is none.
+fn ail_command() str
+    llm.find_ail() else fail("the checker gate cannot find `ail`: set AIL_LLM_AIL=/path/to/ail, or run through ./run.sh, which clones the pinned AIL into .ail-src")
+
 fn rate(n int, ms int) str
     if ms <= 0
         return "-"
     v := n.to_float() * 1000.0 / ms.to_float()
     "{v:.2}"
+
+## The helper of `--helper` for main model `m`: loaded with the same KV
+## cache kind, its activations as `--helper-act` says; with
+## `--helper-threads N` it runs ahead on its own task with `N` of the pool's
+## threads and the main model's products keep the others.
+fn helper_of(a Args, mut m llm.Model) llm.Helper
+    # Placement (the designer's rule): the helper runs only on a unit the
+    # main model does not use, tried in order; none found, decoding goes on
+    # without it at no cost (the helper is not even loaded).
+    # `--helper-force` keeps the shared-core modes (in turn, or
+    # `--helper-threads N` carved out of the pool) for tests and measurement.
+    cores := task.threads()
+    main_w := if a.threads > 0 then a.threads.min(cores) else cores
+    spare := cores - main_w
+    mut threads := a.helper_threads
+    hwait := (env.get("AIL_LLM_HELPER_WAIT") else "").to_int() else 0
+    mut on_ne := false
+    ne_off := (env.get("AIL_LLM_HELPER_NE") else "") == "0"
+    if not a.helper_force and not ne_off and llm.neural_engine() == ""
+        # The first placement: the Neural Engine, and the main model keeps
+        # every core.
+        io.eprint("helper: on the neural engine, the main model on {main_w} cores")
+        on_ne = true
+    if not a.helper_force and not on_ne
+        ne := if ne_off then "off (AIL_LLM_HELPER_NE=0)" else llm.neural_engine()
+        gpu := llm.gpu_engine()
+        if spare < 1
+            io.eprint("helper: no spare unit for it (neural engine: {ne}; GPU: {gpu}; CPU: the main model uses all {cores} cores, `--threads N` leaves the rest to the helper); decoding without a helper")
+            return llm.no_helper()
+        io.eprint("helper: on {spare} spare CPU cores, the main model on {main_w} (neural engine: {ne}; GPU: {gpu})")
+        threads = spare
+    mut hm := llm.load(a.helper) else err
+        fail("--helper: {err.msg}")
+    if hm.cfg.vocab != m.cfg.vocab
+        fail("--helper: the helper's vocabulary ({hm.cfg.vocab}) is not the main model's ({m.cfg.vocab})")
+    n := threads
+    mut h := llm.no_helper()
+    if on_ne
+        # Its task waits on the Neural Engine: the pool stays the main model's.
+        h.task = [llm.HelperLoad(
+            dir: a.helper,
+            act8: false,
+            kv_f16: m.kv_f16,
+            head: 0,
+            workers: 0,
+            ne: true,
+            wait_ms: hwait,
+        )]
+    elif n > 0
+        # On its own task the helper loads and owns its model there
+        # (`helper_task`): nothing of this task's reaches it.
+        llm.set_workers(mut m, if a.helper_force then (cores - n).max(1) else main_w)
+        h.task = [llm.HelperLoad(
+            dir: a.helper,
+            act8: a.helper_act8,
+            kv_f16: m.kv_f16,
+            head: a.helper_head,
+            workers: n.min(cores),
+            ne: false,
+            wait_ms: hwait,
+        )]
+    else
+        hm.kv_f16 = m.kv_f16
+        # Rows of 14 groups take the kernels' slow path: pad them (`pad_groups`).
+        pad := llm.pad_groups(mut hm)
+        io.eprint("helper: {pad}")
+        llm.set_act8(mut hm, a.helper_act8)
+        llm.cut_head(mut hm, a.helper_head)
+        h.eng = [llm.cpu_drafter(hm, pad.contains(" a row, ") or pad.contains("none needed"))]
+    h.k = a.helper_k
+    h.min_p = a.helper_p
+    h.ahead = n > 0 or on_ne
+    h
 
 ## The command line of a generation. Sampling values are `none` when not given.
 struct Args
@@ -348,8 +534,14 @@ struct Args
     load_cache str
     lookup bool
     kv_f16 bool
+    ## `--kv i8`: the 8-bit KV cache (`Model.kv_i8`; `kv_f16` is on too).
+    kv_i8 bool
+    ## `--kv` was given: the cache's size is reported.
+    kv_set bool
     act8 bool
     act16 bool
+    ## `--q6 fast` (`llm.set_q6_fast`).
+    q6_fast bool
     ## `--gpu-head exact|greedy|exact-msl|greedy-msl|f32`, or `""` for the head on the CPU.
     gpu_head str
     ## `--gpu-layers exact`, or `""` for the layers on the CPU.
@@ -382,6 +574,28 @@ struct Args
     full_head bool
     ## `picks --reps R`.
     reps int
+    ## `--helper MODEL_DIR` (llm/helper.ail), how far it runs ahead
+    ## (`--helper-k`), its threshold in 1/1000ths (`--helper-p`), the pool
+    ## threads it may use running ahead on its own task (`--helper-threads`,
+    ## 0: it runs in turn with the main model), and its activations
+    ## (`--helper-act 8|exact`).
+    helper str
+    helper_k int
+    helper_p int
+    helper_threads int
+    helper_act8 bool
+    ## `--helper-head N`: the helper's head cut to its first N rows (0: whole).
+    helper_head int
+    ## `--helper-force`: run the helper on the main model's cores (in turn,
+    ## or `--helper-threads N` of them) although no spare unit was found.
+    helper_force bool
+    ## `--threads N`: the main model's workers when a helper takes the
+    ## others (0: every core).
+    threads int
+    ## `--gate`: the checker gate (llm/gate.ail) on the CPU decode path, and
+    ## the `ail` command it runs (`gate_args`).
+    gate bool
+    gate_ail str
 
 fn num_arg(flag str, v str) float
     v.to_float() else usage("bad {flag} {v}")
@@ -402,8 +616,11 @@ fn parse_args(args List[str]) Args
         quiet: false,
         stepwise: false,
         kv_f16: true,
+        kv_i8: false,
+        kv_set: false,
         act8: false,
         act16: false,
+        q6_fast: false,
         gpu_head: "",
         gpu_layers: "",
         bf16_fold: "",
@@ -433,6 +650,16 @@ fn parse_args(args List[str]) Args
         stop_block: false,
         full_head: false,
         reps: 1,
+        helper: "",
+        helper_k: llm.HELPER_K,
+        helper_p: llm.HELPER_P,
+        helper_threads: 0,
+        helper_act8: true,
+        helper_head: 0,
+        helper_force: false,
+        threads: 0,
+        gate: false,
+        gate_ail: "",
     )
     mut i := 1
     while i < args.len()
@@ -471,15 +698,23 @@ fn parse_args(args List[str]) Args
                 a.out_ids.push(int_arg("output id", w))
             took = 2
         elif has and f == "--kv"
-            if v != "f16" and v != "f64"
-                usage("--kv takes f16 or f64")
-            a.kv_f16 = v == "f16"
+            if v != "f16" and v != "f64" and v != "i8"
+                usage("--kv takes f16, f64 or i8")
+            a.kv_f16 = v != "f64"
+            a.kv_i8 = v == "i8"
+            a.kv_set = true
+            took = 2
+        elif has and f == "--prompt-file"
+            a.prompt = fs.read_text(v) else fail("cannot read {v}")
             took = 2
         elif has and f == "--act"
             if v != "8" and v != "16" and v != "exact"
                 usage("--act takes 8, 16 or exact")
             a.act8 = v == "8"
             a.act16 = v == "16"
+            took = 2
+        elif has and f == "--q6"
+            a.q6_fast = q6_arg(v)
             took = 2
         elif has and f == "--memo"
             a.memo = v
@@ -531,6 +766,29 @@ fn parse_args(args List[str]) Args
         elif has and f == "--stop"
             a.stops.push(v)
             took = 2
+        elif has and f == "--helper"
+            a.helper = v
+            took = 2
+        elif has and f == "--helper-k"
+            a.helper_k = int_arg(f, v).max(1)
+            took = 2
+        elif has and f == "--helper-p"
+            a.helper_p = (num_arg(f, v) * 1000.0).to_int()
+            took = 2
+        elif has and f == "--helper-threads"
+            a.helper_threads = int_arg(f, v).max(0)
+            took = 2
+        elif has and f == "--threads"
+            a.threads = int_arg(f, v).max(1)
+            took = 2
+        elif has and f == "--helper-head"
+            a.helper_head = int_arg(f, v).max(0)
+            took = 2
+        elif has and f == "--helper-act"
+            if v != "8" and v != "exact"
+                usage("--helper-act takes 8 or exact")
+            a.helper_act8 = v == "8"
+            took = 2
         elif has and f == "--reps"
             a.reps = int_arg(f, v).max(1)
             took = 2
@@ -551,6 +809,10 @@ fn parse_args(args List[str]) Args
             a.no_resync = true
         elif f == "--quiet"
             a.quiet = true
+        elif f == "--helper-force"
+            a.helper_force = true
+        elif f == "--gate"
+            a.gate = true
         elif f == "--stepwise"
             a.stepwise = true
         elif f == "--sample"
@@ -569,6 +831,81 @@ fn parse_args(args List[str]) Args
     if a.memo_trust and a.memo == ""
         usage("--memo-trust needs --memo FILE")
     a
+
+## `--gate` decodes greedily on the CPU in a loop of its own: sampling is
+## refused, drafts, memos and the helper are dropped with one line on
+## standard error, and the `ail` command is found before the model loads.
+fn gate_args(a0 Args) Args
+    if not a0.gate
+        return a0
+    s := sample_opts(a0)
+    if s.temp > 0.0 or s.repeat_penalty != 1.0
+        usage("--gate decodes greedily: it takes no sampling flags but --temp 0")
+    mut a := a0
+    if a.memo != ""
+        or a.helper != ""
+        or not a.draft.is_empty()
+        or not a.draft_files.is_empty()
+        or a.template != ""
+        or a.schema != ""
+        io.eprint("--gate: drafts, memos and the helper are not used in this mode")
+    a.memo = ""
+    a.memo_trust = false
+    a.helper = ""
+    a.draft = []
+    a.draft_files = []
+    a.template = ""
+    a.schema = ""
+    a.gate_ail = ail_command()
+    a
+
+## The AIL text a gated output continues: the prompt without `--chat` (with
+## `--ids`, its tokens' text), nothing with it (the output is then checked as
+## a program of its own).
+fn gate_code(a Args, tk llm.Tokenizer) str
+    if a.chat
+        return ""
+    if not a.ids.is_empty()
+        mut b := List[u8]()
+        for t in a.ids
+            b.extend(llm.token_bytes(tk, t))
+        return bytes.from_list(b).text()
+    a.prompt
+
+## Removes the file `p`, if it is there.
+fn drop_file(p str)
+    fs.remove(p) else
+        return
+
+## Generation with the checker gate (`--gate`, llm/gate.ail) after the
+## prompt's `logits`: greedy on the CPU, each finished line checked as part of
+## the program `gate_code` starts. The output is printed whole at the end,
+## since a repair may change an earlier line, then the summary lines.
+fn gate_mode(
+    a Args,
+    m llm.Model,
+    mut c llm.Cache,
+    tk llm.Tokenizer,
+    ids List[int],
+    logits List[float],
+    o llm.GenOpts,
+    load_ms int,
+    pre_ms int,
+    first_ms int,
+)
+    gopts := llm.cli_gate_opts(a.gate_ail, o.max_tokens, o.eos, o.stops)
+    mut st := llm.new_gate_stats()
+    g := llm.generate_gated(m, mut c, tk, ids, logits, gate_code(a, tk), gopts, mut st) else err
+        drop_file(gopts.tmp)
+        fail(err.msg)
+    drop_file(gopts.tmp)
+    if not a.quiet
+        print(g.text)
+    io.eprint("load {load_ms} ms | prompt {ids.len()} tok in {pre_ms} ms ({rate(ids.len(), pre_ms)} tok/s) | first token at {first_ms} ms | generated {g.ids.len()} tok in {g.ms} ms ({rate(g.ids.len(), g.ms)} tok/s) | end {g.finish.name()} | checker gate ({a.gate_ail})")
+    for line in llm.gate_report(st)
+        io.eprint(line)
+    io.eprint("prompt ids {ids.join(" ")}")
+    io.eprint("ids {g.ids.join(" ")}")
 
 ## The sampling settings: greedy, unless sampling was asked for; then the
 ## model's defaults with the flags given on top, and a seed from the clock
@@ -593,10 +930,10 @@ fn sample_opts(a Args) llm.SampleOpts
     o
 
 ## `--gpu-head greedy` gives the same tokens: greedy picks with no penalty,
-## and no logits written out.
+## no logits written out, and no checker gate (a ban needs the next best).
 fn greedy_head_ok(a Args) bool
     s := sample_opts(a)
-    s.temp <= 0.0 and s.repeat_penalty == 1.0 and a.logits_file == ""
+    s.temp <= 0.0 and s.repeat_penalty == 1.0 and a.logits_file == "" and not a.gate
 
 fn show(quiet bool, piece bytes) bool
     if not quiet
@@ -665,6 +1002,7 @@ fn replay_cmd(args List[str])
         known: [],
         known_eos: false,
         template: draft_template(a, tk),
+        helper: llm.no_helper(),
     )
     r := llm.replay(o, tk, ids, a.out_ids, a.act8, not a.no_resync)
     mut cost := 0.0
@@ -701,6 +1039,8 @@ fn token_mode(
         or a.template != ""
         or a.schema != ""
         io.eprint("--gpu-token: prefix files, memos and drafts are not used in this mode")
+    if a.gate
+        io.eprint("--gpu-token: the checker gate (--gate) is not used in this mode; decoding goes on without it")
     mut o := llm.gen_opts(m, a.dir, a.n)
     o.sample = sample_opts(a)
     o.stops = llm.StopRules(strs: a.stops, line: a.stop_line, block: a.stop_block)
@@ -737,11 +1077,19 @@ fn picks_cmd(args List[str])
     mut m := llm.load(a.dir) else err
         fail(err.msg)
     m.kv_f16 = a.kv_f16
+    m.kv_i8 = a.kv_i8
+    m.kv8 = kv8_form(a.kv_i8)
     llm.set_act8(mut m, a.act8)
     set_fold(mut m, a.bf16_fold)
     tk := tokenizer_of(a.dir)
     for line in llm.check_picks(m, prompt_ids(a, tk), a.n, a.reps)
         print(line)
+
+## `--q6 fast` is on (`exact`: off, the default).
+fn q6_arg(v str) bool
+    if v != "fast" and v != "exact"
+        usage("--q6 takes fast or exact")
+    v == "fast"
 
 ## How `--act 16` runs its products (the same numbers either way):
 ## `AIL_LLM_ACT16=kernel` through `rows_u4i8` with a zero third plane,
@@ -791,33 +1139,53 @@ fn main()
     if args.len() > 0 and args[0] == "gguf"
         gguf_cmd(args)
         return
+    if args.len() > 0 and args[0] == "align"
+        align_cmd(args)
+        return
     if args.len() > 0 and args[0] == "picks"
         picks_cmd(args)
         return
     if args.len() > 0 and args[0] == "batch"
         batch_cmd(args)
         return
+    if args.len() > 2 and args[0] == "closure"
+        lines := llm.closure_survey(args[1], args[2..]) else err
+            fail(err.msg)
+        for line in lines
+            print(line)
+        return
+    if args.len() > 0 and args[0] == "gate"
+        gate_cmd(args)
+        return
     if args.len() > 0 and args[0] == "serve"
         serve.run(args)
-    a := parse_args(args)
+    a := gate_args(parse_args(args))
     dir := a.dir
     t0 := time.mono_ns()
     mut m := llm.load(dir) else err
         fail(err.msg)
     m.kv_f16 = a.kv_f16
+    m.kv_i8 = a.kv_i8
+    m.kv8 = kv8_form(a.kv_i8)
     llm.set_act8(mut m, a.act8)
     if a.act16
         llm.set_act16(mut m, act16_mode())
     set_fold(mut m, a.bf16_fold)
     m.pick = not a.full_head
-    if a.gpu_layers != ""
+    if a.gpu_layers != "" and a.kv_i8
+        io.eprint("--gpu-layers: not with --kv i8 (the device writes half precision); the layers stay on the CPU")
+    elif a.gpu_layers != ""
         io.eprint(llm.use_gpu_layers(mut m, a.gpu_layers))
+    if a.gpu_token != "" and a.kv_i8
+        io.eprint("--kv i8: --gpu-token keeps its device cache in half precision; the 8-bit cache is the CPU path's")
     if a.gpu_head.starts_with("greedy") and not greedy_head_ok(a)
-        io.eprint("--gpu-head greedy computes only the largest logit: it needs greedy decoding with no repeat penalty and no --logits; the head stays on the CPU")
+        io.eprint("--gpu-head greedy computes only the largest logit: it needs greedy decoding with no repeat penalty, no --logits and no --gate; the head stays on the CPU")
     elif a.gpu_head != ""
         io.eprint(llm.use_gpu_head(mut m, a.gpu_head))
     if a.gpu_token != ""
         io.eprint(llm.use_gpu_token(mut m, a.gpu_token))
+    if a.q6_fast
+        io.eprint(llm.set_q6_fast(mut m))
     tk := tokenizer_of(dir)
     load_ms := time.since_ms(t0)
     ids := prompt_ids(a, tk)
@@ -835,6 +1203,15 @@ fn main()
     o.draft = a.draft
     o.refs = draft_refs(a, tk)
     o.template = draft_template(a, tk)
+    if m.q6_fast
+        # No drafts in this mode (`llm.set_q6_fast`): nothing to look up, and
+        # no helper is loaded.
+        o.lookup = false
+        o.draft = []
+        if a.helper != ""
+            io.eprint("--q6 fast: drafts are off in this mode; --helper is not used")
+    elif a.helper != ""
+        o.helper = helper_of(a, mut m)
     s := o.sample
     if s.temp > 0.0
         io.eprint("sampling: temp {s.temp} top-k {s.top_k} top-p {s.top_p} min-p {s.min_p} repeat-penalty {s.repeat_penalty} seed {s.seed}")
@@ -885,7 +1262,16 @@ fn main()
     if a.logits_file != ""
         fs.write_text(a.logits_file, logits.join("\n")) else err
             fail("cannot write {a.logits_file}: {err}")
+    if a.gate
+        gate_mode(a, m, mut c, tk, ids, logits, o, load_ms, pre_ms, first_ms)
+        return
     quiet := a.quiet
+    # The helper reads the prompt first (timed apart: a prefill of its own).
+    mut helper_ms := 0
+    for e in o.helper.eng
+        t2 := time.mono_ns()
+        _ := e.propose(ids, 0, 1000, Atomic(false))
+        helper_ms = time.since_ms(t2)
     g := llm.generate_after(m, mut c, tk, ids, logits, o, |p| show(quiet, p))
     if not quiet
         print("")
@@ -900,6 +1286,20 @@ fn main()
         io.eprint("memo: {from_memo} tokens {how} from memo ({memo.records} records read, {memo.added} added) | {g.passes} model passes")
     if a.load_cache != ""
         io.eprint("prefix cache: {reused} of {ids.len()} prompt tokens loaded")
+    if o.helper.on()
+        r := o.helper.rec
+        sp := if o.helper.eng.len() > 0 then o.helper.eng[0].spent() else llm.HelperSpent(
+            ns: r.task_ns,
+            fed: r.task_fed,
+            passes: r.task_passes,
+        )
+        hd := g.by_drafted[llm.CLS_HELPER]
+        ha := g.by_accepted[llm.CLS_HELPER]
+        io.eprint("helper: {r.asked} proposals, {r.proposed} tokens proposed, {hd} drafted, {ha} chosen | {g.passes} main passes for {g.ids.len()} tokens | main {r.main_ns / 1000000} ms, helper {sp.ns / 1000000} ms ({sp.fed} tokens fed in {sp.passes} passes), waited {r.wait_ns / 1000000} ms, {r.ahead_runs} runs ahead")
+        io.eprint("helper record: {r.text()} | helper prompt {helper_ms} ms | self-check: {r.checks} windows, {r.offs} off, last gain {r.last_gain}%")
     io.eprint("pass costs: {llm.pass_costs_text(m)}")
+    if a.kv_set
+        kind := if a.kv_i8 then "i8 ({llm.KV8_NAMES[m.kv8]} keys)" elif a.kv_f16 then "f16" else "f64"
+        io.eprint("kv cache: --kv {kind}, {c.pos} positions, {llm.kv_bytes(c)} bytes")
     io.eprint("prompt ids {ids.join(" ")}")
     io.eprint("ids {g.ids.join(" ")}")

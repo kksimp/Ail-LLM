@@ -37,6 +37,11 @@ pub struct QLin
     ## An MLX 8-bit matrix copied to Q8_0 layout at load for multi-token passes
     ## (q8.ail), in chunks of `Q8_CHUNK` rows; empty otherwise.
     pub aux List[bytes]
+    ## The opt-in fast Q6_K mode (`--q6 fast`, `set_q6_fast`), with `act8`: a
+    ## Q6_K matrix's one-token products run on `rows_q6_k_fast` (type.bytes.55),
+    ## the inputs at one `i8` scale a super-block (`gpack_q6f`). Its own
+    ## numbers, which may differ between targets.
+    pub q6f bool = false
 
 ## Every bf16 bit pattern as a float, so a bf16 at `at` is `bf[d.u16_le(at)]`.
 pub fn bf16_table() List[float]
@@ -608,7 +613,8 @@ fn task_rows(m QLin, total int) int
         return m.tasks
     if m.tasks == 0
         return ROWS_STEP
-    w := task.threads().max(1)
+    # Below -1: a run for each of `-tasks - 1` workers (`set_workers`).
+    w := if m.tasks < -1 then -m.tasks - 1 else task.threads().max(1)
     ((total + w - 1) / w + 15) / 16 * 16
 
 ## The 8-bit packing, empty for a 4-bit layer, and the 4-bit one, empty for an
@@ -620,14 +626,16 @@ struct Packed
     pg GPack
 
 fn no_gpack() GPack
-    GPack(x0: b"", x1: b"", x2: b"", xt: b"", xr: b"", sx: [], cx: [], planes: 0)
+    GPack(x0: b"", x1: b"", x2: b"", xt: b"", xr: b"", xf: b"", sx: [], cx: [], sf: [], planes: 0)
 
 fn pack(x List[float], m QLin) Packed
     no8 := PackedX(pk: [], sx: [])
     no4 := Planes(xt: b"", raw: b"", sx: [], planes: 0, cx: [], xp: [])
     nog := no_gpack()
+    if m.fmt == FMT_Q6_K and m.q6f and m.act8
+        return Packed(p8: no8, p4: no4, pg: gpack_q6f(x))
     if m.fmt != FMT_MLX
-        return Packed(p8: no8, p4: no4, pg: gpack(x, m))
+        return Packed(p8: no8, p4: no4, pg: gpack_par(x, m))
     if m.bits == 4 and m.act8
         return Packed(p8: no8, p4: pack_act8(x, m.group), pg: nog)
     if m.bits == 4 and m.act16 > 0
@@ -680,6 +688,8 @@ pub fn matvecs(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[
     # One GGUF file may mix formats (a `Q4_K_M` file has Q6_K value
     # projections): each packs its inputs its own way.
     if ms.len() > 1 and ms.any(|m| m.fmt != m0.fmt)
+        if ms.all(|m| m.fmt != FMT_MLX)
+            return gmixed_matvecs(d, ms, bf, x)
         return [matvec(d, m, bf, x) for m in ms]
     xs := if m0.fmt == FMT_MLX then group_sums(x, m0.group) else []
     p := pack(x, m0)
@@ -687,6 +697,44 @@ pub fn matvecs(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[
     for m in ms
         total += m.rows
     split_1(products_1(d, ms, bf, p, xs, total), ms)
+
+## `matvecs` of GGUF matrices of more than one format: the inputs packed once
+## for each way of packing them (`same_gpack`), and all the rows in one
+## parallel loop, each matrix's rows against its own packing, so each row the
+## float `matvec` gives it.
+fn gmixed_matvecs(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[float]]
+    mut ps := List[GPack]()
+    for i in 0..ms.len()
+        mut j := 0
+        while j < i and not same_gpack(ms[j], ms[i])
+            j += 1
+        if j < i
+            ps.push(ps[j])
+        else
+            ps.push(pack(x, ms[i]).pg)
+    mut total := 0
+    for m in ms
+        total += m.rows
+    rs := task_rows(ms[0], total)
+    steps := (total + rs - 1) / rs
+    split_1([gstack_rows(d, ms, bf, i * rs, total.min((i + 1) * rs), ps) par for i in 0..steps], ms)
+
+## Whether `pack` packs inputs for GGUF matrices `a` and `b` the same way.
+fn same_gpack(a QLin, b QLin) bool
+    a.fmt == b.fmt and a.group == b.group and a.act8 == b.act8 and a.q6f == b.q6f
+
+## `stack_rows` for `gmixed_matvecs`: matrix `i` against `ps[i]`.
+fn gstack_rows(d bytes, ms List[QLin], bf List[float], a int, b int, ps List[GPack]) List[float]
+    mut out := List[float]()
+    mut base := 0
+    for i in 0..ms.len()
+        m := ms[i]
+        lo := a.max(base) - base
+        hi := b.min(base + m.rows) - base
+        if lo < hi
+            gfmt_rows(mut out, d, m, bf, lo, hi, ps[i])
+        base += m.rows
+    out
 
 ## The rows of `ms` stacked, `total` of them, times the packed `p`, as the
 ## parts of one parallel loop (tasks of `task_rows` rows).

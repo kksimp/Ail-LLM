@@ -42,6 +42,16 @@ pub struct Model
     ## bytes. Its numbers are its own: the same on every machine and for a
     ## token alone or in a block, but not those of the exact cache.
     pub kv_f16 bool
+    ## The 8-bit KV cache (`--kv i8`, kv8.ail): values, and keys in most of
+    ## the forms of `kv8`, as 8-bit integers with `f32` scales, from their
+    ## half-precision numbers, so `kv_f16` is on too (the GPU forms, which
+    ## have no 8-bit cache, keep half precision on the device). Its numbers
+    ## are its own, as `kv_f16`'s are, and the same for a token alone or in a
+    ## block.
+    pub kv_i8 bool = false
+    ## The form of the 8-bit cache's keys (`KV8_NAMES`, `AIL_LLM_KV8`; 4 is
+    ## `kf16`, the default).
+    pub kv8 int = 4
     ## The 8-bit activation mode is on (`set_act8`).
     pub act8 bool
     ## What passes of a few tokens cost on this machine, timed while drafting
@@ -72,6 +82,8 @@ pub struct Model
     pub fuse_parts bool
     ## The 16-bit activation mode is on (`set_act16`, `--act 16`).
     pub act16 bool
+    ## The fast Q6_K mode is on (`set_q6_fast`, `--q6 fast`).
+    pub q6_fast bool = false
     ## The head's bounds for the one-lane pass (pick.ail).
     hb HeadBound
 
@@ -86,16 +98,25 @@ KV_BLOCK := 16
 ## that one appends to it.
 ##
 ## A cache keeps either `k` and `v`, or, in the low-memory mode, `kh` and `vh`
-## as little-endian half-precision numbers (the other pair stays empty). `kh`
-## has the layout of `k`. `vh` is by feature: for each of the `w` values, the
-## `KV_BLOCK` positions' numbers side by side (zero where there is no position
-## yet), so that a head's output is one `dot_f16_le` of the positions' weights
-## per feature.
+## as little-endian half-precision numbers, or in the 8-bit mode `ki`, `ks`,
+## `vi` and `vs` (kv8.ail); the other fields stay empty. `kh` has the layout
+## of `k`. `vh` is by feature: for each of the `w` values, the `KV_BLOCK`
+## positions' numbers side by side (zero where there is no position yet), so
+## that a head's output is one `dot_f16_le` of the positions' weights per
+## feature.
 pub struct KvBlock
     k List[float]
     v List[float]
     kh bytes
     vh bytes
+    ## The 8-bit keys, one byte a number in the layout of `k`, and their
+    ## scales, an `f32` per position and KV head (`4 * (t * n_kv + h)`).
+    ki bytes
+    ks bytes
+    ## The 8-bit values by feature as `vh` (`KV_BLOCK` bytes a feature), and
+    ## their scales as `ks`.
+    vi bytes
+    vs bytes
 
 ## The KV cache of one generation: per layer, `pos` positions of `w = n_kv * hd`
 ## keys and values, in blocks of `KV_BLOCK` positions.
@@ -105,10 +126,15 @@ pub struct Cache
     pub pos int
     ## Keys and values are half precision (`Model.kv_f16`).
     pub f16 bool
+    ## Keys and values are 8-bit (`Model.kv_i8`), the keys in form `kv8`.
+    pub i8 bool
+    pub kv8 int = 4
     ## Filled in the 8-bit activation mode (`Model.act8`).
     pub act8 bool
     ## Filled in the 16-bit activation mode (`Model.act16`).
     pub act16 bool
+    ## Filled in the fast Q6_K mode (`Model.q6_fast`).
+    pub q6f bool = false
 
 pub fn new_cache(m Model) Cache
     Cache(
@@ -116,13 +142,25 @@ pub fn new_cache(m Model) Cache
         w: m.cfg.n_kv * m.cfg.hd,
         pos: 0,
         f16: m.kv_f16,
+        i8: m.kv_i8,
+        kv8: m.kv8,
         act8: m.act8,
         act16: m.act16,
+        q6f: m.q6_fast,
     )
 
 ## A half-precision block of `w` values a position: `kh` and the bytes of `vh`.
 fn f16_block(kh bytes, vh bytes) ref KvBlock
-    ref KvBlock(k: List[float](), v: List[float](), kh: kh, vh: vh)
+    ref KvBlock(
+        k: List[float](),
+        v: List[float](),
+        kh: kh,
+        vh: vh,
+        ki: b"",
+        ks: b"",
+        vi: b"",
+        vs: b"",
+    )
 
 ## Bytes per feature in `vh`: `KV_BLOCK` half-precision numbers.
 VH_ROW := 2 * KV_BLOCK
@@ -155,7 +193,16 @@ fn kv_push(mut bs List[ref KvBlock], k List[float], v List[float], w int, f16 bo
         f16_push(b, k, v, b.kh.len() / (2 * w))
         return
     if bs.is_empty() or bs[bs.len() - 1].k.len() == KV_BLOCK * w
-        bs.push(ref KvBlock(k: List[float](), v: List[float](), kh: b"", vh: b""))
+        bs.push(ref KvBlock(
+            k: List[float](),
+            v: List[float](),
+            kh: b"",
+            vh: b"",
+            ki: b"",
+            ks: b"",
+            vi: b"",
+            vs: b"",
+        ))
     b := bs[bs.len() - 1]
     b.k.extend(k)
     b.v.extend(v)
@@ -199,13 +246,24 @@ fn kv_push_all(
         b.vh = bytes.from_list(vh)
         i += n
 
-## A new block holding the first `n` positions of `b`. In `vh` the later
-## positions keep their numbers: they are not read (`head_out` gives them the
-## weight zero) and the next push writes over them.
+## A new block holding the first `n` positions of `b`. In `vh` (and `vi`) the
+## later positions keep their numbers: they are not read (`head_out` gives
+## them the weight zero) and the next push writes over them.
 fn block_head(b ref KvBlock, n int, w int) ref KvBlock
     if b.vh.len() > 0
         return f16_block(b.kh[0..2 * n * w], b.vh)
-    ref KvBlock(k: b.k[0..n * w], v: b.v[0..n * w], kh: b"", vh: b"")
+    if b.vi.len() > 0
+        return i8_head(b, n, w)
+    ref KvBlock(
+        k: b.k[0..n * w],
+        v: b.v[0..n * w],
+        kh: b"",
+        vh: b"",
+        ki: b"",
+        ks: b"",
+        vi: b"",
+        vs: b"",
+    )
 
 ## Cuts the cache back to its first `n` positions.
 pub fn truncate(mut c Cache, n int)
@@ -521,6 +579,47 @@ pub fn set_act8(mut m Model, on bool)
         m.layers[i].down.act8 = on
     m.head.act8 = on
 
+## Turns the fast Q6_K mode on (`--q6 fast`, `QLin.q6f`) for `m` and gives
+## the line to show on standard error. With `--act 8` on a GGUF file on the
+## CPU, one token's Q6_K products (a Q4_K_M file's `ffn_down`, `attn_v` and
+## head) run on AIL's `rows_q6_k_fast` (type.bytes.55), the inputs at one
+## `i8` scale a super-block of 256 (`gpack_q6f`); everything else is as
+## `--act 8` has it. Its numbers are its own and may differ between targets.
+## The kernel takes one token, so a pass of several tokens runs them one at a
+## time (`steps_streams_ns`, `heads_logits`) and each gets the numbers of a
+## step alone; drafts would then save nothing and are off
+## (`Spec.feed_linked`, `Engine.share_pass`). A prompt's blocks keep their
+## path, so a prompt fed as a block and the same tokens fed one at a time may
+## differ in the last bits. Elsewhere nothing changes.
+pub fn set_q6_fast(mut m Model) str
+    if not m.act8
+        return "--q6 fast: only with --act 8; ignored"
+    if m.layers.is_empty() or m.layers[0].q.fmt == FMT_MLX
+        return "--q6 fast: only for GGUF files; ignored"
+    if _l := m.dlay
+        return "--q6 fast: the layers run on the GPU (--gpu-layers); ignored"
+    if _t := m.dtok
+        return "--q6 fast: the token runs on the GPU (--gpu-token); ignored"
+    mut n := if m.head.fmt == FMT_Q6_K then 1 else 0
+    for l in m.layers
+        for q in [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
+            if q.fmt == FMT_Q6_K
+                n += 1
+    if n == 0
+        return "--q6 fast: no Q6_K matrices in this file; ignored"
+    m.q6_fast = true
+    for i in 0..m.layers.len()
+        m.layers[i].q.q6f = true
+        m.layers[i].k.q6f = true
+        m.layers[i].v.q6f = true
+        m.layers[i].o.q6f = true
+        m.layers[i].gate.q6f = true
+        m.layers[i].up.q6f = true
+        m.layers[i].down.q6f = true
+    m.head.q6f = true
+    how := "their own numbers, target-dependent; passes of several tokens run one at a time, drafts off"
+    "--q6 fast: {n} Q6_K matrices' one-token products on rows_q6_k_fast ({how})"
+
 ## Turns the 16-bit activation mode (`--act 16`, `QLin.act16`) on (`mode`
 ## 1: `rows_u4i8` with a zero third plane; 2: two one-lane calls a product,
 ## the same numbers) or off (0) for every 4-bit layer of `m` and its head.
@@ -550,6 +649,104 @@ pub fn set_tasks(mut m Model, rows int)
         m.layers[i].down.tasks = rows
     m.head.tasks = rows
 
+## For an MLX 4-bit model whose matrices have a number of groups a row that is
+## not a multiple of four (896 inputs in groups of 64: 14), where the kernels
+## are fused: every matrix copied into memory with each row padded to the
+## next multiple of four groups (zero weights, zero scales and zero biases),
+## the norm weights padded with zeros (so a norm's output, the input of q, k,
+## v, gate, up and the head, is padded too, `rms`) and attention's output
+## padded before o (`fit`). Such a row then takes the fused kernels for one
+## token and the lanes for several (kksimp/ail#2074: a row of 14 groups runs
+## the per-row path, 20 to 40 times slower for blocks). A zero group adds
+## `0 * x + 0 * sum` to a row's sum, so every logit keeps its value. The
+## copy replaces the mapped file's matrices (14 groups: 1/7 more bytes than
+## those matrices). A line on what was done.
+pub fn pad_groups(mut m Model) str
+    if not fused() or m.head.fmt != FMT_MLX or m.head.bits != 4 or m.head.accel
+        return "padded groups: not an MLX 4-bit model on the fused kernels"
+    gpr := m.cfg.dim / m.cfg.group
+    if gpr % 4 == 0 or m.cfg.dim % m.cfg.group != 0
+        return "padded groups: none needed"
+    if m.head.woff != m.embed.woff
+        return "padded groups: only a tied head is padded"
+    mut raw := List[u8]()
+    mut layers := List[Layer]()
+    for l in m.layers
+        layers.push(Layer(
+            q: pad_qlin(mut raw, m.d, l.q),
+            k: pad_qlin(mut raw, m.d, l.k),
+            v: pad_qlin(mut raw, m.d, l.v),
+            o: pad_qlin(mut raw, m.d, l.o),
+            gate: pad_qlin(mut raw, m.d, l.gate),
+            up: pad_qlin(mut raw, m.d, l.up),
+            down: pad_qlin(mut raw, m.d, l.down),
+            ln1: pad_vec(l.ln1, m.cfg.group),
+            ln2: pad_vec(l.ln2, m.cfg.group),
+        ))
+    head := pad_qlin(mut raw, m.d, m.head)
+    m.d = bytes.from_list(raw)
+    m.layers = layers
+    m.head = head
+    m.embed = head
+    m.norm = pad_vec(m.norm, m.cfg.group)
+    m.hb = head_bound(m.d, head, m.bf)
+    "padded groups: {gpr} to {(gpr + 3) / 4 * 4} a row, {m.d.len() / 1000000} MB in memory"
+
+## `v` with zeros to a multiple of four groups of `group`.
+fn pad_vec(v List[float], group int) List[float]
+    want := (v.len() / group + 3) / 4 * 4 * group
+    v.concat([0.0 for _ in v.len()..want])
+
+## `x` with zeros to `n` entries (a padded matrix's inputs, `pad_groups`).
+fn fit(x List[float], n int) List[float]
+    if x.len() >= n then x else x.concat([0.0 for _ in x.len()..n])
+
+## Matrix `q` of `d` appended to `raw`, each row padded to a multiple of four
+## groups (`pad_groups`), and its place there. A row that needs no padding
+## is copied as it is.
+fn pad_qlin(mut raw List[u8], d bytes, q QLin) QLin
+    gpr := q.cols / q.group
+    gp := (gpr + 3) / 4 * 4
+    rb := q.cols / 2
+    rbp := gp * q.group / 2
+    zw := bytes.from_list([0.to_u8() for _ in 0..rbp - rb])
+    zs := bytes.from_list([0.to_u8() for _ in 0..2 * (gp - gpr)])
+    mut o := q
+    while raw.len() % 64 != 0
+        raw.push(0.to_u8())
+    o.woff = raw.len()
+    if rbp == rb
+        raw.push_bytes(d[q.woff..q.woff + q.rows * rb])
+    else
+        for r in 0..q.rows
+            raw.push_bytes(d[q.woff + r * rb..q.woff + (r + 1) * rb])
+            raw.push_bytes(zw)
+    for part in [q.soff, q.boff]
+        if part == q.soff
+            o.soff = raw.len()
+        else
+            o.boff = raw.len()
+        if gp == gpr
+            raw.push_bytes(d[part..part + q.rows * gpr * 2])
+        else
+            for r in 0..q.rows
+                raw.push_bytes(d[part + r * gpr * 2..part + (r + 1) * gpr * 2])
+                raw.push_bytes(zs)
+    o.cols = gp * q.group
+    o.aux = []
+    o
+
+## The output head cut to its first `n` rows (a helper's shortlist: it then
+## drafts only tokens below `n`; the embedding keeps every row). 0: whole.
+pub fn cut_head(mut m Model, n int)
+    if n > 0 and n < m.head.rows
+        m.head.rows = n
+
+## Products split in one contiguous run for each of `n` workers (a helper
+## model running beside the main one, helper.ail). Only the time changes.
+pub fn set_workers(mut m Model, n int)
+    set_tasks(mut m, -(n.max(1) + 1))
+
 ## The task shape: where the kernels are fused (`fused`) one contiguous run
 ## of rows a worker and the one-token MLP as one region (`mlp_fused`), which
 ## measured fastest at 1, 2 and 4 threads (4-core x86-64: exact level to 10%,
@@ -559,7 +756,10 @@ pub fn set_tasks(mut m Model, rows int)
 ## off, `1` on everywhere). The same bits for every setting.
 pub fn shape_from_env(mut m Model)
     t := env.get("AIL_LLM_TASKS") else ""
-    if t == "w" or (t == "" and fused())
+    if t.starts_with("w") and t.len() > 1
+        # `wN`: a run for each of N workers (`set_workers`).
+        set_workers(mut m, (t.chars()[1..].join("").to_int() else 1).max(1))
+    elif t == "w" or (t == "" and fused())
         set_tasks(mut m, -1)
     elif n := t.to_int()
         set_tasks(mut m, n.max(0))
@@ -572,10 +772,14 @@ pub fn shape_from_env(mut m Model)
     m.fuse_parts = (env.get("AIL_LLM_FUSE_PARTS") else "") == "1"
 
 ## The gate, up and down products of `l` can run as `mlp_fused`: MLX 4-bit,
-## no `--accel`, no biases, and down's inputs whole groups of gate's rows.
+## no `--accel`, no biases, and down's inputs whole groups of gate's rows; or
+## GGUF, as `gmlp_ok`.
 fn mlp_fusable(m Model, l Layer) bool
     g := l.gate
     dn := l.down
+    if g.fmt != FMT_MLX
+        # A GGUF MLP: `gmlp`.
+        return m.fuse and gmlp_ok(g, l.up, dn)
     m.fuse
         and [
             g,
@@ -618,6 +822,8 @@ fn mlp_part(m Model, l Layer, p Packed, xs List[float], r0 int, r1 int) MlpPart
 ## where `layer_fwd` has four. Every row, activation, digit and group sum
 ## is computed by the same expression as there, so the bits are the same.
 fn mlp_fused(m Model, l Layer, h2 List[float]) List[float]
+    if l.gate.fmt != FMT_MLX
+        return gmlp(m.d, m.bf, l.gate, l.up, l.down, h2)
     g0 := l.gate
     dn := l.down
     xs := group_sums(h2, g0.group)
@@ -678,7 +884,11 @@ fn rms(x List[float], w List[float], eps float) List[float]
     for v in x
         ss += v * v
     k := 1.0 / (ss / x.len().to_float() + eps).sqrt()
-    [x[i] * k * w[i] for i in 0..x.len()]
+    n := x.len()
+    if w.len() > n
+        # Padded norm weights (`pad_groups`): the output padded with zeros.
+        return [if i < n then x[i] * k * w[i] else 0.0 for i in 0..w.len()]
+    [x[i] * k * w[i] for i in 0..n]
 
 fn rope(mut v List[float], nh int, hd int, cs List[float], sn List[float])
     v.rope(nh, hd, cs, sn)
@@ -858,8 +1068,11 @@ PASS_TASK_HEADS := 2
 ## (`heads16`); off, `head_out`'s loops. The two give the same bits.
 ATT_KERNELS := true
 
-## One query head's attention over positions `0..n`.
+## One query head's attention over positions `0..n` (`head_out8` for an
+## 8-bit cache).
 fn head_out(q List[float], bs List[ref KvBlock], n int, h int, rep int, nkv int, hd int) List[float]
+    if bs[0].vi.len() > 0
+        return head_out8(q, bs, n, h, rep, nkv, hd)
     kvh := h / rep
     scale := 1.0 / hd.to_float().sqrt()
     qb := h * hd
@@ -947,9 +1160,9 @@ fn layer_fwd(
     v := qkv[2]
     rope(mut q, cfg.n_heads, cfg.hd, cs, sn)
     rope(mut k, cfg.n_kv, cfg.hd, cs, sn)
-    kv_push(mut kv, k, v, cfg.n_kv * cfg.hd, m.kv_f16)
+    kv_add1(mut kv, k, v, m)
     att := attention(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd)
-    o := matvec(m.d, l.o, m.bf, att)
+    o := matvec(m.d, l.o, m.bf, fit(att, l.o.cols))
     x2 := [x[i] + o[i] for i in 0..cfg.dim]
     h2 := rms(x2, l.ln2, cfg.eps)
     if mlp_fusable(m, l)
@@ -965,6 +1178,12 @@ fn layer_fwd(
     dn := matvec(m.d, l.down, m.bf, a)
     [x2[i] + dn[i] for i in 0..cfg.dim]
 
+## Token `tok`'s embedding: `dim` numbers (a padded table's row cut,
+## `pad_groups`).
+pub fn embed_row(m Model, tok int) List[float]
+    x := dequant_row(m.d, m.embed, m.bf, tok)
+    if x.len() > m.cfg.dim then x[..m.cfg.dim] else x
+
 ## Feeds token `tok` at position `c.pos` and returns its last hidden state,
 ## which `head_logits` turns into the next token's logits.
 ## With the layers on the GPU (`--gpu-layers`) a failed step runs on the CPU
@@ -978,7 +1197,7 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
     pos := c.pos
     cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
     sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
-    mut x := dequant_row(m.d, m.embed, m.bf, tok)
+    mut x := embed_row(m, tok)
     for li in 0..m.cfg.n_layers
         x = layer_fwd(m, m.layers[li], x, mut c.kv[li], pos, cs, sn)
     c.pos += 1
@@ -1068,13 +1287,7 @@ fn layer_fwd_multi(
         mut j1 := j0 + 1
         while j1 < nt and owner[j1] == owner[j0]
             j1 += 1
-        kv_push_all(
-            mut caches[owner[j0]].kv[li],
-            ks[j0..j1],
-            qkv[2][j0..j1],
-            cfg.n_kv * cfg.hd,
-            m.kv_f16,
-        )
+        kv_add(mut caches[owner[j0]].kv[li], ks[j0..j1], qkv[2][j0..j1], m)
         j0 = j1
     t = lap(mut ns, ST_KV, t)
     nh := cfg.n_heads
@@ -1101,7 +1314,7 @@ fn layer_fwd_multi(
     else
         [attention(qs[j], caches[owner[j]].kv[li], at[j] + 1, nh, nkv, hd) for j in 0..nt]
     t = lap(mut ns, ST_ATT, t)
-    os := matvecs_k_ns(m.d, [l.o], m.bf, atts, mut ns)[0]
+    os := matvecs_k_ns(m.d, [l.o], m.bf, [fit(a, l.o.cols) for a in atts], mut ns)[0]
     t = clock(ns)
     x2 := [[xs[j][i] + os[j][i] for i in 0..cfg.dim] for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
@@ -1230,6 +1443,14 @@ fn steps_streams_ns(
     mut ns List[int],
 ) List[List[float]]
     requires toks.len() > 0 and toks.len() == caches.len()
+    if m.q6_fast
+        # The fast Q6_K kernel takes one token (`set_q6_fast`): each token
+        # alone, the numbers of its step.
+        mut hs := List[List[float]]()
+        for s in 0..toks.len()
+            for tok in toks[s]
+                hs.push(step_hidden(m, mut caches[s], tok))
+        return hs
     mut t := clock(ns)
     mut owner := List[int]()
     mut at := List[int]()
@@ -1243,7 +1464,7 @@ fn steps_streams_ns(
     assert(nt > 0 and nt <= steps_max(m.act8))
     cs := [[(at[j].to_float() * f).cos() for f in m.inv_freq] for j in 0..nt]
     sn := [[(at[j].to_float() * f).sin() for f in m.inv_freq] for j in 0..nt]
-    mut xs := [dequant_row(m.d, m.embed, m.bf, tok) for tok in flat]
+    mut xs := [embed_row(m, tok) for tok in flat]
     t = lap(mut ns, ST_SETUP, t)
     for li in 0..m.cfg.n_layers
         xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, mut ns)
@@ -1267,6 +1488,9 @@ pub fn head_logits(m Model, x List[float]) List[float]
 ## `head_logits` gives it alone.
 pub fn heads_logits(m Model, hs List[List[float]]) List[List[float]]
     requires hs.len() > 0 and hs.len() <= steps_max(m.act8)
+    if m.q6_fast
+        # One token at a time (`set_q6_fast`).
+        return [head_logits(m, x) for x in hs]
     matvecs_k(m.d, [m.head], m.bf, [rms(x, m.norm, m.cfg.eps) for x in hs])[0]
 
 ## Feeds token `tok` at position `c.pos` and returns the next token's logits.
@@ -1337,8 +1561,12 @@ pub fn bench_kernels(m Model, reps int, at int) List[str]
         for ly in m.layers
             n += matvecs(m.d, [ly.q, ly.k, ly.v], m.bf, x)[0].len()
             n += matvec(m.d, ly.o, m.bf, x).len()
-            n += matvecs(m.d, [ly.gate, ly.up], m.bf, x)[0].len()
-            n += matvec(m.d, ly.down, m.bf, a).len()
+            if mlp_fusable(m, ly)
+                # As `layer_fwd` runs it: gate, up and down in one pass.
+                n += mlp_fused(m, ly, x).len()
+            else
+                n += matvecs(m.d, [ly.gate, ly.up], m.bf, x)[0].len()
+                n += matvec(m.d, ly.down, m.bf, a).len()
         n += matvec(m.d, m.head, m.bf, x).len()
         if n > 0
             pass = pass.min(time.mono_ns() - t0)

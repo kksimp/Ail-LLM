@@ -20,7 +20,7 @@ Exactness classes: **(a)** the same bits as today's computation; **(b)** the sam
 
 | What | Class | Result | Where |
 |---|---|---|---|
-| Same-bits test | | block path, one-token path, a prefix file and drafts give recorded hashes; equal on the pinned AIL and AIL main, 1 and 4 threads | `./run.sh samebits` |
+| Same-bits test | - | block path, one-token path, a prefix file and drafts give recorded hashes; equal on the pinned AIL and AIL main, 1 and 4 threads | `./run.sh samebits` |
 | Prefix caches in files | a | 220-token prompt, 200 from a file: first token 2.6 s against 14.5 s | `--save-cache`, `--load-cache`, `serve --prefix` |
 | Exact speculation | a, greedy and seeded sampling | 100 tokens with a right draft 12.6 s against 30.9 s; half-right 25.2 s; same tokens | `--draft`, `--lookup` |
 | No head for fed tokens that are not last | a | 13% of each such token | `feed`, stepwise |
@@ -367,10 +367,10 @@ path on `block_u4i8`:
 | | 1,536 columns | 8,960 columns | head, 151,936 rows |
 |---|---|---|---|
 | MLX 4-bit, `block_u4i8` | 100 ns | 604 ns | 104 ns (88 with `--act 8`) |
-| Q4_0, `sums_q4_0` three times | 100 to 106 ns | 625 ns | |
+| Q4_0, `sums_q4_0` three times | 100 to 106 ns | 625 ns | - |
 | Q8_0, `sums_q8_0` three times | 100 to 125 ns | 671 ns | 125 ns (96) |
-| Q6_K unpacked to two rows of nibbles, `block_u4i8` with 8-byte groups | | | 388 ns (1,005) |
-| Q6_K unpacked to Q8_0 blocks, `sums_q8_0` twice a plane | | | 217 ns (141) |
+| Q6_K unpacked to two rows of nibbles, `block_u4i8` with 8-byte groups | - | - | 388 ns (1,005) |
+| Q6_K unpacked to Q8_0 blocks, `sums_q8_0` twice a plane | - | - | 217 ns (141) |
 
 Three calls a row over the fixed kernels already equal one three-lane `block_u4i8`
 pass. `block_u4i8` with groups of 8 bytes leaves its fast path (one lane most of all),
@@ -670,7 +670,7 @@ x86-64 cloud box, 4 shared cores (noisy), one layer's attention, least of 3 to 5
 
 | positions | loops | kernels | loops, 1 thread | kernels, 1 thread |
 |---|---|---|---|---|
-| 64 (serial) | 71 us | 49 us | | |
+| 64 (serial) | 71 us | 49 us | - | - |
 | 512 | 143-163 us | 119-131 us | 539 us | 361 us |
 | 2,000 | 572-590 us | 490-528 us | 2,175 us | 1,459 us |
 
@@ -834,8 +834,8 @@ passed the load check on Metal, bit for bit with the CPU's f32 profile.
 | `f32` (one digit, 452 dispatches) | 51.2 / 53.5 / 60.1 | 18.6 to 18.9 tok/s | 18 of 96 |
 | `f32-fused` (three digits, 452) | 74.5 / 74.3 / 82.7 | 12.4 to 13.4 tok/s | 96 of 96 |
 | `f32-plain` (three digits, 677) | 84.7 / 84.9 / 95.1 | 11.6 to 11.9 tok/s | 96 of 96 |
-| CPU, exact | 50 | 19.8 tok/s | |
-| CPU, `--act 8` | 31 | 28.6 tok/s | |
+| CPU, exact | 50 | 19.8 tok/s | - |
+| CPU, `--act 8` | 31 | 28.6 tok/s | - |
 
 So the device token is level with the exact CPU token in its coarse form and slower in the
 form that keeps the exact path's tokens; it does not pass the CPU yet. Reading only the
@@ -894,7 +894,7 @@ after a 45-token chat prompt, two runs each:
 |---|---|---|---|
 | `f32-fused` (three digits, blocks of 64) | 34.7 tok/s | 21.5 tok/s | 96 of 96 |
 | `f32` (one digit, blocks of 128) | 79.9 tok/s | 38.0 tok/s | 5 of 96 |
-| CPU exact, seed 29h build, same session | 20.6 tok/s | 15.7 to 16.0 tok/s (19.8 quiet) | |
+| CPU exact, seed 29h build, same session | 20.6 tok/s | 15.7 to 16.0 tok/s (19.8 quiet) | - |
 
 A 792-token prompt with `f32-fused`: 34.5 tok/s, then 21.4 tok/s. Load is 13 s (the upload).
 At seed 29h the same forms decoded at 13.4 and 18.9 tok/s and fed prompts a token a run.

@@ -22,9 +22,66 @@ peak memory; `ail-llm kernels MODEL` gives the products of one token.
 | prompt of 750 to 820 tokens, `--act 8` | 37.7 tok/s | 124.9 tok/s (1c3c906) | +231% |
 | products of one token, exact | 72 ms | 39 ms (485852b) | -46% |
 | products of one token, `--act 8` | 36 ms | 29 ms (485852b) | -19% |
-| peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | |
-| peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | |
-| peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | |
+| peak memory footprint, exact | 56 MiB | 56 MiB (c144c55) | - |
+| peak memory footprint, `--act 8` | 57 MiB | 57 MiB (c144c55) | - |
+| peak resident size, with the mapped model file | 887 MiB | 887 MiB (c144c55) | - |
+
+708f24d (`align MODEL_DIR OUT_DIR`) on the 7B is the Mac run of 2026-12-03 (2:56 to 3:12 PM ET),
+quiet, internal disk, 5 to 7 GB of swap in use. The 7B MLX directory aligned (header padded by
+8 bytes): `stdh` upload 16.1 and 10.6 s (31 to 33 unaligned), load 46.6 and 42.1 s (101 to
+122), peak footprint 3,046 MB (4,626), decode 22.4 and 21.7 (21.0 to 21.6), prompt 81.6 and
+77.1, the same ids; the stacked matrices are still copied (kksimp/ail issue 2145). The 7B
+Q4_K_M file, `kernels --gpu-token stdh`: the step 54.2, 63.1 and 58.7 ms at positions 64, 255
+and 1023; a layer's jobs 2,054 µs, of which gate_up 986 and down 673; the head 5.7 ms; the
+weight jobs read at 77 to 83 GB/s (kksimp/ail issue 2171); a pass of 2, 4 and 8 tokens 109,
+222 and 445 ms (a step a token); prompts 17 to 18 tok/s.
+
+20d2152 (main 7358b25 with opt-in float drafts and `ail-llm align`, AIL eae20bf9b) is the Mac
+run of 2026-12-03 (1:48 to 1:52 PM ET), load under 3 before each run, MLX 1.5B, `--chat -n
+100`, lookup on, the same ids with and without drafts on every prompt. `stdh` decode without
+and with `AIL_LLM_GPU_FLOAT_DRAFT=1`: edit prompt 94.3 and 94.3 against 98.2 and 91.3 (26 of
+35 and 14 of 26 drafted tokens chosen); 74-token prompt 94.5 and 94.8 against 87.6 and 89.9
+(1 of 12, 1 of 8); a 696-token prompt (the start of docs/USAGE.md, 23 tokens out) 87.8 and
+85.8 against 92.4 and 91.3 (12 of 17). Fixed lengths cost: `AIL_LLM_GPU_DRAFT=8` 76.9 and
+77.2, `=15` 72.4. `stdf` on the edit prompt 60.7 against 63.8. `align` on a copy of the
+1.5B directory: header padded by 6 bytes (data from byte 81,498 to 81,504), data bytes
+identical by md5, mlx-lm loads it; `stdh` upload 82 ms (187 to 363 unaligned), load 1.8 s
+(1.5 to 1.8), resident 1.53 GB (1.92), peak footprint 1,159 MB (1,158), decode 93.2 to 95.1
+(95.1 to 95.4), the same ids.
+
+288ddae (the same code as a33f871, AIL eae20bf9b) on the 7B is the Mac run of 2026-12-03
+(1:14 to 1:34 PM ET): models copied to the internal disk, no gate, load 2.3 to 2.9 before each
+run, 4.9 to 6.9 GB of swap in use, `--gpu-token stdh`, 74-token prompt, 48 new tokens, the ids
+of the 2026-12-02 runs on every row. MLX 4-bit: decode 21.56 and 20.98 tok/s (21.96 with
+`AIL_LLM_GPU_MAP=0`), prompt 79.1 and 45.8 (75.3), upload 33.1 and 31.1 s (31.9), load 121.9
+and 101.2 s (101.2), peak footprint 4,626 MB (4,634): the mapped path changes nothing on this
+file (kksimp/ail issue 2145). mlx-lm 0.32.2 beside it: decode 21.5 and 18.5, prompt 90.2 and
+87.6, 10.2 and 12.1 s for the whole run, footprint 4,773 and 4,764 MB. Q4_K_M GGUF: decode
+18.85 and 18.82 (17.19 copied), prompt 18.6 and 18.2 (a step a token), upload 43 and 47 ms
+(32.5 s copied), load 19.0 and 21.5 s (103.6), whole run 25.7 and 28.3 s (110.8), peak
+footprint 266 and 267 MB (4,893). llama.cpp 1.0.0 `-ngl 99` beside it: decode 19.79 and 19.93,
+prompt 51.7 and 117.0 (53 tokens), load 1.03 and 0.45 s, whole run 17.2 and 4.5 s, footprint
+329 and 337 MB.
+
+a33f871 (AIL eae20bf9b, the code of seed `seed-2026.12.03a`: the float batched product of
+std.gpu.55 in the float forms' prompt, the matrices from the mapped file, std.gpu.54; main
+e3c5a3b's CPU code) is the Mac run of 2026-12-03 (11:28 to 11:50 AM ET), no gate, load under
+3 before each run, two runs each, beside 372308e's build on AIL ee765bab5; the same tokens on
+every path. MLX 1.5B, 74-token prompt: `stdh` prompt 327 to 356 tok/s (114.2 before), decode
+96.0 to 96.8, load 1.5 s (2.8 s), upload and compile 148 to 190 ms (1,450); `stdf` prompt 303
+to 320, decode 62.8; `std` 73 and 25.0; CPU exact 61.5 to 73.6 and 45.4 to 46.1, `--act 8`
+152.6 and 51.6 to 51.9. 792-token prompt: `stdh` prompt 468.1 (95.6 to 95.8), decode 88.6 to
+89.7; `stdf` 237; CPU exact 66.2 to 67.4 and 39.3, `--act 8` 129.5 to 133.2 and 44.0 to 44.3.
+Peak footprint of `stdh` 1,154 to 1,163 MB (1,292), resident 1.9 GB (2.05).
+`kernels` in `stdh`: the step 10.42, 10.66 and 11.56 ms at positions 64, 255 and 1023; prompt
+batches of 16, 64 and 128 tokens at 193, 476 and 492 tok/s; a checked pass of 2, 4 and 8
+tokens 33.1, 33.6 and 34.5 ms; the batched prompt's last logits 2.4e-4 of the largest from
+the exact path (5.7e-3 with the integer batches). Q4_K_M GGUF file: `stdh` 76.7 to 78.3
+prompt (a step a token) and 77.5 to 79.1 decode at 74 tokens, 74.1 to 75.4 and 73.2 to 74.3
+at 792; with the file mapped the upload is 13 to 37 ms (1,550), resident 1.04 GB (2.2), peak
+footprint 1,129 MB (1,210). CPU on the GGUF file: exact 38.6 to 39.2 and 24.4 to 24.7,
+`--act 8` 96.9 to 100.0 and 35.1 to 35.3 at 74 tokens; 36.8 to 38.7 and 21.8 to 22.7, 87.8
+to 94.9 and 31.3 to 31.4 at 792.
 
 62449b9 (AIL ee765bab5, the code of seed `seed-2026.12.02d`; the float forms' prompts in
 batches) is the Mac run of 2026-12-02 (8:01 to 8:27 PM ET), no gate, load under 3.5, two runs
@@ -226,8 +283,8 @@ First measured 2026-11-29 at 48e3c0d, which is its reference.
 | decode, `--act 8` | 19.0 tok/s | 19.1 tok/s (29cc04d) | +1% |
 | prompt of 161 tokens, exact | 29.1 tok/s | 24.9 tok/s (chain 42) | -14% |
 | prompt of 161 tokens, `--act 8` | 46.0 tok/s | 42.5 tok/s (chain 42) | -8% |
-| prompt of 821 tokens, exact | 29.2 tok/s | 29.2 tok/s (48e3c0d) | |
-| prompt of 821 tokens, `--act 8` | 47.3 tok/s | 47.3 tok/s (48e3c0d) | |
+| prompt of 821 tokens, exact | 29.2 tok/s | 29.2 tok/s (48e3c0d) | - |
+| prompt of 821 tokens, `--act 8` | 47.3 tok/s | 47.3 tok/s (48e3c0d) | - |
 | peak memory footprint, exact | 613 MiB | 58 MiB (29cc04d) | -91% |
 | peak memory footprint, `--act 8` | 719 MiB | 93 MiB (29cc04d) | -87% |
 
@@ -253,19 +310,19 @@ AIL 33eb3bfa7 changed the f32 profile's sums to trees (ADR 1417, 1419); `--gpu-t
 |---|---|---|---|
 | ail-llm, exact (CPU) | 29.1 tok/s | 19.8 tok/s | 929 MB |
 | ail-llm, `--act 8` (CPU) | 40.7 tok/s | 28.6 tok/s | 932 MB |
-| ail-llm, `--gpu-token f32-fused` (GPU, f32 profile, the exact path's tokens on the test prompt; seed 30a, then 7d2fb91) | 34.5, 34.3 tok/s | 21.5, 17.1 tok/s | |
-| ail-llm, `--gpu-token f32` (GPU, one digit an activation; seed 30a, then 7d2fb91) | 79.9, 76.1 tok/s (45 tokens) | 38.0, 26.1 tok/s | |
+| ail-llm, `--gpu-token f32-fused` (GPU, f32 profile, the exact path's tokens on the test prompt; seed 30a, then 7d2fb91) | 34.5, 34.3 tok/s | 21.5, 17.1 tok/s | - |
+| ail-llm, `--gpu-token f32` (GPU, one digit an activation; seed 30a, then 7d2fb91) | 79.9, 76.1 tok/s (45 tokens) | 38.0, 26.1 tok/s | - |
 | llama.cpp, CPU | 100 tok/s | 47.2 tok/s | 2,836 MB |
 | llama.cpp, GPU | 701 tok/s | 74.6 tok/s | 2,101 MB |
 | mlx-lm, GPU | 621 tok/s | 83.0 tok/s | 1,209 MB |
 | ail-llm, `--gpu-token stdh` (9daf04f on AIL b40e6f8b1, 74-token prompt; float, half activations) | 95.6 tok/s | 92.8 tok/s (89.7 to 95.2) | 2,045 MB |
 | ail-llm, `--gpu-token stdh` on the Q4_K_M GGUF file (9daf04f on AIL b40e6f8b1) | 70.4 tok/s | 76.5 tok/s (75.3 to 77.3) | 1,477 MB |
 | ail-llm, `--gpu-token stdh` on the Q4_K_M GGUF file (cf645d7, busy machine) | 68.7 tok/s | 68.5 tok/s | 2,209 MB |
-| ail-llm, `--gpu-token stdh` (838fd1c on AIL 9c51d9df9, 74-token prompt; float, half activations) | 80.7 tok/s | 80.2 tok/s | |
+| ail-llm, `--gpu-token stdh` (838fd1c on AIL 9c51d9df9, 74-token prompt; float, half activations) | 80.7 tok/s | 80.2 tok/s | - |
 | ail-llm, `--gpu-token stdh` (f74fa36 on AIL f6e376622, 74-token prompt; float, half activations) | 72.5 tok/s | 73.6 tok/s | 1,039 MB |
 | ail-llm, `--gpu-token stdf` (f74fa36; float) | 58.5 tok/s | 59.4 tok/s | 2,045 MB |
 | ail-llm, `--gpu-token std1` (f74fa36; one digit) | 115.0 tok/s | 45.5 tok/s | 1,798 MB |
-| ail-llm, `--gpu-token std` (4701fb3 on AIL f6e376622; three digits) | 70.8 tok/s | 23.7 tok/s | |
+| ail-llm, `--gpu-token std` (4701fb3 on AIL f6e376622; three digits) | 70.8 tok/s | 23.7 tok/s | - |
 | ail-llm, `--gpu-token std1` (5ffa1f2, 74-token prompt) | 74.5 tok/s | 38.7 tok/s | 2,045 MB |
 | ail-llm, `--gpu-token std` (5ffa1f2, 74-token prompt) | 37.2 tok/s | 21.9 tok/s | 2,048 MB |
 
@@ -279,27 +336,27 @@ Earlier points, for the trend: exact decode was 5.2 tok/s before `block_u4i8`
 
 | | reference | current | change |
 |---|---|---|---|
-| MLX 4-bit directory, decode exact | 6.5 tok/s | 6.5 tok/s | |
-| MLX 4-bit directory, decode `--act 8` | 7.5 tok/s | 7.5 tok/s | |
-| MLX 4-bit directory, prompt exact | 19 tok/s | 19 tok/s | |
-| Q4_0 file, decode exact | 5.9 tok/s | 5.9 tok/s | |
-| Q4_0 file, decode `--act 8` | 7.9 tok/s | 7.9 tok/s | |
+| MLX 4-bit directory, decode exact | 6.5 tok/s | 6.5 tok/s | - |
+| MLX 4-bit directory, decode `--act 8` | 7.5 tok/s | 7.5 tok/s | - |
+| MLX 4-bit directory, prompt exact | 19 tok/s | 19 tok/s | - |
+| Q4_0 file, decode exact | 5.9 tok/s | 5.9 tok/s | - |
+| Q4_0 file, decode `--act 8` | 7.9 tok/s | 7.9 tok/s | - |
 | Q4_0 file, prompt exact | 7.2 tok/s | 14.4 tok/s | +100% |
 | Q4_0 file, prompt `--act 8` | 9.4 tok/s | 15.6 tok/s | +66% |
-| Q4_K_M file, decode exact | 5.3 tok/s | 5.3 tok/s | |
-| Q4_K_M file, decode `--act 8` | 7.7 tok/s | 7.7 tok/s | |
+| Q4_K_M file, decode exact | 5.3 tok/s | 5.3 tok/s | - |
+| Q4_K_M file, decode `--act 8` | 7.7 tok/s | 7.7 tok/s | - |
 | Q4_K_M file, prompt exact | 6.8 tok/s | 12.5 tok/s | +84% |
 | Q4_K_M file, prompt `--act 8` | 8.9 tok/s | 21 tok/s | +136% |
-| Q8_0 file, decode exact | 5.8 tok/s | 5.8 tok/s | |
-| Q8_0 file, decode `--act 8` | 7.4 tok/s | 7.4 tok/s | |
+| Q8_0 file, decode exact | 5.8 tok/s | 5.8 tok/s | - |
+| Q8_0 file, decode `--act 8` | 7.4 tok/s | 7.4 tok/s | - |
 | Q8_0 file, prompt exact | 5.6 tok/s | 11.6 tok/s | +107% |
 | Q8_0 file, prompt `--act 8` | 7.7 tok/s | 12.6 tok/s | +64% |
 | MLX 4-bit directory, decode exact, drafts (default), edit prompt | 5.1 tok/s (no drafts) | 9.4 tok/s | +84% |
 | MLX 4-bit directory, decode `--act 8`, drafts, edit prompt | 8.0 tok/s (no drafts) | 13.5 tok/s | +69% |
 | Q4_K_M file, decode exact, drafts, edit prompt | 5.3 tok/s (no drafts) | 8.8 tok/s | +66% |
-| heap after load and one generation, MLX directory | 265 MB | 265 MB | |
-| `serve --http`, 5 concurrent chat requests, exact, decoding (total) | | 11.1 tok/s (e2485a4) | |
-| `serve --http`, 16 concurrent chat requests, `--act 8`, decoding (total) | | 17.4 tok/s (e2485a4) | |
+| heap after load and one generation, MLX directory | 265 MB | 265 MB | - |
+| `serve --http`, 5 concurrent chat requests, exact, decoding (total) | - | 11.1 tok/s (e2485a4) | - |
+| `serve --http`, 16 concurrent chat requests, `--act 8`, decoding (total) | - | 17.4 tok/s (e2485a4) | - |
 
 GGUF prompts are measured on 172 tokens, the MLX prompt on 750.
 
