@@ -7,11 +7,15 @@ token against `tools/ref/gguf_ref.py`, and the ids against `llama-tokenize`.
 
 Architectures beyond the plain decoder (Qwen 2, Llama) run on the CPU only for now; the
 GPU and Neural Engine options refuse them with a note. Weights: Q2_K to Q6_K, Q4_0, Q5_0,
-Q8_0 on the integer kernels; F32, F16, BF16, Q4_1 and Q5_1 by dequantized rows.
+Q8_0 on the integer kernels; F32, F16, BF16, Q4_1, Q5_1, MXFP4 and Q5_0 experts by dequantized
+rows (kernels asked for in kksimp/ail#2270). Mixtures of experts (`src/llm/moe.ail`) follow
+llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, shared experts;
+DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, not the absorbed
+`attn_k_b` form yet.
 
-## Runs (40)
+## Runs (46)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`
 
 ## Encoders and embedding models, no text generation (15)
 
@@ -21,9 +25,9 @@ Q8_0 on the integer kernels; F32, F16, BF16, Q4_1 and Q5_1 by dequantized rows.
 
 `qwen3next`, `plamo2`, `mamba`, `mamba2`, `jamba`, `falcon-h1`, `nemotron_h`, `nemotron_h_moe`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `arwkv7`, `granitehybrid`, `lfm2`, `lfm2moe`, `kimi-linear`
 
-## Mixture of experts, in progress on its own branch (39)
+## Mixture of experts, not yet (33)
 
-`llama4`, `grok`, `qwen2moe`, `qwen3moe`, `clover_moe`, `qwen3vlmoe`, `qwen35moe`, `phimoe`, `cohere2moe`, `dbrx`, `olmoe`, `arctic`, `deepseek`, `deepseek2`, `deepseek32`, `deepseek4`, `deepseek41`, `glm4moe`, `exaone-moe`, `granitemoe`, `bailingmoe`, `bailingmoe2`, `bailingmoe3`, `dots1`, `afmoe`, `minicpm5_moe`, `ernie4_5-moe`, `hunyuan-moe`, `gpt-oss`, `smallthinker`, `llada-moe`, `grovemoe`, `minimax-01`, `minimax-m2`, `minimax-m3`, `mistral4`, `mistral-large4`, `kimi-k3`, `kimi-k31`
+`llama4`, `grok`, `clover_moe`, `qwen3vlmoe`, `qwen35moe`, `phimoe`, `cohere2moe`, `dbrx`, `arctic`, `deepseek`, `deepseek32`, `deepseek4`, `deepseek41`, `glm4moe`, `exaone-moe`, `bailingmoe`, `bailingmoe2`, `bailingmoe3`, `dots1`, `afmoe`, `minicpm5_moe`, `ernie4_5-moe`, `hunyuan-moe`, `smallthinker`, `llada-moe`, `grovemoe`, `minimax-01`, `minimax-m2`, `minimax-m3`, `mistral4`, `mistral-large4`, `kimi-k3`, `kimi-k31`
 
 ## Speech and audio models (6)
 
@@ -59,6 +63,13 @@ Q8_0 on the integer kernels; F32, F16, BF16, Q4_1 and Q5_1 by dequantized rows.
 | MiniCPM 2B dpo | `minicpm` | Q4_K_M | all match |
 | Hunyuan 0.5B Instruct | `hunyuan-dense` | Q4_K_M | all match |
 | Jais family 590M chat | `jais` | Q4_K_M | all match |
+| Granite 3.1 1B A400M Instruct | `granitemoe` | Q4_K_M | all match |
+| TinyMixtral 4x248M MoE | `llama` with experts | Q8_0 | all match |
+| OLMoE 1B-7B 0924 Instruct | `olmoe` | Q4_K_M | all match |
+| Qwen1.5-MoE A2.7B Chat | `qwen2moe` | Q4_K_M with Q5_0 experts | all match |
+| gpt-oss 20B | `gpt-oss` | MXFP4 experts, Q8_0 | all match |
+| DeepSeek-V2-Lite Chat | `deepseek2` | Q4_K_M with Q5_0 experts | all match |
+| Qwen3 30B A3B | `qwen3moe` | Q4_K_M | text equals llama.cpp's (no reference: too big) |
 
 Gemma 1.1 2B, EXAONE 3.5 2.4B, Phi-2 and StarCoder2 3B load with the same ids as llama.cpp; their
 references did not fit in memory beside other work yet. Pythia (`gptneox`) matches exactly with `--kv f64`; with the default cache it leaves the

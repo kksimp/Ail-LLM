@@ -52,10 +52,16 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         "BF16" => FMT_BF16
         "Q4_1" => FMT_Q4_1
         "Q5_1" => FMT_Q5_1
+        "MXFP4" => FMT_MXFP4
+        "Q5_0" => FMT_Q5_0
         _ => return Fail(msg: "{name}.weight: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q2_K to Q6_K are)")
     per := if is_kfmt(fmt) then 256 else (if fmt == FMT_F16 or fmt == FMT_F32 or fmt == FMT_BF16 then 1 else GBLOCK)
-    if w.shape.len() != 2 or w.shape[1] % per != 0
+    # A 3-D tensor (the experts of a mixture, moe.ail) is a matrix of all
+    # its experts' rows, one expert after the other.
+    nd := w.shape.len()
+    if nd < 2 or nd > 3 or w.shape[nd - 1] % per != 0
         return Fail(msg: "{name}.weight: expected a matrix with a multiple of {per} columns")
+    rows := if nd == 3 then w.shape[0] * w.shape[1] else w.shape[0]
     mut bias := List[float]()
     if g.tensors.contains("{name}.bias")
         bias = gvec(d, g, "{name}.bias")?
@@ -63,8 +69,8 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         woff: w.off,
         soff: 0,
         boff: 0,
-        rows: w.shape[0],
-        cols: w.shape[1],
+        rows: rows,
+        cols: w.shape[nd - 1],
         bits: if fmt == FMT_Q8_0 then 8 else 4,
         group: ggroup(fmt),
         bias: bias,
@@ -145,6 +151,7 @@ ROPE_NORM_ARCHS := [
     "chatglm",
     "granite",
     "granitemoe",
+    "granitemoeshared",
     "granitehybrid",
     "graniteswitch",
     "granite_swa",
@@ -216,6 +223,14 @@ ARCHS := [
     "jais",
     "glm4",
     "hunyuan-dense",
+    "qwen3moe",
+    "qwen2moe",
+    "olmoe",
+    "granitemoe",
+    "granitemoeshared",
+    "gpt-oss",
+    "openai-moe",
+    "deepseek2",
 ]
 
 ## Architectures whose norms are LayerNorm (`Config.norm_ln`, llama.cpp's
@@ -258,6 +273,8 @@ fn swa_pattern(arch str) int
         "olmo2" => 4
         "exaone4" => 4
         "cohere2" => 4
+        "gpt-oss" => 2
+        "openai-moe" => 2
         _ => 0
 
 ## Whether layer `i` rotates its queries and keys (llama.cpp's
@@ -320,7 +337,7 @@ fn join_pairs(ps List[bytes]) bytes
 
 ## The file's bytes and header with the matrices of a format the kernels
 ## lack turned into one they have, value for value: each Q5_0 matrix as
-## Q8_0, after the file's bytes. With none the file stays mapped as it is;
+## Q8_0, after the file's bytes (experts stay Q5_0: `FMT_Q5_0`). With none the file stays mapped as it is;
 ## with any, the file is copied into memory with them.
 fn widen_gguf(d bytes, g Gguf) (bytes, Gguf)
     names := [n for n in g.names if g.tensors[n].dtype == "Q5_0" and g.tensors[n].shape.len() == 2]
@@ -354,14 +371,23 @@ pub fn load_gguf(path str) Model ! Fail
     # heads (GLM 4.5 and the like) that llama.cpp's graph leaves out.
     n_layers := meta_int(g, "{arch}.block_count")? - (if nx := g.meta.get("{arch}.nextn_predict_layers") then nx.i else 0)
     hd := if k := g.meta.get("{arch}.attention.key_length") then k.i else dim / heads
+    # Latent attention (mla.ail) has values narrower than its keys.
+    mla := g.tensors.contains("blk.0.attn_kv_a_mqa.weight") or g.tensors.contains("blk.1.attn_kv_a_mqa.weight")
+    vd := if v := g.meta.get("{arch}.attention.value_length") then v.i else hd
     if v := g.meta.get("{arch}.attention.value_length")
-        if v.i != hd
+        if v.i != hd and not mla
             return Fail(msg: "{path}: value heads of {v.i} and key heads of {hd} are not supported yet")
     n_rot := if r := g.meta.get("{arch}.rope.dimension_count") then r.i else hd
     if n_rot > hd or n_rot % 2 != 0
         return Fail(msg: "{path}: a rotation of {n_rot} of {hd} features a head")
-    ffn := meta_int(g, "{arch}.feed_forward_length")?
-    n_kv := if k := g.meta.get("{arch}.attention.head_count_kv") then k.i else heads
+    # A mixture of experts may have no dense width: its experts' then.
+    ffn := if f := g.meta.get("{arch}.feed_forward_length") then f.i else meta_int(g, "{arch}.expert_feed_forward_length")?
+    # Latent attention runs as one key and value head a query head.
+    mut n_kv := heads
+    if k := g.meta.get("{arch}.attention.head_count_kv")
+        n_kv = k.i
+    if mla
+        n_kv = heads
     gemma := arch == "gemma" or arch == "gemma2" or arch == "gemma3"
     # The sliding window and the layers that use it.
     # Only where llama.cpp's graph has the window: it ignores the key for
@@ -381,19 +407,51 @@ pub fn load_gguf(path str) Model ! Fail
         if pt.ty == 9
             flags := gguf_ints(d, pt)?
             swa_layer = [swa > 0 and i < flags.len() and flags[i] != 0 for i in 0..n_layers]
+    embed0 := glin(d, g, "token_embd")?
     ln := LN_ARCHS.contains(arch)
     mut layers := List[Layer]()
     for i in 0..n_layers
         p := "blk.{i}"
-        lq, lk, lv := gqkv(d, g, p, heads * hd, n_kv * hd)?
-        lg, lu := ggate_up(d, g, p, ffn)?
-        # The MLP's norm: `ffn_norm`, else Falcon 40B's `attn_norm_2`, or
-        # Seed-OSS's, which its files name `post_attention_norm`.
-        mut n2 := "{p}.attn_norm_2"
-        if g.tensors.contains("{p}.ffn_norm.weight")
-            n2 = "{p}.ffn_norm"
-        elif arch == "seed_oss"
+        mut lmla := none
+        mut lq := embed0
+        mut lk := embed0
+        mut lv := embed0
+        if mla
+            a := gmla(d, g, arch, p, heads, hd, n_rot, vd)?
+            lq = a.q[0]
+            lk = a.kv_a
+            lv = a.kv_b
+            lmla = a
+        else
+            qkv := gqkv(d, g, p, heads * hd, n_kv * hd)?
+            lq = qkv.0
+            lk = qkv.1
+            lv = qkv.2
+        # A mixture of experts where the layer has a router (moe.ail); its
+        # first expert stands in for the dense matrices, which it lacks.
+        mut mo := none
+        if g.tensors.contains("{p}.ffn_gate_inp.weight")
+            mo = gmoe(d, g, arch, p, i, dim)?
+        mut lg := embed0
+        mut lu := embed0
+        mut ld := embed0
+        if e := mo
+            lg = expert_gate(e, 0)
+            lu = expert_up(e, 0)
+            ld = expert_down(e, 0)
+        else
+            gu := ggate_up(d, g, p, ffn)?
+            lg = gu.0
+            lu = gu.1
+            ld = glin(d, g, "{p}.ffn_down")?
+        # The MLP's norm: `ffn_norm`, else Falcon 40B's `attn_norm_2`, else
+        # (gpt-oss, Seed-OSS) `post_attention_norm`, which is then not a post
+        # norm.
+        mut n2 := if g.tensors.contains("{p}.ffn_norm.weight") then "{p}.ffn_norm" else "{p}.attn_norm_2"
+        mut p1 := "{p}.post_attention_norm.weight"
+        if OSS_ARCHS.contains(arch) or (arch == "seed_oss" and not g.tensors.contains("{p}.ffn_norm.weight"))
             n2 = "{p}.post_attention_norm"
+            p1 = "{p}.no_post_attention_norm.weight"
         layers.push(Layer(
             q: lq,
             k: lk,
@@ -401,7 +459,7 @@ pub fn load_gguf(path str) Model ! Fail
             o: glin(d, g, "{p}.attn_output")?,
             gate: lg,
             up: lu,
-            down: glin(d, g, "{p}.ffn_down")?,
+            down: ld,
             ln1: gvec_opt(d, g, "{p}.attn_norm.weight")?,
             ln2: gvec_opt(d, g, "{n2}.weight")?,
             ln1b: gvec_opt(d, g, "{p}.attn_norm.bias")?,
@@ -410,10 +468,13 @@ pub fn load_gguf(path str) Model ! Fail
             gated: g.tensors.contains("{p}.ffn_gate.weight") or lu.rows != ffn or lg.woff != lu.woff,
             qn: gvec_opt(d, g, "{p}.attn_q_norm.weight")?,
             kn: gvec_opt(d, g, "{p}.attn_k_norm.weight")?,
-            post1: if arch == "seed_oss" then List[float]() else gvec_opt(d, g, "{p}.post_attention_norm.weight")?,
+            post1: gvec_opt(d, g, p1)?,
             post2: gvec_opt(d, g, "{p}.post_ffw_norm.weight")?,
             swa: swa_layer[i],
             rope: layer_rotates(arch, i, swa_layer[i], swa, n_layers),
+            moe: mo,
+            sinks: gvec_opt(d, g, "{p}.attn_sinks.weight")?,
+            mla: lmla,
         ))
     # CodeShell's files may keep only `output` for both.
     embed := glin(d, g, if g.tensors.contains("token_embd.weight") then "token_embd" else "output")?
@@ -457,7 +518,13 @@ pub fn load_gguf(path str) Model ! Fail
     if factor == 0.0
         factor = meta_float(g, "{arch}.rope.scale_linear", 0.0)
     stype := if s := g.meta.get("{arch}.rope.scaling.type") then s.s else ""
-    if factor != 0.0 and factor != 1.0 and not g.tensors.contains("rope_freqs.weight") and not g.tensors.contains("rope_factors_short.weight")
+    if stype == "yarn" and factor != 0.0 and factor != 1.0
+        yr := yarn_of(g, arch, n_rot, theta, factor)
+        inv = yarn_inv(inv, yr)
+        if not inv_swa.is_empty()
+            inv_swa = yarn_inv(inv_swa, yr)
+        mscale = yr.mscale
+    if stype != "yarn" and factor != 0.0 and factor != 1.0 and not g.tensors.contains("rope_freqs.weight") and not g.tensors.contains("rope_factors_short.weight")
         if stype == "linear" or stype == ""
             inv = [f / factor for f in inv]
         else
@@ -466,6 +533,14 @@ pub fn load_gguf(path str) Model ! Fail
     # dim / heads for the 27B models, of the head's width otherwise), else
     # 1 / sqrt(hd).
     mut att_scale := meta_float(g, "{arch}.attention.scale", 0.0)
+    # Latent attention: llama.cpp scales the scores by mscale squared, where
+    # mscale is YaRN's `1 + 0.1 * log_mul * ln(factor)` times the attention
+    # factor (the rotation itself then has none, `yarn_of`).
+    if att_scale == 0.0 and mla
+        mut msc := meta_float(g, "{arch}.rope.scaling.attn_factor", 1.0)
+        if stype == "yarn" and factor != 0.0 and factor != 1.0
+            msc = msc * (1.0 + 0.1 * (meta_float(g, "{arch}.rope.scaling.yarn_log_multiplier", 0.0) / 0.1) * factor.ln())
+        att_scale = msc * msc / hd.to_float().sqrt()
     if att_scale == 0.0 and gemma
         big := (arch == "gemma2" and n_layers == 46) or (arch == "gemma3" and n_layers == 62)
         att_scale = 1.0 / (if big then (dim / heads).to_float() else hd.to_float()).sqrt()
@@ -575,3 +650,7 @@ pub fn load_gguf(path str) Model ! Fail
     assert_eq(q8.i8(2 + 16), -1)
     assert_eq(q8.i8(2 + 17), 14)
     assert_eq(q8.i8(2 + 31), -16)
+    # Read in place (experts, `FMT_Q5_0`): the same values times d.
+    w := dq_row(d, test_glin(0, 1, 32, FMT_Q5_0, 0, 0), 0)
+    for j in 0..32
+        assert_eq(w[j], q8.i8(2 + j).to_float())

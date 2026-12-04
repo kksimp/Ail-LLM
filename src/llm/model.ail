@@ -95,6 +95,14 @@ struct Layer
     ## The layer rotates its queries and keys; false for the layers without
     ## positions (SmolLM 3's every fourth, EXAONE 4's global ones).
     rope bool = true
+    ## The layer's MLP is a mixture of experts (moe.ail); `gate`, `up` and
+    ## `down` are then its first expert's, unused.
+    moe Moe? = none
+    ## Each head's attention sink (`AttOpt.sinks`); empty for none.
+    sinks List[float] = []
+    ## Latent attention (mla.ail, DeepSeek 2) in place of `q`, `k` and `v`,
+    ## which are then its matrices, unused.
+    mla Mla? = none
     ## The biases of `ln1` and `ln2` (LayerNorm, `Config.norm_ln`); empty for
     ## none.
     ln1b List[float] = []
@@ -1107,6 +1115,7 @@ pub fn arch_blocks(m Model) bool
         and l.qn.is_empty()
         and l.post1.is_empty()
         and m.inv_swa.is_empty()
+        and not m.layers.any(|ly| has_moe(ly) or has_mla(ly))
         and not c.norm_ln
         and not c.parallel
         and c.alibi == 0.0
@@ -1127,6 +1136,9 @@ pub struct AttOpt
     ## 0.0 for none.
     alibi float = 0.0
     nh int = 0
+    ## Each head's attention sink (gpt-oss's `attn_sinks`): a score in the
+    ## softmax with no value; empty for none. Its heads run `head_out`.
+    sinks List[float] = []
 
 ## The options of the plain decoder, heads of `hd`.
 fn att_plain(hd int) AttOpt
@@ -1141,6 +1153,7 @@ fn att_opt(cfg Config, l Layer, n int) AttOpt
         from: if l.swa and cfg.swa > 0 then (n - cfg.swa).max(0) else 0,
         alibi: cfg.alibi,
         nh: cfg.n_heads,
+        sinks: l.sinks,
     )
 
 ## `ao`'s cap, window and ALiBi bias on head `h`'s scores `sc[b..b + n]` of
@@ -1334,6 +1347,9 @@ fn att_task(
     if att_kernels(bs)
         per := (rep + g - 1) / g
         p := g * (k % per)
+        if not ao.sinks.is_empty()
+            h0 := k / per * rep + p
+            return [head_out(q, bs, n, h0 + j, rep, nkv, hd, ao) for j in 0..g.min(rep - p)].flatten()
         return heads16(q, bs, n, k / per * rep + p, g.min(rep - p), rep, nkv, hd, ao)
     head_out(q, bs, n, k, rep, nkv, hd, ao)
 
@@ -1360,7 +1376,7 @@ fn attention_ao(
 ) List[float]
     # Below about 128 positions a pool dispatch costs more than the heads.
     if n < 128
-        if att_kernels(bs)
+        if att_kernels(bs) and ao.sinks.is_empty()
             rep := nh / nkv
             return [heads16(q, bs, n, g * rep, rep, rep, nkv, hd, ao) for g in 0..nkv].flatten()
         return [att_task(q, bs, n, k, 1, nh, nkv, hd, ao) for k in 0..nh].flatten()
@@ -1426,11 +1442,17 @@ fn head_out(
     for s in sc
         if s > mx
             mx = s
+    # An attention sink (gpt-oss): one more score, with no value.
+    sk := if ao.sinks.is_empty() then -1.0e300 else ao.sinks[h]
+    if sk > mx
+        mx = sk
     mut sum := 0.0
     for t in 0..n
         e := (sc[t] - mx).exp()
         sc[t] = e
         sum += e
+    if not ao.sinks.is_empty()
+        sum += (sk - mx).exp()
     mut out := [0.0 for _i in 0..hd]
     if f16
         mut wt := [sc[t] / sum for t in 0..n]
@@ -1549,6 +1571,8 @@ fn clamp_qkv(cfg Config, v List[float]) List[float]
 ## or the plain MLP's activation of up (`Layer.gated`), then down.
 fn mlp_one(m Model, l Layer, h2 List[float]) List[float]
     cfg := m.cfg
+    if mo := l.moe
+        return moe_fwd(m, mo, h2)
     if not l.gated
         u := matvec(m.d, l.up, m.bf, h2)
         a := [act_plain(cfg, u, c * cfg.ffn / ACT_PARTS, (c + 1) * cfg.ffn / ACT_PARTS) par for c in 0..ACT_PARTS].flatten()
@@ -1573,7 +1597,7 @@ fn layer_fwd(
 ) List[float]
     cfg := m.cfg
     h := pre_norm(m, x, l.ln1, l.ln1b)
-    qkv := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+    qkv := layer_qkv(m, l, h)
     mut q := clamp_qkv(cfg, qkv[0])
     mut k := clamp_qkv(cfg, qkv[1])
     v := clamp_qkv(cfg, qkv[2])
@@ -1582,7 +1606,7 @@ fn layer_fwd(
     qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
     kv_add1(mut kv, k, v, m)
     att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
-    o := post_norm(m, matvec(m.d, l.o, m.bf, fit(att, l.o.cols)), l.post1)
+    o := post_norm(m, matvec(m.d, l.o, m.bf, att_out(l, att)), l.post1)
     if cfg.parallel
         # Both from the layer's input (llama.cpp: attention plus MLP, then
         # the input).
@@ -1710,7 +1734,7 @@ fn layer_fwd_multi(
     mut t := clock(ns)
     hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
     t = lap(mut ns, ST_NORM, t)
-    qkv0 := matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns)
+    qkv0 := layer_qkv_k(m, l, hs, mut ns)
     t = clock(ns)
     qkv := if cfg.clamp_kqv == 0.0 then qkv0 else [[clamp_qkv(cfg, v) for v in part] for part in qkv0]
     mut qs := qkv[0]
@@ -1760,7 +1784,7 @@ fn layer_fwd_multi(
             for j in 0..nt
         ]
     t = lap(mut ns, ST_ATT, t)
-    os := [post_norm(m, o, l.post1) for o in matvecs_k_ns(m.d, [l.o], m.bf, [fit(a, l.o.cols) for a in atts], mut ns)[0]]
+    os := [post_norm(m, o, l.post1) for o in matvecs_k_ns(m.d, [l.o], m.bf, [att_out(l, a) for a in atts], mut ns)[0]]
     t = clock(ns)
     if cfg.parallel
         # As `layer_fwd`: attention and MLP both from the layer's input.
@@ -1774,7 +1798,7 @@ fn layer_fwd_multi(
     t = lap(mut ns, ST_RES, t)
     h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
     t = lap(mut ns, ST_NORM, t)
-    dn0 := if l.gated and mlp_k_ok(l, nt) and cfg.act == ACT_SILU then mlp_k(m, l, h2, mut ns) else mlp_split(m, l, h2, mut ns)
+    dn0 := mlp_tokens(m, l, h2, mut ns)
     dn := [post_norm(m, y, l.post2) for y in dn0]
     t = clock(ns)
     out := [[x2[j][i] + dn[j][i] for i in 0..cfg.dim] for j in 0..nt]
