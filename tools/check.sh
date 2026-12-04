@@ -8,8 +8,10 @@
 #   tools/check.sh MODEL_DIR            the CPU build: every token identical ("all match"),
 #       with the exact cache (--kv f64) and with the default half-precision cache. With the
 #       default cache a generation may leave the reference only at a token where the
-#       reference's top two logits are closer than F16_MARGIN (default 0.05), reported as
-#       "near"; the logits move by about 0.03 at most.
+#       reference's top two logits are closer than F16_MARGIN (default 0.05) or than
+#       F16_REL (default 0.01) times the top logit, reported as "near"; the logits move by
+#       about 0.03 at most on models whose logits are near 10, more where they are larger
+#       (Pythia's top logits are about 16, and llama.cpp's f32 run picks otherwise there too).
 #   tools/check.sh MODEL_DIR --accel    the GPU build (build/ail-llm-accel, f32 on the GPU):
 #       the ids must still be identical, and the greedy tokens identical up to the first
 #       token where the reference's top two logits are closer than ACCEL_MARGIN (default
@@ -42,10 +44,13 @@ fi
 near_prog='
 import sys
 want, got, margin = sys.argv[1].split(), sys.argv[2].split(), float(sys.argv[3])
-margins = [float(l.split()[-1]) for l in sys.stdin if l.startswith("tok ")]
+rel = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
+toks = [l.split() for l in sys.stdin if l.startswith("tok ")]
+margins = [float(t[-1]) for t in toks]
+logits = [abs(float(t[3])) for t in toks]
 for j, (w, g) in enumerate(zip(want, got)):
     if w != g:
-        if margins[j] < margin:
+        if margins[j] < max(margin, rel * logits[j]):
             print(f"diverges at token {j}, reference margin {margins[j]}")
             sys.exit(0)
         sys.exit(1)
@@ -78,7 +83,7 @@ while IFS= read -r prompt; do
     got="$($bin "$model" --ids "$got_ids" -n "$n" --quiet --kv f64 2>&1 | sed -n 's/^ids //p')"
     got16="$($bin "$model" --ids "$got_ids" -n "$n" --quiet 2>&1 | sed -n 's/^ids //p')"
     if [ "$want" == "$got" ] && [ -z "$accel" ] && [ "$want" != "$got16" ]; then
-        if verdict="$(python3 -c "$near_prog" "$want" "$got16" "$margin16" <<< "$ref")"; then
+        if verdict="$(python3 -c "$near_prog" "$want" "$got16" "$margin16" "${F16_REL:-0.01}" <<< "$ref")"; then
             echo "near $prompt (default cache: $verdict)"; near=$((near + 1))
         else
             echo "FAIL $prompt (default cache)"; echo "  want $want"; echo "  got  $got16"; fails=$((fails + 1))

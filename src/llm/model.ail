@@ -65,6 +65,11 @@ pub struct Config
     ## The queries, keys and values clamped to plus or minus this (MPT's
     ## `clamp_kqv`); 0.0 for none.
     pub clamp_kqv float = 0.0
+    ## The plain MLP's activation (`Layer.gated` false): `PLAIN_GELU` or
+    ## `PLAIN_RELU_SQR` (Arcee, Nemotron).
+    pub act_plain int = 0
+    ## The q/k norms come after the rotation (Hunyuan), not before.
+    pub qk_norm_after bool = false
 
 struct Layer
     q QLin
@@ -108,6 +113,11 @@ struct Layer
     ## `qn` and `kn` hold a weight vector for each head (a matrix in the
     ## file: StableLM 2 12B, Command R+), not one for all heads.
     qk_each bool = false
+
+## The plain MLP's activations (`Config.act_plain`): llama.cpp's `ggml_gelu`
+## and the square of ReLU.
+pub PLAIN_GELU := 0
+pub PLAIN_RELU_SQR := 1
 
 ## The gate's activations (`Config.act`).
 pub ACT_SILU := 0
@@ -1479,9 +1489,12 @@ fn act_mul(cfg Config, g List[float], u List[float], a int, b int) List[float]
         return g.silu_mul(u, a, b)
     [gelu_tanh(g[i]) * u[i] for i in a..b]
 
-## The plain MLP's activation (`Layer.gated` false) of `u`'s features `a` to
-## `b - 1`: GELU in its tanh form (llama.cpp's `ggml_gelu`).
-fn act_plain(u List[float], a int, b int) List[float]
+## The plain MLP's activation (`Layer.gated` false, `Config.act_plain`) of
+## `u`'s features `a` to `b - 1`: GELU in its tanh form (llama.cpp's
+## `ggml_gelu`) or ReLU squared.
+fn act_plain(cfg Config, u List[float], a int, b int) List[float]
+    if cfg.act_plain == PLAIN_RELU_SQR
+        return [if u[i] > 0.0 then u[i] * u[i] else 0.0 for i in a..b]
     [gelu_tanh(u[i]) for i in a..b]
 
 ## GELU in its tanh form, as llama.cpp and PyTorch's `gelu_pytorch_tanh`
@@ -1499,34 +1512,40 @@ fn layer_rot(m Model, l Layer, pos int, cs List[float], sn List[float])(List[flo
     ([(p * f).cos() for f in m.inv_swa], [(p * f).sin() for f in m.inv_swa])
 
 ## The queries or keys `v` (`nh` heads) of layer `l` ready for attention:
-## each head's RMSNorm where the layer has one (`nw`, `Layer.qn` or `kn`, in
-## the file's order), then `rope_qk`.
+## each head's norm where the layer has one (`qk_norm`, in the file's order),
+## then `rope_qk`; or the other way round (`Config.qk_norm_after`).
 fn qk_ready(m Model, l Layer, mut v List[float], nh int, nw List[float], cs List[float], sn List[float])
     cfg := m.cfg
     hd := cfg.hd
-    if l.qk_each and not nw.is_empty()
-        mut out := List[float]()
-        for h in 0..nh
-            out.extend(norm_of(m, v[h * hd..(h + 1) * hd], nw[h * hd..(h + 1) * hd], []))
-        out.extend(v[nh * hd..])
-        v = out
-    elif nw.len() == nh * hd and nh > 1
-        # One norm over every head together (OLMo 2).
-        mut out := norm_of(m, v[..nh * hd], nw, [])
-        out.extend(v[nh * hd..])
-        v = out
-    elif not nw.is_empty()
-        mut out := List[float]()
-        for h in 0..nh
-            out.extend(norm_of(m, v[h * hd..(h + 1) * hd], nw, []))
-        out.extend(v[nh * hd..])
-        v = out
+    if not cfg.qk_norm_after
+        qk_norm(m, l, mut v, nh, nw)
     if l.rope
         rope_qk(cfg, mut v, nh, cs, sn)
     elif cfg.rope_perm
         # No rotation in this layer (`Layer.rope`), but the order of the
         # others, so that every layer's heads read alike.
         v = unperm(v, nh, hd, cfg.n_rot)
+    if cfg.qk_norm_after
+        qk_norm(m, l, mut v, nh, nw)
+
+## The queries or keys `v` (`nh` heads) through the layer's q or k norm `nw`
+## where it has one: a vector for each head (`Layer.qk_each`), one over all
+## heads together (OLMo 2), or one shared by each head.
+fn qk_norm(m Model, l Layer, mut v List[float], nh int, nw List[float])
+    hd := m.cfg.hd
+    if nw.is_empty()
+        return
+    mut out := List[float]()
+    if l.qk_each
+        for h in 0..nh
+            out.extend(norm_of(m, v[h * hd..(h + 1) * hd], nw[h * hd..(h + 1) * hd], []))
+    elif nw.len() == nh * hd and nh > 1
+        out = norm_of(m, v[..nh * hd], nw, [])
+    else
+        for h in 0..nh
+            out.extend(norm_of(m, v[h * hd..(h + 1) * hd], nw, []))
+    out.extend(v[nh * hd..])
+    v = out
 
 ## `o`, the output of a layer's attention or MLP, through its norm `w` (the
 ## layer's `post1` or `post2`) where it has one.
@@ -1538,7 +1557,9 @@ fn post_norm(m Model, o List[float], w List[float]) List[float]
 ## `x` through a layer's norm `w` before attention or the MLP; `x` itself
 ## where the layer has none there (OLMo 2 and EXAONE 4 norm only after).
 fn pre_norm(m Model, x List[float], w List[float], b List[float]) List[float]
-    if w.is_empty() then x else norm_of(m, x, w, b)
+    # A LayerNorm model without the weight still normalizes (OLMo's norms
+    # have no parameters); an RMSNorm one without it has no norm there.
+    if w.is_empty() and not m.cfg.norm_ln then x else norm_of(m, x, w, b)
 
 ## The queries, keys and values of a layer clamped to plus or minus
 ## `Config.clamp_kqv` where it is not 0 (MPT).
@@ -1554,7 +1575,7 @@ fn mlp_one(m Model, l Layer, h2 List[float]) List[float]
         return moe_fwd(m, mo, h2)
     if not l.gated
         u := matvec(m.d, l.up, m.bf, h2)
-        a := [act_plain(u, c * cfg.ffn / ACT_PARTS, (c + 1) * cfg.ffn / ACT_PARTS) par for c in 0..ACT_PARTS].flatten()
+        a := [act_plain(cfg, u, c * cfg.ffn / ACT_PARTS, (c + 1) * cfg.ffn / ACT_PARTS) par for c in 0..ACT_PARTS].flatten()
         return matvec(m.d, l.down, m.bf, a)
     if mlp_fusable(m, l)
         return mlp_fused(m, l, h2)
@@ -1793,7 +1814,7 @@ fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List
         us := matvecs_k_ns(m.d, [l.up], m.bf, h2, mut ns)[0]
         t0 := clock(ns)
         ps := [
-            act_plain(us[j / ACT_PARTS], (j % ACT_PARTS) * cfg.ffn / ACT_PARTS, (j % ACT_PARTS + 1) * cfg.ffn / ACT_PARTS) par
+            act_plain(cfg, us[j / ACT_PARTS], (j % ACT_PARTS) * cfg.ffn / ACT_PARTS, (j % ACT_PARTS + 1) * cfg.ffn / ACT_PARTS) par
             for j in 0..nt * ACT_PARTS
         ]
         pa := [ps[j * ACT_PARTS..(j + 1) * ACT_PARTS].flatten() for j in 0..nt]
