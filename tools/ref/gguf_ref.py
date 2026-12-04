@@ -171,12 +171,12 @@ def dequant(data, info):
     return out.reshape(shape)
 
 
-ROPE_NORM = {"llama", "mistral3", "granite", "smollm3", "arcee", "internlm2", "minicpm", "xverse", "baichuan",
-             "olmo", "plm", "ernie4_5", "deci", "command-r", "cohere2", "chatglm"}
+ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek2-ocr", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
 SWA_PATTERN = {"gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4}
 LN_ARCHS = {"gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
-            "cohere2"}
-PARALLEL = {"phi2", "falcon", "command-r", "cohere2"}
+            "cohere2", "orion", "nemotron", "codeshell", "olmo"}
+PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
+RELU_SQR = {"arcee", "nemotron"}
 NO_ROPE = {"gpt2", "starcoder", "bloom", "mpt", "refact"}
 
 
@@ -198,7 +198,9 @@ class GModel(Model):
         self.hd = g("attention.key_length", self.dim // self.n_heads)
         self.eps = g("attention.layer_norm_rms_epsilon", g("attention.layer_norm_epsilon", 1e-6))
         self.ln = arch in LN_ARCHS
-        self.alibi = g("attention.max_alibi_bias", 8.0 if arch in ("bloom", "refact") else 0.0)
+        self.alibi = g("attention.max_alibi_bias",
+                       8.0 if arch in ("bloom", "refact") or (arch == "baichuan" and self.n_layers == 40) else 0.0)
+        self.relu_sqr = arch in RELU_SQR
         self.clamp = g("attention.clamp_kqv", 0.0)
         self.theta = g("rope.freq_base", 10000.0)
         gemma = arch in ("gemma2", "gemma3")
@@ -219,13 +221,16 @@ class GModel(Model):
         else:
             self.swa = [swa if (pat == 0 or i % pat < pat - 1) and pat != 1 else 0 for i in range(self.n_layers)]
         nz = lambda x: x or 1.0
-        self.res_scale = nz(g("residual_scale", 1.0))
-        self.logit_scale = nz(g("logit_scale", 1.0))
+        minicpm = arch == "minicpm"
+        self.res_scale = nz(g("residual_scale", 1.4 / np.sqrt(self.n_layers) if minicpm else 1.0))
+        self.logit_scale = nz(g("logit_scale", 256.0 / self.dim if minicpm else 1.0))
+        if minicpm and not gemma:
+            self.emb_scale = g("embedding_scale", 12.0)
         if arch in ("command-r", "cohere2"):
             self.logit_scale = 1.0 / self.logit_scale
         if not gemma:
             self.emb_scale = nz(self.emb_scale)
-        if arch in NO_ROPE:
+        if arch in NO_ROPE or (arch == "baichuan" and self.n_layers != 32):
             self.rope_on = [False] * self.n_layers
         elif arch == "smollm3":
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
@@ -252,7 +257,7 @@ class GModel(Model):
         self.inv_swa = None
         if arch == "gemma3" or g("rope.freq_base_swa") is not None:
             self.inv_swa = 1.0 / (g("rope.freq_base_swa", 10000.0) ** ar)
-        self.embed = get("token_embd.weight")
+        self.embed = get("token_embd.weight" if "token_embd.weight" in t else "output.weight")
         self.head = get("output.weight") if "output.weight" in t else self.embed
         names = {"q_proj": "attn_q", "k_proj": "attn_k", "v_proj": "attn_v", "o_proj": "attn_output",
                  "gate_proj": "ffn_gate", "up_proj": "ffn_up", "down_proj": "ffn_down"}
@@ -281,16 +286,17 @@ class GModel(Model):
                 bias = f"blk.{i}.{names[ours]}.bias"
                 L[ours + ".b"] = get(bias) if bias in t else 0.0
             L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
-            n2 = "ffn_norm" if f"blk.{i}.ffn_norm.weight" in t else "attn_norm_2"
+            n2 = "ffn_norm" if f"blk.{i}.ffn_norm.weight" in t else (
+                "post_attention_norm" if arch == "seed_oss" else "attn_norm_2")
             L["ln2"] = opt(f"blk.{i}.{n2}.weight")
             L["ln1b"] = opt(f"blk.{i}.attn_norm.bias")
             L["ln2b"] = opt(f"blk.{i}.{n2}.bias")
             L["qn"] = opt(f"blk.{i}.attn_q_norm.weight")
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
-            L["post1"] = opt(f"blk.{i}.post_attention_norm.weight")
+            L["post1"] = None if arch == "seed_oss" else opt(f"blk.{i}.post_attention_norm.weight")
             L["post2"] = opt(f"blk.{i}.post_ffw_norm.weight")
             self.layers.append(L)
-        self.norm_w = get("output_norm.weight").astype(np.float64)
+        self.norm_w = opt("output_norm.weight")
         self.norm_b = opt("output_norm.bias")
         self.head_b = opt("output.bias")
         self.pos_embd = get("position_embd.weight") if "position_embd.weight" in t else None
@@ -316,7 +322,9 @@ class GModel(Model):
 
     def mlp(self, L, h):
         u = L["up_proj"] @ h + L["up_proj.b"]
-        if L["gate_proj"] is None:
+        if L["gate_proj"] is None and self.relu_sqr:
+            a = np.maximum(u, 0.0) ** 2
+        elif L["gate_proj"] is None:
             a = 0.5 * u * (1.0 + np.tanh(0.7978845608028654 * (u + 0.044715 * u ** 3)))
         else:
             gt = L["gate_proj"] @ h
@@ -349,7 +357,7 @@ class GModel(Model):
         if self.embd_norm[0] is not None:
             x = self.norm(x, *self.embd_norm)
         for i, L in enumerate(self.layers):
-            h = self.norm(x, L["ln1"], L["ln1b"]) if L["ln1"] is not None else x
+            h = self.norm(x, L["ln1"], L["ln1b"]) if L["ln1"] is not None or self.ln else x
             clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
             q = clip(L["q_proj"] @ h + L["q_proj.b"])
             k = clip(L["k_proj"] @ h + L["k_proj.b"])
@@ -398,7 +406,7 @@ class GModel(Model):
                 x = x + (o + self.mlp(L, h2))
                 continue
             x = x + o * self.res_scale
-            h = self.norm(x, L["ln2"], L["ln2b"]) if L["ln2"] is not None else x
+            h = self.norm(x, L["ln2"], L["ln2b"]) if L["ln2"] is not None or self.ln else x
             dn = self.mlp(L, h)
             if L["post2"] is not None:
                 dn = self.rms(dn, L["post2"])
