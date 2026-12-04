@@ -41,16 +41,26 @@ Q8_0 on the integer kernels; F32, F16, BF16, Q4_1 and Q5_1 by dequantized rows.
 
 | model | architecture | weights | result |
 |---|---|---|---|
-| Llama 3.2 1B | `llama` | Q4_K_M | all match |
-| SmolLM2 1.7B | `llama` | Q4_K_M | all match |
+| Llama 3.2 1B Instruct | `llama` | Q4_K_M | all match |
+| SmolLM2 1.7B Instruct | `llama` | Q4_K_M | all match |
+| Falcon3 1B Instruct | `llama` | Q4_K_M | all match |
 | DeepSeek-R1-Distill-Qwen 1.5B | `qwen2` | Q4_K_M | all match |
-| Qwen2.5-Coder 1.5B | `qwen2` | Q4_K_M | all match |
+| Qwen2.5-Coder 1.5B Instruct | `qwen2` | Q4_K_M | all match |
 | Qwen3 1.7B | `qwen3` | Q4_K_M | all match |
-| Gemma 3 1B | `gemma3` | Q4_K_M with Q5_0 | all match |
-| Gemma 2 2B | `gemma2` | Q4_K_M | all match |
+| Qwen 1.8B Chat | `qwen` | Q4_K_M | all match |
+| Gemma 2 2B it | `gemma2` | Q4_K_M | all match |
+| Gemma 3 1B it | `gemma3` | Q4_K_M with Q5_0 | all match |
 | GPT-2 124M | `gpt2` | F16, Q8_0 | all match |
+| Pythia 160M, 410M | `gptneox` | F16, Q8_0 | all match |
 | StableLM 2 1.6B | `stablelm` | Q4_K_M | all match |
+| BLOOM 560M | `bloom` | Q8_0 | all match |
+| OLMo 1B 0724 | `olmo` | Q4_K_M | all match |
+| InternLM 2.5 1.8B Chat | `internlm2` | Q4_K_M | all match |
+| MiniCPM 2B dpo | `minicpm` | Q4_K_M | all match |
+| Hunyuan 0.5B Instruct | `hunyuan-dense` | Q4_K_M | all match |
+| Jais family 590M chat | `jais` | Q4_K_M | all match |
 
-Pythia (`gptneox`) matches exactly with `--kv f64`; with the default cache it leaves the
+Gemma 1.1 2B, EXAONE 3.5 2.4B, Phi-2 and StarCoder2 3B load with the same ids as llama.cpp; their
+references did not fit in memory beside other work yet. Pythia (`gptneox`) matches exactly with `--kv f64`; with the default cache it leaves the
 reference only at near ties (`F16_REL` in `tools/check.py`), where llama.cpp's own f32-cache
 run picks the other token too.

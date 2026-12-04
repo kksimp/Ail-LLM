@@ -324,7 +324,7 @@ class GModel(Model):
             if f"blk.{i}.attn_qkv.bias" in t:
                 b = get(f"blk.{i}.attn_qkv.bias").astype(np.float64)
                 L["q_proj.b"], L["k_proj.b"], L["v_proj.b"] = b[:nq], b[nq:nq + nk], b[nq + nk:]
-            for ours in ["o_proj", "up_proj", "down_proj"]:
+            for ours in ["o_proj", "up_proj", "down_proj", "gate_proj"]:
                 bias = f"blk.{i}.{names[ours]}.bias"
                 L[ours + ".b"] = get(bias).astype(np.float64) if bias in t else 0.0
             for ours in ["q_proj", "k_proj", "v_proj"]:
@@ -557,7 +557,7 @@ class GModel(Model):
         elif L["gate_proj"] is None:
             a = 0.5 * u * (1.0 + np.tanh(0.7978845608028654 * (u + 0.044715 * u ** 3)))
         else:
-            gt = L["gate_proj"] @ h
+            gt = L["gate_proj"] @ h + L["gate_proj.b"]
             if self.gelu:
                 a = 0.5 * gt * (1.0 + np.tanh(0.7978845608028654 * (gt + 0.044715 * gt ** 3))) * u
             else:
@@ -664,9 +664,10 @@ def main():
         nxt = int(np.argmax(logits))
         top = np.sort(logits)[-2:]
         print(f"tok {nxt} logit {logits[nxt]:.4f} margin {top[1] - top[0]:.4f}", flush=True)
-        out.append(nxt)
         if nxt in m.cfg["eos_token_id"]:
+            # ail-llm stops before an end token and does not print it.
             break
+        out.append(nxt)
         logits = m.step(nxt, pos)
         pos += 1
     print("gen_ids", " ".join(map(str, out)))
