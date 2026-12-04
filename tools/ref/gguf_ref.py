@@ -327,6 +327,8 @@ class GModel(Model):
             for ours in ["o_proj", "up_proj", "down_proj", "gate_proj"]:
                 bias = f"blk.{i}.{names[ours]}.bias"
                 L[ours + ".b"] = get(bias).astype(np.float64) if bias in t else 0.0
+            if arch == "ernie4_5":
+                L["o_proj.b"] = 0.0  # llama.cpp's ERNIE 4.5 graph has no wo_b
             for ours in ["q_proj", "k_proj", "v_proj"]:
                 if ours + ".b" in L:
                     continue
