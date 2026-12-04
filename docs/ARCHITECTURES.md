@@ -5,8 +5,12 @@ What `ail-llm` runs from GGUF files, against the 185 architectures llama.cpp nam
 file's metadata, with no per-model code, and checked with `tools/check.py`: token for
 token against `tools/ref/gguf_ref.py`, and the ids against `llama-tokenize`.
 
-Architectures beyond the plain decoder (Qwen 2, Llama) run on the CPU only for now; the
-GPU and Neural Engine options refuse them with a note. Weights: Q2_K to Q6_K, Q4_0, Q5_0,
+Architectures beyond the plain decoder (Qwen 2) run on the CPU only for now, and the GPU
+and Neural Engine options refuse them with a note, with one exception: `--gpu-token stdf`
+and `stdh` run a GGUF file of Q4_K and Q6_K matrices in llama.cpp's rotation order (Llama,
+Mistral, SmolLM2, Falcon 3) or with an embedding scale, the q and k rows put in Hugging
+Face's order at upload. Files that scale their rotation frequencies (Llama 3's
+`rope_freqs`, YaRN) stay on the CPU until std.gpu.token takes them (kksimp/ail#2293). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
 Q8_0 on the integer kernels; F32, F16, BF16, Q4_1, Q5_1, MXFP4 and Q5_0 experts by dequantized
 rows (kernels asked for in kksimp/ail#2270). Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, shared experts;

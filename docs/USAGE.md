@@ -97,7 +97,9 @@ into one buffer, so it runs as one product). `AIL_LLM_GPU_PARTS=1` is the memory
 stacked MLX matrix stays in its mapped parts and runs a product a part. On an M2 with the 7B
 (aligned) that owns 0.64 GB instead of 3.05 GB and loads in 16 s instead of 25 to 30 s, for
 2 to 4% slower decoding. `AIL_LLM_GPU_MAP=0` copies every matrix as before. A GGUF file's prompt goes through the same batched pass, over the K-quant
-blocks (std.gpu.55).
+blocks (std.gpu.55). A GGUF file in llama.cpp's rotation order (Llama and its kin) runs too:
+its q and k rows are copied in Hugging Face's order at upload (the rest maps as it is); a file
+that scales its rotation frequencies (`rope_freqs`, YaRN) stays on the CPU (kksimp/ail#2293).
 A GGUF file whose matrices are all Q4_K or Q6_K (a Q4_K_M file) runs in these two forms as
 well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
 compares the logits with the CPU exact path's.
