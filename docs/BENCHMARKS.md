@@ -130,7 +130,24 @@ prompt 5.0, 166 MB owned. `--act 8` does not fit in 8 GB at this size.
   `--act 8` at about three quarters.
 - **Memory on the MLX file on the GPU.** More resident memory than mlx-lm: an MLX matrix
   is stored in several parts, which ail-llm copies once into one device buffer.
-- **Breadth.** One architecture (Qwen2), and no Windows build yet.
+- **Breadth.** One architecture (Qwen2). Windows: see [Windows](#windows).
+
+## Windows
+
+A first reading, on a test machine with a 4-core Intel i5-7500T (AVX2, no VNNI), the 1.5B
+Q4_K_M GGUF file, AIL eae20bf9b, llama.cpp b12969's CPU build, 64 tokens, median of 2 runs.
+The same machine ran Linux and Windows in turn:
+
+| CPU decode | Windows | Linux | llama.cpp (either) |
+|---|---|---|---|
+| exact | 1.6 | 5.6 | **23** |
+| `--act 8` | 2.9 | 8.7 | **23** |
+
+One thread takes the same time on both (a token 562 ms on Windows, 556 on Linux); with
+every thread Linux takes 172 ms and Windows 544, because AIL's pool on Windows polls for work
+with `Sleep(1)` ([kksimp/ail#2196](https://github.com/kksimp/ail/issues/2196)). Windows has no
+GPU path until AIL's `std.gpu` loads Vulkan there ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
+The numbers come out bit for bit the same as on macOS and Linux (`.\run.ps1 samebits`).
 
 ## How it was measured
 

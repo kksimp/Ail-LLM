@@ -5,6 +5,13 @@ The full reference for the command line, the opt-in modes, GGUF files, drafts, m
 
 ## Run
 
+On Windows, use `.\run.ps1` from PowerShell with the same arguments (`powershell -ExecutionPolicy
+Bypass -File .\run.ps1 ...` if scripts are blocked). It needs Git and, for `samebits`, `trace`,
+`draftbench`, `check` and `bench`, Python 3. `.\run.ps1 bench-setup` fetches llama.cpp's Windows
+builds (CPU, Vulkan, CUDA) and the public 1.5B Q4_K_M file, and `.\run.ps1 bench` races them
+(llama.cpp's builds need the Visual C++ runtime: `winget install --source winget Microsoft.VCRedist.2015+.x64`).
+The GPU forms (`--gpu-*`, `--accel`, `align`, `replay`) are macOS and Linux only for now.
+
 ```sh
 ./run.sh MODEL_DIR "fn fib(n int) int" -n 64     # complete a prompt
 ./run.sh MODEL_DIR "Write hello world in AIL" --chat

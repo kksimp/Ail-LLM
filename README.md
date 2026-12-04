@@ -54,7 +54,9 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **7B decode on the GGUF file:** 5% behind llama.cpp
   ([kksimp/ail#2171](https://github.com/kksimp/ail/issues/2171)).
 - **CPU decode on GGUF files:** about half llama.cpp's speed in the exact mode.
-- **Breadth:** one architecture (Qwen2), macOS and Linux only for now.
+- **Breadth:** one architecture (Qwen2). Windows runs the CPU path with the same bits as macOS and
+  Linux, but its threads are slow to wake ([kksimp/ail#2196](https://github.com/kksimp/ail/issues/2196))
+  and it has no GPU path yet ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
 
 ## Quick start
 
@@ -65,7 +67,9 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 ./run.sh serve MODEL_DIR --http 127.0.0.1:8080                          # HTTP server
 ```
 
-`run.sh` builds ail-llm with the AIL version pinned in `.ail-version` on first use.
+On Windows, the same commands go through `run.ps1` from PowerShell: `.\run.ps1 model.gguf "Write hello world in AIL" --chat`.
+
+`run.sh` (and `run.ps1`) builds ail-llm with the AIL version pinned in `.ail-version` on first use.
 `MODEL_DIR` is an MLX model directory. Every command and option: [docs/USAGE.md](docs/USAGE.md).
 
 ## How it works
