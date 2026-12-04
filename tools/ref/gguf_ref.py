@@ -197,11 +197,16 @@ class GModel(Model):
             self.swa = [swa if (pat == 0 or i % pat < pat - 1) and pat != 1 else 0 for i in range(self.n_layers)]
         get = lambda name: dequant(data, t[name])
         opt = lambda name: get(name).astype(np.float64) if name in t else None
-        half = self.hd // 2
-        ar = np.arange(half, dtype=np.float64) * 2.0 / self.hd
+        self.n_rot = g("rope.dimension_count", self.hd)
+        half = self.n_rot // 2
+        ar = np.arange(half, dtype=np.float64) * 2.0 / self.n_rot
         self.inv = 1.0 / (self.theta ** ar)
+        self.mscale = 1.0
         if "rope_freqs.weight" in t:
             self.inv = self.inv / get("rope_freqs.weight").astype(np.float64)
+        elif "rope_factors_short.weight" in t:
+            self.inv = self.inv / get("rope_factors_short.weight").astype(np.float64)
+            self.mscale = g("rope.scaling.attn_factor", 1.0)
         else:
             factor = g("rope.scaling.factor", 0.0) or g("rope.scale_linear", 0.0)
             if factor and factor != 1.0:
@@ -214,8 +219,15 @@ class GModel(Model):
         names = {"q_proj": "attn_q", "k_proj": "attn_k", "v_proj": "attn_v", "o_proj": "attn_output",
                  "gate_proj": "ffn_gate", "up_proj": "ffn_up", "down_proj": "ffn_down"}
         self.layers = []
+        nq, nk, ffn = self.n_heads * self.hd, self.n_kv * self.hd, g("feed_forward_length")
         for i in range(self.n_layers):
-            L = {ours: get(f"blk.{i}.{theirs}.weight") for ours, theirs in names.items()}
+            L = {ours: get(f"blk.{i}.{theirs}.weight") for ours, theirs in names.items()
+                 if f"blk.{i}.{theirs}.weight" in t}
+            if f"blk.{i}.attn_qkv.weight" in t:
+                w = get(f"blk.{i}.attn_qkv.weight")
+                L["q_proj"], L["k_proj"], L["v_proj"] = w[:nq], w[nq:nq + nk], w[nq + nk:]
+            if "gate_proj" not in L:
+                L["gate_proj"], L["up_proj"] = L["up_proj"][:ffn], L["up_proj"][ffn:]
             for ours in ["q_proj", "k_proj", "v_proj"]:
                 bias = f"blk.{i}.{names[ours]}.bias"
                 L[ours + ".b"] = get(bias) if bias in t else 0.0
@@ -232,16 +244,19 @@ class GModel(Model):
 
     def rope_at(self, x, pos, inv):
         ang = pos * inv
-        c, s = np.cos(ang), np.sin(ang)
+        c, s = np.cos(ang) * self.mscale, np.sin(ang) * self.mscale
+        nr = self.n_rot
+        out = x.copy()
         if self.rope_norm:
-            a, b = x[..., 0::2], x[..., 1::2]
-            out = np.empty_like(x)
-            out[..., 0::2] = a * c - b * s
-            out[..., 1::2] = b * c + a * s
+            a, b = x[..., 0:nr:2], x[..., 1:nr:2]
+            out[..., 0:nr:2] = a * c - b * s
+            out[..., 1:nr:2] = b * c + a * s
             return out
-        half = self.hd // 2
-        a, b = x[..., :half], x[..., half:]
-        return np.concatenate([a * c - b * s, b * c + a * s], axis=-1)
+        half = nr // 2
+        a, b = x[..., :half], x[..., half:nr]
+        out[..., :half] = a * c - b * s
+        out[..., half:nr] = b * c + a * s
+        return out
 
     def step(self, tok, pos):
         x = self.embed[tok].astype(np.float64) * self.emb_scale
