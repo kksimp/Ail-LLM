@@ -178,7 +178,7 @@ LN_ARCHS = {"jais", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcod
             "cohere2", "orion", "nemotron", "codeshell", "olmo"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
 RELU_SQR = {"arcee", "nemotron"}
-NO_ROPE = {"gpt2", "starcoder", "bloom", "mpt", "refact"}
+NO_ROPE = {"gpt2", "starcoder", "bloom", "mpt", "refact", "jais"}
 
 
 class GModel(Model):
