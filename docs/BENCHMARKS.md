@@ -63,10 +63,15 @@ ail-llm loads this file in 1.5 s, and its peak footprint (the memory the process
 | prompt, 696 tokens | 442 to 460 | not measured |
 | peak resident memory | **1.04 GB** | 2.1 GB |
 
-| CPU only | ail-llm, exact | ail-llm, `--act 8` | llama.cpp |
-|---|---|---|---|
-| decode | 24.4 to 24.7 | 35.1 to 35.3 | **47.2** |
-| prompt, 74 tokens | 38.6 to 39.2 | 96.9 to 100.0 | **100** (161 tokens) |
+| CPU only | ail-llm, exact | ail-llm, `--act 8` | ail-llm, `--act 8 --q6 fast` | llama.cpp |
+|---|---|---|---|---|
+| decode | 26.3 to 28.2 | 43.0 to 44.0 | 44.8 to 48.0 | **48.2 to 48.6** |
+| prompt, 74 tokens | 43.0 to 44.5 | 97.9 | **101.8 to 106.8** | 75.0 to 80.9 (53 tokens) |
+
+The CPU rows ran in one session on 2026-12-04 (ail-llm 9f60205, AIL 39acac4c), with 4
+threads for both engines and a warm-up run first. `--q6 fast` gives its own tokens (one input scale
+per 256 for the Q6_K matrices); the other two ail-llm modes give the same tokens as each
+other on this prompt.
 
 ### 1.5B, ail-llm's CPU modes
 
@@ -76,8 +81,8 @@ No other engine in this table: these are ail-llm's two CPU modes on both files.
 |---|---|---|---|---|
 | MLX 4-bit | exact | 45.4 to 46.1 | 61.5 to 73.6 | 66.2 to 67.4 |
 | MLX 4-bit | `--act 8` | 51.6 to 51.9 | 152.6 | 129.5 to 133.2 |
-| Q4_K_M GGUF | exact | 24.4 to 24.7 | 38.6 to 39.2 | 36.8 to 38.7 |
-| Q4_K_M GGUF | `--act 8` | 35.1 to 35.3 | 96.9 to 100.0 | 87.8 to 94.9 |
+| Q4_K_M GGUF | exact | 26.3 to 28.2 | 43.0 to 44.5 | 36.8 to 38.7 |
+| Q4_K_M GGUF | `--act 8` | 43.0 to 44.0 | 97.9 | 87.8 to 94.9 |
 
 On the CPU ail-llm reads the weights in place from the mapped file, so the memory it owns
 stays under 100 MB on this model.
@@ -131,8 +136,9 @@ prompt 5.0, 166 MB owned. `--act 8` does not fit in 8 GB at this size.
   device ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
 - **7B decode on the GGUF file.** 18.8 against llama.cpp's 19.8 to 19.9: AIL's K-quant
   kernels read at 77 to 83 GB/s of this machine's 98 ([kksimp/ail#2171](https://github.com/kksimp/ail/issues/2171)).
-- **CPU decode on GGUF files.** The exact mode runs at about half llama.cpp's speed and
-  `--act 8` at about three quarters.
+- **CPU decode on GGUF files.** The exact mode runs at 55 to 58% of llama.cpp's speed,
+  `--act 8` at about 90%, and `--act 8 --q6 fast` 1 to 7% behind. Both 8-bit modes read the prompt faster than
+  llama.cpp; the exact mode reads it slower.
 - **Memory on the MLX file on the GPU.** More resident memory than mlx-lm: an MLX matrix
   is stored in several parts, which ail-llm copies once into one device buffer.
 - **Breadth.** One architecture (Qwen2). Windows: see [Windows](#windows).
