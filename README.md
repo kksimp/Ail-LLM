@@ -53,8 +53,8 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
   `./run.sh align`, against 5 to 17 s ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
 - **CPU decode on GGUF files:** about half llama.cpp's speed in the exact mode.
 - **Breadth:** one architecture (Qwen2). Windows runs with the same bits as macOS and Linux, on the
-  CPU and on CUDA or Vulkan, but its GPU forms are slow until AIL's whole-token plan runs there
-  ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
+  CPU and on CUDA or Vulkan (`--gpu-token stdh`), at about a fifth of llama.cpp's GPU speed so
+  far ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
 
 ## Quick start
 
