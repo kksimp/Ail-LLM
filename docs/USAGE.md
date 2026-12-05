@@ -10,8 +10,9 @@ Bypass -File .\run.ps1 ...` if scripts are blocked). It needs Git and, for `same
 `draftbench`, `check` and `bench`, Python 3. `.\run.ps1 bench-setup` fetches llama.cpp's Windows
 builds (CPU, Vulkan, CUDA) and the public 1.5B Q4_K_M file, and `.\run.ps1 bench` races them
 (llama.cpp's builds need the Visual C++ runtime: `winget install --source winget Microsoft.VCRedist.2015+.x64`).
-`--gpu-head`, `--gpu-layers` and `.\run.ps1 --accel` run on CUDA (the default on NVIDIA) or Vulkan
-(`$env:AIL_GPU='vulkan'`); `--gpu-token`, `align` and `replay` are macOS only for now.
+The GPU forms (`--gpu-token`, `--gpu-head`, `--gpu-layers`, `.\run.ps1 --accel`) run on CUDA (the
+default on NVIDIA) or Vulkan (`$env:AIL_GPU='vulkan'`); `--gpu-token stdh` is the fastest. `align` and
+`replay` go through `./run.sh`.
 
 ```sh
 ./run.sh MODEL_DIR "fn fib(n int) int" -n 64     # complete a prompt
