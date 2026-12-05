@@ -72,6 +72,12 @@ fn std_cfg(m Model, planes int, maxn int) gtk.TokenCfg
         eps: c.eps,
         theta: c.theta,
         mid: TOK_MID,
+        freqs: if std_plain_freqs(m) then [] else m.inv_freq,
+        act: if c.act == ACT_GELU_TANH then 1 else 0,
+        att_scale: c.att_scale,
+        att_cap: c.att_softcap,
+        swa: c.swa,
+        freqs_swa: m.inv_swa,
     )
 
 ## Matrix `q` of the weights file as a `QPart` (std.gpu.45): `rows * cols / 2`
@@ -245,14 +251,17 @@ fn std_fits(m Model, v TokVar) str
 ## super-blocks of 256 columns, the heads as std.gpu.46 takes them.
 fn std_fits_kq(m Model) str
     c := m.cfg
-    if c.n_heads * c.hd != c.dim or c.hd % 4 != 0
-        return "the heads must fill the hidden size, a head a multiple of 4 wide"
+    if c.hd % 4 != 0 or (c.n_heads * c.hd) % 256 != 0
+        return "a head must be a multiple of 4 wide and the heads whole K-quant blocks"
     if c.n_heads % c.n_kv != 0
         return "the query heads must share the KV heads evenly"
     if c.dim % 256 != 0 or c.ffn % 256 != 0
         return "a K-quant row is whole blocks of 256 columns (std.gpu.53)"
-    if not std_plain_freqs(m)
-        return "the file scales its rotation frequencies (`rope_freqs`, YaRN), and std.gpu.token builds them from `theta` alone"
+    if m.inv_freq.len() != c.hd / 2
+        return "a partial rotation ({c.n_rot} of {c.hd} features a head) is not on std.gpu.token yet"
+    why := std_opts_why(m)
+    if why != ""
+        return why
     ""
 
 ## Whether `m`'s rotation frequencies are `theta`'s alone, as std.gpu.token
@@ -299,11 +308,16 @@ fn std_open(m Model, planes int, maxn int) SDev ! Fail
         l := m.layers[li]
         ls.push(gtk.TokenLayer(
             qkv: std_qkv(dev, m, l, parts)?,
-            o: std_mat(dev, m, c.dim, [l.o], parts)?,
+            o: std_mat(dev, m, c.n_heads * c.hd, [l.o], parts)?,
             gu: std_mat(dev, m, c.dim, [l.gate, l.up], parts)?,
             down: std_mat(dev, m, c.ffn, [l.down], parts)?,
             ln1: f32buf(dev, l.ln1)?,
             ln2: f32buf(dev, l.ln2)?,
+            qn: l.qn,
+            kn: l.kn,
+            post1: l.post1,
+            post2: l.post2,
+            swa: l.swa and c.swa > 0,
         ))
     lnf := f32buf(dev, m.norm)?
     head := std_mat(dev, m, c.dim, [m.head], parts)?
@@ -312,7 +326,7 @@ fn std_open(m Model, planes int, maxn int) SDev ! Fail
     # `AIL_LLM_GPU_PREFILL=0` keeps a float mode's prompt a step a token (its
     # batches are the float batched product, std.gpu.55, K-quant matrices
     # included: the steps' tokens within the float mode's error).
-    if planes <= 0 and std_prefill_off()
+    if planes <= 0 and std_prefill_off() and dec.plain()
         return SDev(
             dec: dec,
             pf: none,
@@ -357,13 +371,10 @@ fn sdev_token(m Model, dt DTok, sd SDev, tok int, pos int, want int) TokOut ! Fa
     mut ys := List[float]()
     mut t2 := t1
     if dec := sd.dec
-        r = dec.step(x, pos) else err
-            return gerr(err)
+        r = sd_step(sd, dec, x, pos)?
         t2 = time.mono_ns()
         if want == 2
-            got := dec.read_logits() else err
-                return gerr(err)
-            ys = got
+            ys = sd_logits(m, sd, dec)?
     else
         mut kv := dt.st.kv
         if kv.n > pos
@@ -387,6 +398,55 @@ fn sdev_token(m Model, dt DTok, sd SDev, tok int, pos int, want int) TokOut ! Fa
         only[r] = 0.0
         return TokOut(logits: only, tok: r, t: t)
     TokOut(logits: ys, tok: r, t: t)
+
+## Why `m`'s layers are beyond what std.gpu.token runs (std.gpu.46 and the
+## options of std.gpu.62), or "": RMS norms before attention and feed-forward,
+## a gated MLP of SiLU or GELU, rotation on every layer, q and k norms before
+## it shared by the heads (or over all of them), post norms, an attention
+## scale, soft caps and windows; the embedding scale on the CPU's side.
+fn std_opts_why(m Model) str
+    c := m.cfg
+    if c.norm_ln or c.parallel or c.alibi != 0.0 or c.clamp_kqv != 0.0 or not m.pos.is_empty() or not m.embd_norm.is_empty()
+        return "LayerNorm, parallel blocks, ALiBi, clamps and learned positions are not on std.gpu.token yet"
+    if c.act != ACT_SILU and c.act != ACT_GELU_TANH
+        return "the activation is not on std.gpu.token yet"
+    if c.rope_mscale != 1.0 or c.residual_scale != 1.0 or c.qk_norm_after
+        return "rotation and residual scales and norms after the rotation are not on std.gpu.token yet"
+    for l in m.layers
+        if has_moe(l) or has_mla(l)
+            return "experts and latent attention are not on std.gpu.token yet"
+        if not l.gated or not l.rope or l.ln1.is_empty() or l.ln2.is_empty() or not l.sinks.is_empty() or l.qk_each
+            return "this layer form (no gate, no rotation, no norm, attention sinks, per-head norms) is not on std.gpu.token yet"
+        if c.rope_perm and not (l.qn.is_empty() and l.kn.is_empty())
+            return "q and k norms in llama.cpp's rotation order are not on std.gpu.token yet"
+    ""
+
+## One token through the device: `Decoder.step` for a plain model, else a
+## one-token run of the prompt pass (std.gpu.62).
+fn sd_step(sd SDev, dec gtk.Decoder, x List[float], pos int) int ! Fail
+    if dec.plain()
+        r := dec.step(x, pos) else err
+            return gerr(err)
+        return r
+    pf0 := sd.pf else
+        return Fail(msg: "a model with options runs through the prompt pass (std.gpu.62)")
+    mut pf := pf0
+    got := pf.run([x], pos, false) else err
+        return gerr(err)
+    got.last() else -1
+
+## The logits of the token `sd_step` ran last, through the model's logit
+## scale and final soft cap (`cap_logits`; the device's argmax is the same).
+fn sd_logits(m Model, sd SDev, dec gtk.Decoder) List[float] ! Fail
+    if dec.plain()
+        lg := dec.read_logits() else err
+            return gerr(err)
+        return cap_logits(m, lg)
+    pf := sd.pf else
+        return Fail(msg: "a model with options runs through the prompt pass (std.gpu.62)")
+    lg := pf.read_logits() else err
+        return gerr(err)
+    cap_logits(m, lg)
 
 ## Tokens a batch of the prompt pass (std.gpu.51 allows up to 64).
 STD_BATCH := 64
@@ -606,7 +666,7 @@ fn sdev_check_n(m Model, sd SDev, v TokVar, budget int) Chk
     dec := sd.dec else
         return Chk(bad: "", n: 0)
     if std_kq(m)
-        return sdev_check_kq(m, dec, budget)
+        return sdev_check_kq(m, sd, dec, budget)
     mut n := 0
     bad := sdev_check_run(m, sd, dec, v, budget, mut n)
     Chk(bad: bad, n: n)
@@ -624,10 +684,10 @@ fn sdev_check_run(m Model, sd SDev, dec gtk.Decoder, v TokVar, budget int, mut n
         want := tok32_cpu(m, v, mut kv, id, true)
         spent += time.mono_ns() - t0
         n = pos + 1
-        got := dec.step(std_embed(m, id), pos) else err
-            return "{err}"
-        lg := dec.read_logits() else err
-            return "{err}"
+        got := sd_step(sd, dec, std_embed(m, id), pos) else err
+            return err.msg
+        lg := sd_logits(m, sd, dec) else err
+            return err.msg
         if exact and not same32(lg, want.logits)
             mut worst := 0.0
             for i in 0..lg.len().min(want.logits.len())
@@ -668,12 +728,12 @@ fn sdev_check_run(m Model, sd SDev, dec gtk.Decoder, v TokVar, budget int, mut n
 ## The load check of a K-quant file (float modes only, no twin): each step's
 ## logits near the CPU exact path's at the same ids, and the token the device
 ## chose the argmax of its own logits.
-fn sdev_check_kq(m Model, dec gtk.Decoder, budget int) Chk
+fn sdev_check_kq(m Model, sd SDev, dec gtk.Decoder, budget int) Chk
     mut n := 0
-    bad := sdev_check_kq_run(m, dec, budget, mut n)
+    bad := sdev_check_kq_run(m, sd, dec, budget, mut n)
     Chk(bad: bad, n: n)
 
-fn sdev_check_kq_run(m Model, dec gtk.Decoder, budget int, mut n int) str
+fn sdev_check_kq_run(m Model, sd SDev, dec gtk.Decoder, budget int, mut n int) str
     mut c := new_cache(m)
     mut spent := 0
     for pos in 0..STD_CHECK_IDS.len()
@@ -684,10 +744,10 @@ fn sdev_check_kq_run(m Model, dec gtk.Decoder, budget int, mut n int) str
         want := step(m, mut c, id)
         spent += time.mono_ns() - t0
         n = pos + 1
-        got := dec.step(std_embed(m, id), pos) else err
-            return "{err}"
-        lg := dec.read_logits() else err
-            return "{err}"
+        got := sd_step(sd, dec, std_embed(m, id), pos) else err
+            return err.msg
+        lg := sd_logits(m, sd, dec) else err
+            return err.msg
         if lg.len() != want.len()
             return "the device gave {lg.len()} logits, not {want.len()}"
         mut worst := 0.0
