@@ -13,10 +13,30 @@
 # declared format is drafted from too, never enforced: `"draft_template":
 # "TEXT"` with holes `{?}`, or a JSON schema in `"response_format":
 # {"type": "json_schema", "json_schema": {"schema": {..}}}` or
-# `{"schema": {..}}`). The answer is a
+# `{"schema": {..}}`); `"sample": true` samples with the model's defaults
+# (`--sample`); `"stepwise": true` feeds the prompt a token at a time
+# (`--stepwise`; the default is the server's); `"helper": false` keeps the
+# `--helper` model out of the request, which drafts from it otherwise when it
+# decodes alone, only for speed; `"gate": false` runs it without the
+# server's `--gate`). The answer is a
 # line {"id": 1, "token": "PIECE"} per piece of text as it is generated, then
 # {"id": 1, "done": true, "text", "ids", "finish", "prompt_tokens",
 # "reused_tokens", "drafted_tokens", "accepted_tokens", "memo_tokens", "ms_first", "ms_total"}, or {"id": 1, "error": "..."}.
+# `"messages": [{"role", "content"}..]` instead of `"prompt"` is a chat: the
+# prompt is the model's chat template over them, with the assistant's turn
+# opened. With `--hello`, the first line out is {"ready": true, "ms_load",
+# "layers", "dim", "vocab", "bits", "helper", "gpu"} once the model is loaded (`ail-llm chat`
+# waits for it). With `--cancel-file PATH`, a request stops (finish
+# `cancelled`) at the next piece of text once PATH exists; the engine removes
+# the file when it sees it.
+#
+# The model is set up by the one-shot command line's flags: `--kv`, `--act
+# 8|16|exact`, `--bf16-fold`, `--full-head`, `--gpu-head`, `--gpu-layers`,
+# `--gpu-token`, `--stepwise` and the helper's (`--helper MODEL_DIR` with
+# `--helper-k`, `--helper-p`, `--helper-threads`, `--helper-act`,
+# `--helper-head`, `--threads`, `--helper-force`: the same placement rule,
+# `llm.helper_of`). With `--gpu-head greedy` a request that samples or has a
+# repeat penalty runs with the head on the CPU (`Engine.set_gpu_head`).
 #
 # With `--http ADDR`, it answers `POST /v1/completions` in the OpenAI form
 # instead: {"prompt", "max_tokens", "stop"} in, {"choices": [{"text"}],
@@ -35,6 +55,9 @@ AHEAD := 64
 struct Job
     ids List[int]
     opts llm.GenOpts
+    ## The AIL text a gated request continues (`gate_text`), none when the
+    ## request runs without the gate.
+    gate str?
 
 fn num(n int) Json
     Json.Num(n.to_float())
@@ -49,6 +72,39 @@ fn send(line str)
     w.write_line(line) else return
     w.close() else return
 
+## The server's flags (`run`): the model's setup (`open`), and the defaults
+## and helpers of its requests.
+struct Flags
+    dir str
+    ## `--http ADDR` ("": standard input and output).
+    addr str
+    prefixes List[str]
+    ## `--kv f16|f64|i8`.
+    kv str
+    act8 bool
+    act16 bool
+    ## `--q6 fast` (`llm.set_q6_fast`).
+    q6 bool
+    ## `--bf16-fold kernel|ail` (`llm.set_fold`), "" for the default.
+    fold str
+    full_head bool
+    ## `--stepwise`: requests feed their prompt a token at a time unless
+    ## they say (`"stepwise"`).
+    stepwise bool
+    gpu_head str
+    gpu_layers str
+    gpu_token str
+    memo str
+    trust bool
+    refs List[str]
+    ahead int
+    ## `--cancel-file PATH` ("": none).
+    cancel str
+    helper llm.HelperArgs
+    ## `--gate`: the `ail` command of the checker gate (llm/gate.ail), which
+    ## every greedy request then runs with ("": off).
+    gate str
+
 ## The members `stop` may name: a string or an array of strings.
 fn stop_list(j Json) List[str]
     if one := j.str("stop")
@@ -57,10 +113,11 @@ fn stop_list(j Json) List[str]
     [s.as_str() else "" for s in items]
 
 ## The sampling chain a request names: greedy when it names no sampling
-## member, else the model's defaults with the members it names.
+## member (nor `"sample": true`), else the model's defaults with the members
+## it names.
 fn sample_opts(e llm.Engine, j Json) llm.SampleOpts
     keys := ["temperature", "top_k", "top_p", "min_p", "repeat_penalty", "seed"]
-    if not keys.any(|k| j.get(k) != none)
+    if not j.flag("sample", false) and not keys.any(|k| j.get(k) != none)
         return llm.greedy_opts()
     mut o := llm.gen_defaults(e.dir)
     o.temp = j.num("temperature") else o.temp
@@ -72,16 +129,19 @@ fn sample_opts(e llm.Engine, j Json) llm.SampleOpts
     o
 
 ## Reads a request: `ids` (token ids) or `prompt` (text), `max_tokens`, the
-## stop rules (`stop`, `stop_line`, `stop_block`) and the sampling members.
-fn read_job(e llm.Engine, j Json) Job ! Fail
+## stop rules (`stop`, `stop_line`, `stop_block`), the sampling members,
+## `stepwise` (default: the server's `--stepwise`, `f`) and `helper`.
+fn read_job(e llm.Engine, f Flags, j Json) Job ! Fail
     mut ids := List[int]()
     if arr := j.arr("ids")
         for v in arr
             ids.push(v.as_int() else return Fail(msg: "ids: expected integers"))
     elif p := j.str("prompt")
         ids = llm.encode_prompt(e.tok, p)
+    elif arr := j.arr("messages")
+        ids = llm.encode_prompt(e.tok, chat_prompt(e, arr)?)
     else
-        return Fail(msg: "expected \"prompt\" or \"ids\"")
+        return Fail(msg: "expected \"prompt\", \"messages\" or \"ids\"")
     if ids.is_empty()
         return Fail(msg: "empty prompt")
     max := j.int("max_tokens") else DEFAULT_MAX
@@ -94,6 +154,11 @@ fn read_job(e llm.Engine, j Json) Job ! Fail
         line: j.flag("stop_line", false),
         block: j.flag("stop_block", false),
     )
+    # The same cache and logits either way, a token at a time or in blocks.
+    o.stepwise = j.flag("stepwise", f.stepwise)
+    # The helper only drafts (helper.ail): never changes the output.
+    if j.flag("helper", true)
+        o.helper = e.helper
     # Drafts only change the time a request takes, never its output (spec.ail).
     o.lookup = j.flag("lookup", true)
     if arr := j.arr("draft_ids")
@@ -112,10 +177,36 @@ fn read_job(e llm.Engine, j Json) Job ! Fail
             o.template = llm.schema_template(e.tok, sc)
     if arr := j.arr("draft_files")
         for v in arr
-            f := v.as_str() else return Fail(msg: "draft_files: expected paths")
-            text := fs.read_text(f) else return Fail(msg: "draft_files: cannot read {f}")
+            path := v.as_str() else return Fail(msg: "draft_files: expected paths")
+            text := fs.read_text(path) else return Fail(msg: "draft_files: cannot read {path}")
             o.refs.push(llm.encode(e.tok, text))
-    Job(ids: ids, opts: o)
+    Job(ids: ids, opts: o, gate: gate_text(f, j, o))
+
+## The text a request continues when the server's `--gate` checks it: its
+## `prompt`, or nothing for `messages` and `ids` (the output is then checked as
+## a program of its own). None when the gate is off or the request samples:
+## the gate decodes greedily.
+fn gate_text(f Flags, j Json, o llm.GenOpts) str?
+    if f.gate == "" or o.sample.temp > 0.0 or o.sample.repeat_penalty != 1.0
+        return none
+    if not j.flag("gate", true)
+        return none
+    j.str("prompt") else ""
+
+## The prompt text of a chat request's `messages`: the model's chat template
+## over them, the assistant's turn opened.
+fn chat_prompt(e llm.Engine, arr List[Json]) str ! Fail
+    tpl := llm.load_chat_template(e.dir, e.tok)?
+    mut msgs := List[llm.Message]()
+    for m in arr
+        role := m.str("role") else return Fail(msg: "messages: each needs a \"role\"")
+        if role != "system" and role != "user" and role != "assistant"
+            return Fail(msg: "messages: role {role} is not system, user or assistant")
+        content := m.str("content") else return Fail(msg: "messages: each needs a \"content\"")
+        msgs.push(llm.Message(role: role, content: content))
+    if msgs.is_empty()
+        return Fail(msg: "messages: empty")
+    llm.render_chat(tpl, msgs)?
 
 ## The final line of a request answered over standard output.
 fn done_json(id Json, c llm.Completion) Json
@@ -149,21 +240,49 @@ fn accept_ids(e llm.Engine, j Json, ids List[int], c llm.Completion) List[int]
     ids.concat(llm.encode(e.tok, c.gen.text))
 
 ## One request line over standard input, answered on standard output.
-fn serve_line(mut e llm.Engine, line str)
+## `f.cancel` is the `--cancel-file` path ("" for none); `link` the link to a
+## helper on its own task (`helper_link`).
+fn serve_line(mut e llm.Engine, line str, f Flags, link List[llm.Shared])
     j := parse_json(line) else err
         send(error_json(Json.Null, "bad JSON: {err}"))
         return
     id := j.get("id") else Json.Null
-    job := read_job(e, j) else err
+    job := read_job(e, f, j) else err
         send(error_json(id, err.msg))
         return
     idt := id.to_text()
-    c := e.complete(job.ids, job.opts, |piece| stream(idt, piece))
+    cancel := f.cancel
+    # A cancel file left from a request that had already ended stops nothing.
+    if cancel != "" and fs.exists(cancel)
+        forget(cancel)
+    if code := job.gate
+        # A repair may change an earlier line, so the gated output is sent whole.
+        gopts := llm.cli_gate_opts(f.gate, job.opts.max_tokens, job.opts.eos, job.opts.stops)
+        mut st := llm.new_gate_stats()
+        gc := e.complete_gated(job.ids, code, gopts, mut st) else err
+            forget(gopts.tmp)
+            send(error_json(id, "gate: {err.msg}"))
+            return
+        forget(gopts.tmp)
+        for gl in llm.gate_report(st)[0..1]
+            io.eprint(gl)
+        _ := stream(idt, gc.gen.text.to_bytes(), "")
+        send(done_json(id, gc).to_text())
+        return
+    c := e.complete_linked(job.ids, job.opts, |piece| stream(idt, piece, cancel), link)
     send(done_json(id, c).to_text())
 
-## Sends one streamed piece of request `idt` (the id's JSON text).
-fn stream(idt str, piece bytes) bool
+## Removes `path`; a file already gone is no error here.
+fn forget(path str)
+    fs.remove(path) else return
+
+## Sends one streamed piece of request `idt` (the id's JSON text); false (a
+## cancel) once the cancel file `cancel` exists, which it then removes.
+fn stream(idt str, piece bytes, cancel str) bool
     send("\{\"id\":{idt},\"token\":{Json.Str(piece.text()).to_text()}}")
+    if cancel != "" and fs.exists(cancel)
+        forget(cancel)
+        return false
     true
 
 ## Over standard input the engine does no work ahead (`--ahead` has no effect):
@@ -171,10 +290,57 @@ fn stream(idt str, piece bytes) bool
 ## block, and a task blocked in `io.read_line` holds up every garbage
 ## collection of the AIL runtime of 2026-11 until a line comes. Standard input
 ## works ahead once AIL fixes that; `--http` does now (`serve_http`).
-fn serve_stdio(mut e llm.Engine)
+## A helper on its own task (`--helper`) runs for as long as the server: it
+## loads once, and between requests it waits for the next one.
+fn serve_stdio(mut e llm.Engine, f Flags)
+    h := e.helper
+    link := helper_link(h)
+    g := TaskGroup[llm.HelperSpent]()
+    for sh in link
+        g.add(spawn llm.helper_task(sh, h.task[0], h.k, h.min_p))
     while line := io.read_line()
         if line.trim() != ""
-            serve_line(mut e, line)
+            serve_line(mut e, line, f, link)
+    for sh in link
+        sh.stop()
+    spent := g.wait_all() else err
+        io.eprint("helper: its task stopped: {err}")
+        List[llm.HelperSpent]()
+    for sp in spent
+        io.eprint(spent_line(sp))
+
+## The link to the engine's helper when it runs on its own task
+## (`Helper.ahead`): one `Shared` for `llm.helper_task`, else none (no
+## helper, or one in turn, which needs no link).
+fn helper_link(h llm.Helper) List[llm.Shared]
+    if h.ahead and not h.task.is_empty()
+        return [llm.new_shared()]
+    []
+
+## What a helper's task spent, for standard error when the server ends.
+fn spent_line(sp llm.HelperSpent) str
+    "helper: {sp.fed} tokens fed in {sp.passes} passes, {sp.ns / 1000000} ms"
+
+## The `--hello` line: the engine is loaded and reads requests now; `helper`
+## says whether a `--helper` model was placed (`llm.helper_of`).
+fn hello_json(e llm.Engine, ms_load int) str
+    mut r := Json.Obj([])
+    r.set("ready", Json.Bool(true))
+    r.set("ms_load", num(ms_load))
+    r.set("layers", num(e.model.cfg.n_layers))
+    r.set("dim", num(e.model.cfg.dim))
+    r.set("vocab", num(e.model.cfg.vocab))
+    r.set("bits", num(e.model.cfg.bits))
+    r.set("helper", Json.Bool(e.helper.on()))
+    # Whether any part runs on the GPU: a model the GPU forms do not take yet
+    # runs on the CPU although a GPU flag was given (its note is on stderr).
+    mut gpu := false
+    if _t := e.model.dtok
+        gpu = true
+    if _l := e.model.dlay
+        gpu = true
+    r.set("gpu", Json.Bool(gpu))
+    r.to_text()
 
 ## Throws away streamed text (the HTTP answer comes whole).
 fn drop_text(_piece bytes) bool
@@ -200,24 +366,31 @@ struct Pending
     ids List[int]
 
 ## Starts `POST /v1/completions` (a prompt, text or an array of token ids) on
-## the engine, or answers it at once when it is malformed.
-fn start_completion(mut e llm.Engine, mut pend List[Pending], ex net.Exchange)
+## the engine, or answers it at once when it is malformed. `link`: the
+## helper's (`helper_link`).
+fn start_completion(
+    mut e llm.Engine,
+    mut pend List[Pending],
+    ex net.Exchange,
+    f Flags,
+    link List[llm.Shared],
+)
     j := parse_json(ex.request.body) else err
         ex.respond(http_error(400, "bad JSON: {err}")) else return
         return
     mut req := j
     if ids := j.arr("prompt")
         req.set("ids", Json.Arr(ids))
-    job := read_job(e, req) else err
+    job := read_job(e, f, req) else err
         ex.respond(http_error(400, err.msg)) else return
         return
     if e.model.dtok != none
         # `--gpu-token` decodes on the device one request at a time
         # (`Engine.complete`); it has no shared passes.
-        c := e.complete(job.ids, job.opts, drop_text)
+        c := e.complete_linked(job.ids, job.opts, drop_text, link)
         ex.respond(completion_json(e, c)) else return
         return
-    id := e.start(job.ids, job.opts)
+    id := e.start_linked(job.ids, job.opts, link)
     pend.push(Pending(id: id, ex: ex, req: req, ids: job.ids))
 
 ## The OpenAI-style answer to a completion, generated whole.
@@ -250,14 +423,20 @@ fn completion_json(e llm.Engine, c llm.Completion) net.Response
     json_response(200, r)
 
 ## Answers one exchange that is not a completion, or starts the completion.
-fn take_exchange(mut e llm.Engine, mut pend List[Pending], ex net.Exchange)
+fn take_exchange(
+    mut e llm.Engine,
+    mut pend List[Pending],
+    ex net.Exchange,
+    f Flags,
+    link List[llm.Shared],
+)
     rq := ex.request
     if rq.path != "/v1/completions"
         ex.respond(http_error(404, "not found: {rq.path}")) else return
     elif rq.method != "POST"
         ex.respond(http_error(405, "use POST")) else return
     else
-        start_completion(mut e, mut pend, ex)
+        start_completion(mut e, mut pend, ex, f, link)
 
 ## Sends each exchange `srv` accepts to `ch`.
 fn accept_all(srv net.Server, ch Channel[net.Exchange])
@@ -271,23 +450,31 @@ fn accept_all(srv net.Server, ch Channel[net.Exchange])
 ## shared passes (`Engine.work`), each with its own cache and sampler, so
 ## that every answer is the one the request gets alone. With `ahead` tokens
 ## of work ahead (0: none) the engine works while no request is live and
-## looks for one after each pass (`Engine.idle_pass`).
-fn serve_http(mut e llm.Engine, srv net.Server, ahead int)
+## looks for one after each pass (`Engine.idle_pass`). A helper on its own
+## task (`--helper`) runs for as long as the server; a request alone drafts
+## from it (`Engine.work_linked`).
+fn serve_http(mut e llm.Engine, srv net.Server, f Flags)
+    ahead := f.ahead
     io.eprint("listening on http://{srv.addr()}")
     ch := Channel[net.Exchange](16)
     g := TaskGroup()
     g.add(spawn accept_all(srv, ch))
+    h := e.helper
+    link := helper_link(h)
+    hg := TaskGroup[llm.HelperSpent]()
+    for sh in link
+        hg.add(spawn llm.helper_task(sh, h.task[0], h.k, h.min_p))
     mut pend := List[Pending]()
     while true
         while got := ch.try_recv()
-            take_exchange(mut e, mut pend, got)
+            take_exchange(mut e, mut pend, got, f, link)
         if e.live_count() == 0
             if ahead > 0 and e.idle_pass()
                 continue
             ex := ch.recv() else continue
-            take_exchange(mut e, mut pend, ex)
+            take_exchange(mut e, mut pend, ex, f, link)
             continue
-        for d in e.work(drop_text)
+        for d in e.work_linked(drop_text, link)
             k := [i for i in 0..pend.len() if pend[i].id == d.id]
             if k.is_empty()
                 continue
@@ -295,147 +482,181 @@ fn serve_http(mut e llm.Engine, srv net.Server, ahead int)
             if ahead > 0 and e.live_count() == 0
                 e.plan_ahead(accept_ids(e, p.req, p.ids, d.c), ahead)
             p.ex.respond(completion_json(e, d.c)) else continue
+    for sh in link
+        sh.stop()
+    spent := hg.wait_all() else List[llm.HelperSpent]()
+    for sp in spent
+        io.eprint(spent_line(sp))
     g.wait_all() else return
 
 fn fail(msg str) never
     io.eprint("error: {msg}")
     io.exit(1)
 
-fn usage() never
-    io.eprint("usage: ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64|i8] [--act 8] [--q6 fast] [--gpu-head exact|exact-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]")
+fn usage(why str) never
+    io.eprint("""
+        usage: ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64|i8] [--act 8|16|exact] [--q6 fast]
+                                       [--bf16-fold kernel|ail] [--full-head] [--stepwise]
+                                       [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact]
+                                       [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh]
+                                       [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]
+                                       [--helper MODEL_DIR [--helper-k K] [--helper-p P] [--helper-threads N] [--helper-act 8|exact] [--helper-head N] [--threads N] [--helper-force]]
+                                       [--hello] [--cancel-file PATH]
+        ({why})
+        """)
     io.exit(2)
 
-fn open(
-    dir str,
-    prefixes List[str],
-    kv str,
-    act8 bool,
-    gpu_head str,
-    memo str,
-    trust bool,
-    refs List[str],
-    gpu_layers str,
-    gpu_token str,
-    q6 bool,
-) llm.Engine
-    mut e := llm.open_engine(dir, kv, act8) else err
+## Loads the model of `f.dir` and sets it up as the one-shot command line
+## does (src/main.ail): KV cache, activations, the fold, the head, the GPU,
+## then the server's reference texts, memo, prefix caches and helper.
+fn open(f Flags) llm.Engine
+    mut m := llm.load(f.dir) else err
         fail(err.msg)
-    if gpu_layers != "" and kv == "i8"
+    m.kv_f16 = f.kv != "f64"
+    m.kv_i8 = f.kv == "i8"
+    if m.kv_i8
+        m.kv8 = llm.kv8_from_env() else err
+            fail(err.msg)
+    llm.set_act8(mut m, f.act8)
+    if f.act16
+        llm.set_act16(mut m, llm.act16_mode())
+    line := llm.set_fold(mut m, f.fold) else err
+        usage(err.msg)
+    if line != ""
+        io.eprint(line)
+    m.pick = not f.full_head
+    # The cache is made for the activation modes set above.
+    mut e := llm.engine_of(m, f.dir) else err
+        fail(err.msg)
+    if f.gpu_layers != "" and f.kv == "i8"
         io.eprint("--gpu-layers: not with --kv i8 (the device writes half precision); the layers stay on the CPU")
-    elif gpu_layers != ""
-        io.eprint(llm.use_gpu_layers(mut e.model, gpu_layers))
-    if gpu_token != "" and kv == "i8"
+    elif f.gpu_layers != ""
+        io.eprint(llm.use_gpu_layers(mut e.model, f.gpu_layers))
+    if f.gpu_token != "" and f.kv == "i8"
         io.eprint("--kv i8: --gpu-token keeps its device cache in half precision; the 8-bit cache is the CPU path's")
-    if gpu_head != ""
-        io.eprint(llm.use_gpu_head(mut e.model, gpu_head))
-    if gpu_token != ""
-        io.eprint(llm.use_gpu_token(mut e.model, gpu_token))
-    if q6
+    if f.gpu_head != ""
+        io.eprint(e.set_gpu_head(f.gpu_head))
+    if f.gpu_token != ""
+        io.eprint(llm.use_gpu_token(mut e.model, f.gpu_token))
+    if f.q6
         # Before the memo and the prefixes, whose files carry the mode.
         io.eprint(llm.set_q6_fast(mut e.model))
-    for f in refs
-        text := fs.read_text(f) else fail("cannot read {f}")
+    for path in f.refs
+        text := fs.read_text(path) else fail("cannot read {path}")
         e.refs.push(llm.encode(e.tok, text))
-    if memo != ""
-        e.use_memo(memo, trust) else err
+    if f.memo != ""
+        e.use_memo(f.memo, f.trust) else err
             fail(err.msg)
-    for p in prefixes
+    for p in f.prefixes
         e.add_prefix(p) else err
             fail(err.msg)
+    if f.helper.dir != ""
+        e.helper = llm.helper_of(f.helper, mut e.model) else err
+            fail("--helper: {err.msg}")
     e
 
-## `ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64|i8] [--act 8] [--q6 fast]
-## [--gpu-head exact|exact-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--memo FILE | --memo-trust FILE]
-## [--draft-file FILE]... [--ahead N]`:
+## The flags that take no value.
+SWITCHES := ["--hello", "--full-head", "--stepwise", "--helper-force", "--gate"]
+
+## `ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64|i8] [--act 8|16|exact] [--q6 fast]
+## [--bf16-fold kernel|ail] [--full-head] [--stepwise] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32]
+## [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh]
+## [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N] [--helper MODEL_DIR ...]
+## [--hello] [--cancel-file PATH] [--gate]`:
 ## `args` are the words after the program's name, `serve` first. Each `--draft-file`
 ## is reference text every request drafts from (spec.ail). Each `--prefix` is a
 ## prefix cache (`--save-cache`) the engine starts with; `--memo` a memo file
 ## (memo.ail) whose tokens greedy requests draft from, and `--memo-trust` one whose
 ## tokens they emit. `--ahead N` is the work ahead between HTTP requests
 ## (ahead.ail; 0 turns it off); it has no effect over standard input.
+## `--gate` runs each greedy request with the checker gate (llm/gate.ail) on
+## the CPU, the output sent whole at the end (a request's `"gate": false`
+## turns it off); a sampling request runs without it.
 ## `--gpu-token` decodes on the device in AIL's f32 profile (llm/gtok.ail; `std`, `std1`: llm/gstd.ail),
-## with no memo, drafts or work ahead (`Engine.complete`).
-pub fn run(args List[str]) never
+## with no memo, drafts, helper or work ahead (`Engine.complete`). The model's
+## flags and the helper's are the one-shot command line's (src/main.ail).
+pub fn run(argv List[str]) never
+    switches := argv.filter(|a| SWITCHES.contains(a))
+    args := argv.filter(|a| not SWITCHES.contains(a))
     if args.len() < 2 or args.len() % 2 != 0
-        usage()
-    mut addr := ""
-    mut prefixes := List[str]()
-    mut kv := "f16"
-    mut act8 := false
-    mut q6 := false
-    mut memo := ""
-    mut trust := false
-    mut gpu_head := ""
-    mut refs := List[str]()
-    mut ahead := AHEAD
-    mut gpu_layers := ""
-    mut gpu_token := ""
+        usage("MODEL_DIR, then each flag but {SWITCHES.join(", ")} with a value")
+    mut f := Flags(
+        dir: args[1],
+        addr: "",
+        prefixes: [],
+        kv: "f16",
+        act8: false,
+        act16: false,
+        q6: false,
+        fold: "",
+        full_head: switches.contains("--full-head"),
+        stepwise: switches.contains("--stepwise"),
+        gpu_head: "",
+        gpu_layers: "",
+        gpu_token: "",
+        memo: "",
+        trust: false,
+        refs: [],
+        ahead: AHEAD,
+        cancel: "",
+        helper: llm.no_helper_args(),
+        gate: "",
+    )
+    f.helper.force = switches.contains("--helper-force")
+    if switches.contains("--gate")
+        f.gate = llm.find_ail() else fail("--gate cannot find `ail`: set AIL_LLM_AIL=/path/to/ail")
     mut i := 2
     while i < args.len()
-        if args[i] == "--http"
-            addr = args[i + 1]
-        elif args[i] == "--memo" or args[i] == "--memo-trust"
-            memo = args[i + 1]
-            trust = args[i] == "--memo-trust"
-        elif args[i] == "--draft-file"
-            refs.push(args[i + 1])
-        elif args[i] == "--prefix"
-            prefixes.push(args[i + 1])
-        elif args[i] == "--kv" and (args[i + 1] == "f16" or args[i + 1] == "f64" or args[i + 1] == "i8")
-            kv = args[i + 1]
-        elif args[i] == "--act" and args[i + 1] == "8"
-            act8 = true
-        elif args[i] == "--act" and args[i + 1] == "exact"
-            act8 = false
-        elif args[i] == "--q6" and (args[i + 1] == "fast" or args[i + 1] == "exact")
-            q6 = args[i + 1] == "fast"
-        elif args[i] == "--gpu-head"
-            and (args[i + 1] == "exact" or args[i + 1] == "exact-msl" or args[i + 1] == "f32")
-            gpu_head = args[i + 1]
-        elif args[i] == "--ahead"
-            ahead = args[i + 1].to_int() else usage()
-        elif args[i] == "--gpu-layers" and args[i + 1] == "exact"
-            gpu_layers = args[i + 1]
-        elif args[i] == "--gpu-token" and llm.tok_variant_ok(args[i + 1])
-            gpu_token = args[i + 1]
+        k := args[i]
+        v := args[i + 1]
+        if k == "--http"
+            f.addr = v
+        elif k == "--memo" or k == "--memo-trust"
+            f.memo = v
+            f.trust = k == "--memo-trust"
+        elif k == "--draft-file"
+            f.refs.push(v)
+        elif k == "--prefix"
+            f.prefixes.push(v)
+        elif k == "--kv" and (v == "f16" or v == "f64" or v == "i8")
+            f.kv = v
+        elif k == "--act" and (v == "8" or v == "16" or v == "exact")
+            f.act8 = v == "8"
+            f.act16 = v == "16"
+        elif k == "--q6" and (v == "fast" or v == "exact")
+            f.q6 = v == "fast"
+        elif k == "--bf16-fold" and (v == "kernel" or v == "ail")
+            f.fold = v
+        elif k == "--gpu-head" and llm.gpu_head_ok(v)
+            f.gpu_head = v
+        elif k == "--ahead"
+            f.ahead = v.to_int() else usage("bad --ahead {v}")
+        elif k == "--gpu-layers" and v == "exact"
+            f.gpu_layers = v
+        elif k == "--gpu-token" and llm.tok_variant_ok(v)
+            f.gpu_token = v
+        elif k == "--cancel-file"
+            f.cancel = v
+        elif llm.helper_flag(k)
+            f.helper.set(k, v) else err
+                usage(err.msg)
         else
-            usage()
+            usage("unknown option {k} {v}")
         i += 2
-    if gpu_token != ""
+    if f.gpu_token != ""
         # The work ahead runs the CPU's exact path; the f32 token mode has none.
-        ahead = 0
-    if addr == ""
-        mut e := open(
-            args[1],
-            prefixes,
-            kv,
-            act8,
-            gpu_head,
-            memo,
-            trust,
-            refs,
-            gpu_layers,
-            gpu_token,
-            q6,
-        )
-        serve_stdio(mut e)
+        f.ahead = 0
+    if f.addr == ""
+        t0 := time.mono_ns()
+        mut e := open(f)
+        if switches.contains("--hello")
+            send(hello_json(e, time.since_ms(t0)))
+        serve_stdio(mut e, f)
         io.exit(0)
     # Listen before loading: in the AIL runtime of 2026-11, the first socket after
     # a garbage collection can wait forever on the socket table's lock.
-    srv := net.serve(addr) else err
-        fail("cannot listen on {addr}: {err}")
-    mut e := open(
-        args[1],
-        prefixes,
-        kv,
-        act8,
-        gpu_head,
-        memo,
-        trust,
-        refs,
-        gpu_layers,
-        gpu_token,
-        q6,
-    )
-    serve_http(mut e, srv, ahead)
+    srv := net.serve(f.addr) else err
+        fail("cannot listen on {f.addr}: {err}")
+    mut e := open(f)
+    serve_http(mut e, srv, f)
     io.exit(0)

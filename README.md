@@ -63,6 +63,7 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 ./run.sh MODEL_DIR "Write hello world in AIL" --chat --gpu-token stdh   # GPU (Metal)
 ./run.sh model.gguf "Write hello world in AIL" --chat                   # a GGUF file
 ./run.sh serve MODEL_DIR --http 127.0.0.1:8080                          # HTTP server
+./run.sh chat                                                           # chat window (docs/CHAT.md)
 ```
 
 On Windows, the same commands go through `run.ps1` from PowerShell: `.\run.ps1 model.gguf "Write hello world in AIL" --chat`.
@@ -88,6 +89,7 @@ On Windows, the same commands go through `run.ps1` from PowerShell: `.\run.ps1 m
 |---|---|
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | full tables, models, machine, reproduce |
 | [docs/USAGE.md](docs/USAGE.md) | every command and option, GGUF, drafts, serve, source layout |
+| [docs/CHAT.md](docs/CHAT.md) | the chat window: models, Simple and Advanced modes, code checks |
 | [docs/ARCHITECTURES.md](docs/ARCHITECTURES.md) | which of llama.cpp's architectures run, and which models were checked |
 | [docs/REFERENCE.md](docs/REFERENCE.md) | log of every timed run |
 | [docs/RESEARCH.md](docs/RESEARCH.md), [docs/EDGE.md](docs/EDGE.md), [docs/PLAN.md](docs/PLAN.md) | research, ideas, plan |
