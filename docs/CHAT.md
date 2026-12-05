@@ -12,8 +12,11 @@ the host. Nothing goes over the network: the window starts this build's
   one to delete it. The search box filters them by title.
 - **Models**: the chip at the top switches models; *Manage models…* opens the
   models sheet, where *Add an MLX model folder…* and *Add a GGUF file…* open
-  the system's file dialog. Files stay where they are. The sheet shows each
-  model's format, size, layers, bits and the speeds measured on this computer.
+  the system's file dialog. Files stay where they are. On adding, the window
+  reads the model's family, parameter count and weight form with
+  `ail-llm info` (the header only, no load) and says at once when this build
+  cannot run that architecture. The sheet shows those facts, the size and the
+  speeds measured on this computer; picking a model starts loading it.
 - **Answers** stream as they are written, with Markdown, code blocks and
   their colors. Under each answer: time to the first token, tokens, tok/s and
   the mode. Copy and Retry sit beside them. Esc or the stop button stops an
@@ -34,13 +37,24 @@ The switch sits under the box you type in and at the top of the engine panel
   GPU (`--gpu-token stdh`), otherwise the CPU's exact path; a half-precision KV
   cache; drafts from repeats; and the model's own sampling from its
   `generation_config.json`.
-- **Advanced** lists every option of ail-llm, grouped as Device, Drafts,
-  Helper model, Sampling, Output, Caches and Tuning (the engine's `AIL_LLM_*`
+- **Advanced** lists every option of ail-llm, grouped as Device, AIL code,
+  Drafts, Helper model, Sampling, Output, Caches and Tuning (the engine's `AIL_LLM_*`
   environment switches from docs/USAGE.md, set on the engine it starts). Engine options are `serve` flags:
   when they differ from the running engine a *Restart the engine* button
   appears. Request options (sampling, stop rules, drafts, max tokens, system
   prompt) apply to the next question. *Reset every option* returns to the
-  defaults. Switching back to Simple keeps the values for later.
+  defaults. Switching back to Simple keeps the values for later. Each group
+  folds from its header, which counts the options set in it; Tuning starts
+  folded.
+- *Engine build: accel* starts the GPU build of the engine
+  (`./run.sh --accel`: Metal on macOS, CUDA or Vulkan on Linux and Windows),
+  building `build/ail-llm-accel` the first time (a few minutes; the status
+  line says so). *GPU head* and *GPU layers* run on CUDA and Vulkan too; the
+  other GPU options are Metal's and show only on a Mac.
+- *Checker gate* (AIL code) starts the engine with `serve --gate`: each greedy
+  answer is checked line by line with `ail check` and repaired
+  ([USAGE](USAGE.md#the-checker-gate-an-opt-in-mode---gate)), on the CPU, and
+  shown whole when it ends. It suits questions that ask for code only.
 
 ## How it fits together
 

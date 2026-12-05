@@ -20,6 +20,7 @@ builds (CPU, Vulkan, CUDA) and the public 1.5B Q4_K_M file, and `.\run.ps1 bench
 ./run.sh check MODEL_DIR                         # compare with the NumPy reference
 ./run.sh serve MODEL_DIR                         # resident engine: JSON lines on stdin/stdout
 ./run.sh serve MODEL_DIR --http 127.0.0.1:8080   # POST /v1/completions
+./run.sh info MODEL_DIR                          # one JSON line: arch, name, quant, layers, params, ok
 ./run.sh MODEL_DIR "$(cat system.txt)" --save-cache sys.kv   # keep the prompt's KV cache in a file
 ./run.sh MODEL_DIR "$(cat system.txt) fn main" --load-cache sys.kv   # feed only what follows it
 ./run.sh trace MODEL_DIR                         # keystroke trace: prefix reuse against fresh runs
@@ -726,6 +727,10 @@ and decoding goes on from there. At most 3 repairs a line and 6 bans a generatio
 ./run.sh MODEL_DIR "$(cat part.ail)" --gate -n 200 --stop-block
 tools/gate/run.sh MODEL_DIR     # 20 tasks: the gate against a re-prompt (docs/GATE.md)
 ```
+
+`serve --gate` runs every greedy request this way (a request's `"gate": false` turns it
+off; a sampling request runs without it) and sends the output as one piece before the
+`done` line; the chat window's *Checker gate* option uses it.
 
 Greedy on the CPU decode path only: sampling flags are refused; drafts, memos and the helper
 are dropped with one line; `--gpu-token` runs without the gate and says so. The output is
