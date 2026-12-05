@@ -1,0 +1,1073 @@
+# `ail-llm chat`: the chat window's state and how each event changes it. The
+# window is one canvas drawn by view.ail; this file keeps the conversations,
+# the models, the engine's state and the text being typed.
+use std.app
+
+## A code block's last `ail check` or `ail run` result.
+pub struct CodeRes
+    pub op str
+    pub ok bool
+    pub out str
+    pub busy bool
+
+## A message's layout, kept while its text and width stay the same.
+struct LaidAt
+    len int
+    w float
+    cell float
+    gen int
+    laid Laid
+
+pub struct ChatApp
+    ## The ail-llm program (for `serve`), the `ail` command (for code checks),
+    ## and the file whose presence cancels the request in flight.
+    exe str
+    ail str
+    cancel_path str
+    cmds Channel[str]
+    jobs Channel[str]
+    gpu bool
+    ## False in tests: nothing is written to the data folder.
+    keep bool = true
+    # The window.
+    w float = 1280.0
+    h float = 820.0
+    inset_l float = 0.0
+    inset_r float = 0.0
+    inset_t float = 0.0
+    cell float = 7.8
+    # What is kept between runs.
+    models List[ModelEntry] = []
+    chats List[Chat] = []
+    set Settings
+    ## The open conversation (an index into `chats`), -1 for none.
+    cur int = -1
+    made int = 0
+    # The engine.
+    gen int = 0
+    state str = "off"
+    err str = ""
+    logs List[str] = []
+    pid int = 0
+    rss_kb int = 0
+    engine_args List[str] = []
+    engine_model str = ""
+    ask_id int = 0
+    pending str = ""
+    streaming bool = false
+    stream_chat str = ""
+    ## The running engine uses the GPU (its hello line says).
+    engine_gpu bool = false
+    ## The engine's note when it refused a GPU option for the model.
+    gpu_note str = ""
+    live_tokens int = 0
+    t_send int = 0
+    history List[float] = []
+    ctx_used int = 0
+    last_prompt float = 0.0
+    # Text.
+    widths Map[str, float] = {}
+    measure_gen int = 0
+    want List[str] = []
+    laids Map[str, LaidAt] = {}
+    # Input.
+    focus str = "compose"
+    compose str = ""
+    caret int = 0
+    search str = ""
+    # The view.
+    scroll float = 0.0
+    stick bool = true
+    content_h float = 0.0
+    rail_scroll float = 0.0
+    panel_scroll float = 0.0
+    sheet_scroll float = 0.0
+    ## Option groups folded in the panel, by name (`group_shut`).
+    shut Map[str, bool] = {}
+    hover str = ""
+    sheet str = ""
+    sel_model int = 0
+    cv Canvas
+    out_lines List[str] = []
+    picker app.Picker? = none
+    menu app.Popup? = none
+    menu_chat int = -1
+    code Map[str, CodeRes] = {}
+    toast str = ""
+    toast_until int = 0
+
+pub fn ChatApp.new(exe str, ail str, cmds Channel[str], jobs Channel[str], cancel_path str) ChatApp
+    mut a := ChatApp(exe: exe, ail: ail, cancel_path: cancel_path, cmds: cmds, jobs: jobs, gpu: gpu_ok(), set: Settings(), cv: Canvas.new())
+    a.models = load_models()
+    a.chats = load_chats()
+    a.set = load_settings()
+    if a.chats.len() > 0
+        a.cur = 0
+    if a.model_index() < 0 and a.models.len() > 0
+        a.set.current = a.models[0].path
+    # Models added before `ail-llm info` existed get their facts now, a few
+    # a run: the job channel holds 16 and its worker starts after this.
+    unread := [m.path for m in a.models if m.arch == "" and m.why == ""]
+    for p in unread[0..unread.len().min(8)]
+        a.ask_info(p)
+    a.render()
+    a
+
+# ---- Saving (skipped in tests) ----
+
+fn ChatApp.keep_chat(self, c Chat)
+    if self.keep
+        save_chat(c)
+
+fn ChatApp.keep_models(self, ms List[ModelEntry])
+    if self.keep
+        save_models(ms)
+
+fn ChatApp.keep_settings(self, st Settings)
+    if self.keep
+        save_settings(st)
+
+# ---- Small accessors ----
+
+## Whether the options put the token on the GPU.
+fn ChatApp.wants_gpu(self) bool
+    if (self.vals().get("gate") else "") == "on"
+        return false
+    gt := self.vals().get("gpu_token") else ""
+    (gt == "" and self.gpu) or (gt != "" and gt != "off") or (self.vals().get("gpu_layers") else "") == "exact"
+
+## Whether answers run on the GPU now: the engine's word once it is loaded.
+fn ChatApp.gpu_now(self) bool
+    if self.state == "ready" or self.state == "busy"
+        return self.engine_gpu
+    self.gpu
+
+pub fn ChatApp.model_index(self) int
+    for i, m in self.models.enumerate()
+        if m.path == self.set.current
+            return i
+    -1
+
+## The option values in force: the user's in Advanced mode, none in Simple.
+pub fn ChatApp.vals(self) Map[str, str]
+    if self.set.advanced
+        return self.set.vals
+    {}
+
+pub fn ChatApp.val(self, key str) str
+    self.set.vals.get(key) else ""
+
+fn ChatApp.say(mut self, text str)
+    self.toast = text
+    self.toast_until = time.now_ms() + 4000
+
+fn ChatApp.chat_id(self) str
+    if self.cur >= 0 and self.cur < self.chats.len()
+        return self.chats[self.cur].id
+    ""
+
+# ---- Conversations ----
+
+## Opens a fresh conversation (not saved until it has a message).
+fn ChatApp.new_chat(mut self)
+    self.drop_empty()
+    if self.cur >= 0 and self.chats[self.cur].msgs.is_empty()
+        self.focus = "compose"
+        return
+    self.made += 1
+    c := Chat(id: new_id(self.made), title: "New chat", model: self.set.current, updated: time.now_ms(), msgs: [])
+    self.chats.insert(0, c)
+    self.cur = 0
+    self.scroll = 0.0
+    self.stick = true
+    self.focus = "compose"
+
+## Removes the open conversation when it has no messages and is not shown.
+fn ChatApp.drop_empty(mut self)
+    mut i := 0
+    while i < self.chats.len()
+        if self.chats[i].msgs.is_empty() and i != self.cur
+            self.chats.remove_at(i)
+            if self.cur > i
+                self.cur -= 1
+            continue
+        i += 1
+
+fn ChatApp.open_chat(mut self, i int)
+    if i < 0 or i >= self.chats.len()
+        return
+    keep := self.chats[i].id
+    self.cur = i
+    self.drop_empty()
+    for k, c in self.chats.enumerate()
+        if c.id == keep
+            self.cur = k
+    want := self.chats[self.cur].model
+    if want != "" and self.models.any(|m| m.path == want)
+        self.set.current = want
+    self.stick = true
+    self.scroll = 1000000000.0
+    self.focus = "compose"
+
+fn ChatApp.delete_chat_at(mut self, i int)
+    if i < 0 or i >= self.chats.len()
+        return
+    if self.streaming and self.stream_chat == self.chats[i].id
+        self.stop()
+    if self.keep
+        delete_chat(self.chats[i].id)
+    self.chats.remove_at(i)
+    if self.cur >= self.chats.len()
+        self.cur = self.chats.len() - 1
+    elif self.cur > i
+        self.cur -= 1
+
+# ---- Sending and the engine ----
+
+## The request line for the open conversation.
+fn ChatApp.request(self) str
+    mut msgs := List[Json]()
+    vals := self.vals()
+    system := vals.get("system") else ""
+    if system != ""
+        mut s := Json.Obj([])
+        s.set("role", Json.Str("system"))
+        s.set("content", Json.Str(system))
+        msgs.push(s)
+    c := self.chats[self.cur]
+    for i, m in c.msgs.enumerate()
+        # The last message is the empty answer being written.
+        if i == c.msgs.len() - 1
+            break
+        if m.role == "assistant" and m.finish == "error"
+            continue
+        mut j := Json.Obj([])
+        j.set("role", Json.Str(m.role))
+        j.set("content", Json.Str(m.content))
+        msgs.push(j)
+    mut r := Json.Obj([])
+    r.set("id", Json.Num(self.ask_id.to_float()))
+    r.set("messages", Json.Arr(msgs))
+    r.set("max_tokens", Json.Num(max_tokens(vals).to_float()))
+    if self.set.advanced
+        request_members(mut r, vals)
+        if (vals.get("sampling") else "") != "greedy" and (vals.get("seed") else "") == ""
+            # The model's sampling with a fresh seed, so Retry gives another answer.
+            r.set("seed", Json.Num((time.now_ms() % 1000000).to_float()))
+    else
+        # Simple mode: the model's own sampling defaults (any sampling member
+        # makes serve read generation_config.json; the seed varies the answer).
+        r.set("seed", Json.Num((time.now_ms() % 1000000).to_float()))
+    r.to_text()
+
+fn ChatApp.send(mut self)
+    text := self.compose.trim()
+    if text == "" or self.streaming
+        return
+    mi := self.model_index()
+    if mi < 0
+        self.sheet = "models"
+        self.say("Add a model first")
+        return
+    if self.cur < 0
+        self.new_chat()
+    mut c := self.chats[self.cur]
+    if c.msgs.is_empty()
+        c.title = title_of(text)
+    c.model = self.set.current
+    c.updated = time.now_ms()
+    c.msgs.push(Msg(role: "user", content: text))
+    c.msgs.push(Msg(role: "assistant", content: "", mode: mode_name(self.vals(), self.gpu_now())))
+    self.chats[self.cur] = c
+    self.compose = ""
+    self.caret = 0
+    self.ask()
+
+## Asks the engine for the answer to the open conversation's last message.
+fn ChatApp.ask(mut self)
+    self.ask_id += 1
+    self.pending = self.request()
+    self.streaming = true
+    self.stream_chat = self.chats[self.cur].id
+    self.live_tokens = 0
+    self.t_send = time.now_ms()
+    self.stick = true
+    self.ensure_engine()
+
+## Starts or restarts the engine when the model or its options changed, and
+## sends a waiting request once it is ready.
+fn ChatApp.ensure_engine(mut self)
+    mi := self.model_index()
+    if mi < 0
+        return
+    args := engine_args(self.models[mi].path, self.vals(), self.gpu, self.cancel_path)
+    if args != self.engine_args or self.state == "off" or self.state == "error"
+        self.start_engine(args)
+        return
+    if self.state == "ready" and self.pending != ""
+        self.flush()
+
+fn ChatApp.start_engine(mut self, args List[str])
+    self.gen += 1
+    self.state = "loading"
+    self.err = ""
+    self.logs = []
+    self.gpu_note = ""
+    self.pid = 0
+    self.rss_kb = 0
+    self.engine_args = args
+    self.engine_model = args[1]
+    mut r := Json.Obj([])
+    r.set("op", Json.Str("start"))
+    r.set("gen", Json.Num(self.gen.to_float()))
+    r.set("args", Json.Arr([Json.Str(a) for a in args]))
+    self.cmds.send(r.to_text())
+
+fn ChatApp.flush(mut self)
+    mut r := Json.Obj([])
+    r.set("op", Json.Str("ask"))
+    r.set("line", Json.Str(self.pending))
+    self.cmds.send(r.to_text())
+    self.pending = ""
+    self.state = "busy"
+
+## Stops the answer being written (the engine stays loaded).
+pub fn ChatApp.stop(mut self)
+    if not self.streaming
+        return
+    if self.pending != ""
+        self.pending = ""
+        self.finish_answer("cancelled", 0, 0, 0, 0)
+        return
+    fs.write_text(self.cancel_path, "stop") else return
+
+## The index of the message being written in the open... in its conversation.
+fn ChatApp.stream_index(self) int
+    for i, c in self.chats.enumerate()
+        if c.id == self.stream_chat
+            return i
+    -1
+
+fn ChatApp.finish_answer(mut self, finish str, tokens int, ms_first int, ms_total int, prompt_tokens int)
+    self.streaming = false
+    if self.state == "busy"
+        self.state = "ready"
+    ci := self.stream_index()
+    if ci < 0
+        return
+    mut c := self.chats[ci]
+    if c.msgs.is_empty()
+        return
+    last := c.msgs.len() - 1
+    mut m := c.msgs[last]
+    m.mode = mode_name(self.vals(), self.gpu_now())
+    m.finish = finish
+    m.tokens = tokens
+    m.ms_first = ms_first
+    if tokens > 1 and ms_total > ms_first
+        m.tok_s = (tokens - 1).to_float() * 1000.0 / (ms_total - ms_first).to_float()
+        self.history.push(m.tok_s)
+        if self.history.len() > 24
+            self.history.remove_at(0)
+        mi := self.model_index()
+        if mi >= 0
+            self.models[mi].decode = m.tok_s
+    c.msgs[last] = m
+    c.updated = time.now_ms()
+    self.chats[ci] = c
+    self.ctx_used = prompt_tokens + tokens
+    self.keep_chat(c)
+    self.keep_models(self.models)
+
+fn ChatApp.fail_answer(mut self, why str)
+    ci := self.stream_index()
+    self.streaming = false
+    self.pending = ""
+    if ci < 0
+        return
+    mut c := self.chats[ci]
+    last := c.msgs.len() - 1
+    if last >= 0 and c.msgs[last].role == "assistant"
+        mut m := c.msgs[last]
+        m.finish = "error"
+        if m.content == ""
+            m.content = why
+        c.msgs[last] = m
+        self.chats[ci] = c
+        self.keep_chat(c)
+
+## Writes the open conversation's last answer again.
+fn ChatApp.retry(mut self)
+    if self.streaming or self.cur < 0
+        return
+    mut c := self.chats[self.cur]
+    if c.msgs.len() < 2 or c.msgs[c.msgs.len() - 1].role != "assistant"
+        return
+    c.msgs[c.msgs.len() - 1] = Msg(role: "assistant", content: "", mode: mode_name(self.vals(), self.gpu_now()))
+    self.chats[self.cur] = c
+    self.ask()
+
+## One line from the engine worker: "GEN\tLINE".
+fn ChatApp.on_engine(mut self, data str)
+    parts := data.split("\t", 2)
+    if parts.len() < 2
+        return
+    g := parts[0].to_int() else return
+    if g != self.gen
+        return
+    j := parse_json(parts[1]) else return
+    if n := j.int("pid")
+        self.pid = n
+        return
+    if j.flag("ready", false)
+        self.state = if self.pending != "" then "busy" else "ready"
+        on_gpu := j.flag("gpu", false)
+        if self.wants_gpu() and not on_gpu
+            self.say("This model runs on the CPU: the GPU doesn't take it yet (details in the Engine panel)")
+        self.engine_gpu = on_gpu
+        mi := self.model_index()
+        if mi >= 0 and self.models[mi].path == self.engine_model
+            self.models[mi].load_ms = j.int("ms_load") else 0
+            self.models[mi].layers = j.int("layers") else 0
+            self.models[mi].bits = j.int("bits") else 0
+            self.keep_models(self.models)
+        if self.pending != ""
+            self.flush()
+        return
+    if t := j.str("token")
+        if (j.int("id") else -1) == self.ask_id and self.streaming
+            ci := self.stream_index()
+            if ci >= 0
+                mut c := self.chats[ci]
+                last := c.msgs.len() - 1
+                mut m := c.msgs[last]
+                m.content = "{m.content}{t}"
+                c.msgs[last] = m
+                self.chats[ci] = c
+            self.live_tokens += j.int("n") else 1
+        return
+    if j.flag("done", false)
+        if (j.int("id") else -1) == self.ask_id
+            ids := j.arr("ids") else []
+            pt := j.int("prompt_tokens") else 0
+            ru := j.int("reused_tokens") else 0
+            mf := j.int("ms_first") else 0
+            if mf > 0 and pt > ru
+                self.last_prompt = (pt - ru).to_float() * 1000.0 / mf.to_float()
+                mi := self.model_index()
+                if mi >= 0
+                    self.models[mi].prompt = self.last_prompt
+            self.finish_answer(j.text("finish", "eos"), ids.len(), mf, j.int("ms_total") else 0, pt)
+        return
+    if e := j.str("error")
+        if j.get("id") != none
+            self.fail_answer("The engine refused the request: {e}")
+            if self.state == "busy"
+                self.state = "ready"
+        else
+            self.state = "error"
+            self.err = e
+            if self.streaming
+                self.fail_answer(e)
+        return
+    if l := j.str("log")
+        if l.contains("not run") or l.contains("ignored") or l.contains("stay on the CPU") or l.contains("stays on the CPU")
+            # Why a GPU option was refused for this model (shown in the panel).
+            self.gpu_note = l
+        self.logs.push(l)
+        if self.logs.len() > 8
+            self.logs.remove_at(0)
+        return
+    if j.flag("exit", false)
+        self.state = "error"
+        self.err = if self.logs.len() > 0 then self.logs[self.logs.len() - 1] else "the engine stopped"
+        self.pid = 0
+        if self.streaming
+            self.fail_answer("The engine stopped: {self.err}")
+
+## The engine's resident memory, read with `ps` (macOS and Linux).
+fn ChatApp.poll_memory(mut self)
+    if self.pid <= 0 or env.get("WINDIR") != none
+        return
+    r := proc.run("ps", ["-o", "rss=", "-p", "{self.pid}"], none, 2000) else return
+    if n := r.out.trim().to_int()
+        self.rss_kb = n
+
+# ---- Code blocks ----
+
+fn ChatApp.code_key(self, mi int, bi int) str
+    "{self.chat_id()}|{mi}|{bi}"
+
+fn ChatApp.code_of(self, mi int, bi int) (str, str)?
+    if self.cur < 0
+        return none
+    c := self.chats[self.cur]
+    if mi >= c.msgs.len()
+        return none
+    bs := code_blocks(c.msgs[mi].content)
+    if bi >= bs.len()
+        return none
+    bs[bi]
+
+fn ChatApp.run_code(mut self, op str, mi int, bi int)
+    lc := self.code_of(mi, bi) else return
+    _lang, code := lc
+    key := self.code_key(mi, bi)
+    self.code[key] = CodeRes(op: op, ok: false, out: "", busy: true)
+    mut r := Json.Obj([])
+    r.set("key", Json.Str(key))
+    r.set("op", Json.Str(op))
+    r.set("code", Json.Str(code))
+    self.jobs.send(r.to_text())
+
+fn ChatApp.on_code(mut self, data str)
+    j := parse_json(data) else return
+    key := j.text("key", "")
+    self.code[key] = CodeRes(op: j.text("op", "check"), ok: j.flag("ok", false), out: j.text("out", ""), busy: false)
+
+## Asks the model to fix a code block with what `ail check` said.
+fn ChatApp.fix_code(mut self, mi int, bi int)
+    res := self.code.get(self.code_key(mi, bi)) else return
+    self.compose = "`ail {res.op}` says:\n```\n{res.out}\n```\nFix the code and show the whole corrected program."
+    self.caret = self.compose.len()
+    self.send()
+
+# ---- Models ----
+
+fn ChatApp.add_model(mut self, p0 str)
+    p := p0.strip_suffix("/") else p0
+    if p == ""
+        return
+    why := looks_like_model(p)
+    if why != ""
+        self.say(why)
+        return
+    for i, m in self.models.enumerate()
+        if m.path == p
+            self.sel_model = i
+            return
+    mut e := entry_for(p)
+    if e.kind == "MLX"
+        layers, bits := mlx_shape(p)
+        e.layers = layers
+        e.bits = bits
+    self.models.push(e)
+    self.ask_info(p)
+    self.sel_model = self.models.len() - 1
+    if self.model_index() < 0
+        self.set.current = p
+    self.keep_models(self.models)
+    self.keep_settings(self.set)
+
+## Asks the code worker for `ail-llm info` on model `p` (`on_info`).
+fn ChatApp.ask_info(self, p str)
+    mut r := Json.Obj([])
+    r.set("key", Json.Str(p))
+    r.set("op", Json.Str("info"))
+    self.jobs.send(r.to_text())
+
+## `ail-llm info` on a model: fills its entry, and says so when this build
+## cannot run it.
+fn ChatApp.on_info(mut self, data str)
+    j := parse_json(data) else return
+    p := j.text("path", "")
+    for i, m in self.models.enumerate()
+        if m.path != p
+            continue
+        mut e := m
+        if err := j.str("error")
+            e.why = if err == "" then "ail-llm info could not read it" else err.lines()[0]
+        else
+            e.arch = j.text("arch", "")
+            e.quant = j.text("quant", "")
+            e.params = j.int("params") else 0
+            if n := j.int("layers")
+                if n > 0
+                    e.layers = n
+            e.why = if j.flag("ok", true) then "" else j.text("why", "not supported yet")
+        if e.why != "" and m.why == ""
+            self.say("{e.name}: {e.why}")
+        self.models[i] = e
+        self.keep_models(self.models)
+        return
+
+fn ChatApp.use_model(mut self, i int)
+    if i < 0 or i >= self.models.len()
+        return
+    self.set.current = self.models[i].path
+    if self.cur >= 0
+        self.chats[self.cur].model = self.set.current
+    self.keep_settings(self.set)
+    # Load it now, so the first question does not wait for the load.
+    self.ensure_engine()
+
+fn ChatApp.remove_model(mut self, i int)
+    if i < 0 or i >= self.models.len()
+        return
+    gone := self.models[i].path
+    self.models.remove_at(i)
+    if self.set.current == gone
+        self.set.current = if self.models.len() > 0 then self.models[0].path else ""
+        if self.engine_model == gone
+            self.cmds.send("\{\"op\":\"stop\"}")
+            self.state = "off"
+            self.engine_args = []
+    self.sel_model = self.sel_model.min(self.models.len() - 1).max(0)
+    self.keep_models(self.models)
+    self.keep_settings(self.set)
+
+# ---- Options ----
+
+fn ChatApp.set_val(mut self, key str, v str)
+    if key == "gate" and v == "on"
+        self.say("Checker gate on: it treats every line as AIL and edits prose too, so ask for code only.")
+    if v == ""
+        _ := self.set.vals.remove(key)
+    else
+        self.set.vals[key] = v
+    self.keep_settings(self.set)
+
+## Whether option group `g` is folded: Tuning starts folded.
+pub fn ChatApp.group_shut(self, g str) bool
+    self.shut.get(g) else (g == "Tuning")
+
+## Whether the running engine's flags differ from the options now set.
+pub fn ChatApp.needs_restart(self) bool
+    mi := self.model_index()
+    if mi < 0 or self.state == "off" or self.engine_args.is_empty()
+        return false
+    engine_args(self.models[mi].path, self.vals(), self.gpu, self.cancel_path) != self.engine_args
+
+fn ChatApp.set_mode(mut self, advanced bool)
+    self.set.advanced = advanced
+    self.keep_settings(self.set)
+
+# ---- Text fields ----
+
+fn ChatApp.field_text(self, id str) str
+    if id == "compose"
+        return self.compose
+    if id == "search"
+        return self.search
+    if k := id.strip_prefix("opt:")
+        return self.val(k)
+    ""
+
+fn ChatApp.set_field(mut self, id str, t str)
+    if id == "compose"
+        self.compose = t
+    elif id == "search"
+        self.search = t
+    elif k := id.strip_prefix("opt:")
+        self.set_val(k, t)
+
+## Types `t` at the caret of the focused field.
+fn ChatApp.type_text(mut self, t str)
+    if self.focus == ""
+        self.focus = "compose"
+    s := self.field_text(self.focus)
+    cs := s.chars()
+    at := self.caret.min(cs.len()).max(0)
+    self.set_field(self.focus, "{cs[0..at].join("")}{t}{cs[at..cs.len()].join("")}")
+    self.caret = at + t.len()
+
+fn ChatApp.key(mut self, ev app.Event)
+    cmd := ev.ctrl or ev.meta
+    k := ev.text
+    if k == "escape"
+        if self.menu != none
+            self.menu = none
+        elif self.sheet != ""
+            self.sheet = ""
+        elif self.streaming
+            self.stop()
+        elif self.focus != "compose"
+            self.focus = "compose"
+            self.caret = self.compose.len()
+        return
+    if cmd and (k == "n" or k == "N")
+        self.new_chat()
+        return
+    if cmd and k == "."
+        self.set_mode(not self.set.advanced)
+        return
+    if cmd and (k == "c" or k == "C")
+        self.out_lines.push(app.clipboard(self.field_text(self.focus)))
+        return
+    if cmd and (k == "a" or k == "A")
+        return
+    s := self.field_text(self.focus)
+    cs := s.chars()
+    at := self.caret.min(cs.len()).max(0)
+    if k == "enter"
+        if self.focus == "compose" and not ev.shift
+            self.send()
+        elif self.focus == "compose"
+            self.type_text("\n")
+        else
+            self.focus = "compose"
+            self.caret = self.compose.len()
+        return
+    if k == "backspace"
+        if cmd
+            self.set_field(self.focus, cs[at..cs.len()].join(""))
+            self.caret = 0
+        elif at > 0
+            self.set_field(self.focus, "{cs[0..at - 1].join("")}{cs[at..cs.len()].join("")}")
+            self.caret = at - 1
+        return
+    if k == "delete"
+        if at < cs.len()
+            self.set_field(self.focus, "{cs[0..at].join("")}{cs[at + 1..cs.len()].join("")}")
+        return
+    if k == "left"
+        self.caret = if cmd then 0 else (at - 1).max(0)
+        return
+    if k == "right"
+        self.caret = if cmd then cs.len() else (at + 1).min(cs.len())
+        return
+    if k == "home" or k == "up"
+        if self.focus == "compose" and k == "up" and s == "" and self.cur >= 0
+            # Up in an empty box brings back the last question.
+            for m in self.chats[self.cur].msgs
+                if m.role == "user"
+                    self.compose = m.content
+            self.caret = self.compose.len()
+            return
+        self.caret = 0
+        return
+    if k == "end" or k == "down"
+        self.caret = cs.len()
+        return
+    if k == "tab"
+        return
+    if cmd or k.chars().len() != 1
+        return
+    self.type_text(k)
+
+# ---- Events ----
+
+impl app.App for ChatApp
+    fn update(mut self, ev app.Event)
+        match ev.kind
+            Start =>
+                self.focus = "compose"
+            Resize =>
+                if ev.id == "main"
+                    self.w = ev.dx
+                    self.h = ev.dy
+                    if ev.cell_w > 0.0
+                        self.cell = ev.cell_w
+                    self.inset_l = ev.inset_left
+                    self.inset_r = ev.inset_right
+                    self.inset_t = ev.inset_top
+            Down =>
+                self.pointer_down(ev)
+            Click =>
+                self.click(ev)
+            Move =>
+                self.hover = self.cv.at(ev.x, ev.y)
+            Leave =>
+                self.hover = ""
+            Scroll =>
+                self.wheel(ev)
+            Key =>
+                self.key(ev)
+            Paste =>
+                self.type_text(ev.text)
+            External =>
+                if ev.id == "engine"
+                    self.on_engine(ev.text)
+                elif ev.id == "code"
+                    self.on_code(ev.text)
+                elif ev.id == "info"
+                    self.on_info(ev.text)
+                elif ev.id == "tick"
+                    self.poll_memory()
+                    if self.toast != "" and time.now_ms() > self.toast_until
+                        self.toast = ""
+            Picked =>
+                self.picker = none
+                self.picked(ev.id, ev.text)
+            PickError =>
+                self.picker = none
+                self.say("No file dialog here: {ev.text}")
+            Popup =>
+                self.menu = none
+                self.menu_pick(ev.id, ev.text)
+            Close =>
+                self.cmds.send("\{\"op\":\"quit\"}")
+                self.keep_settings(self.set)
+            Press | Edit | Submit | Toggle | Up | KeyUp | Appearance | Pad | Vsync | Measured | Presented | Exited | Other =>
+                return
+        self.render()
+
+    fn view(self) app.Node
+        app.canvas("main", 0.0, 0.0, self.cv.ops)
+
+    fn title(self) str
+        "ail-llm"
+
+    fn measures(self) List[app.Measure]
+        [measure_of(k) for k in self.want]
+
+    fn measured(mut self, runs List[app.Measure], widths List[float])
+        for i, k in self.want.enumerate()
+            if i < widths.len()
+                self.widths[k] = widths[i]
+        self.want = []
+        self.measure_gen += 1
+        self.render()
+
+    fn lines(mut self) List[str]
+        out := self.out_lines
+        self.out_lines = []
+        out
+
+    fn hover(self) bool
+        true
+
+    fn edge(self) bool
+        true
+
+    fn size(self) app.WindowSize?
+        app.WindowSize(w: 1280, h: 820)
+
+    fn popup(self) app.Popup?
+        self.menu
+
+    fn pick(self) app.Picker?
+        self.picker
+
+fn ChatApp.pointer_down(mut self, ev app.Event)
+    # The top strip moves the window (edge mode, std.app.25).
+    if ev.y < TOP_H and self.cv.at(ev.x, ev.y) == ""
+        if ev.clicks == 2
+            self.out_lines.push("\{\"v\":1,\"t\":\"zoom\"}")
+        else
+            self.out_lines.push("\{\"v\":1,\"t\":\"drag\"}")
+
+fn ChatApp.wheel(mut self, ev app.Event)
+    g := self.geo()
+    if self.sheet == "models"
+        self.sheet_scroll = (self.sheet_scroll + ev.dy).max(0.0)
+    elif ev.x < g.main_x
+        self.rail_scroll = (self.rail_scroll + ev.dy).max(0.0)
+    elif g.panel_w > 0.0 and ev.x >= g.main_x + g.main_w
+        self.panel_scroll = (self.panel_scroll + ev.dy).max(0.0)
+    else
+        self.scroll = (self.scroll + ev.dy).max(0.0)
+        self.stick = false
+
+fn ChatApp.picked(mut self, id str, p str)
+    if p == ""
+        return
+    if id == "add-mlx" or id == "add-gguf"
+        self.add_model(p)
+    elif k := id.strip_prefix("opt:")
+        self.set_val(k, p)
+
+fn ChatApp.menu_pick(mut self, id str, label str)
+    if label == ""
+        return
+    if id == "model-menu"
+        if label == "Manage models…"
+            self.sheet = "models"
+            self.sel_model = self.model_index().max(0)
+            return
+        for i, m in self.models.enumerate()
+            if m.name == label
+                self.use_model(i)
+                return
+    elif id == "chat-menu"
+        if label == "Delete chat"
+            self.delete_chat_at(self.menu_chat)
+
+fn ChatApp.click(mut self, ev app.Event)
+    id := self.cv.at(ev.x, ev.y)
+    if ev.text == "right"
+        if i := id.strip_prefix("chat:")
+            self.menu_chat = i.to_int() else -1
+            self.menu = app.Popup(id: "chat-menu", x: ev.x, y: ev.y, items: ["Delete chat"])
+        return
+    self.act(id, ev)
+
+## What a click on region `id` does.
+fn ChatApp.act(mut self, id str, ev app.Event)
+    if id == "" or id == "card"
+        return
+    if id == "new"
+        self.new_chat()
+    elif id == "send"
+        self.send()
+    elif id == "stop"
+        self.stop()
+    elif id == "compose"
+        self.focus = "compose"
+        self.caret = self.compose.len()
+    elif id == "search"
+        self.focus = "search"
+        self.caret = self.search.len()
+    elif id == "panel"
+        self.set.panel = not self.set.panel
+        self.keep_settings(self.set)
+    elif id == "panel-open"
+        self.set.panel = true
+        self.keep_settings(self.set)
+    elif id == "mode:simple"
+        self.set_mode(false)
+    elif id == "mode:advanced"
+        self.set_mode(true)
+    elif id == "model-menu"
+        if self.models.is_empty()
+            self.sheet = "models"
+            return
+        mut items := [m.name for m in self.models]
+        items.push("Manage models…")
+        self.menu = app.Popup(id: "model-menu", x: ev.x, y: ev.y + 18.0, items: items)
+    elif id == "models"
+        self.sheet = "models"
+        self.sel_model = self.model_index().max(0)
+    elif id == "sheet-close" or id == "backdrop"
+        self.sheet = ""
+    elif id == "add-mlx"
+        self.picker = app.Picker(id: "add-mlx", prompt: "Choose an MLX model folder", folders: true, start: "")
+    elif id == "add-gguf"
+        self.picker = app.Picker(id: "add-gguf", prompt: "Choose a GGUF file", folders: false, start: "")
+    elif id == "use-model"
+        self.use_model(self.sel_model)
+        self.sheet = ""
+    elif id == "remove-model"
+        self.remove_model(self.sel_model)
+    elif id == "restart"
+        self.ensure_engine()
+        if self.state == "ready"
+            mi := self.model_index()
+            if mi >= 0
+                self.start_engine(engine_args(self.models[mi].path, self.vals(), self.gpu, self.cancel_path))
+    elif id == "load"
+        self.ensure_engine()
+    elif grp := id.strip_prefix("grp:")
+        self.shut[grp] = not self.group_shut(grp)
+    elif id == "reset-opts"
+        self.set.vals = {}
+        self.keep_settings(self.set)
+    elif id == "retry"
+        self.retry()
+    elif i := id.strip_prefix("chat:")
+        self.open_chat(i.to_int() else -1)
+    elif i := id.strip_prefix("pick-model:")
+        self.sel_model = i.to_int() else 0
+    elif i := id.strip_prefix("suggest:")
+        n := i.to_int() else 0
+        self.compose = SUGGESTIONS[n.min(SUGGESTIONS.len() - 1)]
+        self.caret = self.compose.len()
+        self.focus = "compose"
+    elif rest := id.strip_prefix("copy-msg:")
+        mi := rest.to_int() else -1
+        if self.cur >= 0 and mi >= 0 and mi < self.chats[self.cur].msgs.len()
+            self.out_lines.push(app.clipboard(self.chats[self.cur].msgs[mi].content))
+            self.say("Copied")
+    elif rest := id.strip_prefix("code:")
+        # code:OP:MSG:BLOCK
+        parts := rest.split(":")
+        if parts.len() == 3
+            op := parts[0]
+            mi := parts[1].to_int() else 0
+            bi := parts[2].to_int() else 0
+            if op == "copy"
+                if lc := self.code_of(mi, bi)
+                    self.out_lines.push(app.clipboard(lc.1))
+                    self.say("Code copied")
+            elif op == "fix"
+                self.fix_code(mi, bi)
+            else
+                self.run_code(op, mi, bi)
+    elif k := id.strip_prefix("toggle:")
+        self.set_val(k, if self.val(k) == "on" then "off" elif self.val(k) == "off" then "on" else flip_default(k))
+    elif rest := id.strip_prefix("seg:")
+        parts := rest.split("=", 2)
+        if parts.len() == 2
+            self.set_val(parts[0], parts[1])
+    elif k := id.strip_prefix("field:")
+        self.focus = "opt:{k}"
+        self.caret = self.val(k).len()
+    elif k := id.strip_prefix("choose:")
+        o := all_opts().find(|x| x.key == k) else return
+        self.picker = app.Picker(id: "opt:{k}", prompt: o.label, folders: o.kind == "folder", start: "")
+    elif k := id.strip_prefix("clear:")
+        self.set_val(k, "")
+
+## A switch with no value yet flips from its default.
+fn flip_default(k str) str
+    if k == "lookup" or k == "use_helper" then "off" else "on"
+
+pub SUGGESTIONS := [
+    "Write an AIL program that reads a CSV file and prints the average of each column.",
+    "Explain AIL's mutable value semantics with a short example.",
+    "Port this Python to AIL:\n\n",
+    "Write an AIL function with a test that checks whether a string is a palindrome.",
+]
+
+# ---- Tests: the window's logic with no window (std.app.11) ----
+
+fn test_app() ChatApp
+    ChatApp(exe: "", ail: "", cancel_path: "", cmds: Channel[str](64), jobs: Channel[str](8), gpu: false, keep: false, set: Settings(), cv: Canvas.new())
+
+@test fn sending_with_no_model_opens_the_models_sheet()
+    mut a := test_app()
+    a.compose = "hello"
+    a.send()
+    assert_eq(a.sheet, "models")
+    assert(not a.streaming)
+
+@test fn a_message_starts_the_engine()
+    mut a := test_app()
+    a.models = [ModelEntry(path: "/m", name: "m", kind: "MLX", bytes: 1)]
+    a.set.current = "/m"
+    a.compose = "write fib in AIL"
+    a.send()
+    assert(a.streaming)
+    assert_eq(a.state, "loading")
+    assert_eq(a.chats[0].title, "write fib in AIL")
+    assert_eq(a.chats[0].msgs.len(), 2)
+    start := parse_json(a.cmds.try_recv() else "") else Json.Null
+    assert_eq(start.text("op", ""), "start")
+
+@test fn tokens_stream_into_the_answer()
+    mut a := test_app()
+    a.models = [ModelEntry(path: "/m", name: "m", kind: "MLX", bytes: 1)]
+    a.set.current = "/m"
+    a.compose = "hi"
+    a.send()
+    a.on_engine("{a.gen}\t\{\"ready\":true,\"ms_load\":900}")
+    assert_eq(a.state, "busy")
+    a.on_engine("{a.gen}\t\{\"id\":{a.ask_id},\"n\":2,\"token\":\"Hel\"}")
+    a.on_engine("{a.gen}\t\{\"id\":{a.ask_id},\"token\":\"lo\"}")
+    assert_eq(a.chats[0].msgs[1].content, "Hello")
+    a.on_engine("{a.gen}\t\{\"id\":{a.ask_id},\"done\":true,\"ids\":[1,2,3],\"finish\":\"eos\",\"ms_first\":40,\"ms_total\":60,\"prompt_tokens\":12}")
+    assert(not a.streaming)
+    assert_eq(a.chats[0].msgs[1].tokens, 3)
+    assert_eq(a.chats[0].msgs[1].tok_s, 100.0)
+
+@test fn stale_engines_are_ignored()
+    mut a := test_app()
+    a.gen = 3
+    a.on_engine("2\t\{\"exit\":true}")
+    assert_eq(a.state, "off")
+
+@test fn typing_and_keys()
+    mut a := test_app()
+    a.type_text("ab")
+    a.key(app.key("left"))
+    a.type_text("X")
+    assert_eq(a.compose, "aXb")
+    a.key(app.key("backspace"))
+    assert_eq(a.compose, "ab")
+
+@test fn advanced_mode_switches_the_flags()
+    mut a := test_app()
+    a.set.vals = {"act": "8"}
+    assert_eq(a.vals().len(), 0)
+    a.set_mode(true)
+    assert_eq(a.vals()["act"], "8")

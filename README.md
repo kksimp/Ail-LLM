@@ -53,8 +53,8 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
   `./run.sh align`, against 5 to 17 s ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
 - **CPU decode on GGUF files:** about half llama.cpp's speed in the exact mode.
 - **Breadth:** one architecture (Qwen2). Windows runs with the same bits as macOS and Linux, on the
-  CPU and on CUDA or Vulkan, but its GPU forms are slow until AIL's whole-token plan runs there
-  ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
+  CPU and on CUDA or Vulkan (`--gpu-token stdh`), at about a fifth of llama.cpp's GPU speed so
+  far ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
 
 ## Quick start
 
@@ -63,6 +63,7 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 ./run.sh MODEL_DIR "Write hello world in AIL" --chat --gpu-token stdh   # GPU (Metal)
 ./run.sh model.gguf "Write hello world in AIL" --chat                   # a GGUF file
 ./run.sh serve MODEL_DIR --http 127.0.0.1:8080                          # HTTP server
+./run.sh chat                                                           # chat window (docs/CHAT.md)
 ```
 
 On Windows, the same commands go through `run.ps1` from PowerShell: `.\run.ps1 model.gguf "Write hello world in AIL" --chat`.
@@ -88,6 +89,7 @@ On Windows, the same commands go through `run.ps1` from PowerShell: `.\run.ps1 m
 |---|---|
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | full tables, models, machine, reproduce |
 | [docs/USAGE.md](docs/USAGE.md) | every command and option, GGUF, drafts, serve, source layout |
+| [docs/CHAT.md](docs/CHAT.md) | the chat window: models, Simple and Advanced modes, code checks |
 | [docs/ARCHITECTURES.md](docs/ARCHITECTURES.md) | which of llama.cpp's architectures run, and which models were checked |
 | [docs/REFERENCE.md](docs/REFERENCE.md) | log of every timed run |
 | [docs/RESEARCH.md](docs/RESEARCH.md), [docs/EDGE.md](docs/EDGE.md), [docs/PLAN.md](docs/PLAN.md) | research, ideas, plan |

@@ -15,6 +15,8 @@
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   ./run.sh q6check MODEL.gguf [-n N]     --act 8 --q6 fast against --act 8: greedy tokens, first difference
 #   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
+#   ./run.sh chat                          the chat window (std.app; builds the app host on first use)
+#   ./run.sh chat-shots [DIR]              the window's demo states as PNGs (no model needed)
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
 #   ./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]  drafts on against --no-lookup, 14 editor prompts
 #   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
@@ -68,6 +70,47 @@ case "$cmd" in
     build)
         build
         echo "built $exe" >&2
+        ;;
+    chat|chat-shots)
+        # The chat window (src/chat_main.ail): a std.app program that starts this build's
+        # `serve`. The host that draws the window comes with AIL (tools/app-host).
+        # `chat-shots [DIR]` writes each demo state (src/chat/demo.ail) to DIR/STATE.png
+        # (default build/shots) through the host's AIL_APP_SHOT, with no model.
+        build
+        ail="$(ail_bin)"
+        root="$(dirname "$ail")"
+        chat=build/ail-llm-chat
+        if [ ! -x "$chat" ] || [ -n "$(find src/chat src/chat_main.ail -newer "$chat" 2>/dev/null | head -1)" ] || [ .ail-version -nt "$chat" ]; then
+            env -u AIL_ACCEL "$ail" build src/chat_main.ail -o "$chat" >&2
+        fi
+        case "$(uname -s)" in
+            Darwin) "$root/tools/app-host/macos/run.sh" >&2 ;;
+            Linux) "$root/tools/app-host/linux/run.sh" >&2 ;;
+        esac
+        # The window's Dock and taskbar icon (assets/chat-icon-*.png).
+        export AIL_APP_ICON="${AIL_APP_ICON:-$PWD/assets/chat-icon-512.png}"
+        if [ "$1" = chat-shots ]; then
+            dir="${2:-build/shots}"
+            mkdir -p "$dir"
+            case "$dir" in /*) ;; *) dir="$PWD/$dir" ;; esac
+            for s in welcome chat streaming advanced models; do
+                rm -f "$dir/$s.png"
+                AIL_ROOT="$root" AIL_LLM_CHAT_DEMO="$s" AIL_APP_SIZE="${AIL_APP_SIZE:-1280x820}" \
+                    AIL_APP_SHOT="$dir/$s.png" AIL_APP_SHOT_EXIT=1 \
+                    "$chat" --engine "$PWD/$exe" --ail "$ail" >/dev/null 2>&1 &
+                pid=$!
+                for _ in $(seq 1 60); do
+                    [ -f "$dir/$s.png" ] && break
+                    sleep 0.5
+                done
+                kill "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+                if [ -f "$dir/$s.png" ]; then echo "$dir/$s.png"; else echo "chat-shots: no picture for $s" >&2; fi
+            done
+            exit 0
+        fi
+        shift
+        AIL_ROOT="$root" exec "$chat" --engine "$PWD/$exe" --ail "$ail" "$@"
         ;;
     draftbench)
         build

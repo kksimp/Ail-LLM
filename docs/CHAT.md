@@ -1,0 +1,84 @@
+# The chat window
+
+`./run.sh chat` opens a chat window for local models. It is written in AIL on
+`std.app`: the window is one canvas drawn by the program, and AIL's own app
+host (SwiftUI on macOS, GTK on Linux, Windows Forms on Windows: `.\run.ps1 chat`) puts it on screen. The first run builds
+the host. Nothing goes over the network: the window starts this build's
+`serve` with the chosen model and streams its answers.
+
+## What it has
+
+- **Chats** on the left, kept in `~/.ail-llm-chat/chats/` as JSON. Right-click
+  one to delete it. The search box filters them by title.
+- **Models**: the chip at the top switches models; *Manage models…* opens the
+  models sheet, where *Add an MLX model folder…* and *Add a GGUF file…* open
+  the system's file dialog. Files stay where they are. On adding, the window
+  reads the model's family, parameter count and weight form with
+  `ail-llm info` (the header only, no load) and says at once when this build
+  cannot run that architecture. The sheet shows those facts, the size and the
+  speeds measured on this computer; picking a model starts loading it.
+- **Answers** stream as they are written, with Markdown, code blocks and
+  their colors. Under each answer: time to the first token, tokens, tok/s and
+  the mode. Copy and Retry sit beside them. Esc or the stop button stops an
+  answer (the engine stays loaded).
+- **AIL code blocks** get *Check* (`ail check`), *Run* (`ail run`, 20 s at
+  most) and, when a check fails, *Fix it*, which sends the diagnostics back to
+  the model and asks for the corrected program.
+- **The engine panel** (the icon at the top right) shows decode and prompt
+  speed, the engine's resident memory, the context used and the speed of the
+  last answers.
+
+## Simple and Advanced
+
+The switch sits under the box you type in and at the top of the engine panel
+(⌘. or Ctrl+. flips it).
+
+- **Simple** runs every option at its default: on a Mac the whole token on the
+  GPU (`--gpu-token stdh`), otherwise the CPU's exact path; a half-precision KV
+  cache; drafts from repeats; and the model's own sampling from its
+  `generation_config.json`.
+- **Advanced** lists every option of ail-llm, grouped as Device, AIL code,
+  Drafts, Helper model, Sampling, Output, Caches and Tuning (the engine's `AIL_LLM_*`
+  environment switches from docs/USAGE.md, set on the engine it starts). Engine options are `serve` flags:
+  when they differ from the running engine a *Restart the engine* button
+  appears. Request options (sampling, stop rules, drafts, max tokens, system
+  prompt) apply to the next question. *Reset every option* returns to the
+  defaults. Switching back to Simple keeps the values for later. Each group
+  folds from its header, which counts the options set in it; Tuning starts
+  folded.
+- *Engine build: accel* starts the GPU build of the engine
+  (`./run.sh --accel`: Metal on macOS, CUDA or Vulkan on Linux and Windows),
+  building `build/ail-llm-accel` the first time (a few minutes; the status
+  line says so). *GPU head* and *GPU layers* run on CUDA and Vulkan too; the
+  other GPU options are Metal's and show only on a Mac.
+- *Checker gate* (AIL code) starts the engine with `serve --gate`: each greedy
+  answer is checked line by line with `ail check` and repaired
+  ([USAGE](USAGE.md#the-checker-gate-an-opt-in-mode---gate)), on the CPU, and
+  shown whole when it ends. It suits questions that ask for code only.
+
+## How it fits together
+
+| file | what it does |
+|---|---|
+| `src/chat_main.ail` | the program: starts the worker tasks and the window |
+| `src/chat/app.ail` | the state and how each event changes it; headless tests |
+| `src/chat/view.ail`, `panel.ail`, `draw.ail` | drawing: rail, conversation, composer, panel, sheet |
+| `src/chat/layout.ail` | Markdown and code layout with widths the host measures |
+| `src/chat/engine.ail` | `serve` as a child process; `ail check` and `ail run` jobs |
+| `src/chat/opts.ail` | every option: label, group, flag or request member |
+| `src/chat/store.ail` | models, settings and chats on disk |
+
+The window talks to `serve` over its standard input and output
+(docs/USAGE.md, Serve): `"messages"` carries the conversation and the model's
+chat template renders it, `--hello` says when the model is loaded, and
+`--cancel-file` stops an answer.
+
+`ail test src/chat_main.ail` runs the window's logic with no window.
+
+The Dock and taskbar icon is `assets/chat-icon-512.png` (`chat-icon-256.png` on Windows),
+passed to the host as `AIL_APP_ICON`; set that variable to use another PNG.
+
+`./run.sh chat-shots [DIR]` writes the window's demo states (`welcome`, `chat`,
+`streaming`, `advanced`, `models`; src/chat/demo.ail) to `DIR/STATE.png`
+(default `build/shots`) with no model, through the host's `AIL_APP_SHOT`.
+`AIL_LLM_CHAT_DEMO=STATE ./run.sh chat` opens one of them as a window.

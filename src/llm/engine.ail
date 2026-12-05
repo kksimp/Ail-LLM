@@ -86,6 +86,18 @@ pub struct Engine
     pub alone int
     pub shared int
     pub shared_toks int
+    ## The helper model requests draft with (helper.ail, `helper_of`; none
+    ## by default): a request's `GenOpts.helper` when it asks for it. A
+    ## helper on its own task needs the link the caller keeps to it
+    ## (`complete_linked`, `work_linked`).
+    pub helper Helper
+    ## `--gpu-head greedy` (`Engine.set_gpu_head`): the model's head on the
+    ## GPU gives only the largest logit, so it is set aside (`fit_head`)
+    ## while a request that needs every logit is live; `head_g` and `head_d`
+    ## keep it.
+    greedy_head bool
+    head_g GHead?
+    head_d DHead?
 
 ## Loads the model directory `dir` (`config.json`, `model.safetensors`,
 ## `tokenizer.json`) with an empty cache.
@@ -99,6 +111,12 @@ pub fn open_engine(dir str, kv str, act8 bool) Engine ! Fail
     if m.kv_i8
         m.kv8 = kv8_from_env()?
     set_act8(mut m, act8)
+    engine_of(m, dir)
+
+## An engine around model `m`, loaded from `dir` and set up as the caller
+## wants (`kv_f16`, the activation modes, ...: the cache is made for them),
+## with an empty cache.
+pub fn engine_of(m Model, dir str) Engine ! Fail
     t := model_tokenizer(dir)?
     Engine(
         model: m,
@@ -123,7 +141,40 @@ pub fn open_engine(dir str, kv str, act8 bool) Engine ! Fail
         alone: 0,
         shared: 0,
         shared_toks: 0,
+        helper: no_helper(),
+        greedy_head: false,
+        head_g: none,
+        head_d: none,
     )
+
+## Puts the model's head on the GPU (`use_gpu_head`, `--gpu-head NAME`) and
+## returns the line on what was done. With `greedy` or `greedy-msl` the head
+## gives only the largest logit: it serves the requests that pick greedily
+## with no repeat penalty (`picks_only`), and while another is live the head
+## runs on the CPU (`fit_head`). The tokens are the same either way.
+pub fn Engine.set_gpu_head(mut self, name str) str
+    line := use_gpu_head(mut self.model, name)
+    self.greedy_head = gpu_head_mode(name) == MODE_GREEDY
+    self.head_g = self.model.ghead
+    self.head_d = self.model.dhead
+    line
+
+## With `--gpu-head greedy`: the head on the GPU when `pick` (every request
+## to be fed picks greedily with no penalty), else on the CPU, which gives
+## every logit.
+fn Engine.fit_head(mut self, pick bool)
+    if not self.greedy_head
+        return
+    if pick
+        self.model.ghead = self.head_g
+        self.model.dhead = self.head_d
+    else
+        self.model.ghead = none
+        self.model.dhead = none
+
+## Whether every live request picks greedily with no penalty.
+fn Engine.all_pick(self) bool
+    self.live.all(|lv| lv.s.pick)
 
 ## Adds the prefix file at `path` to the saved caches, so a request that
 ## starts with its ids feeds only what follows them. Each file counts toward
@@ -192,7 +243,10 @@ fn Engine.pick_cache(mut self, ids List[int]) int
 ## and the logits are the same as a fresh run's. At least one token is fed so
 ## that logits exist: when all of `ids` is cached, the last is fed again.
 fn Engine.prime(mut self, ids List[int])(List[float], int)
-    requires ids.len() > 0
+    # A check, not `requires`: a failed contract on an Engine prints it, and the
+    # native build cannot print its helper's `List[any Drafter]` (kksimp/ail#2201).
+    if ids.is_empty()
+        unreachable("no tokens to prime")
     keep := self.prime_cache(ids)
     logits := feed(self.model, mut self.cache, ids[keep..], false)
     (logits, keep)
@@ -201,7 +255,10 @@ fn Engine.prime(mut self, ids List[int])(List[float], int)
 ## back to what it shares with them (at most all but the last), and returns
 ## that length; `ids[keep..]` is left to feed.
 fn Engine.prime_cache(mut self, ids List[int]) int
-    requires ids.len() > 0
+    # A check, not `requires`: a failed contract on an Engine prints it, and the
+    # native build cannot print its helper's `List[any Drafter]` (kksimp/ail#2201).
+    if ids.is_empty()
+        unreachable("no tokens to prime")
     mut keep := self.pick_cache(ids)
     if keep == ids.len()
         keep -= 1
@@ -209,17 +266,49 @@ fn Engine.prime_cache(mut self, ids List[int]) int
     self.cached = ids
     keep
 
+## Generates from the prompt `ids` (at least one) with the checker gate
+## (gate.ail: greedy on the CPU, each finished line checked as part of the
+## program `code` followed by the output), reusing the cache for the prompt.
+## The cache keeps only the prompt after it, since a repair rewinds it.
+pub fn Engine.complete_gated(mut self, ids List[int], code str, o GateOpts, mut st GateStats) Completion ! Fail
+    t0 := time.mono_ns()
+    logits, reused := self.prime(ids)
+    ms_first := time.since_ms(t0)
+    g := generate_gated(self.model, mut self.cache, self.tok, ids, logits, code, o, mut st)?
+    truncate(mut self.cache, ids.len())
+    self.cached = ids
+    Completion(
+        gen: g,
+        prompt_tokens: ids.len(),
+        reused: reused,
+        memo: 0,
+        ms_first: ms_first,
+        ms_total: time.since_ms(t0),
+    )
+
 ## Generates from the prompt `ids` (at least one) by `o`, reusing the cache;
 ## `on_text` gets the output as `generate_after` gives it. Requests already
 ## started (`start`) share its passes.
 pub fn Engine.complete(mut self, ids List[int], o GenOpts, on_text fn(bytes) bool) Completion
+    self.complete_linked(ids, o, on_text, [])
+
+## `complete` with the link to a helper on its own task (`link`, one or
+## none; `Engine.helper`), which a request with `o.helper` drafts from when
+## it decodes alone (`start_linked`, `work_linked`).
+pub fn Engine.complete_linked(
+    mut self,
+    ids List[int],
+    o GenOpts,
+    on_text fn(bytes) bool,
+    link List[Shared],
+) Completion
     if dt := self.model.dtok
         if c := self.complete_tok(dt, ids, o, on_text)
             return c
-    id := self.start(ids, o)
+    id := self.start_linked(ids, o, link)
     mut got := List[Done]()
     while got.is_empty()
-        got = [d for d in self.work(on_text) if d.id == id]
+        got = [d for d in self.work_linked(on_text, link) if d.id == id]
     got[0].c
 
 ## A request being decoded: its stream and the cache it owns, and whether
@@ -260,6 +349,7 @@ pub fn Engine.live_count(self) int
 pub fn Engine.start(mut self, ids List[int], o GenOpts) int
     t0 := time.mono_ns()
     greedy := o.sample.temp <= 0.0 and o.sample.repeat_penalty == 1.0
+    self.fit_head(picks_only(o.sample) and self.all_pick())
     n := ids.len()
     home := not self.home_busy
     if home
@@ -314,7 +404,7 @@ pub fn Engine.start(mut self, ids List[int], o GenOpts) int
     if not hit
         rest := ids[reused..]
         if self.live.is_empty() or rest.len() <= PROMPT_SLICE
-            logits = feed(self.model, mut c, rest, false)
+            logits = feed(self.model, mut c, rest, o.stepwise)
         else
             pending = rest
     id := self.next_id
@@ -335,6 +425,15 @@ pub fn Engine.start(mut self, ids List[int], o GenOpts) int
         pending: pending,
     ))
     id
+
+## `start` with the link to a helper on its own task (`work_linked`): when
+## the request drafts from the helper, the helper reads the prompt while the
+## model feeds it.
+pub fn Engine.start_linked(mut self, ids List[int], o GenOpts, link List[Shared]) int
+    if o.helper.ahead
+        for sh in link
+            sh.aim(ids)
+    self.start(ids, o)
 
 ## A cache for `ids` while the active one is in use: a sealed copy of the
 ## saved or live cache that shares the longest prefix with `ids`, cut back to
@@ -369,6 +468,13 @@ fn Engine.own_cache(self, ids List[int])(Cache, int)
 ## fed as a request alone is (`Stream.feed_alone`: the same passes and
 ## drafts); several share passes (`share_pass`).
 pub fn Engine.work(mut self, on_text fn(bytes) bool) List[Done]
+    self.work_linked(on_text, [])
+
+## `work` with the link to a helper on its own task (`link`, one or none;
+## `complete_linked`): a stream alone with `GenOpts.helper` drafts from it,
+## as `generate_after` does. Shared passes draft from no helper.
+pub fn Engine.work_linked(mut self, on_text fn(bytes) bool, link List[Shared]) List[Done]
+    self.fit_head(self.all_pick())
     self.feed_slices()
     mut done := self.advance_all(on_text)
     mut lives := self.live
@@ -377,7 +483,10 @@ pub fn Engine.work(mut self, on_text fn(bytes) bool) List[Done]
     if waiting.len() == 1
         i := waiting[0]
         mut c := lives[i].cache
-        lives[i].s.feed_alone(self.model, mut c)
+        # A helper on its own task drafts through the link; one in turn
+        # (`Helper.eng`) needs none.
+        lk := if lives[i].s.o.helper.ahead then link else List[Shared]()
+        lives[i].s.feed_with(self.model, mut c, lk)
         self.alone += 1
         lives[i].cache = c
         lives[i].waiting = false
@@ -403,7 +512,7 @@ fn Engine.feed_slices(mut self)
             continue
         n := p.len().min(PROMPT_SLICE)
         mut c := lives[i].cache
-        ls := feed(self.model, mut c, p[..n], false)
+        ls := feed(self.model, mut c, p[..n], lives[i].s.o.stepwise)
         lives[i].cache = c
         lives[i].pending = p[n..]
         if n == p.len()

@@ -1,0 +1,234 @@
+# The engine behind the window: `ail-llm serve` as a child process, driven by
+# commands on a channel, its output posted to the window's inbox. A second
+# worker runs `ail check` and `ail run` on code blocks, and `ail-llm info` on
+# models as they are added. Neither blocks the
+# window: `update` only sends commands and reads posted events.
+#
+# Commands are JSON lines:
+#   {"op": "start", "gen": G, "args": [..]}   (re)start the engine; G tags its events
+#   {"op": "ask", "line": REQUEST}             one request line for serve
+#   {"op": "stop"}                             end the engine
+#   {"op": "quit"}                             end the engine and this worker
+# Events are `external("engine", "G\tLINE")`, LINE one of serve's lines (token
+# pieces merged), {"pid": N} once started, {"error": TEXT} when it could not
+# start, {"log": TEXT} for each line serve writes to standard error, and
+# {"exit": true} when its output ends.
+use std.app
+
+fn post(inbox app.Inbox, gen int, line str)
+    inbox.post(app.external("engine", "{gen}\t{line}"))
+
+fn obj1(key str, v Json) str
+    mut r := Json.Obj([])
+    r.set(key, v)
+    r.to_text()
+
+## Runs engines one at a time until `quit`, or until the command channel closes.
+pub fn engine_loop(cmds Channel[str], inbox app.Inbox, exe str, ail str)
+    mut next := ""
+    while true
+        if next == ""
+            line := cmds.recv() else return
+            j := parse_json(line) else continue
+            op := j.text("op", "")
+            if op == "quit"
+                return
+            if op == "start"
+                next = line
+            continue
+        j := parse_json(next) else Json.Null
+        next = ""
+        gen := j.int("gen") else 0
+        arr := j.arr("args") else []
+        all := [a.as_str() else "" for a in arr]
+        cut := all.index_of(ENV_MARK) else all.len()
+        args := all[0..cut]
+        mut opts := proc.options()
+        for kv in all[(cut + 1).min(all.len())..]
+            parts := kv.split("=", 2)
+            if parts.len() == 2
+                opts.env[parts[0]] = parts[1]
+        # The checker gate runs the window's `ail` (gate.ail `find_ail`).
+        if args.contains("--gate") and ail != "" and not opts.env.contains("AIL_LLM_AIL")
+            opts.env["AIL_LLM_AIL"] = ail
+        mut prog := exe
+        if (opts.env.get(ACCEL_ENV) else "") == "1"
+            prog = accel_path(exe)
+            why := build_accel(exe, prog, ail, inbox, gen)
+            if why != ""
+                post(inbox, gen, obj1("error", Json.Str(why)))
+                continue
+        c := proc.start_with(prog, args, opts) else err
+            post(inbox, gen, obj1("error", Json.Str("cannot start {prog}: {err}")))
+            continue
+        post(inbox, gen, obj1("pid", Json.Num(c.pid.to_float())))
+        g := TaskGroup()
+        g.add(spawn pump_out(c.out, inbox, gen))
+        g.add(spawn pump_err(c.err, inbox, gen))
+        mut quit := false
+        while true
+            line := cmds.recv() else
+                quit = true
+                break
+            k := parse_json(line) else continue
+            op := k.text("op", "")
+            if op == "ask"
+                c.stdin.send("{k.text("line", "")}\n")
+            elif op == "start"
+                next = line
+                break
+            elif op == "stop"
+                break
+            elif op == "quit"
+                quit = true
+                break
+        _ := proc.kill(move c)
+        if quit
+            return
+
+## The accel build beside the engine `exe`: build/ail-llm-accel, or
+## build/ail-llm-accel.exe on Windows (run.sh and run.ps1 `--accel`).
+pub fn accel_path(exe str) str
+    if base := exe.strip_suffix(".exe")
+        return "{base}-accel.exe"
+    "{exe}-accel"
+
+## The last change of `p` in ms, 0 when it is not there.
+fn changed_ms(p str) int
+    m := fs.metadata(p) else return 0
+    m.modified_ms
+
+## Builds the accel engine `prog` from the sources beside `exe` (the checkout's
+## src/main.ail) when it is missing or older than `exe`, which run.sh keeps
+## built. "" when it is ready, else why not.
+fn build_accel(exe str, prog str, ail str, inbox app.Inbox, gen int) str
+    if changed_ms(prog) >= changed_ms(exe) and changed_ms(prog) > 0
+        return ""
+    if ail == ""
+        return "no ail command to build the accel engine: start the window with ./run.sh chat"
+    root := path.dir(path.dir(exe))
+    post(inbox, gen, obj1("log", Json.Str("building the accel engine, once (a few minutes)")))
+    cmd, args := ail_call(ail, ["build", "src/main.ail", "-o", prog])
+    mut opts := proc.options()
+    opts.cwd = root
+    opts.env["AIL_ACCEL"] = "1"
+    opts.timeout_ms = 1800000
+    r := proc.run_with(cmd, args, opts) else err
+        return "the accel engine did not build: {err}"
+    if r.status != 0 or not fs.exists(prog)
+        return "the accel engine did not build: {tidy(r.text(), "")}"
+    ""
+
+## A serve line's streamed piece: (request id text, piece), or none.
+fn piece_of(line str) (str, str)?
+    if not line.contains("\"token\"")
+        return none
+    j := parse_json(line) else return none
+    t := j.str("token")?
+    id := j.get("id")?
+    (id.to_text(), t)
+
+## Posts the engine's output. Pieces that arrive together go as one event, and
+## at most about 60 events a second, so a fast model does not flood the window.
+fn pump_out(out Channel[str], inbox app.Inbox, gen int)
+    while true
+        line := out.recv() else break
+        if p := piece_of(line)
+            idt, first := p
+            mut text := first
+            mut count := 1
+            mut held := ""
+            while more := out.try_recv()
+                if q := piece_of(more)
+                    qid, qt := q
+                    if qid == idt
+                        text = "{text}{qt}"
+                        count += 1
+                        continue
+                held = more
+                break
+            post(inbox, gen, "\{\"id\":{idt},\"n\":{count},\"token\":{Json.Str(text).to_text()}}")
+            if held != ""
+                post(inbox, gen, held)
+            time.sleep_ms(16)
+        else
+            post(inbox, gen, line)
+    post(inbox, gen, "\{\"exit\":true}")
+
+fn pump_err(err Channel[str], inbox app.Inbox, gen int)
+    for line in err
+        if line.trim() != ""
+            post(inbox, gen, obj1("log", Json.Str(line)))
+
+## Runs code jobs: {"key": K, "op": "check"|"run", "code": TEXT}, posting
+## `external("code", JSON)` with `key`, `op`, `ok` and `out` (the first lines
+## of what the tool printed).
+pub fn code_loop(jobs Channel[str], inbox app.Inbox, ail str, dir str, exe str)
+    for line in jobs
+        j := parse_json(line) else continue
+        key := j.text("key", "")
+        op := j.text("op", "check")
+        if op == "info"
+            inbox.post(app.external("info", model_info(exe, key)))
+            continue
+        file := "{dir}/snippet.ail"
+        mut ok := false
+        mut out := ""
+        if ail == ""
+            out = "no ail command: start the window with ./run.sh chat"
+        elif write_ok(dir, file, j.text("code", ""))
+            args := if op == "run" then ["run", file] else ["check", "--no-tests", file]
+            cmd, all := ail_call(ail, args)
+            if r := proc.run(cmd, all, none, 20000)
+                ok = r.status == 0
+                out = r.text()
+            else err
+                out = "{err}"
+        else
+            out = "cannot write {file}"
+        mut r := Json.Obj([])
+        r.set("key", Json.Str(key))
+        r.set("op", Json.Str(op))
+        r.set("ok", Json.Bool(ok))
+        r.set("out", Json.Str(tidy(out, file)))
+        inbox.post(app.external("code", r.to_text()))
+
+## `ail-llm info` on model `p` (main.ail): its JSON line with `path` added, or
+## one with `path` and `error`.
+fn model_info(exe str, p str) str
+    mut j := Json.Obj([])
+    if r := proc.run(exe, ["info", p], none, 30000)
+        if r.status == 0
+            j = parse_json(r.out.trim()) else Json.Obj([])
+        else
+            j.set("error", Json.Str(r.err.trim()))
+    else err
+        j.set("error", Json.Str("{err}"))
+    j.set("path", Json.Str(p))
+    j.to_text()
+
+## The command and arguments that run `ail` with `args`: on Windows the
+## `ail` command is AIL's ail.ps1, which PowerShell runs.
+fn ail_call(ail str, args List[str]) (str, List[str])
+    if ail.to_lower().ends_with(".ps1")
+        return ("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ail].concat(args))
+    (ail, args)
+
+fn write_ok(dir str, file str, text str) bool
+    fs.make_dir(dir) else return false
+    fs.write_text(file, text) else return false
+    true
+
+## A tool's output for the window: the temp file's path shortened, at most 12
+## lines.
+fn tidy(out str, file str) str
+    lines := out.replace(file, "snippet.ail").trim_end().lines()
+    if lines.len() <= 12
+        return lines.join("\n")
+    "{lines[0..12].join("\n")}\n…"
+
+## Posts `external("tick", "")` every `ms` until `stop` holds 1.
+pub fn ticker(inbox app.Inbox, stop Mutex[int], ms int)
+    while stop.get() == 0
+        time.sleep_ms(ms)
+        inbox.post(app.external("tick", ""))
