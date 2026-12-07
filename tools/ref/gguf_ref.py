@@ -279,7 +279,10 @@ class GModel(Model):
             if factor and factor != 1.0 and g("rope.scaling.type") != "yarn":
                 self.inv = self.inv / factor
         self.inv_swa = None
-        if arch == "gemma3" or g("rope.freq_base_swa") is not None:
+        self.swa_plain = False
+        # OLMo 2/3, Cohere 2 and EXAONE 4 rotate their window layers with the global base.
+        swa_global = arch in ("olmo2", "cohere2", "exaone4")
+        if not swa_global and (arch == "gemma3" or g("rope.freq_base_swa") is not None):
             self.inv_swa = 1.0 / (g("rope.freq_base_swa", 10000.0) ** ar)
         factor = g("rope.scaling.factor", 0.0)
         if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
@@ -291,8 +294,12 @@ class GModel(Model):
             hi = min(self.n_rot - 1.0, np.ceil(corr(g("rope.scaling.yarn_beta_slow", 1.0))))
             ramp = 1.0 - np.clip((np.arange(half) - lo) / max(0.001, hi - lo), 0.0, 1.0)
             mix = (1.0 / factor) * (1.0 - ramp) + ramp
+            if arch == "olmo2" and swa:
+                # OLMo 3: plain RoPE on the window layers, no YaRN frequencies or magnitude.
+                self.inv_swa = self.inv.copy()
+                self.swa_plain = True
             self.inv = self.inv * mix
-            if self.inv_swa is not None:
+            if self.inv_swa is not None and not self.swa_plain:
                 self.inv_swa = self.inv_swa * mix
             ms = 1.0 + 0.1 * np.log(factor)
             raw = g("rope.scaling.yarn_log_multiplier", 0.0)
@@ -300,6 +307,8 @@ class GModel(Model):
                 ms = 1.0
             elif raw:
                 ms = (1.0 + 0.1 * np.log(factor)) / (1.0 + 0.1 * raw * np.log(factor))
+            if arch == "olmo2" and g("rope.scaling.attn_factor", 1.0) != 1.0:
+                ms = 1.0  # OLMo 3's files: the attention factor is the whole magnitude (llama.cpp's olmo2)
             self.mscale = ms * g("rope.scaling.attn_factor", 1.0)
         self.embed = get("token_embd.weight" if "token_embd.weight" in t else "output.weight")
         self.head = get("output.weight") if "output.weight" in t else self.embed
@@ -566,9 +575,10 @@ class GModel(Model):
                 a = gt / (1.0 + np.exp(-gt)) * u
         return L["down_proj"] @ a + L["down_proj.b"]
 
-    def rope_at(self, x, pos, inv):
+    def rope_at(self, x, pos, inv, ms=None):
         ang = pos * inv
-        c, s = np.cos(ang) * self.mscale, np.sin(ang) * self.mscale
+        ms = self.mscale if ms is None else ms
+        c, s = np.cos(ang) * ms, np.sin(ang) * ms
         nr = self.n_rot
         out = x.copy()
         if self.rope_norm:
@@ -600,14 +610,15 @@ class GModel(Model):
             q = q.reshape(self.n_heads, self.hd) if self.qk_after else q
             k = k.reshape(self.n_kv, self.hd) if self.qk_after else k
             inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
+            ms = 1.0 if (self.swa[i] and self.swa_plain) else None
             if self.qk_after and self.rope_on[i]:
-                q = self.rope_at(q, pos, inv)
-                k = self.rope_at(k, pos, inv)
+                q = self.rope_at(q, pos, inv, ms)
+                k = self.rope_at(k, pos, inv, ms)
             q = self.qk_norm(q.reshape(-1), L["qn"], self.n_heads)
             k = self.qk_norm(k.reshape(-1), L["kn"], self.n_kv)
             if not self.qk_after and self.rope_on[i]:
-                q = self.rope_at(q, pos, inv)
-                k = self.rope_at(k, pos, inv)
+                q = self.rope_at(q, pos, inv, ms)
+                k = self.rope_at(k, pos, inv, ms)
             self.k[i].append(k)
             self.v[i].append(v)
             K = np.stack(self.k[i])
