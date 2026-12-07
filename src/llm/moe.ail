@@ -19,6 +19,8 @@ pub GATE_SOFTMAX_WEIGHT := 3
 ## (`ggml_swiglu_oai`, alpha 1.702, limit 7).
 pub MOE_SILU := 0
 pub MOE_OAI := 1
+## ReGLU, `relu(gate) * up` (SmallThinker's experts).
+pub MOE_RELU := 2
 
 ## The router: `rows` (experts) by `cols` floats read in place (F32 or F16,
 ## `dtype`) from `off`, or a quantized matrix (`q`); `bias` added to its
@@ -63,6 +65,15 @@ pub struct Moe
     ## product with the input (Qwen2-MoE's `ffn_gate_inp_shexp`); empty for
     ## none.
     sh_inp List[float]
+    ## The router reads the layer's input, before the attention
+    ## (SmallThinker), not the MLP's normed input.
+    router_raw bool = false
+    ## Group-limited routing (DeepSeek V3's `n_group`, `topk_group`): the
+    ## experts in `groups` equal groups, each scored by its two best
+    ## selection probabilities, and only the `groups_used` best groups'
+    ## experts may be picked; 0 for no groups.
+    groups int = 0
+    groups_used int = 0
 
 ## Whether `l` is a mixture-of-experts layer.
 fn has_moe(l Layer) bool
@@ -145,7 +156,7 @@ fn moe_pick(mo Moe, lg List[float])(List[int], List[float])
         probs[e] + mo.sel_bias[e]
         for e in 0..probs.len()
     ]
-    ids := expert_top_k(sel, mo.used)
+    ids := expert_top_k(group_mask(mo, sel), mo.used)
     mut w := [probs[e] for e in ids]
     if mo.gating == GATE_SOFTMAX_WEIGHT
         w = softmax_of(w)
@@ -161,10 +172,31 @@ fn moe_pick(mo Moe, lg List[float])(List[int], List[float])
         w = [a * mo.scale for a in w]
     (ids, w)
 
+## The selection scores `sel` with the experts outside the best groups at
+## minus infinity (llama.cpp's group-limited routing, `Moe.groups`): a
+## group's score is the sum of its two best, ties to the first group.
+fn group_mask(mo Moe, sel List[float]) List[float]
+    if mo.groups < 2
+        return sel
+    per := sel.len() / mo.groups
+    scores := [group_score(sel[gi * per..(gi + 1) * per]) for gi in 0..mo.groups]
+    keep := expert_top_k(scores, mo.groups_used)
+    neg := -(1.0 / 0.0)
+    [if keep.contains(e / per) then sel[e] else neg for e in 0..sel.len()]
+
+fn group_score(xs List[float]) float
+    top := expert_top_k(xs, 2.min(xs.len()))
+    mut s := 0.0
+    for e in top
+        s += xs[e]
+    s
+
 ## The activation of an expert's gate `g` and up `u`.
 fn moe_act(mo Moe, g List[float], u List[float]) List[float]
     if mo.act == MOE_SILU
         return g.silu_mul(u, 0, g.len())
+    if mo.act == MOE_RELU
+        return [(if g[i] > 0.0 then g[i] else 0.0) * u[i] for i in 0..g.len()]
     mut out := List[float]()
     for i in 0..g.len()
         x := if g[i] > 7.0 then 7.0 else g[i]
@@ -172,10 +204,11 @@ fn moe_act(mo Moe, g List[float], u List[float]) List[float]
         out.push(x / (1.0 + (-1.702 * x).exp()) * (y + 1.0))
     out
 
-## The mixture-of-experts MLP of one token's normed input `x`: `dim`
+## The mixture-of-experts MLP of one token's normed input `x` (`x0` the
+## layer's input, which the router reads where `Moe.router_raw`): `dim`
 ## numbers to add to the residual.
-pub fn moe_fwd(m Model, mo Moe, x List[float]) List[float]
-    ids, w := moe_pick(mo, router_logits(m, mo.router, x))
+pub fn moe_fwd(m Model, mo Moe, x List[float], x0 List[float]) List[float]
+    ids, w := moe_pick(mo, router_logits(m, mo.router, if mo.router_raw then x0 else x))
     k := ids.len()
     sh := mo.sh.len() == 3
     # Every picked expert's gate and up, and the shared expert's, in one
@@ -229,11 +262,17 @@ fn matvecs_each(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) Li
     steps := (total + rs - 1) / rs
     split_1([gstack_rows(d, ms, bf, i * rs, total.min((i + 1) * rs), ps) par for i in 0..steps], ms)
 
-## The MLP of a pass's tokens (`layer_fwd_multi`): each token's experts as
-## `moe_fwd` runs them alone, else the dense forms.
-fn mlp_tokens(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List[float]]
+## The MLP of a pass's tokens (`layer_fwd_multi`; `xs` their layer inputs):
+## each token's experts as `moe_fwd` runs them alone, else the dense forms.
+fn mlp_tokens(
+    m Model,
+    l Layer,
+    h2 List[List[float]],
+    xs List[List[float]],
+    mut ns List[int],
+) List[List[float]]
     if mo := l.moe
-        return [moe_fwd(m, mo, h) for h in h2]
+        return [moe_fwd(m, mo, h2[j], xs[j]) for j in 0..h2.len()]
     if l.gated and mlp_k_ok(l, h2.len()) and m.cfg.act == ACT_SILU
         return mlp_k(m, l, h2, mut ns)
     mlp_split(m, l, h2, mut ns)
@@ -247,17 +286,37 @@ OSS_ARCHS := ["gpt-oss", "openai-moe"]
 fn moe_gating(g Gguf, arch str) int ! Fail
     if OSS_ARCHS.contains(arch)
         return GATE_SOFTMAX_WEIGHT
+    if MOE_SOFTMAX_ARCHS.contains(arch)
+        return GATE_SOFTMAX
     if v := g.meta.get("{arch}.expert_gating_func")
         if v.i == GATE_SOFTMAX or v.i == GATE_SIGMOID or v.i == GATE_SOFTMAX_WEIGHT
             return v.i
         if v.i != 0
             return Fail(msg: "expert gating function {v.i} is not supported yet")
+    if MOE_SIGMOID_ARCHS.contains(arch)
+        return GATE_SIGMOID
     GATE_SOFTMAX
+
+## Architectures whose graph always weighs by softmax, whatever the file
+## says, and those that default to the sigmoid where it says nothing
+## (llama.cpp).
+MOE_SOFTMAX_ARCHS := ["deepseek", "ernie4_5-moe", "bailingmoe", "hunyuan-moe", "phimoe"]
+MOE_SIGMOID_ARCHS := ["afmoe", "minicpm5_moe", "glm4moe"]
 
 ## Whether the picked experts' weights are divided by their sum: llama.cpp
 ## does it for these architectures always, for others where the file's
 ## `expert_weights_norm` says so.
-MOE_NORM_ARCHS := ["qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3"]
+MOE_NORM_ARCHS := [
+    "qwen3moe",
+    "llama",
+    "granitemoe",
+    "granitemoeshared",
+    "mistral3",
+    "smallthinker",
+    "ernie4_5-moe",
+    "hunyuan-moe",
+    "phimoe",
+]
 
 fn moe_norm(g Gguf, arch str) bool
     if MOE_NORM_ARCHS.contains(arch)
@@ -265,6 +324,14 @@ fn moe_norm(g Gguf, arch str) bool
     if v := g.meta.get("{arch}.expert_weights_norm")
         return v.i != 0
     false
+
+## The experts' activation of architecture `arch` (llama.cpp's `type_op`).
+fn moe_act_of(arch str) int
+    if OSS_ARCHS.contains(arch)
+        return MOE_OAI
+    if arch == "smallthinker"
+        return MOE_RELU
+    MOE_SILU
 
 ## A per-layer integer of the metadata: an array's element `i`, or the one
 ## value for all.
@@ -338,8 +405,11 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, dim int) Moe ! Fail
         gating: moe_gating(g, arch)?,
         norm: moe_norm(g, arch),
         scale: meta_float(g, "{arch}.expert_weights_scale", 0.0),
-        act: if OSS_ARCHS.contains(arch) then MOE_OAI else MOE_SILU,
+        act: moe_act_of(arch),
         sel_bias: gvec_opt(d, g, "{p}.exp_probs_b.bias")?,
         sh: sh,
         sh_inp: gvec_opt(d, g, "{p}.ffn_gate_inp_shexp.weight")?,
+        router_raw: arch == "smallthinker",
+        groups: if v := g.meta.get("{arch}.expert_group_count") then v.i else 0,
+        groups_used: if v := g.meta.get("{arch}.expert_group_used_count") then v.i else 0,
     )

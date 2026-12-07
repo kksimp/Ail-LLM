@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""A tiny random GGUF file of a mixture-of-experts architecture, for checking the graph
+(tools/check.py, and against llama.cpp) where every real checkpoint is too big for the
+machine. Its weights are random F32 numbers and its text is noise; only the arithmetic is
+being checked. The tokenizer is copied from another GGUF file's metadata.
+
+    tools/tiny_gguf.py ARCH OUT.gguf VOCAB_FROM.gguf [--seed N]
+
+Needs numpy and llama.cpp's gguf-py (GGUF_PY names its directory, default
+../llama.cpp/gguf-py). ARCH is one of the keys of SPECS below.
+"""
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.environ.get("GGUF_PY", os.path.join(os.path.dirname(__file__), "..", "..", "llama.cpp", "gguf-py")))
+import gguf  # noqa: E402
+
+# Common sizes: 64 wide, 4 query heads of 16 and 2 key heads, 4 layers, 8 experts of 32
+# of which 2 are used, a shared expert of 32, a dense MLP of 96.
+BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn_exp=32, ffn_sh=32,
+            lead=1, shared=1, rope=16, qk_norm=False, probs_b=False, gating=0, norm=None, scale=0.0,
+            groups=0, groups_used=0, qkv_fused=False, qkv_bias=False, o_bias=False, att_gate=False,
+            post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
+            head_bias=False, mla=False)
+
+SPECS = {
+    "deepseek": dict(scale=1.5),
+    "ernie4_5-moe": dict(probs_b=True, extra={"interleave_moe_layer_step": 1}, o_bias=True),
+    "bailingmoe": dict(norm=True, scale=1.0, qkv_fused=True, lead=0),
+    "bailingmoe2": dict(qk_norm=True, probs_b=True, gating=2, norm=True, scale=2.5, groups=4, groups_used=2,
+                        qkv_fused=True, rope=8),
+    "dots1": dict(qk_norm=True, probs_b=True, gating=2, norm=True, scale=2.5),
+    "hunyuan-moe": dict(qk_norm=True, lead=0),
+    "exaone-moe": dict(qk_norm=True, probs_b=True, gating=2, norm=True, scale=2.5, swa=8,
+                       extra={"attention.sliding_window_pattern": 4}),
+    "glm4moe": dict(qkv_bias=True, probs_b=True, gating=2, norm=True, scale=2.5, post_attn_norm=True, rope=8),
+    "minicpm5_moe": dict(att_gate=True, probs_b=True, gating=2, norm=True, scale=2.5),
+    # DeepSeek 2/3's latent attention in the absorbed form (attn_k_b, attn_v_b): a query
+    # latent of 32, a key and value latent of 32, heads of 16 + 8 rotating, values of 16.
+    "deepseek2": dict(mla=True, probs_b=True, gating=2, norm=True, scale=2.5, groups=4, groups_used=2, rope=8),
+    "phimoe": dict(lead=0, shared=0, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
+}
+
+
+def main():
+    arch, out, vocab_from = sys.argv[1], sys.argv[2], sys.argv[3]
+    seed = int(sys.argv[sys.argv.index("--seed") + 1]) if "--seed" in sys.argv else 1
+    s = dict(BASE)
+    s.update(SPECS[arch])
+    rng = np.random.default_rng(seed)
+    src = gguf.GGUFReader(vocab_from)
+    vocab = len(src.fields["tokenizer.ggml.tokens"].data)
+    w = gguf.GGUFWriter(out, arch)
+    dim, nh, nkv, hd, nl = s["dim"], s["heads"], s["kv"], s["hd"], s["layers"]
+    k = lambda name, v: w.add_key_value(f"{arch}.{name}", v, kind(v))
+    k("context_length", 4096)
+    k("embedding_length", dim)
+    k("block_count", nl)
+    k("feed_forward_length", s["ffn"])
+    k("attention.head_count", nh)
+    q_rank, kv_rank, nope, rope = 32, 32, hd, s["rope"]
+    if s["mla"]:
+        k("attention.key_length", kv_rank + rope)
+        k("attention.value_length", kv_rank)
+        k("attention.key_length_mla", nope + rope)
+        k("attention.value_length_mla", hd)
+        k("attention.q_lora_rank", q_rank)
+        k("attention.kv_lora_rank", kv_rank)
+        nkv = 1
+    else:
+        k("attention.key_length", hd)
+        k("attention.value_length", hd)
+    k("attention.head_count_kv", nkv)
+    k("attention.layer_norm_rms_epsilon", 1e-6)
+    k("rope.freq_base", 10000.0)
+    k("rope.dimension_count", s["rope"])
+    k("expert_count", s["n_exp"])
+    k("expert_used_count", s["used"])
+    k("expert_feed_forward_length", s["ffn_exp"])
+    if s["shared"]:
+        k("expert_shared_count", s["shared"])
+        k("expert_shared_feed_forward_length", s["ffn_sh"])
+    k("leading_dense_block_count", s["lead"])
+    if s["gating"]:
+        k("expert_gating_func", s["gating"])
+    if s["norm"] is not None:
+        k("expert_weights_norm", s["norm"])
+    if s["scale"]:
+        k("expert_weights_scale", s["scale"])
+    if s["groups"]:
+        k("expert_group_count", s["groups"])
+        k("expert_group_used_count", s["groups_used"])
+    if s["swa"]:
+        k("attention.sliding_window", s["swa"])
+    for name, v in s["extra"].items():
+        k(name, v)
+    for name, f in src.fields.items():
+        if name.startswith("tokenizer."):
+            v = f.contents()
+            if f.types[0] == gguf.GGUFValueType.ARRAY:
+                w.add_key_value(name, v, gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
+            else:
+                w.add_key_value(name, v, f.types[0])
+
+    def t(name, *shape, sd=None, one=False):
+        if one:
+            a = 1.0 + 0.1 * rng.standard_normal(shape)
+        else:
+            a = rng.standard_normal(shape) * (sd if sd is not None else 1.0 / np.sqrt(shape[-1]))
+        w.add_tensor(name, a.astype(np.float32))
+
+    t("token_embd.weight", vocab, dim, sd=1.0)
+    t("output_norm.weight", dim, one=True)
+    if s["norm_bias"]:
+        t("output_norm.bias", dim, sd=0.1)
+    # A head of large weights, so that the top two logits are far apart.
+    t("output.weight", vocab, dim, sd=0.6)
+    if s["head_bias"]:
+        t("output.bias", vocab, sd=0.5)
+    nq, nk = nh * hd, nkv * hd
+    for i in range(nl):
+        p = f"blk.{i}"
+        t(f"{p}.attn_norm.weight", dim, one=True)
+        if s["norm_bias"]:
+            t(f"{p}.attn_norm.bias", dim, sd=0.1)
+        if s["mla"]:
+            t(f"{p}.attn_q_a.weight", q_rank, dim)
+            t(f"{p}.attn_q_a_norm.weight", q_rank, one=True)
+            t(f"{p}.attn_q_b.weight", nh * (nope + rope), q_rank)
+            t(f"{p}.attn_kv_a_mqa.weight", kv_rank + rope, dim)
+            t(f"{p}.attn_kv_a_norm.weight", kv_rank, one=True)
+            t(f"{p}.attn_k_b.weight", nh, kv_rank, nope)
+            t(f"{p}.attn_v_b.weight", nh, hd, kv_rank)
+        elif s["qkv_fused"]:
+            t(f"{p}.attn_qkv.weight", nq + 2 * nk, dim)
+        else:
+            t(f"{p}.attn_q.weight", nq, dim)
+            t(f"{p}.attn_k.weight", nk, dim)
+            t(f"{p}.attn_v.weight", nk, dim)
+            if s["qkv_bias"]:
+                t(f"{p}.attn_q.bias", nq, sd=0.2)
+                t(f"{p}.attn_k.bias", nk, sd=0.2)
+                t(f"{p}.attn_v.bias", nk, sd=0.2)
+        t(f"{p}.attn_output.weight", dim, nq)
+        if s["o_bias"]:
+            t(f"{p}.attn_output.bias", dim, sd=0.2)
+        if s["qk_norm"]:
+            t(f"{p}.attn_q_norm.weight", hd, one=True)
+            t(f"{p}.attn_k_norm.weight", hd, one=True)
+        if s["att_gate"]:
+            t(f"{p}.attn_gate.weight", nq, dim)
+        if s["post_attn_norm"]:
+            t(f"{p}.post_attention_norm.weight", dim, one=True)
+        else:
+            t(f"{p}.ffn_norm.weight", dim, one=True)
+            if s["norm_bias"]:
+                t(f"{p}.ffn_norm.bias", dim, sd=0.1)
+        if i < s["lead"]:
+            t(f"{p}.ffn_gate.weight", s["ffn"], dim)
+            t(f"{p}.ffn_up.weight", s["ffn"], dim)
+            t(f"{p}.ffn_down.weight", dim, s["ffn"])
+            continue
+        ne, fe = s["n_exp"], s["ffn_exp"]
+        # A router of large weights, so that the picks are not near ties.
+        t(f"{p}.ffn_gate_inp.weight", ne, dim, sd=0.5)
+        if s["probs_b"]:
+            t(f"{p}.exp_probs_b.bias", ne, sd=0.1)
+        t(f"{p}.ffn_gate_exps.weight", ne, fe, dim)
+        t(f"{p}.ffn_up_exps.weight", ne, fe, dim)
+        t(f"{p}.ffn_down_exps.weight", ne, dim, fe)
+        if s["shared"]:
+            fs = s["ffn_sh"] * s["shared"]
+            t(f"{p}.ffn_gate_shexp.weight", fs, dim)
+            t(f"{p}.ffn_up_shexp.weight", fs, dim)
+            t(f"{p}.ffn_down_shexp.weight", dim, fs)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def kind(v):
+    if isinstance(v, bool):
+        return gguf.GGUFValueType.BOOL
+    if isinstance(v, int):
+        return gguf.GGUFValueType.UINT32
+    if isinstance(v, float):
+        return gguf.GGUFValueType.FLOAT32
+    return gguf.GGUFValueType.STRING
+
+
+if __name__ == "__main__":
+    main()
