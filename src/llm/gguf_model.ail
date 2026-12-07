@@ -232,6 +232,7 @@ ARCHS := [
     "gpt-oss",
     "openai-moe",
     "deepseek2",
+    "openelm",
 ]
 
 ## Architectures whose norms are LayerNorm (`Config.norm_ln`, llama.cpp's
@@ -428,14 +429,22 @@ pub fn load_gguf(path str) Model ! Fail
     if not ARCHS.contains(arch)
         return Fail(msg: "{path}: architecture {arch} is not supported yet ({ARCHS.join(", ")} are)")
     dim := meta_int(g, "{arch}.embedding_length")?
-    heads := meta_int(g, "{arch}.attention.head_count")?
     # The last `nextn_predict_layers` blocks are multi-token prediction
     # heads (GLM 4.5 and the like) that llama.cpp's graph leaves out.
     n_layers := meta_int(
         g,
         "{arch}.block_count",
     )? - (if nx := g.meta.get("{arch}.nextn_predict_layers") then nx.i else 0)
-    hd := if k := g.meta.get("{arch}.attention.key_length") then k.i else dim / heads
+    # Head counts and MLP widths may be per layer (vheads.ail).
+    hl := meta_layers(d, g, "{arch}.attention.head_count", n_layers, [])?
+    if hl.is_empty()
+        return Fail(msg: "the GGUF metadata has no {arch}.attention.head_count")
+    kvl := meta_layers(d, g, "{arch}.attention.head_count_kv", n_layers, hl)?
+    vheads := hl.any(|x| x != hl[0]) or kvl.any(|x| x != kvl[0])
+    if vheads and (hl.any(|x| x == 0) or kvl.any(|x| x == 0) or [i for i in 0..n_layers].any(|i| hl[i] % kvl[i] != 0))
+        return Fail(msg: "{path}: layers without attention or with uneven head groups are not supported yet")
+    heads := hl.max() else 0
+    hd := if k := g.meta.get("{arch}.attention.key_length") then k.i else dim / hl[0]
     # Latent attention (mla.ail) has values narrower than its keys.
     mla := g.tensors.contains("blk.0.attn_kv_a_mqa.weight")
         or g.tensors.contains("blk.1.attn_kv_a_mqa.weight")
@@ -447,15 +456,13 @@ pub fn load_gguf(path str) Model ! Fail
     if n_rot > hd or n_rot % 2 != 0
         return Fail(msg: "{path}: a rotation of {n_rot} of {hd} features a head")
     # A mixture of experts may have no dense width: its experts' then.
-    ffn := if f := g.meta.get("{arch}.feed_forward_length") then f.i else meta_int(
-        g,
-        "{arch}.expert_feed_forward_length",
-    )?
+    ffl := meta_layers(d, g, "{arch}.feed_forward_length", n_layers, [])?
+    ffn := if ffl.is_empty() then meta_int(g, "{arch}.expert_feed_forward_length")? else ffl[0]
+    if ffl.any(|x| x == 0)
+        return Fail(msg: "{path}: layers without an MLP are not supported yet")
     # Latent attention runs as one key and value head a query head.
-    mut n_kv := heads
-    if k := g.meta.get("{arch}.attention.head_count_kv")
-        n_kv = k.i
-    if mla
+    mut n_kv := kvl[0]
+    if mla or vheads
         n_kv = heads
     gemma := arch == "gemma" or arch == "gemma2" or arch == "gemma3"
     # The sliding window and the layers that use it.
@@ -495,7 +502,7 @@ pub fn load_gguf(path str) Model ! Fail
             lv = a.kv_b
             lmla = a
         else
-            qkv := gqkv(d, g, p, heads * hd, n_kv * hd)?
+            qkv := gqkv(d, g, p, hl[i] * hd, kvl[i] * hd)?
             lq = qkv.0
             lk = qkv.1
             lv = qkv.2
@@ -512,7 +519,7 @@ pub fn load_gguf(path str) Model ! Fail
             lu = expert_up(e, 0)
             ld = expert_down(e, 0)
         else
-            gu := ggate_up(d, g, p, ffn)?
+            gu := ggate_up(d, g, p, if ffl.is_empty() then ffn else ffl[i])?
             lg = gu.0
             lu = gu.1
             ld = glin(d, g, "{p}.ffn_down")?
@@ -538,7 +545,9 @@ pub fn load_gguf(path str) Model ! Fail
             ln1b: gvec_opt(d, g, "{p}.attn_norm.bias")?,
             ln2b: gvec_opt(d, g, "{n2}.bias")?,
             qk_each: (if t := g.tensors.get("{p}.attn_q_norm.weight") then t.shape.len() == 2 else false),
-            gated: g.tensors.contains("{p}.ffn_gate.weight") or lu.rows != ffn or lg.woff != lu.woff,
+            gated: g.tensors.contains("{p}.ffn_gate.weight")
+                or lu.rows != (if ffl.is_empty() then ffn else ffl[i])
+                or lg.woff != lu.woff,
             qn: gvec_opt(d, g, "{p}.attn_q_norm.weight")?,
             kn: gvec_opt(d, g, "{p}.attn_k_norm.weight")?,
             post1: gvec_opt(d, g, p1)?,
@@ -548,6 +557,8 @@ pub fn load_gguf(path str) Model ! Fail
             moe: mo,
             sinks: gvec_opt(d, g, "{p}.attn_sinks.weight")?,
             mla: lmla,
+            nh: if vheads then hl[i] else 0,
+            nkv: if vheads then kvl[i] else 0,
         ))
     # CodeShell's files may keep only `output` for both.
     embed := glin(d, g, if g.tensors.contains("token_embd.weight") then "token_embd" else "output")?

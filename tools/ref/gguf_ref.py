@@ -46,8 +46,14 @@ def read_gguf(path):
                 for _ in range(n):
                     at[0] += 8 + struct.unpack_from("<Q", data, at[0])[0]
                 return None
-            at[0] += n * struct.calcsize("<" + SCALAR[et])
-            return None
+            sz = struct.calcsize("<" + SCALAR[et])
+            if et in (6, 12, 7):
+                at[0] += n * sz
+                return None
+            # Integer arrays (per-layer head counts and widths: OpenELM, DeciLM).
+            vals = list(struct.unpack_from(f"<{n}{SCALAR[et]}", data, at[0]))
+            at[0] += n * sz
+            return vals
         return take(SCALAR[t])
 
     if bytes(data[:4]) != b"GGUF":
@@ -213,10 +219,15 @@ class GModel(Model):
         eos = [meta.get(k, -1) for k in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"]]
         self.cfg = {"eos_token_id": eos}
         self.n_layers = g("block_count") - g("nextn_predict_layers", 0)
-        self.n_heads = g("attention.head_count")
-        self.n_kv = g("attention.head_count_kv", self.n_heads)
+        # Head counts and MLP widths may be per layer (OpenELM, DeciLM): lists.
+        per = lambda v: list(v) if isinstance(v, list) else [v] * self.n_layers
+        self.nh_l = per(g("attention.head_count"))
+        self.nkv_l = per(g("attention.head_count_kv", self.nh_l))
+        self.ffn_l = per(g("feed_forward_length"))
+        self.n_heads = max(self.nh_l)
+        self.n_kv = max(self.nkv_l)
         self.dim = g("embedding_length")
-        self.hd = g("attention.key_length", self.dim // self.n_heads)
+        self.hd = g("attention.key_length", self.dim // self.nh_l[0])
         self.eps = g("attention.layer_norm_rms_epsilon", g("attention.layer_norm_epsilon", 1e-6))
         self.ln = arch in LN_ARCHS
         self.alibi = g("attention.max_alibi_bias",
@@ -306,8 +317,8 @@ class GModel(Model):
         names = {"q_proj": "attn_q", "k_proj": "attn_k", "v_proj": "attn_v", "o_proj": "attn_output",
                  "gate_proj": "ffn_gate", "up_proj": "ffn_up", "down_proj": "ffn_down"}
         self.layers = []
-        nq, nk, ffn = self.n_heads * self.hd, self.n_kv * self.hd, g("feed_forward_length")
         for i in range(self.n_layers):
+            nq, nk, ffn = self.nh_l[i] * self.hd, self.nkv_l[i] * self.hd, self.ffn_l[i]
             L = {ours: get(f"blk.{i}.{theirs}.weight") for ours, theirs in names.items()
                  if f"blk.{i}.{theirs}.weight" in t}
             if f"blk.{i}.attn_qkv.weight" in t:
@@ -348,6 +359,7 @@ class GModel(Model):
             L["post1"] = None if oss or n2 == "post_attention_norm" else opt(f"blk.{i}.post_attention_norm.weight")
             L["sinks"] = opt(f"blk.{i}.attn_sinks.weight")
             L["mla"] = None
+            L["nh"], L["nkv"] = self.nh_l[i], self.nkv_l[i]
             if f"blk.{i}.attn_kv_a_mqa.weight" in t:
                 p = f"blk.{i}"
                 M = {"rank": g("attention.kv_lora_rank"), "rope": self.n_rot, "vd": g("attention.value_length")}
@@ -374,6 +386,8 @@ class GModel(Model):
             # Latent attention: one key and value head a query head, scores scaled by
             # mscale squared (llama.cpp's deepseek2 graph).
             self.n_kv = self.n_heads
+            for L in self.layers:
+                L["nkv"] = L["nh"]
             msc = g("rope.scaling.attn_factor", 1.0)
             factor = g("rope.scaling.factor", 0.0)
             if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
@@ -590,21 +604,22 @@ class GModel(Model):
             x = self.norm(x, *self.embd_norm)
         for i, L in enumerate(self.layers):
             h = self.norm(x, L["ln1"], L["ln1b"]) if L["ln1"] is not None or self.ln else x
+            nh, nkv = L["nh"], L["nkv"]
             clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
             if L["mla"] is not None:
                 q, k, v = self.mla_qkv(L["mla"], h)
             else:
                 q = clip(L["q_proj"] @ h + L["q_proj.b"])
                 k = clip(L["k_proj"] @ h + L["k_proj.b"])
-                v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
-            q = q.reshape(self.n_heads, self.hd) if self.qk_after else q
-            k = k.reshape(self.n_kv, self.hd) if self.qk_after else k
+                v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(nkv, self.hd)
+            q = q.reshape(nh, self.hd) if self.qk_after else q
+            k = k.reshape(nkv, self.hd) if self.qk_after else k
             inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
             if self.qk_after and self.rope_on[i]:
                 q = self.rope_at(q, pos, inv)
                 k = self.rope_at(k, pos, inv)
-            q = self.qk_norm(q.reshape(-1), L["qn"], self.n_heads)
-            k = self.qk_norm(k.reshape(-1), L["kn"], self.n_kv)
+            q = self.qk_norm(q.reshape(-1), L["qn"], nh)
+            k = self.qk_norm(k.reshape(-1), L["kn"], nkv)
             if not self.qk_after and self.rope_on[i]:
                 q = self.rope_at(q, pos, inv)
                 k = self.rope_at(k, pos, inv)
@@ -613,9 +628,9 @@ class GModel(Model):
             K = np.stack(self.k[i])
             V = np.stack(self.v[i])
             start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
-            rep = self.n_heads // self.n_kv
-            out = np.empty((self.n_heads, self.hd))
-            for hh in range(self.n_heads):
+            rep = nh // nkv
+            out = np.empty((nh, self.hd))
+            for hh in range(nh):
                 kv = hh // rep
                 sc = K[start:, kv, :] @ q[hh] * self.scale
                 if self.alibi:
