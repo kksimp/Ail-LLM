@@ -5,7 +5,7 @@ float32 as the format defines it, then the same forward pass in float64.
     gguf_ref.py FILE.gguf "ID ID ..." [N]
 
 The prompt is given as token ids (`ail-llm tokenize FILE.gguf PROMPT_FILE`);
-the output has ref.py's lines. Formats: F32, F16, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K.
+the output has ref.py's lines. Formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, MXFP4, IQ4_NL, IQ4_XS.
 """
 import os
 import struct
@@ -16,8 +16,8 @@ import numpy as np
 from ref import Model
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 30: "BF16", 39: "MXFP4"}
-BLOCK = {"MXFP4": (32, 17), "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 39: "MXFP4"}
+BLOCK = {"MXFP4": (32, 17), "IQ4_NL": (32, 18), "IQ4_XS": (256, 136), "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
          "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176)}
 
 
@@ -103,6 +103,25 @@ def dequant(data, info):
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
         q = np.concatenate([b[:, 2:] & 15, b[:, 2:] >> 4], axis=1).astype(np.float32) - 8.0
         return (q * d).reshape(shape)
+    if kind == "IQ4_NL":
+        # Q4_0's layout, each nibble an index into llama.cpp's kvalues_iq4nl.
+        kv = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
+        d = b[:, :2].copy().view(np.float16).astype(np.float32)
+        q = np.concatenate([b[:, 2:] & 15, b[:, 2:] >> 4], axis=1)
+        return (kv[q] * d).reshape(shape)
+    if kind == "IQ4_XS":
+        # d, scales_h (two high bits of eight 6-bit scales), scales_l (their low
+        # nibbles), 128 bytes of nibbles: block ib of 32 is IQ4_NL's with d * (ls - 32).
+        kv = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float64)
+        d = b[:, :2].copy().view(np.float16).astype(np.float64)
+        sh = b[:, 2:4].copy().view(np.uint16).astype(np.int64)
+        out = np.empty((len(b), 256), dtype=np.float32)
+        for ib in range(8):
+            ls = ((b[:, 4 + ib // 2].astype(np.int64) >> (4 * (ib % 2))) & 15) | (((sh[:, 0] >> (2 * ib)) & 3) << 4)
+            qs = b[:, 8 + 16 * ib:24 + 16 * ib]
+            q = np.concatenate([qs & 15, qs >> 4], axis=1)
+            out[:, 32 * ib:32 * ib + 32] = (d[:, 0] * (ls - 32))[:, None] * kv[q]
+        return out.reshape(shape)
     if kind == "MXFP4":
         # An E8M0 exponent e, 16 bytes of nibbles; weight kvalues[nibble] * 2^(e - 128).
         kv = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=np.float64)
@@ -234,7 +253,8 @@ class GModel(Model):
         self.clamp = g("attention.clamp_kqv", 0.0)
         self.theta = g("rope.freq_base", 10000.0)
         gemma = arch in ("gemma", "gemma2", "gemma3")
-        self.rope_norm = arch in ROPE_NORM
+        # GLM 4 rotates pairs too, unless the file has M-RoPE sections (rows in NeoX order).
+        self.rope_norm = arch in ROPE_NORM or (arch == "glm4" and "glm4.rope.dimension_sections" not in meta)
         self.gelu = gemma
         self.emb_scale = float(np.sqrt(self.dim)) if gemma else g("embedding_scale", 1.0)
         scale = g("attention.scale", 0.0)
@@ -288,7 +308,10 @@ class GModel(Model):
             if factor and factor != 1.0 and g("rope.scaling.type") != "yarn":
                 self.inv = self.inv / factor
         self.inv_swa = None
-        if arch == "gemma3" or g("rope.freq_base_swa") is not None:
+        self.swa_plain = False
+        # OLMo 2/3, Cohere 2 and EXAONE 4 rotate their window layers with the global base.
+        swa_global = arch in ("olmo2", "cohere2", "exaone4")
+        if not swa_global and (arch == "gemma3" or g("rope.freq_base_swa") is not None):
             self.inv_swa = 1.0 / (g("rope.freq_base_swa", 10000.0) ** ar)
         factor = g("rope.scaling.factor", 0.0)
         if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
@@ -300,8 +323,12 @@ class GModel(Model):
             hi = min(self.n_rot - 1.0, np.ceil(corr(g("rope.scaling.yarn_beta_slow", 1.0))))
             ramp = 1.0 - np.clip((np.arange(half) - lo) / max(0.001, hi - lo), 0.0, 1.0)
             mix = (1.0 / factor) * (1.0 - ramp) + ramp
+            if arch == "olmo2" and swa:
+                # OLMo 3: plain RoPE on the window layers, no YaRN frequencies or magnitude.
+                self.inv_swa = self.inv.copy()
+                self.swa_plain = True
             self.inv = self.inv * mix
-            if self.inv_swa is not None:
+            if self.inv_swa is not None and not self.swa_plain:
                 self.inv_swa = self.inv_swa * mix
             ms = 1.0 + 0.1 * np.log(factor)
             raw = g("rope.scaling.yarn_log_multiplier", 0.0)
@@ -309,6 +336,8 @@ class GModel(Model):
                 ms = 1.0
             elif raw:
                 ms = (1.0 + 0.1 * np.log(factor)) / (1.0 + 0.1 * raw * np.log(factor))
+            if arch == "olmo2" and g("rope.scaling.attn_factor", 1.0) != 1.0:
+                ms = 1.0  # OLMo 3's files: the attention factor is the whole magnitude (llama.cpp's olmo2)
             self.mscale = ms * g("rope.scaling.attn_factor", 1.0)
         self.embed = get("token_embd.weight" if "token_embd.weight" in t else "output.weight")
         self.head = get("output.weight") if "output.weight" in t else self.embed
@@ -594,9 +623,10 @@ class GModel(Model):
                 a = gt / (1.0 + np.exp(-gt)) * u
         return L["down_proj"] @ a + L["down_proj.b"]
 
-    def rope_at(self, x, pos, inv):
+    def rope_at(self, x, pos, inv, ms=None):
         ang = pos * inv
-        c, s = np.cos(ang) * self.mscale, np.sin(ang) * self.mscale
+        ms = self.mscale if ms is None else ms
+        c, s = np.cos(ang) * ms, np.sin(ang) * ms
         nr = self.n_rot
         out = x.copy()
         if self.rope_norm:
@@ -693,14 +723,15 @@ class GModel(Model):
                 q = q.reshape(self.n_heads, self.hd) if self.qk_after else q
                 k = k.reshape(self.n_kv, self.hd) if self.qk_after else k
                 inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
+                ms = 1.0 if (self.swa[i] and self.swa_plain) else None
                 if self.qk_after and self.rope_on[i]:
-                    q = self.rope_at(q, pos, inv)
-                    k = self.rope_at(k, pos, inv)
+                    q = self.rope_at(q, pos, inv, ms)
+                    k = self.rope_at(k, pos, inv, ms)
                 q = self.qk_norm(q.reshape(-1), L["qn"], self.n_heads)
                 k = self.qk_norm(k.reshape(-1), L["kn"], self.n_kv)
                 if not self.qk_after and self.rope_on[i]:
-                    q = self.rope_at(q, pos, inv)
-                    k = self.rope_at(k, pos, inv)
+                    q = self.rope_at(q, pos, inv, ms)
+                    k = self.rope_at(k, pos, inv, ms)
                 self.k[i].append(k)
                 self.v[i].append(v)
                 K = np.stack(self.k[i])
