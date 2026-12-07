@@ -269,6 +269,8 @@ class GModel(Model):
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
         elif arch in ("exaone4", "cohere2") and swa:
             self.rope_on = [bool(w) for w in self.swa]
+        elif arch == "granitehybrid" and not g("rope.scaling.finetuned", True):
+            self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
         else:
             self.rope_on = [True] * self.n_layers
         get = lambda name: self.cached(path, data, t[name])
