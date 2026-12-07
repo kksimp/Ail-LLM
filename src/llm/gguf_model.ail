@@ -54,8 +54,12 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         "Q5_1" => FMT_Q5_1
         "MXFP4" => FMT_MXFP4
         "Q5_0" => FMT_Q5_0
+        "TQ2_0" => FMT_TQ2_0
+        "TQ1_0" => FMT_TQ1_0
         _ => return Fail(msg: "{name}.weight: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q2_K to Q6_K are)")
-    per := if is_kfmt(fmt) then 256 else (if fmt == FMT_F16 or fmt == FMT_F32 or fmt == FMT_BF16 then 1 else GBLOCK)
+    per := if is_kfmt(fmt)
+        or fmt == FMT_TQ2_0
+        or fmt == FMT_TQ1_0 then 256 else (if fmt == FMT_F16 or fmt == FMT_F32 or fmt == FMT_BF16 then 1 else GBLOCK)
     # A 3-D tensor (the experts of a mixture, moe.ail) is a matrix of all
     # its experts' rows, one expert after the other.
     nd := w.shape.len()
@@ -233,6 +237,12 @@ ARCHS := [
     "openai-moe",
     "deepseek2",
     "openelm",
+    "chatglm",
+    "plm",
+    "minicpm3",
+    "bitnet",
+    "deci",
+    "jais2",
 ]
 
 ## Architectures whose norms are LayerNorm (`Config.norm_ln`, llama.cpp's
@@ -254,6 +264,7 @@ LN_ARCHS := [
     "codeshell",
     "olmo",
     "jais",
+    "jais2",
 ]
 
 ## Architectures whose attention and MLP read the same input
@@ -349,7 +360,7 @@ fn join_pairs(ps List[bytes]) bytes
     cur[0]
 
 ## The file's bytes and header with the matrices of a format the kernels
-## lack turned into one they have, value for value: each Q5_0 matrix as
+## lack turned into one they have, value for value: each Q5_0, TQ2_0 or TQ1_0 matrix as
 ## Q8_0 (experts stay Q5_0: `FMT_Q5_0`). With none the file stays mapped as
 ## it is. With any, the header and every tensor are copied into one buffer,
 ## each tensor at a multiple of 32 and the Q5_0 ones widened in their place,
@@ -358,7 +369,11 @@ fn join_pairs(ps List[bytes]) bytes
 ## `WIDEN_BATCH` tensors at a time on the cores, each batch's copies freed
 ## once pushed, so the peak is about twice the buffer.
 fn widen_gguf(d bytes, g Gguf)(bytes, Gguf)
-    wide := {n for n in g.names if g.tensors[n].dtype == "Q5_0" and g.tensors[n].shape.len() == 2}
+    wide := {
+        n
+        for n in g.names if WIDEN_TYPES.contains(g.tensors[n].dtype)
+            and g.tensors[n].shape.len() == 2
+    }
     if wide.is_empty()
         return (d, g)
     order := g.names.sorted(by: |n| g.tensors[n].off)
@@ -412,7 +427,17 @@ WIDEN_BATCH := 16
 ## Tensor `t` of `d` widened to Q8_0 where `wide`, else nothing (`widen_gguf`
 ## copies it from the file).
 fn widen_part(d bytes, t TensorInfo, wide bool) bytes
-    if wide then bytes.from_list(q5_0_as_q8_0(d, t)) else b""
+    if not wide
+        return b""
+    if t.dtype == "TQ2_0"
+        return bytes.from_list(tq_as_q8_0(d, t, FMT_TQ2_0))
+    if t.dtype == "TQ1_0"
+        return bytes.from_list(tq_as_q8_0(d, t, FMT_TQ1_0))
+    bytes.from_list(q5_0_as_q8_0(d, t))
+
+## The matrix types `widen_gguf` turns into Q8_0: Q5_0, and BitNet's
+## ternary TQ2_0 and TQ1_0 (bitnet.ail).
+WIDEN_TYPES := ["Q5_0", "TQ2_0", "TQ1_0"]
 
 ## Maps the GGUF file at `path`. Nothing is copied but the norms and biases
 ## (and the file, when `widen_gguf` adds to it). Its config comes from the
@@ -441,14 +466,17 @@ pub fn load_gguf(path str) Model ! Fail
         return Fail(msg: "the GGUF metadata has no {arch}.attention.head_count")
     kvl := meta_layers(d, g, "{arch}.attention.head_count_kv", n_layers, hl)?
     vheads := hl.any(|x| x != hl[0]) or kvl.any(|x| x != kvl[0])
-    if vheads and (hl.any(|x| x == 0) or kvl.any(|x| x == 0) or [i for i in 0..n_layers].any(|i| hl[i] % kvl[i] != 0))
+    if vheads
+        and (hl.any(|x| x == 0) or kvl.any(|x| x == 0) or [i for i in 0..n_layers].any(|i| hl[i] % kvl[i] != 0))
         return Fail(msg: "{path}: layers without attention or with uneven head groups are not supported yet")
     heads := hl.max() else 0
     hd := if k := g.meta.get("{arch}.attention.key_length") then k.i else dim / hl[0]
     # Latent attention (mla.ail) has values narrower than its keys.
     mla := g.tensors.contains("blk.0.attn_kv_a_mqa.weight")
         or g.tensors.contains("blk.1.attn_kv_a_mqa.weight")
-    vd := if v := g.meta.get("{arch}.attention.value_length") then v.i else hd
+    # llama.cpp's value width without the key: dim / heads (MiniCPM 3's
+    # latent attention); other files have kept the key's.
+    vd := if v := g.meta.get("{arch}.attention.value_length") then v.i else (if mla then dim / heads else hd)
     if v := g.meta.get("{arch}.attention.value_length")
         if v.i != hd and not mla
             return Fail(msg: "{path}: value heads of {v.i} and key heads of {hd} are not supported yet")
@@ -559,7 +587,10 @@ pub fn load_gguf(path str) Model ! Fail
             mla: lmla,
             nh: if vheads then hl[i] else 0,
             nkv: if vheads then kvl[i] else 0,
+            sub1: gvec_opt(d, g, "{p}.attn_sub_norm.weight")?,
+            sub2: gvec_opt(d, g, "{p}.ffn_sub_norm.weight")?,
         ))
+    layers = loop_layers(g, arch, layers)
     # CodeShell's files may keep only `output` for both.
     embed := glin(d, g, if g.tensors.contains("token_embd.weight") then "token_embd" else "output")?
     mut pos := List[QLin]()
@@ -624,7 +655,7 @@ pub fn load_gguf(path str) Model ! Fail
     # Latent attention: llama.cpp scales the scores by mscale squared, where
     # mscale is YaRN's `1 + 0.1 * log_mul * ln(factor)` times the attention
     # factor (the rotation itself then has none, `yarn_of`).
-    if att_scale == 0.0 and mla
+    if att_scale == 0.0 and mla and arch != "minicpm3"
         mut msc := meta_float(g, "{arch}.rope.scaling.attn_factor", 1.0)
         if stype == "yarn" and factor != 0.0 and factor != 1.0
             msc = msc
@@ -651,7 +682,8 @@ pub fn load_gguf(path str) Model ! Fail
     # MiniCPM's defaults where its file has no keys (llama.cpp): embeddings
     # times 12, each residual branch times 1.4 / sqrt(layers), logits over
     # 256 / dim (its graph is Granite's).
-    minicpm := arch == "minicpm"
+    # MiniCPM 3's graph has the same scales, fixed (llama.cpp).
+    minicpm := arch == "minicpm" or arch == "minicpm3"
     ls := nonzero(meta_float(
         g,
         "{arch}.logit_scale",
@@ -674,7 +706,7 @@ pub fn load_gguf(path str) Model ! Fail
         eps = e.f
     cfg := Config(
         dim: dim,
-        n_layers: n_layers,
+        n_layers: layers.len(),
         n_heads: heads,
         n_kv: n_kv,
         hd: hd,
@@ -705,7 +737,12 @@ pub fn load_gguf(path str) Model ! Fail
             "{arch}.residual_scale",
             if minicpm then 1.4 / n_layers.to_float().sqrt() else 1.0,
         )),
-        act_plain: if arch == "arcee" or arch == "nemotron" then PLAIN_RELU_SQR else PLAIN_GELU,
+        act_plain: if [
+            "arcee",
+            "nemotron",
+            "plm",
+            "jais2",
+        ].contains(arch) then PLAIN_RELU_SQR else PLAIN_GELU,
         logit_scale: logit_div,
         norm_ln: ln,
         parallel: parallel,
