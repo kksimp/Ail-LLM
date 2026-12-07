@@ -27,6 +27,10 @@ struct GeMat
     nb int
     bs int
     w gpu.Buffer
+    ## One token's sums (4 lanes) and output, kept: a decode step's
+    ## products allocate nothing.
+    s1 gpu.Buffer
+    o1 gpu.Buffer
 
 ## The device, its ops, the block kernels for 4, 8 and 16 lanes (with the
 ## rows a thread of each, -1 for the one-row kernel), and the matrices on
@@ -39,6 +43,9 @@ pub struct GEnc
     p4 List[gpu.Pipeline]
     rpt4 List[int]
     mats Map[int, GeMat]
+    ## One token's packed inputs and scales, kept (the widest matrix's).
+    x1 gpu.Buffer
+    sx1 gpu.Buffer
     pub name str
     ## Matrices on the device, and those left on the CPU (their format).
     pub on int
@@ -108,6 +115,8 @@ pub fn genc_open(d bytes, ms List[QLin]) GEnc ! Fail
         p4: p4,
         rpt4: r4,
         mats: {},
+        x1: ge_buf(dev, 4 * ge_cols(ms))?,
+        sx1: ge_buf(dev, 8 * ge_cols(ms) / GBLOCK)?,
         name: "{dev.name()} ({gpu_host(dev)})",
         on: 0,
         off: 0,
@@ -123,7 +132,15 @@ pub fn genc_open(d bytes, ms List[QLin]) GEnc ! Fail
         bs := gblock_bytes(m.fmt)
         w := dev.map_range(d, m.woff, m.rows * nb * bs) else err
             return ge_err(err)
-        g.mats[m.woff] = GeMat(fmt: m.fmt, rows: m.rows, nb: nb, bs: bs, w: w)
+        g.mats[m.woff] = GeMat(
+            fmt: m.fmt,
+            rows: m.rows,
+            nb: nb,
+            bs: bs,
+            w: w,
+            s1: ge_buf(dev, 4 * m.rows * nb * 4)?,
+            o1: ge_buf(dev, 8 * m.rows)?,
+        )
         g.on += 1
     g.upload_ms = time.since_ms(t0)
     g
@@ -146,6 +163,13 @@ fn ge_pipe(dev gpu.Device, fmt int, rpt int) gpu.Pipeline ! Fail
     p := gquant.q4_0_rows_pipeline(dev, rpt) else err
         return ge_err(err)
     p
+
+## The most columns of `ms`.
+fn ge_cols(ms List[QLin]) int
+    mut c := GBLOCK
+    for m in ms
+        c = c.max(m.cols)
+    c
 
 ## Whether every one of `ms` is on the device, with the same inputs.
 pub fn genc_has(g GEnc, ms List[QLin]) bool
@@ -172,6 +196,8 @@ pub fn genc_mms(g GEnc, ms List[QLin], xs List[List[float]]) List[List[List[floa
     m0 := ms[0]
     cols := m0.cols
     nb := cols / GBLOCK
+    if n == 1
+        return ge_one(g, ms, xs[0])
     mut jobs := List[gpu.Job]()
     mut tmp := List[gpu.Buffer]()
     mut outs := List[(int, int, int, gpu.Buffer)]()
@@ -245,6 +271,54 @@ pub fn genc_mms(g GEnc, ms List[QLin], xs List[List[float]]) List[List[List[floa
         b.release()
     res
 
+## `genc_mms` of one token on the kept buffers.
+fn ge_one(g GEnc, ms List[QLin], x List[float]) List[List[List[float]]] ! Fail
+    m0 := ms[0]
+    cols := m0.cols
+    nb := cols / GBLOCK
+    pk := gpack(x, m0)
+    xt := pk.x0.concat(pk.x1).concat(pk.x2).block_i8(cols)
+    g.x1.put_range(0, xt, 0, xt.len())
+    g.sx1.write_f64(pk.sx)
+    mut jobs := List[gpu.Job]()
+    mut gms := List[GeMat]()
+    for q in ms
+        gm := g.mats.get(q.woff) else return Fail(msg: "genc: a matrix is not on the device")
+        jobs.push(ge_job(g, gm, g.x1, gm.s1, 4))
+        sc := gdec.FoldScales(
+            soff: 0,
+            srow: nb * gm.bs / 2,
+            sgrp: gm.bs / 2,
+            boff: 0,
+            brow: 0,
+            bgrp: 0,
+        )
+        jobs.push(g.ops.fold(
+            gm.s1,
+            gm.w,
+            gm.w,
+            g.sx1,
+            g.sx1,
+            g.sx1,
+            gm.o1,
+            gm.rows,
+            nb,
+            4,
+            1,
+            2,
+            1,
+            sc,
+            0,
+        ))
+        gms.push(gm)
+    g.dev.run_all(jobs) else err
+        return ge_err(err)
+    mut res := List[List[List[float]]]()
+    for i, q in ms.enumerate()
+        ys := gms[i].o1.read_f64(q.rows)
+        res.push([if q.bias.is_empty() then ys else [ys[r] + q.bias[r] for r in 0..q.rows]])
+    res
+
 ## Compares the device's products of `m` (on the device) with the CPU's
 ## for three test tokens: "" when every number is the same, else why not.
 pub fn genc_check(g GEnc, d bytes, bf List[float], m QLin) str
@@ -258,6 +332,11 @@ pub fn genc_check(g GEnc, d bytes, bf List[float], m QLin) str
     want := enc_mm(d, bf, m, xs)
     got := genc_mms(g, [m], xs) else err
         return err.msg
+    one := genc_mms(g, [m], [xs[1]]) else err
+        return err.msg
+    for r in 0..m.rows
+        if one[0][0][r] != want[1][r]
+            return "one token, row {r}: {one[0][0][r]} on the device, {want[1][r]} on the CPU"
     for t in 0..3
         for r in 0..m.rows
             if got[0][t][r] != want[t][r]
