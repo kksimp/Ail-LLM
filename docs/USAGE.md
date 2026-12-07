@@ -240,13 +240,14 @@ gives llama.cpp's ids (or Hugging Face's for a `tokenizer.json`):
 | unigram | GGUF `t5` | the charsmap normalizer, then the split whose scores add up highest |
 | WordPiece | GGUF `bert` (BERT, BGE, MiniLM, Nomic, Jina v2) | lowercase and accents off (`tokenizer.ggml.normalizer.*`), words cut at white space and around punctuation and CJK, each matched longest first from the left; `[CLS]` first and `[SEP]` last (`src/llm/tok_wpm.ail`) |
 | BPE over characters | `tokenizer.json` without ByteLevel (`Prepend`/`Replace` normalizer or `Metaspace`, byte fallback) | merges by rank over characters, `<0xXX>` byte tokens for the rest |
+| RWKV world | GGUF `rwkv` (RWKV 6 and 7) | the texts unescaped into bytes (`\xNN`, `\n`), then again and again the longest token that starts the text (llama.cpp's trie walk) |
 
 Special tokens (types control, user-defined and unknown, and the end-of-turn and
 fill-in-the-middle texts llama.cpp takes as control) are cut out first, longest first;
 `tokenizer.ggml.add_bos_token`, `add_eos_token`, `add_space_prefix`,
 `remove_extra_whitespaces` and `metaspace.prepend_scheme` are honoured. GGUF `gemma4` is BPE
 over raw UTF-8 (U+2581 for spaces, `<0xXX>` byte tokens for characters with none); a byte with
-no token in byte-level BPE is dropped, as llama.cpp drops it. Not yet: `rwkv`, `plamo2`.
+no token in byte-level BPE is dropped, as llama.cpp drops it. Not yet: `plamo2`.
 
 `./run.sh tokcheck MODEL...` (`.\run.ps1 tokcheck` on Windows) checks the ids text by text
 over `tools/tok-cases.txt` against llama.cpp's `llama-tokenize` (named by `LLAMA_TOKENIZE`)
@@ -594,7 +595,11 @@ planes each, or 16 tokens with `--act 8`. A token gives the same bits in a block
 (`--stepwise`). Decoding stays on the one-row kernels: the block form measured slower there
 on weights that are not in cache.
 
-Not there yet: Q4_1, Q5_0, Q5_1 and the I-quants.
+Q4_1, Q5_1, IQ4_XS, F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q5_0 and IQ4_NL matrices are
+widened to Q8_0 at load, value for value (an IQ4_NL nibble indexes `kvalues_iq4nl`, whose
+values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and IQ4_NL experts (3-D) run by dequantized rows in place. The other
+I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
+tensor's name and type; `tokenize`, `template` and `gguf` still read such files.
 
 On the 4-core x86 cloud box, the same 1.5B model as a Q4_0 file (Q6_K head), a Q4_K_M
 file, a Q8_0 file, Q5_K_M, Q3_K_M and Q2_K files (measured 2026-11-29 with other jobs on the
@@ -611,7 +616,31 @@ box, a 36-token prompt) and an MLX 4-bit directory:
 | MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 19 tok/s | - |
 
 `tools/check.sh` gives "all match" for all these files: every greedy token equals the NumPy
-reference's, which dequantizes each tensor as its format defines it.
+reference's, which dequantizes each tensor as its format defines it. The reference keeps
+each matrix dequantized to float32 under `build/refcache`; `REF_CACHE=0` keeps them in
+memory instead, and `REF_CACHE=lazy` keeps none and dequantizes the rows again at every
+product (slow, little memory and disk, for files whose float32 copy fits neither).
+
+### RWKV: a recurrent state in place of the KV cache
+
+`rwkv6` (Finch), `rwkv7` (Goose) and `arwkv7` (RWKV 7's time mix in a Qwen 2 model) run
+from their GGUF files on the CPU (`src/llm/rwkv.ail`, llama.cpp's `rwkv6-base.cpp`,
+`rwkv7-base.cpp` and ggml's `rwkv_wkv6` and `rwkv_wkv7`). A layer keeps the last token's
+normed inputs (the token shift) and a matrix of `head_size * head_size` numbers a head (the
+wkv state), in `f64`, in place of keys and values: memory does not grow with the context.
+The state after a token needs the state before it, so a prompt pass takes its tokens
+through each layer together (each matrix read once for all of them) but runs the wkv
+recurrence token by token, and drafts are off. `--kv` changes nothing for these files,
+`--act 8` reaches the output head and RWKV's own matrices, and the GPU options leave them
+on the CPU with a note.
+
+The cache keeps the state after each of its last 8 positions, and after every 256th
+position (a checkpoint). Going back within the last 8 is exact (a request that repeats
+the last prompt token); further back, as for a prefix `serve` reuses, it goes back to the
+last checkpoint before that point and feeds the prompt again from there (from the first
+token when there is none), which gives the same tokens. Not yet for RWKV: prefix files
+(`--save-cache`, `--load-cache`, `serve --prefix` refuse them), `--gate` and `--helper`.
+The reference is `tools/ref/rwkv_ref.py`, which `gguf_ref.py` runs for these architectures.
 
 ## Encoder-decoder models (T5)
 
