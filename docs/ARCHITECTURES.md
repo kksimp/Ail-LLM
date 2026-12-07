@@ -6,7 +6,9 @@ file's metadata, with no per-model code, and checked with `tools/check.py`: toke
 token against `tools/ref/gguf_ref.py`, and the ids against `llama-tokenize`.
 
 Architectures beyond the plain decoder (Qwen 2) run on the CPU only for now, and the GPU
-and Neural Engine options refuse them with a note, with one exception: `--gpu-token stdf`
+and Neural Engine options refuse them with a note, with two exceptions. `--gpu-moe exact`
+puts every mixture of experts' experts on the GPU (below, "Mixtures of experts on the GPU"),
+with the same bits as the CPU. And `--gpu-token stdf`
 and `stdh` run a GGUF file of Q4_K and Q6_K matrices in llama.cpp's rotation order (Llama,
 Mistral, SmolLM2, Falcon 3) or with an embedding scale, the q and k rows put in Hugging
 Face's order at upload. Files that scale their rotation frequencies (Llama 3's
@@ -211,6 +213,31 @@ few GB.
 
 `arctic` is left out: a tiny random file matches the reference, but llama.cpp picks other
 experts at some positions, and the difference was not found.
+
+### Mixtures of experts on the GPU
+
+`--gpu-moe exact` (`src/llm/gmoe.ail`, [USAGE.md](USAGE.md)) runs the picked experts', the
+shared expert's and GroveMoE's chunk experts' products on AIL's block kernels
+(std.gpu.quant) for every mixture architecture above: the router, every gating form,
+selection bias, group-limited routing and Llama 4's weights before the experts stay the CPU's
+code, and the products are the CPU's bit for bit (the integer block sums from the device, the
+fold on the device through std.gpu.decode's `fold` or on the CPU in its order). Expert tensors
+in Q4_0, Q8_0 and Q2_K to Q6_K run there; Q5_0, MXFP4, IQ4_NL, IQ4_XS and float experts
+(Qwen1.5-MoE's and DeepSeek-V2-Lite's Q5_0, gpt-oss's MXFP4) stay on the CPU, as do the
+attention and the dense layers. Checked in the cloud (x86-64) on Vulkan through Mesa's
+lavapipe (llvmpipe, a software device), the greedy tokens of `--gpu-moe exact` against the
+CPU's on a prompt of 8 tokens, 16 generated, in the exact mode and with `--act 8` (`tools/check.py`
+with `CHECK_EXTRA="--gpu-moe exact"` against the NumPy reference where noted); also with
+`AIL_LLM_SOFT_F64=1` (the fold in software binary64, Metal's arithmetic) on two tiny files.
+Not yet run on Metal or CUDA.
+
+| model | architecture | expert weights | GPU tokens equal the CPU's |
+|---|---|---|---|
+| Granite 3.1 1B A400M Instruct | `granitemoe` | Q4_K, Q6_K | yes, both modes |
+| the same, requantized (`llama-quantize --allow-requantize Q2_K`) | `granitemoe` | Q2_K, Q3_K | yes, both modes |
+| the same, requantized (`Q5_K_M`) | `granitemoe` | Q5_K, Q6_K | yes, both modes |
+| SmallThinker 4B-A0.6B Instruct | `smallthinker` (router on the layer input, ReLU experts) | Q4_K, Q6_K | yes, both modes |
+| tiny random, quantized to Q4_0 and to Q8_0 | `deepseek`, `ernie4_5-moe`, `bailingmoe`, `bailingmoe2`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `minicpm5_moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `deepseek2` (absorbed) | Q4_0, Q8_0 (GroveMoE's chunk experts of 16 columns stay F32 on the CPU) | yes, both modes |
 
 ### Decoders (the architecture sweep)
 
