@@ -812,7 +812,12 @@ def main():
         t5_ref.main(path, ids, n)
         return
     print("prompt_ids", " ".join(map(str, ids)))
-    m = GModel(path)
+    arch = read_gguf(path)[1]["general.architecture"]
+    if arch in ("rwkv6", "rwkv7", "arwkv7"):
+        from rwkv_ref import RwkvModel
+        m = RwkvModel(path)
+    else:
+        m = GModel(path)
     logits = None
     for pos, tok in enumerate(ids):
         logits = m.step(tok, pos)
