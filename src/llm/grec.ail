@@ -31,7 +31,7 @@ REC_KEEP := 8
 ## Fewest and most slots in the pool, and the bytes it may take.
 REC_SLOTS_MIN := 4
 REC_SLOTS_MAX := 48
-REC_POOL_BYTES := 1073741824
+REC_POOL_BYTES := 536870912
 
 ## The slots on the device: `slots` of `n` numbers (binary64) in one buffer,
 ## each slot's version (`ver`, 0 for never written) and where the search for
@@ -48,6 +48,7 @@ pub struct SsPool
 REC_MAMBA := 0
 REC_SCONV := 1
 REC_GDN := 2
+REC_WKV := 3
 
 ## A recurrent layer on the device: its kind, where its convolution state and
 ## scan state start in a slot, and its vectors (binary64): Mamba's taps, their
@@ -78,6 +79,8 @@ struct RecK
     l2 gpu.Pipeline
     delta gpu.Pipeline
     gdnout gpu.Pipeline
+    wkv6 gpu.Pipeline
+    wkv7 gpu.Pipeline
 
 ## Buffers a pass of a layer writes and reads, grown as passes need, and the
 ## slot and version each token of the pass writes (`grec_pass`).
@@ -149,7 +152,7 @@ fn rec_room(r GRec, n int) ! Fail
 
 ## Whether `m` has layers whose state this file keeps on the device.
 pub fn model_rec_dev(m Model) bool
-    model_has_ssm(m) or m.layers.any(|l| is_rec(l))
+    model_has_ssm(m) or m.layers.any(|l| is_rec(l)) or has_rwkv(m)
 
 ## The states of a new cache of `m` with its recurrent layers on the device
 ## (`ssm_states`): one a layer, empty where the layer has none.
@@ -181,6 +184,8 @@ pub fn grec_open(m Model) GRec ! Fail
         l2: rec_pipe(g, lib, "rec_l2")?,
         delta: rec_pipe(g, lib, "rec_delta")?,
         gdnout: rec_pipe(g, lib, "rec_gdnout")?,
+        wkv6: rec_pipe(g, lib, "rec_wkv6")?,
+        wkv7: rec_pipe(g, lib, "rec_wkv7")?,
     )
     mut ss := List[SsW]()
     mut at := List[int]()
@@ -244,6 +249,23 @@ pub fn grec_open(m Model) GRec ! Fail
                     norm: f64_buf(g, gd.norm)?,
                 )
                 widest = widest.max(l.q.rows + l.k.rows + l.v.rows)
+        if rw := m.rwkv
+            e := f64_buf(g, [])?
+            w = SsW(
+                kind: REC_WKV,
+                li: li,
+                co: off,
+                so: off,
+                cn: 0,
+                sn: rw.nh * rw.hs * rw.hs,
+                cw: e,
+                cb: e,
+                a: e,
+                d: f64_buf(g, rw.layers[li].first)?,
+                dtb: e,
+                norm: e,
+            )
+            widest = widest.max(6 * m.cfg.dim)
         if ww := w
             at.push(ss.len())
             ss.push(ww)
@@ -624,6 +646,131 @@ pub fn grec_rec(
     ]
     ([ys[t * width..(t + 1) * width] for t in 0..nt], nsts)
 
+## Whether RWKV state `st` can be read (`ss_held`'s rule).
+pub fn rwkv_held(st RwkvState) bool
+    if st.slot < 0
+        return true
+    p := st.pool else return false
+    p.ver[st.slot] == st.ver
+
+## Reads slot `s` back into every RWKV state of `sts` that holds its current
+## version (`grec_save`).
+fn grec_rwkv_save(r GRec, s int, sts List[ref RwkvState]) ! Fail
+    p := r.pool
+    want := sts.filter(|st| st.slot == s and rwkv_held(st))
+    if want.is_empty()
+        return
+    run_jobs(
+        r.g,
+        [gpu.Job(p: r.k.copy, bufs: [p.buf, r.sc.rb], consts: [p.n, s * p.n, 0], n: p.n)],
+    )?
+    all := r.sc.rb.read_f64(p.n)
+    for st0 in want
+        mut st := st0
+        mut ls := st.layers
+        for li in 0..ls.len()
+            w := r.ss[r.at[li]]
+            ls[li].s = all[w.so..w.so + w.sn]
+        st.layers = ls
+        st.slot = -1
+
+## `grec_pass` for an RWKV cache `c` and `nt` tokens: the current state is
+## kept, the states `c` may go back to (its last few and its checkpoints)
+## are read back before their slot is written again.
+pub fn grec_rwkv_pass(r GRec, c Cache, nt int) ! Fail
+    mut p := r.pool
+    mut busy := [false for _s in 0..p.slots]
+    mut held := [false for _s in 0..p.slots]
+    if cur := c.rwkv.last()
+        if cur.slot >= 0 and rwkv_held(cur)
+            busy[cur.slot] = true
+    sts := c.rwkv.concat(c.rwkv_cp)
+    for st in sts
+        if st.slot >= 0 and rwkv_held(st)
+            held[st.slot] = true
+    keep := nt.min(REC_KEEP)
+    mut mine := List[int]()
+    for _k in 0..keep
+        mut pick := -1
+        for pass in 0..2
+            for j in 0..p.slots
+                s := (p.next + j) % p.slots
+                if busy[s] or (pass == 0 and held[s])
+                    continue
+                pick = s
+                break
+            if pick >= 0
+                break
+        if pick < 0
+            break
+        if held[pick]
+            grec_rwkv_save(r, pick, sts)?
+            held[pick] = false
+        busy[pick] = true
+        p.next = (pick + 1) % p.slots
+        mine.push(pick)
+    if mine.is_empty()
+        return Fail(msg: "the GPU's pool of {p.slots} states is full")
+    mut tslot := List[int]()
+    mut tver := List[int]()
+    for i in 0..nt
+        k := (i - (nt - mine.len())).max(0)
+        p.tick += 1
+        tslot.push(mine[k])
+        tver.push(p.tick)
+        p.ver[mine[k]] = p.tick
+    mut sc := r.sc
+    sc.tslot = tslot
+    sc.tver = tver
+
+## Token `t`'s state of the pass after every layer: `layers` (their token
+## shifts; `s` empty) and the slot the wkv matrices went to.
+fn grec_rwkv_state(r GRec, layers List[RwkvLayerState], t int) ref RwkvState
+    ref RwkvState(layers: layers, slot: r.sc.tslot[t], ver: r.sc.tver[t], pool: r.pool)
+
+## Layer `li`'s wkv for the `nt` tokens of an RWKV pass on the device: `ins`
+## holds each token's r, w, k and v (RWKV 6) or r, w, k, v, kk and a (RWKV
+## 7), `dim` each, and `prev` is the state before the pass. Gives each
+## token's heads' outputs, before the group norm.
+pub fn grec_wkv(r GRec, li int, prev RwkvState, ins List[float], nt int, v7 bool) List[List[float]] ! Fail
+    w := r.ss[r.at[li]]
+    p := r.pool
+    sc := r.sc
+    dim := ins.len() / nt / (if v7 then 6 else 4)
+    n := w.sn / dim
+    rec_room(r, ins.len())?
+    if not rwkv_held(prev)
+        return Fail(msg: "an RWKV state the GPU no longer holds was read")
+    dst := [sc.tslot[t] * p.n for t in 0..nt]
+    mut src := List[int]()
+    for t in 0..nt
+        if t > 0
+            src.push(dst[t - 1])
+        elif prev.slot >= 0
+            src.push(prev.slot * p.n)
+        else
+            s0 := prev.layers[li].s
+            mut l := List[u8]()
+            l.push_f64s_le(if s0.is_empty() then [0.0 for _i in 0..w.sn] else s0)
+            b := bytes.from_list(l)
+            p.buf.put_range(8 * (dst[0] + w.so), b, 0, b.len())
+            src.push(dst[0])
+    sc.p.write_f64(ins)
+    sc.src.write_i32(src)
+    sc.dst.write_i32(dst)
+    job := if v7
+        gpu.Job(p: r.k.wkv7, bufs: [p.buf, sc.p, sc.y, sc.src, sc.dst], consts: [n, dim, w.so, nt], n: dim)
+    else
+        gpu.Job(
+            p: r.k.wkv6,
+            bufs: [p.buf, sc.p, w.d, sc.y, sc.src, sc.dst],
+            consts: [n, dim, w.so, nt],
+            n: dim,
+        )
+    run_jobs(r.g, [job])?
+    ys := sc.y.read_f64(nt * dim)
+    [ys[t * dim..(t + 1) * dim] for t in 0..nt]
+
 ## `rec_layer_multi` with the recurrent part on the device (`grec_rec`):
 ## token `t`'s state after the layer goes to the cache of stream `owner[t]`
 ## and to `pend[t][li]`.
@@ -680,7 +827,7 @@ pub fn use_grec(mut m Model) str
             return "--gpu-layers: the GPU's states differ from the CPU's; the layers stay on the CPU"
     m.grec = r
     n := r.ss.len()
-    "--gpu-layers exact on {gdev_name(r.g)}: {n} recurrent layers' mixers on the GPU (convolutions, scans, delta rule, gates and norms; their states kept there, {r.pool.slots} slots), the products on the CPU; the same bits as the CPU"
+    "--gpu-layers exact on {gdev_name(r.g)}: {n} recurrent layers' mixers on the GPU (convolutions, scans, delta rule, wkv, gates and norms; their states kept there, {r.pool.slots} slots), the products on the CPU; the same bits as the CPU"
 
 ## The kernels (std.gpu.4 source, run on Vulkan and CUDA through std.gpu.61).
 REC_MSL := """
@@ -1332,5 +1479,78 @@ REC_MSL := """
         sf_u64 k = sf_div(SF_ONE, sf_sqrt(sf_add(sf_div(ss, sf_from_i64(sf_i64(hv))), eps)));
         for (int j = 0; j < hv; j++)
             y[base + j] = sf_mul(sf_mul(sf_mul(x[base + j], k), nw[j]), rec_silu(p[t * ps + zoff + h * hv + j]));
+    }
+
+    // RWKV 6's wkv (rwkv.ail `wkv6_head`, ggml's `rwkv_wkv6`), one thread a column `j` of head `h` (`n` a head): token
+    // `t`'s r, w, k and v are `x + t * 4 * dim` (`dim` each), `u` the bonus; the output is
+    // `sum_i r_i (u_i k_i v_j + S_ij)` (rows in order) at `y + t * dim + h * n + j`, and `S' = diag(w) S + k v^T`.
+    kernel void rec_wkv6(
+        device ulong *pool [[buffer(0)]],
+        device const ulong *x [[buffer(1)]],
+        device const ulong *u [[buffer(2)]],
+        device ulong *y [[buffer(3)]],
+        device const int *src [[buffer(4)]],
+        device const int *dst [[buffer(5)]],
+        constant int &n [[buffer(6)]],
+        constant int &dim [[buffer(7)]],
+        constant int &so [[buffer(8)]],
+        constant int &nt [[buffer(9)]],
+        uint i [[thread_position_in_grid]])
+    \{
+        if (i >= uint(dim)) return;
+        int h = int(i) / n;
+        int j = int(i) % n;
+        int base = h * n;
+        for (int t = 0; t < nt; t++) \{
+            device const ulong *s = pool + src[t] + so + h * n * n;
+            device ulong *o = pool + dst[t] + so + h * n * n;
+            device const ulong *xr = x + t * 4 * dim;
+            sf_u64 vj = xr[3 * dim + base + j];
+            sf_u64 acc = 0ul;
+            for (int a = 0; a < n; a++) \{
+                sf_u64 kv = sf_mul(xr[2 * dim + base + a], vj);
+                sf_u64 s0 = s[a * n + j];
+                acc = sf_add(acc, sf_mul(xr[base + a], sf_add(sf_mul(u[base + a], kv), s0)));
+                o[a * n + j] = sf_add(sf_mul(s0, xr[dim + base + a]), kv);
+            }
+            y[t * dim + base + j] = acc;
+        }
+    }
+
+    // RWKV 7's wkv (rwkv.ail `wkv7_head`, ggml's `rwkv_wkv7`), one thread a row `i` of head `h`: token `t`'s r, w, k, v,
+    // kk and a are `x + t * 6 * dim`; `sa = S (-kk)` in order, `S' = S diag(w) + v k^T + sa (kk a)^T`, output `S' r`.
+    kernel void rec_wkv7(
+        device ulong *pool [[buffer(0)]],
+        device const ulong *x [[buffer(1)]],
+        device ulong *y [[buffer(2)]],
+        device const int *src [[buffer(3)]],
+        device const int *dst [[buffer(4)]],
+        constant int &n [[buffer(5)]],
+        constant int &dim [[buffer(6)]],
+        constant int &so [[buffer(7)]],
+        constant int &nt [[buffer(8)]],
+        uint i [[thread_position_in_grid]])
+    \{
+        if (i >= uint(dim)) return;
+        int h = int(i) / n;
+        int base = h * n;
+        int row = h * n * n + (int(i) % n) * n;
+        for (int t = 0; t < nt; t++) \{
+            device const ulong *s = pool + src[t] + so + row;
+            device ulong *o = pool + dst[t] + so + row;
+            device const ulong *xr = x + t * 6 * dim;
+            sf_u64 sa = 0ul;
+            for (int j = 0; j < n; j++) sa = sf_add(sa, sf_mul(sf_neg(xr[4 * dim + base + j]), s[j]));
+            sf_u64 vi = xr[3 * dim + int(i)];
+            sf_u64 acc = 0ul;
+            for (int j = 0; j < n; j++) \{
+                sf_u64 e = sf_add(
+                    sf_add(sf_mul(s[j], xr[dim + base + j]), sf_mul(vi, xr[2 * dim + base + j])),
+                    sf_mul(sa, sf_mul(xr[4 * dim + base + j], xr[5 * dim + base + j])));
+                o[j] = e;
+                acc = sf_add(acc, sf_mul(e, xr[base + j]));
+            }
+            y[t * dim + int(i)] = acc;
+        }
     }
     """
