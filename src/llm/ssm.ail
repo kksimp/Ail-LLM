@@ -1,0 +1,431 @@
+# State-space layers (Mamba, Mamba-2 and the hybrids built on them) as
+# llama.cpp's `build_mamba_layer` and `build_mamba2_layer` compute them
+# (src/models/mamba-base.cpp), with ggml's `ssm_conv` and `ssm_scan`: the
+# layer's input projected (`ssm_in`), a causal depthwise convolution over
+# each channel's last `d_conv` inputs, its bias and SiLU, then the selective
+# scan, whose state carries everything the layer has seen, and the output
+# projection (`ssm_out`). A layer with a mixer has no attention; in a hybrid
+# its MLP, where it has one, runs as in any other layer.
+#
+# The recurrent state (`SsmState`: the convolution's last inputs and the
+# scan's state, per layer) lives in the `Cache` beside the KV blocks
+# (`Cache.ss`). Unlike keys and values it cannot be cut back position by
+# position, so the cache keeps the states after each token of its last pass
+# (`Cache.ss_snaps`): drafts the model did not choose are cut back from
+# those, and so is the last token of a prompt fed again. `ssm_reach` says how
+# far back a cache can go (its snapshots and position 0); the engine reuses
+# a prompt's prefix only that far and feeds the rest again.
+
+## One layer's mixer. Mamba (`v2` false): `rank` is the time step's rank,
+## `xproj` gives the time step's input and B and C, `dt` widens the time
+## step to `d_inner`, `a` is `d_inner` by `d_state`. Mamba-2: `rank` is the
+## heads (`ssm.time_step_rank`), B and C come from the input projection in
+## `n_group` groups, `a` and `d` are one number a head and `norm` is the
+## grouped RMSNorm of the output (empty for none).
+pub struct Ssm
+    v2 bool
+    d_conv int
+    d_inner int
+    d_state int
+    rank int
+    n_group int
+    inp QLin
+    xproj QLin
+    dt QLin
+    ## The convolution's weights, `d_conv` a channel, and its bias.
+    conv List[float]
+    conv_b List[float]
+    dt_b List[float]
+    a List[float]
+    d List[float]
+    norm List[float]
+    norm_eps float
+    ## RMSNorm of the time step, B and C (Falcon Mamba's `ssm.dt_b_c_rms`, or
+    ## the weights where the file has all three; empty for none).
+    bc_rms bool
+    dt_norm List[float]
+    b_norm List[float]
+    c_norm List[float]
+    out QLin
+    ## The layer has an MLP after the mixer (the hybrids); Mamba's has none.
+    mlp bool
+
+## One layer's recurrent state: per convolution channel its last `d_conv -
+## 1` inputs, oldest first (`conv[c * (d_conv - 1) + k]`), and the scan's
+## state (`d_inner * d_state` numbers, each head's rows one after the
+## other). Empty for a layer without a mixer.
+pub struct SsmState
+    conv List[float]
+    s List[float]
+
+## The states of every layer after position `pos`.
+pub struct SsmSnap
+    pos int
+    st List[SsmState]
+
+## Whether `l` has a state-space mixer in place of attention.
+fn has_ssm(l Layer) bool
+    if s := l.ssm
+        return s.d_inner > 0
+    false
+
+## Whether any layer of `m` is a state-space layer.
+pub fn model_has_ssm(m Model) bool
+    m.layers.any(|l| has_ssm(l))
+
+## The convolution's channels: the inner width, and for Mamba-2 B and C too.
+fn ssm_channels(s Ssm) int
+    if s.v2 then s.d_inner + 2 * s.n_group * s.d_state else s.d_inner
+
+fn ssm_zero(s Ssm) SsmState
+    SsmState(conv: [0.0 for _ in 0..ssm_channels(s) * (s.d_conv - 1)], s: [0.0 for _ in 0..s.d_inner * s.d_state])
+
+## The empty states of `m`'s layers for a new cache: none where no layer has
+## a mixer.
+fn ssm_states(m Model) List[SsmState]
+    if not model_has_ssm(m)
+        return []
+    [if s := l.ssm then ssm_zero(s) else SsmState(conv: [], s: []) for l in m.layers]
+
+## `st` with every number 0.
+fn ssm_zeroed(st SsmState) SsmState
+    SsmState(conv: [0.0 for _ in 0..st.conv.len()], s: [0.0 for _ in 0..st.s.len()])
+
+## The furthest position at most `n` that `c` can be cut back to: `n` for a
+## cache without state-space layers, else `n` where the cache is there or has
+## its states (`Cache.ss_snaps`), else the latest snapshot before it, else 0.
+pub fn ssm_reach(c Cache, n int) int
+    if c.ss.is_empty() or n >= c.pos
+        return n
+    mut best := 0
+    for sn in c.ss_snaps
+        if sn.pos <= n and sn.pos > best
+            best = sn.pos
+    best
+
+## Cuts the recurrent states of `c` back to position `n` (`truncate`): `n`
+## must be one `ssm_reach` gives.
+fn ssm_cut(mut c Cache, n int)
+    if c.ss.is_empty() or n == c.pos
+        return
+    if n == 0
+        c.ss = [ssm_zeroed(st) for st in c.ss]
+        c.ss_snaps = []
+        return
+    for sn in c.ss_snaps
+        if sn.pos == n
+            c.ss = sn.st
+            c.ss_snaps = [p for p in c.ss_snaps if p.pos <= n]
+            return
+    unreachable("a state-space cache cut back to {n}, which it does not hold (ssm_reach)")
+
+## Begins a pass of `k` tokens on `c`: its snapshots become the states
+## before the pass, then one a token (`ssm_note`).
+fn ssm_begin(mut c Cache)
+    if not c.ss.is_empty()
+        c.ss_snaps = [SsmSnap(pos: c.pos, st: c.ss)]
+
+## Records the states after the token at `c.pos - 1`.
+fn ssm_note(mut c Cache)
+    if not c.ss.is_empty()
+        c.ss_snaps.push(SsmSnap(pos: c.pos, st: c.ss))
+
+## Records `st` as the states after the token at `c.pos - 1`.
+fn ssm_keep(mut c Cache, st List[SsmState])
+    if not c.ss.is_empty()
+        c.ss_snaps.push(SsmSnap(pos: c.pos, st: st))
+
+## RMSNorm of `x`, times `w` where it is not empty.
+fn rms_opt(x List[float], w List[float], eps float) List[float]
+    mut ss := 0.0
+    for v in x
+        ss += v * v
+    k := 1.0 / (ss / x.len().to_float() + eps).sqrt()
+    if w.is_empty() then [v * k for v in x] else [x[i] * k * w[i] for i in 0..x.len()]
+
+fn silu1(v float) float
+    v / (1.0 + (-v).exp())
+
+## ggml's softplus: `x` itself above 20, else `ln(1 + e^x)`.
+fn softplus(v float) float
+    if v > 20.0 then v else (1.0 + v.exp()).ln()
+
+## Parts the channel loops are cut into for the cores.
+SSM_PARTS := 8
+
+## The convolution of channels `c0` to `c1 - 1` for one token `xin` (all
+## channels), its bias and SiLU, and those channels' new state.
+fn conv_part(s Ssm, conv List[float], xin List[float], c0 int, c1 int)(List[float], List[float])
+    k := s.d_conv
+    mut y := List[float]()
+    mut st := List[float]()
+    for c in c0..c1
+        mut sum := 0.0
+        for j in 0..k - 1
+            sum += conv[c * (k - 1) + j] * s.conv[c * k + j]
+        sum += xin[c] * s.conv[c * k + k - 1]
+        y.push(silu1(sum + s.conv_b[c]))
+        for j in 1..k - 1
+            st.push(conv[c * (k - 1) + j])
+        st.push(xin[c])
+    (y, st)
+
+## The convolution of one token's channels `xin` against state `st`.
+fn ssm_conv(s Ssm, mut st SsmState, xin List[float]) List[float]
+    ch := ssm_channels(s)
+    parts := [
+        conv_part(s, st.conv, xin, p * ch / SSM_PARTS, (p + 1) * ch / SSM_PARTS) par
+        for p in 0..SSM_PARTS
+    ]
+    st.conv = [pt.1 for pt in parts].flatten()
+    [pt.0 for pt in parts].flatten()
+
+## Mamba's scan of channels `c0` to `c1 - 1`: the outputs (with `D`, before
+## the gate) and the channels' new state rows.
+fn scan1_part(
+    s Ssm,
+    st List[float],
+    x List[float],
+    sp List[float],
+    bv List[float],
+    cv List[float],
+    c0 int,
+    c1 int,
+)(List[float], List[float])
+    ds := s.d_state
+    mut y := List[float]()
+    mut ns := List[float]()
+    for c in c0..c1
+        xdt := x[c] * sp[c]
+        mut sum := 0.0
+        for j in 0..ds
+            v := st[c * ds + j] * (sp[c] * s.a[c * ds + j]).exp() + bv[j] * xdt
+            sum += v * cv[j]
+            ns.push(v)
+        y.push(sum + x[c] * s.d[c])
+    (y, ns)
+
+## Mamba-2's scan of heads `h0` to `h1 - 1` (`hd` channels a head; one decay
+## a head, B and C those of the head's group).
+fn scan2_part(
+    s Ssm,
+    st List[float],
+    x List[float],
+    sp List[float],
+    bc List[float],
+    h0 int,
+    h1 int,
+)(List[float], List[float])
+    ds := s.d_state
+    nh := s.rank
+    hd := s.d_inner / nh
+    di := s.d_inner
+    ng := s.n_group
+    mut y := List[float]()
+    mut ns := List[float]()
+    for h in h0..h1
+        da := (sp[h] * s.a[h]).exp()
+        g := h / (nh / ng)
+        b0 := di + g * ds
+        c0 := di + ng * ds + g * ds
+        for p in 0..hd
+            c := h * hd + p
+            xdt := x[c] * sp[h]
+            mut sum := 0.0
+            for j in 0..ds
+                v := st[c * ds + j] * da + bc[b0 + j] * xdt
+                sum += v * bc[c0 + j]
+                ns.push(v)
+            y.push(sum + x[c] * s.d[h])
+    (y, ns)
+
+## The mixer of layer `l` for one token's normed input, through to before
+## the output projection: the gated outputs `ssm_out` takes, and the new
+## state. `proj` is `ssm_in`'s product.
+fn ssm_mid(m Model, s Ssm, mut st SsmState, proj List[float]) List[float]
+    di := s.d_inner
+    ds := s.d_state
+    if not s.v2
+        x := ssm_conv(s, mut st, proj[..di])
+        z := proj[di..2 * di]
+        xdb := matvec(m.d, s.xproj, m.bf, x)
+        r := s.rank
+        mut dt := xdb[..r]
+        mut bv := xdb[r..r + ds]
+        mut cv := xdb[r + ds..r + 2 * ds]
+        if s.bc_rms
+            dt = rms_opt(dt, s.dt_norm, m.cfg.eps)
+            bv = rms_opt(bv, s.b_norm, m.cfg.eps)
+            cv = rms_opt(cv, s.c_norm, m.cfg.eps)
+        # `ssm_dt`'s bias is the matrix's (`glin`).
+        dtw := matvec(m.d, s.dt, m.bf, dt)
+        sp := [softplus(dtw[c]) for c in 0..di]
+        parts := [
+            scan1_part(s, st.s, x, sp, bv, cv, p * di / SSM_PARTS, (p + 1) * di / SSM_PARTS) par
+            for p in 0..SSM_PARTS
+        ]
+        st.s = [pt.1 for pt in parts].flatten()
+        y := [pt.0 for pt in parts].flatten()
+        return [silu1(z[c]) * y[c] for c in 0..di]
+    ng := s.n_group
+    nh := s.rank
+    ch := ssm_channels(s)
+    z := proj[..di]
+    bc := ssm_conv(s, mut st, proj[di..di + ch])
+    sp := [softplus(proj[di + ch + h] + s.dt_b[h]) for h in 0..nh]
+    np := SSM_PARTS.min(nh)
+    parts := [scan2_part(s, st.s, bc, sp, bc, p * nh / np, (p + 1) * nh / np) par for p in 0..np]
+    st.s = [pt.1 for pt in parts].flatten()
+    y0 := [pt.0 for pt in parts].flatten()
+    y := [silu1(z[c]) * y0[c] for c in 0..di]
+    if s.norm.is_empty()
+        return y
+    eps := if s.norm_eps > 0.0 then s.norm_eps else m.cfg.eps
+    w := di / ng
+    mut out := List[float]()
+    for g in 0..ng
+        out.extend(rms_opt(y[g * w..(g + 1) * w], s.norm[g * w..(g + 1) * w], eps))
+    out
+
+## A state-space layer for one token: its norm, the mixer into the residual,
+## then the MLP where the layer has one (as `layer_fwd`'s second half).
+fn ssm_layer(m Model, l Layer, s Ssm, x List[float], mut st SsmState) List[float]
+    h := pre_norm(m, x, l.ln1, l.ln1b)
+    y := ssm_mid(m, s, mut st, matvec(m.d, s.inp, m.bf, h))
+    o := post_norm(m, matvec(m.d, s.out, m.bf, y), [])
+    x2 := [x[i] + o[i] for i in 0..m.cfg.dim]
+    if not s.mlp
+        return x2
+    h2 := pre_norm(m, x2, l.ln2, l.ln2b)
+    dn := post_norm(m, mlp_one(m, l, h2), l.post2)
+    [x2[i] + dn[i] for i in 0..m.cfg.dim]
+
+## `ssm_layer` for the tokens of a pass (`layer_fwd_multi`'s streams: token
+## `t` of stream `owner[t]`): the projections read each matrix once for all
+## tokens, the convolution and the scan run token after token on each
+## stream's state, and token `t`'s states after this layer go to
+## `pend[t][li]`. The numbers `ssm_layer` gives each token alone.
+fn ssm_layer_multi(
+    m Model,
+    l Layer,
+    s Ssm,
+    xs List[List[float]],
+    mut caches List[Cache],
+    li int,
+    owner List[int],
+    mut pend List[List[SsmState]],
+    mut ns List[int],
+) List[List[float]]
+    nt := xs.len()
+    dim := m.cfg.dim
+    hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
+    projs := matvecs_k_ns(m.d, [s.inp], m.bf, hs, mut ns)[0]
+    mut ys := List[List[float]]()
+    for t in 0..nt
+        ys.push(ssm_mid(m, s, mut caches[owner[t]].ss[li], projs[t]))
+        pend[t][li] = caches[owner[t]].ss[li]
+    os := [post_norm(m, o, []) for o in matvecs_k_ns(m.d, [s.out], m.bf, ys, mut ns)[0]]
+    x2 := [[xs[t][i] + os[t][i] for i in 0..dim] for t in 0..nt]
+    if not s.mlp
+        return x2
+    h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
+    dn := [post_norm(m, y, l.post2) for y in mlp_tokens(m, l, h2, mut ns)]
+    [[x2[t][i] + dn[t][i] for i in 0..dim] for t in 0..nt]
+
+## The mixer of layer prefix `p` of a GGUF file of architecture `arch`, or
+## none where the layer has none (an attention layer of a hybrid). `mlp`:
+## the layer has an MLP after it.
+fn gssm(d bytes, g Gguf, arch str, p str, mlp bool) Ssm? ! Fail
+    if not g.tensors.contains("{p}.ssm_in.weight")
+        return none
+    dconv := meta_int(g, "{arch}.ssm.conv_kernel")?
+    di := meta_int(g, "{arch}.ssm.inner_size")?
+    ds := meta_int(g, "{arch}.ssm.state_size")?
+    rank := meta_int(g, "{arch}.ssm.time_step_rank")?
+    v2 := not g.tensors.contains("{p}.ssm_x.weight")
+    ng := if v2 then (if n := g.meta.get("{arch}.ssm.group_count") then n.i.max(1) else 1) else 1
+    inp := glin(d, g, "{p}.ssm_in")?
+    out := glin(d, g, "{p}.ssm_out")?
+    mut xproj := inp
+    mut dt := inp
+    mut dtn := List[float]()
+    mut bn := List[float]()
+    mut cn := List[float]()
+    if not v2
+        xproj = glin(d, g, "{p}.ssm_x")?
+        dt = glin(d, g, "{p}.ssm_dt")?
+        dtn = gvec_opt(d, g, "{p}.ssm_dt_norm.weight")?
+        bn = gvec_opt(d, g, "{p}.ssm_b_norm.weight")?
+        cn = gvec_opt(d, g, "{p}.ssm_c_norm.weight")?
+    ch := if v2 then di + 2 * ng * ds else di
+    want := if v2 then 2 * di + 2 * ng * ds + rank else 2 * di
+    a := gvec(d, g, "{p}.ssm_a")?
+    if inp.rows != want or out.cols != di or a.len() != (if v2 then rank else di * ds)
+        return Fail(msg: "{p}: state-space shapes do not match d_inner {di}, d_state {ds}, rank {rank}, groups {ng}")
+    if v2 and (rank == 0 or di % rank != 0 or rank % ng != 0)
+        return Fail(msg: "{p}: {rank} heads do not divide d_inner {di} in {ng} groups")
+    if not v2 and (xproj.rows != rank + 2 * ds or dt.cols != rank)
+        return Fail(msg: "{p}: ssm_x or ssm_dt does not match rank {rank} and d_state {ds}")
+    rms_bc := if b := g.meta.get("{arch}.ssm.dt_b_c_rms") then b.i != 0 else false
+    Ssm(
+        v2: v2,
+        d_conv: dconv,
+        d_inner: di,
+        d_state: ds,
+        rank: rank,
+        n_group: ng,
+        inp: inp,
+        xproj: xproj,
+        dt: dt,
+        conv: gvec(d, g, "{p}.ssm_conv1d.weight")?,
+        conv_b: gvec(d, g, "{p}.ssm_conv1d.bias")?,
+        dt_b: gvec(d, g, "{p}.ssm_dt.bias")?,
+        a: a,
+        d: gvec(d, g, "{p}.ssm_d")?,
+        norm: if v2 then gvec_opt(d, g, "{p}.ssm_norm.weight")? else [],
+        norm_eps: meta_float(g, "{arch}.ssm.norm_epsilon", 0.0),
+        bc_rms: rms_bc or (not dtn.is_empty() and not bn.is_empty() and not cn.is_empty()),
+        dt_norm: dtn,
+        b_norm: bn,
+        c_norm: cn,
+        out: out,
+        mlp: mlp,
+    )
+
+## The metadata integer `key` of `g`, or the largest of a per-layer array
+## (a hybrid's `head_count_kv`, 0 for its state-space layers); `dflt` where
+## the file has none.
+fn meta_heads(d bytes, g Gguf, key str, dflt int) int ! Fail
+    v := g.meta.get(key) else return dflt
+    if v.ty != 9
+        return v.i
+    gguf_ints(d, v)?.max() else 0
+
+## Layer `p` of a GGUF file as a state-space layer (`gssm`), its MLP where
+## the file has one (`ffn_up`, the hybrids), or none where the layer has
+## attention. Its unused attention matrices are `fill`.
+fn gssm_layer(d bytes, g Gguf, arch str, p str, ffn int, fill QLin) Layer? ! Fail
+    mlp := g.tensors.contains("{p}.ffn_up.weight")
+    so := gssm(d, g, arch, p, mlp)?
+    s := so else return none
+    mut gate := fill
+    mut up := fill
+    mut down := fill
+    if mlp
+        gu := ggate_up(d, g, p, ffn)?
+        gate = gu.0
+        up = gu.1
+        down = glin(d, g, "{p}.ffn_down")?
+    Layer(
+        q: fill,
+        k: fill,
+        v: fill,
+        o: fill,
+        gate: gate,
+        up: up,
+        down: down,
+        ln1: gvec(d, g, "{p}.attn_norm.weight")?,
+        ln2: gvec_opt(d, g, "{p}.ffn_norm.weight")?,
+        gated: not mlp or g.tensors.contains("{p}.ffn_gate.weight") or up.rows != ffn or gate.woff != up.woff,
+        ssm: s,
+    )

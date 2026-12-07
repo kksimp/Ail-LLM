@@ -14,6 +14,7 @@ import sys
 import numpy as np
 
 from ref import Model
+import ssm_ref
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 30: "BF16", 39: "MXFP4"}
@@ -46,8 +47,11 @@ def read_gguf(path):
                 for _ in range(n):
                     at[0] += 8 + struct.unpack_from("<Q", data, at[0])[0]
                 return None
-            at[0] += n * struct.calcsize("<" + SCALAR[et])
-            return None
+            # Numeric arrays as lists (per-layer values such as head_count_kv).
+            k = struct.calcsize("<" + SCALAR[et])
+            v = list(struct.unpack_from(f"<{n}{SCALAR[et]}", data, at[0])) if n <= 4096 else None
+            at[0] += n * k
+            return v
         return take(SCALAR[t])
 
     if bytes(data[:4]) != b"GGUF":
@@ -215,8 +219,13 @@ class GModel(Model):
         self.n_layers = g("block_count") - g("nextn_predict_layers", 0)
         self.n_heads = g("attention.head_count")
         self.n_kv = g("attention.head_count_kv", self.n_heads)
+        # Hybrids give the heads per layer (0 for a state-space layer).
+        if isinstance(self.n_heads, list):
+            self.n_heads = max(self.n_heads)
+        if isinstance(self.n_kv, list):
+            self.n_kv = max(self.n_kv)
         self.dim = g("embedding_length")
-        self.hd = g("attention.key_length", self.dim // self.n_heads)
+        self.hd = g("attention.key_length", self.dim // self.n_heads if self.n_heads else 0)
         self.eps = g("attention.layer_norm_rms_epsilon", g("attention.layer_norm_epsilon", 1e-6))
         self.ln = arch in LN_ARCHS
         self.alibi = g("attention.max_alibi_bias",
@@ -234,7 +243,7 @@ class GModel(Model):
             scale = 1.0 / np.sqrt(self.dim / self.n_heads if big else self.hd)
         if not scale and arch == "jais":
             scale = 1.0 / self.hd
-        self.scale = scale or 1.0 / np.sqrt(self.hd)
+        self.scale = scale or 1.0 / np.sqrt(self.hd or 1)
         self.qk_after = arch == "hunyuan-dense"
         self.att_cap = g("attn_logit_softcapping", 50.0 if arch == "gemma2" else 0.0)
         self.fin_cap = g("final_logit_softcapping", 30.0 if arch == "gemma2" else 0.0)
@@ -310,12 +319,17 @@ class GModel(Model):
         for i in range(self.n_layers):
             L = {ours: get(f"blk.{i}.{theirs}.weight") for ours, theirs in names.items()
                  if f"blk.{i}.{theirs}.weight" in t}
+            L["ssm"] = ssm_ref.load(meta, arch, t, get, i)
+            if "up_proj" not in L and f"blk.{i}.ffn_gate_inp.weight" not in t:
+                L["up_proj"] = None  # no MLP (Mamba)
             if f"blk.{i}.attn_qkv.weight" in t:
                 w = get(f"blk.{i}.attn_qkv.weight")
                 L["q_proj"], L["k_proj"], L["v_proj"] = w[:nq], w[nq:nq + nk], w[nq + nk:]
             if f"blk.{i}.ffn_gate_inp.weight" in t:
                 L.pop("gate_proj", None)
                 L.pop("up_proj", None)
+            elif L["up_proj"] is None:
+                L["gate_proj"] = None
             elif "gate_proj" not in L:
                 if len(L["up_proj"]) == ffn:
                     L["gate_proj"] = None
@@ -382,6 +396,7 @@ class GModel(Model):
                 self.scale = msc * msc / np.sqrt(self.hd)
         self.k = [[] for _ in range(self.n_layers)]
         self.v = [[] for _ in range(self.n_layers)]
+        self.ss = [ssm_ref.new_state(L["ssm"]) if L["ssm"] else None for L in self.layers]
 
     def mla_qkv(self, M, h):
         """DeepSeek 2's latent attention without absorption, each head as [rotated part,
@@ -591,6 +606,14 @@ class GModel(Model):
         for i, L in enumerate(self.layers):
             h = self.norm(x, L["ln1"], L["ln1b"]) if L["ln1"] is not None or self.ln else x
             clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
+            if L["ssm"] is not None:
+                o = ssm_ref.forward(L["ssm"], self.ss[i], h, self.eps)
+                x = x + o * self.res_scale
+                if L["up_proj"] is None and L["moe"] is None:
+                    continue
+                h = self.norm(x, L["ln2"], L["ln2b"])
+                x = x + self.mlp(L, h) * self.res_scale
+                continue
             if L["mla"] is not None:
                 q, k, v = self.mla_qkv(L["mla"], h)
             else:
