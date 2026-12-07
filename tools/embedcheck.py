@@ -7,7 +7,12 @@ For each text (three defaults): the token ids must equal llama-tokenize's,
 and each vector (one, or one a token when the file pools nothing) must have a
 cosine similarity of at least 0.9999 with llama-embedding's (both normalized
 as llama-embedding does). LLAMA_EMBEDDING and LLAMA_TOKENIZE name llama.cpp's
-programs. Prints a line a text and "all match" at the end, with the time each
+programs. LLAMA_MODEL gives llama.cpp another file (say, a quantized file's
+weights as F32, from `llama-quantize --allow-requantize IN OUT F32`, to test
+`--exact` in EMBED_FLAGS without the rounding of its activations).
+llama-embedding runs with flash attention off (LLAMA_FA=on turns
+it on): its CPU flash attention sums the values in half precision, which
+alone moves a vector by more than the bar. Prints a line a text and "all match" at the end, with the time each
 took (wall clock, model load included).
 """
 import math
@@ -34,6 +39,20 @@ def run(cmd):
 
 def vectors(text):
     return [[float(x) for x in line.split()] for line in text.splitlines() if line.strip() and not line.startswith(("embed", "ids"))]
+
+
+def llama_vectors(cmd):
+    """llama-embedding's vectors: it prints them through its log thread, which
+    can lose or cut them at exit, so it runs until two runs print the same."""
+    seen = []
+    for _ in range(6):
+        p, sec = run(cmd)
+        v = vectors(p.stdout)
+        if v and v in seen:
+            return v, p, sec
+        if v:
+            seen.append(v)
+    return [], p, sec
 
 
 def cos(a, b):
@@ -65,9 +84,9 @@ def main():
             print(f"FAIL tokenize: {text}\n  want {want_ids}\n  got  {got_ids}")
             fails += 1
             continue
-        lp, lsec = run([le, "-m", model, "-p", text, "--embd-output-format", "raw", "-t", os.environ.get("THREADS", "4"), "--log-disable"])
-        ap, asec = run([BIN, "embed", model, text, "--raw"])
-        want, got = vectors(lp.stdout), vectors(ap.stdout)
+        want, lp, lsec = llama_vectors([le, "-m", os.environ.get("LLAMA_MODEL", model), "-p", text, "--embd-output-format", "raw", "-t", os.environ.get("THREADS", "4"), "-fa", os.environ.get("LLAMA_FA", "off")])
+        ap, asec = run([BIN, "embed", model, text, "--raw"] + os.environ.get("EMBED_FLAGS", "").split())
+        got = vectors(ap.stdout)
         if not want or len(want) != len(got):
             print(f"FAIL {text}: {len(want)} vectors from llama.cpp, {len(got)} from ail-llm\n{lp.stderr[-400:]}{ap.stderr[-400:]}")
             fails += 1

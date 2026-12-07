@@ -635,6 +635,7 @@ projections where it has them (`dense_2`, `dense_3`), then normalized.
 | `--embd-normalize N` | `-1` none, `0` max-abs over 32760, `1` taxicab, `2` Euclidean (default), `p` the p-norm |
 | `--raw` | each vector whole on one line, seven decimals (llama-embedding's `--embd-output-format raw`) |
 | `--ids "1 2 3"` | embed these token ids instead of a text |
+| `--exact` | exact products: no rounding of their inputs to the weights' formats (below) |
 
 Each line of TEXT is embedded on its own (llama-embedding's default separator); with more
 than one, the lines show the first 16 numbers. The ids of each text go to standard error.
@@ -646,6 +647,19 @@ architecture and metadata). A `t5` file is refused, as llama-embedding refuses i
 `./run.sh embedcheck MODEL.gguf [TEXT]...` checks each text's ids against `llama-tokenize`
 and each vector against `llama-embedding`'s (cosine at least 0.9999), with
 `LLAMA_EMBEDDING` and `LLAMA_TOKENIZE` naming llama.cpp's programs.
+
+llama.cpp rounds each product's inputs to its weights' format on the CPU (Q8_0 blocks for
+Q8_0 and the 4- and 5-bit formats, Q8_K for the K-quants, half precision for F16) and
+looks GELU up in a half-precision table; `embed` does the same by default
+([src/llm/llround.ail](../src/llm/llround.ail)), and `--exact` keeps the products exact.
+For a quantized file that rounding alone moves the vector by about 1e-4 in cosine, and
+llama-embedding's own vectors move as much between its flash-attention settings, so
+the graph is checked exactly on the file's weights: `llama-quantize --allow-requantize
+IN OUT F32` writes them out as F32 for llama.cpp, and `LLAMA_MODEL=OUT
+EMBED_FLAGS=--exact ./run.sh embedcheck IN` compares (cosine 0.9999999 to 1.0 on every
+model checked; [ARCHITECTURES.md](ARCHITECTURES.md)). embedcheck runs llama-embedding
+with flash attention off (`LLAMA_FA=on` turns it on: it sums the values in half
+precision) and until two runs print the same vectors (its log thread can lose them).
 
 ## Drafts
 
