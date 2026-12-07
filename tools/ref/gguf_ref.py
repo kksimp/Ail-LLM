@@ -47,10 +47,10 @@ def read_gguf(path):
                     at[0] += 8 + struct.unpack_from("<Q", data, at[0])[0]
                 return None
             sz = struct.calcsize("<" + SCALAR[et])
-            if et in (6, 12, 7):
+            if et == 7:
                 at[0] += n * sz
                 return None
-            # Integer arrays (per-layer head counts and widths: OpenELM, DeciLM).
+            # Number arrays (per-layer head counts and widths: OpenELM, DeciLM; Apertus's xIELU).
             vals = list(struct.unpack_from(f"<{n}{SCALAR[et]}", data, at[0]))
             at[0] += n * sz
             return vals
@@ -424,6 +424,13 @@ class GModel(Model):
             # BitNet's norms of the heads before attn_output and of the activations before ffn_down.
             L["sub1"] = opt(f"blk.{i}.attn_sub_norm.weight")
             L["sub2"] = opt(f"blk.{i}.ffn_sub_norm.weight")
+            L["xielu"] = None
+            if "xielu.alpha_n" in meta:
+                # Apertus: ggml_xielu's alpha_n = beta + softplus(alpha_n), alpha_p = softplus(alpha_p).
+                an, ap, be, ep = [(lambda v: v[i] if isinstance(v, list) else v)(meta[f"xielu.{k}"])
+                                  for k in ("alpha_n", "alpha_p", "beta", "eps")]
+                sp = lambda x: x if x > 20.0 else np.log1p(np.exp(x))
+                L["xielu"] = (be + sp(an), sp(ap), be, ep)
             L["moe"] = self.load_moe(arch, meta, t, data, i) if f"blk.{i}.ffn_gate_inp.weight" in t else None
             self.layers.append(L)
         loops = g("num_loops", 1)
@@ -632,7 +639,10 @@ class GModel(Model):
         if L["moe"] is not None:
             return self.moe_fwd(L["moe"], h)
         u = L["up_proj"] @ h + L["up_proj.b"]
-        if L["gate_proj"] is None and self.relu_sqr:
+        if L["gate_proj"] is None and L["xielu"] is not None:
+            an, ap, be, ep = L["xielu"]
+            a = np.where(u > 0.0, ap * u * u + be * u, np.expm1(np.minimum(u, ep)) * an - u * an + be * u)
+        elif L["gate_proj"] is None and self.relu_sqr:
             a = np.maximum(u, 0.0) ** 2
         elif L["gate_proj"] is None:
             a = 0.5 * u * (1.0 + np.tanh(0.7978845608028654 * (u + 0.044715 * u ** 3)))
