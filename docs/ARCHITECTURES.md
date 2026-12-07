@@ -119,6 +119,11 @@ which checks the graph without the rounding (USAGE.md, Embeddings).
 | gte-modernbert-base | `modern-bert` | Q8_0 | F32 weights: cos 1.0000000; on the file 0.99981 to 0.99990 |
 | embeddinggemma-300m | `gemma-embedding` | Q8_0 | F32 weights: cos 1.0000000; on the file 0.99955 to 0.99967 |
 | T5 base encoder | `t5encoder` | Q8_0 | equals `tools/ref/t5_ref.py`'s encoder (cos 0.99999998 or more a token, `--exact`); llama-embedding differs (below) |
+| Mamba 130M | `mamba` | F16 | all match; greedy tokens equal llama.cpp's on 4 prompts |
+| Mamba 2 130M | `mamba2` | Q8_0 | all match; equal to llama.cpp's on the file's F32 copy (4 prompts), near ties on the file (below) |
+| Granite 4.0 H 350M | `granitehybrid` | Q8_0 | all match; equal to llama.cpp's on the file's F32 copy (4 prompts), near ties on the file |
+| Falcon-H1 0.5B Instruct | `falcon-h1` | Q8_0 | all match; greedy tokens equal llama.cpp's on 4 prompts |
+| Jamba 900M (pszemraj, v0.13) | `jamba` | Q8_0 | all match; equal to llama.cpp's on the file's F32 copy (4 prompts), near ties on the file |
 
 On a Q8_0 file the products' rounded inputs flip at block boundaries with any difference
 in the last bit of single precision, which `embed` (double precision) cannot follow, so
@@ -127,3 +132,10 @@ vectors move by as much between its flash-attention settings. llama-embedding ru
 `t5encoder` file through the decoder path, where the attention is causal unless the file
 says `attention.causal = false`, so its token vectors are those of a causal encoder;
 `embed` attends both ways, as T5's encoder does (and as llama.cpp's `t5` encoder does).
+
+The state-space rows: `./run.sh check` (the ids against `llama-tokenize`, eight greedy tokens
+against `tools/ref/gguf_ref.py` with `tools/ref/ssm_ref.py`), then 32 greedy tokens against
+llama.cpp on the check prompts and one more. On a Q8_0 file llama.cpp rounds the products'
+inputs to 8 bits, and where its top two tokens are within about 0.1 (Granite 4.0 H's first
+token after `fn main()`, margin 0.09) it picks the other one; on the same weights written
+out as F32 every token is equal.
