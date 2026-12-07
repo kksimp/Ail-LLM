@@ -16,9 +16,9 @@ import numpy as np
 from ref import Model
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 39: "MXFP4"}
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4"}
 BLOCK = {"MXFP4": (32, 17), "IQ4_NL": (32, 18), "IQ4_XS": (256, 136), "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
-         "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176)}
+         "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176), "TQ1_0": (256, 54), "TQ2_0": (256, 66)}
 
 
 def read_gguf(path):
@@ -49,7 +49,8 @@ def read_gguf(path):
             if n > 4096:
                 at[0] += n * struct.calcsize("<" + SCALAR[et])
                 return None
-            # A short array of numbers (per-layer values: LFM2's head_count_kv).
+            # A short array of numbers (per-layer values: LFM2's head_count_kv; OpenELM's and
+            # DeciLM's head counts and widths; Apertus's xIELU).
             return [take(SCALAR[et]) for _ in range(n)]
         return take(SCALAR[t])
 
@@ -142,6 +143,25 @@ def dequant(data, info):
         if kind == "Q5_0":
             return ((q - 16).astype(np.float32) * d).reshape(shape)
         return (q.astype(np.float32) * d + m).reshape(shape)
+    if kind == "TQ2_0":
+        # ggml's dequantize_row_tq2_0: byte j + m of each half holds weights
+        # j * 4 + 32 l + m in bit pairs l; the weight (q - 1) * d.
+        d = b[:, 64:66].copy().view(np.float16).astype(np.float32)
+        qs = b[:, :64].astype(np.int64).reshape(-1, 2, 1, 32)
+        q = ((qs >> (2 * np.arange(4)).reshape(1, 1, 4, 1)) & 3).reshape(-1, 256)
+        return ((q - 1).astype(np.float32) * d).reshape(shape)
+    if kind == "TQ1_0":
+        # ggml's dequantize_row_tq1_0: base-3 digits, the first the most significant.
+        d = b[:, 52:54].copy().view(np.float16).astype(np.float32)
+        p3 = np.array([1, 3, 9, 27, 81], dtype=np.int64)
+
+        def digits(qb, n):
+            return ((((qb[:, None, :] * p3[:n, None]) & 255) * 3) >> 8).reshape(qb.shape[0], -1)
+        qa = b[:, :32].astype(np.int64)
+        qb = b[:, 32:48].astype(np.int64)
+        qh = b[:, 48:52].astype(np.int64)
+        q = np.concatenate([digits(qa, 5), digits(qb, 5), digits(qh, 4)], axis=1)
+        return ((q - 1).astype(np.float32) * d).reshape(shape)
     if kind == "Q8_0":
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
         q = b[:, 2:].copy().view(np.int8).astype(np.float32)
@@ -210,16 +230,45 @@ def dequant(data, info):
     return out.reshape(shape)
 
 
+class LazyMat:
+    """A quantized matrix (all its rows, as dequant_rows sees a 3-D tensor) dequantized to
+    float32 a few rows at a time whenever it is used: the same values as dequant's."""
+
+    def __init__(self, data, info, r0=0, r1=None):
+        self.data, self.info = data, info
+        rows = int(np.prod(info[1][:-1]))
+        self.r0, self.r1 = r0, rows if r1 is None else r1
+        self.shape = (self.r1 - self.r0, info[1][-1])
+        self.ndim = 2
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            a, b, st = i.indices(self.shape[0])
+            assert st == 1
+            return LazyMat(self.data, self.info, self.r0 + a, self.r0 + b)
+        if i < 0:
+            i += self.shape[0]
+        return dequant_rows(self.data, self.info, self.r0 + i, self.r0 + i + 1)[0]
+
+    def __matmul__(self, x):
+        step = max(1, (1 << 22) // self.shape[1])
+        return np.concatenate([dequant_rows(self.data, self.info, r, min(r + step, self.r1)) @ x
+                               for r in range(self.r0, self.r1, step)])
+
+
 def get_opt(data, t, name):
     return dequant(data, t[name]).astype(np.float64) if name in t else None
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek2-ocr", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
 SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4}
-LN_ARCHS = {"jais", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
+LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
-RELU_SQR = {"arcee", "nemotron"}
+RELU_SQR = {"arcee", "nemotron", "plm", "jais2"}
 NO_ROPE = {"gpt2", "starcoder", "bloom", "mpt", "refact", "jais"}
 
 
@@ -235,16 +284,18 @@ class GModel(Model):
         eos = [meta.get(k, -1) for k in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"]]
         self.cfg = {"eos_token_id": eos}
         self.n_layers = g("block_count") - g("nextn_predict_layers", 0)
-        self.n_heads = g("attention.head_count")
-        self.n_kv = g("attention.head_count_kv", self.n_heads)
-        # A per-layer count of KV heads (LFM2): 0 marks a layer without attention
-        # (a short convolution, lfm.ail); the others share one count.
-        self.recr = [False] * self.n_layers
-        if isinstance(self.n_kv, list):
-            self.recr = [k == 0 for k in self.n_kv[:self.n_layers]]
-            self.n_kv = max(self.n_kv)
+        # Head counts and MLP widths may be per layer (OpenELM, DeciLM): lists. A KV head
+        # count of 0 marks a layer without attention (LFM2's short convolutions, lfm.ail).
+        per = lambda v: list(v)[:self.n_layers] if isinstance(v, list) else [v] * self.n_layers
+        self.nh_l = per(g("attention.head_count"))
+        nkv = per(g("attention.head_count_kv", self.nh_l))
+        self.recr = [k == 0 for k in nkv]
+        self.nkv_l = [k or h for k, h in zip(nkv, self.nh_l)]
+        self.ffn_l = per(g("feed_forward_length"))
+        self.n_heads = max(self.nh_l)
+        self.n_kv = max(k for k, r in zip(self.nkv_l, self.recr) if not r) if not all(self.recr) else self.n_heads
         self.dim = g("embedding_length")
-        self.hd = g("attention.key_length", self.dim // self.n_heads)
+        self.hd = g("attention.key_length", self.dim // self.nh_l[0])
         self.eps = g("attention.layer_norm_rms_epsilon", g("attention.layer_norm_epsilon", 1e-6))
         self.ln = arch in LN_ARCHS
         self.alibi = g("attention.max_alibi_bias",
@@ -289,12 +340,12 @@ class GModel(Model):
         else:
             self.swa = [swa if (pat == 0 or i % pat < pat - 1) and pat != 1 else 0 for i in range(self.n_layers)]
         nz = lambda x: x or 1.0
-        minicpm = arch == "minicpm"
+        minicpm = arch in ("minicpm", "minicpm3")
         self.res_scale = nz(g("residual_scale", 1.4 / np.sqrt(self.n_layers) if minicpm else 1.0))
         self.logit_scale = nz(g("logit_scale", 256.0 / self.dim if minicpm else 1.0))
         if minicpm and not gemma:
             self.emb_scale = g("embedding_scale", 12.0)
-        if arch in ("command-r", "cohere2"):
+        if arch in ("command-r", "cohere2", "minicpm3"):
             self.logit_scale = 1.0 / self.logit_scale
         if not gemma:
             self.emb_scale = nz(self.emb_scale)
@@ -367,8 +418,8 @@ class GModel(Model):
         names = {"q_proj": "attn_q", "k_proj": "attn_k", "v_proj": "attn_v", "o_proj": "attn_output",
                  "gate_proj": "ffn_gate", "up_proj": "ffn_up", "down_proj": "ffn_down"}
         self.layers = []
-        nq, nk, ffn = self.n_heads * self.hd, self.n_kv * self.hd, g("feed_forward_length")
         for i in range(self.n_layers):
+            nq, nk, ffn = self.nh_l[i] * self.hd, self.nkv_l[i] * self.hd, self.ffn_l[i]
             L = {ours: get(f"blk.{i}.{theirs}.weight") for ours, theirs in names.items()
                  if f"blk.{i}.{theirs}.weight" in t}
             if f"blk.{i}.attn_qkv.weight" in t:
@@ -412,9 +463,10 @@ class GModel(Model):
             L["sinks"] = opt(f"blk.{i}.attn_sinks.weight")
             L["att_gate"] = get(f"blk.{i}.attn_gate.weight") if (f"blk.{i}.attn_gate.weight" in t and f"blk.{i}.ssm_ba.weight" not in t) else None
             L["mla"] = None
+            L["nh"], L["nkv"] = self.nh_l[i], self.nkv_l[i]
             if f"blk.{i}.attn_kv_a_mqa.weight" in t:
                 p = f"blk.{i}"
-                M = {"rank": g("attention.kv_lora_rank"), "rope": self.n_rot, "vd": g("attention.value_length")}
+                M = {"rank": g("attention.kv_lora_rank"), "rope": self.n_rot, "vd": g("attention.value_length", self.dim // self.n_heads)}
                 if f"{p}.attn_q_a.weight" in t:
                     M["q"] = [get(f"{p}.attn_q_a.weight"), get(f"{p}.attn_q_b.weight")]
                     M["qn"] = opt(f"{p}.attn_q_a_norm.weight")
@@ -432,6 +484,16 @@ class GModel(Model):
                     M["kv_b"] = get(f"{p}.attn_kv_b.weight")
                 L["mla"] = M
             L["post2"] = opt(f"blk.{i}.post_ffw_norm.weight")
+            # BitNet's norms of the heads before attn_output and of the activations before ffn_down.
+            L["sub1"] = opt(f"blk.{i}.attn_sub_norm.weight")
+            L["sub2"] = opt(f"blk.{i}.ffn_sub_norm.weight")
+            L["xielu"] = None
+            if "xielu.alpha_n" in meta:
+                # Apertus: ggml_xielu's alpha_n = beta + softplus(alpha_n), alpha_p = softplus(alpha_p).
+                an, ap, be, ep = [(lambda v: v[i] if isinstance(v, list) else v)(meta[f"xielu.{k}"])
+                                  for k in ("alpha_n", "alpha_p", "beta", "eps")]
+                sp = lambda x: x if x > 20.0 else np.log1p(np.exp(x))
+                L["xielu"] = (be + sp(an), sp(ap), be, ep)
             L["moe"] = self.load_moe(arch, meta, t, data, i) if f"blk.{i}.ffn_gate_inp.weight" in t else None
             L["conv"] = None
             L["gdn"] = None
@@ -451,6 +513,15 @@ class GModel(Model):
                              "w": get(f"blk.{i}.shortconv.conv.weight").astype(np.float64),
                              "out": get(f"blk.{i}.shortconv.out_proj.weight"), "hist": []}
             self.layers.append(L)
+        loops = g("num_loops", 1)
+        if loops > 1:
+            # Nanbeige's looped layers: the file's layers again for each loop, each run with
+            # its own KV cache, the final norm between loops (llama.cpp's nanbeige graph).
+            phys, skip = self.layers, g("skip_loop_final_norm", False)
+            self.layers = [dict(L, loop_norm=not skip and i == len(phys) - 1 and j < loops - 1)
+                           for j in range(loops) for i, L in enumerate(phys)]
+            self.swa, self.rope_on, self.recr = self.swa * loops, self.rope_on * loops, self.recr * loops
+            self.n_layers = len(self.layers)
         lfm = arch in ("lfm2", "lfm2moe")
         # LFM2's final norm is named token_embd_norm (llama.cpp's OUTPUT_NORM_LFM2).
         self.norm_w = opt("token_embd_norm.weight" if lfm else "output_norm.weight")
@@ -465,11 +536,13 @@ class GModel(Model):
             # absorbed form), scores scaled by mscale squared (llama.cpp's deepseek2 graph).
             absorbed = any(L["mla"] is not None and "k_b" in L["mla"] for L in self.layers)
             self.n_kv = 1 if absorbed else self.n_heads
+            for L in self.layers:
+                L["nkv"] = 1 if absorbed else L["nh"]
             msc = g("rope.scaling.attn_factor", 1.0)
             factor = g("rope.scaling.factor", 0.0)
             if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
                 msc *= 1.0 + 0.1 * (g("rope.scaling.yarn_log_multiplier", 0.0) / 0.1) * np.log(factor)
-            if not g("attention.scale", 0.0):
+            if not g("attention.scale", 0.0) and arch != "minicpm3":
                 self.scale = msc * msc / np.sqrt(g("attention.key_length_mla") if absorbed else self.hd)
         self.k = [[] for _ in range(self.n_layers)]
         self.v = [[] for _ in range(self.n_layers)]
@@ -648,10 +721,14 @@ class GModel(Model):
     def cached(path, data, info):
         """A tensor dequantized once to float32 into build/refcache as .npy, a few million
         weights at a time, then mapped: the OS pages it in and out, so a model's reference
-        needs little committed memory (REF_CACHE=0: in memory as before)."""
+        needs little committed memory (REF_CACHE=0: in memory as before; REF_CACHE=lazy:
+        nothing kept, each product dequantizes its rows again, for models whose float32
+        copy fits neither memory nor disk)."""
         kind, shape, off = info
         if len(shape) < 2:
             return dequant(data, info)
+        if os.environ.get("REF_CACHE") == "lazy":
+            return LazyMat(data, info)
         if os.environ.get("REF_CACHE", "1") == "0":
             # In memory, dequantized a few million weights at a time (no float64 copy of
             # the whole tensor).
@@ -712,7 +789,10 @@ class GModel(Model):
         if L["moe"] is not None:
             return self.moe_fwd(L["moe"], h, self.x_in)
         u = L["up_proj"] @ h + L["up_proj.b"]
-        if L["gate_proj"] is None and self.relu_sqr:
+        if L["gate_proj"] is None and L["xielu"] is not None:
+            an, ap, be, ep = L["xielu"]
+            a = np.where(u > 0.0, ap * u * u + be * u, np.expm1(np.minimum(u, ep)) * an - u * an + be * u)
+        elif L["gate_proj"] is None and self.relu_sqr:
             a = np.maximum(u, 0.0) ** 2
         elif L["gate_proj"] is None:
             a = 0.5 * u * (1.0 + np.tanh(0.7978845608028654 * (u + 0.044715 * u ** 3)))
@@ -722,6 +802,8 @@ class GModel(Model):
                 a = 0.5 * gt * (1.0 + np.tanh(0.7978845608028654 * (gt + 0.044715 * gt ** 3))) * u
             else:
                 a = gt / (1.0 + np.exp(-gt)) * u
+        if L["sub2"] is not None:
+            a = self.rms(a, L["sub2"])
         return L["down_proj"] @ a + L["down_proj.b"]
 
     def rope_at(self, x, pos, inv, ms=None):
@@ -811,6 +893,7 @@ class GModel(Model):
             elif L["gdn"] is not None:
                 o = self.gdn(L["gdn"], h)
             else:
+                nh, nkv = L["nh"], L["nkv"]
                 clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
                 if L["mla"] is not None:
                     q, k, v = self.mla_qkv(L["mla"], h)
@@ -818,19 +901,19 @@ class GModel(Model):
                     q = clip(L["q_proj"] @ h + L["q_proj.b"])
                     if L["qgate"]:
                         # Qwen3-Next: each head's query rows, then its gate's.
-                        qg = q.reshape(self.n_heads, 2, self.hd)
+                        qg = q.reshape(nh, 2, self.hd)
                         q, qgate = qg[:, 0].reshape(-1), qg[:, 1].reshape(-1)
                     k = clip(L["k_proj"] @ h + L["k_proj.b"])
-                    v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
-                q = q.reshape(self.n_heads, self.hd) if self.qk_after else q
-                k = k.reshape(self.n_kv, self.hd) if self.qk_after else k
+                    v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(nkv, self.hd)
+                q = q.reshape(nh, self.hd) if self.qk_after else q
+                k = k.reshape(nkv, self.hd) if self.qk_after else k
                 inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
                 ms = 1.0 if (self.swa[i] and self.swa_plain) else None
                 if self.qk_after and self.rope_on[i]:
                     q = self.rope_at(q, pos, inv, ms)
                     k = self.rope_at(k, pos, inv, ms)
-                q = self.qk_norm(q.reshape(-1), L["qn"], self.n_heads)
-                k = self.qk_norm(k.reshape(-1), L["kn"], self.n_kv)
+                q = self.qk_norm(q.reshape(-1), L["qn"], nh)
+                k = self.qk_norm(k.reshape(-1), L["kn"], nkv)
                 if not self.qk_after and self.rope_on[i]:
                     q = self.rope_at(q, pos, inv, ms)
                     k = self.rope_at(k, pos, inv, ms)
@@ -848,9 +931,9 @@ class GModel(Model):
                 start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
                 if self.swa[i] and self.l4:
                     start = pos // self.swa[i] * self.swa[i]  # Llama 4's chunks
-                rep = self.n_heads // self.n_kv
-                out = np.empty((self.n_heads, self.hd))
-                for hh in range(self.n_heads):
+                rep = nh // nkv
+                out = np.empty((nh, self.hd))
+                for hh in range(nh):
                     kv = hh // rep
                     sc = K[start:, kv, :] @ q[hh] * self.scale
                     if self.alibi:
@@ -868,8 +951,10 @@ class GModel(Model):
                 elif L["mla"] is not None:
                     out = out[:, :L["mla"]["vd"]]
                 if L["qgate"]:
-                    out = out * (1.0 / (1.0 + np.exp(-qgate.reshape(self.n_heads, self.hd))))
+                    out = out * (1.0 / (1.0 + np.exp(-qgate.reshape(nh, self.hd))))
                 att = out.reshape(-1)
+                if L["sub1"] is not None:
+                    att = self.rms(att, L["sub1"])
                 if L["att_gate"] is not None:
                     # AFMoE / MiniCPM 5 MoE: the output times the sigmoid of a gate of the input.
                     att = att / (1.0 + np.exp(-(L["att_gate"] @ h)))
@@ -886,6 +971,8 @@ class GModel(Model):
             if L["post2"] is not None:
                 dn = self.rms(dn, L["post2"])
             x = x + dn * self.res_scale
+            if L.get("loop_norm"):
+                x = self.norm(x, self.norm_w, self.norm_b)
         x = self.norm(x, self.norm_w, self.norm_b)
         # The head a few rows at a time: a float64 copy of a large vocabulary's whole head
         # would double the memory.

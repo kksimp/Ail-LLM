@@ -56,9 +56,11 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         "Q5_0" => FMT_Q5_0
         "IQ4_XS" => FMT_IQ4_XS
         "IQ4_NL" => FMT_IQ4_NL
-        _ => return Fail(msg: "{name}.weight: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, IQ4_NL, IQ4_XS and Q2_K to Q6_K are)")
+        "TQ2_0" => FMT_TQ2_0
+        "TQ1_0" => FMT_TQ1_0
+        _ => return Fail(msg: "{name}.weight: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0 and Q2_K to Q6_K are)")
     mut per := GBLOCK
-    if is_kfmt(fmt) or fmt == FMT_IQ4_XS
+    if is_kfmt(fmt) or fmt == FMT_IQ4_XS or fmt == FMT_TQ2_0 or fmt == FMT_TQ1_0
         per = 256
     elif fmt == FMT_F16 or fmt == FMT_F32 or fmt == FMT_BF16
         per = 1
@@ -266,6 +268,15 @@ ARCHS := [
     "lfm2",
     "lfm2moe",
     "qwen3next",
+    "openelm",
+    "chatglm",
+    "plm",
+    "minicpm3",
+    "bitnet",
+    "deci",
+    "jais2",
+    "nanbeige",
+    "apertus",
 ]
 
 ## Architectures whose norms are LayerNorm (`Config.norm_ln`, llama.cpp's
@@ -287,6 +298,7 @@ LN_ARCHS := [
     "codeshell",
     "olmo",
     "jais",
+    "jais2",
     "dbrx",
 ]
 
@@ -416,7 +428,7 @@ IQ4_NL_VALUES := [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 6
 
 ## The formats `widen_gguf` turns into Q8_0 (2-D matrices only).
 fn widens(t TensorInfo) bool
-    (t.dtype == "Q5_0" or t.dtype == "IQ4_NL") and t.shape.len() == 2
+    ["Q5_0", "IQ4_NL", "TQ2_0", "TQ1_0"].contains(t.dtype) and t.shape.len() == 2
 
 ## `ps` as one `bytes`, joined in pairs: about log2 of the count copies of
 ## each byte.
@@ -433,7 +445,8 @@ fn join_pairs(ps List[bytes]) bytes
 
 ## The file's bytes and header with the matrices of a format the kernels
 ## lack turned into one they have, value for value: each Q5_0 and IQ4_NL
-## matrix as Q8_0 (their experts stay as they are: `FMT_Q5_0`, `FMT_IQ4_NL`). With none the file stays mapped as
+## matrix as Q8_0, each TQ2_0 or TQ1_0 one as Q4_0 (bitnet.ail; experts stay
+## as they are: `FMT_Q5_0`, `FMT_IQ4_NL`). With none the file stays mapped as
 ## it is. With any, the header and every tensor are copied into one buffer,
 ## each tensor at a multiple of 32 and the Q5_0 ones widened in their place,
 ## so the Q5_0 originals are not kept beside their copies: the buffer is the
@@ -465,7 +478,7 @@ fn widen_gguf(d bytes, g Gguf)(bytes, Gguf)
                 push_chunked(mut buf, parts[k], 0, parts[k].len())
             else
                 push_chunked(mut buf, d, t.off, t.off + t.nbytes)
-            dt := if wide.contains(batch[k]) then "Q8_0" else t.dtype
+            dt := if not wide.contains(batch[k]) then t.dtype elif t.dtype.starts_with("TQ") then "Q4_0" else "Q8_0"
             out.tensors[batch[k]] = TensorInfo(
                 dtype: dt,
                 shape: t.shape,
@@ -492,11 +505,15 @@ PUSH_CHUNK := 67108864
 ## that the batch's copies stay small beside the buffer.
 WIDEN_BATCH := 16
 
-## Tensor `t` of `d` widened to Q8_0 where `wide`, else nothing (`widen_gguf`
+## Tensor `t` of `d` widened (to Q8_0, or Q4_0 for TQ2_0 and TQ1_0) where `wide`, else nothing (`widen_gguf`
 ## copies it from the file).
 fn widen_part(d bytes, t TensorInfo, wide bool) bytes
     if not wide
         return b""
+    if t.dtype == "TQ2_0"
+        return bytes.from_list(tq_as_q4_0(d, t, FMT_TQ2_0))
+    if t.dtype == "TQ1_0"
+        return bytes.from_list(tq_as_q4_0(d, t, FMT_TQ1_0))
     bytes.from_list(if t.dtype == "IQ4_NL" then iq4_nl_as_q8_0(d, t) else q5_0_as_q8_0(d, t))
 
 ## Maps the GGUF file at `path`. Nothing is copied but the norms and biases
@@ -516,18 +533,32 @@ pub fn load_gguf(path str) Model ! Fail
     if not ARCHS.contains(arch)
         return Fail(msg: "{path}: architecture {arch} is not supported yet ({ARCHS.join(", ")} are)")
     dim := meta_int(g, "{arch}.embedding_length")?
-    heads := meta_int(g, "{arch}.attention.head_count")?
     # The last `nextn_predict_layers` blocks are multi-token prediction
     # heads (GLM 4.5 and the like) that llama.cpp's graph leaves out.
     n_layers := meta_int(
         g,
         "{arch}.block_count",
     )? - (if nx := g.meta.get("{arch}.nextn_predict_layers") then nx.i else 0)
-    hd := if k := g.meta.get("{arch}.attention.key_length") then k.i else dim / heads
+    # Head counts and MLP widths may be per layer (vheads.ail).
+    hl := meta_layers(d, g, "{arch}.attention.head_count", n_layers, [])?
+    if hl.is_empty()
+        return Fail(msg: "the GGUF metadata has no {arch}.attention.head_count")
+    kvl := meta_layers(d, g, "{arch}.attention.head_count_kv", n_layers, hl)?
+    # A KV head count of 0 marks a layer without attention (LFM2's short
+    # convolutions, lfm.ail).
+    akv := [c for c in kvl if c != 0]
+    vheads := hl.any(|x| x != hl[0]) or akv.any(|x| x != akv[0])
+    if vheads
+        and (hl.any(|x| x == 0) or kvl.any(|x| x == 0) or [i for i in 0..n_layers].any(|i| hl[i] % kvl[i] != 0))
+        return Fail(msg: "{path}: layers without attention or with uneven head groups are not supported yet")
+    heads := hl.max() else 0
+    hd := if k := g.meta.get("{arch}.attention.key_length") then k.i else dim / hl[0]
     # Latent attention (mla.ail) has values narrower than its keys.
     mla := g.tensors.contains("blk.0.attn_kv_a_mqa.weight")
         or g.tensors.contains("blk.1.attn_kv_a_mqa.weight")
-    vd := if v := g.meta.get("{arch}.attention.value_length") then v.i else hd
+    # llama.cpp's value width without the key: dim / heads (MiniCPM 3's
+    # latent attention); other files have kept the key's.
+    vd := if v := g.meta.get("{arch}.attention.value_length") then v.i else (if mla then dim / heads else hd)
     if v := g.meta.get("{arch}.attention.value_length")
         if v.i != hd and not mla
             return Fail(msg: "{path}: value heads of {v.i} and key heads of {hd} are not supported yet")
@@ -535,28 +566,16 @@ pub fn load_gguf(path str) Model ! Fail
     if n_rot > hd or n_rot % 2 != 0
         return Fail(msg: "{path}: a rotation of {n_rot} of {hd} features a head")
     # A mixture of experts may have no dense width: its experts' then.
-    ffn := if f := g.meta.get("{arch}.feed_forward_length") then f.i else meta_int(
-        g,
-        "{arch}.expert_feed_forward_length",
-    )?
+    ffl := meta_layers(d, g, "{arch}.feed_forward_length", n_layers, [])?
+    ffn := if ffl.is_empty() then meta_int(g, "{arch}.expert_feed_forward_length")? else ffl[0]
+    if ffl.any(|x| x == 0)
+        return Fail(msg: "{path}: layers without an MLP are not supported yet")
     # Latent attention runs as one key and value head a query head.
-    mut n_kv := heads
-    if k := g.meta.get("{arch}.attention.head_count_kv")
-        if k.ty == GGUF_ARR
-            # One count a layer (LFM2): 0 for a short convolution (lfm.ail).
-            ks := gguf_ints(d, k)?
-            n_kv = 0
-            for c in ks
-                if c != 0 and n_kv != 0 and c != n_kv
-                    return Fail(msg: "{path}: attention layers with {n_kv} and {c} KV heads are not supported yet")
-                if c != 0
-                    n_kv = c
-        else
-            n_kv = k.i
+    mut n_kv := if akv.is_empty() then heads else akv[0]
     # The absorbed form (`attn_k_b`) runs as one key and value head for all.
     absorbed := g.tensors.contains("blk.0.attn_k_b.weight")
         or g.tensors.contains("blk.1.attn_k_b.weight")
-    if mla and not absorbed
+    if (mla and not absorbed) or vheads
         n_kv = heads
     gemma := arch == "gemma" or arch == "gemma2" or arch == "gemma3"
     # The sliding window and the layers that use it.
@@ -623,7 +642,7 @@ pub fn load_gguf(path str) Model ! Fail
             lv = a.kv_b
             lmla = a
         else
-            qkv := gqkv(d, g, p, heads * hd, n_kv * hd)?
+            qkv := gqkv(d, g, p, hl[i] * hd, kvl[i] * hd)?
             lq = qkv.0
             lk = qkv.1
             lv = qkv.2
@@ -640,7 +659,7 @@ pub fn load_gguf(path str) Model ! Fail
             lu = expert_up(e, 0)
             ld = expert_down(e, 0)
         else
-            gu := ggate_up(d, g, p, ffn)?
+            gu := ggate_up(d, g, p, if ffl.is_empty() then ffn else ffl[i])?
             lg = gu.0
             lu = gu.1
             ld = glin(d, g, "{p}.ffn_down")?
@@ -671,7 +690,9 @@ pub fn load_gguf(path str) Model ! Fail
                 ln1b: norm_bias(d, g, "{p}.attn_norm.bias", arch)?,
                 ln2b: norm_bias(d, g, "{n2}.bias", arch)?,
                 qk_each: (if t := g.tensors.get("{p}.attn_q_norm.weight") then t.shape.len() == 2 else false),
-                gated: g.tensors.contains("{p}.ffn_gate.weight") or lu.rows != ffn or lg.woff != lu.woff,
+                gated: g.tensors.contains("{p}.ffn_gate.weight")
+                or lu.rows != (if ffl.is_empty() then ffn else ffl[i])
+                or lg.woff != lu.woff,
                 qn: gvec_opt(d, g, "{p}.attn_q_norm.weight")?,
                 kn: gvec_opt(d, g, "{p}.attn_k_norm.weight")?,
                 post1: gvec_opt(d, g, p1)?,
@@ -681,16 +702,22 @@ pub fn load_gguf(path str) Model ! Fail
                 moe: mo,
                 sinks: gvec_opt(d, g, "{p}.attn_sinks.weight")?,
                 mla: lmla,
+                nh: if vheads then hl[i] else 0,
+                nkv: if vheads then kvl[i] else 0,
+                sub1: gvec_opt(d, g, "{p}.attn_sub_norm.weight")?,
+                sub2: gvec_opt(d, g, "{p}.ffn_sub_norm.weight")?,
+                xielu: xielu_of(d, g, i)?,
                 conv: lconv,
                 gdn: lgdn,
                 qgate: arch == "qwen3next" and lgdn == none,
-                # A gated delta net's `attn_gate` is its own (gdn.ail).
+                # A gated delta net's `attn_gate` is its own (gdn.ail); Llama 4 norms its
+                # rotated heads, but for its 128-expert model.
                 att_gate: if lgdn != none then [] else gatt_gate(d, g, p)?,
-                # Llama 4 norms its rotated heads, but for its 128-expert model.
                 kq_unit: arch == "llama4"
                 and layer_rotates(arch, i, swa_layer[i], swa, n_layers)
                 and (if ec := g.meta.get("{arch}.expert_count") then ec.i != 128 else true),
             ))
+    layers = loop_layers(g, arch, layers)
     # CodeShell's files may keep only `output` for both.
     embed := glin(d, g, if g.tensors.contains("token_embd.weight") then "token_embd" else "output")?
     mut pos := List[QLin]()
@@ -764,7 +791,7 @@ pub fn load_gguf(path str) Model ! Fail
     # Latent attention: llama.cpp scales the scores by mscale squared, where
     # mscale is YaRN's `1 + 0.1 * log_mul * ln(factor)` times the attention
     # factor (the rotation itself then has none, `yarn_of`).
-    if att_scale == 0.0 and mla
+    if att_scale == 0.0 and mla and arch != "minicpm3"
         mut msc := meta_float(g, "{arch}.rope.scaling.attn_factor", 1.0)
         if stype == "yarn" and factor != 0.0 and factor != 1.0
             msc = msc
@@ -797,13 +824,17 @@ pub fn load_gguf(path str) Model ! Fail
     # MiniCPM's defaults where its file has no keys (llama.cpp): embeddings
     # times 12, each residual branch times 1.4 / sqrt(layers), logits over
     # 256 / dim (its graph is Granite's).
-    minicpm := arch == "minicpm"
+    # MiniCPM 3's graph has the same scales, fixed (llama.cpp).
+    minicpm := arch == "minicpm" or arch == "minicpm3"
     ls := nonzero(meta_float(
         g,
         "{arch}.logit_scale",
         if minicpm then 256.0 / dim.to_float() else 1.0,
     ))
-    logit_div := if arch == "command-r" or arch == "cohere2" then 1.0 / ls else ls
+    # MiniCPM 3 multiplies by its 256 / dim (llama.cpp's graph), as Command R.
+    logit_div := if arch == "command-r"
+        or arch == "cohere2"
+        or arch == "minicpm3" then 1.0 / ls else ls
     # llama.cpp's ALiBi: BLOOM's and Refact's bias of 8, MPT's from its file.
     # Baichuan's 13B (40 layers) by llama.cpp's rule.
     alibi_dflt := if arch == "bloom"
@@ -820,7 +851,7 @@ pub fn load_gguf(path str) Model ! Fail
         eps = e.f
     cfg := Config(
         dim: dim,
-        n_layers: n_layers,
+        n_layers: layers.len(),
         n_heads: heads,
         n_kv: n_kv,
         hd: hd,
@@ -853,7 +884,12 @@ pub fn load_gguf(path str) Model ! Fail
             "{arch}.residual_scale",
             if minicpm then 1.4 / n_layers.to_float().sqrt() else 1.0,
         )),
-        act_plain: if arch == "arcee" or arch == "nemotron" then PLAIN_RELU_SQR else PLAIN_GELU,
+        act_plain: if [
+            "arcee",
+            "nemotron",
+            "plm",
+            "jais2",
+        ].contains(arch) then PLAIN_RELU_SQR else PLAIN_GELU,
         logit_scale: logit_div,
         norm_ln: ln,
         parallel: parallel,
