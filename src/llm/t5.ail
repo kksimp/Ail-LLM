@@ -99,13 +99,30 @@ pub struct T5State
 pub fn t5_encode(m T5Model, ids List[int]) T5State
     e := m.enc
     hs := enc_hidden(e, ids)
+    # Every layer's cross keys and values in one pass (one `run_all` on the GPU).
+    mut ms := List[QLin]()
+    for l in m.layers
+        ms.push(l.ck)
+        ms.push(l.cv)
+    kv := encmms(e, ms, hs)
     T5State(
         ks: [List[List[float]]() for _i in 0..m.layers.len()],
         vs: [List[List[float]]() for _j in 0..m.layers.len()],
-        cks: [enc_mm(e.d, e.bf, l.ck, hs) for l in m.layers],
-        cvs: [enc_mm(e.d, e.bf, l.cv, hs) for l in m.layers],
+        cks: [kv[2 * i] for i in 0..m.layers.len()],
+        cvs: [kv[2 * i + 1] for i in 0..m.layers.len()],
         pos: 0,
     )
+
+## `matvecs` of one decoder input, on the GPU where the encoder's products
+## are (the same bits).
+fn t5mm(e EncModel, qs List[QLin], x List[float]) List[List[float]]
+    if g := e.gpu
+        if genc_has(g, qs)
+            r := genc_mms(g, qs, [x]) else err
+                io.eprint("--gpu-layers: a product failed on the device ({err.msg}); it runs on the CPU")
+                return matvecs(e.d, qs, e.bf, x)
+            return [y[0] for y in r]
+    matvecs(e.d, qs, e.bf, x)
 
 fn no_bias(h int, j int) float
     0.0
@@ -121,7 +138,7 @@ pub fn t5_step(m T5Model, mut s T5State, tok int) List[float]
     mut x := dequant_row(e.d, e.embed, e.bf, tok)
     for li, l in m.layers.enumerate()
         h := rms(x, l.na, e.eps)
-        qkv := matvecs(e.d, [l.q, l.k, l.v], e.bf, h)
+        qkv := t5mm(e, [l.q, l.k, l.v], h)
         s.ks[li].push(qkv[1])
         s.vs[li].push(qkv[2])
         rel := l.rel
@@ -138,24 +155,24 @@ pub fn t5_step(m T5Model, mut s T5State, tok int) List[float]
             j | if rel.is_empty() then 0.0 else rel[rel_bucket(j, pos, nb, false) * nh + hh],
             all_keys,
         )
-        o := matvec(e.d, l.o, e.bf, a)
+        o := t5mm(e, [l.o], a)[0]
         x = [x[i] + o[i] for i in 0..x.len()]
         hc := rms(x, l.nc, e.eps)
-        cq := matvec(e.d, l.cq, e.bf, hc)
+        cq := t5mm(e, [l.cq], hc)[0]
         ca := att_one(cq, s.cks[li], s.cvs[li], nh, e.n_kv, e.hd, 1.0, no_bias, all_keys)
-        co := matvec(e.d, l.co, e.bf, ca)
+        co := t5mm(e, [l.co], ca)[0]
         x = [x[i] + co[i] for i in 0..x.len()]
         hf := rms(x, l.nf, e.eps)
         mut act := List[float]()
         if l.gated
-            gu := matvecs(e.d, [l.gate, l.up], e.bf, hf)
+            gu := t5mm(e, [l.gate, l.up], hf)
             act = [enc_act(EACT_GELU, gu[0][i], false) * gu[1][i] for i in 0..gu[1].len()]
         else
-            act = [enc_act(EACT_RELU, u, false) for u in matvec(e.d, l.up, e.bf, hf)]
-        f := matvec(e.d, l.down, e.bf, act)
+            act = [enc_act(EACT_RELU, u, false) for u in t5mm(e, [l.up], hf)[0]]
+        f := t5mm(e, [l.down], act)[0]
         x = [x[i] + f[i] for i in 0..x.len()]
     s.pos = pos + 1
-    matvec(e.d, m.head, e.bf, rms(x, m.out_norm, e.eps))
+    t5mm(e, [m.head], rms(x, m.out_norm, e.eps))[0]
 
 pub struct T5Gen
     pub ids List[int]
@@ -183,3 +200,23 @@ pub fn t5_generate(m T5Model, tk Tokenizer, ids List[int], n int, emit fn(bytes)
         _ := emit(bytes.from_list(token_bytes(tk, nx)))
         tok = nx
     T5Gen(ids: out, enc_ms: enc_ms, ms: time.since_ms(t1), eos: eos)
+
+## Puts T5's products on the GPU (`--gpu-layers exact`): the encoder's,
+## the decoder's and the head, checked against the CPU at load; the line
+## for standard error.
+pub fn t5_use_gpu(mut m T5Model) str
+    mut ms := List[QLin]()
+    for l in m.enc.layers
+        ms.extend([l.q, l.k, l.v, l.o, l.up, l.gate, l.down])
+    for l in m.layers
+        ms.extend([l.q, l.k, l.v, l.o, l.cq, l.ck, l.cv, l.co, l.up, l.gate, l.down])
+    ms.push(m.head)
+    g := genc_open(m.enc.d, ms) else err
+        return "--gpu-layers: T5 stays on the CPU: {err.msg}"
+    if g.on == 0
+        return "--gpu-layers: T5 stays on the CPU: no matrix has an exact kernel on the device (Q8_0 and Q4_0 have)"
+    why := genc_check(g, m.enc.d, m.enc.bf, enc_first_on(g, ms))
+    if why != ""
+        return "--gpu-layers: the GPU's numbers differ from the CPU's ({why}); T5 stays on the CPU"
+    m.enc.gpu = g
+    genc_line(g)
