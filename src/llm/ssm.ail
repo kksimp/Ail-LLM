@@ -49,6 +49,9 @@ pub struct Ssm
     out QLin
     ## The layer has an MLP after the mixer (the hybrids); Mamba's has none.
     mlp bool
+    ## The layer's attention runs beside the mixer on the same input, and
+    ## their outputs are added (Falcon-H1).
+    attn bool = false
 
 ## One layer's recurrent state: per convolution channel its last `d_conv -
 ## 1` inputs, oldest first (`conv[c * (d_conv - 1) + k]`), and the scan's
@@ -287,12 +290,49 @@ fn ssm_mid(m Model, s Ssm, mut st SsmState, proj List[float]) List[float]
         out.extend(rms_opt(y[g * w..(g + 1) * w], s.norm[g * w..(g + 1) * w], eps))
     out
 
-## A state-space layer for one token: its norm, the mixer into the residual,
-## then the MLP where the layer has one (as `layer_fwd`'s second half).
-fn ssm_layer(m Model, l Layer, s Ssm, x List[float], mut st SsmState) List[float]
+## The attention of layer `l` beside its mixer (`Ssm.attn`) for one token's
+## normed input `h` at position `pos`, as `layer_fwd` runs it.
+fn ssm_att(
+    m Model,
+    l Layer,
+    h List[float],
+    mut kv List[ref KvBlock],
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[float]
+    cfg := m.cfg
+    qkv := layer_qkv(m, l, h)
+    mut q := qkv[0]
+    mut k := qkv[1]
+    lc, ls := layer_rot(m, l, pos, cs, sn)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
+    kv_add1(mut kv, k, qkv[2], m)
+    att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
+    matvec(m.d, l.o, m.bf, att_out(l, att))
+
+## A state-space layer for one token at position `pos` of cache `c` (layer
+## `li`): its norm, the mixer (plus the attention where it runs beside it)
+## into the residual, then the MLP where the layer has one (as `layer_fwd`'s
+## second half).
+fn ssm_layer(
+    m Model,
+    l Layer,
+    s Ssm,
+    x List[float],
+    mut c Cache,
+    li int,
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[float]
     h := pre_norm(m, x, l.ln1, l.ln1b)
-    y := ssm_mid(m, s, mut st, matvec(m.d, s.inp, m.bf, h))
-    o := post_norm(m, matvec(m.d, s.out, m.bf, y), [])
+    mut y := matvec(m.d, s.out, m.bf, ssm_mid(m, s, mut c.ss[li], matvec(m.d, s.inp, m.bf, h)))
+    if s.attn
+        a := ssm_att(m, l, h, mut c.kv[li], pos, cs, sn)
+        y = [a[i] + y[i] for i in 0..y.len()]
+    o := post_norm(m, y, [])
     x2 := [x[i] + o[i] for i in 0..m.cfg.dim]
     if not s.mlp
         return x2
@@ -301,10 +341,10 @@ fn ssm_layer(m Model, l Layer, s Ssm, x List[float], mut st SsmState) List[float
     [x2[i] + dn[i] for i in 0..m.cfg.dim]
 
 ## `ssm_layer` for the tokens of a pass (`layer_fwd_multi`'s streams: token
-## `t` of stream `owner[t]`): the projections read each matrix once for all
-## tokens, the convolution and the scan run token after token on each
-## stream's state, and token `t`'s states after this layer go to
-## `pend[t][li]`. The numbers `ssm_layer` gives each token alone.
+## `t` of stream `owner[t]` at position `at[t]`): the projections read each
+## matrix once for all tokens, the convolution and the scan run token after
+## token on each stream's state, and token `t`'s states after this layer go
+## to `pend[t][li]`. The numbers `ssm_layer` gives each token alone.
 fn ssm_layer_multi(
     m Model,
     l Layer,
@@ -313,6 +353,9 @@ fn ssm_layer_multi(
     mut caches List[Cache],
     li int,
     owner List[int],
+    at List[int],
+    cs List[List[float]],
+    sn List[List[float]],
     mut pend List[List[SsmState]],
     mut ns List[int],
 ) List[List[float]]
@@ -324,7 +367,12 @@ fn ssm_layer_multi(
     for t in 0..nt
         ys.push(ssm_mid(m, s, mut caches[owner[t]].ss[li], projs[t]))
         pend[t][li] = caches[owner[t]].ss[li]
-    os := [post_norm(m, o, []) for o in matvecs_k_ns(m.d, [s.out], m.bf, ys, mut ns)[0]]
+    mut ms := matvecs_k_ns(m.d, [s.out], m.bf, ys, mut ns)[0]
+    if s.attn
+        for t in 0..nt
+            a := ssm_att(m, l, hs[t], mut caches[owner[t]].kv[li], at[t], cs[t], sn[t])
+            ms[t] = [a[i] + ms[t][i] for i in 0..a.len()]
+    os := [post_norm(m, o, []) for o in ms]
     x2 := [[xs[t][i] + os[t][i] for i in 0..dim] for t in 0..nt]
     if not s.mlp
         return x2
@@ -412,10 +460,24 @@ fn ssm_rope_on(g Gguf, arch str) bool
 ## Layer `p` of a GGUF file as a state-space layer (`gssm`), its MLP where
 ## the file has one (`ffn_up`, the hybrids), or none where the layer has
 ## attention. Its unused attention matrices are `fill`.
-fn gssm_layer(d bytes, g Gguf, arch str, p str, ffn int, fill QLin) Layer? ! Fail
+fn gssm_layer(d bytes, g Gguf, arch str, p str, ffn int, fill QLin, nq int, nk int) Layer? ! Fail
     mlp := g.tensors.contains("{p}.ffn_up.weight")
     so := gssm(d, g, arch, p, mlp)?
-    s := so else return none
+    mut s := so else return none
+    # Falcon-H1: attention beside the mixer, its output without a bias
+    # (llama.cpp's graph passes no `wo_b`).
+    mut q := fill
+    mut k := fill
+    mut v := fill
+    mut o := fill
+    if g.tensors.contains("{p}.attn_q.weight") or g.tensors.contains("{p}.attn_qkv.weight")
+        s.attn = true
+        qkv := gqkv(d, g, p, nq, nk)?
+        q = qkv.0
+        k = qkv.1
+        v = qkv.2
+        o = glin(d, g, "{p}.attn_output")?
+        o.bias = []
     mut gate := fill
     mut up := fill
     mut down := fill
@@ -424,16 +486,22 @@ fn gssm_layer(d bytes, g Gguf, arch str, p str, ffn int, fill QLin) Layer? ! Fai
         gate = gu.0
         up = gu.1
         down = glin(d, g, "{p}.ffn_down")?
+    # Falcon-H1's files name the MLP's norm without `.weight`.
+    ln2 := if g.tensors.contains("{p}.ffn_norm") then gvec(d, g, "{p}.ffn_norm")? else gvec_opt(
+        d,
+        g,
+        "{p}.ffn_norm.weight",
+    )?
     Layer(
-        q: fill,
-        k: fill,
-        v: fill,
-        o: fill,
+        q: q,
+        k: k,
+        v: v,
+        o: o,
         gate: gate,
         up: up,
         down: down,
         ln1: gvec(d, g, "{p}.attn_norm.weight")?,
-        ln2: gvec_opt(d, g, "{p}.ffn_norm.weight")?,
+        ln2: ln2,
         gated: not mlp or g.tensors.contains("{p}.ffn_gate.weight") or up.rows != ffn or gate.woff != up.woff,
         ssm: s,
     )

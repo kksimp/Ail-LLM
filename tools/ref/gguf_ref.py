@@ -343,7 +343,7 @@ class GModel(Model):
             for ours in ["o_proj", "up_proj", "down_proj", "gate_proj"]:
                 bias = f"blk.{i}.{names[ours]}.bias"
                 L[ours + ".b"] = get(bias).astype(np.float64) if bias in t else 0.0
-            if arch == "ernie4_5":
+            if arch in ("ernie4_5", "falcon-h1"):
                 L["o_proj.b"] = 0.0  # llama.cpp's ERNIE 4.5 graph has no wo_b
             for ours in ["q_proj", "k_proj", "v_proj"]:
                 if ours + ".b" in L:
@@ -357,6 +357,8 @@ class GModel(Model):
             if oss:
                 n2 = "post_attention_norm"
             L["ln2"] = opt(f"blk.{i}.{n2}.weight")
+            if f"blk.{i}.ffn_norm" in t:
+                L["ln2"] = get(f"blk.{i}.ffn_norm").astype(np.float64)  # Falcon-H1's name
             L["ln1b"] = opt(f"blk.{i}.attn_norm.bias")
             L["ln2b"] = opt(f"blk.{i}.{n2}.bias")
             L["qn"] = opt(f"blk.{i}.attn_q_norm.weight")
@@ -608,7 +610,7 @@ class GModel(Model):
         for i, L in enumerate(self.layers):
             h = self.norm(x, L["ln1"], L["ln1b"]) if L["ln1"] is not None or self.ln else x
             clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
-            if L["ssm"] is not None:
+            if L["ssm"] is not None and "q_proj" not in L:
                 o = ssm_ref.forward(L["ssm"], self.ss[i], h, self.eps)
                 x = x + o * self.res_scale
                 if L["up_proj"] is None and L["moe"] is None:
@@ -655,6 +657,9 @@ class GModel(Model):
             if L["mla"] is not None:
                 out = out[:, :L["mla"]["vd"]]
             o = L["o_proj"] @ out.reshape(-1) + L["o_proj.b"]
+            if L["ssm"] is not None:
+                # Falcon-H1: the mixer beside the attention, on the same input.
+                o = o + ssm_ref.forward(L["ssm"], self.ss[i], h, self.eps)
             if L["post1"] is not None:
                 o = self.rms(o, L["post1"])
             if self.parallel:
