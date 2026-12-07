@@ -6,7 +6,7 @@ import numpy as np
 
 from gguf_ref import dequant, dequant_rows, read_gguf
 
-ARCHS = ("rwkv6", "rwkv7")
+ARCHS = ("rwkv6", "rwkv7", "arwkv7")
 
 
 class RwkvModel:
@@ -19,7 +19,10 @@ class RwkvModel:
         self.dim = g("embedding_length")
         self.hs = g("wkv.head_size")
         self.nh = self.dim // self.hs
-        self.eps = g("attention.layer_norm_epsilon", 1e-5)
+        # ARWKV 7: RMSNorm, the SwiGLU MLP in place of the channel mix.
+        self.mlp = arch == "arwkv7"
+        self.v7 = arch in ("rwkv7", "arwkv7")
+        self.eps = g("attention.layer_norm_rms_epsilon", 1e-6) if self.mlp else g("attention.layer_norm_epsilon", 1e-5)
         self.rescale = g("rescale_every_n_layers", 0)
         # Large matrices are dequantized at each product (`mm`), so a 1.6B model's
         # reference needs no copy of its weights in memory or on disk; small
@@ -34,8 +37,9 @@ class RwkvModel:
             return a if a.ndim >= 2 else a.astype(np.float64)
         self.embed = t["token_embd.weight"]
         self.head = get("output.weight")
-        self.tok_norm = (get("token_embd_norm.weight"), get("token_embd_norm.bias"))
-        self.out_norm = (get("output_norm.weight"), get("output_norm.bias"))
+        opt = lambda name: get(name) if name in t else None
+        self.tok_norm = (opt("token_embd_norm.weight"), opt("token_embd_norm.bias"))
+        self.out_norm = (get("output_norm.weight"), opt("output_norm.bias"))
         self.layers = []
         for i in range(self.n_layers):
             p = f"blk.{i}."
@@ -44,6 +48,10 @@ class RwkvModel:
         self.state = [None] * self.n_layers
 
     def ln(self, x, w, b, eps=None):
+        if w is None:
+            return x
+        if self.mlp:
+            return x / np.sqrt(np.mean(x * x) + self.eps) * w
         y = (x - x.mean()) / np.sqrt(np.var(x) + (self.eps if eps is None else eps))
         return y * w + b
 
@@ -60,17 +68,23 @@ class RwkvModel:
         v_first = None
         for i, L in enumerate(self.layers):
             att_prev, ffn_prev, S = self.state[i]
-            xa = self.ln(x, L["attn_norm"], L["attn_norm.bias"])
-            if self.arch == "rwkv7":
+            xa = self.ln(x, L["attn_norm"], L.get("attn_norm.bias"))
+            if self.v7:
                 out, S, v_first = self.time_mix7(L, xa, att_prev, S, v_first)
             else:
                 out, S = self.time_mix6(L, xa, att_prev, S)
             x = x + out
+            if self.mlp:
+                xf = self.ln(x, L["ffn_norm"], None)
+                gt, up = self.mm(L["ffn_gate"], xf), self.mm(L["ffn_up"], xf)
+                x = x + self.mm(L["ffn_down"], gt / (1.0 + np.exp(-gt)) * up)
+                self.state[i] = (xa, xf, S)
+                continue
             xf = self.ln(x, L["attn_norm_2"], L["attn_norm_2.bias"])
             sx = ffn_prev - xf
             xk = xf + sx * L["channel_mix_lerp_k"]
             k = np.maximum(self.mm(L["channel_mix_key"], xk), 0.0) ** 2
-            if self.arch == "rwkv7":
+            if self.v7:
                 out = self.mm(L["channel_mix_value"], k)
             else:
                 xr = xf + sx * L["channel_mix_lerp_r"]
@@ -92,7 +106,7 @@ class RwkvModel:
         sig = lambda z: 1.0 / (1.0 + np.exp(-z))
         sx = prev - xa
         lf = L["time_mix_lerp_fused"].reshape(-1, self.dim)
-        xr, xw, xk, xv, xx, xg = [xa + sx * lf[j] for j in range(6)] if len(lf) == 6 else [xa + sx * lf[j] for j in range(5)] + [None]
+        xr, xw, xk, xv, xx, xg = ([xa + sx * lf[j] for j in range(len(lf))] + [None])[:6]
         r = self.mm(L["time_mix_receptance"], xr)
         w = L["time_mix_w0"] + self.mm(L["time_mix_w2"], np.tanh(self.mm(L["time_mix_w1"], xw)))
         w = np.exp(-0.606531 * sig(w))
