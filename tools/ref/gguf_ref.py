@@ -225,7 +225,8 @@ class GModel(Model):
         self.clamp = g("attention.clamp_kqv", 0.0)
         self.theta = g("rope.freq_base", 10000.0)
         gemma = arch in ("gemma", "gemma2", "gemma3")
-        self.rope_norm = arch in ROPE_NORM
+        # GLM 4 rotates pairs too, unless the file has M-RoPE sections (rows in NeoX order).
+        self.rope_norm = arch in ROPE_NORM or (arch == "glm4" and "glm4.rope.dimension_sections" not in meta)
         self.gelu = gemma
         self.emb_scale = float(np.sqrt(self.dim)) if gemma else g("embedding_scale", 1.0)
         scale = g("attention.scale", 0.0)
