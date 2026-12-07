@@ -4,7 +4,7 @@ previous token's normed inputs of the time mix and the channel mix, and each hea
 wkv matrix) in place of a KV cache. gguf_ref.py runs it for these architectures."""
 import numpy as np
 
-from gguf_ref import GModel, read_gguf
+from gguf_ref import dequant, dequant_rows, read_gguf
 
 ARCHS = ("rwkv6", "rwkv7")
 
@@ -21,10 +21,19 @@ class RwkvModel:
         self.nh = self.dim // self.hs
         self.eps = g("attention.layer_norm_epsilon", 1e-5)
         self.rescale = g("rescale_every_n_layers", 0)
-        get = lambda name: GModel.cached(path, data, t[name]).astype(np.float64)
-        opt = lambda name: get(name) if name in t else None
-        self.embed = GModel.cached(path, data, t["token_embd.weight"])
-        self.head = GModel.cached(path, data, t["output.weight"])
+        # Large matrices are dequantized at each product (`mm`), so a 1.6B model's
+        # reference needs no copy of its weights in memory or on disk; small
+        # tensors once, vectors in float64.
+        self.data = data
+
+        def get(name):
+            kind, shape, off = t[name]
+            if len(shape) == 2 and shape[0] * shape[1] > (1 << 20):
+                return t[name]
+            a = dequant(data, t[name])
+            return a if a.ndim >= 2 else a.astype(np.float64)
+        self.embed = t["token_embd.weight"]
+        self.head = get("output.weight")
         self.tok_norm = (get("token_embd_norm.weight"), get("token_embd_norm.bias"))
         self.out_norm = (get("output_norm.weight"), get("output_norm.bias"))
         self.layers = []
@@ -39,13 +48,15 @@ class RwkvModel:
         return y * w + b
 
     def mm(self, w, x):
+        if isinstance(w, tuple):
+            w = dequant(self.data, w)
         return w.astype(np.float64) @ x
 
     def step(self, tok, pos):
         if pos == 0:
             self.state = [(np.zeros(self.dim), np.zeros(self.dim), np.zeros((self.nh, self.hs, self.hs)))
                           for _ in range(self.n_layers)]
-        x = self.ln(self.embed[tok].astype(np.float64), *self.tok_norm)
+        x = self.ln(dequant_rows(self.data, self.embed, tok, tok + 1)[0].astype(np.float64), *self.tok_norm)
         v_first = None
         for i, L in enumerate(self.layers):
             att_prev, ffn_prev, S = self.state[i]
@@ -123,7 +134,7 @@ class RwkvModel:
         w2 = L["time_mix_w2"]  # (5, dim, extra)
         ex = w2.shape[-1]
         lf = L["time_mix_lerp_fused"].reshape(5, self.dim)
-        xs = [xa + sx * (w2[j] @ hid[j * ex:(j + 1) * ex] + lf[j]) for j in range(5)]
+        xs = [xa + sx * (self.mm(w2[j], hid[j * ex:(j + 1) * ex]) + lf[j]) for j in range(5)]
         xw, xk, xv, xr, xg = xs
         r = self.mm(L["time_mix_receptance"], xr)
         k = self.mm(L["time_mix_key"], xk)

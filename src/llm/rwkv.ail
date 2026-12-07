@@ -110,7 +110,8 @@ fn rwkv_layer(d bytes, g Gguf, v7 bool, p str, dim int) RwkvLayer ! Fail
     if not v7
         for j in 0..5
             w2s.push(rwkv_rows(d, g, "{p}.time_mix_w2", j * dim, (j + 1) * dim)?)
-    has_g := g.tensors.contains("{p}.time_mix_g1.weight") and g.tensors.contains("{p}.time_mix_g2.weight")
+    has_g := g.tensors.contains("{p}.time_mix_g1.weight")
+        and g.tensors.contains("{p}.time_mix_g2.weight")
     RwkvLayer(
         ln1: gvec(d, g, "{p}.attn_norm.weight")?,
         ln1b: gvec(d, g, "{p}.attn_norm.bias")?,
@@ -311,6 +312,22 @@ fn rwkv_step(m Model, r Rwkv, mut c Cache, tok int) List[float]
     rwkv_push(mut c, RwkvState(layers: next))
     x
 
+## A LoRA's small product (`time_mix_w1` and the like): its rows one after
+## the other on this task, the numbers `dq_matvec` gives (a parallel region
+## costs more than such a product); a larger or quantized matrix by `matvec`.
+fn lmv(m Model, q QLin, x List[float]) List[float]
+    if q.rows * q.cols > LORA_MAX or not (q.fmt == FMT_F16 or q.fmt == FMT_F32)
+        return matvec(m.d, q, m.bf, x)
+    if q.fmt == FMT_F16
+        return [
+            x.dot_f16_le(m.d[q.woff + 2 * r * q.cols..q.woff + 2 * (r + 1) * q.cols])
+            for r in 0..q.rows
+        ]
+    [x.dot(dq_row(m.d, q, r)) for r in 0..q.rows]
+
+## The largest LoRA product `lmv` runs on one task.
+LORA_MAX := 1048576
+
 ## Records the state after one more position.
 fn rwkv_push(mut c Cache, st RwkvState)
     c.rwkv.push(ref st)
@@ -328,7 +345,7 @@ fn rwkv_group_norm(y List[float], r Rwkv, w List[float], b List[float]) List[flo
         return y
     n := r.hs
     out := [
-        layer_norm(y[h * n..(h + 1) * n], w[h * n..(h + 1) * n], b[h * n..(h + 1) * n], 0.00064) par
+        layer_norm(y[h * n..(h + 1) * n], w[h * n..(h + 1) * n], b[h * n..(h + 1) * n], 0.00064)
         for h in 0..r.nh
     ]
     out.flatten()
@@ -347,7 +364,7 @@ fn time_mix7(
     sx := [st.att[i] - xa[i] for i in 0..dim]
     xs := [[xa[i] + sx[i] * l.lerp[j * dim + i] for i in 0..dim] for j in 0..6]
     # Each product has its own shifted input.
-    wl := matvec(m.d, l.dw2, m.bf, [t.tanh() for t in matvec(m.d, l.dw1, m.bf, xs[1])])
+    wl := lmv(m, l.dw2, [t.tanh() for t in lmv(m, l.dw1, xs[1])])
     w := [(-0.606531 * sigmoid(l.w0[i] + wl[i])).exp() for i in 0..dim]
     kq := matvec(m.d, l.k, m.bf, xs[2])
     vq := matvec(m.d, l.v, m.bf, xs[3])
@@ -357,9 +374,9 @@ fn time_mix7(
     if vf.is_empty()
         first = v
     else
-        mx := matvec(m.d, l.v2, m.bf, matvec(m.d, l.v1, m.bf, xs[3]))
+        mx := lmv(m, l.v2, lmv(m, l.v1, xs[3]))
         v = [v[i] + (vf[i] - v[i]) * sigmoid(l.v0[i] + mx[i]) for i in 0..dim]
-    am := matvec(m.d, l.a2, m.bf, matvec(m.d, l.a1, m.bf, xs[4]))
+    am := lmv(m, l.a2, lmv(m, l.a1, xs[4]))
     a := [sigmoid(l.a0[i] + am[i]) for i in 0..dim]
     n := r.hs
     kkr := [kq[i] * l.k_k[i] for i in 0..dim]
@@ -373,22 +390,22 @@ fn time_mix7(
             kk.push(kkr[j] * sc)
     k := [kq[i] + (a[i] * kq[i] * l.k_a[i] - kq[i] * l.k_a[i]) for i in 0..dim]
     heads := [wkv7_head(st.s, rq, w, k, v, kk, a, h, n) par for h in 0..r.nh]
-    mut y := List[float]()
-    mut s := List[float]()
-    for hd in heads
-        y.extend(hd.0)
-        s.extend(hd.1)
-    y = rwkv_group_norm(y, r, l.gn, l.gnb)
-    for h in 0..r.nh
-        mut rk := 0.0
-        for j in h * n..(h + 1) * n
-            rk += k[j] * rq[j] * l.r_k[j]
-        for j in h * n..(h + 1) * n
-            y[j] = y[j] + v[j] * rk
+    y0 := rwkv_group_norm([hd.0 for hd in heads].flatten(), r, l.gn, l.gnb)
+    s := [hd.1 for hd in heads].flatten()
+    rk := [rk_head(k, rq, l.r_k, h * n, n) for h in 0..r.nh]
+    mut y := [y0[j] + v[j] * rk[j / n] for j in 0..dim]
     if l.has_g
-        gm := matvec(m.d, l.g2, m.bf, [sigmoid(t) for t in matvec(m.d, l.g1, m.bf, xs[5])])
+        gm := lmv(m, l.g2, [sigmoid(t) for t in lmv(m, l.g1, xs[5])])
         y = [y[i] * gm[i] for i in 0..dim]
     (matvec(m.d, l.o, m.bf, y), s, first)
+
+## RWKV 7's bonus of head `h` (features `at..at + n`): the sum of `k * r *
+## r_k`, which scales the head's values added to its output.
+fn rk_head(k List[float], r List[float], rk List[float], at int, n int) float
+    mut t := 0.0
+    for j in at..at + n
+        t += k[j] * r[j] * rk[j]
+    t
 
 ## ggml's `rwkv_wkv7` for head `h`: with `S` the head's state (row `i` the
 ## value's feature, column `j` the key's), `sa = S a` for `a = -kk` and
@@ -424,19 +441,25 @@ fn wkv7_head(
 
 ## RWKV 6's time mix (`build_rwkv6_time_mix`): its output and the layer's
 ## new wkv state.
-fn time_mix6(m Model, r Rwkv, l RwkvLayer, xa List[float], st RwkvLayerState)(List[float], List[float])
+fn time_mix6(
+    m Model,
+    r Rwkv,
+    l RwkvLayer,
+    xa List[float],
+    st RwkvLayerState,
+)(List[float], List[float])
     dim := m.cfg.dim
     sx := [st.att[i] - xa[i] for i in 0..dim]
     xxx := [xa[i] + sx[i] * l.lerp_x[i] for i in 0..dim]
-    hid := [t.tanh() for t in matvec(m.d, l.w1, m.bf, xxx)]
+    hid := [t.tanh() for t in lmv(m, l.w1, xxx)]
     ex := hid.len() / 5
-    mix := [matvec(m.d, l.w2s[j], m.bf, hid[j * ex..(j + 1) * ex]) for j in 0..5]
+    mix := [lmv(m, l.w2s[j], hid[j * ex..(j + 1) * ex]) for j in 0..5]
     xs := [[xa[i] + sx[i] * (mix[j][i] + l.lerp[j * dim + i]) for i in 0..dim] for j in 0..5]
     rq := matvec(m.d, l.r, m.bf, xs[3])
     kq := matvec(m.d, l.k, m.bf, xs[1])
     vq := matvec(m.d, l.v, m.bf, xs[2])
     gq := matvec(m.d, l.gate, m.bf, xs[4])
-    wl := matvec(m.d, l.dw2, m.bf, [t.tanh() for t in matvec(m.d, l.dw1, m.bf, xs[0])])
+    wl := lmv(m, l.dw2, [t.tanh() for t in lmv(m, l.dw1, xs[0])])
     w := [(-(l.w0[i] + wl[i]).exp()).exp() for i in 0..dim]
     n := r.hs
     heads := [wkv6_head(st.s, rq, w, kq, vq, l.first, h, n) par for h in 0..r.nh]
