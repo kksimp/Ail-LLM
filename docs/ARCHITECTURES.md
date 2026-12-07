@@ -124,7 +124,7 @@ greedy tokens against `tools/ref/rwkv_ref.py`, and 32 greedy tokens against llam
 | RWKV7 G1 0.1B | `rwkv7` | Q8_0 | all match; 32 greedy tokens and the ids equal llama.cpp's |
 | RWKV-v7 0.1B World v3 | `rwkv7` | F16 | all match; 32 greedy tokens equal llama.cpp's |
 | RWKV-v6 World v2.1 1.6B | `rwkv6` | Q8_0 | all match; the ids equal llama-tokenize's; 32 greedy tokens equal llama.cpp's on 2 of 4 prompts, and on the other 2 llama.cpp leaves the reference at a near tie (margins 0.071, 0.009) where ail follows it |
-| ARWKV-R1 1B5 | `arwkv7` | Q4_K_M | ARWKV_RESULT |
+| ARWKV-R1 1B5 | `arwkv7` | Q4_K_M | all match; the ids equal llama-tokenize's; 32 greedy tokens equal llama.cpp's |
 
 On a Q8_0 file the products' rounded inputs flip at block boundaries with any difference
 in the last bit of single precision, which `embed` (double precision) cannot follow, so
