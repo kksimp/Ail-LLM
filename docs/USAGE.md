@@ -642,6 +642,34 @@ token when there is none), which gives the same tokens. Not yet for RWKV: prefix
 (`--save-cache`, `--load-cache`, `serve --prefix` refuse them), `--gate` and `--helper`.
 The reference is `tools/ref/rwkv_ref.py`, which `gguf_ref.py` runs for these architectures.
 
+## State-space models (Mamba and its hybrids)
+
+GGUF files of `mamba`, `mamba2`, `jamba`, `granitehybrid` (Granite 4.0 H) and `falcon-h1` run
+on the CPU (`src/llm/ssm.ail`, as llama.cpp's `build_mamba_layer` and `build_mamba2_layer`):
+each state-space layer projects its input, runs a causal convolution over each channel's
+last few inputs and the selective scan, and keeps a recurrent state (the convolution's last
+inputs and the scan's state) in place of keys and values. Hybrids mix these layers with
+attention layers (Jamba, Granite 4.0 H) or run both side by side in every layer (Falcon-H1);
+Jamba's MLPs are experts on every other layer. Nothing to set: the file's metadata says which
+layers are which.
+
+A recurrent state cannot be cut back position by position as keys and values can, so the
+cache keeps the states after each token of its last pass, and marks kept across passes at
+about log2(n) earlier positions, further apart the further back: one `d` tokens back for
+each `d` from 2^k to 2^(k+1) - 1. What that means:
+
+- Drafts (`--draft`, the default lookup, a helper) work as for other models: the tokens the
+  model did not choose are cut back from those states, and the output is the same.
+- A request whose prompt starts with everything the cache holds feeds only the rest. One
+  that differs earlier (an edit, a retyped last word, or a chat template that renders the
+  last answer otherwise) is fed again from the nearest kept state before the difference: at
+  most about twice as many tokens as the difference is from the cache's end (`reused` in
+  `serve`'s answer says how much was kept). The output is the same as a fresh run's.
+- `--save-cache` refuses these models (the files hold keys and values), and so does the
+  checker gate (`--gate`), whose repairs rewind to any earlier line.
+- The GPU and Neural Engine options say these architectures run on the CPU only, as for
+  other architectures beyond the plain decoder.
+
 ## Encoder-decoder models (T5)
 
 A GGUF file of architecture `t5` (T5, Flan-T5) generates as llama.cpp's `llama-simple` does:
@@ -965,6 +993,7 @@ src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layer
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
+src/llm/ssm.ail        state-space layers (Mamba, Mamba 2 and the hybrids): convolution, selective scan, the recurrent state in the cache
 src/llm/lfm.ail        LFM2's short convolutions (`lfm2`, `lfm2moe`) and their state beside the KV cache
 src/llm/gdn.ail        Qwen3-Next's and Qwen 3.5's gated delta net and gated attention (`qwen3next`, `qwen35`), the state and its rewind
 src/llm/gemma3n.ail    Gemma 3n: AltUp streams, LAuReL, per-layer inputs, sparsity, shared KV (`gemma3n`)
@@ -997,6 +1026,7 @@ src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completio
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
 tools/ref/gguf_ref.py  the same on a GGUF file: Q4_0, Q8_0, Q4_K, Q6_K, F32 and F16 tensors dequantized
 tools/ref/t5_ref.py    the same for an encoder-decoder (T5)
+tools/ref/ssm_ref.py   the reference's state-space layers: ggml's ssm_conv and ssm_scan in float64
 tools/embedcheck.py    `embed` against llama-embedding: ids and cosine similarity
 tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX does
 tools/check.sh         checks tokens and generations against the reference

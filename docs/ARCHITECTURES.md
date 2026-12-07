@@ -33,9 +33,9 @@ their heads of two widths, per-layer inputs and shared keys and values, with its
 (`tokenizer.ggml.model` `gemma4`: BPE over raw UTF-8 with U+2581 for spaces). Granite SWA
 (`granite_swa`) is Granite with the per-layer window pattern and attention sinks.
 
-## Runs (85)
+## Runs (90)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -64,9 +64,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `clip`, `nomic-bert-moe`, `neo-bert`, `jina-bert-v3`, `eurobert`, `gemma-embedding2`, `pangu-embedded`, `llama-embed`
 
-## State-space, recurrent and hybrid models (10)
+## State-space, recurrent and hybrid models (5)
 
-`plamo2`, `mamba`, `mamba2`, `jamba`, `falcon-h1`, `nemotron_h`, `nemotron_h_moe`, `rwkv6qwen2`, `granitehybrid`, `kimi-linear`
+`plamo2`, `nemotron_h`, `nemotron_h_moe`, `rwkv6qwen2`, `kimi-linear`
 
 ## Mixture of experts, not yet (18)
 
@@ -159,6 +159,23 @@ vectors move by as much between its flash-attention settings. llama-embedding ru
 `t5encoder` file through the decoder path, where the attention is causal unless the file
 says `attention.causal = false`, so its token vectors are those of a causal encoder;
 `embed` attends both ways, as T5's encoder does (and as llama.cpp's `t5` encoder does).
+
+### State-space models (Mamba and its hybrids)
+
+`tools/check.py` against `tools/ref/gguf_ref.py` with `tools/ref/ssm_ref.py` ("all match"
+with `--kv f64` and the default cache, the ids against `llama-tokenize`), then the first
+32 greedy tokens of the check prompts and one more against llama.cpp. On a Q8_0 file
+llama.cpp rounds the products' inputs to 8 bits, and where its top two tokens are close
+(Granite 4.0 H's first token after `fn main()`, margin 0.09) it picks the other one; on the
+same weights written out as F32 (`llama-quantize --allow-requantize`) every token is equal.
+
+| model | architecture | weights | where | result |
+|---|---|---|---|---|
+| Mamba 130M (mradermacher/mamba-130m-hf-GGUF) | `mamba` | F16 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on 4 prompts; `trace` all match |
+| Mamba 2 130M (rpatel622/mamba2-130m-hf-Q8_0-GGUF) | `mamba2` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
+| Granite 4.0 H 350M (ibm-granite/granite-4.0-h-350m-GGUF) | `granitehybrid` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
+| Falcon-H1 0.5B Instruct (ggml-org/Falcon-H1-0.5B-Instruct-Q8_0-GGUF) | `falcon-h1` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on 4 prompts |
+| Jamba 900M v0.13 (bartowski/pszemraj_jamba-900M-v0.13-KIx2-GGUF) | `jamba` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
 
 ### Hybrids (LFM2, Qwen3-Next)
 
