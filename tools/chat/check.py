@@ -184,7 +184,10 @@ def gguf_meta(path):
     }
 
 
-LLAMA3_PRES = {"llama3", "llama-v3", "llama-bpe", "falcon3", "dbrx", "smaug-bpe", "pixtral-llama"}
+# The pre-tokenizers for which llama.cpp's llama-vocab.cpp sets add_bos (not dbrx or smaug-bpe:
+# OLMo 2's files, pre dbrx, get no BOS and keep the template's leading bos_token text).
+LLAMA3_PRES = {"llama3", "llama-v3", "llama-bpe", "falcon3", "falcon-h1", "midm-2.0", "jina-v5-nano", "lfm2",
+               "tekken", "pixtral", "tekken-num3", "chameleon", "nemotron-3.5-embed"}
 
 
 def dir_meta(path):
