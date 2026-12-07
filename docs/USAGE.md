@@ -283,7 +283,18 @@ to match.
 (or `serve ... --prefix FILE`, any number of them) starts from it: only the tokens after
 the longest common prefix with the file's ids are fed. The file names the weights by
 their SHA-256 (computed once per weights file, then kept in the cache directory) and
-carries a checksum per layer; a file for other weights is refused.
+carries a checksum per layer; a file for other weights is refused. Files do not yet hold the
+recurrent state of the hybrid models (LFM2's short convolutions, Qwen3-Next's gated delta
+net), so `--save-cache` and `--load-cache` refuse those models with a note.
+
+The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
+and drafts work on them as on any model: LFM2 keeps each convolution's input of
+every position (a cut drops the later ones), Qwen3-Next the inputs of every position and a
+copy of each layer's state every 32 positions; a cut goes back to the copy at or before it
+and the next token replays the rest, so the numbers are those of a run that never rewound.
+The history costs memory beside the KV cache: 8 bytes a channel and position for each
+convolution layer (80 KiB a token on LFM2-350M, against 12 KiB of half-precision keys and
+values), and for Qwen3-Next 8 bytes a channel and position plus the copies of the state.
 
 A fresh run and a run from a file give the same bits, and so does a file made on another
 machine: `./run.sh samebits` checks the file's own hash and the logits after loading it.
@@ -946,6 +957,8 @@ src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layer
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
+src/llm/lfm.ail        LFM2's short convolutions (`lfm2`, `lfm2moe`) and their state beside the KV cache
+src/llm/gdn.ail        Qwen3-Next's gated delta net and gated attention (`qwen3next`), the state and its rewind
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
 src/llm/kblock.ail     prompt blocks of the 8-bit mode on the pass kernels; `ail-llm prefill` stage timer
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
