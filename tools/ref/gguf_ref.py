@@ -775,6 +775,11 @@ class GModel(Model):
 def main():
     path, ids = sys.argv[1], [int(x) for x in sys.argv[2].split()]
     n = int(sys.argv[3]) if len(sys.argv) > 3 else 16
+    if read_gguf(path)[1].get("general.architecture") == "t5":
+        # An encoder-decoder: t5_ref.py.
+        import t5_ref
+        t5_ref.main(path, ids, n)
+        return
     print("prompt_ids", " ".join(map(str, ids)))
     m = GModel(path)
     logits = None
