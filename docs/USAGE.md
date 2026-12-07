@@ -390,6 +390,23 @@ The values always have one scale per position and KV head. The keys' form is cho
 | `g8` | i8, a scale per 8 numbers | `2 w + w / 2 + 4 n_kv` | 17.7 KiB | 74 MB | 595 MB |
 | `kf16` (default) | f16 (the f16 cache's keys) | `3 w + 4 n_kv` | 21.2 KiB | 89 MB | 712 MB |
 | `chan` | i8 after a fixed scale per channel | `2 w + 8 n_kv` | 14.4 KiB | 61 MB | 484 MB |
+| `q8_0` | keys and values in AIL's Q8_0 blocks | `17 w / 4` | 14.9 KiB | 62 MB | 499 MB |
+
+`q8_0` stores keys and values alike in AIL's own Q8_0 blocks (32 numbers, one half-precision
+scale), and attention runs on AIL's kernels for them (`scores_q8_0`, `mix_q8_0`), not this
+repository's loops, so it is the fast 8-bit form; its rounding is AIL's, stated in AIL's
+`type.bytes.57` and `type.bytes.60`. It needs heads of a multiple of 32 numbers.
+
+Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
+
+| prompt | f16 cache | `kf16` | `q8_0` |
+|---|---|---|---|
+| 1,222 tokens | 62.4 / 33.6 | 20.5 / 7.4 | 54.8 / 29.6 |
+| 4,643 tokens | 48.7 / 16.8 | 7.0 / 2.4 | 37.8 / 15.1 |
+
+Peak memory at 4,643 tokens: f16 688 MB, `kf16` 432 MB, `q8_0` 402 MB. In exact mode `q8_0`
+gave the f16 cache's tokens on 6 of 7 prompts (on one long prompt of another model, a
+different token from output token 18); `kf16` differed on another (the 1,222-token one, from output token 88).
 
 `w = n_kv * hd`. `chan` also keeps the first 16 positions' keys in half precision and `4 w`
 bytes of channel scales per layer, a fixed cost of under 0.5 MB for that shape. Its channel
