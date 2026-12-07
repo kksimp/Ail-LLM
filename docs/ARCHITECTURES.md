@@ -142,5 +142,6 @@ with llama.cpp's `convert_hf_to_gguf.py` (F16).
 |---|---|---|---|---|
 | LFM2 350M (LiquidAI/LFM2-350M-GGUF) | `lfm2` | Q8_0 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's; `trace` all match |
 | LFM2 700M (LiquidAI/LFM2-700M-GGUF) | `lfm2` | Q4_K_M | cloud x86-64 | all match; 32 tokens equal llama.cpp's |
+| LFM2.5 230M (LiquidAI/LFM2.5-230M-GGUF) | `lfm2` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on one prompt, on another llama.cpp leaves the reference at a near tie (margin 0.089) where ail-llm keeps to it |
 | Qwen3-Next 70M TinyStories (theo77186, converted) | `qwen3next` | F16 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's; `trace` all match |
 | tiny-random/lfm2-moe (random weights, converted) | `lfm2moe` | F16 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's |
