@@ -269,7 +269,7 @@ class GModel(Model):
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
         elif arch in ("exaone4", "cohere2") and swa:
             self.rope_on = [bool(w) for w in self.swa]
-        elif arch == "granitehybrid" and not g("rope.scaling.finetuned", True):
+        elif arch == "jamba" or (arch == "granitehybrid" and not g("rope.scaling.finetuned", True)):
             self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
         else:
             self.rope_on = [True] * self.n_layers
@@ -613,7 +613,7 @@ class GModel(Model):
             if L["ssm"] is not None and "q_proj" not in L:
                 o = ssm_ref.forward(L["ssm"], self.ss[i], h, self.eps)
                 x = x + o * self.res_scale
-                if L["up_proj"] is None and L["moe"] is None:
+                if L.get("up_proj") is None and L["moe"] is None:
                     continue
                 h = self.norm(x, L["ln2"], L["ln2b"])
                 x = x + self.mlp(L, h) * self.res_scale

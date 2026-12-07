@@ -56,7 +56,9 @@ pub struct Ssm
 ## One layer's recurrent state: per convolution channel its last `d_conv -
 ## 1` inputs, oldest first (`conv[c * (d_conv - 1) + k]`), and the scan's
 ## state (`d_inner * d_state` numbers, each head's rows one after the
-## other). Empty for a layer without a mixer.
+## other). Empty for a layer without a mixer. A state never changes once
+## made (each token makes a new one), so caches and snapshots share it by
+## reference rather than copy its numbers.
 pub struct SsmState
     conv List[float]
     s List[float]
@@ -64,7 +66,7 @@ pub struct SsmState
 ## The states of every layer after position `pos`.
 pub struct SsmSnap
     pos int
-    st List[SsmState]
+    st List[ref SsmState]
 
 ## Whether `l` has a state-space mixer in place of attention.
 fn has_ssm(l Layer) bool
@@ -80,19 +82,19 @@ pub fn model_has_ssm(m Model) bool
 fn ssm_channels(s Ssm) int
     if s.v2 then s.d_inner + 2 * s.n_group * s.d_state else s.d_inner
 
-fn ssm_zero(s Ssm) SsmState
-    SsmState(conv: [0.0 for _ in 0..ssm_channels(s) * (s.d_conv - 1)], s: [0.0 for _ in 0..s.d_inner * s.d_state])
+fn ssm_zero(s Ssm) ref SsmState
+    ref SsmState(conv: [0.0 for _ in 0..ssm_channels(s) * (s.d_conv - 1)], s: [0.0 for _ in 0..s.d_inner * s.d_state])
 
 ## The empty states of `m`'s layers for a new cache: none where no layer has
 ## a mixer.
-fn ssm_states(m Model) List[SsmState]
+fn ssm_states(m Model) List[ref SsmState]
     if not model_has_ssm(m)
         return []
-    [if s := l.ssm then ssm_zero(s) else SsmState(conv: [], s: []) for l in m.layers]
+    [if s := l.ssm then ssm_zero(s) else ref SsmState(conv: [], s: []) for l in m.layers]
 
 ## `st` with every number 0.
-fn ssm_zeroed(st SsmState) SsmState
-    SsmState(conv: [0.0 for _ in 0..st.conv.len()], s: [0.0 for _ in 0..st.s.len()])
+fn ssm_zeroed(st ref SsmState) ref SsmState
+    ref SsmState(conv: [0.0 for _ in 0..st.conv.len()], s: [0.0 for _ in 0..st.s.len()])
 
 ## The furthest position at most `n` that `c` can be cut back to: `n` for a
 ## cache without state-space layers, else `n` where the cache is there or has
@@ -134,7 +136,7 @@ fn ssm_note(mut c Cache)
         c.ss_snaps.push(SsmSnap(pos: c.pos, st: c.ss))
 
 ## Records `st` as the states after the token at `c.pos - 1`.
-fn ssm_keep(mut c Cache, st List[SsmState])
+fn ssm_keep(mut c Cache, st List[ref SsmState])
     if not c.ss.is_empty()
         c.ss_snaps.push(SsmSnap(pos: c.pos, st: st))
 
@@ -158,36 +160,32 @@ SSM_PARTS := 8
 
 ## The convolution of channels `c0` to `c1 - 1` for one token `xin` (all
 ## channels), its bias and SiLU, and those channels' new state.
-fn conv_part(s Ssm, conv List[float], xin List[float], c0 int, c1 int)(List[float], List[float])
+fn conv_part(s Ssm, st ref SsmState, xin List[float], c0 int, c1 int)(List[float], List[float])
     k := s.d_conv
     mut y := List[float]()
-    mut st := List[float]()
+    mut ns := List[float]()
     for c in c0..c1
         mut sum := 0.0
         for j in 0..k - 1
-            sum += conv[c * (k - 1) + j] * s.conv[c * k + j]
+            sum += st.conv[c * (k - 1) + j] * s.conv[c * k + j]
         sum += xin[c] * s.conv[c * k + k - 1]
         y.push(silu1(sum + s.conv_b[c]))
         for j in 1..k - 1
-            st.push(conv[c * (k - 1) + j])
-        st.push(xin[c])
-    (y, st)
+            ns.push(st.conv[c * (k - 1) + j])
+        ns.push(xin[c])
+    (y, ns)
 
-## The convolution of one token's channels `xin` against state `st`.
-fn ssm_conv(s Ssm, mut st SsmState, xin List[float]) List[float]
-    ch := ssm_channels(s)
-    parts := [
-        conv_part(s, st.conv, xin, p * ch / SSM_PARTS, (p + 1) * ch / SSM_PARTS) par
-        for p in 0..SSM_PARTS
-    ]
-    st.conv = [pt.1 for pt in parts].flatten()
-    [pt.0 for pt in parts].flatten()
+## The convolution of one token's channels `xin` against state `st`: the
+## outputs and the convolution's new state.
+fn ssm_conv(s Ssm, st ref SsmState, xin List[float])(List[float], List[float])
+    # A few multiplies a channel: on one core, as a task costs more.
+    conv_part(s, st, xin, 0, ssm_channels(s))
 
 ## Mamba's scan of channels `c0` to `c1 - 1`: the outputs (with `D`, before
 ## the gate) and the channels' new state rows.
 fn scan1_part(
     s Ssm,
-    st List[float],
+    st ref SsmState,
     x List[float],
     sp List[float],
     bv List[float],
@@ -202,7 +200,7 @@ fn scan1_part(
         xdt := x[c] * sp[c]
         mut sum := 0.0
         for j in 0..ds
-            v := st[c * ds + j] * (sp[c] * s.a[c * ds + j]).exp() + bv[j] * xdt
+            v := st.s[c * ds + j] * (sp[c] * s.a[c * ds + j]).exp() + bv[j] * xdt
             sum += v * cv[j]
             ns.push(v)
         y.push(sum + x[c] * s.d[c])
@@ -212,7 +210,7 @@ fn scan1_part(
 ## a head, B and C those of the head's group).
 fn scan2_part(
     s Ssm,
-    st List[float],
+    st ref SsmState,
     x List[float],
     sp List[float],
     bc List[float],
@@ -236,20 +234,21 @@ fn scan2_part(
             xdt := x[c] * sp[h]
             mut sum := 0.0
             for j in 0..ds
-                v := st[c * ds + j] * da + bc[b0 + j] * xdt
+                v := st.s[c * ds + j] * da + bc[b0 + j] * xdt
                 sum += v * bc[c0 + j]
                 ns.push(v)
             y.push(sum + x[c] * s.d[h])
     (y, ns)
 
 ## The mixer of layer `l` for one token's normed input, through to before
-## the output projection: the gated outputs `ssm_out` takes, and the new
-## state. `proj` is `ssm_in`'s product.
-fn ssm_mid(m Model, s Ssm, mut st SsmState, proj List[float]) List[float]
+## the output projection: the gated outputs `ssm_out` takes, and the state
+## after the token (a new one; `st` stays as it is). `proj` is `ssm_in`'s
+## product.
+fn ssm_mid(m Model, s Ssm, st ref SsmState, proj List[float])(List[float], ref SsmState)
     di := s.d_inner
     ds := s.d_state
     if not s.v2
-        x := ssm_conv(s, mut st, proj[..di])
+        x, conv := ssm_conv(s, st, proj[..di])
         z := proj[di..2 * di]
         xdb := matvec(m.d, s.xproj, m.bf, x)
         r := s.rank
@@ -264,31 +263,31 @@ fn ssm_mid(m Model, s Ssm, mut st SsmState, proj List[float]) List[float]
         dtw := matvec(m.d, s.dt, m.bf, dt)
         sp := [softplus(dtw[c]) for c in 0..di]
         parts := [
-            scan1_part(s, st.s, x, sp, bv, cv, p * di / SSM_PARTS, (p + 1) * di / SSM_PARTS) par
+            scan1_part(s, st, x, sp, bv, cv, p * di / SSM_PARTS, (p + 1) * di / SSM_PARTS) par
             for p in 0..SSM_PARTS
         ]
-        st.s = [pt.1 for pt in parts].flatten()
         y := [pt.0 for pt in parts].flatten()
-        return [silu1(z[c]) * y[c] for c in 0..di]
+        nst := ref SsmState(conv: conv, s: [pt.1 for pt in parts].flatten())
+        return ([silu1(z[c]) * y[c] for c in 0..di], nst)
     ng := s.n_group
     nh := s.rank
     ch := ssm_channels(s)
     z := proj[..di]
-    bc := ssm_conv(s, mut st, proj[di..di + ch])
+    bc, conv := ssm_conv(s, st, proj[di..di + ch])
     sp := [softplus(proj[di + ch + h] + s.dt_b[h]) for h in 0..nh]
     np := SSM_PARTS.min(nh)
-    parts := [scan2_part(s, st.s, bc, sp, bc, p * nh / np, (p + 1) * nh / np) par for p in 0..np]
-    st.s = [pt.1 for pt in parts].flatten()
+    parts := [scan2_part(s, st, bc, sp, bc, p * nh / np, (p + 1) * nh / np) par for p in 0..np]
+    nst := ref SsmState(conv: conv, s: [pt.1 for pt in parts].flatten())
     y0 := [pt.0 for pt in parts].flatten()
     y := [silu1(z[c]) * y0[c] for c in 0..di]
     if s.norm.is_empty()
-        return y
+        return (y, nst)
     eps := if s.norm_eps > 0.0 then s.norm_eps else m.cfg.eps
     w := di / ng
     mut out := List[float]()
     for g in 0..ng
         out.extend(rms_opt(y[g * w..(g + 1) * w], s.norm[g * w..(g + 1) * w], eps))
-    out
+    (out, nst)
 
 ## The attention of layer `l` beside its mixer (`Ssm.attn`) for one token's
 ## normed input `h` at position `pos`, as `layer_fwd` runs it.
@@ -328,7 +327,9 @@ fn ssm_layer(
     sn List[float],
 ) List[float]
     h := pre_norm(m, x, l.ln1, l.ln1b)
-    mut y := matvec(m.d, s.out, m.bf, ssm_mid(m, s, mut c.ss[li], matvec(m.d, s.inp, m.bf, h)))
+    y0, nst := ssm_mid(m, s, c.ss[li], matvec(m.d, s.inp, m.bf, h))
+    c.ss[li] = nst
+    mut y := matvec(m.d, s.out, m.bf, y0)
     if s.attn
         a := ssm_att(m, l, h, mut c.kv[li], pos, cs, sn)
         y = [a[i] + y[i] for i in 0..y.len()]
@@ -356,7 +357,7 @@ fn ssm_layer_multi(
     at List[int],
     cs List[List[float]],
     sn List[List[float]],
-    mut pend List[List[SsmState]],
+    mut pend List[List[ref SsmState]],
     mut ns List[int],
 ) List[List[float]]
     nt := xs.len()
@@ -365,8 +366,10 @@ fn ssm_layer_multi(
     projs := matvecs_k_ns(m.d, [s.inp], m.bf, hs, mut ns)[0]
     mut ys := List[List[float]]()
     for t in 0..nt
-        ys.push(ssm_mid(m, s, mut caches[owner[t]].ss[li], projs[t]))
-        pend[t][li] = caches[owner[t]].ss[li]
+        y, nst := ssm_mid(m, s, caches[owner[t]].ss[li], projs[t])
+        ys.push(y)
+        caches[owner[t]].ss[li] = nst
+        pend[t][li] = nst
     mut ms := matvecs_k_ns(m.d, [s.out], m.bf, ys, mut ns)[0]
     if s.attn
         for t in 0..nt
@@ -449,10 +452,14 @@ fn meta_heads(d bytes, g Gguf, key str, dflt int) int ! Fail
         return v.i
     gguf_ints(d, v)?.max() else 0
 
-## Whether the attention layers rotate: Granite 4's hybrids switch the
-## rotation with `rope.scaling.finetuned` (llama.cpp's `rope_pattern`; on
-## when the file has no key), and their files leave it off.
+## Whether the attention layers rotate: Jamba's never do; Granite 4's
+## hybrids switch the rotation with `rope.scaling.finetuned` (llama.cpp's
+## `rope_pattern`; on when the file has no key), and their files leave it
+## off.
 fn ssm_rope_on(g Gguf, arch str) bool
+    if arch == "jamba"
+        # Jamba's attention has no positions (llama.cpp: "No RoPE").
+        return false
     if arch != "granitehybrid"
         return true
     if v := g.meta.get("{arch}.rope.scaling.finetuned") then v.i != 0 else true
@@ -460,8 +467,21 @@ fn ssm_rope_on(g Gguf, arch str) bool
 ## Layer `p` of a GGUF file as a state-space layer (`gssm`), its MLP where
 ## the file has one (`ffn_up`, the hybrids), or none where the layer has
 ## attention. Its unused attention matrices are `fill`.
-fn gssm_layer(d bytes, g Gguf, arch str, p str, ffn int, fill QLin, nq int, nk int) Layer? ! Fail
-    mlp := g.tensors.contains("{p}.ffn_up.weight")
+fn gssm_layer(
+    d bytes,
+    g Gguf,
+    arch str,
+    p str,
+    i int,
+    dim int,
+    ffn int,
+    fill QLin,
+    nq int,
+    nk int,
+) Layer? ! Fail
+    # Jamba's MLPs are a mixture of experts on every other layer (moe.ail).
+    experts := g.tensors.contains("{p}.ffn_gate_inp.weight")
+    mlp := experts or g.tensors.contains("{p}.ffn_up.weight")
     so := gssm(d, g, arch, p, mlp)?
     mut s := so else return none
     # Falcon-H1: attention beside the mixer, its output without a bias
@@ -481,7 +501,14 @@ fn gssm_layer(d bytes, g Gguf, arch str, p str, ffn int, fill QLin, nq int, nk i
     mut gate := fill
     mut up := fill
     mut down := fill
-    if mlp
+    mut mo := none
+    if experts
+        e := gmoe(d, g, arch, p, i, dim)?
+        gate = expert_gate(e, 0)
+        up = expert_up(e, 0)
+        down = expert_down(e, 0)
+        mo = e
+    elif mlp
         gu := ggate_up(d, g, p, ffn)?
         gate = gu.0
         up = gu.1
@@ -502,6 +529,7 @@ fn gssm_layer(d bytes, g Gguf, arch str, p str, ffn int, fill QLin, nq int, nk i
         down: down,
         ln1: gvec(d, g, "{p}.attn_norm.weight")?,
         ln2: ln2,
-        gated: not mlp or g.tensors.contains("{p}.ffn_gate.weight") or up.rows != ffn or gate.woff != up.woff,
+        gated: not mlp or experts or g.tensors.contains("{p}.ffn_gate.weight") or up.rows != ffn or gate.woff != up.woff,
+        moe: mo,
         ssm: s,
     )
