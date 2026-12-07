@@ -138,8 +138,8 @@ fn xmoe_open(m Model) XMoe ! Fail
     if tens.is_empty()
         return Fail(msg: "no expert tensor is in a format with GPU kernels ({left.join(", ")})")
     # Two products for each picked expert (gate and up), the shared expert's
-    # two, and the chunk experts' two each.
-    slots := 2 * most_used
+    # two, and the chunk experts' two each, for `XMOE_TOKENS` tokens.
+    slots := 2 * most_used * XMOE_TOKENS
     mut xin := List[gpu.Buffer]()
     mut outs := List[gpu.Buffer]()
     for _i in 0..slots
@@ -160,6 +160,9 @@ fn xbuf(dev gpu.Device, size int) gpu.Buffer ! Fail
     b := dev.buffer(size) else err
         return xerr(err)
     b
+
+## The tokens of a pass whose products share a `run_all` (`xmoe_tokens`).
+XMOE_TOKENS := 4
 
 ## The tensor on the device that holds the rows of `q`, -1 for none.
 fn xten_of(xm XMoe, q QLin) int
@@ -225,8 +228,18 @@ fn xmoe_prods(
     xi List[int],
 ) List[List[float]]
     n := ms.len()
+    if n > xm.outs.len()
+        # More products than buffers: in runs of as many as there are.
+        c := xm.outs.len()
+        mut all := List[List[float]]()
+        mut i := 0
+        while i < n
+            e := n.min(i + c)
+            all.extend(xmoe_prods(m, xm, ms[i..e], ins, xi[i..e]))
+            i = e
+        return all
     ti := [xten_of(xm, q) for q in ms]
-    if n > xm.outs.len() or ti.all(|t| t < 0)
+    if ti.all(|t| t < 0)
         return [matvec(m.d, ms[i], m.bf, ins[xi[i]]) for i in 0..n]
     # The packings: `pk[i]` the one matrix `i` reads, `pm[j]` a matrix of
     # packing `j`.
@@ -413,3 +426,58 @@ pub fn use_gpu_moe(mut m Model, name str) str
         return "--gpu-moe: the GPU's numbers differ from the CPU's; the experts stay on the CPU"
     cpu := if xm.left.is_empty() then "" else "; {xm.left.len()} tensors stay on the CPU (no kernels for {xm.left.join(", ")})"
     "--gpu-moe exact on {xm.dev.name()} ({gpu_host(xm.dev)}): {xm.tens.len()} expert tensors, {xm.upload_bytes / 1048576} MiB, uploaded in {xm.upload_ms} ms, the same bits as the CPU{cpu}"
+
+## `moe_fwd` of each of a pass's tokens (`h2` their normed inputs, `x0s`
+## their layer inputs) with the experts on the device: every token's gate and
+## up products in one `xmoe_prods`, then every token's down products in a
+## second, so a pass of `n` tokens waits for the device twice (or a few times,
+## `XMOE_TOKENS` tokens a `run_all`), not `2 n` times. Each product is the one
+## the token gives alone, so the bits are `moe_fwd`'s.
+fn xmoe_tokens(
+    m Model,
+    xm XMoe,
+    mo Moe,
+    h2 List[List[float]],
+    x0s List[List[float]],
+) List[List[float]]
+    n := h2.len()
+    mut picks := List[(List[int], List[float])]()
+    mut ms := List[QLin]()
+    mut ins := List[List[float]]()
+    mut xi := List[int]()
+    mut at := List[int]()
+    for t in 0..n
+        lg := router_logits(m, mo.router, if mo.router_raw then x0s[t] else h2[t])
+        ids, w := moe_pick(mo, lg)
+        picks.push((ids, w))
+        qs, xs := moe_gu(mo, ids, w, h2[t])
+        at.push(ms.len())
+        # Inputs that are the token's own `h2` share one packing.
+        base := ins.len()
+        ins.push(h2[t])
+        for i in 0..qs.len()
+            ms.push(qs[i])
+            if mo.weight_before and i < 2 * ids.len()
+                if i % 2 == 0
+                    ins.push(xs[i])
+                xi.push(ins.len() - 1)
+            else
+                xi.push(base)
+    at.push(ms.len())
+    gu := xmoe_prods(m, xm, ms, ins, xi)
+    mut ds := List[QLin]()
+    mut acts := List[List[float]]()
+    mut dat := List[int]()
+    for t in 0..n
+        ids, _w := picks[t]
+        qs, xs := moe_downs(mo, ids, gu[at[t]..at[t + 1]])
+        dat.push(ds.len())
+        ds.extend(qs)
+        acts.extend(xs)
+    dat.push(ds.len())
+    ys := xmoe_prods(m, xm, ds, acts, [i for i in 0..ds.len()])
+    mut out := List[List[float]]()
+    for t in 0..n
+        _ids, w := picks[t]
+        out.push(moe_sum(mo, w, ys[dat[t]..dat[t + 1]], h2[t]))
+    out

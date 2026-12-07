@@ -4,6 +4,8 @@
 # with the exact cache (--kv f64) and, within F16_MARGIN, with the default half-precision cache.
 # A .gguf file has no tokenizer.json: the reference takes ail-llm's ids; with LLAMA_TOKENIZE naming
 # llama.cpp's llama-tokenize, the ids are checked against llama.cpp's.
+# CHECK_EXTRA: flags added to every generation, such as "--gpu-moe exact", so the device
+# paths are held to the same reference.
 # Needs numpy and tokenizers (installed into .venv-ref if missing).
 import os, subprocess, sys
 
@@ -33,7 +35,8 @@ def out(cmd):
 
 def ail_ids(model, extra):
     # ail-llm prints its ids line on stderr with --quiet, as run.sh's `2>&1 | sed` reads it.
-    p = subprocess.run([BIN, model, "--ids", got_ids_cache, "-n", str(N), "--quiet"] + extra,
+    more = os.environ.get("CHECK_EXTRA", "").split()
+    p = subprocess.run([BIN, model, "--ids", got_ids_cache, "-n", str(N), "--quiet"] + extra + more,
                        capture_output=True, text=True, encoding="utf-8")
     for line in (p.stdout + p.stderr).splitlines():
         if line.startswith("ids "):
