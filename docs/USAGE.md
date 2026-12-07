@@ -50,6 +50,27 @@ with the bias, the residuals, both RMSNorms and SwiGLU as AIL's decode ops: four
 packs for the next one. Attention stays on the CPU over the CPU's cache. The hidden states are
 the CPU's bit for bit (`SAMEBITS_EXTRA="--gpu-layers exact --gpu-head exact" ./run.sh samebits`).
 
+Any other model, every architecture of [ARCHITECTURES.md](ARCHITECTURES.md) and GGUF files,
+takes `--gpu-layers exact` in its generic form (`src/llm/gprod.ail`): each matrix product of a
+token runs on the GPU and everything else of the layer (norms of any kind, attention, rotation,
+activations, mixers, residuals) stays the CPU's code. A matrix uploaded at load carries its
+device copy, and every product of a one-token step that goes through `matvec` or `matvecs` runs
+there: AIL's integer kernel of the weights' format (`block_u4i8` for 4-bit MLX; Q4_0, Q8_0,
+Q4_K, Q5_K, Q6_K, Q3_K and Q2_K of `std.gpu.quant`) over the inputs packed as the CPU packs them,
+then the fold of each row in binary64 with the CPU's expression: on the device (`fold` of
+`std.gpu.decode`) for 4-bit MLX, Q4_0 and Q8_0, and Q4_K, Q5_K and Q2_K with `--act 8`; on the
+CPU from the integer sums read back for the K formats in the exact mode and Q6_K and Q3_K. So
+the hidden states and logits are the CPU's bit for bit, in both activation modes. IQ4_NL, IQ4_XS,
+Q5_0 and the ternary TQ formats run there too, as the Q8_0 or Q4_0 they are widened to at
+load. F16, F32, BF16, Q4_1, Q5_1 and MXFP4 matrices, 8-bit MLX matrices, a mixture's experts
+and RWKV's layers stay on the CPU. At load each matrix is checked on a made-up input (every
+number) and the model over two tokens; the load line says how many matrices run on the GPU
+and why the others do not. The prompt is fed by the CPU's passes as before; drafts and
+`--kv i8` work as on the CPU. One device wait a product, so it is a floor under the faster
+whole-token paths, not a race. `--gpu-head exact` (and `greedy`) takes the same generic
+product for a head that is not a 4-bit MLX matrix (a GGUF file's Q6_K or Q8_0 head): every
+logit, the CPU's bits.
+
 `--gpu-token f32` (also for `serve`) runs a whole decode token on the GPU as one plan: every
 layer, the final norm, the head and the argmax in one `run_all` on AIL's f32 profile (AIL's
 fastest token plan of seed 30a: 12 dispatches a layer), the KV cache on the device in half
@@ -388,7 +409,7 @@ The mode changes the numbers, so it is a mode of its own, like the others: prefi
 and memo files record it and the keys' form (flag 8, the form in bits 4 to 7). A prefix
 file made with `--kv i8` loads only with `--kv i8` and the same form, and one made without
 is refused by it, with a message naming the flag or the form. The GPU forms have no 8-bit
-cache: `--gpu-layers` stays on the CPU with `--kv i8` (one line says so), and `--gpu-token`
+cache: `--gpu-layers` runs its generic form with `--kv i8` (the cache stays the CPU's), and `--gpu-token`
 keeps its device cache in half precision (one line says so; the 8-bit cache is used where
 decoding falls back to the CPU). With `--kv` given, a run ends with a line
 `kv cache: --kv MODE, N positions, B bytes` (the cache's blocks as held).

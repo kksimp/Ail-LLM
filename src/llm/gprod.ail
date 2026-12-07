@@ -1,5 +1,6 @@
 use std.gpu
 use std.gpu.decode as gdec
+use std.gpu.quant as gquant
 use std.time
 
 # `--gpu-layers exact` for every architecture: each matrix product of a
@@ -51,6 +52,9 @@ struct DGg
     ## (Q6_K, Q3_K).
     per int
     fin int
+    ## Rows a kernel run of a CPU fold (`FOLD_CHUNK`): the sums of a large
+    ## matrix (a head) are read back and folded a chunk at a time.
+    chunk int
 
 ## A 4-bit MLX matrix on the device (gdev.ail's product).
 struct DMx
@@ -83,7 +87,13 @@ fn dprod_open(g GDev, d bytes, m QLin) DProd ! Fail
         if why != ""
             return Fail(msg: why)
         mx := DMx(mat: dmat_open(g, d, [m], [[0]], m.act8)?, din: din_new(g, m.cols, m.group)?)
-        return DProd(g: g, act8: m.act8, planes: if m.act8 then 1 else 3, tw: if m.act8 then 1 else 4, mlx: mx)
+        return DProd(
+            g: g,
+            act8: m.act8,
+            planes: if m.act8 then 1 else 3,
+            tw: if m.act8 then 1 else 4,
+            mlx: mx,
+        )
     if is_dq(m.fmt)
         return Fail(msg: "{fmt_name(m.fmt)} has no integer kernel")
     kf := is_kfmt(m.fmt)
@@ -103,11 +113,12 @@ fn dprod_open(g GDev, d bytes, m QLin) DProd ! Fail
     w := g.dev.upload_range(d, m.woff, m.rows * nb * bs) else err
         return gerr(err)
     groups := if per == 16 then nb * 16 else nb
+    chunk := if dev_fold then m.rows else m.rows.min((FOLD_CHUNK / (nb * per * tw)).max(FOLD_ROWS))
     gg := DGg(
         w: w,
         p: p,
         rpt: rpt,
-        sums: buf(g.dev, 4 * m.rows * nb * per * tw)?,
+        sums: buf(g.dev, 4 * chunk * nb * per * tw)?,
         din: DIn(
             xt: buf(g.dev, tw * m.cols)?,
             sx: buf(g.dev, 8 * groups)?,
@@ -119,6 +130,7 @@ fn dprod_open(g GDev, d bytes, m QLin) DProd ! Fail
         groups: groups,
         per: per,
         fin: if dev_fold then FIN_DEV else FIN_CPU,
+        chunk: chunk,
     )
     DProd(g: g, act8: m.act8, planes: planes, tw: tw, gg: gg)
 
@@ -137,7 +149,7 @@ fn gg_xt(pg GPack, n int) bytes
 
 ## The jobs of `m`'s product over `x` (packed and written here), and what
 ## the CPU needs afterwards (`GPack` for a CPU fold).
-fn dprod_jobs(dp DProd, d bytes, m QLin, x List[float]) (List[gpu.Job], GPack) ! Fail
+fn dprod_jobs(dp DProd, d bytes, m QLin, x List[float])(List[gpu.Job], GPack) ! Fail
     g := dp.g
     if mx := dp.mlx
         p := planes_for(x, m)
@@ -149,7 +161,7 @@ fn dprod_jobs(dp DProd, d bytes, m QLin, x List[float]) (List[gpu.Job], GPack) !
     n := x.len()
     xt := gg_xt(pg, n)
     gg.din.xt.put_range(0, xt, 0, xt.len())
-    mut jobs := [gq_job(m.fmt, gg.p, gg.rpt, gg.w, gg.din.xt, gg.sums, gg.nb, m.rows, dp.tw)]
+    mut jobs := [gq_job_at(m.fmt, gg, 0, gg.chunk, dp.tw)]
     if gg.fin == FIN_DEV
         gg.din.sx.write_f64(pg.sx)
         if pg.planes == 1
@@ -175,9 +187,41 @@ fn gg_fold(g GDev, gg DGg, m QLin, planes int, tw int) gpu.Job
     )
     if kf
         # The kernel's two sums a block are 2 apart with one lane.
-        return g.ops.fold(gg.sums, gg.w, gg.w, gg.din.sx, gg.din.cx, gg.din.xs, gg.out, m.rows, gg.nb, 2, 1, 4, 1, s, 0)
+        return g.ops.fold(
+            gg.sums,
+            gg.w,
+            gg.w,
+            gg.din.sx,
+            gg.din.cx,
+            gg.din.xs,
+            gg.out,
+            m.rows,
+            gg.nb,
+            2,
+            1,
+            4,
+            1,
+            s,
+            0,
+        )
     mode := if planes == 1 then 3 else 2
-    g.ops.fold(gg.sums, gg.w, gg.w, gg.din.sx, gg.din.cx, gg.din.xs, gg.out, m.rows, gg.nb, tw, 1, mode, 1, s, 0)
+    g.ops.fold(
+        gg.sums,
+        gg.w,
+        gg.w,
+        gg.din.sx,
+        gg.din.cx,
+        gg.din.xs,
+        gg.out,
+        m.rows,
+        gg.nb,
+        tw,
+        1,
+        mode,
+        1,
+        s,
+        0,
+    )
 
 ## `m`'s rows after its jobs ran: read back, or folded here from the sums,
 ## plus the bias.
@@ -188,18 +232,75 @@ fn dprod_read(dp DProd, d bytes, m QLin, bf List[float], pg GPack) List[float]
         return []
     if gg.fin == FIN_DEV
         return add_bias(m, gg.out.read_f64(m.rows))
-    sums := gg.sums.read_sums(m.rows * gg.nb * gg.per * dp.tw)
-    add_bias(m, cpu_fold(d, m, bf, sums, gg.nb, dp.tw, pg))
+    mut ys := List[float]()
+    mut r0 := 0
+    while r0 < m.rows
+        r1 := m.rows.min(r0 + gg.chunk)
+        if r0 > 0
+            # The first chunk ran with the other products' jobs.
+            dp.g.dev.run_all([gq_job_at(m.fmt, gg, r0, r1, dp.tw)]) else
+                return []
+        sums := gg.sums.read_sums((r1 - r0) * gg.nb * gg.per * dp.tw)
+        ys.extend(cpu_fold(d, m, bf, sums, gg.nb, dp.tw, pg, r0, r1))
+        r0 = r1
+    add_bias(m, ys)
+
+## Rows `r0` to `r1 - 1` of `gg`'s kernel, the sums from the start of its
+## buffer.
+fn gq_job_at(fmt int, gg DGg, r0 int, r1 int, tw int) gpu.Job
+    if fmt == FMT_Q4_0
+        if gg.rpt < 0
+            return gquant.q4_0_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+        return gquant.q4_0_rows_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw, gg.rpt)
+    if fmt == FMT_Q8_0
+        if gg.rpt < 0
+            return gquant.q8_0_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+        return gquant.q8_0_rows_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw, gg.rpt)
+    if fmt == FMT_Q4_K
+        if gg.rpt < 0
+            return gquant.q4_k_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+        return gquant.q4_k_rows_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw, gg.rpt)
+    if fmt == FMT_Q6_K
+        return gquant.q6_k_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+    if fmt == FMT_Q5_K
+        return gquant.q5_k_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+    if fmt == FMT_Q3_K
+        return gquant.q3_k_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+    gquant.q2_k_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
 
 ## Rows a task of `cpu_fold`.
 FOLD_ROWS := 64
 
+## The 32-bit sums a chunk of a CPU fold reads back at most (8 MB).
+FOLD_CHUNK := 2097152
+
 ## The CPU's fold of every row of `m` from the device's sums (`rows4k`'s
 ## and `rows16`'s expressions, in their order), rows in parallel parts.
-fn cpu_fold(d bytes, m QLin, bf List[float], sums List[int], nb int, tw int, pg GPack) List[float]
-    n := (m.rows + FOLD_ROWS - 1) / FOLD_ROWS
+fn cpu_fold(
+    d bytes,
+    m QLin,
+    bf List[float],
+    sums List[int],
+    nb int,
+    tw int,
+    pg GPack,
+    r0 int,
+    r1 int,
+) List[float]
+    n := (r1 - r0 + FOLD_ROWS - 1) / FOLD_ROWS
     [
-        kfold_part(d, m, bf, sums, nb, tw, pg, i * FOLD_ROWS, m.rows.min((i + 1) * FOLD_ROWS)) par
+        kfold_part(
+            d,
+            m,
+            bf,
+            sums,
+            nb,
+            tw,
+            pg,
+            r0,
+            r0 + i * FOLD_ROWS,
+            r1.min(r0 + (i + 1) * FOLD_ROWS),
+        ) par
         for i in 0..n
     ].flatten()
 
@@ -211,6 +312,7 @@ fn kfold_part(
     nb int,
     tw int,
     pg GPack,
+    r0 int,
     a int,
     b int,
 ) List[float]
@@ -223,7 +325,7 @@ fn kfold_part(
             mut acc := 0.0
             mut at := m.woff + r * rb + dat
             for sb in 0..nb
-                k := (r * nb + sb) * 2 * tw
+                k := ((r - r0) * nb + sb) * 2 * tw
                 mut dot := sums[k]
                 mut mins := sums[k + tw]
                 if pg.planes == 3
@@ -246,7 +348,7 @@ fn kfold_part(
             for j in 0..8
                 sa := sc[2 * j]
                 sb2 := sc[2 * j + 1]
-                ka := (r * nb * 16 + g) * tw
+                ka := ((r - r0) * nb * 16 + g) * tw
                 kb := ka + tw
                 if pg.planes == 1
                     acc += sa * (pg.sx[g] * sums[ka].to_float() + pg.cx[g])
