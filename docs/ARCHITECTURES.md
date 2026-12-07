@@ -11,15 +11,18 @@ and `stdh` run a GGUF file of Q4_K and Q6_K matrices in llama.cpp's rotation ord
 Mistral, SmolLM2, Falcon 3) or with an embedding scale, the q and k rows put in Hugging
 Face's order at upload. Files that scale their rotation frequencies (Llama 3's
 `rope_freqs`, YaRN) stay on the CPU until std.gpu.token takes them (kksimp/ail#2293). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
-Q8_0 on the integer kernels; F32, F16, BF16, Q4_1, Q5_1, MXFP4 and Q5_0 experts by dequantized
-rows (kernels asked for in kksimp/ail#2270). Mixtures of experts (`src/llm/moe.ail`) follow
+Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0 at load; F32, F16,
+BF16, Q4_1, Q5_1, IQ4_XS, MXFP4, Q5_0 and IQ4_NL experts by dequantized rows (kernels asked for in
+kksimp/ail#2270). IQ1 to IQ3 and TQ1_0/TQ2_0 are refused by name. Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, shared experts;
 DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, not the absorbed
-`attn_k_b` form yet.
+`attn_k_b` form yet. LFM2's short convolutions (`src/llm/lfm.ail`) and Qwen3-Next's gated
+delta net and gated attention (`src/llm/gdn.ail`) keep their state beside the KV cache and
+rewind with it, so prompt reuse and drafts work on them; prefix files refuse them for now.
 
-## Runs (53)
+## Runs (56)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `t5`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -38,9 +41,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `clip`, `nomic-bert-moe`, `neo-bert`, `jina-bert-v3`, `eurobert`, `gemma-embedding2`, `pangu-embedded`, `llama-embed`
 
-## State-space, recurrent and hybrid models, not yet (11)
+## State-space, recurrent and hybrid models (8)
 
-`qwen3next`, `plamo2`, `nemotron_h`, `nemotron_h_moe`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `arwkv7`, `lfm2`, `lfm2moe`, `kimi-linear`
+`plamo2`, `nemotron_h`, `nemotron_h_moe`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `arwkv7`, `kimi-linear`
 
 ## Mixture of experts, not yet (33)
 
@@ -119,11 +122,6 @@ which checks the graph without the rounding (USAGE.md, Embeddings).
 | gte-modernbert-base | `modern-bert` | Q8_0 | F32 weights: cos 1.0000000; on the file 0.99981 to 0.99990 |
 | embeddinggemma-300m | `gemma-embedding` | Q8_0 | F32 weights: cos 1.0000000; on the file 0.99955 to 0.99967 |
 | T5 base encoder | `t5encoder` | Q8_0 | equals `tools/ref/t5_ref.py`'s encoder (cos 0.99999998 or more a token, `--exact`); llama-embedding differs (below) |
-| Mamba 130M | `mamba` | F16 | all match; greedy tokens equal llama.cpp's on 4 prompts |
-| Mamba 2 130M | `mamba2` | Q8_0 | all match; equal to llama.cpp's on the file's F32 copy (4 prompts), near ties on the file (below) |
-| Granite 4.0 H 350M | `granitehybrid` | Q8_0 | all match; equal to llama.cpp's on the file's F32 copy (4 prompts), near ties on the file |
-| Falcon-H1 0.5B Instruct | `falcon-h1` | Q8_0 | all match; greedy tokens equal llama.cpp's on 4 prompts |
-| Jamba 900M (pszemraj, v0.13) | `jamba` | Q8_0 | all match; equal to llama.cpp's on the file's F32 copy (4 prompts), near ties on the file |
 
 On a Q8_0 file the products' rounded inputs flip at block boundaries with any difference
 in the last bit of single precision, which `embed` (double precision) cannot follow, so
@@ -133,9 +131,83 @@ vectors move by as much between its flash-attention settings. llama-embedding ru
 says `attention.causal = false`, so its token vectors are those of a causal encoder;
 `embed` attends both ways, as T5's encoder does (and as llama.cpp's `t5` encoder does).
 
-The state-space rows: `./run.sh check` (the ids against `llama-tokenize`, eight greedy tokens
-against `tools/ref/gguf_ref.py` with `tools/ref/ssm_ref.py`), then 32 greedy tokens against
-llama.cpp on the check prompts and one more. On a Q8_0 file llama.cpp rounds the products'
-inputs to 8 bits, and where its top two tokens are within about 0.1 (Granite 4.0 H's first
-token after `fn main()`, margin 0.09) it picks the other one; on the same weights written
-out as F32 every token is equal.
+### State-space models (Mamba and its hybrids)
+
+`tools/check.py` against `tools/ref/gguf_ref.py` with `tools/ref/ssm_ref.py` ("all match"
+with `--kv f64` and the default cache, the ids against `llama-tokenize`), then the first
+32 greedy tokens of the check prompts and one more against llama.cpp. On a Q8_0 file
+llama.cpp rounds the products' inputs to 8 bits, and where its top two tokens are close
+(Granite 4.0 H's first token after `fn main()`, margin 0.09) it picks the other one; on the
+same weights written out as F32 (`llama-quantize --allow-requantize`) every token is equal.
+
+| model | architecture | weights | where | result |
+|---|---|---|---|---|
+| Mamba 130M (mradermacher/mamba-130m-hf-GGUF) | `mamba` | F16 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on 4 prompts; `trace` all match |
+| Mamba 2 130M (rpatel622/mamba2-130m-hf-Q8_0-GGUF) | `mamba2` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
+| Granite 4.0 H 350M (ibm-granite/granite-4.0-h-350m-GGUF) | `granitehybrid` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
+| Falcon-H1 0.5B Instruct (ggml-org/Falcon-H1-0.5B-Instruct-Q8_0-GGUF) | `falcon-h1` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on 4 prompts |
+| Jamba 900M v0.13 (bartowski/pszemraj_jamba-900M-v0.13-KIx2-GGUF) | `jamba` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
+
+### Hybrids (LFM2, Qwen3-Next)
+
+Each against `tools/ref/gguf_ref.py` (`tools/check.py`: "all match" with `--kv f64` and the
+default cache), the ids against `llama-tokenize` (`tools/tokcheck.py`, 60 texts), and the
+first 32 greedy tokens of a short prompt against llama.cpp's `llama-simple` (master of
+2026-12-06). The last two models have no small official GGUF: converted from Hugging Face
+with llama.cpp's `convert_hf_to_gguf.py` (F16).
+
+| model | architecture | weights | where | result |
+|---|---|---|---|---|
+| LFM2 350M (LiquidAI/LFM2-350M-GGUF) | `lfm2` | Q8_0 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's; `trace` all match |
+| LFM2 700M (LiquidAI/LFM2-700M-GGUF) | `lfm2` | Q4_K_M | cloud x86-64 | all match; 32 tokens equal llama.cpp's |
+| LFM2.5 230M (LiquidAI/LFM2.5-230M-GGUF) | `lfm2` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on one prompt, on another llama.cpp leaves the reference at a near tie (margin 0.089) where ail-llm keeps to it |
+| Qwen3-Next 70M TinyStories (theo77186, converted) | `qwen3next` | F16 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's; `trace` all match |
+| tiny-random/lfm2-moe (random weights, converted) | `lfm2moe` | F16 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's |
+
+### Decoders (the architecture sweep)
+
+Real GGUF files from Hugging Face, the ids against `llama-tokenize` (`tools/tokcheck.py`, 60
+texts each, all equal), the first greedy tokens of two prompts ("The capital of France
+is", "def fibonacci(n):") against llama.cpp's `llama-simple` (master of 2026-12-06), and
+`--chat` against llama.cpp's template (`tools/chat/check.py`). `tools/check.sh` against
+the NumPy reference only where the box had the memory. Where the tokens part, the
+"margin" is llama.cpp's own gap between its first and second token there: llama.cpp
+rounds the products' inputs to 8 bits, so a gap that small is a near tie (ail-llm's
+`--act 8` moves the logits of the Q2_K 7B files by as much as they differ from
+llama.cpp's). The tiny files are random F32 decoders of the architecture written with
+gguf-py, run against llama.cpp the same way.
+
+| model | architecture | weights | result |
+|---|---|---|---|
+| OLMo 2 0425 1B Instruct | `olmo2` | Q5_0, Q6_K | 32 tokens equal on one prompt, 11 then a near tie (0.015); chat equal |
+| OLMo 3 7B Instruct | `olmo2` (window layers, YaRN) | Q2_K, Q3_K, Q6_K | 12 tokens equal on both prompts (before the fix: apart at the second token) |
+| tiny_starcoder_py | `starcoder` | F16 | all match; 32 tokens equal on both |
+| Refact 1.6B fim | `refact` | Q5_1, Q6_K | 32 equal; 7 then a near tie (0.0003) |
+| EXAONE 4.0 1.2B | `exaone4` | Q8_0 | 32 equal on both; chat: see below |
+| EXAONE 4.0 1.2B | `exaone4` | IQ4_XS | equal |
+| Granite 3.3 2B Instruct | `granite` | Q4_1, Q6_K | 16 equal on both; chat equal |
+| Granite 3.1 3B A800M Instruct | `granitemoe` | Q3_K_M | 16 equal; 2 then a near tie (0.17 at 28); chat equal |
+| Granite 3.1 3B A800M Instruct | `granitemoe` | IQ4_NL (experts too) | 16 equal; 5 then a near tie (0.011) |
+| Command R7B 12-2024 | `cohere2` | Q2_K, Q3_K, Q4_K, Q6_K | 10 equal on both; chat equal to the Jinja template |
+| Aya 23 8B | `command-r` | Q2_K, Q3_K, Q4_K, Q6_K | 10 equal on both; chat equal |
+| Gemma 3 270M it | `gemma3` | IQ4_NL, Q5_1, Q8_0 | all match; 32 equal on both; chat equal |
+| Gemma 3 270M it | `gemma3` | F16 | all match; equal |
+| Gemma 3 270M it | `gemma3` | UD-IQ2_XXS | refused: IQ3_S, by tensor name |
+| SmolLM3 3B | `smollm3` | Q4_K_M | 16 equal; 3 then a near tie (0.035); chat equal |
+| Ministral 3 3B Instruct 2512 | `mistral3` | Q4_K_M | 16 equal on both; chat equal |
+| AFM 4.5B | `arcee` | Q2_K mix | 2 equal, then a near tie (0.096); apart at once on the other (0.05, flat logits); a tiny YaRN x20 `arcee` file equals llama.cpp; chat equal |
+| replit-code v1.5 3B | `mpt` | Q4_0, Q6_K | 16 equal on both |
+| Llama 3.2 1B Instruct | `llama` | IQ4_XS, Q5_K, Q6_K | 13 and 8 then near ties (0.041; 0.12 at 24); chat equal |
+| Nemotron Mini 4B Instruct | `nemotron` | Q3_K_L | equal on both (one stops at end of text); chat equal |
+| Qwen2.5 0.5B Instruct | `qwen2` | Q5_0, Q8_0 | all match; 32 equal on both; chat equal |
+| Phi-2 | `phi2` | Q5_0, Q6_K | equal on both |
+| XVERSE 7B Chat | `xverse` | Q2_K, Q3_K, Q6_K | equal on one; 8 then apart on the other (1.8, a degenerate repeat where `--act 8` moves the logits as far) |
+| Baichuan 2 7B Chat | `baichuan` | Q2_K, Q3_K, Q6_K | 7 then a near tie (0.72 at 35); apart at once on the other (0.20 at 66, the logits 0.26 apart after a common shift) |
+| CodeShell 7B | `codeshell` | Q2_K, Q3_K, Q6_K | 10 equal on both |
+| tiny, 3 layers | `glm4` | F32, IQ4_NL, IQ4_XS | 24 equal (before the fix: apart at once); IQ4_NL, IQ4_XS: all match |
+| tiny, 3 layers | `orion`, `plamo`, `seed_oss` | F32 | logits equal; 24 tokens equal on both |
+| tiny, 32 layers | `baichuan`, `xverse` | F32 | logits within 3e-4; 24 tokens equal on both |
+
+Chat: EXAONE 4's template drops the system turn in llama.cpp (its `continue`); ail-llm
+renders what Jinja renders. XVERSE and Baichuan 2 files carry no template: `--chat`
+refuses them by name, where llama.cpp falls back to ChatML.
