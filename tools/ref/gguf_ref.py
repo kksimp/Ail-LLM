@@ -201,7 +201,7 @@ LN_ARCHS = {"jais", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcod
             "cohere2", "orion", "nemotron", "codeshell", "olmo"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
 RELU_SQR = {"arcee", "nemotron"}
-MROPE_ARCHS = {"qwen2vl", "qwen3vl"}
+MROPE_ARCHS = {"qwen2vl", "qwen3vl", "hunyuan_vl"}
 IMROPE_ARCHS = {"qwen3vl"}
 
 
@@ -249,6 +249,9 @@ class GModel(Model):
         self.relu_sqr = arch in RELU_SQR
         self.clamp = g("attention.clamp_kqv", 0.0)
         self.theta = g("rope.freq_base", 10000.0)
+        if arch == "hunyuan_vl" and g("rope.scaling.alpha", 0.0) > 0.0:
+            # XDRoPE's NTK-aware base (llama.cpp's hunyuan_vl)
+            self.theta *= g("rope.scaling.alpha") ** (self.hd / (self.hd - 2))
         gemma = arch in ("gemma", "gemma2", "gemma3")
         self.rope_norm = arch in ROPE_NORM
         self.gelu = gemma
@@ -260,7 +263,7 @@ class GModel(Model):
         if not scale and arch == "jais":
             scale = 1.0 / self.hd
         self.scale = scale or 1.0 / np.sqrt(self.hd)
-        self.qk_after = arch == "hunyuan-dense"
+        self.qk_after = arch in ("hunyuan-dense", "hunyuan_vl")
         self.att_cap = g("attn_logit_softcapping", 50.0 if arch == "gemma2" else 0.0)
         self.fin_cap = g("final_logit_softcapping", 30.0 if arch in ("gemma2", "gemma3n") else 0.0)
         swa = g("attention.sliding_window", 4096 if arch == "gemma2" else 0) if arch in SWA_PATTERN else 0
@@ -304,7 +307,7 @@ class GModel(Model):
             if factor and factor != 1.0 and g("rope.scaling.type") != "yarn":
                 self.inv = self.inv / factor
         secs = g("rope.dimension_sections")
-        if arch in MROPE_ARCHS and secs:
+        if arch in MROPE_ARCHS and secs and secs[0] > 0 and secs[1] > 0:
             self.inv = self.inv * mrope_rotates(secs, arch in IMROPE_ARCHS, half)
         self.inv_swa = None
         if arch in ("gemma3", "gemma3n") or g("rope.freq_base_swa") is not None:

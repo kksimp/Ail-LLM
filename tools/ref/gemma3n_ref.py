@@ -115,5 +115,6 @@ class G3nModel(GModel):
                 s = s + u * t2 / np.linalg.norm(u)
                 k += 1
         x = self.rms(s / ALTUP, self.norm_w)
-        y = self.head @ x
+        # The head in slices: a float32 table times a float64 vector makes a float64 copy.
+        y = np.concatenate([self.head[r:r + 16384].astype(np.float64) @ x for r in range(0, len(self.head), 16384)])
         return self.fin_cap * np.tanh(y / self.fin_cap)
