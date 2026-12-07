@@ -657,7 +657,7 @@ def main():
     n = int(sys.argv[3]) if len(sys.argv) > 3 else 16
     print("prompt_ids", " ".join(map(str, ids)))
     arch = read_gguf(path)[1]["general.architecture"]
-    if arch in ("rwkv6", "rwkv7"):
+    if arch in ("rwkv6", "rwkv7", "arwkv7"):
         from rwkv_ref import RwkvModel
         m = RwkvModel(path)
     else:
