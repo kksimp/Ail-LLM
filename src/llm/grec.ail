@@ -1,0 +1,959 @@
+use std.gpu
+use std.time
+
+# The recurrent layers' state on the GPU (`--gpu-layers exact` on a model with
+# such layers): Mamba and Mamba-2 mixers (Mamba, Granite 4.0 H, Falcon-H1,
+# Jamba). The convolution, the selective scan, the gate and Mamba-2's grouped
+# RMSNorm are this file's kernels (`REC_MSL`, Metal Shading Language that
+# std.gpu also runs on Vulkan and CUDA, std.gpu.61) in software binary64, as
+# `std.gpu.decode` computes: every operation rounds as the CPU's `float`, and
+# `exp` and `ln` are fdlibm's, as AIL's, so a token's numbers are the CPU's
+# bit for bit. The products stay where the model runs them (the CPU here); a
+# layer writes its input projection once and reads back the mixer's output,
+# and the state itself never leaves the device.
+#
+# The states live in a pool of slots, one slot holding every state-space
+# layer's convolution and scan state after one token. A state is
+# `SsmState(slot, ver)`: the slot and the version it was written as; each
+# write of a slot gives it a new version, so a state whose slot was written
+# again since is gone (`ss_held` false). A pass of `nt` tokens takes up to
+# `REC_KEEP` slots for each stream: the last tokens' states each have their
+# own, the ones before share the first and only the last of those stays
+# (ssm.ail's snapshots of those are gone, and `ssm_reach` skips them, so a cut
+# feeds those tokens again rather than reading a lost state). A slot is taken
+# from those no cache of the pass reads; one a snapshot still holds is read
+# back into that snapshot first, so the marks that prompt reuse goes back to
+# survive (they are few: `ssm_mark`).
+
+## Most of the states a stream's pass keeps on the device, the last tokens'.
+REC_KEEP := 8
+
+## Fewest and most slots in the pool, and the bytes it may take.
+REC_SLOTS_MIN := 4
+REC_SLOTS_MAX := 48
+REC_POOL_BYTES := 1073741824
+
+## The slots on the device: `slots` of `n` numbers (binary64) in one buffer,
+## each slot's version (`ver`, 0 for never written) and where the search for
+## a free one starts.
+pub struct SsPool
+    buf gpu.Buffer
+    n int
+    slots int
+    ver List[int]
+    next int
+    tick int
+
+## A state-space layer on the device: where its convolution state and scan
+## state start in a slot, and its vectors (binary64).
+struct SsW
+    li int
+    co int
+    so int
+    cn int
+    sn int
+    cw gpu.Buffer
+    cb gpu.Buffer
+    a gpu.Buffer
+    d gpu.Buffer
+    dtb gpu.Buffer
+    norm gpu.Buffer
+
+## The kernels of `REC_MSL`.
+struct RecK
+    conv gpu.Pipeline
+    scan1 gpu.Pipeline
+    scan2 gpu.Pipeline
+    gnorm gpu.Pipeline
+    copy gpu.Pipeline
+
+## Buffers a pass of a layer writes and reads, grown as passes need, and the
+## slot and version each token of the pass writes (`grec_pass`).
+struct RecBufs
+    cap int
+    p gpu.Buffer
+    x gpu.Buffer
+    y gpu.Buffer
+    y2 gpu.Buffer
+    dt gpu.Buffer
+    bc gpu.Buffer
+    src gpu.Buffer
+    dst gpu.Buffer
+    rb gpu.Buffer
+    tslot List[int]
+    tver List[int]
+
+## The recurrent layers of a model on the device (`Model.grec`).
+pub struct GRec
+    g GDev
+    k RecK
+    ss List[SsW]
+    ## `ss`'s index of each layer, -1 for a layer without a mixer.
+    at List[int]
+    pool ref SsPool
+    sc ref RecBufs
+    pub upload_ms int
+
+fn rec_pipe(g GDev, lib gpu.Library, entry str) gpu.Pipeline ! Fail
+    p := lib.pipeline(g.dev, entry) else err
+        return gerr(err)
+    p
+
+fn rec_bufs(g GDev, cap int, slot_n int) RecBufs ! Fail
+    c := cap.max(1)
+    RecBufs(
+        cap: c,
+        p: buf(g.dev, 8 * c)?,
+        x: buf(g.dev, 8 * c)?,
+        y: buf(g.dev, 8 * c)?,
+        y2: buf(g.dev, 8 * c)?,
+        dt: buf(g.dev, 8 * c)?,
+        bc: buf(g.dev, 8 * c)?,
+        src: buf(g.dev, 4 * 1024)?,
+        dst: buf(g.dev, 4 * 1024)?,
+        rb: buf(g.dev, 8 * slot_n.max(1))?,
+        tslot: [],
+        tver: [],
+    )
+
+## Grows the pass buffers to hold `n` numbers each.
+fn rec_room(r GRec, n int) ! Fail
+    if n <= r.sc.cap
+        return
+    nb := rec_bufs(r.g, n.max(2 * r.sc.cap), r.pool.n)?
+    mut sc := r.sc
+    for b in [sc.p, sc.x, sc.y, sc.y2, sc.dt, sc.bc, sc.src, sc.dst, sc.rb]
+        b.release()
+    sc.cap = nb.cap
+    sc.p = nb.p
+    sc.x = nb.x
+    sc.y = nb.y
+    sc.y2 = nb.y2
+    sc.dt = nb.dt
+    sc.bc = nb.bc
+    sc.src = nb.src
+    sc.dst = nb.dst
+    sc.rb = nb.rb
+
+## Whether `m` has layers whose state this file keeps on the device.
+pub fn model_rec_dev(m Model) bool
+    model_has_ssm(m)
+
+## Opens the device, compiles the kernels, uploads every mixer's vectors and
+## makes the pool of states.
+pub fn grec_open(m Model) GRec ! Fail
+    g := gdev_open(m.bf)?
+    t0 := time.mono_ns()
+    lib := g.dev.library(REC_MSL) else err
+        return gerr(err)
+    k := RecK(
+        conv: rec_pipe(g, lib, "rec_conv")?,
+        scan1: rec_pipe(g, lib, "rec_scan1")?,
+        scan2: rec_pipe(g, lib, "rec_scan2")?,
+        gnorm: rec_pipe(g, lib, "rec_gnorm")?,
+        copy: rec_pipe(g, lib, "rec_copy")?,
+    )
+    mut ss := List[SsW]()
+    mut at := List[int]()
+    mut off := 0
+    mut widest := 0
+    for li in 0..m.layers.len()
+        so := m.layers[li].ssm else
+            at.push(-1)
+            continue
+        if so.d_inner == 0
+            at.push(-1)
+            continue
+        s := so
+        cn := ssm_channels(s) * (s.d_conv - 1)
+        sn := s.d_inner * s.d_state
+        at.push(ss.len())
+        ss.push(SsW(
+            li: li,
+            co: off,
+            so: off + cn,
+            cn: cn,
+            sn: sn,
+            cw: f64_buf(g, s.conv)?,
+            cb: f64_buf(g, s.conv_b)?,
+            a: f64_buf(g, s.a)?,
+            d: f64_buf(g, s.d)?,
+            dtb: f64_buf(g, s.dt_b)?,
+            norm: f64_buf(g, s.norm)?,
+        ))
+        off += cn + sn
+        widest = widest.max(s.inp.rows).max(s.xproj.rows)
+    if ss.is_empty()
+        return Fail(msg: "no state-space layers")
+    slots := (REC_POOL_BYTES / (8 * off)).max(REC_SLOTS_MIN).min(REC_SLOTS_MAX)
+    pool := buf(g.dev, 8 * off * slots)?
+    GRec(
+        g: g,
+        k: k,
+        ss: ss,
+        at: at,
+        pool: ref SsPool(buf: pool, n: off, slots: slots, ver: [0 for _s in 0..slots], next: 0, tick: 0),
+        sc: ref rec_bufs(g, widest * 4, off)?,
+        upload_ms: (time.mono_ns() - t0) / 1000000,
+    )
+
+## Whether state `st` can be read: held here, or its slot still holds the
+## version it was written as.
+pub fn ss_held(st ref SsmState) bool
+    if st.slot < 0
+        return true
+    p := st.pool else return false
+    p.ver[st.slot] == st.ver
+
+## Whether every state of snapshot `sn` can be read.
+fn snap_held(sn SsmSnap) bool
+    sn.st.all(|st| ss_held(st))
+
+## The snapshots of the caches of a pass that may still be cut back to.
+fn pass_snaps(caches List[Cache]) List[SsmSnap]
+    mut out := List[SsmSnap]()
+    for c in caches
+        out.extend(c.ss_snaps)
+        out.extend(c.ss_marks)
+    out
+
+## The slot a snapshot's states are on, -1 for one held here.
+fn snap_slot(sn SsmSnap) int
+    for st in sn.st
+        if st.slot >= 0 and ss_held(st)
+            return st.slot
+    -1
+
+## Reads slot `s` back into every snapshot of `snaps` that holds its current
+## version, so they outlive the slot being written again.
+fn grec_save(r GRec, s int, snaps List[SsmSnap]) ! Fail
+    p := r.pool
+    want := snaps.filter(|sn| snap_slot(sn) == s)
+    if want.is_empty()
+        return
+    run_jobs(
+        r.g,
+        [gpu.Job(p: r.k.copy, bufs: [p.buf, r.sc.rb], consts: [p.n, s * p.n, 0], n: p.n)],
+    )?
+    all := r.sc.rb.read_f64(p.n)
+    for sn in want
+        for li in 0..sn.st.len()
+            wi := r.at[li]
+            if wi < 0
+                continue
+            w := r.ss[wi]
+            mut st := sn.st[li]
+            if st.slot == s and st.ver == p.ver[s]
+                st.conv = all[w.co..w.co + w.cn]
+                st.s = all[w.so..w.so + w.sn]
+                st.slot = -1
+
+## Chooses the slots a pass writes: for each stream (`owner` of each token),
+## up to `REC_KEEP`; its tokens before the last `REC_KEEP - 1` share the
+## first. Each token gets a new version. A slot no cache of the pass reads
+## now is taken first, then one only a snapshot holds (read back first).
+pub fn grec_pass(r GRec, caches List[Cache], owner List[int]) ! Fail
+    mut p := r.pool
+    mut busy := [false for _s in 0..p.slots]
+    for c in caches
+        for st in c.ss
+            if st.slot >= 0 and ss_held(st)
+                busy[st.slot] = true
+    snaps := pass_snaps(caches)
+    mut held := [false for _s in 0..p.slots]
+    for sn in snaps
+        s := snap_slot(sn)
+        if s >= 0
+            held[s] = true
+    nt := owner.len()
+    mut tslot := [0 for _t in 0..nt]
+    mut tver := [0 for _t in 0..nt]
+    for si in 0..caches.len()
+        toks := [t for t in 0..nt if owner[t] == si]
+        if toks.is_empty()
+            continue
+        keep := toks.len().min(REC_KEEP)
+        mut mine := List[int]()
+        for _k in 0..keep
+            mut pick := -1
+            for pass in 0..2
+                for j in 0..p.slots
+                    s := (p.next + j) % p.slots
+                    if busy[s] or (pass == 0 and held[s])
+                        continue
+                    pick = s
+                    break
+                if pick >= 0
+                    break
+            if pick < 0
+                break
+            if held[pick]
+                grec_save(r, pick, snaps)?
+                held[pick] = false
+            busy[pick] = true
+            p.next = (pick + 1) % p.slots
+            mine.push(pick)
+        if mine.is_empty()
+            return Fail(msg: "the GPU's pool of {p.slots} states is full")
+        n := toks.len()
+        for i, t in toks.enumerate()
+            k := (i - (n - mine.len())).max(0)
+            p.tick += 1
+            tslot[t] = mine[k]
+            tver[t] = p.tick
+            p.ver[mine[k]] = p.tick
+    mut sc := r.sc
+    sc.tslot = tslot
+    sc.tver = tver
+
+## Where token `t`'s input state of layer `w` starts in the pool, `owner`
+## the stream of each token and `ins` each stream's state before the pass: the
+## previous token's of the stream, else the stream's own (uploaded into the
+## token's slot first when it is held here).
+fn rec_src(r GRec, w SsW, ins List[ref SsmState], owner List[int]) List[int] ! Fail
+    p := r.pool
+    sc := r.sc
+    mut src := List[int]()
+    for t in 0..owner.len()
+        mut prev := -1
+        for j in 0..t
+            if owner[j] == owner[t]
+                prev = j
+        if prev >= 0
+            src.push(sc.tslot[prev] * p.n)
+            continue
+        st := ins[owner[t]]
+        if not ss_held(st)
+            return Fail(msg: "a state-space state the GPU no longer holds was read")
+        if st.slot >= 0
+            src.push(st.slot * p.n)
+            continue
+        base := sc.tslot[t] * p.n
+        mut l := List[u8]()
+        l.push_f64s_le(if st.conv.is_empty() then [0.0 for _i in 0..w.cn] else st.conv)
+        l.push_f64s_le(if st.s.is_empty() then [0.0 for _i in 0..w.sn] else st.s)
+        b := bytes.from_list(l)
+        p.buf.put_range(8 * (base + w.co), b, 0, b.len())
+        src.push(base)
+    src
+
+## The mixer of layer `li` (`s`) on the device for the tokens of a pass:
+## `projs[t]` is token `t`'s `ssm_in` product, `owner[t]` its stream and
+## `ins[s]` each stream's state before the pass. Gives each token's gated
+## output (`ssm_out`'s input) and its state after the layer, as `ssm_mid`.
+pub fn grec_ssm(
+    m Model,
+    r GRec,
+    s Ssm,
+    li int,
+    projs List[List[float]],
+    owner List[int],
+    ins List[ref SsmState],
+)(List[List[float]], List[ref SsmState]) ! Fail
+    w := r.ss[r.at[li]]
+    p := r.pool
+    sc := r.sc
+    nt := projs.len()
+    di := s.d_inner
+    ds := s.d_state
+    rows := s.inp.rows
+    ch := ssm_channels(s)
+    xw := s.xproj.rows
+    rec_room(r, nt * rows.max(xw).max(ch))?
+    src := rec_src(r, w, ins, owner)?
+    dst := [sc.tslot[t] * p.n for t in 0..nt]
+    sc.p.write_f64(projs.flatten())
+    sc.src.write_i32(src)
+    sc.dst.write_i32(dst)
+    k := r.k
+    mut ys := List[float]()
+    if not s.v2
+        conv := gpu.Job(
+            p: k.conv,
+            bufs: [p.buf, sc.p, w.cw, w.cb, sc.x, sc.src, sc.dst],
+            consts: [di, s.d_conv, w.co, nt, rows, 0],
+            n: di,
+        )
+        run_jobs(r.g, [conv])?
+        flat := sc.x.read_f64(nt * di)
+        xs := [flat[t * di..(t + 1) * di] for t in 0..nt]
+        mut no := List[int]()
+        xdbs := matvecs_k_ns(m.d, [s.xproj], m.bf, xs, mut no)[0]
+        rk := s.rank
+        mut bcs := List[float]()
+        mut dts := List[List[float]]()
+        for xdb in xdbs
+            mut dt := xdb[..rk]
+            mut bv := xdb[rk..rk + ds]
+            mut cv := xdb[rk + ds..rk + 2 * ds]
+            if s.bc_rms
+                dt = rms_opt(dt, s.dt_norm, m.cfg.eps)
+                bv = rms_opt(bv, s.b_norm, m.cfg.eps)
+                cv = rms_opt(cv, s.c_norm, m.cfg.eps)
+            dts.push(dt)
+            bcs.extend(dt)
+            bcs.extend(bv)
+            bcs.extend(cv)
+        dtws := matvecs_k_ns(m.d, [s.dt], m.bf, dts, mut no)[0]
+        sc.dt.write_f64(dtws.flatten())
+        sc.bc.write_f64(bcs)
+        scan := gpu.Job(
+            p: k.scan1,
+            bufs: [p.buf, sc.x, sc.dt, sc.bc, sc.p, w.a, w.d, sc.y, sc.src, sc.dst],
+            consts: [di, ds, w.so, nt, rk + 2 * ds, rk, rk + ds, rows, di],
+            n: di,
+        )
+        run_jobs(r.g, [scan])?
+        ys = sc.y.read_f64(nt * di)
+    else
+        ng := s.n_group
+        nh := s.rank
+        mut jobs := [
+            gpu.Job(
+                p: k.conv,
+                bufs: [p.buf, sc.p, w.cw, w.cb, sc.x, sc.src, sc.dst],
+                consts: [ch, s.d_conv, w.co, nt, rows, di],
+                n: ch,
+            ),
+            gpu.Job(
+                p: k.scan2,
+                bufs: [p.buf, sc.x, sc.p, w.dtb, w.a, w.d, sc.y, sc.src, sc.dst],
+                consts: [di, ds, w.so, nt, di / nh, nh / ng, ng, ch, rows, di + ch],
+                n: di,
+            ),
+        ]
+        out := if s.norm.is_empty() then sc.y else sc.y2
+        if not s.norm.is_empty()
+            eps := if s.norm_eps > 0.0 then s.norm_eps else m.cfg.eps
+            h := gpu.f64_halves(eps)
+            jobs.push(gpu.Job(
+                p: k.gnorm,
+                bufs: [sc.y, w.norm, sc.y2],
+                consts: [di / ng, ng, nt, h[0], h[1]],
+                n: ng * nt,
+            ))
+        run_jobs(r.g, jobs)?
+        ys = out.read_f64(nt * di)
+    nsts := [
+        ref SsmState(conv: [], s: [], slot: sc.tslot[t], ver: sc.tver[t], cn: w.cn, sn: w.sn, pool: p)
+        for t in 0..nt
+    ]
+    ([ys[t * di..(t + 1) * di] for t in 0..nt], nsts)
+
+## Turns the device mixers on for `m` (`--gpu-layers exact` on a model with
+## recurrent layers): opens them, then feeds three made-up tokens through
+## the device and the CPU, each on a fresh cache, and keeps the device only
+## if every hidden state is the CPU's bit for bit. The text says what
+## happened.
+pub fn use_grec(mut m Model) str
+    r := grec_open(m) else err
+        return "--gpu-layers: the layers stay on the CPU: {err.msg}"
+    mut md := m
+    md.grec = r
+    mut cc := new_cache(m)
+    mut cg := new_cache(md)
+    for tok in [1, 2, 3]
+        want := cpu_step_hidden(m, mut cc, tok)
+        got := cpu_step_hidden(md, mut cg, tok)
+        if not same_bits(got, want)
+            return "--gpu-layers: the GPU's states differ from the CPU's; the layers stay on the CPU"
+    m.grec = r
+    n := r.ss.len()
+    "--gpu-layers exact on {gdev_name(r.g)}: {n} state-space mixers on the GPU (convolution, scan, gate and norm, the states kept there, {r.pool.slots} slots), the products on the CPU; the same bits as the CPU"
+
+## The kernels (std.gpu.4 source, run on Vulkan and CUDA through std.gpu.61).
+REC_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    // Software binary64 (AIL's tools/gpu/msl/sf64.h, Apache-2.0, the subset these kernels use): every operation rounds
+    // as the CPU's `float` does, never fused, so a kernel gives the CPU's bits.
+    typedef ulong sf_u64;
+    typedef uint sf_u32;
+    typedef long sf_i64;
+    static inline void sf_mul128(sf_u64 a, sf_u64 b, thread sf_u64 &hi, thread sf_u64 &lo) \{ hi = metal::mulhi(a, b); lo = a * b; }
+    static inline int sf_clz(sf_u64 x) \{ return int(metal::clz(x)); }
+    #define SF_NAN 0x7FF8000000000000ul
+    #define SF_INF 0x7FF0000000000000ul
+    #define SF_SIGN 0x8000000000000000ul
+    static inline bool sf_isnan(sf_u64 a) \{ return (a & ~SF_SIGN) > SF_INF; }
+    static inline sf_u64 sf_pack(sf_u32 s, int e, sf_u64 m) \{
+        int be = e + 1023;
+        if (be <= 0) \{
+            int sh = 1 - be;
+            if (sh > 63) \{
+                m = (m != 0) ? 1ul : 0ul;
+            } else \{
+                sf_u64 lost = m & ((1ul << sh) - 1ul);
+                m = (m >> sh) | (lost != 0 ? 1ul : 0ul);
+            }
+            be = 0;
+        }
+        sf_u64 rb = m & 0x3FFul;
+        sf_u64 q = m >> 10;
+        if (rb > 0x200ul || (rb == 0x200ul && (q & 1ul) != 0)) q += 1;
+        sf_u64 bits = be > 0 ? ((sf_u64(be - 1) << 52) + q) : q;
+        if (bits >= SF_INF) bits = SF_INF;
+        return bits | (sf_u64(s) << 63);
+    }
+    static inline void sf_unpack(sf_u64 a, thread int &e, thread sf_u64 &sig) \{
+        int ef = int((a >> 52) & 0x7FFul);
+        sf_u64 f = a & 0xFFFFFFFFFFFFFul;
+        if (ef == 0) \{
+            int z = sf_clz(f) - 11;
+            sig = f << z;
+            e = 1 - 1023 - z;
+        } else \{
+            sig = f | (1ul << 52);
+            e = ef - 1023;
+        }
+    }
+    static inline sf_u64 sf_add(sf_u64 a, sf_u64 b) \{
+        if (sf_isnan(a) || sf_isnan(b)) return SF_NAN;
+        sf_u32 sa = sf_u32(a >> 63), sb = sf_u32(b >> 63);
+        bool ia = (a & ~SF_SIGN) == SF_INF, ib = (b & ~SF_SIGN) == SF_INF;
+        if (ia || ib) \{
+            if (ia && ib) return sa == sb ? a : SF_NAN;
+            return ia ? a : b;
+        }
+        bool za = (a & ~SF_SIGN) == 0, zb = (b & ~SF_SIGN) == 0;
+        if (za && zb) return (sa != 0 && sb != 0) ? SF_SIGN : 0ul;
+        if (za) return b;
+        if (zb) return a;
+        int ea = int((a >> 52) & 0x7FFul), eb = int((b >> 52) & 0x7FFul);
+        sf_u64 ma = a & 0xFFFFFFFFFFFFFul, mb = b & 0xFFFFFFFFFFFFFul;
+        if (ea == 0) ea = 1; else ma |= (1ul << 52);
+        if (eb == 0) eb = 1; else mb |= (1ul << 52);
+        ma <<= 10;
+        mb <<= 10;
+        if (ea < eb || (ea == eb && ma < mb)) \{
+            sf_u64 t = ma; ma = mb; mb = t;
+            int te = ea; ea = eb; eb = te;
+            sf_u32 ts = sa; sa = sb; sb = ts;
+        }
+        int d = ea - eb;
+        if (d > 0) \{
+            if (d > 63) mb = (mb != 0) ? 1ul : 0ul;
+            else \{
+                sf_u64 lost = mb & ((1ul << d) - 1ul);
+                mb = (mb >> d) | (lost != 0 ? 1ul : 0ul);
+            }
+        }
+        sf_u64 r;
+        if (sa == sb) r = ma + mb;
+        else r = ma - mb;
+        if (r == 0) return 0ul;
+        int e = ea - 1023;
+        if ((r >> 63) != 0) \{
+            r = (r >> 1) | (r & 1ul);
+            e += 1;
+        } else \{
+            int z = sf_clz(r) - 1;
+            if (z > 0) \{
+                r <<= z;
+                e -= z;
+            }
+        }
+        return sf_pack(sa, e, r);
+    }
+    static inline sf_u64 sf_neg(sf_u64 a) \{ return a ^ SF_SIGN; }
+    static inline sf_u64 sf_sub(sf_u64 a, sf_u64 b) \{ return sf_add(a, sf_neg(b)); }
+    static inline sf_u64 sf_mul(sf_u64 a, sf_u64 b) \{
+        if (sf_isnan(a) || sf_isnan(b)) return SF_NAN;
+        sf_u32 s = sf_u32((a ^ b) >> 63);
+        bool ia = (a & ~SF_SIGN) == SF_INF, ib = (b & ~SF_SIGN) == SF_INF;
+        bool za = (a & ~SF_SIGN) == 0, zb = (b & ~SF_SIGN) == 0;
+        if (ia || ib) \{
+            if (za || zb) return SF_NAN;
+            return SF_INF | (sf_u64(s) << 63);
+        }
+        if (za || zb) return sf_u64(s) << 63;
+        int ea, eb;
+        sf_u64 sga, sgb;
+        sf_unpack(a, ea, sga);
+        sf_unpack(b, eb, sgb);
+        sf_u64 hi, lo;
+        sf_mul128(sga, sgb, hi, lo);
+        int e = ea + eb;
+        sf_u64 m, st;
+        if ((hi >> 41) != 0) \{
+            m = (hi << 21) | (lo >> 43);
+            st = lo & ((1ul << 43) - 1ul);
+            e += 1;
+        } else \{
+            m = (hi << 22) | (lo >> 42);
+            st = lo & ((1ul << 42) - 1ul);
+        }
+        if (st != 0) m |= 1ul;
+        return sf_pack(s, e, m);
+    }
+    static inline sf_u64 sf_div(sf_u64 a, sf_u64 b) \{
+        if (sf_isnan(a) || sf_isnan(b)) return SF_NAN;
+        sf_u32 s = sf_u32((a ^ b) >> 63);
+        bool ia = (a & ~SF_SIGN) == SF_INF, ib = (b & ~SF_SIGN) == SF_INF;
+        bool za = (a & ~SF_SIGN) == 0, zb = (b & ~SF_SIGN) == 0;
+        if (ia) return ib ? SF_NAN : (SF_INF | (sf_u64(s) << 63));
+        if (ib) return sf_u64(s) << 63;
+        if (zb) return za ? SF_NAN : (SF_INF | (sf_u64(s) << 63));
+        if (za) return sf_u64(s) << 63;
+        int ea, eb;
+        sf_u64 sga, sgb;
+        sf_unpack(a, ea, sga);
+        sf_unpack(b, eb, sgb);
+        int e = ea - eb;
+        sf_u64 rem = sga;
+        if (sga < sgb) \{
+            rem <<= 1;
+            e -= 1;
+        }
+        sf_u64 q = 0;
+        for (int i = 0; i < 63; i++) \{
+            q <<= 1;
+            if (rem >= sgb) \{
+                rem -= sgb;
+                q |= 1ul;
+            }
+            rem <<= 1;
+        }
+        if (rem != 0) q |= 1ul;
+        return sf_pack(s, e, q);
+    }
+    static inline sf_u64 sf_sqrt(sf_u64 a) \{
+        if (sf_isnan(a)) return SF_NAN;
+        if ((a & ~SF_SIGN) == 0) return a;
+        if ((a >> 63) != 0) return SF_NAN;
+        if (a == SF_INF) return a;
+        int e;
+        sf_u64 sig;
+        sf_unpack(a, e, sig);
+        if ((e & 1) != 0) \{
+            sig <<= 1;
+            e -= 1;
+        }
+        sf_u64 nh = sig << 8;
+        sf_u64 r = 0;
+        for (int bit = 62; bit >= 0; bit--) \{
+            sf_u64 c = r | (1ul << bit);
+            sf_u64 hi, lo;
+            sf_mul128(c, c, hi, lo);
+            if (hi < nh || (hi == nh && lo == 0)) r = c;
+        }
+        sf_u64 hi, lo;
+        sf_mul128(r, r, hi, lo);
+        if (hi != nh || lo != 0) r |= 1ul;
+        return sf_pack(0, e / 2, r);
+    }
+    static inline bool sf_lt(sf_u64 a, sf_u64 b) \{
+        if (sf_isnan(a) || sf_isnan(b)) return false;
+        if (((a | b) & ~SF_SIGN) == 0) return false;
+        bool na = (a >> 63) != 0, nb = (b >> 63) != 0;
+        if (na != nb) return na;
+        return na ? (a > b) : (a < b);
+    }
+    static inline bool sf_gt(sf_u64 a, sf_u64 b) \{ return sf_lt(b, a); }
+    static inline bool sf_le(sf_u64 a, sf_u64 b) \{ return !sf_isnan(a) && !sf_isnan(b) && !sf_lt(b, a); }
+    static inline sf_u64 sf_abs(sf_u64 a) \{ return a & ~SF_SIGN; }
+    static inline sf_u64 sf_from_i64(sf_i64 v) \{
+        if (v == 0) return 0ul;
+        sf_u32 s = v < 0 ? 1u : 0u;
+        sf_u64 mag = v < 0 ? (sf_u64(0) - sf_u64(v)) : sf_u64(v);
+        int t = 63 - sf_clz(mag);
+        sf_u64 m;
+        if (t <= 62) m = mag << (62 - t);
+        else m = (mag >> 1) | (mag & 1ul);
+        return sf_pack(s, t, m);
+    }
+    static inline sf_i64 sf_to_i64(sf_u64 a) \{
+        int ef = int((a >> 52) & 0x7FFul);
+        if (ef < 1023 || ef > 1023 + 61) return 0;
+        sf_u64 sig = (a & 0xFFFFFFFFFFFFFul) | (1ul << 52);
+        int sh = ef - 1023 - 52;
+        sf_u64 mag = sh >= 0 ? (sig << sh) : (sig >> (-sh));
+        return (a >> 63) != 0 ? -sf_i64(mag) : sf_i64(mag);
+    }
+    static inline sf_u64 sf_floor(sf_u64 a) \{
+        int ef = int((a >> 52) & 0x7FFul);
+        if (ef >= 1023 + 52) return a;
+        bool neg = (a >> 63) != 0;
+        if (ef < 1023) \{
+            if ((a & ~SF_SIGN) == 0) return a;
+            return neg ? 0xBFF0000000000000ul : 0ul;
+        }
+        int sh = 1023 + 52 - ef;
+        sf_u64 mask = (1ul << sh) - 1ul;
+        if ((a & mask) == 0) return a;
+        sf_u64 t = a & ~mask;
+        if (neg) return sf_sub(t, 0x3FF0000000000000ul);
+        return t;
+    }
+    static inline sf_u64 sf_ceil(sf_u64 a) \{ return sf_neg(sf_floor(sf_neg(a))); }
+    #define SF_LN2HI 0x3FE62E42FEE00000ul
+    #define SF_LN2LO 0x3DEA39EF35793C76ul
+    #define SF_INVLN2 0x3FF71547652B82FEul
+    #define SF_P1 0x3FC555555555553Eul
+    #define SF_P2 0xBF66C16C16BEBD93ul
+    #define SF_P3 0x3F11566AAF25DE2Cul
+    #define SF_P4 0xBEBBBD41C5D26BF1ul
+    #define SF_P5 0x3E66376972BEA4D0ul
+    #define SF_T700 0x4085E00000000000ul
+    #define SF_TSMALL 0x3E30000000000000ul
+    #define SF_T034 0x3FD62E42FEFA39EFul
+    #define SF_T104 0x3FF0A2B23F3BAB73ul
+    #define SF_OVER 0x40862E42FEFA39EFul
+    #define SF_UNDER 0xC0874910D52D3052ul
+    #define SF_HALF 0x3FE0000000000000ul
+    #define SF_ONE 0x3FF0000000000000ul
+    #define SF_TWO 0x4000000000000000ul
+    static inline sf_u64 sf_pow2(int k) \{ return sf_u64(k + 1023) << 52; }
+    static inline sf_u64 sf_ldexp(sf_u64 y, int k) \{
+        sf_u64 r = y;
+        int n = k;
+        while (n > 1000) \{ r = sf_mul(r, sf_pow2(1000)); n -= 1000; }
+        while (n < -1000) \{ r = sf_mul(r, sf_pow2(-1000)); n += 1000; }
+        return sf_mul(r, sf_pow2(n));
+    }
+    static inline sf_u64 sf_exp_c(sf_u64 r) \{
+        sf_u64 t = sf_mul(r, r);
+        sf_u64 u = sf_add(SF_P4, sf_mul(t, SF_P5));
+        u = sf_add(SF_P3, sf_mul(t, u));
+        u = sf_add(SF_P2, sf_mul(t, u));
+        u = sf_add(SF_P1, sf_mul(t, u));
+        return sf_sub(r, sf_mul(t, u));
+    }
+    // fdlibm's e_exp.c as AIL's `x.exp()` computes it on every host.
+    static inline sf_u64 sf_exp(sf_u64 x) \{
+        if (sf_isnan(x)) return x;
+        sf_u64 ax = sf_abs(x);
+        bool big = !sf_lt(ax, SF_T700);
+        if (big) \{
+            if (sf_gt(x, SF_OVER)) return SF_INF;
+            if (sf_lt(x, SF_UNDER)) return 0ul;
+        }
+        if (!big && sf_lt(ax, SF_TSMALL)) return sf_add(SF_ONE, x);
+        if (!big && sf_le(ax, SF_T034)) \{
+            sf_u64 r = sf_sub(x, SF_SIGN);
+            sf_u64 c = sf_exp_c(r);
+            sf_u64 q = sf_div(sf_mul(r, c), sf_sub(c, SF_TWO));
+            return sf_sub(SF_ONE, sf_sub(q, r));
+        }
+        sf_u64 kf;
+        bool pos = sf_gt(x, 0ul);
+        if (!big && sf_lt(ax, SF_T104)) \{
+            kf = pos ? SF_ONE : (SF_ONE | SF_SIGN);
+        } else if (pos) \{
+            kf = sf_floor(sf_add(sf_mul(SF_INVLN2, x), SF_HALF));
+        } else \{
+            kf = sf_ceil(sf_sub(sf_mul(SF_INVLN2, x), SF_HALF));
+        }
+        int k = int(sf_to_i64(kf));
+        sf_u64 hi = sf_sub(x, sf_mul(kf, SF_LN2HI));
+        sf_u64 lo = sf_mul(kf, SF_LN2LO);
+        if (big) lo = sf_sub(lo, 0ul);
+        sf_u64 r = sf_sub(hi, lo);
+        sf_u64 c = sf_exp_c(r);
+        sf_u64 y = sf_sub(SF_ONE, sf_sub(sf_sub(lo, sf_div(sf_mul(r, c), sf_sub(SF_TWO, c))), hi));
+        if (big) return sf_ldexp(y, k);
+        return sf_mul(y, sf_pow2(k));
+    }
+    // fdlibm's e_log.c as AIL's `x.ln()` computes it (compiler/rt/native/math.ail `float_ln`).
+    static inline sf_u64 sf_log(sf_u64 x) \{
+        if (sf_isnan(x)) return x;
+        if (sf_lt(x, 0ul)) return SF_NAN;
+        if ((x & ~SF_SIGN) == 0) return SF_INF | SF_SIGN;
+        if (x == SF_INF) return x;
+        int k = 0;
+        sf_u64 v = x;
+        if (((v >> 52) & 2047ul) == 0) \{
+            v = sf_mul(v, 0x4350000000000000ul);
+            k = -54;
+        }
+        k += int((v >> 52) & 2047ul) - 1023;
+        sf_u64 m = v & 0xFFFFFFFFFFFFFul;
+        int i = (m >> 32) >= 434332ul ? 1 : 0;
+        k += i;
+        sf_u64 f = sf_sub(m | (i == 1 ? SF_HALF : SF_ONE), SF_ONE);
+        sf_u64 hfsq = sf_mul(sf_mul(SF_HALF, f), f);
+        sf_u64 s = sf_div(f, sf_add(SF_TWO, f));
+        sf_u64 z = sf_mul(s, s);
+        sf_u64 w = sf_mul(z, z);
+        sf_u64 t1 = sf_mul(w, sf_add(0x3FD999999997FA04ul, sf_mul(w, sf_add(0x3FCC71C51D8E78AFul, sf_mul(w, 0x3FC39A09D078C69Ful)))));
+        sf_u64 t2 = sf_mul(z, sf_add(0x3FE5555555555593ul, sf_mul(w, sf_add(0x3FD2492494229359ul, sf_mul(w, sf_add(0x3FC7466496CB03DEul, sf_mul(w, 0x3FC2F112DF3E5244ul)))))));
+        sf_u64 rr = sf_add(t1, t2);
+        if (k == 0) return sf_sub(f, sf_sub(hfsq, sf_mul(s, sf_add(hfsq, rr))));
+        sf_u64 dk = sf_from_i64(sf_i64(k));
+        return sf_sub(sf_mul(dk, SF_LN2HI), sf_sub(sf_sub(hfsq, sf_add(sf_mul(s, sf_add(hfsq, rr)), sf_mul(dk, SF_LN2LO))), f));
+    }
+    // SiLU `x / (1.0 + (-x).exp())`, softplus (`x` above 20, else `(1.0 + x.exp()).ln()`) and the sigmoid
+    // `1.0 / (1.0 + (-x).exp())`, as the CPU writes them.
+    static inline sf_u64 rec_silu(sf_u64 x) \{ return sf_div(x, sf_add(SF_ONE, sf_exp(sf_neg(x)))); }
+    static inline sf_u64 rec_softplus(sf_u64 x) \{
+        if (sf_gt(x, 0x4034000000000000ul)) return x;
+        return sf_log(sf_add(SF_ONE, sf_exp(x)));
+    }
+    static inline sf_u64 rec_sigmoid(sf_u64 x) \{ return sf_div(SF_ONE, sf_add(SF_ONE, sf_exp(sf_neg(x)))); }
+
+    // A state-space layer's convolution (ssm.ail `conv_part`) for `nt` tokens, one thread a channel. Token `t` reads its
+    // state at `pool + src[t] + so` and writes the new one at `pool + dst[t] + so` (the same place is allowed), its input
+    // at `x + t * xstride + xoff` and its output (bias added, then SiLU) at `y + t * n`.
+    kernel void rec_conv(
+        device ulong *pool [[buffer(0)]],
+        device const ulong *x [[buffer(1)]],
+        device const ulong *w [[buffer(2)]],
+        device const ulong *b [[buffer(3)]],
+        device ulong *y [[buffer(4)]],
+        device const int *src [[buffer(5)]],
+        device const int *dst [[buffer(6)]],
+        constant int &n [[buffer(7)]],
+        constant int &k [[buffer(8)]],
+        constant int &so [[buffer(9)]],
+        constant int &nt [[buffer(10)]],
+        constant int &xstride [[buffer(11)]],
+        constant int &xoff [[buffer(12)]],
+        uint c [[thread_position_in_grid]])
+    \{
+        if (c >= uint(n)) return;
+        int km = k - 1;
+        for (int t = 0; t < nt; t++) \{
+            device const ulong *s = pool + src[t] + so + int(c) * km;
+            device ulong *o = pool + dst[t] + so + int(c) * km;
+            sf_u64 sum = 0ul;
+            for (int j = 0; j < km; j++) sum = sf_add(sum, sf_mul(s[j], w[int(c) * k + j]));
+            sf_u64 xv = x[t * xstride + xoff + int(c)];
+            sum = sf_add(sum, sf_mul(xv, w[int(c) * k + km]));
+            y[t * n + int(c)] = rec_silu(sf_add(sum, b[c]));
+            for (int j = 0; j + 1 < km; j++) o[j] = s[j + 1];
+            o[km - 1] = xv;
+        }
+    }
+
+    // Mamba's selective scan (ssm.ail `scan1_part`), one thread a channel of `n`, `ds` states each: token `t` reads its
+    // conv output `x + t * n`, its time step before softplus `dt + t * n`, B and C at `bc + t * bcs + boff` and `+ coff`,
+    // the gate `z + t * zs + zoff`, and writes `silu(z) * y` at `out + t * n`.
+    kernel void rec_scan1(
+        device ulong *pool [[buffer(0)]],
+        device const ulong *x [[buffer(1)]],
+        device const ulong *dt [[buffer(2)]],
+        device const ulong *bc [[buffer(3)]],
+        device const ulong *z [[buffer(4)]],
+        device const ulong *a [[buffer(5)]],
+        device const ulong *dd [[buffer(6)]],
+        device ulong *out [[buffer(7)]],
+        device const int *src [[buffer(8)]],
+        device const int *dst [[buffer(9)]],
+        constant int &n [[buffer(10)]],
+        constant int &ds [[buffer(11)]],
+        constant int &so [[buffer(12)]],
+        constant int &nt [[buffer(13)]],
+        constant int &bcs [[buffer(14)]],
+        constant int &boff [[buffer(15)]],
+        constant int &coff [[buffer(16)]],
+        constant int &zs [[buffer(17)]],
+        constant int &zoff [[buffer(18)]],
+        uint c [[thread_position_in_grid]])
+    \{
+        if (c >= uint(n)) return;
+        int ci = int(c);
+        for (int t = 0; t < nt; t++) \{
+            device const ulong *s = pool + src[t] + so + ci * ds;
+            device ulong *o = pool + dst[t] + so + ci * ds;
+            sf_u64 sp = rec_softplus(dt[t * n + ci]);
+            sf_u64 xc = x[t * n + ci];
+            sf_u64 xdt = sf_mul(xc, sp);
+            device const ulong *bv = bc + t * bcs + boff;
+            device const ulong *cv = bc + t * bcs + coff;
+            sf_u64 sum = 0ul;
+            for (int j = 0; j < ds; j++) \{
+                sf_u64 v = sf_add(sf_mul(s[j], sf_exp(sf_mul(sp, a[ci * ds + j]))), sf_mul(bv[j], xdt));
+                sum = sf_add(sum, sf_mul(v, cv[j]));
+                o[j] = v;
+            }
+            sf_u64 yv = sf_add(sum, sf_mul(xc, dd[ci]));
+            out[t * n + ci] = sf_mul(rec_silu(z[t * zs + zoff + ci]), yv);
+        }
+    }
+
+    // Mamba-2's scan (ssm.ail `scan2_part`), one thread a channel of `n` (`hd` a head, `nh / ng` heads a group): token
+    // `t`'s convolved `x`, B and C are `xbc + t * xs` (B of group g at `n + g * ds`, C at `n + ng * ds + g * ds`), its time
+    // step `p + t * ps + dtoff + h` (plus `dtb[h]`, then softplus) and its gate `p + t * ps + ci`; writes `silu(z) * y`.
+    kernel void rec_scan2(
+        device ulong *pool [[buffer(0)]],
+        device const ulong *xbc [[buffer(1)]],
+        device const ulong *p [[buffer(2)]],
+        device const ulong *dtb [[buffer(3)]],
+        device const ulong *a [[buffer(4)]],
+        device const ulong *dd [[buffer(5)]],
+        device ulong *out [[buffer(6)]],
+        device const int *src [[buffer(7)]],
+        device const int *dst [[buffer(8)]],
+        constant int &n [[buffer(9)]],
+        constant int &ds [[buffer(10)]],
+        constant int &so [[buffer(11)]],
+        constant int &nt [[buffer(12)]],
+        constant int &hd [[buffer(13)]],
+        constant int &hpg [[buffer(14)]],
+        constant int &ng [[buffer(15)]],
+        constant int &xs [[buffer(16)]],
+        constant int &ps [[buffer(17)]],
+        constant int &dtoff [[buffer(18)]],
+        uint c [[thread_position_in_grid]])
+    \{
+        if (c >= uint(n)) return;
+        int ci = int(c);
+        int h = ci / hd;
+        int g = h / hpg;
+        for (int t = 0; t < nt; t++) \{
+            device const ulong *s = pool + src[t] + so + ci * ds;
+            device ulong *o = pool + dst[t] + so + ci * ds;
+            device const ulong *xr = xbc + t * xs;
+            sf_u64 sp = rec_softplus(sf_add(p[t * ps + dtoff + h], dtb[h]));
+            sf_u64 da = sf_exp(sf_mul(sp, a[h]));
+            sf_u64 xc = xr[ci];
+            sf_u64 xdt = sf_mul(xc, sp);
+            int b0 = n + g * ds;
+            int c0 = n + ng * ds + g * ds;
+            sf_u64 sum = 0ul;
+            for (int j = 0; j < ds; j++) \{
+                sf_u64 v = sf_add(sf_mul(s[j], da), sf_mul(xr[b0 + j], xdt));
+                sum = sf_add(sum, sf_mul(v, xr[c0 + j]));
+                o[j] = v;
+            }
+            sf_u64 yv = sf_add(sum, sf_mul(xc, dd[h]));
+            out[t * n + ci] = sf_mul(rec_silu(p[t * ps + ci]), yv);
+        }
+    }
+
+    // RMSNorm of each group of `w` numbers (ssm.ail `rms_opt`), one thread a (token, group): the sum of squares in order,
+    // `k = 1.0 / (ss / w + eps).sqrt()`, then `x * k * nw`.
+    kernel void rec_gnorm(
+        device const ulong *x [[buffer(0)]],
+        device const ulong *nw [[buffer(1)]],
+        device ulong *y [[buffer(2)]],
+        constant int &w [[buffer(3)]],
+        constant int &groups [[buffer(4)]],
+        constant int &nt [[buffer(5)]],
+        constant int &eps_lo [[buffer(6)]],
+        constant int &eps_hi [[buffer(7)]],
+        uint i [[thread_position_in_grid]])
+    \{
+        if (i >= uint(groups * nt)) return;
+        int g = int(i) % groups;
+        int base = int(i) * w;
+        sf_u64 eps = (ulong(uint(eps_hi)) << 32) | ulong(uint(eps_lo));
+        sf_u64 ss = 0ul;
+        for (int j = 0; j < w; j++) ss = sf_add(ss, sf_mul(x[base + j], x[base + j]));
+        sf_u64 k = sf_div(SF_ONE, sf_sqrt(sf_add(sf_div(ss, sf_from_i64(sf_i64(w))), eps)));
+        for (int j = 0; j < w; j++) y[base + j] = sf_mul(sf_mul(x[base + j], k), nw[g * w + j]);
+    }
+
+    // Copies `n` numbers from `a + ao` to `b + bo`.
+    kernel void rec_copy(
+        device const ulong *a [[buffer(0)]],
+        device ulong *b [[buffer(1)]],
+        constant int &n [[buffer(2)]],
+        constant int &ao [[buffer(3)]],
+        constant int &bo [[buffer(4)]],
+        uint i [[thread_position_in_grid]])
+    \{
+        if (i >= uint(n)) return;
+        b[bo + int(i)] = a[ao + int(i)];
+    }
+    """
