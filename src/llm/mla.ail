@@ -9,6 +9,15 @@
 # products, so the same order in queries and keys changes nothing) and each
 # value padded with zeros to the key's width, cut back after attention
 # (`mla_out`).
+#
+# A file with `attn_k_b` and `attn_v_b` in place of `attn_kv_b` (newer
+# DeepSeek 2 and 3 conversions) runs llama.cpp's absorbed form instead: each
+# head's query part that does not rotate goes through its own `attn_k_b`
+# into the latent space, so the keys and values are the normed latent itself
+# (with the shared rotated part), one head for all queries; each head's
+# output, `rank` latent numbers, goes through its own `attn_v_b` into `vd`
+# value features before the output matrix. The cache then holds `rank +
+# rope` numbers a token for all heads.
 
 pub struct Mla
     ## `attn_q`, or `attn_q_a` and `attn_q_b`.
@@ -23,6 +32,13 @@ pub struct Mla
     rope int
     vd int
     nh int
+    ## The absorbed form: `attn_k_b` (head `h`'s `rank` by `nope` matrix
+    ## at rows `h * rank`) and `attn_v_b` (head `h`'s `vd` by `rank` at rows
+    ## `h * vd`) and their types; empty for the decompressing form.
+    k_b List[QLin] = []
+    v_b List[QLin] = []
+    kb_dt str = ""
+    vb_dt str = ""
 
 ## Whether `l` has latent attention.
 fn has_mla(l Layer) bool
@@ -59,6 +75,8 @@ fn mla_qkv(m Model, a Mla, h List[float]) List[List[float]]
     if a.q.len() == 2
         q = matvec(m.d, a.q[1], m.bf, rms(q, a.q_norm, m.cfg.eps))
     kva := first[1]
+    if a.k_b.len() > 0
+        return mla_qkv_absorbed(m, a, q, kva)
     kv := matvec(m.d, a.kv_b, m.bf, rms(kva[..a.rank], a.kv_norm, m.cfg.eps))
     pe := kva[a.rank..a.rank + a.rope]
     hk := a.nope + a.rope
@@ -77,11 +95,40 @@ fn mla_qkv(m Model, a Mla, h List[float]) List[List[float]]
         vo.extend(zeros)
     [qo, ko, vo]
 
+## The absorbed form's queries, key and value of one token from its queries
+## `q` (heads of `nope + rope`) and compressed key and value `kva`: each
+## head's rotated part, then its other part through the head's `attn_k_b`;
+## the key the rotated part then the normed latent, the value the latent
+## padded with zeros to the key's width.
+fn mla_qkv_absorbed(m Model, a Mla, q List[float], kva List[float]) List[List[float]]
+    c := rms(kva[..a.rank], a.kv_norm, m.cfg.eps)
+    pe := kva[a.rank..a.rank + a.rope]
+    hq := a.nope + a.rope
+    ks := [glin_rows(a.k_b[0], a.kb_dt, hh * a.rank, (hh + 1) * a.rank) for hh in 0..a.nh]
+    qa := matvecs_each(m.d, ks, m.bf, [q[hh * hq..hh * hq + a.nope] for hh in 0..a.nh])
+    mut qo := List[float]()
+    for hh in 0..a.nh
+        qo.extend(q[hh * hq + a.nope..(hh + 1) * hq])
+        qo.extend(qa[hh])
+    mut ko := pe
+    ko.extend(c)
+    mut vo := c
+    vo.extend([0.0 for _i in 0..a.rope])
+    [qo, ko, vo]
+
 ## The attention's output `att` (heads of the key's width) as the output
 ## matrix takes it: each head's first `vd` numbers where the layer has latent
-## attention, else `fit` to its columns.
-fn att_out(l Layer, att List[float]) List[float]
+## attention (the absorbed form's first `rank` through the head's
+## `attn_v_b`), else `fit` to its columns.
+fn att_out(m Model, l Layer, att List[float]) List[float]
     if a := l.mla
+        if a.v_b.len() > 0
+            hw := a.rank + a.rope
+            vs := [glin_rows(a.v_b[0], a.vb_dt, hh * a.vd, (hh + 1) * a.vd) for hh in 0..a.nh]
+            return matvecs_each(m.d, vs, m.bf, [
+                att[hh * hw..hh * hw + a.rank]
+                for hh in 0..a.nh
+            ]).flatten()
         hk := a.nope + a.rope
         mut out := List[float]()
         for hh in 0..a.nh
@@ -94,9 +141,9 @@ fn att_out(l Layer, att List[float]) List[float]
 ## The latent attention of layer prefix `p` of a GGUF file (`nh` heads of
 ## `hk` key features of which `rope` rotate, `vd` value features).
 fn gmla(d bytes, g Gguf, arch str, p str, nh int, hk int, rope int, vd int) Mla ! Fail
-    if g.tensors.contains("{p}.attn_k_b.weight")
-        return Fail(msg: "{p}: absorbed latent attention (attn_k_b, attn_v_b) is not supported yet")
     rank := meta_int(g, "{arch}.attention.kv_lora_rank")?
+    if g.tensors.contains("{p}.attn_k_b.weight")
+        return gmla_absorbed(d, g, arch, p, nh, rope, rank)
     mut q := List[QLin]()
     mut qn := List[float]()
     if g.tensors.contains("{p}.attn_q_a.weight")
@@ -120,4 +167,45 @@ fn gmla(d bytes, g Gguf, arch str, p str, nh int, hk int, rope int, vd int) Mla 
         rope: rope,
         vd: vd,
         nh: nh,
+    )
+
+## The absorbed latent attention of layer prefix `p` (`nh` heads, `rope`
+## rotating features, latent of `rank`): the query's head and the value's
+## widths from `key_length_mla` and `value_length_mla`.
+fn gmla_absorbed(d bytes, g Gguf, arch str, p str, nh int, rope int, rank int) Mla ! Fail
+    hk := meta_int(g, "{arch}.attention.key_length_mla")?
+    vd := meta_int(g, "{arch}.attention.value_length_mla")?
+    mut q := List[QLin]()
+    mut qn := List[float]()
+    if g.tensors.contains("{p}.attn_q_a.weight")
+        q = [glin(d, g, "{p}.attn_q_a")?, glin(d, g, "{p}.attn_q_b")?]
+        qn = gvec(d, g, "{p}.attn_q_a_norm.weight")?
+    else
+        q = [glin(d, g, "{p}.attn_q")?]
+    kv_a := glin(d, g, "{p}.attn_kv_a_mqa")?
+    k_b := glin(d, g, "{p}.attn_k_b")?
+    v_b := glin(d, g, "{p}.attn_v_b")?
+    nope := hk - rope
+    if q[q.len() - 1].rows != nh * hk
+        or kv_a.rows != rank + rope
+        or k_b.rows != nh * rank
+        or k_b.cols != nope
+        or v_b.rows != nh * vd
+        or v_b.cols != rank
+        return Fail(msg: "{p}: absorbed latent attention shapes do not match {nh} heads of {hk} (rotating {rope}), a latent of {rank} and values of {vd}")
+    Mla(
+        q: q,
+        q_norm: qn,
+        kv_a: kv_a,
+        kv_norm: gvec(d, g, "{p}.attn_kv_a_norm.weight")?,
+        kv_b: kv_a,
+        rank: rank,
+        nope: nope,
+        rope: rope,
+        vd: vd,
+        nh: nh,
+        k_b: [k_b],
+        v_b: [v_b],
+        kb_dt: need(g.tensors, "{p}.attn_k_b.weight")?.dtype,
+        vb_dt: need(g.tensors, "{p}.attn_v_b.weight")?.dtype,
     )
