@@ -336,7 +336,7 @@ class GModel(Model):
             if f"blk.{i}.attn_qkv.weight" in t:
                 w = get(f"blk.{i}.attn_qkv.weight")
                 L["q_proj"], L["k_proj"], L["v_proj"] = w[:nq], w[nq:nq + nk], w[nq + nk:]
-            if f"blk.{i}.ffn_gate_inp.weight" in t and f"blk.{i}.ffn_up.weight" not in t:
+            if f"blk.{i}.ffn_gate_inp.weight" in t:
                 L.pop("gate_proj", None)
                 L.pop("up_proj", None)
             elif "gate_proj" not in L:
@@ -394,7 +394,6 @@ class GModel(Model):
                     M["kv_b"] = get(f"{p}.attn_kv_b.weight")
                 L["mla"] = M
             L["post2"] = opt(f"blk.{i}.post_ffw_norm.weight")
-            L["res_norm"] = opt(f"blk.{i}.ffn_norm_exps.weight")
             L["moe"] = self.load_moe(arch, meta, t, data, i) if f"blk.{i}.ffn_gate_inp.weight" in t else None
             self.layers.append(L)
         self.norm_w = opt("output_norm.weight")
@@ -653,10 +652,6 @@ class GModel(Model):
         return m0 ** (h + 1) if h < p else m1 ** (2 * (h - p) + 1)
 
     def mlp(self, L, h):
-        if L["moe"] is not None and L["res_norm"] is not None:
-            # Arctic: the dense MLP plus the experts of the layer's input through its own norm.
-            dense = dict(L, moe=None)
-            return self.mlp(dense, h) + self.moe_fwd(L["moe"], self.rms(self.x_in, L["res_norm"]), self.x_in)
         if L["moe"] is not None:
             return self.moe_fwd(L["moe"], h, self.x_in)
         u = L["up_proj"] @ h + L["up_proj.b"]
@@ -717,8 +712,8 @@ class GModel(Model):
                 k = self.rope_at(k, pos, inv)
             if self.l4 and self.rope_on[i] and self.l4_kq_norm:
                 # Llama 4: the rotated heads RMS-normed without a weight.
-                q = np.stack([self.rms(r, 1.0) for r in q.reshape(self.n_heads, self.hd)]).reshape(-1)
-                k = np.stack([self.rms(r, 1.0) for r in k.reshape(self.n_kv, self.hd)]).reshape(-1)
+                q = np.stack([self.rms(r, 1.0) for r in q.reshape(self.n_heads, self.hd)])
+                k = np.stack([self.rms(r, 1.0) for r in k.reshape(self.n_kv, self.hd)])
             if self.l4 and self.l4_chunk and not self.rope_on[i]:
                 # Llama 4's temperature on the layers that do not rotate.
                 q = q * (np.log(np.floor((pos + 1.0) / 8192.0) + 1.0) * 0.1 + 1.0)
@@ -766,7 +761,9 @@ class GModel(Model):
                 dn = self.rms(dn, L["post2"])
             x = x + dn * self.res_scale
         x = self.norm(x, self.norm_w, self.norm_b)
-        y = self.head @ x
+        # The head a few rows at a time: a float64 copy of a large vocabulary's whole head
+        # would double the memory.
+        y = np.concatenate([self.head[r:r + 16384] @ x for r in range(0, self.head.shape[0], 16384)])
         if self.head_b is not None:
             y = y + self.head_b
         y = y / self.logit_scale

@@ -23,7 +23,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             lead=1, shared=1, rope=16, qk_norm=False, probs_b=False, gating=0, norm=None, scale=0.0,
             groups=0, groups_used=0, qkv_fused=False, qkv_bias=False, o_bias=False, att_gate=False,
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
-            head_bias=False, mla=False, out_norm=False, moe_step=1, arctic=False, grove=False)
+            head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -40,12 +40,10 @@ SPECS = {
     # DeepSeek 2/3's latent attention in the absorbed form (attn_k_b, attn_v_b): a query
     # latent of 32, a key and value latent of 32, heads of 16 + 8 rotating, values of 16.
     "deepseek2": dict(mla=True, probs_b=True, gating=2, norm=True, scale=2.5, groups=4, groups_used=2, rope=8),
-    "dbrx": dict(lead=0, shared=0, qkv_fused=True, out_norm=True, extra={"attention.clamp_kqv": 8.0,
+    "dbrx": dict(lead=0, shared=0, ffn=32, qkv_fused=True, out_norm=True, extra={"attention.clamp_kqv": 8.0,
                                                                       "attention.layer_norm_epsilon": 1e-5}),
     # Every second layer's MLP a mixture; the fourth layer does not rotate.
     "llama4": dict(lead=0, moe_step=2, extra={"interleave_moe_layer_step": 2}),
-    # A dense MLP beside the experts in every layer, the experts on the layer's input.
-    "arctic": dict(lead=0, shared=0, arctic=True, ffn=32),
     # 8 experts in groups of 2, so 4 chunk experts of 16.
     "grovemoe": dict(lead=0, shared=0, qk_norm=True, grove=True,
                      extra={"experts_per_group": 2, "expert_group_scale": 0.5, "expert_chunk_feed_forward_length": 16}),
@@ -169,13 +167,7 @@ def main():
             t(f"{p}.ffn_norm.weight", dim, one=True)
             if s["norm_bias"]:
                 t(f"{p}.ffn_norm.bias", dim, sd=0.1)
-        if s["arctic"]:
-            # Arctic's dense MLP is as wide as the model; its experts as feed_forward_length.
-            t(f"{p}.ffn_gate.weight", dim, dim)
-            t(f"{p}.ffn_up.weight", dim, dim)
-            t(f"{p}.ffn_down.weight", dim, dim)
-            t(f"{p}.ffn_norm_exps.weight", dim, one=True)
-        elif i < s["lead"] or (i + 1) % s["moe_step"] != 0:
+        if i < s["lead"] or (i + 1) % s["moe_step"] != 0:
             t(f"{p}.ffn_gate.weight", s["ffn"], dim)
             t(f"{p}.ffn_up.weight", s["ffn"], dim)
             t(f"{p}.ffn_down.weight", dim, s["ffn"])
