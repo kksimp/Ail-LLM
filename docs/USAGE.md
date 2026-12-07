@@ -600,6 +600,31 @@ box, a 36-token prompt) and an MLX 4-bit directory:
 `tools/check.sh` gives "all match" for all these files: every greedy token equals the NumPy
 reference's, which dequantizes each tensor as its format defines it.
 
+## State-space models (Mamba and its hybrids)
+
+GGUF files of `mamba`, `mamba2`, `jamba`, `granitehybrid` (Granite 4.0 H) and `falcon-h1` run
+on the CPU (`src/llm/ssm.ail`, as llama.cpp's `build_mamba_layer` and `build_mamba2_layer`):
+each state-space layer projects its input, runs a causal convolution over each channel's
+last few inputs and the selective scan, and keeps a recurrent state (the convolution's last
+inputs and the scan's state) in place of keys and values. Hybrids mix these layers with
+attention layers (Jamba, Granite 4.0 H) or run both side by side in every layer (Falcon-H1);
+Jamba's MLPs are experts on every other layer. Nothing to set: the file's metadata says which
+layers are which.
+
+A recurrent state cannot be cut back position by position as keys and values can, so the
+cache keeps the states after each token of its last pass. What that means:
+
+- Drafts (`--draft`, the default lookup, a helper) work as for other models: the tokens the
+  model did not choose are cut back from those states, and the output is the same.
+- A request whose prompt starts with everything the cache holds feeds only the rest. One
+  that differs earlier (an edit, or a chat template that renders the last answer otherwise)
+  is fed again from the start, unless the difference falls within the cache's last pass
+  (`reused` in `serve`'s answer says how much was kept).
+- `--save-cache` refuses these models (the files hold keys and values), and so does the
+  checker gate (`--gate`), whose repairs rewind to any earlier line.
+- The GPU and Neural Engine options say these architectures run on the CPU only, as for
+  other architectures beyond the plain decoder.
+
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
@@ -861,6 +886,7 @@ src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layer
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
+src/llm/ssm.ail        state-space layers (Mamba, Mamba 2 and the hybrids): convolution, selective scan, the recurrent state in the cache
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
 src/llm/kblock.ail     prompt blocks of the 8-bit mode on the pass kernels; `ail-llm prefill` stage timer
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
@@ -884,6 +910,7 @@ src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line check
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
 tools/ref/gguf_ref.py  the same on a GGUF file: Q4_0, Q8_0, Q4_K, Q6_K, F32 and F16 tensors dequantized
+tools/ref/ssm_ref.py   the reference's state-space layers: ggml's ssm_conv and ssm_scan in float64
 tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX does
 tools/check.sh         checks tokens and generations against the reference
 tools/trace.py         keystroke trace: serve against fresh runs, timings and equality
