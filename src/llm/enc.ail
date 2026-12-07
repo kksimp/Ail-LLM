@@ -1,0 +1,598 @@
+# Encoders: the bidirectional transformers of embedding models and of T5's
+# encoder, as llama.cpp's graphs compute them (`bert.cpp` for `bert`,
+# `nomic-bert` and `jina-bert-v2`; `modern-bert.cpp`; `t5.cpp`'s encoder for
+# `t5` and `t5encoder`; `gemma-embedding.cpp`). Every token attends to every
+# other (a sliding window where the file has one), and the output is a
+# hidden state a token, pooled into one vector by `embed.ail`. What differs
+# between the architectures (where the norms sit, LayerNorm or RMSNorm,
+# positions by table, rotation, ALiBi or relative buckets, the MLP's
+# activation) is in `EncModel`, read from the GGUF metadata.
+
+## Where a layer's norms sit: after each residual sum (BERT and its kin), or
+## before each block with the sum after it (ModernBERT, T5, Gemma).
+pub ENC_POST := 0
+pub ENC_PRE := 1
+
+## The MLP's activation: GELU in its tanh form (llama.cpp's `ggml_gelu`), in
+## its erf form, SiLU, ReLU.
+pub EACT_GELU := 0
+pub EACT_GELU_ERF := 1
+pub EACT_SILU := 2
+pub EACT_RELU := 3
+
+## The pooling of the token states into one vector (GGUF
+## `{arch}.pooling_type`, llama.cpp's `llama_pooling_type`).
+pub POOL_NONE := 0
+pub POOL_MEAN := 1
+pub POOL_CLS := 2
+pub POOL_LAST := 3
+
+struct EncLayer
+    q QLin
+    k QLin
+    v QLin
+    o QLin
+    up QLin
+    gate QLin
+    down QLin
+    ## The MLP: `act(gate x) * up x` (`gated`), `act(a) * b` of `up x`'s
+    ## halves a and b (`fused`), else `act(up x)`.
+    gated bool
+    fused bool
+    ## ENC_POST: the norms after the attention's sum, after the second sum
+    ## (Jina's `attn_norm_2`, empty for none) and after the MLP's sum.
+    ## ENC_PRE: the norms before the attention (empty for none: ModernBERT's
+    ## first layer) and before the MLP.
+    na List[float]
+    nab List[float]
+    na2 List[float]
+    na2b List[float]
+    nf List[float]
+    nfb List[float]
+    ## Norms of the queries and keys: over each head (`hd` weights) or the
+    ## whole vector; empty for none.
+    qn List[float]
+    qnb List[float]
+    kn List[float]
+    knb List[float]
+    ## RMSNorms of the attention's and the MLP's outputs (Gemma); empty for
+    ## none.
+    post_a List[float]
+    post_f List[float]
+    ## T5's relative position bias: `rel[bucket * n_heads + h]`; empty for
+    ## none.
+    rel List[float]
+    ## The layer attends through the symmetric window (`EncModel.swa`).
+    swa bool
+    ## The rotation frequencies of the layer; empty for no rotation.
+    inv List[float]
+
+pub struct EncModel
+    pub arch str
+    d bytes
+    bf List[float]
+    pub dim int
+    n_heads int
+    n_kv int
+    hd int
+    eps float
+    ## RMSNorm (T5, Gemma), else LayerNorm.
+    rms bool
+    style int
+    act int
+    embed QLin
+    emb_scale float
+    ## Row 0 of the token-type table, added to every token (llama.cpp
+    ## takes every token as "sentence A"); empty for none.
+    type_row List[float]
+    ## Learned positions (BERT); empty for none.
+    pos List[QLin]
+    embd_norm List[float]
+    embd_norm_b List[float]
+    out_norm List[float]
+    out_norm_b List[float]
+    layers List[EncLayer]
+    ## ALiBi's largest bias (Jina v2); 0.0 for none.
+    alibi float
+    att_scale float
+    ## T5's relative position buckets; 0 for none.
+    n_bkts int
+    ## The symmetric window of the `swa` layers: a token attends to those at
+    ## most `swa / 2` positions away.
+    swa int
+    pub pooling int
+    ## Projections after the pooling (`dense_2`, `dense_3`).
+    dense List[QLin]
+    pub eos List[int]
+    ## Each product's inputs rounded as llama.cpp's CPU rounds them, and
+    ## its GELU table (llround.ail): `embed` sets it, to land on
+    ## llama-embedding's vectors; T5's generation keeps the exact products.
+    pub llama_acts bool = false
+
+fn mint(g Gguf, key str, dflt int) int
+    v := g.meta.get(key) else return dflt
+    v.i
+
+fn mstr(g Gguf, key str, dflt str) str
+    v := g.meta.get(key) else return dflt
+    v.s
+
+## The floats of a small F32, F16 or BF16 tensor (norms, biases, tables).
+fn gfloats(d bytes, g Gguf, name str) List[float] ! Fail
+    t := need(g.tensors, name)?
+    if t.dtype == "F32"
+        return [d.f32_le(t.off + 4 * i) for i in 0..t.nbytes / 4]
+    if t.dtype == "F16"
+        h := f16_table()
+        return [h[d.u16_le(t.off + 2 * i)] for i in 0..t.nbytes / 2]
+    if t.dtype == "BF16"
+        h := bf16_table()
+        return [h[d.u16_le(t.off + 2 * i)] for i in 0..t.nbytes / 2]
+    Fail(msg: "{name}: expected F32, F16 or BF16, found {t.dtype}")
+
+fn gfloats_opt(d bytes, g Gguf, name str) List[float] ! Fail
+    if not g.tensors.contains(name)
+        return List[float]()
+    gfloats(d, g, name)
+
+## A matrix of the file whose bias, if the file has one, is left out (the
+## graphs that pass no bias).
+fn glin_nob(d bytes, g Gguf, name str) QLin ! Fail
+    mut q := glin(d, g, name)?
+    q.bias = []
+    q
+
+## The architectures `load_encoder` reads.
+pub ENC_ARCHS := [
+    "bert",
+    "nomic-bert",
+    "jina-bert-v2",
+    "modern-bert",
+    "t5",
+    "t5encoder",
+    "gemma-embedding",
+]
+
+## The rotation frequencies for base `theta` over `n_rot` features.
+fn inv_freqs(theta float, n_rot int) List[float]
+    [1.0 / theta.pow(2.0 * i.to_float() / n_rot.to_float()) for i in 0..n_rot / 2]
+
+## The encoder of the GGUF file mapped as `d` (read as `g`), of an
+## architecture in `ENC_ARCHS`. For `t5` it is the encoder half (`enc.`).
+pub fn load_encoder(path str, d bytes, g Gguf) EncModel ! Fail
+    arch := mstr(g, "general.architecture", "")
+    if not ENC_ARCHS.contains(arch)
+        return Fail(msg: "{path}: architecture {arch} is not an encoder this build runs ({ENC_ARCHS.join(", ")} are)")
+    dim := meta_int(g, "{arch}.embedding_length")?
+    heads := meta_int(g, "{arch}.attention.head_count")?
+    n_kv := mint(g, "{arch}.attention.head_count_kv", heads)
+    hd := mint(g, "{arch}.attention.key_length", dim / heads)
+    n_layers := meta_int(g, "{arch}.block_count")?
+    t5 := arch == "t5" or arch == "t5encoder"
+    gemma := arch == "gemma-embedding"
+    modern := arch == "modern-bert"
+    rms := t5 or gemma
+    eps := if rms then meta_float(
+        g,
+        "{arch}.attention.layer_norm_rms_epsilon",
+        0.000001,
+    ) else meta_float(g, "{arch}.attention.layer_norm_epsilon", 0.000000000001)
+    mut act := EACT_GELU
+    if arch == "nomic-bert"
+        act = EACT_SILU
+    # T5's MLP: gated GELU where it has a gate (T5 1.1, Flan), else ReLU.
+    if t5 and not g.tensors.contains("enc.blk.0.ffn_gate.weight")
+        act = EACT_RELU
+    if modern
+        act = match mstr(g, "{arch}.hidden_activation", "gelu")
+            "gelu_pytorch_tanh" | "gelu_new" | "gelu_fast" | "gelu_accurate" | "gelu_python_tanh" | "geglu" => EACT_GELU
+            "silu" | "swish" | "swiglu" => EACT_SILU
+            "relu" | "reglu" => EACT_RELU
+            _ => EACT_GELU_ERF
+    # Rotation (NeoX's halves): nomic-bert, modern-bert, gemma-embedding.
+    roped := arch == "nomic-bert" or modern or gemma
+    n_rot := mint(g, "{arch}.rope.dimension_count", hd)
+    theta := meta_float(g, "{arch}.rope.freq_base", 10000.0)
+    theta_swa := meta_float(g, "{arch}.rope.freq_base_swa", 10000.0)
+    # The sliding window and its layers (llama.cpp's `load_swa_pattern`):
+    # ModernBERT every third layer full from the first, Gemma every sixth
+    # full from the sixth.
+    swa := mint(g, "{arch}.attention.sliding_window", 0)
+    mut pattern := if modern then 3 elif gemma then 6 else 0
+    mut flags := List[int]()
+    if pt := g.meta.get("{arch}.attention.sliding_window_pattern")
+        if pt.ty == 9
+            flags = gguf_ints(d, pt)?
+        else
+            pattern = pt.i
+    mut is_swa := List[bool]()
+    for i in 0..n_layers
+        mut s := false
+        if swa > 0 and (modern or gemma)
+            if not flags.is_empty()
+                s = i < flags.len() and flags[i] != 0
+            elif modern
+                s = pattern == 0 or i % pattern != 0
+            else
+                s = pattern == 0 or i % pattern < pattern - 1
+        is_swa.push(s)
+    pre := if t5 then "enc.blk" else "blk"
+    mut layers := List[EncLayer]()
+    for i in 0..n_layers
+        p := "{pre}.{i}"
+        q, k, v := if t5 then (glin(d, g, "{p}.attn_q")?, glin(d, g, "{p}.attn_k")?, glin(d, g, "{p}.attn_v")?) else gqkv(
+            d,
+            g,
+            p,
+            heads * hd,
+            n_kv * hd,
+        )?
+        o := if t5 then glin(d, g, "{p}.attn_o")? elif modern or gemma then glin_nob(
+            d,
+            g,
+            "{p}.attn_output",
+        )? else glin(d, g, "{p}.attn_output")?
+        up := glin(d, g, "{p}.ffn_up")?
+        gated := g.tensors.contains("{p}.ffn_gate.weight")
+        gate := if gated then glin(d, g, "{p}.ffn_gate")? else up
+        down := glin(d, g, "{p}.ffn_down")?
+        ffn := mint(g, "{arch}.feed_forward_length", down.cols)
+        mut l := EncLayer(
+            q: q,
+            k: k,
+            v: v,
+            o: o,
+            up: up,
+            gate: gate,
+            down: down,
+            gated: gated,
+            fused: not gated and up.rows == 2 * down.cols and (modern or arch == "jina-bert-v2"),
+            na: [],
+            nab: [],
+            na2: [],
+            na2b: [],
+            nf: [],
+            nfb: [],
+            qn: gfloats_opt(d, g, "{p}.attn_q_norm.weight")?,
+            qnb: gfloats_opt(d, g, "{p}.attn_q_norm.bias")?,
+            kn: gfloats_opt(d, g, "{p}.attn_k_norm.weight")?,
+            knb: gfloats_opt(d, g, "{p}.attn_k_norm.bias")?,
+            post_a: [],
+            post_f: [],
+            rel: [],
+            swa: is_swa[i],
+            inv: [],
+        )
+        if ffn != down.cols
+            return Fail(msg: "{p}: ffn_down has {down.cols} columns, the metadata {ffn}")
+        if arch == "nomic-bert"
+            # llama.cpp's graph passes no MLP biases for it.
+            l.up.bias = []
+            l.gate.bias = []
+            l.down.bias = []
+        if roped
+            l.inv = inv_freqs(if l.swa then theta_swa else theta, n_rot)
+        if t5
+            l.na = gfloats(d, g, "{p}.attn_norm.weight")?
+            l.nf = gfloats(d, g, "{p}.ffn_norm.weight")?
+            l.rel = gfloats_opt(d, g, "{p}.attn_rel_b.weight")?
+            if l.rel.is_empty() and i > 0
+                l.rel = layers[0].rel
+        elif modern or gemma
+            l.na = gfloats_opt(d, g, "{p}.attn_norm.weight")?
+            l.nf = gfloats(d, g, "{p}.ffn_norm.weight")?
+            if gemma
+                l.post_a = gfloats(d, g, "{p}.post_attention_norm.weight")?
+                l.post_f = gfloats(d, g, "{p}.post_ffw_norm.weight")?
+        else
+            l.na = gfloats(d, g, "{p}.attn_output_norm.weight")?
+            l.nab = gfloats_opt(d, g, "{p}.attn_output_norm.bias")?
+            l.na2 = gfloats_opt(d, g, "{p}.attn_norm_2.weight")?
+            l.na2b = gfloats_opt(d, g, "{p}.attn_norm_2.bias")?
+            l.nf = gfloats(d, g, "{p}.layer_output_norm.weight")?
+            l.nfb = gfloats_opt(d, g, "{p}.layer_output_norm.bias")?
+        layers.push(l)
+    mut pos := List[QLin]()
+    if arch == "bert"
+        pos.push(glin(d, g, "position_embd")?)
+    mut type_row := List[float]()
+    if g.tensors.contains("token_types.weight") and not modern
+        tt := glin(d, g, "token_types")?
+        type_row = dequant_row(d, tt, f16_table(), 0)
+    mut dense := List[QLin]()
+    for nm in ["dense_2", "dense_3"]
+        if g.tensors.contains("{nm}.weight")
+            dense.push(glin(d, g, nm)?)
+    mut eos := List[int]()
+    if e := g.meta.get("tokenizer.ggml.eos_token_id")
+        eos.push(e.i)
+    onorm := if t5 then "enc.output_norm" elif modern or gemma then "output_norm" else ""
+    EncModel(
+        arch: arch,
+        d: d,
+        bf: f16_table(),
+        dim: dim,
+        n_heads: heads,
+        n_kv: n_kv,
+        hd: hd,
+        eps: eps,
+        rms: rms,
+        style: if t5 or modern or gemma then ENC_PRE else ENC_POST,
+        act: act,
+        embed: glin(d, g, "token_embd")?,
+        emb_scale: if gemma then dim.to_float().sqrt() else 1.0,
+        type_row: type_row,
+        pos: pos,
+        embd_norm: gfloats_opt(d, g, "token_embd_norm.weight")?,
+        embd_norm_b: gfloats_opt(d, g, "token_embd_norm.bias")?,
+        out_norm: if onorm == "" then [] else gfloats(d, g, "{onorm}.weight")?,
+        out_norm_b: if onorm == "" then [] else gfloats_opt(d, g, "{onorm}.bias")?,
+        layers: layers,
+        alibi: if arch == "jina-bert-v2" then 8.0 else 0.0,
+        att_scale: if t5 then 1.0 else 1.0 / hd.to_float().sqrt(),
+        n_bkts: if t5 then mint(g, "{arch}.attention.relative_buckets_count", 32) else 0,
+        swa: swa,
+        pooling: mint(g, "{arch}.pooling_type", POOL_NONE),
+        dense: dense,
+        eos: eos,
+    )
+
+## `x` through the model's norm with weight `w` and bias `b`.
+fn enc_norm(m EncModel, x List[float], w List[float], b List[float]) List[float]
+    if m.rms then rms(x, w, m.eps) else layer_norm(x, w, b, m.eps)
+
+## `x` through the norm `w`, `b` a head at a time where `w` has a head's
+## weights, else as a whole.
+fn head_norm(m EncModel, x List[float], w List[float], b List[float]) List[float]
+    if w.is_empty()
+        return x
+    if w.len() == x.len()
+        return enc_norm(m, x, w, b)
+    n := w.len()
+    mut out := List[float]()
+    for h in 0..x.len() / n
+        out.extend(enc_norm(m, x[h * n..(h + 1) * n], w, b))
+    out
+
+## `enc_mm` with the inputs rounded as llama.cpp rounds them where the
+## model says so (`EncModel.llama_acts`).
+fn encmm(m EncModel, q QLin, xs List[List[float]]) List[List[float]]
+    if not m.llama_acts
+        return enc_mm(m.d, m.bf, q, xs)
+    enc_mm(m.d, m.bf, q, [llama_input(x, q.fmt) for x in xs])
+
+## `q` times each of `xs`, plus its bias: a few tokens a pass
+## (`matvecs_k`), each the numbers `matvec` gives it alone.
+fn enc_mm(d bytes, bf List[float], q QLin, xs List[List[float]]) List[List[float]]
+    step := steps_max(false)
+    mut out := List[List[float]]()
+    mut i := 0
+    while i < xs.len()
+        e := (i + step).min(xs.len())
+        r := matvecs_k(d, [q], bf, xs[i..e])
+        out.extend(r[0])
+        i = e
+    out
+
+## The activation of the MLP.
+fn enc_act(a int, x float, ll bool) float
+    if a == EACT_GELU
+        return if ll then gelu_llama(x) else gelu_tanh(x)
+    if a == EACT_GELU_ERF
+        return 0.5 * x * (1.0 + (x * 0.7071067811865476).erf())
+    if a == EACT_SILU
+        return x / (1.0 + (-x).exp())
+    if x > 0.0 then x else 0.0
+
+## The MLP of each of `xs`.
+fn enc_mlp(m EncModel, l EncLayer, xs List[List[float]]) List[List[float]]
+    us := encmm(m, l.up, xs)
+    mut hs := List[List[float]]()
+    if l.gated
+        gs := encmm(m, l.gate, xs)
+        hs = [
+            [enc_act(m.act, gs[t][i], m.llama_acts) * us[t][i] for i in 0..us[t].len()]
+            for t in 0..xs.len()
+        ]
+    elif l.fused
+        n := l.up.rows / 2
+        hs = [
+            [enc_act(m.act, us[t][i], m.llama_acts) * us[t][n + i] for i in 0..n]
+            for t in 0..xs.len()
+        ]
+    else
+        hs = [[enc_act(m.act, u, m.llama_acts) for u in us[t]] for t in 0..xs.len()]
+    encmm(m, l.down, hs)
+
+## `v` (`nh` heads of `hd`) rotated in NeoX's halves for position `pos`
+## with the frequencies `inv` (over the first `2 * inv.len()` features of a
+## head).
+fn rope_halves(v List[float], nh int, hd int, inv List[float], pos int) List[float]
+    if inv.is_empty()
+        return v
+    nr := inv.len()
+    p := pos.to_float()
+    cs := [(p * f).cos() for f in inv]
+    sn := [(p * f).sin() for f in inv]
+    mut out := v
+    for h in 0..nh
+        b := h * hd
+        for i in 0..nr
+            x0 := v[b + i]
+            x1 := v[b + i + nr]
+            out[b + i] = x0 * cs[i] - x1 * sn[i]
+            out[b + i + nr] = x0 * sn[i] + x1 * cs[i]
+    out
+
+## T5's bucket of a key at `key` for a query at `query` (llama.cpp's
+## `llama_relative_position_bucket`, maximum distance 128): both ways in
+## the encoder, only back in the decoder.
+pub fn rel_bucket(key int, query int, n_buckets int, bidirectional bool) int
+    mut nb := n_buckets
+    if bidirectional
+        nb = nb / 2
+    exact := nb / 2
+    mut rp := key - query
+    mut bucket := 0
+    if bidirectional
+        if rp > 0
+            bucket += nb
+        rp = rp.abs()
+    else
+        rp = if rp < 0 then -rp else 0
+    if rp < exact
+        return bucket + rp
+    # llama.cpp: floorf(exact + logf(rp / exact) * (nb - exact) / log(128 / exact)),
+    # its log in single precision.
+    lg := (rp.to_float() / exact.to_float()).ln().to_f32().to_float()
+    big := (exact.to_float() + lg * (nb - exact).to_float() / (128.0 / exact.to_float()).ln())
+        .floor()
+        .to_int()
+    bucket + big.min(nb - 1)
+
+## One query's attention over keys `ks` and values `vs`: `bias(h, j)` is
+## added to head `h`'s score of key `j`, and `ok(j)` says which keys it sees.
+fn att_one(
+    q List[float],
+    ks List[List[float]],
+    vs List[List[float]],
+    nh int,
+    nkv int,
+    hd int,
+    scale float,
+    bias fn(int, int) float,
+    ok fn(int) bool,
+) List[float]
+    n := ks.len()
+    grp := nh / nkv
+    mut out := [0.0 for _i in 0..nh * hd]
+    for h in 0..nh
+        kh := (h / grp) * hd
+        qb := h * hd
+        mut sc := List[float]()
+        mut mx := -1.0e300
+        for j in 0..n
+            if not ok(j)
+                sc.push(-1.0e300)
+                continue
+            mut s := 0.0
+            for i in 0..hd
+                s += q[qb + i] * ks[j][kh + i]
+            s = s * scale + bias(h, j)
+            sc.push(s)
+            if s > mx
+                mx = s
+        mut sum := 0.0
+        for j in 0..n
+            e := if sc[j] <= -1.0e299 then 0.0 else (sc[j] - mx).exp()
+            sc[j] = e
+            sum += e
+        for j in 0..n
+            w := sc[j] / sum
+            if w != 0.0
+                for i in 0..hd
+                    out[qb + i] += w * vs[j][kh + i]
+    out
+
+## Layer `l`'s self-attention of `hs` (each token's input, normed where the
+## layer norms first): the output projection of each token's heads.
+fn enc_attn(m EncModel, l EncLayer, hs List[List[float]]) List[List[float]]
+    n := hs.len()
+    mut qs := encmm(m, l.q, hs)
+    mut ks := encmm(m, l.k, hs)
+    vs := encmm(m, l.v, hs)
+    qs = [rope_halves(head_norm(m, qs[t], l.qn, l.qnb), m.n_heads, m.hd, l.inv, t) for t in 0..n]
+    ks = [rope_halves(head_norm(m, ks[t], l.kn, l.knb), m.n_kv, m.hd, l.inv, t) for t in 0..n]
+    slopes := [
+        if m.alibi > 0.0 then alibi_slope(m.alibi, m.n_heads, h) else 0.0
+        for h in 0..m.n_heads
+    ]
+    nb := m.n_bkts
+    nh := m.n_heads
+    rel := l.rel
+    half := m.swa / 2
+    win := l.swa and m.swa > 0
+    att := [
+        att_one(
+            qs[t],
+            ks,
+            vs,
+            nh,
+            m.n_kv,
+            m.hd,
+            m.att_scale,
+            |h,
+            j | enc_bias(slopes, rel, nb, nh, h, j, t),
+            |j| not win or (j - t).abs() <= half,
+        ) par
+        for t in 0..n
+    ]
+    encmm(m, l.o, att)
+
+## The score bias of head `h` for key `j` and query `t`: ALiBi's, T5's
+## relative bucket's, or none.
+fn enc_bias(slopes List[float], rel List[float], nb int, nh int, h int, j int, t int) float
+    if not rel.is_empty()
+        return rel[rel_bucket(j, t, nb, true) * nh + h]
+    -slopes[h] * (j - t).abs().to_float()
+
+fn add_all(a List[List[float]], b List[List[float]]) List[List[float]]
+    [[a[t][i] + b[t][i] for i in 0..a[t].len()] for t in 0..a.len()]
+
+fn enc_layer(m EncModel, l EncLayer, xs List[List[float]]) List[List[float]]
+    n := xs.len()
+    if m.style == ENC_POST
+        o := enc_attn(m, l, xs)
+        mut cur := [enc_norm(m, [o[t][i] + xs[t][i] for i in 0..m.dim], l.na, l.nab) for t in 0..n]
+        if not l.na2.is_empty()
+            cur = [
+                enc_norm(m, [cur[t][i] + xs[t][i] for i in 0..m.dim], l.na2, l.na2b)
+                for t in 0..n
+            ]
+        f := enc_mlp(m, l, cur)
+        return [enc_norm(m, [f[t][i] + cur[t][i] for i in 0..m.dim], l.nf, l.nfb) for t in 0..n]
+    hs := if l.na.is_empty() then xs else [enc_norm(m, x, l.na, l.nab) for x in xs]
+    mut o := enc_attn(m, l, hs)
+    if not l.post_a.is_empty()
+        o = [rms(x, l.post_a, m.eps) for x in o]
+    r := add_all(o, xs)
+    mut f := enc_mlp(m, l, [enc_norm(m, x, l.nf, l.nfb) for x in r])
+    if not l.post_f.is_empty()
+        f = [rms(x, l.post_f, m.eps) for x in f]
+    add_all(f, r)
+
+## Token `tok`'s input at position `pos`: its embedding (scaled), plus the
+## token-type row and the learned position where the model has them.
+fn enc_embed(m EncModel, tok int, pos int) List[float]
+    mut x := dequant_row(m.d, m.embed, m.bf, tok)
+    if m.emb_scale != 1.0
+        x = [v * m.emb_scale for v in x]
+    if not m.type_row.is_empty()
+        x = [x[i] + m.type_row[i] for i in 0..x.len()]
+    if p := m.pos.first()
+        pe := dequant_row(m.d, p, m.bf, pos)
+        x = [x[i] + pe[i] for i in 0..x.len()]
+    x
+
+## The last hidden state of every token of `ids` (after the final norm
+## where the model has one).
+pub fn enc_hidden(m EncModel, ids List[int]) List[List[float]]
+    mut xs := [enc_embed(m, ids[t], t) for t in 0..ids.len()]
+    if not m.embd_norm.is_empty()
+        xs = [enc_norm(m, x, m.embd_norm, m.embd_norm_b) for x in xs]
+    for l in m.layers
+        xs = enc_layer(m, l, xs)
+    if not m.out_norm.is_empty()
+        xs = [enc_norm(m, x, m.out_norm, m.out_norm_b) for x in xs]
+    xs
+
+@test fn rel_bucket_matches_t5()
+    # Hugging Face's `_relative_position_bucket` with 32 buckets, distance 128.
+    assert_eq(rel_bucket(0, 0, 32, true), 0)
+    assert_eq(rel_bucket(3, 0, 32, true), 19)
+    assert_eq(rel_bucket(0, 3, 32, true), 3)
+    assert_eq(rel_bucket(0, 20, 32, true), 10)
+    assert_eq(rel_bucket(0, 200, 32, true), 15)
+    assert_eq(rel_bucket(0, 5, 32, false), 5)
+    assert_eq(rel_bucket(5, 0, 32, false), 0)
+    assert_eq(rel_bucket(0, 40, 32, false), 23)
