@@ -146,3 +146,51 @@ with llama.cpp's `convert_hf_to_gguf.py` (F16).
 | LFM2.5 230M (LiquidAI/LFM2.5-230M-GGUF) | `lfm2` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on one prompt, on another llama.cpp leaves the reference at a near tie (margin 0.089) where ail-llm keeps to it |
 | Qwen3-Next 70M TinyStories (theo77186, converted) | `qwen3next` | F16 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's; `trace` all match |
 | tiny-random/lfm2-moe (random weights, converted) | `lfm2moe` | F16 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's |
+
+### Decoders (the architecture sweep)
+
+Real GGUF files from Hugging Face, the ids against `llama-tokenize` (`tools/tokcheck.py`, 60
+texts each, all equal), the first greedy tokens of two prompts ("The capital of France
+is", "def fibonacci(n):") against llama.cpp's `llama-simple` (master of 2026-12-06), and
+`--chat` against llama.cpp's template (`tools/chat/check.py`). `tools/check.sh` against
+the NumPy reference only where the box had the memory. Where the tokens part, the
+"margin" is llama.cpp's own gap between its first and second token there: llama.cpp
+rounds the products' inputs to 8 bits, so a gap that small is a near tie (ail-llm's
+`--act 8` moves the logits of the Q2_K 7B files by as much as they differ from
+llama.cpp's). The tiny files are random F32 decoders of the architecture written with
+gguf-py, run against llama.cpp the same way.
+
+| model | architecture | weights | result |
+|---|---|---|---|
+| OLMo 2 0425 1B Instruct | `olmo2` | Q5_0, Q6_K | 32 tokens equal on one prompt, 11 then a near tie (0.015); chat equal |
+| OLMo 3 7B Instruct | `olmo2` (window layers, YaRN) | Q2_K, Q3_K, Q6_K | 12 tokens equal on both prompts (before the fix: apart at the second token) |
+| tiny_starcoder_py | `starcoder` | F16 | all match; 32 tokens equal on both |
+| Refact 1.6B fim | `refact` | Q5_1, Q6_K | 32 equal; 7 then a near tie (0.0003) |
+| EXAONE 4.0 1.2B | `exaone4` | Q8_0 | 32 equal on both; chat: see below |
+| EXAONE 4.0 1.2B | `exaone4` | IQ4_XS | equal |
+| Granite 3.3 2B Instruct | `granite` | Q4_1, Q6_K | 16 equal on both; chat equal |
+| Granite 3.1 3B A800M Instruct | `granitemoe` | Q3_K_M | 16 equal; 2 then a near tie (0.17 at 28); chat equal |
+| Granite 3.1 3B A800M Instruct | `granitemoe` | IQ4_NL (experts too) | 16 equal; 5 then a near tie (0.011) |
+| Command R7B 12-2024 | `cohere2` | Q2_K, Q3_K, Q4_K, Q6_K | 10 equal on both; chat equal to the Jinja template |
+| Aya 23 8B | `command-r` | Q2_K, Q3_K, Q4_K, Q6_K | 10 equal on both; chat equal |
+| Gemma 3 270M it | `gemma3` | IQ4_NL, Q5_1, Q8_0 | all match; 32 equal on both; chat equal |
+| Gemma 3 270M it | `gemma3` | F16 | all match; equal |
+| Gemma 3 270M it | `gemma3` | UD-IQ2_XXS | refused: IQ3_S, by tensor name |
+| SmolLM3 3B | `smollm3` | Q4_K_M | 16 equal; 3 then a near tie (0.035); chat equal |
+| Ministral 3 3B Instruct 2512 | `mistral3` | Q4_K_M | 16 equal on both; chat equal |
+| AFM 4.5B | `arcee` | Q2_K mix | 2 equal, then a near tie (0.096); apart at once on the other (0.05, flat logits); a tiny YaRN x20 `arcee` file equals llama.cpp; chat equal |
+| replit-code v1.5 3B | `mpt` | Q4_0, Q6_K | 16 equal on both |
+| Llama 3.2 1B Instruct | `llama` | IQ4_XS, Q5_K, Q6_K | 13 and 8 then near ties (0.041; 0.12 at 24); chat equal |
+| Nemotron Mini 4B Instruct | `nemotron` | Q3_K_L | equal on both (one stops at end of text); chat equal |
+| Qwen2.5 0.5B Instruct | `qwen2` | Q5_0, Q8_0 | 32 equal on both; chat equal |
+| Phi-2 | `phi2` | Q5_0, Q6_K | equal on both |
+| XVERSE 7B Chat | `xverse` | Q2_K, Q3_K, Q6_K | equal on one; 8 then apart on the other (1.8, a degenerate repeat where `--act 8` moves the logits as far) |
+| Baichuan 2 7B Chat | `baichuan` | Q2_K, Q3_K, Q6_K | 7 then a near tie (0.72 at 35); apart at once on the other (0.20 at 66, the logits 0.26 apart after a common shift) |
+| CodeShell 7B | `codeshell` | Q2_K, Q3_K, Q6_K | 10 equal on both |
+| tiny, 3 layers | `glm4` | F32, IQ4_NL, IQ4_XS | 24 equal (before the fix: apart at once); IQ4_NL, IQ4_XS: all match |
+| tiny, 3 layers | `orion`, `plamo`, `seed_oss` | F32 | logits equal; 24 tokens equal on both |
+| tiny, 32 layers | `baichuan`, `xverse` | F32 | logits within 3e-4; 24 tokens equal on both |
+
+Chat: EXAONE 4's template drops the system turn in llama.cpp (its `continue`); ail-llm
+renders what Jinja renders. XVERSE and Baichuan 2 files carry no template: `--chat`
+refuses them by name, where llama.cpp falls back to ChatML.
