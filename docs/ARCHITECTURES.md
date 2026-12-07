@@ -20,9 +20,9 @@ DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, n
 delta net and gated attention (`src/llm/gdn.ail`) keep their state beside the KV cache and
 rewind with it, so prompt reuse and drafts work on them; prefix files refuse them for now.
 
-## Runs (51)
+## Runs (54)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -41,9 +41,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `clip`, `nomic-bert-moe`, `neo-bert`, `jina-bert-v3`, `eurobert`, `gemma-embedding2`, `pangu-embedded`, `llama-embed`
 
-## State-space, recurrent and hybrid models (13)
+## State-space, recurrent and hybrid models (10)
 
-`plamo2`, `mamba`, `mamba2`, `jamba`, `falcon-h1`, `nemotron_h`, `nemotron_h_moe`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `arwkv7`, `granitehybrid`, `kimi-linear`
+`plamo2`, `mamba`, `mamba2`, `jamba`, `falcon-h1`, `nemotron_h`, `nemotron_h_moe`, `rwkv6qwen2`, `granitehybrid`, `kimi-linear`
 
 ## Mixture of experts, not yet (33)
 
@@ -109,7 +109,9 @@ prompts. `./run.sh embedcheck` for the encoders, three texts each: the ids again
 `llama-tokenize`, and the vectors against `llama-embedding` twice: on the file itself
 (`embed` rounding the products' inputs as llama.cpp does), and with `--exact` against
 llama.cpp on the same weights written out as F32 (`llama-quantize --allow-requantize`),
-which checks the graph without the rounding (USAGE.md, Embeddings).
+which checks the graph without the rounding (USAGE.md, Embeddings). For `rwkv6`, `rwkv7` and
+`arwkv7`, `tools/check.py` with `LLAMA_TOKENIZE`: the ids against `llama-tokenize` and
+greedy tokens against `tools/ref/rwkv_ref.py`, and 32 greedy tokens against llama.cpp's.
 
 | model | architecture | weights | result |
 |---|---|---|---|
@@ -122,6 +124,10 @@ which checks the graph without the rounding (USAGE.md, Embeddings).
 | gte-modernbert-base | `modern-bert` | Q8_0 | F32 weights: cos 1.0000000; on the file 0.99981 to 0.99990 |
 | embeddinggemma-300m | `gemma-embedding` | Q8_0 | F32 weights: cos 1.0000000; on the file 0.99955 to 0.99967 |
 | T5 base encoder | `t5encoder` | Q8_0 | equals `tools/ref/t5_ref.py`'s encoder (cos 0.99999998 or more a token, `--exact`); llama-embedding differs (below) |
+| RWKV7 G1 0.1B | `rwkv7` | Q8_0 | all match; 32 greedy tokens and the ids equal llama.cpp's |
+| RWKV-v7 0.1B World v3 | `rwkv7` | F16 | all match; 32 greedy tokens equal llama.cpp's |
+| RWKV-v6 World v2.1 1.6B | `rwkv6` | Q8_0 | all match; the ids equal llama-tokenize's; 32 greedy tokens equal llama.cpp's on 2 of 4 prompts, and on the other 2 llama.cpp leaves the reference at a near tie (margins 0.071, 0.009) where ail follows it |
+| ARWKV-R1 1B5 | `arwkv7` | Q4_K_M | all match; the ids equal llama-tokenize's; 32 greedy tokens equal llama.cpp's |
 
 On a Q8_0 file the products' rounded inputs flip at block boundaries with any difference
 in the last bit of single precision, which `embed` (double precision) cannot follow, so
