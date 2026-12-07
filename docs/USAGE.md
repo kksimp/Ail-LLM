@@ -530,12 +530,16 @@ always do (`mlp_k`, 128 rows of gate and of up a task). Where AIL's fused kernel
 (`bytes.rows_fused()`: x86-64 with AVX-VNNI, ARM64 with `sdot`; `AIL_ROWS4=0` turns them
 off) `w` and the fused region are the default (`AIL_LLM_TASKS=0`, `AIL_LLM_FUSE=0` turn
 them off), else 128-row tasks and no fused region. `AIL_LLM_FUSE_PARTS=1` packs down's
-input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
+input in the region's tasks (measured level). A GGUF MLP's fused region (`gmlp`) gives each task whole super-blocks of 256 rows; where that
+makes its longest task 15% or more longer than an even share (35 super-blocks on 16 or 24
+threads: 3 or 2 a task against 2.2 or 1.5), gate, up and SwiGLU run in runs of 16 rows instead
+and down's input is packed after the region (`gmlp_rows`, the same bits);
+`AIL_LLM_GMLP_FINE=1` or `0` forces that on or off. `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
 tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_TIME_PROMPT=1`
 prints where the time of a GGUF prompt's blocks went, by stage. `./run.sh shape MODEL_DIR
-[--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
-each variant alternated in one process, with processor time and context switches a token,
+[--variants "t128 tw tw16 tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
+each variant (`twN`: N runs a product in all) alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.
 
 ## GGUF files
