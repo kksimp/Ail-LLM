@@ -114,12 +114,13 @@ partial rotation (the q and k rows put so the rotated pairs are the device's, th
 at frequency 0), layers without positions (a table of zeros) and a rotation magnitude on every
 feature (joined to the attention's scale). A file whose graph needs more says why and stays on
 the CPU. A residual scale and layers without a norm before the attention or the MLP wait for
-AIL's std.gpu.63 (kksimp/ail#2467).
+AIL's std.gpu.63 (kksimp/ail#2467); LayerNorm (with biases), parallel blocks and plain MLPs (GELU,
+ReLU squared) for std.gpu.64 (kksimp/ail#2472).
 `AIL_LLM_TOKEN_CPU=1` with such a file runs the device's plan on the CPU in double precision
 (the rows in the device's order, its tables, scale and window, the caches in half precision):
 its greedy tokens against the CPU's exact path check the mapping on any machine.
-`AIL_LLM_STD63_SIM=1` beside it lets that stand-in run the models that wait for std.gpu.63 (a
-device never does).
+`AIL_LLM_STD63_SIM=1` and `AIL_LLM_STD64_SIM=1` beside it let that stand-in run the models
+that wait for std.gpu.63 and std.gpu.64 (a device never does).
 In these two forms the load check stops once its CPU side has taken 5 seconds (one position
 at least; the load line says how many it compared), so a file larger than free memory does
 not page in for minutes; `AIL_LLM_GPU_CHECK=0` leaves the check out, for any form.
