@@ -253,6 +253,21 @@ ARCHS := [
     "granitehybrid",
     "falcon-h1",
     "jamba",
+    "smallthinker",
+    "afmoe",
+    "minicpm5_moe",
+    "bailingmoe",
+    "bailingmoe2",
+    "deepseek",
+    "ernie4_5-moe",
+    "dots1",
+    "hunyuan-moe",
+    "exaone-moe",
+    "glm4moe",
+    "phimoe",
+    "dbrx",
+    "llama4",
+    "grovemoe",
     "lfm2",
     "lfm2moe",
     "qwen3next",
@@ -277,6 +292,7 @@ LN_ARCHS := [
     "codeshell",
     "olmo",
     "jais",
+    "dbrx",
 ]
 
 ## Architectures whose attention and MLP read the same input
@@ -300,7 +316,16 @@ fn swa_pattern(arch str) int
         "cohere2" => 4
         "gpt-oss" => 2
         "openai-moe" => 2
+        "afmoe" => 4
+        "smallthinker" => 4
+        "exaone-moe" => 4
+        "llama4" => 4
         _ => 0
+
+## Architectures whose window pattern starts with the full layer (llama.cpp's
+## `load_swa_pattern` with `dense_first`): of every `n` layers the first
+## attends to all positions.
+DENSE_FIRST_ARCHS := ["smallthinker"]
 
 ## Whether layer `i` rotates its queries and keys (llama.cpp's
 ## `rope_pattern`): SmolLM 3 leaves out every fourth layer, EXAONE 4 with a
@@ -316,13 +341,21 @@ fn layer_rotates(arch str, i int, swa_layer bool, swa int, n_layers int) bool
         return (i + 1) % 4 != 0
     if (arch == "exaone4" or arch == "cohere2") and swa > 0
         return swa_layer
+    if arch == "exaone-moe"
+        return swa_layer
+    if arch == "llama4" and swa > 0
+        return (i + 1) % 4 != 0
+    if arch == "afmoe"
+        return (i + 1) % 4 != 0
+    if arch == "smallthinker" and swa > 0
+        return i % 4 != 0
     true
 
 ## A layer's output projection `{p}.attn_output`. ERNIE 4.5's graph leaves
 ## out the bias its files may carry (llama.cpp's `build_attn` with no `wo_b`).
 fn attn_out(d bytes, g Gguf, p str, arch str) QLin ! Fail
     mut o := glin(d, g, "{p}.attn_output")?
-    if arch == "ernie4_5"
+    if arch == "ernie4_5" or arch == "ernie4_5-moe"
         o.bias = []
     o
 
@@ -331,6 +364,15 @@ fn gvec_opt(d bytes, g Gguf, name str) List[float] ! Fail
     if not g.tensors.contains(name)
         return List[float]()
     gvec(d, g, name)
+
+## The bias `name` of a norm: a LayerNorm's, or an RMSNorm's where
+## llama.cpp's graph adds it (PhiMoE); else an empty list.
+fn norm_bias(d bytes, g Gguf, name str, arch str) List[float] ! Fail
+    if not LN_ARCHS.contains(arch) and not RMS_BIAS_ARCHS.contains(arch)
+        return List[float]()
+    gvec_opt(d, g, name)
+
+RMS_BIAS_ARCHS := ["phimoe"]
 
 ## `x`, or 1.0 for 0.0: llama.cpp skips a scale of 0.
 fn nonzero(x float) float
@@ -517,7 +559,10 @@ pub fn load_gguf(path str) Model ! Fail
                     n_kv = c
         else
             n_kv = k.i
-    if mla
+    # The absorbed form (`attn_k_b`) runs as one key and value head for all.
+    absorbed := g.tensors.contains("blk.0.attn_k_b.weight")
+        or g.tensors.contains("blk.1.attn_k_b.weight")
+    if mla and not absorbed
         n_kv = heads
     gemma := arch == "gemma" or arch == "gemma2" or arch == "gemma3"
     # The sliding window and the layers that use it.
@@ -529,12 +574,23 @@ pub fn load_gguf(path str) Model ! Fail
             swa = w.i
         elif arch == "gemma2"
             swa = 4096
+        elif arch == "exaone-moe"
+            swa = 128
+    # Llama 4 attends in chunks of 8192 unless its file sets a window of 0.
+    if arch == "llama4"
+        swa = if w := g.meta.get("{arch}.attention.sliding_window") then (if w.i == 0 then 0 else 8192) else 8192
+    # SmallThinker's window is 4096 whatever its file says (llama.cpp).
+    if arch == "smallthinker" and swa > 0
+        swa = 4096
     mut pattern := swa_pattern(arch)
     if pt := g.meta.get("{arch}.attention.sliding_window_pattern")
         if pt.ty != 9
             pattern = pt.i
+    dense_first := DENSE_FIRST_ARCHS.contains(arch)
     mut swa_layer := [
-        swa > 0 and pattern != 1 and (pattern == 0 or i % pattern < pattern - 1)
+        swa > 0
+            and pattern != 1
+            and (pattern == 0 or (if dense_first then i % pattern != 0 else i % pattern < pattern - 1))
         for i in 0..n_layers
     ]
     if pt := g.meta.get("{arch}.attention.sliding_window_pattern")
@@ -601,39 +657,49 @@ pub fn load_gguf(path str) Model ! Fail
         # (gpt-oss, Seed-OSS) `post_attention_norm`, which is then not a post
         # norm.
         mut n2 := if g.tensors.contains("{p}.ffn_norm.weight") then "{p}.ffn_norm" else "{p}.attn_norm_2"
+        # DBRX's MLP norm.
+        if g.tensors.contains("{p}.attn_output_norm.weight")
+            n2 = "{p}.attn_output_norm"
         mut p1 := "{p}.post_attention_norm.weight"
         if OSS_ARCHS.contains(arch)
             or arch == "qwen3next"
             or (arch == "seed_oss" and not g.tensors.contains("{p}.ffn_norm.weight"))
+            or arch == "glm4moe"
             n2 = "{p}.post_attention_norm"
             p1 = "{p}.no_post_attention_norm.weight"
         layers.push(Layer(
-            q: lq,
-            k: lk,
-            v: lv,
-            o: if lconv != none or lgdn != none then lo else attn_out(d, g, p, arch)?,
-            gate: lg,
-            up: lu,
-            down: ld,
-            ln1: gvec_opt(d, g, "{p}.attn_norm.weight")?,
-            ln2: gvec_opt(d, g, "{n2}.weight")?,
-            ln1b: gvec_opt(d, g, "{p}.attn_norm.bias")?,
-            ln2b: gvec_opt(d, g, "{n2}.bias")?,
-            qk_each: (if t := g.tensors.get("{p}.attn_q_norm.weight") then t.shape.len() == 2 else false),
-            gated: g.tensors.contains("{p}.ffn_gate.weight") or lu.rows != ffn or lg.woff != lu.woff,
-            qn: gvec_opt(d, g, "{p}.attn_q_norm.weight")?,
-            kn: gvec_opt(d, g, "{p}.attn_k_norm.weight")?,
-            post1: gvec_opt(d, g, p1)?,
-            post2: gvec_opt(d, g, "{p}.post_ffw_norm.weight")?,
-            swa: swa_layer[i],
-            rope: layer_rotates(arch, i, swa_layer[i], swa, n_layers) and ssm_rope_on(g, arch),
-            moe: mo,
-            sinks: gvec_opt(d, g, "{p}.attn_sinks.weight")?,
-            mla: lmla,
-            conv: lconv,
-            gdn: lgdn,
-            qgate: arch == "qwen3next" and lgdn == none,
-        ))
+                q: lq,
+                k: lk,
+                v: lv,
+                o: if lconv != none or lgdn != none then lo else attn_out(d, g, p, arch)?,
+                gate: lg,
+                up: lu,
+                down: ld,
+                ln1: gvec_opt(d, g, "{p}.attn_norm.weight")?,
+                ln2: gvec_opt(d, g, "{n2}.weight")?,
+                ln1b: norm_bias(d, g, "{p}.attn_norm.bias", arch)?,
+                ln2b: norm_bias(d, g, "{n2}.bias", arch)?,
+                qk_each: (if t := g.tensors.get("{p}.attn_q_norm.weight") then t.shape.len() == 2 else false),
+                gated: g.tensors.contains("{p}.ffn_gate.weight") or lu.rows != ffn or lg.woff != lu.woff,
+                qn: gvec_opt(d, g, "{p}.attn_q_norm.weight")?,
+                kn: gvec_opt(d, g, "{p}.attn_k_norm.weight")?,
+                post1: gvec_opt(d, g, p1)?,
+                post2: gvec_opt(d, g, "{p}.post_ffw_norm.weight")?,
+                swa: swa_layer[i],
+                rope: layer_rotates(arch, i, swa_layer[i], swa, n_layers) and ssm_rope_on(g, arch),
+                moe: mo,
+                sinks: gvec_opt(d, g, "{p}.attn_sinks.weight")?,
+                mla: lmla,
+                conv: lconv,
+                gdn: lgdn,
+                qgate: arch == "qwen3next" and lgdn == none,
+                # A gated delta net's `attn_gate` is its own (gdn.ail).
+                att_gate: if lgdn != none then [] else gatt_gate(d, g, p)?,
+                # Llama 4 norms its rotated heads, but for its 128-expert model.
+                kq_unit: arch == "llama4"
+                and layer_rotates(arch, i, swa_layer[i], swa, n_layers)
+                and (if ec := g.meta.get("{arch}.expert_count") then ec.i != 128 else true),
+            ))
     # CodeShell's files may keep only `output` for both.
     embed := glin(d, g, if g.tensors.contains("token_embd.weight") then "token_embd" else "output")?
     mut pos := List[QLin]()
@@ -712,10 +778,16 @@ pub fn load_gguf(path str) Model ! Fail
         if stype == "yarn" and factor != 0.0 and factor != 1.0
             msc = msc
                 * (1.0 + 0.1 * (meta_float(g, "{arch}.rope.scaling.yarn_log_multiplier", 0.0) / 0.1) * factor.ln())
-        att_scale = msc * msc / hd.to_float().sqrt()
+        # The absorbed form's heads are wider than the model's: the scale is
+        # of the original head (`key_length_mla`).
+        hk := if absorbed then meta_int(g, "{arch}.attention.key_length_mla")? else hd
+        att_scale = msc * msc / hk.to_float().sqrt()
     if att_scale == 0.0 and gemma
         big := (arch == "gemma2" and n_layers == 46) or (arch == "gemma3" and n_layers == 62)
         att_scale = 1.0 / (if big then (dim / heads).to_float() else hd.to_float()).sqrt()
+    if att_scale == 0.0 and arch == "bailingmoe"
+        # Ling scales by the rotated features, not the head (llama.cpp).
+        att_scale = 1.0 / n_rot.to_float().sqrt()
     if att_scale == 0.0 and arch == "jais"
         # Jais scales by 1 / hd, not its root (llama.cpp's graph).
         att_scale = 1.0 / hd.to_float()
@@ -771,7 +843,7 @@ pub fn load_gguf(path str) Model ! Fail
         arch: arch,
         rope_perm: rope_norm(g, arch),
         act: if gemma then ACT_GELU_TANH else ACT_SILU,
-        emb_scale: if gemma then dim.to_float().sqrt() else nonzero(meta_float(
+        emb_scale: if gemma or arch == "afmoe" then dim.to_float().sqrt() else nonzero(meta_float(
             g,
             "{arch}.embedding_scale",
             if minicpm then 12.0 else 1.0,
@@ -782,7 +854,9 @@ pub fn load_gguf(path str) Model ! Fail
         swa: swa,
         n_rot: n_rot,
         rope_mscale: mscale,
-        qk_norm_after: arch == "hunyuan-dense",
+        qk_norm_after: arch == "hunyuan-dense" or arch == "hunyuan-moe",
+        swa_chunked: arch == "llama4" and swa > 0,
+        attn_temp: arch == "llama4" and swa > 0,
         residual_scale: nonzero(meta_float(
             g,
             "{arch}.residual_scale",
@@ -807,7 +881,7 @@ pub fn load_gguf(path str) Model ! Fail
             g,
             "{out_norm_name(arch)}.weight",
         )?,
-        norm_b: gvec_opt(d, g, "output_norm.bias")?,
+        norm_b: norm_bias(d, g, "output_norm.bias", arch)?,
         pos: pos,
         embd_norm: if out_norm_name(arch) == "output_norm" then gvec_opt(
             d,
