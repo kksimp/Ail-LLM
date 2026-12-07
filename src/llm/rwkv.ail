@@ -1,0 +1,689 @@
+# RWKV 6 ("Finch") and RWKV 7 ("Goose") as llama.cpp's graphs run them
+# (src/models/rwkv6-base.cpp, rwkv7-base.cpp, rwkv6.cpp, rwkv7.cpp; ggml's
+# `rwkv_wkv6` and `rwkv_wkv7`). A layer is a time mix and a channel mix, each
+# after a LayerNorm and each reading the previous token's normed input (the
+# token shift); the time mix keeps a matrix of `hs * hs` numbers a head (the
+# wkv state). That state, per layer, replaces the KV cache: the cache keeps
+# it after each of its last `RWKV_KEEP` positions (`Cache.rwkv`), so it can
+# go back that far, or to the start, and no further (`rwkv_reach`).
+
+## The architectures this file runs (GGUF `general.architecture`).
+pub RWKV_ARCHS := ["rwkv6", "rwkv7", "arwkv7"]
+
+## How many past states a cache keeps besides its current one: how far
+## `truncate` can take it back exactly.
+RWKV_KEEP := 8
+
+## A cache also keeps the state after every this many positions (a
+## checkpoint), so that a prefix it shares with a new prompt is fed again only
+## from the last checkpoint before the prompt leaves it.
+RWKV_EVERY := 256
+
+## A LoRA's small matrix (`lmv`): an F32 one's rows also as floats, read
+## once at load instead of at every product; empty for another format.
+pub struct Lora
+    q QLin
+    f List[float]
+
+## `q` as a `Lora`.
+fn lora(d bytes, q QLin) Lora
+    if q.fmt != FMT_F32 or q.rows * q.cols > LORA_MAX
+        return Lora(q: q, f: [])
+    Lora(q: q, f: [d.f32_le(q.woff + 4 * i) for i in 0..q.rows * q.cols])
+
+## One layer's matrices and vectors. RWKV 7 has no `first`, `gate`, `c_r`,
+## `lerp_x` or `w2s`; RWKV 6 none of the `a*`, `v*`, `g*` and `k_*` ones.
+## A matrix a file lacks is `r`, unused.
+pub struct RwkvLayer
+    ln1 List[float]
+    ln1b List[float]
+    ln2 List[float]
+    ln2b List[float]
+    ## The token shift's mixes: RWKV 7 six of `dim` (r, w, k, v, a, g),
+    ## RWKV 6 five added to its LoRA's (w, k, v, r, g).
+    lerp List[float]
+    ## RWKV 6: the shift's mix into its LoRA (`time_mix_lerp_x`).
+    lerp_x List[float]
+    ## RWKV 6: `time_mix_w1` and the five matrices of `time_mix_w2`.
+    w1 Lora
+    w2s List[Lora]
+    ## The decay's LoRA (RWKV 7 `time_mix_w1`, `w2`; RWKV 6 `decay_w1`,
+    ## `decay_w2`) and its bias (`w0`, RWKV 6's `time_mix_decay`).
+    dw1 Lora
+    dw2 Lora
+    w0 List[float]
+    a0 List[float]
+    a1 Lora
+    a2 Lora
+    v0 List[float]
+    v1 Lora
+    v2 Lora
+    g1 Lora
+    g2 Lora
+    has_g bool
+    k_k List[float]
+    k_a List[float]
+    r_k List[float]
+    ## RWKV 6: each head's bonus for the current token (`time_mix_first`).
+    first List[float]
+    r QLin
+    k QLin
+    v QLin
+    o QLin
+    gate QLin
+    ## The group norm of the heads' outputs (`time_mix_ln`); empty for none.
+    gn List[float]
+    gnb List[float]
+    c_lerp_k List[float]
+    c_lerp_r List[float]
+    c_k QLin
+    c_v QLin
+    c_r QLin
+    ## ARWKV 7's MLP in place of the channel mix (`Rwkv.mlp`): SwiGLU.
+    f_gate QLin
+    f_up QLin
+    f_down QLin
+
+pub struct Rwkv
+    v7 bool
+    ## The head size and the heads.
+    hs int
+    nh int
+    ## RWKV 6: the residual halved after every this many layers; 0 for never.
+    rescale int
+    ## ARWKV 7 (RWKV 7's time mix in a Qwen 2 model, llama.cpp's
+    ## `arwkv7.cpp`): RMSNorm, no channel mix but the SwiGLU MLP after
+    ## `ffn_norm`, and only the time mix's token shift.
+    mlp bool = false
+    layers List[RwkvLayer]
+
+## One layer's recurrent state: the last token's normed inputs of the time
+## mix and the channel mix, and the heads' wkv matrices (`nh * hs * hs`,
+## head after head, row after row).
+pub struct RwkvLayerState
+    att List[float]
+    ffn List[float]
+    s List[float]
+
+## Every layer's state after some position.
+pub struct RwkvState
+    layers List[RwkvLayerState]
+
+## Whether `m` runs through this file.
+pub fn has_rwkv(m Model) bool
+    if r := m.rwkv
+        return r.nh > 0
+    false
+
+fn rwkv_lin(d bytes, g Gguf, name str) QLin ! Fail
+    glin(d, g, name)
+
+## Rows `r0..r1` of the matrix `name` (a 3-D tensor's slices).
+fn rwkv_rows(d bytes, g Gguf, name str, r0 int, r1 int) QLin ! Fail
+    q := glin(d, g, name)?
+    glin_rows(q, need(g.tensors, "{name}.weight")?.dtype, r0, r1)
+
+## The matrix `name`, or `dflt` where the file has none.
+fn rwkv_opt(d bytes, g Gguf, name str, dflt QLin) QLin ! Fail
+    if g.tensors.contains("{name}.weight")
+        return glin(d, g, name)
+    dflt
+
+fn rwkv_layer(d bytes, g Gguf, v7 bool, mlp bool, p str, dim int) RwkvLayer ! Fail
+    r := rwkv_lin(d, g, "{p}.time_mix_receptance")?
+    mut w2s := List[Lora]()
+    if not v7
+        for j in 0..5
+            w2s.push(lora(d, rwkv_rows(d, g, "{p}.time_mix_w2", j * dim, (j + 1) * dim)?))
+    has_g := g.tensors.contains("{p}.time_mix_g1.weight")
+        and g.tensors.contains("{p}.time_mix_g2.weight")
+    RwkvLayer(
+        ln1: gvec(d, g, "{p}.attn_norm.weight")?,
+        ln1b: gvec_opt(d, g, "{p}.attn_norm.bias")?,
+        ln2: gvec(d, g, if mlp then "{p}.ffn_norm.weight" else "{p}.attn_norm_2.weight")?,
+        ln2b: gvec_opt(d, g, "{p}.attn_norm_2.bias")?,
+        lerp: gvec(d, g, "{p}.time_mix_lerp_fused.weight")?,
+        lerp_x: gvec_opt(d, g, "{p}.time_mix_lerp_x.weight")?,
+        w1: lora(d, if v7 then r else rwkv_lin(d, g, "{p}.time_mix_w1")?),
+        w2s: w2s,
+        dw1: lora(d, rwkv_lin(d, g, if v7 then "{p}.time_mix_w1" else "{p}.time_mix_decay_w1")?),
+        dw2: lora(d, rwkv_lin(d, g, if v7 then "{p}.time_mix_w2" else "{p}.time_mix_decay_w2")?),
+        w0: gvec(d, g, if v7 then "{p}.time_mix_w0.weight" else "{p}.time_mix_decay.weight")?,
+        a0: gvec_opt(d, g, "{p}.time_mix_a0.weight")?,
+        a1: lora(d, rwkv_opt(d, g, "{p}.time_mix_a1", r)?),
+        a2: lora(d, rwkv_opt(d, g, "{p}.time_mix_a2", r)?),
+        v0: gvec_opt(d, g, "{p}.time_mix_v0.weight")?,
+        v1: lora(d, rwkv_opt(d, g, "{p}.time_mix_v1", r)?),
+        v2: lora(d, rwkv_opt(d, g, "{p}.time_mix_v2", r)?),
+        g1: lora(d, rwkv_opt(d, g, "{p}.time_mix_g1", r)?),
+        g2: lora(d, rwkv_opt(d, g, "{p}.time_mix_g2", r)?),
+        has_g: has_g,
+        k_k: gvec_opt(d, g, "{p}.time_mix_k_k.weight")?,
+        k_a: gvec_opt(d, g, "{p}.time_mix_k_a.weight")?,
+        r_k: gvec_opt(d, g, "{p}.time_mix_r_k.weight")?,
+        first: gvec_opt(d, g, "{p}.time_mix_first.weight")?,
+        r: r,
+        k: rwkv_lin(d, g, "{p}.time_mix_key")?,
+        v: rwkv_lin(d, g, "{p}.time_mix_value")?,
+        o: rwkv_lin(d, g, "{p}.time_mix_output")?,
+        gate: rwkv_opt(d, g, "{p}.time_mix_gate", r)?,
+        gn: gvec_opt(d, g, "{p}.time_mix_ln.weight")?,
+        gnb: gvec_opt(d, g, "{p}.time_mix_ln.bias")?,
+        c_lerp_k: gvec_opt(d, g, "{p}.channel_mix_lerp_k.weight")?,
+        c_lerp_r: gvec_opt(d, g, "{p}.channel_mix_lerp_r.weight")?,
+        c_k: rwkv_opt(d, g, "{p}.channel_mix_key", r)?,
+        c_v: rwkv_opt(d, g, "{p}.channel_mix_value", r)?,
+        c_r: rwkv_opt(d, g, "{p}.channel_mix_receptance", r)?,
+        f_gate: rwkv_opt(d, g, "{p}.ffn_gate", r)?,
+        f_up: rwkv_opt(d, g, "{p}.ffn_up", r)?,
+        f_down: rwkv_opt(d, g, "{p}.ffn_down", r)?,
+    )
+
+## The model of an RWKV GGUF file (`RWKV_ARCHS`), mapped as `load_gguf` maps
+## others: the config from the metadata, the layers' matrices read in place.
+fn load_rwkv(path str, d bytes, g Gguf, arch str) Model ! Fail
+    v7 := arch == "rwkv7" or arch == "arwkv7"
+    mlp := arch == "arwkv7"
+    dim := meta_int(g, "{arch}.embedding_length")?
+    n_layers := meta_int(g, "{arch}.block_count")?
+    hs := meta_int(g, "{arch}.wkv.head_size")?
+    if hs <= 0 or dim % hs != 0
+        return Fail(msg: "{path}: a head size of {hs} for {dim} features")
+    shifts := if mlp then 1 else 2
+    if ts := g.meta.get("{arch}.token_shift_count")
+        if ts.i != shifts
+            return Fail(msg: "{path}: a token shift count of {ts.i} (llama.cpp's graph takes {shifts})")
+    nh := dim / hs
+    embed := glin(d, g, "token_embd")?
+    head := glin(d, g, "output")?
+    mut rl := List[RwkvLayer]()
+    mut layers := List[Layer]()
+    for i in 0..n_layers
+        l := rwkv_layer(d, g, v7, mlp, "blk.{i}", dim)?
+        # The plain decoder's view of the layer, which only the options that
+        # look at every matrix read (`has_dq`, `set_act8`): the RWKV matrices.
+        layers.push(Layer(
+            q: l.r,
+            k: l.k,
+            v: l.v,
+            o: l.o,
+            gate: if mlp then l.f_gate else l.c_k,
+            up: if mlp then l.f_up else l.c_k,
+            down: if mlp then l.f_down else l.c_v,
+            ln1: l.ln1,
+            ln2: l.ln2,
+            ln1b: l.ln1b,
+            ln2b: l.ln2b,
+            rope: false,
+        ))
+        rl.push(l)
+    mut eos := List[int]()
+    if e := g.meta.get("tokenizer.ggml.eos_token_id")
+        eos.push(e.i)
+    cfg := Config(
+        dim: dim,
+        n_layers: n_layers,
+        n_heads: nh,
+        n_kv: nh,
+        hd: hs,
+        ffn: if mlp then rl[0].f_up.rows else rl[0].c_k.rows,
+        vocab: embed.rows,
+        eps: if mlp then meta_float(
+            g,
+            "{arch}.attention.layer_norm_rms_epsilon",
+            0.000001,
+        ) else meta_float(g, "{arch}.attention.layer_norm_epsilon", 0.00001),
+        theta: 10000.0,
+        bits: rl[0].r.bits,
+        group: GBLOCK,
+        eos: eos,
+        arch: arch,
+        norm_ln: not mlp,
+    )
+    mut model := Model(
+        cfg: cfg,
+        d: d,
+        bf: f16_table(),
+        layers: layers,
+        embed: embed,
+        head: head,
+        norm: gvec(d, g, "output_norm.weight")?,
+        norm_b: gvec_opt(d, g, "output_norm.bias")?,
+        embd_norm: gvec_opt(d, g, "token_embd_norm.weight")?,
+        embd_norm_b: gvec_opt(d, g, "token_embd_norm.bias")?,
+        inv_freq: [],
+        kv_f16: false,
+        act8: false,
+        costs: ref new_pass_costs(),
+        ghead: none,
+        dhead: none,
+        dlay: none,
+        dtok: none,
+        pick: true,
+        fuse: false,
+        fuse_parts: false,
+        act16: false,
+        hb: no_head_bound(),
+        rwkv: Rwkv(
+            v7: v7,
+            hs: hs,
+            nh: nh,
+            rescale: if rs := g.meta.get("{arch}.rescale_every_n_layers") then rs.i else 0,
+            layers: rl,
+            mlp: mlp,
+        ),
+    )
+    shape_from_env(mut model)
+    model
+
+## `set_act8` for RWKV's own matrices (the LoRAs, in F16 or F32, keep
+## their exact products).
+fn rwkv_set_act8(mut m Model, on bool)
+    r0 := m.rwkv else return
+    mut r := r0
+    for i in 0..r.layers.len()
+        mut l := r.layers[i]
+        l.r.act8 = on
+        l.k.act8 = on
+        l.v.act8 = on
+        l.o.act8 = on
+        l.gate.act8 = on
+        l.c_k.act8 = on
+        l.c_v.act8 = on
+        l.c_r.act8 = on
+        l.f_gate.act8 = on
+        l.f_up.act8 = on
+        l.f_down.act8 = on
+        r.layers[i] = l
+    m.rwkv = r
+
+## The state after the cache's positions: its last, or zeros at the start.
+fn rwkv_now(c Cache, r Rwkv, dim int) RwkvState
+    if st := c.rwkv.last()
+        return st
+    zero := [0.0 for _i in 0..dim]
+    s0 := [0.0 for _j in 0..r.nh * r.hs * r.hs]
+    RwkvState(layers: [RwkvLayerState(att: zero, ffn: zero, s: s0) for _l in 0..r.layers.len()])
+
+## How far `truncate` can take `c` back toward `n` positions: `n` for a KV
+## cache, and for RWKV's state `n` where the cache kept the state after it
+## (the last `RWKV_KEEP` positions, or none at all), else the last
+## checkpoint before it (every `RWKV_EVERY` positions), else 0.
+pub fn rwkv_reach(c Cache, n int) int
+    if c.rwkv.is_empty() or n == 0 or n >= c.pos or n >= c.rwkv_at
+        return n
+    # Else the last checkpoint at or before `n` (`Cache.rwkv_cp`).
+    p := n / RWKV_EVERY
+    if p > 0 and p <= c.rwkv_cp.len()
+        return p * RWKV_EVERY
+    0
+
+## `truncate` of an RWKV cache: back to `rwkv_reach(c, n)` positions.
+fn rwkv_truncate(mut c Cache, n int)
+    k := rwkv_reach(c, n)
+    c.rwkv_cp = c.rwkv_cp[0..k / RWKV_EVERY]
+    if k == 0
+        c.rwkv = []
+        c.rwkv_at = 0
+    elif k >= c.rwkv_at
+        c.rwkv = c.rwkv[0..k - c.rwkv_at + 1]
+    else
+        c.rwkv = [c.rwkv_cp[k / RWKV_EVERY - 1]]
+        c.rwkv_at = k
+    c.pos = k
+
+## Tokens `toks` (at most `steps_max`) one after the other through every
+## layer, the layer's products of all of them at once (`mk`): each token's
+## last hidden state, the cache `toks.len()` positions on. A token gets the
+## numbers it gets alone.
+fn rwkv_steps(m Model, r Rwkv, mut c Cache, toks List[int]) List[List[float]]
+    dim := m.cfg.dim
+    eps := m.cfg.eps
+    nt := toks.len()
+    prev := rwkv_now(c, r, dim)
+    mut xs := [embed_at(m, toks[t], c.pos + t) for t in 0..nt]
+    mut vf := List[List[float]]()
+    mut states := [List[RwkvLayerState]() for _t in 0..nt]
+    for li in 0..r.layers.len()
+        l := r.layers[li]
+        st := prev.layers[li]
+        xa := [rwkv_norm(r, x, l.ln1, l.ln1b, eps) for x in xs]
+        pa := [if t == 0 then st.att else xa[t - 1] for t in 0..nt]
+        mut outs := List[List[float]]()
+        mut ss := List[List[float]]()
+        if r.v7
+            t7 := time_mix7(m, r, l, xa, pa, st.s, vf)
+            outs = t7.0
+            ss = t7.1
+            vf = t7.2
+        else
+            t6 := time_mix6(m, r, l, xa, pa, st.s)
+            outs = t6.0
+            ss = t6.1
+        xs = [[xs[t][i] + outs[t][i] for i in 0..dim] for t in 0..nt]
+        xf := [rwkv_norm(r, x, l.ln2, l.ln2b, eps) for x in xs]
+        if r.mlp
+            gs := mk(m, l.f_gate, xf)
+            us := mk(m, l.f_up, xf)
+            outs = mk(m, l.f_down, [swiglu(gs[t], us[t], 0, gs[t].len()) for t in 0..nt])
+        else
+            pf := [if t == 0 then st.ffn else xf[t - 1] for t in 0..nt]
+            sx := [[pf[t][i] - xf[t][i] for i in 0..dim] for t in 0..nt]
+            xk := [[xf[t][i] + sx[t][i] * l.c_lerp_k[i] for i in 0..dim] for t in 0..nt]
+            kc := [[v.max(0.0) * v.max(0.0) for v in y] for y in mk(m, l.c_k, xk)]
+            vv := mk(m, l.c_v, kc)
+            if r.v7
+                outs = vv
+            else
+                xr := [[xf[t][i] + sx[t][i] * l.c_lerp_r[i] for i in 0..dim] for t in 0..nt]
+                rr := mk(m, l.c_r, xr)
+                outs = [[sigmoid(rr[t][i]) * vv[t][i] for i in 0..dim] for t in 0..nt]
+        xs = [[xs[t][i] + outs[t][i] for i in 0..dim] for t in 0..nt]
+        if r.rescale > 0 and (li + 1) % r.rescale == 0
+            xs = [[v * 0.5 for v in x] for x in xs]
+        for t in 0..nt
+            states[t].push(RwkvLayerState(att: xa[t], ffn: xf[t], s: ss[t]))
+    for t in 0..nt
+        rwkv_push(mut c, ref RwkvState(layers: states[t]))
+    xs
+
+## `q` times each of `xs`: one product alone, or all of them reading the
+## matrix once (`matvecs_k`, the same numbers a token).
+fn mk(m Model, q QLin, xs List[List[float]]) List[List[float]]
+    if xs.len() == 1
+        return [matvec(m.d, q, m.bf, xs[0])]
+    matvecs_k(m.d, [q], m.bf, xs)[0]
+
+## The shifted inputs of tokens whose normed inputs are `xa` and whose
+## previous tokens' are `pa`: `xa + (pa - xa) * mix` for each of the mixes
+## `lerp` holds (`dim` numbers each), token by token.
+fn shifted(
+    xa List[List[float]],
+    pa List[List[float]],
+    lerp List[float],
+    dim int,
+) List[List[List[float]]]
+    [
+        [
+            [xa[t][i] + (pa[t][i] - xa[t][i]) * lerp[j * dim + i] for i in 0..dim]
+            for t in 0..xa.len()
+        ]
+        for j in 0..lerp.len() / dim
+    ]
+
+## A LoRA's small product (`time_mix_w1` and the like): its rows one after
+## the other on this task, the numbers `dq_matvec` gives (a parallel region
+## costs more than such a product); a larger or quantized matrix by `matvec`.
+fn lmv(m Model, lo Lora, x List[float]) List[float]
+    q := lo.q
+    if not lo.f.is_empty()
+        return [x.dot(lo.f[r * q.cols..(r + 1) * q.cols]) for r in 0..q.rows]
+    if q.rows * q.cols > LORA_MAX or not (q.fmt == FMT_F16 or q.fmt == FMT_F32)
+        return matvec(m.d, q, m.bf, x)
+    if q.fmt == FMT_F16
+        return [
+            x.dot_f16_le(m.d[q.woff + 2 * r * q.cols..q.woff + 2 * (r + 1) * q.cols])
+            for r in 0..q.rows
+        ]
+    [x.dot(dq_row(m.d, q, r)) for r in 0..q.rows]
+
+## The largest LoRA product `lmv` runs on one task.
+LORA_MAX := 1048576
+
+## A layer's norm: LayerNorm, or ARWKV 7's RMSNorm (`Rwkv.mlp`).
+fn rwkv_norm(r Rwkv, x List[float], w List[float], b List[float], eps float) List[float]
+    if r.mlp then rms(x, w, eps) else layer_norm(x, w, b, eps)
+
+## Records the state after one more position.
+fn rwkv_push(mut c Cache, st ref RwkvState)
+    c.rwkv.push(st)
+    if c.rwkv.len() > RWKV_KEEP + 1
+        drop := c.rwkv.len() - RWKV_KEEP - 1
+        c.rwkv = c.rwkv[drop..]
+        c.rwkv_at += drop
+    if c.rwkv.len() == 1
+        c.rwkv_at = c.pos + 1
+    c.pos += 1
+    if c.pos % RWKV_EVERY == 0
+        c.rwkv_cp.push(st)
+
+## Each head's group norm (eps 64e-5, llama.cpp's) then weight and bias.
+fn rwkv_group_norm(y List[float], r Rwkv, w List[float], b List[float]) List[float]
+    if w.is_empty()
+        return y
+    n := r.hs
+    out := [
+        layer_norm(y[h * n..(h + 1) * n], w[h * n..(h + 1) * n], b[h * n..(h + 1) * n], 0.00064)
+        for h in 0..r.nh
+    ]
+    out.flatten()
+
+## RWKV 7's time mix (`build_rwkv7_time_mix`) of tokens whose normed
+## inputs are `xa` and their previous tokens' `pa`, from the wkv state `s0`:
+## each token's output and wkv state after it, and the first layer's values
+## (`vf`, empty in the first layer).
+fn time_mix7(
+    m Model,
+    r Rwkv,
+    l RwkvLayer,
+    xa List[List[float]],
+    pa List[List[float]],
+    s0 List[float],
+    vf List[List[float]],
+)(List[List[float]], List[List[float]], List[List[float]])
+    dim := m.cfg.dim
+    nt := xa.len()
+    n := r.hs
+    # Six mixes (r, w, k, v, a, g), five without the gate's LoRA.
+    xs := shifted(xa, pa, l.lerp, dim)
+    rq := mk(m, l.r, xs[0])
+    kq := mk(m, l.k, xs[2])
+    vq := mk(m, l.v, xs[3])
+    first := if vf.is_empty() then vq else vf
+    mut s := s0
+    mut ys := List[List[float]]()
+    mut ss := List[List[float]]()
+    for t in 0..nt
+        wl := lmv(m, l.dw2, [x.tanh() for x in lmv(m, l.dw1, xs[1][t])])
+        w := [(-0.606531 * sigmoid(l.w0[i] + wl[i])).exp() for i in 0..dim]
+        mut v := vq[t]
+        if not vf.is_empty()
+            mx := lmv(m, l.v2, lmv(m, l.v1, xs[3][t]))
+            v = [v[i] + (vf[t][i] - v[i]) * sigmoid(l.v0[i] + mx[i]) for i in 0..dim]
+        am := lmv(m, l.a2, lmv(m, l.a1, xs[4][t]))
+        a := [sigmoid(l.a0[i] + am[i]) for i in 0..dim]
+        kt := kq[t]
+        kk := l2_heads([kt[i] * l.k_k[i] for i in 0..dim], r.nh, n)
+        k := [kt[i] + (a[i] * kt[i] * l.k_a[i] - kt[i] * l.k_a[i]) for i in 0..dim]
+        rt := rq[t]
+        heads := [wkv7_head(s, rt, w, k, v, kk, a, h, n) par for h in 0..r.nh]
+        y0 := rwkv_group_norm([hd.0 for hd in heads].flatten(), r, l.gn, l.gnb)
+        s = [hd.1 for hd in heads].flatten()
+        rk := [rk_head(k, rt, l.r_k, h * n, n) for h in 0..r.nh]
+        mut y := [y0[j] + v[j] * rk[j / n] for j in 0..dim]
+        if l.has_g
+            gm := lmv(m, l.g2, [sigmoid(x) for x in lmv(m, l.g1, xs[5][t])])
+            y = [y[i] * gm[i] for i in 0..dim]
+        ys.push(y)
+        ss.push(s)
+    (mk(m, l.o, ys), ss, first)
+
+## `x` with each head's `n` numbers over their length (ggml's `l2_norm`,
+## eps 1e-12).
+fn l2_heads(x List[float], nh int, n int) List[float]
+    mut out := List[float]()
+    for h in 0..nh
+        mut ss := 0.0
+        for j in h * n..(h + 1) * n
+            ss += x[j] * x[j]
+        sc := 1.0 / ss.sqrt().max(0.000000000001)
+        for j in h * n..(h + 1) * n
+            out.push(x[j] * sc)
+    out
+
+## RWKV 7's bonus of head `h` (features `at..at + n`): the sum of `k * r *
+## r_k`, which scales the head's values added to its output.
+fn rk_head(k List[float], r List[float], rk List[float], at int, n int) float
+    mut t := 0.0
+    for j in at..at + n
+        t += k[j] * r[j] * rk[j]
+    t
+
+## ggml's `rwkv_wkv7` for head `h`: with `S` the head's state (row `i` the
+## value's feature, column `j` the key's), `sa = S a` for `a = -kk` and
+## `S' = S diag(w) + v k^T + sa b^T` for `b = kk * a`, the output `S' r`.
+fn wkv7_head(
+    s0 List[float],
+    r List[float],
+    w List[float],
+    k List[float],
+    v List[float],
+    kk List[float],
+    a List[float],
+    h int,
+    n int,
+)(List[float], List[float])
+    base := h * n
+    sb := h * n * n
+    mut out := List[float]()
+    mut s := List[float]()
+    for i in 0..n
+        row := sb + i * n
+        mut sa := 0.0
+        for j in 0..n
+            sa += -kk[base + j] * s0[row + j]
+        vi := v[base + i]
+        mut y := 0.0
+        for j in 0..n
+            e := s0[row + j] * w[base + j] + vi * k[base + j] + sa * (kk[base + j] * a[base + j])
+            s.push(e)
+            y += e * r[base + j]
+        out.push(y)
+    (out, s)
+
+## RWKV 6's time mix (`build_rwkv6_time_mix`) of tokens as `time_mix7`'s:
+## each token's output and wkv state after it.
+fn time_mix6(
+    m Model,
+    r Rwkv,
+    l RwkvLayer,
+    xa List[List[float]],
+    pa List[List[float]],
+    s0 List[float],
+)(List[List[float]], List[List[float]])
+    dim := m.cfg.dim
+    nt := xa.len()
+    n := r.hs
+    # The five mixes (w, k, v, r, g) add a LoRA's of the shifted input.
+    mut xs := [List[List[float]]() for _j in 0..5]
+    for t in 0..nt
+        sx := [pa[t][i] - xa[t][i] for i in 0..dim]
+        xxx := [xa[t][i] + sx[i] * l.lerp_x[i] for i in 0..dim]
+        hid := [x.tanh() for x in lmv(m, l.w1, xxx)]
+        ex := hid.len() / 5
+        for j in 0..5
+            mix := lmv(m, l.w2s[j], hid[j * ex..(j + 1) * ex])
+            xs[j].push([xa[t][i] + sx[i] * (mix[i] + l.lerp[j * dim + i]) for i in 0..dim])
+    rq := mk(m, l.r, xs[3])
+    kq := mk(m, l.k, xs[1])
+    vq := mk(m, l.v, xs[2])
+    gq := mk(m, l.gate, xs[4])
+    mut s := s0
+    mut ys := List[List[float]]()
+    mut ss := List[List[float]]()
+    for t in 0..nt
+        wl := lmv(m, l.dw2, [x.tanh() for x in lmv(m, l.dw1, xs[0][t])])
+        w := [(-(l.w0[i] + wl[i]).exp()).exp() for i in 0..dim]
+        heads := [wkv6_head(s, rq[t], w, kq[t], vq[t], l.first, h, n) par for h in 0..r.nh]
+        y := rwkv_group_norm([hd.0 for hd in heads].flatten(), r, l.gn, l.gnb)
+        s = [hd.1 for hd in heads].flatten()
+        g := gq[t]
+        ys.push([y[i] * (g[i] * sigmoid(g[i])) for i in 0..dim])
+        ss.push(s)
+    (mk(m, l.o, ys), ss)
+
+## ggml's `rwkv_wkv6` for head `h`: with `S` the head's state (row `i` the
+## key's feature, column `j` the value's), the output
+## `y_j = sum_i r_i (u_i k_i v_j + S_ij)` and `S' = diag(w) S + k v^T`.
+fn wkv6_head(
+    s0 List[float],
+    r List[float],
+    w List[float],
+    k List[float],
+    v List[float],
+    u List[float],
+    h int,
+    n int,
+)(List[float], List[float])
+    base := h * n
+    sb := h * n * n
+    mut out := [0.0 for _o in 0..n]
+    mut s := List[float]()
+    for i in 0..n
+        row := sb + i * n
+        ki := k[base + i]
+        ri := r[base + i]
+        ui := u[base + i]
+        wi := w[base + i]
+        for j in 0..n
+            kv := ki * v[base + j]
+            out[j] = out[j] + ri * (ui * kv + s0[row + j])
+            s.push(s0[row + j] * wi + kv)
+    (out, s)
+
+## A cache of `pos` positions whose states are marked by their position
+## (`att[0]`), kept as `rwkv_push` keeps them.
+fn rwkv_test_cache(pos int) Cache
+    mut c := Cache(kv: [], w: 0, pos: 0, f16: false, i8: false, act8: false, act16: false)
+    for _p in 0..pos
+        rwkv_push(mut c, ref RwkvState(layers: [RwkvLayerState(
+            att: [(c.pos + 1).to_float()],
+            ffn: [],
+            s: [],
+        )]))
+    c
+
+@test fn rwkv_truncate_goes_back_as_far_as_kept()
+    mut c := rwkv_test_cache(20)
+    assert_eq(c.pos, 20)
+    assert_eq(c.rwkv.len(), RWKV_KEEP + 1)
+    assert_eq(c.rwkv_at, 20 - RWKV_KEEP)
+    assert_eq(rwkv_reach(c, 20), 20)
+    assert_eq(rwkv_reach(c, 20 - RWKV_KEEP), 20 - RWKV_KEEP)
+    assert_eq(rwkv_reach(c, 19 - RWKV_KEEP), 0)
+    mut a := sealed(c)
+    truncate(mut a, 15)
+    assert_eq(a.pos, 15)
+    st := a.rwkv.last() else unreachable("a state")
+    assert_eq(st.layers[0].att[0], 15.0)
+    # The copy cut back leaves the original alone.
+    assert_eq(c.pos, 20)
+    truncate(mut a, 3)
+    assert_eq(a.pos, 0)
+    assert(a.rwkv.is_empty())
+    # After the start the next push is position 1 again.
+    rwkv_push(mut a, ref RwkvState(layers: []))
+    assert_eq(a.rwkv_at, 1)
+
+@test fn rwkv_truncate_falls_back_to_checkpoints()
+    mut c := rwkv_test_cache(2 * RWKV_EVERY + 40)
+    assert_eq(c.rwkv_cp.len(), 2)
+    assert_eq(rwkv_reach(c, 2 * RWKV_EVERY + 39), 2 * RWKV_EVERY + 39)
+    assert_eq(rwkv_reach(c, 2 * RWKV_EVERY + 5), 2 * RWKV_EVERY)
+    assert_eq(rwkv_reach(c, RWKV_EVERY + 100), RWKV_EVERY)
+    assert_eq(rwkv_reach(c, RWKV_EVERY - 1), 0)
+    mut a := sealed(c)
+    truncate(mut a, RWKV_EVERY + 100)
+    assert_eq(a.pos, RWKV_EVERY)
+    assert_eq(a.rwkv_cp.len(), 1)
+    st := a.rwkv.last() else unreachable("a state")
+    assert_eq(st.layers[0].att[0], RWKV_EVERY.to_float())
+    # Fed on from the checkpoint, the cache keeps its states as before.
+    for _p in 0..RWKV_EVERY + 3
+        rwkv_push(mut a, ref RwkvState(layers: [RwkvLayerState(
+            att: [(a.pos + 1).to_float()],
+            ffn: [],
+            s: [],
+        )]))
+    assert_eq(a.rwkv_cp.len(), 2)
+    assert_eq(rwkv_reach(a, 2 * RWKV_EVERY + 1), 2 * RWKV_EVERY + 1)
