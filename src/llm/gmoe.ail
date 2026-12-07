@@ -1,4 +1,5 @@
 use std.gpu
+use std.gpu.decode as gdec
 use std.gpu.quant as gquant
 use std.time
 
@@ -50,6 +51,14 @@ pub struct XMoe
     pipes List[XPipe]
     xin List[gpu.Buffer]
     outs List[gpu.Buffer]
+    ## The fold of std.gpu.decode (std.gpu.11), where it has the CPU's
+    ## expression for a product (`xfold_mode`), with each packing's scales
+    ## and corrections (`sxb`, `cxb`) and each product's finished rows
+    ## (`fout`); `none` where it does not open or `AIL_LLM_XFOLD=cpu`.
+    ops gdec.Ops?
+    sxb List[gpu.Buffer]
+    cxb List[gpu.Buffer]
+    fout List[gpu.Buffer]
     pub upload_ms int
     pub upload_bytes int
     ## The formats of the expert tensors left on the CPU, one entry each.
@@ -109,6 +118,7 @@ fn xmoe_open(m Model) XMoe ! Fail
     mut most_used := 0
     mut out_max := 4
     mut in_max := 4
+    mut rows_max := 1
     for l in m.layers
         mo := l.moe else
             continue
@@ -129,6 +139,7 @@ fn xmoe_open(m Model) XMoe ! Fail
             # in four lanes.
             out_max = out_max.max(4 * prows * nb * xper(q.fmt) * 4)
             in_max = in_max.max(4 * q.cols)
+            rows_max = rows_max.max(prows)
             for tw in [1, 4]
                 if not pipes.any(|p| p.fmt == q.fmt and p.tw == tw)
                     pr := gq_pipe(dev, q.fmt, tw) else err
@@ -142,19 +153,45 @@ fn xmoe_open(m Model) XMoe ! Fail
     slots := 2 * most_used * XMOE_TOKENS
     mut xin := List[gpu.Buffer]()
     mut outs := List[gpu.Buffer]()
+    mut sxb := List[gpu.Buffer]()
+    mut cxb := List[gpu.Buffer]()
+    mut fout := List[gpu.Buffer]()
+    ops := xops(dev)
     for _i in 0..slots
         xin.push(xbuf(dev, in_max)?)
         outs.push(xbuf(dev, out_max)?)
+        if ops != none
+            # A scale and a correction a group of 16 or more inputs.
+            sxb.push(xbuf(dev, in_max / 8)?)
+            cxb.push(xbuf(dev, in_max / 8)?)
+            fout.push(xbuf(dev, 8 * rows_max)?)
     XMoe(
         dev: dev,
         tens: tens,
         pipes: pipes,
         xin: xin,
         outs: outs,
+        ops: ops,
+        sxb: sxb,
+        cxb: cxb,
+        fout: fout,
         upload_ms: (time.mono_ns() - t0) / 1000000,
         upload_bytes: total,
         left: left,
     )
+
+## The fold's ops on `dev`, `none` where they do not open or
+## `AIL_LLM_XFOLD=cpu` (every fold on the CPU, to compare).
+fn xops(dev gpu.Device) gdec.Ops?
+    if (env.get("AIL_LLM_XFOLD") else "") == "cpu"
+        return none
+    # `AIL_LLM_SOFT_F64=1`: the fold in software binary64 (std.gpu.22), the
+    # arithmetic Metal runs, on a Vulkan device with doubles (as gdev.ail).
+    if (env.get("AIL_LLM_SOFT_F64") else "") == "1"
+        dev.force_soft_f64()
+    o := gdec.open(dev) else
+        return none
+    o
 
 fn xbuf(dev gpu.Device, size int) gpu.Buffer ! Fail
     b := dev.buffer(size) else err
@@ -258,35 +295,99 @@ fn xmoe_prods(
             pm.push(i)
         pk.push(s)
     packs := [gpack(ins[xi[pm[j]]], ms[pm[j]]) par for j in 0..pm.len()]
+    # The fold's mode of each product on the device, -1 to fold on the CPU.
+    fm := [
+        if ti[i] < 0 or xm.ops == none then -1 else xfold_mode(ms[i].fmt, packs[pk[i]].planes)
+        for i in 0..n
+    ]
     for j in 0..pm.len()
         p := packs[j]
         xm.xin[j].put_range(0, p.xt, 0, p.xt.len())
+        if xm.ops != none
+            xm.sxb[j].write_f64(p.sx)
+            if p.cx.len() > 0
+                xm.cxb[j].write_f64(p.cx)
     mut jobs := List[gpu.Job]()
     for i in 0..n
         if ti[i] >= 0
             t := xm.tens[ti[i]]
             r0 := (ms[i].woff - t.woff) / t.rb
-            jobs.push(xjob(
-                xm,
-                t,
-                xm.xin[pk[i]],
-                xm.outs[i],
-                r0,
-                r0 + ms[i].rows,
-                xlanes(packs[pk[i]]),
-            ))
+            tw := xlanes(packs[pk[i]])
+            jobs.push(xjob(xm, t, xm.xin[pk[i]], xm.outs[i], r0, r0 + ms[i].rows, tw))
+            if ops := xm.ops
+                if fm[i] >= 0
+                    jobs.push(xfold_job(ops, xm, t, i, pk[i], fm[i], r0, ms[i].rows, tw))
     xm.dev.run_all(jobs) else err
         io.eprint("--gpu-moe: {err}; this product runs on the CPU")
         return [matvec(m.d, ms[i], m.bf, ins[xi[i]]) for i in 0..n]
     sums := [
-        if ti[i] < 0 then List[int]() else xsums(ms[i], xm.outs[i], packs[pk[i]], xm.tens[ti[i]].nb)
+        if ti[i] < 0 or fm[i] >= 0 then List[int]() else xsums(
+            ms[i],
+            xm.outs[i],
+            packs[pk[i]],
+            xm.tens[ti[i]].nb,
+        )
         for i in 0..n
     ]
+    folded := [if fm[i] < 0 then List[float]() else xm.fout[i].read_f64(ms[i].rows) for i in 0..n]
     dev := [
-        if ti[i] < 0 then List[float]() else xfold_out(m, ms[i], sums[i], packs[pk[i]]) par
+        if ti[i] < 0 then List[float]() elif fm[i]
+            >= 0 then add_bias(ms[i], folded[i]) else xfold_out(m, ms[i], sums[i], packs[pk[i]]) par
         for i in 0..n
     ]
     [if ti[i] < 0 then matvec(m.d, ms[i], m.bf, ins[xi[i]]) else dev[i] for i in 0..n]
+
+## The mode of std.gpu.decode's fold (std.gpu.11) whose expression is the
+## CPU's for a product of format `fmt` with `planes` planes of inputs, -1
+## where it has none: Q4_0 and Q8_0 as `grows` folds them (mode 2 for three
+## planes, 3 for one), the K-quants with two sums a block as `rows4k` folds
+## one plane (mode 4). Three planes of a K-quant, and Q6_K and Q3_K, fold on
+## the CPU.
+fn xfold_mode(fmt int, planes int) int
+    if fmt == FMT_Q4_0 or fmt == FMT_Q8_0
+        return if planes == 1 then 3 else 2
+    if (fmt == FMT_Q4_K or fmt == FMT_Q5_K or fmt == FMT_Q2_K) and planes == 1
+        return 4
+    -1
+
+## The fold job of product `i` (rows `r0` to `r0 + rows - 1` of `t`, packing
+## `j`, `tw` lanes): the scales are read in place from the blocks on the
+## device, `d` (and `dmin`) at its half of each block.
+fn xfold_job(
+    ops gdec.Ops,
+    xm XMoe,
+    t XTen,
+    i int,
+    j int,
+    mode int,
+    r0 int,
+    rows int,
+    tw int,
+) gpu.Job
+    bh := t.rb / t.nb / 2
+    rh := t.rb / 2
+    dh := if t.fmt == FMT_Q2_K then (Q2K_BLOCK - 4) / 2 else 0
+    so := r0 * rh + dh
+    s := gdec.FoldScales(soff: so, srow: rh, sgrp: bh, boff: so + 1, brow: rh, bgrp: bh)
+    # Mode 4 reads `sumi` and `summs` of a block side by side: a stride of 2.
+    stride := if mode == 4 then 2 else tw
+    ops.fold(
+        xm.outs[i],
+        t.w,
+        t.w,
+        xm.sxb[j],
+        xm.cxb[j],
+        xm.cxb[j],
+        xm.fout[i],
+        rows,
+        t.nb,
+        stride,
+        1,
+        mode,
+        1,
+        s,
+        0,
+    )
 
 ## The lanes of a packing's `xt`: one for the 8-bit mode, four for three
 ## planes.
@@ -424,8 +525,10 @@ pub fn use_gpu_moe(mut m Model, name str) str
     if not same_bits(got, want)
         m.xmoe = none
         return "--gpu-moe: the GPU's numbers differ from the CPU's; the experts stay on the CPU"
+    fold := if xm.ops
+        == none then "the CPU folds the sums" else "Q4_0, Q8_0 and one-plane K-quant sums folded on the GPU"
     cpu := if xm.left.is_empty() then "" else "; {xm.left.len()} tensors stay on the CPU (no kernels for {xm.left.join(", ")})"
-    "--gpu-moe exact on {xm.dev.name()} ({gpu_host(xm.dev)}): {xm.tens.len()} expert tensors, {xm.upload_bytes / 1048576} MiB, uploaded in {xm.upload_ms} ms, the same bits as the CPU{cpu}"
+    "--gpu-moe exact on {xm.dev.name()} ({gpu_host(xm.dev)}): {xm.tens.len()} expert tensors, {xm.upload_bytes / 1048576} MiB, uploaded in {xm.upload_ms} ms, {fold}, the same bits as the CPU{cpu}"
 
 ## `moe_fwd` of each of a pass's tokens (`h2` their normed inputs, `x0s`
 ## their layer inputs) with the experts on the device: every token's gate and
