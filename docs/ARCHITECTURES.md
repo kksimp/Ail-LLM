@@ -182,7 +182,7 @@ gguf-py, run against llama.cpp the same way.
 | replit-code v1.5 3B | `mpt` | Q4_0, Q6_K | 16 equal on both |
 | Llama 3.2 1B Instruct | `llama` | IQ4_XS, Q5_K, Q6_K | 13 and 8 then near ties (0.041; 0.12 at 24); chat equal |
 | Nemotron Mini 4B Instruct | `nemotron` | Q3_K_L | equal on both (one stops at end of text); chat equal |
-| Qwen2.5 0.5B Instruct | `qwen2` | Q5_0, Q8_0 | 32 equal on both; chat equal |
+| Qwen2.5 0.5B Instruct | `qwen2` | Q5_0, Q8_0 | all match; 32 equal on both; chat equal |
 | Phi-2 | `phi2` | Q5_0, Q6_K | equal on both |
 | XVERSE 7B Chat | `xverse` | Q2_K, Q3_K, Q6_K | equal on one; 8 then apart on the other (1.8, a degenerate repeat where `--act 8` moves the logits as far) |
 | Baichuan 2 7B Chat | `baichuan` | Q2_K, Q3_K, Q6_K | 7 then a near tie (0.72 at 35); apart at once on the other (0.20 at 66, the logits 0.26 apart after a common shift) |
