@@ -69,7 +69,8 @@ and why the others do not. The prompt is fed by the CPU's passes as before; draf
 `--kv i8` work as on the CPU. One device wait a product, so it is a floor under the faster
 whole-token paths, not a race. `--gpu-head exact` (and `greedy`) takes the same generic
 product for a head that is not a 4-bit MLX matrix (a GGUF file's Q6_K or Q8_0 head): every
-logit, the CPU's bits.
+logit, the CPU's bits. `CHECK_EXTRA="--gpu-layers exact --gpu-head exact" ./run.sh check FILE`
+runs the check against the NumPy reference with those options on every run of ail-llm.
 
 `--gpu-token f32` (also for `serve`) runs a whole decode token on the GPU as one plan: every
 layer, the final norm, the head and the argmax in one `run_all` on AIL's f32 profile (AIL's
