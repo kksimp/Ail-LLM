@@ -7,10 +7,8 @@ token against `tools/ref/gguf_ref.py`, and the ids against `llama-tokenize`.
 
 Architectures beyond the plain decoder (Qwen 2) run on the CPU only for now, and the GPU
 and Neural Engine options refuse them with a note, with one exception: `--gpu-token stdf`
-and `stdh` run a GGUF file of Q4_K and Q6_K matrices in llama.cpp's rotation order (Llama,
-Mistral, SmolLM2, Falcon 3) or with an embedding scale, the q and k rows put in Hugging
-Face's order at upload. Files that scale their rotation frequencies (Llama 3's
-`rope_freqs`, YaRN) stay on the CPU until std.gpu.token takes them (kksimp/ail#2293). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
+and `stdh` run the dense families of a GGUF file of Q4_K and Q6_K matrices (see
+[On the GPU](#on-the-gpu)). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
 Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0 and TQ1_0 and
 TQ2_0 to Q4_0 at load; F32, F16,
 BF16, Q4_1, Q5_1, IQ4_XS, MXFP4, Q5_0 and IQ4_NL experts by dequantized rows (kernels asked for in
@@ -32,6 +30,49 @@ and shared keys and values one token at a time; Gemma 4's dense files (`src/llm/
 their heads of two widths, per-layer inputs and shared keys and values, with its tokenizer
 (`tokenizer.ggml.model` `gemma4`: BPE over raw UTF-8 with U+2581 for spaces). Granite SWA
 (`granite_swa`) is Granite with the per-layer window pattern and attention sinks.
+
+## On the GPU
+
+`--gpu-token stdf` and `stdh` (std.gpu.token, the whole token on the device) run a GGUF file
+whose matrices are all Q4_K or Q6_K, with every width a multiple of 256, for the dense
+decoders whose graph std.gpu.token's options carry (`src/llm/gstd_dense.ail`, [USAGE.md](USAGE.md)):
+`llama` (with `rope_freqs`), `qwen2`, `qwen3`, `qwen2vl`, `qwen3vl`, `gemma2`, `gemma3`, `phi3`
+(with LongRoPE), `mistral3` (YaRN), `smollm3` (layers without positions), `chatglm`,
+`exaone` and `ernie4_5` (checked below); other architectures whose layers are of the same
+kind pass the same plan, unchecked; a file with Q5_K, Q8_0 or Q5_0
+matrices stays on the CPU (std.gpu.53 has Q4_K and Q6_K products only). `granite`,
+`minicpm` (a residual scale), `olmo2` and `exaone4` (no norm before the attention and the
+MLP) wait for AIL's std.gpu.63 (kksimp/ail#2467). LayerNorm, parallel blocks, plain MLPs,
+ALiBi, experts, latent attention and the recurrent families stay on the CPU here.
+
+Checked 2026-12-07 in the cloud (x86-64, no GPU; lavapipe's subgroups are 8 or 16 lanes, too
+few for std.gpu.token's kernels): `AIL_LLM_TOKEN_CPU=1 --gpu-token stdf` runs the device's plan
+(the same rows, tables, scale and window `std_open` uploads) on the CPU, and its greedy tokens
+equal the CPU exact path's, 24 tokens of "The capital of France is" and "def fibonacci(n):"
+(16 for the 3B and 4B files). The device's own numbers are to be checked on the Mac and the PC.
+
+| model | architecture | weights | what the plan does | stand-in tokens equal the CPU's |
+|---|---|---|---|---|
+| Qwen3 0.6B | `qwen3` | Q4_K_M | q and k norms | yes |
+| Qwen2.5 1.5B Instruct | `qwen2` | Q4_K_M | plain, qkv bias | yes |
+| Llama 3.2 1B Instruct | `llama` | Q4_K_M | llama.cpp's order, `rope_freqs` | yes |
+| ERNIE 4.5 0.3B PT | `ernie4_5` | Q4_K_M | plain | yes |
+| SmolLM3 3B | `smollm3` | Q4_K_M | every fourth layer without positions (zeros) | yes |
+| Qwen3-VL 2B Instruct | `qwen3vl` | Q4_K_M | M-RoPE's still pairs at frequency 0, q and k norms | yes |
+| GLM-Edge 1.5B chat | `chatglm` | Q4_K_M | plain, qkv bias | yes |
+| EXAONE 3.5 2.4B Instruct | `exaone` | Q4_K_M | plain | yes |
+| Gemma 2 2B it | `gemma2` | Q4_K_M | GeGLU, post norms, caps, window | yes |
+| Gemma 3 4B it | `gemma3` | Q4_K_M | q and k norms, post norms, window layers' own base | yes |
+| Ministral 3 3B Instruct 2512 | `mistral3` | Q4_K_M | YaRN, its magnitude in the scale | yes |
+| Phi-3.5 mini Instruct | `phi3` | Q4_K_M made pure Q4_K | LongRoPE, its factor in the scale | yes (the file's Q5_K matrices refused) |
+| tiny random, 3 layers | `phi3` | Q4_K | rotation of 64 of 128 features | yes |
+| OLMo 2 0425 1B Instruct | `olmo2` | Q4_K_M | no pre-norms, norms over all heads (std.gpu.63) | yes, `AIL_LLM_STD63_SIM=1` |
+| EXAONE 4.0 1.2B | `exaone4` | Q4_K_M | no pre-norms, window layers, global layers without positions (std.gpu.63) | yes (and on a chat prompt), `AIL_LLM_STD63_SIM=1` |
+| Granite 3.3 2B Instruct | `granite` | Q4_K_M | residual scale (std.gpu.63) | yes, `AIL_LLM_STD63_SIM=1` |
+
+The prompts are shorter than the windows, so the window itself is not exercised here. A
+negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
+CPU's tokens at the fifth token of "def fibonacci(n):".
 
 ## Runs (90)
 
