@@ -44,9 +44,17 @@ pub struct SsPool
     next int
     tick int
 
-## A state-space layer on the device: where its convolution state and scan
-## state start in a slot, and its vectors (binary64).
+## Kinds of layers in `SsW`.
+REC_MAMBA := 0
+REC_SCONV := 1
+REC_GDN := 2
+
+## A recurrent layer on the device: its kind, where its convolution state and
+## scan state start in a slot, and its vectors (binary64): Mamba's taps, their
+## bias, A, D, the time step's bias and the norm; LFM2's taps (`cw`); the gated
+## delta net's taps, `ssm_dt` (`dtb`), `ssm_a` and `ssm_norm`.
 struct SsW
+    kind int
     li int
     co int
     so int
@@ -66,6 +74,10 @@ struct RecK
     scan2 gpu.Pipeline
     gnorm gpu.Pipeline
     copy gpu.Pipeline
+    sconv gpu.Pipeline
+    l2 gpu.Pipeline
+    delta gpu.Pipeline
+    gdnout gpu.Pipeline
 
 ## Buffers a pass of a layer writes and reads, grown as passes need, and the
 ## slot and version each token of the pass writes (`grec_pass`).
@@ -137,7 +149,18 @@ fn rec_room(r GRec, n int) ! Fail
 
 ## Whether `m` has layers whose state this file keeps on the device.
 pub fn model_rec_dev(m Model) bool
-    model_has_ssm(m)
+    model_has_ssm(m) or m.layers.any(|l| is_rec(l))
+
+## The states of a new cache of `m` with its recurrent layers on the device
+## (`ssm_states`): one a layer, empty where the layer has none.
+fn grec_states(r GRec) List[ref SsmState]
+    [
+        if wi >= 0 then ref SsmState(conv: [], s: [], cn: r.ss[wi].cn, sn: r.ss[wi].sn) else ref SsmState(
+            conv: [],
+            s: [],
+        )
+        for wi in r.at
+    ]
 
 ## Opens the device, compiles the kernels, uploads every mixer's vectors and
 ## makes the pool of states.
@@ -152,39 +175,81 @@ pub fn grec_open(m Model) GRec ! Fail
         scan2: rec_pipe(g, lib, "rec_scan2")?,
         gnorm: rec_pipe(g, lib, "rec_gnorm")?,
         copy: rec_pipe(g, lib, "rec_copy")?,
+        sconv: rec_pipe(g, lib, "rec_sconv")?,
+        l2: rec_pipe(g, lib, "rec_l2")?,
+        delta: rec_pipe(g, lib, "rec_delta")?,
+        gdnout: rec_pipe(g, lib, "rec_gdnout")?,
     )
     mut ss := List[SsW]()
     mut at := List[int]()
     mut off := 0
     mut widest := 0
     for li in 0..m.layers.len()
-        so := m.layers[li].ssm else
+        l := m.layers[li]
+        mut w := none
+        if so := l.ssm
+            if so.d_inner > 0
+                s := so
+                cn := ssm_channels(s) * (s.d_conv - 1)
+                w = SsW(
+                    kind: REC_MAMBA,
+                    li: li,
+                    co: off,
+                    so: off + cn,
+                    cn: cn,
+                    sn: s.d_inner * s.d_state,
+                    cw: f64_buf(g, s.conv)?,
+                    cb: f64_buf(g, s.conv_b)?,
+                    a: f64_buf(g, s.a)?,
+                    d: f64_buf(g, s.d)?,
+                    dtb: f64_buf(g, s.dt_b)?,
+                    norm: f64_buf(g, s.norm)?,
+                )
+                widest = widest.max(s.inp.rows).max(s.xproj.rows)
+        if cv := l.conv
+            if cv.l > 0
+                e := f64_buf(g, [])?
+                w = SsW(
+                    kind: REC_SCONV,
+                    li: li,
+                    co: off,
+                    so: off,
+                    cn: m.cfg.dim * (cv.l - 1),
+                    sn: 0,
+                    cw: f64_buf(g, cv.w)?,
+                    cb: e,
+                    a: e,
+                    d: e,
+                    dtb: e,
+                    norm: e,
+                )
+                widest = widest.max(l.q.rows)
+        if gd := l.gdn
+            if gd.nv > 0
+                cn := gdn_conv(gd) * (gd.dc - 1)
+                w = SsW(
+                    kind: REC_GDN,
+                    li: li,
+                    co: off,
+                    so: off + cn,
+                    cn: cn,
+                    sn: gd.nv * gd.hv * gd.hk,
+                    cw: f64_buf(g, gd.w)?,
+                    cb: f64_buf(g, [])?,
+                    a: f64_buf(g, gd.a)?,
+                    d: f64_buf(g, [])?,
+                    dtb: f64_buf(g, gd.dt)?,
+                    norm: f64_buf(g, gd.norm)?,
+                )
+                widest = widest.max(l.q.rows + l.k.rows + l.v.rows)
+        if ww := w
+            at.push(ss.len())
+            ss.push(ww)
+            off += ww.cn + ww.sn
+        else
             at.push(-1)
-            continue
-        if so.d_inner == 0
-            at.push(-1)
-            continue
-        s := so
-        cn := ssm_channels(s) * (s.d_conv - 1)
-        sn := s.d_inner * s.d_state
-        at.push(ss.len())
-        ss.push(SsW(
-            li: li,
-            co: off,
-            so: off + cn,
-            cn: cn,
-            sn: sn,
-            cw: f64_buf(g, s.conv)?,
-            cb: f64_buf(g, s.conv_b)?,
-            a: f64_buf(g, s.a)?,
-            d: f64_buf(g, s.d)?,
-            dtb: f64_buf(g, s.dt_b)?,
-            norm: f64_buf(g, s.norm)?,
-        ))
-        off += cn + sn
-        widest = widest.max(s.inp.rows).max(s.xproj.rows)
     if ss.is_empty()
-        return Fail(msg: "no state-space layers")
+        return Fail(msg: "no recurrent layers")
     slots := (REC_POOL_BYTES / (8 * off)).max(REC_SLOTS_MIN).min(REC_SLOTS_MAX)
     pool := buf(g.dev, 8 * off * slots)?
     GRec(
@@ -371,7 +436,7 @@ pub fn grec_ssm(
         conv := gpu.Job(
             p: k.conv,
             bufs: [p.buf, sc.p, w.cw, w.cb, sc.x, sc.src, sc.dst],
-            consts: [di, s.d_conv, w.co, nt, rows, 0],
+            consts: [di, s.d_conv, w.co, nt, rows, 0, 1],
             n: di,
         )
         run_jobs(r.g, [conv])?
@@ -412,7 +477,7 @@ pub fn grec_ssm(
             gpu.Job(
                 p: k.conv,
                 bufs: [p.buf, sc.p, w.cw, w.cb, sc.x, sc.src, sc.dst],
-                consts: [ch, s.d_conv, w.co, nt, rows, di],
+                consts: [ch, s.d_conv, w.co, nt, rows, di, 1],
                 n: ch,
             ),
             gpu.Job(
@@ -440,6 +505,143 @@ pub fn grec_ssm(
     ]
     ([ys[t * di..(t + 1) * di] for t in 0..nt], nsts)
 
+## The recurrent part of layer `li` (`l`: LFM2's short convolution or a gated
+## delta net) on the device for the tokens of a pass, as `grec_ssm`: `projs[t]`
+## is token `t`'s `in_proj` product (LFM2) or its `qkv`, `z` and `ba` one
+## after the other (the gated delta net). Gives what goes into the output
+## projection, and each token's state after the layer.
+pub fn grec_rec(
+    m Model,
+    r GRec,
+    l Layer,
+    li int,
+    projs List[List[float]],
+    owner List[int],
+    ins List[ref SsmState],
+)(List[List[float]], List[ref SsmState]) ! Fail
+    w := r.ss[r.at[li]]
+    p := r.pool
+    sc := r.sc
+    nt := projs.len()
+    ps := projs[0].len()
+    rec_room(r, nt * ps)?
+    src := rec_src(r, w, ins, owner)?
+    dst := [sc.tslot[t] * p.n for t in 0..nt]
+    sc.p.write_f64(projs.flatten())
+    sc.src.write_i32(src)
+    sc.dst.write_i32(dst)
+    k := r.k
+    mut ys := List[float]()
+    mut width := 0
+    if w.kind == REC_SCONV
+        cv := l.conv else return Fail(msg: "layer {li} has no short convolution")
+        dim := m.cfg.dim
+        width = dim
+        run_jobs(
+            r.g,
+            [
+                gpu.Job(
+                    p: k.sconv,
+                    bufs: [p.buf, sc.p, w.cw, sc.y, sc.src, sc.dst],
+                    consts: [dim, cv.l, w.co, nt, ps],
+                    n: dim,
+                ),
+            ],
+        )?
+        ys = sc.y.read_f64(nt * dim)
+    else
+        gd := l.gdn else return Fail(msg: "layer {li} has no gated delta net")
+        cw := gdn_conv(gd)
+        kd := gd.nk * gd.hk
+        width = gd.nv * gd.hv
+        eps := gpu.f64_halves(m.cfg.eps)
+        sch := gpu.f64_halves(1.0 / gd.hv.to_float().sqrt())
+        run_jobs(
+            r.g,
+            [
+                gpu.Job(
+                    p: k.conv,
+                    bufs: [p.buf, sc.p, w.cw, w.cb, sc.x, sc.src, sc.dst],
+                    consts: [cw, gd.dc, w.co, nt, ps, 0, 0],
+                    n: cw,
+                ),
+                gpu.Job(
+                    p: k.l2,
+                    bufs: [sc.x, sc.bc],
+                    consts: [gd.hk, gd.nk, nt, cw, eps[0], eps[1]],
+                    n: 2 * gd.nk * nt,
+                ),
+                gpu.Job(
+                    p: k.delta,
+                    bufs: [p.buf, sc.x, sc.bc, sc.p, w.dtb, w.a, sc.y, sc.src, sc.dst],
+                    consts: [
+                        gd.nk,
+                        gd.nv,
+                        gd.hk,
+                        gd.hv,
+                        if gd.tiled then 1 else 0,
+                        w.so,
+                        nt,
+                        cw,
+                        ps,
+                        cw + width,
+                        sch[0],
+                        sch[1],
+                    ],
+                    n: width,
+                ),
+                gpu.Job(
+                    p: k.gdnout,
+                    bufs: [sc.y, w.norm, sc.p, sc.y2],
+                    consts: [gd.hv, gd.nv, nt, ps, cw, eps[0], eps[1]],
+                    n: gd.nv * nt,
+                ),
+            ],
+        )?
+        ys = sc.y2.read_f64(nt * width)
+    nsts := [
+        ref SsmState(conv: [], s: [], slot: sc.tslot[t], ver: sc.tver[t], cn: w.cn, sn: w.sn, pool: p)
+        for t in 0..nt
+    ]
+    ([ys[t * width..(t + 1) * width] for t in 0..nt], nsts)
+
+## `rec_layer_multi` with the recurrent part on the device (`grec_rec`):
+## token `t`'s state after the layer goes to the cache of stream `owner[t]`
+## and to `pend[t][li]`.
+fn grec_layer_multi(
+    m Model,
+    r GRec,
+    l Layer,
+    xs List[List[float]],
+    mut caches List[Cache],
+    li int,
+    owner List[int],
+    mut pend List[List[ref SsmState]],
+    mut ns List[int],
+) List[List[float]]
+    cfg := m.cfg
+    nt := xs.len()
+    hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
+    ps := if has_conv(l) then matvecs_k_ns(m.d, [l.q], m.bf, hs, mut ns)[0] else [
+        pj.flatten()
+        for pj in transpose3(matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns))
+    ]
+    run := grec_rec(m, r, l, li, ps, owner, [c.ss[li] for c in caches]) else err
+        unreachable("--gpu-layers: {err.msg}")
+    ys, nsts := run
+    for t in 0..nt
+        caches[owner[t]].ss[li] = nsts[t]
+        pend[t][li] = nsts[t]
+    os := [post_norm(m, o, l.post1) for o in matvecs_k_ns(m.d, [l.o], m.bf, ys, mut ns)[0]]
+    x2 := [[xs[j][i] + os[j][i] for i in 0..cfg.dim] for j in 0..nt]
+    h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
+    dn := [post_norm(m, y, l.post2) for y in mlp_tokens(m, l, h2, xs, mut ns)]
+    [[x2[j][i] + dn[j][i] for i in 0..cfg.dim] for j in 0..nt]
+
+## `[[a[k][t] for k] for t]`: each token's products of several matrices.
+fn transpose3(a List[List[List[float]]]) List[List[List[float]]]
+    [[a[k][t] for k in 0..a.len()] for t in 0..a[0].len()]
+
 ## Turns the device mixers on for `m` (`--gpu-layers exact` on a model with
 ## recurrent layers): opens them, then feeds three made-up tokens through
 ## the device and the CPU, each on a fresh cache, and keeps the device only
@@ -459,7 +661,7 @@ pub fn use_grec(mut m Model) str
             return "--gpu-layers: the GPU's states differ from the CPU's; the layers stay on the CPU"
     m.grec = r
     n := r.ss.len()
-    "--gpu-layers exact on {gdev_name(r.g)}: {n} state-space mixers on the GPU (convolution, scan, gate and norm, the states kept there, {r.pool.slots} slots), the products on the CPU; the same bits as the CPU"
+    "--gpu-layers exact on {gdev_name(r.g)}: {n} recurrent layers' mixers on the GPU (convolutions, scans, delta rule, gates and norms; their states kept there, {r.pool.slots} slots), the products on the CPU; the same bits as the CPU"
 
 ## The kernels (std.gpu.4 source, run on Vulkan and CUDA through std.gpu.61).
 REC_MSL := """
@@ -793,7 +995,8 @@ REC_MSL := """
 
     // A state-space layer's convolution (ssm.ail `conv_part`) for `nt` tokens, one thread a channel. Token `t` reads its
     // state at `pool + src[t] + so` and writes the new one at `pool + dst[t] + so` (the same place is allowed), its input
-    // at `x + t * xstride + xoff` and its output (bias added, then SiLU) at `y + t * n`.
+    // at `x + t * xstride + xoff` and its output (bias added where `hasb`, then SiLU; also the gated delta net's,
+    // gdn.ail `gdn_conv_at`) at `y + t * n`.
     kernel void rec_conv(
         device ulong *pool [[buffer(0)]],
         device const ulong *x [[buffer(1)]],
@@ -808,6 +1011,7 @@ REC_MSL := """
         constant int &nt [[buffer(10)]],
         constant int &xstride [[buffer(11)]],
         constant int &xoff [[buffer(12)]],
+        constant int &hasb [[buffer(13)]],
         uint c [[thread_position_in_grid]])
     \{
         if (c >= uint(n)) return;
@@ -819,7 +1023,7 @@ REC_MSL := """
             for (int j = 0; j < km; j++) sum = sf_add(sum, sf_mul(s[j], w[int(c) * k + j]));
             sf_u64 xv = x[t * xstride + xoff + int(c)];
             sum = sf_add(sum, sf_mul(xv, w[int(c) * k + km]));
-            y[t * n + int(c)] = rec_silu(sf_add(sum, b[c]));
+            y[t * n + int(c)] = rec_silu(hasb != 0 ? sf_add(sum, b[c]) : sum);
             for (int j = 0; j + 1 < km; j++) o[j] = s[j + 1];
             o[km - 1] = xv;
         }
@@ -955,5 +1159,159 @@ REC_MSL := """
     \{
         if (i >= uint(n)) return;
         b[bo + int(i)] = a[ao + int(i)];
+    }
+
+    // LFM2's short convolution (lfm.ail `conv_mix`), one thread a channel of `n`: token `t`'s `b`, `c` and `x` are
+    // `p + t * ps` (`n` each); `b * x` joins the window of the last `l - 1` (the state), and the output is `c` times
+    // the window against the taps, oldest first.
+    kernel void rec_sconv(
+        device ulong *pool [[buffer(0)]],
+        device const ulong *p [[buffer(1)]],
+        device const ulong *w [[buffer(2)]],
+        device ulong *y [[buffer(3)]],
+        device const int *src [[buffer(4)]],
+        device const int *dst [[buffer(5)]],
+        constant int &n [[buffer(6)]],
+        constant int &l [[buffer(7)]],
+        constant int &so [[buffer(8)]],
+        constant int &nt [[buffer(9)]],
+        constant int &ps [[buffer(10)]],
+        uint c [[thread_position_in_grid]])
+    \{
+        if (c >= uint(n)) return;
+        int ci = int(c);
+        int km = l - 1;
+        for (int t = 0; t < nt; t++) \{
+            device const ulong *s = pool + src[t] + so + ci * km;
+            device ulong *o = pool + dst[t] + so + ci * km;
+            device const ulong *pr = p + t * ps;
+            sf_u64 bx = sf_mul(pr[ci], pr[2 * n + ci]);
+            sf_u64 sum = 0ul;
+            for (int j = 0; j < km; j++) sum = sf_add(sum, sf_mul(s[j], w[ci * l + j]));
+            sum = sf_add(sum, sf_mul(bx, w[ci * l + km]));
+            y[t * n + ci] = sf_mul(pr[n + ci], sum);
+            for (int j = 0; j + 1 < km; j++) o[j] = s[j + 1];
+            if (km > 0) o[km - 1] = bx;
+        }
+    }
+
+    // The gated delta net's L2 norm (gdn.ail `l2n`) of each query and key head of `hk`, one thread a (token, head):
+    // `x` is the convolved `qkv` (`xs` a token, queries then keys, `nk` heads each), into `y` (`2 * nk * hk` a token).
+    kernel void rec_l2(
+        device const ulong *x [[buffer(0)]],
+        device ulong *y [[buffer(1)]],
+        constant int &hk [[buffer(2)]],
+        constant int &nk [[buffer(3)]],
+        constant int &nt [[buffer(4)]],
+        constant int &xs [[buffer(5)]],
+        constant int &eps_lo [[buffer(6)]],
+        constant int &eps_hi [[buffer(7)]],
+        uint i [[thread_position_in_grid]])
+    \{
+        if (i >= uint(2 * nk * nt)) return;
+        int t = int(i) / (2 * nk);
+        int hh = int(i) % (2 * nk);
+        device const ulong *v = x + t * xs + hh * hk;
+        device ulong *o = y + t * 2 * nk * hk + hh * hk;
+        sf_u64 eps = (ulong(uint(eps_hi)) << 32) | ulong(uint(eps_lo));
+        sf_u64 nf = sf_from_i64(sf_i64(hk));
+        sf_u64 ss = 0ul;
+        for (int j = 0; j < hk; j++) ss = sf_add(ss, sf_mul(v[j], v[j]));
+        sf_u64 k = sf_mul(sf_div(SF_ONE, sf_sqrt(sf_add(sf_div(ss, nf), sf_div(eps, nf)))), sf_div(SF_ONE, sf_sqrt(nf)));
+        for (int j = 0; j < hk; j++) o[j] = sf_mul(v[j], k);
+    }
+
+    // The delta rule (gdn.ail `gdn_token` and `gdn_advance`), one thread a row `j` of value head `h`: token `t`'s gate
+    // and rate from `ba` (`p + t * ps + baoff`), its normed query and key `qk + t * 2 * nk * hk`, its value in the
+    // convolved `x + t * xs`; the row decays by `exp(g)`, learns `(v - row . k) * beta * k` and gives `row . q` times
+    // `scale` at `out + t * nv * hv + h * hv + j`.
+    kernel void rec_delta(
+        device ulong *pool [[buffer(0)]],
+        device const ulong *x [[buffer(1)]],
+        device const ulong *qk [[buffer(2)]],
+        device const ulong *p [[buffer(3)]],
+        device const ulong *dt [[buffer(4)]],
+        device const ulong *aa [[buffer(5)]],
+        device ulong *out [[buffer(6)]],
+        device const int *src [[buffer(7)]],
+        device const int *dst [[buffer(8)]],
+        constant int &nk [[buffer(9)]],
+        constant int &nv [[buffer(10)]],
+        constant int &hk [[buffer(11)]],
+        constant int &hv [[buffer(12)]],
+        constant int &tiled [[buffer(13)]],
+        constant int &so [[buffer(14)]],
+        constant int &nt [[buffer(15)]],
+        constant int &xs [[buffer(16)]],
+        constant int &ps [[buffer(17)]],
+        constant int &baoff [[buffer(18)]],
+        constant int &sc_lo [[buffer(19)]],
+        constant int &sc_hi [[buffer(20)]],
+        uint i [[thread_position_in_grid]])
+    \{
+        if (i >= uint(nv * hv)) return;
+        int h = int(i) / hv;
+        int j = int(i) % hv;
+        int r = nv / nk;
+        int kd = nk * hk;
+        int kh = tiled != 0 ? h % nk : h / r;
+        sf_u64 scale = (ulong(uint(sc_hi)) << 32) | ulong(uint(sc_lo));
+        int row = (h * hv + j) * hk;
+        for (int t = 0; t < nt; t++) \{
+            device const ulong *s = pool + src[t] + so + row;
+            device ulong *o = pool + dst[t] + so + row;
+            device const ulong *ba = p + t * ps + baoff;
+            int gi = h / r;
+            int jj = h % r;
+            sf_u64 bb = tiled != 0 ? ba[h] : ba[gi * 2 * r + jj];
+            sf_u64 av = tiled != 0 ? ba[nv + h] : ba[gi * 2 * r + r + jj];
+            sf_u64 gt = sf_exp(sf_mul(rec_softplus(sf_add(av, dt[h])), aa[h]));
+            sf_u64 beta = sf_div(SF_ONE, sf_add(SF_ONE, sf_exp(sf_neg(bb))));
+            device const ulong *q = qk + t * 2 * kd + kh * hk;
+            device const ulong *k = qk + t * 2 * kd + kd + kh * hk;
+            sf_u64 vj = x[t * xs + 2 * kd + h * hv + j];
+            sf_u64 sum = 0ul;
+            for (int c = 0; c < hk; c++) \{
+                sf_u64 e = sf_mul(s[c], gt);
+                o[c] = e;
+                sum = sf_add(sum, sf_mul(e, k[c]));
+            }
+            sf_u64 dl = sf_mul(sf_sub(vj, sum), beta);
+            sf_u64 acc = 0ul;
+            for (int c = 0; c < hk; c++) \{
+                sf_u64 e = sf_add(o[c], sf_mul(dl, k[c]));
+                o[c] = e;
+                acc = sf_add(acc, sf_mul(e, q[c]));
+            }
+            out[t * nv * hv + h * hv + j] = sf_mul(acc, scale);
+        }
+    }
+
+    // Each value head's output RMS-normed with `nw` (model.ail `rms`) and times SiLU of the gate `z` (`p + t * ps`),
+    // one thread a (token, head).
+    kernel void rec_gdnout(
+        device const ulong *x [[buffer(0)]],
+        device const ulong *nw [[buffer(1)]],
+        device const ulong *p [[buffer(2)]],
+        device ulong *y [[buffer(3)]],
+        constant int &hv [[buffer(4)]],
+        constant int &nv [[buffer(5)]],
+        constant int &nt [[buffer(6)]],
+        constant int &ps [[buffer(7)]],
+        constant int &zoff [[buffer(8)]],
+        constant int &eps_lo [[buffer(9)]],
+        constant int &eps_hi [[buffer(10)]],
+        uint i [[thread_position_in_grid]])
+    \{
+        if (i >= uint(nv * nt)) return;
+        int t = int(i) / nv;
+        int h = int(i) % nv;
+        int base = t * nv * hv + h * hv;
+        sf_u64 eps = (ulong(uint(eps_hi)) << 32) | ulong(uint(eps_lo));
+        sf_u64 ss = 0ul;
+        for (int j = 0; j < hv; j++) ss = sf_add(ss, sf_mul(x[base + j], x[base + j]));
+        sf_u64 k = sf_div(SF_ONE, sf_sqrt(sf_add(sf_div(ss, sf_from_i64(sf_i64(hv))), eps)));
+        for (int j = 0; j < hv; j++)
+            y[base + j] = sf_mul(sf_mul(sf_mul(x[base + j], k), nw[j]), rec_silu(p[t * ps + zoff + h * hv + j]));
     }
     """
