@@ -265,11 +265,33 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek2-ocr", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
 RELU_SQR = {"arcee", "nemotron", "plm", "jais2"}
+MROPE_ARCHS = {"qwen2vl", "qwen3vl", "hunyuan_vl", "qwen35"}
+IMROPE_ARCHS = {"qwen3vl", "qwen35"}
+
+
+def mrope_rotates(secs, imrope, half):
+    """ggml's M-RoPE for a text token, positions [p, p, p, 0]: 1.0 for each frequency
+    pair that turns by p (sections t, h, w), 0.0 for those of the fourth section,
+    which turn by 0 (ggml_mrope_cache_init; interleaved for Qwen3-VL)."""
+    s = list(secs) + [0] * (4 - len(secs))
+    tot = sum(s[:4])
+    out = np.ones(half)
+    for i in range(half):
+        sec = i % tot
+        if imrope:
+            turns = ((sec % 3 == 1 and sec < 3 * s[1]) or (sec % 3 == 2 and sec < 3 * s[2])
+                     or (sec % 3 == 0 and sec < 3 * s[0]))
+        else:
+            turns = sec < s[0] + s[1] + s[2]
+        out[i] = 1.0 if turns else 0.0
+    return out
+
+
 NO_ROPE = {"gpt2", "starcoder", "bloom", "mpt", "refact", "jais"}
 
 
@@ -305,6 +327,9 @@ class GModel(Model):
         self.relu_sqr = arch in RELU_SQR
         self.clamp = g("attention.clamp_kqv", 0.0)
         self.theta = g("rope.freq_base", 10000.0)
+        if arch == "hunyuan_vl" and g("rope.scaling.alpha", 0.0) > 0.0:
+            # XDRoPE's NTK-aware base (llama.cpp's hunyuan_vl)
+            self.theta *= g("rope.scaling.alpha") ** (self.hd / (self.hd - 2))
         gemma = arch in ("gemma", "gemma2", "gemma3")
         # GLM 4 rotates pairs too, unless the file has M-RoPE sections (rows in NeoX order).
         self.rope_norm = arch in ROPE_NORM or (arch == "glm4" and "glm4.rope.dimension_sections" not in meta)
@@ -319,10 +344,10 @@ class GModel(Model):
         if not scale and arch == "jais":
             scale = 1.0 / self.hd
         self.scale = scale or 1.0 / np.sqrt(self.hd or 1)
-        self.qk_after = arch in ("hunyuan-dense", "hunyuan-moe")
+        self.qk_after = arch in ("hunyuan-dense", "hunyuan-moe", "hunyuan_vl")
         self.rms_bias = arch == "phimoe"  # llama.cpp's phi3 graph adds the RMSNorms' biases
         self.att_cap = g("attn_logit_softcapping", 50.0 if arch == "gemma2" else 0.0)
-        self.fin_cap = g("final_logit_softcapping", 30.0 if arch == "gemma2" else 0.0)
+        self.fin_cap = g("final_logit_softcapping", 30.0 if arch in ("gemma2", "gemma3n") else 0.0)
         swa = g("attention.sliding_window", {"gemma2": 4096, "exaone-moe": 128}.get(arch, 0)) if arch in SWA_PATTERN else 0
         self.l4 = arch == "llama4"
         if self.l4:
@@ -385,11 +410,14 @@ class GModel(Model):
             factor = g("rope.scaling.factor", 0.0) or g("rope.scale_linear", 0.0)
             if factor and factor != 1.0 and g("rope.scaling.type") != "yarn":
                 self.inv = self.inv / factor
+        secs = g("rope.dimension_sections")
+        if arch in MROPE_ARCHS and secs and secs[0] > 0 and secs[1] > 0:
+            self.inv = self.inv * mrope_rotates(secs, arch in IMROPE_ARCHS, half)
         self.inv_swa = None
         self.swa_plain = False
         # OLMo 2/3, Cohere 2 and EXAONE 4 rotate their window layers with the global base.
         swa_global = arch in ("olmo2", "cohere2", "exaone4")
-        if not swa_global and (arch == "gemma3" or g("rope.freq_base_swa") is not None):
+        if not swa_global and (arch in ("gemma3", "gemma3n") or g("rope.freq_base_swa") is not None):
             self.inv_swa = 1.0 / (g("rope.freq_base_swa", 10000.0) ** ar)
         factor = g("rope.scaling.factor", 0.0)
         if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
@@ -457,7 +485,7 @@ class GModel(Model):
                 L[ours + ".b"] = get(bias) if bias in t else 0.0
             L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
             n2 = "ffn_norm" if f"blk.{i}.ffn_norm.weight" in t else (
-                "post_attention_norm" if arch in ("seed_oss", "glm4moe", "qwen3next") else "attn_norm_2")
+                "post_attention_norm" if arch in ("seed_oss", "glm4moe", "qwen3next", "qwen35") else "attn_norm_2")
             if f"blk.{i}.attn_output_norm.weight" in t:
                 n2 = "attn_output_norm"  # DBRX
             oss = arch in ("gpt-oss", "openai-moe")
@@ -508,12 +536,21 @@ class GModel(Model):
             L["moe"] = self.load_moe(arch, meta, t, data, i) if f"blk.{i}.ffn_gate_inp.weight" in t else None
             L["conv"] = None
             L["gdn"] = None
-            L["qgate"] = arch == "qwen3next" and f"blk.{i}.ssm_ba.weight" not in t
-            if f"blk.{i}.ssm_ba.weight" in t:
+            tiled = f"blk.{i}.ssm_beta_alpha.weight" in t
+            L["qgate"] = arch in ("qwen3next", "qwen35") and f"blk.{i}.ssm_ba.weight" not in t and not tiled
+            if f"blk.{i}.ssm_ba.weight" in t or tiled:
                 p = f"blk.{i}"
                 hk, nk, nv = g("ssm.state_size"), g("ssm.group_count"), g("ssm.time_step_rank")
-                L["gdn"] = {"qkv": get(f"{p}.attn_qkv.weight"), "z": get(f"{p}.attn_gate.weight"),
-                            "ba": get(f"{p}.ssm_ba.weight"), "out": get(f"{p}.ssm_out.weight"),
+                hv = g("ssm.inner_size") // nv
+                if f"{p}.attn_qkv_gate.weight" in t:
+                    # Qwen 3.5: qkv and the gate z in one matrix, z last.
+                    both = get(f"{p}.attn_qkv_gate.weight")
+                    qkv, z = both[:len(both) - nv * hv], both[len(both) - nv * hv:]
+                else:
+                    qkv, z = get(f"{p}.attn_qkv.weight"), get(f"{p}.attn_gate.weight")
+                L["gdn"] = {"qkv": qkv, "z": z, "tiled": tiled,
+                            "ba": get(f"{p}.ssm_beta_alpha.weight" if tiled else f"{p}.ssm_ba.weight"),
+                            "out": get(f"{p}.ssm_out.weight"),
                             "w": get(f"{p}.ssm_conv1d.weight").astype(np.float64),
                             "dt": opt(f"{p}.ssm_dt.bias"), "a": opt(f"{p}.ssm_a"),
                             "norm": opt(f"{p}.ssm_norm.weight"),
@@ -859,8 +896,13 @@ class GModel(Model):
         r = nv // nk
         mixed = G["qkv"] @ h
         z = G["z"] @ h
-        ba = (G["ba"] @ h).reshape(nk, 2 * r)
-        b, a = ba[:, :r].reshape(-1), ba[:, r:].reshape(-1)
+        if G["tiled"]:
+            # Qwen 3.5 (ssm_beta_alpha): every head's b, then every head's a.
+            ba = G["ba"] @ h
+            b, a = ba[:nv], ba[nv:]
+        else:
+            ba = (G["ba"] @ h).reshape(nk, 2 * r)
+            b, a = ba[:, :r].reshape(-1), ba[:, r:].reshape(-1)
         beta = 1.0 / (1.0 + np.exp(-b))
         x = a + G["dt"]
         gate = np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))) * G["a"]
@@ -880,7 +922,9 @@ class GModel(Model):
             G["S"] = np.zeros((nv, hv, hk))
         out = np.empty((nv, hv))
         for hh in range(nv):
-            q, k = qs[hh // r], ks[hh // r]
+            # Qwen 3.5: value head hh reads key head hh % nk (ggml's broadcast).
+            kh = hh % nk if G["tiled"] else hh // r
+            q, k = qs[kh], ks[kh]
             v = c[2 * kd + hh * hv:2 * kd + (hh + 1) * hv]
             S = G["S"][hh] * np.exp(gate[hh])
             dl = (v - S @ k) * beta[hh]
@@ -1018,7 +1062,13 @@ def main():
         return
     print("prompt_ids", " ".join(map(str, ids)))
     arch = read_gguf(path)[1]["general.architecture"]
-    if arch in ("rwkv6", "rwkv7", "arwkv7"):
+    if arch == "gemma3n":
+        from gemma3n_ref import G3nModel
+        m = G3nModel(path)
+    elif arch == "gemma4":
+        from gemma4_ref import G4Model
+        m = G4Model(path)
+    elif arch in ("rwkv6", "rwkv7", "arwkv7"):
         from rwkv_ref import RwkvModel
         m = RwkvModel(path)
     else:
