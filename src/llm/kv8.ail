@@ -13,6 +13,10 @@ use std.env
 #   g32, g16, g8  one scale per position and group of 32, 16 or 8 numbers of
 #         a head;
 #   kf16  keys kept in half precision, exactly the f16 cache's (the default);
+#   q8_0  keys and values both in AIL's Q8_0 blocks (`type.bytes.57`: 32
+#         numbers a block, a half-precision scale each), read by AIL's
+#         kernels (`scores_q8_0`, `mix_q8_0`, type.bytes.60); its rounding is
+#         AIL's, stated there, not this header's. Heads of a multiple of 32.
 #   chan  the first block's keys kept in half precision; when that block is
 #         full, a scale per channel (feature of a KV head) is fixed from it:
 #         the largest magnitude of the channel over its 16 positions rounded
@@ -60,9 +64,24 @@ use std.env
 # (`x = 256 * hi + lo`), so each integer sum is `256 * dot_i8 + dot_u8i8`.
 
 ## The forms of the keys, by `Model.kv8`.
-pub KV8_NAMES := ["head", "g32", "g16", "g8", "kf16", "chan"]
+pub KV8_NAMES := ["head", "g32", "g16", "g8", "kf16", "chan", "q8_0"]
 KV8_KF16 := 4
 KV8_CHAN := 5
+KV8_Q8 := 6
+
+## The bytes of one position's `w` numbers in Q8_0 blocks.
+fn q8_row(w int) int
+    w / 32 * 34
+
+## A block in the `q8_0` form: neither half-precision keys nor scales of its
+## own.
+fn kv_q8(b ref KvBlock) bool
+    b.kh.len() == 0 and b.ks.len() == 0 and b.ki.len() > 0
+
+## Fails when the 8-bit form `var` does not fit heads of `hd` numbers.
+pub fn kv8_fits(var int, hd int) ! Fail
+    if var == KV8_Q8 and hd % 32 != 0
+        return Fail(msg: "AIL_LLM_KV8=q8_0 needs heads of a multiple of 32 numbers; this model's have {hd}")
 
 ## The keys' form from `AIL_LLM_KV8` (`KV8_NAMES`; `kf16` when unset). Read
 ## once, where the model is set up.
@@ -150,7 +169,11 @@ fn chan_scales(kh bytes, w int) bytes
 
 ## Positions held by an 8-bit block.
 fn i8_count(b ref KvBlock, w int) int
-    if b.kh.len() > 0 then b.kh.len() / (2 * w) else b.ki.len() / w
+    if b.kh.len() > 0
+        return b.kh.len() / (2 * w)
+    if kv_q8(b)
+        return b.ki.len() / q8_row(w)
+    b.ki.len() / w
 
 ## An empty 8-bit block for `w` numbers a position: `vi` holds zeros.
 fn i8_block(w int) ref KvBlock
@@ -180,6 +203,9 @@ fn i8_push_all(
     var int,
 )
     w := nkv * hd
+    if var == KV8_Q8
+        q8_push_all(mut bs, ks, vs, w)
+        return
     g := kv8_group(var, hd)
     mut i := 0
     while i < ks.len()
@@ -233,9 +259,51 @@ fn i8_push_all(
             b.ks = chan_scales(b.kh, w)
         i += n
 
+## `i8_push_all` in the `q8_0` form: each position's keys and values
+## appended as Q8_0 blocks (`push_q8_0`), position after position, in `ki` and
+## `vi`.
+fn q8_push_all(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], w int)
+    mut i := 0
+    while i < ks.len()
+        if bs.is_empty() or i8_count(bs[bs.len() - 1], w) == KV_BLOCK
+            bs.push(ref KvBlock(
+                k: List[float](),
+                v: List[float](),
+                kh: b"",
+                vh: b"",
+                ki: b"",
+                ks: b"",
+                vi: b"",
+                vs: b"",
+            ))
+        b := bs[bs.len() - 1]
+        n := (KV_BLOCK - i8_count(b, w)).min(ks.len() - i)
+        mut ki := List[u8]()
+        ki.push_bytes(b.ki)
+        mut vi := List[u8]()
+        vi.push_bytes(b.vi)
+        for t in i..i + n
+            ki.push_q8_0(ks[t])
+            vi.push_q8_0(vs[t])
+        b.ki = bytes.from_list(ki)
+        b.vi = bytes.from_list(vi)
+        i += n
+
 ## `block_head` of an 8-bit block: its first `n` positions (fewer than
 ## `KV_BLOCK`, so a first block's channel scales are dropped).
 fn i8_head(b ref KvBlock, n int, w int) ref KvBlock
+    if kv_q8(b)
+        rb := q8_row(w)
+        return ref KvBlock(
+            k: List[float](),
+            v: List[float](),
+            kh: b"",
+            vh: b"",
+            ki: b.ki[0..n * rb],
+            ks: b"",
+            vi: b.vi[0..n * rb],
+            vs: b"",
+        )
     np := i8_count(b, w)
     pv := b.vs.len() / np
     if b.kh.len() > 0
@@ -318,6 +386,8 @@ fn head_out8(
     hd int,
     ao AttOpt,
 ) List[float]
+    if kv_q8(bs[0])
+        return head_out_q8(q, bs, n, h, rep, nkv, hd, ao)
     kvh := h / rep
     w := nkv * hd
     scale := ao.scale
@@ -382,6 +452,48 @@ fn head_out8(
             rb := (kvh * hd + i) * KV_BLOCK
             e := 256 * wh.dot_i8(b.vi[rb..rb + KV_BLOCK]) + wl.dot_u8i8(b.vi[rb..rb + KV_BLOCK])
             out[i] += sw * e.to_float()
+    out
+
+## `head_out8` of a cache in the `q8_0` form: AIL's kernels give the scores
+## (`scores_q8_0`) and add the weighted values (`mix_q8_0`); the softmax is
+## `head_out`'s.
+fn head_out_q8(
+    q List[float],
+    bs List[ref KvBlock],
+    n int,
+    h int,
+    rep int,
+    nkv int,
+    hd int,
+    ao AttOpt,
+) List[float]
+    kvh := h / rep
+    rb := q8_row(nkv * hd)
+    hb := kvh * q8_row(hd)
+    nb := (n + KV_BLOCK - 1) / KV_BLOCK
+    mut sc := List[float]()
+    for j in 0..nb
+        sc.scores_q8_0(q, h * hd, 1, bs[j].ki, hb, rb, hd, KV_BLOCK.min(n - j * KV_BLOCK), ao.scale)
+    shape_scores(mut sc, 0, n, ao, h)
+    mut mx := -1.0e300
+    for s in sc
+        if s > mx
+            mx = s
+    sk := if ao.sinks.is_empty() then -1.0e300 else ao.sinks[h]
+    if sk > mx
+        mx = sk
+    mut sum := 0.0
+    for t in 0..n
+        e := (sc[t] - mx).exp()
+        sc[t] = e
+        sum += e
+    if not ao.sinks.is_empty()
+        sum += (sk - mx).exp()
+    for t in 0..n
+        sc[t] = sc[t] / sum
+    mut out := [0.0 for _i in 0..hd]
+    for j in 0..nb
+        out.mix_q8_0(sc, j * KV_BLOCK, 0, 1, bs[j].vi, hb, rb, KV_BLOCK.min(n - j * KV_BLOCK))
     out
 
 ## The bytes a cache's blocks hold (a block two caches share counted in each).
@@ -458,6 +570,8 @@ fn f16_of(x float) float
     vs := [[(0.023 * (t * w + i).to_float()).sin() - 0.25 for i in 0..w] for t in 0..150]
     q := [(0.31 * i.to_float()).sin() * 2.0 for i in 0..nh * hd]
     for var in 0..KV8_NAMES.len()
+        if var == KV8_Q8
+            continue
         mut a := List[ref KvBlock]()
         mut b := List[ref KvBlock]()
         mut f := List[ref KvBlock]()
@@ -515,6 +629,8 @@ fn f16_of(x float) float
     m.kv_i8 = true
     toks := [5 + (7 * t) % 90 for t in 0..40]
     for var in 0..KV8_NAMES.len()
+        if var == KV8_Q8
+            continue
         m.kv8 = var
         mut c1 := new_cache(m)
         mut alone := List[List[float]]()
@@ -546,3 +662,87 @@ fn f16_of(x float) float
             mut c5 := new_cache(m)
             _ := prefill_hidden(m, mut c5, toks[0..cut])
             assert(same_bits(x, step_hidden(m, mut c5, 77)))
+
+## The `q8_0` form: one by one, together, and cut, its blocks hold the bytes
+## of `push_q8_0`; its attention, on every task path, stays near the
+## half-precision cache's; a model gives a token the same hidden state alone,
+## in passes and in a block; and heads that are not a multiple of 32 are
+## refused.
+@test fn q8_blocks_and_attention()
+    nkv := 2
+    hd := 64
+    w := nkv * hd
+    rep := 2
+    nh := nkv * rep
+    ks := [[(0.017 * (t * w + i).to_float()).cos() * 3.0 for i in 0..w] for t in 0..150]
+    vs := [[(0.023 * (t * w + i).to_float()).sin() - 0.25 for i in 0..w] for t in 0..150]
+    q := [(0.31 * i.to_float()).sin() * 2.0 for i in 0..nh * hd]
+    mut a := List[ref KvBlock]()
+    mut b := List[ref KvBlock]()
+    mut f := List[ref KvBlock]()
+    for t in 0..20
+        i8_push_all(mut a, [ks[t]], [vs[t]], nkv, hd, KV8_Q8)
+        kv_push(mut f, ks[t], vs[t], w, true)
+    i8_push_all(mut b, ks[0..20], vs[0..20], nkv, hd, KV8_Q8)
+    a[1] = block_head(a[1], 2, w)
+    b[1] = block_head(b[1], 2, w)
+    f[1] = block_head(f[1], 2, w)
+    for t in 18..150
+        i8_push_all(mut a, [ks[t]], [vs[t]], nkv, hd, KV8_Q8)
+        kv_push(mut f, ks[t], vs[t], w, true)
+    i8_push_all(mut b, ks[18..150], vs[18..150], nkv, hd, KV8_Q8)
+    assert_eq(a.len(), b.len())
+    mut want0 := List[u8]()
+    for t in 0..16
+        want0.push_q8_0(ks[t])
+    assert_eq(a[0].ki, bytes.from_list(want0))
+    for i in 0..a.len()
+        assert(kv_q8(a[i]))
+        assert_eq(a[i].ki, b[i].ki)
+        assert_eq(a[i].vi, b[i].vi)
+        assert_eq(i8_count(a[i], w), KV_BLOCK.min(150 - 16 * i))
+    for n in [1, 16, 17, 33, 129, 150]
+        want := [head_out8(q, a, n, h, rep, nkv, hd, att_plain(hd)) for h in 0..nh].flatten()
+        near := [head_out(q, f, n, h, rep, nkv, hd, att_plain(hd)) for h in 0..nh].flatten()
+        got := attention(q, a, n, nh, nkv, hd)
+        for i in 0..want.len()
+            assert_eq("{got[i]}", "{want[i]}")
+            assert((want[i] - near[i]).abs() < 0.1)
+        for g in 1..3
+            tasks := [
+                att_task(q, a, n, k, g, nh, nkv, hd, att_plain(hd))
+                for k in 0..att_tasks(a, nh, nkv, g)
+            ].flatten()
+            for i in 0..want.len()
+                assert_eq("{tasks[i]}", "{want[i]}")
+    mut m := test_model32(128, 2, 2, 1, 128, 96)
+    m.kv_i8 = true
+    m.kv8 = KV8_Q8
+    toks := [5 + (7 * t) % 90 for t in 0..40]
+    mut c1 := new_cache(m)
+    mut alone := List[List[float]]()
+    for t in toks
+        alone.push(step_hidden(m, mut c1, t))
+    mut c2 := new_cache(m)
+    block := prefill_hidden(m, mut c2, toks)
+    for t in 0..toks.len()
+        assert(same_bits(block[t], alone[t]))
+    for li in 0..m.cfg.n_layers
+        for j in 0..c1.kv[li].len()
+            assert_eq(c1.kv[li][j].ki, c2.kv[li][j].ki)
+            assert_eq(c1.kv[li][j].vi, c2.kv[li][j].vi)
+    for cut in [21, 9]
+        mut c4 := sealed(c1)
+        truncate(mut c4, cut)
+        x := step_hidden(m, mut c4, 77)
+        mut c5 := new_cache(m)
+        _ := prefill_hidden(m, mut c5, toks[0..cut])
+        assert(same_bits(x, step_hidden(m, mut c5, 77)))
+    kv8_fits(KV8_Q8, 64) else
+        assert(false)
+    kv8_fits(KV8_KF16, 24) else
+        assert(false)
+    mut refused := false
+    kv8_fits(KV8_Q8, 24) else err
+        refused = err.msg.contains("multiple of 32")
+    assert(refused)
