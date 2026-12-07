@@ -1,0 +1,161 @@
+# Gemma 4's dense decoders (E2B, E4B) as llama.cpp's `gemma4` graph runs them
+# (src/models/gemma4.cpp): sliding-window layers with heads of
+# `key_length_swa` features rotated at `rope.freq_base_swa`, global layers
+# with wider heads rotated by `rope_freqs` (proportional RoPE), keys and
+# values normed (values without a weight), attention unscaled, GeGLU of a
+# width per layer, a per-layer input as Gemma 3n's (gemma3n.ail: a row of
+# `per_layer_token_embd` and a projection of the embedding, gated by the
+# layer's output) and a scalar on each layer's output. The last
+# `shared_kv_layers` layers attend over the keys and values of the last
+# layer of their kind before them. A token runs alone (`g4_step`).
+
+pub struct G4Layer
+    hd int
+    inp_gate QLin
+    proj QLin
+    post_norm List[float]
+    ## `layer_output_scale`, 1.0 for none.
+    out_scale float
+
+pub struct G4
+    layers List[G4Layer]
+    pl_embd QLin
+    pl_proj QLin
+    pl_norm List[float]
+    pl int
+    ## The first layer that keeps no keys and values of its own.
+    kv_from int
+    ## The sliding-window layers' rotation frequencies (their own width).
+    inv_swa List[float]
+
+## Whether `m` is Gemma 4.
+fn is_g4(m Model) bool
+    if g := m.g4
+        return g.pl >= 0
+    false
+
+## The layer whose keys and values layer `li` attends over.
+fn g4_kv_layer(m Model, g G4, li int) int
+    if li < g.kv_from
+        return li
+    g.kv_from - (if m.layers[li].swa then 2 else 1)
+
+## The `nh` heads of `hd` of `v`, each through RMSNorm with `w` (none for
+## an empty `w`).
+fn heads_norm(v List[float], nh int, hd int, w List[float], eps float) List[float]
+    mut out := List[float]()
+    for h in 0..nh
+        x := v[h * hd..(h + 1) * hd]
+        y := if w.is_empty() then rms_plain(x, eps) else rms(x, w, eps)
+        out.extend(y)
+    out
+
+## Feeds token `tok` at position `c.pos` through Gemma 4 and returns its
+## last hidden state.
+fn g4_step(m Model, g G4, mut c Cache, tok int) List[float]
+    cfg := m.cfg
+    dim := cfg.dim
+    eps := cfg.eps
+    pos := c.pos
+    p := pos.to_float()
+    cs := [(p * f).cos() for f in m.inv_freq]
+    sn := [(p * f).sin() for f in m.inv_freq]
+    cw := [(p * f).cos() for f in g.inv_swa]
+    sw := [(p * f).sin() for f in g.inv_swa]
+    mut x := embed_row(m, tok)
+    # The per-layer inputs, as Gemma 3n's.
+    pl := g.pl
+    mut pli := List[List[float]]()
+    if pl > 0
+        rs := pl.to_float().sqrt()
+        row := dequant_row(m.d, g.pl_embd, m.bf, tok)
+        ps := 1.0 / dim.to_float().sqrt()
+        proj := [v * ps for v in matvec(m.d, g.pl_proj, m.bf, x)]
+        is2 := 1.0 / 2.0.sqrt()
+        for li in 0..cfg.n_layers
+            pn := rms(proj[li * pl..(li + 1) * pl], g.pl_norm, eps)
+            pli.push([(pn[j] + row[li * pl + j] * rs) * is2 for j in 0..pl])
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        gl := g.layers[li]
+        hd := gl.hd
+        lc := if l.swa then cw else cs
+        ls := if l.swa then sw else sn
+        h := rms(x, l.ln1, eps)
+        mut q := heads_norm(matvec(m.d, l.q, m.bf, h), cfg.n_heads, hd, l.qn, eps)
+        rope_part(mut q, cfg.n_heads, hd, hd, lc, ls)
+        src := g4_kv_layer(m, g, li)
+        if src == li
+            kv := matvecs(m.d, [l.k, l.v], m.bf, h)
+            mut k := heads_norm(kv[0], cfg.n_kv, hd, l.kn, eps)
+            rope_part(mut k, cfg.n_kv, hd, hd, lc, ls)
+            v := heads_norm(kv[1], cfg.n_kv, hd, [], eps)
+            if m.kv_i8
+                i8_push_all(mut c.kv[li], [k], [v], cfg.n_kv, hd, m.kv8)
+            else
+                kv_push(mut c.kv[li], k, v, cfg.n_kv * hd, m.kv_f16)
+        att := attention_ao(
+            q,
+            c.kv[src],
+            pos + 1,
+            cfg.n_heads,
+            cfg.n_kv,
+            hd,
+            att_opt(cfg, l, pos + 1),
+        )
+        o := rms(matvec(m.d, l.o, m.bf, att), l.post1, eps)
+        ao := [o[i] + x[i] for i in 0..dim]
+        h2 := rms(ao, l.ln2, eps)
+        gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
+        a := [gelu_tanh(gu[0][i]) * gu[1][i] for i in 0..gu[0].len()]
+        dn := rms(matvec(m.d, l.down, m.bf, a), l.post2, eps)
+        mut y := [dn[i] + ao[i] for i in 0..dim]
+        if pl > 0
+            gt := matvec(m.d, gl.inp_gate, m.bf, y)
+            gp := [gelu_tanh(gt[j]) * pli[li][j] for j in 0..pl]
+            pp := rms(matvec(m.d, gl.proj, m.bf, gp), gl.post_norm, eps)
+            y = [y[i] + pp[i] for i in 0..dim]
+        if gl.out_scale != 1.0
+            y = [v * gl.out_scale for v in y]
+        x = y
+    c.pos += 1
+    x
+
+## Gemma 4's own tensors and shapes of a GGUF file (`load_gguf` reads the
+## rest as for other models).
+fn gload_g4(d bytes, g Gguf, n_layers int, swa List[bool]) G4 ! Fail
+    hd_full := meta_int(g, "gemma4.attention.key_length")?
+    hd_swa := if v := g.meta.get("gemma4.attention.key_length_swa") then v.i else hd_full
+    nr_swa := if v := g.meta.get("gemma4.rope.dimension_count_swa") then v.i else hd_swa
+    if nr_swa != hd_swa
+        return Fail(msg: "gemma4: a partial rotation of the sliding-window heads is not supported yet")
+    shared := if v := g.meta.get("gemma4.attention.shared_kv_layers") then v.i else 0
+    base := meta_float(g, "gemma4.rope.freq_base_swa", 10000.0)
+    has_pl := g.tensors.contains("per_layer_token_embd.weight")
+    pl_norm := if has_pl then gvec(d, g, "per_layer_proj_norm.weight")? else List[float]()
+    mut ls := List[G4Layer]()
+    for i in 0..n_layers
+        p := "blk.{i}"
+        mut sc := 1.0
+        if g.tensors.contains("{p}.layer_output_scale.weight")
+            sc = gvec(d, g, "{p}.layer_output_scale.weight")?[0]
+        if g.tensors.contains("{p}.ffn_gate_inp.weight")
+            return Fail(msg: "gemma4: mixture-of-experts layers are not supported yet")
+        e := glin(d, g, "{p}.attn_q")?
+        ls.push(G4Layer(
+            hd: if swa[i] then hd_swa else hd_full,
+            inp_gate: if has_pl then glin(d, g, "{p}.inp_gate")? else e,
+            proj: if has_pl then glin(d, g, "{p}.proj")? else e,
+            post_norm: if has_pl then gvec(d, g, "{p}.post_norm.weight")? else List[float](),
+            out_scale: sc,
+        ))
+    e0 := glin(d, g, "token_embd")?
+    G4(
+        layers: ls,
+        pl_embd: if has_pl then glin(d, g, "per_layer_token_embd")? else e0,
+        pl_proj: if has_pl then glin(d, g, "per_layer_model_proj")? else e0,
+        pl_norm: pl_norm,
+        pl: pl_norm.len(),
+        kv_from: n_layers - shared,
+        inv_swa: [1.0 / base.pow(2.0 * i.to_float() / nr_swa.to_float()) for i in 0..nr_swa / 2],
+    )

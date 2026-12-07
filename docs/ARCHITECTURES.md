@@ -15,11 +15,17 @@ Q8_0 on the integer kernels; F32, F16, BF16, Q4_1, Q5_1, MXFP4 and Q5_0 experts 
 rows (kernels asked for in kksimp/ail#2270). Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, shared experts;
 DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, not the absorbed
-`attn_k_b` form yet.
+`attn_k_b` form yet. The vision-language decoders (`qwen2vl`, `qwen3vl`, `hunyuan_vl`) run as
+text decoders from their GGUF without the mmproj file: llama.cpp gives a text token the M-RoPE
+positions [p, p, p, 0], so the frequency pairs of the fourth section stay put and the others turn
+as plain rotation does (`mrope_rotates` in `src/llm/gguf_model.ail`). Gemma 3n (`src/llm/gemma3n.ail`)
+runs its AltUp streams, LAuReL, per-layer inputs, activation sparsity and shared keys and values
+one token at a time. Gemma 4's tokenizer (`tokenizer.ggml.model` `gemma4`: BPE over raw UTF-8
+with U+2581 for spaces) gives llama.cpp's ids.
 
-## Runs (47)
+## Runs (51)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`
 
 ## Encoders and embedding models, no text generation (15)
 
@@ -41,9 +47,9 @@ DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, n
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
-## Other decoders, not yet (65)
+## Other decoders, not yet (61)
 
-`deci`, `gptj`, `qwen2vl`, `sensenova_u1`, `flint`, `qwen3vl`, `qwen35`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `plamo3`, `minicpm3`, `gemma3n`, `gemma4`, `gemma4-assistant`, `maple`, `muse-glimmer`, `muse-spark`, `openelm`, `deepseek2-ocr`, `xing4_0`, `chatglm`, `glm-dsa`, `bitnet`, `jais2`, `metis16`, `graniteswitch`, `granite_swa`, `chameleon`, `plm`, `dots3note`, `laguna`, `hunyuan_vl`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `lfm3`, `zaya1`, `apertus`, `hrm_text`, `limite`, `cogvlm`, `eagle3`, `dflash`, `paddleocr`, `mimo2`, `step35`, `spark2_5`, `maincoder`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `mellum`, `nanbeige`, `tiny-voca`, `k2-horizon`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`, `domynedge`
+`deci`, `gptj`, `sensenova_u1`, `flint`, `qwen35`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `plamo3`, `minicpm3`, `gemma4`, `gemma4-assistant`, `maple`, `muse-glimmer`, `muse-spark`, `openelm`, `deepseek2-ocr`, `xing4_0`, `chatglm`, `glm-dsa`, `bitnet`, `jais2`, `metis16`, `graniteswitch`, `granite_swa`, `chameleon`, `plm`, `dots3note`, `laguna`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `lfm3`, `zaya1`, `apertus`, `hrm_text`, `limite`, `cogvlm`, `eagle3`, `dflash`, `paddleocr`, `mimo2`, `step35`, `spark2_5`, `maincoder`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `mellum`, `nanbeige`, `tiny-voca`, `k2-horizon`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`, `domynedge`
 
 ## Checked on the PC
 
@@ -84,3 +90,12 @@ DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, n
 Pythia (`gptneox`) matches exactly with `--kv f64`; with the default cache it leaves the
 reference only at near ties (`F16_REL` in `tools/check.py`), where llama.cpp's own f32-cache
 run picks the other token too.
+
+## Checked in the cloud
+
+On a shared 4-core x86-64 container, against `tools/ref/gguf_ref.py` with `tools/check.py`
+(ids against `llama-tokenize`), and the first greedy tokens of "The capital of France is"
+against llama.cpp's (one thread).
+
+| model | architecture | weights | result |
+|---|---|---|---|

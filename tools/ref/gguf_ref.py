@@ -196,7 +196,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek2-ocr", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "gemma3n": 5, "olmo2": 4, "exaone4": 4, "cohere2": 4}
+SWA_PATTERN = {"gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "gemma3n": 5, "gemma4": 5, "olmo2": 4, "exaone4": 4, "cohere2": 4}
 LN_ARCHS = {"jais", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
@@ -687,9 +687,13 @@ def main():
     path, ids = sys.argv[1], [int(x) for x in sys.argv[2].split()]
     n = int(sys.argv[3]) if len(sys.argv) > 3 else 16
     print("prompt_ids", " ".join(map(str, ids)))
-    if read_gguf(path)[1]["general.architecture"] == "gemma3n":
+    arch = read_gguf(path)[1]["general.architecture"]
+    if arch == "gemma3n":
         from gemma3n_ref import G3nModel
         m = G3nModel(path)
+    elif arch == "gemma4":
+        from gemma4_ref import G4Model
+        m = G4Model(path)
     else:
         m = GModel(path)
     logits = None
