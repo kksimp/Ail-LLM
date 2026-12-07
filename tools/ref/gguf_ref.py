@@ -656,7 +656,12 @@ def main():
     path, ids = sys.argv[1], [int(x) for x in sys.argv[2].split()]
     n = int(sys.argv[3]) if len(sys.argv) > 3 else 16
     print("prompt_ids", " ".join(map(str, ids)))
-    m = GModel(path)
+    arch = read_gguf(path)[1]["general.architecture"]
+    if arch in ("rwkv6", "rwkv7"):
+        from rwkv_ref import RwkvModel
+        m = RwkvModel(path)
+    else:
+        m = GModel(path)
     logits = None
     for pos, tok in enumerate(ids):
         logits = m.step(tok, pos)
