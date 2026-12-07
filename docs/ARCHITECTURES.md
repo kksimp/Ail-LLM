@@ -11,19 +11,29 @@ and `stdh` run a GGUF file of Q4_K and Q6_K matrices in llama.cpp's rotation ord
 Mistral, SmolLM2, Falcon 3) or with an embedding scale, the q and k rows put in Hugging
 Face's order at upload. Files that scale their rotation frequencies (Llama 3's
 `rope_freqs`, YaRN) stay on the CPU until std.gpu.token takes them (kksimp/ail#2293). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
-Q8_0 on the integer kernels; F32, F16, BF16, Q4_1, Q5_1, MXFP4 and Q5_0 experts by dequantized
+Q8_0 on the integer kernels (TQ1_0 and TQ2_0 too, made Q4_0 at load); F32, F16, BF16, Q4_1, Q5_1, MXFP4 and Q5_0 experts by dequantized
 rows (kernels asked for in kksimp/ail#2270). Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, shared experts;
 DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, not the absorbed
 `attn_k_b` form yet.
 
-## Runs (48)
+## Runs (57)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `t5`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `t5`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
 and relative position buckets; on the CPU, greedy or sampled, not the server yet.
+
+Layers of their own sizes (`src/llm/vheads.ail`): OpenELM's and DeciLM's per-layer
+`head_count` and `head_count_kv` arrays and per-layer `feed_forward_length`, every layer run
+with the most query heads any has (the KV heads repeated, the missing heads zeros, cut
+before the output projection). BitNet's ternary TQ2_0 and TQ1_0 matrices (`src/llm/bitnet.ail`)
+become Q4_0 at load, value for value, and run on its kernels; its `attn_sub_norm` and
+`ffn_sub_norm` come before the output and down projections. Nanbeige's
+`num_loops` (`src/llm/nanbeige.ail`) runs the layers again, the final norm between loops;
+Apertus's xIELU (`src/llm/apertus.ail`) takes its four numbers per layer from the file.
+`gptj` stays out: llama.cpp names it but has no graph to compare with.
 
 ## Embeddings (6)
 
@@ -54,9 +64,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
-## Other decoders, not yet (65)
+## Other decoders, not yet (56)
 
-`deci`, `gptj`, `qwen2vl`, `sensenova_u1`, `flint`, `qwen3vl`, `qwen35`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `plamo3`, `minicpm3`, `gemma3n`, `gemma4`, `gemma4-assistant`, `maple`, `muse-glimmer`, `muse-spark`, `openelm`, `deepseek2-ocr`, `xing4_0`, `chatglm`, `glm-dsa`, `bitnet`, `jais2`, `metis16`, `graniteswitch`, `granite_swa`, `chameleon`, `plm`, `dots3note`, `laguna`, `hunyuan_vl`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `lfm3`, `zaya1`, `apertus`, `hrm_text`, `limite`, `cogvlm`, `eagle3`, `dflash`, `paddleocr`, `mimo2`, `step35`, `spark2_5`, `maincoder`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `mellum`, `nanbeige`, `tiny-voca`, `k2-horizon`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`, `domynedge`
+`gptj`, `qwen2vl`, `sensenova_u1`, `flint`, `qwen3vl`, `qwen35`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `plamo3`, `gemma3n`, `gemma4`, `gemma4-assistant`, `maple`, `muse-glimmer`, `muse-spark`, `deepseek2-ocr`, `xing4_0`, `glm-dsa`, `metis16`, `graniteswitch`, `granite_swa`, `chameleon`, `dots3note`, `laguna`, `hunyuan_vl`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `lfm3`, `zaya1`, `hrm_text`, `limite`, `cogvlm`, `eagle3`, `dflash`, `paddleocr`, `mimo2`, `step35`, `spark2_5`, `maincoder`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `mellum`, `tiny-voca`, `k2-horizon`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`, `domynedge`
 
 ## Checked on the PC
 

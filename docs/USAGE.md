@@ -599,7 +599,10 @@ box, a 36-token prompt) and an MLX 4-bit directory:
 | MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 19 tok/s | - |
 
 `tools/check.sh` gives "all match" for all these files: every greedy token equals the NumPy
-reference's, which dequantizes each tensor as its format defines it.
+reference's, which dequantizes each tensor as its format defines it. The reference keeps
+each matrix dequantized to float32 under `build/refcache`; `REF_CACHE=0` keeps them in
+memory instead, and `REF_CACHE=lazy` keeps none and dequantizes the rows again at every
+product (slow, little memory and disk, for files whose float32 copy fits neither).
 
 ## Encoder-decoder models (T5)
 
