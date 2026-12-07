@@ -54,7 +54,7 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         "Q5_1" => FMT_Q5_1
         "MXFP4" => FMT_MXFP4
         "Q5_0" => FMT_Q5_0
-        _ => return Fail(msg: "{name}.weight: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4 and Q2_K to Q6_K are)")
+        _ => return Fail(msg: "{name}.weight: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, IQ4_NL matrices and Q2_K to Q6_K are)")
     per := if is_kfmt(fmt) then 256 else (if fmt == FMT_F16 or fmt == FMT_F32 or fmt == FMT_BF16 then 1 else GBLOCK)
     # A 3-D tensor (the experts of a mixture, moe.ail) is a matrix of all
     # its experts' rows, one expert after the other.
@@ -344,6 +344,29 @@ fn q5_0_as_q8_0(d bytes, t TensorInfo) List[u8]
             out.push(((q - 16) & 255).to_u8())
     out
 
+## An IQ4_NL matrix as Q8_0, value for value. An IQ4_NL block is Q4_0's
+## shape (a half-precision `d` and 16 bytes of nibbles, weight `j < 16` the
+## low nibble of byte `j`, weight `j + 16` its high nibble), each nibble an
+## index into llama.cpp's `kvalues_iq4nl`, the weight `d` times that value; a
+## Q8_0 block of the same `d` holds the value as an `i8`.
+fn iq4_nl_as_q8_0(d bytes, t TensorInfo) List[u8]
+    mut out := List[u8]()
+    for b in 0..t.nbytes / 18
+        at := t.off + b * 18
+        out.push(d.u8(at).to_u8())
+        out.push(d.u8(at + 1).to_u8())
+        for j in 0..32
+            nib := (d.u8(at + 2 + j % 16) >> (4 * (j / 16))) & 15
+            out.push((IQ4_NL_VALUES[nib] & 255).to_u8())
+    out
+
+## llama.cpp's `kvalues_iq4nl`: the 16 values an IQ4_NL nibble stands for.
+IQ4_NL_VALUES := [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+
+## The formats `widen_gguf` turns into Q8_0 (2-D matrices only).
+fn widens(t TensorInfo) bool
+    (t.dtype == "Q5_0" or t.dtype == "IQ4_NL") and t.shape.len() == 2
+
 ## `ps` as one `bytes`, joined in pairs: about log2 of the count copies of
 ## each byte.
 fn join_pairs(ps List[bytes]) bytes
@@ -358,8 +381,8 @@ fn join_pairs(ps List[bytes]) bytes
     cur[0]
 
 ## The file's bytes and header with the matrices of a format the kernels
-## lack turned into one they have, value for value: each Q5_0 matrix as
-## Q8_0 (experts stay Q5_0: `FMT_Q5_0`). With none the file stays mapped as
+## lack turned into one they have, value for value: each Q5_0 and IQ4_NL
+## matrix as Q8_0 (Q5_0 experts stay Q5_0: `FMT_Q5_0`). With none the file stays mapped as
 ## it is. With any, the header and every tensor are copied into one buffer,
 ## each tensor at a multiple of 32 and the Q5_0 ones widened in their place,
 ## so the Q5_0 originals are not kept beside their copies: the buffer is the
@@ -367,7 +390,7 @@ fn join_pairs(ps List[bytes]) bytes
 ## `WIDEN_BATCH` tensors at a time on the cores, each batch's copies freed
 ## once pushed, so the peak is about twice the buffer.
 fn widen_gguf(d bytes, g Gguf)(bytes, Gguf)
-    wide := {n for n in g.names if g.tensors[n].dtype == "Q5_0" and g.tensors[n].shape.len() == 2}
+    wide := {n for n in g.names if widens(g.tensors[n])}
     if wide.is_empty()
         return (d, g)
     order := g.names.sorted(by: |n| g.tensors[n].off)
@@ -421,7 +444,9 @@ WIDEN_BATCH := 16
 ## Tensor `t` of `d` widened to Q8_0 where `wide`, else nothing (`widen_gguf`
 ## copies it from the file).
 fn widen_part(d bytes, t TensorInfo, wide bool) bytes
-    if wide then bytes.from_list(q5_0_as_q8_0(d, t)) else b""
+    if not wide
+        return b""
+    bytes.from_list(if t.dtype == "IQ4_NL" then iq4_nl_as_q8_0(d, t) else q5_0_as_q8_0(d, t))
 
 ## Maps the GGUF file at `path`. Nothing is copied but the norms and biases
 ## (and the file, when `widen_gguf` adds to it). Its config comes from the
@@ -811,3 +836,24 @@ pub fn load_gguf(path str) Model ! Fail
     w := dq_row(d, test_glin(0, 1, 32, FMT_Q5_0, 0, 0), 0)
     for j in 0..32
         assert_eq(w[j], q8.i8(2 + j).to_float())
+
+@test fn iq4_nl_loads_as_q8_0_value_for_value()
+    # d = 1.0 (0x3c00), nibbles 0..15 low and 15..0 high: weight j < 16 is
+    # kvalues_iq4nl[j], weight j + 16 is kvalues_iq4nl[15 - j].
+    mut raw := [(0x00).to_u8(), (0x3c).to_u8()]
+    for j in 0..16
+        raw.push((j | ((15 - j) << 4)).to_u8())
+    d := bytes.from_list(raw)
+    q8 := bytes.from_list(iq4_nl_as_q8_0(d, TensorInfo(
+        dtype: "IQ4_NL",
+        shape: [32, 1],
+        off: 0,
+        nbytes: 18,
+    )))
+    assert_eq(q8.len(), 34)
+    assert_eq(q8.u16_le(0), 0x3c00)
+    assert_eq(q8.i8(2), -127)
+    assert_eq(q8.i8(2 + 8), 1)
+    assert_eq(q8.i8(2 + 15), 113)
+    assert_eq(q8.i8(2 + 16), 113)
+    assert_eq(q8.i8(2 + 31), -127)

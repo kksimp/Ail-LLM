@@ -5,7 +5,7 @@ float32 as the format defines it, then the same forward pass in float64.
     gguf_ref.py FILE.gguf "ID ID ..." [N]
 
 The prompt is given as token ids (`ail-llm tokenize FILE.gguf PROMPT_FILE`);
-the output has ref.py's lines. Formats: F32, F16, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K.
+the output has ref.py's lines. Formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, MXFP4, IQ4_NL.
 """
 import os
 import struct
@@ -16,8 +16,8 @@ import numpy as np
 from ref import Model
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 30: "BF16", 39: "MXFP4"}
-BLOCK = {"MXFP4": (32, 17), "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 30: "BF16", 39: "MXFP4"}
+BLOCK = {"MXFP4": (32, 17), "IQ4_NL": (32, 18), "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
          "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176)}
 
 
@@ -100,6 +100,12 @@ def dequant(data, info):
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
         q = np.concatenate([b[:, 2:] & 15, b[:, 2:] >> 4], axis=1).astype(np.float32) - 8.0
         return (q * d).reshape(shape)
+    if kind == "IQ4_NL":
+        # Q4_0's layout, each nibble an index into llama.cpp's kvalues_iq4nl.
+        kv = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
+        d = b[:, :2].copy().view(np.float16).astype(np.float32)
+        q = np.concatenate([b[:, 2:] & 15, b[:, 2:] >> 4], axis=1)
+        return (kv[q] * d).reshape(shape)
     if kind == "MXFP4":
         # An E8M0 exponent e, 16 bytes of nibbles; weight kvalues[nibble] * 2^(e - 128).
         kv = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=np.float64)
