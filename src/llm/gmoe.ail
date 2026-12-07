@@ -400,17 +400,23 @@ fn xsums(q QLin, out gpu.Buffer, p GPack, nb int) List[int]
 
 ## The finished rows of `q` from its block sums `s`, plus its bias.
 fn xfold_out(m Model, q QLin, s List[int], p GPack) List[float]
-    tw := xlanes(p)
-    mut ys := List[float]()
-    if q.fmt == FMT_Q6_K or q.fmt == FMT_Q3_K
-        xfold16(mut ys, m.d, m.bf, q, s, p, tw)
-    elif is_kfmt(q.fmt)
-        xfold4k(mut ys, m.d, m.bf, q, s, p, tw)
-    else
-        xfold32(mut ys, m.d, m.bf, q, s, p, tw)
+    ys := xfold_rows(m.d, m.bf, q, s, p)
     if q.bias.is_empty()
         return ys
     [ys[r] + q.bias[r] for r in 0..ys.len()]
+
+## The rows of `q` (in `d`) folded from its block sums `s`, as the CPU's
+## `gfmt_rows` folds them.
+fn xfold_rows(d bytes, bf List[float], q QLin, s List[int], p GPack) List[float]
+    tw := xlanes(p)
+    mut ys := List[float]()
+    if q.fmt == FMT_Q6_K or q.fmt == FMT_Q3_K
+        xfold16(mut ys, d, bf, q, s, p, tw)
+    elif is_kfmt(q.fmt)
+        xfold4k(mut ys, d, bf, q, s, p, tw)
+    else
+        xfold32(mut ys, d, bf, q, s, p, tw)
+    ys
 
 ## `grows`' fold of Q4_0 and Q8_0 rows from the sums `s` (`tw` lanes, plane
 ## `p` in lane `p`).
@@ -616,3 +622,66 @@ pub fn bench_xmoe(m Model, reps int) List[str]
         same := [t for t in 0..nt].all(|t| same_bits(got[t], want[t]))
         lines.push("mixture layer MLP, {nt} token(s), {mo.used} of {mo.n} experts: CPU {tc / 1000} us, experts on the GPU {tg / 1000} us ({tc.to_float() / tg.max(1).to_float():.2}x); same bits: {if same then "yes" else "NO"}")
     lines
+
+## A matrix of `rows` rows of `cols` in format `fmt` with made-up blocks, every
+## half-precision `d` and `dmin` set to a small finite number.
+fn xtest_matrix(fmt int, rows int, cols int)(bytes, QLin)
+    kf := is_kfmt(fmt)
+    bs := if kf then kblock_bytes(fmt) else gblock_bytes(fmt)
+    nb := if kf then cols / 256 else cols / GBLOCK
+    mut raw := [((k * 131 + k / 7 * 17 + fmt * 29) % 256).to_u8() for k in 0..rows * nb * bs]
+    dat := if fmt == FMT_Q6_K
+        or fmt == FMT_Q3_K then bs - 2 elif fmt == FMT_Q2_K then Q2K_BLOCK - 4 else 0
+    for b in 0..rows * nb
+        at := b * bs + dat
+        raw[at] = ((b * 37) % 256).to_u8()
+        raw[at + 1] = (0x20 + b % 8).to_u8()
+        if fmt == FMT_Q4_K or fmt == FMT_Q5_K or fmt == FMT_Q2_K
+            raw[at + 2] = ((b * 11) % 256).to_u8()
+            raw[at + 3] = (0x1c + b % 4).to_u8()
+    q := QLin(
+        woff: 0,
+        soff: 0,
+        boff: 0,
+        rows: rows,
+        cols: cols,
+        bits: if fmt == FMT_Q8_0 then 8 else 4,
+        group: ggroup(fmt),
+        bias: [],
+        accel: false,
+        act8: false,
+        act16: 0,
+        tasks: 0,
+        fmt: fmt,
+        aux: [],
+    )
+    (bytes.from_list(raw), q)
+
+## The folds of `xfold_out` from the block kernels' sums (the device's layout,
+## made here by the CPU's `block_*`) are the CPU's rows bit for bit, in every
+## format and both activation modes: what `--gpu-moe` reads back.
+@test fn xfold_equals_the_cpu_rows()
+    bf := f16_table()
+    for fmt in [FMT_Q4_0, FMT_Q8_0, FMT_Q4_K, FMT_Q5_K, FMT_Q6_K, FMT_Q3_K, FMT_Q2_K]
+        for act8 in [false, true]
+            d, q0 := xtest_matrix(fmt, 5, 512)
+            mut q := q0
+            q.act8 = act8
+            x := [(0.37 * i.to_float()).sin() * (1.0 + (i % 7).to_float()) for i in 0..512]
+            p := gpack(x, q)
+            want := matvec(d, q, bf, x)
+            kf := is_kfmt(fmt)
+            nb := if kf then 512 / 256 else 512 / GBLOCK
+            mut s := List[int]()
+            gk_call(
+                mut s,
+                d,
+                q,
+                p.xt,
+                nb,
+                if kf then kblock_bytes(fmt) else gblock_bytes(fmt),
+                0,
+                q.rows,
+            )
+            got := xfold_rows(d, bf, q, s, p)
+            assert(same_bits(got, want), "{fmt_name(fmt)} act8 {act8}")
