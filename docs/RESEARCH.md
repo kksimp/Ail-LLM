@@ -901,3 +901,43 @@ At seed 29h the same forms decoded at 13.4 and 18.9 tok/s and fed prompts a toke
 The `kernels --gpu-token` lines did not finish there: AIL 30a breaks the CPU's parallel
 tasks on macOS arm64 (kksimp/ail issue 1914), and that command compares with the CPU.
 
+
+## Decode attention: work-bound on x86-64, a KV head's heads a call (2026-12-07)
+
+One layer's decode attention of the 1.5B coder model (12 query heads, 2 KV heads, head size 128, half-precision
+cache), `ail-llm stages MODEL --act 8 --att N 30`, x86-64 cloud box (Xeon 2.1 GHz, 4 cores shared with three other
+jobs, load 4 to 7), microseconds, least of 30 (one thread: three runs agree within 3%):
+
+| positions | heads one a call (before) | a KV head's six a call, AIL definitions | the same, x86-64 kernels for two heads | `attention`, 1 thread, before | after |
+|---|---|---|---|---|---|
+| 64 | 41 | - | - | 37 | 32 |
+| 256 | 153 | 146 | 130 | 160 | 132 |
+| 1,024 | 623 | - | 529 | 628 | 538 |
+| 2,048 | 1,277-1,311 | 1,081 | 1,028 | 1,288-1,323 | 1,075-1,102 |
+
+Parts at 2,048 positions, six heads a call: scores 436, their layout by head 53, softmax 123, mix 453 (heads one a
+call: scores 592, softmax 115, mix 562). The cost is linear in the positions from 64 up (0.53 us a position for 12
+heads at every length), so attention is not call-bound here: it is the arithmetic. `dot_f16_le`'s definition sums
+doubles in 16 partial sums with no fused multiply-add, so AVX2 does a multiply and an add per 4 products, on the two
+ports that do both, and the widening of the halves (`vcvtph2ps`, `vcvtps2pd`) takes a share of the same ports. The
+scores run at 7.2 G products a second (3.4 a cycle at 2.1 GHz) against a ceiling of 4 a cycle; sharing the widening
+between two heads is what moved it (kksimp/ail `rt.vec_scores2h` and `rt.vec_mix16h2` on x86-64, which ARM64
+already had). More heads a widened key would save one widening uop in five: about 7% of the scores.
+
+What changed here: `attention` from 128 positions runs `att_split`: on one thread a KV head's heads a call
+(`heads16`), on more three pool passes over units of two heads of one KV head, cut so each pass has two tasks a
+thread at least: the scores over chunks of the blocks, the softmax of each unit, and the mix over chunks of the
+features (each output number is still its own sum over the blocks in order). `AIL_LLM_ATT=heads` keeps the earlier
+task a head, to compare. Same bits: the test `attention_kernels_match_head_out` (now with `att_split` on 1 to 5
+threads, head sizes 24 and 32), `samebits` on 1, 3 and 4 threads, and 48 greedy tokens after a 300-token prompt
+identical on 1 and 4 threads before and after.
+
+On 2 and 4 threads the box was too busy to time (the same run moved by 1.7 times); both forms read 700 to 1,300 us at
+2,048 positions. The split's total work is the six-heads-a-call work (17% less than a head a task), so the gain on
+the PC and the Mac is to be measured there with `AIL_LLM_ATT=heads` against the default.
+
+llama.cpp (CPU, AVX2 build without VNNI, `llama-bench -p 0 -n 16 -t 1`) on the same box: 5.66, 5.47, 5.05 tok/s at
+depths 256, 1,024 and 2,048 without flash attention, 5.59, 5.37, 4.96 with it: its decode grows by about 22 ms a
+token from 256 to 2,048 positions, ours by about 27 ms after (32 ms before) on one thread: llama.cpp's f32
+multiply-adds do 8 products an instruction where `dot_f16_le` does 4 multiplies and 4 adds. Closing the rest needs
+a different definition of the sum (f32 or fused), which changes the logits, so it is not done here.

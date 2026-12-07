@@ -1,4 +1,5 @@
 use std.env
+use std.task
 use std.time
 # The decoder: pre-norm attention with grouped KV heads and rotary positions,
 # then a SwiGLU MLP, layer after layer; tied or separate output head. What
@@ -1408,8 +1409,169 @@ fn attention_ao(
             rep := nh / nkv
             return [heads16(q, bs, n, g * rep, rep, rep, nkv, hd, ao) for g in 0..nkv].flatten()
         return [att_task(q, bs, n, k, 1, nh, nkv, hd, ao) for k in 0..nh].flatten()
+    if att_split_on() and att_kernels(bs) and ao.sinks.is_empty()
+        return att_split(q, bs, n, nh, nkv, hd, ao, task.threads().max(1))
     g := STEP_TASK_HEADS
     [att_task(q, bs, n, k, g, nh, nkv, hd, ao) par for k in 0..att_tasks(bs, nh, nkv, g)].flatten()
+
+## A decode step's attention in three pool passes (`att_split`) rather than a
+## task a head; `AIL_LLM_ATT=heads` keeps `att_task`'s tasks of
+## `STEP_TASK_HEADS`, to compare. The two give the same bits.
+fn att_split_on() bool
+    (env.get("AIL_LLM_ATT") else "") != "heads"
+
+## The heads of a unit of `att_split`: up to two heads of one KV head (the
+## kernels widen each key and each row of values once for both).
+struct AttUnit
+    h0 int
+    cnt int
+
+fn att_units(nh int, nkv int) List[AttUnit]
+    rep := nh / nkv
+    mut us := List[AttUnit]()
+    for g in 0..nkv
+        mut p := 0
+        while p < rep
+            us.push(AttUnit(h0: g * rep + p, cnt: 2.min(rep - p)))
+            p += 2
+    us
+
+## The scores of unit `u` against blocks `j0..j1` (positions `0..n`), as
+## `scores_f16` pushes them block by block: each block's `cnt` rows of its
+## positions in turn.
+fn unit_scores(
+    q List[float],
+    bs List[ref KvBlock],
+    n int,
+    u AttUnit,
+    j0 int,
+    j1 int,
+    rep int,
+    nkv int,
+    hd int,
+    scale float,
+) List[float]
+    kvh := u.h0 / rep
+    mut sc := List[float]()
+    for j in j0..j1
+        sc.scores_f16(
+            q,
+            u.h0 * hd,
+            u.cnt,
+            bs[j].kh,
+            2 * kvh * hd,
+            2 * nkv * hd,
+            hd,
+            KV_BLOCK.min(n - j * KV_BLOCK),
+            scale,
+        )
+    sc
+
+## The weights of unit `u`, `cnt` rows of `w` (whole blocks): the chunks of
+## `unit_scores` (chunk `c` from block `cuts[c]`) laid out by head, padded with
+## minus infinity, shaped and through `softmax_rows`: `heads16`'s numbers.
+fn unit_weights(
+    parts List[List[float]],
+    cuts List[int],
+    n int,
+    u AttUnit,
+    w int,
+    ao AttOpt,
+) List[float]
+    mut sc := [-float.INF for _i in 0..u.cnt * w]
+    for c in 0..parts.len()
+        pc := parts[c]
+        mut o := 0
+        for j in cuts[c]..cuts[c + 1]
+            nj := KV_BLOCK.min(n - j * KV_BLOCK)
+            for r in 0..u.cnt
+                b := r * w + j * KV_BLOCK
+                for t in 0..nj
+                    sc[b + t] = pc[o + t]
+                o += nj
+    for r in 0..u.cnt
+        shape_scores(mut sc, r * w, n, ao, u.h0 + r)
+    sc.softmax_rows(w)
+    sc
+
+## Features `f0..f0 + fl` of unit `u`'s heads: its values weighted by `wt`,
+## head by head (`heads16`'s `mix_f16` on those rows of values only; each
+## number is its own sum over the blocks in order, so the same bits).
+fn unit_mix(
+    wt List[float],
+    bs List[ref KvBlock],
+    nb int,
+    u AttUnit,
+    f0 int,
+    fl int,
+    w int,
+    rep int,
+    hd int,
+) List[float]
+    kvh := u.h0 / rep
+    mut out := [0.0 for _i in 0..u.cnt * fl]
+    for j in 0..nb
+        out.mix_f16(wt, j * KV_BLOCK, w, u.cnt, bs[j].vh, (kvh * hd + f0) * VH_ROW, KV_BLOCK)
+    out
+
+## `heads16` for every head of a decode step on a half-precision cache, in
+## three passes of the pool so that every thread has work whatever the number
+## of heads: the scores of each unit (`att_units`) over chunks of the blocks,
+## the softmax of each unit, and the mix of each unit over chunks of the
+## features, cut for `th` threads. Same bits as `heads16` head by head.
+fn att_split(
+    q List[float],
+    bs List[ref KvBlock],
+    n int,
+    nh int,
+    nkv int,
+    hd int,
+    ao AttOpt,
+    th int,
+) List[float]
+    rep := nh / nkv
+    us := att_units(nh, nkv)
+    nu := us.len()
+    nb := (n + KV_BLOCK - 1) / KV_BLOCK
+    w := nb * KV_BLOCK
+    if th == 1
+        # One thread: a KV head's heads a call, each key and row read once for all of them.
+        return [heads16(q, bs, n, g * rep, rep, rep, nkv, hd, ao) for g in 0..nkv].flatten()
+    # Two tasks a thread at least in each pass, so a thread that falls behind
+    # leaves less to wait for.
+    want := (2 * th + nu - 1) / nu
+    nc := want.min(nb)
+    cuts := [c * nb / nc for c in 0..nc + 1]
+    parts := [
+        unit_scores(
+            q,
+            bs,
+            n,
+            us[k / nc],
+            cuts[k % nc],
+            cuts[k % nc + 1],
+            rep,
+            nkv,
+            hd,
+            ao.scale,
+        ) par
+        for k in 0..nu * nc
+    ]
+    wts := [unit_weights(parts[k * nc..(k + 1) * nc], cuts, n, us[k], w, ao) par for k in 0..nu]
+    mut nf := 1
+    while nf < want and hd % (8 * nf) == 0
+        nf *= 2
+    fl := hd / nf
+    outs := [
+        unit_mix(wts[k / nf], bs, nb, us[k / nf], k % nf * fl, fl, w, rep, hd) par
+        for k in 0..nu * nf
+    ]
+    mut out := List[float]()
+    for k in 0..nu
+        for r in 0..us[k].cnt
+            for f in 0..nf
+                out.extend(outs[k * nf + f][r * fl..(r + 1) * fl])
+    out
 
 ## Heads a task of a pass's attention (`layer_fwd_multi`): its tokens give
 ## the pool tasks enough.
@@ -2177,36 +2339,47 @@ pub fn bench_kernels(m Model, reps int, at int) List[str]
 ## lengths around a block, a cut last block whose later values stay, and both
 ## paths of `attention`. Bit for bit.
 @test fn attention_kernels_match_head_out()
-    hd := 24
-    for nkv in 1..3
-        for rep in 1..4
-            nh := nkv * rep
-            w := nkv * hd
-            q := [(0.31 * i.to_float()).sin() * 2.0 for i in 0..nh * hd]
-            mut bs := List[ref KvBlock]()
-            for t in 0..140
-                k := [(0.017 * (t * w + i).to_float()).cos() * 3.0 for i in 0..w]
-                v := [(0.023 * (t * w + i).to_float()).sin() - 0.25 for i in 0..w]
-                kv_push(mut bs, k, v, w, true)
-            for n in [1, 15, 16, 17, 33, 64, 129, 140]
+    for hd in [24, 32]
+        for nkv in 1..3
+            for rep in 1..4
+                nh := nkv * rep
+                w := nkv * hd
+                q := [(0.31 * i.to_float()).sin() * 2.0 for i in 0..nh * hd]
+                mut bs := List[ref KvBlock]()
+                for t in 0..140
+                    k := [(0.017 * (t * w + i).to_float()).cos() * 3.0 for i in 0..w]
+                    v := [(0.023 * (t * w + i).to_float()).sin() - 0.25 for i in 0..w]
+                    kv_push(mut bs, k, v, w, true)
+                for n in [1, 15, 16, 17, 33, 64, 129, 140]
+                    want := [
+                        head_out(q, bs, n, h, rep, nkv, hd, att_plain(hd))
+                        for h in 0..nh
+                    ].flatten()
+                    got := attention(q, bs, n, nh, nkv, hd)
+                    for i in 0..want.len()
+                        assert_eq("{got[i]}", "{want[i]}")
+                    for th in 1..6
+                        split := att_split(q, bs, n, nh, nkv, hd, att_plain(hd), th)
+                        for i in 0..want.len()
+                            assert_eq("{split[i]}", "{want[i]}")
+                    for g in 1..4
+                        tasks := [
+                            att_task(q, bs, n, k, g, nh, nkv, hd, att_plain(hd))
+                            for k in 0..att_tasks(bs, nh, nkv, g)
+                        ].flatten()
+                        for i in 0..want.len()
+                            assert_eq("{tasks[i]}", "{want[i]}")
+                # Cut to 37 positions: the last block keeps its later values.
+                mut cut := bs[0..3]
+                cut[2] = block_head(cut[2], 5, w)
                 want := [
-                    head_out(q, bs, n, h, rep, nkv, hd, att_plain(hd))
+                    head_out(q, cut, 37, h, rep, nkv, hd, att_plain(hd))
                     for h in 0..nh
                 ].flatten()
-                got := attention(q, bs, n, nh, nkv, hd)
+                got := attention(q, cut, 37, nh, nkv, hd)
                 for i in 0..want.len()
                     assert_eq("{got[i]}", "{want[i]}")
-                for g in 1..4
-                    tasks := [
-                        att_task(q, bs, n, k, g, nh, nkv, hd, att_plain(hd))
-                        for k in 0..att_tasks(bs, nh, nkv, g)
-                    ].flatten()
+                for th in [1, 3]
+                    split := att_split(q, cut, 37, nh, nkv, hd, att_plain(hd), th)
                     for i in 0..want.len()
-                        assert_eq("{tasks[i]}", "{want[i]}")
-            # Cut to 37 positions: the last block keeps its later values.
-            mut cut := bs[0..3]
-            cut[2] = block_head(cut[2], 5, w)
-            want := [head_out(q, cut, 37, h, rep, nkv, hd, att_plain(hd)) for h in 0..nh].flatten()
-            got := attention(q, cut, 37, nh, nkv, hd)
-            for i in 0..want.len()
-                assert_eq("{got[i]}", "{want[i]}")
+                        assert_eq("{split[i]}", "{want[i]}")
