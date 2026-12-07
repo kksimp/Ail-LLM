@@ -33,6 +33,10 @@ default on NVIDIA) or Vulkan (`$env:AIL_GPU='vulkan'`); `--gpu-token stdh` is th
 ```
 
 `run.sh` leaves `AIL_THREADS` alone: on macOS AIL's pool stays on the performance cores by itself.
+With neither `AIL_THREADS` nor `--threads` set, ail-llm caps the pool at the physical cores
+(`task.cores_physical()`) when a core runs two threads: a token is bound by memory bandwidth, and
+on a 5900X (12 cores, 24 threads, `--act 8`) 6 to 12 threads decoded 28 tok/s and 24 threads 21.
+`AIL_LLM_PHYSICAL=0` keeps every logical core.
 
 `--gpu-head exact` (also `serve ... --gpu-head exact`) runs the output head's 4-bit product
 on the GPU through AIL's own kernels only (`std.gpu`: the `block_u4i8` integer kernel and the
