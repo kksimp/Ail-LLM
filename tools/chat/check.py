@@ -232,6 +232,14 @@ def py_chat(meta, msgs):
     return out
 
 
+def free_port():
+    """A port no one listens on now (another llama-server on a fixed port would answer for its own model)."""
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 class Server:
     """llama.cpp's llama-server on one model, for its /apply-template."""
 
@@ -239,7 +247,8 @@ class Server:
         self.url = f"http://127.0.0.1:{port}"
         self.p = subprocess.Popen([exe, "-m", model, "--jinja", "--port", str(port), "-c", "512", "-ngl", "0"],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(240):
+        # LLAMA_SERVER_WAIT: half-seconds to wait for it to load (a big file on a busy machine).
+        for _ in range(int(os.environ.get("LLAMA_SERVER_WAIT", "240"))):
             if self.p.poll() is not None:
                 break
             try:
@@ -287,7 +296,7 @@ def main():
         srv = None
         if server_exe and model.endswith(".gguf"):
             try:
-                srv = Server(server_exe, model, 18080 + i)
+                srv = Server(server_exe, model, free_port())
             except RuntimeError:
                 # A model llama.cpp cannot load (an encoder-decoder, say) is compared with jinja2 only.
                 print(f"--  {os.path.basename(model)}: llama-server did not start; jinja2 only")
