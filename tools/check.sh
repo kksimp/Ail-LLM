@@ -12,6 +12,7 @@
 #       F16_REL (default 0.01) times the top logit, reported as "near"; the logits move by
 #       about 0.03 at most on models whose logits are near 10, more where they are larger
 #       (Pythia's top logits are about 16, and llama.cpp's f32 run picks otherwise there too).
+#   CHECK_EXTRA="--gpu-layers exact" tools/check.sh MODEL   options for every run of ail-llm
 #   tools/check.sh MODEL_DIR --accel    the GPU build (build/ail-llm-accel, f32 on the GPU):
 #       the ids must still be identical, and the greedy tokens identical up to the first
 #       token where the reference's top two logits are closer than ACCEL_MARGIN (default
@@ -85,8 +86,8 @@ if m.get("tokenizer.ggml.add_eos_token") and not m.get("tokenizer.ggml.add_bos_t
         ref="$($py tools/ref/ref.py "$model" "$prompt" "$n")"
     fi
     want="$(sed -n 's/^gen_ids //p' <<< "$ref")"
-    got="$($bin "$model" --ids "$got_ids" -n "$n" --quiet --kv f64 2>&1 | sed -n 's/^ids //p')"
-    got16="$($bin "$model" --ids "$got_ids" -n "$n" --quiet 2>&1 | sed -n 's/^ids //p')"
+    got="$($bin "$model" --ids "$got_ids" -n "$n" --quiet ${CHECK_EXTRA:-} --kv f64 2>&1 | sed -n 's/^ids //p')"
+    got16="$($bin "$model" --ids "$got_ids" -n "$n" --quiet ${CHECK_EXTRA:-} 2>&1 | sed -n 's/^ids //p')"
     if [ "$want" == "$got" ] && [ -z "$accel" ] && [ "$want" != "$got16" ]; then
         if verdict="$(python3 -c "$near_prog" "$want" "$got16" "$margin16" "${F16_REL:-0.01}" <<< "$ref")"; then
             echo "near $prompt (default cache: $verdict)"; near=$((near + 1))
