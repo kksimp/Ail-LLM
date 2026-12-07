@@ -18,16 +18,21 @@ DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, n
 `attn_k_b` form yet. LFM2's short convolutions (`src/llm/lfm.ail`) and Qwen3-Next's gated
 delta net and gated attention (`src/llm/gdn.ail`) keep their state beside the KV cache and
 rewind with it, so prompt reuse and drafts work on them; prefix files refuse them for now.
-The vision-language decoders (`qwen2vl`, `qwen3vl`, `hunyuan_vl`) run as text decoders from their GGUF without the mmproj file: llama.cpp gives a text token the M-RoPE
-positions [p, p, p, 0], so the frequency pairs of the fourth section stay put and the others turn
-as plain rotation does (`mrope_rotates` in `src/llm/gguf_model.ail`). Gemma 3n (`src/llm/gemma3n.ail`)
-runs its AltUp streams, LAuReL, per-layer inputs, activation sparsity and shared keys and values
-one token at a time. Gemma 4's tokenizer (`tokenizer.ggml.model` `gemma4`: BPE over raw UTF-8
-with U+2581 for spaces) gives llama.cpp's ids.
+The vision-language decoders (`qwen2vl`, `qwen3vl`, `hunyuan_vl`) run as text decoders from
+their GGUF without the mmproj file: llama.cpp gives a text token the M-RoPE positions
+[p, p, p, 0], so the frequency pairs of the fourth section stay put and the others turn as plain
+rotation does (`mrope_rotates` in `src/llm/gguf_model.ail`). Qwen 3.5 (`qwen35`) is Qwen3-Next's
+hybrid with a dense MLP (`src/llm/gdn.ail`): fused `attn_qkv_gate`, `ssm_beta_alpha`, and value
+head h reading key head h mod the key heads, as ggml's `gated_delta_net` broadcasts. Gemma 3n
+(`src/llm/gemma3n.ail`) runs its AltUp streams, LAuReL, per-layer inputs, activation sparsity
+and shared keys and values one token at a time; Gemma 4's dense files (`src/llm/gemma4.ail`)
+their heads of two widths, per-layer inputs and shared keys and values, with its tokenizer
+(`tokenizer.ggml.model` `gemma4`: BPE over raw UTF-8 with U+2581 for spaces). Granite SWA
+(`granite_swa`) is Granite with the per-layer window pattern and attention sinks.
 
-## Runs (55)
+## Runs (58)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -62,9 +67,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
-## Other decoders, not yet (61)
+## Other decoders, not yet (58)
 
-`deci`, `gptj`, `sensenova_u1`, `flint`, `qwen35`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `plamo3`, `minicpm3`, `gemma4`, `gemma4-assistant`, `maple`, `muse-glimmer`, `muse-spark`, `openelm`, `deepseek2-ocr`, `xing4_0`, `chatglm`, `glm-dsa`, `bitnet`, `jais2`, `metis16`, `graniteswitch`, `granite_swa`, `chameleon`, `plm`, `dots3note`, `laguna`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `lfm3`, `zaya1`, `apertus`, `hrm_text`, `limite`, `cogvlm`, `eagle3`, `dflash`, `paddleocr`, `mimo2`, `step35`, `spark2_5`, `maincoder`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `mellum`, `nanbeige`, `tiny-voca`, `k2-horizon`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`, `domynedge`
+`deci`, `gptj`, `sensenova_u1`, `flint`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `plamo3`, `minicpm3`, `gemma4-assistant`, `maple`, `muse-glimmer`, `muse-spark`, `openelm`, `deepseek2-ocr`, `xing4_0`, `chatglm`, `glm-dsa`, `bitnet`, `jais2`, `metis16`, `graniteswitch`, `chameleon`, `plm`, `dots3note`, `laguna`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `lfm3`, `zaya1`, `apertus`, `hrm_text`, `limite`, `cogvlm`, `eagle3`, `dflash`, `paddleocr`, `mimo2`, `step35`, `spark2_5`, `maincoder`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `mellum`, `nanbeige`, `tiny-voca`, `k2-horizon`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`, `domynedge`
 
 ## Checked on the PC
 
@@ -152,11 +157,22 @@ with llama.cpp's `convert_hf_to_gguf.py` (F16).
 | Qwen3-Next 70M TinyStories (theo77186, converted) | `qwen3next` | F16 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's; `trace` all match |
 | tiny-random/lfm2-moe (random weights, converted) | `lfm2moe` | F16 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's |
 
-### Vision-language text decoders, Gemma 3n and Gemma 4
+### Vision-language text decoders, Qwen 3.5, Gemma 3n and 4, Granite SWA
 
-On a shared 4-core x86-64 container, against `tools/ref/gguf_ref.py` with `tools/check.py`
-(ids against `llama-tokenize`), and the first greedy tokens of "The capital of France is"
-against llama.cpp's (one thread).
+Each against `tools/ref/gguf_ref.py` (`tools/check.py`: "all match" with `--kv f64` and the
+default cache), the ids against `llama-tokenize` (`tools/tokcheck.py`, 60 texts), and the first
+32 greedy tokens of "The capital of France is" and "def fibonacci(n):" against llama.cpp's
+`llama-simple` (master of 2026-12-04, one thread, `use_extra_bufts` off: its repacked CPU path
+gives Gemma 3n token 0 throughout). Decode speed is one 32-token run each on a shared, loaded
+4-core container, so only roughly comparable. Granite SWASH 2B has no GGUF of its own:
+converted from Hugging Face with llama.cpp's `convert_hf_to_gguf.py --outtype q8_0`.
 
-| model | architecture | weights | result |
-|---|---|---|---|
+| model | architecture | weights | where | result | decode tok/s (ail-llm / llama.cpp) |
+|---|---|---|---|---|---|
+| Qwen2-VL 2B Instruct (ggml-org/Qwen2-VL-2B-Instruct-GGUF) | `qwen2vl` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; tokens leave llama.cpp's at near ties of the reference (margin 0.157 at token 2, 0.0023 on a chat prompt), where llama.cpp's M-RoPE path rounds differently: the same weights as `qwen2` in llama.cpp give ail-llm's tokens | 1.6 / 1.3 |
+| Qwen3-VL 2B Instruct (Qwen/Qwen3-VL-2B-Instruct-GGUF) | `qwen3vl` | Q4_K_M | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's | 1.1 / 1.3 |
+| HunyuanOCR (ggml-org/HunyuanOCR-GGUF) | `hunyuan_vl` | Q8_0 | cloud x86-64 | all match; ids equal llama.cpp's (after dropping bytes with no token, `\r`); 32 tokens equal llama.cpp's (an OCR model: plain text ends at once or repeats) | 3.6 / 3.7 |
+| Qwen3.5 0.8B (ggml-org/Qwen3.5-0.8B-GGUF) | `qwen35` | Q8_0 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's on both prompts | 2.1 / 2.3 |
+| Gemma 3n E2B it (unsloth/gemma-3n-E2B-it-GGUF) | `gemma3n` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's on the check prompts; tokens equal llama.cpp's to its end token (15) | 0.8 / 0.7 |
+| Gemma 4 E2B it (unsloth/gemma-4-E2B-it-GGUF) | `gemma4` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on "def fibonacci(n):" and to the end token on the other; on a chat prompt the reference's top two are 0.0014 apart and llama.cpp's own CPU paths pick differently | 0.8 / 1.2 |
+| Granite SWASH 2B (ibm-granite/granite-swash-2b, converted) | `granite_swa` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on both prompts and 24 on a 250-token prompt (past the 128 window) | 1.4 / 2.0 |
