@@ -14,15 +14,16 @@ Face's order at upload. Files that scale their rotation frequencies (Llama 3's
 Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0 at load; F32, F16,
 BF16, Q4_1, Q5_1, IQ4_XS, MXFP4, Q5_0 and IQ4_NL experts by dequantized rows (kernels asked for in
 kksimp/ail#2270). IQ1 to IQ3 and TQ1_0/TQ2_0 are refused by name. Mixtures of experts (`src/llm/moe.ail`) follow
-llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, shared experts;
-DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, not the absorbed
-`attn_k_b` form yet. LFM2's short convolutions (`src/llm/lfm.ail`) and Qwen3-Next's gated
+llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
+routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
+GroveMoE's chunk experts; DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with
+`attn_kv_b` and the absorbed form with `attn_k_b` and `attn_v_b`. LFM2's short convolutions (`src/llm/lfm.ail`) and Qwen3-Next's gated
 delta net and gated attention (`src/llm/gdn.ail`) keep their state beside the KV cache and
 rewind with it, so prompt reuse and drafts work on them; prefix files refuse them for now.
 
-## Runs (54)
+## Runs (69)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -45,9 +46,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `plamo2`, `mamba`, `mamba2`, `jamba`, `falcon-h1`, `nemotron_h`, `nemotron_h_moe`, `rwkv6qwen2`, `granitehybrid`, `kimi-linear`
 
-## Mixture of experts, not yet (33)
+## Mixture of experts, not yet (18)
 
-`llama4`, `grok`, `clover_moe`, `qwen3vlmoe`, `qwen35moe`, `phimoe`, `cohere2moe`, `dbrx`, `arctic`, `deepseek`, `deepseek32`, `deepseek4`, `deepseek41`, `glm4moe`, `exaone-moe`, `bailingmoe`, `bailingmoe2`, `bailingmoe3`, `dots1`, `afmoe`, `minicpm5_moe`, `ernie4_5-moe`, `hunyuan-moe`, `smallthinker`, `llada-moe`, `grovemoe`, `minimax-01`, `minimax-m2`, `minimax-m3`, `mistral4`, `mistral-large4`, `kimi-k3`, `kimi-k31`
+`grok`, `clover_moe`, `qwen3vlmoe`, `qwen35moe`, `cohere2moe`, `arctic`, `deepseek32`, `deepseek4`, `deepseek41`, `bailingmoe3`, `llada-moe`, `minimax-01`, `minimax-m2`, `minimax-m3`, `mistral4`, `mistral-large4`, `kimi-k3`, `kimi-k31`
 
 ## Speech and audio models (6)
 
@@ -152,6 +153,25 @@ with llama.cpp's `convert_hf_to_gguf.py` (F16).
 | LFM2.5 230M (LiquidAI/LFM2.5-230M-GGUF) | `lfm2` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on one prompt, on another llama.cpp leaves the reference at a near tie (margin 0.089) where ail-llm keeps to it |
 | Qwen3-Next 70M TinyStories (theo77186, converted) | `qwen3next` | F16 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's; `trace` all match |
 | tiny-random/lfm2-moe (random weights, converted) | `lfm2moe` | F16 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's |
+
+### Mixtures of experts
+
+Each with `python3 tools/check.py FILE.gguf` with `LLAMA_TOKENIZE` set (all match),
+then the first 32 greedy tokens against `llama-completion --temp 0` on the same file. Where no
+real checkpoint fits the machine, `tools/tiny_gguf.py ARCH` writes a tiny random F32 file
+(64 wide, 4 layers, 8 experts, the tokenizer of another GGUF file) that checks the graph and
+the metadata, not real weights. `REF_CACHE=0 REF_MOE_CACHE=3e8` keeps the reference within a
+few GB.
+
+| model | architecture | weights | result |
+|---|---|---|---|
+| SmallThinker 4B-A0.6B Instruct | `smallthinker` | Q4_K_M | all match; 32 tokens equal llama.cpp's on one prompt, on another its third token is a near tie (0.054) |
+| Trinity Nano Preview | `afmoe` | Q4_K_M | all match; on two prompts llama.cpp's first 20 and 13 tokens equal, then they part at near ties (0.084 and 0.19 apart); on the first, `--act 8` (8-bit inputs, as llama.cpp rounds them) takes llama.cpp's token there too |
+| GigaChat 3.1 10B-A1.8B | `deepseek2` (absorbed `attn_k_b`) | Q2_K | all match; llama.cpp (56354d9) aborts on this file before the first token (`GGML_ASSERT(*cur_backend_id != -1)` in the scheduler), so no token comparison |
+| tiny random | `deepseek`, `ernie4_5-moe`, `bailingmoe`, `bailingmoe2`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `minicpm5_moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `deepseek2` (absorbed) | F32 | all match; 32 tokens equal llama.cpp's |
+
+`arctic` is left out: a tiny random file matches the reference, but llama.cpp picks other
+experts at some positions, and the difference was not found.
 
 ### Decoders (the architecture sweep)
 

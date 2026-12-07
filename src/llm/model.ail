@@ -70,6 +70,12 @@ pub struct Config
     pub act_plain int = 0
     ## The q/k norms come after the rotation (Hunyuan), not before.
     pub qk_norm_after bool = false
+    ## The window is in chunks (Llama 4): a query attends to the positions
+    ## of its own chunk of `swa`, not to the last `swa`.
+    pub swa_chunked bool = false
+    ## Llama 4's temperature: the queries of the layers that do not rotate
+    ## are scaled by `l4_temp` of their position.
+    pub attn_temp bool = false
 
 struct Layer
     q QLin
@@ -113,6 +119,12 @@ struct Layer
     ## `qn` and `kn` hold a weight vector for each head (a matrix in the
     ## file: StableLM 2 12B, Command R+), not one for all heads.
     qk_each bool = false
+    ## The attention's output gate (`attn_gate`, att_gate.ail); empty for
+    ## none.
+    att_gate List[QLin] = []
+    ## Each rotated query and key head is RMS-normed without a weight after
+    ## the rotation (Llama 4's `use_kq_norm`).
+    kq_unit bool = false
     ## A short convolution (lfm.ail, LFM2) in place of attention: `q` is then
     ## its `in_proj` (`k` and `v` the same, unused) and `o` its `out_proj`.
     conv ShortConv? = none
@@ -1091,7 +1103,11 @@ fn layer_norm(x List[float], w List[float], b List[float], eps float) List[float
 ## `x` through the model's kind of norm (`Config.norm_ln`) with weight `w`
 ## and bias `b`.
 fn norm_of(m Model, x List[float], w List[float], b List[float]) List[float]
-    if m.cfg.norm_ln then layer_norm(x, w, b, m.cfg.eps) else rms(x, w, m.cfg.eps)
+    if m.cfg.norm_ln
+        return layer_norm(x, w, b, m.cfg.eps)
+    y := rms(x, w, m.cfg.eps)
+    # An RMSNorm's bias (PhiMoE's norms).
+    if b.is_empty() then y else [y[i] + b[i] for i in 0..y.len()]
 
 ## A hidden state through the final norm, for the head.
 pub fn final_norm(m Model, x List[float]) List[float]
@@ -1221,7 +1237,8 @@ fn att_opt(cfg Config, l Layer, n int) AttOpt
     AttOpt(
         scale: if cfg.att_scale > 0.0 then cfg.att_scale else 1.0 / cfg.hd.to_float().sqrt(),
         cap: cfg.att_softcap,
-        from: if l.swa and cfg.swa > 0 then (n - cfg.swa).max(0) else 0,
+        from: if l.swa
+            and cfg.swa > 0 then (if cfg.swa_chunked then (n - 1) / cfg.swa * cfg.swa else (n - cfg.swa).max(0)) else 0,
         alibi: cfg.alibi,
         nh: cfg.n_heads,
         sinks: l.sinks,
@@ -1607,6 +1624,8 @@ fn qk_ready(
         rope_qk(plain, mut v, nh, cs, sn)
     elif l.rope
         rope_qk(cfg, mut v, nh, cs, sn)
+        if l.kq_unit
+            v = unit_heads(v, nh, hd, cfg.eps)
     elif cfg.rope_perm
         # No rotation in this layer (`Layer.rope`), but the order of the
         # others, so that every layer's heads read alike.
@@ -1653,12 +1672,13 @@ fn clamp_qkv(cfg Config, v List[float]) List[float]
     c := cfg.clamp_kqv
     if c == 0.0 then v else [x.max(-c).min(c) for x in v]
 
-## The MLP of one token's normed input `h2`: SwiGLU or GeGLU of gate and up,
+## The MLP of one token's normed input `h2` (`x` the layer's input, for a
+## router that reads it): SwiGLU or GeGLU of gate and up,
 ## or the plain MLP's activation of up (`Layer.gated`), then down.
-fn mlp_one(m Model, l Layer, h2 List[float]) List[float]
+fn mlp_one(m Model, l Layer, h2 List[float], x List[float]) List[float]
     cfg := m.cfg
     if mo := l.moe
-        return moe_fwd(m, mo, h2)
+        return moe_fwd(m, mo, h2, x)
     if not l.gated
         u := matvec(m.d, l.up, m.bf, h2)
         a := [
@@ -1698,20 +1718,21 @@ fn layer_fwd(
     lc, ls := layer_rot(m, l, pos, cs, sn)
     qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
     qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
+    l4_temp(cfg, l, mut q, pos)
     kv_add1(mut kv, k, v, m)
     mut att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
     if l.qgate
         att = apply_qgate(att, qg)
-    o := post_norm(m, matvec(m.d, l.o, m.bf, att_out(l, att)), l.post1)
+    o := post_norm(m, matvec(m.d, l.o, m.bf, att_gated(m, l, h, att_out(m, l, att))), l.post1)
     if cfg.parallel
         # Both from the layer's input (llama.cpp: attention plus MLP, then
         # the input).
         h2 := if l.ln2.is_empty() then h else pre_norm(m, x, l.ln2, l.ln2b)
-        dn := post_norm(m, mlp_one(m, l, h2), l.post2)
+        dn := post_norm(m, mlp_one(m, l, h2, x), l.post2)
         return [x[i] + (o[i] + dn[i]) for i in 0..cfg.dim]
     x2 := [x[i] + o[i] for i in 0..cfg.dim]
     h2 := pre_norm(m, x2, l.ln2, l.ln2b)
-    dn := post_norm(m, mlp_one(m, l, h2), l.post2)
+    dn := post_norm(m, mlp_one(m, l, h2, x), l.post2)
     [x2[i] + dn[i] for i in 0..cfg.dim]
 
 ## Token `tok`'s embedding: `dim` numbers (a padded table's row cut,
@@ -1862,6 +1883,7 @@ fn layer_fwd_multi(
         lc, ls := layer_rot(m, l, at[j], cs[j], sn[j])
         qk_ready(m, l, mut qs[j], cfg.n_heads, l.qn, lc, ls)
         qk_ready(m, l, mut ks[j], cfg.n_kv, l.kn, lc, ls)
+        l4_temp(cfg, l, mut qs[j], at[j])
         work += at[j] + 1
     t = lap(mut ns, ST_ROPE, t)
     # Each stream's tokens at once: a half-precision block is built once for
@@ -1914,7 +1936,13 @@ fn layer_fwd_multi(
         atts = [apply_qgate(atts[j], qgs[j]) for j in 0..nt]
     os := [
         post_norm(m, o, l.post1)
-        for o in matvecs_k_ns(m.d, [l.o], m.bf, [att_out(l, a) for a in atts], mut ns)[0]
+        for o in matvecs_k_ns(
+            m.d,
+            [l.o],
+            m.bf,
+            [att_gated(m, l, hs[j], att_out(m, l, atts[j])) for j in 0..nt],
+            mut ns,
+        )[0]
     ]
     t = clock(ns)
     if cfg.parallel
@@ -1929,7 +1957,7 @@ fn layer_fwd_multi(
     t = lap(mut ns, ST_RES, t)
     h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
     t = lap(mut ns, ST_NORM, t)
-    dn0 := mlp_tokens(m, l, h2, mut ns)
+    dn0 := mlp_tokens(m, l, h2, xs, mut ns)
     dn := [post_norm(m, y, l.post2) for y in dn0]
     t = clock(ns)
     out := [[x2[j][i] + dn[j][i] for i in 0..cfg.dim] for j in 0..nt]
