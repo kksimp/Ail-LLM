@@ -14,6 +14,7 @@ import sys
 import numpy as np
 
 from ref import Model
+import ssm_ref
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4"}
@@ -287,7 +288,7 @@ class GModel(Model):
         # Head counts and MLP widths may be per layer (OpenELM, DeciLM): lists. A KV head
         # count of 0 marks a layer without attention (LFM2's short convolutions, lfm.ail).
         per = lambda v: list(v)[:self.n_layers] if isinstance(v, list) else [v] * self.n_layers
-        self.nh_l = per(g("attention.head_count"))
+        self.nh_l = per(g("attention.head_count", 0))
         nkv = per(g("attention.head_count_kv", self.nh_l))
         self.recr = [k == 0 for k in nkv]
         self.nkv_l = [k or h for k, h in zip(nkv, self.nh_l)]
@@ -295,7 +296,8 @@ class GModel(Model):
         self.n_heads = max(self.nh_l)
         self.n_kv = max(k for k, r in zip(self.nkv_l, self.recr) if not r) if not all(self.recr) else self.n_heads
         self.dim = g("embedding_length")
-        self.hd = g("attention.key_length", self.dim // self.nh_l[0])
+        h0 = next((h for h in self.nh_l if h), 0)  # a state-space layer has no heads (ssm_ref.py)
+        self.hd = g("attention.key_length", self.dim // h0 if h0 else 0)
         self.eps = g("attention.layer_norm_rms_epsilon", g("attention.layer_norm_epsilon", 1e-6))
         self.ln = arch in LN_ARCHS
         self.alibi = g("attention.max_alibi_bias",
@@ -316,7 +318,7 @@ class GModel(Model):
             scale = 1.0 / np.sqrt(g("rope.dimension_count", self.hd))
         if not scale and arch == "jais":
             scale = 1.0 / self.hd
-        self.scale = scale or 1.0 / np.sqrt(self.hd)
+        self.scale = scale or 1.0 / np.sqrt(self.hd or 1)
         self.qk_after = arch in ("hunyuan-dense", "hunyuan-moe")
         self.rms_bias = arch == "phimoe"  # llama.cpp's phi3 graph adds the RMSNorms' biases
         self.att_cap = g("attn_logit_softcapping", 50.0 if arch == "gemma2" else 0.0)
@@ -355,6 +357,8 @@ class GModel(Model):
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
         elif arch in ("exaone4", "cohere2") and swa:
             self.rope_on = [bool(w) for w in self.swa]
+        elif arch == "jamba" or (arch == "granitehybrid" and not g("rope.scaling.finetuned", True)):
+            self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
         elif arch == "exaone-moe":
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "llama4" and swa:
@@ -422,12 +426,17 @@ class GModel(Model):
             nq, nk, ffn = self.nh_l[i] * self.hd, self.nkv_l[i] * self.hd, self.ffn_l[i]
             L = {ours: get(f"blk.{i}.{theirs}.weight") for ours, theirs in names.items()
                  if f"blk.{i}.{theirs}.weight" in t}
+            L["ssm"] = ssm_ref.load(meta, arch, t, get, i)
+            if "up_proj" not in L and f"blk.{i}.ffn_gate_inp.weight" not in t:
+                L["up_proj"] = None  # no MLP (Mamba)
             if f"blk.{i}.attn_qkv.weight" in t:
                 w = get(f"blk.{i}.attn_qkv.weight")
                 L["q_proj"], L["k_proj"], L["v_proj"] = w[:nq], w[nq:nq + nk], w[nq + nk:]
             if f"blk.{i}.ffn_gate_inp.weight" in t:
                 L.pop("gate_proj", None)
                 L.pop("up_proj", None)
+            elif L["up_proj"] is None:
+                L["gate_proj"] = None
             elif "gate_proj" not in L:
                 if len(L["up_proj"]) == ffn:
                     L["gate_proj"] = None
@@ -439,7 +448,7 @@ class GModel(Model):
             for ours in ["o_proj", "up_proj", "down_proj", "gate_proj"]:
                 bias = f"blk.{i}.{names[ours]}.bias"
                 L[ours + ".b"] = get(bias).astype(np.float64) if bias in t else 0.0
-            if arch in ("ernie4_5", "ernie4_5-moe"):
+            if arch in ("ernie4_5", "ernie4_5-moe", "falcon-h1"):
                 L["o_proj.b"] = 0.0  # llama.cpp's ERNIE 4.5 graph has no wo_b
             for ours in ["q_proj", "k_proj", "v_proj"]:
                 if ours + ".b" in L:
@@ -455,6 +464,8 @@ class GModel(Model):
             if oss:
                 n2 = "post_attention_norm"
             L["ln2"] = opt(f"blk.{i}.{n2}.weight")
+            if f"blk.{i}.ffn_norm" in t:
+                L["ln2"] = get(f"blk.{i}.ffn_norm").astype(np.float64)  # Falcon-H1's name
             L["ln1b"] = opt(f"blk.{i}.attn_norm.bias")
             L["ln2b"] = opt(f"blk.{i}.{n2}.bias")
             L["qn"] = opt(f"blk.{i}.attn_q_norm.weight")
@@ -546,6 +557,7 @@ class GModel(Model):
                 self.scale = msc * msc / np.sqrt(g("attention.key_length_mla") if absorbed else self.hd)
         self.k = [[] for _ in range(self.n_layers)]
         self.v = [[] for _ in range(self.n_layers)]
+        self.ss = [ssm_ref.new_state(L["ssm"]) if L["ssm"] else None for L in self.layers]
 
     def mla_qkv(self, M, h):
         """DeepSeek 2's latent attention without absorption, each head as [rotated part,
@@ -888,6 +900,14 @@ class GModel(Model):
         for i, L in enumerate(self.layers):
             self.x_in = x  # the layer's input, which SmallThinker's router reads
             h = self.norm(x, L["ln1"], L["ln1b"]) if L["ln1"] is not None or self.ln else x
+            if L["ssm"] is not None and "q_proj" not in L:
+                o = ssm_ref.forward(L["ssm"], self.ss[i], h, self.eps)
+                x = x + o * self.res_scale
+                if L.get("up_proj") is None and L["moe"] is None:
+                    continue
+                h = self.norm(x, L["ln2"], L["ln2b"])
+                x = x + self.mlp(L, h) * self.res_scale
+                continue
             if L["conv"] is not None:
                 o = self.shortconv(L["conv"], h)
             elif L["gdn"] is not None:
@@ -959,6 +979,9 @@ class GModel(Model):
                     # AFMoE / MiniCPM 5 MoE: the output times the sigmoid of a gate of the input.
                     att = att / (1.0 + np.exp(-(L["att_gate"] @ h)))
                 o = L["o_proj"] @ att + L["o_proj.b"]
+                if L["ssm"] is not None:
+                    # Falcon-H1: the mixer beside the attention, on the same input.
+                    o = o + ssm_ref.forward(L["ssm"], self.ss[i], h, self.eps)
                 if L["post1"] is not None:
                     o = self.rms(o, L["post1"])
             if self.parallel:

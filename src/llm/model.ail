@@ -119,6 +119,9 @@ struct Layer
     ## `qn` and `kn` hold a weight vector for each head (a matrix in the
     ## file: StableLM 2 12B, Command R+), not one for all heads.
     qk_each bool = false
+    ## A state-space mixer (ssm.ail, Mamba) in place of attention; `q` to
+    ## `o` are then unused.
+    ssm Ssm? = none
     ## The layer's own query and KV head counts (vheads.ail: OpenELM,
     ## DeciLM), its heads run as `Config.n_heads`; 0 for the model's.
     nh int = 0
@@ -285,6 +288,14 @@ pub struct Cache
     pub act16 bool
     ## Filled in the fast Q6_K mode (`Model.q6_fast`).
     pub q6f bool = false
+    ## The state-space layers' recurrent states (ssm.ail), one a layer, and
+    ## the states after each position of the last pass; empty without such
+    ## layers.
+    ss List[ref SsmState] = []
+    ss_snaps List[SsmSnap] = []
+    ## States kept across passes at fewer positions, further apart the further
+    ## back (`ssm_mark`).
+    ss_marks List[SsmSnap] = []
     ## RWKV's recurrent state (rwkv.ail) after each of the last few
     ## positions: `rwkv[i]` after `rwkv_at + i` tokens; empty otherwise.
     rwkv List[ref RwkvState] = []
@@ -310,6 +321,7 @@ pub fn new_cache(m Model) Cache
         act8: m.act8,
         act16: m.act16,
         q6f: m.q6_fast,
+        ss: ssm_states(m),
         conv: conv_lists(m),
         conv_w: m.cfg.dim,
         gdn: gdn_states(m),
@@ -436,6 +448,7 @@ fn block_head(b ref KvBlock, n int, w int) ref KvBlock
 ## from `c.pos`.
 pub fn truncate(mut c Cache, n int)
     requires n >= 0 and n <= c.pos
+    ssm_cut(mut c, n)
     if n == c.pos
         return
     if not c.rwkv.is_empty()
@@ -449,6 +462,7 @@ pub fn truncate(mut c Cache, n int)
     gdn_truncate(mut c, n)
     for li in 0..c.kv.len()
         if c.kv[li].is_empty()
+            # A recurrent layer (ssm.ail, lfm.ail, gdn.ail) keeps no keys and values.
             continue
         mut bs := c.kv[li][0..nb]
         if r != 0
@@ -1217,7 +1231,7 @@ pub fn arch_blocks(m Model) bool
         and l.qn.is_empty()
         and l.post1.is_empty()
         and m.inv_swa.is_empty()
-        and not m.layers.any(|ly| has_moe(ly) or has_mla(ly) or is_rec(ly) or ly.qgate or has_vheads(ly) or ly.up.rows != c.ffn or has_sub(ly) or ly.loop_norm or not ly.xielu.is_empty())
+        and not m.layers.any(|ly| has_moe(ly) or has_mla(ly) or is_rec(ly) or ly.qgate or has_vheads(ly) or ly.up.rows != c.ffn or has_sub(ly) or ly.loop_norm or not ly.xielu.is_empty() or has_ssm(ly))
         and not c.norm_ln
         and not c.parallel
         and c.alibi == 0.0
@@ -1802,8 +1816,12 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
     cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
     sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
     mut x := embed_at(m, tok, pos)
+    ssm_begin(mut c)
     for li in 0..m.cfg.n_layers
         l := m.layers[li]
+        if s := l.ssm
+            x = ssm_layer(m, l, s, x, mut c, li, pos, cs, sn)
+            continue
         x = loop_end(
             m,
             l,
@@ -1818,6 +1836,7 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
             ),
         )
     c.pos += 1
+    ssm_note(mut c)
     x
 
 ## The stages of a pass that `ail-llm glue` times (`steps_ns`), in order:
@@ -2153,12 +2172,33 @@ fn steps_streams_ns(
     sn := [[(at[j].to_float() * f).sin() for f in m.inv_freq] for j in 0..nt]
     mut xs := [embed_at(m, flat[j], at[j]) for j in 0..nt]
     t = lap(mut ns, ST_SETUP, t)
+    # Each token's state-space states after the layers (ssm.ail).
+    mut pend := [caches[owner[j]].ss for j in 0..nt]
+    for s in 0..toks.len()
+        ssm_begin(mut caches[s])
     for li in 0..m.cfg.n_layers
+        if sl := m.layers[li].ssm
+            xs = ssm_layer_multi(
+                m,
+                m.layers[li],
+                sl,
+                xs,
+                mut caches,
+                li,
+                owner,
+                at,
+                cs,
+                sn,
+                mut pend,
+                mut ns,
+            )
+            continue
         xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, mut ns)
         if m.layers[li].loop_norm
             xs = [loop_end(m, m.layers[li], x) for x in xs]
-    for s in 0..toks.len()
-        caches[s].pos += toks[s].len()
+    for j in 0..nt
+        caches[owner[j]].pos += 1
+        ssm_keep(mut caches[owner[j]], pend[j])
     xs
 
 ## The next token's logits from a token's last hidden state.
