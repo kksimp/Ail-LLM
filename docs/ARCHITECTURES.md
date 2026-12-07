@@ -285,6 +285,6 @@ converted from Hugging Face with llama.cpp's `convert_hf_to_gguf.py --outtype q8
 | Qwen3-VL 2B Instruct (Qwen/Qwen3-VL-2B-Instruct-GGUF) | `qwen3vl` | Q4_K_M | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's | 8.6 / 16.0 |
 | HunyuanOCR (ggml-org/HunyuanOCR-GGUF) | `hunyuan_vl` | Q8_0 | cloud x86-64 | all match; ids equal llama.cpp's (after dropping bytes with no token, `\r`); 32 tokens equal llama.cpp's (an OCR model: plain text ends at once or repeats) | 13.6 / 30.1 |
 | Qwen3.5 0.8B (ggml-org/Qwen3.5-0.8B-GGUF) | `qwen35` | Q8_0 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's on both prompts | 10.8 / 22.0 |
-| Gemma 3n E2B it (unsloth/gemma-3n-E2B-it-GGUF) | `gemma3n` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's on the check prompts; tokens equal llama.cpp's to its end token (15) | 7.4 / 9.8 |
+| Gemma 3n E2B it (unsloth/gemma-3n-E2B-it-GGUF) | `gemma3n` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; tokens equal llama.cpp's to its end token (15) | 7.4 / 9.8 |
 | Gemma 4 E2B it (unsloth/gemma-4-E2B-it-GGUF) | `gemma4` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on "def fibonacci(n):" and to the end token on the other; on a chat prompt the reference's top two are 0.0014 apart and llama.cpp's own CPU paths pick differently | 3.9 / 11.1 |
 | Granite SWASH 2B (ibm-granite/granite-swash-2b, converted) | `granite_swa` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on both prompts and 24 on a 250-token prompt (past the 128 window) | 4.2 / 9.0 |
