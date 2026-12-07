@@ -137,3 +137,26 @@ vectors move by as much between its flash-attention settings. llama-embedding ru
 `t5encoder` file through the decoder path, where the attention is causal unless the file
 says `attention.causal = false`, so its token vectors are those of a causal encoder;
 `embed` attends both ways, as T5's encoder does (and as llama.cpp's `t5` encoder does).
+
+Decoders checked the same way (2026-12-07, cloud x86-64, a 4-core box shared with other
+jobs): `tools/check.py` against `tools/ref/gguf_ref.py` where the reference fits, the ids
+against `llama-tokenize` (`tools/tokcheck.py`, 60 texts), and 32 greedy tokens against
+`llama-simple` (one thread) on "The first ten prime numbers are".
+
+| model | architecture | weights | result |
+|---|---|---|---|
+| OpenELM 270M Instruct | `openelm` | Q8_0 | all match; 32 tokens equal llama.cpp's |
+| GLM-Edge 1.5B chat | `chatglm` | Q4_K_M | all match; 32 tokens equal llama.cpp's |
+| PLM 1.8B Instruct | `plm` | Q4_K_M | CHECK_PLM; 32 tokens equal llama.cpp's (prompt fed one token at a time: llama.cpp's PLM graph fails on batches) |
+| BitNet b1.58 2B 4T | `bitnet` | TQ2_0 | all match; 32 tokens equal llama.cpp's |
+| MiniCPM3 4B | `minicpm3` | Q4_K_M | reference's first 8 tokens equal (a full check is too slow here); 32 tokens equal llama.cpp's |
+| Nanbeige 4.2 3B | `nanbeige` | Q4_K_M | no reference (too slow here); tokens equal llama.cpp's up to near ties (top two 0.05 apart in llama.cpp) |
+| DeciLM 7B Instruct | `deci` | Q2_K | no reference (too big); 32 tokens equal llama.cpp's, and on a story prompt up to a near tie (0.07) |
+| Jais-2 8B fine-tune | `jais2` | Q2_K | no reference (too big); 32 tokens equal llama.cpp's |
+| Apertus 8B Instruct | `apertus` | Q2_K | no full check (too big); the reference's top two logits after a 9-token prompt equal ail-llm's to 0.003; llama.cpp's own logits differ from both (correlation 0.986), most likely because it rounds the activations to 8 bits, and its tokens split from the third on |
+
+llama.cpp's `bitnet` graph gates its MLP with SiLU, which this file's model (trained with
+ReLU squared) did not use, so both programs write the same poor text; `ail-llm` follows
+llama.cpp. On the Apertus file, `--act 8` moves the logits as far as llama.cpp's rounding
+does (correlation 0.982 with the exact run): the model's xIELU MLPs make activations large
+enough that 8-bit rounding changes its picks.
