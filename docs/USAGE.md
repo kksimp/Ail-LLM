@@ -238,13 +238,14 @@ gives llama.cpp's ids (or Hugging Face's for a `tokenizer.json`):
 | byte-level BPE | GGUF `gpt2`, `tokenizer.json` with ByteLevel | the pre-tokenizer of `tokenizer.ggml.pre`, then merges by rank |
 | SentencePiece | GGUF `llama` (Llama 2, Mistral, Gemma 1-3, Phi-3, TinyLlama) | spaces as `▁`, adjacent pieces joined by the score of the token they make, `<0xXX>` byte tokens for the rest |
 | unigram | GGUF `t5` | the charsmap normalizer, then the split whose scores add up highest |
+| WordPiece | GGUF `bert` (BERT, BGE, MiniLM, Nomic, Jina v2) | lowercase and accents off (`tokenizer.ggml.normalizer.*`), words cut at white space and around punctuation and CJK, each matched longest first from the left; `[CLS]` first and `[SEP]` last (`src/llm/tok_wpm.ail`) |
 | BPE over characters | `tokenizer.json` without ByteLevel (`Prepend`/`Replace` normalizer or `Metaspace`, byte fallback) | merges by rank over characters, `<0xXX>` byte tokens for the rest |
 
 Special tokens (types control, user-defined and unknown, and the end-of-turn and
 fill-in-the-middle texts llama.cpp takes as control) are cut out first, longest first;
 `tokenizer.ggml.add_bos_token`, `add_eos_token`, `add_space_prefix`,
 `remove_extra_whitespaces` and `metaspace.prepend_scheme` are honoured. Not yet: GGUF
-`gemma4` (it needs its regex pre-tokenizer), `bert` (WordPiece), `rwkv`, `plamo2`.
+`gemma4` (it needs its regex pre-tokenizer), `rwkv`, `plamo2`.
 
 `./run.sh tokcheck MODEL...` (`.\run.ps1 tokcheck` on Windows) checks the ids text by text
 over `tools/tok-cases.txt` against llama.cpp's `llama-tokenize` (named by `LLAMA_TOKENIZE`)
@@ -600,6 +601,52 @@ box, a 36-token prompt) and an MLX 4-bit directory:
 `tools/check.sh` gives "all match" for all these files: every greedy token equals the NumPy
 reference's, which dequantizes each tensor as its format defines it.
 
+## Encoder-decoder models (T5)
+
+A GGUF file of architecture `t5` (T5, Flan-T5) generates as llama.cpp's `llama-simple` does:
+
+```sh
+./run.sh flan-t5-small.Q8_0.gguf "translate English to German: How old are you?" -n 32
+```
+
+The prompt's ids (the unigram tokenizer, `</s>` last) go through the encoder once; the
+decoder starts from `t5.decoder_start_token_id` (else the BOS token) and decodes greedily
+until `</s>` or `-n` tokens, each step attending to its own tokens with T5's relative
+position buckets and to the encoder's states. `ids` and `prompt ids` go to standard error
+as for other models, so `./run.sh check FILE.gguf` compares them with the NumPy reference
+(`tools/ref/t5_ref.py`, which `gguf_ref.py` runs for such a file). Greedy only: the sampling,
+draft, cache and GPU options are not used for it (`src/llm/t5.ail`).
+
+## Embeddings
+
+`embed` prints the embedding of a text as llama.cpp's `llama-embedding` does: the
+encoder's token states pooled by the file's `{arch}.pooling_type`, through its dense
+projections where it has them (`dense_2`, `dense_3`), then normalized.
+
+```sh
+./run.sh embed all-MiniLM-L6-v2-Q8_0.gguf "Hello world"           # embedding 0:  0.0123 -0.0456 ...
+./run.sh embed nomic-embed-text-v1.5.Q8_0.gguf "search_query: cats" --raw
+./run.sh embedcheck bge-small-en-v1.5-q8_0.gguf                    # against llama-embedding
+```
+
+| option | what it does |
+|---|---|
+| `--pooling none\|mean\|cls\|last` | instead of the file's pooling (`none`: a vector a token) |
+| `--embd-normalize N` | `-1` none, `0` max-abs over 32760, `1` taxicab, `2` Euclidean (default), `p` the p-norm |
+| `--raw` | each vector whole on one line, seven decimals (llama-embedding's `--embd-output-format raw`) |
+| `--ids "1 2 3"` | embed these token ids instead of a text |
+
+Each line of TEXT is embedded on its own (llama-embedding's default separator); with more
+than one, the lines show the first 16 numbers. The ids of each text go to standard error.
+Architectures: `bert` (MiniLM, BGE), `nomic-bert`, `jina-bert-v2` (ALiBi, GeGLU), `modern-bert`
+(alternating local windows, its own rotation base for them), `t5encoder` and
+`gemma-embedding` (`src/llm/enc.ail`: one encoder with the norms after or before each block,
+LayerNorm or RMSNorm, learned positions, rotation, ALiBi or relative buckets, by the file's
+architecture and metadata). A `t5` file is refused, as llama-embedding refuses it.
+`./run.sh embedcheck MODEL.gguf [TEXT]...` checks each text's ids against `llama-tokenize`
+and each vector against `llama-embedding`'s (cosine at least 0.9999), with
+`LLAMA_EMBEDDING` and `LLAMA_TOKENIZE` naming llama.cpp's programs.
+
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
@@ -874,6 +921,10 @@ src/llm/pre.ail        pre-tokenizers: llama.cpp's by name, a tokenizer.json's s
 src/llm/rx.ail         the regex engine the pre-tokenizers run on
 src/llm/ucat.ail       Unicode categories, white space and lowercase (tables in ucat_data.ail)
 src/llm/tok_spm.ail    SentencePiece (by score), unigram (Viterbi) and BPE over characters
+src/llm/tok_wpm.ail    WordPiece (GGUF `bert`)
+src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder, EmbeddingGemma
+src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
+src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
 src/llm/sample.ail     the sampling chain and its seeded random generator
@@ -884,6 +935,8 @@ src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line check
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
 tools/ref/gguf_ref.py  the same on a GGUF file: Q4_0, Q8_0, Q4_K, Q6_K, F32 and F16 tensors dequantized
+tools/ref/t5_ref.py    the same for an encoder-decoder (T5)
+tools/embedcheck.py    `embed` against llama-embedding: ids and cosine similarity
 tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX does
 tools/check.sh         checks tokens and generations against the reference
 tools/trace.py         keystroke trace: serve against fresh runs, timings and equality
