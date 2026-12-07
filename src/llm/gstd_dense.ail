@@ -1,0 +1,347 @@
+use std.gpu.token as gtk
+
+# The dense families on std.gpu.token (`--gpu-token stdf|stdh`, gstd.ail):
+# what of a decoder's graph the module's model options (AIL's std.gpu.62) can
+# carry, and how ail-llm gives it to them. Everything here follows from the
+# file's metadata (gguf_model.ail); no model is named.
+#
+# The device rotates each head's feature pairs (j, j + hd / 2) by one table of
+# hd / 2 frequencies, of the layer's choice of two (`TokenCfg.freqs` and, for
+# the layers marked `TokenLayer.swa`, `freqs_swa`). Three of the graphs'
+# differences become that form at upload, with no option of their own:
+#
+# - llama.cpp's rotation order and a partial rotation: the q and k rows of
+#   each head are put in an order where the rotated pairs are (j, j + hd / 2),
+#   and the features that do not turn get frequency 0 (cos 1, sin 0: the
+#   rotation leaves them as they are, bit for bit). The same order on q and k
+#   leaves every score as it is; their norms' weights move with them.
+# - layers without positions (NoPE: SmolLM 3's every fourth, EXAONE 4's and
+#   Cohere 2's global layers) take a table of zeros;
+# - a rotation magnitude (YaRN's mscale, LongRoPE's attention factor) on
+#   every feature of every layer scales each score by its square, so it joins
+#   the attention scale.
+#
+# `std_plan` works this out or says why it cannot; `std_open` uploads by it,
+# and the CPU stand-in (`SSim`, `AIL_LLM_TOKEN_CPU=1` on a K-quant file) runs
+# the device's plan from the same numbers in double precision, so the mapping
+# is checked on any machine against the CPU's exact path.
+
+## How model `m` runs on std.gpu.token: the order of each head's q and k
+## features on the device (`perm[j]` is the file's feature at device feature
+## `j`), the two rotation tables and each layer's choice, the window and the
+## attention scale.
+struct StdPlan
+    perm List[int]
+    ## `TokenCfg.freqs`: empty for theta's own frequencies (the plain decoder).
+    freqs List[float]
+    freqs_swa List[float]
+    ## Each layer's `TokenLayer.swa`: the second table, and the window where
+    ## `swa` is not 0.
+    alt List[bool]
+    swa int
+    att_scale float
+
+## The frequency of each device pair (hd / 2) of a layer that rotates with
+## `inv` (the model's `n_rot / 2` frequencies), the pairs past them still.
+fn std_table(inv List[float], hd int) List[float]
+    [if j < inv.len() then inv[j] else 0.0 for j in 0..hd / 2]
+
+## Device feature `j` of a head of `hd` holds Hugging Face's feature
+## `std_hf_feature(j, hd, nr)` where the first `nr` features rotate in halves:
+## the rotated halves first in each half of the head, the still features
+## after them.
+fn std_hf_feature(j int, hd int, nr int) int
+    h := hd / 2
+    r := nr / 2
+    s := h - r
+    if j < r
+        return j
+    if j < h
+        return nr + (j - r)
+    if j < h + r
+        return r + (j - h)
+    nr + s + (j - h - r)
+
+## Why std.gpu.token cannot run `m`'s layers (std.gpu.46, std.gpu.62), or "".
+fn std_dense_why(m Model) str
+    _ := std_plan(m) else err
+        return err.msg
+    ""
+
+## `m`'s plan (`StdPlan`), or why its graph is beyond std.gpu.token's options.
+fn std_plan(m Model) StdPlan ! Fail
+    c := m.cfg
+    if m.g3n != none or m.g4 != none or m.rwkv != none
+        return Fail(msg: "the {c.arch} graph is not on std.gpu.token yet")
+    if c.norm_ln
+        or c.parallel
+        or c.alibi != 0.0
+        or c.clamp_kqv != 0.0
+        or not m.pos.is_empty()
+        or not m.embd_norm.is_empty()
+        or not m.norm_b.is_empty()
+        return Fail(msg: "LayerNorm, parallel blocks, ALiBi, clamps and learned positions are not on std.gpu.token yet")
+    if c.act != ACT_SILU and c.act != ACT_GELU_TANH
+        return Fail(msg: "the activation is not on std.gpu.token yet")
+    if c.residual_scale != 1.0
+        return Fail(msg: "a residual scale is not on std.gpu.token yet")
+    if c.qk_norm_after or c.swa_chunked or c.attn_temp
+        return Fail(msg: "norms after the rotation, chunked windows and attention temperature are not on std.gpu.token yet")
+    for l in m.layers
+        if has_moe(l) or has_mla(l) or has_ssm(l) or is_rec(l) or has_vheads(l)
+            return Fail(msg: "experts, latent attention, recurrent layers and per-layer heads are not on std.gpu.token yet")
+        if not l.gated or l.up.rows != c.ffn or not l.xielu.is_empty()
+            return Fail(msg: "plain MLPs and per-layer widths are not on std.gpu.token yet")
+        if l.ln1.is_empty() or l.ln2.is_empty() or not l.ln1b.is_empty() or not l.ln2b.is_empty()
+            return Fail(msg: "layers without a norm before attention or the MLP are not on std.gpu.token yet")
+        if not l.sinks.is_empty()
+            or l.qk_each
+            or l.qgate
+            or not l.att_gate.is_empty()
+            or l.kq_unit
+            or has_sub(l)
+            or l.loop_norm
+            return Fail(msg: "attention sinks, per-head norm weights, output gates, sub-norms and loops are not on std.gpu.token yet")
+        if not (l.qn.is_empty() and l.kn.is_empty())
+            and not (l.q.bias.is_empty() and l.k.bias.is_empty())
+            return Fail(msg: "q and k norms after a qkv bias are not on std.gpu.token yet")
+    hd := c.hd
+    nr := if c.n_rot == 0 then hd else c.n_rot
+    if nr % 2 != 0 or nr > hd or m.inv_freq.len() != nr / 2
+        return Fail(msg: "a rotation of {nr} of {hd} features is not on std.gpu.token")
+    if not m.inv_swa.is_empty() and m.inv_swa.len() != nr / 2
+        return Fail(msg: "the window layers' rotation is not on std.gpu.token")
+    # The order: llama.cpp's pairs back to Hugging Face's halves (`unperm`),
+    # then the still features out of the rotated halves.
+    file := if c.rope_perm then [f.to_int() for f in unperm(
+        [i.to_float() for i in 0..hd],
+        1,
+        hd,
+        c.n_rot,
+    )] else [i for i in 0..hd]
+    perm := [file[std_hf_feature(j, hd, nr)] for j in 0..hd]
+    # Each layer's table: zeros where it does not rotate.
+    zero := [0.0 for _ in 0..hd / 2]
+    main := std_table(m.inv_freq, hd)
+    tabs := [
+        if not l.rope then zero elif l.swa and not m.inv_swa.is_empty() then std_table(
+            m.inv_swa,
+            hd,
+        ) else main
+        for l in m.layers
+    ]
+    # The rotation's magnitude joins the score's scale where every feature of
+    # every layer turns with it.
+    mut scale := if c.att_scale > 0.0 then c.att_scale else 0.0
+    if c.rope_mscale != 1.0
+        if nr != hd or m.swa_plain or m.layers.any(|l| not l.rope)
+            return Fail(msg: "a rotation magnitude on part of the features is not on std.gpu.token yet")
+        base := if scale > 0.0 then scale else 1.0 / hd.to_float().sqrt()
+        scale = base * c.rope_mscale * c.rope_mscale
+    windowed := c.swa > 0 and m.layers.any(|l| l.swa)
+    mut alt := List[bool]()
+    mut t0 := List[float]()
+    mut t1 := List[float]()
+    for li in 0..m.layers.len()
+        a := if windowed then m.layers[li].swa else (t0.len() > 0 and tabs[li] != t0)
+        if a
+            if t1.is_empty()
+                t1 = tabs[li]
+            elif tabs[li] != t1
+                return Fail(msg: "layers that rotate by more than two tables are not on std.gpu.token")
+        else
+            if t0.is_empty()
+                t0 = tabs[li]
+            elif tabs[li] != t0
+                return Fail(msg: "layers that rotate by more than two tables are not on std.gpu.token")
+        alt.push(a)
+    if t0.is_empty()
+        t0 = main
+    plain := perm == [i for i in 0..hd] and t0 == main and std_plain_freqs(m)
+    StdPlan(
+        perm: perm,
+        freqs: if plain then [] else t0,
+        freqs_swa: if alt.any(|a| a) then t1 else [],
+        alt: alt,
+        swa: if windowed then c.swa else 0,
+        att_scale: scale,
+    )
+
+## `std_plan`, or `none` where the graph is beyond it.
+fn std_plan_opt(m Model) StdPlan?
+    p := std_plan(m) else
+        return none
+    p
+
+## The device rows of a q or k matrix of `heads` heads: row `h * hd + j` is
+## the file's row `h * hd + perm[j]`.
+fn std_rows(p StdPlan, heads int) List[int]
+    hd := p.perm.len()
+    [h * hd + p.perm[j] for h in 0..heads for j in 0..hd]
+
+## Norm weights `w` of q or k in the device's order: shared by the heads
+## (`hd`) or over all of them.
+fn std_norm_w(p StdPlan, w List[float], heads int) List[float]
+    if w.is_empty()
+        return w
+    hd := p.perm.len()
+    if w.len() == hd
+        return [w[p.perm[j]] for j in 0..hd]
+    src := std_rows(p, heads)
+    [w[s] for s in src]
+
+## `std_kpart` with the rows `src` of the file's matrix, in that order (and
+## its bias): a K-quant row is whole super-blocks, so rows move as they are.
+fn std_kpart_rows(m Model, q QLin, src List[int]) gtk.KPart
+    rb := (q.cols / 256) * kblock_bytes(q.fmt)
+    gtk.KPart(
+        fmt: if q.fmt == FMT_Q4_K then 4 else 6,
+        rows: q.rows,
+        w: join_pairs([m.d[q.woff + s * rb..q.woff + (s + 1) * rb] for s in src]),
+        bias: if q.bias.is_empty() then q.bias else [q.bias[s] for s in src],
+    )
+
+## Whether the plan keeps every head's features where the file has them.
+fn std_plan_same(p StdPlan) bool
+    p.perm == [i for i in 0..p.perm.len()]
+
+# ---- The CPU stand-in of the device's plan ----
+
+## The device's plan run on the CPU in double precision
+## (`AIL_LLM_TOKEN_CPU=1` with a K-quant file): the decoder's inputs as
+## `std_open` makes them (the rows in the plan's order, its tables, scale and
+## window, the caches in half precision as the device keeps them), each step
+## what `Decoder.step` computes. Its tokens against the CPU's exact path check
+## the plan.
+struct SSim
+    plan StdPlan
+    kv ref SimKv
+
+## Keys and values of each layer, a position each.
+struct SimKv
+    ks List[List[List[float]]]
+    vs List[List[List[float]]]
+
+fn new_ssim(m Model) SSim ! Fail
+    SSim(plan: std_plan(m)?, kv: ref SimKv(
+        ks: [List[List[float]]() for _ in 0..m.cfg.n_layers],
+        vs: [List[List[float]]() for _ in 0..m.cfg.n_layers],
+    ))
+
+## One token's logits through the stand-in: `x` the embedded input at `pos`
+## (the caches cut back to `pos` first, as the device overwrites them).
+fn ssim_step(m Model, s SSim, x0 List[float], pos int) List[float]
+    c := m.cfg
+    p := s.plan
+    hd := c.hd
+    nq := c.n_heads * hd
+    scale := if p.att_scale > 0.0 then p.att_scale else 1.0 / hd.to_float().sqrt()
+    qrows := std_rows(p, c.n_heads)
+    krows := std_rows(p, c.n_kv)
+    mut x := x0
+    for li in 0..c.n_layers
+        l := m.layers[li]
+        h := rms(x, l.ln1, c.eps)
+        qkv := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+        mut q := [qkv[0][r] for r in qrows]
+        mut k := [qkv[1][r] for r in krows]
+        q = ssim_norm(q, std_norm_w(p, l.qn, c.n_heads), c.n_heads, hd, c.eps)
+        k = ssim_norm(k, std_norm_w(p, l.kn, c.n_kv), c.n_kv, hd, c.eps)
+        tab := if p.alt[li] then p.freqs_swa else (if p.freqs.is_empty() then std_table(m.inv_freq, hd) else p.freqs)
+        cs := [(pos.to_float() * f).cos() for f in tab]
+        sn := [(pos.to_float() * f).sin() for f in tab]
+        q.rope(c.n_heads, hd, cs, sn)
+        k.rope(c.n_kv, hd, cs, sn)
+        mut ks := s.kv.ks[li]
+        mut vs := s.kv.vs[li]
+        while ks.len() > pos
+            _ := ks.pop()
+            _ := vs.pop()
+        ks.push([round_f16(v) for v in k])
+        vs.push([round_f16(v) for v in qkv[2]])
+        s.kv.ks[li] = ks
+        s.kv.vs[li] = vs
+        n := pos + 1
+        from := if p.alt[li] and p.swa > 0 then (n - p.swa).max(0) else 0
+        grp := c.n_heads / c.n_kv
+        mut att := [0.0 for _ in 0..nq]
+        for hh in 0..c.n_heads
+            kh := hh / grp
+            mut sc := List[float]()
+            for t in from..n
+                mut d := 0.0
+                for j in 0..hd
+                    d += q[hh * hd + j] * ks[t][kh * hd + j]
+                d *= scale
+                if c.att_softcap != 0.0
+                    d = c.att_softcap * (d / c.att_softcap).tanh()
+                sc.push(d)
+            mut mx := -float.INF
+            for v in sc
+                mx = mx.max(v)
+            mut sum := 0.0
+            mut e := List[float]()
+            for v in sc
+                ev := (v - mx).exp()
+                e.push(ev)
+                sum += ev
+            for t in from..n
+                w := e[t - from] / sum
+                for j in 0..hd
+                    att[hh * hd + j] += w * vs[t][kh * hd + j]
+        mut o := matvec(m.d, l.o, m.bf, att)
+        if not l.post1.is_empty()
+            o = rms(o, l.post1, c.eps)
+        x2 := [x[i] + o[i] for i in 0..c.dim]
+        h2 := rms(x2, l.ln2, c.eps)
+        gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
+        a := act_mul(c, gu[0], gu[1], 0, c.ffn)
+        mut dn := matvec(m.d, l.down, m.bf, a)
+        if not l.post2.is_empty()
+            dn = rms(dn, l.post2, c.eps)
+        x = [x2[i] + dn[i] for i in 0..c.dim]
+    xn := rms(x, m.norm, c.eps)
+    cap_logits(m, matvec(m.d, m.head, m.bf, xn))
+
+## `v` (`heads` heads of `hd`) through the device's q or k norm `w`: shared
+## by the heads (`hd` weights) or one over all of them; none where empty.
+fn ssim_norm(v List[float], w List[float], heads int, hd int, eps float) List[float]
+    if w.is_empty()
+        return v
+    if w.len() == heads * hd and heads > 1
+        return rms(v, w, eps)
+    [rms(v[h * hd..(h + 1) * hd], w, eps) for h in 0..heads].flatten()
+
+# ---- Tests ----
+
+## The device order of a partial rotation puts the rotated halves at
+## (j, j + hd / 2) and keeps every feature once.
+@test fn std_hf_feature_is_a_permutation()
+    for nr in [4, 8, 16]
+        xs := [std_hf_feature(j, 16, nr) for j in 0..16]
+        mut seen := [false for _ in 0..16]
+        for v in xs
+            seen[v] = true
+        assert(seen.all(|b| b))
+        for j in 0..nr / 2
+            assert_eq(xs[j], j)
+            assert_eq(xs[8 + j], nr / 2 + j)
+
+## A partial rotation in the device's order with still pairs at frequency 0
+## gives each pair of features `rope_part` turns the same numbers.
+@test fn std_partial_rotation_is_rope_part()
+    hd := 16
+    nr := 8
+    inv := [0.3, 0.1, 0.03, 0.01]
+    v := [(i * 7 % 11).to_float() - 5.0 for i in 0..2 * hd]
+    pos := 13.0
+    cs := [(pos * f).cos() for f in inv]
+    sn := [(pos * f).sin() for f in inv]
+    mut want := v
+    rope_part(mut want, 2, hd, nr, cs, sn)
+    tab := std_table(inv, hd)
+    mut got := [v[h * hd + std_hf_feature(j, hd, nr)] for h in 0..2 for j in 0..hd]
+    got.rope(2, hd, [(pos * f).cos() for f in tab], [(pos * f).sin() for f in tab])
+    for h in 0..2
+        for j in 0..hd
+            assert_eq(got[h * hd + j], want[h * hd + std_hf_feature(j, hd, nr)])
