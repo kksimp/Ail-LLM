@@ -9,6 +9,7 @@
 #   ./run.sh tokcheck MODEL...             token ids against llama.cpp (GGUF) or Hugging Face (tools/tokcheck.py)
 #   ./run.sh align MODEL_DIR               pad model.safetensors so the GPU forms map its weights with no copy
 #   ./run.sh check MODEL_DIR               compare with the NumPy reference
+#   ./run.sh embedcheck MODEL.gguf [TEXT]...  `embed` against llama-embedding (LLAMA_EMBEDDING, LLAMA_TOKENIZE; tools/embedcheck.py)
 #   ./run.sh serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64|i8] [--act 8] [--ahead N]  resident engine: JSON lines on stdin/stdout
 #   ./run.sh kvcheck [MODEL_DIR] [-n N] [--variants kf16,g16,head,g32,g8,chan] [--long 4096,16384]  --kv i8 forms against f16
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
@@ -65,7 +66,7 @@ build() {
 cmd="${1:-}"
 case "$cmd" in
     "" | -h | --help)
-        sed -n '2,17p' "$0"
+        sed -n '2,18p' "$0"
         ;;
     build)
         build
@@ -180,6 +181,11 @@ case "$cmd" in
     check)
         build
         exec tools/check.sh "${2:?MODEL_DIR}" ${accel:+--accel}
+        ;;
+    embedcheck)
+        build
+        shift
+        exec python3 tools/embedcheck.py "$@"
         ;;
     tokcheck)
         build

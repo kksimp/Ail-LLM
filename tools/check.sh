@@ -66,6 +66,11 @@ while IFS= read -r prompt; do
     if [ -n "$gguf" ] && [ -n "${LLAMA_TOKENIZE:-}" ]; then
         # llama.cpp's own ids for the prompt (BOS included as it adds it).
         want_ids="$("$LLAMA_TOKENIZE" -m "$model" -f build/check-prompt.txt --ids --no-escape --log-disable 2>/dev/null | tr -d '[],\r' | xargs)"
+        # llama-tokenize adds the special tokens only when the file adds BOS;
+        # a file that adds EOS alone (T5) gets it from llama-simple and from us.
+        want_ids="$want_ids$($py -c 'import sys; sys.path.insert(0, "tools/ref"); from gguf_ref import read_gguf
+m = read_gguf(sys.argv[1])[1]
+if m.get("tokenizer.ggml.add_eos_token") and not m.get("tokenizer.ggml.add_bos_token", True): print(" %d" % m["tokenizer.ggml.eos_token_id"], end="")' "$model")"
         if [ "$want_ids" != "$got_ids" ]; then
             echo "FAIL tokenize: $prompt"; echo "  want $want_ids"; echo "  got  $got_ids"; fails=$((fails + 1)); continue
         fi
