@@ -760,6 +760,10 @@ attention and activations stay on the CPU, which packs each product's inputs, so
 four round trips (q, k and v; the output projection; gate and up; down). Matrices of other
 formats (F16, F32, the K-quants) stay on the CPU, and the load line counts them: an F16 file
 (all-MiniLM-L6-v2 F16) runs wholly on the CPU, as AIL's std.gpu has no exact F16 product yet.
+A batch is one upload of every token's packed inputs and one output buffer, the jobs binding
+them at offsets; on Vulkan, whose built-in kernels ignore those offsets at this AIL
+(kksimp/ail#2471), each chunk of five tokens has buffers of its own instead
+(`AIL_LLM_GPU_OFFS=1` takes the offsets there, for an AIL with the fix).
 
 ## Drafts
 
