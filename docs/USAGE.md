@@ -50,6 +50,30 @@ with the bias, the residuals, both RMSNorms and SwiGLU as AIL's decode ops: four
 packs for the next one. Attention stays on the CPU over the CPU's cache. The hidden states are
 the CPU's bit for bit (`SAMEBITS_EXTRA="--gpu-layers exact --gpu-head exact" ./run.sh samebits`).
 
+`--gpu-moe exact` (also for `serve` and `kernels`) puts a mixture of experts' experts on the GPU
+(`src/llm/gmoe.ail`), on AIL's own kernels only, so on Metal, CUDA and Vulkan alike. Every
+expert tensor of every mixture layer (the routed experts' gate, up and down, a shared expert's,
+GroveMoE's chunk experts') goes to the device once as the file's own blocks (the file's pages on
+Metal, one copy elsewhere). The router and the gating (softmax, sigmoid, gpt-oss, selection
+bias, group-limited routing, weights before the experts) stay on the CPU; then the picked
+experts' and the shared expert's gate and up products are one `run_all` of std.gpu.quant's block
+kernels over just those experts' rows, the activation is the CPU's, and the down products a
+second `run_all`. A prompt pass or a draft batches its tokens: four tokens' products a
+`run_all`. The kernels give the integer block sums, the CPU's own; Q4_0 and Q8_0 sums, and with
+`--act 8` those of Q4_K, Q5_K and Q2_K, are folded on the device by std.gpu.decode's `fold`
+(only the finished rows are read back), the others (Q6_K, Q3_K, and the K-quants in the exact
+mode's three planes) are read back and folded on the CPU in its own order. So every product is
+the CPU's bit for bit, which the option checks on a made-up input through the first mixture
+layer before it turns on; the tokens are those of the CPU (`CHECK_EXTRA="--gpu-moe exact"
+python3 tools/check.py FILE.gguf`). Expert tensors in formats without block kernels on the GPU
+(Q5_0, MXFP4, IQ4_NL, IQ4_XS, F16, BF16, F32, Q4_1, Q5_1) stay on the CPU, as do Q6_K tensors
+under `--q6 fast`; the line printed at start says how many. The attention and the dense layers
+stay on the CPU. `AIL_LLM_XFOLD=cpu` folds every product on the CPU (to compare);
+`AIL_LLM_SOFT_F64=1` runs the device's fold in software binary64, the arithmetic of Metal, on a
+Vulkan device that has doubles. `./run.sh kernels FILE.gguf --gpu-moe exact [REPS]` prints only
+the first mixture layer's MLP for one token and for a pass of four, on the CPU and with the
+experts on the device, and whether the bits agree.
+
 `--gpu-token f32` (also for `serve`) runs a whole decode token on the GPU as one plan: every
 layer, the final norm, the head and the argmax in one `run_all` on AIL's f32 profile (AIL's
 fastest token plan of seed 30a: 12 dispatches a layer), the KV cache on the device in half
@@ -200,7 +224,7 @@ kernel does and gets the same exact integer sums per group. With 4-bit weights t
 are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
 tokens in each float lane (one multiply-add does both) and still be exact.
 
-`./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
+`./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
 token and one layer's parts outside the products, with attention over N positions (default
 64; past 64 the keys and values are made up) on the cache of `--kv` (default f16, as
@@ -562,6 +586,7 @@ A model can be one GGUF file in place of a model directory, in every command:
 ./run.sh gguf FILE.gguf            # print the metadata and the tensors by type
 ./run.sh align MODEL_DIR [OUT_DIR] # MLX directory: pad the weight file's header so the GPU can map it (below)
 tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
+CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```
 
 The config, the tokenizer and the chat template come from the file's metadata, and the
@@ -960,7 +985,7 @@ The server takes the command line's model flags, at startup, for every request:
 ```
 ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|exact]
     [--bf16-fold kernel|ail] [--full-head] [--stepwise]
-    [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact]
+    [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact]
     [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh]
     [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]
     [--helper MODEL_DIR [--helper-k K] [--helper-p P] [--helper-threads N]
@@ -990,6 +1015,7 @@ src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/llm/st.ail         safetensors header
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
+src/llm/gmoe.ail       the mixtures' experts on the GPU (`--gpu-moe exact`): block kernels, folds, a pass's tokens batched
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
