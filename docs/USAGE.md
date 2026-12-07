@@ -643,7 +643,9 @@ Architectures: `bert` (MiniLM, BGE), `nomic-bert`, `jina-bert-v2` (ALiBi, GeGLU)
 (alternating local windows, its own rotation base for them), `t5encoder` and
 `gemma-embedding` (`src/llm/enc.ail`: one encoder with the norms after or before each block,
 LayerNorm or RMSNorm, learned positions, rotation, ALiBi or relative buckets, by the file's
-architecture and metadata). A `t5` file is refused, as llama-embedding refuses it.
+architecture and metadata). A `t5` file is refused, as llama-embedding refuses it. A
+`t5encoder` file's tokens attend both ways, as in T5 (llama-embedding runs it causally
+unless the file says `attention.causal = false`; [ARCHITECTURES.md](ARCHITECTURES.md)).
 `./run.sh embedcheck MODEL.gguf [TEXT]...` checks each text's ids against `llama-tokenize`
 and each vector against `llama-embedding`'s (cosine at least 0.9999), with
 `LLAMA_EMBEDDING` and `LLAMA_TOKENIZE` naming llama.cpp's programs.

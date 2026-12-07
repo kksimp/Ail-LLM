@@ -39,7 +39,8 @@ class T5:
     def __init__(self, path):
         data, meta, t = read_gguf(path)
         self.data, self.t, self.cache = data, t, {}
-        g = lambda k, d=None: meta.get(f"t5.{k}", d)
+        arch = meta.get("general.architecture", "t5")
+        g = lambda k, d=None: meta.get(f"{arch}.{k}", d)
         self.nh = g("attention.head_count")
         self.hd = g("attention.key_length", g("embedding_length") // self.nh)
         self.eps = g("attention.layer_norm_rms_epsilon", 1e-6)

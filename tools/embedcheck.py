@@ -37,8 +37,27 @@ def run(cmd):
     return p, time.time() - t
 
 
+def number(x):
+    try:
+        float(x)
+        return True
+    except ValueError:
+        return False
+
+
 def vectors(text):
-    return [[float(x) for x in line.split()] for line in text.splitlines() if line.strip() and not line.startswith(("embed", "ids"))]
+    return [[float(x) for x in line.split()] for line in text.splitlines() if line.split() and all(number(x) for x in line.split())]
+
+
+def eos_suffix(model):
+    """llama-tokenize adds the special tokens only when the file adds BOS; a
+    file that adds EOS alone (T5) gets it from llama-embedding and from us."""
+    sys.path.insert(0, os.path.join(ROOT, "tools", "ref"))
+    from gguf_ref import read_gguf
+    m = read_gguf(model)[1]
+    if m.get("tokenizer.ggml.add_eos_token") and not m.get("tokenizer.ggml.add_bos_token", True):
+        return " %d" % m["tokenizer.ggml.eos_token_id"]
+    return ""
 
 
 def llama_vectors(cmd):
@@ -72,6 +91,7 @@ def main():
     if not le or not lt:
         sys.exit("set LLAMA_EMBEDDING and LLAMA_TOKENIZE to llama.cpp's programs")
     fails = 0
+    eos = eos_suffix(model)
     os.makedirs(os.path.join(ROOT, "build"), exist_ok=True)
     tf = os.path.join(ROOT, "build", "embedcheck-text.txt")
     for text in texts:
@@ -79,7 +99,7 @@ def main():
             f.write(text)
         got_ids = subprocess.run([BIN, "tokenize", model, tf], capture_output=True, text=True).stdout.strip()
         p = subprocess.run([lt, "-m", model, "-f", tf, "--ids", "--log-disable"], capture_output=True, text=True)
-        want_ids = " ".join(p.stdout.replace("[", " ").replace("]", " ").replace(",", " ").split())
+        want_ids = " ".join(p.stdout.replace("[", " ").replace("]", " ").replace(",", " ").split()) + eos
         if want_ids != got_ids:
             print(f"FAIL tokenize: {text}\n  want {want_ids}\n  got  {got_ids}")
             fails += 1
