@@ -46,8 +46,11 @@ def read_gguf(path):
                 for _ in range(n):
                     at[0] += 8 + struct.unpack_from("<Q", data, at[0])[0]
                 return None
-            at[0] += n * struct.calcsize("<" + SCALAR[et])
-            return None
+            if n > 4096:
+                at[0] += n * struct.calcsize("<" + SCALAR[et])
+                return None
+            # A short array of numbers (per-layer values: LFM2's head_count_kv).
+            return [take(SCALAR[et]) for _ in range(n)]
         return take(SCALAR[t])
 
     if bytes(data[:4]) != b"GGUF":
@@ -234,6 +237,12 @@ class GModel(Model):
         self.n_layers = g("block_count") - g("nextn_predict_layers", 0)
         self.n_heads = g("attention.head_count")
         self.n_kv = g("attention.head_count_kv", self.n_heads)
+        # A per-layer count of KV heads (LFM2): 0 marks a layer without attention
+        # (a short convolution, lfm.ail); the others share one count.
+        self.recr = [False] * self.n_layers
+        if isinstance(self.n_kv, list):
+            self.recr = [k == 0 for k in self.n_kv[:self.n_layers]]
+            self.n_kv = max(self.n_kv)
         self.dim = g("embedding_length")
         self.hd = g("attention.key_length", self.dim // self.n_heads)
         self.eps = g("attention.layer_norm_rms_epsilon", g("attention.layer_norm_epsilon", 1e-6))
@@ -365,7 +374,7 @@ class GModel(Model):
                 L[ours + ".b"] = get(bias) if bias in t else 0.0
             L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
             n2 = "ffn_norm" if f"blk.{i}.ffn_norm.weight" in t else (
-                "post_attention_norm" if arch == "seed_oss" else "attn_norm_2")
+                "post_attention_norm" if arch in ("seed_oss", "qwen3next") else "attn_norm_2")
             oss = arch in ("gpt-oss", "openai-moe")
             if oss:
                 n2 = "post_attention_norm"
@@ -391,12 +400,31 @@ class GModel(Model):
                 L["mla"] = M
             L["post2"] = opt(f"blk.{i}.post_ffw_norm.weight")
             L["moe"] = self.load_moe(arch, meta, t, data, i) if f"blk.{i}.ffn_gate_inp.weight" in t else None
+            L["conv"] = None
+            L["gdn"] = None
+            L["qgate"] = arch == "qwen3next" and f"blk.{i}.ssm_ba.weight" not in t
+            if f"blk.{i}.ssm_ba.weight" in t:
+                p = f"blk.{i}"
+                hk, nk, nv = g("ssm.state_size"), g("ssm.group_count"), g("ssm.time_step_rank")
+                L["gdn"] = {"qkv": get(f"{p}.attn_qkv.weight"), "z": get(f"{p}.attn_gate.weight"),
+                            "ba": get(f"{p}.ssm_ba.weight"), "out": get(f"{p}.ssm_out.weight"),
+                            "w": get(f"{p}.ssm_conv1d.weight").astype(np.float64),
+                            "dt": opt(f"{p}.ssm_dt.bias"), "a": opt(f"{p}.ssm_a"),
+                            "norm": opt(f"{p}.ssm_norm.weight"),
+                            "hk": hk, "nk": nk, "nv": nv, "hv": g("ssm.inner_size") // nv,
+                            "hist": [], "S": None}
+            if f"blk.{i}.shortconv.in_proj.weight" in t:
+                L["conv"] = {"in": get(f"blk.{i}.shortconv.in_proj.weight"),
+                             "w": get(f"blk.{i}.shortconv.conv.weight").astype(np.float64),
+                             "out": get(f"blk.{i}.shortconv.out_proj.weight"), "hist": []}
             self.layers.append(L)
-        self.norm_w = opt("output_norm.weight")
+        lfm = arch in ("lfm2", "lfm2moe")
+        # LFM2's final norm is named token_embd_norm (llama.cpp's OUTPUT_NORM_LFM2).
+        self.norm_w = opt("token_embd_norm.weight" if lfm else "output_norm.weight")
         self.norm_b = opt("output_norm.bias")
         self.head_b = opt("output.bias")
         self.pos_embd = get("position_embd.weight") if "position_embd.weight" in t else None
-        self.embd_norm = (opt("token_embd_norm.weight"), opt("token_embd_norm.bias"))
+        self.embd_norm = (None, None) if lfm else (opt("token_embd_norm.weight"), opt("token_embd_norm.bias"))
         self.parallel = (arch in PARALLEL or (arch == "gptneox" and meta.get("gptneox.use_parallel_residual", True))
                          or (arch == "stablelm" and self.layers[0]["ln2"] is None))
         if any(L["mla"] is not None for L in self.layers):
@@ -456,8 +484,8 @@ class GModel(Model):
             "down_b": bias(f"{p}.ffn_down_exps.bias"),
             "gstride": 2 * ffn if fused else ffn, "uoff": ffn if fused else 0,
             "gating": gating,
-            "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3") or bool(g("expert_weights_norm", False)),
-            "scale": g("expert_weights_scale", 0.0),
+            "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3", "lfm2moe", "qwen3next") or bool(g("expert_weights_norm", False)),
+            "scale": 0.0 if arch == "lfm2moe" else g("expert_weights_scale", 0.0),
             "oai": arch in ("gpt-oss", "openai-moe"),
             "sel_b": bias(f"{p}.exp_probs_b.bias"),
             "sh": None, "sh_inp": bias(f"{p}.ffn_gate_inp_shexp.weight"),
@@ -612,6 +640,62 @@ class GModel(Model):
         out[..., half:nr] = b * c + a * s
         return out
 
+    def shortconv(self, C, h):
+        """LFM2's short convolution (llama.cpp's build_lfm_shortconv): in_proj gives b, c
+        and x; b * x goes through a causal depthwise convolution of l_cache taps over the
+        last positions (zeros before the first), times c, then out_proj."""
+        bcx = C["in"] @ h
+        d = self.dim
+        C["hist"].append(bcx[:d] * bcx[2 * d:])
+        taps = C["w"].shape[1]
+        y = np.zeros(d)
+        for k in range(taps):
+            j = len(C["hist"]) - taps + k
+            if j >= 0:
+                y = y + C["hist"][j] * C["w"][:, k]
+        return C["out"] @ (bcx[d:2 * d] * y)
+
+    def gdn(self, G, h):
+        """Qwen3-Next's gated delta net (llama.cpp's build_layer_attn_linear and ggml's
+        gated_delta_net, src/llm/gdn.ail): a causal convolution and SiLU of qkv, L2-normed
+        queries and keys, per value head a state decayed by exp(g) that learns v against k
+        at rate beta and is read by q / sqrt(hv), then a gated RMSNorm and ssm_out."""
+        hk, nk, nv, hv = G["hk"], G["nk"], G["nv"], G["hv"]
+        r = nv // nk
+        mixed = G["qkv"] @ h
+        z = G["z"] @ h
+        ba = (G["ba"] @ h).reshape(nk, 2 * r)
+        b, a = ba[:, :r].reshape(-1), ba[:, r:].reshape(-1)
+        beta = 1.0 / (1.0 + np.exp(-b))
+        x = a + G["dt"]
+        gate = np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))) * G["a"]
+        G["hist"].append(mixed)
+        dc = G["w"].shape[1]
+        c = np.zeros(len(mixed))
+        for k in range(dc):
+            j = len(G["hist"]) - dc + k
+            if j >= 0:
+                c = c + G["hist"][j] * G["w"][:, k]
+        c = c / (1.0 + np.exp(-c))
+        kd = nk * hk
+        l2 = lambda v: v / np.sqrt(np.sum(v * v) + self.eps)
+        qs = [l2(c[i * hk:(i + 1) * hk]) for i in range(nk)]
+        ks = [l2(c[kd + i * hk:kd + (i + 1) * hk]) for i in range(nk)]
+        if G["S"] is None:
+            G["S"] = np.zeros((nv, hv, hk))
+        out = np.empty((nv, hv))
+        for hh in range(nv):
+            q, k = qs[hh // r], ks[hh // r]
+            v = c[2 * kd + hh * hv:2 * kd + (hh + 1) * hv]
+            S = G["S"][hh] * np.exp(gate[hh])
+            dl = (v - S @ k) * beta[hh]
+            S = S + np.outer(dl, k)
+            G["S"][hh] = S
+            o = S @ q / np.sqrt(hv)
+            zz = z[hh * hv:(hh + 1) * hv]
+            out[hh] = self.rms(o, G["norm"]) * (zz / (1.0 + np.exp(-zz)))
+        return G["out"] @ out.reshape(-1)
+
     def step(self, tok, pos):
         x = self.embed[tok].astype(np.float64) * self.emb_scale
         if self.pos_embd is not None:
@@ -620,49 +704,60 @@ class GModel(Model):
             x = self.norm(x, *self.embd_norm)
         for i, L in enumerate(self.layers):
             h = self.norm(x, L["ln1"], L["ln1b"]) if L["ln1"] is not None or self.ln else x
-            clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
-            if L["mla"] is not None:
-                q, k, v = self.mla_qkv(L["mla"], h)
+            if L["conv"] is not None:
+                o = self.shortconv(L["conv"], h)
+            elif L["gdn"] is not None:
+                o = self.gdn(L["gdn"], h)
             else:
-                q = clip(L["q_proj"] @ h + L["q_proj.b"])
-                k = clip(L["k_proj"] @ h + L["k_proj.b"])
-                v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
-            q = q.reshape(self.n_heads, self.hd) if self.qk_after else q
-            k = k.reshape(self.n_kv, self.hd) if self.qk_after else k
-            inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
-            ms = 1.0 if (self.swa[i] and self.swa_plain) else None
-            if self.qk_after and self.rope_on[i]:
-                q = self.rope_at(q, pos, inv, ms)
-                k = self.rope_at(k, pos, inv, ms)
-            q = self.qk_norm(q.reshape(-1), L["qn"], self.n_heads)
-            k = self.qk_norm(k.reshape(-1), L["kn"], self.n_kv)
-            if not self.qk_after and self.rope_on[i]:
-                q = self.rope_at(q, pos, inv, ms)
-                k = self.rope_at(k, pos, inv, ms)
-            self.k[i].append(k)
-            self.v[i].append(v)
-            K = np.stack(self.k[i])
-            V = np.stack(self.v[i])
-            start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
-            rep = self.n_heads // self.n_kv
-            out = np.empty((self.n_heads, self.hd))
-            for hh in range(self.n_heads):
-                kv = hh // rep
-                sc = K[start:, kv, :] @ q[hh] * self.scale
-                if self.alibi:
-                    sc = sc + self.slope(hh) * (np.arange(start, pos + 1) - pos)
-                if self.att_cap:
-                    sc = self.att_cap * np.tanh(sc / self.att_cap)
-                mx = sc.max() if L["sinks"] is None else max(sc.max(), L["sinks"][hh])
-                sc = np.exp(sc - mx)
-                tot = sc.sum() + (0.0 if L["sinks"] is None else np.exp(L["sinks"][hh] - mx))
-                sc /= tot
-                out[hh] = sc @ V[start:, kv, :]
-            if L["mla"] is not None:
-                out = out[:, :L["mla"]["vd"]]
-            o = L["o_proj"] @ out.reshape(-1) + L["o_proj.b"]
-            if L["post1"] is not None:
-                o = self.rms(o, L["post1"])
+                clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
+                if L["mla"] is not None:
+                    q, k, v = self.mla_qkv(L["mla"], h)
+                else:
+                    q = clip(L["q_proj"] @ h + L["q_proj.b"])
+                    if L["qgate"]:
+                        # Qwen3-Next: each head's query rows, then its gate's.
+                        qg = q.reshape(self.n_heads, 2, self.hd)
+                        q, qgate = qg[:, 0].reshape(-1), qg[:, 1].reshape(-1)
+                    k = clip(L["k_proj"] @ h + L["k_proj.b"])
+                    v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
+                q = q.reshape(self.n_heads, self.hd) if self.qk_after else q
+                k = k.reshape(self.n_kv, self.hd) if self.qk_after else k
+                inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
+                ms = 1.0 if (self.swa[i] and self.swa_plain) else None
+                if self.qk_after and self.rope_on[i]:
+                    q = self.rope_at(q, pos, inv, ms)
+                    k = self.rope_at(k, pos, inv, ms)
+                q = self.qk_norm(q.reshape(-1), L["qn"], self.n_heads)
+                k = self.qk_norm(k.reshape(-1), L["kn"], self.n_kv)
+                if not self.qk_after and self.rope_on[i]:
+                    q = self.rope_at(q, pos, inv, ms)
+                    k = self.rope_at(k, pos, inv, ms)
+                self.k[i].append(k)
+                self.v[i].append(v)
+                K = np.stack(self.k[i])
+                V = np.stack(self.v[i])
+                start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
+                rep = self.n_heads // self.n_kv
+                out = np.empty((self.n_heads, self.hd))
+                for hh in range(self.n_heads):
+                    kv = hh // rep
+                    sc = K[start:, kv, :] @ q[hh] * self.scale
+                    if self.alibi:
+                        sc = sc + self.slope(hh) * (np.arange(start, pos + 1) - pos)
+                    if self.att_cap:
+                        sc = self.att_cap * np.tanh(sc / self.att_cap)
+                    mx = sc.max() if L["sinks"] is None else max(sc.max(), L["sinks"][hh])
+                    sc = np.exp(sc - mx)
+                    tot = sc.sum() + (0.0 if L["sinks"] is None else np.exp(L["sinks"][hh] - mx))
+                    sc /= tot
+                    out[hh] = sc @ V[start:, kv, :]
+                if L["mla"] is not None:
+                    out = out[:, :L["mla"]["vd"]]
+                if L["qgate"]:
+                    out = out * (1.0 / (1.0 + np.exp(-qgate.reshape(self.n_heads, self.hd))))
+                o = L["o_proj"] @ out.reshape(-1) + L["o_proj.b"]
+                if L["post1"] is not None:
+                    o = self.rms(o, L["post1"])
             if self.parallel:
                 h2 = h if L["ln2"] is None else self.norm(x, L["ln2"], L["ln2b"])
                 x = x + (o + self.mlp(L, h2))
@@ -686,6 +781,11 @@ class GModel(Model):
 def main():
     path, ids = sys.argv[1], [int(x) for x in sys.argv[2].split()]
     n = int(sys.argv[3]) if len(sys.argv) > 3 else 16
+    if read_gguf(path)[1].get("general.architecture") == "t5":
+        # An encoder-decoder: t5_ref.py.
+        import t5_ref
+        t5_ref.main(path, ids, n)
+        return
     print("prompt_ids", " ".join(map(str, ids)))
     m = GModel(path)
     logits = None

@@ -113,6 +113,16 @@ struct Layer
     ## `qn` and `kn` hold a weight vector for each head (a matrix in the
     ## file: StableLM 2 12B, Command R+), not one for all heads.
     qk_each bool = false
+    ## A short convolution (lfm.ail, LFM2) in place of attention: `q` is then
+    ## its `in_proj` (`k` and `v` the same, unused) and `o` its `out_proj`.
+    conv ShortConv? = none
+    ## A gated delta net (gdn.ail, Qwen3-Next's linear attention) in place of
+    ## attention: `q`, `k` and `v` are then its `attn_qkv`, `attn_gate` and
+    ## `ssm_ba`, `o` its `ssm_out`.
+    gdn Gdn? = none
+    ## Each query head's rows are its query then a gate whose sigmoid
+    ## multiplies its attention output (Qwen3-Next, `split_qgate`).
+    qgate bool = false
 
 ## The plain MLP's activations (`Config.act_plain`): llama.cpp's `ggml_gelu`
 ## and the square of ReLU.
@@ -245,6 +255,12 @@ pub struct Cache
     pub act16 bool
     ## Filled in the fast Q6_K mode (`Model.q6_fast`).
     pub q6f bool = false
+    ## Each short-convolution layer's history and its width (lfm.ail); empty
+    ## for models without them.
+    pub conv List[List[float]] = []
+    pub conv_w int = 0
+    ## Each gated-delta-net layer's state (gdn.ail); empty for models without.
+    pub gdn List[GdnState] = []
 
 pub fn new_cache(m Model) Cache
     Cache(
@@ -257,6 +273,9 @@ pub fn new_cache(m Model) Cache
         act8: m.act8,
         act16: m.act16,
         q6f: m.q6_fast,
+        conv: conv_lists(m),
+        conv_w: m.cfg.dim,
+        gdn: gdn_states(m),
     )
 
 ## A half-precision block of `w` values a position: `kh` and the bytes of `vh`.
@@ -382,7 +401,11 @@ pub fn truncate(mut c Cache, n int)
         return
     nb := (n + KV_BLOCK - 1) / KV_BLOCK
     r := n % KV_BLOCK
+    conv_truncate(mut c, n)
+    gdn_truncate(mut c, n)
     for li in 0..c.kv.len()
+        if c.kv[li].is_empty()
+            continue
         mut bs := c.kv[li][0..nb]
         if r != 0
             bs[nb - 1] = block_head(bs[nb - 1], r, c.w)
@@ -396,6 +419,8 @@ pub fn sealed(c Cache) Cache
     r := c.pos % KV_BLOCK
     if r != 0
         for li in 0..out.kv.len()
+            if out.kv[li].is_empty()
+                continue
             last := out.kv[li].len() - 1
             out.kv[li][last] = block_head(c.kv[li][last], r, c.w)
     out
@@ -1143,7 +1168,7 @@ pub fn arch_blocks(m Model) bool
         and l.qn.is_empty()
         and l.post1.is_empty()
         and m.inv_swa.is_empty()
-        and not m.layers.any(|ly| has_moe(ly) or has_mla(ly))
+        and not m.layers.any(|ly| has_moe(ly) or has_mla(ly) or is_rec(ly) or ly.qgate)
         and not c.norm_ln
         and not c.parallel
         and c.alibi == 0.0
@@ -1645,13 +1670,20 @@ fn layer_fwd(
     h := pre_norm(m, x, l.ln1, l.ln1b)
     qkv := layer_qkv(m, l, h)
     mut q := clamp_qkv(cfg, qkv[0])
+    mut qg := List[float]()
+    if l.qgate
+        q1, g1 := split_qgate(q, cfg.n_heads, cfg.hd)
+        q = q1
+        qg = g1
     mut k := clamp_qkv(cfg, qkv[1])
     v := clamp_qkv(cfg, qkv[2])
     lc, ls := layer_rot(m, l, pos, cs, sn)
     qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
     qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
     kv_add1(mut kv, k, v, m)
-    att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
+    mut att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
+    if l.qgate
+        att = apply_qgate(att, qg)
     o := post_norm(m, matvec(m.d, l.o, m.bf, att_out(l, att)), l.post1)
     if cfg.parallel
         # Both from the layer's input (llama.cpp: attention plus MLP, then
@@ -1709,7 +1741,16 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
     sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
     mut x := embed_at(m, tok, pos)
     for li in 0..m.cfg.n_layers
-        x = layer_fwd(m, m.layers[li], x, mut c.kv[li], pos, cs, sn)
+        l := m.layers[li]
+        x = if is_rec(l) then rec_layer_fwd(m, l, x, mut c, li) else layer_fwd(
+            m,
+            l,
+            x,
+            mut c.kv[li],
+            pos,
+            cs,
+            sn,
+        )
     c.pos += 1
     x
 
@@ -1775,6 +1816,8 @@ fn layer_fwd_multi(
     sn List[List[float]],
     mut ns List[int],
 ) List[List[float]]
+    if is_rec(l)
+        return rec_layer_multi(m, l, xs, mut caches, li, owner, mut ns)
     cfg := m.cfg
     nt := xs.len()
     mut t := clock(ns)
@@ -1788,6 +1831,12 @@ fn layer_fwd_multi(
     ]
     mut qs := qkv[0]
     mut ks := qkv[1]
+    mut qgs := List[List[float]]()
+    if l.qgate
+        for j in 0..nt
+            q1, g1 := split_qgate(qs[j], cfg.n_heads, cfg.hd)
+            qs[j] = q1
+            qgs.push(g1)
     mut work := 0
     for j in 0..nt
         lc, ls := layer_rot(m, l, at[j], cs[j], sn[j])
@@ -1810,7 +1859,7 @@ fn layer_fwd_multi(
     hd := cfg.hd
     # The tokens' heads in one parallel loop once their positions together
     # reach `attention`'s bound; below it, each token's on this thread.
-    atts := if work >= 128
+    mut atts := if work >= 128
         tk := att_tasks(caches[owner[0]].kv[li], nh, nkv, PASS_TASK_HEADS)
         heads := [
             att_task(
@@ -1841,6 +1890,8 @@ fn layer_fwd_multi(
             for j in 0..nt
         ]
     t = lap(mut ns, ST_ATT, t)
+    if l.qgate
+        atts = [apply_qgate(atts[j], qgs[j]) for j in 0..nt]
     os := [
         post_norm(m, o, l.post1)
         for o in matvecs_k_ns(m.d, [l.o], m.bf, [att_out(l, a) for a in atts], mut ns)[0]

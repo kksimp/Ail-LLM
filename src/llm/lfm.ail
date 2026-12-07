@@ -1,0 +1,120 @@
+# LFM2's short convolutions, as llama.cpp's `build_lfm_shortconv` computes
+# them: a layer without attention (`head_count_kv` 0 for it) projects its
+# normed input into `b`, `c` and `x` (`shortconv.in_proj`, `Layer.q` here),
+# runs `b * x` through a causal depthwise convolution of `l` taps over the
+# last `l` positions (zeros before the first), multiplies by `c` and projects
+# back (`shortconv.out_proj`, `Layer.o`). Its MLP, norms and residuals are
+# the attention layers'.
+#
+# The state beside the KV cache is `Cache.conv`: for each such layer the
+# `b * x` of every position, `Cache.conv_w` numbers a position. Only the last
+# `l - 1` are read, but keeping them all makes `truncate` exact, so prompt
+# reuse and rewinding (drafts, the engine's saved prefixes) work as for the
+# KV cache. Cache files (`--save-cache`, kvfile.ail) do not hold it and are
+# refused for these models.
+
+pub struct ShortConv
+    ## The taps, `l` a channel: tap `k` of channel `ch` at `ch * l + k`, tap
+    ## `l - 1` on the newest position.
+    w List[float]
+    l int
+
+## Whether `l` is a short-convolution layer.
+fn has_conv(l Layer) bool
+    if cv := l.conv
+        return cv.l > 0
+    false
+
+## Whether any layer of `m` is a short convolution.
+pub fn model_has_conv(m Model) bool
+    m.layers.any(|l| has_conv(l))
+
+## The empty convolution state of a new cache: one history a layer.
+fn conv_lists(m Model) List[List[float]]
+    if not model_has_conv(m)
+        return []
+    [List[float]() for _l in 0..m.cfg.n_layers]
+
+## Cuts each layer's convolution history back to its first `n` positions
+## (`truncate`).
+fn conv_truncate(mut c Cache, n int)
+    for li in 0..c.conv.len()
+        if c.conv[li].len() > n * c.conv_w
+            c.conv[li] = c.conv[li][0..n * c.conv_w]
+
+## The convolution of one token: `bcx` is `in_proj` of its normed input;
+## `b * x` joins the layer's history `hist`, and the result is `c` times the
+## convolution of the last `l` positions, ready for `out_proj`.
+fn conv_mix(cv ShortConv, dim int, bcx List[float], mut hist List[float]) List[float]
+    hist.extend([bcx[i] * bcx[2 * dim + i] for i in 0..dim])
+    n := hist.len() / dim
+    mut y := [0.0 for _i in 0..dim]
+    for k in 0..cv.l
+        j := n - cv.l + k
+        if j >= 0
+            at := j * dim
+            for i in 0..dim
+                y[i] += hist[at + i] * cv.w[i * cv.l + k]
+    [bcx[dim + i] * y[i] for i in 0..dim]
+
+## `layer_fwd` for a short-convolution layer `l`: the convolution in place
+## of attention, then the MLP as every layer has it.
+fn conv_layer_fwd(m Model, l Layer, x List[float], mut hist List[float]) List[float]
+    cv := l.conv else return x
+    cfg := m.cfg
+    h := pre_norm(m, x, l.ln1, l.ln1b)
+    y := conv_mix(cv, cfg.dim, matvec(m.d, l.q, m.bf, h), mut hist)
+    o := post_norm(m, matvec(m.d, l.o, m.bf, y), l.post1)
+    x2 := [x[i] + o[i] for i in 0..cfg.dim]
+    h2 := pre_norm(m, x2, l.ln2, l.ln2b)
+    dn := post_norm(m, mlp_one(m, l, h2), l.post2)
+    [x2[i] + dn[i] for i in 0..cfg.dim]
+
+## `layer_fwd_multi` for a short-convolution layer: the products of every
+## token at once, the convolution token by token in order (a stream's tokens
+## come one after the other), each the numbers `conv_layer_fwd` gives it.
+fn conv_layer_multi(
+    m Model,
+    l Layer,
+    xs List[List[float]],
+    mut caches List[Cache],
+    li int,
+    owner List[int],
+    mut ns List[int],
+) List[List[float]]
+    cv := l.conv else return xs
+    cfg := m.cfg
+    nt := xs.len()
+    hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
+    bcx := matvecs_k_ns(m.d, [l.q], m.bf, hs, mut ns)[0]
+    mut ys := List[List[float]]()
+    for j in 0..nt
+        ys.push(conv_mix(cv, cfg.dim, bcx[j], mut caches[owner[j]].conv[li]))
+    os := [post_norm(m, o, l.post1) for o in matvecs_k_ns(m.d, [l.o], m.bf, ys, mut ns)[0]]
+    x2 := [[xs[j][i] + os[j][i] for i in 0..cfg.dim] for j in 0..nt]
+    h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
+    dn := [post_norm(m, y, l.post2) for y in mlp_tokens(m, l, h2, mut ns)]
+    [[x2[j][i] + dn[j][i] for i in 0..cfg.dim] for j in 0..nt]
+
+## The short convolution of layer prefix `p` of a GGUF file: its taps
+## (`shortconv.conv`, `dim` rows of `l`).
+fn gshortconv(d bytes, g Gguf, arch str, p str, dim int) ShortConv ! Fail
+    l := meta_int(g, "{arch}.shortconv.l_cache")?
+    w := gvec(d, g, "{p}.shortconv.conv.weight")?
+    if w.len() != dim * l
+        return Fail(msg: "{p}.shortconv.conv: {w.len()} taps, expected {dim} channels of {l}")
+    ShortConv(w: w, l: l)
+
+## The final norm's tensor: LFM2 files name it `token_embd_norm` (llama.cpp's
+## `LLM_TENSOR_OUTPUT_NORM_LFM2`), which is then no embedding norm.
+fn out_norm_name(arch str) str
+    if arch == "lfm2" or arch == "lfm2moe" then "token_embd_norm" else "output_norm"
+
+@test fn conv_mix_is_causal_over_l_taps()
+    # One channel, three taps 1, 10, 100 (oldest first); b = 1, c = 2.
+    cv := ShortConv(w: [1.0, 10.0, 100.0], l: 3)
+    mut hist := List[float]()
+    assert_eq(conv_mix(cv, 1, [1.0, 2.0, 3.0], mut hist), [600.0])
+    assert_eq(conv_mix(cv, 1, [1.0, 2.0, 5.0], mut hist), [2.0 * (30.0 + 500.0)])
+    assert_eq(conv_mix(cv, 1, [1.0, 2.0, 7.0], mut hist), [2.0 * (3.0 + 50.0 + 700.0)])
+    assert_eq(hist, [3.0, 5.0, 7.0])
