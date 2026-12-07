@@ -46,8 +46,11 @@ def read_gguf(path):
                 for _ in range(n):
                     at[0] += 8 + struct.unpack_from("<Q", data, at[0])[0]
                 return None
-            at[0] += n * struct.calcsize("<" + SCALAR[et])
-            return None
+            if n > 4096:
+                at[0] += n * struct.calcsize("<" + SCALAR[et])
+                return None
+            # A short array of numbers (per-layer values: LFM2's head_count_kv).
+            return [take(SCALAR[et]) for _ in range(n)]
         return take(SCALAR[t])
 
     if bytes(data[:4]) != b"GGUF":
@@ -215,6 +218,12 @@ class GModel(Model):
         self.n_layers = g("block_count") - g("nextn_predict_layers", 0)
         self.n_heads = g("attention.head_count")
         self.n_kv = g("attention.head_count_kv", self.n_heads)
+        # A per-layer count of KV heads (LFM2): 0 marks a layer without attention
+        # (a short convolution, lfm.ail); the others share one count.
+        self.recr = [False] * self.n_layers
+        if isinstance(self.n_kv, list):
+            self.recr = [k == 0 for k in self.n_kv[:self.n_layers]]
+            self.n_kv = max(self.n_kv)
         self.dim = g("embedding_length")
         self.hd = g("attention.key_length", self.dim // self.n_heads)
         self.eps = g("attention.layer_norm_rms_epsilon", g("attention.layer_norm_epsilon", 1e-6))
@@ -362,12 +371,19 @@ class GModel(Model):
                 L["mla"] = M
             L["post2"] = opt(f"blk.{i}.post_ffw_norm.weight")
             L["moe"] = self.load_moe(arch, meta, t, data, i) if f"blk.{i}.ffn_gate_inp.weight" in t else None
+            L["conv"] = None
+            if f"blk.{i}.shortconv.in_proj.weight" in t:
+                L["conv"] = {"in": get(f"blk.{i}.shortconv.in_proj.weight"),
+                             "w": get(f"blk.{i}.shortconv.conv.weight").astype(np.float64),
+                             "out": get(f"blk.{i}.shortconv.out_proj.weight"), "hist": []}
             self.layers.append(L)
-        self.norm_w = opt("output_norm.weight")
+        lfm = arch in ("lfm2", "lfm2moe")
+        # LFM2's final norm is named token_embd_norm (llama.cpp's OUTPUT_NORM_LFM2).
+        self.norm_w = opt("token_embd_norm.weight" if lfm else "output_norm.weight")
         self.norm_b = opt("output_norm.bias")
         self.head_b = opt("output.bias")
         self.pos_embd = get("position_embd.weight") if "position_embd.weight" in t else None
-        self.embd_norm = (opt("token_embd_norm.weight"), opt("token_embd_norm.bias"))
+        self.embd_norm = (None, None) if lfm else (opt("token_embd_norm.weight"), opt("token_embd_norm.bias"))
         self.parallel = (arch in PARALLEL or (arch == "gptneox" and meta.get("gptneox.use_parallel_residual", True))
                          or (arch == "stablelm" and self.layers[0]["ln2"] is None))
         if any(L["mla"] is not None for L in self.layers):
@@ -582,6 +598,21 @@ class GModel(Model):
         out[..., half:nr] = b * c + a * s
         return out
 
+    def shortconv(self, C, h):
+        """LFM2's short convolution (llama.cpp's build_lfm_shortconv): in_proj gives b, c
+        and x; b * x goes through a causal depthwise convolution of l_cache taps over the
+        last positions (zeros before the first), times c, then out_proj."""
+        bcx = C["in"] @ h
+        d = self.dim
+        C["hist"].append(bcx[:d] * bcx[2 * d:])
+        taps = C["w"].shape[1]
+        y = np.zeros(d)
+        for k in range(taps):
+            j = len(C["hist"]) - taps + k
+            if j >= 0:
+                y = y + C["hist"][j] * C["w"][:, k]
+        return C["out"] @ (bcx[d:2 * d] * y)
+
     def step(self, tok, pos):
         x = self.embed[tok].astype(np.float64) * self.emb_scale
         if self.pos_embd is not None:
@@ -590,48 +621,51 @@ class GModel(Model):
             x = self.norm(x, *self.embd_norm)
         for i, L in enumerate(self.layers):
             h = self.norm(x, L["ln1"], L["ln1b"]) if L["ln1"] is not None or self.ln else x
-            clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
-            if L["mla"] is not None:
-                q, k, v = self.mla_qkv(L["mla"], h)
+            if L["conv"] is not None:
+                o = self.shortconv(L["conv"], h)
             else:
-                q = clip(L["q_proj"] @ h + L["q_proj.b"])
-                k = clip(L["k_proj"] @ h + L["k_proj.b"])
-                v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
-            q = q.reshape(self.n_heads, self.hd) if self.qk_after else q
-            k = k.reshape(self.n_kv, self.hd) if self.qk_after else k
-            inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
-            if self.qk_after and self.rope_on[i]:
-                q = self.rope_at(q, pos, inv)
-                k = self.rope_at(k, pos, inv)
-            q = self.qk_norm(q.reshape(-1), L["qn"], self.n_heads)
-            k = self.qk_norm(k.reshape(-1), L["kn"], self.n_kv)
-            if not self.qk_after and self.rope_on[i]:
-                q = self.rope_at(q, pos, inv)
-                k = self.rope_at(k, pos, inv)
-            self.k[i].append(k)
-            self.v[i].append(v)
-            K = np.stack(self.k[i])
-            V = np.stack(self.v[i])
-            start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
-            rep = self.n_heads // self.n_kv
-            out = np.empty((self.n_heads, self.hd))
-            for hh in range(self.n_heads):
-                kv = hh // rep
-                sc = K[start:, kv, :] @ q[hh] * self.scale
-                if self.alibi:
-                    sc = sc + self.slope(hh) * (np.arange(start, pos + 1) - pos)
-                if self.att_cap:
-                    sc = self.att_cap * np.tanh(sc / self.att_cap)
-                mx = sc.max() if L["sinks"] is None else max(sc.max(), L["sinks"][hh])
-                sc = np.exp(sc - mx)
-                tot = sc.sum() + (0.0 if L["sinks"] is None else np.exp(L["sinks"][hh] - mx))
-                sc /= tot
-                out[hh] = sc @ V[start:, kv, :]
-            if L["mla"] is not None:
-                out = out[:, :L["mla"]["vd"]]
-            o = L["o_proj"] @ out.reshape(-1) + L["o_proj.b"]
-            if L["post1"] is not None:
-                o = self.rms(o, L["post1"])
+                clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
+                if L["mla"] is not None:
+                    q, k, v = self.mla_qkv(L["mla"], h)
+                else:
+                    q = clip(L["q_proj"] @ h + L["q_proj.b"])
+                    k = clip(L["k_proj"] @ h + L["k_proj.b"])
+                    v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(self.n_kv, self.hd)
+                q = q.reshape(self.n_heads, self.hd) if self.qk_after else q
+                k = k.reshape(self.n_kv, self.hd) if self.qk_after else k
+                inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
+                if self.qk_after and self.rope_on[i]:
+                    q = self.rope_at(q, pos, inv)
+                    k = self.rope_at(k, pos, inv)
+                q = self.qk_norm(q.reshape(-1), L["qn"], self.n_heads)
+                k = self.qk_norm(k.reshape(-1), L["kn"], self.n_kv)
+                if not self.qk_after and self.rope_on[i]:
+                    q = self.rope_at(q, pos, inv)
+                    k = self.rope_at(k, pos, inv)
+                self.k[i].append(k)
+                self.v[i].append(v)
+                K = np.stack(self.k[i])
+                V = np.stack(self.v[i])
+                start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
+                rep = self.n_heads // self.n_kv
+                out = np.empty((self.n_heads, self.hd))
+                for hh in range(self.n_heads):
+                    kv = hh // rep
+                    sc = K[start:, kv, :] @ q[hh] * self.scale
+                    if self.alibi:
+                        sc = sc + self.slope(hh) * (np.arange(start, pos + 1) - pos)
+                    if self.att_cap:
+                        sc = self.att_cap * np.tanh(sc / self.att_cap)
+                    mx = sc.max() if L["sinks"] is None else max(sc.max(), L["sinks"][hh])
+                    sc = np.exp(sc - mx)
+                    tot = sc.sum() + (0.0 if L["sinks"] is None else np.exp(L["sinks"][hh] - mx))
+                    sc /= tot
+                    out[hh] = sc @ V[start:, kv, :]
+                if L["mla"] is not None:
+                    out = out[:, :L["mla"]["vd"]]
+                o = L["o_proj"] @ out.reshape(-1) + L["o_proj.b"]
+                if L["post1"] is not None:
+                    o = self.rms(o, L["post1"])
             if self.parallel:
                 h2 = h if L["ln2"] is None else self.norm(x, L["ln2"], L["ln2b"])
                 x = x + (o + self.mlp(L, h2))
