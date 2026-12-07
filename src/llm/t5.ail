@@ -1,0 +1,185 @@
+use std.time
+
+# T5: an encoder-decoder (llama.cpp's `t5.cpp`). The encoder (enc.ail) reads
+# the whole prompt once; the decoder starts from `decoder_start_token_id` and
+# makes one token a step, each layer attending to the tokens made so far
+# (with T5's relative position buckets, one way) and then to the encoder's
+# states (cross-attention), with RMSNorms before each block and no scaling of
+# the scores. The keys and values of the encoder's states are made once.
+
+struct T5Layer
+    na List[float]
+    q QLin
+    k QLin
+    v QLin
+    o QLin
+    rel List[float]
+    nc List[float]
+    cq QLin
+    ck QLin
+    cv QLin
+    co QLin
+    nf List[float]
+    up QLin
+    gate QLin
+    down QLin
+    gated bool
+
+pub struct T5Model
+    pub enc EncModel
+    layers List[T5Layer]
+    out_norm List[float]
+    head QLin
+    pub start int
+    pub eos List[int]
+
+## Whether `path` is a GGUF file of an encoder-decoder (`t5`).
+pub fn is_t5(path str) bool
+    if not is_gguf(path)
+        return false
+    d := fs.map(path) else return false
+    g := read_gguf(d) else return false
+    mstr(g, "general.architecture", "") == "t5"
+
+pub fn load_t5(path str) T5Model ! Fail
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := read_gguf(d)?
+    enc := load_encoder(path, d, g)?
+    n := mint(g, "t5.decoder_block_count", enc.layers.len())
+    mut layers := List[T5Layer]()
+    for i in 0..n
+        p := "dec.blk.{i}"
+        gated := g.tensors.contains("{p}.ffn_gate.weight")
+        up := glin(d, g, "{p}.ffn_up")?
+        mut rel := gfloats_opt(d, g, "{p}.attn_rel_b.weight")?
+        if rel.is_empty() and i > 0
+            rel = layers[0].rel
+        layers.push(T5Layer(
+            na: gfloats(d, g, "{p}.attn_norm.weight")?,
+            q: glin(d, g, "{p}.attn_q")?,
+            k: glin(d, g, "{p}.attn_k")?,
+            v: glin(d, g, "{p}.attn_v")?,
+            o: glin(d, g, "{p}.attn_o")?,
+            rel: rel,
+            nc: gfloats(d, g, "{p}.cross_attn_norm.weight")?,
+            cq: glin(d, g, "{p}.cross_attn_q")?,
+            ck: glin(d, g, "{p}.cross_attn_k")?,
+            cv: glin(d, g, "{p}.cross_attn_v")?,
+            co: glin(d, g, "{p}.cross_attn_o")?,
+            nf: gfloats(d, g, "{p}.ffn_norm.weight")?,
+            up: up,
+            gate: if gated then glin(d, g, "{p}.ffn_gate")? else up,
+            down: glin(d, g, "{p}.ffn_down")?,
+            gated: gated,
+        ))
+    # The decoder starts from `decoder_start_token_id`, else the BOS token
+    # (llama.cpp's `llama_model_decoder_start_token`).
+    mut start := mint(g, "t5.decoder_start_token_id", -1)
+    if start < 0
+        start = mint(g, "tokenizer.ggml.bos_token_id", 0)
+    T5Model(
+        enc: enc,
+        layers: layers,
+        out_norm: gfloats(d, g, "dec.output_norm.weight")?,
+        head: glin(d, g, if g.tensors.contains("output.weight") then "output" else "token_embd")?,
+        start: start,
+        eos: enc.eos,
+    )
+
+## The decoder's state: each layer's self-attention keys and values so far,
+## and the encoder states' keys and values.
+pub struct T5State
+    ks List[List[List[float]]]
+    vs List[List[List[float]]]
+    cks List[List[List[float]]]
+    cvs List[List[List[float]]]
+    pub pos int
+
+## The decoder's state after the encoder read `ids`.
+pub fn t5_encode(m T5Model, ids List[int]) T5State
+    e := m.enc
+    hs := enc_hidden(e, ids)
+    T5State(
+        ks: [List[List[float]]() for _i in 0..m.layers.len()],
+        vs: [List[List[float]]() for _j in 0..m.layers.len()],
+        cks: [enc_mm(e.d, e.bf, l.ck, hs) for l in m.layers],
+        cvs: [enc_mm(e.d, e.bf, l.cv, hs) for l in m.layers],
+        pos: 0,
+    )
+
+fn no_bias(h int, j int) float
+    0.0
+
+fn all_keys(j int) bool
+    true
+
+## Feeds token `tok` to the decoder; the logits of the next token.
+pub fn t5_step(m T5Model, mut s T5State, tok int) List[float]
+    e := m.enc
+    pos := s.pos
+    nh := e.n_heads
+    mut x := dequant_row(e.d, e.embed, e.bf, tok)
+    for li, l in m.layers.enumerate()
+        h := rms(x, l.na, e.eps)
+        qkv := matvecs(e.d, [l.q, l.k, l.v], e.bf, h)
+        s.ks[li].push(qkv[1])
+        s.vs[li].push(qkv[2])
+        rel := l.rel
+        nb := e.n_bkts
+        a := att_one(
+            qkv[0],
+            s.ks[li],
+            s.vs[li],
+            nh,
+            e.n_kv,
+            e.hd,
+            1.0,
+            |hh,
+            j | if rel.is_empty() then 0.0 else rel[rel_bucket(j, pos, nb, false) * nh + hh],
+            all_keys,
+        )
+        o := matvec(e.d, l.o, e.bf, a)
+        x = [x[i] + o[i] for i in 0..x.len()]
+        hc := rms(x, l.nc, e.eps)
+        cq := matvec(e.d, l.cq, e.bf, hc)
+        ca := att_one(cq, s.cks[li], s.cvs[li], nh, e.n_kv, e.hd, 1.0, no_bias, all_keys)
+        co := matvec(e.d, l.co, e.bf, ca)
+        x = [x[i] + co[i] for i in 0..x.len()]
+        hf := rms(x, l.nf, e.eps)
+        mut act := List[float]()
+        if l.gated
+            gu := matvecs(e.d, [l.gate, l.up], e.bf, hf)
+            act = [enc_act(EACT_GELU, gu[0][i]) * gu[1][i] for i in 0..gu[1].len()]
+        else
+            act = [enc_act(EACT_RELU, u) for u in matvec(e.d, l.up, e.bf, hf)]
+        f := matvec(e.d, l.down, e.bf, act)
+        x = [x[i] + f[i] for i in 0..x.len()]
+    s.pos = pos + 1
+    matvec(e.d, m.head, e.bf, rms(x, m.out_norm, e.eps))
+
+pub struct T5Gen
+    pub ids List[int]
+    pub enc_ms int
+    pub ms int
+    pub eos bool
+
+## Greedy generation of at most `n` tokens after the encoder reads `ids`:
+## each token is passed to `emit` (its bytes) as it is chosen; an end token
+## stops it and is not emitted.
+pub fn t5_generate(m T5Model, tk Tokenizer, ids List[int], n int, emit fn(bytes) bool) T5Gen
+    t0 := time.mono_ns()
+    mut s := t5_encode(m, ids)
+    enc_ms := time.since_ms(t0)
+    t1 := time.mono_ns()
+    mut out := List[int]()
+    mut tok := m.start
+    mut eos := false
+    for _k in 0..n
+        nx := argmax(t5_step(m, mut s, tok))
+        if m.eos.contains(nx) or tk.eog.contains(nx)
+            eos = true
+            break
+        out.push(nx)
+        _ := emit(bytes.from_list(token_bytes(tk, nx)))
+        tok = nx
+    T5Gen(ids: out, enc_ms: enc_ms, ms: time.since_ms(t1), eos: eos)
