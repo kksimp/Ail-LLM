@@ -11,8 +11,9 @@ and `stdh` run a GGUF file of Q4_K and Q6_K matrices in llama.cpp's rotation ord
 Mistral, SmolLM2, Falcon 3) or with an embedding scale, the q and k rows put in Hugging
 Face's order at upload. Files that scale their rotation frequencies (Llama 3's
 `rope_freqs`, YaRN) stay on the CPU until std.gpu.token takes them (kksimp/ail#2293). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
-Q8_0 on the integer kernels; F32, F16, BF16, Q4_1, Q5_1, MXFP4 and Q5_0 experts by dequantized
-rows (kernels asked for in kksimp/ail#2270). Mixtures of experts (`src/llm/moe.ail`) follow
+Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0 at load; F32, F16,
+BF16, Q4_1, Q5_1, IQ4_XS, MXFP4 and Q5_0 experts by dequantized rows (kernels asked for in
+kksimp/ail#2270). IQ1 to IQ3 and TQ1_0/TQ2_0 are refused by name. Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, shared experts;
 DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, not the absorbed
 `attn_k_b` form yet.
