@@ -613,14 +613,17 @@ Jamba's MLPs are experts on every other layer. Nothing to set: the file's metada
 layers are which.
 
 A recurrent state cannot be cut back position by position as keys and values can, so the
-cache keeps the states after each token of its last pass. What that means:
+cache keeps the states after each token of its last pass, and marks kept across passes at
+about log2(n) earlier positions, further apart the further back: one `d` tokens back for
+each `d` from 2^k to 2^(k+1) - 1. What that means:
 
 - Drafts (`--draft`, the default lookup, a helper) work as for other models: the tokens the
   model did not choose are cut back from those states, and the output is the same.
 - A request whose prompt starts with everything the cache holds feeds only the rest. One
-  that differs earlier (an edit, or a chat template that renders the last answer otherwise)
-  is fed again from the start, unless the difference falls within the cache's last pass
-  (`reused` in `serve`'s answer says how much was kept).
+  that differs earlier (an edit, a retyped last word, or a chat template that renders the
+  last answer otherwise) is fed again from the nearest kept state before the difference: at
+  most about twice as many tokens as the difference is from the cache's end (`reused` in
+  `serve`'s answer says how much was kept). The output is the same as a fresh run's.
 - `--save-cache` refuses these models (the files hold keys and values), and so does the
   checker gate (`--gate`), whose repairs rewind to any earlier line.
 - The GPU and Neural Engine options say these architectures run on the CPU only, as for
