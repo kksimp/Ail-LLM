@@ -319,52 +319,84 @@ fn rwkv_truncate(mut c Cache, n int)
     c.rwkv = c.rwkv[0..k - c.rwkv_at + 1]
     c.pos = k
 
-## One token's step through every layer from the embedding `x`: the last
-## hidden state, the cache one position on.
-fn rwkv_step(m Model, r Rwkv, mut c Cache, tok int) List[float]
+## Tokens `toks` (at most `steps_max`) one after the other through every
+## layer, the layer's products of all of them at once (`mk`): each token's
+## last hidden state, the cache `toks.len()` positions on. A token gets the
+## numbers it gets alone.
+fn rwkv_steps(m Model, r Rwkv, mut c Cache, toks List[int]) List[List[float]]
     dim := m.cfg.dim
     eps := m.cfg.eps
+    nt := toks.len()
     prev := rwkv_now(c, r, dim)
-    mut x := embed_at(m, tok, c.pos)
-    mut vf := List[float]()
-    mut next := List[RwkvLayerState]()
+    mut xs := [embed_at(m, toks[t], c.pos + t) for t in 0..nt]
+    mut vf := List[List[float]]()
+    mut states := [List[RwkvLayerState]() for _t in 0..nt]
     for li in 0..r.layers.len()
         l := r.layers[li]
         st := prev.layers[li]
-        xa := rwkv_norm(r, x, l.ln1, l.ln1b, eps)
-        mut out := List[float]()
-        mut s := List[float]()
+        xa := [rwkv_norm(r, x, l.ln1, l.ln1b, eps) for x in xs]
+        pa := [if t == 0 then st.att else xa[t - 1] for t in 0..nt]
+        mut outs := List[List[float]]()
+        mut ss := List[List[float]]()
         if r.v7
-            t7 := time_mix7(m, r, l, xa, st, vf)
-            out = t7.0
-            s = t7.1
+            t7 := time_mix7(m, r, l, xa, pa, st.s, vf)
+            outs = t7.0
+            ss = t7.1
             vf = t7.2
         else
-            t6 := time_mix6(m, r, l, xa, st)
-            out = t6.0
-            s = t6.1
-        x = [x[i] + out[i] for i in 0..dim]
-        xf := rwkv_norm(r, x, l.ln2, l.ln2b, eps)
-        sx := if r.mlp then xf else [st.ffn[i] - xf[i] for i in 0..dim]
-        xk := if r.mlp then xf else [xf[i] + sx[i] * l.c_lerp_k[i] for i in 0..dim]
+            t6 := time_mix6(m, r, l, xa, pa, st.s)
+            outs = t6.0
+            ss = t6.1
+        xs = [[xs[t][i] + outs[t][i] for i in 0..dim] for t in 0..nt]
+        xf := [rwkv_norm(r, x, l.ln2, l.ln2b, eps) for x in xs]
         if r.mlp
-            gu := matvecs(m.d, [l.f_gate, l.f_up], m.bf, xf)
-            out = matvec(m.d, l.f_down, m.bf, swiglu(gu[0], gu[1], 0, gu[0].len()))
-        elif r.v7
-            kc := [v.max(0.0) * v.max(0.0) for v in matvec(m.d, l.c_k, m.bf, xk)]
-            out = matvec(m.d, l.c_v, m.bf, kc)
+            gs := mk(m, l.f_gate, xf)
+            us := mk(m, l.f_up, xf)
+            outs = mk(m, l.f_down, [swiglu(gs[t], us[t], 0, gs[t].len()) for t in 0..nt])
         else
-            xr := [xf[i] + sx[i] * l.c_lerp_r[i] for i in 0..dim]
-            kc := [v.max(0.0) * v.max(0.0) for v in matvec(m.d, l.c_k, m.bf, xk)]
-            rr := matvec(m.d, l.c_r, m.bf, xr)
-            vv := matvec(m.d, l.c_v, m.bf, kc)
-            out = [sigmoid(rr[i]) * vv[i] for i in 0..dim]
-        x = [x[i] + out[i] for i in 0..dim]
+            pf := [if t == 0 then st.ffn else xf[t - 1] for t in 0..nt]
+            sx := [[pf[t][i] - xf[t][i] for i in 0..dim] for t in 0..nt]
+            xk := [[xf[t][i] + sx[t][i] * l.c_lerp_k[i] for i in 0..dim] for t in 0..nt]
+            kc := [[v.max(0.0) * v.max(0.0) for v in y] for y in mk(m, l.c_k, xk)]
+            vv := mk(m, l.c_v, kc)
+            if r.v7
+                outs = vv
+            else
+                xr := [[xf[t][i] + sx[t][i] * l.c_lerp_r[i] for i in 0..dim] for t in 0..nt]
+                rr := mk(m, l.c_r, xr)
+                outs = [[sigmoid(rr[t][i]) * vv[t][i] for i in 0..dim] for t in 0..nt]
+        xs = [[xs[t][i] + outs[t][i] for i in 0..dim] for t in 0..nt]
         if r.rescale > 0 and (li + 1) % r.rescale == 0
-            x = [v * 0.5 for v in x]
-        next.push(RwkvLayerState(att: xa, ffn: xf, s: s))
-    rwkv_push(mut c, ref RwkvState(layers: next))
-    x
+            xs = [[v * 0.5 for v in x] for x in xs]
+        for t in 0..nt
+            states[t].push(RwkvLayerState(att: xa[t], ffn: xf[t], s: ss[t]))
+    for t in 0..nt
+        rwkv_push(mut c, ref RwkvState(layers: states[t]))
+    xs
+
+## `q` times each of `xs`: one product alone, or all of them reading the
+## matrix once (`matvecs_k`, the same numbers a token).
+fn mk(m Model, q QLin, xs List[List[float]]) List[List[float]]
+    if xs.len() == 1
+        return [matvec(m.d, q, m.bf, xs[0])]
+    matvecs_k(m.d, [q], m.bf, xs)[0]
+
+## The shifted inputs of tokens whose normed inputs are `xa` and whose
+## previous tokens' are `pa`: `xa + (pa - xa) * mix` for each of the mixes
+## `lerp` holds (`dim` numbers each), token by token.
+fn shifted(
+    xa List[List[float]],
+    pa List[List[float]],
+    lerp List[float],
+    dim int,
+) List[List[List[float]]]
+    [
+        [
+            [xa[t][i] + (pa[t][i] - xa[t][i]) * lerp[j * dim + i] for i in 0..dim]
+            for t in 0..xa.len()
+        ]
+        for j in 0..lerp.len() / dim
+    ]
 
 ## A LoRA's small product (`time_mix_w1` and the like): its rows one after
 ## the other on this task, the numbers `dq_matvec` gives (a parallel region
@@ -411,55 +443,68 @@ fn rwkv_group_norm(y List[float], r Rwkv, w List[float], b List[float]) List[flo
     ]
     out.flatten()
 
-## RWKV 7's time mix (`build_rwkv7_time_mix`): its output, the layer's new
-## wkv state and the first layer's values.
+## RWKV 7's time mix (`build_rwkv7_time_mix`) of tokens whose normed
+## inputs are `xa` and their previous tokens' `pa`, from the wkv state `s0`:
+## each token's output and wkv state after it, and the first layer's values
+## (`vf`, empty in the first layer).
 fn time_mix7(
     m Model,
     r Rwkv,
     l RwkvLayer,
-    xa List[float],
-    st RwkvLayerState,
-    vf List[float],
-)(List[float], List[float], List[float])
+    xa List[List[float]],
+    pa List[List[float]],
+    s0 List[float],
+    vf List[List[float]],
+)(List[List[float]], List[List[float]], List[List[float]])
     dim := m.cfg.dim
-    sx := [st.att[i] - xa[i] for i in 0..dim]
-    # Six mixes (r, w, k, v, a, g), five without the gate's LoRA.
-    xs := [[xa[i] + sx[i] * l.lerp[j * dim + i] for i in 0..dim] for j in 0..l.lerp.len() / dim]
-    # Each product has its own shifted input.
-    wl := lmv(m, l.dw2, [t.tanh() for t in lmv(m, l.dw1, xs[1])])
-    w := [(-0.606531 * sigmoid(l.w0[i] + wl[i])).exp() for i in 0..dim]
-    kq := matvec(m.d, l.k, m.bf, xs[2])
-    vq := matvec(m.d, l.v, m.bf, xs[3])
-    rq := matvec(m.d, l.r, m.bf, xs[0])
-    mut v := vq
-    mut first := vf
-    if vf.is_empty()
-        first = v
-    else
-        mx := lmv(m, l.v2, lmv(m, l.v1, xs[3]))
-        v = [v[i] + (vf[i] - v[i]) * sigmoid(l.v0[i] + mx[i]) for i in 0..dim]
-    am := lmv(m, l.a2, lmv(m, l.a1, xs[4]))
-    a := [sigmoid(l.a0[i] + am[i]) for i in 0..dim]
+    nt := xa.len()
     n := r.hs
-    kkr := [kq[i] * l.k_k[i] for i in 0..dim]
-    mut kk := List[float]()
-    for h in 0..r.nh
+    # Six mixes (r, w, k, v, a, g), five without the gate's LoRA.
+    xs := shifted(xa, pa, l.lerp, dim)
+    rq := mk(m, l.r, xs[0])
+    kq := mk(m, l.k, xs[2])
+    vq := mk(m, l.v, xs[3])
+    first := if vf.is_empty() then vq else vf
+    mut s := s0
+    mut ys := List[List[float]]()
+    mut ss := List[List[float]]()
+    for t in 0..nt
+        wl := lmv(m, l.dw2, [x.tanh() for x in lmv(m, l.dw1, xs[1][t])])
+        w := [(-0.606531 * sigmoid(l.w0[i] + wl[i])).exp() for i in 0..dim]
+        mut v := vq[t]
+        if not vf.is_empty()
+            mx := lmv(m, l.v2, lmv(m, l.v1, xs[3][t]))
+            v = [v[i] + (vf[t][i] - v[i]) * sigmoid(l.v0[i] + mx[i]) for i in 0..dim]
+        am := lmv(m, l.a2, lmv(m, l.a1, xs[4][t]))
+        a := [sigmoid(l.a0[i] + am[i]) for i in 0..dim]
+        kt := kq[t]
+        kk := l2_heads([kt[i] * l.k_k[i] for i in 0..dim], r.nh, n)
+        k := [kt[i] + (a[i] * kt[i] * l.k_a[i] - kt[i] * l.k_a[i]) for i in 0..dim]
+        rt := rq[t]
+        heads := [wkv7_head(s, rt, w, k, v, kk, a, h, n) par for h in 0..r.nh]
+        y0 := rwkv_group_norm([hd.0 for hd in heads].flatten(), r, l.gn, l.gnb)
+        s = [hd.1 for hd in heads].flatten()
+        rk := [rk_head(k, rt, l.r_k, h * n, n) for h in 0..r.nh]
+        mut y := [y0[j] + v[j] * rk[j / n] for j in 0..dim]
+        if l.has_g
+            gm := lmv(m, l.g2, [sigmoid(x) for x in lmv(m, l.g1, xs[5][t])])
+            y = [y[i] * gm[i] for i in 0..dim]
+        ys.push(y)
+        ss.push(s)
+    (mk(m, l.o, ys), ss, first)
+
+## `x` with each head's `n` numbers over their length (ggml's `l2_norm`,
+## eps 1e-12).
+fn l2_heads(x List[float], nh int, n int) List[float]
+    mut out := List[float]()
+    for h in 0..nh
         mut ss := 0.0
         for j in h * n..(h + 1) * n
-            ss += kkr[j] * kkr[j]
+            ss += x[j] * x[j]
         sc := 1.0 / ss.sqrt().max(0.000000000001)
         for j in h * n..(h + 1) * n
-            kk.push(kkr[j] * sc)
-    k := [kq[i] + (a[i] * kq[i] * l.k_a[i] - kq[i] * l.k_a[i]) for i in 0..dim]
-    heads := [wkv7_head(st.s, rq, w, k, v, kk, a, h, n) par for h in 0..r.nh]
-    y0 := rwkv_group_norm([hd.0 for hd in heads].flatten(), r, l.gn, l.gnb)
-    s := [hd.1 for hd in heads].flatten()
-    rk := [rk_head(k, rq, l.r_k, h * n, n) for h in 0..r.nh]
-    mut y := [y0[j] + v[j] * rk[j / n] for j in 0..dim]
-    if l.has_g
-        gm := lmv(m, l.g2, [sigmoid(t) for t in lmv(m, l.g1, xs[5])])
-        y = [y[i] * gm[i] for i in 0..dim]
-    (matvec(m.d, l.o, m.bf, y), s, first)
+            out.push(x[j] * sc)
+    out
 
 ## RWKV 7's bonus of head `h` (features `at..at + n`): the sum of `k * r *
 ## r_k`, which scales the head's values added to its output.
@@ -501,38 +546,46 @@ fn wkv7_head(
         out.push(y)
     (out, s)
 
-## RWKV 6's time mix (`build_rwkv6_time_mix`): its output and the layer's
-## new wkv state.
+## RWKV 6's time mix (`build_rwkv6_time_mix`) of tokens as `time_mix7`'s:
+## each token's output and wkv state after it.
 fn time_mix6(
     m Model,
     r Rwkv,
     l RwkvLayer,
-    xa List[float],
-    st RwkvLayerState,
-)(List[float], List[float])
+    xa List[List[float]],
+    pa List[List[float]],
+    s0 List[float],
+)(List[List[float]], List[List[float]])
     dim := m.cfg.dim
-    sx := [st.att[i] - xa[i] for i in 0..dim]
-    xxx := [xa[i] + sx[i] * l.lerp_x[i] for i in 0..dim]
-    hid := [t.tanh() for t in lmv(m, l.w1, xxx)]
-    ex := hid.len() / 5
-    mix := [lmv(m, l.w2s[j], hid[j * ex..(j + 1) * ex]) for j in 0..5]
-    xs := [[xa[i] + sx[i] * (mix[j][i] + l.lerp[j * dim + i]) for i in 0..dim] for j in 0..5]
-    rq := matvec(m.d, l.r, m.bf, xs[3])
-    kq := matvec(m.d, l.k, m.bf, xs[1])
-    vq := matvec(m.d, l.v, m.bf, xs[2])
-    gq := matvec(m.d, l.gate, m.bf, xs[4])
-    wl := lmv(m, l.dw2, [t.tanh() for t in lmv(m, l.dw1, xs[0])])
-    w := [(-(l.w0[i] + wl[i]).exp()).exp() for i in 0..dim]
+    nt := xa.len()
     n := r.hs
-    heads := [wkv6_head(st.s, rq, w, kq, vq, l.first, h, n) par for h in 0..r.nh]
-    mut y := List[float]()
-    mut s := List[float]()
-    for hd in heads
-        y.extend(hd.0)
-        s.extend(hd.1)
-    y = rwkv_group_norm(y, r, l.gn, l.gnb)
-    y = [y[i] * (gq[i] * sigmoid(gq[i])) for i in 0..dim]
-    (matvec(m.d, l.o, m.bf, y), s)
+    # The five mixes (w, k, v, r, g) add a LoRA's of the shifted input.
+    mut xs := [List[List[float]]() for _j in 0..5]
+    for t in 0..nt
+        sx := [pa[t][i] - xa[t][i] for i in 0..dim]
+        xxx := [xa[t][i] + sx[i] * l.lerp_x[i] for i in 0..dim]
+        hid := [x.tanh() for x in lmv(m, l.w1, xxx)]
+        ex := hid.len() / 5
+        for j in 0..5
+            mix := lmv(m, l.w2s[j], hid[j * ex..(j + 1) * ex])
+            xs[j].push([xa[t][i] + sx[i] * (mix[i] + l.lerp[j * dim + i]) for i in 0..dim])
+    rq := mk(m, l.r, xs[3])
+    kq := mk(m, l.k, xs[1])
+    vq := mk(m, l.v, xs[2])
+    gq := mk(m, l.gate, xs[4])
+    mut s := s0
+    mut ys := List[List[float]]()
+    mut ss := List[List[float]]()
+    for t in 0..nt
+        wl := lmv(m, l.dw2, [x.tanh() for x in lmv(m, l.dw1, xs[0][t])])
+        w := [(-(l.w0[i] + wl[i]).exp()).exp() for i in 0..dim]
+        heads := [wkv6_head(s, rq[t], w, kq[t], vq[t], l.first, h, n) par for h in 0..r.nh]
+        y := rwkv_group_norm([hd.0 for hd in heads].flatten(), r, l.gn, l.gnb)
+        s = [hd.1 for hd in heads].flatten()
+        g := gq[t]
+        ys.push([y[i] * (g[i] * sigmoid(g[i])) for i in 0..dim])
+        ss.push(s)
+    (mk(m, l.o, ys), ss)
 
 ## ggml's `rwkv_wkv6` for head `h`: with `S` the head's state (row `i` the
 ## key's feature, column `j` the value's), the output
