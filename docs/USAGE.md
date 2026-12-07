@@ -381,8 +381,8 @@ Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 
 | 4,643 tokens | 48.7 / 16.8 | 7.0 / 2.4 | 37.8 / 15.1 |
 
 Peak memory at 4,643 tokens: f16 688 MB, `kf16` 432 MB, `q8_0` 402 MB. In exact mode `q8_0`
-gave the f16 cache's tokens on 5 of 6 prompts (on one long prompt of another model, a
-different token from output token 18); `kf16` differed on one of them as well.
+gave the f16 cache's tokens on 6 of 7 prompts (on one long prompt of another model, a
+different token from output token 18); `kf16` differed on another (the 1,222-token one, from output token 88).
 
 `w = n_kv * hd`. `chan` also keeps the first 16 positions' keys in half precision and `4 w`
 bytes of channel scales per layer, a fixed cost of under 0.5 MB for that shape. Its channel
