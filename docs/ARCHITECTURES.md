@@ -222,7 +222,7 @@ against `llama-tokenize` (`tools/tokcheck.py`, 60 texts), and 32 greedy tokens a
 |---|---|---|---|
 | OpenELM 270M Instruct | `openelm` | Q8_0 | all match; 32 tokens equal llama.cpp's |
 | GLM-Edge 1.5B chat | `chatglm` | Q4_K_M | all match; 32 tokens equal llama.cpp's |
-| PLM 1.8B Instruct | `plm` | Q4_K_M | CHECK_PLM; 32 tokens equal llama.cpp's (prompt fed one token at a time: llama.cpp's PLM graph fails on batches) |
+| PLM 1.8B Instruct | `plm` | Q4_K_M | all match; 32 tokens equal llama.cpp's (prompt fed one token at a time: llama.cpp's PLM graph fails on batches) |
 | BitNet b1.58 2B 4T | `bitnet` | TQ2_0 | all match; 32 tokens equal llama.cpp's |
 | MiniCPM3 4B | `minicpm3` | Q4_K_M | reference's first 8 tokens equal (a full check is too slow here); 32 tokens equal llama.cpp's |
 | Nanbeige 4.2 3B | `nanbeige` | Q4_K_M | no reference (too slow here); tokens equal llama.cpp's up to near ties (top two 0.05 apart in llama.cpp) |
