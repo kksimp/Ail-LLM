@@ -660,10 +660,12 @@ fn grec_rwkv_save(r GRec, s int, sts List[ref RwkvState]) ! Fail
     want := sts.filter(|st| st.slot == s and rwkv_held(st))
     if want.is_empty()
         return
-    run_jobs(
-        r.g,
-        [gpu.Job(p: r.k.copy, bufs: [p.buf, r.sc.rb], consts: [p.n, s * p.n, 0], n: p.n)],
-    )?
+    run_jobs(r.g, [gpu.Job(
+        p: r.k.copy,
+        bufs: [p.buf, r.sc.rb],
+        consts: [p.n, s * p.n, 0],
+        n: p.n,
+    )])?
     all := r.sc.rb.read_f64(p.n)
     for st0 in want
         mut st := st0
@@ -732,7 +734,14 @@ fn grec_rwkv_state(r GRec, layers List[RwkvLayerState], t int) ref RwkvState
 ## holds each token's r, w, k and v (RWKV 6) or r, w, k, v, kk and a (RWKV
 ## 7), `dim` each, and `prev` is the state before the pass. Gives each
 ## token's heads' outputs, before the group norm.
-pub fn grec_wkv(r GRec, li int, prev RwkvState, ins List[float], nt int, v7 bool) List[List[float]] ! Fail
+pub fn grec_wkv(
+    r GRec,
+    li int,
+    prev RwkvState,
+    ins List[float],
+    nt int,
+    v7 bool,
+) List[List[float]] ! Fail
     w := r.ss[r.at[li]]
     p := r.pool
     sc := r.sc
@@ -759,7 +768,12 @@ pub fn grec_wkv(r GRec, li int, prev RwkvState, ins List[float], nt int, v7 bool
     sc.src.write_i32(src)
     sc.dst.write_i32(dst)
     job := if v7
-        gpu.Job(p: r.k.wkv7, bufs: [p.buf, sc.p, sc.y, sc.src, sc.dst], consts: [n, dim, w.so, nt], n: dim)
+        gpu.Job(
+            p: r.k.wkv7,
+            bufs: [p.buf, sc.p, sc.y, sc.src, sc.dst],
+            consts: [n, dim, w.so, nt],
+            n: dim,
+        )
     else
         gpu.Job(
             p: r.k.wkv6,
@@ -828,6 +842,96 @@ pub fn use_grec(mut m Model) str
     m.grec = r
     n := r.ss.len()
     "--gpu-layers exact on {gdev_name(r.g)}: {n} recurrent layers' mixers on the GPU (convolutions, scans, delta rule, wkv, gates and norms; their states kept there, {r.pool.slots} slots), the products on the CPU; the same bits as the CPU"
+
+## The kernels against the CPU's code on a small Mamba mixer (`test_ssm`):
+## the convolution with its new state, then the scan with the gate, bit for
+## bit, on the GPU when one opens (Metal, Vulkan or CUDA). Without one the
+## test checks only that the reason is given.
+@needs(fs) @test fn rec_kernels_match_cpu()
+    g := gdev_open(bf16_table()) else err
+        assert(err.msg.len() > 0)
+        return
+    lib := g.dev.library(REC_MSL) else err
+        assert("{err}".len() > 0)
+        return
+    conv := rec_pipe(g, lib, "rec_conv") else err
+        assert(err.msg.len() > 0)
+        return
+    scan := rec_pipe(g, lib, "rec_scan1") else err
+        assert(err.msg.len() > 0)
+        return
+    s := test_ssm()
+    st := ref SsmState(conv: [10.0, 20.0], s: [1.0, 2.0, 3.0, 4.0])
+    xin := [1.0, -1.0]
+    z := [0.25, -1.5]
+    dt := [0.3, -0.7]
+    bv := [0.5, 1.5]
+    cv := [1.0, -1.0]
+    want_x, want_conv := ssm_conv(s, st, xin)
+    sp := [softplus(v) for v in dt]
+    y0, want_s := scan1_part(s, st, want_x, sp, bv, cv, 0, 2)
+    want_y := [silu1(z[c]) * y0[c] for c in 0..2]
+    run := rec_kernel_run(
+        g,
+        conv,
+        scan,
+        s,
+        st,
+        xin.concat(z),
+        dt,
+        [0.0].concat(bv).concat(cv),
+    ) else err
+        assert(err.msg.len() > 0)
+        return
+    x, y, pool := run
+    assert(same_bits(x, want_x))
+    assert(same_bits(y, want_y))
+    assert(same_bits(pool[6..8], want_conv))
+    assert(same_bits(pool[8..12], want_s))
+
+## Runs `rec_conv` and `rec_scan1` once for `rec_kernels_match_cpu`: the
+## state in slot 0 of a pool of two, the new one in slot 1.
+fn rec_kernel_run(
+    g GDev,
+    conv gpu.Pipeline,
+    scan gpu.Pipeline,
+    s Ssm,
+    st ref SsmState,
+    proj List[float],
+    dt List[float],
+    bc List[float],
+)(List[float], List[float], List[float]) ! Fail
+    pool := f64_buf(g, st.conv.concat(st.s).concat([0.0 for _i in 0..6]))?
+    p := f64_buf(g, proj)?
+    w := f64_buf(g, s.conv)?
+    b := f64_buf(g, s.conv_b)?
+    x := buf(g.dev, 16)?
+    y := buf(g.dev, 16)?
+    src := buf(g.dev, 4)?
+    dst := buf(g.dev, 4)?
+    src.write_i32([0])
+    dst.write_i32([6])
+    run_jobs(g, [
+        gpu.Job(p: conv, bufs: [pool, p, w, b, x, src, dst], consts: [2, 2, 0, 1, 4, 0, 1], n: 2),
+        gpu.Job(
+            p: scan,
+            bufs: [
+                pool,
+                x,
+                f64_buf(g, dt)?,
+                f64_buf(g, bc)?,
+                p,
+                f64_buf(g, s.a)?,
+                f64_buf(g, s.d)?,
+                y,
+                src,
+                dst,
+            ],
+            consts: [2, 2, 2, 1, 5, 1, 3, 4, 2],
+            n: 2,
+        ),
+    ])?
+    (x.read_f64(2), y.read_f64(2), pool.read_f64(12))
 
 ## The kernels (std.gpu.4 source, run on Vulkan and CUDA through std.gpu.61).
 REC_MSL := """
