@@ -11,9 +11,10 @@ and `stdh` run a GGUF file of Q4_K and Q6_K matrices in llama.cpp's rotation ord
 Mistral, SmolLM2, Falcon 3) or with an embedding scale, the q and k rows put in Hugging
 Face's order at upload. Files that scale their rotation frequencies (Llama 3's
 `rope_freqs`, YaRN) stay on the CPU until std.gpu.token takes them (kksimp/ail#2293). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
-Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0 at load; F32, F16,
+Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0 and TQ1_0 and
+TQ2_0 to Q4_0 at load; F32, F16,
 BF16, Q4_1, Q5_1, IQ4_XS, MXFP4, Q5_0 and IQ4_NL experts by dequantized rows (kernels asked for in
-kksimp/ail#2270). IQ1 to IQ3 and TQ1_0/TQ2_0 are refused by name. Mixtures of experts (`src/llm/moe.ail`) follow
+kksimp/ail#2270). IQ1 to IQ3 are refused by name. Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
 routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
 GroveMoE's chunk experts; DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with
@@ -21,13 +22,23 @@ GroveMoE's chunk experts; DeepSeek 2's latent attention (`src/llm/mla.ail`) runs
 delta net and gated attention (`src/llm/gdn.ail`) keep their state beside the KV cache and
 rewind with it, so prompt reuse and drafts work on them; prefix files refuse them for now.
 
-## Runs (74)
+## Runs (83)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
 and relative position buckets; on the CPU, greedy or sampled, not the server yet.
+
+Layers of their own sizes (`src/llm/vheads.ail`): OpenELM's and DeciLM's per-layer
+`head_count` and `head_count_kv` arrays and per-layer `feed_forward_length`, every layer run
+with the most query heads any has (the KV heads repeated, the missing heads zeros, cut
+before the output projection). BitNet's ternary TQ2_0 and TQ1_0 matrices (`src/llm/bitnet.ail`)
+become Q4_0 at load, value for value, and run on its kernels; its `attn_sub_norm` and
+`ffn_sub_norm` come before the output and down projections. Nanbeige's
+`num_loops` (`src/llm/nanbeige.ail`) runs the layers again, the final norm between loops;
+Apertus's xIELU (`src/llm/apertus.ail`) takes its four numbers per layer from the file.
+`gptj` stays out: llama.cpp names it but has no graph to compare with.
 
 ## Embeddings (6)
 
@@ -58,9 +69,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
-## Other decoders, not yet (65)
+## Other decoders, not yet (56)
 
-`deci`, `gptj`, `qwen2vl`, `sensenova_u1`, `flint`, `qwen3vl`, `qwen35`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `plamo3`, `minicpm3`, `gemma3n`, `gemma4`, `gemma4-assistant`, `maple`, `muse-glimmer`, `muse-spark`, `openelm`, `deepseek2-ocr`, `xing4_0`, `chatglm`, `glm-dsa`, `bitnet`, `jais2`, `metis16`, `graniteswitch`, `granite_swa`, `chameleon`, `plm`, `dots3note`, `laguna`, `hunyuan_vl`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `lfm3`, `zaya1`, `apertus`, `hrm_text`, `limite`, `cogvlm`, `eagle3`, `dflash`, `paddleocr`, `mimo2`, `step35`, `spark2_5`, `maincoder`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `mellum`, `nanbeige`, `tiny-voca`, `k2-horizon`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`, `domynedge`
+`gptj`, `qwen2vl`, `sensenova_u1`, `flint`, `qwen3vl`, `qwen35`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `plamo3`, `gemma3n`, `gemma4`, `gemma4-assistant`, `maple`, `muse-glimmer`, `muse-spark`, `deepseek2-ocr`, `xing4_0`, `glm-dsa`, `metis16`, `graniteswitch`, `granite_swa`, `chameleon`, `dots3note`, `laguna`, `hunyuan_vl`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `lfm3`, `zaya1`, `hrm_text`, `limite`, `cogvlm`, `eagle3`, `dflash`, `paddleocr`, `mimo2`, `step35`, `spark2_5`, `maincoder`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `mellum`, `tiny-voca`, `k2-horizon`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`, `domynedge`
 
 ## Checked on the PC
 
@@ -237,3 +248,28 @@ gguf-py, run against llama.cpp the same way.
 Chat: EXAONE 4's template drops the system turn in llama.cpp (its `continue`); ail-llm
 renders what Jinja renders. XVERSE and Baichuan 2 files carry no template: `--chat`
 refuses them by name, where llama.cpp falls back to ChatML.
+
+### Decoders (the dense lane)
+
+Decoders checked the same way (2026-12-07, cloud x86-64, a 4-core box shared with other
+jobs): `tools/check.py` against `tools/ref/gguf_ref.py` where the reference fits, the ids
+against `llama-tokenize` (`tools/tokcheck.py`, 60 texts), and 32 greedy tokens against
+`llama-simple` (one thread) on "The first ten prime numbers are".
+
+| model | architecture | weights | result |
+|---|---|---|---|
+| OpenELM 270M Instruct | `openelm` | Q8_0 | all match; 32 tokens equal llama.cpp's |
+| GLM-Edge 1.5B chat | `chatglm` | Q4_K_M | all match; 32 tokens equal llama.cpp's |
+| PLM 1.8B Instruct | `plm` | Q4_K_M | all match; 32 tokens equal llama.cpp's (prompt fed one token at a time: llama.cpp's PLM graph fails on batches) |
+| BitNet b1.58 2B 4T | `bitnet` | TQ2_0 | all match; 32 tokens equal llama.cpp's |
+| MiniCPM3 4B | `minicpm3` | Q4_K_M | reference's first 8 tokens equal (a full check is too slow here); 32 tokens equal llama.cpp's |
+| Nanbeige 4.2 3B | `nanbeige` | Q4_K_M | no reference (too slow here); tokens equal llama.cpp's up to near ties (top two 0.05 apart in llama.cpp) |
+| DeciLM 7B Instruct | `deci` | Q2_K | no reference (too big); 32 tokens equal llama.cpp's, and on a story prompt up to a near tie (0.07) |
+| Jais-2 8B fine-tune | `jais2` | Q2_K | no reference (too big); 32 tokens equal llama.cpp's |
+| Apertus 8B Instruct | `apertus` | Q2_K | no full check (too big); the reference's top two logits after a 9-token prompt equal ail-llm's to 0.003; llama.cpp's own logits differ from both (correlation 0.986), most likely because it rounds the activations to 8 bits, and its tokens split from the third on |
+
+llama.cpp's `bitnet` graph gates its MLP with SiLU, which this file's model (trained with
+ReLU squared) did not use, so both programs write the same poor text; `ail-llm` follows
+llama.cpp. On the Apertus file, `--act 8` moves the logits as far as llama.cpp's rounding
+does (correlation 0.982 with the exact run): the model's xIELU MLPs make activations large
+enough that 8-bit rounding changes its picks.

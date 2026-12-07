@@ -122,6 +122,21 @@ struct Layer
     ## A state-space mixer (ssm.ail, Mamba) in place of attention; `q` to
     ## `o` are then unused.
     ssm Ssm? = none
+    ## The layer's own query and KV head counts (vheads.ail: OpenELM,
+    ## DeciLM), its heads run as `Config.n_heads`; 0 for the model's.
+    nh int = 0
+    nkv int = 0
+    ## RMSNorm weights of the attention's heads before the output
+    ## projection and of the MLP's activations before down (BitNet's
+    ## `attn_sub_norm` and `ffn_sub_norm`, bitnet.ail); empty for none.
+    sub1 List[float] = []
+    sub2 List[float] = []
+    ## The hidden state goes through the final norm after this layer
+    ## (Nanbeige's looped layers between loops, nanbeige.ail).
+    loop_norm bool = false
+    ## The plain MLP's xIELU (Apertus, apertus.ail): `alpha_n`, `alpha_p`,
+    ## `beta` and `eps` as ggml applies them; empty for `Config.act_plain`.
+    xielu List[float] = []
     ## The attention's output gate (`attn_gate`, att_gate.ail); empty for
     ## none.
     att_gate List[QLin] = []
@@ -980,7 +995,7 @@ pub fn shape_from_env(mut m Model)
 fn mlp_fusable(m Model, l Layer) bool
     g := l.gate
     dn := l.down
-    if m.cfg.act != ACT_SILU
+    if m.cfg.act != ACT_SILU or not l.sub2.is_empty()
         return false
     if g.fmt != FMT_MLX
         # A GGUF MLP: `gmlp`.
@@ -1216,7 +1231,7 @@ pub fn arch_blocks(m Model) bool
         and l.qn.is_empty()
         and l.post1.is_empty()
         and m.inv_swa.is_empty()
-        and not m.layers.any(|ly| has_moe(ly) or has_mla(ly) or is_rec(ly) or ly.qgate or has_ssm(ly))
+        and not m.layers.any(|ly| has_moe(ly) or has_mla(ly) or is_rec(ly) or ly.qgate or has_vheads(ly) or ly.up.rows != c.ffn or has_sub(ly) or ly.loop_norm or not ly.xielu.is_empty() or has_ssm(ly))
         and not c.norm_ln
         and not c.parallel
         and c.alibi == 0.0
@@ -1596,8 +1611,10 @@ fn act_mul(cfg Config, g List[float], u List[float], a int, b int) List[float]
 
 ## The plain MLP's activation (`Layer.gated` false, `Config.act_plain`) of
 ## `u`'s features `a` to `b - 1`: GELU in its tanh form (llama.cpp's
-## `ggml_gelu`) or ReLU squared.
-fn act_plain(cfg Config, u List[float], a int, b int) List[float]
+## `ggml_gelu`), ReLU squared, or layer `l`'s xIELU (apertus.ail).
+fn act_plain(cfg Config, l Layer, u List[float], a int, b int) List[float]
+    if not l.xielu.is_empty()
+        return [xielu(l.xielu, u[i]) for i in a..b]
     if cfg.act_plain == PLAIN_RELU_SQR
         return [if u[i] > 0.0 then u[i] * u[i] else 0.0 for i in a..b]
     [gelu_tanh(u[i]) for i in a..b]
@@ -1696,18 +1713,18 @@ fn mlp_one(m Model, l Layer, h2 List[float], x List[float]) List[float]
     if not l.gated
         u := matvec(m.d, l.up, m.bf, h2)
         a := [
-            act_plain(cfg, u, c * cfg.ffn / ACT_PARTS, (c + 1) * cfg.ffn / ACT_PARTS) par
+            act_plain(cfg, l, u, c * l.up.rows / ACT_PARTS, (c + 1) * l.up.rows / ACT_PARTS) par
             for c in 0..ACT_PARTS
         ].flatten()
-        return matvec(m.d, l.down, m.bf, a)
+        return matvec(m.d, l.down, m.bf, sub_norm(m, a, l.sub2))
     if mlp_fusable(m, l)
         return mlp_fused(m, l, h2)
     gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
     a := [
-        act_mul(cfg, gu[0], gu[1], c * cfg.ffn / ACT_PARTS, (c + 1) * cfg.ffn / ACT_PARTS) par
+        act_mul(cfg, gu[0], gu[1], c * l.up.rows / ACT_PARTS, (c + 1) * l.up.rows / ACT_PARTS) par
         for c in 0..ACT_PARTS
     ].flatten()
-    matvec(m.d, l.down, m.bf, a)
+    matvec(m.d, l.down, m.bf, sub_norm(m, a, l.sub2))
 
 fn layer_fwd(
     m Model,
@@ -1737,7 +1754,11 @@ fn layer_fwd(
     mut att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
     if l.qgate
         att = apply_qgate(att, qg)
-    o := post_norm(m, matvec(m.d, l.o, m.bf, att_gated(m, l, h, att_out(m, l, att))), l.post1)
+    o := post_norm(
+        m,
+        matvec(m.d, l.o, m.bf, att_gated(m, l, h, sub_norm(m, att_out(m, l, att), l.sub1))),
+        l.post1,
+    )
     if cfg.parallel
         # Both from the layer's input (llama.cpp: attention plus MLP, then
         # the input).
@@ -1801,14 +1822,18 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         if s := l.ssm
             x = ssm_layer(m, l, s, x, mut c, li, pos, cs, sn)
             continue
-        x = if is_rec(l) then rec_layer_fwd(m, l, x, mut c, li) else layer_fwd(
+        x = loop_end(
             m,
             l,
-            x,
-            mut c.kv[li],
-            pos,
-            cs,
-            sn,
+            if is_rec(l) then rec_layer_fwd(m, l, x, mut c, li) else layer_fwd(
+                m,
+                l,
+                x,
+                mut c.kv[li],
+                pos,
+                cs,
+                sn,
+            ),
         )
     c.pos += 1
     ssm_note(mut c)
@@ -1959,7 +1984,7 @@ fn layer_fwd_multi(
             m.d,
             [l.o],
             m.bf,
-            [att_gated(m, l, hs[j], att_out(m, l, atts[j])) for j in 0..nt],
+            [att_gated(m, l, hs[j], sub_norm(m, att_out(m, l, atts[j]), l.sub1)) for j in 0..nt],
             mut ns,
         )[0]
     ]
@@ -1994,15 +2019,16 @@ fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List
         ps := [
             act_plain(
                 cfg,
+                l,
                 us[j / ACT_PARTS],
-                (j % ACT_PARTS) * cfg.ffn / ACT_PARTS,
-                (j % ACT_PARTS + 1) * cfg.ffn / ACT_PARTS,
+                (j % ACT_PARTS) * l.up.rows / ACT_PARTS,
+                (j % ACT_PARTS + 1) * l.up.rows / ACT_PARTS,
             ) par
             for j in 0..nt * ACT_PARTS
         ]
         pa := [ps[j * ACT_PARTS..(j + 1) * ACT_PARTS].flatten() for j in 0..nt]
         _t1 := lap(mut ns, ST_ACT, t0)
-        return matvecs_k_ns(m.d, [l.down], m.bf, pa, mut ns)[0]
+        return matvecs_k_ns(m.d, [l.down], m.bf, [sub_norm(m, a, l.sub2) for a in pa], mut ns)[0]
     gu := matvecs_k_ns(m.d, [l.gate, l.up], m.bf, h2, mut ns)
     mut t := clock(ns)
     parts := [
@@ -2010,14 +2036,14 @@ fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List
             cfg,
             gu[0][j / ACT_PARTS],
             gu[1][j / ACT_PARTS],
-            (j % ACT_PARTS) * cfg.ffn / ACT_PARTS,
-            (j % ACT_PARTS + 1) * cfg.ffn / ACT_PARTS,
+            (j % ACT_PARTS) * l.up.rows / ACT_PARTS,
+            (j % ACT_PARTS + 1) * l.up.rows / ACT_PARTS,
         ) par
         for j in 0..nt * ACT_PARTS
     ]
     acts := [parts[j * ACT_PARTS..(j + 1) * ACT_PARTS].flatten() for j in 0..nt]
     t = lap(mut ns, ST_ACT, t)
-    matvecs_k_ns(m.d, [l.down], m.bf, acts, mut ns)[0]
+    matvecs_k_ns(m.d, [l.down], m.bf, [sub_norm(m, a, l.sub2) for a in acts], mut ns)[0]
 
 ## `mlp_k` serves the gate and up products of `l` for `nt` tokens: one pass
 ## over MLX 4-bit weights (`one_pass_k`) with as many rows in each, and
@@ -2168,6 +2194,8 @@ fn steps_streams_ns(
             )
             continue
         xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, mut ns)
+        if m.layers[li].loop_norm
+            xs = [loop_end(m, m.layers[li], x) for x in xs]
     for j in 0..nt
         caches[owner[j]].pos += 1
         ssm_keep(mut caches[owner[j]], pend[j])
