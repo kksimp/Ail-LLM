@@ -35,6 +35,34 @@ use std.gpu.token as gtk
 fn std_has_63() bool
     (env.get("AIL_LLM_STD63_SIM") else "") == "1" and (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
 
+## Whether this build's AIL has std.gpu.64 (`TokenCfg.norm_ln`, `lnf_b`,
+## `parallel`, `TokenLayer.ln1b`, `ln2b`, `gated`: kksimp/ail#2472), as
+## `std_has_63` with `AIL_LLM_STD64_SIM=1` for the stand-in.
+fn std_has_64() bool
+    (env.get("AIL_LLM_STD64_SIM") else "") == "1" and (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
+
+## Whether layer `l` has a norm before the attention (`TokenLayer.pre1`): a
+## LayerNorm model normalizes there even without a weight.
+fn std_pre1(c Config, l Layer) bool
+    not l.ln1.is_empty() or c.norm_ln
+
+## `TokenLayer.pre2`: in a parallel block without `ln2` the MLP reads the
+## attention's normed input (std.gpu.64), which `pre2` false says there.
+fn std_pre2(c Config, l Layer) bool
+    if c.parallel then not l.ln2.is_empty() else not l.ln2.is_empty() or c.norm_ln
+
+## A norm's weights as the device takes them: ones for a LayerNorm without.
+fn std_norm_ws(m Model, w List[float]) List[float]
+    if w.is_empty() then [1.0 for _ in 0..m.cfg.dim] else w
+
+## `TokenCfg.act`: the gate's activation, or a plain MLP's (std.gpu.64: 1
+## GELU in its tanh form, 2 ReLU squared).
+fn std_act(m Model) int
+    c := m.cfg
+    if not m.layers[0].gated
+        return if c.act_plain == PLAIN_RELU_SQR then 2 else 1
+    if c.act == ACT_GELU_TANH then 1 else 0
+
 ## How model `m` runs on std.gpu.token: the order of each head's q and k
 ## features on the device (`perm[j]` is the file's feature at device feature
 ## `j`), the two rotation tables and each layer's choice, the window and the
@@ -84,14 +112,10 @@ fn std_plan(m Model) StdPlan ! Fail
     c := m.cfg
     if m.g3n != none or m.g4 != none or m.rwkv != none
         return Fail(msg: "the {c.arch} graph is not on std.gpu.token yet")
-    if c.norm_ln
-        or c.parallel
-        or c.alibi != 0.0
-        or c.clamp_kqv != 0.0
-        or not m.pos.is_empty()
-        or not m.embd_norm.is_empty()
-        or not m.norm_b.is_empty()
-        return Fail(msg: "LayerNorm, parallel blocks, ALiBi, clamps and learned positions are not on std.gpu.token yet")
+    if c.alibi != 0.0 or c.clamp_kqv != 0.0 or not m.pos.is_empty() or not m.embd_norm.is_empty()
+        return Fail(msg: "ALiBi, clamps, learned positions and embedding norms are not on std.gpu.token yet")
+    if (c.norm_ln or c.parallel or not m.norm_b.is_empty()) and not std_has_64()
+        return Fail(msg: "LayerNorm and parallel blocks are not on std.gpu.token yet (AIL's std.gpu.64, kksimp/ail#2472)")
     if c.act != ACT_SILU and c.act != ACT_GELU_TANH
         return Fail(msg: "the activation is not on std.gpu.token yet")
     if c.residual_scale != 1.0 and not std_has_63()
@@ -101,11 +125,19 @@ fn std_plan(m Model) StdPlan ! Fail
     for l in m.layers
         if has_moe(l) or has_mla(l) or has_ssm(l) or is_rec(l) or has_vheads(l)
             return Fail(msg: "experts, latent attention, recurrent layers and per-layer heads are not on std.gpu.token yet")
-        if not l.gated or l.up.rows != c.ffn or not l.xielu.is_empty()
-            return Fail(msg: "plain MLPs and per-layer widths are not on std.gpu.token yet")
-        if not l.ln1b.is_empty() or not l.ln2b.is_empty()
-            return Fail(msg: "norm biases are not on std.gpu.token yet")
-        if (l.ln1.is_empty() or l.ln2.is_empty()) and not std_has_63()
+        if l.up.rows != c.ffn or not l.xielu.is_empty()
+            return Fail(msg: "per-layer widths and xIELU are not on std.gpu.token yet")
+        if l.gated != m.layers[0].gated
+            return Fail(msg: "plain and gated MLPs in one model are not on std.gpu.token")
+        if not l.gated and not std_has_64()
+            return Fail(msg: "plain MLPs are not on std.gpu.token yet (AIL's std.gpu.64, kksimp/ail#2472)")
+        if (not l.ln1b.is_empty() or not l.ln2b.is_empty()) and not c.norm_ln
+            return Fail(msg: "RMSNorm biases are not on std.gpu.token yet")
+        if c.norm_ln and not (l.qn.is_empty() and l.kn.is_empty())
+            return Fail(msg: "LayerNorm q and k norms are not on std.gpu.token yet")
+        if c.parallel and not (l.post1.is_empty() and l.post2.is_empty())
+            return Fail(msg: "post norms in parallel blocks are not on std.gpu.token")
+        if not (std_pre1(c, l) and std_pre2(c, l)) and not std_has_63()
             return Fail(msg: "layers without a norm before attention or the MLP are not on std.gpu.token yet (AIL's std.gpu.63, kksimp/ail#2467)")
         if not l.sinks.is_empty()
             or l.qk_each
@@ -255,7 +287,7 @@ fn ssim_step(m Model, s SSim, x0 List[float], pos int) List[float]
     mut x := x0
     for li in 0..c.n_layers
         l := m.layers[li]
-        h := if l.ln1.is_empty() then x else rms(x, l.ln1, c.eps)
+        h := if std_pre1(c, l) then ssim_pre(m, x, l.ln1, l.ln1b) else x
         qkv := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
         mut q := [qkv[0][r] for r in qrows]
         mut k := [qkv[1][r] for r in krows]
@@ -307,15 +339,30 @@ fn ssim_step(m Model, s SSim, x0 List[float], pos int) List[float]
         if not l.post1.is_empty()
             o = rms(o, l.post1, c.eps)
         x2 := [x[i] + p.res_scale * o[i] for i in 0..c.dim]
-        h2 := if l.ln2.is_empty() then x2 else rms(x2, l.ln2, c.eps)
-        gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
-        a := act_mul(c, gu[0], gu[1], 0, c.ffn)
+        fin := if c.parallel then x else x2
+        h2 := if std_pre2(c, l) then ssim_pre(m, fin, l.ln2, l.ln2b) elif c.parallel then h else fin
+        mut a := List[float]()
+        if l.gated
+            gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
+            a = act_mul(c, gu[0], gu[1], 0, c.ffn)
+        else
+            u := matvec(m.d, l.up, m.bf, h2)
+            kind := std_act(m)
+            a = [if kind == 2 then (if g > 0.0 then g * g else 0.0) else gelu_tanh(g) for g in u]
         mut dn := matvec(m.d, l.down, m.bf, a)
         if not l.post2.is_empty()
             dn = rms(dn, l.post2, c.eps)
         x = [x2[i] + p.res_scale * dn[i] for i in 0..c.dim]
-    xn := rms(x, m.norm, c.eps)
+    xn := ssim_pre(m, x, m.norm, m.norm_b)
     cap_logits(m, matvec(m.d, m.head, m.bf, xn))
+
+## `x` through a norm before the attention or the MLP, or the final norm:
+## RMSNorm, or LayerNorm (std.gpu.64) with the weights (ones where none) and
+## the bias `b`.
+fn ssim_pre(m Model, x List[float], w List[float], b List[float]) List[float]
+    if m.cfg.norm_ln
+        return layer_norm(x, std_norm_ws(m, w), b, m.cfg.eps)
+    rms(x, w, m.cfg.eps)
 
 ## `v` (`heads` heads of `hd`) through the device's q or k norm `w`: shared
 ## by the heads (`hd` weights) or one over all of them; none where empty.
