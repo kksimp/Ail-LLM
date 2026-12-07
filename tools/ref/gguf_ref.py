@@ -46,6 +46,9 @@ def read_gguf(path):
                 for _ in range(n):
                     at[0] += 8 + struct.unpack_from("<Q", data, at[0])[0]
                 return None
+            if n <= 4096 and SCALAR[et] not in ("f", "d"):
+                # small integer arrays (M-RoPE sections, per-layer patterns) as lists
+                return [take(SCALAR[et]) for _ in range(n)]
             at[0] += n * struct.calcsize("<" + SCALAR[et])
             return None
         return take(SCALAR[t])
@@ -193,11 +196,33 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek2-ocr", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4}
+SWA_PATTERN = {"gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "gemma3n": 5, "olmo2": 4, "exaone4": 4, "cohere2": 4}
 LN_ARCHS = {"jais", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
 RELU_SQR = {"arcee", "nemotron"}
+MROPE_ARCHS = {"qwen2vl", "qwen3vl"}
+IMROPE_ARCHS = {"qwen3vl"}
+
+
+def mrope_rotates(secs, imrope, half):
+    """ggml's M-RoPE for a text token, positions [p, p, p, 0]: 1.0 for each frequency
+    pair that turns by p (sections t, h, w), 0.0 for those of the fourth section,
+    which turn by 0 (ggml_mrope_cache_init; interleaved for Qwen3-VL)."""
+    s = list(secs) + [0] * (4 - len(secs))
+    tot = sum(s[:4])
+    out = np.ones(half)
+    for i in range(half):
+        sec = i % tot
+        if imrope:
+            turns = ((sec % 3 == 1 and sec < 3 * s[1]) or (sec % 3 == 2 and sec < 3 * s[2])
+                     or (sec % 3 == 0 and sec < 3 * s[0]))
+        else:
+            turns = sec < s[0] + s[1] + s[2]
+        out[i] = 1.0 if turns else 0.0
+    return out
+
+
 NO_ROPE = {"gpt2", "starcoder", "bloom", "mpt", "refact", "jais"}
 
 
@@ -237,7 +262,7 @@ class GModel(Model):
         self.scale = scale or 1.0 / np.sqrt(self.hd)
         self.qk_after = arch == "hunyuan-dense"
         self.att_cap = g("attn_logit_softcapping", 50.0 if arch == "gemma2" else 0.0)
-        self.fin_cap = g("final_logit_softcapping", 30.0 if arch == "gemma2" else 0.0)
+        self.fin_cap = g("final_logit_softcapping", 30.0 if arch in ("gemma2", "gemma3n") else 0.0)
         swa = g("attention.sliding_window", 4096 if arch == "gemma2" else 0) if arch in SWA_PATTERN else 0
         pat = g("attention.sliding_window_pattern", SWA_PATTERN.get(arch, 0))
         if isinstance(pat, list):
@@ -278,8 +303,11 @@ class GModel(Model):
             factor = g("rope.scaling.factor", 0.0) or g("rope.scale_linear", 0.0)
             if factor and factor != 1.0 and g("rope.scaling.type") != "yarn":
                 self.inv = self.inv / factor
+        secs = g("rope.dimension_sections")
+        if arch in MROPE_ARCHS and secs:
+            self.inv = self.inv * mrope_rotates(secs, arch in IMROPE_ARCHS, half)
         self.inv_swa = None
-        if arch == "gemma3" or g("rope.freq_base_swa") is not None:
+        if arch in ("gemma3", "gemma3n") or g("rope.freq_base_swa") is not None:
             self.inv_swa = 1.0 / (g("rope.freq_base_swa", 10000.0) ** ar)
         factor = g("rope.scaling.factor", 0.0)
         if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
@@ -656,7 +684,11 @@ def main():
     path, ids = sys.argv[1], [int(x) for x in sys.argv[2].split()]
     n = int(sys.argv[3]) if len(sys.argv) > 3 else 16
     print("prompt_ids", " ".join(map(str, ids)))
-    m = GModel(path)
+    if read_gguf(path)[1]["general.architecture"] == "gemma3n":
+        from gemma3n_ref import G3nModel
+        m = G3nModel(path)
+    else:
+        m = GModel(path)
     logits = None
     for pos, tok in enumerate(ids):
         logits = m.step(tok, pos)

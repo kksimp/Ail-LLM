@@ -1,0 +1,287 @@
+# Gemma 3n as llama.cpp's `gemma3n` graph runs it (src/models/gemma3n.cpp):
+# the hidden state is `ALTUP` streams of `dim` numbers (AltUp), of which only
+# the active one goes through each layer's attention and MLP; a router
+# predicts every stream from all of them before the layer and corrects them
+# from the layer's output after it. Each layer also adds a small learned
+# residual (LAuReL: a rank-64 product and its norm), a per-layer input (a
+# row of `per_layer_token_embd` for the token plus a projection of its
+# embedding, gated by the active stream), and the first `SPARSE_LAYERS`
+# layers keep only the gate's activations above their mean plus 1.645
+# standard deviations (activation sparsity). The last `n_layers - KV_LAYERS`
+# layers keep no keys and values of their own: they attend over those of
+# the last layer below `KV_LAYERS` of their own kind (window or not).
+#
+# A token runs alone (`g3n_step`); a pass of several runs them one after
+# the other, the same numbers.
+
+## The streams of AltUp (llama.cpp's `n_altup`), and the active one.
+ALTUP := 4
+ALTUP_ACT := 0
+
+## The first layers that keep their own keys and values (llama.cpp's
+## `n_layer_kv_from_start`).
+KV_LAYERS := 20
+
+## The layers with activation sparsity, and the multiple of the standard
+## deviation above the mean that a gate's activation must pass
+## (llama.cpp: `n_layer_sparsity`, `f_sparsity_std_mul`, the normal
+## distribution's 95th percentile).
+SPARSE_LAYERS := 10
+SPARSE_STD := 1.6448533535003662
+
+pub struct G3nLayer
+    router QLin
+    router_norm List[float]
+    ## `altup_predict_coef` (`ALTUP * ALTUP` rows of `ALTUP`) and
+    ## `altup_correct_coef` (`ALTUP` rows of `ALTUP`), row-major.
+    predict List[float]
+    correct List[float]
+    correct_scale List[float]
+    laurel_l QLin
+    laurel_r QLin
+    laurel_norm List[float]
+    inp_gate QLin
+    proj QLin
+    post_norm List[float]
+
+pub struct G3n
+    layers List[G3nLayer]
+    ## `altup_proj` and `altup_unembd_proj`: `ALTUP - 1` matrices each.
+    up List[QLin]
+    unembd List[QLin]
+    pl_embd QLin
+    pl_proj QLin
+    pl_norm List[float]
+    ## The width of a layer's per-layer input.
+    pl int
+
+## Whether `m` is Gemma 3n.
+fn is_g3n(m Model) bool
+    if g := m.g3n
+        return g.pl > 0
+    false
+
+## The square root of the sum of squares of `x`.
+fn magnitude(x List[float]) float
+    mut s := 0.0
+    for v in x
+        s += v * v
+    s.sqrt()
+
+## `x` through RMSNorm without a weight.
+fn rms_plain(x List[float], eps float) List[float]
+    mut ss := 0.0
+    for v in x
+        ss += v * v
+    k := 1.0 / (ss / x.len().to_float() + eps).sqrt()
+    [v * k for v in x]
+
+## The router's modalities of stream `x`: tanh of the router of its norm
+## over `dim` (llama.cpp's `altup_compute_router_modalities`).
+fn g3n_modalities(m Model, gl G3nLayer, x List[float]) List[float]
+    s := 1.0 / m.cfg.dim.to_float()
+    r := [v * s for v in rms(x, gl.router_norm, m.cfg.eps)]
+    [v.tanh() for v in matvec(m.d, gl.router, m.bf, r)]
+
+## The gate's activations above their mean plus `SPARSE_STD` standard
+## deviations (of `n - 1`), less that cutoff; 0 below it (llama.cpp's
+## `gaussian_topk`).
+fn gaussian_topk(x List[float]) List[float]
+    n := x.len().to_float()
+    mut sum := 0.0
+    for v in x
+        sum += v
+    mean := sum / n
+    mut ss := 0.0
+    for v in x
+        ss += (v - mean) * (v - mean)
+    cut := mean + (ss / (n - 1.0)).sqrt() * SPARSE_STD
+    [(v - cut).max(0.0) for v in x]
+
+## The rows of the row-major matrix `w` (`x.len()` columns) times `x`.
+fn coefs(w List[float], x List[float]) List[float]
+    n := x.len()
+    mut out := List[float]()
+    for r in 0..w.len() / n
+        mut s := 0.0
+        for j in 0..n
+            s += w[r * n + j] * x[j]
+        out.push(s)
+    out
+
+## The per-layer inputs of token `tok` whose scaled embedding is `e`: for
+## each layer, its row of `per_layer_token_embd` times the root of its width
+## plus the normed projection of `e` over the root of `dim`, over the root
+## of 2 (llama.cpp's `project_per_layer_inputs`).
+fn g3n_inputs(m Model, g G3n, tok int, e List[float]) List[List[float]]
+    pl := g.pl
+    rs := pl.to_float().sqrt()
+    row := dequant_row(m.d, g.pl_embd, m.bf, tok)
+    ps := 1.0 / m.cfg.dim.to_float().sqrt()
+    proj := [v * ps for v in matvec(m.d, g.pl_proj, m.bf, e)]
+    is2 := 1.0 / 2.0.sqrt()
+    mut out := List[List[float]]()
+    for li in 0..m.cfg.n_layers
+        pn := rms(proj[li * pl..(li + 1) * pl], g.pl_norm, m.cfg.eps)
+        out.push([(pn[j] + row[li * pl + j] * rs) * is2 for j in 0..pl])
+    out
+
+## The layer whose keys and values layer `li` attends over: its own below
+## `KV_LAYERS`, else the last of its kind below them.
+fn g3n_kv_layer(m Model, li int) int
+    if li < KV_LAYERS or li >= m.cfg.n_layers
+        return li
+    KV_LAYERS - (if m.layers[li].swa then 2 else 1)
+
+## Feeds token `tok` at position `c.pos` through Gemma 3n and returns the
+## mean of its streams, the hidden state `head_logits` takes.
+fn g3n_step(m Model, g G3n, mut c Cache, tok int) List[float]
+    cfg := m.cfg
+    dim := cfg.dim
+    eps := cfg.eps
+    pos := c.pos
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    e := embed_row(m, tok)
+    pli := g3n_inputs(m, g, tok, e)
+    # The other streams: `altup_proj` of the embedding at its magnitude.
+    mut xs := [e]
+    target := magnitude(e)
+    for k in 0..ALTUP - 1
+        a := matvec(m.d, g.up[k], m.bf, e)
+        r := target / magnitude(a)
+        xs.push([v * r for v in a])
+    is2 := 1.0 / 2.0.sqrt()
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        gl := g.layers[li]
+        # Predict each stream from all of them.
+        md := g3n_modalities(m, gl, xs[ALTUP_ACT])
+        co := coefs(gl.predict, md)
+        mut pred := List[List[float]]()
+        for j in 0..ALTUP
+            mut y := xs[j]
+            for k in 0..ALTUP
+                cf := co[j * ALTUP + k]
+                for i in 0..dim
+                    y[i] += cf * xs[k][i]
+            pred.push(y)
+        act := pred[ALTUP_ACT]
+        h := rms(act, l.ln1, eps)
+        # LAuReL.
+        lr := matvec(m.d, gl.laurel_r, m.bf, matvec(m.d, gl.laurel_l, m.bf, h))
+        ln := rms(lr, gl.laurel_norm, eps)
+        laurel := [h[i] + ln[i] for i in 0..dim]
+        # Attention, over this layer's keys and values or another's.
+        lc, ls := layer_rot(m, l, pos, cs, sn)
+        src := g3n_kv_layer(m, li)
+        mut q := matvec(m.d, l.q, m.bf, h)
+        qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
+        if src == li
+            kv := matvecs(m.d, [l.k, l.v], m.bf, h)
+            mut k := kv[0]
+            qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
+            hd := cfg.hd
+            v := [rms_plain(kv[1][j * hd..(j + 1) * hd], eps) for j in 0..cfg.n_kv].flatten()
+            kv_add1(mut c.kv[li], k, v, m)
+        att := attention_ao(
+            q,
+            c.kv[src],
+            pos + 1,
+            cfg.n_heads,
+            cfg.n_kv,
+            cfg.hd,
+            att_opt(cfg, l, pos + 1),
+        )
+        o := rms(matvec(m.d, l.o, m.bf, att), l.post1, eps)
+        al := [(o[i] + act[i] + laurel[i]) * is2 for i in 0..dim]
+        # The MLP, sparse in the first layers.
+        h2 := rms(al, l.ln2, eps)
+        gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
+        gate := if li < SPARSE_LAYERS then gaussian_topk(gu[0]) else gu[0]
+        a := [gelu_tanh(gate[i]) * gu[1][i] for i in 0..gate.len()]
+        dn := rms(matvec(m.d, l.down, m.bf, a), l.post2, eps)
+        out := [dn[i] + al[i] for i in 0..dim]
+        # Correct every stream from the layer's output.
+        mc := g3n_modalities(m, gl, out)
+        inn := [out[i] - act[i] for i in 0..dim]
+        mut nx := List[List[float]]()
+        for j in 0..ALTUP
+            mut s := 1.0
+            for k in 0..ALTUP
+                s += gl.correct[j * ALTUP + k] * mc[k]
+            nx.push([pred[j][i] + inn[i] * s for i in 0..dim])
+        # The per-layer input, gated by the corrected active stream, into
+        # the other streams.
+        first := [nx[ALTUP_ACT][i] * gl.correct_scale[i] for i in 0..dim]
+        gt := matvec(m.d, gl.inp_gate, m.bf, first)
+        gp := [gelu_tanh(gt[j]) * pli[li][j] for j in 0..g.pl]
+        pp := rms(matvec(m.d, gl.proj, m.bf, gp), gl.post_norm, eps)
+        for j in 0..ALTUP
+            if j != ALTUP_ACT
+                for i in 0..dim
+                    nx[j][i] += pp[i]
+        xs = nx
+    c.pos += 1
+    # Back to one stream: the others through `altup_unembd_proj` at the
+    # active one's magnitude, and the mean of all.
+    t2 := magnitude(xs[ALTUP_ACT])
+    mut sum := xs[ALTUP_ACT]
+    mut k := 0
+    for j in 0..ALTUP
+        if j != ALTUP_ACT
+            u := matvec(m.d, g.unembd[k], m.bf, xs[j])
+            r := t2 / magnitude(u)
+            for i in 0..dim
+                sum[i] += u[i] * r
+            k += 1
+    [v / ALTUP.to_float() for v in sum]
+
+## Gemma 3n's own tensors of a GGUF file (`load_gguf` reads the rest as for
+## other models).
+fn gload_g3n(d bytes, g Gguf, n_layers int, dim int) G3n ! Fail
+    up0 := glin(d, g, "altup_proj")?
+    un0 := glin(d, g, "altup_unembd_proj")?
+    upt := need(g.tensors, "altup_proj.weight")?.dtype
+    unt := need(g.tensors, "altup_unembd_proj.weight")?.dtype
+    if up0.rows != (ALTUP - 1) * dim or un0.rows != (ALTUP - 1) * dim
+        return Fail(msg: "altup_proj: {up0.rows} rows, expected {(ALTUP - 1) * dim}")
+    pl_norm := gvec(d, g, "per_layer_proj_norm.weight")?
+    mut ls := List[G3nLayer]()
+    for i in 0..n_layers
+        p := "blk.{i}"
+        predict := gvec(d, g, "{p}.altup_predict_coef.weight")?
+        correct := gvec(d, g, "{p}.altup_correct_coef.weight")?
+        if predict.len() != ALTUP * ALTUP * ALTUP or correct.len() != ALTUP * ALTUP
+            return Fail(msg: "{p}: AltUp of {ALTUP} streams expected")
+        ls.push(G3nLayer(
+            router: glin(d, g, "{p}.altup_router")?,
+            router_norm: gvec(d, g, "{p}.altup_router_norm.weight")?,
+            predict: predict,
+            correct: correct,
+            correct_scale: gvec(d, g, "{p}.altup_correct_scale.weight")?,
+            laurel_l: glin(d, g, "{p}.laurel_l")?,
+            laurel_r: glin(d, g, "{p}.laurel_r")?,
+            laurel_norm: gvec(d, g, "{p}.laurel_post_norm.weight")?,
+            inp_gate: glin(d, g, "{p}.inp_gate")?,
+            proj: glin(d, g, "{p}.proj")?,
+            post_norm: gvec(d, g, "{p}.post_norm.weight")?,
+        ))
+    G3n(
+        layers: ls,
+        up: [glin_rows(up0, upt, k * dim, (k + 1) * dim) for k in 0..ALTUP - 1],
+        unembd: [glin_rows(un0, unt, k * dim, (k + 1) * dim) for k in 0..ALTUP - 1],
+        pl_embd: glin(d, g, "per_layer_token_embd")?,
+        pl_proj: glin(d, g, "per_layer_model_proj")?,
+        pl_norm: pl_norm,
+        pl: pl_norm.len(),
+    )
+
+## `gaussian_topk` keeps what passes the mean plus 1.645 standard deviations,
+## less the cutoff.
+@test fn gaussian_topk_cuts_at_the_mean_plus_std()
+    x := [0.0, 0.0, 0.0, 0.0, 10.0]
+    y := gaussian_topk(x)
+    # mean 2, std (of n - 1) sqrt(80 / 4) = 4.4721, cutoff 9.3561
+    assert_eq(y[0], 0.0)
+    assert((y[4] - (10.0 - (2.0 + 20.0.sqrt() * SPARSE_STD))).abs() < 1e-12)

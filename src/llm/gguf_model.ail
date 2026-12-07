@@ -232,6 +232,9 @@ ARCHS := [
     "gpt-oss",
     "openai-moe",
     "deepseek2",
+    "qwen2vl",
+    "qwen3vl",
+    "gemma3n",
 ]
 
 ## Architectures whose norms are LayerNorm (`Config.norm_ln`, llama.cpp's
@@ -264,6 +267,30 @@ PARALLEL_ARCHS := ["phi2", "falcon", "command-r", "cohere2", "plamo"]
 ## ALiBi (BLOOM, MPT, Refact).
 NO_ROPE_ARCHS := ["gpt2", "starcoder", "bloom", "mpt", "refact", "jais"]
 
+## Architectures whose rotation is llama.cpp's M-RoPE (sections of the
+## frequency pairs turned by separate positions), and of those the ones that
+## interleave the sections (LLAMA_ROPE_TYPE_IMROPE).
+MROPE_ARCHS := ["qwen2vl", "qwen3vl"]
+IMROPE_ARCHS := ["qwen3vl"]
+
+## Which of `pairs` frequency pairs turn for a text token under M-RoPE with
+## sections `secs`: llama.cpp gives a text token the positions [p, p, p, 0],
+## so the pairs ggml's `ggml_mrope_cache_init` gives the fourth section stay
+## put and the others turn by p, as plain rotation would.
+fn mrope_rotates(secs List[int], interleaved bool, pairs int) List[bool] ! Fail
+    s := [if i < secs.len() then secs[i] else 0 for i in 0..4]
+    tot := s[0] + s[1] + s[2] + s[3]
+    if tot <= 0
+        return Fail(msg: "rope.dimension_sections: no sections")
+    mut out := List[bool]()
+    for i in 0..pairs
+        sec := i % tot
+        if interleaved
+            out.push((sec % 3 == 1 and sec < 3 * s[1]) or (sec % 3 == 2 and sec < 3 * s[2]) or (sec % 3 == 0 and sec < 3 * s[0]))
+        else
+            out.push(sec < s[0] + s[1] + s[2])
+    out
+
 ## The sliding-window pattern of each architecture that has one by default
 ## (llama.cpp's `load_swa_pattern`): of every `n` layers the last attends to
 ## all positions and the others through the window.
@@ -271,6 +298,7 @@ fn swa_pattern(arch str) int
     match arch
         "gemma2" => 2
         "gemma3" => 6
+        "gemma3n" => 5
         "olmo2" => 4
         "exaone4" => 4
         "cohere2" => 4
@@ -447,7 +475,8 @@ pub fn load_gguf(path str) Model ! Fail
     if n_rot > hd or n_rot % 2 != 0
         return Fail(msg: "{path}: a rotation of {n_rot} of {hd} features a head")
     # A mixture of experts may have no dense width: its experts' then.
-    ffn := if f := g.meta.get("{arch}.feed_forward_length") then f.i else meta_int(
+    # Gemma 3n gives each layer's width (all the same): the first.
+    ffn := if f := g.meta.get("{arch}.feed_forward_length") then (if f.ty == GGUF_ARR then gguf_ints(d, f)?[0] else f.i) else meta_int(
         g,
         "{arch}.expert_feed_forward_length",
     )?
@@ -457,7 +486,7 @@ pub fn load_gguf(path str) Model ! Fail
         n_kv = k.i
     if mla
         n_kv = heads
-    gemma := arch == "gemma" or arch == "gemma2" or arch == "gemma3"
+    gemma := arch == "gemma" or arch == "gemma2" or arch == "gemma3" or arch == "gemma3n"
     # The sliding window and the layers that use it.
     # Only where llama.cpp's graph has the window: it ignores the key for
     # other architectures (Mistral, Phi 3), and so does this.
@@ -569,11 +598,17 @@ pub fn load_gguf(path str) Model ! Fail
         if ff.len() != inv.len()
             return Fail(msg: "{path}: rope_freqs.weight has {ff.len()} factors for {inv.len()} frequencies")
         inv = [inv[i] / ff[i] for i in 0..inv.len()]
+    # M-RoPE (Qwen2-VL, Qwen3-VL): a text token's positions are [p, p, p,
+    # 0], so the pairs of the fourth section do not turn (mrope_rotates).
+    if MROPE_ARCHS.contains(arch)
+        if sv := g.meta.get("{arch}.rope.dimension_sections")
+            turns := mrope_rotates(gguf_ints(d, sv)?, IMROPE_ARCHS.contains(arch), inv.len())?
+            inv = [if turns[i] then inv[i] else 0.0 for i in 0..inv.len()]
     # The sliding-window layers' own frequencies (llama.cpp:
     # `rope.freq_base_swa`, 10000 for Gemma 3 without it; Gemma 2's are the
     # others'), unscaled.
     mut inv_swa := List[float]()
-    if arch == "gemma3" or g.meta.contains("{arch}.rope.freq_base_swa")
+    if arch == "gemma3" or arch == "gemma3n" or g.meta.contains("{arch}.rope.freq_base_swa")
         bs := meta_float(g, "{arch}.rope.freq_base_swa", 10000.0)
         inv_swa = [1.0 / bs.pow(2.0 * i.to_float() / n_rot.to_float()) for i in 0..n_rot / 2]
     # LongRoPE (Phi 3's long-context files): llama.cpp divides by the short
@@ -609,7 +644,8 @@ pub fn load_gguf(path str) Model ! Fail
     # The attention's scale: the file's, else Gemma's (llama.cpp: 1 / sqrt of
     # dim / heads for the 27B models, of the head's width otherwise), else
     # 1 / sqrt(hd).
-    mut att_scale := meta_float(g, "{arch}.attention.scale", 0.0)
+    # Gemma 3n's queries are normed with no scale after (llama.cpp's 1.0).
+    mut att_scale := meta_float(g, "{arch}.attention.scale", if arch == "gemma3n" then 1.0 else 0.0)
     # Latent attention: llama.cpp scales the scores by mscale squared, where
     # mscale is YaRN's `1 + 0.1 * log_mul * ln(factor)` times the attention
     # factor (the rotation itself then has none, `yarn_of`).
@@ -634,7 +670,7 @@ pub fn load_gguf(path str) Model ! Fail
     fin_cap := meta_float(
         g,
         "{arch}.final_logit_softcapping",
-        if arch == "gemma2" then 30.0 else 0.0,
+        if arch == "gemma2" or arch == "gemma3n" then 30.0 else 0.0,
     )
     # The logits' scale: Granite divides by it, Command R multiplies.
     # MiniCPM's defaults where its file has no keys (llama.cpp): embeddings
@@ -732,6 +768,8 @@ pub fn load_gguf(path str) Model ! Fail
         act16: false,
         hb: no_head_bound(),
     )
+    if arch == "gemma3n"
+        model.g3n = gload_g3n(d, g, n_layers, dim)?
     # The task shape of an MLX model (`shape_from_env`): one run of rows a
     # worker and the MLP as one region (`gmlp`) where the kernels are fused.
     # The same bits for every setting.
@@ -741,6 +779,14 @@ pub fn load_gguf(path str) Model ! Fail
 ## `widen_gguf` keeps the header, copies a tensor of another type as it is,
 ## widens a Q5_0 matrix in its place (not beside the original) and starts
 ## each tensor at a multiple of 32.
+## Qwen2-VL's sections turn every pair; Qwen3-VL's interleaved ones leave
+## pairs 61 and 62 to the fourth section, as ggml does.
+@test fn mrope_rotates_text_positions()
+    a := mrope_rotates([16, 24, 24, 0], false, 64) else unreachable("sections")
+    assert(a.all(|t| t))
+    b := mrope_rotates([24, 20, 20, 0], true, 64) else unreachable("sections")
+    assert_eq([i for i in 0..64 if not b[i]], [61, 62])
+
 @test fn widen_gguf_widens_in_place()
     mut raw := [(7).to_u8() for _ in 0..32]
     for _ in 0..3
