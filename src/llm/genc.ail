@@ -46,6 +46,12 @@ pub struct GEnc
     ## One token's packed inputs and scales, kept (the widest matrix's).
     x1 gpu.Buffer
     sx1 gpu.Buffer
+    ## The sums of one product of up to five tokens (the largest matrix's).
+    sums gpu.Buffer
+    ## Whether the device binds buffers at `Job.offs` for these kernels
+    ## (Metal and CUDA; Vulkan with `AIL_LLM_GPU_OFFS=1`, for an AIL that
+    ## does).
+    offs bool
     pub name str
     ## Matrices on the device, and those left on the CPU (their format).
     pub on int
@@ -117,6 +123,8 @@ pub fn genc_open(d bytes, ms List[QLin]) GEnc ! Fail
         mats: {},
         x1: ge_buf(dev, 4 * ge_cols(ms))?,
         sx1: ge_buf(dev, 8 * ge_cols(ms) / GBLOCK)?,
+        sums: ge_buf(dev, 64 * ge_cells(ms))?,
+        offs: not dev.vulkan() or (env.get("AIL_LLM_GPU_OFFS") else "") == "1",
         name: "{dev.name()} ({gpu_host(dev)})",
         on: 0,
         off: 0,
@@ -164,6 +172,14 @@ fn ge_pipe(dev gpu.Device, fmt int, rpt int) gpu.Pipeline ! Fail
         return ge_err(err)
     p
 
+## The most rows times blocks of a matrix of `ms`.
+fn ge_cells(ms List[QLin]) int
+    mut c := 1
+    for m in ms
+        if ge_fits(m)
+            c = c.max(m.rows * (m.cols / GBLOCK))
+    c
+
 ## The most columns of `ms`.
 fn ge_cols(ms List[QLin]) int
     mut c := GBLOCK
@@ -193,11 +209,115 @@ fn ge_job(g GEnc, gm GeMat, xb gpu.Buffer, sums gpu.Buffer, tw int) gpu.Job
 ## `run_all`.
 pub fn genc_mms(g GEnc, ms List[QLin], xs List[List[float]]) List[List[List[float]]] ! Fail
     n := xs.len()
+    if n == 1
+        return ge_one(g, ms, xs[0])
+    if not g.offs
+        return ge_mms_bufs(g, ms, xs)
     m0 := ms[0]
     cols := m0.cols
     nb := cols / GBLOCK
-    if n == 1
-        return ge_one(g, ms, xs[0])
+    mut gms := List[GeMat]()
+    for q in ms
+        gms.push(g.mats.get(q.woff) else return Fail(msg: "genc: a matrix is not on the device"))
+    # One upload holds every chunk's packed inputs and scales, one buffer
+    # every output, each at a multiple of 256 bytes (`Job.offs`); the sums
+    # go to the kept scratch, which each job uses after the one before it
+    # has been folded (a `run_all` runs its jobs in order).
+    mut inb := List[u8]()
+    mut chunks := List[(int, int, int, int, int)]()
+    mut t0 := 0
+    while t0 < n
+        nt := GE_TOK.min(n - t0)
+        packs := [gpack(xs[t0 + t], m0) for t in 0..nt]
+        mut lanes := List[u8]()
+        for p in 0..3
+            for pk in packs
+                lanes.push_bytes(if p == 0 then pk.x0 elif p == 1 then pk.x1 else pk.x2)
+        xo := inb.len()
+        inb.push_bytes(bytes.from_list(lanes).block_i8(cols))
+        ge_pad(mut inb)
+        so := inb.len()
+        for pk in packs
+            for v in pk.sx
+                inb.push_f64_le(v)
+        ge_pad(mut inb)
+        chunks.push((t0, nt, ge_tw(3 * nt), xo, so))
+        t0 += nt
+    xb := g.dev.upload(bytes.from_list(inb)) else err
+        return ge_err(err)
+    mut outs := List[(int, int, int, int)]()
+    mut oat := 0
+    for c in chunks
+        a, nt, _tw, _xo, _so := c
+        for mi, gm in gms.enumerate()
+            outs.push((mi, a, nt, oat))
+            oat = (oat + 8 * gm.rows * nt + 255) / 256 * 256
+    ob := ge_buf(g.dev, oat)?
+    mut jobs := List[gpu.Job]()
+    mut k := 0
+    for c in chunks
+        _a, nt, tw, xo, so := c
+        for gm in gms
+            mut kj := ge_job(g, gm, xb, g.sums, tw)
+            kj.offs = [0, xo, 0]
+            jobs.push(kj)
+            # Mode 2: acc += d * sx * float(s0 + 256 * s1 + 65536 * s2), the
+            # half `d` at the start of each block of the weights.
+            sc := gdec.FoldScales(
+                soff: 0,
+                srow: nb * gm.bs / 2,
+                sgrp: gm.bs / 2,
+                boff: 0,
+                brow: 0,
+                bgrp: 0,
+            )
+            _mi, _t, _n, at := outs[k]
+            mut fj := g.ops.fold(
+                g.sums,
+                gm.w,
+                gm.w,
+                xb,
+                xb,
+                xb,
+                ob,
+                gm.rows,
+                nb,
+                tw,
+                nt,
+                2,
+                nt,
+                sc,
+                0,
+            )
+            fj.offs = [0, 0, 0, so, so, so, at]
+            jobs.push(fj)
+            k += 1
+    g.dev.run_all(jobs) else err
+        xb.release()
+        ob.release()
+        return ge_err(err)
+    all := ob.take(oat)
+    xb.release()
+    ob.release()
+    mut res := [[List[float]() for _t in 0..n] for _m in 0..ms.len()]
+    for o in outs
+        mi, a, nt, at := o
+        q := ms[mi]
+        for t in 0..nt
+            res[mi][a + t] = if q.bias.is_empty() then [all.f64_le(at + 8 * (r * nt + t)) for r in 0..q.rows] else [
+                all.f64_le(at + 8 * (r * nt + t)) + q.bias[r]
+                for r in 0..q.rows
+            ]
+    res
+
+## `genc_mms` with buffers of their own for each chunk's inputs, sums and
+## outputs: Vulkan at AIL 13ea0082 binds its built-in kernels' buffers at
+## offset 0 whatever `Job.offs` says (kksimp/ail#ISSUE).
+fn ge_mms_bufs(g GEnc, ms List[QLin], xs List[List[float]]) List[List[List[float]]] ! Fail
+    n := xs.len()
+    m0 := ms[0]
+    cols := m0.cols
+    nb := cols / GBLOCK
     mut jobs := List[gpu.Job]()
     mut tmp := List[gpu.Buffer]()
     mut outs := List[(int, int, int, gpu.Buffer)]()
@@ -270,6 +390,11 @@ pub fn genc_mms(g GEnc, ms List[QLin], xs List[List[float]]) List[List[List[floa
     for b in tmp
         b.release()
     res
+
+## Pads `l` with zeros to a multiple of 256 bytes (a `Job.offs` offset).
+fn ge_pad(mut l List[u8])
+    while l.len() % 256 != 0
+        l.push(0.to_u8())
 
 ## `genc_mms` of one token on the kept buffers.
 fn ge_one(g GEnc, ms List[QLin], x List[float]) List[List[List[float]]] ! Fail
