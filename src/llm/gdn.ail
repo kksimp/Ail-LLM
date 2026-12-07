@@ -1,0 +1,354 @@
+# Qwen3-Next's gated delta net, the linear attention of its recurrent layers,
+# as llama.cpp's `build_layer_attn_linear` and ggml's `gated_delta_net`
+# compute it. The normed input gives `qkv` (`attn_qkv`, `Layer.q` here), the
+# gate `z` (`attn_gate`, `Layer.k`) and `b` and `a` (`ssm_ba`, `Layer.v`).
+# `qkv` goes through a causal depthwise convolution of `dc` taps and SiLU,
+# then splits into `nk` query and key heads of `hk` (each L2-normed) and `nv`
+# value heads of `hv`; each value head `h` reads key head `h / (nv / nk)`.
+# Each value head keeps a `hv` by `hk` state `M`: per token it decays by
+# `exp(g)` (`g = softplus(a + dt) * ssm_a`), learns `v` against `k` with rate
+# `beta = sigmoid(b)` (`M[j] += (v[j] - M[j] . k) * beta * k`), and reads
+# `M q / sqrt(hv)`. The heads' outputs are RMS-normed (`ssm_norm`), times
+# SiLU of `z`, and projected back (`ssm_out`, `Layer.o`).
+#
+# The state beside the KV cache is `Cache.gdn`, one `GdnState` a layer: the
+# `qkv` of every position (the convolution's inputs), `g` and `beta` of
+# every position, the state after `st.n` positions, and copies of it every
+# `GDN_CK` positions. `truncate` cuts the histories and goes back to the
+# last copy at or before the cut; the next token first replays the
+# positions from there (`gdn_catch_up`), so prompt reuse and rewinding work
+# as for the KV cache, with the same numbers as a run that never rewound.
+# Cache files (kvfile.ail) do not hold it and are refused for these models.
+
+pub struct Gdn
+    ## The convolution's taps, `dc` a channel (`conv` channels: queries, keys,
+    ## values).
+    w List[float]
+    dc int
+    ## `ssm_dt` (bias of `a`) and `ssm_a`, one a value head.
+    dt List[float]
+    a List[float]
+    ## `ssm_norm`, `hv` numbers.
+    norm List[float]
+    nk int
+    nv int
+    hk int
+    hv int
+    ## Qwen 3.5's layout: value head `h` reads key head `h % nk` (ggml's
+    ## `gated_delta_net` broadcasting, not Qwen3-Next's `h / (nv / nk)`),
+    ## and `ba` is every head's `b`, then every head's `a`
+    ## (`ssm_beta_alpha`), not `b` and `a` a key head (`ssm_ba`).
+    tiled bool = false
+
+pub struct GdnState
+    ## The convolution's inputs, `conv` numbers a position.
+    hist List[float]
+    ## `g` and `beta` of every position, `2 * nv` a position.
+    gb List[float]
+    ## The state after `n` positions: `nv` heads of `hv` rows of `hk`.
+    s List[float]
+    n int
+    ## `ck[i]`: the state after `(i + 1) * GDN_CK` positions.
+    ck List[List[float]]
+    ## The numbers a position of `hist` and of `gb`; 0 for a layer without
+    ## a gated delta net.
+    w int
+    nv2 int
+
+## Positions between the copies of a state (`GdnState.ck`).
+GDN_CK := 32
+
+fn gdn_conv(g Gdn) int
+    2 * g.nk * g.hk + g.nv * g.hv
+
+## Whether `l` is a gated-delta-net layer.
+fn has_gdn(l Layer) bool
+    if g := l.gdn
+        return g.nv > 0
+    false
+
+## Whether `l` keeps a recurrent state beside the KV cache instead of keys
+## and values: a short convolution (lfm.ail) or a gated delta net.
+fn is_rec(l Layer) bool
+    has_conv(l) or has_gdn(l)
+
+## The empty state of each layer of a new cache (empty for models without
+## gated-delta-net layers).
+fn gdn_states(m Model) List[GdnState]
+    if not m.layers.any(|l| has_gdn(l))
+        return []
+    [new_gdn_state(l) for l in m.layers]
+
+fn new_gdn_state(l Layer) GdnState
+    g := l.gdn else return GdnState(hist: [], gb: [], s: [], n: 0, ck: [], w: 0, nv2: 0)
+    GdnState(
+        hist: [],
+        gb: [],
+        s: [0.0 for _i in 0..g.nv * g.hv * g.hk],
+        n: 0,
+        ck: [],
+        w: gdn_conv(g),
+        nv2: 2 * g.nv,
+    )
+
+## Cuts every layer's histories back to `n` positions and its state back
+## to the last copy at or before them (`truncate`); `gdn_catch_up` replays
+## the rest when the layer next runs.
+fn gdn_truncate(mut c Cache, n int)
+    for li in 0..c.gdn.len()
+        if c.gdn[li].w == 0
+            continue
+        mut st := c.gdn[li]
+        if st.hist.len() > n * st.w
+            st.hist = st.hist[0..n * st.w]
+            st.gb = st.gb[0..n * st.nv2]
+        if st.n > n
+            st.ck = st.ck[0..(n / GDN_CK).min(st.ck.len())]
+            st.s = if st.ck.is_empty() then [
+                0.0
+                for _i in 0..st.s.len()
+            ] else st.ck[st.ck.len() - 1]
+            st.n = st.ck.len() * GDN_CK
+        c.gdn[li] = st
+
+## SiLU.
+fn silu1(x float) float
+    x / (1.0 + (-x).exp())
+
+## ggml's softplus: `x` above 20, else `log(1 + exp(x))`.
+fn softplus1(x float) float
+    if x > 20.0 then x else (1.0 + x.exp()).ln()
+
+## `x` over the root of its sum of squares plus `eps` (llama.cpp's
+## `build_gdn_l2_norm`: RMSNorm with `eps / n`, over `sqrt(n)`).
+fn l2n(x List[float], eps float) List[float]
+    n := x.len().to_float()
+    mut ss := 0.0
+    for v in x
+        ss += v * v
+    k := 1.0 / (ss / n + eps / n).sqrt() * (1.0 / n.sqrt())
+    [v * k for v in x]
+
+## The convolved, SiLU'd `qkv` of position `t` of the history `hist`.
+fn gdn_conv_at(g Gdn, hist List[float], t int) List[float]
+    w := gdn_conv(g)
+    mut y := [0.0 for _i in 0..w]
+    for k in 0..g.dc
+        j := t - (g.dc - 1) + k
+        if j >= 0
+            at := j * w
+            for i in 0..w
+                y[i] += hist[at + i] * g.w[i * g.dc + k]
+    [silu1(v) for v in y]
+
+## One position of the recurrence: `st.s` after position `t` (its `qkv`
+## convolved in the history, its `g` and `beta` in `st.gb`), and the heads'
+## outputs `M q / sqrt(hv)`.
+fn gdn_advance(g Gdn, mut st GdnState, t int, eps float) List[float]
+    c := gdn_conv_at(g, st.hist, t)
+    kd := g.nk * g.hk
+    r := g.nv / g.nk
+    scale := 1.0 / g.hv.to_float().sqrt()
+    qs := [l2n(c[h * g.hk..(h + 1) * g.hk], eps) for h in 0..g.nk]
+    ks := [l2n(c[kd + h * g.hk..kd + (h + 1) * g.hk], eps) for h in 0..g.nk]
+    mut out := List[float]()
+    for h in 0..g.nv
+        kh := if g.tiled then h % g.nk else h / r
+        q := qs[kh]
+        k := ks[kh]
+        v := c[2 * kd + h * g.hv..2 * kd + (h + 1) * g.hv]
+        gt := st.gb[t * 2 * g.nv + h].exp()
+        beta := st.gb[t * 2 * g.nv + g.nv + h]
+        base := h * g.hv * g.hk
+        for j in 0..g.hv
+            row := base + j * g.hk
+            mut sum := 0.0
+            for i in 0..g.hk
+                st.s[row + i] *= gt
+                sum += st.s[row + i] * k[i]
+            dl := (v[j] - sum) * beta
+            mut o := 0.0
+            for i in 0..g.hk
+                st.s[row + i] += dl * k[i]
+                o += st.s[row + i] * q[i]
+            out.push(o * scale)
+    st.n = t + 1
+    if st.n % GDN_CK == 0 and st.ck.len() < st.n / GDN_CK
+        st.ck.push(st.s)
+    out
+
+## Replays the positions the state is behind its history (after
+## `truncate`).
+fn gdn_catch_up(g Gdn, mut st GdnState, eps float)
+    w := gdn_conv(g)
+    have := st.hist.len() / w
+    while st.n < have
+        _o := gdn_advance(g, mut st, st.n, eps)
+
+## One token's gated delta net: `p` is `[qkv, z, ba]` of its normed input;
+## the result is `ssm_out`'s input.
+fn gdn_token(g Gdn, p List[List[float]], mut st GdnState, eps float) List[float]
+    gdn_catch_up(g, mut st, eps)
+    st.hist.extend(p[0])
+    ba := p[2]
+    r := g.nv / g.nk
+    mut gs := List[float]()
+    mut bs := List[float]()
+    for h in 0..g.nv
+        gi := h / r
+        j := h % r
+        b := if g.tiled then ba[h] else ba[gi * 2 * r + j]
+        a := if g.tiled then ba[g.nv + h] else ba[gi * 2 * r + r + j]
+        gs.push(softplus1(a + g.dt[h]) * g.a[h])
+        bs.push(1.0 / (1.0 + (-b).exp()))
+    st.gb.extend(gs)
+    st.gb.extend(bs)
+    t := st.hist.len() / gdn_conv(g) - 1
+    o := gdn_advance(g, mut st, t, eps)
+    z := p[1]
+    mut out := List[float]()
+    for h in 0..g.nv
+        y := rms(o[h * g.hv..(h + 1) * g.hv], g.norm, eps)
+        for j in 0..g.hv
+            out.push(y[j] * silu1(z[h * g.hv + j]))
+    out
+
+## The layer of a recurrent layer `l` for one token (`layer_fwd`'s place):
+## its mixer, then the MLP as every layer has it.
+fn rec_layer_fwd(m Model, l Layer, x List[float], mut c Cache, li int) List[float]
+    if has_conv(l)
+        return conv_layer_fwd(m, l, x, mut c.conv[li])
+    g := l.gdn else return x
+    cfg := m.cfg
+    h := pre_norm(m, x, l.ln1, l.ln1b)
+    p := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+    y := gdn_token(g, p, mut c.gdn[li], cfg.eps)
+    o := post_norm(m, matvec(m.d, l.o, m.bf, y), l.post1)
+    x2 := [x[i] + o[i] for i in 0..cfg.dim]
+    h2 := pre_norm(m, x2, l.ln2, l.ln2b)
+    dn := post_norm(m, mlp_one(m, l, h2), l.post2)
+    [x2[i] + dn[i] for i in 0..cfg.dim]
+
+## `layer_fwd_multi` for a recurrent layer: the products of every token at
+## once, the recurrence token by token in order, each the numbers
+## `rec_layer_fwd` gives it.
+fn rec_layer_multi(
+    m Model,
+    l Layer,
+    xs List[List[float]],
+    mut caches List[Cache],
+    li int,
+    owner List[int],
+    mut ns List[int],
+) List[List[float]]
+    if has_conv(l)
+        return conv_layer_multi(m, l, xs, mut caches, li, owner, mut ns)
+    g := l.gdn else return xs
+    cfg := m.cfg
+    nt := xs.len()
+    hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
+    p := matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns)
+    mut ys := List[List[float]]()
+    for j in 0..nt
+        ys.push(gdn_token(g, [p[0][j], p[1][j], p[2][j]], mut caches[owner[j]].gdn[li], cfg.eps))
+    os := [post_norm(m, o, l.post1) for o in matvecs_k_ns(m.d, [l.o], m.bf, ys, mut ns)[0]]
+    x2 := [[xs[j][i] + os[j][i] for i in 0..cfg.dim] for j in 0..nt]
+    h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
+    dn := [post_norm(m, y, l.post2) for y in mlp_tokens(m, l, h2, mut ns)]
+    [[x2[j][i] + dn[j][i] for i in 0..cfg.dim] for j in 0..nt]
+
+## Qwen3-Next's gated attention: the query rows of each head are its query
+## then its gate (`hd` each); the queries alone, and the gates.
+fn split_qgate(q List[float], nh int, hd int)(List[float], List[float])
+    mut qs := List[float]()
+    mut gs := List[float]()
+    for h in 0..nh
+        qs.extend(q[2 * h * hd..(2 * h + 1) * hd])
+        gs.extend(q[(2 * h + 1) * hd..(2 * h + 2) * hd])
+    (qs, gs)
+
+## The attention's output times the sigmoid of the gates (`split_qgate`).
+fn apply_qgate(att List[float], gate List[float]) List[float]
+    [att[i] / (1.0 + (-gate[i]).exp()) for i in 0..gate.len()]
+
+## The gated delta net of layer prefix `p` of a GGUF file.
+fn ggdn(d bytes, g Gguf, arch str, p str) Gdn ! Fail
+    if g.tensors.contains("{p}.ssm_in.weight")
+        return Fail(msg: "{p}: the older ssm_in form of Qwen3-Next's linear attention is not supported yet (convert again)")
+    hk := meta_int(g, "{arch}.ssm.state_size")?
+    nk := meta_int(g, "{arch}.ssm.group_count")?
+    nv := meta_int(g, "{arch}.ssm.time_step_rank")?
+    inner := meta_int(g, "{arch}.ssm.inner_size")?
+    dc := meta_int(g, "{arch}.ssm.conv_kernel")?
+    hv := inner / nv
+    if hv != hk or nv % nk != 0
+        return Fail(msg: "{p}: {nv} value heads of {hv} on {nk} key heads of {hk} are not supported")
+    w := gvec(d, g, "{p}.ssm_conv1d.weight")?
+    conv := 2 * nk * hk + nv * hv
+    if w.len() != conv * dc
+        return Fail(msg: "{p}.ssm_conv1d: {w.len()} taps, expected {conv} channels of {dc}")
+    Gdn(
+        w: w,
+        dc: dc,
+        dt: gvec(d, g, "{p}.ssm_dt.bias")?,
+        a: gvec(d, g, "{p}.ssm_a")?,
+        norm: gvec(d, g, "{p}.ssm_norm.weight")?,
+        nk: nk,
+        nv: nv,
+        hk: hk,
+        hv: hv,
+        tiled: arch == "qwen35",
+    )
+
+## A cut state (`gdn_truncate`) replays to the numbers of a run that never
+## went back: past a copy (40 to 35, from the copy at 32) and before any (to
+## 10, from zeros).
+@test fn gdn_rewind_replays_exactly()
+    g := Gdn(
+        w: [0.1 * (i % 7).to_float() - 0.3 for i in 0..8 * 4],
+        dc: 4,
+        dt: [0.2, -0.1],
+        a: [-0.5, -1.5],
+        norm: [1.0, 0.5],
+        nk: 1,
+        nv: 2,
+        hk: 2,
+        hv: 2,
+    )
+    l := Layer(
+        q: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        k: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        v: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        o: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        gate: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        up: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        down: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        ln1: [],
+        ln2: [],
+        gdn: g,
+    )
+    inp := |t int| [
+        [((t * 13 + i * 5) % 11).to_float() / 5.0 - 1.0 for i in 0..8],
+        [((t * 7 + i) % 5).to_float() / 3.0 - 0.5 for i in 0..4],
+        [((t * 3 + i * 2) % 9).to_float() / 4.0 - 1.0 for i in 0..4],
+    ]
+    mut c := Cache(
+        kv: [],
+        w: 0,
+        pos: 0,
+        f16: false,
+        i8: false,
+        act8: false,
+        act16: false,
+        gdn: [new_gdn_state(l)],
+    )
+    mut want := List[List[float]]()
+    for t in 0..40
+        want.push(gdn_token(g, inp(t), mut c.gdn[0], 0.000001))
+        c.pos += 1
+    assert_eq(c.gdn[0].ck.len(), 1)
+    for cut in [35, 10]
+        truncate(mut c, cut)
+        for t in cut..40
+            assert_eq(gdn_token(g, inp(t), mut c.gdn[0], 0.000001), want[t])
+            c.pos += 1
