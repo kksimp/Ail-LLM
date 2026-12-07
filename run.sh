@@ -55,10 +55,15 @@ build() {
     local src_new
     src_new="$(find src -name '*.ail' -newer "$exe" 2>/dev/null | head -1 || true)"
     if [ ! -x "$exe" ] || [ -n "$src_new" ] || [ .ail-version -nt "$exe" ]; then
+        local ail gc=()
+        ail="$(ail_bin)"
+        # The serve mode makes AIL pick its low-pause collector (mem.gc.11); decode is
+        # 10-15% faster with the default one. Older AIL pins have no --gc.
+        if "$ail" help build 2>/dev/null | grep -q -- '--gc'; then gc=(--gc default); fi
         if [ -n "$accel" ]; then
-            AIL_ACCEL=1 "$(ail_bin)" build src/main.ail -o "$exe" >&2
+            AIL_ACCEL=1 "$ail" build src/main.ail -o "$exe" "${gc[@]}" >&2
         else
-            env -u AIL_ACCEL "$(ail_bin)" build src/main.ail -o "$exe" >&2
+            env -u AIL_ACCEL "$ail" build src/main.ail -o "$exe" "${gc[@]}" >&2
         fi
     fi
 }

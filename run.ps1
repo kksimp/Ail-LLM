@@ -64,7 +64,11 @@ function Build {
     if ($stale) {
         if ($accel) { $env:AIL_ACCEL = '1' } else { Remove-Item Env:AIL_ACCEL -ErrorAction SilentlyContinue }
         $ail = Ail-Bin
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $ail build src/main.ail -o ($exe -replace '\\', '/')
+        # The serve mode makes AIL pick its low-pause collector (mem.gc.11); decode is
+        # 10-15% faster with the default one. Older AIL pins have no --gc.
+        $gc = @()
+        if ((& powershell -NoProfile -ExecutionPolicy Bypass -File $ail help build 2>$null) -match '--gc') { $gc = @('--gc', 'default') }
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $ail build src/main.ail -o ($exe -replace '\\', '/') @gc
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { Fail 'build failed' }
     }
 }
