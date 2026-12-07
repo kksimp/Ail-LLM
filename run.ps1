@@ -14,6 +14,7 @@
 #   .\run.ps1 tokcheck MODEL...             token ids against llama.cpp's (GGUF) or Hugging Face's (tools\tokcheck.py)
 #   .\run.ps1 bench-setup                  fetch llama.cpp's Windows builds (cpu, vulkan, cuda) and a Q4_K_M GGUF file
 #   .\run.ps1 bench [MODEL] [N] [PROMPT]    race against llama.cpp (tools\bench\bench.py), on bench-setup's files by default
+#   .\run.ps1 scaling [MODEL] [N] [--quick] CPU decode by thread count against llama-bench, `stages` at each count
 #
 # MODEL is an MLX model directory or a .gguf file. It builds ail-llm with the AIL commit pinned in .ail-version
 # (cloned into .ail-src on first use; AIL's own ail.ps1 fetches and checks its seed). Set $env:AIL to an ail.ps1
@@ -91,7 +92,7 @@ $cmd = if ($argv.Count -gt 0) { [string]$argv[0] } else { '' }
 $rest = @($argv | Select-Object -Skip 1)
 
 switch ($cmd) {
-    { $_ -in '', '-h', '--help' } { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 17; exit 0 }
+    { $_ -in '', '-h', '--help' } { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 18; exit 0 }
     'build' { Build; [Console]::Error.WriteLine("built $exe"); exit 0 }
     'samebits' { Build; Run-Py 'tools/samebits.py' (@($exe) + $rest) }
     'trace' { Build; Run-Py 'tools/trace.py' (@($exe) + $rest) }
@@ -123,6 +124,17 @@ switch ($cmd) {
             $rest = @($env:GGUF) + $rest
         }
         Run-Py 'tools/bench/bench.py' (@('--bin', $exe) + $rest)
+    }
+    'scaling' {
+        # CPU decode by thread count (tools\bench\scaling.py) on bench-setup's GGUF file and llama-bench by default.
+        Build
+        $deps = 'build\bench-deps'
+        if ($rest.Count -eq 0 -or $rest[0] -notlike '*.gguf') {
+            $g = "$deps\qwen2.5-coder-1.5b-instruct-q4_k_m.gguf"
+            if (-not (Test-Path $g)) { Fail 'usage: .\run.ps1 scaling MODEL.gguf [N] [--quick] (or run .\run.ps1 bench-setup first)' }
+            $rest = @((Resolve-Path $g).Path) + $rest
+        }
+        Run-Py 'tools/bench/scaling.py' (@('--bin', $exe) + $rest)
     }
     'draftbench' {
         Build

@@ -18,6 +18,8 @@
 #   ./run.sh chat                          the chat window (std.app; builds the app host on first use)
 #   ./run.sh chat-shots [DIR]              the window's demo states as PNGs (no model needed)
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
+#   ./run.sh scaling MODEL.gguf [N] [--threads 1,2,4] [--quick]  CPU decode by thread count against llama-bench,
+#                                          with `stages` at each count (tools/bench/scaling.py; LLAMA_BENCH=path)
 #   ./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]  drafts on against --no-lookup, 14 editor prompts
 #   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
 # Set AIL=/path/to/ail to use an AIL you already have.
@@ -125,6 +127,11 @@ case "$cmd" in
         build
         shift
         AIL_LLM_BIN="$exe" exec tools/bench/bench.sh "$@"
+        ;;
+    scaling)
+        build
+        shift
+        exec python3 tools/bench/scaling.py --bin "$exe" "$@"
         ;;
     trace)
         build

@@ -538,6 +538,15 @@ prints where the time of a GGUF prompt's blocks went, by stage. `./run.sh shape 
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.
 
+`./run.sh scaling MODEL.gguf [N] [--threads 1,2,4,12] [--reps R] [--quick]` (Windows: `.\run.ps1
+scaling`, on `bench-setup`'s file and `llama-bench` by default; elsewhere `LLAMA_BENCH=path`)
+gives CPU decode tok/s by thread count: ail-llm's default mode, `--act 8` and `--act 8 --q6
+fast` against `llama-bench -t T -ngl 0`. At the most threads it also times `--act 8` with the
+physical cores as `AIL_THREADS` (AIL's pool takes every logical core; llama.cpp takes the
+physical ones), `AIL_PAR_CLASSES=1`, the knobs above and `AIL_ROWS4=0`. Then it prints
+`stages --act 8` at 1 thread, the physical cores and the most. Each run's tokens are hashed
+and a setting that changes them is marked. It writes `build/bench/scaling-HOST-DATE.md`.
+
 ## GGUF files
 
 A model can be one GGUF file in place of a model directory, in every command:
