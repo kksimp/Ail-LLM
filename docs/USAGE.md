@@ -239,12 +239,13 @@ gives llama.cpp's ids (or Hugging Face's for a `tokenizer.json`):
 | SentencePiece | GGUF `llama` (Llama 2, Mistral, Gemma 1-3, Phi-3, TinyLlama) | spaces as `▁`, adjacent pieces joined by the score of the token they make, `<0xXX>` byte tokens for the rest |
 | unigram | GGUF `t5` | the charsmap normalizer, then the split whose scores add up highest |
 | BPE over characters | `tokenizer.json` without ByteLevel (`Prepend`/`Replace` normalizer or `Metaspace`, byte fallback) | merges by rank over characters, `<0xXX>` byte tokens for the rest |
+| RWKV world | GGUF `rwkv` (RWKV 6 and 7) | the texts unescaped into bytes (`\xNN`, `\n`), then again and again the longest token that starts the text (llama.cpp's trie walk) |
 
 Special tokens (types control, user-defined and unknown, and the end-of-turn and
 fill-in-the-middle texts llama.cpp takes as control) are cut out first, longest first;
 `tokenizer.ggml.add_bos_token`, `add_eos_token`, `add_space_prefix`,
 `remove_extra_whitespaces` and `metaspace.prepend_scheme` are honoured. Not yet: GGUF
-`gemma4` (it needs its regex pre-tokenizer), `bert` (WordPiece), `rwkv`, `plamo2`.
+`gemma4` (it needs its regex pre-tokenizer), `bert` (WordPiece), `plamo2`.
 
 `./run.sh tokcheck MODEL...` (`.\run.ps1 tokcheck` on Windows) checks the ids text by text
 over `tools/tok-cases.txt` against llama.cpp's `llama-tokenize` (named by `LLAMA_TOKENIZE`)
@@ -599,6 +600,24 @@ box, a 36-token prompt) and an MLX 4-bit directory:
 
 `tools/check.sh` gives "all match" for all these files: every greedy token equals the NumPy
 reference's, which dequantizes each tensor as its format defines it.
+
+### RWKV: a recurrent state in place of the KV cache
+
+`rwkv6` (Finch), `rwkv7` (Goose) and `arwkv7` (RWKV 7's time mix in a Qwen 2 model) run
+from their GGUF files on the CPU (`src/llm/rwkv.ail`, llama.cpp's `rwkv6-base.cpp`,
+`rwkv7-base.cpp` and ggml's `rwkv_wkv6` and `rwkv_wkv7`). A layer keeps the last token's
+normed inputs (the token shift) and a matrix of `head_size * head_size` numbers a head (the
+wkv state), in `f64`, in place of keys and values: memory does not grow with the context.
+Each position runs alone, one after the other, so prompts are fed token by token and drafts
+are off (the passes would save nothing). `--kv` changes nothing for these files, `--act 8`
+reaches only the output head, and the GPU options leave them on the CPU with a note.
+
+The cache keeps the state after each of its last 8 positions, so it can go back that far
+(a request that repeats the last prompt token, a reused prefix in `serve` that ends near the
+end of what the cache holds); further back it starts over from the first token and feeds
+the whole prompt, which gives the same tokens. Not yet for RWKV: prefix files
+(`--save-cache`, `--load-cache`, `serve --prefix` refuse them), `--gate` and `--helper`.
+The reference is `tools/ref/rwkv_ref.py`, which `gguf_ref.py` runs for these architectures.
 
 ## Drafts
 
