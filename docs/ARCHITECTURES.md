@@ -17,17 +17,30 @@ llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias,
 DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, not the absorbed
 `attn_k_b` form yet.
 
-## Runs (47)
+## Runs (51)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`
 
-## Encoders and embedding models, no text generation (15)
+`t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
+then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
+and relative position buckets; on the CPU, greedy or sampled, not the server yet.
 
-`clip`, `bert`, `modern-bert`, `nomic-bert`, `nomic-bert-moe`, `neo-bert`, `jina-bert-v2`, `jina-bert-v3`, `eurobert`, `gemma-embedding`, `gemma-embedding2`, `t5`, `t5encoder`, `pangu-embedded`, `llama-embed`
+## Embeddings (6)
 
-## State-space, recurrent and hybrid models (16)
+`bert`, `nomic-bert`, `jina-bert-v2`, `modern-bert`, `t5encoder`, `gemma-embedding`
 
-`qwen3next`, `plamo2`, `mamba`, `mamba2`, `jamba`, `falcon-h1`, `nemotron_h`, `nemotron_h_moe`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `arwkv7`, `granitehybrid`, `lfm2`, `lfm2moe`, `kimi-linear`
+`ail-llm embed FILE.gguf TEXT` (`src/llm/enc.ail`, `src/llm/embed.ail`; the WordPiece
+tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
+`llama-embedding` does, pooling and dense projections from the metadata
+([USAGE.md](USAGE.md#embeddings)).
+
+## Encoders and embedding models, not yet (8)
+
+`clip`, `nomic-bert-moe`, `neo-bert`, `jina-bert-v3`, `eurobert`, `gemma-embedding2`, `pangu-embedded`, `llama-embed`
+
+## State-space, recurrent and hybrid models (13)
+
+`qwen3next`, `plamo2`, `mamba`, `mamba2`, `jamba`, `falcon-h1`, `nemotron_h`, `nemotron_h_moe`, `rwkv6qwen2`, `granitehybrid`, `lfm2`, `lfm2moe`, `kimi-linear`
 
 ## Mixture of experts, not yet (33)
 
@@ -84,3 +97,39 @@ DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with `attn_kv_b`, n
 Pythia (`gptneox`) matches exactly with `--kv f64`; with the default cache it leaves the
 reference only at near ties (`F16_REL` in `tools/check.py`), where llama.cpp's own f32-cache
 run picks the other token too.
+
+## Checked in the cloud (x86-64)
+
+`./run.sh check` for `t5`: the ids against `llama-tokenize` and greedy tokens against
+`tools/ref/t5_ref.py`, and the greedy tokens against llama.cpp's `llama-simple` on three
+prompts. `./run.sh embedcheck` for the encoders, three texts each: the ids against
+`llama-tokenize`, and the vectors against `llama-embedding` twice: on the file itself
+(`embed` rounding the products' inputs as llama.cpp does), and with `--exact` against
+llama.cpp on the same weights written out as F32 (`llama-quantize --allow-requantize`),
+which checks the graph without the rounding (USAGE.md, Embeddings). For `rwkv6`, `rwkv7` and
+`arwkv7`, `tools/check.py` with `LLAMA_TOKENIZE`: the ids against `llama-tokenize` and
+greedy tokens against `tools/ref/rwkv_ref.py`, and 32 greedy tokens against llama.cpp's.
+
+| model | architecture | weights | result |
+|---|---|---|---|
+| Flan-T5 small | `t5` | Q8_0 | all match; greedy tokens equal llama.cpp's on 3 prompts |
+| all-MiniLM-L6-v2 | `bert` | F16 | cos 0.9999998 or more |
+| all-MiniLM-L6-v2 | `bert` | Q8_0 | F32 weights: cos 0.9999999 or more; on the file 0.99980 to 0.99993 |
+| bge-small-en-v1.5 | `bert` | Q8_0 | F32 weights: cos 1.0000000; on the file 0.99986 to 0.99991 |
+| jina-embeddings-v2-small-en | `jina-bert-v2` | Q8_0 | F32 weights: cos 1.0000000; on the file 0.99998 or more |
+| nomic-embed-text-v1.5 | `nomic-bert` | Q8_0 | F32 weights: cos 1.0000000; on the file 0.99973 to 0.99980 |
+| gte-modernbert-base | `modern-bert` | Q8_0 | F32 weights: cos 1.0000000; on the file 0.99981 to 0.99990 |
+| embeddinggemma-300m | `gemma-embedding` | Q8_0 | F32 weights: cos 1.0000000; on the file 0.99955 to 0.99967 |
+| T5 base encoder | `t5encoder` | Q8_0 | equals `tools/ref/t5_ref.py`'s encoder (cos 0.99999998 or more a token, `--exact`); llama-embedding differs (below) |
+| RWKV7 G1 0.1B | `rwkv7` | Q8_0 | all match; 32 greedy tokens and the ids equal llama.cpp's |
+| RWKV-v7 0.1B World v3 | `rwkv7` | F16 | all match; 32 greedy tokens equal llama.cpp's |
+| RWKV-v6 World v2.1 1.6B | `rwkv6` | Q8_0 | RWKV6_RESULT |
+| ARWKV-R1 1B5 | `arwkv7` | Q4_K_M | ARWKV_RESULT |
+
+On a Q8_0 file the products' rounded inputs flip at block boundaries with any difference
+in the last bit of single precision, which `embed` (double precision) cannot follow, so
+the file's own vectors land within about 5e-4 of llama-embedding's in cosine; its own
+vectors move by as much between its flash-attention settings. llama-embedding runs a
+`t5encoder` file through the decoder path, where the attention is causal unless the file
+says `attention.causal = false`, so its token vectors are those of a causal encoder;
+`embed` attends both ways, as T5's encoder does (and as llama.cpp's `t5` encoder does).
