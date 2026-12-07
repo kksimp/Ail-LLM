@@ -6,7 +6,9 @@ file's metadata, with no per-model code, and checked with `tools/check.py`: toke
 token against `tools/ref/gguf_ref.py`, and the ids against `llama-tokenize`.
 
 Architectures beyond the plain decoder (Qwen 2) run on the CPU only for now, and the GPU
-and Neural Engine options refuse them with a note, with one exception: `--gpu-token stdf`
+and Neural Engine options refuse them with a note, with two exceptions: the recurrent and
+hybrid families' state updates run on the GPU with `--gpu-layers exact` (below, "On the
+GPU: the recurrent layers"), and `--gpu-token stdf`
 and `stdh` run a GGUF file of Q4_K and Q6_K matrices in llama.cpp's rotation order (Llama,
 Mistral, SmolLM2, Falcon 3) or with an embedding scale, the q and k rows put in Hugging
 Face's order at upload. Files that scale their rotation frequencies (Llama 3's
@@ -176,6 +178,23 @@ same weights written out as F32 (`llama-quantize --allow-requantize`) every toke
 | Granite 4.0 H 350M (ibm-granite/granite-4.0-h-350m-GGUF) | `granitehybrid` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
 | Falcon-H1 0.5B Instruct (ggml-org/Falcon-H1-0.5B-Instruct-Q8_0-GGUF) | `falcon-h1` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on 4 prompts |
 | Jamba 900M v0.13 (bartowski/pszemraj_jamba-900M-v0.13-KIx2-GGUF) | `jamba` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
+
+### On the GPU: the recurrent layers
+
+`--gpu-layers exact` on these models runs each recurrent layer's state update on the GPU
+(`src/llm/grec.ail`, [USAGE.md](USAGE.md)): Mamba's and Mamba 2's convolution, selective scan,
+gate and grouped norm (`mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`), LFM2's short
+convolution (`lfm2`, `lfm2moe`), the gated delta net's convolution, L2 norms, delta rule and
+gated norm (`qwen3next`, `qwen35`) and RWKV's wkv (`rwkv6`, `rwkv7`, `arwkv7`), each layer's
+state kept on the device between tokens, in software binary64 with the CPU's bits. The
+products and the attention layers stay on the CPU until the generic GPU products take them.
+Checked on the cloud x86-64 box with Mesa's lavapipe (Vulkan on the CPU, `AIL_GPU=vulkan`):
+32 greedy tokens of two prompts ("The capital of France is", "def fibonacci(n):") with and
+without the option, drafts on (passes of up to 4 tokens and their rewinds); `tools/check.py`
+with `CHECK_EXTRA="--gpu-layers exact"` against the NumPy reference; `tools/trace.py` with
+`--serve-arg --gpu-layers --serve-arg exact` (the engine's prefix reuse against fresh CPU runs).
+
+RESULTS_TABLE
 
 ### Hybrids (LFM2, Qwen3-Next)
 

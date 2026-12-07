@@ -33,6 +33,8 @@ def out(cmd):
 
 def ail_ids(model, extra):
     # ail-llm prints its ids line on stderr with --quiet, as run.sh's `2>&1 | sed` reads it.
+    # CHECK_EXTRA: options for every generation, e.g. CHECK_EXTRA="--gpu-layers exact".
+    extra = extra + os.environ.get("CHECK_EXTRA", "").split()
     p = subprocess.run([BIN, model, "--ids", got_ids_cache, "-n", str(N), "--quiet"] + extra,
                        capture_output=True, text=True, encoding="utf-8")
     for line in (p.stdout + p.stderr).splitlines():

@@ -71,8 +71,9 @@ struct SsW
 ## The kernels of `REC_MSL`.
 struct RecK
     conv gpu.Pipeline
-    scan1 gpu.Pipeline
-    scan2 gpu.Pipeline
+    sp gpu.Pipeline
+    scanp gpu.Pipeline
+    scansum gpu.Pipeline
     gnorm gpu.Pipeline
     copy gpu.Pipeline
     sconv gpu.Pipeline
@@ -95,6 +96,11 @@ struct RecBufs
     src gpu.Buffer
     dst gpu.Buffer
     rb gpu.Buffer
+    sp gpu.Buffer
+    da gpu.Buffer
+    ## The scan's products `v * C` (`rec_scanp`), `pcap` numbers.
+    prod gpu.Buffer
+    pcap int
     tslot List[int]
     tver List[int]
 
@@ -127,6 +133,10 @@ fn rec_bufs(g GDev, cap int, slot_n int) RecBufs ! Fail
         src: buf(g.dev, 4 * 1024)?,
         dst: buf(g.dev, 4 * 1024)?,
         rb: buf(g.dev, 8 * slot_n.max(1))?,
+        sp: buf(g.dev, 8 * c)?,
+        da: buf(g.dev, 8 * c)?,
+        prod: buf(g.dev, 8)?,
+        pcap: 1,
         tslot: [],
         tver: [],
     )
@@ -137,8 +147,10 @@ fn rec_room(r GRec, n int) ! Fail
         return
     nb := rec_bufs(r.g, n.max(2 * r.sc.cap), r.pool.n)?
     mut sc := r.sc
-    for b in [sc.p, sc.x, sc.y, sc.y2, sc.dt, sc.bc, sc.src, sc.dst, sc.rb]
+    for b in [sc.p, sc.x, sc.y, sc.y2, sc.dt, sc.bc, sc.src, sc.dst, sc.rb, sc.sp, sc.da]
         b.release()
+    sc.sp = nb.sp
+    sc.da = nb.da
     sc.cap = nb.cap
     sc.p = nb.p
     sc.x = nb.x
@@ -149,6 +161,66 @@ fn rec_room(r GRec, n int) ! Fail
     sc.src = nb.src
     sc.dst = nb.dst
     sc.rb = nb.rb
+
+## Grows the scan's product buffer to `n` numbers.
+fn rec_prod(r GRec, n int) ! Fail
+    if n <= r.sc.pcap
+        return
+    b := buf(r.g.dev, 8 * n)?
+    mut sc := r.sc
+    sc.prod.release()
+    sc.prod = b
+    sc.pcap = n
+
+## The jobs of a Mamba scan after the convolution (`rec_sp`, `rec_scanp`,
+## `rec_scansum`): `xb` the scan's input (`xs` a token), B and C in `bcb`
+## (`bcs` a token, from `boff` and `coff`), the time steps in `dtb` (Mamba)
+## or `sc.p` (Mamba-2), the gate in `sc.p` at `zoff`, the output into `sc.y`.
+fn scan_jobs(
+    r GRec,
+    s Ssm,
+    w SsW,
+    nt int,
+    xb gpu.Buffer,
+    xs int,
+    bcb gpu.Buffer,
+    bcs int,
+    boff int,
+    coff int,
+    dtb gpu.Buffer,
+    zoff int,
+) List[gpu.Job] ! Fail
+    p := r.pool
+    sc := r.sc
+    k := r.k
+    di := s.d_inner
+    ds := s.d_state
+    rows := s.inp.rows
+    v2 := if s.v2 then 1 else 0
+    hd := if s.v2 then di / s.rank else 1
+    nq := di / hd
+    hpg := if s.v2 then s.rank / s.n_group else 1
+    rec_prod(r, nt * di * ds)?
+    [
+        gpu.Job(
+            p: k.sp,
+            bufs: [dtb, sc.p, w.dtb, w.a, sc.sp, sc.da],
+            consts: [nq, nt, v2, rows, di + ssm_channels(s)],
+            n: nq * nt,
+        ),
+        gpu.Job(
+            p: k.scanp,
+            bufs: [p.buf, xb, bcb, sc.sp, sc.da, w.a, sc.prod, sc.src, sc.dst],
+            consts: [di, ds, w.so, nt, v2, hd, hpg, xs, bcs, boff, coff],
+            n: di * ds,
+        ),
+        gpu.Job(
+            p: k.scansum,
+            bufs: [sc.prod, xb, sc.p, w.d, sc.y],
+            consts: [di, ds, nt, hd, xs, rows, zoff],
+            n: di * nt,
+        ),
+    ]
 
 ## Whether `m` has layers whose state this file keeps on the device.
 pub fn model_rec_dev(m Model) bool
@@ -176,8 +248,9 @@ pub fn grec_open(m Model) GRec ! Fail
         return gerr(err)
     k := RecK(
         conv: rec_pipe(g, lib, "rec_conv")?,
-        scan1: rec_pipe(g, lib, "rec_scan1")?,
-        scan2: rec_pipe(g, lib, "rec_scan2")?,
+        sp: rec_pipe(g, lib, "rec_sp")?,
+        scanp: rec_pipe(g, lib, "rec_scanp")?,
+        scansum: rec_pipe(g, lib, "rec_scansum")?,
         gnorm: rec_pipe(g, lib, "rec_gnorm")?,
         copy: rec_pipe(g, lib, "rec_copy")?,
         sconv: rec_pipe(g, lib, "rec_sconv")?,
@@ -495,31 +568,20 @@ pub fn grec_ssm(
         dtws := matvecs_k_ns(m.d, [s.dt], m.bf, dts, mut no)[0]
         sc.dt.write_f64(dtws.flatten())
         sc.bc.write_f64(bcs)
-        scan := gpu.Job(
-            p: k.scan1,
-            bufs: [p.buf, sc.x, sc.dt, sc.bc, sc.p, w.a, w.d, sc.y, sc.src, sc.dst],
-            consts: [di, ds, w.so, nt, rk + 2 * ds, rk, rk + ds, rows, di],
-            n: di,
-        )
-        run_jobs(r.g, [scan])?
+        run_jobs(
+            r.g,
+            scan_jobs(r, s, w, nt, sc.x, di, sc.bc, rk + 2 * ds, rk, rk + ds, sc.dt, di)?,
+        )?
         ys = sc.y.read_f64(nt * di)
     else
         ng := s.n_group
-        nh := s.rank
-        mut jobs := [
-            gpu.Job(
-                p: k.conv,
-                bufs: [p.buf, sc.p, w.cw, w.cb, sc.x, sc.src, sc.dst],
-                consts: [ch, s.d_conv, w.co, nt, rows, di, 1],
-                n: ch,
-            ),
-            gpu.Job(
-                p: k.scan2,
-                bufs: [p.buf, sc.x, sc.p, w.dtb, w.a, w.d, sc.y, sc.src, sc.dst],
-                consts: [di, ds, w.so, nt, di / nh, nh / ng, ng, ch, rows, di + ch],
-                n: di,
-            ),
-        ]
+        mut jobs := [gpu.Job(
+            p: k.conv,
+            bufs: [p.buf, sc.p, w.cw, w.cb, sc.x, sc.src, sc.dst],
+            consts: [ch, s.d_conv, w.co, nt, rows, di, 1],
+            n: ch,
+        )]
+        jobs.extend(scan_jobs(r, s, w, nt, sc.x, ch, sc.x, ch, di, di + ng * ds, sc.p, 0)?)
         out := if s.norm.is_empty() then sc.y else sc.y2
         if not s.norm.is_empty()
             eps := if s.norm_eps > 0.0 then s.norm_eps else m.cfg.eps
@@ -857,7 +919,13 @@ pub fn use_grec(mut m Model) str
     conv := rec_pipe(g, lib, "rec_conv") else err
         assert(err.msg.len() > 0)
         return
-    scan := rec_pipe(g, lib, "rec_scan1") else err
+    spk := rec_pipe(g, lib, "rec_sp") else err
+        assert(err.msg.len() > 0)
+        return
+    scanp := rec_pipe(g, lib, "rec_scanp") else err
+        assert(err.msg.len() > 0)
+        return
+    scansum := rec_pipe(g, lib, "rec_scansum") else err
         assert(err.msg.len() > 0)
         return
     s := test_ssm()
@@ -873,8 +941,7 @@ pub fn use_grec(mut m Model) str
     want_y := [silu1(z[c]) * y0[c] for c in 0..2]
     run := rec_kernel_run(
         g,
-        conv,
-        scan,
+        [conv, spk, scanp, scansum],
         s,
         st,
         xin.concat(z),
@@ -889,12 +956,12 @@ pub fn use_grec(mut m Model) str
     assert(same_bits(pool[6..8], want_conv))
     assert(same_bits(pool[8..12], want_s))
 
-## Runs `rec_conv` and `rec_scan1` once for `rec_kernels_match_cpu`: the
-## state in slot 0 of a pool of two, the new one in slot 1.
+## Runs `rec_conv` and the scan (`ks`: those four kernels) once for
+## `rec_kernels_match_cpu`: the state in slot 0 of a pool of two, the new one
+## in slot 1.
 fn rec_kernel_run(
     g GDev,
-    conv gpu.Pipeline,
-    scan gpu.Pipeline,
+    ks List[gpu.Pipeline],
     s Ssm,
     st ref SsmState,
     proj List[float],
@@ -911,23 +978,23 @@ fn rec_kernel_run(
     dst := buf(g.dev, 4)?
     src.write_i32([0])
     dst.write_i32([6])
+    a := f64_buf(g, s.a)?
+    spb := buf(g.dev, 16)?
+    dab := buf(g.dev, 16)?
+    prod := buf(g.dev, 32)?
     run_jobs(g, [
-        gpu.Job(p: conv, bufs: [pool, p, w, b, x, src, dst], consts: [2, 2, 0, 1, 4, 0, 1], n: 2),
+        gpu.Job(p: ks[0], bufs: [pool, p, w, b, x, src, dst], consts: [2, 2, 0, 1, 4, 0, 1], n: 2),
+        gpu.Job(p: ks[1], bufs: [f64_buf(g, dt)?, p, b, a, spb, dab], consts: [2, 1, 0, 4, 0], n: 2),
         gpu.Job(
-            p: scan,
-            bufs: [
-                pool,
-                x,
-                f64_buf(g, dt)?,
-                f64_buf(g, bc)?,
-                p,
-                f64_buf(g, s.a)?,
-                f64_buf(g, s.d)?,
-                y,
-                src,
-                dst,
-            ],
-            consts: [2, 2, 2, 1, 5, 1, 3, 4, 2],
+            p: ks[2],
+            bufs: [pool, x, f64_buf(g, bc)?, spb, dab, a, prod, src, dst],
+            consts: [2, 2, 2, 1, 0, 1, 1, 2, 5, 1, 3],
+            n: 4,
+        ),
+        gpu.Job(
+            p: ks[3],
+            bufs: [prod, x, p, f64_buf(g, s.d)?, y],
+            consts: [2, 2, 1, 1, 2, 4, 2],
             n: 2,
         ),
     ])?
@@ -1299,100 +1366,106 @@ REC_MSL := """
         }
     }
 
-    // Mamba's selective scan (ssm.ail `scan1_part`), one thread a channel of `n`, `ds` states each: token `t` reads its
-    // conv output `x + t * n`, its time step before softplus `dt + t * n`, B and C at `bc + t * bcs + boff` and `+ coff`,
-    // the gate `z + t * zs + zoff`, and writes `silu(z) * y` at `out + t * n`.
-    kernel void rec_scan1(
-        device ulong *pool [[buffer(0)]],
-        device const ulong *x [[buffer(1)]],
-        device const ulong *dt [[buffer(2)]],
-        device const ulong *bc [[buffer(3)]],
-        device const ulong *z [[buffer(4)]],
-        device const ulong *a [[buffer(5)]],
-        device const ulong *dd [[buffer(6)]],
-        device ulong *out [[buffer(7)]],
-        device const int *src [[buffer(8)]],
-        device const int *dst [[buffer(9)]],
-        constant int &n [[buffer(10)]],
-        constant int &ds [[buffer(11)]],
-        constant int &so [[buffer(12)]],
-        constant int &nt [[buffer(13)]],
-        constant int &bcs [[buffer(14)]],
-        constant int &boff [[buffer(15)]],
-        constant int &coff [[buffer(16)]],
-        constant int &zs [[buffer(17)]],
-        constant int &zoff [[buffer(18)]],
-        uint c [[thread_position_in_grid]])
+    // The time steps of a Mamba scan, one thread a (token, channel) of Mamba (`v2` 0: softplus of `dt + t * nq`) or a
+    // (token, head) of Mamba-2 (softplus of `p + t * ps + dtoff + h` plus `dtb[h]`, and the head's decay
+    // `exp(sp * a[h])` into `da`), as ssm.ail's `ssm_mid` makes them.
+    kernel void rec_sp(
+        device const ulong *dt [[buffer(0)]],
+        device const ulong *p [[buffer(1)]],
+        device const ulong *dtb [[buffer(2)]],
+        device const ulong *a [[buffer(3)]],
+        device ulong *sp [[buffer(4)]],
+        device ulong *da [[buffer(5)]],
+        constant int &nq [[buffer(6)]],
+        constant int &nt [[buffer(7)]],
+        constant int &v2 [[buffer(8)]],
+        constant int &ps [[buffer(9)]],
+        constant int &dtoff [[buffer(10)]],
+        uint i [[thread_position_in_grid]])
     \{
-        if (c >= uint(n)) return;
-        int ci = int(c);
-        for (int t = 0; t < nt; t++) \{
-            device const ulong *s = pool + src[t] + so + ci * ds;
-            device ulong *o = pool + dst[t] + so + ci * ds;
-            sf_u64 sp = rec_softplus(dt[t * n + ci]);
-            sf_u64 xc = x[t * n + ci];
-            sf_u64 xdt = sf_mul(xc, sp);
-            device const ulong *bv = bc + t * bcs + boff;
-            device const ulong *cv = bc + t * bcs + coff;
-            sf_u64 sum = 0ul;
-            for (int j = 0; j < ds; j++) \{
-                sf_u64 v = sf_add(sf_mul(s[j], sf_exp(sf_mul(sp, a[ci * ds + j]))), sf_mul(bv[j], xdt));
-                sum = sf_add(sum, sf_mul(v, cv[j]));
-                o[j] = v;
-            }
-            sf_u64 yv = sf_add(sum, sf_mul(xc, dd[ci]));
-            out[t * n + ci] = sf_mul(rec_silu(z[t * zs + zoff + ci]), yv);
+        if (i >= uint(nq * nt)) return;
+        int t = int(i) / nq;
+        int q = int(i) % nq;
+        if (v2 == 0) \{
+            sp[i] = rec_softplus(dt[i]);
+            return;
         }
+        sf_u64 v = rec_softplus(sf_add(p[t * ps + dtoff + q], dtb[q]));
+        sp[i] = v;
+        da[i] = sf_exp(sf_mul(v, a[q]));
     }
 
-    // Mamba-2's scan (ssm.ail `scan2_part`), one thread a channel of `n` (`hd` a head, `nh / ng` heads a group): token
-    // `t`'s convolved `x`, B and C are `xbc + t * xs` (B of group g at `n + g * ds`, C at `n + ng * ds + g * ds`), its time
-    // step `p + t * ps + dtoff + h` (plus `dtb[h]`, then softplus) and its gate `p + t * ps + ci`; writes `silu(z) * y`.
-    kernel void rec_scan2(
+    // The selective scan's state (ssm.ail `scan1_part` and `scan2_part`), one thread a state `j` of channel `c` (`ds` a
+    // channel): token `t`'s state decays (Mamba: `exp(sp * a[c * ds + j])`; Mamba-2: the head's `da`) and takes `B[j]`
+    // times the input times the time step; `v * C[j]` goes to `prod` for `rec_scansum`. The input is `x + t * xs + c`,
+    // B and C `bc + t * bcs + boff` and `+ coff` (plus `g * ds` for the channel's group in Mamba-2).
+    kernel void rec_scanp(
         device ulong *pool [[buffer(0)]],
-        device const ulong *xbc [[buffer(1)]],
-        device const ulong *p [[buffer(2)]],
-        device const ulong *dtb [[buffer(3)]],
-        device const ulong *a [[buffer(4)]],
-        device const ulong *dd [[buffer(5)]],
-        device ulong *out [[buffer(6)]],
+        device const ulong *x [[buffer(1)]],
+        device const ulong *bc [[buffer(2)]],
+        device const ulong *sp [[buffer(3)]],
+        device const ulong *da [[buffer(4)]],
+        device const ulong *a [[buffer(5)]],
+        device ulong *prod [[buffer(6)]],
         device const int *src [[buffer(7)]],
         device const int *dst [[buffer(8)]],
         constant int &n [[buffer(9)]],
         constant int &ds [[buffer(10)]],
         constant int &so [[buffer(11)]],
         constant int &nt [[buffer(12)]],
-        constant int &hd [[buffer(13)]],
-        constant int &hpg [[buffer(14)]],
-        constant int &ng [[buffer(15)]],
+        constant int &v2 [[buffer(13)]],
+        constant int &hd [[buffer(14)]],
+        constant int &hpg [[buffer(15)]],
         constant int &xs [[buffer(16)]],
-        constant int &ps [[buffer(17)]],
-        constant int &dtoff [[buffer(18)]],
-        uint c [[thread_position_in_grid]])
+        constant int &bcs [[buffer(17)]],
+        constant int &boff [[buffer(18)]],
+        constant int &coff [[buffer(19)]],
+        uint i [[thread_position_in_grid]])
     \{
-        if (c >= uint(n)) return;
-        int ci = int(c);
-        int h = ci / hd;
-        int g = h / hpg;
+        if (i >= uint(n * ds)) return;
+        int c = int(i) / ds;
+        int j = int(i) % ds;
+        int h = c / hd;
+        int nq = v2 != 0 ? n / hd : n;
+        int q = v2 != 0 ? h : c;
+        int go = v2 != 0 ? (h / hpg) * ds : 0;
         for (int t = 0; t < nt; t++) \{
-            device const ulong *s = pool + src[t] + so + ci * ds;
-            device ulong *o = pool + dst[t] + so + ci * ds;
-            device const ulong *xr = xbc + t * xs;
-            sf_u64 sp = rec_softplus(sf_add(p[t * ps + dtoff + h], dtb[h]));
-            sf_u64 da = sf_exp(sf_mul(sp, a[h]));
-            sf_u64 xc = xr[ci];
-            sf_u64 xdt = sf_mul(xc, sp);
-            int b0 = n + g * ds;
-            int c0 = n + ng * ds + g * ds;
-            sf_u64 sum = 0ul;
-            for (int j = 0; j < ds; j++) \{
-                sf_u64 v = sf_add(sf_mul(s[j], da), sf_mul(xr[b0 + j], xdt));
-                sum = sf_add(sum, sf_mul(v, xr[c0 + j]));
-                o[j] = v;
-            }
-            sf_u64 yv = sf_add(sum, sf_mul(xc, dd[h]));
-            out[t * n + ci] = sf_mul(rec_silu(p[t * ps + ci]), yv);
+            sf_u64 s0 = pool[src[t] + so + int(i)];
+            sf_u64 spv = sp[t * nq + q];
+            sf_u64 dec = v2 != 0 ? da[t * nq + q] : sf_exp(sf_mul(spv, a[int(i)]));
+            sf_u64 xdt = sf_mul(x[t * xs + c], spv);
+            device const ulong *br = bc + t * bcs;
+            sf_u64 v = sf_add(sf_mul(s0, dec), sf_mul(br[boff + go + j], xdt));
+            pool[dst[t] + so + int(i)] = v;
+            prod[(t * n + c) * ds + j] = sf_mul(v, br[coff + go + j]);
         }
+    }
+
+    // The scan's output (ssm.ail `scan1_part` and `scan2_part`), one thread a (token, channel): `prod` added over the
+    // states in order, plus `x * D`, times SiLU of the gate `z + t * zs + zoff + c`, at `out + t * n + c`.
+    kernel void rec_scansum(
+        device const ulong *prod [[buffer(0)]],
+        device const ulong *x [[buffer(1)]],
+        device const ulong *z [[buffer(2)]],
+        device const ulong *dd [[buffer(3)]],
+        device ulong *out [[buffer(4)]],
+        constant int &n [[buffer(5)]],
+        constant int &ds [[buffer(6)]],
+        constant int &nt [[buffer(7)]],
+        constant int &hd [[buffer(8)]],
+        constant int &xs [[buffer(9)]],
+        constant int &zs [[buffer(10)]],
+        constant int &zoff [[buffer(11)]],
+        uint i [[thread_position_in_grid]])
+    \{
+        if (i >= uint(n * nt)) return;
+        int t = int(i) / n;
+        int c = int(i) % n;
+        device const ulong *pr = prod + int(i) * ds;
+        sf_u64 sum = 0ul;
+        for (int j = 0; j < ds; j++) sum = sf_add(sum, pr[j]);
+        sf_u64 yv = sf_add(sum, sf_mul(x[t * xs + c], dd[c / hd]));
+        out[i] = sf_mul(rec_silu(z[t * zs + zoff + c]), yv);
     }
 
     // RMSNorm of each group of `w` numbers (ssm.ail `rms_opt`), one thread a (token, group): the sum of squares in order,
