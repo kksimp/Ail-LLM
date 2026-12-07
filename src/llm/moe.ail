@@ -74,6 +74,22 @@ pub struct Moe
     ## experts may be picked; 0 for no groups.
     groups int = 0
     groups_used int = 0
+    ## Each picked expert's input is the input times its weight, and the
+    ## outputs are summed as they are (Llama 4).
+    weight_before bool = false
+    ## Arctic's residual mixture: the layer's dense MLP runs as well, and the
+    ## experts read the layer's input through this norm (`ffn_norm_exps`);
+    ## empty for none.
+    res_norm List[float] = []
+    ## GroveMoE's chunk experts (`ffn_{gate,up,down}_chexps`, their types in
+    ## `ch_dt`), `ch_n` of `ch_ffn`, one for each `ch_group` experts; empty
+    ## for none. `grove_adj` runs them.
+    ch List[QLin] = []
+    ch_dt List[str] = []
+    ch_n int = 0
+    ch_ffn int = 0
+    ch_group int = 1
+    ch_scale float = 1.0
 
 ## Whether `l` is a mixture-of-experts layer.
 fn has_moe(l Layer) bool
@@ -208,7 +224,8 @@ fn moe_act(mo Moe, g List[float], u List[float]) List[float]
 ## layer's input, which the router reads where `Moe.router_raw`): `dim`
 ## numbers to add to the residual.
 pub fn moe_fwd(m Model, mo Moe, x List[float], x0 List[float]) List[float]
-    ids, w := moe_pick(mo, router_logits(m, mo.router, if mo.router_raw then x0 else x))
+    lg := router_logits(m, mo.router, if mo.router_raw then x0 else x)
+    ids, w := moe_pick(mo, lg)
     k := ids.len()
     sh := mo.sh.len() == 3
     # Every picked expert's gate and up, and the shared expert's, in one
@@ -220,17 +237,29 @@ pub fn moe_fwd(m Model, mo Moe, x List[float], x0 List[float]) List[float]
     if sh
         ms.push(mo.sh[0])
         ms.push(mo.sh[1])
-    gu := matvecs(m.d, ms, m.bf, x)
+    gu := if mo.weight_before
+        mut xs := List[List[float]]()
+        for j in 0..k
+            xw := [a * w[j] for a in x]
+            xs.push(xw)
+            xs.push(xw)
+        if sh
+            xs.push(x)
+            xs.push(x)
+        matvecs_each(m.d, ms, m.bf, xs)
+    else
+        matvecs(m.d, ms, m.bf, x)
+    ww := if mo.weight_before then [1.0 for _j in 0..k] else w
     mut downs := [expert_down(mo, e) for e in ids]
     mut acts := [moe_act(mo, gu[2 * j], gu[2 * j + 1]) for j in 0..k]
     if sh
         downs.push(mo.sh[2])
         acts.push(gu[2 * k].silu_mul(gu[2 * k + 1], 0, gu[2 * k].len()))
     ys := matvecs_each(m.d, downs, m.bf, acts)
-    mut out := [ys[0][i] * w[0] for i in 0..mo.dim]
+    mut out := [ys[0][i] * ww[0] for i in 0..mo.dim]
     for j in 1..k
         for i in 0..mo.dim
-            out[i] += ys[j][i] * w[j]
+            out[i] += ys[j][i] * ww[j]
     if sh
         mut gt := 1.0
         if mo.sh_inp.len() > 0
@@ -240,6 +269,41 @@ pub fn moe_fwd(m Model, mo Moe, x List[float], x0 List[float]) List[float]
             gt = sigmoid(z)
         for i in 0..mo.dim
             out[i] += ys[k][i] * gt
+    if mo.ch.len() == 3
+        return grove_adj(m, mo, lg, out)
+    out
+
+## GroveMoE's chunk experts as llama.cpp's graph runs them on the experts'
+## output `y` (router logits `lg`): the top `min(used, ch_n)` experts by
+## the logits, each standing for chunk expert `e / ch_group` weighed by the
+## softmax's probability at that chunk's index, normed and scaled as the
+## experts are; their sum times `ch_scale` is added to `y`.
+fn grove_adj(m Model, mo Moe, lg List[float], y List[float]) List[float]
+    ids := expert_top_k(lg, mo.used.min(mo.ch_n))
+    p := softmax_of(lg)
+    cs := [e / mo.ch_group for e in ids]
+    mut w := [p[c] for c in cs]
+    mut s := 0.0
+    for a in w
+        s += a
+    if s < 0.00006103515625
+        s = 0.00006103515625
+    w = [a / s for a in w]
+    if mo.scale != 0.0 and mo.scale != 1.0
+        w = [a * mo.scale for a in w]
+    f := mo.ch_ffn
+    mut ms := List[QLin]()
+    for c in cs
+        ms.push(glin_rows(mo.ch[0], mo.ch_dt[0], c * f, (c + 1) * f))
+        ms.push(glin_rows(mo.ch[1], mo.ch_dt[1], c * f, (c + 1) * f))
+    gu := matvecs(m.d, ms, m.bf, y)
+    downs := [glin_rows(mo.ch[2], mo.ch_dt[2], c * mo.dim, (c + 1) * mo.dim) for c in cs]
+    acts := [gu[2 * j].silu_mul(gu[2 * j + 1], 0, f) for j in 0..cs.len()]
+    ys := matvecs_each(m.d, downs, m.bf, acts)
+    mut out := y
+    for j in 0..cs.len()
+        for i in 0..mo.dim
+            out[i] += ys[j][i] * w[j] * mo.ch_scale
     out
 
 ## Each of `ms` times its own input `xs[i]`, plus its bias: the numbers
@@ -262,6 +326,12 @@ fn matvecs_each(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) Li
     steps := (total + rs - 1) / rs
     split_1([gstack_rows(d, ms, bf, i * rs, total.min((i + 1) * rs), ps) par for i in 0..steps], ms)
 
+## Arctic's MLP: the dense MLP's output `dn` plus the experts of the layer's
+## input `x` through `Moe.res_norm`.
+fn moe_residual(m Model, l Layer, mo Moe, dn List[float], x List[float]) List[float]
+    me := moe_fwd(m, mo, rms(x, mo.res_norm, m.cfg.eps), x)
+    [dn[i] + me[i] for i in 0..dn.len()]
+
 ## The MLP of a pass's tokens (`layer_fwd_multi`; `xs` their layer inputs):
 ## each token's experts as `moe_fwd` runs them alone, else the dense forms.
 fn mlp_tokens(
@@ -271,8 +341,8 @@ fn mlp_tokens(
     xs List[List[float]],
     mut ns List[int],
 ) List[List[float]]
-    if mo := l.moe
-        return [moe_fwd(m, mo, h2[j], xs[j]) for j in 0..h2.len()]
+    if l.moe != none
+        return [mlp_one(m, l, h2[j], xs[j]) for j in 0..h2.len()]
     if l.gated and mlp_k_ok(l, h2.len()) and m.cfg.act == ACT_SILU
         return mlp_k(m, l, h2, mut ns)
     mlp_split(m, l, h2, mut ns)
@@ -288,6 +358,8 @@ fn moe_gating(g Gguf, arch str) int ! Fail
         return GATE_SOFTMAX_WEIGHT
     if MOE_SOFTMAX_ARCHS.contains(arch)
         return GATE_SOFTMAX
+    if MOE_SIGMOID_ALWAYS.contains(arch)
+        return GATE_SIGMOID
     if v := g.meta.get("{arch}.expert_gating_func")
         if v.i == GATE_SOFTMAX or v.i == GATE_SIGMOID or v.i == GATE_SOFTMAX_WEIGHT
             return v.i
@@ -300,8 +372,20 @@ fn moe_gating(g Gguf, arch str) int ! Fail
 ## Architectures whose graph always weighs by softmax, whatever the file
 ## says, and those that default to the sigmoid where it says nothing
 ## (llama.cpp).
-MOE_SOFTMAX_ARCHS := ["deepseek", "ernie4_5-moe", "bailingmoe", "hunyuan-moe", "phimoe"]
+MOE_SOFTMAX_ARCHS := [
+    "deepseek",
+    "ernie4_5-moe",
+    "bailingmoe",
+    "hunyuan-moe",
+    "phimoe",
+    "dbrx",
+    "grovemoe",
+]
+
 MOE_SIGMOID_ARCHS := ["afmoe", "minicpm5_moe", "glm4moe"]
+
+## Llama 4 weighs by the sigmoid whatever its file says (llama.cpp).
+MOE_SIGMOID_ALWAYS := ["llama4"]
 
 ## Whether the picked experts' weights are divided by their sum: llama.cpp
 ## does it for these architectures always, for others where the file's
@@ -316,6 +400,8 @@ MOE_NORM_ARCHS := [
     "ernie4_5-moe",
     "hunyuan-moe",
     "phimoe",
+    "dbrx",
+    "grovemoe",
 ]
 
 fn moe_norm(g Gguf, arch str) bool
@@ -380,6 +466,21 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, dim int) Moe ! Fail
     ffn := gate.rows / per
     if down.rows != n * dim or down.cols != ffn
         return Fail(msg: "{p}.ffn_down_exps: {down.rows} by {down.cols}, expected {n * dim} by {ffn}")
+    mut ch := List[QLin]()
+    mut ch_n := 0
+    mut ch_dt := List[str]()
+    if g.tensors.contains("{p}.ffn_down_chexps.weight")
+        ch = [
+            glin(d, g, "{p}.ffn_gate_chexps")?,
+            glin(d, g, "{p}.ffn_up_chexps")?,
+            glin(d, g, "{p}.ffn_down_chexps")?,
+        ]
+        ch_n = ch[2].rows / dim
+        ch_dt = [
+            need(g.tensors, "{p}.ffn_gate_chexps.weight")?.dtype,
+            need(g.tensors, "{p}.ffn_up_chexps.weight")?.dtype,
+            need(g.tensors, "{p}.ffn_down_chexps.weight")?.dtype,
+        ]
     mut sh := List[QLin]()
     if g.tensors.contains("{p}.ffn_down_shexp.weight")
         sh = [
@@ -412,4 +513,12 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, dim int) Moe ! Fail
         router_raw: arch == "smallthinker",
         groups: if v := g.meta.get("{arch}.expert_group_count") then v.i else 0,
         groups_used: if v := g.meta.get("{arch}.expert_group_used_count") then v.i else 0,
+        weight_before: arch == "llama4",
+        res_norm: gvec_opt(d, g, "{p}.ffn_norm_exps.weight")?,
+        ch: ch,
+        ch_dt: ch_dt,
+        ch_n: ch_n,
+        ch_ffn: if ch.len() == 3 then ch[0].rows / ch_n else 0,
+        ch_group: if v := g.meta.get("{arch}.experts_per_group") then v.i else 1,
+        ch_scale: meta_float(g, "{arch}.expert_group_scale", 1.0),
     )

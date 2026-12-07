@@ -193,9 +193,9 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek2-ocr", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4}
 LN_ARCHS = {"jais", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
-            "cohere2", "orion", "nemotron", "codeshell", "olmo"}
+            "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
 RELU_SQR = {"arcee", "nemotron"}
 NO_ROPE = {"gpt2", "starcoder", "bloom", "mpt", "refact", "jais"}
@@ -242,6 +242,13 @@ class GModel(Model):
         self.att_cap = g("attn_logit_softcapping", 50.0 if arch == "gemma2" else 0.0)
         self.fin_cap = g("final_logit_softcapping", 30.0 if arch == "gemma2" else 0.0)
         swa = g("attention.sliding_window", {"gemma2": 4096, "exaone-moe": 128}.get(arch, 0)) if arch in SWA_PATTERN else 0
+        self.l4 = arch == "llama4"
+        if self.l4:
+            # Chunks of 8192 unless the file sets a window of 0; the 128-expert model
+            # has no norm of its rotated heads.
+            swa = 0 if g("attention.sliding_window", 1) == 0 else 8192
+            self.l4_chunk = swa > 0
+            self.l4_kq_norm = g("expert_count") != 128
         if arch == "smallthinker" and swa:
             swa = 4096  # llama.cpp's window for SmallThinker, whatever the file says
         pat = g("attention.sliding_window_pattern", SWA_PATTERN.get(arch, 0))
@@ -270,6 +277,8 @@ class GModel(Model):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "exaone-moe":
             self.rope_on = [bool(w) for w in self.swa]
+        elif arch == "llama4" and swa:
+            self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
         elif arch == "afmoe":
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
         elif arch == "smallthinker" and swa:
@@ -327,7 +336,7 @@ class GModel(Model):
             if f"blk.{i}.attn_qkv.weight" in t:
                 w = get(f"blk.{i}.attn_qkv.weight")
                 L["q_proj"], L["k_proj"], L["v_proj"] = w[:nq], w[nq:nq + nk], w[nq + nk:]
-            if f"blk.{i}.ffn_gate_inp.weight" in t:
+            if f"blk.{i}.ffn_gate_inp.weight" in t and f"blk.{i}.ffn_up.weight" not in t:
                 L.pop("gate_proj", None)
                 L.pop("up_proj", None)
             elif "gate_proj" not in L:
@@ -351,6 +360,8 @@ class GModel(Model):
             L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
             n2 = "ffn_norm" if f"blk.{i}.ffn_norm.weight" in t else (
                 "post_attention_norm" if arch in ("seed_oss", "glm4moe") else "attn_norm_2")
+            if f"blk.{i}.attn_output_norm.weight" in t:
+                n2 = "attn_output_norm"  # DBRX
             oss = arch in ("gpt-oss", "openai-moe")
             if oss:
                 n2 = "post_attention_norm"
@@ -383,6 +394,7 @@ class GModel(Model):
                     M["kv_b"] = get(f"{p}.attn_kv_b.weight")
                 L["mla"] = M
             L["post2"] = opt(f"blk.{i}.post_ffw_norm.weight")
+            L["res_norm"] = opt(f"blk.{i}.ffn_norm_exps.weight")
             L["moe"] = self.load_moe(arch, meta, t, data, i) if f"blk.{i}.ffn_gate_inp.weight" in t else None
             self.layers.append(L)
         self.norm_w = opt("output_norm.weight")
@@ -452,7 +464,9 @@ class GModel(Model):
         gating = g("expert_gating_func", 0) or (2 if arch in ("afmoe", "minicpm5_moe", "glm4moe") else 1)
         if arch in ("gpt-oss", "openai-moe"):
             gating = 3
-        if arch in ("deepseek", "ernie4_5-moe", "bailingmoe", "hunyuan-moe", "phimoe"):
+        if arch == "llama4":
+            gating = 2
+        if arch in ("deepseek", "ernie4_5-moe", "bailingmoe", "hunyuan-moe", "phimoe", "dbrx", "grovemoe"):
             gating = 1
         M = {
             "n": n, "used": used, "ffn": ffn, "data": data,
@@ -464,9 +478,9 @@ class GModel(Model):
             "gstride": 2 * ffn if fused else ffn, "uoff": ffn if fused else 0,
             "gating": gating,
             "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3", "smallthinker", "ernie4_5-moe",
-                             "hunyuan-moe", "phimoe")
+                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe")
             or bool(g("expert_weights_norm", False)),
-            "relu": arch == "smallthinker", "router_raw": arch == "smallthinker",
+            "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker",
             "groups": g("expert_group_count", 0), "groups_used": g("expert_group_used_count", 0),
             "scale": g("expert_weights_scale", 0.0),
             "oai": arch in ("gpt-oss", "openai-moe"),
@@ -477,6 +491,12 @@ class GModel(Model):
         # (REF_MOE_CACHE bytes where it is set).
         per = 3 * ffn * self.dim * 4
         M["cache_max"] = max(1, int(float(os.environ.get("REF_MOE_CACHE", "3e9")) / (per * self.n_layers)))
+        M["ch"] = None
+        if f"{p}.ffn_down_chexps.weight" in t:
+            # GroveMoE's chunk experts.
+            M["ch"] = [dequant(data, t[f"{p}.ffn_{w}_chexps.weight"]).astype(np.float64) for w in ("gate", "up", "down")]
+            M["ch_group"] = g("experts_per_group", 1)
+            M["ch_scale"] = g("expert_group_scale", 1.0)
         if f"{p}.ffn_down_shexp.weight" in t:
             M["sh"] = [dequant(data, t[f"{p}.ffn_{w}_shexp.weight"]).astype(np.float64) for w in ("gate", "up", "down")]
         return M
@@ -521,8 +541,9 @@ class GModel(Model):
                             dequant_rows(data, M["up"], r0 + M["uoff"], r0 + M["uoff"] + ffn),
                             dequant_rows(data, M["down"], e * dim, (e + 1) * dim))
             wg, wu, wd = cache[e]
-            gt = wg @ h
-            u = wu @ h
+            hin = h * w[j] if M["before"] else h
+            gt = wg @ hin
+            u = wu @ hin
             if M["gate_b"] is not None:
                 gt = gt + M["gate_b"][e]
             if M["up_b"] is not None:
@@ -538,7 +559,26 @@ class GModel(Model):
             y = wd @ a
             if M["down_b"] is not None:
                 y = y + M["down_b"][e]
-            out = out + y * w[j]
+            out = out + (y if M["before"] else y * w[j])
+        if M["ch"] is not None:
+            # llama.cpp's GroveMoE graph: chunk experts on the experts' output, picked by
+            # the top logits (expert e standing for chunk e // group), weighed by the
+            # softmax at the chunk's index, normed and scaled.
+            cg, cu, cd = M["ch"]
+            n_ch = cg.shape[0]
+            top = sorted(range(len(lg)), key=lambda e: (-lg[e], e))[:min(M["used"], n_ch)]
+            sm = np.exp(lg - lg.max())
+            sm = sm / sm.sum()
+            cs = [e // M["ch_group"] for e in top]
+            cw = np.array([sm[c] for c in cs])
+            cw = cw / max(cw.sum(), 6.103515625e-5)
+            if M["scale"] and M["scale"] != 1.0:
+                cw = cw * M["scale"]
+            adj = np.zeros(dim)
+            for j, c in enumerate(cs):
+                gt, u = cg[c] @ out, cu[c] @ out
+                adj = adj + (cd[c] @ (gt / (1.0 + np.exp(-gt)) * u)) * cw[j]
+            out = out + adj * M["ch_scale"]
         if M["sh"] is not None:
             sg, su, sd = M["sh"]
             gt, u = sg @ h, su @ h
@@ -613,6 +653,10 @@ class GModel(Model):
         return m0 ** (h + 1) if h < p else m1 ** (2 * (h - p) + 1)
 
     def mlp(self, L, h):
+        if L["moe"] is not None and L["res_norm"] is not None:
+            # Arctic: the dense MLP plus the experts of the layer's input through its own norm.
+            dense = dict(L, moe=None)
+            return self.mlp(dense, h) + self.moe_fwd(L["moe"], self.rms(self.x_in, L["res_norm"]), self.x_in)
         if L["moe"] is not None:
             return self.moe_fwd(L["moe"], h, self.x_in)
         u = L["up_proj"] @ h + L["up_proj.b"]
@@ -671,11 +715,20 @@ class GModel(Model):
             if not self.qk_after and self.rope_on[i]:
                 q = self.rope_at(q, pos, inv)
                 k = self.rope_at(k, pos, inv)
+            if self.l4 and self.rope_on[i] and self.l4_kq_norm:
+                # Llama 4: the rotated heads RMS-normed without a weight.
+                q = np.stack([self.rms(r, 1.0) for r in q.reshape(self.n_heads, self.hd)]).reshape(-1)
+                k = np.stack([self.rms(r, 1.0) for r in k.reshape(self.n_kv, self.hd)]).reshape(-1)
+            if self.l4 and self.l4_chunk and not self.rope_on[i]:
+                # Llama 4's temperature on the layers that do not rotate.
+                q = q * (np.log(np.floor((pos + 1.0) / 8192.0) + 1.0) * 0.1 + 1.0)
             self.k[i].append(k)
             self.v[i].append(v)
             K = np.stack(self.k[i])
             V = np.stack(self.v[i])
             start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
+            if self.swa[i] and self.l4:
+                start = pos // self.swa[i] * self.swa[i]  # Llama 4's chunks
             rep = self.n_heads // self.n_kv
             out = np.empty((self.n_heads, self.hd))
             for hh in range(self.n_heads):
