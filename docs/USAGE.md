@@ -608,14 +608,17 @@ from their GGUF files on the CPU (`src/llm/rwkv.ail`, llama.cpp's `rwkv6-base.cp
 `rwkv7-base.cpp` and ggml's `rwkv_wkv6` and `rwkv_wkv7`). A layer keeps the last token's
 normed inputs (the token shift) and a matrix of `head_size * head_size` numbers a head (the
 wkv state), in `f64`, in place of keys and values: memory does not grow with the context.
-Each position runs alone, one after the other, so prompts are fed token by token and drafts
-are off (the passes would save nothing). `--kv` changes nothing for these files, `--act 8`
-reaches only the output head, and the GPU options leave them on the CPU with a note.
+The state after a token needs the state before it, so a prompt pass takes its tokens
+through each layer together (each matrix read once for all of them) but runs the wkv
+recurrence token by token, and drafts are off. `--kv` changes nothing for these files,
+`--act 8` reaches the output head and RWKV's own matrices, and the GPU options leave them
+on the CPU with a note.
 
-The cache keeps the state after each of its last 8 positions, so it can go back that far
-(a request that repeats the last prompt token, a reused prefix in `serve` that ends near the
-end of what the cache holds); further back it starts over from the first token and feeds
-the whole prompt, which gives the same tokens. Not yet for RWKV: prefix files
+The cache keeps the state after each of its last 8 positions, and after every 256th
+position (a checkpoint). Going back within the last 8 is exact (a request that repeats
+the last prompt token); further back, as for a prefix `serve` reuses, it goes back to the
+last checkpoint before that point and feeds the prompt again from there (from the first
+token when there is none), which gives the same tokens. Not yet for RWKV: prefix files
 (`--save-cache`, `--load-cache`, `serve --prefix` refuse them), `--gate` and `--helper`.
 The reference is `tools/ref/rwkv_ref.py`, which `gguf_ref.py` runs for these architectures.
 
