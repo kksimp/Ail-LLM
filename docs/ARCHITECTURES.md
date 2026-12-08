@@ -15,7 +15,9 @@ Engine options refuse them with a note, with one exception: `--gpu-token stdf`
 and `stdh` run a GGUF file of Q4_K and Q6_K matrices in llama.cpp's rotation order (Llama,
 Mistral, SmolLM2, Falcon 3) or with an embedding scale, the q and k rows put in Hugging
 Face's order at upload. Files that scale their rotation frequencies (Llama 3's
-`rope_freqs`, YaRN) stay on the CPU until std.gpu.token takes them (kksimp/ail#2293). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
+`rope_freqs`, YaRN) stay on the CPU until std.gpu.token takes them (kksimp/ail#2293). The
+encoders (`embed`) and T5 put their Q8_0 and Q4_0 products on the GPU with `--gpu-layers
+exact`, the CPU's bits (below, [USAGE.md](USAGE.md#embeddings)). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
 Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0 and TQ1_0 and
 TQ2_0 to Q4_0 at load; F32, F16,
 BF16, Q4_1, Q5_1, IQ4_XS, MXFP4, Q5_0 and IQ4_NL experts by dequantized rows (kernels asked for in
@@ -164,6 +166,32 @@ vectors move by as much between its flash-attention settings. llama-embedding ru
 `t5encoder` file through the decoder path, where the attention is causal unless the file
 says `attention.causal = false`, so its token vectors are those of a causal encoder;
 `embed` attends both ways, as T5's encoder does (and as llama.cpp's `t5` encoder does).
+
+### Encoders and T5 on the GPU (`--gpu-layers exact`)
+
+`src/llm/genc.ail`: every Q8_0 and Q4_0 product of the encoder layers, the dense projections
+after the pooling, T5's cross keys and values, and T5's decoder steps (self- and
+cross-attention projections, MLP) go to the device as AIL's integer block kernels and its
+binary64 `fold`, every token of a layer (every text of a call) in one `run_all`; norms,
+attention and activations stay on the CPU. Checked on Mesa's software Vulkan device
+(lavapipe, llvmpipe 25.2.8) in the cloud container with AIL 13ea0082: the printed vectors
+(`--raw`, three texts in one call, `--pooling none` too) are byte for byte those of the CPU,
+in llama.cpp's rounding and with `--exact`, and the CPU's are those of the branch before it
+(the texts now share each product); T5's `CHECK_EXTRA="--gpu-layers exact" ./run.sh check` is
+"all match". So `embedcheck` gives the CPU's numbers (table above). lavapipe runs the kernels
+on the CPU, so its times say nothing; Metal (Mac) and CUDA or Vulkan (PC) are not checked yet.
+
+| model | architecture | weights | on the device | GPU equals CPU |
+|---|---|---|---|---|
+| Flan-T5 small | `t5` | Q8_0, F16 head | 144 of 145 matrices (the F16 head on the CPU) | yes, tokens and every product |
+| all-MiniLM-L6-v2 | `bert` | Q8_0 | 36 of 36 | yes, same bits |
+| all-MiniLM-L6-v2 | `bert` | F16 | none (no exact F16 product in std.gpu) | yes (the CPU's path) |
+| bge-small-en-v1.5 | `bert` | Q8_0 | 72 of 72 | yes, same bits |
+| jina-embeddings-v2-small-en | `jina-bert-v2` | Q8_0 | 28 of 28 | yes, same bits |
+| nomic-embed-text-v1.5 | `nomic-bert` | Q8_0 | 84 of 84 | yes, same bits |
+| gte-modernbert-base | `modern-bert` | Q8_0 | 132 of 132 | yes, same bits |
+| embeddinggemma-300m | `gemma-embedding` | Q8_0 | 170 of 170 (with `dense_2`, `dense_3`) | yes, same bits |
+| T5 base encoder | `t5encoder` | Q8_0 | 72 of 72 | yes, same bits |
 
 ### State-space models (Mamba and its hybrids)
 
