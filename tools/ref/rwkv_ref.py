@@ -59,7 +59,11 @@ class RwkvModel:
 
     def mm(self, w, x):
         if isinstance(w, tuple):
-            w = dequant(self.data, w)
+            # A few million weights at a time: a 7B model's head would take GBs at once.
+            rows, cols = w[1][0], w[1][-1]
+            step = max(1, (1 << 22) // cols)
+            return np.concatenate([dequant_rows(self.data, w, r, min(r + step, rows)).astype(np.float64) @ x
+                                   for r in range(0, rows, step)])
         return w.astype(np.float64) @ x
 
     def step(self, tok, pos):

@@ -37,7 +37,15 @@ head h reading key head h mod the key heads, as ggml's `gated_delta_net` broadca
 and shared keys and values one token at a time; Gemma 4's dense files (`src/llm/gemma4.ail`)
 their heads of two widths, per-layer inputs and shared keys and values, with its tokenizer
 (`tokenizer.ggml.model` `gemma4`: BPE over raw UTF-8 with U+2581 for spaces). Granite SWA
-(`granite_swa`) is Granite with the per-layer window pattern and attention sinks.
+(`granite_swa`) is Granite with the per-layer window pattern and attention sinks. Kimi Linear
+(`kimi-linear`) runs its delta-attention layers (KDA) as the gated delta net with a decay per key
+feature (ggml's `kda` form of `gated_delta_net`; `src/llm/gdn.ail`, `Kda`), q, k and v each
+convolved, `softplus(f_b(f_a(x)) + dt) * A` gates, `sigmoid(ssm_beta)` rates and a sigmoid output
+gate; its attention layers are DeepSeek 2's absorbed latent attention without rotation, and its
+experts weigh by the sigmoid with selection bias, normalized. RWKV6Qwen2 (`rwkv6qwen2`, QRWKV 6,
+`src/llm/rwkv.ail`) is RWKV 6's time mix in a Qwen 2 model: ggml's `gated_linear_attn` in place
+of the wkv (keys times `1 - w`, scale `head_size^-0.5`, no group norm), a sigmoid gate, grouped
+key and value heads, RMSNorm and the SwiGLU MLP.
 
 ## On the GPU
 
@@ -89,9 +97,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (90)
+## Runs (92)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -120,9 +128,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `clip`, `nomic-bert-moe`, `neo-bert`, `jina-bert-v3`, `eurobert`, `gemma-embedding2`, `pangu-embedded`, `llama-embed`
 
-## State-space, recurrent and hybrid models (5)
+## State-space, recurrent and hybrid models (3)
 
-`plamo2`, `nemotron_h`, `nemotron_h_moe`, `rwkv6qwen2`, `kimi-linear`
+`plamo2`, `nemotron_h`, `nemotron_h_moe`
 
 ## Mixture of experts, not yet (18)
 
@@ -265,7 +273,8 @@ same weights written out as F32 (`llama-quantize --allow-requantize`) every toke
 (`src/llm/grec.ail`, [USAGE.md](USAGE.md)): Mamba's and Mamba 2's convolution, selective scan,
 gate and grouped norm (`mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`), LFM2's short
 convolution (`lfm2`, `lfm2moe`), the gated delta net's convolution, L2 norms, delta rule and
-gated norm (`qwen3next`, `qwen35`) and RWKV's wkv (`rwkv6`, `rwkv7`, `arwkv7`), each layer's
+gated norm (`qwen3next`, `qwen35`; `kimi-linear`'s with a decay per key feature and a sigmoid gate)
+and RWKV's wkv (`rwkv6`, `rwkv7`, `arwkv7`; `rwkv6qwen2`'s gated linear attention), each layer's
 state kept on the device between tokens, in software binary64 with the CPU's bits. The
 products go through the generic GPU products (`gprod.ail`), RWKV's excepted, which stay on the CPU.
 Checked on the cloud x86-64 box with Mesa's lavapipe (Vulkan on the CPU, `AIL_GPU=vulkan`):
