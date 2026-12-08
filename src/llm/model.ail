@@ -281,6 +281,13 @@ pub struct KvBlock
     ## their scales as `ks`.
     vi bytes
     vs bytes
+    ## The open half-precision block's `kh` and `vh` as lists, written in
+    ## place by `f16_push` (one new position a token) and turned into the
+    ## bytes once a push; dropped when the block is full. Empty otherwise, and
+    ## started again from `kh` and `vh` when their lengths differ (another
+    ## writer, `kv_push_all`, or a block `block_head` made).
+    kl List[u8] = []
+    vl List[u8] = []
 
 ## The KV cache of one generation: per layer, `pos` positions of `w = n_kv * hd`
 ## keys and values, in blocks of `KV_BLOCK` positions.
@@ -355,19 +362,30 @@ fn f16_block(kh bytes, vh bytes) ref KvBlock
 VH_ROW := 2 * KV_BLOCK
 
 ## `kh` and `vh` with one more position (number `t` of its block) holding
-## `k` and `v`. The two are built again, at most 12 bytes a value.
+## `k` and `v`. The block's lists `kl` and `vl` take the position in place
+## (`kl` grows by the keys, `vl` has the values' 2 bytes set at `t` in each
+## feature's row), then each becomes the bytes once: the bytes, number for
+## number, that rebuilding both from slices gave, with one copy of each
+## instead of three and no allocation a feature.
 fn f16_push(b ref KvBlock, k List[float], v List[float], t int)
-    mut kh := List[u8]()
-    kh.push_bytes(b.kh)
-    for x in k
-        kh.push_f16_le(x)
-    mut vh := List[u8]()
+    if b.kl.len() != b.kh.len() or b.vl.len() != b.vh.len()
+        mut kl := List[u8]()
+        kl.reserve(2 * KV_BLOCK * k.len())
+        kl.push_bytes(b.kh)
+        mut vl := List[u8]()
+        vl.push_bytes(b.vh)
+        b.kl = kl
+        b.vl = vl
+    for i in 0..k.len()
+        b.kl.push_f16_le(k[i])
     for j in 0..v.len()
-        vh.push_bytes(b.vh[j * VH_ROW..j * VH_ROW + 2 * t])
-        vh.push_f16_le(v[j])
-        vh.push_bytes(b.vh[j * VH_ROW + 2 * t + 2..(j + 1) * VH_ROW])
-    b.kh = bytes.from_list(kh)
-    b.vh = bytes.from_list(vh)
+        b.vl.set_f16_le(j * VH_ROW + 2 * t, v[j])
+    b.kh = bytes.from_list(b.kl)
+    b.vh = bytes.from_list(b.vl)
+    if t + 1 == KV_BLOCK
+        # Full: never written again (`kv_push` opens the next block).
+        b.kl = List[u8]()
+        b.vl = List[u8]()
 
 ## Appends one position's keys `k` and values `v` (`w` floats each) to a
 ## layer's blocks.
@@ -377,7 +395,14 @@ fn kv_push(mut bs List[ref KvBlock], k List[float], v List[float], w int, f16 bo
             mut z := List[u8]()
             for _i in 0..w * KV_BLOCK
                 z.push_u16_le(0)
-            bs.push(f16_block(b"", bytes.from_list(z)))
+            nb := f16_block(b"", bytes.from_list(z))
+            # The zeros are the new block's `vl` as they are, and `kl` has
+            # room for the whole block (`f16_push`).
+            nb.vl = z
+            mut kl := List[u8]()
+            kl.reserve(2 * KV_BLOCK * w)
+            nb.kl = kl
+            bs.push(nb)
         b := bs[bs.len() - 1]
         f16_push(b, k, v, b.kh.len() / (2 * w))
         return
@@ -433,6 +458,8 @@ fn kv_push_all(
             vh.push_bytes(b.vh[j * VH_ROW + 2 * (t0 + n)..(j + 1) * VH_ROW])
         b.kh = bytes.from_list(kh)
         b.vh = bytes.from_list(vh)
+        b.kl = List[u8]()
+        b.vl = List[u8]()
         i += n
 
 ## A new block holding the first `n` positions of `b`. In `vh` (and `vi`) the
@@ -1066,10 +1093,10 @@ fn mlp_fused(m Model, l Layer, h2 List[float]) List[float]
     parts := [mlp_part(m, l, p, xs, i * rs, ffn.min((i + 1) * rs)) par for i in 0..steps]
     if parts[0].x.len() > 0
         acts := [q.x for q in parts].flatten()
-        return split_1(
+        return split_one(
             products_1(m.d, [dn], m.bf, pack(acts, dn), group_sums(acts, gd), dn.rows),
-            [dn],
-        )[0]
+            dn,
+        )
     if pack_std() and dn.act16 == 0
         return mlp_down_parts(m, dn, parts, ffn)
     pp := join_parts([q.pp for q in parts], if dn.act8 then 1 elif dn.act16 > 0 then 2 else 3)
@@ -1083,7 +1110,7 @@ fn mlp_fused(m Model, l Layer, h2 List[float]) List[float]
     else
         planes_joined(part_bytes(pp, 3), pp.sx, ffn)
     pd := Packed(p8: PackedX(pk: [], sx: []), p4: p4, pg: no_gpack())
-    split_1(products_1(m.d, [dn], m.bf, pd, dxs, dn.rows), [dn])[0]
+    split_one(products_1(m.d, [dn], m.bf, pd, dxs, dn.rows), dn)
 
 ## Down of `mlp_fused` from parts each packed by the runtime in its task
 ## (`fuse_parts`): the parts' planes joined plane by plane, their scales,
@@ -1108,7 +1135,7 @@ fn mlp_down_parts(m Model, dn QLin, parts List[MlpPart], ffn int) List[float]
     else
         Planes(xt: b"", raw: b, sx: sx, planes: 3, cx: [], xp: [])
     pd := Packed(p8: PackedX(pk: [], sx: []), p4: p4, pg: no_gpack())
-    split_1(products_1(m.d, [dn], m.bf, pd, dxs, dn.rows), [dn])[0]
+    split_one(products_1(m.d, [dn], m.bf, pd, dxs, dn.rows), dn)
 
 fn rms(x List[float], w List[float], eps float) List[float]
     mut ss := 0.0
@@ -1145,9 +1172,11 @@ fn layer_norm(x List[float], w List[float], b List[float], eps float) List[float
 fn norm_of(m Model, x List[float], w List[float], b List[float]) List[float]
     if m.cfg.norm_ln
         return layer_norm(x, w, b, m.cfg.eps)
+    if b.is_empty()
+        return rms(x, w, m.cfg.eps)
     y := rms(x, w, m.cfg.eps)
     # An RMSNorm's bias (PhiMoE's norms).
-    if b.is_empty() then y else [y[i] + b[i] for i in 0..y.len()]
+    [y[i] + b[i] for i in 0..y.len()]
 
 ## A hidden state through the final norm, for the head.
 pub fn final_norm(m Model, x List[float]) List[float]
@@ -1412,6 +1441,8 @@ fn heads16(
     w := nb * KV_BLOCK
     mut sc := List[float]()
     if cnt == 1
+        # Room for the padded row at once: no regrowth as blocks push.
+        sc.reserve(w)
         for j in 0..nb
             sc.scores_f16(
                 q,
@@ -1429,6 +1460,7 @@ fn heads16(
     else
         sc = [-float.INF for _i in 0..cnt * w]
         mut tmp := List[float]()
+        tmp.reserve(cnt * KV_BLOCK)
         for j in 0..nb
             nj := KV_BLOCK.min(n - j * KV_BLOCK)
             tmp.clear()
@@ -1697,16 +1729,29 @@ fn qk_norm(m Model, l Layer, mut v List[float], nh int, nw List[float])
 ## `o`, the output of a layer's attention or MLP, through its norm `w` (the
 ## layer's `post1` or `post2`) where it has one.
 fn post_norm(m Model, o List[float], w List[float]) List[float]
-    y := if w.is_empty() then o else rms(o[..m.cfg.dim], w, m.cfg.eps)
+    mut y := o
+    post_norm_in(m, mut y, w)
+    y
+
+## `post_norm` in place: `o` stays as it is (no copy) where the layer has no
+## norm there and no residual scale.
+fn post_norm_in(m Model, mut o List[float], w List[float])
+    if not w.is_empty()
+        o = rms(o[..m.cfg.dim], w, m.cfg.eps)
     rs := m.cfg.residual_scale
-    if rs == 1.0 then y else [v * rs for v in y]
+    if rs != 1.0
+        o = [v * rs for v in o]
 
 ## `x` through a layer's norm `w` before attention or the MLP; `x` itself
 ## where the layer has none there (OLMo 2 and EXAONE 4 norm only after).
 fn pre_norm(m Model, x List[float], w List[float], b List[float]) List[float]
     # A LayerNorm model without the weight still normalizes (OLMo's norms
     # have no parameters); an RMSNorm one without it has no norm there.
-    if w.is_empty() and not m.cfg.norm_ln then x else norm_of(m, x, w, b)
+    # Returns, not an `if` value: a branch giving the parameter `x` would
+    # have the norm's new list copied too (own.val.1).
+    if w.is_empty() and not m.cfg.norm_ln
+        return x
+    norm_of(m, x, w, b)
 
 ## The queries, keys and values of a layer clamped to plus or minus
 ## `Config.clamp_kqv` where it is not 0 (MPT).
@@ -1748,15 +1793,21 @@ fn layer_fwd(
 ) List[float]
     cfg := m.cfg
     h := pre_norm(m, x, l.ln1, l.ln1b)
-    qkv := layer_qkv(m, l, h)
-    mut q := clamp_qkv(cfg, qkv[0])
+    # The three lists taken out of `layer_qkv`'s result (`pop` hands over
+    # the element; indexing would copy it), clamped where the model clamps.
+    mut qkv := layer_qkv(m, l, h)
+    mut v := qkv.pop() else []
+    mut k := qkv.pop() else []
+    mut q := qkv.pop() else []
+    if cfg.clamp_kqv != 0.0
+        q = clamp_qkv(cfg, q)
+        k = clamp_qkv(cfg, k)
+        v = clamp_qkv(cfg, v)
     mut qg := List[float]()
     if l.qgate
         q1, g1 := split_qgate(q, cfg.n_heads, cfg.hd)
         q = q1
         qg = g1
-    mut k := clamp_qkv(cfg, qkv[1])
-    v := clamp_qkv(cfg, qkv[2])
     lc, ls := layer_rot(m, l, pos, cs, sn)
     qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
     qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
@@ -1765,27 +1816,41 @@ fn layer_fwd(
     mut att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
     if l.qgate
         att = apply_qgate(att, qg)
-    o := post_norm(
-        m,
-        matvec(m.d, l.o, m.bf, att_gated(m, l, h, sub_norm(m, att_out(m, l, att), l.sub1))),
-        l.post1,
-    )
+    # `post_norm(matvec(o, att_gated(sub_norm(att_out(att)))))` with each
+    # step in place, so a step the layer does not have copies nothing.
+    att_out_in(m, l, mut att)
+    sub_norm_in(m, mut att, l.sub1)
+    att_gated_in(m, l, h, mut att)
+    mut o := matvec(m.d, l.o, m.bf, att)
+    post_norm_in(m, mut o, l.post1)
     if cfg.parallel
         # Both from the layer's input (llama.cpp: attention plus MLP, then
         # the input).
-        h2 := if l.ln2.is_empty() then h else pre_norm(m, x, l.ln2, l.ln2b)
-        dn := post_norm(m, mlp_one(m, l, h2, x), l.post2)
+        mut dn := List[float]()
+        if l.ln2.is_empty()
+            dn = mlp_one(m, l, h, x)
+        else
+            dn = mlp_one(m, l, pre_norm(m, x, l.ln2, l.ln2b), x)
+        post_norm_in(m, mut dn, l.post2)
         return [x[i] + (o[i] + dn[i]) for i in 0..cfg.dim]
     x2 := [x[i] + o[i] for i in 0..cfg.dim]
     h2 := pre_norm(m, x2, l.ln2, l.ln2b)
-    dn := post_norm(m, mlp_one(m, l, h2, x), l.post2)
+    mut dn := mlp_one(m, l, h2, x)
+    post_norm_in(m, mut dn, l.post2)
     [x2[i] + dn[i] for i in 0..cfg.dim]
 
 ## Token `tok`'s embedding: `dim` numbers (a padded table's row cut,
 ## `pad_groups`).
 pub fn embed_row(m Model, tok int) List[float]
-    x := scale_emb(m, dequant_row(m.d, m.embed, m.bf, tok))
-    if x.len() > m.cfg.dim then x[..m.cfg.dim] else x
+    # `scale_emb` and the cut as statements: an `if` value with a branch
+    # giving a name or slice is copied whichever branch runs.
+    mut x := dequant_row(m.d, m.embed, m.bf, tok)
+    s := m.cfg.emb_scale
+    if s != 1.0
+        x = [v * s for v in x]
+    if x.len() > m.cfg.dim
+        return x[..m.cfg.dim]
+    x
 
 ## Token `tok`'s input to the first layer at position `pos`: `embed_row`,
 ## plus the learned position row where the model has them (`Model.pos`),
@@ -1807,9 +1872,20 @@ fn scale_emb(m Model, x List[float]) List[float]
 ## Logits through the model's final soft cap (`Config.final_softcap`).
 fn cap_logits(m Model, y0 List[float]) List[float]
     ls := m.cfg.logit_scale
-    y := if ls == 1.0 then y0 else [v / ls for v in y0]
     c := m.cfg.final_softcap
-    if c == 0.0 then y else [c * (v / c).tanh() for v in y]
+    if ls == 1.0 and c == 0.0
+        return y0
+    if c == 0.0
+        return [v / ls for v in y0]
+    if ls == 1.0
+        return [c * (v / c).tanh() for v in y0]
+    y := [v / ls for v in y0]
+    [c * (v / c).tanh() for v in y]
+
+## Whether `cap_logits` leaves logits as they are: its callers then skip it
+## (returning its parameter would copy every logit).
+fn no_cap(m Model) bool
+    m.cfg.logit_scale == 1.0 and m.cfg.final_softcap == 0.0
 
 ## Feeds token `tok` at position `c.pos` and returns its last hidden state,
 ## which `head_logits` turns into the next token's logits.
@@ -1841,19 +1917,13 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         if s := l.ssm
             x = ssm_layer(m, l, s, x, mut c, li, pos, cs, sn)
             continue
-        x = loop_end(
-            m,
-            l,
-            if is_rec(l) then rec_layer_fwd(m, l, x, mut c, li) else layer_fwd(
-                m,
-                l,
-                x,
-                mut c.kv[li],
-                pos,
-                cs,
-                sn,
-            ),
-        )
+        # `loop_end` in place: no copy of `x` where the layer ends no loop.
+        if is_rec(l)
+            x = rec_layer_fwd(m, l, x, mut c, li)
+        else
+            x = layer_fwd(m, l, x, mut c.kv[li], pos, cs, sn)
+        if l.loop_norm
+            x = final_norm(m, x)
     c.pos += 1
     ssm_note(mut c)
     x
@@ -2244,7 +2314,10 @@ fn steps_streams_ns(
 ## With the head on the GPU (`--gpu-head`) a failed dispatch runs it on the
 ## CPU instead.
 pub fn head_logits(m Model, x List[float]) List[float]
-    cap_logits(m, head_logits_raw(m, x))
+    y := head_logits_raw(m, x)
+    if no_cap(m)
+        return y
+    cap_logits(m, y)
 
 fn head_logits_raw(m Model, x List[float]) List[float]
     xn := final_norm(m, x)
@@ -2262,7 +2335,11 @@ pub fn heads_logits(m Model, hs List[List[float]]) List[List[float]]
     if m.q6_fast
         # One token at a time (`set_q6_fast`).
         return [head_logits(m, x) for x in hs]
-    [cap_logits(m, y) for y in matvecs_k(m.d, [m.head], m.bf, [final_norm(m, x) for x in hs])[0]]
+    mut r := matvecs_k(m.d, [m.head], m.bf, [final_norm(m, x) for x in hs])
+    ys := r.pop() else []
+    if no_cap(m)
+        return ys
+    [cap_logits(m, y) for y in ys]
 
 ## Feeds token `tok` at position `c.pos` and returns the next token's logits.
 pub fn step(m Model, mut c Cache, tok int) List[float]
