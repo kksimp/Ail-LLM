@@ -292,7 +292,7 @@ def mrope_rotates(secs, imrope, half):
     return out
 
 
-NO_ROPE = {"gpt2", "starcoder", "bloom", "mpt", "refact", "jais"}
+NO_ROPE = {"gpt2", "starcoder", "bloom", "mpt", "refact", "jais", "kimi-linear"}
 
 
 class GModel(Model):
@@ -556,6 +556,20 @@ class GModel(Model):
                             "norm": opt(f"{p}.ssm_norm.weight"),
                             "hk": hk, "nk": nk, "nv": nv, "hv": g("ssm.inner_size") // nv,
                             "hist": [], "S": None}
+            if f"blk.{i}.ssm_f_a.weight" in t:
+                # Kimi Linear's delta attention (KDA): q, k, v each convolved, a decay per key feature.
+                p = f"blk.{i}"
+                hk, nh = g("kda.head_dim"), self.nh_l[i]
+                w = np.concatenate([get(f"{p}.ssm_conv1d_{c}.weight").astype(np.float64).reshape(nh * hk, -1)
+                                    for c in "qkv"])
+                L["gdn"] = {"kda": True, "q": get(f"{p}.attn_q.weight"), "k": get(f"{p}.attn_k.weight"),
+                            "v": get(f"{p}.attn_v.weight"), "fa": get(f"{p}.ssm_f_a.weight"),
+                            "fb": get(f"{p}.ssm_f_b.weight"), "ga": get(f"{p}.ssm_g_a.weight"),
+                            "gb": get(f"{p}.ssm_g_b.weight"), "beta": get(f"{p}.ssm_beta.weight"),
+                            "out": get(f"{p}.attn_output.weight"), "w": w,
+                            "dt": opt(f"{p}.ssm_dt.bias"), "a": opt(f"{p}.ssm_a").reshape(-1),
+                            "norm": opt(f"{p}.ssm_norm.weight"), "tiled": False,
+                            "hk": hk, "nk": nh, "nv": nh, "hv": hk, "hist": [], "S": None}
             if f"blk.{i}.shortconv.in_proj.weight" in t:
                 L["conv"] = {"in": get(f"blk.{i}.shortconv.in_proj.weight"),
                              "w": get(f"blk.{i}.shortconv.conv.weight").astype(np.float64),
@@ -656,7 +670,7 @@ class GModel(Model):
             "gstride": 2 * ffn if fused else ffn, "uoff": ffn if fused else 0,
             "gating": gating,
             "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3", "smallthinker", "ernie4_5-moe",
-                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next")
+                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear")
             or bool(g("expert_weights_norm", False)),
             "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker",
             "groups": g("expert_group_count", 0), "groups_used": g("expert_group_used_count", 0),
@@ -894,18 +908,26 @@ class GModel(Model):
         at rate beta and is read by q / sqrt(hv), then a gated RMSNorm and ssm_out."""
         hk, nk, nv, hv = G["hk"], G["nk"], G["nv"], G["hv"]
         r = nv // nk
-        mixed = G["qkv"] @ h
-        z = G["z"] @ h
-        if G["tiled"]:
+        kda = G.get("kda", False)
+        if kda:
+            # Kimi Linear: g = softplus(f_b(f_a(h)) + dt) * A a key feature, beta = sigmoid(ssm_beta(h)).
+            mixed = np.concatenate([G["q"] @ h, G["k"] @ h, G["v"] @ h])
+            z = G["gb"] @ (G["ga"] @ h)
+            x = G["fb"] @ (G["fa"] @ h) + G["dt"]
+            gate = (np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))).reshape(nv, hk)
+                    * G["a"][:, None])
+            beta = 1.0 / (1.0 + np.exp(-(G["beta"] @ h)))
+        elif G["tiled"]:
             # Qwen 3.5 (ssm_beta_alpha): every head's b, then every head's a.
             ba = G["ba"] @ h
             b, a = ba[:nv], ba[nv:]
         else:
             ba = (G["ba"] @ h).reshape(nk, 2 * r)
             b, a = ba[:, :r].reshape(-1), ba[:, r:].reshape(-1)
-        beta = 1.0 / (1.0 + np.exp(-b))
-        x = a + G["dt"]
-        gate = np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))) * G["a"]
+        if not kda:
+            beta = 1.0 / (1.0 + np.exp(-b))
+            x = a + G["dt"]
+            gate = np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))) * G["a"]
         G["hist"].append(mixed)
         dc = G["w"].shape[1]
         c = np.zeros(len(mixed))
@@ -926,13 +948,13 @@ class GModel(Model):
             kh = hh % nk if G["tiled"] else hh // r
             q, k = qs[kh], ks[kh]
             v = c[2 * kd + hh * hv:2 * kd + (hh + 1) * hv]
-            S = G["S"][hh] * np.exp(gate[hh])
+            S = G["S"][hh] * np.exp(gate[hh])  # KDA: a decay per key feature (columns)
             dl = (v - S @ k) * beta[hh]
             S = S + np.outer(dl, k)
             G["S"][hh] = S
             o = S @ q / np.sqrt(hv)
             zz = z[hh * hv:(hh + 1) * hv]
-            out[hh] = self.rms(o, G["norm"]) * (zz / (1.0 + np.exp(-zz)))
+            out[hh] = self.rms(o, G["norm"]) * (1.0 / (1.0 + np.exp(-zz)) if kda else zz / (1.0 + np.exp(-zz)))
         return G["out"] @ out.reshape(-1)
 
     def step(self, tok, pos):
