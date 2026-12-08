@@ -50,7 +50,7 @@ The switch sits under the box you type in and at the top of the engine panel
 - *Engine build: accel* starts the GPU build of the engine
   (`./run.sh --accel`: Metal on macOS, CUDA or Vulkan on Linux and Windows),
   building `build/ail-llm-accel` the first time (a few minutes; the status
-  line says so). *GPU head* and *GPU layers* run on CUDA and Vulkan too; the
+  line says so). *GPU head*, *GPU layers* and *GPU experts* (`--gpu-moe exact`) run on CUDA and Vulkan too; the
   other GPU options are Metal's and show only on a Mac.
 - *Checker gate* (AIL code) starts the engine with `serve --gate`: each greedy
   answer is checked line by line with `ail check` and repaired
