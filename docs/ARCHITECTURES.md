@@ -43,8 +43,10 @@ kind pass the same plan, unchecked; a file with Q5_K, Q8_0 or Q5_0
 matrices stays on the CPU (std.gpu.53 has Q4_K and Q6_K products only). `granite`,
 `minicpm` (a residual scale), `olmo2` and `exaone4` (no norm before the attention and the
 MLP) wait for AIL's std.gpu.63 (kksimp/ail#2467); `stablelm`, `phi2`, `gptneox` and the other
-LayerNorm, parallel-block and plain-MLP decoders for std.gpu.64 (kksimp/ail#2472). ALiBi,
-learned positions, experts, latent attention and the recurrent families stay on the CPU.
+LayerNorm, parallel-block and plain-MLP decoders for std.gpu.64 (kksimp/ail#2472); `bloom`
+and the other ALiBi decoders for std.gpu.65 (kksimp/ail#2475). Learned positions (`gpt2`) are
+added to the embedding row on the CPU. Experts, latent attention and the recurrent families
+stay on the CPU.
 
 Checked 2026-12-07 in the cloud (x86-64, no GPU; lavapipe's subgroups are 8 or 16 lanes, too
 few for std.gpu.token's kernels): `AIL_LLM_TOKEN_CPU=1 --gpu-token stdf` runs the device's plan
@@ -73,6 +75,8 @@ equal the CPU exact path's, 24 tokens of "The capital of France is" and "def fib
 | Pythia 410M | `gptneox` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP, rotation of 16 of 64 (std.gpu.64) | yes, `AIL_LLM_STD64_SIM=1` |
 | StableLM 2 Zephyr 1.6B | `stablelm` | Q4_K_M | LayerNorm with biases, qkv bias, rotation of 16 of 64 (std.gpu.64) | yes, `AIL_LLM_STD64_SIM=1` |
 | Phi-2 | `phi2` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP with biases, rotation of 32 of 80 (std.gpu.64) | yes, `AIL_LLM_STD64_SIM=1` |
+| GPT-2 124M | `gpt2` | Q4_K_M made pure Q4_K | learned positions, LayerNorm with biases, plain GELU MLP (std.gpu.64) | yes, `AIL_LLM_STD64_SIM=1` |
+| BLOOM 560M | `bloom` | Q4_K_M made pure Q4_K | ALiBi, a LayerNorm after the embedding, LayerNorm with biases, plain GELU MLP (std.gpu.64, std.gpu.65) | yes, `AIL_LLM_STD64_SIM=1 AIL_LLM_STD65_SIM=1` |
 
 The prompts are shorter than the windows, so the window itself is not exercised here. A
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
