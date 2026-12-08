@@ -5,10 +5,15 @@ What `ail-llm` runs from GGUF files, against the 185 architectures llama.cpp nam
 file's metadata, with no per-model code, and checked with `tools/check.py`: token for
 token against `tools/ref/gguf_ref.py`, and the ids against `llama-tokenize`.
 
-Architectures beyond the plain decoder (Qwen 2) run on the CPU only for now, and the GPU
-and Neural Engine options refuse them with a note, with two exceptions. `--gpu-moe exact`
-puts every mixture of experts' experts on the GPU (below, "Mixtures of experts on the GPU"),
-with the same bits as the CPU. And `--gpu-token stdf`
+`--gpu-layers exact` runs every architecture below except RWKV in its generic form
+(`src/llm/gprod.ail`, [USAGE.md](USAGE.md)): each matrix product of a token on the GPU through
+AIL's integer kernels, the rest of the layer on the CPU, the same bits as the CPU; F16, F32,
+BF16, Q4_1, Q5_1 and MXFP4 matrices stay on the CPU, and a mixture's experts too unless
+`--gpu-moe exact` puts them on the GPU (below, "Mixtures of experts on the GPU"), with the same
+bits as the CPU. `--gpu-head exact` takes the same product for any head of a kernel format.
+Beyond those, architectures other than the plain decoder (Qwen 2) run on the CPU only for now,
+and the whole-token GPU and Neural Engine options refuse them with a note, with one exception:
+`--gpu-token stdf`
 and `stdh` run a GGUF file of Q4_K and Q6_K matrices in llama.cpp's rotation order (Llama,
 Mistral, SmolLM2, Falcon 3) or with an embedding scale, the q and k rows put in Hugging
 Face's order at upload. Files that scale their rotation frequencies (Llama 3's
@@ -379,3 +384,41 @@ converted from Hugging Face with llama.cpp's `convert_hf_to_gguf.py --outtype q8
 | Gemma 3n E2B it (unsloth/gemma-3n-E2B-it-GGUF) | `gemma3n` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; tokens equal llama.cpp's to its end token (15) | 7.4 / 9.8 |
 | Gemma 4 E2B it (unsloth/gemma-4-E2B-it-GGUF) | `gemma4` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on "def fibonacci(n):" and to the end token on the other; on a chat prompt the reference's top two are 0.0014 apart and llama.cpp's own CPU paths pick differently | 3.9 / 11.1 |
 | Granite SWASH 2B (ibm-granite/granite-swash-2b, converted) | `granite_swa` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on both prompts and 24 on a 250-token prompt (past the 128 window) | 4.2 / 9.0 |
+
+## `--gpu-layers exact` and `--gpu-head exact` checked in the cloud (x86-64, lavapipe)
+
+Under Mesa's lavapipe (Vulkan on the CPU, `AIL_GPU=vulkan`): the greedy tokens of a prompt fed a
+token at a time (`--stepwise`, 12 tokens) and the logits after it, written by `--logits`, with
+`--gpu-layers exact --gpu-head exact` against the CPU alone. Equal means byte for byte, so the
+same bits.
+
+| model | architecture | weights | GPU products | tokens and logits |
+|---|---|---|---|---|
+| GPT-2 124M | `gpt2` | Q4_K_M | 72 of 72 | equal (also `--act 8`, `--kv i8`) |
+| Pythia 160M | `gptneox` | Q4_K_M | 72 of 72 | equal |
+| SmolLM2 135M Instruct | `llama` | Q3_K_M | 208 of 210 (2 Q5_1) | equal (also `--act 8`) |
+| SmolLM2 135M Instruct | `llama` | Q4_K_M | 210 of 210 | equal (also `--act 8`) |
+| Qwen2.5 0.5B Instruct | `qwen2` | Q4_K_M | 168 of 168 | equal (also `--act 8`) |
+| Qwen3 0.6B | `qwen3` | Q8_0 | 196 of 196 | equal |
+| Gemma 3 270M it | `gemma3` | Q8_0 | 126 of 126 | equal (also `--act 8`, `--kv f64`) |
+| OLMo 2 0425 1B Instruct | `olmo2` | Q4_K_M | 112 of 112 | equal |
+| EXAONE 4.0 1.2B | `exaone4` | Q4_K_M | 210 of 210 | equal |
+| Granite 4.0 350M | `granite` | Q4_K_M | 196 of 196 | equal |
+| OpenELM 270M Instruct | `openelm` | Q4_K_M | 112 of 112 | equal |
+| BitNet b1.58 large | `bitnet` | Q4_K_M | 168 of 168 | equal |
+| BLOOM 560M | `bloom` | Q4_K_M | 144 of 144 | equal (6 tokens) |
+| Jais family 590M | `jais` | Q4_K_M | 168 of 168 | equal |
+| tiny_starcoder_py | `starcoder` | Q8_0 | 120 of 120 | equal |
+| Mamba 130M | `mamba` | Q4_K_M | 72 of 96 (24 F16) | equal |
+| StableLM 2 1.6B | `stablelm` | Q4_K_M | 168 of 168 | equal (8 tokens) |
+| Phi-2 | `phi2` | Q4_K_M | 192 of 192 | equal (6 tokens) |
+| Gemma 2 2B it | `gemma2` | Q4_K_M | 182 of 182 | equal (4 tokens) |
+| tiny random `deepseek2` (latent attention, absorbed), `dbrx`, `llama4`, `glm4moe`, `minicpm5_moe` | as named | Q8_0 of `tools/tiny_gguf.py` | every attention and dense product (16 to 23) | equal |
+| LFM2 350M | `lfm2` | Q4_K_M | 92 of 92 | equal |
+
+The tiny MLX model of `./run.sh samebits` keeps the plain decoder's whole-layer form:
+`SAMEBITS_EXTRA="--gpu-layers exact --gpu-head exact" ./run.sh samebits` gives the same bits;
+with `--kv i8` it takes the generic form, and its tokens and logits are equal too (both
+activation modes). `CHECK_EXTRA="--gpu-layers exact --gpu-head exact" tools/check.py` gives
+all match for GPT-2 and Gemma 3 270M, as without it.
+
