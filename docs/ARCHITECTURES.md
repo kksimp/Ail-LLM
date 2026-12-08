@@ -233,11 +233,11 @@ Not yet run on Metal or CUDA.
 
 | model | architecture | expert weights | GPU tokens equal the CPU's |
 |---|---|---|---|
-| Granite 3.1 1B A400M Instruct | `granitemoe` | Q4_K, Q6_K | yes, both modes |
+| Granite 3.1 1B A400M Instruct | `granitemoe` | Q4_K, Q6_K | yes, both modes; `tools/check.py` with `--gpu-moe exact`: all match |
 | the same, requantized (`llama-quantize --allow-requantize Q2_K`) | `granitemoe` | Q2_K, Q3_K | yes, both modes |
 | the same, requantized (`Q5_K_M`) | `granitemoe` | Q5_K, Q6_K | yes, both modes |
 | SmallThinker 4B-A0.6B Instruct | `smallthinker` (router on the layer input, ReLU experts) | Q4_K, Q6_K | yes, both modes |
-| tiny random, quantized to Q4_0 and to Q8_0 | `deepseek`, `ernie4_5-moe`, `bailingmoe`, `bailingmoe2`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `minicpm5_moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `deepseek2` (absorbed) | Q4_0, Q8_0 (GroveMoE's chunk experts of 16 columns stay F32 on the CPU) | yes, both modes |
+| tiny random, quantized to Q4_0 and to Q8_0 (`llama-quantize`; `tools/check.py` on the CPU: all match on `llama4`, `grovemoe`, `bailingmoe2`) | `deepseek`, `ernie4_5-moe`, `bailingmoe`, `bailingmoe2`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `minicpm5_moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `deepseek2` (absorbed) | Q4_0, Q8_0 (GroveMoE's chunk experts of 16 columns stay F32 on the CPU) | yes, both modes |
 
 ### Decoders (the architecture sweep)
 
