@@ -5,10 +5,11 @@ What `ail-llm` runs from GGUF files, against the 185 architectures llama.cpp nam
 file's metadata, with no per-model code, and checked with `tools/check.py`: token for
 token against `tools/ref/gguf_ref.py`, and the ids against `llama-tokenize`.
 
-`--gpu-layers exact` runs every architecture below except RWKV in its generic form
-(`src/llm/gprod.ail`, [USAGE.md](USAGE.md)): each matrix product of a token on the GPU through
-AIL's integer kernels, the rest of the layer on the CPU, the same bits as the CPU; F16, F32,
-BF16, Q4_1, Q5_1 and MXFP4 matrices stay on the CPU, and a mixture's experts too unless
+`--gpu-layers exact` runs every architecture below in its generic form
+(`src/llm/gprod.ail`, [USAGE.md](USAGE.md); RWKV's layers through `src/llm/grwkv.ail`): each
+matrix product of a token on the GPU through AIL's integer kernels, or for F32, F16 and BF16
+matrices a float kernel in software binary64, the rest of the layer on the CPU, the same bits as
+the CPU; Q4_1, Q5_1 and MXFP4 matrices stay on the CPU, and a mixture's experts too unless
 `--gpu-moe exact` puts them on the GPU (below, "Mixtures of experts on the GPU"), with the same
 bits as the CPU. `--gpu-head exact` takes the same product for any head of a kernel format.
 `--gpu-token stdf` and `stdh` run the dense families of a GGUF file of Q4_K and Q6_K matrices
@@ -267,7 +268,9 @@ gate and grouped norm (`mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`)
 convolution (`lfm2`, `lfm2moe`), the gated delta net's convolution, L2 norms, delta rule and
 gated norm (`qwen3next`, `qwen35`) and RWKV's wkv (`rwkv6`, `rwkv7`, `arwkv7`), each layer's
 state kept on the device between tokens, in software binary64 with the CPU's bits. The
-products go through the generic GPU products (`gprod.ail`), RWKV's excepted, which stay on the CPU.
+products go through the generic GPU products (`gprod.ail`); RWKV's (every matrix of the time mix,
+its LoRAs, and the channel mix or ARWKV 7's MLP) in stages of one `run_all` each a token
+(`grwkv.ail`).
 Checked on the cloud x86-64 box with Mesa's lavapipe (Vulkan on the CPU, `AIL_GPU=vulkan`):
 32 greedy tokens of two prompts ("The capital of France is", "def fibonacci(n):") with and
 without the option, drafts on (passes of up to 4 tokens and their rewinds); `tools/check.py`
@@ -281,11 +284,18 @@ with `CHECK_EXTRA="--gpu-layers exact"` against the NumPy reference; `tools/trac
 | Granite 4.0 H 350M | `granitehybrid` | Q8_0 | yes, 2 prompts | all match |
 | Falcon-H1 0.5B Instruct | `falcon-h1` | Q8_0 | yes, 2 prompts | - |
 | Jamba 900M v0.13 | `jamba` | Q8_0 | yes, 2 prompts | - |
-| RWKV 7 G1 0.1B | `rwkv7` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
-| RWKV 6 World 1.6B | `rwkv6` | Q8_0 | yes, 2 prompts | - |
-| ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, 1 prompt (16 tokens) | - |
+| RWKV 7 G1 0.1B | `rwkv7` | Q8_0 | yes, 2 prompts; with the products, 168 of 168 matrices | all match; `trace` all match |
+| RWKV-v7 0.1B World v3 | `rwkv7` | F16 | yes, 2 prompts; with the products, 168 of 168 matrices (float kernel) | all match; `trace` all match |
+| RWKV 6 World 1.6B | `rwkv6` | Q8_0 | yes, 2 prompts; with the products, 384 of 384 matrices | `trace` all match |
+| ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, 2 prompts (16 tokens); with the products, 364 of 364 matrices | - |
 | LFM2 350M | `lfm2` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
 | Qwen 3.5 0.8B | `qwen35` | Q8_0 | yes, 2 prompts | all match |
+
+RWKV's products on the GPU (`grwkv.ail`, 2026-12-08) were checked on cloud x86-64 with lavapipe
+on the rows above that name the matrices: 32 greedy tokens (16 for ARWKV) of both prompts with and
+without the option, and the same with `check.py` and `trace` where the row says so. RWKV plans
+no drafts (`spec.ail`), so its passes are the prompt's and `serve`'s reuse. `rwkv6qwen2` has no
+GGUF smaller than 7B (QRWKV6 7B) and does not run on the CPU yet.
 
 Not checked on the GPU: `qwen3next` (its layout of the delta net's projections differs from
 Qwen 3.5's; the 70M conversion failed with this llama.cpp) and `lfm2moe`.
