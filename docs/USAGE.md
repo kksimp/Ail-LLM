@@ -366,6 +366,23 @@ The values always have one scale per position and KV head. The keys' form is cho
 | `g8` | i8, a scale per 8 numbers | `2 w + w / 2 + 4 n_kv` | 17.7 KiB | 74 MB | 595 MB |
 | `kf16` (default) | f16 (the f16 cache's keys) | `3 w + 4 n_kv` | 21.2 KiB | 89 MB | 712 MB |
 | `chan` | i8 after a fixed scale per channel | `2 w + 8 n_kv` | 14.4 KiB | 61 MB | 484 MB |
+| `q8_0` | keys and values in AIL's Q8_0 blocks | `17 w / 4` | 14.9 KiB | 62 MB | 499 MB |
+
+`q8_0` stores keys and values alike in AIL's own Q8_0 blocks (32 numbers, one half-precision
+scale), and attention runs on AIL's kernels for them (`scores_q8_0`, `mix_q8_0`), not this
+repository's loops, so it is the fast 8-bit form; its rounding is AIL's, stated in AIL's
+`type.bytes.57` and `type.bytes.60`. It needs heads of a multiple of 32 numbers.
+
+Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
+
+| prompt | f16 cache | `kf16` | `q8_0` |
+|---|---|---|---|
+| 1,222 tokens | 62.4 / 33.6 | 20.5 / 7.4 | 54.8 / 29.6 |
+| 4,643 tokens | 48.7 / 16.8 | 7.0 / 2.4 | 37.8 / 15.1 |
+
+Peak memory at 4,643 tokens: f16 688 MB, `kf16` 432 MB, `q8_0` 402 MB. In exact mode `q8_0`
+gave the f16 cache's tokens on 6 of 7 prompts (on one long prompt of another model, a
+different token from output token 18); `kf16` differed on another (the 1,222-token one, from output token 88).
 
 `w = n_kv * hd`. `chan` also keeps the first 16 positions' keys in half precision and `4 w`
 bytes of channel scales per layer, a fixed cost of under 0.5 MB for that shape. Its channel
@@ -684,7 +701,19 @@ until `</s>` or `-n` tokens, each step attending to its own tokens with T5's rel
 position buckets and to the encoder's states. `ids` and `prompt ids` go to standard error
 as for other models, so `./run.sh check FILE.gguf` compares them with the NumPy reference
 (`tools/ref/t5_ref.py`, which `gguf_ref.py` runs for such a file). Greedy only: the sampling,
-draft, cache and GPU options are not used for it (`src/llm/t5.ail`).
+draft and cache options are not used for it (`src/llm/t5.ail`).
+
+`--gpu-layers exact` puts T5's products on the GPU (Metal, Vulkan or CUDA; `src/llm/genc.ail`,
+the same as `embed`'s below): the encoder's, every layer's cross-attention keys and values in
+one pass, and each decoder step's (self- and cross-attention projections, MLP, head). The
+numbers are the CPU's bit for bit, so the tokens are too (`CHECK_EXTRA="--gpu-layers exact"
+./run.sh check FILE.gguf`). A matrix without an exact kernel (Flan-T5's F16 head) stays on the
+CPU, and the load line counts it.
+
+`serve` takes a `t5` file too (`src/serve/serve_t5.ail`): the same request lines and answers
+as for the other models over standard input, and `POST /v1/completions` with `--http`, one
+request at a time, each encoded and decoded greedily on its own (no cache between requests,
+no chat template; sampling and draft members are ignored). `--gpu-layers exact` applies.
 
 ## Embeddings
 
@@ -705,9 +734,12 @@ projections where it has them (`dense_2`, `dense_3`), then normalized.
 | `--raw` | each vector whole on one line, seven decimals (llama-embedding's `--embd-output-format raw`) |
 | `--ids "1 2 3"` | embed these token ids instead of a text |
 | `--exact` | exact products: no rounding of their inputs to the weights' formats (below) |
+| `--gpu-layers exact` | the products on the GPU, the same bits as the CPU (below) |
 
 Each line of TEXT is embedded on its own (llama-embedding's default separator); with more
-than one, the lines show the first 16 numbers. The ids of each text go to standard error.
+than one, the lines show the first 16 numbers. Every text's tokens go through each product of
+a layer together (each text attends only within itself, at its own positions), so many texts
+in one call cost one pass over the weights per layer. The ids of each text go to standard error.
 Architectures: `bert` (MiniLM, BGE), `nomic-bert`, `jina-bert-v2` (ALiBi, GeGLU), `modern-bert`
 (alternating local windows, its own rotation base for them), `t5encoder` and
 `gemma-embedding` (`src/llm/enc.ail`: one encoder with the norms after or before each block,
@@ -731,6 +763,24 @@ EMBED_FLAGS=--exact ./run.sh embedcheck IN` compares (cosine 0.9999999 to 1.0 on
 model checked; [ARCHITECTURES.md](ARCHITECTURES.md)). embedcheck runs llama-embedding
 with flash attention off (`LLAMA_FA=on` turns it on: it sums the values in half
 precision) and until two runs print the same vectors (its log thread can lose them).
+
+`--gpu-layers exact` runs the encoder's products on the GPU (`src/llm/genc.ail`, AIL's own
+kernels, so Metal, Vulkan and CUDA alike; `AIL_GPU=vulkan` picks Vulkan where both are): each
+Q8_0 or Q4_0 matrix goes to the device once at load (mapped from the file with no copy on
+Metal), and a product of all the tokens of a layer is one `run_all`: the integer block kernel
+of std.gpu.quant over the CPU's packing of the inputs (three digit planes a token, five tokens
+to a job of 16 lanes, so the weights are read once for five tokens), and `fold` of
+std.gpu.decode, which adds each row's blocks in order in binary64 with the CPU's expression.
+The vectors are the CPU's bit for bit, in both rounding modes; one product is compared with the
+CPU's at load, and the products stay on the CPU if it differs or there is no device. The norms,
+attention and activations stay on the CPU, which packs each product's inputs, so a layer is
+four round trips (q, k and v; the output projection; gate and up; down). Matrices of other
+formats (F16, F32, the K-quants) stay on the CPU, and the load line counts them: an F16 file
+(all-MiniLM-L6-v2 F16) runs wholly on the CPU, as AIL's std.gpu has no exact F16 product yet.
+A batch is one upload of every token's packed inputs and one output buffer, the jobs binding
+them at offsets; on Vulkan, whose built-in kernels ignore those offsets at this AIL
+(kksimp/ail#2471), each chunk of five tokens has buffers of its own instead
+(`AIL_LLM_GPU_OFFS=1` takes the offsets there, for an AIL with the fix).
 
 ## Drafts
 
@@ -987,6 +1037,7 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
 ```
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
+src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
 src/llm/st.ail         safetensors header
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
@@ -1015,6 +1066,7 @@ src/llm/tok_wpm.ail    WordPiece (GGUF `bert`)
 src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder, EmbeddingGemma
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
+src/llm/genc.ail       the encoders' and T5's products on the GPU (`--gpu-layers exact`), the CPU's bits
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
 src/llm/sample.ail     the sampling chain and its seeded random generator

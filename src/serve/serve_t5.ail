@@ -1,0 +1,139 @@
+use llm
+
+# `serve` for an encoder-decoder file (T5, llm/t5.ail): the model and its
+# tokenizer stay loaded, and each request is encoded and decoded greedily on
+# its own (T5 keeps no cache between requests: the decoder attends to the
+# encoder's states of its own prompt). The same request lines and answers
+# as the decoder models', over standard input or `--http` (one request at a
+# time); the members that need a cache, drafts or sampling are ignored.
+# `--gpu-layers exact` puts the products on the GPU (llm/genc.ail).
+
+## The model and tokenizer of the server, and its flags.
+struct T5Server
+    m llm.T5Model
+    tk llm.Tokenizer
+    f Flags
+
+## A request's prompt ids (`ids`, or `prompt` text with `</s>` last) and
+## `max_tokens`.
+fn t5_job(s T5Server, j Json)(List[int], int) ! Fail
+    mut ids := List[int]()
+    if arr := j.arr("ids")
+        for v in arr
+            ids.push(v.as_int() else return Fail(msg: "ids: expected integers"))
+    elif arr := j.arr("prompt")
+        for v in arr
+            ids.push(v.as_int() else return Fail(msg: "prompt: expected integers"))
+    elif p := j.str("prompt")
+        ids = llm.encode_prompt(s.tk, p)
+    else
+        return Fail(msg: "a request needs \"prompt\" or \"ids\"")
+    if ids.is_empty()
+        return Fail(msg: "the prompt has no tokens")
+    (ids, j.int("max_tokens") else DEFAULT_MAX)
+
+## Generates one request; `emit` gets each piece of text.
+fn t5_complete(s T5Server, ids List[int], n int, emit fn(bytes) bool) llm.T5Gen
+    llm.t5_generate(s.m, s.tk, ids, n, emit)
+
+fn t5_finish(g llm.T5Gen) str
+    if g.cancelled
+        return "cancelled"
+    if g.eos then "eos" else "length"
+
+## The last line of a request over standard input.
+fn t5_done(s T5Server, id Json, ids List[int], g llm.T5Gen, ms int) Json
+    mut r := Json.Obj([])
+    r.set("id", id)
+    r.set("done", Json.Bool(true))
+    r.set("text", Json.Str(llm.decode(s.tk, g.ids)))
+    r.set("ids", Json.Arr([num(t) for t in g.ids]))
+    r.set("finish", Json.Str(t5_finish(g)))
+    r.set("prompt_tokens", num(ids.len()))
+    r.set("reused_tokens", num(0))
+    r.set("ms_first", num(g.enc_ms))
+    r.set("ms_total", num(ms))
+    r
+
+fn t5_line(s T5Server, line str)
+    j := parse_json(line) else err
+        send(error_json(Json.Null, "bad JSON: {err}"))
+        return
+    id := j.get("id") else Json.Null
+    job := t5_job(s, j) else err
+        send(error_json(id, err.msg))
+        return
+    ids, n := job
+    idt := id.to_text()
+    cancel := s.f.cancel
+    if cancel != "" and fs.exists(cancel)
+        forget(cancel)
+    t0 := time.mono_ns()
+    g := t5_complete(s, ids, n, |piece| stream(idt, piece, cancel))
+    send(t5_done(s, id, ids, g, time.since_ms(t0)).to_text())
+
+## `POST /v1/completions` for a T5 file, answered whole.
+fn t5_exchange(s T5Server, ex net.Exchange)
+    rq := ex.request
+    if rq.path != "/v1/completions"
+        ex.respond(http_error(404, "not found: {rq.path}")) else return
+        return
+    if rq.method != "POST"
+        ex.respond(http_error(405, "use POST")) else return
+        return
+    j := parse_json(rq.body) else err
+        ex.respond(http_error(400, "bad JSON: {err}")) else return
+        return
+    job := t5_job(s, j) else err
+        ex.respond(http_error(400, err.msg)) else return
+        return
+    ids, n := job
+    t0 := time.mono_ns()
+    g := t5_complete(s, ids, n, drop_text)
+    ms := time.since_ms(t0)
+    mut choice := Json.Obj([])
+    choice.set("text", Json.Str(llm.decode(s.tk, g.ids)))
+    choice.set("ids", Json.Arr([num(t) for t in g.ids]))
+    choice.set("index", num(0))
+    choice.set("finish_reason", Json.Str(if g.eos then "stop" else "length"))
+    mut usage := Json.Obj([])
+    usage.set("prompt_tokens", num(ids.len()))
+    usage.set("completion_tokens", num(g.ids.len()))
+    usage.set("total_tokens", num(ids.len() + g.ids.len()))
+    usage.set("ms_first", num(g.enc_ms))
+    usage.set("ms_total", num(ms))
+    mut r := Json.Obj([])
+    r.set("object", Json.Str("text_completion"))
+    r.set("choices", Json.Arr([choice]))
+    r.set("usage", usage)
+    ex.respond(json_response(200, r)) else return
+
+## Serves the T5 file `f.dir` until standard input ends (or forever with
+## `--http`).
+fn serve_t5(f Flags, hello bool) never
+    t0 := time.mono_ns()
+    mut m := llm.load_t5(f.dir) else err
+        fail(err.msg)
+    if f.gpu_layers != ""
+        io.eprint(llm.t5_use_gpu(mut m))
+    tk := llm.model_tokenizer(f.dir) else err
+        fail(err.msg)
+    s := T5Server(m: m, tk: tk, f: f)
+    if f.addr != ""
+        srv := net.serve(f.addr) else err
+            fail("cannot listen on {f.addr}: {err}")
+        io.eprint("listening on http://{srv.addr()}")
+        while true
+            ex := srv.accept() else continue
+            t5_exchange(s, ex)
+    if hello
+        mut r := Json.Obj([])
+        r.set("ready", Json.Bool(true))
+        r.set("ms_load", num(time.since_ms(t0)))
+        r.set("arch", Json.Str("t5"))
+        r.set("gpu", Json.Bool(m.enc.gpu != none))
+        send(r.to_text())
+    while line := io.read_line()
+        if line.trim() != ""
+            t5_line(s, line)
+    io.exit(0)
