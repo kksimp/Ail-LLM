@@ -98,7 +98,7 @@ output of the last request) too: since prompt and decode numbers are the same, e
 gets the bits of a fresh run (`tok_feed_reuse_matches_fresh`). At 30a the fused forms reused
 only the positions a prompt block wrote and fed the last output again. Not used in this mode: drafts, memo files, prefix files (`--load-cache`,
 `--save-cache`), and `serve`'s work ahead (`--ahead` is set to 0). A prompt plus output longer
-than the device cache runs on the CPU's exact path, with a message; a device failure
+than the device cache (4096 positions, or `--gpu-ctx N`) runs on the CPU's exact path, with a message; a device failure
 mid-generation feeds the ids so far to the CPU's exact path and goes on there.
 
 ## The check at load, and the CPU reference

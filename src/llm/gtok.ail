@@ -31,10 +31,38 @@ use std.time
 # Vulkan `decode.open32` traps, so the mode checks for Vulkan first, says so and
 # stays on the CPU.
 
-## Positions the device cache holds (keys and values of every layer as halves:
-## 4 bytes a number of `n_kv * hd` a position and layer, 112 MiB for 28 layers
+## Positions the device cache holds unless `--gpu-ctx` or `AIL_LLM_GPU_CTX`
+## asks for others (`tok_ctx`; keys and values of every layer as halves: 4
+## bytes a number of `n_kv * hd` a position and layer, 112 MiB for 28 layers
 ## of two 128-wide heads).
 TOK_CTX := 4096
+
+## The device cache holds a whole number of these positions: std.gpu.token's
+## `STEP_ASUM4` takes only such a cache and `STEP_ATTN3` one of at least 64
+## (`Decoder.jobs_with`), so a size asked for is rounded up to it.
+CTX_ROUND := 64
+
+## The positions of a device cache asked for as `n` by `who` (`--gpu-ctx`,
+## `AIL_LLM_GPU_CTX`), rounded up to a multiple of `CTX_ROUND`: refused below
+## 1 or past `trained`, the context the model was trained for (0: unknown).
+fn ctx_of(n int, who str, trained int) int ! Fail
+    if n < 1
+        return Fail(msg: "{who} {n}: the device cache holds at least 1 position")
+    if trained > 0 and n > trained
+        return Fail(msg: "{who} {n} passes the {trained} positions the model was trained for")
+    (n + CTX_ROUND - 1) / CTX_ROUND * CTX_ROUND
+
+## The positions `--gpu-token`'s device cache holds: `--gpu-ctx N`
+## (`Model.gpu_ctx`), else `AIL_LLM_GPU_CTX=N`, rounded as `ctx_of` does;
+## `TOK_CTX` when neither is given.
+pub fn tok_ctx(m Model) int ! Fail
+    if m.gpu_ctx != 0
+        return ctx_of(m.gpu_ctx, "--gpu-ctx", m.cfg.ctx)?
+    e := env.get("AIL_LLM_GPU_CTX") else ""
+    if e == ""
+        return TOK_CTX
+    n := e.to_int() else return Fail(msg: "AIL_LLM_GPU_CTX={e} is not a number of positions")
+    ctx_of(n, "AIL_LLM_GPU_CTX", m.cfg.ctx)?
 
 ## The most prompt tokens a block (`Prefill32`), and the device memory the
 ## block's integer sums and its attention scratch may take; the block is
@@ -1709,13 +1737,15 @@ pub fn use_gpu_token(mut m Model, name str) str
     # The K-quant float modes take llama.cpp's rotation order (the q and k
     # rows put in Hugging Face's at upload), an embedding scale and the
     # model options of std.gpu.62 (`std_opts_why`, checked in `std_fits_kq`).
+    ctx := tok_ctx(m) else err
+        return "--gpu-token {name}: not run: {err.msg}; decoding stays on the CPU's exact path"
     if planes := std_planes(name)
         if std_kq(m) and not has_dq(m)
-            return use_std_token(mut m, name, planes)
+            return use_std_token(mut m, name, planes, ctx)
     if why := nonempty(arch_device_note(m))
         return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
     if planes := std_planes(name)
-        return use_std_token(mut m, name, planes)
+        return use_std_token(mut m, name, planes, ctx)
     v0 := tok_variant(name) else
         return "--gpu-token takes f32, f32-fused, f32-plain, std, std1, stdf or stdh; decoding stays on the CPU's exact path"
     mut v := v0
@@ -1742,22 +1772,22 @@ pub fn use_gpu_token(mut m Model, name str) str
             g: none,
             sd: none,
             st: ref TokState(ids: [], kv: new_k32(m)),
-            maxn: TOK_CTX,
+            maxn: ctx,
         )
         # The reference reads the bfloat16 originals: the same values.
         cn := if note.starts_with(" (bfloat16") then " (bfloat16 scales and biases all exactly halves: a device would take them converted)" else note
         return "--gpu-token {name}: the f32 profile ({v.name}) on the CPU reference, no device (AIL_LLM_TOKEN_CPU=1){cn}; not the exact path's numbers"
-    td := tdev_open(m, v, TOK_CTX) else err
+    td := tdev_open(m, v, ctx) else err
         return "--gpu-token {name}: not run: {err.msg}; decoding stays on the CPU's exact path"
     bad := tdev_check(m, td, v)
     if bad != ""
         return "--gpu-token {name}: {bad}; decoding stays on the CPU's exact path"
-    m.dtok = DTok(var: v, g: td, sd: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: TOK_CTX)
+    m.dtok = DTok(var: v, g: td, sd: none, st: ref TokState(ids: [], kv: new_k32(m)), maxn: ctx)
     # The device holds its own halves: the CPU's copies (`set_bf16_fold`) go,
     # so the scales are not held twice; a fallback to the CPU folds in AIL
     # (the same bits).
     _ := set_bf16_fold(mut m, false, false)
-    "--gpu-token {name} on {td.dev.name()} ({gpu_host(td.dev)}): f32 profile, {v.name} form, prompts in blocks of up to {td.plan.pre.block} tokens, uploaded in {td.upload_ms} ms, {CHECK_RUNS.len()} prompt blocks and tokens the same bits as the f32 profile on the CPU{note}; not the exact path's numbers"
+    "--gpu-token {name} on {td.dev.name()} ({gpu_host(td.dev)}): f32 profile, {v.name} form, prompts in blocks of up to {td.plan.pre.block} tokens, a device cache of {ctx} positions, uploaded in {td.upload_ms} ms, {CHECK_RUNS.len()} prompt blocks and tokens the same bits as the f32 profile on the CPU{note}; not the exact path's numbers"
 
 # ---- Generation ----
 
@@ -1774,7 +1804,7 @@ pub fn tok_feed(m Model, dt DTok, ids List[int], want int)(List[float], int) ! F
     if keep == ids.len()
         keep -= 1
     if ids.len() > dt.maxn
-        return Fail(msg: "the prompt is longer than the device cache ({dt.maxn} positions)")
+        return Fail(msg: "the prompt is longer than the device cache ({dt.maxn} positions; --gpu-ctx sets it)")
     dt.st.ids = ids[0..keep]
     out := dtok_prefill(m, dt, ids[keep..], keep, want)?
     dt.st.ids = ids
@@ -2418,6 +2448,39 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
         _ := tok32_cpu(m, v, mut b, t, false)
     y := tok32_cpu(m, v, mut b, 30, true)
     assert(same_bits(to64(x.logits), to64(y.logits)))
+
+## `--gpu-ctx N` and `AIL_LLM_GPU_CTX`: a size rounded up to a whole number of
+## `CTX_ROUND` positions, refused below 1 or past the trained context when the
+## file gives one; `--gpu-ctx` on the model wins.
+@test fn tok_ctx_rounds_and_refuses()
+    # Asked, trained (0: unknown), the size or -1 for a refusal.
+    for c in [
+        [4096, 0, 4096],
+        [1, 0, 64],
+        [6000, 32768, 6016],
+        [8192, 32768, 8192],
+        [32768, 32768, 32768],
+        [100000, 0, 100032],
+        [0, 0, -1],
+        [-8, 0, -1],
+        [32769, 32768, -1],
+    ]
+        got := ctx_of(c[0], "--gpu-ctx", c[1]) else -1
+        assert_eq(got, c[2])
+    if n := ctx_of(40000, "--gpu-ctx", 32768)
+        assert_eq(n, -1)
+    else err
+        assert_eq(err.msg, "--gpu-ctx 40000 passes the 32768 positions the model was trained for")
+    mut m := test_model32(64, 2, 4, 2, 128, 96)
+    m.gpu_ctx = 8000
+    big := tok_ctx(m) else -1
+    assert_eq(big, 8000)
+    m.cfg.ctx = 4096
+    past := tok_ctx(m) else -1
+    assert_eq(past, -1)
+    m.gpu_ctx = 4000
+    within := tok_ctx(m) else -1
+    assert_eq(within, 4032)
 
 ## The plans have every form's dispatch count (a decode token 24 a layer and 5
 ## for the head plain, 12 and 3 fused, as AIL's layer.ail `token`; a prompt

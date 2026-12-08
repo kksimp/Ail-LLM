@@ -29,6 +29,7 @@ default on NVIDIA) or Vulkan (`$env:AIL_GPU='vulkan'`); `--gpu-token stdh` is th
 ./run.sh --accel MODEL_DIR "fn fib(n int) int"   # the GPU build (macOS, experimental)
 ./run.sh MODEL_DIR "fn fib(n int) int" --gpu-head greedy  # the output head on the GPU (Metal or Vulkan, experimental)
 ./run.sh MODEL_DIR "fn fib(n int) int" --gpu-token f32-fused  # a whole token on the GPU, AIL's f32 profile (Metal, experimental)
+./run.sh MODEL_DIR --prompt-file long.txt --gpu-token stdh --gpu-ctx 16384  # a device cache of 16384 positions
 ./run.sh replay                                  # the f32 token's and prompt blocks' plans through AIL's kernels as C++ (any host)
 ```
 
@@ -201,6 +202,32 @@ within the float mode's error, so a near tie can choose another token than steps
 is why it is opt-in. On an M2 a checked pass of 2 to 8 tokens costs about 33 ms against 10 ms
 for a step, so the policy drafts only where four or more drafted tokens are likely to hold
 (repeats and edits).
+
+**`--gpu-ctx N`** (with any `--gpu-token` form, also for `serve`; `AIL_LLM_GPU_CTX=N` when the
+flag is not given, which `kernels` reads too) sets the positions the device cache holds: 4096
+by default. A prompt plus its output (`-n`) longer than the cache runs on the CPU's exact path,
+and a line says so. N is rounded up to a multiple of 64 (std.gpu.token's 128-bit attention sum
+takes only such a cache) and refused, before anything goes to the device, below 1 or past the
+context the model was trained for when its file gives one (config.json
+`max_position_embeddings`, GGUF `{arch}.context_length`). The load line names the size. AIL's
+batched pass takes any position up to the cache's quickly (kksimp/ail#2468).
+
+The device memory grows with N. The cache is N x layers x 2 x n_kv x hd x 2 bytes (keys and
+values as halves). The `std` forms' batched pass (`Prefiller`, batches of 64) adds an attention
+scratch of 64 x 4 x n_heads x (N + hd x N / 16) bytes; a step's own scratch is a 64th of that.
+`AIL_LLM_GPU_PREFILL=0` in the float forms has no batched pass, and the `f32` forms cap their
+prompt block's scratch at 64 MiB, so there only the cache grows. On the 1.5B model (28 layers,
+n_kv 2, hd 128, 12 query heads) the cache takes 28 KiB a position and the scratch 27 KiB:
+
+| `--gpu-ctx` | KV cache | batched pass scratch | together |
+|---|---|---|---|
+| 4096 (default) | 112 MiB | 108 MiB | 220 MiB |
+| 8192 | 224 MiB | 216 MiB | 440 MiB |
+| 16384 | 448 MiB | 432 MiB | 880 MiB |
+| 32768 | 896 MiB | 864 MiB | 1.7 GiB |
+
+A buffer the device will not make leaves the form not run, on the CPU's exact path, as the load
+line says.
 
 **`align`.** The GPU forms map a range of the model file with no copy only when it starts on
 a multiple of 16 bytes (std.gpu.54). A GGUF file is laid out that way. A safetensors file
@@ -1099,7 +1126,7 @@ The server takes the command line's model flags, at startup, for every request:
 ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|exact]
     [--bf16-fold kernel|ail] [--full-head] [--stepwise]
     [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact]
-    [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh]
+    [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh [--gpu-ctx N]]
     [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]
     [--helper MODEL_DIR [--helper-k K] [--helper-p P] [--helper-threads N]
         [--helper-act 8|exact] [--helper-head N] [--threads N] [--helper-force]]
