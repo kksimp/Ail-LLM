@@ -501,6 +501,46 @@ converted from Hugging Face with llama.cpp's `convert_hf_to_gguf.py --outtype q8
 | Gemma 4 E2B it (unsloth/gemma-4-E2B-it-GGUF) | `gemma4` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on "def fibonacci(n):" and to the end token on the other; on a chat prompt the reference's top two are 0.0014 apart and llama.cpp's own CPU paths pick differently | 3.9 / 11.1 |
 | Granite SWASH 2B (ibm-granite/granite-swash-2b, converted) | `granite_swa` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on both prompts and 24 on a 250-token prompt (past the 128 window) | 4.2 / 9.0 |
 
+### CPU decode of the newer architectures
+
+The newer families decoded 2 to 5 times slower than llama.cpp on the CPU while the
+Llama-style decoder was close. The cause was serial work between the pooled regions: the
+Mamba-2 scan and the Gated DeltaNet heads ran on the main thread, the GDN convolution,
+the MoE router, Gemma's GELU and soft cap too, and the scan's and MoE's results were
+copied and joined. All of it now runs in parts on the pool, each number computed the
+same way as before (same bits: `./run.sh samebits`, and logits and tokens hashed in four
+modes, `--kv f64`, `--stepwise`, `--kv f16`, `--act 8`, equal to the old build's).
+
+- `ssm`: the scan's state rows are made by the tasks (`ref SsmPart`) and read through
+  the state's `ref`, with no copy or join.
+- `gdn`: one task a value head (`gdn_heads`); the short convolution in 8 parts.
+- `moe`: the router in 8 parts; each down-product task makes and packs the activations
+  of the experts its rows reach (whole experts a task), then runs their rows.
+- `gq`: F32, F16 and BF16 rows by the bulk reads (`f32s_le`, `f16s_le`, `bf16s_le`).
+- Gemma 3n and 4: the MLP's GELU and the final soft cap in parts.
+
+Measured on a shared cloud box (load about 10), so only ratios: the serial share is the
+main thread's samples outside pooled regions over all samples (2 threads, perf), the
+CPU cost is single-thread task-clock a decode token, llama.cpp is `llama-bench -t 1`
+tg32. Real timings are to be taken on the Mac and the PC.
+
+| model | architecture | weights | checked | result | serial share before / after | CPU ms a token before / after | llama.cpp tok/s (1 thread) |
+|---|---|---|---|---|---|---|---|
+| Granite 4.0 H 350M | `granitehybrid` | Q4_K_M | cloud x86-64 | all match; same bits | 0.240 / 0.085 | 93 / 72 | 23.6 |
+| Qwen3.5 0.8B | `qwen35` | Q8_0 | cloud x86-64 | all match; same bits | 0.137 / 0.042 | 176 / 181 (noise) | 11.8 |
+| Granite 3.1 1B A400M Instruct | `granitemoe` | Q4_K_M | cloud x86-64 | all match; same bits | 0.121 / 0.072 | 63 / 62 | 25.3 |
+| LFM2 350M | `lfm2` | Q4_K_M | cloud x86-64 | all match; same bits | 0.057 / 0.050 | 45 / 47 (noise) | 24.0 |
+| Gemma 4 E2B it | `gemma4` | Q4_K_M | cloud x86-64 | same bits | 0.044 / 0.034 | 374 / 316 | 4.65 |
+| Qwen2.5 0.5B Instruct (control) | `qwen2` | Q4_K_M | cloud x86-64 | same bits (paths untouched) | 0.045 / 0.049 | 99 / 108 (noise) | 14.0 |
+| StableLM 2 Zephyr 1.6B | `stablelm` | Q4_K_M | cloud x86-64 | same bits (paths untouched) | | | 6.44 |
+| OLMo 2 1B Instruct | `olmo2` | Q4_K_M | cloud x86-64 | same bits (paths untouched) | | | 6.94 |
+
+Left: Qwen3.5 0.8B files with `ssm_alpha` and `ssm_beta` as two tensors (not the fused
+`ssm_beta_alpha`, for example lmstudio-community's Q4_K_M) do not load ("attn_qkv: 6144
+rows, expected 3072"); the GDN layer is only detected by the fused tensor. Gemma 4's F32
+and BF16 per-layer products still widen each row to a list; a `dot_f32_le` and
+`dot_bf16_le` kernel in AIL (like `dot_f16_le`) would remove that.
+
 ## `--gpu-layers exact` and `--gpu-head exact` checked in the cloud (x86-64, lavapipe)
 
 Under Mesa's lavapipe (Vulkan on the CPU, `AIL_GPU=vulkan`): the greedy tokens of a prompt fed a
