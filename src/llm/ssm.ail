@@ -62,6 +62,12 @@ pub struct Ssm
 pub struct SsmState
     conv List[float]
     s List[float]
+    ## The scan's state as the CPU's scan leaves it (`s` then empty): one part
+    ## a task of `scan1_all` or `scan2_all`, its channels' `rd` state numbers
+    ## each, then those channels' outputs (one each), so that the parts made
+    ## on the pool are the state with no join. `ssm_flat` gives `s`.
+    rows List[ref SsmPart] = []
+    rd int = 0
     ## On the GPU (grec.ail): the pool slot holding this state and the
     ## version it was written as (`conv` and `s` then empty, `cn` and `sn`
     ## their lengths); -1 for a state held here.
@@ -70,6 +76,12 @@ pub struct SsmState
     cn int = 0
     sn int = 0
     pool ref SsPool? = none
+
+## A part of `SsmState.rows`, made in its task: a cell, so that the list of
+## parts goes into the state as it is (a list of lists from a parallel loop
+## would be copied whole into the struct).
+pub struct SsmPart
+    v List[float]
 
 ## The states of every layer after position `pos`.
 pub struct SsmSnap
@@ -108,10 +120,22 @@ fn ssm_states(m Model) List[ref SsmState]
 
 ## `st` with every number 0.
 fn ssm_zeroed(st ref SsmState) ref SsmState
-    ref SsmState(
-        conv: [0.0 for _ in 0..st.conv.len().max(st.cn)],
-        s: [0.0 for _ in 0..st.s.len().max(st.sn)],
-    )
+    mut n := st.s.len().max(st.sn)
+    for r in st.rows
+        n += r.v.len() / (st.rd + 1) * st.rd
+    ref SsmState(conv: [0.0 for _ in 0..st.conv.len().max(st.cn)], s: [0.0 for _ in 0..n])
+
+## The scan's state of `st` as one list, each head's rows one after the
+## other (`SsmState.s`, or its parts' state numbers joined).
+pub fn ssm_flat(st ref SsmState) List[float]
+    if st.rd == 0
+        return st.s
+    mut out := List[float]()
+    for r in st.rows
+        n := r.v.len() / (st.rd + 1) * st.rd
+        for i in 0..n
+            out.push(r.v[i])
+    out
 
 ## The furthest position at most `n` that `c` can be cut back to: `n` for a
 ## cache without state-space layers, else `n` where the cache is there or has
@@ -223,49 +247,65 @@ fn ssm_conv(s Ssm, st ref SsmState, xin List[float])(List[float], List[float])
     # A few multiplies a channel: on one core, as a task costs more.
     conv_part(s, st, xin, 0, ssm_channels(s))
 
-## Mamba's scan of channels `c0` to `c1 - 1`: the outputs (with `D`, before
-## the gate) and the channels' new state rows.
+## Mamba's scan of channels `c0` to `c1 - 1` (part `p` of `scan1_all`):
+## the channels' new state rows, then their outputs (with `D`, before the
+## gate), as `SsmState.rows` holds a part.
 fn scan1_part(
     s Ssm,
-    st ref SsmState,
+    sts List[ref SsmState],
     x List[float],
     sp List[float],
     bv List[float],
     cv List[float],
+    p int,
     c0 int,
     c1 int,
-)(List[float], List[float])
+) ref SsmPart
     ds := s.d_state
+    old := sts[0]
+    flat := old.rd == 0
+    base := c0 * ds
     mut y := List[float]()
+    y.reserve(c1 - c0)
     mut ns := List[float]()
+    ns.reserve((c1 - c0) * (ds + 1))
     for c in c0..c1
         xdt := x[c] * sp[c]
         mut sum := 0.0
         for j in 0..ds
-            v := st.s[c * ds + j] * (sp[c] * s.a[c * ds + j]).exp() + bv[j] * xdt
+            o := if flat then old.s[c * ds + j] else old.rows[p].v[c * ds + j - base]
+            v := o * (sp[c] * s.a[c * ds + j]).exp() + bv[j] * xdt
             sum += v * cv[j]
             ns.push(v)
         y.push(sum + x[c] * s.d[c])
-    (y, ns)
+    ns.extend(y)
+    ref SsmPart(v: ns)
 
-## Mamba-2's scan of heads `h0` to `h1 - 1` (`hd` channels a head; one decay
-## a head, B and C those of the head's group).
+## Mamba-2's scan of heads `h0` to `h1 - 1` (part `pt` of `scan2_all`; `hd`
+## channels a head, one decay a head, B and C those of the head's group): as
+## `scan1_part`, the new state rows, then the outputs.
 fn scan2_part(
     s Ssm,
-    st ref SsmState,
+    sts List[ref SsmState],
     x List[float],
     sp List[float],
     bc List[float],
+    pt int,
     h0 int,
     h1 int,
-)(List[float], List[float])
+) ref SsmPart
     ds := s.d_state
     nh := s.rank
     hd := s.d_inner / nh
     di := s.d_inner
     ng := s.n_group
+    old := sts[0]
+    flat := old.rd == 0
+    base := h0 * hd * ds
     mut y := List[float]()
+    y.reserve((h1 - h0) * hd)
     mut ns := List[float]()
+    ns.reserve((h1 - h0) * hd * (ds + 1))
     for h in h0..h1
         da := (sp[h] * s.a[h]).exp()
         g := h / (nh / ng)
@@ -276,11 +316,66 @@ fn scan2_part(
             xdt := x[c] * sp[h]
             mut sum := 0.0
             for j in 0..ds
-                v := st.s[c * ds + j] * da + bc[b0 + j] * xdt
+                o := if flat then old.s[c * ds + j] else old.rows[pt].v[c * ds + j - base]
+                v := o * da + bc[b0 + j] * xdt
                 sum += v * bc[c0 + j]
                 ns.push(v)
             y.push(sum + x[c] * s.d[h])
-    (y, ns)
+    ns.extend(y)
+    ref SsmPart(v: ns)
+
+## Mamba's scan of every channel against the state `st` (`scan1_part` in
+## `SSM_PARTS` parts on the pool): the outputs and the new state, whose
+## `rows` are the parts' lists as they come from the pool (no join). The parts
+## take `st` in a list: a parallel loop that captures a `ref` itself runs in
+## order (conc.par.8), and `st.s` as an argument would be a copy of the
+## state (own.ref.8), where the parts only read it.
+fn scan1_all(
+    s Ssm,
+    st ref SsmState,
+    x List[float],
+    sp List[float],
+    bv List[float],
+    cv List[float],
+    conv List[float],
+)(List[float], ref SsmState)
+    di := s.d_inner
+    sts := [st]
+    parts := [
+        scan1_part(s, sts, x, sp, bv, cv, p, p * di / SSM_PARTS, (p + 1) * di / SSM_PARTS) par
+        for p in 0..SSM_PARTS
+    ]
+    y := scan_outputs(parts, s.d_state, di)
+    nst := ref SsmState(conv: conv, s: [], rows: parts, rd: s.d_state)
+    (y, nst)
+
+## Mamba-2's scan of every head against the state `st` (`scan2_part` on
+## the pool, as `scan1_all`): the outputs and the new state.
+fn scan2_all(
+    s Ssm,
+    st ref SsmState,
+    bc List[float],
+    sp List[float],
+    conv List[float],
+)(List[float], ref SsmState)
+    nh := s.rank
+    np := SSM_PARTS.min(nh)
+    sts := [st]
+    parts := [scan2_part(s, sts, bc, sp, bc, p, p * nh / np, (p + 1) * nh / np) par for p in 0..np]
+    y := scan_outputs(parts, s.d_state, s.d_inner)
+    nst := ref SsmState(conv: conv, s: [], rows: parts, rd: s.d_state)
+    (y, nst)
+
+## The outputs of the scan's parts (`scan1_part`, `scan2_part`: each its
+## channels' `ds` state numbers, then their outputs), `ny` of them in order.
+fn scan_outputs(parts List[ref SsmPart], ds int, ny int) List[float]
+    mut y := List[float]()
+    y.reserve(ny)
+    for pt in parts
+        n := pt.v.len() / (ds + 1)
+        for i in n * ds..pt.v.len()
+            y.push(pt.v[i])
+    y
 
 ## The mixer of layer `l` for one token's normed input, through to before
 ## the output projection: the gated outputs `ssm_out` takes, and the state
@@ -304,12 +399,7 @@ fn ssm_mid(m Model, s Ssm, st ref SsmState, proj List[float])(List[float], ref S
         # `ssm_dt`'s bias is the matrix's (`glin`).
         dtw := matvec(m.d, s.dt, m.bf, dt)
         sp := [softplus(dtw[c]) for c in 0..di]
-        parts := [
-            scan1_part(s, st, x, sp, bv, cv, p * di / SSM_PARTS, (p + 1) * di / SSM_PARTS) par
-            for p in 0..SSM_PARTS
-        ]
-        y := [pt.0 for pt in parts].flatten()
-        nst := ref SsmState(conv: conv, s: [pt.1 for pt in parts].flatten())
+        y, nst := scan1_all(s, st, x, sp, bv, cv, conv)
         return ([silu1(z[c]) * y[c] for c in 0..di], nst)
     ng := s.n_group
     nh := s.rank
@@ -317,10 +407,7 @@ fn ssm_mid(m Model, s Ssm, st ref SsmState, proj List[float])(List[float], ref S
     z := proj[..di]
     bc, conv := ssm_conv(s, st, proj[di..di + ch])
     sp := [softplus(proj[di + ch + h] + s.dt_b[h]) for h in 0..nh]
-    np := SSM_PARTS.min(nh)
-    parts := [scan2_part(s, st, bc, sp, bc, p * nh / np, (p + 1) * nh / np) par for p in 0..np]
-    nst := ref SsmState(conv: conv, s: [pt.1 for pt in parts].flatten())
-    y0 := [pt.0 for pt in parts].flatten()
+    y0, nst := scan2_all(s, st, bc, sp, conv)
     y := [silu1(z[c]) * y0[c] for c in 0..di]
     if s.norm.is_empty()
         return (y, nst)
@@ -646,7 +733,9 @@ fn test_ssm() Ssm
     s := test_ssm()
     st := ref SsmState(conv: [0.0, 0.0], s: [1.0, 2.0, 3.0, 4.0])
     sp := [softplus(0.3), softplus(-0.7)]
-    y, ns := scan1_part(s, st, [2.0, -1.0], sp, [0.5, 1.5], [1.0, -1.0], 0, 2)
+    part := scan1_part(s, [st], [2.0, -1.0], sp, [0.5, 1.5], [1.0, -1.0], 0, 0, 2)
+    ns := part.v[..4]
+    y := part.v[4..]
     mut want := List[float]()
     for c in 0..2
         for j in 0..2
