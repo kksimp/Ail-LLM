@@ -59,12 +59,14 @@ function Build {
     if (-not $stale) {
         $t = (Get-Item $exe).LastWriteTime
         if ((Get-Item .ail-version).LastWriteTime -gt $t) { $stale = $true }
+        elseif ((Get-Item $PSCommandPath).LastWriteTime -gt $t) { $stale = $true }
         elseif (Get-ChildItem -Recurse src -Filter *.ail | Where-Object { $_.LastWriteTime -gt $t } | Select-Object -First 1) { $stale = $true }
     }
     if ($stale) {
         if ($accel) { $env:AIL_ACCEL = '1' } else { Remove-Item Env:AIL_ACCEL -ErrorAction SilentlyContinue }
         $ail = Ail-Bin
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $ail build src/main.ail -o ($exe -replace '\\', '/')
+        # --gc default: see run.sh (the low-pause collector's barriers slow decode)
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $ail build --gc default src/main.ail -o ($exe -replace '\\', '/')
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { Fail 'build failed' }
     }
 }
@@ -143,6 +145,7 @@ switch ($cmd) {
         if (-not $stale) {
             $t = (Get-Item $chat).LastWriteTime
             if ((Get-Item .ail-version).LastWriteTime -gt $t) { $stale = $true }
+        elseif ((Get-Item $PSCommandPath).LastWriteTime -gt $t) { $stale = $true }
             elseif (Get-ChildItem -Recurse src\chat, src\chat_main.ail | Where-Object { $_.LastWriteTime -gt $t } | Select-Object -First 1) { $stale = $true }
         }
         if ($stale) {
