@@ -356,8 +356,8 @@ gguf-py, run against llama.cpp the same way.
 | Nemotron Mini 4B Instruct | `nemotron` | Q3_K_L | equal on both (one stops at end of text); chat equal |
 | Qwen2.5 0.5B Instruct | `qwen2` | Q5_0, Q8_0 | all match; 32 equal on both; chat equal |
 | Phi-2 | `phi2` | Q5_0, Q6_K | equal on both |
-| XVERSE 7B Chat | `xverse` | Q2_K, Q3_K, Q6_K | equal on one; 8 then apart on the other (1.8, a degenerate repeat where `--act 8` moves the logits as far) |
-| Baichuan 2 7B Chat | `baichuan` | Q2_K, Q3_K, Q6_K | 7 then a near tie (0.72 at 35); apart at once on the other (0.20 at 66, the logits 0.26 apart after a common shift) |
+| XVERSE 7B Chat | `xverse` | Q2_K, Q3_K, Q6_K | equal on one; 8 then apart on the other (1.8, a degenerate repeat); llama.cpp's 8-bit rounding, shown below |
+| Baichuan 2 7B Chat | `baichuan` | Q2_K, Q3_K, Q6_K | 7 then apart (0.72 at 35); apart at once on the other (0.20 at 66), where llama.cpp without repacked weights gives ail-llm's 16 tokens; llama.cpp's 8-bit rounding, shown below |
 | CodeShell 7B | `codeshell` | Q2_K, Q3_K, Q6_K | 10 equal on both |
 | tiny, 3 layers | `glm4` | F32, IQ4_NL, IQ4_XS | 24 equal (before the fix: apart at once); IQ4_NL, IQ4_XS: all match |
 | tiny, 3 layers | `orion`, `plamo`, `seed_oss` | F32 | logits equal; 24 tokens equal on both |
@@ -366,6 +366,34 @@ gguf-py, run against llama.cpp the same way.
 Chat: EXAONE 4's template drops the system turn in llama.cpp (its `continue`); ail-llm
 renders what Jinja renders. XVERSE and Baichuan 2 files carry no template: `--chat`
 refuses them by name, where llama.cpp falls back to ChatML.
+
+Baichuan 2 and XVERSE 7B Q2_K: the tokens part through llama.cpp's rounding of the
+products' inputs, not a difference in the graph (2026-12-08, AIL 13ea0082). A batched
+float64 forward of the same file (the reference's dequantization, `gguf_ref.py`) was run at
+each first diverging step, once exact and once with every product's input rounded as ggml
+does on the CPU (Q8_K blocks of 256 for the K-quant weights, f16 queries, keys and values).
+Logit differences below are after removing the common shift (rms over the vocabulary).
+
+| step (llama.cpp's top two) | ail-llm | exact reference | rounded reference | llama.cpp | llama.cpp, no repack |
+|---|---|---|---|---|---|
+| Baichuan, France, token 7 (12577 over 2110) | -0.83 | -0.83 | +0.96 | +0.78 | +0.82 |
+| Baichuan, fibonacci, token 0 (3732 over 3027) | -0.93 | -0.93 | -0.53 | +0.21 | -0.50 |
+| XVERSE, fibonacci, token 8 (64 over 9044) | (9044) | -0.05 | +1.72 | +1.28 | +1.32 |
+
+ail-llm's logits (`--kv f64`) equal the exact reference's (max difference under 5e-4) at both Baichuan
+steps. At the France step llama.cpp's logits are 0.73 to 0.80 rms from the exact reference
+and 0.09 to 0.16 from the rounded one; the last token's hidden state is 23% (relative
+norm) from the exact one after layer 7 and 0.5% from the rounded one. The cause is the
+model's massive activations: the newline token's residual reaches 99 in layers 2 to 6 and
+layer 7's MLP (inputs up to 40 in a Q8_K block) cancels it, so 8-bit rounding of large
+terms leaves errors as large as what remains. llama.cpp is as sensitive itself: its
+repacked Q2_K kernels (`q2_K_8x8`, for `attn_q` and `attn_k`) sum in another order, the
+last-bit differences flip roundings downstream, and with repacking off
+(`use_extra_bufts = false`) llama.cpp picks 3027 at the fibonacci step and gives ail-llm's
+16 tokens; on the France prompt its two paths part at token 4 (gaps 0.16 and 0.03). On
+XVERSE the exact reference picks ail-llm's token at a near tie (0.05) and the rounded one
+llama.cpp's. ail-llm keeps its exact products; `--act 8` is not llama.cpp's rounding and
+does not reproduce it.
 
 ### Decoders (the dense lane)
 
