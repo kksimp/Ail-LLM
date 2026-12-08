@@ -1,0 +1,687 @@
+use std.gpu
+use std.gpu.decode as gdec
+use std.gpu.quant as gquant
+use std.time
+
+# Mixtures of experts on the GPU (`--gpu-moe exact`), on AIL's own kernels
+# only (std.gpu.quant: std.gpu.14 to 16, 23, 24), so the same code runs on
+# Metal, CUDA and Vulkan. Every expert tensor of every mixture layer (the
+# routed experts' gate, up and down, a shared expert's, GroveMoE's chunk
+# experts') goes to the device once, as the file's own blocks (`map_range`:
+# the file's pages on Metal, one copy elsewhere). A token's router runs on the
+# CPU as before; then the picked experts' gate and up products (and the shared
+# expert's) are one `run_all` of block kernel jobs over just those experts'
+# rows, the activation is the CPU's, and their down products a second
+# `run_all`. The kernels give the integer sums of each block, which equal the
+# CPU's `sums_*` (type.bytes.30, 34, 35) on every host; the CPU folds them
+# with the scales in the order of `grows`, `rows4k` and `rows16`, so every
+# product, and so every token, is the CPU's bit for bit. The heavy part, the
+# experts' weights times the inputs, is the device's; the fold reads one
+# integer a block and plane.
+#
+# Formats with block kernels: Q4_0, Q8_0, Q2_K to Q6_K. An expert tensor in
+# another format (Q5_0, MXFP4, IQ4_NL, F16 and the like: kksimp/ail#2270)
+# stays on the CPU, as does a Q6_K tensor under `--q6 fast`; the rest of the
+# layer still runs on the device.
+
+## One expert tensor on the device: `rows` rows of `rb` bytes (`nb` blocks,
+## super-blocks for the K-quants) of format `fmt`, as the file holds them from
+## byte `woff`.
+struct XTen
+    woff int
+    rows int
+    rb int
+    nb int
+    fmt int
+    w gpu.Buffer
+
+## The block kernel of `fmt` for `tw` lanes and its rows a thread (`gq_pipe`).
+struct XPipe
+    fmt int
+    tw int
+    rpt int
+    p gpu.Pipeline
+
+## The experts on the device (`use_gpu_moe`): the tensors, the kernels, and
+## the buffers a product reads and writes (`xin`: packed inputs, `outs`: the
+## block sums, one each for the products of one `run_all`).
+pub struct XMoe
+    dev gpu.Device
+    tens List[XTen]
+    pipes List[XPipe]
+    xin List[gpu.Buffer]
+    outs List[gpu.Buffer]
+    ## The fold of std.gpu.decode (std.gpu.11), where it has the CPU's
+    ## expression for a product (`xfold_mode`), with each packing's scales
+    ## and corrections (`sxb`, `cxb`) and each product's finished rows
+    ## (`fout`); `none` where it does not open or `AIL_LLM_XFOLD=cpu`.
+    ops gdec.Ops?
+    sxb List[gpu.Buffer]
+    cxb List[gpu.Buffer]
+    fout List[gpu.Buffer]
+    pub upload_ms int
+    pub upload_bytes int
+    ## The formats of the expert tensors left on the CPU, one entry each.
+    pub left List[str]
+
+fn xerr(e gpu.GpuError) Fail
+    Fail(msg: "{e}")
+
+## Whether a product of `q` can run on the device's block kernels: a GGUF
+## block format with kernels, not `--q6 fast`'s Q6_K or `--accel`.
+fn xfmt_ok(q QLin) bool
+    ok := q.fmt == FMT_Q4_0 or q.fmt == FMT_Q8_0 or is_kfmt(q.fmt)
+    ok and not (q.fmt == FMT_Q6_K and q.q6f and q.act8) and not q.accel
+
+## Bytes of a row of the GGUF-format `q` and its blocks a row.
+fn xrow_shape(q QLin)(int, int)
+    if is_kfmt(q.fmt)
+        nb := q.cols / 256
+        return (nb * kblock_bytes(q.fmt), nb)
+    nb := q.cols / GBLOCK
+    (nb * gblock_bytes(q.fmt), nb)
+
+## The sums a block gives a lane: 16 for Q6_K and Q3_K, 2 for the other
+## K-quants, 1 for Q4_0 and Q8_0.
+fn xper(fmt int) int
+    if fmt == FMT_Q6_K or fmt == FMT_Q3_K
+        return 16
+    if is_kfmt(fmt)
+        return 2
+    1
+
+## The expert tensors of mixture `mo`, whole: `(matrix, rows, rows of one
+## product)` for gate, up (one tensor with gate where fused), down, the shared
+## expert's three and the chunk experts' three.
+fn xmoe_tensors(mo Moe) List[(QLin, int, int)]
+    fused := mo.uoff > 0
+    mut out := [(mo.gate, if fused then mo.n * 2 * mo.ffn else mo.n * mo.ffn, mo.ffn)]
+    if not fused
+        out.push((mo.up, mo.n * mo.ffn, mo.ffn))
+    out.push((mo.down, mo.n * mo.dim, mo.dim))
+    for q in mo.sh
+        out.push((q, q.rows, q.rows))
+    for k, q in mo.ch.enumerate()
+        out.push((q, q.rows, if k == 2 then mo.dim else mo.ch_ffn))
+    out
+
+## Every mixture layer's expert tensors uploaded, with the kernels and the
+## buffers of the largest `run_all`.
+fn xmoe_open(m Model) XMoe ! Fail
+    dev := gpu.open() else err
+        return xerr(err)
+    t0 := time.mono_ns()
+    mut tens := List[XTen]()
+    mut pipes := List[XPipe]()
+    mut left := List[str]()
+    mut total := 0
+    mut most_used := 0
+    mut out_max := 4
+    mut in_max := 4
+    mut rows_max := 1
+    for l in m.layers
+        mo := l.moe else
+            continue
+        if mo.n == 0
+            continue
+        most_used = most_used.max(mo.used + mo.used.min(mo.ch_n) + 1)
+        for qr in xmoe_tensors(mo)
+            q, rows, prows := qr
+            if not xfmt_ok(q)
+                left.push(fmt_name(q.fmt))
+                continue
+            rb, nb := xrow_shape(q)
+            w := dev.map_range(m.d, q.woff, rows * rb) else err
+                return xerr(err)
+            tens.push(XTen(woff: q.woff, rows: rows, rb: rb, nb: nb, fmt: q.fmt, w: w))
+            total += rows * rb
+            # The sums of one product's rows in four lanes, and its inputs
+            # in four lanes.
+            out_max = out_max.max(4 * prows * nb * xper(q.fmt) * 4)
+            in_max = in_max.max(4 * q.cols)
+            rows_max = rows_max.max(prows)
+            for tw in [1, 4]
+                if not pipes.any(|p| p.fmt == q.fmt and p.tw == tw)
+                    pr := gq_pipe(dev, q.fmt, tw) else err
+                        return xerr(err)
+                    p, rpt := pr
+                    pipes.push(XPipe(fmt: q.fmt, tw: tw, rpt: rpt, p: p))
+    if tens.is_empty()
+        return Fail(msg: "no expert tensor is in a format with GPU kernels ({left.join(", ")})")
+    # Two products for each picked expert (gate and up), the shared expert's
+    # two, and the chunk experts' two each, for `XMOE_TOKENS` tokens.
+    slots := 2 * most_used * XMOE_TOKENS
+    mut xin := List[gpu.Buffer]()
+    mut outs := List[gpu.Buffer]()
+    mut sxb := List[gpu.Buffer]()
+    mut cxb := List[gpu.Buffer]()
+    mut fout := List[gpu.Buffer]()
+    ops := xops(dev)
+    for _i in 0..slots
+        xin.push(xbuf(dev, in_max)?)
+        outs.push(xbuf(dev, out_max)?)
+        if ops != none
+            # A scale and a correction a group of 16 or more inputs.
+            sxb.push(xbuf(dev, in_max / 8)?)
+            cxb.push(xbuf(dev, in_max / 8)?)
+            fout.push(xbuf(dev, 8 * rows_max)?)
+    XMoe(
+        dev: dev,
+        tens: tens,
+        pipes: pipes,
+        xin: xin,
+        outs: outs,
+        ops: ops,
+        sxb: sxb,
+        cxb: cxb,
+        fout: fout,
+        upload_ms: (time.mono_ns() - t0) / 1000000,
+        upload_bytes: total,
+        left: left,
+    )
+
+## The fold's ops on `dev`, `none` where they do not open or
+## `AIL_LLM_XFOLD=cpu` (every fold on the CPU, to compare).
+fn xops(dev gpu.Device) gdec.Ops?
+    if (env.get("AIL_LLM_XFOLD") else "") == "cpu"
+        return none
+    # `AIL_LLM_SOFT_F64=1`: the fold in software binary64 (std.gpu.22), the
+    # arithmetic Metal runs, on a Vulkan device with doubles (as gdev.ail).
+    if (env.get("AIL_LLM_SOFT_F64") else "") == "1"
+        dev.force_soft_f64()
+    o := gdec.open(dev) else
+        return none
+    o
+
+fn xbuf(dev gpu.Device, size int) gpu.Buffer ! Fail
+    b := dev.buffer(size) else err
+        return xerr(err)
+    b
+
+## The tokens of a pass whose products share a `run_all` (`xmoe_tokens`).
+XMOE_TOKENS := 4
+
+## The tensor on the device that holds the rows of `q`, -1 for none.
+fn xten_of(xm XMoe, q QLin) int
+    if not xfmt_ok(q)
+        return -1
+    for i, t in xm.tens.enumerate()
+        if t.fmt == q.fmt and q.woff >= t.woff and q.woff < t.woff + t.rows * t.rb
+            return i
+    -1
+
+## The block kernel job of rows `r0` to `r1 - 1` of `t` against `xt` (`tw`
+## lanes) into `out`.
+fn xjob(xm XMoe, t XTen, xt gpu.Buffer, out gpu.Buffer, r0 int, r1 int, tw int) gpu.Job
+    mut p := xm.pipes[0]
+    for c in xm.pipes
+        if c.fmt == t.fmt and c.tw == tw
+            p = c
+    gq_job_at(t.fmt, p.p, p.rpt, t.w, xt, out, t.nb, r0, r1, tw)
+
+## `gq_job` for rows `r0` to `r1 - 1`.
+fn gq_job_at(
+    fmt int,
+    p gpu.Pipeline,
+    rpt int,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    nb int,
+    r0 int,
+    r1 int,
+    tw int,
+) gpu.Job
+    if fmt == FMT_Q4_0
+        if rpt < 0
+            return gquant.q4_0_job(p, w, xt, out, nb, r0, r1, tw)
+        return gquant.q4_0_rows_job(p, w, xt, out, nb, r0, r1, tw, rpt)
+    if fmt == FMT_Q8_0
+        if rpt < 0
+            return gquant.q8_0_job(p, w, xt, out, nb, r0, r1, tw)
+        return gquant.q8_0_rows_job(p, w, xt, out, nb, r0, r1, tw, rpt)
+    if fmt == FMT_Q4_K
+        if rpt < 0
+            return gquant.q4_k_job(p, w, xt, out, nb, r0, r1, tw)
+        return gquant.q4_k_rows_job(p, w, xt, out, nb, r0, r1, tw, rpt)
+    if fmt == FMT_Q6_K
+        return gquant.q6_k_job(p, w, xt, out, nb, r0, r1, tw)
+    if fmt == FMT_Q5_K
+        return gquant.q5_k_job(p, w, xt, out, nb, r0, r1, tw)
+    if fmt == FMT_Q3_K
+        return gquant.q3_k_job(p, w, xt, out, nb, r0, r1, tw)
+    gquant.q2_k_job(p, w, xt, out, nb, r0, r1, tw)
+
+## Each of `ms` times its input `ins[xi[i]]`, plus its bias: the numbers
+## `matvec` gives each (`matvecs`, `matvecs_each`). The products whose
+## tensors are on the device are one `run_all` of block kernels, each input
+## packed once for the matrices that share it and its packing; the CPU folds
+## their sums and runs the others.
+fn xmoe_prods(
+    m Model,
+    xm XMoe,
+    ms List[QLin],
+    ins List[List[float]],
+    xi List[int],
+) List[List[float]]
+    n := ms.len()
+    if n > xm.outs.len()
+        # More products than buffers: in runs of as many as there are.
+        c := xm.outs.len()
+        mut all := List[List[float]]()
+        mut i := 0
+        while i < n
+            e := n.min(i + c)
+            all.extend(xmoe_prods(m, xm, ms[i..e], ins, xi[i..e]))
+            i = e
+        return all
+    ti := [xten_of(xm, q) for q in ms]
+    if ti.all(|t| t < 0)
+        return [matvec(m.d, ms[i], m.bf, ins[xi[i]]) for i in 0..n]
+    # The packings: `pk[i]` the one matrix `i` reads, `pm[j]` a matrix of
+    # packing `j`.
+    mut pk := List[int]()
+    mut pm := List[int]()
+    for i in 0..n
+        if ti[i] < 0
+            pk.push(-1)
+            continue
+        mut s := -1
+        for j in 0..pm.len()
+            if s < 0 and xi[pm[j]] == xi[i] and same_gpack(ms[pm[j]], ms[i])
+                s = j
+        if s < 0
+            s = pm.len()
+            pm.push(i)
+        pk.push(s)
+    packs := [gpack(ins[xi[pm[j]]], ms[pm[j]]) par for j in 0..pm.len()]
+    # The fold's mode of each product on the device, -1 to fold on the CPU.
+    fm := [
+        if ti[i] < 0 or xm.ops == none then -1 else xfold_mode(ms[i].fmt, packs[pk[i]].planes)
+        for i in 0..n
+    ]
+    for j in 0..pm.len()
+        p := packs[j]
+        xm.xin[j].put_range(0, p.xt, 0, p.xt.len())
+        if xm.ops != none
+            xm.sxb[j].write_f64(p.sx)
+            if p.cx.len() > 0
+                xm.cxb[j].write_f64(p.cx)
+    mut jobs := List[gpu.Job]()
+    for i in 0..n
+        if ti[i] >= 0
+            t := xm.tens[ti[i]]
+            r0 := (ms[i].woff - t.woff) / t.rb
+            tw := xlanes(packs[pk[i]])
+            jobs.push(xjob(xm, t, xm.xin[pk[i]], xm.outs[i], r0, r0 + ms[i].rows, tw))
+            if ops := xm.ops
+                if fm[i] >= 0
+                    jobs.push(xfold_job(ops, xm, t, i, pk[i], fm[i], r0, ms[i].rows, tw))
+    xm.dev.run_all(jobs) else err
+        io.eprint("--gpu-moe: {err}; this product runs on the CPU")
+        return [matvec(m.d, ms[i], m.bf, ins[xi[i]]) for i in 0..n]
+    sums := [
+        if ti[i] < 0 or fm[i] >= 0 then List[int]() else xsums(
+            ms[i],
+            xm.outs[i],
+            packs[pk[i]],
+            xm.tens[ti[i]].nb,
+        )
+        for i in 0..n
+    ]
+    folded := [if fm[i] < 0 then List[float]() else xm.fout[i].read_f64(ms[i].rows) for i in 0..n]
+    dev := [
+        if ti[i] < 0 then List[float]() elif fm[i]
+            >= 0 then add_bias(ms[i], folded[i]) else xfold_out(m, ms[i], sums[i], packs[pk[i]]) par
+        for i in 0..n
+    ]
+    [if ti[i] < 0 then matvec(m.d, ms[i], m.bf, ins[xi[i]]) else dev[i] for i in 0..n]
+
+## The mode of std.gpu.decode's fold (std.gpu.11) whose expression is the
+## CPU's for a product of format `fmt` with `planes` planes of inputs, -1
+## where it has none: Q4_0 and Q8_0 as `grows` folds them (mode 2 for three
+## planes, 3 for one), the K-quants with two sums a block as `rows4k` folds
+## one plane (mode 4). Three planes of a K-quant, and Q6_K and Q3_K, fold on
+## the CPU.
+fn xfold_mode(fmt int, planes int) int
+    if fmt == FMT_Q4_0 or fmt == FMT_Q8_0
+        return if planes == 1 then 3 else 2
+    if (fmt == FMT_Q4_K or fmt == FMT_Q5_K or fmt == FMT_Q2_K) and planes == 1
+        return 4
+    -1
+
+## The fold job of product `i` (rows `r0` to `r0 + rows - 1` of `t`, packing
+## `j`, `tw` lanes): the scales are read in place from the blocks on the
+## device, `d` (and `dmin`) at its half of each block.
+fn xfold_job(
+    ops gdec.Ops,
+    xm XMoe,
+    t XTen,
+    i int,
+    j int,
+    mode int,
+    r0 int,
+    rows int,
+    tw int,
+) gpu.Job
+    bh := t.rb / t.nb / 2
+    rh := t.rb / 2
+    dh := if t.fmt == FMT_Q2_K then (Q2K_BLOCK - 4) / 2 else 0
+    so := r0 * rh + dh
+    s := gdec.FoldScales(soff: so, srow: rh, sgrp: bh, boff: so + 1, brow: rh, bgrp: bh)
+    # Mode 4 reads `sumi` and `summs` of a block side by side: a stride of 2.
+    stride := if mode == 4 then 2 else tw
+    ops.fold(
+        xm.outs[i],
+        t.w,
+        t.w,
+        xm.sxb[j],
+        xm.cxb[j],
+        xm.cxb[j],
+        xm.fout[i],
+        rows,
+        t.nb,
+        stride,
+        1,
+        mode,
+        1,
+        s,
+        0,
+    )
+
+## The lanes of a packing's `xt`: one for the 8-bit mode, four for three
+## planes.
+fn xlanes(p GPack) int
+    if p.planes == 1 then 1 else 4
+
+## The block sums of the product of `q` against `p` from `out`.
+fn xsums(q QLin, out gpu.Buffer, p GPack, nb int) List[int]
+    out.read_sums(q.rows * nb * xper(q.fmt) * xlanes(p))
+
+## The finished rows of `q` from its block sums `s`, plus its bias.
+fn xfold_out(m Model, q QLin, s List[int], p GPack) List[float]
+    ys := xfold_rows(m.d, m.bf, q, s, p)
+    if q.bias.is_empty()
+        return ys
+    [ys[r] + q.bias[r] for r in 0..ys.len()]
+
+## The rows of `q` (in `d`) folded from its block sums `s`, as the CPU's
+## `gfmt_rows` folds them.
+fn xfold_rows(d bytes, bf List[float], q QLin, s List[int], p GPack) List[float]
+    tw := xlanes(p)
+    mut ys := List[float]()
+    if q.fmt == FMT_Q6_K or q.fmt == FMT_Q3_K
+        xfold16(mut ys, d, bf, q, s, p, tw)
+    elif is_kfmt(q.fmt)
+        xfold4k(mut ys, d, bf, q, s, p, tw)
+    else
+        xfold32(mut ys, d, bf, q, s, p, tw)
+    ys
+
+## `grows`' fold of Q4_0 and Q8_0 rows from the sums `s` (`tw` lanes, plane
+## `p` in lane `p`).
+fn xfold32(mut ys List[float], d bytes, bf List[float], q QLin, s List[int], p GPack, tw int)
+    bs := gblock_bytes(q.fmt)
+    nb := q.cols / GBLOCK
+    rb := nb * bs
+    for r in 0..q.rows
+        mut acc := 0.0
+        mut sat := q.woff + r * rb
+        base := r * nb * tw
+        if p.planes == 1
+            for g in 0..nb
+                acc += bf[d.u16_le(sat)] * (p.sx[g] * s[base + g].to_float() + p.cx[g])
+                sat += bs
+        else
+            for g in 0..nb
+                at := base + g * tw
+                sum := s[at] + 256 * s[at + 1] + 65536 * s[at + 2]
+                acc += bf[d.u16_le(sat)] * p.sx[g] * sum.to_float()
+                sat += bs
+        ys.push(acc)
+
+## `rows4k`' fold of Q4_K, Q5_K and Q2_K rows: each super-block's `sumi` and
+## `summs` times its `d` and `dmin`.
+fn xfold4k(mut ys List[float], d bytes, bf List[float], q QLin, s List[int], p GPack, tw int)
+    bs := kblock_bytes(q.fmt)
+    dat := if q.fmt == FMT_Q2_K then Q2K_BLOCK - 4 else 0
+    nsb := q.cols / Q4K_GROUP
+    rb := nsb * bs
+    for r in 0..q.rows
+        mut acc := 0.0
+        mut at := q.woff + r * rb + dat
+        base := r * nsb * 2 * tw
+        for sb in 0..nsb
+            i0 := base + 2 * sb * tw
+            i1 := i0 + tw
+            mut dot := s[i0]
+            mut mins := s[i1]
+            if p.planes == 3
+                dot += 256 * s[i0 + 1] + 65536 * s[i0 + 2]
+                mins += 256 * s[i1 + 1] + 65536 * s[i1 + 2]
+            acc += p.sx[sb]
+                * (bf[d.u16_le(at)] * dot.to_float() - bf[d.u16_le(at + 2)] * mins.to_float())
+            at += bs
+        ys.push(acc)
+
+## `rows16`' fold of Q6_K and Q3_K rows: 16 groups a super-block, two at a
+## time.
+fn xfold16(mut ys List[float], d bytes, bf List[float], q QLin, s List[int], p GPack, tw int)
+    q3 := q.fmt == FMT_Q3_K
+    bs := kblock_bytes(q.fmt)
+    nsb := q.cols / 256
+    rb := nsb * bs
+    mut sc := [0.0 for _i in 0..16]
+    for r in 0..q.rows
+        off := q.woff + r * rb
+        base := r * nsb * 16 * tw
+        mut acc := 0.0
+        mut g := 0
+        for sb in 0..nsb
+            bb := off + sb * bs
+            k16_scales(mut sc, d, q3, bb, bf[d.u16_le(bb + bs - 2)])
+            for j in 0..8
+                sa := sc[2 * j]
+                sb2 := sc[2 * j + 1]
+                ia := base + g * tw
+                ib := ia + tw
+                if p.planes == 1
+                    acc += sa * (p.sx[g] * s[ia].to_float() + p.cx[g])
+                    acc += sb2 * (p.sx[g + 1] * s[ib].to_float() + p.cx[g + 1])
+                else
+                    va := s[ia] + 256 * s[ia + 1] + 65536 * s[ia + 2]
+                    vb := s[ib] + 256 * s[ib + 1] + 65536 * s[ib + 2]
+                    acc += sa * p.sx[g] * va.to_float() + sb2 * p.sx[g + 1] * vb.to_float()
+                g += 2
+        ys.push(acc)
+
+## `matvecs` for the mixture's products: on the device with `--gpu-moe`.
+fn moe_mvs(m Model, ms List[QLin], x List[float]) List[List[float]]
+    if xm := m.xmoe
+        return xmoe_prods(m, xm, ms, [x], [0 for _i in 0..ms.len()])
+    matvecs(m.d, ms, m.bf, x)
+
+## `matvecs_each` for the mixture's products: on the device with `--gpu-moe`.
+fn moe_mvs_each(m Model, ms List[QLin], xs List[List[float]]) List[List[float]]
+    if xm := m.xmoe
+        return xmoe_prods(m, xm, ms, xs, [i for i in 0..ms.len()])
+    matvecs_each(m.d, ms, m.bf, xs)
+
+## The first mixture layer of `m`, or `none`.
+fn first_moe(m Model) Moe?
+    for l in m.layers
+        if mo := l.moe
+            if mo.n > 0
+                return mo
+    none
+
+## `--gpu-moe exact`: every mixture layer's experts on the GPU (`XMoe`), after
+## checking a made-up input through the first mixture layer against the CPU,
+## bit for bit. The line to print.
+pub fn use_gpu_moe(mut m Model, name str) str
+    if name != "exact"
+        return "--gpu-moe takes exact; the experts stay on the CPU"
+    mo := first_moe(m) else return "--gpu-moe: the model has no mixture-of-experts layers; nothing to put on the GPU"
+    xm := xmoe_open(m) else err
+        return "--gpu-moe: the experts stay on the CPU: {err.msg}"
+    x := probe_input(mo.dim)
+    want := moe_fwd(m, mo, x, x)
+    m.xmoe = xm
+    got := moe_fwd(m, mo, x, x)
+    if not same_bits(got, want)
+        m.xmoe = none
+        return "--gpu-moe: the GPU's numbers differ from the CPU's; the experts stay on the CPU"
+    fold := if xm.ops
+        == none then "the CPU folds the sums" else "Q4_0, Q8_0 and one-plane K-quant sums folded on the GPU"
+    cpu := if xm.left.is_empty() then "" else "; {xm.left.len()} tensors stay on the CPU (no kernels for {xm.left.join(", ")})"
+    "--gpu-moe exact on {xm.dev.name()} ({gpu_host(xm.dev)}): {xm.tens.len()} expert tensors, {xm.upload_bytes / 1048576} MiB, uploaded in {xm.upload_ms} ms, {fold}, the same bits as the CPU{cpu}"
+
+## `moe_fwd` of each of a pass's tokens (`h2` their normed inputs, `x0s`
+## their layer inputs) with the experts on the device: every token's gate and
+## up products in one `xmoe_prods`, then every token's down products in a
+## second, so a pass of `n` tokens waits for the device twice (or a few times,
+## `XMOE_TOKENS` tokens a `run_all`), not `2 n` times. Each product is the one
+## the token gives alone, so the bits are `moe_fwd`'s.
+fn xmoe_tokens(
+    m Model,
+    xm XMoe,
+    mo Moe,
+    h2 List[List[float]],
+    x0s List[List[float]],
+) List[List[float]]
+    n := h2.len()
+    mut picks := List[(List[int], List[float])]()
+    mut ms := List[QLin]()
+    mut ins := List[List[float]]()
+    mut xi := List[int]()
+    mut at := List[int]()
+    for t in 0..n
+        lg := router_logits(m, mo.router, if mo.router_raw then x0s[t] else h2[t])
+        ids, w := moe_pick(mo, lg)
+        picks.push((ids, w))
+        qs, xs := moe_gu(mo, ids, w, h2[t])
+        at.push(ms.len())
+        # Inputs that are the token's own `h2` share one packing.
+        base := ins.len()
+        ins.push(h2[t])
+        for i in 0..qs.len()
+            ms.push(qs[i])
+            if mo.weight_before and i < 2 * ids.len()
+                if i % 2 == 0
+                    ins.push(xs[i])
+                xi.push(ins.len() - 1)
+            else
+                xi.push(base)
+    at.push(ms.len())
+    gu := xmoe_prods(m, xm, ms, ins, xi)
+    mut ds := List[QLin]()
+    mut acts := List[List[float]]()
+    mut dat := List[int]()
+    for t in 0..n
+        ids, _w := picks[t]
+        qs, xs := moe_downs(mo, ids, gu[at[t]..at[t + 1]])
+        dat.push(ds.len())
+        ds.extend(qs)
+        acts.extend(xs)
+    dat.push(ds.len())
+    ys := xmoe_prods(m, xm, ds, acts, [i for i in 0..ds.len()])
+    mut out := List[List[float]]()
+    for t in 0..n
+        _ids, w := picks[t]
+        out.push(moe_sum(mo, w, ys[dat[t]..dat[t + 1]], h2[t]))
+    out
+
+## `ail-llm kernels FILE --gpu-moe exact`: the first mixture layer's MLP for a
+## made-up token, and for a pass of `XMOE_TOKENS` tokens, on the CPU and with
+## the experts on the device, best of `reps` each, and whether the bits agree.
+pub fn bench_xmoe(m Model, reps int) List[str]
+    mo := first_moe(m) else return ["mixture of experts on the GPU: the model has no mixture layers"]
+    xm := m.xmoe else return ["mixture of experts on the GPU: not on (see the line above)"]
+    mut cpu_m := m
+    cpu_m.xmoe = none
+    mut lines := List[str]()
+    for nt in [1, XMOE_TOKENS]
+        xs := [
+            [
+                (0.37 * (i + 101 * t).to_float()).sin() * (1.0 + (i % 7).to_float())
+                for i in 0..mo.dim
+            ]
+            for t in 0..nt
+        ]
+        mut tc := 1000000000000
+        mut tg := 1000000000000
+        mut want := List[List[float]]()
+        mut got := List[List[float]]()
+        for _r in 0..reps
+            t0 := time.mono_ns()
+            want = [moe_fwd(cpu_m, mo, x, x) for x in xs]
+            tc = tc.min(time.mono_ns() - t0)
+            t1 := time.mono_ns()
+            got = if nt == 1 then [moe_fwd(m, mo, xs[0], xs[0])] else xmoe_tokens(m, xm, mo, xs, xs)
+            tg = tg.min(time.mono_ns() - t1)
+        same := [t for t in 0..nt].all(|t| same_bits(got[t], want[t]))
+        lines.push("mixture layer MLP, {nt} token(s), {mo.used} of {mo.n} experts: CPU {tc / 1000} us, experts on the GPU {tg / 1000} us ({tc.to_float() / tg.max(1).to_float():.2}x); same bits: {if same then "yes" else "NO"}")
+    lines
+
+## A matrix of `rows` rows of `cols` in format `fmt` with made-up blocks, every
+## half-precision `d` and `dmin` set to a small finite number.
+fn xtest_matrix(fmt int, rows int, cols int)(bytes, QLin)
+    kf := is_kfmt(fmt)
+    bs := if kf then kblock_bytes(fmt) else gblock_bytes(fmt)
+    nb := if kf then cols / 256 else cols / GBLOCK
+    mut raw := [((k * 131 + k / 7 * 17 + fmt * 29) % 256).to_u8() for k in 0..rows * nb * bs]
+    dat := if fmt == FMT_Q6_K
+        or fmt == FMT_Q3_K then bs - 2 elif fmt == FMT_Q2_K then Q2K_BLOCK - 4 else 0
+    for b in 0..rows * nb
+        at := b * bs + dat
+        raw[at] = ((b * 37) % 256).to_u8()
+        raw[at + 1] = (0x20 + b % 8).to_u8()
+        if fmt == FMT_Q4_K or fmt == FMT_Q5_K or fmt == FMT_Q2_K
+            raw[at + 2] = ((b * 11) % 256).to_u8()
+            raw[at + 3] = (0x1c + b % 4).to_u8()
+    q := QLin(
+        woff: 0,
+        soff: 0,
+        boff: 0,
+        rows: rows,
+        cols: cols,
+        bits: if fmt == FMT_Q8_0 then 8 else 4,
+        group: ggroup(fmt),
+        bias: [],
+        accel: false,
+        act8: false,
+        act16: 0,
+        tasks: 0,
+        fmt: fmt,
+        aux: [],
+    )
+    (bytes.from_list(raw), q)
+
+## The folds of `xfold_out` from the block kernels' sums (the device's layout,
+## made here by the CPU's `block_*`) are the CPU's rows bit for bit, in every
+## format and both activation modes: what `--gpu-moe` reads back.
+@test fn xfold_equals_the_cpu_rows()
+    bf := f16_table()
+    for fmt in [FMT_Q4_0, FMT_Q8_0, FMT_Q4_K, FMT_Q5_K, FMT_Q6_K, FMT_Q3_K, FMT_Q2_K]
+        for act8 in [false, true]
+            d, q0 := xtest_matrix(fmt, 5, 512)
+            mut q := q0
+            q.act8 = act8
+            x := [(0.37 * i.to_float()).sin() * (1.0 + (i % 7).to_float()) for i in 0..512]
+            p := gpack(x, q)
+            want := matvec(d, q, bf, x)
+            kf := is_kfmt(fmt)
+            nb := if kf then 512 / 256 else 512 / GBLOCK
+            mut s := List[int]()
+            gk_call(
+                mut s,
+                d,
+                q,
+                p.xt,
+                nb,
+                if kf then kblock_bytes(fmt) else gblock_bytes(fmt),
+                0,
+                q.rows,
+            )
+            got := xfold_rows(d, bf, q, s, p)
+            assert(same_bits(got, want), "{fmt_name(fmt)} act8 {act8}")

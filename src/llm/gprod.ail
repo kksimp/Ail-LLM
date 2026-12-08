@@ -1,0 +1,605 @@
+use std.gpu
+use std.gpu.decode as gdec
+use std.gpu.quant as gquant
+use std.time
+
+# `--gpu-layers exact` for every architecture: each matrix product of a
+# token on the GPU through AIL's own integer kernels, the same bits as the
+# CPU, and the glue of the architecture (norms, attention, rotation,
+# activations, mixers, residuals) on the CPU as it is. A matrix that runs
+# here carries its device copy in `QLin.dv`, and `matvec` and `matvecs`
+# (quant.ail) take it, so every family's code puts its products on the GPU
+# with no change of its own.
+#
+# A product is the integer sums of AIL's kernel for the weights' format
+# (`block_u4i8` for 4-bit MLX, std.gpu.9; the GGUF kernels of std.gpu.quant,
+# std.gpu.14, 15 and 24), over the inputs packed on the CPU exactly as the
+# CPU packs them (`pack`), then the fold of each row in binary64 with the
+# CPU's expression:
+#
+# - on the device by `fold` of std.gpu.decode (std.gpu.11) where it has the
+#   format's expression: 4-bit MLX, Q4_0 and Q8_0 in both activation modes,
+#   and Q4_K, Q5_K and Q2_K in the 8-bit mode (`--act 8`);
+# - else on the CPU from the sums read back (`rows4k`'s and `rows16`'s
+#   loops): Q4_K, Q5_K and Q2_K with three digit planes, Q6_K and Q3_K.
+#
+# Other formats (F16, F32, BF16, Q4_1, Q5_1, MXFP4 and the in-place Q5_0
+# and IQ4 experts) and the 8-bit MLX matrices have no integer kernel on the
+# device and stay on the CPU; IQ4_NL, IQ4_XS, Q5_0 (two dimensions) and the
+# ternary formats are already Q8_0 or Q4_0 after loading, so they run here.
+# Each matrix is checked at load (a made-up input, every number) and the
+# model then checked over two tokens; anything that differs stays on the CPU.
+
+## How a product's rows are finished: `fold` on the device, or on the CPU
+## from the sums read back.
+FIN_DEV := 0
+FIN_CPU := 1
+
+## A GGUF matrix on the device: its blocks, the kernel, the sums, the
+## inputs and the fold's output.
+struct DGg
+    w gpu.Buffer
+    p gpu.Pipeline
+    rpt int
+    sums gpu.Buffer
+    din DIn
+    out gpu.Buffer
+    ## Blocks a row (the kernel's `nb`) and groups a row (the packing's
+    ## scales: `nb`, or 16 a block for Q6_K and Q3_K).
+    nb int
+    groups int
+    ## Sums a block and lane: 1 (Q4_0, Q8_0), 2 (Q4_K, Q5_K, Q2_K) or 16
+    ## (Q6_K, Q3_K).
+    per int
+    fin int
+    ## Rows a kernel run of a CPU fold (`FOLD_CHUNK`): the sums of a large
+    ## matrix (a head) are read back and folded a chunk at a time.
+    chunk int
+
+## A 4-bit MLX matrix on the device (gdev.ail's product).
+struct DMx
+    mat DMat
+    din DIn
+
+## One matrix on the device (`QLin.dv`), opened for one activation mode.
+pub struct DProd
+    g GDev
+    act8 bool
+    planes int
+    tw int
+    mlx DMx? = none
+    gg DGg? = none
+
+## Matrices put on the device and checked, and why the others were not.
+struct Attach
+    on int
+    off int
+    why List[str]
+    ms int
+
+## The device copy of `m` (its weights uploaded once), for its activation
+## mode. Fails where its format has no kernel here.
+fn dprod_open(g GDev, d bytes, m QLin) DProd ! Fail
+    if m.accel or m.act16 > 0 or m.q6f
+        return Fail(msg: "only the exact and the 8-bit activation modes run on the GPU")
+    if m.fmt == FMT_MLX
+        why := gpu_head_fits(m)
+        if why != ""
+            return Fail(msg: why)
+        mx := DMx(mat: dmat_open(g, d, [m], [[0]], m.act8)?, din: din_new(g, m.cols, m.group)?)
+        return DProd(
+            g: g,
+            act8: m.act8,
+            planes: if m.act8 then 1 else 3,
+            tw: if m.act8 then 1 else 4,
+            mlx: mx,
+        )
+    if is_dq(m.fmt)
+        return Fail(msg: "{fmt_name(m.fmt)} has no integer kernel")
+    kf := is_kfmt(m.fmt)
+    nb := if kf then m.cols / 256 else m.cols / GBLOCK
+    bs := if kf then kblock_bytes(m.fmt) else gblock_bytes(m.fmt)
+    if m.cols % (if kf then 256 else GBLOCK) != 0
+        return Fail(msg: "{m.cols} columns are not whole blocks")
+    planes := if m.act8 then 1 else 3
+    tw := if m.act8 then 1 else 4
+    per := gk_per(m.fmt)
+    # Q4_0 and Q8_0 fold on the device in both modes, the two-sum K formats
+    # in the 8-bit mode; the rest on the CPU.
+    dev_fold := not kf or (per == 2 and planes == 1)
+    pr := gq_pipe(g.dev, m.fmt, tw) else err
+        return gerr(err)
+    p, rpt := pr
+    w := g.dev.upload_range(d, m.woff, m.rows * nb * bs) else err
+        return gerr(err)
+    groups := if per == 16 then nb * 16 else nb
+    chunk := if dev_fold then m.rows else m.rows.min((FOLD_CHUNK / (nb * per * tw)).max(FOLD_ROWS))
+    gg := DGg(
+        w: w,
+        p: p,
+        rpt: rpt,
+        sums: buf(g.dev, 4 * chunk * nb * per * tw)?,
+        din: DIn(
+            xt: buf(g.dev, tw * m.cols)?,
+            sx: buf(g.dev, 8 * groups)?,
+            cx: buf(g.dev, 8 * groups)?,
+            xs: buf(g.dev, 8)?,
+        ),
+        out: buf(g.dev, 8 * m.rows)?,
+        nb: nb,
+        groups: groups,
+        per: per,
+        fin: if dev_fold then FIN_DEV else FIN_CPU,
+        chunk: chunk,
+    )
+    DProd(g: g, act8: m.act8, planes: planes, tw: tw, gg: gg)
+
+## Whether `m`'s device copy takes it as it is now (its activation mode may
+## have changed since it was opened).
+fn dprod_fits(dp DProd, m QLin) bool
+    dp.act8 == m.act8 and not m.accel and m.act16 == 0 and not m.q6f
+
+## The packed inputs of a GGUF product in the kernel's lanes: the three
+## digit planes and a zero lane, or the one 8-bit plane.
+fn gg_xt(pg GPack, n int) bytes
+    if pg.planes == 1
+        return pg.x0
+    zero := bytes.from_list([0.to_u8() for _i in 0..n])
+    pg.x0.concat(pg.x1).concat(pg.x2).concat(zero).block_i8(n)
+
+## The jobs of `m`'s product over `x` (packed and written here), and what
+## the CPU needs afterwards (`GPack` for a CPU fold).
+fn dprod_jobs(dp DProd, d bytes, m QLin, x List[float])(List[gpu.Job], GPack) ! Fail
+    g := dp.g
+    if mx := dp.mlx
+        p := planes_for(x, m)
+        din_write(mx.din, p, group_sums(x, m.group))
+        return (dmat_jobs(g, mx.mat, mx.din), no_gpack())
+    gg := dp.gg else
+        return Fail(msg: "no device matrix")
+    pg := pack(x, m).pg
+    n := x.len()
+    xt := gg_xt(pg, n)
+    gg.din.xt.put_range(0, xt, 0, xt.len())
+    mut jobs := [dp_job_at(m.fmt, gg, 0, gg.chunk, dp.tw)]
+    if gg.fin == FIN_DEV
+        gg.din.sx.write_f64(pg.sx)
+        if pg.planes == 1
+            gg.din.cx.write_f64(pg.cx)
+        jobs.push(gg_fold(g, gg, m, pg.planes, dp.tw))
+    (jobs, pg)
+
+## The device fold of a GGUF product (std.gpu.11): mode 2 or 3 for Q4_0
+## and Q8_0 (the block's scale is the half at its start), mode 4 for the
+## two sums of Q4_K, Q5_K and Q2_K in the 8-bit mode (`d` and `dmin` first
+## in the block, last in Q2_K's).
+fn gg_fold(g GDev, gg DGg, m QLin, planes int, tw int) gpu.Job
+    kf := is_kfmt(m.fmt)
+    hb := (if kf then kblock_bytes(m.fmt) else gblock_bytes(m.fmt)) / 2
+    at := if m.fmt == FMT_Q2_K then hb - 2 else 0
+    s := gdec.FoldScales(
+        soff: at,
+        srow: gg.nb * hb,
+        sgrp: hb,
+        boff: at + 1,
+        brow: gg.nb * hb,
+        bgrp: hb,
+    )
+    if kf
+        # The kernel's two sums a block are 2 apart with one lane.
+        return g.ops.fold(
+            gg.sums,
+            gg.w,
+            gg.w,
+            gg.din.sx,
+            gg.din.cx,
+            gg.din.xs,
+            gg.out,
+            m.rows,
+            gg.nb,
+            2,
+            1,
+            4,
+            1,
+            s,
+            0,
+        )
+    mode := if planes == 1 then 3 else 2
+    g.ops.fold(
+        gg.sums,
+        gg.w,
+        gg.w,
+        gg.din.sx,
+        gg.din.cx,
+        gg.din.xs,
+        gg.out,
+        m.rows,
+        gg.nb,
+        tw,
+        1,
+        mode,
+        1,
+        s,
+        0,
+    )
+
+## `m`'s rows after its jobs ran: read back, or folded here from the sums,
+## plus the bias.
+fn dprod_read(dp DProd, d bytes, m QLin, bf List[float], pg GPack) List[float]
+    if mx := dp.mlx
+        return dmat_read(mx.mat)
+    gg := dp.gg else
+        return []
+    if gg.fin == FIN_DEV
+        return add_bias(m, gg.out.read_f64(m.rows))
+    mut ys := List[float]()
+    mut r0 := 0
+    while r0 < m.rows
+        r1 := m.rows.min(r0 + gg.chunk)
+        if r0 > 0
+            # The first chunk ran with the other products' jobs.
+            dp.g.dev.run_all([dp_job_at(m.fmt, gg, r0, r1, dp.tw)]) else
+                return []
+        sums := gg.sums.read_sums((r1 - r0) * gg.nb * gg.per * dp.tw)
+        ys.extend(cpu_fold(d, m, bf, sums, gg.nb, dp.tw, pg, r0, r1))
+        r0 = r1
+    add_bias(m, ys)
+
+## Rows `r0` to `r1 - 1` of `gg`'s kernel, the sums from the start of its
+## buffer.
+fn dp_job_at(fmt int, gg DGg, r0 int, r1 int, tw int) gpu.Job
+    if fmt == FMT_Q4_0
+        if gg.rpt < 0
+            return gquant.q4_0_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+        return gquant.q4_0_rows_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw, gg.rpt)
+    if fmt == FMT_Q8_0
+        if gg.rpt < 0
+            return gquant.q8_0_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+        return gquant.q8_0_rows_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw, gg.rpt)
+    if fmt == FMT_Q4_K
+        if gg.rpt < 0
+            return gquant.q4_k_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+        return gquant.q4_k_rows_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw, gg.rpt)
+    if fmt == FMT_Q6_K
+        return gquant.q6_k_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+    if fmt == FMT_Q5_K
+        return gquant.q5_k_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+    if fmt == FMT_Q3_K
+        return gquant.q3_k_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+    gquant.q2_k_job(gg.p, gg.w, gg.din.xt, gg.sums, gg.nb, r0, r1, tw)
+
+## Rows a task of `cpu_fold`.
+FOLD_ROWS := 64
+
+## The 32-bit sums a chunk of a CPU fold reads back at most (8 MB).
+FOLD_CHUNK := 2097152
+
+## The CPU's fold of every row of `m` from the device's sums (`rows4k`'s
+## and `rows16`'s expressions, in their order), rows in parallel parts.
+fn cpu_fold(
+    d bytes,
+    m QLin,
+    bf List[float],
+    sums List[int],
+    nb int,
+    tw int,
+    pg GPack,
+    r0 int,
+    r1 int,
+) List[float]
+    n := (r1 - r0 + FOLD_ROWS - 1) / FOLD_ROWS
+    [
+        kfold_part(
+            d,
+            m,
+            bf,
+            sums,
+            nb,
+            tw,
+            pg,
+            r0,
+            r0 + i * FOLD_ROWS,
+            r1.min(r0 + (i + 1) * FOLD_ROWS),
+        ) par
+        for i in 0..n
+    ].flatten()
+
+fn kfold_part(
+    d bytes,
+    m QLin,
+    bf List[float],
+    sums List[int],
+    nb int,
+    tw int,
+    pg GPack,
+    r0 int,
+    a int,
+    b int,
+) List[float]
+    bs := kblock_bytes(m.fmt)
+    rb := nb * bs
+    mut ys := List[float]()
+    if gk_per(m.fmt) == 2
+        dat := if m.fmt == FMT_Q2_K then Q2K_BLOCK - 4 else 0
+        for r in a..b
+            mut acc := 0.0
+            mut at := m.woff + r * rb + dat
+            for sb in 0..nb
+                k := ((r - r0) * nb + sb) * 2 * tw
+                mut dot := sums[k]
+                mut mins := sums[k + tw]
+                if pg.planes == 3
+                    dot += 256 * sums[k + 1] + 65536 * sums[k + 2]
+                    mins += 256 * sums[k + tw + 1] + 65536 * sums[k + tw + 2]
+                acc += pg.sx[sb]
+                    * (bf[d.u16_le(at)] * dot.to_float() - bf[d.u16_le(at + 2)] * mins.to_float())
+                at += bs
+            ys.push(acc)
+        return ys
+    q3 := m.fmt == FMT_Q3_K
+    mut sc := [0.0 for _i in 0..16]
+    for r in a..b
+        off := m.woff + r * rb
+        mut acc := 0.0
+        mut g := 0
+        for sb in 0..nb
+            base := off + sb * bs
+            k16_scales(mut sc, d, q3, base, bf[d.u16_le(base + bs - 2)])
+            for j in 0..8
+                sa := sc[2 * j]
+                sb2 := sc[2 * j + 1]
+                ka := ((r - r0) * nb * 16 + g) * tw
+                kb := ka + tw
+                if pg.planes == 1
+                    acc += sa * (pg.sx[g] * sums[ka].to_float() + pg.cx[g])
+                    acc += sb2 * (pg.sx[g + 1] * sums[kb].to_float() + pg.cx[g + 1])
+                else
+                    va := sums[ka] + 256 * sums[ka + 1] + 65536 * sums[ka + 2]
+                    vb := sums[kb] + 256 * sums[kb + 1] + 65536 * sums[kb + 2]
+                    acc += sa * pg.sx[g] * va.to_float() + sb2 * pg.sx[g + 1] * vb.to_float()
+                g += 2
+        ys.push(acc)
+    ys
+
+## Each of `ms` times `x` on the device in one `run_all`, or `none` when
+## one of them cannot (no device copy, another activation mode, a device
+## failure): the caller then runs them on the CPU, with the same numbers.
+pub fn dprods(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[float]]?
+    mut jobs := List[gpu.Job]()
+    mut pgs := List[GPack]()
+    mut dps := List[DProd]()
+    for m in ms
+        dp := m.dv else
+            return none
+        if not dprod_fits(dp, m)
+            return none
+        r := dprod_jobs(dp, d, m, x) else
+            return none
+        js, pg := r
+        jobs.extend(js)
+        pgs.push(pg)
+        dps.push(dp)
+    dps[0].g.dev.run_all(jobs) else
+        return none
+    [dprod_read(dps[i], d, ms[i], bf, pgs[i]) for i in 0..ms.len()]
+
+## Whether every one of `ms` has a device copy.
+pub fn all_dv(ms List[QLin]) bool
+    ms.all(|q| q.dv != none)
+
+## `q` with its device copy, where it opens and gives the CPU's numbers for
+## a made-up input; else `q` as it is, and the reason counted in `at`.
+fn attach(g GDev, d bytes, bf List[float], q QLin, mut at Attach) QLin
+    at.ms += 1
+    if q.rows == 0 or q.cols == 0
+        return q
+    dp := dprod_open(g, d, q) else err
+        at.off += 1
+        if not at.why.contains(err.msg)
+            at.why.push(err.msg)
+        return q
+    mut on := q
+    on.dv = dp
+    x := probe_input(q.cols)
+    want := matvec(d, q, bf, x)
+    got := dprods(d, [on], bf, x) else
+        at.off += 1
+        at.why.push("a device run failed")
+        return q
+    if not same_bits(got[0], want)
+        at.off += 1
+        why := "{fmt_name(q.fmt)} products differ from the CPU's"
+        if not at.why.contains(why)
+            at.why.push(why)
+        return q
+    at.on += 1
+    on
+
+fn attach_all(g GDev, d bytes, bf List[float], qs List[QLin], mut at Attach) List[QLin]
+    [attach(g, d, bf, q, mut at) for q in qs]
+
+## Every matrix of layer `l` that a token's step multiplies through
+## `matvec` or `matvecs`, given its device copy: the attention's (or latent
+## attention's, a mixer's) and the dense MLP's. A mixture's experts are left
+## to their own paths (moe.ail).
+fn attach_layer(g GDev, d bytes, bf List[float], l Layer, mut at Attach) Layer
+    mut o := l
+    mixer := is_rec(l) or has_ssm(l)
+    if a := l.mla
+        mut a2 := a
+        a2.q = attach_all(g, d, bf, a.q, mut at)
+        a2.kv_a = attach(g, d, bf, a.kv_a, mut at)
+        if a.k_b.is_empty()
+            a2.kv_b = attach(g, d, bf, a.kv_b, mut at)
+        o.mla = a2
+    elif s := l.ssm
+        mut s2 := s
+        s2.inp = attach(g, d, bf, s.inp, mut at)
+        s2.xproj = attach(g, d, bf, s.xproj, mut at)
+        s2.dt = attach(g, d, bf, s.dt, mut at)
+        s2.out = attach(g, d, bf, s.out, mut at)
+        o.ssm = s2
+    elif not mixer
+        o.q = attach(g, d, bf, l.q, mut at)
+        o.k = attach(g, d, bf, l.k, mut at)
+        o.v = attach(g, d, bf, l.v, mut at)
+    if not mixer or l.conv != none or l.gdn != none
+        o.o = attach(g, d, bf, l.o, mut at)
+    if l.conv != none or l.gdn != none
+        o.q = attach(g, d, bf, l.q, mut at)
+        if l.gdn != none
+            o.k = attach(g, d, bf, l.k, mut at)
+            o.v = attach(g, d, bf, l.v, mut at)
+    o.att_gate = attach_all(g, d, bf, l.att_gate, mut at)
+    if l.moe == none and has_mlp(l)
+        o.up = attach(g, d, bf, l.up, mut at)
+        o.down = attach(g, d, bf, l.down, mut at)
+        if l.gated
+            o.gate = attach(g, d, bf, l.gate, mut at)
+    o
+
+## Whether layer `l` has a dense MLP (a mixer of Mamba has none).
+fn has_mlp(l Layer) bool
+    if s := l.ssm
+        return s.mlp
+    l.up.rows > 0 and l.down.rows > 0
+
+## Turns on `--gpu-layers exact` for any architecture: every product of a
+## token's layers on the GPU (`attach_layer`), then two made-up tokens fed
+## to the device and to the CPU, each on a fresh cache, every number of the
+## hidden states compared. The text says what happened.
+fn use_gpu_products(mut m Model) str
+    if m.rwkv != none
+        return "--gpu-layers: the layers stay on the CPU: RWKV's products run in passes (rwkv.ail)"
+    g := gdev_open(m.bf) else err
+        return "--gpu-layers: the layers stay on the CPU: {err.msg}"
+    t0 := time.mono_ns()
+    cpu := m
+    mut at := Attach(on: 0, off: 0, why: [], ms: 0)
+    mut ls := List[Layer]()
+    for l in m.layers
+        ls.push(attach_layer(g, m.d, m.bf, l, mut at))
+    m.layers = ls
+    if g4 := m.g4
+        mut g2 := g4
+        g2.pl_proj = attach(g, m.d, m.bf, g4.pl_proj, mut at)
+        g2.layers = [attach_g4(g, m.d, m.bf, x, mut at) for x in g4.layers]
+        m.g4 = g2
+    if g3 := m.g3n
+        mut g2 := g3
+        g2.pl_proj = attach(g, m.d, m.bf, g3.pl_proj, mut at)
+        g2.up = attach_all(g, m.d, m.bf, g3.up, mut at)
+        g2.unembd = attach_all(g, m.d, m.bf, g3.unembd, mut at)
+        g2.layers = [attach_g3n(g, m.d, m.bf, x, mut at) for x in g3.layers]
+        m.g3n = g2
+    ms := (time.mono_ns() - t0) / 1000000
+    if at.on == 0
+        m = cpu
+        why := if at.why.is_empty() then "no matrix runs there" else at.why.join("; ")
+        return "--gpu-layers: the layers stay on the CPU: {why}"
+    mut cc := new_cache(cpu)
+    mut cg := new_cache(m)
+    for tok in [1, 2]
+        want := cpu_step_hidden(cpu, mut cc, tok)
+        got := cpu_step_hidden(m, mut cg, tok)
+        if not same_bits(got, want)
+            m = cpu
+            return "--gpu-layers: the GPU's numbers differ from the CPU's; the layers stay on the CPU"
+    mut text := "--gpu-layers exact on {gdev_name(g)}: {at.on} of {at.ms} matrices' products on the GPU (uploaded and checked in {ms} ms), the rest of each layer on the CPU; the same bits as the CPU"
+    if at.off > 0
+        why := at.why.join("; ")
+        text = "{text}; {at.off} stay on the CPU ({why})"
+    text
+
+fn attach_g4(g GDev, d bytes, bf List[float], x G4Layer, mut at Attach) G4Layer
+    mut o := x
+    o.inp_gate = attach(g, d, bf, x.inp_gate, mut at)
+    o.proj = attach(g, d, bf, x.proj, mut at)
+    o
+
+fn attach_g3n(g GDev, d bytes, bf List[float], x G3nLayer, mut at Attach) G3nLayer
+    mut o := x
+    o.router = attach(g, d, bf, x.router, mut at)
+    o.laurel_l = attach(g, d, bf, x.laurel_l, mut at)
+    o.laurel_r = attach(g, d, bf, x.laurel_r, mut at)
+    o.inp_gate = attach(g, d, bf, x.inp_gate, mut at)
+    o.proj = attach(g, d, bf, x.proj, mut at)
+    o
+
+## `--gpu-head exact` (or `greedy`) for a head that is not a 4-bit MLX
+## matrix: its product through `attach` (every logit, the CPU's bits).
+fn use_head_product(mut m Model) str
+    g := gdev_open(m.bf) else err
+        return "--gpu-head: the head stays on the CPU: {err.msg}"
+    mut at := Attach(on: 0, off: 0, why: [], ms: 0)
+    h := attach(g, m.d, m.bf, m.head, mut at)
+    if at.on == 0
+        return "--gpu-head: the head stays on the CPU: {at.why.join("; ")}"
+    m.head = h
+    "--gpu-head exact on {gdev_name(g)} (AIL's kernels, {fmt_name(h.fmt)}): every logit, the same bits as the CPU"
+
+## A GGUF block matrix of `rows` rows and `cols` columns in `fmt`, made-up
+## weights with sane scales, as a `QLin` over its bytes.
+fn test_gmat(fmt int, rows int, cols int, act8 bool, seed int)(bytes, QLin)
+    kf := is_kfmt(fmt)
+    nb := if kf then cols / 256 else cols / GBLOCK
+    mut d := b""
+    if kf
+        d = test_kblocks(fmt, rows * nb, seed)
+    else
+        bs := gblock_bytes(fmt)
+        mut raw := List[u8]()
+        mut s := seed
+        for b in 0..rows * nb
+            raw.push(0.to_u8())
+            raw.push((0x2c + b % 8).to_u8())
+            for _k in 0..bs - 2
+                s = (s * 1103515245 + 12345) % 2147483648
+                raw.push(((s >> 16) & 255).to_u8())
+        d = bytes.from_list(raw)
+    mut q := test_glin(0, rows, cols, fmt, if act8 then 1 else 0, 0)
+    (d, q)
+
+## The device products of every GGUF block format, in both activation
+## modes, against `matvec`, bit for bit, and a bias; without a GPU only
+## that the reason is given.
+@needs(fs) @test fn dprod_matches_matvec()
+    bf := f16_table()
+    g := gdev_open(bf) else err
+        assert(err.msg.len() > 0)
+        return
+    for fmt in [FMT_Q4_0, FMT_Q8_0, FMT_Q4_K, FMT_Q5_K, FMT_Q2_K, FMT_Q6_K, FMT_Q3_K]
+        for act8 in [false, true]
+            d, q0 := test_gmat(fmt, 37, 512, act8, 11 + fmt)
+            mut q := q0
+            q.bias = [0.25 * (r % 5).to_float() for r in 0..37]
+            dp := dprod_open(g, d, q) else err
+                print("{fmt_name(fmt)}: {err.msg}")
+                assert(false)
+                return
+            mut on := q
+            on.dv = dp
+            for t in 0..2
+                x := [
+                    (1.3 * c.to_float() + 0.7 * t.to_float()).sin() * (1.0 + (c % 5).to_float())
+                    for c in 0..512
+                ]
+                want := matvec(d, q, bf, x)
+                got := matvec(d, on, bf, x)
+                assert(same_bits(got, want))
+    # A 4-bit MLX matrix through the same hook.
+    d4, m4 := test_layer(37, 128, 4)
+    bf2 := bf16_table()
+    for act8 in [false, true]
+        mut q := m4
+        q.act8 = act8
+        g2 := gdev_open(bf2) else
+            return
+        dp := dprod_open(g2, d4, q) else err
+            print("mlx: {err.msg}")
+            assert(false)
+            return
+        mut on := q
+        on.dv = dp
+        x := [(0.9 * c.to_float()).cos() * (1.0 + (c % 3).to_float()) for c in 0..128]
+        assert(same_bits(matvec(d4, on, bf2, x), matvec(d4, q, bf2, x)))
