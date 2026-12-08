@@ -1,0 +1,157 @@
+# How a one-token product's rows are cut into the tasks of its parallel
+# region (`products_1`, `gmixed_matvecs`, `gmlp`) where a task is a run of a
+# worker (`QLin.tasks` below 0). The AIL runtime hands a region's tasks out in
+# order, each to the thread that is free first, and the main thread waits at
+# the region's end for the last one. With one run a worker of equal rows
+# (`task_rows`, `AIL_LLM_SPLIT=old`) the region lasts as long as its slowest
+# run: one that started late (the main thread starts its run at once, a
+# worker when it sees the region), one on a slower or busier core, or one
+# with more bytes (a stack of a Q4_K query and key and a Q6_K value). Here
+# the runs are cut by bytes, not rows, and in rounds of shrinking runs
+# (guided self-scheduling): round `k` of `r` holds `2^(r - 1 - k) / (2^r -
+# 1)` of the bytes in one run a worker, so a thread that finished its first
+# run early takes the small ones at the end, and the region ends within about
+# one small run of its even split. Only the time changes: a row's number
+# never depends on its task.
+
+## The smallest run the rounds keep, in bytes of weights: below it a task
+## costs more to hand out than the balance it buys (`AIL_LLM_SPLIT_MIN`).
+SPLIT_MIN := 65536
+
+## The most rounds a region is cut into: the runtime hands out at most four
+## chunks a worker as single tasks (it pairs them past that).
+SPLIT_ROUNDS_MAX := 4
+
+## `AIL_LLM_SPLIT`: -1 for `old` (`task_rows`' equal runs of rows, the
+## split before this file), `even` 1 (one run a worker, equal bytes), `gN`
+## N rounds (1 to `SPLIT_ROUNDS_MAX`), else 0 (the default: as many rounds as
+## keep the smallest run at `split_min` bytes and one unit or more).
+fn split_mode() int
+    s := env.get("AIL_LLM_SPLIT") else ""
+    if s == "old"
+        return -1
+    if s == "even"
+        return 1
+    if s.starts_with("g") and s.len() > 1
+        n := s.chars()[1..].join("").to_int() else 0
+        return n.max(0).min(SPLIT_ROUNDS_MAX)
+    0
+
+## `SPLIT_MIN`, or `AIL_LLM_SPLIT_MIN` bytes.
+fn split_min() int
+    (env.get("AIL_LLM_SPLIT_MIN") else "").to_int() else SPLIT_MIN
+
+## The workers a product of `m` is split for: `task.threads()`, or with
+## `tasks` below -1 the `-tasks - 1` of `set_workers` (as `task_rows`).
+fn split_workers(m QLin) int
+    if m.tasks < -1 then -m.tasks - 1 else task.threads().max(1)
+
+## The bytes of one row of `m`'s weights (the cost a row stands for).
+fn row_bytes(m QLin) int
+    if is_kfmt(m.fmt)
+        return m.cols / 256 * kblock_bytes(m.fmt)
+    if m.fmt == FMT_Q4_0 or m.fmt == FMT_Q8_0
+        return m.cols / GBLOCK * gblock_bytes(m.fmt)
+    if is_dq(m.fmt)
+        return dq_row_bytes(m.fmt, m.cols)
+    m.cols * m.bits / 8 + 4 * (m.cols / m.group.max(1))
+
+## The task bounds of the rows of `ms` stacked, `total` of them: task `i`
+## takes rows `cuts[i]` to `cuts[i + 1] - 1`. `task_rows`' equal runs where
+## a task is a number of rows (`tasks` 0 or more), with `AIL_LLM_SPLIT=old`
+## or on one thread; else `split_cuts` by bytes, in runs of whole quads of
+## rows (the kernels take four rows a call).
+fn task_cuts(ms List[QLin], total int) List[int]
+    m0 := ms[0]
+    mode := if m0.tasks < 0 then split_mode() else -1
+    w := split_workers(m0)
+    if mode < 0 or w < 2
+        rs := task_rows(m0, total)
+        steps := (total + rs - 1) / rs
+        return [i * rs for i in 0..steps].concat([total])
+    split_cuts([m.rows for m in ms], [row_bytes(m) for m in ms], 4, w, mode)
+
+## The bounds of `w` workers' tasks over segments of `rows[i]` rows of
+## `costs[i]` bytes each, in units of `gran` rows: `rounds` rounds of one
+## run a worker (0: as many as `split_min` and the units allow, at most
+## `SPLIT_ROUNDS_MAX`), round `k`'s runs each `2^(rounds - 1 - k)` parts of
+## `w * (2^rounds - 1)` of the bytes. A bound is the nearest unit to where
+## its share of the bytes ends; a run that rounds to nothing is dropped.
+fn split_cuts(rows List[int], costs List[int], gran int, w int, rounds int) List[int]
+    mut total := 0
+    mut all := 0
+    for i in 0..rows.len()
+        total += rows[i]
+        all += rows[i] * costs[i]
+    mut r := rounds
+    if r == 0
+        r = 1
+        mn := split_min()
+        units := total / gran
+        while r < SPLIT_ROUNDS_MAX
+            parts := w * ((1 << (r + 1)) - 1)
+            if all / parts < mn or units < parts
+                break
+            r += 1
+    den := w * ((1 << r) - 1)
+    mut cuts := [0]
+    mut num := 0
+    for k in 0..r
+        wt := 1 << (r - 1 - k)
+        for _j in 0..w
+            num += wt
+            at := if num >= den then total else cost_row(rows, costs, all * num / den, gran, total)
+            if at > cuts[cuts.len() - 1]
+                cuts.push(at)
+    if cuts[cuts.len() - 1] != total
+        cuts.push(total)
+    cuts
+
+## The stacked row, to the nearest multiple of `gran` (at most `total`), where
+## `c` bytes of the segments `rows` (rows of `costs` bytes) end.
+fn cost_row(rows List[int], costs List[int], c int, gran int, total int) int
+    mut base := 0
+    mut cum := 0
+    for i in 0..rows.len()
+        seg := rows[i] * costs[i]
+        if c < cum + seg
+            x := base + (c - cum) / costs[i].max(1)
+            return ((x + gran / 2) / gran * gran).min(total)
+        base += rows[i]
+        cum += seg
+    total
+
+## The task bounds of `gmlp`: `old` (`task_rows`' equal runs) where a task
+## of `m`'s products is a number of rows, with `AIL_LLM_SPLIT=old` or on one
+## thread; else `split_cuts` of `n` rows of `cost` bytes each in units of
+## `gran` rows.
+fn split_rows(m QLin, n int, cost int, gran int, old List[int]) List[int]
+    mode := if m.tasks < 0 then split_mode() else -1
+    w := split_workers(m)
+    if mode < 0 or w < 2
+        return old
+    split_cuts([n], [cost], gran, w, mode)
+
+@test fn split_cuts_cover_rows_in_order()
+    for w in [2, 3, 4, 8, 16]
+        for r in 0..SPLIT_ROUNDS_MAX + 1
+            for rows in [[1536], [1536, 256, 256], [151936], [8], [36, 4]]
+                costs := [864 + 396 * (i % 2) for i in 0..rows.len()]
+                c := split_cuts(rows, costs, 4, w, r)
+                mut total := 0
+                for n in rows
+                    total += n
+                assert_eq(c[0], 0)
+                assert_eq(c[c.len() - 1], total)
+                for i in 1..c.len()
+                    assert(c[i] > c[i - 1])
+                    assert(c[i] % 4 == 0 or c[i] == total)
+                assert(c.len() - 1 <= w * r.max(SPLIT_ROUNDS_MAX))
+
+@test fn split_cuts_balance_bytes()
+    # A Q4_K query and key and a Q6_K value stacked: the even split by bytes
+    # gives the value's run fewer rows.
+    c := split_cuts([1536, 256, 256], [864, 864, 1260], 4, 4, 1)
+    assert_eq(c, [0, 540, 1084, 1624, 2048])
+    # Rounds: 4 runs of 2/12 then 4 of 1/12 of 1536 equal rows.
+    assert_eq(split_cuts([1536], [864], 4, 4, 2), [0, 256, 512, 768, 1024, 1152, 1280, 1408, 1536])

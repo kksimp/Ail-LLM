@@ -641,7 +641,12 @@ region (needs `w` or 512: with 128-row tasks it is slower); passes of several to
 always do (`mlp_k`, 128 rows of gate and of up a task). Where AIL's fused kernels run
 (`bytes.rows_fused()`: x86-64 with AVX-VNNI, ARM64 with `sdot`; `AIL_ROWS4=0` turns them
 off) `w` and the fused region are the default (`AIL_LLM_TASKS=0`, `AIL_LLM_FUSE=0` turn
-them off), else 128-row tasks and no fused region. `AIL_LLM_FUSE_PARTS=1` packs down's
+them off), else 128-row tasks and no fused region. With `w` a one-token product (and the
+fused GGUF MLP's gate and up) is cut by bytes of weights, not rows, in rounds of shrinking
+runs, one run a worker each round, so a thread that started late or runs slower takes the
+small runs at the end (src/llm/split.ail): `AIL_LLM_SPLIT=old` gives the equal runs of rows
+before it, `even` one run a worker of equal bytes, `gN` N rounds (1 to 4); by default as
+many as keep the smallest run at `AIL_LLM_SPLIT_MIN` bytes (65536). `AIL_LLM_FUSE_PARTS=1` packs down's
 input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
 tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_TIME_PROMPT=1`
