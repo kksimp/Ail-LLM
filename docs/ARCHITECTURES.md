@@ -12,7 +12,8 @@ BF16, Q4_1, Q5_1 and MXFP4 matrices stay on the CPU, and a mixture's experts too
 `--gpu-moe exact` puts them on the GPU (below, "Mixtures of experts on the GPU"), with the same
 bits as the CPU. `--gpu-head exact` takes the same product for any head of a kernel format.
 `--gpu-token stdf` and `stdh` run the dense families of a GGUF file of Q4_K and Q6_K matrices
-as a whole token on the GPU (see [On the GPU](#on-the-gpu)). Beyond those, the whole-token GPU
+as a whole token on the GPU (see [On the GPU](#on-the-gpu)). The recurrent and hybrid families' state updates (RWKV's too) also run on the GPU with
+`--gpu-layers exact` (below, "On the GPU: the recurrent layers"). Beyond those, the whole-token GPU
 and Neural Engine options refuse other architectures with a note. The encoders (`embed`) and
 T5 put their Q8_0 and Q4_0 products on the GPU with `--gpu-layers exact`, the CPU's bits
 (below, [USAGE.md](USAGE.md#embeddings)). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
@@ -258,6 +259,37 @@ same weights written out as F32 (`llama-quantize --allow-requantize`) every toke
 | Granite 4.0 H 350M (ibm-granite/granite-4.0-h-350m-GGUF) | `granitehybrid` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
 | Falcon-H1 0.5B Instruct (ggml-org/Falcon-H1-0.5B-Instruct-Q8_0-GGUF) | `falcon-h1` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on 4 prompts |
 | Jamba 900M v0.13 (bartowski/pszemraj_jamba-900M-v0.13-KIx2-GGUF) | `jamba` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
+
+### On the GPU: the recurrent layers
+
+`--gpu-layers exact` on these models runs each recurrent layer's state update on the GPU
+(`src/llm/grec.ail`, [USAGE.md](USAGE.md)): Mamba's and Mamba 2's convolution, selective scan,
+gate and grouped norm (`mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`), LFM2's short
+convolution (`lfm2`, `lfm2moe`), the gated delta net's convolution, L2 norms, delta rule and
+gated norm (`qwen3next`, `qwen35`) and RWKV's wkv (`rwkv6`, `rwkv7`, `arwkv7`), each layer's
+state kept on the device between tokens, in software binary64 with the CPU's bits. The
+products go through the generic GPU products (`gprod.ail`), RWKV's excepted, which stay on the CPU.
+Checked on the cloud x86-64 box with Mesa's lavapipe (Vulkan on the CPU, `AIL_GPU=vulkan`):
+32 greedy tokens of two prompts ("The capital of France is", "def fibonacci(n):") with and
+without the option, drafts on (passes of up to 4 tokens and their rewinds); `tools/check.py`
+with `CHECK_EXTRA="--gpu-layers exact"` against the NumPy reference; `tools/trace.py` with
+`--serve-arg --gpu-layers --serve-arg exact` (the engine's prefix reuse against fresh CPU runs).
+
+| model | architecture | weights | GPU tokens equal the CPU's | `check.py` with the option |
+|---|---|---|---|---|
+| Mamba 130M | `mamba` | F16 | yes, 2 prompts | - |
+| Mamba 2 130M | `mamba2` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
+| Granite 4.0 H 350M | `granitehybrid` | Q8_0 | yes, 2 prompts | all match |
+| Falcon-H1 0.5B Instruct | `falcon-h1` | Q8_0 | yes, 2 prompts | - |
+| Jamba 900M v0.13 | `jamba` | Q8_0 | yes, 2 prompts | - |
+| RWKV 7 G1 0.1B | `rwkv7` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
+| RWKV 6 World 1.6B | `rwkv6` | Q8_0 | yes, 2 prompts | - |
+| ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, 1 prompt (16 tokens) | - |
+| LFM2 350M | `lfm2` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
+| Qwen 3.5 0.8B | `qwen35` | Q8_0 | yes, 2 prompts | all match |
+
+Not checked on the GPU: `qwen3next` (its layout of the delta net's projections differs from
+Qwen 3.5's; the 70M conversion failed with this llama.cpp) and `lfm2moe`.
 
 ### Hybrids (LFM2, Qwen3-Next)
 

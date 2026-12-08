@@ -105,9 +105,14 @@ pub struct RwkvLayerState
     ffn List[float]
     s List[float]
 
-## Every layer's state after some position.
+## Every layer's state after some position. On the GPU (grec.ail) the
+## layers' `s` are empty and the wkv matrices are in slot `slot` of `pool`
+## as version `ver`; -1 for a state held here.
 pub struct RwkvState
     layers List[RwkvLayerState]
+    slot int = -1
+    ver int = 0
+    pool ref SsPool? = none
 
 ## Whether `m` runs through this file.
 pub fn has_rwkv(m Model) bool
@@ -310,12 +315,19 @@ fn rwkv_now(c Cache, r Rwkv, dim int) RwkvState
 ## (the last `RWKV_KEEP` positions, or none at all), else the last
 ## checkpoint before it (every `RWKV_EVERY` positions), else 0.
 pub fn rwkv_reach(c Cache, n int) int
-    if c.rwkv.is_empty() or n == 0 or n >= c.pos or n >= c.rwkv_at
+    if c.rwkv.is_empty() or n == 0
+        return n
+    # A state the GPU no longer holds (grec.ail) is passed over.
+    if n >= c.pos and rwkv_held(c.rwkv[c.rwkv.len() - 1])
+        return n
+    if n >= c.rwkv_at and n < c.pos and rwkv_held(c.rwkv[n - c.rwkv_at])
         return n
     # Else the last checkpoint at or before `n` (`Cache.rwkv_cp`).
-    p := n / RWKV_EVERY
-    if p > 0 and p <= c.rwkv_cp.len()
-        return p * RWKV_EVERY
+    mut p := (n / RWKV_EVERY).min(c.rwkv_cp.len())
+    while p > 0
+        if rwkv_held(c.rwkv_cp[p - 1])
+            return p * RWKV_EVERY
+        p -= 1
     0
 
 ## `truncate` of an RWKV cache: back to `rwkv_reach(c, n)` positions.
@@ -341,6 +353,9 @@ fn rwkv_steps(m Model, r Rwkv, mut c Cache, toks List[int]) List[List[float]]
     eps := m.cfg.eps
     nt := toks.len()
     prev := rwkv_now(c, r, dim)
+    if g := m.grec
+        grec_rwkv_pass(g, c, nt) else err
+            unreachable("--gpu-layers: {err.msg}")
     mut xs := [embed_at(m, toks[t], c.pos + t) for t in 0..nt]
     mut vf := List[List[float]]()
     mut states := [List[RwkvLayerState]() for _t in 0..nt]
@@ -352,12 +367,12 @@ fn rwkv_steps(m Model, r Rwkv, mut c Cache, toks List[int]) List[List[float]]
         mut outs := List[List[float]]()
         mut ss := List[List[float]]()
         if r.v7
-            t7 := time_mix7(m, r, l, xa, pa, st.s, vf)
+            t7 := time_mix7(m, r, l, xa, pa, st.s, vf, li, prev)
             outs = t7.0
             ss = t7.1
             vf = t7.2
         else
-            t6 := time_mix6(m, r, l, xa, pa, st.s)
+            t6 := time_mix6(m, r, l, xa, pa, st.s, li, prev)
             outs = t6.0
             ss = t6.1
         xs = [[xs[t][i] + outs[t][i] for i in 0..dim] for t in 0..nt]
@@ -384,7 +399,10 @@ fn rwkv_steps(m Model, r Rwkv, mut c Cache, toks List[int]) List[List[float]]
         for t in 0..nt
             states[t].push(RwkvLayerState(att: xa[t], ffn: xf[t], s: ss[t]))
     for t in 0..nt
-        rwkv_push(mut c, ref RwkvState(layers: states[t]))
+        if g := m.grec
+            rwkv_push(mut c, grec_rwkv_state(g, states[t], t))
+        else
+            rwkv_push(mut c, ref RwkvState(layers: states[t]))
     xs
 
 ## `q` times each of `xs`: one product alone, or all of them reading the
@@ -470,6 +488,8 @@ fn time_mix7(
     pa List[List[float]],
     s0 List[float],
     vf List[List[float]],
+    li int,
+    prev RwkvState,
 )(List[List[float]], List[List[float]], List[List[float]])
     dim := m.cfg.dim
     nt := xa.len()
@@ -480,6 +500,8 @@ fn time_mix7(
     kq := mk(m, l.k, xs[2])
     vq := mk(m, l.v, xs[3])
     first := if vf.is_empty() then vq else vf
+    if g := m.grec
+        return time_mix7_dev(m, r, l, xs, rq, kq, vq, vf, li, prev, g)
     mut s := s0
     mut ys := List[List[float]]()
     mut ss := List[List[float]]()
@@ -507,6 +529,64 @@ fn time_mix7(
         ys.push(y)
         ss.push(s)
     (mk(m, l.o, ys), ss, first)
+
+## `time_mix7` with the wkv on the device (grec.ail `grec_wkv`): the
+## per-token inputs as the CPU makes them, then every token's wkv in one run,
+## then the outputs; the states stay on the device (empty here).
+fn time_mix7_dev(
+    m Model,
+    r Rwkv,
+    l RwkvLayer,
+    xs List[List[List[float]]],
+    rq List[List[float]],
+    kq List[List[float]],
+    vq List[List[float]],
+    vf List[List[float]],
+    li int,
+    prev RwkvState,
+    gr GRec,
+)(List[List[float]], List[List[float]], List[List[float]])
+    dim := m.cfg.dim
+    nt := rq.len()
+    n := r.hs
+    first := if vf.is_empty() then vq else vf
+    mut ins := List[float]()
+    mut vs := List[List[float]]()
+    mut ks := List[List[float]]()
+    for t in 0..nt
+        wl := lmv(m, l.dw2, [x.tanh() for x in lmv(m, l.dw1, xs[1][t])])
+        w := [(-0.606531 * sigmoid(l.w0[i] + wl[i])).exp() for i in 0..dim]
+        mut v := vq[t]
+        if not vf.is_empty()
+            mx := lmv(m, l.v2, lmv(m, l.v1, xs[3][t]))
+            v = [v[i] + (vf[t][i] - v[i]) * sigmoid(l.v0[i] + mx[i]) for i in 0..dim]
+        am := lmv(m, l.a2, lmv(m, l.a1, xs[4][t]))
+        a := [sigmoid(l.a0[i] + am[i]) for i in 0..dim]
+        kt := kq[t]
+        kk := l2_heads([kt[i] * l.k_k[i] for i in 0..dim], r.nh, n)
+        k := [kt[i] + (a[i] * kt[i] * l.k_a[i] - kt[i] * l.k_a[i]) for i in 0..dim]
+        ins.extend(rq[t])
+        ins.extend(w)
+        ins.extend(k)
+        ins.extend(v)
+        ins.extend(kk)
+        ins.extend(a)
+        vs.push(v)
+        ks.push(k)
+    run := grec_wkv(gr, li, prev, ins, nt, true) else err
+        unreachable("--gpu-layers: {err.msg}")
+    mut ys := List[List[float]]()
+    for t in 0..nt
+        y0 := rwkv_group_norm(run[t], r, l.gn, l.gnb)
+        rt := rq[t]
+        v := vs[t]
+        rk := [rk_head(ks[t], rt, l.r_k, h * n, n) for h in 0..r.nh]
+        mut y := [y0[j] + v[j] * rk[j / n] for j in 0..dim]
+        if l.has_g
+            gm := lmv(m, l.g2, [sigmoid(x) for x in lmv(m, l.g1, xs[5][t])])
+            y = [y[i] * gm[i] for i in 0..dim]
+        ys.push(y)
+    (mk(m, l.o, ys), [List[float]() for _t in 0..nt], first)
 
 ## `x` with each head's `n` numbers over their length (ggml's `l2_norm`,
 ## eps 1e-12).
@@ -570,6 +650,8 @@ fn time_mix6(
     xa List[List[float]],
     pa List[List[float]],
     s0 List[float],
+    li int,
+    prev RwkvState,
 )(List[List[float]], List[List[float]])
     dim := m.cfg.dim
     nt := xa.len()
@@ -588,6 +670,22 @@ fn time_mix6(
     kq := mk(m, l.k, xs[1])
     vq := mk(m, l.v, xs[2])
     gq := mk(m, l.gate, xs[4])
+    if gr := m.grec
+        mut ins := List[float]()
+        for t in 0..nt
+            wl := lmv(m, l.dw2, [x.tanh() for x in lmv(m, l.dw1, xs[0][t])])
+            ins.extend(rq[t])
+            ins.extend([(-(l.w0[i] + wl[i]).exp()).exp() for i in 0..dim])
+            ins.extend(kq[t])
+            ins.extend(vq[t])
+        run := grec_wkv(gr, li, prev, ins, nt, false) else err
+            unreachable("--gpu-layers: {err.msg}")
+        mut dys := List[List[float]]()
+        for t in 0..nt
+            y := rwkv_group_norm(run[t], r, l.gn, l.gnb)
+            g := gq[t]
+            dys.push([y[i] * (g[i] * sigmoid(g[i])) for i in 0..dim])
+        return (mk(m, l.o, dys), [List[float]() for _t in 0..nt])
     mut s := s0
     mut ys := List[List[float]]()
     mut ss := List[List[float]]()

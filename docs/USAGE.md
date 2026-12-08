@@ -96,6 +96,27 @@ Vulkan device that has doubles. `./run.sh kernels FILE.gguf --gpu-moe exact [REP
 the first mixture layer's MLP for one token and for a pass of four, on the CPU and with the
 experts on the device, and whether the bits agree.
 
+On a model with recurrent layers (Mamba and Mamba 2, Granite 4.0 H, Falcon-H1, Jamba, RWKV 6
+and 7, ARWKV 7, LFM2, Qwen3-Next, Qwen 3.5) `--gpu-layers exact` puts those layers' recurrent
+part on the GPU instead (`src/llm/grec.ail`): the convolutions, the selective scan, the delta
+rule, RWKV's wkv, their gates and norms, with every layer's state kept on the device from one
+token to the next. The kernels do binary64 in software as AIL's decode ops do (`exp` and `ln`
+are fdlibm's, as AIL's), so the hidden states are the CPU's bit for bit; at load three made-up
+tokens are fed both ways and the device is kept only if every number is equal. The products
+(projections, attention layers' and MLPs') then take the generic form above, on the GPU, except
+RWKV's, which stay on the CPU; a layer writes its input projection to the device and reads back
+what goes into its output projection, never the state.
+The states live in a pool of slots on the device (at most 512 MB, 4 to 48 slots); prompt reuse,
+drafts and rewinding work as on the CPU (`ssm_reach`, `rwkv_reach`), and a state whose slot was
+taken for a newer one is not cut back to: the engine feeds those tokens again instead. The
+states a cache may go back to over many tokens (Mamba's marks, RWKV's checkpoints every 256
+positions) are read back to the CPU before their slot is reused. `python3 tools/trace.py
+build/ail-llm MODEL --serve-arg --gpu-layers --serve-arg exact` checks the engine's reuse with it
+against fresh CPU runs. On Vulkan at the pinned AIL, each GPU submit leaks a few small
+allocations (kksimp/ail#2478), so a long `serve` on Linux can reach `vm.max_map_count` and stop
+with `trap[run.limit.2]: out of memory`, while its RSS is still small. Until AIL fixes this,
+raise the limit (`sysctl vm.max_map_count=1048576`) for long runs.
+
 `--gpu-token f32` (also for `serve`) runs a whole decode token on the GPU as one plan: every
 layer, the final norm, the head and the argmax in one `run_all` on AIL's f32 profile (AIL's
 fastest token plan of seed 30a: 12 dispatches a layer), the KV cache on the device in half
@@ -1111,6 +1132,7 @@ src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/ssm.ail        state-space layers (Mamba, Mamba 2 and the hybrids): convolution, selective scan, the recurrent state in the cache
 src/llm/lfm.ail        LFM2's short convolutions (`lfm2`, `lfm2moe`) and their state beside the KV cache
 src/llm/gdn.ail        Qwen3-Next's and Qwen 3.5's gated delta net and gated attention (`qwen3next`, `qwen35`), the state and its rewind
+src/llm/grec.ail       the recurrent layers' convolutions, scans, delta rule and wkv on the GPU, their states kept there (`--gpu-layers exact`)
 src/llm/gemma3n.ail    Gemma 3n: AltUp streams, LAuReL, per-layer inputs, sparsity, shared KV (`gemma3n`)
 src/llm/gemma4.ail     Gemma 4's dense decoders: heads of two widths, per-layer inputs, shared KV (`gemma4`)
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
