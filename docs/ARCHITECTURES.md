@@ -305,13 +305,32 @@ against `llama-tokenize` (`tools/tokcheck.py`, 60 texts), and 32 greedy tokens a
 | Nanbeige 4.2 3B | `nanbeige` | Q4_K_M | no reference (too slow here); tokens equal llama.cpp's up to near ties (top two 0.05 apart in llama.cpp) |
 | DeciLM 7B Instruct | `deci` | Q2_K | no reference (too big); 32 tokens equal llama.cpp's, and on a story prompt up to a near tie (0.07) |
 | Jais-2 8B fine-tune | `jais2` | Q2_K | no reference (too big); 32 tokens equal llama.cpp's |
-| Apertus 8B Instruct | `apertus` | Q2_K | no full check (too big); the reference's top two logits after a 9-token prompt equal ail-llm's to 0.003; llama.cpp's own logits differ from both (correlation 0.986), most likely because it rounds the activations to 8 bits, and its tokens split from the third on |
+| Apertus 8B Instruct | `apertus` | Q2_K | no full check (too big); 2 tokens equal llama.cpp's, then a near tie of the exact run (0.31) that llama.cpp's 8-bit activations flip; with only that rounding taken out of llama.cpp, its logits equal ail-llm's to 0.02 and its 32 tokens equal (see below) |
+| Apertus v1.1 0.5B Instruct (mradermacher GGUF) | `apertus` | F16, Q8_0, Q2_K | all match (Q8_0, Q2_K); F16, Q8_0: 16 tokens equal llama.cpp's; Q2_K: 1, then apart, and 16 equal (logits within 0.004) with llama.cpp's activation rounding taken out |
 
 llama.cpp's `bitnet` graph gates its MLP with SiLU, which this file's model (trained with
 ReLU squared) did not use, so both programs write the same poor text; `ail-llm` follows
-llama.cpp. On the Apertus file, `--act 8` moves the logits as far as llama.cpp's rounding
-does (correlation 0.982 with the exact run): the model's xIELU MLPs make activations large
-enough that 8-bit rounding changes its picks.
+llama.cpp.
+
+Apertus leaves llama.cpp only through llama.cpp's rounding of each CPU product's input to 8
+bits (`Q8_K`: blocks of 256 by their largest magnitude, for K-quant weights). Proven with a
+local llama.cpp (not committed) whose products multiply the dequantized weights by the
+unrounded f32 activations: on the 8B Q2_K file its logits then equal ail-llm's to 0.02 (largest
+difference; 14.4 stock; correlation 1.0000 against 0.974) and its 32 tokens equal ail-llm's;
+with the f32 cache too, to 0.0005. The 0.5B files agree (Q2_K: 0.004 against 10 stock), and the 0.5B F16 file, whose
+products round to half precision only, is within 0.016 stock. So the graph (xIELU and its
+softplus transforms, the per-head q and k norms, `rope_freqs`, NEOX rotation, scale
+1/sqrt(head size)) is llama.cpp's. Llama 3.1 8B and 3.2 1B, Qwen2.5 0.5B Q2_K files on the same
+prompt: correlation 0.999 and 16 tokens equal. Why Apertus suffers more: its RMS-normed
+inputs carry outlier channels (largest over rms: median 46 at q/k/v and 33 at up, Llama 8B 15
+and 7), so the step a block's outlier sets rounds the rest coarsely: 3.2 % and 2.5 % relative
+error on the q/k/v and up inputs (Llama 8B: 1.7 % and 0.9 %), and in the first half of the
+layers the MLP's output takes 2 to 5 times Llama's error from its rounded input, relative to
+the residual (xIELU's square doubles the relative error it passes on). The xIELU
+output is not the cause: llama.cpp (no repacked weights) with only `ffn_down` unrounded stays
+as far (correlation 0.9711 against 0.9712), with only the attention products unrounded 0.991, only `ffn_up` 0.985.
+Q8_0 files round in blocks of 32, which keeps an outlier's reach short (0.5B Q8_0: 0.9993).
+`--act 8` rounds in its own groups of 64, so it moves the logits as far, not to llama.cpp's.
 
 ### Vision-language text decoders, Qwen 3.5, Gemma 3n and 4, Granite SWA
 
