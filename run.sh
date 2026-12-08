@@ -54,11 +54,13 @@ build() {
     mkdir -p build
     local src_new
     src_new="$(find src -name '*.ail' -newer "$exe" 2>/dev/null | head -1 || true)"
-    if [ ! -x "$exe" ] || [ -n "$src_new" ] || [ .ail-version -nt "$exe" ]; then
+    if [ ! -x "$exe" ] || [ -n "$src_new" ] || [ .ail-version -nt "$exe" ] || [ run.sh -nt "$exe" ]; then
+        # `--gc default`: AIL gives a program that listens (`serve --http`) the low-pause collector (mem.gc.11),
+        # whose store barriers cost decode about 4.5% on the M2; the default collector's pauses don't matter here.
         if [ -n "$accel" ]; then
-            AIL_ACCEL=1 "$(ail_bin)" build src/main.ail -o "$exe" >&2
+            AIL_ACCEL=1 "$(ail_bin)" build --gc default src/main.ail -o "$exe" >&2
         else
-            env -u AIL_ACCEL "$(ail_bin)" build src/main.ail -o "$exe" >&2
+            env -u AIL_ACCEL "$(ail_bin)" build --gc default src/main.ail -o "$exe" >&2
         fi
     fi
 }
