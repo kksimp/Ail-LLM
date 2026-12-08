@@ -238,13 +238,16 @@ gives llama.cpp's ids (or Hugging Face's for a `tokenizer.json`):
 | byte-level BPE | GGUF `gpt2`, `tokenizer.json` with ByteLevel | the pre-tokenizer of `tokenizer.ggml.pre`, then merges by rank |
 | SentencePiece | GGUF `llama` (Llama 2, Mistral, Gemma 1-3, Phi-3, TinyLlama) | spaces as `▁`, adjacent pieces joined by the score of the token they make, `<0xXX>` byte tokens for the rest |
 | unigram | GGUF `t5` | the charsmap normalizer, then the split whose scores add up highest |
+| WordPiece | GGUF `bert` (BERT, BGE, MiniLM, Nomic, Jina v2) | lowercase and accents off (`tokenizer.ggml.normalizer.*`), words cut at white space and around punctuation and CJK, each matched longest first from the left; `[CLS]` first and `[SEP]` last (`src/llm/tok_wpm.ail`) |
 | BPE over characters | `tokenizer.json` without ByteLevel (`Prepend`/`Replace` normalizer or `Metaspace`, byte fallback) | merges by rank over characters, `<0xXX>` byte tokens for the rest |
+| RWKV world | GGUF `rwkv` (RWKV 6 and 7) | the texts unescaped into bytes (`\xNN`, `\n`), then again and again the longest token that starts the text (llama.cpp's trie walk) |
 
 Special tokens (types control, user-defined and unknown, and the end-of-turn and
 fill-in-the-middle texts llama.cpp takes as control) are cut out first, longest first;
 `tokenizer.ggml.add_bos_token`, `add_eos_token`, `add_space_prefix`,
-`remove_extra_whitespaces` and `metaspace.prepend_scheme` are honoured. Not yet: GGUF
-`gemma4` (it needs its regex pre-tokenizer), `bert` (WordPiece), `rwkv`, `plamo2`.
+`remove_extra_whitespaces` and `metaspace.prepend_scheme` are honoured. GGUF `gemma4` is BPE
+over raw UTF-8 (U+2581 for spaces, `<0xXX>` byte tokens for characters with none); a byte with
+no token in byte-level BPE is dropped, as llama.cpp drops it. Not yet: `plamo2`.
 
 `./run.sh tokcheck MODEL...` (`.\run.ps1 tokcheck` on Windows) checks the ids text by text
 over `tools/tok-cases.txt` against llama.cpp's `llama-tokenize` (named by `LLAMA_TOKENIZE`)
@@ -281,7 +284,18 @@ to match.
 (or `serve ... --prefix FILE`, any number of them) starts from it: only the tokens after
 the longest common prefix with the file's ids are fed. The file names the weights by
 their SHA-256 (computed once per weights file, then kept in the cache directory) and
-carries a checksum per layer; a file for other weights is refused.
+carries a checksum per layer; a file for other weights is refused. Files do not yet hold the
+recurrent state of the hybrid models (LFM2's short convolutions, Qwen3-Next's gated delta
+net), so `--save-cache` and `--load-cache` refuse those models with a note.
+
+The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
+and drafts work on them as on any model: LFM2 keeps each convolution's input of
+every position (a cut drops the later ones), Qwen3-Next the inputs of every position and a
+copy of each layer's state every 32 positions; a cut goes back to the copy at or before it
+and the next token replays the rest, so the numbers are those of a run that never rewound.
+The history costs memory beside the KV cache: 8 bytes a channel and position for each
+convolution layer (80 KiB a token on LFM2-350M, against 12 KiB of half-precision keys and
+values), and for Qwen3-Next 8 bytes a channel and position plus the copies of the state.
 
 A fresh run and a run from a file give the same bits, and so does a file made on another
 machine: `./run.sh samebits` checks the file's own hash and the logits after loading it.
@@ -352,6 +366,23 @@ The values always have one scale per position and KV head. The keys' form is cho
 | `g8` | i8, a scale per 8 numbers | `2 w + w / 2 + 4 n_kv` | 17.7 KiB | 74 MB | 595 MB |
 | `kf16` (default) | f16 (the f16 cache's keys) | `3 w + 4 n_kv` | 21.2 KiB | 89 MB | 712 MB |
 | `chan` | i8 after a fixed scale per channel | `2 w + 8 n_kv` | 14.4 KiB | 61 MB | 484 MB |
+| `q8_0` | keys and values in AIL's Q8_0 blocks | `17 w / 4` | 14.9 KiB | 62 MB | 499 MB |
+
+`q8_0` stores keys and values alike in AIL's own Q8_0 blocks (32 numbers, one half-precision
+scale), and attention runs on AIL's kernels for them (`scores_q8_0`, `mix_q8_0`), not this
+repository's loops, so it is the fast 8-bit form; its rounding is AIL's, stated in AIL's
+`type.bytes.57` and `type.bytes.60`. It needs heads of a multiple of 32 numbers.
+
+Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
+
+| prompt | f16 cache | `kf16` | `q8_0` |
+|---|---|---|---|
+| 1,222 tokens | 62.4 / 33.6 | 20.5 / 7.4 | 54.8 / 29.6 |
+| 4,643 tokens | 48.7 / 16.8 | 7.0 / 2.4 | 37.8 / 15.1 |
+
+Peak memory at 4,643 tokens: f16 688 MB, `kf16` 432 MB, `q8_0` 402 MB. In exact mode `q8_0`
+gave the f16 cache's tokens on 6 of 7 prompts (on one long prompt of another model, a
+different token from output token 18); `kf16` differed on another (the 1,222-token one, from output token 88).
 
 `w = n_kv * hd`. `chan` also keeps the first 16 positions' keys in half precision and `4 w`
 bytes of channel scales per layer, a fixed cost of under 0.5 MB for that shape. Its channel
@@ -581,7 +612,11 @@ planes each, or 16 tokens with `--act 8`. A token gives the same bits in a block
 (`--stepwise`). Decoding stays on the one-row kernels: the block form measured slower there
 on weights that are not in cache.
 
-Not there yet: Q4_1, Q5_0, Q5_1 and the I-quants.
+Q4_1, Q5_1, IQ4_XS, F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q5_0 and IQ4_NL matrices are
+widened to Q8_0 at load, value for value (an IQ4_NL nibble indexes `kvalues_iq4nl`, whose
+values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and IQ4_NL experts (3-D) run by dequantized rows in place. The other
+I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
+tensor's name and type; `tokenize`, `template` and `gguf` still read such files.
 
 On the 4-core x86 cloud box, the same 1.5B model as a Q4_0 file (Q6_K head), a Q4_K_M
 file, a Q8_0 file, Q5_K_M, Q3_K_M and Q2_K files (measured 2026-11-29 with other jobs on the
@@ -598,7 +633,154 @@ box, a 36-token prompt) and an MLX 4-bit directory:
 | MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 19 tok/s | - |
 
 `tools/check.sh` gives "all match" for all these files: every greedy token equals the NumPy
-reference's, which dequantizes each tensor as its format defines it.
+reference's, which dequantizes each tensor as its format defines it. The reference keeps
+each matrix dequantized to float32 under `build/refcache`; `REF_CACHE=0` keeps them in
+memory instead, and `REF_CACHE=lazy` keeps none and dequantizes the rows again at every
+product (slow, little memory and disk, for files whose float32 copy fits neither).
+
+### RWKV: a recurrent state in place of the KV cache
+
+`rwkv6` (Finch), `rwkv7` (Goose) and `arwkv7` (RWKV 7's time mix in a Qwen 2 model) run
+from their GGUF files on the CPU (`src/llm/rwkv.ail`, llama.cpp's `rwkv6-base.cpp`,
+`rwkv7-base.cpp` and ggml's `rwkv_wkv6` and `rwkv_wkv7`). A layer keeps the last token's
+normed inputs (the token shift) and a matrix of `head_size * head_size` numbers a head (the
+wkv state), in `f64`, in place of keys and values: memory does not grow with the context.
+The state after a token needs the state before it, so a prompt pass takes its tokens
+through each layer together (each matrix read once for all of them) but runs the wkv
+recurrence token by token, and drafts are off. `--kv` changes nothing for these files,
+`--act 8` reaches the output head and RWKV's own matrices, and the GPU options leave them
+on the CPU with a note.
+
+The cache keeps the state after each of its last 8 positions, and after every 256th
+position (a checkpoint). Going back within the last 8 is exact (a request that repeats
+the last prompt token); further back, as for a prefix `serve` reuses, it goes back to the
+last checkpoint before that point and feeds the prompt again from there (from the first
+token when there is none), which gives the same tokens. Not yet for RWKV: prefix files
+(`--save-cache`, `--load-cache`, `serve --prefix` refuse them), `--gate` and `--helper`.
+The reference is `tools/ref/rwkv_ref.py`, which `gguf_ref.py` runs for these architectures.
+
+## State-space models (Mamba and its hybrids)
+
+GGUF files of `mamba`, `mamba2`, `jamba`, `granitehybrid` (Granite 4.0 H) and `falcon-h1` run
+on the CPU (`src/llm/ssm.ail`, as llama.cpp's `build_mamba_layer` and `build_mamba2_layer`):
+each state-space layer projects its input, runs a causal convolution over each channel's
+last few inputs and the selective scan, and keeps a recurrent state (the convolution's last
+inputs and the scan's state) in place of keys and values. Hybrids mix these layers with
+attention layers (Jamba, Granite 4.0 H) or run both side by side in every layer (Falcon-H1);
+Jamba's MLPs are experts on every other layer. Nothing to set: the file's metadata says which
+layers are which.
+
+A recurrent state cannot be cut back position by position as keys and values can, so the
+cache keeps the states after each token of its last pass, and marks kept across passes at
+about log2(n) earlier positions, further apart the further back: one `d` tokens back for
+each `d` from 2^k to 2^(k+1) - 1. What that means:
+
+- Drafts (`--draft`, the default lookup, a helper) work as for other models: the tokens the
+  model did not choose are cut back from those states, and the output is the same.
+- A request whose prompt starts with everything the cache holds feeds only the rest. One
+  that differs earlier (an edit, a retyped last word, or a chat template that renders the
+  last answer otherwise) is fed again from the nearest kept state before the difference: at
+  most about twice as many tokens as the difference is from the cache's end (`reused` in
+  `serve`'s answer says how much was kept). The output is the same as a fresh run's.
+- `--save-cache` refuses these models (the files hold keys and values), and so does the
+  checker gate (`--gate`), whose repairs rewind to any earlier line.
+- The GPU and Neural Engine options say these architectures run on the CPU only, as for
+  other architectures beyond the plain decoder.
+
+## Encoder-decoder models (T5)
+
+A GGUF file of architecture `t5` (T5, Flan-T5) generates as llama.cpp's `llama-simple` does:
+
+```sh
+./run.sh flan-t5-small.Q8_0.gguf "translate English to German: How old are you?" -n 32
+```
+
+The prompt's ids (the unigram tokenizer, `</s>` last) go through the encoder once; the
+decoder starts from `t5.decoder_start_token_id` (else the BOS token) and decodes greedily
+until `</s>` or `-n` tokens, each step attending to its own tokens with T5's relative
+position buckets and to the encoder's states. `ids` and `prompt ids` go to standard error
+as for other models, so `./run.sh check FILE.gguf` compares them with the NumPy reference
+(`tools/ref/t5_ref.py`, which `gguf_ref.py` runs for such a file). Greedy only: the sampling,
+draft and cache options are not used for it (`src/llm/t5.ail`).
+
+`--gpu-layers exact` puts T5's products on the GPU (Metal, Vulkan or CUDA; `src/llm/genc.ail`,
+the same as `embed`'s below): the encoder's, every layer's cross-attention keys and values in
+one pass, and each decoder step's (self- and cross-attention projections, MLP, head). The
+numbers are the CPU's bit for bit, so the tokens are too (`CHECK_EXTRA="--gpu-layers exact"
+./run.sh check FILE.gguf`). A matrix without an exact kernel (Flan-T5's F16 head) stays on the
+CPU, and the load line counts it.
+
+`serve` takes a `t5` file too (`src/serve/serve_t5.ail`): the same request lines and answers
+as for the other models over standard input, and `POST /v1/completions` with `--http`, one
+request at a time, each encoded and decoded greedily on its own (no cache between requests,
+no chat template; sampling and draft members are ignored). `--gpu-layers exact` applies.
+
+## Embeddings
+
+`embed` prints the embedding of a text as llama.cpp's `llama-embedding` does: the
+encoder's token states pooled by the file's `{arch}.pooling_type`, through its dense
+projections where it has them (`dense_2`, `dense_3`), then normalized.
+
+```sh
+./run.sh embed all-MiniLM-L6-v2-Q8_0.gguf "Hello world"           # embedding 0:  0.0123 -0.0456 ...
+./run.sh embed nomic-embed-text-v1.5.Q8_0.gguf "search_query: cats" --raw
+./run.sh embedcheck bge-small-en-v1.5-q8_0.gguf                    # against llama-embedding
+```
+
+| option | what it does |
+|---|---|
+| `--pooling none\|mean\|cls\|last` | instead of the file's pooling (`none`: a vector a token) |
+| `--embd-normalize N` | `-1` none, `0` max-abs over 32760, `1` taxicab, `2` Euclidean (default), `p` the p-norm |
+| `--raw` | each vector whole on one line, seven decimals (llama-embedding's `--embd-output-format raw`) |
+| `--ids "1 2 3"` | embed these token ids instead of a text |
+| `--exact` | exact products: no rounding of their inputs to the weights' formats (below) |
+| `--gpu-layers exact` | the products on the GPU, the same bits as the CPU (below) |
+
+Each line of TEXT is embedded on its own (llama-embedding's default separator); with more
+than one, the lines show the first 16 numbers. Every text's tokens go through each product of
+a layer together (each text attends only within itself, at its own positions), so many texts
+in one call cost one pass over the weights per layer. The ids of each text go to standard error.
+Architectures: `bert` (MiniLM, BGE), `nomic-bert`, `jina-bert-v2` (ALiBi, GeGLU), `modern-bert`
+(alternating local windows, its own rotation base for them), `t5encoder` and
+`gemma-embedding` (`src/llm/enc.ail`: one encoder with the norms after or before each block,
+LayerNorm or RMSNorm, learned positions, rotation, ALiBi or relative buckets, by the file's
+architecture and metadata). A `t5` file is refused, as llama-embedding refuses it. A
+`t5encoder` file's tokens attend both ways, as in T5 (llama-embedding runs it causally
+unless the file says `attention.causal = false`; [ARCHITECTURES.md](ARCHITECTURES.md)).
+`./run.sh embedcheck MODEL.gguf [TEXT]...` checks each text's ids against `llama-tokenize`
+and each vector against `llama-embedding`'s (cosine at least 0.9999), with
+`LLAMA_EMBEDDING` and `LLAMA_TOKENIZE` naming llama.cpp's programs.
+
+llama.cpp rounds each product's inputs to its weights' format on the CPU (Q8_0 blocks for
+Q8_0 and the 4- and 5-bit formats, Q8_K for the K-quants, half precision for F16) and
+looks GELU up in a half-precision table; `embed` does the same by default
+([src/llm/llround.ail](../src/llm/llround.ail)), and `--exact` keeps the products exact.
+For a quantized file that rounding alone moves the vector by about 1e-4 in cosine, and
+llama-embedding's own vectors move as much between its flash-attention settings, so
+the graph is checked exactly on the file's weights: `llama-quantize --allow-requantize
+IN OUT F32` writes them out as F32 for llama.cpp, and `LLAMA_MODEL=OUT
+EMBED_FLAGS=--exact ./run.sh embedcheck IN` compares (cosine 0.9999999 to 1.0 on every
+model checked; [ARCHITECTURES.md](ARCHITECTURES.md)). embedcheck runs llama-embedding
+with flash attention off (`LLAMA_FA=on` turns it on: it sums the values in half
+precision) and until two runs print the same vectors (its log thread can lose them).
+
+`--gpu-layers exact` runs the encoder's products on the GPU (`src/llm/genc.ail`, AIL's own
+kernels, so Metal, Vulkan and CUDA alike; `AIL_GPU=vulkan` picks Vulkan where both are): each
+Q8_0 or Q4_0 matrix goes to the device once at load (mapped from the file with no copy on
+Metal), and a product of all the tokens of a layer is one `run_all`: the integer block kernel
+of std.gpu.quant over the CPU's packing of the inputs (three digit planes a token, five tokens
+to a job of 16 lanes, so the weights are read once for five tokens), and `fold` of
+std.gpu.decode, which adds each row's blocks in order in binary64 with the CPU's expression.
+The vectors are the CPU's bit for bit, in both rounding modes; one product is compared with the
+CPU's at load, and the products stay on the CPU if it differs or there is no device. The norms,
+attention and activations stay on the CPU, which packs each product's inputs, so a layer is
+four round trips (q, k and v; the output projection; gate and up; down). Matrices of other
+formats (F16, F32, the K-quants) stay on the CPU, and the load line counts them: an F16 file
+(all-MiniLM-L6-v2 F16) runs wholly on the CPU, as AIL's std.gpu has no exact F16 product yet.
+A batch is one upload of every token's packed inputs and one output buffer, the jobs binding
+them at offsets; on Vulkan, whose built-in kernels ignore those offsets at this AIL
+(kksimp/ail#2471), each chunk of five tokens has buffers of its own instead
+(`AIL_LLM_GPU_OFFS=1` takes the offsets there, for an AIL with the fix).
 
 ## Drafts
 
@@ -855,12 +1037,18 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
 ```
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
+src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
 src/llm/st.ail         safetensors header
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
 src/llm/model.ail      config, loading, the decoder and its KV cache
+src/llm/ssm.ail        state-space layers (Mamba, Mamba 2 and the hybrids): convolution, selective scan, the recurrent state in the cache
+src/llm/lfm.ail        LFM2's short convolutions (`lfm2`, `lfm2moe`) and their state beside the KV cache
+src/llm/gdn.ail        Qwen3-Next's and Qwen 3.5's gated delta net and gated attention (`qwen3next`, `qwen35`), the state and its rewind
+src/llm/gemma3n.ail    Gemma 3n: AltUp streams, LAuReL, per-layer inputs, sparsity, shared KV (`gemma3n`)
+src/llm/gemma4.ail     Gemma 4's dense decoders: heads of two widths, per-layer inputs, shared KV (`gemma4`)
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
 src/llm/kblock.ail     prompt blocks of the 8-bit mode on the pass kernels; `ail-llm prefill` stage timer
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
@@ -874,6 +1062,11 @@ src/llm/pre.ail        pre-tokenizers: llama.cpp's by name, a tokenizer.json's s
 src/llm/rx.ail         the regex engine the pre-tokenizers run on
 src/llm/ucat.ail       Unicode categories, white space and lowercase (tables in ucat_data.ail)
 src/llm/tok_spm.ail    SentencePiece (by score), unigram (Viterbi) and BPE over characters
+src/llm/tok_wpm.ail    WordPiece (GGUF `bert`)
+src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder, EmbeddingGemma
+src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
+src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
+src/llm/genc.ail       the encoders' and T5's products on the GPU (`--gpu-layers exact`), the CPU's bits
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
 src/llm/sample.ail     the sampling chain and its seeded random generator
@@ -884,6 +1077,9 @@ src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line check
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
 tools/ref/gguf_ref.py  the same on a GGUF file: Q4_0, Q8_0, Q4_K, Q6_K, F32 and F16 tensors dequantized
+tools/ref/t5_ref.py    the same for an encoder-decoder (T5)
+tools/ref/ssm_ref.py   the reference's state-space layers: ggml's ssm_conv and ssm_scan in float64
+tools/embedcheck.py    `embed` against llama-embedding: ids and cosine similarity
 tools/make_8bit.py     an 8-bit test model from a 4-bit one, quantized as MLX does
 tools/check.sh         checks tokens and generations against the reference
 tools/trace.py         keystroke trace: serve against fresh runs, timings and equality

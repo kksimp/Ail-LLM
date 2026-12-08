@@ -12,6 +12,7 @@
 #       F16_REL (default 0.01) times the top logit, reported as "near"; the logits move by
 #       about 0.03 at most on models whose logits are near 10, more where they are larger
 #       (Pythia's top logits are about 16, and llama.cpp's f32 run picks otherwise there too).
+#   CHECK_EXTRA="--gpu-layers exact" tools/check.sh FILE.gguf   the same with flags added to every generation
 #   tools/check.sh MODEL_DIR --accel    the GPU build (build/ail-llm-accel, f32 on the GPU):
 #       the ids must still be identical, and the greedy tokens identical up to the first
 #       token where the reference's top two logits are closer than ACCEL_MARGIN (default
@@ -66,6 +67,11 @@ while IFS= read -r prompt; do
     if [ -n "$gguf" ] && [ -n "${LLAMA_TOKENIZE:-}" ]; then
         # llama.cpp's own ids for the prompt (BOS included as it adds it).
         want_ids="$("$LLAMA_TOKENIZE" -m "$model" -f build/check-prompt.txt --ids --no-escape --log-disable 2>/dev/null | tr -d '[],\r' | xargs)"
+        # llama-tokenize adds the special tokens only when the file adds BOS;
+        # a file that adds EOS alone (T5) gets it from llama-simple and from us.
+        want_ids="$want_ids$($py -c 'import sys; sys.path.insert(0, "tools/ref"); from gguf_ref import read_gguf
+m = read_gguf(sys.argv[1])[1]
+if m.get("tokenizer.ggml.add_eos_token") and not m.get("tokenizer.ggml.add_bos_token", True): print(" %d" % m["tokenizer.ggml.eos_token_id"], end="")' "$model")"
         if [ "$want_ids" != "$got_ids" ]; then
             echo "FAIL tokenize: $prompt"; echo "  want $want_ids"; echo "  got  $got_ids"; fails=$((fails + 1)); continue
         fi
@@ -80,8 +86,8 @@ while IFS= read -r prompt; do
         ref="$($py tools/ref/ref.py "$model" "$prompt" "$n")"
     fi
     want="$(sed -n 's/^gen_ids //p' <<< "$ref")"
-    got="$($bin "$model" --ids "$got_ids" -n "$n" --quiet --kv f64 2>&1 | sed -n 's/^ids //p')"
-    got16="$($bin "$model" --ids "$got_ids" -n "$n" --quiet 2>&1 | sed -n 's/^ids //p')"
+    got="$($bin "$model" --ids "$got_ids" -n "$n" --quiet --kv f64 ${CHECK_EXTRA:-} 2>&1 | sed -n 's/^ids //p')"
+    got16="$($bin "$model" --ids "$got_ids" -n "$n" --quiet ${CHECK_EXTRA:-} 2>&1 | sed -n 's/^ids //p')"
     if [ "$want" == "$got" ] && [ -z "$accel" ] && [ "$want" != "$got16" ]; then
         if verdict="$(python3 -c "$near_prog" "$want" "$got16" "$margin16" "${F16_REL:-0.01}" <<< "$ref")"; then
             echo "near $prompt (default cache: $verdict)"; near=$((near + 1))

@@ -15,7 +15,8 @@ the host. Nothing goes over the network: the window starts this build's
   the system's file dialog. Files stay where they are. On adding, the window
   reads the model's family, parameter count and weight form with
   `ail-llm info` (the header only, no load) and says at once when this build
-  cannot run that architecture. The sheet shows those facts, the size and the
+  cannot chat with it: an architecture it does not run yet, T5 (command line
+  only for now) or an embedding model (`ail-llm embed`). The sheet shows those facts, the size and the
   speeds measured on this computer; picking a model starts loading it.
 - **Answers** stream as they are written, with Markdown, code blocks and
   their colors. Under each answer: time to the first token, tokens, tok/s and
