@@ -456,7 +456,9 @@ The values always have one scale per position and KV head. The keys' form is cho
 `q8_0` stores keys and values alike in AIL's own Q8_0 blocks (32 numbers, one half-precision
 scale), and attention runs on AIL's kernels for them (`scores_q8_0`, `mix_q8_0`), not this
 repository's loops, so it is the fast 8-bit form; its rounding is AIL's, stated in AIL's
-`type.bytes.57` and `type.bytes.60`. It needs heads of a multiple of 32 numbers.
+`type.bytes.57` and `type.bytes.60`. It needs heads of a multiple of 32 numbers. Its attention
+runs as the f16 cache's does: one kernel call scores all query heads of a KV head (each key read
+once), and the softmax is `softmax_rows`, with the same bits as one head at a time.
 
 Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
 
