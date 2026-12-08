@@ -65,7 +65,10 @@ taken for a newer one is not cut back to: the engine feeds those tokens again in
 states a cache may go back to over many tokens (Mamba's marks, RWKV's checkpoints every 256
 positions) are read back to the CPU before their slot is reused. `python3 tools/trace.py
 build/ail-llm MODEL --serve-arg --gpu-layers --serve-arg exact` checks the engine's reuse with it
-against fresh CPU runs.
+against fresh CPU runs. On Vulkan at the pinned AIL, each GPU submit leaks a few small
+allocations (kksimp/ail#2478), so a long `serve` on Linux can reach `vm.max_map_count` and stop
+with `trap[run.limit.2]: out of memory`, while its RSS is still small. Until AIL fixes this,
+raise the limit (`sysctl vm.max_map_count=1048576`) for long runs.
 
 `--gpu-token f32` (also for `serve`) runs a whole decode token on the GPU as one plan: every
 layer, the final norm, the head and the argmax in one `run_all` on AIL's f32 profile (AIL's

@@ -194,7 +194,21 @@ without the option, drafts on (passes of up to 4 tokens and their rewinds); `too
 with `CHECK_EXTRA="--gpu-layers exact"` against the NumPy reference; `tools/trace.py` with
 `--serve-arg --gpu-layers --serve-arg exact` (the engine's prefix reuse against fresh CPU runs).
 
-RESULTS_TABLE
+| model | architecture | weights | GPU tokens equal the CPU's | `check.py` with the option |
+|---|---|---|---|---|
+| Mamba 130M | `mamba` | F16 | yes, 2 prompts | - |
+| Mamba 2 130M | `mamba2` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
+| Granite 4.0 H 350M | `granitehybrid` | Q8_0 | yes, 2 prompts | - |
+| Falcon-H1 0.5B Instruct | `falcon-h1` | Q8_0 | yes, 2 prompts | - |
+| Jamba 900M v0.13 | `jamba` | Q8_0 | yes, 2 prompts | - |
+| RWKV 7 G1 0.1B | `rwkv7` | Q8_0 | yes, 2 prompts | all match |
+| RWKV 6 World 1.6B | `rwkv6` | Q8_0 | yes, 2 prompts | - |
+| ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, 1 prompt (16 tokens) | - |
+| LFM2 350M | `lfm2` | Q8_0 | yes, 2 prompts | all match |
+| Qwen 3.5 0.8B | `qwen35` | Q8_0 | yes, 2 prompts | all match |
+
+Not checked on the GPU: `qwen3next` (its layout of the delta net's projections differs from
+Qwen 3.5's; the 70M conversion failed with this llama.cpp) and `lfm2moe`.
 
 ### Hybrids (LFM2, Qwen3-Next)
 
