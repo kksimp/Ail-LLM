@@ -1,0 +1,107 @@
+# RWKV's products on the GPU (`--gpu-layers exact`): every matrix of an RWKV
+# 6 or 7 layer (ARWKV 7's too) gets its device copy through gprod.ail's
+# `attach`: the time mix's receptance, key, value, gate and output, the
+# LoRAs of its token shift, decay, value residual, in-context rate and gate
+# (`time_mix_w1`, `w2`, `a1`, `a2`, `v1`, `v2`, `g1`, `g2`; F32 or F16 in
+# most files, gprod.ail's float kernels), and the channel mix's (or ARWKV
+# 7's MLP's). A one-token step then runs each stage's products in one
+# `run_all` (`rprods`): the products whose inputs are ready together, the
+# activations between them on the CPU. Every product is the CPU's bit for
+# bit, so the wkv (grec.ail) and the tokens are too. A pass of several
+# tokens (the prompt, drafts) keeps the CPU's batched products, as the
+# generic form does.
+
+## `r` with a device copy of every matrix its layers multiply.
+fn attach_rwkv(g GDev, d bytes, bf List[float], r Rwkv, mut at Attach) Rwkv
+    mut o := r
+    o.layers = [attach_rwkv_layer(g, d, bf, r, l, mut at) for l in r.layers]
+    o
+
+## A LoRA with its matrix's device copy; a matrix the file lacks (the
+## receptance stands in for it, `rwkv_opt`) is left alone.
+fn attach_lora(g GDev, d bytes, bf List[float], l RwkvLayer, lo Lora, mut at Attach) Lora
+    if lo.q.woff == l.r.woff
+        return lo
+    Lora(q: attach(g, d, bf, lo.q, mut at), f: lo.f)
+
+fn attach_rwkv_layer(g GDev, d bytes, bf List[float], r Rwkv, l RwkvLayer, mut at Attach) RwkvLayer
+    mut o := l
+    o.r = attach(g, d, bf, l.r, mut at)
+    o.k = attach(g, d, bf, l.k, mut at)
+    o.v = attach(g, d, bf, l.v, mut at)
+    o.o = attach(g, d, bf, l.o, mut at)
+    o.dw1 = attach_lora(g, d, bf, l, l.dw1, mut at)
+    o.dw2 = attach_lora(g, d, bf, l, l.dw2, mut at)
+    if r.v7
+        o.a1 = attach_lora(g, d, bf, l, l.a1, mut at)
+        o.a2 = attach_lora(g, d, bf, l, l.a2, mut at)
+        o.v1 = attach_lora(g, d, bf, l, l.v1, mut at)
+        o.v2 = attach_lora(g, d, bf, l, l.v2, mut at)
+        if l.has_g
+            o.g1 = attach_lora(g, d, bf, l, l.g1, mut at)
+            o.g2 = attach_lora(g, d, bf, l, l.g2, mut at)
+    else
+        o.gate = attach(g, d, bf, l.gate, mut at)
+        o.w1 = attach_lora(g, d, bf, l, l.w1, mut at)
+        o.w2s = [attach_lora(g, d, bf, l, w, mut at) for w in l.w2s]
+    if r.mlp
+        o.f_gate = attach(g, d, bf, l.f_gate, mut at)
+        o.f_up = attach(g, d, bf, l.f_up, mut at)
+        o.f_down = attach(g, d, bf, l.f_down, mut at)
+    else
+        o.c_k = attach(g, d, bf, l.c_k, mut at)
+        o.c_v = attach(g, d, bf, l.c_v, mut at)
+        if not r.v7
+            o.c_r = attach(g, d, bf, l.c_r, mut at)
+    o
+
+## One stage of a layer's products for every token: each of `qs` (the
+## layer's matrices) times its inputs `xq[i]` (one a token) and each of `ls`
+## (LoRAs) times `xl[i]`. A one-token step runs those with device copies in
+## one `run_all`, the others on the CPU; a pass runs `mk` and `lmv`. Each
+## product is the CPU's numbers either way.
+fn rprods(
+    m Model,
+    qs List[QLin],
+    xq List[List[List[float]]],
+    ls List[Lora],
+    xl List[List[List[float]]],
+)(List[List[List[float]]], List[List[List[float]]])
+    if xq.len() + xl.len() > 0
+        nt := if xq.len() > 0 then xq[0].len() else xl[0].len()
+        if nt == 1 and (qs.any(|q| q.dv != none) or ls.any(|lo| lo.q.dv != none))
+            ys := rstage(m, qs, [x[0] for x in xq], ls, [x[0] for x in xl])
+            return ([[ys[i]] for i in 0..qs.len()], [[ys[qs.len() + i]] for i in 0..ls.len()])
+    ([mk(m, qs[i], xq[i]) for i in 0..qs.len()], [[lmv(m, ls[i], x) for x in xl[i]] for i in 0..ls.len()])
+
+## `rprods` of one token: the products with device copies in one
+## `run_all`, then the others (`matvec`, `lmv`); the matrices' results
+## first, then the LoRAs'.
+fn rstage(
+    m Model,
+    qs List[QLin],
+    xq List[List[float]],
+    ls List[Lora],
+    xl List[List[float]],
+) List[List[float]]
+    ms := qs.concat([lo.q for lo in ls])
+    xs := xq.concat(xl)
+    mut on := List[int]()
+    for i in 0..ms.len()
+        if ms[i].dv != none
+            on.push(i)
+    mut got := [List[float]() for _i in 0..ms.len()]
+    mut done := [false for _i in 0..ms.len()]
+    if not on.is_empty()
+        if ys := dprods_each(m.d, [ms[i] for i in on], m.bf, [xs[i] for i in on])
+            for j in 0..on.len()
+                got[on[j]] = ys[j]
+                done[on[j]] = true
+    for i in 0..ms.len()
+        if not done[i]
+            got[i] = if i < qs.len() then matvec(m.d, qs[i], m.bf, xs[i]) else lmv(
+                m,
+                ls[i - qs.len()],
+                xs[i],
+            )
+    got

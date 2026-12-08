@@ -5,10 +5,11 @@ What `ail-llm` runs from GGUF files, against the 185 architectures llama.cpp nam
 file's metadata, with no per-model code, and checked with `tools/check.py`: token for
 token against `tools/ref/gguf_ref.py`, and the ids against `llama-tokenize`.
 
-`--gpu-layers exact` runs every architecture below except RWKV in its generic form
-(`src/llm/gprod.ail`, [USAGE.md](USAGE.md)): each matrix product of a token on the GPU through
-AIL's integer kernels, the rest of the layer on the CPU, the same bits as the CPU; F16, F32,
-BF16, Q4_1, Q5_1 and MXFP4 matrices stay on the CPU, and a mixture's experts too unless
+`--gpu-layers exact` runs every architecture below in its generic form
+(`src/llm/gprod.ail`, [USAGE.md](USAGE.md); RWKV's layers through `src/llm/grwkv.ail`): each
+matrix product of a token on the GPU through AIL's integer kernels, or for F32, F16 and BF16
+matrices a float kernel in software binary64, the rest of the layer on the CPU, the same bits as
+the CPU; Q4_1, Q5_1 and MXFP4 matrices stay on the CPU, and a mixture's experts too unless
 `--gpu-moe exact` puts them on the GPU (below, "Mixtures of experts on the GPU"), with the same
 bits as the CPU. `--gpu-head exact` takes the same product for any head of a kernel format.
 `--gpu-token stdf` and `stdh` run the dense families of a GGUF file of Q4_K and Q6_K matrices
@@ -278,7 +279,9 @@ convolution (`lfm2`, `lfm2moe`), the gated delta net's convolution, L2 norms, de
 gated norm (`qwen3next`, `qwen35`; `kimi-linear`'s with a decay per key feature and a sigmoid gate)
 and RWKV's wkv (`rwkv6`, `rwkv7`, `arwkv7`; `rwkv6qwen2`'s gated linear attention), each layer's
 state kept on the device between tokens, in software binary64 with the CPU's bits. The
-products go through the generic GPU products (`gprod.ail`), RWKV's excepted, which stay on the CPU.
+products go through the generic GPU products (`gprod.ail`); RWKV's (every matrix of the time mix,
+its LoRAs, and the channel mix or ARWKV 7's MLP) in stages of one `run_all` each a token
+(`grwkv.ail`).
 Checked on the cloud x86-64 box with Mesa's lavapipe (Vulkan on the CPU, `AIL_GPU=vulkan`):
 32 greedy tokens of two prompts ("The capital of France is", "def fibonacci(n):") with and
 without the option, drafts on (passes of up to 4 tokens and their rewinds); `tools/check.py`
@@ -292,9 +295,10 @@ with `CHECK_EXTRA="--gpu-layers exact"` against the NumPy reference; `tools/trac
 | Granite 4.0 H 350M | `granitehybrid` | Q8_0 | yes, 2 prompts | all match |
 | Falcon-H1 0.5B Instruct | `falcon-h1` | Q8_0 | yes, 2 prompts | - |
 | Jamba 900M v0.13 | `jamba` | Q8_0 | yes, 2 prompts | - |
-| RWKV 7 G1 0.1B | `rwkv7` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
-| RWKV 6 World 1.6B | `rwkv6` | Q8_0 | yes, 2 prompts | - |
-| ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, 1 prompt (16 tokens) | - |
+| RWKV 7 G1 0.1B | `rwkv7` | Q8_0 | yes, 2 prompts; with the products, 168 of 168 matrices | all match; `trace` all match |
+| RWKV-v7 0.1B World v3 | `rwkv7` | F16 | yes, 2 prompts; with the products, 168 of 168 matrices (float kernel) | all match; `trace` all match |
+| RWKV 6 World 1.6B | `rwkv6` | Q8_0 | yes, 2 prompts; with the products, 384 of 384 matrices | `trace` all match (`check.py` all match on the CPU) |
+| ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, 2 prompts (16 tokens); with the products, 364 of 364 matrices | - (`check.py` all match on the CPU) |
 | LFM2 350M | `lfm2` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
 | Qwen 3.5 0.8B | `qwen35` | Q8_0 | yes, 2 prompts | all match |
 | Qwen3-Next 70M TinyStories (converted) | `qwen3next` | F16, Q8_0, Q4_K_M | yes, 2 prompts each (F16: the 6 recurrent layers only; F16 products stay on the CPU) | Q8_0, Q4_K_M: all match, also with `--gpu-moe exact` |
@@ -305,6 +309,10 @@ with `CHECK_EXTRA="--gpu-layers exact"` against the NumPy reference; `tools/trac
 
 The Qwen3-Next 70M checkpoint converts with this llama.cpp's `convert_hf_to_gguf.py --no-mtp`
 (without the flag the conversion fails on its multi-token-prediction layer).
+RWKV's products on the GPU (`grwkv.ail`, 2026-12-08) were checked on cloud x86-64 with lavapipe
+on the rows above that name the matrices: 32 greedy tokens (16 for ARWKV) of both prompts with and
+without the option, and the same with `check.py` and `trace` where the row says so. RWKV plans
+no drafts (`spec.ail`), so its passes are the prompt's and `serve`'s reuse.
 
 ### Hybrids (LFM2, Qwen3-Next, Kimi Linear)
 
@@ -518,6 +526,46 @@ converted from Hugging Face with llama.cpp's `convert_hf_to_gguf.py --outtype q8
 | Gemma 3n E2B it (unsloth/gemma-3n-E2B-it-GGUF) | `gemma3n` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; tokens equal llama.cpp's to its end token (15) | 7.4 / 9.8 |
 | Gemma 4 E2B it (unsloth/gemma-4-E2B-it-GGUF) | `gemma4` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on "def fibonacci(n):" and to the end token on the other; on a chat prompt the reference's top two are 0.0014 apart and llama.cpp's own CPU paths pick differently | 3.9 / 11.1 |
 | Granite SWASH 2B (ibm-granite/granite-swash-2b, converted) | `granite_swa` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on both prompts and 24 on a 250-token prompt (past the 128 window) | 4.2 / 9.0 |
+
+### CPU decode of the newer architectures
+
+The newer families decoded 2 to 5 times slower than llama.cpp on the CPU while the
+Llama-style decoder was close. The cause was serial work between the pooled regions: the
+Mamba-2 scan and the Gated DeltaNet heads ran on the main thread, the GDN convolution,
+the MoE router, Gemma's GELU and soft cap too, and the scan's and MoE's results were
+copied and joined. All of it now runs in parts on the pool, each number computed the
+same way as before (same bits: `./run.sh samebits`, and logits and tokens hashed in four
+modes, `--kv f64`, `--stepwise`, `--kv f16`, `--act 8`, equal to the old build's).
+
+- `ssm`: the scan's state rows are made by the tasks (`ref SsmPart`) and read through
+  the state's `ref`, with no copy or join.
+- `gdn`: one task a value head (`gdn_heads`); the short convolution in 8 parts.
+- `moe`: the router in 8 parts; each down-product task makes and packs the activations
+  of the experts its rows reach (whole experts a task), then runs their rows.
+- `gq`: F32, F16 and BF16 rows by the bulk reads (`f32s_le`, `f16s_le`, `bf16s_le`).
+- Gemma 3n and 4: the MLP's GELU and the final soft cap in parts.
+
+Measured on a shared cloud box (load about 10), so only ratios: the serial share is the
+main thread's samples outside pooled regions over all samples (2 threads, perf), the
+CPU cost is single-thread task-clock a decode token, llama.cpp is `llama-bench -t 1`
+tg32. Real timings are to be taken on the Mac and the PC.
+
+| model | architecture | weights | checked | result | serial share before / after | CPU ms a token before / after | llama.cpp tok/s (1 thread) |
+|---|---|---|---|---|---|---|---|
+| Granite 4.0 H 350M | `granitehybrid` | Q4_K_M | cloud x86-64 | all match; same bits | 0.240 / 0.085 | 93 / 72 | 23.6 |
+| Qwen3.5 0.8B | `qwen35` | Q8_0 | cloud x86-64 | all match; same bits | 0.137 / 0.042 | 176 / 181 (noise) | 11.8 |
+| Granite 3.1 1B A400M Instruct | `granitemoe` | Q4_K_M | cloud x86-64 | all match; same bits | 0.121 / 0.072 | 63 / 62 | 25.3 |
+| LFM2 350M | `lfm2` | Q4_K_M | cloud x86-64 | all match; same bits | 0.057 / 0.050 | 45 / 47 (noise) | 24.0 |
+| Gemma 4 E2B it | `gemma4` | Q4_K_M | cloud x86-64 | same bits | 0.044 / 0.034 | 374 / 316 | 4.65 |
+| Qwen2.5 0.5B Instruct (control) | `qwen2` | Q4_K_M | cloud x86-64 | same bits (paths untouched) | 0.045 / 0.049 | 99 / 108 (noise) | 14.0 |
+| StableLM 2 Zephyr 1.6B | `stablelm` | Q4_K_M | cloud x86-64 | same bits (paths untouched) | | | 6.44 |
+| OLMo 2 1B Instruct | `olmo2` | Q4_K_M | cloud x86-64 | same bits (paths untouched) | | | 6.94 |
+
+Left: Qwen3.5 0.8B files with `ssm_alpha` and `ssm_beta` as two tensors (not the fused
+`ssm_beta_alpha`, for example lmstudio-community's Q4_K_M) do not load ("attn_qkv: 6144
+rows, expected 3072"); the GDN layer is only detected by the fused tensor. Gemma 4's F32
+and BF16 per-layer products still widen each row to a list; a `dot_f32_le` and
+`dot_bf16_le` kernel in AIL (like `dot_f16_le`) would remove that.
 
 ## `--gpu-layers exact` and `--gpu-head exact` checked in the cloud (x86-64, lavapipe)
 

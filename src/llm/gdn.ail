@@ -65,11 +65,13 @@ pub struct GdnState
     ## `g` and `beta` of every position, `2 * nv` a position (KDA: `nv *
     ## hk` gates, then `nv` betas).
     gb List[float]
-    ## The state after `n` positions: `nv` heads of `hv` rows of `hk`.
-    s List[float]
+    ## The state after `n` positions: `nv` heads, each `hv` rows of `hk` and
+    ## then the head's outputs of the last position (a list a head, so that
+    ## the heads advance on the pool, `gdn_heads`).
+    s List[List[float]]
     n int
     ## `ck[i]`: the state after `(i + 1) * GDN_CK` positions.
-    ck List[List[float]]
+    ck List[List[List[float]]]
     ## The numbers a position of `hist` and of `gb`; 0 for a layer without
     ## a gated delta net.
     w int
@@ -105,7 +107,7 @@ fn new_gdn_state(l Layer) GdnState
     GdnState(
         hist: [],
         gb: [],
-        s: [0.0 for _i in 0..g.nv * g.hv * g.hk],
+        s: [[0.0 for _i in 0..g.hv * g.hk + g.hv] for _h in 0..g.nv],
         n: 0,
         ck: [],
         w: gdn_conv(g),
@@ -130,8 +132,8 @@ fn gdn_truncate(mut c Cache, n int)
         if st.n > n
             st.ck = st.ck[0..(n / GDN_CK).min(st.ck.len())]
             st.s = if st.ck.is_empty() then [
-                0.0
-                for _i in 0..st.s.len()
+                [0.0 for _i in 0..r.len()]
+                for r in st.s
             ] else st.ck[st.ck.len() - 1]
             st.n = st.ck.len() * GDN_CK
         c.gdn[li] = st
@@ -157,14 +159,28 @@ fn l2n(x List[float], eps float) List[float]
 ## The convolved, SiLU'd `qkv` of position `t` of the history `hist`.
 fn gdn_conv_at(g Gdn, hist List[float], t int) List[float]
     w := gdn_conv(g)
-    mut y := [0.0 for _i in 0..w]
-    for k in 0..g.dc
-        j := t - (g.dc - 1) + k
-        if j >= 0
-            at := j * w
-            for i in 0..w
-                y[i] += hist[at + i] * g.w[i * g.dc + k]
-    [silu1(v) for v in y]
+    [
+        gdn_conv_part(g, hist, t, c * w / GDN_PARTS, (c + 1) * w / GDN_PARTS) par
+        for c in 0..GDN_PARTS
+    ].flatten()
+
+## Parts `gdn_conv_at` cuts the channels into for the pool.
+GDN_PARTS := 8
+
+## Channels `i0` to `i1 - 1` of `gdn_conv_at`: each the sum of its taps in
+## order from 0, then SiLU.
+fn gdn_conv_part(g Gdn, hist List[float], t int, i0 int, i1 int) List[float]
+    w := gdn_conv(g)
+    mut y := List[float]()
+    y.reserve(i1 - i0)
+    for i in i0..i1
+        mut s := 0.0
+        for k in 0..g.dc
+            j := t - (g.dc - 1) + k
+            if j >= 0
+                s += hist[j * w + i] * g.w[i * g.dc + k]
+        y.push(silu1(s))
+    y
 
 ## One position of the recurrence: `st.s` after position `t` (its `qkv`
 ## convolved in the history, its `g` and `beta` in `st.gb`), and the heads'
@@ -180,30 +196,95 @@ fn gdn_advance(g Gdn, mut st GdnState, t int, eps float) List[float]
     ge := [st.gb[at + x].exp() for x in 0..ng]
     qs := [l2n(c[h * g.hk..(h + 1) * g.hk], eps) for h in 0..g.nk]
     ks := [l2n(c[kd + h * g.hk..kd + (h + 1) * g.hk], eps) for h in 0..g.nk]
-    mut out := List[float]()
-    for h in 0..g.nv
-        kh := if g.tiled then h % g.nk else h / r
-        q := qs[kh]
-        k := ks[kh]
-        v := c[2 * kd + h * g.hv..2 * kd + (h + 1) * g.hv]
-        beta := st.gb[at + ng + h]
-        base := h * g.hv * g.hk
-        for j in 0..g.hv
-            row := base + j * g.hk
-            mut sum := 0.0
-            for i in 0..g.hk
-                st.s[row + i] *= if kda then ge[h * g.hk + i] else ge[h]
-                sum += st.s[row + i] * k[i]
-            dl := (v[j] - sum) * beta
-            mut o := 0.0
-            for i in 0..g.hk
-                st.s[row + i] += dl * k[i]
-                o += st.s[row + i] * q[i]
-            out.push(o * scale)
+    # Each value head's gates: KDA's one a key feature, else the head's one.
+    gks := [
+        if kda then ge[h * g.hk..(h + 1) * g.hk] else [ge[h] for _i in 0..g.hk]
+        for h in 0..g.nv
+    ]
+    betas := st.gb[at + ng..at + ng + g.nv]
+    outs := gdn_heads(g, mut st.s, qs, ks, c, gks, betas, scale)
     st.n = t + 1
     if st.n % GDN_CK == 0 and st.ck.len() < st.n / GDN_CK
         st.ck.push(st.s)
+    outs
+
+## Every value head of `gdn_advance` (`gdn_head`), the heads on the pool:
+## each reads only its own list of `heads` and replaces it with its next,
+## so the numbers are those of the heads in turn. The heads' outputs in
+## order.
+fn gdn_heads(
+    g Gdn,
+    mut heads List[List[float]],
+    qs List[List[float]],
+    ks List[List[float]],
+    c List[float],
+    gks List[List[float]],
+    betas List[float],
+    scale float,
+) List[float]
+    r := g.nv / g.nk
+    kd := g.nk * g.hk
+    hs := g.hv * g.hk
+    par for h in 0..g.nv
+        kh := if g.tiled then h % g.nk else h / r
+        heads[h] = gdn_head(
+            heads[h],
+            qs[kh],
+            ks[kh],
+            c,
+            2 * kd + h * g.hv,
+            gks[h],
+            betas[h],
+            g.hv,
+            g.hk,
+            scale,
+        )
+    mut out := List[float]()
+    out.reserve(g.nv * g.hv)
+    for h in 0..g.nv
+        for j in hs..hs + g.hv
+            out.push(heads[h][j])
     out
+
+## One value head of `gdn_advance`: its state `s` (`hv` rows of `hk`, then
+## the last token's outputs, which it ignores) decayed by `gk` (column `i`
+## by `gk[i]`: KDA's gate a key feature, else the head's gate in each) and taught `v`
+## (`c[v0..v0 + hv]`) against `k` with rate `beta`, then its outputs
+## `M q * scale`: the head's next list. A new list, not `s` changed in place:
+## a parallel loop may not pass a captured list's element as `mut`
+## (conc.par.13).
+fn gdn_head(
+    s List[float],
+    q List[float],
+    k List[float],
+    c List[float],
+    v0 int,
+    gk List[float],
+    beta float,
+    hv int,
+    hk int,
+    scale float,
+) List[float]
+    mut ns := List[float]()
+    ns.reserve(hv * hk + hv)
+    mut out := List[float]()
+    out.reserve(hv)
+    mut row := [0.0 for _i in 0..hk]
+    for j in 0..hv
+        at := j * hk
+        mut sum := 0.0
+        for i in 0..hk
+            row[i] = s[at + i] * gk[i]
+            sum += row[i] * k[i]
+        dl := (c[v0 + j] - sum) * beta
+        mut o := 0.0
+        for i in 0..hk
+            row[i] += dl * k[i]
+            o += row[i] * q[i]
+            ns.push(row[i])
+        out.push(o * scale)
+    ns.extend(out)
+    ns
 
 ## Replays the positions the state is behind its history (after
 ## `truncate`).
@@ -475,4 +556,4 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
         # One key head a value head: `ba` is b then a for each (`gdn_token`).
         _y1 := gdn_token(base, [qkv, z, [b[0], a[0], b[1], a[1]]], mut s1, 0.000001)
         _y2 := gdn_token(kda, [qkv, z, [a[0], a[0], a[1], a[1], b[0], b[1]]], mut s2, 0.000001)
-        assert(same_bits(s2.s, s1.s))
+        assert(same_bits(s2.s.flatten(), s1.s.flatten()))

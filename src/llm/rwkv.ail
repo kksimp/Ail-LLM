@@ -394,20 +394,30 @@ fn rwkv_steps(m Model, r Rwkv, mut c Cache, toks List[int]) List[List[float]]
         xs = [[xs[t][i] + outs[t][i] for i in 0..dim] for t in 0..nt]
         xf := [rwkv_norm(r, x, l.ln2, l.ln2b, eps) for x in xs]
         if r.mlp
-            gs := mk(m, l.f_gate, xf)
-            us := mk(m, l.f_up, xf)
-            outs = mk(m, l.f_down, [swiglu(gs[t], us[t], 0, gs[t].len()) for t in 0..nt])
+            gu := rprods(m, [l.f_gate, l.f_up], [xf, xf], [], []).0
+            gs := gu[0]
+            us := gu[1]
+            outs = rprods(
+                m,
+                [l.f_down],
+                [[swiglu(gs[t], us[t], 0, gs[t].len()) for t in 0..nt]],
+                [],
+                [],
+            ).0[0]
         else
             pf := [if t == 0 then st.ffn else xf[t - 1] for t in 0..nt]
             sx := [[pf[t][i] - xf[t][i] for i in 0..dim] for t in 0..nt]
             xk := [[xf[t][i] + sx[t][i] * l.c_lerp_k[i] for i in 0..dim] for t in 0..nt]
-            kc := [[v.max(0.0) * v.max(0.0) for v in y] for y in mk(m, l.c_k, xk)]
-            vv := mk(m, l.c_v, kc)
             if r.v7
-                outs = vv
+                ks := rprods(m, [l.c_k], [xk], [], []).0[0]
+                kc := [[v.max(0.0) * v.max(0.0) for v in y] for y in ks]
+                outs = rprods(m, [l.c_v], [kc], [], []).0[0]
             else
                 xr := [[xf[t][i] + sx[t][i] * l.c_lerp_r[i] for i in 0..dim] for t in 0..nt]
-                rr := mk(m, l.c_r, xr)
+                kr := rprods(m, [l.c_k, l.c_r], [xk, xr], [], []).0
+                kc := [[v.max(0.0) * v.max(0.0) for v in y] for y in kr[0]]
+                vv := rprods(m, [l.c_v], [kc], [], []).0[0]
+                rr := kr[1]
                 outs = [[sigmoid(rr[t][i]) * vv[t][i] for i in 0..dim] for t in 0..nt]
         xs = [[xs[t][i] + outs[t][i] for i in 0..dim] for t in 0..nt]
         if r.rescale > 0 and (li + 1) % r.rescale == 0
@@ -494,8 +504,11 @@ fn rwkv_group_norm(y List[float], r Rwkv, w List[float], b List[float]) List[flo
 
 ## RWKV 7's time mix (`build_rwkv7_time_mix`) of tokens whose normed
 ## inputs are `xa` and their previous tokens' `pa`, from the wkv state `s0`:
-## each token's output and wkv state after it, and the first layer's values
-## (`vf`, empty in the first layer).
+## each token's output and wkv state after it (empty with the wkv on the
+## device, grec.ail `grec_wkv`), and the first layer's values (`vf`, empty
+## in the first layer). The products run in three stages (`rprods`): the
+## receptance, key, value and the LoRAs' first matrices; their second
+## matrices; the output.
 fn time_mix7(
     m Model,
     r Rwkv,
@@ -512,97 +525,89 @@ fn time_mix7(
     n := r.hs
     # Six mixes (r, w, k, v, a, g), five without the gate's LoRA.
     xs := shifted(xa, pa, l.lerp, dim)
-    rq := mk(m, l.r, xs[0])
-    kq := mk(m, l.k, xs[2])
-    vq := mk(m, l.v, xs[3])
-    first := if vf.is_empty() then vq else vf
-    if g := m.grec
-        return time_mix7_dev(m, r, l, xs, rq, kq, vq, vf, li, prev, g)
-    mut s := s0
-    mut ys := List[List[float]]()
-    mut ss := List[List[float]]()
-    for t in 0..nt
-        wl := lmv(m, l.dw2, [x.tanh() for x in lmv(m, l.dw1, xs[1][t])])
-        w := [(-0.606531 * sigmoid(l.w0[i] + wl[i])).exp() for i in 0..dim]
-        mut v := vq[t]
-        if not vf.is_empty()
-            mx := lmv(m, l.v2, lmv(m, l.v1, xs[3][t]))
-            v = [v[i] + (vf[t][i] - v[i]) * sigmoid(l.v0[i] + mx[i]) for i in 0..dim]
-        am := lmv(m, l.a2, lmv(m, l.a1, xs[4][t]))
-        a := [sigmoid(l.a0[i] + am[i]) for i in 0..dim]
-        kt := kq[t]
-        kk := l2_heads([kt[i] * l.k_k[i] for i in 0..dim], r.nh, n)
-        k := [kt[i] + (a[i] * kt[i] * l.k_a[i] - kt[i] * l.k_a[i]) for i in 0..dim]
-        rt := rq[t]
-        heads := [wkv7_head(s, rt, w, k, v, kk, a, h, n) par for h in 0..r.nh]
-        y0 := rwkv_group_norm([hd.0 for hd in heads].flatten(), r, l.gn, l.gnb)
-        s = [hd.1 for hd in heads].flatten()
-        rk := [rk_head(k, rt, l.r_k, h * n, n) for h in 0..r.nh]
-        mut y := [y0[j] + v[j] * rk[j / n] for j in 0..dim]
-        if l.has_g
-            gm := lmv(m, l.g2, [sigmoid(x) for x in lmv(m, l.g1, xs[5][t])])
-            y = [y[i] * gm[i] for i in 0..dim]
-        ys.push(y)
-        ss.push(s)
-    (mk(m, l.o, ys), ss, first)
-
-## `time_mix7` with the wkv on the device (grec.ail `grec_wkv`): the
-## per-token inputs as the CPU makes them, then every token's wkv in one run,
-## then the outputs; the states stay on the device (empty here).
-fn time_mix7_dev(
-    m Model,
-    r Rwkv,
-    l RwkvLayer,
-    xs List[List[List[float]]],
-    rq List[List[float]],
-    kq List[List[float]],
-    vq List[List[float]],
-    vf List[List[float]],
-    li int,
-    prev RwkvState,
-    gr GRec,
-)(List[List[float]], List[List[float]], List[List[float]])
-    dim := m.cfg.dim
-    nt := rq.len()
-    n := r.hs
-    first := if vf.is_empty() then vq else vf
+    has_v := not vf.is_empty()
+    mut la := [l.dw1, l.a1]
+    mut xla := [xs[1], xs[4]]
+    if has_v
+        la.push(l.v1)
+        xla.push(xs[3])
+    if l.has_g
+        la.push(l.g1)
+        xla.push(xs[5])
+    p1 := rprods(m, [l.r, l.k, l.v], [xs[0], xs[2], xs[3]], la, xla)
+    rq := p1.0[0]
+    kq := p1.0[1]
+    vq := p1.0[2]
+    h1 := p1.1
+    first := if has_v then vf else vq
+    mut lb := [l.dw2, l.a2]
+    mut xlb := [[[x.tanh() for x in y] for y in h1[0]], h1[1]]
+    if has_v
+        lb.push(l.v2)
+        xlb.push(h1[2])
+    if l.has_g
+        lb.push(l.g2)
+        xlb.push([[sigmoid(x) for x in y] for y in h1[h1.len() - 1]])
+    h2 := rprods(m, [], [], lb, xlb).1
     mut ins := List[float]()
+    mut ws := List[List[float]]()
     mut vs := List[List[float]]()
     mut ks := List[List[float]]()
+    mut kks := List[List[float]]()
+    mut aas := List[List[float]]()
     for t in 0..nt
-        wl := lmv(m, l.dw2, [x.tanh() for x in lmv(m, l.dw1, xs[1][t])])
+        wl := h2[0][t]
         w := [(-0.606531 * sigmoid(l.w0[i] + wl[i])).exp() for i in 0..dim]
         mut v := vq[t]
-        if not vf.is_empty()
-            mx := lmv(m, l.v2, lmv(m, l.v1, xs[3][t]))
+        if has_v
+            mx := h2[2][t]
             v = [v[i] + (vf[t][i] - v[i]) * sigmoid(l.v0[i] + mx[i]) for i in 0..dim]
-        am := lmv(m, l.a2, lmv(m, l.a1, xs[4][t]))
+        am := h2[1][t]
         a := [sigmoid(l.a0[i] + am[i]) for i in 0..dim]
         kt := kq[t]
         kk := l2_heads([kt[i] * l.k_k[i] for i in 0..dim], r.nh, n)
         k := [kt[i] + (a[i] * kt[i] * l.k_a[i] - kt[i] * l.k_a[i]) for i in 0..dim]
-        ins.extend(rq[t])
-        ins.extend(w)
-        ins.extend(k)
-        ins.extend(v)
-        ins.extend(kk)
-        ins.extend(a)
+        ws.push(w)
         vs.push(v)
         ks.push(k)
-    run := grec_wkv(gr, li, prev, ins, nt, true, false) else err
-        unreachable("--gpu-layers: {err.msg}")
+        kks.push(kk)
+        aas.push(a)
+    # Every token's wkv: on the device in one run, else here in order.
+    mut wy := List[List[float]]()
+    mut ss := List[List[float]]()
+    if gr := m.grec
+        for t in 0..nt
+            ins.extend(rq[t])
+            ins.extend(ws[t])
+            ins.extend(ks[t])
+            ins.extend(vs[t])
+            ins.extend(kks[t])
+            ins.extend(aas[t])
+        wy = grec_wkv(gr, li, prev, ins, nt, true, false) else err
+            unreachable("--gpu-layers: {err.msg}")
+        ss = [List[float]() for _t in 0..nt]
+    else
+        mut s := s0
+        for t in 0..nt
+            heads := [
+                wkv7_head(s, rq[t], ws[t], ks[t], vs[t], kks[t], aas[t], h, n) par
+                for h in 0..r.nh
+            ]
+            wy.push([hd.0 for hd in heads].flatten())
+            s = [hd.1 for hd in heads].flatten()
+            ss.push(s)
     mut ys := List[List[float]]()
     for t in 0..nt
-        y0 := rwkv_group_norm(run[t], r, l.gn, l.gnb)
+        y0 := rwkv_group_norm(wy[t], r, l.gn, l.gnb)
         rt := rq[t]
         v := vs[t]
         rk := [rk_head(ks[t], rt, l.r_k, h * n, n) for h in 0..r.nh]
         mut y := [y0[j] + v[j] * rk[j / n] for j in 0..dim]
         if l.has_g
-            gm := lmv(m, l.g2, [sigmoid(x) for x in lmv(m, l.g1, xs[5][t])])
+            gm := h2[h2.len() - 1][t]
             y = [y[i] * gm[i] for i in 0..dim]
         ys.push(y)
-    (mk(m, l.o, ys), [List[float]() for _t in 0..nt], first)
+    (rprods(m, [l.o], [ys], [], []).0[0], ss, first)
 
 ## `x` with each head's `n` numbers over their length (ggml's `l2_norm`,
 ## eps 1e-12).
@@ -658,7 +663,9 @@ fn wkv7_head(
     (out, s)
 
 ## RWKV 6's time mix (`build_rwkv6_time_mix`) of tokens as `time_mix7`'s:
-## each token's output and wkv state after it.
+## each token's output and wkv state after it. The products run in five
+## stages (`rprods`): the shift's LoRA's two matrices, the receptance, key,
+## value, gate and the decay's first matrix, its second, the output.
 fn time_mix6(
     m Model,
     r Rwkv,
@@ -673,27 +680,37 @@ fn time_mix6(
     nt := xa.len()
     n := r.hs
     # The five mixes (w, k, v, r, g) add a LoRA's of the shifted input.
-    mut xs := [List[List[float]]() for _j in 0..5]
-    for t in 0..nt
-        sx := [pa[t][i] - xa[t][i] for i in 0..dim]
-        xxx := [xa[t][i] + sx[i] * l.lerp_x[i] for i in 0..dim]
-        hid := [x.tanh() for x in lmv(m, l.w1, xxx)]
-        ex := hid.len() / 5
+    sxs := [[pa[t][i] - xa[t][i] for i in 0..dim] for t in 0..nt]
+    xxx := [[xa[t][i] + sxs[t][i] * l.lerp_x[i] for i in 0..dim] for t in 0..nt]
+    hid := [[x.tanh() for x in y] for y in rprods(m, [], [], [l.w1], [xxx]).1[0]]
+    ex := hid[0].len() / 5
+    mixes := rprods(m, [], [], l.w2s, [
+        [hid[t][j * ex..(j + 1) * ex] for t in 0..nt]
         for j in 0..5
-            mix := lmv(m, l.w2s[j], hid[j * ex..(j + 1) * ex])
-            xs[j].push([xa[t][i] + sx[i] * (mix[i] + l.lerp[j * dim + i]) for i in 0..dim])
+    ]).1
+    xs := [
+        [
+            [xa[t][i] + sxs[t][i] * (mixes[j][t][i] + l.lerp[j * dim + i]) for i in 0..dim]
+            for t in 0..nt
+        ]
+        for j in 0..5
+    ]
     # RWKV6Qwen2's biases of r, k and v come with their matrices (`glin`).
-    rq := mk(m, l.r, xs[3])
-    kq0 := [kv_heads(r, y) for y in mk(m, l.k, xs[1])]
-    vq := [kv_heads(r, y) for y in mk(m, l.v, xs[2])]
-    gq := mk(m, l.gate, xs[4])
+    p3 := rprods(m, [l.r, l.k, l.v, l.gate], [xs[3], xs[1], xs[2], xs[4]], [l.dw1], [xs[0]])
+    rq := p3.0[0]
+    kq0 := [kv_heads(r, y) for y in p3.0[1]]
+    vq := [kv_heads(r, y) for y in p3.0[2]]
+    gq := p3.0[3]
+    wls := rprods(m, [], [], [l.dw2], [[[x.tanh() for x in y] for y in p3.1[0]]]).1[0]
+    ws := [[(-(l.w0[i] + wls[t][i]).exp()).exp() for i in 0..dim] for t in 0..nt]
     scale := 1.0 / n.to_float().sqrt()
-    ws := [rwkv6_decay(m, l, xs[0][t]) for t in 0..nt]
     # RWKV6Qwen2: the keys times `1 - w` (ggml's `k - k * w`).
     kq := if r.qrwkv then [
         [kq0[t][i] - kq0[t][i] * ws[t][i] for i in 0..dim]
         for t in 0..nt
     ] else kq0
+    mut wy := List[List[float]]()
+    mut ss := List[List[float]]()
     if gr := m.grec
         mut ins := List[float]()
         for t in 0..nt
@@ -701,35 +718,26 @@ fn time_mix6(
             ins.extend(ws[t])
             ins.extend(kq[t])
             ins.extend(vq[t])
-        run := grec_wkv(gr, li, prev, ins, nt, false, r.qrwkv) else err
+        wy = grec_wkv(gr, li, prev, ins, nt, false, r.qrwkv) else err
             unreachable("--gpu-layers: {err.msg}")
-        mut dys := List[List[float]]()
+        ss = [List[float]() for _t in 0..nt]
+    else
+        mut s := s0
         for t in 0..nt
-            y := rwkv_group_norm(run[t], r, l.gn, l.gnb)
-            g := gq[t]
-            dys.push([y[i] * rwkv6_gate(r, g[i]) for i in 0..dim])
-        return (mk(m, l.o, dys), [List[float]() for _t in 0..nt])
-    mut s := s0
+            w := ws[t]
+            heads := if r.qrwkv then [gla_head(s, rq[t], w, kq[t], vq[t], scale, h, n) par for h in 0..r.nh] else [
+                wkv6_head(s, rq[t], w, kq[t], vq[t], l.first, h, n) par
+                for h in 0..r.nh
+            ]
+            wy.push([hd.0 for hd in heads].flatten())
+            s = [hd.1 for hd in heads].flatten()
+            ss.push(s)
     mut ys := List[List[float]]()
-    mut ss := List[List[float]]()
     for t in 0..nt
-        w := ws[t]
-        heads := if r.qrwkv then [gla_head(s, rq[t], w, kq[t], vq[t], scale, h, n) par for h in 0..r.nh] else [
-            wkv6_head(s, rq[t], w, kq[t], vq[t], l.first, h, n) par
-            for h in 0..r.nh
-        ]
-        y := rwkv_group_norm([hd.0 for hd in heads].flatten(), r, l.gn, l.gnb)
-        s = [hd.1 for hd in heads].flatten()
+        y := rwkv_group_norm(wy[t], r, l.gn, l.gnb)
         g := gq[t]
         ys.push([y[i] * rwkv6_gate(r, g[i]) for i in 0..dim])
-        ss.push(s)
-    (mk(m, l.o, ys), ss)
-
-## RWKV 6's decay of a token whose decay input is `xw`:
-## `exp(-exp(w0 + w2 tanh(w1 xw)))`.
-fn rwkv6_decay(m Model, l RwkvLayer, xw List[float]) List[float]
-    wl := lmv(m, l.dw2, [x.tanh() for x in lmv(m, l.dw1, xw)])
-    [(-(l.w0[i] + wl[i]).exp()).exp() for i in 0..l.w0.len()]
+    (rprods(m, [l.o], [ys], [], []).0[0], ss)
 
 ## Keys or values of `nkv` heads as every head's (ggml's `repeat`: head `h`
 ## reads head `h / (nh / nkv)`); the same list where they are as many.
