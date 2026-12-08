@@ -62,6 +62,14 @@ pub struct Ssm
 pub struct SsmState
     conv List[float]
     s List[float]
+    ## On the GPU (grec.ail): the pool slot holding this state and the
+    ## version it was written as (`conv` and `s` then empty, `cn` and `sn`
+    ## their lengths); -1 for a state held here.
+    slot int = -1
+    ver int = 0
+    cn int = 0
+    sn int = 0
+    pool ref SsPool? = none
 
 ## The states of every layer after position `pos`.
 pub struct SsmSnap
@@ -91,26 +99,33 @@ fn ssm_zero(s Ssm) ref SsmState
 ## The empty states of `m`'s layers for a new cache: none where no layer has
 ## a mixer.
 fn ssm_states(m Model) List[ref SsmState]
+    if r := m.grec
+        # RWKV keeps its own states (`Cache.rwkv`).
+        return if has_rwkv(m) then [] else grec_states(r)
     if not model_has_ssm(m)
         return []
     [if s := l.ssm then ssm_zero(s) else ref SsmState(conv: [], s: []) for l in m.layers]
 
 ## `st` with every number 0.
 fn ssm_zeroed(st ref SsmState) ref SsmState
-    ref SsmState(conv: [0.0 for _ in 0..st.conv.len()], s: [0.0 for _ in 0..st.s.len()])
+    ref SsmState(
+        conv: [0.0 for _ in 0..st.conv.len().max(st.cn)],
+        s: [0.0 for _ in 0..st.s.len().max(st.sn)],
+    )
 
 ## The furthest position at most `n` that `c` can be cut back to: `n` for a
 ## cache without state-space layers, else `n` where the cache is there or has
 ## its states (`Cache.ss_snaps`), else the latest snapshot before it, else 0.
 pub fn ssm_reach(c Cache, n int) int
-    if c.ss.is_empty() or n >= c.pos
+    if c.ss.is_empty() or (n >= c.pos and c.ss.all(|st| ss_held(st)))
         return n
     mut best := 0
+    # A snapshot the GPU no longer holds (grec.ail) is skipped.
     for sn in c.ss_snaps
-        if sn.pos <= n and sn.pos > best
+        if sn.pos <= n and sn.pos > best and snap_held(sn)
             best = sn.pos
     for sn in c.ss_marks
-        if sn.pos <= n and sn.pos > best
+        if sn.pos <= n and sn.pos > best and snap_held(sn)
             best = sn.pos
     best
 
@@ -125,7 +140,7 @@ fn ssm_cut(mut c Cache, n int)
         c.ss_marks = []
         return
     for sn in c.ss_snaps.concat(c.ss_marks)
-        if sn.pos == n
+        if sn.pos == n and snap_held(sn)
             c.ss = sn.st
             c.ss_snaps = [p for p in c.ss_snaps if p.pos <= n]
             c.ss_marks = [p for p in c.ss_marks if p.pos <= n]
@@ -354,8 +369,18 @@ fn ssm_layer(
     sn List[float],
 ) List[float]
     h := pre_norm(m, x, l.ln1, l.ln1b)
-    y0, nst := ssm_mid(m, s, c.ss[li], matvec(m.d, s.inp, m.bf, h))
-    c.ss[li] = nst
+    proj := matvec(m.d, s.inp, m.bf, h)
+    mut y0 := List[float]()
+    if r := m.grec
+        run := grec_ssm(m, r, s, li, [proj], [0], [c.ss[li]]) else err
+            unreachable("--gpu-layers: {err.msg}")
+        ys, nsts := run
+        y0 = ys[0]
+        c.ss[li] = nsts[0]
+    else
+        y1, nst := ssm_mid(m, s, c.ss[li], proj)
+        y0 = y1
+        c.ss[li] = nst
     mut y := matvec(m.d, s.out, m.bf, y0)
     if s.attn
         a := ssm_att(m, l, h, mut c.kv[li], pos, cs, sn)
@@ -392,11 +417,20 @@ fn ssm_layer_multi(
     hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
     projs := matvecs_k_ns(m.d, [s.inp], m.bf, hs, mut ns)[0]
     mut ys := List[List[float]]()
-    for t in 0..nt
-        y, nst := ssm_mid(m, s, caches[owner[t]].ss[li], projs[t])
-        ys.push(y)
-        caches[owner[t]].ss[li] = nst
-        pend[t][li] = nst
+    if r := m.grec
+        run := grec_ssm(m, r, s, li, projs, owner, [c.ss[li] for c in caches]) else err
+            unreachable("--gpu-layers: {err.msg}")
+        gys, nsts := run
+        ys = gys
+        for t in 0..nt
+            caches[owner[t]].ss[li] = nsts[t]
+            pend[t][li] = nsts[t]
+    else
+        for t in 0..nt
+            y, nst := ssm_mid(m, s, caches[owner[t]].ss[li], projs[t])
+            ys.push(y)
+            caches[owner[t]].ss[li] = nst
+            pend[t][li] = nst
     mut ms := matvecs_k_ns(m.d, [s.out], m.bf, ys, mut ns)[0]
     if s.attn
         for t in 0..nt

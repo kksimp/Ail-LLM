@@ -5,12 +5,18 @@ What `ail-llm` runs from GGUF files, against the 185 architectures llama.cpp nam
 file's metadata, with no per-model code, and checked with `tools/check.py`: token for
 token against `tools/ref/gguf_ref.py`, and the ids against `llama-tokenize`.
 
-Architectures beyond the plain decoder (Qwen 2) run on the CPU only for now, and the GPU
-and Neural Engine options refuse them with a note, with one exception: `--gpu-token stdf`
-and `stdh` run the dense families of a GGUF file of Q4_K and Q6_K matrices (see
-[On the GPU](#on-the-gpu)). The encoders (`embed`) and T5 put their Q8_0 and Q4_0 products on
-the GPU with `--gpu-layers exact`, the CPU's bits (below, [USAGE.md](USAGE.md#embeddings)).
-Weights: Q2_K to Q6_K, Q4_0, Q5_0,
+`--gpu-layers exact` runs every architecture below except RWKV in its generic form
+(`src/llm/gprod.ail`, [USAGE.md](USAGE.md)): each matrix product of a token on the GPU through
+AIL's integer kernels, the rest of the layer on the CPU, the same bits as the CPU; F16, F32,
+BF16, Q4_1, Q5_1 and MXFP4 matrices stay on the CPU, and a mixture's experts too unless
+`--gpu-moe exact` puts them on the GPU (below, "Mixtures of experts on the GPU"), with the same
+bits as the CPU. `--gpu-head exact` takes the same product for any head of a kernel format.
+`--gpu-token stdf` and `stdh` run the dense families of a GGUF file of Q4_K and Q6_K matrices
+as a whole token on the GPU (see [On the GPU](#on-the-gpu)). The recurrent and hybrid families' state updates (RWKV's too) also run on the GPU with
+`--gpu-layers exact` (below, "On the GPU: the recurrent layers"). Beyond those, the whole-token GPU
+and Neural Engine options refuse other architectures with a note. The encoders (`embed`) and
+T5 put their Q8_0 and Q4_0 products on the GPU with `--gpu-layers exact`, the CPU's bits
+(below, [USAGE.md](USAGE.md#embeddings)). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
 Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0 and TQ1_0 and
 TQ2_0 to Q4_0 at load; F32, F16,
 BF16, Q4_1, Q5_1, IQ4_XS, MXFP4, Q5_0 and IQ4_NL experts by dequantized rows (kernels asked for in
@@ -253,6 +259,37 @@ same weights written out as F32 (`llama-quantize --allow-requantize`) every toke
 | Falcon-H1 0.5B Instruct (ggml-org/Falcon-H1-0.5B-Instruct-Q8_0-GGUF) | `falcon-h1` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on 4 prompts |
 | Jamba 900M v0.13 (bartowski/pszemraj_jamba-900M-v0.13-KIx2-GGUF) | `jamba` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
 
+### On the GPU: the recurrent layers
+
+`--gpu-layers exact` on these models runs each recurrent layer's state update on the GPU
+(`src/llm/grec.ail`, [USAGE.md](USAGE.md)): Mamba's and Mamba 2's convolution, selective scan,
+gate and grouped norm (`mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`), LFM2's short
+convolution (`lfm2`, `lfm2moe`), the gated delta net's convolution, L2 norms, delta rule and
+gated norm (`qwen3next`, `qwen35`) and RWKV's wkv (`rwkv6`, `rwkv7`, `arwkv7`), each layer's
+state kept on the device between tokens, in software binary64 with the CPU's bits. The
+products go through the generic GPU products (`gprod.ail`), RWKV's excepted, which stay on the CPU.
+Checked on the cloud x86-64 box with Mesa's lavapipe (Vulkan on the CPU, `AIL_GPU=vulkan`):
+32 greedy tokens of two prompts ("The capital of France is", "def fibonacci(n):") with and
+without the option, drafts on (passes of up to 4 tokens and their rewinds); `tools/check.py`
+with `CHECK_EXTRA="--gpu-layers exact"` against the NumPy reference; `tools/trace.py` with
+`--serve-arg --gpu-layers --serve-arg exact` (the engine's prefix reuse against fresh CPU runs).
+
+| model | architecture | weights | GPU tokens equal the CPU's | `check.py` with the option |
+|---|---|---|---|---|
+| Mamba 130M | `mamba` | F16 | yes, 2 prompts | - |
+| Mamba 2 130M | `mamba2` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
+| Granite 4.0 H 350M | `granitehybrid` | Q8_0 | yes, 2 prompts | all match |
+| Falcon-H1 0.5B Instruct | `falcon-h1` | Q8_0 | yes, 2 prompts | - |
+| Jamba 900M v0.13 | `jamba` | Q8_0 | yes, 2 prompts | - |
+| RWKV 7 G1 0.1B | `rwkv7` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
+| RWKV 6 World 1.6B | `rwkv6` | Q8_0 | yes, 2 prompts | - |
+| ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, 1 prompt (16 tokens) | - |
+| LFM2 350M | `lfm2` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
+| Qwen 3.5 0.8B | `qwen35` | Q8_0 | yes, 2 prompts | all match |
+
+Not checked on the GPU: `qwen3next` (its layout of the delta net's projections differs from
+Qwen 3.5's; the 70M conversion failed with this llama.cpp) and `lfm2moe`.
+
 ### Hybrids (LFM2, Qwen3-Next)
 
 Each against `tools/ref/gguf_ref.py` (`tools/check.py`: "all match" with `--kv f64` and the
@@ -287,6 +324,31 @@ few GB.
 
 `arctic` is left out: a tiny random file matches the reference, but llama.cpp picks other
 experts at some positions, and the difference was not found.
+
+### Mixtures of experts on the GPU
+
+`--gpu-moe exact` (`src/llm/gmoe.ail`, [USAGE.md](USAGE.md)) runs the picked experts', the
+shared expert's and GroveMoE's chunk experts' products on AIL's block kernels
+(std.gpu.quant) for every mixture architecture above: the router, every gating form,
+selection bias, group-limited routing and Llama 4's weights before the experts stay the CPU's
+code, and the products are the CPU's bit for bit (the integer block sums from the device, the
+fold on the device through std.gpu.decode's `fold` or on the CPU in its order). Expert tensors
+in Q4_0, Q8_0 and Q2_K to Q6_K run there; Q5_0, MXFP4, IQ4_NL, IQ4_XS and float experts
+(Qwen1.5-MoE's and DeepSeek-V2-Lite's Q5_0, gpt-oss's MXFP4) stay on the CPU, as do the
+attention and the dense layers. Checked in the cloud (x86-64) on Vulkan through Mesa's
+lavapipe (llvmpipe, a software device), the greedy tokens of `--gpu-moe exact` against the
+CPU's on a prompt of 8 tokens, 16 generated, in the exact mode and with `--act 8` (`tools/check.py`
+with `CHECK_EXTRA="--gpu-moe exact"` against the NumPy reference where noted); also with
+`AIL_LLM_SOFT_F64=1` (the fold in software binary64, Metal's arithmetic) on two tiny files.
+Not yet run on Metal or CUDA.
+
+| model | architecture | expert weights | GPU tokens equal the CPU's |
+|---|---|---|---|
+| Granite 3.1 1B A400M Instruct | `granitemoe` | Q4_K, Q6_K | yes, both modes; `tools/check.py` with `--gpu-moe exact`: all match |
+| the same, requantized (`llama-quantize --allow-requantize Q2_K`) | `granitemoe` | Q2_K, Q3_K | yes, both modes |
+| the same, requantized (`Q5_K_M`) | `granitemoe` | Q5_K, Q6_K | yes, both modes |
+| SmallThinker 4B-A0.6B Instruct | `smallthinker` (router on the layer input, ReLU experts) | Q4_K, Q6_K | yes, both modes |
+| tiny random, quantized to Q4_0 and to Q8_0 (`llama-quantize`; `tools/check.py` on the CPU: all match on `llama4`, `grovemoe`, `bailingmoe2`) | `deepseek`, `ernie4_5-moe`, `bailingmoe`, `bailingmoe2`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `minicpm5_moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `deepseek2` (absorbed) | Q4_0, Q8_0 (GroveMoE's chunk experts of 16 columns stay F32 on the CPU) | yes, both modes |
 
 ### Decoders (the architecture sweep)
 
@@ -325,8 +387,8 @@ gguf-py, run against llama.cpp the same way.
 | Nemotron Mini 4B Instruct | `nemotron` | Q3_K_L | equal on both (one stops at end of text); chat equal |
 | Qwen2.5 0.5B Instruct | `qwen2` | Q5_0, Q8_0 | all match; 32 equal on both; chat equal |
 | Phi-2 | `phi2` | Q5_0, Q6_K | equal on both |
-| XVERSE 7B Chat | `xverse` | Q2_K, Q3_K, Q6_K | equal on one; 8 then apart on the other (1.8, a degenerate repeat where `--act 8` moves the logits as far) |
-| Baichuan 2 7B Chat | `baichuan` | Q2_K, Q3_K, Q6_K | 7 then a near tie (0.72 at 35); apart at once on the other (0.20 at 66, the logits 0.26 apart after a common shift) |
+| XVERSE 7B Chat | `xverse` | Q2_K, Q3_K, Q6_K | equal on one; 8 then apart on the other (1.8, a degenerate repeat); llama.cpp's 8-bit rounding, shown below |
+| Baichuan 2 7B Chat | `baichuan` | Q2_K, Q3_K, Q6_K | 7 then apart (0.72 at 35); apart at once on the other (0.20 at 66), where llama.cpp without repacked weights gives ail-llm's 16 tokens; llama.cpp's 8-bit rounding, shown below |
 | CodeShell 7B | `codeshell` | Q2_K, Q3_K, Q6_K | 10 equal on both |
 | tiny, 3 layers | `glm4` | F32, IQ4_NL, IQ4_XS | 24 equal (before the fix: apart at once); IQ4_NL, IQ4_XS: all match |
 | tiny, 3 layers | `orion`, `plamo`, `seed_oss` | F32 | logits equal; 24 tokens equal on both |
@@ -335,6 +397,34 @@ gguf-py, run against llama.cpp the same way.
 Chat: EXAONE 4's template drops the system turn in llama.cpp (its `continue`); ail-llm
 renders what Jinja renders. XVERSE and Baichuan 2 files carry no template: `--chat`
 refuses them by name, where llama.cpp falls back to ChatML.
+
+Baichuan 2 and XVERSE 7B Q2_K: the tokens part through llama.cpp's rounding of the
+products' inputs, not a difference in the graph (2026-12-08, AIL 13ea0082). A batched
+float64 forward of the same file (the reference's dequantization, `gguf_ref.py`) was run at
+each first diverging step, once exact and once with every product's input rounded as ggml
+does on the CPU (Q8_K blocks of 256 for the K-quant weights, f16 queries, keys and values).
+Logit differences below are after removing the common shift (rms over the vocabulary).
+
+| step (llama.cpp's top two) | ail-llm | exact reference | rounded reference | llama.cpp | llama.cpp, no repack |
+|---|---|---|---|---|---|
+| Baichuan, France, token 7 (12577 over 2110) | -0.83 | -0.83 | +0.96 | +0.78 | +0.82 |
+| Baichuan, fibonacci, token 0 (3732 over 3027) | -0.93 | -0.93 | -0.53 | +0.21 | -0.50 |
+| XVERSE, fibonacci, token 8 (64 over 9044) | (9044) | -0.05 | +1.72 | +1.28 | +1.32 |
+
+ail-llm's logits (`--kv f64`) equal the exact reference's (max difference under 5e-4) at both Baichuan
+steps. At the France step llama.cpp's logits are 0.73 to 0.80 rms from the exact reference
+and 0.09 to 0.16 from the rounded one; the last token's hidden state is 23% (relative
+norm) from the exact one after layer 7 and 0.5% from the rounded one. The cause is the
+model's massive activations: the newline token's residual reaches 99 in layers 2 to 6 and
+layer 7's MLP (inputs up to 40 in a Q8_K block) cancels it, so 8-bit rounding of large
+terms leaves errors as large as what remains. llama.cpp is as sensitive itself: its
+repacked Q2_K kernels (`q2_K_8x8`, for `attn_q` and `attn_k`) sum in another order, the
+last-bit differences flip roundings downstream, and with repacking off
+(`use_extra_bufts = false`) llama.cpp picks 3027 at the fibonacci step and gives ail-llm's
+16 tokens; on the France prompt its two paths part at token 4 (gaps 0.16 and 0.03). On
+XVERSE the exact reference picks ail-llm's token at a near tie (0.05) and the rounded one
+llama.cpp's. ail-llm keeps its exact products; `--act 8` is not llama.cpp's rounding and
+does not reproduce it.
 
 ### Decoders (the dense lane)
 
@@ -353,13 +443,32 @@ against `llama-tokenize` (`tools/tokcheck.py`, 60 texts), and 32 greedy tokens a
 | Nanbeige 4.2 3B | `nanbeige` | Q4_K_M | no reference (too slow here); tokens equal llama.cpp's up to near ties (top two 0.05 apart in llama.cpp) |
 | DeciLM 7B Instruct | `deci` | Q2_K | no reference (too big); 32 tokens equal llama.cpp's, and on a story prompt up to a near tie (0.07) |
 | Jais-2 8B fine-tune | `jais2` | Q2_K | no reference (too big); 32 tokens equal llama.cpp's |
-| Apertus 8B Instruct | `apertus` | Q2_K | no full check (too big); the reference's top two logits after a 9-token prompt equal ail-llm's to 0.003; llama.cpp's own logits differ from both (correlation 0.986), most likely because it rounds the activations to 8 bits, and its tokens split from the third on |
+| Apertus 8B Instruct | `apertus` | Q2_K | no full check (too big); 2 tokens equal llama.cpp's, then a near tie of the exact run (0.31) that llama.cpp's 8-bit activations flip; with only that rounding taken out of llama.cpp, its logits equal ail-llm's to 0.02 and its 32 tokens equal (see below) |
+| Apertus v1.1 0.5B Instruct (mradermacher GGUF) | `apertus` | F16, Q8_0, Q2_K | all match (Q8_0, Q2_K); F16, Q8_0: 16 tokens equal llama.cpp's; Q2_K: 1, then apart, and 16 equal (logits within 0.004) with llama.cpp's activation rounding taken out |
 
 llama.cpp's `bitnet` graph gates its MLP with SiLU, which this file's model (trained with
 ReLU squared) did not use, so both programs write the same poor text; `ail-llm` follows
-llama.cpp. On the Apertus file, `--act 8` moves the logits as far as llama.cpp's rounding
-does (correlation 0.982 with the exact run): the model's xIELU MLPs make activations large
-enough that 8-bit rounding changes its picks.
+llama.cpp.
+
+Apertus leaves llama.cpp only through llama.cpp's rounding of each CPU product's input to 8
+bits (`Q8_K`: blocks of 256 by their largest magnitude, for K-quant weights). Proven with a
+local llama.cpp (not committed) whose products multiply the dequantized weights by the
+unrounded f32 activations: on the 8B Q2_K file its logits then equal ail-llm's to 0.02 (largest
+difference; 14.4 stock; correlation 1.0000 against 0.974) and its 32 tokens equal ail-llm's;
+with the f32 cache too, to 0.0005. The 0.5B files agree (Q2_K: 0.004 against 10 stock), and the 0.5B F16 file, whose
+products round to half precision only, is within 0.016 stock. So the graph (xIELU and its
+softplus transforms, the per-head q and k norms, `rope_freqs`, NEOX rotation, scale
+1/sqrt(head size)) is llama.cpp's. Llama 3.1 8B and 3.2 1B, Qwen2.5 0.5B Q2_K files on the same
+prompt: correlation 0.999 and 16 tokens equal. Why Apertus suffers more: its RMS-normed
+inputs carry outlier channels (largest over rms: median 46 at q/k/v and 33 at up, Llama 8B 15
+and 7), so the step a block's outlier sets rounds the rest coarsely: 3.2 % and 2.5 % relative
+error on the q/k/v and up inputs (Llama 8B: 1.7 % and 0.9 %), and in the first half of the
+layers the MLP's output takes 2 to 5 times Llama's error from its rounded input, relative to
+the residual (xIELU's square doubles the relative error it passes on). The xIELU
+output is not the cause: llama.cpp (no repacked weights) with only `ffn_down` unrounded stays
+as far (correlation 0.9711 against 0.9712), with only the attention products unrounded 0.991, only `ffn_up` 0.985.
+Q8_0 files round in blocks of 32, which keeps an outlier's reach short (0.5B Q8_0: 0.9993).
+`--act 8` rounds in its own groups of 64, so it moves the logits as far, not to llama.cpp's.
 
 ### Vision-language text decoders, Qwen 3.5, Gemma 3n and 4, Granite SWA
 
@@ -381,3 +490,41 @@ converted from Hugging Face with llama.cpp's `convert_hf_to_gguf.py --outtype q8
 | Gemma 3n E2B it (unsloth/gemma-3n-E2B-it-GGUF) | `gemma3n` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; tokens equal llama.cpp's to its end token (15) | 7.4 / 9.8 |
 | Gemma 4 E2B it (unsloth/gemma-4-E2B-it-GGUF) | `gemma4` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on "def fibonacci(n):" and to the end token on the other; on a chat prompt the reference's top two are 0.0014 apart and llama.cpp's own CPU paths pick differently | 3.9 / 11.1 |
 | Granite SWASH 2B (ibm-granite/granite-swash-2b, converted) | `granite_swa` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on both prompts and 24 on a 250-token prompt (past the 128 window) | 4.2 / 9.0 |
+
+## `--gpu-layers exact` and `--gpu-head exact` checked in the cloud (x86-64, lavapipe)
+
+Under Mesa's lavapipe (Vulkan on the CPU, `AIL_GPU=vulkan`): the greedy tokens of a prompt fed a
+token at a time (`--stepwise`, 12 tokens) and the logits after it, written by `--logits`, with
+`--gpu-layers exact --gpu-head exact` against the CPU alone. Equal means byte for byte, so the
+same bits.
+
+| model | architecture | weights | GPU products | tokens and logits |
+|---|---|---|---|---|
+| GPT-2 124M | `gpt2` | Q4_K_M | 72 of 72 | equal (also `--act 8`, `--kv i8`) |
+| Pythia 160M | `gptneox` | Q4_K_M | 72 of 72 | equal |
+| SmolLM2 135M Instruct | `llama` | Q3_K_M | 208 of 210 (2 Q5_1) | equal (also `--act 8`) |
+| SmolLM2 135M Instruct | `llama` | Q4_K_M | 210 of 210 | equal (also `--act 8`) |
+| Qwen2.5 0.5B Instruct | `qwen2` | Q4_K_M | 168 of 168 | equal (also `--act 8`) |
+| Qwen3 0.6B | `qwen3` | Q8_0 | 196 of 196 | equal |
+| Gemma 3 270M it | `gemma3` | Q8_0 | 126 of 126 | equal (also `--act 8`, `--kv f64`) |
+| OLMo 2 0425 1B Instruct | `olmo2` | Q4_K_M | 112 of 112 | equal |
+| EXAONE 4.0 1.2B | `exaone4` | Q4_K_M | 210 of 210 | equal |
+| Granite 4.0 350M | `granite` | Q4_K_M | 196 of 196 | equal |
+| OpenELM 270M Instruct | `openelm` | Q4_K_M | 112 of 112 | equal |
+| BitNet b1.58 large | `bitnet` | Q4_K_M | 168 of 168 | equal |
+| BLOOM 560M | `bloom` | Q4_K_M | 144 of 144 | equal (6 tokens) |
+| Jais family 590M | `jais` | Q4_K_M | 168 of 168 | equal |
+| tiny_starcoder_py | `starcoder` | Q8_0 | 120 of 120 | equal |
+| Mamba 130M | `mamba` | Q4_K_M | 72 of 96 (24 F16) | equal |
+| StableLM 2 1.6B | `stablelm` | Q4_K_M | 168 of 168 | equal (8 tokens) |
+| Phi-2 | `phi2` | Q4_K_M | 192 of 192 | equal (6 tokens) |
+| Gemma 2 2B it | `gemma2` | Q4_K_M | 182 of 182 | equal (4 tokens) |
+| tiny random `deepseek2` (latent attention, absorbed), `dbrx`, `llama4`, `glm4moe`, `minicpm5_moe` | as named | Q8_0 of `tools/tiny_gguf.py` | every attention and dense product (16 to 23) | equal |
+| LFM2 350M | `lfm2` | Q4_K_M | 92 of 92 | equal |
+
+The tiny MLX model of `./run.sh samebits` keeps the plain decoder's whole-layer form:
+`SAMEBITS_EXTRA="--gpu-layers exact --gpu-head exact" ./run.sh samebits` gives the same bits;
+with `--kv i8` it takes the generic form, and its tokens and logits are equal too (both
+activation modes). `CHECK_EXTRA="--gpu-layers exact --gpu-head exact" tools/check.py` gives
+all match for GPT-2 and Gemma 3 270M, as without it.
+
