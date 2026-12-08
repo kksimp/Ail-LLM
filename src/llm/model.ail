@@ -76,6 +76,10 @@ pub struct Config
     ## Llama 4's temperature: the queries of the layers that do not rotate
     ## are scaled by `l4_temp` of their position.
     pub attn_temp bool = false
+    ## The context the model was trained for, in positions (config.json
+    ## `max_position_embeddings`, GGUF `{arch}.context_length`); 0 when the
+    ## file does not say. `--gpu-ctx` may not pass it.
+    pub ctx int = 0
 
 struct Layer
     q QLin
@@ -224,6 +228,9 @@ pub struct Model
     ## A whole decode token on the GPU in AIL's f32 profile (`use_gpu_token`,
     ## `--gpu-token f32`), else `none`. Not the exact path's numbers.
     pub dtok DTok?
+    ## `--gpu-ctx N`: the positions `--gpu-token`'s device cache is asked to
+    ## hold (`tok_ctx`); 0 when not given (`AIL_LLM_GPU_CTX`, else `TOK_CTX`).
+    pub gpu_ctx int = 0
     ## Greedy picks from the one-lane head (pick.ail) where the head allows
     ## it; off (`--full-head`), every pick is the largest of the full head's
     ## logits. The same tokens either way.
@@ -616,6 +623,7 @@ fn read_config(dir str) Config ! Fail
         bits: q.int("bits") else 4,
         group: q.int("group_size") else 64,
         eos: eos,
+        ctx: c.int("max_position_embeddings") else 0,
     )
 
 ## Maps `dir/model.safetensors` and reads its config. Nothing is copied but the
@@ -1496,12 +1504,28 @@ fn heads16(
         out.mix_f16(sc, j * KV_BLOCK, w, cnt, bs[j].vh, kvh * hd * VH_ROW, KV_BLOCK)
     out
 
+## `heads16`, or `heads_q8` for a cache in the `q8_0` form.
+fn att_heads(
+    q List[float],
+    bs List[ref KvBlock],
+    n int,
+    h0 int,
+    cnt int,
+    rep int,
+    nkv int,
+    hd int,
+    ao AttOpt,
+) List[float]
+    if kv_q8(bs[0])
+        return heads_q8(q, bs, n, h0, cnt, rep, nkv, hd, ao)
+    heads16(q, bs, n, h0, cnt, rep, nkv, hd, ao)
+
 ## Attention runs as tasks, each a few heads of one token. On a
-## half-precision cache with the kernels (`ATT_KERNELS`) a task is up to `g`
-## heads of one KV head (the kernels read a key once for two); else a task is
-## one head (`head_out`).
+## half-precision or `q8_0` cache with the kernels (`ATT_KERNELS`) a task is up
+## to `g` heads of one KV head (`att_heads`: the kernels read a key once for
+## several); else a task is one head (`head_out`).
 fn att_kernels(bs List[ref KvBlock]) bool
-    ATT_KERNELS and bs[0].vh.len() > 0
+    ATT_KERNELS and (bs[0].vh.len() > 0 or kv_q8(bs[0]))
 
 ## The number of tasks of one token (`att_task`) of up to `g` heads.
 fn att_tasks(bs List[ref KvBlock], nh int, nkv int, g int) int
@@ -1533,7 +1557,7 @@ fn att_task(
                 head_out(q, bs, n, h0 + j, rep, nkv, hd, ao)
                 for j in 0..g.min(rep - p)
             ].flatten()
-        return heads16(q, bs, n, k / per * rep + p, g.min(rep - p), rep, nkv, hd, ao)
+        return att_heads(q, bs, n, k / per * rep + p, g.min(rep - p), rep, nkv, hd, ao)
     head_out(q, bs, n, k, rep, nkv, hd, ao)
 
 ## Heads a task of one decode step from 128 positions. A step has few tasks
@@ -1561,7 +1585,7 @@ fn attention_ao(
     if n < 128
         if att_kernels(bs) and ao.sinks.is_empty()
             rep := nh / nkv
-            return [heads16(q, bs, n, g * rep, rep, rep, nkv, hd, ao) for g in 0..nkv].flatten()
+            return [att_heads(q, bs, n, g * rep, rep, rep, nkv, hd, ao) for g in 0..nkv].flatten()
         return [att_task(q, bs, n, k, 1, nh, nkv, hd, ao) for k in 0..nh].flatten()
     g := STEP_TASK_HEADS
     [att_task(q, bs, n, k, g, nh, nkv, hd, ao) par for k in 0..att_tasks(bs, nh, nkv, g)].flatten()
@@ -1570,8 +1594,9 @@ fn attention_ao(
 ## the pool tasks enough.
 PASS_TASK_HEADS := 2
 
-## Attention on a half-precision cache through the decode-step kernels
-## (`heads16`); off, `head_out`'s loops. The two give the same bits.
+## Attention on a half-precision or `q8_0` cache through the decode-step
+## kernels (`att_heads`); off, `head_out`'s loops (one head a call for
+## `q8_0`). The two give the same bits.
 ATT_KERNELS := true
 
 ## One query head's attention over positions `0..n` (`head_out8` for an
