@@ -67,8 +67,12 @@ then the fold of each row in binary64 with the CPU's expression: on the device (
 CPU from the integer sums read back for the K formats in the exact mode and Q6_K and Q3_K. So
 the hidden states and logits are the CPU's bit for bit, in both activation modes. IQ4_NL, IQ4_XS,
 Q5_0 and the ternary TQ formats run there too, as the Q8_0 or Q4_0 they are widened to at
-load. F16, F32, BF16, Q4_1, Q5_1 and MXFP4 matrices, 8-bit MLX matrices, a mixture's experts
-(`--gpu-moe exact` below puts those on the GPU) and RWKV's layers stay on the CPU. At load each matrix is checked on a made-up input (every
+load. F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
+this program's own (`FL_MSL`): each row is AIL's `dot` (and `dot_f16_le`), the CPU's product of
+those formats, in software binary64 on the device, its 16 partial sums, their halvings and the
+last columns in the CPU's order, each weight widened exactly from its bits. Q4_1, Q5_1 and MXFP4
+matrices, 8-bit MLX matrices and a mixture's experts (`--gpu-moe exact` below puts those on the
+GPU) stay on the CPU. At load each matrix is checked on a made-up input (every
 number) and the model over two tokens; the load line says how many matrices run on the GPU
 and why the others do not. The prompt is fed by the CPU's passes as before; drafts and
 `--kv i8` work as on the CPU. One device wait a product, so it is a floor under the faster
@@ -108,8 +112,14 @@ rule, RWKV's wkv, their gates and norms, with every layer's state kept on the de
 token to the next. The kernels do binary64 in software as AIL's decode ops do (`exp` and `ln`
 are fdlibm's, as AIL's), so the hidden states are the CPU's bit for bit; at load three made-up
 tokens are fed both ways and the device is kept only if every number is equal. The products
-(projections, attention layers' and MLPs') then take the generic form above, on the GPU, except
-RWKV's, which stay on the CPU; a layer writes its input projection to the device and reads back
+(projections, attention layers' and MLPs') then take the generic form above, on the GPU. RWKV's
+too (`src/llm/grwkv.ail`): the time mix's receptance, key, value, gate and output, its LoRAs
+(the token shift's, the decay's, the value residual's, the in-context rate's and the gate's,
+F32 or F16 in most files, through the float kernel) and the channel mix's (ARWKV 7's MLP's)
+products, a one-token step running each stage's products in one `run_all` (the receptance, key,
+value and the LoRAs' first matrices together, then their second matrices, then the output, then
+the channel mix's two), the activations between them on the CPU; a prompt's or a draft's pass
+of several tokens keeps the CPU's batched products, as the generic form does. A layer writes its input projection to the device and reads back
 what goes into its output projection, never the state.
 The states live in a pool of slots on the device (at most 512 MB, 4 to 48 slots); prompt reuse,
 drafts and rewinding work as on the CPU (`ssm_reach`, `rwkv_reach`), and a state whose slot was

@@ -61,6 +61,23 @@ struct DMx
     mat DMat
     din DIn
 
+## A float matrix (F32, F16 or BF16) on the device: its rows as the file
+## holds them, the input in binary64, each row's 16 partial sums and its
+## value (`FL_MSL`).
+struct DFl
+    w gpu.Buffer
+    k FlK
+    ## 0 F32, 1 F16, 2 BF16.
+    kind int
+    x gpu.Buffer
+    ps gpu.Buffer
+    y gpu.Buffer
+
+## The float kernels, compiled once a device (`Attach.fk`).
+struct FlK
+    part gpu.Pipeline
+    fin gpu.Pipeline
+
 ## One matrix on the device (`QLin.dv`), opened for one activation mode.
 pub struct DProd
     g GDev
@@ -69,6 +86,7 @@ pub struct DProd
     tw int
     mlx DMx? = none
     gg DGg? = none
+    fl DFl? = none
 
 ## Matrices put on the device and checked, and why the others were not.
 struct Attach
@@ -76,6 +94,7 @@ struct Attach
     off int
     why List[str]
     ms int
+    fk FlK? = none
 
 ## The device copy of `m` (its weights uploaded once), for its activation
 ## mode. Fails where its format has no kernel here.
@@ -134,6 +153,58 @@ fn dprod_open(g GDev, d bytes, m QLin) DProd ! Fail
     )
     DProd(g: g, act8: m.act8, planes: planes, tw: tw, gg: gg)
 
+## Whether `fmt` is a float format `dfl_open` takes.
+fn is_fl(fmt int) bool
+    fmt == FMT_F32 or fmt == FMT_F16 or fmt == FMT_BF16
+
+## The device copy of a float matrix `m` (F32, F16 or BF16): its rows
+## uploaded once as the file holds them, the kernels of `FL_MSL` compiled at
+## the first such matrix (`at.fk`).
+fn dfl_open(g GDev, d bytes, m QLin, mut at Attach) DProd ! Fail
+    if m.accel or m.act16 > 0 or m.q6f
+        return Fail(msg: "only the exact and the 8-bit activation modes run on the GPU")
+    n := m.rows * m.cols
+    if m.fmt != FMT_F32 and n % 2 != 0
+        return Fail(msg: "an odd number of half-precision weights")
+    k := fl_kernels(g, mut at)?
+    w := g.dev.upload_range(d, m.woff, n * (if m.fmt == FMT_F32 then 4 else 2)) else err
+        return gerr(err)
+    fl := DFl(
+        w: w,
+        k: k,
+        kind: if m.fmt == FMT_F32 then 0 elif m.fmt == FMT_F16 then 1 else 2,
+        x: buf(g.dev, 8 * m.cols)?,
+        ps: buf(g.dev, 8 * 16 * m.rows)?,
+        y: buf(g.dev, 8 * m.rows)?,
+    )
+    DProd(g: g, act8: m.act8, planes: 1, tw: 1, fl: fl)
+
+## The float kernels of `g`, compiled at the first call.
+fn fl_kernels(g GDev, mut at Attach) FlK ! Fail
+    if fk := at.fk
+        return fk
+    lib := g.dev.library("{SF64_MSL}{FL_MSL}") else err
+        return gerr(err)
+    k := FlK(part: fl_pipe(g, lib, "fl_part")?, fin: fl_pipe(g, lib, "fl_fin")?)
+    at.fk = k
+    k
+
+fn fl_pipe(g GDev, lib gpu.Library, entry str) gpu.Pipeline ! Fail
+    p := lib.pipeline(g.dev, entry) else err
+        return gerr(err)
+    p
+
+## The jobs of a float product: each row's 16 partial sums, then their
+## halvings and the row's last numbers (`list_dot`'s order).
+fn dfl_jobs(fl DFl, m QLin, x List[float]) List[gpu.Job]
+    fl.x.write_f64(x)
+    c := [m.rows, m.cols, fl.kind]
+    mut jobs := List[gpu.Job]()
+    if m.cols >= 16
+        jobs.push(gpu.Job(p: fl.k.part, bufs: [fl.x, fl.w, fl.ps], consts: c, n: 16 * m.rows))
+    jobs.push(gpu.Job(p: fl.k.fin, bufs: [fl.x, fl.w, fl.ps, fl.y], consts: c, n: m.rows))
+    jobs
+
 ## Whether `m`'s device copy takes it as it is now (its activation mode may
 ## have changed since it was opened).
 fn dprod_fits(dp DProd, m QLin) bool
@@ -151,6 +222,8 @@ fn gg_xt(pg GPack, n int) bytes
 ## the CPU needs afterwards (`GPack` for a CPU fold).
 fn dprod_jobs(dp DProd, d bytes, m QLin, x List[float])(List[gpu.Job], GPack) ! Fail
     g := dp.g
+    if fl := dp.fl
+        return (dfl_jobs(fl, m, x), no_gpack())
     if mx := dp.mlx
         p := planes_for(x, m)
         din_write(mx.din, p, group_sums(x, m.group))
@@ -226,6 +299,8 @@ fn gg_fold(g GDev, gg DGg, m QLin, planes int, tw int) gpu.Job
 ## `m`'s rows after its jobs ran: read back, or folded here from the sums,
 ## plus the bias.
 fn dprod_read(dp DProd, d bytes, m QLin, bf List[float], pg GPack) List[float]
+    if fl := dp.fl
+        return add_bias(m, fl.y.read_f64(m.rows))
     if mx := dp.mlx
         return dmat_read(mx.mat)
     gg := dp.gg else
@@ -365,15 +440,21 @@ fn kfold_part(
 ## one of them cannot (no device copy, another activation mode, a device
 ## failure): the caller then runs them on the CPU, with the same numbers.
 pub fn dprods(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[float]]?
+    dprods_each(d, ms, bf, [x for _m in ms])
+
+## `dprods` with each of `ms` times its own input (`xs[i]`), in one
+## `run_all`; a matrix appears once.
+pub fn dprods_each(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) List[List[float]]?
     mut jobs := List[gpu.Job]()
     mut pgs := List[GPack]()
     mut dps := List[DProd]()
-    for m in ms
+    for i in 0..ms.len()
+        m := ms[i]
         dp := m.dv else
             return none
         if not dprod_fits(dp, m)
             return none
-        r := dprod_jobs(dp, d, m, x) else
+        r := dprod_jobs(dp, d, m, xs[i]) else
             return none
         js, pg := r
         jobs.extend(js)
@@ -387,13 +468,19 @@ pub fn dprods(d bytes, ms List[QLin], bf List[float], x List[float]) List[List[f
 pub fn all_dv(ms List[QLin]) bool
     ms.all(|q| q.dv != none)
 
+## `dfl_open` for a float matrix, else `dprod_open`.
+fn dprod_open_any(g GDev, d bytes, q QLin, mut at Attach) DProd ! Fail
+    if is_fl(q.fmt)
+        return dfl_open(g, d, q, mut at)
+    dprod_open(g, d, q)
+
 ## `q` with its device copy, where it opens and gives the CPU's numbers for
 ## a made-up input; else `q` as it is, and the reason counted in `at`.
 fn attach(g GDev, d bytes, bf List[float], q QLin, mut at Attach) QLin
     at.ms += 1
     if q.rows == 0 or q.cols == 0
         return q
-    dp := dprod_open(g, d, q) else err
+    dp := dprod_open_any(g, d, q, mut at) else err
         at.off += 1
         if not at.why.contains(err.msg)
             at.why.push(err.msg)
@@ -469,17 +556,19 @@ fn has_mlp(l Layer) bool
 ## to the device and to the CPU, each on a fresh cache, every number of the
 ## hidden states compared. The text says what happened.
 fn use_gpu_products(mut m Model) str
-    if m.rwkv != none
-        return "--gpu-layers: the layers stay on the CPU: RWKV's products run in passes (rwkv.ail)"
     g := gdev_open(m.bf) else err
         return "--gpu-layers: the layers stay on the CPU: {err.msg}"
     t0 := time.mono_ns()
     cpu := m
     mut at := Attach(on: 0, off: 0, why: [], ms: 0)
-    mut ls := List[Layer]()
-    for l in m.layers
-        ls.push(attach_layer(g, m.d, m.bf, l, mut at))
-    m.layers = ls
+    if r := m.rwkv
+        # RWKV's own layers (grwkv.ail); `layers` is only a view of them.
+        m.rwkv = attach_rwkv(g, m.d, m.bf, r, mut at)
+    else
+        mut ls := List[Layer]()
+        for l in m.layers
+            ls.push(attach_layer(g, m.d, m.bf, l, mut at))
+        m.layers = ls
     if g4 := m.g4
         mut g2 := g4
         g2.pl_proj = attach(g, m.d, m.bf, g4.pl_proj, mut at)
@@ -603,3 +692,149 @@ fn test_gmat(fmt int, rows int, cols int, act8 bool, seed int)(bytes, QLin)
         on.dv = dp
         x := [(0.9 * c.to_float()).cos() * (1.0 + (c % 3).to_float()) for c in 0..128]
         assert(same_bits(matvec(d4, on, bf2, x), matvec(d4, q, bf2, x)))
+
+## The float products (`dfl_jobs`) after grec.ail's `SF64_MSL`: AIL's
+## `list_dot` (`dot`, `dot_f16_le`, as `dq_matvec` and rwkv.ail's `lmv`
+## take them) in software binary64, its order and rounding: product `c` of
+## the first `16 * (cols / 16)` goes to partial sum `c % 16`, the partial
+## sums halve to 8, 4, then `(s0 + s2) + (s1 + s3)`, and the last products
+## are added in order. Each weight is widened exactly from the file's bits.
+FL_MSL := """
+    // F32 bits widened to binary64 (exact; subnormals normalised).
+    static inline sf_u64 fl_f32(uint b) \{
+        sf_u64 s = sf_u64(b >> 31) << 63;
+        uint e = (b >> 23) & 0xFFu;
+        uint f = b & 0x7FFFFFu;
+        if (e == 255u) return s | SF_INF | (sf_u64(f) << 29);
+        if (e == 0u) \{
+            if (f == 0u) return s;
+            int p = 31 - int(metal::clz(f));
+            sf_u64 m = (sf_u64(f) - (1ul << p)) << (52 - p);
+            return s | (sf_u64(p - 149 + 1023) << 52) | m;
+        }
+        return s | (sf_u64(e + 896u) << 52) | (sf_u64(f) << 29);
+    }
+    // F16 bits widened to binary64.
+    static inline sf_u64 fl_f16(uint h) \{
+        sf_u64 s = sf_u64((h >> 15) & 1u) << 63;
+        uint e = (h >> 10) & 0x1Fu;
+        uint f = h & 0x3FFu;
+        if (e == 31u) return s | SF_INF | (sf_u64(f) << 42);
+        if (e == 0u) \{
+            if (f == 0u) return s;
+            int p = 31 - int(metal::clz(f));
+            sf_u64 m = (sf_u64(f) - (1ul << p)) << (52 - p);
+            return s | (sf_u64(p - 24 + 1023) << 52) | m;
+        }
+        return s | (sf_u64(e + 1008u) << 52) | (sf_u64(f) << 42);
+    }
+    // Weight `k` of the matrix: kind 0 F32, 1 F16, 2 BF16 (two to a word, the first low). One load, of a word
+    // inside the matrix whatever the kind.
+    static inline sf_u64 fl_w(device const uint *w, ulong k, int kind) \{
+        uint word = w[kind == 0 ? k : (k >> 1)];
+        if (kind == 0) return fl_f32(word);
+        uint h = (k & 1ul) != 0ul ? (word >> 16) : (word & 0xFFFFu);
+        if (kind == 1) return fl_f16(h);
+        return fl_f32(h << 16);
+    }
+    // Partial sum `l` of row `r` (thread `16 r + l`): products `c = l, l + 16, ...` below `16 * (cols / 16)`.
+    kernel void fl_part(
+        device const ulong *x [[buffer(0)]],
+        device const uint *w [[buffer(1)]],
+        device ulong *ps [[buffer(2)]],
+        constant int &rows [[buffer(3)]],
+        constant int &cols [[buffer(4)]],
+        constant int &kind [[buffer(5)]],
+        uint i [[thread_position_in_grid]])
+    \{
+        // A thread past the end works on the last row and writes nothing, and each column is clamped to the row
+        // (a no-op in the loop): every load stays inside the buffers, even one the compiler hoists out of a loop or
+        // a branch (lavapipe does, and the buffers are raw device addresses, std.gpu.61).
+        uint ic = min(i, uint(rows) * 16u - 1u);
+        int r = int(ic / 16u);
+        int l = int(ic % 16u);
+        int body = cols / 16 * 16;
+        ulong base = ulong(r) * ulong(cols);
+        sf_u64 s = 0ul;
+        for (int c = l; c < body; c += 16) \{
+            int cc = min(c, cols - 1);
+            s = sf_add(s, sf_mul(x[cc], fl_w(w, base + ulong(cc), kind)));
+        }
+        if (i < uint(rows) * 16u) ps[i] = s;
+    }
+    // Row `r`'s value: its partial sums halved, then its last products in order.
+    kernel void fl_fin(
+        device const ulong *x [[buffer(0)]],
+        device const uint *w [[buffer(1)]],
+        device const ulong *ps [[buffer(2)]],
+        device ulong *y [[buffer(3)]],
+        constant int &rows [[buffer(4)]],
+        constant int &cols [[buffer(5)]],
+        constant int &kind [[buffer(6)]],
+        uint i [[thread_position_in_grid]])
+    \{
+        uint ic = min(i, uint(rows) - 1u);
+        int body = cols / 16 * 16;
+        ulong base = ulong(ic) * ulong(cols);
+        sf_u64 acc = 0ul;
+        if (body > 0) \{
+            device const ulong *p = ps + ulong(ic) * 16ul;
+            sf_u64 a0 = sf_add(p[0], p[8]);
+            sf_u64 a1 = sf_add(p[1], p[9]);
+            sf_u64 a2 = sf_add(p[2], p[10]);
+            sf_u64 a3 = sf_add(p[3], p[11]);
+            sf_u64 a4 = sf_add(p[4], p[12]);
+            sf_u64 a5 = sf_add(p[5], p[13]);
+            sf_u64 a6 = sf_add(p[6], p[14]);
+            sf_u64 a7 = sf_add(p[7], p[15]);
+            acc = sf_add(sf_add(sf_add(a0, a4), sf_add(a2, a6)), sf_add(sf_add(a1, a5), sf_add(a3, a7)));
+        }
+        for (int c = body; c < cols; c++) \{
+            int cc = min(c, cols - 1);
+            acc = sf_add(acc, sf_mul(x[cc], fl_w(w, base + ulong(cc), kind)));
+        }
+        if (i < uint(rows)) y[i] = acc;
+    }
+    """
+
+## The float products (F32, F16, BF16) against `matvec` (`dq_matvec`), bit
+## for bit: shapes with and without a tail of fewer than 16 columns, fewer
+## than 16 columns, inputs that end on a page (the kernels' clamped loads),
+## subnormal and signed-zero weights, and a bias; without a GPU only that the
+## reason is given.
+@needs(fs) @test fn dfl_matches_matvec()
+    bf := f16_table()
+    g := gdev_open(bf) else err
+        assert(err.msg.len() > 0)
+        return
+    mut at := Attach(on: 0, off: 0, why: [], ms: 0)
+    for fmt in [FMT_F32, FMT_F16, FMT_BF16]
+        for shape in [[37, 64], [6, 7], [9, 40], [768, 3072], [3, 16], [2, 1024]]
+            rows := shape[0]
+            cols := shape[1]
+            mut raw := List[u8]()
+            mut s := 7 + fmt
+            for i in 0..rows * cols
+                s = (s * 1103515245 + 12345) % 2147483648
+                v := (s >> 8) & 0xffff
+                # Every 13th weight a subnormal, every 29th a negative zero.
+                h := if i % 13 == 5 then v & 0x83ff elif i % 29 == 3 then 0x8000 else (v & 0xbfff) | 0x2000
+                if fmt == FMT_F32
+                    raw.push_u16_le(s & 0xffff)
+                    raw.push_u16_le(if i % 13 == 5 then h & 0x807f else h)
+                else
+                    raw.push_u16_le(h)
+            d := bytes.from_list(raw)
+            mut q := test_glin(0, rows, cols, fmt, 0, 0)
+            if rows == 9
+                q.bias = [0.5 * r.to_float() - 1.0 for r in 0..rows]
+            dp := dfl_open(g, d, q, mut at) else err
+                print("{fmt_name(fmt)}: {err.msg}")
+                assert(false)
+                return
+            mut on := q
+            on.dv = dp
+            x := [(1.1 * c.to_float()).sin() * (1.0 + (c % 9).to_float()) for c in 0..cols]
+            want := matvec(d, q, bf, x)
+            got := matvec(d, on, bf, x)
+            assert(same_bits(got, want))
