@@ -336,8 +336,15 @@ same bits.
 | Jais family 590M | `jais` | Q4_K_M | 168 of 168 | equal |
 | tiny_starcoder_py | `starcoder` | Q8_0 | 120 of 120 | equal |
 | Mamba 130M | `mamba` | Q4_K_M | 72 of 96 (24 F16) | equal |
+| StableLM 2 1.6B | `stablelm` | Q4_K_M | 168 of 168 | equal (8 tokens) |
+| Phi-2 | `phi2` | Q4_K_M | 192 of 192 | equal (6 tokens) |
+| Gemma 2 2B it | `gemma2` | Q4_K_M | 182 of 182 | equal (4 tokens) |
+| tiny random `deepseek2` (latent attention, absorbed), `dbrx`, `llama4`, `glm4moe`, `minicpm5_moe` | as named | Q8_0 of `tools/tiny_gguf.py` | every attention and dense product (16 to 23) | equal |
 | LFM2 350M | `lfm2` | Q4_K_M | 92 of 92 | equal |
 
 The tiny MLX model of `./run.sh samebits` keeps the plain decoder's whole-layer form:
-`SAMEBITS_EXTRA="--gpu-layers exact --gpu-head exact" ./run.sh samebits` gives the same bits.
+`SAMEBITS_EXTRA="--gpu-layers exact --gpu-head exact" ./run.sh samebits` gives the same bits;
+with `--kv i8` it takes the generic form, and its tokens and logits are equal too (both
+activation modes). `CHECK_EXTRA="--gpu-layers exact --gpu-head exact" tools/check.py` gives
+all match for GPT-2 and Gemma 3 270M, as without it.
 
