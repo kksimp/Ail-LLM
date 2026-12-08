@@ -925,6 +925,8 @@ class GModel(Model):
             ba = (G["ba"] @ h).reshape(nk, 2 * r)
             b, a = ba[:, :r].reshape(-1), ba[:, r:].reshape(-1)
         if not kda:
+            mixed = G["qkv"] @ h
+            z = G["z"] @ h
             beta = 1.0 / (1.0 + np.exp(-b))
             x = a + G["dt"]
             gate = np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))) * G["a"]

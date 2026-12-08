@@ -307,8 +307,6 @@ pub fn grec_open(m Model) GRec ! Fail
                 )
                 widest = widest.max(l.q.rows)
         if gd := l.gdn
-            if gd.kda != none
-                return Fail(msg: "Kimi Linear's delta attention (gdn.ail `Kda`) has no GPU kernels yet")
             if gd.nv > 0
                 cn := gdn_conv(gd) * (gd.dc - 1)
                 w = SsW(
@@ -325,7 +323,8 @@ pub fn grec_open(m Model) GRec ! Fail
                     dtb: f64_buf(g, gd.dt)?,
                     norm: f64_buf(g, gd.norm)?,
                 )
-                widest = widest.max(l.q.rows + l.k.rows + l.v.rows)
+                # KDA's `[qkv, z, ba]` (gdn.ail `kda_p`) is wider than its products.
+                widest = widest.max(l.q.rows + l.k.rows + l.v.rows + (if gd.kda != none then 2 * gdn_gates(gd) + gd.nv else 0))
         if rw := m.rwkv
             e := f64_buf(g, [])?
             w = SsW(
@@ -690,7 +689,7 @@ pub fn grec_rec(
                     gd.nv,
                     gd.hk,
                     gd.hv,
-                    if gd.tiled then 1 else 0,
+                    if gd.kda != none then 2 elif gd.tiled then 1 else 0,
                     w.so,
                     nt,
                     cw,
@@ -704,7 +703,7 @@ pub fn grec_rec(
             gpu.Job(
                 p: k.gdnout,
                 bufs: [sc.y, w.norm, sc.p, sc.y2],
-                consts: [gd.hv, gd.nv, nt, ps, cw, eps[0], eps[1]],
+                consts: [gd.hv, gd.nv, nt, ps, cw, eps[0], eps[1], if gd.kda != none then 1 else 0],
                 n: gd.nv * nt,
             ),
         ])?
@@ -888,10 +887,18 @@ fn grec_layer_multi(
     cfg := m.cfg
     nt := xs.len()
     hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
-    ps := if has_conv(l) then matvecs_k_ns(m.d, [l.q], m.bf, hs, mut ns)[0] else [
-        pj.flatten()
-        for pj in transpose3(matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns))
-    ]
+    mut ps := List[List[float]]()
+    if has_conv(l)
+        ps = matvecs_k_ns(m.d, [l.q], m.bf, hs, mut ns)[0]
+    else
+        each := transpose3(matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns))
+        for t in 0..nt
+            mut pt := each[t]
+            if gd := l.gdn
+                if kd := gd.kda
+                    # Kimi Linear (gdn.ail `kda_p`): `[qkv, z, ba]` from the products.
+                    pt = kda_p(m, kd, pt, hs[t])
+            ps.push(pt.flatten())
     run := grec_rec(m, r, l, li, ps, owner, [c.ss[li] for c in caches]) else err
         unreachable("--gpu-layers: {err.msg}")
     ys, nsts := run
@@ -1630,16 +1637,18 @@ REC_MSL := """
             device const ulong *ba = p + t * ps + baoff;
             int gi = h / r;
             int jj = h % r;
-            sf_u64 bb = tiled != 0 ? ba[h] : ba[gi * 2 * r + jj];
+            // tiled 2: Kimi Linear's KDA, `ba` a gate's input a key feature (`nv * hk`), then the heads' rates.
+            sf_u64 bb = tiled == 2 ? ba[nv * hk + h] : (tiled != 0 ? ba[h] : ba[gi * 2 * r + jj]);
             sf_u64 av = tiled != 0 ? ba[nv + h] : ba[gi * 2 * r + r + jj];
-            sf_u64 gt = sf_exp(sf_mul(rec_softplus(sf_add(av, dt[h])), aa[h]));
+            sf_u64 gt = tiled == 2 ? 0ul : sf_exp(sf_mul(rec_softplus(sf_add(av, dt[h])), aa[h]));
             sf_u64 beta = sf_div(SF_ONE, sf_add(SF_ONE, sf_exp(sf_neg(bb))));
             device const ulong *q = qk + t * 2 * kd + kh * hk;
             device const ulong *k = qk + t * 2 * kd + kd + kh * hk;
             sf_u64 vj = x[t * xs + 2 * kd + h * hv + j];
             sf_u64 sum = 0ul;
             for (int c = 0; c < hk; c++) \{
-                sf_u64 e = sf_mul(s[c], gt);
+                sf_u64 gc = tiled == 2 ? sf_exp(sf_mul(rec_softplus(sf_add(ba[h * hk + c], dt[h * hk + c])), aa[h])) : gt;
+                sf_u64 e = sf_mul(s[c], gc);
                 o[c] = e;
                 sum = sf_add(sum, sf_mul(e, k[c]));
             }
@@ -1654,7 +1663,7 @@ REC_MSL := """
         }
     }
 
-    // Each value head's output RMS-normed with `nw` (model.ail `rms`) and times SiLU of the gate `z` (`p + t * ps`),
+    // Each value head's output RMS-normed with `nw` (model.ail `rms`) and times SiLU (`sig`: the sigmoid, KDA) of the gate `z` (`p + t * ps`),
     // one thread a (token, head).
     kernel void rec_gdnout(
         device const ulong *x [[buffer(0)]],
@@ -1668,6 +1677,7 @@ REC_MSL := """
         constant int &zoff [[buffer(8)]],
         constant int &eps_lo [[buffer(9)]],
         constant int &eps_hi [[buffer(10)]],
+        constant int &sig [[buffer(11)]],
         uint i [[thread_position_in_grid]])
     \{
         if (i >= uint(nv * nt)) return;
@@ -1679,7 +1689,10 @@ REC_MSL := """
         for (int j = 0; j < hv; j++) ss = sf_add(ss, sf_mul(x[base + j], x[base + j]));
         sf_u64 k = sf_div(SF_ONE, sf_sqrt(sf_add(sf_div(ss, sf_from_i64(sf_i64(hv))), eps)));
         for (int j = 0; j < hv; j++)
-            y[base + j] = sf_mul(sf_mul(sf_mul(x[base + j], k), nw[j]), rec_silu(p[t * ps + zoff + h * hv + j]));
+            y[base + j] = sf_mul(
+                sf_mul(sf_mul(x[base + j], k), nw[j]),
+                sig != 0 ? sf_div(SF_ONE, sf_add(SF_ONE, sf_exp(sf_neg(p[t * ps + zoff + h * hv + j]))))
+                         : rec_silu(p[t * ps + zoff + h * hv + j]));
     }
 
     // RWKV 6's wkv (rwkv.ail `wkv6_head`, ggml's `rwkv_wkv6`), one thread a column `j` of head `h` (`n` a head): token
