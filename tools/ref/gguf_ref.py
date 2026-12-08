@@ -1068,7 +1068,7 @@ def main():
     elif arch == "gemma4":
         from gemma4_ref import G4Model
         m = G4Model(path)
-    elif arch in ("rwkv6", "rwkv7", "arwkv7"):
+    elif arch in ("rwkv6", "rwkv7", "arwkv7", "rwkv6qwen2"):
         from rwkv_ref import RwkvModel
         m = RwkvModel(path)
     else:

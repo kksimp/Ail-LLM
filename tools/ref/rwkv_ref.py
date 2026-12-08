@@ -6,7 +6,7 @@ import numpy as np
 
 from gguf_ref import dequant, dequant_rows, read_gguf
 
-ARCHS = ("rwkv6", "rwkv7", "arwkv7")
+ARCHS = ("rwkv6", "rwkv7", "arwkv7", "rwkv6qwen2")
 
 
 class RwkvModel:
@@ -20,7 +20,9 @@ class RwkvModel:
         self.hs = g("wkv.head_size")
         self.nh = self.dim // self.hs
         # ARWKV 7: RMSNorm, the SwiGLU MLP in place of the channel mix.
-        self.mlp = arch == "arwkv7"
+        # RWKV6Qwen2 too, with no time_mix_first: llama.cpp's `is_qrwkv` time mix.
+        self.mlp = arch in ("arwkv7", "rwkv6qwen2")
+        self.nkv = g("attention.head_count_kv", 0) or self.dim // self.hs
         self.v7 = arch in ("rwkv7", "arwkv7")
         self.eps = g("attention.layer_norm_rms_epsilon", 1e-6) if self.mlp else g("attention.layer_norm_epsilon", 1e-5)
         self.rescale = g("rescale_every_n_layers", 0)
@@ -150,14 +152,27 @@ class RwkvModel:
         lf = L["time_mix_lerp_fused"].reshape(5, self.dim)
         xs = [xa + sx * (self.mm(w2[j], hid[j * ex:(j + 1) * ex]) + lf[j]) for j in range(5)]
         xw, xk, xv, xr, xg = xs
-        r = self.mm(L["time_mix_receptance"], xr)
-        k = self.mm(L["time_mix_key"], xk)
-        v = self.mm(L["time_mix_value"], xv)
+        bias = lambda name: L[name].astype(np.float64) if name in L else 0.0
+        r = self.mm(L["time_mix_receptance"], xr) + bias("time_mix_receptance.bias")
+        k = self.mm(L["time_mix_key"], xk) + bias("time_mix_key.bias")
+        v = self.mm(L["time_mix_value"], xv) + bias("time_mix_value.bias")
         gg = self.mm(L["time_mix_gate"], xg)
-        g = gg / (1.0 + np.exp(-gg))
+        qrwkv = "time_mix_first" not in L
+        g = 1.0 / (1.0 + np.exp(-gg)) if qrwkv else gg / (1.0 + np.exp(-gg))
         w = self.mm(L["time_mix_decay_w2"], np.tanh(self.mm(L["time_mix_decay_w1"], xw))) + L["time_mix_decay"]
         w = np.exp(-np.exp(w))
         H, n = self.nh, self.hs
+        if self.nkv != H:
+            # Each of the nkv key and value heads read by H / nkv heads (ggml's repeat).
+            k = np.repeat(k.reshape(self.nkv, n), H // self.nkv, axis=0).reshape(-1)
+            v = np.repeat(v.reshape(self.nkv, n), H // self.nkv, axis=0).reshape(-1)
+        if qrwkv:
+            # ggml's gated_linear_attn: S' = diag(w) S + k v^T, y = (r / sqrt(n)) S'.
+            k = k * (1.0 - w)
+            r2, k2, v2, w2_ = r.reshape(H, n), k.reshape(H, n), v.reshape(H, n), w.reshape(H, n)
+            S = S * w2_[:, :, None] + k2[:, :, None] * v2[:, None, :]
+            y = np.einsum("hi,hij->hj", r2 / np.sqrt(n), S).reshape(-1)
+            return self.mm(L["time_mix_output"], y * g), S
         r2, k2, v2, w2_ = r.reshape(H, n), k.reshape(H, n), v.reshape(H, n), w.reshape(H, n)
         u = L["time_mix_first"].reshape(H, n)
         # S[h][i][j]: i the key's index, j the value's.
