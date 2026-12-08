@@ -108,6 +108,9 @@ pub struct EncModel
     ## its GELU table (llround.ail): `embed` sets it, to land on
     ## llama-embedding's vectors; T5's generation keeps the exact products.
     pub llama_acts bool = false
+    ## The products on the GPU (`--gpu-layers exact`, genc.ail); none for
+    ## the CPU.
+    pub gpu GEnc? = none
 
 fn mint(g Gguf, key str, dflt int) int
     v := g.meta.get(key) else return dflt
@@ -357,9 +360,29 @@ fn head_norm(m EncModel, x List[float], w List[float], b List[float]) List[float
 ## `enc_mm` with the inputs rounded as llama.cpp rounds them where the
 ## model says so (`EncModel.llama_acts`).
 fn encmm(m EncModel, q QLin, xs List[List[float]]) List[List[float]]
-    if not m.llama_acts
-        return enc_mm(m.d, m.bf, q, xs)
-    enc_mm(m.d, m.bf, q, [llama_input(x, q.fmt) for x in xs])
+    encmms(m, [q], xs)[0]
+
+## `encmm` of each of `qs` (the same inputs): on the GPU in one pass where
+## the model has it and every one of `qs` is there (the same bits), else
+## each on the CPU.
+pub fn encmms(m EncModel, qs List[QLin], xs List[List[float]]) List[List[List[float]]]
+    if g := m.gpu
+        if genc_has(g, qs) and qs.all(|q| q.fmt == qs[0].fmt)
+            ins := if m.llama_acts then [llama_input(x, qs[0].fmt) for x in xs] else xs
+            r := genc_mms(g, qs, ins) else err
+                io.eprint("--gpu-layers: a product failed on the device ({err.msg}); it runs on the CPU")
+                return encmms_cpu(m, qs, xs)
+            return r
+    encmms_cpu(m, qs, xs)
+
+fn encmms_cpu(m EncModel, qs List[QLin], xs List[List[float]]) List[List[List[float]]]
+    [
+        if m.llama_acts then enc_mm(m.d, m.bf, q, [
+            llama_input(x, q.fmt)
+            for x in xs
+        ]) else enc_mm(m.d, m.bf, q, xs)
+        for q in qs
+    ]
 
 ## `q` times each of `xs`, plus its bias: a few tokens a pass
 ## (`matvecs_k`), each the numbers `matvec` gives it alone.
@@ -386,10 +409,11 @@ fn enc_act(a int, x float, ll bool) float
 
 ## The MLP of each of `xs`.
 fn enc_mlp(m EncModel, l EncLayer, xs List[List[float]]) List[List[float]]
-    us := encmm(m, l.up, xs)
+    gu := encmms(m, if l.gated then [l.gate, l.up] else [l.up], xs)
+    us := gu[gu.len() - 1]
     mut hs := List[List[float]]()
     if l.gated
-        gs := encmm(m, l.gate, xs)
+        gs := gu[0]
         hs = [
             [enc_act(m.act, gs[t][i], m.llama_acts) * us[t][i] for i in 0..us[t].len()]
             for t in 0..xs.len()
@@ -463,7 +487,23 @@ fn att_one(
     bias fn(int, int) float,
     ok fn(int) bool,
 ) List[float]
-    n := ks.len()
+    att_span(q, ks, vs, 0, ks.len(), nh, nkv, hd, scale, bias, ok)
+
+## `att_one` over the `n` keys and values from `j0` of `ks` and `vs` (one
+## text of a batch); `bias` and `ok` take a key's index from `j0`.
+fn att_span(
+    q List[float],
+    ks List[List[float]],
+    vs List[List[float]],
+    j0 int,
+    n int,
+    nh int,
+    nkv int,
+    hd int,
+    scale float,
+    bias fn(int, int) float,
+    ok fn(int) bool,
+) List[float]
     grp := nh / nkv
     mut out := [0.0 for _i in 0..nh * hd]
     for h in 0..nh
@@ -476,8 +516,9 @@ fn att_one(
                 sc.push(-1.0e300)
                 continue
             mut s := 0.0
+            kj := ks[j0 + j]
             for i in 0..hd
-                s += q[qb + i] * ks[j][kh + i]
+                s += q[qb + i] * kj[kh + i]
             s = s * scale + bias(h, j)
             sc.push(s)
             if s > mx
@@ -490,19 +531,33 @@ fn att_one(
         for j in 0..n
             w := sc[j] / sum
             if w != 0.0
+                vj := vs[j0 + j]
                 for i in 0..hd
-                    out[qb + i] += w * vs[j][kh + i]
+                    out[qb + i] += w * vj[kh + i]
     out
 
 ## Layer `l`'s self-attention of `hs` (each token's input, normed where the
 ## layer norms first): the output projection of each token's heads.
-fn enc_attn(m EncModel, l EncLayer, hs List[List[float]]) List[List[float]]
+## `st[t]` and `en[t]` are the first token of token `t`'s text and the one
+## after its last: each text attends within itself, at its own positions.
+fn enc_attn(
+    m EncModel,
+    l EncLayer,
+    hs List[List[float]],
+    st List[int],
+    en List[int],
+) List[List[float]]
     n := hs.len()
-    mut qs := encmm(m, l.q, hs)
-    mut ks := encmm(m, l.k, hs)
-    vs := encmm(m, l.v, hs)
-    qs = [rope_halves(head_norm(m, qs[t], l.qn, l.qnb), m.n_heads, m.hd, l.inv, t) for t in 0..n]
-    ks = [rope_halves(head_norm(m, ks[t], l.kn, l.knb), m.n_kv, m.hd, l.inv, t) for t in 0..n]
+    qkv := encmms(m, [l.q, l.k, l.v], hs)
+    qs := [
+        rope_halves(head_norm(m, qkv[0][t], l.qn, l.qnb), m.n_heads, m.hd, l.inv, t - st[t])
+        for t in 0..n
+    ]
+    ks := [
+        rope_halves(head_norm(m, qkv[1][t], l.kn, l.knb), m.n_kv, m.hd, l.inv, t - st[t])
+        for t in 0..n
+    ]
+    vs := qkv[2]
     slopes := [
         if m.alibi > 0.0 then alibi_slope(m.alibi, m.n_heads, h) else 0.0
         for h in 0..m.n_heads
@@ -513,17 +568,19 @@ fn enc_attn(m EncModel, l EncLayer, hs List[List[float]]) List[List[float]]
     half := m.swa / 2
     win := l.swa and m.swa > 0
     att := [
-        att_one(
+        att_span(
             qs[t],
             ks,
             vs,
+            st[t],
+            en[t] - st[t],
             nh,
             m.n_kv,
             m.hd,
             m.att_scale,
             |h,
-            j | enc_bias(slopes, rel, nb, nh, h, j, t),
-            |j| not win or (j - t).abs() <= half,
+            j | enc_bias(slopes, rel, nb, nh, h, j, t - st[t]),
+            |j| not win or (j - (t - st[t])).abs() <= half,
         ) par
         for t in 0..n
     ]
@@ -539,10 +596,16 @@ fn enc_bias(slopes List[float], rel List[float], nb int, nh int, h int, j int, t
 fn add_all(a List[List[float]], b List[List[float]]) List[List[float]]
     [[a[t][i] + b[t][i] for i in 0..a[t].len()] for t in 0..a.len()]
 
-fn enc_layer(m EncModel, l EncLayer, xs List[List[float]]) List[List[float]]
+fn enc_layer(
+    m EncModel,
+    l EncLayer,
+    xs List[List[float]],
+    st List[int],
+    en List[int],
+) List[List[float]]
     n := xs.len()
     if m.style == ENC_POST
-        o := enc_attn(m, l, xs)
+        o := enc_attn(m, l, xs, st, en)
         mut cur := [enc_norm(m, [o[t][i] + xs[t][i] for i in 0..m.dim], l.na, l.nab) for t in 0..n]
         if not l.na2.is_empty()
             cur = [
@@ -552,7 +615,7 @@ fn enc_layer(m EncModel, l EncLayer, xs List[List[float]]) List[List[float]]
         f := enc_mlp(m, l, cur)
         return [enc_norm(m, [f[t][i] + cur[t][i] for i in 0..m.dim], l.nf, l.nfb) for t in 0..n]
     hs := if l.na.is_empty() then xs else [enc_norm(m, x, l.na, l.nab) for x in xs]
-    mut o := enc_attn(m, l, hs)
+    mut o := enc_attn(m, l, hs, st, en)
     if not l.post_a.is_empty()
         o = [rms(x, l.post_a, m.eps) for x in o]
     r := add_all(o, xs)
@@ -577,14 +640,32 @@ fn enc_embed(m EncModel, tok int, pos int) List[float]
 ## The last hidden state of every token of `ids` (after the final norm
 ## where the model has one).
 pub fn enc_hidden(m EncModel, ids List[int]) List[List[float]]
-    mut xs := [enc_embed(m, ids[t], t) for t in 0..ids.len()]
+    enc_hidden_many(m, [ids])[0]
+
+## `enc_hidden` of each of `texts`, every text's tokens in the same products
+## of a layer (each token's numbers are those it has alone).
+pub fn enc_hidden_many(m EncModel, texts List[List[int]]) List[List[List[float]]]
+    mut xs := List[List[float]]()
+    mut st := List[int]()
+    mut en := List[int]()
+    for ids in texts
+        a := xs.len()
+        for t in 0..ids.len()
+            xs.push(enc_embed(m, ids[t], t))
+            st.push(a)
+            en.push(a + ids.len())
     if not m.embd_norm.is_empty()
         xs = [enc_norm(m, x, m.embd_norm, m.embd_norm_b) for x in xs]
     for l in m.layers
-        xs = enc_layer(m, l, xs)
+        xs = enc_layer(m, l, xs, st, en)
     if not m.out_norm.is_empty()
         xs = [enc_norm(m, x, m.out_norm, m.out_norm_b) for x in xs]
-    xs
+    mut out := List[List[List[float]]]()
+    mut a := 0
+    for ids in texts
+        out.push(xs[a..a + ids.len()])
+        a += ids.len()
+    out
 
 @test fn rel_bucket_matches_t5()
     # Hugging Face's `_relative_position_bucket` with 32 buckets, distance 128.
