@@ -279,13 +279,13 @@ with `CHECK_EXTRA="--gpu-layers exact"` against the NumPy reference; `tools/trac
 |---|---|---|---|---|
 | Mamba 130M | `mamba` | F16 | yes, 2 prompts | - |
 | Mamba 2 130M | `mamba2` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
-| Granite 4.0 H 350M | `granitehybrid` | Q8_0 | yes, 2 prompts | - |
+| Granite 4.0 H 350M | `granitehybrid` | Q8_0 | yes, 2 prompts | all match |
 | Falcon-H1 0.5B Instruct | `falcon-h1` | Q8_0 | yes, 2 prompts | - |
 | Jamba 900M v0.13 | `jamba` | Q8_0 | yes, 2 prompts | - |
-| RWKV 7 G1 0.1B | `rwkv7` | Q8_0 | yes, 2 prompts | all match |
+| RWKV 7 G1 0.1B | `rwkv7` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
 | RWKV 6 World 1.6B | `rwkv6` | Q8_0 | yes, 2 prompts | - |
 | ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, 1 prompt (16 tokens) | - |
-| LFM2 350M | `lfm2` | Q8_0 | yes, 2 prompts | all match |
+| LFM2 350M | `lfm2` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
 | Qwen 3.5 0.8B | `qwen35` | Q8_0 | yes, 2 prompts | all match |
 
 Not checked on the GPU: `qwen3next` (its layout of the delta net's projections differs from
