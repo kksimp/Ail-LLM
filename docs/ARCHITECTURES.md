@@ -8,7 +8,9 @@ token against `tools/ref/gguf_ref.py`, and the ids against `llama-tokenize`.
 Architectures beyond the plain decoder (Qwen 2) run on the CPU only for now, and the GPU
 and Neural Engine options refuse them with a note, with one exception: `--gpu-token stdf`
 and `stdh` run the dense families of a GGUF file of Q4_K and Q6_K matrices (see
-[On the GPU](#on-the-gpu)). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
+[On the GPU](#on-the-gpu)). The encoders (`embed`) and T5 put their Q8_0 and Q4_0 products on
+the GPU with `--gpu-layers exact`, the CPU's bits (below, [USAGE.md](USAGE.md#embeddings)).
+Weights: Q2_K to Q6_K, Q4_0, Q5_0,
 Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0 and TQ1_0 and
 TQ2_0 to Q4_0 at load; F32, F16,
 BF16, Q4_1, Q5_1, IQ4_XS, MXFP4, Q5_0 and IQ4_NL experts by dequantized rows (kernels asked for in
@@ -43,8 +45,9 @@ kind pass the same plan, unchecked; a file with Q5_K, Q8_0 or Q5_0
 matrices stays on the CPU (std.gpu.53 has Q4_K and Q6_K products only). `granite`,
 `minicpm` (a residual scale), `olmo2` and `exaone4` (no norm before the attention and the
 MLP) run through AIL's std.gpu.63; `stablelm`, `phi2`, `gptneox` and the other LayerNorm,
-parallel-block and plain-MLP decoders through std.gpu.64. ALiBi, learned positions,
-experts, latent attention and the recurrent families stay on the CPU.
+parallel-block and plain-MLP decoders through std.gpu.64; `bloom` and the other ALiBi decoders
+through std.gpu.65. Learned positions (`gpt2`) are added to the embedding row on the CPU.
+Experts, latent attention and the recurrent families stay on the CPU.
 
 Checked 2026-12-07 in the cloud (x86-64, no GPU; lavapipe's subgroups are 8 or 16 lanes, too
 few for std.gpu.token's kernels): `AIL_LLM_TOKEN_CPU=1 --gpu-token stdf` runs the device's plan
@@ -73,6 +76,8 @@ equal the CPU exact path's, 24 tokens of "The capital of France is" and "def fib
 | Pythia 410M | `gptneox` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP, rotation of 16 of 64 (std.gpu.64) | yes |
 | StableLM 2 Zephyr 1.6B | `stablelm` | Q4_K_M | LayerNorm with biases, qkv bias, rotation of 16 of 64 (std.gpu.64) | yes |
 | Phi-2 | `phi2` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP with biases, rotation of 32 of 80 (std.gpu.64) | yes |
+| GPT-2 124M | `gpt2` | Q4_K_M made pure Q4_K | learned positions, LayerNorm with biases, plain GELU MLP (std.gpu.64) | yes |
+| BLOOM 560M | `bloom` | Q4_K_M made pure Q4_K | ALiBi, a LayerNorm after the embedding, LayerNorm with biases, plain GELU MLP (std.gpu.64, std.gpu.65) | yes |
 
 The prompts are shorter than the windows, so the window itself is not exercised here. A
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
@@ -204,6 +209,32 @@ vectors move by as much between its flash-attention settings. llama-embedding ru
 `t5encoder` file through the decoder path, where the attention is causal unless the file
 says `attention.causal = false`, so its token vectors are those of a causal encoder;
 `embed` attends both ways, as T5's encoder does (and as llama.cpp's `t5` encoder does).
+
+### Encoders and T5 on the GPU (`--gpu-layers exact`)
+
+`src/llm/genc.ail`: every Q8_0 and Q4_0 product of the encoder layers, the dense projections
+after the pooling, T5's cross keys and values, and T5's decoder steps (self- and
+cross-attention projections, MLP) go to the device as AIL's integer block kernels and its
+binary64 `fold`, every token of a layer (every text of a call) in one `run_all`; norms,
+attention and activations stay on the CPU. Checked on Mesa's software Vulkan device
+(lavapipe, llvmpipe 25.2.8) in the cloud container with AIL 13ea0082: the printed vectors
+(`--raw`, three texts in one call, `--pooling none` too) are byte for byte those of the CPU,
+in llama.cpp's rounding and with `--exact`, and the CPU's are those of the branch before it
+(the texts now share each product); T5's `CHECK_EXTRA="--gpu-layers exact" ./run.sh check` is
+"all match". So `embedcheck` gives the CPU's numbers (table above). lavapipe runs the kernels
+on the CPU, so its times say nothing; Metal (Mac) and CUDA or Vulkan (PC) are not checked yet.
+
+| model | architecture | weights | on the device | GPU equals CPU |
+|---|---|---|---|---|
+| Flan-T5 small | `t5` | Q8_0, F16 head | 144 of 145 matrices (the F16 head on the CPU) | yes, tokens and every product |
+| all-MiniLM-L6-v2 | `bert` | Q8_0 | 36 of 36 | yes, same bits |
+| all-MiniLM-L6-v2 | `bert` | F16 | none (no exact F16 product in std.gpu) | yes (the CPU's path) |
+| bge-small-en-v1.5 | `bert` | Q8_0 | 72 of 72 | yes, same bits |
+| jina-embeddings-v2-small-en | `jina-bert-v2` | Q8_0 | 28 of 28 | yes, same bits |
+| nomic-embed-text-v1.5 | `nomic-bert` | Q8_0 | 84 of 84 | yes, same bits |
+| gte-modernbert-base | `modern-bert` | Q8_0 | 132 of 132 | yes, same bits |
+| embeddinggemma-300m | `gemma-embedding` | Q8_0 | 170 of 170 (with `dense_2`, `dense_3`) | yes, same bits |
+| T5 base encoder | `t5encoder` | Q8_0 | 72 of 72 | yes, same bits |
 
 ### State-space models (Mamba and its hybrids)
 
