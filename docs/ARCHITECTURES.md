@@ -286,8 +286,8 @@ with `CHECK_EXTRA="--gpu-layers exact"` against the NumPy reference; `tools/trac
 | Jamba 900M v0.13 | `jamba` | Q8_0 | yes, 2 prompts | - |
 | RWKV 7 G1 0.1B | `rwkv7` | Q8_0 | yes, 2 prompts; with the products, 168 of 168 matrices | all match; `trace` all match |
 | RWKV-v7 0.1B World v3 | `rwkv7` | F16 | yes, 2 prompts; with the products, 168 of 168 matrices (float kernel) | all match; `trace` all match |
-| RWKV 6 World 1.6B | `rwkv6` | Q8_0 | yes, 2 prompts; with the products, 384 of 384 matrices | `trace` all match |
-| ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, 2 prompts (16 tokens); with the products, 364 of 364 matrices | - |
+| RWKV 6 World 1.6B | `rwkv6` | Q8_0 | yes, 2 prompts; with the products, 384 of 384 matrices | `trace` all match (`check.py` all match on the CPU) |
+| ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, 2 prompts (16 tokens); with the products, 364 of 364 matrices | - (`check.py` all match on the CPU) |
 | LFM2 350M | `lfm2` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
 | Qwen 3.5 0.8B | `qwen35` | Q8_0 | yes, 2 prompts | all match |
 
