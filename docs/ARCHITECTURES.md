@@ -216,7 +216,7 @@ greedy tokens against `tools/ref/rwkv_ref.py`, and 32 greedy tokens against llam
 | RWKV-v7 0.1B World v3 | `rwkv7` | F16 | all match; 32 greedy tokens equal llama.cpp's |
 | RWKV-v6 World v2.1 1.6B | `rwkv6` | Q8_0 | all match; the ids equal llama-tokenize's; 32 greedy tokens equal llama.cpp's on 2 of 4 prompts, and on the other 2 llama.cpp leaves the reference at a near tie (margins 0.071, 0.009) where ail follows it |
 | ARWKV-R1 1B5 | `arwkv7` | Q4_K_M | all match; the ids equal llama-tokenize's; 32 greedy tokens equal llama.cpp's |
-| QRWKV6 7B Instruct (Q2_K, mradermacher) | `rwkv6qwen2` | Q2_K | cloud x86-64: QRWKVCPU; 32 greedy tokens equal llama.cpp's on "The capital of France is"; on "def fibonacci(n):" they part at line 4, and with `--act 8` (8-bit inputs, as llama.cpp rounds them) all 32 equal |
+| QRWKV6 7B Instruct (Q2_K, mradermacher) | `rwkv6qwen2` | Q2_K | cloud x86-64: `tools/check.py` all match; 32 greedy tokens equal llama.cpp's on "The capital of France is"; on "def fibonacci(n):" they part at line 4, and with `--act 8` (8-bit inputs, as llama.cpp rounds them) all 32 equal |
 | tiny random QRWKV (64 wide, 4 to 2 key heads, written by a script from llama.cpp's tensor names) | `rwkv6qwen2` | F32, Q8_0 | cloud x86-64: all match; 32 greedy tokens equal llama.cpp's on 2 prompts (F32) |
 
 On a Q8_0 file the products' rounded inputs flip at block boundaries with any difference
@@ -303,8 +303,8 @@ with `CHECK_EXTRA="--gpu-layers exact"` against the NumPy reference; `tools/trac
 | Qwen 3.5 0.8B | `qwen35` | Q8_0 | yes, 2 prompts | all match |
 | Qwen3-Next 70M TinyStories (converted) | `qwen3next` | F16, Q8_0, Q4_K_M | yes, 2 prompts each (F16: the 6 recurrent layers only; F16 products stay on the CPU) | Q8_0, Q4_K_M: all match, also with `--gpu-moe exact` |
 | LFM2-8B-A1B | `lfm2moe` | Q4_K_M | yes, 2 prompts (18 short convolutions, 66 products) | - (the box's 15 GB; `--gpu-moe exact` alone also equal; both options together run out of memory on lavapipe, which keeps the device copy in RAM) |
-| QRWKV6 7B Instruct | `rwkv6qwen2` | Q2_K | yes, 2 prompts (28 layers' gated linear attention) | - |
-| tiny random QRWKV | `rwkv6qwen2` | F32, Q8_0 | yes, 2 prompts | all match |
+| QRWKV6 7B Instruct | `rwkv6qwen2` | Q2_K | yes, 2 prompts (28 layers' gated linear attention); with the products (448 of 448 matrices), 1 prompt | - (`check.py` all match on the CPU) |
+| tiny random QRWKV | `rwkv6qwen2` | F32, Q8_0 | yes, 2 prompts; with the products, 48 of 48 matrices | all match |
 | tiny random Kimi Linear (64 wide, written by `convert_hf_to_gguf.py` from a random checkpoint) | `kimi-linear` | Q8_0, Q4_K_M | yes, 2 prompts each, also with `--gpu-moe exact` | Q8_0: all match with `--gpu-layers exact --gpu-moe exact` |
 
 The Qwen3-Next 70M checkpoint converts with this llama.cpp's `convert_hf_to_gguf.py --no-mtp`
