@@ -177,7 +177,7 @@ check asks for logits near the three-digit CPU twin's and for each token to be t
 the device's own logits. No drafts in these two. Their prompts go in batches through the
 float batched product (AIL's std.gpu.55: the steps' tokens within the float mode's error), with
 the last prompt token a step; `AIL_LLM_GPU_PREFILL=0` feeds the prompt a step a token instead. A batch
-holds up to 256 prompt tokens (AIL's std.gpu.51: the products take the whole batch, the attention runs
+holds up to 512 prompt tokens (AIL's std.gpu.51: the products take the whole batch, the attention runs
 in sub-batches of 64); `AIL_LLM_PREFILL_BATCH=N` (1 to 1024) sets it, 64 being the old size. Draft
 passes stay at most 64 tokens. The `std` forms give the device the
 model file's own pages where they can (AIL's std.gpu.54: on Metal every matrix of one part and
@@ -230,7 +230,7 @@ The device memory grows with N. The cache is N x layers x 2 x n_kv x hd x 2 byte
 values as halves). The `std` forms' batched pass (`Prefiller`) adds an attention scratch of
 64 x 4 x n_heads x (N + hd x N / 16) bytes, whatever its batch (its attention runs in sub-batches of
 64); a step's own scratch is a 64th of that. Its activations (q = n_heads x hd, kv = n_kv x hd) take B x 4 x (6 dim + 2 q + 2 kv +
-3 ffn + 2 hd) bytes more for a batch of B tokens (`AIL_LLM_PREFILL_BATCH`, default 256): on the 1.5B model
+3 ffn + 2 hd) bytes more for a batch of B tokens (`AIL_LLM_PREFILL_BATCH`, default 512): on the 1.5B model
 156 KiB a token, 39 MiB at 256, 78 MiB at 512, 10 MiB at 64. The integer forms (`std`, `std1`) also
 keep the sums of their products for 64 tokens (105 MiB on the 1.5B with one digit, 315 MiB with three);
 the float forms make none.
