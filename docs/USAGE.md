@@ -700,7 +700,13 @@ them off), else 128-row tasks and no fused region. `AIL_LLM_FUSE_PARTS=1` packs 
 input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
 tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_TIME_PROMPT=1`
-prints where the time of a GGUF prompt's blocks went, by stage. `./run.sh shape MODEL_DIR
+prints where the time of a GGUF prompt's blocks went, by stage. A GGUF prompt block runs
+the work between its products on the pool too (gathering each run of 16 tokens' inputs for
+packing, norms, adds, rotations, row and column swaps), and in the 8-bit mode its gate/up
+tasks hand their SwiGLU to down's packing token-major, with no feature-major copy between
+them; `AIL_LLM_PF_PAR=0` keeps the serial forms. Row tasks of a block's products shrink
+from 128 rows down to 32 so that a 1536-row matrix gives every thread a task
+(`AIL_LLM_PF_ROWS=0` keeps 128). The numbers are the same either way (timing only). `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.
