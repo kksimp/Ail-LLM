@@ -106,9 +106,10 @@ the first mixture layer's MLP for one token and for a pass of four, on the CPU a
 experts on the device, and whether the bits agree.
 
 On a model with recurrent layers (Mamba and Mamba 2, Granite 4.0 H, Falcon-H1, Jamba, RWKV 6
-and 7, ARWKV 7, LFM2, Qwen3-Next, Qwen 3.5) `--gpu-layers exact` puts those layers' recurrent
+and 7, ARWKV 7, RWKV6Qwen2, LFM2, Qwen3-Next, Qwen 3.5, Kimi Linear) `--gpu-layers exact` puts those layers' recurrent
 part on the GPU instead (`src/llm/grec.ail`): the convolutions, the selective scan, the delta
-rule, RWKV's wkv, their gates and norms, with every layer's state kept on the device from one
+rule (Kimi Linear's with a decay a key feature), RWKV's wkv (RWKV6Qwen2's gated linear
+attention), their gates and norms, with every layer's state kept on the device from one
 token to the next. The kernels do binary64 in software as AIL's decode ops do (`exp` and `ln`
 are fdlibm's, as AIL's), so the hidden states are the CPU's bit for bit; at load three made-up
 tokens are fed both ways and the device is kept only if every number is equal. The products
@@ -765,16 +766,18 @@ product (slow, little memory and disk, for files whose float32 copy fits neither
 
 ### RWKV: a recurrent state in place of the KV cache
 
-`rwkv6` (Finch), `rwkv7` (Goose) and `arwkv7` (RWKV 7's time mix in a Qwen 2 model) run
-from their GGUF files on the CPU (`src/llm/rwkv.ail`, llama.cpp's `rwkv6-base.cpp`,
-`rwkv7-base.cpp` and ggml's `rwkv_wkv6` and `rwkv_wkv7`). A layer keeps the last token's
+`rwkv6` (Finch), `rwkv7` (Goose), `arwkv7` (RWKV 7's time mix in a Qwen 2 model) and
+`rwkv6qwen2` (QRWKV 6: RWKV 6's time mix in a Qwen 2 model, with ggml's gated linear attention
+in place of the wkv, a sigmoid gate and grouped key and value heads) run from their GGUF files
+(`src/llm/rwkv.ail`, llama.cpp's `rwkv6-base.cpp`, `rwkv7-base.cpp`, `rwkv6qwen2.cpp` and
+ggml's `rwkv_wkv6`, `rwkv_wkv7` and `gated_linear_attn`). A layer keeps the last token's
 normed inputs (the token shift) and a matrix of `head_size * head_size` numbers a head (the
 wkv state), in `f64`, in place of keys and values: memory does not grow with the context.
 The state after a token needs the state before it, so a prompt pass takes its tokens
 through each layer together (each matrix read once for all of them) but runs the wkv
 recurrence token by token, and drafts are off. `--kv` changes nothing for these files,
-`--act 8` reaches the output head and RWKV's own matrices, and the GPU options leave them
-on the CPU with a note.
+`--act 8` reaches the output head and RWKV's own matrices; `--gpu-layers exact` puts the wkv
+on the GPU (above), the products stay on the CPU.
 
 The cache keeps the state after each of its last 8 positions, and after every 256th
 position (a checkpoint). Going back within the last 8 is exact (a request that repeats
@@ -1172,7 +1175,7 @@ src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matr
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/ssm.ail        state-space layers (Mamba, Mamba 2 and the hybrids): convolution, selective scan, the recurrent state in the cache
 src/llm/lfm.ail        LFM2's short convolutions (`lfm2`, `lfm2moe`) and their state beside the KV cache
-src/llm/gdn.ail        Qwen3-Next's and Qwen 3.5's gated delta net and gated attention (`qwen3next`, `qwen35`), the state and its rewind
+src/llm/gdn.ail        Qwen3-Next's and Qwen 3.5's gated delta net and gated attention (`qwen3next`, `qwen35`), Kimi Linear's delta attention (`kimi-linear`), the state and its rewind
 src/llm/grec.ail       the recurrent layers' convolutions, scans, delta rule and wkv on the GPU, their states kept there (`--gpu-layers exact`)
 src/llm/gemma3n.ail    Gemma 3n: AltUp streams, LAuReL, per-layer inputs, sparsity, shared KV (`gemma3n`)
 src/llm/gemma4.ail     Gemma 4's dense decoders: heads of two widths, per-layer inputs, shared KV (`gemma4`)

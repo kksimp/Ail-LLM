@@ -19,6 +19,23 @@
 # positions from there (`gdn_catch_up`), so prompt reuse and rewinding work
 # as for the KV cache, with the same numbers as a run that never rewound.
 # Cache files (kvfile.ail) do not hold it and are refused for these models.
+#
+# Kimi Linear's delta attention (KDA, llama.cpp's `kimi-linear` graph) is the
+# same recurrence with a decay of each key feature (`exp(g_i)`, ggml's `kda`
+# form of `gated_delta_net`) and its own projections (`Gdn.kda`): q, k and v
+# from `attn_q`, `attn_k` and `attn_v` (`Layer.q`, `k`, `v`), each through
+# its own convolution (here one of all three), as many key as value heads;
+# `g = softplus(f_b(f_a(x)) + dt) * ssm_a` a feature, `beta =
+# sigmoid(ssm_beta(x))`, and the heads' RMS-normed outputs times the
+# sigmoid (not SiLU) of `g_b(g_a(x))`.
+
+## KDA's projections (`Gdn.kda`).
+pub struct Kda
+    fa QLin
+    fb QLin
+    ga QLin
+    gb QLin
+    beta QLin
 
 pub struct Gdn
     ## The convolution's taps, `dc` a channel (`conv` channels: queries, keys,
@@ -39,11 +56,14 @@ pub struct Gdn
     ## and `ba` is every head's `b`, then every head's `a`
     ## (`ssm_beta_alpha`), not `b` and `a` a key head (`ssm_ba`).
     tiled bool = false
+    ## Kimi Linear's delta attention: then `dt` has `nv * hk` numbers.
+    kda Kda? = none
 
 pub struct GdnState
     ## The convolution's inputs, `conv` numbers a position.
     hist List[float]
-    ## `g` and `beta` of every position, `2 * nv` a position.
+    ## `g` and `beta` of every position, `2 * nv` a position (KDA: `nv *
+    ## hk` gates, then `nv` betas).
     gb List[float]
     ## The state after `n` positions: `nv` heads, each `hv` rows of `hk` and
     ## then the head's outputs of the last position (a list a head, so that
@@ -91,8 +111,12 @@ fn new_gdn_state(l Layer) GdnState
         n: 0,
         ck: [],
         w: gdn_conv(g),
-        nv2: 2 * g.nv,
+        nv2: gdn_gates(g) + g.nv,
     )
+
+## The gates a position: one a value head, KDA's one a key feature of each.
+fn gdn_gates(g Gdn) int
+    if g.kda != none then g.nv * g.hk else g.nv
 
 ## Cuts every layer's histories back to `n` positions and its state back
 ## to the last copy at or before them (`truncate`); `gdn_catch_up` replays
@@ -166,11 +190,19 @@ fn gdn_advance(g Gdn, mut st GdnState, t int, eps float) List[float]
     kd := g.nk * g.hk
     r := g.nv / g.nk
     scale := 1.0 / g.hv.to_float().sqrt()
+    ng := gdn_gates(g)
+    kda := g.kda != none
+    at := t * (ng + g.nv)
+    ge := [st.gb[at + x].exp() for x in 0..ng]
     qs := [l2n(c[h * g.hk..(h + 1) * g.hk], eps) for h in 0..g.nk]
     ks := [l2n(c[kd + h * g.hk..kd + (h + 1) * g.hk], eps) for h in 0..g.nk]
-    gts := [st.gb[t * 2 * g.nv + h].exp() for h in 0..g.nv]
-    betas := st.gb[t * 2 * g.nv + g.nv..t * 2 * g.nv + 2 * g.nv]
-    outs := gdn_heads(g, mut st.s, qs, ks, c, gts, betas, scale)
+    # Each value head's gates: KDA's one a key feature, else the head's one.
+    gks := [
+        if kda then ge[h * g.hk..(h + 1) * g.hk] else [ge[h] for _i in 0..g.hk]
+        for h in 0..g.nv
+    ]
+    betas := st.gb[at + ng..at + ng + g.nv]
+    outs := gdn_heads(g, mut st.s, qs, ks, c, gks, betas, scale)
     st.n = t + 1
     if st.n % GDN_CK == 0 and st.ck.len() < st.n / GDN_CK
         st.ck.push(st.s)
@@ -186,7 +218,7 @@ fn gdn_heads(
     qs List[List[float]],
     ks List[List[float]],
     c List[float],
-    gts List[float],
+    gks List[List[float]],
     betas List[float],
     scale float,
 ) List[float]
@@ -201,7 +233,7 @@ fn gdn_heads(
             ks[kh],
             c,
             2 * kd + h * g.hv,
-            gts[h],
+            gks[h],
             betas[h],
             g.hv,
             g.hk,
@@ -215,7 +247,8 @@ fn gdn_heads(
     out
 
 ## One value head of `gdn_advance`: its state `s` (`hv` rows of `hk`, then
-## the last token's outputs, which it ignores) decayed by `gt` and taught `v`
+## the last token's outputs, which it ignores) decayed by `gk` (column `i`
+## by `gk[i]`: KDA's gate a key feature, else the head's gate in each) and taught `v`
 ## (`c[v0..v0 + hv]`) against `k` with rate `beta`, then its outputs
 ## `M q * scale`: the head's next list. A new list, not `s` changed in place:
 ## a parallel loop may not pass a captured list's element as `mut`
@@ -226,7 +259,7 @@ fn gdn_head(
     k List[float],
     c List[float],
     v0 int,
-    gt float,
+    gk List[float],
     beta float,
     hv int,
     hk int,
@@ -241,7 +274,7 @@ fn gdn_head(
         at := j * hk
         mut sum := 0.0
         for i in 0..hk
-            row[i] = s[at + i] * gt
+            row[i] = s[at + i] * gk[i]
             sum += row[i] * k[i]
         dl := (c[v0 + j] - sum) * beta
         mut o := 0.0
@@ -270,7 +303,12 @@ fn gdn_token(g Gdn, p List[List[float]], mut st GdnState, eps float) List[float]
     r := g.nv / g.nk
     mut gs := List[float]()
     mut bs := List[float]()
-    for h in 0..g.nv
+    kda := g.kda != none
+    if kda
+        ng := g.nv * g.hk
+        gs = [softplus1(ba[c] + g.dt[c]) * g.a[c / g.hk] for c in 0..ng]
+        bs = [1.0 / (1.0 + (-ba[ng + h]).exp()) for h in 0..g.nv]
+    for h in 0..(if kda then 0 else g.nv)
         gi := h / r
         j := h % r
         b := if g.tiled then ba[h] else ba[gi * 2 * r + j]
@@ -286,8 +324,19 @@ fn gdn_token(g Gdn, p List[List[float]], mut st GdnState, eps float) List[float]
     for h in 0..g.nv
         y := rms(o[h * g.hv..(h + 1) * g.hv], g.norm, eps)
         for j in 0..g.hv
-            out.push(y[j] * silu1(z[h * g.hv + j]))
+            zz := z[h * g.hv + j]
+            out.push(y[j] * (if kda then 1.0 / (1.0 + (-zz).exp()) else silu1(zz)))
     out
+
+## A KDA layer's `[qkv, z, ba]` (`gdn_token`'s `p`) of one token from its
+## normed input `h` and its products `qkv` (`attn_q`, `attn_k`, `attn_v`):
+## `z` the output gate's `g_b(g_a(h))`, `ba` the decay's `f_b(f_a(h))` then
+## `ssm_beta(h)`.
+fn kda_p(m Model, kd Kda, qkv List[List[float]], h List[float]) List[List[float]]
+    first := matvecs(m.d, [kd.fa, kd.ga, kd.beta], m.bf, h)
+    mut ba := matvec(m.d, kd.fb, m.bf, first[0])
+    ba.extend(first[2])
+    [qkv.flatten(), matvec(m.d, kd.gb, m.bf, first[1]), ba]
 
 ## The layer of a recurrent layer `l` for one token (`layer_fwd`'s place):
 ## its mixer, then the MLP as every layer has it.
@@ -304,7 +353,8 @@ fn rec_layer_fwd(m Model, l Layer, x List[float], mut c Cache, li int) List[floa
     g := l.gdn else return x
     cfg := m.cfg
     h := pre_norm(m, x, l.ln1, l.ln1b)
-    p := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+    p0 := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+    p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
     y := gdn_token(g, p, mut c.gdn[li], cfg.eps)
     o := post_norm(m, matvec(m.d, l.o, m.bf, y), l.post1)
     x2 := [x[i] + o[i] for i in 0..cfg.dim]
@@ -333,7 +383,13 @@ fn rec_layer_multi(
     p := matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns)
     mut ys := List[List[float]]()
     for j in 0..nt
-        ys.push(gdn_token(g, [p[0][j], p[1][j], p[2][j]], mut caches[owner[j]].gdn[li], cfg.eps))
+        pj := [p[0][j], p[1][j], p[2][j]]
+        ys.push(gdn_token(
+            g,
+            if kd := g.kda then kda_p(m, kd, pj, hs[j]) else pj,
+            mut caches[owner[j]].gdn[li],
+            cfg.eps,
+        ))
     os := [post_norm(m, o, l.post1) for o in matvecs_k_ns(m.d, [l.o], m.bf, ys, mut ns)[0]]
     x2 := [[xs[j][i] + os[j][i] for i in 0..cfg.dim] for j in 0..nt]
     h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
@@ -381,6 +437,40 @@ fn ggdn(d bytes, g Gguf, arch str, p str) Gdn ! Fail
         hk: hk,
         hv: hv,
         tiled: arch == "qwen35",
+    )
+
+## Kimi Linear's delta attention of layer prefix `p` (`nh` heads): the
+## three convolutions as one (queries, keys, values), the gate's bias of
+## every feature.
+fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
+    hk := meta_int(g, "{arch}.kda.head_dim")?
+    dc := meta_int(g, "{arch}.ssm.conv_kernel")?
+    mut w := gvec(d, g, "{p}.ssm_conv1d_q.weight")?
+    w.extend(gvec(d, g, "{p}.ssm_conv1d_k.weight")?)
+    w.extend(gvec(d, g, "{p}.ssm_conv1d_v.weight")?)
+    if w.len() != 3 * nh * hk * dc
+        return Fail(msg: "{p}: {w.len()} convolution taps, expected 3 times {nh} heads of {hk} of {dc}")
+    dt := gvec(d, g, "{p}.ssm_dt.bias")?
+    a := gvec(d, g, "{p}.ssm_a")?
+    if dt.len() != nh * hk or a.len() != nh
+        return Fail(msg: "{p}: ssm_dt.bias of {dt.len()} and ssm_a of {a.len()} for {nh} heads of {hk}")
+    Gdn(
+        w: w,
+        dc: dc,
+        dt: dt,
+        a: a,
+        norm: gvec(d, g, "{p}.ssm_norm.weight")?,
+        nk: nh,
+        nv: nh,
+        hk: hk,
+        hv: hk,
+        kda: Kda(
+            fa: glin(d, g, "{p}.ssm_f_a")?,
+            fb: glin(d, g, "{p}.ssm_f_b")?,
+            ga: glin(d, g, "{p}.ssm_g_a")?,
+            gb: glin(d, g, "{p}.ssm_g_b")?,
+            beta: glin(d, g, "{p}.ssm_beta")?,
+        ),
     )
 
 ## A cut state (`gdn_truncate`) replays to the numbers of a run that never
@@ -435,3 +525,35 @@ fn ggdn(d bytes, g Gguf, arch str, p str) Gdn ! Fail
         for t in cut..40
             assert_eq(gdn_token(g, inp(t), mut c.gdn[0], 0.000001), want[t])
             c.pos += 1
+
+## KDA with every key feature of a head given its head's gate input is the
+## gated delta net with one gate a head: the same states, token after token.
+@test fn kda_with_equal_gates_is_the_delta_net()
+    q := test_glin(0, 1, 32, FMT_F32, 0, 0)
+    base := Gdn(
+        w: [0.1 * (i % 7).to_float() - 0.3 for i in 0..12 * 4],
+        dc: 4,
+        dt: [0.2, -0.1],
+        a: [-0.5, -1.5],
+        norm: [1.0, 0.5],
+        nk: 2,
+        nv: 2,
+        hk: 2,
+        hv: 2,
+    )
+    mut kda := base
+    kda.dt = [0.2, 0.2, -0.1, -0.1]
+    kda.kda = Kda(fa: q, fb: q, ga: q, gb: q, beta: q)
+    l := Layer(q: q, k: q, v: q, o: q, gate: q, up: q, down: q, ln1: [], ln2: [], gdn: base)
+    lk := Layer(q: q, k: q, v: q, o: q, gate: q, up: q, down: q, ln1: [], ln2: [], gdn: kda)
+    mut s1 := new_gdn_state(l)
+    mut s2 := new_gdn_state(lk)
+    for t in 0..6
+        qkv := [((t * 13 + i * 5) % 11).to_float() / 5.0 - 1.0 for i in 0..12]
+        z := [((t * 7 + i) % 5).to_float() / 3.0 - 0.5 for i in 0..4]
+        b := [(t % 3).to_float() / 2.0 - 0.5, 0.3]
+        a := [0.4 - (t % 2).to_float(), -0.2]
+        # One key head a value head: `ba` is b then a for each (`gdn_token`).
+        _y1 := gdn_token(base, [qkv, z, [b[0], a[0], b[1], a[1]]], mut s1, 0.000001)
+        _y2 := gdn_token(kda, [qkv, z, [a[0], a[0], a[1], a[1], b[0], b[1]]], mut s2, 0.000001)
+        assert(same_bits(s2.s.flatten(), s1.s.flatten()))

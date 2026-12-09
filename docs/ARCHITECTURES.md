@@ -38,7 +38,15 @@ head h reading key head h mod the key heads, as ggml's `gated_delta_net` broadca
 and shared keys and values one token at a time; Gemma 4's dense files (`src/llm/gemma4.ail`)
 their heads of two widths, per-layer inputs and shared keys and values, with its tokenizer
 (`tokenizer.ggml.model` `gemma4`: BPE over raw UTF-8 with U+2581 for spaces). Granite SWA
-(`granite_swa`) is Granite with the per-layer window pattern and attention sinks.
+(`granite_swa`) is Granite with the per-layer window pattern and attention sinks. Kimi Linear
+(`kimi-linear`) runs its delta-attention layers (KDA) as the gated delta net with a decay per key
+feature (ggml's `kda` form of `gated_delta_net`; `src/llm/gdn.ail`, `Kda`), q, k and v each
+convolved, `softplus(f_b(f_a(x)) + dt) * A` gates, `sigmoid(ssm_beta)` rates and a sigmoid output
+gate; its attention layers are DeepSeek 2's absorbed latent attention without rotation, and its
+experts weigh by the sigmoid with selection bias, normalized. RWKV6Qwen2 (`rwkv6qwen2`, QRWKV 6,
+`src/llm/rwkv.ail`) is RWKV 6's time mix in a Qwen 2 model: ggml's `gated_linear_attn` in place
+of the wkv (keys times `1 - w`, scale `head_size^-0.5`, no group norm), a sigmoid gate, grouped
+key and value heads, RMSNorm and the SwiGLU MLP.
 
 ## On the GPU
 
@@ -90,9 +98,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (90)
+## Runs (92)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -121,9 +129,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `clip`, `nomic-bert-moe`, `neo-bert`, `jina-bert-v3`, `eurobert`, `gemma-embedding2`, `pangu-embedded`, `llama-embed`
 
-## State-space, recurrent and hybrid models (5)
+## State-space, recurrent and hybrid models (3)
 
-`plamo2`, `nemotron_h`, `nemotron_h_moe`, `rwkv6qwen2`, `kimi-linear`
+`plamo2`, `nemotron_h`, `nemotron_h_moe`
 
 ## Mixture of experts, not yet (18)
 
@@ -189,8 +197,8 @@ prompts. `./run.sh embedcheck` for the encoders, three texts each: the ids again
 `llama-tokenize`, and the vectors against `llama-embedding` twice: on the file itself
 (`embed` rounding the products' inputs as llama.cpp does), and with `--exact` against
 llama.cpp on the same weights written out as F32 (`llama-quantize --allow-requantize`),
-which checks the graph without the rounding (USAGE.md, Embeddings). For `rwkv6`, `rwkv7` and
-`arwkv7`, `tools/check.py` with `LLAMA_TOKENIZE`: the ids against `llama-tokenize` and
+which checks the graph without the rounding (USAGE.md, Embeddings). For `rwkv6`, `rwkv7`,
+`arwkv7` and `rwkv6qwen2`, `tools/check.py` with `LLAMA_TOKENIZE`: the ids against `llama-tokenize` and
 greedy tokens against `tools/ref/rwkv_ref.py`, and 32 greedy tokens against llama.cpp's.
 
 | model | architecture | weights | result |
@@ -208,6 +216,8 @@ greedy tokens against `tools/ref/rwkv_ref.py`, and 32 greedy tokens against llam
 | RWKV-v7 0.1B World v3 | `rwkv7` | F16 | all match; 32 greedy tokens equal llama.cpp's |
 | RWKV-v6 World v2.1 1.6B | `rwkv6` | Q8_0 | all match; the ids equal llama-tokenize's; 32 greedy tokens equal llama.cpp's on 2 of 4 prompts, and on the other 2 llama.cpp leaves the reference at a near tie (margins 0.071, 0.009) where ail follows it |
 | ARWKV-R1 1B5 | `arwkv7` | Q4_K_M | all match; the ids equal llama-tokenize's; 32 greedy tokens equal llama.cpp's |
+| QRWKV6 7B Instruct (Q2_K, mradermacher) | `rwkv6qwen2` | Q2_K | cloud x86-64: `tools/check.py` all match; 32 greedy tokens equal llama.cpp's on "The capital of France is"; on "def fibonacci(n):" they part at line 4, and with `--act 8` (8-bit inputs, as llama.cpp rounds them) all 32 equal |
+| tiny random QRWKV (64 wide, 4 to 2 key heads, written by a script from llama.cpp's tensor names) | `rwkv6qwen2` | F32, Q8_0 | cloud x86-64: all match; 32 greedy tokens equal llama.cpp's on 2 prompts (F32) |
 
 On a Q8_0 file the products' rounded inputs flip at block boundaries with any difference
 in the last bit of single precision, which `embed` (double precision) cannot follow, so
@@ -266,7 +276,8 @@ same weights written out as F32 (`llama-quantize --allow-requantize`) every toke
 (`src/llm/grec.ail`, [USAGE.md](USAGE.md)): Mamba's and Mamba 2's convolution, selective scan,
 gate and grouped norm (`mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`), LFM2's short
 convolution (`lfm2`, `lfm2moe`), the gated delta net's convolution, L2 norms, delta rule and
-gated norm (`qwen3next`, `qwen35`) and RWKV's wkv (`rwkv6`, `rwkv7`, `arwkv7`), each layer's
+gated norm (`qwen3next`, `qwen35`; `kimi-linear`'s with a decay per key feature and a sigmoid gate)
+and RWKV's wkv (`rwkv6`, `rwkv7`, `arwkv7`; `rwkv6qwen2`'s gated linear attention), each layer's
 state kept on the device between tokens, in software binary64 with the CPU's bits. The
 products go through the generic GPU products (`gprod.ail`); RWKV's (every matrix of the time mix,
 its LoRAs, and the channel mix or ARWKV 7's MLP) in stages of one `run_all` each a token
@@ -290,23 +301,26 @@ with `CHECK_EXTRA="--gpu-layers exact"` against the NumPy reference; `tools/trac
 | ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, 2 prompts (16 tokens); with the products, 364 of 364 matrices | - (`check.py` all match on the CPU) |
 | LFM2 350M | `lfm2` | Q8_0 | yes, 2 prompts | all match; `trace` all match |
 | Qwen 3.5 0.8B | `qwen35` | Q8_0 | yes, 2 prompts | all match |
+| Qwen3-Next 70M TinyStories (converted) | `qwen3next` | F16, Q8_0, Q4_K_M | yes, 2 prompts each (F16: the 6 recurrent layers only; F16 products stay on the CPU) | Q8_0, Q4_K_M: all match, also with `--gpu-moe exact` |
+| LFM2-8B-A1B | `lfm2moe` | Q4_K_M | yes, 2 prompts (18 short convolutions, 66 products) | - (the box's 15 GB; `--gpu-moe exact` alone also equal; both options together run out of memory on lavapipe, which keeps the device copy in RAM) |
+| QRWKV6 7B Instruct | `rwkv6qwen2` | Q2_K | yes, 2 prompts (28 layers' gated linear attention); with the products (448 of 448 matrices), 1 prompt | - (`check.py` all match on the CPU) |
+| tiny random QRWKV | `rwkv6qwen2` | F32, Q8_0 | yes, 2 prompts; with the products, 48 of 48 matrices | all match |
+| tiny random Kimi Linear (64 wide, written by `convert_hf_to_gguf.py` from a random checkpoint) | `kimi-linear` | Q8_0, Q4_K_M | yes, 2 prompts each, also with `--gpu-moe exact` | Q8_0: all match with `--gpu-layers exact --gpu-moe exact` |
 
+The Qwen3-Next 70M checkpoint converts with this llama.cpp's `convert_hf_to_gguf.py --no-mtp`
+(without the flag the conversion fails on its multi-token-prediction layer).
 RWKV's products on the GPU (`grwkv.ail`, 2026-12-08) were checked on cloud x86-64 with lavapipe
 on the rows above that name the matrices: 32 greedy tokens (16 for ARWKV) of both prompts with and
 without the option, and the same with `check.py` and `trace` where the row says so. RWKV plans
-no drafts (`spec.ail`), so its passes are the prompt's and `serve`'s reuse. `rwkv6qwen2` has no
-GGUF smaller than 7B (QRWKV6 7B) and does not run on the CPU yet.
+no drafts (`spec.ail`), so its passes are the prompt's and `serve`'s reuse.
 
-Not checked on the GPU: `qwen3next` (its layout of the delta net's projections differs from
-Qwen 3.5's; the 70M conversion failed with this llama.cpp) and `lfm2moe`.
-
-### Hybrids (LFM2, Qwen3-Next)
+### Hybrids (LFM2, Qwen3-Next, Kimi Linear)
 
 Each against `tools/ref/gguf_ref.py` (`tools/check.py`: "all match" with `--kv f64` and the
 default cache), the ids against `llama-tokenize` (`tools/tokcheck.py`, 60 texts), and the
 first 32 greedy tokens of a short prompt against llama.cpp's `llama-simple` (master of
-2026-12-06). The last two models have no small official GGUF: converted from Hugging Face
-with llama.cpp's `convert_hf_to_gguf.py` (F16).
+2026-12-06). The models marked converted have no small official GGUF: converted from Hugging Face
+with llama.cpp's `convert_hf_to_gguf.py`.
 
 | model | architecture | weights | where | result |
 |---|---|---|---|---|
@@ -315,6 +329,10 @@ with llama.cpp's `convert_hf_to_gguf.py` (F16).
 | LFM2.5 230M (LiquidAI/LFM2.5-230M-GGUF) | `lfm2` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on one prompt, on another llama.cpp leaves the reference at a near tie (margin 0.089) where ail-llm keeps to it |
 | Qwen3-Next 70M TinyStories (theo77186, converted) | `qwen3next` | F16 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's; `trace` all match |
 | tiny-random/lfm2-moe (random weights, converted) | `lfm2moe` | F16 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's |
+| LFM2-8B-A1B (LiquidAI/LFM2-8B-A1B-GGUF) | `lfm2moe` | Q4_K_M | cloud x86-64 | all match (the third prompt's reference run by hand, `check.py`'s ran out of memory); 32 tokens equal llama.cpp's on "The capital of France is"; on "def fibonacci(n):" llama.cpp leaves the reference at a near tie (margin 0.18) where ail-llm keeps to it |
+| Qwen3-Next 70M TinyStories (converted, then `llama-quantize`) | `qwen3next` | Q8_0, Q4_K_M | cloud x86-64 | all match; Q8_0: 32 tokens equal llama.cpp's on 2 prompts |
+| tiny-random Kimi Linear (yujiepan, hidden 8, converted) | `kimi-linear` | F32 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's on 4 prompts |
+| random Kimi Linear, 64 wide (6 layers, 2 of them latent attention, 8 experts; converted) | `kimi-linear` | F32, Q8_0 | cloud x86-64 | all match; F32: 32 tokens equal llama.cpp's on 2 prompts; llama.cpp (56354d9) aborts on the Q8_0 file (`GGML_ASSERT(*cur_backend_id != -1)`) |
 
 ### Mixtures of experts
 
@@ -331,6 +349,11 @@ few GB.
 | Trinity Nano Preview | `afmoe` | Q4_K_M | all match; on two prompts llama.cpp's first 20 and 13 tokens equal, then they part at near ties (0.084 and 0.19 apart); on the first, `--act 8` (8-bit inputs, as llama.cpp rounds them) takes llama.cpp's token there too |
 | GigaChat 3.1 10B-A1.8B | `deepseek2` (absorbed `attn_k_b`) | Q2_K | all match; llama.cpp (56354d9) aborts on this file before the first token (`GGML_ASSERT(*cur_backend_id != -1)` in the scheduler), so no token comparison |
 | tiny random | `deepseek`, `ernie4_5-moe`, `bailingmoe`, `bailingmoe2`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `minicpm5_moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `deepseek2` (absorbed) | F32 | all match; 32 tokens equal llama.cpp's |
+
+No real checkpoint of these fits the cloud box (15 GB of memory, a few GB of disk), so they
+stay checked on tiny random files only: `llama4` (the smallest is 109B), `glm4moe` (GLM-4.5-Air,
+106B), `hunyuan-moe` (Hunyuan-A13B, 80B), `grovemoe` (33B; Q2_K is 12 GB), `ernie4_5-moe`
+(ERNIE-4.5-21B-A3B; Q2_K is 8 GB) and `kimi-linear` (48B; its pruned 35B too).
 
 `arctic` is left out: a tiny random file matches the reference, but llama.cpp picks other
 experts at some positions, and the difference was not found.
@@ -358,6 +381,9 @@ Not yet run on Metal or CUDA.
 | the same, requantized (`llama-quantize --allow-requantize Q2_K`) | `granitemoe` | Q2_K, Q3_K | yes, both modes |
 | the same, requantized (`Q5_K_M`) | `granitemoe` | Q5_K, Q6_K | yes, both modes |
 | SmallThinker 4B-A0.6B Instruct | `smallthinker` (router on the layer input, ReLU experts) | Q4_K, Q6_K | yes, both modes |
+| LFM2-8B-A1B | `lfm2moe` | Q4_K, Q6_K (66 tensors, 4446 MiB) | yes, 2 prompts of 32 tokens |
+| Qwen3-Next 70M TinyStories, quantized | `qwen3next` | Q8_0, Q4_K | yes; `tools/check.py` with `--gpu-moe exact`: all match |
+| random Kimi Linear, 64 wide, quantized | `kimi-linear` | Q8_0; Q4_K_M (its 7 Q5_0 tensors stay on the CPU) | yes; Q8_0: `tools/check.py` with `--gpu-moe exact`: all match |
 | tiny random, quantized to Q4_0 and to Q8_0 (`llama-quantize`; `tools/check.py` on the CPU: all match on `llama4`, `grovemoe`, `bailingmoe2`) | `deepseek`, `ernie4_5-moe`, `bailingmoe`, `bailingmoe2`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `minicpm5_moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `deepseek2` (absorbed) | Q4_0, Q8_0 (GroveMoE's chunk experts of 16 columns stay F32 on the CPU) | yes, both modes |
 
 ### Decoders (the architecture sweep)

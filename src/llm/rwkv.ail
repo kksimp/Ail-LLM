@@ -8,7 +8,7 @@
 # go back that far, or to the start, and no further (`rwkv_reach`).
 
 ## The architectures this file runs (GGUF `general.architecture`).
-pub RWKV_ARCHS := ["rwkv6", "rwkv7", "arwkv7"]
+pub RWKV_ARCHS := ["rwkv6", "rwkv7", "arwkv7", "rwkv6qwen2"]
 
 ## How many past states a cache keeps besides its current one: how far
 ## `truncate` can take it back exactly.
@@ -64,7 +64,8 @@ pub struct RwkvLayer
     k_k List[float]
     k_a List[float]
     r_k List[float]
-    ## RWKV 6: each head's bonus for the current token (`time_mix_first`).
+    ## RWKV 6: each head's bonus for the current token (`time_mix_first`);
+    ## empty in RWKV6Qwen2 (`Rwkv.qrwkv`).
     first List[float]
     r QLin
     k QLin
@@ -95,6 +96,13 @@ pub struct Rwkv
     ## `arwkv7.cpp`): RMSNorm, no channel mix but the SwiGLU MLP after
     ## `ffn_norm`, and only the time mix's token shift.
     mlp bool = false
+    ## RWKV6Qwen2 (`rwkv6qwen2.cpp`, llama.cpp's `is_qrwkv`: no
+    ## `time_mix_first`): RWKV 6's time mix with a sigmoid gate, keys times
+    ## `1 - w`, ggml's `gated_linear_attn` (scale `hs^-0.5`) in place of the
+    ## wkv, no group norm, and `nkv` key and value heads, each read by
+    ## `nh / nkv` heads; ARWKV 7's RMSNorm and MLP.
+    qrwkv bool = false
+    nkv int = 0
     layers List[RwkvLayer]
 
 ## One layer's recurrent state: the last token's normed inputs of the time
@@ -188,7 +196,7 @@ fn rwkv_layer(d bytes, g Gguf, v7 bool, mlp bool, p str, dim int) RwkvLayer ! Fa
 ## others: the config from the metadata, the layers' matrices read in place.
 fn load_rwkv(path str, d bytes, g Gguf, arch str) Model ! Fail
     v7 := arch == "rwkv7" or arch == "arwkv7"
-    mlp := arch == "arwkv7"
+    mlp := arch == "arwkv7" or arch == "rwkv6qwen2"
     dim := meta_int(g, "{arch}.embedding_length")?
     n_layers := meta_int(g, "{arch}.block_count")?
     hs := meta_int(g, "{arch}.wkv.head_size")?
@@ -199,6 +207,12 @@ fn load_rwkv(path str, d bytes, g Gguf, arch str) Model ! Fail
         if ts.i != shifts
             return Fail(msg: "{path}: a token shift count of {ts.i} (llama.cpp's graph takes {shifts})")
     nh := dim / hs
+    mut nkv := nh
+    if kv := g.meta.get("{arch}.attention.head_count_kv")
+        if kv.i > 0
+            nkv = kv.i
+    if nh % nkv != 0
+        return Fail(msg: "{path}: {nkv} key and value heads for {nh} heads")
     embed := glin(d, g, "token_embd")?
     head := glin(d, g, "output")?
     mut rl := List[RwkvLayer]()
@@ -274,6 +288,8 @@ fn load_rwkv(path str, d bytes, g Gguf, arch str) Model ! Fail
             hs: hs,
             nh: nh,
             rescale: if rs := g.meta.get("{arch}.rescale_every_n_layers") then rs.i else 0,
+            qrwkv: not v7 and rl[0].first.is_empty(),
+            nkv: nkv,
             layers: rl,
             mlp: mlp,
         ),
@@ -567,7 +583,7 @@ fn time_mix7(
             ins.extend(vs[t])
             ins.extend(kks[t])
             ins.extend(aas[t])
-        wy = grec_wkv(gr, li, prev, ins, nt, true) else err
+        wy = grec_wkv(gr, li, prev, ins, nt, true, false) else err
             unreachable("--gpu-layers: {err.msg}")
         ss = [List[float]() for _t in 0..nt]
     else
@@ -679,29 +695,40 @@ fn time_mix6(
         ]
         for j in 0..5
     ]
+    # RWKV6Qwen2's biases of r, k and v come with their matrices (`glin`).
     p3 := rprods(m, [l.r, l.k, l.v, l.gate], [xs[3], xs[1], xs[2], xs[4]], [l.dw1], [xs[0]])
     rq := p3.0[0]
-    kq := p3.0[1]
-    vq := p3.0[2]
+    kq0 := [kv_heads(r, y) for y in p3.0[1]]
+    vq := [kv_heads(r, y) for y in p3.0[2]]
     gq := p3.0[3]
     wls := rprods(m, [], [], [l.dw2], [[[x.tanh() for x in y] for y in p3.1[0]]]).1[0]
     ws := [[(-(l.w0[i] + wls[t][i]).exp()).exp() for i in 0..dim] for t in 0..nt]
+    scale := 1.0 / n.to_float().sqrt()
+    # RWKV6Qwen2: the keys times `1 - w` (ggml's `k - k * w`).
+    kq := if r.qrwkv then [
+        [kq0[t][i] - kq0[t][i] * ws[t][i] for i in 0..dim]
+        for t in 0..nt
+    ] else kq0
     mut wy := List[List[float]]()
     mut ss := List[List[float]]()
     if gr := m.grec
         mut ins := List[float]()
         for t in 0..nt
-            ins.extend(rq[t])
+            ins.extend(if r.qrwkv then [v * scale for v in rq[t]] else rq[t])
             ins.extend(ws[t])
             ins.extend(kq[t])
             ins.extend(vq[t])
-        wy = grec_wkv(gr, li, prev, ins, nt, false) else err
+        wy = grec_wkv(gr, li, prev, ins, nt, false, r.qrwkv) else err
             unreachable("--gpu-layers: {err.msg}")
         ss = [List[float]() for _t in 0..nt]
     else
         mut s := s0
         for t in 0..nt
-            heads := [wkv6_head(s, rq[t], ws[t], kq[t], vq[t], l.first, h, n) par for h in 0..r.nh]
+            w := ws[t]
+            heads := if r.qrwkv then [gla_head(s, rq[t], w, kq[t], vq[t], scale, h, n) par for h in 0..r.nh] else [
+                wkv6_head(s, rq[t], w, kq[t], vq[t], l.first, h, n) par
+                for h in 0..r.nh
+            ]
             wy.push([hd.0 for hd in heads].flatten())
             s = [hd.1 for hd in heads].flatten()
             ss.push(s)
@@ -709,8 +736,49 @@ fn time_mix6(
     for t in 0..nt
         y := rwkv_group_norm(wy[t], r, l.gn, l.gnb)
         g := gq[t]
-        ys.push([y[i] * (g[i] * sigmoid(g[i])) for i in 0..dim])
+        ys.push([y[i] * rwkv6_gate(r, g[i]) for i in 0..dim])
     (rprods(m, [l.o], [ys], [], []).0[0], ss)
+
+## Keys or values of `nkv` heads as every head's (ggml's `repeat`: head `h`
+## reads head `h / (nh / nkv)`); the same list where they are as many.
+fn kv_heads(r Rwkv, x List[float]) List[float]
+    if r.nkv == r.nh or r.nkv == 0
+        return x
+    per := r.nh / r.nkv
+    n := r.hs
+    [x[(h / per) * n + i] for h in 0..r.nh for i in 0..n]
+
+## RWKV 6's gate: SiLU, RWKV6Qwen2's sigmoid.
+fn rwkv6_gate(r Rwkv, g float) float
+    if r.qrwkv then sigmoid(g) else g * sigmoid(g)
+
+## ggml's `gated_linear_attn` for head `h` (RWKV6Qwen2): with `S` the
+## head's state (row `i` the key's feature, column `j` the value's),
+## `S' = diag(w) S + k v^T` and the output `y_j = sum_i (r_i scale) S'_ij`.
+fn gla_head(
+    s0 List[float],
+    r List[float],
+    w List[float],
+    k List[float],
+    v List[float],
+    scale float,
+    h int,
+    n int,
+)(List[float], List[float])
+    base := h * n
+    sb := h * n * n
+    mut out := [0.0 for _o in 0..n]
+    mut s := List[float]()
+    for i in 0..n
+        row := sb + i * n
+        ki := k[base + i]
+        qi := r[base + i] * scale
+        wi := w[base + i]
+        for j in 0..n
+            t := s0[row + j] * wi + ki * v[base + j]
+            out[j] = out[j] + t * qi
+            s.push(t)
+    (out, s)
 
 ## ggml's `rwkv_wkv6` for head `h`: with `S` the head's state (row `i` the
 ## key's feature, column `j` the value's), the output
