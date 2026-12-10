@@ -706,7 +706,14 @@ packing, norms, adds, rotations, row and column swaps), and in the 8-bit mode it
 tasks hand their SwiGLU to down's packing token-major, with no feature-major copy between
 them; `AIL_LLM_PF_PAR=0` keeps the serial forms. Row tasks of a block's products shrink
 from 128 rows down to 32 so that a 1536-row matrix gives every thread a task
-(`AIL_LLM_PF_ROWS=0` keeps 128). The numbers are the same either way (timing only). `./run.sh shape MODEL_DIR
+(`AIL_LLM_PF_ROWS=0` keeps 128). In the 8-bit mode a GGUF block keeps its activations token-major in
+one list (`src/llm/pfglue.ail`): each norm packs as it scales, the products write their rows
+straight into the block with the bias or the residual added, the gate/up tasks pack down's
+input themselves, new half-precision KV blocks are built on the pool, and the collector may
+allocate 128 MB between collections while the prompt's blocks run (`AIL_LLM_PF_GC_MB=N`, 0
+leaves it automatic; peak memory about 110 MB higher). `AIL_LLM_CPU_GLUE=0` keeps the
+feature-major path and the collector as it is; `AIL_LLM_GLUE_PARTS=N` sets the parts a run of 16
+tokens is packed in. The numbers are the same either way (timing only). `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.

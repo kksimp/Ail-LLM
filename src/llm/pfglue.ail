@@ -1,0 +1,521 @@
+use std.env
+use std.task
+use std.time
+use std.gc
+# A prompt block's layers with the activations token-major in one flat list
+# (`x[t * dim + f]`) in the 8-bit mode of GGUF files, where every product runs
+# on the fused rows calls (`kfused_n`). `layer_block` keeps them feature-major
+# (`x[f][t]`): each packing gathers a run's inputs across rows (`run_inputs`),
+# each product's row tasks give lists that are joined and copied, and the
+# swaps of rows and columns, norms, adds and rotations are passes of their
+# own. Here:
+# - a norm is one pass that also packs (`glue_rms_part`): each task takes a
+#   run of 16 tokens and a range of whole groups of columns, which packs to
+#   the same bytes and scales as the run whole (each group of a token is
+#   packed alone, type.bytes.58 and type.bytes.59; the lanes of `block_i8`
+#   hold four columns of every token, so a range of groups is a range of
+#   bytes);
+# - a product's row tasks write their rows straight into the block's list
+#   (`glue_products`), with the bias or the residual added there, so there is
+#   no join, no residual pass and no list a row;
+# - the gate/up tasks pack their SwiGLU for down themselves (`glue_ffn_part`,
+#   their rows are whole groups of down's inputs), so down's packing is a
+#   concatenation of bytes;
+# - the attention's outputs are packed for `o` from the heads' lists, with no
+#   transpose.
+# Every number is the same operation in the same order as in `layer_block`, so
+# the bits are the same. `AIL_LLM_CPU_GLUE=0` keeps `layer_block`.
+
+## Whether prompt blocks may take the token-major path (`glue_ok`):
+## `AIL_LLM_CPU_GLUE=0` keeps `layer_block`. Only the time changes.
+fn cpu_glue() bool
+    (env.get("AIL_LLM_CPU_GLUE") else "") != "0"
+
+## Whether every layer of `m` takes `glue_layer` for a block of `nt` tokens:
+## GGUF formats in the 8-bit mode, every product on the fused rows calls for
+## every run, gate and up and q, k and v sharing a packing, and biases only
+## on q, k and v.
+fn glue_ok(m Model, nt int) bool
+    if not cpu_glue() or not pf_par() or nt < 1 or not arch_blocks(m)
+        return false
+    ns := gblock_ns(nt)
+    dim := m.cfg.dim
+    m.layers.all(|l| glue_layer_ok(l, ns, dim, nt))
+
+fn glue_layer_ok(l Layer, ns List[int], dim int, nt int) bool
+    ms := [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
+    ms.all(|q| glue_mat_ok(q, ns))
+        and pf_ffn_ok(l, nt)
+        and pf_ffn_runs(l, ns)
+        and gsame_pack(l.q, l.k)
+        and l.o.bias.is_empty()
+        and l.down.bias.is_empty()
+        and l.q.cols == dim
+        and l.o.rows == dim
+        and l.down.rows == dim
+        and dim % l.q.group == 0
+        and l.gate.rows % l.down.group == 0
+
+fn glue_mat_ok(q QLin, ns List[int]) bool
+    q.fmt != FMT_MLX
+        and not is_dq(q.fmt)
+        and not q.accel
+        and gpack_rows(q)
+        and q.cols % q.group == 0
+        and ns.all(|n| kfused_n(q, 1, n))
+
+## `1.0 / sqrt(mean square + eps)` of token `t` of `x` (`dim` a token): the
+## sum of squares feature after feature, as `rms_cols` adds them.
+fn glue_rms_k(x List[float], t int, dim int, eps float) float
+    b := t * dim
+    mut ss := 0.0
+    for f in 0..dim
+        v := x[b + f]
+        ss = ss + v * v
+    1.0 / (ss / dim.to_float() + eps).sqrt()
+
+## The `rms` inputs of tokens `t0..t1`, columns `c0..c1`, packed for `m`:
+## `x * k * w`, as `scale_row` rounds them.
+fn glue_rms_part(
+    x List[float],
+    ks List[float],
+    w List[float],
+    dim int,
+    t0 int,
+    t1 int,
+    c0 int,
+    c1 int,
+    m QLin,
+) GRun
+    n := t1 - t0
+    mut flat := List[float]()
+    flat.reserve(n * (c1 - c0))
+    for t in t0..t1
+        b := t * dim
+        k := ks[t]
+        for c in c0..c1
+            flat.push(x[b + c] * k * w[c])
+    mut s := List[float]()
+    bb := s.pack_i8_rows_block(flat, m.group, gmid(m.fmt), n)
+    GRun(b: bb, s: s)
+
+## Parts a run of 16 tokens is packed in: enough tasks for the pool (three
+## a thread), each whole groups. `AIL_LLM_GLUE_PARTS` sets it (timing).
+fn glue_parts(nr int, groups int) int
+    if p := (env.get("AIL_LLM_GLUE_PARTS") else "").to_int()
+        return p.max(1).min(groups)
+    th := task.threads().max(1)
+    ((3 * th + nr - 1) / nr).max(1).min(groups).min(8)
+
+## First column of part `i` of `np` over `groups` groups of `g`.
+fn glue_at(groups int, g int, np int, i int) int
+    groups * i / np * g
+
+## `rms_cols` of the token-major block `x` with weights `w`, packed for `m`
+## as `gblock` packs it: the same bytes and scales. `ks` holds each token's
+## `glue_rms_k`.
+fn glue_rms_pack(x List[float], ks List[float], w List[float], dim int, nt int, m QLin) GBlock
+    nr := (nt + 15) / 16
+    groups := dim / m.group
+    np := glue_parts(nr, groups)
+    parts := [
+        glue_rms_part(
+            x,
+            ks,
+            w,
+            dim,
+            i / np * 16,
+            nt.min((i / np + 1) * 16),
+            glue_at(groups, m.group, np, i % np),
+            glue_at(groups, m.group, np, i % np + 1),
+            m,
+        ) par
+        for i in 0..nr * np
+    ]
+    glue_block(parts, nr, np, nt, dim, m)
+
+## The block of `nr` runs from `parts` (`np` a run, run `j`'s at
+## `j * np..`): each run's bytes, scales and corrections, part after part.
+fn glue_block(parts List[GRun], nr int, np int, nt int, cols int, m QLin) GBlock
+    if np == 1
+        return gblock_join(parts, nt, cols, m)
+    rs := [glue_run(parts, j * np, np) par for j in 0..nr]
+    gblock_join(rs, nt, cols, m)
+
+## Parts `a..a + np` of `parts` as one run: bytes one after the other, then
+## all the scales, then all the corrections (`gblock_join` splits them).
+fn glue_run(parts List[GRun], a int, np int) GRun
+    mut n := 0
+    mut ns := 0
+    for i in a..a + np
+        n += parts[i].b.len()
+        ns += parts[i].s.len()
+    mut all := List[u8]()
+    all.reserve(n)
+    mut s := List[float]()
+    s.reserve(ns)
+    for i in a..a + np
+        all.push_bytes(parts[i].b)
+    for half in 0..2
+        for i in a..a + np
+            ps := parts[i].s
+            h := ps.len() / 2
+            for k in half * h..(half + 1) * h
+                s.push(ps[k])
+    GRun(b: bytes.from_list(all), s: s)
+
+## Each of `ms` times the packed block `gb`, written token-major into `y`:
+## row `r` of `ms[i]` for token `t` at `y[t * w + offs[i] + r]`, plus the
+## matrix's bias, or with `add` added to what `y` holds there (the residual,
+## `x + o` as `add_cols` adds). Row tasks as `gmatmuls` makes them
+## (`grows_per`); each writes only its rows, so the tasks write disjoint
+## elements.
+fn glue_products(
+    d bytes,
+    ms List[QLin],
+    gbs List[GBlock],
+    pk List[int],
+    mut y List[float],
+    w int,
+    offs List[int],
+    add bool,
+)
+    mut tm := List[int]()
+    mut ta := List[int]()
+    mut tb := List[int]()
+    for i in 0..ms.len()
+        per := grows_per(ms[i], gbs[pk[i]])
+        mut a := 0
+        while a < ms[i].rows
+            tm.push(i)
+            ta.push(a)
+            tb.push(ms[i].rows.min(a + per))
+            a += per
+    ns := gbs[0].n
+    nr := ns.len()
+    par for k in 0..tm.len()
+        i0 := tm[k]
+        a := ta[k]
+        nrow := tb[k] - a
+        base := offs[i0] + a
+        ys := glue_rows(d, ms, i0, a, a + nrow, gbs, pk[i0])
+        bias := glue_bias(ms, i0, a, nrow)
+        hb := bias.len() > 0
+        mut i := 0
+        mut t0 := 0
+        for j in 0..nr
+            n := ns[j]
+            for t in 0..n
+                mut at := (t0 + t) * w + base
+                mut q := i + t
+                if add
+                    for _r in 0..nrow
+                        y[at] = y[at] + ys[q]
+                        at += 1
+                        q += n
+                elif hb
+                    for r in 0..nrow
+                        y[at] = ys[q] + bias[r]
+                        at += 1
+                        q += n
+                else
+                    for _r in 0..nrow
+                        y[at] = ys[q]
+                        at += 1
+                        q += n
+            i += n * nrow
+            t0 += n
+
+## Rows `a..b` of `ms[i]` against every run of `gb`, run after run (each run's
+## as `krows_n` gives them: a row's tokens side by side).
+fn glue_rows(d bytes, ms List[QLin], i int, a int, b int, gbs List[GBlock], p int) List[float]
+    mm := ms[i]
+    gb := gbs[p]
+    mut ys := List[float]()
+    ys.reserve((b - a) * gb.nt)
+    for j in 0..gb.runs.len()
+        krows_n(mut ys, d, mm, a, b, gb, j)
+    ys
+
+## The bias of rows `a..a + n` of `ms[i]`, empty for none.
+fn glue_bias(ms List[QLin], i int, a int, n int) List[float]
+    bs := ms[i].bias
+    if bs.is_empty() then bs else bs[a..a + n]
+
+## Token `t`'s `nh` heads at `off` of the token-major `y` (`w` a token),
+## rotated as `rope_qk_cols` rotates them (`unperm` first where the file has
+## llama.cpp's order; `rope` is `rope_cols`' operations, type.bytes.39).
+fn glue_rope(
+    y List[float],
+    t int,
+    w int,
+    off int,
+    nh int,
+    cfg Config,
+    cs List[float],
+    sn List[float],
+) List[float]
+    b := t * w + off
+    mut v := y[b..b + nh * cfg.hd]
+    if cfg.rope_perm
+        v = unperm(v, nh, cfg.hd, 0)
+    v.rope(nh, cfg.hd, cs, sn)
+    v
+
+## Rows of a gate/up task, rounded down to whole groups of down's inputs so
+## that the task packs its part of down's input; 0 when that leaves fewer
+## than two tasks a thread (a down of 256-input groups on 24 threads: 35
+## tasks), and then the tasks take `grows_per` rows and down's runs are
+## packed apart (`glue_ffn_pack`).
+fn glue_ffn_per(l Layer, gg GBlock) int
+    g := l.down.group
+    p0 := grows_per(l.gate, gg)
+    per := (p0 / g * g).max(g)
+    if per > p0 and (l.gate.rows + per - 1) / per < 2 * task.threads()
+        return 0
+    per
+
+## Rows `a..b` of `swiglu(gate, up)` for each run of `gg`, packed for down:
+## a run's part is its tokens' `swiglu` token-major (`pf_ffn_rows`' floats)
+## packed as down's inputs `a..b`; without `pack`, the floats (`s`) alone.
+fn glue_ffn_part(d bytes, l Layer, a int, b int, gg GBlock, pack bool) List[GRun]
+    nr := b - a
+    dn := l.down
+    mid := gmid(dn.fmt)
+    # A run at a time, the lists kept: the floats a block allocates are what
+    # sets how often the collector stops every thread.
+    mut g := List[float]()
+    mut u := List[float]()
+    mut o := List[float]()
+    g.reserve(nr * 16)
+    u.reserve(nr * 16)
+    o.reserve(nr * 16)
+    mut out := List[GRun]()
+    for j in 0..gg.runs.len()
+        n := gg.n[j]
+        g.clear()
+        u.clear()
+        krows_n(mut g, d, l.gate, a, b, gg, j)
+        krows_n(mut u, d, l.up, a, b, gg, j)
+        s := g.silu_mul(u, 0, g.len())
+        o.clear()
+        for t in 0..n
+            mut i := t
+            for _r in 0..nr
+                o.push(s[i])
+                i += n
+        if not pack
+            out.push(GRun(b: b"", s: o))
+            continue
+        mut sc := List[float]()
+        bb := sc.pack_i8_rows_block(o, dn.group, mid, n)
+        out.push(GRun(b: bb, s: sc))
+    out
+
+## Run `j` of down's input from the gate/up tasks' parts.
+fn glue_ffn_run(parts List[List[GRun]], j int) GRun
+    glue_run([p[j] for p in parts], 0, parts.len())
+
+## Run `j` (`n` tokens) of down's input packed from the floats of the
+## gate/up tasks' parts (`glue_ffn_part` without `pack`): each token's parts
+## one after the other, the inputs `pf_run` packs.
+fn glue_ffn_pack(parts List[List[GRun]], j int, n int, dn QLin) GRun
+    mut flat := List[float]()
+    flat.reserve(n * dn.cols)
+    for t in 0..n
+        for p in parts
+            f := p[j].s
+            w := f.len() / n
+            for i in t * w..(t + 1) * w
+                flat.push(f[i])
+    mut s := List[float]()
+    b := s.pack_i8_rows_block(flat, dn.group, gmid(dn.fmt), n)
+    GRun(b: b, s: s)
+
+## The attention's outputs (`heads[t * nk + k]`, `w` numbers each) packed for
+## `o`: a part a run and task, which are whole groups, else a run's tokens'
+## heads joined.
+fn glue_att_pack(heads List[List[float]], nt int, nk int, o QLin) GBlock
+    w := heads[0].len()
+    nr := (nt + 15) / 16
+    if w % o.group != 0 or heads.any(|h| h.len() != w)
+        rs := [glue_att_part(heads, j * 16, nt.min(j * 16 + 16), nk, 0, nk, o) par for j in 0..nr]
+        return gblock_join(rs, nt, o.cols, o)
+    parts := [
+        glue_att_part(heads, i / nk * 16, nt.min(i / nk * 16 + 16), nk, i % nk, i % nk + 1, o) par
+        for i in 0..nr * nk
+    ]
+    glue_block(parts, nr, nk, nt, o.cols, o)
+
+## Tokens `t0..t1` of the heads of tasks `k0..k1`, one token after the
+## other, packed for `o`.
+fn glue_att_part(heads List[List[float]], t0 int, t1 int, nk int, k0 int, k1 int, o QLin) GRun
+    mut flat := List[float]()
+    for t in t0..t1
+        for k in k0..k1
+            flat.extend(heads[t * nk + k])
+    mut s := List[float]()
+    bb := s.pack_i8_rows_block(flat, o.group, gmid(o.fmt), t1 - t0)
+    GRun(b: bb, s: s)
+
+## `layer_block` on the token-major block `x` (`nt` tokens), in place; `qkv`
+## is room for the q, k and v products (`nt * (dim + 2 * kv)` numbers), and
+## `cs[t]`, `sn[t]` are token `t`'s rotation.
+fn glue_layer(
+    m Model,
+    l Layer,
+    mut x List[float],
+    mut qkv List[float],
+    nt int,
+    mut kv List[ref KvBlock],
+    pos int,
+    cs List[List[float]],
+    sn List[List[float]],
+    mut tm List[int],
+)
+    cfg := m.cfg
+    dim := cfg.dim
+    kvd := cfg.n_kv * cfg.hd
+    w := dim + 2 * kvd
+    mut t0 := time.mono_ns()
+    # v may pack apart from q and k (another group: Q6_K beside Q4_K).
+    ks := [glue_rms_k(x, t, dim, cfg.eps) par for t in 0..nt]
+    mut gq := [glue_rms_pack(x, ks, l.ln1, dim, nt, l.q)]
+    if not gsame_pack(l.q, l.v)
+        gq.push(glue_rms_pack(x, ks, l.ln1, dim, nt, l.v))
+    t0 = tmark(mut tm, TM_NORM, t0)
+    glue_products(m.d, [l.q, l.k, l.v], gq, [0, 0, gq.len() - 1], mut qkv, w, [0, dim, dim + kvd], false)
+    t0 = tmark(mut tm, TM_QKV, t0)
+    qt := [glue_rope(qkv, t, w, 0, cfg.n_heads, cfg, cs[t], sn[t]) par for t in 0..nt]
+    kt := [glue_rope(qkv, t, w, dim, cfg.n_kv, cfg, cs[t], sn[t]) par for t in 0..nt]
+    vt := [qkv[t * w + dim + kvd..(t + 1) * w] par for t in 0..nt]
+    glue_kv_add(mut kv, kt, vt, m)
+    t0 = tmark(mut tm, TM_KV, t0)
+    g := cfg.n_heads / cfg.n_kv
+    nk := att_tasks(kv, cfg.n_heads, cfg.n_kv, g)
+    heads := [
+        att_task(
+            qt[j / nk],
+            kv,
+            pos + j / nk + 1,
+            j % nk,
+            g,
+            cfg.n_heads,
+            cfg.n_kv,
+            cfg.hd,
+            att_opt(cfg, l, pos + j / nk + 1),
+        ) par
+        for j in 0..nt * nk
+    ]
+    t0 = tmark(mut tm, TM_ATT, t0)
+    go := glue_att_pack(heads, nt, nk, l.o)
+    glue_products(m.d, [l.o], [go], [0], mut x, dim, [0], true)
+    t0 = tmark(mut tm, TM_O, t0)
+    k2 := [glue_rms_k(x, t, dim, cfg.eps) par for t in 0..nt]
+    gg := glue_rms_pack(x, k2, l.ln2, dim, nt, l.gate)
+    t0 = tmark(mut tm, TM_NORM, t0)
+    p1 := glue_ffn_per(l, gg)
+    pk := p1 > 0
+    per := if pk then p1 else grows_per(l.gate, gg)
+    parts := [
+        glue_ffn_part(m.d, l, i * per, l.gate.rows.min((i + 1) * per), gg, pk) par
+        for i in 0..(l.gate.rows + per - 1) / per
+    ]
+    rs := if pk then [glue_ffn_run(parts, j) par for j in 0..gg.runs.len()] else [
+        glue_ffn_pack(parts, j, gg.n[j], l.down) par
+        for j in 0..gg.runs.len()
+    ]
+    gd := gblock_join(rs, nt, l.down.cols, l.down)
+    t0 = tmark(mut tm, TM_FFN, t0)
+    glue_products(m.d, [l.down], [gd], [0], mut x, dim, [0], true)
+    _t := tmark(mut tm, TM_DOWN, t0)
+
+## `prefill_block_tm` on the token-major path (`glue_ok`): the last hidden
+## state of every token, `x[t * dim + f]`.
+fn glue_block_tm(m Model, mut c Cache, toks List[int], mut tm List[int]) List[float]
+    pos := c.pos
+    nt := toks.len()
+    cfg := m.cfg
+    dim := cfg.dim
+    cs := [[((pos + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
+    sn := [[((pos + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
+    rows := [scale_emb(m, dequant_row(m.d, m.embed, m.bf, tok)) for tok in toks]
+    mut x := List[float]()
+    x.reserve(nt * dim)
+    for r in rows
+        x.extend(r)
+    mut qkv := [0.0 for _i in 0..nt * (dim + 2 * cfg.n_kv * cfg.hd)]
+    for li in 0..cfg.n_layers
+        glue_layer(m, m.layers[li], mut x, mut qkv, nt, mut c.kv[li], pos, cs, sn, mut tm)
+    c.pos += nt
+    x
+
+## A half-precision cache block's bytes (`KvBlock.kh`, `vh`).
+struct KvHalf
+    kh bytes
+    vh bytes
+
+## `kv_add` of the block's keys `ks` and values `vs`: in the half-precision
+## cache, the open block is filled as `kv_push_all` fills it, and each new
+## block's bytes are made in a task of the pool (`glue_kv_half`, the bytes
+## `kv_push_all` writes into a new block); other caches take `kv_add`.
+fn glue_kv_add(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], m Model)
+    if m.kv_i8 or not m.kv_f16 or ks.is_empty()
+        kv_add(mut bs, ks, vs, m)
+        return
+    w := m.cfg.n_kv * m.cfg.hd
+    nt := ks.len()
+    mut n0 := 0
+    if not bs.is_empty() and bs[bs.len() - 1].kh.len() < 2 * KV_BLOCK * w
+        n0 = (KV_BLOCK - bs[bs.len() - 1].kh.len() / (2 * w)).min(nt)
+        kv_push_all(mut bs, ks[0..n0], vs[0..n0], w, true)
+    nb := (nt - n0 + KV_BLOCK - 1) / KV_BLOCK
+    hs := [
+        glue_kv_half(ks, vs, n0 + b * KV_BLOCK, nt.min(n0 + (b + 1) * KV_BLOCK), w) par
+        for b in 0..nb
+    ]
+    for h in hs
+        bs.push(f16_block(h.kh, h.vh))
+
+## The bytes of a new half-precision block holding positions `a..e` of `ks`
+## and `vs` (`w` numbers each): keys one position after the other, values by
+## feature with zeros past the last position.
+fn glue_kv_half(ks List[List[float]], vs List[List[float]], a int, e int, w int) KvHalf
+    mut kh := List[u8]()
+    kh.reserve(2 * (e - a) * w)
+    for t in a..e
+        for x in ks[t]
+            kh.push_f16_le(x)
+    mut vh := List[u8]()
+    vh.reserve(w * VH_ROW)
+    for j in 0..w
+        for t in a..e
+            vh.push_f16_le(vs[t][j])
+        for _z in 0..2 * (KV_BLOCK - (e - a))
+            vh.push(0)
+    KvHalf(kh: bytes.from_list(kh), vh: bytes.from_list(vh))
+
+## Megabytes the collector lets a prompt's blocks allocate between two
+## collections (`gc.tune`, mem.gc.9): `AIL_LLM_PF_GC_MB`, else 128; 0, or
+## `AIL_GC_GOAL_MB` set, leaves the collector as it is. A block allocates
+## tens of megabytes a layer, mostly floats that die within the layer: at the
+## automatic goal a 300-token prompt collected about 290 times, each stopping
+## every thread of the pool; at 128 about 37. The heap may hold that much
+## more garbage while the prompt runs. Only the time changes.
+fn glue_gc_mb() int
+    if (env.get("AIL_GC_GOAL_MB") else "") != "" or not cpu_glue()
+        return 0
+    ((env.get("AIL_LLM_PF_GC_MB") else "").to_int() else 128).max(0)
+
+## Sets the collector's goal for a prompt's blocks (`glue_gc_mb`); returns
+## whether it did, for `glue_gc_end`.
+fn glue_gc_start() bool
+    mb := glue_gc_mb()
+    if mb > 0
+        gc.tune(mb, 0)
+    mb > 0
+
+## The automatic goal again after `glue_gc_start` set one.
+fn glue_gc_end(set bool)
+    if set
+        gc.tune(0, 0)
