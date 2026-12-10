@@ -706,6 +706,7 @@ packing, norms, adds, the q/k/v biases, rotations, row and column swaps), and in
 tasks hand their SwiGLU to down's packing token-major, with no feature-major copy between
 them; `AIL_LLM_PF_PAR=0` keeps the serial forms. Row tasks of a block's products shrink
 from 128 rows down to 32 so that a 1536-row matrix gives every thread a task
+<<<<<<< HEAD
 (`AIL_LLM_PF_ROWS=0` keeps 128). In the 8-bit mode a GGUF block keeps its activations token-major in
 one list (`src/llm/pfglue.ail`): each norm packs as it scales, the products write their rows
 straight into the block with the bias or the residual added, the gate/up tasks pack down's
@@ -714,6 +715,17 @@ allocate 128 MB between collections while the prompt's blocks run (`AIL_LLM_PF_G
 leaves it automatic; peak memory about 110 MB higher). `AIL_LLM_CPU_GLUE=0` keeps the
 feature-major path and the collector as it is; `AIL_LLM_GLUE_PARTS=N` sets the parts a run of 16
 tokens is packed in. The numbers are the same either way (timing only). `./run.sh shape MODEL_DIR
+=======
+(`AIL_LLM_PF_ROWS=0` keeps 128). The numbers are the same either way (timing only). A block's attention on the
+half-precision cache runs in tiles, a task being one KV head and 4 query tokens (all its query heads),
+so each block of 16 keys and values is read once for the tile's rows and the blocks past a tile's
+tokens are skipped; the numbers are the token tasks' bit for bit (`AIL_LLM_CPU_FLASH=0` keeps a task
+a token, `AIL_LLM_CPU_FLASH_QB=N` sets the tokens of a tile). Measured on 4 cloud threads, a
+4,573-token prompt's attention 56.7 s by tokens and 53.2 s in tiles; one layer of 256 tokens on one
+thread 13 to 23% less. `build/ail-llm pfatt MODEL --att N [--at T] [REPS]` times one layer's attention
+of a block of T tokens (default 256) ending at position N by tokens and in tiles of 1 to 32, and checks
+the bits. `./run.sh shape MODEL_DIR
+>>>>>>> origin/claude/prefill2-cpuattn
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.

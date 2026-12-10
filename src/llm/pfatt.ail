@@ -1,0 +1,191 @@
+use std.env
+use std.time
+# A prompt block's attention on a half-precision cache in tiles: a task is one
+# KV head and a run of `PF_ATT_QB` query tokens, all of that KV head's query
+# heads, so each block of 16 keys and of 16 values is read once for every row
+# of the tile (tokens times heads) while it sits in the L1 cache, instead of
+# once a token. A block of keys that no row of the tile attends to is skipped
+# (causal), and so are the rows that do not reach a block.
+#
+# The numbers are `heads16`'s, bit for bit, for every token: each score is the
+# same `scores_f16` dot (one key against one query head, `dot`'s 16 partial
+# sums, then the scale), each row's softmax is `softmax_rows` over the row
+# padded with minus infinity (the padding's `exp` is 0.0, and adding 0.0 to
+# the sum, which runs in position order, changes nothing), and each output
+# feature adds the same `mix_f16` dot of a block's 16 weights and values, the
+# blocks in position order from 0.0. Only which rows share a kernel call
+# changes. `AIL_LLM_CPU_FLASH=0` keeps a task a token (`att_task`).
+
+## Query tokens a task of `pf_att` takes. A prompt of 4,573 tokens (Q4_K_M
+## 1.5B, `--act 8`, 4 cloud threads): attention 56.7 s by tokens, 55.1 s in
+## tiles of 8, 53.2 s in tiles of 4; one thread, one layer of 256 tokens at
+## 1,000 and 3,000 positions: 13 to 23% less than by tokens.
+PF_ATT_QB := 4
+
+## Whether a prompt block's attention runs in tiles (`pf_att`):
+## `AIL_LLM_CPU_FLASH=0` keeps the tasks of one token. Only the time changes.
+fn pf_att_on() bool
+    (env.get("AIL_LLM_CPU_FLASH") else "") != "0"
+
+## The query tokens of a tile from `AIL_LLM_CPU_FLASH_QB` (1 to 64), else
+## `PF_ATT_QB`.
+fn pf_att_qb() int
+    s := env.get("AIL_LLM_CPU_FLASH_QB") else return PF_ATT_QB
+    v := s.to_int() else return PF_ATT_QB
+    v.max(1).min(64)
+
+## Whether `pf_att` serves a block's attention over `kv` with the options `ao`
+## of its last token: the half-precision cache with the attention kernels
+## (`att_kernels`), every query head of a KV head in one task (`g` is
+## `nh / nkv`), and none of the options that reshape the scores (a cap, a
+## window, ALiBi, sinks), which `heads16` would apply.
+fn pf_att_ok(kv List[ref KvBlock], ao AttOpt, g int, nh int, nkv int) bool
+    pf_att_on()
+        and not kv.is_empty()
+        and att_kernels(kv)
+        and kv[0].vh.len() > 0
+        and not kv_q8(kv[0])
+        and g == nh / nkv
+        and ao.cap == 0.0
+        and ao.from == 0
+        and ao.alibi == 0.0
+        and ao.sinks.is_empty()
+
+## The attention of a block of `nt` tokens at positions `pos..pos + nt`
+## (queries `qt[t]`, `nh` heads of `hd`) over the cache `kv`, which already
+## holds the block: the heads' outputs of every token in turn, as
+## `att_task`'s tasks joined give them (`heads[t * nk + j]` for `nk` tasks a
+## token, here one task a KV head of `nh / nkv` heads).
+fn pf_att(
+    qt List[List[float]],
+    kv List[ref KvBlock],
+    pos int,
+    nh int,
+    nkv int,
+    hd int,
+    scale float,
+) List[List[float]]
+    nt := qt.len()
+    qb := pf_att_qb()
+    nq := (nt + qb - 1) / qb
+    # Tiles of the later tokens hold more keys: those go first, so the pool's
+    # last tasks are the short ones.
+    tiles := [
+        pf_att_tile(qt, kv, pos, (nq - 1 - j / nkv) * qb, (nt.min((nq - j / nkv) * qb)), j % nkv, nh / nkv, nkv, hd, scale) par
+        for j in 0..nq * nkv
+    ]
+    # tiles[(nq - 1 - a) * nkv + h] is tile `a` of KV head `h`: a list of its
+    # tokens' outputs.
+    mut out := List[List[float]]()
+    for t in 0..nt
+        a := t / qb
+        for h in 0..nkv
+            out.push(tiles[(nq - 1 - a) * nkv + h][t - a * qb])
+    out
+
+## Tokens `a..b` of the block (positions `pos + a..`) against KV head `kvh`'s
+## keys and values, its `rep` query heads: for each token, the outputs of
+## those heads in turn (`heads16`'s numbers).
+fn pf_att_tile(
+    qt List[List[float]],
+    bs List[ref KvBlock],
+    pos int,
+    a int,
+    b int,
+    kvh int,
+    rep int,
+    nkv int,
+    hd int,
+    scale float,
+) List[List[float]]
+    nq := b - a
+    rows := nq * rep
+    qw := rep * hd
+    # The tile's query rows, token after token, the heads of each in turn.
+    mut q := List[float]()
+    q.reserve(rows * hd)
+    for i in a..b
+        q.extend(qt[i][kvh * qw..(kvh + 1) * qw])
+    # Row `r` (token `a + r / rep`) attends to positions `0..pos + a + r / rep + 1`.
+    n0 := pos + a + 1
+    nl := pos + b
+    nbl := (nl + KV_BLOCK - 1) / KV_BLOCK
+    w := nbl * KV_BLOCK
+    mut s := [-float.INF for _i in 0..rows * w]
+    mut tmp := List[float]()
+    tmp.reserve(rows * KV_BLOCK)
+    kb := 2 * kvh * hd
+    step := 2 * nkv * hd
+    for j in 0..nbl
+        k0 := j * KV_BLOCK
+        # The first token that reaches position `k0`: `pos + a + i + 1 > k0`.
+        i0 := (k0 - pos - a).max(0)
+        r0 := i0 * rep
+        nj := KV_BLOCK.min(nl - k0)
+        tmp.clear()
+        tmp.scores_f16(q, r0 * hd, rows - r0, bs[j].kh, kb, step, hd, nj, scale)
+        for r in r0..rows
+            lim := nj.min(pos + a + r / rep + 1 - k0)
+            base := r * w + k0
+            tb := (r - r0) * nj
+            for t in 0..lim
+                s[base + t] = tmp[tb + t]
+    s.softmax_rows(w)
+    # The blocks every row reaches, all rows in one call; then each token's
+    # own last blocks.
+    jf := (n0 + KV_BLOCK - 1) / KV_BLOCK
+    vb := kvh * hd * VH_ROW
+    mut o := [0.0 for _i in 0..rows * hd]
+    for j in 0..jf
+        o.mix_f16(s, j * KV_BLOCK, w, rows, bs[j].vh, vb, KV_BLOCK)
+    mut outs := List[List[float]]()
+    for i in 0..nq
+        mut oi := o[i * qw..(i + 1) * qw]
+        nbi := (pos + a + i + 1 + KV_BLOCK - 1) / KV_BLOCK
+        for j in jf..nbi
+            oi.mix_f16(s, i * rep * w + j * KV_BLOCK, w, rep, bs[j].vh, vb, KV_BLOCK)
+        outs.push(oi)
+    outs
+
+## `ail-llm pfatt MODEL --att N`: a block of `nt` tokens at positions
+## `N - nt..N` of a made-up half-precision cache, one layer's attention by
+## tokens (`att_task`) and by tiles (`pf_att`) of 1 to 32 tokens, on the
+## pool, best of `reps`; and whether the two give the same bits.
+pub fn bench_pfatt(m Model, n int, nt int, reps int) List[str]
+    cfg := m.cfg
+    w := cfg.n_kv * cfg.hd
+    mut bs := List[ref KvBlock]()
+    for p in 0..n
+        k := [((p * 7 + i) % 97).to_float() * 0.01 - 0.5 for i in 0..w]
+        v := [((p * 5 + i) % 89).to_float() * 0.01 - 0.4 for i in 0..w]
+        kv_push(mut bs, k, v, w, true)
+    pos := n - nt
+    qt := [[(0.37 * (i + 13 * t).to_float()).sin() for i in 0..cfg.n_heads * cfg.hd] for t in 0..nt]
+    g := cfg.n_heads / cfg.n_kv
+    ao := att_plain(cfg.hd)
+    nk := att_tasks(bs, cfg.n_heads, cfg.n_kv, g)
+    mut lines := ["attention of one layer, {nt} tokens at positions {pos}..{n}, best of {reps} (ms):"]
+    # `AIL_LLM_PFATT_ONLY=QB` times only tiles of QB (0: only by tokens), for
+    # counting cycles of one form (`perf stat`).
+    only := (env.get("AIL_LLM_PFATT_ONLY") else "").to_int() else -1
+    mut base := List[List[float]]()
+    mut best := 1000000000000
+    for _r in 0..(if only > 0 then 0 else reps)
+        t0 := time.mono_ns()
+        heads := [
+            att_task(qt[j / nk], bs, pos + j / nk + 1, j % nk, g, cfg.n_heads, cfg.n_kv, cfg.hd, ao) par
+            for j in 0..nt * nk
+        ]
+        best = best.min(time.mono_ns() - t0)
+        base = heads
+    lines.push("  by tokens (att_task): {best / 100000} / 10")
+    for qb in (if only >= 0 then [only] else [1, 2, 4, 8, 16, 32]).filter(|v| v > 0)
+        env.set("AIL_LLM_CPU_FLASH_QB", "{qb}")
+        mut bt := 1000000000000
+        mut got := List[List[float]]()
+        for _r in 0..reps
+            t0 := time.mono_ns()
+            got = pf_att(qt, bs, pos, cfg.n_heads, cfg.n_kv, cfg.hd, ao.scale)
+            bt = bt.min(time.mono_ns() - t0)
+        lines.push("  tiles of {qb}: {bt / 100000} / 10, same bits: {got == base or only > 0}")
+    lines
