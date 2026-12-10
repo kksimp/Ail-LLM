@@ -773,6 +773,8 @@ weights are read in place from the mapped file. What is there:
   On ARM64 the Q4_K block sums of a prompt block use AIL's two-row `sdot` kernel;
   `AIL_Q4K_MM=1` takes the `smmla` form where the CPU has it (M2 and later), and
   `AIL_CPU_GEMM=0` the previous kernel. The integers are the same, so the bits are.
+  Q6_K prompt rows (`--act 8`) take two rows a kernel step on ARM64; `AIL_Q6K_2=0` takes
+  one, with the same bits.
 - **F32** norms and biases.
 - The architecture `qwen2` (the decoder this program runs).
 
