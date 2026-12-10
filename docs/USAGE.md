@@ -702,7 +702,7 @@ input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
 tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_TIME_PROMPT=1`
 prints where the time of a GGUF prompt's blocks went, by stage. A GGUF prompt block runs
 the work between its products on the pool too (gathering each run of 16 tokens' inputs for
-packing, norms, adds, rotations, row and column swaps), and in the 8-bit mode its gate/up
+packing, norms, adds, the q/k/v biases, rotations, row and column swaps), and in the 8-bit mode its gate/up
 tasks hand their SwiGLU to down's packing token-major, with no feature-major copy between
 them; `AIL_LLM_PF_PAR=0` keeps the serial forms. Row tasks of a block's products shrink
 from 128 rows down to 32 so that a 1536-row matrix gives every thread a task
