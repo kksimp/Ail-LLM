@@ -182,7 +182,11 @@ in sub-batches of 64); `AIL_LLM_PREFILL_BATCH=N` (1 to 1024) sets it, 64 being t
 passes stay at most 64 tokens. On a Vulkan device with `VK_KHR_cooperative_matrix` (NVIDIA by default;
 AIL's std.gpu.61) the batched products of more than 16 tokens run on the tensor cores in `stdh`, the
 weights and activations of each tile rounded to half precision; `AIL_GPU_VK_COOP=0` keeps the old
-products, `AIL_GPU_VK_COOP=1` tries any device with the extension. The `std` forms give the device the
+products, `AIL_GPU_VK_COOP=1` tries any device with the extension. A batch also fuses the work around
+the products (AIL's std.gpu.55, same numbers): the residual adds into the o and down products, SwiGLU into
+the gate and up product, RoPE with the cache writes, and the norms' squares in registers, 8 dispatches a
+layer instead of 13 or 14; `AIL_GPU_FUSE=0` turns this off (`AIL_GPU_FUSE=res,glu,rope,rms`, any of
+the four, turns on only those). The `std` forms give the device the
 model file's own pages where they can (AIL's std.gpu.54: on Metal every matrix of one part and
 every K-quant block, no copy; a stacked MLX matrix, q, k and v or gate and up, is copied once
 into one buffer, so it runs as one product). `AIL_LLM_GPU_PARTS=1` is the memory mode: a
