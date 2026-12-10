@@ -770,6 +770,9 @@ weights are read in place from the mapped file. What is there:
   same calls with the tokens in lanes (the fold in token lanes): Q6_K in both modes, and
   Q4_K with `--act 8`.
   Exact-mode Q4_K blocks keep the block kernels.
+  On ARM64 the Q4_K block sums of a prompt block use `smmla` where the CPU has it (M2 and
+  later): `AIL_Q4K_MM=0` takes AIL's two-row `sdot` form instead (the form of cores without
+  `smmla`), `AIL_CPU_GEMM=0` the previous kernel. The integers are the same, so the bits are.
 - **F32** norms and biases.
 - The architecture `qwen2` (the decoder this program runs).
 
