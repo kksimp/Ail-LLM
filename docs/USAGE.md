@@ -706,7 +706,10 @@ packing, norms, adds, rotations, row and column swaps), and in the 8-bit mode it
 tasks hand their SwiGLU to down's packing token-major, with no feature-major copy between
 them; `AIL_LLM_PF_PAR=0` keeps the serial forms. Row tasks of a block's products shrink
 from 128 rows down to 32 so that a 1536-row matrix gives every thread a task
-(`AIL_LLM_PF_ROWS=0` keeps 128). The numbers are the same either way (timing only). `./run.sh shape MODEL_DIR
+(`AIL_LLM_PF_ROWS=0` keeps 128). The numbers are the same either way (timing only). On x86-64 the
+8-bit mode's Q4_K products of a prompt block run AIL's one-pass kernel (block sums and fold
+together, each super-block's weights unpacked once a row); `AIL_CPU_GEMM=0` keeps AIL's two-pass
+path (timing only, the same numbers). `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.
