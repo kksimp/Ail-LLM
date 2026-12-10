@@ -707,15 +707,14 @@ tasks hand their SwiGLU to down's packing token-major, with no feature-major cop
 them; `AIL_LLM_PF_PAR=0` keeps the serial forms. Row tasks of a block's products shrink
 from 128 rows down to 32 so that a 1536-row matrix gives every thread a task
 (`AIL_LLM_PF_ROWS=0` keeps 128). The numbers are the same either way (timing only). A block's attention on the
-half-precision cache runs in tiles, a task being one KV head and 8 query tokens (all its query heads),
+half-precision cache runs in tiles, a task being one KV head and 4 query tokens (all its query heads),
 so each block of 16 keys and values is read once for the tile's rows and the blocks past a tile's
-tokens are skipped; the numbers are the token tasks' bit for bit (one thread, 256 tokens at 1,000 and
-3,000 positions: 13 to 23% less time; `AIL_LLM_CPU_FLASH=0` keeps a task a token,
-`AIL_LLM_CPU_FLASH_QB=N` sets the tokens of a tile). `AIL_LLM_CPU_FLASH=f32`, an opt-in mode, runs
-that attention in single precision instead (`Tensor[f32]` products, src/llm/pfatt.ail): 1.5 to 1.7
-times as fast on one thread, outputs within about 4e-6 relative of the exact ones, but no longer the
-one-token path's bits. `build/ail-llm pfatt MODEL --att N [--at T] [REPS]` times one layer's attention of a
-block of T tokens (default 256) ending at position N each way, and checks the bits. `./run.sh shape MODEL_DIR
+tokens are skipped; the numbers are the token tasks' bit for bit (`AIL_LLM_CPU_FLASH=0` keeps a task
+a token, `AIL_LLM_CPU_FLASH_QB=N` sets the tokens of a tile). Measured on 4 cloud threads, a
+4,573-token prompt's attention 56.7 s by tokens and 53.2 s in tiles; one layer of 256 tokens on one
+thread 13 to 23% less. `build/ail-llm pfatt MODEL --att N [--at T] [REPS]` times one layer's attention
+of a block of T tokens (default 256) ending at position N by tokens and in tiles of 1 to 32, and checks
+the bits. `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.

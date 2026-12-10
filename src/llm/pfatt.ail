@@ -1,5 +1,4 @@
 use std.env
-use std.tensor
 use std.time
 # A prompt block's attention on a half-precision cache in tiles: a task is one
 # KV head and a run of `PF_ATT_QB` query tokens, all of that KV head's query
@@ -17,8 +16,11 @@ use std.time
 # blocks in position order from 0.0. Only which rows share a kernel call
 # changes. `AIL_LLM_CPU_FLASH=0` keeps a task a token (`att_task`).
 
-## Query tokens a task of `pf_att` takes.
-PF_ATT_QB := 8
+## Query tokens a task of `pf_att` takes. A prompt of 4,573 tokens (Q4_K_M
+## 1.5B, `--act 8`, 4 cloud threads): attention 56.7 s by tokens, 55.1 s in
+## tiles of 8, 53.2 s in tiles of 4; one thread, one layer of 256 tokens at
+## 1,000 and 3,000 positions: 13 to 23% less than by tokens.
+PF_ATT_QB := 4
 
 ## Whether a prompt block's attention runs in tiles (`pf_att`):
 ## `AIL_LLM_CPU_FLASH=0` keeps the tasks of one token. Only the time changes.
@@ -64,8 +66,6 @@ fn pf_att(
     scale float,
 ) List[List[float]]
     nt := qt.len()
-    if pf_att_f32()
-        return pf_att32(qt, kv, pos, nh, nkv, hd, scale)
     qb := pf_att_qb()
     nq := (nt + qb - 1) / qb
     # Tiles of the later tokens hold more keys: those go first, so the pool's
@@ -147,111 +147,6 @@ fn pf_att_tile(
         outs.push(oi)
     outs
 
-## The single-precision form, an opt-in mode (`AIL_LLM_CPU_FLASH=f32`): a
-## prompt block's attention as `Tensor[f32]` products (std.tensor.21:
-## single-precision products and sums, eight to a vector), the scores `Q K^T`
-## of a tile, the causal positions set to minus infinity, `softmax_rows`
-## (type.bytes.38, in `float`) and `P V`. Not the bits of `heads16` or of the
-## one-token path: the keys and values are the cache's halves exactly, but the
-## scale is folded into the queries and every product and sum is rounded to
-## `f32` (outputs about 4e-6 apart, relative, on the `pfatt` timing's made-up
-## cache; the half-precision cache itself moves them about 1e-3). Only the
-## prompt blocks use it; a token alone keeps `heads16`. One thread measured it
-## 1.5 to 1.7 times as fast as the tasks of one token (1,000 and 3,000 positions).
-fn pf_att_f32() bool
-    (env.get("AIL_LLM_CPU_FLASH") else "") == "f32"
-
-## `pf_att` in single precision: per KV head, the block's keys and values as
-## tensors once, then tiles of `PF_ATT32_QB` tokens on the pool.
-fn pf_att32(
-    qt List[List[float]],
-    kv List[ref KvBlock],
-    pos int,
-    nh int,
-    nkv int,
-    hd int,
-    scale float,
-) List[List[float]]
-    nt := qt.len()
-    nl := pos + nt
-    nbl := (nl + KV_BLOCK - 1) / KV_BLOCK
-    w := nbl * KV_BLOCK
-    # Keys transposed (`hd` by `w`) and values (`w` by `hd`), zero past `nl`.
-    kts := [pf_kt32(kv, kvh, nkv, hd, nl, w) par for kvh in 0..nkv]
-    vs := [pf_v32(kv, kvh, hd, nbl, w) par for kvh in 0..nkv]
-    qb := PF_ATT32_QB
-    nq := (nt + qb - 1) / qb
-    rep := nh / nkv
-    tiles := [
-        pf_tile32(qt, kts[j % nkv], vs[j % nkv], pos, (nq - 1 - j / nkv) * qb, nt.min((nq - j / nkv) * qb), j % nkv, rep, hd, w, scale) par
-        for j in 0..nq * nkv
-    ]
-    mut out := List[List[float]]()
-    for t in 0..nt
-        a := t / qb
-        for h in 0..nkv
-            out.push(tiles[(nq - 1 - a) * nkv + h][t - a * qb])
-    out
-
-## Query tokens a tile of `pf_att32` takes.
-PF_ATT32_QB := 8
-
-## KV head `kvh`'s first `nl` keys as an `f32` tensor of `hd` rows and `w`
-## columns (key `t` in column `t`, zeros past `nl`).
-fn pf_kt32(bs List[ref KvBlock], kvh int, nkv int, hd int, nl int, w int) tensor.Tensor[f32]
-    mut k := List[float]()
-    k.reserve(w * hd)
-    for t in 0..nl
-        b := bs[t / KV_BLOCK].kh
-        k.extend(b.f16s_le(2 * ((t % KV_BLOCK) * nkv + kvh) * hd, hd))
-    for _i in nl * hd..w * hd
-        k.push(0.0)
-    tensor.from(k, [w, hd]).to_f32().transpose()
-
-## KV head `kvh`'s values of `nbl` blocks as an `f32` tensor of `w` rows
-## (positions) and `hd` columns; positions not yet written are zeros.
-fn pf_v32(bs List[ref KvBlock], kvh int, hd int, nbl int, w int) tensor.Tensor[f32]
-    mut v := List[float]()
-    v.reserve(w * hd)
-    for i in 0..hd
-        for j in 0..nbl
-            v.extend(bs[j].vh.f16s_le(2 * (kvh * hd + i) * KV_BLOCK, KV_BLOCK))
-    tensor.from(v, [hd, w]).to_f32().transpose()
-
-## Tokens `a..b` against one KV head in single precision: for each token, its
-## `rep` heads' outputs in turn.
-fn pf_tile32(
-    qt List[List[float]],
-    kt tensor.Tensor[f32],
-    v tensor.Tensor[f32],
-    pos int,
-    a int,
-    b int,
-    kvh int,
-    rep int,
-    hd int,
-    w int,
-    scale float,
-) List[List[float]]
-    nq := b - a
-    rows := nq * rep
-    qw := rep * hd
-    mut q := List[float]()
-    q.reserve(rows * hd)
-    for i in a..b
-        for x in qt[i][kvh * qw..(kvh + 1) * qw]
-            q.push(x * scale)
-    # Row `r` attends to positions below `pos + a + r / rep + 1`: the rest of
-    # its scores become minus infinity, then `softmax_rows` (type.bytes.38).
-    base := pos + a + 1
-    mut sc := tensor.from(q, [rows, hd]).to_f32().matmul(kt).to_list()
-    for r in 0..rows
-        for c in base + r / rep..w
-            sc[r * w + c] = -float.INF
-    sc.softmax_rows(w)
-    o := tensor.from(sc, [rows, w]).to_f32().matmul(v).to_list()
-    [o[i * qw..(i + 1) * qw] for i in 0..nq]
-
 ## `ail-llm pfatt MODEL --att N`: a block of `nt` tokens at positions
 ## `N - nt..N` of a made-up half-precision cache, one layer's attention by
 ## tokens (`att_task`) and by tiles (`pf_att`) of 1 to 32 tokens, on the
@@ -275,7 +170,7 @@ pub fn bench_pfatt(m Model, n int, nt int, reps int) List[str]
     only := (env.get("AIL_LLM_PFATT_ONLY") else "").to_int() else -1
     mut base := List[List[float]]()
     mut best := 1000000000000
-    for _r in 0..(if only > 0 and only != 99 then 0 else reps)
+    for _r in 0..(if only > 0 then 0 else reps)
         t0 := time.mono_ns()
         heads := [
             att_task(qt[j / nk], bs, pos + j / nk + 1, j % nk, g, cfg.n_heads, cfg.n_kv, cfg.hd, ao) par
@@ -284,7 +179,7 @@ pub fn bench_pfatt(m Model, n int, nt int, reps int) List[str]
         best = best.min(time.mono_ns() - t0)
         base = heads
     lines.push("  by tokens (att_task): {best / 100000} / 10")
-    for qb in (if only >= 0 then [only] else [1, 2, 4, 8, 16, 32]).filter(|v| v > 0 and v != 99)
+    for qb in (if only >= 0 then [only] else [1, 2, 4, 8, 16, 32]).filter(|v| v > 0)
         env.set("AIL_LLM_CPU_FLASH_QB", "{qb}")
         mut bt := 1000000000000
         mut got := List[List[float]]()
@@ -293,21 +188,4 @@ pub fn bench_pfatt(m Model, n int, nt int, reps int) List[str]
             got = pf_att(qt, bs, pos, cfg.n_heads, cfg.n_kv, cfg.hd, ao.scale)
             bt = bt.min(time.mono_ns() - t0)
         lines.push("  tiles of {qb}: {bt / 100000} / 10, same bits: {got == base or only > 0}")
-    if only == -1 or only == 99
-        env.set("AIL_LLM_CPU_FLASH", "f32")
-        mut bt := 1000000000000
-        mut got := List[List[float]]()
-        for _r in 0..reps
-            t0 := time.mono_ns()
-            got = pf_att(qt, bs, pos, cfg.n_heads, cfg.n_kv, cfg.hd, ao.scale)
-            bt = bt.min(time.mono_ns() - t0)
-        env.set("AIL_LLM_CPU_FLASH", "1")
-        mut md := 0.0
-        mut mx := 0.0
-        if base.len() == got.len()
-            for i in 0..got.len()
-                for k in 0..got[i].len()
-                    md = md.max((got[i][k] - base[i][k]).abs())
-                    mx = mx.max(base[i][k].abs())
-        lines.push("  single precision (AIL_LLM_CPU_FLASH=f32): {bt / 100000} / 10, largest difference {md} (largest output {mx})")
     lines
