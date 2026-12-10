@@ -1,4 +1,5 @@
 use std.env
+use std.io
 use std.gpu
 use std.gpu.token as gtk
 use std.time
@@ -400,7 +401,9 @@ fn std_open(m Model, planes int, maxn int) SDev ! Fail
             dev_name: "{dev.name()} ({gpu_host(dev)})",
             upload_ms: (time.mono_ns() - t0) / 1000000,
         )
-    pf := gtk.open_prefiller(dec, std_batch()) else err
+    mut pf := gtk.open_prefiller(dec, std_batch()) else err
+        return gerr(err)
+    std_warm(mut pf, planes) else err
         return gerr(err)
     SDev(
         dec: dec,
@@ -409,6 +412,19 @@ fn std_open(m Model, planes int, maxn int) SDev ! Fail
         dev_name: "{dev.name()} ({gpu_host(dev)})",
         upload_ms: (time.mono_ns() - t0) / 1000000,
     )
+
+## The prompt pass's pipelines made at load (std.gpu.51's `warm`), so the
+## first prompt pays no translation or compilation (on CUDA PTX and module
+## loads, tens of milliseconds): a full batch with no head, a short one, and
+## with the head where a batch ends on it. `AIL_LLM_GPU_WARM=0` makes them at
+## the first prompt.
+fn std_warm(mut pf gtk.Prefiller, planes int) ! gpu.GpuError
+    if (env.get("AIL_LLM_GPU_WARM") else "") == "0"
+        return
+    for n in [pf.nmax, pf.nmax.min(16)]
+        pf.warm(n, 0, false)?
+    if planes > 0 or (env.get("AIL_LLM_GPU_PREFILL_HEAD") else "") == "1"
+        pf.warm(pf.nmax, 0, true)?
 
 ## `AIL_LLM_GPU_PREFILL=0`: the float modes' prompts a step a token.
 fn std_prefill_off() bool
@@ -521,7 +537,12 @@ fn sdev_prefill(m Model, dt DTok, sd SDev, toks List[int], pos0 int, want int) T
         # With every logit wanted the last token is a step; else the pass ends on
         # it. In a float mode the last token is a step too, so the token after
         # the prompt is chosen from the float numbers, as every later one.
-        upto := if want == 2 or sd.planes <= 0 then toks.len() - 1 else toks.len()
+        # `AIL_LLM_GPU_PREFILL_HEAD=1`: in a float mode with only the token
+        # wanted, the last batch ends on the last token and chooses the next one
+        # (its head on the batch's numbers), so no `step` follows the batches
+        float_head := want == 1 and (env.get("AIL_LLM_GPU_PREFILL_HEAD") else "") == "1"
+        step_last := want == 2 or (sd.planes <= 0 and not float_head)
+        upto := if step_last then toks.len() - 1 else toks.len()
         batch := pf.nmax
         mut last := -1
         # The batches whose next token is not wanted run with no head and are
@@ -529,27 +550,51 @@ fn sdev_prefill(m Model, dt DTok, sd SDev, toks List[int], pos0 int, want int) T
         # (std.gpu.51's `submit`); `AIL_LLM_GPU_PREFILL_SUBMIT=0` runs every
         # batch with its head and waits, as before.
         sub := (env.get("AIL_LLM_GPU_PREFILL_SUBMIT") else "") != "0"
+        # The inputs as `f32` rows, embedded in parts on the pool (the bits of
+        # `std_embed`); `AIL_LLM_EMBED_PAR=0` embeds them one by one as lists.
+        parallel_ := (env.get("AIL_LLM_EMBED_PAR") else "") != "0"
+        # `AIL_LLM_PREFILL_TIMING=1`: a line a batch on standard error (embedding,
+        # the pass's call), then the wait for the device and the last step.
+        timing := (env.get("AIL_LLM_PREFILL_TIMING") else "") == "1"
         while done < upto
             n := (upto - done).min(batch)
             head := not sub or (done + n == toks.len() and want != 0)
             t0 := time.mono_ns()
-            # `embed_at` as is: the pass rounds to `f32` as `std_embed` does
-            xs := [embed_at(m, toks[done + i], pos0 + done + i) for i in 0..n]
+            mut xs := List[List[float]]()
+            mut rows := List[bytes]()
+            if parallel_
+                rows = embed_rows(m, toks, done, n, pos0)
+            else
+                # `embed_at` as is: the pass rounds to `f32` as `std_embed` does
+                xs = [embed_at(m, toks[done + i], pos0 + done + i) for i in 0..n]
             t1 := time.mono_ns()
             if head
-                got := pf.run(xs, pos0 + done, false) else err
-                    return gerr(err)
+                mut got := List[int]()
+                if parallel_
+                    got = pf.run_f32(rows, pos0 + done, false) else err
+                        return gerr(err)
+                else
+                    got = pf.run(xs, pos0 + done, false) else err
+                        return gerr(err)
                 last = got.last() else -1
+            elif parallel_
+                pf.submit_f32(rows, pos0 + done) else err
+                    return gerr(err)
             else
                 pf.submit(xs, pos0 + done) else err
                     return gerr(err)
             t2 := time.mono_ns()
+            if timing
+                io.eprint("prefill batch of {n} at {pos0 + done}: embedded in {ms3(t1 - t0)} ms, {if head then "run" else "submitted"} in {ms3(t2 - t1)} ms")
             t = TTimes(up: t.up + t1 - t0, gpu: t.gpu + t2 - t1, read: t.read)
             done += n
         t3 := time.mono_ns()
         pf.finish() else err
             return gerr(err)
-        t = TTimes(up: t.up, gpu: t.gpu + time.mono_ns() - t3, read: t.read)
+        t4 := time.mono_ns()
+        if timing
+            io.eprint("prefill: waited {ms3(t4 - t3)} ms for the device")
+        t = TTimes(up: t.up, gpu: t.gpu + t4 - t3, read: t.read)
         if done == toks.len()
             if want == 0
                 return TokOut(logits: [], tok: -1, t: t)
@@ -562,7 +607,27 @@ fn sdev_prefill(m Model, dt DTok, sd SDev, toks List[int], pos0 int, want int) T
     for i in done..toks.len()
         out = sdev_token(m, dt, sd, toks[i], pos0 + i, if i + 1 == toks.len() then want else 0)?
         t = TTimes(up: t.up + out.t.up, gpu: t.gpu + out.t.gpu, read: t.read + out.t.read)
+        if (env.get("AIL_LLM_PREFILL_TIMING") else "") == "1"
+            io.eprint("prefill: step at {pos0 + i} in {ms3(out.t.up + out.t.gpu + out.t.read)} ms")
     TokOut(logits: out.logits, tok: out.tok, t: t)
+
+## Parts a batch's inputs are embedded in on the pool (`embed_rows`).
+EMBED_PARTS := 8
+
+## The inputs of tokens `toks[done .. done + n]` at positions `pos0 + done ..`
+## as `f32` rows in `EMBED_PARTS` parts made on the pool (std.gpu.51's
+## `submit_f32`): each row `embed_at` rounded to `f32`, the bits of
+## `std_embed`.
+fn embed_rows(m Model, toks List[int], done int, n int, pos0 int) List[bytes]
+    k := EMBED_PARTS.min(n)
+    [embed_part(m, toks, done + p * n / k, done + (p + 1) * n / k, pos0) par for p in 0..k]
+
+## Rows `a .. b` of `embed_rows`.
+fn embed_part(m Model, toks List[int], a int, b int, pos0 int) bytes
+    mut xb := List[u8]()
+    for i in a..b
+        xb.push_f32s_le(to32(embed_at(m, toks[i], pos0 + i)))
+    bytes.from_list(xb)
 
 ## A draft pass: `toks` (the chosen token, then drafted ones) at positions
 ## `pos0 ..` in one batch of std.gpu.token's `Prefiller` with `all`, the
