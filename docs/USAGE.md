@@ -714,7 +714,15 @@ a token, `AIL_LLM_CPU_FLASH_QB=N` sets the tokens of a tile). Measured on 4 clou
 4,573-token prompt's attention 56.7 s by tokens and 53.2 s in tiles; one layer of 256 tokens on one
 thread 13 to 23% less. `build/ail-llm pfatt MODEL --att N [--at T] [REPS]` times one layer's attention
 of a block of T tokens (default 256) ending at position N by tokens and in tiles of 1 to 32, and checks
-the bits. `./run.sh shape MODEL_DIR
+the bits. `AIL_LLM_CPU_ATT=f32` runs the CPU attention on a half-precision cache in single precision
+(AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
+`exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
+token give the same bits as each other, inside the mode, but not the default path's (outputs within
+about 5e-6 relative; greedy tokens may part where two are close). The options that reshape scores (a
+cap, a window, ALiBi, sinks) keep the default path. Measured on 4 cloud threads, `--act 8`: 993 tokens
+71.6 to 88.8 tok/s, 4,452 tokens 49.2 to 80.3 tok/s (processor time 290 s to 181 s; attention 41.3 s to
+9.2 s). `./run.sh attbench MODEL [ROUNDS]` (`.\run.ps1 attbench` on Windows) times both modes at about
+1,000 and 4,500 tokens of this repository's sources, alternating, and compares the greedy tokens. `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.

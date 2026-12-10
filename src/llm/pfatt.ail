@@ -22,6 +22,18 @@ use std.time
 ## 1,000 and 3,000 positions: 13 to 23% less than by tokens.
 PF_ATT_QB := 4
 
+## Query tokens a tile of the single-precision mode takes (`pf_att32`): its
+## keys and values are widened once a block for all of a tile's rows, so larger
+## tiles pay off. One layer of 256 tokens at 4,244..4,500 (4 cloud threads):
+## 46.5 ms in tiles of 4, 43.3 in tiles of 16, 41.6 in tiles of 32 (the exact
+## path 200 ms in tiles of 4). `AIL_LLM_CPU_FLASH_QB` sets it too.
+PF_ATT32_QB := 16
+
+fn pf_att32_qb() int
+    s := env.get("AIL_LLM_CPU_FLASH_QB") else return PF_ATT32_QB
+    v := s.to_int() else return PF_ATT32_QB
+    v.max(1).min(64)
+
 ## Whether a prompt block's attention runs in tiles (`pf_att`):
 ## `AIL_LLM_CPU_FLASH=0` keeps the tasks of one token. Only the time changes.
 fn pf_att_on() bool
@@ -67,11 +79,24 @@ fn pf_att(
 ) List[List[float]]
     nt := qt.len()
     qb := pf_att_qb()
+    if att32_on()
+        return pf_att32(qt, kv, pos, nh, nkv, hd, scale, pf_att32_qb())
     nq := (nt + qb - 1) / qb
     # Tiles of the later tokens hold more keys: those go first, so the pool's
     # last tasks are the short ones.
     tiles := [
-        pf_att_tile(qt, kv, pos, (nq - 1 - j / nkv) * qb, (nt.min((nq - j / nkv) * qb)), j % nkv, nh / nkv, nkv, hd, scale) par
+        pf_att_tile(
+            qt,
+            kv,
+            pos,
+            (nq - 1 - j / nkv) * qb,
+            (nt.min((nq - j / nkv) * qb)),
+            j % nkv,
+            nh / nkv,
+            nkv,
+            hd,
+            scale,
+        ) par
         for j in 0..nq * nkv
     ]
     # tiles[(nq - 1 - a) * nkv + h] is tile `a` of KV head `h`: a list of its
@@ -147,6 +172,139 @@ fn pf_att_tile(
         outs.push(oi)
     outs
 
+## The single-precision attention (`AIL_LLM_CPU_ATT=f32`): AIL's `attend_f16`
+## (type.bytes.65), scores, softmax and outputs in `f32` with fused
+## multiply-adds, assembled on x86-64 (AVX2, FMA) and ARM64 (NEON) with the same
+## bits. Not the exact path's bits (outputs within about 1e-6 relative of them),
+## so opt-in; inside the mode a prompt block's tiles (`pf_att32`) and one token
+## (`heads32`) give the same bits, since each query row is computed alone.
+fn att32_on() bool
+    (env.get("AIL_LLM_CPU_ATT") else "") == "f32"
+
+## Whether `heads32` serves a token over `bs` with options `ao`: the mode on
+## (`AttOpt.f32`, from `Config.att32`, which the model takes from the
+## environment when it loads), a
+## half-precision cache, and none of the options that reshape the scores (the
+## options `pf_att_ok` turns away, so a block and its tokens agree).
+fn att32_ok(bs List[ref KvBlock], ao AttOpt) bool
+    ao.f32
+        and bs[0].vh.len() > 0
+        and ao.cap == 0.0
+        and ao.from == 0
+        and ao.alibi == 0.0
+        and ao.sinks.is_empty()
+
+## `heads16` in the single-precision mode: heads `h0..h0 + cnt` of query `q`
+## (one KV head's) over positions `0..n`.
+fn heads32(
+    q List[float],
+    bs List[ref KvBlock],
+    n int,
+    h0 int,
+    cnt int,
+    rep int,
+    nkv int,
+    hd int,
+    ao AttOpt,
+) List[float]
+    kvh := h0 / rep
+    nb := (n + KV_BLOCK - 1) / KV_BLOCK
+    ks := [bs[j].kh for j in 0..nb]
+    vs := [bs[j].vh for j in 0..nb]
+    mut out := List[float]()
+    out.attend_f16(
+        q,
+        h0 * hd,
+        cnt,
+        hd,
+        n,
+        cnt,
+        ks,
+        2 * kvh * hd,
+        2 * nkv * hd,
+        vs,
+        kvh * hd * VH_ROW,
+        ao.scale,
+    )
+    out
+
+## `pf_att` in the single-precision mode: tiles of `qb` tokens a KV head, each
+## one `attend_f16` call (row `r` is token `r / rep`, its heads in turn).
+fn pf_att32(
+    qt List[List[float]],
+    kv List[ref KvBlock],
+    pos int,
+    nh int,
+    nkv int,
+    hd int,
+    scale float,
+    qb int,
+) List[List[float]]
+    nt := qt.len()
+    nq := (nt + qb - 1) / qb
+    ks := [b.kh for b in kv]
+    vs := [b.vh for b in kv]
+    rep := nh / nkv
+    tiles := [
+        pf_att32_tile(
+            qt,
+            ks,
+            vs,
+            pos,
+            (nq - 1 - j / nkv) * qb,
+            (nt.min((nq - j / nkv) * qb)),
+            j % nkv,
+            rep,
+            nkv,
+            hd,
+            scale,
+        ) par
+        for j in 0..nq * nkv
+    ]
+    mut out := List[List[float]]()
+    for t in 0..nt
+        a := t / qb
+        for h in 0..nkv
+            out.push(tiles[(nq - 1 - a) * nkv + h][t - a * qb])
+    out
+
+## Tokens `a..b` of the block against KV head `kvh`: each token's outputs of
+## its `rep` heads in turn.
+fn pf_att32_tile(
+    qt List[List[float]],
+    ks List[bytes],
+    vs List[bytes],
+    pos int,
+    a int,
+    b int,
+    kvh int,
+    rep int,
+    nkv int,
+    hd int,
+    scale float,
+) List[List[float]]
+    qw := rep * hd
+    mut q := List[float]()
+    q.reserve((b - a) * qw)
+    for i in a..b
+        q.extend(qt[i][kvh * qw..(kvh + 1) * qw])
+    mut o := List[float]()
+    o.attend_f16(
+        q,
+        0,
+        (b - a) * rep,
+        hd,
+        pos + a + 1,
+        rep,
+        ks,
+        2 * kvh * hd,
+        2 * nkv * hd,
+        vs,
+        kvh * hd * VH_ROW,
+        scale,
+    )
+    [o[i * qw..(i + 1) * qw] for i in 0..b - a]
+
 ## `ail-llm pfatt MODEL --att N`: a block of `nt` tokens at positions
 ## `N - nt..N` of a made-up half-precision cache, one layer's attention by
 ## tokens (`att_task`) and by tiles (`pf_att`) of 1 to 32 tokens, on the
@@ -162,7 +320,8 @@ pub fn bench_pfatt(m Model, n int, nt int, reps int) List[str]
     pos := n - nt
     qt := [[(0.37 * (i + 13 * t).to_float()).sin() for i in 0..cfg.n_heads * cfg.hd] for t in 0..nt]
     g := cfg.n_heads / cfg.n_kv
-    ao := att_plain(cfg.hd)
+    mut ao := att_plain(cfg.hd)
+    ao.f32 = att32_on()
     nk := att_tasks(bs, cfg.n_heads, cfg.n_kv, g)
     mut lines := ["attention of one layer, {nt} tokens at positions {pos}..{n}, best of {reps} (ms):"]
     # `AIL_LLM_PFATT_ONLY=QB` times only tiles of QB (0: only by tokens), for
@@ -173,7 +332,17 @@ pub fn bench_pfatt(m Model, n int, nt int, reps int) List[str]
     for _r in 0..(if only > 0 then 0 else reps)
         t0 := time.mono_ns()
         heads := [
-            att_task(qt[j / nk], bs, pos + j / nk + 1, j % nk, g, cfg.n_heads, cfg.n_kv, cfg.hd, ao) par
+            att_task(
+                qt[j / nk],
+                bs,
+                pos + j / nk + 1,
+                j % nk,
+                g,
+                cfg.n_heads,
+                cfg.n_kv,
+                cfg.hd,
+                ao,
+            ) par
             for j in 0..nt * nk
         ]
         best = best.min(time.mono_ns() - t0)
@@ -188,4 +357,20 @@ pub fn bench_pfatt(m Model, n int, nt int, reps int) List[str]
             got = pf_att(qt, bs, pos, cfg.n_heads, cfg.n_kv, cfg.hd, ao.scale)
             bt = bt.min(time.mono_ns() - t0)
         lines.push("  tiles of {qb}: {bt / 100000} / 10, same bits: {got == base or only > 0}")
+    if att32_on() and only < 0
+        # The single-precision mode against the exact path: the largest
+        # difference relative to the largest output of each head.
+        env.set("AIL_LLM_CPU_ATT", "")
+        exact := pf_att(qt, bs, pos, cfg.n_heads, cfg.n_kv, cfg.hd, ao.scale)
+        env.set("AIL_LLM_CPU_ATT", "f32")
+        mut worst := 0.0
+        for i in 0..exact.len()
+            mut top := 0.0
+            mut diff := 0.0
+            for j in 0..exact[i].len()
+                top = top.max(exact[i][j].abs())
+                diff = diff.max((exact[i][j] - base[i][j]).abs())
+            if top > 0.0
+                worst = worst.max(diff / top)
+        lines.push("  f32 against the exact path: largest difference {worst} of a head's largest output")
     lines
