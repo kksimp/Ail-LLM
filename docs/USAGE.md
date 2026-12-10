@@ -307,6 +307,8 @@ ChatML. Any other template is an error.
 
 Generation ends at an end-of-sequence id (`config.json` and `generation_config.json`), at
 `-n` tokens, or at a stop rule; the text that fires a rule is not output.
+`AIL_LLM_IGNORE_EOS=1` (for timing) drops the end-of-sequence ids, so a run decodes all `-n`
+tokens.
 `--stop STR` (repeatable) stops before `STR`; `--stop-line` at the first newline after
 non-whitespace output; `--stop-block` before the first line indented less than the first
 generated line (the end of an AIL or Python block). Output is streamed as soon as no rule
