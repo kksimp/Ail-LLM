@@ -179,7 +179,16 @@ float batched product (AIL's std.gpu.55: the steps' tokens within the float mode
 the last prompt token a step; `AIL_LLM_GPU_PREFILL=0` feeds the prompt a step a token instead. A batch
 holds up to 512 prompt tokens (AIL's std.gpu.51: the products take the whole batch, the attention runs
 in sub-batches of 64); `AIL_LLM_PREFILL_BATCH=N` (1 to 1024) sets it, 64 being the old size. Draft
-passes stay at most 64 tokens. On a Vulkan device with `VK_KHR_cooperative_matrix` (NVIDIA by default;
+passes stay at most 64 tokens. The batches before the last are submitted and not waited for (Metal, CUDA
+and Vulkan; `AIL_GPU_CU_ASYNC=0` or `AIL_GPU_VK_ASYNC=0` waits for each on that host), so the CPU embeds
+and builds the next batch while the device runs. A batch's inputs are embedded as `f32` rows in 8 parts
+on the pool (`AIL_LLM_EMBED_PAR=0`: one by one). `AIL_LLM_GPU_PREFILL_HEAD=1` (greedy, float modes)
+chooses the token after the prompt in the last batch, with no step after it: one decode step less, and
+that token from the batch's numbers (within the float mode's error of the step's). `AIL_LLM_PREFILL_TIMING=1`
+prints each batch's embedding and call times, the wait for the device and the last step;
+`AIL_GPU_PREFILL_TIMING=2` adds AIL's host time of each pass. The prompt pass's pipelines are made at
+load (a full batch, a short one), so the first prompt pays no kernel translation or compilation;
+`AIL_LLM_GPU_WARM=0` makes them at the first prompt. On a Vulkan device with `VK_KHR_cooperative_matrix` (NVIDIA by default;
 AIL's std.gpu.61) the batched products of more than 16 tokens run on the tensor cores in `stdh`, the
 weights and activations of each tile rounded to half precision; `AIL_GPU_VK_COOP=0` keeps the old
 products, `AIL_GPU_VK_COOP=1` tries any device with the extension. The `std` forms give the device the
