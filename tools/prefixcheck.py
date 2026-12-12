@@ -52,7 +52,9 @@ def serve_pair(exe, model, kv, kvf, a, b):
 
 
 def check(exe, model, kv, long_prompt, work):
-    text = open(os.path.join(HERE, "trace-prompt.txt")).read()
+    # The text cut first: the whole file is about 3,000 tokens, which a large model's
+    # tokenizing run would hold in memory for nothing.
+    text = open(os.path.join(HERE, "trace-prompt.txt")).read()[:4000 if long_prompt else 1800]
     base = [model, "--kv", kv] if kv else [model]
     prompt = run(exe, [model, text, "-n", "1", "--quiet"])["prompt"][:700 if long_prompt else 300]
     n = len(prompt)

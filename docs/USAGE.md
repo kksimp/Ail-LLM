@@ -413,13 +413,18 @@ The recurrent and hybrid families (state-space models, RWKV, LFM2's short convol
 gated delta nets of Qwen3-Next, Qwen 3.5 and Kimi Linear) write format 2 (`AILKV2`,
 `src/llm/kvstate.ail`): each layer's keys and values with their length (none for a recurrent
 layer), then the recurrent state as the cache holds it, in f64, bit for bit: the state-space
-layers' states at the end and their marks, RWKV's last states and checkpoints, the short
-convolutions' and gated delta nets' histories, states and copies. A loaded file rewinds as the
-cache that wrote it would (the states of its last pass aside), so a prompt that leaves the
-file's ids early is fed from the nearest state kept, and the logits are those of a fresh run.
+layers' states, RWKV's last states and checkpoints, the short
+convolutions' and gated delta nets' histories, states and copies. The logits after a loaded
+file are those of a fresh run, bit for bit.
 Other models still write format 1, and files of format 1 still load. States on the GPU
-(`--gpu-layers exact`) are refused both ways: make and use these files on the CPU. The state
-costs room: on LFM2 350M a 200-token file is about 3 times the keys and values alone.
+(`--gpu-layers exact`) are refused both ways: make and use these files on the CPU. A whole
+state is large in f64 (Granite 4.0 H 350M: about 44 MB), so beside the state at the end a
+file keeps only the one a position before it (a prompt equal to the file's ids feeds its last
+id again), RWKV's checkpoints and the gated delta nets' last copy; a prompt that leaves the
+file's ids earlier is fed from the start (or the checkpoint or copy before). Files of 200
+ids with the default cache: LFM2 350M 18.8 MB (16.4 MB of it the convolutions' histories), Granite 4.0 H 350M 91 MB, Mamba 130M 11 MB; of 466 ids: RWKV7 0.1B 14.6 MB, Qwen 3.5
+0.8B 496 MB (the gated delta nets keep every position's inputs, 0.9 MB a position, in
+memory as in the file).
 `./run.sh prefixcheck MODEL...` checks a model's files against fresh runs (logits byte for
 byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, an edit
 37 positions back, one token at a time, and `serve --prefix` with a second request that
@@ -828,7 +833,7 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
   most about twice as many tokens as the difference is from the cache's end (`reused` in
   `serve`'s answer says how much was kept). The output is the same as a fresh run's.
 - Prefix files (`--save-cache`, `--load-cache`, `serve --prefix`) hold the states at the
-  end and the marks (format 2, Prefix caches in files). The checker gate (`--gate`), whose
+  end and a position before it (format 2, Prefix caches in files). The checker gate (`--gate`), whose
   repairs rewind to any earlier line, refuses these models.
 - The GPU and Neural Engine options say these architectures run on the CPU only, as for
   other architectures beyond the plain decoder.
