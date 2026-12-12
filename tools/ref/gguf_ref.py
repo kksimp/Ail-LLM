@@ -525,6 +525,9 @@ class GModel(Model):
             raw = g("rope.scaling.yarn_log_multiplier", 0.0)
             if raw and arch == "deepseek2":
                 ms = 1.0
+            elif raw and arch == "mistral4":
+                # DeepSeek 2's loader (the key over 0.1), the generic attention factor.
+                ms = (1.0 + 0.1 * np.log(factor)) / (1.0 + 0.1 * (raw / 0.1) * np.log(factor))
             elif raw:
                 ms = (1.0 + 0.1 * np.log(factor)) / (1.0 + 0.1 * raw * np.log(factor))
             if arch == "olmo2" and g("rope.scaling.attn_factor", 1.0) != 1.0:
@@ -717,7 +720,9 @@ class GModel(Model):
             msc = g("rope.scaling.attn_factor", 1.0)
             factor = g("rope.scaling.factor", 0.0)
             if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
-                msc *= 1.0 + 0.1 * (g("rope.scaling.yarn_log_multiplier", 0.0) / 0.1) * np.log(factor)
+                # The rotation's magnitude times 1 + 0.1 log_mul ln(factor) (llama.cpp's
+                # deepseek2 graph: attn_factor_org times it).
+                msc = (self.mscale if arch in ("deepseek2", "mistral4") else msc) * (1.0 + 0.1 * (g("rope.scaling.yarn_log_multiplier", 0.0) / 0.1) * np.log(factor))
             if not g("attention.scale", 0.0) and arch != "minicpm3":
                 self.scale = msc * msc / np.sqrt(g("attention.key_length_mla") if absorbed else self.hd)
         self.k = [[] for _ in range(self.n_layers)]
@@ -775,7 +780,7 @@ class GModel(Model):
             gating = 3
         if arch == "llama4":
             gating = 2
-        if arch in ("deepseek", "ernie4_5-moe", "bailingmoe", "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "qwen35moe", "qwen3vlmoe", "grok", "clover_moe"):
+        if arch in ("deepseek", "ernie4_5-moe", "bailingmoe", "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "qwen35moe", "qwen3vlmoe", "grok", "clover_moe", "arctic"):
             gating = 1
         M = {
             "n": n, "used": used, "ffn": ffn, "data": data,
@@ -787,7 +792,7 @@ class GModel(Model):
             "gstride": 2 * ffn if fused else ffn, "uoff": ffn if fused else 0,
             "gating": gating,
             "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3", "smallthinker", "ernie4_5-moe",
-                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear", "maion-coder", "mimo2", "qwen35moe", "qwen3vlmoe", "minimax-m2", "grok", "clover_moe")
+                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear", "maion-coder", "mimo2", "qwen35moe", "qwen3vlmoe", "minimax-m2", "grok", "clover_moe", "arctic")
             or bool(g("expert_weights_norm", arch == "mellum")),
             "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker" or f"{p}.ffn_latent_down.weight" in t,
             "groups": g("expert_group_count", 0), "groups_used": g("expert_group_used_count", 0),
@@ -823,6 +828,12 @@ class GModel(Model):
             # Grok 2's dense MLP beside the experts, their sum times sqrt(2) / 2.
             M["sh"] = [dequant(data, t[f"{p}.ffn_{w}.weight"]).astype(np.float64) for w in ("gate", "up", "down")]
             M["sh_scale"] = np.sqrt(2.0) / 2.0
+        M["arctic"] = None
+        if f"{p}.ffn_norm_exps.weight" in t:
+            # Arctic: the experts read the layer's input through their own norm, beside a dense
+            # SwiGLU of the MLP's normed input.
+            M["arctic"] = (dequant(data, t[f"{p}.ffn_norm_exps.weight"]).astype(np.float64),
+                           [dequant(data, t[f"{p}.ffn_{w}.weight"]).astype(np.float64) for w in ("gate", "up", "down")])
         if f"{p}.ffn_down_shexp.weight" in t:
             M["sh"] = [dequant(data, t[f"{p}.ffn_{w}_shexp.weight"]).astype(np.float64) if not (ergo and w == "gate") else None
                        for w in ("gate", "up", "down")]
@@ -1038,6 +1049,11 @@ class GModel(Model):
     def mlp(self, L, h):
         if L["moe"] is not None:
             M = L["moe"]
+            if M["arctic"] is not None:
+                rn, (wg, wu, wd) = M["arctic"]
+                xe = self.rms(self.x_in, rn)
+                gt = wg @ h
+                return wd @ (gt / (1.0 + np.exp(-gt)) * (wu @ h)) + self.moe_fwd(M, xe, xe)
             if M["lat"] is not None:
                 # Maion-Coder: the experts in a latent width, the router on the normed input.
                 lat = M["lat"][0] @ h
