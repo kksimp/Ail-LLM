@@ -333,6 +333,7 @@ with llama.cpp's `convert_hf_to_gguf.py`.
 | Qwen3-Next 70M TinyStories (converted, then `llama-quantize`) | `qwen3next` | Q8_0, Q4_K_M | cloud x86-64 | all match; Q8_0: 32 tokens equal llama.cpp's on 2 prompts |
 | tiny-random Kimi Linear (yujiepan, hidden 8, converted) | `kimi-linear` | F32 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's on 4 prompts |
 | random Kimi Linear, 64 wide (6 layers, 2 of them latent attention, 8 experts; converted) | `kimi-linear` | F32, Q8_0 | cloud x86-64 | all match; F32: 32 tokens equal llama.cpp's on 2 prompts; llama.cpp (56354d9) aborts on the Q8_0 file (`GGML_ASSERT(*cur_backend_id != -1)`) |
+| Kimi-Linear REAP 35B-A3B Instruct (mradermacher, real weights) | `kimi-linear` | Q2_K (Q3_K, Q6_K head, 47 small IQ4_NL matrices read in place) | cloud x86-64, 2026-12-12 | no NumPy reference (13 GB); the ids equal llama-tokenize's on both prompts; "def fibonacci(n):": 30 tokens equal llama.cpp 1f48d0c's (through its 0.005 tie at the first), then a near tie (0.40); "The capital of France is": 5 equal, then a near tie (0.091), where llama.cpp with its product rounding taken out (the patch of the decoders' section) gives ail-llm's 16 tokens |
 
 ### Mixtures of experts
 
@@ -353,7 +354,8 @@ few GB.
 No real checkpoint of these fits the cloud box (15 GB of memory, a few GB of disk), so they
 stay checked on tiny random files only: `llama4` (the smallest is 109B), `glm4moe` (GLM-4.5-Air,
 106B), `hunyuan-moe` (Hunyuan-A13B, 80B), `grovemoe` (33B; Q2_K is 12 GB), `ernie4_5-moe`
-(ERNIE-4.5-21B-A3B; Q2_K is 8 GB) and `kimi-linear` (48B; its pruned 35B too).
+(ERNIE-4.5-21B-A3B; Q2_K is 8 GB). `kimi-linear` has real weights checked on the pruned 35B
+(Q2_K, 13 GB, mapped; the hybrids' table).
 
 `arctic` is left out: a tiny random file matches the reference, but llama.cpp picks other
 experts at some positions, and the difference was not found.
