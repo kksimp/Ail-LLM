@@ -1483,6 +1483,9 @@ def main():
     elif arch == "deepseek4":
         from ds4_ref import Ds4Model
         m = Ds4Model(path)
+    elif arch == "deepseek41":
+        from ds41_ref import Ds41Model
+        m = Ds41Model(path)
     elif arch == "hy_v4_flash":
         from hy4f_ref import Hy4fModel
         m = Hy4fModel(path)
