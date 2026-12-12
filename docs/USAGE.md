@@ -977,6 +977,16 @@ scales (`qmoe_rows`): with one plane (`--act 8`) the fused `rows_q5_0` and `rows
 three planes the sums of each plane and the fold in AIL, the terms of the kernels' contract.
 Their several-token form runs AIL's definitions, so a pass's tokens take these one at a time.
 
+Ternary TQ2_0 and TQ1_0 experts (Maple) are widened at load to Q2_K, value for value: each
+block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
+and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
+the TQ weight `d * (q - 1)` exactly and the experts run on the Q2_K kernels, a pass's tokens
+together. That costs 84 bytes a 256 weights (TQ2_0 is 66, TQ1_0 54), so it happens only while
+the widened file stays within `AIL_LLM_WIDEN_MAX` MiB (4096 by default, the load's peak about
+twice that); past it the experts stay dequantized rows, about a hundred times slower. Maple's
+preview file needs `AIL_LLM_WIDEN_MAX=8000`, which fits a 32 GB machine. The TQ2_0 rows above
+are the OLMoE file requantized to TQ2_0 (`tools/check.py` all match).
+
 OLMoE-1B-7B-0924-Instruct on the 4-core x86 cloud box (2026-12-12, 169 to 280 token prompts,
 tokens per second, llama.cpp CPU `llama-bench -t 4` pp256 and tg32 on the same box; the Q5_0
 and MXFP4 files are the Q4_K_M file requantized with `llama-quantize --allow-requantize`; the Q5_0
@@ -989,6 +999,8 @@ took 16 s before):
 | Q4_K_M | `--act 8` | 28.5 | 54.8 | 24.6 | 26-28 | 140 / 28.1 |
 | MXFP4 experts | `--act 8` | 0.47 | 22.4 | 0.50 | 14.6 | 94 (pp64) / 22.9 |
 | Q5_0 | `--act 8` | 0.52 | 17.9 | 0.51 | 12.7 | 39 (pp64) / 14.3 |
+| TQ2_0 experts | exact | under 0.22 | 12.5 | under 0.22 | 7.0 | |
+| TQ2_0 experts | `--act 8` | 0.22 | 21.8 | 0.22 | 10.4 | |
 
 ## State-space models (Mamba and its hybrids)
 

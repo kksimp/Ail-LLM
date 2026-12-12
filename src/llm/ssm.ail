@@ -276,26 +276,44 @@ SSM_PARTS := 8
 
 ## The convolution of channels `c0` to `c1 - 1` for one token `xin` (all
 ## channels), its bias and SiLU, and those channels' new state.
-fn conv_part(s Ssm, st ref SsmState, xin List[float], c0 int, c1 int)(List[float], List[float])
+fn conv_part(
+    s Ssm,
+    st ref SsmState,
+    xin List[float],
+    xo int,
+    c0 int,
+    c1 int,
+)(List[float], List[float])
     k := s.d_conv
     mut y := List[float]()
+    y.reserve(c1 - c0)
     mut ns := List[float]()
+    ns.reserve((c1 - c0) * (k - 1))
     for c in c0..c1
         mut sum := 0.0
         for j in 0..k - 1
             sum += st.conv[c * (k - 1) + j] * s.conv[c * k + j]
-        sum += xin[c] * s.conv[c * k + k - 1]
-        y.push(silu1(sum + s.conv_b[c]))
+        sum += xin[xo + c] * s.conv[c * k + k - 1]
+        y.push(sum + s.conv_b[c])
         for j in 1..k - 1
             ns.push(st.conv[c * (k - 1) + j])
-        ns.push(xin[c])
-    (y, ns)
+        ns.push(xin[xo + c])
+    (silus(y), ns)
 
-## The convolution of one token's channels `xin` against state `st`: the
-## outputs and the convolution's new state.
-fn ssm_conv(s Ssm, st ref SsmState, xin List[float])(List[float], List[float])
+## `silu1` of each number of `xs`: a comprehension the compiler runs on
+## vectors (native.vec.4, .7), each lane the bits of the scalar form.
+fn silus(xs List[float]) List[float]
+    [xs[i] / (1.0 + (-xs[i]).exp()) for i in 0..xs.len()]
+
+## `silu1(z[zo + i]) * y[i]` for each `i` of `y`, on vectors as `silus`.
+fn silu_gate(z List[float], zo int, y List[float]) List[float]
+    [z[zo + i] / (1.0 + (-z[zo + i]).exp()) * y[i] for i in 0..y.len()]
+
+## The convolution of one token's channels (`xin` from `xo`) against state
+## `st`: the outputs and the convolution's new state.
+fn ssm_conv(s Ssm, st ref SsmState, xin List[float], xo int)(List[float], List[float])
     # A few multiplies a channel: on one core, as a task costs more.
-    conv_part(s, st, xin, 0, ssm_channels(s))
+    conv_part(s, st, xin, xo, 0, ssm_channels(s))
 
 ## Mamba's scan of channels `c0` to `c1 - 1` (part `p` of `scan1_all`):
 ## the channels' new state rows, then their outputs (with `D`, before the
@@ -466,33 +484,106 @@ fn scan2_run_part(
     ng := s.n_group
     base := h0 * hd * ds
     n := (h1 - h0) * hd * ds
-    mut cur := if old.rd == 0 then old.s[base..base + n] else old.rows[pt].v[0..n]
+    # The part's state by columns (`ssm_cols`): each column's step runs on
+    # vectors over a head's rows (`scan2_cols`), each row's sum still added
+    # column after column, so the bits are those of the rows one at a time.
+    mut tr := ssm_cols(if old.rd == 0 then old.s[base..base + n] else old.rows[pt].v[0..n], hd, ds)
+    mut acc := [0.0 for _p in 0..hd]
+    mut xdt := [0.0 for _p in 0..hd]
     mut ys := List[List[float]]()
     mut sts := List[ref SsmPart]()
     for t in 0..bcs.len()
-        bc := bcs[t]
-        sp := sps[t]
         mut y := List[float]()
         y.reserve((h1 - h0) * hd)
         for h in h0..h1
-            da := (sp[h] * s.a[h]).exp()
             g := h / (nh / ng)
             b0 := di + g * ds
             c0 := di + ng * ds + g * ds
-            for p in 0..hd
-                c := h * hd + p
-                xdt := bc[c] * sp[h]
-                at := c * ds - base
-                mut sum := 0.0
-                for j in 0..ds
-                    v := cur[at + j] * da + bc[b0 + j] * xdt
-                    sum += v * bc[c0 + j]
-                    cur[at + j] = v
-                y.push(sum + bc[c] * s.d[h])
+            scan2_cols(
+                mut tr,
+                mut acc,
+                mut xdt,
+                mut y,
+                bcs[t],
+                (sps[t][h] * s.a[h]).exp(),
+                sps[t][h],
+                s.d[h],
+                (h - h0) * ds * hd,
+                h * hd,
+                b0,
+                c0,
+                ds,
+            )
         if keep[t]
-            sts.push(ref SsmPart(v: cur.concat(y)))
+            sts.push(ref SsmPart(v: ssm_rows(tr, hd, ds).concat(y)))
         ys.push(y)
     RunPart(ys: ys, sts: sts)
+
+## A state of heads of `hd` rows of `ds` numbers (row after row) by columns:
+## each head's `ds` columns of `hd` numbers.
+fn ssm_cols(v List[float], hd int, ds int) List[float]
+    mut tr := List[float]()
+    tr.reserve(v.len())
+    for hb in 0..v.len() / (hd * ds)
+        at := hb * hd * ds
+        for j in 0..ds
+            for p in 0..hd
+                tr.push(v[at + p * ds + j])
+    tr
+
+## `ssm_cols` undone.
+fn ssm_rows(tr List[float], hd int, ds int) List[float]
+    mut v := List[float]()
+    v.reserve(tr.len())
+    for hb in 0..tr.len() / (hd * ds)
+        at := hb * hd * ds
+        for p in 0..hd
+            for j in 0..ds
+                v.push(tr[at + j * hd + p])
+    v
+
+## One head of `scan2_run_part` for one token on the state by columns `tr`
+## (the head's from `hb`; `acc` and `xdt` lists of a row each, reused): the
+## head's outputs pushed to `y`.
+fn scan2_cols(
+    mut tr List[float],
+    mut acc List[float],
+    mut xdt List[float],
+    mut y List[float],
+    bc List[float],
+    da float,
+    sph float,
+    dh float,
+    hb int,
+    c0h int,
+    b0 int,
+    c0 int,
+    ds int,
+)
+    hd := acc.len()
+    for p in 0..hd
+        acc[p] = 0.0
+        xdt[p] = bc[c0h + p] * sph
+    for j in 0..ds
+        ssm_col(mut tr, mut acc, xdt, hb + j * hd, da, bc[b0 + j], bc[c0 + j])
+    for p in 0..hd
+        y.push(acc[p] + bc[c0h + p] * dh)
+
+## Column `j` of a head (from `b` in `tr`): each row's state decayed by `da`
+## plus `bj` times its input, and added times `cj` to the row's sum.
+fn ssm_col(
+    mut tr List[float],
+    mut acc List[float],
+    xdt List[float],
+    b int,
+    da float,
+    bj float,
+    cj float,
+)
+    for p in 0..acc.len()
+        v := tr[b + p] * da + bj * xdt[p]
+        tr[b + p] = v
+        acc[p] = acc[p] + v * cj
 
 ## Mamba-2's mixer over the tokens of a long prompt run (`ssm_mid` token
 ## after token, from the state `st`), `projs[t]` token `t`'s `ssm_in` product:
@@ -516,7 +607,7 @@ fn ssm2_run(
     mut convs := List[List[float]]()
     mut cst := st
     for t in 0..nt
-        bc, conv := ssm_conv(s, cst, projs[t][di..di + ch])
+        bc, conv := ssm_conv(s, cst, projs[t], di)
         bcs.push(bc)
         convs.push(conv)
         cst = ref SsmState(conv: conv, s: [])
@@ -534,8 +625,7 @@ fn ssm2_run(
         y0.reserve(di)
         for pt in parts
             y0.extend(pt.ys[t])
-        z := projs[t][..di]
-        y := [silu1(z[c]) * y0[c] for c in 0..di]
+        y := silu_gate(projs[t], 0, y0)
         outs.push(ssm2_norm(m, s, y))
         if keep[t]
             sts.push(ref SsmState(
@@ -619,7 +709,7 @@ fn ssm1_run(
     mut convs := List[List[float]]()
     mut cst := st
     for t in 0..nt
-        x, conv := ssm_conv(s, cst, projs[t][..di])
+        x, conv := ssm_conv(s, cst, projs[t], 0)
         xs.push(x)
         convs.push(conv)
         cst = ref SsmState(conv: conv, s: [])
@@ -661,8 +751,7 @@ fn ssm1_run(
         y.reserve(di)
         for pt in parts
             y.extend(pt.ys[t])
-        z := projs[t][di..2 * di]
-        outs.push([silu1(z[c]) * y[c] for c in 0..di])
+        outs.push(silu_gate(projs[t], di, y))
         if keep[t]
             sts.push(ref SsmState(conv: convs[t], s: [], rows: [pt.sts[k] for pt in parts], rd: ds))
             k += 1
@@ -677,6 +766,9 @@ fn ssm2_norm(m Model, s Ssm, y List[float]) List[float]
         return y
     ng := s.n_group
     eps := if s.norm_eps > 0.0 then s.norm_eps else m.cfg.eps
+    if ng == 1
+        # One group: the whole list, with no slices of it or of the weights.
+        return rms_opt(y, s.norm, eps)
     w := s.d_inner / ng
     mut out := List[float]()
     for g in 0..ng
@@ -702,8 +794,7 @@ fn ssm_mid(m Model, s Ssm, st ref SsmState, proj List[float])(List[float], ref S
     di := s.d_inner
     ds := s.d_state
     if not s.v2
-        x, conv := ssm_conv(s, st, proj[..di])
-        z := proj[di..2 * di]
+        x, conv := ssm_conv(s, st, proj, 0)
         xdb := matvec(m.d, s.xproj, m.bf, x)
         r := s.rank
         mut dt := xdb[..r]
@@ -717,15 +808,14 @@ fn ssm_mid(m Model, s Ssm, st ref SsmState, proj List[float])(List[float], ref S
         dtw := matvec(m.d, s.dt, m.bf, dt)
         sp := [softplus(dtw[c]) for c in 0..di]
         y, nst := scan1_all(s, st, x, sp, bv, cv, conv)
-        return ([silu1(z[c]) * y[c] for c in 0..di], nst)
+        return (silu_gate(proj, di, y), nst)
     ng := s.n_group
     nh := s.rank
     ch := ssm_channels(s)
-    z := proj[..di]
-    bc, conv := ssm_conv(s, st, proj[di..di + ch])
+    bc, conv := ssm_conv(s, st, proj, di)
     sp := [softplus(proj[di + ch + h] + s.dt_b[h]) for h in 0..nh]
     y0, nst := scan2_all(s, st, bc, sp, conv)
-    y := [silu1(z[c]) * y0[c] for c in 0..di]
+    y := silu_gate(proj, 0, y0)
     (ssm2_norm(m, s, y), nst)
 
 ## The attention of layer `l` beside its mixer (`Ssm.attn`) for one token's
@@ -1114,7 +1204,7 @@ fn test_ssm() Ssm
 @test fn ssm_conv_slides_over_each_channel()
     s := test_ssm()
     st := ref SsmState(conv: [10.0, 20.0], s: [0.0, 0.0, 0.0, 0.0])
-    y, conv := ssm_conv(s, st, [1.0, -1.0])
+    y, conv := ssm_conv(s, st, [1.0, -1.0], 0)
     assert_eq(conv, [1.0, -1.0])
     assert_eq(y, [silu1(10.0 * 1.0 + 1.0 * 2.0 + 0.5), silu1(20.0 * 3.0 - 1.0 * 4.0 - 0.5)])
     # The state given stays as it was: snapshots share it.
