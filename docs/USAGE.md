@@ -707,7 +707,8 @@ form fast (2026-12-12, tables above); it stays the default for heads that `q8_0`
 By default the inputs of every 4-bit layer are rounded to 22-bit integers, which keeps the
 output on the reference's numbers. `--act 8` (also `serve ... --act 8`) rounds each group
 of 64 inputs to `i8` by its largest magnitude instead. One token is then one lane of AIL's
-`block_u4i8` kernel instead of three, in decode and in prefill.
+`block_u4i8` kernel instead of three, in decode and in prefill. That covers every layer's
+matrices, the state-space layers' (Mamba's input, x, time-step and output products) too.
 
 In this mode a prompt block goes through the same integer kernel as a multi-token pass:
 the block is cut into chunks of 16 tokens, each chunk packed once for the matrices that
