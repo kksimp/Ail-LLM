@@ -27,7 +27,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
             no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False, heads_arr=None,
             gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True, qk_full=False, parallel=False, grok=False,
-            gdn=0, qgate=False, sh_gate=False, arctic=False, dsa=None, large4=False, dots3=False)
+            gdn=0, qgate=False, sh_gate=False, arctic=False, dsa=None, large4=False, dots3=False, mhc=0)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -79,6 +79,12 @@ SPECS = {
     # rope base) have 2 heads, a latent of 48 and query heads of 24 + 8, the full layers 4
     # heads, a latent of 32, heads of 16 + 8 and an indexer; the rotated key RMS-normed, a
     # sigmoid gate a head before attn_output, sigmoid experts with a bias and a shared one.
+    "xing4_0": dict(mla=True, probs_b=True, gating=2, norm=True, scale=2.5, rope=8, mhc=4,
+                    extra={"hyper_connection.count": 4, "hyper_connection.sinkhorn_iterations": 20,
+                           "hyper_connection.epsilon": 1e-6, "rope.scaling.type": "yarn",
+                           "rope.scaling.factor": 64.0, "rope.scaling.original_context_length": 4096,
+                           "rope.scaling.yarn_beta_fast": 32.0, "rope.scaling.yarn_beta_slow": 1.0,
+                           "rope.scaling.yarn_log_multiplier": 0.1}),
     "dots3note": dict(mla=True, dots3=True, probs_b=True, gating=2, norm=True, scale=1.0, rope=8,
                       heads_arr=[4, 2, 2, 4], dsa=dict(nih=32, idim=64, top_k=4, types=[True, False, False, True]),
                       extra={"attention.sliding_window": 3, "rope.freq_base_swa": 5000.0,
@@ -423,6 +429,13 @@ def main():
             t(f"{p}.ffn_norm.weight", dim, one=True)
             if s["norm_bias"]:
                 t(f"{p}.ffn_norm.bias", dim, sd=0.1)
+        if s["mhc"]:
+            # Streams (mHC): read, write and mix weights from all streams at once.
+            hd_, md = s["mhc"] * dim, (2 + s["mhc"]) * s["mhc"]
+            for sub in ("attn", "ffn"):
+                t(f"{p}.hc_{sub}_fn.weight", md, hd_)
+                t(f"{p}.hc_{sub}_base.weight", md, sd=0.5)
+                t(f"{p}.hc_{sub}_scale.weight", 3, one=True)
         if s["vis"]:
             t(f"{p}.vis_attn_qkv.weight", nq + 2 * nk, dim)
             t(f"{p}.vis_attn_output.weight", dim, nq)
