@@ -27,7 +27,7 @@ routing, shared experts, ReLU experts (SmallThinker), weights before the experts
 GroveMoE's chunk experts; DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with
 `attn_kv_b` and the absorbed form with `attn_k_b` and `attn_v_b`. LFM2's short convolutions (`src/llm/lfm.ail`) and Qwen3-Next's gated
 delta net and gated attention (`src/llm/gdn.ail`) keep their state beside the KV cache and
-rewind with it, so prompt reuse and drafts work on them; prefix files refuse them for now.
+rewind with it, so prompt reuse, drafts and prefix files work on them.
 The vision-language decoders (`qwen2vl`, `qwen3vl`, `hunyuan_vl`) run as text decoders from
 their GGUF without the mmproj file: llama.cpp gives a text token the M-RoPE positions
 [p, p, p, 0], so the frequency pairs of the fourth section stay put and the others turn as plain
