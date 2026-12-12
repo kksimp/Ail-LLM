@@ -434,11 +434,16 @@ shares part of the first.
 The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
 and drafts work on them as on any model: LFM2 keeps each convolution's input of
 every position (a cut drops the later ones), Qwen3-Next the inputs of every position and a
-copy of each layer's state every 32 positions; a cut goes back to the copy at or before it
-and the next token replays the rest, so the numbers are those of a run that never rewound.
-The history costs memory beside the KV cache: 8 bytes a channel and position for each
-convolution layer (80 KiB a token on LFM2-350M, against 12 KiB of half-precision keys and
-values), and for Qwen3-Next 8 bytes a channel and position plus the copies of the state.
+few copies of each layer's state: at multiples of 32 positions, one for each power-of-two
+span back (about log2(n / 32) copies, as the state-space marks); a cut goes back to the copy
+at or before it and the next token replays the rest (at most about twice what was cut, plus
+32), so the numbers are those of a run that never rewound. The history costs memory beside
+the KV cache: 8 bytes a channel and position for each convolution layer (80 KiB a token on
+LFM2-350M, against 12 KiB of half-precision keys and values), and for Qwen3-Next 8 bytes a
+channel and position plus the copies of the state (Qwen3.5 0.8B: 2 MB a layer a copy; a
+2000-token prompt peaked at 5.8 GB with a copy every 32 positions, 3.5 GB now; 64 tokens
+after it with the default drafts, whose cuts each copied the list of copies, went past 13.6
+GB and were killed on a 16 GB box, and now decode at 21 tok/s in the same 3.5 GB).
 
 A fresh run and a run from a file give the same bits, and so does a file made on another
 machine: `./run.sh samebits` checks the file's own hash and the logits after loading it.
@@ -479,25 +484,23 @@ prompts (4 cloud cores) ends with a heap of 205 MB instead of 824 MB. A position
 
 ## An 8-bit KV cache, an opt-in mode (`--kv i8`)
 
-`--kv i8` (also `serve ... --kv i8` and `batch ... --kv i8`) keeps the values as 8-bit
-integers, and by default the keys in half precision, as the default cache does: a quarter
-less memory, and 13 of 14 test prompts give the f16 cache's tokens. `AIL_LLM_KV8=g16` makes
-the keys 8-bit too, in groups of 16 numbers: about half the memory of the f16 cache, with a
-larger change in the output (table below). The other forms stay selectable for measurement. Each number is rounded to half precision first, then a
+`--kv i8` (also `serve ... --kv i8` and `batch ... --kv i8`) keeps the KV cache in 8 bits. For
+heads of a multiple of 32 numbers (Qwen2, Llama, Gemma and most others) the default form is
+`q8_0`: keys and values in AIL's Q8_0 blocks, read by AIL's kernels, about half the memory of
+the f16 cache and close to its speed (tables below). For other head sizes the default is
+`kf16`: 8-bit values and half-precision keys, a quarter less memory, read by this
+repository's own loops, which are 2.5 to 8 times slower than the f16 cache. `AIL_LLM_KV8`
+picks another form; the others stay selectable for measurement. In the forms other than
+`q8_0`, each number is rounded to half precision first, then a
 run of them (see the forms) is scaled by its largest magnitude to -127..127 with one `f32`
 scale (`s = max|x| / 127`). Attention reads them with integer dots: the query head rounded
 to 16 bits by its largest magnitude, each score `(sq * sum of sk * dot(qi, ki) over the
 key's groups) * scale`; the softmax weights times each value scale, rounded to 16 bits per
 block of 16 positions, then one integer dot per output feature. Every rounding is stated in
-`src/llm/kv8.ail`: those loops define the numbers, and the kernels AIL is to provide
-(kksimp/ail#2148) must give the same bits. The speed comes with those kernels; the loops now
-give the memory and the quality line, and are slow: a 4,640-token prompt on the M2 (MLX
-1.5B, 2026-12-03) ran prompt / decode at 51.2 / 20.7 tok/s with the f16 cache (133.9 MB),
-7.1 / 2.5 with `kf16` (101.5 MB) and 3.6 / 1.3 with `g16` (76.4 MB). Use it only where the
-memory matters more than the time, until the kernels land.
+`src/llm/kv8.ail`: those loops define the numbers.
 
-The values always have one scale per position and KV head. The keys' form is chosen by
-`AIL_LLM_KV8` (read once at load; `kf16` when unset):
+Outside `q8_0` the values have one scale per position and KV head. The form is chosen by
+`AIL_LLM_KV8` (read once at load; when unset `q8_0` for heads of a multiple of 32, else `kf16`):
 
 | `AIL_LLM_KV8` | keys | bytes a position and layer | 1.5B shape (28 layers, 2 x 128) | 4,096 positions | 32,768 positions |
 |---|---|---|---|---|---|
@@ -507,9 +510,9 @@ The values always have one scale per position and KV head. The keys' form is cho
 | `g32` | i8, a scale per 32 numbers | `2 w + w / 8 + 4 n_kv` | 15.1 KiB | 63 MB | 506 MB |
 | `g16` | i8, a scale per 16 numbers | `2 w + w / 4 + 4 n_kv` | 16.0 KiB | 67 MB | 536 MB |
 | `g8` | i8, a scale per 8 numbers | `2 w + w / 2 + 4 n_kv` | 17.7 KiB | 74 MB | 595 MB |
-| `kf16` (default) | f16 (the f16 cache's keys) | `3 w + 4 n_kv` | 21.2 KiB | 89 MB | 712 MB |
+| `kf16` (default for other heads) | f16 (the f16 cache's keys) | `3 w + 4 n_kv` | 21.2 KiB | 89 MB | 712 MB |
 | `chan` | i8 after a fixed scale per channel | `2 w + 8 n_kv` | 14.4 KiB | 61 MB | 484 MB |
-| `q8_0` | keys and values in AIL's Q8_0 blocks | `17 w / 4` | 14.9 KiB | 62 MB | 499 MB |
+| `q8_0` (default for heads of a multiple of 32) | keys and values in AIL's Q8_0 blocks | `17 w / 4` | 14.9 KiB | 62 MB | 499 MB |
 
 `q8_0` stores keys and values alike in AIL's own Q8_0 blocks (32 numbers, one half-precision
 scale), and attention runs on AIL's kernels for them (`scores_q8_0`, `mix_q8_0`), not this
@@ -528,6 +531,43 @@ Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 
 Peak memory at 4,643 tokens: f16 688 MB, `kf16` 432 MB, `q8_0` 402 MB. In exact mode `q8_0`
 gave the f16 cache's tokens on 6 of 7 prompts (on one long prompt of another model, a
 different token from output token 18); `kf16` differed on another (the 1,222-token one, from output token 88).
+
+On the cloud box (4 x86-64 cores shared with other jobs, load average 3.5 to 7.5;
+2026-12-12, AIL 418e40c5), the 1.5B on the CPU in exact mode, a prompt of this repository's
+sources then 32 tokens (`kvcheck --long`): prompt / decode tok/s and peak resident memory
+(the mapped weights included). The 16k prompt ran only f16 and `q8_0`: `kf16`'s loops would
+take hours there.
+
+| file, prompt | f16 cache | `kf16` | `q8_0` |
+|---|---|---|---|
+| MLX 4-bit, 3,920 tokens | 16.5 / 6.1, 1,296 MB | 2.5 / 1.8, 1,214 MB | 15.8 / 5.3, 1,152 MB |
+| Q4_K_M GGUF, 3,920 tokens | 22.6 / 9.9, 1,420 MB | 2.8 / 2.1, 1,354 MB | 16.8 / 4.3, 1,281 MB |
+
+| MLX 4-bit, 17,356 tokens | f16 cache | `q8_0` |
+|---|---|---|
+| prompt / decode tok/s | 16.4 / 4.7 | 11.6 / 3.8 |
+| cache | 499 MB | 265 MB |
+| peak memory | 2,259 MB | 1,699 MB |
+
+At 17,356 tokens `q8_0` gave the f16 cache's first 27 output tokens of 32.
+
+Quality against the f16 cache on the same box (`./run.sh kvcheck MODEL -n 48 --variants
+q8_0,kf16`): the 3 check prompts and the 11 chat prompts, outputs identical, the chat set's
+KL divergence after the prompt (mean / largest), and the 3,920-token prompt's output tokens
+before the first difference (of 32):
+
+| file | form | check set | chat set | chat KL | long prompt |
+|---|---|---|---|---|---|
+| MLX 4-bit | `q8_0` | 3 of 3 | 9 of 11 | 0.0016 / 0.0088 | 0 |
+| MLX 4-bit | `kf16` | 3 of 3 | 11 of 11 | 0.00002 / 0.00004 | 0 |
+| Q4_K_M GGUF | `q8_0` | 2 of 3 | 9 of 11 | 0.0022 / 0.0090 | 11 |
+| Q4_K_M GGUF | `kf16` | 3 of 3 | 11 of 11 | 0.00004 / 0.00012 | all 32 |
+
+`q8_0` moves the output more than `kf16` (its keys are 8-bit too), by KL between `g32` and
+`g16` on the M2; `kf16` stays the closest 8-bit form but runs 3 to 8 times slower. On this
+x86-64 box `q8_0` reads the prompt at 71 to 96% of the f16 cache's speed and decodes at 44
+to 86% (the load moved between runs); on the M2 it was 78 to 90%. The default trades that
+for half the cache; `AIL_LLM_KV8=kf16` keeps the closest tokens.
 
 `w = n_kv * hd`. `chan` also keeps the first 16 positions' keys in half precision and `4 w`
 bytes of channel scales per layer, a fixed cost of under 0.5 MB for that shape. Its channel
@@ -549,14 +589,28 @@ or the cache would keep both forms and lose the memory.
 The mode changes the numbers, so it is a mode of its own, like the others: prefix files
 and memo files record it and the keys' form (flag 8, the form in bits 4 to 7). A prefix
 file made with `--kv i8` loads only with `--kv i8` and the same form, and one made without
-is refused by it, with a message naming the flag or the form. The GPU forms have no 8-bit
-cache: `--gpu-layers` runs its generic form with `--kv i8` (the cache stays the CPU's), and `--gpu-token`
-keeps its device cache in half precision (one line says so; the 8-bit cache is used where
-decoding falls back to the CPU). With `--kv` given, a run ends with a line
+is refused by it, with a message naming the flag or the form. Since the default became
+`q8_0` (2026-12-12), a prefix or memo file made with `--kv i8` and no `AIL_LLM_KV8` before
+then holds `kf16` and loads only with `AIL_LLM_KV8=kf16`.
+
+The GPU forms have no 8-bit cache: `--gpu-layers` runs its generic form with `--kv i8` (the
+cache stays the CPU's), and `--gpu-token` keeps its device cache in half precision (one line
+says so; the 8-bit cache is used where decoding falls back to the CPU). AIL has the device
+kernels for the `q8_0` form (`std.gpu.kv8`, std.gpu.56: a writer with `push_q8_0`'s bytes and
+one token's attention), but they are not wired in yet, for three reasons: the `--gpu-token
+std*` forms run `std.gpu.token`'s `Decoder` and `Prefiller`, which own their half-precision
+caches and take no other; the `--gpu-token f32` plans check themselves bit for bit against a
+CPU twin, and `std.gpu.kv8`'s attention is not the same bits as any CPU path (its sums are in
+the GPU's order); and the kernels are Metal only, with no C++ replay, so nothing could check
+them off a Mac. What it needs from AIL: a `q8_0` cache option in `std.gpu.token`'s decoder and
+prompt pass, and the kernels in the C++ replay (a follow-up to kksimp/ail#2148). In the cloud
+under lavapipe (`AIL_GPU=vulkan`), `--gpu-layers exact --gpu-head exact` with `--kv i8` (`q8_0`)
+gives the CPU's logits byte for byte on the samebits model (2026-12-12). With `--kv`
+given, a run ends with a line
 `kv cache: --kv MODE, N positions, B bytes` (the cache's blocks as held).
 
-`./run.sh kvcheck [MODEL_DIR] [-n N] [--variants kf16,g16,head,g32,g8,chan] [--long 4096,16384]`
-checks the forms (all by default, `kf16` first); without a model directory it uses the tiny samebits
+`./run.sh kvcheck [MODEL_DIR|FILE.gguf] [-n N] [--variants q8_0,kf16,g16,head,g32,g8,chan] [--long 4096,16384]`
+checks the forms (all by default, `q8_0` first); without a model it uses the tiny samebits
 model. For each form it compares a prompt fed in blocks with one fed a token at a time, a
 run from its prefix file, and a half-wrong draft with plain decoding (each must be the same
 bits), and checks that an f16 run and a run of another form refuse its prefix file. Then
@@ -587,7 +641,8 @@ kksimp/ail#2148, so these runs measure quality and memory, not speed.
 One scale over a head's 128 keys is too coarse for this model family, whose keys have a
 few large outlier channels; smaller groups help, and keeping the keys in half precision
 leaves only the values' rounding, which moves the logits about as much as the f16 cache
-itself does. Hence the default `kf16`, with `g16` the half-memory form.
+itself does. Hence `kf16` was the default until AIL's `q8_0` kernels made the half-memory
+form fast (2026-12-12, tables above); it stays the default for heads that `q8_0` does not fit.
 
 ## 8-bit activations, an opt-in mode (`--act 8`)
 
