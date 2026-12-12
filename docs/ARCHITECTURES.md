@@ -18,8 +18,7 @@ as a whole token on the GPU (see [On the GPU](#on-the-gpu)). The recurrent and h
 and Neural Engine options refuse other architectures with a note. The encoders (`embed`) and
 T5 put their Q8_0 and Q4_0 products on the GPU with `--gpu-layers exact`, the CPU's bits
 (below, [USAGE.md](USAGE.md#embeddings)). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
-Q8_0 on the integer kernels, TQ2_0 in place (`rows_tq2_0`), with Q5_0 and IQ4_NL matrices widened to Q8_0, TQ1_0
-to Q4_0, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M to Q6_K at load, value for value
+Q8_0 on the integer kernels, TQ2_0 in place (`rows_tq2_0`, TQ1_0 rewritten as TQ2_0 at load), with Q5_0 and IQ4_NL matrices widened to Q8_0, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M to Q6_K at load, value for value
 (a matrix with a super-block whose Q6_K scale would not be an exact half takes the Q8_0 copy below;
 `src/llm/iq.ail`; the codebooks in `src/llm/iq_grids.ail` are generated from ggml's
 `ggml-common.h` by `tools/gen_iq_grids.py`); Q5_0 and MXFP4 experts on AIL's `sums_q5_0` and `sums_mxfp4` (one token at
@@ -33,7 +32,7 @@ is about half llama.cpp's decode speed; kernels that read IQ2 in place are asked
 IQ4_XS keeps the same copy (`q` the IQ4_NL value of each nibble, `d * (ls - 32)` the scale of
 each 32). I-quant experts (3-D) widen or take the copy only while the file so widened stays within
 `AIL_LLM_WIDEN_MAX` MiB (4096 by default; the load's peak is about twice that), IQ3 and IQ1 ones
-to Q6_K first; ternary TQ1_0 experts (TQ2_0 ones with `AIL_LLM_TQ2=widen`) within the same limit become Q2_K (scales 1, `d`
+to Q6_K first; ternary TQ1_0 and TQ2_0 experts with `AIL_LLM_TQ2=widen` within the same limit become Q2_K (scales 1, `d`
 and `dmin` the block's scale: exact) and run on its kernels; past it they stay dequantized rows. Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
 routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
@@ -201,7 +200,7 @@ Layers of their own sizes (`src/llm/vheads.ail`): OpenELM's and DeciLM's per-lay
 `head_count` and `head_count_kv` arrays and per-layer `feed_forward_length`, every layer run
 with the most query heads any has (the KV heads repeated, the missing heads zeros, cut
 before the output projection). BitNet's ternary TQ2_0 matrices run in place on AIL's
-`rows_tq2_0`; TQ1_0 ones (`src/llm/bitnet.ail`) become Q4_0 at load, value for value, and run on its kernels; its `attn_sub_norm` and
+`rows_tq2_0`; TQ1_0 ones (`src/llm/bitnet.ail`) become TQ2_0 at load, value for value, and run there too; its `attn_sub_norm` and
 `ffn_sub_norm` come before the output and down projections. Nanbeige's
 `num_loops` (`src/llm/nanbeige.ail`) runs the layers again, the final norm between loops;
 Apertus's xIELU (`src/llm/apertus.ail`) takes its four numbers per layer from the file.
