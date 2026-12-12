@@ -20,11 +20,12 @@ T5 put their Q8_0 and Q4_0 products on the GPU with `--gpu-layers exact`, the CP
 (below, [USAGE.md](USAGE.md#embeddings)). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
 Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0, TQ1_0 and
 TQ2_0 to Q4_0, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M to Q6_K at load, value for value
+(a matrix with a super-block whose Q6_K scale would not be an exact half stays on dequantized rows)
 (`src/llm/iq.ail`; the codebooks in `src/llm/iq_grids.ail` are generated from ggml's
 `ggml-common.h` by `tools/gen_iq_grids.py`); F32, F16,
 BF16, Q4_1, Q5_1, IQ4_XS, MXFP4, Q5_0 and IQ4_NL experts by dequantized rows (kernels asked for in
 kksimp/ail#2270), and IQ2_XXS, IQ2_XS and IQ2_S the same way, each row dotted in AIL without a
-list (slow, about 25 times llama.cpp's time: kernels asked for in kksimp/ail#IQ2ISSUE). Mixtures of experts (`src/llm/moe.ail`) follow
+list (slow, about 25 times llama.cpp's time: kernels asked for in kksimp/ail#2583). Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
 routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
 GroveMoE's chunk experts; DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with
@@ -417,7 +418,10 @@ gguf-py, run against llama.cpp the same way.
 | Aya 23 8B | `command-r` | Q2_K, Q3_K, Q4_K, Q6_K | 10 equal on both; chat equal |
 | Gemma 3 270M it | `gemma3` | IQ4_NL, Q5_1, Q8_0 | all match; 32 equal on both; chat equal |
 | Gemma 3 270M it | `gemma3` | F16 | all match; equal |
-| Gemma 3 270M it | `gemma3` | UD-IQ2_XXS | refused: IQ3_S, by tensor name |
+| Gemma 3 270M it | `gemma3` | UD-IQ2_XXS, UD-IQ2_M, UD-IQ3_XXS (IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) | all match |
+| Qwen2.5 1.5B Instruct | `qwen2` | IQ2_M (IQ2_S, IQ3_S), IQ3_XS (IQ3_XXS, IQ3_S), IQ3_M | all match |
+| Qwen2.5 1.5B Instruct | `qwen2` | IQ3_S, IQ2_XXS, IQ1_M, each alone (`--pure`, imatrix), and llama.cpp's IQ1_M mix | all match (one near tie with the default cache) |
+| Qwen2.5 1.5B Instruct | `qwen2` | IQ1_S, IQ2_XS, IQ3_XXS each alone, and llama.cpp's IQ1_S mix | all match with `--kv f64`; the f16 cache parts on 1 to 3 prompts (these files are near noise: llama.cpp's own greedy tokens leave the reference at the first token) |
 | SmolLM3 3B | `smollm3` | Q4_K_M | 16 equal; 3 then a near tie (0.035); chat equal |
 | Ministral 3 3B Instruct 2512 | `mistral3` | Q4_K_M | 16 equal on both; chat equal |
 | AFM 4.5B | `arcee` | Q2_K mix | 2 equal, then a near tie (0.096); apart at once on the other (0.05, flat logits); a tiny YaRN x20 `arcee` file equals llama.cpp; chat equal |
