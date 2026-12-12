@@ -566,9 +566,9 @@ a tiny random one. The windows of LFM3 (256) and Spark-X 2.5 (512) are past thes
 | PaddleOCR-VL 1.6 | `paddleocr` | BF16 | all match; 32 tokens equal on both prompts |
 | K2-Horizon 3.7B (IFM) | `k2-horizon` | Q4_K_M | all match; 32 tokens equal on both prompts |
 | PLaMo 3 Translate 0.8B (pfnet) | `plamo3` | Q4_K_M | all match; tokenizer 60 of 60 texts equal `llama-tokenize`; English to Japanese and Japanese to English translations equal llama.cpp's to the end token; on "def fibonacci(n):" (which it only repeats) llama.cpp leaves the reference at token 5 (margin 0.50), ail-llm equals the reference |
-| Domyn-Edge SFT 3.9B | `domynedge` | Q4_K_M | DOMYN_RESULT |
-| Limite 1B base (paradigma-inc) | `limite` | Q4_K_M | LIMITE_RESULT |
-| Qwen3.5 0.8B (unsloth, `ssm_beta` and `ssm_alpha` apart) | `qwen35` | Q8_0 | Q35_RESULT |
+| Domyn-Edge SFT 3.9B | `domynedge` | Q4_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal on both prompts (which it only repeats) and 40 on a chat prompt |
+| Limite 1B base (paradigma-inc) | `limite` | Q4_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal on both prompts |
+| Qwen3.5 0.8B (unsloth, `ssm_beta` and `ssm_alpha` apart) | `qwen35` | Q8_0 | all match; 32 tokens equal on both prompts (it failed to load before: `attn_qkv` of 6144 rows) |
 
 ### CPU decode of the newer architectures
 
