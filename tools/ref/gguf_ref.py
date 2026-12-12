@@ -343,7 +343,8 @@ class GModel(Model):
             self.theta *= g("rope.scaling.alpha") ** (self.hd / (self.hd - 2))
         gemma = arch in ("gemma", "gemma2", "gemma3")
         # GLM 4 rotates pairs too, unless the file has M-RoPE sections (rows in NeoX order).
-        self.rope_norm = arch in ROPE_NORM or (arch == "glm4" and "glm4.rope.dimension_sections" not in meta)
+        self.rope_norm = arch in ROPE_NORM or (arch in ("glm4", "bailingmoe3")
+                                               and f"{arch}.rope.dimension_sections" not in meta)
         self.gelu = gemma or arch == "spark2_5"
         self.emb_scale = float(np.sqrt(self.dim)) if gemma or arch == "afmoe" else g("embedding_scale", 1.0)
         scale = g("attention.scale", 0.0)
@@ -591,8 +592,11 @@ class GModel(Model):
                                     for c in "qkv"])
                 L["gdn"] = {"kda": True, "q": get(f"{p}.attn_q.weight"), "k": get(f"{p}.attn_k.weight"),
                             "v": get(f"{p}.attn_v.weight"), "fa": get(f"{p}.ssm_f_a.weight"),
-                            "fb": get(f"{p}.ssm_f_b.weight"), "ga": get(f"{p}.ssm_g_a.weight"),
-                            "gb": get(f"{p}.ssm_g_b.weight"), "beta": get(f"{p}.ssm_beta.weight"),
+                            "fb": opt(f"{p}.ssm_f_b.weight"), "ga": get(f"{p}.ssm_g_a.weight"),
+                            "gb": opt(f"{p}.ssm_g_b.weight"), "beta": get(f"{p}.ssm_beta.weight"),
+                            # Ling 3's safe gate: lb * sigmoid((f + dt) * A), lb < 0.
+                            "lb": 0.0 if meta.get(f"{arch}.kda.safe_gate", 1) == 0
+                            else float(g("kda.gate_lower_bound", 0.0)),
                             "out": get(f"{p}.attn_output.weight"), "w": w,
                             "dt": opt(f"{p}.ssm_dt.bias"), "a": opt(f"{p}.ssm_a").reshape(-1),
                             "norm": opt(f"{p}.ssm_norm.weight"), "tiled": False,
@@ -942,10 +946,13 @@ class GModel(Model):
         if kda:
             # Kimi Linear: g = softplus(f_b(f_a(h)) + dt) * A a key feature, beta = sigmoid(ssm_beta(h)).
             mixed = np.concatenate([G["q"] @ h, G["k"] @ h, G["v"] @ h])
-            z = G["gb"] @ (G["ga"] @ h)
-            x = G["fb"] @ (G["fa"] @ h) + G["dt"]
-            gate = (np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))).reshape(nv, hk)
-                    * G["a"][:, None])
+            z = G["ga"] @ h if G["gb"] is None else G["gb"] @ (G["ga"] @ h)
+            x = (G["fa"] @ h if G["fb"] is None else G["fb"] @ (G["fa"] @ h)) + G["dt"]
+            if G["lb"] != 0.0:
+                gate = G["lb"] / (1.0 + np.exp(-x.reshape(nv, hk) * G["a"][:, None]))
+            else:
+                gate = (np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))).reshape(nv, hk)
+                        * G["a"][:, None])
             beta = 1.0 / (1.0 + np.exp(-(G["beta"] @ h)))
         elif G["tiled"]:
             # Qwen 3.5 (ssm_beta_alpha): every head's b, then every head's a.
