@@ -702,7 +702,7 @@ the fewest rounds of the most heads (`step_heads`), so 4 threads take 3 heads a 
 size on the pool and checks they give the same bits. 1.5B Q4_K_M, 4 cloud x86 threads, a
 layer: 1,024 positions 221 us by one head a task, 171 by three; 32,768 positions 7,023 and
 5,772 us. Decode `--act 8` after a 4,520-token prompt: 11.7-12.4 tok/s by one head, 13.0
-by three, the same logits.
+by three; after 19,025 tokens 4.35-4.52 and 5.43-5.46; the same logits.
 
 ## GGUF files
 
