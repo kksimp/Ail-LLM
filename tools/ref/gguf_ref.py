@@ -1494,6 +1494,9 @@ def main():
     elif arch == "graniteswitch":
         from gsw_ref import GswModel
         m = GswModel(path)
+    elif arch == "raon1":
+        from raon_ref import RaonModel
+        m = RaonModel(path)
     elif arch == "xing4_0":
         from xing_ref import XingModel
         m = XingModel(path)
