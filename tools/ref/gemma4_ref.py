@@ -1,7 +1,9 @@
 """Gemma 4's dense decoders in float64, as llama.cpp's gemma4 graph computes them
 (src/models/gemma4.cpp): heads of their own width in the sliding-window and global layers,
 q, k and v norms, unscaled attention, GeGLU, the per-layer inputs, the output scale and the
-shared keys and values of the last layers. The reference for src/llm/gemma4.ail."""
+shared keys and values of the last layers. The reference for src/llm/gemma4.ail. Other decoders whose
+window layers have heads of their own width (Domyn-Edge) run here too: their own activation, the scale
+1 / sqrt of each layer's width, rotation only where rope_on says, values without a norm."""
 import numpy as np
 
 from gguf_ref import GModel, dequant, dequant_rows, read_gguf
@@ -16,13 +18,15 @@ class G4Model(GModel):
         super().__init__(path)
         data, meta, t = read_gguf(path)
         self.data, self.t = data, t
-        g = lambda k, d=None: meta.get(f"gemma4.{k}", d)
+        arch = meta["general.architecture"]
+        self.g4 = arch == "gemma4"
+        g = lambda k, d=None: meta.get(f"{arch}.{k}", d)
         f64 = lambda name: dequant(data, t[name]).astype(np.float64)
         get = lambda name: self.cached(path, data, t[name])
         self.hd_full = g("attention.key_length")
         self.hd_swa = g("attention.key_length_swa", self.hd_full)
         nr = g("rope.dimension_count_swa", self.hd_swa)
-        self.inv_g4swa = 1.0 / (g("rope.freq_base_swa", 10000.0) ** (np.arange(nr // 2, dtype=np.float64) * 2.0 / nr))
+        self.inv_g4swa = 1.0 / (g("rope.freq_base_swa", 10000.0 if self.g4 else g("rope.freq_base", 10000.0)) ** (np.arange(nr // 2, dtype=np.float64) * 2.0 / nr))
         self.kv_from = self.n_layers - g("attention.shared_kv_layers", 0)
         self.has_pl = "per_layer_token_embd.weight" in t
         if self.has_pl:
@@ -52,7 +56,8 @@ class G4Model(GModel):
 
     def step(self, tok, pos):
         dim = self.dim
-        x = dequant_rows(self.data, self.t["token_embd.weight"], tok, tok + 1)[0].astype(np.float64) * np.sqrt(dim)
+        x = dequant_rows(self.data, self.t["token_embd.weight"], tok, tok + 1)[0].astype(np.float64)
+        x = x * np.sqrt(dim) if self.g4 else x * self.emb_scale
         if self.has_pl:
             pl = self.pl
             row = dequant_rows(self.data, self.t["per_layer_token_embd.weight"], tok, tok + 1)[0].astype(np.float64)
@@ -65,11 +70,12 @@ class G4Model(GModel):
             hd = self.hd_swa if swa else self.hd_full
             inv = self.inv_g4swa if swa else self.inv
             h = self.rms(x, L["ln1"])
-            q = self.rope(self.heads(L["q_proj"] @ h, self.n_heads, hd, L["qn"]), pos, inv)
+            rot = (lambda v: self.rope(v, pos, inv)) if self.rope_on[i] else (lambda v: v)
+            q = rot(self.heads(L["q_proj"] @ h, self.n_heads, hd, L["qn"]))
             src = i if i < self.kv_from else self.kv_from - (2 if swa else 1)
             if src == i:
-                k = self.rope(self.heads(L["k_proj"] @ h, self.n_kv, hd, L["kn"]), pos, inv)
-                v = self.heads(L["v_proj"] @ h, self.n_kv, hd, None)
+                k = rot(self.heads(L["k_proj"] @ h, self.n_kv, hd, L["kn"]))
+                v = self.heads(L["v_proj"] @ h, self.n_kv, hd, None) if self.g4 else (L["v_proj"] @ h).reshape(self.n_kv, hd)
                 self.k[i].append(k)
                 self.v[i].append(v)
             K, V = np.stack(self.k[src]), np.stack(self.v[src])
@@ -78,12 +84,15 @@ class G4Model(GModel):
             out = np.empty((self.n_heads, hd))
             for hh in range(self.n_heads):
                 kv = hh // rep
-                sc = K[start:, kv, :] @ q[hh]
+                sc = (K[start:, kv, :] @ q[hh]) * (1.0 if self.g4 else 1.0 / np.sqrt(hd))
                 sc = np.exp(sc - sc.max())
                 out[hh] = (sc / sc.sum()) @ V[start:, kv, :]
-            ao = self.rms(L["o_proj"] @ out.reshape(-1), L["post1"]) + x
+            post = lambda v, w: self.rms(v, w) if w is not None else v
+            ao = post(L["o_proj"] @ out.reshape(-1), L["post1"]) + x
             h2 = self.rms(ao, L["ln2"])
-            y = self.rms(L["down_proj"] @ (gelu(L["gate_proj"] @ h2) * (L["up_proj"] @ h2)), L["post2"]) + ao
+            gt = L["gate_proj"] @ h2
+            act = gelu(gt) if self.gelu else gt / (1.0 + np.exp(-gt))
+            y = post(L["down_proj"] @ (act * (L["up_proj"] @ h2)), L["post2"]) + ao
             if self.has_pl:
                 gp = gelu(G["inp_gate"] @ y) * pli[i]
                 y = y + self.rms(G["proj"] @ gp, G["post_norm"])
