@@ -42,6 +42,13 @@
 # fused kernels run them: read weights without the epsilon, and the mix
 # read the other way round (`G5.xt`).
 #
+# Raon-1 (`raon1`, src/models/raon1-mini.cpp) is GLM-5.3-Flash's layers
+# (its delta attention with a write gate, gdn.ail `Kda.rda`; latent norms
+# with `attention.latent_norm_rms_epsilon`) in streams whose mix is a chart
+# of doubly stochastic matrices, not a Sinkhorn (`G5.ra`, `g5_chart`): read
+# and write weights `sigmoid` and `magnitude * sigmoid`, and the MLPs and
+# experts SiTU (kimik3.ail).
+#
 # A token runs alone (`g5_step`).
 
 pub struct G5Layer
@@ -84,6 +91,10 @@ pub struct G5
     ## Xing 4.0's streams: read weights without the epsilon, and the mix
     ## read the other way round (`mix[src + dst * hc]` of the Sinkhorn).
     xt bool = false
+    ## Raon-1's streams and SiTU (`activation.situ_beta`, `_linear_beta`).
+    ra bool = false
+    beta float = 1.0
+    lbeta float = 0.0
 
 ## The read of streams `xs` by map `mp`, `base`, `sc`: the weighted sum the
 ## sublayer reads, then each stream's write weight, then the mix
@@ -112,18 +123,105 @@ fn g5_mix(
     hc := g5.hc
     flat := xs.flatten()
     ones := [1.0 for _i in 0..flat.len()]
-    mx := matvec(m.d, mp, m.bf, rms(flat, ones, m.cfg.eps))
-    reps := if g5.xt then 0.0 else g5.heps
+    mx := matvec(m.d, mp, m.bf, rms(flat, ones, if g5.ra then g5.heps else m.cfg.eps))
+    reps := if g5.xt or g5.ra then 0.0 else g5.heps
     pre := [sigmoid(mx[h] * sc[0] + base[h]) + reps for h in 0..hc]
     post := [g5.mag * sigmoid(mx[hc + h] * sc[1] + base[hc + h]) + g5.peps for h in 0..hc]
     mut mix := List[float]()
-    if g5.comb
+    if g5.ra
+        mix = g5_chart(
+            [mx[2 * hc + j] * sc[2] + base[2 * hc + j] for j in 0..(hc - 1) * (hc - 1)],
+            hc,
+            sc[3],
+        )
+    elif g5.comb
         raw := [mx[2 * hc + j] * sc[2] + base[2 * hc + j] for j in 0..hc * hc]
         mix = g5_sinkhorn(raw, hc, g5.iters, g5.heps)
         if g5.xt
             sk := mix
             mix = [sk[j / hc + (j % hc) * hc] for j in 0..hc * hc]
     (pre, post, mix)
+
+## Raon-1's mix (`mix[dst + src * hc]`) from the `(hc - 1)^2` chart
+## coordinates `z` (`Z[r][c]` at `r + c * (hc - 1)`) and the mix's step
+## logit `eta`: `E = H Z H^T` with H the Helmert basis, `B = I / 2 +
+## 1 / (2 hc)`, `rho = 1 + max(0, max(-E / B))`, and `C = I + sigmoid(eta)
+## (B + E / rho - I)`; `mix[dst + src * hc]` is `C[src][dst]`.
+fn g5_chart(z List[float], hc int, eta float) List[float]
+    nm := hc - 1
+    hm := [
+        (if i <= j then 1.0 elif i == j + 1 then -(j + 1).to_float() else 0.0) / ((j + 1) * (j + 2))
+            .to_float()
+            .sqrt()
+        for i in 0..hc
+        for j in 0..nm
+    ]
+    # H Z (hc by nm), then (H Z) H^T.
+    mut a := [0.0 for _x in 0..hc * nm]
+    for i in 0..hc
+        for c in 0..nm
+            mut sum := 0.0
+            for k in 0..nm
+                sum += hm[i * nm + k] * z[k + c * nm]
+            a[i * nm + c] = sum
+    mut e := [0.0 for _x in 0..hc * hc]
+    for i in 0..hc
+        for j in 0..hc
+            mut sum := 0.0
+            for k in 0..nm
+                sum += a[i * nm + k] * hm[j * nm + k]
+            e[i * hc + j] = sum
+    mut worst := 0.0
+    for i in 0..hc
+        for j in 0..hc
+            b := (if i == j then 0.5 else 0.0) + 0.5 / hc.to_float()
+            r := -e[i * hc + j] / b
+            if r > worst
+                worst = r
+    rho := 1.0 + worst
+    gm := sigmoid(eta)
+    mut out := List[float]()
+    for i in 0..hc
+        for j in 0..hc
+            id := if i == j then 1.0 else 0.0
+            b := id * 0.5 + 0.5 / hc.to_float()
+            out.push(id + gm * (b + e[i * hc + j] / rho - id))
+    out
+
+## SiTU of gate `g` and up `u` (`G5.beta`, `lbeta`; kimik3.ail's).
+fn g5_situ(g5 G5, g List[float], u List[float]) List[float]
+    b := g5.beta
+    lb := g5.lbeta
+    [
+        b * (g[i] / b).tanh() * sigmoid(g[i]) * (if lb > 0.0 then lb * (u[i] / lb).tanh() else u[i])
+        for i in 0..g.len()
+    ]
+
+## Raon-1's MLP of normed input `h`: SiTU, the experts at full width and
+## the shared expert beside them where the layer has a router.
+fn g5_situ_mlp(m Model, g5 G5, l Layer, h List[float]) List[float]
+    if l.moe == none
+        gu0 := matvecs(m.d, [l.gate, l.up], m.bf, h)
+        return matvec(m.d, l.down, m.bf, g5_situ(g5, gu0[0], gu0[1]))
+    mo := l.moe else unreachable("raon1: no experts")
+    ids, wts := moe_pick(mo, router_logits(m, mo.router, h))
+    mut ms := List[QLin]()
+    for e in ids
+        ms.push(expert_gate(mo, e))
+        ms.push(expert_up(mo, e))
+    gu := matvecs(m.d, ms, m.bf, h)
+    mut out := [0.0 for _i in 0..mo.dim]
+    for j in 0..ids.len()
+        y := matvec(m.d, expert_down(mo, ids[j]), m.bf, g5_situ(g5, gu[2 * j], gu[2 * j + 1]))
+        wj := wts[j]
+        for i in 0..mo.dim
+            out[i] += y[i] * wj
+    if mo.sh.len() == 3
+        sg := matvecs(m.d, [mo.sh[0], mo.sh[1]], m.bf, h)
+        s := matvec(m.d, mo.sh[2], m.bf, g5_situ(g5, sg[0], sg[1]))
+        for i in 0..out.len()
+            out[i] += s[i]
+    out
 
 ## The sum of streams `xs` weighted by `w`.
 fn g5_read(xs List[List[float]], w List[float], dim int) List[float]
@@ -214,7 +312,9 @@ fn g5_step(m Model, g5 G5, mut c Cache, tok int) List[float]
         cur2, post2, mix2 := g5_pre(m, g5, gl.ffn, gl.fb, gl.fsc, xs)
         h2 := rms(cur2, l.ln2, eps)
         mut f := List[float]()
-        if l.moe == none and gl.lim > 0.0
+        if g5.ra
+            f = g5_situ_mlp(m, g5, l, h2)
+        elif l.moe == none and gl.lim > 0.0
             gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
             f = matvec(m.d, l.down, m.bf, g5_swiglu(gu[0], gu[1], gl.lim))
         else
@@ -362,12 +462,14 @@ fn gload_g5(d bytes, g Gguf, arch str, n_layers int) G5 ! Fail
     ihc := arch == "hy_v4" or arch == "hy_v4_flash"
     # Xing 4.0's attention reads every position: no pools.
     xt := arch == "xing4_0"
-    kp := if ihc or xt then 0 else meta_int(g, "{arch}.attention.indexer.kpool")?
-    if not ihc and not xt and kp < 2
+    # Raon-1's attention reads every position, its streams mix by a chart.
+    ra := arch == "raon1"
+    kp := if ihc or xt or ra then 0 else meta_int(g, "{arch}.attention.indexer.kpool")?
+    if not ihc and not xt and not ra and kp < 2
         return Fail(msg: "{arch}.attention.indexer.kpool: {kp}, expected 2 or more")
     tk := "{arch}.attention.indexer.kpool_select_tail"
     tail := if v := g.meta.get(tk) then v.i != 0 else false
-    if not ihc and not xt and not tail
+    if not ihc and not xt and not ra and not tail
         return Fail(msg: "{arch}: pools without the filling pool (kpool_select_tail false) are not supported yet")
     heps := meta_float(g, "{arch}.hyper_connection.epsilon", 0.000001)
     mut ls := List[G5Layer]()
@@ -388,7 +490,7 @@ fn gload_g5(d bytes, g Gguf, arch str, n_layers int) G5 ! Fail
     G5(
         layers: ls,
         hc: hc,
-        iters: if ihc then 0 else meta_int(g, "{arch}.hyper_connection.sinkhorn_iterations")?,
+        iters: if ihc or ra then 0 else meta_int(g, "{arch}.hyper_connection.sinkhorn_iterations")?,
         heps: heps,
         comb: not ihc,
         mag: meta_float(g, "{arch}.hyper_connection.magnitude", 2.0),
@@ -400,4 +502,7 @@ fn gload_g5(d bytes, g Gguf, arch str, n_layers int) G5 ! Fail
         tail: tail,
         hf: if arch == "hy_v4_flash" then gload_hy4f(d, g, arch, n_layers)? else none,
         xt: xt,
+        ra: ra,
+        beta: meta_float(g, "{arch}.activation.situ_beta", 1.0),
+        lbeta: meta_float(g, "{arch}.activation.situ_linear_beta", 0.0),
     )

@@ -49,6 +49,13 @@ pub struct Kda
     ## Kimi K3's sign: `lb * sigmoid(-(f + dt) * a)` (its `ssm_a` is
     ## `-exp(A_log)`, as Kimi Linear's).
     neg bool = false
+    ## Raon-1's write gate (`ssm_rda`, one a head): each head's values after
+    ## the convolution times `exp(softplus(-b) - softplus(-(b + d)))` of its
+    ## rate's logit `b` and this `d`; `none` for none.
+    rda QLin? = none
+    ## Raon-1's decay without a lower bound: `-softplus(-(f + dt) * a)`, not
+    ## Kimi Linear's `softplus(f + dt) * a`.
+    spa bool = false
 
 pub struct Gdn
     ## The convolution's taps, `dc` a channel (`conv` channels: queries, keys,
@@ -100,6 +107,8 @@ fn gdn_set_act8(g Gdn, on bool) Gdn
             k.fb = act8_of(fb, on)
         if gb := k0.gb
             k.gb = act8_of(gb, on)
+        if rd := k0.rda
+            k.rda = act8_of(rd, on)
         out.kda = k
     out
 
@@ -173,7 +182,7 @@ fn new_gdn_state(l Layer) GdnState
         n: 0,
         ck: [],
         w: gdn_conv(g),
-        nv2: gdn_gates(g) + g.nv,
+        nv2: gdn_gbw(g),
         cols: g.hv,
     )
 
@@ -197,6 +206,23 @@ fn gdn_copy(st ref GdnState) ref GdnState
 ## The gates a position: one a value head, KDA's one a key feature of each.
 fn gdn_gates(g Gdn) int
     if g.kda != none then g.nv * g.hk else g.nv
+
+## Whether `g` scales its values (Raon-1's write gate, `Kda.rda`).
+fn gdn_rda(g Gdn) bool
+    if kd := g.kda then kd.rda != none else false
+
+## The numbers a position of `GdnState.gb`: the gates, the rates, and the
+## value scales where `gdn_rda`.
+fn gdn_gbw(g Gdn) int
+    gdn_gates(g) + (if gdn_rda(g) then 2 * g.nv else g.nv)
+
+## The value channels of `c` (after the queries' and keys' `kd`) times
+## their heads' scales `vs`, `hv` a head.
+fn gdn_vscale(mut c List[float], vs List[float], kd int, hv int)
+    for h in 0..vs.len()
+        f := vs[h]
+        for j in 0..hv
+            c[2 * kd + h * hv + j] = c[2 * kd + h * hv + j] * f
 
 ## Cuts every layer's histories back to `n` positions and its state back
 ## to the last copy at or before them (`truncate`); `gdn_catch_up` replays
@@ -395,13 +421,15 @@ fn gdn_taps(w List[float], dc int) List[float]
 ## convolved in the history, its `g` and `beta` in `st.gb`), and the heads'
 ## outputs `M q / sqrt(hv)`.
 fn gdn_advance(g Gdn, st ref GdnState, t int, eps float) List[float]
-    c := gdn_conv_at(g, st, t)
+    mut c := gdn_conv_at(g, st, t)
     kd := g.nk * g.hk
     r := g.nv / g.nk
     scale := 1.0 / g.hv.to_float().sqrt()
     ng := gdn_gates(g)
     kda := g.kda != none
-    at := (t - st.h0) * (ng + g.nv)
+    at := (t - st.h0) * gdn_gbw(g)
+    if gdn_rda(g)
+        gdn_vscale(mut c, st.gb[at + ng + g.nv..at + ng + 2 * g.nv], kd, g.hv)
     ge := [st.gb[at + x].exp() for x in 0..ng]
     le := if g.l2 > 0.0 then g.l2 else eps
     qs := [l2n(c[h * g.hk..(h + 1) * g.hk], le) for h in 0..g.nk]
@@ -573,11 +601,19 @@ fn gdn_gb(g Gdn, ba List[float]) List[float]
         lb := if kd := g.kda then kd.lb else 0.0
         # Kimi K3's sign (`Kda.neg`); times 1.0 the same bits.
         sg := if kd := g.kda then (if kd.neg then -1.0 else 1.0) else 1.0
+        spa := if kd := g.kda then kd.spa else false
         gs = if lb != 0.0 then [
             lb / (1.0 + (-(ba[c] + g.dt[c]) * g.a[c / g.hk] * sg).exp())
             for c in 0..ng
         ] else [softplus1(ba[c] + g.dt[c]) * g.a[c / g.hk] for c in 0..ng]
+        if spa and lb == 0.0
+            gs = [-softplus1(-(ba[c] + g.dt[c]) * g.a[c / g.hk]) for c in 0..ng]
         bs = [1.0 / (1.0 + (-ba[ng + h]).exp()) for h in 0..g.nv]
+        if gdn_rda(g)
+            # The values' scales after the rates (`Kda.rda`).
+            for h in 0..g.nv
+                b := ba[ng + h]
+                bs.push((softplus1(-b) - softplus1(-(b + ba[ng + g.nv + h]))).exp())
     for h in 0..(if kda then 0 else g.nv)
         gi := h / r
         j := h % r
@@ -624,8 +660,11 @@ fn gdn_run(g Gdn, ps List[List[List[float]]], st ref GdnState, eps float) List[L
         st.hist.extend(ps[t][0])
         st.gb.extend(gbs[t])
     parts := gdn_conv_parts(g, mut st.hist, t0 - st.h0, nt)
-    cs := [gdn_join(parts, t) par for t in 0..nt]
+    mut cs := [gdn_join(parts, t) par for t in 0..nt]
     kd := g.nk * g.hk
+    if gdn_rda(g)
+        for t in 0..nt
+            gdn_vscale(mut cs[t], gbs[t][gdn_gates(g) + g.nv..], kd, g.hv)
     scale := 1.0 / g.hv.to_float().sqrt()
     ng := gdn_gates(g)
     kda := g.kda != none
@@ -640,7 +679,7 @@ fn gdn_run(g Gdn, ps List[List[List[float]]], st ref GdnState, eps float) List[L
             cks.push(t)
     # Each token's rates, `nv` a token (read here: the heads below run
     # with the state lent out of `st`).
-    bs := [st.gb[(t0 - st.h0 + t) * (ng + g.nv) + ng + h] for t in 0..nt for h in 0..g.nv]
+    bs := [st.gb[(t0 - st.h0 + t) * gdn_gbw(g) + ng + h] for t in 0..nt for h in 0..g.nv]
     os, cps := gdn_run_heads(g, mut st.s, qs, ks, cs, ges, bs, scale, cks)
     for i in 0..cks.len()
         gdn_keep(st, [cp[i] for cp in cps], t0 + cks[i] + 1, g.dc - 1)
@@ -897,9 +936,14 @@ fn gdn_col2(mut s List[float], mut o List[float], b int, dl List[float], ki floa
 ## `z` the output gate's `g_b(g_a(h))`, `ba` the decay's `f_b(f_a(h))` then
 ## `ssm_beta(h)`.
 fn kda_p(m Model, kd Kda, qkv List[List[float]], h List[float]) List[List[float]]
-    first := matvecs(m.d, [kd.fa, kd.ga, kd.beta], m.bf, h)
+    mut ws := [kd.fa, kd.ga, kd.beta]
+    if rd := kd.rda
+        ws.push(rd)
+    first := matvecs(m.d, ws, m.bf, h)
     mut ba := if fb := kd.fb then matvec(m.d, fb, m.bf, first[0]) else first[0]
     ba.extend(first[2])
+    if kd.rda != none
+        ba.extend(first[3])
     z := if gb := kd.gb then matvec(m.d, gb, m.bf, first[1]) else first[1]
     [qkv.flatten(), z, ba]
 
@@ -1059,10 +1103,12 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
                 "{arch}.kda.gate_lower_bound",
                 0.0,
             ),
-            neg: arch == "kimi-k3" or arch == "kimi-k31" or arch == "glm5-next",
+            neg: arch == "kimi-k3" or arch == "kimi-k31" or arch == "glm5-next" or arch == "raon1",
+            rda: if g.tensors.contains("{p}.ssm_rda.weight") then glin(d, g, "{p}.ssm_rda")? else none,
+            spa: arch == "raon1",
         ),
-        # llama.cpp's GLM-5.3-Flash graph norms them with 1e-6.
-        l2: if arch == "glm5-next" then 0.000001 else 0.0,
+        # llama.cpp's GLM-5.3-Flash and Raon-1 graphs norm them with 1e-6.
+        l2: if arch == "glm5-next" or arch == "raon1" then 0.000001 else 0.0,
     )
 
 ## A cut state (`gdn_truncate`) replays to the numbers of a run that never
