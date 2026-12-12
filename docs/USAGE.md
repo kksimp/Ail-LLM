@@ -66,8 +66,8 @@ then the fold of each row in binary64 with the CPU's expression: on the device (
 `std.gpu.decode`) for 4-bit MLX, Q4_0 and Q8_0, and Q4_K, Q5_K and Q2_K with `--act 8`; on the
 CPU from the integer sums read back for the K formats in the exact mode and Q6_K and Q3_K. So
 the hidden states and logits are the CPU's bit for bit, in both activation modes. IQ4_NL, IQ4_XS,
-Q5_0 and the ternary TQ formats run there too, as the Q8_0 or Q4_0 they are widened to at
-load, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M as the Q6_K they are widened to. F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
+Q5_0 and TQ1_0 run there too, as the Q8_0 or Q4_0 they are widened to at load (TQ2_0 with
+`AIL_LLM_TQ2=widen`, below), and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M as the Q6_K they are widened to. F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
 this program's own (`FL_MSL`): each row is AIL's `dot` (and `dot_f16_le`), the CPU's product of
 those formats, in software binary64 on the device, its 16 partial sums, their halvings and the
 last columns in the CPU's order, each weight widened exactly from its bits. Q4_1, Q5_1 and MXFP4
@@ -1011,15 +1011,29 @@ scales (`qmoe_rows`): with one plane (`--act 8`) the fused `rows_q5_0` and `rows
 three planes the sums of each plane and the fold in AIL, the terms of the kernels' contract.
 Their several-token form runs AIL's definitions, so a pass's tokens take these one at a time.
 
-Ternary TQ2_0 and TQ1_0 experts (Maple) are widened at load to Q2_K, value for value: each
-block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
+Ternary TQ2_0 matrices and experts (BitNet b1.58, Maple) run in place on AIL's `rows_tq2_0`
+and `sums_tq2_0` (type.bytes.75): a block's sum is the exact `sum((q - 1) * x)` of its 2-bit
+codes against the packed inputs, folded with its half `d` as `qmoe_rows` folds Q5_0's, 66 bytes
+a 256 weights, nothing widened, the file mapped as it is. Several tokens, and the exact mode's
+three planes, are lanes of one call (AIL's lanes kernel decodes a block's codes once for them all).
+On the cloud box (4 x86 cores) against the widening, prompt and decode in tokens/s: BitNet b1.58
+2B `--act 8` 7.3 -> 15.7 and 4.3 -> 9.4-11.0, exact 6.4-6.8 -> 6.8-7.5 and 3.2-4.3 -> 4.5-5.3,
+load 10.7 s -> 0.02 s; OLMoE requantized to TQ2_0 `--act 8` 26.5 -> 37.4 and 11.4 -> 25.9, exact
+14.7 -> 16.1-18.5 and 6.2 -> 8.9-10.4; Maple's preview decodes at 24 tokens/s. The logits differ
+from the widened forms' by float rounding only (the same sums, scaled in another order).
+`AIL_LLM_TQ2=widen` widens them at load as before (Q4_0, experts Q2_K), for the GPU options,
+whose kernels take only the widened forms.
+
+TQ1_0 experts, and TQ2_0 ones under `AIL_LLM_TQ2=widen`, are widened at load to Q2_K, value for
+value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
 and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
 the TQ weight `d * (q - 1)` exactly and the experts run on the Q2_K kernels, a pass's tokens
 together. That costs 84 bytes a 256 weights (TQ2_0 is 66, TQ1_0 54), so it happens only while
 the widened file stays within `AIL_LLM_WIDEN_MAX` MiB (4096 by default, the load's peak about
 twice that); past it the experts stay dequantized rows, about a hundred times slower. Maple's
 preview file needs `AIL_LLM_WIDEN_MAX=8000`, which fits a 32 GB machine, or the widening cache
-below. The TQ2_0 rows above are the OLMoE file requantized to TQ2_0 (`tools/check.py` all match).
+below. The TQ2_0 rows above are the OLMoE file requantized to TQ2_0, widened (`tools/check.py` all
+match, in place too).
 
 `AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` instead of memory, for any file that
 widens: the tensors are written 16 at a time and the file is mapped, so the load never holds
