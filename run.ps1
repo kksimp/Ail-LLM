@@ -38,8 +38,9 @@ if ($argv.Count -gt 0 -and $argv[0] -eq '--accel') {
 
 function Fail([string]$m) { [Console]::Error.WriteLine("run.ps1: $m"); exit 2 }
 
-function Ail-Bin {
-    if ($env:AIL) { return $env:AIL }
+# The pinned AIL source in .ail-src. The build needs it even with $env:AIL set: the checker-guided
+# mode (--check-guided) links the compiler's `guide` module from it (src/ail.pkg).
+function Ail-Src {
     if (-not (Test-Path .ail-src\.git)) {
         git clone -q https://github.com/kksimp/ail .ail-src
         if ($LASTEXITCODE -ne 0) { Fail 'git clone of kksimp/ail failed' }
@@ -50,6 +51,11 @@ function Ail-Bin {
         git -C .ail-src checkout -q $pin
         if ($LASTEXITCODE -ne 0) { Fail "cannot check out AIL $pin" }
     }
+}
+
+function Ail-Bin {
+    if ($env:AIL) { return $env:AIL }
+    Ail-Src
     return (Join-Path $PWD '.ail-src\ail.ps1')
 }
 
@@ -60,9 +66,11 @@ function Build {
         $t = (Get-Item $exe).LastWriteTime
         if ((Get-Item .ail-version).LastWriteTime -gt $t) { $stale = $true }
         elseif ((Get-Item $PSCommandPath).LastWriteTime -gt $t) { $stale = $true }
+        elseif ((Get-Item src\ail.pkg).LastWriteTime -gt $t) { $stale = $true }
         elseif (Get-ChildItem -Recurse src -Filter *.ail | Where-Object { $_.LastWriteTime -gt $t } | Select-Object -First 1) { $stale = $true }
     }
     if ($stale) {
+        Ail-Src
         if ($accel) { $env:AIL_ACCEL = '1' } else { Remove-Item Env:AIL_ACCEL -ErrorAction SilentlyContinue }
         $ail = Ail-Bin
         # --gc default: see run.sh (the low-pause collector's barriers slow decode)
@@ -146,6 +154,7 @@ switch ($cmd) {
             $t = (Get-Item $chat).LastWriteTime
             if ((Get-Item .ail-version).LastWriteTime -gt $t) { $stale = $true }
         elseif ((Get-Item $PSCommandPath).LastWriteTime -gt $t) { $stale = $true }
+        elseif ((Get-Item src\ail.pkg).LastWriteTime -gt $t) { $stale = $true }
             elseif (Get-ChildItem -Recurse src\chat, src\chat_main.ail | Where-Object { $_.LastWriteTime -gt $t } | Select-Object -First 1) { $stale = $true }
         }
         if ($stale) {

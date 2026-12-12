@@ -38,8 +38,9 @@ if [ "${1:-}" = --accel ]; then
     shift
 fi
 
-ail_bin() {
-    if [ -n "${AIL:-}" ]; then echo "$AIL"; return; fi
+# The pinned AIL source in .ail-src. The build needs it even with AIL set: the checker-guided
+# mode (--check-guided) links the compiler's `guide` module from it (src/ail.pkg).
+ail_src() {
     if [ ! -d .ail-src/.git ]; then
         git clone -q https://github.com/kksimp/ail .ail-src >&2
     fi
@@ -47,14 +48,37 @@ ail_bin() {
         git -C .ail-src fetch -q origin >&2
         git -C .ail-src checkout -q "$pin" >&2
     fi
+}
+
+# build/guide-lite: level 1 of the compiler's guide (ADR 1472: follow and viable; the lexer and
+# the grammar), copied from .ail-src/compiler/guide with its `load` cache taken out, as a package
+# of its own that imports only `ailc.syntax`. Linking all of `ailc.guide` pulls in the compiler's
+# `mir`, whose enum variants `Atomic` and `Mutex` the native build then takes for the std
+# constructors `Atomic(v)` and `Mutex(v)` (kksimp/ail issue to file; docs/USAGE.md).
+guide_lite() {
+    local g=.ail-src/compiler/guide out=build/guide-lite
+    if [ -f "$out/ail.pkg" ] && [ "$out/ail.pkg" -nt .ail-version ] && [ "$out/ail.pkg" -nt run.sh ]; then return; fi
+    mkdir -p "$out"
+    cp "$g/chart.ail" "$g/grammar.ail" "$g/grammar_text.ail" "$out/"
+    sed -e '/^use load$/d' -e 's/^use syntax$/use ailc.syntax/' \
+        -e '/## The prelude and standard types the checks load/d' -e '/cache load.LoadCache/d' \
+        -e '/cache: load.new_cache(),/d' "$g/guide.ail" > "$out/guide.ail"
+    printf 'package ailguide\ndep ailc path ../../.ail-src/compiler caps fs,env,proc,clock,random\n' > "$out/ail.pkg"
+}
+
+ail_bin() {
+    if [ -n "${AIL:-}" ]; then echo "$AIL"; return; fi
+    ail_src
     echo "$PWD/.ail-src/ail"
 }
 
 build() {
     mkdir -p build
+    ail_src
+    guide_lite
     local src_new
     src_new="$(find src -name '*.ail' -newer "$exe" 2>/dev/null | head -1 || true)"
-    if [ ! -x "$exe" ] || [ -n "$src_new" ] || [ .ail-version -nt "$exe" ] || [ run.sh -nt "$exe" ]; then
+    if [ ! -x "$exe" ] || [ -n "$src_new" ] || [ .ail-version -nt "$exe" ] || [ run.sh -nt "$exe" ] || [ src/ail.pkg -nt "$exe" ]; then
         # `--gc default`: AIL gives a program that listens (`serve --http`) the low-pause collector (mem.gc.11),
         # whose store barriers cost decode about 4.5% on the M2; the default collector's pauses don't matter here.
         if [ -n "$accel" ]; then
