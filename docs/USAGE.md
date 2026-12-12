@@ -1102,7 +1102,33 @@ tools/guide/run.sh MODEL_DIR    # 10 AIL-writing prompts: `ail check` pass rate 
   enum variants `Atomic` and `Mutex` the native build takes for the std constructors
   `Atomic(v)` and `Mutex(v)` that ail-llm and std.neural call (kksimp/ail issue to file).
 
-GUIDE_RESULTS
+Measured 2026-12-12 (cloud container, 4 shared cores under a load average near 20 from other
+jobs, so times are only comparable arm against arm; the public 4-bit MLX 1.5B coder model, not
+trained on AIL; a pass rate is `ail check` with no error on the answer's first code block):
+
+| set | plain greedy | `--check-guided` | outputs the mask changed |
+|---|---|---|---|
+| tools/guide: 10 chat prompts, 300 tokens at most | 4 of 10 check clean | 4 of 10 | 3 (`[int]` and `struct Point(x int, y int)` refused; each then failed on a later checker error) |
+| tools/gate: 20 continuations, 120 tokens (`ail-llm gate ... plain` / `guided`) | 4 of 20 | 5 of 20 | 3 (`!x` and `\|\|` refused; one output went from 1 error to 3) |
+
+- **Cost.** 0.24 ms of guide calls a token on the chat set (209 ms for 862 tokens) and 0.49 on
+  the continuations (341 ms for 693), one `follow` and one `viable` call a token where the
+  model's pick is legal (it was in 1,520 of 1,528 picks in code); 0.06 to 0.13% of decode
+  time. Building the guide's grammar and the token table: 50 to 180 ms before the first token.
+  tok/s with and without the mode are the same within the box's noise (2.47 against 2.42 and
+  2.73 on the chat set; 2.58 against 2.60 on the continuations).
+- **Forced runs** fired 0 times in 1,555 generated tokens: the guide forces the rest of a word or a lone
+  symbol, and the model's BPE token already holds it (` in`, not `i` then `n`).
+- **Head rows** never ran: after nearly every token of code a name, `.`, `(` or a number is
+  legal, so the filter keeps tens of thousands of tokens; the sets were never under 2,048 (the
+  first-byte buckets of `.` alone hold 6,141 tokens). With the limit raised to 40,000 (one chat prompt), the 3 picks that fit averaged 24,348 rows, and
+  `exact_rows` took 205 ms against 44 ms for the one-lane greedy pick of the whole head.
+- **What it cannot catch.** Every remaining error is the checker's, not the grammar's: names
+  (`xs.len()`, `int?.is_none`), `mut`, types, and forms the grammar file accepts that the
+  parser refuses (`else if`, `f"..."`, `x in xs`). Level 1 of the guide judges syntax only, so
+  on this model the mask mostly leaves greedy decoding's output alone; the checker's levels
+  (`check_prefix`, `names`, `expected`) are what would move the pass rate, and they need the
+  whole `ailc.guide` (blocked natively, above).
 
 ## Memo files
 
