@@ -1494,6 +1494,9 @@ def main():
     out = []
     pos = len(ids)
     for _ in range(n):
+        # The file's suppressed tokens never win (llama.cpp's common sampler).
+        logits = np.array(logits, dtype=np.float64)
+        logits[[t for t in meta.get("tokenizer.ggml.suppress_tokens", []) if t < len(logits)]] = -np.inf
         nxt = int(np.argmax(logits))
         top = np.sort(logits)[-2:]
         print(f"tok {nxt} logit {logits[nxt]:.4f} margin {top[1] - top[0]:.4f}", flush=True)

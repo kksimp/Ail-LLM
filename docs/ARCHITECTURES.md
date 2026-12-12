@@ -195,8 +195,8 @@ and the output is the query times it, RMS-normed over all heads by `attn_norm_2`
 layer l's scale `1 - l / (layers - 1) + 1e-5`. The lightning layers keep every position's keys and
 values in the cache and their state beside them; a state behind them (a cut, a prefix file) is
 rebuilt from them. The other layers are softmax attention. Tokens run one at a time. The file's
-`tokenizer.ggml.suppress_tokens` (added tokens with zero embeddings, which llama.cpp's common
-sampler bans) are not banned yet.
+`tokenizer.ggml.suppress_tokens` (added tokens with zero embeddings) are banned, as in any file
+that has the key (llama.cpp's common sampler bans them too).
 MiniMax-M3 (`minimax-m3`, `src/llm/mm3.ail`) is MiniMax-M2's attention (each head's query and key
 RMS-normed with one weight) with DeepSeek's experts (sigmoid router with a bias, a shared expert,
 dense lead layers), every SwiGLU gpt-oss's clamped form, and MiniMax Sparse Attention on the layers
