@@ -24,7 +24,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             groups=0, groups_used=0, qkv_fused=False, qkv_bias=False, o_bias=False, att_gate=False,
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
-            no_gate=False, ergo=False)
+            no_gate=False, ergo=False, gate_b=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -73,6 +73,12 @@ SPECS = {
                          extra={"logit_scale": 0.5, "final_logit_softcapping": 15.0}),
     # Dense, Qwen 3's layout; q/k norms over each head's halves, a text token turning the first.
     "sensenova_u1": dict(lead=4, shared=0, qk_norm=True, extra={"rope.freq_base_spatial": 5000.0}),
+    # One dense layer then experts; an output gate with a bias a head, post norms, windows and
+    # rotation on three of four, the full layer's queries scaled by a short temperature length.
+    "beam": dict(shared=0, qk_norm=True, att_gate=True, gate_b=True, post_norms=True, probs_b=True,
+                 norm=True, scale=2.0, swa=8,
+                 extra={"attention.sliding_window_pattern": [True, True, True, False],
+                        "attention.temperature_scale": 0.5, "attention.temperature_length": 4}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -190,6 +196,8 @@ def main():
             t(f"{p}.attn_sinks.weight", nh, sd=1.0)
         if s["att_gate"]:
             t(f"{p}.attn_gate.weight", nq, dim)
+            if s["gate_b"]:
+                t(f"{p}.attn_gate.bias", nh, sd=0.5)
         if s["vres"]:
             t(f"{p}.attn_vres_lambda.weight", 1, sd=1.0)
         if s["out_norm"]:
