@@ -12,8 +12,13 @@ MLPs use SiTU, `b tanh(g / b) sigmoid(g) * lb tanh(u / lb)`; the experts run in 
 (`ffn_routed_down`, then `ffn_routed_norm` and `ffn_routed_up` after the weighted sum) on
 sigmoid routing with a selection bias, the router and the shared experts at full width.
 
-K3.1's indexer (DSA) keeps the top `attention.indexer.top_k` positions of each attention layer;
-below that many positions it keeps them all, which is all this reference runs."""
+K3.1's indexer (DSA) keeps the top `attention.indexer.top_k` positions of each attention layer
+whose `attention.indexer.types` entry is true (all by default): position s scores
+`sum_h relu(iq_h . ik_s) iw_h`, with `iq = indexer.attn_q_b` of the normed q latent,
+`ik = LayerNorm(indexer.attn_k h)` (eps `attention.layer_norm_epsilon`, 1e-5 by default) kept per
+position, and `iw = indexer.proj h / sqrt(heads * key_length)`; the highest scores win (ties to the
+lower position). A layer without an indexer attends to the positions the one before it picked.
+Attention then reads only the picked positions."""
 import numpy as np
 
 from gguf_ref import dequant, dequant_rows, read_gguf, stop_ids
@@ -49,6 +54,8 @@ class KimiK3Model:
         self.scale = g("expert_weights_scale", 0.0)
         self.gating = g("expert_gating_func")
         self.top_k = g("attention.indexer.top_k", 0)
+        self.ieps = float(g("attention.layer_norm_epsilon", 1e-5))
+        self.nih = g("attention.indexer.head_count", 0)
         self.L = []
         for i in range(self.n_layers):
             p = f"blk.{i}"
@@ -71,6 +78,10 @@ class KimiK3Model:
                 L["vb"] = dequant(data, t[f"{p}.attn_v_b.weight"]).astype(np.float64).reshape(self.nh, -1, self.rank)
                 L["gate"] = opt(f"{p}.attn_gate.weight")
                 L["keys"] = []
+                if self.top_k and f"{p}.indexer.attn_q_b.weight" in t:
+                    L["iqb"], L["ik"], L["ip"] = (get(f"{p}.indexer.{n}.weight") for n in ("attn_q_b", "attn_k", "proj"))
+                    L["ikn"], L["iknb"] = vec(f"{p}.indexer.k_norm.weight"), vec(f"{p}.indexer.k_norm.bias")
+                    L["ikeys"] = []
             if i < self.lead:
                 L["dense"] = [get(f"{p}.ffn_{n}.weight") for n in ("gate", "up", "down")]
             else:
@@ -142,20 +153,33 @@ class KimiK3Model:
 
     def mla(self, L, h):
         nh, rank, rope = self.nh, self.rank, self.rope
-        q = (L["qb"] @ self.rms(L["qa"] @ h, L["qan"])).reshape(nh, -1)
+        qr = self.rms(L["qa"] @ h, L["qan"])
+        q = (L["qb"] @ qr).reshape(nh, -1)
         nope = q.shape[1] - rope
         kva = L["kva"] @ h
         c = self.rms(kva[:rank], L["kvn"])
         L["keys"].append((c, kva[rank:rank + rope]))
-        if self.top_k and len(L["keys"]) > self.top_k:
-            raise SystemExit("kimik3_ref: the indexer's selection (more than top_k positions) is not in this reference")
+        n = len(L["keys"])
+        if "iqb" in L:
+            ik = L["ik"] @ h
+            ik = ik - ik.mean()
+            L["ikeys"].append(ik / np.sqrt(np.mean(ik * ik) + self.ieps) * L["ikn"] + L["iknb"])
+            if n > self.top_k:
+                iq = (L["iqb"] @ qr).reshape(self.nih, -1)
+                iw = (L["ip"] @ h) / np.sqrt(iq.size)
+                sc = [np.sum(np.maximum(iq @ k, 0.0) * iw) for k in L["ikeys"]]
+                self.sel = sorted(sorted(range(n), key=lambda s: (-sc[s], s))[:self.top_k])
+            else:
+                self.sel = None
+        sel = self.sel if self.top_k and n > self.top_k else range(n)
+        keys = [L["keys"][s] for s in sel]
         out = []
         for hh in range(nh):
             qa = L["kb"][hh] @ q[hh, :nope]
-            sc = np.array([(qa @ cc + q[hh, nope:] @ pe) * self.kq for cc, pe in L["keys"]])
+            sc = np.array([(qa @ cc + q[hh, nope:] @ pe) * self.kq for cc, pe in keys])
             e = np.exp(sc - sc.max())
             pr = e / e.sum()
-            lat = sum(pr[j] * L["keys"][j][0] for j in range(len(pr)))
+            lat = sum(pr[j] * keys[j][0] for j in range(len(pr)))
             out.append(L["vb"][hh] @ lat)
         att = np.concatenate(out)
         if L["gate"] is not None:

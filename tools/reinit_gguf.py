@@ -3,13 +3,16 @@
 llama.cpp where the only small file of an architecture has weights too small to separate its
 logits (a published tiny random model). Its text is noise; only the arithmetic is checked.
 
-    tools/reinit_gguf.py IN.gguf OUT.gguf [--arch NEW] [--drop PREFIX]... [--seed N]
+    tools/reinit_gguf.py IN.gguf OUT.gguf [--arch NEW] [--drop PREFIX]... [--drop-tensor PREFIX]...
+                         [--set KEY=JSON]... [--seed N]
 
 --arch renames the architecture and its keys; --drop leaves out the tensors and keys whose names
-(after `blk.N.` for tensors, after `ARCH.` for keys) start with PREFIX. Needs numpy and llama.cpp's
+(after `blk.N.` for tensors, after `ARCH.` for keys) start with PREFIX; --drop-tensor the tensors
+whose full names start with PREFIX. --set gives key `ARCH.KEY` a new value of the same type (JSON). Needs numpy and llama.cpp's
 gguf-py (GGUF_PY names its directory, default ../llama.cpp/gguf-py).
 """
 import argparse
+import json
 import os
 import sys
 
@@ -25,6 +28,8 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--arch")
     ap.add_argument("--drop", action="append", default=[])
+    ap.add_argument("--drop-tensor", action="append", default=[])
+    ap.add_argument("--set", action="append", default=[])
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
@@ -32,6 +37,7 @@ def main():
     old = r.fields["general.architecture"].contents()
     arch = a.arch or old
     w = gguf.GGUFWriter(a.out, arch)
+    sets = {f"{arch}.{k}": json.loads(v) for k, v in (x.split("=", 1) for x in a.set)}
     for name, f in r.fields.items():
         if name.startswith("GGUF.") or name == "general.architecture" or name == "general.file_type":
             continue
@@ -41,15 +47,17 @@ def main():
             if any(rest.startswith(p) for p in a.drop):
                 continue
             new = f"{arch}.{rest}"
-        v = f.contents()
+        v = sets.pop(new, f.contents())
         if f.types[0] == gguf.GGUFValueType.ARRAY:
             w.add_key_value(new, v, gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
         else:
             w.add_key_value(new, v, f.types[0])
+    if sets:
+        raise SystemExit(f"reinit_gguf: no such keys: {', '.join(sets)}")
     for t in r.tensors:
         n = t.name
         base = n.split(".", 2)[2] if n.startswith("blk.") else n
-        if any(base.startswith(p) for p in a.drop):
+        if any(base.startswith(p) for p in a.drop) or any(n.startswith(p) for p in a.drop_tensor):
             continue
         shape = tuple(int(x) for x in reversed(t.shape))
         cols = shape[-1]
