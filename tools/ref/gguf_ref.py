@@ -453,6 +453,7 @@ class GModel(Model):
         # Beam: full layers' queries times (1 + (pos + 1) / length) ^ scale; residual sums
         # weighing branch i by 1 / sqrt(i) and the stream by sqrt((i - 1) / i).
         self.beam = arch == "beam"
+        self.chameleon = arch == "chameleon"
         self.beam_temp = (g("attention.temperature_scale", 0.1), g("attention.temperature_length", 2048))
         if arch == "sensenova_u1":
             self.n_rot = self.hd // 2
@@ -567,6 +568,7 @@ class GModel(Model):
             L["ln2b"] = opt(f"blk.{i}.{n2}.bias")
             L["qn"] = opt(f"blk.{i}.attn_q_norm.weight")
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
+            L["qnb"], L["knb"] = opt(f"blk.{i}.attn_q_norm.bias"), opt(f"blk.{i}.attn_k_norm.bias")
             L["post1"] = None if oss or n2 == "post_attention_norm" else post(f"blk.{i}.post_attention_norm")
             L["sinks"] = opt(f"blk.{i}.attn_sinks.weight")
             # Ergo's per-feature residual scales: the output plus the input times them.
@@ -1148,8 +1150,17 @@ class GModel(Model):
                 if self.qk_after and self.rope_on[i]:
                     q = self.rope_at(q, pos, inv, ms)
                     k = self.rope_at(k, pos, inv, ms)
-                q = self.qk_norm(q.reshape(-1), L["qn"], nh)
-                k = self.qk_norm(k.reshape(-1), L["kn"], nkv)
+                if self.chameleon and L["qn"] is not None:
+                    # Chameleon: a LayerNorm a head, its own weight and bias, at torch's 1e-5.
+                    ln = lambda r, w, b: (r - r.mean()) / np.sqrt(np.var(r) + 1e-5) * w + (0.0 if b is None else b)
+                    qw, kw = L["qn"].reshape(nh, self.hd), L["kn"].reshape(nkv, self.hd)
+                    qb = None if L["qnb"] is None else L["qnb"].reshape(nh, self.hd)
+                    kb = None if L["knb"] is None else L["knb"].reshape(nkv, self.hd)
+                    q = np.stack([ln(r, qw[j], None if qb is None else qb[j]) for j, r in enumerate(q.reshape(nh, self.hd))])
+                    k = np.stack([ln(r, kw[j], None if kb is None else kb[j]) for j, r in enumerate(k.reshape(nkv, self.hd))])
+                else:
+                    q = self.qk_norm(q.reshape(-1), L["qn"], nh)
+                    k = self.qk_norm(k.reshape(-1), L["kn"], nkv)
                 if not self.qk_after and self.rope_on[i]:
                     q = self.rope_at(q, pos, inv, ms)
                     k = self.rope_at(k, pos, inv, ms)
@@ -1236,6 +1247,8 @@ class GModel(Model):
         y = y / self.logit_scale
         if self.fin_cap:
             y = self.fin_cap * np.tanh(y / self.fin_cap)
+        if self.chameleon:
+            y[4:8196] = -np.finfo(np.float32).max  # the image tokens, as llama.cpp's graph
         return y
 
 
