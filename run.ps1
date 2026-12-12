@@ -12,6 +12,7 @@
 #   .\run.ps1 trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   .\run.ps1 kvcheck [MODEL] [...]          --kv i8 forms against f16 (tools\kvcheck.py; no peak memory on Windows)
 #   .\run.ps1 draftbench MODEL [N] [...]    drafts on against --no-lookup, 14 editor prompts
+#   .\run.ps1 attbench MODEL [ROUNDS]       CPU prompt attention, exact against AIL_LLM_CPU_ATT=f32
 #   .\run.ps1 check MODEL                   compare with the NumPy reference (tools\check.py)
 #   .\run.ps1 tokcheck MODEL...             token ids against llama.cpp's (GGUF) or Hugging Face's (tools\tokcheck.py)
 #   .\run.ps1 bench-setup                  fetch llama.cpp's Windows builds (cpu, vulkan, cuda) and a Q4_K_M GGUF file
@@ -129,6 +130,11 @@ switch ($cmd) {
             $rest = @($env:GGUF) + $rest
         }
         Run-Py 'tools/bench/bench.py' (@('--bin', $exe) + $rest)
+    }
+    'attbench' {
+        Build
+        if ($rest.Count -lt 1) { Fail 'usage: .\run.ps1 attbench MODEL [ROUNDS]' }
+        Run-Py 'tools/bench/attbench.py' (@('--bin', $exe) + $rest)
     }
     'draftbench' {
         Build

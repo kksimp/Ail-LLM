@@ -1,0 +1,230 @@
+use std.env
+use std.task
+# A prompt block's work between the products on the pool. A block's matrix
+# products run as parallel loops, but the work between them (gathering a
+# run's inputs for packing, norms, residual adds, rotations and the swaps of
+# rows and columns) ran on one thread. On a 12-core x86-64 CPU (`--act 8`,
+# Q4_K_M 1.5B) that serial part was about a sixth of one thread's work, so
+# most of a prompt's time with 24 threads. Each loop here computes every
+# number as the serial loop does, the same operations in the same order, so
+# the bits are the same.
+
+## Whether a prompt block's work between the products runs on the pool:
+## `AIL_LLM_PF_PAR=0` keeps the serial loops (for timing). Only the time
+## changes.
+fn pf_par() bool
+    (env.get("AIL_LLM_PF_PAR") else "") != "0"
+
+## `transpose` with each result row in a task of the pool.
+fn transpose_par(x List[List[float]]) List[List[float]]
+    nr := x.len()
+    [[x[r][c] for r in 0..nr] par for c in 0..x[0].len()]
+
+## `rms_cols` with the rows scaled on the pool: the sums of squares are those
+## of `rms_cols` (feature after feature, for every token).
+fn rms_cols_par(x List[List[float]], w List[float], eps float) List[List[float]]
+    nt := x[0].len()
+    mut ss := [0.0 for _t in 0..nt]
+    for xf in x
+        for t in 0..nt
+            ss[t] = ss[t] + xf[t] * xf[t]
+    n := x.len().to_float()
+    k := [1.0 / (s / n + eps).sqrt() for s in ss]
+    [scale_row(x[f], k, w[f]) par for f in 0..x.len()]
+
+## `add_cols` on the pool.
+fn add_cols_par(x List[List[float]], y List[List[float]]) List[List[float]]
+    [add_row(x[f], y[f]) par for f in 0..x.len()]
+
+## `rope_cols` with each head's rows in a task of the pool.
+fn rope_cols_par(
+    v List[List[float]],
+    nh int,
+    hd int,
+    cs List[List[float]],
+    sn List[List[float]],
+) List[List[float]]
+    [rope_head(v, h, hd, cs, sn) par for h in 0..nh].flatten()
+
+## The `hd` rows of head `h` of `v` rotated as `rope_cols` rotates them.
+fn rope_head(
+    v List[List[float]],
+    h int,
+    hd int,
+    cs List[List[float]],
+    sn List[List[float]],
+) List[List[float]]
+    half := hd / 2
+    b := h * hd
+    mut out := v[b..b + hd]
+    for i in 0..half
+        a := v[b + i]
+        c := v[b + i + half]
+        ci := cs[i]
+        si := sn[i]
+        out[i] = [a[t] * ci[t] - c[t] * si[t] for t in 0..a.len()]
+        out[i + half] = [c[t] * ci[t] + a[t] * si[t] for t in 0..a.len()]
+    out
+
+## `rope_qk_cols` with the rotation on the pool.
+fn rope_qk_cols_par(
+    cfg Config,
+    v List[List[float]],
+    nh int,
+    cs List[List[float]],
+    sn List[List[float]],
+) List[List[float]]
+    if cfg.rope_perm
+        return rope_cols_par(unperm_rows(v, nh, cfg.hd), nh, cfg.hd, cs, sn)
+    rope_cols_par(v, nh, cfg.hd, cs, sn)
+
+## Tokens `t0..t1` of the feature-major block `x`, one token's inputs after
+## the other (`gblock`'s flat order).
+fn run_inputs(x List[List[float]], t0 int, t1 int) List[float]
+    cols := x.len()
+    mut flat := [0.0 for _i in 0..(t1 - t0) * cols]
+    for c in 0..cols
+        xc := x[c]
+        mut at := c
+        for t in t0..t1
+            flat[at] = xc[t]
+            at += cols
+    flat
+
+## `gblock_flat` of the feature-major block `x` with each run's inputs
+## gathered in its own task: the same inputs a run, so the same bytes and
+## numbers.
+fn gblock_cols(x List[List[float]], m QLin) GBlock
+    nt := x[0].len()
+    per := 16
+    nr := (nt + per - 1) / per
+    rs := [grun_x(x, r * per, nt.min((r + 1) * per), m) par for r in 0..nr]
+    gblock_join(rs, nt, x.len(), m)
+
+fn grun_x(x List[List[float]], t0 int, t1 int, m QLin) GRun
+    mut s := List[float]()
+    b := s.pack_i8_rows_block(run_inputs(x, t0, t1), m.group, gmid(m.fmt), t1 - t0)
+    GRun(b: b, s: s)
+
+## Rows a task of `gmatmuls` and `gffn` takes where the fused rows calls take
+## every run: `GROWS_FUSED` (`GROWS_FUSED3`), or fewer, down to 32, so that a
+## matrix gives every thread of the pool a task (a 1536-row matrix was 12
+## tasks for 24 threads). `AIL_LLM_PF_ROWS=0` keeps the fixed number.
+fn grows_fit(rows int, fixed int) int
+    if (env.get("AIL_LLM_PF_ROWS") else "") == "0"
+        return fixed
+    th := task.threads().max(1)
+    (rows / th / 4 * 4).max(32).min(fixed)
+
+## The attention's output feature-major: `heads[t * nk + j]` is task `j` of
+## token `t` (`nk` a token, their outputs one after the other), and row `f`
+## of the result holds feature `f` of every token, as `transpose` of the
+## tokens' joined heads gives it.
+fn att_cols(heads List[List[float]], nt int, nk int) List[List[float]]
+    w := heads[0].len()
+    if heads.any(|h| h.len() != w)
+        return transpose([heads[t * nk..(t + 1) * nk].flatten() for t in 0..nt])
+    [[heads[t * nk + f / w][f % w] for t in 0..nt] par for f in 0..nk * w]
+
+## Parts `a..b` of `parts` one after the other, each row copied once.
+fn pf_join(parts List[List[List[float]]], a int, b int) List[List[float]]
+    mut out := List[List[float]]()
+    for j in a..b
+        out.extend(parts[j])
+    out
+
+## Whether `pf_ffn_down` serves layer `l` for a block of `nt` tokens: the
+## gate and up products go through `gffn` with one packing, and down through
+## `gmatmul` with the runtime's packing (`gpack_rows`).
+fn pf_ffn_ok(l Layer, nt int) bool
+    g := l.gate
+    dn := l.down
+    pf_par()
+        and g.fmt != FMT_MLX
+        and not is_dq(g.fmt)
+        and not g.accel
+        and gsame_pack(g, l.up)
+        and gpack_rows(g)
+        and dn.fmt != FMT_MLX
+        and not is_dq(dn.fmt)
+        and not dn.accel
+        and gpack_rows(dn)
+        and nt > 0
+
+## Down times `swiglu` of gate and up times `h`, the gate/up product never
+## made feature-major: each task takes rows `a..b` of gate and up for every
+## run of 16 tokens (`krows_n`, the floats `grows_block` copies out of the
+## same calls), their `swiglu` (`silu_mul` is defined element by element,
+## type.coll.36, so a run's rows in one call give each element the float
+## `swiglu_row` gives it) and keeps it token-major; then a run's inputs for
+## down are each token's parts one after the other, the flat inputs `gblock`
+## packs. So the same bits as `ffn_act` and `matmul` of down. The gate/up time
+## goes to `tm`'s `TM_FFN` (from `t0`, which is moved on).
+fn pf_ffn_down(
+    m Model,
+    l Layer,
+    h List[List[float]],
+    mut tm List[int],
+    mut t0 int,
+) List[List[float]]
+    gate := l.gate
+    up := l.up
+    dn := l.down
+    nt := h[0].len()
+    gg := gblock(h, gate)
+    per := grows_per(gate, gg)
+    nr := gg.runs.len()
+    parts := [
+        pf_ffn_rows(m.d, gate, up, i * per, gate.rows.min((i + 1) * per), gg) par
+        for i in 0..(gate.rows + per - 1) / per
+    ]
+    t0 = tmark(mut tm, TM_FFN, t0)
+    rs := [pf_run(parts, j, gg.n[j], dn) par for j in 0..nr]
+    gmatmul_gb(m.d, dn, m.bf, gblock_join(rs, nt, dn.cols, dn))
+
+## Whether `pf_ffn_down` serves layer `l` for the block packed as `gg` for
+## gate: no biases, and every run of gate and up on the fused rows calls.
+fn pf_ffn_runs(l Layer, n List[int]) bool
+    l.gate.bias.len() == 0 and l.up.bias.len() == 0 and n.all(
+        |k| kfused_n(l.gate, 1, k) and kfused_n(l.up, 1, k),
+    )
+
+## Rows `a..b` of `swiglu(gate, up)` for each run of `gb`: for run `j` of
+## `n` tokens, `n * (b - a)` floats, token after token.
+fn pf_ffn_rows(d bytes, gate QLin, up QLin, a int, b int, gb GBlock) List[List[float]]
+    nr := b - a
+    mut out := List[List[float]]()
+    mut g := List[float]()
+    mut u := List[float]()
+    for j in 0..gb.runs.len()
+        n := gb.n[j]
+        g.clear()
+        u.clear()
+        krows_n(mut g, d, gate, a, b, gb, j)
+        krows_n(mut u, d, up, a, b, gb, j)
+        s := g.silu_mul(u, 0, g.len())
+        mut o := [0.0 for _i in 0..n * nr]
+        for r in 0..nr
+            mut at := r
+            mut i := r * n
+            for _t in 0..n
+                o[at] = s[i]
+                at += nr
+                i += 1
+        out.push(o)
+    out
+
+## Run `j` (`n` tokens) of the parts of `pf_ffn_rows` packed for `m`.
+fn pf_run(parts List[List[List[float]]], j int, n int, m QLin) GRun
+    mut flat := List[float]()
+    for t in 0..n
+        for p in parts
+            w := p[j].len() / n
+            flat.extend(p[j][t * w..(t + 1) * w])
+    mut s := List[float]()
+    b := s.pack_i8_rows_block(flat, m.group, gmid(m.fmt), n)
+    GRun(b: b, s: s)
+
+## The tokens of each run of `gblock` for a block of `nt` tokens (16 a run, the last maybe fewer).
+fn gblock_ns(nt int) List[int]
+    [nt.min((r + 1) * 16) - r * 16 for r in 0..(nt + 15) / 16]

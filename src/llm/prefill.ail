@@ -127,23 +127,32 @@ fn layer_block(
     cfg := m.cfg
     nt := x[0].len()
     mut t0 := time.mono_ns()
-    h := rms_cols(x, l.ln1, cfg.eps)
+    pp := pf_par()
+    h := if pp then rms_cols_par(x, l.ln1, cfg.eps) else rms_cols(x, l.ln1, cfg.eps)
     t0 = tmark(mut tm, TM_NORM, t0)
     qkv := matmuls(m.d, [l.q, l.k, l.v], m.bf, h)
     t0 = tmark(mut tm, TM_QKV, t0)
-    mut q := qkv[0]
-    mut k := qkv[1]
-    v := qkv[2]
-    rope_qk_cols(cfg, mut q, cfg.n_heads, cs, sn)
-    rope_qk_cols(cfg, mut k, cfg.n_kv, cs, sn)
-    kv_add(mut kv, transpose(k), transpose(v), m)
-    qt := transpose(q)
+    mut qt := List[List[float]]()
+    if pp
+        q := rope_qk_cols_par(cfg, qkv[0], cfg.n_heads, cs, sn)
+        k := rope_qk_cols_par(cfg, qkv[1], cfg.n_kv, cs, sn)
+        kv_add(mut kv, transpose_par(k), transpose_par(qkv[2]), m)
+        qt = transpose_par(q)
+    else
+        mut q := qkv[0]
+        mut k := qkv[1]
+        v := qkv[2]
+        rope_qk_cols(cfg, mut q, cfg.n_heads, cs, sn)
+        rope_qk_cols(cfg, mut k, cfg.n_kv, cs, sn)
+        kv_add(mut kv, transpose(k), transpose(v), m)
+        qt = transpose(q)
     t0 = tmark(mut tm, TM_KV, t0)
     # A block has tasks enough for the pool: one a KV head and token, reading
     # each key once for every pair of its query heads.
     g := cfg.n_heads / cfg.n_kv
     nk := att_tasks(kv, cfg.n_heads, cfg.n_kv, g)
-    heads := [
+    aol := att_opt(cfg, l, pos + nt)
+    heads := if pf_att_ok(kv, aol, g, cfg.n_heads, cfg.n_kv) then pf_att(qt, kv, pos, cfg.n_heads, cfg.n_kv, cfg.hd, aol.scale) else [
         att_task(
             qt[j / nk],
             kv,
@@ -157,26 +166,36 @@ fn layer_block(
         ) par
         for j in 0..nt * nk
     ]
-    att := transpose([heads[t * nk..(t + 1) * nk].flatten() for t in 0..nt])
+    att := if pp then att_cols(heads, nt, nk) else transpose([
+        heads[t * nk..(t + 1) * nk].flatten()
+        for t in 0..nt
+    ])
     t0 = tmark(mut tm, TM_ATT, t0)
     o := matmul(m.d, l.o, m.bf, att)
     t0 = tmark(mut tm, TM_O, t0)
-    x2 := add_cols(x, o)
-    h2 := rms_cols(x2, l.ln2, cfg.eps)
+    x2 := if pp then add_cols_par(x, o) else add_cols(x, o)
+    h2 := if pp then rms_cols_par(x2, l.ln2, cfg.eps) else rms_cols(x2, l.ln2, cfg.eps)
     t0 = tmark(mut tm, TM_NORM, t0)
-    a := ffn_act(m, l, h2)
-    t0 = tmark(mut tm, TM_FFN, t0)
-    dn := matmul(m.d, l.down, m.bf, a)
+    mut dn := List[List[float]]()
+    mut a := List[List[float]]()
+    if pf_ffn_ok(l, nt) and pf_ffn_runs(l, gblock_ns(nt))
+        # The gate/up rows stay in their tasks' parts; down packs from them.
+        dn = pf_ffn_down(m, l, h2, mut tm, mut t0)
+    else
+        a = ffn_act(m, l, h2)
+        t0 = tmark(mut tm, TM_FFN, t0)
+        dn = matmul(m.d, l.down, m.bf, a)
     t0 = tmark(mut tm, TM_DOWN, t0)
-    y := add_cols(x2, dn)
+    y := if pp then add_cols_par(x2, dn) else add_cols(x2, dn)
     t0 = tmark(mut tm, TM_NORM, t0)
     if not tm.is_empty() and l.q.fmt != FMT_MLX
         # Beside the layer, not part of it: what packing costs, once for an
         # input of the layer's width and once for down's.
         _pq := gpacks(h, l.q)
         t0 = tmark(mut tm, TM_PACK, t0)
-        _pd := gpacks(a, l.down)
-        _t := tmark(mut tm, TM_PACK_DOWN, t0)
+        if a.len() > 0
+            _pd := gpacks(a, l.down)
+            _t := tmark(mut tm, TM_PACK_DOWN, t0)
     y
 
 ## Feeds `toks` at positions `c.pos..` through every layer together and returns
@@ -351,6 +370,8 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
     if (env.get("AIL_LLM_TIME_PROMPT") else "") == "1"
         tm = [0 for _s in 0..TM_SLOTS]
     mut timed := 0
+    # The collector's goal for the blocks (pfglue.ail), when any will run.
+    gcs := n > pm and glue_gc_start()
     mut pns := List[int]()
     mut pall := 0
     mut ptoks := 0
@@ -359,7 +380,16 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
         left := n - i
         if left > pm
             end := i + left.min(cm)
-            if all
+            if glue_ok(m, end - i)
+                # The token-major path (pfglue.ail): the same numbers.
+                x := glue_block_tm(m, mut c, toks[i..end], mut tm)
+                timed += end - i
+                d := m.cfg.dim
+                if all
+                    out.extend([x[t * d..(t + 1) * d] for t in 0..end - i])
+                else
+                    out = [x[(end - i - 1) * d..(end - i) * d]]
+            elif all
                 out.extend(transpose(prefill_block(m, mut c, toks[i..end])))
             elif LAST_ONLY and m.layers[0].q.fmt == FMT_MLX
                 # Only the last token's hidden state is wanted, and only
@@ -389,6 +419,7 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
             else
                 out = [hs.last() else []]
             i = end
+    glue_gc_end(gcs)
     if timed > 0 and not tm.is_empty()
         io.eprint(tm_line(tm, timed))
     if ptoks > 0 and not pns.is_empty()
