@@ -23,7 +23,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             lead=1, shared=1, rope=16, qk_norm=False, probs_b=False, gating=0, norm=None, scale=0.0,
             groups=0, groups_used=0, qkv_fused=False, qkv_bias=False, o_bias=False, att_gate=False,
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
-            head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False)
+            head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -47,6 +47,17 @@ SPECS = {
     # 8 experts in groups of 2, so 4 chunk experts of 16.
     "grovemoe": dict(lead=0, shared=0, qk_norm=True, grove=True,
                      extra={"experts_per_group": 2, "expert_group_scale": 0.5, "expert_chunk_feed_forward_length": 16}),
+    # Every second layer a mixture in a latent width of 32; rotation on the window layers only
+    # (window 8, every fourth layer full); post norms; q and k norms.
+    "maion-coder": dict(lead=0, shared=0, qk_norm=True, post_norms=True, moe_step=2, latent=32, norm=True, swa=8,
+                        extra={"interleave_moe_layer_step": 2, "moe_latent_size": 32,
+                               "attention.sliding_window_pattern": [True, True, True, False]}),
+    # Window 8 on three of four layers, rotation on all but the last (its own pattern), attention
+    # sinks, q and k norms, sigmoid routing with a selection bias; a window base the graph ignores.
+    "flint": dict(qk_norm=True, sinks=True, probs_b=True, gating=2, norm=True, scale=2.5, swa=8,
+                  extra={"attention.sliding_window_pattern": [True, True, True, False],
+                         "attention.rope_pattern": [1, 1, 1, 0],
+                         "rope.freq_base_swa": 500.0}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -103,7 +114,11 @@ def main():
     if s["swa"]:
         k("attention.sliding_window", s["swa"])
     for name, v in s["extra"].items():
-        k(name, v)
+        if isinstance(v, list):
+            w.add_key_value(f"{arch}.{name}", v, gguf.GGUFValueType.ARRAY,
+                            sub_type=gguf.GGUFValueType.BOOL if isinstance(v[0], bool) else gguf.GGUFValueType.UINT32)
+        else:
+            k(name, v)
     for name, f in src.fields.items():
         if name.startswith("tokenizer."):
             v = f.contents()
@@ -157,12 +172,18 @@ def main():
         if s["qk_norm"]:
             t(f"{p}.attn_q_norm.weight", hd, one=True)
             t(f"{p}.attn_k_norm.weight", hd, one=True)
+        if s["sinks"]:
+            t(f"{p}.attn_sinks.weight", nh, sd=1.0)
         if s["att_gate"]:
             t(f"{p}.attn_gate.weight", nq, dim)
         if s["out_norm"]:
             t(f"{p}.attn_output_norm.weight", dim, one=True)
         elif s["post_attn_norm"]:
             t(f"{p}.post_attention_norm.weight", dim, one=True)
+        elif s["post_norms"]:
+            t(f"{p}.post_attention_norm.weight", dim, one=True)
+            t(f"{p}.ffn_norm.weight", dim, one=True)
+            t(f"{p}.post_ffw_norm.weight", dim, one=True)
         else:
             t(f"{p}.ffn_norm.weight", dim, one=True)
             if s["norm_bias"]:
@@ -177,9 +198,13 @@ def main():
         t(f"{p}.ffn_gate_inp.weight", ne, dim, sd=0.5)
         if s["probs_b"]:
             t(f"{p}.exp_probs_b.bias", ne, sd=0.1)
-        t(f"{p}.ffn_gate_exps.weight", ne, fe, dim)
-        t(f"{p}.ffn_up_exps.weight", ne, fe, dim)
-        t(f"{p}.ffn_down_exps.weight", ne, dim, fe)
+        ed = s["latent"] or dim
+        if s["latent"]:
+            t(f"{p}.ffn_latent_down.weight", ed, dim)
+            t(f"{p}.ffn_latent_up.weight", dim, ed)
+        t(f"{p}.ffn_gate_exps.weight", ne, fe, ed)
+        t(f"{p}.ffn_up_exps.weight", ne, fe, ed)
+        t(f"{p}.ffn_down_exps.weight", ne, ed, fe)
         if s["grove"]:
             nc, fc = ne // s["extra"]["experts_per_group"], s["extra"]["expert_chunk_feed_forward_length"]
             t(f"{p}.ffn_gate_chexps.weight", nc, fc, dim)

@@ -81,7 +81,8 @@ pub struct GdnState
     gb List[float]
     ## The state after `n` positions: `nv` heads, each `hv` rows of `hk` and
     ## then the head's outputs of the last position (a list a head, so that
-    ## the heads advance on the pool, `gdn_heads`).
+    ## the heads advance on the pool, `gdn_heads`). By columns when `cols`
+    ## is not 0 (`gdn_cols`, then the outputs).
     s List[List[float]]
     n int
     ## `ck[i]`: the state after `ckp[i]` positions, a multiple of `GDN_CK`,
@@ -93,6 +94,10 @@ pub struct GdnState
     w int
     nv2 int
     ckp List[int] = []
+    ## `hv` when `s` and every copy in `ck` are by columns (each column's
+    ## step on vectors over the rows, `gdn_head`); 0 when by rows, as a
+    ## prefix file keeps them (kvstate.ail).
+    cols int = 0
 
 ## Positions between the copies of a state (`GdnState.ck`).
 GDN_CK := 32
@@ -129,6 +134,7 @@ fn new_gdn_state(l Layer) GdnState
         ck: [],
         w: gdn_conv(g),
         nv2: gdn_gates(g) + g.nv,
+        cols: g.hv,
     )
 
 ## A copy of `st` in a cell of its own (`sealed`).
@@ -142,6 +148,7 @@ fn gdn_copy(st ref GdnState) ref GdnState
         w: st.w,
         nv2: st.nv2,
         ckp: st.ckp,
+        cols: st.cols,
     )
 
 ## The gates a position: one a value head, KDA's one a key feature of each.
@@ -306,13 +313,16 @@ fn gdn_heads(
             out.push(heads[h][j])
     out
 
-## One value head of `gdn_advance`: its state `s` (`hv` rows of `hk`, then
-## the last token's outputs, which it ignores) decayed by `gk` (column `i`
-## by `gk[i]`: KDA's gate a key feature, else the head's gate in each) and taught `v`
-## (`c[v0..v0 + hv]`) against `k` with rate `beta`, then its outputs
-## `M q * scale`: the head's next list. A new list, not `s` changed in place:
-## a parallel loop may not pass a captured list's element as `mut`
-## (conc.par.13).
+## One value head of `gdn_advance`: its state `s` (by columns: column `i`
+## of the `hv` rows from `i * hv`, then the last token's outputs, which it
+## ignores) decayed by `gk` (column `i` by `gk[i]`: KDA's gate a key
+## feature, else the head's gate in each) and taught `v` (`c[v0..v0 + hv]`)
+## against `k` with rate `beta`, then its outputs `M q * scale`: the head's
+## next list. Each column's step runs on vectors over the rows
+## (`gdn_col1_from`, `gdn_col2`), each row's sums still added column after
+## column, so the bits are those of the rows one at a time. A new list, not
+## `s` changed in place: a parallel loop may not pass a captured list's
+## element as `mut` (conc.par.13).
 fn gdn_head(
     s List[float],
     q List[float],
@@ -327,28 +337,69 @@ fn gdn_head(
 ) List[float]
     mut ns := List[float]()
     ns.reserve(hv * hk + hv)
-    mut out := List[float]()
-    out.reserve(hv)
-    mut row := [0.0 for _i in 0..hk]
-    for j in 0..hv
-        at := j * hk
-        mut sum := 0.0
-        for i in 0..hk
-            row[i] = s[at + i] * gk[i]
-            sum += row[i] * k[i]
-        dl := (c[v0 + j] - sum) * beta
-        mut o := 0.0
-        for i in 0..hk
-            row[i] += dl * k[i]
-            o += row[i] * q[i]
-            ns.push(row[i])
-        out.push(o * scale)
-    ns.extend(out)
+    mut u := [0.0 for _j in 0..hv]
+    mut o := [0.0 for _j in 0..hv]
+    mut col := [0.0 for _j in 0..hv]
+    mut dl := [0.0 for _j in 0..hv]
+    gdn_head_into(mut ns, mut u, mut o, mut col, mut dl, s, q, k, c, v0, gk, beta, scale)
     ns
+
+## `gdn_head` into `ns` (`u`, `o`, `col` and `dl` lists of a row each, at 0):
+## every list a parameter, so the column steps run on vectors.
+fn gdn_head_into(
+    mut ns List[float],
+    mut u List[float],
+    mut o List[float],
+    mut col List[float],
+    mut dl List[float],
+    s List[float],
+    q List[float],
+    k List[float],
+    c List[float],
+    v0 int,
+    gk List[float],
+    beta float,
+    scale float,
+)
+    hv := u.len()
+    for i in 0..k.len()
+        gdn_col1_from(mut col, mut u, s, i * hv, gk[i], k[i])
+        ns.extend(col)
+    for j in 0..hv
+        dl[j] = (c[v0 + j] - u[j]) * beta
+    for i in 0..k.len()
+        gdn_col2(mut ns, mut o, i * hv, dl, k[i], q[i])
+    for j in 0..hv
+        ns.push(o[j] * scale)
+
+## `gdn_col1` from the old state `s` into `col`.
+fn gdn_col1_from(mut col List[float], mut u List[float], s List[float], b int, gi float, ki float)
+    for j in 0..u.len()
+        e := s[b + j] * gi
+        col[j] = e
+        u[j] = u[j] + e * ki
+
+## The state of `st` by columns (`GdnState.cols`), its copies too: a state
+## read from a prefix file is by rows.
+fn gdn_by_cols(g Gdn, st ref GdnState)
+    if st.cols != 0 or g.hv == 0
+        return
+    hs := g.hv * g.hk
+    st.s = [gdn_cols(r, g.hv, g.hk).concat(r[hs..]) for r in st.s]
+    st.ck = [[gdn_cols(r, g.hv, g.hk).concat(r[hs..]) for r in cp] for cp in st.ck]
+    st.cols = g.hv
+
+## The heads `s` by rows, as a prefix file keeps them: `s` itself when
+## `cols` is 0, else `gdn_rows` of each (`hv` is `cols`).
+pub fn gdn_by_rows(s List[List[float]], cols int) List[List[float]]
+    if cols == 0
+        return s
+    [gdn_rows(r, r[r.len() - cols..], cols, r.len() / cols - 1) for r in s]
 
 ## Replays the positions the state is behind its history (after
 ## `truncate`).
 fn gdn_catch_up(g Gdn, st ref GdnState, eps float)
+    gdn_by_cols(g, st)
     w := gdn_conv(g)
     have := st.hist.len() / w
     while st.n < have
@@ -437,88 +488,118 @@ fn gdn_run(g Gdn, ps List[List[List[float]]], st ref GdnState, eps float) List[L
     for t in 0..nt
         if gdn_copy_due(st, t0 + t + 1)
             cks.push(t)
-    r := g.nv / g.nk
-    heads := [
-        gdn_run_head(
-            g,
-            st,
-            qs,
-            ks,
-            cs,
-            ges,
-            t0,
-            h,
-            if g.tiled then h % g.nk else h / r,
-            scale,
-            cks,
-        ) par
-        for h in 0..g.nv
-    ]
-    st.s = [hd.s for hd in heads]
+    # Each token's rates, `nv` a token (read here: the heads below run
+    # with the state lent out of `st`).
+    bs := [st.gb[(t0 + t) * (ng + g.nv) + ng + h] for t in 0..nt for h in 0..g.nv]
+    os, cps := gdn_run_heads(g, mut st.s, qs, ks, cs, ges, bs, scale, cks)
     for i in 0..cks.len()
-        gdn_keep(st, [hd.ck[i] for hd in heads], t0 + cks[i] + 1)
+        gdn_keep(st, [cp[i] for cp in cps], t0 + cks[i] + 1)
     st.n = t0 + nt
-    [gdn_gate_out(g, [hd.o[t] for hd in heads].flatten(), ps[t][1], eps) for t in 0..nt]
+    [gdn_gate_out(g, [o[t] for o in os].flatten(), ps[t][1], eps) for t in 0..nt]
 
 ## Channels `i0` to `i1 - 1` of `gdn_conv_at` for the `nt` positions from
 ## `t0`: one list a position.
 fn gdn_conv_run(g Gdn, st ref GdnState, t0 int, nt int, i0 int, i1 int) List[List[float]]
     [gdn_conv_part(g, st, t0 + t, i0, i1) for t in 0..nt]
 
-## A value head of `gdn_run`: its state after the run (`gdn_head`'s list),
-## its outputs a token, and its state after each token `cks` names.
-struct RunHead
-    s List[float]
-    o List[List[float]]
-    ck List[List[float]]
-
-## Value head `h` (key head `kh`) of `gdn_run` over the run's tokens from
-## position `t0`: `gdn_head` token after token on one list changed in place,
-## each number computed as there.
-fn gdn_run_head(
+## The value heads of `gdn_run` on the pool (`gdn_run_head`), each
+## replacing its list of `heads` with its state after the run: each head's
+## outputs a token, and its states after the tokens `cks` names.
+fn gdn_run_heads(
     g Gdn,
-    st ref GdnState,
+    mut heads List[List[float]],
     qs List[List[List[float]]],
     ks List[List[List[float]]],
     cs List[List[float]],
     ges List[List[float]],
-    t0 int,
+    bs List[float],
+    scale float,
+    cks List[int],
+)(List[List[List[float]]], List[List[List[float]]])
+    r := g.nv / g.nk
+    mut os := [List[List[float]]() for _h in 0..g.nv]
+    mut cps := [List[List[float]]() for _h in 0..g.nv]
+    par for h in 0..g.nv
+        kh := if g.tiled then h % g.nk else h / r
+        s1, o1, c1 := gdn_run_head(g, heads[h], qs, ks, cs, ges, bs, h, kh, scale, cks)
+        heads[h] = s1
+        os[h] = o1
+        cps[h] = c1
+    (os, cps)
+
+## Value head `h` (key head `kh`) of `gdn_run` over the run's tokens from
+## its state `old`: `gdn_head` token after token, the first from `old` into
+## a new list, the rest on that list in place, each number computed as
+## there. Its state after the run, its outputs a token, and its state after
+## each token `cks` names.
+fn gdn_run_head(
+    g Gdn,
+    old List[float],
+    qs List[List[List[float]]],
+    ks List[List[List[float]]],
+    cs List[List[float]],
+    ges List[List[float]],
+    bs List[float],
     h int,
     kh int,
     scale float,
     cks List[int],
-) RunHead
+)(List[float], List[List[float]], List[List[float]])
     hv := g.hv
     hk := g.hk
     kd := g.nk * hk
     v0 := 2 * kd + h * hv
-    ng := gdn_gates(g)
     kda := g.kda != none
-    # The state by columns (`tr[i * hv + j]` row `j`, column `i`): each
-    # column's step runs on vectors over the rows (`gdn_col1`, `gdn_col2`),
-    # each row's sums still added column after column, so the bits are
-    # those of the rows one at a time.
-    mut tr := gdn_cols(st.s[h], hv, hk)
+    # The state by columns (`tr[i * hv + j]` row `j`, column `i`, then the
+    # outputs, `GdnState.cols`): each column's step runs on vectors over the
+    # rows (`gdn_col1`, `gdn_col2`), each row's sums still added column
+    # after column, so the bits are those of the rows one at a time.
+    mut tr := List[float]()
+    tr.reserve(hv * hk + hv)
     mut os := List[List[float]]()
     mut ck := List[List[float]]()
     mut c := 0
     mut u := [0.0 for _j in 0..hv]
     mut o := [0.0 for _j in 0..hv]
+    mut col := [0.0 for _j in 0..hv]
     mut dl := [0.0 for _j in 0..hv]
     for t in 0..cs.len()
         q := qs[t][kh]
         k := ks[t][kh]
         ge := ges[t]
         gk := if kda then ge[h * hk..(h + 1) * hk] else [ge[h] for _i in 0..hk]
-        beta := st.gb[(t0 + t) * (ng + g.nv) + ng + h]
-        gdn_step_cols(mut tr, mut u, mut o, mut dl, gk, k, q, cs[t], v0, beta)
-        out := [o[j] * scale for j in 0..hv]
+        beta := bs[t * g.nv + h]
+        mut out := List[float]()
+        if t == 0
+            gdn_head_into(
+                mut tr,
+                mut u,
+                mut o,
+                mut col,
+                mut dl,
+                old,
+                q,
+                k,
+                cs[t],
+                v0,
+                gk,
+                beta,
+                scale,
+            )
+            out = tr[hv * hk..]
+        else
+            gdn_step_cols(mut tr, mut u, mut o, mut dl, gk, k, q, cs[t], v0, beta)
+            out = [o[j] * scale for j in 0..hv]
+            if (c < cks.len() and cks[c] == t) or t == cs.len() - 1
+                for j in 0..hv
+                    tr[hv * hk + j] = out[j]
         if c < cks.len() and cks[c] == t
-            ck.push(gdn_rows(tr, out, hv, hk))
+            ck.push(tr)
             c += 1
         os.push(out)
-    last := if os.is_empty() then st.s[h][hv * hk..] else os[os.len() - 1]
-    RunHead(s: gdn_rows(tr, last, hv, hk), o: os, ck: ck)
+    if cs.is_empty()
+        tr = old
+    (tr, os, ck)
 
 ## A head's state (`hv` rows of `hk`, then its `hv` outputs) by columns.
 fn gdn_cols(s List[float], hv int, hk int) List[float]
