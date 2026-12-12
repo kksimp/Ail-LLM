@@ -305,7 +305,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
@@ -426,7 +426,7 @@ class GModel(Model):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "jamba" or (arch == "granitehybrid" and not g("rope.scaling.finetuned", True)):
             self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
-        elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1", "maion-coder"):
+        elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1", "maion-coder", "ricursive"):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "llama4" and swa:
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
@@ -560,6 +560,12 @@ class GModel(Model):
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
             L["post1"] = None if oss or n2 == "post_attention_norm" else post(f"blk.{i}.post_attention_norm")
             L["sinks"] = opt(f"blk.{i}.attn_sinks.weight")
+            # Ricursive: the values read the scaled embedding plus sigmoid(lambda) times the normed
+            # input's difference from it; its SwiGLU clamped (llama.cpp's ggml_swiglu_clamp).
+            lam = opt(f"blk.{i}.attn_vres_lambda.weight")
+            L["vres"] = None if lam is None else 1.0 / (1.0 + np.exp(-float(lam[0])))
+            sc = g("swiglu_clamp", 0.0) if arch == "ricursive" else 0.0
+            L["swclamp"] = float(sc[i] if isinstance(sc, list) else sc)
             L["att_gate"] = get(f"blk.{i}.attn_gate.weight") if (f"blk.{i}.attn_gate.weight" in t and f"blk.{i}.ssm_ba.weight" not in t) else None
             L["mla"] = None
             L["nh"], L["nkv"] = self.nh_l[i], self.nkv_l[i]
@@ -953,7 +959,11 @@ class GModel(Model):
             a = 0.5 * u * (1.0 + np.tanh(0.7978845608028654 * (u + 0.044715 * u ** 3)))
         else:
             gt = L["gate_proj"] @ h + L["gate_proj.b"]
-            if self.gelu:
+            if L.get("swclamp", 0.0) > 0.0:
+                lim = L["swclamp"]
+                gc = np.minimum(gt, lim)
+                a = gc / (1.0 + np.exp(-gc)) * np.clip(u, -lim, lim)
+            elif self.gelu:
                 a = 0.5 * gt * (1.0 + np.tanh(0.7978845608028654 * (gt + 0.044715 * gt ** 3))) * u
             else:
                 a = gt / (1.0 + np.exp(-gt)) * u
@@ -1060,6 +1070,7 @@ class GModel(Model):
             x = x + self.pos_embd[pos]
         if self.embd_norm[0] is not None:
             x = self.norm(x, *self.embd_norm)
+        self.x0 = x
         for i, L in enumerate(self.layers):
             self.x_in = x  # the layer's input, which SmallThinker's router reads
             h = self.norm(x, L["ln1"], L["ln1b"]) if L["ln1"] is not None or self.ln else x
@@ -1087,7 +1098,8 @@ class GModel(Model):
                         qg = q.reshape(nh, 2, self.hd)
                         q, qgate = qg[:, 0].reshape(-1), qg[:, 1].reshape(-1)
                     k = clip(L["k_proj"] @ h + L["k_proj.b"])
-                    v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(nkv, self.hd)
+                    hv = h if L["vres"] is None else self.x0 + (h - self.x0) * L["vres"]
+                    v = clip(L["v_proj"] @ hv + L["v_proj.b"]).reshape(nkv, self.hd)
                 q = q.reshape(nh, self.hd) if self.qk_after else q
                 k = k.reshape(nkv, self.hd) if self.qk_after else k
                 inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
