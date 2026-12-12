@@ -4,14 +4,16 @@ llama.cpp where the only small file of an architecture has weights too small to 
 logits (a published tiny random model). Its text is noise; only the arithmetic is checked.
 
     tools/reinit_gguf.py IN.gguf OUT.gguf [--arch NEW] [--drop PREFIX]... [--drop-tensor PREFIX]...
-                         [--set KEY=JSON]... [--shape NAME=JSON]... [--vocab FROM.gguf] [--seed N] [--keep]
+                         [--set KEY=JSON]... [--add KEY=JSON]... [--shape NAME=JSON]... [--vocab FROM.gguf]
+                         [--seed N] [--keep]
 
 --arch renames the architecture and its keys; --drop leaves out the tensors and keys whose names
 (after `blk.N.` for tensors, after `ARCH.` for keys) start with PREFIX; --drop-tensor the tensors
-whose full names start with PREFIX. --set gives key `ARCH.KEY` a new value of the same type (JSON).
+whose full names start with PREFIX. --set gives key `ARCH.KEY` a new value of the same type (JSON);
+--add adds key KEY (full name; JSON: an int or a list of ints is INT32, a float FLOAT32, a string).
 --shape gives every tensor named NAME (after `blk.N.`) a new shape (JSON, numpy order: rows last
 but one), for metadata changed with --set. --vocab takes the tokenizer from another GGUF file and
-sizes the embedding and output rows to it. --keep keeps an F32 file's weights. Needs numpy and llama.cpp's
+sizes the embedding and output rows to it. --keep keeps the weights (quantized ones as stored). Needs numpy and llama.cpp's
 gguf-py (GGUF_PY names its directory, default ../llama.cpp/gguf-py).
 """
 import argparse
@@ -34,6 +36,7 @@ def main():
     ap.add_argument("--drop-tensor", action="append", default=[])
     ap.add_argument("--set", action="append", default=[])
     ap.add_argument("--shape", action="append", default=[])
+    ap.add_argument("--add", action="append", default=[])
     ap.add_argument("--vocab")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--keep", action="store_true", help="keep the weights (F32): only rename, drop and set")
@@ -75,6 +78,13 @@ def main():
             w.add_key_value(new, v, f.types[0])
     if sets:
         raise SystemExit(f"reinit_gguf: no such keys: {', '.join(sets)}")
+    T = gguf.GGUFValueType
+    for k, v in (x.split("=", 1) for x in a.add):
+        v = json.loads(v)
+        if isinstance(v, list):
+            w.add_key_value(k, v, T.ARRAY, sub_type=T.INT32 if all(isinstance(e, int) for e in v) else T.FLOAT32)
+        else:
+            w.add_key_value(k, v, T.STRING if isinstance(v, str) else T.INT32 if isinstance(v, int) else T.FLOAT32)
     for t in r.tensors:
         n = t.name
         base = n.split(".", 2)[2] if n.startswith("blk.") else n
@@ -85,6 +95,9 @@ def main():
             shape = shapes[base]
         if n_vocab and base in ("token_embd.weight", "output.weight"):
             shape = (n_vocab,) + shape[1:]
+        if a.keep and t.tensor_type not in (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16):
+            w.add_tensor(n, t.data, raw_shape=t.data.shape, raw_dtype=t.tensor_type)
+            continue
         if a.keep:
             w.add_tensor(n, np.asarray(t.data, dtype=np.float32).reshape(shape))
             continue
