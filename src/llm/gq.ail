@@ -107,14 +107,15 @@ fn fmt_name(fmt int) str
 pub fn is_dq(fmt int) bool
     fmt >= FMT_F16 and not is_qmoe(fmt)
 
-## Whether `fmt` is a block format of a mixture's experts that AIL's row
-## kernels take (`rows_q5_0`, `rows_mxfp4`: type.bytes.61): 32 weights a
-## block, each a small integer times the block's scale, so a row is the
-## integer sums of the 8-bit inputs folded with the scales, as Q4_0's
-## (`qmoe_rows`). Only the CPU's passes run them; the block prompts, the
+## Whether `fmt` is a 32-weight block format that AIL's row kernels take
+## (`rows_q5_0`, `rows_mxfp4`: type.bytes.61; `rows_iq4_nl`, `rows_iq4_xs`:
+## type.bytes.69): each weight a small integer times the block's scale, so a
+## row is the integer sums of the 8-bit inputs folded with the scales, as
+## Q4_0's (`qmoe_rows`, `qmoe_call`), several tokens in the lanes of one call
+## (`gguf_k`). Only the CPU's passes run them; the block prompts, the
 ## devices and the head picks treat them as `is_dq` (`no_kernel`).
 pub fn is_qmoe(fmt int) bool
-    fmt == FMT_Q5_0 or fmt == FMT_MXFP4
+    fmt == FMT_Q5_0 or fmt == FMT_MXFP4 or fmt == FMT_IQ4_NL or fmt == FMT_IQ4_XS
 
 ## Whether `fmt` has none of the kernels of the block prompts and the
 ## devices: `is_dq`, or one of `is_qmoe`.
@@ -345,6 +346,8 @@ fn kfused(m QLin, a int, b int) bool
 ## tokens: a run's most), Q5_K with one lane a token (`rows_q5_k`). As
 ## `kfused`, on every target.
 fn kfused_n(m QLin, planes int, n int) bool
+    if is_qmoe(m.fmt)
+        return true
     if m.fmt == FMT_Q4_K
         return planes == 1 or n <= 5
     if m.fmt == FMT_Q5_K
@@ -354,6 +357,10 @@ fn kfused_n(m QLin, planes int, n int) bool
 ## Rows `r0` to `r1 - 1` of `m` (`kfused_n`) against run `j` of `gb`, pushed
 ## to `ys` row by row, a row's tokens side by side.
 fn krows_n(mut ys List[float], d bytes, m QLin, r0 int, r1 int, gb GBlock, j int)
+    if is_qmoe(m.fmt)
+        cx := if gb.planes == 1 then gb.cx[j] else []
+        qmoe_call(mut ys, d, m, gb.runs[j], gb.sx[j], cx, r0, r1)
+        return
     nb := m.cols / 256
     w := m.woff
     e := w + m.rows * nb * kblock_bytes(m.fmt)
@@ -374,14 +381,16 @@ fn gblock_bytes(fmt int) int
         return 18
     if fmt == FMT_Q5_0
         return 22
-    if fmt == FMT_MXFP4
+    if fmt == FMT_MXFP4 or fmt == FMT_IQ4_XS
         return 17
+    if fmt == FMT_IQ4_NL
+        return 18
     34
 
 ## The middle of a block format's weight range, for the 8-bit mode's rounding
 ## correction (`Q_MID`): a Q4_0 weight is -8 to 7 and a Q6_K one -32 to 31.
 fn gmid(fmt int) float
-    if fmt == FMT_Q8_0 or fmt == FMT_MXFP4
+    if fmt == FMT_Q8_0 or fmt == FMT_MXFP4 or fmt == FMT_IQ4_NL or fmt == FMT_IQ4_XS
         return 0.0
     -0.5
 
@@ -749,64 +758,27 @@ fn grows(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p GP
         ys.push(acc)
 
 ## Rows `a` to `b - 1` of an `is_qmoe` matrix `m` times x (packed by
-## `gpack`), pushed to `ys`, read in place (type.bytes.61). One plane (the
-## 8-bit mode): `rows_q5_0` or `rows_mxfp4`, one lane, whose sums and Q5_0
-## fold AIL assembles. Three planes: each plane's block sums by `sums_q5_0`
-## or `sums_mxfp4` (assembled), then each block's term added in order as the
-## `rows_*` contract adds it, `d * sx * v`, `d` Q5_0's half or MXFP4's
-## `2^(e - 128)` (`MX_SCALE`): the kernels take three planes as four lanes,
-## and their several-lane form runs AIL's definitions, many times slower. So
-## a pass's tokens also take these one at a time (`gguf_k`).
+## `gpack`), pushed to `ys`, read in place: the runtime's `rows_*` call of
+## the format (type.bytes.61, type.bytes.69), one plane in one lane or three
+## in four, the terms of its contract in order.
 fn qmoe_rows(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p GPack)
-    bs := gblock_bytes(m.fmt)
+    qmoe_call(mut ys, d, m, p.xt, p.sx, p.cx, a, b)
+
+## Rows `a` to `b - 1` of an `is_qmoe` matrix `m` against the lanes `xt`
+## (`block_i8`) with their scales `sx` and corrections `cx` (empty with
+## three planes), by the runtime's call of the format.
+fn qmoe_call(mut ys List[float], d bytes, m QLin, xt bytes, sx List[float], cx List[float], a int, b int)
     nb := m.cols / GBLOCK
-    rb := nb * bs
-    q5 := m.fmt == FMT_Q5_0
-    if p.planes == 1 and QMOE_ROWS
-        w := m.woff
-        if q5
-            ys.rows_q5_0(d[w..w + m.rows * rb], p.xt, p.sx, p.cx, nb, a, b)
-        else
-            ys.rows_mxfp4(d[w..w + m.rows * rb], p.xt, p.sx, p.cx, nb, a, b)
-        return
-    mxs := MX_SCALE
-    mut s0 := List[int]()
-    mut s1 := List[int]()
-    mut s2 := List[int]()
-    for r in a..b
-        off := m.woff + r * rb
-        if q5
-            s0.sums_q5_0(d[off..off + rb], p.x0)
-        else
-            s0.sums_mxfp4(d[off..off + rb], p.x0)
-        mut acc := 0.0
-        mut at := off
-        if p.planes == 1
-            for g in 0..nb
-                sc := if q5 then bf[d.u16_le(at)] else mxs[d.u8(at)]
-                acc = acc + sc * (p.sx[g] * s0[g].to_float() + p.cx[g])
-                at += bs
-        else
-            if q5
-                s1.sums_q5_0(d[off..off + rb], p.x1)
-                s2.sums_q5_0(d[off..off + rb], p.x2)
-            else
-                s1.sums_mxfp4(d[off..off + rb], p.x1)
-                s2.sums_mxfp4(d[off..off + rb], p.x2)
-            for g in 0..nb
-                sc := if q5 then bf[d.u16_le(at)] else mxs[d.u8(at)]
-                sum := s0[g] + 256 * s1[g] + 65536 * s2[g]
-                acc = acc + sc * p.sx[g] * sum.to_float()
-                at += bs
-        ys.push(acc)
-
-## Whether one plane goes to `rows_q5_0` and `rows_mxfp4` (else the loop of
-## three planes with one): the same bits; the kernels measured 1.3 to 1.9
-## times faster a row on the x86 cloud box (2026-12-12).
-QMOE_ROWS := true
-
-## MXFP4's block scale for each exponent byte `e`: `2^(e - 128)`, exact.
-MX_SCALE := [2.0.pow((e - 128).to_float()) for e in 0..256]
+    w := m.woff
+    e := w + m.rows * nb * gblock_bytes(m.fmt)
+    if m.fmt == FMT_Q5_0
+        ys.rows_q5_0(d[w..e], xt, sx, cx, nb, a, b)
+    elif m.fmt == FMT_MXFP4
+        ys.rows_mxfp4(d[w..e], xt, sx, cx, nb, a, b)
+    elif m.fmt == FMT_IQ4_NL
+        ys.rows_iq4_nl(d[w..e], xt, sx, cx, nb, a, b)
+    else
+        ys.rows_iq4_xs(d[w..e], xt, sx, cx, nb, a, b)
 
 ## Rows `a` to `b - 1` of a GGUF-format `m` times x (packed by `gpack`),
 ## pushed to `ys`, by the kernel of its format.
@@ -1729,7 +1701,7 @@ fn gguf_k(ms List[QLin], nt int) bool
     m0 := ms[0]
     nt > 1
         and nt <= steps_max(m0.act8)
-        and ms.all(|m| m.fmt != FMT_MLX and not no_kernel(m.fmt) and not m.accel)
+        and ms.all(|m| m.fmt != FMT_MLX and not is_dq(m.fmt) and not m.accel)
 
 ## The tokens `xs` packed by `gpack` as one block (`gblock_of`).
 fn gkblock(xs List[List[float]], m QLin) GBlock
@@ -1796,8 +1768,21 @@ fn gmatvecs_k(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) List
     bf := f16_table()
     xs := [[((c * 37 + t * 11) % 101 - 50).to_float() / 7.0 for c in 0..cols] for t in 0..16]
     # Every format in one call, rows not a multiple of the call sizes.
-    fmts := [FMT_Q4_K, FMT_Q4_K, FMT_Q6_K, FMT_Q4_0, FMT_Q8_0, FMT_Q5_K, FMT_Q3_K, FMT_Q2_K]
-    rowss := [37, 5, 300, 21, 13, 9, 11, 7]
+    fmts := [
+        FMT_Q4_K,
+        FMT_Q4_K,
+        FMT_Q6_K,
+        FMT_Q4_0,
+        FMT_Q8_0,
+        FMT_Q5_K,
+        FMT_Q3_K,
+        FMT_Q2_K,
+        FMT_Q5_0,
+        FMT_IQ4_NL,
+        FMT_IQ4_XS,
+        FMT_MXFP4,
+    ]
+    rowss := [37, 5, 300, 21, 13, 9, 11, 7, 19, 6, 10, 5]
     mut d := b""
     mut offs := List[int]()
     for i in 0..fmts.len()
