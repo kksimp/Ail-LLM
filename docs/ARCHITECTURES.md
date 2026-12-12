@@ -498,9 +498,14 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
-## Other decoders, not yet (7)
+## Draft heads (1)
 
-`gptj`, `clef`, `clef-omni`, `vllm-decision2`, `gemma4-assistant`, `eagle3`, `dflash`
+`eagle3` is not a model on its own: it drafts for its main model through `--helper`
+([USAGE](USAGE.md), "A helper model drafts").
+
+## Other decoders, not yet (6)
+
+`gptj`, `clef`, `clef-omni`, `vllm-decision2`, `gemma4-assistant`, `dflash`
 
 ## Checked on the PC
 

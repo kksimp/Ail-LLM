@@ -1330,6 +1330,27 @@ lost more. It is kept for machines where the main model is much slower than the 
 and a several-token pass is cheap. `AIL_LLM_HELPER_WAIT=MS` makes the generation wait for
 the helper's first token (timing).
 
+**An EAGLE-3 head.** `--helper FILE.gguf` also takes an EAGLE-3 draft head
+(`general.architecture` `eagle3`, as llama.cpp's converter writes it with
+`--target-model-dir`; [src/llm/eagle3.ail](../src/llm/eagle3.ail)). It is one decoder
+layer that reads the main model's hidden states at the three layers in
+`eagle3.target_layers`, so it needs no second model: the main model keeps those layers'
+outputs while it decodes (only when such a head is loaded; otherwise nothing is kept), the
+head turns them into its own input with `fc`, and drafts greedily from there, each
+drafted position's state becoming the next one's input. Its small vocabulary maps to the
+main model's ids through `d2t`. It runs in turn with the main model on the same cores
+(there is no spare unit for it to own), CPU decode only: `--gpu-layers` refuses it. The
+drafts go through the usual checked pass, so output stays exactly the main model's alone,
+and the self-check above switches it off when it does not pay. `AIL_LLM_E3_TRACE=1` prints
+each proposal on stderr.
+
+Measured (cloud x86, 4 threads, Qwen3-0.6B Q4_K_M with a published EAGLE-3 head for it,
+converted to F16, greedy, 128 tokens): output the same as plain decoding; with the
+self-check held off (`AIL_LLM_HELPER_ALWAYS=1`, tests only) 25 of 29 drafted tokens were
+chosen, but a step of the head took about 14 ms and a pass of several tokens costs about
+as much as the tokens one by one there, so the self-check turns it off and decode stays at
+plain speed.
+
 ## The checker gate, an opt-in mode (`--gate`)
 
 Off unless asked for. With `--gate` each finished line of generated AIL is checked by
