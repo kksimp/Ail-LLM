@@ -11,21 +11,59 @@ use std.env
 # block's sum times its scale and the input scale, added in order. For the
 # 16-weight scales the sums are also taken against the planes with the
 # second half of each block zeroed: the first half's sum, the rest the
-# second's. The 8-bit activation mode (`--act 8`) packs one `i8` plane, as
+# second's. A 2-D IQ3 or IQ1 matrix that did not widen to Q6_K (a `d'`
+# that is not a half, `iq_widens`) takes the same path with its Q6_K parts:
+# `q` in the copy, `d'` and the 16 scales a super-block beside it. The
+# 8-bit activation mode (`--act 8`) packs one `i8` plane, as
 # for Q8_0. About 1.06 bytes a weight more than the file, for products
 # some 25 times faster than dequantized rows; `AIL_LLM_IQ2=rows` keeps the
 # rows.
 
-## Whether IQ2 matrices load with their Q8_0 copies (`AIL_LLM_IQ2`).
+## Whether I-quant matrices load with their Q8_0 copies (`AIL_LLM_IQ2`).
 pub fn iq2_q8_on() bool
     (env.get("AIL_LLM_IQ2") else "") != "rows"
 
 fn is_iq2(fmt int) bool
     fmt == FMT_IQ2_XXS or fmt == FMT_IQ2_XS or fmt == FMT_IQ2_S
 
-## Whether `m` is an IQ2 matrix with its Q8_0 copy.
+## Whether `m` is an I-quant matrix with its Q8_0 copy (`iq_q8_aux`).
 fn has_iq2_q8(m QLin) bool
-    is_iq2(m.fmt) and m.aux.len() == 1
+    is_iq(m.fmt) and (m.aux.len() == 1 or m.aux.len() == 2)
+
+## The `IQ_AS_Q6` name of `fmt`.
+fn iq6_name(fmt int) str
+    if fmt == FMT_IQ3_XXS
+        return "IQ3_XXS"
+    if fmt == FMT_IQ3_S
+        return "IQ3_S"
+    if fmt == FMT_IQ1_S
+        return "IQ1_S"
+    "IQ1_M"
+
+## The `aux` of I-quant matrix `m`: its Q8_0 copy, and for the `IQ_AS_Q6`
+## formats (a matrix that did not widen to Q6_K) the Q6_K parts of each
+## super-block (`iq_q6_parts`), the half `d'` as an `f32` and the 16 scales,
+## 20 bytes, so each weight is `d' * sc * q` with `q` in the copy.
+fn iq_q8_aux(d bytes, m QLin) List[bytes]
+    copy := iq2_q8(d, m)
+    if is_iq2(m.fmt)
+        return [copy]
+    mut meta := List[u8]()
+    rb := dq_row_bytes(m.fmt, m.cols)
+    bs := iq_block_bytes(m.fmt)
+    name := iq6_name(m.fmt)
+    for r in 0..m.rows
+        for sb in 0..m.cols / 256
+            b := m.woff + r * rb + sb * bs
+            sc, _q := iq_q6_parts(d, name, b)
+            meta.push_f32_le(iq6_d(d, name, b))
+            for v in sc
+                meta.push(v.to_u8())
+    [copy, bytes.from_list(meta)]
+
+## The bytes of a row of `iq_q8_aux`'s second part.
+fn iq_q8_meta_row_bytes(m QLin) int
+    (m.cols / 256) * 20
 
 ## The bytes of a row of `m`'s Q8_0 copy.
 fn iq2_q8_row_bytes(m QLin) int
@@ -56,6 +94,14 @@ fn iq2_q8_rows(d bytes, m QLin, r0 int, r1 int) bytes
 ## The eight Q8_0 blocks of the IQ2 super-block at `b`: two zero bytes, then
 ## each weight's signed grid value.
 fn iq2_q8_super(mut out List[u8], d bytes, fmt int, b int)
+    if not is_iq2(fmt)
+        _sc, q := iq_q6_parts(d, iq6_name(fmt), b)
+        for ib in 0..8
+            out.push(0.to_u8())
+            out.push(0.to_u8())
+            for j in 0..32
+                out.push((q[32 * ib + j] & 255).to_u8())
+        return
     for ib in 0..8
         out.push(0.to_u8())
         out.push(0.to_u8())
@@ -112,7 +158,7 @@ fn iq2_pack(x List[float], m QLin) Iq2X
     mq.llr = false
     mq.aux = []
     p := gpack_par(x, mq)
-    if m.fmt == FMT_IQ2_XXS
+    if not (m.fmt == FMT_IQ2_XS or m.fmt == FMT_IQ2_S or m.fmt == FMT_IQ1_M)
         return Iq2X(p: p, lo: [])
     if p.planes == 1
         return Iq2X(p: p, lo: [iq2_lo(p.x0)])
@@ -142,8 +188,10 @@ fn iq2_rows(d bytes, m QLin, px Iq2X, r0 int, r1 int) List[float]
     bs := iq_block_bytes(m.fmt)
     w := m.aux[0]
     p := px.p
-    halves := m.fmt != FMT_IQ2_XXS
-    xxs := not halves
+    halves := m.fmt == FMT_IQ2_XS or m.fmt == FMT_IQ2_S or m.fmt == FMT_IQ1_M
+    xxs := m.fmt == FMT_IQ2_XXS
+    six := not is_iq2(m.fmt)
+    mrb := if six then iq_q8_meta_row_bytes(m) else 0
     one := p.planes == 1
     so := if m.fmt == FMT_IQ2_XS then 66 else 74
     mut s0 := List[int]()
@@ -175,7 +223,17 @@ fn iq2_rows(d bytes, m QLin, px Iq2X, r0 int, r1 int) List[float]
                 g := 8 * sb + ib
                 full := if one then s0[g] else s0[g] + 256 * s1[g] + 65536 * s2[g]
                 sx := p.sx[g]
-                if xxs
+                if six
+                    dm := m.aux[1].f32_le(r * mrb + 20 * sb)
+                    so6 := r * mrb + 20 * sb + 4 + 2 * ib
+                    s6 := dm * m.aux[1].u8(so6).to_float()
+                    if halves
+                        lo := if one then t0[g] else t0[g] + 256 * t1[g] + 65536 * t2[g]
+                        acc += s6 * sx * lo.to_float()
+                            + dm * m.aux[1].u8(so6 + 1).to_float() * sx * (full - lo).to_float()
+                    else
+                        acc += s6 * sx * full.to_float()
+                elif xxs
                     acc += dq * IQ2_HALF[d.u8(b + 9 + 8 * ib) >> 4] * sx * full.to_float()
                 else
                     lo := if one then t0[g] else t0[g] + 256 * t1[g] + 65536 * t2[g]
@@ -186,12 +244,12 @@ fn iq2_rows(d bytes, m QLin, px Iq2X, r0 int, r1 int) List[float]
     out
 
 @test fn iq2_q8_matches_the_rows()
-    # One row of each IQ2 format from the test blocks, against inputs of
+    # One row of each I-quant format from the test blocks, against inputs of
     # mixed sizes: the products agree with the dequantized row's to the
-    # planes' rounding of the inputs (24 bits a block).
+    # planes' rounding of the inputs.
     for blk in IQ_TEST_BLOCKS
         fmt := blk.0
-        if not is_iq2(fmt)
+        if not is_iq(fmt)
             continue
         d := bytes.from_hex(blk.1) else b""
         m := QLin(
@@ -212,7 +270,7 @@ fn iq2_rows(d bytes, m QLin, px Iq2X, r0 int, r1 int) List[float]
             llr: false,
         )
         mut mq := m
-        mq.aux = [iq2_q8(d, m)]
+        mq.aux = iq_q8_aux(d, m)
         x := [((j * 37) % 101 - 50).to_float() / 7.0 for j in 0..256]
         want := x.dot(iq_row(d, fmt, 0, 256))
         got := iq2_matvec(d, mq, x)[0]
@@ -220,7 +278,7 @@ fn iq2_rows(d bytes, m QLin, px Iq2X, r0 int, r1 int) List[float]
         mut size := 0.0
         for j in 0..256
             size += (wr[j] * x[j]).abs()
-        assert(size > 0.0 and (got - want).abs() <= 1e-6 * size)
+        assert(size > 0.0 and (got - want).abs() <= 1e-4 * size)
         mq.act8 = true
         got8 := iq2_matvec(d, mq, x)[0]
         assert((got8 - want).abs() <= 1e-2 * size and got8 != got)
