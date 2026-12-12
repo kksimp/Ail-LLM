@@ -169,7 +169,12 @@ does, and checks a draft in one batch behind the chosen token (the batched pass 
 after every token): the output is that of a step a token, in fewer weight reads where the
 text repeats. How long a draft may be is decided from the measured times of a step and of a
 pass and from how often drafts held; `--no-lookup` turns drafts off and
-`AIL_LLM_GPU_DRAFT=N` fixes their length (0: none).
+`AIL_LLM_GPU_DRAFT=N` fixes their length (0: none). A size not yet timed is priced by the
+straight line through the sizes timed (passes barely grow with their size: M2, 1.5B, 33.1,
+33.6 and 34.5 ms for 2, 4 and 8 tokens against 10.4 for a step); while only one size is timed
+a draft of 8 is tried, and the first pass of each size is not timed (it builds that batch
+shape's pipelines). stderr's `pass sizes:` and `pass costs:` lines (each size timed, its time
+in 1/100ths of a step, a tree's marked `t`) feed `draftbench`'s columns.
 
 `--gpu-token stdf` and `stdh` are std.gpu.token's float modes (AIL's std.gpu.52): the weights
 dequantised in registers and multiplied with `f32` (`stdf`) or half-precision (`stdh`, groups
@@ -220,6 +225,44 @@ within the float mode's error, so a near tie can choose another token than steps
 is why it is opt-in. On an M2 a checked pass of 2 to 8 tokens costs about 33 ms against 10 ms
 for a step, so the policy drafts only where four or more drafted tokens are likely to hold
 (repeats and edits).
+
+**Draft trees on the GPU** (opt-in, `AIL_LLM_GPU_TREE=1`, `stdh` only; it turns the float
+drafts on as `AIL_LLM_GPU_FLOAT_DRAFT=1` does). Where the repeats give a second candidate (another
+token after the same recent tokens, `lookup_top`), its first tokens go beside the draft as one
+token tree (shared prefixes once, `tree_of`), checked in one pass with AIL's
+`Prefiller.run_tree` (std.gpu.51): each node at its depth's position, attending to the cache and
+its ancestors. The model's picks are walked from the chosen token (`tree_walk`: the child holding
+the pick, while there is one), so the tokens are those of stepping the chosen branch, and
+`Prefiller.keep` moves that branch's keys and values into place (nothing moves when the draft's
+branch wins). The tree is used where `Prefiller.tree_ok` holds (half-precision activations, no
+model options, inside the cache), so not in `stdf` or the exact forms. Its size comes from the
+draft-length chooser (`DraftPol`): the draft's length as before, then the branch tokens that
+raise the expected tokens a second, the branch's chance from its own record (prior 1 in 5; a
+second candidate's first token is checked against the model's pick on every pass, fed or not)
+and each size's measured time (a tree's own once timed, else a chain pass's). No draft, no tree.
+stderr's `draft tree:` line gives tree passes and branch tokens fed and chosen;
+`AIL_LLM_GPU_TREE=force` (testing only) adds a branch as long as the draft wherever there is
+one. `./run.sh draftbench MODEL_DIR 120 --tree -- --gpu-token stdh` (with
+`AIL_LLM_GPU_FLOAT_DRAFT=1` set) times chains and trees against plain decoding in one session.
+
+When it pays: a branch of j tokens beside a draft of k adds `q (1 + p + .. + p^(j-1))` tokens
+a pass (`q` the branch's chance, `p` a drafted token's), for the difference between a pass of
+k + j and one of k drafted tokens. Today's passes are nearly flat in their size (M2, 1.5B:
+33.1, 33.6 and 34.5 ms for 2, 4 and 8 tokens), so beside a draft that pays a branch nearly
+always pays too; but a draft pays only where the pass costs less than its expected tokens in
+steps (`1 + p + .. + p^k`): 3.3 steps on the M2 (10.4 ms a step) and about 4 on the 3070
+(CUDA, 42 to 49 ms against 11.4), so trees fire only on edits and repeats. On new-code-like
+text (p about 0.5, q about 0.3, k = j = 4: 2.5 tokens a pass) a tree pays once a pass of 9
+tokens costs below 2.5 steps (26 ms on the M2), which is what kksimp/ail#2144 item 1 aims at
+(12 to 16 ms).
+
+Checked in the cloud (x86-64, no GPU): Mesa's lavapipe runs the tree pass and `keep` without an
+error (`LP_NATIVE_VECTOR_WIDTH=1024` for 32-lane subgroups), but its `stdh` numbers are not the
+model's (the load check fails, also for `std`), so the tokens were checked with the CPU twin
+standing in (`AIL_LLM_TOKEN_CPU=1`, where `sdev_tree` steps each branch and `sdev_keep` steps
+the chosen one again): plain decoding's ids with `force` and with the policy on 36 runs of
+small random models (about 280 tree passes, a branch chosen in about 100), and the unit tests
+`tree_walk_is_stepping_the_branch` and `branch_sizes` (gstd.ail).
 
 **`--gpu-ctx N`** (with any `--gpu-token` form, also for `serve`; `AIL_LLM_GPU_CTX=N` when the
 flag is not given, which `kernels` reads too) sets the positions the device cache holds: 4096
@@ -443,7 +486,9 @@ memory as in the file).
 `./run.sh prefixcheck MODEL...` checks a model's files against fresh runs (logits byte for
 byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, an edit
 37 positions back, one token at a time, and `serve --prefix` with a second request that
-shares part of the first.
+shares part of the first. Both sides are the same binary, so a change that alters the
+numbers everywhere still prints "all same": it checks prefix files and state reuse, not
+that a change keeps main's output (compare `--logits` and ids against a main build for that).
 
 The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
 and drafts work on them as on any model: LFM2 keeps each convolution's input of
@@ -891,7 +936,8 @@ planes each, or 16 tokens with `--act 8`. A token gives the same bits in a block
 (`--stepwise`). Decoding stays on the one-row kernels: the block form measured slower there
 on weights that are not in cache.
 
-Q4_1, Q5_1, F16 and BF16 matrices run by dequantized rows (slower than the kernels). Q5_0,
+F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q4_1 and Q5_1 matrices run on the Q4_0 and
+Q5_0 kernels from a copy made at load, plus a table of each block's offset (`AIL_LLM_Q41=rows`: dequantized rows). Q5_0,
 IQ4_NL, IQ4_XS and MXFP4 matrices and experts run in place on AIL's row calls (`rows_q5_0`,
 `rows_iq4_nl`, `rows_iq4_xs`, `rows_mxfp4`: `qmoe_rows`), one token alone or a pass's tokens
 in the lanes of one call (kksimp/ail 2587: the rows rewritten as Q8_0 blocks in scratch and

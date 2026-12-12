@@ -2,12 +2,14 @@
 """Draft benchmark: plain decoding (--no-lookup) against the default (drafts on).
 
     python3 tools/draftbench/draftbench.py BIN MODEL_DIR [-n N] [--reps R]
-        [--only SUBSTR] [--base OLD_BIN] [--save DIR] [--cost 1,1.7,...]
+        [--only SUBSTR] [--base OLD_BIN] [--tree] [--save DIR] [--cost 1,1.7,...]
         [--] [extra ail-llm flags, e.g. --act 8]
 
 --base adds the default of another build (before a policy change) as more
 columns, from the same session. --save keeps the plain runs' stderr for
 tools/draftbench/sim.py, which replays policies on them with no model.
+--tree adds the same build with AIL_LLM_GPU_TREE=1 (GPU float forms: a second
+lookup candidate checked beside the draft as a tree) as more columns.
 
 Every prompt in prompts/ runs both ways, one after the other (never two at
 once), R times each, alternating; the best time of each side counts. A prompt
@@ -38,9 +40,9 @@ def cost_of(k, table):
     return 5.0 + 0.31 * k
 
 
-def run(binary, model, prompt, chat, n, flags):
+def run(binary, model, prompt, chat, n, flags, env=None):
     cmd = [binary, model, prompt, "-n", str(n), "--quiet"] + (["--chat"] if chat else []) + flags
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if p.returncode != 0:
         sys.exit(f"failed ({p.returncode}): {' '.join(cmd[:2])} ...\n{p.stderr}")
     err = p.stderr
@@ -49,6 +51,7 @@ def run(binary, model, prompt, chat, n, flags):
     d = re.search(r"drafts: (\d+) of (\d+)", err)
     sz = re.search(r"^pass sizes: ?(.*)$", err, re.M)
     pc = re.search(r"^pass costs: ?(.*)$", err, re.M)
+    tr = re.search(r"^draft tree: (.*)$", err, re.M)
     sizes = {}
     if sz:
         for part in sz.group(1).split():
@@ -63,6 +66,7 @@ def run(binary, model, prompt, chat, n, flags):
         "sizes": sizes,
         "err": err,
         "costs": pc.group(1) if pc else "",
+        "tree": tr.group(1) if tr else "",
     }
 
 
@@ -84,7 +88,7 @@ def main():
     if "--" in args:
         i = args.index("--")
         args, extra = args[:i], args[i + 1 :]
-    pos, n, reps, only, cost_s, base, save = [], 120, 2, None, None, None, None
+    pos, n, reps, only, cost_s, base, save, tree = [], 120, 2, None, None, None, None, False
     i = 0
     while i < len(args):
         a = args[i]
@@ -98,6 +102,8 @@ def main():
             cost_s = args[i + 1]; i += 2
         elif a == "--base":
             base = args[i + 1]; i += 2
+        elif a == "--tree":
+            tree = True; i += 1
         elif a == "--save":
             save = args[i + 1]; i += 2
         elif a.startswith("--"):
@@ -122,13 +128,15 @@ def main():
     if save:
         os.makedirs(save, exist_ok=True)
     print(f"n={n} reps={reps} flags={' '.join(extra) or '-'} cost={','.join(str(c) for c in table[1:])}")
-    cols = [("default", binary)] + ([("base", base)] if base else [])
+    cols = [("default", binary, None)] + ([("base", base, None)] if base else [])
+    if tree:
+        cols.append(("tree", binary, dict(os.environ, AIL_LLM_GPU_TREE="1")))
     hdr = f"{'prompt':<22}{'tok':>5}{'plain/s':>9}"
-    for name, _ in cols:
+    for name, _, _ in cols:
         hdr += f"{name[:4] + '/s':>8}{'ratio':>7}{'drafted':>8}{'chosen':>7}{'passes':>7}{'est':>6}"
     print(hdr, flush=True)
     bad = []
-    acc = {name: {"r": [], "e": [], "d": 0, "c": 0, "p": 0} for name, _ in cols}
+    acc = {name: {"r": [], "e": [], "d": 0, "c": 0, "p": 0} for name, _, _ in cols}
     tok = 0
     timed = []
     for f in files:
@@ -136,12 +144,12 @@ def main():
         chat = f.endswith(".chat.txt")
         if chat:
             text = text.strip()
-        plain_runs, runs = [], {name: [] for name, _ in cols}
+        plain_runs, runs = [], {name: [] for name, _, _ in cols}
         for _ in range(reps):
             a = run(binary, model, text, chat, n, ["--no-lookup"] + extra)
             plain_runs.append(a)
-            for name, b in cols:
-                r = run(b, model, text, chat, n, extra)
+            for name, b, env in cols:
+                r = run(b, model, text, chat, n, extra, env)
                 runs[name].append(r)
                 if r["ids"] != a["ids"] and f not in bad:
                     bad.append(f)
@@ -153,7 +161,7 @@ def main():
         plain_passes = sum(pa["sizes"].values())
         tok += pa["tok"]
         row = f"{f[:-4]:<22}{pa['tok']:>5}{ta:>9.2f}"
-        for name, _ in cols:
+        for name, _, _ in cols:
             best, tb, passes, est = side(runs[name], plain_passes, table)
             s = acc[name]
             s["r"].append(tb / ta); s["e"].append(est)
@@ -161,8 +169,10 @@ def main():
             row += f"{tb:>8.2f}{tb / ta:>7.2f}{best['drafted']:>8}{best['acc']:>7}{passes:>7}{est:>6.2f}"
         print(row + ("  IDS DIFFER" if f in bad else ""), flush=True)
         timed.append(f"{f[:-4]}: {runs['default'][-1]['costs'] or '-'}")
+        if tree:
+            timed.append(f"  tree: {runs['tree'][-1]['costs'] or '-'}; {runs['tree'][-1]['tree'] or '-'}")
     row = f"{'geomean':<22}{tok:>5}{'':>9}"
-    for name, _ in cols:
+    for name, _, _ in cols:
         s = acc[name]
         row += f"{'':>8}{geo(s['r']):>7.2f}{s['d']:>8}{s['c']:>7}{s['p']:>7}{geo(s['e']):>6.2f}"
     print(row)
