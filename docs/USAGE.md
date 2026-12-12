@@ -376,6 +376,7 @@ gives llama.cpp's ids (or Hugging Face's for a `tokenizer.json`):
 | unigram | GGUF `t5` | the charsmap normalizer, then the split whose scores add up highest |
 | WordPiece | GGUF `bert` (BERT, BGE, MiniLM, Nomic, Jina v2) | lowercase and accents off (`tokenizer.ggml.normalizer.*`), words cut at white space and around punctuation and CJK, each matched longest first from the left; `[CLS]` first and `[SEP]` last (`src/llm/tok_wpm.ail`) |
 | BPE over characters | `tokenizer.json` without ByteLevel (`Prepend`/`Replace` normalizer or `Metaspace`, byte fallback) | merges by rank over characters, `<0xXX>` byte tokens for the rest |
+| PLaMo | GGUF `plamo2`, `plamo3` | (PLaMo 3: cut around `<\|plamo:...\|>` markers and runs of repeated characters and spaces first) the split whose scores, times 10,000 and rounded, add up highest, from the end; a character with no token as its UTF-8 byte tokens (`src/llm/tok_plamo.ail`) |
 | RWKV world | GGUF `rwkv` (RWKV 6 and 7) | the texts unescaped into bytes (`\xNN`, `\n`), then again and again the longest token that starts the text (llama.cpp's trie walk) |
 
 Special tokens (types control, user-defined and unknown, and the end-of-turn and
@@ -659,6 +660,22 @@ cores): 12 of 12 outputs identical to the default's (1,052 of 1,052 tokens), log
 most 0.005 apart (`--act 8` in the same run: 6 of 12, 724 of 1,052, 0.26 to 0.40, KL up to
 0.002), decode 7.87 to 8.75 tok/s (`--act 8` 8.01 to 11.82). Not measured on the Mac.
 
+## llama.cpp's rounding, an opt-in mode (`--act llama`)
+
+`--act llama` (GGUF files, on the CPU) gives each product the input llama.cpp's CPU product
+sees: ggml rounds the activations to the weights' `vec_dot_type` before it multiplies,
+Q8_K blocks of 256 (the largest magnitude to 127, a single-precision scale) for Q2_K to
+Q6_K, IQ4_XS, TQ1_0 and TQ2_0, Q8_0 blocks of 32 (a half-precision scale) for Q4_0, Q4_1,
+Q5_0, Q5_1, Q8_0, IQ4_NL and MXFP4, half or bfloat16 values for F16 and BF16 weights, F32
+as it is (`llama_input`, src/llm/llround.ail, the rounding `embed` uses). The products on
+those inputs stay exact. It is for comparing with llama.cpp where its tokens leave the
+reference's because of that rounding: on Baichuan 2 and XVERSE 7B Q2_K it gives llama.cpp's
+tokens up to llama.cpp's own near ties ([ARCHITECTURES.md](ARCHITECTURES.md), Decoders). It does not take llama.cpp's other
+roundings (the half-precision query of its flash attention, single precision elsewhere) or
+its order of sums, so where llama.cpp's own CPU paths part (repacked weights or not) this
+mode may part too. MLX models and the GPU options keep their inputs as they are.
+`tools/check.sh` does not cover this mode.
+
 ## Fast Q6_K products, an opt-in mode (`--q6 fast`)
 
 `--act 8 --q6 fast` (also for `serve`, `batch` and `kernels`) runs one token's Q6_K
@@ -720,7 +737,9 @@ off) `w` and the fused region are the default (`AIL_LLM_TASKS=0`, `AIL_LLM_FUSE=
 them off), else 128-row tasks and no fused region. `AIL_LLM_FUSE_PARTS=1` packs down's
 input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
-tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_TIME_PROMPT=1`
+tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_REC_PASS=N` sets the
+long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
+off). `AIL_LLM_TIME_PROMPT=1`
 prints where the time of a GGUF prompt's blocks went, by stage. A GGUF prompt block runs
 the work between its products on the pool too (gathering each run of 16 tokens' inputs for
 packing, norms, adds, the q/k/v biases, rotations, row and column swaps), and in the 8-bit mode its gate/up
@@ -815,7 +834,10 @@ on weights that are not in cache.
 
 Q4_1, Q5_1, IQ4_XS, F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q5_0 and IQ4_NL matrices are
 widened to Q8_0 at load, value for value (an IQ4_NL nibble indexes `kvalues_iq4nl`, whose
-values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and IQ4_NL experts (3-D) run by dequantized rows in place. The other
+values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and IQ4_NL experts (3-D) run by dequantized rows in place.
+Widening copies the whole file into memory, so it is done only when the matrices to widen
+hold at least a sixteenth of the tensor bytes; fewer (Kimi Linear's Q2_K file: 47 small IQ4_NL
+matrices in 13 GB) run by dequantized rows in place and the file stays mapped. The other
 I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
 tensor's name and type; `tokenize`, `template` and `gguf` still read such files.
 
@@ -880,6 +902,19 @@ cache keeps the states after each token of its last pass, and marks kept across 
 about log2(n) earlier positions, further apart the further back: one `d` tokens back for
 each `d` from 2^k to 2^(k+1) - 1. What that means:
 
+- A prompt goes in long runs of up to 256 tokens (`steps_hidden_long`, src/llm/model.ail;
+  `AIL_LLM_REC_PASS`): the products read each matrix once a 16-token pass as before, and
+  the scan of each state-space layer, each gated delta net and RWKV's wkv run a run at a
+  time, a part of the heads a task over every token, with the state changed in place and
+  only the states the cache can go back to kept (the run's last few, and its marks or
+  checkpoints). The same numbers as token by token. RWKV's and the gated delta net's
+  states (and LFM2's histories) are cells the cache hands on, not copied each pass: before,
+  every pass copied every layer's history of every position, so Qwen3.5 0.8B decoded 2.4
+  tok/s after a 400-token prompt (14.4 now). Cloud x86-64, 4 cores, `--act 8`, prompts of
+  401 tokens, before and after (llama.cpp CPU, same box, prompt of 400): Falcon-H1 0.5B
+  Q4_K_M 24 -> 44 (444), Granite 4.0 H 350M Q4_K_M 34 -> 67 (750), RWKV7 G1h 1.5B Q4_K_M
+  12 -> 30, Qwen3.5 0.8B Q8_0 15 -> 31. The rest of the gap is mostly the products, as
+  for the plain decoder of the same size (Qwen2.5 0.5B Q4_K_M: 69 against 330).
 - Drafts (`--draft`, the default lookup, a helper) work as for other models: the tokens the
   model did not choose are cut back from those states, and the output is the same.
 - A request whose prompt starts with everything the cache holds feeds only the rest. One
@@ -1256,7 +1291,8 @@ src/llm/lfm.ail        LFM2's short convolutions (`lfm2`, `lfm2moe`) and their s
 src/llm/gdn.ail        Qwen3-Next's and Qwen 3.5's gated delta net and gated attention (`qwen3next`, `qwen35`), Kimi Linear's delta attention (`kimi-linear`), the state and its rewind
 src/llm/grec.ail       the recurrent layers' convolutions, scans, delta rule and wkv on the GPU, their states kept there (`--gpu-layers exact`)
 src/llm/gemma3n.ail    Gemma 3n: AltUp streams, LAuReL, per-layer inputs, sparsity, shared KV (`gemma3n`)
-src/llm/gemma4.ail     Gemma 4's dense decoders: heads of two widths, per-layer inputs, shared KV (`gemma4`)
+src/llm/gemma4.ail     Gemma 4's dense decoders: heads of two widths, per-layer inputs, shared KV (`gemma4`; also Domyn-Edge)
+src/llm/limite.ail     Limite: value embeddings, exclusive self attention, MUDD connections (`limite`)
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
 src/llm/kblock.ail     prompt blocks of the 8-bit mode on the pass kernels; `ail-llm prefill` stage timer
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
@@ -1272,6 +1308,7 @@ src/llm/rx.ail         the regex engine the pre-tokenizers run on
 src/llm/ucat.ail       Unicode categories, white space and lowercase (tables in ucat_data.ail)
 src/llm/tok_spm.ail    SentencePiece (by score), unigram (Viterbi) and BPE over characters
 src/llm/tok_wpm.ail    WordPiece (GGUF `bert`)
+src/llm/tok_plamo.ail  PLaMo 2 and 3's tokenizer (Viterbi by scores, byte fallback)
 src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder, EmbeddingGemma
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
