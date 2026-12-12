@@ -1012,7 +1012,7 @@ three planes the sums of each plane and the fold in AIL, the terms of the kernel
 Their several-token form runs AIL's definitions, so a pass's tokens take these one at a time.
 
 Ternary TQ2_0 matrices and experts (BitNet b1.58, Maple) run in place on AIL's `rows_tq2_0`
-and `sums_tq2_0` (type.bytes.74): a block's sum is the exact `sum((q - 1) * x)` of its 2-bit
+and `sums_tq2_0` (type.bytes.75): a block's sum is the exact `sum((q - 1) * x)` of its 2-bit
 codes against the packed inputs, folded with its half `d` as `qmoe_rows` folds Q5_0's, 66 bytes
 a 256 weights, nothing widened, the file mapped as it is. Several tokens, and the exact mode's
 three planes, are lanes of one call (AIL's lanes kernel decodes a block's codes once for them all).
