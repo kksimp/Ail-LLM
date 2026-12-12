@@ -23,7 +23,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             lead=1, shared=1, rope=16, qk_norm=False, probs_b=False, gating=0, norm=None, scale=0.0,
             groups=0, groups_used=0, qkv_fused=False, qkv_bias=False, o_bias=False, att_gate=False,
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
-            head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False)
+            head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -58,6 +58,10 @@ SPECS = {
                   extra={"attention.sliding_window_pattern": [True, True, True, False],
                          "attention.rope_pattern": [1, 1, 1, 0],
                          "rope.freq_base_swa": 500.0}),
+    # Dense, five layers: windows and rotation on four of five, the fifth full and unrotated;
+    # an output gate, post norms, values mixed with the scaled embedding, clamped SwiGLUs.
+    "ricursive": dict(layers=5, lead=5, shared=0, qk_norm=True, att_gate=True, post_norms=True, swa=8,
+                      vres=True, extra={"embedding_scale": 1.5, "swiglu_clamp": [0.8, 0.0, 1.5, 0.8, 0.0]}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -115,8 +119,7 @@ def main():
         k("attention.sliding_window", s["swa"])
     for name, v in s["extra"].items():
         if isinstance(v, list):
-            w.add_key_value(f"{arch}.{name}", v, gguf.GGUFValueType.ARRAY,
-                            sub_type=gguf.GGUFValueType.BOOL if isinstance(v[0], bool) else gguf.GGUFValueType.UINT32)
+            w.add_key_value(f"{arch}.{name}", v, gguf.GGUFValueType.ARRAY, sub_type=kind(v[0]))
         else:
             k(name, v)
     for name, f in src.fields.items():
@@ -176,6 +179,8 @@ def main():
             t(f"{p}.attn_sinks.weight", nh, sd=1.0)
         if s["att_gate"]:
             t(f"{p}.attn_gate.weight", nq, dim)
+        if s["vres"]:
+            t(f"{p}.attn_vres_lambda.weight", 1, sd=1.0)
         if s["out_norm"]:
             t(f"{p}.attn_output_norm.weight", dim, one=True)
         elif s["post_attn_norm"]:
