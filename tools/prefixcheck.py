@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+# Prefix files (--save-cache, --load-cache) against fresh runs, on any model, recurrent and
+# hybrid families included (their states go into format-2 files, src/llm/kvstate.ail).
+#
+#   ./run.sh prefixcheck MODEL [MODEL...] [--kv f64|f16|i8] [--long]
+#
+# For each model: a prompt of about 300 tokens (--long: about 700, past RWKV's checkpoint
+# every 256 positions and many of the gated delta net's copies), its first K ids saved to a
+# file; then, each against a fresh run of the same ids (logits after the prompt compared
+# byte for byte, and 24 greedy tokens):
+#   1. the whole prompt from the file (feeds only what follows the file's ids),
+#   2. the file's ids exactly (the last one fed again: the cache goes back one position),
+#   3. a prompt that leaves the file's ids 37 positions before its end (an edit: the cache
+#      goes back to the nearest state it kept),
+#   4. the whole prompt from the file, one token at a time (--stepwise),
+#   5. a `serve` request primed from the file (`--prefix`), then a request that shares
+#      part of it (the engine's reuse), each against a fresh `--ids` run.
+# Without MODEL: the tiny samebits model (attention only, format 1).
+import json, os, subprocess, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+
+def run(exe, args, logits=None):
+    p = subprocess.run([exe] + args + (["--logits", logits] if logits else []),
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        sys.exit("prefixcheck: ail-llm failed: %s\n%s" % (" ".join(args), p.stderr))
+    lines = p.stderr.splitlines()
+    got = [l for l in lines if l.startswith("ids ")]
+    pre = [l for l in lines if l.startswith("prompt ids ")]
+    return {
+        "ids": got[-1].split()[1:] if got else [],
+        "prompt": pre[-1].split()[2:] if pre else [],
+        "logits": open(logits, "rb").read() if logits else None,
+        "err": lines,
+    }
+
+
+def serve_pair(exe, model, kv, kvf, a, b):
+    """`serve` over standard input, primed from `kvf`, asked for `a` then `b` (lists of
+    ids), greedy; returns the two answers."""
+    reqs = "".join(json.dumps({"id": i, "ids": [int(x) for x in ids], "max_tokens": 24}) + "\n"
+                   for i, ids in enumerate((a, b)))
+    p = subprocess.run([exe, "serve", model, "--prefix", kvf] + kv, input=reqs, capture_output=True, text=True)
+    out = [json.loads(l) for l in p.stdout.splitlines() if l.startswith("{")]
+    out = [o for o in out if o.get("done") or o.get("error")]
+    if p.returncode != 0 or len(out) != 2 or any("error" in o for o in out):
+        sys.exit("prefixcheck: serve failed:\n%s\n%s" % (p.stdout, p.stderr))
+    return out
+
+
+def check(exe, model, kv, long_prompt, work):
+    text = open(os.path.join(HERE, "trace-prompt.txt")).read()
+    base = [model, "--kv", kv] if kv else [model]
+    prompt = run(exe, [model, text, "-n", "1", "--quiet"])["prompt"][:700 if long_prompt else 300]
+    n = len(prompt)
+    k = n * 2 // 3
+    kvf = os.path.join(work, "prefix.kv")
+    ok = True
+    rows = []
+
+    def ids_run(ids, extra=(), tag="x"):
+        return run(exe, base[:1] + ["x", "--ids", " ".join(ids), "-n", "24", "--quiet"] + base[1:] + list(extra),
+                   os.path.join(work, tag + ".logits"))
+
+    def same(label, a, b, note=""):
+        nonlocal ok
+        good = a["logits"] == b["logits"] and a["ids"] == b["ids"]
+        ok = ok and good
+        rows.append("    %-34s %s%s" % (label, "same" if good else "DIFFERENT", note))
+
+    run(exe, base[:1] + ["x", "--ids", " ".join(prompt[:k]), "-n", "1", "--quiet", "--save-cache", kvf] + base[1:])
+    size = os.path.getsize(kvf)
+    head = open(kvf, "rb").read(8)
+    fresh = ids_run(prompt, tag="fresh")
+    same("whole prompt from the file", ids_run(prompt, ["--load-cache", kvf], "a"), fresh)
+    same("the file's ids exactly", ids_run(prompt[:k], ["--load-cache", kvf], "b"), ids_run(prompt[:k], tag="bf"))
+    edit = prompt[:k - 37] + prompt[k + 5:k + 40]
+    same("an edit 37 positions back", ids_run(edit, ["--load-cache", kvf], "c"), ids_run(edit, tag="cf"))
+    same("whole prompt from the file, --stepwise", ids_run(prompt, ["--load-cache", kvf, "--stepwise"], "d"), fresh)
+    if os.environ.get("PREFIXCHECK_SERVE", "1") != "0":
+        part = prompt[:k + 20] + prompt[5:40]
+        sv = serve_pair(exe, model, base[1:], kvf, prompt, part)
+        want_a, want_b = fresh["ids"], ids_run(part, tag="ef")["ids"]
+        got_a = [str(x) for x in sv[0].get("ids", [])]
+        got_b = [str(x) for x in sv[1].get("ids", [])]
+        for label, g, w, r in (("serve --prefix: whole prompt", got_a, want_a, sv[0]),
+                               ("serve: a request sharing part", got_b, want_b, sv[1])):
+            good = g == w
+            ok = ok and good
+            rows.append("    %-34s %s (reused %s)" % (label, "same" if good else "DIFFERENT %s vs %s" % (g, w),
+                                                      r.get("reused_tokens", "?")))
+    print("%s: %d-token prompt, file of %d ids, format %s, %.1f MB" % (
+        os.path.basename(model), n, k, head[:6].decode(errors="replace"), size / 1e6))
+    print("\n".join(rows))
+    return ok
+
+
+def main():
+    exe = sys.argv[1]
+    args = sys.argv[2:]
+    kv, long_prompt, models = None, False, []
+    i = 0
+    while i < len(args):
+        if args[i] == "--kv":
+            kv = args[i + 1]
+            i += 2
+            continue
+        if args[i] == "--long":
+            long_prompt = True
+        else:
+            models.append(args[i])
+        i += 1
+    if not models:
+        g = {"__file__": os.path.join(HERE, "samebits.py")}
+        exec(open(os.path.join(HERE, "samebits.py")).read().replace("\nmain()\n", "\n"), g)
+        models = [os.path.join(ROOT, "build", "samebits", "model")]
+        g["tiny_model"](models[0])
+    ok = True
+    for m in models:
+        ok = check(exe, m, kv, long_prompt, tempfile.mkdtemp()) and ok
+    print("prefixcheck: " + ("all same" if ok else "FAILED"))
+    sys.exit(0 if ok else 1)
+
+
+main()
