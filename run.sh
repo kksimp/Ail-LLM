@@ -21,6 +21,7 @@
 #   ./run.sh chat-shots [DIR]              the window's demo states as PNGs (no model needed)
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
 #   ./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]  drafts on against --no-lookup, 14 editor prompts
+#   ./run.sh attbench MODEL [ROUNDS]       CPU prompt attention, exact against AIL_LLM_CPU_ATT=f32 (tools/bench/attbench.py)
 #   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
 # Set AIL=/path/to/ail to use an AIL you already have.
 set -euo pipefail
@@ -129,6 +130,11 @@ case "$cmd" in
         build
         shift
         AIL_LLM_BIN="$exe" exec tools/bench/bench.sh "$@"
+        ;;
+    attbench)
+        build
+        shift
+        exec python3 tools/bench/attbench.py --bin "$exe" "$@"
         ;;
     trace)
         build

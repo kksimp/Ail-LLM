@@ -177,7 +177,13 @@ of 64 only) activations, no packing. They are the fast forms and are not bit exa
 check asks for logits near the three-digit CPU twin's and for each token to be the argmax of
 the device's own logits. No drafts in these two. Their prompts go in batches through the
 float batched product (AIL's std.gpu.55: the steps' tokens within the float mode's error), with
-the last prompt token a step; `AIL_LLM_GPU_PREFILL=0` feeds the prompt a step a token instead. The `std` forms give the device the
+the last prompt token a step; `AIL_LLM_GPU_PREFILL=0` feeds the prompt a step a token instead. A batch
+holds up to 512 prompt tokens (AIL's std.gpu.51: the products take the whole batch, the attention runs
+in sub-batches of 64); `AIL_LLM_PREFILL_BATCH=N` (1 to 1024) sets it, 64 being the old size. Draft
+passes stay at most 64 tokens. On a Vulkan device with `VK_KHR_cooperative_matrix` (NVIDIA by default;
+AIL's std.gpu.61) the batched products of more than 16 tokens run on the tensor cores in `stdh`, the
+weights and activations of each tile rounded to half precision; `AIL_GPU_VK_COOP=0` keeps the old
+products, `AIL_GPU_VK_COOP=1` tries any device with the extension. The `std` forms give the device the
 model file's own pages where they can (AIL's std.gpu.54: on Metal every matrix of one part and
 every K-quant block, no copy; a stacked MLX matrix, q, k and v or gate and up, is copied once
 into one buffer, so it runs as one product). `AIL_LLM_GPU_PARTS=1` is the memory mode: a
@@ -225,8 +231,13 @@ context the model was trained for when its file gives one (config.json
 batched pass takes any position up to the cache's quickly (kksimp/ail#2468).
 
 The device memory grows with N. The cache is N x layers x 2 x n_kv x hd x 2 bytes (keys and
-values as halves). The `std` forms' batched pass (`Prefiller`, batches of 64) adds an attention
-scratch of 64 x 4 x n_heads x (N + hd x N / 16) bytes; a step's own scratch is a 64th of that.
+values as halves). The `std` forms' batched pass (`Prefiller`) adds an attention scratch of
+64 x 4 x n_heads x (N + hd x N / 16) bytes, whatever its batch (its attention runs in sub-batches of
+64); a step's own scratch is a 64th of that. Its activations (q = n_heads x hd, kv = n_kv x hd) take B x 4 x (6 dim + 2 q + 2 kv +
+3 ffn + 2 hd) bytes more for a batch of B tokens (`AIL_LLM_PREFILL_BATCH`, default 512): on the 1.5B model
+156 KiB a token, 39 MiB at 256, 78 MiB at 512, 10 MiB at 64. The integer forms (`std`, `std1`) also
+keep the sums of their products for 64 tokens (105 MiB on the 1.5B with one digit, 315 MiB with three);
+the float forms make none.
 `AIL_LLM_GPU_PREFILL=0` in the float forms has no batched pass, and the `f32` forms cap their
 prompt block's scratch at 64 MiB, so there only the cache grows. On the 1.5B model (28 layers,
 n_kv 2, hd 128, 12 query heads) the cache takes 28 KiB a position and the scratch 27 KiB:
@@ -308,6 +319,8 @@ ChatML. Any other template is an error.
 
 Generation ends at an end-of-sequence id (`config.json` and `generation_config.json`), at
 `-n` tokens, or at a stop rule; the text that fires a rule is not output.
+`AIL_LLM_IGNORE_EOS=1` (for timing) drops the end-of-sequence ids, so a run decodes all `-n`
+tokens.
 `--stop STR` (repeatable) stops before `STR`; `--stop-line` at the first newline after
 non-whitespace output; `--stop-block` before the first line indented less than the first
 generated line (the end of an AIL or Python block). Output is streamed as soon as no rule
@@ -784,7 +797,36 @@ tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_REC_PASS=N` s
 long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
 off). `AIL_LLM_TIME_PROMPT=1`
 prints where the time of a GGUF prompt's blocks went, by stage, and of its passes (`passes:`,
-the stages of `PASS_STAGES`, `experts` a mixture's MLPs). `./run.sh shape MODEL_DIR
+the stages of `PASS_STAGES`, `experts` a mixture's MLPs). A GGUF prompt block runs
+the work between its products on the pool too (gathering each run of 16 tokens' inputs for
+packing, norms, adds, the q/k/v biases, rotations, row and column swaps), and in the 8-bit mode its gate/up
+tasks hand their SwiGLU to down's packing token-major, with no feature-major copy between
+them; `AIL_LLM_PF_PAR=0` keeps the serial forms. Row tasks of a block's products shrink
+from 128 rows down to 32 so that a 1536-row matrix gives every thread a task
+(`AIL_LLM_PF_ROWS=0` keeps 128). In the 8-bit mode a GGUF block keeps its activations token-major in
+one list (`src/llm/pfglue.ail`): each norm packs as it scales, the products write their rows
+straight into the block with the bias or the residual added, the gate/up tasks pack down's
+input themselves, new half-precision KV blocks are built on the pool, and the collector may
+allocate 128 MB between collections while the prompt's blocks run (`AIL_LLM_PF_GC_MB=N`, 0
+leaves it automatic; peak memory about 110 MB higher). `AIL_LLM_CPU_GLUE=0` keeps the
+feature-major path and the collector as it is; `AIL_LLM_GLUE_PARTS=N` sets the parts a run of 16
+tokens is packed in. The numbers are the same either way (timing only). A block's attention on the
+half-precision cache runs in tiles, a task being one KV head and 4 query tokens (all its query heads),
+so each block of 16 keys and values is read once for the tile's rows and the blocks past a tile's
+tokens are skipped; the numbers are the token tasks' bit for bit (`AIL_LLM_CPU_FLASH=0` keeps a task
+a token, `AIL_LLM_CPU_FLASH_QB=N` sets the tokens of a tile). Measured on 4 cloud threads, a
+4,573-token prompt's attention 56.7 s by tokens and 53.2 s in tiles; one layer of 256 tokens on one
+thread 13 to 23% less. `build/ail-llm pfatt MODEL --att N [--at T] [REPS]` times one layer's attention
+of a block of T tokens (default 256) ending at position N by tokens and in tiles of 1 to 32, and checks
+the bits. `AIL_LLM_CPU_ATT=f32` runs the CPU attention on a half-precision cache in single precision
+(AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
+`exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
+token give the same bits as each other, inside the mode, but not the default path's (outputs within
+about 5e-6 relative; greedy tokens may part where two are close). The options that reshape scores (a
+cap, a window, ALiBi, sinks) keep the default path. Measured on 4 cloud threads, `--act 8`: 993 tokens
+71.6 to 88.8 tok/s, 4,452 tokens 49.2 to 80.3 tok/s (processor time 290 s to 181 s; attention 41.3 s to
+9.2 s). `./run.sh attbench MODEL [ROUNDS]` (`.\run.ps1 attbench` on Windows) times both modes at about
+1,000 and 4,500 tokens of this repository's sources, alternating, and compares the greedy tokens. `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.
@@ -834,6 +876,9 @@ weights are read in place from the mapped file. What is there:
   Q4_K and Q5_K with `--act 8`. One token's Q8_0 rows with `--act 8` go through
   `rows_q8_0` (the block sums and the fold in one call; same bits).
   Exact-mode Q4_K blocks keep the block kernels.
+  On ARM64 the Q4_K block sums of a prompt block use AIL's two-row `sdot` kernel;
+  `AIL_Q4K_MM=1` takes the `smmla` form where the CPU has it (M2 and later), and
+  `AIL_CPU_GEMM=0` the previous kernel. The integers are the same, so the bits are.
 - **F32** norms and biases.
 - The architecture `qwen2` (the decoder this program runs).
 

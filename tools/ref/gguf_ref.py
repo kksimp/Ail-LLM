@@ -274,7 +274,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
@@ -343,7 +343,8 @@ class GModel(Model):
             self.theta *= g("rope.scaling.alpha") ** (self.hd / (self.hd - 2))
         gemma = arch in ("gemma", "gemma2", "gemma3")
         # GLM 4 rotates pairs too, unless the file has M-RoPE sections (rows in NeoX order).
-        self.rope_norm = arch in ROPE_NORM or (arch == "glm4" and "glm4.rope.dimension_sections" not in meta)
+        self.rope_norm = arch in ROPE_NORM or (arch in ("glm4", "bailingmoe3")
+                                               and f"{arch}.rope.dimension_sections" not in meta)
         self.gelu = gemma or arch == "spark2_5"
         self.emb_scale = float(np.sqrt(self.dim)) if gemma or arch == "afmoe" else g("embedding_scale", 1.0)
         scale = g("attention.scale", 0.0)
@@ -456,6 +457,11 @@ class GModel(Model):
                 self.swa_plain = True
             if arch == "plamo3" and swa:
                 # PLaMo 3: the window layers' frequency scale stays 1 (their own base, plain).
+                self.swa_plain = True
+            if arch == "mellum" and swa:
+                # Mellum: so do its window layers, by the global base where the file has none.
+                if self.inv_swa is None:
+                    self.inv_swa = self.inv.copy()
                 self.swa_plain = True
             self.inv = self.inv * mix
             if self.inv_swa is not None and not self.swa_plain:
@@ -591,8 +597,11 @@ class GModel(Model):
                                     for c in "qkv"])
                 L["gdn"] = {"kda": True, "q": get(f"{p}.attn_q.weight"), "k": get(f"{p}.attn_k.weight"),
                             "v": get(f"{p}.attn_v.weight"), "fa": get(f"{p}.ssm_f_a.weight"),
-                            "fb": get(f"{p}.ssm_f_b.weight"), "ga": get(f"{p}.ssm_g_a.weight"),
-                            "gb": get(f"{p}.ssm_g_b.weight"), "beta": get(f"{p}.ssm_beta.weight"),
+                            "fb": opt(f"{p}.ssm_f_b.weight"), "ga": get(f"{p}.ssm_g_a.weight"),
+                            "gb": opt(f"{p}.ssm_g_b.weight"), "beta": get(f"{p}.ssm_beta.weight"),
+                            # Ling 3's safe gate: lb * sigmoid((f + dt) * A), lb < 0.
+                            "lb": 0.0 if meta.get(f"{arch}.kda.safe_gate", 1) == 0
+                            else float(g("kda.gate_lower_bound", 0.0)),
                             "out": get(f"{p}.attn_output.weight"), "w": w,
                             "dt": opt(f"{p}.ssm_dt.bias"), "a": opt(f"{p}.ssm_a").reshape(-1),
                             "norm": opt(f"{p}.ssm_norm.weight"), "tiled": False,
@@ -698,7 +707,7 @@ class GModel(Model):
             "gating": gating,
             "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3", "smallthinker", "ernie4_5-moe",
                              "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear")
-            or bool(g("expert_weights_norm", False)),
+            or bool(g("expert_weights_norm", arch == "mellum")),
             "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker",
             "groups": g("expert_group_count", 0), "groups_used": g("expert_group_used_count", 0),
             "scale": 0.0 if arch == "lfm2moe" else g("expert_weights_scale", 0.0),
@@ -942,10 +951,13 @@ class GModel(Model):
         if kda:
             # Kimi Linear: g = softplus(f_b(f_a(h)) + dt) * A a key feature, beta = sigmoid(ssm_beta(h)).
             mixed = np.concatenate([G["q"] @ h, G["k"] @ h, G["v"] @ h])
-            z = G["gb"] @ (G["ga"] @ h)
-            x = G["fb"] @ (G["fa"] @ h) + G["dt"]
-            gate = (np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))).reshape(nv, hk)
-                    * G["a"][:, None])
+            z = G["ga"] @ h if G["gb"] is None else G["gb"] @ (G["ga"] @ h)
+            x = (G["fa"] @ h if G["fb"] is None else G["fb"] @ (G["fa"] @ h)) + G["dt"]
+            if G["lb"] != 0.0:
+                gate = G["lb"] / (1.0 + np.exp(-x.reshape(nv, hk) * G["a"][:, None]))
+            else:
+                gate = (np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))).reshape(nv, hk)
+                        * G["a"][:, None])
             beta = 1.0 / (1.0 + np.exp(-(G["beta"] @ h)))
         elif G["tiled"]:
             # Qwen 3.5 (ssm_beta_alpha): every head's b, then every head's a.
