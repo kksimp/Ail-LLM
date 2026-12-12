@@ -288,11 +288,50 @@ pub fn dq_matvecs(d bytes, m QLin, xs0 List[List[float]]) List[List[float]]
     xs := [llama_in(x, m) for x in xs0]
     step := 64
     n := (m.rows + step - 1) / step
+    if m.fmt == FMT_F16 and xs.len() >= 2
+        q := xs.flatten()
+        fparts := [f16_rows_k(d, m, q, xs.len(), i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+        return join_rows_k(fparts, xs.len(), m.rows)
     parts := [dq_rows_k(d, m, xs, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
     mut out := List[List[float]]()
     for t in 0..xs.len()
         mut y := List[float]()
         y.reserve(m.rows)
+        for p in parts
+            y.extend(p[t])
+        out.push(y)
+    out
+
+## Rows `r0` to `r1 - 1` of an F16 `m` times each of the `nt` tokens laid
+## end to end in `q`, each with its bias: `[t][r - r0]`. `scores_f16`
+## (type.bytes.38) with the tokens as its query heads and the rows as its
+## keys, scale 1: each number is `dot_f16_le` of the token and the row read in
+## place (`dq_dot`'s bits), each row widened once for two tokens.
+fn f16_rows_k(d bytes, m QLin, q List[float], nt int, r0 int, r1 int) List[List[float]]
+    rb := 2 * m.cols
+    n := r1 - r0
+    mut out := List[List[float]]()
+    out.reserve(nt)
+    mut t0 := 0
+    while t0 < nt
+        cnt := (nt - t0).min(1024)
+        mut sc := List[float]()
+        sc.scores_f16(q, t0 * m.cols, cnt, d, m.woff + r0 * rb, rb, m.cols, n, 1.0)
+        for j in 0..cnt
+            ys := sc[j * n..(j + 1) * n]
+            if m.bias.is_empty()
+                out.push(ys)
+            else
+                out.push([ys[i] + m.bias[r0 + i] for i in 0..n])
+        t0 += cnt
+    out
+
+## The `[t][r]` products of `nt` tokens from parts of rows in order.
+fn join_rows_k(parts List[List[List[float]]], nt int, rows int) List[List[float]]
+    mut out := List[List[float]]()
+    for t in 0..nt
+        mut y := List[float]()
+        y.reserve(rows)
         for p in parts
             y.extend(p[t])
         out.push(y)
@@ -1690,6 +1729,11 @@ fn gk_rows(mut ys List[float], d bytes, m QLin, bf List[float], r0 int, r1 int, 
 ## Rows `a` to `b - 1` of `ms` stacked, times the tokens: row by row, a row's
 ## tokens side by side.
 fn gstack_k(d bytes, ms List[QLin], bf List[float], a int, b int, gbs List[GBlock]) List[float]
+    gstack_ki(d, ms, bf, a, b, gbs, [i for i in 0..ms.len()])
+
+## `gstack_k` with matrix `i`'s packed tokens `gbs[gi[i]]` (matrices that
+## pack alike share one block, not copies of it).
+fn gstack_ki(d bytes, ms List[QLin], bf List[float], a int, b int, gbs List[GBlock], gi List[int]) List[float]
     mut out := List[float]()
     out.reserve((b - a) * gbs[0].nt)
     mut base := 0
@@ -1698,7 +1742,7 @@ fn gstack_k(d bytes, ms List[QLin], bf List[float], a int, b int, gbs List[GBloc
         lo := a.max(base) - base
         hi := b.min(base + m.rows) - base
         if lo < hi
-            gk_rows(mut out, d, m, bf, lo, hi, gbs[i])
+            gk_rows(mut out, d, m, bf, lo, hi, gbs[gi[i]])
         base += m.rows
     out
 
@@ -1713,14 +1757,19 @@ fn gguf_k(ms List[QLin], nt int) bool
 
 ## The tokens `xs` packed by `gpack` as one block (`gblock_of`).
 fn gkblock(xs List[List[float]], m QLin) GBlock
+    gkblock_at(xs, 0, xs.len(), m)
+
+## `gkblock` of tokens `t0` to `t1 - 1` of `xs` (no slice of `xs`, which
+## would copy each token's list).
+fn gkblock_at(xs List[List[float]], t0 int, t1 int, m QLin) GBlock
+    nt := t1 - t0
     if gpack_rows(m)
         # `gblock_flat` of the tokens one after the other, each run gathered
         # by its own task (`grun_toks`): no copy of the whole block.
-        nt := xs.len()
         nr := (nt + 15) / 16
-        rs := [grun_toks(xs, r * 16, nt.min((r + 1) * 16), m) par for r in 0..nr]
+        rs := [grun_toks(xs, t0 + r * 16, t0 + nt.min((r + 1) * 16), m) par for r in 0..nr]
         return gblock_join(rs, nt, m.cols, m)
-    gblock_of([gpack(xs[t], m) par for t in 0..xs.len()], m.cols, m)
+    gblock_of([gpack(xs[t0 + t], m) par for t in 0..nt], m.cols, m)
 
 ## `grun` of tokens `t0` to `t1 - 1` of `xs`, one after the other.
 fn grun_toks(xs List[List[float]], t0 int, t1 int, m QLin) GRun
@@ -1735,41 +1784,57 @@ fn grun_toks(xs List[List[float]], t0 int, t1 int, m QLin) GRun
 ## `matvecs_k` for GGUF-format `ms`: `[mi][t]`, each token's numbers those
 ## of `matvecs` for it alone.
 fn gmatvecs_k(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) List[List[List[float]]]
-    nt := xs.len()
-    # Matrices whose inputs pack alike share their packing.
+    gmatvecs_k_at(d, ms, bf, xs, 0, xs.len())
+
+## `gmatvecs_k` of tokens `t0` to `t1 - 1` of `xs`.
+fn gmatvecs_k_at(d bytes, ms List[QLin], bf List[float], xs List[List[float]], t0 int, t1 int) List[List[List[float]]]
+    nt := t1 - t0
+    # Matrices whose inputs pack alike share their packing: one block, its
+    # index for each matrix.
     mut ps := List[GBlock]()
+    mut gi := List[int]()
     for i in 0..ms.len()
         m := ms[i]
         if i > 0 and m.group == ms[i - 1].group and gmid(m.fmt) == gmid(ms[i - 1].fmt)
-            ps.push(ps[i - 1])
+            gi.push(gi[i - 1])
         else
-            ps.push(gkblock(xs, m))
+            gi.push(ps.len())
+            ps.push(gkblock_at(xs, t0, t1, m))
     mut total := 0
     for m in ms
         total += m.rows
     steps := (total + ROWS_STEP - 1) / ROWS_STEP
     parts := [
-        gstack_k(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), ps) par
+        gstack_ki(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), ps, gi) par
         for i in 0..steps
     ]
     # Each token's rows read from the parts (`ROWS_STEP` rows each, a row's
     # tokens side by side) where their concatenation has them.
+    # (Each token's on its own task.)
     mut outs := List[List[List[float]]]()
     mut at := 0
     for m in ms
-        mut mo := List[List[float]]()
-        for t in 0..nt
-            mut y := List[float]()
-            y.reserve(m.rows)
-            for r in at..at + m.rows
-                y.push(parts[r / ROWS_STEP][(r % ROWS_STEP) * nt + t])
-            if m.bias.len() > 0
-                for r in 0..m.rows
-                    y[r] += m.bias[r]
-            mo.push(y)
-        outs.push(mo)
+        outs.push([gk_out(parts, at, m.rows, nt, t, m.bias) par for t in 0..nt])
         at += m.rows
     outs
+
+## Token `t`'s rows `at` to `at + rows - 1` of `gmatvecs_k_at`'s parts
+## (`ROWS_STEP` rows each, a row's `nt` tokens side by side), plus `bias`
+## where it is not empty.
+fn gk_out(parts List[List[float]], at int, rows int, nt int, t int, bias List[float]) List[float]
+    mut y := List[float]()
+    y.reserve(rows)
+    mut r := at
+    while r < at + rows
+        pi := r / ROWS_STEP
+        e := (at + rows).min((pi + 1) * ROWS_STEP)
+        for k in r - pi * ROWS_STEP..e - pi * ROWS_STEP
+            y.push(parts[pi][k * nt + t])
+        r = e
+    if bias.len() > 0
+        for i in 0..rows
+            y[i] += bias[i]
+    y
 
 @test fn gguf_k_matches_one_token()
     cols := 512
@@ -2474,6 +2539,9 @@ fn test_glin(off int, rows int, cols int, fmt int, mode int, tasks int) QLin
     ys := dq_matvecs(dh, m, [x, x2])
     assert_eq(ys[0], y)
     assert_eq(ys[1], dq_matvec(dh, m, x2))
+    # An odd count: the last token alone in `scores_f16`.
+    ys3 := dq_matvecs(dh, m, [x, x2, x])
+    assert_eq(ys3, [y, ys[1], y])
     d50 := bytes.from_list(raw[..2].concat(raw[4..]).concat(raw[..2]).concat(raw[4..]))
     m50 := test_glin(0, 2, 32, FMT_Q5_0, 0, 0)
     w50 := dq_row(d50, m50, 1)
