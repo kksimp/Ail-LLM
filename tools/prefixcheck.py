@@ -123,7 +123,8 @@ def main():
     ok = True
     for m in models:
         ok = check(exe, m, kv, long_prompt, tempfile.mkdtemp()) and ok
-    print("prefixcheck: " + ("all same" if ok else "FAILED"))
+    print("prefixcheck: " + ("all same" if ok else "FAILED")
+          + " (this binary against itself; compare --logits with main's build for a change)")
     sys.exit(0 if ok else 1)
 
 

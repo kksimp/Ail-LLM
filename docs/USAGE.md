@@ -485,7 +485,9 @@ memory as in the file).
 `./run.sh prefixcheck MODEL...` checks a model's files against fresh runs (logits byte for
 byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, an edit
 37 positions back, one token at a time, and `serve --prefix` with a second request that
-shares part of the first.
+shares part of the first. Both sides are the same binary, so a change that alters the
+numbers everywhere still prints "all same": it checks prefix files and state reuse, not
+that a change keeps main's output (compare `--logits` and ids against a main build for that).
 
 The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
 and drafts work on them as on any model: LFM2 keeps each convolution's input of
