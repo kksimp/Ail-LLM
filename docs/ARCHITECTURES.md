@@ -24,10 +24,8 @@ TQ2_0 to Q4_0, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M to Q6_K at load, value for va
 `src/llm/iq.ail`; the codebooks in `src/llm/iq_grids.ail` are generated from ggml's
 `ggml-common.h` by `tools/gen_iq_grids.py`); Q5_0 and MXFP4 experts on AIL's `sums_q5_0` and `sums_mxfp4` (one token at
 a time; kksimp/ail#2270); F32, F16, BF16, Q4_1, Q5_1, IQ4_XS and IQ4_NL experts by dequantized rows,
-and IQ2_XXS, IQ2_XS and IQ2_S 2-D matrices on AIL's Q8_0 block sums: each keeps a Q8_0 copy
-of its signed grid weights (about 1.06 bytes a weight beside the file) and the scales are folded
-in AIL (`src/llm/iq2q8.ail`; `AIL_LLM_IQ2=rows` and IQ2 experts take dequantized rows instead). That
-is about half llama.cpp's decode speed; kernels that read IQ2 in place are asked for in kksimp/ail#2583. Mixtures of experts (`src/llm/moe.ail`) follow
+and IQ2_XXS, IQ2_XS and IQ2_S on AIL's `rows_iq2_*` kernels, read in place (`src/llm/iq2k.ail`;
+`AIL_LLM_IQ2=rows` takes dequantized rows instead). Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
 routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
 GroveMoE's chunk experts. On the CPU a pass's tokens are grouped by expert, each picked expert
