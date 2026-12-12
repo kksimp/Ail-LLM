@@ -36,6 +36,15 @@ pub struct Config
     ## output logits (Gemma 2); 0.0 for none.
     pub att_softcap float = 0.0
     pub final_softcap float = 0.0
+    ## Limite's sigmoid cap of the logits, `scale * sigmoid((x + shift) /
+    ## temperature)` from `final_logit_sigmoid_capping` [scale, shift,
+    ## temperature]; empty for none.
+    pub sig_cap List[float] = []
+    ## Cache slots of keys and values where they are not one a layer
+    ## (HRM-Text's stack passes, hrm.ail); 0 for `n_layers`.
+    pub kv_slots int = 0
+    ## The hidden state goes to the head with no final norm (HRM-Text).
+    pub no_out_norm bool = false
     ## The output of each layer's attention and MLP times this before it
     ## joins the residual (Granite); 1.0 for none.
     pub residual_scale float = 1.0
@@ -70,6 +79,10 @@ pub struct Config
     pub act_plain int = 0
     ## The q/k norms come after the rotation (Hunyuan), not before.
     pub qk_norm_after bool = false
+    ## The RMSNorms of the hidden state (before attention, before the MLP,
+    ## the final one) taken over this many equal groups of its features
+    ## each (K2-Horizon's `attention.group_norm_groups`); 1 for one group.
+    pub norm_groups int = 1
     ## The window is in chunks (Llama 4): a query attends to the positions
     ## of its own chunk of `swa`, not to the last `swa`.
     pub swa_chunked bool = false
@@ -80,6 +93,9 @@ pub struct Config
     ## `max_position_embeddings`, GGUF `{arch}.context_length`); 0 when the
     ## file does not say. `--gpu-ctx` may not pass it.
     pub ctx int = 0
+    ## Query heads a task of a decode step takes; 0 chooses them from the pool
+    ## (`step_heads`, `AIL_LLM_STEP_HEADS`).
+    pub step_heads int = 0
 
 struct Layer
     q QLin
@@ -255,6 +271,11 @@ pub struct Model
     g3n G3n? = none
     ## Gemma 4's per-layer shapes and inputs (gemma4.ail), else `none`.
     g4 G4? = none
+    ## Limite's value embeddings, XSA, gates, residual scales and MUDD
+    ## (limite.ail), else `none`.
+    lim Lim? = none
+    ## HRM-Text's stacks and cycles (hrm.ail), else `none`.
+    hrm Hrm? = none
     ## RWKV's layers (rwkv.ail) in place of `layers`, which then only show
     ## its matrices to the options; `none` for other models.
     rwkv Rwkv? = none
@@ -333,15 +354,21 @@ pub struct Cache
     ## RWKV_EVERY` positions.
     rwkv_cp List[ref RwkvState] = []
     ## Each short-convolution layer's history and its width (lfm.ail); empty
-    ## for models without them.
-    pub conv List[List[float]] = []
+    ## for models without them. Cells, as `gdn`'s.
+    pub conv List[ref ConvHist] = []
     pub conv_w int = 0
     ## Each gated-delta-net layer's state (gdn.ail); empty for models without.
-    pub gdn List[GdnState] = []
+    ## Cells, changed in place: a copy of the cache (each pass hands it on in
+    ## a list) shares them rather than copying every position's history, and
+    ## `sealed` gives a copy its own.
+    pub gdn List[ref GdnState] = []
 
 pub fn new_cache(m Model) Cache
     Cache(
-        kv: [List[ref KvBlock]() for _a in 0..m.cfg.n_layers],
+        kv: [
+            List[ref KvBlock]()
+            for _a in 0..(if m.cfg.kv_slots > 0 then m.cfg.kv_slots else m.cfg.n_layers)
+        ],
         w: m.cfg.n_kv * m.cfg.hd,
         pos: 0,
         f16: m.kv_f16,
@@ -530,6 +557,9 @@ pub fn sealed(c Cache) Cache
                 continue
             last := out.kv[li].len() - 1
             out.kv[li][last] = block_head(c.kv[li][last], r, c.w)
+    # The recurrent layers' cells change in place: the copy gets its own.
+    out.gdn = [gdn_copy(st) for st in c.gdn]
+    out.conv = [ref ConvHist(v: h.v) for h in c.conv]
     out
 
 fn need(h Map[str, TensorInfo], name str) TensorInfo ! Fail
@@ -1039,6 +1069,8 @@ pub fn shape_from_env(mut m Model)
     # Each task packing its part for down measured level with packing after
     # the region (4 cores): off unless `AIL_LLM_FUSE_PARTS=1`.
     m.fuse_parts = (env.get("AIL_LLM_FUSE_PARTS") else "") == "1"
+    # Heads a task of a decode step's attention (`step_heads`): only the time changes.
+    m.cfg.step_heads = (env.get("AIL_LLM_STEP_HEADS") else "").to_int() else 0
 
 ## The pool on the physical cores (`task.cores_physical()`, AIL conc.par.28) when
 ## that is fewer than its threads: a token's products are bound by memory
@@ -1054,6 +1086,13 @@ pub fn fit_threads(args List[str])
     p := task.cores_physical()
     if p >= 1 and p < task.threads()
         task.set_threads(p)
+
+## `--act llama` anywhere in `args`: every product rounds its inputs as
+## llama.cpp's CPU products do (`llama_rounding`), by `AIL_LLM_ROUND=llama`.
+pub fn fit_round(args List[str])
+    for i in 0..args.len() - 1
+        if args[i] == "--act" and args[i + 1] == "llama"
+            env.set("AIL_LLM_ROUND", "llama")
 
 ## The gate, up and down products of `l` can run as `mlp_fused`: MLX 4-bit,
 ## no `--accel`, no biases, and down's inputs whole groups of gate's rows; or
@@ -1176,6 +1215,16 @@ fn rms(x List[float], w List[float], eps float) List[float]
         return [if i < n then x[i] * k * w[i] else 0.0 for i in 0..w.len()]
     [x[i] * k * w[i] for i in 0..n]
 
+## `rms` over each of `n` equal groups of `x`'s features (K2-Horizon's
+## grouped RMSNorm, `Config.norm_groups`): each group by its own root mean
+## square, then the whole times `w`.
+fn rms_groups(x List[float], w List[float], n int, eps float) List[float]
+    gl := x.len() / n
+    mut out := List[float]()
+    for gi in 0..n
+        out.extend(rms(x[gi * gl..(gi + 1) * gl], w[gi * gl..(gi + 1) * gl], eps))
+    out
+
 ## LayerNorm: `x` less its mean, over the root of its variance plus `eps`,
 ## times `w` (none when empty) plus `b` (none when empty), as llama.cpp's
 ## `ggml_norm` and its weight and bias.
@@ -1200,6 +1249,8 @@ fn layer_norm(x List[float], w List[float], b List[float], eps float) List[float
 fn norm_of(m Model, x List[float], w List[float], b List[float]) List[float]
     if m.cfg.norm_ln
         return layer_norm(x, w, b, m.cfg.eps)
+    if m.cfg.norm_groups > 1 and x.len() == m.cfg.dim
+        return rms_groups(x, w, m.cfg.norm_groups, m.cfg.eps)
     if b.is_empty()
         return rms(x, w, m.cfg.eps)
     y := rms(x, w, m.cfg.eps)
@@ -1208,6 +1259,8 @@ fn norm_of(m Model, x List[float], w List[float], b List[float]) List[float]
 
 ## A hidden state through the final norm, for the head.
 pub fn final_norm(m Model, x List[float]) List[float]
+    if m.cfg.no_out_norm
+        return x
     norm_of(m, x, m.norm, m.norm_b)
 
 ## ALiBi's slope of head `h` of `nh` for the largest bias `mb` (llama.cpp's
@@ -1227,7 +1280,12 @@ fn rope(mut v List[float], nh int, hd int, cs List[float], sn List[float])
 ## The queries or keys `v` (`nh` heads of `hd`) of model `cfg` rotated for
 ## the position of `cs` and `sn`: first put in Hugging Face's order where the
 ## file has llama.cpp's (`Config.rope_perm`).
-fn rope_qk(cfg Config, mut v List[float], nh int, cs List[float], sn List[float])
+fn rope_qk(cfg0 Config, mut v List[float], nh int, cs List[float], sn List[float])
+    # A window layer may rotate its own number of features (`Model.inv_swa`,
+    # `rope.dimension_count_swa`): the count is the table's.
+    mut cfg := cfg0
+    if cs.len() * 2 != cfg.n_rot and cs.len() > 0
+        cfg.n_rot = cs.len() * 2
     if cfg.rope_perm
         v = unperm(v, nh, cfg.hd, cfg.n_rot)
     if cfg.rope_mscale != 1.0
@@ -1304,9 +1362,10 @@ pub fn arch_blocks(m Model) bool
         and not c.parallel
         and c.alibi == 0.0
         and c.clamp_kqv == 0.0
+        and c.norm_groups <= 1
         and m.pos.is_empty()
         and m.embd_norm.is_empty()
-        and m.layers.all(|ly| ly.gated)
+        and m.layers.all(|ly| ly.gated and ly.att_gate.is_empty())
         and not has_dq(m)
 
 ## How one layer's attention weighs its keys: the scores are `scale` times
@@ -1323,6 +1382,9 @@ pub struct AttOpt
     ## Each head's attention sink (gpt-oss's `attn_sinks`): a score in the
     ## softmax with no value; empty for none. Its heads run `head_out`.
     sinks List[float] = []
+    ## Query heads a task of a decode step takes (`step_heads`); 0 chooses
+    ## them from the pool (`Config.step_heads`).
+    heads int = 0
 
 ## The options of the plain decoder, heads of `hd`.
 fn att_plain(hd int) AttOpt
@@ -1339,6 +1401,7 @@ fn att_opt(cfg Config, l Layer, n int) AttOpt
         alibi: cfg.alibi,
         nh: cfg.n_heads,
         sinks: l.sinks,
+        heads: cfg.step_heads,
     )
 
 ## `ao`'s cap, window and ALiBi bias on head `h`'s scores `sc[b..b + n]` of
@@ -1560,11 +1623,27 @@ fn att_task(
         return att_heads(q, bs, n, k / per * rep + p, g.min(rep - p), rep, nkv, hd, ao)
     head_out(q, bs, n, k, rep, nkv, hd, ao)
 
-## Heads a task of one decode step from 128 positions. A step has few tasks
-## to spread over the pool: one head a task measured level with or faster than
-## two (which widen each key once for both) on 4 threads at 512 and 2,000
-## positions.
-STEP_TASK_HEADS := 1
+## Query heads a task of one decode step takes from 128 positions (`rep` a
+## KV head, `nkv` KV heads, `threads` in the pool; `AIL_LLM_STEP_HEADS` sets it,
+## `Config.step_heads`). A task of `g` heads reads each key and value row once
+## for them all, widened once for every two, so the work of a head shrinks as
+## `g` grows, but a step has few tasks: the count that fills the pool in the
+## fewest rounds of the most heads, `g` times the rounds the tasks take, the
+## larger `g` on a tie. 12 heads of 2 KV heads on 4 threads: 3 heads a task
+## (4 tasks), one round of 3 heads against 3 rounds of 1, 20 to 25% less a
+## layer at 32,768 positions; on 12 threads one head a task. Only the time
+## changes: every task size gives the same bits (`att_task`).
+fn step_heads(rep int, nkv int, threads int) int
+    t := threads.max(1)
+    mut best := 1
+    mut cost := 0
+    for g in 1..rep + 1
+        tasks := nkv * ((rep + g - 1) / g)
+        c := (tasks + t - 1) / t * g
+        if g == 1 or c <= cost
+            best = g
+            cost = c
+    best
 
 ## The attention of query `q` (`nh` heads of `hd`) over positions `0..n` of a
 ## layer's cache, the heads' outputs in turn.
@@ -1587,7 +1666,7 @@ fn attention_ao(
             rep := nh / nkv
             return [att_heads(q, bs, n, g * rep, rep, rep, nkv, hd, ao) for g in 0..nkv].flatten()
         return [att_task(q, bs, n, k, 1, nh, nkv, hd, ao) for k in 0..nh].flatten()
-    g := STEP_TASK_HEADS
+    g := if ao.heads > 0 then ao.heads.min(nh / nkv) else step_heads(nh / nkv, nkv, task.threads())
     [att_task(q, bs, n, k, g, nh, nkv, hd, ao) par for k in 0..att_tasks(bs, nh, nkv, g)].flatten()
 
 ## Heads a task of a pass's attention (`layer_fwd_multi`): its tokens give
@@ -1749,7 +1828,11 @@ fn qk_ready(
         # No rotation in this layer (`Layer.rope`), but the order of the
         # others, so that every layer's heads read alike.
         v = unperm(v, nh, hd, cfg.n_rot)
-    if cfg.qk_norm_after
+    if cfg.qk_norm_after and cfg.rope_perm and nw.len() >= hd
+        # The heads are now in Hugging Face's order (`rope_qk`); the norm's
+        # weights, in the file's, follow them (Maincoder).
+        qk_norm(m, l, mut v, nh, unperm(nw, nw.len() / hd, hd, cfg.n_rot))
+    elif cfg.qk_norm_after
         qk_norm(m, l, mut v, nh, nw)
 
 ## The queries or keys `v` (`nh` heads) through the layer's q or k norm `nw`
@@ -1918,6 +2001,9 @@ fn scale_emb(m Model, x List[float]) List[float]
 fn cap_logits(m Model, y0 List[float]) List[float]
     ls := m.cfg.logit_scale
     c := m.cfg.final_softcap
+    sc := m.cfg.sig_cap
+    if sc.len() == 3
+        return [sc[0] * sigmoid((v + sc[1]) / sc[2]) for v in y0]
     if ls == 1.0 and c == 0.0
         return y0
     if c == 0.0
@@ -1939,7 +2025,7 @@ fn cap_part(y0 List[float], ls float, c float, a int, b int) List[float]
 ## Whether `cap_logits` leaves logits as they are: its callers then skip it
 ## (returning its parameter would copy every logit).
 fn no_cap(m Model) bool
-    m.cfg.logit_scale == 1.0 and m.cfg.final_softcap == 0.0
+    m.cfg.logit_scale == 1.0 and m.cfg.final_softcap == 0.0 and m.cfg.sig_cap.is_empty()
 
 ## Feeds token `tok` at position `c.pos` and returns its last hidden state,
 ## which `head_logits` turns into the next token's logits.
@@ -1955,6 +2041,10 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         return g3n_step(m, g, mut c, tok)
     if g := m.g4
         return g4_step(m, g, mut c, tok)
+    if lm := m.lim
+        return lim_step(m, lm, mut c, tok)
+    if hr := m.hrm
+        return hrm_step(m, hr, mut c, tok)
     if r := m.rwkv
         return rwkv_steps(m, r, mut c, [tok])[0]
     pos := c.pos
@@ -2285,14 +2375,42 @@ fn steps_streams_ns(
     mut ns List[int],
 ) List[List[float]]
     requires toks.len() > 0 and toks.len() == caches.len()
+    streams_pass(m, mut caches, toks, mut ns, false)
+
+## A prompt's run of `toks` (1 to `REC_PASS`) fed to `c` as one pass of the
+## recurrent and hybrid models (`rec_long`, prefill.ail `feed_run`): the
+## products of every layer read each matrix once for all the tokens through
+## the block kernels (`matvecs_k`), the recurrences run token after token,
+## and each token's last hidden state is the bits `step_hidden` gives it.
+## The state-space layers keep the states after the run's last two tokens and
+## those `ssm_mark` keeps, not one a token (`ssm_kept`).
+pub fn steps_hidden_long(m Model, mut c Cache, toks List[int]) List[List[float]]
+    requires toks.len() > 0 and toks.len() <= REC_PASS
+    mut no := List[int]()
+    mut caches := [c]
+    hs := streams_pass(m, mut caches, [toks], mut no, true)
+    c = caches[0]
+    hs
+
+## `steps_streams_ns`; `long`: one stream's prompt run of up to `REC_PASS`
+## tokens (`steps_hidden_long`), else at most `steps_max` tokens in all.
+fn streams_pass(
+    m Model,
+    mut caches List[Cache],
+    toks List[List[int]],
+    mut ns List[int],
+    long bool,
+) List[List[float]]
     if r := m.rwkv
+        if long
+            return rwkv_run(m, r, mut caches[0], toks[0], true)
         # RWKV (rwkv.ail): each stream's tokens one after the other, their
         # products at once.
         mut hs := List[List[float]]()
         for s in 0..toks.len()
             hs.extend(rwkv_steps(m, r, mut caches[s], toks[s]))
         return hs
-    if m.q6_fast or is_g3n(m) or is_g4(m)
+    if m.q6_fast or is_g3n(m) or is_g4(m) or is_lim(m) or is_hrm(m)
         # The fast Q6_K kernel takes one token (`set_q6_fast`), and so do
         # Gemma 3n and 4 (gemma3n.ail, gemma4.ail): each token alone, the
         # numbers of its step.
@@ -2311,7 +2429,7 @@ fn steps_streams_ns(
             at.push(caches[s].pos + j)
             flat.push(toks[s][j])
     nt := flat.len()
-    assert(nt > 0 and nt <= steps_max(m.act8))
+    assert(nt > 0 and nt <= (if long then REC_PASS else steps_max(m.act8)))
     cs := [[(at[j].to_float() * f).cos() for f in m.inv_freq] for j in 0..nt]
     sn := [[(at[j].to_float() * f).sin() for f in m.inv_freq] for j in 0..nt]
     mut xs := [embed_at(m, flat[j], at[j]) for j in 0..nt]
@@ -2320,6 +2438,10 @@ fn steps_streams_ns(
         grec_adopt(m, mut caches[s])
     # Each token's state-space states after the layers (ssm.ail).
     mut pend := [caches[owner[j]].ss for j in 0..nt]
+    # Whose states the state-space layers keep: every token's, or in a long
+    # run those `ssm_kept` names (the others' would hold a state a layer a
+    # token for nothing).
+    keep := if long then ssm_kept(caches[0], nt) else List[bool]()
     for s in 0..toks.len()
         ssm_begin(mut caches[s])
     if r := m.grec
@@ -2339,6 +2461,7 @@ fn steps_streams_ns(
                 cs,
                 sn,
                 mut pend,
+                keep,
                 mut ns,
             )
             continue
@@ -2359,6 +2482,9 @@ fn steps_streams_ns(
         xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, mut ns)
         if m.layers[li].loop_norm
             xs = [loop_end(m, m.layers[li], x) for x in xs]
+    if long
+        ssm_keep_long(mut caches[0], pend, keep)
+        return xs
     for j in 0..nt
         caches[owner[j]].pos += 1
         ssm_keep(mut caches[owner[j]], pend[j])
