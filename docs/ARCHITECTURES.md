@@ -18,8 +18,8 @@ as a whole token on the GPU (see [On the GPU](#on-the-gpu)). The recurrent and h
 and Neural Engine options refuse other architectures with a note. The encoders (`embed`) and
 T5 put their Q8_0 and Q4_0 products on the GPU with `--gpu-layers exact`, the CPU's bits
 (below, [USAGE.md](USAGE.md#embeddings)). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
-Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0, TQ1_0 and
-TQ2_0 to Q4_0, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M to Q6_K at load, value for value
+Q8_0 on the integer kernels, TQ2_0 in place (`rows_tq2_0`), with Q5_0 and IQ4_NL matrices widened to Q8_0, TQ1_0
+to Q4_0, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M to Q6_K at load, value for value
 (a matrix with a super-block whose Q6_K scale would not be an exact half takes the Q8_0 copy below;
 `src/llm/iq.ail`; the codebooks in `src/llm/iq_grids.ail` are generated from ggml's
 `ggml-common.h` by `tools/gen_iq_grids.py`); Q5_0 and MXFP4 experts on AIL's `sums_q5_0` and `sums_mxfp4` (one token at
@@ -33,7 +33,7 @@ is about half llama.cpp's decode speed; kernels that read IQ2 in place are asked
 IQ4_XS keeps the same copy (`q` the IQ4_NL value of each nibble, `d * (ls - 32)` the scale of
 each 32). I-quant experts (3-D) widen or take the copy only while the file so widened stays within
 `AIL_LLM_WIDEN_MAX` MiB (4096 by default; the load's peak is about twice that), IQ3 and IQ1 ones
-to Q6_K first; ternary TQ2_0 and TQ1_0 experts within the same limit become Q2_K (scales 1, `d`
+to Q6_K first; ternary TQ1_0 experts (TQ2_0 ones with `AIL_LLM_TQ2=widen`) within the same limit become Q2_K (scales 1, `d`
 and `dmin` the block's scale: exact) and run on its kernels; past it they stay dequantized rows. Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
 routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
@@ -173,8 +173,8 @@ and relative position buckets; on the CPU, greedy or sampled, not the server yet
 Layers of their own sizes (`src/llm/vheads.ail`): OpenELM's and DeciLM's per-layer
 `head_count` and `head_count_kv` arrays and per-layer `feed_forward_length`, every layer run
 with the most query heads any has (the KV heads repeated, the missing heads zeros, cut
-before the output projection). BitNet's ternary TQ2_0 and TQ1_0 matrices (`src/llm/bitnet.ail`)
-become Q4_0 at load, value for value, and run on its kernels; its `attn_sub_norm` and
+before the output projection). BitNet's ternary TQ2_0 matrices run in place on AIL's
+`rows_tq2_0`; TQ1_0 ones (`src/llm/bitnet.ail`) become Q4_0 at load, value for value, and run on its kernels; its `attn_sub_norm` and
 `ffn_sub_norm` come before the output and down projections. Nanbeige's
 `num_loops` (`src/llm/nanbeige.ail`) runs the layers again, the final norm between loops;
 Apertus's xIELU (`src/llm/apertus.ail`) takes its four numbers per layer from the file.
@@ -656,7 +656,7 @@ a tiny random one. The windows of LFM3 (256) and Spark-X 2.5 (512) are past thes
 | ZAYA1.5 8B Diffusion (Zyphra's own GGUF, run as the plain decoder llama.cpp makes of it) | `zaya1` | Q4_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal llama.cpp's on "def fibonacci(n):"; elsewhere llama.cpp leaves the reference within the first tokens ("The capital of France is" at a margin of 0.09), and ail-llm equals the reference: the model swings on llama.cpp's 8-bit rounding of the activations, and `--act 8` gives llama.cpp's first tokens on "Once upon a time, in a small village" (", there was a") where both float paths go elsewhere |
 | Moon-Beam 2 8B-A1B Preview (its publisher's Q4_K_M) | `bailingmoe3` | Q4_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal llama.cpp's on both prompts with llama.cpp's CPU weight repacking and graph reuse off (`use_extra_bufts = false`, `LLAMA_GRAPH_REUSE_DISABLE=1`): with repacking its CPU build aborts (no product of a repacked `attn_v_b` with the permuted latent), with graph reuse its text leaves its own batch result after 5 tokens |
 | Mellum 2 12B-A2.5B Instruct (JetBrains' own GGUF) | `mellum` | Q4_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal llama.cpp's on both prompts; on a 1,312-token prompt (past the 1,024 window) the first token equals llama.cpp's, then llama.cpp says " appears" where the reference's float path says " is" (margin 1.69, 0.15 with `--act 8`), and `--act llama` gives llama.cpp's " appears": its rounding of the activations, not the window |
-| Maple preview (deepgrove's ternary GGUF, TQ2_0 with a Q4_K head) | `maple` | TQ2_0 | all match (one near tie with the default cache, margin 0.0235); tokenizer 60 of 60 texts equal; 32 tokens equal llama.cpp's on "def fibonacci(n):"; on "The capital of France is" llama.cpp's flash attention leaves its own batch result at token 3 (" Paris" where its batch and its decode without flash attention say "  \n", as ail-llm does), and without flash attention llama.cpp leaves the reference at token 18 (margin 0.35), where `--act llama` gives llama.cpp's token; its 256 experts widen to Q2_K only with `AIL_LLM_WIDEN_MAX=8000` (about 16 GB at load, a 32 GB machine) or `AIL_LLM_WIDEN_CACHE=DIR` (a 7.3 GB file, [USAGE.md](USAGE.md#mixtures-of-experts-on-the-cpu); `--act 8` decode 13.3 tokens/s), else they run as dequantized rows at 0.27 tokens/s on the busy cloud box |
+| Maple preview (deepgrove's ternary GGUF, TQ2_0 with a Q4_K head) | `maple` | TQ2_0 | all match (one near tie with the default cache, margin 0.0235); tokenizer 60 of 60 texts equal; 32 tokens equal llama.cpp's on "def fibonacci(n):"; on "The capital of France is" llama.cpp's flash attention leaves its own batch result at token 3 (" Paris" where its batch and its decode without flash attention say "  \n", as ail-llm does), and without flash attention llama.cpp leaves the reference at token 18 (margin 0.35), where `--act llama` gives llama.cpp's token; its 256 experts run in place on `rows_tq2_0` (`--act 8` decode 24 tokens/s on the cloud box); with `AIL_LLM_TQ2=widen` they widen to Q2_K only with `AIL_LLM_WIDEN_MAX=8000` (about 16 GB at load, a 32 GB machine) or `AIL_LLM_WIDEN_CACHE=DIR` (a 7.3 GB file, [USAGE.md](USAGE.md#mixtures-of-experts-on-the-cpu); `--act 8` decode 13.3 tokens/s), else they run as dequantized rows at 0.27 tokens/s on the busy cloud box |
 
 ### CPU decode of the newer architectures
 
