@@ -148,6 +148,10 @@ the input times `attn_resid_scale` or `ffn_resid_scale`). Its leading dense laye
 are ReLU squared with no gate; each picked expert's output is RMS-normed and times its own row of
 `ffn_post_exp_norm` before the router's weight, and the shared expert has its own post norm.
 A token runs alone.
+Muse Glimmer (`muse-glimmer`, `src/llm/glimmer.ail`) norms its embedding with an RMSNorm without a
+weight, has query and key norms, an output gate, rotation on its window layers only (three of four
+by default), and post norms at an epsilon of their own (1e-8); its logits are times `logit_scale`,
+then capped. A token runs alone.
 
 ## On the GPU
 
@@ -199,9 +203,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (114)
+## Runs (115)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -246,9 +250,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
-## Other decoders, not yet (29)
+## Other decoders, not yet (28)
 
-`gptj`, `sensenova_u1`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `gemma4-assistant`, `muse-glimmer`, `muse-spark`, `xing4_0`, `glm-dsa`, `graniteswitch`, `chameleon`, `dots3note`, `laguna`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `cogvlm`, `eagle3`, `dflash`, `mimo2`, `step35`, `raon1`, `glm5-next`, `tiny-voca`, `beam`, `inkling2`, `inkling2_loop`
+`gptj`, `sensenova_u1`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `gemma4-assistant`, `muse-spark`, `xing4_0`, `glm-dsa`, `graniteswitch`, `chameleon`, `dots3note`, `laguna`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `cogvlm`, `eagle3`, `dflash`, `mimo2`, `step35`, `raon1`, `glm5-next`, `tiny-voca`, `beam`, `inkling2`, `inkling2_loop`
 
 ## Checked on the PC
 
@@ -669,13 +673,13 @@ converted from Hugging Face with llama.cpp's `convert_hf_to_gguf.py --outtype q8
 | Gemma 4 E2B it (unsloth/gemma-4-E2B-it-GGUF) | `gemma4` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on "def fibonacci(n):" and to the end token on the other; on a chat prompt the reference's top two are 0.0014 apart and llama.cpp's own CPU paths pick differently | 3.9 / 11.1 |
 | Granite SWASH 2B (ibm-granite/granite-swash-2b, converted) | `granite_swa` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on both prompts and 24 on a 250-token prompt (past the 128 window) | 4.2 / 9.0 |
 
-### LFM3, Spark-X 2.5, Maincoder, PaddleOCR-VL, K2-Horizon, PLaMo 3, Domyn-Edge, Limite, HRM-Text, DeepSeek-OCR, ZAYA1, Mellum 2, Ling 3, Maple, Talkie, Metis 1.6, Bienenelfe, Maion-Coder, Flint, Ricursive, Ergo
+### LFM3, Spark-X 2.5, Maincoder, PaddleOCR-VL, K2-Horizon, PLaMo 3, Domyn-Edge, Limite, HRM-Text, DeepSeek-OCR, ZAYA1, Mellum 2, Ling 3, Maple, Talkie, Metis 1.6, Bienenelfe, Maion-Coder, Flint, Ricursive, Ergo, Muse Glimmer
 
 Each against `tools/ref/gguf_ref.py` (`tools/check.py`, "all match" with `--kv f64` and the
 default cache, the ids equal llama.cpp's), and the first 32 greedy tokens of "The capital of
 France is" and "def fibonacci(n):" against `llama-simple` of llama.cpp master of 2026-12-11
 (one thread), on the 4-core cloud x86-64 container. Every file is the publisher's own GGUF but
-Maion-Coder's, Flint's, Ricursive's and Ergo's, tiny random ones (Maion-Coder has no published file; the others' smallest are 11 GB and more). The windows of LFM3 (256) and Spark-X 2.5 (512) are past these short prompts.
+Maion-Coder's, Flint's, Ricursive's, Ergo's and Muse Glimmer's, tiny random ones (Maion-Coder has no published file; the others' smallest are 11 GB and more). The windows of LFM3 (256) and Spark-X 2.5 (512) are past these short prompts.
 
 | model | architecture | weights | result |
 |---|---|---|---|
@@ -701,6 +705,7 @@ Maion-Coder's, Flint's, Ricursive's and Ergo's, tiny random ones (Maion-Coder ha
 | tiny random (Flint's smallest published file is 11 GB; `tools/tiny_gguf.py flint`: 4 layers of 64, one dense then experts with a shared one, window 8 and rotation on three of four, sinks, Qwen2.5's tokenizer) | `flint` | F32 | all match with `--kv f64`; the default cache leaves it at token 1 of "# Sum the even numbers" (reference margin 0.38), where llama.cpp's f16 cache gives the same tokens as ours and its f32 cache those of `--kv f64`; 32 tokens equal llama.cpp's on both prompts |
 | tiny random (Ricursive is a 65B model; `tools/tiny_gguf.py ricursive`: 5 dense layers of 64, window 8 and rotation on four, output gate, value mix, SwiGLU limits 0.8, 0, 1.5, 0.8, 0, Qwen2.5's tokenizer) | `ricursive` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window) |
 | tiny random (Ergo's published files are hundreds of GB; `tools/tiny_gguf.py ergo`: 4 layers of 64, one dense then 8 experts with a shared one, window 8 and rotation on three of four, Qwen2.5's tokenizer) | `ergo` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window) |
+| tiny random (Muse Glimmer's smallest published file is 11 GB; `tools/tiny_gguf.py muse-glimmer`: 4 dense layers of 64, window 8 and rotation on three of four, output gate, logit scale 0.5 and cap 15, Qwen2.5's tokenizer) | `muse-glimmer` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window) |
 
 ### CPU decode of the newer architectures
 

@@ -305,7 +305,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
@@ -414,7 +414,7 @@ class GModel(Model):
         self.logit_scale = nz(g("logit_scale", 256.0 / self.dim if minicpm else 1.0))
         if minicpm and not gemma:
             self.emb_scale = g("embedding_scale", 12.0)
-        if arch in ("command-r", "cohere2", "minicpm3"):
+        if arch in ("command-r", "cohere2", "minicpm3", "muse-glimmer"):
             self.logit_scale = 1.0 / self.logit_scale
         if not gemma:
             self.emb_scale = nz(self.emb_scale)
@@ -426,7 +426,7 @@ class GModel(Model):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "jamba" or (arch == "granitehybrid" and not g("rope.scaling.finetuned", True)):
             self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
-        elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1", "maion-coder", "ricursive", "ergo"):
+        elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1", "maion-coder", "ricursive", "ergo", "muse-glimmer"):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "llama4" and swa:
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
@@ -665,6 +665,10 @@ class GModel(Model):
         self.head_b = opt("output.bias")
         self.pos_embd = get("position_embd.weight") if "position_embd.weight" in t else None
         self.embd_norm = (None, None) if lfm else (opt("token_embd_norm.weight"), opt("token_embd_norm.bias"))
+        # Muse Glimmer: the embedding RMS-normed without a weight; post norms at an epsilon of 1e-8.
+        self.post_eps = 1e-8 if arch == "muse-glimmer" else None
+        if arch == "muse-glimmer":
+            self.embd_norm = (np.ones(self.dim), None)
         self.parallel = (arch in PARALLEL or (arch == "gptneox" and meta.get("gptneox.use_parallel_residual", True))
                          or (arch == "stablelm" and self.layers[0]["ln2"] is None))
         if any(L["mla"] is not None for L in self.layers):
@@ -960,6 +964,11 @@ class GModel(Model):
         m0, m1 = 2.0 ** (-self.alibi / p), 2.0 ** (-self.alibi / 2.0 / p)
         return m0 ** (h + 1) if h < p else m1 ** (2 * (h - p) + 1)
 
+    def post_rms(self, x, w):
+        if self.post_eps is None:
+            return self.rms(x, w)
+        return x / np.sqrt(np.mean(x * x) + self.post_eps) * w
+
     def mlp(self, L, h):
         if L["moe"] is not None:
             M = L["moe"]
@@ -1178,7 +1187,7 @@ class GModel(Model):
                     # Falcon-H1: the mixer beside the attention, on the same input.
                     o = o + ssm_ref.forward(L["ssm"], self.ss[i], h, self.eps)
                 if L["post1"] is not None:
-                    o = self.rms(o, L["post1"])
+                    o = self.post_rms(o, L["post1"])
             if self.parallel:
                 h2 = h if L["ln2"] is None else self.norm(x, L["ln2"], L["ln2b"])
                 x = x + (o + self.mlp(L, h2))
@@ -1187,7 +1196,7 @@ class GModel(Model):
             h = self.norm(x, L["ln2"], L["ln2b"]) if L["ln2"] is not None or self.ln else x
             dn = self.mlp(L, h)
             if L["post2"] is not None:
-                dn = self.rms(dn, L["post2"])
+                dn = self.post_rms(dn, L["post2"])
             x = x + dn * self.res_scale if L.get("fres") is None else dn + x * L["fres"]
             if L.get("loop_norm"):
                 x = self.norm(x, self.norm_w, self.norm_b)
