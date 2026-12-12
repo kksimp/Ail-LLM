@@ -487,7 +487,13 @@ feeds from a copy (`gdn_reach`), a cut after them replays from the history; shor
 such as drafts always replay. A 2,000-token Qwen 3.5 0.8B prompt peaks at about 1.5 GB
 instead of 3.5. A file of such a cache writes its gated delta nets as part 16 in place of 8
 (the first position held, and the last copy's inputs); files with part 8 still load, and
-builds before this one refuse part 16.
+builds before this one refuse part 16. LFM2's short convolutions do the same: a copy of
+each layer's last few inputs every 32 positions (all of the last 2,048 positions' copies, then
+one for each power-of-two span), and the inputs only from the second-newest copy on, dropped
+256 at a time (`ConvHist.h0`, `conv_reach`); a 2,000-token LFM2 1.2B prompt peaks at about
+1.0 GB instead of 1.5 and decodes after it at 33-34 tok/s instead of 23-26 (cloud x86, 4
+threads, `--act 8`). Such a file writes the convolutions as part 32 in place of 4 (each
+layer's first position held and its copies); files with part 4 still load.
 `./run.sh prefixcheck MODEL...` checks a model's files against fresh runs (logits byte for
 byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, edits
 37 and 9 positions back and at a third of the file, one token at a time, and
@@ -497,8 +503,8 @@ numbers everywhere still prints "all same": it checks prefix files and state reu
 that a change keeps main's output (compare `--logits` and ids against a main build for that).
 
 The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
-and drafts work on them as on any model: LFM2 keeps each convolution's input of
-every position (a cut drops the later ones), Qwen3-Next the inputs of every position and a
+and drafts work on them as on any model: LFM2 keeps each convolution's recent inputs and copies
+(a cut drops the later ones, or goes back to a copy), Qwen3-Next the inputs of every position and a
 few copies of each layer's state: at multiples of 32 positions, one for each power-of-two
 span back (about log2(n / 32) copies, as the state-space marks); a cut goes back to the copy
 at or before it and the next token replays the rest (at most about twice what was cut, plus
