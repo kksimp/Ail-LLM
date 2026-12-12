@@ -83,6 +83,14 @@ pub struct Config
     ## its part of the weight (SenseNova U1's temporal and spatial halves);
     ## 1 for the whole head.
     pub qk_parts int = 1
+    ## The q/k norms are LayerNorms with this epsilon (Chameleon's 1e-5, its
+    ## other norms RMSNorms); 0 for the model's own norm.
+    pub qk_ln_eps float = 0.0
+    ## The logits of tokens `ban_from` to `ban_to - 1` set to the lowest
+    ## float (Chameleon's image tokens, which llama.cpp's graph never lets
+    ## out); none where the two are equal.
+    pub ban_from int = 0
+    pub ban_to int = 0
     ## The RMSNorms of the hidden state (before attention, before the MLP,
     ## the final one) taken over this many equal groups of its features
     ## each (K2-Horizon's `attention.group_norm_groups`); 1 for one group.
@@ -117,6 +125,10 @@ struct Layer
     ## 3), applied before the rotation; empty for none.
     qn List[float] = []
     kn List[float] = []
+    ## The q and k norms' biases where they are LayerNorms with one
+    ## (`Config.qk_ln_eps`, Chameleon); empty for none.
+    qnb List[float] = []
+    knb List[float] = []
     ## Norms of the attention's and the MLP's outputs before they are added
     ## to the residual (Gemma 2 and 3); empty for none.
     post1 List[float] = []
@@ -1842,13 +1854,14 @@ fn qk_ready(
     mut v List[float],
     nh int,
     nw List[float],
+    nb List[float],
     cs List[float],
     sn List[float],
 )
     cfg := m.cfg
     hd := cfg.hd
     if not cfg.qk_norm_after
-        qk_norm(m, l, mut v, nh, nw)
+        qk_norm(m, l, mut v, nh, nw, nb)
     if l.rope and l.swa and m.swa_plain
         mut plain := cfg
         plain.rope_mscale = 1.0
@@ -1864,20 +1877,27 @@ fn qk_ready(
     if cfg.qk_norm_after and cfg.rope_perm and nw.len() >= hd
         # The heads are now in Hugging Face's order (`rope_qk`); the norm's
         # weights, in the file's, follow them (Maincoder).
-        qk_norm(m, l, mut v, nh, unperm(nw, nw.len() / hd, hd, cfg.n_rot))
+        qk_norm(m, l, mut v, nh, unperm(nw, nw.len() / hd, hd, cfg.n_rot), nb)
     elif cfg.qk_norm_after
-        qk_norm(m, l, mut v, nh, nw)
+        qk_norm(m, l, mut v, nh, nw, nb)
 
 ## The queries or keys `v` (`nh` heads) through the layer's q or k norm `nw`
 ## where it has one: a vector for each head (`Layer.qk_each`), one over all
-## heads together (OLMo 2), or one shared by each head.
-fn qk_norm(m Model, l Layer, mut v List[float], nh int, nw List[float])
+## heads together (OLMo 2), or one shared by each head. A LayerNorm a head
+## with bias `nb` where the model's q/k norms are (`Config.qk_ln_eps`).
+fn qk_norm(m Model, l Layer, mut v List[float], nh int, nw List[float], nb List[float])
     hd := m.cfg.hd
     if nw.is_empty()
         return
     mut out := List[float]()
     np := m.cfg.qk_parts
-    if np > 1 and nw.len() == hd
+    le := m.cfg.qk_ln_eps
+    if le > 0.0
+        for h in 0..nh
+            a := if l.qk_each then h * hd else 0
+            b := if nb.is_empty() then List[float]() else nb[a..a + hd]
+            out.extend(layer_norm(v[h * hd..(h + 1) * hd], nw[a..a + hd], b, le))
+    elif np > 1 and nw.len() == hd
         w := hd / np
         for h in 0..nh
             for j in 0..np
@@ -1979,8 +1999,8 @@ fn layer_fwd(
         q = q1
         qg = g1
     lc, ls := layer_rot(m, l, pos, cs, sn)
-    qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
-    qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, lc, ls)
     l4_temp(cfg, l, mut q, pos)
     kv_add1(mut kv, k, v, m)
     mut att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
@@ -2050,6 +2070,18 @@ fn scale_emb(m Model, x List[float]) List[float]
 
 ## Logits through the model's final soft cap (`Config.final_softcap`).
 fn cap_logits(m Model, y0 List[float]) List[float]
+    if m.cfg.ban_to > m.cfg.ban_from
+        mut y := cap_scaled(m, y0)
+        for t in m.cfg.ban_from..m.cfg.ban_to.min(y.len())
+            y[t] = LOWEST_FLOAT
+        return y
+    cap_scaled(m, y0)
+
+## The lowest finite float32 (`-FLT_MAX`), as llama.cpp writes a banned logit.
+LOWEST_FLOAT := -340282346638528859811704183484516925440.0
+
+## `cap_logits` before any ban.
+fn cap_scaled(m Model, y0 List[float]) List[float]
     ls := m.cfg.logit_scale
     c := m.cfg.final_softcap
     sc := m.cfg.sig_cap
@@ -2076,7 +2108,10 @@ fn cap_part(y0 List[float], ls float, c float, a int, b int) List[float]
 ## Whether `cap_logits` leaves logits as they are: its callers then skip it
 ## (returning its parameter would copy every logit).
 fn no_cap(m Model) bool
-    m.cfg.logit_scale == 1.0 and m.cfg.final_softcap == 0.0 and m.cfg.sig_cap.is_empty()
+    m.cfg.logit_scale == 1.0
+        and m.cfg.final_softcap == 0.0
+        and m.cfg.sig_cap.is_empty()
+        and m.cfg.ban_to <= m.cfg.ban_from
 
 ## Feeds token `tok` at position `c.pos` and returns its last hidden state,
 ## which `head_logits` turns into the next token's logits.
@@ -2425,8 +2460,8 @@ fn qk_token(
     mut q := q0
     mut k := k0
     lc, ls := layer_rot(m, l, pos, cs, sn)
-    qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
-    qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, lc, ls)
     l4_temp(cfg, l, mut q, pos)
     (q, k)
 

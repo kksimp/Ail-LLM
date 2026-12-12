@@ -24,7 +24,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             groups=0, groups_used=0, qkv_fused=False, qkv_bias=False, o_bias=False, att_gate=False,
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
-            no_gate=False, ergo=False, gate_b=False)
+            no_gate=False, ergo=False, gate_b=False, qk_ln=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -79,6 +79,8 @@ SPECS = {
                  norm=True, scale=2.0, swa=8,
                  extra={"attention.sliding_window_pattern": [True, True, True, False],
                         "attention.temperature_scale": 0.5, "attention.temperature_length": 4}),
+    # Dense, a LayerNorm a head on q and k with its own weight and bias.
+    "chameleon": dict(lead=4, shared=0, qk_ln=True),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -192,6 +194,11 @@ def main():
         if s["qk_norm"]:
             t(f"{p}.attn_q_norm.weight", hd, one=True)
             t(f"{p}.attn_k_norm.weight", hd, one=True)
+        if s["qk_ln"]:
+            t(f"{p}.attn_q_norm.weight", nh, hd, one=True)
+            t(f"{p}.attn_k_norm.weight", nkv, hd, one=True)
+            t(f"{p}.attn_q_norm.bias", nh, hd, sd=0.2)
+            t(f"{p}.attn_k_norm.bias", nkv, hd, sd=0.2)
         if s["sinks"]:
             t(f"{p}.attn_sinks.weight", nh, sd=1.0)
         if s["att_gate"]:
