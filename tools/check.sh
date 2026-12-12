@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks ail-llm against the NumPy reference (tools/ref/ref.py) on a few
 # prompts: the tokenizer's ids and the greedy tokens must be identical.
-# Needs python3 with numpy and tokenizers (installed into .venv-ref if missing).
+# Needs python3 with numpy, tokenizers and gguf (gguf-py, for the I-quant formats) (installed into .venv-ref if missing).
 #
 #   tools/check.sh FILE.gguf            the same for a GGUF file: the tokens, and the ids against llama.cpp's
 #       when LLAMA_TOKENIZE names its llama-tokenize (else the ids are ail-llm's)
@@ -35,9 +35,9 @@ case "$model" in *.gguf) gguf=1 ;; esac
 margin="${ACCEL_MARGIN:-0.25}"
 margin16="${F16_MARGIN:-0.05}"
 py=python3
-if ! $py -c 'import numpy, tokenizers' 2>/dev/null; then
+if ! $py -c 'import numpy, tokenizers, gguf' 2>/dev/null; then
     [ -d .venv-ref ] || python3 -m venv .venv-ref
-    .venv-ref/bin/pip -q install numpy tokenizers
+    .venv-ref/bin/pip -q install numpy tokenizers gguf
     py=.venv-ref/bin/python
 fi
 # Whether the first differing token is one where the reference's top two logits are closer
