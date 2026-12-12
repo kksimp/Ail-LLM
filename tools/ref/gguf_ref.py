@@ -522,10 +522,10 @@ class GModel(Model):
             if self.inv_swa is not None and not self.swa_plain:
                 self.inv_swa = self.inv_swa * mix
             ms = 1.0 + 0.1 * np.log(factor)
-            raw = g("rope.scaling.yarn_log_multiplier", 0.0)
+            raw = 0.0 if arch == "glm-dsa" else g("rope.scaling.yarn_log_multiplier", 0.0)  # GLM 5 reads none
             if raw and arch == "deepseek2":
                 ms = 1.0
-            elif raw and arch == "mistral4":
+            elif raw and arch in ("mistral4", "deepseek32"):
                 # DeepSeek 2's loader (the key over 0.1), the generic attention factor.
                 ms = (1.0 + 0.1 * np.log(factor)) / (1.0 + 0.1 * (raw / 0.1) * np.log(factor))
             elif raw:
@@ -606,15 +606,21 @@ class GModel(Model):
             L["att_gate"] = get(f"blk.{i}.attn_gate.weight") if (f"blk.{i}.attn_gate.weight" in t and f"blk.{i}.ssm_ba.weight" not in t) else None
             L["mla"] = None
             L["nh"], L["nkv"] = self.nh_l[i], self.nkv_l[i]
-            if f"blk.{i}.attn_kv_a_mqa.weight" in t:
+            if f"blk.{i}.attn_kv_a_mqa.weight" in t or f"blk.{i}.attn_k_b.weight" in t:
                 p = f"blk.{i}"
-                M = {"rank": g("attention.kv_lora_rank"), "rope": self.n_rot, "vd": g("attention.value_length", self.dim // self.n_heads)}
+                # Mistral Large 4: a layer that does not rotate keeps zeros in place of the
+                # rotated part; one without attn_kv_a_mqa reads another's cache (kv_source_map).
+                rl = self.n_rot if self.rope_on[i] else 0
+                srcs = g("attention.kv_source_map", list(range(self.n_layers)))
+                M = {"rank": g("attention.kv_lora_rank"), "rope": rl, "pad": self.n_rot - rl,
+                     "src": srcs[i], "vd": g("attention.value_length", self.dim // self.n_heads)}
+                M["ss"], M["sb"] = opt(f"{p}.attn_ssmax.weight"), opt(f"{p}.attn_ssmax.bias")
                 if f"{p}.attn_q_a.weight" in t:
                     M["q"] = [get(f"{p}.attn_q_a.weight"), get(f"{p}.attn_q_b.weight")]
                     M["qn"] = opt(f"{p}.attn_q_a_norm.weight")
                 else:
                     M["q"] = [get(f"{p}.attn_q.weight")]
-                M["kv_a"] = get(f"{p}.attn_kv_a_mqa.weight")
+                M["kv_a"] = get(f"{p}.attn_kv_a_mqa.weight") if srcs[i] == i else None
                 M["kvn"] = opt(f"{p}.attn_kv_a_norm.weight")
                 if f"{p}.attn_k_b.weight" in t:
                     # The absorbed form: per-head k_b (rank x nope) and v_b (vd x rank).
@@ -624,6 +630,25 @@ class GModel(Model):
                     M["vd"] = g("attention.value_length_mla")
                 else:
                     M["kv_b"] = get(f"{p}.attn_kv_b.weight")
+                # DeepSeek 3.2 / GLM 5's lightning indexer (dsa.ail): its own on the layers whose
+                # attention.indexer.types entry is true, else the earlier layer's pick.
+                top_k = g("attention.indexer.top_k", 0)
+                if top_k and arch in ("deepseek32", "glm-dsa", "mistral-large4"):
+                    types = g("attention.indexer.types", None)
+                    if types is None:
+                        long = arch == "glm-dsa" and g("context_length", 0) >= 1048576  # GLM 5.2's default
+                        types = [i < 2 or (i < 78 and (i - 2) % 4 == 0) if long else True for i in range(self.n_layers)]
+                    eps = {"deepseek32": 1e-6, "glm-dsa": 0.0}.get(arch, g("attention.layer_norm_epsilon", 1e-5))
+                    self.dsa = {"top_k": top_k, "nih": g("attention.indexer.head_count"),
+                                "eps": eps, "neox": arch not in ("glm-dsa", "mistral-large4")}
+                    if types[i] and f"{p}.indexer.attn_q_b.weight" in t:
+                        M["dsa"] = {n: get(f"{p}.indexer.{n}.weight").astype(np.float64) for n in ("attn_q_b", "attn_k", "proj")}
+                        M["dsa"]["kn"] = get(f"{p}.indexer.k_norm.weight").astype(np.float64)
+                        M["dsa"]["knb"] = get(f"{p}.indexer.k_norm.bias").astype(np.float64)
+                        M["dsa"]["keys"] = []
+                        # Mistral Large 4: queries from a LayerNorm of the input, SSMax a head.
+                        for n in ("q_norm.weight", "q_norm.bias", "ssmax.weight", "ssmax.bias"):
+                            M["dsa"][n] = opt(f"{p}.indexer.{n}")
                 L["mla"] = M
             L["post2"] = post(f"blk.{i}.post_ffw_norm")
             if arch == "grok" and f"blk.{i}.layer_output_norm.weight" in t:
@@ -722,9 +747,12 @@ class GModel(Model):
             if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
                 # The rotation's magnitude times 1 + 0.1 log_mul ln(factor) (llama.cpp's
                 # deepseek2 graph: attn_factor_org times it).
-                msc = (self.mscale if arch in ("deepseek2", "mistral4") else msc) * (1.0 + 0.1 * (g("rope.scaling.yarn_log_multiplier", 0.0) / 0.1) * np.log(factor))
+                lm = 0.0 if arch == "glm-dsa" else g("rope.scaling.yarn_log_multiplier", 0.0)
+                msc = (self.mscale if arch in ("deepseek2", "deepseek32", "glm-dsa", "mistral4") else msc) * (1.0 + 0.1 * (lm / 0.1) * np.log(factor))
             if not g("attention.scale", 0.0) and arch != "minicpm3":
                 self.scale = msc * msc / np.sqrt(g("attention.key_length_mla") if absorbed else self.hd)
+            if arch == "mistral-large4":
+                self.scale = 1.0 / np.sqrt(g("attention.key_length_mla"))  # YaRN without magnitude in the scores
         self.k = [[] for _ in range(self.n_layers)]
         self.v = [[] for _ in range(self.n_layers)]
         self.ss = [ssm_ref.new_state(L["ssm"]) if L["ssm"] else None for L in self.layers]
@@ -735,19 +763,22 @@ class GModel(Model):
         q = M["q"][0] @ h
         if len(M["q"]) == 2:
             q = M["q"][1] @ self.rms(q, M["qn"])
-        kva = M["kv_a"] @ h
         rank, rope, vd, nh, hk = M["rank"], M["rope"], M["vd"], self.n_heads, self.hd
         if "k_b" in M:
-            # Absorbed: queries [rotated, k_b @ nope part], one key [rotated, latent], the
-            # value the latent padded to the key's width.
-            hq = M["hk"]
-            c = self.rms(kva[:rank], M["kvn"])
+            # Absorbed: queries [rotated (or pad zeros), k_b @ nope part], one key [rotated
+            # (or zeros), latent], the value the latent padded to the key's width.
+            hq, pad = M["hk"], M["pad"]
             q = q.reshape(nh, hq)
             qa = np.stack([M["k_b"][hh] @ q[hh, :hq - rope] for hh in range(nh)])
-            q = np.concatenate([q[:, hq - rope:], qa], axis=1)
-            k = np.concatenate([kva[rank:rank + rope], c]).reshape(1, -1)
-            v = np.concatenate([c, np.zeros(rope)]).reshape(1, -1)
+            q = np.concatenate([q[:, hq - rope:], np.zeros((nh, pad)), qa], axis=1)
+            if M["kv_a"] is None:
+                return q.reshape(-1), None, None
+            kva = M["kv_a"] @ h
+            c = self.rms(kva[:rank], M["kvn"])
+            k = np.concatenate([kva[rank:rank + rope], np.zeros(pad), c]).reshape(1, -1)
+            v = np.concatenate([c, np.zeros(rope + pad)]).reshape(1, -1)
             return q.reshape(-1), k.reshape(-1), v
+        kva = M["kv_a"] @ h
         nope = hk - rope
         kv = (M["kv_b"] @ self.rms(kva[:rank], M["kvn"])).reshape(nh, nope + vd)
         q = q.reshape(nh, hk)
@@ -1083,6 +1114,47 @@ class GModel(Model):
             a = self.rms(a, L["sub2"])
         return L["down_proj"] @ a + L["down_proj.b"]
 
+    def dsa_pick(self, M, h, pos, inv, rope=True):
+        """The positions DeepSeek's sparse attention reads (dsa.ail), None for all: past top_k,
+        position s scores sum_h relu(iq_h . ik_s) iw_h, the indexer's queries and keys rotated
+        on their first n_rot features (halves for DeepSeek 3.2, pairs for GLM 5); the highest
+        win, ties to the earlier position. A layer without an indexer reads the last pick."""
+        D, I, n = self.dsa, M.get("dsa"), pos + 1
+        rot = lambda x: x if not rope else self.rope_neox(x, pos, inv) if D["neox"] else self.rope_pairs(x, pos, inv)
+        ln = lambda x, w, b: (x - x.mean()) / np.sqrt(np.var(x) + D["eps"]) * w + b
+        if I is not None:
+            I["keys"].append(rot(ln(I["attn_k"] @ h, I["kn"], I["knb"]).reshape(1, -1))[0])
+            if n > D["top_k"]:
+                if I.get("q_norm.weight") is not None:
+                    # Mistral Large 4: queries from a LayerNorm of the input, SSMax a head.
+                    iq = (I["attn_q_b"] @ ln(h, I["q_norm.weight"], I["q_norm.bias"])).reshape(D["nih"], -1)
+                    iq = iq * (I["ssmax.weight"] * np.log(n) + I["ssmax.bias"])[:, None]
+                    iq = rot(iq)
+                else:
+                    iq = rot((I["attn_q_b"] @ self.rms(M["q"][0] @ h, M["qn"])).reshape(D["nih"], -1))
+                iw = (I["proj"] @ h) / np.sqrt(iq.size)
+                sc = [np.sum(np.maximum(iq @ k, 0.0) * iw) for k in I["keys"]]
+                self.dsa_sel = sorted(sorted(range(n), key=lambda s: (-sc[s], s))[:D["top_k"]])
+        return self.dsa_sel if n > D["top_k"] else None
+
+    def rope_neox(self, x, pos, inv):
+        nr = 2 * len(inv)
+        c, s = np.cos(pos * inv) * self.mscale, np.sin(pos * inv) * self.mscale
+        out = x.copy()
+        a, b = x[..., :nr // 2], x[..., nr // 2:nr]
+        out[..., :nr // 2] = a * c - b * s
+        out[..., nr // 2:nr] = b * c + a * s
+        return out
+
+    def rope_pairs(self, x, pos, inv):
+        nr = 2 * len(inv)
+        c, s = np.cos(pos * inv) * self.mscale, np.sin(pos * inv) * self.mscale
+        out = x.copy()
+        a, b = x[..., 0:nr:2], x[..., 1:nr:2]
+        out[..., 0:nr:2] = a * c - b * s
+        out[..., 1:nr:2] = b * c + a * s
+        return out
+
     def rope_at(self, x, pos, inv, ms=None):
         ang = pos * inv
         ms = self.mscale if ms is None else ms
@@ -1229,10 +1301,14 @@ class GModel(Model):
                     k = np.stack([ln(r, kw[j], None if kb is None else kb[j]) for j, r in enumerate(k.reshape(nkv, self.hd))])
                 else:
                     q = self.qk_norm(q.reshape(-1), L["qn"], nh)
-                    k = self.qk_norm(k.reshape(-1), L["kn"], nkv)
+                    k = None if k is None else self.qk_norm(k.reshape(-1), L["kn"], nkv)
                 if not self.qk_after and self.rope_on[i]:
                     q = self.rope_at(q, pos, inv, ms)
-                    k = self.rope_at(k, pos, inv, ms)
+                    k = None if k is None else self.rope_at(k, pos, inv, ms)
+                M = L["mla"]
+                if M is not None and M.get("ss") is not None:
+                    # Mistral Large 4's SSMax: each query head times ss ln(pos + 1) + sb.
+                    q = q * (M["ss"] * np.log(pos + 1.0) + M["sb"])[:, None]
                 if self.l4 and self.rope_on[i] and self.l4_kq_norm:
                     # Llama 4: the rotated heads RMS-normed without a weight.
                     q = np.stack([self.rms(r, 1.0) for r in q.reshape(self.n_heads, self.hd)])
@@ -1243,11 +1319,17 @@ class GModel(Model):
                 if self.l4 and self.l4_chunk and not self.rope_on[i]:
                     # Llama 4's temperature on the layers that do not rotate.
                     q = q * (np.log(np.floor((pos + 1.0) / 8192.0) + 1.0) * 0.1 + 1.0)
-                self.k[i].append(k)
-                self.v[i].append(v)
-                K = np.stack(self.k[i])
-                V = np.stack(self.v[i])
+                src = i if M is None else M.get("src", i)
+                if k is not None:
+                    self.k[i].append(k)
+                    self.v[i].append(v)
+                K = np.stack(self.k[src])
+                V = np.stack(self.v[src])
                 start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
+                if getattr(self, "dsa", None) and L["mla"] is not None:
+                    sel = self.dsa_pick(L["mla"], h, pos, inv, self.rope_on[i])
+                    if sel is not None:
+                        K, V = K[sel], V[sel]
                 if self.swa[i] and self.l4:
                     start = pos // self.swa[i] * self.swa[i]  # Llama 4's chunks
                 rep = nh // nkv

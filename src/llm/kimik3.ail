@@ -18,9 +18,8 @@
 #   read the MLP's normed input, the picked experts `ffn_routed_down` of it;
 #   their weighted sum goes through `ffn_routed_norm` and `ffn_routed_up`.
 #
-# K3.1's indexer keeps the top `attention.indexer.top_k` positions of each
-# attention layer; while a cache holds no more than that it keeps them all,
-# and attention is K3's. Past it the selection is not supported yet.
+# K3.1's indexer is DeepSeek's sparse attention (dsa.ail, `Model.dsa`),
+# with neither rotation nor Walsh-Hadamard transform.
 #
 # A token runs alone (`k3_step`).
 
@@ -38,8 +37,6 @@ pub struct K3
     block int
     beta float
     lbeta float
-    ## The indexer's selection size (K3.1), 0 for none.
-    top_k int
 
 ## Whether `m` is Kimi K3.
 fn is_k3(m Model) bool
@@ -52,10 +49,10 @@ fn k3_step(m Model, k3 K3, mut c Cache, tok int) List[float]
     cfg := m.cfg
     dim := cfg.dim
     eps := cfg.eps
-    if k3.top_k > 0 and pos >= k3.top_k
-        unreachable("kimi-k31: more than {k3.top_k} positions need the indexer's selection, not supported yet")
     mut x := embed_row(m, tok)
     mut bank := List[List[float]]()
+    # The positions the last indexer picked (`k3_att`).
+    mut sel := List[int]()
     for li in 0..cfg.n_layers
         l := m.layers[li]
         kl := k3.layers[li]
@@ -70,7 +67,8 @@ fn k3_step(m Model, k3 K3, mut c Cache, tok int) List[float]
             p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
             a = matvec(m.d, l.o, m.bf, gdn_token(g, p, c.gdn[li], eps))
         else
-            a = k3_att(m, l, h, mut c.kv[li], pos)
+            hc := if m.dsa != none then c.conv[li] else ref ConvHist(v: [])
+            a = k3_att(m, l, h, mut c.kv[li], hc, c.f16, pos, mut sel, li)
         if banked
             x = a
         else
@@ -88,8 +86,20 @@ fn k3_step(m Model, k3 K3, mut c Cache, tok int) List[float]
 
 ## Latent attention for normed input `h` at position `pos`: the generic
 ## layer's steps without rotation, the output through the gate and the
-## output matrix.
-fn k3_att(m Model, l Layer, h List[float], mut kv List[ref KvBlock], pos int) List[float]
+## output matrix. Past `top_k` positions it reads those layer `li`'s
+## indexer picks (its keys in `hc`, half precision when `f16`), or the
+## earlier layer's `sel`.
+fn k3_att(
+    m Model,
+    l Layer,
+    h List[float],
+    mut kv List[ref KvBlock],
+    hc ref ConvHist,
+    f16 bool,
+    pos int,
+    mut sel List[int],
+    li int,
+) List[float]
     cfg := m.cfg
     mut qkv := layer_qkv(m, l, h)
     mut v := qkv.pop() else []
@@ -98,7 +108,17 @@ fn k3_att(m Model, l Layer, h List[float], mut kv List[ref KvBlock], pos int) Li
     qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, [], [])
     qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, [], [])
     kv_add1(mut kv, k, v, m)
-    mut att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
+    n := pos + 1
+    mut att := List[float]()
+    if d := m.dsa
+        if ix := d.layers[li]
+            hc.v.extend(dsa_key(m, d, ix, h, [], [], f16))
+            if n > d.top_k
+                a := l.mla else unreachable("kimi-k31: an indexer on a layer without latent attention")
+                sel = dsa_pick(m, d, ix, dsa_qr(m, d, ix, a, h), h, [], [], hc.v, n)
+        att = dsa_attend(m, d, l, q, kv, sel, n)
+    else
+        att = attention_ao(q, kv, n, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, n))
     att_out_in(m, l, mut att)
     att_gated_in(m, l, h, mut att)
     matvec(m.d, l.o, m.bf, att)
@@ -182,5 +202,4 @@ fn gload_k3(d bytes, g Gguf, arch str, n_layers int) K3 ! Fail
         block: block,
         beta: meta_float(g, "{arch}.activation.situ_beta", 1.0),
         lbeta: meta_float(g, "{arch}.activation.situ_linear_beta", 0.0),
-        top_k: if v := g.meta.get("{arch}.attention.indexer.top_k") then v.i else 0,
     )
