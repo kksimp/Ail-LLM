@@ -26,7 +26,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
             no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False, heads_arr=None,
-            gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True)
+            gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True, qk_full=False, parallel=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -128,6 +128,13 @@ SPECS = {
     # Qwen3-VL MoE's text model: q and k norms, interleaved M-RoPE (text positions turn all
     # sections alike), softmax-routed experts normalized whatever the file says, no shared one.
     "qwen3vlmoe": dict(lead=0, shared=0, qk_norm=True, extra={"rope.dimension_sections": [3, 3, 2, 0]}),
+    # MiniMax-M2: q and k norms over all heads together, 8 of 16 features rotated, sigmoid-routed
+    # experts with a selection bias, normalized whatever the file says, no shared one.
+    "minimax-m2": dict(lead=0, shared=0, ffn=32, qk_full=True, rope=8, probs_b=True, gating=2),
+    # Cohere 2 MoE: LayerNorms (no RMS epsilon), attention and MLP in parallel, window 8 on three
+    # of four layers from the second, the full ones without rotation but for the dense first,
+    # sigmoid-routed experts averaged with a shared one, a logit scale.
+    "cohere2moe": dict(lead=1, swa=8, parallel=True, norm=True, extra={"attention.layer_norm_epsilon": 1e-5, "logit_scale": 2.0}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -259,6 +266,9 @@ def main():
         if s["qk_norm"]:
             t(f"{p}.attn_q_norm.weight", hd, one=True)
             t(f"{p}.attn_k_norm.weight", hd, one=True)
+        if s["qk_full"]:
+            t(f"{p}.attn_q_norm.weight", nh * hd, one=True)
+            t(f"{p}.attn_k_norm.weight", nkv * hd, one=True)
         if s["qk_ln"]:
             t(f"{p}.attn_q_norm.weight", nh, hd, one=True)
             t(f"{p}.attn_k_norm.weight", nkv, hd, one=True)
@@ -280,7 +290,7 @@ def main():
             t(f"{p}.post_attention_norm.weight", dim, one=True)
             t(f"{p}.ffn_norm.weight", dim, one=True)
             t(f"{p}.post_ffw_norm.weight", dim, one=True)
-        else:
+        elif not s["parallel"]:
             t(f"{p}.ffn_norm.weight", dim, one=True)
             if s["norm_bias"]:
                 t(f"{p}.ffn_norm.bias", dim, sd=0.1)
