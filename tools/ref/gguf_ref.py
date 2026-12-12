@@ -305,7 +305,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
@@ -414,7 +414,7 @@ class GModel(Model):
         self.logit_scale = nz(g("logit_scale", 256.0 / self.dim if minicpm else 1.0))
         if minicpm and not gemma:
             self.emb_scale = g("embedding_scale", 12.0)
-        if arch in ("command-r", "cohere2", "minicpm3", "muse-glimmer"):
+        if arch in ("command-r", "cohere2", "minicpm3", "muse-glimmer", "muse-spark"):
             self.logit_scale = 1.0 / self.logit_scale
         if not gemma:
             self.emb_scale = nz(self.emb_scale)
@@ -426,7 +426,7 @@ class GModel(Model):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "jamba" or (arch == "granitehybrid" and not g("rope.scaling.finetuned", True)):
             self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
-        elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1", "maion-coder", "ricursive", "ergo", "muse-glimmer", "beam"):
+        elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1", "maion-coder", "ricursive", "ergo", "muse-glimmer", "beam", "muse-spark"):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "llama4" and swa:
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
@@ -453,6 +453,8 @@ class GModel(Model):
         # Beam: full layers' queries times (1 + (pos + 1) / length) ^ scale; residual sums
         # weighing branch i by 1 / sqrt(i) and the stream by sqrt((i - 1) / i).
         self.beam = arch == "beam"
+        self.chameleon = arch == "chameleon"
+        self.spark = arch == "muse-spark"
         self.beam_temp = (g("attention.temperature_scale", 0.1), g("attention.temperature_length", 2048))
         if arch == "sensenova_u1":
             self.n_rot = self.hd // 2
@@ -567,6 +569,7 @@ class GModel(Model):
             L["ln2b"] = opt(f"blk.{i}.{n2}.bias")
             L["qn"] = opt(f"blk.{i}.attn_q_norm.weight")
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
+            L["qnb"], L["knb"] = opt(f"blk.{i}.attn_q_norm.bias"), opt(f"blk.{i}.attn_k_norm.bias")
             L["post1"] = None if oss or n2 == "post_attention_norm" else post(f"blk.{i}.post_attention_norm")
             L["sinks"] = opt(f"blk.{i}.attn_sinks.weight")
             # Ergo's per-feature residual scales: the output plus the input times them.
@@ -578,6 +581,8 @@ class GModel(Model):
             sc = g("swiglu_clamp", 0.0) if arch == "ricursive" else 0.0
             L["swclamp"] = float(sc[i] if isinstance(sc, list) else sc)
             L["att_gate_b"] = opt(f"blk.{i}.attn_gate.bias")
+            # Muse Spark: the stream and the branch each scaled per feature (alpha, beta).
+            L["rab"] = [opt(f"blk.{i}.{n}.weight") for n in ("attn_resid_alpha", "attn_resid_beta", "ffn_resid_alpha", "ffn_resid_beta")]
             L["att_gate"] = get(f"blk.{i}.attn_gate.weight") if (f"blk.{i}.attn_gate.weight" in t and f"blk.{i}.ssm_ba.weight" not in t) else None
             L["mla"] = None
             L["nh"], L["nkv"] = self.nh_l[i], self.nkv_l[i]
@@ -677,7 +682,9 @@ class GModel(Model):
         self.embd_norm = (None, None) if lfm else (opt("token_embd_norm.weight"), opt("token_embd_norm.bias"))
         # Muse Glimmer: the embedding RMS-normed without a weight; post norms at an epsilon of 1e-8.
         self.post_eps = 1e-8 if arch == "muse-glimmer" else None
-        if arch == "muse-glimmer":
+        if arch == "muse-spark":
+            self.post_eps = g("post_norm_epsilon")
+        if arch in ("muse-glimmer", "muse-spark"):
             self.embd_norm = (np.ones(self.dim), None)
         self.parallel = (arch in PARALLEL or (arch == "gptneox" and meta.get("gptneox.use_parallel_residual", True))
                          or (arch == "stablelm" and self.layers[0]["ln2"] is None))
@@ -796,6 +803,11 @@ class GModel(Model):
         M["ergo"] = ergo
         if ergo:
             M["exp_norm"] = get_opt(data, t, f"{p}.ffn_post_exp_norm.weight").reshape(n, self.dim)
+        # Muse Spark: the latent input RMS-normed with a weight, each expert's output times a
+        # weight then RMS-normed at the post norm epsilon.
+        M["spark"] = None
+        if arch == "muse-spark":
+            M["spark"] = (get_opt(data, t, f"{p}.ffn_pre_exp_norm.weight"), get_opt(data, t, f"{p}.ffn_post_exp_norm.weight"))
             M["sh_norm"] = get_opt(data, t, f"{p}.ffn_post_shexp_norm.weight")
         return M
 
@@ -871,6 +883,9 @@ class GModel(Model):
                 y = y + M["down_b"][e]
             if M["ergo"]:
                 y = self.rms(y, M["exp_norm"][e])
+            if M["spark"] is not None:
+                y = y * M["spark"][1]
+                y = y / np.sqrt(np.mean(y * y) + self.post_eps)
             out = out + (y if M["before"] else y * w[j])
         if M["ch"] is not None:
             # llama.cpp's GroveMoE graph: chunk experts on the experts' output, picked by
@@ -988,7 +1003,10 @@ class GModel(Model):
             M = L["moe"]
             if M["lat"] is not None:
                 # Maion-Coder: the experts in a latent width, the router on the normed input.
-                return M["lat"][1] @ self.moe_fwd(M, M["lat"][0] @ h, h)
+                lat = M["lat"][0] @ h
+                if M["spark"] is not None:
+                    lat = self.rms(lat, M["spark"][0])
+                return M["lat"][1] @ self.moe_fwd(M, lat, h)
             return self.moe_fwd(M, h, self.x_in)
         u = L["up_proj"] @ h + L["up_proj.b"]
         if L["gate_proj"] is None and L["xielu"] is not None:
@@ -1148,8 +1166,17 @@ class GModel(Model):
                 if self.qk_after and self.rope_on[i]:
                     q = self.rope_at(q, pos, inv, ms)
                     k = self.rope_at(k, pos, inv, ms)
-                q = self.qk_norm(q.reshape(-1), L["qn"], nh)
-                k = self.qk_norm(k.reshape(-1), L["kn"], nkv)
+                if self.chameleon and L["qn"] is not None:
+                    # Chameleon: a LayerNorm a head, its own weight and bias, at torch's 1e-5.
+                    ln = lambda r, w, b: (r - r.mean()) / np.sqrt(np.var(r) + 1e-5) * w + (0.0 if b is None else b)
+                    qw, kw = L["qn"].reshape(nh, self.hd), L["kn"].reshape(nkv, self.hd)
+                    qb = None if L["qnb"] is None else L["qnb"].reshape(nh, self.hd)
+                    kb = None if L["knb"] is None else L["knb"].reshape(nkv, self.hd)
+                    q = np.stack([ln(r, qw[j], None if qb is None else qb[j]) for j, r in enumerate(q.reshape(nh, self.hd))])
+                    k = np.stack([ln(r, kw[j], None if kb is None else kb[j]) for j, r in enumerate(k.reshape(nkv, self.hd))])
+                else:
+                    q = self.qk_norm(q.reshape(-1), L["qn"], nh)
+                    k = self.qk_norm(k.reshape(-1), L["kn"], nkv)
                 if not self.qk_after and self.rope_on[i]:
                     q = self.rope_at(q, pos, inv, ms)
                     k = self.rope_at(k, pos, inv, ms)
@@ -1191,6 +1218,9 @@ class GModel(Model):
                     out = out[:, :L["mla"]["vd"]]
                 if L["qgate"]:
                     out = out * (1.0 / (1.0 + np.exp(-qgate.reshape(nh, self.hd))))
+                if self.spark:
+                    # Muse Spark: each head RMS-normed without a weight.
+                    out = np.stack([self.rms(r, 1.0) for r in out])
                 att = out.reshape(-1)
                 if L["sub1"] is not None:
                     att = self.rms(att, L["sub1"])
@@ -1207,6 +1237,8 @@ class GModel(Model):
                     o = o + ssm_ref.forward(L["ssm"], self.ss[i], h, self.eps)
                 if L["post1"] is not None:
                     o = self.post_rms(o, L["post1"])
+                if self.spark:
+                    o = o / np.sqrt(np.mean(o * o) + self.post_eps)
             if self.parallel:
                 h2 = h if L["ln2"] is None else self.norm(x, L["ln2"], L["ln2b"])
                 x = x + (o + self.mlp(L, h2))
@@ -1214,13 +1246,21 @@ class GModel(Model):
             if self.beam:
                 a = 2 * (i + 1)
                 x = o / np.sqrt(a) + x * np.sqrt((a - 1) / a)
+            elif self.spark:
+                x = x * L["rab"][0] + o * L["rab"][1]
             else:
                 x = x + o * self.res_scale if L.get("ares") is None else o + x * L["ares"]
             h = self.norm(x, L["ln2"], L["ln2b"]) if L["ln2"] is not None or self.ln else x
             dn = self.mlp(L, h)
-            if L["post2"] is not None:
+            if self.spark:
+                dn = dn * L["post2"]
+                dn = dn / np.sqrt(np.mean(dn * dn) + self.post_eps)
+                x = x * L["rab"][2] + dn * L["rab"][3]
+            elif L["post2"] is not None:
                 dn = self.post_rms(dn, L["post2"])
-            if self.beam:
+            if self.spark:
+                pass
+            elif self.beam:
                 a = 2 * (i + 1) + 1
                 x = dn / np.sqrt(a) + x * np.sqrt((a - 1) / a)
             else:
@@ -1236,6 +1276,8 @@ class GModel(Model):
         y = y / self.logit_scale
         if self.fin_cap:
             y = self.fin_cap * np.tanh(y / self.fin_cap)
+        if self.chameleon:
+            y[4:8196] = -np.finfo(np.float32).max  # the image tokens, as llama.cpp's graph
         return y
 
 
