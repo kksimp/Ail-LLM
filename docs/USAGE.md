@@ -866,16 +866,18 @@ scales (`qmoe_rows`): with one plane (`--act 8`) the fused `rows_q5_0` and `rows
 three planes the sums of each plane and the fold in AIL, the terms of the kernels' contract.
 Their several-token form runs AIL's definitions, so a pass's tokens take these one at a time.
 
-OLMoE-1B-7B-0924-Instruct on the 4-core x86 cloud box (2026-12-12, 210 to 280 token prompts,
+OLMoE-1B-7B-0924-Instruct on the 4-core x86 cloud box (2026-12-12, 169 to 280 token prompts,
 tokens per second, llama.cpp CPU `llama-bench -t 4` pp256 and tg32 on the same box; the Q5_0
-and MXFP4 files are the Q4_K_M file requantized with `llama-quantize --allow-requantize`):
+and MXFP4 files are the Q4_K_M file requantized with `llama-quantize --allow-requantize`; the Q5_0
+file's few 2-D Q5_0 matrices now also run on `qmoe_rows` rather than being widened at load, which
+took 16 s before):
 
 | file | mode | prompt before | prompt after | decode before | decode after | llama.cpp prompt / decode |
 |---|---|---|---|---|---|---|
 | Q4_K_M | exact | 20.1 | 24.4 | 20.4 | 20.4 | 140 / 28.1 |
 | Q4_K_M | `--act 8` | 28.5 | 54.8 | 24.6 | 26-28 | 140 / 28.1 |
-| MXFP4 experts | `--act 8` | under 0.1 | 19.7 | about 0.1 | 10.0 | 94 (pp64) / 22.9 |
-| Q5_0 | `--act 8` | under 0.1 | 18.4 | 0.1 | 7.7 | 39 (pp64) / 14.3 |
+| MXFP4 experts | `--act 8` | 0.47 | 22.4 | 0.50 | 14.6 | 94 (pp64) / 22.9 |
+| Q5_0 | `--act 8` | 0.52 | 17.9 | 0.51 | 12.7 | 39 (pp64) / 14.3 |
 
 ## State-space models (Mamba and its hybrids)
 
