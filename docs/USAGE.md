@@ -905,14 +905,17 @@ each; llama.cpp CPU is `llama-bench -t 4 -p 128 -n 64` of the same file (build a
 
 | file | decode, exact | decode, `--act 8` | llama.cpp decode | prompt, `--act 8` | llama.cpp prompt | peak memory (llama.cpp file size) |
 |---|---|---|---|---|---|---|
-| Q8_0 | 7.1-7.6 tok/s | 12.8-13.6 tok/s | 28.1 tok/s | 20 tok/s | 324 tok/s | 1.69 GB (1.89) |
+| Q8_0 | 5.8-6.3 tok/s | 17.3-24.2 tok/s | 28.1 tok/s | 48-65 tok/s | 324 tok/s | 1.75-1.80 GB (1.89) |
 | Q5_K_M | 12.5-13.0 tok/s | 22.9-24.0 tok/s | 17.1 tok/s | 37 tok/s | 232 tok/s | 1.18 GB (1.29) |
 | Q5_0 | 5.5-6.0 tok/s | 7.9-9.2 tok/s | 17.5 tok/s | 14 tok/s | 78 tok/s | 5.27 GB (1.26) |
 | Q4_K_M | 10.1-12.1 tok/s | 23.4-24.2 tok/s | 23.3 tok/s | 51-57 tok/s | 278 tok/s | 1.04 GB (1.12) |
 | IQ4_NL | 6.0-6.5 tok/s | 11.4-11.6 tok/s | 21.9 tok/s | 17 tok/s | 147 tok/s | 5.06 GB (1.07) |
 | IQ4_XS | 0.42 tok/s | - | 21.0 tok/s | - | 296 tok/s | 0.98 GB (1.03) |
-| Q3_K_M | 4.3 tok/s | 7.5-8.0 tok/s | 24.0 tok/s | 12 tok/s | 258 tok/s | 0.90 GB (0.92) |
-| Q2_K | 5.8-6.1 tok/s | 10.8-11.7 tok/s | 25.7 tok/s | 16-18 tok/s | 172 tok/s | 0.78 GB (0.75) |
+| Q3_K_M | 9.4-10.0 tok/s | 16.7-24.8 tok/s | 24.0 tok/s | 35-40 tok/s | 258 tok/s | 0.96-0.97 GB (0.92) |
+| Q2_K | 8.2-8.8 tok/s | 21.5-27.5 tok/s | 25.7 tok/s | 40-45 tok/s | 172 tok/s | 0.83-0.88 GB (0.75) |
+
+The Q8_0, Q3_K_M and Q2_K rows were measured with AIL's fused Q3_K/Q2_K and Q8_0 changes
+(kksimp/ail 2578 and 2582); the ranges are two quiet runs on a shared cloud host.
 
 `tools/check.sh` gives "all match" for the Q4_0, Q4_K_M, Q8_0, Q5_K_M, Q3_K_M and Q2_K files: every greedy token equals the NumPy
 reference's, which dequantizes each tensor as its format defines it. The reference keeps
