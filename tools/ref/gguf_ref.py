@@ -377,8 +377,10 @@ class GModel(Model):
         self.rope_norm = arch in ROPE_NORM or (arch in ("glm4", "bailingmoe3")
                                                and f"{arch}.rope.dimension_sections" not in meta)
         self.gelu = gemma or arch == "spark2_5"
-        self.emb_scale = float(np.sqrt(self.dim)) if gemma or arch == "afmoe" else g("embedding_scale", 1.0)
+        self.emb_scale = float(np.sqrt(self.dim)) if gemma or arch == "afmoe" else g("embedding_scale", 78.38367176906169 if arch == "grok" else 1.0)
         scale = g("attention.scale", 0.0)
+        if arch == "grok":
+            scale = g("attention.output_scale", 0.08838834764831845)  # then capped at 30
         if not scale and gemma:
             big = (arch == "gemma2" and self.n_layers == 46) or (arch == "gemma3" and self.n_layers == 62)
             scale = 1.0 / np.sqrt(self.dim / self.n_heads if big else self.hd)
@@ -389,7 +391,7 @@ class GModel(Model):
         self.scale = scale or 1.0 / np.sqrt(self.hd or 1)
         self.qk_after = arch in ("hunyuan-dense", "hunyuan-moe", "hunyuan_vl", "maincoder")
         self.rms_bias = arch == "phimoe"  # llama.cpp's phi3 graph adds the RMSNorms' biases
-        self.att_cap = g("attn_logit_softcapping", 50.0 if arch == "gemma2" else 0.0)
+        self.att_cap = g("attn_logit_softcapping", 50.0 if arch == "gemma2" else 30.0 if arch == "grok" else 0.0)
         self.fin_cap = g("final_logit_softcapping", 30.0 if arch in ("gemma2", "gemma3n") else 0.0)
         swa = g("attention.sliding_window", {"gemma2": 4096, "exaone-moe": 128}.get(arch, 0)) if arch in SWA_PATTERN else 0
         self.l4 = arch == "llama4"
@@ -415,10 +417,10 @@ class GModel(Model):
         nz = lambda x: x or 1.0
         minicpm = arch in ("minicpm", "minicpm3")
         self.res_scale = nz(g("residual_scale", 1.4 / np.sqrt(self.n_layers) if minicpm else 1.0))
-        self.logit_scale = nz(g("logit_scale", 256.0 / self.dim if minicpm else 1.0))
+        self.logit_scale = nz(g("logit_scale", 256.0 / self.dim if minicpm else 0.5773502691896257 if arch == "grok" else 1.0))
         if minicpm and not gemma:
             self.emb_scale = g("embedding_scale", 12.0)
-        if arch in ("command-r", "cohere2", "cohere2moe", "minicpm3", "muse-glimmer", "muse-spark"):
+        if arch in ("command-r", "cohere2", "cohere2moe", "grok", "minicpm3", "muse-glimmer", "muse-spark"):
             self.logit_scale = 1.0 / self.logit_scale
         if not gemma:
             self.emb_scale = nz(self.emb_scale)
@@ -569,7 +571,8 @@ class GModel(Model):
             L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
             n2 = "ffn_norm" if f"blk.{i}.ffn_norm.weight" in t else (
                 "post_attention_norm" if arch in ("seed_oss", "glm4moe", "qwen3next", "qwen35", "qwen35moe") else "attn_norm_2")
-            if f"blk.{i}.attn_output_norm.weight" in t:
+            grok_post = f"blk.{i}.attn_output_norm.weight" in t and n2 == "ffn_norm"  # Grok's post norm
+            if f"blk.{i}.attn_output_norm.weight" in t and not grok_post:
                 n2 = "attn_output_norm"  # DBRX
             oss = arch in ("gpt-oss", "openai-moe")
             if oss:
@@ -583,6 +586,8 @@ class GModel(Model):
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
             L["qnb"], L["knb"] = opt(f"blk.{i}.attn_q_norm.bias"), opt(f"blk.{i}.attn_k_norm.bias")
             L["post1"] = None if oss or n2 == "post_attention_norm" else post(f"blk.{i}.post_attention_norm")
+            if grok_post:
+                L["post1"] = get(f"blk.{i}.attn_output_norm.weight").astype(np.float64)
             L["sinks"] = opt(f"blk.{i}.attn_sinks.weight")
             # Ergo's per-feature residual scales: the output plus the input times them.
             L["ares"], L["fres"] = opt(f"blk.{i}.attn_resid_scale.weight"), opt(f"blk.{i}.ffn_resid_scale.weight")
@@ -618,6 +623,8 @@ class GModel(Model):
                     M["kv_b"] = get(f"{p}.attn_kv_b.weight")
                 L["mla"] = M
             L["post2"] = post(f"blk.{i}.post_ffw_norm")
+            if arch == "grok" and f"blk.{i}.layer_output_norm.weight" in t:
+                L["post2"] = get(f"blk.{i}.layer_output_norm.weight").astype(np.float64)
             # BitNet's norms of the heads before attn_output and of the activations before ffn_down.
             L["sub1"] = opt(f"blk.{i}.attn_sub_norm.weight")
             L["sub2"] = opt(f"blk.{i}.ffn_sub_norm.weight")
@@ -768,7 +775,7 @@ class GModel(Model):
             gating = 3
         if arch == "llama4":
             gating = 2
-        if arch in ("deepseek", "ernie4_5-moe", "bailingmoe", "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "qwen35moe", "qwen3vlmoe"):
+        if arch in ("deepseek", "ernie4_5-moe", "bailingmoe", "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "qwen35moe", "qwen3vlmoe", "grok"):
             gating = 1
         M = {
             "n": n, "used": used, "ffn": ffn, "data": data,
@@ -780,7 +787,7 @@ class GModel(Model):
             "gstride": 2 * ffn if fused else ffn, "uoff": ffn if fused else 0,
             "gating": gating,
             "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3", "smallthinker", "ernie4_5-moe",
-                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear", "maion-coder", "mimo2", "qwen35moe", "qwen3vlmoe", "minimax-m2")
+                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear", "maion-coder", "mimo2", "qwen35moe", "qwen3vlmoe", "minimax-m2", "grok")
             or bool(g("expert_weights_norm", arch == "mellum")),
             "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker" or f"{p}.ffn_latent_down.weight" in t,
             "groups": g("expert_group_count", 0), "groups_used": g("expert_group_used_count", 0),
@@ -794,7 +801,8 @@ class GModel(Model):
             "sel_logits": arch in ("bienenelfe1", "kolibri1"),
             # The shared expert's limit (swiglu_clamp_shexp), after the SiLU.
             "sh_clamp": (lambda c: float(c[i] if isinstance(c, list) else c))(g("swiglu_clamp_shexp", 0.0)),
-            "sh_mean": arch == "cohere2moe",
+            "sh_scale": 0.5 if arch == "cohere2moe" else 1.0,
+            "gelu": arch == "grok",
             "sh": None, "sh_inp": bias(f"{p}.ffn_gate_inp_shexp.weight"),
         }
         # Dequantized experts kept for later tokens: about 3 GB of float32 over all layers
@@ -811,6 +819,10 @@ class GModel(Model):
             M["ch"] = [dequant(data, t[f"{p}.ffn_{w}_chexps.weight"]).astype(np.float64) for w in ("gate", "up", "down")]
             M["ch_group"] = g("experts_per_group", 1)
             M["ch_scale"] = g("expert_group_scale", 1.0)
+        if arch == "grok" and f"{p}.ffn_up.weight" in t:
+            # Grok 2's dense MLP beside the experts, their sum times sqrt(2) / 2.
+            M["sh"] = [dequant(data, t[f"{p}.ffn_{w}.weight"]).astype(np.float64) for w in ("gate", "up", "down")]
+            M["sh_scale"] = np.sqrt(2.0) / 2.0
         if f"{p}.ffn_down_shexp.weight" in t:
             M["sh"] = [dequant(data, t[f"{p}.ffn_{w}_shexp.weight"]).astype(np.float64) if not (ergo and w == "gate") else None
                        for w in ("gate", "up", "down")]
@@ -881,6 +893,8 @@ class GModel(Model):
                 a = xg / (1.0 + np.exp(-1.702 * xg)) * (y + 1.0)
             elif M["ergo"]:
                 a = np.maximum(u, 0.0) ** 2
+            elif M["gelu"]:
+                a = 0.5 * gt * (1.0 + np.tanh(0.7978845608028654 * (gt + 0.044715 * gt ** 3))) * u
             elif M["relu"]:
                 a = np.maximum(gt, 0.0) * u
             elif M["clamp"] > 0.0:
@@ -930,13 +944,15 @@ class GModel(Model):
                 if M["sh_clamp"] > 0.0:
                     Lc = M["sh_clamp"]
                     y = sd @ (np.minimum(gt / (1.0 + np.exp(-gt)), Lc) * np.clip(u, -Lc, Lc))
+                elif M["gelu"]:
+                    y = sd @ (0.5 * gt * (1.0 + np.tanh(0.7978845608028654 * (gt + 0.044715 * gt ** 3))) * u)
                 else:
                     y = sd @ (gt / (1.0 + np.exp(-gt)) * u)
             if M["sh_inp"] is not None:
                 y = y / (1.0 + np.exp(-(M["sh_inp"] @ h)))
             out = out + y
-            if M["sh_mean"]:
-                out = out * 0.5  # the experts and the shared one averaged
+            if M["sh_scale"] != 1.0:
+                out = out * M["sh_scale"]  # Cohere 2 MoE's mean, Grok 2's sqrt(2) / 2
         return out
 
     @staticmethod

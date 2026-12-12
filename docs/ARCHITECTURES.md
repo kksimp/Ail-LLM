@@ -211,7 +211,11 @@ Cohere 2 MoE (`cohere2moe`) is Cohere 2's parallel layer (attention and MLP from
 input) with experts: LayerNorms where its file gives no RMS epsilon, the window on three of four
 layers from the second, rotation on the window layers and the leading dense ones, sigmoid
 routing by default, and the routed experts' sum and the shared expert's output averaged
-(`Moe.sh_mean`).
+(`Moe.sh_scale`, 0.5).
+Grok (`grok`) scales its scores by `attention.output_scale` and caps them at 30, norms the
+attention's and the MLP's outputs (`attn_output_norm`, `layer_output_norm`), runs GeGLU experts
+(softmax, normalized) and, in Grok 2, a dense MLP beside them, their sum times sqrt(2) / 2; the
+embeddings and logits take llama.cpp's defaults for old files (times 78.38 and 1 / sqrt(3)).
 Inkling 2 (`inkling2`, `src/llm/inkling.ail`) has no rotation: each head adds a learned bias by
 distance (a table against a clipped product of its input, zero past `relative_extent` or the
 window) less a sink, with a zero logit in the softmax; queries and keys are clipped to an L2 norm
@@ -278,9 +282,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (130)
+## Runs (131)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -313,9 +317,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `plamo2`, `nemotron_h`, `nemotron_h_moe`
 
-## Mixture of experts, not yet (13)
+## Mixture of experts, not yet (12)
 
-`grok`, `clover_moe`, `arctic`, `deepseek32`, `deepseek4`, `deepseek41`, `llada-moe`, `minimax-01`, `minimax-m3`, `mistral4`, `mistral-large4`, `kimi-k3`, `kimi-k31`
+`clover_moe`, `arctic`, `deepseek32`, `deepseek4`, `deepseek41`, `llada-moe`, `minimax-01`, `minimax-m3`, `mistral4`, `mistral-large4`, `kimi-k3`, `kimi-k31`
 
 ## Speech and audio models (8)
 
@@ -799,6 +803,7 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | tiny random (the smallest Qwen3-VL MoE is 30B-A3B; `tools/tiny_gguf.py qwen3vlmoe`: 4 layers of 64, q and k norms, interleaved M-RoPE sections 3, 3, 2, 8 softmax-routed experts, Qwen2.5's tokenizer) | `qwen3vlmoe` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 | tiny random (MiniMax-M2 is 230B; `tools/tiny_gguf.py minimax-m2`: 4 layers of 64, q and k norms over all heads, 8 of 16 features rotated, 8 sigmoid-routed experts with a selection bias, Qwen2.5's tokenizer) | `minimax-m2` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 | tiny random (Cohere 2 MoE is 30B-A3B; `tools/tiny_gguf.py cohere2moe`: 4 layers of 64, LayerNorms, parallel attention and MLP, window 8 on three of four from the second, one dense layer then 8 experts averaged with a shared one, logit scale 2, Qwen2.5's tokenizer) | `cohere2moe` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
+| tiny random (Grok 1 and 2 are 270B and up; `tools/tiny_gguf.py grok`: 4 layers of 64, post norms on both branches, output scale 0.25 and cap 30, 8 GeGLU experts with a dense MLP beside them, default embedding and logit scales, Qwen2.5's tokenizer) | `grok` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 
 ### CPU decode of the newer architectures
 
