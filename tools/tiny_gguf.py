@@ -26,7 +26,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
             no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False, heads_arr=None,
-            gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True, qk_full=False, parallel=False)
+            gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True, qk_full=False, parallel=False, grok=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -135,6 +135,11 @@ SPECS = {
     # of four layers from the second, the full ones without rotation but for the dense first,
     # sigmoid-routed experts averaged with a shared one, a logit scale.
     "cohere2moe": dict(lead=1, swa=8, parallel=True, norm=True, extra={"attention.layer_norm_epsilon": 1e-5, "logit_scale": 2.0}),
+    # Grok 2: a post norm after the attention (`attn_output_norm`) and after the MLP
+    # (`layer_output_norm`), scores times `attention.output_scale` then capped at 30, GeGLU
+    # experts by softmax, normalized, with a dense MLP beside them (sum times sqrt(2) / 2),
+    # llama.cpp's defaults for the embedding and logit scales.
+    "grok": dict(lead=0, shared=0, grok=True, extra={"attention.output_scale": 0.25}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -282,6 +287,9 @@ def main():
                 t(f"{p}.attn_gate.bias", nh, sd=0.5)
         if s["vres"]:
             t(f"{p}.attn_vres_lambda.weight", 1, sd=1.0)
+        if s["grok"]:
+            t(f"{p}.attn_output_norm.weight", dim, one=True)
+            t(f"{p}.layer_output_norm.weight", dim, one=True)
         if s["out_norm"]:
             t(f"{p}.attn_output_norm.weight", dim, one=True)
         elif s["post_attn_norm"]:
@@ -313,6 +321,10 @@ def main():
             t(f"{p}.ffn_up.weight", s["ffn"], dim)
             t(f"{p}.ffn_down.weight", dim, s["ffn"])
             continue
+        if s["grok"]:
+            t(f"{p}.ffn_gate.weight", s["ffn"], dim)
+            t(f"{p}.ffn_up.weight", s["ffn"], dim)
+            t(f"{p}.ffn_down.weight", dim, s["ffn"])
         ne, fe = s["n_exp"], s["ffn_exp"]
         # A router of large weights, so that the picks are not near ties.
         t(f"{p}.ffn_gate_inp.weight", ne, dim, sd=0.5)
