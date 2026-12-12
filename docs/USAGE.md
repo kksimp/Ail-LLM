@@ -870,6 +870,12 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
   Q4_K_M 24 -> 44 (444), Granite 4.0 H 350M Q4_K_M 34 -> 67 (750), RWKV7 G1h 1.5B Q4_K_M
   12 -> 30, Qwen3.5 0.8B Q8_0 15 -> 31. The rest of the gap is mostly the products, as
   for the plain decoder of the same size (Qwen2.5 0.5B Q4_K_M: 69 against 330).
+  Mamba's (Mamba 1, Jamba, Falcon Mamba) run computes `ssm_x` and `ssm_dt` for the whole
+  run at once, a dequantized-row matrix (Q5_0 `ssm_dt`, too few bytes to widen) dequantizing
+  each row once for every token of the run (`dq_matvecs`, src/llm/gq.ail), and a row is
+  dequantized into one list a task reuses (`dq_row_into`). Mamba 1.4B Q4_K_M, same box:
+  prompt 4.4 -> 14.1 tok/s (llama.cpp 112), decode 5.3 -> 8.3-10.2 (23); Jamba 900M
+  Q4_K_M prompt 56 -> 66 (449).
 - Drafts (`--draft`, the default lookup, a helper) work as for other models: the tokens the
   model did not choose are cut back from those states, and the output is the same.
 - A request whose prompt starts with everything the cache holds feeds only the rest. One
