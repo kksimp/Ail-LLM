@@ -20,7 +20,7 @@ T5 put their Q8_0 and Q4_0 products on the GPU with `--gpu-layers exact`, the CP
 (below, [USAGE.md](USAGE.md#embeddings)). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
 Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0, TQ1_0 and
 TQ2_0 to Q4_0, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M to Q6_K at load, value for value
-(a matrix with a super-block whose Q6_K scale would not be an exact half stays on dequantized rows;
+(a matrix with a super-block whose Q6_K scale would not be an exact half takes the Q8_0 copy below;
 `src/llm/iq.ail`; the codebooks in `src/llm/iq_grids.ail` are generated from ggml's
 `ggml-common.h` by `tools/gen_iq_grids.py`); Q5_0 and MXFP4 experts on AIL's `sums_q5_0` and `sums_mxfp4` (one token at
 a time; kksimp/ail#2270); F32, F16, BF16, Q4_1, Q5_1, IQ4_XS and IQ4_NL experts by dequantized rows,
