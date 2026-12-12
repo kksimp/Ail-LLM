@@ -22,7 +22,16 @@ times the members' keys `LayerNorm(indexer.attn_k x)`. Pool j counts once comple
 `sum_h relu(iq_h . key_j) iw_h` (`iq = indexer.attn_q_b` of the normed q latent,
 `iw = indexer.proj x / sqrt(heads * key_length)`); the best `top_k / kpool` (ties to the lower
 pool) and, with `kpool_select_tail`, the positions of the pool still filling are the positions
-attention reads."""
+attention reads.
+
+Hy4 (hy_v4, src/models/hy-v4.cpp) has the same streams without the mix (iHC): stream i becomes
+`stream_i + post_i * out`, `post = magnitude * sigmoid(m * scale1 + base) + eps`, and the output
+norm reads the streams weighted by `sigmoid(output_hc_fn . rms(streams) * scale + base) + eps`.
+Its attention is DeepSeek 2's latent attention (the last `rope.dimension_count` query and key
+features turned in pairs) with a sink logit a head and the output times `sigmoid(attn_gate x)`;
+past `top_k` positions DeepSeek's indexer picks them (scores `sum_h relu(iq_h . ik_s) iw_h` of
+every position, keys LayerNorm-ed with the RMS epsilon, queries and keys turned on their last
+`rope.dimension_count` features in pairs); a layer without an indexer reads the last pick."""
 import numpy as np
 
 from gguf_ref import dequant, dequant_rows, read_gguf, stop_ids
@@ -58,6 +67,14 @@ class G5Model:
         self.hc = g("hyper_connection.count")
         self.iters = g("hyper_connection.sinkhorn_iterations")
         self.heps = float(g("hyper_connection.epsilon"))
+        self.ihc = arch == "hy_v4"
+        self.mag = float(g("hyper_connection.magnitude", 2.0))
+        if self.ihc:
+            self.ieps = self.eps
+            self.top_k = g("attention.indexer.top_k", 0)
+            self.rot = g("rope.dimension_count")
+            self.inv = g("rope.freq_base", 10000.0) ** (-np.arange(0, self.rot, 2, dtype=np.float64) / self.rot)
+            self.hhead = (get("output_hc_fn.weight"), vec("output_hc_base.weight"), vec("output_hc_scale.weight"))
         lim = lambda k, i: (lambda v: v[i] if isinstance(v, list) else v)(g(k, 0.0))
         self.L = []
         for i in range(self.n_layers):
@@ -81,7 +98,14 @@ class G5Model:
                 L["kb"] = dequant(data, t[f"{p}.attn_k_b.weight"]).astype(np.float64).reshape(self.nh, self.rank, -1)
                 L["vb"] = dequant(data, t[f"{p}.attn_v_b.weight"]).astype(np.float64).reshape(self.nh, -1, self.rank)
                 L["keys"] = []
-                if f"{p}.indexer.attn_q_b.weight" in t:
+                if self.ihc:
+                    L["sinks"], L["gate"] = vec(f"{p}.attn_sinks.weight"), get(f"{p}.attn_gate.weight")
+                    L["pes"] = []
+                if self.ihc and self.top_k and f"{p}.indexer.attn_q_b.weight" in t:
+                    L["iqb"], L["ik"], L["ip"] = (get(f"{p}.indexer.{n}.weight") for n in ("attn_q_b", "attn_k", "proj"))
+                    L["ikn"], L["iknb"] = vec(f"{p}.indexer.k_norm.weight"), vec(f"{p}.indexer.k_norm.bias")
+                    L["ikeys"] = []
+                elif f"{p}.indexer.attn_q_b.weight" in t:
                     L["iqb"], L["ik"], L["ip"] = (get(f"{p}.indexer.{n}.weight") for n in ("attn_q_b", "attn_k", "proj"))
                     L["ikn"], L["iknb"] = vec(f"{p}.indexer.k_norm.weight"), vec(f"{p}.indexer.k_norm.bias")
                     L["pg"] = get(f"{p}.indexer_compressor_gate.weight")
@@ -119,7 +143,9 @@ class G5Model:
         m = fn @ self.rms(np.concatenate(xs))
         sig = lambda v: 1.0 / (1.0 + np.exp(-v))
         pre = sig(m[:hc] * sc[0] + base[:hc]) + self.heps
-        post = 2.0 * sig(m[hc:2 * hc] * sc[1] + base[hc:2 * hc])
+        post = self.mag * sig(m[hc:2 * hc] * sc[1] + base[hc:2 * hc])
+        if self.ihc:
+            return sum(pre[h] * xs[h] for h in range(hc)), post + self.heps, None
         c = (m[2 * hc:] * sc[2] + base[2 * hc:]).reshape(hc, hc)  # [src][dst]
         c = np.exp(c - c.max(axis=1, keepdims=True))
         c = c / c.sum(axis=1, keepdims=True) + self.heps
@@ -131,6 +157,8 @@ class G5Model:
         return cur, post, c
 
     def hc_post(self, y, xs, post, c):
+        if c is None:
+            return [xs[d] + post[d] * y for d in range(self.hc)]
         return [post[d] * y + sum(c[s, d] * xs[s] for s in range(self.hc)) for d in range(self.hc)]
 
     def kda(self, L, h):
@@ -210,6 +238,53 @@ class G5Model:
             out.append(L["vb"][hh] @ lat)
         return L["o"] @ np.concatenate(out)
 
+    def turn(self, x, pos):
+        """Pairs (2i, 2i + 1) of the last `rot` features of each row of x turned by position pos."""
+        out = x.copy()
+        c, s = np.cos(pos * self.inv), np.sin(pos * self.inv)
+        a, b = x[..., -self.rot::2], x[..., -self.rot + 1::2]
+        out[..., -self.rot::2] = a * c - b * s
+        out[..., -self.rot + 1::2] = b * c + a * s
+        return out
+
+    def hy_pick(self, L, h, qr, n):
+        ik = L["ik"] @ h
+        ik = ik - ik.mean()
+        L["ikeys"].append(self.turn((ik / np.sqrt(np.mean(ik * ik) + self.ieps) * L["ikn"] + L["iknb"])[None], n - 1)[0])
+        if n <= self.top_k:
+            return None
+        iq = self.turn((L["iqb"] @ qr).reshape(self.nih, -1), n - 1)
+        iw = (L["ip"] @ h) / np.sqrt(iq.size)
+        sc = [np.sum(np.maximum(iq @ k, 0.0) * iw) for k in L["ikeys"]]
+        return sorted(sorted(range(n), key=lambda s: (-sc[s], s))[:self.top_k])
+
+    def hy_mla(self, L, h):
+        nh, rank = self.nh, self.rank
+        qr = self.rms(L["qa"] @ h, L["qan"])
+        q = (L["qb"] @ qr).reshape(nh, -1)
+        n = len(L["keys"]) + 1
+        q = self.turn(q, n - 1)
+        kv = L["kva"] @ h
+        L["keys"].append(self.rms(kv[:rank], L["kvn"]))
+        L["pes"].append(self.turn(kv[rank:][None], n - 1)[0])
+        if "iqb" in L:
+            self.sel = self.hy_pick(L, h, qr, n)
+        sel = self.sel if self.top_k and n > self.top_k and self.sel is not None else range(n)
+        keys = [L["keys"][s] for s in sel]
+        pes = [L["pes"][s] for s in sel]
+        out = []
+        for hh in range(nh):
+            qa = L["kb"][hh] @ q[hh][:-self.rot]
+            qp = q[hh][-self.rot:]
+            sc = np.array([(qa @ cc + qp @ pp) * self.kq for cc, pp in zip(keys, pes)])
+            mx = max(sc.max(), L["sinks"][hh])
+            e = np.exp(sc - mx)
+            pr = e / (e.sum() + np.exp(L["sinks"][hh] - mx))
+            lat = sum(pr[j] * keys[j] for j in range(len(pr)))
+            out.append(L["vb"][hh] @ lat)
+        o = np.concatenate(out) / (1.0 + np.exp(-(L["gate"] @ h)))
+        return L["o"] @ o
+
     def moe(self, L, h):
         lg = L["router"] @ h
         probs = 1.0 / (1.0 + np.exp(-lg))
@@ -242,7 +317,7 @@ class G5Model:
         for L in self.L:
             cur, post, c = self.hc_pre(xs, L["hca"])
             h = self.rms(cur, L["an"])
-            a = self.kda(L, h) if L["kda"] else self.mla(L, h)
+            a = self.kda(L, h) if L["kda"] else self.hy_mla(L, h) if self.ihc else self.mla(L, h)
             xs = self.hc_post(a, xs, post, c)
             cur, post, c = self.hc_pre(xs, L["hcf"])
             h2 = self.rms(cur, L["fn"])
@@ -252,4 +327,8 @@ class G5Model:
             else:
                 f = self.moe(L, h2)
             xs = self.hc_post(f, xs, post, c)
+        if self.ihc:
+            fn, base, sc = self.hhead
+            w = 1.0 / (1.0 + np.exp(-((fn @ self.rms(np.concatenate(xs))) * sc[0] + base))) + self.heps
+            return self.head @ self.rms(sum(w[h] * xs[h] for h in range(self.hc)), self.out_norm)
         return self.head @ self.rms(sum(xs) / self.hc, self.out_norm)
