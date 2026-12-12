@@ -407,9 +407,28 @@ to match.
 (or `serve ... --prefix FILE`, any number of them) starts from it: only the tokens after
 the longest common prefix with the file's ids are fed. The file names the weights by
 their SHA-256 (computed once per weights file, then kept in the cache directory) and
-carries a checksum per layer; a file for other weights is refused. Files do not yet hold the
-recurrent state of the hybrid models (LFM2's short convolutions, Qwen3-Next's gated delta
-net), so `--save-cache` and `--load-cache` refuse those models with a note.
+carries a checksum per layer; a file for other weights is refused.
+
+The recurrent and hybrid families (state-space models, RWKV, LFM2's short convolutions, the
+gated delta nets of Qwen3-Next, Qwen 3.5 and Kimi Linear) write format 2 (`AILKV2`,
+`src/llm/kvstate.ail`): each layer's keys and values with their length (none for a recurrent
+layer), then the recurrent state as the cache holds it, in f64, bit for bit: the state-space
+layers' states, RWKV's last states and checkpoints, the short
+convolutions' and gated delta nets' histories, states and copies. The logits after a loaded
+file are those of a fresh run, bit for bit.
+Other models still write format 1, and files of format 1 still load. States on the GPU
+(`--gpu-layers exact`) are refused both ways: make and use these files on the CPU. A whole
+state is large in f64 (Granite 4.0 H 350M: about 44 MB), so beside the state at the end a
+file keeps only the one a position before it (a prompt equal to the file's ids feeds its last
+id again), RWKV's checkpoints and the gated delta nets' last copy; a prompt that leaves the
+file's ids earlier is fed from the start (or the checkpoint or copy before). Files of 200
+ids with the default cache: LFM2 350M 18.8 MB (16.4 MB of it the convolutions' histories), Granite 4.0 H 350M 91 MB, Mamba 130M 11 MB; of 466 ids: RWKV7 0.1B 14.6 MB, Qwen 3.5
+0.8B 496 MB (the gated delta nets keep every position's inputs, 0.9 MB a position, in
+memory as in the file).
+`./run.sh prefixcheck MODEL...` checks a model's files against fresh runs (logits byte for
+byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, an edit
+37 positions back, one token at a time, and `serve --prefix` with a second request that
+shares part of the first.
 
 The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
 and drafts work on them as on any model: LFM2 keeps each convolution's input of
@@ -786,8 +805,8 @@ The cache keeps the state after each of its last 8 positions, and after every 25
 position (a checkpoint). Going back within the last 8 is exact (a request that repeats
 the last prompt token); further back, as for a prefix `serve` reuses, it goes back to the
 last checkpoint before that point and feeds the prompt again from there (from the first
-token when there is none), which gives the same tokens. Not yet for RWKV: prefix files
-(`--save-cache`, `--load-cache`, `serve --prefix` refuse them), `--gate` and `--helper`.
+token when there is none), which gives the same tokens. Prefix files hold these states and
+checkpoints (format 2, above). Not yet for RWKV: `--gate` and `--helper`.
 The reference is `tools/ref/rwkv_ref.py`, which `gguf_ref.py` runs for these architectures.
 
 ## State-space models (Mamba and its hybrids)
@@ -813,8 +832,9 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
   last answer otherwise) is fed again from the nearest kept state before the difference: at
   most about twice as many tokens as the difference is from the cache's end (`reused` in
   `serve`'s answer says how much was kept). The output is the same as a fresh run's.
-- `--save-cache` refuses these models (the files hold keys and values), and so does the
-  checker gate (`--gate`), whose repairs rewind to any earlier line.
+- Prefix files (`--save-cache`, `--load-cache`, `serve --prefix`) hold the states at the
+  end and a position before it (format 2, Prefix caches in files). The checker gate (`--gate`), whose
+  repairs rewind to any earlier line, refuses these models.
 - The GPU and Neural Engine options say these architectures run on the CPU only, as for
   other architectures beyond the plain decoder.
 
@@ -1188,6 +1208,7 @@ src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved c
 src/llm/ahead.ail      work ahead while idle: continue the last answer, prefetch the accepted one
 src/llm/kv8.ail        the 8-bit KV cache (`--kv i8`): writing, attention by integer dots, its tests
 src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256
+src/llm/kvstate.ail    the recurrent state in prefix files (format 2): state-space, RWKV, short convolutions, gated delta nets
 src/llm/spec.ail       drafts: guessed tokens fed as a block, kept while the model agrees
 src/llm/memo.ail       memo files: greedy continuations by a chain hash of the prefix, any machine
 src/llm/tok.ail        tokenizer: special tokens cut out, byte-level BPE (pre-tokenizer, merges)
