@@ -305,7 +305,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4, "mimo2": 0}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4, "mimo2": 0, "step35": 0}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
@@ -461,12 +461,17 @@ class GModel(Model):
         self.beam_temp = (g("attention.temperature_scale", 0.1), g("attention.temperature_length", 2048))
         if arch == "sensenova_u1":
             self.n_rot = self.hd // 2
+        # Step 3.5: the full layers turn half the file's count, the window ones all of it.
+        n_rot_file = self.n_rot
+        if arch == "step35":
+            self.n_rot //= 2
         half = self.n_rot // 2
         ar = np.arange(half, dtype=np.float64) * 2.0 / self.n_rot
         self.inv = 1.0 / (self.theta ** ar)
         self.mscale = 1.0
         if "rope_freqs.weight" in t:
-            self.inv = self.inv / get("rope_freqs.weight").astype(np.float64)
+            # Step 3.5's table is for its widest rotation; the full layers take its first factors.
+            self.inv = self.inv / get("rope_freqs.weight").astype(np.float64)[:half]
         elif "rope_factors_short.weight" in t:
             self.inv = self.inv / get("rope_factors_short.weight").astype(np.float64)
             self.mscale = g("rope.scaling.attn_factor", 1.0)
@@ -481,10 +486,10 @@ class GModel(Model):
         self.swa_plain = False
         # OLMo 2/3, Cohere 2 and EXAONE 4 rotate their window layers with the global base.
         swa_global = arch in ("olmo2", "cohere2", "exaone4", "flint", "ergo")
-        if not swa_global and (arch in ("gemma3", "gemma3n") or g("rope.freq_base_swa") is not None):
+        if not swa_global and (arch in ("gemma3", "gemma3n") or n_rot_file != self.n_rot or g("rope.freq_base_swa") is not None):
             # The window layers may rotate their own count (rope.dimension_count_swa).
-            nrs = g("rope.dimension_count_swa", self.n_rot)
-            self.inv_swa = 1.0 / (g("rope.freq_base_swa", 10000.0) ** (np.arange(nrs // 2, dtype=np.float64) * 2.0 / nrs))
+            nrs = g("rope.dimension_count_swa", n_rot_file)
+            self.inv_swa = 1.0 / (g("rope.freq_base_swa", 10000.0 if arch in ("gemma3", "gemma3n") else self.theta) ** (np.arange(nrs // 2, dtype=np.float64) * 2.0 / nrs))
         factor = g("rope.scaling.factor", 0.0)
         if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
             # ggml's rope_yarn, ext_factor 1, truncated correction dims; the magnitude as
@@ -754,7 +759,7 @@ class GModel(Model):
         rows = t[gname][1][0] * t[gname][1][1]
         ffn = rows // (2 * n if fused else n)
         bias = lambda name: get_opt(data, t, name)
-        gating = g("expert_gating_func", 0) or (2 if arch in ("afmoe", "minicpm5_moe", "glm4moe", "ergo", "beam") else 1)
+        gating = g("expert_gating_func", 0) or (2 if arch in ("afmoe", "minicpm5_moe", "glm4moe", "ergo", "beam", "step35") else 1)
         if arch in ("gpt-oss", "openai-moe"):
             gating = 3
         if arch == "llama4":
@@ -783,6 +788,8 @@ class GModel(Model):
             "clamp_gate": arch in ("maple", "deepseek4", "deepseek41", "glm5-next", "hy_v4", "hy_v4_flash"),
             "sel_b": bias(f"{p}.exp_probs_b.bias"),
             "sel_logits": arch in ("bienenelfe1", "kolibri1"),
+            # The shared expert's limit (swiglu_clamp_shexp), after the SiLU.
+            "sh_clamp": (lambda c: float(c[i] if isinstance(c, list) else c))(g("swiglu_clamp_shexp", 0.0)),
             "sh": None, "sh_inp": bias(f"{p}.ffn_gate_inp_shexp.weight"),
         }
         # Dequantized experts kept for later tokens: about 3 GB of float32 over all layers
@@ -915,7 +922,11 @@ class GModel(Model):
                 y = self.rms(sd @ (np.maximum(su @ h, 0.0) ** 2), M["sh_norm"])
             else:
                 gt, u = sg @ h, su @ h
-                y = sd @ (gt / (1.0 + np.exp(-gt)) * u)
+                if M["sh_clamp"] > 0.0:
+                    Lc = M["sh_clamp"]
+                    y = sd @ (np.minimum(gt / (1.0 + np.exp(-gt)), Lc) * np.clip(u, -Lc, Lc))
+                else:
+                    y = sd @ (gt / (1.0 + np.exp(-gt)) * u)
             if M["sh_inp"] is not None:
                 y = y / (1.0 + np.exp(-(M["sh_inp"] @ h)))
             out = out + y
