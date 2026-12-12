@@ -274,7 +274,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
@@ -396,7 +396,7 @@ class GModel(Model):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "jamba" or (arch == "granitehybrid" and not g("rope.scaling.finetuned", True)):
             self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
-        elif arch in ("exaone-moe", "limite"):
+        elif arch in ("exaone-moe", "limite", "maple"):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "llama4" and swa:
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
@@ -712,6 +712,10 @@ class GModel(Model):
             "groups": g("expert_group_count", 0), "groups_used": g("expert_group_used_count", 0),
             "scale": 0.0 if arch == "lfm2moe" else g("expert_weights_scale", 0.0),
             "oai": arch in ("gpt-oss", "openai-moe"),
+            # The experts' SwiGLU limit (swiglu_clamp_exp): the gate clamped before the SiLU
+            # for llama.cpp's ggml_swiglu_clamp archs, after it for the rest.
+            "clamp": (lambda c: float(c[i] if isinstance(c, list) else c))(g("swiglu_clamp_exp", 0.0)),
+            "clamp_gate": arch in ("maple", "deepseek4", "deepseek41", "glm5-next", "hy_v4", "hy_v4_flash"),
             "sel_b": bias(f"{p}.exp_probs_b.bias"),
             "sh": None, "sh_inp": bias(f"{p}.ffn_gate_inp_shexp.weight"),
         }
@@ -782,6 +786,14 @@ class GModel(Model):
                 a = xg / (1.0 + np.exp(-1.702 * xg)) * (y + 1.0)
             elif M["relu"]:
                 a = np.maximum(gt, 0.0) * u
+            elif M["clamp"] > 0.0:
+                L = M["clamp"]
+                y = np.clip(u, -L, L)
+                if M["clamp_gate"]:
+                    xg = np.minimum(gt, L)
+                    a = xg / (1.0 + np.exp(-xg)) * y
+                else:
+                    a = np.minimum(gt / (1.0 + np.exp(-gt)), L) * y
             else:
                 a = gt / (1.0 + np.exp(-gt)) * u
             y = wd @ a
