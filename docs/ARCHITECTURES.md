@@ -111,6 +111,21 @@ file: the delta attention's decay is the safe gate `gate_lower_bound * sigmoid((
 (`kda.safe_gate`) and its decay and output gates are full matrices (`ssm_f_a`, `ssm_g_a`, no `_b`);
 the latent attention layers rotate (NORM order) and gate each head's output by a sigmoid
 (`attn_gate`); the MoE is sigmoid-gated by groups with a shared expert after a dense first layer.
+Talkie (`talkie`) is the plain decoder with weightless RMSNorms (the embedding normed too),
+the query normed after the rotation with one gain a head and the key without one; each layer adds
+the normed embedding times its `layer_output_scale`, and the logits are times `logit_scale`. Its
+attention output and down matrices carry llama.cpp's weight scales (`NAME.scale` beside
+`NAME.weight`, the product times the number), which only Talkie's loader reads so far; other
+files with them are refused.
+Metis 1.6 (`metis16`, `src/llm/metis.ail`) runs its file's layers (Mamba-2 mixers and attention
+without positions) `metis.pass_count` times, each pass with its own caches and states; its
+fused qkv gains a low-rank term times a gate of the pass. The hidden state is
+`hyper_connection.count` streams, read into each sublayer by the pass's mix and read vectors and
+written back by its write vector. A depth memory made fresh for each token gains an entry after
+each attention layer and at the end of each pass, is read before each later layer and blends
+into the streams by a gate a stream; the MLP is a mixture of experts in a latent width whose
+router also reads routing features, and the end of a pass scores a continuation that the next
+pass's entries carry.
 
 ## On the GPU
 
@@ -162,9 +177,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (106)
+## Runs (108)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -209,9 +224,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
-## Other decoders, not yet (36)
+## Other decoders, not yet (34)
 
-`gptj`, `sensenova_u1`, `flint`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `gemma4-assistant`, `muse-glimmer`, `muse-spark`, `xing4_0`, `glm-dsa`, `metis16`, `graniteswitch`, `chameleon`, `dots3note`, `laguna`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `cogvlm`, `eagle3`, `dflash`, `mimo2`, `step35`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `tiny-voca`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`
+`gptj`, `sensenova_u1`, `flint`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `gemma4-assistant`, `muse-glimmer`, `muse-spark`, `xing4_0`, `glm-dsa`, `graniteswitch`, `chameleon`, `dots3note`, `laguna`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `cogvlm`, `eagle3`, `dflash`, `mimo2`, `step35`, `maion-coder`, `raon1`, `glm5-next`, `tiny-voca`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`
 
 ## Checked on the PC
 
@@ -632,7 +647,7 @@ converted from Hugging Face with llama.cpp's `convert_hf_to_gguf.py --outtype q8
 | Gemma 4 E2B it (unsloth/gemma-4-E2B-it-GGUF) | `gemma4` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on "def fibonacci(n):" and to the end token on the other; on a chat prompt the reference's top two are 0.0014 apart and llama.cpp's own CPU paths pick differently | 3.9 / 11.1 |
 | Granite SWASH 2B (ibm-granite/granite-swash-2b, converted) | `granite_swa` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on both prompts and 24 on a 250-token prompt (past the 128 window) | 4.2 / 9.0 |
 
-### LFM3, Spark-X 2.5, Maincoder, PaddleOCR-VL, K2-Horizon, PLaMo 3, Domyn-Edge, Limite, HRM-Text, DeepSeek-OCR, ZAYA1, Mellum 2, Ling 3, Maple
+### LFM3, Spark-X 2.5, Maincoder, PaddleOCR-VL, K2-Horizon, PLaMo 3, Domyn-Edge, Limite, HRM-Text, DeepSeek-OCR, ZAYA1, Mellum 2, Ling 3, Maple, Talkie, Metis 1.6
 
 Each against `tools/ref/gguf_ref.py` (`tools/check.py`, "all match" with `--kv f64` and the
 default cache, the ids equal llama.cpp's), and the first 32 greedy tokens of "The capital of
@@ -657,6 +672,8 @@ a tiny random one. The windows of LFM3 (256) and Spark-X 2.5 (512) are past thes
 | Moon-Beam 2 8B-A1B Preview (its publisher's Q4_K_M) | `bailingmoe3` | Q4_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal llama.cpp's on both prompts with llama.cpp's CPU weight repacking and graph reuse off (`use_extra_bufts = false`, `LLAMA_GRAPH_REUSE_DISABLE=1`): with repacking its CPU build aborts (no product of a repacked `attn_v_b` with the permuted latent), with graph reuse its text leaves its own batch result after 5 tokens |
 | Mellum 2 12B-A2.5B Instruct (JetBrains' own GGUF) | `mellum` | Q4_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal llama.cpp's on both prompts; on a 1,312-token prompt (past the 1,024 window) the first token equals llama.cpp's, then llama.cpp says " appears" where the reference's float path says " is" (margin 1.69, 0.15 with `--act 8`), and `--act llama` gives llama.cpp's " appears": its rounding of the activations, not the window |
 | Maple preview (deepgrove's ternary GGUF, TQ2_0 with a Q4_K head) | `maple` | TQ2_0 | all match (one near tie with the default cache, margin 0.0235); tokenizer 60 of 60 texts equal; 32 tokens equal llama.cpp's on "def fibonacci(n):"; on "The capital of France is" llama.cpp's flash attention leaves its own batch result at token 3 (" Paris" where its batch and its decode without flash attention say "  \n", as ail-llm does), and without flash attention llama.cpp leaves the reference at token 18 (margin 0.35), where `--act llama` gives llama.cpp's token; its 256 experts widen to Q2_K only with `AIL_LLM_WIDEN_MAX=8000` (about 16 GB at load, a 32 GB machine) or `AIL_LLM_WIDEN_CACHE=DIR` (a 7.3 GB file, [USAGE.md](USAGE.md#mixtures-of-experts-on-the-cpu); `--act 8` decode 13.3 tokens/s), else they run as dequantized rows at 0.27 tokens/s on the busy cloud box |
+| Talkie 1930 13B it (niklassheth's Q3_K_M, its Q5_0 `ffn_down` matrices rewritten as Q8_0 value for value: widening Q5_0 at load does not fit the 15 GB cloud box) | `talkie` | Q3_K_M | tokenizer 60 of 60 texts equal; 32 tokens equal llama.cpp's on both prompts; the float64 reference's first tokens equal ail-llm's (a 13B reference runs about 3 minutes a token here, `REF_CACHE=lazy`) |
+| Metis 1.6 Praxis (Lernex, 128 experts in a latent width, 2 passes of 12 layers) | `metis16` | Q4_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal llama.cpp's on both prompts and on a 50-token photosynthesis prompt |
 
 ### CPU decode of the newer architectures
 

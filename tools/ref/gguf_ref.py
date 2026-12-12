@@ -1150,6 +1150,12 @@ def main():
     elif arch == "hrm_text":
         from hrm_ref import HrmModel
         m = HrmModel(path)
+    elif arch == "talkie":
+        from talkie_ref import TalkieModel
+        m = TalkieModel(path)
+    elif arch == "metis16":
+        from metis_ref import MetisModel
+        m = MetisModel(path)
     elif arch == "zaya1":
         from zaya_ref import ZayaModel
         m = ZayaModel(path)
