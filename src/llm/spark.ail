@@ -1,0 +1,120 @@
+# Muse Spark as llama.cpp's `muse-spark` graph runs it
+# (src/models/muse-spark.cpp): the embedding through an RMSNorm without a
+# weight, then pre-norm layers with query and key norms, rotation on the
+# window layers only (the file's pattern), each head of the attention output
+# RMS-normed without a weight before the generic output gate (att_gate.ail),
+# and the output projection RMS-normed without a weight at the file's
+# `post_norm_epsilon`. Each residual sum scales the stream and the branch per
+# feature (`attn_resid_alpha` and `_beta`, `ffn_resid_alpha` and `_beta`).
+# Every layer is a mixture of experts in a latent width: the latent input
+# RMS-normed with `ffn_pre_exp_norm`, the router on the full normed input,
+# each picked expert's output times `ffn_post_exp_norm` then RMS-normed before
+# the router's weight; the widened output times `post_ffw_norm`, then
+# RMS-normed. The logits are times `logit_scale`, then capped, both generic.
+# A token runs alone (`spark_step`).
+
+pub struct SparkLayer
+    ## The attention's stream and branch scales.
+    ra List[float]
+    rb List[float]
+    ## The MLP's stream and branch scales.
+    fa List[float]
+    fb List[float]
+    ## The latent input's norm weight and the experts' output weight.
+    pre_n List[float]
+    post_n List[float]
+
+pub struct Spark
+    layers List[SparkLayer]
+    ## The epsilon of the norms after the attention, the experts and the MLP.
+    post_eps float
+
+## Whether `m` is Muse Spark.
+fn is_spark(m Model) bool
+    m.spark != none
+
+## Feeds token `tok` at position `c.pos` through Muse Spark and returns the
+## last hidden state (before the final norm).
+fn spark_step(m Model, sp Spark, mut c Cache, tok int) List[float]
+    pos := c.pos
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    mut x := rms_plain(embed_at(m, tok, pos), m.cfg.eps)
+    for li in 0..m.layers.len()
+        x = spark_layer(m, sp, sp.layers[li], m.layers[li], x, mut c.kv[li], pos, cs, sn)
+    c.pos += 1
+    x
+
+## Layer `l` (Muse Spark's own parts `sl`) on `x`.
+fn spark_layer(
+    m Model,
+    sp Spark,
+    sl SparkLayer,
+    l Layer,
+    x List[float],
+    mut kv List[ref KvBlock],
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[float]
+    cfg := m.cfg
+    hd := cfg.hd
+    h := pre_norm(m, x, l.ln1, l.ln1b)
+    mut qkv := layer_qkv(m, l, h)
+    mut v := qkv.pop() else []
+    mut k := qkv.pop() else []
+    mut q := qkv.pop() else []
+    lc, ls := layer_rot(m, l, pos, cs, sn)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, lc, ls)
+    kv_add1(mut kv, k, v, m)
+    a := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, hd, att_opt(cfg, l, pos + 1))
+    mut att := [rms_plain(a[j * hd..(j + 1) * hd], cfg.eps) for j in 0..cfg.n_heads].flatten()
+    att_gated_in(m, l, h, mut att)
+    o := rms_plain(matvec(m.d, l.o, m.bf, att), sp.post_eps)
+    x2 := [x[i] * sl.ra[i] + o[i] * sl.rb[i] for i in 0..cfg.dim]
+    h2 := pre_norm(m, x2, l.ln2, l.ln2b)
+    mut dn := List[float]()
+    if mo := l.moe
+        dn = spark_moe(m, sp, sl, mo, h2)
+    else
+        dn = mlp_one(m, l, h2, x)
+    y := rms_plain([dn[i] * l.post2[i] for i in 0..cfg.dim], sp.post_eps)
+    [x2[i] * sl.fa[i] + y[i] * sl.fb[i] for i in 0..cfg.dim]
+
+## Muse Spark's mixture of experts on the MLP's normed input `h`, in its
+## latent width (`Moe.lat`).
+fn spark_moe(m Model, sp Spark, sl SparkLayer, mo Moe, h List[float]) List[float]
+    lat := rms(matvec(m.d, mo.lat[0], m.bf, h), sl.pre_n, m.cfg.eps)
+    ids, w := moe_pick(mo, router_logits(m, mo.router, h))
+    mut ms := List[QLin]()
+    for e in ids
+        ms.push(expert_gate(mo, e))
+        ms.push(expert_up(mo, e))
+    gu := matvecs(m.d, ms, m.bf, lat)
+    mut out := [0.0 for _i in 0..mo.dim]
+    for j in 0..ids.len()
+        g := gu[2 * j]
+        u := gu[2 * j + 1]
+        act := [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in 0..g.len()]
+        y := matvec(m.d, expert_down(mo, ids[j]), m.bf, act)
+        yn := rms_plain([y[i] * sl.post_n[i] for i in 0..mo.dim], sp.post_eps)
+        wj := w[j]
+        for i in 0..mo.dim
+            out[i] += yn[i] * wj
+    matvec(m.d, mo.lat[1], m.bf, out)
+
+## Muse Spark's residual scales and expert norms, layer by layer.
+fn gload_spark(d bytes, g Gguf, n_layers int) Spark ! Fail
+    mut ls := List[SparkLayer]()
+    for i in 0..n_layers
+        p := "blk.{i}"
+        ls.push(SparkLayer(
+            ra: gvec(d, g, "{p}.attn_resid_alpha.weight")?,
+            rb: gvec(d, g, "{p}.attn_resid_beta.weight")?,
+            fa: gvec(d, g, "{p}.ffn_resid_alpha.weight")?,
+            fb: gvec(d, g, "{p}.ffn_resid_beta.weight")?,
+            pre_n: gvec(d, g, "{p}.ffn_pre_exp_norm.weight")?,
+            post_n: gvec(d, g, "{p}.ffn_post_exp_norm.weight")?,
+        ))
+    Spark(layers: ls, post_eps: meta_float(g, "muse-spark.post_norm_epsilon", 0.00001))
