@@ -19,17 +19,18 @@ RWKV_KEEP := 8
 ## from the last checkpoint before the prompt leaves it.
 RWKV_EVERY := 256
 
-## A LoRA's small matrix (`lmv`): an F32 one's rows also as floats, read
-## once at load instead of at every product; empty for another format.
+## A LoRA's small matrix (`lmv`). `f` is empty: an F32 matrix's rows are
+## read in place (`dq_dot`, `dot_f32_le`: the bits of the dot with its rows
+## as floats). Rows held as floats here made every list of LoRAs a copy of
+## their weights (`time_mix7`'s `la` and `lb`, about 5% of RWKV7 1.5B's
+## decode on 4 x86 cores) and every row's dot a slice copy.
 pub struct Lora
     q QLin
     f List[float]
 
 ## `q` as a `Lora`.
 fn lora(d bytes, q QLin) Lora
-    if q.fmt != FMT_F32 or q.rows * q.cols > LORA_MAX
-        return Lora(q: q, f: [])
-    Lora(q: q, f: [d.f32_le(q.woff + 4 * i) for i in 0..q.rows * q.cols])
+    Lora(q: q, f: [])
 
 ## One layer's matrices and vectors. RWKV 7 has no `first`, `gate`, `c_r`,
 ## `lerp_x` or `w2s`; RWKV 6 none of the `a*`, `v*`, `g*` and `k_*` ones.
@@ -319,12 +320,12 @@ fn rwkv_set_act8(mut m Model, on bool)
     m.rwkv = r
 
 ## The state after the cache's positions: its last, or zeros at the start.
-fn rwkv_now(c Cache, r Rwkv, dim int) RwkvState
+fn rwkv_now(c Cache, r Rwkv, dim int) ref RwkvState
     if st := c.rwkv.last()
         return st
     zero := [0.0 for _i in 0..dim]
     s0 := [0.0 for _j in 0..r.nh * r.hs * r.hs]
-    RwkvState(layers: [RwkvLayerState(att: zero, ffn: zero, s: s0) for _l in 0..r.layers.len()])
+    ref RwkvState(layers: [RwkvLayerState(att: zero, ffn: zero, s: s0) for _l in 0..r.layers.len()])
 
 ## How far `truncate` can take `c` back toward `n` positions: `n` for a KV
 ## cache, and for RWKV's state `n` where the cache kept the state after it
@@ -382,21 +383,26 @@ fn rwkv_run(m Model, r Rwkv, mut c Cache, toks List[int], long bool) List[List[f
     mut xs := [embed_at(m, toks[t], c.pos + t) for t in 0..nt]
     keep := if long and m.grec == none then rwkv_kept(c.pos, nt) else [true for _t in 0..nt]
     mut vf := List[List[float]]()
-    mut states := [List[RwkvLayerState]() for _t in 0..nt]
+    # Each token's states in a cell of its own, which the cache then holds:
+    # no copy of every layer's wkv matrices a token.
+    states := [ref RwkvState(layers: []) for _t in 0..nt]
     for li in 0..r.layers.len()
         l := r.layers[li]
-        st := prev.layers[li]
+        # The state is read through the cell, a part at a time: the layer's
+        # state as a value would be a copy of its wkv matrices (own.ref.8).
+        att0 := prev.layers[li].att
+        ffn0 := prev.layers[li].ffn
         xa := [rwkv_norm(r, x, l.ln1, l.ln1b, eps) for x in xs]
-        pa := [if t == 0 then st.att else xa[t - 1] for t in 0..nt]
+        pa := [if t == 0 then att0 else xa[t - 1] for t in 0..nt]
         mut outs := List[List[float]]()
         mut ss := List[List[float]]()
         if r.v7
-            t7 := time_mix7(m, r, l, xa, pa, st.s, vf, li, prev, keep)
+            t7 := time_mix7(m, r, l, xa, pa, vf, li, prev, keep)
             outs = t7.0
             ss = t7.1
             vf = t7.2
         else
-            t6 := time_mix6(m, r, l, xa, pa, st.s, li, prev, keep)
+            t6 := time_mix6(m, r, l, xa, pa, prev.layers[li].s, li, prev, keep)
             outs = t6.0
             ss = t6.1
         xs = [[xs[t][i] + outs[t][i] for i in 0..dim] for t in 0..nt]
@@ -413,7 +419,7 @@ fn rwkv_run(m Model, r Rwkv, mut c Cache, toks List[int], long bool) List[List[f
                 [],
             ).0[0]
         else
-            pf := [if t == 0 then st.ffn else xf[t - 1] for t in 0..nt]
+            pf := [if t == 0 then ffn0 else xf[t - 1] for t in 0..nt]
             sx := [[pf[t][i] - xf[t][i] for i in 0..dim] for t in 0..nt]
             xk := [[xf[t][i] + sx[t][i] * l.c_lerp_k[i] for i in 0..dim] for t in 0..nt]
             if r.v7
@@ -432,23 +438,23 @@ fn rwkv_run(m Model, r Rwkv, mut c Cache, toks List[int], long bool) List[List[f
             xs = [[v * 0.5 for v in x] for x in xs]
         for t in 0..nt
             if keep[t]
-                states[t].push(RwkvLayerState(att: xa[t], ffn: xf[t], s: ss[t]))
+                states[t].layers.push(RwkvLayerState(att: xa[t], ffn: xf[t], s: ss[t]))
     # Tokens whose states are not kept move the cache on; the window of the
     # last states (`Cache.rwkv`) starts again after them.
     mut skipped := false
     for t in 0..nt
         if g := m.grec
-            rwkv_push(mut c, grec_rwkv_state(g, states[t], t))
+            rwkv_push(mut c, grec_rwkv_state(g, states[t].layers, t))
         elif keep[t] and (t + RWKV_KEEP + 1 >= nt)
             if skipped
                 c.rwkv = []
                 skipped = false
-            rwkv_push(mut c, ref RwkvState(layers: states[t]))
+            rwkv_push(mut c, states[t])
         else
             # As `rwkv_push` past the window: only a checkpoint is kept.
             c.pos += 1
             if c.pos % RWKV_EVERY == 0
-                c.rwkv_cp.push(ref RwkvState(layers: states[t]))
+                c.rwkv_cp.push(states[t])
             skipped = true
     xs
 
@@ -547,10 +553,9 @@ fn time_mix7(
     l RwkvLayer,
     xa List[List[float]],
     pa List[List[float]],
-    s0 List[float],
     vf List[List[float]],
     li int,
-    prev RwkvState,
+    prev ref RwkvState,
     keep List[bool],
 )(List[List[float]], List[List[float]], List[List[float]])
     dim := m.cfg.dim
@@ -621,7 +626,7 @@ fn time_mix7(
         ss = [List[float]() for _t in 0..nt]
     elif nt > 1
         # Each head over every token on the pool, its state in place.
-        heads := [wkv7_run(s0, rq, ws, ks, vs, kks, aas, keep, h, n) par for h in 0..r.nh]
+        heads := [wkv7_run(prev, li, rq, ws, ks, vs, kks, aas, keep, h, n) par for h in 0..r.nh]
         mut k := 0
         for t in 0..nt
             wy.push([hd.o[t] for hd in heads].flatten())
@@ -631,15 +636,13 @@ fn time_mix7(
             else
                 ss.push([])
     else
-        mut s := s0
-        for t in 0..nt
-            heads := [
-                wkv7_head(s, rq[t], ws[t], ks[t], vs[t], kks[t], aas[t], h, n) par
-                for h in 0..r.nh
-            ]
-            wy.push([hd.0 for hd in heads].flatten())
-            s = [hd.1 for hd in heads].flatten()
-            ss.push(s)
+        # One token: each head reads its rows of the state in the cell.
+        heads := [
+            wkv7_head(prev, li, rq[0], ws[0], ks[0], vs[0], kks[0], aas[0], h, n) par
+            for h in 0..r.nh
+        ]
+        wy.push([hd.0 for hd in heads].flatten())
+        ss.push([hd.1 for hd in heads].flatten())
     mut ys := List[List[float]]()
     for t in 0..nt
         y0 := rwkv_group_norm(wy[t], r, l.gn, l.gnb)
@@ -678,7 +681,8 @@ fn rk_head(k List[float], r List[float], rk List[float], at int, n int) float
 ## value's feature, column `j` the key's), `sa = S a` for `a = -kk` and
 ## `S' = S diag(w) + v k^T + sa b^T` for `b = kk * a`, the output `S' r`.
 fn wkv7_head(
-    s0 List[float],
+    st ref RwkvState,
+    li int,
     r List[float],
     w List[float],
     k List[float],
@@ -696,11 +700,13 @@ fn wkv7_head(
         row := sb + i * n
         mut sa := 0.0
         for j in 0..n
-            sa += -kk[base + j] * s0[row + j]
+            sa += -kk[base + j] * st.layers[li].s[row + j]
         vi := v[base + i]
         mut y := 0.0
         for j in 0..n
-            e := s0[row + j] * w[base + j] + vi * k[base + j] + sa * (kk[base + j] * a[base + j])
+            e := st.layers[li].s[row + j] * w[base + j]
+                + vi * k[base + j]
+                + sa * (kk[base + j] * a[base + j])
             s.push(e)
             y += e * r[base + j]
         out.push(y)
@@ -716,7 +722,8 @@ struct WkvHead
 ## state `s0`: the head's state in one list changed in place, each number
 ## computed as `wkv7_head` computes it.
 fn wkv7_run(
-    s0 List[float],
+    st ref RwkvState,
+    li int,
     rq List[List[float]],
     ws List[List[float]],
     ks List[List[float]],
@@ -729,7 +736,7 @@ fn wkv7_run(
 ) WkvHead
     base := h * n
     sb := h * n * n
-    mut s := s0[sb..sb + n * n]
+    mut s := st.layers[li].s[sb..sb + n * n]
     mut os := List[List[float]]()
     mut sts := List[List[float]]()
     for t in 0..rq.len()
