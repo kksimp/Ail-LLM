@@ -26,7 +26,8 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
             no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False, heads_arr=None,
-            gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True, qk_full=False, parallel=False, grok=False)
+            gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True, qk_full=False, parallel=False, grok=False,
+            gdn=0, qgate=False, sh_gate=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -140,6 +141,11 @@ SPECS = {
     # experts by softmax, normalized, with a dense MLP beside them (sum times sqrt(2) / 2),
     # llama.cpp's defaults for the embedding and logit scales.
     "grok": dict(lead=0, shared=0, grok=True, extra={"attention.output_scale": 0.25}),
+    # Gated delta nets on three of four layers (2 key heads, 4 value heads of 16, kernel 4); gated
+    # queries with q and k norms on the fourth; a gated shared expert; post-attention norms.
+    "clover_moe": dict(lead=0, gdn=4, qgate=True, qk_norm=True, sh_gate=True, post_attn_norm=True, norm=True,
+                       rope=8, extra={"full_attention_interval": 4, "ssm.conv_kernel": 4, "ssm.state_size": 16,
+                                      "ssm.group_count": 2, "ssm.time_step_rank": 4, "ssm.inner_size": 64}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -247,7 +253,20 @@ def main():
         t(f"{p}.attn_norm.weight", dim, one=True)
         if s["norm_bias"]:
             t(f"{p}.attn_norm.bias", dim, sd=0.1)
-        if s["mla"]:
+        if s["gdn"] and (i + 1) % s["gdn"] != 0:
+            # A gated delta net (llama.cpp's Qwen3.5 tensors): 2 key heads, 4 value heads of 16.
+            gk, gv, gh, gc = 2, 4, 16, 4
+            cd = 2 * gk * gh + gv * gh
+            t(f"{p}.attn_qkv.weight", cd, dim)
+            t(f"{p}.attn_gate.weight", gv * gh, dim)
+            t(f"{p}.ssm_conv1d.weight", cd, gc, sd=0.5)
+            t(f"{p}.ssm_dt.bias", gv, sd=0.5)
+            w.add_tensor(f"{p}.ssm_a", (-np.abs(1.0 + 0.5 * rng.standard_normal(gv))).astype(np.float32))
+            t(f"{p}.ssm_beta.weight", gv, dim)
+            t(f"{p}.ssm_alpha.weight", gv, dim)
+            t(f"{p}.ssm_norm.weight", gh, one=True)
+            t(f"{p}.ssm_out.weight", dim, gv * gh)
+        elif s["mla"]:
             t(f"{p}.attn_q_a.weight", q_rank, dim)
             t(f"{p}.attn_q_a_norm.weight", q_rank, one=True)
             t(f"{p}.attn_q_b.weight", nh * (nope + rope), q_rank)
@@ -258,17 +277,18 @@ def main():
         elif s["qkv_fused"]:
             t(f"{p}.attn_qkv.weight", nq + 2 * nk, dim)
         else:
-            t(f"{p}.attn_q.weight", nq, dim)
+            t(f"{p}.attn_q.weight", 2 * nq if s["qgate"] else nq, dim)
             t(f"{p}.attn_k.weight", nk, dim)
             t(f"{p}.attn_v.weight", nv, dim)
             if s["qkv_bias"]:
                 t(f"{p}.attn_q.bias", nq, sd=0.2)
                 t(f"{p}.attn_k.bias", nk, sd=0.2)
                 t(f"{p}.attn_v.bias", nv, sd=0.2)
-        t(f"{p}.attn_output.weight", dim, nhi * (s["hd_v"] or hd))
+        if not (s["gdn"] and (i + 1) % s["gdn"] != 0):
+            t(f"{p}.attn_output.weight", dim, nhi * (s["hd_v"] or hd))
         if s["o_bias"]:
             t(f"{p}.attn_output.bias", dim, sd=0.2)
-        if s["qk_norm"]:
+        if s["qk_norm"] and not (s["gdn"] and (i + 1) % s["gdn"] != 0):
             t(f"{p}.attn_q_norm.weight", hd, one=True)
             t(f"{p}.attn_k_norm.weight", hd, one=True)
         if s["qk_full"]:
@@ -349,6 +369,8 @@ def main():
                 t(f"{p}.ffn_gate_shexp.weight", fs, dim)
             t(f"{p}.ffn_up_shexp.weight", fs, dim)
             t(f"{p}.ffn_down_shexp.weight", dim, fs)
+            if s["sh_gate"]:
+                t(f"{p}.ffn_gate_inp_shexp.weight", dim, sd=0.5)
         if s["spark"]:
             t(f"{p}.ffn_pre_exp_norm.weight", ed, one=True)
             t(f"{p}.ffn_post_exp_norm.weight", ed, one=True)
