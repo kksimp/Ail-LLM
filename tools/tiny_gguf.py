@@ -24,7 +24,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             groups=0, groups_used=0, qkv_fused=False, qkv_bias=False, o_bias=False, att_gate=False,
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
-            no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False)
+            no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -89,6 +89,8 @@ SPECS = {
                        extra={"attention.sliding_window_pattern": [True, True, True, False],
                               "rope.freq_base_swa": 500.0, "logit_scale": 0.5, "final_logit_softcapping": 15.0,
                               "post_norm_epsilon": 1e-5, "moe_latent_size": 32}),
+    # Dense, one fused q/k/v of full width; the image expert's weights (unused by text) beside.
+    "cogvlm": dict(lead=4, shared=0, kv=4, qkv_fused=True, vis=True),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -227,6 +229,12 @@ def main():
             t(f"{p}.ffn_norm.weight", dim, one=True)
             if s["norm_bias"]:
                 t(f"{p}.ffn_norm.bias", dim, sd=0.1)
+        if s["vis"]:
+            t(f"{p}.vis_attn_qkv.weight", nq + 2 * nk, dim)
+            t(f"{p}.vis_attn_output.weight", dim, nq)
+            t(f"{p}.vis_gate.weight", s["ffn"], dim)
+            t(f"{p}.vis_up.weight", s["ffn"], dim)
+            t(f"{p}.vis_down.weight", dim, s["ffn"])
         if s["spark"]:
             t(f"{p}.post_ffw_norm.weight", dim, one=True)
             for n in ("attn_resid_alpha", "attn_resid_beta", "ffn_resid_alpha", "ffn_resid_beta"):
