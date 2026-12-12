@@ -720,13 +720,14 @@ weights are read in place from the mapped file. What is there:
   one per group of 16 weights, so the inputs are packed in groups of 16 and each group's
   scale (an `i8`, or six bits of Q3_K's 12 packed scale bytes) is applied here. With these,
   the common `Q4_K_M`, `Q5_K_M`, `Q3_K_M` and `Q2_K` files run, read in place.
-- One token's **Q4_K and Q6_K** rows go through AIL's fused `rows_q4_k` and `rows_q6_k`
-  (the sums and the fold in one call, four rows a kernel; three raw digit planes or one
-  `--act 8` plane) on every x86-64 (AVX-VNNI, else AVX2: AIL ADR 1542) and ARM64 (`sdot`);
-  `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so the
-  bits are the same either way. Prompt blocks and passes of several tokens go through the
+- One token's **Q4_K, Q5_K and Q6_K** rows go through AIL's fused `rows_q4_k`, `rows_q5_k`
+  and `rows_q6_k` (the sums and the fold in one call, four rows a kernel; three raw digit
+  planes or one `--act 8` plane) on every x86-64 (AVX-VNNI, else AVX2: AIL ADR 1542) and
+  ARM64 (`sdot`); `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so
+  the bits are the same either way. Prompt blocks and passes of several tokens go through the
   same calls with the tokens in lanes (the fold in token lanes): Q6_K in both modes, and
-  Q4_K with `--act 8`.
+  Q4_K and Q5_K with `--act 8`. One token's Q8_0 rows with `--act 8` go through
+  `rows_q8_0` (the block sums and the fold in one call; same bits).
   Exact-mode Q4_K blocks keep the block kernels.
 - **F32** norms and biases.
 - The architecture `qwen2` (the decoder this program runs).
@@ -744,21 +745,23 @@ values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q
 I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
 tensor's name and type; `tokenize`, `template` and `gguf` still read such files.
 
-On the 4-core x86 cloud box, the same 1.5B model as a Q4_0 file (Q6_K head), a Q4_K_M
-file, a Q8_0 file, Q5_K_M, Q3_K_M and Q2_K files (measured 2026-11-29 with other jobs on the
-box, a 36-token prompt) and an MLX 4-bit directory:
+On the 4-core x86 cloud box (2026-12-12, AIL 418e40c5, nothing else running), Qwen2.5 1.5B
+Instruct quantized from its F16 file by `llama-quantize` (no importance matrix; the head is
+the tied Q6_K embedding except in the Q8_0 file), a 60-token prompt and 64 tokens, two runs
+each; llama.cpp CPU is `llama-bench -t 4 -p 128 -n 64` of the same file (build a48159c):
 
-| | decode, exact | decode, `--act 8` | prompt, exact | prompt, `--act 8` |
-|---|---|---|---|---|
-| Q4_0 file | 5.9 tok/s | 7.9 tok/s | 14 tok/s | 16 tok/s |
-| Q4_K_M file | 5.3 tok/s | 7.7 tok/s | 12.5 tok/s | 21 tok/s |
-| Q8_0 file | 5.8 tok/s | 7.4 tok/s | 12 tok/s | 13 tok/s |
-| Q5_K_M file | 5.4 tok/s | 8.0 tok/s | 6.8 tok/s | 14 tok/s |
-| Q3_K_M file | 5.5 tok/s | 8.2 tok/s | 6.5 tok/s | 10 tok/s |
-| Q2_K file | 4.8 tok/s | 7.8 tok/s | 7.2 tok/s | 12 tok/s |
-| MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 19 tok/s | - |
+| file | decode, exact | decode, `--act 8` | llama.cpp decode | prompt, `--act 8` | llama.cpp prompt | peak memory (llama.cpp file size) |
+|---|---|---|---|---|---|---|
+| Q8_0 | 7.1-7.6 tok/s | 12.8-13.6 tok/s | 28.1 tok/s | 20 tok/s | 324 tok/s | 1.69 GB (1.89) |
+| Q5_K_M | 12.5-13.0 tok/s | 22.9-24.0 tok/s | 17.1 tok/s | 37 tok/s | 232 tok/s | 1.18 GB (1.29) |
+| Q5_0 | 5.5-6.0 tok/s | 7.9-9.2 tok/s | 17.5 tok/s | 14 tok/s | 78 tok/s | 5.27 GB (1.26) |
+| Q4_K_M | 10.1-12.1 tok/s | 23.4-24.2 tok/s | 23.3 tok/s | 51-57 tok/s | 278 tok/s | 1.04 GB (1.12) |
+| IQ4_NL | 6.0-6.5 tok/s | 11.4-11.6 tok/s | 21.9 tok/s | 17 tok/s | 147 tok/s | 5.06 GB (1.07) |
+| IQ4_XS | 0.42 tok/s | - | 21.0 tok/s | - | 296 tok/s | 0.98 GB (1.03) |
+| Q3_K_M | 4.3 tok/s | 7.5-8.0 tok/s | 24.0 tok/s | 12 tok/s | 258 tok/s | 0.90 GB (0.92) |
+| Q2_K | 5.8-6.1 tok/s | 10.8-11.7 tok/s | 25.7 tok/s | 16-18 tok/s | 172 tok/s | 0.78 GB (0.75) |
 
-`tools/check.sh` gives "all match" for all these files: every greedy token equals the NumPy
+`tools/check.sh` gives "all match" for the Q4_0, Q4_K_M, Q8_0, Q5_K_M, Q3_K_M and Q2_K files: every greedy token equals the NumPy
 reference's, which dequantizes each tensor as its format defines it. The reference keeps
 each matrix dequantized to float32 under `build/refcache`; `REF_CACHE=0` keeps them in
 memory instead, and `REF_CACHE=lazy` keeps none and dequantizes the rows again at every
