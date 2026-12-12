@@ -539,6 +539,7 @@ IQ4_NL_VALUES := [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 6
 fn widens(d bytes, t TensorInfo) bool
     (["Q5_0", "IQ4_NL", "TQ2_0", "TQ1_0"].contains(t.dtype) and t.shape.len() == 2)
         or (t.dtype == "IQ4_NL" and t.shape.len() == 3)
+        or (t.dtype.starts_with("TQ") and t.shape.len() == 3)
         or iq_widens(d, t)
 
 ## `ps` as one `bytes`, joined in pairs: about log2 of the count copies of
@@ -555,9 +556,10 @@ fn join_pairs(ps List[bytes]) bytes
     cur[0]
 
 ## The tensors `widen_gguf` widens: every `widens` matrix, but the 3-D
-## ones (a mixture's experts: IQ4_NL as Q8_0, IQ3 and IQ1 as Q6_K, 2 to 4
-## times their bytes) only while the widened file stays within `widen_max`.
-fn wide_set(d bytes, g Gguf) Set[str]
+## ones (a mixture's experts: IQ4_NL as Q8_0, IQ3 and IQ1 as Q6_K, ternary
+## as Q2_K, 1.3 to 4 times their bytes) only while the widened file stays
+## within `max` bytes (any size when `max` is negative).
+fn wide_set(d bytes, g Gguf, max int) Set[str]
     mut wide := Set[str]()
     mut experts := List[str]()
     for n in g.names
@@ -572,9 +574,8 @@ fn wide_set(d bytes, g Gguf) Set[str]
     mut total := d.len()
     for n in experts
         t := g.tensors[n]
-        total += (if t.dtype == "IQ4_NL" then (t.nbytes / 18) * 34 else (t.nbytes / gguf_nbytes(t.dtype, 256)) * 210) -
-            t.nbytes
-    if total <= widen_max()
+        total += wide_nbytes(t) - t.nbytes
+    if max < 0 or total <= max
         for n in experts
             wide.add(n)
     wide
@@ -599,49 +600,134 @@ fn widen_max() int
 
 ## The file's bytes and header with the matrices of a format the kernels
 ## lack turned into one they have, value for value: each Q5_0 and IQ4_NL
-## matrix as Q8_0, each TQ2_0 or TQ1_0 one as Q4_0 (bitnet.ail), each IQ3 or
-## IQ1 one as Q6_K (iq.ail, `iq_widens`; IQ3 and IQ1 experts too within
-## `widen_max`, other experts stay as they are: `FMT_Q5_0`, `FMT_IQ4_NL`). With none, or too few to pay for
-## the copy (`widen_pays`), the file stays mapped as it is. Else the header and every tensor are copied into one buffer,
-## each tensor at a multiple of 32 and the Q5_0 ones widened in their place,
-## so the Q5_0 originals are not kept beside their copies: the buffer is the
-## file's size less the Q5_0 bytes plus the Q8_0 ones. The widening runs
-## `WIDEN_BATCH` tensors at a time on the cores, each batch's copies freed
-## once pushed, so the peak is about twice the buffer.
-fn widen_gguf(d bytes, g Gguf)(bytes, Gguf)
-    wide := wide_set(d, g)
+## matrix as Q8_0, each TQ2_0 or TQ1_0 one as Q4_0 (bitnet.ail; experts as
+## Q2_K), each IQ3 or IQ1 one as Q6_K (iq.ail, `iq_widens`; experts of these
+## within `widen_max`, other experts stay as they are: `FMT_Q5_0`,
+## `FMT_IQ4_NL`), and whether the bytes are a file's mapping. With none, or
+## too few to pay for the copy (`widen_pays`), the file stays mapped as it is.
+## Else the header and every tensor go into one buffer (`wide_layout`), each
+## tensor at a multiple of 32 and the widened ones in their place, so the
+## originals are not kept beside their copies. The buffer is in memory, its
+## peak about twice its size; with `AIL_LLM_WIDEN_CACHE` set to a directory
+## it is a file there instead (`widen_to_file`), written a batch at a time
+## and mapped, kept for later loads of the same file, and the experts widen
+## whatever `widen_max` says.
+fn widen_gguf(d bytes, g Gguf, path str)(bytes, Gguf, bool)
+    dir := env.get("AIL_LLM_WIDEN_CACHE") else ""
+    wide := if dir == "" then wide_set(d, g, widen_max()) else wide_set(d, g, -1)
     if not widen_pays(g, wide)
-        return (d, g)
+        return (d, g, path != "")
+    out, total := wide_layout(g, wide)
+    if dir != "" and path != ""
+        if w := widen_to_file(dir, path, d, g, wide, out, total)
+            return (w, out, true)
     order := g.names.sorted(by: |n| g.tensors[n].off)
-    first := g.tensors[order[0]].off
     mut buf := List[u8]()
-    buf.push_bytes(d[0..first])
-    mut out := g
+    buf.reserve(total)
+    buf.push_bytes(d[0..g.tensors[order[0]].off])
     mut i := 0
     while i < order.len()
         e := (i + WIDEN_BATCH).min(order.len())
-        batch := order[i..e]
-        # Only the widening runs in the tasks; the other tensors are pushed
-        # from the mapped file here.
-        parts := [widen_part(d, g.tensors[n], wide.contains(n)) par for n in batch]
-        for k in 0..batch.len()
-            while buf.len() % 32 != 0
-                buf.push(0.to_u8())
-            t := g.tensors[batch[k]]
-            at := buf.len()
-            if wide.contains(batch[k])
-                push_chunked(mut buf, parts[k], 0, parts[k].len())
-            else
-                push_chunked(mut buf, d, t.off, t.off + t.nbytes)
-            dt := if not wide.contains(batch[k]) then t.dtype elif t.dtype.starts_with("TQ") then "Q4_0" elif IQ_AS_Q6.contains(t.dtype) then "Q6_K" else "Q8_0"
-            out.tensors[batch[k]] = TensorInfo(
-                dtype: dt,
-                shape: t.shape,
-                off: at,
-                nbytes: buf.len() - at,
-            )
+        push_batch(mut buf, d, g, wide, out, order[i..e])
         i = e
-    (bytes.from_list(buf), out)
+    (bytes.from_list(buf), out, false)
+
+## The tensors `batch` (in file order) pushed onto `buf` at their places in
+## `out`: the widened ones (`widen_part`, on the cores) and the others from
+## the file.
+fn push_batch(mut buf List[u8], d bytes, g Gguf, wide Set[str], out Gguf, batch List[str])
+    parts := [widen_part(d, g.tensors[n], wide.contains(n)) par for n in batch]
+    for k in 0..batch.len()
+        o := out.tensors[batch[k]]
+        while buf.len() < o.off
+            buf.push(0.to_u8())
+        t := g.tensors[batch[k]]
+        if wide.contains(batch[k])
+            push_chunked(mut buf, parts[k], 0, parts[k].len())
+        else
+            push_chunked(mut buf, d, t.off, t.off + t.nbytes)
+        assert(buf.len() == o.off + o.nbytes)
+
+## `g` with the tensors `wide` widened (their types and sizes from
+## `wide_dtype` and `wide_nbytes`) and every tensor moved to its place in
+## the widened file: file order, each at a multiple of 32 after the header.
+## Also the widened file's size.
+fn wide_layout(g Gguf, wide Set[str])(Gguf, int)
+    order := g.names.sorted(by: |n| g.tensors[n].off)
+    mut out := g
+    mut at := g.tensors[order[0]].off
+    for n in order
+        t := g.tensors[n]
+        while at % 32 != 0
+            at += 1
+        w := wide.contains(n)
+        nb := if w then wide_nbytes(t) else t.nbytes
+        out.tensors[n] = TensorInfo(
+            dtype: if w then wide_dtype(t) else t.dtype,
+            shape: t.shape,
+            off: at,
+            nbytes: nb,
+        )
+        at += nb
+    (out, at)
+
+## The type a `widens` matrix becomes.
+fn wide_dtype(t TensorInfo) str
+    if t.dtype.starts_with("TQ")
+        return if t.shape.len() == 3 then "Q2_K" else "Q4_0"
+    if IQ_AS_Q6.contains(t.dtype)
+        return "Q6_K"
+    "Q8_0"
+
+## The bytes of `widens` matrix `t` widened (`wide_dtype`): 34 a block of
+## 32 as Q8_0, 144 (8 Q4_0 blocks) or 84 (Q2_K) a ternary 256, 210 a Q6_K
+## 256.
+fn wide_nbytes(t TensorInfo) int
+    if t.dtype == "Q5_0"
+        return (t.nbytes / 22) * 34
+    if t.dtype == "IQ4_NL"
+        return (t.nbytes / 18) * 34
+    blocks := t.nbytes / gguf_nbytes(t.dtype, 256)
+    if t.dtype.starts_with("TQ")
+        return blocks * (if t.shape.len() == 3 then 84 else 144)
+    blocks * 210
+
+## The widened file of `path` (`widen_gguf`) in `dir`, mapped: made a batch
+## of tensors at a time (`push_batch`, each appended to a `.part` file that is
+## renamed when whole), or the one a load made before, named by the source
+## file's name, size and time and the widened size. `none` (memory then) when
+## the directory cannot take it.
+fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, total int) bytes?
+    m := fs.metadata(path) else return none
+    base := path.replace("\\", "/").split("/").last() else path
+    f := "{dir}/{base}.w{total}-{m.size}-{m.modified_ms}.wide"
+    if fs.exists(f)
+        v := fs.map(f) else return none
+        if v.len() == total
+            return v
+    if not fs.exists(dir)
+        fs.make_dir(dir) else return none
+    part := "{f}.part"
+    order := g.names.sorted(by: |n| g.tensors[n].off)
+    fs.write_bytes(part, d[0..g.tensors[order[0]].off]) else return none
+    mut at := g.tensors[order[0]].off
+    mut i := 0
+    while i < order.len()
+        e := (i + WIDEN_BATCH).min(order.len())
+        mut buf := List[u8]()
+        # The batch's tensors are pushed at their places less `at`, the
+        # file's length so far.
+        mut sub := out
+        for n in order[i..e]
+            t := out.tensors[n]
+            sub.tensors[n] = TensorInfo(dtype: t.dtype, shape: t.shape, off: t.off - at, nbytes: t.nbytes)
+        push_batch(mut buf, d, g, wide, sub, order[i..e])
+        fs.append_bytes(part, bytes.from_list(buf)) else return none
+        at += buf.len()
+        i = e
+    fs.rename(part, f) else return none
+    v := fs.map(f) else return none
+    if v.len() == total then v else none
 
 ## Whether `widen_gguf` copies the file to widen the tensors `wide`: only
 ## when they hold at least 1/`WIDEN_SHARE` of the tensor bytes. Fewer stay in
@@ -683,10 +769,11 @@ WIDEN_BATCH := 16
 fn widen_part(d bytes, t TensorInfo, wide bool) bytes
     if not wide
         return b""
-    if t.dtype == "TQ2_0"
-        return bytes.from_list(tq_as_q4_0(d, t, FMT_TQ2_0))
-    if t.dtype == "TQ1_0"
-        return bytes.from_list(tq_as_q4_0(d, t, FMT_TQ1_0))
+    if t.dtype.starts_with("TQ")
+        fmt := if t.dtype == "TQ2_0" then FMT_TQ2_0 else FMT_TQ1_0
+        if t.shape.len() == 3
+            return bytes.from_list(tq_as_q2_k(d, t, fmt))
+        return bytes.from_list(tq_as_q4_0(d, t, fmt))
     if IQ_AS_Q6.contains(t.dtype)
         return bytes.from_list(iq_as_q6_k(d, t))
     bytes.from_list(if t.dtype == "IQ4_NL" then iq4_nl_as_q8_0(d, t) else q5_0_as_q8_0(d, t))
@@ -701,9 +788,8 @@ pub fn gguf_arch_ok(arch str) bool
 pub fn load_gguf(path str) Model ! Fail
     d0 := fs.map(path) else return Fail(msg: "cannot map {path}")
     g0 := read_gguf(d0)?
-    d, g := widen_gguf(d0, g0)
-    # `widen_gguf` copies the file into memory where it widens any tensor.
-    mapped := not widen_pays(g0, wide_set(d0, g0))
+    # `widen_gguf` copies the file where it widens any tensor.
+    d, g, mapped := widen_gguf(d0, g0, path)
     arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
     if RWKV_ARCHS.contains(arch)
         return load_rwkv(path, d, g, arch)
@@ -1303,7 +1389,7 @@ pub fn load_gguf(path str) Model ! Fail
     ts["a"] = TensorInfo(dtype: "F32", shape: [3], off: 32, nbytes: 3)
     ts["b"] = TensorInfo(dtype: "Q5_0", shape: [1, 32], off: q5at, nbytes: 22)
     g := Gguf(version: 3, meta: Map[str, GVal](), tensors: ts, names: ["b", "a"])
-    w, wg := widen_gguf(d, g)
+    w, wg, _ := widen_gguf(d, g, "")
     assert_eq(w.len(), 64 + 34)
     assert(w[0..32] == d[0..32])
     assert_eq(wg.tensors["a"].off, 32)
