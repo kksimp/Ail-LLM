@@ -727,6 +727,10 @@ STD_DRAFT_MAX := 15
 DRAFT_TRY := 4
 DRAFT_RETRY := 8
 
+## The draft size tried, once a draft pays, while fewer than two sizes are
+## timed (`DraftPol.est`).
+DRAFT_PROBE := 8
+
 ## How long a draft pays, from what this generation has measured: the time of
 ## a step, the time each further token adds to a pass, and how often a drafted
 ## token was the model's choice.
@@ -738,14 +742,17 @@ struct DraftPol
     more_ns float
     tried int
     hit int
-    ## Draft passes run (the first is not timed: it pays for the pass's
-    ## pipelines) and drafts left unfed since the last one.
+    ## Draft passes run (the first of each size is not timed, `seen`) and
+    ## drafts left unfed since the last one.
     passes int
     skipped int
     ## The time of a pass by its drafted tokens, where one of that size was
     ## timed (0: not yet): batches are not linear in their size (AIL's
     ## matrix-unit product starts at 4 tokens).
     cost List[float]
+    ## The sizes passed once (a tree of `n` drafted nodes as `-n`): the first
+    ## pass of a size is not timed.
+    seen Set[int]
     ## Trees (`AIL_LLM_GPU_TREE`): the mode (`std_tree_mode`); passes where a
     ## second candidate was there and those where its first token was the
     ## model's choice; tree passes run (the first not timed: it pays for the
@@ -767,6 +774,7 @@ fn new_draft_pol() DraftPol
         passes: 0,
         skipped: 0,
         cost: [0.0 for _ in 0..STD_DRAFT_MAX + 1],
+        seen: Set[int](),
         tree: std_tree_mode(),
         b_tried: 0,
         b_hit: 0,
@@ -822,9 +830,7 @@ fn DraftPol.branch_size(self, k int, avail int) int
 fn DraftPol.tree_cost(self, n int) float
     if n < self.tcost.len() and self.tcost[n] > 0.0
         return self.tcost[n]
-    if n < self.cost.len() and self.cost[n] > 0.0
-        return self.cost[n]
-    self.step_ns + self.more_ns * n.to_float()
+    self.est(n)
 
 ## Where a second candidate was there, whether its first token was the
 ## model's choice (whether it was checked or not).
@@ -845,9 +851,10 @@ fn DraftPol.note_tree(mut self, k int, j int, a int, on_branch bool, ns int)
         self.tried += (a + 1).min(k)
         self.hit += a
     self.tpasses += 1
-    if self.tpasses == 1
-        return
     n := k + j
+    if not self.seen.contains(-n)
+        self.seen.add(-n)
+        return
     if n < self.tcost.len()
         self.tcost[n] = if self.tcost[n]
             <= 0.0 then ns.to_float() else 0.75 * self.tcost[n] + 0.25 * ns.to_float()
@@ -878,19 +885,85 @@ fn DraftPol.size(mut self, avail int) int
     for k in 1..top + 1
         pk *= p
         e += pk
-        c := if self.cost[k] > 0.0 then self.cost[k] else self.step_ns + self.more_ns * k.to_float()
-        r := e / c
+        r := e / self.est(k)
         if r > rate
             rate = r
             best = k
     if best > 0
         self.skipped = 0
+        # One size timed says nothing of how a pass grows: a larger one is
+        # tried until it is timed too (`est`).
+        if self.timed() < 2
+            probe := top.min((2 * best).max(DRAFT_PROBE))
+            if probe > best and self.cost[probe] <= 0.0
+                return probe
         return best
     self.skipped += 1
     if self.skipped >= DRAFT_RETRY
         self.skipped = 0
         return avail.min(DRAFT_TRY)
     0
+
+## The sizes of a draft pass timed so far.
+fn DraftPol.timed(self) int
+    mut n := 0
+    for c in self.cost
+        if c > 0.0
+            n += 1
+    n
+
+## The time of a pass of `n` drafted tokens: as measured where one of that
+## size was timed; else the straight line through the sizes timed (least
+## squares, never falling with the size), or with one size timed that time
+## and `more_ns` for each token past it; at least a step. Passes are far from
+## linear in their size from a step (M2, 1.5B `stdh`: a step 10.4 ms, passes
+## of 2, 4 and 8 tokens 33.1, 33.6 and 34.5 ms), so a step and `more_ns` a
+## token would price an untimed long pass at nearly twice what it takes.
+fn DraftPol.est(self, n int) float
+    if n < self.cost.len() and self.cost[n] > 0.0
+        return self.cost[n]
+    mut sx := 0.0
+    mut sy := 0.0
+    mut sxx := 0.0
+    mut sxy := 0.0
+    mut cnt := 0
+    mut last := 0
+    for k in 1..self.cost.len()
+        c := self.cost[k]
+        if c > 0.0
+            x := k.to_float()
+            sx += x
+            sy += c
+            sxx += x * x
+            sxy += x * c
+            cnt += 1
+            last = k
+    if cnt == 0
+        return self.step_ns + self.more_ns * n.to_float()
+    if cnt == 1
+        c1 := self.cost[last]
+        if n < last
+            return c1.min(self.step_ns + self.more_ns * n.to_float()).max(self.step_ns)
+        return c1 + self.more_ns * (n - last).to_float()
+    fc := cnt.to_float()
+    b := ((fc * sxy - sx * sy) / (fc * sxx - sx * sx)).max(0.0)
+    a := (sy - b * sx) / fc
+    (a + b * n.to_float()).max(self.step_ns)
+
+## The measured pass times as stderr's `pass costs:` line gives them: for each
+## size timed, the pass's tokens (the chosen one and the drafted) and its time
+## in 1/100ths of a step, a tree's marked `t` (`2:318 5:325 9t:331`).
+fn DraftPol.costs_text(self) str
+    if self.step_ns <= 0.0
+        return "-"
+    mut out := List[str]()
+    for k in 1..self.cost.len()
+        if self.cost[k] > 0.0
+            out.push("{k + 1}:{(100.0 * self.cost[k] / self.step_ns).round().to_int()}")
+    for n in 1..self.tcost.len()
+        if self.tcost[n] > 0.0
+            out.push("{n + 1}t:{(100.0 * self.tcost[n] / self.step_ns).round().to_int()}")
+    if out.is_empty() then "-" else out.join(" ")
 
 fn DraftPol.note_step(mut self, ns int)
     x := ns.to_float()
@@ -901,11 +974,13 @@ fn DraftPol.note_pass(mut self, k int, a int, ns int)
     self.tried += (a + 1).min(k)
     self.hit += a
     self.passes += 1
-    if self.passes == 1
+    # The first pass of each size is not timed: it pays for that batch
+    # shape's pipelines.
+    if k > STD_DRAFT_MAX or not self.seen.contains(k)
+        self.seen.add(k)
         return
-    if k <= STD_DRAFT_MAX
-        self.cost[k] = if self.cost[k]
-            <= 0.0 then ns.to_float() else 0.75 * self.cost[k] + 0.25 * ns.to_float()
+    self.cost[k] = if self.cost[k]
+        <= 0.0 then ns.to_float() else 0.75 * self.cost[k] + 0.25 * ns.to_float()
     # What each drafted token added to a step; a pass faster than a step still
     # counts a little, so the estimate stays above zero.
     x := ((ns.to_float() - self.step_ns) / k.to_float()).max(0.02 * self.step_ns)
@@ -1550,3 +1625,26 @@ fn oracle_next(ctx List[int]) int
     for n in 5..8
         p.tcost[n] = 30000000.0
     assert_eq(p.branch_size(4, 4), 0)
+
+## An untimed pass size is priced from the sizes timed, not from a step and
+## `more_ns` a token (which put a pass of 8 at 55 ms where the M2 takes 34.5),
+## so longer drafts are chosen where passes barely grow; with one size timed a
+## larger one is tried first.
+@test fn draft_pol_prices_untimed_sizes()
+    mut p := new_draft_pol()
+    p.fixed = -1
+    p.note_step(10400000)
+    p.tried = 100
+    p.hit = 90
+    # The first pass of a size is not timed; the second is.
+    p.note_pass(4, 4, 90000000)
+    assert_eq(p.cost[4], 0.0)
+    p.note_pass(4, 4, 33600000)
+    assert_eq(p.cost[4], 33600000.0)
+    # One size timed: a pass of 8 is tried.
+    assert_eq(p.size(15), DRAFT_PROBE)
+    p.cost[8] = 34500000.0
+    assert(p.est(15) < 37000000.0)
+    assert(p.est(15) > 34500000.0)
+    assert_eq(p.size(15), 15)
+    assert(p.est(1) >= p.step_ns)

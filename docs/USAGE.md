@@ -168,7 +168,12 @@ does, and checks a draft in one batch behind the chosen token (the batched pass 
 after every token): the output is that of a step a token, in fewer weight reads where the
 text repeats. How long a draft may be is decided from the measured times of a step and of a
 pass and from how often drafts held; `--no-lookup` turns drafts off and
-`AIL_LLM_GPU_DRAFT=N` fixes their length (0: none).
+`AIL_LLM_GPU_DRAFT=N` fixes their length (0: none). A size not yet timed is priced by the
+straight line through the sizes timed (passes barely grow with their size: M2, 1.5B, 33.1,
+33.6 and 34.5 ms for 2, 4 and 8 tokens against 10.4 for a step); while only one size is timed
+a draft of 8 is tried, and the first pass of each size is not timed (it builds that batch
+shape's pipelines). stderr's `pass sizes:` and `pass costs:` lines (each size timed, its time
+in 1/100ths of a step, a tree's marked `t`) feed `draftbench`'s columns.
 
 `--gpu-token stdf` and `stdh` are std.gpu.token's float modes (AIL's std.gpu.52): the weights
 dequantised in registers and multiplied with `f32` (`stdf`) or half-precision (`stdh`, groups
