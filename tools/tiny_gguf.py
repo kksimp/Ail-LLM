@@ -26,7 +26,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
             no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False, heads_arr=None,
-            gate_heads=False, kv_arr=None, hd_v=0)
+            gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -110,6 +110,17 @@ SPECS = {
                   probs_b=True, gating=2, swa=8,
                   extra={"attention.sliding_window_pattern": [0, 1, 1, 1, 1, 0], "rope.freq_base_swa": 500.0,
                          "attention.value_scale": 0.707}),
+    # Step 3.5: per-layer query heads (4 on the full layers, 6 on the window ones), window 8 by
+    # the file's pattern, the full layers turning half their 16 features with a shared table of
+    # long-context factors, the window ones all 16 by their own base with none; q and k norms, a
+    # sigmoid gate a head, one dense layer then sigmoid-routed experts with a selection bias and a
+    # shared one, the last layers' SwiGLUs limited to 0.5 (routed) and 0.4 (shared).
+    "step35": dict(layers=6, heads_arr=[4, 6, 6, 6, 4, 6], qk_norm=True, att_gate=True, gate_heads=True,
+                   probs_b=True, gating=2, norm=True, scale=3.0, swa=8, rope=16, rope_freqs=8,
+                   extra={"rope.freq_base": 500000.0, "rope.freq_base_swa": 10000.0,
+                          "attention.sliding_window_pattern": [False, True, True, True, False, True],
+                          "swiglu_clamp_exp": [0.0, 0.0, 0.0, 0.0, 0.5, 0.5],
+                          "swiglu_clamp_shexp": [0.0, 0.0, 0.0, 0.0, 0.0, 0.4]}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -198,6 +209,8 @@ def main():
 
     t("token_embd.weight", vocab, dim, sd=1.0)
     t("output_norm.weight", dim, one=True)
+    if s["rope_freqs"]:
+        w.add_tensor("rope_freqs.weight", (1.0 + 3.0 * np.abs(rng.standard_normal(s["rope_freqs"]))).astype(np.float32))
     if s["norm_bias"]:
         t("output_norm.bias", dim, sd=0.1)
     # A head of large weights, so that the top two logits are far apart.
