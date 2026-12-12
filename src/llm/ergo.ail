@@ -1,0 +1,165 @@
+# Ergo as llama.cpp's `ergo` graph runs it (src/models/ergo.cpp): pre-norm
+# layers with query and key norms, rotation on the window layers only (three
+# of four by default), and post norms after the attention and the MLP whose
+# residuals are scaled per feature (`attn_resid_scale`, `ffn_resid_scale`:
+# the output plus the input times the scale). The leading dense layers are a
+# ReLU-squared MLP with no gate; the rest a mixture of experts of the same
+# kind, each picked expert's output RMS-normed and times its own weight
+# (`ffn_post_exp_norm`, a row an expert) before the router's, plus a shared
+# expert RMS-normed with its own (`ffn_post_shexp_norm`). A token runs alone
+# (`ergo_step`).
+
+pub struct ErgoLayer
+    ares List[float]
+    fres List[float]
+    ## The experts (their `gate` is `up`, unused) and the router; `none` on
+    ## a dense layer.
+    moe Moe?
+    ## Each expert's post norm weight, `dim` numbers an expert.
+    exp_norm List[float]
+    ## The shared expert's up and down; empty for none.
+    sh List[QLin]
+    sh_norm List[float]
+
+pub struct Ergo
+    layers List[ErgoLayer]
+
+## Whether `m` is Ergo.
+fn is_ergo(m Model) bool
+    m.ergo != none
+
+## Feeds token `tok` at position `c.pos` through Ergo and returns the last
+## hidden state (before the final norm).
+fn ergo_step(m Model, er Ergo, mut c Cache, tok int) List[float]
+    pos := c.pos
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    mut x := embed_at(m, tok, pos)
+    for li in 0..m.layers.len()
+        x = ergo_layer(m, er.layers[li], m.layers[li], x, mut c.kv[li], pos, cs, sn)
+    c.pos += 1
+    x
+
+## Layer `l` (Ergo's own parts `el`) on `x`.
+fn ergo_layer(
+    m Model,
+    el ErgoLayer,
+    l Layer,
+    x List[float],
+    mut kv List[ref KvBlock],
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[float]
+    cfg := m.cfg
+    h := pre_norm(m, x, l.ln1, l.ln1b)
+    mut qkv := layer_qkv(m, l, h)
+    mut v := qkv.pop() else []
+    mut k := qkv.pop() else []
+    mut q := qkv.pop() else []
+    lc, ls := layer_rot(m, l, pos, cs, sn)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
+    kv_add1(mut kv, k, v, m)
+    att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
+    mut o := matvec(m.d, l.o, m.bf, att)
+    post_norm_in(m, mut o, l.post1)
+    x2 := [o[i] + x[i] * el.ares[i] for i in 0..cfg.dim]
+    h2 := pre_norm(m, x2, l.ln2, l.ln2b)
+    mut dn := List[float]()
+    if mo := el.moe
+        dn = ergo_moe(m, el, mo, h2)
+    else
+        dn = mlp_one(m, l, h2, x)
+    post_norm_in(m, mut dn, l.post2)
+    [dn[i] + x2[i] * el.fres[i] for i in 0..cfg.dim]
+
+## The square of ReLU of each of `u`.
+fn relu_sq(u List[float]) List[float]
+    [if a > 0.0 then a * a else 0.0 for a in u]
+
+## Ergo's mixture of experts on the MLP's normed input `h`.
+fn ergo_moe(m Model, el ErgoLayer, mo Moe, h List[float]) List[float]
+    dim := m.cfg.dim
+    eps := m.cfg.eps
+    ids, w := moe_pick(mo, router_logits(m, mo.router, h))
+    ups := matvecs(m.d, [expert_up(mo, e) for e in ids], m.bf, h)
+    mut out := [0.0 for _i in 0..dim]
+    for j in 0..ids.len()
+        e := ids[j]
+        y := rms_plain(matvec(m.d, expert_down(mo, e), m.bf, relu_sq(ups[j])), eps)
+        wj := w[j]
+        for i in 0..dim
+            out[i] += y[i] * el.exp_norm[e * dim + i] * wj
+    if el.sh.len() == 2
+        s := rms_plain(matvec(m.d, el.sh[1], m.bf, relu_sq(matvec(m.d, el.sh[0], m.bf, h))), eps)
+        for i in 0..dim
+            out[i] += s[i] * el.sh_norm[i]
+    out
+
+## Ergo's residual scales, experts and their norms, layer by layer.
+fn gload_ergo(d bytes, g Gguf, n_layers int, dim int) Ergo ! Fail
+    mut ls := List[ErgoLayer]()
+    for i in 0..n_layers
+        p := "blk.{i}"
+        mut mo := none
+        mut en := List[float]()
+        mut sh := List[QLin]()
+        mut shn := List[float]()
+        if g.tensors.contains("{p}.ffn_gate_inp.weight")
+            mo = gergo_moe(d, g, p, i, dim)?
+            en = gvec(d, g, "{p}.ffn_post_exp_norm.weight")?
+            if e := mo
+                if en.len() != e.n * dim
+                    return Fail(msg: "{p}.ffn_post_exp_norm.weight: {en.len()} numbers, expected {e.n * dim}")
+            if g.tensors.contains("{p}.ffn_down_shexp.weight")
+                sh = [glin(d, g, "{p}.ffn_up_shexp")?, glin(d, g, "{p}.ffn_down_shexp")?]
+                shn = gvec(d, g, "{p}.ffn_post_shexp_norm.weight")?
+        ls.push(ErgoLayer(
+            ares: gvec(d, g, "{p}.attn_resid_scale.weight")?,
+            fres: gvec(d, g, "{p}.ffn_resid_scale.weight")?,
+            moe: mo,
+            exp_norm: en,
+            sh: sh,
+            sh_norm: shn,
+        ))
+    Ergo(layers: ls)
+
+## Layer `i`'s experts (prefix `p`): up and down only, the up standing in for
+## the gate.
+fn gergo_moe(d bytes, g Gguf, p str, i int, dim int) Moe ! Fail
+    n := meta_int(g, "ergo.expert_count")?
+    used := meta_layer_int(d, g, "ergo.expert_used_count", i)?
+    if used < 1 or used > n
+        return Fail(msg: "{p}: {used} of {n} experts")
+    up := glin(d, g, "{p}.ffn_up_exps")?
+    down := glin(d, g, "{p}.ffn_down_exps")?
+    if up.rows % n != 0
+        return Fail(msg: "{p}.ffn_up_exps: {up.rows} rows for {n} experts")
+    ffn := up.rows / n
+    if down.rows != n * dim or down.cols != ffn
+        return Fail(msg: "{p}.ffn_down_exps: {down.rows} by {down.cols}, expected {n * dim} by {ffn}")
+    up_dt := need(g.tensors, "{p}.ffn_up_exps.weight")?.dtype
+    Moe(
+        n: n,
+        used: used,
+        ffn: ffn,
+        dim: dim,
+        router: grouter(d, g, p, n)?,
+        gate: up,
+        up: up,
+        down: down,
+        gate_dt: up_dt,
+        up_dt: up_dt,
+        down_dt: need(g.tensors, "{p}.ffn_down_exps.weight")?.dtype,
+        gstride: ffn,
+        goff: 0,
+        uoff: 0,
+        gating: moe_gating(g, "ergo")?,
+        norm: moe_norm(g, "ergo"),
+        scale: meta_float(g, "ergo.expert_weights_scale", 0.0),
+        act: MOE_RELU,
+        sel_bias: gvec(d, g, "{p}.exp_probs_b.bias")?,
+        sh: [],
+        sh_inp: [],
+    )
