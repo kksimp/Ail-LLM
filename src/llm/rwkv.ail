@@ -365,6 +365,13 @@ fn rwkv_truncate(mut c Cache, n int)
 ## last hidden state, the cache `toks.len()` positions on. A token gets the
 ## numbers it gets alone.
 fn rwkv_steps(m Model, r Rwkv, mut c Cache, toks List[int]) List[List[float]]
+    rwkv_run(m, r, mut c, toks, false)
+
+## `rwkv_steps`; `long`: a prompt's run of up to `REC_PASS` tokens
+## (`steps_hidden_long`), which keeps only the states `rwkv_reach` can still
+## go back to after it (`rwkv_kept`), and runs RWKV 7's wkv with each head
+## over every token on the pool (`wkv7_run`).
+fn rwkv_run(m Model, r Rwkv, mut c Cache, toks List[int], long bool) List[List[float]]
     dim := m.cfg.dim
     eps := m.cfg.eps
     nt := toks.len()
@@ -373,6 +380,7 @@ fn rwkv_steps(m Model, r Rwkv, mut c Cache, toks List[int]) List[List[float]]
         grec_rwkv_pass(g, c, nt) else err
             unreachable("--gpu-layers: {err.msg}")
     mut xs := [embed_at(m, toks[t], c.pos + t) for t in 0..nt]
+    keep := if long and m.grec == none then rwkv_kept(c.pos, nt) else [true for _t in 0..nt]
     mut vf := List[List[float]]()
     mut states := [List[RwkvLayerState]() for _t in 0..nt]
     for li in 0..r.layers.len()
@@ -383,12 +391,12 @@ fn rwkv_steps(m Model, r Rwkv, mut c Cache, toks List[int]) List[List[float]]
         mut outs := List[List[float]]()
         mut ss := List[List[float]]()
         if r.v7
-            t7 := time_mix7(m, r, l, xa, pa, st.s, vf, li, prev)
+            t7 := time_mix7(m, r, l, xa, pa, st.s, vf, li, prev, keep)
             outs = t7.0
             ss = t7.1
             vf = t7.2
         else
-            t6 := time_mix6(m, r, l, xa, pa, st.s, li, prev)
+            t6 := time_mix6(m, r, l, xa, pa, st.s, li, prev, keep)
             outs = t6.0
             ss = t6.1
         xs = [[xs[t][i] + outs[t][i] for i in 0..dim] for t in 0..nt]
@@ -423,13 +431,32 @@ fn rwkv_steps(m Model, r Rwkv, mut c Cache, toks List[int]) List[List[float]]
         if r.rescale > 0 and (li + 1) % r.rescale == 0
             xs = [[v * 0.5 for v in x] for x in xs]
         for t in 0..nt
-            states[t].push(RwkvLayerState(att: xa[t], ffn: xf[t], s: ss[t]))
+            if keep[t]
+                states[t].push(RwkvLayerState(att: xa[t], ffn: xf[t], s: ss[t]))
+    # Tokens whose states are not kept move the cache on; the window of the
+    # last states (`Cache.rwkv`) starts again after them.
+    mut skipped := false
     for t in 0..nt
         if g := m.grec
             rwkv_push(mut c, grec_rwkv_state(g, states[t], t))
-        else
+        elif keep[t] and (t + RWKV_KEEP + 1 >= nt)
+            if skipped
+                c.rwkv = []
+                skipped = false
             rwkv_push(mut c, ref RwkvState(layers: states[t]))
+        else
+            # As `rwkv_push` past the window: only a checkpoint is kept.
+            c.pos += 1
+            if c.pos % RWKV_EVERY == 0
+                c.rwkv_cp.push(ref RwkvState(layers: states[t]))
+            skipped = true
     xs
+
+## Which of the next `nt` tokens fed at position `pos` keep their states in
+## a long run: the last `RWKV_KEEP + 1` (the cache's window) and those after
+## which a checkpoint falls (`RWKV_EVERY`).
+fn rwkv_kept(pos int, nt int) List[bool]
+    [t + RWKV_KEEP + 1 >= nt or (pos + t + 1) % RWKV_EVERY == 0 for t in 0..nt]
 
 ## `q` times each of `xs`: one product alone, or all of them reading the
 ## matrix once (`matvecs_k`, the same numbers a token).
@@ -465,7 +492,16 @@ fn lmv(m Model, lo Lora, x List[float]) List[float]
         return [xr.dot(lo.f[r * q.cols..(r + 1) * q.cols]) for r in 0..q.rows]
     if q.rows * q.cols > LORA_MAX or not (q.fmt == FMT_F16 or q.fmt == FMT_F32)
         return matvec(m.d, q, m.bf, x)
-    [dq_dot(m.d, q, xr, r) for r in 0..q.rows]
+    lmv_small(m.d, lo, xr)
+
+## `lmv` of a LoRA it runs on one task (floats in `lo.f`, or a small F16 or
+## F32 matrix), its input `xr` already rounded as `lmv` rounds it
+## (`llama_in`).
+fn lmv_small(d bytes, lo Lora, xr List[float]) List[float]
+    q := lo.q
+    if not lo.f.is_empty()
+        return [xr.dot(lo.f[r * q.cols..(r + 1) * q.cols]) for r in 0..q.rows]
+    [dq_dot(d, q, xr, r) for r in 0..q.rows]
 
 ## The largest LoRA product `lmv` runs on one task.
 LORA_MAX := 1048576
@@ -515,6 +551,7 @@ fn time_mix7(
     vf List[List[float]],
     li int,
     prev RwkvState,
+    keep List[bool],
 )(List[List[float]], List[List[float]], List[List[float]])
     dim := m.cfg.dim
     nt := xa.len()
@@ -582,6 +619,17 @@ fn time_mix7(
         wy = grec_wkv(gr, li, prev, ins, nt, true, false) else err
             unreachable("--gpu-layers: {err.msg}")
         ss = [List[float]() for _t in 0..nt]
+    elif nt > 1
+        # Each head over every token on the pool, its state in place.
+        heads := [wkv7_run(s0, rq, ws, ks, vs, kks, aas, keep, h, n) par for h in 0..r.nh]
+        mut k := 0
+        for t in 0..nt
+            wy.push([hd.o[t] for hd in heads].flatten())
+            if keep[t]
+                ss.push([hd.sts[k] for hd in heads].flatten())
+                k += 1
+            else
+                ss.push([])
     else
         mut s := s0
         for t in 0..nt
@@ -658,6 +706,58 @@ fn wkv7_head(
         out.push(y)
     (out, s)
 
+## A head of `wkv7_run`: its outputs a token, and its state after each
+## token `keep` names.
+struct WkvHead
+    o List[List[float]]
+    sts List[List[float]]
+
+## `wkv7_head` of head `h` for every token of a run in order, from the
+## state `s0`: the head's state in one list changed in place, each number
+## computed as `wkv7_head` computes it.
+fn wkv7_run(
+    s0 List[float],
+    rq List[List[float]],
+    ws List[List[float]],
+    ks List[List[float]],
+    vs List[List[float]],
+    kks List[List[float]],
+    aas List[List[float]],
+    keep List[bool],
+    h int,
+    n int,
+) WkvHead
+    base := h * n
+    sb := h * n * n
+    mut s := s0[sb..sb + n * n]
+    mut os := List[List[float]]()
+    mut sts := List[List[float]]()
+    for t in 0..rq.len()
+        r := rq[t]
+        w := ws[t]
+        k := ks[t]
+        v := vs[t]
+        kk := kks[t]
+        a := aas[t]
+        mut out := List[float]()
+        out.reserve(n)
+        for i in 0..n
+            row := i * n
+            mut sa := 0.0
+            for j in 0..n
+                sa += -kk[base + j] * s[row + j]
+            vi := v[base + i]
+            mut y := 0.0
+            for j in 0..n
+                e := s[row + j] * w[base + j] + vi * k[base + j] + sa * (kk[base + j] * a[base + j])
+                s[row + j] = e
+                y += e * r[base + j]
+            out.push(y)
+        os.push(out)
+        if keep[t]
+            sts.push(s)
+    WkvHead(o: os, sts: sts)
+
 ## RWKV 6's time mix (`build_rwkv6_time_mix`) of tokens as `time_mix7`'s:
 ## each token's output and wkv state after it. The products run in five
 ## stages (`rprods`): the shift's LoRA's two matrices, the receptance, key,
@@ -671,6 +771,7 @@ fn time_mix6(
     s0 List[float],
     li int,
     prev RwkvState,
+    keep List[bool],
 )(List[List[float]], List[List[float]])
     dim := m.cfg.dim
     nt := xa.len()
@@ -727,7 +828,7 @@ fn time_mix6(
             ]
             wy.push([hd.0 for hd in heads].flatten())
             s = [hd.1 for hd in heads].flatten()
-            ss.push(s)
+            ss.push(if keep[t] then s else [])
     mut ys := List[List[float]]()
     for t in 0..nt
         y := rwkv_group_norm(wy[t], r, l.gn, l.gnb)

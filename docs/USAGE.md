@@ -724,7 +724,9 @@ off) `w` and the fused region are the default (`AIL_LLM_TASKS=0`, `AIL_LLM_FUSE=
 them off), else 128-row tasks and no fused region. `AIL_LLM_FUSE_PARTS=1` packs down's
 input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
-tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_TIME_PROMPT=1`
+tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_REC_PASS=N` sets the
+long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
+off). `AIL_LLM_TIME_PROMPT=1`
 prints where the time of a GGUF prompt's blocks went, by stage. `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
@@ -855,6 +857,19 @@ cache keeps the states after each token of its last pass, and marks kept across 
 about log2(n) earlier positions, further apart the further back: one `d` tokens back for
 each `d` from 2^k to 2^(k+1) - 1. What that means:
 
+- A prompt goes in long runs of up to 256 tokens (`steps_hidden_long`, src/llm/model.ail;
+  `AIL_LLM_REC_PASS`): the products read each matrix once a 16-token pass as before, and
+  the scan of each state-space layer, each gated delta net and RWKV's wkv run a run at a
+  time, a part of the heads a task over every token, with the state changed in place and
+  only the states the cache can go back to kept (the run's last few, and its marks or
+  checkpoints). The same numbers as token by token. RWKV's and the gated delta net's
+  states (and LFM2's histories) are cells the cache hands on, not copied each pass: before,
+  every pass copied every layer's history of every position, so Qwen3.5 0.8B decoded 2.4
+  tok/s after a 400-token prompt (14.4 now). Cloud x86-64, 4 cores, `--act 8`, prompts of
+  401 tokens, before and after (llama.cpp CPU, same box, prompt of 400): Falcon-H1 0.5B
+  Q4_K_M 24 -> 44 (444), Granite 4.0 H 350M Q4_K_M 34 -> 67 (750), RWKV7 G1h 1.5B Q4_K_M
+  12 -> 30, Qwen3.5 0.8B Q8_0 15 -> 31. The rest of the gap is mostly the products, as
+  for the plain decoder of the same size (Qwen2.5 0.5B Q4_K_M: 69 against 330).
 - Drafts (`--draft`, the default lookup, a helper) work as for other models: the tokens the
   model did not choose are cut back from those states, and the output is the same.
 - A request whose prompt starts with everything the cache holds feeds only the rest. One
