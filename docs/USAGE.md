@@ -485,7 +485,9 @@ memory as in the file).
 `./run.sh prefixcheck MODEL...` checks a model's files against fresh runs (logits byte for
 byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, an edit
 37 positions back, one token at a time, and `serve --prefix` with a second request that
-shares part of the first.
+shares part of the first. Both sides are the same binary, so a change that alters the
+numbers everywhere still prints "all same": it checks prefix files and state reuse, not
+that a change keeps main's output (compare `--logits` and ids against a main build for that).
 
 The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
 and drafts work on them as on any model: LFM2 keeps each convolution's input of
@@ -705,7 +707,8 @@ form fast (2026-12-12, tables above); it stays the default for heads that `q8_0`
 By default the inputs of every 4-bit layer are rounded to 22-bit integers, which keeps the
 output on the reference's numbers. `--act 8` (also `serve ... --act 8`) rounds each group
 of 64 inputs to `i8` by its largest magnitude instead. One token is then one lane of AIL's
-`block_u4i8` kernel instead of three, in decode and in prefill.
+`block_u4i8` kernel instead of three, in decode and in prefill. That covers every layer's
+matrices, the state-space layers' (Mamba's input, x, time-step and output products) too.
 
 In this mode a prompt block goes through the same integer kernel as a multi-token pass:
 the block is cut into chunks of 16 tokens, each chunk packed once for the matrices that
@@ -931,7 +934,8 @@ planes each, or 16 tokens with `--act 8`. A token gives the same bits in a block
 (`--stepwise`). Decoding stays on the one-row kernels: the block form measured slower there
 on weights that are not in cache.
 
-Q4_1, Q5_1, IQ4_XS, F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q5_0 and IQ4_NL matrices are
+IQ4_XS, F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q4_1 and Q5_1 matrices run on the Q4_0 and
+Q5_0 kernels from a copy made at load, plus a table of each block's offset (`AIL_LLM_Q41=rows`: dequantized rows); Q5_0 and IQ4_NL matrices are
 widened to Q8_0 at load, value for value (an IQ4_NL nibble indexes `kvalues_iq4nl`, whose
 values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and MXFP4
 experts (3-D) run in place on AIL's block sums (`qmoe_rows`, below), IQ4_NL experts by dequantized rows in place.
