@@ -434,11 +434,16 @@ shares part of the first.
 The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
 and drafts work on them as on any model: LFM2 keeps each convolution's input of
 every position (a cut drops the later ones), Qwen3-Next the inputs of every position and a
-copy of each layer's state every 32 positions; a cut goes back to the copy at or before it
-and the next token replays the rest, so the numbers are those of a run that never rewound.
-The history costs memory beside the KV cache: 8 bytes a channel and position for each
-convolution layer (80 KiB a token on LFM2-350M, against 12 KiB of half-precision keys and
-values), and for Qwen3-Next 8 bytes a channel and position plus the copies of the state.
+few copies of each layer's state: at multiples of 32 positions, one for each power-of-two
+span back (about log2(n / 32) copies, as the state-space marks); a cut goes back to the copy
+at or before it and the next token replays the rest (at most about twice what was cut, plus
+32), so the numbers are those of a run that never rewound. The history costs memory beside
+the KV cache: 8 bytes a channel and position for each convolution layer (80 KiB a token on
+LFM2-350M, against 12 KiB of half-precision keys and values), and for Qwen3-Next 8 bytes a
+channel and position plus the copies of the state (Qwen3.5 0.8B: 2 MB a layer a copy; a
+2000-token prompt peaked at 5.8 GB with a copy every 32 positions, 3.5 GB now; 64 tokens
+after it with the default drafts, whose cuts each copied the list of copies, went past 13.6
+GB and were killed on a 16 GB box, and now decode at 21 tok/s in the same 3.5 GB).
 
 A fresh run and a run from a file give the same bits, and so does a file made on another
 machine: `./run.sh samebits` checks the file's own hash and the logits after loading it.
