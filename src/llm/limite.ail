@@ -1,0 +1,171 @@
+# Limite's decoders as llama.cpp's `limite` graph runs them
+# (src/models/limite.cpp): RMSNorms without weights (the embedding's too),
+# values plus a gated row of `value_embd` (one gate a key and value head),
+# q and k normed then rotated on the window layers only, exclusive self
+# attention (XSA: each head's output less its projection on the token's own
+# value, times `attn_xsa_alpha`), a sigmoid output gate a head, learned
+# residual scales and dense cross-layer connections (MUDD: from the inputs
+# of the layers `mudd.tap_indices` names, a mix for the attention's input
+# and one for the residual, weighed by a small GELU MLP of the layer's
+# input). A token runs alone (`lim_step`); the logits go through the
+# sigmoid cap (`Config.sig_cap`).
+
+pub struct LimLayer
+    ## `attn_ve_gate`: a gate a key and value head on `value_embd`'s row.
+    ve_gate QLin?
+    ## `attn_gate`: a sigmoid gate a head on the attention's output.
+    gate QLin?
+    ## `attn_xsa_alpha`, a number a head; empty for no XSA.
+    xsa List[float]
+    ares float
+    fres float
+    ## The layers whose inputs MUDD mixes; empty for none.
+    taps List[int]
+    mudd_down QLin?
+    mudd_up QLin?
+
+pub struct Lim
+    layers List[LimLayer]
+    ve QLin
+    xsa_eps float
+
+## Whether `m` is Limite.
+fn is_lim(m Model) bool
+    m.lim != none
+
+## `x / max(|x|, eps)` (ggml's `l2_norm`).
+fn l2_unit(x List[float], eps float) List[float]
+    mut ss := 0.0
+    for v in x
+        ss += v * v
+    k := 1.0 / ss.sqrt().max(eps)
+    [v * k for v in x]
+
+## The sum of `w[j] * hs[taps[j]]` over the taps.
+fn mudd_mix(hs List[List[float]], taps List[int], w List[float], off int) List[float]
+    mut out := [0.0 for _v in hs[0]]
+    for j in 0..taps.len()
+        h := hs[taps[j]]
+        for i in 0..out.len()
+            out[i] += h[i] * w[off + j]
+    out
+
+## Feeds token `tok` at position `c.pos` through Limite and returns its last
+## hidden state.
+fn lim_step(m Model, lm Lim, mut c Cache, tok int) List[float]
+    cfg := m.cfg
+    dim := cfg.dim
+    eps := cfg.eps
+    hd := cfg.hd
+    nh := cfg.n_heads
+    nkv := cfg.n_kv
+    pos := c.pos
+    p := pos.to_float()
+    cs := [(p * f).cos() for f in m.inv_freq]
+    sn := [(p * f).sin() for f in m.inv_freq]
+    ve := dequant_row(m.d, lm.ve, m.bf, tok)
+    mut x := rms_plain(embed_row(m, tok), eps)
+    mut hist := List[List[float]]()
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        ll := lm.layers[li]
+        hist.push(x)
+        mut cur := x
+        mut resid := x
+        if not ll.taps.is_empty()
+            dn := ll.mudd_down else unreachable("mudd_down")
+            up := ll.mudd_up else unreachable("mudd_up")
+            hw := [gelu_erf(v) for v in matvec(m.d, dn, m.bf, rms_plain(x, eps))]
+            # `glin` reads `mudd_up.bias` with the matrix: the product adds it.
+            w := matvec(m.d, up, m.bf, hw)
+            cur = mudd_mix(hist, ll.taps, w, 0)
+            resid = mudd_mix(hist, ll.taps, w, ll.taps.len())
+        a := rms_plain(cur, eps)
+        qkv := matvecs(m.d, [l.q, l.k, l.v], m.bf, a)
+        mut v := qkv[2]
+        if vg := ll.ve_gate
+            gt := matvec(m.d, vg, m.bf, a)
+            for h in 0..nkv
+                s := sigmoid(gt[h])
+                for i in 0..hd
+                    v[h * hd + i] += ve[h * hd + i] * s
+        mut q := heads_norm(qkv[0], nh, hd, [], eps)
+        mut k := heads_norm(qkv[1], nkv, hd, [], eps)
+        if l.rope
+            rope_qk(cfg, mut q, nh, cs, sn)
+            rope_qk(cfg, mut k, nkv, cs, sn)
+        if m.kv_i8
+            i8_push_all(mut c.kv[li], [k], [v], nkv, hd, m.kv8)
+        else
+            kv_push(mut c.kv[li], k, v, nkv * hd, m.kv_f16)
+        mut att := attention_ao(q, c.kv[li], pos + 1, nh, nkv, hd, att_opt(cfg, l, pos + 1))
+        if not ll.xsa.is_empty()
+            rep := nh / nkv
+            for h in 0..nh
+                vn := l2_unit(v[(h / rep) * hd..(h / rep + 1) * hd], lm.xsa_eps)
+                mut dot := 0.0
+                for i in 0..hd
+                    dot += att[h * hd + i] * vn[i]
+                pr := dot * ll.xsa[h]
+                for i in 0..hd
+                    att[h * hd + i] -= vn[i] * pr
+        if gq := ll.gate
+            gt := matvec(m.d, gq, m.bf, a)
+            for h in 0..nh
+                s := sigmoid(gt[h])
+                for i in 0..hd
+                    att[h * hd + i] *= s
+        o := matvec(m.d, l.o, m.bf, att)
+        ao := [resid[i] * ll.ares + o[i] for i in 0..dim]
+        gu := matvecs(m.d, [l.gate, l.up], m.bf, rms_plain(ao, eps))
+        dn2 := matvec(m.d, l.down, m.bf, gu[0].silu_mul(gu[1], 0, gu[0].len()))
+        x = [ao[i] * ll.fres + dn2[i] for i in 0..dim]
+    c.pos += 1
+    x
+
+## GELU in its erf form (ggml's `gelu_erf`).
+fn gelu_erf(x float) float
+    0.5 * x * (1.0 + (x * 0.7071067811865476).erf())
+
+## Limite's own tensors of a GGUF file (`load_gguf` reads the rest as for
+## other models).
+fn gload_lim(d bytes, g Gguf, n_layers int) Lim ! Fail
+    nt := if v := g.meta.get("limite.mudd.tap_count") then v.i else 0
+    idx := if v := g.meta.get("limite.mudd.tap_indices") then gguf_ints(d, v)? else List[int]()
+    mut ls := List[LimLayer]()
+    for i in 0..n_layers
+        p := "blk.{i}"
+        mut taps := List[int]()
+        if nt > 0 and idx.len() >= (i + 1) * nt and idx[i * nt] >= 0
+            taps = idx[i * nt..(i + 1) * nt]
+            if taps.any(|t| t < 0 or t > i)
+                return Fail(msg: "limite: layer {i}'s MUDD taps {taps} are out of range")
+        mudd := not taps.is_empty()
+        ls.push(LimLayer(
+            ve_gate: if g.tensors.contains("{p}.attn_ve_gate.weight") then glin(
+                d,
+                g,
+                "{p}.attn_ve_gate",
+            )? else none,
+            gate: if g.tensors.contains("{p}.attn_gate.weight") then glin(
+                d,
+                g,
+                "{p}.attn_gate",
+            )? else none,
+            xsa: gvec_opt(d, g, "{p}.attn_xsa_alpha.weight")?,
+            ares: gvec(d, g, "{p}.attn_resid_scale.weight")?[0],
+            fres: gvec(d, g, "{p}.ffn_resid_scale.weight")?[0],
+            taps: taps,
+            mudd_down: if mudd then glin(d, g, "{p}.mudd_down")? else none,
+            mudd_up: if mudd then glin(d, g, "{p}.mudd_up")? else none,
+        ))
+    Lim(
+        layers: ls,
+        ve: glin(d, g, "value_embd")?,
+        xsa_eps: meta_float(g, "limite.attention.xsa_epsilon", 0.0),
+    )
+
+## `l2_unit` divides by the norm, or by `eps` when the norm is below it.
+@test fn l2_unit_floors_the_norm()
+    assert_eq(l2_unit([0.0, 2.0, 0.0], 1e-4), [0.0, 1.0, 0.0])
+    assert_eq(l2_unit([0.0, 0.0], 1e-4), [0.0, 0.0])
