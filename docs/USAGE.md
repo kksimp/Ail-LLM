@@ -67,7 +67,8 @@ then the fold of each row in binary64 with the CPU's expression: on the device (
 CPU from the integer sums read back for the K formats in the exact mode and Q6_K and Q3_K. So
 the hidden states and logits are the CPU's bit for bit, in both activation modes. IQ4_NL, IQ4_XS,
 Q5_0 and the ternary TQ formats run there too, as the Q8_0 or Q4_0 they are widened to at
-load, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M as the Q6_K they are widened to. F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
+load, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M as the Q6_K they are widened to with `AIL_LLM_WIDEN=1`
+(the CPU runs them in place on AIL's I-quant kernels otherwise). F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
 this program's own (`FL_MSL`): each row is AIL's `dot` (and `dot_f16_le`), the CPU's product of
 those formats, in software binary64 on the device, its 16 partial sums, their halvings and the
 last columns in the CPU's order, each weight widened exactly from its bits. Q4_1, Q5_1 and MXFP4
