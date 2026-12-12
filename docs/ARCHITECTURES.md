@@ -26,12 +26,12 @@ TQ2_0 to Q4_0, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M to Q6_K at load, value for va
 a time; kksimp/ail#2270); F32, F16, BF16, Q4_1 and Q5_1 experts by dequantized rows (IQ4_NL
 experts widen to Q8_0 and IQ4_XS matrices and experts take the Q8_0 copy below, experts within
 `AIL_LLM_WIDEN_MAX`),
-and IQ2_XXS, IQ2_XS and IQ2_S matrices on AIL's Q8_0 block sums: each keeps a Q8_0 copy
-of its signed grid weights (about 1.06 bytes a weight beside the file) and the scales are folded
-in AIL (`src/llm/iq2q8.ail`; `AIL_LLM_IQ2=rows` takes dequantized rows instead). That
-is about half llama.cpp's decode speed; kernels that read IQ2 in place are asked for in kksimp/ail#2583.
-IQ4_XS keeps the same copy (`q` the IQ4_NL value of each nibble, `d * (ls - 32)` the scale of
-each 32). I-quant experts (3-D) widen or take the copy only while the file so widened stays within
+and IQ2_XXS, IQ2_XS and IQ2_S matrices and experts on AIL's `rows_iq2_*` kernels, read in place
+(`src/llm/iq2k.ail`). The Q8_0 copy
+(`src/llm/iqq8.ail`) holds each weight's `q` as Q8_0 blocks (about 1.06 bytes a weight beside the
+file) and its scales, folded in AIL: IQ3 and IQ1 `q` with their Q6_K scales, IQ4_XS `q` the IQ4_NL
+value of each nibble and `d * (ls - 32)` the scale of each 32 (`AIL_LLM_IQ2=rows` keeps dequantized
+rows instead). IQ3, IQ1 and IQ4 experts (3-D) widen or take the copy only while the file so widened stays within
 `AIL_LLM_WIDEN_MAX` MiB (4096 by default; the load's peak is about twice that), IQ3 and IQ1 ones
 to Q6_K first; past it they stay dequantized rows. Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited

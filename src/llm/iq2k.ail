@@ -1,0 +1,97 @@
+# IQ2_XXS, IQ2_XS and IQ2_S products on AIL's `rows_iq2_xxs`, `rows_iq2_xs`
+# and `rows_iq2_s` (type.bytes.73 of AIL, kksimp/ail#2583), matrices and a
+# mixture's experts alike: the weights read in place, each super-block's
+# exact integer sum against the inputs (`gpack` with one scale a group of
+# 256: one `i8` plane in the 8-bit mode, `--act 8`, three digit planes
+# otherwise) and the fold `acc = acc + sx * (d * 0.125 * v)` in one call,
+# one row at a time in an AVX2 or `sdot` kernel. Nothing is kept beside the
+# file, and no setting reads the environment, so the experts' parallel
+# loops take it too.
+
+## Whether `fmt` is IQ2_XXS, IQ2_XS or IQ2_S.
+fn is_iq2(fmt int) bool
+    fmt == FMT_IQ2_XXS or fmt == FMT_IQ2_XS or fmt == FMT_IQ2_S
+
+## Whether `m` runs on `rows_iq2_*`.
+fn iq2_kernel(m QLin) bool
+    is_iq2(m.fmt) and m.cols % 256 == 0
+
+## The inputs of a product of `m` (`x` as it sees it): one scale a super-block of 256, no correction (the IQ2 weights
+## have no offset).
+fn iq2_pack(x List[float], m QLin) GPack
+    gpack_par(x, iq2_as_q8(m))
+
+## `iq2_pack` on this thread (inside a parallel loop: a mixture's experts).
+fn iq2_pack_seq(x List[float], m QLin) GPack
+    gpack(x, iq2_as_q8(m))
+
+## `m` as its inputs are packed: as for Q8_0, one scale a group of 256.
+fn iq2_as_q8(m QLin) QLin
+    mut mq := m
+    mq.fmt = FMT_Q8_0
+    mq.group = Q4K_GROUP
+    mq.llr = false
+    mq.aux = []
+    mq
+
+## `m` times `x0`, its rows in parallel parts; each row plus its bias.
+fn iq2_matvec(d bytes, m QLin, x0 List[float]) List[float]
+    p := iq2_pack(llama_in(x0, m), m)
+    step := 64
+    n := (m.rows + step - 1) / step
+    [iq2_rows(d, m, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n].flatten()
+
+## Rows `r0` to `r1 - 1` of `iq2_matvec`.
+fn iq2_rows(d bytes, m QLin, p GPack, r0 int, r1 int) List[float]
+    nb := m.cols / 256
+    w := m.woff
+    e := w + m.rows * nb * iq_block_bytes(m.fmt)
+    mut ys := List[float]()
+    if m.fmt == FMT_IQ2_XXS
+        ys.rows_iq2_xxs(d[w..e], p.xr, p.sx, [], nb, r0, r1)
+    elif m.fmt == FMT_IQ2_XS
+        ys.rows_iq2_xs(d[w..e], p.xr, p.sx, [], nb, r0, r1)
+    else
+        ys.rows_iq2_s(d[w..e], p.xr, p.sx, [], nb, r0, r1)
+    if m.bias.is_empty()
+        return ys
+    [ys[i] + m.bias[r0 + i] for i in 0..r1 - r0]
+
+@test fn iq2_kernels_match_the_rows()
+    # One row of each IQ2 format from the test blocks, against inputs of
+    # mixed sizes: the products agree with the dequantized row's to the
+    # rounding of the inputs (three digits for a group of 256, as for Q4_K, or
+    # one in the 8-bit mode).
+    for blk in IQ_TEST_BLOCKS
+        fmt := blk.0
+        if not is_iq2(fmt)
+            continue
+        d := bytes.from_hex(blk.1) else b""
+        mut m := QLin(
+            woff: 0,
+            soff: 0,
+            boff: 0,
+            rows: 1,
+            cols: 256,
+            bits: 4,
+            group: GBLOCK,
+            bias: [],
+            accel: false,
+            act8: false,
+            act16: 0,
+            tasks: 0,
+            fmt: fmt,
+            aux: [],
+            llr: false,
+        )
+        x := [((j * 37) % 101 - 50).to_float() / 7.0 for j in 0..256]
+        want := x.dot(iq_row(d, fmt, 0, 256))
+        got := iq2_matvec(d, m, x)[0]
+        wr := iq_row(d, fmt, 0, 256)
+        mut size := 0.0
+        for j in 0..256
+            size += (wr[j] * x[j]).abs()
+        assert(size > 0.0 and (got - want).abs() <= 1e-4 * size)
+        m.act8 = true
+        got8 := iq2_matvec(d, m, x)[0]
+        assert((got8 - want).abs() <= 1e-2 * size and got8 != got)
