@@ -1,0 +1,360 @@
+# The lists a one-token pass writes and drops again, kept on the model
+# (`Model.scr`) and reused from token to token: the rows each task of a
+# product's parallel loop pushes, and the MLP's gate and up rows. A token
+# then allocates its results (each product's output, the packed inputs)
+# and not the parts in between, so it allocates about a tenth of the bytes
+# and the collector runs that much less often.
+#
+# Every row, activation and packed byte comes from the same kernel calls,
+# over the same rows, in the same order as `products_1`, `gmlp` and
+# `mlp_fused`, so the logits keep their bits. The lists belong to one pass at
+# a time: the step of a model (`layer_fwd`, the MLP, the head) runs on one
+# thread and its parallel loops hand each task its own `TaskBuf`. A model that
+# runs on another task (`helper_task`) loads its own model and so its own
+# scratch.
+#
+# A list read through a `ref` and given to a function is copied (the
+# function sees a value), so the functions here take the `ref` and read its
+# lists in place, and give them only to the runtime's methods.
+
+## One task's lists: `ys` its rows of a product, `g` and `u` its rows of the
+## MLP's gate and up (`g` then its SwiGLU in place).
+struct TaskBuf
+    ys List[float]
+    g List[float]
+    u List[float]
+
+## The scratch of a model (`Model.scr`): a `TaskBuf` for each task of the
+## widest parallel loop so far, and `a`, the MLP's activations gathered for
+## down's packing (`mlp_fused_s`).
+pub struct Scratch
+    bufs List[ref TaskBuf]
+    a List[float]
+
+pub fn new_scratch() ref Scratch
+    ref Scratch(bufs: [], a: [])
+
+## The first `n` task lists of `sc`, made where there are fewer.
+fn scr_bufs(sc ref Scratch, n int) List[ref TaskBuf]
+    while sc.bufs.len() < n
+        sc.bufs.push(ref TaskBuf(ys: [], g: [], u: []))
+    sc.bufs
+
+## `stack_rows` into `b.ys`: rows `a` to `e - 1` of `ms` stacked times `p`.
+## Gives the number of rows.
+fn stack_rows_s(
+    b ref TaskBuf,
+    d bytes,
+    ms List[QLin],
+    bf List[float],
+    a int,
+    e int,
+    p Packed,
+    xs List[float],
+) int
+    b.ys.clear()
+    stack_into(mut b.ys, d, ms, bf, a, e, p, xs)
+    b.ys.len()
+
+## `gstack_rows` into `b.ys`: matrix `i` against `ps[i]`.
+fn gstack_rows_s(b ref TaskBuf, d bytes, ms List[QLin], bf List[float], a int, e int, ps List[GPack]) int
+    b.ys.clear()
+    mut base := 0
+    for i in 0..ms.len()
+        m := ms[i]
+        lo := a.max(base) - base
+        hi := e.min(base + m.rows) - base
+        if lo < hi
+            gfmt_rows(mut b.ys, d, m, bf, lo, hi, ps[i])
+        base += m.rows
+    b.ys.len()
+
+## `products_1` into the scratch: task `i` of `total / rs` pushes rows from
+## `i * rs` into `sc.bufs[i].ys`. Gives `rs`.
+fn products_s(
+    sc ref Scratch,
+    d bytes,
+    ms List[QLin],
+    bf List[float],
+    p Packed,
+    xs List[float],
+    total int,
+) int
+    rs := task_rows(ms[0], total)
+    steps := (total + rs - 1) / rs
+    bs := scr_bufs(sc, steps)
+    _ := [stack_rows_s(bs[i], d, ms, bf, i * rs, total.min((i + 1) * rs), p, xs) par for i in 0..steps]
+    rs
+
+## Rows `base` to `base + n - 1` of the parts in the scratch (`rs` rows each),
+## plus `bias` when it is not empty: `part_rows` of one token.
+fn gather_rows(sc ref Scratch, rs int, base int, n int, bias List[float]) List[float]
+    mut y := List[float]()
+    y.reserve(n)
+    mut r := base
+    while r < base + n
+        pi := r / rs
+        e := (base + n).min((pi + 1) * rs)
+        b := sc.bufs[pi]
+        mut i := r - pi * rs
+        if bias.is_empty() and i == 0 and e - r == b.ys.len()
+            y.extend(b.ys)
+        elif bias.is_empty()
+            for _r in r..e
+                y.push(b.ys[i])
+                i += 1
+        else
+            for k in r - base..e - base
+                y.push(b.ys[i] + bias[k])
+                i += 1
+        r = e
+    y
+
+## `split_1` of the parts in the scratch.
+fn split_s(sc ref Scratch, rs int, ms List[QLin]) List[List[float]]
+    mut outs := List[List[float]]()
+    mut base := 0
+    for m in ms
+        outs.push(gather_rows(sc, rs, base, m.rows, m.bias))
+        base += m.rows
+    outs
+
+## Whether `matvec_s` and `matvecs_s` take `ms` the scratch's way: the
+## CPU's integer kernels (not `--accel`, a device's products or the float
+## formats of `dq_matvec`).
+fn scr_ok(ms List[QLin]) bool
+    m0 := ms[0]
+    not ms.any(|m| m.dv != none or is_dq(m.fmt))
+        and not (m0.accel and ms.any(|m| m.rows >= ACCEL_MIN))
+
+## `matvec` with its parts in the scratch: the same numbers.
+pub fn matvec_s(sc ref Scratch, d bytes, m QLin, bf List[float], x List[float]) List[float]
+    ms := [m]
+    if not scr_ok(ms)
+        return matvec(d, m, bf, x)
+    xs := if m.fmt == FMT_MLX then group_sums(x, m.group) else []
+    rs := products_s(sc, d, ms, bf, pack(x, m), xs, m.rows)
+    gather_rows(sc, rs, 0, m.rows, m.bias)
+
+## `matvecs` with its parts in the scratch: the same numbers.
+pub fn matvecs_s(sc ref Scratch, d bytes, ms List[QLin], bf List[float], x List[float]) List[List[float]]
+    if not scr_ok(ms)
+        return matvecs(d, ms, bf, x)
+    m0 := ms[0]
+    if ms.len() > 1 and ms.any(|m| m.fmt != m0.fmt)
+        if ms.all(|m| m.fmt != FMT_MLX)
+            return gmixed_s(sc, d, ms, bf, x)
+        return matvecs(d, ms, bf, x)
+    xs := if m0.fmt == FMT_MLX then group_sums(x, m0.group) else []
+    mut total := 0
+    for m in ms
+        total += m.rows
+    rs := products_s(sc, d, ms, bf, pack(x, m0), xs, total)
+    split_s(sc, rs, ms)
+
+## `gmixed_matvecs` with its parts in the scratch.
+fn gmixed_s(sc ref Scratch, d bytes, ms List[QLin], bf List[float], x List[float]) List[List[float]]
+    mut ps := List[GPack]()
+    for i in 0..ms.len()
+        mut j := 0
+        while j < i and not same_gpack(ms[j], ms[i])
+            j += 1
+        if j < i
+            ps.push(ps[j])
+        else
+            ps.push(pack(x, ms[i]).pg)
+    mut total := 0
+    for m in ms
+        total += m.rows
+    rs := task_rows(ms[0], total)
+    steps := (total + rs - 1) / rs
+    bs := scr_bufs(sc, steps)
+    _ := [gstack_rows_s(bs[i], d, ms, bf, i * rs, total.min((i + 1) * rs), ps) par for i in 0..steps]
+    split_s(sc, rs, ms)
+
+## SwiGLU of the task's `n` gate and up rows into `b.g`, by the expression of
+## `silu_mul` (type.bytes.39): the same numbers, with no new list.
+fn silu_in(b ref TaskBuf, n int)
+    for i in 0..n
+        b.g[i] = b.g[i] / (1.0 + (-b.g[i]).exp()) * b.u[i]
+
+## The task's activations `b.g` packed for down as `gmlp_part` packs them.
+fn gpack_g(b ref TaskBuf, dn QLin) PackPart
+    if is_q6f(dn)
+        if pack_std()
+            mut t := List[float]()
+            raw := t.pack_i8_rows(b.g, 256, 0.0)
+            return PackPart(a: [], b: [], c: [], raw: raw, sx: t[0..t.len() / 2], cx: [])
+        return q6f_loop([v for v in b.g], 0, b.g.len())
+    if gpack_rows(dn)
+        mut t := List[float]()
+        raw := t.pack_i8_rows(b.g, dn.group, gmid(dn.fmt))
+        ng := t.len() / 2
+        return PackPart(a: [], b: [], c: [], raw: raw, sx: t[0..ng], cx: t[ng..2 * ng])
+    gpack_loop([v for v in b.g], dn, 0, b.g.len())
+
+## `gmlp_part` with the gate and up rows in `b`.
+fn gmlp_part_s(
+    b ref TaskBuf,
+    d bytes,
+    bf List[float],
+    gate QLin,
+    up QLin,
+    dn QLin,
+    p GPack,
+    r0 int,
+    r1 int,
+) PackPart
+    b.g.clear()
+    b.u.clear()
+    gfmt_rows(mut b.g, d, gate, bf, r0, r1, p)
+    gfmt_rows(mut b.u, d, up, bf, r0, r1, p)
+    silu_in(b, r1 - r0)
+    gpack_g(b, dn)
+
+## `gmlp` with its rows in the scratch: the same numbers.
+fn gmlp_s(sc ref Scratch, d bytes, bf List[float], gate QLin, up QLin, dn QLin, h List[float]) List[float]
+    # The packing kept whole: taking its field `pg` out would copy it.
+    pk := pack(h, gate)
+    ffn := gate.rows
+    rs := ((task_rows(gate, 2 * ffn) / 2 + 255) / 256 * 256).max(256)
+    steps := (ffn + rs - 1) / rs
+    bs := scr_bufs(sc, steps)
+    parts := [
+        gmlp_part_s(bs[i], d, bf, gate, up, dn, pk.pg, i * rs, ffn.min((i + 1) * rs)) par
+        for i in 0..steps
+    ]
+    pd := if is_q6f(dn) then q6f_join(ffn, parts) else gpack_join(ffn, dn, parts)
+    no8 := PackedX(pk: [], sx: [])
+    no4 := Planes(xt: b"", raw: b"", sx: [], planes: 0, cx: [], xp: [])
+    ds := [dn]
+    rd := products_s(sc, d, ds, bf, Packed(p8: no8, p4: no4, pg: pd), [], dn.rows)
+    gather_rows(sc, rd, 0, dn.rows, dn.bias)
+
+## The rows of `parts` in order, each list handed over (`pop`), not copied as
+## `flatten` copies a list of lists. `parts` is left empty.
+fn join_rows(mut parts List[List[List[float]]]) List[List[float]]
+    mut n := 0
+    for p in parts
+        n += p.len()
+    take_rows(mut parts, parts.len(), n)
+
+## The rows of the first `k` of `parts` (`n` rows in all), handed over; those
+## parts leave `parts`, which keeps the rest in order.
+fn take_rows(mut parts List[List[List[float]]], k int, n int) List[List[float]]
+    mut out := List[List[float]]()
+    out.reserve(n)
+    parts.reverse()
+    for _i in 0..k
+        mut p := parts.pop() else []
+        p.reverse()
+        while p.len() > 0
+            out.push(p.pop() else [])
+    parts.reverse()
+    out
+
+## `mlp_part`'s gate and up rows `r0` to `r1 - 1` into `b`, and their SwiGLU
+## in `b.g`.
+fn mlp_part_s(
+    b ref TaskBuf,
+    d bytes,
+    gs List[QLin],
+    us List[QLin],
+    bf List[float],
+    p Packed,
+    xs List[float],
+    r0 int,
+    r1 int,
+) int
+    b.g.clear()
+    b.u.clear()
+    stack_into(mut b.g, d, gs, bf, r0, r1, p, xs)
+    stack_into(mut b.u, d, us, bf, r0, r1, p, xs)
+    silu_in(b, r1 - r0)
+    r1 - r0
+
+## `pack(sc.a, dn)` for a 4-bit MLX `dn` where packing is the runtime's
+## (`pack_std`): `pack_act8` in the 8-bit mode, else `planes_kf`.
+fn pack_a(sc ref Scratch, dn QLin) Packed
+    no8 := PackedX(pk: [], sx: [])
+    nog := no_gpack()
+    if dn.act8
+        mut t := List[float]()
+        raw := t.pack_i8(sc.a, dn.group)
+        ng := t.len() / 2
+        p4 := Planes(xt: raw, raw: b"", sx: t[0..ng], planes: 1, cx: t[ng..2 * ng], xp: [])
+        return Packed(p8: no8, p4: p4, pg: nog)
+    mut sx := List[float]()
+    raw := sx.pack_planes(sc.a, dn.group)
+    Packed(p8: no8, p4: Planes(xt: b"", raw: raw, sx: sx, planes: 3, cx: [], xp: []), pg: nog)
+
+## `group_sums(sc.a, group)`.
+fn a_group_sums(sc ref Scratch, group int) List[float]
+    mut out := List[float]()
+    mut i := 0
+    while i < sc.a.len()
+        mut s := 0.0
+        for j in i..i + group
+            s += sc.a[j]
+        out.push(s)
+        i += group
+    out
+
+## `mlp_fused` with the gate and up rows and the activations in the scratch:
+## the same numbers. The form where the runtime packs down's input whole
+## (`pack_std`, not `--act 16` or `fuse_parts`); the others as `mlp_fused`.
+fn mlp_fused_s(sc ref Scratch, m Model, l Layer, h2 List[float]) List[float]
+    g0 := l.gate
+    dn := l.down
+    if g0.fmt != FMT_MLX
+        return gmlp_s(sc, m.d, m.bf, g0, l.up, dn, h2)
+    if not pack_std() or dn.act16 != 0 or m.fuse_parts or not scr_ok([g0, l.up, dn])
+        return mlp_fused(m, l, h2)
+    xs := group_sums(h2, g0.group)
+    p := pack(h2, g0)
+    gd := dn.group
+    ffn := g0.rows
+    rs := ((task_rows(g0, 2 * ffn) / 2 + gd - 1) / gd * gd).max(gd)
+    steps := (ffn + rs - 1) / rs
+    bs := scr_bufs(sc, steps)
+    gs := [g0]
+    us := [l.up]
+    _ := [mlp_part_s(bs[i], m.d, gs, us, m.bf, p, xs, i * rs, ffn.min((i + 1) * rs)) par for i in 0..steps]
+    sc.a.clear()
+    for i in 0..steps
+        sc.a.extend(bs[i].g)
+    pd := pack_a(sc, dn)
+    dxs := a_group_sums(sc, gd)
+    ds := [dn]
+    rd := products_s(sc, m.d, ds, m.bf, pd, dxs, dn.rows)
+    gather_rows(sc, rd, 0, dn.rows, dn.bias)
+
+## SwiGLU of rows `a` to `e - 1` of gate and of up for every token of `p`
+## (each layer's bias added first, as `split_k` adds it), packed for down, a
+## part a token (`mlp_k`); the rows in `b`.
+fn gate_up_k_s(b ref TaskBuf, m Model, l Layer, a int, e int, p PackedK) List[PackTok]
+    nt := p.nt
+    b.g.clear()
+    b.u.clear()
+    rows4_k(mut b.g, m.d, l.gate, m.bf, a, e, p)
+    rows4_k(mut b.u, m.d, l.up, m.bf, a, e, p)
+    if l.gate.bias.len() > 0
+        for i in 0..b.g.len()
+            b.g[i] += l.gate.bias[a + i / nt]
+    if l.up.bias.len() > 0
+        for i in 0..b.u.len()
+            b.u[i] += l.up.bias[a + i / nt]
+    silu_in(b, b.g.len())
+    n := e - a
+    mut out := List[PackTok]()
+    for j in 0..nt
+        # Each token's activations, its list made at its length.
+        mut x := List[float]()
+        x.reserve(n)
+        for r in 0..n
+            x.push(b.g[r * nt + j])
+        if pack_std()
+            out.push(PackTok(p: no_part(), gs: [], x: x))
+        else
+            out.push(pack_tok(x, l.down, n))
+    out

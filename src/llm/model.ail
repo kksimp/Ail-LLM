@@ -261,6 +261,8 @@ pub struct Model
     ## The recurrent layers' states and mixers on the GPU (grec.ail,
     ## `--gpu-layers exact`), else `none`.
     grec GRec? = none
+    ## The lists a one-token pass reuses from token to token (scratch.ail).
+    scr ref Scratch
 
 ## Positions per KV block.
 KV_BLOCK := 16
@@ -679,6 +681,7 @@ pub fn load(dir str) Model ! Fail
         kv_f16: false,
         act8: false,
         costs: ref new_pass_costs(),
+        scr: new_scratch(),
         ghead: none,
         dhead: none,
         dlay: none,
@@ -1819,13 +1822,13 @@ fn mlp_one(m Model, l Layer, h2 List[float], x List[float]) List[float]
         ].flatten()
         return matvec(m.d, l.down, m.bf, sub_norm(m, a, l.sub2))
     if mlp_fusable(m, l)
-        return mlp_fused(m, l, h2)
-    gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
+        return mlp_fused_s(m.scr, m, l, h2)
+    gu := matvecs_s(m.scr, m.d, [l.gate, l.up], m.bf, h2)
     a := [
         act_mul(cfg, gu[0], gu[1], c * l.up.rows / ACT_PARTS, (c + 1) * l.up.rows / ACT_PARTS) par
         for c in 0..ACT_PARTS
     ].flatten()
-    matvec(m.d, l.down, m.bf, sub_norm(m, a, l.sub2))
+    matvec_s(m.scr, m.d, l.down, m.bf, sub_norm(m, a, l.sub2))
 
 fn layer_fwd(
     m Model,
@@ -1866,7 +1869,7 @@ fn layer_fwd(
     att_out_in(m, l, mut att)
     sub_norm_in(m, mut att, l.sub1)
     att_gated_in(m, l, h, mut att)
-    mut o := matvec(m.d, l.o, m.bf, att)
+    mut o := matvec_s(m.scr, m.d, l.o, m.bf, att)
     post_norm_in(m, mut o, l.post1)
     if cfg.parallel
         # Both from the layer's input (llama.cpp: attention plus MLP, then
@@ -1878,11 +1881,20 @@ fn layer_fwd(
             dn = mlp_one(m, l, pre_norm(m, x, l.ln2, l.ln2b), x)
         post_norm_in(m, mut dn, l.post2)
         return [x[i] + (o[i] + dn[i]) for i in 0..cfg.dim]
-    x2 := [x[i] + o[i] for i in 0..cfg.dim]
-    h2 := pre_norm(m, x2, l.ln2, l.ln2b)
+    # The residual adds into `o` and `dn`, which nothing else holds: the same
+    # sums, with no new lists.
+    if o.len() != cfg.dim
+        o = o[..cfg.dim]
+    for i in 0..cfg.dim
+        o[i] = x[i] + o[i]
+    h2 := pre_norm(m, o, l.ln2, l.ln2b)
     mut dn := mlp_one(m, l, h2, x)
     post_norm_in(m, mut dn, l.post2)
-    [x2[i] + dn[i] for i in 0..cfg.dim]
+    if dn.len() != cfg.dim
+        dn = dn[..cfg.dim]
+    for i in 0..cfg.dim
+        dn[i] = o[i] + dn[i]
+    dn
 
 ## Token `tok`'s embedding: `dim` numbers (a padded table's row cut,
 ## `pad_groups`).
@@ -2051,14 +2063,14 @@ fn layer_fwd_multi(
     mut t := clock(ns)
     hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
     t = lap(mut ns, ST_NORM, t)
-    qkv0 := layer_qkv_k(m, l, hs, mut ns)
+    mut qkv := layer_qkv_k(m, l, hs, mut ns)
     t = clock(ns)
-    qkv := if cfg.clamp_kqv == 0.0 then qkv0 else [
-        [clamp_qkv(cfg, v) for v in part]
-        for part in qkv0
-    ]
-    mut qs := qkv[0]
-    mut ks := qkv[1]
+    if cfg.clamp_kqv != 0.0
+        qkv = [[clamp_qkv(cfg, v) for v in part] for part in qkv]
+    # The three lists taken out (`pop`); indexing would copy them.
+    vs := qkv.pop() else []
+    mut ks := qkv.pop() else []
+    mut qs := qkv.pop() else []
     mut qgs := List[List[float]]()
     if l.qgate
         for j in 0..nt
@@ -2080,7 +2092,7 @@ fn layer_fwd_multi(
         mut j1 := j0 + 1
         while j1 < nt and owner[j1] == owner[j0]
             j1 += 1
-        kv_add(mut caches[owner[j0]].kv[li], ks[j0..j1], qkv[2][j0..j1], m)
+        kv_add(mut caches[owner[j0]].kv[li], ks[j0..j1], vs[j0..j1], m)
         j0 = j1
     t = lap(mut ns, ST_KV, t)
     nh := cfg.n_heads
@@ -2121,16 +2133,17 @@ fn layer_fwd_multi(
     t = lap(mut ns, ST_ATT, t)
     if l.qgate
         atts = [apply_qgate(atts[j], qgs[j]) for j in 0..nt]
-    os := [
-        post_norm(m, o, l.post1)
-        for o in matvecs_k_ns(
-            m.d,
-            [l.o],
-            m.bf,
-            [att_gated(m, l, hs[j], sub_norm(m, att_out(m, l, atts[j]), l.sub1)) for j in 0..nt],
-            mut ns,
-        )[0]
-    ]
+    mut om := matvecs_k_ns(
+        m.d,
+        [l.o],
+        m.bf,
+        [att_gated(m, l, hs[j], sub_norm(m, att_out(m, l, atts[j]), l.sub1)) for j in 0..nt],
+        mut ns,
+    )
+    # `post_norm` of each in place (no copy where the layer has no such norm).
+    mut os := om.pop() else []
+    for j in 0..nt
+        post_norm_in(m, mut os[j], l.post1)
     t = clock(ns)
     if cfg.parallel
         # As `layer_fwd`: attention and MLP both from the layer's input.
@@ -2140,16 +2153,26 @@ fn layer_fwd_multi(
         pout := [[xs[j][i] + (os[j][i] + pd[j][i]) for i in 0..cfg.dim] for j in 0..nt]
         t = lap(mut ns, ST_RES, t)
         return pout
-    x2 := [[xs[j][i] + os[j][i] for i in 0..cfg.dim] for j in 0..nt]
+    # The residual adds into `os` and the MLP's result, as `layer_fwd` does.
+    for j in 0..nt
+        if os[j].len() != cfg.dim
+            os[j] = os[j][..cfg.dim]
+        for i in 0..cfg.dim
+            os[j][i] = xs[j][i] + os[j][i]
     t = lap(mut ns, ST_RES, t)
-    h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
+    h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in os]
     t = lap(mut ns, ST_NORM, t)
-    dn0 := mlp_tokens(m, l, h2, xs, mut ns)
-    dn := [post_norm(m, y, l.post2) for y in dn0]
+    mut dn := mlp_tokens(m, l, h2, xs, mut ns)
+    for j in 0..nt
+        post_norm_in(m, mut dn[j], l.post2)
     t = clock(ns)
-    out := [[x2[j][i] + dn[j][i] for i in 0..cfg.dim] for j in 0..nt]
+    for j in 0..nt
+        if dn[j].len() != cfg.dim
+            dn[j] = dn[j][..cfg.dim]
+        for i in 0..cfg.dim
+            dn[j][i] = os[j][i] + dn[j][i]
     t = lap(mut ns, ST_RES, t)
-    out
+    dn
 
 ## The MLP of a pass's tokens as `layer_fwd` runs it for one: gate and up,
 ## each token's results copied out (`matvecs_k`), SwiGLU, then down.
@@ -2172,8 +2195,22 @@ fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List
         pa := [ps[j * ACT_PARTS..(j + 1) * ACT_PARTS].flatten() for j in 0..nt]
         _t1 := lap(mut ns, ST_ACT, t0)
         return matvecs_k_ns(m.d, [l.down], m.bf, [sub_norm(m, a, l.sub2) for a in pa], mut ns)[0]
-    gu := matvecs_k_ns(m.d, [l.gate, l.up], m.bf, h2, mut ns)
+    mut gu := matvecs_k_ns(m.d, [l.gate, l.up], m.bf, h2, mut ns)
     mut t := clock(ns)
+    if cfg.act == ACT_SILU and l.sub2.is_empty()
+        # SwiGLU into the gate rows by `silu_mul`'s expression (type.bytes.39),
+        # each token's list taken out (`pop`), and down's result too: the same
+        # numbers, with no copies.
+        us := gu.pop() else []
+        mut gs := gu.pop() else []
+        nf := l.up.rows
+        par for j in 0..nt * ACT_PARTS
+            tk := j / ACT_PARTS
+            for i in (j % ACT_PARTS) * nf / ACT_PARTS..(j % ACT_PARTS + 1) * nf / ACT_PARTS
+                gs[tk][i] = gs[tk][i] / (1.0 + (-gs[tk][i]).exp()) * us[tk][i]
+        t = lap(mut ns, ST_ACT, t)
+        mut dn := matvecs_k_ns(m.d, [l.down], m.bf, gs, mut ns)
+        return dn.pop() else []
     parts := [
         act_mul(
             cfg,
@@ -2213,7 +2250,8 @@ fn mlp_k(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List[flo
     t = lap(mut ns, ST_PACK, t)
     rs := ((task_rows(l.gate, ffn) + gd - 1) / gd * gd).max(gd)
     steps := (ffn + rs - 1) / rs
-    parts := [gate_up_k(m, l, i * rs, ffn.min((i + 1) * rs), p) par for i in 0..steps]
+    bs := scr_bufs(m.scr, steps)
+    parts := [gate_up_k_s(bs[i], m, l, i * rs, ffn.min((i + 1) * rs), p) par for i in 0..steps]
     t = lap(mut ns, ST_PROD, t)
     pd := pack_k_joined(parts, l.down, ffn)
     t = lap(mut ns, ST_PACK, t)
@@ -2222,27 +2260,6 @@ fn mlp_k(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List[flo
     out := split_k(dparts, [l.down], nt)[0]
     t = lap(mut ns, ST_SPLIT, t)
     out
-
-## SwiGLU of rows `a` to `b - 1` of gate and of up for every token of `p`
-## (each layer's bias added first, as `split_k` adds it), packed for down, a
-## part a token.
-fn gate_up_k(m Model, l Layer, a int, b int, p PackedK) List[PackTok]
-    nt := p.nt
-    mut g := List[float]()
-    rows4_k(mut g, m.d, l.gate, m.bf, a, b, p)
-    mut u := List[float]()
-    rows4_k(mut u, m.d, l.up, m.bf, a, b, p)
-    if l.gate.bias.len() > 0
-        for i in 0..g.len()
-            g[i] += l.gate.bias[a + i / nt]
-    if l.up.bias.len() > 0
-        for i in 0..u.len()
-            u[i] += l.up.bias[a + i / nt]
-    all := g.silu_mul(u, 0, g.len())
-    n := b - a
-    if pack_std()
-        return [PackTok(p: no_part(), gs: [], x: [all[r * nt + j] for r in 0..n]) for j in 0..nt]
-    [pack_tok([all[r * nt + j] for r in 0..n], l.down, n) for j in 0..nt]
 
 ## Feeds `toks` (1 to `steps_max`) at positions `c.pos..` through one pass
 ## over the weights and returns each token's last hidden state: the numbers
@@ -2379,7 +2396,7 @@ fn head_logits_raw(m Model, x List[float]) List[float]
         return dhead(dh, m.d, m.head, m.bf, xn) else matvec(m.d, m.head, m.bf, xn)
     if h := m.ghead
         return gpu_head(h, m.d, m.head, m.bf, xn) else matvec(m.d, m.head, m.bf, xn)
-    matvec(m.d, m.head, m.bf, xn)
+    matvec_s(m.scr, m.d, m.head, m.bf, xn)
 
 ## `head_logits` for each of a few hidden states (at most `steps_max`): the
 ## head is read once for all of them (`matvecs_k`), and each gets the bits
