@@ -169,7 +169,12 @@ does, and checks a draft in one batch behind the chosen token (the batched pass 
 after every token): the output is that of a step a token, in fewer weight reads where the
 text repeats. How long a draft may be is decided from the measured times of a step and of a
 pass and from how often drafts held; `--no-lookup` turns drafts off and
-`AIL_LLM_GPU_DRAFT=N` fixes their length (0: none).
+`AIL_LLM_GPU_DRAFT=N` fixes their length (0: none). A size not yet timed is priced by the
+straight line through the sizes timed (passes barely grow with their size: M2, 1.5B, 33.1,
+33.6 and 34.5 ms for 2, 4 and 8 tokens against 10.4 for a step); while only one size is timed
+a draft of 8 is tried, and the first pass of each size is not timed (it builds that batch
+shape's pipelines). stderr's `pass sizes:` and `pass costs:` lines (each size timed, its time
+in 1/100ths of a step, a tree's marked `t`) feed `draftbench`'s columns.
 
 `--gpu-token stdf` and `stdh` are std.gpu.token's float modes (AIL's std.gpu.52): the weights
 dequantised in registers and multiplied with `f32` (`stdf`) or half-precision (`stdh`, groups
@@ -220,6 +225,44 @@ within the float mode's error, so a near tie can choose another token than steps
 is why it is opt-in. On an M2 a checked pass of 2 to 8 tokens costs about 33 ms against 10 ms
 for a step, so the policy drafts only where four or more drafted tokens are likely to hold
 (repeats and edits).
+
+**Draft trees on the GPU** (opt-in, `AIL_LLM_GPU_TREE=1`, `stdh` only; it turns the float
+drafts on as `AIL_LLM_GPU_FLOAT_DRAFT=1` does). Where the repeats give a second candidate (another
+token after the same recent tokens, `lookup_top`), its first tokens go beside the draft as one
+token tree (shared prefixes once, `tree_of`), checked in one pass with AIL's
+`Prefiller.run_tree` (std.gpu.51): each node at its depth's position, attending to the cache and
+its ancestors. The model's picks are walked from the chosen token (`tree_walk`: the child holding
+the pick, while there is one), so the tokens are those of stepping the chosen branch, and
+`Prefiller.keep` moves that branch's keys and values into place (nothing moves when the draft's
+branch wins). The tree is used where `Prefiller.tree_ok` holds (half-precision activations, no
+model options, inside the cache), so not in `stdf` or the exact forms. Its size comes from the
+draft-length chooser (`DraftPol`): the draft's length as before, then the branch tokens that
+raise the expected tokens a second, the branch's chance from its own record (prior 1 in 5; a
+second candidate's first token is checked against the model's pick on every pass, fed or not)
+and each size's measured time (a tree's own once timed, else a chain pass's). No draft, no tree.
+stderr's `draft tree:` line gives tree passes and branch tokens fed and chosen;
+`AIL_LLM_GPU_TREE=force` (testing only) adds a branch as long as the draft wherever there is
+one. `./run.sh draftbench MODEL_DIR 120 --tree -- --gpu-token stdh` (with
+`AIL_LLM_GPU_FLOAT_DRAFT=1` set) times chains and trees against plain decoding in one session.
+
+When it pays: a branch of j tokens beside a draft of k adds `q (1 + p + .. + p^(j-1))` tokens
+a pass (`q` the branch's chance, `p` a drafted token's), for the difference between a pass of
+k + j and one of k drafted tokens. Today's passes are nearly flat in their size (M2, 1.5B:
+33.1, 33.6 and 34.5 ms for 2, 4 and 8 tokens), so beside a draft that pays a branch nearly
+always pays too; but a draft pays only where the pass costs less than its expected tokens in
+steps (`1 + p + .. + p^k`): 3.3 steps on the M2 (10.4 ms a step) and about 4 on the 3070
+(CUDA, 42 to 49 ms against 11.4), so trees fire only on edits and repeats. On new-code-like
+text (p about 0.5, q about 0.3, k = j = 4: 2.5 tokens a pass) a tree pays once a pass of 9
+tokens costs below 2.5 steps (26 ms on the M2), which is what kksimp/ail#2144 item 1 aims at
+(12 to 16 ms).
+
+Checked in the cloud (x86-64, no GPU): Mesa's lavapipe runs the tree pass and `keep` without an
+error (`LP_NATIVE_VECTOR_WIDTH=1024` for 32-lane subgroups), but its `stdh` numbers are not the
+model's (the load check fails, also for `std`), so the tokens were checked with the CPU twin
+standing in (`AIL_LLM_TOKEN_CPU=1`, where `sdev_tree` steps each branch and `sdev_keep` steps
+the chosen one again): plain decoding's ids with `force` and with the policy on 36 runs of
+small random models (about 280 tree passes, a branch chosen in about 100), and the unit tests
+`tree_walk_is_stepping_the_branch` and `branch_sizes` (gstd.ail).
 
 **`--gpu-ctx N`** (with any `--gpu-token` form, also for `serve`; `AIL_LLM_GPU_CTX=N` when the
 flag is not given, which `kernels` reads too) sets the positions the device cache holds: 4096
@@ -969,6 +1012,25 @@ scales (`qmoe_rows`): with one plane (`--act 8`) the fused `rows_q5_0` and `rows
 three planes the sums of each plane and the fold in AIL, the terms of the kernels' contract.
 Their several-token form runs AIL's definitions, so a pass's tokens take these one at a time.
 
+Ternary TQ2_0 and TQ1_0 experts (Maple) are widened at load to Q2_K, value for value: each
+block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
+and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
+the TQ weight `d * (q - 1)` exactly and the experts run on the Q2_K kernels, a pass's tokens
+together. That costs 84 bytes a 256 weights (TQ2_0 is 66, TQ1_0 54), so it happens only while
+the widened file stays within `AIL_LLM_WIDEN_MAX` MiB (4096 by default, the load's peak about
+twice that); past it the experts stay dequantized rows, about a hundred times slower. Maple's
+preview file needs `AIL_LLM_WIDEN_MAX=8000`, which fits a 32 GB machine, or the widening cache
+below. The TQ2_0 rows above are the OLMoE file requantized to TQ2_0 (`tools/check.py` all match).
+
+`AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` instead of memory, for any file that
+widens: the tensors are written 16 at a time and the file is mapped, so the load never holds
+more than a batch beside the mapping, and the experts widen whatever `AIL_LLM_WIDEN_MAX` says.
+The file is named by the model's file name, size and modification time and the widened size,
+and later loads of the same model map it at once (Maple's preview on the cloud box: the first
+load 58 s and 7.3 GB on disk, then about 10 ms; `--act 8` decode 13.3 tokens/s, exact 6.6, where
+its dequantized-row experts gave 0.27). The logits are the in-memory widening's bit for bit.
+Old files in `DIR` are not removed.
+
 OLMoE-1B-7B-0924-Instruct on the 4-core x86 cloud box (2026-12-12, 169 to 280 token prompts,
 tokens per second, llama.cpp CPU `llama-bench -t 4` pp256 and tg32 on the same box; the Q5_0
 and MXFP4 files are the Q4_K_M file requantized with `llama-quantize --allow-requantize`; the Q5_0
@@ -981,6 +1043,8 @@ took 16 s before):
 | Q4_K_M | `--act 8` | 28.5 | 54.8 | 24.6 | 26-28 | 140 / 28.1 |
 | MXFP4 experts | `--act 8` | 0.47 | 22.4 | 0.50 | 14.6 | 94 (pp64) / 22.9 |
 | Q5_0 | `--act 8` | 0.52 | 17.9 | 0.51 | 12.7 | 39 (pp64) / 14.3 |
+| TQ2_0 experts | exact | under 0.22 | 12.5 | under 0.22 | 7.0 | |
+| TQ2_0 experts | `--act 8` | 0.22 | 21.8 | 0.22 | 10.4 | |
 
 ## State-space models (Mamba and its hybrids)
 
@@ -1267,6 +1331,84 @@ on the `PATH`. Details and the measurement (4 of 20 outputs check clean plainly,
 gated, on a model not trained on AIL, measured 2026-11-29 on the first version):
 [GATE.md](GATE.md).
 
+## Checker-guided decoding, an opt-in mode (`--check-guided`)
+
+Off unless asked for. With `--check-guided` each pick inside AIL code is masked to the
+tokens whose text keeps the program viable: some text after it can still make a program the
+grammar accepts. The judge is level 1 of the compiler's own guide (kksimp/ail ADR 1472,
+`compiler/guide`: the compiler's lexer and the checked grammar), so it is sound: text that can
+still become a program that checks is never ruled out. Names and types are not judged.
+
+```sh
+./run.sh MODEL_DIR "Write an AIL program that prints the first 15 Fibonacci numbers." --chat --check-guided -n 300
+./run.sh MODEL_DIR "$(cat part.ail)" --check-guided -n 200 --stop-block   # continue an AIL file
+tools/guide/run.sh MODEL_DIR    # 10 AIL-writing prompts: `ail check` pass rate and tok/s, plain against guided
+```
+
+- **What is code.** Without `--chat` the output continues the prompt's text (with `--ids`,
+  its tokens' text) as one AIL file. With `--chat` only the answer's fenced code blocks are
+  code (a block opens at a line that starts with three backquotes, with any tag, and closes at
+  the next); the prose around them is free. `--guide-all` takes the whole answer as AIL.
+- **The mask.** The pick is the largest logit among the legal tokens (ties to the lower id, as
+  greedy has it). A token is judged on its whole text, so one that spans several lexemes or
+  ends inside one (`(x`, `pri`) is judged right. The model's own greedy pick is asked first
+  (the cheap one-lane head); only when the guide refuses it are the full head's logits read, in
+  logit order, after a filter on the first byte that is not a blank. An end of generation is
+  legal only where the program may end; in a chat block, so is the closing fence. A backquote,
+  `$`, `;`, `\` or a non-letter outside ASCII is refused outside strings and comments (the guide
+  itself answers "anything may follow" where the lexer cannot read the line). When the text
+  is already broken (the prompt's own code, say) nothing is masked.
+- **Forced runs.** When the guide says only one text can come next (`n` after `for x i`), its
+  tokens are appended without a head and fed with the pick in one pass, a draft always
+  accepted. `--guide-no-force` turns it off.
+- **Head rows.** When the filter leaves at most 2048 tokens (`AIL_LLM_GUIDE_ROWS=N` sets it),
+  only their rows of the head are computed, by the greedy pick's exact kernel (the MLX 4-bit
+  and the GGUF heads the pick handles; not with `--act 8`, `--full-head` or a GPU head).
+  `--guide-no-rows` turns it off.
+- Greedy on the CPU decode path only, like `--gate` (sampling is refused; drafts, memos and the
+  helper are dropped with one line; `--gpu-token` runs unguided and says so). `--gate` and
+  `--check-guided` are two modes: give one. The output streams as usual, then `guide:` lines
+  on standard error: picks in code and how each was made (the model's pick legal, head rows,
+  masked, nothing legal), forced tokens, and the guide's calls and time.
+- `serve --check-guided` runs every greedy request this way, streamed (a request's
+  `"guided": false` turns it off, `"guide_all": true` guides a chat's whole answer). Over
+  standard input only, as `--gate`. `ail-llm gate MODEL_DIR FILE.ail guided` runs the gate's
+  20 tasks guided (tools/gate).
+- **Building.** The guide comes from the pinned AIL source: `./run.sh` copies its level-1
+  files (`guide.ail`, `chart.ail`, `grammar.ail`, `grammar_text.ail`) into `build/guide-lite`
+  as a package of its own, with the `load` cache taken out (src/ail.pkg names it). Linking the
+  whole `ailc.guide` does not build natively yet: it pulls in the compiler's `mir`, whose
+  enum variants `Atomic` and `Mutex` the native build takes for the std constructors
+  `Atomic(v)` and `Mutex(v)` that ail-llm and std.neural call (kksimp/ail issue to file).
+
+Measured 2026-12-12 (cloud container, 4 shared cores under a load average near 20 from other
+jobs, so times are only comparable arm against arm; the public 4-bit MLX 1.5B coder model, not
+trained on AIL; a pass rate is `ail check` with no error on the answer's first code block):
+
+| set | plain greedy | `--check-guided` | outputs the mask changed |
+|---|---|---|---|
+| tools/guide: 10 chat prompts, 300 tokens at most | 4 of 10 check clean | 4 of 10 | 3 (`[int]` and `struct Point(x int, y int)` refused; each then failed on a later checker error) |
+| tools/gate: 20 continuations, 120 tokens (`ail-llm gate ... plain` / `guided`) | 4 of 20 | 5 of 20 | 3 (`!x` and `\|\|` refused; one output went from 1 error to 3) |
+
+- **Cost.** 0.24 ms of guide calls a token on the chat set (209 ms for 862 tokens) and 0.49 on
+  the continuations (341 ms for 693), one `follow` and one `viable` call a token where the
+  model's pick is legal (it was in 1,520 of 1,528 picks in code); 0.06 to 0.13% of decode
+  time. Building the guide's grammar and the token table: 50 to 180 ms before the first token.
+  tok/s with and without the mode are the same within the box's noise (2.47 against 2.42 and
+  2.73 on the chat set; 2.58 against 2.60 on the continuations).
+- **Forced runs** fired 0 times in 1,555 generated tokens: the guide forces the rest of a word or a lone
+  symbol, and the model's BPE token already holds it (` in`, not `i` then `n`).
+- **Head rows** never ran: after nearly every token of code a name, `.`, `(` or a number is
+  legal, so the filter keeps tens of thousands of tokens; the sets were never under 2,048 (the
+  first-byte buckets of `.` alone hold 6,141 tokens). With the limit raised to 40,000 (one chat prompt), the 3 picks that fit averaged 24,348 rows, and
+  `exact_rows` took 205 ms against 44 ms for the one-lane greedy pick of the whole head.
+- **What it cannot catch.** Every remaining error is the checker's, not the grammar's: names
+  (`xs.len()`, `int?.is_none`), `mut`, types, and forms the grammar file accepts that the
+  parser refuses (`else if`, `f"..."`, `x in xs`). Level 1 of the guide judges syntax only, so
+  on this model the mask mostly leaves greedy decoding's output alone; the checker's levels
+  (`check_prefix`, `names`, `expected`) are what would move the pass rate, and they need the
+  whole `ailc.guide` (blocked natively, above).
+
 ## Memo files
 
 `--memo FILE` keeps a file of greedy continuations: for each token prefix a run has seen,
@@ -1425,6 +1567,8 @@ src/llm/chat.ail       chat templates (the ChatML family)
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
+src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
+src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
 tools/ref/gguf_ref.py  the same on a GGUF file: Q4_0, Q8_0, Q4_K, Q6_K, F32 and F16 tensors dequantized
 tools/ref/t5_ref.py    the same for an encoder-decoder (T5)
@@ -1445,6 +1589,7 @@ notes/gaps.md          profile and the list of what ail-llm needs from AIL, with
 docs/EDGE.md           ideas where AIL's design gives ail-llm an edge, ranked, with their status
 docs/GATE.md           the checker gate: use, what it does, measured against a re-prompt, limits
 tools/gate/            the gate's 20 tasks, run.sh and summary.py
+tools/guide/           checker-guided decoding measured: 10 AIL-writing prompts, plain against guided (run.sh, measure.py)
 docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
 docs/USAGE.md          this file
 docs/BENCHMARKS.md     the measured tables: machine, models, commands

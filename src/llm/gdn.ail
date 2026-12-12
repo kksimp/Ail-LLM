@@ -52,6 +52,10 @@ pub struct Gdn
     ## values).
     w List[float]
     dc int
+    ## `w` by taps (`wt[k * conv + i]` tap `k` of channel `i`, `gdn_taps`),
+    ## so each tap of the convolution runs on vectors over the channels;
+    ## empty for the scalar form.
+    wt List[float] = []
     ## `ssm_dt` (bias of `a`) and `ssm_a`, one a value head.
     dt List[float]
     a List[float]
@@ -81,7 +85,8 @@ pub struct GdnState
     gb List[float]
     ## The state after `n` positions: `nv` heads, each `hv` rows of `hk` and
     ## then the head's outputs of the last position (a list a head, so that
-    ## the heads advance on the pool, `gdn_heads`).
+    ## the heads advance on the pool, `gdn_heads`). By columns when `cols`
+    ## is not 0 (`gdn_cols`, then the outputs).
     s List[List[float]]
     n int
     ## `ck[i]`: the state after `ckp[i]` positions, a multiple of `GDN_CK`,
@@ -93,6 +98,10 @@ pub struct GdnState
     w int
     nv2 int
     ckp List[int] = []
+    ## `hv` when `s` and every copy in `ck` are by columns (each column's
+    ## step on vectors over the rows, `gdn_head`); 0 when by rows, as a
+    ## prefix file keeps them (kvstate.ail).
+    cols int = 0
 
 ## Positions between the copies of a state (`GdnState.ck`).
 GDN_CK := 32
@@ -129,6 +138,7 @@ fn new_gdn_state(l Layer) GdnState
         ck: [],
         w: gdn_conv(g),
         nv2: gdn_gates(g) + g.nv,
+        cols: g.hv,
     )
 
 ## A copy of `st` in a cell of its own (`sealed`).
@@ -142,6 +152,7 @@ fn gdn_copy(st ref GdnState) ref GdnState
         w: st.w,
         nv2: st.nv2,
         ckp: st.ckp,
+        cols: st.cols,
     )
 
 ## The gates a position: one a value head, KDA's one a key feature of each.
@@ -218,19 +229,28 @@ fn l2n(x List[float], eps float) List[float]
 ## (read through the cell: the history as an argument would be a copy of
 ## every position, own.ref.8).
 fn gdn_conv_at(g Gdn, st ref GdnState, t int) List[float]
+    [pt[0] for pt in gdn_conv_parts(g, mut st.hist, t, 1)].flatten()
+
+## `gdn_conv_run` of every part of the channels on the pool, the history
+## lent out of its cell (no copy; on vectors, `gdn_taps_into`).
+fn gdn_conv_parts(g Gdn, mut hist List[float], t0 int, nt int) List[List[List[float]]]
     w := gdn_conv(g)
     [
-        gdn_conv_part(g, st, t, c * w / GDN_PARTS, (c + 1) * w / GDN_PARTS) par
+        gdn_conv_run(g, hist, t0, nt, c * w / GDN_PARTS, (c + 1) * w / GDN_PARTS) par
         for c in 0..GDN_PARTS
-    ].flatten()
+    ]
 
 ## Parts `gdn_conv_at` cuts the channels into for the pool.
 GDN_PARTS := 8
 
-## Channels `i0` to `i1 - 1` of `gdn_conv_at`: each the sum of its taps in
-## order from 0, then SiLU.
-fn gdn_conv_part(g Gdn, st ref GdnState, t int, i0 int, i1 int) List[float]
+## Channels `i0` to `i1 - 1` of `gdn_conv_at` from the history `hist`:
+## each the sum of its taps in order from 0, then SiLU.
+fn gdn_conv_part(g Gdn, hist List[float], t int, i0 int, i1 int) List[float]
     w := gdn_conv(g)
+    if not g.wt.is_empty()
+        mut ys := [0.0 for _i in i0..i1]
+        gdn_taps_into(mut ys, hist, g.wt, t, w, i0, g.dc)
+        return silus(ys)
     mut y := List[float]()
     y.reserve(i1 - i0)
     for i in i0..i1
@@ -238,9 +258,28 @@ fn gdn_conv_part(g Gdn, st ref GdnState, t int, i0 int, i1 int) List[float]
         for k in 0..g.dc
             j := t - (g.dc - 1) + k
             if j >= 0
-                s += st.hist[j * w + i] * g.w[i * g.dc + k]
-        y.push(silu1(s))
-    y
+                s += hist[j * w + i] * g.w[i * g.dc + k]
+        y.push(s)
+    silus(y)
+
+## `gdn_conv_part`'s sums (`y` at 0) a tap at a time over the channels from
+## `i0`, each channel's taps still added in order from 0: every list a
+## parameter, so each tap runs on vectors.
+fn gdn_taps_into(mut y List[float], hist List[float], wt List[float], t int, w int, i0 int, dc int)
+    for k in 0..dc
+        j := t - (dc - 1) + k
+        if j >= 0
+            gdn_tap(mut y, hist, wt, j * w + i0, k * w + i0)
+
+## One tap of `gdn_taps_into`: `hist` from `hb` times `wt` from `wb`.
+fn gdn_tap(mut y List[float], hist List[float], wt List[float], hb int, wb int)
+    for i in 0..y.len()
+        y[i] = y[i] + hist[hb + i] * wt[wb + i]
+
+## The taps `w` (`dc` a channel) by taps (`Gdn.wt`).
+fn gdn_taps(w List[float], dc int) List[float]
+    n := w.len() / dc
+    [w[i * dc + k] for k in 0..dc for i in 0..n]
 
 ## One position of the recurrence: `st.s` after position `t` (its `qkv`
 ## convolved in the history, its `g` and `beta` in `st.gb`), and the heads'
@@ -306,13 +345,16 @@ fn gdn_heads(
             out.push(heads[h][j])
     out
 
-## One value head of `gdn_advance`: its state `s` (`hv` rows of `hk`, then
-## the last token's outputs, which it ignores) decayed by `gk` (column `i`
-## by `gk[i]`: KDA's gate a key feature, else the head's gate in each) and taught `v`
-## (`c[v0..v0 + hv]`) against `k` with rate `beta`, then its outputs
-## `M q * scale`: the head's next list. A new list, not `s` changed in place:
-## a parallel loop may not pass a captured list's element as `mut`
-## (conc.par.13).
+## One value head of `gdn_advance`: its state `s` (by columns: column `i`
+## of the `hv` rows from `i * hv`, then the last token's outputs, which it
+## ignores) decayed by `gk` (column `i` by `gk[i]`: KDA's gate a key
+## feature, else the head's gate in each) and taught `v` (`c[v0..v0 + hv]`)
+## against `k` with rate `beta`, then its outputs `M q * scale`: the head's
+## next list. Each column's step runs on vectors over the rows
+## (`gdn_col1_from`, `gdn_col2`), each row's sums still added column after
+## column, so the bits are those of the rows one at a time. A new list, not
+## `s` changed in place: a parallel loop may not pass a captured list's
+## element as `mut` (conc.par.13).
 fn gdn_head(
     s List[float],
     q List[float],
@@ -327,28 +369,69 @@ fn gdn_head(
 ) List[float]
     mut ns := List[float]()
     ns.reserve(hv * hk + hv)
-    mut out := List[float]()
-    out.reserve(hv)
-    mut row := [0.0 for _i in 0..hk]
-    for j in 0..hv
-        at := j * hk
-        mut sum := 0.0
-        for i in 0..hk
-            row[i] = s[at + i] * gk[i]
-            sum += row[i] * k[i]
-        dl := (c[v0 + j] - sum) * beta
-        mut o := 0.0
-        for i in 0..hk
-            row[i] += dl * k[i]
-            o += row[i] * q[i]
-            ns.push(row[i])
-        out.push(o * scale)
-    ns.extend(out)
+    mut u := [0.0 for _j in 0..hv]
+    mut o := [0.0 for _j in 0..hv]
+    mut col := [0.0 for _j in 0..hv]
+    mut dl := [0.0 for _j in 0..hv]
+    gdn_head_into(mut ns, mut u, mut o, mut col, mut dl, s, q, k, c, v0, gk, beta, scale)
     ns
+
+## `gdn_head` into `ns` (`u`, `o`, `col` and `dl` lists of a row each, at 0):
+## every list a parameter, so the column steps run on vectors.
+fn gdn_head_into(
+    mut ns List[float],
+    mut u List[float],
+    mut o List[float],
+    mut col List[float],
+    mut dl List[float],
+    s List[float],
+    q List[float],
+    k List[float],
+    c List[float],
+    v0 int,
+    gk List[float],
+    beta float,
+    scale float,
+)
+    hv := u.len()
+    for i in 0..k.len()
+        gdn_col1_from(mut col, mut u, s, i * hv, gk[i], k[i])
+        ns.extend(col)
+    for j in 0..hv
+        dl[j] = (c[v0 + j] - u[j]) * beta
+    for i in 0..k.len()
+        gdn_col2(mut ns, mut o, i * hv, dl, k[i], q[i])
+    for j in 0..hv
+        ns.push(o[j] * scale)
+
+## `gdn_col1` from the old state `s` into `col`.
+fn gdn_col1_from(mut col List[float], mut u List[float], s List[float], b int, gi float, ki float)
+    for j in 0..u.len()
+        e := s[b + j] * gi
+        col[j] = e
+        u[j] = u[j] + e * ki
+
+## The state of `st` by columns (`GdnState.cols`), its copies too: a state
+## read from a prefix file is by rows.
+fn gdn_by_cols(g Gdn, st ref GdnState)
+    if st.cols != 0 or g.hv == 0
+        return
+    hs := g.hv * g.hk
+    st.s = [gdn_cols(r, g.hv, g.hk).concat(r[hs..]) for r in st.s]
+    st.ck = [[gdn_cols(r, g.hv, g.hk).concat(r[hs..]) for r in cp] for cp in st.ck]
+    st.cols = g.hv
+
+## The heads `s` by rows, as a prefix file keeps them: `s` itself when
+## `cols` is 0, else `gdn_rows` of each (`hv` is `cols`).
+pub fn gdn_by_rows(s List[List[float]], cols int) List[List[float]]
+    if cols == 0
+        return s
+    [gdn_rows(r, r[r.len() - cols..], cols, r.len() / cols - 1) for r in s]
 
 ## Replays the positions the state is behind its history (after
 ## `truncate`).
 fn gdn_catch_up(g Gdn, st ref GdnState, eps float)
+    gdn_by_cols(g, st)
     w := gdn_conv(g)
     have := st.hist.len() / w
     while st.n < have
@@ -396,9 +479,13 @@ fn gdn_gate_out(g Gdn, o List[float], z List[float], eps float) List[float]
     mut out := List[float]()
     for h in 0..g.nv
         y := rms(o[h * g.hv..(h + 1) * g.hv], g.norm, eps)
+        if not kda
+            # On vectors (`silu_gate`): the same bits, as `a * b` is `b * a`.
+            out.extend(silu_gate(z, h * g.hv, y))
+            continue
         for j in 0..g.hv
             zz := z[h * g.hv + j]
-            out.push(y[j] * (if kda then 1.0 / (1.0 + (-zz).exp()) else silu1(zz)))
+            out.push(y[j] * (1.0 / (1.0 + (-zz).exp())))
     out
 
 ## `gdn_token` for the tokens `ps` of one stream in order: the convolutions
@@ -413,11 +500,7 @@ fn gdn_run(g Gdn, ps List[List[List[float]]], st ref GdnState, eps float) List[L
     t0 := st.n
     for p in ps
         _t := gdn_push(g, p, st)
-    w := gdn_conv(g)
-    parts := [
-        gdn_conv_run(g, st, t0, nt, c * w / GDN_PARTS, (c + 1) * w / GDN_PARTS) par
-        for c in 0..GDN_PARTS
-    ]
+    parts := gdn_conv_parts(g, mut st.hist, t0, nt)
     cs := [[pt[t] for pt in parts].flatten() for t in 0..nt]
     kd := g.nk * g.hk
     scale := 1.0 / g.hv.to_float().sqrt()
@@ -433,95 +516,182 @@ fn gdn_run(g Gdn, ps List[List[List[float]]], st ref GdnState, eps float) List[L
     for t in 0..nt
         if gdn_copy_due(st, t0 + t + 1)
             cks.push(t)
-    r := g.nv / g.nk
-    heads := [
-        gdn_run_head(
-            g,
-            st,
-            qs,
-            ks,
-            cs,
-            ges,
-            t0,
-            h,
-            if g.tiled then h % g.nk else h / r,
-            scale,
-            cks,
-        ) par
-        for h in 0..g.nv
-    ]
-    st.s = [hd.s for hd in heads]
+    # Each token's rates, `nv` a token (read here: the heads below run
+    # with the state lent out of `st`).
+    bs := [st.gb[(t0 + t) * (ng + g.nv) + ng + h] for t in 0..nt for h in 0..g.nv]
+    os, cps := gdn_run_heads(g, mut st.s, qs, ks, cs, ges, bs, scale, cks)
     for i in 0..cks.len()
-        gdn_keep(st, [hd.ck[i] for hd in heads], t0 + cks[i] + 1)
+        gdn_keep(st, [cp[i] for cp in cps], t0 + cks[i] + 1)
     st.n = t0 + nt
-    [gdn_gate_out(g, [hd.o[t] for hd in heads].flatten(), ps[t][1], eps) for t in 0..nt]
+    [gdn_gate_out(g, [o[t] for o in os].flatten(), ps[t][1], eps) for t in 0..nt]
 
 ## Channels `i0` to `i1 - 1` of `gdn_conv_at` for the `nt` positions from
 ## `t0`: one list a position.
-fn gdn_conv_run(g Gdn, st ref GdnState, t0 int, nt int, i0 int, i1 int) List[List[float]]
-    [gdn_conv_part(g, st, t0 + t, i0, i1) for t in 0..nt]
+fn gdn_conv_run(g Gdn, hist List[float], t0 int, nt int, i0 int, i1 int) List[List[float]]
+    [gdn_conv_part(g, hist, t0 + t, i0, i1) for t in 0..nt]
 
-## A value head of `gdn_run`: its state after the run (`gdn_head`'s list),
-## its outputs a token, and its state after each token `cks` names.
-struct RunHead
-    s List[float]
-    o List[List[float]]
-    ck List[List[float]]
-
-## Value head `h` (key head `kh`) of `gdn_run` over the run's tokens from
-## position `t0`: `gdn_head` token after token on one list changed in place,
-## each number computed as there.
-fn gdn_run_head(
+## The value heads of `gdn_run` on the pool (`gdn_run_head`), each
+## replacing its list of `heads` with its state after the run: each head's
+## outputs a token, and its states after the tokens `cks` names.
+fn gdn_run_heads(
     g Gdn,
-    st ref GdnState,
+    mut heads List[List[float]],
     qs List[List[List[float]]],
     ks List[List[List[float]]],
     cs List[List[float]],
     ges List[List[float]],
-    t0 int,
+    bs List[float],
+    scale float,
+    cks List[int],
+)(List[List[List[float]]], List[List[List[float]]])
+    r := g.nv / g.nk
+    mut os := [List[List[float]]() for _h in 0..g.nv]
+    mut cps := [List[List[float]]() for _h in 0..g.nv]
+    par for h in 0..g.nv
+        kh := if g.tiled then h % g.nk else h / r
+        s1, o1, c1 := gdn_run_head(g, heads[h], qs, ks, cs, ges, bs, h, kh, scale, cks)
+        heads[h] = s1
+        os[h] = o1
+        cps[h] = c1
+    (os, cps)
+
+## Value head `h` (key head `kh`) of `gdn_run` over the run's tokens from
+## its state `old`: `gdn_head` token after token, the first from `old` into
+## a new list, the rest on that list in place, each number computed as
+## there. Its state after the run, its outputs a token, and its state after
+## each token `cks` names.
+fn gdn_run_head(
+    g Gdn,
+    old List[float],
+    qs List[List[List[float]]],
+    ks List[List[List[float]]],
+    cs List[List[float]],
+    ges List[List[float]],
+    bs List[float],
     h int,
     kh int,
     scale float,
     cks List[int],
-) RunHead
+)(List[float], List[List[float]], List[List[float]])
     hv := g.hv
     hk := g.hk
     kd := g.nk * hk
     v0 := 2 * kd + h * hv
-    ng := gdn_gates(g)
     kda := g.kda != none
-    mut s := st.s[h]
+    # The state by columns (`tr[i * hv + j]` row `j`, column `i`, then the
+    # outputs, `GdnState.cols`): each column's step runs on vectors over the
+    # rows (`gdn_col1`, `gdn_col2`), each row's sums still added column
+    # after column, so the bits are those of the rows one at a time.
+    mut tr := List[float]()
+    tr.reserve(hv * hk + hv)
     mut os := List[List[float]]()
     mut ck := List[List[float]]()
     mut c := 0
+    mut u := [0.0 for _j in 0..hv]
+    mut o := [0.0 for _j in 0..hv]
+    mut col := [0.0 for _j in 0..hv]
+    mut dl := [0.0 for _j in 0..hv]
     for t in 0..cs.len()
         q := qs[t][kh]
         k := ks[t][kh]
-        ct := cs[t]
         ge := ges[t]
         gk := if kda then ge[h * hk..(h + 1) * hk] else [ge[h] for _i in 0..hk]
-        beta := st.gb[(t0 + t) * (ng + g.nv) + ng + h]
+        beta := bs[t * g.nv + h]
         mut out := List[float]()
-        out.reserve(hv)
-        for j in 0..hv
-            at := j * hk
-            mut sum := 0.0
-            for i in 0..hk
-                s[at + i] = s[at + i] * gk[i]
-                sum += s[at + i] * k[i]
-            dl := (ct[v0 + j] - sum) * beta
-            mut o := 0.0
-            for i in 0..hk
-                s[at + i] += dl * k[i]
-                o += s[at + i] * q[i]
-            out.push(o * scale)
-        for j in 0..hv
-            s[hv * hk + j] = out[j]
+        if t == 0
+            gdn_head_into(
+                mut tr,
+                mut u,
+                mut o,
+                mut col,
+                mut dl,
+                old,
+                q,
+                k,
+                cs[t],
+                v0,
+                gk,
+                beta,
+                scale,
+            )
+            out = tr[hv * hk..]
+        else
+            gdn_step_cols(mut tr, mut u, mut o, mut dl, gk, k, q, cs[t], v0, beta)
+            out = [o[j] * scale for j in 0..hv]
+            if (c < cks.len() and cks[c] == t) or t == cs.len() - 1
+                for j in 0..hv
+                    tr[hv * hk + j] = out[j]
         if c < cks.len() and cks[c] == t
-            ck.push(s)
+            ck.push(tr)
             c += 1
         os.push(out)
-    RunHead(s: s, o: os, ck: ck)
+    if cs.is_empty()
+        tr = old
+    (tr, os, ck)
+
+## A head's state (`hv` rows of `hk`, then its `hv` outputs) by columns.
+fn gdn_cols(s List[float], hv int, hk int) List[float]
+    mut tr := List[float]()
+    tr.reserve(hv * hk)
+    for i in 0..hk
+        for j in 0..hv
+            tr.push(s[j * hk + i])
+    tr
+
+## `gdn_cols` undone, the outputs `out` after the rows.
+fn gdn_rows(tr List[float], out List[float], hv int, hk int) List[float]
+    mut s := List[float]()
+    s.reserve(hv * hk + hv)
+    for j in 0..hv
+        for i in 0..hk
+            s.push(tr[i * hv + j])
+    s.extend(out)
+    s
+
+## One token of `gdn_run_head` on the state by columns `tr` (`u`, `o` and
+## `dl` lists of a row each, reused): the rows' outputs left in `o`.
+fn gdn_step_cols(
+    mut tr List[float],
+    mut u List[float],
+    mut o List[float],
+    mut dl List[float],
+    gk List[float],
+    k List[float],
+    q List[float],
+    ct List[float],
+    v0 int,
+    beta float,
+)
+    hv := u.len()
+    zero(mut u)
+    zero(mut o)
+    for i in 0..k.len()
+        gdn_col1(mut tr, mut u, i * hv, gk[i], k[i])
+    for j in 0..hv
+        dl[j] = (ct[v0 + j] - u[j]) * beta
+    for i in 0..k.len()
+        gdn_col2(mut tr, mut o, i * hv, dl, k[i], q[i])
+
+## Every number of `xs` set to 0.
+fn zero(mut xs List[float])
+    for j in 0..xs.len()
+        xs[j] = 0.0
+
+## Column `b / hv` of `gdn_run_head`'s first sweep: the decayed state, and
+## each row's sum against the key.
+fn gdn_col1(mut s List[float], mut u List[float], b int, gi float, ki float)
+    for j in 0..u.len()
+        e := s[b + j] * gi
+        s[b + j] = e
+        u[j] = u[j] + e * ki
+
+## Column `b / hv` of the second sweep: the delta added, each row's output
+## sum against the query.
+fn gdn_col2(mut s List[float], mut o List[float], b int, dl List[float], ki float, qi float)
+    for j in 0..o.len()
+        f := s[b + j] + dl[j] * ki
+        s[b + j] = f
+        o[j] = o[j] + f * qi
 
 ## A KDA layer's `[qkv, z, ba]` (`gdn_token`'s `p`) of one token from its
 ## normed input `h` and its products `qkv` (`attn_q`, `attn_k`, `attn_v`):
@@ -546,19 +716,20 @@ fn rec_layer_fwd(m Model, l Layer, x List[float], mut c Cache, li int) List[floa
         return ys[0]
     if has_conv(l)
         return conv_layer_fwd(m, l, x, c.conv[li])
-    g := l.gdn else return x
-    cfg := m.cfg
-    h := pre_norm(m, x, l.ln1, l.ln1b)
-    mut p0 := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
-    if al := g.alpha
-        p0[2] = p0[2].concat(matvec(m.d, al, m.bf, h))
-    p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
-    y := gdn_token(g, p, c.gdn[li], cfg.eps)
-    o := post_norm(m, matvec(m.d, l.o, m.bf, y), l.post1)
-    x2 := [x[i] + o[i] for i in 0..cfg.dim]
-    h2 := pre_norm(m, x2, l.ln2, l.ln2b)
-    dn := post_norm(m, mlp_one(m, l, h2, x), l.post2)
-    [x2[i] + dn[i] for i in 0..cfg.dim]
+    if g := l.gdn
+        cfg := m.cfg
+        h := pre_norm(m, x, l.ln1, l.ln1b)
+        mut p0 := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+        if al := g.alpha
+            p0[2] = p0[2].concat(matvec(m.d, al, m.bf, h))
+        p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
+        y := gdn_token(g, p, c.gdn[li], cfg.eps)
+        o := post_norm(m, matvec(m.d, l.o, m.bf, y), l.post1)
+        x2 := [x[i] + o[i] for i in 0..cfg.dim]
+        h2 := pre_norm(m, x2, l.ln2, l.ln2b)
+        dn := post_norm(m, mlp_one(m, l, h2, x), l.post2)
+        return [x2[i] + dn[i] for i in 0..cfg.dim]
+    x
 
 ## `layer_fwd_multi` for a recurrent layer: the products of every token at
 ## once, the recurrence token by token in order, each the numbers
@@ -574,34 +745,35 @@ fn rec_layer_multi(
 ) List[List[float]]
     if has_conv(l)
         return conv_layer_multi(m, l, xs, mut caches, li, owner, mut ns)
-    g := l.gdn else return xs
-    cfg := m.cfg
-    nt := xs.len()
-    hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
-    p := matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns)
-    pa := if al := g.alpha then matvecs_k_ns(
-        m.d,
-        [al],
-        m.bf,
-        hs,
-        mut ns,
-    )[0] else List[List[float]]()
-    mut pjs := List[List[List[float]]]()
-    for j in 0..nt
-        pj := [p[0][j], p[1][j], if pa.is_empty() then p[2][j] else p[2][j].concat(pa[j])]
-        pjs.push(if kd := g.kda then kda_p(m, kd, pj, hs[j]) else pj)
-    mut ys := List[List[float]]()
-    if nt > 1 and owner.all(|o| o == owner[0])
-        # One stream's tokens: the run at once.
-        ys = gdn_run(g, pjs, caches[owner[0]].gdn[li], cfg.eps)
-    else
+    if g := l.gdn
+        cfg := m.cfg
+        nt := xs.len()
+        hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
+        p := matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns)
+        pa := if al := g.alpha then matvecs_k_ns(
+            m.d,
+            [al],
+            m.bf,
+            hs,
+            mut ns,
+        )[0] else List[List[float]]()
+        mut pjs := List[List[List[float]]]()
         for j in 0..nt
-            ys.push(gdn_token(g, pjs[j], caches[owner[j]].gdn[li], cfg.eps))
-    os := [post_norm(m, o, l.post1) for o in matvecs_k_ns(m.d, [l.o], m.bf, ys, mut ns)[0]]
-    x2 := [[xs[j][i] + os[j][i] for i in 0..cfg.dim] for j in 0..nt]
-    h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
-    dn := [post_norm(m, y, l.post2) for y in mlp_tokens(m, l, h2, xs, mut ns)]
-    [[x2[j][i] + dn[j][i] for i in 0..cfg.dim] for j in 0..nt]
+            pj := [p[0][j], p[1][j], if pa.is_empty() then p[2][j] else p[2][j].concat(pa[j])]
+            pjs.push(if kd := g.kda then kda_p(m, kd, pj, hs[j]) else pj)
+        mut ys := List[List[float]]()
+        if nt > 1 and owner.all(|o| o == owner[0])
+            # One stream's tokens: the run at once.
+            ys = gdn_run(g, pjs, caches[owner[0]].gdn[li], cfg.eps)
+        else
+            for j in 0..nt
+                ys.push(gdn_token(g, pjs[j], caches[owner[j]].gdn[li], cfg.eps))
+        os := [post_norm(m, o, l.post1) for o in matvecs_k_ns(m.d, [l.o], m.bf, ys, mut ns)[0]]
+        x2 := [[xs[j][i] + os[j][i] for i in 0..cfg.dim] for j in 0..nt]
+        h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
+        dn := [post_norm(m, y, l.post2) for y in mlp_tokens(m, l, h2, xs, mut ns)]
+        return [[x2[j][i] + dn[j][i] for i in 0..cfg.dim] for j in 0..nt]
+    xs
 
 ## Qwen3-Next's gated attention: the query rows of each head are its query
 ## then its gate (`hd` each); the queries alone, and the gates.
@@ -636,6 +808,7 @@ fn ggdn(d bytes, g Gguf, arch str, p str) Gdn ! Fail
     Gdn(
         w: w,
         dc: dc,
+        wt: gdn_taps(w, dc),
         dt: gvec(d, g, "{p}.ssm_dt.bias")?,
         a: gvec(d, g, "{p}.ssm_a")?,
         norm: gvec(d, g, "{p}.ssm_norm.weight")?,
@@ -664,6 +837,7 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
     Gdn(
         w: w,
         dc: dc,
+        wt: gdn_taps(w, dc),
         dt: dt,
         a: a,
         norm: gvec(d, g, "{p}.ssm_norm.weight")?,

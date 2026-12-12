@@ -23,7 +23,8 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             lead=1, shared=1, rope=16, qk_norm=False, probs_b=False, gating=0, norm=None, scale=0.0,
             groups=0, groups_used=0, qkv_fused=False, qkv_bias=False, o_bias=False, att_gate=False,
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
-            head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False)
+            head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
+            no_gate=False, ergo=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -47,6 +48,25 @@ SPECS = {
     # 8 experts in groups of 2, so 4 chunk experts of 16.
     "grovemoe": dict(lead=0, shared=0, qk_norm=True, grove=True,
                      extra={"experts_per_group": 2, "expert_group_scale": 0.5, "expert_chunk_feed_forward_length": 16}),
+    # Every second layer a mixture in a latent width of 32; rotation on the window layers only
+    # (window 8, every fourth layer full); post norms; q and k norms.
+    "maion-coder": dict(lead=0, shared=0, qk_norm=True, post_norms=True, moe_step=2, latent=32, norm=True, swa=8,
+                        extra={"interleave_moe_layer_step": 2, "moe_latent_size": 32,
+                               "attention.sliding_window_pattern": [True, True, True, False]}),
+    # Window 8 on three of four layers, rotation on all but the last (its own pattern), attention
+    # sinks, q and k norms, sigmoid routing with a selection bias; a window base the graph ignores.
+    "flint": dict(qk_norm=True, sinks=True, probs_b=True, gating=2, norm=True, scale=2.5, swa=8,
+                  extra={"attention.sliding_window_pattern": [True, True, True, False],
+                         "attention.rope_pattern": [1, 1, 1, 0],
+                         "rope.freq_base_swa": 500.0}),
+    # Dense, five layers: windows and rotation on four of five, the fifth full and unrotated;
+    # an output gate, post norms, values mixed with the scaled embedding, clamped SwiGLUs.
+    "ricursive": dict(layers=5, lead=5, shared=0, qk_norm=True, att_gate=True, post_norms=True, swa=8,
+                      vres=True, extra={"embedding_scale": 1.5, "swiglu_clamp": [0.8, 0.0, 1.5, 0.8, 0.0]}),
+    # One dense layer then experts with a shared one, all ReLU-squared with no gate; per-feature
+    # residual scales, post norms (each expert's its own); windows and rotation on three of four.
+    "ergo": dict(qk_norm=True, post_norms=True, probs_b=True, norm=True, scale=2.0, swa=8, no_gate=True,
+                 ergo=True),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -103,7 +123,10 @@ def main():
     if s["swa"]:
         k("attention.sliding_window", s["swa"])
     for name, v in s["extra"].items():
-        k(name, v)
+        if isinstance(v, list):
+            w.add_key_value(f"{arch}.{name}", v, gguf.GGUFValueType.ARRAY, sub_type=kind(v[0]))
+        else:
+            k(name, v)
     for name, f in src.fields.items():
         if name.startswith("tokenizer."):
             v = f.contents()
@@ -157,18 +180,30 @@ def main():
         if s["qk_norm"]:
             t(f"{p}.attn_q_norm.weight", hd, one=True)
             t(f"{p}.attn_k_norm.weight", hd, one=True)
+        if s["sinks"]:
+            t(f"{p}.attn_sinks.weight", nh, sd=1.0)
         if s["att_gate"]:
             t(f"{p}.attn_gate.weight", nq, dim)
+        if s["vres"]:
+            t(f"{p}.attn_vres_lambda.weight", 1, sd=1.0)
         if s["out_norm"]:
             t(f"{p}.attn_output_norm.weight", dim, one=True)
         elif s["post_attn_norm"]:
             t(f"{p}.post_attention_norm.weight", dim, one=True)
+        elif s["post_norms"]:
+            t(f"{p}.post_attention_norm.weight", dim, one=True)
+            t(f"{p}.ffn_norm.weight", dim, one=True)
+            t(f"{p}.post_ffw_norm.weight", dim, one=True)
         else:
             t(f"{p}.ffn_norm.weight", dim, one=True)
             if s["norm_bias"]:
                 t(f"{p}.ffn_norm.bias", dim, sd=0.1)
+        if s["ergo"]:
+            t(f"{p}.attn_resid_scale.weight", dim, one=True)
+            t(f"{p}.ffn_resid_scale.weight", dim, one=True)
         if i < s["lead"] or (i + 1) % s["moe_step"] != 0:
-            t(f"{p}.ffn_gate.weight", s["ffn"], dim)
+            if not s["no_gate"]:
+                t(f"{p}.ffn_gate.weight", s["ffn"], dim)
             t(f"{p}.ffn_up.weight", s["ffn"], dim)
             t(f"{p}.ffn_down.weight", dim, s["ffn"])
             continue
@@ -177,9 +212,14 @@ def main():
         t(f"{p}.ffn_gate_inp.weight", ne, dim, sd=0.5)
         if s["probs_b"]:
             t(f"{p}.exp_probs_b.bias", ne, sd=0.1)
-        t(f"{p}.ffn_gate_exps.weight", ne, fe, dim)
-        t(f"{p}.ffn_up_exps.weight", ne, fe, dim)
-        t(f"{p}.ffn_down_exps.weight", ne, dim, fe)
+        ed = s["latent"] or dim
+        if s["latent"]:
+            t(f"{p}.ffn_latent_down.weight", ed, dim)
+            t(f"{p}.ffn_latent_up.weight", dim, ed)
+        if not s["no_gate"]:
+            t(f"{p}.ffn_gate_exps.weight", ne, fe, ed)
+        t(f"{p}.ffn_up_exps.weight", ne, fe, ed)
+        t(f"{p}.ffn_down_exps.weight", ne, ed, fe)
         if s["grove"]:
             nc, fc = ne // s["extra"]["experts_per_group"], s["extra"]["expert_chunk_feed_forward_length"]
             t(f"{p}.ffn_gate_chexps.weight", nc, fc, dim)
@@ -187,9 +227,14 @@ def main():
             t(f"{p}.ffn_down_chexps.weight", nc, dim, fc)
         if s["shared"]:
             fs = s["ffn_sh"] * s["shared"]
-            t(f"{p}.ffn_gate_shexp.weight", fs, dim)
+            if not s["no_gate"]:
+                t(f"{p}.ffn_gate_shexp.weight", fs, dim)
             t(f"{p}.ffn_up_shexp.weight", fs, dim)
             t(f"{p}.ffn_down_shexp.weight", dim, fs)
+        if s["ergo"]:
+            t(f"{p}.ffn_post_exp_norm.weight", ne, dim, one=True)
+            if s["shared"]:
+                t(f"{p}.ffn_post_shexp_norm.weight", dim, one=True)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()

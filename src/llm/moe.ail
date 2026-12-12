@@ -93,6 +93,13 @@ pub struct Moe
     ## else `min(silu(g), L) * clamp(u, -L, L)`.
     clamp float = 0.0
     clamp_gate bool = false
+    ## `sel_bias` is added to the router's logits rather than to the
+    ## probabilities (Bienenelfe, `BIEN_ARCHS`).
+    sel_logits bool = false
+    ## Maion-Coder's latent width: `ffn_latent_down` and `ffn_latent_up`
+    ## around the experts, which read and write the latent (`dim` is its
+    ## width), the router the normed input (`router_raw`); empty for none.
+    lat List[QLin] = []
 
 ## Whether `l` is a mixture-of-experts layer.
 fn has_moe(l Layer) bool
@@ -182,9 +189,11 @@ fn moe_pick(mo Moe, lg List[float])(List[int], List[float])
         [sigmoid(a) for a in lg]
     else
         lg
-    sel := if mo.sel_bias.is_empty() then probs else [
-        probs[e] + mo.sel_bias[e]
-        for e in 0..probs.len()
+    # Bienenelfe adds the selection bias to the logits, not the probabilities.
+    base := if mo.sel_logits then lg else probs
+    sel := if mo.sel_bias.is_empty() then base else [
+        base[e] + mo.sel_bias[e]
+        for e in 0..base.len()
     ]
     ids := expert_top_k(group_mask(mo, sel), mo.used)
     mut w := [probs[e] for e in ids]
@@ -249,6 +258,12 @@ fn moe_act(mo Moe, g List[float], u List[float]) List[float]
 ## The mixture-of-experts MLP of one token's normed input `x` (`x0` the
 ## layer's input, which the router reads where `Moe.router_raw`): `dim`
 ## numbers to add to the residual.
+## The latent mixture (`Moe.lat`) of one token's normed input `h2`: the
+## experts on its latent, the router on `h2`, the output widened back.
+fn moe_latent(m Model, mo Moe, h2 List[float]) List[float]
+    lat := matvec(m.d, mo.lat[0], m.bf, h2)
+    matvec(m.d, mo.lat[1], m.bf, moe_fwd(m, mo, lat, h2))
+
 pub fn moe_fwd(m Model, mo Moe, x List[float], x0 List[float]) List[float]
     lg := router_logits(m, mo.router, if mo.router_raw then x0 else x)
     ids, w := moe_pick(mo, lg)
@@ -443,6 +458,13 @@ fn mlp_tokens(
     mut ns List[int],
 ) List[List[float]]
     if mo := l.moe
+        if mo.lat.len() == 2
+            lats := matvecs_k_ns(m.d, [mo.lat[0]], m.bf, h2, mut ns)[0]
+            ys := if h2.len() > 1 and moe_batch_ok(m, mo) then moe_tokens(m, mo, lats, h2) else [
+                moe_fwd(m, mo, lats[j], h2[j])
+                for j in 0..h2.len()
+            ]
+            return matvecs_k_ns(m.d, [mo.lat[1]], m.bf, ys, mut ns)[0]
         if xm := m.xmoe
             if h2.len() > 1 and mo.ch.len() != 3
                 return xmoe_tokens(m, xm, mo, h2, xs)
@@ -724,7 +746,7 @@ MOE_SOFTMAX_ARCHS := [
     "grovemoe",
 ]
 
-MOE_SIGMOID_ARCHS := ["afmoe", "minicpm5_moe", "glm4moe"]
+MOE_SIGMOID_ARCHS := ["afmoe", "minicpm5_moe", "glm4moe", "ergo"]
 
 ## Llama 4 weighs by the sigmoid whatever its file says (llama.cpp).
 MOE_SIGMOID_ALWAYS := ["llama4"]
@@ -747,6 +769,7 @@ MOE_NORM_ARCHS := [
     "lfm2moe",
     "qwen3next",
     "kimi-linear",
+    "maion-coder",
 ]
 
 fn moe_norm(g Gguf, arch str) bool
@@ -764,6 +787,10 @@ fn moe_act_of(arch str) int
     if arch == "smallthinker"
         return MOE_RELU
     MOE_SILU
+
+## Bienenelfe (`kolibri1` its older name): the selection bias goes on the
+## router's logits (llama.cpp's graph), the weights from the unbiased ones.
+BIEN_ARCHS := ["bienenelfe1", "kolibri1"]
 
 ## The architectures whose expert limit clamps the gate before the SiLU
 ## (llama.cpp's `ggml_swiglu_clamp` list in `build_moe_ffn`).
@@ -808,7 +835,7 @@ fn grouter(d bytes, g Gguf, p str, n int) Router ! Fail
 
 ## The experts of layer `i` (prefix `p`) of a GGUF file of architecture
 ## `arch` with `dim` wide hidden states.
-fn gmoe(d bytes, g Gguf, arch str, p str, i int, dim int) Moe ! Fail
+fn gmoe(d bytes, g Gguf, arch str, p str, i int, wd int) Moe ! Fail
     n := meta_int(g, "{arch}.expert_count")?
     used := meta_layer_int(d, g, "{arch}.expert_used_count", i)?
     if used < 1 or used > n
@@ -819,6 +846,11 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, dim int) Moe ! Fail
     gate := glin(d, g, gname)?
     up := glin(d, g, uname)?
     down := glin(d, g, "{p}.ffn_down_exps")?
+    # Experts in a latent width (Maion-Coder; Metis reads its own, metis.ail).
+    mut lat := List[QLin]()
+    if g.tensors.contains("{p}.ffn_latent_down.weight") and arch != "metis16"
+        lat = [glin(d, g, "{p}.ffn_latent_down")?, glin(d, g, "{p}.ffn_latent_up")?]
+    dim := if lat.len() == 2 then lat[0].rows else wd
     per := if fused then 2 * n else n
     if gate.rows % per != 0 or up.rows != gate.rows
         return Fail(msg: "{gname}: {gate.rows} rows for {n} experts")
@@ -872,9 +904,11 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, dim int) Moe ! Fail
         clamp: meta_layer_float(d, g, "{arch}.swiglu_clamp_exp", i)?,
         clamp_gate: SWIGLU_CLAMP_ARCHS.contains(arch),
         sel_bias: gvec_opt(d, g, "{p}.exp_probs_b.bias")?,
+        sel_logits: BIEN_ARCHS.contains(arch),
         sh: sh,
         sh_inp: gvec_opt(d, g, "{p}.ffn_gate_inp_shexp.weight")?,
-        router_raw: arch == "smallthinker",
+        router_raw: arch == "smallthinker" or lat.len() == 2,
+        lat: lat,
         groups: if v := g.meta.get("{arch}.expert_group_count") then v.i else 0,
         groups_used: if v := g.meta.get("{arch}.expert_group_used_count") then v.i else 0,
         weight_before: arch == "llama4",

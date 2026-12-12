@@ -48,11 +48,26 @@ def read_gguf(path):
         if t == 9:
             et, n = take("I"), take("Q")
             if et == 8:
-                for _ in range(n):
-                    at[0] += 8 + struct.unpack_from("<Q", data, at[0])[0]
+                # Strings are skipped, but for the vocabulary's end-of-turn texts (stop_ids).
+                found = {}
+                for i in range(n):
+                    k = struct.unpack_from("<Q", data, at[0])[0]
+                    if key[0] == "tokenizer.ggml.tokens" and k < 64:
+                        w = bytes(data[at[0] + 8:at[0] + 8 + k]).decode("utf-8", "replace")
+                        if w in EOT_TEXTS and w not in found:
+                            found[w] = i
+                    at[0] += 8 + k
+                if key[0] == "tokenizer.ggml.tokens":
+                    meta["tokenizer.ggml.eot_texts"] = found
                 return None
             if n > 4096:
-                at[0] += n * struct.calcsize("<" + SCALAR[et])
+                size = struct.calcsize("<" + SCALAR[et])
+                if key[0] == "tokenizer.ggml.token_type" and "tokenizer.ggml.eot_texts" in meta:
+                    # Only control and user-defined tokens end a generation (ail-llm's specials).
+                    meta["tokenizer.ggml.eot_texts"] = {
+                        w: i for w, i in meta["tokenizer.ggml.eot_texts"].items()
+                        if struct.unpack_from("<" + SCALAR[et], data, at[0] + i * size)[0] in (3, 4)}
+                at[0] += n * size
                 return None
             # A short array of numbers (per-layer values: LFM2's head_count_kv; OpenELM's and
             # DeciLM's head counts and widths; Apertus's xIELU).
@@ -65,9 +80,10 @@ def read_gguf(path):
     take("I")
     n_tensors, n_meta = take("Q"), take("Q")
     meta = {}
+    key = [""]
     for _ in range(n_meta):
-        key = text()
-        meta[key] = value(take("I"))
+        key[0] = text()
+        meta[key[0]] = value(take("I"))
     infos = []
     for _ in range(n_tensors):
         name = text()
@@ -269,16 +285,31 @@ class LazyMat:
                                for r in range(self.r0, self.r1, step)])
 
 
+# The texts ail-llm and llama.cpp take as an end of generation wherever a vocabulary has
+# them (src/llm/tok.ail EOG_TEXTS).
+EOT_TEXTS = ["<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<end_of_turn>",
+             "<|endoftext|>", "<|eom_id|>", "<EOT>", "_<EOT>", "[EOT]", "[EOS]", "<|end_of_text|>",
+             "<end_of_utterance>", "<\uff5cend\u2581of\u2581sentence\uff5c>", "</s>", "<|flush|>", "<|calls|>",
+             "<eos>", "<turn|>", "<|tool_response>", "[e~[", "<|ifm|im_end|>"]
+
+
+def stop_ids(meta):
+    """The ids that end generation: the end token, the file's eot_token_id and every token of
+    the vocabulary's EOT_TEXTS (llama.cpp's end-of-generation set)."""
+    ids = [meta.get("tokenizer.ggml.eos_token_id", -1), meta.get("tokenizer.ggml.eot_token_id", -1)]
+    return ids + list(meta.get("tokenizer.ggml.eot_texts", {}).values())
+
+
 def get_opt(data, t, name):
     return dequant(data, t[name]).astype(np.float64) if name in t else None
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
-RELU_SQR = {"arcee", "nemotron", "plm", "jais2"}
+RELU_SQR = {"arcee", "nemotron", "plm", "jais2", "ergo"}
 MROPE_ARCHS = {"qwen2vl", "qwen3vl", "hunyuan_vl", "qwen35", "paddleocr"}
 IMROPE_ARCHS = {"qwen3vl", "qwen35"}
 
@@ -313,8 +344,7 @@ class GModel(Model):
         data, meta, t = read_gguf(path)
         arch = meta["general.architecture"]
         g = lambda k, d=None: meta.get(f"{arch}.{k}", d)
-        eos = [meta.get(k, -1) for k in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"]]
-        self.cfg = {"eos_token_id": eos}
+        self.cfg = {"eos_token_id": stop_ids(meta)}
         self.n_layers = g("block_count") - g("nextn_predict_layers", 0)
         # Head counts and MLP widths may be per layer (OpenELM, DeciLM): lists. A KV head
         # count of 0 marks a layer without attention (LFM2's short convolutions, lfm.ail).
@@ -396,7 +426,7 @@ class GModel(Model):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "jamba" or (arch == "granitehybrid" and not g("rope.scaling.finetuned", True)):
             self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
-        elif arch in ("exaone-moe", "limite", "maple"):
+        elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1", "maion-coder", "ricursive", "ergo"):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "llama4" and swa:
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
@@ -436,7 +466,7 @@ class GModel(Model):
         self.inv_swa = None
         self.swa_plain = False
         # OLMo 2/3, Cohere 2 and EXAONE 4 rotate their window layers with the global base.
-        swa_global = arch in ("olmo2", "cohere2", "exaone4")
+        swa_global = arch in ("olmo2", "cohere2", "exaone4", "flint", "ergo")
         if not swa_global and (arch in ("gemma3", "gemma3n") or g("rope.freq_base_swa") is not None):
             # The window layers may rotate their own count (rope.dimension_count_swa).
             nrs = g("rope.dimension_count_swa", self.n_rot)
@@ -530,6 +560,14 @@ class GModel(Model):
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
             L["post1"] = None if oss or n2 == "post_attention_norm" else post(f"blk.{i}.post_attention_norm")
             L["sinks"] = opt(f"blk.{i}.attn_sinks.weight")
+            # Ergo's per-feature residual scales: the output plus the input times them.
+            L["ares"], L["fres"] = opt(f"blk.{i}.attn_resid_scale.weight"), opt(f"blk.{i}.ffn_resid_scale.weight")
+            # Ricursive: the values read the scaled embedding plus sigmoid(lambda) times the normed
+            # input's difference from it; its SwiGLU clamped (llama.cpp's ggml_swiglu_clamp).
+            lam = opt(f"blk.{i}.attn_vres_lambda.weight")
+            L["vres"] = None if lam is None else 1.0 / (1.0 + np.exp(-float(lam[0])))
+            sc = g("swiglu_clamp", 0.0) if arch == "ricursive" else 0.0
+            L["swclamp"] = float(sc[i] if isinstance(sc, list) else sc)
             L["att_gate"] = get(f"blk.{i}.attn_gate.weight") if (f"blk.{i}.attn_gate.weight" in t and f"blk.{i}.ssm_ba.weight" not in t) else None
             L["mla"] = None
             L["nh"], L["nkv"] = self.nh_l[i], self.nkv_l[i]
@@ -686,10 +724,13 @@ class GModel(Model):
         fused = f"{p}.ffn_gate_up_exps.weight" in t
         gname = f"{p}.ffn_gate_up_exps.weight" if fused else f"{p}.ffn_gate_exps.weight"
         uname = f"{p}.ffn_gate_up_exps.weight" if fused else f"{p}.ffn_up_exps.weight"
+        ergo = arch == "ergo"
+        if ergo:
+            gname = uname  # Ergo's experts have no gate: up, ReLU squared, down
         rows = t[gname][1][0] * t[gname][1][1]
         ffn = rows // (2 * n if fused else n)
         bias = lambda name: get_opt(data, t, name)
-        gating = g("expert_gating_func", 0) or (2 if arch in ("afmoe", "minicpm5_moe", "glm4moe") else 1)
+        gating = g("expert_gating_func", 0) or (2 if arch in ("afmoe", "minicpm5_moe", "glm4moe", "ergo") else 1)
         if arch in ("gpt-oss", "openai-moe"):
             gating = 3
         if arch == "llama4":
@@ -706,9 +747,9 @@ class GModel(Model):
             "gstride": 2 * ffn if fused else ffn, "uoff": ffn if fused else 0,
             "gating": gating,
             "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3", "smallthinker", "ernie4_5-moe",
-                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear")
+                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear", "maion-coder")
             or bool(g("expert_weights_norm", arch == "mellum")),
-            "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker",
+            "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker" or f"{p}.ffn_latent_down.weight" in t,
             "groups": g("expert_group_count", 0), "groups_used": g("expert_group_used_count", 0),
             "scale": 0.0 if arch == "lfm2moe" else g("expert_weights_scale", 0.0),
             "oai": arch in ("gpt-oss", "openai-moe"),
@@ -717,6 +758,7 @@ class GModel(Model):
             "clamp": (lambda c: float(c[i] if isinstance(c, list) else c))(g("swiglu_clamp_exp", 0.0)),
             "clamp_gate": arch in ("maple", "deepseek4", "deepseek41", "glm5-next", "hy_v4", "hy_v4_flash"),
             "sel_b": bias(f"{p}.exp_probs_b.bias"),
+            "sel_logits": arch in ("bienenelfe1", "kolibri1"),
             "sh": None, "sh_inp": bias(f"{p}.ffn_gate_inp_shexp.weight"),
         }
         # Dequantized experts kept for later tokens: about 3 GB of float32 over all layers
@@ -724,17 +766,27 @@ class GModel(Model):
         per = 3 * ffn * self.dim * 4
         M["cache_max"] = max(1, int(float(os.environ.get("REF_MOE_CACHE", "3e9")) / (per * self.n_layers)))
         M["ch"] = None
+        M["lat"], M["dim"] = None, self.dim
+        if f"{p}.ffn_latent_down.weight" in t:
+            M["lat"] = [dequant(data, t[f"{p}.ffn_latent_{w}.weight"]).astype(np.float64) for w in ("down", "up")]
+            M["dim"] = g("moe_latent_size")
         if f"{p}.ffn_down_chexps.weight" in t:
             # GroveMoE's chunk experts.
             M["ch"] = [dequant(data, t[f"{p}.ffn_{w}_chexps.weight"]).astype(np.float64) for w in ("gate", "up", "down")]
             M["ch_group"] = g("experts_per_group", 1)
             M["ch_scale"] = g("expert_group_scale", 1.0)
         if f"{p}.ffn_down_shexp.weight" in t:
-            M["sh"] = [dequant(data, t[f"{p}.ffn_{w}_shexp.weight"]).astype(np.float64) for w in ("gate", "up", "down")]
+            M["sh"] = [dequant(data, t[f"{p}.ffn_{w}_shexp.weight"]).astype(np.float64) if not (ergo and w == "gate") else None
+                       for w in ("gate", "up", "down")]
+        # Ergo: each expert's output RMS-normed and times its own row, the shared expert's its own.
+        M["ergo"] = ergo
+        if ergo:
+            M["exp_norm"] = get_opt(data, t, f"{p}.ffn_post_exp_norm.weight").reshape(n, self.dim)
+            M["sh_norm"] = get_opt(data, t, f"{p}.ffn_post_shexp_norm.weight")
         return M
 
     def moe_fwd(self, M, h, x0):
-        data, dim = M["data"], self.dim
+        data, dim = M["data"], M["dim"]
         lg = M["router"] @ (x0 if M["router_raw"] else h)
         if M["router_b"] is not None:
             lg = lg + M["router_b"]
@@ -745,7 +797,9 @@ class GModel(Model):
             probs = 1.0 / (1.0 + np.exp(-lg))
         else:
             probs = lg
-        sel = probs + M["sel_b"] if M["sel_b"] is not None else probs
+        # Bienenelfe adds the selection bias to the logits.
+        base = lg if M["sel_logits"] else probs
+        sel = base + M["sel_b"] if M["sel_b"] is not None else base
         if M["groups"] > 1:
             # Group-limited routing: groups scored by their two best, the best kept.
             per = len(sel) // M["groups"]
@@ -784,6 +838,8 @@ class GModel(Model):
                 xg = np.minimum(gt, 7.0)
                 y = np.clip(u, -7.0, 7.0)
                 a = xg / (1.0 + np.exp(-1.702 * xg)) * (y + 1.0)
+            elif M["ergo"]:
+                a = np.maximum(u, 0.0) ** 2
             elif M["relu"]:
                 a = np.maximum(gt, 0.0) * u
             elif M["clamp"] > 0.0:
@@ -799,6 +855,8 @@ class GModel(Model):
             y = wd @ a
             if M["down_b"] is not None:
                 y = y + M["down_b"][e]
+            if M["ergo"]:
+                y = self.rms(y, M["exp_norm"][e])
             out = out + (y if M["before"] else y * w[j])
         if M["ch"] is not None:
             # llama.cpp's GroveMoE graph: chunk experts on the experts' output, picked by
@@ -821,8 +879,11 @@ class GModel(Model):
             out = out + adj * M["ch_scale"]
         if M["sh"] is not None:
             sg, su, sd = M["sh"]
-            gt, u = sg @ h, su @ h
-            y = sd @ (gt / (1.0 + np.exp(-gt)) * u)
+            if M["ergo"]:
+                y = self.rms(sd @ (np.maximum(su @ h, 0.0) ** 2), M["sh_norm"])
+            else:
+                gt, u = sg @ h, su @ h
+                y = sd @ (gt / (1.0 + np.exp(-gt)) * u)
             if M["sh_inp"] is not None:
                 y = y / (1.0 + np.exp(-(M["sh_inp"] @ h)))
             out = out + y
@@ -901,7 +962,11 @@ class GModel(Model):
 
     def mlp(self, L, h):
         if L["moe"] is not None:
-            return self.moe_fwd(L["moe"], h, self.x_in)
+            M = L["moe"]
+            if M["lat"] is not None:
+                # Maion-Coder: the experts in a latent width, the router on the normed input.
+                return M["lat"][1] @ self.moe_fwd(M, M["lat"][0] @ h, h)
+            return self.moe_fwd(M, h, self.x_in)
         u = L["up_proj"] @ h + L["up_proj.b"]
         if L["gate_proj"] is None and L["xielu"] is not None:
             an, ap, be, ep = L["xielu"]
@@ -912,7 +977,11 @@ class GModel(Model):
             a = 0.5 * u * (1.0 + np.tanh(0.7978845608028654 * (u + 0.044715 * u ** 3)))
         else:
             gt = L["gate_proj"] @ h + L["gate_proj.b"]
-            if self.gelu:
+            if L.get("swclamp", 0.0) > 0.0:
+                lim = L["swclamp"]
+                gc = np.minimum(gt, lim)
+                a = gc / (1.0 + np.exp(-gc)) * np.clip(u, -lim, lim)
+            elif self.gelu:
                 a = 0.5 * gt * (1.0 + np.tanh(0.7978845608028654 * (gt + 0.044715 * gt ** 3))) * u
             else:
                 a = gt / (1.0 + np.exp(-gt)) * u
@@ -1019,6 +1088,7 @@ class GModel(Model):
             x = x + self.pos_embd[pos]
         if self.embd_norm[0] is not None:
             x = self.norm(x, *self.embd_norm)
+        self.x0 = x
         for i, L in enumerate(self.layers):
             self.x_in = x  # the layer's input, which SmallThinker's router reads
             h = self.norm(x, L["ln1"], L["ln1b"]) if L["ln1"] is not None or self.ln else x
@@ -1046,7 +1116,8 @@ class GModel(Model):
                         qg = q.reshape(nh, 2, self.hd)
                         q, qgate = qg[:, 0].reshape(-1), qg[:, 1].reshape(-1)
                     k = clip(L["k_proj"] @ h + L["k_proj.b"])
-                    v = clip(L["v_proj"] @ h + L["v_proj.b"]).reshape(nkv, self.hd)
+                    hv = h if L["vres"] is None else self.x0 + (h - self.x0) * L["vres"]
+                    v = clip(L["v_proj"] @ hv + L["v_proj.b"]).reshape(nkv, self.hd)
                 q = q.reshape(nh, self.hd) if self.qk_after else q
                 k = k.reshape(nkv, self.hd) if self.qk_after else k
                 inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
@@ -1112,12 +1183,12 @@ class GModel(Model):
                 h2 = h if L["ln2"] is None else self.norm(x, L["ln2"], L["ln2b"])
                 x = x + (o + self.mlp(L, h2))
                 continue
-            x = x + o * self.res_scale
+            x = x + o * self.res_scale if L.get("ares") is None else o + x * L["ares"]
             h = self.norm(x, L["ln2"], L["ln2b"]) if L["ln2"] is not None or self.ln else x
             dn = self.mlp(L, h)
             if L["post2"] is not None:
                 dn = self.rms(dn, L["post2"])
-            x = x + dn * self.res_scale
+            x = x + dn * self.res_scale if L.get("fres") is None else dn + x * L["fres"]
             if L.get("loop_norm"):
                 x = self.norm(x, self.norm_w, self.norm_b)
         x = self.norm(x, self.norm_w, self.norm_b)
@@ -1150,6 +1221,12 @@ def main():
     elif arch == "hrm_text":
         from hrm_ref import HrmModel
         m = HrmModel(path)
+    elif arch == "talkie":
+        from talkie_ref import TalkieModel
+        m = TalkieModel(path)
+    elif arch == "metis16":
+        from metis_ref import MetisModel
+        m = MetisModel(path)
     elif arch == "zaya1":
         from zaya_ref import ZayaModel
         m = ZayaModel(path)

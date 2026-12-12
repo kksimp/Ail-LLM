@@ -209,6 +209,19 @@ ROPE_NORM_ARCHS := [
     "hy_v4",
 ]
 
+## Architectures whose layer and final RMSNorms have no weights (llama.cpp's
+## graphs build them with none): ones.
+NO_NORM_W_ARCHS := ["hrm_text", "talkie"]
+
+## Layer prefix `p`'s query norm: a vector of `hd`, one for each head, or one
+## gain a head (`nh` numbers: Talkie's), each spread over its head's `hd`.
+fn q_norm_w(d bytes, g Gguf, p str, nh int, hd int) List[float] ! Fail
+    w := gvec_opt(d, g, "{p}.attn_q_norm.weight")?
+    t := g.tensors.get("{p}.attn_q_norm.weight") else return w
+    if t.shape.len() == 2 and w.len() == nh and hd > 1
+        return [w[i / hd] for i in 0..nh * hd]
+    w
+
 ## Whether the file's query and key rows are in llama.cpp's order for its
 ## "normal" rotation (`ROPE_NORM_ARCHS`). GLM 4 and Ling 3 are normal too
 ## unless the file carries M-RoPE sections (`rope.dimension_sections`, GLM
@@ -325,6 +338,14 @@ ARCHS := [
     "mellum",
     "bailingmoe3",
     "maple",
+    "talkie",
+    "metis16",
+    "bienenelfe1",
+    "kolibri1",
+    "maion-coder",
+    "flint",
+    "ricursive",
+    "ergo",
 ]
 
 ## Architectures whose norms are LayerNorm (`Config.norm_ln`, llama.cpp's
@@ -405,11 +426,24 @@ fn swa_pattern(arch str) int
         "llama4" => 4
         "plamo3" => 8
         "mellum" => 4
+        "ricursive" => 5
+        "ergo" => 4
         _ => 0
 
 ## Architectures whose sliding-window layers are always the file's
 ## per-layer array (`attention.sliding_window_pattern`), with no default.
-SWA_ARRAY_ARCHS := ["granite_swa", "lfm3", "spark2_5", "domynedge", "limite", "maple"]
+SWA_ARRAY_ARCHS := [
+    "granite_swa",
+    "lfm3",
+    "spark2_5",
+    "domynedge",
+    "limite",
+    "maple",
+    "bienenelfe1",
+    "kolibri1",
+    "maion-coder",
+    "flint",
+]
 
 ## Architectures whose window pattern starts with the full layer (llama.cpp's
 ## `load_swa_pattern` with `dense_first`): of every `n` layers the first
@@ -430,7 +464,7 @@ fn layer_rotates(arch str, i int, swa_layer bool, swa int, n_layers int) bool
         return (i + 1) % 4 != 0
     if (arch == "exaone4" or arch == "cohere2") and swa > 0
         return swa_layer
-    if arch == "exaone-moe" or arch == "limite" or arch == "maple"
+    if SWA_ROPE_ARCHS.contains(arch)
         return swa_layer
     if arch == "llama4" and swa > 0
         return (i + 1) % 4 != 0
@@ -439,6 +473,18 @@ fn layer_rotates(arch str, i int, swa_layer bool, swa int, n_layers int) bool
     if arch == "smallthinker" and swa > 0
         return i % 4 != 0
     true
+
+## Architectures whose sliding-window layers are the only ones that rotate.
+SWA_ROPE_ARCHS := [
+    "exaone-moe",
+    "limite",
+    "maple",
+    "bienenelfe1",
+    "kolibri1",
+    "maion-coder",
+    "ricursive",
+    "ergo",
+]
 
 ## A layer's output projection `{p}.attn_output`. ERNIE 4.5's graph leaves
 ## out the bias its files may carry (llama.cpp's `build_attn` with no `wo_b`).
@@ -524,6 +570,7 @@ IQ4_NL_VALUES := [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 6
 fn widens(d bytes, t TensorInfo, wide_iq bool) bool
     (["Q5_0", "IQ4_NL", "TQ2_0", "TQ1_0"].contains(t.dtype) and t.shape.len() == 2)
         or (t.dtype == "IQ4_NL" and t.shape.len() == 3)
+        or (t.dtype.starts_with("TQ") and t.shape.len() == 3)
         or ((wide_iq or iq_widen_on()) and iq_widens(d, t))
 
 ## `ps` as one `bytes`, joined in pairs: about log2 of the count copies of
@@ -540,9 +587,10 @@ fn join_pairs(ps List[bytes]) bytes
     cur[0]
 
 ## The tensors `widen_gguf` widens: every `widens` matrix, but the 3-D
-## ones (a mixture's experts: IQ4_NL as Q8_0, IQ3 and IQ1 as Q6_K, 2 to 4
-## times their bytes) only while the widened file stays within `widen_max`.
-fn wide_set(d bytes, g Gguf, wide_iq bool) Set[str]
+## ones (a mixture's experts: IQ4_NL as Q8_0, IQ3 and IQ1 as Q6_K, ternary
+## as Q2_K, 1.3 to 4 times their bytes) only while the widened file stays
+## within `max` bytes (any size when `max` is negative).
+fn wide_set(d bytes, g Gguf, max int, wide_iq bool) Set[str]
     mut wide := Set[str]()
     mut experts := List[str]()
     for n in g.names
@@ -557,9 +605,8 @@ fn wide_set(d bytes, g Gguf, wide_iq bool) Set[str]
     mut total := d.len()
     for n in experts
         t := g.tensors[n]
-        total += (if t.dtype == "IQ4_NL" then (t.nbytes / 18) * 34 else (t.nbytes / gguf_nbytes(t.dtype, 256)) * 210) -
-            t.nbytes
-    if total <= widen_max()
+        total += wide_nbytes(t) - t.nbytes
+    if max < 0 or total <= max
         for n in experts
             wide.add(n)
     wide
@@ -584,49 +631,134 @@ fn widen_max() int
 
 ## The file's bytes and header with the matrices of a format the kernels
 ## lack turned into one they have, value for value: each Q5_0 and IQ4_NL
-## matrix as Q8_0, each TQ2_0 or TQ1_0 one as Q4_0 (bitnet.ail), each IQ3 or
-## IQ1 one as Q6_K (iq.ail, `iq_widens`; IQ3 and IQ1 experts too within
-## `widen_max`, other experts stay as they are: `FMT_Q5_0`, `FMT_IQ4_NL`). With none, or too few to pay for
-## the copy (`widen_pays`), the file stays mapped as it is. Else the header and every tensor are copied into one buffer,
-## each tensor at a multiple of 32 and the Q5_0 ones widened in their place,
-## so the Q5_0 originals are not kept beside their copies: the buffer is the
-## file's size less the Q5_0 bytes plus the Q8_0 ones. The widening runs
-## `WIDEN_BATCH` tensors at a time on the cores, each batch's copies freed
-## once pushed, so the peak is about twice the buffer.
-fn widen_gguf(d bytes, g Gguf, wide_iq bool)(bytes, Gguf)
-    wide := wide_set(d, g, wide_iq)
+## matrix as Q8_0, each TQ2_0 or TQ1_0 one as Q4_0 (bitnet.ail; experts as
+## Q2_K), each IQ3 or IQ1 one as Q6_K (iq.ail, `iq_widens`; experts of these
+## within `widen_max`, other experts stay as they are: `FMT_Q5_0`,
+## `FMT_IQ4_NL`), and whether the bytes are a file's mapping. With none, or
+## too few to pay for the copy (`widen_pays`), the file stays mapped as it is.
+## Else the header and every tensor go into one buffer (`wide_layout`), each
+## tensor at a multiple of 32 and the widened ones in their place, so the
+## originals are not kept beside their copies. The buffer is in memory, its
+## peak about twice its size; with `AIL_LLM_WIDEN_CACHE` set to a directory
+## it is a file there instead (`widen_to_file`), written a batch at a time
+## and mapped, kept for later loads of the same file, and the experts widen
+## whatever `widen_max` says.
+fn widen_gguf(d bytes, g Gguf, path str, wide_iq bool)(bytes, Gguf, bool)
+    dir := env.get("AIL_LLM_WIDEN_CACHE") else ""
+    wide := if dir == "" then wide_set(d, g, widen_max(), wide_iq) else wide_set(d, g, -1, wide_iq)
     if not widen_pays(g, wide)
-        return (d, g)
+        return (d, g, path != "")
+    out, total := wide_layout(g, wide)
+    if dir != "" and path != ""
+        if w := widen_to_file(dir, path, d, g, wide, out, total)
+            return (w, out, true)
     order := g.names.sorted(by: |n| g.tensors[n].off)
-    first := g.tensors[order[0]].off
     mut buf := List[u8]()
-    buf.push_bytes(d[0..first])
-    mut out := g
+    buf.reserve(total)
+    buf.push_bytes(d[0..g.tensors[order[0]].off])
     mut i := 0
     while i < order.len()
         e := (i + WIDEN_BATCH).min(order.len())
-        batch := order[i..e]
-        # Only the widening runs in the tasks; the other tensors are pushed
-        # from the mapped file here.
-        parts := [widen_part(d, g.tensors[n], wide.contains(n)) par for n in batch]
-        for k in 0..batch.len()
-            while buf.len() % 32 != 0
-                buf.push(0.to_u8())
-            t := g.tensors[batch[k]]
-            at := buf.len()
-            if wide.contains(batch[k])
-                push_chunked(mut buf, parts[k], 0, parts[k].len())
-            else
-                push_chunked(mut buf, d, t.off, t.off + t.nbytes)
-            dt := if not wide.contains(batch[k]) then t.dtype elif t.dtype.starts_with("TQ") then "Q4_0" elif IQ_AS_Q6.contains(t.dtype) then "Q6_K" else "Q8_0"
-            out.tensors[batch[k]] = TensorInfo(
-                dtype: dt,
-                shape: t.shape,
-                off: at,
-                nbytes: buf.len() - at,
-            )
+        push_batch(mut buf, d, g, wide, out, order[i..e])
         i = e
-    (bytes.from_list(buf), out)
+    (bytes.from_list(buf), out, false)
+
+## The tensors `batch` (in file order) pushed onto `buf` at their places in
+## `out`: the widened ones (`widen_part`, on the cores) and the others from
+## the file.
+fn push_batch(mut buf List[u8], d bytes, g Gguf, wide Set[str], out Gguf, batch List[str])
+    parts := [widen_part(d, g.tensors[n], wide.contains(n)) par for n in batch]
+    for k in 0..batch.len()
+        o := out.tensors[batch[k]]
+        while buf.len() < o.off
+            buf.push(0.to_u8())
+        t := g.tensors[batch[k]]
+        if wide.contains(batch[k])
+            push_chunked(mut buf, parts[k], 0, parts[k].len())
+        else
+            push_chunked(mut buf, d, t.off, t.off + t.nbytes)
+        assert(buf.len() == o.off + o.nbytes)
+
+## `g` with the tensors `wide` widened (their types and sizes from
+## `wide_dtype` and `wide_nbytes`) and every tensor moved to its place in
+## the widened file: file order, each at a multiple of 32 after the header.
+## Also the widened file's size.
+fn wide_layout(g Gguf, wide Set[str])(Gguf, int)
+    order := g.names.sorted(by: |n| g.tensors[n].off)
+    mut out := g
+    mut at := g.tensors[order[0]].off
+    for n in order
+        t := g.tensors[n]
+        while at % 32 != 0
+            at += 1
+        w := wide.contains(n)
+        nb := if w then wide_nbytes(t) else t.nbytes
+        out.tensors[n] = TensorInfo(
+            dtype: if w then wide_dtype(t) else t.dtype,
+            shape: t.shape,
+            off: at,
+            nbytes: nb,
+        )
+        at += nb
+    (out, at)
+
+## The type a `widens` matrix becomes.
+fn wide_dtype(t TensorInfo) str
+    if t.dtype.starts_with("TQ")
+        return if t.shape.len() == 3 then "Q2_K" else "Q4_0"
+    if IQ_AS_Q6.contains(t.dtype)
+        return "Q6_K"
+    "Q8_0"
+
+## The bytes of `widens` matrix `t` widened (`wide_dtype`): 34 a block of
+## 32 as Q8_0, 144 (8 Q4_0 blocks) or 84 (Q2_K) a ternary 256, 210 a Q6_K
+## 256.
+fn wide_nbytes(t TensorInfo) int
+    if t.dtype == "Q5_0"
+        return (t.nbytes / 22) * 34
+    if t.dtype == "IQ4_NL"
+        return (t.nbytes / 18) * 34
+    blocks := t.nbytes / gguf_nbytes(t.dtype, 256)
+    if t.dtype.starts_with("TQ")
+        return blocks * (if t.shape.len() == 3 then 84 else 144)
+    blocks * 210
+
+## The widened file of `path` (`widen_gguf`) in `dir`, mapped: made a batch
+## of tensors at a time (`push_batch`, each appended to a `.part` file that is
+## renamed when whole), or the one a load made before, named by the source
+## file's name, size and time and the widened size. `none` (memory then) when
+## the directory cannot take it.
+fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, total int) bytes?
+    m := fs.metadata(path) else return none
+    base := path.replace("\\", "/").split("/").last() else path
+    f := "{dir}/{base}.w{total}-{m.size}-{m.modified_ms}.wide"
+    if fs.exists(f)
+        v := fs.map(f) else return none
+        if v.len() == total
+            return v
+    if not fs.exists(dir)
+        fs.make_dir(dir) else return none
+    part := "{f}.part"
+    order := g.names.sorted(by: |n| g.tensors[n].off)
+    fs.write_bytes(part, d[0..g.tensors[order[0]].off]) else return none
+    mut at := g.tensors[order[0]].off
+    mut i := 0
+    while i < order.len()
+        e := (i + WIDEN_BATCH).min(order.len())
+        mut buf := List[u8]()
+        # The batch's tensors are pushed at their places less `at`, the
+        # file's length so far.
+        mut sub := out
+        for n in order[i..e]
+            t := out.tensors[n]
+            sub.tensors[n] = TensorInfo(dtype: t.dtype, shape: t.shape, off: t.off - at, nbytes: t.nbytes)
+        push_batch(mut buf, d, g, wide, sub, order[i..e])
+        fs.append_bytes(part, bytes.from_list(buf)) else return none
+        at += buf.len()
+        i = e
+    fs.rename(part, f) else return none
+    v := fs.map(f) else return none
+    if v.len() == total then v else none
 
 ## Whether `widen_gguf` copies the file to widen the tensors `wide`: only
 ## when they hold at least 1/`WIDEN_SHARE` of the tensor bytes. Fewer stay in
@@ -668,10 +800,11 @@ WIDEN_BATCH := 16
 fn widen_part(d bytes, t TensorInfo, wide bool) bytes
     if not wide
         return b""
-    if t.dtype == "TQ2_0"
-        return bytes.from_list(tq_as_q4_0(d, t, FMT_TQ2_0))
-    if t.dtype == "TQ1_0"
-        return bytes.from_list(tq_as_q4_0(d, t, FMT_TQ1_0))
+    if t.dtype.starts_with("TQ")
+        fmt := if t.dtype == "TQ2_0" then FMT_TQ2_0 else FMT_TQ1_0
+        if t.shape.len() == 3
+            return bytes.from_list(tq_as_q2_k(d, t, fmt))
+        return bytes.from_list(tq_as_q4_0(d, t, fmt))
     if IQ_AS_Q6.contains(t.dtype)
         return bytes.from_list(iq_as_q6_k(d, t))
     bytes.from_list(if t.dtype == "IQ4_NL" then iq4_nl_as_q8_0(d, t) else q5_0_as_q8_0(d, t))
@@ -686,14 +819,20 @@ pub fn gguf_arch_ok(arch str) bool
 pub fn load_gguf(path str, wide_iq bool) Model ! Fail
     d0 := fs.map(path) else return Fail(msg: "cannot map {path}")
     g0 := read_gguf(d0)?
-    d, g := widen_gguf(d0, g0, wide_iq)
-    # `widen_gguf` copies the file into memory where it widens any tensor.
-    mapped := not widen_pays(g0, wide_set(d0, g0, wide_iq))
+    # `widen_gguf` copies the file where it widens any tensor.
+    d, g, mapped := widen_gguf(d0, g0, path, wide_iq)
     arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
     if RWKV_ARCHS.contains(arch)
         return load_rwkv(path, d, g, arch)
     if not ARCHS.contains(arch)
         return Fail(msg: "{path}: architecture {arch} is not supported yet ({ARCHS.join(", ")} are)")
+    # llama.cpp's weight scales (`NAME.scale` beside `NAME.weight`: the
+    # product times them) are read by Talkie's layers only (talkie.ail).
+    if arch != "talkie"
+        if sc := g.names.find(
+            |n| n.ends_with(".scale") and g.tensors.contains(n.replace(".scale", ".weight")),
+        )
+            return Fail(msg: "{path}: weight scales ({sc}) are not supported yet for {arch}")
     if arch == "bailingmoe3" and g.meta.contains("{arch}.rope.dimension_sections")
         return Fail(msg: "{path}: Ling 3's M-RoPE (vision) files are not supported yet")
     dim := meta_int(g, "{arch}.embedding_length")?
@@ -804,9 +943,17 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
         and g.names.any(|n| n.ends_with(".attn_gate.weight") or n.ends_with(".attn_v_exps.weight") or n.ends_with(".ffn_gate_inp.weight"))
         return Fail(msg: "{path}: K2-Horizon's output gates, routed values and experts are not supported yet")
     ln := LN_ARCHS.contains(arch)
+    # Metis's `block_count` is its passes' layers; the file holds one pass's
+    # (metis.ail), which every pass shares.
+    n_phys := if arch == "metis16" then n_layers / meta_int(
+        g,
+        "metis16.metis.pass_count",
+    )?.max(1) else n_layers
+    if n_layers % n_phys != 0
+        return Fail(msg: "{path}: {n_layers} layers do not split into passes of {n_phys}")
     mut layers := List[Layer]()
     for i in 0..n_layers
-        p := "blk.{i}"
+        p := "blk.{i % n_phys}"
         if sl := gssm_layer(d, g, arch, p, i, dim, ffn, embed0, heads * hd, n_kv * hd)?
             layers.push(sl)
             continue
@@ -871,8 +1018,10 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
         # A mixture of experts where the layer has a router (moe.ail); its
         # first expert stands in for the dense matrices, which it lacks.
         mut mo := none
-        # ZAYA1's router and experts are its own (zaya.ail).
-        if g.tensors.contains("{p}.ffn_gate_inp.weight") and arch != "zaya1"
+        # ZAYA1's, Metis's and Ergo's routers and experts are their own
+        # (zaya.ail, metis.ail, ergo.ail).
+        own_moe := arch == "zaya1" or arch == "metis16" or arch == "ergo"
+        if g.tensors.contains("{p}.ffn_gate_inp.weight") and not own_moe
             mo = gmoe(d, g, arch, p, i, dim)?
         mut lg := embed0
         mut lu := embed0
@@ -882,6 +1031,8 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
             lu = expert_up(e, 0)
             ld = expert_down(e, 0)
         elif arch == "zaya1"
+            or arch == "metis16"
+            or (arch == "ergo" and g.tensors.contains("{p}.ffn_gate_inp.weight"))
             ld = embed0
         else
             gu := ggate_up(d, g, p, if ffl.is_empty() then ffn else ffl[i])?
@@ -911,17 +1062,18 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
                 gate: lg,
                 up: lu,
                 down: ld,
-                # HRM-Text's norms have no weights: ones.
-                ln1: if arch == "hrm_text" then [1.0 for _i in 0..dim] else gvec_opt(d, g, "{p}.attn_norm.weight")?,
-                ln2: if arch == "hrm_text" then [1.0 for _i in 0..dim] else gvec_opt(d, g, "{n2}.weight")?,
+                # HRM-Text's and Talkie's norms have no weights: ones.
+                ln1: if NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec_opt(d, g, "{p}.attn_norm.weight")?,
+                ln2: if NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec_opt(d, g, "{n2}.weight")?,
                 ln1b: norm_bias(d, g, "{p}.attn_norm.bias", arch)?,
                 ln2b: norm_bias(d, g, "{n2}.bias", arch)?,
                 qk_each: (if t := g.tensors.get("{p}.attn_q_norm.weight") then t.shape.len() == 2 else false),
                 gated: g.tensors.contains("{p}.ffn_gate.weight")
                 or lu.rows != (if ffl.is_empty() then ffn else ffl[i])
                 or lg.woff != lu.woff,
-                qn: gvec_opt(d, g, "{p}.attn_q_norm.weight")?,
-                kn: gvec_opt(d, g, "{p}.attn_k_norm.weight")?,
+                qn: q_norm_w(d, g, p, hl[i], hd)?,
+                # Talkie norms its keys without a weight (llama.cpp).
+                kn: if arch == "talkie" then [1.0 for _i in 0..kvl[i] * hd] else gvec_opt(d, g, "{p}.attn_k_norm.weight")?,
                 post1: gpost_norm(d, g, p1)?,
                 post2: gpost_norm(d, g, "{p}.post_ffw_norm.weight")?,
                 swa: swa_layer[i],
@@ -982,9 +1134,9 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
     # The sliding-window layers' own frequencies (llama.cpp:
     # `rope.freq_base_swa`, 10000 for Gemma 3 without it; Gemma 2's are the
     # others'), unscaled.
-    # OLMo 2 and 3, Cohere 2 and EXAONE 4 rotate them with the global base
-    # whatever the file says (their `get_rope_params` in llama.cpp).
-    swa_global := arch == "olmo2" or arch == "cohere2" or arch == "exaone4"
+    # OLMo 2 and 3, Cohere 2, EXAONE 4 and Flint rotate them with the global
+    # base whatever the file says (their `get_rope_params` in llama.cpp).
+    swa_global := ["olmo2", "cohere2", "exaone4", "flint", "ergo"].contains(arch)
     mut inv_swa := List[float]()
     if not swa_global
         and (arch == "gemma3" or arch == "gemma3n" or g.meta.contains("{arch}.rope.freq_base_swa"))
@@ -1105,6 +1257,7 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
     # MiniCPM 3 multiplies by its 256 / dim (llama.cpp's graph), as Command R.
     logit_div := if arch == "command-r"
         or arch == "cohere2"
+        or arch == "talkie"
         or arch == "minicpm3" then 1.0 / ls else ls
     # llama.cpp's ALiBi: BLOOM's and Refact's bias of 8, MPT's from its file.
     # Baichuan's 13B (40 layers) by llama.cpp's rule.
@@ -1153,7 +1306,8 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
         qk_norm_after: arch == "hunyuan-dense"
             or arch == "hunyuan-moe"
             or arch == "hunyuan_vl"
-            or arch == "maincoder",
+            or arch == "maincoder"
+            or arch == "talkie",
         swa_chunked: arch == "llama4" and swa > 0,
         attn_temp: arch == "llama4" and swa > 0,
         residual_scale: nonzero(meta_float(
@@ -1166,6 +1320,7 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
             "nemotron",
             "plm",
             "jais2",
+            "ergo",
         ].contains(arch) then PLAIN_RELU_SQR else PLAIN_GELU,
         logit_scale: logit_div,
         norm_ln: ln,
@@ -1188,7 +1343,7 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
         embed: embed,
         head: head,
         # Limite's final norm has no weight: ones.
-        norm: if ln then gvec_opt(d, g, "output_norm.weight")? else (if arch == "limite" or arch == "hrm_text" then [1.0 for _i in 0..dim] else gvec(d, g, "{out_norm_name(arch)}.weight")?),
+        norm: if ln then gvec_opt(d, g, "output_norm.weight")? else (if arch == "limite" or NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec(d, g, "{out_norm_name(arch)}.weight")?),
         norm_b: norm_bias(d, g, "output_norm.bias", arch)?,
         pos: pos,
         embd_norm: if out_norm_name(arch) == "output_norm" then gvec_opt(
@@ -1207,6 +1362,7 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
         kv_f16: false,
         act8: false,
         costs: ref new_pass_costs(),
+        scr: new_scratch(),
         ghead: none,
         dhead: none,
         dlay: none,
@@ -1227,6 +1383,14 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
         model.lim = gload_lim(d, g, n_layers)?
     if arch == "hrm_text"
         model.hrm = gload_hrm(d, g, slots)?
+    if arch == "talkie"
+        model.talkie = gload_talkie(d, g, n_layers)?
+    if arch == "ergo"
+        model.ergo = gload_ergo(d, g, n_layers, dim)?
+    if arch == "ricursive"
+        model.ric = gload_ric(d, g, n_layers)?
+    if arch == "metis16"
+        model.metis = gload_metis(d, g, n_phys, dim)?
     if arch == "zaya1"
         model.zaya = gload_zaya(d, g, n_layers, dim, hd, heads + n_kv)?
     # The task shape of an MLX model (`shape_from_env`): one run of rows a
@@ -1264,7 +1428,7 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
     ts["a"] = TensorInfo(dtype: "F32", shape: [3], off: 32, nbytes: 3)
     ts["b"] = TensorInfo(dtype: "Q5_0", shape: [1, 32], off: q5at, nbytes: 22)
     g := Gguf(version: 3, meta: Map[str, GVal](), tensors: ts, names: ["b", "a"])
-    w, wg := widen_gguf(d, g, false)
+    w, wg, _ := widen_gguf(d, g, "", false)
     assert_eq(w.len(), 64 + 34)
     assert(w[0..32] == d[0..32])
     assert_eq(wg.tensors["a"].off, 32)
