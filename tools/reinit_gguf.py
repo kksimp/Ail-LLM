@@ -4,11 +4,12 @@ llama.cpp where the only small file of an architecture has weights too small to 
 logits (a published tiny random model). Its text is noise; only the arithmetic is checked.
 
     tools/reinit_gguf.py IN.gguf OUT.gguf [--arch NEW] [--drop PREFIX]... [--drop-tensor PREFIX]...
-                         [--set KEY=JSON]... [--seed N]
+                         [--set KEY=JSON]... [--seed N] [--keep]
 
 --arch renames the architecture and its keys; --drop leaves out the tensors and keys whose names
 (after `blk.N.` for tensors, after `ARCH.` for keys) start with PREFIX; --drop-tensor the tensors
-whose full names start with PREFIX. --set gives key `ARCH.KEY` a new value of the same type (JSON). Needs numpy and llama.cpp's
+whose full names start with PREFIX. --set gives key `ARCH.KEY` a new value of the same type (JSON).
+--keep keeps an F32 file's weights. Needs numpy and llama.cpp's
 gguf-py (GGUF_PY names its directory, default ../llama.cpp/gguf-py).
 """
 import argparse
@@ -31,6 +32,7 @@ def main():
     ap.add_argument("--drop-tensor", action="append", default=[])
     ap.add_argument("--set", action="append", default=[])
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--keep", action="store_true", help="keep the weights (F32): only rename, drop and set")
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
     r = gguf.GGUFReader(a.src)
@@ -60,6 +62,9 @@ def main():
         if any(base.startswith(p) for p in a.drop) or any(n.startswith(p) for p in a.drop_tensor):
             continue
         shape = tuple(int(x) for x in reversed(t.shape))
+        if a.keep:
+            w.add_tensor(n, np.asarray(t.data, dtype=np.float32).reshape(shape))
+            continue
         cols = shape[-1]
         z = rng.standard_normal(shape)
         if "norm" in base or "res_score" in base:

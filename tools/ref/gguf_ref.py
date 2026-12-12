@@ -522,10 +522,10 @@ class GModel(Model):
             if self.inv_swa is not None and not self.swa_plain:
                 self.inv_swa = self.inv_swa * mix
             ms = 1.0 + 0.1 * np.log(factor)
-            raw = g("rope.scaling.yarn_log_multiplier", 0.0)
+            raw = 0.0 if arch == "glm-dsa" else g("rope.scaling.yarn_log_multiplier", 0.0)  # GLM 5 reads none
             if raw and arch == "deepseek2":
                 ms = 1.0
-            elif raw and arch == "mistral4":
+            elif raw and arch in ("mistral4", "deepseek32"):
                 # DeepSeek 2's loader (the key over 0.1), the generic attention factor.
                 ms = (1.0 + 0.1 * np.log(factor)) / (1.0 + 0.1 * (raw / 0.1) * np.log(factor))
             elif raw:
@@ -624,6 +624,21 @@ class GModel(Model):
                     M["vd"] = g("attention.value_length_mla")
                 else:
                     M["kv_b"] = get(f"{p}.attn_kv_b.weight")
+                # DeepSeek 3.2 / GLM 5's lightning indexer (dsa.ail): its own on the layers whose
+                # attention.indexer.types entry is true, else the earlier layer's pick.
+                top_k = g("attention.indexer.top_k", 0)
+                if top_k and arch in ("deepseek32", "glm-dsa"):
+                    types = g("attention.indexer.types", None)
+                    if types is None:
+                        long = arch == "glm-dsa" and g("context_length", 0) >= 1048576  # GLM 5.2's default
+                        types = [i < 2 or (i < 78 and (i - 2) % 4 == 0) if long else True for i in range(self.n_layers)]
+                    self.dsa = {"top_k": top_k, "nih": g("attention.indexer.head_count"),
+                                "eps": 1e-6 if arch == "deepseek32" else 0.0, "neox": arch != "glm-dsa"}
+                    if types[i] and f"{p}.indexer.attn_q_b.weight" in t:
+                        M["dsa"] = {n: get(f"{p}.indexer.{n}.weight").astype(np.float64) for n in ("attn_q_b", "attn_k", "proj")}
+                        M["dsa"]["kn"] = get(f"{p}.indexer.k_norm.weight").astype(np.float64)
+                        M["dsa"]["knb"] = get(f"{p}.indexer.k_norm.bias").astype(np.float64)
+                        M["dsa"]["keys"] = []
                 L["mla"] = M
             L["post2"] = post(f"blk.{i}.post_ffw_norm")
             if arch == "grok" and f"blk.{i}.layer_output_norm.weight" in t:
@@ -722,7 +737,8 @@ class GModel(Model):
             if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
                 # The rotation's magnitude times 1 + 0.1 log_mul ln(factor) (llama.cpp's
                 # deepseek2 graph: attn_factor_org times it).
-                msc = (self.mscale if arch in ("deepseek2", "mistral4") else msc) * (1.0 + 0.1 * (g("rope.scaling.yarn_log_multiplier", 0.0) / 0.1) * np.log(factor))
+                lm = 0.0 if arch == "glm-dsa" else g("rope.scaling.yarn_log_multiplier", 0.0)
+                msc = (self.mscale if arch in ("deepseek2", "deepseek32", "glm-dsa", "mistral4") else msc) * (1.0 + 0.1 * (lm / 0.1) * np.log(factor))
             if not g("attention.scale", 0.0) and arch != "minicpm3":
                 self.scale = msc * msc / np.sqrt(g("attention.key_length_mla") if absorbed else self.hd)
         self.k = [[] for _ in range(self.n_layers)]
@@ -1083,6 +1099,42 @@ class GModel(Model):
             a = self.rms(a, L["sub2"])
         return L["down_proj"] @ a + L["down_proj.b"]
 
+    def dsa_pick(self, M, h, pos, inv):
+        """The positions DeepSeek's sparse attention reads (dsa.ail), None for all: past top_k,
+        position s scores sum_h relu(iq_h . ik_s) iw_h, the indexer's queries and keys rotated
+        on their first n_rot features (halves for DeepSeek 3.2, pairs for GLM 5); the highest
+        win, ties to the earlier position. A layer without an indexer reads the last pick."""
+        D, I, n = self.dsa, M.get("dsa"), pos + 1
+        rot = lambda x: self.rope_neox(x, pos, inv) if D["neox"] else self.rope_pairs(x, pos, inv)
+        if I is not None:
+            ik = I["attn_k"] @ h
+            ik = ik - ik.mean()
+            I["keys"].append(rot((ik / np.sqrt(np.mean(ik * ik) + D["eps"]) * I["kn"] + I["knb"]).reshape(1, -1))[0])
+            if n > D["top_k"]:
+                iq = rot((I["attn_q_b"] @ self.rms(M["q"][0] @ h, M["qn"])).reshape(D["nih"], -1))
+                iw = (I["proj"] @ h) / np.sqrt(iq.size)
+                sc = [np.sum(np.maximum(iq @ k, 0.0) * iw) for k in I["keys"]]
+                self.dsa_sel = sorted(sorted(range(n), key=lambda s: (-sc[s], s))[:D["top_k"]])
+        return self.dsa_sel if n > D["top_k"] else None
+
+    def rope_neox(self, x, pos, inv):
+        nr = 2 * len(inv)
+        c, s = np.cos(pos * inv) * self.mscale, np.sin(pos * inv) * self.mscale
+        out = x.copy()
+        a, b = x[..., :nr // 2], x[..., nr // 2:nr]
+        out[..., :nr // 2] = a * c - b * s
+        out[..., nr // 2:nr] = b * c + a * s
+        return out
+
+    def rope_pairs(self, x, pos, inv):
+        nr = 2 * len(inv)
+        c, s = np.cos(pos * inv) * self.mscale, np.sin(pos * inv) * self.mscale
+        out = x.copy()
+        a, b = x[..., 0:nr:2], x[..., 1:nr:2]
+        out[..., 0:nr:2] = a * c - b * s
+        out[..., 1:nr:2] = b * c + a * s
+        return out
+
     def rope_at(self, x, pos, inv, ms=None):
         ang = pos * inv
         ms = self.mscale if ms is None else ms
@@ -1248,6 +1300,10 @@ class GModel(Model):
                 K = np.stack(self.k[i])
                 V = np.stack(self.v[i])
                 start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
+                if getattr(self, "dsa", None) and L["mla"] is not None:
+                    sel = self.dsa_pick(L["mla"], h, pos, inv)
+                    if sel is not None:
+                        K, V = K[sel], V[sel]
                 if self.swa[i] and self.l4:
                     start = pos // self.swa[i] * self.swa[i]  # Llama 4's chunks
                 rep = nh // nkv
