@@ -869,7 +869,7 @@ each; llama.cpp CPU is `llama-bench -t 4 -p 128 -n 64` of the same file (build a
 | Q5_0 | 6.7-7.5 tok/s | 15.0-16.5 tok/s | 17.5 tok/s | 41 tok/s | 78 tok/s | 1.17-1.24 GB (1.26) |
 | Q4_K_M | 10.1-12.1 tok/s | 23.4-24.2 tok/s | 23.3 tok/s | 51-57 tok/s | 278 tok/s | 1.04 GB (1.12) |
 | IQ4_NL | 6.1-6.6 tok/s | 16.1-17.1 tok/s | 21.9 tok/s | 39 tok/s | 147 tok/s | 1.02-1.09 GB (1.07) |
-| IQ4_XS | 3.7-3.9 tok/s | 7.0-7.1 tok/s | 21.0 tok/s | 31-35 tok/s | 296 tok/s | 0.99-1.05 GB (1.03) |
+| IQ4_XS | 6.9-7.1 tok/s | 12.4-12.8 tok/s | 21.0 tok/s | 40-41 tok/s | 296 tok/s | 0.98-1.05 GB (1.03) |
 | Q3_K_M | 4.3 tok/s | 7.5-8.0 tok/s | 24.0 tok/s | 12 tok/s | 258 tok/s | 0.90 GB (0.92) |
 | Q2_K | 5.8-6.1 tok/s | 10.8-11.7 tok/s | 25.7 tok/s | 16-18 tok/s | 172 tok/s | 0.78 GB (0.75) |
 
