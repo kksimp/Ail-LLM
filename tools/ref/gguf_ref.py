@@ -1468,6 +1468,9 @@ def main():
     elif arch in ("kimi-k3", "kimi-k31"):
         from kimik3_ref import KimiK3Model
         m = KimiK3Model(path)
+    elif arch == "glm5-next":
+        from g5n_ref import G5Model
+        m = G5Model(path)
     elif arch == "limite":
         from limite_ref import LimModel
         m = LimModel(path)

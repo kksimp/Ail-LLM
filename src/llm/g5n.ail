@@ -1,0 +1,319 @@
+# GLM-5.3-Flash (`glm5-next`) as llama.cpp's graph runs it
+# (src/models/glm5-next.cpp).
+#
+# The layers are Kimi Linear's delta attention (KDA, gdn.ail `Kda`, its
+# decay `lower_bound * sigmoid(-a (f + dt))`, queries and keys L2-normed
+# with 1e-6) where `head_count_kv` is 0, else latent attention without
+# rotation (mla.ail, absorbed). The MLPs are dense for the first
+# `leading_dense_block_count` layers, then DeepSeek's experts; every SwiGLU
+# limit clamps the gate before the SiLU. What is its own:
+#
+# - The hidden state is `hyper_connection.count` streams (mHC), each the
+#   embedding at first. Before the attention and the MLP, `hc_*_fn` of the
+#   RMS-normed streams (all of them as one vector, no weight) gives each
+#   stream a read weight (`sigmoid + eps`), a write weight (`2 sigmoid`) and
+#   a stream-to-stream mix (Sinkhorn-normalised: softmax over the
+#   destinations, then columns and rows in turn); the sublayer reads the
+#   weighted sum, and each stream becomes its write weight times the output
+#   plus its mix of the old streams. The output norm reads their mean.
+# - The indexer scores pools of `attention.indexer.kpool` consecutive
+#   positions: a pool's key is, feature by feature, the softmax over its
+#   members of `indexer_compressor_gate` of their inputs plus
+#   `indexer_compressor_ape`, times their indexer keys. The `top_k / kpool` best complete pools and, with
+#   `kpool_select_tail`, the positions of the pool still filling are what
+#   attention reads. Keys, gates and pooled keys keep the cache's precision,
+#   as llama.cpp's indexer cache does (`Cache.conv`, `3 * idim` a position:
+#   key, gate, then the pooled key in a pool's last row).
+#
+# A token runs alone (`g5_step`).
+
+pub struct G5Layer
+    ## The attention's and the MLP's stream maps (`hc_attn_fn`, `_base`,
+    ## `_scale`; `hc_ffn_*`).
+    afn QLin
+    ab List[float]
+    asc List[float]
+    ffn QLin
+    fb List[float]
+    fsc List[float]
+    ## The indexer's pool gate and its position bias (`kpool` rows of the
+    ## indexer's width); `none` and empty on layers without an indexer.
+    pg QLin?
+    ape List[float]
+    ## A dense MLP's SwiGLU limit (`swiglu_clamp_shexp`), 0 for none.
+    lim float
+
+pub struct G5
+    layers List[G5Layer]
+    ## Streams, Sinkhorn rounds and their epsilon.
+    hc int
+    iters int
+    heps float
+    kpool int
+    tail bool
+
+## The read of streams `xs` by map `mp`, `base`, `sc`: the weighted sum the
+## sublayer reads, then each stream's write weight, then the mix
+## (`mix[dst + src * hc]`).
+fn g5_pre(
+    m Model,
+    g5 G5,
+    mp QLin,
+    base List[float],
+    sc List[float],
+    xs List[List[float]],
+)(List[float], List[float], List[float])
+    hc := g5.hc
+    dim := m.cfg.dim
+    flat := xs.flatten()
+    ones := [1.0 for _i in 0..flat.len()]
+    mx := matvec(m.d, mp, m.bf, rms(flat, ones, m.cfg.eps))
+    pre := [sigmoid(mx[h] * sc[0] + base[h]) + g5.heps for h in 0..hc]
+    post := [2.0 * sigmoid(mx[hc + h] * sc[1] + base[hc + h]) for h in 0..hc]
+    raw := [mx[2 * hc + j] * sc[2] + base[2 * hc + j] for j in 0..hc * hc]
+    mix := g5_sinkhorn(raw, hc, g5.iters, g5.heps)
+    mut cur := [0.0 for _j in 0..dim]
+    for h in 0..hc
+        w := pre[h]
+        x := xs[h]
+        for i in 0..dim
+            cur[i] = cur[i] + x[i] * w
+    (cur, post, mix)
+
+## llama.cpp's Sinkhorn of `c` (`c[dst + src * hc]`): a softmax over the
+## destinations of each source, plus `eps`, the destinations' sums to one,
+## then `iters - 1` rounds of the sources' then the destinations'.
+fn g5_sinkhorn(c List[float], hc int, iters int, eps float) List[float]
+    mut out := List[float]()
+    for s in 0..hc
+        out.extend(softmax_of(c[s * hc..(s + 1) * hc]))
+    out = [x + eps for x in out]
+    g5_cols(mut out, hc, eps)
+    for _r in 1..iters
+        for s in 0..hc
+            mut sum := 0.0
+            for dd in 0..hc
+                sum += out[dd + s * hc]
+            for dd in 0..hc
+                out[dd + s * hc] = out[dd + s * hc] / (sum + eps)
+        g5_cols(mut out, hc, eps)
+    out
+
+## Each destination's entries of `c` over their sum (plus `eps`).
+fn g5_cols(mut c List[float], hc int, eps float)
+    for dd in 0..hc
+        mut sum := 0.0
+        for s in 0..hc
+            sum += c[dd + s * hc]
+        for s in 0..hc
+            c[dd + s * hc] = c[dd + s * hc] / (sum + eps)
+
+## The streams after a sublayer's output `y`: stream `dst` is
+## `post[dst] y` plus its mix of the old streams `xs`.
+fn g5_post(y List[float], xs List[List[float]], post List[float], mix List[float]) List[List[float]]
+    hc := xs.len()
+    mut out := List[List[float]]()
+    for dd in 0..hc
+        mut s := [v * post[dd] for v in y]
+        for src in 0..hc
+            w := mix[dd + src * hc]
+            x := xs[src]
+            for i in 0..s.len()
+                s[i] = s[i] + x[i] * w
+        out.push(s)
+    out
+
+## Feeds token `tok` at position `c.pos` through GLM-5.3-Flash and returns
+## the streams' mean (before the final norm).
+fn g5_step(m Model, g5 G5, mut c Cache, tok int) List[float]
+    pos := c.pos
+    cfg := m.cfg
+    eps := cfg.eps
+    e := embed_row(m, tok)
+    mut xs := [e for _s in 0..g5.hc]
+    # The positions the last indexer picked.
+    mut sel := List[int]()
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        gl := g5.layers[li]
+        cur, post, mix := g5_pre(m, g5, gl.afn, gl.ab, gl.asc, xs)
+        h := rms(cur, l.ln1, eps)
+        mut a := List[float]()
+        if g := l.gdn
+            p0 := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+            p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
+            a = matvec(m.d, l.o, m.bf, gdn_token(g, p, c.gdn[li], eps))
+        else
+            a = g5_att(m, g5, l, gl, h, mut c.kv[li], c.conv[li], c.f16, pos, mut sel, li)
+        xs = g5_post(a, xs, post, mix)
+        cur2, post2, mix2 := g5_pre(m, g5, gl.ffn, gl.fb, gl.fsc, xs)
+        h2 := rms(cur2, l.ln2, eps)
+        mut f := List[float]()
+        if l.moe == none and gl.lim > 0.0
+            gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
+            f = matvec(m.d, l.down, m.bf, g5_swiglu(gu[0], gu[1], gl.lim))
+        else
+            f = mlp_one(m, l, h2, h2)
+        xs = g5_post(f, xs, post2, mix2)
+    c.pos += 1
+    mut out := [0.0 for _i in 0..cfg.dim]
+    for x in xs
+        for i in 0..cfg.dim
+            out[i] = out[i] + x[i]
+    k := 1.0 / g5.hc.to_float()
+    [v * k for v in out]
+
+## SwiGLU with the gate clamped first: `silu(min(g, L)) * clamp(u, -L, L)`.
+fn g5_swiglu(g List[float], u List[float], lim float) List[float]
+    mut out := List[float]()
+    for i in 0..g.len()
+        x := if g[i] > lim then lim else g[i]
+        y := if u[i] > lim then lim elif u[i] < -lim then -lim else u[i]
+        out.push(x / (1.0 + (-x).exp()) * y)
+    out
+
+## Latent attention for normed input `h` at position `pos` over the
+## positions layer `li`'s indexer picks (or the earlier layer's `sel`); its
+## rows go to `hc`.
+fn g5_att(
+    m Model,
+    g5 G5,
+    l Layer,
+    gl G5Layer,
+    h List[float],
+    mut kv List[ref KvBlock],
+    hc ref ConvHist,
+    f16 bool,
+    pos int,
+    mut sel List[int],
+    li int,
+) List[float]
+    cfg := m.cfg
+    d := m.dsa else unreachable("glm5-next: no indexer")
+    a := l.mla else unreachable("glm5-next: attention without a latent")
+    mut qkv := layer_qkv(m, l, h)
+    mut v := qkv.pop() else []
+    mut k := qkv.pop() else []
+    mut q := qkv.pop() else []
+    qk_ready(m, l, mut q, a.nh, l.qn, l.qnb, [], [])
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, [], [])
+    kv_add1(mut kv, k, v, m)
+    n := pos + 1
+    if ix := d.layers[li]
+        pg := gl.pg else unreachable("glm5-next: an indexer without a pool gate")
+        g5_rows(m, g5, d, ix, pg, gl.ape, h, hc, f16, pos)
+        sel = g5_pick(m, g5, d, ix, dsa_qr(m, d, ix, a, h), h, hc.v, pos)
+    ns := sel.len()
+    ao := own_opt(att_opt(cfg, l, ns), a.nh, a.sc)
+    # Every position picked: the cache as it is.
+    pk := if ns == n then kv else kv_pick(kv, sel, cfg.n_kv * cfg.hd)
+    mut att := attention_ao(q, pk, ns, a.nh, cfg.n_kv, cfg.hd, ao)
+    att_out_in(m, l, mut att)
+    matvec(m.d, l.o, m.bf, att)
+
+## Appends position `pos`'s indexer row to `hc` (its key, its pool gate,
+## zeros), in half precision when `f16`; when it completes a pool, writes
+## the pool's key into the row's last part.
+fn g5_rows(
+    m Model,
+    g5 G5,
+    d Dsa,
+    ix DsaLayer,
+    pg QLin,
+    ape List[float],
+    h List[float],
+    hc ref ConvHist,
+    f16 bool,
+    pos int,
+)
+    w := d.idim
+    ks := matvecs(m.d, [ix.k, pg], m.bf, h)
+    key := layer_norm(ks[0], ix.kn, ix.knb, d.eps)
+    gate := ks[1]
+    hc.v.extend(if f16 then f16_vals(key, 0, w) else key)
+    hc.v.extend(if f16 then f16_vals(gate, 0, w) else gate)
+    hc.v.extend([0.0 for _i in 0..w])
+    kp := g5.kpool
+    if (pos + 1) % kp != 0
+        return
+    p0 := pos + 1 - kp
+    mut pooled := List[float]()
+    for f in 0..w
+        lg := [hc.v[(p0 + j) * 3 * w + w + f] + ape[f + j * w] for j in 0..kp]
+        pr := softmax_of(lg)
+        mut s := 0.0
+        for j in 0..kp
+            s += pr[j] * hc.v[(p0 + j) * 3 * w + f]
+        pooled.push(s)
+    pk := if f16 then f16_vals(pooled, 0, w) else pooled
+    at := pos * 3 * w + 2 * w
+    for f in 0..w
+        hc.v[at + f] = pk[f]
+
+## The positions attention at `pos` reads, in order: the members of the
+## `top_k / kpool` complete pools that score best and, with the tail, the
+## positions of the pool still filling.
+fn g5_pick(
+    m Model,
+    g5 G5,
+    d Dsa,
+    ix DsaLayer,
+    qr List[float],
+    h List[float],
+    rows List[float],
+    pos int,
+) List[int]
+    w := d.idim
+    kp := g5.kpool
+    nv := (pos + 1) / kp
+    mut out := List[int]()
+    if nv > 0
+        mut keys := List[float]()
+        for j in 0..nv
+            at := (j * kp + kp - 1) * 3 * w + 2 * w
+            keys.extend(rows[at..at + w])
+        iq := matvec(m.d, ix.qb, m.bf, qr)
+        s := 1.0 / (d.nih * w).to_float().sqrt()
+        iw := [x * s for x in matvec(m.d, ix.proj, m.bf, h)]
+        sc := [dsa_score(iq, iw, keys, j * w, w) par for j in 0..nv]
+        for j in top_of(sc, d.top_k / kp)
+            for t in j * kp..(j + 1) * kp
+                out.push(t)
+    if g5.tail
+        for t in nv * kp..pos + 1
+            out.push(t)
+    out
+
+## GLM-5.3-Flash's own parts, layer by layer, and its numbers.
+fn gload_g5(d bytes, g Gguf, arch str, n_layers int) G5 ! Fail
+    hc := meta_int(g, "{arch}.hyper_connection.count")?
+    kp := meta_int(g, "{arch}.attention.indexer.kpool")?
+    if kp < 2
+        return Fail(msg: "{arch}.attention.indexer.kpool: {kp}, expected 2 or more")
+    tk := "{arch}.attention.indexer.kpool_select_tail"
+    tail := if v := g.meta.get(tk) then v.i != 0 else false
+    if not tail
+        return Fail(msg: "{arch}: pools without the filling pool (kpool_select_tail false) are not supported yet")
+    mut ls := List[G5Layer]()
+    for i in 0..n_layers
+        p := "blk.{i}"
+        has_pg := g.tensors.contains("{p}.indexer_compressor_gate.weight")
+        ls.push(G5Layer(
+            afn: glin(d, g, "{p}.hc_attn_fn")?,
+            ab: gvec(d, g, "{p}.hc_attn_base.weight")?,
+            asc: gvec(d, g, "{p}.hc_attn_scale.weight")?,
+            ffn: glin(d, g, "{p}.hc_ffn_fn")?,
+            fb: gvec(d, g, "{p}.hc_ffn_base.weight")?,
+            fsc: gvec(d, g, "{p}.hc_ffn_scale.weight")?,
+            pg: if has_pg then glin(d, g, "{p}.indexer_compressor_gate")? else none,
+            ape: if has_pg then gvec(d, g, "{p}.indexer_compressor_ape.weight")? else [],
+            lim: meta_layer_float(d, g, "{arch}.swiglu_clamp_shexp", i)?,
+        ))
+    G5(
+        layers: ls,
+        hc: hc,
+        iters: meta_int(g, "{arch}.hyper_connection.sinkhorn_iterations")?,
+        heps: meta_float(g, "{arch}.hyper_connection.epsilon", 0.000001),
+        kpool: kp,
+        tail: tail,
+    )

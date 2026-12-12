@@ -4,12 +4,14 @@ llama.cpp where the only small file of an architecture has weights too small to 
 logits (a published tiny random model). Its text is noise; only the arithmetic is checked.
 
     tools/reinit_gguf.py IN.gguf OUT.gguf [--arch NEW] [--drop PREFIX]... [--drop-tensor PREFIX]...
-                         [--set KEY=JSON]... [--seed N] [--keep]
+                         [--set KEY=JSON]... [--shape NAME=JSON]... [--vocab FROM.gguf] [--seed N] [--keep]
 
 --arch renames the architecture and its keys; --drop leaves out the tensors and keys whose names
 (after `blk.N.` for tensors, after `ARCH.` for keys) start with PREFIX; --drop-tensor the tensors
 whose full names start with PREFIX. --set gives key `ARCH.KEY` a new value of the same type (JSON).
---keep keeps an F32 file's weights. Needs numpy and llama.cpp's
+--shape gives every tensor named NAME (after `blk.N.`) a new shape (JSON, numpy order: rows last
+but one), for metadata changed with --set. --vocab takes the tokenizer from another GGUF file and
+sizes the embedding and output rows to it. --keep keeps an F32 file's weights. Needs numpy and llama.cpp's
 gguf-py (GGUF_PY names its directory, default ../llama.cpp/gguf-py).
 """
 import argparse
@@ -31,6 +33,8 @@ def main():
     ap.add_argument("--drop", action="append", default=[])
     ap.add_argument("--drop-tensor", action="append", default=[])
     ap.add_argument("--set", action="append", default=[])
+    ap.add_argument("--shape", action="append", default=[])
+    ap.add_argument("--vocab")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--keep", action="store_true", help="keep the weights (F32): only rename, drop and set")
     a = ap.parse_args()
@@ -40,8 +44,23 @@ def main():
     arch = a.arch or old
     w = gguf.GGUFWriter(a.out, arch)
     sets = {f"{arch}.{k}": json.loads(v) for k, v in (x.split("=", 1) for x in a.set)}
+    shapes = {k: tuple(json.loads(v)) for k, v in (x.split("=", 1) for x in a.shape)}
+    n_vocab = 0
+    if a.vocab:
+        vr = gguf.GGUFReader(a.vocab)
+        for name, f in vr.fields.items():
+            if name.startswith("tokenizer."):
+                if f.types[0] == gguf.GGUFValueType.ARRAY:
+                    w.add_key_value(name, f.contents(), gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
+                else:
+                    w.add_key_value(name, f.contents(), f.types[0])
+        n_vocab = len(vr.fields["tokenizer.ggml.tokens"].contents())
+        if f"{arch}.vocab_size" in [n.replace(old + ".", arch + ".", 1) for n in r.fields]:
+            sets.setdefault(f"{arch}.vocab_size", n_vocab)
     for name, f in r.fields.items():
         if name.startswith("GGUF.") or name == "general.architecture" or name == "general.file_type":
+            continue
+        if a.vocab and name.startswith("tokenizer."):
             continue
         new = name
         if name.startswith(old + "."):
@@ -62,6 +81,10 @@ def main():
         if any(base.startswith(p) for p in a.drop) or any(n.startswith(p) for p in a.drop_tensor):
             continue
         shape = tuple(int(x) for x in reversed(t.shape))
+        if base in shapes:
+            shape = shapes[base]
+        if n_vocab and base in ("token_embd.weight", "output.weight"):
+            shape = (n_vocab,) + shape[1:]
         if a.keep:
             w.add_tensor(n, np.asarray(t.data, dtype=np.float32).reshape(shape))
             continue
