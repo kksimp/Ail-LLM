@@ -128,13 +128,20 @@ its attention output, and each attention, MLP and the output reading a softmax m
 states and the current one, scored by each RMS-normed state's dot with `*_res_score`). Their MLPs
 use SiTU, and the experts run in a latent width (`ffn_routed_down`, then `ffn_routed_norm` and
 `ffn_routed_up` after the weighted sum) while the router and shared experts read the full width.
-K3.1's indexer (DeepSeek's sparse attention) keeps the top `attention.indexer.top_k` positions of
-each attention layer that has one: position `s` scores `sum_h relu(iq_h . ik_s) iw_h`, with `iq`
-from the normed query latent (`indexer.attn_q_b`), `ik` the LayerNorm of `indexer.attn_k` kept a
-position in the cache's precision, and `iw` from `indexer.proj`; layers whose
-`attention.indexer.types` entry is false reuse the earlier layer's pick. Attention then reads the
-picked positions alone (copied out of the cache: full, half precision or `q8_0`). Tokens run one
-at a time.
+K3.1's indexer is DeepSeek's sparse attention (below), unrotated. Tokens run one at a time.
+DeepSeek 3.2 (`deepseek32`) and GLM 5 (`glm-dsa`) are DeepSeek 2's graph with DeepSeek's sparse
+attention (`src/llm/dsa.ail`): past `attention.indexer.top_k` positions a lightning indexer picks
+the positions each attention layer reads. Position `s` scores `sum_h relu(iq_h . ik_s) iw_h`, with
+`iq` from the normed query latent (`indexer.attn_q_b`), `ik` the LayerNorm of `indexer.attn_k`
+kept a position in the cache's precision, and `iw` from `indexer.proj`; the indexer's queries and
+keys rotate on their first `rope.dimension_count` features (halves for DeepSeek 3.2, pairs for
+GLM 5) and turn by a Walsh-Hadamard transform, which changes no product but what a half-precision
+key keeps. Layers whose `attention.indexer.types` entry is false reuse the earlier layer's pick
+(GLM 5.2's files without the key use llama.cpp's default list). Attention reads the picked
+positions alone, copied out of the cache (full, half precision or `q8_0`). DeepSeek 3.2's YaRN
+attention factor is llama.cpp's generic one (as Mistral 4's); GLM 5's loader reads no log
+multiplier, and its indexer LayerNorm has epsilon 0 (DeepSeek 3.2's 1e-6). Tokens run one at a
+time.
 Talkie (`talkie`) is the plain decoder with weightless RMSNorms (the embedding normed too),
 the query normed after the rotation with one gain a head and the key without one; each layer adds
 the normed embedding times its `layer_output_scale`, and the logits are times `logit_scale`. Its
@@ -307,9 +314,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (136)
+## Runs (138)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`, `deepseek32`, `glm-dsa`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -342,9 +349,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `plamo2`, `nemotron_h`, `nemotron_h_moe`
 
-## Mixture of experts, not yet (7)
+## Mixture of experts, not yet (6)
 
-`deepseek32`, `deepseek4`, `deepseek41`, `llada-moe`, `minimax-01`, `minimax-m3`, `mistral-large4`
+`deepseek4`, `deepseek41`, `llada-moe`, `minimax-01`, `minimax-m3`, `mistral-large4`
 
 ## Speech and audio models (8)
 
@@ -356,9 +363,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
-## Other decoders, not yet (16)
+## Other decoders, not yet (15)
 
-`gptj`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `gemma4-assistant`, `xing4_0`, `glm-dsa`, `graniteswitch`, `dots3note`, `hy_v4`, `hy_v4_flash`, `eagle3`, `dflash`, `raon1`, `glm5-next`
+`gptj`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `gemma4-assistant`, `xing4_0`, `graniteswitch`, `dots3note`, `hy_v4`, `hy_v4_flash`, `eagle3`, `dflash`, `raon1`, `glm5-next`
 
 ## Checked on the PC
 
@@ -834,6 +841,8 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | that file's shapes with new random F32 weights (`tools/reinit_gguf.py`; as `kimi-k3` with `--arch kimi-k3 --drop indexer --drop attention.indexer`) | `kimi-k3`, `kimi-k31` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 | the same with `--set attention.indexer.top_k=4` (and `=80`), also with layers 7 and 15 sharing the pick (`--set attention.indexer.types=[...]`, `--drop-tensor blk.7.indexer`) | `kimi-k31` | F32 | all match; 32 tokens equal llama.cpp's on both prompts and, top_k 80, after a 280-token prompt |
 | tiny random (Arctic is 480B; `tools/tiny_gguf.py arctic`: 4 layers of 64, 8 experts of 32 on the layer's input beside a 64-wide dense SwiGLU, Qwen2.5's tokenizer) | `arctic` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
+| tiny random (DeepSeek 3.2 is 685B; `tools/tiny_gguf.py deepseek32`: DeepSeek 2's absorbed latent attention with an indexer of 32 heads of 64 on every layer keeping 4 positions, YaRN factor 4 with log multiplier 0.0707); also with `top_k` 40 after a 280-token prompt (`tools/reinit_gguf.py --keep --set attention.indexer.top_k=40`) | `deepseek32` | F32 | all match; 32 tokens equal llama.cpp's on both prompts and after the long prompt |
+| tiny random (GLM 5 is 744B; `tools/tiny_gguf.py glm-dsa`: the same with layers 1 and 3 reusing the earlier pick); also new weights and `top_k` 40 as above | `glm-dsa` | F32 | all match; 32 tokens equal llama.cpp's on both prompts and after the long prompt |
 | tiny random (Mistral Small 4 is 119B; `tools/tiny_gguf.py mistral4`: absorbed latent attention, YaRN factor 32 over 64 positions with log multiplier 0.0707, softmax experts with a shared expert, Mistral Small 4's tokenizer) | `mistral4` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 
 ### CPU decode of the newer architectures

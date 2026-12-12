@@ -18,15 +18,8 @@
 #   read the MLP's normed input, the picked experts `ffn_routed_down` of it;
 #   their weighted sum goes through `ffn_routed_norm` and `ffn_routed_up`.
 #
-# K3.1's indexer (DeepSeek's sparse attention) keeps the top
-# `attention.indexer.top_k` positions of each attention layer that has one:
-# position `s` scores `sum_h relu(iq_h . ik_s) iw_h` with `iq` from the
-# normed query latent, `ik` the LayerNorm of `indexer.attn_k` of the layer's
-# input, kept a position (`Cache.conv`), and `iw` its `indexer.proj` over
-# `sqrt(heads * key_length)`; the highest scores win, ties to the earlier
-# position. A layer without an indexer reads the positions the one before
-# it picked. Attention runs over the picked positions alone (`kv_pick`);
-# while a cache holds no more than `top_k` it keeps them all.
+# K3.1's indexer is DeepSeek's sparse attention (dsa.ail, `Model.dsa`),
+# with neither rotation nor Walsh-Hadamard transform.
 #
 # A token runs alone (`k3_step`).
 
@@ -36,17 +29,6 @@ pub struct K3Layer
     frs List[float]
     ## The experts' latent norm (empty for none, and on dense layers).
     rnorm List[float]
-    ## K3.1's indexer; none on the layers that reuse the one before.
-    idx K3Idx? = none
-
-## A layer's indexer (K3.1): `indexer.attn_q_b` of the query latent, the key
-## `indexer.attn_k` and its LayerNorm, and the head weights `indexer.proj`.
-pub struct K3Idx
-    qb QLin
-    k QLin
-    kn List[float]
-    knb List[float]
-    proj QLin
 
 pub struct K3
     layers List[K3Layer]
@@ -55,12 +37,6 @@ pub struct K3
     block int
     beta float
     lbeta float
-    ## The indexer's selection size (K3.1), 0 for none, its heads, their
-    ## width and its keys' LayerNorm epsilon.
-    top_k int
-    nih int = 0
-    idim int = 0
-    ieps float = 0.00001
 
 ## Whether `m` is Kimi K3.
 fn is_k3(m Model) bool
@@ -91,8 +67,8 @@ fn k3_step(m Model, k3 K3, mut c Cache, tok int) List[float]
             p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
             a = matvec(m.d, l.o, m.bf, gdn_token(g, p, c.gdn[li], eps))
         else
-            hc := if k3.top_k > 0 then c.conv[li] else ref ConvHist(v: [])
-            a = k3_att(m, k3, l, kl, h, mut c.kv[li], hc, c.f16, pos, mut sel)
+            hc := if m.dsa != none then c.conv[li] else ref ConvHist(v: [])
+            a = k3_att(m, l, h, mut c.kv[li], hc, c.f16, pos, mut sel, li)
         if banked
             x = a
         else
@@ -110,20 +86,19 @@ fn k3_step(m Model, k3 K3, mut c Cache, tok int) List[float]
 
 ## Latent attention for normed input `h` at position `pos`: the generic
 ## layer's steps without rotation, the output through the gate and the
-## output matrix. Past `top_k` positions it reads those the layer's indexer
-## picks (its keys in `hc`, half precision when `f16`), or the earlier
-## layer's `sel`.
+## output matrix. Past `top_k` positions it reads those layer `li`'s
+## indexer picks (its keys in `hc`, half precision when `f16`), or the
+## earlier layer's `sel`.
 fn k3_att(
     m Model,
-    k3 K3,
     l Layer,
-    kl K3Layer,
     h List[float],
     mut kv List[ref KvBlock],
     hc ref ConvHist,
     f16 bool,
     pos int,
     mut sel List[int],
+    li int,
 ) List[float]
     cfg := m.cfg
     mut qkv := layer_qkv(m, l, h)
@@ -134,132 +109,19 @@ fn k3_att(
     qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, [], [])
     kv_add1(mut kv, k, v, m)
     n := pos + 1
-    if ix := kl.idx
-        # The keys are kept in the cache's precision, as llama.cpp's
-        # indexer cache takes the attention cache's type.
-        ik := layer_norm(matvec(m.d, ix.k, m.bf, h), ix.kn, ix.knb, k3.ieps)
-        hc.v.extend(if f16 then f16_vals(ik, 0, ik.len()) else ik)
-        if n > k3.top_k
-            sel = k3_select(m, k3, l, ix, h, hc, n)
     mut att := List[float]()
-    if k3.top_k > 0 and n > k3.top_k
-        ns := sel.len()
-        att = attention_ao(
-            q,
-            kv_pick(kv, sel, cfg.n_kv * cfg.hd),
-            ns,
-            cfg.n_heads,
-            cfg.n_kv,
-            cfg.hd,
-            att_opt(cfg, l, ns),
-        )
+    if d := m.dsa
+        if ix := d.layers[li]
+            hc.v.extend(dsa_key(m, d, ix, h, [], [], f16))
+            if n > d.top_k
+                a := l.mla else unreachable("kimi-k31: an indexer on a layer without latent attention")
+                sel = dsa_pick(m, d, ix, dsa_qr(m, a, h), h, [], [], hc.v, n)
+        att = dsa_attend(m, d, l, q, kv, sel, n)
     else
         att = attention_ao(q, kv, n, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, n))
     att_out_in(m, l, mut att)
     att_gated_in(m, l, h, mut att)
     matvec(m.d, l.o, m.bf, att)
-
-## The `top_k` positions of `0..n` indexer `ix` scores highest for normed
-## input `h`, in order; its keys are `hc`'s rows.
-fn k3_select(m Model, k3 K3, l Layer, ix K3Idx, h List[float], hc ref ConvHist, n int) List[int]
-    a := l.mla else unreachable("kimi-k31: an indexer on a layer without latent attention")
-    qr := rms(matvec(m.d, a.q[0], m.bf, h), a.q_norm, m.cfg.eps)
-    iq := matvec(m.d, ix.qb, m.bf, qr)
-    s := 1.0 / (k3.nih * k3.idim).to_float().sqrt()
-    iw := [w * s for w in matvec(m.d, ix.proj, m.bf, h)]
-    sc := [k3_iscore(iq, iw, hc.v, t * k3.idim, k3.idim) par for t in 0..n]
-    top_of(sc, k3.top_k)
-
-## Position score `sum_h relu(iq_h . key) iw_h` of the key at `ks[at..at + d]`.
-fn k3_iscore(iq List[float], iw List[float], ks List[float], at int, d int) float
-    mut s := 0.0
-    for hh in 0..iw.len()
-        mut dot := 0.0
-        for j in 0..d
-            dot += iq[hh * d + j] * ks[at + j]
-        if dot > 0.0
-            s += dot * iw[hh]
-    s
-
-## The indices of the `k` largest of `sc` in order, ties to the lower index.
-fn top_of(sc List[float], k int) List[int]
-    if k >= sc.len()
-        return [i for i in 0..sc.len()]
-    mut srt := sc
-    srt.sort()
-    floor := srt[sc.len() - k]
-    mut above := 0
-    for x in sc
-        if x > floor
-            above += 1
-    mut ties := k - above
-    mut out := List[int]()
-    for i in 0..sc.len()
-        if sc[i] > floor
-            out.push(i)
-        elif sc[i] == floor and ties > 0
-            out.push(i)
-            ties -= 1
-    out
-
-## The blocks of `bs` (`w` numbers a position) with only the positions
-## `sel` (in order), in the same form: attention over them is attention over
-## `bs` that leaves every other position out.
-fn kv_pick(bs List[ref KvBlock], sel List[int], w int) List[ref KvBlock]
-    mut out := List[ref KvBlock]()
-    b0 := bs[0]
-    mut i := 0
-    while i < sel.len()
-        n := KV_BLOCK.min(sel.len() - i)
-        if b0.vh.len() > 0
-            mut kh := List[u8]()
-            for r in i..i + n
-                t := sel[r] % KV_BLOCK
-                kh.push_bytes(bs[sel[r] / KV_BLOCK].kh[2 * w * t..2 * w * (t + 1)])
-            mut vh := List[u8]()
-            vh.reserve(w * VH_ROW)
-            for j in 0..w
-                for r in i..i + n
-                    src := bs[sel[r] / KV_BLOCK].vh
-                    o := j * VH_ROW + 2 * (sel[r] % KV_BLOCK)
-                    vh.push(src[o])
-                    vh.push(src[o + 1])
-                for _r in n..KV_BLOCK
-                    vh.push(0)
-                    vh.push(0)
-            out.push(f16_block(bytes.from_list(kh), bytes.from_list(vh)))
-        elif kv_q8(b0)
-            rb := q8_row(w)
-            mut ki := List[u8]()
-            mut vi := List[u8]()
-            for r in i..i + n
-                t := sel[r] % KV_BLOCK
-                b := bs[sel[r] / KV_BLOCK]
-                ki.push_bytes(b.ki[rb * t..rb * (t + 1)])
-                vi.push_bytes(b.vi[rb * t..rb * (t + 1)])
-            out.push(ref KvBlock(
-                k: List[float](),
-                v: List[float](),
-                kh: b"",
-                vh: b"",
-                ki: bytes.from_list(ki),
-                ks: b"",
-                vi: bytes.from_list(vi),
-                vs: b"",
-            ))
-        elif b0.ki.len() > 0 or b0.vi.len() > 0
-            unreachable("kimi-k31: the indexer's selection reads a full-precision, half-precision or q8_0 cache, not this 8-bit form")
-        else
-            mut k := List[float]()
-            mut v := List[float]()
-            for r in i..i + n
-                t := sel[r] % KV_BLOCK
-                b := bs[sel[r] / KV_BLOCK]
-                k.extend(b.k[w * t..w * (t + 1)])
-                v.extend(b.v[w * t..w * (t + 1)])
-            out.push(ref KvBlock(k: k, v: v, kh: b"", vh: b"", ki: b"", ks: b"", vi: b"", vs: b""))
-        i += n
-    out
 
 ## Attention over depth (llama.cpp's `res_mix`): the banked states and
 ## `cur`, weighed by the softmax of each one's RMS norm dotted with `w`,
@@ -326,7 +188,6 @@ fn k3_moe(m Model, k3 K3, l Layer, mo Moe, kl K3Layer, h List[float]) List[float
 ## Kimi K3's own parts, layer by layer, and its numbers.
 fn gload_k3(d bytes, g Gguf, arch str, n_layers int) K3 ! Fail
     block := if v := g.meta.get("{arch}.attn_res.block_size") then v.i else 0
-    top_k := if v := g.meta.get("{arch}.attention.indexer.top_k") then v.i else 0
     mut ls := List[K3Layer]()
     for i in 0..n_layers
         p := "blk.{i}"
@@ -334,13 +195,6 @@ fn gload_k3(d bytes, g Gguf, arch str, n_layers int) K3 ! Fail
             ars: if block > 0 then gvec(d, g, "{p}.attn_res_score.weight")? else [],
             frs: if block > 0 then gvec(d, g, "{p}.ffn_res_score.weight")? else [],
             rnorm: gvec_opt(d, g, "{p}.ffn_routed_norm.weight")?,
-            idx: if top_k > 0 and g.tensors.contains("{p}.indexer.attn_q_b.weight") then K3Idx(
-                qb: glin(d, g, "{p}.indexer.attn_q_b")?,
-                k: glin(d, g, "{p}.indexer.attn_k")?,
-                kn: gvec(d, g, "{p}.indexer.k_norm.weight")?,
-                knb: gvec(d, g, "{p}.indexer.k_norm.bias")?,
-                proj: glin(d, g, "{p}.indexer.proj")?,
-            ) else none,
         ))
     K3(
         layers: ls,
@@ -348,8 +202,4 @@ fn gload_k3(d bytes, g Gguf, arch str, n_layers int) K3 ! Fail
         block: block,
         beta: meta_float(g, "{arch}.activation.situ_beta", 1.0),
         lbeta: meta_float(g, "{arch}.activation.situ_linear_beta", 0.0),
-        top_k: top_k,
-        nih: if v := g.meta.get("{arch}.attention.indexer.head_count") then v.i else 0,
-        idim: if v := g.meta.get("{arch}.attention.indexer.key_length") then v.i else 0,
-        ieps: meta_float(g, "{arch}.attention.layer_norm_epsilon", 0.00001),
     )

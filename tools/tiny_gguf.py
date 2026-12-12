@@ -27,7 +27,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
             no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False, heads_arr=None,
             gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True, qk_full=False, parallel=False, grok=False,
-            gdn=0, qgate=False, sh_gate=False, arctic=False)
+            gdn=0, qgate=False, sh_gate=False, arctic=False, dsa=None)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -44,6 +44,20 @@ SPECS = {
     # DeepSeek 2/3's latent attention in the absorbed form (attn_k_b, attn_v_b): a query
     # latent of 32, a key and value latent of 32, heads of 16 + 8 rotating, values of 16.
     "deepseek2": dict(mla=True, probs_b=True, gating=2, norm=True, scale=2.5, groups=4, groups_used=2, rope=8),
+    # DeepSeek 3.2: DeepSeek 2 with a lightning indexer on every layer (32 heads of 64, the top 4
+    # positions), YaRN (factor 4 over 64 positions, log multiplier 0.0707).
+    "deepseek32": dict(mla=True, probs_b=True, gating=2, norm=True, scale=2.5, rope=8,
+                       dsa=dict(nih=32, idim=64, top_k=4),
+                       extra={"rope.scaling.type": "yarn", "rope.scaling.factor": 4.0,
+                              "rope.scaling.original_context_length": 64, "rope.scaling.yarn_beta_fast": 32.0,
+                              "rope.scaling.yarn_beta_slow": 1.0, "rope.scaling.yarn_log_multiplier": 0.0707}),
+    # GLM 5: the same with layers 1 and 3 reading the pick of the layer before (no indexer of
+    # their own) and the YaRN log multiplier its loader ignores.
+    "glm-dsa": dict(mla=True, probs_b=True, gating=2, norm=True, scale=2.5, rope=8,
+                    dsa=dict(nih=32, idim=64, top_k=4, types=[True, False, True, False]),
+                    extra={"rope.scaling.type": "yarn", "rope.scaling.factor": 4.0,
+                           "rope.scaling.original_context_length": 64, "rope.scaling.yarn_beta_fast": 32.0,
+                           "rope.scaling.yarn_beta_slow": 1.0, "rope.scaling.yarn_log_multiplier": 0.0707}),
     # Mistral 4: DeepSeek 2's absorbed latent attention and softmax experts with YaRN (factor 32
     # over 64 positions, log multiplier 0.0707: llama.cpp's own attention factor, not DeepSeek 2's).
     "mistral4": dict(mla=True, norm=True, scale=1.0, lead=0, rope=8,
@@ -222,6 +236,14 @@ def main():
         k("expert_group_used_count", s["groups_used"])
     if s["swa"]:
         k("attention.sliding_window", s["swa"])
+    if s["dsa"]:
+        x = s["dsa"]
+        k("attention.indexer.head_count", x["nih"])
+        k("attention.indexer.key_length", x["idim"])
+        k("attention.indexer.top_k", x["top_k"])
+        if x.get("types"):
+            w.add_key_value(f"{arch}.attention.indexer.types", x["types"], gguf.GGUFValueType.ARRAY,
+                            sub_type=gguf.GGUFValueType.BOOL)
     for name, v in s["extra"].items():
         if isinstance(v, list):
             w.add_key_value(f"{arch}.{name}", v, gguf.GGUFValueType.ARRAY, sub_type=kind(v[0]))
@@ -283,6 +305,13 @@ def main():
             t(f"{p}.attn_kv_a_norm.weight", kv_rank, one=True)
             t(f"{p}.attn_k_b.weight", nh, kv_rank, nope)
             t(f"{p}.attn_v_b.weight", nh, hd, kv_rank)
+            x = s["dsa"]
+            if x and (not x.get("types") or x["types"][i]):
+                t(f"{p}.indexer.attn_q_b.weight", x["nih"] * x["idim"], q_rank)
+                t(f"{p}.indexer.attn_k.weight", x["idim"], dim)
+                t(f"{p}.indexer.k_norm.weight", x["idim"], one=True)
+                t(f"{p}.indexer.k_norm.bias", x["idim"], sd=0.1)
+                t(f"{p}.indexer.proj.weight", x["nih"], dim)
         elif s["qkv_fused"]:
             t(f"{p}.attn_qkv.weight", nq + 2 * nk, dim)
         else:
