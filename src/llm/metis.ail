@@ -1,0 +1,404 @@
+# Metis 1.6 as llama.cpp's `metis16` graph runs it (src/models/metis16.cpp).
+# The file's physical layers (Mamba-2 mixers, or attention without
+# positions whose fused qkv gains a low-rank term times a gate of the pass)
+# run `metis.pass_count` times; each pass's layers keep their own caches and
+# states, so `Model.layers` holds every virtual layer, those of later passes
+# copies of the physical ones. The hidden state is `hyper_connection.count`
+# streams: each sublayer reads them through the pass's mix and read vectors
+# (the read normed) and writes its output back with the pass's write vector.
+# A depth memory, made fresh for each token, gains an entry after each
+# attention layer and at the end of each pass; every layer once it has
+# entries reads it, and the retrieval blends into the streams by a sigmoid
+# gate a stream. The MLP is a mixture of experts in a latent width whose
+# router also reads routing features (of the streams' mean, the retrieval
+# and the routing history). The end of a pass scores a continuation that
+# the next pass's entries carry. A token runs alone (`metis_step`).
+
+pub struct MtLayer
+    ## The pass's mix (stream by stream), read and write vectors of the
+    ## attention and the MLP, `n_pass` of each one after the other.
+    mix_a List[float]
+    read_a List[float]
+    write_a List[float]
+    mix_f List[float]
+    read_f List[float]
+    write_f List[float]
+    ## An attention layer's low-rank pass term (`attn_pass_lora_down`, `_up`)
+    ## and its gate a pass; for a Mamba-2 layer `att` false and the matrices
+    ## unused.
+    att bool
+    ld QLin
+    lu QLin
+    pg List[float]
+    lat_d QLin
+    lat_u QLin
+    ## The experts in the latent width; the router reads the latent then the
+    ## routing features.
+    mo Moe
+    ## `ffn_exp_embd`: each expert's routing vector, `n_route` numbers.
+    ee List[float]
+
+pub struct Metis
+    n_pass int
+    n_phys int
+    ns int
+    n_mem int
+    n_route int
+    lim float
+    ## `stream_embd`: stream `s` of feature `e` at `e * ns + s`.
+    se List[float]
+    sw QLin
+    mw QLin
+    q QLin
+    k QLin
+    v QLin
+    o QLin
+    rs QLin
+    rr QLin
+    rd QLin
+    rh QLin
+    rb List[float]
+    ## `depth_mem_entry_bias`: entry `j`'s `n_mem` numbers at `j * n_mem`.
+    eb List[float]
+    ## `depth_mem_stream_gate`: stream `s`'s weights at `s * dim`, its bias.
+    sg List[float]
+    sgb List[float]
+    chs QLin
+    chr QLin
+    chd QLin
+    chroute QLin
+    chb List[float]
+    co List[float]
+    cob float
+    layers List[MtLayer]
+
+## Whether `m` is Metis.
+fn is_metis(m Model) bool
+    m.metis != none
+
+## The streams' mean, feature by feature.
+fn mt_mean(xs List[List[float]]) List[float]
+    n := xs.len().to_float()
+    mut out := xs[0]
+    for s in 1..xs.len()
+        out = [out[i] + xs[s][i] for i in 0..out.len()]
+    [v / n for v in out]
+
+## A sublayer's input from the streams `xs` in pass `p`: the read vector's
+## sum of the streams, normed by `w`, and the mix's streams (`hc_read`).
+fn mt_read(
+    xs List[List[float]],
+    mix List[float],
+    read List[float],
+    w List[float],
+    p int,
+    eps float,
+)(List[float], List[List[float]])
+    ns := xs.len()
+    dim := xs[0].len()
+    mut mixed := List[List[float]]()
+    for i in 0..ns
+        b := p * ns * ns + i * ns
+        mut row := [0.0 for _e in 0..dim]
+        for k in 0..ns
+            a := mix[b + k]
+            row = [row[e] + a * xs[k][e] for e in 0..dim]
+        mixed.push(row)
+    mut src := [0.0 for _e in 0..dim]
+    for k in 0..ns
+        a := read[p * ns + k]
+        src = [src[e] + a * xs[k][e] for e in 0..dim]
+    (rms(src, w, eps), mixed)
+
+## The mixed streams with the sublayer's output `u` written back by the
+## pass's write vector (`hc_write`).
+fn mt_write(mixed List[List[float]], write List[float], u List[float], p int) List[List[float]]
+    ns := mixed.len()
+    [[mixed[s][e] + write[p * ns + s] * u[e] for e in 0..u.len()] for s in 0..ns]
+
+## Reads the depth memory (keys `bk`, values `bv`) for each stream: the
+## retrieval blends into the streams by each one's gate. Returns the streams
+## and the mean of the retrievals.
+fn mt_mem_read(
+    m Model,
+    mt Metis,
+    xs List[List[float]],
+    bk List[List[float]],
+    bv List[List[float]],
+)(List[List[float]], List[float])
+    ns := mt.ns
+    dim := m.cfg.dim
+    nm := mt.n_mem
+    sc := 1.0 / nm.to_float().sqrt()
+    qs := matvecs_each(m.d, [mt.q for _s in 0..ns], m.bf, xs)
+    mut rets := List[List[float]]()
+    for s in 0..ns
+        w := softmax_of([bk[j].dot(qs[s]) * sc for j in 0..bk.len()])
+        mut r := [0.0 for _i in 0..nm]
+        for j in 0..bv.len()
+            r = [r[i] + w[j] * bv[j][i] for i in 0..nm]
+        rets.push(r)
+    projs := matvecs_each(m.d, [mt.o for _s in 0..ns], m.bf, rets)
+    mut out := List[List[float]]()
+    for s in 0..ns
+        mut z := mt.sgb[s]
+        for e in 0..dim
+            z += xs[s][e] * mt.sg[s * dim + e]
+        gt := sigmoid(z)
+        out.push([xs[s][e] + projs[s][e] * gt for e in 0..dim])
+    (out, mt_mean(projs))
+
+## A depth memory entry for the streams `xs`, the routing summary and the
+## entropy, confidence and continuation, as entry number `j`: its key and
+## value.
+fn mt_entry(
+    m Model,
+    mt Metis,
+    xs List[List[float]],
+    summ List[float],
+    meta List[float],
+    j int,
+)(List[float], List[float])
+    nm := mt.n_mem
+    a := matvec(m.d, mt.sw, m.bf, mt_mean(xs))
+    b := matvec(m.d, mt.mw, m.bf, summ.concat(meta))
+    e := [a[i] + b[i] + mt.eb[j * nm + i] for i in 0..nm]
+    kv := matvecs(m.d, [mt.k, mt.v], m.bf, e)
+    (kv[0], kv[1])
+
+## The routing features: `tanh` of the state's, the retrieval's, the
+## change's and the history's products (each where given) and the bias.
+fn mt_route(
+    m Model,
+    mt Metis,
+    state List[float],
+    retr List[float],
+    diff List[float],
+    hist List[float],
+) List[float]
+    mut f := matvec(m.d, mt.rs, m.bf, state)
+    if not retr.is_empty()
+        r := matvec(m.d, mt.rr, m.bf, retr)
+        f = [f[i] + r[i] for i in 0..f.len()]
+    if not diff.is_empty()
+        r := matvec(m.d, mt.rd, m.bf, diff)
+        f = [f[i] + r[i] for i in 0..f.len()]
+    if not hist.is_empty()
+        r := matvec(m.d, mt.rh, m.bf, hist)
+        f = [f[i] + r[i] for i in 0..f.len()]
+    [(f[i] + mt.rb[i]).tanh() for i in 0..f.len()]
+
+## The latent mixture of experts of `h` with routing features `feats`: its
+## output, the routing summary (the picked experts' routing vectors by their
+## weights), and the router's entropy and top probability.
+fn mt_moe(
+    m Model,
+    ml MtLayer,
+    h List[float],
+    feats List[float],
+    nr int,
+)(List[float], List[float], float, float)
+    mo := ml.mo
+    lat := matvec(m.d, ml.lat_d, m.bf, h)
+    lg := router_logits(m, mo.router, lat.concat(feats))
+    sel := [lg[e] + mo.sel_bias[e] for e in 0..lg.len()]
+    ids := expert_top_k(sel, mo.used)
+    w := softmax_of([lg[e] for e in ids])
+    ms, _xs := moe_gu(mo, ids, w, lat)
+    gu := moe_mvs(m, ms, lat)
+    ys := moe_down_all(m, mo, ids, gu)
+    y := moe_sum(mo, w, ys, lat)
+    mut summ := [0.0 for _i in 0..nr]
+    for j in 0..ids.len()
+        b := ids[j] * nr
+        summ = [summ[i] + w[j] * ml.ee[b + i] for i in 0..nr]
+    pr := softmax_of(lg)
+    mut ent := 0.0
+    mut top := pr[0]
+    for v in pr
+        ent -= v * (if v < 1e-9 then 1e-9 elif v > 1.0 then 1.0 else v).ln()
+        if v > top
+            top = v
+    (matvec(m.d, ml.lat_u, m.bf, y), summ, ent, top)
+
+## Attention layer `l` (virtual layer `li`) of pass `p` on its normed input
+## `h`: no positions, the low-rank pass term added to the fused qkv.
+fn mt_attn(m Model, l Layer, ml MtLayer, li int, p int, h List[float], mut c Cache) List[float]
+    cfg := m.cfg
+    qkv := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+    lo := matvec(m.d, ml.lu, m.bf, matvec(m.d, ml.ld, m.bf, h))
+    gt := ml.pg[p]
+    nq := qkv[0].len()
+    nk := qkv[1].len()
+    q := [qkv[0][i] + lo[i] * gt for i in 0..nq]
+    k := [qkv[1][i] + lo[nq + i] * gt for i in 0..nk]
+    v := [qkv[2][i] + lo[nq + nk + i] * gt for i in 0..nk]
+    pos := c.pos
+    kv_add1(mut c.kv[li], k, v, m)
+    att := attention_ao(
+        q,
+        c.kv[li],
+        pos + 1,
+        cfg.n_heads,
+        cfg.n_kv,
+        cfg.hd,
+        att_opt(cfg, l, pos + 1),
+    )
+    matvec(m.d, l.o, m.bf, att)
+
+## Feeds token `tok` at position `c.pos` through Metis and returns the last
+## hidden state (the streams' mean, before the final norm).
+fn metis_step(m Model, mt Metis, mut c Cache, tok int) List[float]
+    dim := m.cfg.dim
+    eps := m.cfg.eps
+    ns := mt.ns
+    ssm_begin(mut c)
+    e := embed_row(m, tok)
+    mut xs := [[e[i] + mt.se[i * ns + s] for i in 0..dim] for s in 0..ns]
+    mut bk := List[List[float]]()
+    mut bv := List[List[float]]()
+    mut prev := mt_mean(xs)
+    mut hist := List[float]()
+    mut cont := 0.0
+    mut entry := 0
+    for p in 0..mt.n_pass
+        mut summ := List[float]()
+        mut ent := 0.0
+        mut conf := 0.0
+        for ip in 0..mt.n_phys
+            li := p * mt.n_phys + ip
+            l := m.layers[li]
+            ml := mt.layers[ip]
+            mut retr := List[float]()
+            if not bk.is_empty()
+                nx, r := mt_mem_read(m, mt, xs, bk, bv)
+                xs = nx
+                retr = r
+            feats := mt_route(m, mt, mt_mean(xs), retr, [], hist)
+            h, mixed := mt_read(xs, ml.mix_a, ml.read_a, l.ln1, p, eps)
+            mut cur := List[float]()
+            if ml.att
+                cur = mt_attn(m, l, ml, li, p, h, mut c)
+            elif s := l.ssm
+                proj := matvec(m.d, s.inp, m.bf, h)
+                y0, nst := ssm_mid(m, s, c.ss[li], proj)
+                c.ss[li] = nst
+                cur = matvec(m.d, s.out, m.bf, y0)
+            xs = mt_write(mixed, ml.write_a, cur, p)
+            h2, mixed2 := mt_read(xs, ml.mix_f, ml.read_f, l.ln2, p, eps)
+            out, sm, en, cf := mt_moe(m, ml, h2, feats, mt.n_route)
+            summ = sm
+            if ml.att or ip == mt.n_phys - 1
+                ent = en
+                conf = cf
+            xs = mt_write(mixed2, ml.write_f, out, p)
+            hist = if hist.is_empty() then [0.5 * v for v in summ] else [
+                0.5 * hist[i] + 0.5 * summ[i]
+                for i in 0..summ.len()
+            ]
+            if ml.att
+                k, v := mt_entry(m, mt, xs, summ, [ent, conf, cont], entry)
+                bk.push(k)
+                bv.push(v)
+                entry += 1
+        nx, retr := mt_mem_read(m, mt, xs, bk, bv)
+        xs = nx
+        state := mt_mean(xs)
+        diff := [state[i] - prev[i] for i in 0..dim]
+        feats := mt_route(m, mt, state, retr, diff, hist)
+        h0 := matvec(m.d, mt.chs, m.bf, state)
+        h1 := matvec(m.d, mt.chr, m.bf, retr)
+        h2 := matvec(m.d, mt.chd, m.bf, diff)
+        h3 := matvec(m.d, mt.chroute, m.bf, feats)
+        hh := [silu1(h0[i] + h1[i] + h2[i] + h3[i] + mt.chb[i]) for i in 0..mt.chb.len()]
+        mut logit := hh.dot(mt.co) + mt.cob
+        mut ss := 0.0
+        mut dd := 0.0
+        for i in 0..dim
+            ss += state[i] * state[i]
+            dd += diff[i] * diff[i]
+        scale := (ss / dim.to_float()).sqrt().max(1e-6)
+        innov := (dd / dim.to_float()).sqrt()
+        logit += (innov / scale).tanh() - 0.5
+        cont = sigmoid(if logit > mt.lim then mt.lim elif logit < -mt.lim then -mt.lim else logit)
+        k, v := mt_entry(m, mt, xs, summ, [ent, conf, cont], entry)
+        bk.push(k)
+        bv.push(v)
+        entry += 1
+        prev = state
+    c.pos += 1
+    ssm_note(mut c)
+    mt_mean(xs)
+
+## Layer prefix `p`'s pass vectors of `name` (`hc_attn_mix` and the like):
+## `n` numbers a pass.
+fn mt_vec(d bytes, g Gguf, name str, n int) List[float] ! Fail
+    v := gvec(d, g, name)?
+    if v.len() != n
+        return Fail(msg: "{name}: {v.len()} numbers, expected {n}")
+    v
+
+## Metis's own tensors of a GGUF file (`load_gguf` reads the layers' norms,
+## attention and mixers, one for each virtual layer).
+fn gload_metis(d bytes, g Gguf, n_phys int, dim int) Metis ! Fail
+    a := "metis16"
+    np := meta_int(g, "{a}.metis.pass_count")?
+    ns := meta_int(g, "{a}.hyper_connection.count")?
+    nm := meta_int(g, "{a}.metis.memory_length")?
+    nr := meta_int(g, "{a}.metis.route_length")?
+    lat := meta_int(g, "{a}.moe_latent_size")?
+    mut ls := List[MtLayer]()
+    for i in 0..n_phys
+        p := "blk.{i}"
+        att := g.tensors.contains("{p}.attn_qkv.weight")
+        lat_d := glin(d, g, "{p}.ffn_latent_down")?
+        mo := gmoe(d, g, a, p, i, lat)?
+        if mo.sel_bias.len() != mo.n or mo.sh.len() != 3 or mo.router.cols != lat + nr
+            return Fail(msg: "{p}: Metis experts need exp_probs_b, a shared expert and a router of {lat + nr} inputs")
+        ls.push(MtLayer(
+            mix_a: mt_vec(d, g, "{p}.hc_attn_mix.weight", ns * ns * np)?,
+            read_a: mt_vec(d, g, "{p}.hc_attn_read.weight", ns * np)?,
+            write_a: mt_vec(d, g, "{p}.hc_attn_write.weight", ns * np)?,
+            mix_f: mt_vec(d, g, "{p}.hc_ffn_mix.weight", ns * ns * np)?,
+            read_f: mt_vec(d, g, "{p}.hc_ffn_read.weight", ns * np)?,
+            write_f: mt_vec(d, g, "{p}.hc_ffn_write.weight", ns * np)?,
+            att: att,
+            ld: if att then glin(d, g, "{p}.attn_pass_lora_down")? else lat_d,
+            lu: if att then glin(d, g, "{p}.attn_pass_lora_up")? else lat_d,
+            pg: if att then mt_vec(d, g, "{p}.attn_pass_gate.weight", np)? else [],
+            lat_d: lat_d,
+            lat_u: glin(d, g, "{p}.ffn_latent_up")?,
+            mo: mo,
+            ee: mt_vec(d, g, "{p}.ffn_exp_embd.weight", nr * mo.n)?,
+        ))
+    Metis(
+        n_pass: np,
+        n_phys: n_phys,
+        ns: ns,
+        n_mem: nm,
+        n_route: nr,
+        lim: meta_float(g, "{a}.metis.continuation_logit_limit", 0.0),
+        se: mt_vec(d, g, "stream_embd.weight", ns * dim)?,
+        sw: glin(d, g, "depth_mem_state_write")?,
+        mw: glin(d, g, "depth_mem_meta_write")?,
+        q: glin(d, g, "depth_mem_query")?,
+        k: glin(d, g, "depth_mem_key")?,
+        v: glin(d, g, "depth_mem_value")?,
+        o: glin(d, g, "depth_mem_out")?,
+        rs: glin(d, g, "depth_mem_route_state")?,
+        rr: glin(d, g, "depth_mem_route_retr")?,
+        rd: glin(d, g, "depth_mem_route_diff")?,
+        rh: glin(d, g, "depth_mem_route_hist")?,
+        rb: mt_vec(d, g, "depth_mem_route.bias", nr)?,
+        eb: mt_vec(d, g, "depth_mem_entry_bias.weight", nm * np * (ls.filter(|l| l.att).len() + 1))?,
+        sg: mt_vec(d, g, "depth_mem_stream_gate.weight", ns * dim)?,
+        sgb: mt_vec(d, g, "depth_mem_stream_gate.bias", ns)?,
+        chs: glin(d, g, "cont_hidden_state")?,
+        chr: glin(d, g, "cont_hidden_retr")?,
+        chd: glin(d, g, "cont_hidden_diff")?,
+        chroute: glin(d, g, "cont_hidden_route")?,
+        chb: mt_vec(d, g, "cont_hidden.bias", nr)?,
+        co: mt_vec(d, g, "cont_output.weight", nr)?,
+        cob: mt_vec(d, g, "cont_output.bias", 1)?[0],
+        layers: ls,
+    )
