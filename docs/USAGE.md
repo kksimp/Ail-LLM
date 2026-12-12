@@ -873,8 +873,10 @@ weights are read in place from the mapped file. What is there:
   ARM64 (`sdot`); `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so
   the bits are the same either way. Prompt blocks and passes of several tokens go through the
   same calls with the tokens in lanes (the fold in token lanes): Q6_K in both modes, and
-  Q4_K and Q5_K with `--act 8`. One token's Q8_0 rows with `--act 8` go through
-  `rows_q8_0` (the block sums and the fold in one call; same bits).
+  Q4_K and Q5_K with `--act 8`. One token's Q8_0 and Q4_0 rows with `--act 8` go through
+  `rows_q8_0` and `rows_q4_0` (the block sums and the fold in one call, four rows a kernel; same
+  bits). Q4_0 on the cloud box (4 x86 cores), 1.5B: 11.3 -> 31-32 tok/s (llama.cpp 35.6), at one
+  thread 4.4 -> 10.4-10.8 (10.5).
   Exact-mode Q4_K blocks keep the block kernels.
   On ARM64 the Q4_K block sums of a prompt block use AIL's two-row `sdot` kernel;
   `AIL_Q4K_MM=1` takes the `smmla` form where the CPU has it (M2 and later), and
