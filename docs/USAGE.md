@@ -683,7 +683,7 @@ tokens of `--no-lookup`.
 runs a one-token step's gate, up, SwiGLU and the packing of down's input as one parallel
 region (needs `w` or 512: with 128-row tasks it is slower); passes of several tokens
 always do (`mlp_k`, 128 rows of gate and of up a task). Where AIL's fused kernels run
-(`bytes.rows_fused()`: x86-64 with AVX-VNNI, ARM64 with `sdot`; `AIL_ROWS4=0` turns them
+(`bytes.rows_fused()`: every x86-64, AVX-VNNI or AVX2 (AIL #2370), ARM64 with `sdot`; `AIL_ROWS4=0` turns them
 off) `w` and the fused region are the default (`AIL_LLM_TASKS=0`, `AIL_LLM_FUSE=0` turn
 them off), else 128-row tasks and no fused region. `AIL_LLM_FUSE_PARTS=1` packs down's
 input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
@@ -722,8 +722,8 @@ weights are read in place from the mapped file. What is there:
   the common `Q4_K_M`, `Q5_K_M`, `Q3_K_M` and `Q2_K` files run, read in place.
 - One token's **Q4_K and Q6_K** rows go through AIL's fused `rows_q4_k` and `rows_q6_k`
   (the sums and the fold in one call, four rows a kernel; three raw digit planes or one
-  `--act 8` plane) where `bytes.rows_fused()` is true (x86-64 with AVX-VNNI, ARM64 with
-  `sdot`); `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so the
+  `--act 8` plane) on every x86-64 (AVX-VNNI, else AVX2: AIL ADR 1542) and ARM64 (`sdot`);
+  `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so the
   bits are the same either way. Prompt blocks and passes of several tokens go through the
   same calls with the tokens in lanes (the fold in token lanes): Q6_K in both modes, and
   Q4_K with `--act 8`.
