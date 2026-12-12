@@ -732,6 +732,14 @@ the K-quants do (their products run on AIL's `rows_q8f` lanes). Cloud x86 (4 thr
 97-token prompt): IQ4_XS 51 to 83 tok/s, IQ4_NL 53 to 86, Q5_0 56 to 88 with AVX-VNNI (AVX2:
 43 to 59, 44 to 63, 43 to 61). Output is unchanged.
 
+For IQ4_XS the mode rounds each super-block of 256 inputs at one scale instead of groups of
+32, as the K-quants and llama.cpp do, so a super-block is one call of AIL's `rows_iq4_xs_k`
+(the eight blocks' 6-bit scales meet integer sums, one float fold). **This changes `--act 8`
+output for IQ4_XS files**: on the 1.5B the logits sit 0.11 rms from the default mode's
+instead of 0.08, and greedy text can part where two tokens are close. The default mode and
+the other formats are unchanged. Cloud x86, as above: IQ4_XS prompt 86 to 119 tok/s with
+AVX-VNNI (56 to 83 on AVX2), decode 36 to 42 (27 to 34).
+
 Measured with `tools/modecheck.py MODEL_DIR 96 -- --act 8` on the real 1.5B 4-bit model
 (M2, 8 GB; 12 prompts of code and English, greedy, one prompt of 750 tokens):
 
