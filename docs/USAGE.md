@@ -971,10 +971,13 @@ Their several-token form runs AIL's definitions, so a pass's tokens take these o
 Ternary TQ2_0 matrices and experts (BitNet b1.58, Maple) run in place on AIL's `rows_tq2_0`
 and `sums_tq2_0` (type.bytes.74): a block's sum is the exact `sum((q - 1) * x)` of its 2-bit
 codes against the packed inputs, folded with its half `d` as `qmoe_rows` folds Q5_0's, 66 bytes
-a 256 weights, nothing widened, the file mapped as it is. On the cloud box (`--act 8`) BitNet
-b1.58 2B's prompt went 7.3 -> 14.0 tokens/s and decode 4.3 -> 11.0 against the Q4_0 widening,
-its load 10.7 s -> 0.02 s; Maple's preview decodes at 24 tokens/s. The exact mode's three planes
-take three calls a row (the OLMoE TQ2_0 prompt 16.3 -> 14.0, decode 7.3 -> 10.0).
+a 256 weights, nothing widened, the file mapped as it is. Several tokens, and the exact mode's
+three planes, are lanes of one call (AIL's lanes kernel decodes a block's codes once for them all).
+On the cloud box (4 x86 cores) against the widening, prompt and decode in tokens/s: BitNet b1.58
+2B `--act 8` 7.3 -> 15.7 and 4.3 -> 9.4-11.0, exact 6.4-6.8 -> 6.8-7.5 and 3.2-4.3 -> 4.5-5.3,
+load 10.7 s -> 0.02 s; OLMoE requantized to TQ2_0 `--act 8` 26.5 -> 37.4 and 11.4 -> 25.9, exact
+14.7 -> 16.1-18.5 and 6.2 -> 8.9-10.4; Maple's preview decodes at 24 tokens/s. The logits differ
+from the widened forms' by float rounding only (the same sums, scaled in another order).
 `AIL_LLM_TQ2=widen` widens them at load as before (Q4_0, experts Q2_K), for the GPU options,
 whose kernels take only the widened forms.
 
