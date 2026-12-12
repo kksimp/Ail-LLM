@@ -931,7 +931,8 @@ planes each, or 16 tokens with `--act 8`. A token gives the same bits in a block
 (`--stepwise`). Decoding stays on the one-row kernels: the block form measured slower there
 on weights that are not in cache.
 
-Q4_1, Q5_1, IQ4_XS, F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q5_0 and IQ4_NL matrices are
+IQ4_XS, F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q4_1 and Q5_1 matrices run on the Q4_0 and
+Q5_0 kernels from a copy made at load, plus a table of each block's offset (`AIL_LLM_Q41=rows`: dequantized rows); Q5_0 and IQ4_NL matrices are
 widened to Q8_0 at load, value for value (an IQ4_NL nibble indexes `kvalues_iq4nl`, whose
 values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and MXFP4
 experts (3-D) run in place on AIL's block sums (`qmoe_rows`, below), IQ4_NL experts by dequantized rows in place.
