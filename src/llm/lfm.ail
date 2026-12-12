@@ -7,11 +7,12 @@
 # the attention layers'.
 #
 # The state beside the KV cache is `Cache.conv`: for each such layer the
-# `b * x` of every position, `Cache.conv_w` numbers a position. Only the last
-# `l - 1` are read, but keeping them all makes `truncate` exact, so prompt
-# reuse and rewinding (drafts, the engine's saved prefixes) work as for the
-# KV cache. Cache files (`--save-cache`, kvfile.ail) hold it (format 2,
-# kvstate.ail).
+# `b * x` of the positions from `ConvHist.h0` on, `Cache.conv_w` numbers a
+# position. Only the last `l - 1` are read; the history from the mark before
+# the last one (`conv_mark`) makes `truncate` exact there, so drafts and
+# short rewinds replay nothing, and a cut further back feeds again from a
+# mark, which keeps its `l - 1` inputs (`conv_reach`). Cache files
+# (`--save-cache`, kvfile.ail) hold it (format 2, kvstate.ail).
 
 pub struct ShortConv
     ## The taps, `l` a channel: tap `k` of channel `ch` at `ch * l + k`, tap
@@ -20,9 +21,16 @@ pub struct ShortConv
     l int
 
 ## A short-convolution layer's history (`Cache.conv`): `b * x` of every
-## position, a cell changed in place.
+## position from `h0` on, a cell changed in place. (Other families keep
+## their own rows here, every position, `h0` 0 and no marks.)
 pub struct ConvHist
     v List[float]
+    h0 int = 0
+    ## Marks (`conv_mark`): `mp[i]` a position, `mt[i]` the `tl` rows
+    ## before it.
+    mp List[int] = []
+    mt List[List[float]] = []
+    tl int = 0
 
 ## Whether `l` is a short-convolution layer.
 fn has_conv(l Layer) bool
@@ -76,11 +84,95 @@ fn conv_row(m Model) int
     m.cfg.dim
 
 ## Cuts each layer's convolution history back to its first `n` positions
-## (`truncate`).
+## (`truncate`): `n` is one `conv_reach` gives, so before the history it is
+## 0 or a mark, whose rows become the history.
 fn conv_truncate(mut c Cache, n int)
+    w := c.conv_w
     for h in c.conv
-        if h.v.len() > n * c.conv_w
-            h.v = h.v[0..n * c.conv_w]
+        while not h.mp.is_empty() and h.mp[h.mp.len() - 1] > n
+            _p := h.mp.pop()
+            _t := h.mt.pop()
+        if h.h0 == 0
+            if h.v.len() > n * w
+                h.v = h.v[0..n * w]
+            continue
+        if n - h.tl >= h.h0
+            if h.v.len() > (n - h.h0) * w
+                h.v = h.v[0..(n - h.h0) * w]
+            continue
+        if n == 0
+            h.v = []
+            h.h0 = 0
+            h.mp = []
+            h.mt = []
+            continue
+        last := h.mp.len() - 1
+        if last < 0 or h.mp[last] != n
+            unreachable("a short-convolution cache cut back to {n}, before its history (conv_reach)")
+        h.v = h.mt[last]
+        h.h0 = n - h.tl
+
+## The furthest position at most `n` that `c`'s short-convolution histories
+## can be cut back to: `n` where the history holds the `tl` rows before it,
+## else the last mark at or before `n`, else 0.
+pub fn conv_reach(c Cache, n int) int
+    mut k := n
+    for h in c.conv
+        if h.h0 == 0 or k - h.tl >= h.h0
+            continue
+        mut i := h.mp.len() - 1
+        while i >= 0 and h.mp[i] > k
+            i -= 1
+        k = if i >= 0 then h.mp[i] else 0
+    k
+
+## Positions between the marks of a short-convolution history.
+CONV_MARK := 32
+
+## Positions of history `conv_mark` drops at once.
+CONV_DROP := 256
+
+## How far back every mark is kept (each is `l - 1` rows a layer, a small
+## part of the history it stands for); further back, one a power-of-two
+## span.
+CONV_DENSE := 2048
+
+## Marks position `pos` of `hc` (its `tl` rows before it, `w` numbers a
+## row), then thins the marks more than `CONV_DENSE` back as `ssm_mark` does
+## (of the marks `d` back, one for each `d` from 2^k to 2^(k+1) - 1, the
+## oldest), then drops the history
+## before the mark before this one, `CONV_DROP` positions at a time.
+fn conv_mark(hc ref ConvHist, pos int, tl int, w int)
+    hc.tl = tl
+    if hc.mp.is_empty() and hc.h0 == 0
+        # A history read from a prefix file without marks: its earlier ones.
+        mut q := CONV_MARK
+        while q < pos
+            hc.mp.push(q)
+            hc.mt.push(hc.v[(q - tl).max(0) * w..q * w])
+            q += CONV_MARK
+    a := (pos - tl - hc.h0).max(0) * w
+    hc.mp.push(pos)
+    hc.mt.push(hc.v[a..(pos - hc.h0) * w])
+    mut drop := List[int]()
+    mut last := -2
+    for i in 0..hc.mp.len()
+        d := pos - hc.mp[i]
+        b := if d > CONV_DENSE then log2_floor(d) else -3 - i
+        if b == last
+            drop.push(i)
+        else
+            last = b
+    mut j := drop.len()
+    while j > 0
+        j -= 1
+        _p := hc.mp.remove_at(drop[j])
+        _t := hc.mt.remove_at(drop[j])
+    if hc.mp.len() >= 2
+        p := hc.mp[hc.mp.len() - 2] - tl
+        if p - hc.h0 >= CONV_DROP
+            hc.v = hc.v[(p - hc.h0) * w..]
+            hc.h0 = p
 
 ## The convolution of one token: `bcx` is `in_proj` of its normed input;
 ## `b * x` joins the layer's history `hist`, and the result is `c` times the
@@ -95,6 +187,8 @@ fn conv_mix(cv ShortConv, dim int, bcx List[float], hc ref ConvHist) List[float]
             at := j * dim
             for i in 0..dim
                 y[i] += hc.v[at + i] * cv.w[i * cv.l + k]
+    if (hc.h0 + n) % CONV_MARK == 0
+        conv_mark(hc, hc.h0 + n, cv.l - 1, dim)
     [bcx[dim + i] * y[i] for i in 0..dim]
 
 ## `layer_fwd` for a short-convolution layer `l`: the convolution in place
@@ -160,3 +254,35 @@ fn out_norm_name(arch str) str
     assert_eq(conv_mix(cv, 1, [1.0, 2.0, 5.0], hist), [2.0 * (30.0 + 500.0)])
     assert_eq(conv_mix(cv, 1, [1.0, 2.0, 7.0], hist), [2.0 * (3.0 + 50.0 + 700.0)])
     assert_eq(hist.v, [3.0, 5.0, 7.0])
+
+## A long history keeps only its end and marks (`conv_mark`): a cut after
+## the mark before the last replays nothing, one before it goes back to a
+## mark (`conv_reach`), and feeding on from there gives the same numbers.
+@test fn conv_history_cut_before_its_start_feeds_from_a_mark()
+    cv := ShortConv(w: [0.5, -1.0, 2.0], l: 3)
+    inp := |t int| [1.0 + (t % 3).to_float(), 0.5 - (t % 5).to_float() / 4.0, ((t * 7) % 11).to_float() / 3.0]
+    mut c := Cache(
+        kv: [],
+        w: 0,
+        pos: 0,
+        f16: false,
+        i8: false,
+        act8: false,
+        act16: false,
+        conv: [ref ConvHist(v: [])],
+        conv_w: 1,
+    )
+    mut want := List[List[float]]()
+    for t in 0..700
+        want.push(conv_mix(cv, 1, inp(t), c.conv[0]))
+        c.pos += 1
+    assert(c.conv[0].h0 > 0)
+    assert_eq(conv_reach(c, 695), 695)
+    for cut in [695, 600, 300, 33, 10]
+        k := conv_reach(c, cut)
+        assert(k <= cut)
+        truncate(mut c, k)
+        assert_eq(c.pos, k)
+        for t in k..700
+            assert_eq(conv_mix(cv, 1, inp(t), c.conv[0]), want[t])
+            c.pos += 1
