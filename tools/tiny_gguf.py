@@ -98,6 +98,8 @@ SPECS = {
 def main():
     arch, out, vocab_from = sys.argv[1], sys.argv[2], sys.argv[3]
     seed = int(sys.argv[sys.argv.index("--seed") + 1]) if "--seed" in sys.argv else 1
+    if arch in ("inkling2", "inkling2_loop"):
+        return inkling(arch, out, vocab_from, seed)
     s = dict(BASE)
     s.update(SPECS[arch])
     rng = np.random.default_rng(seed)
@@ -279,6 +281,105 @@ def main():
             t(f"{p}.ffn_post_exp_norm.weight", ne, dim, one=True)
             if s["shared"]:
                 t(f"{p}.ffn_post_shexp_norm.weight", dim, one=True)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def inkling(arch, out, vocab_from, seed):
+    """Inkling 2 (and its looped form): 64 wide, 4 query heads of 16 and 2 key heads, a window of 8
+    on all but every third layer, relative biases of 4 numbers over 12 distances, residual blocks
+    of 2 layers, 8 experts of 32 (2 used), a vocabulary padded by 64; the looped form 6 layers with
+    layers 2 to 3 run 3 times."""
+    rng = np.random.default_rng(seed)
+    src = gguf.GGUFReader(vocab_from)
+    vocab = len(src.fields["tokenizer.ggml.tokens"].data)
+    vp = vocab + 64
+    loop = arch == "inkling2_loop"
+    dim, nh, nkv, hd, nl, nrel, ext, swa, nconv, ne, fe = 64, 4, 2, 16, 6 if loop else 4, 4, 12, 8, 4, 8, 32
+    pat = [(i + 1) % 3 != 0 for i in range(nl)]
+    w = gguf.GGUFWriter(out, arch)
+    k = lambda name, v: w.add_key_value(f"{arch}.{name}", v, kind(v))
+    for name, v in [("context_length", 4096), ("embedding_length", dim), ("block_count", nl),
+                    ("feed_forward_length", fe), ("attention.head_count", nh), ("attention.head_count_kv", nkv),
+                    ("attention.key_length", hd), ("attention.value_length", hd),
+                    ("attention.key_length_swa", hd), ("attention.value_length_swa", hd),
+                    ("attention.layer_norm_rms_epsilon", 1e-6), ("attention.qk_clip", 3.0),
+                    ("attn_res.block_size", 2), ("shortconv.l_cache", nconv),
+                    ("attention.relative_length", nrel), ("attention.relative_extent", ext),
+                    ("attention.relative_clip", 2.0), ("attention.log_scale_floor", 2),
+                    ("attention.log_scale_alpha", 0.3), ("vocab_size", vp), ("vocab_size_unpadded", vocab),
+                    ("expert_count", ne), ("expert_used_count", 2), ("expert_feed_forward_length", fe),
+                    ("activation.situ_beta", 1.5), ("activation.situ_linear_beta", 2.0),
+                    ("expert_weights_scale", 2.0), ("final_logit_softcapping", 15.0),
+                    ("rope.dimension_count", 0), ("attention.sliding_window", swa)]:
+        k(name, v)
+    w.add_key_value(f"{arch}.attention.sliding_window_pattern", pat, gguf.GGUFValueType.ARRAY,
+                    sub_type=gguf.GGUFValueType.BOOL)
+    if loop:
+        for name, v in [("loop.start", 2), ("loop.end", 4), ("loop.count", 3), ("loop.gate_rank", 8)]:
+            k(name, v)
+        w.add_key_value(f"{arch}.loop.varying", False, gguf.GGUFValueType.BOOL)
+    for name, f in src.fields.items():
+        if name.startswith("tokenizer."):
+            v = f.contents()
+            if f.types[0] == gguf.GGUFValueType.ARRAY:
+                w.add_key_value(name, v, gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
+            else:
+                w.add_key_value(name, v, f.types[0])
+
+    def t(name, *shape, sd=None, one=False):
+        if one:
+            a = 1.0 + 0.1 * rng.standard_normal(shape)
+        else:
+            a = rng.standard_normal(shape) * (sd if sd is not None else 1.0 / np.sqrt(shape[-1]))
+        w.add_tensor(name, a.astype(np.float32))
+
+    t("token_embd.weight", vp, dim, sd=1.0)
+    t("token_embd_norm.weight", dim, one=True)
+    t("output.weight", vp, dim, sd=0.6)
+    t("output_norm.weight", dim, one=True)
+    t("output_res_query.weight", dim, sd=1.0)
+    nq, nk = nh * hd, nkv * hd
+    for i in range(nl):
+        p = f"blk.{i}"
+        t(f"{p}.attn_q.weight", nq, dim)
+        t(f"{p}.attn_k.weight", nk, dim)
+        t(f"{p}.attn_v.weight", nk, dim)
+        t(f"{p}.attn_output.weight", dim, nq)
+        t(f"{p}.attn_gate.weight", nq, dim)
+        t(f"{p}.attn_q_clip.weight", nh, hd, one=True)
+        t(f"{p}.attn_sink_proj.weight", nh, dim)
+        t(f"{p}.attn_rel.weight", nh * nrel, dim)
+        t(f"{p}.attn_rel_bias.weight", swa if pat[i] else ext, nrel, sd=1.0)
+        t(f"{p}.attn_rel_clip.weight", nh, nrel, one=True)
+        t(f"{p}.attn_k_conv.weight", nk, nconv, sd=0.5)
+        t(f"{p}.attn_v_conv.weight", nk, nconv, sd=0.5)
+        t(f"{p}.attn_post_conv.weight", dim, nconv, sd=0.5)
+        t(f"{p}.ffn_post_conv.weight", dim, nconv, sd=0.5)
+        if pat[i]:
+            t(f"{p}.attn_norm.weight", dim, one=True)
+        else:
+            for n in ("q", "k", "v"):
+                t(f"{p}.attn_{n}_inp_norm.weight", dim, one=True)
+            t(f"{p}.attn_k_conv_proj.weight", nconv * nkv, dim)
+            t(f"{p}.attn_v_conv_proj.weight", nconv * nkv, dim)
+        if i > 0:
+            t(f"{p}.attn_res_query.weight", 1 if pat[i] else 3, dim, sd=1.0)
+        t(f"{p}.ffn_res_query.weight", dim, sd=1.0)
+        t(f"{p}.ffn_norm.weight", dim, one=True)
+        # A router of moderate weights: sigmoids away from 1, so that the picks are not near ties.
+        t(f"{p}.ffn_gate_inp.weight", ne, dim, sd=0.2)
+        t(f"{p}.exp_probs_b.bias", ne, sd=0.1)
+        t(f"{p}.ffn_gate_up_exps.weight", ne, 2 * fe, dim)
+        t(f"{p}.ffn_down_exps.weight", ne, dim, fe)
+        if loop and 2 <= i < 4:
+            t(f"{p}.loop_msg_query.weight", 4, dim, sd=1.0)
+            for c in ("q", "k", "v", "ffn"):
+                t(f"{p}.loop_{c}_ctrl_down.weight", 8, 2 * dim)
+                t(f"{p}.loop_{c}_ctrl_gain.weight", dim, 8)
+                t(f"{p}.loop_{c}_ctrl_forget.weight", dim, 8)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
