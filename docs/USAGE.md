@@ -646,6 +646,22 @@ cores): 12 of 12 outputs identical to the default's (1,052 of 1,052 tokens), log
 most 0.005 apart (`--act 8` in the same run: 6 of 12, 724 of 1,052, 0.26 to 0.40, KL up to
 0.002), decode 7.87 to 8.75 tok/s (`--act 8` 8.01 to 11.82). Not measured on the Mac.
 
+## llama.cpp's rounding, an opt-in mode (`--act llama`)
+
+`--act llama` (GGUF files, on the CPU) gives each product the input llama.cpp's CPU product
+sees: ggml rounds the activations to the weights' `vec_dot_type` before it multiplies,
+Q8_K blocks of 256 (the largest magnitude to 127, a single-precision scale) for Q2_K to
+Q6_K, IQ4_XS, TQ1_0 and TQ2_0, Q8_0 blocks of 32 (a half-precision scale) for Q4_0, Q4_1,
+Q5_0, Q5_1, Q8_0, IQ4_NL and MXFP4, half or bfloat16 values for F16 and BF16 weights, F32
+as it is (`llama_input`, src/llm/llround.ail, the rounding `embed` uses). The products on
+those inputs stay exact. It is for comparing with llama.cpp where its tokens leave the
+reference's because of that rounding: on Baichuan 2 and XVERSE 7B Q2_K it gives llama.cpp's
+tokens up to llama.cpp's own near ties ([ARCHITECTURES.md](ARCHITECTURES.md), Decoders). It does not take llama.cpp's other
+roundings (the half-precision query of its flash attention, single precision elsewhere) or
+its order of sums, so where llama.cpp's own CPU paths part (repacked weights or not) this
+mode may part too. MLX models and the GPU options keep their inputs as they are.
+`tools/check.sh` does not cover this mode.
+
 ## Fast Q6_K products, an opt-in mode (`--q6 fast`)
 
 `--act 8 --q6 fast` (also for `serve`, `batch` and `kernels`) runs one token's Q6_K
@@ -770,7 +786,10 @@ on weights that are not in cache.
 
 Q4_1, Q5_1, IQ4_XS, F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q5_0 and IQ4_NL matrices are
 widened to Q8_0 at load, value for value (an IQ4_NL nibble indexes `kvalues_iq4nl`, whose
-values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and IQ4_NL experts (3-D) run by dequantized rows in place. The other
+values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and IQ4_NL experts (3-D) run by dequantized rows in place.
+Widening copies the whole file into memory, so it is done only when the matrices to widen
+hold at least a sixteenth of the tensor bytes; fewer (Kimi Linear's Q2_K file: 47 small IQ4_NL
+matrices in 13 GB) run by dequantized rows in place and the file stays mapped. The other
 I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
 tensor's name and type; `tokenize`, `template` and `gguf` still read such files.
 
