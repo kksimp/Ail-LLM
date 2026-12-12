@@ -1,4 +1,5 @@
 use std.env
+use std.proc
 
 # A model from one GGUF file: the config from its metadata, the layers in
 # their block formats read in place (gq.ail), the norms and biases as floats.
@@ -109,13 +110,56 @@ fn glin_t(d bytes, g Gguf, name str, wn str) QLin ! Fail
     if is_iqc(fmt) and iq2_q8_on() and (nd == 2 or iq_experts_fit(d, g))
         mut o := q
         o.aux = iq_q8_aux(d, q)
+        copied_from(d, g, w)
         return o
     # Q4_1 and Q5_1 matrices keep a Q4_0 or Q5_0 copy (q41.ail).
     if is_q41(fmt) and nd == 2 and q41_on()
         mut o := q
         o.aux = q41_aux(d, q)
+        copied_from(d, g, w)
         return o
     q
+
+## After a matrix's copy is made (`aux`), the file pages of its source,
+## read once for the copy, leave memory (std.fs.43; read again from the
+## file if a fallback reads them). Only where `d` is the file's mapping: a
+## drop zeroes a copy in memory.
+fn copied_from(d bytes, g Gguf, w TensorInfo)
+    if g.d_map
+        fs.drop(d, w.off, w.nbytes)
+
+## The `k`-th `bytes` of each of `parts` one after another, as one `bytes`:
+## from a temporary file mapped (`temp_map`) when over 1 MiB, so the peak is
+## the parts and not a list of them plus its copy (`bytes.from_list`); in
+## memory if that fails or `AIL_LLM_WIDEN_MEM` is set.
+fn join_copies(parts List[List[bytes]], k int, tag str) bytes
+    mut total := 0
+    for p in parts
+        total += p[k].len()
+    if total > 1048576 and (env.get("AIL_LLM_WIDEN_MEM") else "") == ""
+        if v := temp_map(parts, k, tag)
+            return v
+    mut out := List[u8]()
+    out.reserve(total)
+    for p in parts
+        push_chunked(mut out, p[k], 0, p[k].len())
+    bytes.from_list(out)
+
+## `join_copies` through a file in this process's temporary directory
+## (`widen_to_temp`): written, mapped, removed (the mapping stays).
+fn temp_map(parts List[List[bytes]], k int, tag str) bytes?
+    dir := "{fs.temp_dir()}/ail-llm-wide"
+    sub := "{dir}/{proc.pid()}"
+    fs.make_dir(sub) else return none
+    part := "{sub}/{tag}.part"
+    f := "{sub}/{tag}.wide"
+    fs.write_bytes(part, b"") else return none
+    for p in parts
+        fs.append_bytes(part, p[k]) else return none
+    fs.rename(part, f) else return none
+    v := fs.map(f) else return none
+    fs.remove(f) else return v
+    v
 
 ## Rows `r0` to `r1 - 1` of the GGUF matrix `q` (of the type named
 ## `dtype`) as a matrix of its own: a GGUF row is whole blocks, so it starts
@@ -744,13 +788,16 @@ fn widen_gguf(d bytes, g Gguf, path str)(bytes, Gguf, bool)
     if dir != "" and path != ""
         if w := widen_to_file(dir, path, d, g, wide, out, total)
             return (w, out, true)
+    if dir == "" and path != "" and (env.get("AIL_LLM_WIDEN_MEM") else "") == ""
+        if w := widen_to_temp(path, d, g, wide, out, total)
+            return (w, out, true)
     order := g.names.sorted(by: |n| g.tensors[n].off)
     mut buf := List[u8]()
     buf.reserve(total)
     buf.push_bytes(d[0..g.tensors[order[0]].off])
     mut i := 0
     while i < order.len()
-        e := (i + WIDEN_BATCH).min(order.len())
+        e := widen_batch_end(g, order, i)
         push_batch(mut buf, d, g, wide, out, order[i..e])
         i = e
     (bytes.from_list(buf), out, false)
@@ -836,21 +883,57 @@ fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, to
     mut at := g.tensors[order[0]].off
     mut i := 0
     while i < order.len()
-        e := (i + WIDEN_BATCH).min(order.len())
+        e := widen_batch_end(g, order, i)
         mut buf := List[u8]()
         # The batch's tensors are pushed at their places less `at`, the
         # file's length so far.
         mut sub := out
         for n in order[i..e]
             t := out.tensors[n]
-            sub.tensors[n] = TensorInfo(dtype: t.dtype, shape: t.shape, off: t.off - at, nbytes: t.nbytes)
+            sub.tensors[n] = TensorInfo(
+                dtype: t.dtype,
+                shape: t.shape,
+                off: t.off - at,
+                nbytes: t.nbytes,
+            )
         push_batch(mut buf, d, g, wide, sub, order[i..e])
         fs.append_bytes(part, bytes.from_list(buf)) else return none
         at += buf.len()
+        # The batch's source pages (`d` is the file's mapping here) are not
+        # read again: they leave memory as the widening goes (std.fs.43).
+        lo := g.tensors[order[i]].off
+        last := g.tensors[order[e - 1]]
+        fs.drop(d, lo, last.off + last.nbytes - lo)
         i = e
     fs.rename(part, f) else return none
     v := fs.map(f) else return none
     if v.len() == total then v else none
+
+## The widened file of `path` written to a temporary file (`widen_to_file`
+## in `fs.temp_dir()/ail-llm-wide`, named with this process's id), mapped,
+## then removed: the mapping stays, its pages the system's to drop and read
+## back, and the source's pages are let go (`fs.drop`), so the peak is the
+## mapping and a batch, not the source, a buffer in memory and its copy
+## (`bytes.from_list`). Where a mapped file cannot be removed
+## (Windows), it is removed by a later load (`widen_temp_sweep`).
+## `AIL_LLM_WIDEN_MEM=1` widens in memory as before.
+fn widen_to_temp(path str, d bytes, g Gguf, wide Set[str], out Gguf, total int) bytes?
+    sub := "{fs.temp_dir()}/ail-llm-wide/{proc.pid()}"
+    w := widen_to_file(sub, path, d, g, wide, out, total) else return none
+    for f in fs.list_dir(sub) else []
+        fs.remove("{sub}/{f}") else continue
+    fs.remove(sub) else return w
+    w
+
+## Removes the widened files earlier loads left in `dir` (`widen_to_temp`):
+## files a load still maps stay where the system refuses, and `.part` files
+## (a load still writing) are left alone.
+fn widen_temp_sweep(dir str)
+    for p in fs.list_dir(dir) else []
+        for f in fs.list_dir("{dir}/{p}") else []
+            if f.ends_with(".wide")
+                fs.remove("{dir}/{p}/{f}") else continue
+        fs.remove("{dir}/{p}") else continue
 
 ## Whether `widen_gguf` copies the file to widen the tensors `wide`: only
 ## when they hold at least 1/`WIDEN_SHARE` of the tensor bytes. Fewer stay in
@@ -887,6 +970,22 @@ PUSH_CHUNK := 67108864
 ## that the batch's copies stay small beside the buffer.
 WIDEN_BATCH := 16
 
+## The source bytes a batch may hold (`widen_batch_end`): the batch's copies
+## (parts, joined, pushed) are a few times this in memory at once.
+WIDEN_BATCH_BYTES := 33554432
+
+## The end of the batch of `order` starting at `i`: at most `WIDEN_BATCH`
+## tensors and, past the first, `WIDEN_BATCH_BYTES` of them.
+fn widen_batch_end(g Gguf, order List[str], i int) int
+    mut e := i + 1
+    mut held := g.tensors[order[i]].nbytes
+    while e < order.len()
+        and e - i < WIDEN_BATCH
+        and held + g.tensors[order[e]].nbytes <= WIDEN_BATCH_BYTES
+        held += g.tensors[order[e]].nbytes
+        e += 1
+    e
+
 ## Tensor `t` of `d` widened (to Q8_0, or Q4_0 for TQ2_0 and TQ1_0) where `wide`, else nothing (`widen_gguf`
 ## copies it from the file).
 fn widen_part(d bytes, t TensorInfo, wide bool) bytes
@@ -911,8 +1010,11 @@ pub fn gguf_arch_ok(arch str) bool
 pub fn load_gguf(path str) Model ! Fail
     d0 := fs.map(path) else return Fail(msg: "cannot map {path}")
     g0 := read_gguf(d0)?
+    widen_temp_sweep("{fs.temp_dir()}/ail-llm-wide")
     # `widen_gguf` copies the file where it widens any tensor.
-    d, g, mapped := widen_gguf(d0, g0, path)
+    d, gw, mapped := widen_gguf(d0, g0, path)
+    mut g := gw
+    g.d_map = mapped
     arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
     if RWKV_ARCHS.contains(arch)
         return load_rwkv(path, d, g, arch)
