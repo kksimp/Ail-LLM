@@ -45,7 +45,7 @@ fn twin_planes(planes int) int
 pub struct SDev
     dec gtk.Decoder?
     ## The batched prompt pass over `dec` (std.gpu.51), batches of up to
-    ## `STD_BATCH` tokens.
+    ## `std_batch()` tokens.
     pf gtk.Prefiller?
     ## The decoder's `planes` (`std_planes`).
     planes int
@@ -400,7 +400,7 @@ fn std_open(m Model, planes int, maxn int) SDev ! Fail
             dev_name: "{dev.name()} ({gpu_host(dev)})",
             upload_ms: (time.mono_ns() - t0) / 1000000,
         )
-    pf := gtk.open_prefiller(dec, STD_BATCH) else err
+    pf := gtk.open_prefiller(dec, std_batch()) else err
         return gerr(err)
     SDev(
         dec: dec,
@@ -485,13 +485,28 @@ fn sd_logits(m Model, sd SDev, dec gtk.Decoder) List[float] ! Fail
         return gerr(err)
     cap_logits(m, lg)
 
-## Tokens a batch of the prompt pass (std.gpu.51 allows up to 64).
-STD_BATCH := 64
+## Tokens a batch of the prompt pass by default (std.gpu.51 allows up to
+## 1024; past 64 the products take the whole batch and the attention runs in
+## sub-batches of 64).
+STD_BATCH := 512
+
+## Tokens a batch of the prompt pass: `AIL_LLM_PREFILL_BATCH=N` (1 to 1024;
+## 64 is the old size), else `STD_BATCH`. The device memory grows by about
+## 156 KiB a token of the batch on the 1.5B shape (docs/USAGE.md).
+fn std_batch() int
+    n := (env.get("AIL_LLM_PREFILL_BATCH") else "").to_int() else 0
+    if n >= 1 and n <= 1024 then n else STD_BATCH
+
+## Tokens a draft pass holds at most (the chosen token and its drafts): small,
+## so a draft never takes the big batches' path.
+STD_DRAFT_BATCH := 64
 
 ## Prompt tokens `toks` at positions `pos0 ..`, `want` on the last. On the
 ## device they go through std.gpu.token's `Prefiller` in batches of up to
-## `STD_BATCH` (the weights read once a batch, the head only for a batch's last
-## token; the numbers of `step` at every position, std.gpu.51). The pass gives
+## `std_batch()` (the weights read once a batch; the numbers of `step` at
+## every position, std.gpu.51), the head only on the last batch and only when
+## the pass chooses the next token; the batches before it are submitted with no
+## head, so the CPU embeds the next one while the device runs. The pass gives
 ## the chosen token and no logits, so with `want` 2 the last token goes as a
 ## `step`. The CPU twin, standing in, takes a step a token.
 fn sdev_prefill(m Model, dt DTok, sd SDev, toks List[int], pos0 int, want int) TokOut ! Fail
@@ -507,18 +522,34 @@ fn sdev_prefill(m Model, dt DTok, sd SDev, toks List[int], pos0 int, want int) T
         # it. In a float mode the last token is a step too, so the token after
         # the prompt is chosen from the float numbers, as every later one.
         upto := if want == 2 or sd.planes <= 0 then toks.len() - 1 else toks.len()
+        batch := pf.nmax
         mut last := -1
+        # The batches whose next token is not wanted run with no head and are
+        # only submitted, so the next batch is embedded while the device runs
+        # (std.gpu.51's `submit`); `AIL_LLM_GPU_PREFILL_SUBMIT=0` runs every
+        # batch with its head and waits, as before.
+        sub := (env.get("AIL_LLM_GPU_PREFILL_SUBMIT") else "") != "0"
         while done < upto
-            n := (upto - done).min(STD_BATCH)
+            n := (upto - done).min(batch)
+            head := not sub or (done + n == toks.len() and want != 0)
             t0 := time.mono_ns()
-            xs := [std_embed(m, toks[done + i], pos0 + done + i) for i in 0..n]
+            # `embed_at` as is: the pass rounds to `f32` as `std_embed` does
+            xs := [embed_at(m, toks[done + i], pos0 + done + i) for i in 0..n]
             t1 := time.mono_ns()
-            got := pf.run(xs, pos0 + done, false) else err
-                return gerr(err)
+            if head
+                got := pf.run(xs, pos0 + done, false) else err
+                    return gerr(err)
+                last = got.last() else -1
+            else
+                pf.submit(xs, pos0 + done) else err
+                    return gerr(err)
             t2 := time.mono_ns()
             t = TTimes(up: t.up + t1 - t0, gpu: t.gpu + t2 - t1, read: t.read)
-            last = got.last() else -1
             done += n
+        t3 := time.mono_ns()
+        pf.finish() else err
+            return gerr(err)
+        t = TTimes(up: t.up, gpu: t.gpu + time.mono_ns() - t3, read: t.read)
         if done == toks.len()
             if want == 0
                 return TokOut(logits: [], tok: -1, t: t)
@@ -541,14 +572,15 @@ fn sdev_prefill(m Model, dt DTok, sd SDev, toks List[int], pos0 int, want int) T
 ## past a refused draft are written again by whatever is fed there next. The
 ## CPU twin, standing in, takes a step a token.
 fn sdev_draft(m Model, dt DTok, sd SDev, toks List[int], pos0 int) List[int] ! Fail
-    requires toks.len() >= 1 and toks.len() <= STD_BATCH
+    requires toks.len() >= 1 and toks.len() <= STD_DRAFT_BATCH
     if pos0 + toks.len() > dt.maxn
         return Fail(msg: "the device cache holds {dt.maxn} positions")
     vocab := m.head.rows
     mut picks := List[int]()
     if pf0 := sd.pf
         mut pf := pf0
-        xs := [std_embed(m, toks[i], pos0 + i) for i in 0..toks.len()]
+        # `embed_at` as is: the pass rounds to `f32` as `std_embed` does
+        xs := [embed_at(m, toks[i], pos0 + i) for i in 0..toks.len()]
         got := pf.run(xs, pos0, true) else err
             return gerr(err)
         picks = got
@@ -852,7 +884,7 @@ fn use_std_token(mut m Model, name str, planes int, ctx int) str
         kpr := if std_prefill_off()
             "prompts a step a token (AIL_LLM_GPU_PREFILL=0)"
         else
-            "prompts in batches of up to {STD_BATCH} tokens through the float batched product over the K-quant blocks (std.gpu.55), the last prompt token a step"
+            "prompts in batches of up to {std_batch()} tokens through the float batched product over the K-quant blocks (std.gpu.55), the last prompt token a step"
         kcheck := if off
             "none (AIL_LLM_GPU_CHECK=0)"
         else
@@ -869,11 +901,11 @@ fn use_std_token(mut m Model, name str, planes int, ctx int) str
     else
         "the logits of {span} within {FLOAT_TOL} of the largest logit of ail-llm's three-digit CPU twin, each token the argmax of the device's own logits; not bit exact, {fd}"
     pr := if planes > 0
-        "prompts in batches of up to {STD_BATCH} tokens (std.gpu.51)"
+        "prompts in batches of up to {std_batch()} tokens (std.gpu.51)"
     elif std_prefill_off()
         "prompts a step a token (AIL_LLM_GPU_PREFILL=0)"
     else
-        "prompts in batches of up to {STD_BATCH} tokens through the float batched product (std.gpu.51, std.gpu.55), the last prompt token a step"
+        "prompts in batches of up to {std_batch()} tokens through the float batched product (std.gpu.51, std.gpu.55), the last prompt token a step"
     off16 := (8 + m.d.i64_le(0)) % 16
     al := if off16 != 0 and not std_map_off()
         "; the file's data starts {off16} past a multiple of 16, so its weights are copied to the device: `ail-llm align MODEL_DIR` once lets them map"
@@ -936,26 +968,43 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
             lines.push("std jobs at position {pos}, microseconds a run (a layer's jobs run {c.n_layers} times a token): {parts.join(", ")}; a layer {layer_us:.1}, the token's jobs alone {all_ms:.3} ms")
         else err
             lines.push("std jobs at position {pos}: no profile: {gerr(err).msg}")
-    for n in [16, 64, 128]
+    for n in [16, 64, 128, 512, 2048]
         if n > dt.maxn
             continue
         toks := [(100 + (7 * i) % 1000) % m.head.rows for i in 0..n]
         mut best := 1000000000000
-        for _r in 0..reps.min(5).max(2)
+        mut first := 0
+        for ri in 0..reps.min(5).max(2)
             r := sdev_prefill(m, dt, sd, toks, 0, 1) else err
                 return lines.concat(["std prompt of {n} tokens: failed: {err.msg}"])
-            best = best.min(r.t.up + r.t.gpu + r.t.read)
-        lines.push("std prompt of {n} tokens from position 0, batches of up to {STD_BATCH} (std.gpu.51): {ms3(best)} ms ({n.to_float() * 1000000000.0 / best.max(1).to_float():.1} prompt tok/s)")
+            took := r.t.up + r.t.gpu + r.t.read
+            if ri == 0
+                first = took
+            best = best.min(took)
+        lines.push("std prompt of {n} tokens from position 0, batches of up to {std_batch()} (std.gpu.51): {ms3(best)} ms ({n.to_float() * 1000000000.0 / best.max(1).to_float():.1} prompt tok/s); the first run {ms3(first)} ms")
     # A checked pass of a few tokens (what a draft costs) against a step.
     for n in [2, 4, 8]
         toks := [(100 + (7 * i) % 1000) % m.head.rows for i in 0..n]
         mut best := 1000000000000
+        mut first := 0
+        for ri in 0..reps.min(5).max(2)
+            t0 := time.mono_ns()
+            _ := sdev_draft(m, dt, sd, toks, 64) else err
+                return lines.concat(["std pass of {n} tokens: failed: {err.msg}"])
+            took := time.mono_ns() - t0
+            if ri == 0
+                first = took
+            best = best.min(took)
+        # a pass and a step in turn, as a draft loop runs them (each evicted the other's graph before std.gpu.58 kept 4)
+        mut turn := 1000000000000
         for _r in 0..reps.min(5).max(2)
             t0 := time.mono_ns()
             _ := sdev_draft(m, dt, sd, toks, 64) else err
                 return lines.concat(["std pass of {n} tokens: failed: {err.msg}"])
-            best = best.min(time.mono_ns() - t0)
-        lines.push("std pass of {n} tokens at position 64, the token after each (a draft's check): {ms3(best)} ms")
+            turn = turn.min(time.mono_ns() - t0)
+            _ := sdev_token(m, dt, sd, toks[0], 64 + n, 1) else err
+                return lines.concat(["std step after a pass: failed: {err.msg}"])
+        lines.push("std pass of {n} tokens at position 64, the token after each (a draft's check): {ms3(best)} ms; the first run {ms3(first)} ms; between steps {ms3(turn)} ms")
     dt.st.ids = []
     lines
 

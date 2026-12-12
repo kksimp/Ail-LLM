@@ -1,4 +1,5 @@
 use std.env
+use std.time
 # Batched prompt processing: a block of prompt tokens goes through each layer
 # together, so every weight is decoded once per block instead of once per
 # token. Activations are kept feature-major, `x[f][t]` for feature `f` of the
@@ -126,23 +127,32 @@ fn layer_block(
     cfg := m.cfg
     nt := x[0].len()
     mut t0 := time.mono_ns()
-    h := rms_cols(x, l.ln1, cfg.eps)
+    pp := pf_par()
+    h := if pp then rms_cols_par(x, l.ln1, cfg.eps) else rms_cols(x, l.ln1, cfg.eps)
     t0 = tmark(mut tm, TM_NORM, t0)
     qkv := matmuls(m.d, [l.q, l.k, l.v], m.bf, h)
     t0 = tmark(mut tm, TM_QKV, t0)
-    mut q := qkv[0]
-    mut k := qkv[1]
-    v := qkv[2]
-    rope_qk_cols(cfg, mut q, cfg.n_heads, cs, sn)
-    rope_qk_cols(cfg, mut k, cfg.n_kv, cs, sn)
-    kv_add(mut kv, transpose(k), transpose(v), m)
-    qt := transpose(q)
+    mut qt := List[List[float]]()
+    if pp
+        q := rope_qk_cols_par(cfg, qkv[0], cfg.n_heads, cs, sn)
+        k := rope_qk_cols_par(cfg, qkv[1], cfg.n_kv, cs, sn)
+        kv_add(mut kv, transpose_par(k), transpose_par(qkv[2]), m)
+        qt = transpose_par(q)
+    else
+        mut q := qkv[0]
+        mut k := qkv[1]
+        v := qkv[2]
+        rope_qk_cols(cfg, mut q, cfg.n_heads, cs, sn)
+        rope_qk_cols(cfg, mut k, cfg.n_kv, cs, sn)
+        kv_add(mut kv, transpose(k), transpose(v), m)
+        qt = transpose(q)
     t0 = tmark(mut tm, TM_KV, t0)
     # A block has tasks enough for the pool: one a KV head and token, reading
     # each key once for every pair of its query heads.
     g := cfg.n_heads / cfg.n_kv
     nk := att_tasks(kv, cfg.n_heads, cfg.n_kv, g)
-    heads := [
+    aol := att_opt(cfg, l, pos + nt)
+    heads := if pf_att_ok(kv, aol, g, cfg.n_heads, cfg.n_kv) then pf_att(qt, kv, pos, cfg.n_heads, cfg.n_kv, cfg.hd, aol.scale) else [
         att_task(
             qt[j / nk],
             kv,
@@ -156,26 +166,36 @@ fn layer_block(
         ) par
         for j in 0..nt * nk
     ]
-    att := transpose([heads[t * nk..(t + 1) * nk].flatten() for t in 0..nt])
+    att := if pp then att_cols(heads, nt, nk) else transpose([
+        heads[t * nk..(t + 1) * nk].flatten()
+        for t in 0..nt
+    ])
     t0 = tmark(mut tm, TM_ATT, t0)
     o := matmul(m.d, l.o, m.bf, att)
     t0 = tmark(mut tm, TM_O, t0)
-    x2 := add_cols(x, o)
-    h2 := rms_cols(x2, l.ln2, cfg.eps)
+    x2 := if pp then add_cols_par(x, o) else add_cols(x, o)
+    h2 := if pp then rms_cols_par(x2, l.ln2, cfg.eps) else rms_cols(x2, l.ln2, cfg.eps)
     t0 = tmark(mut tm, TM_NORM, t0)
-    a := ffn_act(m, l, h2)
-    t0 = tmark(mut tm, TM_FFN, t0)
-    dn := matmul(m.d, l.down, m.bf, a)
+    mut dn := List[List[float]]()
+    mut a := List[List[float]]()
+    if pf_ffn_ok(l, nt) and pf_ffn_runs(l, gblock_ns(nt))
+        # The gate/up rows stay in their tasks' parts; down packs from them.
+        dn = pf_ffn_down(m, l, h2, mut tm, mut t0)
+    else
+        a = ffn_act(m, l, h2)
+        t0 = tmark(mut tm, TM_FFN, t0)
+        dn = matmul(m.d, l.down, m.bf, a)
     t0 = tmark(mut tm, TM_DOWN, t0)
-    y := add_cols(x2, dn)
+    y := if pp then add_cols_par(x2, dn) else add_cols(x2, dn)
     t0 = tmark(mut tm, TM_NORM, t0)
     if not tm.is_empty() and l.q.fmt != FMT_MLX
         # Beside the layer, not part of it: what packing costs, once for an
         # input of the layer's width and once for down's.
         _pq := gpacks(h, l.q)
         t0 = tmark(mut tm, TM_PACK, t0)
-        _pd := gpacks(a, l.down)
-        _t := tmark(mut tm, TM_PACK_DOWN, t0)
+        if a.len() > 0
+            _pd := gpacks(a, l.down)
+            _t := tmark(mut tm, TM_PACK_DOWN, t0)
     y
 
 ## Feeds `toks` at positions `c.pos..` through every layer together and returns
@@ -306,7 +326,7 @@ fn feed_max(m Model) int
 ## Tokens a pass of `feed_run` takes: `steps_max`, or fewer with
 ## `AIL_LLM_PASS` (timing). Only the time changes.
 fn feed_pass(m Model) int
-    k := steps_max(m.act8)
+    k := pass_max(m)
     n := (env.get("AIL_LLM_PASS") else "").to_int() else k
     n.max(1).min(k)
 
@@ -338,7 +358,9 @@ LAST_ONLY := true
 ## choice is only one of speed.
 fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
     n := toks.len()
-    k := feed_pass(m)
+    # A prompt of a recurrent or hybrid model: long runs (`steps_hidden_long`).
+    long := not all and rec_long(m)
+    k := if long then rec_pass() else feed_pass(m)
     # The blocks run the plain decoder (`arch_blocks`); other models go in
     # passes, which run every option.
     pm := if arch_blocks(m) then feed_max(m) else 1 << 30
@@ -348,12 +370,26 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
     if (env.get("AIL_LLM_TIME_PROMPT") else "") == "1"
         tm = [0 for _s in 0..TM_SLOTS]
     mut timed := 0
+    # The collector's goal for the blocks (pfglue.ail), when any will run.
+    gcs := n > pm and glue_gc_start()
+    mut pns := List[int]()
+    mut pall := 0
+    mut ptoks := 0
     mut i := 0
     while i < n
         left := n - i
         if left > pm
             end := i + left.min(cm)
-            if all
+            if glue_ok(m, end - i)
+                # The token-major path (pfglue.ail): the same numbers.
+                x := glue_block_tm(m, mut c, toks[i..end], mut tm)
+                timed += end - i
+                d := m.cfg.dim
+                if all
+                    out.extend([x[t * d..(t + 1) * d] for t in 0..end - i])
+                else
+                    out = [x[(end - i - 1) * d..(end - i) * d]]
+            elif all
                 out.extend(transpose(prefill_block(m, mut c, toks[i..end])))
             elif LAST_ONLY and m.layers[0].q.fmt == FMT_MLX
                 # Only the last token's hidden state is wanted, and only
@@ -368,15 +404,59 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
             i = end
         else
             end := i + left.min(k)
-            hs := steps_hidden(m, mut c, toks[i..end])
+            if not tm.is_empty() and pns.is_empty()
+                pns = [0 for _s in 0..PASS_STAGES.len()]
+            p0 := time.mono_ns()
+            hs := if long and end - i > steps_max(m.act8) then steps_hidden_long(
+                m,
+                mut c,
+                toks[i..end],
+            ) else steps_hidden_ns(m, mut c, toks[i..end], mut pns)
+            pall += time.mono_ns() - p0
+            ptoks += end - i
             if all
                 out.extend(hs)
             else
                 out = [hs.last() else []]
             i = end
+    glue_gc_end(gcs)
     if timed > 0 and not tm.is_empty()
         io.eprint(tm_line(tm, timed))
+    if ptoks > 0 and not pns.is_empty()
+        mut line := "passes: {ptoks} tokens in {pall / 1000000} ms"
+        mut rest := pall
+        for s in 0..PASS_STAGES.len()
+            rest -= pns[s]
+            line = "{line}; {PASS_STAGES[s]} {pns[s] / 1000000}"
+        io.eprint("{line}; other {rest / 1000000} (ms)")
     out
+
+## Tokens a long prompt run of a recurrent model takes at most
+## (`steps_hidden_long`): its activations are `REC_PASS` tokens of each
+## layer's widest product.
+REC_PASS := 256
+
+## `REC_PASS`, or for timing `AIL_LLM_REC_PASS` tokens (from `steps_max`
+## up; 0 or less turns long runs off). Only the time changes.
+fn rec_pass() int
+    n := (env.get("AIL_LLM_REC_PASS") else "").to_int() else REC_PASS
+    n.min(REC_PASS)
+
+## Whether a prompt of `m` goes in long runs (`steps_hidden_long`): models
+## with state-space or gated-delta-net layers in GGUF formats on the CPU,
+## which have no block form (`arch_blocks`). Their scans then run a run at a
+## time (`ssm2_run`, `gdn_run`). Short convolutions alone (LFM2) stay in
+## passes: 401 tokens of LFM2 1.2B Q4_K_M with `--act 8` measured 82 tok/s
+## in passes and 63 in runs of 128 (4 cloud cores), the products the same. RWKV
+## keeps its own passes; on the GPU (`--gpu-layers`) the passes stay.
+fn rec_long(m Model) bool
+    rec_pass() > steps_max(m.act8)
+        and (model_has_ssm(m) or m.layers.any(|l| has_gdn(l)) or has_rwkv(m))
+        and m.grec == none
+        and not m.q6_fast
+        and not is_g3n(m)
+        and not is_g4(m)
+        and m.layers.all(|l| l.q.fmt != FMT_MLX)
 
 ## Feeds `toks` (at least one) at `c.pos..` and returns every token's last
 ## hidden state, the numbers `step_hidden` gives for each in turn, by whichever
@@ -662,8 +742,10 @@ pub fn bench_glue(m Model, reps int, steps bool, at int) List[str]
                 same = false
         lines.push("steps_hidden equals step_hidden: {same}")
     sizes := if m.act8 then [1, 4, 8, 16] else [1, 2, 3, 5]
-    for k in sizes
-        if k <= steps_max(m.act8)
+    # A wide pass of a mixture of experts too (`pass_max`).
+    wide := if pass_max(m) > steps_max(m.act8) then [pass_max(m)] else []
+    for k in sizes.concat(wide)
+        if k <= pass_max(m)
             toks := [200 + 3 * t for t in 0..k]
             mut best := List[int]()
             mut bt := 1000000000000

@@ -1,3 +1,4 @@
+use std.env
 # Mixture-of-experts MLPs, as llama.cpp's `build_moe_ffn` computes them: a
 # router scores the `n` experts for each token, the best `used` run (each a
 # gated MLP of its own, read from one 3-D GGUF tensor per matrix) and their
@@ -427,10 +428,248 @@ fn mlp_tokens(
         if xm := m.xmoe
             if h2.len() > 1 and mo.ch.len() != 3
                 return xmoe_tokens(m, xm, mo, h2, xs)
+        if h2.len() > 1 and moe_batch_ok(m, mo)
+            return moe_tokens(m, mo, h2, xs)
         return [moe_fwd(m, mo, h2[j], xs[j]) for j in 0..h2.len()]
     if l.gated and mlp_k_ok(l, h2.len()) and m.cfg.act == ACT_SILU and l.sub2.is_empty()
         return mlp_k(m, l, h2, mut ns)
     mlp_split(m, l, h2, mut ns)
+
+## `mo` with its expert matrices (the routed, shared and chunk experts' and
+## a quantized router's) in the 8-bit activation mode or not (`set_act8`).
+fn moe_set_act8(mo Moe, on bool) Moe
+    mut out := mo
+    out.gate.act8 = on
+    out.up.act8 = on
+    out.down.act8 = on
+    out.sh = [act8_of(q, on) for q in mo.sh]
+    out.ch = [act8_of(q, on) for q in mo.ch]
+    out.router.q = [act8_of(q, on) for q in mo.router.q]
+    out
+
+fn act8_of(q QLin, on bool) QLin
+    mut out := q
+    out.act8 = on
+    out
+
+## Whether `moe_tokens` runs a pass's tokens through `mo` on the CPU: its
+## expert matrices GGUF blocks or dequantized rows (not MLX, `--accel`,
+## `--q6 fast` or the device), no GroveMoE chunk experts, and not
+## `AIL_LLM_MOE_BATCH=0` (timing).
+fn moe_batch_ok(m Model, mo Moe) bool
+    if m.xmoe != none or mo.ch.len() > 0 or (env.get("AIL_LLM_MOE_BATCH") else "") == "0"
+        return false
+    ms := [mo.gate, mo.up, mo.down]
+    ms.all(|q| q.fmt != FMT_MLX and not q.accel and not is_q6f(q))
+
+## The mixture of a pass's tokens (normed inputs `h2`, layer inputs `xs`):
+## each token's experts picked as `moe_fwd` picks them, then each expert that
+## any token picked runs once for its tokens (in chunks of `steps_max`),
+## reading its weights once a chunk rather than once a token: its gate and
+## up, their activation and its down in one task of one parallel loop over
+## the experts (`expert_task`). Each token's products are the numbers of its
+## step alone (`seq_products`), and its outputs are summed in its own order
+## of experts (`moe_sum`), so every token gets the bits of `moe_fwd`.
+fn moe_tokens(
+    m Model,
+    mo Moe,
+    h2 List[List[float]],
+    xs List[List[float]],
+) List[List[float]]
+    nt := h2.len()
+    r := mo.router
+    ins := if mo.router_raw then xs else h2
+    # A router read in place: each token's logits in a task (each row's sum
+    # in `router_part`'s order, so the numbers of `router_logits`).
+    lgs := if r.q.len() > 0 then [router_logits(m, r, x) for x in ins] else [
+        router_part(m, r, ins[j], 0, r.rows) par
+        for j in 0..nt
+    ]
+    picks := [moe_pick(mo, lgs[j]) par for j in 0..nt]
+    # Each expert's tokens and the place of the expert in each token's picks.
+    mut toks := [List[int]() for _e in 0..mo.n]
+    mut slots := [List[int]() for _e in 0..mo.n]
+    for j in 0..nt
+        ids, _w := picks[j]
+        for k in 0..ids.len()
+            toks[ids[k]].push(j)
+            slots[ids[k]].push(k)
+    # The tasks: an expert and a chunk of its tokens; `at[j][k]` is where
+    # token `j`'s `k`-th pick's output lands, task `at / MOE_SLOT` and its
+    # token `at % MOE_SLOT`.
+    per := steps_max(mo.gate.act8)
+    mut te := List[int]()
+    mut ta := List[int]()
+    mut tb := List[int]()
+    mut at := [[0 for _k in 0..mo.used] for _j in 0..nt]
+    for e in 0..mo.n
+        mut a := 0
+        while a < toks[e].len()
+            b := toks[e].len().min(a + per)
+            for q in a..b
+                at[toks[e][q]][slots[e][q]] = te.len() * MOE_SLOT + q - a
+            te.push(e)
+            ta.push(a)
+            tb.push(b)
+            a = b
+    ys := [
+        expert_task(
+            m,
+            mo,
+            te[i],
+            expert_inputs(mo, picks, h2, toks[te[i]][ta[i]..tb[i]], slots[te[i]][ta[i]..tb[i]]),
+        ) par
+        for i in 0..te.len()
+    ]
+    mut sh := List[List[float]]()
+    if mo.sh.len() == 3
+        gu := matvecs_k(m.d, [mo.sh[0], mo.sh[1]], m.bf, h2)
+        acts := [gu[0][j].silu_mul(gu[1][j], 0, gu[0][j].len()) for j in 0..nt]
+        sh = matvecs_k(m.d, [mo.sh[2]], m.bf, acts)[0]
+    [moe_sum_of(mo, picks[j].1, ys, at[j], sh, j, h2[j]) par for j in 0..nt]
+
+## The tokens a task of `moe_tokens` takes at most, as a stride.
+MOE_SLOT := 64
+
+## `moe_sum` for token `j` of `moe_tokens`: its picks' outputs from the
+## tasks' `ys` (`at`), the shared expert's `sh[j]` where there is one.
+fn moe_sum_of(
+    mo Moe,
+    w List[float],
+    ys List[List[List[float]]],
+    at List[int],
+    sh List[List[float]],
+    j int,
+    x List[float],
+) List[float]
+    mut outs := [ys[a / MOE_SLOT][a % MOE_SLOT] for a in at]
+    if sh.len() > 0
+        outs.push(sh[j])
+    moe_sum(mo, w, outs, x)
+
+## The inputs of an expert's tokens `tj` (its place in their picks `tk`):
+## each token's normed input, times its weight for `Moe.weight_before`.
+fn expert_inputs(
+    mo Moe,
+    picks List[(List[int], List[float])],
+    h2 List[List[float]],
+    tj List[int],
+    tk List[int],
+) List[List[float]]
+    if not mo.weight_before
+        return [h2[j] for j in tj]
+    [[a * picks[tj[q]].1[tk[q]] for a in h2[tj[q]]] for q in 0..tj.len()]
+
+## Expert `e`'s outputs for the inputs `xs` (at most `steps_max`) on this
+## thread: gate and up, the activation, down.
+fn expert_task(m Model, mo Moe, e int, xs List[List[float]]) List[List[float]]
+    gu := seq_products(m.d, [expert_gate(mo, e), expert_up(mo, e)], m.bf, xs)
+    acts := [moe_act(mo, gu[0][t], gu[1][t]) for t in 0..xs.len()]
+    seq_products(m.d, [expert_down(mo, e)], m.bf, acts)[0]
+
+## `matvecs_k` on this thread for the GGUF or dequantized-row matrices `ms`
+## and at most `steps_max` inputs: `[mi][t]`, each the numbers `matvecs`
+## gives that input alone (a row's number never depends on its task or on
+## the rows beside it). Several tokens of the block formats share one pass
+## over the rows (`gstack_k`); else each token's rows in turn.
+fn seq_products(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) List[List[List[float]]]
+    nt := xs.len()
+    if nt > 1 and gguf_k(ms, nt)
+        mut gbs := List[GBlock]()
+        for i in 0..ms.len()
+            q := ms[i]
+            if i > 0 and q.group == ms[i - 1].group and gmid(q.fmt) == gmid(ms[i - 1].fmt)
+                gbs.push(gbs[i - 1])
+            else
+                gbs.push(gkblock_seq(xs, q))
+        mut total := 0
+        for q in ms
+            total += q.rows
+        all := gstack_k(d, ms, bf, 0, total, gbs)
+        mut outs := List[List[List[float]]]()
+        mut at := 0
+        for q in ms
+            mut mo := List[List[float]]()
+            for t in 0..nt
+                mut y := [all[(at + r) * nt + t] for r in 0..q.rows]
+                if q.bias.len() > 0
+                    for r in 0..q.rows
+                        y[r] += q.bias[r]
+                mo.push(y)
+            outs.push(mo)
+            at += q.rows
+        return outs
+    mut outs := [List[List[float]]() for _i in 0..ms.len()]
+    for x in xs
+        mut ps := List[GPack]()
+        for i in 0..ms.len()
+            q := ms[i]
+            mut y := List[float]()
+            if is_dq(q.fmt)
+                ps.push(no_gpack())
+                y = dq_rows(d, q, llama_in(x, q), 0, q.rows)
+            else
+                mut j := 0
+                while j < i and (is_dq(ms[j].fmt) or not same_gpack(ms[j], q))
+                    j += 1
+                p := if j < i then ps[j] else gpack(x, q)
+                ps.push(p)
+                gfmt_rows(mut y, d, q, bf, 0, q.rows, p)
+                if q.bias.len() > 0
+                    for r in 0..q.rows
+                        y[r] += q.bias[r]
+            outs[i].push(y)
+    outs
+
+## `gkblock` on this thread: the same bytes and numbers.
+fn gkblock_seq(xs List[List[float]], m QLin) GBlock
+    if gpack_rows(m) and xs.len() <= 16
+        nt := xs.len()
+        cols := m.cols
+        r := grun(xs.flatten(), 0, nt, cols, m)
+        groups := cols / m.group
+        return GBlock(
+            runs: [r.b],
+            n: [nt],
+            sx: [r.s[0..groups * nt]],
+            cx: [r.s[groups * nt..2 * groups * nt]],
+            planes: 1,
+            nt: nt,
+        )
+    if gpack_rows(m)
+        return gkblock(xs, m)
+    gblock_of([gpack(x, m) for x in xs], m.cols, m)
+
+## The tokens a pass takes at most: `steps_max`, or for a mixture of experts
+## on the CPU (`wide_ok`) `MOE_PASS` (`AIL_LLM_MOE_PASS` for timing), so
+## that each picked expert runs for more tokens at once (`moe_tokens`); the
+## dense products still take `steps_max` tokens at a time (`matvecs_k`).
+pub fn pass_max(m Model) int
+    if not wide_ok(m)
+        return steps_max(m.act8)
+    n := (env.get("AIL_LLM_MOE_PASS") else "").to_int() else MOE_PASS
+    n.max(steps_max(m.act8))
+
+MOE_PASS := 128
+
+## Whether a pass of `m` may take more than `steps_max` tokens: a mixture
+## of experts with every layer attention and an MLP (no recurrent, state-space
+## or device layers) whose experts `moe_tokens` runs.
+fn wide_ok(m Model) bool
+    if m.xmoe != none or m.grec != none or m.rwkv != none or m.q6_fast or is_g3n(m) or is_g4(m)
+        return false
+    if m.layers[0].q.fmt == FMT_MLX or m.layers[0].q.accel
+        return false
+    mut moe := false
+    for l in m.layers
+        if has_ssm(l) or is_rec(l)
+            return false
+        if mo := l.moe
+            if mo.n > 0
+                if not moe_batch_ok(m, mo)
+                    return false
+                moe = true
+    moe
 
 ## gpt-oss (`openai-moe` in older files): attention sinks, biased experts
 ## with the clamped SwiGLU, the top logits' softmax as their weights.
@@ -497,7 +736,8 @@ fn moe_norm(g Gguf, arch str) bool
         return true
     if v := g.meta.get("{arch}.expert_weights_norm")
         return v.i != 0
-    false
+    # Mellum's loader in llama.cpp normalizes unless its file says not to.
+    arch == "mellum"
 
 ## The experts' activation of architecture `arch` (llama.cpp's `type_op`).
 fn moe_act_of(arch str) int

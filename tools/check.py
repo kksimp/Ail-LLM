@@ -6,7 +6,7 @@
 # llama.cpp's llama-tokenize, the ids are checked against llama.cpp's.
 # CHECK_EXTRA: flags added to every generation, such as "--gpu-layers exact" or "--gpu-moe exact"
 # (the same tokens).
-# Needs numpy and tokenizers (installed into .venv-ref if missing).
+# Needs numpy, tokenizers and gguf (gguf-py, for the I-quant formats) (installed into .venv-ref if missing).
 import os, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -17,7 +17,7 @@ BIN = os.path.join("build", "ail-llm.exe" if WIN else "ail-llm")
 
 def ref_python():
     try:
-        import numpy, tokenizers  # noqa: F401
+        import numpy, tokenizers, gguf  # noqa: F401
         return sys.executable
     except ImportError:
         pass
@@ -25,7 +25,7 @@ def ref_python():
     py = os.path.join(venv, "Scripts", "python.exe") if WIN else os.path.join(venv, "bin", "python")
     if not os.path.exists(py):
         subprocess.check_call([sys.executable, "-m", "venv", venv])
-    subprocess.check_call([py, "-m", "pip", "-q", "install", "numpy", "tokenizers"])
+    subprocess.check_call([py, "-m", "pip", "-q", "install", "numpy", "tokenizers", "gguf"])
     return py
 
 

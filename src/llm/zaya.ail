@@ -1,0 +1,243 @@
+# ZAYA1 as llama.cpp's `zaya1` graph runs it (src/models/zaya1.cpp).
+# Convolved attention (CCA): the raw queries and keys go through a
+# depthwise convolution of two taps over time, then a grouped one of two
+# taps a head, and gain a residual of the raw heads (each query head with its
+# key head, halved; each key head the mean of its query heads); both are
+# L2-normed to `sqrt(head_dim)`, the keys times a temperature a key head, then
+# rotated. Of the two value heads, the first is the token's and the second
+# the previous token's. Learned residual scales round the attention and the
+# MLP, and one expert a token is routed by a small MLP whose input carries
+# from layer to layer, with a class that skips the expert. Each layer keeps
+# its raw queries and keys and delayed values in `Cache.conv`, one row a
+# position (`zy_row` features). A token runs alone (`zy_step`).
+
+pub struct ZyLayer
+    ## `ssm_conv1d`: two taps a channel, the older first; its bias.
+    cw List[float]
+    cb List[float]
+    ## `cca_conv_grp`, F32: tap, group, output, input; its bias.
+    grp List[float]
+    gb List[float]
+    temp List[float]
+    a_hs List[float]
+    a_rs List[float]
+    a_rb List[float]
+    f_hs List[float]
+    f_rs List[float]
+    f_rb List[float]
+    ## The router: `ffn_gate_inp` (with its bias), `ffn_router_eda` (empty
+    ## on the first layer), its norm, two GELU layers and the classes, then
+    ## the classes' selection bias (`exp_probs_b`; the last class skips).
+    r_in QLin
+    eda List[float]
+    rn List[float]
+    fc1 QLin
+    fc2 QLin
+    r_out QLin
+    pb List[float]
+    gu QLin
+    gu_dt str
+    down QLin
+    down_dt str
+
+pub struct Zaya
+    layers List[ZyLayer]
+    in_s List[float]
+    in_b List[float]
+    n_exp int
+    ffe int
+
+## Whether `m` is ZAYA1.
+fn is_zaya(m Model) bool
+    m.zaya != none
+
+## Features a position of a ZAYA1 layer's history: the raw queries and keys
+## and the delayed value head.
+fn zy_row(cfg Config) int
+    (cfg.n_heads + cfg.n_kv) * cfg.hd + cfg.hd
+
+## The layer `li`'s attention of `h` (its normed input) at position `c.pos`.
+fn zy_attn(
+    m Model,
+    l Layer,
+    zl ZyLayer,
+    li int,
+    h List[float],
+    mut c Cache,
+    cs List[float],
+    sn List[float],
+) List[float]
+    cfg := m.cfg
+    hd := cfg.hd
+    nh := cfg.n_heads
+    nkv := cfg.n_kv
+    rep := nh / nkv
+    nq := nh * hd
+    nqk := nq + nkv * hd
+    w := zy_row(cfg)
+    pos := c.pos
+    qkv := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+    raw := qkv[0].concat(qkv[1])
+    hist := c.conv[li]
+    s0 := if pos >= 2 then hist.v[(pos - 2) * w..(pos - 2) * w + nqk] else [0.0 for _i in 0..nqk]
+    s1 := if pos >= 1 then hist.v[(pos - 1) * w..(pos - 1) * w + nqk] else [0.0 for _i in 0..nqk]
+    prev := if pos >= 1 then hist.v[(pos - 1) * w + nqk..pos * w] else [0.0 for _i in 0..hd]
+    hist.v.extend(raw)
+    hist.v.extend(qkv[2][hd..2 * hd])
+    yp := [zl.cw[2 * i] * s0[i] + zl.cw[2 * i + 1] * s1[i] + zl.cb[i] for i in 0..nqk]
+    yc := [zl.cw[2 * i] * s1[i] + zl.cw[2 * i + 1] * raw[i] + zl.cb[i] for i in 0..nqk]
+    ng := nh + nkv
+    mut conv := List[float]()
+    for g in 0..ng
+        b0 := g * hd * hd
+        b1 := (ng + g) * hd * hd
+        for o in 0..hd
+            mut s := zl.gb[g * hd + o]
+            for i in 0..hd
+                s += zl.grp[b0 + o * hd + i] * yp[g * hd + i]
+                    + zl.grp[b1 + o * hd + i] * yc[g * hd + i]
+            conv.push(s)
+    sc := hd.to_float().sqrt()
+    mut q := List[float]()
+    for j in 0..nh
+        g := j / rep
+        hq := [conv[j * hd + i] + 0.5 * (raw[j * hd + i] + raw[nq + g * hd + i]) for i in 0..hd]
+        q.extend([v * sc for v in l2_unit(hq, 1e-6)])
+    mut k := List[float]()
+    for g in 0..nkv
+        mut hk := List[float]()
+        for i in 0..hd
+            mut mean := 0.0
+            for r in 0..rep
+                mean += 0.5 * (raw[(g * rep + r) * hd + i] + raw[nq + g * hd + i])
+            hk.push(conv[nq + g * hd + i] + mean / rep.to_float())
+        t := zl.temp[g] * sc
+        k.extend([v * t for v in l2_unit(hk, 1e-6)])
+    rope_qk(cfg, mut q, nh, cs, sn)
+    rope_qk(cfg, mut k, nkv, cs, sn)
+    v := qkv[2][0..hd].concat(prev)
+    if m.kv_i8
+        i8_push_all(mut c.kv[li], [k], [v], nkv, hd, m.kv8)
+    else
+        kv_push(mut c.kv[li], k, v, nkv * hd, m.kv_f16)
+    att := attention_ao(q, c.kv[li], pos + 1, nh, nkv, hd, att_opt(cfg, l, pos + 1))
+    matvec(m.d, l.o, m.bf, att)
+
+## The routed expert of `h` (the MLP's normed input); `st` is the router's
+## input carried from the layer before (empty on the first).
+fn zy_moe(m Model, zl ZyLayer, zy Zaya, h List[float], mut st List[float]) List[float]
+    eps := m.cfg.eps
+    # `glin` reads `ffn_gate_inp.bias` with the matrix: the product adds it.
+    mut r := matvec(m.d, zl.r_in, m.bf, h)
+    if not st.is_empty() and not zl.eda.is_empty()
+        r = [r[i] + st[i] * zl.eda[i] for i in 0..r.len()]
+    st = r
+    a1 := [gelu_erf(v) for v in matvec(m.d, zl.fc1, m.bf, rms(r, zl.rn, eps))]
+    a2 := [gelu_erf(v) for v in matvec(m.d, zl.fc2, m.bf, a1)]
+    lg := matvec(m.d, zl.r_out, m.bf, a2)
+    mut mx := lg[0]
+    for v in lg
+        mx = mx.max(v)
+    mut ps := [(v - mx).exp() for v in lg]
+    mut tot := 0.0
+    for v in ps
+        tot += v
+    ps = [v / tot for v in ps]
+    n := zy.n_exp
+    mut e := 0
+    for j in 1..n
+        if ps[j] + zl.pb[j] > ps[e] + zl.pb[e]
+            e = j
+    if ps[n] + zl.pb[n] > ps[e] + zl.pb[e]
+        return [0.0 for _i in 0..m.cfg.dim]
+    f := zy.ffe
+    gu := matvecs(
+        m.d,
+        [
+            glin_rows(zl.gu, zl.gu_dt, e * 2 * f, e * 2 * f + f),
+            glin_rows(zl.gu, zl.gu_dt, e * 2 * f + f, (e + 1) * 2 * f),
+        ],
+        m.bf,
+        h,
+    )
+    dim := m.cfg.dim
+    y := matvec(
+        m.d,
+        glin_rows(zl.down, zl.down_dt, e * dim, (e + 1) * dim),
+        m.bf,
+        gu[0].silu_mul(gu[1], 0, f),
+    )
+    [v * ps[e] for v in y]
+
+## Feeds token `tok` at position `c.pos` through ZAYA1 and returns its last
+## hidden state.
+fn zy_step(m Model, zy Zaya, mut c Cache, tok int) List[float]
+    cfg := m.cfg
+    dim := cfg.dim
+    eps := cfg.eps
+    p := c.pos.to_float()
+    cs := [(p * f).cos() for f in m.inv_freq]
+    sn := [(p * f).sin() for f in m.inv_freq]
+    e := embed_row(m, tok)
+    mut x := [(e[i] + zy.in_b[i]) * zy.in_s[i] for i in 0..dim]
+    mut st := List[float]()
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        zl := zy.layers[li]
+        o := zy_attn(m, l, zl, li, rms(x, l.ln1, eps), mut c, cs, sn)
+        res := [o[i] * zl.a_hs[i] + x[i] * zl.a_rs[i] + zl.a_rb[i] for i in 0..dim]
+        y := zy_moe(m, zl, zy, rms(res, l.ln2, eps), mut st)
+        x = [y[i] * zl.f_hs[i] + res[i] * zl.f_rs[i] + zl.f_rb[i] for i in 0..dim]
+    c.pos += 1
+    x
+
+## ZAYA1's own tensors of a GGUF file (`load_gguf` reads the rest as for
+## other models).
+fn gload_zaya(d bytes, g Gguf, n_layers int, dim int, hd int, ng int) Zaya ! Fail
+    n := meta_int(g, "zaya1.expert_count")?
+    ffe := meta_int(g, "zaya1.expert_feed_forward_length")?
+    if meta_int(g, "zaya1.ssm.conv_kernel")? != 2
+        return Fail(msg: "zaya1: only a convolution of two taps is supported")
+    mut ls := List[ZyLayer]()
+    for i in 0..n_layers
+        p := "blk.{i}"
+        if meta_layer_int(d, g, "zaya1.expert_used_count", i)? != 1
+            return Fail(msg: "zaya1: only one expert a token is supported")
+        grp := gvec(d, g, "{p}.cca_conv_grp.weight")?
+        if grp.len() != 2 * ng * hd * hd
+            return Fail(msg: "{p}.cca_conv_grp.weight: {grp.len()} numbers, expected {2 * ng * hd * hd}")
+        gu := glin(d, g, "{p}.ffn_gate_up_exps")?
+        down := glin(d, g, "{p}.ffn_down_exps")?
+        if gu.rows != n * 2 * ffe or down.rows != n * dim
+            return Fail(msg: "{p}: experts of {gu.rows} and {down.rows} rows, expected {n * 2 * ffe} and {n * dim}")
+        ls.push(ZyLayer(
+            cw: gvec(d, g, "{p}.ssm_conv1d.weight")?,
+            cb: gvec(d, g, "{p}.ssm_conv1d.bias")?,
+            grp: grp,
+            gb: gvec(d, g, "{p}.cca_conv_grp.bias")?,
+            temp: gvec(d, g, "{p}.cca_temp.weight")?,
+            a_hs: gvec(d, g, "{p}.attn_res_scale_hs.weight")?,
+            a_rs: gvec(d, g, "{p}.attn_resid_scale.weight")?,
+            a_rb: gvec(d, g, "{p}.attn_resid_scale.bias")?,
+            f_hs: gvec(d, g, "{p}.ffn_res_scale_hs.weight")?,
+            f_rs: gvec(d, g, "{p}.ffn_resid_scale.weight")?,
+            f_rb: gvec(d, g, "{p}.ffn_resid_scale.bias")?,
+            r_in: glin(d, g, "{p}.ffn_gate_inp")?,
+            eda: gvec_opt(d, g, "{p}.ffn_router_eda.weight")?,
+            rn: gvec(d, g, "{p}.ffn_router_norm.weight")?,
+            fc1: glin(d, g, "{p}.ffn_router_fc1")?,
+            fc2: glin(d, g, "{p}.ffn_router_fc2")?,
+            r_out: glin(d, g, "{p}.ffn_router_out")?,
+            pb: gvec(d, g, "{p}.exp_probs_b.bias")?,
+            gu: gu,
+            gu_dt: need(g.tensors, "{p}.ffn_gate_up_exps.weight")?.dtype,
+            down: down,
+            down_dt: need(g.tensors, "{p}.ffn_down_exps.weight")?.dtype,
+        ))
+    Zaya(
+        layers: ls,
+        in_s: gvec(d, g, "res_scale_in.weight")?,
+        in_b: gvec(d, g, "res_scale_in.bias")?,
+        n_exp: n,
+        ffe: ffe,
+    )

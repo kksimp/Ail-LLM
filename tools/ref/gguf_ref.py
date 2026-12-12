@@ -5,7 +5,9 @@ float32 as the format defines it, then the same forward pass in float64.
     gguf_ref.py FILE.gguf "ID ID ..." [N]
 
 The prompt is given as token ids (`ail-llm tokenize FILE.gguf PROMPT_FILE`);
-the output has ref.py's lines. Formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, MXFP4, IQ4_NL, IQ4_XS.
+the output has ref.py's lines. Formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, MXFP4, IQ4_NL, IQ4_XS,
+and (through gguf-py, llama.cpp's own Python package, MIT) IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
+IQ2_S, IQ3_XXS and IQ3_S.
 """
 import os
 import struct
@@ -17,9 +19,11 @@ from ref import Model
 import ssm_ref
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4"}
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4",
+         16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 21: "IQ3_S", 22: "IQ2_S", 29: "IQ1_M"}
 BLOCK = {"MXFP4": (32, 17), "IQ4_NL": (32, 18), "IQ4_XS": (256, 136), "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
-         "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176), "TQ1_0": (256, 54), "TQ2_0": (256, 66)}
+         "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176), "TQ1_0": (256, 54), "TQ2_0": (256, 66),
+         "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74), "IQ2_S": (256, 82), "IQ3_XXS": (256, 98), "IQ3_S": (256, 110), "IQ1_S": (256, 50), "IQ1_M": (256, 56)}
 
 
 def read_gguf(path):
@@ -144,6 +148,11 @@ def dequant(data, info):
         if kind == "Q5_0":
             return ((q - 16).astype(np.float32) * d).reshape(shape)
         return (q.astype(np.float32) * d + m).reshape(shape)
+    if kind.startswith("IQ") and kind not in ("IQ4_NL", "IQ4_XS"):
+        # The codebook formats, by gguf-py's dequantize (llama.cpp's own port of
+        # ggml's dequantize_row_iq*): an implementation apart from ail-llm's iq.ail.
+        from gguf import GGMLQuantizationType, quants
+        return quants.dequantize(raw, GGMLQuantizationType[kind]).astype(np.float32).reshape(shape)
     if kind == "TQ2_0":
         # ggml's dequantize_row_tq2_0: byte j + m of each half holds weights
         # j * 4 + 32 l + m in bit pairs l; the weight (q - 1) * d.
@@ -264,13 +273,13 @@ def get_opt(data, t, name):
     return dequant(data, t[name]).astype(np.float64) if name in t else None
 
 
-ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek2-ocr", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0}
+ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
 RELU_SQR = {"arcee", "nemotron", "plm", "jais2"}
-MROPE_ARCHS = {"qwen2vl", "qwen3vl", "hunyuan_vl", "qwen35"}
+MROPE_ARCHS = {"qwen2vl", "qwen3vl", "hunyuan_vl", "qwen35", "paddleocr"}
 IMROPE_ARCHS = {"qwen3vl", "qwen35"}
 
 
@@ -322,6 +331,8 @@ class GModel(Model):
         self.hd = g("attention.key_length", self.dim // h0 if h0 else 0)
         self.eps = g("attention.layer_norm_rms_epsilon", g("attention.layer_norm_epsilon", 1e-6))
         self.ln = arch in LN_ARCHS
+        # K2-Horizon: the hidden state's RMSNorms over equal groups of its features.
+        self.groups = max(1, g("attention.group_norm_groups", 1)) if arch == "k2-horizon" else 1
         self.alibi = g("attention.max_alibi_bias",
                        8.0 if arch in ("bloom", "refact") or (arch == "baichuan" and self.n_layers == 40) else 0.0)
         self.relu_sqr = arch in RELU_SQR
@@ -332,8 +343,9 @@ class GModel(Model):
             self.theta *= g("rope.scaling.alpha") ** (self.hd / (self.hd - 2))
         gemma = arch in ("gemma", "gemma2", "gemma3")
         # GLM 4 rotates pairs too, unless the file has M-RoPE sections (rows in NeoX order).
-        self.rope_norm = arch in ROPE_NORM or (arch == "glm4" and "glm4.rope.dimension_sections" not in meta)
-        self.gelu = gemma
+        self.rope_norm = arch in ROPE_NORM or (arch in ("glm4", "bailingmoe3")
+                                               and f"{arch}.rope.dimension_sections" not in meta)
+        self.gelu = gemma or arch == "spark2_5"
         self.emb_scale = float(np.sqrt(self.dim)) if gemma or arch == "afmoe" else g("embedding_scale", 1.0)
         scale = g("attention.scale", 0.0)
         if not scale and gemma:
@@ -344,7 +356,7 @@ class GModel(Model):
         if not scale and arch == "jais":
             scale = 1.0 / self.hd
         self.scale = scale or 1.0 / np.sqrt(self.hd or 1)
-        self.qk_after = arch in ("hunyuan-dense", "hunyuan-moe", "hunyuan_vl")
+        self.qk_after = arch in ("hunyuan-dense", "hunyuan-moe", "hunyuan_vl", "maincoder")
         self.rms_bias = arch == "phimoe"  # llama.cpp's phi3 graph adds the RMSNorms' biases
         self.att_cap = g("attn_logit_softcapping", 50.0 if arch == "gemma2" else 0.0)
         self.fin_cap = g("final_logit_softcapping", 30.0 if arch in ("gemma2", "gemma3n") else 0.0)
@@ -384,7 +396,7 @@ class GModel(Model):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "jamba" or (arch == "granitehybrid" and not g("rope.scaling.finetuned", True)):
             self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
-        elif arch == "exaone-moe":
+        elif arch in ("exaone-moe", "limite"):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "llama4" and swa:
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
@@ -394,9 +406,17 @@ class GModel(Model):
             self.rope_on = [i % 4 != 0 for i in range(self.n_layers)]
         else:
             self.rope_on = [True] * self.n_layers
+        rp = g("attention.rope_pattern")
+        if isinstance(rp, list):
+            # llama.cpp's per-layer rope_pattern (Granite SWA, Domyn-Edge).
+            self.rope_on = [i < len(rp) and bool(rp[i]) for i in range(self.n_layers)]
         get = lambda name: self.cached(path, data, t[name])
         opt = lambda name: get(name).astype(np.float64) if name in t else None
+        # A post norm named NAME.weight, or NAME alone (PLaMo 3's files).
+        post = lambda name: opt(name + ".weight") if name + ".weight" in t else opt(name)
         self.n_rot = g("rope.dimension_count", self.hd)
+        if arch == "deepseek2-ocr":
+            self.n_rot = self.hd  # llama.cpp rotates the whole head whatever the file says
         half = self.n_rot // 2
         ar = np.arange(half, dtype=np.float64) * 2.0 / self.n_rot
         self.inv = 1.0 / (self.theta ** ar)
@@ -418,7 +438,9 @@ class GModel(Model):
         # OLMo 2/3, Cohere 2 and EXAONE 4 rotate their window layers with the global base.
         swa_global = arch in ("olmo2", "cohere2", "exaone4")
         if not swa_global and (arch in ("gemma3", "gemma3n") or g("rope.freq_base_swa") is not None):
-            self.inv_swa = 1.0 / (g("rope.freq_base_swa", 10000.0) ** ar)
+            # The window layers may rotate their own count (rope.dimension_count_swa).
+            nrs = g("rope.dimension_count_swa", self.n_rot)
+            self.inv_swa = 1.0 / (g("rope.freq_base_swa", 10000.0) ** (np.arange(nrs // 2, dtype=np.float64) * 2.0 / nrs))
         factor = g("rope.scaling.factor", 0.0)
         if g("rope.scaling.type") == "yarn" and factor and factor != 1.0:
             # ggml's rope_yarn, ext_factor 1, truncated correction dims; the magnitude as
@@ -432,6 +454,14 @@ class GModel(Model):
             if arch == "olmo2" and swa:
                 # OLMo 3: plain RoPE on the window layers, no YaRN frequencies or magnitude.
                 self.inv_swa = self.inv.copy()
+                self.swa_plain = True
+            if arch == "plamo3" and swa:
+                # PLaMo 3: the window layers' frequency scale stays 1 (their own base, plain).
+                self.swa_plain = True
+            if arch == "mellum" and swa:
+                # Mellum: so do its window layers, by the global base where the file has none.
+                if self.inv_swa is None:
+                    self.inv_swa = self.inv.copy()
                 self.swa_plain = True
             self.inv = self.inv * mix
             if self.inv_swa is not None and not self.swa_plain:
@@ -498,7 +528,7 @@ class GModel(Model):
             L["ln2b"] = opt(f"blk.{i}.{n2}.bias")
             L["qn"] = opt(f"blk.{i}.attn_q_norm.weight")
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
-            L["post1"] = None if oss or n2 == "post_attention_norm" else opt(f"blk.{i}.post_attention_norm.weight")
+            L["post1"] = None if oss or n2 == "post_attention_norm" else post(f"blk.{i}.post_attention_norm")
             L["sinks"] = opt(f"blk.{i}.attn_sinks.weight")
             L["att_gate"] = get(f"blk.{i}.attn_gate.weight") if (f"blk.{i}.attn_gate.weight" in t and f"blk.{i}.ssm_ba.weight" not in t) else None
             L["mla"] = None
@@ -522,7 +552,7 @@ class GModel(Model):
                 else:
                     M["kv_b"] = get(f"{p}.attn_kv_b.weight")
                 L["mla"] = M
-            L["post2"] = opt(f"blk.{i}.post_ffw_norm.weight")
+            L["post2"] = post(f"blk.{i}.post_ffw_norm")
             # BitNet's norms of the heads before attn_output and of the activations before ffn_down.
             L["sub1"] = opt(f"blk.{i}.attn_sub_norm.weight")
             L["sub2"] = opt(f"blk.{i}.ffn_sub_norm.weight")
@@ -536,7 +566,9 @@ class GModel(Model):
             L["moe"] = self.load_moe(arch, meta, t, data, i) if f"blk.{i}.ffn_gate_inp.weight" in t else None
             L["conv"] = None
             L["gdn"] = None
-            tiled = f"blk.{i}.ssm_beta_alpha.weight" in t
+            # unsloth's Qwen 3.5 files keep ssm_beta and ssm_alpha apart: the halves of ssm_beta_alpha.
+            apart = f"blk.{i}.ssm_alpha.weight" in t and f"blk.{i}.ssm_beta_alpha.weight" not in t
+            tiled = f"blk.{i}.ssm_beta_alpha.weight" in t or apart
             L["qgate"] = arch in ("qwen3next", "qwen35") and f"blk.{i}.ssm_ba.weight" not in t and not tiled
             if f"blk.{i}.ssm_ba.weight" in t or tiled:
                 p = f"blk.{i}"
@@ -549,7 +581,8 @@ class GModel(Model):
                 else:
                     qkv, z = get(f"{p}.attn_qkv.weight"), get(f"{p}.attn_gate.weight")
                 L["gdn"] = {"qkv": qkv, "z": z, "tiled": tiled,
-                            "ba": get(f"{p}.ssm_beta_alpha.weight" if tiled else f"{p}.ssm_ba.weight"),
+                            "ba": np.concatenate([get(f"{p}.ssm_beta.weight"), get(f"{p}.ssm_alpha.weight")]) if apart
+                            else get(f"{p}.ssm_beta_alpha.weight" if tiled else f"{p}.ssm_ba.weight"),
                             "out": get(f"{p}.ssm_out.weight"),
                             "w": get(f"{p}.ssm_conv1d.weight").astype(np.float64),
                             "dt": opt(f"{p}.ssm_dt.bias"), "a": opt(f"{p}.ssm_a"),
@@ -564,8 +597,11 @@ class GModel(Model):
                                     for c in "qkv"])
                 L["gdn"] = {"kda": True, "q": get(f"{p}.attn_q.weight"), "k": get(f"{p}.attn_k.weight"),
                             "v": get(f"{p}.attn_v.weight"), "fa": get(f"{p}.ssm_f_a.weight"),
-                            "fb": get(f"{p}.ssm_f_b.weight"), "ga": get(f"{p}.ssm_g_a.weight"),
-                            "gb": get(f"{p}.ssm_g_b.weight"), "beta": get(f"{p}.ssm_beta.weight"),
+                            "fb": opt(f"{p}.ssm_f_b.weight"), "ga": get(f"{p}.ssm_g_a.weight"),
+                            "gb": opt(f"{p}.ssm_g_b.weight"), "beta": get(f"{p}.ssm_beta.weight"),
+                            # Ling 3's safe gate: lb * sigmoid((f + dt) * A), lb < 0.
+                            "lb": 0.0 if meta.get(f"{arch}.kda.safe_gate", 1) == 0
+                            else float(g("kda.gate_lower_bound", 0.0)),
                             "out": get(f"{p}.attn_output.weight"), "w": w,
                             "dt": opt(f"{p}.ssm_dt.bias"), "a": opt(f"{p}.ssm_a").reshape(-1),
                             "norm": opt(f"{p}.ssm_norm.weight"), "tiled": False,
@@ -671,7 +707,7 @@ class GModel(Model):
             "gating": gating,
             "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3", "smallthinker", "ernie4_5-moe",
                              "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear")
-            or bool(g("expert_weights_norm", False)),
+            or bool(g("expert_weights_norm", arch == "mellum")),
             "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker",
             "groups": g("expert_group_count", 0), "groups_used": g("expert_group_used_count", 0),
             "scale": 0.0 if arch == "lfm2moe" else g("expert_weights_scale", 0.0),
@@ -823,6 +859,9 @@ class GModel(Model):
         return np.load(f, mmap_mode="r").reshape(shape)
 
     def norm(self, x, w, b=None):
+        if not self.ln and self.groups > 1 and len(x) == self.dim:
+            n = self.groups
+            return np.concatenate([self.rms(p, q) for p, q in zip(np.split(x, n), np.split(w, n))])
         if not self.ln:
             y = self.rms(x, w)
             return y + b if b is not None and self.rms_bias else y
@@ -873,7 +912,7 @@ class GModel(Model):
         ang = pos * inv
         ms = self.mscale if ms is None else ms
         c, s = np.cos(ang) * ms, np.sin(ang) * ms
-        nr = self.n_rot
+        nr = 2 * len(inv)
         out = x.copy()
         if self.rope_norm:
             a, b = x[..., 0:nr:2], x[..., 1:nr:2]
@@ -912,10 +951,13 @@ class GModel(Model):
         if kda:
             # Kimi Linear: g = softplus(f_b(f_a(h)) + dt) * A a key feature, beta = sigmoid(ssm_beta(h)).
             mixed = np.concatenate([G["q"] @ h, G["k"] @ h, G["v"] @ h])
-            z = G["gb"] @ (G["ga"] @ h)
-            x = G["fb"] @ (G["fa"] @ h) + G["dt"]
-            gate = (np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))).reshape(nv, hk)
-                    * G["a"][:, None])
+            z = G["ga"] @ h if G["gb"] is None else G["gb"] @ (G["ga"] @ h)
+            x = (G["fa"] @ h if G["fb"] is None else G["fb"] @ (G["fa"] @ h)) + G["dt"]
+            if G["lb"] != 0.0:
+                gate = G["lb"] / (1.0 + np.exp(-x.reshape(nv, hk) * G["a"][:, None]))
+            else:
+                gate = (np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))).reshape(nv, hk)
+                        * G["a"][:, None])
             beta = 1.0 / (1.0 + np.exp(-(G["beta"] @ h)))
         elif G["tiled"]:
             # Qwen 3.5 (ssm_beta_alpha): every head's b, then every head's a.
@@ -976,10 +1018,10 @@ class GModel(Model):
                 h = self.norm(x, L["ln2"], L["ln2b"])
                 x = x + self.mlp(L, h) * self.res_scale
                 continue
-            if L["conv"] is not None:
-                o = self.shortconv(L["conv"], h)
-            elif L["gdn"] is not None:
-                o = self.gdn(L["gdn"], h)
+            if L["conv"] is not None or L["gdn"] is not None:
+                o = self.shortconv(L["conv"], h) if L["conv"] is not None else self.gdn(L["gdn"], h)
+                if L["post1"] is not None:
+                    o = self.rms(o, L["post1"])  # LFM3's sandwich norms around the convolutions too
             else:
                 nh, nkv = L["nh"], L["nkv"]
                 clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
@@ -1044,8 +1086,10 @@ class GModel(Model):
                 if L["sub1"] is not None:
                     att = self.rms(att, L["sub1"])
                 if L["att_gate"] is not None:
-                    # AFMoE / MiniCPM 5 MoE: the output times the sigmoid of a gate of the input.
-                    att = att / (1.0 + np.exp(-(L["att_gate"] @ h)))
+                    # AFMoE / MiniCPM 5 MoE: the output times the sigmoid of a gate of the input;
+                    # one gate a head (LFM3, Spark-X 2.5) multiplies all of its head's features.
+                    gt = L["att_gate"] @ h
+                    att = att / (1.0 + np.exp(-np.repeat(gt, len(att) // len(gt))))
                 o = L["o_proj"] @ att + L["o_proj.b"]
                 if L["ssm"] is not None:
                     # Falcon-H1: the mixer beside the attention, on the same input.
@@ -1086,10 +1130,21 @@ def main():
         return
     print("prompt_ids", " ".join(map(str, ids)))
     arch = read_gguf(path)[1]["general.architecture"]
+    meta = read_gguf(path)[1]
+    two_widths = meta.get(f"{arch}.attention.key_length_swa", meta.get(f"{arch}.attention.key_length")) != meta.get(f"{arch}.attention.key_length")
     if arch == "gemma3n":
         from gemma3n_ref import G3nModel
         m = G3nModel(path)
-    elif arch == "gemma4":
+    elif arch == "hrm_text":
+        from hrm_ref import HrmModel
+        m = HrmModel(path)
+    elif arch == "zaya1":
+        from zaya_ref import ZayaModel
+        m = ZayaModel(path)
+    elif arch == "limite":
+        from limite_ref import LimModel
+        m = LimModel(path)
+    elif arch == "gemma4" or two_widths:
         from gemma4_ref import G4Model
         m = G4Model(path)
     elif arch in ("rwkv6", "rwkv7", "arwkv7", "rwkv6qwen2"):
