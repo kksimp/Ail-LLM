@@ -128,9 +128,13 @@ its attention output, and each attention, MLP and the output reading a softmax m
 states and the current one, scored by each RMS-normed state's dot with `*_res_score`). Their MLPs
 use SiTU, and the experts run in a latent width (`ffn_routed_down`, then `ffn_routed_norm` and
 `ffn_routed_up` after the weighted sum) while the router and shared experts read the full width.
-K3.1's indexer keeps the top `attention.indexer.top_k` positions of each attention layer; up to
-that many positions it keeps them all, so it changes nothing, and past them ail-llm stops (the
-selection is not supported yet). Tokens run one at a time.
+K3.1's indexer (DeepSeek's sparse attention) keeps the top `attention.indexer.top_k` positions of
+each attention layer that has one: position `s` scores `sum_h relu(iq_h . ik_s) iw_h`, with `iq`
+from the normed query latent (`indexer.attn_q_b`), `ik` the LayerNorm of `indexer.attn_k` kept a
+position in the cache's precision, and `iw` from `indexer.proj`; layers whose
+`attention.indexer.types` entry is false reuse the earlier layer's pick. Attention then reads the
+picked positions alone (copied out of the cache: full, half precision or `q8_0`). Tokens run one
+at a time.
 Talkie (`talkie`) is the plain decoder with weightless RMSNorms (the embedding normed too),
 the query normed after the rotation with one gain a head and the key without one; each layer adds
 the normed embedding times its `layer_output_scale`, and the logits are times `logit_scale`. Its
@@ -828,6 +832,7 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | tiny random (the one Clover MoE file is 35B-A3B, 19.6 GB at Q4_0; `tools/tiny_gguf.py clover_moe`: 4 layers of 64, three gated delta nets of 2 key and 4 value heads, one gated-query attention layer, 8 experts with a gated shared expert, Clover's tokenizer) | `clover_moe` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 | tiny random Kimi K3.1 (akopytko/tiny-kimi-k3.1-pro-GGUF, 8 wide, 17 layers, MXFP4 experts; its logits are within 0.01 of each other) | `kimi-k31` | BF16 | 32 tokens equal llama.cpp's on both prompts |
 | that file's shapes with new random F32 weights (`tools/reinit_gguf.py`; as `kimi-k3` with `--arch kimi-k3 --drop indexer --drop attention.indexer`) | `kimi-k3`, `kimi-k31` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
+| the same with `--set attention.indexer.top_k=4` (and `=80`), also with layers 7 and 15 sharing the pick (`--set attention.indexer.types=[...]`, `--drop-tensor blk.7.indexer`) | `kimi-k31` | F32 | all match; 32 tokens equal llama.cpp's on both prompts and, top_k 80, after a 280-token prompt |
 | tiny random (Arctic is 480B; `tools/tiny_gguf.py arctic`: 4 layers of 64, 8 experts of 32 on the layer's input beside a 64-wide dense SwiGLU, Qwen2.5's tokenizer) | `arctic` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 | tiny random (Mistral Small 4 is 119B; `tools/tiny_gguf.py mistral4`: absorbed latent attention, YaRN factor 32 over 64 positions with log multiplier 0.0707, softmax experts with a shared expert, Mistral Small 4's tokenizer) | `mistral4` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 
