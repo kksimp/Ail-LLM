@@ -98,7 +98,21 @@ fn fmt_name(fmt int) str
 ## Whether `fmt` has no kernels of its own (`FMT_F16` and after): products
 ## by dequantized rows.
 pub fn is_dq(fmt int) bool
-    fmt >= FMT_F16
+    fmt >= FMT_F16 and not is_qmoe(fmt)
+
+## Whether `fmt` is a block format of a mixture's experts that AIL's row
+## kernels take (`rows_q5_0`, `rows_mxfp4`: type.bytes.61): 32 weights a
+## block, each a small integer times the block's scale, so a row is the
+## integer sums of the 8-bit inputs folded with the scales, as Q4_0's
+## (`qmoe_rows`). Only the CPU's passes run them; the block prompts, the
+## devices and the head picks treat them as `is_dq` (`no_kernel`).
+pub fn is_qmoe(fmt int) bool
+    fmt == FMT_Q5_0 or fmt == FMT_MXFP4
+
+## Whether `fmt` has none of the kernels of the block prompts and the
+## devices: `is_dq`, or one of `is_qmoe`.
+pub fn no_kernel(fmt int) bool
+    is_dq(fmt) or is_qmoe(fmt)
 
 ## The bytes of one row of `cols` weights of a dequantized-row `fmt`.
 fn dq_row_bytes(fmt int, cols int) int
@@ -336,12 +350,16 @@ fn krows_n(mut ys List[float], d bytes, m QLin, r0 int, r1 int, gb GBlock, j int
 fn gblock_bytes(fmt int) int
     if fmt == FMT_Q4_0
         return 18
+    if fmt == FMT_Q5_0
+        return 22
+    if fmt == FMT_MXFP4
+        return 17
     34
 
 ## The middle of a block format's weight range, for the 8-bit mode's rounding
 ## correction (`Q_MID`): a Q4_0 weight is -8 to 7 and a Q6_K one -32 to 31.
 fn gmid(fmt int) float
-    if fmt == FMT_Q8_0
+    if fmt == FMT_Q8_0 or fmt == FMT_MXFP4
         return 0.0
     -0.5
 
@@ -594,7 +612,7 @@ fn gmlp_ok(gate QLin, up QLin, dn QLin) bool
         gate,
         up,
         dn,
-    ].all(|q| q.fmt != FMT_MLX and not is_dq(q.fmt) and not q.accel and q.bias.len() == 0)
+    ].all(|q| q.fmt != FMT_MLX and not no_kernel(q.fmt) and not q.accel and q.bias.len() == 0)
         and same_gpack(gate, up)
         and up.rows == gate.rows
         and dn.cols == gate.rows
@@ -636,6 +654,9 @@ fn gmlp(d bytes, bf List[float], gate QLin, up QLin, dn QLin, h List[float]) Lis
 ## pushed to `ys`: a row is one kernel call a plane over its blocks, read in
 ## place, then each block's sum times its scale.
 fn grows(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p GPack)
+    if is_qmoe(m.fmt)
+        qmoe_rows(mut ys, d, m, bf, a, b, p)
+        return
     bs := gblock_bytes(m.fmt)
     nb := m.cols / GBLOCK
     rb := nb * bs
@@ -676,6 +697,66 @@ fn grows(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p GP
                 acc += bf[d.u16_le(sat)] * p.sx[g] * sum.to_float()
                 sat += bs
         ys.push(acc)
+
+## Rows `a` to `b - 1` of an `is_qmoe` matrix `m` times x (packed by
+## `gpack`), pushed to `ys`, read in place (type.bytes.61). One plane (the
+## 8-bit mode): `rows_q5_0` or `rows_mxfp4`, one lane, whose sums and Q5_0
+## fold AIL assembles. Three planes: each plane's block sums by `sums_q5_0`
+## or `sums_mxfp4` (assembled), then each block's term added in order as the
+## `rows_*` contract adds it, `d * sx * v`, `d` Q5_0's half or MXFP4's
+## `2^(e - 128)` (`MX_SCALE`): the kernels take three planes as four lanes,
+## and their several-lane form runs AIL's definitions, many times slower. So
+## a pass's tokens also take these one at a time (`gguf_k`).
+fn qmoe_rows(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p GPack)
+    bs := gblock_bytes(m.fmt)
+    nb := m.cols / GBLOCK
+    rb := nb * bs
+    q5 := m.fmt == FMT_Q5_0
+    if p.planes == 1 and QMOE_ROWS
+        w := m.woff
+        if q5
+            ys.rows_q5_0(d[w..w + m.rows * rb], p.xt, p.sx, p.cx, nb, a, b)
+        else
+            ys.rows_mxfp4(d[w..w + m.rows * rb], p.xt, p.sx, p.cx, nb, a, b)
+        return
+    mxs := MX_SCALE
+    mut s0 := List[int]()
+    mut s1 := List[int]()
+    mut s2 := List[int]()
+    for r in a..b
+        off := m.woff + r * rb
+        if q5
+            s0.sums_q5_0(d[off..off + rb], p.x0)
+        else
+            s0.sums_mxfp4(d[off..off + rb], p.x0)
+        mut acc := 0.0
+        mut at := off
+        if p.planes == 1
+            for g in 0..nb
+                sc := if q5 then bf[d.u16_le(at)] else mxs[d.u8(at)]
+                acc = acc + sc * (p.sx[g] * s0[g].to_float() + p.cx[g])
+                at += bs
+        else
+            if q5
+                s1.sums_q5_0(d[off..off + rb], p.x1)
+                s2.sums_q5_0(d[off..off + rb], p.x2)
+            else
+                s1.sums_mxfp4(d[off..off + rb], p.x1)
+                s2.sums_mxfp4(d[off..off + rb], p.x2)
+            for g in 0..nb
+                sc := if q5 then bf[d.u16_le(at)] else mxs[d.u8(at)]
+                sum := s0[g] + 256 * s1[g] + 65536 * s2[g]
+                acc = acc + sc * p.sx[g] * sum.to_float()
+                at += bs
+        ys.push(acc)
+
+## Whether one plane goes to `rows_q5_0` and `rows_mxfp4` (else the loop of
+## three planes with one): the same bits; the kernels measured 1.3 to 1.9
+## times faster a row on the x86 cloud box (2026-12-12).
+QMOE_ROWS := true
+
+## MXFP4's block scale for each exponent byte `e`: `2^(e - 128)`, exact.
+MX_SCALE := [2.0.pow((e - 128).to_float()) for e in 0..256]
 
 ## Rows `a` to `b - 1` of a GGUF-format `m` times x (packed by `gpack`),
 ## pushed to `ys`, by the kernel of its format.
@@ -728,7 +809,7 @@ fn ksums(mut out List[int], fmt int, d bytes, off int, rb int, x bytes)
 
 ## Row `r` of a GGUF-format `m` as floats (the embedding lookup).
 fn gdequant_row(d bytes, m QLin, bf List[float], r int) List[float]
-    if is_dq(m.fmt)
+    if no_kernel(m.fmt)
         return dq_row(d, m, r)
     if m.fmt == FMT_Q6_K
         return q6_row(d, m, bf, r)
@@ -1544,7 +1625,7 @@ fn gguf_k(ms List[QLin], nt int) bool
     m0 := ms[0]
     nt > 1
         and nt <= steps_max(m0.act8)
-        and ms.all(|m| m.fmt != FMT_MLX and not is_dq(m.fmt) and not m.accel)
+        and ms.all(|m| m.fmt != FMT_MLX and not no_kernel(m.fmt) and not m.accel)
 
 ## The tokens `xs` packed by `gpack` as one block (`gblock_of`).
 fn gkblock(xs List[List[float]], m QLin) GBlock

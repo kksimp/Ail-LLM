@@ -727,7 +727,8 @@ input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
 tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_REC_PASS=N` sets the
 long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
 off). `AIL_LLM_TIME_PROMPT=1`
-prints where the time of a GGUF prompt's blocks went, by stage. `./run.sh shape MODEL_DIR
+prints where the time of a GGUF prompt's blocks went, by stage, and of its passes (`passes:`,
+the stages of `PASS_STAGES`, `experts` a mixture's MLPs). `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.
@@ -789,7 +790,8 @@ on weights that are not in cache.
 
 Q4_1, Q5_1, IQ4_XS, F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q5_0 and IQ4_NL matrices are
 widened to Q8_0 at load, value for value (an IQ4_NL nibble indexes `kvalues_iq4nl`, whose
-values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and IQ4_NL experts (3-D) run by dequantized rows in place.
+values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and MXFP4
+experts (3-D) run in place on AIL's block sums (`qmoe_rows`, below), IQ4_NL experts by dequantized rows in place.
 Widening copies the whole file into memory, so it is done only when the matrices to widen
 hold at least a sixteenth of the tensor bytes; fewer (Kimi Linear's Q2_K file: 47 small IQ4_NL
 matrices in 13 GB) run by dequantized rows in place and the file stays mapped. The other
@@ -840,6 +842,44 @@ last checkpoint before that point and feeds the prompt again from there (from th
 token when there is none), which gives the same tokens. Prefix files hold these states and
 checkpoints (format 2, above). Not yet for RWKV: `--gate` and `--helper`.
 The reference is `tools/ref/rwkv_ref.py`, which `gguf_ref.py` runs for these architectures.
+
+## Mixtures of experts on the CPU
+
+A token's experts (`src/llm/moe.ail`) run as one parallel loop over the picked experts' gate and
+up rows and one over their down rows. A pass of several tokens (a prompt, drafts) is grouped by
+expert first: each expert that any token picked runs once for its tokens, in chunks of
+`steps_max` (16 with `--act 8`, else 5), so its weights are read once a chunk rather than once
+a token, and its gate, up, activation and down are one task of a parallel loop over the experts
+(`moe_tokens`). Each token's rows are the numbers of its step alone and its experts' outputs are
+summed in its own order, so the bits are those of feeding the tokens one at a time
+(`AIL_LLM_MOE_BATCH=0` runs each token alone, for comparing). Where every layer is attention
+and an MLP whose experts take this path (GGUF or dequantized-row experts, no `--accel`,
+`--q6 fast`, `--gpu-moe` or recurrent layers), a prompt goes in passes of up to 128 tokens
+(`AIL_LLM_MOE_PASS=N` for timing); the dense products still take `steps_max` tokens at a time.
+`--act 8` applies to the experts too (before 2026-12-12 it reached only the dense matrices), so
+it moves a mixture's output as it moves a dense model's: on the OLMoE Q4_K_M file below, two of
+`tools/check.py`'s three prompts kept the reference's tokens with `--act 8` and one left them at
+the fourth token. The default mode is unchanged (all match).
+
+Q5_0 and MXFP4 experts are rows of 32-weight blocks, each a small integer times the block's
+scale, so a row is AIL's exact block sums against the packed inputs (`sums_q5_0`,
+`sums_mxfp4`: type.bytes.61, assembled for one token on x86-64 and ARM64) folded with the
+scales (`qmoe_rows`): with one plane (`--act 8`) the fused `rows_q5_0` and `rows_mxfp4`, with
+three planes the sums of each plane and the fold in AIL, the terms of the kernels' contract.
+Their several-token form runs AIL's definitions, so a pass's tokens take these one at a time.
+
+OLMoE-1B-7B-0924-Instruct on the 4-core x86 cloud box (2026-12-12, 169 to 280 token prompts,
+tokens per second, llama.cpp CPU `llama-bench -t 4` pp256 and tg32 on the same box; the Q5_0
+and MXFP4 files are the Q4_K_M file requantized with `llama-quantize --allow-requantize`; the Q5_0
+file's few 2-D Q5_0 matrices now also run on `qmoe_rows` rather than being widened at load, which
+took 16 s before):
+
+| file | mode | prompt before | prompt after | decode before | decode after | llama.cpp prompt / decode |
+|---|---|---|---|---|---|---|
+| Q4_K_M | exact | 20.1 | 24.4 | 20.4 | 20.4 | 140 / 28.1 |
+| Q4_K_M | `--act 8` | 28.5 | 54.8 | 24.6 | 26-28 | 140 / 28.1 |
+| MXFP4 experts | `--act 8` | 0.47 | 22.4 | 0.50 | 14.6 | 94 (pp64) / 22.9 |
+| Q5_0 | `--act 8` | 0.52 | 17.9 | 0.51 | 12.7 | 39 (pp64) / 14.3 |
 
 ## State-space models (Mamba and its hybrids)
 
