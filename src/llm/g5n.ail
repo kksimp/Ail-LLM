@@ -1,5 +1,17 @@
-# GLM-5.3-Flash (`glm5-next`) as llama.cpp's graph runs it
-# (src/models/glm5-next.cpp).
+# GLM-5.3-Flash (`glm5-next`) and Hy4 (`hy_v4`) as llama.cpp's graphs run
+# them (src/models/glm5-next.cpp, hy-v4.cpp): decoders whose hidden state
+# is several streams (hyper-connections).
+#
+# Hy4's streams are independent (iHC): `hc_*_fn` gives only the read and
+# write weights (the write `magnitude * sigmoid + eps`), each stream adds
+# its write weight times the output, and the output norm reads the streams
+# weighted by `output_hc_*` (`sigmoid + eps`). Its layers are DeepSeek 2's
+# absorbed latent attention (pairs rotated) with sinks and an elementwise
+# sigmoid gate, DeepSeek's sparse attention (dsa.ail; the indexer turns
+# the last `rope.dimension_count` features of each head, no Walsh-Hadamard
+# transform), and DeepSeek's experts whose limit clamps the gate first.
+#
+# GLM-5.3-Flash:
 #
 # The layers are Kimi Linear's delta attention (KDA, gdn.ail `Kda`, its
 # decay `lower_bound * sigmoid(-a (f + dt))`, queries and keys L2-normed
@@ -49,6 +61,17 @@ pub struct G5
     hc int
     iters int
     heps float
+    ## Whether the streams mix (mHC, GLM-5.3-Flash) or stay apart (iHC,
+    ## Hy4); the write weight `mag * sigmoid + peps`.
+    comb bool = true
+    mag float = 2.0
+    peps float = 0.0
+    ## Hy4's output read (`output_hc_fn`, `_base`, `_scale`); `none` for the
+    ## streams' mean.
+    head QLin? = none
+    hb List[float] = []
+    hsc List[float] = []
+    ## The pool indexer's pool size, 0 for none (Hy4: DeepSeek's).
     kpool int
     tail bool
 
@@ -69,16 +92,22 @@ fn g5_pre(
     ones := [1.0 for _i in 0..flat.len()]
     mx := matvec(m.d, mp, m.bf, rms(flat, ones, m.cfg.eps))
     pre := [sigmoid(mx[h] * sc[0] + base[h]) + g5.heps for h in 0..hc]
-    post := [2.0 * sigmoid(mx[hc + h] * sc[1] + base[hc + h]) for h in 0..hc]
-    raw := [mx[2 * hc + j] * sc[2] + base[2 * hc + j] for j in 0..hc * hc]
-    mix := g5_sinkhorn(raw, hc, g5.iters, g5.heps)
+    post := [g5.mag * sigmoid(mx[hc + h] * sc[1] + base[hc + h]) + g5.peps for h in 0..hc]
+    mut mix := List[float]()
+    if g5.comb
+        raw := [mx[2 * hc + j] * sc[2] + base[2 * hc + j] for j in 0..hc * hc]
+        mix = g5_sinkhorn(raw, hc, g5.iters, g5.heps)
+    (g5_read(xs, pre, dim), post, mix)
+
+## The sum of streams `xs` weighted by `w`.
+fn g5_read(xs List[List[float]], w List[float], dim int) List[float]
     mut cur := [0.0 for _j in 0..dim]
-    for h in 0..hc
-        w := pre[h]
+    for h in 0..xs.len()
+        wh := w[h]
         x := xs[h]
         for i in 0..dim
-            cur[i] = cur[i] + x[i] * w
-    (cur, post, mix)
+            cur[i] = cur[i] + x[i] * wh
+    cur
 
 ## llama.cpp's Sinkhorn of `c` (`c[dst + src * hc]`): a softmax over the
 ## destinations of each source, plus `eps`, the destinations' sums to one,
@@ -109,9 +138,12 @@ fn g5_cols(mut c List[float], hc int, eps float)
             c[dd + s * hc] = c[dd + s * hc] / (sum + eps)
 
 ## The streams after a sublayer's output `y`: stream `dst` is
-## `post[dst] y` plus its mix of the old streams `xs`.
+## `post[dst] y` plus its mix of the old streams `xs` (itself where `mix` is
+## empty).
 fn g5_post(y List[float], xs List[List[float]], post List[float], mix List[float]) List[List[float]]
     hc := xs.len()
+    if mix.is_empty()
+        return [[xs[dd][i] + y[i] * post[dd] for i in 0..y.len()] for dd in 0..hc]
     mut out := List[List[float]]()
     for dd in 0..hc
         mut s := [v * post[dd] for v in y]
@@ -129,6 +161,8 @@ fn g5_step(m Model, g5 G5, mut c Cache, tok int) List[float]
     pos := c.pos
     cfg := m.cfg
     eps := cfg.eps
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
     e := embed_row(m, tok)
     mut xs := [e for _s in 0..g5.hc]
     # The positions the last indexer picked.
@@ -143,8 +177,11 @@ fn g5_step(m Model, g5 G5, mut c Cache, tok int) List[float]
             p0 := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
             p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
             a = matvec(m.d, l.o, m.bf, gdn_token(g, p, c.gdn[li], eps))
-        else
+        elif g5.kpool > 0
             a = g5_att(m, g5, l, gl, h, mut c.kv[li], c.conv[li], c.f16, pos, mut sel, li)
+        else
+            hc := if m.dsa != none then c.conv[li] else ref ConvHist(v: [])
+            a = dsa_att(m, m.dsa, l, h, mut c.kv[li], hc, c.f16, pos, cs, sn, mut sel, li)
         xs = g5_post(a, xs, post, mix)
         cur2, post2, mix2 := g5_pre(m, g5, gl.ffn, gl.fb, gl.fsc, xs)
         h2 := rms(cur2, l.ln2, eps)
@@ -156,12 +193,13 @@ fn g5_step(m Model, g5 G5, mut c Cache, tok int) List[float]
             f = mlp_one(m, l, h2, h2)
         xs = g5_post(f, xs, post2, mix2)
     c.pos += 1
-    mut out := [0.0 for _i in 0..cfg.dim]
-    for x in xs
-        for i in 0..cfg.dim
-            out[i] = out[i] + x[i]
+    if hd := g5.head
+        flat := xs.flatten()
+        mx := matvec(m.d, hd, m.bf, rms(flat, [1.0 for _i in 0..flat.len()], eps))
+        pre := [sigmoid(mx[h] * g5.hsc[0] + g5.hb[h]) + g5.heps for h in 0..g5.hc]
+        return g5_read(xs, pre, cfg.dim)
     k := 1.0 / g5.hc.to_float()
-    [v * k for v in out]
+    [v * k for v in g5_read(xs, [1.0 for _h in 0..g5.hc], cfg.dim)]
 
 ## SwiGLU with the gate clamped first: `silu(min(g, L)) * clamp(u, -L, L)`.
 fn g5_swiglu(g List[float], u List[float], lim float) List[float]
@@ -287,13 +325,16 @@ fn g5_pick(
 ## GLM-5.3-Flash's own parts, layer by layer, and its numbers.
 fn gload_g5(d bytes, g Gguf, arch str, n_layers int) G5 ! Fail
     hc := meta_int(g, "{arch}.hyper_connection.count")?
-    kp := meta_int(g, "{arch}.attention.indexer.kpool")?
-    if kp < 2
+    # Hy4's independent streams: no mix, no pools.
+    ihc := arch == "hy_v4"
+    kp := if ihc then 0 else meta_int(g, "{arch}.attention.indexer.kpool")?
+    if not ihc and kp < 2
         return Fail(msg: "{arch}.attention.indexer.kpool: {kp}, expected 2 or more")
     tk := "{arch}.attention.indexer.kpool_select_tail"
     tail := if v := g.meta.get(tk) then v.i != 0 else false
-    if not tail
+    if not ihc and not tail
         return Fail(msg: "{arch}: pools without the filling pool (kpool_select_tail false) are not supported yet")
+    heps := meta_float(g, "{arch}.hyper_connection.epsilon", 0.000001)
     mut ls := List[G5Layer]()
     for i in 0..n_layers
         p := "blk.{i}"
@@ -312,8 +353,14 @@ fn gload_g5(d bytes, g Gguf, arch str, n_layers int) G5 ! Fail
     G5(
         layers: ls,
         hc: hc,
-        iters: meta_int(g, "{arch}.hyper_connection.sinkhorn_iterations")?,
-        heps: meta_float(g, "{arch}.hyper_connection.epsilon", 0.000001),
+        iters: if ihc then 0 else meta_int(g, "{arch}.hyper_connection.sinkhorn_iterations")?,
+        heps: heps,
+        comb: not ihc,
+        mag: meta_float(g, "{arch}.hyper_connection.magnitude", 2.0),
+        peps: if ihc then heps else 0.0,
+        head: if ihc then glin(d, g, "output_hc_fn")? else none,
+        hb: if ihc then gvec(d, g, "output_hc_base.weight")? else [],
+        hsc: if ihc then gvec(d, g, "output_hc_scale.weight")? else [],
         kpool: kp,
         tail: tail,
     )

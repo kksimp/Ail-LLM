@@ -32,7 +32,15 @@
 # runs alone (`dsa_step`).
 
 ## The architectures with a lightning indexer (`Model.dsa`).
-DSA_ARCHS := ["kimi-k31", "deepseek32", "glm-dsa", "mistral-large4", "dots3note", "glm5-next"]
+DSA_ARCHS := [
+    "kimi-k31",
+    "deepseek32",
+    "glm-dsa",
+    "mistral-large4",
+    "dots3note",
+    "glm5-next",
+    "hy_v4",
+]
 
 ## A layer's indexer.
 pub struct DsaLayer
@@ -58,6 +66,9 @@ pub struct Dsa
     ## Features of each head that rotate (0 for none), in halves (NEOX) or
     ## pairs, and the Walsh-Hadamard block (0 for none).
     rot int = 0
+    ## The first rotated feature of each head (Hy4's `[nope | rope]` keys
+    ## turn their last `rot`); pairs only.
+    roff int = 0
     neox bool = true
     wht int = 0
     ## Each layer's indexer; none where the layer reads the earlier pick.
@@ -93,16 +104,17 @@ fn dsa_turn(m Model, d Dsa, mut v List[float], nh int, cs List[float], sn List[f
         if d.neox
             rope_part(mut v, nh, d.idim, d.rot, c, s)
         else
-            rope_pairs(mut v, nh, d.idim, d.rot, c, s)
+            rope_pairs(mut v, nh, d.idim, d.rot, c, s, d.roff)
     if d.wht > 0
         for b in 0..v.len() / d.wht
             wht_in(mut v, b * d.wht, d.wht)
 
 ## `rope_part` with the rotating features in pairs `2i`, `2i + 1`
-## (llama.cpp's NORM rotation) rather than halves.
-fn rope_pairs(mut v List[float], nh int, hd int, nr int, cs List[float], sn List[float])
+## (llama.cpp's NORM rotation) rather than halves, from feature `off` of
+## each head.
+fn rope_pairs(mut v List[float], nh int, hd int, nr int, cs List[float], sn List[float], off int)
     for h in 0..nh
-        b := h * hd
+        b := h * hd + off
         for i in 0..nr / 2
             a := v[b + 2 * i]
             c := v[b + 2 * i + 1]
@@ -201,11 +213,11 @@ fn ssmax_in(mut v List[float], ss List[float], sb List[float], w int, n int)
             v[j] = v[j] * f
 
 ## Attention of queries `q` over the `n` positions of `kv`, or over `sel`
-## alone when `n` is past `d.top_k` and `sel` is not empty; with the
+## alone when `n` is past `top_k` and `sel` is not empty; with the
 ## layer's own heads and scale where its latent attention has them.
 fn dsa_attend(
     m Model,
-    d Dsa,
+    top_k int,
     l Layer,
     q List[float],
     kv List[ref KvBlock],
@@ -218,7 +230,7 @@ fn dsa_attend(
     if a := l.mla
         nh = a.nh
         sc = a.sc
-    if n > d.top_k and not sel.is_empty()
+    if n > top_k and not sel.is_empty()
         ns := sel.len()
         return attention_ao(
             q,
@@ -270,9 +282,8 @@ fn dsa_step(m Model, d Dsa, mut c Cache, tok int) List[float]
     c.pos += 1
     x
 
-## `layer_fwd` of layer `li` with sparse attention: its indexer's key joins
-## `hc`, and past `top_k` positions attention reads its pick, or the
-## earlier layer's `sel`.
+## `layer_fwd` of layer `li` with sparse attention (`dsa_att`), then the
+## MLP.
 fn dsa_layer(
     m Model,
     d Dsa,
@@ -289,6 +300,33 @@ fn dsa_layer(
 ) List[float]
     cfg := m.cfg
     h := pre_norm(m, x, l.ln1, l.ln1b)
+    o := dsa_att(m, d, l, h, mut kv, hc, f16, pos, cs, sn, mut sel, li)
+    o2 := [x[i] + o[i] for i in 0..cfg.dim]
+    mut dn := mlp_one(m, l, pre_norm(m, o2, l.ln2, l.ln2b), x)
+    post_norm_in(m, mut dn, l.post2)
+    for i in 0..cfg.dim
+        dn[i] = o2[i] + dn[i]
+    dn
+
+## The latent attention of layer `li` for its normed input `h` (to add to
+## the residual): its indexer's key joins `hc`, and past `top_k` positions
+## attention reads its pick, or the earlier layer's `sel`; all positions
+## where `d` is `none`.
+fn dsa_att(
+    m Model,
+    d0 Dsa?,
+    l Layer,
+    h List[float],
+    mut kv List[ref KvBlock],
+    hc ref ConvHist,
+    f16 bool,
+    pos int,
+    cs List[float],
+    sn List[float],
+    mut sel List[int],
+    li int,
+) List[float]
+    cfg := m.cfg
     mut qkv := layer_qkv(m, l, h)
     mut v := qkv.pop() else []
     mut k := qkv.pop() else []
@@ -301,29 +339,26 @@ fn dsa_layer(
     if a.src < 0
         qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, lc, ls)
         kv_add1(mut kv, k, v, m)
-    if ix := d.layers[li]
-        # The indexer turns only where the layer does (Mistral Large 4's
-        # NoPE layers).
-        ic := if l.rope then lc else List[float]()
-        is := if l.rope then ls else List[float]()
-        hc.v.extend(dsa_key(m, d, ix, h, ic, is, f16))
-        if n > d.top_k
-            sel = dsa_pick(m, d, ix, dsa_qr(m, d, ix, a, h), h, ic, is, hc.v, n)
+    mut top_k := n
+    if d := d0
+        top_k = d.top_k
+        if ix := d.layers[li]
+            # The indexer turns only where the layer does (Mistral Large 4's
+            # NoPE layers).
+            ic := if l.rope then lc else List[float]()
+            is := if l.rope then ls else List[float]()
+            hc.v.extend(dsa_key(m, d, ix, h, ic, is, f16))
+            if n > d.top_k
+                sel = dsa_pick(m, d, ix, dsa_qr(m, d, ix, a, h), h, ic, is, hc.v, n)
     # A window layer (dots.llm3's) reads its window, not the pick.
-    mut att := dsa_attend(m, d, l, q, kv, if l.swa then List[int]() else sel, n)
+    mut att := dsa_attend(m, top_k, l, q, kv, if l.swa then List[int]() else sel, n)
     att_out_in(m, l, mut att)
     att_gated_in(m, l, h, mut att)
     mut o := matvec_s(m.scr, m.d, l.o, m.bf, att)
     post_norm_in(m, mut o, l.post1)
     if o.len() != cfg.dim
         o = o[..cfg.dim]
-    for i in 0..cfg.dim
-        o[i] = x[i] + o[i]
-    mut dn := mlp_one(m, l, pre_norm(m, o, l.ln2, l.ln2b), x)
-    post_norm_in(m, mut dn, l.post2)
-    for i in 0..cfg.dim
-        dn[i] = o[i] + dn[i]
-    dn
+    o
 
 ## The blocks of `bs` (`w` numbers a position) with only the positions
 ## `sel` (in order), in the same form: attention over them is attention over
@@ -414,21 +449,26 @@ fn gload_dsa(d bytes, g Gguf, arch str, n_layers int, types List[int], eps float
             ls.push(none)
     idim := meta_int(g, "{arch}.attention.indexer.key_length")?
     # llama.cpp's DeepSeek 3.2 and GLM 5 turn the keys by Walsh-Hadamard
-    # blocks of 64, doubled while they divide the head; Kimi K3.1 and
-    # GLM-5.3-Flash do not.
+    # blocks of 64, doubled while they divide the head; Kimi K3.1,
+    # GLM-5.3-Flash and Hy4 do not (Hy4's reference does, for its FP8
+    # kernels alone).
     mut wht := 0
-    if arch != "kimi-k31" and arch != "glm5-next" and idim % 64 == 0
+    if not ["kimi-k31", "glm5-next", "hy_v4"].contains(arch) and idim % 64 == 0
         wht = 64
         while idim % (2 * wht) == 0
             wht *= 2
+    mut rot := if v := g.meta.get("{arch}.rope.dimension_count") then v.i else 0
+    if arch == "kimi-k31"
+        rot = 0
     Dsa(
         top_k: top_k,
         nih: meta_int(g, "{arch}.attention.indexer.head_count")?,
         idim: idim,
         eps: eps,
-        rot: if arch
-            == "kimi-k31" then 0 else (if v := g.meta.get("{arch}.rope.dimension_count") then v.i else 0),
-        neox: arch != "glm-dsa" and arch != "mistral-large4",
+        rot: rot,
+        neox: not ["glm-dsa", "mistral-large4", "hy_v4"].contains(arch),
+        # Hy4 turns the last `rot` features of each head.
+        roff: if arch == "hy_v4" then idim - rot else 0,
         wht: wht,
         layers: ls,
     )
@@ -451,4 +491,6 @@ fn dsa_eps(g Gguf, arch str) float
         return 0.000001
     if arch == "glm-dsa"
         return 0.0
+    if arch == "hy_v4"
+        return meta_float(g, "{arch}.attention.layer_norm_rms_epsilon", 0.00001)
     meta_float(g, "{arch}.attention.layer_norm_epsilon", 0.00001)
