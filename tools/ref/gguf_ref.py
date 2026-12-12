@@ -1352,6 +1352,9 @@ def main():
     elif arch in ("inkling2", "inkling2_loop"):
         from inkling_ref import InklingModel
         m = InklingModel(path)
+    elif arch in ("kimi-k3", "kimi-k31"):
+        from kimik3_ref import KimiK3Model
+        m = KimiK3Model(path)
     elif arch == "limite":
         from limite_ref import LimModel
         m = LimModel(path)

@@ -1,0 +1,186 @@
+# Kimi K3 (`kimi-k3`) and K3.1 (`kimi-k31`) as llama.cpp's graphs run them
+# (src/models/kimi-k3.cpp, kimi-k31.cpp).
+#
+# The layers are Kimi Linear's: delta attention (KDA, gdn.ail `Kda`; its
+# decay `lower_bound * sigmoid(-a (f_b(f_a(x)) + dt))` and one full-rank
+# output gate `ssm_g`) where `head_count_kv` is 0, else latent attention
+# without rotation (mla.ail, absorbed), its output times the sigmoid of
+# `attn_gate` (att_gate.ail). What is K3's own is around them:
+#
+# - The residual is attention over depth: the raw input of every
+#   `attn_res.block_size`-th layer is banked, and that layer's stream starts
+#   again from its attention's output. Each attention, MLP and the output
+#   read a softmax mix of the banked states and the current one, scored by
+#   each RMS-normed state's dot with a learned vector (`*_res_score`); the
+#   mix sums the raw states.
+# - The MLPs use SiTU: `b tanh(g / b) sigmoid(g)` times `lb tanh(u / lb)`.
+# - The experts run in a latent width: the router and the shared experts
+#   read the MLP's normed input, the picked experts `ffn_routed_down` of it;
+#   their weighted sum goes through `ffn_routed_norm` and `ffn_routed_up`.
+#
+# K3.1's indexer keeps the top `attention.indexer.top_k` positions of each
+# attention layer; while a cache holds no more than that it keeps them all,
+# and attention is K3's. Past it the selection is not supported yet.
+#
+# A token runs alone (`k3_step`).
+
+pub struct K3Layer
+    ## The depth-mix scores of the attention and the MLP (`dim` each).
+    ars List[float]
+    frs List[float]
+    ## The experts' latent norm (empty for none, and on dense layers).
+    rnorm List[float]
+
+pub struct K3
+    layers List[K3Layer]
+    out_rs List[float]
+    ## `attn_res.block_size`; 0 for none.
+    block int
+    beta float
+    lbeta float
+    ## The indexer's selection size (K3.1), 0 for none.
+    top_k int
+
+## Whether `m` is Kimi K3.
+fn is_k3(m Model) bool
+    m.k3 != none
+
+## Feeds token `tok` at position `c.pos` through Kimi K3 and returns the
+## output's depth mix (before the final norm).
+fn k3_step(m Model, k3 K3, mut c Cache, tok int) List[float]
+    pos := c.pos
+    cfg := m.cfg
+    dim := cfg.dim
+    eps := cfg.eps
+    if k3.top_k > 0 and pos >= k3.top_k
+        unreachable("kimi-k31: more than {k3.top_k} positions need the indexer's selection, not supported yet")
+    mut x := embed_row(m, tok)
+    mut bank := List[List[float]]()
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        kl := k3.layers[li]
+        cur := k3_mix(bank, x, kl.ars, eps)
+        banked := k3.block > 0 and li % k3.block == 0
+        if banked
+            bank.push(x)
+        h := rms(cur, l.ln1, eps)
+        mut a := List[float]()
+        if g := l.gdn
+            mut p0 := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+            p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
+            a = matvec(m.d, l.o, m.bf, gdn_token(g, p, c.gdn[li], eps))
+        else
+            a = k3_att(m, l, h, mut c.kv[li], pos)
+        if banked
+            x = a
+        else
+            x = [x[i] + a[i] for i in 0..dim]
+        h2 := rms(k3_mix(bank, x, kl.frs, eps), l.ln2, eps)
+        mut f := List[float]()
+        if mo := l.moe
+            f = k3_moe(m, k3, l, mo, kl, h2)
+        else
+            gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
+            f = matvec(m.d, l.down, m.bf, k3_situ(k3, gu[0], gu[1]))
+        x = [x[i] + f[i] for i in 0..dim]
+    c.pos += 1
+    k3_mix(bank, x, k3.out_rs, eps)
+
+## Latent attention for normed input `h` at position `pos`: the generic
+## layer's steps without rotation, the output through the gate and the
+## output matrix.
+fn k3_att(m Model, l Layer, h List[float], mut kv List[ref KvBlock], pos int) List[float]
+    cfg := m.cfg
+    mut qkv := layer_qkv(m, l, h)
+    mut v := qkv.pop() else []
+    mut k := qkv.pop() else []
+    mut q := qkv.pop() else []
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, [], [])
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, [], [])
+    kv_add1(mut kv, k, v, m)
+    mut att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
+    att_out_in(m, l, mut att)
+    att_gated_in(m, l, h, mut att)
+    matvec(m.d, l.o, m.bf, att)
+
+## Attention over depth (llama.cpp's `res_mix`): the banked states and
+## `cur`, weighed by the softmax of each one's RMS norm dotted with `w`,
+## summed as they are; `cur` alone before anything is banked.
+fn k3_mix(bank List[List[float]], cur List[float], w List[float], eps float) List[float]
+    if bank.is_empty()
+        return cur
+    mut ls := List[float]()
+    for s in bank
+        ls.push(k3_score(s, w, eps))
+    ls.push(k3_score(cur, w, eps))
+    p := softmax_of(ls)
+    n := bank.len()
+    mut y := [cur[i] * p[n] for i in 0..cur.len()]
+    for k in 0..n
+        for i in 0..cur.len()
+            y[i] += p[k] * bank[k][i]
+    y
+
+## The depth-mix score of state `s`: its RMS norm dotted with `w`.
+fn k3_score(s List[float], w List[float], eps float) float
+    r := rms_plain(s, eps)
+    mut dot := 0.0
+    for i in 0..s.len()
+        dot += r[i] * w[i]
+    dot
+
+## SiTU of gate `g` and up `u`.
+fn k3_situ(k3 K3, g List[float], u List[float]) List[float]
+    b := k3.beta
+    lb := k3.lbeta
+    [
+        b * (g[i] / b).tanh() * sigmoid(g[i]) * (if lb > 0.0 then lb * (u[i] / lb).tanh() else u[i])
+        for i in 0..g.len()
+    ]
+
+## The experts of the MLP's normed input `h`: the router and the shared
+## experts at full width, the picked experts in the latent width
+## (`Moe.lat`), their weighted sum normed and brought back.
+fn k3_moe(m Model, k3 K3, l Layer, mo Moe, kl K3Layer, h List[float]) List[float]
+    ids, wts := moe_pick(mo, router_logits(m, mo.router, h))
+    x := matvec(m.d, mo.lat[0], m.bf, h)
+    mut ms := List[QLin]()
+    for e in ids
+        ms.push(expert_gate(mo, e))
+        ms.push(expert_up(mo, e))
+    gu := matvecs(m.d, ms, m.bf, x)
+    mut out := [0.0 for _i in 0..mo.dim]
+    for j in 0..ids.len()
+        y := matvec(m.d, expert_down(mo, ids[j]), m.bf, k3_situ(k3, gu[2 * j], gu[2 * j + 1]))
+        wj := wts[j]
+        for i in 0..mo.dim
+            out[i] += y[i] * wj
+    if not kl.rnorm.is_empty()
+        out = rms(out, kl.rnorm, m.cfg.eps)
+    mut y := matvec(m.d, mo.lat[1], m.bf, out)
+    if mo.sh.len() == 3
+        sg := matvecs(m.d, [mo.sh[0], mo.sh[1]], m.bf, h)
+        s := matvec(m.d, mo.sh[2], m.bf, k3_situ(k3, sg[0], sg[1]))
+        for i in 0..y.len()
+            y[i] += s[i]
+    y
+
+## Kimi K3's own parts, layer by layer, and its numbers.
+fn gload_k3(d bytes, g Gguf, arch str, n_layers int) K3 ! Fail
+    block := if v := g.meta.get("{arch}.attn_res.block_size") then v.i else 0
+    mut ls := List[K3Layer]()
+    for i in 0..n_layers
+        p := "blk.{i}"
+        ls.push(K3Layer(
+            ars: if block > 0 then gvec(d, g, "{p}.attn_res_score.weight")? else [],
+            frs: if block > 0 then gvec(d, g, "{p}.ffn_res_score.weight")? else [],
+            rnorm: gvec_opt(d, g, "{p}.ffn_routed_norm.weight")?,
+        ))
+    K3(
+        layers: ls,
+        out_rs: if block > 0 then gvec(d, g, "output_res_score.weight")? else [],
+        block: block,
+        beta: meta_float(g, "{arch}.activation.situ_beta", 1.0),
+        lbeta: meta_float(g, "{arch}.activation.situ_linear_beta", 0.0),
+        top_k: if v := g.meta.get("{arch}.attention.indexer.top_k") then v.i else 0,
+    )
