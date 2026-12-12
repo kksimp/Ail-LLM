@@ -1308,6 +1308,9 @@ def main():
     elif arch == "zaya1":
         from zaya_ref import ZayaModel
         m = ZayaModel(path)
+    elif arch in ("inkling2", "inkling2_loop"):
+        from inkling_ref import InklingModel
+        m = InklingModel(path)
     elif arch == "limite":
         from limite_ref import LimModel
         m = LimModel(path)
