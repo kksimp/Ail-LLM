@@ -8,6 +8,10 @@
 # layer's output) and a scalar on each layer's output. The last
 # `shared_kv_layers` layers attend over the keys and values of the last
 # layer of their kind before them. A token runs alone (`g4_step`).
+# Other decoders whose window layers have heads of their own width
+# (`attention.key_length_swa`, Domyn-Edge) run here too: with their own
+# activation, the scale `1 / sqrt` of each layer's width, the rotation only
+# on the layers that rotate (`Layer.rope`) and values without a norm.
 
 pub struct G4Layer
     hd int
@@ -27,6 +31,8 @@ pub struct G4
     kv_from int
     ## The sliding-window layers' rotation frequencies (their own width).
     inv_swa List[float]
+    ## Gemma 4 norms the values (without a weight).
+    v_norm bool
 
 ## Whether `m` is Gemma 4.
 fn is_g4(m Model) bool
@@ -49,6 +55,12 @@ fn heads_norm(v List[float], nh int, hd int, w List[float], eps float) List[floa
         y := if w.is_empty() then rms_plain(x, eps) else rms(x, w, eps)
         out.extend(y)
     out
+
+## `rms(x, w, eps)`, or `x` for an empty `w`.
+fn rms_or(x List[float], w List[float], eps float) List[float]
+    if w.is_empty()
+        return x
+    rms(x, w, eps)
 
 ## Feeds token `tok` at position `c.pos` through Gemma 4 and returns its
 ## last hidden state.
@@ -83,32 +95,33 @@ fn g4_step(m Model, g G4, mut c Cache, tok int) List[float]
         ls := if l.swa then sw else sn
         h := rms(x, l.ln1, eps)
         mut q := heads_norm(matvec(m.d, l.q, m.bf, h), cfg.n_heads, hd, l.qn, eps)
-        rope_part(mut q, cfg.n_heads, hd, hd, lc, ls)
+        if l.rope
+            rope_part(mut q, cfg.n_heads, hd, hd, lc, ls)
         src := g4_kv_layer(m, g, li)
         if src == li
             kv := matvecs(m.d, [l.k, l.v], m.bf, h)
             mut k := heads_norm(kv[0], cfg.n_kv, hd, l.kn, eps)
-            rope_part(mut k, cfg.n_kv, hd, hd, lc, ls)
-            v := heads_norm(kv[1], cfg.n_kv, hd, [], eps)
+            if l.rope
+                rope_part(mut k, cfg.n_kv, hd, hd, lc, ls)
+            v := if g.v_norm then heads_norm(kv[1], cfg.n_kv, hd, [], eps) else kv[1]
             if m.kv_i8
                 i8_push_all(mut c.kv[li], [k], [v], cfg.n_kv, hd, m.kv8)
             else
                 kv_push(mut c.kv[li], k, v, cfg.n_kv * hd, m.kv_f16)
-        att := attention_ao(
-            q,
-            c.kv[src],
-            pos + 1,
-            cfg.n_heads,
-            cfg.n_kv,
-            hd,
-            att_opt(cfg, l, pos + 1),
-        )
-        o := rms(matvec(m.d, l.o, m.bf, att), l.post1, eps)
+        mut ao_opt := att_opt(cfg, l, pos + 1)
+        if cfg.att_scale <= 0.0
+            ao_opt.scale = 1.0 / hd.to_float().sqrt()
+        att := attention_ao(q, c.kv[src], pos + 1, cfg.n_heads, cfg.n_kv, hd, ao_opt)
+        o := rms_or(matvec(m.d, l.o, m.bf, att), l.post1, eps)
         ao := [o[i] + x[i] for i in 0..dim]
         h2 := rms(ao, l.ln2, eps)
         gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
-        a := gelu_mul(gu[0], gu[1])
-        dn := rms(matvec(m.d, l.down, m.bf, a), l.post2, eps)
+        a := if cfg.act == ACT_SILU then gu[0].silu_mul(
+            gu[1],
+            0,
+            gu[0].len(),
+        ) else gelu_mul(gu[0], gu[1])
+        dn := rms_or(matvec(m.d, l.down, m.bf, a), l.post2, eps)
         mut y := [dn[i] + ao[i] for i in 0..dim]
         if pl > 0
             gt := matvec(m.d, gl.inp_gate, m.bf, y)
@@ -122,15 +135,22 @@ fn g4_step(m Model, g G4, mut c Cache, tok int) List[float]
     x
 
 ## Gemma 4's own tensors and shapes of a GGUF file (`load_gguf` reads the
-## rest as for other models).
-fn gload_g4(d bytes, g Gguf, n_layers int, swa List[bool]) G4 ! Fail
-    hd_full := meta_int(g, "gemma4.attention.key_length")?
-    hd_swa := if v := g.meta.get("gemma4.attention.key_length_swa") then v.i else hd_full
-    nr_swa := if v := g.meta.get("gemma4.rope.dimension_count_swa") then v.i else hd_swa
+## rest as for other models), or those of another `arch` whose window layers
+## have heads of their own width.
+fn gload_g4(d bytes, g Gguf, arch str, n_layers int, swa List[bool]) G4 ! Fail
+    hd_full := meta_int(g, "{arch}.attention.key_length")?
+    hd_swa := if v := g.meta.get("{arch}.attention.key_length_swa") then v.i else hd_full
+    nr_swa := if v := g.meta.get("{arch}.rope.dimension_count_swa") then v.i else hd_swa
     if nr_swa != hd_swa
-        return Fail(msg: "gemma4: a partial rotation of the sliding-window heads is not supported yet")
-    shared := if v := g.meta.get("gemma4.attention.shared_kv_layers") then v.i else 0
-    base := meta_float(g, "gemma4.rope.freq_base_swa", 10000.0)
+        return Fail(msg: "{arch}: a partial rotation of the sliding-window heads is not supported yet")
+    shared := if v := g.meta.get("{arch}.attention.shared_kv_layers") then v.i else 0
+    # Gemma 4's window layers rotate at 10000 by default, the others (llama.cpp's
+    # default) at the global base.
+    base := meta_float(
+        g,
+        "{arch}.rope.freq_base_swa",
+        if arch == "gemma4" then 10000.0 else meta_float(g, "{arch}.rope.freq_base", 10000.0),
+    )
     has_pl := g.tensors.contains("per_layer_token_embd.weight")
     pl_norm := if has_pl then gvec(d, g, "per_layer_proj_norm.weight")? else List[float]()
     mut ls := List[G4Layer]()
@@ -140,7 +160,7 @@ fn gload_g4(d bytes, g Gguf, n_layers int, swa List[bool]) G4 ! Fail
         if g.tensors.contains("{p}.layer_output_scale.weight")
             sc = gvec(d, g, "{p}.layer_output_scale.weight")?[0]
         if g.tensors.contains("{p}.ffn_gate_inp.weight")
-            return Fail(msg: "gemma4: mixture-of-experts layers are not supported yet")
+            return Fail(msg: "{arch}: mixture-of-experts layers are not supported yet")
         e := glin(d, g, "{p}.attn_q")?
         ls.push(G4Layer(
             hd: if swa[i] then hd_swa else hd_full,
@@ -158,4 +178,5 @@ fn gload_g4(d bytes, g Gguf, n_layers int, swa List[bool]) G4 ! Fail
         pl: pl_norm.len(),
         kv_from: n_layers - shared,
         inv_swa: [1.0 / base.pow(2.0 * i.to_float() / nr_swa.to_float()) for i in 0..nr_swa / 2],
+        v_norm: arch == "gemma4",
     )

@@ -363,6 +363,7 @@ gives llama.cpp's ids (or Hugging Face's for a `tokenizer.json`):
 | unigram | GGUF `t5` | the charsmap normalizer, then the split whose scores add up highest |
 | WordPiece | GGUF `bert` (BERT, BGE, MiniLM, Nomic, Jina v2) | lowercase and accents off (`tokenizer.ggml.normalizer.*`), words cut at white space and around punctuation and CJK, each matched longest first from the left; `[CLS]` first and `[SEP]` last (`src/llm/tok_wpm.ail`) |
 | BPE over characters | `tokenizer.json` without ByteLevel (`Prepend`/`Replace` normalizer or `Metaspace`, byte fallback) | merges by rank over characters, `<0xXX>` byte tokens for the rest |
+| PLaMo | GGUF `plamo2`, `plamo3` | (PLaMo 3: cut around `<\|plamo:...\|>` markers and runs of repeated characters and spaces first) the split whose scores, times 10,000 and rounded, add up highest, from the end; a character with no token as its UTF-8 byte tokens (`src/llm/tok_plamo.ail`) |
 | RWKV world | GGUF `rwkv` (RWKV 6 and 7) | the texts unescaped into bytes (`\xNN`, `\n`), then again and again the longest token that starts the text (llama.cpp's trie walk) |
 
 Special tokens (types control, user-defined and unknown, and the end-of-turn and
@@ -1245,7 +1246,8 @@ src/llm/lfm.ail        LFM2's short convolutions (`lfm2`, `lfm2moe`) and their s
 src/llm/gdn.ail        Qwen3-Next's and Qwen 3.5's gated delta net and gated attention (`qwen3next`, `qwen35`), Kimi Linear's delta attention (`kimi-linear`), the state and its rewind
 src/llm/grec.ail       the recurrent layers' convolutions, scans, delta rule and wkv on the GPU, their states kept there (`--gpu-layers exact`)
 src/llm/gemma3n.ail    Gemma 3n: AltUp streams, LAuReL, per-layer inputs, sparsity, shared KV (`gemma3n`)
-src/llm/gemma4.ail     Gemma 4's dense decoders: heads of two widths, per-layer inputs, shared KV (`gemma4`)
+src/llm/gemma4.ail     Gemma 4's dense decoders: heads of two widths, per-layer inputs, shared KV (`gemma4`; also Domyn-Edge)
+src/llm/limite.ail     Limite: value embeddings, exclusive self attention, MUDD connections (`limite`)
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
 src/llm/kblock.ail     prompt blocks of the 8-bit mode on the pass kernels; `ail-llm prefill` stage timer
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
@@ -1261,6 +1263,7 @@ src/llm/rx.ail         the regex engine the pre-tokenizers run on
 src/llm/ucat.ail       Unicode categories, white space and lowercase (tables in ucat_data.ail)
 src/llm/tok_spm.ail    SentencePiece (by score), unigram (Viterbi) and BPE over characters
 src/llm/tok_wpm.ail    WordPiece (GGUF `bert`)
+src/llm/tok_plamo.ail  PLaMo 2 and 3's tokenizer (Viterbi by scores, byte fallback)
 src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder, EmbeddingGemma
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation

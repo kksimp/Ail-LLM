@@ -36,6 +36,10 @@ pub struct Config
     ## output logits (Gemma 2); 0.0 for none.
     pub att_softcap float = 0.0
     pub final_softcap float = 0.0
+    ## Limite's sigmoid cap of the logits, `scale * sigmoid((x + shift) /
+    ## temperature)` from `final_logit_sigmoid_capping` [scale, shift,
+    ## temperature]; empty for none.
+    pub sig_cap List[float] = []
     ## The output of each layer's attention and MLP times this before it
     ## joins the residual (Granite); 1.0 for none.
     pub residual_scale float = 1.0
@@ -70,6 +74,10 @@ pub struct Config
     pub act_plain int = 0
     ## The q/k norms come after the rotation (Hunyuan), not before.
     pub qk_norm_after bool = false
+    ## The RMSNorms of the hidden state (before attention, before the MLP,
+    ## the final one) taken over this many equal groups of its features
+    ## each (K2-Horizon's `attention.group_norm_groups`); 1 for one group.
+    pub norm_groups int = 1
     ## The window is in chunks (Llama 4): a query attends to the positions
     ## of its own chunk of `swa`, not to the last `swa`.
     pub swa_chunked bool = false
@@ -258,6 +266,9 @@ pub struct Model
     g3n G3n? = none
     ## Gemma 4's per-layer shapes and inputs (gemma4.ail), else `none`.
     g4 G4? = none
+    ## Limite's value embeddings, XSA, gates, residual scales and MUDD
+    ## (limite.ail), else `none`.
+    lim Lim? = none
     ## RWKV's layers (rwkv.ail) in place of `layers`, which then only show
     ## its matrices to the options; `none` for other models.
     rwkv Rwkv? = none
@@ -1194,6 +1205,16 @@ fn rms(x List[float], w List[float], eps float) List[float]
         return [if i < n then x[i] * k * w[i] else 0.0 for i in 0..w.len()]
     [x[i] * k * w[i] for i in 0..n]
 
+## `rms` over each of `n` equal groups of `x`'s features (K2-Horizon's
+## grouped RMSNorm, `Config.norm_groups`): each group by its own root mean
+## square, then the whole times `w`.
+fn rms_groups(x List[float], w List[float], n int, eps float) List[float]
+    gl := x.len() / n
+    mut out := List[float]()
+    for gi in 0..n
+        out.extend(rms(x[gi * gl..(gi + 1) * gl], w[gi * gl..(gi + 1) * gl], eps))
+    out
+
 ## LayerNorm: `x` less its mean, over the root of its variance plus `eps`,
 ## times `w` (none when empty) plus `b` (none when empty), as llama.cpp's
 ## `ggml_norm` and its weight and bias.
@@ -1218,6 +1239,8 @@ fn layer_norm(x List[float], w List[float], b List[float], eps float) List[float
 fn norm_of(m Model, x List[float], w List[float], b List[float]) List[float]
     if m.cfg.norm_ln
         return layer_norm(x, w, b, m.cfg.eps)
+    if m.cfg.norm_groups > 1 and x.len() == m.cfg.dim
+        return rms_groups(x, w, m.cfg.norm_groups, m.cfg.eps)
     if b.is_empty()
         return rms(x, w, m.cfg.eps)
     y := rms(x, w, m.cfg.eps)
@@ -1245,7 +1268,12 @@ fn rope(mut v List[float], nh int, hd int, cs List[float], sn List[float])
 ## The queries or keys `v` (`nh` heads of `hd`) of model `cfg` rotated for
 ## the position of `cs` and `sn`: first put in Hugging Face's order where the
 ## file has llama.cpp's (`Config.rope_perm`).
-fn rope_qk(cfg Config, mut v List[float], nh int, cs List[float], sn List[float])
+fn rope_qk(cfg0 Config, mut v List[float], nh int, cs List[float], sn List[float])
+    # A window layer may rotate its own number of features (`Model.inv_swa`,
+    # `rope.dimension_count_swa`): the count is the table's.
+    mut cfg := cfg0
+    if cs.len() * 2 != cfg.n_rot and cs.len() > 0
+        cfg.n_rot = cs.len() * 2
     if cfg.rope_perm
         v = unperm(v, nh, cfg.hd, cfg.n_rot)
     if cfg.rope_mscale != 1.0
@@ -1322,9 +1350,10 @@ pub fn arch_blocks(m Model) bool
         and not c.parallel
         and c.alibi == 0.0
         and c.clamp_kqv == 0.0
+        and c.norm_groups <= 1
         and m.pos.is_empty()
         and m.embd_norm.is_empty()
-        and m.layers.all(|ly| ly.gated)
+        and m.layers.all(|ly| ly.gated and ly.att_gate.is_empty())
         and not has_dq(m)
 
 ## How one layer's attention weighs its keys: the scores are `scale` times
@@ -1787,7 +1816,11 @@ fn qk_ready(
         # No rotation in this layer (`Layer.rope`), but the order of the
         # others, so that every layer's heads read alike.
         v = unperm(v, nh, hd, cfg.n_rot)
-    if cfg.qk_norm_after
+    if cfg.qk_norm_after and cfg.rope_perm and nw.len() >= hd
+        # The heads are now in Hugging Face's order (`rope_qk`); the norm's
+        # weights, in the file's, follow them (Maincoder).
+        qk_norm(m, l, mut v, nh, unperm(nw, nw.len() / hd, hd, cfg.n_rot))
+    elif cfg.qk_norm_after
         qk_norm(m, l, mut v, nh, nw)
 
 ## The queries or keys `v` (`nh` heads) through the layer's q or k norm `nw`
@@ -1956,6 +1989,9 @@ fn scale_emb(m Model, x List[float]) List[float]
 fn cap_logits(m Model, y0 List[float]) List[float]
     ls := m.cfg.logit_scale
     c := m.cfg.final_softcap
+    sc := m.cfg.sig_cap
+    if sc.len() == 3
+        return [sc[0] * sigmoid((v + sc[1]) / sc[2]) for v in y0]
     if ls == 1.0 and c == 0.0
         return y0
     if c == 0.0
@@ -1977,7 +2013,7 @@ fn cap_part(y0 List[float], ls float, c float, a int, b int) List[float]
 ## Whether `cap_logits` leaves logits as they are: its callers then skip it
 ## (returning its parameter would copy every logit).
 fn no_cap(m Model) bool
-    m.cfg.logit_scale == 1.0 and m.cfg.final_softcap == 0.0
+    m.cfg.logit_scale == 1.0 and m.cfg.final_softcap == 0.0 and m.cfg.sig_cap.is_empty()
 
 ## Feeds token `tok` at position `c.pos` and returns its last hidden state,
 ## which `head_logits` turns into the next token's logits.
@@ -1993,6 +2029,8 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         return g3n_step(m, g, mut c, tok)
     if g := m.g4
         return g4_step(m, g, mut c, tok)
+    if lm := m.lim
+        return lim_step(m, lm, mut c, tok)
     if r := m.rwkv
         return rwkv_steps(m, r, mut c, [tok])[0]
     pos := c.pos
@@ -2358,7 +2396,7 @@ fn streams_pass(
         for s in 0..toks.len()
             hs.extend(rwkv_steps(m, r, mut caches[s], toks[s]))
         return hs
-    if m.q6_fast or is_g3n(m) or is_g4(m)
+    if m.q6_fast or is_g3n(m) or is_g4(m) or is_lim(m)
         # The fast Q6_K kernel takes one token (`set_q6_fast`), and so do
         # Gemma 3n and 4 (gemma3n.ail, gemma4.ail): each token alone, the
         # numbers of its step.
