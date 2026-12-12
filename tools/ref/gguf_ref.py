@@ -60,6 +60,12 @@ def read_gguf(path):
                 if key[0] == "tokenizer.ggml.tokens":
                     meta["tokenizer.ggml.eot_texts"] = found
                 return None
+            if n > 4096 and key[0].endswith(".engram.token_map"):
+                # Engram's token map (hy4f_ref.py): one entry a token.
+                size = struct.calcsize("<" + SCALAR[et])
+                out = np.frombuffer(bytes(data[at[0]:at[0] + n * size]), dtype="<" + SCALAR[et]).tolist()
+                at[0] += n * size
+                return out
             if n > 4096:
                 size = struct.calcsize("<" + SCALAR[et])
                 if key[0] == "tokenizer.ggml.token_type" and "tokenizer.ggml.eot_texts" in meta:
@@ -1477,6 +1483,9 @@ def main():
     elif arch == "deepseek4":
         from ds4_ref import Ds4Model
         m = Ds4Model(path)
+    elif arch == "hy_v4_flash":
+        from hy4f_ref import Hy4fModel
+        m = Hy4fModel(path)
     elif arch == "minimax-01":
         from mm01_ref import Mm01Model
         m = Mm01Model(path)
