@@ -1117,6 +1117,9 @@ def main():
     elif arch == "hrm_text":
         from hrm_ref import HrmModel
         m = HrmModel(path)
+    elif arch == "zaya1":
+        from zaya_ref import ZayaModel
+        m = ZayaModel(path)
     elif arch == "limite":
         from limite_ref import LimModel
         m = LimModel(path)
