@@ -18,13 +18,19 @@ as a whole token on the GPU (see [On the GPU](#on-the-gpu)). The recurrent and h
 and Neural Engine options refuse other architectures with a note. The encoders (`embed`) and
 T5 put their Q8_0 and Q4_0 products on the GPU with `--gpu-layers exact`, the CPU's bits
 (below, [USAGE.md](USAGE.md#embeddings)). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
-Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0 and TQ1_0 and
-TQ2_0 to Q4_0 at load; F32, F16,
-BF16, Q4_1, Q5_1, IQ4_XS, MXFP4, Q5_0 and IQ4_NL experts by dequantized rows (kernels asked for in
-kksimp/ail#2270). IQ1 to IQ3 are refused by name. Mixtures of experts (`src/llm/moe.ail`) follow
+Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0, TQ1_0 and
+TQ2_0 to Q4_0, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M to Q6_K at load, value for value
+(a matrix with a super-block whose Q6_K scale would not be an exact half stays on dequantized rows;
+`src/llm/iq.ail`; the codebooks in `src/llm/iq_grids.ail` are generated from ggml's
+`ggml-common.h` by `tools/gen_iq_grids.py`); Q5_0 and MXFP4 experts on AIL's `sums_q5_0` and `sums_mxfp4` (one token at
+a time; kksimp/ail#2270); F32, F16, BF16, Q4_1, Q5_1, IQ4_XS and IQ4_NL experts by dequantized rows,
+and IQ2_XXS, IQ2_XS and IQ2_S the same way, each row dotted in AIL without a
+list (slow, about 25 times llama.cpp's time: kernels asked for in kksimp/ail#2583). Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
 routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
-GroveMoE's chunk experts; DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with
+GroveMoE's chunk experts. On the CPU a pass's tokens are grouped by expert, each picked expert
+running once for its tokens, and a prompt of a mixture goes in passes of up to 128 tokens (below,
+[USAGE.md](USAGE.md#mixtures-of-experts-on-the-cpu)); DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with
 `attn_kv_b` and the absorbed form with `attn_k_b` and `attn_v_b`. LFM2's short convolutions (`src/llm/lfm.ail`) and Qwen3-Next's gated
 delta net and gated attention (`src/llm/gdn.ail`) keep their state beside the KV cache and
 rewind with it, so prompt reuse, drafts and prefix files work on them.
@@ -70,6 +76,19 @@ layers `attention.rope_pattern` marks (read for every architecture whose file ha
 times `attn_xsa_alpha`), a sigmoid gate a head, learned residual scales, dense cross-layer
 connections (MUDD: `mudd.tap_indices`, the mixes weighed by a GELU MLP of the layer's input) and
 the sigmoid cap of the logits (`final_logit_sigmoid_capping`).
+HRM-Text (`hrm_text`, `src/llm/hrm.ail`) runs its low stack `hrm.l_cycles` times and its high
+stack once in each of `hrm.h_cycles` cycles, on the embedding plus the low state (from
+`hrm.z_l_init`), each pass with keys and values of its own (`block_count` cache slots), the
+plain layers' sigmoid gate on every attention feature, norms without weights and no final norm.
+DeepSeek-OCR's text decoder (`deepseek2-ocr`) is DeepSeek 2 without latent attention: plain
+heads rotated whole in NeoX order (its file says `rope.dimension_count` 0) and the DeepSeek MoE.
+ZAYA1 (`zaya1`, `src/llm/zaya.ail`) runs convolved attention: the raw queries and keys through a
+depthwise convolution of two taps over time and a grouped one of two taps a head, plus the mean
+of the raw heads, L2-normed to `sqrt(head_dim)`, the keys times `cca_temp`; of its two value heads
+the second is the previous token's. Learned residual scales wrap the attention and the MLP, and
+one expert a token is picked by an MLP router whose input carries from layer to layer, with a
+class that skips the expert. Each layer's raw queries, keys and delayed values stay in the
+cache's history (1,408 numbers a position a layer for the 8B), so it rewinds like LFM2's.
 
 ## On the GPU
 
@@ -121,9 +140,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (100)
+## Runs (103)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -168,9 +187,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
-## Other decoders, not yet (41)
+## Other decoders, not yet (38)
 
-`gptj`, `sensenova_u1`, `flint`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `gemma4-assistant`, `maple`, `muse-glimmer`, `muse-spark`, `deepseek2-ocr`, `xing4_0`, `glm-dsa`, `metis16`, `graniteswitch`, `chameleon`, `dots3note`, `laguna`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `zaya1`, `hrm_text`, `cogvlm`, `eagle3`, `dflash`, `mimo2`, `step35`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `mellum`, `tiny-voca`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`
+`gptj`, `sensenova_u1`, `flint`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `gemma4-assistant`, `maple`, `muse-glimmer`, `muse-spark`, `xing4_0`, `glm-dsa`, `metis16`, `graniteswitch`, `chameleon`, `dots3note`, `laguna`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `cogvlm`, `eagle3`, `dflash`, `mimo2`, `step35`, `maion-coder`, `raon1`, `glm5-next`, `talkie`, `mellum`, `tiny-voca`, `beam`, `ergo`, `kolibri1`, `ricursive`, `inkling2`, `inkling2_loop`
 
 ## Checked on the PC
 
@@ -439,7 +458,10 @@ gguf-py, run against llama.cpp the same way.
 | Aya 23 8B | `command-r` | Q2_K, Q3_K, Q4_K, Q6_K | 10 equal on both; chat equal |
 | Gemma 3 270M it | `gemma3` | IQ4_NL, Q5_1, Q8_0 | all match; 32 equal on both; chat equal |
 | Gemma 3 270M it | `gemma3` | F16 | all match; equal |
-| Gemma 3 270M it | `gemma3` | UD-IQ2_XXS | refused: IQ3_S, by tensor name |
+| Gemma 3 270M it | `gemma3` | UD-IQ2_XXS, UD-IQ2_M, UD-IQ3_XXS (IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) | all match |
+| Qwen2.5 1.5B Instruct | `qwen2` | IQ2_M (IQ2_S, IQ3_S), IQ3_XS (IQ3_XXS, IQ3_S), IQ3_M | all match |
+| Qwen2.5 1.5B Instruct | `qwen2` | IQ3_S, IQ2_XXS, IQ1_M, each alone (`--pure`, imatrix), and llama.cpp's IQ1_M mix | all match (one near tie with the default cache) |
+| Qwen2.5 1.5B Instruct | `qwen2` | IQ1_S, IQ2_XS, IQ3_XXS each alone, and llama.cpp's IQ1_S mix | all match with `--kv f64`; the f16 cache parts on 1 to 3 prompts (these files are near noise: llama.cpp's own greedy tokens leave the reference at the first token) |
 | SmolLM3 3B | `smollm3` | Q4_K_M | 16 equal; 3 then a near tie (0.035); chat equal |
 | Ministral 3 3B Instruct 2512 | `mistral3` | Q4_K_M | 16 equal on both; chat equal |
 | AFM 4.5B | `arcee` | Q2_K mix | 2 equal, then a near tie (0.096); apart at once on the other (0.05, flat logits); a tiny YaRN x20 `arcee` file equals llama.cpp; chat equal |
@@ -588,7 +610,7 @@ converted from Hugging Face with llama.cpp's `convert_hf_to_gguf.py --outtype q8
 | Gemma 4 E2B it (unsloth/gemma-4-E2B-it-GGUF) | `gemma4` | Q4_K_M | cloud x86-64 | all match; ids equal llama.cpp's; 32 tokens equal on "def fibonacci(n):" and to the end token on the other; on a chat prompt the reference's top two are 0.0014 apart and llama.cpp's own CPU paths pick differently | 3.9 / 11.1 |
 | Granite SWASH 2B (ibm-granite/granite-swash-2b, converted) | `granite_swa` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on both prompts and 24 on a 250-token prompt (past the 128 window) | 4.2 / 9.0 |
 
-### LFM3, Spark-X 2.5, Maincoder, PaddleOCR-VL, K2-Horizon, PLaMo 3, Domyn-Edge, Limite
+### LFM3, Spark-X 2.5, Maincoder, PaddleOCR-VL, K2-Horizon, PLaMo 3, Domyn-Edge, Limite, HRM-Text, DeepSeek-OCR, ZAYA1
 
 Each against `tools/ref/gguf_ref.py` (`tools/check.py`, "all match" with `--kv f64` and the
 default cache, the ids equal llama.cpp's), and the first 32 greedy tokens of "The capital of
@@ -607,6 +629,9 @@ a tiny random one. The windows of LFM3 (256) and Spark-X 2.5 (512) are past thes
 | Domyn-Edge SFT 3.9B | `domynedge` | Q4_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal on both prompts (which it only repeats) and 40 on a chat prompt |
 | Limite 1B base (paradigma-inc) | `limite` | Q4_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal on both prompts |
 | Qwen3.5 0.8B (unsloth, `ssm_beta` and `ssm_alpha` apart) | `qwen35` | Q8_0 | all match; 32 tokens equal on both prompts (it failed to load before: `attn_qkv` of 6144 rows) |
+| HRM-Text 1B (sinimiini's GGUF, its `hrm_text.*` keys renamed to llama.cpp's `hrm_text.hrm.*`, the weights as they are) | `hrm_text` | Q5_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal on both prompts (it only repeats them) and 40 on "Once upon a time"; on a photosynthesis prompt llama.cpp leaves the reference at token 2 (margin 0.0126), ail-llm equals the reference |
+| DeepSeek-OCR (ggml-org) | `deepseek2-ocr` | Q8_0 | all match; tokenizer 60 of 60 texts equal; 32 tokens equal on "The capital of France is", "Once upon a time" and a photosynthesis prompt; on "def fibonacci(n):" each line break is `\r` `\n` in ail-llm and in the reference (margin 0.15 at the first) and one `\n` token in llama.cpp, the code otherwise the same |
+| ZAYA1.5 8B Diffusion (Zyphra's own GGUF, run as the plain decoder llama.cpp makes of it) | `zaya1` | Q4_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal llama.cpp's on "def fibonacci(n):"; elsewhere llama.cpp leaves the reference within the first tokens ("The capital of France is" at a margin of 0.09), and ail-llm equals the reference: the model swings on llama.cpp's 8-bit rounding of the activations, and `--act 8` gives llama.cpp's first tokens on "Once upon a time, in a small village" (", there was a") where both float paths go elsewhere |
 
 ### CPU decode of the newer architectures
 

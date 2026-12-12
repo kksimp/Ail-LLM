@@ -40,6 +40,11 @@ pub struct Config
     ## temperature)` from `final_logit_sigmoid_capping` [scale, shift,
     ## temperature]; empty for none.
     pub sig_cap List[float] = []
+    ## Cache slots of keys and values where they are not one a layer
+    ## (HRM-Text's stack passes, hrm.ail); 0 for `n_layers`.
+    pub kv_slots int = 0
+    ## The hidden state goes to the head with no final norm (HRM-Text).
+    pub no_out_norm bool = false
     ## The output of each layer's attention and MLP times this before it
     ## joins the residual (Granite); 1.0 for none.
     pub residual_scale float = 1.0
@@ -269,6 +274,10 @@ pub struct Model
     ## Limite's value embeddings, XSA, gates, residual scales and MUDD
     ## (limite.ail), else `none`.
     lim Lim? = none
+    ## HRM-Text's stacks and cycles (hrm.ail), else `none`.
+    hrm Hrm? = none
+    ## ZAYA1's convolved attention and routers (zaya.ail), else `none`.
+    zaya Zaya? = none
     ## RWKV's layers (rwkv.ail) in place of `layers`, which then only show
     ## its matrices to the options; `none` for other models.
     rwkv Rwkv? = none
@@ -358,7 +367,10 @@ pub struct Cache
 
 pub fn new_cache(m Model) Cache
     Cache(
-        kv: [List[ref KvBlock]() for _a in 0..m.cfg.n_layers],
+        kv: [
+            List[ref KvBlock]()
+            for _a in 0..(if m.cfg.kv_slots > 0 then m.cfg.kv_slots else m.cfg.n_layers)
+        ],
         w: m.cfg.n_kv * m.cfg.hd,
         pos: 0,
         f16: m.kv_f16,
@@ -369,7 +381,7 @@ pub fn new_cache(m Model) Cache
         q6f: m.q6_fast,
         ss: ssm_states(m),
         conv: conv_lists(m),
-        conv_w: m.cfg.dim,
+        conv_w: if m.zaya != none then zy_row(m.cfg) else m.cfg.dim,
         gdn: gdn_states(m),
     )
 
@@ -857,6 +869,8 @@ pub fn set_act8(mut m Model, on bool)
         m.layers[i].gate.act8 = on
         m.layers[i].up.act8 = on
         m.layers[i].down.act8 = on
+        if mo := m.layers[i].moe
+            m.layers[i].moe = moe_set_act8(mo, on)
     m.head.act8 = on
     rwkv_set_act8(mut m, on)
 
@@ -1249,6 +1263,8 @@ fn norm_of(m Model, x List[float], w List[float], b List[float]) List[float]
 
 ## A hidden state through the final norm, for the head.
 pub fn final_norm(m Model, x List[float]) List[float]
+    if m.cfg.no_out_norm
+        return x
     norm_of(m, x, m.norm, m.norm_b)
 
 ## ALiBi's slope of head `h` of `nh` for the largest bias `mb` (llama.cpp's
@@ -1321,8 +1337,8 @@ pub fn arch_plain(m Model) bool
 ## Whether any of `m`'s matrices is in a format without kernels of its own
 ## (`is_dq`): such a model runs on the CPU through the passes.
 fn has_dq(m Model) bool
-    is_dq(m.embed.fmt) or is_dq(m.head.fmt) or m.layers.any(
-        |l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down].any(|q| is_dq(q.fmt)),
+    no_kernel(m.embed.fmt) or no_kernel(m.head.fmt) or m.layers.any(
+        |l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down].any(|q| no_kernel(q.fmt)),
     )
 
 ## Whether the prompt blocks (prefill.ail) run `m`: the plain decoder, or
@@ -2031,6 +2047,10 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         return g4_step(m, g, mut c, tok)
     if lm := m.lim
         return lim_step(m, lm, mut c, tok)
+    if hr := m.hrm
+        return hrm_step(m, hr, mut c, tok)
+    if zy := m.zaya
+        return zy_step(m, zy, mut c, tok)
     if r := m.rwkv
         return rwkv_steps(m, r, mut c, [tok])[0]
     pos := c.pos
@@ -2074,6 +2094,7 @@ pub PASS_STAGES := [
     "swiglu",
     "residual",
     "setup",
+    "experts",
 ]
 
 ## Indexes into `PASS_STAGES`.
@@ -2087,6 +2108,8 @@ ST_ATT := 6
 ST_ACT := 7
 ST_RES := 8
 ST_SETUP := 9
+## A mixture of experts' MLP, all of it (`mlp_tokens`).
+ST_MOE := 10
 
 ## The clock for `lap`: 0 when `ns` is empty (no timing).
 fn clock(ns List[int]) int
@@ -2143,11 +2166,12 @@ fn layer_fwd_multi(
             qgs.push(g1)
     mut work := 0
     for j in 0..nt
-        lc, ls := layer_rot(m, l, at[j], cs[j], sn[j])
-        qk_ready(m, l, mut qs[j], cfg.n_heads, l.qn, lc, ls)
-        qk_ready(m, l, mut ks[j], cfg.n_kv, l.kn, lc, ls)
-        l4_temp(cfg, l, mut qs[j], at[j])
         work += at[j] + 1
+    # Each token's queries and keys normed and rotated, the tokens on the
+    # pool (a wide pass has many: `pass_max`).
+    qks := [qk_token(m, l, qs[j], ks[j], at[j], cs[j], sn[j]) par for j in 0..nt]
+    qs = [p.0 for p in qks]
+    ks = [p.1 for p in qks]
     t = lap(mut ns, ST_ROPE, t)
     # Each stream's tokens at once: a half-precision block is built once for
     # the positions it takes (`kv_push_all`), the same blocks.
@@ -2221,6 +2245,8 @@ fn layer_fwd_multi(
     h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
     t = lap(mut ns, ST_NORM, t)
     dn0 := mlp_tokens(m, l, h2, xs, mut ns)
+    if has_moe(l)
+        t = lap(mut ns, ST_MOE, t)
     dn := [post_norm(m, y, l.post2) for y in dn0]
     t = clock(ns)
     out := [[x2[j][i] + dn[j][i] for i in 0..cfg.dim] for j in 0..nt]
@@ -2320,6 +2346,26 @@ fn gate_up_k(m Model, l Layer, a int, b int, p PackedK) List[PackTok]
         return [PackTok(p: no_part(), gs: [], x: [all[r * nt + j] for r in 0..n]) for j in 0..nt]
     [pack_tok([all[r * nt + j] for r in 0..n], l.down, n) for j in 0..nt]
 
+## Token at `pos`'s queries `q` and keys `k` of layer `l` ready for
+## attention, as `layer_fwd` makes them (`qk_ready`, `l4_temp`).
+fn qk_token(
+    m Model,
+    l Layer,
+    q0 List[float],
+    k0 List[float],
+    pos int,
+    cs List[float],
+    sn List[float],
+)(List[float], List[float])
+    cfg := m.cfg
+    mut q := q0
+    mut k := k0
+    lc, ls := layer_rot(m, l, pos, cs, sn)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
+    l4_temp(cfg, l, mut q, pos)
+    (q, k)
+
 ## Feeds `toks` (1 to `steps_max`) at positions `c.pos..` through one pass
 ## over the weights and returns each token's last hidden state: the numbers
 ## `step_hidden` gives for each in turn.
@@ -2329,7 +2375,8 @@ pub fn steps_hidden(m Model, mut c Cache, toks List[int]) List[List[float]]
 
 ## `steps_hidden` with each stage's time added to `ns` when it is not empty.
 pub fn steps_hidden_ns(m Model, mut c Cache, toks List[int], mut ns List[int]) List[List[float]]
-    requires toks.len() > 0 and toks.len() <= steps_max(m.act8)
+    requires toks.len() > 0
+    assert(toks.len() <= pass_max(m))
     mut caches := [c]
     hs := steps_streams_ns(m, mut caches, [toks], mut ns)
     c = caches[0]
@@ -2396,7 +2443,7 @@ fn streams_pass(
         for s in 0..toks.len()
             hs.extend(rwkv_steps(m, r, mut caches[s], toks[s]))
         return hs
-    if m.q6_fast or is_g3n(m) or is_g4(m) or is_lim(m)
+    if m.q6_fast or is_g3n(m) or is_g4(m) or is_lim(m) or is_hrm(m) or is_zaya(m)
         # The fast Q6_K kernel takes one token (`set_q6_fast`), and so do
         # Gemma 3n and 4 (gemma3n.ail, gemma4.ail): each token alone, the
         # numbers of its step.
@@ -2415,7 +2462,7 @@ fn streams_pass(
             at.push(caches[s].pos + j)
             flat.push(toks[s][j])
     nt := flat.len()
-    assert(nt > 0 and nt <= (if long then REC_PASS else steps_max(m.act8)))
+    assert(nt > 0 and nt <= (if long then REC_PASS else pass_max(m)))
     cs := [[(at[j].to_float() * f).cos() for f in m.inv_freq] for j in 0..nt]
     sn := [[(at[j].to_float() * f).sin() for f in m.inv_freq] for j in 0..nt]
     mut xs := [embed_at(m, flat[j], at[j]) for j in 0..nt]
