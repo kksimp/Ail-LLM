@@ -23,7 +23,8 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             lead=1, shared=1, rope=16, qk_norm=False, probs_b=False, gating=0, norm=None, scale=0.0,
             groups=0, groups_used=0, qkv_fused=False, qkv_bias=False, o_bias=False, att_gate=False,
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
-            head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False)
+            head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
+            no_gate=False, ergo=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -62,6 +63,10 @@ SPECS = {
     # an output gate, post norms, values mixed with the scaled embedding, clamped SwiGLUs.
     "ricursive": dict(layers=5, lead=5, shared=0, qk_norm=True, att_gate=True, post_norms=True, swa=8,
                       vres=True, extra={"embedding_scale": 1.5, "swiglu_clamp": [0.8, 0.0, 1.5, 0.8, 0.0]}),
+    # One dense layer then experts with a shared one, all ReLU-squared with no gate; per-feature
+    # residual scales, post norms (each expert's its own); windows and rotation on three of four.
+    "ergo": dict(qk_norm=True, post_norms=True, probs_b=True, norm=True, scale=2.0, swa=8, no_gate=True,
+                 ergo=True),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -193,8 +198,12 @@ def main():
             t(f"{p}.ffn_norm.weight", dim, one=True)
             if s["norm_bias"]:
                 t(f"{p}.ffn_norm.bias", dim, sd=0.1)
+        if s["ergo"]:
+            t(f"{p}.attn_resid_scale.weight", dim, one=True)
+            t(f"{p}.ffn_resid_scale.weight", dim, one=True)
         if i < s["lead"] or (i + 1) % s["moe_step"] != 0:
-            t(f"{p}.ffn_gate.weight", s["ffn"], dim)
+            if not s["no_gate"]:
+                t(f"{p}.ffn_gate.weight", s["ffn"], dim)
             t(f"{p}.ffn_up.weight", s["ffn"], dim)
             t(f"{p}.ffn_down.weight", dim, s["ffn"])
             continue
@@ -207,7 +216,8 @@ def main():
         if s["latent"]:
             t(f"{p}.ffn_latent_down.weight", ed, dim)
             t(f"{p}.ffn_latent_up.weight", dim, ed)
-        t(f"{p}.ffn_gate_exps.weight", ne, fe, ed)
+        if not s["no_gate"]:
+            t(f"{p}.ffn_gate_exps.weight", ne, fe, ed)
         t(f"{p}.ffn_up_exps.weight", ne, fe, ed)
         t(f"{p}.ffn_down_exps.weight", ne, ed, fe)
         if s["grove"]:
@@ -217,9 +227,14 @@ def main():
             t(f"{p}.ffn_down_chexps.weight", nc, dim, fc)
         if s["shared"]:
             fs = s["ffn_sh"] * s["shared"]
-            t(f"{p}.ffn_gate_shexp.weight", fs, dim)
+            if not s["no_gate"]:
+                t(f"{p}.ffn_gate_shexp.weight", fs, dim)
             t(f"{p}.ffn_up_shexp.weight", fs, dim)
             t(f"{p}.ffn_down_shexp.weight", dim, fs)
+        if s["ergo"]:
+            t(f"{p}.ffn_post_exp_norm.weight", ne, dim, one=True)
+            if s["shared"]:
+                t(f"{p}.ffn_post_shexp_norm.weight", dim, one=True)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
