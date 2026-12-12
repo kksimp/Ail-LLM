@@ -636,8 +636,8 @@ Q6_K, IQ4_XS, TQ1_0 and TQ2_0, Q8_0 blocks of 32 (a half-precision scale) for Q4
 Q5_0, Q5_1, Q8_0, IQ4_NL and MXFP4, half or bfloat16 values for F16 and BF16 weights, F32
 as it is (`llama_input`, src/llm/llround.ail, the rounding `embed` uses). The products on
 those inputs stay exact. It is for comparing with llama.cpp where its tokens leave the
-reference's because of that rounding: Baichuan 2 7B Q2_K then gives llama.cpp's tokens
-([ARCHITECTURES.md](ARCHITECTURES.md), Decoders). It does not take llama.cpp's other
+reference's because of that rounding: on Baichuan 2 and XVERSE 7B Q2_K it gives llama.cpp's
+tokens up to llama.cpp's own near ties ([ARCHITECTURES.md](ARCHITECTURES.md), Decoders). It does not take llama.cpp's other
 roundings (the half-precision query of its flash attention, single precision elsewhere) or
 its order of sums, so where llama.cpp's own CPU paths part (repacked weights or not) this
 mode may part too. MLX models and the GPU options keep their inputs as they are.
