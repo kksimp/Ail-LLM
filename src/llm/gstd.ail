@@ -563,6 +563,162 @@ fn sdev_draft(m Model, dt DTok, sd SDev, toks List[int], pos0 int) List[int] ! F
             return Fail(msg: "the device's argmax {r} is out of range")
     picks
 
+## `AIL_LLM_GPU_TREE`: lookup drafts with two candidates checked as one
+## token tree (`Prefiller.run_tree`, std.gpu.51) in the half-precision float
+## mode (`stdh`; `tree_ok`), which turns the float forms' drafts on as
+## `AIL_LLM_GPU_FLOAT_DRAFT=1` does. `1`: the chooser adds the second
+## candidate's tokens where they raise the tokens a second
+## (`DraftPol.branch_size`); `force` (testing only): wherever there is a
+## second candidate, as long as the first. Unset or anything else: 0, none.
+fn std_tree_mode() int
+    v := env.get("AIL_LLM_GPU_TREE") else ""
+    if v == "force"
+        return 2
+    if v == "1" then 1 else 0
+
+## Whether the float forms draft: `AIL_LLM_GPU_FLOAT_DRAFT=1` or a tree mode.
+fn std_float_drafts() bool
+    std_float_draft() or std_tree_mode() > 0
+
+## Whether a tree of `ntok` tokens at `pos0 ..` can be checked in one pass:
+## the batched pass's `tree_ok` (half-precision activations, positions inside
+## the cache, no model options). Where the CPU twin or a lone decoder stands
+## in, every branch is stepped on its own (`sdev_tree`), in `stdh` only, as
+## on the device.
+fn sdev_tree_ok(sd SDev, pos0 int, ntok int) bool
+    if ntok > STD_BATCH
+        return false
+    if pf := sd.pf
+        return pf.tree_ok(pos0, ntok)
+    sd.planes < 0 and sd.sim == none
+
+## A tree pass: the tokens `toks` (node 0 the chosen token, at `pos0`; each
+## node's parent in `up`, -1 for node 0, a parent before its children, as
+## `tree_of` makes them) in one `Prefiller.run_tree`: the token the model
+## chooses after each node, the node at `pos0` plus its depth and attending
+## to the cache and its ancestors (std.gpu.51; within the float mode's error
+## of stepping its branch). The cache slots `pos0 ..` then hold every node:
+## `sdev_keep` puts the chosen branch in place. With no batched pass (the CPU
+## twin standing in) each node's branch is stepped from `pos0`, so the picks
+## are those of steps.
+fn sdev_tree(m Model, dt DTok, sd SDev, toks List[int], up List[int], pos0 int) List[int] ! Fail
+    requires toks.len() >= 1 and toks.len() == up.len()
+    if not sdev_tree_ok(sd, pos0, toks.len())
+        return Fail(msg: "a tree of {toks.len()} tokens at {pos0} does not fit the batched pass")
+    vocab := m.head.rows
+    mut picks := List[int]()
+    if pf0 := sd.pf
+        mut pf := pf0
+        depth := tree_depths(up)
+        xs := [std_embed(m, toks[i], pos0 + depth[i]) for i in 0..toks.len()]
+        got := pf.run_tree(xs, pos0, up) else err
+            return gerr(err)
+        picks = got
+    else
+        for i in 0..toks.len()
+            path := tree_path(up, i)
+            # The twin's cache holds node i - 1's branch: a child of it takes one
+            # step, any other node its branch again from `pos0`.
+            from := if i > 0 and up[i] == i - 1 then path.len() - 1 else 0
+            mut o := TokOut(logits: [], tok: -1, t: no_times())
+            for j in from..path.len()
+                o = sdev_token(m, dt, sd, toks[path[j]], pos0 + j, if j + 1 == path.len() then 1 else 0)?
+            picks.push(o.tok)
+    if picks.len() != toks.len()
+        return Fail(msg: "the tree pass gave {picks.len()} tokens for {toks.len()}")
+    for r in picks
+        if r < 0 or r >= vocab
+            return Fail(msg: "the device's argmax {r} is out of range")
+    picks
+
+## After `sdev_tree` at `pos0`: the chosen branch `path` (node indices from 0,
+## `tree_walk`) moved into the cache slots `pos0 ..` (`Prefiller.keep`; free
+## when it is nodes `0, 1, ..` already). The twin standing in steps the branch
+## again.
+fn sdev_keep(m Model, dt DTok, sd SDev, toks List[int], path List[int], pos0 int) ! Fail
+    if pf0 := sd.pf
+        mut pf := pf0
+        pf.keep(pos0, path) else err
+            return gerr(err)
+        return
+    for j in 0..path.len()
+        _ := sdev_token(m, dt, sd, toks[path[j]], pos0 + j, 0)?
+
+## What a tree pass chose: the branch (`tree_walk`), now in the cache, and
+## the tokens known to come next.
+struct TreeOut
+    path List[int]
+    got List[int]
+
+## A tree pass (`sdev_tree`), its walk (`tree_walk`) and the chosen branch
+## kept (`sdev_keep`).
+fn sdev_tree_keep(m Model, dt DTok, sd SDev, toks List[int], up List[int], pos0 int) TreeOut ! Fail
+    picks := sdev_tree(m, dt, sd, toks, up, pos0)?
+    path, got := tree_walk(toks, up, picks)
+    sdev_keep(m, dt, sd, toks, path, pos0)?
+    TreeOut(path: path, got: got)
+
+## The depth of every node of a tree given by its parents (`tree_of`).
+fn tree_depths(up List[int]) List[int]
+    mut d := List[int]()
+    for i in 0..up.len()
+        d.push(if up[i] < 0 then 0 else d[up[i]] + 1)
+    d
+
+## The nodes from the root to node `i`, root first.
+fn tree_path(up List[int], i int) List[int]
+    mut p := List[int]()
+    mut at := i
+    while at >= 0
+        p.push(at)
+        at = up[at]
+    p.reverse()
+    p
+
+## The token tree of the drafts `ds` behind the token `root` (node 0): each
+## draft a path from the root, a prefix drafts share made once. For each node
+## its token and its parent (-1 for the root); a parent comes before its
+## children, and the first draft's nodes are `1..` in order (so when its
+## branch is chosen `keep` moves nothing).
+fn tree_of(root int, ds List[List[int]])(List[int], List[int])
+    mut toks := [root]
+    mut up := [-1]
+    for d in ds
+        mut at := 0
+        for t in d
+            mut nx := -1
+            for i in at + 1..toks.len()
+                if up[i] == at and toks[i] == t
+                    nx = i
+                    break
+            if nx < 0
+                toks.push(t)
+                up.push(at)
+                nx = toks.len() - 1
+            at = nx
+    (toks, up)
+
+## What a tree pass's `picks` (the model's token after each node) choose: from
+## node 0, the child of the node reached that holds the model's pick, while
+## there is one. Returns the branch (node indices, 0 first) and the tokens
+## known to come next (the pick after each of its nodes), which are those of
+## stepping the branch a token at a time.
+fn tree_walk(toks List[int], up List[int], picks List[int])(List[int], List[int])
+    mut path := [0]
+    mut got := [picks[0]]
+    mut node := 0
+    while true
+        mut child := -1
+        for i in node + 1..toks.len()
+            if child < 0 and up[i] == node and toks[i] == picks[node]
+                child = i
+        if child < 0
+            break
+        node = child
+        path.push(node)
+        got.push(picks[node])
+    (path, got)
+
 ## Drafted tokens a draft pass may carry behind the chosen one.
 STD_DRAFT_MAX := 15
 
@@ -590,6 +746,15 @@ struct DraftPol
     ## timed (0: not yet): batches are not linear in their size (AIL's
     ## matrix-unit product starts at 4 tokens).
     cost List[float]
+    ## Trees (`AIL_LLM_GPU_TREE`): the mode (`std_tree_mode`); passes where a
+    ## second candidate was there and those where its first token was the
+    ## model's choice; tree passes run (the first not timed: it pays for the
+    ## tree attention's pipeline) and the time of one by its drafted nodes.
+    tree int
+    b_tried int
+    b_hit int
+    tpasses int
+    tcost List[float]
 
 fn new_draft_pol() DraftPol
     f := (env.get("AIL_LLM_GPU_DRAFT") else "").to_int() else -1
@@ -602,7 +767,90 @@ fn new_draft_pol() DraftPol
         passes: 0,
         skipped: 0,
         cost: [0.0 for _ in 0..STD_DRAFT_MAX + 1],
+        tree: std_tree_mode(),
+        b_tried: 0,
+        b_hit: 0,
+        tpasses: 0,
+        tcost: [0.0 for _ in 0..2 * STD_DRAFT_MAX + 1],
     )
+
+## The prior chance that a second candidate's first token is the model's
+## choice, as `BRANCH_PRIOR_HIT` of `BRANCH_PRIOR_TRIED`: the record soon
+## decides.
+BRANCH_PRIOR_HIT := 1
+BRANCH_PRIOR_TRIED := 5
+
+## How many of a second candidate's first `avail` tokens to check beside a
+## draft of `k` (`size`), as a tree in the same pass: the count with the most
+## expected tokens a second, when that beats the draft alone. The draft
+## yields `1 + p + .. + p^k` tokens; the branch, taken only when the model
+## refuses the draft's first token for the branch's, adds
+## `q (1 + p + .. + p^(j-1))`, `q` the branch record's chance, for a pass of
+## `k + j` drafted tokens (a tree of that size already timed costs what it
+## took, else a pass of that size, else the linear estimate). `force` (2):
+## all of them up to `k`. 0 with trees off.
+fn DraftPol.branch_size(self, k int, avail int) int
+    if self.tree == 0 or k <= 0 or avail <= 0
+        return 0
+    top := avail.min(STD_DRAFT_MAX)
+    if self.tree >= 2
+        return top.min(k)
+    if self.step_ns <= 0.0 or self.more_ns <= 0.0
+        return 0
+    p := (self.hit + 2).to_float() / (self.tried + 3).to_float()
+    q := (self.b_hit + BRANCH_PRIOR_HIT).to_float() / (self.b_tried + BRANCH_PRIOR_TRIED).to_float()
+    mut e := 1.0
+    mut pk := 1.0
+    for _ in 0..k
+        pk *= p
+        e += pk
+    mut best := 0
+    mut rate := e / self.tree_cost(k)
+    mut qk := q
+    for j in 1..top + 1
+        if j > 1
+            qk *= p
+        e += qk
+        r := e / self.tree_cost(k + j)
+        if r > rate
+            rate = r
+            best = j
+    best
+
+## The time of a pass of `n` drafted tokens as a tree: measured for trees,
+## else for chains (`cost`), else the linear estimate.
+fn DraftPol.tree_cost(self, n int) float
+    if n < self.tcost.len() and self.tcost[n] > 0.0
+        return self.tcost[n]
+    if n < self.cost.len() and self.cost[n] > 0.0
+        return self.cost[n]
+    self.step_ns + self.more_ns * n.to_float()
+
+## Where a second candidate was there, whether its first token was the
+## model's choice (whether it was checked or not).
+fn DraftPol.note_branch(mut self, took bool)
+    self.b_tried += 1
+    if took
+        self.b_hit += 1
+
+## A tree pass of a draft of `k` and a branch of `j` took `ns`; the model
+## chose `a` drafted tokens, on the branch when `on_branch`. The draft's
+## record counts its first token refused when the branch was taken, and the
+## branch's later tokens as drafted ones (`p`).
+fn DraftPol.note_tree(mut self, k int, j int, a int, on_branch bool, ns int)
+    if on_branch
+        self.tried += 1 + a.min(j - 1)
+        self.hit += a - 1
+    else
+        self.tried += (a + 1).min(k)
+        self.hit += a
+    self.tpasses += 1
+    if self.tpasses == 1
+        return
+    n := k + j
+    if n < self.tcost.len()
+        self.tcost[n] = if self.tcost[n]
+            <= 0.0 then ns.to_float() else 0.75 * self.tcost[n] + 0.25 * ns.to_float()
 
 ## The number of drafted tokens (0 to `avail`) with the most expected tokens
 ## a second: a pass with k drafted tokens costs a step and `more_ns` for each
@@ -844,7 +1092,9 @@ fn use_std_token(mut m Model, name str, planes int, ctx int) str
         return "--gpu-token {name}: {chk.bad}; decoding stays on the CPU's exact path"
     span := std_check_span(chk.n)
     m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: ctx)
-    fd := if std_float_draft() and not std_prefill_off()
+    fd := if std_tree_mode() > 0 and not std_prefill_off()
+        "drafts checked by a batched pass, a second candidate beside them as a tree where `tree_ok` holds (AIL_LLM_GPU_TREE)"
+    elif std_float_draft() and not std_prefill_off()
         "drafts checked by a batched pass (AIL_LLM_GPU_FLOAT_DRAFT=1)"
     else
         "no drafts"
@@ -1179,3 +1429,124 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
     u := unperm(v, 3, 8, 0)
     for r in 0..24
         assert_eq(u[r], v[hf_row(r, 8)])
+
+@test fn tree_of_shares_prefixes()
+    toks, up := tree_of(9, [[1, 2, 3], [1, 4], [5, 6]])
+    assert_eq(toks, [9, 1, 2, 3, 4, 5, 6])
+    assert_eq(up, [-1, 0, 1, 2, 1, 0, 5])
+    assert_eq(tree_depths(up), [0, 1, 2, 3, 2, 1, 2])
+    assert_eq(tree_path(up, 4), [0, 1, 4])
+    assert_eq(tree_path(up, 0), [0])
+
+## A made-up greedy model over 6 tokens: the token after the context `ctx`.
+fn oracle_next(ctx List[int]) int
+    mut h := 7
+    for t in ctx[(ctx.len() - 3).max(0)..]
+        h = (h * 31 + t * 17 + 3) % 1009
+    h % 6
+
+## A tree pass's walk gives the tokens of stepping the chosen branch a token at
+## a time: on made-up trees (two drafts behind the chosen token, from a model
+## of 6 tokens) the walk's tokens are the greedy tokens, its branch is in the
+## tree, and no branch of the tree matches more of them.
+@test fn tree_walk_is_stepping_the_branch()
+    mut seed := 12345
+    for _case in 0..300
+        mut ctx := List[int]()
+        for _ in 0..5
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            ctx.push(seed / 65536 % 6)
+        root := oracle_next(ctx)
+        mut ds := List[List[int]]()
+        for _ in 0..2
+            mut d := List[int]()
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            n := 1 + seed / 65536 % 6
+            for _ in 0..n
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                d.push(seed / 65536 % 6)
+            ds.push(d)
+        toks, up := tree_of(root, ds)
+        # The model's pick after each node, from its branch alone.
+        mut picks := List[int]()
+        for i in 0..toks.len()
+            picks.push(oracle_next(ctx.concat([toks[p] for p in tree_path(up, i)])))
+        path, got := tree_walk(toks, up, picks)
+        # Stepping: the greedy tokens after the chosen token.
+        mut seq := ctx.concat([root])
+        mut greedy := List[int]()
+        for _ in 0..got.len()
+            g := oracle_next(seq)
+            greedy.push(g)
+            seq.push(g)
+        assert_eq(got, greedy)
+        assert_eq(path[0], 0)
+        for k in 1..path.len()
+            assert_eq(up[path[k]], path[k - 1])
+            assert_eq(toks[path[k]], got[k - 1])
+        # The longest run of the greedy tokens any draft holds.
+        mut best := 0
+        for d in ds
+            mut a := 0
+            mut s2 := ctx.concat([root])
+            while a < d.len() and d[a] == oracle_next(s2)
+                s2.push(d[a])
+                a += 1
+            best = best.max(a)
+        assert_eq(path.len() - 1, best)
+
+@test fn branch_sizes()
+    mut p := new_draft_pol()
+    p.fixed = -1
+    p.tree = 1
+    # Trees off, or nothing to add to: none.
+    mut off := new_draft_pol()
+    off.tree = 0
+    assert_eq(off.branch_size(4, 4), 0)
+    assert_eq(p.branch_size(0, 4), 0)
+    # Nothing timed yet: none.
+    assert_eq(p.branch_size(4, 4), 0)
+    # M2 today: a step 10.4 ms, a pass of 2 to 8 tokens about 33 ms. A draft
+    # that holds half the time is not worth a pass, so there is no tree; a
+    # pass's size costs next to nothing, so beside a draft that is (one that
+    # holds 95% of the time) a branch chosen a third of the time is added.
+    p.note_step(10400000)
+    p.note_pass(4, 0, 33000000)
+    for k in 1..9
+        p.cost[k] = 33000000.0 + 175000.0 * k.to_float()
+    p.more_ns = 3000000.0
+    p.tried = 100
+    p.hit = 50
+    p.b_tried = 30
+    p.b_hit = 10
+    assert_eq(p.size(4), 0)
+    p.hit = 95
+    assert_eq(p.size(4), 4)
+    assert_eq(p.branch_size(4, 4), 4)
+    # Where every drafted token costs a share of a step (0.4 here), a branch
+    # chosen a third of the time does not pay beside a draft that holds.
+    for k in 1..9
+        p.cost[k] = 10400000.0 * (1.0 + 0.4 * k.to_float())
+    assert_eq(p.branch_size(4, 4), 0)
+    # Cheap passes: a step and a little.
+    for k in 1..9
+        p.cost[k] = 11000000.0 + 250000.0 * k.to_float()
+    assert(p.branch_size(4, 4) > 0)
+    # A branch that is never the model's choice: none.
+    p.b_tried = 200
+    p.b_hit = 0
+    assert_eq(p.branch_size(4, 4), 0)
+    # `force`: as long as the draft, within the room.
+    mut f := new_draft_pol()
+    f.tree = 2
+    assert_eq(f.branch_size(4, 6), 4)
+    assert_eq(f.branch_size(4, 2), 2)
+    # The tree's own times, once measured, decide.
+    p.b_tried = 30
+    p.b_hit = 10
+    p.note_tree(4, 4, 1, true, 30000000)
+    p.note_tree(4, 4, 1, true, 30000000)
+    assert_eq(p.tcost[8], 30000000.0)
+    for n in 5..8
+        p.tcost[n] = 30000000.0
+    assert_eq(p.branch_size(4, 4), 0)
