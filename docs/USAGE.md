@@ -722,8 +722,8 @@ weights are read in place from the mapped file. What is there:
   the common `Q4_K_M`, `Q5_K_M`, `Q3_K_M` and `Q2_K` files run, read in place.
 - One token's **Q4_K and Q6_K** rows go through AIL's fused `rows_q4_k` and `rows_q6_k`
   (the sums and the fold in one call, four rows a kernel; three raw digit planes or one
-  `--act 8` plane) where `bytes.rows_fused()` is true (x86-64 with AVX-VNNI, ARM64 with
-  `sdot`); `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so the
+  `--act 8` plane) on every x86-64 (AVX-VNNI, else AVX2: AIL ADR 1542) and ARM64 (`sdot`),
+  whatever `bytes.rows_fused()` (the MLX kernels') says; `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so the
   bits are the same either way. Prompt blocks and passes of several tokens go through the
   same calls with the tokens in lanes (the fold in token lanes): Q6_K in both modes, and
   Q4_K with `--act 8`.
