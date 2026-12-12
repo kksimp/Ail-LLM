@@ -305,7 +305,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4, "mimo2": 0}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
@@ -393,6 +393,8 @@ class GModel(Model):
         swa = g("attention.sliding_window", {"gemma2": 4096, "exaone-moe": 128}.get(arch, 0)) if arch in SWA_PATTERN else 0
         self.l4 = arch == "llama4"
         self.softplus_gate = arch == "laguna"
+        # MiMo-V2: values narrower than the keys, and the attention's output scaled.
+        self.v_scale = g("attention.value_scale", 1.0) or 1.0
         if self.l4:
             # Chunks of 8192 unless the file sets a window of 0; the 128-expert model
             # has no norm of its rotated heads.
@@ -769,7 +771,7 @@ class GModel(Model):
             "gstride": 2 * ffn if fused else ffn, "uoff": ffn if fused else 0,
             "gating": gating,
             "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3", "smallthinker", "ernie4_5-moe",
-                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear", "maion-coder")
+                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear", "maion-coder", "mimo2")
             or bool(g("expert_weights_norm", arch == "mellum")),
             "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker" or f"{p}.ffn_latent_down.weight" in t,
             "groups": g("expert_group_count", 0), "groups_used": g("expert_group_used_count", 0),
@@ -1159,7 +1161,7 @@ class GModel(Model):
                         q, qgate = qg[:, 0].reshape(-1), qg[:, 1].reshape(-1)
                     k = clip(L["k_proj"] @ h + L["k_proj.b"])
                     hv = h if L["vres"] is None else self.x0 + (h - self.x0) * L["vres"]
-                    v = clip(L["v_proj"] @ hv + L["v_proj.b"]).reshape(nkv, self.hd)
+                    v = clip(L["v_proj"] @ hv + L["v_proj.b"]).reshape(nkv, -1)
                 q = q.reshape(nh, self.hd) if self.qk_after else q
                 k = k.reshape(nkv, self.hd) if self.qk_after else k
                 inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
@@ -1199,7 +1201,7 @@ class GModel(Model):
                 if self.swa[i] and self.l4:
                     start = pos // self.swa[i] * self.swa[i]  # Llama 4's chunks
                 rep = nh // nkv
-                out = np.empty((nh, self.hd))
+                out = np.empty((nh, V.shape[2]))
                 for hh in range(nh):
                     kv = hh // rep
                     sc = K[start:, kv, :] @ q[hh] * self.scale
@@ -1222,7 +1224,7 @@ class GModel(Model):
                 if self.spark:
                     # Muse Spark: each head RMS-normed without a weight.
                     out = np.stack([self.rms(r, 1.0) for r in out])
-                att = out.reshape(-1)
+                att = out.reshape(-1) * self.v_scale
                 if L["sub1"] is not None:
                     att = self.rms(att, L["sub1"])
                 if L["att_gate"] is not None:

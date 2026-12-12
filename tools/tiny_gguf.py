@@ -26,7 +26,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
             no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False, heads_arr=None,
-            gate_heads=False)
+            gate_heads=False, kv_arr=None, hd_v=0)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -103,6 +103,13 @@ SPECS = {
                           "rope.scaling.type": "yarn", "rope.scaling.factor": 4.0,
                           "rope.scaling.original_context_length": 64, "rope.scaling.yarn_attn_factor": 1.0,
                           "rope.scaling.yarn_beta_fast": 32.0, "rope.scaling.yarn_beta_slow": 1.0}),
+    # MiMo-V2: KV heads a layer (1 on the full layers, 2 on the window ones), keys of 24 with 8
+    # rotating and values of 16, sinks, a value scale, window 8 by its own base on four of five
+    # (the file's pattern), one dense layer then 8 sigmoid-routed experts with a selection bias.
+    "mimo2": dict(layers=6, shared=0, kv=2, kv_arr=[1, 2, 2, 2, 2, 1], hd=24, hd_v=16, rope=8, sinks=True,
+                  probs_b=True, gating=2, swa=8,
+                  extra={"attention.sliding_window_pattern": [0, 1, 1, 1, 1, 0], "rope.freq_base_swa": 500.0,
+                         "attention.value_scale": 0.707}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -140,8 +147,12 @@ def main():
         nkv = 1
     else:
         k("attention.key_length", hd)
-        k("attention.value_length", hd)
-    k("attention.head_count_kv", nkv)
+        k("attention.value_length", s["hd_v"] or hd)
+    if s["kv_arr"]:
+        w.add_key_value(f"{arch}.attention.head_count_kv", s["kv_arr"], gguf.GGUFValueType.ARRAY,
+                        sub_type=gguf.GGUFValueType.UINT32)
+    else:
+        k("attention.head_count_kv", nkv)
     if "attention.layer_norm_epsilon" not in s["extra"]:
         k("attention.layer_norm_rms_epsilon", 1e-6)
     if "rope.freq_base" not in s["extra"]:
@@ -193,11 +204,13 @@ def main():
     t("output.weight", vocab, dim, sd=0.6)
     if s["head_bias"]:
         t("output.bias", vocab, sd=0.5)
-    nk = nkv * hd
     for i in range(nl):
         p = f"blk.{i}"
         nhi = s["heads_arr"][i] if s["heads_arr"] else nh
         nq = nhi * hd
+        nkvi = s["kv_arr"][i] if s["kv_arr"] else nkv
+        nk = nkvi * hd
+        nv = nkvi * (s["hd_v"] or hd)
         t(f"{p}.attn_norm.weight", dim, one=True)
         if s["norm_bias"]:
             t(f"{p}.attn_norm.bias", dim, sd=0.1)
@@ -214,12 +227,12 @@ def main():
         else:
             t(f"{p}.attn_q.weight", nq, dim)
             t(f"{p}.attn_k.weight", nk, dim)
-            t(f"{p}.attn_v.weight", nk, dim)
+            t(f"{p}.attn_v.weight", nv, dim)
             if s["qkv_bias"]:
                 t(f"{p}.attn_q.bias", nq, sd=0.2)
                 t(f"{p}.attn_k.bias", nk, sd=0.2)
-                t(f"{p}.attn_v.bias", nk, sd=0.2)
-        t(f"{p}.attn_output.weight", dim, nq)
+                t(f"{p}.attn_v.bias", nv, sd=0.2)
+        t(f"{p}.attn_output.weight", dim, nhi * (s["hd_v"] or hd))
         if s["o_bias"]:
             t(f"{p}.attn_output.bias", dim, sd=0.2)
         if s["qk_norm"]:
