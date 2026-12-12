@@ -14,6 +14,7 @@
 #   ./run.sh kvcheck [MODEL_DIR] [-n N] [--variants kf16,g16,head,g32,g8,chan] [--long 4096,16384]  --kv i8 forms against f16
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
+#   ./run.sh prefixcheck [MODEL...]          prefix files (recurrent states too) against fresh runs
 #   ./run.sh q6check MODEL.gguf [-n N]     --act 8 --q6 fast against --act 8: greedy tokens, first difference
 #   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
 #   ./run.sh chat                          the chat window (std.app; builds the app host on first use)
@@ -159,6 +160,11 @@ case "$cmd" in
         build
         shift
         exec python3 tools/samebits.py "$exe" "$@"
+        ;;
+    prefixcheck)
+        build
+        shift
+        exec python3 tools/prefixcheck.py "$exe" "$@"
         ;;
     replay)
         # The f32 token's plan and a prompt block's plan of every form (src/llm/gtok.ail) against its CPU reference, through AIL's
