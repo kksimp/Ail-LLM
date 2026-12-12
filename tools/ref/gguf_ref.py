@@ -310,8 +310,8 @@ LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
 RELU_SQR = {"arcee", "nemotron", "plm", "jais2", "ergo"}
-MROPE_ARCHS = {"qwen2vl", "qwen3vl", "hunyuan_vl", "qwen35", "paddleocr"}
-IMROPE_ARCHS = {"qwen3vl", "qwen35"}
+MROPE_ARCHS = {"qwen2vl", "qwen3vl", "qwen3vlmoe", "hunyuan_vl", "qwen35", "qwen35moe", "paddleocr"}
+IMROPE_ARCHS = {"qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe"}
 
 
 def mrope_rotates(secs, imrope, half):
@@ -564,7 +564,7 @@ class GModel(Model):
                 L[ours + ".b"] = get(bias) if bias in t else 0.0
             L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
             n2 = "ffn_norm" if f"blk.{i}.ffn_norm.weight" in t else (
-                "post_attention_norm" if arch in ("seed_oss", "glm4moe", "qwen3next", "qwen35") else "attn_norm_2")
+                "post_attention_norm" if arch in ("seed_oss", "glm4moe", "qwen3next", "qwen35", "qwen35moe") else "attn_norm_2")
             if f"blk.{i}.attn_output_norm.weight" in t:
                 n2 = "attn_output_norm"  # DBRX
             oss = arch in ("gpt-oss", "openai-moe")
@@ -630,7 +630,7 @@ class GModel(Model):
             # unsloth's Qwen 3.5 files keep ssm_beta and ssm_alpha apart: the halves of ssm_beta_alpha.
             apart = f"blk.{i}.ssm_alpha.weight" in t and f"blk.{i}.ssm_beta_alpha.weight" not in t
             tiled = f"blk.{i}.ssm_beta_alpha.weight" in t or apart
-            L["qgate"] = arch in ("qwen3next", "qwen35") and f"blk.{i}.ssm_ba.weight" not in t and not tiled
+            L["qgate"] = arch in ("qwen3next", "qwen35", "qwen35moe") and f"blk.{i}.ssm_ba.weight" not in t and not tiled
             if f"blk.{i}.ssm_ba.weight" in t or tiled:
                 p = f"blk.{i}"
                 hk, nk, nv = g("ssm.state_size"), g("ssm.group_count"), g("ssm.time_step_rank")
@@ -764,7 +764,7 @@ class GModel(Model):
             gating = 3
         if arch == "llama4":
             gating = 2
-        if arch in ("deepseek", "ernie4_5-moe", "bailingmoe", "hunyuan-moe", "phimoe", "dbrx", "grovemoe"):
+        if arch in ("deepseek", "ernie4_5-moe", "bailingmoe", "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "qwen35moe", "qwen3vlmoe"):
             gating = 1
         M = {
             "n": n, "used": used, "ffn": ffn, "data": data,
@@ -776,7 +776,7 @@ class GModel(Model):
             "gstride": 2 * ffn if fused else ffn, "uoff": ffn if fused else 0,
             "gating": gating,
             "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3", "smallthinker", "ernie4_5-moe",
-                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear", "maion-coder", "mimo2")
+                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear", "maion-coder", "mimo2", "qwen35moe", "qwen3vlmoe")
             or bool(g("expert_weights_norm", arch == "mellum")),
             "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker" or f"{p}.ffn_latent_down.weight" in t,
             "groups": g("expert_group_count", 0), "groups_used": g("expert_group_used_count", 0),

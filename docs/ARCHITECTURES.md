@@ -49,7 +49,10 @@ their GGUF without the mmproj file: llama.cpp gives a text token the M-RoPE posi
 rotation does (`mrope_rotates` in `src/llm/gguf_model.ail`). Qwen 3.5 (`qwen35`) is Qwen3-Next's
 hybrid with a dense MLP (`src/llm/gdn.ail`): fused `attn_qkv_gate`, `ssm_beta_alpha` (or `ssm_beta` and
 `ssm_alpha` apart, as unsloth's files keep them: `Gdn.alpha`), and value
-head h reading key head h mod the key heads, as ggml's `gated_delta_net` broadcasts. Gemma 3n
+head h reading key head h mod the key heads, as ggml's `gated_delta_net` broadcasts. Qwen 3.5
+MoE (`qwen35moe`) is the same hybrid with Qwen3-Next's experts (softmax routing, always
+normalized) and its shared expert behind a sigmoid gate; Qwen3-VL MoE (`qwen3vlmoe`) is Qwen3-VL's
+text model with Qwen3's experts, normalized whatever the file says. Gemma 3n
 (`src/llm/gemma3n.ail`) runs its AltUp streams, LAuReL, per-layer inputs, activation sparsity
 and shared keys and values one token at a time; Gemma 4's dense files (`src/llm/gemma4.ail`)
 their heads of two widths, per-layer inputs and shared keys and values, with its tokenizer
@@ -264,9 +267,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (126)
+## Runs (128)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -299,9 +302,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `plamo2`, `nemotron_h`, `nemotron_h_moe`
 
-## Mixture of experts, not yet (17)
+## Mixture of experts, not yet (15)
 
-`grok`, `clover_moe`, `qwen3vlmoe`, `qwen35moe`, `cohere2moe`, `arctic`, `deepseek32`, `deepseek4`, `deepseek41`, `llada-moe`, `minimax-01`, `minimax-m2`, `minimax-m3`, `mistral4`, `mistral-large4`, `kimi-k3`, `kimi-k31`
+`grok`, `clover_moe`, `cohere2moe`, `arctic`, `deepseek32`, `deepseek4`, `deepseek41`, `llada-moe`, `minimax-01`, `minimax-m2`, `minimax-m3`, `mistral4`, `mistral-large4`, `kimi-k3`, `kimi-k31`
 
 ## Speech and audio models (8)
 
@@ -780,6 +783,9 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | tiny random (MiMo-V2 Flash's IQ2_XXS file is 109 GB; `tools/tiny_gguf.py mimo2`: 6 layers of 64, 4 query heads with 1 KV head on the full layers and 2 on the window ones, keys of 24 (8 rotating) and values of 16, sinks, value scale 0.707, window 8 by its own base on four of six, one dense layer then 8 experts, Qwen2.5's tokenizer) | `mimo2` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window) |
 | tiny random (Step-3.5-Flash's files are 119 GB and up, a pruned IQ1_S 23 GB; `tools/tiny_gguf.py step35`: 6 layers of 64, 4 query heads on the full layers and 6 on the window ones, 2 KV heads of 16, window 8 by the file's pattern, the full layers turning 8 features with `rope_freqs` factors and the window ones 16 by their own base, q and k norms, a sigmoid gate a head, one dense layer then 8 experts and a shared one, SwiGLU limits 0.5 and 0.4 on the last layers, Qwen2.5's tokenizer) | `step35` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window); without the limits the tokens change |
 | tiny random (Hy3's files are 64 GB and up; `tools/tiny_gguf.py hy_v3`: 4 layers of 64, q and k norms, one dense layer found by the missing router, then 8 sigmoid-routed experts with a bare `exp_probs_b` and a shared one, Hy3's tokenizer from its file's header) | `hy_v3` | F32 | all match; 32 tokens equal llama.cpp's on both prompts; tokenizer 60 of 60 |
+| Qwen3.5 MoE 0.87B (Flexan/kshitijthakkar-qwen3.5-moe-0.87B-d0.8B-GGUF, 8 experts, 2 used) | `qwen35moe` | Q4_K_M | all match; tokenizer 60 of 60 texts equal; 32 tokens equal llama.cpp's on both prompts |
+| Qwen3.5 2B-MoE-A1.3B (bayliner1980/Qwen3.5-2B-MoE-A1.3B-GGUF) | `qwen35moe` | Q4_K_M | 32 tokens equal llama.cpp's on both prompts |
+| tiny random (the smallest Qwen3-VL MoE is 30B-A3B; `tools/tiny_gguf.py qwen3vlmoe`: 4 layers of 64, q and k norms, interleaved M-RoPE sections 3, 3, 2, 8 softmax-routed experts, Qwen2.5's tokenizer) | `qwen3vlmoe` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 
 ### CPU decode of the newer architectures
 

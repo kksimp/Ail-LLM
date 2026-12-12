@@ -125,6 +125,9 @@ SPECS = {
     # sigmoid-routed experts with a selection bias named without `.bias`, and a shared expert.
     "hy_v3": dict(qk_norm=True, probs_b=True, probs_b_bare=True, lead_key=False, gating=2, norm=True,
                   scale=2.826),
+    # Qwen3-VL MoE's text model: q and k norms, interleaved M-RoPE (text positions turn all
+    # sections alike), softmax-routed experts normalized whatever the file says, no shared one.
+    "qwen3vlmoe": dict(lead=0, shared=0, qk_norm=True, extra={"rope.dimension_sections": [3, 3, 2, 0]}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
