@@ -727,6 +727,11 @@ output can leave the default's where two tokens are close. Inside the mode every
 still holds (same bits on every machine, a token alone equals a token in a block, a prefix
 file records the mode); `./run.sh samebits` checks it.
 
+Q5_0, IQ4_NL and IQ4_XS files take the prompt blocks and the fused MLP in this mode too, as
+the K-quants do (their products run on AIL's `rows_q8f` lanes). Cloud x86 (4 threads, 1.5B,
+97-token prompt): IQ4_XS 51 to 83 tok/s, IQ4_NL 53 to 86, Q5_0 56 to 88 with AVX-VNNI (AVX2:
+43 to 59, 44 to 63, 43 to 61). Output is unchanged.
+
 Measured with `tools/modecheck.py MODEL_DIR 96 -- --act 8` on the real 1.5B 4-bit model
 (M2, 8 GB; 12 prompts of code and English, greedy, one prompt of 750 tokens):
 
