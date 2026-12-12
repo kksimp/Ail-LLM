@@ -11,7 +11,8 @@
 #   1. the whole prompt from the file (feeds only what follows the file's ids),
 #   2. the file's ids exactly (the last one fed again: the cache goes back one position),
 #   3. a prompt that leaves the file's ids 37 positions before its end (an edit: the cache
-#      goes back to the nearest state it kept),
+#      goes back to the nearest state it kept), and one 9 positions before its end (inside
+#      the last SSM_RUN_GAP positions of a long run, which keep no marks),
 #   4. the whole prompt from the file, one token at a time (--stepwise),
 #   5. a `serve` request primed from the file (`--prefix`), then a request that shares
 #      part of it (the engine's reuse), each against a fresh `--ids` run.
@@ -81,6 +82,8 @@ def check(exe, model, kv, long_prompt, work):
     same("the file's ids exactly", ids_run(prompt[:k], ["--load-cache", kvf], "b"), ids_run(prompt[:k], tag="bf"))
     edit = prompt[:k - 37] + prompt[k + 5:k + 40]
     same("an edit 37 positions back", ids_run(edit, ["--load-cache", kvf], "c"), ids_run(edit, tag="cf"))
+    near = prompt[:k - 9] + prompt[k + 5:k + 40]
+    same("an edit 9 positions back", ids_run(near, ["--load-cache", kvf], "g"), ids_run(near, tag="gf"))
     same("whole prompt from the file, --stepwise", ids_run(prompt, ["--load-cache", kvf, "--stepwise"], "d"), fresh)
     if os.environ.get("PREFIXCHECK_SERVE", "1") != "0":
         part = prompt[:k + 20] + prompt[5:40]
