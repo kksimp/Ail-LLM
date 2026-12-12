@@ -1,0 +1,344 @@
+use std.env
+use std.time
+
+# An EAGLE-3 draft head as the helper (`--helper FILE.gguf` of architecture
+# `eagle3`), as llama.cpp's graph (src/models/eagle3.cpp) and its drafting
+# (common/speculative.cpp `draft-eagle3`) run it.
+#
+# The head reads the main model's hidden states: the inputs of the three
+# layers `target_layers` names (the last layer's output where it names
+# `block_count`), kept as the main model's tokens go through (`Model.taps`,
+# model.ail). Position P's three are joined and brought to the head's width
+# by `fc` (RMS-normed first where `norm_before_fc`): `g_P`. The head's one
+# decoder layer at position P reads the next token's embedding (the head's
+# own or the main model's), RMS-normed, beside `g_P` RMS-normed
+# (`hidden_norm`): attention over the head's own cache with the rotation at
+# P, the residual `g_P` (normed where `norm_before_residual`), then a SwiGLU
+# MLP and its residual. That output (before the norm) is the next step's `g`
+# when the head drafts on; normed and through the head's output matrix (or
+# the main model's) it gives the logits of the head's vocabulary, whose row
+# `i` is the main model's token `d2t[i]`.
+#
+# So positions 0 to N-2 of an exact prefix of N tokens read (token P+1,
+# `g_P`), and the logits at N-2 give the first drafted token; each drafted
+# token goes in at the next position with the step before's output as its
+# `g`, and those positions are dropped after the proposal.
+#
+# The helper only proposes: the main model chooses every token, so the
+# output is that of plain decoding whatever the head guesses.
+
+pub struct Eagle3
+    d bytes
+    bf List[float]
+    ## `target_layers` and the main model's width they are read at.
+    pub tl List[int]
+    tdim int
+    fc QLin
+    ## `enc.output_norm` (`norm_before_fc`), empty for none.
+    fcn List[float]
+    ln_e List[float]
+    ln_g List[float]
+    q QLin
+    k QLin
+    v QLin
+    o QLin
+    ln_f List[float]
+    gate QLin
+    up QLin
+    down QLin
+    norm List[float]
+    ## The head's own output matrix and embedding, else the main model's.
+    head QLin?
+    embed QLin?
+    ## The main model's token of each row of the head's vocabulary; empty
+    ## where the two are the same.
+    d2t List[int]
+    nh int
+    nkv int
+    hd int
+    dim int
+    eps float
+    inv List[float]
+    ## `norm_before_residual`: the residual is `g` normed.
+    nbr bool
+
+## Whether the GGUF file at `path` is an EAGLE-3 head.
+pub fn is_eagle3_file(path str) bool
+    if not path.ends_with(".gguf")
+        return false
+    d := fs.map(path) else return false
+    g := read_gguf(d) else return false
+    a := g.meta.get("general.architecture") else return false
+    a.s == "eagle3"
+
+## Loads the EAGLE-3 head at `path` for main model `m`.
+pub fn load_eagle3(path str, m Model) Eagle3 ! Fail
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := read_gguf(d)?
+    a := "eagle3"
+    tl := gguf_ints(
+        d,
+        g.meta.get("{a}.target_layers") else return Fail(msg: "{path}: no {a}.target_layers")
+    )?
+    if tl.len() != 3
+        return Fail(msg: "{path}: {tl.len()} extract layers, EAGLE-3 reads 3")
+    tdim := meta_int(g, "{a}.target_hidden_size")?
+    if tdim != m.cfg.dim
+        return Fail(msg: "{path}: the head reads hidden states of {tdim}, the main model's are {m.cfg.dim}")
+    for l in tl
+        if l < 0 or l > m.cfg.n_layers
+            return Fail(msg: "{path}: extract layer {l} is past the main model's {m.cfg.n_layers}")
+    if meta_int(g, "{a}.block_count")? != 1
+        return Fail(msg: "{path}: EAGLE-3 has one decoder layer")
+    dim := meta_int(g, "{a}.embedding_length")?
+    nh := meta_int(g, "{a}.attention.head_count")?
+    nkv := meta_int(g, "{a}.attention.head_count_kv")?
+    hd := if kl := g.meta.get("{a}.attention.key_length") then kl.i else dim / nh
+    nr := if r := g.meta.get("{a}.rope.dimension_count") then r.i else hd
+    if nr != hd
+        return Fail(msg: "{path}: a partial rotation ({nr} of {hd}) is not supported for EAGLE-3")
+    theta := meta_float(g, "{a}.rope.freq_base", 10000.0)
+    mut inv := [theta.pow(-(2 * i).to_float() / hd.to_float()) for i in 0..hd / 2]
+    if g.tensors.contains("blk.0.rope_freqs.weight")
+        rf := gvec(d, g, "blk.0.rope_freqs.weight")?
+        inv = [inv[i] / rf[i] for i in 0..inv.len()]
+    mut d2t := List[int]()
+    if t := g.tensors.get("d2t")
+        if t.dtype != "I64"
+            return Fail(msg: "{path}: d2t is {t.dtype}, expected I64")
+        d2t = [d.i64_le(t.off + 8 * i) for i in 0..t.nbytes / 8]
+        if d2t.any(|x| x < 0 or x >= m.cfg.vocab)
+            return Fail(msg: "{path}: d2t names a token past the main model's {m.cfg.vocab}")
+    p := "blk.0"
+    e := Eagle3(
+        d: d,
+        bf: f16_table(),
+        tl: tl,
+        tdim: tdim,
+        fc: glin(d, g, "fc")?,
+        fcn: if meta_bool(g, "{a}.norm_before_fc") then gvec(
+            d,
+            g,
+            "enc.output_norm.weight",
+        )? else [],
+        ln_e: gvec(d, g, "{p}.attn_norm.weight")?,
+        ln_g: gvec(d, g, "{p}.attn_norm_2.weight")?,
+        q: glin(d, g, "{p}.attn_q")?,
+        k: glin(d, g, "{p}.attn_k")?,
+        v: glin(d, g, "{p}.attn_v")?,
+        o: glin(d, g, "{p}.attn_output")?,
+        ln_f: gvec(d, g, "{p}.ffn_norm.weight")?,
+        gate: glin(d, g, "{p}.ffn_gate")?,
+        up: glin(d, g, "{p}.ffn_up")?,
+        down: glin(d, g, "{p}.ffn_down")?,
+        norm: gvec(d, g, "output_norm.weight")?,
+        head: if g.tensors.contains("output.weight") then glin(d, g, "output")? else none,
+        embed: if g.tensors.contains("token_embd.weight") then glin(d, g, "token_embd")? else none,
+        d2t: d2t,
+        nh: nh,
+        nkv: nkv,
+        hd: hd,
+        dim: dim,
+        eps: meta_float(g, "{a}.attention.layer_norm_rms_epsilon", 0.000001),
+        inv: inv,
+        nbr: meta_bool(g, "{a}.norm_before_residual"),
+    )
+    if e.fc.cols != 3 * tdim or e.fc.rows != dim or e.q.cols != 2 * dim
+        return Fail(msg: "{path}: fc of {e.fc.rows} by {e.fc.cols} and attn_q of {e.q.cols} columns do not fit a head of {dim} on states of {tdim}")
+    hr := if h := e.head then h.rows else m.head.rows
+    if (d2t.is_empty() and hr != m.cfg.vocab) or (not d2t.is_empty() and d2t.len() != hr)
+        return Fail(msg: "{path}: an output of {hr} rows for the main model's {m.cfg.vocab} tokens (d2t of {d2t.len()})")
+    e
+
+## A boolean of the metadata, false where the file has none.
+fn meta_bool(g Gguf, key str) bool
+    if v := g.meta.get(key) then v.i != 0 else false
+
+## The head's state: the main model (its taps, embedding and head), the
+## head's cache (keys and values a position), the prefix tokens its true
+## positions read (`ids`: position P read `ids[P + 1]`), how many of them
+## (`n`), and what it spent.
+pub struct E3State
+    e Eagle3
+    m Model
+    ks List[List[float]]
+    vs List[List[float]]
+    ids List[int]
+    n int
+    ns int
+    fed int
+    passes int
+    ## `AIL_LLM_E3_TRACE=1`: each proposal on standard error (tests).
+    trace bool = false
+
+## The EAGLE-3 engine (`Drafter`).
+pub struct E3Drafter
+    st ref E3State
+
+pub fn e3_drafter(e Eagle3, m Model) E3Drafter
+    E3Drafter(st: ref E3State(
+        e: e,
+        m: m,
+        ks: [],
+        vs: [],
+        ids: [],
+        n: 0,
+        ns: 0,
+        fed: 0,
+        passes: 0,
+        trace: (env.get("AIL_LLM_E3_TRACE") else "") == "1",
+    ))
+
+## `g` of position `p`: its joined hidden states through `fc`; empty where
+## the main model kept none there.
+fn e3_g(e Eagle3, m Model, p int) List[float]
+    if p >= m.taps.f.len()
+        return []
+    x := m.taps.f[p]
+    if x.len() != 3 * e.tdim
+        return []
+    matvec(e.d, e.fc, e.bf, if e.fcn.is_empty() then x else rms(x, e.fcn, e.eps))
+
+## The head's decoder layer at position `pos` (the cache's next) for token
+## `tok` and `g`: appends its key and value, and returns the layer's output
+## (before the norm).
+fn E3State.layer(mut self, tok int, g List[float], pos int) List[float]
+    e := self.e
+    m := self.m
+    emb := if em := e.embed then dequant_row(e.d, em, e.bf, tok) else embed_row(m, tok)
+    en := rms(emb, e.ln_e, e.eps)
+    gn := rms(g, e.ln_g, e.eps)
+    cat := en.concat(gn)
+    qkv := matvecs(e.d, [e.q, e.k, e.v], e.bf, cat)
+    cs := [(pos.to_float() * f).cos() for f in e.inv]
+    sn := [(pos.to_float() * f).sin() for f in e.inv]
+    mut q := qkv[0]
+    mut k := qkv[1]
+    rope(mut q, e.nh, e.hd, cs, sn)
+    rope(mut k, e.nkv, e.hd, cs, sn)
+    self.ks.push(k)
+    self.vs.push(qkv[2])
+    n := self.ks.len()
+    rep := e.nh / e.nkv
+    sc := 1.0 / e.hd.to_float().sqrt()
+    mut att := List[float]()
+    for h in 0..e.nh
+        kh := h / rep
+        qh := q[h * e.hd..(h + 1) * e.hd]
+        mut s := List[float]()
+        for t in 0..n
+            kt := self.ks[t]
+            mut dot := 0.0
+            for i in 0..e.hd
+                dot += qh[i] * kt[kh * e.hd + i]
+            s.push(dot * sc)
+        pr := softmax_of(s)
+        mut o := [0.0 for _i in 0..e.hd]
+        for t in 0..n
+            vt := self.vs[t]
+            w := pr[t]
+            for i in 0..e.hd
+                o[i] += w * vt[kh * e.hd + i]
+        att.extend(o)
+    a := matvec(e.d, e.o, e.bf, att)
+    base := if e.nbr then gn else g
+    res := [base[i] + a[i] for i in 0..e.dim]
+    hf := rms(res, e.ln_f, e.eps)
+    gu := matvecs(e.d, [e.gate, e.up], e.bf, hf)
+    f := matvec(e.d, e.down, e.bf, [
+        gu[0][i] / (1.0 + (-gu[0][i]).exp()) * gu[1][i]
+        for i in 0..gu[0].len()
+    ])
+    [res[i] + f[i] for i in 0..e.dim]
+
+## The main model's token the head expects after its layer output `x`, and
+## its probability in 1/1000ths (`top`).
+fn E3State.next(self, x List[float])(int, int)
+    e := self.e
+    xn := rms(x, e.norm, e.eps)
+    lg := if h := e.head then matvec(e.d, h, e.bf, xn) else matvec(
+        self.m.d,
+        self.m.head,
+        self.m.bf,
+        xn,
+    )
+    t, p := top(lg)
+    (if e.d2t.is_empty() then t else e.d2t[t], p)
+
+## Keeps the first `n` true positions of the head's cache.
+fn E3State.cut(mut self, n int)
+    if n < self.ks.len()
+        self.ks = self.ks[..n]
+        self.vs = self.vs[..n]
+    if n < self.n
+        self.n = n
+        self.ids = self.ids[..(n + 1).min(self.ids.len())]
+
+## How many of the head's true positions still read `seq`: position P reads
+## `seq[0..P + 2]`.
+fn E3State.agree(self, seq List[int]) int
+    mut j := 0
+    lim := self.ids.len().min(seq.len())
+    while j < lim and self.ids[j] == seq[j]
+        j += 1
+    (j - 1).max(0).min(self.n)
+
+impl Drafter for E3Drafter
+    fn propose(self, seq List[int], k int, min_p int, stop Atomic[bool]) Proposal
+        st := self.st
+        t0 := time.mono_ns()
+        mut out := Proposal(toks: [], probs: [])
+        nn := seq.len()
+        if nn < 2
+            return out
+        st.cut(st.agree(seq))
+        # The true positions up to N - 2, each (token P + 1, g_P).
+        mut x := List[float]()
+        while st.n < nn - 1
+            p := st.n
+            g := e3_g(st.e, st.m, p)
+            if g.is_empty()
+                st.cut(p)
+                return out
+            x = st.layer(seq[p + 1], g, p)
+            st.n += 1
+            st.fed += 1
+        st.ids = seq[..nn]
+        if x.is_empty()
+            # Every true position was there: run the last again for its output.
+            st.cut(nn - 2)
+            st.ids = seq[..nn]
+            x = st.layer(seq[nn - 1], e3_g(st.e, st.m, nn - 2), nn - 2)
+            st.n = nn - 1
+            st.fed += 1
+        st.passes += 1
+        mut pos := nn - 1
+        while out.toks.len() < k and not stop.load()
+            t, pr := st.next(x)
+            if pr < min_p
+                break
+            out.toks.push(t)
+            out.probs.push(pr)
+            if out.toks.len() >= k
+                break
+            x = st.layer(t, x, pos)
+            pos += 1
+            st.fed += 1
+        if st.trace
+            io.eprint("eagle3: after {nn} tokens: {out.toks.map(|t| t.to_str()).join(" ")}")
+        # The drafted positions go: the next proposal starts from the truth.
+        st.ks = st.ks[..st.n]
+        st.vs = st.vs[..st.n]
+        st.ns += time.mono_ns() - t0
+        out
+
+    fn accept(self, seq List[int])
+        st := self.st
+        st.cut(st.agree(seq))
+
+    fn reset(self)
+        self.st.cut(0)
+        self.st.ids = []
+
+    fn spent(self) HelperSpent
+        HelperSpent(ns: self.st.ns, fed: self.st.fed, passes: self.st.passes)
