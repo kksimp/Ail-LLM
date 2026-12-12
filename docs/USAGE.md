@@ -1346,8 +1346,9 @@ each proposal on stderr.
 
 Measured (cloud x86, 4 threads, Qwen3-0.6B Q4_K_M with a published EAGLE-3 head for it,
 converted to F16, greedy, 128 tokens): output the same as plain decoding; with the
-self-check held off (`AIL_LLM_HELPER_ALWAYS=1`, tests only) 25 of 29 drafted tokens were
-chosen, but a step of the head took about 14 ms and a pass of several tokens costs about
+self-check held off (`AIL_LLM_HELPER_ALWAYS=1`, tests only) 54 of 55 drafted tokens were
+chosen, and where the two runs had the same tokens the head's drafts were llama.cpp's
+`draft-eagle3` ones (`AIL_LLM_E3_TRACE=1` against its `-lv 5` log); but a step of the head took about 13 ms and a pass of several tokens costs about
 as much as the tokens one by one there, so the self-check turns it off and decode stays at
 plain speed.
 
