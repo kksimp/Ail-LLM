@@ -305,7 +305,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
@@ -426,7 +426,7 @@ class GModel(Model):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "jamba" or (arch == "granitehybrid" and not g("rope.scaling.finetuned", True)):
             self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
-        elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1"):
+        elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1", "maion-coder"):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "llama4" and swa:
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
@@ -736,9 +736,9 @@ class GModel(Model):
             "gstride": 2 * ffn if fused else ffn, "uoff": ffn if fused else 0,
             "gating": gating,
             "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3", "smallthinker", "ernie4_5-moe",
-                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear")
+                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear", "maion-coder")
             or bool(g("expert_weights_norm", arch == "mellum")),
-            "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker",
+            "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker" or f"{p}.ffn_latent_down.weight" in t,
             "groups": g("expert_group_count", 0), "groups_used": g("expert_group_used_count", 0),
             "scale": 0.0 if arch == "lfm2moe" else g("expert_weights_scale", 0.0),
             "oai": arch in ("gpt-oss", "openai-moe"),
@@ -755,6 +755,10 @@ class GModel(Model):
         per = 3 * ffn * self.dim * 4
         M["cache_max"] = max(1, int(float(os.environ.get("REF_MOE_CACHE", "3e9")) / (per * self.n_layers)))
         M["ch"] = None
+        M["lat"], M["dim"] = None, self.dim
+        if f"{p}.ffn_latent_down.weight" in t:
+            M["lat"] = [dequant(data, t[f"{p}.ffn_latent_{w}.weight"]).astype(np.float64) for w in ("down", "up")]
+            M["dim"] = g("moe_latent_size")
         if f"{p}.ffn_down_chexps.weight" in t:
             # GroveMoE's chunk experts.
             M["ch"] = [dequant(data, t[f"{p}.ffn_{w}_chexps.weight"]).astype(np.float64) for w in ("gate", "up", "down")]
@@ -765,7 +769,7 @@ class GModel(Model):
         return M
 
     def moe_fwd(self, M, h, x0):
-        data, dim = M["data"], self.dim
+        data, dim = M["data"], M["dim"]
         lg = M["router"] @ (x0 if M["router_raw"] else h)
         if M["router_b"] is not None:
             lg = lg + M["router_b"]
@@ -934,7 +938,11 @@ class GModel(Model):
 
     def mlp(self, L, h):
         if L["moe"] is not None:
-            return self.moe_fwd(L["moe"], h, self.x_in)
+            M = L["moe"]
+            if M["lat"] is not None:
+                # Maion-Coder: the experts in a latent width, the router on the normed input.
+                return M["lat"][1] @ self.moe_fwd(M, M["lat"][0] @ h, h)
+            return self.moe_fwd(M, h, self.x_in)
         u = L["up_proj"] @ h + L["up_proj.b"]
         if L["gate_proj"] is None and L["xielu"] is not None:
             an, ap, be, ep = L["xielu"]
