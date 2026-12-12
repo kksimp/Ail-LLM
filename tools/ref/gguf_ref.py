@@ -305,7 +305,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
@@ -426,7 +426,7 @@ class GModel(Model):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "jamba" or (arch == "granitehybrid" and not g("rope.scaling.finetuned", True)):
             self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
-        elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1", "maion-coder", "ricursive", "ergo", "muse-glimmer"):
+        elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1", "maion-coder", "ricursive", "ergo", "muse-glimmer", "beam"):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "llama4" and swa:
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
@@ -450,6 +450,10 @@ class GModel(Model):
         # SenseNova U1: a text token turns each head's temporal half only; its q/k norms are
         # over the two halves apart.
         self.qk_parts = 2 if arch == "sensenova_u1" else 1
+        # Beam: full layers' queries times (1 + (pos + 1) / length) ^ scale; residual sums
+        # weighing branch i by 1 / sqrt(i) and the stream by sqrt((i - 1) / i).
+        self.beam = arch == "beam"
+        self.beam_temp = (g("attention.temperature_scale", 0.1), g("attention.temperature_length", 2048))
         if arch == "sensenova_u1":
             self.n_rot = self.hd // 2
         half = self.n_rot // 2
@@ -573,6 +577,7 @@ class GModel(Model):
             L["vres"] = None if lam is None else 1.0 / (1.0 + np.exp(-float(lam[0])))
             sc = g("swiglu_clamp", 0.0) if arch == "ricursive" else 0.0
             L["swclamp"] = float(sc[i] if isinstance(sc, list) else sc)
+            L["att_gate_b"] = opt(f"blk.{i}.attn_gate.bias")
             L["att_gate"] = get(f"blk.{i}.attn_gate.weight") if (f"blk.{i}.attn_gate.weight" in t and f"blk.{i}.ssm_ba.weight" not in t) else None
             L["mla"] = None
             L["nh"], L["nkv"] = self.nh_l[i], self.nkv_l[i]
@@ -739,7 +744,7 @@ class GModel(Model):
         rows = t[gname][1][0] * t[gname][1][1]
         ffn = rows // (2 * n if fused else n)
         bias = lambda name: get_opt(data, t, name)
-        gating = g("expert_gating_func", 0) or (2 if arch in ("afmoe", "minicpm5_moe", "glm4moe", "ergo") else 1)
+        gating = g("expert_gating_func", 0) or (2 if arch in ("afmoe", "minicpm5_moe", "glm4moe", "ergo", "beam") else 1)
         if arch in ("gpt-oss", "openai-moe"):
             gating = 3
         if arch == "llama4":
@@ -1152,6 +1157,9 @@ class GModel(Model):
                     # Llama 4: the rotated heads RMS-normed without a weight.
                     q = np.stack([self.rms(r, 1.0) for r in q.reshape(self.n_heads, self.hd)])
                     k = np.stack([self.rms(r, 1.0) for r in k.reshape(self.n_kv, self.hd)])
+                if self.beam and not self.swa[i]:
+                    ts, tl = self.beam_temp
+                    q = q * (1.0 + (pos + 1.0) / tl) ** ts
                 if self.l4 and self.l4_chunk and not self.rope_on[i]:
                     # Llama 4's temperature on the layers that do not rotate.
                     q = q * (np.log(np.floor((pos + 1.0) / 8192.0) + 1.0) * 0.1 + 1.0)
@@ -1190,6 +1198,8 @@ class GModel(Model):
                     # AFMoE / MiniCPM 5 MoE: the output times the sigmoid of a gate of the input;
                     # one gate a head (LFM3, Spark-X 2.5) multiplies all of its head's features.
                     gt = L["att_gate"] @ h
+                    if L["att_gate_b"] is not None:
+                        gt = gt + np.repeat(L["att_gate_b"], self.hd)  # Beam's bias, one a head
                     att = att / (1.0 + np.exp(-np.repeat(gt, len(att) // len(gt))))
                 o = L["o_proj"] @ att + L["o_proj.b"]
                 if L["ssm"] is not None:
@@ -1201,12 +1211,20 @@ class GModel(Model):
                 h2 = h if L["ln2"] is None else self.norm(x, L["ln2"], L["ln2b"])
                 x = x + (o + self.mlp(L, h2))
                 continue
-            x = x + o * self.res_scale if L.get("ares") is None else o + x * L["ares"]
+            if self.beam:
+                a = 2 * (i + 1)
+                x = o / np.sqrt(a) + x * np.sqrt((a - 1) / a)
+            else:
+                x = x + o * self.res_scale if L.get("ares") is None else o + x * L["ares"]
             h = self.norm(x, L["ln2"], L["ln2b"]) if L["ln2"] is not None or self.ln else x
             dn = self.mlp(L, h)
             if L["post2"] is not None:
                 dn = self.post_rms(dn, L["post2"])
-            x = x + dn * self.res_scale if L.get("fres") is None else dn + x * L["fres"]
+            if self.beam:
+                a = 2 * (i + 1) + 1
+                x = dn / np.sqrt(a) + x * np.sqrt((a - 1) / a)
+            else:
+                x = x + dn * self.res_scale if L.get("fres") is None else dn + x * L["fres"]
             if L.get("loop_norm"):
                 x = self.norm(x, self.norm_w, self.norm_b)
         x = self.norm(x, self.norm_w, self.norm_b)
