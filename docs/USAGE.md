@@ -480,12 +480,19 @@ file keeps only the one a position before it (a prompt equal to the file's ids f
 id again), RWKV's checkpoints and the gated delta nets' last copy; a prompt that leaves the
 file's ids earlier is fed from the start (or the checkpoint or copy before). Files of 200
 ids with the default cache: LFM2 350M 18.8 MB (16.4 MB of it the convolutions' histories), Granite 4.0 H 350M 91 MB, Mamba 130M 11 MB; of 466 ids: RWKV7 0.1B 14.6 MB, Qwen 3.5
-0.8B 496 MB (the gated delta nets keep every position's inputs, 0.9 MB a position, in
-memory as in the file).
+0.8B 243 MB. The gated delta nets keep their convolution's inputs (0.9 MB a position on
+Qwen 3.5 0.8B) only from the copy before the last one on, dropped 256 positions at a time,
+with each copy's few inputs before it (`GdnState.h0`, `ckt`, `gdn_drop`): a cut before them
+feeds from a copy (`gdn_reach`), a cut after them replays from the history; short rewinds
+such as drafts always replay. A 2,000-token Qwen 3.5 0.8B prompt peaks at about 1.5 GB
+instead of 3.5. A file of such a cache writes its gated delta nets as part 16 in place of 8
+(the first position held, and the last copy's inputs); files with part 8 still load, and
+builds before this one refuse part 16.
 `./run.sh prefixcheck MODEL...` checks a model's files against fresh runs (logits byte for
-byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, an edit
-37 positions back, one token at a time, and `serve --prefix` with a second request that
-shares part of the first. Both sides are the same binary, so a change that alters the
+byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, edits
+37 and 9 positions back and at a third of the file, one token at a time, and
+`serve --prefix` with a second request that shares part of the first (`--long`: a
+700-token prompt and a file of 466 ids, past the gated delta nets' kept history). Both sides are the same binary, so a change that alters the
 numbers everywhere still prints "all same": it checks prefix files and state reuse, not
 that a change keeps main's output (compare `--logits` and ids against a main build for that).
 

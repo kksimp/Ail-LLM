@@ -11,9 +11,10 @@
 # - RWKV (rwkv.ail): the states after the last two positions and every
 #   checkpoint (`Cache.rwkv`, `rwkv_at`, `rwkv_cp`).
 # - Short convolutions (lfm.ail): each layer's history, every position.
-# - Gated delta nets (gdn.ail): each layer's histories (every position), its
-#   state, how many positions that state has taken, and its last copy
-#   (`GdnState.ckp`); a cut before that copy replays from the start.
+# - Gated delta nets (gdn.ail): each layer's histories (every position, or
+#   from `GdnState.h0` once the start is dropped), its state, how many
+#   positions that state has taken, and its last copy (`GdnState.ckp`); a cut
+#   before that copy replays from the start (feeds from it, without the start).
 #
 # Each state is held here as on the CPU: a state on the GPU (`--gpu-layers`,
 # grec.ail) is refused. Numbers are f64, bit for bit.
@@ -28,6 +29,10 @@
 #   4: u32 `conv_w`, u32 layers, each its history
 #   8: u32 layers, each u32 `w`, u32 `nv2`, u32 `n`, `hist`, `gb`, its state
 #      (u32 heads, each a list), u32 `ck0` and u32 copies, each as its state
+#  16: in place of 8 once a layer's histories have dropped their start
+#      (`GdnState.h0`): as 8, with u32 `h0` and u32 `tl` after `n`, the
+#      histories from `h0` on, and after each copy its `tl` inputs before it
+#      (`GdnState.ckt`): a cut before the history feeds from that copy
 
 ## Whether `c` holds a recurrent state a prefix file must keep.
 pub fn has_state(c Cache) bool
@@ -77,7 +82,7 @@ fn state_bytes(c Cache) bytes
     if not c.conv.is_empty()
         parts += 4
     if c.gdn.any(|g| g.w > 0)
-        parts += 8
+        parts += if c.gdn.any(|g| g.h0 > 0) then 16 else 8
     out.push_u32_le(parts)
     if (parts & 1) != 0
         push_ssm(mut out, c.ss)
@@ -104,12 +109,15 @@ fn state_bytes(c Cache) bytes
         out.push_u32_le(c.conv.len())
         for h in c.conv
             push_floats(mut out, h.v)
-    if (parts & 8) != 0
+    if (parts & 24) != 0
         out.push_u32_le(c.gdn.len())
         for g in c.gdn
             out.push_u32_le(g.w)
             out.push_u32_le(g.nv2)
             out.push_u32_le(g.n)
+            if (parts & 16) != 0
+                out.push_u32_le(g.h0)
+                out.push_u32_le(g.tl)
             push_floats(mut out, g.hist)
             push_floats(mut out, g.gb)
             push_lists(mut out, gdn_by_rows(g.s, g.cols))
@@ -123,6 +131,8 @@ fn state_bytes(c Cache) bytes
                 out.push_u32_le(g.ckp[g.ckp.len() - 1] / GDN_CK - 1)
                 out.push_u32_le(1)
                 push_lists(mut out, gdn_by_rows(g.ck[g.ck.len() - 1], g.cols))
+                if (parts & 16) != 0
+                    push_floats(mut out, g.ckt[g.ckt.len() - 1])
     bytes.from_list(out)
 
 ## A reader of `state_bytes`.
@@ -189,7 +199,8 @@ fn load_state(d bytes, at int, end int, n int, m Model, mut c Cache) ! Fail
         + (if has_rwkv(m) and n > 0 then 2 else 0)
         + (if not c.conv.is_empty() then 4 else 0)
         + (if c.gdn.any(|g| g.w > 0) then 8 else 0))
-    if parts != want
+    # A file whose histories dropped their start has 16 in place of 8.
+    if parts != want and not ((want & 8) != 0 and parts == want - 8 + 16)
         return Fail(msg: "its recurrent state does not fit this model")
     if (parts & 1) != 0
         layers := c.ss.len()
@@ -230,26 +241,44 @@ fn load_state(d bytes, at int, end int, n int, m Model, mut c Cache) ! Fail
             if h.len() != 0 and h.len() != n * w
                 return Fail(msg: "its recurrent state is damaged")
             c.conv[li] = ref ConvHist(v: h)
-    if (parts & 8) != 0
+    if (parts & 24) != 0
         if r.u32()? != c.gdn.len()
             return Fail(msg: "its recurrent state does not fit this model")
         for li in 0..c.gdn.len()
             w := r.u32()?
             nv2 := r.u32()?
             sn := r.u32()?
+            h0 := if (parts & 16) != 0 then r.u32()? else 0
+            tl := if (parts & 16) != 0 then r.u32()? else 0
             hist := r.floats()?
             gb := r.floats()?
             s := r.lists()?
             ck0 := r.u32()?
             mut ck := List[List[List[float]]]()
+            mut ckt := List[List[float]]()
             for _i in 0..r.u32()?
                 ck.push(r.lists()?)
+                ckt.push(if (parts & 16) != 0 then r.floats()? else List[float]())
             g := c.gdn[li]
             if w != g.w or nv2 != g.nv2 or s.len() != g.s.len()
                 return Fail(msg: "its recurrent state does not fit this model")
-            if w > 0 and (hist.len() != n * w or gb.len() != n * nv2 or sn > n or (ck0 + ck.len()) * GDN_CK > sn)
+            if w > 0 and (h0 > n or hist.len() != (n - h0) * w or gb.len() != (n - h0) * nv2 or sn > n)
+                return Fail(msg: "its recurrent state is damaged")
+            if (ck0 + ck.len()) * GDN_CK > sn or (h0 > 0 and (ck.is_empty() or (ck0 + 1) * GDN_CK - tl < h0))
                 return Fail(msg: "its recurrent state is damaged")
             ckp := [(ck0 + i + 1) * GDN_CK for i in 0..ck.len()]
-            c.gdn[li] = ref GdnState(hist: hist, gb: gb, s: s, n: sn, ck: ck, w: w, nv2: nv2, ckp: ckp)
+            c.gdn[li] = ref GdnState(
+                hist: hist,
+                gb: gb,
+                s: s,
+                n: sn,
+                ck: ck,
+                w: w,
+                nv2: nv2,
+                ckp: ckp,
+                h0: h0,
+                ckt: ckt,
+                tl: tl,
+            )
     if r.at != end
         return Fail(msg: "its recurrent state is damaged")
