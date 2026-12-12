@@ -27,7 +27,7 @@ routing, shared experts, ReLU experts (SmallThinker), weights before the experts
 GroveMoE's chunk experts; DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with
 `attn_kv_b` and the absorbed form with `attn_k_b` and `attn_v_b`. LFM2's short convolutions (`src/llm/lfm.ail`) and Qwen3-Next's gated
 delta net and gated attention (`src/llm/gdn.ail`) keep their state beside the KV cache and
-rewind with it, so prompt reuse and drafts work on them; prefix files refuse them for now.
+rewind with it, so prompt reuse, drafts and prefix files work on them.
 The vision-language decoders (`qwen2vl`, `qwen3vl`, `hunyuan_vl`) run as text decoders from
 their GGUF without the mmproj file: llama.cpp gives a text token the M-RoPE positions
 [p, p, p, 0], so the frequency pairs of the fourth section stay put and the others turn as plain
@@ -333,6 +333,7 @@ with llama.cpp's `convert_hf_to_gguf.py`.
 | Qwen3-Next 70M TinyStories (converted, then `llama-quantize`) | `qwen3next` | Q8_0, Q4_K_M | cloud x86-64 | all match; Q8_0: 32 tokens equal llama.cpp's on 2 prompts |
 | tiny-random Kimi Linear (yujiepan, hidden 8, converted) | `kimi-linear` | F32 | cloud x86-64 | all match; ids and 32 tokens equal llama.cpp's on 4 prompts |
 | random Kimi Linear, 64 wide (6 layers, 2 of them latent attention, 8 experts; converted) | `kimi-linear` | F32, Q8_0 | cloud x86-64 | all match; F32: 32 tokens equal llama.cpp's on 2 prompts; llama.cpp (56354d9) aborts on the Q8_0 file (`GGML_ASSERT(*cur_backend_id != -1)`) |
+| Kimi-Linear REAP 35B-A3B Instruct (mradermacher, real weights) | `kimi-linear` | Q2_K (Q3_K, Q6_K head, 47 small IQ4_NL matrices read in place) | cloud x86-64, 2026-12-12 | no NumPy reference (13 GB); the ids equal llama-tokenize's on both prompts; "def fibonacci(n):": 30 tokens equal llama.cpp 1f48d0c's (through its 0.005 tie at the first), then a near tie (0.40); "The capital of France is": 5 equal, then a near tie (0.091), where llama.cpp with its product rounding taken out (the patch of the decoders' section) gives ail-llm's 16 tokens |
 
 ### Mixtures of experts
 
@@ -353,7 +354,8 @@ few GB.
 No real checkpoint of these fits the cloud box (15 GB of memory, a few GB of disk), so they
 stay checked on tiny random files only: `llama4` (the smallest is 109B), `glm4moe` (GLM-4.5-Air,
 106B), `hunyuan-moe` (Hunyuan-A13B, 80B), `grovemoe` (33B; Q2_K is 12 GB), `ernie4_5-moe`
-(ERNIE-4.5-21B-A3B; Q2_K is 8 GB) and `kimi-linear` (48B; its pruned 35B too).
+(ERNIE-4.5-21B-A3B; Q2_K is 8 GB). `kimi-linear` has real weights checked on the pruned 35B
+(Q2_K, 13 GB, mapped; the hybrids' table).
 
 `arctic` is left out: a tiny random file matches the reference, but llama.cpp picks other
 experts at some positions, and the difference was not found.
@@ -423,8 +425,8 @@ gguf-py, run against llama.cpp the same way.
 | Nemotron Mini 4B Instruct | `nemotron` | Q3_K_L | equal on both (one stops at end of text); chat equal |
 | Qwen2.5 0.5B Instruct | `qwen2` | Q5_0, Q8_0 | all match; 32 equal on both; chat equal |
 | Phi-2 | `phi2` | Q5_0, Q6_K | equal on both |
-| XVERSE 7B Chat | `xverse` | Q2_K, Q3_K, Q6_K | equal on one; 8 then apart on the other (1.8, a degenerate repeat); llama.cpp's 8-bit rounding, shown below |
-| Baichuan 2 7B Chat | `baichuan` | Q2_K, Q3_K, Q6_K | 7 then apart (0.72 at 35); apart at once on the other (0.20 at 66), where llama.cpp without repacked weights gives ail-llm's 16 tokens; llama.cpp's 8-bit rounding, shown below |
+| XVERSE 7B Chat | `xverse` | Q2_K, Q3_K, Q6_K | equal on one; 8 then apart on the other (1.8, a degenerate repeat); llama.cpp's 8-bit rounding, shown below; `--act llama`: 28 equal, then a near tie (0.052) |
+| Baichuan 2 7B Chat | `baichuan` | Q2_K, Q3_K, Q6_K | 7 then apart (0.72 at 35); apart at once on the other (0.20 at 66), where llama.cpp without repacked weights gives ail-llm's 16 tokens; llama.cpp's 8-bit rounding, shown below; `--act llama`: 23 and 8 equal, then near ties (0.078, 0.039) |
 | CodeShell 7B | `codeshell` | Q2_K, Q3_K, Q6_K | 10 equal on both |
 | tiny, 3 layers | `glm4` | F32, IQ4_NL, IQ4_XS | 24 equal (before the fix: apart at once); IQ4_NL, IQ4_XS: all match |
 | tiny, 3 layers | `orion`, `plamo`, `seed_oss` | F32 | logits equal; 24 tokens equal on both |
@@ -460,7 +462,30 @@ last-bit differences flip roundings downstream, and with repacking off
 16 tokens; on the France prompt its two paths part at token 4 (gaps 0.16 and 0.03). On
 XVERSE the exact reference picks ail-llm's token at a near tie (0.05) and the rounded one
 llama.cpp's. ail-llm keeps its exact products; `--act 8` is not llama.cpp's rounding and
-does not reproduce it.
+does not reproduce it; `--act llama` does (below).
+
+Checked again on 2026-12-12 (AIL 418e40c5, llama.cpp 1f48d0c built on the box, CPU,
+SinpxAI's Baichuan 2 and xverse's own Q2_K files, 32 greedy tokens from the prompt's ids)
+from both sides. llama.cpp with only its rounding taken out (a local patch, not committed:
+`GGML_EXACT_ACT=1` makes every quantized CPU product the dequantized weights times the
+unrounded f32 inputs, summed in double; no repacked weights; with it, batches of 8 tokens
+or more go wrong in llama.cpp, so longer prompts are fed a token at a time) gives ail-llm's tokens: 16 of 16 on
+Baichuan's France prompt, where stock llama.cpp, repacked or not, takes 12577 at token 7
+and the patched one ail-llm's 7227 (its own margin 0.066), and 16 of 16 on XVERSE's
+fibonacci prompt, through ail-llm's token 8 (margin 0.046). And ail-llm with llama.cpp's
+rounding put in (`--act llama`: each product's input rounded to the weights' `vec_dot_type`,
+Q8_K blocks of 256 here, the products exact) gives stock llama.cpp's tokens:
+
+| prompt | ail-llm | ail-llm `--act llama` against llama.cpp |
+|---|---|---|
+| Baichuan, "The capital of France is" | apart at token 7 | 23 equal, then a near tie (0.078) |
+| Baichuan, "def fibonacci(n):" | apart at token 1 (llama.cpp's margin 0.155) | 8 equal, then a near tie (0.039) |
+| XVERSE, "def fibonacci(n):" | apart at token 8 | 28 equal, then a near tie (0.052) |
+| XVERSE, "The capital of France is" | equal to the end token (3) | equal |
+
+So these splits are llama.cpp's rounding, which the models' massive activations amplify,
+and not ail-llm's Q2_K dequantization or order of sums: the exact mode stays on the
+reference, and `--act llama` follows llama.cpp up to its own near ties.
 
 ### Decoders (the dense lane)
 
@@ -479,8 +504,8 @@ against `llama-tokenize` (`tools/tokcheck.py`, 60 texts), and 32 greedy tokens a
 | Nanbeige 4.2 3B | `nanbeige` | Q4_K_M | no reference (too slow here); tokens equal llama.cpp's up to near ties (top two 0.05 apart in llama.cpp) |
 | DeciLM 7B Instruct | `deci` | Q2_K | no reference (too big); 32 tokens equal llama.cpp's, and on a story prompt up to a near tie (0.07) |
 | Jais-2 8B fine-tune | `jais2` | Q2_K | no reference (too big); 32 tokens equal llama.cpp's |
-| Apertus 8B Instruct | `apertus` | Q2_K | no full check (too big); 2 tokens equal llama.cpp's, then a near tie of the exact run (0.31) that llama.cpp's 8-bit activations flip; with only that rounding taken out of llama.cpp, its logits equal ail-llm's to 0.02 and its 32 tokens equal (see below) |
-| Apertus v1.1 0.5B Instruct (mradermacher GGUF) | `apertus` | F16, Q8_0, Q2_K | all match (Q8_0, Q2_K); F16, Q8_0: 16 tokens equal llama.cpp's; Q2_K: 1, then apart, and 16 equal (logits within 0.004) with llama.cpp's activation rounding taken out |
+| Apertus 8B Instruct | `apertus` | Q2_K | no full check (too big); 2 tokens equal llama.cpp's, then a near tie of the exact run (0.31) that llama.cpp's 8-bit activations flip; with only that rounding taken out of llama.cpp, its logits equal ail-llm's to 0.02 and its 32 tokens equal (see below); llama.cpp 1f48d0c unrounded: 32 tokens equal |
+| Apertus v1.1 0.5B Instruct (mradermacher GGUF) | `apertus` | F16, Q8_0, Q2_K | all match (Q8_0, Q2_K); F16, Q8_0: 16 tokens equal llama.cpp's; Q2_K: 1, then apart, and 16 equal (logits within 0.004) with llama.cpp's activation rounding taken out; llama.cpp 1f48d0c unrounded: 32 equal on both prompts |
 
 llama.cpp's `bitnet` graph gates its MLP with SiLU, which this file's model (trained with
 ReLU squared) did not use, so both programs write the same poor text; `ail-llm` follows
@@ -505,6 +530,19 @@ output is not the cause: llama.cpp (no repacked weights) with only `ffn_down` un
 as far (correlation 0.9711 against 0.9712), with only the attention products unrounded 0.991, only `ffn_up` 0.985.
 Q8_0 files round in blocks of 32, which keeps an outlier's reach short (0.5B Q8_0: 0.9993).
 `--act 8` rounds in its own groups of 64, so it moves the logits as far, not to llama.cpp's.
+
+Checked again on 2026-12-12 (llama.cpp 1f48d0c, the `GGML_EXACT_ACT` patch of the Baichuan 2
+check above, 32 greedy tokens): llama.cpp with unrounded product inputs gives ail-llm's
+tokens, 32 of 32 on the 8B Q2_K file's France prompt (through a step whose margin is 0.001)
+and on both prompts of the 0.5B Q2_K file, whose logits after the prompt are 0.006 rms
+from ail-llm's (stock: 3.1). `--act llama` does not follow llama.cpp here: on the 8B file it
+takes stock llama.cpp's first token where the exact run is 1.45 behind, then parts at a near
+tie (0.046), and on its fibonacci prompt all three runs part at the second token (stock
+margin 0.24); on the 0.5B file the rounded runs are as far from each other as from the exact
+one (logits after the prompt, rms: ail-llm `--act llama` 2.8 from stock llama.cpp, llama.cpp
+repacked 3.0 from llama.cpp not repacked, each with another top token), so on Apertus the
+rounding's outcome turns on the last bits of the arithmetic, which only llama.cpp's own code
+reproduces.
 
 ### Vision-language text decoders, Qwen 3.5, Gemma 3n and 4, Granite SWA
 
