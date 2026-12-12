@@ -18,7 +18,7 @@
 # last copy at or before the cut; the next token first replays the
 # positions from there (`gdn_catch_up`), so prompt reuse and rewinding work
 # as for the KV cache, with the same numbers as a run that never rewound.
-# Cache files (kvfile.ail) do not hold it and are refused for these models.
+# Cache files (kvfile.ail) hold all of it (format 2, kvstate.ail).
 #
 # Kimi Linear's delta attention (KDA, llama.cpp's `kimi-linear` graph) is the
 # same recurrence with a decay of each key feature (`exp(g_i)`, ggml's `kda`
@@ -56,6 +56,10 @@ pub struct Gdn
     ## and `ba` is every head's `b`, then every head's `a`
     ## (`ssm_beta_alpha`), not `b` and `a` a key head (`ssm_ba`).
     tiled bool = false
+    ## Qwen 3.5's `ssm_alpha` where the file keeps `ssm_beta` (then the
+    ## layer's `v`) and it apart: its product follows `v`'s, as the halves of
+    ## `ssm_beta_alpha`.
+    alpha QLin? = none
     ## Kimi Linear's delta attention: then `dt` has `nv * hk` numbers.
     kda Kda? = none
 
@@ -70,12 +74,14 @@ pub struct GdnState
     ## the heads advance on the pool, `gdn_heads`).
     s List[List[float]]
     n int
-    ## `ck[i]`: the state after `(i + 1) * GDN_CK` positions.
+    ## `ck[i]`: the state after `(ck0 + i + 1) * GDN_CK` positions (a prefix
+    ## file keeps only the last copy, kvstate.ail).
     ck List[List[List[float]]]
     ## The numbers a position of `hist` and of `gb`; 0 for a layer without
     ## a gated delta net.
     w int
     nv2 int
+    ck0 int = 0
 
 ## Positions between the copies of a state (`GdnState.ck`).
 GDN_CK := 32
@@ -130,12 +136,13 @@ fn gdn_truncate(mut c Cache, n int)
             st.hist = st.hist[0..n * st.w]
             st.gb = st.gb[0..n * st.nv2]
         if st.n > n
-            st.ck = st.ck[0..(n / GDN_CK).min(st.ck.len())]
-            st.s = if st.ck.is_empty() then [
-                [0.0 for _i in 0..r.len()]
-                for r in st.s
-            ] else st.ck[st.ck.len() - 1]
-            st.n = st.ck.len() * GDN_CK
+            st.ck = st.ck[0..(n / GDN_CK - st.ck0).max(0).min(st.ck.len())]
+            if st.ck.is_empty()
+                st.s = [[0.0 for _i in 0..r.len()] for r in st.s]
+                st.ck0 = 0
+            else
+                st.s = st.ck[st.ck.len() - 1]
+            st.n = (st.ck0 + st.ck.len()) * GDN_CK
         c.gdn[li] = st
 
 ## SiLU.
@@ -204,7 +211,7 @@ fn gdn_advance(g Gdn, mut st GdnState, t int, eps float) List[float]
     betas := st.gb[at + ng..at + ng + g.nv]
     outs := gdn_heads(g, mut st.s, qs, ks, c, gks, betas, scale)
     st.n = t + 1
-    if st.n % GDN_CK == 0 and st.ck.len() < st.n / GDN_CK
+    if st.n % GDN_CK == 0 and st.ck0 + st.ck.len() < st.n / GDN_CK
         st.ck.push(st.s)
     outs
 
@@ -353,7 +360,9 @@ fn rec_layer_fwd(m Model, l Layer, x List[float], mut c Cache, li int) List[floa
     g := l.gdn else return x
     cfg := m.cfg
     h := pre_norm(m, x, l.ln1, l.ln1b)
-    p0 := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+    mut p0 := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+    if al := g.alpha
+        p0[2] = p0[2].concat(matvec(m.d, al, m.bf, h))
     p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
     y := gdn_token(g, p, mut c.gdn[li], cfg.eps)
     o := post_norm(m, matvec(m.d, l.o, m.bf, y), l.post1)
@@ -381,9 +390,10 @@ fn rec_layer_multi(
     nt := xs.len()
     hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
     p := matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns)
+    pa := if al := g.alpha then matvecs_k_ns(m.d, [al], m.bf, hs, mut ns)[0] else List[List[float]]()
     mut ys := List[List[float]]()
     for j in 0..nt
-        pj := [p[0][j], p[1][j], p[2][j]]
+        pj := [p[0][j], p[1][j], if pa.is_empty() then p[2][j] else p[2][j].concat(pa[j])]
         ys.push(gdn_token(
             g,
             if kd := g.kda then kda_p(m, kd, pj, hs[j]) else pj,
@@ -525,6 +535,21 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
         for t in cut..40
             assert_eq(gdn_token(g, inp(t), mut c.gdn[0], 0.000001), want[t])
             c.pos += 1
+    # Only the last copy kept (as a prefix file holds the state, kvstate.ail):
+    # a cut after it replays from it, one before it from zeros.
+    for t in 40..70
+        want.push(gdn_token(g, inp(t), mut c.gdn[0], 0.000001))
+        c.pos += 1
+    assert_eq(c.gdn[0].ck.len(), 2)
+    for cut in [69, 50, 20]
+        mut d := c
+        d.gdn[0].ck = [c.gdn[0].ck[1]]
+        d.gdn[0].ck0 = 1
+        truncate(mut d, cut)
+        for t in cut..70
+            assert_eq(gdn_token(g, inp(t), mut d.gdn[0], 0.000001), want[t])
+            d.pos += 1
+        assert_eq(d.gdn[0].ck0 + d.gdn[0].ck.len(), 2)
 
 ## KDA with every key feature of a head given its head's gate input is the
 ## gated delta net with one gate a head: the same states, token after token.
