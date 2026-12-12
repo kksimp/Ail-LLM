@@ -18,23 +18,22 @@ as a whole token on the GPU (see [On the GPU](#on-the-gpu)). The recurrent and h
 and Neural Engine options refuse other architectures with a note. The encoders (`embed`) and
 T5 put their Q8_0 and Q4_0 products on the GPU with `--gpu-layers exact`, the CPU's bits
 (below, [USAGE.md](USAGE.md#embeddings)). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
-Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0, TQ1_0 and
-TQ2_0 to Q4_0, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M to Q6_K at load, value for value
-(a matrix with a super-block whose Q6_K scale would not be an exact half takes the Q8_0 copy below;
-`src/llm/iq.ail`; the codebooks in `src/llm/iq_grids.ail` are generated from ggml's
-`ggml-common.h` by `tools/gen_iq_grids.py`); Q5_0 and MXFP4 experts on AIL's `sums_q5_0` and `sums_mxfp4` (one token at
+Q8_0 on the integer kernels, with Q5_0 and IQ4_NL matrices widened to Q8_0, and TQ1_0 and
+TQ2_0 to Q4_0 at load, value for value; Q5_0 and MXFP4 experts on AIL's `sums_q5_0` and `sums_mxfp4` (one token at
 a time; kksimp/ail#2270); F32, F16, BF16, Q4_1 and Q5_1 experts by dequantized rows (IQ4_NL
-experts widen to Q8_0 and IQ4_XS matrices and experts take the Q8_0 copy below, experts within
-`AIL_LLM_WIDEN_MAX`),
-and IQ2_XXS, IQ2_XS and IQ2_S matrices on AIL's Q8_0 block sums: each keeps a Q8_0 copy
-of its signed grid weights (about 1.06 bytes a weight beside the file) and the scales are folded
-in AIL (`src/llm/iq2q8.ail`; `AIL_LLM_IQ2=rows` takes dequantized rows instead). That
-is about half llama.cpp's decode speed; kernels that read IQ2 in place are asked for in kksimp/ail#2583.
-IQ4_XS keeps the same copy (`q` the IQ4_NL value of each nibble, `d * (ls - 32)` the scale of
-each 32). I-quant experts (3-D) widen or take the copy only while the file so widened stays within
-`AIL_LLM_WIDEN_MAX` MiB (4096 by default; the load's peak is about twice that), IQ3 and IQ1 ones
-to Q6_K first; ternary TQ2_0 and TQ1_0 experts within the same limit become Q2_K (scales 1, `d`
-and `dmin` the block's scale: exact) and run on its kernels; past it they stay dequantized rows. Mixtures of experts (`src/llm/moe.ail`) follow
+experts widen to Q8_0 within `AIL_LLM_WIDEN_MAX`). The I-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS and IQ3_S, matrices and experts, run on AIL's `rows_iq1_*`, `rows_iq2_*` and `rows_iq3_*`
+kernels, read in place (`src/llm/iqk.ail`; the dequantized rows of `src/llm/iq.ail` are the
+reference, its codebooks in `src/llm/iq_grids.ail` generated from ggml's `ggml-common.h` by
+`tools/gen_iq_grids.py`). With `--act 8` IQ3_S and IQ1_M matrices, where Q6_K is faster, and with
+`AIL_LLM_WIDEN=1` (for the GPU options) all IQ3 and IQ1 ones load as Q6_K instead, value for value, where every super-block's
+Q6_K scale is an exact half (experts within `AIL_LLM_WIDEN_MAX`), at 4 to 6 times the memory. IQ4_XS
+matrices and experts keep a Q8_0 copy (`src/llm/iqq8.ail`): each weight's `q`, the IQ4_NL value of
+its nibble, as Q8_0 blocks (about 1.06 bytes a weight beside the file) and `d * (ls - 32)` the
+scale of each 32, folded in AIL (`AIL_LLM_IQ2=rows` keeps dequantized rows instead), experts only
+while the file and copies stay within `AIL_LLM_WIDEN_MAX` MiB (4096 by default; the load's peak is
+about twice that); past it they stay dequantized rows. Ternary TQ2_0 and TQ1_0 experts within the
+same limit become Q2_K (scales 1, `d` and `dmin` the block's scale: exact) and run on its kernels. Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
 routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
 GroveMoE's chunk experts. On the CPU a pass's tokens are grouped by expert, each picked expert

@@ -1,0 +1,165 @@
+use std.env
+
+# IQ4_XS products on AIL's Q8_0 block sums (`sums_q8_0`, type.bytes.25):
+# each weight is `d * (ls - 32) * q` with `q` the IQ4_NL value of its nibble
+# (an `i8`) and `ls` a 6-bit scale a block of 32. A matrix keeps a copy of
+# its `q` as Q8_0 blocks (34 bytes, the scale bytes zero) and, a
+# super-block of 256, `d` as an `f32` and the eight `ls - 32` (12 bytes) in
+# `aux`, made at load (`glin`); experts too, under `AIL_LLM_WIDEN_MAX`. A
+# product is each row's exact block sums against the inputs' three digit
+# planes (`gpack`, as a Q8_0 product packs them), each block's sum times
+# its scale and the input scale, added in order. The 8-bit activation mode
+# (`--act 8`) packs one `i8` plane, as for Q8_0. About 1.06 bytes a weight
+# more than the file, for products some 5 times faster than dequantized
+# rows; `AIL_LLM_IQ2=rows` keeps the rows. The other I-quants run on AIL's
+# kernels in place (iqk.ail).
+
+## Whether IQ4_XS matrices load with their Q8_0 copies (`AIL_LLM_IQ2`).
+pub fn iq_q8_on() bool
+    (env.get("AIL_LLM_IQ2") else "") != "rows"
+
+## Whether `m` is an IQ4_XS matrix with its Q8_0 copy (`iq_q8_aux`).
+fn has_iqc(m QLin) bool
+    is_iqc(m.fmt) and m.aux.len() == 2
+
+## The formats with a Q8_0 copy: IQ4_XS.
+fn is_iqc(fmt int) bool
+    fmt == FMT_IQ4_XS
+
+## The `aux` of `is_iqc` matrix `m`: its Q8_0 copy, and each super-block's
+## `d` as an `f32` and its eight `ls - 32` as `i8`s, 12 bytes.
+fn iq_q8_aux(d bytes, m QLin) List[bytes]
+    step := 64
+    n := (m.rows + step - 1) / step
+    parts := [iqc_q8_rows(d, m, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+    mut copy := List[u8]()
+    copy.reserve(m.rows * iqc_row_bytes(m))
+    mut meta := List[u8]()
+    for p in parts
+        copy.push_bytes(p[0])
+        meta.push_bytes(p[1])
+    [bytes.from_list(copy), bytes.from_list(meta)]
+
+## The bytes of a row of `iq_q8_aux`'s second part.
+fn iq_q8_meta_row_bytes(m QLin) int
+    (m.cols / 256) * 12
+
+## The bytes of a row of `m`'s Q8_0 copy.
+fn iqc_row_bytes(m QLin) int
+    (m.cols / GBLOCK) * 34
+
+## Rows `r0` to `r1 - 1` of `iq_q8_aux`'s two parts.
+fn iqc_q8_rows(d bytes, m QLin, r0 int, r1 int) List[bytes]
+    rb := dq_row_bytes(m.fmt, m.cols)
+    mut out := List[u8]()
+    out.reserve((r1 - r0) * iqc_row_bytes(m))
+    mut meta := List[u8]()
+    for r in r0..r1
+        for sb in 0..m.cols / 256
+            iqc_super(mut out, mut meta, d, m.woff + r * rb + sb * 136)
+    [bytes.from_list(out), bytes.from_list(meta)]
+
+## The eight Q8_0 blocks of the IQ4_XS super-block at `b` (two zero bytes,
+## then each weight's `q`), and its `d` and scales in `meta`.
+fn iqc_super(mut out List[u8], mut meta List[u8], d bytes, b int)
+    sh := d.u16_le(b + 2)
+    meta.push_f32_le(d.f16_le(b))
+    for ib in 0..8
+        ls := ((d.u8(b + 4 + ib / 2) >> (4 * (ib % 2))) & 15) | (((sh >> (2 * ib)) & 3) << 4)
+        meta.push(((ls - 32) & 255).to_u8())
+    for ib in 0..8
+        out.push(0.to_u8())
+        out.push(0.to_u8())
+        q := b + 8 + 16 * ib
+        for j in 0..GBLOCK
+            out.push((IQ4_NL_VALUES[(d.u8(q + j % 16) >> (4 * (j / 16))) & 15] & 255).to_u8())
+
+## The inputs of a product of `m` (`x` as it sees it, `llama_in`): the three
+## digit planes and block scales a Q8_0 product packs.
+fn iqc_pack(x List[float], m QLin) GPack
+    gpack_par(x, iqc_as_q8(m))
+
+## `iqc_pack` on this thread (inside a parallel loop: a mixture's experts).
+fn iqc_pack_seq(x List[float], m QLin) GPack
+    gpack(x, iqc_as_q8(m))
+
+## `m` as a Q8_0 product packs its inputs.
+fn iqc_as_q8(m QLin) QLin
+    mut mq := m
+    mq.fmt = FMT_Q8_0
+    mq.act8 = m.act8
+    mq.group = GBLOCK
+    mq.llr = false
+    mq.aux = []
+    mq
+
+## The byte `v` as a signed `i8`.
+fn iq_i8(v int) int
+    if v >= 128 then v - 256 else v
+
+## `m` (with its Q8_0 copy) times `x0`, its rows in parallel parts; each
+## row plus its bias.
+fn iqc_matvec(d bytes, m QLin, x0 List[float]) List[float]
+    p := iqc_pack(llama_in(x0, m), m)
+    step := 64
+    n := (m.rows + step - 1) / step
+    [iqc_rows(d, m, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n].flatten()
+
+## Rows `r0` to `r1 - 1` of `iqc_matvec`.
+fn iqc_rows(d bytes, m QLin, p GPack, r0 int, r1 int) List[float]
+    nb := m.cols / GBLOCK
+    rb8 := iqc_row_bytes(m)
+    w := m.aux[0]
+    mrb := iq_q8_meta_row_bytes(m)
+    one := p.planes == 1
+    mut s0 := List[int]()
+    mut s1 := List[int]()
+    mut s2 := List[int]()
+    mut out := List[float]()
+    out.reserve(r1 - r0)
+    for r in r0..r1
+        o := r * rb8
+        s0.sums_q8_0(w[o..o + rb8], p.x0)
+        if not one
+            s1.sums_q8_0(w[o..o + rb8], p.x1)
+            s2.sums_q8_0(w[o..o + rb8], p.x2)
+        mut acc := 0.0
+        for sb in 0..nb / 8
+            mo := r * mrb + 12 * sb
+            dm := m.aux[1].f32_le(mo)
+            for ib in 0..8
+                g := 8 * sb + ib
+                full := if one then s0[g] else s0[g] + 256 * s1[g] + 65536 * s2[g]
+                acc += dm * iq_i8(m.aux[1].u8(mo + 4 + ib)).to_float() * p.sx[g] * full.to_float()
+        out.push(if m.bias.is_empty() then acc else acc + m.bias[r])
+    out
+
+@test fn iq4_xs_iqc_matches_the_rows()
+    d := bytes.from_hex("003aa54dca182530bb1d6d132cded6237b2ed91e3f721fcb1971174494d6493c9d5c3460be31201e69fedaa0eee8b9997f5c7c2999fdafe593253cd654af4dfad71427a0aeb3fee9232f8af2211f9ee491c5b10becb5563bfc1e6f93427ecbc8fe2955e5cd8e46dc8ed4b7c2764d2a5a4d767706f85d8690024ad6bda3401be9c8cbccc935f6cd1f") else b""
+    m := QLin(
+        woff: 0,
+        soff: 0,
+        boff: 0,
+        rows: 1,
+        cols: 256,
+        bits: 4,
+        group: GBLOCK,
+        bias: [],
+        accel: false,
+        act8: false,
+        act16: 0,
+        tasks: 0,
+        fmt: FMT_IQ4_XS,
+        aux: [],
+        llr: false,
+    )
+    mut mq := m
+    mq.aux = iq_q8_aux(d, m)
+    x := [((j * 37) % 101 - 50).to_float() / 7.0 for j in 0..256]
+    wr := dq_row(d, m, 0)
+    want := x.dot(wr)
+    mut size := 0.0
+    for j in 0..256
+        size += (wr[j] * x[j]).abs()
+    got := iqc_matvec(d, mq, x)[0]
+    assert(size > 0.0 and (got - want).abs() <= 1e-4 * size)

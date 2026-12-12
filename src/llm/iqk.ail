@@ -1,0 +1,213 @@
+use std.env
+
+# I-quant products on AIL's in-place row kernels, matrices and a mixture's
+# experts alike: IQ2_XXS, IQ2_XS and IQ2_S on `rows_iq2_xxs`, `rows_iq2_xs`
+# and `rows_iq2_s` (type.bytes.73 of AIL, kksimp/ail#2583), IQ3_XXS, IQ3_S,
+# IQ1_S and IQ1_M on `rows_iq3_xxs`, `rows_iq3_s`, `rows_iq1_s` and
+# `rows_iq1_m` (type.bytes.74). Each kernel reads the weights in place and
+# takes each super-block's exact integer sum against the inputs (`gpack`
+# with one scale a group of 256: one `i8` plane in the 8-bit mode,
+# `--act 8`, three digit planes otherwise) and the fold
+# `acc = acc + sx * (d * f * v)` in one call, one row at a time in an AVX2
+# or `sdot` kernel. Nothing is kept beside the file, and no setting reads
+# the environment, so the experts' parallel loops take it too. IQ3 and IQ1
+# matrices load as Q6_K instead with `AIL_LLM_WIDEN=1` (`iq_widen_on`, for
+# the GPU options), and IQ3_S and IQ1_M ones with `--act 8` (`load_for`,
+# faster there), at 4 to 6 times the memory.
+
+## Whether `fmt` is IQ2_XXS, IQ2_XS or IQ2_S.
+fn is_iq2(fmt int) bool
+    fmt == FMT_IQ2_XXS or fmt == FMT_IQ2_XS or fmt == FMT_IQ2_S
+
+## Whether `m` runs on AIL's I-quant row kernels.
+fn iq_kernel(m QLin) bool
+    is_iq(m.fmt) and m.cols % 256 == 0
+
+## Whether IQ3 and IQ1 matrices widen to Q6_K at load (`AIL_LLM_WIDEN=1`):
+## the GPU options run Q6_K, not the I-quants.
+fn iq_widen_on() bool
+    (env.get("AIL_LLM_WIDEN") else "") == "1"
+
+## The inputs of a product of `m` (`x` as it sees it): one scale a super-block of 256, no correction (the I-quant
+## weights have no offset).
+fn iqk_pack(x List[float], m QLin) GPack
+    gpack_par(x, iqk_as_q8(m))
+
+## `iqk_pack` on this thread (inside a parallel loop: a mixture's experts).
+fn iqk_pack_seq(x List[float], m QLin) GPack
+    gpack(x, iqk_as_q8(m))
+
+## `m` as its inputs are packed: as for Q8_0, one scale a group of 256.
+fn iqk_as_q8(m QLin) QLin
+    mut mq := m
+    mq.fmt = FMT_Q8_0
+    mq.group = Q4K_GROUP
+    mq.llr = false
+    mq.aux = []
+    mq
+
+## `m` times `x0`, its rows in parallel parts; each row plus its bias.
+fn iqk_matvec(d bytes, m QLin, x0 List[float]) List[float]
+    p := iqk_pack(llama_in(x0, m), m)
+    step := 64
+    n := (m.rows + step - 1) / step
+    [iqk_rows(d, m, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n].flatten()
+
+## `iqk_matvec` of each of `ms` against the one input `x` (a mixture's gate
+## and up products): the input packed once for each run of matrices that
+## pack it alike, then all their rows in one parallel loop (`iqk_stack`), not
+## a loop of each. The numbers of `iqk_matvec` of each.
+fn iqk_matvecs(d bytes, ms List[QLin], x List[float]) List[List[float]]
+    mut ps := List[GPack]()
+    for i in 0..ms.len()
+        if i > 0 and iqk_packs_alike(ms[i - 1], ms[i])
+            ps.push(ps[i - 1])
+        else
+            ps.push(iqk_pack(llama_in(x, ms[i]), ms[i]))
+    iqk_stack(d, ms, ps)
+
+## `iqk_matvec` of each of `ms` against its own input `xs[i]` (a mixture's
+## down products): the inputs packed in one parallel loop, then all the rows
+## in a second (`iqk_stack`).
+fn iqk_matvecs_each(d bytes, ms List[QLin], xs List[List[float]]) List[List[float]]
+    iqk_stack(d, ms, [iqk_pack_seq(llama_in(xs[i], ms[i]), ms[i]) par for i in 0..ms.len()])
+
+## Whether `a` and `b` take the same packing of one input.
+fn iqk_packs_alike(a QLin, b QLin) bool
+    a.cols == b.cols and a.fmt == b.fmt and a.llr == b.llr and a.act8 == b.act8 and a.act16 == b.act16
+
+## The rows of `ms` stacked, each matrix against its packed input `ps[i]`, in
+## one parallel loop of `task_rows` rows a task; then each matrix's rows
+## apart. A row's number never depends on its task.
+fn iqk_stack(d bytes, ms List[QLin], ps List[GPack]) List[List[float]]
+    mut total := 0
+    for q in ms
+        total += q.rows
+    rs := task_rows(ms[0], total)
+    steps := (total + rs - 1) / rs
+    parts := [iqk_stack_rows(d, ms, ps, i * rs, total.min((i + 1) * rs)) par for i in 0..steps]
+    all := parts.flatten()
+    mut outs := List[List[float]]()
+    mut at := 0
+    for q in ms
+        outs.push(all[at..at + q.rows])
+        at += q.rows
+    outs
+
+## Stacked rows `a` to `b - 1` of `iqk_stack`.
+fn iqk_stack_rows(d bytes, ms List[QLin], ps List[GPack], a int, b int) List[float]
+    mut out := List[float]()
+    out.reserve(b - a)
+    mut base := 0
+    for i in 0..ms.len()
+        lo := a.max(base) - base
+        hi := b.min(base + ms[i].rows) - base
+        if lo < hi
+            out.extend(iqk_rows(d, ms[i], ps[i], lo, hi))
+        base += ms[i].rows
+    out
+
+## Rows `r0` to `r1 - 1` of `iqk_matvec`.
+fn iqk_rows(d bytes, m QLin, p GPack, r0 int, r1 int) List[float]
+    nb := m.cols / 256
+    w := m.woff
+    e := w + m.rows * nb * iq_block_bytes(m.fmt)
+    mut ys := List[float]()
+    f := m.fmt
+    if f == FMT_IQ2_XXS
+        ys.rows_iq2_xxs(d[w..e], p.xr, p.sx, [], nb, r0, r1)
+    elif f == FMT_IQ2_XS
+        ys.rows_iq2_xs(d[w..e], p.xr, p.sx, [], nb, r0, r1)
+    elif f == FMT_IQ2_S
+        ys.rows_iq2_s(d[w..e], p.xr, p.sx, [], nb, r0, r1)
+    elif f == FMT_IQ3_XXS
+        ys.rows_iq3_xxs(d[w..e], p.xr, p.sx, [], nb, r0, r1)
+    elif f == FMT_IQ3_S
+        ys.rows_iq3_s(d[w..e], p.xr, p.sx, [], nb, r0, r1)
+    elif f == FMT_IQ1_S
+        ys.rows_iq1_s(d[w..e], p.xr, p.sx, [], nb, r0, r1)
+    else
+        ys.rows_iq1_m(d[w..e], p.xr, p.sx, [], nb, r0, r1)
+    if m.bias.is_empty()
+        return ys
+    [ys[i] + m.bias[r0 + i] for i in 0..r1 - r0]
+
+@test fn iq_kernels_match_the_rows()
+    # One row of each I-quant format from the test blocks, against inputs of
+    # mixed sizes: the products agree with the dequantized row's to the
+    # rounding of the inputs (three digits for a group of 256, as for Q4_K, or
+    # one in the 8-bit mode).
+    for blk in IQ_TEST_BLOCKS
+        fmt := blk.0
+        if not is_iq(fmt)
+            continue
+        d := bytes.from_hex(blk.1) else b""
+        mut m := QLin(
+            woff: 0,
+            soff: 0,
+            boff: 0,
+            rows: 1,
+            cols: 256,
+            bits: 4,
+            group: GBLOCK,
+            bias: [],
+            accel: false,
+            act8: false,
+            act16: 0,
+            tasks: 0,
+            fmt: fmt,
+            aux: [],
+            llr: false,
+        )
+        x := [((j * 37) % 101 - 50).to_float() / 7.0 for j in 0..256]
+        want := x.dot(iq_row(d, fmt, 0, 256))
+        got := iqk_matvec(d, m, x)[0]
+        wr := iq_row(d, fmt, 0, 256)
+        mut size := 0.0
+        for j in 0..256
+            size += (wr[j] * x[j]).abs()
+        assert(size > 0.0 and (got - want).abs() <= 1e-4 * size)
+        m.act8 = true
+        got8 := iqk_matvec(d, m, x)[0]
+        assert((got8 - want).abs() <= 1e-2 * size and got8 != got)
+
+@test fn iq_stacked_products_keep_the_bits()
+    # Several matrices of one format over the same bytes, a task of one row
+    # and of many: each the numbers of its own `iqk_matvec`.
+    for blk in IQ_TEST_BLOCKS
+        fmt := blk.0
+        if not is_iq(fmt)
+            continue
+        one := bytes.from_hex(blk.1) else b""
+        mut buf := List[u8]()
+        for _k in 0..3
+            buf.push_bytes(one)
+        d := bytes.from_list(buf)
+        mut a := QLin(
+            woff: 0,
+            soff: 0,
+            boff: 0,
+            rows: 3,
+            cols: 256,
+            bits: 4,
+            group: GBLOCK,
+            bias: [],
+            accel: false,
+            act8: false,
+            act16: 0,
+            tasks: 0,
+            fmt: fmt,
+            aux: [],
+            llr: false,
+        )
+        mut b := a
+        b.rows = 2
+        b.woff = one.len()
+        b.bias = [0.5, -1.25]
+        x := [((j * 37) % 101 - 50).to_float() / 7.0 for j in 0..256]
+        y := [((j * 11) % 23 - 11).to_float() / 3.0 for j in 0..256]
+        for t in [1, 0]
+            a.tasks = t
+            b.tasks = t
+            assert_eq(iqk_matvecs(d, [a, b, a], x), [iqk_matvec(d, a, x), iqk_matvec(d, b, x), iqk_matvec(d, a, x)])
+            assert_eq(iqk_matvecs_each(d, [b, a], [x, y]), [iqk_matvec(d, b, x), iqk_matvec(d, a, y)])
