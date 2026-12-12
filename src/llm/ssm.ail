@@ -524,6 +524,122 @@ fn ssm2_run(
             sts.push(st)
     (outs, sts)
 
+## Mamba's scan of channels `c0` to `c1 - 1` (part `pt`) over the tokens of
+## a run, from the state `old` (`scan2_run_part` for `scan1_part`): `xs[t]`,
+## `sps[t]`, `bvs[t]` and `cvs[t]` token `t`'s convolved channels, time
+## steps, B and C. Each number is computed as `scan1_part` computes it.
+fn scan1_run_part(
+    s Ssm,
+    old ref SsmState,
+    xs List[List[float]],
+    sps List[List[float]],
+    bvs List[List[float]],
+    cvs List[List[float]],
+    keep List[bool],
+    pt int,
+    c0 int,
+    c1 int,
+) RunPart
+    ds := s.d_state
+    base := c0 * ds
+    n := (c1 - c0) * ds
+    mut cur := if old.rd == 0 then old.s[base..base + n] else old.rows[pt].v[0..n]
+    mut ys := List[List[float]]()
+    mut sts := List[ref SsmPart]()
+    for t in 0..xs.len()
+        x := xs[t]
+        sp := sps[t]
+        bv := bvs[t]
+        cv := cvs[t]
+        mut y := List[float]()
+        y.reserve(c1 - c0)
+        for c in c0..c1
+            xdt := x[c] * sp[c]
+            at := c * ds - base
+            mut sum := 0.0
+            for j in 0..ds
+                v := cur[at + j] * (sp[c] * s.a[c * ds + j]).exp() + bv[j] * xdt
+                sum += v * cv[j]
+                cur[at + j] = v
+            y.push(sum + x[c] * s.d[c])
+        if keep[t]
+            sts.push(ref SsmPart(v: cur.concat(y)))
+        ys.push(y)
+    RunPart(ys: ys, sts: sts)
+
+## Mamba's mixer over the tokens of a long prompt run (`ssm_mid` token after
+## token, as `ssm2_run`): the convolution token after token, `ssm_x` and
+## `ssm_dt` for every token at once (`matvecs_k_ns`, each token's numbers
+## those of `matvec`), the scan with each part of the channels over every
+## token on the pool, then the gate. The gated outputs and the states after
+## the tokens `keep` names (`st` for the others).
+fn ssm1_run(
+    m Model,
+    s Ssm,
+    st ref SsmState,
+    projs List[List[float]],
+    keep List[bool],
+    mut ns List[int],
+)(List[List[float]], List[ref SsmState])
+    di := s.d_inner
+    ds := s.d_state
+    r := s.rank
+    nt := projs.len()
+    mut xs := List[List[float]]()
+    mut convs := List[List[float]]()
+    mut cst := st
+    for t in 0..nt
+        x, conv := ssm_conv(s, cst, projs[t][..di])
+        xs.push(x)
+        convs.push(conv)
+        cst = ref SsmState(conv: conv, s: [])
+    xdbs := matvecs_k_ns(m.d, [s.xproj], m.bf, xs, mut ns)[0]
+    mut dts := List[List[float]]()
+    mut bvs := List[List[float]]()
+    mut cvs := List[List[float]]()
+    for xdb in xdbs
+        if s.bc_rms
+            dts.push(rms_opt(xdb[..r], s.dt_norm, m.cfg.eps))
+            bvs.push(rms_opt(xdb[r..r + ds], s.b_norm, m.cfg.eps))
+            cvs.push(rms_opt(xdb[r + ds..r + 2 * ds], s.c_norm, m.cfg.eps))
+        else
+            dts.push(xdb[..r])
+            bvs.push(xdb[r..r + ds])
+            cvs.push(xdb[r + ds..r + 2 * ds])
+    dtws := matvecs_k_ns(m.d, [s.dt], m.bf, dts, mut ns)[0]
+    sps := [[softplus(w[c]) for c in 0..di] for w in dtws]
+    parts := [
+        scan1_run_part(
+            s,
+            st,
+            xs,
+            sps,
+            bvs,
+            cvs,
+            keep,
+            p,
+            p * di / SSM_PARTS,
+            (p + 1) * di / SSM_PARTS,
+        ) par
+        for p in 0..SSM_PARTS
+    ]
+    mut outs := List[List[float]]()
+    mut sts := List[ref SsmState]()
+    mut k := 0
+    for t in 0..nt
+        mut y := List[float]()
+        y.reserve(di)
+        for pt in parts
+            y.extend(pt.ys[t])
+        z := projs[t][di..2 * di]
+        outs.push([silu1(z[c]) * y[c] for c in 0..di])
+        if keep[t]
+            sts.push(ref SsmState(conv: convs[t], s: [], rows: [pt.sts[k] for pt in parts], rd: ds))
+            k += 1
+        else
+            sts.push(st)
+    (outs, sts)
+
 ## Mamba-2's grouped RMSNorm of the gated outputs `y` (none where the layer
 ## has none).
 fn ssm2_norm(m Model, s Ssm, y List[float]) List[float]
@@ -744,9 +860,16 @@ fn ssm_layer_multi(
         for t in 0..nt
             caches[owner[t]].ss[li] = nsts[t]
             pend[t][li] = nsts[t]
-    elif s.v2 and not keep.is_empty()
+    elif not keep.is_empty()
         # A long prompt run, one stream (`steps_hidden_long`).
-        runs, nsts := ssm2_run(m, s, caches[0].ss[li], projs, keep)
+        runs, nsts := if s.v2 then ssm2_run(m, s, caches[0].ss[li], projs, keep) else ssm1_run(
+            m,
+            s,
+            caches[0].ss[li],
+            projs,
+            keep,
+            mut ns,
+        )
         ys = runs
         caches[0].ss[li] = nsts[nt - 1]
         for t in 0..nt
