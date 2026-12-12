@@ -23,7 +23,11 @@ TQ2_0 to Q4_0, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M to Q6_K at load, value for va
 (a matrix with a super-block whose Q6_K scale would not be an exact half takes the Q8_0 copy below;
 `src/llm/iq.ail`; the codebooks in `src/llm/iq_grids.ail` are generated from ggml's
 `ggml-common.h` by `tools/gen_iq_grids.py`); Q5_0 and MXFP4 experts on AIL's `sums_q5_0` and `sums_mxfp4` (one token at
-a time; kksimp/ail#2270); F32, F16, BF16, Q4_1 and Q5_1 experts by dequantized rows (IQ4_NL
+a time; kksimp/ail#2270); F32, F16, BF16, Q4_1 and Q5_1 experts by dequantized rows (2-D Q4_1
+and Q5_1 matrices keep a Q4_0 or Q5_0 copy of their blocks and each block's `d` and `m`: a weight
+`d * q + m` is the Q4_0 weight `d * (q - 8)` plus `8 * d + m`, so a row is its Q4_0 or Q5_0
+product plus the table dotted with the inputs' block sums, `src/llm/q41.ail`, about 10 times
+faster; `AIL_LLM_Q41=rows` takes dequantized rows instead; IQ4_NL
 experts widen to Q8_0 and IQ4_XS matrices and experts take the Q8_0 copy below, experts within
 `AIL_LLM_WIDEN_MAX`),
 and IQ2_XXS, IQ2_XS and IQ2_S matrices on AIL's Q8_0 block sums: each keeps a Q8_0 copy
