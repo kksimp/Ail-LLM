@@ -8,7 +8,7 @@ streams; the router reads the latent and routing features. The reference for src
 import numpy as np
 
 import ssm_ref
-from gguf_ref import dequant, dequant_rows, read_gguf
+from gguf_ref import dequant, dequant_rows, read_gguf, stop_ids
 
 
 def silu(x):
@@ -83,7 +83,7 @@ class MetisModel:
         self.V = [[] for _ in range(self.n_layers)]
         self.st = [ssm_ref.new_state(self.L[i % self.n_phys]["ssm"]) if self.L[i % self.n_phys]["ssm"] else None
                    for i in range(self.n_layers)]
-        self.cfg = {"eos_token_id": [meta.get("tokenizer.ggml.eos_token_id")]}
+        self.cfg = {"eos_token_id": stop_ids(meta)}
 
     def rms(self, x, w=None):
         y = x / np.sqrt(np.mean(x * x) + self.eps)
