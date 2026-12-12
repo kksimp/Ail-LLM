@@ -48,11 +48,26 @@ def read_gguf(path):
         if t == 9:
             et, n = take("I"), take("Q")
             if et == 8:
-                for _ in range(n):
-                    at[0] += 8 + struct.unpack_from("<Q", data, at[0])[0]
+                # Strings are skipped, but for the vocabulary's end-of-turn texts (stop_ids).
+                found = {}
+                for i in range(n):
+                    k = struct.unpack_from("<Q", data, at[0])[0]
+                    if key[0] == "tokenizer.ggml.tokens" and k < 64:
+                        w = bytes(data[at[0] + 8:at[0] + 8 + k]).decode("utf-8", "replace")
+                        if w in EOT_TEXTS and w not in found:
+                            found[w] = i
+                    at[0] += 8 + k
+                if key[0] == "tokenizer.ggml.tokens":
+                    meta["tokenizer.ggml.eot_texts"] = found
                 return None
             if n > 4096:
-                at[0] += n * struct.calcsize("<" + SCALAR[et])
+                size = struct.calcsize("<" + SCALAR[et])
+                if key[0] == "tokenizer.ggml.token_type" and "tokenizer.ggml.eot_texts" in meta:
+                    # Only control and user-defined tokens end a generation (ail-llm's specials).
+                    meta["tokenizer.ggml.eot_texts"] = {
+                        w: i for w, i in meta["tokenizer.ggml.eot_texts"].items()
+                        if struct.unpack_from("<" + SCALAR[et], data, at[0] + i * size)[0] in (3, 4)}
+                at[0] += n * size
                 return None
             # A short array of numbers (per-layer values: LFM2's head_count_kv; OpenELM's and
             # DeciLM's head counts and widths; Apertus's xIELU).
@@ -65,9 +80,10 @@ def read_gguf(path):
     take("I")
     n_tensors, n_meta = take("Q"), take("Q")
     meta = {}
+    key = [""]
     for _ in range(n_meta):
-        key = text()
-        meta[key] = value(take("I"))
+        key[0] = text()
+        meta[key[0]] = value(take("I"))
     infos = []
     for _ in range(n_tensors):
         name = text()
@@ -269,12 +285,27 @@ class LazyMat:
                                for r in range(self.r0, self.r1, step)])
 
 
+# The texts ail-llm and llama.cpp take as an end of generation wherever a vocabulary has
+# them (src/llm/tok.ail EOG_TEXTS).
+EOT_TEXTS = ["<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<end_of_turn>",
+             "<|endoftext|>", "<|eom_id|>", "<EOT>", "_<EOT>", "[EOT]", "[EOS]", "<|end_of_text|>",
+             "<end_of_utterance>", "<\uff5cend\u2581of\u2581sentence\uff5c>", "</s>", "<|flush|>", "<|calls|>",
+             "<eos>", "<turn|>", "<|tool_response>", "[e~[", "<|ifm|im_end|>"]
+
+
+def stop_ids(meta):
+    """The ids that end generation: the end token, the file's eot_token_id and every token of
+    the vocabulary's EOT_TEXTS (llama.cpp's end-of-generation set)."""
+    ids = [meta.get("tokenizer.ggml.eos_token_id", -1), meta.get("tokenizer.ggml.eot_token_id", -1)]
+    return ids + list(meta.get("tokenizer.ggml.eot_texts", {}).values())
+
+
 def get_opt(data, t, name):
     return dequant(data, t[name]).astype(np.float64) if name in t else None
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
@@ -313,8 +344,7 @@ class GModel(Model):
         data, meta, t = read_gguf(path)
         arch = meta["general.architecture"]
         g = lambda k, d=None: meta.get(f"{arch}.{k}", d)
-        eos = [meta.get(k, -1) for k in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"]]
-        self.cfg = {"eos_token_id": eos}
+        self.cfg = {"eos_token_id": stop_ids(meta)}
         self.n_layers = g("block_count") - g("nextn_predict_layers", 0)
         # Head counts and MLP widths may be per layer (OpenELM, DeciLM): lists. A KV head
         # count of 0 marks a layer without attention (LFM2's short convolutions, lfm.ail).
@@ -396,7 +426,7 @@ class GModel(Model):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "jamba" or (arch == "granitehybrid" and not g("rope.scaling.finetuned", True)):
             self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
-        elif arch in ("exaone-moe", "limite", "maple"):
+        elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1"):
             self.rope_on = [bool(w) for w in self.swa]
         elif arch == "llama4" and swa:
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
@@ -717,6 +747,7 @@ class GModel(Model):
             "clamp": (lambda c: float(c[i] if isinstance(c, list) else c))(g("swiglu_clamp_exp", 0.0)),
             "clamp_gate": arch in ("maple", "deepseek4", "deepseek41", "glm5-next", "hy_v4", "hy_v4_flash"),
             "sel_b": bias(f"{p}.exp_probs_b.bias"),
+            "sel_logits": arch in ("bienenelfe1", "kolibri1"),
             "sh": None, "sh_inp": bias(f"{p}.ffn_gate_inp_shexp.weight"),
         }
         # Dequantized experts kept for later tokens: about 3 GB of float32 over all layers
@@ -745,7 +776,9 @@ class GModel(Model):
             probs = 1.0 / (1.0 + np.exp(-lg))
         else:
             probs = lg
-        sel = probs + M["sel_b"] if M["sel_b"] is not None else probs
+        # Bienenelfe adds the selection bias to the logits.
+        base = lg if M["sel_logits"] else probs
+        sel = base + M["sel_b"] if M["sel_b"] is not None else base
         if M["groups"] > 1:
             # Group-limited routing: groups scored by their two best, the best kept.
             per = len(sel) // M["groups"]

@@ -6,7 +6,7 @@ layer_output_scale; a final RMSNorm without a weight and the logits times logit_
 for src/llm/talkie.ail."""
 import numpy as np
 
-from gguf_ref import dequant, dequant_rows, read_gguf
+from gguf_ref import dequant, dequant_rows, read_gguf, stop_ids
 
 
 class TalkieModel:
@@ -38,7 +38,7 @@ class TalkieModel:
         self.head = get("output.weight")
         self.K = [[] for _ in range(self.n_layers)]
         self.V = [[] for _ in range(self.n_layers)]
-        self.cfg = {"eos_token_id": [meta.get("tokenizer.ggml.eos_token_id")]}
+        self.cfg = {"eos_token_id": stop_ids(meta)}
 
     def rms(self, x):
         return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + self.eps)
