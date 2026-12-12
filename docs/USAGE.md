@@ -975,8 +975,17 @@ the TQ weight `d * (q - 1)` exactly and the experts run on the Q2_K kernels, a p
 together. That costs 84 bytes a 256 weights (TQ2_0 is 66, TQ1_0 54), so it happens only while
 the widened file stays within `AIL_LLM_WIDEN_MAX` MiB (4096 by default, the load's peak about
 twice that); past it the experts stay dequantized rows, about a hundred times slower. Maple's
-preview file needs `AIL_LLM_WIDEN_MAX=8000`, which fits a 32 GB machine. The TQ2_0 rows above
-are the OLMoE file requantized to TQ2_0 (`tools/check.py` all match).
+preview file needs `AIL_LLM_WIDEN_MAX=8000`, which fits a 32 GB machine, or the widening cache
+below. The TQ2_0 rows above are the OLMoE file requantized to TQ2_0 (`tools/check.py` all match).
+
+`AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` instead of memory, for any file that
+widens: the tensors are written 16 at a time and the file is mapped, so the load never holds
+more than a batch beside the mapping, and the experts widen whatever `AIL_LLM_WIDEN_MAX` says.
+The file is named by the model's file name, size and modification time and the widened size,
+and later loads of the same model map it at once (Maple's preview on the cloud box: the first
+load 58 s and 7.3 GB on disk, then about 10 ms; `--act 8` decode 13.3 tokens/s, exact 6.6, where
+its dequantized-row experts gave 0.27). The logits are the in-memory widening's bit for bit.
+Old files in `DIR` are not removed.
 
 OLMoE-1B-7B-0924-Instruct on the 4-core x86 cloud box (2026-12-12, 169 to 280 token prompts,
 tokens per second, llama.cpp CPU `llama-bench -t 4` pp256 and tg32 on the same box; the Q5_0
