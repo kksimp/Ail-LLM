@@ -713,6 +713,16 @@ prints where the time of a GGUF prompt's blocks went, by stage. `./run.sh shape 
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.
 
+A decode step's attention from 128 positions runs as tasks of a few query heads of one KV
+head (each key and value row read once for them all). The size is picked from the pool:
+the fewest rounds of the most heads (`step_heads`), so 4 threads take 3 heads a task on a
+1.5B (12 heads, 2 KV heads) and 12 threads one. `AIL_LLM_STEP_HEADS=N` sets it.
+`./run.sh stages MODEL_DIR --att N` times one layer's attention over N positions with each
+size on the pool and checks they give the same bits. 1.5B Q4_K_M, 4 cloud x86 threads, a
+layer: 1,024 positions 221 us by one head a task, 171 by three; 32,768 positions 7,023 and
+5,772 us. Decode `--act 8` after a 4,520-token prompt: 11.7-12.4 tok/s by one head, 13.0
+by three; after 19,025 tokens 4.35-4.52 and 5.43-5.46; the same logits.
+
 ## GGUF files
 
 A model can be one GGUF file in place of a model directory, in every command:
