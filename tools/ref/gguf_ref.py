@@ -1266,7 +1266,7 @@ class GModel(Model):
             G["S"][hh] = S
             o = S @ q / np.sqrt(hv)
             zz = z[hh * hv:(hh + 1) * hv]
-            out[hh] = self.rms(o, G["norm"]) * (1.0 / (1.0 + np.exp(-zz)) if kda else zz / (1.0 + np.exp(-zz)))
+            out[hh] = self.rms(o, G["norm"]) * (1.0 / (1.0 + np.exp(-zz)) if kda or G.get("sig") else zz / (1.0 + np.exp(-zz)))
         return G["out"] @ out.reshape(-1)
 
     def step(self, tok, pos):
@@ -1486,6 +1486,9 @@ def main():
     elif arch == "deepseek41":
         from ds41_ref import Ds41Model
         m = Ds41Model(path)
+    elif arch == "qwen4exp":
+        from q4x_ref import Q4xModel
+        m = Q4xModel(path)
     elif arch == "hy_v4_flash":
         from hy4f_ref import Hy4fModel
         m = Hy4fModel(path)
