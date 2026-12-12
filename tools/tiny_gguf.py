@@ -71,6 +71,8 @@ SPECS = {
     # then capped.
     "muse-glimmer": dict(lead=4, shared=0, qk_norm=True, att_gate=True, post_norms=True, swa=8,
                          extra={"logit_scale": 0.5, "final_logit_softcapping": 15.0}),
+    # Dense, Qwen 3's layout; q/k norms over each head's halves, a text token turning the first.
+    "sensenova_u1": dict(lead=4, shared=0, qk_norm=True, extra={"rope.freq_base_spatial": 5000.0}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 

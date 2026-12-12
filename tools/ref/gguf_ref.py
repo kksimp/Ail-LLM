@@ -447,6 +447,11 @@ class GModel(Model):
         self.n_rot = g("rope.dimension_count", self.hd)
         if arch == "deepseek2-ocr":
             self.n_rot = self.hd  # llama.cpp rotates the whole head whatever the file says
+        # SenseNova U1: a text token turns each head's temporal half only; its q/k norms are
+        # over the two halves apart.
+        self.qk_parts = 2 if arch == "sensenova_u1" else 1
+        if arch == "sensenova_u1":
+            self.n_rot = self.hd // 2
         half = self.n_rot // 2
         ar = np.arange(half, dtype=np.float64) * 2.0 / self.n_rot
         self.inv = 1.0 / (self.theta ** ar)
@@ -953,6 +958,10 @@ class GModel(Model):
         if w is not None and not each and len(w) == nh * self.hd and nh > 1:
             cur = self.norm(cur, w)
         cur = cur.reshape(nh, self.hd)
+        if w is not None and not each and len(w) == self.hd and self.qk_parts > 1:
+            p = self.hd // self.qk_parts
+            return np.stack([np.concatenate([self.norm(r[j * p:(j + 1) * p], w[j * p:(j + 1) * p])
+                                             for j in range(self.qk_parts)]) for r in cur])
         if each:
             cur = np.stack([self.norm(r, w[j]) for j, r in enumerate(cur)])
         elif w is not None and len(w) == self.hd:
