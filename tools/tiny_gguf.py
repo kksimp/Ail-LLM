@@ -2,7 +2,8 @@
 """A tiny random GGUF file of a mixture-of-experts architecture, for checking the graph
 (tools/check.py, and against llama.cpp) where every real checkpoint is too big for the
 machine. Its weights are random F32 numbers and its text is noise; only the arithmetic is
-being checked. The tokenizer is copied from another GGUF file's metadata.
+being checked. The tokenizer is copied from another GGUF file's metadata (tools/vocab_head.py makes
+one from the first bytes of a model too big to download).
 
     tools/tiny_gguf.py ARCH OUT.gguf VOCAB_FROM.gguf [--seed N]
 
@@ -24,7 +25,8 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             groups=0, groups_used=0, qkv_fused=False, qkv_bias=False, o_bias=False, att_gate=False,
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
-            no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False)
+            no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False, heads_arr=None,
+            gate_heads=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -91,6 +93,16 @@ SPECS = {
                               "post_norm_epsilon": 1e-5, "moe_latent_size": 32}),
     # Dense, one fused q/k/v of full width; the image expert's weights (unused by text) beside.
     "cogvlm": dict(lead=4, shared=0, kv=4, qkv_fused=True, vis=True),
+    # Laguna: per-layer query heads (6 on the full layers, 4 on the window ones), window 8 on
+    # three of four from the second (dense first), one dense layer then experts with a shared
+    # one, sigmoid routing with a selection bias, a softplus output gate a head, q and k norms;
+    # YaRN over 8 features on the full layers, plain rotation over all 16 on the window ones.
+    "laguna": dict(layers=6, heads_arr=[6, 4, 4, 4, 6, 4], qk_norm=True, att_gate=True, gate_heads=True,
+                   probs_b=True, gating=2, norm=True, scale=2.5, swa=8, rope=8,
+                   extra={"rope.freq_base": 500000.0, "rope.dimension_count_swa": 16, "rope.freq_base_swa": 10000.0,
+                          "rope.scaling.type": "yarn", "rope.scaling.factor": 4.0,
+                          "rope.scaling.original_context_length": 64, "rope.scaling.yarn_attn_factor": 1.0,
+                          "rope.scaling.yarn_beta_fast": 32.0, "rope.scaling.yarn_beta_slow": 1.0}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -112,7 +124,11 @@ def main():
     k("embedding_length", dim)
     k("block_count", nl)
     k("feed_forward_length", s["ffn"])
-    k("attention.head_count", nh)
+    if not s["heads_arr"]:
+        k("attention.head_count", nh)
+    else:
+        w.add_key_value(f"{arch}.attention.head_count", s["heads_arr"], gguf.GGUFValueType.ARRAY,
+                        sub_type=gguf.GGUFValueType.UINT32)
     q_rank, kv_rank, nope, rope = 32, 32, hd, s["rope"]
     if s["mla"]:
         k("attention.key_length", kv_rank + rope)
@@ -128,7 +144,8 @@ def main():
     k("attention.head_count_kv", nkv)
     if "attention.layer_norm_epsilon" not in s["extra"]:
         k("attention.layer_norm_rms_epsilon", 1e-6)
-    k("rope.freq_base", 10000.0)
+    if "rope.freq_base" not in s["extra"]:
+        k("rope.freq_base", 10000.0)
     k("rope.dimension_count", s["rope"])
     k("expert_count", s["n_exp"])
     k("expert_used_count", s["used"])
@@ -176,9 +193,11 @@ def main():
     t("output.weight", vocab, dim, sd=0.6)
     if s["head_bias"]:
         t("output.bias", vocab, sd=0.5)
-    nq, nk = nh * hd, nkv * hd
+    nk = nkv * hd
     for i in range(nl):
         p = f"blk.{i}"
+        nhi = s["heads_arr"][i] if s["heads_arr"] else nh
+        nq = nhi * hd
         t(f"{p}.attn_norm.weight", dim, one=True)
         if s["norm_bias"]:
             t(f"{p}.attn_norm.bias", dim, sd=0.1)
@@ -214,7 +233,7 @@ def main():
         if s["sinks"]:
             t(f"{p}.attn_sinks.weight", nh, sd=1.0)
         if s["att_gate"]:
-            t(f"{p}.attn_gate.weight", nq, dim)
+            t(f"{p}.attn_gate.weight", nhi if s["gate_heads"] else nq, dim)
             if s["gate_b"]:
                 t(f"{p}.attn_gate.bias", nh, sd=0.5)
         if s["vres"]:
@@ -341,9 +360,11 @@ def inkling(arch, out, vocab_from, seed):
     t("output.weight", vp, dim, sd=0.6)
     t("output_norm.weight", dim, one=True)
     t("output_res_query.weight", dim, sd=1.0)
-    nq, nk = nh * hd, nkv * hd
+    nk = nkv * hd
     for i in range(nl):
         p = f"blk.{i}"
+        nhi = s["heads_arr"][i] if s["heads_arr"] else nh
+        nq = nhi * hd
         t(f"{p}.attn_q.weight", nq, dim)
         t(f"{p}.attn_k.weight", nk, dim)
         t(f"{p}.attn_v.weight", nk, dim)

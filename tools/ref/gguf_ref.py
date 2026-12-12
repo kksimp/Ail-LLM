@@ -305,7 +305,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
@@ -392,6 +392,7 @@ class GModel(Model):
         self.fin_cap = g("final_logit_softcapping", 30.0 if arch in ("gemma2", "gemma3n") else 0.0)
         swa = g("attention.sliding_window", {"gemma2": 4096, "exaone-moe": 128}.get(arch, 0)) if arch in SWA_PATTERN else 0
         self.l4 = arch == "llama4"
+        self.softplus_gate = arch == "laguna"
         if self.l4:
             # Chunks of 8192 unless the file sets a window of 0; the 128-expert model
             # has no norm of its rotated heads.
@@ -401,7 +402,7 @@ class GModel(Model):
         if arch == "smallthinker" and swa:
             swa = 4096  # llama.cpp's window for SmallThinker, whatever the file says
         pat = g("attention.sliding_window_pattern", SWA_PATTERN.get(arch, 0))
-        dense_first = arch == "smallthinker"
+        dense_first = arch in ("smallthinker", "laguna")
         if isinstance(pat, list):
             self.swa = [swa if (i < len(pat) and pat[i]) else 0 for i in range(self.n_layers)]
         elif dense_first:
@@ -496,8 +497,8 @@ class GModel(Model):
                 # OLMo 3: plain RoPE on the window layers, no YaRN frequencies or magnitude.
                 self.inv_swa = self.inv.copy()
                 self.swa_plain = True
-            if arch == "plamo3" and swa:
-                # PLaMo 3: the window layers' frequency scale stays 1 (their own base, plain).
+            if arch in ("plamo3", "laguna") and swa:
+                # PLaMo 3, Laguna: the window layers' frequency scale stays 1 (their own base, plain).
                 self.swa_plain = True
             if arch == "mellum" and swa:
                 # Mellum: so do its window layers, by the global base where the file has none.
@@ -1230,7 +1231,11 @@ class GModel(Model):
                     gt = L["att_gate"] @ h
                     if L["att_gate_b"] is not None:
                         gt = gt + np.repeat(L["att_gate_b"], self.hd)  # Beam's bias, one a head
-                    att = att / (1.0 + np.exp(-np.repeat(gt, len(att) // len(gt))))
+                    gt = np.repeat(gt, len(att) // len(gt))
+                    if self.softplus_gate:
+                        att = att * np.where(gt > 20.0, gt, np.log1p(np.exp(np.minimum(gt, 20.0))))  # softplus
+                    else:
+                        att = att / (1.0 + np.exp(-gt))
                 o = L["o_proj"] @ att + L["o_proj.b"]
                 if L["ssm"] is not None:
                     # Falcon-H1: the mixer beside the attention, on the same input.
