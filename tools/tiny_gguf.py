@@ -24,7 +24,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             groups=0, groups_used=0, qkv_fused=False, qkv_bias=False, o_bias=False, att_gate=False,
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
-            no_gate=False, ergo=False, gate_b=False, qk_ln=False)
+            no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -81,6 +81,14 @@ SPECS = {
                         "attention.temperature_scale": 0.5, "attention.temperature_length": 4}),
     # Dense, a LayerNorm a head on q and k with its own weight and bias.
     "chameleon": dict(lead=4, shared=0, qk_ln=True),
+    # Experts on every layer in a latent of 32 (normed in, each expert's output normed), an
+    # output gate, per-head norms of the attention output, residuals scaled per feature (alpha,
+    # beta), windows and rotation on three of four with a window base, logits scaled then capped.
+    "muse-spark": dict(lead=0, shared=0, qk_norm=True, att_gate=True, probs_b=True, gating=2, norm=True,
+                       scale=2.5, latent=32, swa=8, spark=True,
+                       extra={"attention.sliding_window_pattern": [True, True, True, False],
+                              "rope.freq_base_swa": 500.0, "logit_scale": 0.5, "final_logit_softcapping": 15.0,
+                              "post_norm_epsilon": 1e-5, "moe_latent_size": 32}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -219,6 +227,10 @@ def main():
             t(f"{p}.ffn_norm.weight", dim, one=True)
             if s["norm_bias"]:
                 t(f"{p}.ffn_norm.bias", dim, sd=0.1)
+        if s["spark"]:
+            t(f"{p}.post_ffw_norm.weight", dim, one=True)
+            for n in ("attn_resid_alpha", "attn_resid_beta", "ffn_resid_alpha", "ffn_resid_beta"):
+                t(f"{p}.{n}.weight", dim, one=True)
         if s["ergo"]:
             t(f"{p}.attn_resid_scale.weight", dim, one=True)
             t(f"{p}.ffn_resid_scale.weight", dim, one=True)
@@ -252,6 +264,9 @@ def main():
                 t(f"{p}.ffn_gate_shexp.weight", fs, dim)
             t(f"{p}.ffn_up_shexp.weight", fs, dim)
             t(f"{p}.ffn_down_shexp.weight", dim, fs)
+        if s["spark"]:
+            t(f"{p}.ffn_pre_exp_norm.weight", ed, one=True)
+            t(f"{p}.ffn_post_exp_norm.weight", ed, one=True)
         if s["ergo"]:
             t(f"{p}.ffn_post_exp_norm.weight", ne, dim, one=True)
             if s["shared"]:
