@@ -40,6 +40,11 @@ pub struct Config
     ## temperature)` from `final_logit_sigmoid_capping` [scale, shift,
     ## temperature]; empty for none.
     pub sig_cap List[float] = []
+    ## Cache slots of keys and values where they are not one a layer
+    ## (HRM-Text's stack passes, hrm.ail); 0 for `n_layers`.
+    pub kv_slots int = 0
+    ## The hidden state goes to the head with no final norm (HRM-Text).
+    pub no_out_norm bool = false
     ## The output of each layer's attention and MLP times this before it
     ## joins the residual (Granite); 1.0 for none.
     pub residual_scale float = 1.0
@@ -269,6 +274,8 @@ pub struct Model
     ## Limite's value embeddings, XSA, gates, residual scales and MUDD
     ## (limite.ail), else `none`.
     lim Lim? = none
+    ## HRM-Text's stacks and cycles (hrm.ail), else `none`.
+    hrm Hrm? = none
     ## RWKV's layers (rwkv.ail) in place of `layers`, which then only show
     ## its matrices to the options; `none` for other models.
     rwkv Rwkv? = none
@@ -347,15 +354,21 @@ pub struct Cache
     ## RWKV_EVERY` positions.
     rwkv_cp List[ref RwkvState] = []
     ## Each short-convolution layer's history and its width (lfm.ail); empty
-    ## for models without them.
-    pub conv List[List[float]] = []
+    ## for models without them. Cells, as `gdn`'s.
+    pub conv List[ref ConvHist] = []
     pub conv_w int = 0
     ## Each gated-delta-net layer's state (gdn.ail); empty for models without.
-    pub gdn List[GdnState] = []
+    ## Cells, changed in place: a copy of the cache (each pass hands it on in
+    ## a list) shares them rather than copying every position's history, and
+    ## `sealed` gives a copy its own.
+    pub gdn List[ref GdnState] = []
 
 pub fn new_cache(m Model) Cache
     Cache(
-        kv: [List[ref KvBlock]() for _a in 0..m.cfg.n_layers],
+        kv: [
+            List[ref KvBlock]()
+            for _a in 0..(if m.cfg.kv_slots > 0 then m.cfg.kv_slots else m.cfg.n_layers)
+        ],
         w: m.cfg.n_kv * m.cfg.hd,
         pos: 0,
         f16: m.kv_f16,
@@ -544,6 +557,9 @@ pub fn sealed(c Cache) Cache
                 continue
             last := out.kv[li].len() - 1
             out.kv[li][last] = block_head(c.kv[li][last], r, c.w)
+    # The recurrent layers' cells change in place: the copy gets its own.
+    out.gdn = [gdn_copy(st) for st in c.gdn]
+    out.conv = [ref ConvHist(v: h.v) for h in c.conv]
     out
 
 fn need(h Map[str, TensorInfo], name str) TensorInfo ! Fail
@@ -1245,6 +1261,8 @@ fn norm_of(m Model, x List[float], w List[float], b List[float]) List[float]
 
 ## A hidden state through the final norm, for the head.
 pub fn final_norm(m Model, x List[float]) List[float]
+    if m.cfg.no_out_norm
+        return x
     norm_of(m, x, m.norm, m.norm_b)
 
 ## ALiBi's slope of head `h` of `nh` for the largest bias `mb` (llama.cpp's
@@ -2027,6 +2045,8 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         return g4_step(m, g, mut c, tok)
     if lm := m.lim
         return lim_step(m, lm, mut c, tok)
+    if hr := m.hrm
+        return hrm_step(m, hr, mut c, tok)
     if r := m.rwkv
         return rwkv_steps(m, r, mut c, [tok])[0]
     pos := c.pos
@@ -2384,14 +2404,42 @@ fn steps_streams_ns(
     mut ns List[int],
 ) List[List[float]]
     requires toks.len() > 0 and toks.len() == caches.len()
+    streams_pass(m, mut caches, toks, mut ns, false)
+
+## A prompt's run of `toks` (1 to `REC_PASS`) fed to `c` as one pass of the
+## recurrent and hybrid models (`rec_long`, prefill.ail `feed_run`): the
+## products of every layer read each matrix once for all the tokens through
+## the block kernels (`matvecs_k`), the recurrences run token after token,
+## and each token's last hidden state is the bits `step_hidden` gives it.
+## The state-space layers keep the states after the run's last two tokens and
+## those `ssm_mark` keeps, not one a token (`ssm_kept`).
+pub fn steps_hidden_long(m Model, mut c Cache, toks List[int]) List[List[float]]
+    requires toks.len() > 0 and toks.len() <= REC_PASS
+    mut no := List[int]()
+    mut caches := [c]
+    hs := streams_pass(m, mut caches, [toks], mut no, true)
+    c = caches[0]
+    hs
+
+## `steps_streams_ns`; `long`: one stream's prompt run of up to `REC_PASS`
+## tokens (`steps_hidden_long`), else at most `steps_max` tokens in all.
+fn streams_pass(
+    m Model,
+    mut caches List[Cache],
+    toks List[List[int]],
+    mut ns List[int],
+    long bool,
+) List[List[float]]
     if r := m.rwkv
+        if long
+            return rwkv_run(m, r, mut caches[0], toks[0], true)
         # RWKV (rwkv.ail): each stream's tokens one after the other, their
         # products at once.
         mut hs := List[List[float]]()
         for s in 0..toks.len()
             hs.extend(rwkv_steps(m, r, mut caches[s], toks[s]))
         return hs
-    if m.q6_fast or is_g3n(m) or is_g4(m) or is_lim(m)
+    if m.q6_fast or is_g3n(m) or is_g4(m) or is_lim(m) or is_hrm(m)
         # The fast Q6_K kernel takes one token (`set_q6_fast`), and so do
         # Gemma 3n and 4 (gemma3n.ail, gemma4.ail): each token alone, the
         # numbers of its step.
@@ -2410,7 +2458,7 @@ fn steps_streams_ns(
             at.push(caches[s].pos + j)
             flat.push(toks[s][j])
     nt := flat.len()
-    assert(nt > 0 and nt <= pass_max(m))
+    assert(nt > 0 and nt <= (if long then REC_PASS else pass_max(m)))
     cs := [[(at[j].to_float() * f).cos() for f in m.inv_freq] for j in 0..nt]
     sn := [[(at[j].to_float() * f).sin() for f in m.inv_freq] for j in 0..nt]
     mut xs := [embed_at(m, flat[j], at[j]) for j in 0..nt]
@@ -2419,6 +2467,10 @@ fn steps_streams_ns(
         grec_adopt(m, mut caches[s])
     # Each token's state-space states after the layers (ssm.ail).
     mut pend := [caches[owner[j]].ss for j in 0..nt]
+    # Whose states the state-space layers keep: every token's, or in a long
+    # run those `ssm_kept` names (the others' would hold a state a layer a
+    # token for nothing).
+    keep := if long then ssm_kept(caches[0], nt) else List[bool]()
     for s in 0..toks.len()
         ssm_begin(mut caches[s])
     if r := m.grec
@@ -2438,6 +2490,7 @@ fn steps_streams_ns(
                 cs,
                 sn,
                 mut pend,
+                keep,
                 mut ns,
             )
             continue
@@ -2458,6 +2511,9 @@ fn steps_streams_ns(
         xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, mut ns)
         if m.layers[li].loop_norm
             xs = [loop_end(m, m.layers[li], x) for x in xs]
+    if long
+        ssm_keep_long(mut caches[0], pend, keep)
+        return xs
     for j in 0..nt
         caches[owner[j]].pos += 1
         ssm_keep(mut caches[owner[j]], pend[j])
