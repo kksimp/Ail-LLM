@@ -1,0 +1,100 @@
+# Beam 1.0 as llama.cpp's `beam` graph runs it (src/models/beam.cpp): pre-norm
+# layers with query and key norms and post norms; the window layers (the
+# file's per-layer pattern) rotate and the full ones do not, their queries
+# times `(1 + (pos + 1) / temperature_length) ^ temperature_scale`; the
+# attention's output times the sigmoid of a gate of the layer's normed input
+# plus a bias a head (`attn_gate`); leading dense layers, then the generic
+# mixture of experts. Each residual sum weighs the branch by `1 / sqrt(i)`
+# and the stream by `sqrt((i - 1) / i)`, `i` counting the branches from 2
+# (`2 * (layer + 1)` for the attention, one more for the MLP). A token runs
+# alone (`beam_step`).
+
+pub struct BeamLayer
+    ## The gate's matrix, without its bias; the bias, one number a head.
+    gate QLin
+    gate_b List[float]
+
+pub struct Beam
+    layers List[BeamLayer]
+    temp_scale float
+    temp_len float
+
+## Whether `m` is Beam.
+fn is_beam(m Model) bool
+    m.beam != none
+
+## Feeds token `tok` at position `c.pos` through Beam and returns the last
+## hidden state (before the final norm).
+fn beam_step(m Model, bm Beam, mut c Cache, tok int) List[float]
+    pos := c.pos
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    mut x := embed_at(m, tok, pos)
+    for li in 0..m.layers.len()
+        x = beam_layer(m, bm, li, x, mut c.kv[li], pos, cs, sn)
+    c.pos += 1
+    x
+
+## `h * (1 / sqrt(i)) + r * sqrt((i - 1) / i)` (llama.cpp's
+## `beam_residual_add`).
+fn beam_add(h List[float], r List[float], i int) List[float]
+    fi := i.to_float()
+    hs := 1.0 / fi.sqrt()
+    rs := ((fi - 1.0) / fi).sqrt()
+    [h[j] * hs + r[j] * rs for j in 0..r.len()]
+
+## Layer `li` of Beam on `x`.
+fn beam_layer(
+    m Model,
+    bm Beam,
+    li int,
+    x List[float],
+    mut kv List[ref KvBlock],
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[float]
+    cfg := m.cfg
+    l := m.layers[li]
+    bl := bm.layers[li]
+    hd := cfg.hd
+    h := pre_norm(m, x, l.ln1, l.ln1b)
+    mut qkv := layer_qkv(m, l, h)
+    mut v := qkv.pop() else []
+    mut k := qkv.pop() else []
+    mut q := qkv.pop() else []
+    lc, ls := layer_rot(m, l, pos, cs, sn)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
+    if not l.swa
+        t := (bm.temp_scale * (1.0 + (pos.to_float() + 1.0) / bm.temp_len).ln()).exp()
+        q = [a * t for a in q]
+    kv_add1(mut kv, k, v, m)
+    att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, hd, att_opt(cfg, l, pos + 1))
+    gt := matvec(m.d, bl.gate, m.bf, h)
+    ga := [att[i] * sigmoid(gt[i] + bl.gate_b[i / hd]) for i in 0..att.len()]
+    mut o := matvec(m.d, l.o, m.bf, ga)
+    post_norm_in(m, mut o, l.post1)
+    a := 2 * (li + 1)
+    x2 := beam_add(o, x, a)
+    h2 := pre_norm(m, x2, l.ln2, l.ln2b)
+    mut dn := mlp_one(m, l, h2, x)
+    post_norm_in(m, mut dn, l.post2)
+    beam_add(dn, x2, a + 1)
+
+## Beam's gates and attention temperature.
+fn gload_beam(d bytes, g Gguf, n_layers int, heads int) Beam ! Fail
+    mut ls := List[BeamLayer]()
+    for i in 0..n_layers
+        p := "blk.{i}.attn_gate"
+        mut q := glin(d, g, p)?
+        b := q.bias
+        if b.len() != heads
+            return Fail(msg: "{p}.bias: {b.len()} numbers, expected one a head ({heads})")
+        q.bias = []
+        ls.push(BeamLayer(gate: q, gate_b: b))
+    ts := meta_float(g, "beam.attention.temperature_scale", 0.1)
+    tl := meta_float(g, "beam.attention.temperature_length", 2048.0)
+    if ts == 0.0 or tl <= 0.0
+        return Fail(msg: "beam: attention.temperature_scale must not be 0 and temperature_length must be positive")
+    Beam(layers: ls, temp_scale: ts, temp_len: tl)
