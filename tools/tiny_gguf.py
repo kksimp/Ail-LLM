@@ -27,7 +27,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
             no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False, heads_arr=None,
             gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True, qk_full=False, parallel=False, grok=False,
-            gdn=0, qgate=False, sh_gate=False)
+            gdn=0, qgate=False, sh_gate=False, arctic=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -44,6 +44,12 @@ SPECS = {
     # DeepSeek 2/3's latent attention in the absorbed form (attn_k_b, attn_v_b): a query
     # latent of 32, a key and value latent of 32, heads of 16 + 8 rotating, values of 16.
     "deepseek2": dict(mla=True, probs_b=True, gating=2, norm=True, scale=2.5, groups=4, groups_used=2, rope=8),
+    # Mistral 4: DeepSeek 2's absorbed latent attention and softmax experts with YaRN (factor 32
+    # over 64 positions, log multiplier 0.0707: llama.cpp's own attention factor, not DeepSeek 2's).
+    "mistral4": dict(mla=True, norm=True, scale=1.0, lead=0, rope=8,
+                     extra={"rope.scaling.type": "yarn", "rope.scaling.factor": 32.0,
+                            "rope.scaling.original_context_length": 64, "rope.scaling.yarn_beta_fast": 32.0,
+                            "rope.scaling.yarn_beta_slow": 1.0, "rope.scaling.yarn_log_multiplier": 0.0707}),
     "dbrx": dict(lead=0, shared=0, ffn=32, qkv_fused=True, out_norm=True, extra={"attention.clamp_kqv": 8.0,
                                                                       "attention.layer_norm_epsilon": 1e-5}),
     # Every second layer's MLP a mixture; the fourth layer does not rotate.
@@ -141,6 +147,9 @@ SPECS = {
     # experts by softmax, normalized, with a dense MLP beside them (sum times sqrt(2) / 2),
     # llama.cpp's defaults for the embedding and logit scales.
     "grok": dict(lead=0, shared=0, grok=True, extra={"attention.output_scale": 0.25}),
+    # Arctic: experts of 32 (`feed_forward_length`) on the layer's input through `ffn_norm_exps`,
+    # beside a dense SwiGLU of the width.
+    "arctic": dict(lead=0, shared=0, ffn=32, arctic=True),
     # Gated delta nets on three of four layers (2 key heads, 4 value heads of 16, kernel 4); gated
     # queries with q and k norms on the fourth; a gated shared expert; post-attention norms.
     "clover_moe": dict(lead=0, gdn=4, qgate=True, qk_norm=True, sh_gate=True, post_attn_norm=True, norm=True,
@@ -341,6 +350,11 @@ def main():
             t(f"{p}.ffn_up.weight", s["ffn"], dim)
             t(f"{p}.ffn_down.weight", dim, s["ffn"])
             continue
+        if s["arctic"]:
+            t(f"{p}.ffn_norm_exps.weight", dim, one=True)
+            t(f"{p}.ffn_gate.weight", dim, dim)
+            t(f"{p}.ffn_up.weight", dim, dim)
+            t(f"{p}.ffn_down.weight", dim, dim)
         if s["grok"]:
             t(f"{p}.ffn_gate.weight", s["ffn"], dim)
             t(f"{p}.ffn_up.weight", s["ffn"], dim)

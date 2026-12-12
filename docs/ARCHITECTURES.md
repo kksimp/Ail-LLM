@@ -229,6 +229,14 @@ Grok (`grok`) scales its scores by `attention.output_scale` and caps them at 30,
 attention's and the MLP's outputs (`attn_output_norm`, `layer_output_norm`), runs GeGLU experts
 (softmax, normalized) and, in Grok 2, a dense MLP beside them, their sum times sqrt(2) / 2; the
 embeddings and logits take llama.cpp's defaults for old files (times 78.38 and 1 / sqrt(3)).
+Arctic (`arctic`) adds a dense SwiGLU of the MLP's normed input to experts (softmax, normalized)
+that read the layer's input, before the attention, through their own norm (`ffn_norm_exps`).
+Mistral 4 (`mistral4`) is DeepSeek 2's graph; its YaRN attention factor is llama.cpp's generic
+one (`(1 + 0.1 ln s) / (1 + 0.1 m ln s)` for factor s and log multiplier m, the file's key over
+0.1 as DeepSeek 2's loader reads it), where DeepSeek 2's is 1. For both, the latent attention's
+scores are scaled by the square of the rotation's magnitude times `1 + 0.1 m ln s`, as llama.cpp's
+deepseek2 graph does (other latent attention keeps the attention factor in its place) (this also changes DeepSeek 2 files with YaRN and no log multiplier, which
+before missed the `1 + 0.1 ln s`).
 Inkling 2 (`inkling2`, `src/llm/inkling.ail`) has no rotation: each head adds a learned bias by
 distance (a table against a clipped product of its input, zero past `relative_extent` or the
 window) less a sink, with a zero logit in the softmax; queries and keys are clipped to an L2 norm
@@ -295,9 +303,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (134)
+## Runs (136)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -330,9 +338,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `plamo2`, `nemotron_h`, `nemotron_h_moe`
 
-## Mixture of experts, not yet (9)
+## Mixture of experts, not yet (7)
 
-`arctic`, `deepseek32`, `deepseek4`, `deepseek41`, `llada-moe`, `minimax-01`, `minimax-m3`, `mistral4`, `mistral-large4`
+`deepseek32`, `deepseek4`, `deepseek41`, `llada-moe`, `minimax-01`, `minimax-m3`, `mistral-large4`
 
 ## Speech and audio models (8)
 
@@ -820,6 +828,8 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | tiny random (the one Clover MoE file is 35B-A3B, 19.6 GB at Q4_0; `tools/tiny_gguf.py clover_moe`: 4 layers of 64, three gated delta nets of 2 key and 4 value heads, one gated-query attention layer, 8 experts with a gated shared expert, Clover's tokenizer) | `clover_moe` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 | tiny random Kimi K3.1 (akopytko/tiny-kimi-k3.1-pro-GGUF, 8 wide, 17 layers, MXFP4 experts; its logits are within 0.01 of each other) | `kimi-k31` | BF16 | 32 tokens equal llama.cpp's on both prompts |
 | that file's shapes with new random F32 weights (`tools/reinit_gguf.py`; as `kimi-k3` with `--arch kimi-k3 --drop indexer --drop attention.indexer`) | `kimi-k3`, `kimi-k31` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
+| tiny random (Arctic is 480B; `tools/tiny_gguf.py arctic`: 4 layers of 64, 8 experts of 32 on the layer's input beside a 64-wide dense SwiGLU, Qwen2.5's tokenizer) | `arctic` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
+| tiny random (Mistral Small 4 is 119B; `tools/tiny_gguf.py mistral4`: absorbed latent attention, YaRN factor 32 over 64 positions with log multiplier 0.0707, softmax experts with a shared expert, Mistral Small 4's tokenizer) | `mistral4` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 
 ### CPU decode of the newer architectures
 
