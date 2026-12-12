@@ -1038,8 +1038,18 @@ twice that); past it the experts stay dequantized rows, about a hundred times sl
 preview file needs `AIL_LLM_WIDEN_MAX=8000`, which fits a 32 GB machine, or the widening cache
 below. The TQ2_0 rows above are the OLMoE file requantized to TQ2_0 (`tools/check.py` all match).
 
-`AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` instead of memory, for any file that
-widens: the tensors are written 16 at a time and the file is mapped, so the load never holds
+Widening and the load-time copies (Q4_1/Q5_1 as Q4_0/Q5_0, the I-quant Q8_0 copies) go through a
+file in the system's temporary directory (`ail-llm-wide/PID`): written a batch at a time (at most
+16 tensors and 32 MiB of source), mapped and removed at once, and the source pages each batch
+read are let go, so a load never holds much more than the widened weights. A 1.5B on the cloud
+box (400-token prompt, 64 tokens): IQ3_S peaks at 1.5 GB instead of 4.2, IQ1_M 1.5 instead of
+3.7, Q5_0 1.8 instead of 5.6, TQ2_0 1.1 instead of 2.6, Q4_1 1.2 instead of 3.0, and the output
+is the same. Where a mapped file cannot be removed (Windows) the next load removes it.
+`AIL_LLM_WIDEN_MEM=1` widens and copies in memory instead (a peak of about twice the widened
+file).
+
+`AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` that is kept, for any file that
+widens: the tensors are written a batch at a time and the file is mapped, so the load never holds
 more than a batch beside the mapping, and the experts widen whatever `AIL_LLM_WIDEN_MAX` says.
 The file is named by the model's file name, size and modification time and the widened size,
 and later loads of the same model map it at once (Maple's preview on the cloud box: the first
