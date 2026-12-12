@@ -305,10 +305,10 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4, "mimo2": 0, "step35": 0}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4, "mimo2": 0, "step35": 0, "cohere2moe": 4}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
-PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "plamo"}
+PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "cohere2moe", "plamo"}
 RELU_SQR = {"arcee", "nemotron", "plm", "jais2", "ergo"}
 MROPE_ARCHS = {"qwen2vl", "qwen3vl", "qwen3vlmoe", "hunyuan_vl", "qwen35", "qwen35moe", "paddleocr"}
 IMROPE_ARCHS = {"qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe"}
@@ -360,7 +360,8 @@ class GModel(Model):
         h0 = next((h for h in self.nh_l if h), 0)  # a state-space layer has no heads (ssm_ref.py)
         self.hd = g("attention.key_length", self.dim // h0 if h0 else 0)
         self.eps = g("attention.layer_norm_rms_epsilon", g("attention.layer_norm_epsilon", 1e-6))
-        self.ln = arch in LN_ARCHS
+        # Cohere 2 MoE: LayerNorms where the file gives no RMS epsilon.
+        self.ln = arch in LN_ARCHS or (arch == "cohere2moe" and g("attention.layer_norm_rms_epsilon") is None)
         # K2-Horizon: the hidden state's RMSNorms over equal groups of its features.
         self.groups = max(1, g("attention.group_norm_groups", 1)) if arch == "k2-horizon" else 1
         self.alibi = g("attention.max_alibi_bias",
@@ -404,7 +405,7 @@ class GModel(Model):
         if arch == "smallthinker" and swa:
             swa = 4096  # llama.cpp's window for SmallThinker, whatever the file says
         pat = g("attention.sliding_window_pattern", SWA_PATTERN.get(arch, 0))
-        dense_first = arch in ("smallthinker", "laguna")
+        dense_first = arch in ("smallthinker", "laguna", "cohere2moe")
         if isinstance(pat, list):
             self.swa = [swa if (i < len(pat) and pat[i]) else 0 for i in range(self.n_layers)]
         elif dense_first:
@@ -417,7 +418,7 @@ class GModel(Model):
         self.logit_scale = nz(g("logit_scale", 256.0 / self.dim if minicpm else 1.0))
         if minicpm and not gemma:
             self.emb_scale = g("embedding_scale", 12.0)
-        if arch in ("command-r", "cohere2", "minicpm3", "muse-glimmer", "muse-spark"):
+        if arch in ("command-r", "cohere2", "cohere2moe", "minicpm3", "muse-glimmer", "muse-spark"):
             self.logit_scale = 1.0 / self.logit_scale
         if not gemma:
             self.emb_scale = nz(self.emb_scale)
@@ -427,6 +428,9 @@ class GModel(Model):
             self.rope_on = [(i + 1) % 4 != 0 for i in range(self.n_layers)]
         elif arch in ("exaone4", "cohere2") and swa:
             self.rope_on = [bool(w) for w in self.swa]
+        elif arch == "cohere2moe":
+            lead = g("leading_dense_block_count", 0)
+            self.rope_on = [bool(w) or i < lead for i, w in enumerate(self.swa)]
         elif arch == "jamba" or (arch == "granitehybrid" and not g("rope.scaling.finetuned", True)):
             self.rope_on = [False] * self.n_layers  # llama.cpp's rope switch for Granite 4
         elif arch in ("exaone-moe", "limite", "maple", "bienenelfe1", "kolibri1", "maion-coder", "ricursive", "ergo", "muse-glimmer", "beam", "muse-spark"):
@@ -485,7 +489,7 @@ class GModel(Model):
         self.inv_swa = None
         self.swa_plain = False
         # OLMo 2/3, Cohere 2 and EXAONE 4 rotate their window layers with the global base.
-        swa_global = arch in ("olmo2", "cohere2", "exaone4", "flint", "ergo")
+        swa_global = arch in ("olmo2", "cohere2", "cohere2moe", "exaone4", "flint", "ergo")
         if not swa_global and (arch in ("gemma3", "gemma3n") or n_rot_file != self.n_rot or g("rope.freq_base_swa") is not None):
             # The window layers may rotate their own count (rope.dimension_count_swa).
             nrs = g("rope.dimension_count_swa", n_rot_file)
@@ -759,7 +763,7 @@ class GModel(Model):
         rows = t[gname][1][0] * t[gname][1][1]
         ffn = rows // (2 * n if fused else n)
         bias = lambda name: get_opt(data, t, name)
-        gating = g("expert_gating_func", 0) or (2 if arch in ("afmoe", "minicpm5_moe", "glm4moe", "ergo", "beam", "step35", "hy_v3") else 1)
+        gating = g("expert_gating_func", 0) or (2 if arch in ("afmoe", "minicpm5_moe", "glm4moe", "ergo", "beam", "step35", "hy_v3", "cohere2moe") else 1)
         if arch in ("gpt-oss", "openai-moe"):
             gating = 3
         if arch == "llama4":
@@ -776,7 +780,7 @@ class GModel(Model):
             "gstride": 2 * ffn if fused else ffn, "uoff": ffn if fused else 0,
             "gating": gating,
             "norm": arch in ("qwen3moe", "llama", "granitemoe", "granitemoeshared", "mistral3", "smallthinker", "ernie4_5-moe",
-                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear", "maion-coder", "mimo2", "qwen35moe", "qwen3vlmoe")
+                             "hunyuan-moe", "phimoe", "dbrx", "grovemoe", "lfm2moe", "qwen3next", "kimi-linear", "maion-coder", "mimo2", "qwen35moe", "qwen3vlmoe", "minimax-m2")
             or bool(g("expert_weights_norm", arch == "mellum")),
             "relu": arch == "smallthinker", "before": arch == "llama4", "router_raw": arch == "smallthinker" or f"{p}.ffn_latent_down.weight" in t,
             "groups": g("expert_group_count", 0), "groups_used": g("expert_group_used_count", 0),
@@ -790,6 +794,7 @@ class GModel(Model):
             "sel_logits": arch in ("bienenelfe1", "kolibri1"),
             # The shared expert's limit (swiglu_clamp_shexp), after the SiLU.
             "sh_clamp": (lambda c: float(c[i] if isinstance(c, list) else c))(g("swiglu_clamp_shexp", 0.0)),
+            "sh_mean": arch == "cohere2moe",
             "sh": None, "sh_inp": bias(f"{p}.ffn_gate_inp_shexp.weight"),
         }
         # Dequantized experts kept for later tokens: about 3 GB of float32 over all layers
@@ -930,6 +935,8 @@ class GModel(Model):
             if M["sh_inp"] is not None:
                 y = y / (1.0 + np.exp(-(M["sh_inp"] @ h)))
             out = out + y
+            if M["sh_mean"]:
+                out = out * 0.5  # the experts and the shared one averaged
         return out
 
     @staticmethod
