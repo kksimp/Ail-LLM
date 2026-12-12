@@ -480,18 +480,31 @@ file keeps only the one a position before it (a prompt equal to the file's ids f
 id again), RWKV's checkpoints and the gated delta nets' last copy; a prompt that leaves the
 file's ids earlier is fed from the start (or the checkpoint or copy before). Files of 200
 ids with the default cache: LFM2 350M 18.8 MB (16.4 MB of it the convolutions' histories), Granite 4.0 H 350M 91 MB, Mamba 130M 11 MB; of 466 ids: RWKV7 0.1B 14.6 MB, Qwen 3.5
-0.8B 496 MB (the gated delta nets keep every position's inputs, 0.9 MB a position, in
-memory as in the file).
+0.8B 243 MB. The gated delta nets keep their convolution's inputs (0.9 MB a position on
+Qwen 3.5 0.8B) only from the copy before the last one on, dropped 256 positions at a time,
+with each copy's few inputs before it (`GdnState.h0`, `ckt`, `gdn_drop`): a cut before them
+feeds from a copy (`gdn_reach`), a cut after them replays from the history; short rewinds
+such as drafts always replay. A 2,000-token Qwen 3.5 0.8B prompt peaks at about 1.5 GB
+instead of 3.5. A file of such a cache writes its gated delta nets as part 16 in place of 8
+(the first position held, and the last copy's inputs); files with part 8 still load, and
+builds before this one refuse part 16. LFM2's short convolutions do the same: a copy of
+each layer's last few inputs every 32 positions (all of the last 2,048 positions' copies, then
+one for each power-of-two span), and the inputs only from the second-newest copy on, dropped
+256 at a time (`ConvHist.h0`, `conv_reach`); a 2,000-token LFM2 1.2B prompt peaks at about
+1.0 GB instead of 1.5 and decodes after it at 33-34 tok/s instead of 23-26 (cloud x86, 4
+threads, `--act 8`). Such a file writes the convolutions as part 32 in place of 4 (each
+layer's first position held and its copies); files with part 4 still load.
 `./run.sh prefixcheck MODEL...` checks a model's files against fresh runs (logits byte for
-byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, an edit
-37 positions back, one token at a time, and `serve --prefix` with a second request that
-shares part of the first. Both sides are the same binary, so a change that alters the
+byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, edits
+37 and 9 positions back and at a third of the file, one token at a time, and
+`serve --prefix` with a second request that shares part of the first (`--long`: a
+700-token prompt and a file of 466 ids, past the gated delta nets' kept history). Both sides are the same binary, so a change that alters the
 numbers everywhere still prints "all same": it checks prefix files and state reuse, not
 that a change keeps main's output (compare `--logits` and ids against a main build for that).
 
 The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
-and drafts work on them as on any model: LFM2 keeps each convolution's input of
-every position (a cut drops the later ones), Qwen3-Next the inputs of every position and a
+and drafts work on them as on any model: LFM2 keeps each convolution's recent inputs and copies
+(a cut drops the later ones, or goes back to a copy), Qwen3-Next the inputs of every position and a
 few copies of each layer's state: at multiples of 32 positions, one for each power-of-two
 span back (about log2(n / 32) copies, as the state-space marks); a cut goes back to the copy
 at or before it and the next token replays the rest (at most about twice what was cut, plus
@@ -1025,8 +1038,18 @@ twice that); past it the experts stay dequantized rows, about a hundred times sl
 preview file needs `AIL_LLM_WIDEN_MAX=8000`, which fits a 32 GB machine, or the widening cache
 below. The TQ2_0 rows above are the OLMoE file requantized to TQ2_0 (`tools/check.py` all match).
 
-`AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` instead of memory, for any file that
-widens: the tensors are written 16 at a time and the file is mapped, so the load never holds
+Widening and the load-time copies (Q4_1/Q5_1 as Q4_0/Q5_0, the I-quant Q8_0 copies) go through a
+file in the system's temporary directory (`ail-llm-wide/PID`): written a batch at a time (at most
+16 tensors and 32 MiB of source), mapped and removed at once, and the source pages each batch
+read are let go, so a load never holds much more than the widened weights. A 1.5B on the cloud
+box (400-token prompt, 64 tokens): IQ3_S peaks at 1.5 GB instead of 4.2, IQ1_M 1.5 instead of
+3.7, Q5_0 1.8 instead of 5.6, TQ2_0 1.1 instead of 2.6, Q4_1 1.2 instead of 3.0, and the output
+is the same. Where a mapped file cannot be removed (Windows) the next load removes it.
+`AIL_LLM_WIDEN_MEM=1` widens and copies in memory instead (a peak of about twice the widened
+file).
+
+`AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` that is kept, for any file that
+widens: the tensors are written a batch at a time and the file is mapped, so the load never holds
 more than a batch beside the mapping, and the experts widen whatever `AIL_LLM_WIDEN_MAX` says.
 The file is named by the model's file name, size and modification time and the widened size,
 and later loads of the same model map it at once (Maple's preview on the cloud box: the first
@@ -1306,6 +1329,27 @@ the CPU costs nearly as much as the tokens one by one. On spare or efficiency co
 lost more. It is kept for machines where the main model is much slower than the helper
 and a several-token pass is cheap. `AIL_LLM_HELPER_WAIT=MS` makes the generation wait for
 the helper's first token (timing).
+
+**An EAGLE-3 head.** `--helper FILE.gguf` also takes an EAGLE-3 draft head
+(`general.architecture` `eagle3`, as llama.cpp's converter writes it with
+`--target-model-dir`; [src/llm/eagle3.ail](../src/llm/eagle3.ail)). It is one decoder
+layer that reads the main model's hidden states at the three layers in
+`eagle3.target_layers`, so it needs no second model: the main model keeps those layers'
+outputs while it decodes (only when such a head is loaded; otherwise nothing is kept), the
+head turns them into its own input with `fc`, and drafts greedily from there, each
+drafted position's state becoming the next one's input. Its small vocabulary maps to the
+main model's ids through `d2t`. It runs in turn with the main model on the same cores
+(there is no spare unit for it to own), CPU decode only: `--gpu-layers` refuses it. The
+drafts go through the usual checked pass, so output stays exactly the main model's alone,
+and the self-check above switches it off when it does not pay. `AIL_LLM_E3_TRACE=1` prints
+each proposal on stderr.
+
+Measured (cloud x86, 4 threads, Qwen3-0.6B Q4_K_M with a published EAGLE-3 head for it,
+converted to F16, greedy, 128 tokens): output the same as plain decoding; with the
+self-check held off (`AIL_LLM_HELPER_ALWAYS=1`, tests only) 25 of 29 drafted tokens were
+chosen, but a step of the head took about 14 ms and a pass of several tokens costs about
+as much as the tokens one by one there, so the self-check turns it off and decode stays at
+plain speed.
 
 ## The checker gate, an opt-in mode (`--gate`)
 

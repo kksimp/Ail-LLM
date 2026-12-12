@@ -15,6 +15,8 @@ use std.env
 pub GATE_SOFTMAX := 1
 pub GATE_SIGMOID := 2
 pub GATE_SOFTMAX_WEIGHT := 3
+## The square root of the logit's softplus each (DeepSeek V4).
+pub GATE_SQRT_SOFTPLUS := 4
 
 ## The experts' activation: SwiGLU, or gpt-oss's clamped form
 ## (`ggml_swiglu_oai`, alpha 1.702, limit 7).
@@ -108,6 +110,9 @@ pub struct Moe
     ## 0 for none: `min(silu(g), L) * clamp(u, -L, L)` (Step 3.5), the
     ## gate's limit after the SiLU as llama.cpp's `build_ffn` applies it.
     sh_clamp float = 0.0
+    ## Whether that limit clamps the gate before the SiLU
+    ## (`silu(min(g, L)) * clamp(u, -L, L)`, llama.cpp's `ggml_swiglu_clamp`).
+    sh_gate bool = false
     ## `sel_bias` is added to the router's logits rather than to the
     ## probabilities (Bienenelfe, `BIEN_ARCHS`).
     sel_logits bool = false
@@ -115,6 +120,9 @@ pub struct Moe
     ## around the experts, which read and write the latent (`dim` is its
     ## width), the router the normed input (`router_raw`); empty for none.
     lat List[QLin] = []
+    ## The shared expert of a latent mixture (gate, up, down), which reads
+    ## and writes the full width (Kimi K3, Hy4-Flash); `sh` is then empty.
+    lat_sh List[QLin] = []
 
 ## Whether `l` is a mixture-of-experts layer.
 fn has_moe(l Layer) bool
@@ -198,12 +206,7 @@ fn expert_top_k(p List[float], k int) List[int]
 ## The experts the router picks for logits `lg` and their weights, as
 ## llama.cpp's `build_moe_ffn` weighs them.
 fn moe_pick(mo Moe, lg List[float])(List[int], List[float])
-    probs := if mo.gating == GATE_SOFTMAX
-        softmax_of(lg)
-    elif mo.gating == GATE_SIGMOID
-        [sigmoid(a) for a in lg]
-    else
-        lg
+    probs := moe_probs(mo, lg)
     # Bienenelfe adds the selection bias to the logits, not the probabilities.
     base := if mo.sel_logits then lg else probs
     sel := if mo.sel_bias.is_empty() then base else [
@@ -211,6 +214,20 @@ fn moe_pick(mo Moe, lg List[float])(List[int], List[float])
         for e in 0..base.len()
     ]
     ids := expert_top_k(group_mask(mo, sel), mo.used)
+    (ids, moe_weigh(mo, probs, ids))
+
+## The router's probabilities of logits `lg` (`Moe.gating`).
+fn moe_probs(mo Moe, lg List[float]) List[float]
+    if mo.gating == GATE_SOFTMAX
+        return softmax_of(lg)
+    if mo.gating == GATE_SIGMOID
+        return [sigmoid(a) for a in lg]
+    if mo.gating == GATE_SQRT_SOFTPLUS
+        return [softplus(a).sqrt() for a in lg]
+    lg
+
+## The weights of experts `ids` from the router's probabilities `probs`.
+fn moe_weigh(mo Moe, probs List[float], ids List[int]) List[float]
     mut w := [probs[e] for e in ids]
     if mo.gating == GATE_SOFTMAX_WEIGHT
         w = softmax_of(w)
@@ -224,7 +241,7 @@ fn moe_pick(mo Moe, lg List[float])(List[int], List[float])
         w = [a / s for a in w]
     if mo.scale != 0.0 and mo.scale != 1.0
         w = [a * mo.scale for a in w]
-    (ids, w)
+    w
 
 ## The selection scores `sel` with the experts outside the best groups at
 ## minus infinity (llama.cpp's group-limited routing, `Moe.groups`): a
@@ -272,8 +289,20 @@ fn moe_act(mo Moe, g List[float], u List[float]) List[float]
         out.push(x / (1.0 + (-1.702 * x).exp()) * (y + 1.0))
     out
 
+## gpt-oss's clamped SwiGLU of gate `g` and up `u` (`ggml_swiglu_oai`,
+## alpha 1.702, limit 7).
+fn oai_act(g List[float], u List[float]) List[float]
+    mut out := List[float]()
+    for i in 0..g.len()
+        x := if g[i] > 7.0 then 7.0 else g[i]
+        y := if u[i] > 7.0 then 7.0 elif u[i] < -7.0 then -7.0 else u[i]
+        out.push(x / (1.0 + (-1.702 * x).exp()) * (y + 1.0))
+    out
+
 ## The activation of the shared expert's gate `g` and up `u`.
 fn sh_act(mo Moe, g List[float], u List[float]) List[float]
+    if mo.act == MOE_OAI
+        return oai_act(g, u)
     if mo.act == MOE_GELU
         return [gelu_tanh(g[i]) * u[i] for i in 0..g.len()]
     lim := mo.sh_clamp
@@ -282,6 +311,10 @@ fn sh_act(mo Moe, g List[float], u List[float]) List[float]
     mut out := List[float]()
     for i in 0..g.len()
         y := if u[i] > lim then lim elif u[i] < -lim then -lim else u[i]
+        if mo.sh_gate
+            x := if g[i] > lim then lim else g[i]
+            out.push(x / (1.0 + (-x).exp()) * y)
+            continue
         sv := g[i] / (1.0 + (-g[i]).exp())
         out.push((if sv > lim then lim else sv) * y)
     out
@@ -293,7 +326,21 @@ fn sh_act(mo Moe, g List[float], u List[float]) List[float]
 ## experts on its latent, the router on `h2`, the output widened back.
 fn moe_latent(m Model, mo Moe, h2 List[float]) List[float]
     lat := matvec(m.d, mo.lat[0], m.bf, h2)
-    matvec(m.d, mo.lat[1], m.bf, moe_fwd(m, mo, lat, h2))
+    mut ys := [matvec(m.d, mo.lat[1], m.bf, moe_fwd(m, mo, lat, h2))]
+    lat_sh_in(m, mo, [h2], mut ys)
+    ys.pop() else []
+
+## Adds the latent mixture's shared expert (`Moe.lat_sh`) of each input
+## `h2[j]` to `ys[j]`; nothing without one.
+fn lat_sh_in(m Model, mo Moe, h2 List[List[float]], mut ys List[List[float]])
+    if mo.lat_sh.len() != 3
+        return
+    gu := matvecs_k(m.d, [mo.lat_sh[0], mo.lat_sh[1]], m.bf, h2)
+    acts := [sh_act(mo, gu[0][j], gu[1][j]) for j in 0..h2.len()]
+    s := matvecs_k(m.d, [mo.lat_sh[2]], m.bf, acts)[0]
+    for j in 0..ys.len()
+        for i in 0..ys[j].len()
+            ys[j][i] += s[j][i]
 
 ## Arctic's MLP (llama.cpp's graph): the dense SwiGLU of the MLP's normed
 ## input `h2` plus the experts of the layer's input `x` through
@@ -308,6 +355,11 @@ fn arctic_mlp(m Model, mo Moe, h2 List[float], x List[float]) List[float]
 pub fn moe_fwd(m Model, mo Moe, x List[float], x0 List[float]) List[float]
     lg := router_logits(m, mo.router, if mo.router_raw then x0 else x)
     ids, w := moe_pick(mo, lg)
+    moe_run(m, mo, lg, ids, w, x)
+
+## The experts `ids` with weights `w` (and the shared expert) for input `x`;
+## `lg` the router's logits.
+fn moe_run(m Model, mo Moe, lg List[float], ids List[int], w List[float], x List[float]) List[float]
     # Every picked expert's gate and up, and the shared expert's, in one
     # parallel loop over their rows; then every down in a second.
     ms, xs := moe_gu(mo, ids, w, x)
@@ -512,7 +564,9 @@ fn mlp_tokens(
                 moe_fwd(m, mo, lats[j], h2[j])
                 for j in 0..h2.len()
             ]
-            return matvecs_k_ns(m.d, [mo.lat[1]], m.bf, ys, mut ns)[0]
+            mut out := matvecs_k_ns(m.d, [mo.lat[1]], m.bf, ys, mut ns)[0]
+            lat_sh_in(m, mo, h2, mut out)
+            return out
         if xm := m.xmoe
             if h2.len() > 1 and mo.ch.len() != 3
                 return xmoe_tokens(m, xm, mo, h2, xs)
@@ -534,6 +588,7 @@ fn moe_set_act8(mo Moe, on bool) Moe
     out.ch = [act8_of(q, on) for q in mo.ch]
     out.router.q = [act8_of(q, on) for q in mo.router.q]
     out.lat = [act8_of(q, on) for q in mo.lat]
+    out.lat_sh = [act8_of(q, on) for q in mo.lat_sh]
     out
 
 fn act8_of(q QLin, on bool) QLin
@@ -774,7 +829,7 @@ fn moe_gating(g Gguf, arch str) int ! Fail
     if MOE_SIGMOID_ALWAYS.contains(arch)
         return GATE_SIGMOID
     if v := g.meta.get("{arch}.expert_gating_func")
-        if v.i == GATE_SOFTMAX or v.i == GATE_SIGMOID or v.i == GATE_SOFTMAX_WEIGHT
+        if v.i >= GATE_SOFTMAX and v.i <= GATE_SQRT_SOFTPLUS
             return v.i
         if v.i != 0
             return Fail(msg: "expert gating function {v.i} is not supported yet")
@@ -798,6 +853,7 @@ MOE_SOFTMAX_ARCHS := [
     "qwen3vlmoe",
     "clover_moe",
     "arctic",
+    "qwen4exp",
 ]
 
 MOE_SIGMOID_ARCHS := [
@@ -811,6 +867,7 @@ MOE_SIGMOID_ARCHS := [
     "step35",
     "hy_v3",
     "cohere2moe",
+    "glm5-next",
 ]
 
 ## Llama 4 and MiMo-V2 weigh by the sigmoid whatever their files say (llama.cpp).
@@ -821,8 +878,10 @@ MOE_SIGMOID_ALWAYS := ["llama4", "mimo2"]
 ## `expert_weights_norm` says so.
 MOE_NORM_ARCHS := [
     "grok",
+    "minimax-01",
     "minimax-m2",
     "qwen35moe",
+    "qwen4exp",
     "clover_moe",
     "arctic",
     "qwen3vlmoe",
@@ -856,7 +915,7 @@ fn moe_norm(g Gguf, arch str) bool
 
 ## The experts' activation of architecture `arch` (llama.cpp's `type_op`).
 fn moe_act_of(arch str) int
-    if OSS_ARCHS.contains(arch)
+    if OSS_ARCHS.contains(arch) or arch == "minimax-m3"
         return MOE_OAI
     if arch == "smallthinker"
         return MOE_RELU
@@ -871,6 +930,10 @@ BIEN_ARCHS := ["bienenelfe1", "kolibri1"]
 ## The architectures whose expert limit clamps the gate before the SiLU
 ## (llama.cpp's `ggml_swiglu_clamp` list in `build_moe_ffn`).
 SWIGLU_CLAMP_ARCHS := ["maple", "deepseek4", "deepseek41", "glm5-next", "hy_v4", "hy_v4_flash"]
+
+## The architectures whose shared expert's limit clamps the gate before
+## the SiLU (`Moe.sh_gate`; llama.cpp's `build_ffn`).
+SH_GATE_FIRST_ARCHS := ["deepseek4", "deepseek41", "glm5-next", "dflash"]
 
 ## A per-layer number of the metadata: an array's element `i`, the one value
 ## for all, or 0 where the file has neither.
@@ -954,11 +1017,8 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, wd int) Moe ! Fail
     mut sh := List[QLin]()
     if g.tensors.contains("{p}.ffn_down_shexp.weight")
         # llama.cpp limits the shared expert's SwiGLU after the SiLU
-        # (`sh_act`), except for these, whose gate it clamps first
-        # (`ggml_swiglu_clamp`).
-        gate_first := ["deepseek4", "deepseek41", "glm5-next", "dflash"].contains(arch)
-        if gate_first and meta_layer_float(d, g, "{arch}.swiglu_clamp_shexp", i)? > 0.0
-            return Fail(msg: "{p}: a limit on the shared expert's SwiGLU is not supported yet")
+        # (`sh_act`), except for `SH_GATE_FIRST_ARCHS`, whose gate it clamps
+        # first (`ggml_swiglu_clamp`).
         sh = [
             glin(d, g, "{p}.ffn_gate_shexp")?,
             glin(d, g, "{p}.ffn_up_shexp")?,
@@ -992,10 +1052,12 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, wd int) Moe ! Fail
         clamp: meta_layer_float(d, g, "{arch}.swiglu_clamp_exp", i)?,
         sh_clamp: meta_layer_float(d, g, "{arch}.swiglu_clamp_shexp", i)?,
         clamp_gate: SWIGLU_CLAMP_ARCHS.contains(arch),
+        sh_gate: SH_GATE_FIRST_ARCHS.contains(arch),
         # Named `exp_probs_b.bias`, or `exp_probs_b` alone (Hy3's files).
         sel_bias: gvec_opt(d, g, if g.tensors.contains("{p}.exp_probs_b") then "{p}.exp_probs_b" else "{p}.exp_probs_b.bias")?,
         sel_logits: BIEN_ARCHS.contains(arch),
-        sh: sh,
+        sh: if lat.len() == 2 then [] else sh,
+        lat_sh: if lat.len() == 2 then sh else [],
         sh_inp: gvec_opt(d, g, "{p}.ffn_gate_inp_shexp.weight")?,
         sh_scale: if arch == "cohere2moe" then 0.5 elif grok_dense then 2.0.sqrt() / 2.0 else 1.0,
         res_norm: gvec_opt(d, g, "{p}.ffn_norm_exps.weight")?,
