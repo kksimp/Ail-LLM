@@ -11,15 +11,17 @@
 #   ./run.sh check MODEL_DIR               compare with the NumPy reference
 #   ./run.sh embedcheck MODEL.gguf [TEXT]...  `embed` against llama-embedding (LLAMA_EMBEDDING, LLAMA_TOKENIZE; tools/embedcheck.py)
 #   ./run.sh serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64|i8] [--act 8] [--ahead N]  resident engine: JSON lines on stdin/stdout
-#   ./run.sh kvcheck [MODEL_DIR] [-n N] [--variants kf16,g16,head,g32,g8,chan] [--long 4096,16384]  --kv i8 forms against f16
+#   ./run.sh kvcheck [MODEL] [-n N] [--variants q8_0,kf16,g16,head,g32,g8,chan] [--long 4096,16384]  --kv i8 forms against f16
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
+#   ./run.sh prefixcheck [MODEL...]          prefix files (recurrent states too) against fresh runs
 #   ./run.sh q6check MODEL.gguf [-n N]     --act 8 --q6 fast against --act 8: greedy tokens, first difference
 #   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
 #   ./run.sh chat                          the chat window (std.app; builds the app host on first use)
 #   ./run.sh chat-shots [DIR]              the window's demo states as PNGs (no model needed)
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
 #   ./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]  drafts on against --no-lookup, 14 editor prompts
+#   ./run.sh attbench MODEL [ROUNDS]       CPU prompt attention, exact against AIL_LLM_CPU_ATT=f32 (tools/bench/attbench.py)
 #   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
 # Set AIL=/path/to/ail to use an AIL you already have.
 set -euo pipefail
@@ -129,6 +131,11 @@ case "$cmd" in
         shift
         AIL_LLM_BIN="$exe" exec tools/bench/bench.sh "$@"
         ;;
+    attbench)
+        build
+        shift
+        exec python3 tools/bench/attbench.py --bin "$exe" "$@"
+        ;;
     trace)
         build
         shift
@@ -153,6 +160,11 @@ case "$cmd" in
         build
         shift
         exec python3 tools/samebits.py "$exe" "$@"
+        ;;
+    prefixcheck)
+        build
+        shift
+        exec python3 tools/prefixcheck.py "$exe" "$@"
         ;;
     replay)
         # The f32 token's plan and a prompt block's plan of every form (src/llm/gtok.ail) against its CPU reference, through AIL's

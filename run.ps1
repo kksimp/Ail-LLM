@@ -8,8 +8,11 @@
 #   .\run.ps1 chat                          the chat window (std.app; builds AIL's app host on first use)
 #   .\run.ps1 chat-shots [DIR]              the window's demo states as PNGs (no model needed)
 #   .\run.ps1 samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
+#   .\run.ps1 prefixcheck [MODEL...]        prefix files (recurrent states too) against fresh runs
 #   .\run.ps1 trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
+#   .\run.ps1 kvcheck [MODEL] [...]          --kv i8 forms against f16 (tools\kvcheck.py; no peak memory on Windows)
 #   .\run.ps1 draftbench MODEL [N] [...]    drafts on against --no-lookup, 14 editor prompts
+#   .\run.ps1 attbench MODEL [ROUNDS]       CPU prompt attention, exact against AIL_LLM_CPU_ATT=f32
 #   .\run.ps1 check MODEL                   compare with the NumPy reference (tools\check.py)
 #   .\run.ps1 tokcheck MODEL...             token ids against llama.cpp's (GGUF) or Hugging Face's (tools\tokcheck.py)
 #   .\run.ps1 bench-setup                  fetch llama.cpp's Windows builds (cpu, vulkan, cuda) and a Q4_K_M GGUF file
@@ -93,10 +96,12 @@ $cmd = if ($argv.Count -gt 0) { [string]$argv[0] } else { '' }
 $rest = @($argv | Select-Object -Skip 1)
 
 switch ($cmd) {
-    { $_ -in '', '-h', '--help' } { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 17; exit 0 }
+    { $_ -in '', '-h', '--help' } { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 18; exit 0 }
     'build' { Build; [Console]::Error.WriteLine("built $exe"); exit 0 }
     'samebits' { Build; Run-Py 'tools/samebits.py' (@($exe) + $rest) }
+    'prefixcheck' { Build; Run-Py 'tools/prefixcheck.py' (@($exe) + $rest) }
     'trace' { Build; Run-Py 'tools/trace.py' (@($exe) + $rest) }
+    'kvcheck' { Build; Run-Py 'tools/kvcheck.py' (@($exe) + $rest) }
     'check' { Build; Run-Py 'tools/check.py' $rest }
     'templatecheck' { Build; Run-Py 'tools/chat/check.py' (@($exe) + $rest) }
     'tokcheck' { Build; Run-Py 'tools/tokcheck.py' $rest }
@@ -125,6 +130,11 @@ switch ($cmd) {
             $rest = @($env:GGUF) + $rest
         }
         Run-Py 'tools/bench/bench.py' (@('--bin', $exe) + $rest)
+    }
+    'attbench' {
+        Build
+        if ($rest.Count -lt 1) { Fail 'usage: .\run.ps1 attbench MODEL [ROUNDS]' }
+        Run-Py 'tools/bench/attbench.py' (@('--bin', $exe) + $rest)
     }
     'draftbench' {
         Build

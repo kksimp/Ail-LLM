@@ -1,0 +1,253 @@
+# The recurrent state of a prefix file (kvfile.ail, format 2): what a cache
+# holds beside its keys and values for the recurrent and hybrid families, so
+# that a loaded prefix is the same cache, rewinds included, as the one saved.
+#
+# A whole state is large (Granite 4.0 H 350M: about 44 MB in f64), so beside
+# the state at the end a file keeps the one a position before it (a prompt
+# equal to the file's ids feeds its last id again) and little more:
+# - State-space layers (ssm.ail): the states at the end and the mark a
+#   position before (`Cache.ss_marks`); a cut further back feeds from the
+#   start, as `ssm_reach` says.
+# - RWKV (rwkv.ail): the states after the last two positions and every
+#   checkpoint (`Cache.rwkv`, `rwkv_at`, `rwkv_cp`).
+# - Short convolutions (lfm.ail): each layer's history, every position.
+# - Gated delta nets (gdn.ail): each layer's histories (every position), its
+#   state, how many positions that state has taken, and its last copy
+#   (`GdnState.ckp`); a cut before that copy replays from the start.
+#
+# Each state is held here as on the CPU: a state on the GPU (`--gpu-layers`,
+# grec.ail) is refused. Numbers are f64, bit for bit.
+#
+# Layout (little-endian): u32 parts (1 state-space, 2 RWKV, 4 short
+# convolutions, 8 gated delta nets), then each part present in that order.
+# A list of floats is an i64 count and its f64s; `states` is a u32 count of
+# layers, then each layer's `conv` and scan state (flat, `ssm_flat`).
+#   1: states, u32 marks, each a u32 position and its states
+#   2: u32 `rwkv_at`, u32 count, the states; u32 checkpoints, the states;
+#      an RWKV state is a u32 count of layers, each `att`, `ffn` and `s`
+#   4: u32 `conv_w`, u32 layers, each its history
+#   8: u32 layers, each u32 `w`, u32 `nv2`, u32 `n`, `hist`, `gb`, its state
+#      (u32 heads, each a list), u32 `ck0` and u32 copies, each as its state
+
+## Whether `c` holds a recurrent state a prefix file must keep.
+pub fn has_state(c Cache) bool
+    not c.ss.is_empty() or not c.rwkv.is_empty() or not c.conv.is_empty() or c.gdn.any(|g| g.w > 0)
+
+fn push_floats(mut out List[u8], xs List[float])
+    out.push_i64_le(xs.len())
+    for x in xs
+        out.push_f64_le(x)
+
+fn push_lists(mut out List[u8], xs List[List[float]])
+    out.push_u32_le(xs.len())
+    for x in xs
+        push_floats(mut out, x)
+
+fn push_ssm(mut out List[u8], sts List[ref SsmState])
+    out.push_u32_le(sts.len())
+    for st in sts
+        push_floats(mut out, st.conv)
+        push_floats(mut out, ssm_flat(st))
+
+fn push_rwkv(mut out List[u8], st ref RwkvState)
+    out.push_u32_le(st.layers.len())
+    for l in st.layers
+        push_floats(mut out, l.att)
+        push_floats(mut out, l.ffn)
+        push_floats(mut out, l.s)
+
+## Why `c`'s states cannot go into a file, or "" when they can.
+fn state_refusal(c Cache) str
+    if c.ss.any(|st| st.slot >= 0) or c.ss_marks.any(|sn| sn.st.any(|st| st.slot >= 0))
+        return "its recurrent states are on the GPU (--gpu-layers); prefix files hold states made on the CPU"
+    if c.rwkv.any(|st| st.slot >= 0) or c.rwkv_cp.any(|st| st.slot >= 0)
+        return "its RWKV states are on the GPU (--gpu-layers); prefix files hold states made on the CPU"
+    ""
+
+## The recurrent state of `c` as stored (the layout above).
+fn state_bytes(c Cache) bytes
+    mut out := List[u8]()
+    mut parts := 0
+    if not c.ss.is_empty()
+        parts += 1
+    if not c.rwkv.is_empty()
+        parts += 2
+    if not c.conv.is_empty()
+        parts += 4
+    if c.gdn.any(|g| g.w > 0)
+        parts += 8
+    out.push_u32_le(parts)
+    if (parts & 1) != 0
+        push_ssm(mut out, c.ss)
+        # The mark at the end is the states above; of the others only the one
+        # a position before it (a prompt equal to the file's ids feeds its last
+        # again): each costs as much room as the states at the end.
+        marks := [sn for sn in c.ss_marks if sn.pos == c.pos - 1]
+        out.push_u32_le(marks.len())
+        for sn in marks
+            out.push_u32_le(sn.pos)
+            push_ssm(mut out, sn.st)
+    if (parts & 2) != 0
+        # The last two states (the end, and a position before it).
+        sts := c.rwkv[(c.rwkv.len() - 2).max(0)..]
+        out.push_u32_le(c.pos + 1 - sts.len())
+        out.push_u32_le(sts.len())
+        for st in sts
+            push_rwkv(mut out, st)
+        out.push_u32_le(c.rwkv_cp.len())
+        for st in c.rwkv_cp
+            push_rwkv(mut out, st)
+    if (parts & 4) != 0
+        out.push_u32_le(c.conv_w)
+        out.push_u32_le(c.conv.len())
+        for h in c.conv
+            push_floats(mut out, h.v)
+    if (parts & 8) != 0
+        out.push_u32_le(c.gdn.len())
+        for g in c.gdn
+            out.push_u32_le(g.w)
+            out.push_u32_le(g.nv2)
+            out.push_u32_le(g.n)
+            push_floats(mut out, g.hist)
+            push_floats(mut out, g.gb)
+            push_lists(mut out, g.s)
+            # The last copy only, as `ck0` (the copies before it, at every
+            # `GDN_CK` positions; the file's layout): a cut before it
+            # replays from the start, from the histories.
+            if g.ck.is_empty()
+                out.push_u32_le(0)
+                out.push_u32_le(0)
+            else
+                out.push_u32_le(g.ckp[g.ckp.len() - 1] / GDN_CK - 1)
+                out.push_u32_le(1)
+                push_lists(mut out, g.ck[g.ck.len() - 1])
+    bytes.from_list(out)
+
+## A reader of `state_bytes`.
+struct Sr
+    d bytes
+    at int
+    end int
+
+fn Sr.need(self, n int) ! Fail
+    if n < 0 or self.at + n > self.end
+        return Fail(msg: "its recurrent state is cut short")
+
+fn Sr.u32(mut self) int ! Fail
+    self.need(4)?
+    v := self.d.u32_le(self.at)
+    self.at += 4
+    v
+
+fn Sr.floats(mut self) List[float] ! Fail
+    self.need(8)?
+    n := self.d.i64_le(self.at)
+    self.at += 8
+    if n < 0 or n > (self.end - self.at) / 8
+        return Fail(msg: "its recurrent state is damaged")
+    at := self.at
+    self.at += 8 * n
+    [self.d.f64_le(at + 8 * i) for i in 0..n]
+
+fn Sr.lists(mut self) List[List[float]] ! Fail
+    n := self.u32()?
+    mut out := List[List[float]]()
+    for _i in 0..n
+        out.push(self.floats()?)
+    out
+
+fn Sr.ssm(mut self, layers int) List[ref SsmState] ! Fail
+    if self.u32()? != layers
+        return Fail(msg: "its recurrent state does not fit this model")
+    mut out := List[ref SsmState]()
+    for _l in 0..layers
+        cv := self.floats()?
+        s := self.floats()?
+        out.push(ref SsmState(conv: cv, s: s))
+    out
+
+fn Sr.rwkv(mut self) ref RwkvState ! Fail
+    n := self.u32()?
+    mut ls := List[RwkvLayerState]()
+    for _l in 0..n
+        att := self.floats()?
+        ffn := self.floats()?
+        s := self.floats()?
+        ls.push(RwkvLayerState(att: att, ffn: ffn, s: s))
+    ref RwkvState(layers: ls)
+
+## Puts the recurrent state stored in `d[at..end]` (`state_bytes`) into `c`,
+## a new cache of `m` at position `n`.
+fn load_state(d bytes, at int, end int, n int, m Model, mut c Cache) ! Fail
+    if m.grec != none
+        return Fail(msg: "prefix files hold recurrent states made on the CPU; leave out --gpu-layers to use this one")
+    mut r := Sr(d: d, at: at, end: end)
+    parts := r.u32()?
+    want := ((if not c.ss.is_empty() then 1 else 0)
+        + (if has_rwkv(m) and n > 0 then 2 else 0)
+        + (if not c.conv.is_empty() then 4 else 0)
+        + (if c.gdn.any(|g| g.w > 0) then 8 else 0))
+    if parts != want
+        return Fail(msg: "its recurrent state does not fit this model")
+    if (parts & 1) != 0
+        layers := c.ss.len()
+        now := r.ssm(layers)?
+        mut marks := List[SsmSnap]()
+        for _i in 0..r.u32()?
+            p := r.u32()?
+            if p >= n or (not marks.is_empty() and p <= marks[marks.len() - 1].pos)
+                return Fail(msg: "its recurrent state is damaged")
+            marks.push(SsmSnap(pos: p, st: r.ssm(layers)?))
+        for li in 0..layers
+            if now[li].conv.len() != c.ss[li].conv.len() or now[li].s.len() != c.ss[li].s.len()
+                return Fail(msg: "its recurrent state does not fit this model")
+        c.ss = now
+        if n > 0
+            marks.push(SsmSnap(pos: n, st: now))
+        c.ss_marks = marks
+        c.ss_snaps = []
+    if (parts & 2) != 0
+        c.rwkv_at = r.u32()?
+        mut sts := List[ref RwkvState]()
+        for _i in 0..r.u32()?
+            sts.push(r.rwkv()?)
+        mut cps := List[ref RwkvState]()
+        for _i in 0..r.u32()?
+            cps.push(r.rwkv()?)
+        if (sts.is_empty() or sts.len() > RWKV_KEEP + 1 or cps.len() != n / RWKV_EVERY
+            or c.rwkv_at + sts.len() - 1 != n)
+            return Fail(msg: "its recurrent state is damaged")
+        c.rwkv = sts
+        c.rwkv_cp = cps
+    if (parts & 4) != 0
+        w := r.u32()?
+        if w != c.conv_w or r.u32()? != c.conv.len()
+            return Fail(msg: "its recurrent state does not fit this model")
+        for li in 0..c.conv.len()
+            h := r.floats()?
+            if h.len() != 0 and h.len() != n * w
+                return Fail(msg: "its recurrent state is damaged")
+            c.conv[li] = ref ConvHist(v: h)
+    if (parts & 8) != 0
+        if r.u32()? != c.gdn.len()
+            return Fail(msg: "its recurrent state does not fit this model")
+        for li in 0..c.gdn.len()
+            w := r.u32()?
+            nv2 := r.u32()?
+            sn := r.u32()?
+            hist := r.floats()?
+            gb := r.floats()?
+            s := r.lists()?
+            ck0 := r.u32()?
+            mut ck := List[List[List[float]]]()
+            for _i in 0..r.u32()?
+                ck.push(r.lists()?)
+            g := c.gdn[li]
+            if w != g.w or nv2 != g.nv2 or s.len() != g.s.len()
+                return Fail(msg: "its recurrent state does not fit this model")
+            if w > 0 and (hist.len() != n * w or gb.len() != n * nv2 or sn > n or (ck0 + ck.len()) * GDN_CK > sn)
+                return Fail(msg: "its recurrent state is damaged")
+            ckp := [(ck0 + i + 1) * GDN_CK for i in 0..ck.len()]
+            c.gdn[li] = ref GdnState(hist: hist, gb: gb, s: s, n: sn, ck: ck, w: w, nv2: nv2, ckp: ckp)
+    if r.at != end
+        return Fail(msg: "its recurrent state is damaged")

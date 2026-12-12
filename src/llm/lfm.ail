@@ -10,14 +10,19 @@
 # `b * x` of every position, `Cache.conv_w` numbers a position. Only the last
 # `l - 1` are read, but keeping them all makes `truncate` exact, so prompt
 # reuse and rewinding (drafts, the engine's saved prefixes) work as for the
-# KV cache. Cache files (`--save-cache`, kvfile.ail) do not hold it and are
-# refused for these models.
+# KV cache. Cache files (`--save-cache`, kvfile.ail) hold it (format 2,
+# kvstate.ail).
 
 pub struct ShortConv
     ## The taps, `l` a channel: tap `k` of channel `ch` at `ch * l + k`, tap
     ## `l - 1` on the newest position.
     w List[float]
     l int
+
+## A short-convolution layer's history (`Cache.conv`): `b * x` of every
+## position, a cell changed in place.
+pub struct ConvHist
+    v List[float]
 
 ## Whether `l` is a short-convolution layer.
 fn has_conv(l Layer) bool
@@ -30,41 +35,42 @@ pub fn model_has_conv(m Model) bool
     m.layers.any(|l| has_conv(l))
 
 ## The empty convolution state of a new cache: one history a layer.
-fn conv_lists(m Model) List[List[float]]
+fn conv_lists(m Model) List[ref ConvHist]
     # On the GPU the states are `Cache.ss`'s (grec.ail).
-    if not model_has_conv(m) or m.grec != none
+    # ZAYA1 keeps its raw queries, keys and delayed values there (zaya.ail).
+    if (not model_has_conv(m) and m.zaya == none) or m.grec != none
         return []
-    [List[float]() for _l in 0..m.cfg.n_layers]
+    [ref ConvHist(v: []) for _l in 0..m.cfg.n_layers]
 
 ## Cuts each layer's convolution history back to its first `n` positions
 ## (`truncate`).
 fn conv_truncate(mut c Cache, n int)
-    for li in 0..c.conv.len()
-        if c.conv[li].len() > n * c.conv_w
-            c.conv[li] = c.conv[li][0..n * c.conv_w]
+    for h in c.conv
+        if h.v.len() > n * c.conv_w
+            h.v = h.v[0..n * c.conv_w]
 
 ## The convolution of one token: `bcx` is `in_proj` of its normed input;
 ## `b * x` joins the layer's history `hist`, and the result is `c` times the
 ## convolution of the last `l` positions, ready for `out_proj`.
-fn conv_mix(cv ShortConv, dim int, bcx List[float], mut hist List[float]) List[float]
-    hist.extend([bcx[i] * bcx[2 * dim + i] for i in 0..dim])
-    n := hist.len() / dim
+fn conv_mix(cv ShortConv, dim int, bcx List[float], hc ref ConvHist) List[float]
+    hc.v.extend([bcx[i] * bcx[2 * dim + i] for i in 0..dim])
+    n := hc.v.len() / dim
     mut y := [0.0 for _i in 0..dim]
     for k in 0..cv.l
         j := n - cv.l + k
         if j >= 0
             at := j * dim
             for i in 0..dim
-                y[i] += hist[at + i] * cv.w[i * cv.l + k]
+                y[i] += hc.v[at + i] * cv.w[i * cv.l + k]
     [bcx[dim + i] * y[i] for i in 0..dim]
 
 ## `layer_fwd` for a short-convolution layer `l`: the convolution in place
 ## of attention, then the MLP as every layer has it.
-fn conv_layer_fwd(m Model, l Layer, x List[float], mut hist List[float]) List[float]
+fn conv_layer_fwd(m Model, l Layer, x List[float], hist ref ConvHist) List[float]
     cv := l.conv else return x
     cfg := m.cfg
     h := pre_norm(m, x, l.ln1, l.ln1b)
-    y := conv_mix(cv, cfg.dim, matvec(m.d, l.q, m.bf, h), mut hist)
+    y := conv_mix(cv, cfg.dim, matvec(m.d, l.q, m.bf, h), hist)
     o := post_norm(m, matvec(m.d, l.o, m.bf, y), l.post1)
     x2 := [x[i] + o[i] for i in 0..cfg.dim]
     h2 := pre_norm(m, x2, l.ln2, l.ln2b)
@@ -90,7 +96,7 @@ fn conv_layer_multi(
     bcx := matvecs_k_ns(m.d, [l.q], m.bf, hs, mut ns)[0]
     mut ys := List[List[float]]()
     for j in 0..nt
-        ys.push(conv_mix(cv, cfg.dim, bcx[j], mut caches[owner[j]].conv[li]))
+        ys.push(conv_mix(cv, cfg.dim, bcx[j], caches[owner[j]].conv[li]))
     os := [post_norm(m, o, l.post1) for o in matvecs_k_ns(m.d, [l.o], m.bf, ys, mut ns)[0]]
     x2 := [[xs[j][i] + os[j][i] for i in 0..cfg.dim] for j in 0..nt]
     h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
@@ -114,8 +120,8 @@ fn out_norm_name(arch str) str
 @test fn conv_mix_is_causal_over_l_taps()
     # One channel, three taps 1, 10, 100 (oldest first); b = 1, c = 2.
     cv := ShortConv(w: [1.0, 10.0, 100.0], l: 3)
-    mut hist := List[float]()
-    assert_eq(conv_mix(cv, 1, [1.0, 2.0, 3.0], mut hist), [600.0])
-    assert_eq(conv_mix(cv, 1, [1.0, 2.0, 5.0], mut hist), [2.0 * (30.0 + 500.0)])
-    assert_eq(conv_mix(cv, 1, [1.0, 2.0, 7.0], mut hist), [2.0 * (3.0 + 50.0 + 700.0)])
-    assert_eq(hist, [3.0, 5.0, 7.0])
+    hist := ref ConvHist(v: [])
+    assert_eq(conv_mix(cv, 1, [1.0, 2.0, 3.0], hist), [600.0])
+    assert_eq(conv_mix(cv, 1, [1.0, 2.0, 5.0], hist), [2.0 * (30.0 + 500.0)])
+    assert_eq(conv_mix(cv, 1, [1.0, 2.0, 7.0], hist), [2.0 * (3.0 + 50.0 + 700.0)])
+    assert_eq(hist.v, [3.0, 5.0, 7.0])

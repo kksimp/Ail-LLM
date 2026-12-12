@@ -67,7 +67,7 @@ then the fold of each row in binary64 with the CPU's expression: on the device (
 CPU from the integer sums read back for the K formats in the exact mode and Q6_K and Q3_K. So
 the hidden states and logits are the CPU's bit for bit, in both activation modes. IQ4_NL, IQ4_XS,
 Q5_0 and the ternary TQ formats run there too, as the Q8_0 or Q4_0 they are widened to at
-load. F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
+load, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M as the Q6_K they are widened to. F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
 this program's own (`FL_MSL`): each row is AIL's `dot` (and `dot_f16_le`), the CPU's product of
 those formats, in software binary64 on the device, its 16 partial sums, their halvings and the
 last columns in the CPU's order, each weight widened exactly from its bits. Q4_1, Q5_1 and MXFP4
@@ -181,7 +181,13 @@ of 64 only) activations, no packing. They are the fast forms and are not bit exa
 check asks for logits near the three-digit CPU twin's and for each token to be the argmax of
 the device's own logits. No drafts in these two. Their prompts go in batches through the
 float batched product (AIL's std.gpu.55: the steps' tokens within the float mode's error), with
-the last prompt token a step; `AIL_LLM_GPU_PREFILL=0` feeds the prompt a step a token instead. The `std` forms give the device the
+the last prompt token a step; `AIL_LLM_GPU_PREFILL=0` feeds the prompt a step a token instead. A batch
+holds up to 512 prompt tokens (AIL's std.gpu.51: the products take the whole batch, the attention runs
+in sub-batches of 64); `AIL_LLM_PREFILL_BATCH=N` (1 to 1024) sets it, 64 being the old size. Draft
+passes stay at most 64 tokens. On a Vulkan device with `VK_KHR_cooperative_matrix` (NVIDIA by default;
+AIL's std.gpu.61) the batched products of more than 16 tokens run on the tensor cores in `stdh`, the
+weights and activations of each tile rounded to half precision; `AIL_GPU_VK_COOP=0` keeps the old
+products, `AIL_GPU_VK_COOP=1` tries any device with the extension. The `std` forms give the device the
 model file's own pages where they can (AIL's std.gpu.54: on Metal every matrix of one part and
 every K-quant block, no copy; a stacked MLX matrix, q, k and v or gate and up, is copied once
 into one buffer, so it runs as one product). `AIL_LLM_GPU_PARTS=1` is the memory mode: a
@@ -267,8 +273,13 @@ context the model was trained for when its file gives one (config.json
 batched pass takes any position up to the cache's quickly (kksimp/ail#2468).
 
 The device memory grows with N. The cache is N x layers x 2 x n_kv x hd x 2 bytes (keys and
-values as halves). The `std` forms' batched pass (`Prefiller`, batches of 64) adds an attention
-scratch of 64 x 4 x n_heads x (N + hd x N / 16) bytes; a step's own scratch is a 64th of that.
+values as halves). The `std` forms' batched pass (`Prefiller`) adds an attention scratch of
+64 x 4 x n_heads x (N + hd x N / 16) bytes, whatever its batch (its attention runs in sub-batches of
+64); a step's own scratch is a 64th of that. Its activations (q = n_heads x hd, kv = n_kv x hd) take B x 4 x (6 dim + 2 q + 2 kv +
+3 ffn + 2 hd) bytes more for a batch of B tokens (`AIL_LLM_PREFILL_BATCH`, default 512): on the 1.5B model
+156 KiB a token, 39 MiB at 256, 78 MiB at 512, 10 MiB at 64. The integer forms (`std`, `std1`) also
+keep the sums of their products for 64 tokens (105 MiB on the 1.5B with one digit, 315 MiB with three);
+the float forms make none.
 `AIL_LLM_GPU_PREFILL=0` in the float forms has no batched pass, and the `f32` forms cap their
 prompt block's scratch at 64 MiB, so there only the cache grows. On the 1.5B model (28 layers,
 n_kv 2, hd 128, 12 query heads) the cache takes 28 KiB a position and the scratch 27 KiB:
@@ -350,6 +361,8 @@ ChatML. Any other template is an error.
 
 Generation ends at an end-of-sequence id (`config.json` and `generation_config.json`), at
 `-n` tokens, or at a stop rule; the text that fires a rule is not output.
+`AIL_LLM_IGNORE_EOS=1` (for timing) drops the end-of-sequence ids, so a run decodes all `-n`
+tokens.
 `--stop STR` (repeatable) stops before `STR`; `--stop-line` at the first newline after
 non-whitespace output; `--stop-block` before the first line indented less than the first
 generated line (the end of an AIL or Python block). Output is streamed as soon as no rule
@@ -406,6 +419,7 @@ gives llama.cpp's ids (or Hugging Face's for a `tokenizer.json`):
 | unigram | GGUF `t5` | the charsmap normalizer, then the split whose scores add up highest |
 | WordPiece | GGUF `bert` (BERT, BGE, MiniLM, Nomic, Jina v2) | lowercase and accents off (`tokenizer.ggml.normalizer.*`), words cut at white space and around punctuation and CJK, each matched longest first from the left; `[CLS]` first and `[SEP]` last (`src/llm/tok_wpm.ail`) |
 | BPE over characters | `tokenizer.json` without ByteLevel (`Prepend`/`Replace` normalizer or `Metaspace`, byte fallback) | merges by rank over characters, `<0xXX>` byte tokens for the rest |
+| PLaMo | GGUF `plamo2`, `plamo3` | (PLaMo 3: cut around `<\|plamo:...\|>` markers and runs of repeated characters and spaces first) the split whose scores, times 10,000 and rounded, add up highest, from the end; a character with no token as its UTF-8 byte tokens (`src/llm/tok_plamo.ail`) |
 | RWKV world | GGUF `rwkv` (RWKV 6 and 7) | the texts unescaped into bytes (`\xNN`, `\n`), then again and again the longest token that starts the text (llama.cpp's trie walk) |
 
 Special tokens (types control, user-defined and unknown, and the end-of-turn and
@@ -450,18 +464,42 @@ to match.
 (or `serve ... --prefix FILE`, any number of them) starts from it: only the tokens after
 the longest common prefix with the file's ids are fed. The file names the weights by
 their SHA-256 (computed once per weights file, then kept in the cache directory) and
-carries a checksum per layer; a file for other weights is refused. Files do not yet hold the
-recurrent state of the hybrid models (LFM2's short convolutions, Qwen3-Next's gated delta
-net), so `--save-cache` and `--load-cache` refuse those models with a note.
+carries a checksum per layer; a file for other weights is refused.
+
+The recurrent and hybrid families (state-space models, RWKV, LFM2's short convolutions, the
+gated delta nets of Qwen3-Next, Qwen 3.5 and Kimi Linear) write format 2 (`AILKV2`,
+`src/llm/kvstate.ail`): each layer's keys and values with their length (none for a recurrent
+layer), then the recurrent state as the cache holds it, in f64, bit for bit: the state-space
+layers' states, RWKV's last states and checkpoints, the short
+convolutions' and gated delta nets' histories, states and copies. The logits after a loaded
+file are those of a fresh run, bit for bit.
+Other models still write format 1, and files of format 1 still load. States on the GPU
+(`--gpu-layers exact`) are refused both ways: make and use these files on the CPU. A whole
+state is large in f64 (Granite 4.0 H 350M: about 44 MB), so beside the state at the end a
+file keeps only the one a position before it (a prompt equal to the file's ids feeds its last
+id again), RWKV's checkpoints and the gated delta nets' last copy; a prompt that leaves the
+file's ids earlier is fed from the start (or the checkpoint or copy before). Files of 200
+ids with the default cache: LFM2 350M 18.8 MB (16.4 MB of it the convolutions' histories), Granite 4.0 H 350M 91 MB, Mamba 130M 11 MB; of 466 ids: RWKV7 0.1B 14.6 MB, Qwen 3.5
+0.8B 496 MB (the gated delta nets keep every position's inputs, 0.9 MB a position, in
+memory as in the file).
+`./run.sh prefixcheck MODEL...` checks a model's files against fresh runs (logits byte for
+byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, an edit
+37 positions back, one token at a time, and `serve --prefix` with a second request that
+shares part of the first.
 
 The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
 and drafts work on them as on any model: LFM2 keeps each convolution's input of
 every position (a cut drops the later ones), Qwen3-Next the inputs of every position and a
-copy of each layer's state every 32 positions; a cut goes back to the copy at or before it
-and the next token replays the rest, so the numbers are those of a run that never rewound.
-The history costs memory beside the KV cache: 8 bytes a channel and position for each
-convolution layer (80 KiB a token on LFM2-350M, against 12 KiB of half-precision keys and
-values), and for Qwen3-Next 8 bytes a channel and position plus the copies of the state.
+few copies of each layer's state: at multiples of 32 positions, one for each power-of-two
+span back (about log2(n / 32) copies, as the state-space marks); a cut goes back to the copy
+at or before it and the next token replays the rest (at most about twice what was cut, plus
+32), so the numbers are those of a run that never rewound. The history costs memory beside
+the KV cache: 8 bytes a channel and position for each convolution layer (80 KiB a token on
+LFM2-350M, against 12 KiB of half-precision keys and values), and for Qwen3-Next 8 bytes a
+channel and position plus the copies of the state (Qwen3.5 0.8B: 2 MB a layer a copy; a
+2000-token prompt peaked at 5.8 GB with a copy every 32 positions, 3.5 GB now; 64 tokens
+after it with the default drafts, whose cuts each copied the list of copies, went past 13.6
+GB and were killed on a 16 GB box, and now decode at 21 tok/s in the same 3.5 GB).
 
 A fresh run and a run from a file give the same bits, and so does a file made on another
 machine: `./run.sh samebits` checks the file's own hash and the logits after loading it.
@@ -502,25 +540,23 @@ prompts (4 cloud cores) ends with a heap of 205 MB instead of 824 MB. A position
 
 ## An 8-bit KV cache, an opt-in mode (`--kv i8`)
 
-`--kv i8` (also `serve ... --kv i8` and `batch ... --kv i8`) keeps the values as 8-bit
-integers, and by default the keys in half precision, as the default cache does: a quarter
-less memory, and 13 of 14 test prompts give the f16 cache's tokens. `AIL_LLM_KV8=g16` makes
-the keys 8-bit too, in groups of 16 numbers: about half the memory of the f16 cache, with a
-larger change in the output (table below). The other forms stay selectable for measurement. Each number is rounded to half precision first, then a
+`--kv i8` (also `serve ... --kv i8` and `batch ... --kv i8`) keeps the KV cache in 8 bits. For
+heads of a multiple of 32 numbers (Qwen2, Llama, Gemma and most others) the default form is
+`q8_0`: keys and values in AIL's Q8_0 blocks, read by AIL's kernels, about half the memory of
+the f16 cache and close to its speed (tables below). For other head sizes the default is
+`kf16`: 8-bit values and half-precision keys, a quarter less memory, read by this
+repository's own loops, which are 2.5 to 8 times slower than the f16 cache. `AIL_LLM_KV8`
+picks another form; the others stay selectable for measurement. In the forms other than
+`q8_0`, each number is rounded to half precision first, then a
 run of them (see the forms) is scaled by its largest magnitude to -127..127 with one `f32`
 scale (`s = max|x| / 127`). Attention reads them with integer dots: the query head rounded
 to 16 bits by its largest magnitude, each score `(sq * sum of sk * dot(qi, ki) over the
 key's groups) * scale`; the softmax weights times each value scale, rounded to 16 bits per
 block of 16 positions, then one integer dot per output feature. Every rounding is stated in
-`src/llm/kv8.ail`: those loops define the numbers, and the kernels AIL is to provide
-(kksimp/ail#2148) must give the same bits. The speed comes with those kernels; the loops now
-give the memory and the quality line, and are slow: a 4,640-token prompt on the M2 (MLX
-1.5B, 2026-12-03) ran prompt / decode at 51.2 / 20.7 tok/s with the f16 cache (133.9 MB),
-7.1 / 2.5 with `kf16` (101.5 MB) and 3.6 / 1.3 with `g16` (76.4 MB). Use it only where the
-memory matters more than the time, until the kernels land.
+`src/llm/kv8.ail`: those loops define the numbers.
 
-The values always have one scale per position and KV head. The keys' form is chosen by
-`AIL_LLM_KV8` (read once at load; `kf16` when unset):
+Outside `q8_0` the values have one scale per position and KV head. The form is chosen by
+`AIL_LLM_KV8` (read once at load; when unset `q8_0` for heads of a multiple of 32, else `kf16`):
 
 | `AIL_LLM_KV8` | keys | bytes a position and layer | 1.5B shape (28 layers, 2 x 128) | 4,096 positions | 32,768 positions |
 |---|---|---|---|---|---|
@@ -530,9 +566,9 @@ The values always have one scale per position and KV head. The keys' form is cho
 | `g32` | i8, a scale per 32 numbers | `2 w + w / 8 + 4 n_kv` | 15.1 KiB | 63 MB | 506 MB |
 | `g16` | i8, a scale per 16 numbers | `2 w + w / 4 + 4 n_kv` | 16.0 KiB | 67 MB | 536 MB |
 | `g8` | i8, a scale per 8 numbers | `2 w + w / 2 + 4 n_kv` | 17.7 KiB | 74 MB | 595 MB |
-| `kf16` (default) | f16 (the f16 cache's keys) | `3 w + 4 n_kv` | 21.2 KiB | 89 MB | 712 MB |
+| `kf16` (default for other heads) | f16 (the f16 cache's keys) | `3 w + 4 n_kv` | 21.2 KiB | 89 MB | 712 MB |
 | `chan` | i8 after a fixed scale per channel | `2 w + 8 n_kv` | 14.4 KiB | 61 MB | 484 MB |
-| `q8_0` | keys and values in AIL's Q8_0 blocks | `17 w / 4` | 14.9 KiB | 62 MB | 499 MB |
+| `q8_0` (default for heads of a multiple of 32) | keys and values in AIL's Q8_0 blocks | `17 w / 4` | 14.9 KiB | 62 MB | 499 MB |
 
 `q8_0` stores keys and values alike in AIL's own Q8_0 blocks (32 numbers, one half-precision
 scale), and attention runs on AIL's kernels for them (`scores_q8_0`, `mix_q8_0`), not this
@@ -551,6 +587,43 @@ Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 
 Peak memory at 4,643 tokens: f16 688 MB, `kf16` 432 MB, `q8_0` 402 MB. In exact mode `q8_0`
 gave the f16 cache's tokens on 6 of 7 prompts (on one long prompt of another model, a
 different token from output token 18); `kf16` differed on another (the 1,222-token one, from output token 88).
+
+On the cloud box (4 x86-64 cores shared with other jobs, load average 3.5 to 7.5;
+2026-12-12, AIL 418e40c5), the 1.5B on the CPU in exact mode, a prompt of this repository's
+sources then 32 tokens (`kvcheck --long`): prompt / decode tok/s and peak resident memory
+(the mapped weights included). The 16k prompt ran only f16 and `q8_0`: `kf16`'s loops would
+take hours there.
+
+| file, prompt | f16 cache | `kf16` | `q8_0` |
+|---|---|---|---|
+| MLX 4-bit, 3,920 tokens | 16.5 / 6.1, 1,296 MB | 2.5 / 1.8, 1,214 MB | 15.8 / 5.3, 1,152 MB |
+| Q4_K_M GGUF, 3,920 tokens | 22.6 / 9.9, 1,420 MB | 2.8 / 2.1, 1,354 MB | 16.8 / 4.3, 1,281 MB |
+
+| MLX 4-bit, 17,356 tokens | f16 cache | `q8_0` |
+|---|---|---|
+| prompt / decode tok/s | 16.4 / 4.7 | 11.6 / 3.8 |
+| cache | 499 MB | 265 MB |
+| peak memory | 2,259 MB | 1,699 MB |
+
+At 17,356 tokens `q8_0` gave the f16 cache's first 27 output tokens of 32.
+
+Quality against the f16 cache on the same box (`./run.sh kvcheck MODEL -n 48 --variants
+q8_0,kf16`): the 3 check prompts and the 11 chat prompts, outputs identical, the chat set's
+KL divergence after the prompt (mean / largest), and the 3,920-token prompt's output tokens
+before the first difference (of 32):
+
+| file | form | check set | chat set | chat KL | long prompt |
+|---|---|---|---|---|---|
+| MLX 4-bit | `q8_0` | 3 of 3 | 9 of 11 | 0.0016 / 0.0088 | 0 |
+| MLX 4-bit | `kf16` | 3 of 3 | 11 of 11 | 0.00002 / 0.00004 | 0 |
+| Q4_K_M GGUF | `q8_0` | 2 of 3 | 9 of 11 | 0.0022 / 0.0090 | 11 |
+| Q4_K_M GGUF | `kf16` | 3 of 3 | 11 of 11 | 0.00004 / 0.00012 | all 32 |
+
+`q8_0` moves the output more than `kf16` (its keys are 8-bit too), by KL between `g32` and
+`g16` on the M2; `kf16` stays the closest 8-bit form but runs 3 to 8 times slower. On this
+x86-64 box `q8_0` reads the prompt at 71 to 96% of the f16 cache's speed and decodes at 44
+to 86% (the load moved between runs); on the M2 it was 78 to 90%. The default trades that
+for half the cache; `AIL_LLM_KV8=kf16` keeps the closest tokens.
 
 `w = n_kv * hd`. `chan` also keeps the first 16 positions' keys in half precision and `4 w`
 bytes of channel scales per layer, a fixed cost of under 0.5 MB for that shape. Its channel
@@ -572,14 +645,28 @@ or the cache would keep both forms and lose the memory.
 The mode changes the numbers, so it is a mode of its own, like the others: prefix files
 and memo files record it and the keys' form (flag 8, the form in bits 4 to 7). A prefix
 file made with `--kv i8` loads only with `--kv i8` and the same form, and one made without
-is refused by it, with a message naming the flag or the form. The GPU forms have no 8-bit
-cache: `--gpu-layers` runs its generic form with `--kv i8` (the cache stays the CPU's), and `--gpu-token`
-keeps its device cache in half precision (one line says so; the 8-bit cache is used where
-decoding falls back to the CPU). With `--kv` given, a run ends with a line
+is refused by it, with a message naming the flag or the form. Since the default became
+`q8_0` (2026-12-12), a prefix or memo file made with `--kv i8` and no `AIL_LLM_KV8` before
+then holds `kf16` and loads only with `AIL_LLM_KV8=kf16`.
+
+The GPU forms have no 8-bit cache: `--gpu-layers` runs its generic form with `--kv i8` (the
+cache stays the CPU's), and `--gpu-token` keeps its device cache in half precision (one line
+says so; the 8-bit cache is used where decoding falls back to the CPU). AIL has the device
+kernels for the `q8_0` form (`std.gpu.kv8`, std.gpu.56: a writer with `push_q8_0`'s bytes and
+one token's attention), but they are not wired in yet, for three reasons: the `--gpu-token
+std*` forms run `std.gpu.token`'s `Decoder` and `Prefiller`, which own their half-precision
+caches and take no other; the `--gpu-token f32` plans check themselves bit for bit against a
+CPU twin, and `std.gpu.kv8`'s attention is not the same bits as any CPU path (its sums are in
+the GPU's order); and the kernels are Metal only, with no C++ replay, so nothing could check
+them off a Mac. What it needs from AIL: a `q8_0` cache option in `std.gpu.token`'s decoder and
+prompt pass, and the kernels in the C++ replay (a follow-up to kksimp/ail#2148). In the cloud
+under lavapipe (`AIL_GPU=vulkan`), `--gpu-layers exact --gpu-head exact` with `--kv i8` (`q8_0`)
+gives the CPU's logits byte for byte on the samebits model (2026-12-12). With `--kv`
+given, a run ends with a line
 `kv cache: --kv MODE, N positions, B bytes` (the cache's blocks as held).
 
-`./run.sh kvcheck [MODEL_DIR] [-n N] [--variants kf16,g16,head,g32,g8,chan] [--long 4096,16384]`
-checks the forms (all by default, `kf16` first); without a model directory it uses the tiny samebits
+`./run.sh kvcheck [MODEL_DIR|FILE.gguf] [-n N] [--variants q8_0,kf16,g16,head,g32,g8,chan] [--long 4096,16384]`
+checks the forms (all by default, `q8_0` first); without a model it uses the tiny samebits
 model. For each form it compares a prompt fed in blocks with one fed a token at a time, a
 run from its prefix file, and a half-wrong draft with plain decoding (each must be the same
 bits), and checks that an f16 run and a run of another form refuse its prefix file. Then
@@ -610,7 +697,8 @@ kksimp/ail#2148, so these runs measure quality and memory, not speed.
 One scale over a head's 128 keys is too coarse for this model family, whose keys have a
 few large outlier channels; smaller groups help, and keeping the keys in half precision
 leaves only the values' rounding, which moves the logits about as much as the f16 cache
-itself does. Hence the default `kf16`, with `g16` the half-memory form.
+itself does. Hence `kf16` was the default until AIL's `q8_0` kernels made the half-memory
+form fast (2026-12-12, tables above); it stays the default for heads that `q8_0` does not fit.
 
 ## 8-bit activations, an opt-in mode (`--act 8`)
 
@@ -670,6 +758,22 @@ cores): 12 of 12 outputs identical to the default's (1,052 of 1,052 tokens), log
 most 0.005 apart (`--act 8` in the same run: 6 of 12, 724 of 1,052, 0.26 to 0.40, KL up to
 0.002), decode 7.87 to 8.75 tok/s (`--act 8` 8.01 to 11.82). Not measured on the Mac.
 
+## llama.cpp's rounding, an opt-in mode (`--act llama`)
+
+`--act llama` (GGUF files, on the CPU) gives each product the input llama.cpp's CPU product
+sees: ggml rounds the activations to the weights' `vec_dot_type` before it multiplies,
+Q8_K blocks of 256 (the largest magnitude to 127, a single-precision scale) for Q2_K to
+Q6_K, IQ4_XS, TQ1_0 and TQ2_0, Q8_0 blocks of 32 (a half-precision scale) for Q4_0, Q4_1,
+Q5_0, Q5_1, Q8_0, IQ4_NL and MXFP4, half or bfloat16 values for F16 and BF16 weights, F32
+as it is (`llama_input`, src/llm/llround.ail, the rounding `embed` uses). The products on
+those inputs stay exact. It is for comparing with llama.cpp where its tokens leave the
+reference's because of that rounding: on Baichuan 2 and XVERSE 7B Q2_K it gives llama.cpp's
+tokens up to llama.cpp's own near ties ([ARCHITECTURES.md](ARCHITECTURES.md), Decoders). It does not take llama.cpp's other
+roundings (the half-precision query of its flash attention, single precision elsewhere) or
+its order of sums, so where llama.cpp's own CPU paths part (repacked weights or not) this
+mode may part too. MLX models and the GPU options keep their inputs as they are.
+`tools/check.sh` does not cover this mode.
+
 ## Fast Q6_K products, an opt-in mode (`--q6 fast`)
 
 `--act 8 --q6 fast` (also for `serve`, `batch` and `kernels`) runs one token's Q6_K
@@ -726,16 +830,58 @@ tokens of `--no-lookup`.
 runs a one-token step's gate, up, SwiGLU and the packing of down's input as one parallel
 region (needs `w` or 512: with 128-row tasks it is slower); passes of several tokens
 always do (`mlp_k`, 128 rows of gate and of up a task). Where AIL's fused kernels run
-(`bytes.rows_fused()`: x86-64 with AVX-VNNI, ARM64 with `sdot`; `AIL_ROWS4=0` turns them
+(`bytes.rows_fused()`: every x86-64, AVX-VNNI or AVX2 (AIL #2370), ARM64 with `sdot`; `AIL_ROWS4=0` turns them
 off) `w` and the fused region are the default (`AIL_LLM_TASKS=0`, `AIL_LLM_FUSE=0` turn
 them off), else 128-row tasks and no fused region. `AIL_LLM_FUSE_PARTS=1` packs down's
 input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
-tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_TIME_PROMPT=1`
-prints where the time of a GGUF prompt's blocks went, by stage. `./run.sh shape MODEL_DIR
+tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_REC_PASS=N` sets the
+long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
+off). `AIL_LLM_TIME_PROMPT=1`
+prints where the time of a GGUF prompt's blocks went, by stage, and of its passes (`passes:`,
+the stages of `PASS_STAGES`, `experts` a mixture's MLPs). A GGUF prompt block runs
+the work between its products on the pool too (gathering each run of 16 tokens' inputs for
+packing, norms, adds, the q/k/v biases, rotations, row and column swaps), and in the 8-bit mode its gate/up
+tasks hand their SwiGLU to down's packing token-major, with no feature-major copy between
+them; `AIL_LLM_PF_PAR=0` keeps the serial forms. Row tasks of a block's products shrink
+from 128 rows down to 32 so that a 1536-row matrix gives every thread a task
+(`AIL_LLM_PF_ROWS=0` keeps 128). In the 8-bit mode a GGUF block keeps its activations token-major in
+one list (`src/llm/pfglue.ail`): each norm packs as it scales, the products write their rows
+straight into the block with the bias or the residual added, the gate/up tasks pack down's
+input themselves, new half-precision KV blocks are built on the pool, and the collector may
+allocate 128 MB between collections while the prompt's blocks run (`AIL_LLM_PF_GC_MB=N`, 0
+leaves it automatic; peak memory about 110 MB higher). `AIL_LLM_CPU_GLUE=0` keeps the
+feature-major path and the collector as it is; `AIL_LLM_GLUE_PARTS=N` sets the parts a run of 16
+tokens is packed in. The numbers are the same either way (timing only). A block's attention on the
+half-precision cache runs in tiles, a task being one KV head and 4 query tokens (all its query heads),
+so each block of 16 keys and values is read once for the tile's rows and the blocks past a tile's
+tokens are skipped; the numbers are the token tasks' bit for bit (`AIL_LLM_CPU_FLASH=0` keeps a task
+a token, `AIL_LLM_CPU_FLASH_QB=N` sets the tokens of a tile). Measured on 4 cloud threads, a
+4,573-token prompt's attention 56.7 s by tokens and 53.2 s in tiles; one layer of 256 tokens on one
+thread 13 to 23% less. `build/ail-llm pfatt MODEL --att N [--at T] [REPS]` times one layer's attention
+of a block of T tokens (default 256) ending at position N by tokens and in tiles of 1 to 32, and checks
+the bits. `AIL_LLM_CPU_ATT=f32` runs the CPU attention on a half-precision cache in single precision
+(AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
+`exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
+token give the same bits as each other, inside the mode, but not the default path's (outputs within
+about 5e-6 relative; greedy tokens may part where two are close). The options that reshape scores (a
+cap, a window, ALiBi, sinks) keep the default path. Measured on 4 cloud threads, `--act 8`: 993 tokens
+71.6 to 88.8 tok/s, 4,452 tokens 49.2 to 80.3 tok/s (processor time 290 s to 181 s; attention 41.3 s to
+9.2 s). `./run.sh attbench MODEL [ROUNDS]` (`.\run.ps1 attbench` on Windows) times both modes at about
+1,000 and 4,500 tokens of this repository's sources, alternating, and compares the greedy tokens. `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
 and checks the logits are the same. Measurements: docs/IDEAS-m2.md, section 10.
+
+A decode step's attention from 128 positions runs as tasks of a few query heads of one KV
+head (each key and value row read once for them all). The size is picked from the pool:
+the fewest rounds of the most heads (`step_heads`), so 4 threads take 3 heads a task on a
+1.5B (12 heads, 2 KV heads) and 12 threads one. `AIL_LLM_STEP_HEADS=N` sets it.
+`./run.sh stages MODEL_DIR --att N` times one layer's attention over N positions with each
+size on the pool and checks they give the same bits. 1.5B Q4_K_M, 4 cloud x86 threads, a
+layer: 1,024 positions 221 us by one head a task, 171 by three; 32,768 positions 7,023 and
+5,772 us. Decode `--act 8` after a 4,520-token prompt: 11.7-12.4 tok/s by one head, 13.0
+by three; after 19,025 tokens 4.35-4.52 and 5.43-5.46; the same logits.
 
 ## GGUF files
 
@@ -763,14 +909,18 @@ weights are read in place from the mapped file. What is there:
   one per group of 16 weights, so the inputs are packed in groups of 16 and each group's
   scale (an `i8`, or six bits of Q3_K's 12 packed scale bytes) is applied here. With these,
   the common `Q4_K_M`, `Q5_K_M`, `Q3_K_M` and `Q2_K` files run, read in place.
-- One token's **Q4_K and Q6_K** rows go through AIL's fused `rows_q4_k` and `rows_q6_k`
-  (the sums and the fold in one call, four rows a kernel; three raw digit planes or one
-  `--act 8` plane) where `bytes.rows_fused()` is true (x86-64 with AVX-VNNI, ARM64 with
-  `sdot`); `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so the
-  bits are the same either way. Prompt blocks and passes of several tokens go through the
+- One token's **Q4_K, Q5_K and Q6_K** rows go through AIL's fused `rows_q4_k`, `rows_q5_k`
+  and `rows_q6_k` (the sums and the fold in one call, four rows a kernel; three raw digit
+  planes or one `--act 8` plane) on every x86-64 (AVX-VNNI, else AVX2: AIL ADR 1542) and
+  ARM64 (`sdot`); `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so
+  the bits are the same either way. Prompt blocks and passes of several tokens go through the
   same calls with the tokens in lanes (the fold in token lanes): Q6_K in both modes, and
-  Q4_K with `--act 8`.
+  Q4_K and Q5_K with `--act 8`. One token's Q8_0 rows with `--act 8` go through
+  `rows_q8_0` (the block sums and the fold in one call; same bits).
   Exact-mode Q4_K blocks keep the block kernels.
+  On ARM64 the Q4_K block sums of a prompt block use AIL's two-row `sdot` kernel;
+  `AIL_Q4K_MM=1` takes the `smmla` form where the CPU has it (M2 and later), and
+  `AIL_CPU_GEMM=0` the previous kernel. The integers are the same, so the bits are.
 - **F32** norms and biases.
 - The architecture `qwen2` (the decoder this program runs).
 
@@ -783,25 +933,31 @@ on weights that are not in cache.
 
 Q4_1, Q5_1, IQ4_XS, F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q5_0 and IQ4_NL matrices are
 widened to Q8_0 at load, value for value (an IQ4_NL nibble indexes `kvalues_iq4nl`, whose
-values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and IQ4_NL experts (3-D) run by dequantized rows in place. The other
+values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and MXFP4
+experts (3-D) run in place on AIL's block sums (`qmoe_rows`, below), IQ4_NL experts by dequantized rows in place.
+Widening copies the whole file into memory, so it is done only when the matrices to widen
+hold at least a sixteenth of the tensor bytes; fewer (Kimi Linear's Q2_K file: 47 small IQ4_NL
+matrices in 13 GB) run by dequantized rows in place and the file stays mapped. The other
 I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
 tensor's name and type; `tokenize`, `template` and `gguf` still read such files.
 
-On the 4-core x86 cloud box, the same 1.5B model as a Q4_0 file (Q6_K head), a Q4_K_M
-file, a Q8_0 file, Q5_K_M, Q3_K_M and Q2_K files (measured 2026-11-29 with other jobs on the
-box, a 36-token prompt) and an MLX 4-bit directory:
+On the 4-core x86 cloud box (2026-12-12, AIL 418e40c5, nothing else running), Qwen2.5 1.5B
+Instruct quantized from its F16 file by `llama-quantize` (no importance matrix; the head is
+the tied Q6_K embedding except in the Q8_0 file), a 60-token prompt and 64 tokens, two runs
+each; llama.cpp CPU is `llama-bench -t 4 -p 128 -n 64` of the same file (build a48159c):
 
-| | decode, exact | decode, `--act 8` | prompt, exact | prompt, `--act 8` |
-|---|---|---|---|---|
-| Q4_0 file | 5.9 tok/s | 7.9 tok/s | 14 tok/s | 16 tok/s |
-| Q4_K_M file | 5.3 tok/s | 7.7 tok/s | 12.5 tok/s | 21 tok/s |
-| Q8_0 file | 5.8 tok/s | 7.4 tok/s | 12 tok/s | 13 tok/s |
-| Q5_K_M file | 5.4 tok/s | 8.0 tok/s | 6.8 tok/s | 14 tok/s |
-| Q3_K_M file | 5.5 tok/s | 8.2 tok/s | 6.5 tok/s | 10 tok/s |
-| Q2_K file | 4.8 tok/s | 7.8 tok/s | 7.2 tok/s | 12 tok/s |
-| MLX 4-bit directory | 6.2 to 6.9 tok/s | 7.5 tok/s | 19 tok/s | - |
+| file | decode, exact | decode, `--act 8` | llama.cpp decode | prompt, `--act 8` | llama.cpp prompt | peak memory (llama.cpp file size) |
+|---|---|---|---|---|---|---|
+| Q8_0 | 7.1-7.6 tok/s | 12.8-13.6 tok/s | 28.1 tok/s | 20 tok/s | 324 tok/s | 1.69 GB (1.89) |
+| Q5_K_M | 12.5-13.0 tok/s | 22.9-24.0 tok/s | 17.1 tok/s | 37 tok/s | 232 tok/s | 1.18 GB (1.29) |
+| Q5_0 | 5.5-6.0 tok/s | 7.9-9.2 tok/s | 17.5 tok/s | 14 tok/s | 78 tok/s | 5.27 GB (1.26) |
+| Q4_K_M | 10.1-12.1 tok/s | 23.4-24.2 tok/s | 23.3 tok/s | 51-57 tok/s | 278 tok/s | 1.04 GB (1.12) |
+| IQ4_NL | 6.0-6.5 tok/s | 11.4-11.6 tok/s | 21.9 tok/s | 17 tok/s | 147 tok/s | 5.06 GB (1.07) |
+| IQ4_XS | 0.42 tok/s | - | 21.0 tok/s | - | 296 tok/s | 0.98 GB (1.03) |
+| Q3_K_M | 4.3 tok/s | 7.5-8.0 tok/s | 24.0 tok/s | 12 tok/s | 258 tok/s | 0.90 GB (0.92) |
+| Q2_K | 5.8-6.1 tok/s | 10.8-11.7 tok/s | 25.7 tok/s | 16-18 tok/s | 172 tok/s | 0.78 GB (0.75) |
 
-`tools/check.sh` gives "all match" for all these files: every greedy token equals the NumPy
+`tools/check.sh` gives "all match" for the Q4_0, Q4_K_M, Q8_0, Q5_K_M, Q3_K_M and Q2_K files: every greedy token equals the NumPy
 reference's, which dequantizes each tensor as its format defines it. The reference keeps
 each matrix dequantized to float32 under `build/refcache`; `REF_CACHE=0` keeps them in
 memory instead, and `REF_CACHE=lazy` keeps none and dequantizes the rows again at every
@@ -826,9 +982,47 @@ The cache keeps the state after each of its last 8 positions, and after every 25
 position (a checkpoint). Going back within the last 8 is exact (a request that repeats
 the last prompt token); further back, as for a prefix `serve` reuses, it goes back to the
 last checkpoint before that point and feeds the prompt again from there (from the first
-token when there is none), which gives the same tokens. Not yet for RWKV: prefix files
-(`--save-cache`, `--load-cache`, `serve --prefix` refuse them), `--gate` and `--helper`.
+token when there is none), which gives the same tokens. Prefix files hold these states and
+checkpoints (format 2, above). Not yet for RWKV: `--gate` and `--helper`.
 The reference is `tools/ref/rwkv_ref.py`, which `gguf_ref.py` runs for these architectures.
+
+## Mixtures of experts on the CPU
+
+A token's experts (`src/llm/moe.ail`) run as one parallel loop over the picked experts' gate and
+up rows and one over their down rows. A pass of several tokens (a prompt, drafts) is grouped by
+expert first: each expert that any token picked runs once for its tokens, in chunks of
+`steps_max` (16 with `--act 8`, else 5), so its weights are read once a chunk rather than once
+a token, and its gate, up, activation and down are one task of a parallel loop over the experts
+(`moe_tokens`). Each token's rows are the numbers of its step alone and its experts' outputs are
+summed in its own order, so the bits are those of feeding the tokens one at a time
+(`AIL_LLM_MOE_BATCH=0` runs each token alone, for comparing). Where every layer is attention
+and an MLP whose experts take this path (GGUF or dequantized-row experts, no `--accel`,
+`--q6 fast`, `--gpu-moe` or recurrent layers), a prompt goes in passes of up to 128 tokens
+(`AIL_LLM_MOE_PASS=N` for timing); the dense products still take `steps_max` tokens at a time.
+`--act 8` applies to the experts too (before 2026-12-12 it reached only the dense matrices), so
+it moves a mixture's output as it moves a dense model's: on the OLMoE Q4_K_M file below, two of
+`tools/check.py`'s three prompts kept the reference's tokens with `--act 8` and one left them at
+the fourth token. The default mode is unchanged (all match).
+
+Q5_0 and MXFP4 experts are rows of 32-weight blocks, each a small integer times the block's
+scale, so a row is AIL's exact block sums against the packed inputs (`sums_q5_0`,
+`sums_mxfp4`: type.bytes.61, assembled for one token on x86-64 and ARM64) folded with the
+scales (`qmoe_rows`): with one plane (`--act 8`) the fused `rows_q5_0` and `rows_mxfp4`, with
+three planes the sums of each plane and the fold in AIL, the terms of the kernels' contract.
+Their several-token form runs AIL's definitions, so a pass's tokens take these one at a time.
+
+OLMoE-1B-7B-0924-Instruct on the 4-core x86 cloud box (2026-12-12, 169 to 280 token prompts,
+tokens per second, llama.cpp CPU `llama-bench -t 4` pp256 and tg32 on the same box; the Q5_0
+and MXFP4 files are the Q4_K_M file requantized with `llama-quantize --allow-requantize`; the Q5_0
+file's few 2-D Q5_0 matrices now also run on `qmoe_rows` rather than being widened at load, which
+took 16 s before):
+
+| file | mode | prompt before | prompt after | decode before | decode after | llama.cpp prompt / decode |
+|---|---|---|---|---|---|---|
+| Q4_K_M | exact | 20.1 | 24.4 | 20.4 | 20.4 | 140 / 28.1 |
+| Q4_K_M | `--act 8` | 28.5 | 54.8 | 24.6 | 26-28 | 140 / 28.1 |
+| MXFP4 experts | `--act 8` | 0.47 | 22.4 | 0.50 | 14.6 | 94 (pp64) / 22.9 |
+| Q5_0 | `--act 8` | 0.52 | 17.9 | 0.51 | 12.7 | 39 (pp64) / 14.3 |
 
 ## State-space models (Mamba and its hybrids)
 
@@ -846,6 +1040,25 @@ cache keeps the states after each token of its last pass, and marks kept across 
 about log2(n) earlier positions, further apart the further back: one `d` tokens back for
 each `d` from 2^k to 2^(k+1) - 1. What that means:
 
+- A prompt goes in long runs of up to 256 tokens (`steps_hidden_long`, src/llm/model.ail;
+  `AIL_LLM_REC_PASS`): the products read each matrix once a 16-token pass as before, and
+  the scan of each state-space layer, each gated delta net and RWKV's wkv run a run at a
+  time, a part of the heads a task over every token, with the state changed in place and
+  only the states the cache can go back to kept (the run's last few, and its marks or
+  checkpoints). The same numbers as token by token. RWKV's and the gated delta net's
+  states (and LFM2's histories) are cells the cache hands on, not copied each pass: before,
+  every pass copied every layer's history of every position, so Qwen3.5 0.8B decoded 2.4
+  tok/s after a 400-token prompt (14.4 now). Cloud x86-64, 4 cores, `--act 8`, prompts of
+  401 tokens, before and after (llama.cpp CPU, same box, prompt of 400): Falcon-H1 0.5B
+  Q4_K_M 24 -> 44 (444), Granite 4.0 H 350M Q4_K_M 34 -> 67 (750), RWKV7 G1h 1.5B Q4_K_M
+  12 -> 30, Qwen3.5 0.8B Q8_0 15 -> 31. The rest of the gap is mostly the products, as
+  for the plain decoder of the same size (Qwen2.5 0.5B Q4_K_M: 69 against 330).
+  Mamba's (Mamba 1, Jamba, Falcon Mamba) run computes `ssm_x` and `ssm_dt` for the whole
+  run at once, a dequantized-row matrix (Q5_0 `ssm_dt`, too few bytes to widen) dequantizing
+  each row once for every token of the run (`dq_matvecs`, src/llm/gq.ail), and a row is
+  dequantized into one list a task reuses (`dq_row_into`). Mamba 1.4B Q4_K_M, same box:
+  prompt 4.4 -> 14.1 tok/s (llama.cpp 112), decode 5.3 -> 8.3-10.2 (23); Jamba 900M
+  Q4_K_M prompt 56 -> 66 (449).
 - Drafts (`--draft`, the default lookup, a helper) work as for other models: the tokens the
   model did not choose are cut back from those states, and the output is the same.
 - A request whose prompt starts with everything the cache holds feeds only the rest. One
@@ -853,8 +1066,9 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
   last answer otherwise) is fed again from the nearest kept state before the difference: at
   most about twice as many tokens as the difference is from the cache's end (`reused` in
   `serve`'s answer says how much was kept). The output is the same as a fresh run's.
-- `--save-cache` refuses these models (the files hold keys and values), and so does the
-  checker gate (`--gate`), whose repairs rewind to any earlier line.
+- Prefix files (`--save-cache`, `--load-cache`, `serve --prefix`) hold the states at the
+  end and a position before it (format 2, Prefix caches in files). The checker gate (`--gate`), whose
+  repairs rewind to any earlier line, refuses these models.
 - The GPU and Neural Engine options say these architectures run on the CPU only, as for
   other architectures beyond the plain decoder.
 
@@ -1221,13 +1435,17 @@ src/llm/lfm.ail        LFM2's short convolutions (`lfm2`, `lfm2moe`) and their s
 src/llm/gdn.ail        Qwen3-Next's and Qwen 3.5's gated delta net and gated attention (`qwen3next`, `qwen35`), Kimi Linear's delta attention (`kimi-linear`), the state and its rewind
 src/llm/grec.ail       the recurrent layers' convolutions, scans, delta rule and wkv on the GPU, their states kept there (`--gpu-layers exact`)
 src/llm/gemma3n.ail    Gemma 3n: AltUp streams, LAuReL, per-layer inputs, sparsity, shared KV (`gemma3n`)
-src/llm/gemma4.ail     Gemma 4's dense decoders: heads of two widths, per-layer inputs, shared KV (`gemma4`)
+src/llm/gemma4.ail     Gemma 4's dense decoders: heads of two widths, per-layer inputs, shared KV (`gemma4`; also Domyn-Edge)
+src/llm/limite.ail     Limite: value embeddings, exclusive self attention, MUDD connections (`limite`)
+src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
+src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
 src/llm/kblock.ail     prompt blocks of the 8-bit mode on the pass kernels; `ail-llm prefill` stage timer
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
 src/llm/ahead.ail      work ahead while idle: continue the last answer, prefetch the accepted one
 src/llm/kv8.ail        the 8-bit KV cache (`--kv i8`): writing, attention by integer dots, its tests
 src/llm/kvfile.ail     prefix caches in files: save, load, the weights' SHA-256
+src/llm/kvstate.ail    the recurrent state in prefix files (format 2): state-space, RWKV, short convolutions, gated delta nets
 src/llm/spec.ail       drafts: guessed tokens fed as a block, kept while the model agrees
 src/llm/memo.ail       memo files: greedy continuations by a chain hash of the prefix, any machine
 src/llm/tok.ail        tokenizer: special tokens cut out, byte-level BPE (pre-tokenizer, merges)
@@ -1236,6 +1454,7 @@ src/llm/rx.ail         the regex engine the pre-tokenizers run on
 src/llm/ucat.ail       Unicode categories, white space and lowercase (tables in ucat_data.ail)
 src/llm/tok_spm.ail    SentencePiece (by score), unigram (Viterbi) and BPE over characters
 src/llm/tok_wpm.ail    WordPiece (GGUF `bert`)
+src/llm/tok_plamo.ail  PLaMo 2 and 3's tokenizer (Viterbi by scores, byte fallback)
 src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder, EmbeddingGemma
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
