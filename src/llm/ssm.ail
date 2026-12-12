@@ -68,6 +68,9 @@ pub struct SsmState
     ## on the pool are the state with no join. `ssm_flat` gives `s`.
     rows List[ref SsmPart] = []
     rd int = 0
+    ## Mamba-2's parts by columns: each head's `rd` columns of `cols` rows
+    ## (`ssm_cols`), so its scan runs on vectors; 0 for parts by rows.
+    cols int = 0
     ## On the GPU (grec.ail): the pool slot holding this state and the
     ## version it was written as (`conv` and `s` then empty, `cn` and `sn`
     ## their lengths); -1 for a state held here.
@@ -133,8 +136,11 @@ pub fn ssm_flat(st ref SsmState) List[float]
     mut out := List[float]()
     for r in st.rows
         n := r.v.len() / (st.rd + 1) * st.rd
-        for i in 0..n
-            out.push(r.v[i])
+        if st.cols > 0
+            out.extend(ssm_rows(r.v[0..n], st.cols, st.rd))
+        else
+            for i in 0..n
+                out.push(r.v[i])
     out
 
 ## The furthest position at most `n` that `c` can be cut back to: `n` for a
@@ -383,35 +389,39 @@ fn scan2_part(
     ng := s.n_group
     flat := old.rd == 0
     base := h0 * hd * ds
-    # The part's cell, taken once: each number read through it, not through
-    # `old.rows[pt]` a number (the part as a list would be a copy of it).
-    pv := if flat then ref SsmPart(v: []) else old.rows[pt]
+    n := (h1 - h0) * hd * ds
+    # A part by columns: the new state straight from the old, lent.
+    if not flat and old.cols > 0
+        return scan2_from(s, old.rows[pt], bc, sp, h0, h1)
+    # Else (the first token after a state by rows) the old by columns, then
+    # each head's columns step on vectors over its rows (`scan2_cols`).
+    mut ns := List[float]()
+    ns.reserve(n + (h1 - h0) * hd)
+    if flat
+        ns.extend(ssm_cols(old.s[base..base + n], hd, ds))
+    else
+        ns.extend(ssm_cols(old.rows[pt].v[0..n], hd, ds))
+    mut acc := [0.0 for _p in 0..hd]
+    mut xdt := [0.0 for _p in 0..hd]
     mut y := List[float]()
     y.reserve((h1 - h0) * hd)
-    mut ns := List[float]()
-    ns.reserve((h1 - h0) * hd * (ds + 1))
     for h in h0..h1
-        da := (sp[h] * s.a[h]).exp()
         g := h / (nh / ng)
-        b0 := di + g * ds
-        c0 := di + ng * ds + g * ds
-        for p in 0..hd
-            c := h * hd + p
-            xdt := x[c] * sp[h]
-            mut sum := 0.0
-            if flat
-                at := c * ds
-                for j in 0..ds
-                    v := old.s[at + j] * da + bc[b0 + j] * xdt
-                    sum += v * bc[c0 + j]
-                    ns.push(v)
-            else
-                at := c * ds - base
-                for j in 0..ds
-                    v := pv.v[at + j] * da + bc[b0 + j] * xdt
-                    sum += v * bc[c0 + j]
-                    ns.push(v)
-            y.push(sum + x[c] * s.d[h])
+        scan2_cols(
+            mut ns,
+            mut acc,
+            mut xdt,
+            mut y,
+            bc,
+            (sp[h] * s.a[h]).exp(),
+            sp[h],
+            s.d[h],
+            (h - h0) * ds * hd,
+            h * hd,
+            di + g * ds,
+            di + ng * ds + g * ds,
+            ds,
+        )
     ns.extend(y)
     ref SsmPart(v: ns)
 
@@ -451,7 +461,7 @@ fn scan2_all(
     np := SSM_PARTS.min(nh)
     parts := [scan2_part(s, st, bc, sp, bc, p, p * nh / np, (p + 1) * nh / np) par for p in 0..np]
     y := scan_outputs(parts, s.d_state, s.d_inner)
-    nst := ref SsmState(conv: conv, s: [], rows: parts, rd: s.d_state)
+    nst := ref SsmState(conv: conv, s: [], rows: parts, rd: s.d_state, cols: s.d_inner / nh)
     (y, nst)
 
 ## A part of `scan2_run`: heads `h0` to `h1 - 1` over every token of a
@@ -487,7 +497,12 @@ fn scan2_run_part(
     # The part's state by columns (`ssm_cols`): each column's step runs on
     # vectors over a head's rows (`scan2_cols`), each row's sum still added
     # column after column, so the bits are those of the rows one at a time.
-    mut tr := ssm_cols(if old.rd == 0 then old.s[base..base + n] else old.rows[pt].v[0..n], hd, ds)
+    mut tr := if old.rd
+        == 0 then ssm_cols(old.s[base..base + n], hd, ds) elif old.cols > 0 then old.rows[pt].v[0..n] else ssm_cols(
+            old.rows[pt].v[0..n],
+            hd,
+            ds,
+        )
     mut acc := [0.0 for _p in 0..hd]
     mut xdt := [0.0 for _p in 0..hd]
     mut ys := List[List[float]]()
@@ -515,7 +530,7 @@ fn scan2_run_part(
                 ds,
             )
         if keep[t]
-            sts.push(ref SsmPart(v: ssm_rows(tr, hd, ds).concat(y)))
+            sts.push(ref SsmPart(v: tr.concat(y)))
         ys.push(y)
     RunPart(ys: ys, sts: sts)
 
@@ -568,6 +583,94 @@ fn scan2_cols(
         ssm_col(mut tr, mut acc, xdt, hb + j * hd, da, bc[b0 + j], bc[c0 + j])
     for p in 0..hd
         y.push(acc[p] + bc[c0h + p] * dh)
+
+## `scan2_part` from a part by columns (`pv`, its cell): the new state made
+## column by column from the old, which is lent to each step (`mut pv.v`, no
+## copy of it), on vectors over a head's rows.
+fn scan2_from(s Ssm, pv ref SsmPart, bc List[float], sp List[float], h0 int, h1 int) ref SsmPart
+    ds := s.d_state
+    nh := s.rank
+    hd := s.d_inner / nh
+    di := s.d_inner
+    ng := s.n_group
+    n := (h1 - h0) * hd * ds
+    mut ns := List[float]()
+    ns.reserve(n + (h1 - h0) * hd)
+    mut acc := [0.0 for _p in 0..hd]
+    mut xdt := [0.0 for _p in 0..hd]
+    mut col := [0.0 for _p in 0..hd]
+    mut y := List[float]()
+    y.reserve((h1 - h0) * hd)
+    for h in h0..h1
+        g := h / (nh / ng)
+        b0 := di + g * ds
+        c0 := di + ng * ds + g * ds
+        scan2_head_from(
+            mut ns,
+            mut pv.v,
+            mut acc,
+            mut xdt,
+            mut col,
+            mut y,
+            bc,
+            (sp[h] * s.a[h]).exp(),
+            sp[h],
+            s.d[h],
+            (h - h0) * ds * hd,
+            h * hd,
+            b0,
+            c0,
+            ds,
+        )
+    ns.extend(y)
+    ref SsmPart(v: ns)
+
+## One head of `scan2_from` (its state from `hb` of `old`): its columns added
+## to `ns`, its outputs to `y`. Every list a parameter, so the column steps
+## run on vectors.
+fn scan2_head_from(
+    mut ns List[float],
+    mut old List[float],
+    mut acc List[float],
+    mut xdt List[float],
+    mut col List[float],
+    mut y List[float],
+    bc List[float],
+    da float,
+    sph float,
+    dh float,
+    hb int,
+    c0h int,
+    b0 int,
+    c0 int,
+    ds int,
+)
+    hd := acc.len()
+    for p in 0..hd
+        acc[p] = 0.0
+        xdt[p] = bc[c0h + p] * sph
+    for j in 0..ds
+        ssm_col_from(mut col, mut old, mut acc, xdt, hb + j * hd, da, bc[b0 + j], bc[c0 + j])
+        ns.extend(col)
+    for p in 0..hd
+        y.push(acc[p] + bc[c0h + p] * dh)
+
+## `ssm_col` from the old state `old` into the column `col` (each lent, so
+## the step runs on vectors with no copy of the old).
+fn ssm_col_from(
+    mut col List[float],
+    mut old List[float],
+    mut acc List[float],
+    xdt List[float],
+    b int,
+    da float,
+    bj float,
+    cj float,
+)
+    for p in 0..acc.len()
+        v := old[b + p] * da + bj * xdt[p]
+        col[p] = v
+        acc[p] = acc[p] + v * cj
 
 ## Column `j` of a head (from `b` in `tr`): each row's state decayed by `da`
 ## plus `bj` times its input, and added times `cj` to the row's sum.
@@ -633,6 +736,7 @@ fn ssm2_run(
                 s: [],
                 rows: [pt.sts[k] for pt in parts],
                 rd: s.d_state,
+                cols: s.d_inner / s.rank,
             ))
             k += 1
         else

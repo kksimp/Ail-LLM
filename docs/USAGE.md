@@ -1287,6 +1287,84 @@ on the `PATH`. Details and the measurement (4 of 20 outputs check clean plainly,
 gated, on a model not trained on AIL, measured 2026-11-29 on the first version):
 [GATE.md](GATE.md).
 
+## Checker-guided decoding, an opt-in mode (`--check-guided`)
+
+Off unless asked for. With `--check-guided` each pick inside AIL code is masked to the
+tokens whose text keeps the program viable: some text after it can still make a program the
+grammar accepts. The judge is level 1 of the compiler's own guide (kksimp/ail ADR 1472,
+`compiler/guide`: the compiler's lexer and the checked grammar), so it is sound: text that can
+still become a program that checks is never ruled out. Names and types are not judged.
+
+```sh
+./run.sh MODEL_DIR "Write an AIL program that prints the first 15 Fibonacci numbers." --chat --check-guided -n 300
+./run.sh MODEL_DIR "$(cat part.ail)" --check-guided -n 200 --stop-block   # continue an AIL file
+tools/guide/run.sh MODEL_DIR    # 10 AIL-writing prompts: `ail check` pass rate and tok/s, plain against guided
+```
+
+- **What is code.** Without `--chat` the output continues the prompt's text (with `--ids`,
+  its tokens' text) as one AIL file. With `--chat` only the answer's fenced code blocks are
+  code (a block opens at a line that starts with three backquotes, with any tag, and closes at
+  the next); the prose around them is free. `--guide-all` takes the whole answer as AIL.
+- **The mask.** The pick is the largest logit among the legal tokens (ties to the lower id, as
+  greedy has it). A token is judged on its whole text, so one that spans several lexemes or
+  ends inside one (`(x`, `pri`) is judged right. The model's own greedy pick is asked first
+  (the cheap one-lane head); only when the guide refuses it are the full head's logits read, in
+  logit order, after a filter on the first byte that is not a blank. An end of generation is
+  legal only where the program may end; in a chat block, so is the closing fence. A backquote,
+  `$`, `;`, `\` or a non-letter outside ASCII is refused outside strings and comments (the guide
+  itself answers "anything may follow" where the lexer cannot read the line). When the text
+  is already broken (the prompt's own code, say) nothing is masked.
+- **Forced runs.** When the guide says only one text can come next (`n` after `for x i`), its
+  tokens are appended without a head and fed with the pick in one pass, a draft always
+  accepted. `--guide-no-force` turns it off.
+- **Head rows.** When the filter leaves at most 2048 tokens (`AIL_LLM_GUIDE_ROWS=N` sets it),
+  only their rows of the head are computed, by the greedy pick's exact kernel (the MLX 4-bit
+  and the GGUF heads the pick handles; not with `--act 8`, `--full-head` or a GPU head).
+  `--guide-no-rows` turns it off.
+- Greedy on the CPU decode path only, like `--gate` (sampling is refused; drafts, memos and the
+  helper are dropped with one line; `--gpu-token` runs unguided and says so). `--gate` and
+  `--check-guided` are two modes: give one. The output streams as usual, then `guide:` lines
+  on standard error: picks in code and how each was made (the model's pick legal, head rows,
+  masked, nothing legal), forced tokens, and the guide's calls and time.
+- `serve --check-guided` runs every greedy request this way, streamed (a request's
+  `"guided": false` turns it off, `"guide_all": true` guides a chat's whole answer). Over
+  standard input only, as `--gate`. `ail-llm gate MODEL_DIR FILE.ail guided` runs the gate's
+  20 tasks guided (tools/gate).
+- **Building.** The guide comes from the pinned AIL source: `./run.sh` copies its level-1
+  files (`guide.ail`, `chart.ail`, `grammar.ail`, `grammar_text.ail`) into `build/guide-lite`
+  as a package of its own, with the `load` cache taken out (src/ail.pkg names it). Linking the
+  whole `ailc.guide` does not build natively yet: it pulls in the compiler's `mir`, whose
+  enum variants `Atomic` and `Mutex` the native build takes for the std constructors
+  `Atomic(v)` and `Mutex(v)` that ail-llm and std.neural call (kksimp/ail issue to file).
+
+Measured 2026-12-12 (cloud container, 4 shared cores under a load average near 20 from other
+jobs, so times are only comparable arm against arm; the public 4-bit MLX 1.5B coder model, not
+trained on AIL; a pass rate is `ail check` with no error on the answer's first code block):
+
+| set | plain greedy | `--check-guided` | outputs the mask changed |
+|---|---|---|---|
+| tools/guide: 10 chat prompts, 300 tokens at most | 4 of 10 check clean | 4 of 10 | 3 (`[int]` and `struct Point(x int, y int)` refused; each then failed on a later checker error) |
+| tools/gate: 20 continuations, 120 tokens (`ail-llm gate ... plain` / `guided`) | 4 of 20 | 5 of 20 | 3 (`!x` and `\|\|` refused; one output went from 1 error to 3) |
+
+- **Cost.** 0.24 ms of guide calls a token on the chat set (209 ms for 862 tokens) and 0.49 on
+  the continuations (341 ms for 693), one `follow` and one `viable` call a token where the
+  model's pick is legal (it was in 1,520 of 1,528 picks in code); 0.06 to 0.13% of decode
+  time. Building the guide's grammar and the token table: 50 to 180 ms before the first token.
+  tok/s with and without the mode are the same within the box's noise (2.47 against 2.42 and
+  2.73 on the chat set; 2.58 against 2.60 on the continuations).
+- **Forced runs** fired 0 times in 1,555 generated tokens: the guide forces the rest of a word or a lone
+  symbol, and the model's BPE token already holds it (` in`, not `i` then `n`).
+- **Head rows** never ran: after nearly every token of code a name, `.`, `(` or a number is
+  legal, so the filter keeps tens of thousands of tokens; the sets were never under 2,048 (the
+  first-byte buckets of `.` alone hold 6,141 tokens). With the limit raised to 40,000 (one chat prompt), the 3 picks that fit averaged 24,348 rows, and
+  `exact_rows` took 205 ms against 44 ms for the one-lane greedy pick of the whole head.
+- **What it cannot catch.** Every remaining error is the checker's, not the grammar's: names
+  (`xs.len()`, `int?.is_none`), `mut`, types, and forms the grammar file accepts that the
+  parser refuses (`else if`, `f"..."`, `x in xs`). Level 1 of the guide judges syntax only, so
+  on this model the mask mostly leaves greedy decoding's output alone; the checker's levels
+  (`check_prefix`, `names`, `expected`) are what would move the pass rate, and they need the
+  whole `ailc.guide` (blocked natively, above).
+
 ## Memo files
 
 `--memo FILE` keeps a file of greedy continuations: for each token prefix a run has seen,
@@ -1445,6 +1523,8 @@ src/llm/chat.ail       chat templates (the ChatML family)
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
+src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
+src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
 tools/ref/gguf_ref.py  the same on a GGUF file: Q4_0, Q8_0, Q4_K, Q6_K, F32 and F16 tensors dequantized
 tools/ref/t5_ref.py    the same for an encoder-decoder (T5)
@@ -1465,6 +1545,7 @@ notes/gaps.md          profile and the list of what ail-llm needs from AIL, with
 docs/EDGE.md           ideas where AIL's design gives ail-llm an edge, ranked, with their status
 docs/GATE.md           the checker gate: use, what it does, measured against a re-prompt, limits
 tools/gate/            the gate's 20 tasks, run.sh and summary.py
+tools/guide/           checker-guided decoding measured: 10 AIL-writing prompts, plain against guided (run.sh, measure.py)
 docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
 docs/USAGE.md          this file
 docs/BENCHMARKS.md     the measured tables: machine, models, commands

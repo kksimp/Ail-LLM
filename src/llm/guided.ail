@@ -1,0 +1,664 @@
+use ailguide as guide
+use std.env
+use std.time
+# Checker-guided decoding (`--check-guided`, issue 100): while the output is AIL
+# code, each pick is masked to the tokens whose text keeps the program viable,
+# as the compiler's own guide (`ailc.guide`, ADR 1472 in kksimp/ail) judges it:
+# the lexer and the checked grammar, sound (text that can still become a
+# program that checks is never ruled out).
+#
+# - **Mask.** The pick is the largest logit among the legal tokens, ties to the
+#   lowest id as `argmax` has it. A token is legal when `viable(code + piece)`;
+#   a token that spans several lexemes, or ends inside one, is judged on its
+#   whole text. The model's own greedy pick (the cheap one-lane head,
+#   pick.ail) is asked first; only when it is not legal are the full head's
+#   logits read, in logit order, after a filter on the first byte that is not
+#   a space against what `follow` allows.
+# - **Forced runs.** When `follow` says only one text can come next, its
+#   tokens are appended without a head and fed with the picked token in one
+#   pass over the weights: a draft that is always accepted.
+# - **Head rows.** When the first-byte filter leaves few tokens, only their
+#   rows of the head are computed (`exact_rows`, the greedy pick's own exact
+#   kernel, so the values are the full head's).
+#
+# The end of generation (an EOS token) is legal only where the program may
+# end. Outside the code (with `fence`, outside Markdown code blocks) nothing is
+# masked. The mask changes the output by design; with the guide never
+# objecting, the output is plain greedy decoding's, bit for bit.
+
+## What a guided generation needs.
+pub struct GuideOpts
+    pub max_tokens int
+    pub eos List[int]
+    pub stops StopRules
+    ## The output is Markdown and only its fenced code blocks are AIL (a chat
+    ## answer); else the whole output is AIL that continues `code`.
+    pub fence bool
+    ## Forced runs (`follow`'s `forced` text fed without a head).
+    pub force bool
+    ## Head rows: only the rows of the tokens the filter keeps, when they are
+    ## at most `rows_max`.
+    pub rows bool
+    pub rows_max int
+
+pub fn guide_opts(max_tokens int, eos List[int], stops StopRules, fence bool) GuideOpts
+    GuideOpts(
+        max_tokens: max_tokens,
+        eos: eos,
+        stops: stops,
+        fence: fence,
+        force: true,
+        rows: true,
+        rows_max: (env.get("AIL_LLM_GUIDE_ROWS") else "").to_int() else GUIDE_ROWS_MAX,
+    )
+
+## The most head rows the row path computes (`AIL_LLM_GUIDE_ROWS` sets it):
+## past this the one-lane greedy pick over the whole head is as cheap.
+GUIDE_ROWS_MAX := 2048
+
+## Candidates the slow path tries, in logit order, before it gives up and
+## takes the model's pick (counted as `stuck`).
+GUIDE_TRIES := 400
+
+## What a guided generation did.
+pub struct GuideStats
+    ## Picks made inside code, and how: the model's greedy pick was legal
+    ## (`top_ok`), the head rows of the filtered tokens (`row_picks`, their
+    ## rows `row_count`), or the full head read in logit order (`full_heads`).
+    pub picks int
+    pub top_ok int
+    pub row_picks int
+    pub row_count int
+    ## The head has rows the pick's exact kernel computes (`pick_way`); else
+    ## no head rows.
+    pub rows_ok bool
+    ## Time of the head-row picks' heads, and of the model's greedy picks.
+    pub row_ns int
+    pub top_ns int
+    pub tops int
+    pub full_heads int
+    ## Picks where the model's greedy token was not legal: the mask changed it.
+    pub masked int
+    ## Picks with nothing legal found (the text so far already dead, or
+    ## `GUIDE_TRIES` candidates refused): the model's pick stands.
+    pub stuck int
+    ## Picks outside code (no mask).
+    pub free int
+    ## Forced tokens fed without a head, and the runs they came in.
+    pub forced int
+    pub forced_runs int
+    ## Passes over the weights while generating, and tokens fed in them.
+    pub passes int
+    pub fed int
+    ## Calls of the guide and their time (follow and viable), and the time
+    ## of the heads (all picks).
+    pub follows int
+    pub viables int
+    pub guide_ns int
+    pub head_ns int
+    ## Building the token table and the guide's grammar, before the first pick.
+    pub setup_ms int
+
+pub fn new_guide_stats() GuideStats
+    GuideStats(
+        picks: 0,
+        top_ok: 0,
+        row_picks: 0,
+        row_count: 0,
+        rows_ok: false,
+        row_ns: 0,
+        top_ns: 0,
+        tops: 0,
+        full_heads: 0,
+        masked: 0,
+        stuck: 0,
+        free: 0,
+        forced: 0,
+        forced_runs: 0,
+        passes: 0,
+        fed: 0,
+        follows: 0,
+        viables: 0,
+        guide_ns: 0,
+        head_ns: 0,
+        setup_ms: 0,
+    )
+
+## The vocabulary as text, for the mask: each token's piece, whether it can be
+## code (non-empty, not a special token), whether it is whole UTF-8, and
+## the tokens by their first byte that is not a space or a tab (`lead`, 256
+## for a piece of blanks only), apart for pieces that start with a blank
+## (`by_sp`) and those that don't (`by_nb`).
+pub struct TokTable
+    text List[str]
+    ok List[bool]
+    utf8 List[bool]
+    lead List[int]
+    sp List[bool]
+    by_sp List[List[int]]
+    by_nb List[List[int]]
+
+pub fn tok_table(tk Tokenizer, rows int) TokTable
+    n := rows.max(tk.size)
+    mut special := [false for _ in 0..n]
+    for sp in tk.specials
+        if sp.1 >= 0 and sp.1 < n
+            special[sp.1] = true
+    mut text := List[str]()
+    mut ok := List[bool]()
+    mut utf8 := List[bool]()
+    mut lead := List[int]()
+    mut sp := List[bool]()
+    mut by_sp := [List[int]() for _ in 0..257]
+    mut by_nb := [List[int]() for _ in 0..256]
+    for id in 0..n
+        b := token_bytes(tk, id)
+        s := bytes.from_list(b)
+        good := s.to_str() != none
+        text.push(s.text())
+        utf8.push(good)
+        ok.push(b.len() > 0 and not special[id])
+        mut k := 0
+        while k < b.len() and (b[k].to_int() == 32 or b[k].to_int() == 9)
+            k += 1
+        l := if k < b.len() then b[k].to_int() else 256
+        lead.push(l)
+        sp.push(k > 0)
+        if b.len() > 0 and not special[id]
+            if k > 0 or l == 256
+                by_sp[l].push(id)
+            else
+                by_nb[l].push(id)
+    TokTable(text: text, ok: ok, utf8: utf8, lead: lead, sp: sp, by_sp: by_sp, by_nb: by_nb)
+
+## The first-byte filter at the end of a text: the bytes a piece that starts
+## with a blank may have first after its blanks (`sp`), and those a piece
+## that does not may start with (`nb`). A superset of what can be legal.
+struct Filter
+    sp List[bool]
+    nb List[bool]
+
+## The first bytes (after blanks) the text after a `Follow` may start with: a
+## superset, for the filter. `cont`: bytes that may continue its partial token.
+fn allow_follow(f guide.Follow, mut a List[bool])
+    for w in f.words
+        bs := w.to_bytes()
+        if bs.len() > 0
+            a[bs[0].to_int()] = true
+    for s in f.symbols
+        bs := s.to_bytes()
+        if bs.len() > 0
+            a[bs[0].to_int()] = true
+    for c in f.classes
+        match c
+            "NAME" =>
+                for x in 65..91
+                    a[x] = true
+                for x in 97..123
+                    a[x] = true
+                a[95] = true
+                for x in 128..256
+                    a[x] = true
+            "INT" | "FLOAT" =>
+                for x in 48..58
+                    a[x] = true
+            "STRING" =>
+                a[34] = true
+                a[114] = true
+            "BYTES" => a[98] = true
+            "CHAR" => a[39] = true
+            "NEWLINE" =>
+                a[10] = true
+                a[13] = true
+            _ => continue
+
+## The bytes that may continue the unfinished token `p` of `f`.
+fn allow_partial(f guide.Follow, p str, mut a List[bool])
+    pb := p.to_bytes()
+    c0 := pb[0].to_int()
+    name_like := c0 == 95 or c0 >= 128 or (c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122)
+    digit := c0 >= 48 and c0 <= 57
+    if name_like or digit
+        for x in 48..58
+            a[x] = true
+        for x in 65..91
+            a[x] = true
+        for x in 97..123
+            a[x] = true
+        a[95] = true
+        for x in 128..256
+            a[x] = true
+        if digit
+            a[46] = true
+    for s in f.symbols
+        bs := s.to_bytes()
+        if bs.len() > pb.len()
+            a[bs[pb.len()].to_int()] = true
+    for w in f.words
+        bs := w.to_bytes()
+        if bs.len() > pb.len()
+            a[bs[pb.len()].to_int()] = true
+
+## Where the generation stands for the guide: inside code or not, and the code.
+struct Spot
+    in_code bool
+    ## The program so far: `code` and the output (whole), or the open block's
+    ## lines (fence).
+    text str
+    ## The byte of the output where the code begins (fence; 0 for whole).
+    start int
+
+## One guided generation's state.
+struct Guided
+    o GuideOpts
+    g guide.Guide
+    tab TokTable
+    ## The AIL text the output continues (whole), "" with `fence`.
+    code str
+    out List[int]
+    text List[u8]
+    ## The follow of the current spot, when known (`spot_text` is its text).
+    f guide.Follow?
+    f_text str
+
+fn ns_since(t int) int
+    time.mono_ns() - t
+
+## Where the output stands: with `fence`, inside a code block when an odd
+## number of lines so far start with three backquotes (after blanks) and the
+## unfinished last line does not; the block starts after its opening line.
+fn Guided.spot(self) Spot
+    if not self.o.fence
+        return Spot(in_code: true, text: "{self.code}{bytes.from_list(self.text).text()}", start: 0)
+    t := self.text
+    mut inside := false
+    mut start := 0
+    mut ls := 0
+    mut i := 0
+    while i < t.len()
+        if t[i].to_int() == 10
+            if fence_line(t, ls, i)
+                inside = not inside
+                if inside
+                    start = i + 1
+            ls = i + 1
+        i += 1
+    if not inside or fence_line(t, ls, t.len())
+        return Spot(in_code: false, text: "", start: 0)
+    Spot(in_code: true, text: bytes.from_list(t[start..]).text(), start: start)
+
+## Whether bytes `a..b` of `t` are a line that starts with three backquotes
+## after blanks.
+fn fence_line(t List[u8], a int, b int) bool
+    mut k := a
+    while k < b and (t[k].to_int() == 32 or t[k].to_int() == 9)
+        k += 1
+    k + 3 <= b and t[k].to_int() == 96 and t[k + 1].to_int() == 96 and t[k + 2].to_int() == 96
+
+fn Guided.follow(mut self, text str, mut st GuideStats) guide.Follow
+    if f := self.f
+        if self.f_text == text
+            return f
+    t0 := time.mono_ns()
+    f := self.g.follow(text)
+    st.guide_ns += ns_since(t0)
+    st.follows += 1
+    self.f = f
+    self.f_text = text
+    f
+
+## Whether `piece` may follow `text`, whose follow is `f`: the guide's
+## `viable`, and one rule more. The guide answers `open` (anything may
+## follow) where the lexer cannot read the end of the last line, which takes
+## in a character no AIL token has (a backquote, `$`, `;`, `\\`, a symbol
+## that is not a letter). So a piece that turns a readable end into an
+## unreadable one must hold such a character only after something that
+## opens a string, a character or a comment (`"`, `'`, `#`).
+fn Guided.viable(mut self, text str, piece str, f guide.Follow, mut st GuideStats) bool
+    t0 := time.mono_ns()
+    g := self.g.follow("{text}{piece}")
+    st.guide_ns += ns_since(t0)
+    st.viables += 1
+    if g.dead
+        return false
+    if not g.open or f.open
+        return true
+    for c in piece.chars()
+        if c == '"' or c == '\'' or c == '#'
+            return true
+        if c == '`' or c == '$' or c == ';' or c == '\\' or (c.code() >= 128 and not c.is_alpha())
+            return false
+    true
+
+## Whether the program `text` may end here (an EOS, or a closing fence).
+fn Guided.may_end(mut self, text str, mut st GuideStats) bool
+    t := if text == "" or text.ends_with("\n") then text else "{text}\n"
+    t0 := time.mono_ns()
+    f := self.g.follow(t)
+    st.guide_ns += ns_since(t0)
+    st.follows += 1
+    not f.dead and not f.open and f.classes.contains("EOF")
+
+## Whether token `id` may come next in code `text` (whose follow is `f`).
+fn Guided.legal(mut self, id int, text str, f guide.Follow, mut st GuideStats) bool
+    if self.o.eos.contains(id)
+        return self.may_end(text, mut st)
+    if id >= self.tab.ok.len() or not self.tab.ok[id]
+        return false
+    if not self.tab.utf8[id]
+        # Part of a character: only inside a string or a comment.
+        return f.open
+    piece := self.tab.text[id]
+    if self.o.fence and piece.contains("`")
+        return self.closes(text, piece, mut st)
+    self.viable(text, piece, f, mut st)
+
+## With `fence`: whether `piece` after code `text` closes the block, on a line
+## of its own, where the program may end. Any other backquote is refused.
+fn Guided.closes(mut self, text str, piece str, mut st GuideStats) bool
+    all := "{text}{piece}"
+    at := all.find("```") else return false
+    before := all.slice(0, at)
+    line0 := (before.rfind("\n") else -1) + 1
+    if before.slice(line0).trim() != ""
+        return false
+    if at < text.len() - 2
+        return false
+    self.may_end(before.slice(0, line0), mut st)
+
+## The candidates the filter keeps after code `text` with follow `f`, as
+## ascending ids, and the EOS ids; `none` when it keeps too many to list
+## (more than `limit`).
+fn Guided.filtered(mut self, text str, f guide.Follow, limit int, mut st GuideStats) List[int]?
+    if f.open
+        return none
+    a := self.filter(text, f, mut st)
+    mut n := self.tab.by_sp[256].len()
+    for x in 0..256
+        if a.sp[x]
+            n += self.tab.by_sp[x].len()
+        if a.nb[x]
+            n += self.tab.by_nb[x].len()
+    if n > limit
+        return none
+    mut ids := self.tab.by_sp[256]
+    for x in 0..256
+        if a.sp[x]
+            ids.extend(self.tab.by_sp[x])
+        if a.nb[x]
+            ids.extend(self.tab.by_nb[x])
+    for e in self.o.eos
+        if not ids.contains(e)
+            ids.push(e)
+    ids.sort()
+    ids
+
+## The follow after the text's unfinished token ends (a space after it).
+fn Guided.follow_after(mut self, text str, mut st GuideStats) guide.Follow
+    t0 := time.mono_ns()
+    f := self.g.follow("{text} ")
+    st.guide_ns += ns_since(t0)
+    st.follows += 1
+    f
+
+## The first-byte filter after code `text` with follow `f` (not open). After
+## an unfinished token a piece with no blank first may continue it.
+fn Guided.filter(mut self, text str, f guide.Follow, mut st GuideStats) Filter
+    mut a := [false for _ in 0..256]
+    if f.partial == ""
+        allow_follow(f, mut a)
+    else
+        f2 := self.follow_after(text, mut st)
+        allow_follow(f2, mut a)
+    # A comment, a line end, and with `fence` a closing fence may come anywhere.
+    a[35] = true
+    a[10] = true
+    a[13] = true
+    if self.o.fence
+        a[96] = true
+    mut nb := a
+    if f.partial != ""
+        allow_partial(f, f.partial, mut nb)
+    Filter(sp: a, nb: nb)
+
+## Whether token `id` passes the filter `a` (all when `a` is none).
+fn TokTable.passes(self, id int, a Filter?) bool
+    fl := a else return true
+    if id >= self.lead.len()
+        return true
+    l := self.lead[id]
+    if l == 256
+        return true
+    if self.sp[id] then fl.sp[l] else fl.nb[l]
+
+## The next token after hidden state `x` (or the prompt's `logits` when `x`
+## is empty), masked when inside code.
+fn Guided.pick(mut self, m Model, x List[float], logits List[float], mut st GuideStats) int
+    sp := self.spot()
+    if not sp.in_code
+        st.free += 1
+        return self.top(m, x, logits, mut st)
+    st.picks += 1
+    f := self.follow(sp.text, mut st)
+    if f.dead
+        st.stuck += 1
+        return self.top(m, x, logits, mut st)
+    # Head rows: few candidates, and a head whose rows the pick's exact kernel computes.
+    if self.o.rows and not x.is_empty() and st.rows_ok
+        if ids := self.filtered(sp.text, f, self.o.rows_max, mut st)
+            t0 := time.mono_ns()
+            ys := exact_rows(m.d, m.head, m.bf, final_norm(m, x), ids)
+            vs := if no_cap(m) then ys else cap_logits(m, ys)
+            st.head_ns += ns_since(t0)
+            st.row_ns += ns_since(t0)
+            st.row_picks += 1
+            st.row_count += ids.len()
+            order := [k for k in 0..ids.len()].sorted(by: |k| (-vs[k], ids[k]))
+            mut first := -1
+            for k in order
+                id := ids[k]
+                if first < 0
+                    first = id
+                if self.legal(id, sp.text, f, mut st)
+                    return id
+            st.stuck += 1
+            return self.top(m, x, logits, mut st)
+    best := self.top(m, x, logits, mut st)
+    if self.legal(best, sp.text, f, mut st)
+        st.top_ok += 1
+        return best
+    st.masked += 1
+    st.full_heads += 1
+    t0 := time.mono_ns()
+    ls := if x.is_empty() then logits else head_logits(m, x)
+    st.head_ns += ns_since(t0)
+    a := if f.open then none else self.filter(sp.text, f, mut st)
+    # In logit order (ties to the lower id), in batches: the best `GUIDE_BATCH`
+    # after the last one tried.
+    mut tried := 0
+    mut last_v := 0.0
+    mut last_id := -1
+    while tried < GUIDE_TRIES
+        batch := next_best(ls, last_v, last_id, GUIDE_BATCH, self.tab, a, self.o.eos, best)
+        if batch.is_empty()
+            break
+        for id in batch
+            tried += 1
+            if self.legal(id, sp.text, f, mut st)
+                return id
+        last_id = batch[batch.len() - 1]
+        last_v = ls[last_id]
+    st.stuck += 1
+    best
+
+GUIDE_BATCH := 16
+
+## Up to `k` ids of `ls` in order of value (larger first, ties to the lower
+## id) that come after (`v`, `id`) in that order (all when `id` is -1), but
+## `best` (already tried) and the ids that fail the filter `a` (EOS ids pass).
+fn next_best(
+    ls List[float],
+    v float,
+    id int,
+    k int,
+    tab TokTable,
+    a Filter?,
+    eos List[int],
+    best int,
+) List[int]
+    mut top := List[int]()
+    for i in 0..ls.len()
+        x := ls[i]
+        if id >= 0 and (x > v or (x == v and i <= id))
+            continue
+        if top.len() == k
+            w := top[k - 1]
+            if not (x > ls[w])
+                continue
+        if i == best or (not eos.contains(i) and not tab.passes(i, a))
+            continue
+        # Insert in order (stable: an equal value goes after).
+        mut j := top.len()
+        top.push(i)
+        while j > 0 and ls[top[j - 1]] < x
+            top[j] = top[j - 1]
+            j -= 1
+        top[j] = i
+        if top.len() > k
+            _ := top.pop()
+    top
+
+## The model's own greedy pick.
+fn Guided.top(self, m Model, x List[float], logits List[float], mut st GuideStats) int
+    if x.is_empty()
+        return argmax(logits)
+    t0 := time.mono_ns()
+    p := head_pick(m, x)
+    st.head_ns += ns_since(t0)
+    st.top_ns += ns_since(t0)
+    st.tops += 1
+    p
+
+## Appends token `id` to the output.
+fn Guided.push(mut self, tk Tokenizer, id int)
+    self.out.push(id)
+    self.text.extend(token_bytes(tk, id))
+
+## Generates after `prompt` (already fed to `c`, `logits` after it), greedy
+## and guided: see the top of this file. `code` is the AIL text the output
+## continues (not with `fence`). Output goes to `on_text` as soon as no stop
+## rule can take it back.
+pub fn generate_guided(
+    m Model,
+    mut c Cache,
+    tk Tokenizer,
+    prompt List[int],
+    logits List[float],
+    code str,
+    o GuideOpts,
+    mut st GuideStats,
+    on_text fn(bytes) bool,
+) Generation
+    t00 := time.mono_ns()
+    mut s := Guided(
+        o: o,
+        g: guide.new(),
+        tab: tok_table(tk, m.head.rows),
+        code: if o.fence then "" else code,
+        out: [],
+        text: [],
+        f: none,
+        f_text: "",
+    )
+    st.setup_ms = time.since_ms(t00)
+    st.rows_ok = pick_way(m, 1) != PICK_FULL
+    t0 := time.mono_ns()
+    last := token_bytes(tk, prompt.last() else -1)
+    line0 := last.is_empty() or last[last.len() - 1].to_int() == 10
+    mut x := List[float]()
+    mut shown := 0
+    mut finish := Finish.Length
+    while s.out.len() < o.max_tokens
+        nxt := s.pick(m, x, logits, mut st)
+        if o.eos.contains(nxt)
+            finish = Finish.Eos
+            break
+        mut feed := [nxt]
+        s.push(tk, nxt)
+        # Forced runs: text the guide says must come next, without a head.
+        if o.force
+            sp := s.spot()
+            if sp.in_code
+                mut run := 0
+                mut f := s.follow(sp.text, mut st)
+                while s.out.len() < o.max_tokens and run < GUIDE_RUN_MAX
+                    ft := f.forced else break
+                    ids := encode(tk, ft)
+                    if ids.is_empty() or s.out.len() + ids.len() > o.max_tokens
+                        break
+                    for id in ids
+                        s.push(tk, id)
+                        feed.push(id)
+                    run += ids.len()
+                    sp2 := s.spot()
+                    if not sp2.in_code
+                        break
+                    f = s.follow(sp2.text, mut st)
+                if run > 0
+                    st.forced += run
+                    st.forced_runs += 1
+        tb := bytes.from_list(s.text)
+        if cut := stop_at(tb, o.stops, line0)
+            if cut > shown
+                _ := on_text(tb[shown..cut])
+            shown = cut
+            s.text = s.text[..cut]
+            finish = Finish.Stop
+            break
+        safe := safe_len(tb, o.stops)
+        if safe > shown
+            if not on_text(tb[shown..safe])
+                shown = safe
+                finish = Finish.Cancelled
+                break
+            shown = safe
+        if s.out.len() >= o.max_tokens
+            break
+        # One pass for the pick and its forced run (`steps_max` tokens a pass).
+        mut k := 0
+        while k < feed.len()
+            j := feed.len().min(k + steps_max(m.act8))
+            if j - k == 1
+                x = step_hidden(m, mut c, feed[k])
+            else
+                hs := steps_hidden(m, mut c, feed[k..j])
+                x = hs[hs.len() - 1]
+            st.passes += 1
+            st.fed += j - k
+            k = j
+    if finish != Finish.Stop and finish != Finish.Cancelled and shown < s.text.len()
+        _ := on_text(bytes.from_list(s.text[shown..]))
+    Generation(
+        ids: s.out,
+        text: bytes.from_list(s.text).text(),
+        finish: finish,
+        ms: time.since_ms(t0),
+        drafted: st.forced,
+        accepted: st.forced,
+        passes: st.passes,
+        sizes: [],
+        by_drafted: [0 for _ in 0..SOURCES.len()],
+        by_accepted: [0 for _ in 0..SOURCES.len()],
+    )
+
+## The most forced tokens appended after one pick.
+GUIDE_RUN_MAX := 32
+
+## The lines a guided generation reports on standard error.
+pub fn guide_report(st GuideStats, n int) List[str]
+    per := if st.picks + st.forced > 0 then st.guide_ns / 1000 / (st.picks + st.forced) else 0
+    [
+        "guide: picks in code {st.picks} (model's pick legal {st.top_ok}, head rows {if st.rows_ok then "" else "(not for this head) "}{st.row_picks} of {if st.row_picks > 0 then st.row_count / st.row_picks else 0} rows on average, masked {st.masked}, nothing legal {st.stuck}) | outside code {st.free}",
+        "guide: forced {st.forced} tokens in {st.forced_runs} runs | passes {st.passes} for {st.fed} tokens fed",
+        "guide: {st.follows} follow and {st.viables} viable calls in {st.guide_ns / 1000000} ms ({per} us a token) | heads {st.head_ns / 1000000} ms (greedy pick {if st.tops > 0 then st.top_ns / st.tops / 1000 else 0} us, head rows {if st.row_picks > 0 then st.row_ns / st.row_picks / 1000 else 0} us) | setup {st.setup_ms} ms",
+    ]
