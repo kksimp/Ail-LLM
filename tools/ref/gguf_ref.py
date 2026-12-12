@@ -759,7 +759,7 @@ class GModel(Model):
         rows = t[gname][1][0] * t[gname][1][1]
         ffn = rows // (2 * n if fused else n)
         bias = lambda name: get_opt(data, t, name)
-        gating = g("expert_gating_func", 0) or (2 if arch in ("afmoe", "minicpm5_moe", "glm4moe", "ergo", "beam", "step35") else 1)
+        gating = g("expert_gating_func", 0) or (2 if arch in ("afmoe", "minicpm5_moe", "glm4moe", "ergo", "beam", "step35", "hy_v3") else 1)
         if arch in ("gpt-oss", "openai-moe"):
             gating = 3
         if arch == "llama4":
@@ -786,7 +786,7 @@ class GModel(Model):
             # for llama.cpp's ggml_swiglu_clamp archs, after it for the rest.
             "clamp": (lambda c: float(c[i] if isinstance(c, list) else c))(g("swiglu_clamp_exp", 0.0)),
             "clamp_gate": arch in ("maple", "deepseek4", "deepseek41", "glm5-next", "hy_v4", "hy_v4_flash"),
-            "sel_b": bias(f"{p}.exp_probs_b.bias"),
+            "sel_b": bias(f"{p}.exp_probs_b" if f"{p}.exp_probs_b" in t else f"{p}.exp_probs_b.bias"),
             "sel_logits": arch in ("bienenelfe1", "kolibri1"),
             # The shared expert's limit (swiglu_clamp_shexp), after the SiLU.
             "sh_clamp": (lambda c: float(c[i] if isinstance(c, list) else c))(g("swiglu_clamp_shexp", 0.0)),

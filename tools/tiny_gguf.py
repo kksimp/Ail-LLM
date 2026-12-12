@@ -26,7 +26,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
             no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False, heads_arr=None,
-            gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0)
+            gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -121,6 +121,10 @@ SPECS = {
                           "attention.sliding_window_pattern": [False, True, True, True, False, True],
                           "swiglu_clamp_exp": [0.0, 0.0, 0.0, 0.0, 0.5, 0.5],
                           "swiglu_clamp_shexp": [0.0, 0.0, 0.0, 0.0, 0.0, 0.4]}),
+    # Hy3: q and k norms, one dense layer (no key: llama.cpp tells by the router), then
+    # sigmoid-routed experts with a selection bias named without `.bias`, and a shared expert.
+    "hy_v3": dict(qk_norm=True, probs_b=True, probs_b_bare=True, lead_key=False, gating=2, norm=True,
+                  scale=2.826),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -175,7 +179,8 @@ def main():
     if s["shared"]:
         k("expert_shared_count", s["shared"])
         k("expert_shared_feed_forward_length", s["ffn_sh"])
-    k("leading_dense_block_count", s["lead"])
+    if s["lead_key"]:
+        k("leading_dense_block_count", s["lead"])
     if s["gating"]:
         k("expert_gating_func", s["gating"])
     if s["norm"] is not None:
@@ -299,7 +304,7 @@ def main():
         # A router of large weights, so that the picks are not near ties.
         t(f"{p}.ffn_gate_inp.weight", ne, dim, sd=0.5)
         if s["probs_b"]:
-            t(f"{p}.exp_probs_b.bias", ne, sd=0.1)
+            t(f"{p}.exp_probs_b" if s["probs_b_bare"] else f"{p}.exp_probs_b.bias", ne, sd=0.1)
         ed = s["latent"] or dim
         if s["latent"]:
             t(f"{p}.ffn_latent_down.weight", ed, dim)
