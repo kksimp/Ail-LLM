@@ -1,0 +1,182 @@
+# MiniMax-Text-01 and MiniMax-M1 (`minimax-01`) as llama.cpp's graph runs
+# them (src/models/minimax-01.cpp). Each layer's residual is its normed
+# input times `residual_scale` (the model's post-norm form): `h = norm(x)`,
+# `x' = attention(h) + h * alpha`, `h2 = norm(x')`, out `experts(h2) + h2 *
+# alpha`, softmax-routed experts whose weights sum to one.
+#
+# Most layers are lightning attention (`attention.recurrent_layers`, else
+# all but every `full_attention_interval`-th, 8 by default): `attn_qkv` of
+# the input through a SiLU gives each head's query, key and value (`3 *
+# head` in a row); a head's state of `head x head` decays by `exp(-slope *
+# scale)` a position and adds key times value, the head's output is the
+# query times the new state. The heads' outputs, RMS-normed together by
+# `attn_norm_2`, times the sigmoid of `attn_gate` of the input, go through
+# `attn_output`. Head h's slope is `start^(h + 1)`, `start = 2^-(2^-(log2
+# heads - 3))`; layer l scales it by `1 - l / (layers - 1) + 1e-5`. The other
+# layers are plain softmax attention (NEOX rotation of the first
+# `rope.dimension_count` features).
+#
+# Each lightning layer's keys and values of every position stay in
+# `Cache.conv` and its state with the positions it covers in `Cache.la`; a
+# state behind the history (a cut, a prefix file) is rebuilt from it. A
+# token runs alone (`mm01_step`).
+
+pub struct Mm01
+    ## Whether each layer is lightning attention.
+    recr List[bool]
+    ## Each lightning layer's `attn_norm_2` (empty for the others).
+    n2 List[List[float]]
+    ## `residual_scale`.
+    alpha float
+    ## Each layer's decay a position of each head (empty for softmax layers).
+    dec List[List[float]]
+
+## Whether `m` is MiniMax-Text-01.
+fn is_mm01(m Model) bool
+    m.mm01 != none
+
+## The numbers a position of a lightning layer's history: each head's key
+## and value.
+fn mm01_row(m Model) int
+    2 * m.cfg.n_heads * m.cfg.hd
+
+## The state cells of `m`'s lightning layers: empty lists until a layer runs.
+fn mm01_states(m Model) List[ref ConvHist]
+    if m.mm01 == none
+        return []
+    [ref ConvHist(v: []) for _l in 0..m.cfg.n_layers]
+
+## Feeds token `tok` at position `c.pos` through MiniMax-Text-01 and returns
+## the last hidden state (before the final norm).
+fn mm01_step(m Model, mm Mm01, mut c Cache, tok int) List[float]
+    pos := c.pos
+    cfg := m.cfg
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    mut x := embed_at(m, tok, pos)
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        h := rms(x, l.ln1, cfg.eps)
+        mut a := List[float]()
+        if mm.recr[li]
+            a = mm01_la(m, mm, l, li, h, c.conv[li], c.la[li], pos)
+        else
+            a = mm01_att(m, l, h, mut c.kv[li], pos, cs, sn)
+        x2 := [a[i] + h[i] * mm.alpha for i in 0..cfg.dim]
+        h2 := rms(x2, l.ln2, cfg.eps)
+        f := mlp_one(m, l, h2, h2)
+        x = [f[i] + h2[i] * mm.alpha for i in 0..cfg.dim]
+    c.pos += 1
+    x
+
+## Softmax attention of layer `l` for normed input `h` at position `pos`.
+fn mm01_att(
+    m Model,
+    l Layer,
+    h List[float],
+    mut kv List[ref KvBlock],
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[float]
+    cfg := m.cfg
+    mut qkv := layer_qkv(m, l, h)
+    mut v := qkv.pop() else []
+    mut k := qkv.pop() else []
+    mut q := qkv.pop() else []
+    lc, ls := layer_rot(m, l, pos, cs, sn)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, lc, ls)
+    kv_add1(mut kv, k, v, m)
+    att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
+    matvec(m.d, l.o, m.bf, att)
+
+## Lightning attention of layer `li` (`l.q` its `attn_qkv`, `l.k` its
+## `attn_gate`) for normed input `h` at position `pos`; the position's keys
+## and values join `hist`, and `st` holds the state (its first number the
+## positions it covers).
+fn mm01_la(
+    m Model,
+    mm Mm01,
+    l Layer,
+    li int,
+    h List[float],
+    hist ref ConvHist,
+    st ref ConvHist,
+    pos int,
+) List[float]
+    cfg := m.cfg
+    nh := cfg.n_heads
+    hd := cfg.hd
+    qkv := [silu1(v) for v in matvec(m.d, l.q, m.bf, h)]
+    mut row := List[float]()
+    row.reserve(2 * nh * hd)
+    for hh in 0..nh
+        row.extend(qkv[(3 * hh + 1) * hd..(3 * hh + 3) * hd])
+    dec := mm.dec[li]
+    mut s := st.v
+    if s.is_empty() or s[0] != pos.to_float()
+        s = mm01_replay(hist, dec, nh, hd, pos)
+    s = mm01_advance(s, row, dec, nh, hd)
+    hist.v.extend(row)
+    mut o := List[float]()
+    o.reserve(nh * hd)
+    for hh in 0..nh
+        b := 1 + hh * hd * hd
+        q := qkv[3 * hh * hd..(3 * hh + 1) * hd]
+        mut oh := [0.0 for _j in 0..hd]
+        for i in 0..hd
+            qi := q[i]
+            r := b + i * hd
+            oh = [oh[j] + qi * s[r + j] for j in 0..hd]
+        o.extend(oh)
+    st.v = s
+    on := rms(o, mm.n2[li], cfg.eps)
+    g := matvec(m.d, l.k, m.bf, h)
+    matvec(m.d, l.o, m.bf, [on[i] * sigmoid(g[i]) for i in 0..on.len()])
+
+## The state `s` (its first number the positions it covers) after one more
+## position of keys and values `row`: each head's `s * dec + k v`.
+fn mm01_advance(s List[float], row List[float], dec List[float], nh int, hd int) List[float]
+    mut out := List[float]()
+    out.reserve(s.len())
+    out.push(s[0] + 1.0)
+    for hh in 0..nh
+        b := 1 + hh * hd * hd
+        r := hh * 2 * hd
+        d := dec[hh]
+        out.extend([s[b + t] * d + row[r + t / hd] * row[r + hd + t % hd] for t in 0..hd * hd])
+    out
+
+## The state after the first `n` positions of the history `hist`.
+fn mm01_replay(hist ref ConvHist, dec List[float], nh int, hd int, n int) List[float]
+    w := 2 * nh * hd
+    mut s := [0.0 for _i in 0..1 + nh * hd * hd]
+    for t in 0..n
+        s = mm01_advance(s, hist.v[t * w..(t + 1) * w], dec, nh, hd)
+    s
+
+## MiniMax-Text-01's parts of `arch`'s file with `n_layers` layers of
+## `heads` heads.
+fn gload_mm01(d bytes, g Gguf, arch str, n_layers int, heads int) Mm01 ! Fail
+    iv := if v := g.meta.get("{arch}.full_attention_interval") then v.i else 8
+    dflt := [if (i + 1) % iv.max(1) != 0 then 1 else 0 for i in 0..n_layers]
+    rl := meta_layers(d, g, "{arch}.attention.recurrent_layers", n_layers, dflt)?
+    start := (2.0).pow(-(2.0).pow(-(heads.to_float().ln() / (2.0).ln() - 3.0)))
+    slopes := [start.pow((h + 1).to_float()) for h in 0..heads]
+    mut n2 := List[List[float]]()
+    mut dec := List[List[float]]()
+    for i in 0..n_layers
+        if rl[i] != 0
+            n2.push(gvec(d, g, "blk.{i}.attn_norm_2.weight")?)
+            sc := 1.0 - i.to_float() / (n_layers - 1).max(1).to_float() + 0.00001
+            dec.push([(-s * sc).exp() for s in slopes])
+        else
+            n2.push([])
+            dec.push([])
+    Mm01(
+        recr: [v != 0 for v in rl],
+        n2: n2,
+        alpha: meta_float(g, "{arch}.residual_scale", 1.0),
+        dec: dec,
+    )

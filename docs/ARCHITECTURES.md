@@ -185,6 +185,18 @@ rotated features last, turned in pairs) with a sink logit a head and the output 
 `attention.indexer.top_k`: the indexer turns the last `rope.dimension_count` features of each
 head, has no Walsh-Hadamard transform and norms its keys with the RMS epsilon. The routed experts'
 limit clamps the gate first; the dense and shared MLPs have none.
+MiniMax-Text-01 and MiniMax-M1 (`minimax-01`, `src/llm/mm01.ail`) add each layer's normed input
+times `residual_scale` in place of the input itself, and route softmax experts whose weights sum to
+one. Most layers are lightning attention (`attention.recurrent_layers`, else all but every
+`full_attention_interval`-th): `silu(attn_qkv x)` gives each head's query, key and value, a head's
+state of key by value features decays by `exp(-slope * scale)` a position and adds key times value,
+and the output is the query times it, RMS-normed over all heads by `attn_norm_2` and times
+`sigmoid(attn_gate x)`. Head h's slope is `start^(h + 1)` with `start = 2^-(2^-(log2 heads - 3))`,
+layer l's scale `1 - l / (layers - 1) + 1e-5`. The lightning layers keep every position's keys and
+values in the cache and their state beside them; a state behind them (a cut, a prefix file) is
+rebuilt from them. The other layers are softmax attention. Tokens run one at a time. The file's
+`tokenizer.ggml.suppress_tokens` (added tokens with zero embeddings, which llama.cpp's common
+sampler bans) are not banned yet.
 Talkie (`talkie`) is the plain decoder with weightless RMSNorms (the embedding normed too),
 the query normed after the rotation with one gain a head and the key without one; each layer adds
 the normed embedding times its `layer_output_scale`, and the logits are times `logit_scale`. Its
@@ -357,9 +369,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (142)
+## Runs (143)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`, `deepseek32`, `glm-dsa`, `mistral-large4`, `dots3note`, `glm5-next`, `hy_v4`
+`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`, `deepseek32`, `glm-dsa`, `mistral-large4`, `dots3note`, `glm5-next`, `hy_v4`, `minimax-01`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -392,9 +404,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `plamo2`, `nemotron_h`, `nemotron_h_moe`
 
-## Mixture of experts, not yet (5)
+## Mixture of experts, not yet (4)
 
-`deepseek4`, `deepseek41`, `llada-moe`, `minimax-01`, `minimax-m3`
+`deepseek4`, `deepseek41`, `llada-moe`, `minimax-m3`
 
 ## Speech and audio models (8)
 
@@ -890,6 +902,7 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | tiny random (dots.llm3 is 288B; `tools/tiny_gguf.py dots3note`: 4, 2, 2, 4 heads, window layers 1 and 2 with their own latent widths and window 3, indexer on layers 0 and 3, head gate, sigmoid experts), with dots.llm3's tokenizer (its file's first 30 MB, `tools/vocab_head.py`); also with `top_k` 40 after a 305-token prompt | `dots3note` | F32 | all match; 32 tokens equal llama.cpp's on both prompts and after the long prompt; `--kv f64` equals the reference |
 | a published tiny GLM-5.3-Flash checkpoint (malaiwah/glm5-next-tiny-random-bf16, 5 layers of 64: KDA on four, latent attention and a 4-position pool indexer on one, 2 dense then sigmoid experts, 4 streams) converted with llama.cpp's converter and given new random F32 weights, GLM-5.3-Flash's tokenizer (its file's first shard) and 32 indexer heads (`tools/reinit_gguf.py --vocab --set --shape`); also with pools of 2 keeping 2, and without the gate's lower bound (softplus decay) | `glm5-next` | F32 | all match; 24 to 32 tokens equal llama.cpp's on both prompts and after the long prompt; `--kv f64` equals the reference |
 | a published tiny Hy4 checkpoint (tiny-random/hy4, 10 layers of 8: latent attention with sinks and a gate, an indexer of 32 heads on layers 0, 1, 5 and 9, 1 dense then sigmoid experts, 4 streams) converted with llama.cpp's converter (its draft and vision tensors left out) and given new random F32 weights; also with `top_k` 4 (picks from the fifth position), and without the indexer | `hy_v4` | F32 | all match; 32 tokens equal llama.cpp's on both prompts and after the long prompt; `--kv f64` equals the reference |
+| a published tiny MiniMax-M1 checkpoint (hyper-accel/tiny-random-minimax-m1, 8 layers of 512: 7 lightning, 1 softmax with 2 key heads, 4 experts using 2, MiniMax's tokenizer) converted with llama.cpp's converter and given new random F32 weights (embedding and output Q8_0) | `minimax-01` | F32, Q8_0 | all match; 32 tokens equal llama.cpp's on both prompts and after the long prompt; `--kv f64` equals the reference; prefix files and edits back (`tools/prefixcheck.py`) same |
 | tiny random (Mistral Small 4 is 119B; `tools/tiny_gguf.py mistral4`: absorbed latent attention, YaRN factor 32 over 64 positions with log multiplier 0.0707, softmax experts with a shared expert, Mistral Small 4's tokenizer) | `mistral4` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 
 ### CPU decode of the newer architectures

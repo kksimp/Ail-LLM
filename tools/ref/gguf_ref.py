@@ -1471,6 +1471,9 @@ def main():
     elif arch in ("glm5-next", "hy_v4"):
         from g5n_ref import G5Model
         m = G5Model(path)
+    elif arch == "minimax-01":
+        from mm01_ref import Mm01Model
+        m = Mm01Model(path)
     elif arch == "limite":
         from limite_ref import LimModel
         m = LimModel(path)
