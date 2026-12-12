@@ -58,9 +58,16 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         "IQ4_NL" => FMT_IQ4_NL
         "TQ2_0" => FMT_TQ2_0
         "TQ1_0" => FMT_TQ1_0
-        _ => return Fail(msg: "{name}.weight: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0 and Q2_K to Q6_K are)")
+        "IQ2_XXS" => FMT_IQ2_XXS
+        "IQ2_XS" => FMT_IQ2_XS
+        "IQ2_S" => FMT_IQ2_S
+        "IQ3_XXS" => FMT_IQ3_XXS
+        "IQ3_S" => FMT_IQ3_S
+        "IQ1_S" => FMT_IQ1_S
+        "IQ1_M" => FMT_IQ1_M
+        _ => return Fail(msg: "{name}.weight: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, IQ1_S to IQ4_XS, TQ1_0, TQ2_0 and Q2_K to Q6_K are)")
     mut per := GBLOCK
-    if is_kfmt(fmt) or fmt == FMT_IQ4_XS or fmt == FMT_TQ2_0 or fmt == FMT_TQ1_0
+    if is_kfmt(fmt) or is_iq(fmt) or fmt == FMT_IQ4_XS or fmt == FMT_TQ2_0 or fmt == FMT_TQ1_0
         per = 256
     elif fmt == FMT_F16 or fmt == FMT_F32 or fmt == FMT_BF16
         per = 1
@@ -73,7 +80,7 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
     mut bias := List[float]()
     if g.tensors.contains("{name}.bias")
         bias = gvec(d, g, "{name}.bias")?
-    QLin(
+    q := QLin(
         woff: w.off,
         soff: 0,
         boff: 0,
@@ -90,6 +97,12 @@ fn glin(d bytes, g Gguf, name str) QLin ! Fail
         aux: [],
         llr: llama_rounding(),
     )
+    # IQ2 matrices keep a Q8_0 copy of their grid weights (iq2q8.ail).
+    if is_iq2(fmt) and nd == 2 and iq2_q8_on()
+        mut o := q
+        o.aux = [iq2_q8(d, q)]
+        return o
+    q
 
 ## Rows `r0` to `r1 - 1` of the GGUF matrix `q` (of the type named
 ## `dtype`) as a matrix of its own: a GGUF row is whole blocks, so it starts
@@ -99,6 +112,9 @@ fn glin_rows(q QLin, dtype str, r0 int, r1 int) QLin
     mut out := q
     out.woff = q.woff + r0 * gguf_nbytes(dtype, q.cols)
     out.rows = r1 - r0
+    if has_iq2_q8(q)
+        rb8 := iq2_q8_row_bytes(q)
+        out.aux = [q.aux[0][r0 * rb8..r1 * rb8]]
     if q.bias.len() > 0
         out.bias = q.bias[r0..r1]
     out
@@ -190,13 +206,13 @@ ROPE_NORM_ARCHS := [
 ]
 
 ## Whether the file's query and key rows are in llama.cpp's order for its
-## "normal" rotation (`ROPE_NORM_ARCHS`). GLM 4 is normal too unless the file
-## carries M-RoPE sections (`rope.dimension_sections`, GLM 4.1V and GLM-OCR,
-## whose rows the converter put in NeoX order): llama.cpp's
+## "normal" rotation (`ROPE_NORM_ARCHS`). GLM 4 and Ling 3 are normal too
+## unless the file carries M-RoPE sections (`rope.dimension_sections`, GLM
+## 4.1V and GLM-OCR, whose rows the converter put in NeoX order): llama.cpp's
 ## `llama_model_rope_type`.
 fn rope_norm(g Gguf, arch str) bool
-    if arch == "glm4"
-        return not g.meta.contains("glm4.rope.dimension_sections")
+    if arch == "glm4" or arch == "bailingmoe3"
+        return not g.meta.contains("{arch}.rope.dimension_sections")
     ROPE_NORM_ARCHS.contains(arch)
 
 ## The architectures this program runs: the plain decoder of `model.ail`,
@@ -301,6 +317,8 @@ ARCHS := [
     "limite",
     "hrm_text",
     "deepseek2-ocr",
+    "zaya1",
+    "bailingmoe3",
 ]
 
 ## Architectures whose norms are LayerNorm (`Config.norm_ln`, llama.cpp's
@@ -493,8 +511,11 @@ fn iq4_nl_as_q8_0(d bytes, t TensorInfo) List[u8]
 IQ4_NL_VALUES := [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
 
 ## The formats `widen_gguf` turns into Q8_0 (2-D matrices only).
-fn widens(t TensorInfo) bool
-    ["Q5_0", "IQ4_NL", "TQ2_0", "TQ1_0"].contains(t.dtype) and t.shape.len() == 2
+fn widens(d bytes, t TensorInfo) bool
+    (["Q5_0", "IQ4_NL", "TQ2_0", "TQ1_0"].contains(t.dtype) and t.shape.len() == 2) or iq_widens(
+        d,
+        t,
+    )
 
 ## `ps` as one `bytes`, joined in pairs: about log2 of the count copies of
 ## each byte.
@@ -511,7 +532,8 @@ fn join_pairs(ps List[bytes]) bytes
 
 ## The file's bytes and header with the matrices of a format the kernels
 ## lack turned into one they have, value for value: each Q5_0 and IQ4_NL
-## matrix as Q8_0, each TQ2_0 or TQ1_0 one as Q4_0 (bitnet.ail; experts stay
+## matrix as Q8_0, each TQ2_0 or TQ1_0 one as Q4_0 (bitnet.ail), each IQ3 or
+## IQ1 one as Q6_K (iq.ail, `iq_widens`; experts stay
 ## as they are: `FMT_Q5_0`, `FMT_IQ4_NL`). With none, or too few to pay for
 ## the copy (`widen_pays`), the file stays mapped as it is. Else the header and every tensor are copied into one buffer,
 ## each tensor at a multiple of 32 and the Q5_0 ones widened in their place,
@@ -520,7 +542,7 @@ fn join_pairs(ps List[bytes]) bytes
 ## `WIDEN_BATCH` tensors at a time on the cores, each batch's copies freed
 ## once pushed, so the peak is about twice the buffer.
 fn widen_gguf(d bytes, g Gguf)(bytes, Gguf)
-    wide := {n for n in g.names if widens(g.tensors[n])}
+    wide := {n for n in g.names if widens(d, g.tensors[n])}
     if not widen_pays(g, wide)
         return (d, g)
     order := g.names.sorted(by: |n| g.tensors[n].off)
@@ -544,7 +566,7 @@ fn widen_gguf(d bytes, g Gguf)(bytes, Gguf)
                 push_chunked(mut buf, parts[k], 0, parts[k].len())
             else
                 push_chunked(mut buf, d, t.off, t.off + t.nbytes)
-            dt := if not wide.contains(batch[k]) then t.dtype elif t.dtype.starts_with("TQ") then "Q4_0" else "Q8_0"
+            dt := if not wide.contains(batch[k]) then t.dtype elif t.dtype.starts_with("TQ") then "Q4_0" elif IQ_AS_Q6.contains(t.dtype) then "Q6_K" else "Q8_0"
             out.tensors[batch[k]] = TensorInfo(
                 dtype: dt,
                 shape: t.shape,
@@ -598,6 +620,8 @@ fn widen_part(d bytes, t TensorInfo, wide bool) bytes
         return bytes.from_list(tq_as_q4_0(d, t, FMT_TQ2_0))
     if t.dtype == "TQ1_0"
         return bytes.from_list(tq_as_q4_0(d, t, FMT_TQ1_0))
+    if IQ_AS_Q6.contains(t.dtype)
+        return bytes.from_list(iq_as_q6_k(d, t))
     bytes.from_list(if t.dtype == "IQ4_NL" then iq4_nl_as_q8_0(d, t) else q5_0_as_q8_0(d, t))
 
 ## Maps the GGUF file at `path`. Nothing is copied but the norms and biases
@@ -612,12 +636,14 @@ pub fn load_gguf(path str) Model ! Fail
     g0 := read_gguf(d0)?
     d, g := widen_gguf(d0, g0)
     # `widen_gguf` copies the file into memory where it widens any tensor.
-    mapped := not widen_pays(g0, {n for n in g0.names if widens(g0.tensors[n])})
+    mapped := not widen_pays(g0, {n for n in g0.names if widens(d0, g0.tensors[n])})
     arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
     if RWKV_ARCHS.contains(arch)
         return load_rwkv(path, d, g, arch)
     if not ARCHS.contains(arch)
         return Fail(msg: "{path}: architecture {arch} is not supported yet ({ARCHS.join(", ")} are)")
+    if arch == "bailingmoe3" and g.meta.contains("{arch}.rope.dimension_sections")
+        return Fail(msg: "{path}: Ling 3's M-RoPE (vision) files are not supported yet")
     dim := meta_int(g, "{arch}.embedding_length")?
     # The last `nextn_predict_layers` blocks are multi-token prediction
     # heads (GLM 4.5 and the like) that llama.cpp's graph leaves out.
@@ -793,7 +819,8 @@ pub fn load_gguf(path str) Model ! Fail
         # A mixture of experts where the layer has a router (moe.ail); its
         # first expert stands in for the dense matrices, which it lacks.
         mut mo := none
-        if g.tensors.contains("{p}.ffn_gate_inp.weight")
+        # ZAYA1's router and experts are its own (zaya.ail).
+        if g.tensors.contains("{p}.ffn_gate_inp.weight") and arch != "zaya1"
             mo = gmoe(d, g, arch, p, i, dim)?
         mut lg := embed0
         mut lu := embed0
@@ -802,6 +829,8 @@ pub fn load_gguf(path str) Model ! Fail
             lg = expert_gate(e, 0)
             lu = expert_up(e, 0)
             ld = expert_down(e, 0)
+        elif arch == "zaya1"
+            ld = embed0
         else
             gu := ggate_up(d, g, p, if ffl.is_empty() then ffn else ffl[i])?
             lg = gu.0
@@ -1140,6 +1169,8 @@ pub fn load_gguf(path str) Model ! Fail
         model.lim = gload_lim(d, g, n_layers)?
     if arch == "hrm_text"
         model.hrm = gload_hrm(d, g, slots)?
+    if arch == "zaya1"
+        model.zaya = gload_zaya(d, g, n_layers, dim, hd, heads + n_kv)?
     # The task shape of an MLX model (`shape_from_env`): one run of rows a
     # worker and the MLP as one region (`gmlp`) where the kernels are fused.
     # The same bits for every setting.

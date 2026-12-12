@@ -11,7 +11,7 @@
 #   ./run.sh check MODEL_DIR               compare with the NumPy reference
 #   ./run.sh embedcheck MODEL.gguf [TEXT]...  `embed` against llama-embedding (LLAMA_EMBEDDING, LLAMA_TOKENIZE; tools/embedcheck.py)
 #   ./run.sh serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64|i8] [--act 8] [--ahead N]  resident engine: JSON lines on stdin/stdout
-#   ./run.sh kvcheck [MODEL_DIR] [-n N] [--variants kf16,g16,head,g32,g8,chan] [--long 4096,16384]  --kv i8 forms against f16
+#   ./run.sh kvcheck [MODEL] [-n N] [--variants q8_0,kf16,g16,head,g32,g8,chan] [--long 4096,16384]  --kv i8 forms against f16
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   ./run.sh prefixcheck [MODEL...]          prefix files (recurrent states too) against fresh runs

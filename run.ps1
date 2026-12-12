@@ -10,6 +10,7 @@
 #   .\run.ps1 samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   .\run.ps1 prefixcheck [MODEL...]        prefix files (recurrent states too) against fresh runs
 #   .\run.ps1 trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
+#   .\run.ps1 kvcheck [MODEL] [...]          --kv i8 forms against f16 (tools\kvcheck.py; no peak memory on Windows)
 #   .\run.ps1 draftbench MODEL [N] [...]    drafts on against --no-lookup, 14 editor prompts
 #   .\run.ps1 attbench MODEL [ROUNDS]       CPU prompt attention, exact against AIL_LLM_CPU_ATT=f32
 #   .\run.ps1 check MODEL                   compare with the NumPy reference (tools\check.py)
@@ -100,6 +101,7 @@ switch ($cmd) {
     'samebits' { Build; Run-Py 'tools/samebits.py' (@($exe) + $rest) }
     'prefixcheck' { Build; Run-Py 'tools/prefixcheck.py' (@($exe) + $rest) }
     'trace' { Build; Run-Py 'tools/trace.py' (@($exe) + $rest) }
+    'kvcheck' { Build; Run-Py 'tools/kvcheck.py' (@($exe) + $rest) }
     'check' { Build; Run-Py 'tools/check.py' $rest }
     'templatecheck' { Build; Run-Py 'tools/chat/check.py' (@($exe) + $rest) }
     'tokcheck' { Build; Run-Py 'tools/tokcheck.py' $rest }

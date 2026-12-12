@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # The 8-bit KV cache (--kv i8) against the half-precision one (--kv f16), for each form of
-# its keys (AIL_LLM_KV8: kf16, the default, then g16, head, g32, g8, chan).
+# its keys (AIL_LLM_KV8: q8_0, the default for heads of a multiple of 32, then kf16, the
+# default for other heads, g16, head, g32, g8, chan).
 #
-#   ./run.sh kvcheck [MODEL_DIR] [-n N] [--variants kf16,g16,...] [--long 4096,16384]
+#   ./run.sh kvcheck [MODEL_DIR|FILE.gguf] [-n N] [--variants q8_0,kf16,...] [--long 4096,16384]
 #
-# 1. Exactness (any model; without MODEL_DIR the tiny samebits model), for each form: a
+# 1. Exactness (any model; without a model the tiny samebits model), for each form: a
 #    prompt fed in blocks and one token at a time gives the same logits and tokens, a
 #    prefix file saved and loaded gives the same again, a half-wrong draft gives plain
 #    decoding's tokens, an f16 run refuses the i8 prefix file, and a run of another form
@@ -20,7 +21,7 @@ import json, math, os, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-FORMS = ["kf16", "g16", "head", "g32", "g8", "chan"]
+FORMS = ["q8_0", "kf16", "g16", "head", "g32", "g8", "chan"]
 
 
 def load_tool(name, *names):
@@ -46,12 +47,16 @@ def run(exe, args, form=None, logits=None):
         env["AIL_LLM_KV8"] = form
     extra = (kv(form) if form else []) + (["--logits", logits] if logits else [])
     p = subprocess.Popen([exe] + args + extra, stdout=out, stderr=err, env=env)
-    _, status, ru = os.wait4(p.pid, 0)
-    p.returncode = os.waitstatus_to_exitcode(status)
+    if hasattr(os, "wait4"):
+        _, status, ru = os.wait4(p.pid, 0)
+        p.returncode = os.waitstatus_to_exitcode(status)
+        rss = ru.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    else:
+        p.wait()  # Windows: no peak memory
+        rss = 0
     out.close()
     err.close()
     lines = open(os.path.join(work, "err")).read().splitlines()
-    rss = ru.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
     lg = [float(x) for x in open(logits).read().split()] if logits and p.returncode == 0 else None
     return p.returncode, lines, lg, rss
 
@@ -92,6 +97,14 @@ def stat(lines):
     return toks, pre, dec, kvb
 
 
+def vocab_of(exe, model, work):
+    """The vocabulary: config.json's, else (a .gguf file) the length of one run's logits."""
+    cfg = os.path.join(model, "config.json")
+    if os.path.isfile(cfg):
+        return json.load(open(cfg))["vocab_size"]
+    return len(must(exe, [model, "x", "-n", "1", "--quiet"], "f16", os.path.join(work, "v.logits"))[1])
+
+
 def exactness(exe, model, vocab, work, form, other):
     ids = " ".join(str((7919 * i + 13) % (vocab - 8)) for i in range(150))
     first = " ".join(ids.split()[:100])
@@ -117,7 +130,8 @@ def exactness(exe, model, vocab, work, form, other):
     gen = [model, "x", "--ids", ids, "-n", "80", "--quiet", "--no-lookup"]
     plain = ids_of(must(exe, gen, form)[0])
     half = list(plain)
-    half[40] = str((int(half[40]) + 1) % (vocab - 8))
+    at = min(40, len(half) // 2)
+    half[at] = str((int(half[at]) + 1) % (vocab - 8))
     drafted = ids_of(must(exe, gen + ["--draft", " ".join(half)], form)[0])
     same("half-wrong draft against plain decoding", plain, drafted)
     short = [model, "x", "--ids", ids, "-n", "4", "--quiet", "--load-cache", kvf]
@@ -161,7 +175,7 @@ def quality(exe, model, n, prompts, chat, forms):
 def long_text(n_chars):
     parts = []
     for d, _, files in sorted(os.walk(ROOT)):
-        if any(x in d for x in ("/.git", "/build", "/.ail-src", "/.venv")):
+        if any(x in d.replace(os.sep, "/") for x in ("/.git", "/build", "/.ail-src", "/.venv")):
             continue
         for f in sorted(files):
             if f.endswith((".ail", ".md", ".py")):
@@ -195,7 +209,7 @@ def long_runs(exe, model, sizes, n, work, forms):
 def main():
     args = sys.argv[1:]
     if not args:
-        sys.exit("usage: tools/kvcheck.py EXE [MODEL_DIR] [-n N] [--variants LIST] [--long 4096,16384]")
+        sys.exit("usage: tools/kvcheck.py EXE [MODEL_DIR|FILE.gguf] [-n N] [--variants LIST] [--long 4096,16384]")
     exe = args.pop(0)
     n, sizes, model, forms = 48, [], None, list(FORMS)
     while args:
@@ -211,7 +225,7 @@ def main():
                 sys.exit("kvcheck: unknown variants %s (known: %s)" % (",".join(bad), ",".join(FORMS)))
         else:
             model = a
-    work = os.path.join(ROOT, "build", "kvcheck")
+    work = os.path.join(ROOT, "build", "kvcheck", os.path.basename(os.path.normpath(model or "tiny")))
     os.makedirs(work, exist_ok=True)
     builtin = model is None
     if builtin:
@@ -219,7 +233,7 @@ def main():
         model = os.path.join(work, "model")
         vocab = tiny_model(model)
     else:
-        vocab = json.load(open(os.path.join(model, "config.json")))["vocab_size"]
+        vocab = vocab_of(exe, model, work)
     print("exactness of --kv i8, each form:")
     ok = True
     for i, form in enumerate(forms):

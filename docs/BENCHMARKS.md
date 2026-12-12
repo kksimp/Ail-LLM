@@ -8,7 +8,8 @@ speed, lower for load time and memory.
 
 - [At a glance](#at-a-glance)
 - [1.5B model](#15b-model): [against mlx-lm](#15b-against-mlx-lm-mlx-4-bit-file),
-  [against llama.cpp](#15b-against-llamacpp-q4_k_m-gguf-file), [ail-llm's CPU modes](#15b-ail-llms-cpu-modes)
+  [against llama.cpp](#15b-against-llamacpp-q4_k_m-gguf-file), [ail-llm's CPU modes](#15b-ail-llms-cpu-modes),
+  [long prompts, KV cache forms (cloud)](#15b-long-prompts-kv-cache-forms-cloud)
 - [7B model](#7b-model): [against mlx-lm](#7b-against-mlx-lm-mlx-4-bit-file),
   [against llama.cpp](#7b-against-llamacpp-q4_k_m-gguf-file)
 - [Where it is behind](#where-it-is-behind)
@@ -86,6 +87,22 @@ No other engine in this table: these are ail-llm's two CPU modes on both files.
 
 On the CPU ail-llm reads the weights in place from the mapped file, so the memory it owns
 stays under 100 MB on this model.
+
+### 1.5B, long prompts, KV cache forms (cloud)
+
+Not the M2: a cloud box with 4 x86-64 cores shared with other jobs (load average 3.5 to
+7.5), 2026-12-12, AIL 418e40c5, ail-llm's CPU exact mode, a prompt of this repository's
+sources then 32 tokens. Prompt / decode tok/s, then peak resident memory with the mapped
+weights. `--kv i8` is the `q8_0` form (its default for this model).
+
+| file, prompt | `--kv f16` (default) | `--kv i8` |
+|---|---|---|
+| MLX 4-bit, 3,920 tokens | 16.5 / 6.1, 1,296 MB | 15.8 / 5.3, 1,152 MB |
+| Q4_K_M GGUF, 3,920 tokens | 22.6 / 9.9, 1,420 MB | 16.8 / 4.3, 1,281 MB |
+| MLX 4-bit, 17,356 tokens | 16.4 / 4.7, 2,259 MB | 11.6 / 3.8, 1,699 MB |
+
+The cache itself: 113 MB against 60 MB at 3,920 positions, 499 MB against 265 MB at 17,356.
+Quality and the other forms: [USAGE.md](USAGE.md#an-8-bit-kv-cache-an-opt-in-mode---kv-i8).
 
 ## 7B model
 

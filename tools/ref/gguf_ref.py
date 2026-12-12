@@ -5,7 +5,9 @@ float32 as the format defines it, then the same forward pass in float64.
     gguf_ref.py FILE.gguf "ID ID ..." [N]
 
 The prompt is given as token ids (`ail-llm tokenize FILE.gguf PROMPT_FILE`);
-the output has ref.py's lines. Formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, MXFP4, IQ4_NL, IQ4_XS.
+the output has ref.py's lines. Formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, MXFP4, IQ4_NL, IQ4_XS,
+and (through gguf-py, llama.cpp's own Python package, MIT) IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
+IQ2_S, IQ3_XXS and IQ3_S.
 """
 import os
 import struct
@@ -17,9 +19,11 @@ from ref import Model
 import ssm_ref
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4"}
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4",
+         16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 21: "IQ3_S", 22: "IQ2_S", 29: "IQ1_M"}
 BLOCK = {"MXFP4": (32, 17), "IQ4_NL": (32, 18), "IQ4_XS": (256, 136), "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
-         "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176), "TQ1_0": (256, 54), "TQ2_0": (256, 66)}
+         "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176), "TQ1_0": (256, 54), "TQ2_0": (256, 66),
+         "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74), "IQ2_S": (256, 82), "IQ3_XXS": (256, 98), "IQ3_S": (256, 110), "IQ1_S": (256, 50), "IQ1_M": (256, 56)}
 
 
 def read_gguf(path):
@@ -144,6 +148,11 @@ def dequant(data, info):
         if kind == "Q5_0":
             return ((q - 16).astype(np.float32) * d).reshape(shape)
         return (q.astype(np.float32) * d + m).reshape(shape)
+    if kind.startswith("IQ") and kind not in ("IQ4_NL", "IQ4_XS"):
+        # The codebook formats, by gguf-py's dequantize (llama.cpp's own port of
+        # ggml's dequantize_row_iq*): an implementation apart from ail-llm's iq.ail.
+        from gguf import GGMLQuantizationType, quants
+        return quants.dequantize(raw, GGMLQuantizationType[kind]).astype(np.float32).reshape(shape)
     if kind == "TQ2_0":
         # ggml's dequantize_row_tq2_0: byte j + m of each half holds weights
         # j * 4 + 32 l + m in bit pairs l; the weight (q - 1) * d.
@@ -334,7 +343,8 @@ class GModel(Model):
             self.theta *= g("rope.scaling.alpha") ** (self.hd / (self.hd - 2))
         gemma = arch in ("gemma", "gemma2", "gemma3")
         # GLM 4 rotates pairs too, unless the file has M-RoPE sections (rows in NeoX order).
-        self.rope_norm = arch in ROPE_NORM or (arch == "glm4" and "glm4.rope.dimension_sections" not in meta)
+        self.rope_norm = arch in ROPE_NORM or (arch in ("glm4", "bailingmoe3")
+                                               and f"{arch}.rope.dimension_sections" not in meta)
         self.gelu = gemma or arch == "spark2_5"
         self.emb_scale = float(np.sqrt(self.dim)) if gemma or arch == "afmoe" else g("embedding_scale", 1.0)
         scale = g("attention.scale", 0.0)
@@ -582,8 +592,11 @@ class GModel(Model):
                                     for c in "qkv"])
                 L["gdn"] = {"kda": True, "q": get(f"{p}.attn_q.weight"), "k": get(f"{p}.attn_k.weight"),
                             "v": get(f"{p}.attn_v.weight"), "fa": get(f"{p}.ssm_f_a.weight"),
-                            "fb": get(f"{p}.ssm_f_b.weight"), "ga": get(f"{p}.ssm_g_a.weight"),
-                            "gb": get(f"{p}.ssm_g_b.weight"), "beta": get(f"{p}.ssm_beta.weight"),
+                            "fb": opt(f"{p}.ssm_f_b.weight"), "ga": get(f"{p}.ssm_g_a.weight"),
+                            "gb": opt(f"{p}.ssm_g_b.weight"), "beta": get(f"{p}.ssm_beta.weight"),
+                            # Ling 3's safe gate: lb * sigmoid((f + dt) * A), lb < 0.
+                            "lb": 0.0 if meta.get(f"{arch}.kda.safe_gate", 1) == 0
+                            else float(g("kda.gate_lower_bound", 0.0)),
                             "out": get(f"{p}.attn_output.weight"), "w": w,
                             "dt": opt(f"{p}.ssm_dt.bias"), "a": opt(f"{p}.ssm_a").reshape(-1),
                             "norm": opt(f"{p}.ssm_norm.weight"), "tiled": False,
@@ -933,10 +946,13 @@ class GModel(Model):
         if kda:
             # Kimi Linear: g = softplus(f_b(f_a(h)) + dt) * A a key feature, beta = sigmoid(ssm_beta(h)).
             mixed = np.concatenate([G["q"] @ h, G["k"] @ h, G["v"] @ h])
-            z = G["gb"] @ (G["ga"] @ h)
-            x = G["fb"] @ (G["fa"] @ h) + G["dt"]
-            gate = (np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))).reshape(nv, hk)
-                    * G["a"][:, None])
+            z = G["ga"] @ h if G["gb"] is None else G["gb"] @ (G["ga"] @ h)
+            x = (G["fa"] @ h if G["fb"] is None else G["fb"] @ (G["fa"] @ h)) + G["dt"]
+            if G["lb"] != 0.0:
+                gate = G["lb"] / (1.0 + np.exp(-x.reshape(nv, hk) * G["a"][:, None]))
+            else:
+                gate = (np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0)))).reshape(nv, hk)
+                        * G["a"][:, None])
             beta = 1.0 / (1.0 + np.exp(-(G["beta"] @ h)))
         elif G["tiled"]:
             # Qwen 3.5 (ssm_beta_alpha): every head's b, then every head's a.
@@ -1117,6 +1133,9 @@ def main():
     elif arch == "hrm_text":
         from hrm_ref import HrmModel
         m = HrmModel(path)
+    elif arch == "zaya1":
+        from zaya_ref import ZayaModel
+        m = ZayaModel(path)
     elif arch == "limite":
         from limite_ref import LimModel
         m = LimModel(path)

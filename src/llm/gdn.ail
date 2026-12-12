@@ -13,11 +13,15 @@
 #
 # The state beside the KV cache is `Cache.gdn`, one `GdnState` a layer: the
 # `qkv` of every position (the convolution's inputs), `g` and `beta` of
-# every position, the state after `st.n` positions, and copies of it every
-# `GDN_CK` positions. `truncate` cuts the histories and goes back to the
-# last copy at or before the cut; the next token first replays the
-# positions from there (`gdn_catch_up`), so prompt reuse and rewinding work
-# as for the KV cache, with the same numbers as a run that never rewound.
+# every position, the state after `st.n` positions, and copies of it at
+# multiples of `GDN_CK` positions, thinned as they age as the state-space
+# marks are (`gdn_keep`): about log2(n) copies, not one every `GDN_CK`
+# positions (a copy is the whole state, 2 MB a layer in Qwen3.5 0.8B).
+# `truncate` cuts the histories and goes back to the last copy at or before
+# the cut; the next token first replays the positions from there
+# (`gdn_catch_up`), at most about twice as many as were cut, so prompt reuse
+# and rewinding work as for the KV cache, with the same numbers as a run that
+# never rewound.
 # Cache files (kvfile.ail) hold all of it (format 2, kvstate.ail).
 #
 # Kimi Linear's delta attention (KDA, llama.cpp's `kimi-linear` graph) is the
@@ -32,10 +36,16 @@
 ## KDA's projections (`Gdn.kda`).
 pub struct Kda
     fa QLin
-    fb QLin
+    ## `ssm_f_b` and `ssm_g_b` after `fa` and `ga` (Kimi Linear's low-rank
+    ## gates); `none` where the file has one full matrix (Ling 3's).
+    fb QLin?
     ga QLin
-    gb QLin
+    gb QLin?
     beta QLin
+    ## The safe gate's lower bound (`kda.gate_lower_bound`): each decay is
+    ## `lb * sigmoid((f + dt) * a)` (Ling 3); 0 for Kimi Linear's
+    ## `softplus(f + dt) * a`.
+    lb float = 0.0
 
 pub struct Gdn
     ## The convolution's taps, `dc` a channel (`conv` channels: queries, keys,
@@ -74,14 +84,15 @@ pub struct GdnState
     ## the heads advance on the pool, `gdn_heads`).
     s List[List[float]]
     n int
-    ## `ck[i]`: the state after `(ck0 + i + 1) * GDN_CK` positions (a prefix
-    ## file keeps only the last copy, kvstate.ail).
+    ## `ck[i]`: the state after `ckp[i]` positions, a multiple of `GDN_CK`,
+    ## oldest first (`gdn_keep`; a prefix file keeps only the last copy,
+    ## kvstate.ail).
     ck List[List[List[float]]]
     ## The numbers a position of `hist` and of `gb`; 0 for a layer without
     ## a gated delta net.
     w int
     nv2 int
-    ck0 int = 0
+    ckp List[int] = []
 
 ## Positions between the copies of a state (`GdnState.ck`).
 GDN_CK := 32
@@ -130,7 +141,7 @@ fn gdn_copy(st ref GdnState) ref GdnState
         ck: st.ck,
         w: st.w,
         nv2: st.nv2,
-        ck0: st.ck0,
+        ckp: st.ckp,
     )
 
 ## The gates a position: one a value head, KDA's one a key feature of each.
@@ -148,13 +159,42 @@ fn gdn_truncate(mut c Cache, n int)
             st.hist = st.hist[0..n * st.w]
             st.gb = st.gb[0..n * st.nv2]
         if st.n > n
-            st.ck = st.ck[0..(n / GDN_CK - st.ck0).max(0).min(st.ck.len())]
+            while not st.ckp.is_empty() and st.ckp[st.ckp.len() - 1] > n
+                _p := st.ckp.pop()
+                _c := st.ck.pop()
             if st.ck.is_empty()
                 st.s = [[0.0 for _i in 0..r.len()] for r in st.s]
-                st.ck0 = 0
+                st.n = 0
             else
                 st.s = st.ck[st.ck.len() - 1]
-            st.n = (st.ck0 + st.ck.len()) * GDN_CK
+                st.n = st.ckp[st.ckp.len() - 1]
+
+## Keeps `s` as the state after `pos` positions among the copies of `st`,
+## then thins them as `ssm_mark` thins the state-space marks: of the copies
+## `d` positions back, one for each `d` from 2^k to 2^(k+1) - 1, the oldest.
+## A cut to any `n` then replays at most about twice as many positions as it
+## takes back (plus `GDN_CK`), from about log2(pos / GDN_CK) copies.
+fn gdn_keep(st ref GdnState, s List[List[float]], pos int)
+    st.ck.push(s)
+    st.ckp.push(pos)
+    mut drop := List[int]()
+    mut last := -2
+    for i in 0..st.ckp.len()
+        b := log2_floor(pos - st.ckp[i])
+        if b == last
+            drop.push(i)
+        else
+            last = b
+    mut j := drop.len()
+    while j > 0
+        j -= 1
+        _c := st.ck.remove_at(drop[j])
+        _p := st.ckp.remove_at(drop[j])
+
+## Whether `st` keeps a copy after `n` positions (a multiple of `GDN_CK`
+## past every copy it has).
+fn gdn_copy_due(st ref GdnState, n int) bool
+    n % GDN_CK == 0 and (st.ckp.is_empty() or st.ckp[st.ckp.len() - 1] < n)
 
 ## SiLU.
 fn silu1(x float) float
@@ -224,8 +264,8 @@ fn gdn_advance(g Gdn, st ref GdnState, t int, eps float) List[float]
     betas := st.gb[at + ng..at + ng + g.nv]
     outs := gdn_heads(g, mut st.s, qs, ks, c, gks, betas, scale)
     st.n = t + 1
-    if st.n % GDN_CK == 0 and st.ck0 + st.ck.len() < st.n / GDN_CK
-        st.ck.push(st.s)
+    if gdn_copy_due(st, st.n)
+        gdn_keep(st, st.s, st.n)
     outs
 
 ## Every value head of `gdn_advance` (`gdn_head`), the heads on the pool:
@@ -332,7 +372,11 @@ fn gdn_push(g Gdn, p List[List[float]], st ref GdnState) int
     kda := g.kda != none
     if kda
         ng := g.nv * g.hk
-        gs = [softplus1(ba[c] + g.dt[c]) * g.a[c / g.hk] for c in 0..ng]
+        lb := if kd := g.kda then kd.lb else 0.0
+        gs = if lb != 0.0 then [
+            lb / (1.0 + (-(ba[c] + g.dt[c]) * g.a[c / g.hk]).exp())
+            for c in 0..ng
+        ] else [softplus1(ba[c] + g.dt[c]) * g.a[c / g.hk] for c in 0..ng]
         bs = [1.0 / (1.0 + (-ba[ng + h]).exp()) for h in 0..g.nv]
     for h in 0..(if kda then 0 else g.nv)
         gi := h / r
@@ -383,15 +427,12 @@ fn gdn_run(g Gdn, ps List[List[List[float]]], st ref GdnState, eps float) List[L
     qs := [[l2n(c[h * g.hk..(h + 1) * g.hk], eps) for h in 0..g.nk] for c in cs]
     ks := [[l2n(c[kd + h * g.hk..kd + (h + 1) * g.hk], eps) for h in 0..g.nk] for c in cs]
     ges := [[st.gb[(t0 + t) * (ng + g.nv) + x].exp() for x in 0..ng] for t in 0..nt]
-    # The copies the run makes: after the positions `GDN_CK` divides, while
-    # `ck` has fewer than that many.
+    # The copies the run makes: after the positions `GDN_CK` divides past
+    # every copy kept (`gdn_copy_due`).
     mut cks := List[int]()
-    mut have := st.ck0 + st.ck.len()
     for t in 0..nt
-        n := t0 + t + 1
-        if n % GDN_CK == 0 and have < n / GDN_CK
+        if gdn_copy_due(st, t0 + t + 1)
             cks.push(t)
-            have += 1
     r := g.nv / g.nk
     heads := [
         gdn_run_head(
@@ -411,7 +452,7 @@ fn gdn_run(g Gdn, ps List[List[List[float]]], st ref GdnState, eps float) List[L
     ]
     st.s = [hd.s for hd in heads]
     for i in 0..cks.len()
-        st.ck.push([hd.ck[i] for hd in heads])
+        gdn_keep(st, [hd.ck[i] for hd in heads], t0 + cks[i] + 1)
     st.n = t0 + nt
     [gdn_gate_out(g, [hd.o[t] for hd in heads].flatten(), ps[t][1], eps) for t in 0..nt]
 
@@ -488,9 +529,10 @@ fn gdn_run_head(
 ## `ssm_beta(h)`.
 fn kda_p(m Model, kd Kda, qkv List[List[float]], h List[float]) List[List[float]]
     first := matvecs(m.d, [kd.fa, kd.ga, kd.beta], m.bf, h)
-    mut ba := matvec(m.d, kd.fb, m.bf, first[0])
+    mut ba := if fb := kd.fb then matvec(m.d, fb, m.bf, first[0]) else first[0]
     ba.extend(first[2])
-    [qkv.flatten(), matvec(m.d, kd.gb, m.bf, first[1]), ba]
+    z := if gb := kd.gb then matvec(m.d, gb, m.bf, first[1]) else first[1]
+    [qkv.flatten(), z, ba]
 
 ## The layer of a recurrent layer `l` for one token (`layer_fwd`'s place):
 ## its mixer, then the MLP as every layer has it.
@@ -631,10 +673,17 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
         hv: hk,
         kda: Kda(
             fa: glin(d, g, "{p}.ssm_f_a")?,
-            fb: glin(d, g, "{p}.ssm_f_b")?,
+            fb: if g.tensors.contains("{p}.ssm_f_b.weight") then glin(d, g, "{p}.ssm_f_b")? else none,
             ga: glin(d, g, "{p}.ssm_g_a")?,
-            gb: glin(d, g, "{p}.ssm_g_b")?,
+            gb: if g.tensors.contains("{p}.ssm_g_b.weight") then glin(d, g, "{p}.ssm_g_b")? else none,
             beta: glin(d, g, "{p}.ssm_beta")?,
+            # A file with a lower bound and no `safe_gate` of 0 gates safely, as
+            # llama.cpp's Ling 3 loader assumes.
+            lb: if meta_float(g, "{arch}.kda.safe_gate", 1.0) == 0.0 then 0.0 else meta_float(
+                g,
+                "{arch}.kda.gate_lower_bound",
+                0.0,
+            ),
         ),
     )
 
@@ -699,12 +748,23 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
     for cut in [69, 50, 20]
         mut d := sealed(c)
         d.gdn[0].ck = [c.gdn[0].ck[1]]
-        d.gdn[0].ck0 = 1
+        d.gdn[0].ckp = [64]
         truncate(mut d, cut)
         for t in cut..70
             assert_eq(gdn_token(g, inp(t), d.gdn[0], 0.000001), want[t])
             d.pos += 1
-        assert_eq(d.gdn[0].ck0 + d.gdn[0].ck.len(), 2)
+        assert_eq(d.gdn[0].ckp[d.gdn[0].ckp.len() - 1], 64)
+    # Thinned copies (`gdn_keep`): one a power-of-two span back, and a cut
+    # between them replays from the one before it to the same numbers.
+    for t in 70..300
+        want.push(gdn_token(g, inp(t), c.gdn[0], 0.000001))
+        c.pos += 1
+    assert_eq(c.gdn[0].ckp, [32, 160, 224, 256, 288])
+    for cut in [250, 100, 33]
+        truncate(mut c, cut)
+        for t in cut..300
+            assert_eq(gdn_token(g, inp(t), c.gdn[0], 0.000001), want[t])
+            c.pos += 1
 
 ## KDA with every key feature of a head given its head's gate input is the
 ## gated delta net with one gate a head: the same states, token after token.
