@@ -305,7 +305,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4, "mimo2": 0, "step35": 0, "cohere2moe": 4}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4, "mimo2": 0, "step35": 0, "dots3note": 0, "cohere2moe": 4}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "cohere2moe", "plamo"}
@@ -359,6 +359,9 @@ class GModel(Model):
         self.dim = g("embedding_length")
         h0 = next((h for h in self.nh_l if h), 0)  # a state-space layer has no heads (ssm_ref.py)
         self.hd = g("attention.key_length", self.dim // h0 if h0 else 0)
+        if g("attention.kv_lora_rank_swa") is not None:
+            # dots.llm3: each layer's latent attention rows padded with zeros to the widest.
+            self.hd = max(self.hd, g("attention.key_length_swa", self.hd))
         self.eps = g("attention.layer_norm_rms_epsilon", g("attention.layer_norm_epsilon", 1e-6))
         # Cohere 2 MoE: LayerNorms where the file gives no RMS epsilon.
         self.ln = arch in LN_ARCHS or (arch == "cohere2moe" and g("attention.layer_norm_rms_epsilon") is None)
@@ -615,6 +618,13 @@ class GModel(Model):
                 M = {"rank": g("attention.kv_lora_rank"), "rope": rl, "pad": self.n_rot - rl,
                      "src": srcs[i], "vd": g("attention.value_length", self.dim // self.n_heads)}
                 M["ss"], M["sb"] = opt(f"{p}.attn_ssmax.weight"), opt(f"{p}.attn_ssmax.bias")
+                # dots.llm3: the window layers' own latent, heads and key head (*_swa keys), the
+                # rotated key RMS-normed, scores over each layer's own key head.
+                own = g("attention.kv_lora_rank_swa") is not None
+                sw = "_swa" if own and self.swa[i] else ""
+                M["nh"], M["kn"], M["own"], M["sw"] = self.nh_l[i], opt(f"{p}.attn_k_norm.weight"), own, sw
+                if sw:
+                    M["rank"] = g("attention.kv_lora_rank_swa")
                 if f"{p}.attn_q_a.weight" in t:
                     M["q"] = [get(f"{p}.attn_q_a.weight"), get(f"{p}.attn_q_b.weight")]
                     M["qn"] = opt(f"{p}.attn_q_a_norm.weight")
@@ -626,19 +636,21 @@ class GModel(Model):
                     # The absorbed form: per-head k_b (rank x nope) and v_b (vd x rank).
                     M["k_b"] = get(f"{p}.attn_k_b.weight").astype(np.float64)
                     M["v_b"] = get(f"{p}.attn_v_b.weight").astype(np.float64)
-                    M["hk"] = g("attention.key_length_mla")
-                    M["vd"] = g("attention.value_length_mla")
+                    M["hk"] = g("attention.key_length_mla" + M["sw"])
+                    M["vd"] = g("attention.value_length_mla" + M["sw"])
+                    if M["own"]:
+                        M["sc"] = 1.0 / np.sqrt(M["hk"])
                 else:
                     M["kv_b"] = get(f"{p}.attn_kv_b.weight")
                 # DeepSeek 3.2 / GLM 5's lightning indexer (dsa.ail): its own on the layers whose
                 # attention.indexer.types entry is true, else the earlier layer's pick.
                 top_k = g("attention.indexer.top_k", 0)
-                if top_k and arch in ("deepseek32", "glm-dsa", "mistral-large4"):
+                if top_k and arch in ("deepseek32", "glm-dsa", "mistral-large4", "dots3note"):
                     types = g("attention.indexer.types", None)
                     if types is None:
                         long = arch == "glm-dsa" and g("context_length", 0) >= 1048576  # GLM 5.2's default
                         types = [i < 2 or (i < 78 and (i - 2) % 4 == 0) if long else True for i in range(self.n_layers)]
-                    eps = {"deepseek32": 1e-6, "glm-dsa": 0.0}.get(arch, g("attention.layer_norm_epsilon", 1e-5))
+                    eps = {"deepseek32": 1e-6, "dots3note": 1e-6, "glm-dsa": 0.0}.get(arch, g("attention.layer_norm_epsilon", 1e-5))
                     self.dsa = {"top_k": top_k, "nih": g("attention.indexer.head_count"),
                                 "eps": eps, "neox": arch not in ("glm-dsa", "mistral-large4")}
                     if types[i] and f"{p}.indexer.attn_q_b.weight" in t:
@@ -650,6 +662,7 @@ class GModel(Model):
                         for n in ("q_norm.weight", "q_norm.bias", "ssmax.weight", "ssmax.bias"):
                             M["dsa"][n] = opt(f"{p}.indexer.{n}")
                 L["mla"] = M
+                L["kn"] = None  # latent attention norms its rotated key itself (M["kn"])
             L["post2"] = post(f"blk.{i}.post_ffw_norm")
             if arch == "grok" and f"blk.{i}.layer_output_norm.weight" in t:
                 L["post2"] = get(f"blk.{i}.layer_output_norm.weight").astype(np.float64)
@@ -763,20 +776,22 @@ class GModel(Model):
         q = M["q"][0] @ h
         if len(M["q"]) == 2:
             q = M["q"][1] @ self.rms(q, M["qn"])
-        rank, rope, vd, nh, hk = M["rank"], M["rope"], M["vd"], self.n_heads, self.hd
+        rank, rope, vd, nh, hk = M["rank"], M["rope"], M["vd"], M.get("nh", self.n_heads), self.hd
         if "k_b" in M:
             # Absorbed: queries [rotated (or pad zeros), k_b @ nope part], one key [rotated
             # (or zeros), latent], the value the latent padded to the key's width.
             hq, pad = M["hk"], M["pad"]
             q = q.reshape(nh, hq)
             qa = np.stack([M["k_b"][hh] @ q[hh, :hq - rope] for hh in range(nh)])
-            q = np.concatenate([q[:, hq - rope:], np.zeros((nh, pad)), qa], axis=1)
+            tail = self.hd - (rope + pad + rank) if M.get("own") else 0
+            q = np.concatenate([q[:, hq - rope:], np.zeros((nh, pad)), qa, np.zeros((nh, tail))], axis=1)
             if M["kv_a"] is None:
                 return q.reshape(-1), None, None
             kva = M["kv_a"] @ h
             c = self.rms(kva[:rank], M["kvn"])
-            k = np.concatenate([kva[rank:rank + rope], np.zeros(pad), c]).reshape(1, -1)
-            v = np.concatenate([c, np.zeros(rope + pad)]).reshape(1, -1)
+            pe = kva[rank:rank + rope] if M.get("kn") is None else self.rms(kva[rank:rank + rope], M["kn"])
+            k = np.concatenate([pe, np.zeros(pad), c, np.zeros(tail)]).reshape(1, -1)
+            v = np.concatenate([c, np.zeros(rope + pad + tail)]).reshape(1, -1)
             return q.reshape(-1), k.reshape(-1), v
         kva = M["kv_a"] @ h
         nope = hk - rope
@@ -1326,7 +1341,7 @@ class GModel(Model):
                 K = np.stack(self.k[src])
                 V = np.stack(self.v[src])
                 start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
-                if getattr(self, "dsa", None) and L["mla"] is not None:
+                if getattr(self, "dsa", None) and L["mla"] is not None and not self.swa[i]:
                     sel = self.dsa_pick(L["mla"], h, pos, inv, self.rope_on[i])
                     if sel is not None:
                         K, V = K[sel], V[sel]
@@ -1336,7 +1351,7 @@ class GModel(Model):
                 out = np.empty((nh, V.shape[2]))
                 for hh in range(nh):
                     kv = hh // rep
-                    sc = K[start:, kv, :] @ q[hh] * self.scale
+                    sc = K[start:, kv, :] @ q[hh] * (self.scale if M is None or "sc" not in M else M["sc"])
                     if self.alibi:
                         sc = sc + self.slope(hh) * (np.arange(start, pos + 1) - pos)
                     if self.att_cap:
@@ -1348,7 +1363,7 @@ class GModel(Model):
                     out[hh] = sc @ V[start:, kv, :]
                 if L["mla"] is not None and "v_b" in L["mla"]:
                     M = L["mla"]
-                    out = np.stack([M["v_b"][hh] @ out[hh, :M["rank"]] for hh in range(self.n_heads)])
+                    out = np.stack([M["v_b"][hh] @ out[hh, :M["rank"]] for hh in range(nh)])
                 elif L["mla"] is not None:
                     out = out[:, :L["mla"]["vd"]]
                 if L["qgate"]:
@@ -1431,7 +1446,7 @@ def main():
     print("prompt_ids", " ".join(map(str, ids)))
     arch = read_gguf(path)[1]["general.architecture"]
     meta = read_gguf(path)[1]
-    two_widths = meta.get(f"{arch}.attention.key_length_swa", meta.get(f"{arch}.attention.key_length")) != meta.get(f"{arch}.attention.key_length")
+    two_widths = meta.get(f"{arch}.attention.key_length_swa", meta.get(f"{arch}.attention.key_length")) != meta.get(f"{arch}.attention.key_length") and f"{arch}.attention.kv_lora_rank_swa" not in meta
     if arch == "gemma3n":
         from gemma3n_ref import G3nModel
         m = G3nModel(path)

@@ -27,7 +27,7 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
             no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False, heads_arr=None,
             gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True, qk_full=False, parallel=False, grok=False,
-            gdn=0, qgate=False, sh_gate=False, arctic=False, dsa=None, large4=False)
+            gdn=0, qgate=False, sh_gate=False, arctic=False, dsa=None, large4=False, dots3=False)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -75,6 +75,17 @@ SPECS = {
                                   "rope.scaling.yarn_beta_slow": 1.0, "rope.scaling.yarn_log_multiplier": 0.0707,
                                   "attention.layer_norm_epsilon": 1e-5, "final_logit_softcapping": 30.0,
                                   "attention.rope_pattern": [True, False, False, True], "attention.kv_source_map": [0, 1, 1, 3]}),
+    # dots.llm3: absorbed latent attention whose window layers (1 and 2, window 3, their own
+    # rope base) have 2 heads, a latent of 48 and query heads of 24 + 8, the full layers 4
+    # heads, a latent of 32, heads of 16 + 8 and an indexer; the rotated key RMS-normed, a
+    # sigmoid gate a head before attn_output, sigmoid experts with a bias and a shared one.
+    "dots3note": dict(mla=True, dots3=True, probs_b=True, gating=2, norm=True, scale=1.0, rope=8,
+                      heads_arr=[4, 2, 2, 4], dsa=dict(nih=32, idim=64, top_k=4, types=[True, False, False, True]),
+                      extra={"attention.sliding_window": 3, "rope.freq_base_swa": 5000.0,
+                             "attention.sliding_window_pattern": [False, True, True, False],
+                             "attention.kv_lora_rank_swa": 48, "attention.key_length_swa": 56,
+                             "attention.value_length_swa": 48, "attention.key_length_mla_swa": 32,
+                             "attention.value_length_mla_swa": 16}),
     "dbrx": dict(lead=0, shared=0, ffn=32, qkv_fused=True, out_norm=True, extra={"attention.clamp_kqv": 8.0,
                                                                       "attention.layer_norm_epsilon": 1e-5}),
     # Every second layer's MLP a mixture; the fourth layer does not rotate.
@@ -308,6 +319,26 @@ def main():
             t(f"{p}.ssm_alpha.weight", gv, dim)
             t(f"{p}.ssm_norm.weight", gh, one=True)
             t(f"{p}.ssm_out.weight", dim, gv * gh)
+        elif s["dots3"]:
+            sw = s["extra"]["attention.sliding_window_pattern"][i]
+            rank = s["extra"]["attention.kv_lora_rank_swa"] if sw else kv_rank
+            hk = s["extra"]["attention.key_length_mla_swa"] if sw else nope + rope
+            t(f"{p}.attn_q_a.weight", q_rank, dim)
+            t(f"{p}.attn_q_a_norm.weight", q_rank, one=True)
+            t(f"{p}.attn_q_b.weight", nhi * hk, q_rank)
+            t(f"{p}.attn_kv_a_mqa.weight", rank + rope, dim)
+            t(f"{p}.attn_kv_a_norm.weight", rank, one=True)
+            t(f"{p}.attn_k_norm.weight", rope, one=True)
+            t(f"{p}.attn_k_b.weight", nhi, rank, hk - rope)
+            t(f"{p}.attn_v_b.weight", nhi, hd, rank)
+            t(f"{p}.attn_gate.weight", nhi, dim, sd=0.5)
+            x = s["dsa"]
+            if x["types"][i]:
+                t(f"{p}.indexer.attn_q_b.weight", x["nih"] * x["idim"], q_rank)
+                t(f"{p}.indexer.attn_k.weight", x["idim"], dim)
+                t(f"{p}.indexer.k_norm.weight", x["idim"], one=True)
+                t(f"{p}.indexer.k_norm.bias", x["idim"], sd=0.1)
+                t(f"{p}.indexer.proj.weight", x["nih"], dim)
         elif s["large4"]:
             rl = rope if s["extra"]["attention.rope_pattern"][i] else 0
             t(f"{p}.attn_q.weight", nh * (nope + rope), dim)
