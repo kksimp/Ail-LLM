@@ -32,7 +32,8 @@
 # A position's row of `Cache.conv` (`ds41_row`) holds its key, its
 # compressor outputs and gates (as llama.cpp's float state), the compressed
 # key and indexer key of the block it completes, then its token. Keys keep
-# the cache's precision. A token runs alone (`ds41_step`).
+# the cache's precision. A token runs alone in `ds41_step`; a pass's
+# tokens together in `ds41_steps`, the same numbers.
 
 pub struct Ds41En
     ## The layer's place in `ple.layers`.
@@ -274,14 +275,43 @@ fn ds41_pick(
     li int,
     mut cand List[int],
 ) List[int]
-    dk := d.ihd
     qb := dl.iqb else unreachable("deepseek41: an indexer without a query")
     pj := dl.ip else unreachable("deepseek41: an indexer without weights")
-    mut iq := matvec(m.d, qb, m.bf, qr)
+    ds41_pick_of(
+        d,
+        matvec(m.d, qb, m.bf, qr),
+        matvec(m.d, pj, m.bf, h),
+        sh,
+        w,
+        hd,
+        r,
+        nb,
+        pos,
+        li,
+        mut cand,
+    )
+
+## `ds41_pick` after its products: the indexer's query `iq0` (before its
+## turn) and weights `iw0` (before their scale).
+fn ds41_pick_of(
+    d Ds41,
+    iq0 List[float],
+    iw0 List[float],
+    sh ref ConvHist,
+    w int,
+    hd int,
+    r int,
+    nb int,
+    pos int,
+    li int,
+    mut cand List[int],
+) List[int]
+    dk := d.ihd
+    mut iq := iq0
     cs, sn := ds4_angles(d.inv_comp, pos)
     rope_pairs(mut iq, d.nih, dk, d.rd, cs, sn, dk - d.rd)
     s := 1.0 / (d.nih * dk).to_float().sqrt()
-    iw := [x * s for x in matvec(m.d, pj, m.bf, h)]
+    iw := [x * s for x in iw0]
     mut keys := List[float]()
     for j in 0..nb
         b := ((j + 1) * r - 1) * w + 4 * hd
@@ -322,13 +352,21 @@ fn ds41_engram(
 ) List[List[float]]
     hd := m.cfg.hd
     w := ds41_row(d, hd)
+    ids := [
+        if s == 0 then tok elif pos - s >= 0 then hc.v[(pos - s) * w + w - 1].to_int() else -1
+        for s in 0..d.ngram
+    ]
+    ds41_engram_of(m, d, en, xs, matvec(m.d, en.kv, m.bf, ds41_gram(m, d, en, ids)))
+
+## Engram's table rows (`ds41_engram`'s) of the token and the ones before
+## it, `ids` (-1 for none), the pad from the first missing or unmapped one
+## on.
+fn ds41_gram(m Model, d Ds41, en Ds41En, ids List[int]) List[float]
     ng := d.ngram
-    # The token's and the earlier ids, the pad from the first missing one
-    # on.
     mut toks := List[int]()
     mut blocked := false
     for s in 0..ng
-        t := if s == 0 then tok elif pos - s >= 0 then hc.v[(pos - s) * w + w - 1].to_int() else -1
+        t := ids[s]
         cid := if t >= 0 and t < d.tmap.len() then d.tmap[t] else -1
         blocked = blocked or cid < 0
         toks.push(if blocked then d.pad else cid)
@@ -345,10 +383,19 @@ fn ds41_engram(
             col := (o - 1) * nh + hh
             rw := (rolling % d.sizes[cb + col].to_u64()).to_int() + d.offs[cb + col]
             cat.extend(dequant_row(m.d, tab, m.bf, rw))
+    cat
+
+## The streams `xs` after Engram `en` (`ds41_engram`'s) from its product `kv`.
+fn ds41_engram_of(
+    m Model,
+    d Ds41,
+    en Ds41En,
+    xs List[List[float]],
+    kv List[float],
+) List[List[float]]
     dim := m.cfg.dim
     eps := m.cfg.eps
     hcn := xs.len()
-    kv := matvec(m.d, en.kv, m.bf, cat)
     rd := 1.0 / dim.to_float().sqrt()
     mut out := List[List[float]]()
     for hh in 0..hcn
@@ -506,3 +553,201 @@ fn gload_ds41(d bytes, g Gguf, arch str, n_layers int, hd int, n_rot int) Ds41 !
     out.pad = if pid >= 0 and pid < out.tmap.len() then out.tmap[pid] else -1
     out.tab = glin(d, g, "per_layer_token_embd")?
     out
+
+## `ds41_step` of each of `toks` (from `c.pos`) in one pass, the same
+## numbers: a layer's products once for all the tokens (`matvecs_k`), then
+## each token's row, blocks, pick and attention in order; what the final
+## norm reads of each token.
+fn ds41_steps(m Model, d Ds41, mut c Cache, toks List[int]) List[List[float]]
+    cfg := m.cfg
+    eps := cfg.eps
+    dim := cfg.dim
+    hd := cfg.hd
+    g5 := d.hc
+    nt := toks.len()
+    p0 := c.pos
+    w := ds41_row(d, hd)
+    mut xss := List[List[List[float]]]()
+    for t in 0..nt
+        e := embed_row(m, toks[t])
+        xss.push([e for _s in 0..g5.hc])
+    mut pres := List[List[float]]()
+    mut picks := [[List[int]() for _l in 0..cfg.n_layers] for _t in 0..nt]
+    mut cands := [List[int]() for _t in 0..nt]
+    mut no := List[int]()
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        gl := g5.layers[li]
+        dl := d.layers[li]
+        if en := dl.en
+            # The ids before each token: the pass's own, then the history's.
+            hc := c.conv[li]
+            mut cats := List[List[float]]()
+            for t in 0..nt
+                pos := p0 + t
+                ids := [
+                    if s
+                        <= t then toks[t - s] elif pos - s
+                        >= 0 then hc.v[(pos - s) * w + w - 1].to_int() else -1
+                    for s in 0..d.ngram
+                ]
+                cats.push(ds41_gram(m, d, en, ids))
+            kvs := matvecs_k(m.d, [en.kv], m.bf, cats)[0]
+            xss = [ds41_engram_of(m, d, en, xss[t], kvs[t]) par for t in 0..nt]
+        apres, posts, mixes := g5_mix_k(m, g5, gl.afn, gl.ab, gl.asc, xss)
+        curs := [
+            if pres.is_empty() then xss[t][0] else g5_read(xss[t], pres[t], dim) par
+            for t in 0..nt
+        ]
+        hs := [rms(x, l.ln1, eps) par for x in curs]
+        atts := ds41_att_k(m, d, dl, l, hs, mut c, toks, li, mut picks, mut cands)
+        xss = [g5_post(atts[t], xss[t], posts[t], mixes[t]) par for t in 0..nt]
+        fpres, posts2, mixes2 := g5_mix_k(m, g5, gl.ffn, gl.fb, gl.fsc, xss)
+        pres = fpres
+        h2s := [rms(g5_read(xss[t], apres[t], dim), l.ln2, eps) par for t in 0..nt]
+        fs := mlp_tokens(m, l, h2s, h2s, mut no)
+        xss = [g5_post(fs[t], xss[t], posts2[t], mixes2[t]) par for t in 0..nt]
+    c.pos += nt
+    [if pres.is_empty() then xss[t][0] else g5_read(xss[t], pres[t], dim) par for t in 0..nt]
+
+## `ds41_att` of a pass's tokens `toks` (normed inputs `hs` from `c.pos`,
+## not yet moved): the products once for all of them, then each token in
+## order: its row joins the layer's history, its block completes, its pick
+## (in `picks[t]`, the candidate blocks in `cands[t]`), its heads.
+fn ds41_att_k(
+    m Model,
+    d Ds41,
+    dl Ds41Layer,
+    l Layer,
+    hs List[List[float]],
+    mut c Cache,
+    toks List[int],
+    li int,
+    mut picks List[List[List[int]]],
+    mut cands List[List[int]],
+) List[List[float]]
+    cfg := m.cfg
+    nh := cfg.n_heads
+    hd := cfg.hd
+    eps := cfg.eps
+    rd := d.rd
+    w := ds41_row(d, hd)
+    r := dl.ratio
+    nt := hs.len()
+    p0 := c.pos
+    f16 := c.f16
+    inv := if r > 0 then d.inv_comp else d.inv_main
+    mut css := List[List[float]]()
+    mut sns := List[List[float]]()
+    for t in 0..nt
+        cs, sn := ds4_angles(inv, p0 + t)
+        css.push(cs)
+        sns.push(sn)
+    # Every product of the inputs at once: the query latent, the key, the
+    # compressor's outputs and gates, the indexer's weights.
+    mut ms := [dl.qa, dl.kv]
+    if ck := dl.ckv
+        ms.push(ck)
+        if gt := dl.cg
+            ms.push(gt)
+    if pj := dl.ip
+        ms.push(pj)
+    ps := matvecs_k(m.d, ms, m.bf, hs)
+    qrs := [rms(x, dl.qan, eps) par for x in ps[0]]
+    mut qms := [dl.qb]
+    if qb := dl.iqb
+        qms.push(qb)
+    qps := matvecs_k(m.d, qms, m.bf, qrs)
+    qs := [ds41_q(qps[0][t], nh, hd, rd, css[t], sns[t]) par for t in 0..nt]
+    nc := if dl.ckv == none then 0 elif dl.cg == none then 1 else 2
+    rows := [
+        ds41_row_of(d, ps, nc, t, hd, eps, dl, css[t], sns[t], f16, toks[t]) par
+        for t in 0..nt
+    ]
+    iws := if dl.ip != none then ps[ps.len() - 1] else List[List[float]]()
+    hc := c.conv[li]
+    si := if dl.src >= 0 then dl.src else li
+    sh := c.conv[si]
+    sc := 1.0 / hd.to_float().sqrt()
+    mut outs := List[List[float]]()
+    for t in 0..nt
+        pos := p0 + t
+        hc.v.extend(rows[t])
+        if dl.ckv != none and (pos + 1) % r == 0
+            ds41_block(m, d, dl, hc, w, hd, r, pos, f16, eps)
+        mut ks := List[float]()
+        for u in (pos + 1 - d.win).max(0)..pos + 1
+            ks.extend(hc.v[u * w..u * w + hd])
+        if r > 0
+            nb := (pos + 1) / r
+            if nb > 0
+                if dl.tsrc == li
+                    picks[t][li] = ds41_pick_of(
+                        d,
+                        qps[1][t],
+                        iws[t],
+                        sh,
+                        w,
+                        hd,
+                        r,
+                        nb,
+                        pos,
+                        li,
+                        mut cands[t],
+                    )
+                for j in picks[t][dl.tsrc]
+                    b := ((j + 1) * r - 1) * w + 3 * hd
+                    ks.extend(sh.v[b..b + hd])
+        n := ks.len() / hd
+        q := qs[t]
+        mut out := [
+            ds4_head(
+                q[hh * hd..(hh + 1) * hd],
+                ks,
+                n,
+                hd,
+                sc,
+                if l.sinks.is_empty() then -(1.0 / 0.0) else l.sinks[hh],
+            ) par
+            for hh in 0..nh
+        ].flatten()
+        rope_pairs(mut out, nh, hd, rd, css[t], [-x for x in sns[t]], hd - rd)
+        outs.push(out)
+    out_groups_k(m, dl.oa, dl.oa_dt, dl.ob, d.groups, d.orank, outs)
+
+## A token's queries (`ds41_att`'s) from their product `q0`, turned.
+fn ds41_q(q0 List[float], nh int, hd int, rd int, cs List[float], sn List[float]) List[float]
+    mut q := q0
+    rope_pairs(mut q, nh, hd, rd, cs, sn, hd - rd)
+    q
+
+## Token `t`'s row (`ds41_att`'s) from the pass's products `ps` (query
+## latent, key, then `nc` compressor products): key, compressor rows, a
+## compressed row's place, token.
+fn ds41_row_of(
+    d Ds41,
+    ps List[List[List[float]]],
+    nc int,
+    t int,
+    hd int,
+    eps float,
+    dl Ds41Layer,
+    cs List[float],
+    sn List[float],
+    f16 bool,
+    tok int,
+) List[float]
+    mut k := rms(ps[1][t], dl.kvn, eps)
+    rope_pairs(mut k, 1, hd, d.rd, cs, sn, hd - d.rd)
+    mut row := if f16 then f16_vals(k, 0, hd) else k
+    if nc > 0
+        row.extend(ps[2][t])
+        if nc == 2
+            row.extend(ps[3][t])
+        else
+            row.extend([0.0 for _i in 0..hd])
+    else
+        row.extend([0.0 for _i in 0..2 * hd])
+    row.extend([0.0 for _i in 0..hd + d.ihd])
+    row.push(tok.to_float())
+    row

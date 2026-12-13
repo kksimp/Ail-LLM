@@ -49,7 +49,8 @@
 # and write weights `sigmoid` and `magnitude * sigmoid`, and the MLPs and
 # experts SiTU (kimik3.ail).
 #
-# A token runs alone (`g5_step`).
+# A token runs alone in `g5_step`; a pass's tokens together in `g5_steps`,
+# the same numbers.
 
 pub struct G5Layer
     ## The attention's and the MLP's stream maps (`hc_attn_fn`, `_base`,
@@ -403,10 +404,23 @@ fn g5_rows(
     f16 bool,
     pos int,
 )
-    w := d.idim
     ks := matvecs(m.d, [ix.k, pg], m.bf, h)
-    key := layer_norm(ks[0], ix.kn, ix.knb, d.eps)
-    gate := ks[1]
+    g5_rows_of(g5, d, ix, ape, ks[0], ks[1], hc, f16, pos)
+
+## `g5_rows` after its products: the indexer key `k0` and pool gate `gate`.
+fn g5_rows_of(
+    g5 G5,
+    d Dsa,
+    ix DsaLayer,
+    ape List[float],
+    k0 List[float],
+    gate List[float],
+    hc ref ConvHist,
+    f16 bool,
+    pos int,
+)
+    w := d.idim
+    key := layer_norm(k0, ix.kn, ix.knb, d.eps)
     hc.v.extend(if f16 then f16_vals(key, 0, w) else key)
     hc.v.extend(if f16 then f16_vals(gate, 0, w) else gate)
     hc.v.extend([0.0 for _i in 0..w])
@@ -440,6 +454,14 @@ fn g5_pick(
     rows List[float],
     pos int,
 ) List[int]
+    nv := (pos + 1) / g5.kpool
+    if nv == 0
+        return g5_pick_of(g5, d, [], [], rows, pos)
+    g5_pick_of(g5, d, matvec(m.d, ix.qb, m.bf, qr), matvec(m.d, ix.proj, m.bf, h), rows, pos)
+
+## `g5_pick` after its products: the indexer's queries `iq` and weights
+## `iw0` (before their scale), unread where no pool is complete.
+fn g5_pick_of(g5 G5, d Dsa, iq List[float], iw0 List[float], rows List[float], pos int) List[int]
     w := d.idim
     kp := g5.kpool
     nv := (pos + 1) / kp
@@ -449,9 +471,8 @@ fn g5_pick(
         for j in 0..nv
             at := (j * kp + kp - 1) * 3 * w + 2 * w
             keys.extend(rows[at..at + w])
-        iq := matvec(m.d, ix.qb, m.bf, qr)
         s := 1.0 / (d.nih * w).to_float().sqrt()
-        iw := [x * s for x in matvec(m.d, ix.proj, m.bf, h)]
+        iw := [x * s for x in iw0]
         sc := [dsa_score(iq, iw, keys, j * w, w) par for j in 0..nv]
         for j in top_of(sc, d.top_k / kp)
             for t in j * kp..(j + 1) * kp
@@ -526,11 +547,26 @@ fn g5_pre_k(
     xss List[List[List[float]]],
 )(List[List[float]], List[List[float]], List[List[float]])
     nt := xss.len()
+    pres, posts, mixes := g5_mix_k(m, g5, mp, base, sc, xss)
+    curs := [g5_read(xss[t], pres[t], m.cfg.dim) par for t in 0..nt]
+    (curs, posts, mixes)
+
+## `g5_mix` of each token's streams `xss[t]` in a pass (the map's product
+## once for all the tokens): the read weights, the write weights and the
+## mixes, a list of the tokens' each.
+fn g5_mix_k(
+    m Model,
+    g5 G5,
+    mp QLin,
+    base List[float],
+    sc List[float],
+    xss List[List[List[float]]],
+)(List[List[float]], List[List[float]], List[List[float]])
+    nt := xss.len()
     ins := [g5_in(m, g5, xs) par for xs in xss]
     mxs := matvecs_k(m.d, [mp], m.bf, ins)[0]
     parts := [g5_parts(g5, base, sc, mxs[t]) par for t in 0..nt]
-    curs := [g5_read(xss[t], parts[t][0], m.cfg.dim) par for t in 0..nt]
-    (curs, [p[1] for p in parts], [p[2] for p in parts])
+    ([p[0] for p in parts], [p[1] for p in parts], [p[2] for p in parts])
 
 ## What a stream map reads of streams `xs`: all of them as one vector,
 ## RMS-normed with no weight.
@@ -551,3 +587,164 @@ fn g5_out_k(m Model, g5 G5, xss List[List[List[float]]]) List[List[float]]
 fn g5_head_read(m Model, g5 G5, xs List[List[float]], mx List[float]) List[float]
     pre := [sigmoid(mx[h] * g5.hsc[0] + g5.hb[h]) + g5.heps for h in 0..g5.hc]
     g5_read(xs, pre, m.cfg.dim)
+
+## `g5_step` of each of `toks` (from `c.pos`) in one pass, the same numbers:
+## a layer's products once for all the tokens (`matvecs_k`), the delta
+## attention's recurrence and each token's pick and attention in order;
+## what the final norm reads of each token.
+fn g5_steps(m Model, g5 G5, mut c Cache, toks List[int]) List[List[float]]
+    cfg := m.cfg
+    eps := cfg.eps
+    nt := toks.len()
+    p0 := c.pos
+    cs := [[((p0 + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
+    sn := [[((p0 + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
+    mut xss := List[List[List[float]]]()
+    for t in 0..nt
+        e := embed_row(m, toks[t])
+        xss.push([e for _s in 0..g5.hc])
+    mut sels := [List[int]() for _t in 0..nt]
+    mut no := List[int]()
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        gl := g5.layers[li]
+        curs, posts, mixes := g5_pre_k(m, g5, gl.afn, gl.ab, gl.asc, xss)
+        hs := [rms(x, l.ln1, eps) par for x in curs]
+        mut atts := List[List[float]]()
+        if g := l.gdn
+            p := matvecs_k(m.d, [l.q, l.k, l.v], m.bf, hs)
+            ys := if kd := g.kda then kda_run_k(m, g, kd, p, hs, c.gdn[li]) else gdn_run(
+                g,
+                p[0],
+                p[1],
+                p[2],
+                [],
+                c.gdn[li],
+                eps,
+            )
+            atts = matvecs_k(m.d, [l.o], m.bf, ys)[0]
+        elif g5.kpool > 0
+            atts = g5_att_k(m, g5, l, gl, li, hs, mut c, mut sels, mut no)
+        else
+            atts = dsa_att_k(m, m.dsa, l, li, hs, mut c, cs, sn, mut sels, mut no)
+        xss = [g5_post(atts[t], xss[t], posts[t], mixes[t]) par for t in 0..nt]
+        curs2, posts2, mixes2 := g5_pre_k(m, g5, gl.ffn, gl.fb, gl.fsc, xss)
+        h2s := [rms(x, l.ln2, eps) par for x in curs2]
+        mut fs := List[List[float]]()
+        if g5.ra
+            fs = [g5_situ_mlp(m, g5, l, h) for h in h2s]
+        elif l.moe == none and gl.lim > 0.0
+            gu := matvecs_k(m.d, [l.gate, l.up], m.bf, h2s)
+            acts := [g5_swiglu(gu[0][t], gu[1][t], gl.lim) par for t in 0..nt]
+            fs = matvecs_k(m.d, [l.down], m.bf, acts)[0]
+        else
+            fs = mlp_tokens(m, l, h2s, h2s, mut no)
+        xss = [g5_post(fs[t], xss[t], posts2[t], mixes2[t]) par for t in 0..nt]
+    c.pos += nt
+    g5_out_k(m, g5, xss)
+
+## The delta attention of a pass's tokens with KDA (`kda_p` of each, its
+## products once for all the tokens), then its recurrence in order.
+fn kda_run_k(
+    m Model,
+    g Gdn,
+    kd Kda,
+    p List[List[List[float]]],
+    hs List[List[float]],
+    st ref GdnState,
+) List[List[float]]
+    nt := hs.len()
+    mut ws := [kd.fa, kd.ga, kd.beta]
+    if rd := kd.rda
+        ws.push(rd)
+    first := matvecs_k(m.d, ws, m.bf, hs)
+    bas := if fb := kd.fb then matvecs_k(m.d, [fb], m.bf, first[0])[0] else first[0]
+    zs := if gb := kd.gb then matvecs_k(m.d, [gb], m.bf, first[1])[0] else first[1]
+    mut qkv := List[List[float]]()
+    mut ba := List[List[float]]()
+    for t in 0..nt
+        qkv.push([p[0][t], p[1][t], p[2][t]].flatten())
+        mut b := bas[t]
+        b.extend(first[2][t])
+        if kd.rda != none
+            b.extend(first[3][t])
+        ba.push(b)
+    gdn_run(g, qkv, zs, ba, [], st, m.cfg.eps)
+
+## `g5_att` of a pass's tokens (normed inputs `hs` from `c.pos`, not yet
+## moved): the products once for all of them, every token's key in the
+## cache, then each token's indexer rows, pick (in `sels`) and attention in
+## order.
+fn g5_att_k(
+    m Model,
+    g5 G5,
+    l Layer,
+    gl G5Layer,
+    li int,
+    hs List[List[float]],
+    mut c Cache,
+    mut sels List[List[int]],
+    mut no List[int],
+) List[List[float]]
+    cfg := m.cfg
+    d := m.dsa else unreachable("glm5-next: no indexer")
+    a := l.mla else unreachable("glm5-next: attention without a latent")
+    nt := hs.len()
+    p0 := c.pos
+    mut qkv := layer_qkv_k(m, l, hs, mut no)
+    vs := qkv.pop() else []
+    ks0 := qkv.pop() else []
+    qs0 := qkv.pop() else []
+    qs := [g5_ready(m, l, qs0[t], a.nh, l.qn, l.qnb) par for t in 0..nt]
+    ks := [g5_ready(m, l, ks0[t], cfg.n_kv, l.kn, l.knb) par for t in 0..nt]
+    for t in 0..nt
+        kv_add1(mut c.kv[li], ks[t], vs[t], m)
+    if ix := d.layers[li]
+        pg := gl.pg else unreachable("glm5-next: an indexer without a pool gate")
+        pr := matvecs_k(m.d, [ix.k, pg], m.bf, hs)
+        qrs := if not ix.qn.is_empty() then [layer_norm(h, ix.qn, ix.qnb, d.eps) par for h in hs] else [
+            rms(r, a.q_norm, cfg.eps) par
+            for r in matvecs_k(m.d, [a.q[0]], m.bf, hs)[0]
+        ]
+        iqs := matvecs_k(m.d, [ix.qb], m.bf, qrs)[0]
+        iws := matvecs_k(m.d, [ix.proj], m.bf, hs)[0]
+        hc := c.conv[li]
+        for t in 0..nt
+            g5_rows_of(g5, d, ix, gl.ape, pr[0][t], pr[1][t], hc, c.f16, p0 + t)
+            sels[t] = g5_pick_of(g5, d, iqs[t], iws[t], hc.v, p0 + t)
+    kv := c.kv[li]
+    # The tokens that picked every position in one parallel loop
+    # (`dsa_heads_k`), the others each over its pick.
+    mut dense := List[int]()
+    for t in 0..nt
+        if sels[t].len() == p0 + t + 1
+            dense.push(t)
+    dh := dsa_heads_k(m, l, qs, kv, dense, p0)
+    mut di := 0
+    mut atts := List[List[float]]()
+    for t in 0..nt
+        mut att := List[float]()
+        if di < dense.len() and dense[di] == t
+            att = dh[di]
+            di += 1
+        else
+            sel := sels[t]
+            ns := sel.len()
+            ao := own_opt(att_opt(cfg, l, ns), a.nh, a.sc)
+            att = attention_ao(
+                qs[t],
+                kv_pick(kv, sel, cfg.n_kv * cfg.hd),
+                ns,
+                a.nh,
+                cfg.n_kv,
+                cfg.hd,
+                ao,
+            )
+        atts.push(att)
+    matvecs_k(m.d, [l.o], m.bf, att_out_k(m, l, atts))[0]
+
+## Queries or keys `v0` (`nh` heads) normed, not turned (`g5_att`'s).
+fn g5_ready(m Model, l Layer, v0 List[float], nh int, nw List[float], nb List[float]) List[float]
+    mut v := v0
+    qk_ready(m, l, mut v, nh, nw, nb, [], [])
+    v
