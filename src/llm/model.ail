@@ -1621,6 +1621,11 @@ pub struct AttOpt
     ## Query heads a task of a decode step takes (`step_heads`); 0 chooses
     ## them from the pool (`Config.step_heads`).
     heads int = 0
+    ## The sliding window `from` comes from (`att_from`): 0 for none, else
+    ## the window, chunked (Llama 4) or not; lets a block's tiles shape each
+    ## token's row as that token's own options would.
+    win int = 0
+    win_chunked bool = false
 
 ## The options of the plain decoder, heads of `hd`.
 fn att_plain(hd int) AttOpt
@@ -1639,19 +1644,32 @@ fn att_opt(cfg Config, l Layer, n int) AttOpt
         nh: cfg.n_heads,
         sinks: l.sinks,
         heads: cfg.step_heads,
+        win: if l.swa and cfg.swa > 0 then cfg.swa else 0,
+        win_chunked: cfg.swa_chunked,
     )
+
+## `att_opt`'s `from` for a query that attends to positions `0..n`, from the
+## window of `ao` (`AttOpt.win`).
+fn att_from(ao AttOpt, n int) int
+    if ao.win == 0
+        return 0
+    if ao.win_chunked then (n - 1) / ao.win * ao.win else (n - ao.win).max(0)
 
 ## `ao`'s cap, window and ALiBi bias on head `h`'s scores `sc[b..b + n]` of
 ## positions `0..n`, the query at `n - 1`.
 fn shape_scores(mut sc List[float], b int, n int, ao AttOpt, h int)
+    shape_scores_from(mut sc, b, n, ao, h, ao.from)
+
+## `shape_scores` with the window starting at `from`.
+fn shape_scores_from(mut sc List[float], b int, n int, ao AttOpt, h int, from int)
     if ao.alibi != 0.0
         sl := alibi_slope(ao.alibi, ao.nh, h)
         for t in 0..n
             sc[b + t] += sl * (t - (n - 1)).to_float()
-    if ao.cap == 0.0 and ao.from == 0
+    if ao.cap == 0.0 and from == 0
         return
     for t in 0..n
-        if t < ao.from
+        if t < from
             sc[b + t] = -float.INF
         elif ao.cap != 0.0
             sc[b + t] = ao.cap * (sc[b + t] / ao.cap).tanh()
@@ -2010,7 +2028,9 @@ fn swiglu(g List[float], u List[float], a int, b int) List[float]
 fn act_mul(cfg Config, g List[float], u List[float], a int, b int) List[float]
     if cfg.act == ACT_SILU
         return g.silu_mul(u, a, b)
-    [gelu_tanh(g[i]) * u[i] for i in a..b]
+    mut ys := [0.0 for _i in a..b]
+    geglu_into(mut ys, g, u, a)
+    ys
 
 ## The plain MLP's activation (`Layer.gated` false, `Config.act_plain`) of
 ## `u`'s features `a` to `b - 1`: GELU in its tanh form (llama.cpp's
@@ -2020,7 +2040,22 @@ fn act_plain(cfg Config, l Layer, u List[float], a int, b int) List[float]
         return [xielu(l.xielu, u[i]) for i in a..b]
     if cfg.act_plain == PLAIN_RELU_SQR
         return [if u[i] > 0.0 then u[i] * u[i] else 0.0 for i in a..b]
-    [gelu_tanh(u[i]) for i in a..b]
+    mut ys := [0.0 for _i in a..b]
+    gelu_into(mut ys, u, a)
+    ys
+
+## `ys[i] = gelu_tanh(u[a + i])`, an indexed loop of its own so AIL runs it in
+## vector lanes (native.vec.4, the scalar bits); a comprehension stays scalar.
+fn gelu_into(mut ys List[float], u List[float], a int)
+    for i in 0..ys.len()
+        x := u[a + i]
+        ys[i] = 0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh())
+
+## `ys[i] = gelu_tanh(g[a + i]) * u[a + i]`, in lanes like `gelu_into`.
+fn geglu_into(mut ys List[float], g List[float], u List[float], a int)
+    for i in 0..ys.len()
+        x := g[a + i]
+        ys[i] = 0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh()) * u[a + i]
 
 ## GELU in its tanh form, as llama.cpp and PyTorch's `gelu_pytorch_tanh`
 ## write it.
@@ -2583,7 +2618,7 @@ fn layer_fwd_multi(
     one := nt >= PASS_TILES and owner[b + nt - 1] == owner[b]
     aol := att_opt(cfg, l, at[b + nt - 1] + 1)
     mut atts := if one and pf_att_ok(caches[owner[b]].kv[li], aol, nh / nkv, nh, nkv)
-        pf_att_flat(qs, caches[owner[b]].kv[li], at[b], nh, nkv, hd, aol.scale, aol.f32)
+        pf_att_flat(qs, caches[owner[b]].kv[li], at[b], nh, nkv, hd, aol)
     elif work >= 128
         tk := att_tasks(caches[owner[b]].kv[li], nh, nkv, PASS_TASK_HEADS)
         heads := [
