@@ -1584,21 +1584,47 @@ fn no_block(q QLin) bool
 ## scale or both. Other models feed their prompts in passes
 ## (`steps_hidden`), which run every option.
 pub fn arch_blocks(m Model) bool
+    arch_tm(m, false)
+
+## Whether `m` takes the token-major prompt path (pfglue.ail, `glue_ok`):
+## `arch_blocks`, or the same with q and k norms (Qwen3), layers without
+## rotation (SmolLM3), norms after attention and the MLP, GeGLU, attention
+## scales, caps and windows (Gemma 2 and 3), residual and logit scales
+## (Granite): each as the passes apply it (`qk_ready`, `att_opt`,
+## `post_norm_in`, `act_mul`).
+pub fn arch_glue(m Model) bool
+    if arch_blocks(m)
+        return true
+    # K-quant MLPs only: Gemma 3 1B's Q5_0 ones measured 8% slower there
+    # than in the passes.
+    f := m.layers[0].gate.fmt
+    arch_tm(m, true)
+        and (f == FMT_Q4_K or f == FMT_Q5_K or f == FMT_Q6_K)
+        and not step_only(m)
+        and m.g4 == none
+        and m.g3n == none
+        and m.rwkv == none
+        and m.grec == none
+        and not m.q6_fast
+        and m.dlay == none
+
+## `arch_blocks`, with what `arch_glue` adds allowed where `tm`.
+fn arch_tm(m Model, tm bool) bool
     c := m.cfg
     l := m.layers[0]
-    c.act == ACT_SILU
+    (c.act == ACT_SILU or tm and c.act == ACT_GELU_TANH)
         and (c.n_rot == 0 or c.n_rot == c.hd)
         and c.rope_mscale == 1.0
-        and c.residual_scale == 1.0
-        and c.logit_scale == 1.0
-        and m.layers.all(|ly| ly.rope and not ly.ln1.is_empty() and not ly.ln2.is_empty())
-        and c.att_scale == 0.0
-        and c.att_softcap == 0.0
-        and c.final_softcap == 0.0
-        and c.swa == 0
-        and l.qn.is_empty()
-        and l.post1.is_empty()
-        and m.inv_swa.is_empty()
+        and (tm or c.residual_scale == 1.0)
+        and (tm or c.logit_scale == 1.0)
+        and m.layers.all(|ly| (tm or ly.rope) and not ly.ln1.is_empty() and not ly.ln2.is_empty())
+        and (tm or c.att_scale == 0.0)
+        and (tm or c.att_softcap == 0.0)
+        and (tm or c.final_softcap == 0.0)
+        and (tm or c.swa == 0)
+        and (tm or l.qn.is_empty())
+        and (tm or l.post1.is_empty())
+        and (tm or m.inv_swa.is_empty())
         and not m.layers.any(|ly| has_moe(ly) or has_mla(ly) or is_rec(ly) or ly.qgate or has_vheads(ly) or ly.up.rows != c.ffn or has_sub(ly) or ly.loop_norm or not ly.xielu.is_empty() or has_ssm(ly))
         and not c.norm_ln
         and not c.parallel
@@ -2561,8 +2587,7 @@ fn layer_fwd_multi(
     one := nt >= PASS_TILES and owner[b + nt - 1] == owner[b]
     aol := att_opt(cfg, l, at[b + nt - 1] + 1)
     mut atts := if one and pf_att_ok(caches[owner[b]].kv[li], aol, nh / nkv, nh, nkv)
-        heads := pf_att(qs, caches[owner[b]].kv[li], at[b], nh, nkv, hd, aol.scale, aol.f32)
-        [heads[j * nkv..(j + 1) * nkv].flatten() for j in 0..nt]
+        pf_att_flat(qs, caches[owner[b]].kv[li], at[b], nh, nkv, hd, aol.scale, aol.f32)
     elif work >= 128
         tk := att_tasks(caches[owner[b]].kv[li], nh, nkv, PASS_TASK_HEADS)
         heads := [
@@ -2596,13 +2621,19 @@ fn layer_fwd_multi(
     t = lap(mut ns, ST_ATT, t)
     if l.qgate
         atts = [apply_qgate(atts[j], qgs[j]) for j in 0..nt]
-    mut om := matvecs_k_ns(
+    # Each token's heads made the output projection's input in place: no copy
+    # where there is nothing to do (`att_out_in`, `sub_norm_in`), and no
+    # binding of `hs` or a slice of it (a copy) for the gate.
+    for j in 0..nt
+        att_out_in(m, l, mut atts[j])
+        sub_norm_in(m, mut atts[j], l.sub1)
+    mut om := if l.att_gate.is_empty() then matvecs_k_ns(m.d, [l.o], m.bf, atts, mut ns) else if b == 0 then matvecs_k_ns(
         m.d,
         [l.o],
         m.bf,
-        att_gated_k(m, l, if b == 0 then hs else hs[b..], [sub_norm(m, att_out(m, l, atts[j]), l.sub1) for j in 0..nt]),
+        att_gated_k(m, l, hs, atts),
         mut ns,
-    )
+    ) else matvecs_k_ns(m.d, [l.o], m.bf, att_gated_k(m, l, hs[b..], atts), mut ns)
     # `post_norm` of each in place (no copy where the layer has no such norm).
     mut os := om.pop() else []
     for j in 0..nt
@@ -2846,6 +2877,32 @@ fn steps_hidden_long_ns(m Model, mut c Cache, toks List[int], mut ns List[int]) 
     c = caches[0]
     hs
 
+## Whether `m` has its own one-token step (`cpu_step_hidden`), which
+## passes take token by token.
+fn step_only(m Model) bool
+    is_g3n(m)
+        or is_g4(m)
+        or is_lim(m)
+        or is_hrm(m)
+        or is_zaya(m)
+        or is_talkie(m)
+        or is_metis(m)
+        or is_ric(m)
+        or is_ergo(m)
+        or is_glim(m)
+        or is_spark(m)
+        or is_ink(m)
+        or is_k3(m)
+        or m.g5 != none
+        or is_dsa(m)
+        or is_beam(m)
+        or is_mm01(m)
+        or is_mm3(m)
+        or is_ds4(m)
+        or is_ds41(m)
+        or is_q4x(m)
+        or is_gsw(m)
+
 ## `steps_streams_ns`; `long`: one stream's prompt run of up to `REC_PASS`
 ## tokens (`steps_hidden_long`), else at most `steps_max` tokens in all.
 fn streams_pass(
@@ -2923,6 +2980,31 @@ fn streams_pass(
                 if not toks[s].is_empty()
                     hs.extend(ergo_steps(m, er, mut caches[s], toks[s]))
             return hs
+    if d4 := m.ds4
+        if not m.q6_fast and m.dlay == none and m.dsa == none and m.mm3 == none
+            # DeepSeek V4 (ds4.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(ds4_steps(m, d4, mut caches[s], toks[s]))
+            return hs
+    if dd := m.dsa
+        if is_dsa(m) and not m.q6_fast and m.dlay == none
+            # DeepSeek's sparse attention (dsa.ail): each stream's tokens as
+            # one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(dsa_steps(m, dd, mut caches[s], toks[s]))
+            return hs
+    if m3 := m.mm3
+        if not m.q6_fast and m.dlay == none and m.dsa == none and m.beam == none and m.mm01 == none
+            # MiniMax-M3 (mm3.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(mm3_steps(m, m3, mut caches[s], toks[s]))
+            return hs
     if mt := m.metis
         if not m.q6_fast
             # Metis (metis.ail): each stream's tokens as one pass, every
@@ -2932,29 +3014,7 @@ fn streams_pass(
                 if not toks[s].is_empty()
                     hs.extend(metis_steps(m, mt, mut caches[s], toks[s], long))
             return hs
-    if m.q6_fast
-        or is_g3n(m)
-        or is_g4(m)
-        or is_lim(m)
-        or is_hrm(m)
-        or is_zaya(m)
-        or is_talkie(m)
-        or is_metis(m)
-        or is_ric(m)
-        or is_ergo(m)
-        or is_glim(m)
-        or is_spark(m)
-        or is_ink(m)
-        or is_k3(m)
-        or m.g5 != none
-        or is_dsa(m)
-        or is_beam(m)
-        or is_mm01(m)
-        or is_mm3(m)
-        or is_ds4(m)
-        or is_ds41(m)
-        or is_q4x(m)
-        or is_gsw(m)
+    if m.q6_fast or step_only(m)
         # The fast Q6_K kernel takes one token (`set_q6_fast`), and so do
         # Gemma 3n (gemma3n.ail) and Gemma 4 on the GPU: each token alone,
         # the numbers of its step.
