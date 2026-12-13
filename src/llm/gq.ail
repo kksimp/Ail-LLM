@@ -495,6 +495,8 @@ fn krows_n(mut ys List[float], d bytes, m QLin, r0 int, r1 int, gb GBlock, j int
         ys.rows_q4_k(d[w..e], gb.runs[j], gb.sx[j], [], nb, r0, r1)
     elif m.fmt == FMT_Q4_K
         ys.rows_q4_k_planes(d[w..e], gb.runs[j], gb.sx[j], nb, r0, r1)
+    elif q6sb(m)
+        ys.rows_q6_k_sb(d[w..e], gb.runs[j], gb.sx[j], nb, r0, r1)
     elif gb.planes == 1
         ys.rows_q6_k(d[w..e], gb.runs[j], gb.sx[j], gb.cx[j], nb, r0, r1)
     else
@@ -945,9 +947,10 @@ fn kblock_bytes(fmt int) int
     Q2K_BLOCK
 
 ## The group of inputs that share a scale in `m`'s packed inputs: `m.group`,
-## but a super-block (256) for IQ4_XS in the 8-bit mode (`xsk`).
+## but a super-block (256) for IQ4_XS in the 8-bit mode (`xsk`) and for
+## dense Q6_K on `rows_q6_k_sb` (`q6sb`).
 fn agroup(m QLin) int
-    if xsk(m) then 256 else m.group
+    if xsk(m) or q6sb(m) then 256 else m.group
 
 ## Whether `m` is IQ4_XS in the 8-bit mode: its inputs packed with one scale a
 ## super-block, as the K-quants' are and as llama.cpp's CPU product packs them
@@ -1018,6 +1021,19 @@ fn gdequant_row(d bytes, m QLin, bf List[float], r int) List[float]
 Q6_BLOCK := 210
 Q6_GROUP := 16
 
+## Whether `m`'s 8-bit products take one activation scale a super-block of
+## 256 (`QLin.sb`, set by `set_act8`): `rows_q6_k_sb` (AIL type.bytes.80),
+## the group scales joined in integers and one fold a super-block in double,
+## so a token gives the same bits alone, in a block and on every target.
+## `--q6 fast` keeps its own path.
+fn q6sb(m QLin) bool
+    m.sb and m.act8 and not m.q6f and m.fmt == FMT_Q6_K
+
+## Whether the 8-bit mode puts dense Q6_K matrices on `rows_q6_k_sb`
+## (`q6sb`): on unless `AIL_LLM_Q6SB=0`.
+pub fn q6sb_on() bool
+    (env.get("AIL_LLM_Q6SB") else "") != "0"
+
 ## Rows `a` to `b - 1` of a Q6_K or Q3_K `m` times x (packed by `gpack` with
 ## groups of 16), pushed to `ys`.
 fn rows16(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p GPack)
@@ -1031,6 +1047,10 @@ fn rows16(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p G
         return
     if kfused(m, a, b) and q3
         ys.rows_q3_k(d[m.woff..m.woff + m.rows * rb], p.xr, p.sx, p.cx, nsb, a, b)
+        return
+    if q6sb(m)
+        # One scale a super-block (`agroup`): every row count on the kernel.
+        ys.rows_q6_k_sb(d[m.woff..m.woff + m.rows * rb], p.xr, p.sx, nsb, a, b)
         return
     if kfused(m, a, b)
         ys.rows_q6_k(d[m.woff..m.woff + m.rows * rb], p.xr, p.sx, p.cx, nsb, a, b)
@@ -2607,7 +2627,8 @@ fn test_kblocks(fmt int, n int, seed int) bytes
                 raw.push(((s >> 8) & 255).to_u8())
                 raw.push_u16_le(0x3000 + 8 * r)
         d := bytes.from_list(raw)
-        for act8 in [false, true]
+        # Exact, `--act 8`, and `--act 8` at one scale a super-block (`q6sb`).
+        for mode in [0, 1, 3]
             m := QLin(
                 woff: 0,
                 soff: 0,
@@ -2618,13 +2639,16 @@ fn test_kblocks(fmt int, n int, seed int) bytes
                 group: ggroup(fmt),
                 bias: [],
                 accel: false,
-                act8: act8,
+                act8: mode > 0,
                 act16: 0,
                 tasks: 0,
                 fmt: fmt,
                 aux: [],
+                sb: mode == 3,
             )
             p := gpack(x, m)
+            # Q6_K at one scale a super-block packs one scale a 256 inputs.
+            assert_eq(p.sx.len(), if mode == 3 and fmt == FMT_Q6_K then cols / 256 else cols / ggroup(fmt))
             mut one := List[float]()
             for r in 0..rows
                 gfmt_rows(mut one, d, m, bf, r, r + 1, p)
@@ -2648,8 +2672,8 @@ fn test_kblocks(fmt int, n int, seed int) bytes
 
 ## `gmlp` gives the bits of the split MLP (`matvecs` of gate and up, SwiGLU,
 ## `matvec` of down), and `gpack_par` and `gmixed_matvecs` those of `gpack`
-## and of each matrix alone: exact, `--act 8` and `--q6 fast`, Q4_K and
-## Q6_K down, several task sizes.
+## and of each matrix alone: exact, `--act 8` (with and without `q6sb`) and
+## `--q6 fast`, Q4_K and Q6_K down, several task sizes.
 @test fn gmlp_keeps_the_bits()
     cols := 512
     ffn := 1024
@@ -2660,7 +2684,7 @@ fn test_kblocks(fmt int, n int, seed int) bytes
     d6 := test_kblocks(FMT_Q6_K, cols * ffn / 256, 8)
     d := gd.concat(ud).concat(d4).concat(d6)
     h := [((c * 37 % 101) - 50).to_float() / 7.0 for c in 0..cols]
-    for mode in 0..3
+    for mode in 0..4
         for dfmt in [FMT_Q4_K, FMT_Q6_K]
             for t in [0, 256, -1]
                 g := test_glin(0, ffn, cols, FMT_Q4_K, mode, t)
@@ -2679,10 +2703,10 @@ fn test_kblocks(fmt int, n int, seed int) bytes
                 assert_eq(ys[0], matvec(d, v, bf, a))
                 assert_eq(ys[1], matvec(d, w, bf, a))
                 # Packing in parts: the bytes and numbers of packing whole.
-                if mode == 1
+                if mode == 1 or mode == 3
                     # The runtime's packing against the loops here.
                     mut ts := List[float]()
-                    raw := ts.pack_i8_rows(a, dn.group, gmid(dn.fmt))
+                    raw := ts.pack_i8_rows(a, agroup(dn), gmid(dn.fmt))
                     lp := gpack_loop(a, dn, 0, a.len())
                     assert_eq(raw, bytes.from_list(lp.a))
                     assert_eq(ts, lp.sx.concat(lp.cx))
@@ -2704,14 +2728,15 @@ fn test_kblocks(fmt int, n int, seed int) bytes
                         assert_eq(got.n, want.n)
                         assert_eq(got.sx, want.sx)
                         assert_eq(got.cx, want.cx)
-                if mode < 2
+                if mode != 2
                     pw := gpack(a, dn)
                     pp := gpack_par(a, dn)
                     assert_eq(pp.xr, pw.xr)
                     assert_eq(pp.sx, pw.sx)
                     assert_eq(pp.cx, pw.cx)
 
-## A GGUF matrix of the tests: `mode` 0 exact, 1 `--act 8`, 2 `--q6 fast`.
+## A GGUF matrix of the tests: `mode` 0 exact, 1 `--act 8`, 2 `--q6 fast`,
+## 3 `--act 8` with Q6_K at one scale a super-block (`q6sb`).
 fn test_glin(off int, rows int, cols int, fmt int, mode int, tasks int) QLin
     QLin(
         woff: off,
@@ -2729,6 +2754,7 @@ fn test_glin(off int, rows int, cols int, fmt int, mode int, tasks int) QLin
         fmt: fmt,
         aux: [],
         q6f: mode == 2,
+        sb: mode == 3,
     )
 
 @test fn dq_formats_read_like_llama_cpp()
