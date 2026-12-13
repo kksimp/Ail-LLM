@@ -506,7 +506,7 @@ their main model through `--helper` ([USAGE](USAGE.md), "A helper model drafts")
 `dflash` runs the plain DFlash graph only; its DSpark, DFlash2 and LiliCorr variants are
 refused.
 
-## Decision models (2)
+## Decision models (3)
 
 `clef` answers the questions of a request in one pass and writes no text
 (`ail-llm decide`, or `serve` answering `POST /v1/systemone`, [USAGE](USAGE.md#decision-models-decide)): its Qwen 3.5 backbone runs as
@@ -524,9 +524,16 @@ counts, probabilities within 0.008 and expected scores within 0.023; llama.cpp's
 f16 and f32 caches differ by a third of that, ail-llm's f64 sits beyond its f32 one.
 The tenth case is refused with llama.cpp's message.
 
-## Other decoders, not yet (2)
+`clef-omni` (Cloudflare's Clef Omni, 30B with 3B active) puts the same head on a Qwen 3 VL
+mixture of experts, run as `qwen3vlmoe`; text requests only, its audio, image and video
+input (llama.cpp's mmproj) not yet. No published GGUF fits the machine, so
+`tools/tiny_clef.py` puts a random Clef head on a `tools/tiny_gguf.py qwen3vlmoe` backbone
+with Clef-Flash's tokenizer and template: two seeds, both requests, the same tokens and
+answers as llama-server, every probability and score within 0.0003.
 
-`gptj`, `clef-omni` (Clef with audio and video input)
+## Other decoders, not yet (1)
+
+`gptj` (llama.cpp names it but has no graph)
 
 ## Checked on the PC
 
