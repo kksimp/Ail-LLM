@@ -865,7 +865,12 @@ input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
 tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_REC_PASS=N` sets the
 long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
-off). `AIL_LLM_TIME_PROMPT=1`
+off). A dense model whose prompts do not go in blocks (q/k norms, post norms, GELU,
+windows, LayerNorm, biases: Qwen3, Gemma 2 and 3, OLMo 2, Granite, EXAONE 4, Phi, StableLM,
+StarCoder 2, GPT-2, BLOOM...) feeds them in passes of up to 128 tokens (`DENSE_PASS`,
+`AIL_LLM_WIDE=N`, 0 for passes of `steps_max`), each pass's products reading every matrix
+once for its tokens: the same bits, prompts 1.2 to 1.9 times faster with `--act 8` (cloud
+x86, 4 threads, 425 tokens). `AIL_LLM_TIME_PROMPT=1`
 prints where the time of a GGUF prompt's blocks went, by stage, and of its passes (`passes:`,
 the stages of `PASS_STAGES`, `experts` a mixture's MLPs). A GGUF prompt block runs
 the work between its products on the pool too (gathering each run of 16 tokens' inputs for
@@ -888,14 +893,19 @@ a token, `AIL_LLM_CPU_FLASH_QB=N` sets the tokens of a tile). Measured on 4 clou
 4,573-token prompt's attention 56.7 s by tokens and 53.2 s in tiles; one layer of 256 tokens on one
 thread 13 to 23% less. `build/ail-llm pfatt MODEL --att N [--at T] [REPS]` times one layer's attention
 of a block of T tokens (default 256) ending at position N by tokens and in tiles of 1 to 32, and checks
-the bits. `AIL_LLM_CPU_ATT=f32` runs the CPU attention on a half-precision cache in single precision
+the bits. The CPU attention on a half-precision cache runs in single precision in the 8-bit mode
+(`--act 8`, whose numbers already part from the exact path's) and exactly otherwise;
+`AIL_LLM_CPU_ATT=f32` picks single precision and `AIL_LLM_CPU_ATT=exact` the exact path in either mode.
+Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
 token give the same bits as each other, inside the mode, but not the default path's (outputs within
 about 5e-6 relative; greedy tokens may part where two are close). The options that reshape scores (a
 cap, a window, ALiBi, sinks) keep the default path. Measured on 4 cloud threads, `--act 8`: 993 tokens
 71.6 to 88.8 tok/s, 4,452 tokens 49.2 to 80.3 tok/s (processor time 290 s to 181 s; attention 41.3 s to
-9.2 s). `./run.sh attbench MODEL [ROUNDS]` (`.\run.ps1 attbench` on Windows) times both modes at about
+9.2 s); 2026-12-13, 1.5B Q4_K_M `--act 8` on 4 cloud threads, single precision as the 8-bit default:
+2,042 tokens 81 to 111 tok/s, 4,086 tokens 57 to 80 (decode at that length 14.6 to 18.8), the same greedy
+tokens. `./run.sh attbench MODEL [ROUNDS]` (`.\run.ps1 attbench` on Windows) times both modes at about
 1,000 and 4,500 tokens of this repository's sources, alternating, and compares the greedy tokens. `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
@@ -1283,6 +1293,46 @@ line, the answer line adding the request's `id` and `ms_total`, or `{"id", "erro
 ./run.sh serve Clef-Flash-Q4_K_M.gguf --http 127.0.0.1:8080
 curl -s -X POST --data-binary @request.json http://127.0.0.1:8080/v1/systemone
 ```
+
+## Diffusion models (`diffuse`)
+
+`diffuse` writes text with a diffusion language model (Dream, LLaDA, LLaDA-MoE, RND1: GGUF
+`attention.causal` false) as llama.cpp's `llama-diffusion-cli` does
+(`src/llm/diffuse.ail`). The prompt, rendered as one chat turn by the file's template and
+tokenized with the model's BOS and EOS added (a BOS the template writes stays, as there),
+is followed by the file's mask token (`tokenizer.ggml.mask_token_id`) up to `-ub`
+positions. Each step runs the whole text through the model at once, every token attending
+to every position, samples a token for each masked position through llama.cpp's chain
+(top-k, top-p, temperature, then the draw), and unmasks those the schedule asks for, by the
+algorithm's confidence. A position's logits are its own, or those of the position before it
+where the file's `diffusion.shift_logits` is true (the default; LLaDA's files say false).
+
+```sh
+./run.sh diffuse Dream-v0-Instruct-7B-Q4_K_M.gguf "Write a poem about the sea." --diffusion-eps 0.001 --seed 1
+./run.sh diffuse LLaDA-8B-Instruct-Q4_K_M.gguf "What is 7 * 8?" --diffusion-block-length 32 --seed 1
+```
+
+| option | what it does |
+|---|---|
+| `--diffusion-steps N` | steps (128) |
+| `--diffusion-eps F` | the timestep schedule (Dream): step `s` of `S` unmasks `1 - t(s+1)/t(s)` of what is left, `t(s) = 1 - s/S (1 - F)`, the last step all |
+| `--diffusion-block-length N` | the block schedule (LLaDA): blocks of N positions after the prompt, each unmasked over steps/blocks steps, the same number each (`-ub` a multiple of N, the steps of the blocks) |
+| `--diffusion-algorithm 0-4` | which positions a step unmasks: 0 at random, each with the step's share; 1 lowest entropy; 2 largest margin of the top two; 3 a random confidence; 4 the sampled token's probability (default) |
+| `--diffusion-add-gumbel-noise F` | Gumbel noise on the logits (llama.cpp adds it to the first position's row only) |
+| `--temp F`, `--top-k N`, `--top-p F` | the sampler (0.8, 40, 0.95; `--temp 0` leaves the temperature out) |
+| `--seed N` | the draws, `std::mt19937`'s (default: from the clock) |
+| `-ub N` | the text's length, prompt and masks (512) |
+| `--system TEXT`, `--no-chat` | a system turn; the prompt as given, no template |
+| `--kv f16\|f64` | keys and values in half precision (default, as llama.cpp's flash attention takes them) or whole |
+| `--act 8` | 8-bit activations, as for text |
+| `--ids` | every position's ids on standard error |
+
+One of `--diffusion-eps` and `--diffusion-block-length` is needed, as in llama.cpp. The
+sampler keeps llama.cpp's single-precision numbers (its softmax, top-p sums and
+temperature) and its draws (two 32-bit numbers to a double, one to a float), so with the
+same seed and logits within its rounding the text is llama.cpp's
+([ARCHITECTURES.md](ARCHITECTURES.md), "Diffusion language models"). A pass is the whole
+text, so a step costs a prompt pass of `-ub` tokens and each masked position's head.
 
 ## Drafts
 
