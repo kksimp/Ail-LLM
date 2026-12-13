@@ -8,7 +8,8 @@ use std.time
 # every question and option, and a head scores each option.
 #
 # Clef (`clef`, GGUF `{arch}.decision.type` "clef"): a Qwen 3.5 backbone and
-# a joint head (llama.cpp's src/models/clef.cpp). All the questions go in one
+# a joint head (llama.cpp's src/models/clef.cpp); `clef-omni` puts the same
+# head on a Qwen 3 VL mixture of experts (text requests only). All the questions go in one
 # prompt; each question and each option is a span of it, tokenized alone.
 
 ## The decoder a decision model's backbone is, by its GGUF architecture and
@@ -17,6 +18,8 @@ fn decision_base(g Gguf, arch str) str
     t := g.meta.get("{arch}.decision.type") else return ""
     if t.s == "clef" and arch == "clef"
         return "qwen35"
+    if t.s == "clef" and arch == "clef-omni"
+        return "qwen3vlmoe"
     if t.s == "vllm-decision2" and arch == "vllm-decision2"
         return "qwen3"
     ""
@@ -674,25 +677,35 @@ fn clef_temp(g Gguf, arch str, q DQuestion) float
 
 ## `ail-llm decide MODEL.gguf REQUEST.json`: the response JSON, then a line of
 ## timings on stderr.
-pub fn decide_run(args List[str]) str ! Fail
-    if args.len() < 3
-        return Fail(msg: "decide takes MODEL.gguf REQUEST.json [--act 8] (a /v1/systemone request: state, questions)")
-    path := args[1]
+## A decision model loaded once: its file, template, decision type, model,
+## tokenizer, format and head (Clef's joint head or Decision 2's), for
+## `decide_json` to answer one request after another.
+pub struct Decider
+    path str
+    g Gguf
+    pub arch str
+    tpl str
+    pub dtype str
+    m Model
+    tk Tokenizer
+    fmt DFormat
+    clef Clef? = none
+    vd2 Vd2? = none
+
+## True when `path` is a GGUF decision model (Clef, vLLM Decision 2), which
+## `ail-llm serve` answers with `POST /v1/systemone` instead of completions.
+pub fn is_decision(path str) bool
+    if not is_gguf(path)
+        return false
+    d := fs.map(path) else return false
+    g := read_gguf(d) else return false
+    decision_base(g, mstr(g, "general.architecture", "")) != ""
+
+## Loads the decision model `path` (`act8`: 8-bit activations, `--act 8`; `kv`: the attention cache, `--kv f16|f64|i8`,
+## f16 by default as for text models and llama-server).
+pub fn load_decider(path str, act8 bool, kv str) Decider ! Fail
     if not is_gguf(path)
         return Fail(msg: "decide takes a GGUF file")
-    mut act8 := false
-    mut ai := 3
-    while ai < args.len()
-        if args[ai] == "--act" and ai + 1 < args.len() and args[ai + 1] == "8"
-            act8 = true
-            ai += 2
-        elif args[ai] == "--act" and ai + 1 < args.len() and args[ai + 1] == "exact"
-            ai += 2
-        else
-            return Fail(msg: "decide: unknown option {args[ai]} (--act 8|exact)")
-    t0 := time.mono_ns()
-    text := fs.read_text(args[2]) else return Fail(msg: "cannot read {args[2]}")
-    body := parse_json(text) else return Fail(msg: "{args[2]} is not JSON")
     d := fs.map(path) else return Fail(msg: "cannot map {path}")
     g := read_gguf(d)?
     arch := mstr(g, "general.architecture", "")
@@ -700,58 +713,107 @@ pub fn decide_run(args List[str]) str ! Fail
         return Fail(msg: "{path}: not a decision model this runs (Clef, vLLM Decision 2)")
     tpl := (g.meta.get("tokenizer.chat_template.systemone") else return Fail(msg: "decision model has no \"systemone\" template")).s
     dtype := (g.meta.get("{arch}.decision.type") else return Fail(msg: "{path}: no decision type")).s
-    qs := parse_questions(body, dtype)?
     mut m := load_gguf_as(path, true, act8)?
+    m.kv_f16 = kv != "f64"
+    m.kv_i8 = kv == "i8"
+    if m.kv_i8
+        m.kv8 = kv8_from_env(m.cfg.hd)?
+        kv8_fits_model(m)?
     set_act8(mut m, act8)
     tk := load_gguf_tokenizer(path, d, g)?
-    state := body.get("state") else Json.Null
     fmt := decision_format(g, arch, dtype)
+    if dtype == "clef"
+        head := load_clef(path, arch)?
+        return Decider(
+            path: path,
+            g: g,
+            arch: arch,
+            tpl: tpl,
+            dtype: dtype,
+            m: m,
+            tk: tk,
+            fmt: fmt,
+            clef: head,
+        )
+    head := load_vd2(path, arch)?
+    Decider(path: path, g: g, arch: arch, tpl: tpl, dtype: dtype, m: m, tk: tk, fmt: fmt, vd2: head)
+
+## Answers one `/v1/systemone` request body (state, questions) with
+## llama-server's answer: the model, an answer per question and the usage.
+## `AIL_LLM_DECIDE_IDS` and `AIL_LLM_DECIDE_SCORES` print the prompt ids and
+## the head's scores on standard error.
+pub fn decide_json(dc Decider, body Json) Json ! Fail
+    qs := parse_questions(body, dc.dtype)?
+    state := body.get("state") else Json.Null
     show_ids := env.get("AIL_LLM_DECIDE_IDS") != none
     show_scores := env.get("AIL_LLM_DECIDE_SCORES") != none
-    load_ms := time.since_ms(t0)
-    t1 := time.mono_ns()
     mut answers := Json.Obj([])
     mut ntok := 0
-    if dtype == "clef"
+    if head := dc.clef
         # All the questions in one prompt, one pass and the joint head.
-        head := load_clef(path, arch)?
-        toks, qspans, ospans := clef_prompt(tpl, tk, state, qs)?
+        toks, qspans, ospans := clef_prompt(dc.tpl, dc.tk, state, qs)?
         if show_ids
             io.eprint("ids {toks.map(|t| "{t}").join(" ")}")
-        mut c := new_cache(m)
-        hs := feed_hidden(m, mut c, toks)
-        scores := clef_scores(head, m, hs, toks, qspans, ospans)
+        mut c := new_cache(dc.m)
+        hs := feed_hidden(dc.m, mut c, toks)
+        scores := clef_scores(head, dc.m, hs, toks, qspans, ospans)
         if show_scores
             io.eprint("scores {scores.map(|s| "{s:.6}").join(" ")}")
         ntok = toks.len()
         mut i := 0
         for q in qs
             n := q.keys.len()
-            answers.set(q.id, clef_answer(q, scores[i..i + n], clef_temp(g, arch, q), fmt))
+            answers.set(q.id, clef_answer(q, scores[i..i + n], clef_temp(dc.g, dc.arch, q), dc.fmt))
             i += n
-    else
+    elif head := dc.vd2
         # Decision 2: a prompt and a pass a question.
-        head := load_vd2(path, arch)?
         for q in qs
-            toks, qspans, ospans := clef_prompt(tpl, tk, state, [q])?
+            toks, qspans, ospans := clef_prompt(dc.tpl, dc.tk, state, [q])?
             if show_ids
                 io.eprint("ids {toks.map(|t| "{t}").join(" ")}")
-            mut c := new_cache(m)
-            hs := feed_hidden(m, mut c, toks)
-            scores := vd2_scores(head, m, hs, qspans[0], ospans)
+            mut c := new_cache(dc.m)
+            hs := feed_hidden(dc.m, mut c, toks)
+            scores := vd2_scores(head, dc.m, hs, qspans[0], ospans)
             if show_scores
                 io.eprint("scores {scores.map(|s| "{s:.6}").join(" ")}")
             ntok += toks.len()
-            answers.set(q.id, clef_answer(q, scores, clef_temp(g, arch, q), fmt))
-    run_ms := time.since_ms(t1)
+            answers.set(q.id, clef_answer(q, scores, clef_temp(dc.g, dc.arch, q), dc.fmt))
     mut res := Json.Obj([])
-    res.set("model", Json.Str(path.split("/").last() else path))
+    res.set("model", Json.Str(dc.path.split("/").last() else dc.path))
     res.set("answers", answers)
     mut usage := Json.Obj([])
     usage.set("input_tokens", Json.Num(ntok.to_float()))
     usage.set("output_tokens", Json.Num(0.0))
     res.set("usage", usage)
-    io.eprint("load {load_ms} ms | {ntok} prompt tokens and the head in {run_ms} ms")
+    res
+
+pub fn decide_run(args List[str]) str ! Fail
+    if args.len() < 3
+        return Fail(msg: "decide takes MODEL.gguf REQUEST.json [--act 8] [--kv f16|f64|i8] (a /v1/systemone request: state, questions)")
+    path := args[1]
+    mut act8 := false
+    mut kv := "f16"
+    mut ai := 3
+    while ai < args.len()
+        if args[ai] == "--act" and ai + 1 < args.len() and args[ai + 1] == "8"
+            act8 = true
+            ai += 2
+        elif args[ai] == "--act" and ai + 1 < args.len() and args[ai + 1] == "exact"
+            ai += 2
+        elif args[ai] == "--kv" and ai + 1 < args.len() and ["f16", "f64", "i8"].contains(args[ai + 1])
+            kv = args[ai + 1]
+            ai += 2
+        else
+            return Fail(msg: "decide: unknown option {args[ai]} (--act 8|exact, --kv f16|f64|i8)")
+    t0 := time.mono_ns()
+    text := fs.read_text(args[2]) else return Fail(msg: "cannot read {args[2]}")
+    body := parse_json(text) else return Fail(msg: "{args[2]} is not JSON")
+    dc := load_decider(path, act8, kv)?
+    load_ms := time.since_ms(t0)
+    t1 := time.mono_ns()
+    res := decide_json(dc, body)?
+    ntok := ((res.get("usage") else Json.Null).num("input_tokens") else 0.0).to_int()
+    io.eprint("load {load_ms} ms | {ntok} prompt tokens and the head in {time.since_ms(t1)} ms")
     res.to_text()
 
 @test fn decide_questions_and_answers()

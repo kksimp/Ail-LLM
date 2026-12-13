@@ -18,6 +18,15 @@ use std.time
 # The last norm gives the logits (through the tied embedding) and, through
 # `nextn.post_projection`, the hidden state of the next step.
 #
+# Where the file has the assistant's ordered embedding (`masked_embd_centroids`
+# and `masked_embd_ordering`, Hugging Face's `use_ordered_embeddings`, which
+# llama.cpp's converter leaves out and `tools/g4a_centroids.py` adds), the
+# logits are those of Hugging Face's `Gemma4AssistantMaskedEmbedder`: the
+# centroids score the state, and only the tokens of the `CENTROID_TOP_K` best
+# clusters get a logit through the embedding, the others the smallest of those
+# less one. A step then reads a few thousand rows of the embedding instead of
+# all of them.
+#
 # To draft after an exact prefix of N tokens (the main model's cache holding
 # positions 0 to N-2), the first step reads token N-1 and the main model's
 # last hidden state at N-2 after its final norm (kept by `Model.taps`), the
@@ -58,6 +67,14 @@ pub struct G4Assist
     ## read.
     pub src_swa int
     pub src_full int
+    ## The ordered embedding's centroids and each cluster's tokens, cluster
+    ## after cluster (none: the whole embedding gives the logits), and the
+    ## embedding's rows copied in that order (`pd`, read by `pe`), so that a
+    ## cluster's rows are one run of them.
+    cent QLin? = none
+    order List[int] = []
+    pd bytes? = none
+    pe QLin? = none
 
 ## Loads the Gemma 4 assistant at `path` for main model `m` (Gemma 4).
 pub fn load_g4assist(path str, m Model) G4Assist ! Fail
@@ -129,7 +146,85 @@ pub fn load_g4assist(path str, m Model) G4Assist ! Fail
     )
     if e.embed.rows < m.cfg.vocab
         return Fail(msg: "{path}: {e.embed.rows} tokens for the main model's {m.cfg.vocab}")
+    if g.tensors.contains("masked_embd_centroids.weight")
+        and g.tensors.contains("masked_embd_ordering")
+        cent := glin(d, g, "masked_embd_centroids")?
+        order := gints(d, g, "masked_embd_ordering")?
+        if cent.cols != e.embed.cols or order.len() != e.embed.rows or order.len() % cent.rows != 0
+            return Fail(msg: "{path}: an ordered embedding of {cent.rows} clusters over {order.len()} tokens")
+        if order.any(|t| t < 0 or t >= e.embed.rows)
+            return Fail(msg: "{path}: masked_embd_ordering names a token past the vocabulary")
+        rb := need(g.tensors, "token_embd.weight")?.nbytes / e.embed.rows
+        chunks := order.len() / ORDER_CHUNK
+        parts := [order_rows(d, e.embed, rb, order, i * ORDER_CHUNK) par for i in 0..chunks]
+        mut all := List[u8]()
+        for part in parts
+            all.push_bytes(part)
+        mut pe := e.embed
+        pe.woff = 0
+        mut ec := e
+        ec.cent = cent
+        ec.order = order
+        ec.pd = bytes.from_list(all)
+        ec.pe = pe
+        return ec
     e
+
+## Clusters of the ordered embedding whose tokens get logits (Hugging Face's
+## `centroid_intermediate_top_k`).
+CENTROID_TOP_K := 32
+
+## `m`'s `n` rows from byte `woff`.
+fn sub_rows(m QLin, woff int, n int) QLin
+    mut r := m
+    r.woff = woff
+    r.rows = n
+    r
+
+## Tokens of the ordered embedding a task of its copy takes.
+ORDER_CHUNK := 4096
+
+## The rows of `m` (`rb` bytes each) of tokens `order[at..at + ORDER_CHUNK]`,
+## one after the other.
+fn order_rows(d bytes, m QLin, rb int, order List[int], at int) bytes
+    mut out := List[u8]()
+    for t in order[at..(at + ORDER_CHUNK).min(order.len())]
+        out.push_bytes(d[m.woff + t * rb..m.woff + (t + 1) * rb])
+    bytes.from_list(out)
+
+## An integer tensor (I32 or I64) of the file.
+fn gints(d bytes, g Gguf, name str) List[int] ! Fail
+    t := need(g.tensors, name)?
+    if t.dtype == "I32"
+        return [d.i32_le(t.off + 4 * i) for i in 0..t.nbytes / 4]
+    if t.dtype == "I64"
+        return [d.i64_le(t.off + 8 * i) for i in 0..t.nbytes / 8]
+    Fail(msg: "{name}: expected I32 or I64, found {t.dtype}")
+
+## The logits of the last norm's state `xn`: through the whole embedding, or
+## the ordered embedding's (Hugging Face's `Gemma4AssistantMaskedEmbedder`).
+fn g4a_logits(e G4Assist, xn List[float]) List[float]
+    cent := e.cent else return matvec(e.d, e.embed, e.bf, xn)
+    pe := e.pe else return matvec(e.d, e.embed, e.bf, xn)
+    pd := e.pd else return matvec(e.d, e.embed, e.bf, xn)
+    cl := matvec(e.d, cent, e.bf, xn)
+    per := e.order.len() / cl.len()
+    k := CENTROID_TOP_K.min(cl.len())
+    best := [i for i in 0..cl.len()].sorted(by: |i| -cl[i])[..k]
+    # The chosen clusters' runs of the copied rows, as one product.
+    rb := pd.len() / e.order.len()
+    subs := [sub_rows(pe, c * per * rb, per) for c in best]
+    yss := matvecs(pd, subs, e.bf, xn)
+    mut lo := yss[0][0]
+    for ys in yss
+        for y in ys
+            lo = lo.min(y)
+    mut out := [lo - 1.0 for _t in 0..e.embed.rows]
+    for i in 0..k
+        base := best[i] * per
+        for j in 0..per
+            out[e.order[base + j]] = yss[i][j]
+    out
 
 ## A list of booleans of the metadata, `n` of them.
 fn meta_bools(d bytes, g Gguf, key str, n int) List[bool] ! Fail
@@ -192,7 +287,7 @@ fn g4a_step(e G4Assist, m Model, tok int, h List[float], pos int, n int)(List[fl
         dn := rms(matvec(e.d, l.fd, e.bf, gelu_mul(gu[0], gu[1])), l.fpn, e.eps)
         x = [(dn[i] + r[i]) * l.os for i in 0..r.len()]
     xn := rms(x, e.norm, e.eps)
-    (matvec(e.d, e.embed, e.bf, xn), matvec(e.d, e.post, e.bf, xn))
+    (g4a_logits(e, xn), matvec(e.d, e.post, e.bf, xn))
 
 impl Drafter for G4aDrafter
     fn propose(self, seq List[int], k int, min_p int, stop Atomic[bool]) Proposal

@@ -26,6 +26,10 @@ pub MOE_OAI := 1
 pub MOE_RELU := 2
 ## GeGLU, `gelu(gate) * up` by the tanh form (Grok's experts, `ggml_gelu`).
 pub MOE_GELU := 3
+## The squared ReLU of the up product alone, `relu(up)^2`, for experts with
+## no gate (Nemotron-H MoE, `LLM_FFN_RELU_SQR`): their gate is their up
+## matrix (`gmoe`), so both products are the same numbers.
+pub MOE_RELU_SQR := 4
 
 ## The router: `rows` (experts) by `cols` floats read in place (F32 or F16,
 ## `dtype`) from `off`, or a quantized matrix (`q`); `bias` added to its
@@ -282,12 +286,18 @@ fn moe_act(mo Moe, g List[float], u List[float]) List[float]
         return [(if g[i] > 0.0 then g[i] else 0.0) * u[i] for i in 0..g.len()]
     if mo.act == MOE_GELU
         return [gelu_tanh(g[i]) * u[i] for i in 0..g.len()]
+    if mo.act == MOE_RELU_SQR
+        return relu_sqr(u)
     mut out := List[float]()
     for i in 0..g.len()
         x := if g[i] > 7.0 then 7.0 else g[i]
         y := if u[i] > 7.0 then 7.0 elif u[i] < -7.0 then -7.0 else u[i]
         out.push(x / (1.0 + (-1.702 * x).exp()) * (y + 1.0))
     out
+
+## `relu(u)^2` each.
+fn relu_sqr(u List[float]) List[float]
+    [if a > 0.0 then a * a else 0.0 for a in u]
 
 ## gpt-oss's clamped SwiGLU of gate `g` and up `u` (`ggml_swiglu_oai`,
 ## alpha 1.702, limit 7).
@@ -305,6 +315,8 @@ fn sh_act(mo Moe, g List[float], u List[float]) List[float]
         return oai_act(g, u)
     if mo.act == MOE_GELU
         return [gelu_tanh(g[i]) * u[i] for i in 0..g.len()]
+    if mo.act == MOE_RELU_SQR
+        return relu_sqr(u)
     lim := mo.sh_clamp
     if lim <= 0.0
         return g.silu_mul(u, 0, g.len())
@@ -751,7 +763,10 @@ fn seq_products(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) Li
             mut y := List[float]()
             if is_dq(q.fmt)
                 ps.push(no_gpack())
-                y = dq_rows(d, q, llama_in(x, q), 0, q.rows)
+                if q.llr
+                    y = dq_rows(d, q, llama_input(x, q.fmt), 0, q.rows)
+                else
+                    y = dq_rows(d, q, x, 0, q.rows)
             else
                 mut j := 0
                 while j < i and (is_dq(ms[j].fmt) or not same_gpack(ms[j], q))
@@ -857,6 +872,7 @@ MOE_SOFTMAX_ARCHS := [
 ]
 
 MOE_SIGMOID_ARCHS := [
+    "nemotron_h_moe",
     "afmoe",
     "minicpm5_moe",
     "glm4moe",
@@ -921,6 +937,8 @@ fn moe_act_of(arch str) int
         return MOE_RELU
     if arch == "grok"
         return MOE_GELU
+    if arch == "nemotron_h_moe"
+        return MOE_RELU_SQR
     MOE_SILU
 
 ## Bienenelfe (`kolibri1` its older name): the selection bias goes on the
@@ -980,8 +998,11 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, wd int) Moe ! Fail
     if used < 1 or used > n
         return Fail(msg: "{p}: {used} of {n} experts")
     fused := g.tensors.contains("{p}.ffn_gate_up_exps.weight")
-    gname := if fused then "{p}.ffn_gate_up_exps" else "{p}.ffn_gate_exps"
     uname := if fused then "{p}.ffn_gate_up_exps" else "{p}.ffn_up_exps"
+    # Experts with no gate (Nemotron-H MoE) read their up matrix as the gate
+    # (`MOE_RELU_SQR` reads the up product alone).
+    ungated := not fused and not g.tensors.contains("{p}.ffn_gate_exps.weight")
+    gname := if fused then "{p}.ffn_gate_up_exps" elif ungated then uname else "{p}.ffn_gate_exps"
     gate := glin(d, g, gname)?
     up := glin(d, g, uname)?
     down := glin(d, g, "{p}.ffn_down_exps")?
@@ -1019,11 +1040,10 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, wd int) Moe ! Fail
         # llama.cpp limits the shared expert's SwiGLU after the SiLU
         # (`sh_act`), except for `SH_GATE_FIRST_ARCHS`, whose gate it clamps
         # first (`ggml_swiglu_clamp`).
-        sh = [
-            glin(d, g, "{p}.ffn_gate_shexp")?,
-            glin(d, g, "{p}.ffn_up_shexp")?,
-            glin(d, g, "{p}.ffn_down_shexp")?,
-        ]
+        # A shared expert with no gate reads its up matrix as the gate
+        # (Nemotron-H MoE, `MOE_RELU_SQR`).
+        sh_g := if g.tensors.contains("{p}.ffn_gate_shexp.weight") then "{p}.ffn_gate_shexp" else "{p}.ffn_up_shexp"
+        sh = [glin(d, g, sh_g)?, glin(d, g, "{p}.ffn_up_shexp")?, glin(d, g, "{p}.ffn_down_shexp")?]
     # Grok 2's dense MLP beside the experts: the shared expert's place,
     # their sum times sqrt(2) / 2 (llama.cpp's graph).
     grok_dense := arch == "grok" and g.tensors.contains("{p}.ffn_up.weight")

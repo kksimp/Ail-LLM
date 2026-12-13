@@ -450,9 +450,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (151)
+## Runs (156)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`, `deepseek32`, `glm-dsa`, `mistral-large4`, `dots3note`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `minimax-01`, `minimax-m3`, `deepseek4`, `deepseek41`, `qwen4exp`, `xing4_0`, `graniteswitch`, `raon1`
+`llama`, `falcon`, `gpt2`, `gptneox`, `gptj`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`, `deepseek32`, `glm-dsa`, `mistral-large4`, `dots3note`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `minimax-01`, `minimax-m3`, `deepseek4`, `deepseek41`, `qwen4exp`, `xing4_0`, `graniteswitch`, `raon1`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `pangu-embedded`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -466,7 +466,39 @@ become Q4_0 at load, value for value, and run on its kernels; its `attn_sub_norm
 `ffn_sub_norm` come before the output and down projections. Nanbeige's
 `num_loops` (`src/llm/nanbeige.ail`) runs the layers again, the final norm between loops;
 Apertus's xIELU (`src/llm/apertus.ail`) takes its four numbers per layer from the file.
-`gptj` stays out: llama.cpp names it but has no graph to compare with.
+`gptj` (GPT-J) has no graph in llama.cpp and no class in its converter, only the name and
+the tensor names: `tools/gptj_gguf.py HF_DIR --outfile OUT.gguf` adds the class to
+llama.cpp's converter, and the decoder runs it as metadata says (LayerNorm with biases,
+attention and MLP from the same norm, rotation of `rotary_dim` features in adjacent pairs,
+llama.cpp's normal rotation, a biased head). Checked against transformers' GPTJForCausalLM
+in float64 on two random checkpoints (64 wide, 4 layers, rotation of 8 of 16, GPT-J's
+tokenizer; cloud x86-64): the prompt ids equal, 32 greedy tokens equal on two prompts (down
+to a reference margin of 0.0009), first logits within 0.0016 (F32) and 0.0035 (F16), within
+0.0001 with `--kv f64`.
+
+`nemotron_h` (Nemotron-H) puts one part in each layer, read through the layer's one RMS norm
+into the residual: a Mamba 2 mixer, attention without positions, or an MLP of squared ReLU
+with no gate (llama.cpp's `src/models/nemotron-h.cpp`; the file's `head_count_kv` and
+`feed_forward_length` per layer say which). The mixers run as Mamba 2's (`src/llm/ssm.ail`),
+the other two as lone layers (`src/llm/lone.ail`). Checked on two random checkpoints from
+transformers' NemotronHForCausalLM (64 wide, pattern `M*-M-*`, 8 mixer heads in 2 groups,
+written by llama.cpp's `convert_hf_to_gguf.py`; cloud x86-64): against transformers in
+float64, the prompt ids equal, 32 greedy tokens equal on two prompts (down to a reference
+margin of 0.0011) in passes and with `--stepwise`, first logits within 0.0006 (F32) and 0.0052
+(F16), within 0.0000013 with `--kv f64`; 32 tokens equal llama.cpp's on both prompts.
+
+`nemotron_h_moe` (Nemotron-H MoE, Nemotron 3) has experts in place of the MLPs: the router's
+sigmoid with `exp_probs_b` picks them, their weights normalized and scaled as the file says;
+experts and the shared expert have no gate (`relu(up)^2`, `MOE_RELU_SQR` in
+`src/llm/moe.ail`, which reads each expert's up matrix as its gate), and a file with
+`moe_latent_size` runs the experts in the latent (`ffn_latent_down`, `ffn_latent_up`), the
+router and shared expert on the full width. Checked the same way on three random checkpoints
+(pattern `ME*EME`, 8 experts, 2 used, one shared; one with a latent of 32): against
+transformers in float64 (`experts_implementation="eager"`), 32 greedy tokens equal on two
+prompts each (passes and `--stepwise`, reference margin down to 0.0006), first logits within
+0.00036 (F32) and 0.0032 (F16), within 0.0000016 with `--kv f64`; 32 tokens equal
+llama.cpp's. On a Q8_0 copy the tokens part from llama.cpp's at near ties (the random
+checkpoints' margins are a few hundredths).
 
 ## Embeddings (6)
 
@@ -477,13 +509,9 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 `llama-embedding` does, pooling and dense projections from the metadata
 ([USAGE.md](USAGE.md#embeddings)).
 
-## Encoders and embedding models, not yet (8)
+## Encoders and embedding models, not yet (7)
 
-`clip`, `nomic-bert-moe`, `neo-bert`, `jina-bert-v3`, `eurobert`, `gemma-embedding2`, `pangu-embedded`, `llama-embed`
-
-## State-space, recurrent and hybrid models (3)
-
-`plamo2`, `nemotron_h`, `nemotron_h_moe`
+`clip`, `nomic-bert-moe`, `neo-bert`, `jina-bert-v3`, `eurobert`, `gemma-embedding2`, `llama-embed`
 
 ## Mixture of experts, not yet (1)
 
@@ -506,10 +534,10 @@ their main model through `--helper` ([USAGE](USAGE.md), "A helper model drafts")
 `dflash` runs the plain DFlash graph only; its DSpark, DFlash2 and LiliCorr variants are
 refused.
 
-## Decision models (2)
+## Decision models (3)
 
 `clef` answers the questions of a request in one pass and writes no text
-(`ail-llm decide`, [USAGE](USAGE.md#decision-models-decide)): its Qwen 3.5 backbone runs as
+(`ail-llm decide`, or `serve` answering `POST /v1/systemone`, [USAGE](USAGE.md#decision-models-decide)): its Qwen 3.5 backbone runs as
 `qwen35`, and its joint head (`src/llm/decide.ail`) scores each option. A plain run of a
 decision file is refused. Checked against llama-server's `/v1/systemone` with
 ggml-org's Clef-Flash Q4_K_M (cloud x86-64): the same prompt tokens (381 and 253) and every
@@ -524,9 +552,12 @@ counts, probabilities within 0.008 and expected scores within 0.023; llama.cpp's
 f16 and f32 caches differ by a third of that, ail-llm's f64 sits beyond its f32 one.
 The tenth case is refused with llama.cpp's message.
 
-## Other decoders, not yet (2)
-
-`gptj`, `clef-omni` (Clef with audio and video input)
+`clef-omni` (Cloudflare's Clef Omni, 30B with 3B active) puts the same head on a Qwen 3 VL
+mixture of experts, run as `qwen3vlmoe`; text requests only, its audio, image and video
+input (llama.cpp's mmproj) not yet. No published GGUF fits the machine, so
+`tools/tiny_clef.py` puts a random Clef head on a `tools/tiny_gguf.py qwen3vlmoe` backbone
+with Clef-Flash's tokenizer and template: two seeds, both requests, the same tokens and
+answers as llama-server, every probability and score within 0.0003.
 
 ## Checked on the PC
 
@@ -648,6 +679,20 @@ same weights written out as F32 (`llama-quantize --allow-requantize`) every toke
 | Granite 4.0 H 350M (ibm-granite/granite-4.0-h-350m-GGUF) | `granitehybrid` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
 | Falcon-H1 0.5B Instruct (ggml-org/Falcon-H1-0.5B-Instruct-Q8_0-GGUF) | `falcon-h1` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on 4 prompts |
 | Jamba 900M v0.13 (bartowski/pszemraj_jamba-900M-v0.13-KIx2-GGUF) | `jamba` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
+| PLaMo 2 1B (mmnga/plamo-2-1b-gguf) | `plamo2` | Q8_0 | cloud x86-64 | 32 tokens equal llama.cpp's on the F32 copy (4 prompts, English, code and Japanese, also `--stepwise`), prompt ids equal `llama-tokenize`'s; llama.cpp prints only `&` on the Q8_0 file (and on a Q8_0 it makes from the F32 copy), where this runs it to the same text as the F32 copy |
+| openPangu-Embedded 1B V1.1 (noctrex/openPangu-Embedded-1B-V1.1-GGUF) | `pangu-embedded` | Q4_K_M | cloud x86-64 | all match (3 prompts), prompt ids equal `llama-tokenize`'s |
+
+PLaMo 2's mixer (`Ssm.heads` in `src/llm/ssm.ail`) is Mamba's projections around Mamba-2's
+scan: each head's gate and input from the input projection, the convolution of the inputs
+(no bias), B, C and the time step's input from `ssm_x` each through its RMSNorm, one time step
+a head from `ssm_dt`, the scan with one decay and `D` a head and one group, then each head's
+gate. Its layers norm the mixer's and the MLP's outputs again (`post_attention_norm`,
+`post_ffw_norm`); its attention layers are plain ones (fused QKV, a query norm a head). The
+GPU's recurrent layers (`--gpu-layers exact`) refuse it.
+
+openPangu-Embedded is a llama-style decoder for devices (biases on the query, key, value and
+output projections, NEOX RoPE, a SentencePiece tokenizer), not an embedding model; it runs on the
+plain decoder path.
 
 ### On the GPU: the recurrent layers
 

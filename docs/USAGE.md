@@ -1092,7 +1092,9 @@ about log2(n) earlier positions, further apart the further back: one `d` tokens 
 each `d` from 2^k to 2^(k+1) - 1. What that means:
 
 - A prompt goes in long runs of up to 256 tokens (`steps_hidden_long`, src/llm/model.ail;
-  `AIL_LLM_REC_PASS`): the products read each matrix once a 16-token pass as before, and
+  `AIL_LLM_REC_PASS`; LFM2 too): the products of a run's 16-token passes go in one
+  parallel loop, each task taking its rows through every pass while they are in cache
+  (`gmatvecs_k_runs`, src/llm/gq.ail; the same kernel calls, so the same numbers), and
   the scan of each state-space layer, each gated delta net and RWKV's wkv run a run at a
   time, a part of the heads a task over every token, with the state changed in place and
   only the states the cache can go back to kept (the run's last few, and its marks or
@@ -1103,7 +1105,12 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
   401 tokens, before and after (llama.cpp CPU, same box, prompt of 400): Falcon-H1 0.5B
   Q4_K_M 24 -> 44 (444), Granite 4.0 H 350M Q4_K_M 34 -> 67 (750), RWKV7 G1h 1.5B Q4_K_M
   12 -> 30, Qwen3.5 0.8B Q8_0 15 -> 31. The rest of the gap is mostly the products, as
-  for the plain decoder of the same size (Qwen2.5 0.5B Q4_K_M: 69 against 330).
+  for the plain decoder of the same size (Qwen2.5 0.5B Q4_K_M: 69 against 330). Products of
+  a run in one loop, and LFM2 in runs (another cloud box, 400 tokens, before -> after,
+  llama.cpp built for AVX2 only in brackets): LFM2 1.2B Q4_K_M 98-100 -> 136-140 (192),
+  Falcon-H1 0.5B 117-132 -> 144-147, Granite 4.0 H 350M 182-184 -> 207-208 (535), Qwen3.5
+  0.8B Q4_K_M 87-96 -> 95-101 (283), Mamba 1.4B 49 -> 56-57, RWKV7 1.5B 52-55 -> 61-63;
+  a run of LFM2 holds about 140 MB more at its peak.
   Mamba's (Mamba 1, Jamba, Falcon Mamba) run computes `ssm_x` and `ssm_dt` for the whole
   run at once, a dequantized-row matrix (Q5_0 `ssm_dt`, too few bytes to widen) dequantizing
   each row once for every token of the run (`dq_matvecs`, src/llm/gq.ail), and a row is
@@ -1221,7 +1228,7 @@ them at offsets; on Vulkan, whose built-in kernels ignore those offsets at this 
 ## Decision models (`decide`)
 
 `decide` answers a request of llama.cpp's `/v1/systemone` API with a decision model
-(GGUF `{arch}.decision.type` `clef` or `vllm-decision2`) and prints the response JSON: for each question
+(GGUF `{arch}.decision.type` `clef` or `vllm-decision2`; architectures `clef`, `clef-omni`, `vllm-decision2`) and prints the response JSON: for each question
 its choice, score or `noul` probability, with the probabilities of the options and a
 confidence, as llama-server gives them. No text is generated: the file's `systemone`
 template lays out the state and every question in one prompt, each question and option a
@@ -1241,13 +1248,32 @@ normalized entropy as the confidence.
 ```sh
 ./run.sh decide Clef-Flash-Q4_K_M.gguf request.json            # {"model":...,"answers":{...},"usage":{...}}
 ./run.sh decide Clef-Flash-Q4_K_M.gguf request.json --act 8
+./run.sh decide Clef-Flash-Q4_K_M.gguf request.json --kv f64      # the exact cache
 ```
 
 A request is `{"state": TEXT_OR_JSON, "questions": {ID: {"type": "choice"|"score"|"noul",
 "instructions": ..., "criteria": ...}}}`. `AIL_LLM_DECIDE_IDS=1` prints the prompt's ids
 and `AIL_LLM_DECIDE_SCORES=1` the raw option scores on stderr. Measured (cloud x86, 4
 threads, Clef-Flash 9B Q4_K_M): 381 tokens in 114 s, 75 s with `--act 8` (llama-server 8 s);
-the probabilities match llama-server's to within 0.0008 either way.
+the probabilities match llama-server's to within 0.0008 either way. `decide` uses the
+attention cache of text models (`--kv f16` by default, as llama-server; `--kv f64` exact,
+`--kv i8`; `serve` takes the same). Its attention read each block's keys and values
+through a copy of the block until 2026-12-13: a 726-token request took 206 s with `--act 8`,
+75 s since (148 s exact; llama.cpp built for AVX2 alone: 400 tokens at 23 tok/s). On that
+request the largest difference from llama-server's probabilities is 0.013 with `--act 8`
+(0.009 with `--kv f64`), 0.017 exact (either cache), at the same speed. Half of what is left
+is the file's Q8_0 matrices, which still go through `gk_rows`.
+
+`serve` keeps a decision model loaded and answers request after request
+(`src/serve/serve_decide.ail`): with `--http ADDR` as llama-server does, `POST /v1/systemone`
+with the same body and answer (other paths are 404); over standard input one request a
+line, the answer line adding the request's `id` and `ms_total`, or `{"id", "error"}`.
+`--act 8` and `--hello` work as for text models; the answers are those of `decide`.
+
+```sh
+./run.sh serve Clef-Flash-Q4_K_M.gguf --http 127.0.0.1:8080
+curl -s -X POST --data-binary @request.json http://127.0.0.1:8080/v1/systemone
+```
 
 ## Drafts
 
@@ -1417,6 +1443,18 @@ cache: its layers' queries attend over the main model's keys and values (those i
 window and global layers read), and each step reads a token with a hidden state, the
 first the main model's last one after its final norm, the next the one the step before
 gave, all at the next position, as llama.cpp's `draft-mtp` runs it.
+
+The assistant's logits cover the whole vocabulary, 262,144 rows of its embedding a
+drafted token. Google's assistants also carry an ordered embedding (Hugging Face's
+`use_ordered_embeddings`: 2048 centroids, and the tokens of each cluster), which llama.cpp's
+converter leaves out. `tools/g4a_centroids.py ASSISTANT.gguf HF_DIR OUT.gguf` adds it as
+`masked_embd_centroids.weight` and `masked_embd_ordering` (llama.cpp still loads the file),
+and the assistant then scores the centroids and gives logits only to the tokens of the best
+32 clusters, as Hugging Face's `Gemma4AssistantMaskedEmbedder` does; at load it copies its
+embedding's rows in cluster order, so the chosen clusters are one product. A drafted token's
+head went from 7 ms to 0.9 ms (cloud x86, 4 threads, Q8_0 assistant), the drafts and their
+acceptance unchanged on the prompt measured (37 of 43 chosen), the output that of plain
+decoding.
 
 Measured (cloud x86, 4 threads, Gemma 4 E2B Q4_K_M with Google's E2B assistant,
 converted to F32, greedy): output the same as plain decoding; with the self-check held
@@ -1648,6 +1686,7 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
+src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
