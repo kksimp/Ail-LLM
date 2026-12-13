@@ -1376,6 +1376,21 @@ positions and the head for 15), as much as 6 of the main model's tokens, and the
 reads raw text badly, so the self-check turns it off: 64 tokens with `--chat` took 16.8 s
 against 10.3 s plain, the cost of one window.
 
+**A Gemma 4 assistant.** `--helper FILE.gguf` takes Gemma 4's assistant too
+(`general.architecture` `gemma4-assistant`, from llama.cpp's converter;
+[src/llm/g4assist.ail](../src/llm/g4assist.ail)), for a Gemma 4 main model. It keeps no
+cache: its layers' queries attend over the main model's keys and values (those its last
+window and global layers read), and each step reads a token with a hidden state, the
+first the main model's last one after its final norm, the next the one the step before
+gave, all at the next position, as llama.cpp's `draft-mtp` runs it.
+
+Measured (cloud x86, 4 threads, Gemma 4 E2B Q4_K_M with Google's E2B assistant,
+converted to F32, greedy): output the same as plain decoding; with the self-check held
+off, 35 of 45 drafted tokens were chosen, and the drafts equal llama.cpp's at 17 of the
+20 prefixes both drafted after (51 of 60 tokens). Gemma 4 runs a pass a token at a time
+here, so a draft cannot pay yet and the self-check turns it off (128 tokens: 10.4 tok/s
+against 11.8 plain). llama.cpp gains with it on this box (19.3 tok/s against 13.1 plain).
+
 ## The checker gate, an opt-in mode (`--gate`)
 
 Off unless asked for. With `--gate` each finished line of generated AIL is checked by
