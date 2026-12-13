@@ -69,6 +69,9 @@ the hidden states and logits are the CPU's bit for bit, in both activation modes
 TQ formats run there too, as the Q4_0 they are widened to at load, IQ3_XXS, IQ3_S, IQ1_S and
 IQ1_M as the Q6_K they are widened to, and Q5_0 and IQ4_NL as Q8_0 when `AIL_LLM_WIDEN=1`
 widens them at load (else they stay on the CPU, which runs them as they are). F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
+the hidden states and logits are the CPU's bit for bit, in both activation modes. IQ4_NL, IQ4_XS,
+Q5_0 and the ternary TQ formats run there too, as the Q8_0 or Q4_0 they are widened to at
+load, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M as the Q6_K they are widened to with `AIL_LLM_WIDEN=1` (the CPU runs them in place on AIL's I-quant kernels otherwise). F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
 this program's own (`FL_MSL`): each row is AIL's `dot` (and `dot_f16_le`), the CPU's product of
 those formats, in software binary64 on the device, its 16 partial sums, their halvings and the
 last columns in the CPU's order, each weight widened exactly from its bits. Q4_1, Q5_1 and MXFP4
@@ -1080,7 +1083,10 @@ box (400-token prompt, 64 tokens): IQ3_S peaks at 1.5 GB instead of 4.2, IQ1_M 1
 3.7, Q5_0 1.8 instead of 5.6, TQ2_0 1.1 instead of 2.6, Q4_1 1.2 instead of 3.0, and the output
 is the same. Where a mapped file cannot be removed (Windows) the next load removes it.
 `AIL_LLM_WIDEN_MEM=1` widens and copies in memory instead (a peak of about twice the widened
-file).
+file). IQ1_M runs in place under `--act 8` (0.5 GB; its kernel decodes as fast as the widened
+Q6_K). IQ3_S still widens there, since its prompts run about twice as fast as Q6_K;
+`AIL_LLM_WIDEN=0` keeps it in place (0.8 GB instead of 1.5, decode about 20% and prompts about
+half as fast on the cloud box).
 
 `AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` that is kept, for any file that
 widens: the tensors are written a batch at a time and the file is mapped, so the load never holds
