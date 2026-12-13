@@ -49,9 +49,9 @@ fn pf_att_qb() int
 ## Whether `pf_att` serves a block's attention over `kv` with the options `ao`
 ## of its last token: the half-precision cache with the attention kernels
 ## (`att_kernels`), every query head of a KV head in one task (`g` is
-## `nh / nkv`), and none of the options that reshape the scores (a window,
-## ALiBi, sinks; a cap only in the single-precision mode, whose `attend_f16`
-## applies it), which `heads16` would apply.
+## `nh / nkv`), and none of the options that reshape the scores (ALiBi,
+## sinks; a cap and a sliding window only in the single-precision mode, whose
+## `attend_f16` applies them), which `heads16` would apply.
 fn pf_att_ok(kv List[ref KvBlock], ao AttOpt, g int, nh int, nkv int) bool
     pf_att_on()
         and not kv.is_empty()
@@ -60,7 +60,7 @@ fn pf_att_ok(kv List[ref KvBlock], ao AttOpt, g int, nh int, nkv int) bool
         and not kv_q8(kv[0])
         and g == nh / nkv
         and (ao.cap == 0.0 or ao.f32)
-        and ao.from == 0
+        and (ao.from == 0 or ao.f32 and ao.win > 0)
         and ao.alibi == 0.0
         and ao.sinks.is_empty()
 
@@ -78,11 +78,12 @@ fn pf_att(
     hd int,
     scale float,
     cap float,
+    win int,
     f32 bool,
 ) List[List[float]]
     qb := if f32 then pf_att32_qb() else pf_att_qb()
     nq := (qt.len() + qb - 1) / qb
-    tiles := pf_att_tiles(qt, kv, pos, nh, nkv, hd, scale, cap, f32, qb)
+    tiles := pf_att_tiles(qt, kv, pos, nh, nkv, hd, scale, cap, win, f32, qb)
     # tiles[(nq - 1 - a) * nkv + h] is tile `a` of KV head `h`: a list of its
     # tokens' outputs.
     mut out := List[List[float]]()
@@ -104,11 +105,12 @@ fn pf_att_flat(
     hd int,
     scale float,
     cap float,
+    win int,
     f32 bool,
 ) List[List[float]]
     qb := if f32 then pf_att32_qb() else pf_att_qb()
     nq := (qt.len() + qb - 1) / qb
-    tiles := pf_att_tiles(qt, kv, pos, nh, nkv, hd, scale, cap, f32, qb)
+    tiles := pf_att_tiles(qt, kv, pos, nh, nkv, hd, scale, cap, win, f32, qb)
     [pf_att_join(tiles, t, qb, nq, nkv, nh * hd) par for t in 0..qt.len()]
 
 ## Token `t`'s heads from the tiles of `pf_att_tiles`, joined.
@@ -130,12 +132,13 @@ fn pf_att_tiles(
     hd int,
     scale float,
     cap float,
+    win int,
     f32 bool,
     qb int,
 ) List[List[List[float]]]
     nt := qt.len()
     if f32
-        return pf_att32(qt, kv, pos, nh, nkv, hd, scale, cap, qb)
+        return pf_att32(qt, kv, pos, nh, nkv, hd, scale, cap, win, qb)
     nq := (nt + qb - 1) / qb
     # Tiles of the later tokens hold more keys: those go first, so the pool's
     # last tasks are the short ones.
@@ -249,12 +252,12 @@ fn att32_fast(hd int) bool
 ## (`AttOpt.f32`, from `Config.att32`, which the model takes from the
 ## environment when it loads), a
 ## half-precision cache, and none of the options that reshape the scores but
-## a cap, which `attend_f16` applies (the options `pf_att_ok` turns away, so a
-## block and its tokens agree).
+## a cap and a sliding window, which `attend_f16` applies (the options
+## `pf_att_ok` turns away, so a block and its tokens agree).
 fn att32_ok(bs List[ref KvBlock], ao AttOpt) bool
     ao.f32
         and bs[0].vh.len() > 0
-        and ao.from == 0
+        and (ao.from == 0 or ao.win > 0)
         and ao.alibi == 0.0
         and ao.sinks.is_empty()
 
@@ -290,6 +293,7 @@ fn heads32(
         kvh * hd * VH_ROW,
         ao.scale,
         ao.cap,
+        ao.win,
     )
     out
 
@@ -304,6 +308,7 @@ fn pf_att32(
     hd int,
     scale float,
     cap float,
+    win int,
     qb int,
 ) List[List[List[float]]]
     nt := qt.len()
@@ -325,6 +330,7 @@ fn pf_att32(
             hd,
             scale,
             cap,
+            win,
         ) par
         for j in 0..nq * nkv
     ]
@@ -344,6 +350,7 @@ fn pf_att32_tile(
     hd int,
     scale float,
     cap float,
+    win int,
 ) List[List[float]]
     qw := rep * hd
     mut q := List[float]()
@@ -365,6 +372,7 @@ fn pf_att32_tile(
         kvh * hd * VH_ROW,
         scale,
         cap,
+        win,
     )
     [o[i * qw..(i + 1) * qw] for i in 0..b - a]
 
@@ -417,13 +425,13 @@ pub fn bench_pfatt(m Model, n int, nt int, reps int) List[str]
         mut got := List[List[float]]()
         for _r in 0..reps
             t0 := time.mono_ns()
-            got = pf_att(qt, bs, pos, cfg.n_heads, cfg.n_kv, cfg.hd, ao.scale, ao.cap, ao.f32)
+            got = pf_att(qt, bs, pos, cfg.n_heads, cfg.n_kv, cfg.hd, ao.scale, ao.cap, ao.win, ao.f32)
             bt = bt.min(time.mono_ns() - t0)
         lines.push("  tiles of {qb}: {bt / 100000} / 10, same bits: {got == base or only > 0}")
     if ao.f32 and only < 0
         # The single-precision mode against the exact path: the largest
         # difference relative to the largest output of each head.
-        exact := pf_att(qt, bs, pos, cfg.n_heads, cfg.n_kv, cfg.hd, ao.scale, 0.0, false)
+        exact := pf_att(qt, bs, pos, cfg.n_heads, cfg.n_kv, cfg.hd, ao.scale, 0.0, 0, false)
         mut worst := 0.0
         for i in 0..exact.len()
             mut top := 0.0
