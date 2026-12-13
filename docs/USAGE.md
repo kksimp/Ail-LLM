@@ -1215,6 +1215,30 @@ them at offsets; on Vulkan, whose built-in kernels ignore those offsets at this 
 (kksimp/ail#2471), each chunk of five tokens has buffers of its own instead
 (`AIL_LLM_GPU_OFFS=1` takes the offsets there, for an AIL with the fix).
 
+## Decision models (`decide`)
+
+`decide` answers a request of llama.cpp's `/v1/systemone` API with a decision model
+(Clef: GGUF `{arch}.decision.type` `clef`) and prints the response JSON: for each question
+its choice, score or `noul` probability, with the probabilities of the options and a
+confidence, as llama-server gives them. No text is generated: the file's `systemone`
+template lays out the state and every question in one prompt, each question and option a
+span tokenized alone, one pass reads it from an empty cache, and the head
+(`src/llm/decide.ail`) scores the options. A choice's options go in the order of their keys,
+a `noul` has "true" before "false", a score has 2 to 10 levels. The file's
+`{arch}.decision.temperature.*` keys set the softmax temperature where it has them.
+Images, audio and video in the request are not supported yet.
+
+```sh
+./run.sh decide Clef-Flash-Q4_K_M.gguf request.json            # {"model":...,"answers":{...},"usage":{...}}
+./run.sh decide Clef-Flash-Q4_K_M.gguf request.json --act 8
+```
+
+A request is `{"state": TEXT_OR_JSON, "questions": {ID: {"type": "choice"|"score"|"noul",
+"instructions": ..., "criteria": ...}}}`. `AIL_LLM_DECIDE_IDS=1` prints the prompt's ids
+and `AIL_LLM_DECIDE_SCORES=1` the raw option scores on stderr. Measured (cloud x86, 4
+threads, Clef-Flash 9B Q4_K_M): 381 tokens in 114 s, 75 s with `--act 8` (llama-server 8 s);
+the probabilities match llama-server's to within 0.0008 either way.
+
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
@@ -1647,6 +1671,7 @@ src/llm/tok_spm.ail    SentencePiece (by score), unigram (Viterbi) and BPE over 
 src/llm/tok_wpm.ail    WordPiece (GGUF `bert`)
 src/llm/tok_plamo.ail  PLaMo 2 and 3's tokenizer (Viterbi by scores, byte fallback)
 src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder, EmbeddingGemma
+src/llm/decide.ail     `ail-llm decide`: decision models (Clef's joint head, the `/v1/systemone` request and answer)
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
 src/llm/genc.ail       the encoders' and T5's products on the GPU (`--gpu-layers exact`), the CPU's bits

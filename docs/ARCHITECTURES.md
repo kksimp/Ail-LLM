@@ -506,9 +506,18 @@ their main model through `--helper` ([USAGE](USAGE.md), "A helper model drafts")
 `dflash` runs the plain DFlash graph only; its DSpark, DFlash2 and LiliCorr variants are
 refused.
 
-## Other decoders, not yet (4)
+## Decision models (1)
 
-`gptj`, `clef`, `clef-omni`, `vllm-decision2`
+`clef` answers the questions of a request in one pass and writes no text
+(`ail-llm decide`, [USAGE](USAGE.md#decision-models-decide)): its Qwen 3.5 backbone runs as
+`qwen35`, and its joint head (`src/llm/decide.ail`) scores each option. A plain run of a
+decision file is refused. Checked against llama-server's `/v1/systemone` with
+ggml-org's Clef-Flash Q4_K_M (cloud x86-64): the same prompt tokens (381 and 253) and every
+probability within 0.0008 of llama.cpp's, the same choices.
+
+## Other decoders, not yet (3)
+
+`gptj`, `clef-omni` (Clef with audio and video input), `vllm-decision2`
 
 ## Checked on the PC
 
