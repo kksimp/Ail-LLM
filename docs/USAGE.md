@@ -1089,7 +1089,9 @@ about log2(n) earlier positions, further apart the further back: one `d` tokens 
 each `d` from 2^k to 2^(k+1) - 1. What that means:
 
 - A prompt goes in long runs of up to 256 tokens (`steps_hidden_long`, src/llm/model.ail;
-  `AIL_LLM_REC_PASS`): the products read each matrix once a 16-token pass as before, and
+  `AIL_LLM_REC_PASS`; LFM2 too): the products of a run's 16-token passes go in one
+  parallel loop, each task taking its rows through every pass while they are in cache
+  (`gmatvecs_k_runs`, src/llm/gq.ail; the same kernel calls, so the same numbers), and
   the scan of each state-space layer, each gated delta net and RWKV's wkv run a run at a
   time, a part of the heads a task over every token, with the state changed in place and
   only the states the cache can go back to kept (the run's last few, and its marks or
@@ -1100,7 +1102,12 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
   401 tokens, before and after (llama.cpp CPU, same box, prompt of 400): Falcon-H1 0.5B
   Q4_K_M 24 -> 44 (444), Granite 4.0 H 350M Q4_K_M 34 -> 67 (750), RWKV7 G1h 1.5B Q4_K_M
   12 -> 30, Qwen3.5 0.8B Q8_0 15 -> 31. The rest of the gap is mostly the products, as
-  for the plain decoder of the same size (Qwen2.5 0.5B Q4_K_M: 69 against 330).
+  for the plain decoder of the same size (Qwen2.5 0.5B Q4_K_M: 69 against 330). Products of
+  a run in one loop, and LFM2 in runs (another cloud box, 400 tokens, before -> after,
+  llama.cpp built for AVX2 only in brackets): LFM2 1.2B Q4_K_M 98-100 -> 136-140 (192),
+  Falcon-H1 0.5B 117-132 -> 144-147, Granite 4.0 H 350M 182-184 -> 207-208 (535), Qwen3.5
+  0.8B Q4_K_M 87-96 -> 95-101 (283), Mamba 1.4B 49 -> 56-57, RWKV7 1.5B 52-55 -> 61-63;
+  a run of LFM2 holds about 140 MB more at its peak.
   Mamba's (Mamba 1, Jamba, Falcon Mamba) run computes `ssm_x` and `ssm_dt` for the whole
   run at once, a dequantized-row matrix (Q5_0 `ssm_dt`, too few bytes to widen) dequantizing
   each row once for every token of the run (`dq_matvecs`, src/llm/gq.ail), and a row is
