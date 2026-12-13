@@ -2390,11 +2390,12 @@ fn layer_fwd_multi(
     cs List[List[float]],
     sn List[List[float]],
     mut ns List[int],
+    cut bool,
 ) List[List[float]]
     if is_rec(l)
         return rec_layer_multi(m, l, xs, mut caches, li, owner, mut ns)
     cfg := m.cfg
-    nt := xs.len()
+    mut nt := xs.len()
     mut t := clock(ns)
     hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
     t = lap(mut ns, ST_NORM, t)
@@ -2433,6 +2434,17 @@ fn layer_fwd_multi(
         glue_kv_add(mut caches[owner[j0]].kv[li], ks[j0..j1], vs[j0..j1], m)
         j0 = j1
     t = lap(mut ns, ST_KV, t)
+    # `cut`: every token's keys and values are in the cache; only the last
+    # token's output is wanted (one stream's prompt pass, its last layer):
+    # from here token `j` is the pass's `b + j`.
+    mut b := 0
+    if cut and nt > 1
+        b = nt - 1
+        qs = [qs[b]]
+        if l.qgate
+            qgs = [qgs[b]]
+        work = at[b] + 1
+        nt = 1
     nh := cfg.n_heads
     nkv := cfg.n_kv
     hd := cfg.hd
@@ -2440,24 +2452,24 @@ fn layer_fwd_multi(
     # the scores keep their shape (`pf_att`, `heads16`'s numbers); else the
     # tokens' heads in one parallel loop once their positions together reach
     # `attention`'s bound; below it, each token's on this thread.
-    one := nt >= PASS_TILES and owner[nt - 1] == owner[0]
-    aol := att_opt(cfg, l, at[nt - 1] + 1)
-    mut atts := if one and pf_att_ok(caches[owner[0]].kv[li], aol, nh / nkv, nh, nkv)
-        heads := pf_att(qs, caches[owner[0]].kv[li], at[0], nh, nkv, hd, aol.scale)
+    one := nt >= PASS_TILES and owner[b + nt - 1] == owner[b]
+    aol := att_opt(cfg, l, at[b + nt - 1] + 1)
+    mut atts := if one and pf_att_ok(caches[owner[b]].kv[li], aol, nh / nkv, nh, nkv)
+        heads := pf_att(qs, caches[owner[b]].kv[li], at[b], nh, nkv, hd, aol.scale)
         [heads[j * nkv..(j + 1) * nkv].flatten() for j in 0..nt]
     elif work >= 128
-        tk := att_tasks(caches[owner[0]].kv[li], nh, nkv, PASS_TASK_HEADS)
+        tk := att_tasks(caches[owner[b]].kv[li], nh, nkv, PASS_TASK_HEADS)
         heads := [
             att_task(
                 qs[j / tk],
-                caches[owner[j / tk]].kv[li],
-                at[j / tk] + 1,
+                caches[owner[b + j / tk]].kv[li],
+                at[b + j / tk] + 1,
                 j % tk,
                 PASS_TASK_HEADS,
                 nh,
                 nkv,
                 hd,
-                att_opt(cfg, l, at[j / tk] + 1),
+                att_opt(cfg, l, at[b + j / tk] + 1),
             ) par
             for j in 0..nt * tk
         ]
@@ -2466,12 +2478,12 @@ fn layer_fwd_multi(
         [
             attention_ao(
                 qs[j],
-                caches[owner[j]].kv[li],
-                at[j] + 1,
+                caches[owner[b + j]].kv[li],
+                at[b + j] + 1,
                 nh,
                 nkv,
                 hd,
-                att_opt(cfg, l, at[j] + 1),
+                att_opt(cfg, l, at[b + j] + 1),
             )
             for j in 0..nt
         ]
@@ -2482,7 +2494,7 @@ fn layer_fwd_multi(
         m.d,
         [l.o],
         m.bf,
-        [att_gated(m, l, hs[j], sub_norm(m, att_out(m, l, atts[j]), l.sub1)) for j in 0..nt],
+        [att_gated(m, l, hs[b + j], sub_norm(m, att_out(m, l, atts[j]), l.sub1)) for j in 0..nt],
         mut ns,
     )
     # `post_norm` of each in place (no copy where the layer has no such norm).
@@ -2492,12 +2504,21 @@ fn layer_fwd_multi(
     t = clock(ns)
     if cfg.parallel
         # As `layer_fwd`: attention and MLP both from the layer's input.
-        ph := if l.ln2.is_empty() then hs else [pre_norm(m, x, l.ln2, l.ln2b) for x in xs]
+        ph := if l.ln2.is_empty() and b == 0 then hs else if l.ln2.is_empty() then hs[b..] else [
+            pre_norm(m, xs[b + j], l.ln2, l.ln2b)
+            for j in 0..nt
+        ]
         # A mixture layer's experts (Cohere 2 MoE), else the dense MLP.
-        pm := if has_moe(l) then mlp_tokens(m, l, ph, xs, mut ns) else mlp_split(m, l, ph, mut ns)
+        pm := if has_moe(l) and b == 0 then mlp_tokens(m, l, ph, xs, mut ns) else if has_moe(l) then mlp_tokens(
+            m,
+            l,
+            ph,
+            xs[b..],
+            mut ns,
+        ) else mlp_split(m, l, ph, mut ns)
         pd := [post_norm(m, y, l.post2) for y in pm]
         t = clock(ns)
-        pout := [[xs[j][i] + (os[j][i] + pd[j][i]) for i in 0..cfg.dim] for j in 0..nt]
+        pout := [[xs[b + j][i] + (os[j][i] + pd[j][i]) for i in 0..cfg.dim] for j in 0..nt]
         t = lap(mut ns, ST_RES, t)
         return pout
     # The residual adds into `os` and the MLP's result, as `layer_fwd` does.
@@ -2505,11 +2526,11 @@ fn layer_fwd_multi(
         if os[j].len() != cfg.dim
             os[j] = os[j][..cfg.dim]
         for i in 0..cfg.dim
-            os[j][i] = xs[j][i] + os[j][i]
+            os[j][i] = xs[b + j][i] + os[j][i]
     t = lap(mut ns, ST_RES, t)
     h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in os]
     t = lap(mut ns, ST_NORM, t)
-    mut dn := mlp_tokens(m, l, h2, xs, mut ns)
+    mut dn := if b == 0 then mlp_tokens(m, l, h2, xs, mut ns) else mlp_tokens(m, l, h2, xs[b..], mut ns)
     if has_moe(l)
         t = lap(mut ns, ST_MOE, t)
     for j in 0..nt
@@ -2646,6 +2667,19 @@ pub fn steps_hidden_ns(m Model, mut c Cache, toks List[int], mut ns List[int]) L
     c = caches[0]
     hs
 
+## `steps_hidden_ns` where only the last token's hidden state is wanted (a
+## prompt's pass, prefill.ail `feed_run`): it is the last of the list, the
+## same numbers; the others may be left out. Gemma 4's layers that read an
+## earlier layer's keys and values then run the last token alone
+## (`g4_steps`), as llama.cpp's graph does.
+pub fn steps_hidden_last(m Model, mut c Cache, toks List[int], mut ns List[int]) List[List[float]]
+    requires toks.len() > 0
+    assert(toks.len() <= pass_max(m))
+    mut caches := [c]
+    hs := streams_pass(m, mut caches, [toks], mut ns, false, true)
+    c = caches[0]
+    hs
+
 ## Feeds `toks[s]` to `caches[s]` at its position, for each of 1 to
 ## `steps_max` independent streams, through one pass over the weights, and
 ## returns each stream's last hidden state: bit for bit what `step_hidden`
@@ -2672,7 +2706,7 @@ fn steps_streams_ns(
     mut ns List[int],
 ) List[List[float]]
     requires toks.len() > 0 and toks.len() == caches.len()
-    streams_pass(m, mut caches, toks, mut ns, false)
+    streams_pass(m, mut caches, toks, mut ns, false, false)
 
 ## A prompt's run of `toks` (1 to `REC_PASS`) fed to `c` as one pass of the
 ## recurrent and hybrid models (`rec_long`, prefill.ail `feed_run`): the
@@ -2680,12 +2714,13 @@ fn steps_streams_ns(
 ## the block kernels (`matvecs_k`), the recurrences run token after token,
 ## and each token's last hidden state is the bits `step_hidden` gives it.
 ## The state-space layers keep the states after the run's last two tokens and
-## those `ssm_mark` keeps, not one a token (`ssm_kept`).
+## those `ssm_mark` keeps, not one a token (`ssm_kept`). Only the last
+## token's state is wanted: it is the list's last (`streams_pass`'s `last`).
 pub fn steps_hidden_long(m Model, mut c Cache, toks List[int]) List[List[float]]
     requires toks.len() > 0 and toks.len() <= REC_PASS
     mut no := List[int]()
     mut caches := [c]
-    hs := streams_pass(m, mut caches, [toks], mut no, true)
+    hs := streams_pass(m, mut caches, [toks], mut no, true, true)
     c = caches[0]
     hs
 
@@ -2697,6 +2732,7 @@ fn streams_pass(
     toks List[List[int]],
     mut ns List[int],
     long bool,
+    last bool,
 ) List[List[float]]
     if r := m.rwkv
         if long
@@ -2714,7 +2750,16 @@ fn streams_pass(
             mut hs := List[List[float]]()
             for s in 0..toks.len()
                 if not toks[s].is_empty()
-                    hs.extend(g4_steps(m, g, mut caches[s], toks[s]))
+                    hs.extend(g4_steps(m, g, mut caches[s], toks[s], last and toks.len() == 1))
+            return hs
+    if g := m.g3n
+        if is_g3n(m) and not m.q6_fast and m.dlay == none
+            # Gemma 3n (gemma3n.ail): each stream's tokens as one pass, every
+            # token's numbers those of its step.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(g3n_steps(m, g, mut caches[s], toks[s], last and toks.len() == 1))
             return hs
     if m.q6_fast
         or is_g3n(m)
@@ -2812,11 +2857,16 @@ fn streams_pass(
                     mut ns,
                 )
                 continue
-        xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, mut ns)
+        # The last layer of a prompt's pass, where only the last token's
+        # state is wanted: every token's keys and values, the rest for the
+        # last token alone (`layer_fwd_multi`'s `cut`), as llama.cpp's graph.
+        cut := last and li == m.cfg.n_layers - 1 and toks.len() == 1 and nt > 1 and m.taps.layers.is_empty()
+        xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, mut ns, cut)
         if m.layers[li].loop_norm
             xs = [loop_end(m, m.layers[li], x) for x in xs]
-    for j in 0..nt
-        tap_put(m, m.cfg.n_layers, at[j], xs[j])
+    if not m.taps.layers.is_empty()
+        for j in 0..nt
+            tap_put(m, m.cfg.n_layers, at[j], xs[j])
     if long
         ssm_keep_long(mut caches[0], pend, keep)
         return xs
