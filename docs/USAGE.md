@@ -770,6 +770,7 @@ packing of q and k). `AIL_LLM_Q6SB=0` keeps a scale and correction for each grou
 | Qwen2.5 1.5B Q4_K_M | 119 → 137 | 120 → 150 | 98 → 115 | 33.9 → 44.1 |
 | Qwen2.5 1.5B Q6_K | 80 → 130 | 82 → 139 | 70 → 107 | 36.3 → 50.6 |
 | Llama 3.2 1B Q4_K_M | 154 → 214 | 170 → 182 | 121 → 131 | 47.1 → 62.1 |
+| Llama 3.2 1B Q6_K | 114 → 170 | 114 → 180 | 85 → 123 | 35.9 → 45.1 |
 
 The next-token KL divergence from the default mode's distribution, after prompts of 131 to
 2,042 tokens, goes from 0.0006-0.0068 to 0.0067-0.017; llama.cpp's own CPU logits for the
