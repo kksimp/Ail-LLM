@@ -5,7 +5,7 @@ machine. Its weights are random F32 numbers and its text is noise; only the arit
 being checked. The tokenizer is copied from another GGUF file's metadata (tools/vocab_head.py makes
 one from the first bytes of a model too big to download).
 
-    tools/tiny_gguf.py ARCH OUT.gguf VOCAB_FROM.gguf [--seed N]
+    tools/tiny_gguf.py ARCH OUT.gguf VOCAB_FROM.gguf [--seed N] [--size KEY=N,...]
 
 Needs numpy and llama.cpp's gguf-py (GGUF_PY names its directory, default
 ../llama.cpp/gguf-py). ARCH is one of the keys of SPECS below.
@@ -208,6 +208,12 @@ def main():
         return inkling(arch, out, vocab_from, seed)
     s = dict(BASE)
     s.update(SPECS[arch])
+    # --size KEY=N,...: sizes of BASE in place of the tiny ones (dim, heads, kv, hd, layers, ffn,
+    # n_exp, used, ffn_exp, ffn_sh, rope, swa), for timing a graph at realistic widths.
+    if "--size" in sys.argv:
+        for kv in sys.argv[sys.argv.index("--size") + 1].split(","):
+            key, v = kv.split("=")
+            s[key] = int(v)
     rng = np.random.default_rng(seed)
     src = gguf.GGUFReader(vocab_from)
     vocab = len(src.fields["tokenizer.ggml.tokens"].data)

@@ -117,6 +117,11 @@ pub struct Moe
     ## Whether that limit clamps the gate before the SiLU
     ## (`silu(min(g, L)) * clamp(u, -L, L)`, llama.cpp's `ggml_swiglu_clamp`).
     sh_gate bool = false
+    ## Experts with no gate matrix (Nemotron-H MoE): the up product alone,
+    ## read as both the gate and the up (`expert_gu`); the shared expert's
+    ## likewise (`sh_ungated`).
+    ungated bool = false
+    sh_ungated bool = false
     ## `sel_bias` is added to the router's logits rather than to the
     ## probabilities (Bienenelfe, `BIEN_ARCHS`).
     sel_logits bool = false
@@ -147,6 +152,29 @@ fn expert_up(mo Moe, e int) QLin
 
 fn expert_down(mo Moe, e int) QLin
     moe_rows(mo.down, mo.down_dt, e * mo.dim, mo.dim)
+
+## The matrices of expert `e` whose products its activation takes: gate and
+## up, or the up alone where the experts have no gate (`Moe.ungated`).
+fn expert_gu(mo Moe, e int) List[QLin]
+    if mo.ungated then [expert_up(mo, e)] else [expert_gate(mo, e), expert_up(mo, e)]
+
+## The shared expert's likewise (`Moe.sh_ungated`).
+fn sh_gu(mo Moe) List[QLin]
+    if mo.sh_ungated then [mo.sh[1]] else [mo.sh[0], mo.sh[1]]
+
+## The activation of picked expert `j` from the products `gu` of `moe_gu`.
+fn gu_act(mo Moe, gu List[List[float]], j int) List[float]
+    if mo.ungated
+        return moe_act(mo, gu[j], gu[j])
+    moe_act(mo, gu[2 * j], gu[2 * j + 1])
+
+## The shared expert's activation from the products `gu` of `moe_gu` for `k`
+## picked experts.
+fn gu_sh_act(mo Moe, gu List[List[float]], k int) List[float]
+    at := if mo.ungated then k else 2 * k
+    if mo.sh_ungated
+        return sh_act(mo, gu[at], gu[at])
+    sh_act(mo, gu[at], gu[at + 1])
 
 ## The router's logits for `x`, one an expert.
 fn router_logits(m Model, r Router, x List[float]) List[float]
@@ -390,11 +418,9 @@ fn moe_gu(mo Moe, ids List[int], w List[float], x List[float])(List[QLin], List[
     sh := mo.sh.len() == 3
     mut ms := List[QLin]()
     for e in ids
-        ms.push(expert_gate(mo, e))
-        ms.push(expert_up(mo, e))
+        ms.extend(expert_gu(mo, e))
     if sh
-        ms.push(mo.sh[0])
-        ms.push(mo.sh[1])
+        ms.extend(sh_gu(mo))
     # Each product's own input only where the inputs differ (Llama 4): else
     # `moe_fwd` takes `x` for all of them, and copies of it would be waste.
     mut xs := List[List[float]]()
@@ -402,10 +428,12 @@ fn moe_gu(mo Moe, ids List[int], w List[float], x List[float])(List[QLin], List[
         for j in 0..k
             xw := [a * w[j] for a in x]
             xs.push(xw)
-            xs.push(xw)
+            if not mo.ungated
+                xs.push(xw)
         if sh
             xs.push(x)
-            xs.push(x)
+            if not mo.sh_ungated
+                xs.push(x)
     (ms, xs)
 
 ## The down products of the picked experts and the shared expert, and their
@@ -413,10 +441,10 @@ fn moe_gu(mo Moe, ids List[int], w List[float], x List[float])(List[QLin], List[
 fn moe_downs(mo Moe, ids List[int], gu List[List[float]])(List[QLin], List[List[float]])
     k := ids.len()
     mut downs := [expert_down(mo, e) for e in ids]
-    mut acts := [moe_act(mo, gu[2 * j], gu[2 * j + 1]) for j in 0..k]
+    mut acts := [gu_act(mo, gu, j) for j in 0..k]
     if mo.sh.len() == 3
         downs.push(mo.sh[2])
-        acts.push(sh_act(mo, gu[2 * k], gu[2 * k + 1]))
+        acts.push(gu_sh_act(mo, gu, k))
     (downs, acts)
 
 ## The down products of `moe_downs`, each of its own input: where
@@ -453,9 +481,8 @@ fn moe_down_all(m Model, mo Moe, ids List[int], gu List[List[float]]) List[List[
 
 ## Rows `a` to `b - 1` of the stacked down matrices `ms` of `moe_down_all`:
 ## the activation of each matrix they reach (expert `j < k` from its gate
-## and up products `gu[2 * j]` and `gu[2 * j + 1]`, the shared expert's from
-## `gu[2 * k]` and `gu[2 * k + 1]`), packed as `matvecs_each` packs it, then
-## the rows.
+## and up products, the shared expert's from its own: `gu_act`,
+## `gu_sh_act`), packed as `matvecs_each` packs it, then the rows.
 fn moe_down_task(
     m Model,
     mo Moe,
@@ -471,9 +498,9 @@ fn moe_down_task(
         if a < base + ms[i].rows and base < b
             mut act := List[float]()
             if i < k
-                act = moe_act(mo, gu[2 * i], gu[2 * i + 1])
+                act = gu_act(mo, gu, i)
             else
-                act = sh_act(mo, gu[2 * k], gu[2 * k + 1])
+                act = gu_sh_act(mo, gu, k)
             ps.push(gpack(act, ms[i]))
         else
             ps.push(no_gpack())
@@ -677,8 +704,8 @@ fn moe_tokens(
     ]
     mut sh := List[List[float]]()
     if mo.sh.len() == 3
-        gu := matvecs_k(m.d, [mo.sh[0], mo.sh[1]], m.bf, h2)
-        acts := [sh_act(mo, gu[0][j], gu[1][j]) for j in 0..nt]
+        gu := matvecs_k(m.d, sh_gu(mo), m.bf, h2)
+        acts := [sh_act(mo, gu[0][j], gu[gu.len() - 1][j]) for j in 0..nt]
         sh = matvecs_k(m.d, [mo.sh[2]], m.bf, acts)[0]
     [moe_sum_of(mo, picks[j].1, ys, at[j], sh, j, h2[j]) par for j in 0..nt]
 
@@ -696,10 +723,32 @@ fn moe_sum_of(
     j int,
     x List[float],
 ) List[float]
+    if sh.len() == 0 and mo.sh.len() != 3
+        return moe_sum_at(mo, w, ys, at)
     mut outs := [ys[a / MOE_SLOT][a % MOE_SLOT] for a in at]
     if sh.len() > 0
         outs.push(sh[j])
     moe_sum(mo, w, outs, x)
+
+## `moe_sum` with no shared expert, each pick's output read where its task
+## left it (`ys[a / MOE_SLOT][a % MOE_SLOT]`, no copy): the same products and
+## sums in the same order.
+fn moe_sum_at(mo Moe, w List[float], ys List[List[List[float]]], at List[int]) List[float]
+    k := w.len()
+    ww := if mo.weight_before then [1.0 for _j in 0..k] else w
+    a0 := at[0]
+    w0 := ww[0]
+    mut out := [ys[a0 / MOE_SLOT][a0 % MOE_SLOT][i] * w0 for i in 0..mo.dim]
+    for j in 1..k
+        a := at[j]
+        wj := ww[j]
+        moe_add_at(mut out, ys[a / MOE_SLOT], a % MOE_SLOT, wj)
+    out
+
+## `out[i] += y[i] * wj` for `y` the output `q` of a task's list `t`.
+fn moe_add_at(mut out List[float], t List[List[float]], q int, wj float)
+    for i in 0..out.len()
+        out[i] += t[q][i] * wj
 
 ## The inputs of an expert's tokens `tj` (its place in their picks `tk`):
 ## each token's normed input, times its weight for `Moe.weight_before`.
@@ -717,8 +766,8 @@ fn expert_inputs(
 ## Expert `e`'s outputs for the inputs `xs` (at most `steps_max`) on this
 ## thread: gate and up, the activation, down.
 fn expert_task(m Model, mo Moe, e int, xs List[List[float]]) List[List[float]]
-    gu := seq_products(m.d, [expert_gate(mo, e), expert_up(mo, e)], m.bf, xs)
-    acts := [moe_act(mo, gu[0][t], gu[1][t]) for t in 0..xs.len()]
+    gu := seq_products(m.d, expert_gu(mo, e), m.bf, xs)
+    acts := [moe_act(mo, gu[0][t], gu[gu.len() - 1][t]) for t in 0..xs.len()]
     seq_products(m.d, [expert_down(mo, e)], m.bf, acts)[0]
 
 ## `matvecs_k` on this thread for the GGUF or dequantized-row matrices `ms`
@@ -783,7 +832,7 @@ fn gkblock_seq(xs List[List[float]], m QLin) GBlock
     if gpack_rows(m) and xs.len() <= 16
         nt := xs.len()
         cols := m.cols
-        r := grun(xs.flatten(), 0, nt, cols, m)
+        r := grun_all(xs.flatten(), nt, m)
         groups := cols / m.group
         return GBlock(
             runs: [r.b],
@@ -799,15 +848,38 @@ fn gkblock_seq(xs List[List[float]], m QLin) GBlock
 
 ## The tokens a pass takes at most: `steps_max`, or for a mixture of experts
 ## on the CPU (`wide_ok`) `MOE_PASS` (`AIL_LLM_MOE_PASS` for timing), so
-## that each picked expert runs for more tokens at once (`moe_tokens`); the
-## dense products still take `steps_max` tokens at a time (`matvecs_k`).
+## that each picked expert runs for more tokens at once (`moe_tokens`), and
+## for the other dense models off the prompt blocks (`dense_wide_ok`)
+## `DENSE_PASS` (`AIL_LLM_WIDE` for timing, 0 for `steps_max`), so that a
+## prompt reads each matrix once for that many tokens; the products take
+## `steps_max` tokens at a time either way (`matvecs_k`, `gmatvecs_k_runs`),
+## so the bits are the same.
 pub fn pass_max(m Model) int
-    if not wide_ok(m)
-        return steps_max(m.act8)
-    n := (env.get("AIL_LLM_MOE_PASS") else "").to_int() else MOE_PASS
-    n.max(steps_max(m.act8))
+    if wide_ok(m)
+        n := (env.get("AIL_LLM_MOE_PASS") else "").to_int() else MOE_PASS
+        return n.max(steps_max(m.act8))
+    if dense_wide_ok(m)
+        n := (env.get("AIL_LLM_WIDE") else "").to_int() else DENSE_PASS
+        return n.max(steps_max(m.act8))
+    steps_max(m.act8)
 
 MOE_PASS := 128
+
+## A prompt of Qwen3 0.6B Q4_K_M (425 tokens, 4 cloud x86 cores) took 97 tok/s
+## in passes of 16 and 113 in passes of 128 with `--act 8`, 43 and 53 exact;
+## 64 and 256 measured the same as 128.
+DENSE_PASS := 128
+
+## A model whose passes may take `DENSE_PASS` tokens: every layer attention
+## and a dense MLP (no experts, recurrent, state-space or device layers), in
+## GGUF formats on the CPU, and not one whose prompts go in blocks
+## (`arch_blocks`), or whose tokens go one at a time (`streams_pass`).
+fn dense_wide_ok(m Model) bool
+    if m.xmoe != none or m.grec != none or m.rwkv != none or m.q6_fast or is_g3n(m) or is_g4(m)
+        return false
+    if m.layers[0].q.fmt == FMT_MLX or m.layers[0].q.accel or arch_blocks(m)
+        return false
+    m.layers.all(|l| not has_ssm(l) and not is_rec(l) and not has_moe(l))
 
 ## Whether a pass of `m` may take more than `steps_max` tokens: a mixture
 ## of experts with every layer attention and an MLP (no recurrent, state-space
@@ -917,6 +989,7 @@ MOE_NORM_ARCHS := [
     "qwen3next",
     "kimi-linear",
     "maion-coder",
+    "rnd1",
 ]
 
 fn moe_norm(g Gguf, arch str) bool
@@ -1071,6 +1144,8 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, wd int) Moe ! Fail
         sh_clamp: meta_layer_float(d, g, "{arch}.swiglu_clamp_shexp", i)?,
         clamp_gate: SWIGLU_CLAMP_ARCHS.contains(arch),
         sh_gate: SH_GATE_FIRST_ARCHS.contains(arch),
+        ungated: ungated,
+        sh_ungated: sh.len() == 3 and not g.tensors.contains("{p}.ffn_gate_shexp.weight") and not grok_dense,
         # Named `exp_probs_b.bias`, or `exp_probs_b` alone (Hy3's files).
         sel_bias: gvec_opt(d, g, if g.tensors.contains("{p}.exp_probs_b") then "{p}.exp_probs_b" else "{p}.exp_probs_b.bias")?,
         sel_logits: BIEN_ARCHS.contains(arch),
