@@ -98,6 +98,81 @@ fn q41_matvec(d bytes, m QLin, x0 List[float]) List[float]
     n := (m.rows + step - 1) / step
     [q41_part(m, mq, p, v, i * step, m.rows.min((i + 1) * step)) par for i in 0..n].flatten()
 
+## `q41_matvec` of each of `xs0` (a prompt run's tokens): the copy's
+## products in passes of `steps_max` tokens (`gmatvecs_k`, the copy read
+## once a pass; the bits of each token's own Q4_0 or Q5_0
+## product; a last lone token by itself), then every token's table term and
+## bias as `q41_part` adds them, each row's table widened once for the run
+## (`q41_add_k`): the bits of `q41_matvec` of each token. Before, each token
+## ran alone (about half of llama.cpp's prompt speed).
+fn q41_matvecs(m QLin, xs0 List[List[float]]) List[List[float]]
+    mut mq := q41_as(m)
+    mq.bias = []
+    k := steps_max(m.act8)
+    nt := xs0.len()
+    if nt < 2 or not gguf_k([mq], 2)
+        return [q41_matvec(b"", m, x) for x in xs0]
+    xs := if m.llr then [llama_input(x, m.fmt) for x in xs0] else xs0
+    full := if nt % k == 1 then nt - 1 else nt
+    # The passes side by side on the pool: one matrix's pass alone is too
+    # few rows to keep every thread busy (a 256-row key projection is one
+    # or two tasks).
+    np := (full + k - 1) / k
+    passes := [gmatvecs_k(m.aux[0], [mq], Q41_HALVES, xs[p * k..full.min((p + 1) * k)])[0] par for p in 0..np]
+    mut ys := List[List[float]]()
+    for ps in passes
+        ys.extend(ps)
+    if full < nt
+        ys.push(q41_copy1(mq, m, xs[nt - 1]))
+    q41_add_k(m, ys, xs)
+
+## `q41_add` of a run's tokens: each row's table widened once
+## (`f16s_le`) and dotted with every token's sums in one call (`dot_rows`),
+## the bits of `dot_f16_le` (type.bytes.22, type.coll.38); in parallel parts.
+fn q41_add_k(m QLin, ys List[List[float]], xs List[List[float]]) List[List[float]]
+    nt := xs.len()
+    mut vs := List[float]()
+    for x in xs
+        vs.extend(q41_sums(x, m.fmt))
+    step := 256
+    n := (m.rows + step - 1) / step
+    parts := [q41_add_kpart(m, ys, vs, nt, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+    mut out := List[List[float]]()
+    for t in 0..nt
+        mut y := List[float]()
+        y.reserve(m.rows)
+        for p in parts
+            y.extend(p[t])
+        out.push(y)
+    out
+
+## Rows `r0` to `r1 - 1` of `q41_add_k`: `[t][r - r0]`.
+fn q41_add_kpart(m QLin, ys List[List[float]], vs List[float], nt int, r0 int, r1 int) List[List[float]]
+    t := m.aux[1]
+    nb := m.cols / GBLOCK
+    mut out := [List[float]() for _t in 0..nt]
+    for r in r0..r1
+        w := t.f16s_le(4 * nb * r, 2 * nb)
+        ds := w.dot_rows(vs, 2 * nb, nt)
+        b := if m.bias.is_empty() then 0.0 else m.bias[r]
+        for j in 0..nt
+            y := ys[j][r] + ds[j]
+            out[j].push(if m.bias.is_empty() then y else y + b)
+    out
+
+## The copy's product of one token (`q41_part`'s first step), every row.
+fn q41_copy1(mq QLin, m QLin, x List[float]) List[float]
+    p := gpack_par(x, mq)
+    step := 64
+    n := (m.rows + step - 1) / step
+    [q41_copy_part(m, mq, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n].flatten()
+
+fn q41_copy_part(m QLin, mq QLin, p GPack, r0 int, r1 int) List[float]
+    mut ys := List[float]()
+    ys.reserve(r1 - r0)
+    gfmt_rows(mut ys, m.aux[0], mq, Q41_HALVES, r0, r1, p)
+    ys
+
 ## `q41_matvec` on this thread, rows `r0` to `r1 - 1` (`dq_rows`).
 fn q41_rows_seq(m QLin, x List[float], r0 int, r1 int) List[float]
     mq := q41_as(m)
@@ -145,6 +220,18 @@ fn q41_part(m QLin, mq QLin, p GPack, v List[float], r0 int, r1 int) List[float]
             for j in 0..128
                 size += (w[j] * x[j]).abs()
             assert(size > 0.0 and (got[r] - want).abs() <= 1e-4 * size)
+        # Several tokens (`q41_matvecs`, in passes): each token's numbers
+        # those of `q41_matvec` alone, in both modes, a lone last token too.
+        xs := [[((j * 37 + t * 13) % 101 - 50).to_float() / 7.0 for j in 0..128] for t in 0..7]
+        mut mb := m
+        mb.bias = [0.5, -0.25]
+        for a8 in [false, true]
+            mb.act8 = a8
+            k := steps_max(a8)
+            for nt in [2, 3, k, k + 1, 2 * k + 3, 3 * k + 1]
+                gk := q41_matvecs(mb, [xs[t % 7] for t in 0..nt])
+                for t in 0..nt
+                    assert_eq(gk[t], q41_matvec(d, mb, xs[t % 7]))
         m.act8 = true
         got8 := q41_matvec(d, m, x)
         for r in 0..2
