@@ -1,0 +1,486 @@
+use std.fs
+use std.io
+use std.time
+
+# `ail-llm diffuse MODEL.gguf PROMPT`: text from a diffusion language model
+# (Dream, LLaDA, LLaDA-MoE, RND1: `attention.causal` false), as llama.cpp's
+# `llama-diffusion-cli` makes it (examples/diffusion). The prompt, as one chat
+# turn, is followed by mask tokens up to `--ubatch-size` (512); each step runs
+# the whole text through the model at once (every token sees every position,
+# `Config.noncausal`), samples a token for each masked position through
+# llama.cpp's sampler chain (top-k, top-p, temperature, then the draw), and
+# keeps those the schedule unmasks, by the algorithm's confidence. A position's
+# logits are its own, or the previous position's where the file says so
+# (`diffusion.shift_logits`, true unless written false). The sampler's numbers
+# are llama.cpp's single-precision ones, and the draws `std::mt19937`'s, so a
+# seed (`--seed`) gives llama.cpp's text where the model's logits agree.
+
+## llama.cpp's `diffusion_algorithm`: which masked positions a step unmasks.
+DIFF_ORIGIN := 0
+DIFF_ENTROPY := 1
+DIFF_MARGIN := 2
+DIFF_RANDOM := 3
+DIFF_CONFIDENCE := 4
+
+## The options of `ail-llm diffuse` (llama-diffusion-cli's, by the same
+## names and defaults).
+pub struct DiffOpts
+    pub steps int = 128
+    ## The timestep schedule's epsilon (Dream); 0 for the block schedule.
+    pub eps float = 0.0
+    ## The block schedule's block length (LLaDA); 0 for the timestep one.
+    pub block int = 0
+    pub alg int = 4
+    pub gumbel bool = false
+    pub temp float = 0.8
+    pub top_k int = 40
+    pub top_p float = 0.95
+    ## -1: a seed from the clock.
+    pub seed int = -1
+    ## The length of the text, prompt and masks (`--ubatch-size`).
+    pub max_len int = 512
+    pub system str = ""
+    pub chat bool = true
+
+# ---- std::mt19937 ----
+
+## C++'s `std::mt19937`: the 32-bit Mersenne Twister, its 624 words and the
+## next one to give.
+pub struct Mt
+    st List[int]
+    i int
+
+M32 := 0xFFFFFFFF
+
+## `std::mt19937(seed)`.
+pub fn Mt.seeded(seed int) Mt
+    mut st := [0 for _k in 0..624]
+    st[0] = seed & M32
+    for k in 1..624
+        p := st[k - 1]
+        st[k] = (1812433253 * (p ^ (p >> 30)) + k) & M32
+    Mt(st: st, i: 624)
+
+## The next 32 random bits.
+pub fn Mt.next(mut self) int
+    if self.i >= 624
+        for k in 0..624
+            y := (self.st[k] & 0x80000000) | (self.st[(k + 1) % 624] & 0x7FFFFFFF)
+            mut v := self.st[(k + 397) % 624] ^ (y >> 1)
+            if (y & 1) != 0
+                v = v ^ 0x9908B0DF
+            self.st[k] = v
+        self.i = 0
+    mut y := self.st[self.i]
+    self.i += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9D2C5680)
+    y = y ^ ((y << 15) & 0xEFC60000)
+    y ^ (y >> 18)
+
+## `std::uniform_real_distribution<double>(0, 1)`: libstdc++'s
+## `generate_canonical<double, 53>`, two draws.
+pub fn Mt.unit(mut self) float
+    lo := self.next().to_float()
+    hi := self.next().to_float()
+    r := (lo + hi * 4294967296.0) / 18446744073709551616.0
+    if r >= 1.0 then 1.0 - 1.1102230246251565e-16 else r
+
+## `std::uniform_real_distribution<float>(0, 1)`: one draw, in single
+## precision.
+pub fn Mt.unit32(mut self) float
+    r := f32r(self.next().to_float()) / 4294967296.0
+    if r >= 1.0 then 0.99999994039535522 else r
+
+# ---- llama.cpp's sampler chain, in single precision ----
+
+## A position's candidates as the chain leaves them: ids, logits and
+## probabilities (single-precision values), whether sorted by logit, and the
+## index the draw picked.
+struct Cands
+    id List[int]
+    l List[float]
+    p List[float]
+    sorted bool
+    sel int
+
+## `xs[..n]` of each list.
+fn cands_cut(c Cands, n int) Cands
+    Cands(id: c.id[..n], l: c.l[..n], p: c.p[..n], sorted: true, sel: -1)
+
+## The candidates in the order `ord` names (indices into `c`).
+fn cands_pick(c Cands, ord List[int]) Cands
+    Cands(
+        id: [c.id[i] for i in ord],
+        l: [c.l[i] for i in ord],
+        p: [c.p[i] for i in ord],
+        sorted: true,
+        sel: -1,
+    )
+
+## The softmax of llama.cpp's `llama_sampler_softmax_impl`: each logit's
+## exponential after the largest, summed in order, then divided by the sum.
+fn softmax32(mut c Cands)
+    n := c.l.len()
+    mut mx := c.l[0]
+    if not c.sorted
+        for x in c.l
+            mx = mx.max(x)
+    mut sum := 0.0
+    for i in 0..n
+        e := f32r(f32r(c.l[i] - mx).exp())
+        c.p[i] = e
+        sum = f32r(sum + e)
+    for i in 0..n
+        c.p[i] = f32r(c.p[i] / sum)
+
+## The chain of llama-diffusion-cli for one position's logits `ls`: top-k
+## (where `top_k` > 0), top-p (where `top_p` < 1), temperature (where `temp` >
+## 0), then the draw from `rng` (llama.cpp's `dist`, which weighs in double
+## precision).
+fn diff_chain(o DiffOpts, ls List[float], mut rng Mt) Cands
+    n := ls.len()
+    mut c := Cands(id: [i for i in 0..n], l: ls, p: [0.0 for _i in 0..n], sorted: false, sel: -1)
+    if o.top_k > 0
+        k := o.top_k.min(n)
+        top := top_k(ls, k)
+        c = Cands(
+            id: [t.id for t in top[..k]],
+            l: [t.logit for t in top[..k]],
+            p: [0.0 for _j in 0..k],
+            sorted: true,
+            sel: -1,
+        )
+    if f32r(o.top_p) < 1.0
+        softmax32(mut c)
+        if not c.sorted
+            ord := [i for i in 0..c.id.len()].sorted(by: |i| (-c.l[i], c.id[i]))
+            c = cands_pick(c, ord)
+        p := f32r(o.top_p)
+        mut cum := 0.0
+        mut last := c.id.len()
+        for i in 0..c.id.len()
+            cum = f32r(cum + c.p[i])
+            if cum >= p
+                last = i + 1
+                break
+        c = cands_cut(c, last)
+    if o.temp > 0.0
+        t := f32r(o.temp)
+        c.l = [f32r(x / t) for x in c.l]
+    size := c.id.len()
+    c.sel = 0
+    if size == 1
+        _ := rng.unit()
+        c.p[0] = 1.0
+        return c
+    mut mx := c.l[0]
+    if not c.sorted
+        for x in c.l
+            mx = mx.max(x)
+    mut sum := 0.0
+    for i in 0..size
+        e := f32r(f32r(c.l[i] - mx).exp())
+        c.p[i] = e
+        sum += e
+    target := sum * rng.unit()
+    mut run := 0.0
+    mut found := false
+    for i in 0..size
+        if not found
+            run += c.p[i]
+            if run >= target
+                c.sel = i
+                found = true
+        c.p[i] = f32r(c.p[i] / sum)
+    if not found
+        c.sel = size - 1
+    c
+
+## The confidence of a sampled position by algorithm `alg` (llama.cpp's
+## `calculate_confidence`).
+fn diff_conf(c Cands, alg int, mut rng Mt) float
+    if alg == DIFF_ENTROPY
+        eps := f32r(1e-10)
+        mut e := 0.0
+        for p in c.p
+            e = f32r(e + f32r(p * f32r(f32r(p + eps).ln())))
+        return -e
+    if alg == DIFF_MARGIN
+        return if c.p.len() > 1 then f32r(c.p[0] - c.p[1]) else c.p[0]
+    if alg == DIFF_RANDOM
+        return rng.unit32()
+    c.p[c.sel]
+
+## How many masked positions step `step` of `total` unmasks of `left`
+## (llama.cpp's `calculate_transfer_count`): the timestep schedule's share,
+## or the block schedule's count for the step (`per`).
+fn transfer_count(step int, total int, left int, o DiffOpts, per List[int]) int
+    if o.block == 0
+        e := f32r(1.0 - f32r(o.eps))
+        t := f32r(1.0 - f32r(f32r(step.to_float() / total.to_float()) * e))
+        s := f32r(1.0 - f32r(f32r((step + 1).to_float() / total.to_float()) * e))
+        p := if step < total - 1 then f32r(1.0 - f32r(s / t)) else 1.0
+        return f32r(left.to_float() * p).to_int()
+    if step < per.len()
+        return per[step]
+    left / (total - step)
+
+## The block schedule's counts: `n` masks spread over `steps`, the first ones
+## one more (`get_num_transfer_tokens`).
+fn transfer_counts(n int, steps int) List[int]
+    [n / steps + (if i < n % steps then 1 else 0) for i in 0..steps]
+
+# ---- the passes ----
+
+## The hidden states of every position of `toks`, all at once: a fresh
+## cache, every token attending to every position (`Config.noncausal`).
+fn diffuse_hidden(m Model, toks List[int]) List[List[float]]
+    mut caches := [new_cache(m)]
+    mut no := List[int]()
+    streams_pass(m, mut caches, [toks], mut no, true)
+
+## The logits (single precision) of the hidden states `hs` at rows `rows`,
+## the head read once for each few (`heads_logits`).
+fn rows_logits(m Model, hs List[List[float]], rows List[int]) Map[int, List[float]]
+    mut out := Map[int, List[float]]()
+    k := steps_max(m.act8)
+    mut i := 0
+    while i < rows.len()
+        j := (i + k).min(rows.len())
+        ls := heads_logits(m, [hs[r] for r in rows[i..j]])
+        for q in i..j
+            out[rows[q]] = [f32r(x) for x in ls[q - i]]
+        i = j
+    out
+
+## The row of the logits position `pos` takes: its own, or the one before
+## it (`shift`; the first position its own).
+fn diff_row(pos int, shift bool) int
+    if shift and pos > 0 then pos - 1 else pos
+
+## The text after the prompt `prompt` (token ids) as llama.cpp's
+## `diffusion_generate` makes it: the ids of all `max_len` positions.
+pub fn diffuse_ids(
+    m Model,
+    prompt List[int],
+    mask int,
+    shift bool,
+    o DiffOpts,
+    seed int,
+) List[int] ! Fail
+    n_in := prompt.len()
+    total := o.max_len
+    if n_in == 0 or total <= n_in
+        return Fail(msg: "diffuse: the prompt ({n_in} tokens) leaves no room in --ubatch-size {total}")
+    mut out := prompt.concat([mask for _i in 0..total - n_in])
+    mut rng := Mt.seeded(seed)
+    mut draw := Mt.seeded(seed)
+    block := o.block != 0
+    mut nblocks := 1
+    mut per_block := o.steps
+    if block
+        if total % o.block != 0
+            return Fail(msg: "diffuse: --ubatch-size {total} is not a multiple of --diffusion-block-length {o.block}")
+        nblocks = total / o.block
+        if o.steps % nblocks != 0
+            return Fail(msg: "diffuse: --diffusion-steps {o.steps} is not a multiple of the {nblocks} blocks")
+        per_block = o.steps / nblocks
+    vocab := m.cfg.vocab
+    for b in 0..nblocks
+        lo := if block then n_in + b * o.block else 0
+        hi := if block then (n_in + (b + 1) * o.block).min(total) else total
+        mut per := List[int]()
+        if block
+            mut nm := 0
+            for i in lo..hi.max(lo)
+                if out[i] == mask
+                    nm += 1
+            per = transfer_counts(nm, per_block)
+        for step in 0..per_block
+            masked := [
+                i
+                for i in 0..total if out[i] == mask and (not block or (i >= lo and i < hi))
+            ]
+            if masked.is_empty()
+                break
+            # Gumbel noise: llama.cpp draws it for the vocabulary and adds it
+            # to the first row of the logits only.
+            mut noise := List[float]()
+            if o.gumbel and o.temp > 0.0
+                noise = [rng.unit() for _v in 0..vocab]
+            # ORIGIN picks its positions by the draws alone, before sampling.
+            mut picked := masked
+            mut p_move := 0.0
+            if o.alg == DIFF_ORIGIN
+                tc := transfer_count(step, per_block, masked.len(), o, per)
+                p_move = f32r(tc.to_float() / masked.len().to_float())
+                picked = [pos for pos in masked if rng.unit32() < p_move]
+            hs := diffuse_hidden(m, out)
+            mut rows := List[int]()
+            for pos in picked
+                r := diff_row(pos, shift)
+                if not rows.contains(r)
+                    rows.push(r)
+            mut lg := rows_logits(m, hs, rows)
+            if not noise.is_empty()
+                if l0 := lg.get(0)
+                    lg[0] = [
+                        f32r(f32r(l0[v].exp()) / (-noise[v].max(1e-20).ln()).pow(f32r(o.temp)))
+                        for v in 0..vocab
+                    ]
+            if o.alg == DIFF_ORIGIN
+                for pos in picked
+                    c := diff_chain(o, lg[diff_row(pos, shift)], mut draw)
+                    out[pos] = c.id[c.sel]
+                continue
+            mut toks := List[int]()
+            mut confs := List[float]()
+            for pos in masked
+                c := diff_chain(o, lg[diff_row(pos, shift)], mut draw)
+                toks.push(c.id[c.sel])
+                confs.push(diff_conf(c, o.alg, mut rng))
+            tc := transfer_count(step, per_block, masked.len(), o, per)
+            if tc > 0
+                ord := [i for i in 0..masked.len()].sorted(by: |i| (-confs[i], i))
+                for i in ord[..tc.min(ord.len())]
+                    out[masked[i]] = toks[i]
+    out
+
+## The text of `ids` with the control tokens left out (llama.cpp's
+## `common_detokenize` with `special` false).
+fn plain_text(tk Tokenizer, ids List[int]) str
+    decode(tk, [id for id in ids if tk.type_of(id) != TT_CONTROL])
+
+## `ail-llm diffuse MODEL.gguf PROMPT [options]`: the text, and the line for
+## standard error.
+pub fn diffuse_run(args List[str])(str, str) ! Fail
+    usage := "diffuse takes MODEL.gguf PROMPT [--diffusion-steps N] [--diffusion-eps F | --diffusion-block-length N] [--diffusion-algorithm 0-4] [--diffusion-add-gumbel-noise F] [--temp F] [--top-k N] [--top-p F] [--seed N] [-ub N] [--system TEXT] [--no-chat] [--kv f16|f64] [--act 8] [--ids]"
+    if args.len() < 3
+        return Fail(msg: usage)
+    path := args[1]
+    prompt := args[2]
+    mut o := DiffOpts()
+    mut act8 := false
+    mut kv := "f16"
+    mut show_ids := false
+    mut i := 3
+    while i < args.len()
+        f := args[i]
+        if f == "--no-chat"
+            o.chat = false
+            i += 1
+            continue
+        if f == "--ids"
+            show_ids = true
+            i += 1
+            continue
+        if i + 1 >= args.len()
+            return Fail(msg: usage)
+        v := args[i + 1]
+        bad := Fail(msg: "diffuse: bad value {v} for {f}")
+        if f == "--diffusion-steps"
+            o.steps = v.to_int() else return bad
+        elif f == "--diffusion-eps"
+            o.eps = v.to_float() else return bad
+        elif f == "--diffusion-block-length"
+            o.block = v.to_int() else return bad
+        elif f == "--diffusion-algorithm"
+            o.alg = v.to_int() else return bad
+            if o.alg < 0 or o.alg > 4
+                return bad
+        elif f == "--diffusion-add-gumbel-noise"
+            o.gumbel = (v.to_float() else return bad) != 0.0
+        elif f == "--temp"
+            o.temp = v.to_float() else return bad
+        elif f == "--top-k"
+            o.top_k = v.to_int() else return bad
+        elif f == "--top-p"
+            o.top_p = v.to_float() else return bad
+        elif f == "--seed" or f == "-s"
+            o.seed = v.to_int() else return bad
+        elif f == "-ub" or f == "--ubatch-size"
+            o.max_len = v.to_int() else return bad
+        elif f == "--system" or f == "-sys"
+            o.system = v
+        elif f == "--kv"
+            if v != "f16" and v != "f64"
+                return bad
+            kv = v
+        elif f == "--act"
+            if v != "8"
+                return bad
+            act8 = true
+        else
+            return Fail(msg: "diffuse: unknown option {f}")
+        i += 2
+    if (o.eps == 0.0) == (o.block == 0)
+        return Fail(msg: "diffuse: give one of --diffusion-eps (Dream) or --diffusion-block-length (LLaDA)")
+    if o.steps <= 0
+        return Fail(msg: "diffuse: --diffusion-steps must be positive")
+    if not is_gguf(path)
+        return Fail(msg: "diffuse takes a GGUF file")
+    t0 := time.mono_ns()
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := read_gguf(d)?
+    arch := mstr(g, "general.architecture", "")
+    mut m := load_gguf_as(path, LOAD_DIFFUSE)?
+    # llama.cpp keeps no cache for these passes, but its flash attention
+    # takes the keys and values in half precision, as the cache here holds
+    # them by default; `--kv f64` keeps them whole.
+    m.kv_f16 = kv != "f64"
+    set_act8(mut m, act8)
+    tk := load_gguf_tokenizer(path, d, g)?
+    mask := (g.meta.get("tokenizer.ggml.mask_token_id") else return Fail(msg: "{path}: no tokenizer.ggml.mask_token_id")).i
+    shift := if v := g.meta.get("diffusion.shift_logits") then v.i != 0 else true
+    # As llama-diffusion-cli: the template rendered whole (a BOS token it
+    # writes stays), then tokenized with the model's own BOS and EOS added.
+    text := if o.chat
+        mut tpl := load_chat_template(path, tk)?
+        tpl.strip_bos = false
+        render_chat(tpl, one_shot(o.system, prompt))?
+    else
+        prompt
+    mut ids := encode(tk, text)
+    if tk.eos_add >= 0
+        ids.push(tk.eos_add)
+    if tk.bos >= 0
+        ids = [tk.bos].concat(ids)
+    seed := if o.seed >= 0 then o.seed & M32 else time.mono_ns() & M32
+    load_ms := time.since_ms(t0)
+    t1 := time.mono_ns()
+    out := diffuse_ids(m, ids, mask, shift, o, seed)?
+    ms := time.since_ms(t1)
+    gen := out[ids.len()..]
+    mut line := "diffuse: {arch}, {ids.len()} prompt tokens, {gen.len()} positions, {o.steps} steps, seed {seed} | load {load_ms} ms | {ms} ms ({ms / o.steps} ms a step)"
+    if show_ids
+        line = "{line}\nids {out.join(" ")}"
+    (plain_text(tk, gen), line)
+
+@test fn mt19937_matches_cpp()
+    mut a := Mt.seeded(3)
+    a1 := a.next()
+    a2 := a.next()
+    assert_eq([a1, a2], [2365658986, 303761048])
+    mut b := Mt.seeded(3)
+    b1 := b.unit()
+    b2 := b.unit()
+    assert_eq([b1, b2], [0.070724880451056613, 0.83994904246836621])
+    mut c := Mt.seeded(3)
+    c1 := c.unit32()
+    c2 := c.unit32()
+    assert_eq([c1, c2], [f32r(0.55079788), f32r(0.0707248822)])
+    # The standard's check: the 10000th number of the default seed.
+    mut z := Mt.seeded(5489)
+    for _i in 0..9999
+        _ := z.next()
+    z1 := z.next()
+    assert_eq(z1, 4123659995)
+
+@test fn transfer_schedules()
+    o := DiffOpts(eps: 0.001)
+    # The timestep schedule's shares of 10 masks over 4 steps, the last all.
+    assert_eq([transfer_count(s, 4, 10, o, []) for s in 0..4], [2, 3, 4, 10])
+    assert_eq(transfer_counts(10, 4), [3, 3, 2, 2])
+    b := DiffOpts(block: 16)
+    assert_eq(transfer_count(1, 4, 7, b, [3, 3, 2, 2]), 3)
