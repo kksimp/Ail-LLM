@@ -36,7 +36,8 @@
 # A position's row of `Cache.conv` (`ds4_row`) holds its key, its
 # compressor rows (outputs and gates, as llama.cpp's float state), the
 # compressed key of the block it completes, then the same for the indexer.
-# Keys keep the cache's precision. A token runs alone (`ds4_step`).
+# Keys keep the cache's precision. A token runs alone in `ds4_step`; a
+# pass's tokens together in `ds4_steps`, the same numbers.
 
 ## A compressor: its outputs, gates, position bias (`ratio` rows of the
 ## outputs' width) and norm.
@@ -139,70 +140,35 @@ fn ds4_att(
     pos int,
 ) List[float]
     cfg := m.cfg
-    nh := cfg.n_heads
-    hd := cfg.hd
     eps := cfg.eps
-    rd := d4.rd
-    w := ds4_row(d4, hd)
     r := dl.ratio
     cs, sn := ds4_angles(if r > 0 then d4.inv_comp else d4.inv_main, pos)
-    qr := rms(matvec(m.d, dl.qa, m.bf, h), dl.qan, eps)
-    q0 := matvec(m.d, dl.qb, m.bf, qr)
-    ones := [1.0 for _i in 0..hd]
-    mut q := [rms(q0[i * hd..(i + 1) * hd], ones, eps) for i in 0..nh].flatten()
-    rope_pairs(mut q, nh, hd, rd, cs, sn, hd - rd)
-    mut k := rms(matvec(m.d, dl.kv, m.bf, h), dl.kvn, eps)
-    rope_pairs(mut k, 1, hd, rd, cs, sn, hd - rd)
-    # The position's row: key, compressor rows, a compressed key's place.
-    mut row := if f16 then f16_vals(k, 0, hd) else k
+    # Every product of `h` in one parallel loop: the query latent, the key,
+    # the compressors' outputs and gates, the indexer's weights.
+    mut ms := [dl.qa, dl.kv]
     if cp := dl.comp
-        row.extend(ds4_crow(m, cp, h, r, pos, hd))
-    else
-        row.extend([0.0 for _i in 0..4 * hd])
-    row.extend([0.0 for _i in 0..hd])
+        ms.push(cp.kv)
+        ms.push(cp.gate)
     if ic := dl.icomp
-        row.extend(ds4_crow(m, ic, h, r, pos, d4.ihd))
-    else
-        row.extend([0.0 for _i in 0..4 * d4.ihd])
-    row.extend([0.0 for _i in 0..d4.ihd])
-    hc.v.extend(row)
-    # The keys read: the window's, then the compressed blocks'.
-    mut ks := List[float]()
-    for t in (pos + 1 - d4.win).max(0)..pos + 1
-        ks.extend(hc.v[t * w..t * w + hd])
-    if cp := dl.comp
-        if (pos + 1) % r == 0
-            ds4_block(d4, cp, hc, w, hd, hd, r, pos, f16, eps, 0)
-        nb := (pos + 1) / r
-        mut picks := [j for j in 0..nb]
-        if ic := dl.icomp
-            if (pos + 1) % r == 0
-                ds4_block(d4, ic, hc, w, 6 * hd, d4.ihd, r, pos, f16, eps, d4.wht)
-            picks = ds4_pick(m, d4, dl, qr, h, hc, w, 6 * hd, r, nb, pos)
-        at := 5 * hd
-        for j in picks
-            b := ((j + 1) * r - 1) * w + at
-            ks.extend(hc.v[b..b + hd])
-    n := ks.len() / hd
-    sc := 1.0 / hd.to_float().sqrt()
-    mut out := [
-        ds4_head(
-            q[hh * hd..(hh + 1) * hd],
-            ks,
-            n,
-            hd,
-            sc,
-            if l.sinks.is_empty() then -(1.0 / 0.0) else l.sinks[hh],
-        ) par
-        for hh in 0..nh
-    ].flatten()
-    rope_pairs(mut out, nh, hd, rd, cs, [-x for x in sn], hd - rd)
-    gd := nh * hd / d4.groups
-    mut oa := List[float]()
-    for g in 0..d4.groups
-        part := glin_rows(dl.oa, dl.oa_dt, g * d4.orank, (g + 1) * d4.orank)
-        oa.extend(matvec(m.d, part, m.bf, out[g * gd..(g + 1) * gd]))
-    matvec(m.d, dl.ob, m.bf, oa)
+        ms.push(ic.kv)
+        ms.push(ic.gate)
+    if pj := dl.ip
+        ms.push(pj)
+    ps := matvecs(m.d, ms, m.bf, h)
+    qr := rms(ps[0], dl.qan, eps)
+    mut qms := [dl.qb]
+    if qb := dl.iqb
+        qms.push(qb)
+    qps := matvecs(m.d, qms, m.bf, qr)
+    nc := if dl.comp != none then 2 else 0
+    cps := if dl.comp != none then [[ps[2]], [ps[3]]] else List[List[List[float]]]()
+    ics := if dl.icomp != none then [[ps[2 + nc]], [ps[3 + nc]]] else List[List[List[float]]]()
+    row := ds4_row_of(m, d4, dl, ps[1], cs, sn, cps, ics, 0, r, pos, f16)
+    iq := if qps.len() > 1 then qps[1] else List[float]()
+    iw := if dl.ip != none then ps[ps.len() - 1] else List[float]()
+    q := ds4_q(qps[0], cfg.n_heads, cfg.hd, d4.rd, cs, sn, eps)
+    out := ds4_attend(m, d4, dl, l, q, row, iq, iw, hc, f16, pos, cs, sn)
+    ds4_out_k(m, d4, dl, [out])[0]
 
 ## One head's attention of query `q` over the `n` keys `ks` (each also its
 ## value) with its sink logit `sink`.
@@ -226,18 +192,6 @@ fn ds4_head(q List[float], ks List[float], n int, hd int, sc float, sink float) 
         p := s[t] / sum
         for i in 0..hd
             out[i] = out[i] + p * ks[t * hd + i]
-    out
-
-## Position `pos`'s compressor rows for input `h`: its outputs, then its
-## gates plus the position's bias, each padded to `2 d`.
-fn ds4_crow(m Model, cp Ds4Comp, h List[float], r int, pos int, d int) List[float]
-    ps := matvecs(m.d, [cp.kv, cp.gate], m.bf, h)
-    cw := ps[0].len()
-    b := pos % r * cw
-    mut out := ps[0]
-    out.extend([0.0 for _i in cw..2 * d])
-    out.extend([ps[1][i] + cp.ape[b + i] for i in 0..cw])
-    out.extend([0.0 for _i in cw..2 * d])
     out
 
 ## Writes the compressed key of the block that position `pos` completes
@@ -290,41 +244,6 @@ fn ds4_block(
     o := pos * w + at + 4 * d
     for i in 0..d
         hc.v[o + i] = kk[i]
-
-## The `top_k` of the `nb` complete blocks the indexer of layer `dl` scores
-## best at `pos`, in order (its keys after the compressor rows at `at`).
-fn ds4_pick(
-    m Model,
-    d4 Ds4,
-    dl Ds4Layer,
-    qr List[float],
-    h List[float],
-    hc ref ConvHist,
-    w int,
-    at int,
-    r int,
-    nb int,
-    pos int,
-) List[int]
-    if nb == 0
-        return []
-    d := d4.ihd
-    qb := dl.iqb else unreachable("deepseek4: an indexer without a query")
-    pj := dl.ip else unreachable("deepseek4: an indexer without weights")
-    mut iq := matvec(m.d, qb, m.bf, qr)
-    cs, sn := ds4_angles(d4.inv_comp, pos)
-    rope_pairs(mut iq, d4.nih, d, d4.rd, cs, sn, d - d4.rd)
-    if d4.wht > 0
-        for b in 0..iq.len() / d4.wht
-            wht_in(mut iq, b * d4.wht, d4.wht)
-    s := 1.0 / (d4.nih * d).to_float().sqrt()
-    iw := [x * s for x in matvec(m.d, pj, m.bf, h)]
-    mut keys := List[float]()
-    for j in 0..nb
-        b := ((j + 1) * r - 1) * w + at + 4 * d
-        keys.extend(hc.v[b..b + d])
-    sc := [dsa_score(iq, iw, keys, j * d, d) par for j in 0..nb]
-    top_of(sc, d4.top)
 
 ## A compressor of `arch`'s layer prefix `p` (`attn_compressor`,
 ## `indexer_compressor`).
@@ -432,3 +351,313 @@ fn gload_ds4(d bytes, g Gguf, arch str, n_layers int, hd int, n_rot int) Ds4 ! F
         top: if v := g.meta.get("{arch}.attention.indexer.top_k") then v.i else 0,
         wht: wht,
     )
+
+## `ds4_step` of each of `toks` (from `c.pos`) in one pass, the same numbers:
+## a layer's products once for all the tokens (`matvecs_k`), then each
+## token's row, compressed blocks, pick and attention in order; what the
+## final norm reads of each token.
+fn ds4_steps(m Model, d4 Ds4, mut c Cache, toks List[int]) List[List[float]]
+    cfg := m.cfg
+    eps := cfg.eps
+    g5 := d4.hc
+    nt := toks.len()
+    p0 := c.pos
+    mut xss := List[List[List[float]]]()
+    for t in 0..nt
+        e := embed_row(m, toks[t])
+        xss.push([e for _s in 0..g5.hc])
+    mut no := List[int]()
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        gl := g5.layers[li]
+        dl := d4.layers[li]
+        curs, posts, mixes := g5_pre_k(m, g5, gl.afn, gl.ab, gl.asc, xss)
+        hs := [rms(x, l.ln1, eps) par for x in curs]
+        atts := ds4_att_k(m, d4, dl, l, hs, c.conv[li], c.f16, p0)
+        xss = [g5_post(atts[t], xss[t], posts[t], mixes[t]) par for t in 0..nt]
+        curs2, posts2, mixes2 := g5_pre_k(m, g5, gl.ffn, gl.fb, gl.fsc, xss)
+        h2s := [rms(x, l.ln2, eps) par for x in curs2]
+        mo := l.moe else unreachable("deepseek4: a layer without experts")
+        fs := if dl.tid.is_empty() then mlp_tokens(m, l, h2s, h2s, mut no) else ds4_hash_k(
+            m,
+            mo,
+            dl.tid,
+            toks,
+            h2s,
+        )
+        xss = [g5_post(fs[t], xss[t], posts2[t], mixes2[t]) par for t in 0..nt]
+    c.pos += nt
+    g5_out_k(m, g5, xss)
+
+## A hash layer's experts (`ds4_step`'s) of a pass's tokens `toks`: each
+## token's experts from `tid`, weighed by the router's probabilities.
+fn ds4_hash_k(
+    m Model,
+    mo Moe,
+    tid List[int],
+    toks List[int],
+    h2s List[List[float]],
+) List[List[float]]
+    nt := toks.len()
+    r := mo.router
+    lgs := if r.q.len() > 0 then [router_logits(m, r, h) for h in h2s] else [
+        router_part(m, r, h2s[t], 0, r.rows) par
+        for t in 0..nt
+    ]
+    mut picks := List[(List[int], List[float])]()
+    for t in 0..nt
+        ids := tid[toks[t] * mo.used..(toks[t] + 1) * mo.used]
+        picks.push((ids, moe_weigh(mo, moe_probs(mo, lgs[t]), ids)))
+    if nt > 1 and moe_batch_ok(m, mo) and mo.ch.is_empty()
+        return moe_tokens_picked(m, mo, picks, h2s)
+    mut out := List[List[float]]()
+    for t in 0..nt
+        ids, w := picks[t]
+        out.push(moe_run(m, mo, lgs[t], ids, w, h2s[t]))
+    out
+
+## `ds4_att` of a pass's tokens (normed inputs `hs` from position `p0`):
+## the products once for all of them, then each token in order: its row
+## joins `hc`, its blocks complete, its pick, its heads.
+fn ds4_att_k(
+    m Model,
+    d4 Ds4,
+    dl Ds4Layer,
+    l Layer,
+    hs List[List[float]],
+    hc ref ConvHist,
+    f16 bool,
+    p0 int,
+) List[List[float]]
+    cfg := m.cfg
+    nh := cfg.n_heads
+    hd := cfg.hd
+    eps := cfg.eps
+    rd := d4.rd
+    w := ds4_row(d4, hd)
+    r := dl.ratio
+    nt := hs.len()
+    inv := if r > 0 then d4.inv_comp else d4.inv_main
+    mut css := List[List[float]]()
+    mut sns := List[List[float]]()
+    for t in 0..nt
+        cs, sn := ds4_angles(inv, p0 + t)
+        css.push(cs)
+        sns.push(sn)
+    first := matvecs_k(m.d, [dl.qa, dl.kv], m.bf, hs)
+    qrs := [rms(x, dl.qan, eps) par for x in first[0]]
+    q0s := matvecs_k(m.d, [dl.qb], m.bf, qrs)[0]
+    qs := [ds4_q(q0s[t], nh, hd, rd, css[t], sns[t], eps) par for t in 0..nt]
+    rows := ds4_rows_k(m, d4, dl, hs, first[1], css, sns, p0, f16)
+    # The indexer's queries and weights for every token (`ds4_pick`'s).
+    mut iqs := List[List[float]]()
+    mut iws := List[List[float]]()
+    if dl.icomp != none
+        qb := dl.iqb else unreachable("deepseek4: an indexer without a query")
+        pj := dl.ip else unreachable("deepseek4: an indexer without weights")
+        iqs = matvecs_k(m.d, [qb], m.bf, qrs)[0]
+        iws = matvecs_k(m.d, [pj], m.bf, hs)[0]
+    mut outs := List[List[float]]()
+    for t in 0..nt
+        iq := if iqs.is_empty() then List[float]() else iqs[t]
+        iw := if iws.is_empty() then List[float]() else iws[t]
+        outs.push(ds4_attend(m, d4, dl, l, qs[t], rows[t], iq, iw, hc, f16, p0 + t, css[t], sns[t]))
+    ds4_out_k(m, d4, dl, outs)
+
+## A token's attention at `pos` (`ds4_att`'s): its row joins `hc`, the
+## blocks it completes are written, the indexer picks (from its products
+## `iq0` and `iw0`), and every head reads the window's and the picked
+## blocks' keys; the heads turned back.
+fn ds4_attend(
+    m Model,
+    d4 Ds4,
+    dl Ds4Layer,
+    l Layer,
+    q List[float],
+    row List[float],
+    iq0 List[float],
+    iw0 List[float],
+    hc ref ConvHist,
+    f16 bool,
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[float]
+    cfg := m.cfg
+    nh := cfg.n_heads
+    hd := cfg.hd
+    eps := cfg.eps
+    w := ds4_row(d4, hd)
+    r := dl.ratio
+    hc.v.extend(row)
+    # The keys read: the window's, then the compressed blocks'.
+    mut ks := List[float]()
+    for u in (pos + 1 - d4.win).max(0)..pos + 1
+        ks.extend(hc.v[u * w..u * w + hd])
+    if cp := dl.comp
+        if (pos + 1) % r == 0
+            ds4_block(d4, cp, hc, w, hd, hd, r, pos, f16, eps, 0)
+        nb := (pos + 1) / r
+        mut picks := [j for j in 0..nb]
+        if ic := dl.icomp
+            if (pos + 1) % r == 0
+                ds4_block(d4, ic, hc, w, 6 * hd, d4.ihd, r, pos, f16, eps, d4.wht)
+            picks = ds4_pick_of(d4, iq0, iw0, hc, w, 6 * hd, r, nb, pos)
+        at := 5 * hd
+        for j in picks
+            b := ((j + 1) * r - 1) * w + at
+            ks.extend(hc.v[b..b + hd])
+    n := ks.len() / hd
+    sc := 1.0 / hd.to_float().sqrt()
+    mut out := [
+        ds4_head(
+            q[hh * hd..(hh + 1) * hd],
+            ks,
+            n,
+            hd,
+            sc,
+            if l.sinks.is_empty() then -(1.0 / 0.0) else l.sinks[hh],
+        ) par
+        for hh in 0..nh
+    ].flatten()
+    rope_pairs(mut out, nh, hd, d4.rd, cs, [-x for x in sn], hd - d4.rd)
+    out
+
+## The output of a pass's tokens' attentions `outs` (`ds4_att`'s): each
+## group through its rows of `attn_output_a`, the groups' products once for
+## all the tokens, then `attn_output_b`.
+fn ds4_out_k(m Model, d4 Ds4, dl Ds4Layer, outs List[List[float]]) List[List[float]]
+    nt := outs.len()
+    gd := outs[0].len() / d4.groups
+    parts := [glin_rows(dl.oa, dl.oa_dt, g * d4.orank, (g + 1) * d4.orank) for g in 0..d4.groups]
+    mut oas := [List[float]() for _t in 0..nt]
+    if nt == 1
+        ys := matvecs_each(m.d, parts, m.bf, [outs[0][g * gd..(g + 1) * gd] for g in 0..d4.groups])
+        return [matvec(m.d, dl.ob, m.bf, ys.flatten())]
+    for g in 0..d4.groups
+        ys := matvecs_k(m.d, [parts[g]], m.bf, [o[g * gd..(g + 1) * gd] for o in outs])[0]
+        for t in 0..nt
+            oas[t].extend(ys[t])
+    matvecs_k(m.d, [dl.ob], m.bf, oas)[0]
+
+## A token's queries (`ds4_att`'s) from their product `q0`: RMS-normed a
+## head with no weight, then turned.
+fn ds4_q(
+    q0 List[float],
+    nh int,
+    hd int,
+    rd int,
+    cs List[float],
+    sn List[float],
+    eps float,
+) List[float]
+    ones := [1.0 for _i in 0..hd]
+    mut q := [rms(q0[i * hd..(i + 1) * hd], ones, eps) for i in 0..nh].flatten()
+    rope_pairs(mut q, nh, hd, rd, cs, sn, hd - rd)
+    q
+
+## Each token's row of `hc` (`ds4_att`'s) from its key product `kvs[t]`:
+## the compressors' products once for all the tokens.
+fn ds4_rows_k(
+    m Model,
+    d4 Ds4,
+    dl Ds4Layer,
+    hs List[List[float]],
+    kvs List[List[float]],
+    css List[List[float]],
+    sns List[List[float]],
+    p0 int,
+    f16 bool,
+) List[List[float]]
+    hd := m.cfg.hd
+    nt := hs.len()
+    r := dl.ratio
+    cps := if cp := dl.comp then matvecs_k(
+        m.d,
+        [cp.kv, cp.gate],
+        m.bf,
+        hs,
+    ) else List[List[List[float]]]()
+    ics := if ic := dl.icomp then matvecs_k(
+        m.d,
+        [ic.kv, ic.gate],
+        m.bf,
+        hs,
+    ) else List[List[List[float]]]()
+    [ds4_row_of(m, d4, dl, kvs[t], css[t], sns[t], cps, ics, t, r, p0 + t, f16) par for t in 0..nt]
+
+## `ds4_att`'s row for the token `t` of a pass at `pos` (its products in
+## `kv`, `cps` and `ics`).
+fn ds4_row_of(
+    m Model,
+    d4 Ds4,
+    dl Ds4Layer,
+    kv List[float],
+    cs List[float],
+    sn List[float],
+    cps List[List[List[float]]],
+    ics List[List[List[float]]],
+    t int,
+    r int,
+    pos int,
+    f16 bool,
+) List[float]
+    hd := m.cfg.hd
+    mut k := rms(kv, dl.kvn, m.cfg.eps)
+    rope_pairs(mut k, 1, hd, d4.rd, cs, sn, hd - d4.rd)
+    mut row := if f16 then f16_vals(k, 0, hd) else k
+    if cp := dl.comp
+        row.extend(ds4_crow_of(cp, cps[0][t], cps[1][t], r, pos, hd))
+    else
+        row.extend([0.0 for _i in 0..4 * hd])
+    row.extend([0.0 for _i in 0..hd])
+    if ic := dl.icomp
+        row.extend(ds4_crow_of(ic, ics[0][t], ics[1][t], r, pos, d4.ihd))
+    else
+        row.extend([0.0 for _i in 0..4 * d4.ihd])
+    row.extend([0.0 for _i in 0..d4.ihd])
+    row
+
+## Position `pos`'s compressor rows from its products: its outputs `kv`,
+## then its gates `gt` plus the position's bias, each padded to `2 d`.
+fn ds4_crow_of(cp Ds4Comp, kv List[float], gt List[float], r int, pos int, d int) List[float]
+    cw := kv.len()
+    b := pos % r * cw
+    mut out := kv
+    out.extend([0.0 for _i in cw..2 * d])
+    out.extend([gt[i] + cp.ape[b + i] for i in 0..cw])
+    out.extend([0.0 for _i in cw..2 * d])
+    out
+
+## The `top_k` of the `nb` complete blocks the indexer scores best at
+## `pos`, in order (its keys after the compressor rows at `at`), from its
+## products: its query `iq0` (before its turn) and weights `iw0` (before
+## their scale).
+fn ds4_pick_of(
+    d4 Ds4,
+    iq0 List[float],
+    iw0 List[float],
+    hc ref ConvHist,
+    w int,
+    at int,
+    r int,
+    nb int,
+    pos int,
+) List[int]
+    if nb == 0
+        return []
+    d := d4.ihd
+    mut iq := iq0
+    cs, sn := ds4_angles(d4.inv_comp, pos)
+    rope_pairs(mut iq, d4.nih, d, d4.rd, cs, sn, d - d4.rd)
+    if d4.wht > 0
+        for b in 0..iq.len() / d4.wht
+            wht_in(mut iq, b * d4.wht, d4.wht)
+    s := 1.0 / (d4.nih * d).to_float().sqrt()
+    iw := [x * s for x in iw0]
+    mut keys := List[float]()
+    for j in 0..nb
+        b := ((j + 1) * r - 1) * w + at + 4 * d
+        keys.extend(hc.v[b..b + d])
+    sc := [dsa_score(iq, iw, keys, j * d, d) par for j in 0..nb]
+    top_of(sc, d4.top)
