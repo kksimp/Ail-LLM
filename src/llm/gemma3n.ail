@@ -11,8 +11,8 @@
 # layers keep no keys and values of their own: they attend over those of
 # the last layer below `KV_LAYERS` of their own kind (window or not).
 #
-# A token runs alone (`g3n_step`); a pass of several runs them one after
-# the other, the same numbers.
+# A token runs alone (`g3n_step`); a pass of several runs them together
+# (`g3n_steps`), the same numbers.
 
 ## The streams of AltUp (llama.cpp's `n_altup`), and the active one.
 ALTUP := 4
@@ -247,6 +247,242 @@ fn g3n_step(m Model, g G3n, mut c Cache, tok int) List[float]
             for i in 0..dim
                 sum[i] += u[i] * r
             k += 1
+    [v / ALTUP.to_float() for v in sum]
+
+## `g3n_step` on each of `toks` in turn at `c.pos..`, as one pass: each
+## layer's products read their matrices once for all the tokens (`matvecs_k`,
+## each token's bits those of `matvecs`), the rest of each token on the pool
+## as `g3n_step` computes it, so every token's hidden state is the one
+## `g3n_step` gives it. With `last` only the last token's is wanted (a
+## prompt's pass): the layers from `KV_LAYERS`, which keep no keys and values,
+## run that token alone and the list holds it alone, as llama.cpp's graph.
+fn g3n_steps(m Model, g G3n, mut c Cache, toks List[int], last bool) List[List[float]]
+    cfg := m.cfg
+    dim := cfg.dim
+    eps := cfg.eps
+    n0 := toks.len()
+    mut nt := n0
+    p0 := c.pos
+    mut ps := [p0 + t for t in 0..nt]
+    mut cs := [[(p.to_float() * f).cos() for f in m.inv_freq] for p in ps]
+    mut sn := [[(p.to_float() * f).sin() for f in m.inv_freq] for p in ps]
+    es := [embed_row(m, tok) par for tok in toks]
+    projs := mv1(m, g.pl_proj, es)
+    mut pli := [g3n_pl(m, g, toks[t], projs[t]) par for t in 0..nt]
+    ups := [mv1(m, g.up[k], es) for k in 0..ALTUP - 1]
+    mut xs := [g3n_streams(es[t], [ups[k][t] for k in 0..ALTUP - 1]) par for t in 0..nt]
+    is2 := 1.0 / 2.0.sqrt()
+    nh := cfg.n_heads
+    nkv := cfg.n_kv
+    hd := cfg.hd
+    cut := last and nt > 1
+    for li in 0..cfg.n_layers
+        if cut and li == KV_LAYERS and nt > 1
+            # From here no layer writes the cache: the other tokens' states
+            # are not wanted.
+            xs = [xs[nt - 1]]
+            pli = [pli[nt - 1]]
+            ps = [ps[nt - 1]]
+            cs = [cs[nt - 1]]
+            sn = [sn[nt - 1]]
+            nt = 1
+        l := m.layers[li]
+        gl := g.layers[li]
+        # Predict each stream from all of them.
+        rr := mv1(m, gl.router, [g3n_router_in(m, gl, xs[t][ALTUP_ACT]) par for t in 0..nt])
+        pre := [g3n_predict(gl, xs[t], rr[t], l.ln1, eps) par for t in 0..nt]
+        hs := [p.1 for p in pre]
+        # LAuReL.
+        lr := mv1(m, gl.laurel_r, mv1(m, gl.laurel_l, hs))
+        src := g3n_kv_layer(m, li)
+        own := src == li
+        mut kvs := matvecs_k(m.d, if own then [l.q, l.k, l.v] else [l.q], m.bf, hs)
+        mut vs0 := List[List[float]]()
+        mut ks0 := List[List[float]]()
+        if own
+            vs0 = kvs.pop() else []
+            ks0 = kvs.pop() else []
+        qs0 := kvs.pop() else []
+        qkv := [
+            g3n_qkv(
+                m,
+                l,
+                qs0[t],
+                if own then ks0[t] else [],
+                if own then vs0[t] else [],
+                ps[t],
+                cs[t],
+                sn[t],
+            ) par
+            for t in 0..nt
+        ]
+        qs := [p.0 for p in qkv]
+        if own
+            glue_kv_add(mut c.kv[li], [p.1 for p in qkv], [p.2 for p in qkv], m)
+        aol := att_opt(cfg, l, ps[nt - 1] + 1)
+        att := if nt >= PASS_TILES and pf_att_ok(c.kv[src], aol, nh / nkv, nh, nkv)
+            heads := pf_att(qs, c.kv[src], ps[0], nh, nkv, hd, aol.scale, aol.f32)
+            [heads[t * nkv..(t + 1) * nkv].flatten() for t in 0..nt]
+        else
+            tk := att_tasks(c.kv[src], nh, nkv, PASS_TASK_HEADS)
+            heads := [
+                att_task(
+                    qs[j / tk],
+                    c.kv[src],
+                    ps[j / tk] + 1,
+                    j % tk,
+                    PASS_TASK_HEADS,
+                    nh,
+                    nkv,
+                    hd,
+                    att_opt(cfg, l, ps[j / tk] + 1),
+                ) par
+                for j in 0..nt * tk
+            ]
+            [heads[t * tk..(t + 1) * tk].flatten() for t in 0..nt]
+        os := mv1(m, l.o, att)
+        als := [
+            g3n_al(
+                rms(os[t], l.post1, eps),
+                pre[t].0[ALTUP_ACT],
+                hs[t],
+                rms(lr[t], gl.laurel_norm, eps),
+                is2,
+            ) par
+            for t in 0..nt
+        ]
+        # The MLP, sparse in the first layers.
+        gu := matvecs_k(m.d, [l.gate, l.up], m.bf, [rms(a, l.ln2, eps) par for a in als])
+        gates := if li < SPARSE_LAYERS then [gaussian_topk(gt) par for gt in gu[0]] else gu[0]
+        dns := mv1(m, l.down, g4_gelu(gates, gu[1]))
+        outs := [g4_add(rms(dns[t], l.post2, eps), als[t]) par for t in 0..nt]
+        # Correct every stream from the layer's output.
+        mr := mv1(m, gl.router, [g3n_router_in(m, gl, outs[t]) par for t in 0..nt])
+        nxs := [g3n_correct(gl, pre[t].0, outs[t], mr[t], dim) par for t in 0..nt]
+        # The per-layer input, gated by the corrected active stream, into the
+        # other streams.
+        gts := mv1(m, gl.inp_gate, [[nxs[t][ALTUP_ACT][i] * gl.correct_scale[i] for i in 0..dim] par for t in 0..nt])
+        gps := [[gelu_tanh(gts[t][j]) * pli[t][li][j] for j in 0..g.pl] par for t in 0..nt]
+        pps := mv1(m, gl.proj, gps)
+        xs = [g3n_add_pp(nxs[t], rms(pps[t], gl.post_norm, eps), dim) par for t in 0..nt]
+    c.pos += n0
+    # Back to one stream (`g3n_step`'s end).
+    mut us := List[List[List[float]]]()
+    mut k := 0
+    for j in 0..ALTUP
+        if j != ALTUP_ACT
+            us.push(mv1(m, g.unembd[k], [xs[t][j] for t in 0..nt]))
+            k += 1
+    [g3n_mean(xs[t], [u[t] for u in us], dim) par for t in 0..nt]
+
+## A token's per-layer inputs from the projection `proj0` of its embedding
+## (`g3n_inputs`).
+fn g3n_pl(m Model, g G3n, tok int, proj0 List[float]) List[List[float]]
+    pl := g.pl
+    rs := pl.to_float().sqrt()
+    row := dequant_row(m.d, g.pl_embd, m.bf, tok)
+    ps := 1.0 / m.cfg.dim.to_float().sqrt()
+    proj := [v * ps for v in proj0]
+    is2 := 1.0 / 2.0.sqrt()
+    mut out := List[List[float]]()
+    for li in 0..m.cfg.n_layers
+        pn := rms(proj[li * pl..(li + 1) * pl], g.pl_norm, m.cfg.eps)
+        out.push([(pn[j] + row[li * pl + j] * rs) * is2 for j in 0..pl])
+    out
+
+## A token's streams from its embedding `e` and `altup_proj` of it (`ps`).
+fn g3n_streams(e List[float], ps List[List[float]]) List[List[float]]
+    mut xs := [e]
+    target := magnitude(e)
+    for a in ps
+        r := target / magnitude(a)
+        xs.push([v * r for v in a])
+    xs
+
+## The router's input for stream `x` (`g3n_modalities` before its product).
+fn g3n_router_in(m Model, gl G3nLayer, x List[float]) List[float]
+    s := 1.0 / m.cfg.dim.to_float()
+    [v * s for v in rms(x, gl.router_norm, m.cfg.eps)]
+
+## Each stream predicted from all of them (`g3n_step`), the router's output
+## `rr`; and the active prediction through the layer's norm `ln1`.
+fn g3n_predict(gl G3nLayer, xs List[List[float]], rr List[float], ln1 List[float], eps float)(List[List[float]], List[float])
+    md := [v.tanh() for v in rr]
+    co := coefs(gl.predict, md)
+    dim := xs[0].len()
+    mut pred := List[List[float]]()
+    for j in 0..ALTUP
+        mut y := xs[j]
+        for k in 0..ALTUP
+            cf := co[j * ALTUP + k]
+            for i in 0..dim
+                y[i] += cf * xs[k][i]
+        pred.push(y)
+    h := rms(pred[ALTUP_ACT], ln1, eps)
+    (pred, h)
+
+## A token's queries, keys and values of layer `l` as `g3n_step` makes them
+## (the keys and values empty where `k0` is).
+fn g3n_qkv(
+    m Model,
+    l Layer,
+    q0 List[float],
+    k0 List[float],
+    v0 List[float],
+    pos int,
+    cs List[float],
+    sn List[float],
+)(List[float], List[float], List[float])
+    cfg := m.cfg
+    lc, ls := layer_rot(m, l, pos, cs, sn)
+    mut q := q0
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, lc, ls)
+    if k0.is_empty()
+        return (q, [], [])
+    mut k := k0
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, lc, ls)
+    hd := cfg.hd
+    v := [rms_plain(v0[j * hd..(j + 1) * hd], cfg.eps) for j in 0..cfg.n_kv].flatten()
+    (q, k, v)
+
+## The attention's output `o` with the active stream, LAuReL's `h + ln`, over
+## the root of 2.
+fn g3n_al(o List[float], act List[float], h List[float], ln List[float], is2 float) List[float]
+    laurel := [h[i] + ln[i] for i in 0..h.len()]
+    [(o[i] + act[i] + laurel[i]) * is2 for i in 0..h.len()]
+
+## The streams corrected from the layer's output `out` (`g3n_step`), the
+## router's output on it `mr`.
+fn g3n_correct(gl G3nLayer, pred List[List[float]], out List[float], mr List[float], dim int) List[List[float]]
+    mc := [v.tanh() for v in mr]
+    act := pred[ALTUP_ACT]
+    inn := [out[i] - act[i] for i in 0..dim]
+    mut nx := List[List[float]]()
+    for j in 0..ALTUP
+        mut s := 1.0
+        for k in 0..ALTUP
+            s += gl.correct[j * ALTUP + k] * mc[k]
+        nx.push([pred[j][i] + inn[i] * s for i in 0..dim])
+    nx
+
+## The per-layer input's `pp` into every stream but the active one.
+fn g3n_add_pp(nx0 List[List[float]], pp List[float], dim int) List[List[float]]
+    mut nx := nx0
+    for j in 0..ALTUP
+        if j != ALTUP_ACT
+            for i in 0..dim
+                nx[j][i] += pp[i]
+    nx
+
+## The mean of the active stream and the others' `altup_unembd_proj`
+## (`us`) at its magnitude (`g3n_step`'s end).
+fn g3n_mean(xs List[List[float]], us List[List[float]], dim int) List[float]
+    t2 := magnitude(xs[ALTUP_ACT])
+    mut sum := xs[ALTUP_ACT]
+    for u in us
+        r := t2 / magnitude(u)
+        for i in 0..dim
+            sum[i] += u[i] * r
     [v / ALTUP.to_float() for v in sum]
 
 ## Gemma 3n's own tensors of a GGUF file (`load_gguf` reads the rest as for
