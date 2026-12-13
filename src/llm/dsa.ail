@@ -520,44 +520,8 @@ fn dsa_steps(m Model, d Dsa, mut c Cache, toks List[int]) List[List[float]]
     mut no := List[int]()
     for li in 0..cfg.n_layers
         l := m.layers[li]
-        a := l.mla else unreachable("{cfg.arch}: sparse attention on a layer without latent attention")
-        si := if a.src >= 0 then a.src else li
         hs := [pre_norm(m, x, l.ln1, l.ln1b) par for x in xs]
-        mut qkv := layer_qkv_k(m, l, hs, mut no)
-        vs := qkv.pop() else []
-        ks0 := qkv.pop() else []
-        qs0 := qkv.pop() else []
-        mut lcs := List[List[float]]()
-        mut lss := List[List[float]]()
-        for t in 0..nt
-            lc, ls := layer_rot(m, l, p0 + t, cs[t], sn[t])
-            lcs.push(lc)
-            lss.push(ls)
-        qs := [dsa_q(m, l, a, qs0[t], lcs[t], lss[t], p0 + t + 1) par for t in 0..nt]
-        if a.src < 0
-            ks := [dsa_k(m, l, ks0[t], lcs[t], lss[t]) par for t in 0..nt]
-            for t in 0..nt
-                kv_add1(mut c.kv[si], ks[t], vs[t], m)
-        if ix := d.layers[li]
-            dsa_picks(m, d, ix, a, l, hs, lcs, lss, c.conv[li], c.f16, p0, mut sels)
-        kv := c.kv[si]
-        mut atts := List[List[float]]()
-        for t in 0..nt
-            mut att := dsa_attend(
-                m,
-                d.top_k,
-                l,
-                qs[t],
-                kv,
-                if l.swa then List[int]() else sels[t],
-                p0 + t + 1,
-            )
-            att_out_in(m, l, mut att)
-            atts.push(att)
-        mut om := matvecs_k(m.d, [l.o], m.bf, att_gated_k(m, l, hs, atts))
-        mut os := om.pop() else []
-        for t in 0..nt
-            post_norm_in(m, mut os[t], l.post1)
+        os := dsa_att_k(m, d, l, li, hs, mut c, cs, sn, mut sels, mut no)
         o2s := [glim_add(xs[t], os[t], cfg.dim) par for t in 0..nt]
         h2s := [pre_norm(m, x, l.ln2, l.ln2b) par for x in o2s]
         mut dn := mlp_tokens(m, l, h2s, xs, mut no)
@@ -566,6 +530,114 @@ fn dsa_steps(m Model, d Dsa, mut c Cache, toks List[int]) List[List[float]]
         xs = [glim_add(o2s[t], dn[t], cfg.dim) par for t in 0..nt]
     c.pos += nt
     xs
+
+## `dsa_att` of a pass's tokens (normed inputs `hs` from `c.pos`, not yet
+## moved): the products once for all the tokens, every token's key and
+## indexer key in the caches, then each token's pick (in `sels`) and
+## attention; each token's output after the layer's norm.
+fn dsa_att_k(
+    m Model,
+    d0 Dsa?,
+    l Layer,
+    li int,
+    hs List[List[float]],
+    mut c Cache,
+    cs List[List[float]],
+    sn List[List[float]],
+    mut sels List[List[int]],
+    mut no List[int],
+) List[List[float]]
+    cfg := m.cfg
+    nt := hs.len()
+    p0 := c.pos
+    a := l.mla else unreachable("{cfg.arch}: sparse attention on a layer without latent attention")
+    si := if a.src >= 0 then a.src else li
+    mut qkv := layer_qkv_k(m, l, hs, mut no)
+    vs := qkv.pop() else []
+    ks0 := qkv.pop() else []
+    qs0 := qkv.pop() else []
+    mut lcs := List[List[float]]()
+    mut lss := List[List[float]]()
+    for t in 0..nt
+        lc, ls := layer_rot(m, l, p0 + t, cs[t], sn[t])
+        lcs.push(lc)
+        lss.push(ls)
+    qs := [dsa_q(m, l, a, qs0[t], lcs[t], lss[t], p0 + t + 1) par for t in 0..nt]
+    if a.src < 0
+        ks := [dsa_k(m, l, ks0[t], lcs[t], lss[t]) par for t in 0..nt]
+        for t in 0..nt
+            kv_add1(mut c.kv[si], ks[t], vs[t], m)
+    mut top_k := -1
+    if d := d0
+        top_k = d.top_k
+        if ix := d.layers[li]
+            dsa_picks(m, d, ix, a, l, hs, lcs, lss, c.conv[li], c.f16, p0, mut sels)
+    kv := c.kv[si]
+    # The tokens that read every position (`dsa_attend` without a pick) in
+    # one parallel loop, the others each through `dsa_attend`.
+    mut dense := List[int]()
+    for t in 0..nt
+        n := p0 + t + 1
+        if top_k < 0 or n <= top_k or l.swa or sels[t].is_empty()
+            dense.push(t)
+    dh := dsa_heads_k(m, l, qs, kv, dense, p0)
+    mut di := 0
+    mut atts := List[List[float]]()
+    for t in 0..nt
+        n := p0 + t + 1
+        mut att := List[float]()
+        if di < dense.len() and dense[di] == t
+            att = dh[di]
+            di += 1
+        else
+            att = dsa_attend(m, top_k, l, qs[t], kv, sels[t], n)
+        atts.push(att)
+    mut om := matvecs_k(m.d, [l.o], m.bf, att_gated_k(m, l, hs, att_out_k(m, l, atts)))
+    mut os := om.pop() else []
+    for t in 0..nt
+        post_norm_in(m, mut os[t], l.post1)
+        if os[t].len() != cfg.dim
+            os[t] = os[t][..cfg.dim]
+    os
+
+## The attention of the tokens `ts` of a pass from `p0` (queries `qs`)
+## over every position up to their own (`dsa_attend` without a pick): all
+## their heads in one parallel loop, as `layer_fwd_multi` runs them (each
+## token's numbers those of `attention_ao`).
+fn dsa_heads_k(
+    m Model,
+    l Layer,
+    qs List[List[float]],
+    kv List[ref KvBlock],
+    ts List[int],
+    p0 int,
+) List[List[float]]
+    if ts.is_empty()
+        return []
+    cfg := m.cfg
+    mut nh := cfg.n_heads
+    mut sc := 0.0
+    if a := l.mla
+        nh = a.nh
+        sc = a.sc
+    nkv := cfg.n_kv
+    hd := cfg.hd
+    tk := att_tasks(kv, nh, nkv, PASS_TASK_HEADS)
+    heads := [
+        att_task(
+            qs[ts[j / tk]],
+            kv,
+            p0 + ts[j / tk] + 1,
+            j % tk,
+            PASS_TASK_HEADS,
+            nh,
+            nkv,
+            hd,
+            own_opt(att_opt(cfg, l, p0 + ts[j / tk] + 1), nh, sc),
+        ) par
+        for j in 0..ts.len() * tk
+    ]
+    [heads[j * tk..(j + 1) * tk].flatten() for j in 0..ts.len()]
 
 ## A token's queries `q0` ready for sparse attention (`dsa_att`'s): normed,
 ## rotated, then SSMax at position count `n`.
