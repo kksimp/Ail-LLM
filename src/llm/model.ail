@@ -1408,6 +1408,17 @@ fn rms(x List[float], w List[float], eps float) List[float]
         return [if i < n then x[i] * k * w[i] else 0.0 for i in 0..w.len()]
     [x[i] * k * w[i] for i in 0..n]
 
+## `rms` of `v[b..b + n]` with weights `w[wb..wb + n]`, in place: the same
+## sum of squares, scale and products, so the same numbers.
+fn rms_in(mut v List[float], b int, n int, w List[float], wb int, eps float)
+    mut ss := 0.0
+    for i in b..b + n
+        x := v[i]
+        ss += x * x
+    k := 1.0 / (ss / n.to_float() + eps).sqrt()
+    for i in 0..n
+        v[b + i] = v[b + i] * k * w[wb + i]
+
 ## `rms` over each of `n` equal groups of `x`'s features (K2-Horizon's
 ## grouped RMSNorm, `Config.norm_groups`): each group by its own root mean
 ## square, then the whole times `w`.
@@ -1874,6 +1885,10 @@ fn attention_ao(
 ## the pool tasks enough.
 PASS_TASK_HEADS := 2
 
+## Tokens of one stream from which a pass's attention runs in tiles
+## (`pf_att`).
+PASS_TILES := 32
+
 ## Attention on a half-precision or `q8_0` cache through the decode-step
 ## kernels (`att_heads`); off, `head_out`'s loops (one head a call for
 ## `q8_0`). The two give the same bits.
@@ -2045,9 +2060,16 @@ fn qk_norm(m Model, l Layer, mut v List[float], nh int, nw List[float], nb List[
     hd := m.cfg.hd
     if nw.is_empty()
         return
-    mut out := List[float]()
     np := m.cfg.qk_parts
     le := m.cfg.qk_ln_eps
+    if le == 0.0 and np <= 1 and not m.cfg.norm_ln and nb.is_empty() and (m.cfg.norm_groups <= 1 or hd != m.cfg.dim)
+        if l.qk_each or nw.len() == hd
+            # Each head's RMSNorm in place: `rms`'s sums and products in its
+            # order, with no list a head.
+            for h in 0..nh
+                rms_in(mut v, h * hd, hd, nw, if l.qk_each then h * hd else 0, m.cfg.eps)
+            return
+    mut out := List[float]()
     if le > 0.0
         for h in 0..nh
             a := if l.qk_each then h * hd else 0
@@ -2469,15 +2491,24 @@ fn layer_fwd_multi(
         mut j1 := j0 + 1
         while j1 < nt and owner[j1] == owner[j0]
             j1 += 1
-        kv_add(mut caches[owner[j0]].kv[li], ks[j0..j1], vs[j0..j1], m)
+        # A wide pass's new half-precision blocks are built on the pool
+        # (`glue_kv_add`, the bytes of `kv_add`).
+        glue_kv_add(mut caches[owner[j0]].kv[li], ks[j0..j1], vs[j0..j1], m)
         j0 = j1
     t = lap(mut ns, ST_KV, t)
     nh := cfg.n_heads
     nkv := cfg.n_kv
     hd := cfg.hd
-    # The tokens' heads in one parallel loop once their positions together
-    # reach `attention`'s bound; below it, each token's on this thread.
-    mut atts := if work >= 128
+    # One stream's run of a prompt (a wide pass, `pass_max`) in tiles where
+    # the scores keep their shape (`pf_att`, `heads16`'s numbers); else the
+    # tokens' heads in one parallel loop once their positions together reach
+    # `attention`'s bound; below it, each token's on this thread.
+    one := nt >= PASS_TILES and owner[nt - 1] == owner[0]
+    aol := att_opt(cfg, l, at[nt - 1] + 1)
+    mut atts := if one and pf_att_ok(caches[owner[0]].kv[li], aol, nh / nkv, nh, nkv)
+        heads := pf_att(qs, caches[owner[0]].kv[li], at[0], nh, nkv, hd, aol.scale, aol.f32)
+        [heads[j * nkv..(j + 1) * nkv].flatten() for j in 0..nt]
+    elif work >= 128
         tk := att_tasks(caches[owner[0]].kv[li], nh, nkv, PASS_TASK_HEADS)
         heads := [
             att_task(
