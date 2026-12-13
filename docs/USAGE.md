@@ -853,7 +853,12 @@ input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
 tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_REC_PASS=N` sets the
 long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
-off). `AIL_LLM_TIME_PROMPT=1`
+off). A dense model whose prompts do not go in blocks (q/k norms, post norms, GELU,
+windows, LayerNorm, biases: Qwen3, Gemma 2 and 3, OLMo 2, Granite, EXAONE 4, Phi, StableLM,
+StarCoder 2, GPT-2, BLOOM...) feeds them in passes of up to 128 tokens (`DENSE_PASS`,
+`AIL_LLM_WIDE=N`, 0 for passes of `steps_max`), each pass's products reading every matrix
+once for its tokens: the same bits, prompts 1.2 to 1.9 times faster with `--act 8` (cloud
+x86, 4 threads, 425 tokens). `AIL_LLM_TIME_PROMPT=1`
 prints where the time of a GGUF prompt's blocks went, by stage, and of its passes (`passes:`,
 the stages of `PASS_STAGES`, `experts` a mixture's MLPs). A GGUF prompt block runs
 the work between its products on the pool too (gathering each run of 16 tokens' inputs for
