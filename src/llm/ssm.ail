@@ -52,6 +52,11 @@ pub struct Ssm
     ## The layer's attention runs beside the mixer on the same input, and
     ## their outputs are added (Falcon-H1).
     attn bool = false
+    ## PLaMo 2's mixer: Mamba's `xproj` (B, C, then the time step's input,
+    ## each through its RMSNorm) and Mamba-2's scan of `rank` heads with one
+    ## `a` and `d` a head and one group; the input projection gives each
+    ## head's gate then its inputs, and `dt` gives one time step a head.
+    heads bool = false
 
 ## One layer's recurrent state: per convolution channel its last `d_conv -
 ## 1` inputs, oldest first (`conv[c * (d_conv - 1) + k]`), and the scan's
@@ -977,6 +982,8 @@ fn scan_outputs(parts List[ref SsmPart], ds int, ny int) List[float]
 fn ssm_mid(m Model, s Ssm, st ref SsmState, proj List[float])(List[float], ref SsmState)
     di := s.d_inner
     ds := s.d_state
+    if s.heads
+        return heads_mid(m, s, st, proj)
     if not s.v2
         x, conv := ssm_conv(s, st, proj, 0)
         xdb := matvec(m.d, s.xproj, m.bf, x)
@@ -1001,6 +1008,28 @@ fn ssm_mid(m Model, s Ssm, st ref SsmState, proj List[float])(List[float], ref S
     y0, nst := scan2_all(s, st, bc, sp, conv)
     y := silu_gate(proj, 0, y0)
     (ssm2_norm(m, s, y), nst)
+
+## PLaMo 2's mixer (`Ssm.heads`) of one token's input projection `proj`
+## (llama.cpp's `build_plamo2_mamba_layer`): the convolution of the heads'
+## inputs, B, C and the time step's input from `xproj` and their norms, a
+## time step a head, Mamba-2's scan with one group, then each head's gate.
+fn heads_mid(m Model, s Ssm, st ref SsmState, proj List[float])(List[float], ref SsmState)
+    di := s.d_inner
+    ds := s.d_state
+    hd := di / s.rank
+    xin := [proj[i / hd * 2 * hd + hd + i % hd] for i in 0..di]
+    z := [proj[i / hd * 2 * hd + i % hd] for i in 0..di]
+    x, conv := ssm_conv(s, st, xin, 0)
+    bcd := matvec(m.d, s.xproj, m.bf, x)
+    bv := rms_opt(bcd[..ds], s.b_norm, m.cfg.eps)
+    cv := rms_opt(bcd[ds..2 * ds], s.c_norm, m.cfg.eps)
+    dt := rms_opt(bcd[2 * ds..], s.dt_norm, m.cfg.eps)
+    # `ssm_dt`'s bias is the matrix's (`glin`).
+    sp := softpluses(matvec(m.d, s.dt, m.bf, dt))
+    mut bc := joined(x, bv)
+    bc.extend(cv)
+    y0, nst := scan2_all(s, st, bc, sp, conv)
+    (silu_gate(z, 0, y0), nst)
 
 ## The attention of layer `l` beside its mixer (`Ssm.attn`) for one token's
 ## normed input `h` at position `pos`, as `layer_fwd` runs it.
@@ -1123,7 +1152,7 @@ fn ssm_layer(
     if s.attn
         a := ssm_att(m, l, h, mut c.kv[li], pos, cs, sn)
         y = [a[i] + y[i] for i in 0..y.len()]
-    o := post_norm(m, y, [])
+    o := post_norm(m, y, l.post1)
     x2 := [x[i] + o[i] for i in 0..m.cfg.dim]
     if not s.mlp
         return x2
@@ -1164,7 +1193,7 @@ fn ssm_layer_multi(
         for t in 0..nt
             caches[owner[t]].ss[li] = nsts[t]
             pend[t][li] = nsts[t]
-    elif not keep.is_empty()
+    elif not keep.is_empty() and not s.heads
         # A long prompt run, one stream (`steps_hidden_long`).
         runs, nsts := if s.v2 then ssm2_run(m, s, caches[0].ss[li], projs, keep) else ssm1_run(
             m,
@@ -1191,7 +1220,7 @@ fn ssm_layer_multi(
         aw := ssm_att_multi(m, l, hs, mut caches, li, owner, at, cs, sn, mut ns)
         for t in 0..nt
             ms[t] = [aw[t][i] + ms[t][i] for i in 0..aw[t].len()]
-    os := [post_norm(m, o, []) for o in ms]
+    os := [post_norm(m, o, l.post1) for o in ms]
     x2 := [[xs[t][i] + os[t][i] for i in 0..dim] for t in 0..nt]
     if not s.mlp
         return x2
@@ -1221,17 +1250,23 @@ fn gssm(d bytes, g Gguf, arch str, p str, mlp bool) Ssm? ! Fail
     if not v2
         xproj = glin(d, g, "{p}.ssm_x")?
         dt = glin(d, g, "{p}.ssm_dt")?
-        dtn = gvec_opt(d, g, "{p}.ssm_dt_norm.weight")?
-        bn = gvec_opt(d, g, "{p}.ssm_b_norm.weight")?
-        cn = gvec_opt(d, g, "{p}.ssm_c_norm.weight")?
+        # PLaMo 2's files name the norms without `.weight`.
+        dtn = gpost_norm(d, g, "{p}.ssm_dt_norm.weight")?
+        bn = gpost_norm(d, g, "{p}.ssm_b_norm.weight")?
+        cn = gpost_norm(d, g, "{p}.ssm_c_norm.weight")?
     ch := if v2 then di + 2 * ng * ds else di
     want := if v2 then 2 * di + 2 * ng * ds + rank else 2 * di
     a := gvec(d, g, "{p}.ssm_a")?
-    if inp.rows != want or out.cols != di or a.len() != (if v2 then rank else di * ds)
+    # One decay a head with Mamba's projections: PLaMo 2 (`Ssm.heads`).
+    heads := not v2 and a.len() == rank and rank > 0 and di % rank == 0 and rank != di * ds
+    if heads
+        and (xproj.rows != dt.cols + 2 * ds or dt.rows != rank or bn.len() != ds or cn.len() != ds or dtn.len() != dt.cols)
+        return Fail(msg: "{p}: ssm_x, ssm_dt or their norms do not match {rank} heads and d_state {ds}")
+    if inp.rows != want or out.cols != di or a.len() != (if v2 or heads then rank else di * ds)
         return Fail(msg: "{p}: state-space shapes do not match d_inner {di}, d_state {ds}, rank {rank}, groups {ng}")
     if v2 and (rank == 0 or di % rank != 0 or rank % ng != 0)
         return Fail(msg: "{p}: {rank} heads do not divide d_inner {di} in {ng} groups")
-    if not v2 and (xproj.rows != rank + 2 * ds or dt.cols != rank)
+    if not v2 and not heads and (xproj.rows != rank + 2 * ds or dt.cols != rank)
         return Fail(msg: "{p}: ssm_x or ssm_dt does not match rank {rank} and d_state {ds}")
     rms_bc := if b := g.meta.get("{arch}.ssm.dt_b_c_rms") then b.i != 0 else false
     Ssm(
@@ -1245,7 +1280,8 @@ fn gssm(d bytes, g Gguf, arch str, p str, mlp bool) Ssm? ! Fail
         xproj: xproj,
         dt: dt,
         conv: gvec(d, g, "{p}.ssm_conv1d.weight")?,
-        conv_b: gvec(d, g, "{p}.ssm_conv1d.bias")?,
+        # PLaMo 2's convolution has no bias.
+        conv_b: if g.tensors.contains("{p}.ssm_conv1d.bias") then gvec(d, g, "{p}.ssm_conv1d.bias")? else [0.0 for _c in 0..ch],
         dt_b: gvec(d, g, "{p}.ssm_dt.bias")?,
         a: a,
         d: gvec(d, g, "{p}.ssm_d")?,
@@ -1257,6 +1293,7 @@ fn gssm(d bytes, g Gguf, arch str, p str, mlp bool) Ssm? ! Fail
         c_norm: cn,
         out: out,
         mlp: mlp,
+        heads: heads,
     )
 
 ## The metadata integer `key` of `g`, or the largest of a per-layer array
@@ -1364,6 +1401,8 @@ fn gssm_layer(
             or up.rows != ffn
             or gate.woff != up.woff,
         moe: mo,
+        post1: gpost_norm(d, g, "{p}.post_attention_norm.weight")?,
+        post2: gpost_norm(d, g, "{p}.post_ffw_norm.weight")?,
         ssm: sm,
         lone: if so != none then 0 elif att then LONE_ATT else LONE_MLP,
         rope: ssm_rope_on(g, arch),
