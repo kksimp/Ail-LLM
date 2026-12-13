@@ -693,12 +693,22 @@ fn moe_tokens(
             ta.push(a)
             tb.push(b)
             a = b
+    # In the 8-bit mode each token's input is packed once for every expert's
+    # gate and up (`pk`), not once a pick.
+    pk := if packed_ok(mo, h2.len()) then [
+        tok_pack(h2[j], expert_gate(mo, 0)) par
+        for j in 0..nt
+    ] else []
     ys := [
-        expert_task(
+        expert_run(
             m,
             mo,
             te[i],
-            expert_inputs(mo, picks, h2, toks[te[i]][ta[i]..tb[i]], slots[te[i]][ta[i]..tb[i]]),
+            pk,
+            picks,
+            h2,
+            toks[te[i]][ta[i]..tb[i]],
+            slots[te[i]][ta[i]..tb[i]],
         ) par
         for i in 0..te.len()
     ]
@@ -762,6 +772,120 @@ fn expert_inputs(
     if not mo.weight_before
         return [h2[j] for j in tj]
     [[a * picks[tj[q]].1[tk[q]] for a in h2[tj[q]]] for q in 0..tj.len()]
+
+## Expert `e`'s outputs for its tokens `tj` (their places in their picks
+## `tk`): from the tokens' packed inputs `pk` where `moe_tokens` made them
+## and the task has more than one token, else from `expert_inputs`.
+fn expert_run(
+    m Model,
+    mo Moe,
+    e int,
+    pk List[TokPack],
+    picks List[(List[int], List[float])],
+    h2 List[List[float]],
+    tj List[int],
+    tk List[int],
+) List[List[float]]
+    if pk.len() > 0 and tj.len() > 1
+        return expert_task_pk(m, mo, e, pk, tj)
+    expert_task(m, mo, e, expert_inputs(mo, picks, h2, tj, tk))
+
+## A token's input packed for the experts' gate and up as `pack_i8_rows`
+## (type.bytes.58) packs it: the bytes and the scales, then corrections, that
+## `pack_i8_rows_block` gives that token in a block (type.bytes.59).
+struct TokPack
+    b bytes
+    s List[float]
+
+fn tok_pack(x List[float], q QLin) TokPack
+    mut s := List[float]()
+    b := s.pack_i8_rows(x, q.group, gmid(q.fmt))
+    TokPack(b: b, s: s)
+
+## Whether `moe_tokens` packs each token once (`expert_task_pk`): the 8-bit
+## mode packing one plane (`gpack_rows`), the experts' inputs not weighted,
+## gate, up and down GGUF block matrices without biases that pack alike.
+fn packed_ok(mo Moe, nt int) bool
+    g := expert_gate(mo, 0)
+    u := expert_up(mo, 0)
+    dn := expert_down(mo, 0)
+    nt > 1
+        and not mo.weight_before
+        and gpack_rows(g)
+        and gpack_rows(dn)
+        and gguf_k([g, u, dn], 2)
+        and g.group == u.group
+        and gmid(g.fmt) == gmid(u.fmt)
+        and g.rows == u.rows
+        and g.bias.len() == 0
+        and u.bias.len() == 0
+        and dn.bias.len() == 0
+        and steps_max(g.act8) <= 16
+
+## `expert_task` for the tokens `tj` from their packed inputs `pk`: the same
+## numbers. The block of gate and up is the tokens' bytes side by side in the
+## lanes (`block_i8`, type.bytes.24) with their scales and corrections at
+## `group * nt + token`, as `pack_i8_rows_block` makes it; the activation runs
+## over gate's and up's outputs as `gstack_k` leaves them (a row's tokens side
+## by side: the function is the same for each number), and down's inputs are
+## made token by token from that.
+fn expert_task_pk(m Model, mo Moe, e int, pk List[TokPack], tj List[int]) List[List[float]]
+    g := expert_gate(mo, e)
+    u := expert_up(mo, e)
+    dn := expert_down(mo, e)
+    nt := tj.len()
+    groups := g.cols / g.group
+    mut buf := List[u8]()
+    buf.reserve(nt * g.cols)
+    for j in tj
+        buf.push_bytes(pk[j].b)
+    mut sx := List[float]()
+    sx.reserve(2 * groups * nt)
+    for h in 0..2
+        for k in 0..groups
+            for j in tj
+                sx.push(pk[j].s[h * groups + k])
+    gb := GBlock(
+        runs: [bytes.from_list(buf).block_i8(g.cols)],
+        n: [nt],
+        sx: [sx[0..groups * nt]],
+        cx: [sx[groups * nt..2 * groups * nt]],
+        planes: 1,
+        nt: nt,
+    )
+    rows := g.rows
+    all := gstack_ki(m.d, [g, u], m.bf, 0, 2 * rows, [gb], [0, 0])
+    n := rows * nt
+    acts := moe_act(mo, all[0..n], all[n..2 * n])
+    mut flat := List[float]()
+    flat.reserve(n)
+    for t in 0..nt
+        flat_col(mut flat, acts, t, nt, rows)
+    db := gkblock_flat_one(flat, nt, dn)
+    od := gstack_k(m.d, [dn], m.bf, 0, dn.rows, [db])
+    [od_col(od, t, nt, dn.rows) for t in 0..nt]
+
+## Pushes `xs[r * nt + t]` for each row `r` to `flat`.
+fn flat_col(mut flat List[float], xs List[float], t int, nt int, rows int)
+    for r in 0..rows
+        flat.push(xs[r * nt + t])
+
+## Token `t`'s outputs from `gstack_k`'s `od` (a row's tokens side by side).
+fn od_col(od List[float], t int, nt int, rows int) List[float]
+    [od[r * nt + t] for r in 0..rows]
+
+## `gkblock_seq` of `nt` tokens one after the other in `flat`.
+fn gkblock_flat_one(flat List[float], nt int, q QLin) GBlock
+    r := grun_all(flat, nt, q)
+    groups := q.cols / q.group
+    GBlock(
+        runs: [r.b],
+        n: [nt],
+        sx: [r.s[0..groups * nt]],
+        cx: [r.s[groups * nt..2 * groups * nt]],
+        planes: 1,
+        nt: nt,
+    )
 
 ## Expert `e`'s outputs for the inputs `xs` (at most `steps_max`) on this
 ## thread: gate and up, the activation, down.
