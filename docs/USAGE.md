@@ -1387,9 +1387,13 @@ gave, all at the next position, as llama.cpp's `draft-mtp` runs it.
 Measured (cloud x86, 4 threads, Gemma 4 E2B Q4_K_M with Google's E2B assistant,
 converted to F32, greedy): output the same as plain decoding; with the self-check held
 off, 35 of 45 drafted tokens were chosen, and the drafts equal llama.cpp's at 17 of the
-20 prefixes both drafted after (51 of 60 tokens). Gemma 4 runs a pass a token at a time
-here, so a draft cannot pay yet and the self-check turns it off (128 tokens: 10.4 tok/s
-against 11.8 plain). llama.cpp gains with it on this box (19.3 tok/s against 13.1 plain).
+20 prefixes both drafted after (51 of 60 tokens). Gemma 4's passes read each matrix once
+for all their tokens (`g4_steps`, the same bits as a token at a time), but its products are
+bound by arithmetic here, not reading: with `--act 8` a pass of 5 costs about 3.9 steps, so
+a draft still does not pay and the self-check turns it off (64 tokens: 12.1 tok/s with the
+assistant against 15.8 plain). llama.cpp gains with it on this box (19.3 tok/s against
+13.1 plain). Prompts gain: 145 tokens with `--act 8` 16.4 tok/s a token at a time, 33.1 in
+passes (cloud x86, 4 threads); without `--act 8` the passes gain nothing on this box.
 
 ## The checker gate, an opt-in mode (`--gate`)
 

@@ -60,7 +60,8 @@ text model with Qwen3's experts, normalized whatever the file says. Clover MoE (
 Qwen 3.5 MoE's hybrid with plain rotation (no M-RoPE sections); llama.cpp runs it left to right
 like any decoder, and so does ail-llm, though the model was trained for block diffusion. Gemma 3n
 (`src/llm/gemma3n.ail`) runs its AltUp streams, LAuReL, per-layer inputs, activation sparsity
-and shared keys and values one token at a time; Gemma 4's dense files (`src/llm/gemma4.ail`)
+and shared keys and values one token at a time; Gemma 4's dense files (`src/llm/gemma4.ail`) run
+in passes (`g4_steps`, each token's bits those of a step) with
 their heads of two widths, per-layer inputs and shared keys and values, with its tokenizer
 (`tokenizer.ggml.model` `gemma4`: BPE over raw UTF-8 with U+2581 for spaces). Granite SWA
 (`granite_swa`) is Granite with the per-layer window pattern and attention sinks. Kimi Linear
