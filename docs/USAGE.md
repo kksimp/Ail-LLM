@@ -882,8 +882,11 @@ a token, `AIL_LLM_CPU_FLASH_QB=N` sets the tokens of a tile). Measured on 4 clou
 thread 13 to 23% less. `build/ail-llm pfatt MODEL --att N [--at T] [REPS]` times one layer's attention
 of a block of T tokens (default 256) ending at position N by tokens and in tiles of 1 to 32, and checks
 the bits. The CPU attention on a half-precision cache runs in single precision in the 8-bit mode
-(`--act 8`, whose numbers already part from the exact path's) and exactly otherwise;
-`AIL_LLM_CPU_ATT=f32` picks single precision and `AIL_LLM_CPU_ATT=exact` the exact path in either mode.
+(`--act 8`, whose numbers already part from the exact path's); otherwise exactly for a query that
+attends to up to 2,048 positions and in single precision past that (`AIL_LLM_CPU_ATT_FROM=N` moves
+the line, 0 keeps every query exact). Each token's mode follows its own position, so a token gets the
+same bits alone, in a draft pass, in a prompt block or after a prefix file.
+`AIL_LLM_CPU_ATT=f32` picks single precision and `AIL_LLM_CPU_ATT=exact` the exact path everywhere, in either mode.
 Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
