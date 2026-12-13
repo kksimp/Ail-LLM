@@ -1245,17 +1245,21 @@ normalized entropy as the confidence.
 ```sh
 ./run.sh decide Clef-Flash-Q4_K_M.gguf request.json            # {"model":...,"answers":{...},"usage":{...}}
 ./run.sh decide Clef-Flash-Q4_K_M.gguf request.json --act 8
+./run.sh decide Clef-Flash-Q4_K_M.gguf request.json --kv f64      # the exact cache
 ```
 
 A request is `{"state": TEXT_OR_JSON, "questions": {ID: {"type": "choice"|"score"|"noul",
 "instructions": ..., "criteria": ...}}}`. `AIL_LLM_DECIDE_IDS=1` prints the prompt's ids
 and `AIL_LLM_DECIDE_SCORES=1` the raw option scores on stderr. Measured (cloud x86, 4
 threads, Clef-Flash 9B Q4_K_M): 381 tokens in 114 s, 75 s with `--act 8` (llama-server 8 s);
-the probabilities match llama-server's to within 0.0008 either way. `decide` runs on the
-exact (f64) attention cache, whose attention read each block's keys and values through a
-copy of the block until 2026-12-13: a 726-token request took 206 s with `--act 8`, 75 s
-since (149 s exact; llama.cpp built for AVX2 alone: 400 tokens at 23 tok/s). Half of what
-is left is the file's Q8_0 matrices, which still go through `gk_rows`.
+the probabilities match llama-server's to within 0.0008 either way. `decide` uses the
+attention cache of text models (`--kv f16` by default, as llama-server; `--kv f64` exact,
+`--kv i8`; `serve` takes the same). Its attention read each block's keys and values
+through a copy of the block until 2026-12-13: a 726-token request took 206 s with `--act 8`,
+75 s since (148 s exact; llama.cpp built for AVX2 alone: 400 tokens at 23 tok/s). On that
+request the largest difference from llama-server's probabilities is 0.013 with `--act 8`
+(0.009 with `--kv f64`), 0.017 exact (either cache), at the same speed. Half of what is left
+is the file's Q8_0 matrices, which still go through `gk_rows`.
 
 `serve` keeps a decision model loaded and answers request after request
 (`src/serve/serve_decide.ail`): with `--http ADDR` as llama-server does, `POST /v1/systemone`
