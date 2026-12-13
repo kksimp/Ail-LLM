@@ -509,7 +509,7 @@ refused.
 ## Decision models (2)
 
 `clef` answers the questions of a request in one pass and writes no text
-(`ail-llm decide`, [USAGE](USAGE.md#decision-models-decide)): its Qwen 3.5 backbone runs as
+(`ail-llm decide`, or `serve` answering `POST /v1/systemone`, [USAGE](USAGE.md#decision-models-decide)): its Qwen 3.5 backbone runs as
 `qwen35`, and its joint head (`src/llm/decide.ail`) scores each option. A plain run of a
 decision file is refused. Checked against llama-server's `/v1/systemone` with
 ggml-org's Clef-Flash Q4_K_M (cloud x86-64): the same prompt tokens (381 and 253) and every
