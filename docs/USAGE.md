@@ -1218,7 +1218,7 @@ them at offsets; on Vulkan, whose built-in kernels ignore those offsets at this 
 ## Decision models (`decide`)
 
 `decide` answers a request of llama.cpp's `/v1/systemone` API with a decision model
-(Clef: GGUF `{arch}.decision.type` `clef`) and prints the response JSON: for each question
+(GGUF `{arch}.decision.type` `clef` or `vllm-decision2`) and prints the response JSON: for each question
 its choice, score or `noul` probability, with the probabilities of the options and a
 confidence, as llama-server gives them. No text is generated: the file's `systemone`
 template lays out the state and every question in one prompt, each question and option a
@@ -1227,6 +1227,13 @@ span tokenized alone, one pass reads it from an empty cache, and the head
 a `noul` has "true" before "false", a score has 2 to 10 levels. The file's
 `{arch}.decision.temperature.*` keys set the softmax temperature where it has them.
 Images, audio and video in the request are not supported yet.
+
+vLLM Decision 2 takes a prompt and a pass a question (the same template machinery), reads
+each option's last token and the question's, keeps a choice's options in the request's
+order, puts a `noul`'s "false" first unless its criteria name "true" first, accepts only
+texts, objects and arrays as the state, instructions and descriptions, adds the file's
+`{arch}.decision.score_bias.N.L` offsets to a score question of N levels, and gives the
+normalized entropy as the confidence.
 
 ```sh
 ./run.sh decide Clef-Flash-Q4_K_M.gguf request.json            # {"model":...,"answers":{...},"usage":{...}}
@@ -1671,7 +1678,7 @@ src/llm/tok_spm.ail    SentencePiece (by score), unigram (Viterbi) and BPE over 
 src/llm/tok_wpm.ail    WordPiece (GGUF `bert`)
 src/llm/tok_plamo.ail  PLaMo 2 and 3's tokenizer (Viterbi by scores, byte fallback)
 src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder, EmbeddingGemma
-src/llm/decide.ail     `ail-llm decide`: decision models (Clef's joint head, the `/v1/systemone` request and answer)
+src/llm/decide.ail     `ail-llm decide`: decision models (Clef's joint head, vLLM Decision 2's, the `/v1/systemone` request and answer)
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
 src/llm/genc.ail       the encoders' and T5's products on the GPU (`--gpu-layers exact`), the CPU's bits
