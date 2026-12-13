@@ -1433,6 +1433,18 @@ window and global layers read), and each step reads a token with a hidden state,
 first the main model's last one after its final norm, the next the one the step before
 gave, all at the next position, as llama.cpp's `draft-mtp` runs it.
 
+The assistant's logits cover the whole vocabulary, 262,144 rows of its embedding a
+drafted token. Google's assistants also carry an ordered embedding (Hugging Face's
+`use_ordered_embeddings`: 2048 centroids, and the tokens of each cluster), which llama.cpp's
+converter leaves out. `tools/g4a_centroids.py ASSISTANT.gguf HF_DIR OUT.gguf` adds it as
+`masked_embd_centroids.weight` and `masked_embd_ordering` (llama.cpp still loads the file),
+and the assistant then scores the centroids and gives logits only to the tokens of the best
+32 clusters, as Hugging Face's `Gemma4AssistantMaskedEmbedder` does; at load it copies its
+embedding's rows in cluster order, so the chosen clusters are one product. A drafted token's
+head went from 7 ms to 0.9 ms (cloud x86, 4 threads, Q8_0 assistant), the drafts and their
+acceptance unchanged on the prompt measured (37 of 43 chosen), the output that of plain
+decoding.
+
 Measured (cloud x86, 4 threads, Gemma 4 E2B Q4_K_M with Google's E2B assistant,
 converted to F32, greedy): output the same as plain decoding; with the self-check held
 off, 35 of 45 drafted tokens were chosen, and the drafts equal llama.cpp's at 17 of the
