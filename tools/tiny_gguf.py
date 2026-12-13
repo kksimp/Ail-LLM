@@ -5,7 +5,7 @@ machine. Its weights are random F32 numbers and its text is noise; only the arit
 being checked. The tokenizer is copied from another GGUF file's metadata (tools/vocab_head.py makes
 one from the first bytes of a model too big to download).
 
-    tools/tiny_gguf.py ARCH OUT.gguf VOCAB_FROM.gguf [--seed N]
+    tools/tiny_gguf.py ARCH OUT.gguf VOCAB_FROM.gguf [--seed N] [--size KEY=N,...]
 
 Needs numpy and llama.cpp's gguf-py (GGUF_PY names its directory, default
 ../llama.cpp/gguf-py). ARCH is one of the keys of SPECS below.
@@ -26,7 +26,8 @@ BASE = dict(dim=64, heads=4, kv=2, hd=16, layers=4, ffn=96, n_exp=8, used=2, ffn
             post_attn_norm=False, post_norms=False, swa=0, extra={}, sh_len_key=True, norm_bias=False,
             head_bias=False, mla=False, out_norm=False, moe_step=1, grove=False, latent=0, sinks=False, vres=False,
             no_gate=False, ergo=False, gate_b=False, qk_ln=False, spark=False, vis=False, heads_arr=None,
-            gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True, qk_full=False, parallel=False, grok=False)
+            gate_heads=False, kv_arr=None, hd_v=0, rope_freqs=0, probs_b_bare=False, lead_key=True, qk_full=False, parallel=False, grok=False,
+            gdn=0, qgate=False, sh_gate=False, arctic=False, dsa=None, large4=False, dots3=False, mhc=0)
 
 SPECS = {
     "deepseek": dict(scale=1.5),
@@ -43,6 +44,54 @@ SPECS = {
     # DeepSeek 2/3's latent attention in the absorbed form (attn_k_b, attn_v_b): a query
     # latent of 32, a key and value latent of 32, heads of 16 + 8 rotating, values of 16.
     "deepseek2": dict(mla=True, probs_b=True, gating=2, norm=True, scale=2.5, groups=4, groups_used=2, rope=8),
+    # DeepSeek 3.2: DeepSeek 2 with a lightning indexer on every layer (32 heads of 64, the top 4
+    # positions), YaRN (factor 4 over 64 positions, log multiplier 0.0707).
+    "deepseek32": dict(mla=True, probs_b=True, gating=2, norm=True, scale=2.5, rope=8,
+                       dsa=dict(nih=32, idim=64, top_k=4),
+                       extra={"rope.scaling.type": "yarn", "rope.scaling.factor": 4.0,
+                              "rope.scaling.original_context_length": 64, "rope.scaling.yarn_beta_fast": 32.0,
+                              "rope.scaling.yarn_beta_slow": 1.0, "rope.scaling.yarn_log_multiplier": 0.0707}),
+    # GLM 5: the same with layers 1 and 3 reading the pick of the layer before (no indexer of
+    # their own) and the YaRN log multiplier its loader ignores.
+    "glm-dsa": dict(mla=True, probs_b=True, gating=2, norm=True, scale=2.5, rope=8,
+                    dsa=dict(nih=32, idim=64, top_k=4, types=[True, False, True, False]),
+                    extra={"rope.scaling.type": "yarn", "rope.scaling.factor": 4.0,
+                           "rope.scaling.original_context_length": 64, "rope.scaling.yarn_beta_fast": 32.0,
+                           "rope.scaling.yarn_beta_slow": 1.0, "rope.scaling.yarn_log_multiplier": 0.0707}),
+    # Mistral 4: DeepSeek 2's absorbed latent attention and softmax experts with YaRN (factor 32
+    # over 64 positions, log multiplier 0.0707: llama.cpp's own attention factor, not DeepSeek 2's).
+    "mistral4": dict(mla=True, norm=True, scale=1.0, lead=0, rope=8,
+                     extra={"rope.scaling.type": "yarn", "rope.scaling.factor": 32.0,
+                            "rope.scaling.original_context_length": 64, "rope.scaling.yarn_beta_fast": 32.0,
+                            "rope.scaling.yarn_beta_slow": 1.0, "rope.scaling.yarn_log_multiplier": 0.0707}),
+    # Mistral Large 4: absorbed latent attention with queries from attn_q, layers 1 and 2 not
+    # rotating (zeros in place of the rotated part), layer 2 reading layer 1's cache and its
+    # pick, SSMax on the queries and the indexer's (whose queries come from a LayerNorm of the
+    # input), learned frequencies (rope_freqs), YaRN with llama.cpp's generic factor, capped logits.
+    "mistral-large4": dict(mla=True, norm=True, scale=1.0, gating=1, rope=8, rope_freqs=4, large4=True,
+                           dsa=dict(nih=32, idim=64, top_k=4, types=[True, True, False, True]),
+                           extra={"rope.scaling.type": "yarn", "rope.scaling.factor": 4.0,
+                                  "rope.scaling.original_context_length": 64, "rope.scaling.yarn_beta_fast": 32.0,
+                                  "rope.scaling.yarn_beta_slow": 1.0, "rope.scaling.yarn_log_multiplier": 0.0707,
+                                  "attention.layer_norm_epsilon": 1e-5, "final_logit_softcapping": 30.0,
+                                  "attention.rope_pattern": [True, False, False, True], "attention.kv_source_map": [0, 1, 1, 3]}),
+    # dots.llm3: absorbed latent attention whose window layers (1 and 2, window 3, their own
+    # rope base) have 2 heads, a latent of 48 and query heads of 24 + 8, the full layers 4
+    # heads, a latent of 32, heads of 16 + 8 and an indexer; the rotated key RMS-normed, a
+    # sigmoid gate a head before attn_output, sigmoid experts with a bias and a shared one.
+    "xing4_0": dict(mla=True, probs_b=True, gating=2, norm=True, scale=2.5, rope=8, mhc=4,
+                    extra={"hyper_connection.count": 4, "hyper_connection.sinkhorn_iterations": 20,
+                           "hyper_connection.epsilon": 1e-6, "rope.scaling.type": "yarn",
+                           "rope.scaling.factor": 64.0, "rope.scaling.original_context_length": 4096,
+                           "rope.scaling.yarn_beta_fast": 32.0, "rope.scaling.yarn_beta_slow": 1.0,
+                           "rope.scaling.yarn_log_multiplier": 0.1}),
+    "dots3note": dict(mla=True, dots3=True, probs_b=True, gating=2, norm=True, scale=1.0, rope=8,
+                      heads_arr=[4, 2, 2, 4], dsa=dict(nih=32, idim=64, top_k=4, types=[True, False, False, True]),
+                      extra={"attention.sliding_window": 3, "rope.freq_base_swa": 5000.0,
+                             "attention.sliding_window_pattern": [False, True, True, False],
+                             "attention.kv_lora_rank_swa": 48, "attention.key_length_swa": 56,
+                             "attention.value_length_swa": 48, "attention.key_length_mla_swa": 32,
+                             "attention.value_length_mla_swa": 16}),
     "dbrx": dict(lead=0, shared=0, ffn=32, qkv_fused=True, out_norm=True, extra={"attention.clamp_kqv": 8.0,
                                                                       "attention.layer_norm_epsilon": 1e-5}),
     # Every second layer's MLP a mixture; the fourth layer does not rotate.
@@ -140,6 +189,14 @@ SPECS = {
     # experts by softmax, normalized, with a dense MLP beside them (sum times sqrt(2) / 2),
     # llama.cpp's defaults for the embedding and logit scales.
     "grok": dict(lead=0, shared=0, grok=True, extra={"attention.output_scale": 0.25}),
+    # Arctic: experts of 32 (`feed_forward_length`) on the layer's input through `ffn_norm_exps`,
+    # beside a dense SwiGLU of the width.
+    "arctic": dict(lead=0, shared=0, ffn=32, arctic=True),
+    # Gated delta nets on three of four layers (2 key heads, 4 value heads of 16, kernel 4); gated
+    # queries with q and k norms on the fourth; a gated shared expert; post-attention norms.
+    "clover_moe": dict(lead=0, gdn=4, qgate=True, qk_norm=True, sh_gate=True, post_attn_norm=True, norm=True,
+                       rope=8, extra={"full_attention_interval": 4, "ssm.conv_kernel": 4, "ssm.state_size": 16,
+                                      "ssm.group_count": 2, "ssm.time_step_rank": 4, "ssm.inner_size": 64}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -151,6 +208,12 @@ def main():
         return inkling(arch, out, vocab_from, seed)
     s = dict(BASE)
     s.update(SPECS[arch])
+    # --size KEY=N,...: sizes of BASE in place of the tiny ones (dim, heads, kv, hd, layers, ffn,
+    # n_exp, used, ffn_exp, ffn_sh, rope, swa), for timing a graph at realistic widths.
+    if "--size" in sys.argv:
+        for kv in sys.argv[sys.argv.index("--size") + 1].split(","):
+            key, v = kv.split("=")
+            s[key] = int(v)
     rng = np.random.default_rng(seed)
     src = gguf.GGUFReader(vocab_from)
     vocab = len(src.fields["tokenizer.ggml.tokens"].data)
@@ -183,7 +246,7 @@ def main():
                         sub_type=gguf.GGUFValueType.UINT32)
     else:
         k("attention.head_count_kv", nkv)
-    if "attention.layer_norm_epsilon" not in s["extra"]:
+    if "attention.layer_norm_epsilon" not in s["extra"] or s["large4"]:
         k("attention.layer_norm_rms_epsilon", 1e-6)
     if "rope.freq_base" not in s["extra"]:
         k("rope.freq_base", 10000.0)
@@ -207,6 +270,14 @@ def main():
         k("expert_group_used_count", s["groups_used"])
     if s["swa"]:
         k("attention.sliding_window", s["swa"])
+    if s["dsa"]:
+        x = s["dsa"]
+        k("attention.indexer.head_count", x["nih"])
+        k("attention.indexer.key_length", x["idim"])
+        k("attention.indexer.top_k", x["top_k"])
+        if x.get("types"):
+            w.add_key_value(f"{arch}.attention.indexer.types", x["types"], gguf.GGUFValueType.ARRAY,
+                            sub_type=gguf.GGUFValueType.BOOL)
     for name, v in s["extra"].items():
         if isinstance(v, list):
             w.add_key_value(f"{arch}.{name}", v, gguf.GGUFValueType.ARRAY, sub_type=kind(v[0]))
@@ -247,7 +318,61 @@ def main():
         t(f"{p}.attn_norm.weight", dim, one=True)
         if s["norm_bias"]:
             t(f"{p}.attn_norm.bias", dim, sd=0.1)
-        if s["mla"]:
+        if s["gdn"] and (i + 1) % s["gdn"] != 0:
+            # A gated delta net (llama.cpp's Qwen3.5 tensors): 2 key heads, 4 value heads of 16.
+            gk, gv, gh, gc = 2, 4, 16, 4
+            cd = 2 * gk * gh + gv * gh
+            t(f"{p}.attn_qkv.weight", cd, dim)
+            t(f"{p}.attn_gate.weight", gv * gh, dim)
+            t(f"{p}.ssm_conv1d.weight", cd, gc, sd=0.5)
+            t(f"{p}.ssm_dt.bias", gv, sd=0.5)
+            w.add_tensor(f"{p}.ssm_a", (-np.abs(1.0 + 0.5 * rng.standard_normal(gv))).astype(np.float32))
+            t(f"{p}.ssm_beta.weight", gv, dim)
+            t(f"{p}.ssm_alpha.weight", gv, dim)
+            t(f"{p}.ssm_norm.weight", gh, one=True)
+            t(f"{p}.ssm_out.weight", dim, gv * gh)
+        elif s["dots3"]:
+            sw = s["extra"]["attention.sliding_window_pattern"][i]
+            rank = s["extra"]["attention.kv_lora_rank_swa"] if sw else kv_rank
+            hk = s["extra"]["attention.key_length_mla_swa"] if sw else nope + rope
+            t(f"{p}.attn_q_a.weight", q_rank, dim)
+            t(f"{p}.attn_q_a_norm.weight", q_rank, one=True)
+            t(f"{p}.attn_q_b.weight", nhi * hk, q_rank)
+            t(f"{p}.attn_kv_a_mqa.weight", rank + rope, dim)
+            t(f"{p}.attn_kv_a_norm.weight", rank, one=True)
+            t(f"{p}.attn_k_norm.weight", rope, one=True)
+            t(f"{p}.attn_k_b.weight", nhi, rank, hk - rope)
+            t(f"{p}.attn_v_b.weight", nhi, hd, rank)
+            t(f"{p}.attn_gate.weight", nhi, dim, sd=0.5)
+            x = s["dsa"]
+            if x["types"][i]:
+                t(f"{p}.indexer.attn_q_b.weight", x["nih"] * x["idim"], q_rank)
+                t(f"{p}.indexer.attn_k.weight", x["idim"], dim)
+                t(f"{p}.indexer.k_norm.weight", x["idim"], one=True)
+                t(f"{p}.indexer.k_norm.bias", x["idim"], sd=0.1)
+                t(f"{p}.indexer.proj.weight", x["nih"], dim)
+        elif s["large4"]:
+            rl = rope if s["extra"]["attention.rope_pattern"][i] else 0
+            t(f"{p}.attn_q.weight", nh * (nope + rope), dim)
+            if s["extra"]["attention.kv_source_map"][i] == i:
+                t(f"{p}.attn_kv_a_mqa.weight", kv_rank + rl, dim)
+                t(f"{p}.attn_kv_a_norm.weight", kv_rank, one=True)
+            t(f"{p}.attn_k_b.weight", nh, kv_rank, nope + rope - rl)
+            t(f"{p}.attn_v_b.weight", nh, hd, kv_rank)
+            t(f"{p}.attn_ssmax.weight", nh, sd=0.3)
+            t(f"{p}.attn_ssmax.bias", nh, one=True)
+            x = s["dsa"]
+            if x["types"][i]:
+                t(f"{p}.indexer.q_norm.weight", dim, one=True)
+                t(f"{p}.indexer.q_norm.bias", dim, sd=0.1)
+                t(f"{p}.indexer.attn_q_b.weight", x["nih"] * x["idim"], dim)
+                t(f"{p}.indexer.attn_k.weight", x["idim"], dim)
+                t(f"{p}.indexer.k_norm.weight", x["idim"], one=True)
+                t(f"{p}.indexer.k_norm.bias", x["idim"], sd=0.1)
+                t(f"{p}.indexer.proj.weight", x["nih"], dim)
+                t(f"{p}.indexer.ssmax.weight", x["nih"], sd=0.3)
+                t(f"{p}.indexer.ssmax.bias", x["nih"], one=True)
+        elif s["mla"]:
             t(f"{p}.attn_q_a.weight", q_rank, dim)
             t(f"{p}.attn_q_a_norm.weight", q_rank, one=True)
             t(f"{p}.attn_q_b.weight", nh * (nope + rope), q_rank)
@@ -255,20 +380,28 @@ def main():
             t(f"{p}.attn_kv_a_norm.weight", kv_rank, one=True)
             t(f"{p}.attn_k_b.weight", nh, kv_rank, nope)
             t(f"{p}.attn_v_b.weight", nh, hd, kv_rank)
+            x = s["dsa"]
+            if x and (not x.get("types") or x["types"][i]):
+                t(f"{p}.indexer.attn_q_b.weight", x["nih"] * x["idim"], q_rank)
+                t(f"{p}.indexer.attn_k.weight", x["idim"], dim)
+                t(f"{p}.indexer.k_norm.weight", x["idim"], one=True)
+                t(f"{p}.indexer.k_norm.bias", x["idim"], sd=0.1)
+                t(f"{p}.indexer.proj.weight", x["nih"], dim)
         elif s["qkv_fused"]:
             t(f"{p}.attn_qkv.weight", nq + 2 * nk, dim)
         else:
-            t(f"{p}.attn_q.weight", nq, dim)
+            t(f"{p}.attn_q.weight", 2 * nq if s["qgate"] else nq, dim)
             t(f"{p}.attn_k.weight", nk, dim)
             t(f"{p}.attn_v.weight", nv, dim)
             if s["qkv_bias"]:
                 t(f"{p}.attn_q.bias", nq, sd=0.2)
                 t(f"{p}.attn_k.bias", nk, sd=0.2)
                 t(f"{p}.attn_v.bias", nv, sd=0.2)
-        t(f"{p}.attn_output.weight", dim, nhi * (s["hd_v"] or hd))
+        if not (s["gdn"] and (i + 1) % s["gdn"] != 0):
+            t(f"{p}.attn_output.weight", dim, nhi * (s["hd_v"] or hd))
         if s["o_bias"]:
             t(f"{p}.attn_output.bias", dim, sd=0.2)
-        if s["qk_norm"]:
+        if s["qk_norm"] and not (s["gdn"] and (i + 1) % s["gdn"] != 0):
             t(f"{p}.attn_q_norm.weight", hd, one=True)
             t(f"{p}.attn_k_norm.weight", hd, one=True)
         if s["qk_full"]:
@@ -302,6 +435,13 @@ def main():
             t(f"{p}.ffn_norm.weight", dim, one=True)
             if s["norm_bias"]:
                 t(f"{p}.ffn_norm.bias", dim, sd=0.1)
+        if s["mhc"]:
+            # Streams (mHC): read, write and mix weights from all streams at once.
+            hd_, md = s["mhc"] * dim, (2 + s["mhc"]) * s["mhc"]
+            for sub in ("attn", "ffn"):
+                t(f"{p}.hc_{sub}_fn.weight", md, hd_)
+                t(f"{p}.hc_{sub}_base.weight", md, sd=0.5)
+                t(f"{p}.hc_{sub}_scale.weight", 3, one=True)
         if s["vis"]:
             t(f"{p}.vis_attn_qkv.weight", nq + 2 * nk, dim)
             t(f"{p}.vis_attn_output.weight", dim, nq)
@@ -321,6 +461,11 @@ def main():
             t(f"{p}.ffn_up.weight", s["ffn"], dim)
             t(f"{p}.ffn_down.weight", dim, s["ffn"])
             continue
+        if s["arctic"]:
+            t(f"{p}.ffn_norm_exps.weight", dim, one=True)
+            t(f"{p}.ffn_gate.weight", dim, dim)
+            t(f"{p}.ffn_up.weight", dim, dim)
+            t(f"{p}.ffn_down.weight", dim, dim)
         if s["grok"]:
             t(f"{p}.ffn_gate.weight", s["ffn"], dim)
             t(f"{p}.ffn_up.weight", s["ffn"], dim)
@@ -349,6 +494,8 @@ def main():
                 t(f"{p}.ffn_gate_shexp.weight", fs, dim)
             t(f"{p}.ffn_up_shexp.weight", fs, dim)
             t(f"{p}.ffn_down_shexp.weight", dim, fs)
+            if s["sh_gate"]:
+                t(f"{p}.ffn_gate_inp_shexp.weight", dim, sd=0.5)
         if s["spark"]:
             t(f"{p}.ffn_pre_exp_norm.weight", ed, one=True)
             t(f"{p}.ffn_post_exp_norm.weight", ed, one=True)

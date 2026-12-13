@@ -7,7 +7,7 @@
 # kind, each picked expert's output RMS-normed and times its own weight
 # (`ffn_post_exp_norm`, a row an expert) before the router's, plus a shared
 # expert RMS-normed with its own (`ffn_post_shexp_norm`). A token runs alone
-# (`ergo_step`).
+# (`ergo_step`), or a pass of tokens together (`ergo_steps`).
 
 pub struct ErgoLayer
     ares List[float]
@@ -125,8 +125,8 @@ fn gload_ergo(d bytes, g Gguf, n_layers int, dim int) Ergo ! Fail
         ))
     Ergo(layers: ls)
 
-## Layer `i`'s experts (prefix `p`): up and down only, the up standing in for
-## the gate.
+## Layer `i`'s experts (prefix `p`): up and down only (`Moe.ungated`, the
+## up standing in for the gate), ReLU squared.
 fn gergo_moe(d bytes, g Gguf, p str, i int, dim int) Moe ! Fail
     n := meta_int(g, "ergo.expert_count")?
     used := meta_layer_int(d, g, "ergo.expert_used_count", i)?
@@ -158,8 +158,132 @@ fn gergo_moe(d bytes, g Gguf, p str, i int, dim int) Moe ! Fail
         gating: moe_gating(g, "ergo")?,
         norm: moe_norm(g, "ergo"),
         scale: meta_float(g, "ergo.expert_weights_scale", 0.0),
-        act: MOE_RELU,
+        act: MOE_RELU_SQR,
+        ungated: true,
         sel_bias: gvec(d, g, "{p}.exp_probs_b.bias")?,
         sh: [],
         sh_inp: [],
     )
+
+## Feeds `toks` at `c.pos..` through Ergo together and returns each token's
+## last hidden state: the numbers `ergo_step` gives for each in turn, each
+## product run once for all the tokens (`matvecs_k`) and each expert's
+## tokens together (`expert_task`).
+fn ergo_steps(m Model, er Ergo, mut c Cache, toks List[int]) List[List[float]]
+    cfg := m.cfg
+    nt := toks.len()
+    p0 := c.pos
+    cs := [[((p0 + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
+    sn := [[((p0 + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
+    mut xs := [embed_at(m, toks[t], p0 + t) for t in 0..nt]
+    mut no := List[int]()
+    for li in 0..m.layers.len()
+        l := m.layers[li]
+        el := er.layers[li]
+        hs := [pre_norm(m, x, l.ln1, l.ln1b) par for x in xs]
+        mut qkv := layer_qkv_k(m, l, hs, mut no)
+        vs := qkv.pop() else []
+        ks0 := qkv.pop() else []
+        qs0 := qkv.pop() else []
+        qks := [glim_qk(m, l, qs0[t], ks0[t], p0 + t, cs[t], sn[t]) par for t in 0..nt]
+        for t in 0..nt
+            kv_add1(mut c.kv[li], qks[t].1, vs[t], m)
+        atts := [
+            attention_ao(
+                qks[t].0,
+                c.kv[li],
+                p0 + t + 1,
+                cfg.n_heads,
+                cfg.n_kv,
+                cfg.hd,
+                att_opt(cfg, l, p0 + t + 1),
+            )
+            for t in 0..nt
+        ]
+        mut os := matvecs_k(m.d, [l.o], m.bf, atts)[0]
+        for t in 0..nt
+            post_norm_in(m, mut os[t], l.post1)
+        x2s := [ergo_res(os[t], xs[t], el.ares, cfg.dim) par for t in 0..nt]
+        h2s := [pre_norm(m, x, l.ln2, l.ln2b) par for x in x2s]
+        mut dns := List[List[float]]()
+        if mo := el.moe
+            dns = ergo_moe_k(m, el, mo, h2s)
+        else
+            dns = mlp_tokens(m, l, h2s, xs, mut no)
+        for t in 0..nt
+            post_norm_in(m, mut dns[t], l.post2)
+        xs = [ergo_res(dns[t], x2s[t], el.fres, cfg.dim) par for t in 0..nt]
+    c.pos += nt
+    xs
+
+## `y + x * s` feature by feature (Ergo's scaled residual).
+fn ergo_res(y List[float], x List[float], s List[float], dim int) List[float]
+    [y[i] + x[i] * s[i] for i in 0..dim]
+
+## `ergo_moe` of each token's `hs`: every expert's tokens in one task
+## (`expert_task`), each token's sum in the order of its picks.
+fn ergo_moe_k(m Model, el ErgoLayer, mo Moe, hs List[List[float]]) List[List[float]]
+    dim := m.cfg.dim
+    eps := m.cfg.eps
+    nt := hs.len()
+    picks := [moe_pick(mo, router_logits(m, mo.router, h)) for h in hs]
+    mut toks := [List[int]() for _e in 0..mo.n]
+    for t in 0..nt
+        for e in picks[t].0
+            toks[e].push(t)
+    per := steps_max(mo.up.act8)
+    mut te := List[int]()
+    mut ta := List[int]()
+    mut tb := List[int]()
+    for e in 0..mo.n
+        mut a := 0
+        while a < toks[e].len()
+            b := toks[e].len().min(a + per)
+            te.push(e)
+            ta.push(a)
+            tb.push(b)
+            a = b
+    ys := [
+        expert_task(m, mo, te[i], [hs[t] for t in toks[te[i]][ta[i]..tb[i]]]) par
+        for i in 0..te.len()
+    ]
+    # Where each token's output of each expert lies: task and place.
+    mut at := [[0 for _e in 0..mo.n] for _t in 0..nt]
+    for i in 0..te.len()
+        for q in ta[i]..tb[i]
+            at[toks[te[i]][q]][te[i]] = i * MOE_SLOT + q - ta[i]
+    mut shs := List[List[float]]()
+    if el.sh.len() == 2
+        ups := matvecs_k(m.d, [el.sh[0]], m.bf, hs)[0]
+        shs = matvecs_k(m.d, [el.sh[1]], m.bf, [relu_sq(u) for u in ups])[0]
+    [
+        ergo_sum(el, mo, picks[t], ys, at[t], if shs.is_empty() then [] else shs[t], dim, eps) par
+        for t in 0..nt
+    ]
+
+## A token's sum of its picked experts' normed outputs (`ys`, at `at` by
+## expert) times their norms and weights, then the shared expert's.
+fn ergo_sum(
+    el ErgoLayer,
+    mo Moe,
+    pick (List[int], List[float]),
+    ys List[List[List[float]]],
+    at List[int],
+    sh List[float],
+    dim int,
+    eps float,
+) List[float]
+    ids, w := pick
+    mut out := [0.0 for _i in 0..dim]
+    for j in 0..ids.len()
+        e := ids[j]
+        a := at[e]
+        y := rms_plain(ys[a / MOE_SLOT][a % MOE_SLOT], eps)
+        wj := w[j]
+        for i in 0..dim
+            out[i] += y[i] * el.exp_norm[e * dim + i] * wj
+    if not sh.is_empty()
+        s := rms_plain(sh, eps)
+        for i in 0..dim
+            out[i] += s[i] * el.sh_norm[i]
+    out
