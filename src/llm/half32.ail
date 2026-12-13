@@ -1,0 +1,83 @@
+## F16 and BF16 matrices under `--act 8` for several tokens: the products in
+## single precision. `matmul_q` (std.tensor.28, kinds "f16" and "bf16") widens
+## each weight exactly to `f32` and adds `f32` products in order, unfused: the
+## same numbers on every target, but not the bits of the exact `dot_f16_le`
+## path, so only the fast mode takes it, and only for passes longer than
+## `steps_max` (16) tokens, which only a prompt makes: a token alone and a
+## draft's pass (at most `SHORT_MAX8 + 1`) keep the exact product, so what
+## drafts are tried (timed costs) never changes the output. A token alone
+## stays faster on the exact path (a row's 16 partial sums in doubles); an
+## `f32` sum in order needs the rows turned on their side.
+
+## Whether `m` takes the `f32` product for a pass of `nt` tokens.
+fn half32_on(m QLin, nt int) bool
+    m.act8 and nt > steps_max(true) and (m.fmt == FMT_F16 or m.fmt == FMT_BF16) and m.cols % 16 == 0
+
+## Whether the prompt passes of `m` take `HALF32_PASS` tokens: a model whose
+## attention and MLP matrices take the `f32` product (each row is read once a
+## pass, so a longer pass reads the weights fewer times).
+fn half32_wide(m Model) bool
+    m.act8 and half32_on(m.layers[0].gate, HALF32_PASS) and half32_on(m.layers[0].q, HALF32_PASS)
+
+## Tokens a pass of `half32_wide` takes: 32 measured 14% faster than 16 (1.5B
+## F16, 4 x86 threads); 64 and 128 were slower (the `k` by `n` operand leaves
+## the cache).
+HALF32_PASS := 32
+
+## `dq_matvecs` of the tokens `xs` (already `llama_in`) through `matmul_q`, in
+## parts of 128 rows on the pool, each with its bias: `[t][r]`.
+fn half32_matvecs(d bytes, m QLin, xs List[List[float]]) List[List[float]]
+    nt := xs.len()
+    k := m.cols
+    mut flat := List[float]()
+    flat.reserve(k * nt)
+    for p in 0..k
+        for t in 0..nt
+            flat.push(xs[t][p])
+    xt := tensor.from(flat, [k, nt]).to_f32()
+    step := 128
+    parts := (m.rows + step - 1) / step
+    ys := [half32_part(d, m, xt, i * step, m.rows.min((i + 1) * step)) par for i in 0..parts]
+    mut out := List[List[float]]()
+    for t in 0..nt
+        mut y := List[float]()
+        y.reserve(m.rows)
+        for i in 0..parts
+            r0 := i * step
+            rows := m.rows.min(r0 + step) - r0
+            for r in 0..rows
+                v := ys[i][r * nt + t]
+                y.push(if m.bias.is_empty() then v else v + m.bias[r0 + r])
+        out.push(y)
+    out
+
+## Rows `r0` to `r1 - 1` of `m` times the `k` by `nt` `xt`: row-major `[r][t]`.
+fn half32_part(d bytes, m QLin, xt tensor.Tensor[f32], r0 int, r1 int) List[float]
+    rb := 2 * m.cols
+    kind := if m.fmt == FMT_BF16 then "bf16" else "f16"
+    d[m.woff + r0 * rb..m.woff + r1 * rb].matmul_q(kind, r1 - r0, xt).to_list()
+
+@test fn half32_matches_the_exact_path_closely()
+    mut hb := List[u8]()
+    mut bb := List[u8]()
+    for c in 0..40 * 32
+        hb.push_f16_le(((c * 37) % 23 - 11).to_float() / 16.0)
+        bb.push_u16_le(((c * 7919 + 13) % 1024) + 15360 + (c % 2) * 32768)
+    for bf in [false, true]
+        d := bytes.from_list(if bf then bb else hb)
+        mut m := test_glin(0, 40, 32, if bf then FMT_BF16 else FMT_F16, 0, 0)
+        m.act8 = true
+        nt := steps_max(true) + 1
+        xs := [[((c * (t + 3)) % 9).to_float() * 0.25 - 1.0 for c in 0..32] for t in 0..nt]
+        # A draft's pass keeps the exact product; a longer one takes `f32`.
+        assert(not half32_on(m, steps_max(true)))
+        assert(half32_on(m, nt))
+        got := dq_matvecs(d, m, xs)
+        for t in 0..nt
+            # The same token in a pass of two through `half32_matvecs` (a
+            # row's numbers do not depend on the token count), and close to
+            # the exact product.
+            assert_eq(half32_matvecs(d, m, [xs[t], xs[0]])[0], got[t])
+            want := dq_matvec(d, m, xs[t])
+            for r in 0..40
+                assert((got[t][r] - want[r]).abs() <= 0.000001 * (1.0 + want[r].abs()))
