@@ -1215,6 +1215,30 @@ them at offsets; on Vulkan, whose built-in kernels ignore those offsets at this 
 (kksimp/ail#2471), each chunk of five tokens has buffers of its own instead
 (`AIL_LLM_GPU_OFFS=1` takes the offsets there, for an AIL with the fix).
 
+## Decision models (`decide`)
+
+`decide` answers a request of llama.cpp's `/v1/systemone` API with a decision model
+(Clef: GGUF `{arch}.decision.type` `clef`) and prints the response JSON: for each question
+its choice, score or `noul` probability, with the probabilities of the options and a
+confidence, as llama-server gives them. No text is generated: the file's `systemone`
+template lays out the state and every question in one prompt, each question and option a
+span tokenized alone, one pass reads it from an empty cache, and the head
+(`src/llm/decide.ail`) scores the options. A choice's options go in the order of their keys,
+a `noul` has "true" before "false", a score has 2 to 10 levels. The file's
+`{arch}.decision.temperature.*` keys set the softmax temperature where it has them.
+Images, audio and video in the request are not supported yet.
+
+```sh
+./run.sh decide Clef-Flash-Q4_K_M.gguf request.json            # {"model":...,"answers":{...},"usage":{...}}
+./run.sh decide Clef-Flash-Q4_K_M.gguf request.json --act 8
+```
+
+A request is `{"state": TEXT_OR_JSON, "questions": {ID: {"type": "choice"|"score"|"noul",
+"instructions": ..., "criteria": ...}}}`. `AIL_LLM_DECIDE_IDS=1` prints the prompt's ids
+and `AIL_LLM_DECIDE_SCORES=1` the raw option scores on stderr. Measured (cloud x86, 4
+threads, Clef-Flash 9B Q4_K_M): 381 tokens in 114 s, 75 s with `--act 8` (llama-server 8 s);
+the probabilities match llama-server's to within 0.0008 either way.
+
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
@@ -1319,7 +1343,8 @@ not loaded. `--helper-force` runs it on the main model's cores anyway (tests).
 
 **Self-check.** Over each window of 48 output tokens the time is set against what plain
 decoding would take; when the helper does not pay it is switched off for the next 192
-tokens and drafts nothing meanwhile.
+tokens and drafts nothing meanwhile. A window ends early once it has lost a quarter of a
+window's tokens of time, so a slow helper costs about 12 tokens' time, not 48.
 
 **What it measured** (M2, a 1.5B main model with a 0.5B helper, CPU decode, 100 tokens,
 the wait for the helper's first token taken off): the helper on the Neural Engine takes
@@ -1346,10 +1371,53 @@ each proposal on stderr.
 
 Measured (cloud x86, 4 threads, Qwen3-0.6B Q4_K_M with a published EAGLE-3 head for it,
 converted to F16, greedy, 128 tokens): output the same as plain decoding; with the
-self-check held off (`AIL_LLM_HELPER_ALWAYS=1`, tests only) 25 of 29 drafted tokens were
-chosen, but a step of the head took about 14 ms and a pass of several tokens costs about
+self-check held off (`AIL_LLM_HELPER_ALWAYS=1`, tests only) 54 of 55 drafted tokens were
+chosen, and where the two runs had the same tokens the head's drafts were llama.cpp's
+`draft-eagle3` ones (`AIL_LLM_E3_TRACE=1` against its `-lv 5` log); but a step of the head took about 13 ms and a pass of several tokens costs about
 as much as the tokens one by one there, so the self-check turns it off and decode stays at
 plain speed.
+
+**A DFlash draft.** `--helper FILE.gguf` takes a DFlash draft too (`general.architecture`
+`dflash`, from llama.cpp's converter with `--target-model-dir`;
+[src/llm/dflash.ail](../src/llm/dflash.ail)). It reads the main model's hidden states
+the same way (at the layers in `dflash.target_layers`) and turns each position's into a
+key and value for every one of its layers, so its cache follows the main model's. To
+draft it runs one block: the last token and `--helper-k` mask tokens
+(`tokenizer.ggml.mask_token_id`, at most `dflash.block_size` - 1), all through its layers
+at once, attending to the cache and to the whole block, and each mask position's output
+gives a drafted token (through the draft's output matrix, or the main model's when it
+borrows it, as it borrows the embedding). The plain DFlash graph on its base backbone
+runs; DSpark, DFlash2, LiliCorr, sliding-window and the DeepSeek and Mistral backbones
+are refused with a line saying so.
+
+Measured (cloud x86, 4 threads, Qwen3-4B Q4_K_M with a published DFlash draft for it,
+converted, Q8_0): output the same as plain decoding. On a tiny random pair (all F32, one
+with grouped heads) every drafted block of 15 equals llama.cpp's `draft-dflash` block (22
+of 22); on the real pair, where the two runs had the same tokens, 89% of drafted
+positions and 12 of 13 first positions are llama.cpp's, the rest near ties of a draft
+that is unsure (0.36 against 0.33). A block costs about 0.9 s there (5 layers for 16
+positions and the head for 15), as much as 6 of the main model's tokens, and the draft
+reads raw text badly, so the self-check turns it off: 64 tokens with `--chat` took 16.8 s
+against 10.3 s plain, the cost of one window.
+
+**A Gemma 4 assistant.** `--helper FILE.gguf` takes Gemma 4's assistant too
+(`general.architecture` `gemma4-assistant`, from llama.cpp's converter;
+[src/llm/g4assist.ail](../src/llm/g4assist.ail)), for a Gemma 4 main model. It keeps no
+cache: its layers' queries attend over the main model's keys and values (those its last
+window and global layers read), and each step reads a token with a hidden state, the
+first the main model's last one after its final norm, the next the one the step before
+gave, all at the next position, as llama.cpp's `draft-mtp` runs it.
+
+Measured (cloud x86, 4 threads, Gemma 4 E2B Q4_K_M with Google's E2B assistant,
+converted to F32, greedy): output the same as plain decoding; with the self-check held
+off, 35 of 45 drafted tokens were chosen, and the drafts equal llama.cpp's at 17 of the
+20 prefixes both drafted after (51 of 60 tokens). Gemma 4's passes read each matrix once
+for all their tokens (`g4_steps`, the same bits as a token at a time), but its products are
+bound by arithmetic here, not reading: with `--act 8` a pass of 5 costs about 3.9 steps, so
+a draft still does not pay and the self-check turns it off (64 tokens: 12.1 tok/s with the
+assistant against 15.8 plain). llama.cpp gains with it on this box (19.3 tok/s against
+13.1 plain). Prompts gain: 145 tokens with `--act 8` 16.4 tok/s a token at a time, 33.1 in
+passes (cloud x86, 4 threads); without `--act 8` the passes gain nothing on this box.
 
 ## The checker gate, an opt-in mode (`--gate`)
 
@@ -1603,6 +1671,7 @@ src/llm/tok_spm.ail    SentencePiece (by score), unigram (Viterbi) and BPE over 
 src/llm/tok_wpm.ail    WordPiece (GGUF `bert`)
 src/llm/tok_plamo.ail  PLaMo 2 and 3's tokenizer (Viterbi by scores, byte fallback)
 src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder, EmbeddingGemma
+src/llm/decide.ail     `ail-llm decide`: decision models (Clef's joint head, the `/v1/systemone` request and answer)
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
 src/llm/genc.ail       the encoders' and T5's products on the GPU (`--gpu-layers exact`), the CPU's bits

@@ -59,7 +59,8 @@ text model with Qwen3's experts, normalized whatever the file says. Clover MoE (
 Qwen 3.5 MoE's hybrid with plain rotation (no M-RoPE sections); llama.cpp runs it left to right
 like any decoder, and so does ail-llm, though the model was trained for block diffusion. Gemma 3n
 (`src/llm/gemma3n.ail`) runs its AltUp streams, LAuReL, per-layer inputs, activation sparsity
-and shared keys and values one token at a time; Gemma 4's dense files (`src/llm/gemma4.ail`)
+and shared keys and values one token at a time; Gemma 4's dense files (`src/llm/gemma4.ail`) run
+in passes (`g4_steps`, each token's bits those of a step) with
 their heads of two widths, per-layer inputs and shared keys and values, with its tokenizer
 (`tokenizer.ggml.model` `gemma4`: BPE over raw UTF-8 with U+2581 for spaces). Granite SWA
 (`granite_swa`) is Granite with the per-layer window pattern and attention sinks. Kimi Linear
@@ -497,14 +498,25 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
-## Draft heads (1)
+## Draft heads (3)
 
-`eagle3` is not a model on its own: it drafts for its main model through `--helper`
-([USAGE](USAGE.md), "A helper model drafts").
+`eagle3`, `dflash` and `gemma4-assistant` are not models on their own: they draft for
+their main model through `--helper` ([USAGE](USAGE.md), "A helper model drafts").
+`dflash` runs the plain DFlash graph only; its DSpark, DFlash2 and LiliCorr variants are
+refused.
 
-## Other decoders, not yet (6)
+## Decision models (1)
 
-`gptj`, `clef`, `clef-omni`, `vllm-decision2`, `gemma4-assistant`, `dflash`
+`clef` answers the questions of a request in one pass and writes no text
+(`ail-llm decide`, [USAGE](USAGE.md#decision-models-decide)): its Qwen 3.5 backbone runs as
+`qwen35`, and its joint head (`src/llm/decide.ail`) scores each option. A plain run of a
+decision file is refused. Checked against llama-server's `/v1/systemone` with
+ggml-org's Clef-Flash Q4_K_M (cloud x86-64): the same prompt tokens (381 and 253) and every
+probability within 0.0008 of llama.cpp's, the same choices.
+
+## Other decoders, not yet (3)
+
+`gptj`, `clef-omni` (Clef with audio and video input), `vllm-decision2`
 
 ## Checked on the PC
 
