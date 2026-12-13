@@ -622,7 +622,7 @@ fn kv_push_all(
 ## Positions `a..a + n` of `ks` and `vs` as a new half-precision block's
 ## `kh` and `vh` (`n` at most `KV_BLOCK`; the rest of each feature's row
 ## zero).
-fn f16_new(ks List[List[float]], vs List[List[float]], a int, n int, w int) (List[u8], List[u8])
+fn f16_new(ks List[List[float]], vs List[List[float]], a int, n int, w int)(List[u8], List[u8])
     mut kh := List[u8]()
     kh.reserve(2 * n * w)
     for t in a..a + n
@@ -1572,7 +1572,9 @@ fn has_dq(m Model) bool
 ## scale or both. Other models feed their prompts in passes
 ## (`steps_hidden`), which run every option.
 pub fn arch_blocks(m Model) bool
-    arch_tm(m, false)
+    # A model with its own step (ZAYA1's routed expert is not a `Layer.moe`)
+    # runs its own passes, never the plain decoder's blocks.
+    arch_tm(m, false) and not step_only(m)
 
 ## Whether `m` takes the token-major prompt path (pfglue.ail, `glue_ok`):
 ## `arch_blocks`, or the same with q and k norms (Qwen3), layers without
@@ -1647,6 +1649,11 @@ pub struct AttOpt
     ## Query heads a task of a decode step takes (`step_heads`); 0 chooses
     ## them from the pool (`Config.step_heads`).
     heads int = 0
+    ## The sliding window `from` comes from (`att_from`): 0 for none, else
+    ## the window, chunked (Llama 4) or not; lets a block's tiles shape each
+    ## token's row as that token's own options would.
+    win int = 0
+    win_chunked bool = false
 
 ## The options of the plain decoder, heads of `hd`.
 fn att_plain(hd int) AttOpt
@@ -1665,19 +1672,32 @@ fn att_opt(cfg Config, l Layer, n int) AttOpt
         nh: cfg.n_heads,
         sinks: l.sinks,
         heads: cfg.step_heads,
+        win: if l.swa and cfg.swa > 0 then cfg.swa else 0,
+        win_chunked: cfg.swa_chunked,
     )
+
+## `att_opt`'s `from` for a query that attends to positions `0..n`, from the
+## window of `ao` (`AttOpt.win`).
+fn att_from(ao AttOpt, n int) int
+    if ao.win == 0
+        return 0
+    if ao.win_chunked then (n - 1) / ao.win * ao.win else (n - ao.win).max(0)
 
 ## `ao`'s cap, window and ALiBi bias on head `h`'s scores `sc[b..b + n]` of
 ## positions `0..n`, the query at `n - 1`.
 fn shape_scores(mut sc List[float], b int, n int, ao AttOpt, h int)
+    shape_scores_from(mut sc, b, n, ao, h, ao.from)
+
+## `shape_scores` with the window starting at `from`.
+fn shape_scores_from(mut sc List[float], b int, n int, ao AttOpt, h int, from int)
     if ao.alibi != 0.0
         sl := alibi_slope(ao.alibi, ao.nh, h)
         for t in 0..n
             sc[b + t] += sl * (t - (n - 1)).to_float()
-    if ao.cap == 0.0 and ao.from == 0
+    if ao.cap == 0.0 and from == 0
         return
     for t in 0..n
-        if t < ao.from
+        if t < from
             sc[b + t] = -float.INF
         elif ao.cap != 0.0
             sc[b + t] = ao.cap * (sc[b + t] / ao.cap).tanh()
@@ -1985,17 +2005,7 @@ fn head_out(
             )
     else
         for j in 0..nb
-            block_scores(
-                mut sc,
-                q,
-                qb,
-                bs[j],
-                KV_BLOCK.min(n - j * KV_BLOCK),
-                kvh,
-                nkv,
-                hd,
-                scale,
-            )
+            block_scores(mut sc, q, qb, bs[j], KV_BLOCK.min(n - j * KV_BLOCK), kvh, nkv, hd, scale)
     shape_scores(mut sc, 0, n, ao, h)
     mut mx := -1.0e300
     for s in sc
@@ -2046,9 +2056,9 @@ fn swiglu(g List[float], u List[float], a int, b int) List[float]
 fn act_mul(cfg Config, g List[float], u List[float], a int, b int) List[float]
     if cfg.act == ACT_SILU
         return g.silu_mul(u, a, b)
-    if cfg.act8
-        return [g[i] * u[i] / (1.0 + (GELU_K2 * (g[i] + 0.044715 * g[i] * g[i] * g[i])).exp()) for i in a..b]
-    [gelu_tanh(g[i]) * u[i] for i in a..b]
+    mut ys := [0.0 for _i in a..b]
+    geglu_into(mut ys, g, u, a)
+    ys
 
 ## The plain MLP's activation (`Layer.gated` false, `Config.act_plain`) of
 ## `u`'s features `a` to `b - 1`: GELU in its tanh form (llama.cpp's
@@ -2058,9 +2068,22 @@ fn act_plain(cfg Config, l Layer, u List[float], a int, b int) List[float]
         return [xielu(l.xielu, u[i]) for i in a..b]
     if cfg.act_plain == PLAIN_RELU_SQR
         return [if u[i] > 0.0 then u[i] * u[i] else 0.0 for i in a..b]
-    if cfg.act8
-        return [u[i] / (1.0 + (GELU_K2 * (u[i] + 0.044715 * u[i] * u[i] * u[i])).exp()) for i in a..b]
-    [gelu_tanh(u[i]) for i in a..b]
+    mut ys := [0.0 for _i in a..b]
+    gelu_into(mut ys, u, a)
+    ys
+
+## `ys[i] = gelu_tanh(u[a + i])`, an indexed loop of its own so AIL runs it in
+## vector lanes (native.vec.4, the scalar bits); a comprehension stays scalar.
+fn gelu_into(mut ys List[float], u List[float], a int)
+    for i in 0..ys.len()
+        x := u[a + i]
+        ys[i] = 0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh())
+
+## `ys[i] = gelu_tanh(g[a + i]) * u[a + i]`, in lanes like `gelu_into`.
+fn geglu_into(mut ys List[float], g List[float], u List[float], a int)
+    for i in 0..ys.len()
+        x := g[a + i]
+        ys[i] = 0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh()) * u[a + i]
 
 ## `-2 * sqrt(2 / pi)`: in the 8-bit mode (`Config.act8`) GELU is
 ## `x / (1 + exp(GELU_K2 * (x + 0.044715 * x^3)))`, the tanh form rewritten
@@ -2081,6 +2104,21 @@ fn layer_rot(m Model, l Layer, pos int, cs List[float], sn List[float])(List[flo
         return (cs, sn)
     p := pos.to_float()
     ([(p * f).cos() for f in m.inv_swa], [(p * f).sin() for f in m.inv_swa])
+
+## `qk_ready` of a copy of `v0`, for a pass's tokens on the pool.
+fn qk_of(
+    m Model,
+    l Layer,
+    v0 List[float],
+    nh int,
+    nw List[float],
+    nb List[float],
+    cs List[float],
+    sn List[float],
+) List[float]
+    mut v := v0
+    qk_ready(m, l, mut v, nh, nw, nb, cs, sn)
+    v
 
 ## The queries or keys `v` (`nh` heads) of layer `l` ready for attention:
 ## each head's norm where the layer has one (`qk_norm`, in the file's order),
@@ -2128,7 +2166,11 @@ fn qk_norm(m Model, l Layer, mut v List[float], nh int, nw List[float], nb List[
         return
     np := m.cfg.qk_parts
     le := m.cfg.qk_ln_eps
-    if le == 0.0 and np <= 1 and not m.cfg.norm_ln and nb.is_empty() and (m.cfg.norm_groups <= 1 or hd != m.cfg.dim)
+    if le == 0.0
+        and np <= 1
+        and not m.cfg.norm_ln
+        and nb.is_empty()
+        and (m.cfg.norm_groups <= 1 or hd != m.cfg.dim)
         if l.qk_each or nw.len() == hd
             # Each head's RMSNorm in place: `rms`'s sums and products in its
             # order, with no list a head.
@@ -2610,7 +2652,7 @@ fn layer_fwd_multi(
     one := nt >= PASS_TILES and owner[b + nt - 1] == owner[b]
     aol := att_opt(cfg, l, at[b + nt - 1] + 1)
     mut atts := if one and pf_att_ok(caches[owner[b]].kv[li], aol, nh / nkv, nh, nkv)
-        pf_att_flat(qs, caches[owner[b]].kv[li], at[b], nh, nkv, hd, aol.scale, aol.cap, aol.f32)
+        pf_att_flat(qs, caches[owner[b]].kv[li], at[b], nh, nkv, hd, aol)
     elif work >= 128
         tk := att_tasks(caches[owner[b]].kv[li], nh, nkv, PASS_TASK_HEADS)
         heads := [
@@ -2650,49 +2692,56 @@ fn layer_fwd_multi(
     for j in 0..nt
         att_out_in(m, l, mut atts[j])
         sub_norm_in(m, mut atts[j], l.sub1)
-    mut om := if l.att_gate.is_empty() then matvecs_k_ns(m.d, [l.o], m.bf, atts, mut ns) else if b == 0 then matvecs_k_ns(
-        m.d,
-        [l.o],
-        m.bf,
-        att_gated_k(m, l, hs, atts),
-        mut ns,
-    ) else matvecs_k_ns(m.d, [l.o], m.bf, att_gated_k(m, l, hs[b..], atts), mut ns)
+    mut om := if l.att_gate.is_empty() then matvecs_k_ns(m.d, [l.o], m.bf, atts, mut ns) else if b
+        == 0 then matvecs_k_ns(m.d, [l.o], m.bf, att_gated_k(m, l, hs, atts), mut ns) else matvecs_k_ns(
+            m.d,
+            [l.o],
+            m.bf,
+            att_gated_k(m, l, hs[b..], atts),
+            mut ns,
+        )
     # `post_norm` of each in place (no copy where the layer has no such norm).
     mut os := om.pop() else []
-    for j in 0..nt
-        post_norm_in(m, mut os[j], l.post1)
     t = clock(ns)
     if cfg.parallel
+        for j in 0..nt
+            post_norm_in(m, mut os[j], l.post1)
         # As `layer_fwd`: attention and MLP both from the layer's input.
         ph := if l.ln2.is_empty() and b == 0 then hs else if l.ln2.is_empty() then hs[b..] else [
             pre_norm(m, xs[b + j], l.ln2, l.ln2b)
             for j in 0..nt
         ]
         # A mixture layer's experts (Cohere 2 MoE), else the dense MLP.
-        pm := if has_moe(l) and b == 0 then mlp_tokens(m, l, ph, xs, mut ns) else if has_moe(l) then mlp_tokens(
-            m,
-            l,
-            ph,
-            xs[b..],
-            mut ns,
-        ) else mlp_split(m, l, ph, mut ns)
+        pm := if has_moe(l)
+            and b == 0 then mlp_tokens(m, l, ph, xs, mut ns) else if has_moe(l) then mlp_tokens(
+                m,
+                l,
+                ph,
+                xs[b..],
+                mut ns,
+            ) else mlp_split(m, l, ph, mut ns)
         pd := [post_norm(m, y, l.post2) for y in pm]
         t = clock(ns)
         pout := [[xs[b + j][i] + (os[j][i] + pd[j][i]) for i in 0..cfg.dim] for j in 0..nt]
         t = lap(mut ns, ST_RES, t)
         return pout
-    # The residual adds into `os` and the MLP's result, as `layer_fwd` does.
-    os = [res_add(xs[b + j], os[j], cfg.dim) par for j in 0..nt]
+    # The residual adds into `os` and the MLP's result, as `layer_fwd` does,
+    # each after its `post_norm` (and residual scale) on the pool.
+    os = [res_add_post(m, xs[b + j], os[j], l.post1) par for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
     h2 := [pre_norm(m, os[j], l.ln2, l.ln2b) par for j in 0..nt]
     t = lap(mut ns, ST_NORM, t)
-    mut dn := if b == 0 then mlp_tokens(m, l, h2, xs, mut ns) else mlp_tokens(m, l, h2, xs[b..], mut ns)
+    mut dn := if b == 0 then mlp_tokens(m, l, h2, xs, mut ns) else mlp_tokens(
+        m,
+        l,
+        h2,
+        xs[b..],
+        mut ns,
+    )
     if has_moe(l)
         t = lap(mut ns, ST_MOE, t)
-    for j in 0..nt
-        post_norm_in(m, mut dn[j], l.post2)
     t = clock(ns)
-    dn = [res_add(os[j], dn[j], cfg.dim) par for j in 0..nt]
+    dn = [res_add_post(m, os[j], dn[j], l.post2) par for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
     dn
 
@@ -2700,6 +2749,16 @@ fn layer_fwd_multi(
 ## loops of `layer_fwd_multi` add them.
 fn res_add(x List[float], y0 List[float], dim int) List[float]
     mut y := if y0.len() != dim then y0[..dim] else y0
+    for i in 0..dim
+        y[i] = x[i] + y[i]
+    y
+
+## `res_add` of `y0` after its `post_norm_in` by `w`: the same numbers, one
+## token's on a task (the scale of Granite's residual was a serial loop).
+fn res_add_post(m Model, x List[float], y0 List[float], w List[float]) List[float]
+    dim := m.cfg.dim
+    mut y := if y0.len() != dim then y0[..dim] else y0
+    post_norm_in(m, mut y, w)
     for i in 0..dim
         y[i] = x[i] + y[i]
     y
@@ -2716,7 +2775,13 @@ fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List
             # A token a task: no parts to join.
             pt := [act_plain(cfg, l, us[j], 0, l.up.rows) par for j in 0..nt]
             _t2 := lap(mut ns, ST_ACT, t0)
-            return matvecs_k_ns(m.d, [l.down], m.bf, [sub_norm(m, a, l.sub2) for a in pt], mut ns)[0]
+            return matvecs_k_ns(
+                m.d,
+                [l.down],
+                m.bf,
+                [sub_norm(m, a, l.sub2) for a in pt],
+                mut ns,
+            )[0]
         ps := [
             act_plain(
                 cfg,
@@ -3037,6 +3102,62 @@ fn streams_pass(
                 if not toks[s].is_empty()
                     hs.extend(k3_steps(m, k3, mut caches[s], toks[s]))
             return hs
+    if sp := m.spark
+        if not m.q6_fast and m.dlay == none
+            # Muse Spark (spark.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(spark_steps(m, sp, mut caches[s], toks[s]))
+            return hs
+    if lm := m.lim
+        if not m.q6_fast and m.dlay == none
+            # Limite (limite.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(lim_steps(m, lm, mut caches[s], toks[s]))
+            return hs
+    if mm := m.mm01
+        if not m.q6_fast and m.dlay == none
+            # MiniMax-Text-01 (mm01.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(mm01_steps(m, mm, mut caches[s], toks[s]))
+            return hs
+    if ik := m.ink
+        if not m.q6_fast and m.dlay == none
+            # Inkling 2 (inkling.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(ink_steps(m, ik, mut caches[s], toks[s]))
+            return hs
+    if qx := m.q4x
+        if not m.q6_fast and m.dlay == none
+            # Qwen4-Exp (q4x.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(q4x_steps(m, qx, mut caches[s], toks[s]))
+            return hs
+    if zy := m.zaya
+        if not m.q6_fast and m.dlay == none
+            # ZAYA1 (zaya.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(zy_steps(m, zy, mut caches[s], toks[s]))
+            return hs
+    if gw := m.gsw
+        if not m.q6_fast and m.dlay == none
+            # Granite Switch (gsw.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(gsw_steps(m, gw, mut caches[s], toks[s]))
+            return hs
     if g5 := m.g5
         if g5.hf == none and m.k3 == none and not m.q6_fast and m.dlay == none
             # GLM-5.3-Flash, Hy4, Xing 4.0 and Raon-1 (g5n.ail): each
@@ -3072,7 +3193,7 @@ fn streams_pass(
                 if not toks[s].is_empty()
                     hs.extend(metis_steps(m, mt, mut caches[s], toks[s], long))
             return hs
-    if m.q6_fast or step_only(m)
+    if m.q6_fast or step_only(m) and not (is_hrm(m) and m.dlay == none)
         # The fast Q6_K kernel takes one token (`set_q6_fast`), and so do
         # Gemma 3n (gemma3n.ail) and Gemma 4 on the GPU: each token alone,
         # the numbers of its step.
@@ -3120,7 +3241,10 @@ fn streams_pass(
     if r := m.grec
         grec_pass(r, caches, owner) else err
             unreachable("--gpu-layers: {err.msg}")
-    for li in 0..m.cfg.n_layers
+    # HRM-Text (hrm.ail): its stacks and cycles, not one pass of the layers.
+    if hr := m.hrm
+        xs = hrm_multi(m, hr, xs, mut caches, owner, at, cs, sn, mut ns)
+    for li in 0..(if m.hrm != none then 0 else m.cfg.n_layers)
         for j in 0..nt
             tap_put(m, li, at[j], xs[j])
         if sl := m.layers[li].ssm
@@ -3160,7 +3284,12 @@ fn streams_pass(
         # The last layer of a prompt's pass, where only the last token's
         # state is wanted: every token's keys and values, the rest for the
         # last token alone (`layer_fwd_multi`'s `cut`), as llama.cpp's graph.
-        cut := last and li == m.cfg.n_layers - 1 and toks.len() == 1 and nt > 1 and m.taps.layers.is_empty() and not m.cfg.noncausal
+        cut := last
+            and li == m.cfg.n_layers - 1
+            and toks.len() == 1
+            and nt > 1
+            and m.taps.layers.is_empty()
+            and not m.cfg.noncausal
         xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, mut ns, cut)
         if m.layers[li].loop_norm
             xs = [loop_end(m, m.layers[li], x) for x in xs]
