@@ -88,7 +88,7 @@ class KimiK3Model:
                 L["dense"] = None
                 L["router"] = get(f"{p}.ffn_gate_inp.weight")
                 L["probs_b"] = vec(f"{p}.exp_probs_b.bias") if f"{p}.exp_probs_b.bias" in t else None
-                L["rd"], L["ru"] = get(f"{p}.ffn_routed_down.weight"), get(f"{p}.ffn_routed_up.weight")
+                L["rd"], L["ru"] = opt(f"{p}.ffn_routed_down.weight"), opt(f"{p}.ffn_routed_up.weight")
                 L["rn"] = vec(f"{p}.ffn_routed_norm.weight") if f"{p}.ffn_routed_norm.weight" in t else None
                 L["exps"] = [t[f"{p}.ffn_{n}_exps.weight"] for n in ("gate", "up", "down")]
                 L["sh"] = [opt(f"{p}.ffn_{n}_shexp.weight") for n in ("gate", "up", "down")]

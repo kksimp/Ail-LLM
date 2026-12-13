@@ -1,0 +1,354 @@
+# Hy4-Flash (`hy_v4_flash`) as llama.cpp's graph runs it
+# (src/models/hy-v4-flash.cpp): Hy4's independent streams and latent
+# attention (g5n.ail, iHC; dsa.ail `dsa_att`), with window layers, a pool
+# indexer, n-gram memory (Engram) and experts in a latent width.
+#
+# - Window layers (`attention.sliding_window_pattern`) read the last
+#   `sliding_window` positions and turn by `rope.freq_base_swa`.
+# - Full layers past `top_k` positions read the pools their indexer picks.
+#   Each position's indexer key `rms(indexer.attn_k h) k_norm` gives a value
+#   and a gate (`indexer_compressor_value`, `_gate` of the key, kept in the
+#   cache's precision); a complete pool's key is, feature by feature, the
+#   softmax over its members of gate plus `indexer_compressor_ape[member]`
+#   times their values, RMS-normed by `indexer_compressor_norm` and turned
+#   (its last `rope.dimension_count` features, in pairs) at the pool's first
+#   position. The `top_k / kpool - 1` (`kpool_select_tail`) best complete
+#   pools by `sum_h relu(iq_h . key) iw_h` and the positions of the pool
+#   still filling are what attention reads; all positions while no more
+#   pools than that are complete.
+# - Engram, before the attention of each `ple.layers` layer: the token and
+#   the `ple.ngram_size - 1` before it (through `engram.token_map`, the pad
+#   id before the first) hash, n-gram by n-gram, to `heads_per_ngram` rows
+#   each of `per_layer_token_embd` (`rolling ^= tok * multiplier`, row
+#   `rolling % size + offset`, in 64-bit unsigned numbers); each row
+#   RMS-normed (epsilon 2^-23) times its `engram_lookup_norm`; `engram_kv`
+#   of them plus `engram_kv_b` gives a key per stream and a value; stream `i`
+#   adds `rms(value) pre_gamma * (sigmoid(sign(d) sqrt(max(|d|, 1e-6))) +
+#   hc_scale_i)`, `d = sum(rms(stream_i) rms(key_i) gate_i) / sqrt(dim)`.
+#   Nothing where the token maps to no id.
+# - The MLP's output is RMS-normed by `post_ffw_norm`; the experts run in
+#   the latent width (`Moe.lat`), the shared expert at full width
+#   (`Moe.lat_sh`).
+#
+# Each layer with an indexer or Engram keeps a row a position in
+# `Cache.conv` (`hy4f_row`): value, gate, the pooled key in a pool's last
+# row, then the token. A token runs alone (`hy4f_step`).
+
+## Engram's epsilon, 2^-23.
+HY4F_EEPS := 0.00000011920928955078125
+
+## A full layer's pool indexer.
+pub struct Hy4fIx
+    k QLin
+    kn List[float]
+    qb QLin
+    proj QLin
+    pv QLin
+    pg QLin
+    ## `kpool` rows of the indexer's width.
+    ape List[float]
+    pn List[float]
+
+## A layer's Engram; `e` its place in `ple.layers`.
+pub struct Hy4fEn
+    e int
+    kv QLin
+    kvb List[float]
+    gate List[float]
+    lnorm List[float]
+    gamma List[float]
+    hsc List[float]
+
+pub struct Hy4fLayer
+    ix Hy4fIx?
+    en Hy4fEn?
+
+pub struct Hy4f
+    layers List[Hy4fLayer]
+    top_k int
+    nih int
+    idim int
+    rot int
+    kpool int
+    tail bool
+    ## Engram's numbers: n-gram size, rows an n-gram, each `ple.layers`
+    ## entry's multipliers, each row's offset and size, the token map and
+    ## its pad id, the rows' table and width.
+    ngram int = 0
+    nhpg int = 0
+    mult List[u64] = []
+    offs List[int] = []
+    sizes List[int] = []
+    tmap List[int] = []
+    pad int = 0
+    tab QLin? = none
+    ehd int = 0
+
+## The numbers a position of a layer's row in `Cache.conv`.
+fn hy4f_row(hf Hy4f) int
+    3 * hf.idim + 1
+
+## Feeds token `tok` at position `c.pos` through Hy4-Flash and returns what
+## the output norm reads of the streams.
+fn hy4f_step(m Model, g5 G5, hf Hy4f, mut c Cache, tok int) List[float]
+    pos := c.pos
+    cfg := m.cfg
+    eps := cfg.eps
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    e := embed_row(m, tok)
+    mut xs := [e for _s in 0..g5.hc]
+    w := hy4f_row(hf)
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        gl := g5.layers[li]
+        hl := hf.layers[li]
+        hc := c.conv[li]
+        if hl.ix != none or hl.en != none
+            hc.v.extend([0.0 for _i in 0..w - 1])
+            hc.v.push(tok.to_float())
+        if en := hl.en
+            xs = hy4f_engram(m, hf, en, xs, hc.v, pos)
+        cur, post, mix := g5_pre(m, g5, gl.afn, gl.ab, gl.asc, xs)
+        h := rms(cur, l.ln1, eps)
+        mut sel := List[int]()
+        if ix := hl.ix
+            if not l.swa
+                lc, ls := layer_rot(m, l, pos, cs, sn)
+                sel = hy4f_pick(m, hf, ix, l, h, hc, c.f16, pos, lc, ls)
+        a := dsa_att(m, m.dsa, l, h, mut c.kv[li], hc, c.f16, pos, cs, sn, mut sel, li)
+        xs = g5_post(a, xs, post, mix)
+        cur2, post2, mix2 := g5_pre(m, g5, gl.ffn, gl.fb, gl.fsc, xs)
+        mut f := mlp_one(m, l, rms(cur2, l.ln2, eps), cur2)
+        post_norm_in(m, mut f, l.post2)
+        xs = g5_post(f, xs, post2, mix2)
+    c.pos += 1
+    g5_out(m, g5, xs)
+
+## Fills position `pos`'s value and gate in `hc` (its row added), the pool's
+## key where `pos` completes one, and returns the positions attention reads
+## (empty for all); `cs`, `sn` the layer's rotation at `pos`.
+fn hy4f_pick(
+    m Model,
+    hf Hy4f,
+    ix Hy4fIx,
+    l Layer,
+    h List[float],
+    hc ref ConvHist,
+    f16 bool,
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[int]
+    eps := m.cfg.eps
+    w := hf.idim
+    rw := hy4f_row(hf)
+    ik := rms(matvec(m.d, ix.k, m.bf, h), ix.kn, eps)
+    vg := matvecs(m.d, [ix.pv, ix.pg], m.bf, ik)
+    vs := if f16 then f16_vals(vg[0], 0, w) else vg[0]
+    gs := if f16 then f16_vals(vg[1], 0, w) else vg[1]
+    at := pos * rw
+    for f in 0..w
+        hc.v[at + f] = vs[f]
+        hc.v[at + w + f] = gs[f]
+    kp := hf.kpool
+    if (pos + 1) % kp == 0
+        p0 := pos + 1 - kp
+        mut pooled := List[float]()
+        for f in 0..w
+            pr := softmax_of([hc.v[(p0 + j) * rw + w + f] + ix.ape[f + j * w] for j in 0..kp])
+            mut s := 0.0
+            for j in 0..kp
+                s += pr[j] * hc.v[(p0 + j) * rw + f]
+            pooled.push(s)
+        mut key := rms(pooled, ix.pn, eps)
+        inv := if l.swa and not m.inv_swa.is_empty() then m.inv_swa else m.inv_freq
+        p := p0.to_float()
+        rope_pairs(
+            mut key,
+            1,
+            w,
+            hf.rot,
+            [(p * f).cos() for f in inv],
+            [(p * f).sin() for f in inv],
+            w - hf.rot,
+        )
+        for f in 0..w
+            hc.v[at + 2 * w + f] = key[f]
+    group := pos / kp
+    ntop := hf.top_k / kp - (if hf.tail then 1 else 0)
+    if group <= ntop
+        return []
+    mut keys := List[float]()
+    for j in 0..group
+        k0 := (j * kp + kp - 1) * rw + 2 * w
+        keys.extend(hc.v[k0..k0 + w])
+    a := l.mla else unreachable("hy_v4_flash: attention without a latent")
+    qr := rms(matvec(m.d, a.q[0], m.bf, h), a.q_norm, eps)
+    mut iq := matvec(m.d, ix.qb, m.bf, qr)
+    rope_pairs(mut iq, hf.nih, w, hf.rot, cs, sn, w - hf.rot)
+    s := 1.0 / (hf.nih * w).to_float().sqrt()
+    iw := [x * s for x in matvec(m.d, ix.proj, m.bf, h)]
+    sc := [dsa_score(iq, iw, keys, j * w, w) par for j in 0..group]
+    mut out := List[int]()
+    for j in top_of(sc, ntop)
+        for t in j * kp..(j + 1) * kp
+            out.push(t)
+    for t in group * kp..pos + 1
+        out.push(t)
+    out
+
+## Token `t`'s Engram id (`engram.token_map`), -1 for none.
+fn hy4f_cid(hf Hy4f, t int) int
+    if t >= 0 and t < hf.tmap.len() then hf.tmap[t] else -1
+
+## The streams `xs` after Engram `en` of the token at `pos` (the tokens in
+## the layer's rows `rows`).
+fn hy4f_engram(
+    m Model,
+    hf Hy4f,
+    en Hy4fEn,
+    xs List[List[float]],
+    rows List[float],
+    pos int,
+) List[List[float]]
+    rw := hy4f_row(hf)
+    ng := hf.ngram
+    c0 := hy4f_cid(hf, rows[pos * rw + rw - 1].to_int())
+    if c0 < 0
+        return xs
+    mut toks := [c0]
+    for s in 1..ng
+        cs := if pos - s >= 0 then hy4f_cid(hf, rows[(pos - s) * rw + rw - 1].to_int()) else -1
+        toks.push(if cs < 0 then hf.pad else cs)
+    nh := hf.nhpg
+    nc := (ng - 1) * nh
+    mb := en.e * ng
+    cb := en.e * nc
+    mut rolling := toks[0].to_u64().wrapping_mul(hf.mult[mb])
+    tab := hf.tab else unreachable("hy_v4_flash: Engram without its table")
+    ehd := hf.ehd
+    mut cat := List[float]()
+    for o in 1..ng
+        rolling = rolling ^ toks[o].to_u64().wrapping_mul(hf.mult[mb + o])
+        for hh in 0..nh
+            col := (o - 1) * nh + hh
+            r := (rolling % hf.sizes[cb + col].to_u64()).to_int() + hf.offs[cb + col]
+            j := col
+            cat.extend(rms(
+                dequant_row(m.d, tab, m.bf, r),
+                en.lnorm[j * ehd..(j + 1) * ehd],
+                HY4F_EEPS,
+            ))
+    dim := m.cfg.dim
+    hcn := xs.len()
+    kv0 := matvec(m.d, en.kv, m.bf, cat)
+    kv := [kv0[i] + en.kvb[i] for i in 0..kv0.len()]
+    sig := rms(kv[hcn * dim..(hcn + 1) * dim], en.gamma, HY4F_EEPS)
+    rd := 1.0 / dim.to_float().sqrt()
+    mut out := List[List[float]]()
+    for hh in 0..hcn
+        xn := rms_plain(xs[hh], HY4F_EEPS)
+        kn := rms_plain(kv[hh * dim..(hh + 1) * dim], HY4F_EEPS)
+        mut dd := 0.0
+        for i in 0..dim
+            dd += xn[i] * kn[i] * en.gate[hh * dim + i]
+        dd *= rd
+        mag := dd.abs().max(0.000001).sqrt()
+        gt := sigmoid(if dd < 0.0 then -mag else mag)
+        x := xs[hh]
+        out.push([x[i] + sig[i] * (gt + en.hsc[hh * dim + i]) for i in 0..dim])
+    out
+
+## The numbers of the metadata array `key` of 64-bit unsigned numbers.
+fn hy4f_u64s(d bytes, g Gguf, key str) List[u64] ! Fail
+    v := g.meta.get(key) else return Fail(msg: "the GGUF metadata has no {key}")
+    if v.ty != GGUF_ARR or (v.ety != 10 and v.ety != 11)
+        return Fail(msg: "{key}: not an array of 64-bit integers")
+    [d.u64_le(v.off + 8 * i) for i in 0..v.n]
+
+## The integers of the metadata array `key`, empty where the file has none.
+fn hy4f_ints(d bytes, g Gguf, key str) List[int] ! Fail
+    v := g.meta.get(key) else return List[int]()
+    gguf_ints(d, v)?
+
+## Hy4-Flash's indexers and Engram, layer by layer, and their numbers.
+fn gload_hy4f(d bytes, g Gguf, arch str, n_layers int) Hy4f ! Fail
+    kp := meta_int(g, "{arch}.attention.indexer.kpool")?
+    if kp < 1
+        return Fail(msg: "{arch}.attention.indexer.kpool: {kp}, expected 1 or more")
+    tail := if v := g.meta.get("{arch}.attention.indexer.kpool_select_tail") then v.i
+        != 0 else false
+    el := hy4f_ints(d, g, "{arch}.ple.layers")?
+    mut ls := List[Hy4fLayer]()
+    for i in 0..n_layers
+        ls.push(Hy4fLayer(ix: hy4f_ix(d, g, "blk.{i}")?, en: hy4f_en(d, g, "blk.{i}", el, i)?))
+    mut hf := Hy4f(
+        layers: ls,
+        top_k: meta_int(g, "{arch}.attention.indexer.top_k")?,
+        nih: meta_int(g, "{arch}.attention.indexer.head_count")?,
+        idim: meta_int(g, "{arch}.attention.indexer.key_length")?,
+        rot: meta_int(g, "{arch}.rope.dimension_count")?,
+        kpool: kp,
+        tail: tail,
+    )
+    if hf.rot > hf.idim or hf.rot % 2 != 0
+        return Fail(msg: "{arch}: an indexer rotation of {hf.rot} of {hf.idim} features")
+    if el.is_empty()
+        return hf
+    hf.ngram = meta_int(g, "{arch}.ple.ngram_size")?
+    hf.nhpg = meta_int(g, "{arch}.ple.heads_per_ngram")?
+    hf.mult = hy4f_u64s(d, g, "{arch}.ple.layer_multipliers")?
+    hf.offs = hy4f_ints(d, g, "{arch}.ple.head_offsets")?
+    hf.sizes = hy4f_ints(d, g, "{arch}.ple.head_vocab_sizes")?
+    hf.tmap = hy4f_ints(d, g, "{arch}.engram.token_map")?
+    nc := (hf.ngram - 1) * hf.nhpg
+    if hf.ngram < 2
+        or hf.mult.len() < el.len() * hf.ngram
+        or hf.offs.len() < el.len() * nc
+        or hf.sizes.len() < el.len() * nc
+        return Fail(msg: "{arch}: Engram's multipliers, offsets or sizes are short of {el.len()} layers")
+    pid := meta_int(g, "{arch}.engram.pad_token_id")?
+    hf.pad = hy4f_cid(hf, pid)
+    tab := glin(d, g, "per_layer_token_embd")?
+    hf.ehd = tab.cols
+    hf.tab = tab
+    hf
+
+## Layer prefix `p`'s pool indexer; none where it has none.
+fn hy4f_ix(d bytes, g Gguf, p str) Hy4fIx? ! Fail
+    if not g.tensors.contains("{p}.indexer_compressor_value.weight")
+        return none
+    Hy4fIx(
+        k: glin(d, g, "{p}.indexer.attn_k")?,
+        kn: gvec(d, g, "{p}.indexer.k_norm.weight")?,
+        qb: glin(d, g, "{p}.indexer.attn_q_b")?,
+        proj: glin(d, g, "{p}.indexer.proj")?,
+        pv: glin(d, g, "{p}.indexer_compressor_value")?,
+        pg: glin(d, g, "{p}.indexer_compressor_gate")?,
+        ape: gvec(d, g, "{p}.indexer_compressor_ape.weight")?,
+        pn: gvec(d, g, "{p}.indexer_compressor_norm.weight")?,
+    )
+
+## Layer `i`'s (prefix `p`) Engram where `ple.layers` (`el`) names it.
+fn hy4f_en(d bytes, g Gguf, p str, el List[int], i int) Hy4fEn? ! Fail
+    for e in 0..el.len()
+        if el[e] == i
+            return Hy4fEn(
+                e: e,
+                kv: glin(d, g, "{p}.engram_kv")?,
+                kvb: gvec(d, g, "{p}.engram_kv_b.weight")?,
+                gate: gvec(d, g, "{p}.engram_gate.weight")?,
+                lnorm: gvec(d, g, "{p}.engram_lookup_norm.weight")?,
+                gamma: gvec(d, g, "{p}.engram_pre_gamma.weight")?,
+                hsc: gvec(d, g, "{p}.engram_hc_scale.weight")?,
+            )
+    none
+
+## The sparse attention `dsa_att` reads for Hy4-Flash: no indexer of its
+## own, every pick handed to it (`top_k` 0).
+fn hy4f_dsa(hf Hy4f, n_layers int) Dsa
+    mut ls := List[DsaLayer?]()
+    for _i in 0..n_layers
+        ls.push(none)
+    Dsa(top_k: 0, nih: hf.nih, idim: hf.idim, eps: 0.0, layers: ls)

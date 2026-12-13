@@ -19,9 +19,9 @@ from ref import Model
 import ssm_ref
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4",
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4", 26: "I32",
          16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 21: "IQ3_S", 22: "IQ2_S", 29: "IQ1_M"}
-BLOCK = {"MXFP4": (32, 17), "IQ4_NL": (32, 18), "IQ4_XS": (256, 136), "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
+BLOCK = {"I32": (1, 4), "MXFP4": (32, 17), "IQ4_NL": (32, 18), "IQ4_XS": (256, 136), "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
          "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176), "TQ1_0": (256, 54), "TQ2_0": (256, 66),
          "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74), "IQ2_S": (256, 82), "IQ3_XXS": (256, 98), "IQ3_S": (256, 110), "IQ1_S": (256, 50), "IQ1_M": (256, 56)}
 
@@ -60,6 +60,12 @@ def read_gguf(path):
                 if key[0] == "tokenizer.ggml.tokens":
                     meta["tokenizer.ggml.eot_texts"] = found
                 return None
+            if n > 4096 and key[0].endswith(".engram.token_map"):
+                # Engram's token map (hy4f_ref.py): one entry a token.
+                size = struct.calcsize("<" + SCALAR[et])
+                out = np.frombuffer(bytes(data[at[0]:at[0] + n * size]), dtype="<" + SCALAR[et]).tolist()
+                at[0] += n * size
+                return out
             if n > 4096:
                 size = struct.calcsize("<" + SCALAR[et])
                 if key[0] == "tokenizer.ggml.token_type" and "tokenizer.ggml.eot_texts" in meta:
@@ -528,7 +534,7 @@ class GModel(Model):
             raw = 0.0 if arch == "glm-dsa" else g("rope.scaling.yarn_log_multiplier", 0.0)  # GLM 5 reads none
             if raw and arch == "deepseek2":
                 ms = 1.0
-            elif raw and arch in ("mistral4", "deepseek32"):
+            elif raw and arch in ("mistral4", "deepseek32", "xing4_0"):
                 # DeepSeek 2's loader (the key over 0.1), the generic attention factor.
                 ms = (1.0 + 0.1 * np.log(factor)) / (1.0 + 0.1 * (raw / 0.1) * np.log(factor))
             elif raw:
@@ -761,7 +767,7 @@ class GModel(Model):
                 # The rotation's magnitude times 1 + 0.1 log_mul ln(factor) (llama.cpp's
                 # deepseek2 graph: attn_factor_org times it).
                 lm = 0.0 if arch == "glm-dsa" else g("rope.scaling.yarn_log_multiplier", 0.0)
-                msc = (self.mscale if arch in ("deepseek2", "deepseek32", "glm-dsa", "mistral4") else msc) * (1.0 + 0.1 * (lm / 0.1) * np.log(factor))
+                msc = (self.mscale if arch in ("deepseek2", "deepseek32", "glm-dsa", "mistral4", "xing4_0") else msc) * (1.0 + 0.1 * (lm / 0.1) * np.log(factor))
             if not g("attention.scale", 0.0) and arch != "minicpm3":
                 self.scale = msc * msc / np.sqrt(g("attention.key_length_mla") if absorbed else self.hd)
             if arch == "mistral-large4":
@@ -1260,8 +1266,119 @@ class GModel(Model):
             G["S"][hh] = S
             o = S @ q / np.sqrt(hv)
             zz = z[hh * hv:(hh + 1) * hv]
-            out[hh] = self.rms(o, G["norm"]) * (1.0 / (1.0 + np.exp(-zz)) if kda else zz / (1.0 + np.exp(-zz)))
+            out[hh] = self.rms(o, G["norm"]) * (1.0 / (1.0 + np.exp(-zz)) if kda or G.get("sig") else zz / (1.0 + np.exp(-zz)))
         return G["out"] @ out.reshape(-1)
+
+    def attn_block(self, i, L, h, pos):
+        """Layer i's attention of normed input h at pos (its output projection's result)."""
+        nh, nkv = L["nh"], L["nkv"]
+        clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
+        if L["mla"] is not None:
+            q, k, v = self.mla_qkv(L["mla"], h)
+        else:
+            q = clip(L["q_proj"] @ h + L["q_proj.b"])
+            if L["qgate"]:
+                # Qwen3-Next: each head's query rows, then its gate's.
+                qg = q.reshape(nh, 2, self.hd)
+                q, qgate = qg[:, 0].reshape(-1), qg[:, 1].reshape(-1)
+            k = clip(L["k_proj"] @ h + L["k_proj.b"])
+            hv = h if L["vres"] is None else self.x0 + (h - self.x0) * L["vres"]
+            v = clip(L["v_proj"] @ hv + L["v_proj.b"]).reshape(nkv, -1)
+        q = q.reshape(nh, self.hd) if self.qk_after else q
+        k = k.reshape(nkv, self.hd) if self.qk_after else k
+        inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
+        ms = 1.0 if (self.swa[i] and self.swa_plain) else None
+        if self.qk_after and self.rope_on[i]:
+            q = self.rope_at(q, pos, inv, ms)
+            k = self.rope_at(k, pos, inv, ms)
+        if self.chameleon and L["qn"] is not None:
+            # Chameleon: a LayerNorm a head, its own weight and bias, at torch's 1e-5.
+            ln = lambda r, w, b: (r - r.mean()) / np.sqrt(np.var(r) + 1e-5) * w + (0.0 if b is None else b)
+            qw, kw = L["qn"].reshape(nh, self.hd), L["kn"].reshape(nkv, self.hd)
+            qb = None if L["qnb"] is None else L["qnb"].reshape(nh, self.hd)
+            kb = None if L["knb"] is None else L["knb"].reshape(nkv, self.hd)
+            q = np.stack([ln(r, qw[j], None if qb is None else qb[j]) for j, r in enumerate(q.reshape(nh, self.hd))])
+            k = np.stack([ln(r, kw[j], None if kb is None else kb[j]) for j, r in enumerate(k.reshape(nkv, self.hd))])
+        else:
+            q = self.qk_norm(q.reshape(-1), L["qn"], nh)
+            k = None if k is None else self.qk_norm(k.reshape(-1), L["kn"], nkv)
+        if not self.qk_after and self.rope_on[i]:
+            q = self.rope_at(q, pos, inv, ms)
+            k = None if k is None else self.rope_at(k, pos, inv, ms)
+        M = L["mla"]
+        if M is not None and M.get("ss") is not None:
+            # Mistral Large 4's SSMax: each query head times ss ln(pos + 1) + sb.
+            q = q * (M["ss"] * np.log(pos + 1.0) + M["sb"])[:, None]
+        if self.l4 and self.rope_on[i] and self.l4_kq_norm:
+            # Llama 4: the rotated heads RMS-normed without a weight.
+            q = np.stack([self.rms(r, 1.0) for r in q.reshape(self.n_heads, self.hd)])
+            k = np.stack([self.rms(r, 1.0) for r in k.reshape(self.n_kv, self.hd)])
+        if self.beam and not self.swa[i]:
+            ts, tl = self.beam_temp
+            q = q * (1.0 + (pos + 1.0) / tl) ** ts
+        if self.l4 and self.l4_chunk and not self.rope_on[i]:
+            # Llama 4's temperature on the layers that do not rotate.
+            q = q * (np.log(np.floor((pos + 1.0) / 8192.0) + 1.0) * 0.1 + 1.0)
+        src = i if M is None else M.get("src", i)
+        if k is not None:
+            self.k[i].append(k)
+            self.v[i].append(v)
+        K = np.stack(self.k[src])
+        V = np.stack(self.v[src])
+        start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
+        if getattr(self, "dsa", None) and L["mla"] is not None and not self.swa[i]:
+            sel = self.dsa_pick(L["mla"], h, pos, inv, self.rope_on[i])
+            if sel is not None:
+                K, V = K[sel], V[sel]
+        if self.swa[i] and self.l4:
+            start = pos // self.swa[i] * self.swa[i]  # Llama 4's chunks
+        rep = nh // nkv
+        out = np.empty((nh, V.shape[2]))
+        for hh in range(nh):
+            kv = hh // rep
+            sc = K[start:, kv, :] @ q[hh] * (self.scale if M is None or "sc" not in M else M["sc"])
+            if self.alibi:
+                sc = sc + self.slope(hh) * (np.arange(start, pos + 1) - pos)
+            if self.att_cap:
+                sc = self.att_cap * np.tanh(sc / self.att_cap)
+            mx = sc.max() if L["sinks"] is None else max(sc.max(), L["sinks"][hh])
+            sc = np.exp(sc - mx)
+            tot = sc.sum() + (0.0 if L["sinks"] is None else np.exp(L["sinks"][hh] - mx))
+            sc /= tot
+            out[hh] = sc @ V[start:, kv, :]
+        if L["mla"] is not None and "v_b" in L["mla"]:
+            M = L["mla"]
+            out = np.stack([M["v_b"][hh] @ out[hh, :M["rank"]] for hh in range(nh)])
+        elif L["mla"] is not None:
+            out = out[:, :L["mla"]["vd"]]
+        if L["qgate"]:
+            out = out * (1.0 / (1.0 + np.exp(-qgate.reshape(nh, self.hd))))
+        if self.spark:
+            # Muse Spark: each head RMS-normed without a weight.
+            out = np.stack([self.rms(r, 1.0) for r in out])
+        att = out.reshape(-1) * self.v_scale
+        if L["sub1"] is not None:
+            att = self.rms(att, L["sub1"])
+        if L["att_gate"] is not None:
+            # AFMoE / MiniCPM 5 MoE: the output times the sigmoid of a gate of the input;
+            # one gate a head (LFM3, Spark-X 2.5) multiplies all of its head's features.
+            gt = L["att_gate"] @ h
+            if L["att_gate_b"] is not None:
+                gt = gt + np.repeat(L["att_gate_b"], self.hd)  # Beam's bias, one a head
+            gt = np.repeat(gt, len(att) // len(gt))
+            if self.softplus_gate:
+                att = att * np.where(gt > 20.0, gt, np.log1p(np.exp(np.minimum(gt, 20.0))))  # softplus
+            else:
+                att = att / (1.0 + np.exp(-gt))
+        o = L["o_proj"] @ att + L["o_proj.b"]
+        if L["ssm"] is not None:
+            # Falcon-H1: the mixer beside the attention, on the same input.
+            o = o + ssm_ref.forward(L["ssm"], self.ss[i], h, self.eps)
+        if L["post1"] is not None:
+            o = self.post_rms(o, L["post1"])
+        if self.spark:
+            o = o / np.sqrt(np.mean(o * o) + self.post_eps)
+        return o
 
     def step(self, tok, pos):
         x = self.embed[tok].astype(np.float64) * self.emb_scale
@@ -1286,113 +1403,7 @@ class GModel(Model):
                 if L["post1"] is not None:
                     o = self.rms(o, L["post1"])  # LFM3's sandwich norms around the convolutions too
             else:
-                nh, nkv = L["nh"], L["nkv"]
-                clip = (lambda y: np.clip(y, -self.clamp, self.clamp)) if self.clamp else (lambda y: y)
-                if L["mla"] is not None:
-                    q, k, v = self.mla_qkv(L["mla"], h)
-                else:
-                    q = clip(L["q_proj"] @ h + L["q_proj.b"])
-                    if L["qgate"]:
-                        # Qwen3-Next: each head's query rows, then its gate's.
-                        qg = q.reshape(nh, 2, self.hd)
-                        q, qgate = qg[:, 0].reshape(-1), qg[:, 1].reshape(-1)
-                    k = clip(L["k_proj"] @ h + L["k_proj.b"])
-                    hv = h if L["vres"] is None else self.x0 + (h - self.x0) * L["vres"]
-                    v = clip(L["v_proj"] @ hv + L["v_proj.b"]).reshape(nkv, -1)
-                q = q.reshape(nh, self.hd) if self.qk_after else q
-                k = k.reshape(nkv, self.hd) if self.qk_after else k
-                inv = self.inv_swa if (self.swa[i] and self.inv_swa is not None) else self.inv
-                ms = 1.0 if (self.swa[i] and self.swa_plain) else None
-                if self.qk_after and self.rope_on[i]:
-                    q = self.rope_at(q, pos, inv, ms)
-                    k = self.rope_at(k, pos, inv, ms)
-                if self.chameleon and L["qn"] is not None:
-                    # Chameleon: a LayerNorm a head, its own weight and bias, at torch's 1e-5.
-                    ln = lambda r, w, b: (r - r.mean()) / np.sqrt(np.var(r) + 1e-5) * w + (0.0 if b is None else b)
-                    qw, kw = L["qn"].reshape(nh, self.hd), L["kn"].reshape(nkv, self.hd)
-                    qb = None if L["qnb"] is None else L["qnb"].reshape(nh, self.hd)
-                    kb = None if L["knb"] is None else L["knb"].reshape(nkv, self.hd)
-                    q = np.stack([ln(r, qw[j], None if qb is None else qb[j]) for j, r in enumerate(q.reshape(nh, self.hd))])
-                    k = np.stack([ln(r, kw[j], None if kb is None else kb[j]) for j, r in enumerate(k.reshape(nkv, self.hd))])
-                else:
-                    q = self.qk_norm(q.reshape(-1), L["qn"], nh)
-                    k = None if k is None else self.qk_norm(k.reshape(-1), L["kn"], nkv)
-                if not self.qk_after and self.rope_on[i]:
-                    q = self.rope_at(q, pos, inv, ms)
-                    k = None if k is None else self.rope_at(k, pos, inv, ms)
-                M = L["mla"]
-                if M is not None and M.get("ss") is not None:
-                    # Mistral Large 4's SSMax: each query head times ss ln(pos + 1) + sb.
-                    q = q * (M["ss"] * np.log(pos + 1.0) + M["sb"])[:, None]
-                if self.l4 and self.rope_on[i] and self.l4_kq_norm:
-                    # Llama 4: the rotated heads RMS-normed without a weight.
-                    q = np.stack([self.rms(r, 1.0) for r in q.reshape(self.n_heads, self.hd)])
-                    k = np.stack([self.rms(r, 1.0) for r in k.reshape(self.n_kv, self.hd)])
-                if self.beam and not self.swa[i]:
-                    ts, tl = self.beam_temp
-                    q = q * (1.0 + (pos + 1.0) / tl) ** ts
-                if self.l4 and self.l4_chunk and not self.rope_on[i]:
-                    # Llama 4's temperature on the layers that do not rotate.
-                    q = q * (np.log(np.floor((pos + 1.0) / 8192.0) + 1.0) * 0.1 + 1.0)
-                src = i if M is None else M.get("src", i)
-                if k is not None:
-                    self.k[i].append(k)
-                    self.v[i].append(v)
-                K = np.stack(self.k[src])
-                V = np.stack(self.v[src])
-                start = max(0, pos + 1 - self.swa[i]) if self.swa[i] else 0
-                if getattr(self, "dsa", None) and L["mla"] is not None and not self.swa[i]:
-                    sel = self.dsa_pick(L["mla"], h, pos, inv, self.rope_on[i])
-                    if sel is not None:
-                        K, V = K[sel], V[sel]
-                if self.swa[i] and self.l4:
-                    start = pos // self.swa[i] * self.swa[i]  # Llama 4's chunks
-                rep = nh // nkv
-                out = np.empty((nh, V.shape[2]))
-                for hh in range(nh):
-                    kv = hh // rep
-                    sc = K[start:, kv, :] @ q[hh] * (self.scale if M is None or "sc" not in M else M["sc"])
-                    if self.alibi:
-                        sc = sc + self.slope(hh) * (np.arange(start, pos + 1) - pos)
-                    if self.att_cap:
-                        sc = self.att_cap * np.tanh(sc / self.att_cap)
-                    mx = sc.max() if L["sinks"] is None else max(sc.max(), L["sinks"][hh])
-                    sc = np.exp(sc - mx)
-                    tot = sc.sum() + (0.0 if L["sinks"] is None else np.exp(L["sinks"][hh] - mx))
-                    sc /= tot
-                    out[hh] = sc @ V[start:, kv, :]
-                if L["mla"] is not None and "v_b" in L["mla"]:
-                    M = L["mla"]
-                    out = np.stack([M["v_b"][hh] @ out[hh, :M["rank"]] for hh in range(nh)])
-                elif L["mla"] is not None:
-                    out = out[:, :L["mla"]["vd"]]
-                if L["qgate"]:
-                    out = out * (1.0 / (1.0 + np.exp(-qgate.reshape(nh, self.hd))))
-                if self.spark:
-                    # Muse Spark: each head RMS-normed without a weight.
-                    out = np.stack([self.rms(r, 1.0) for r in out])
-                att = out.reshape(-1) * self.v_scale
-                if L["sub1"] is not None:
-                    att = self.rms(att, L["sub1"])
-                if L["att_gate"] is not None:
-                    # AFMoE / MiniCPM 5 MoE: the output times the sigmoid of a gate of the input;
-                    # one gate a head (LFM3, Spark-X 2.5) multiplies all of its head's features.
-                    gt = L["att_gate"] @ h
-                    if L["att_gate_b"] is not None:
-                        gt = gt + np.repeat(L["att_gate_b"], self.hd)  # Beam's bias, one a head
-                    gt = np.repeat(gt, len(att) // len(gt))
-                    if self.softplus_gate:
-                        att = att * np.where(gt > 20.0, gt, np.log1p(np.exp(np.minimum(gt, 20.0))))  # softplus
-                    else:
-                        att = att / (1.0 + np.exp(-gt))
-                o = L["o_proj"] @ att + L["o_proj.b"]
-                if L["ssm"] is not None:
-                    # Falcon-H1: the mixer beside the attention, on the same input.
-                    o = o + ssm_ref.forward(L["ssm"], self.ss[i], h, self.eps)
-                if L["post1"] is not None:
-                    o = self.post_rms(o, L["post1"])
-                if self.spark:
-                    o = o / np.sqrt(np.mean(o * o) + self.post_eps)
+                o = self.attn_block(i, L, h, pos)
             if self.parallel:
                 h2 = h if L["ln2"] is None else self.norm(x, L["ln2"], L["ln2b"])
                 x = x + (o + self.mlp(L, h2))
@@ -1474,6 +1485,27 @@ def main():
     elif arch == "minimax-m3":
         from mm3_ref import Mm3Model
         m = Mm3Model(path)
+    elif arch == "deepseek4":
+        from ds4_ref import Ds4Model
+        m = Ds4Model(path)
+    elif arch == "deepseek41":
+        from ds41_ref import Ds41Model
+        m = Ds41Model(path)
+    elif arch == "graniteswitch":
+        from gsw_ref import GswModel
+        m = GswModel(path)
+    elif arch == "raon1":
+        from raon_ref import RaonModel
+        m = RaonModel(path)
+    elif arch == "xing4_0":
+        from xing_ref import XingModel
+        m = XingModel(path)
+    elif arch == "qwen4exp":
+        from q4x_ref import Q4xModel
+        m = Q4xModel(path)
+    elif arch == "hy_v4_flash":
+        from hy4f_ref import Hy4fModel
+        m = Hy4fModel(path)
     elif arch == "minimax-01":
         from mm01_ref import Mm01Model
         m = Mm01Model(path)

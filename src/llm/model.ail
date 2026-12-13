@@ -203,6 +203,10 @@ struct Layer
     ## Each query head's rows are its query then a gate whose sigmoid
     ## multiplies its attention output (Qwen3-Next, `split_qgate`).
     qgate bool = false
+    ## A layer of attention alone (`LONE_ATT`) or of an MLP alone
+    ## (`LONE_MLP`), each read through the one norm into the residual
+    ## (lone.ail, Nemotron-H); 0 for a layer of both.
+    lone int = 0
 
 ## The plain MLP's activations (`Config.act_plain`): llama.cpp's `ggml_gelu`
 ## and the square of ReLU.
@@ -261,6 +265,9 @@ pub struct Model
     ## What passes of a few tokens cost on this machine, timed while drafting
     ## and kept across generations (spec.ail).
     pub costs ref PassCosts
+    ## The hidden states an EAGLE-3 helper reads (eagle3.ail), kept as the
+    ## tokens go through; no layers for none.
+    pub taps ref Taps
     ## The head on the GPU (`use_gpu_head`, `--gpu-head`), else `none`.
     pub ghead GHead?
     ## The head on the GPU through AIL's own kernels (`use_gpu_head`, `--gpu-head
@@ -335,6 +342,14 @@ pub struct Model
     mm01 Mm01? = none
     ## MiniMax-M3's sparse attention indexers (mm3.ail), else `none`.
     mm3 Mm3? = none
+    ## DeepSeek V4's attention and streams (ds4.ail), else `none`.
+    ds4 Ds4? = none
+    ## DeepSeek V4.1's (ds41.ail), else `none`.
+    ds41 Ds41? = none
+    ## Qwen4-Exp's (q4x.ail), else `none`.
+    q4x Q4x? = none
+    ## Granite Switch's adapters (gsw.ail), else `none`.
+    gsw Gsw? = none
     ## RWKV's layers (rwkv.ail) in place of `layers`, which then only show
     ## its matrices to the options; `none` for other models.
     rwkv Rwkv? = none
@@ -387,6 +402,9 @@ pub struct KvBlock
 pub struct Cache
     kv List[List[ref KvBlock]]
     w int
+    ## Each layer's width where they differ (Gemma 4's window and global
+    ## layers), else empty and every layer's is `w` (`layer_w`).
+    ws List[int] = []
     pub pos int
     ## Keys and values are half precision (`Model.kv_f16`).
     pub f16 bool
@@ -434,6 +452,7 @@ pub fn new_cache(m Model) Cache
             for _a in 0..(if m.cfg.kv_slots > 0 then m.cfg.kv_slots else m.cfg.n_layers)
         ],
         w: m.cfg.n_kv * m.cfg.hd,
+        ws: kv_widths(m),
         pos: 0,
         f16: m.kv_f16,
         i8: m.kv_i8,
@@ -447,6 +466,19 @@ pub fn new_cache(m Model) Cache
         gdn: gdn_states(m),
         la: mm01_states(m),
     )
+
+## Each layer's keys a position where the layers differ (Gemma 4), else
+## empty.
+fn kv_widths(m Model) List[int]
+    if g := m.g4
+        ws := [m.cfg.n_kv * l.hd for l in g.layers]
+        if ws.any(|w| w != ws[0])
+            return ws
+    List[int]()
+
+## The keys a position of layer `li` of `c`.
+fn layer_w(c Cache, li int) int
+    if c.ws.is_empty() then c.w else c.ws[li]
 
 ## A half-precision block of `w` values a position: `kh` and the bytes of `vh`.
 fn f16_block(kh bytes, vh bytes) ref KvBlock
@@ -584,11 +616,25 @@ fn block_head(b ref KvBlock, n int, w int) ref KvBlock
         vs: b"",
     )
 
+## The furthest position at most `n` that every recurrent state of `c` can
+## be cut back to (`ssm_reach`, `rwkv_reach`, `gdn_reach`, `conv_reach`).
+pub fn rec_reach(c Cache, n int) int
+    mut k := n
+    while true
+        k2 := conv_reach(c, gdn_reach(c, rwkv_reach(c, ssm_reach(c, k))))
+        if k2 == k
+            return k
+        k = k2
+    k
+
 ## Cuts the cache back to its first `n` positions; an RWKV cache to
-## `rwkv_reach(c, n)` of them, which callers that may go further back read
-## from `c.pos`.
-pub fn truncate(mut c Cache, n int)
-    requires n >= 0 and n <= c.pos
+## `rwkv_reach(c, n)` of them, gated delta nets to `gdn_reach(c, n)` and
+## short convolutions to `conv_reach(c, n)`,
+## which callers that may go further back read from `c.pos` (or ask first,
+## `rec_reach`).
+pub fn truncate(mut c Cache, n0 int)
+    requires n0 >= 0 and n0 <= c.pos
+    n := conv_reach(c, gdn_reach(c, n0))
     ssm_cut(mut c, n)
     if n == c.pos
         return
@@ -607,7 +653,7 @@ pub fn truncate(mut c Cache, n int)
             continue
         mut bs := c.kv[li][0..nb]
         if r != 0
-            bs[nb - 1] = block_head(bs[nb - 1], r, c.w)
+            bs[nb - 1] = block_head(bs[nb - 1], r, layer_w(c, li))
         c.kv[li] = bs
     c.pos = n
 
@@ -621,10 +667,10 @@ pub fn sealed(c Cache) Cache
             if out.kv[li].is_empty()
                 continue
             last := out.kv[li].len() - 1
-            out.kv[li][last] = block_head(c.kv[li][last], r, c.w)
+            out.kv[li][last] = block_head(c.kv[li][last], r, layer_w(c, li))
     # The recurrent layers' cells change in place: the copy gets its own.
     out.gdn = [gdn_copy(st) for st in c.gdn]
-    out.conv = [ref ConvHist(v: h.v) for h in c.conv]
+    out.conv = [ref ConvHist(v: h.v, h0: h.h0, mp: h.mp, mt: h.mt, tl: h.tl) for h in c.conv]
     out.la = [ref ConvHist(v: h.v) for h in c.la]
     out
 
@@ -775,6 +821,7 @@ pub fn load(dir str) Model ! Fail
         kv_f16: false,
         act8: false,
         costs: ref new_pass_costs(),
+        taps: ref no_taps(),
         scr: new_scratch(),
         ghead: none,
         dhead: none,
@@ -1538,14 +1585,16 @@ fn unperm_rows(x List[List[float]], nh int, hd int) List[List[float]]
     out
 
 ## Pushes to `sc` the scores of the query head at `qb` (KV head `kvh`)
-## against the first `n` positions of a block's keys `kc`. `dot` adds in a fixed
+## against the first `n` positions of block `kb`'s keys. `dot` adds in a fixed
 ## order of 16 partial sums (SIMD lanes): the same bits on every target, and the
-## same function for a token alone (`step`) and in a block (`prefill`).
+## same function for a token alone (`step`) and in a block (`prefill`). The
+## keys are read through the cell (a block's list passed as an argument
+## would be copied whole, own.ref.8).
 fn block_scores(
     mut sc List[float],
     q List[float],
     qb int,
-    kc List[float],
+    kb ref KvBlock,
     n int,
     kvh int,
     nkv int,
@@ -1554,7 +1603,7 @@ fn block_scores(
 )
     for t in 0..n
         b := (t * nkv + kvh) * hd
-        sc.push(q[qb..qb + hd].dot(kc[b..b + hd]) * scale)
+        sc.push(q[qb..qb + hd].dot(kb.k[b..b + hd]) * scale)
 
 ## Adds to `out` the values of a block's first `n` positions, weighted by
 ## `sc[t0 + t] / sum`.
@@ -1563,7 +1612,7 @@ fn block_mix(
     sc List[float],
     t0 int,
     sum float,
-    vc List[float],
+    vb ref KvBlock,
     n int,
     kvh int,
     nkv int,
@@ -1573,7 +1622,7 @@ fn block_mix(
         w := sc[t0 + t] / sum
         b := (t * nkv + kvh) * hd
         for i in 0..hd
-            out[i] += w * vc[b + i]
+            out[i] += w * vb.v[b + i]
 
 ## `block_scores` for half-precision keys `kc`: the same sum with the keys
 ## widened exactly (`dot_f16_le` has `dot`'s order of partial sums).
@@ -1812,7 +1861,7 @@ fn head_out(
                 mut sc,
                 q,
                 qb,
-                bs[j].k,
+                bs[j],
                 KV_BLOCK.min(n - j * KV_BLOCK),
                 kvh,
                 nkv,
@@ -1849,7 +1898,7 @@ fn head_out(
             sc,
             j * KV_BLOCK,
             sum,
-            bs[j].v,
+            bs[j],
             KV_BLOCK.min(n - j * KV_BLOCK),
             kvh,
             nkv,
@@ -2215,6 +2264,14 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         return mm01_step(m, mm, mut c, tok)
     if m3 := m.mm3
         return mm3_step(m, m3, mut c, tok)
+    if d4 := m.ds4
+        return ds4_step(m, d4, mut c, tok)
+    if d41 := m.ds41
+        return ds41_step(m, d41, mut c, tok)
+    if qx := m.q4x
+        return q4x_step(m, qx, mut c, tok)
+    if gw := m.gsw
+        return gsw_step(m, gw, mut c, tok)
     if r := m.rwkv
         return rwkv_steps(m, r, mut c, [tok])[0]
     pos := c.pos
@@ -2228,8 +2285,12 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
             unreachable("--gpu-layers: {err.msg}")
     for li in 0..m.cfg.n_layers
         l := m.layers[li]
+        tap_put(m, li, pos, x)
         if s := l.ssm
             x = ssm_layer(m, l, s, x, mut c, li, pos, cs, sn)
+            continue
+        if l.lone != 0
+            x = lone_layer(m, l, x, mut c, li, pos, cs, sn)
             continue
         # `loop_end` in place: no copy of `x` where the layer ends no loop.
         if is_rec(l)
@@ -2238,6 +2299,7 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
             x = layer_fwd(m, l, x, mut c.kv[li], pos, cs, sn)
         if l.loop_norm
             x = final_norm(m, x)
+    tap_put(m, m.cfg.n_layers, pos, x)
     c.pos += 1
     ssm_note(mut c)
     x
@@ -2614,6 +2676,15 @@ fn streams_pass(
         for s in 0..toks.len()
             hs.extend(rwkv_steps(m, r, mut caches[s], toks[s]))
         return hs
+    if g := m.g4
+        if not m.q6_fast and m.dlay == none
+            # Gemma 4 (gemma4.ail): each stream's tokens as one pass, every
+            # token's numbers those of its step.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(g4_steps(m, g, mut caches[s], toks[s]))
+            return hs
     if m.q6_fast
         or is_g3n(m)
         or is_g4(m)
@@ -2633,9 +2704,13 @@ fn streams_pass(
         or is_beam(m)
         or is_mm01(m)
         or is_mm3(m)
+        or is_ds4(m)
+        or is_ds41(m)
+        or is_q4x(m)
+        or is_gsw(m)
         # The fast Q6_K kernel takes one token (`set_q6_fast`), and so do
-        # Gemma 3n and 4 (gemma3n.ail, gemma4.ail): each token alone, the
-        # numbers of its step.
+        # Gemma 3n (gemma3n.ail) and Gemma 4 on the GPU: each token alone,
+        # the numbers of its step.
         mut hs := List[List[float]]()
         for s in 0..toks.len()
             for tok in toks[s]
@@ -2670,6 +2745,8 @@ fn streams_pass(
         grec_pass(r, caches, owner) else err
             unreachable("--gpu-layers: {err.msg}")
     for li in 0..m.cfg.n_layers
+        for j in 0..nt
+            tap_put(m, li, at[j], xs[j])
         if sl := m.layers[li].ssm
             xs = ssm_layer_multi(
                 m,
@@ -2686,6 +2763,9 @@ fn streams_pass(
                 keep,
                 mut ns,
             )
+            continue
+        if m.layers[li].lone != 0
+            xs = lone_layer_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, mut ns)
             continue
         if r := m.grec
             if is_rec(m.layers[li])
@@ -2704,6 +2784,8 @@ fn streams_pass(
         xs = layer_fwd_multi(m, m.layers[li], xs, mut caches, li, owner, at, cs, sn, mut ns)
         if m.layers[li].loop_norm
             xs = [loop_end(m, m.layers[li], x) for x in xs]
+    for j in 0..nt
+        tap_put(m, m.cfg.n_layers, at[j], xs[j])
     if long
         ssm_keep_long(mut caches[0], pend, keep)
         return xs
@@ -2711,6 +2793,45 @@ fn streams_pass(
         caches[owner[j]].pos += 1
         ssm_keep(mut caches[owner[j]], pend[j])
     xs
+
+## The hidden states an EAGLE-3 helper reads (`Model.taps`): the inputs of
+## `layers` (`n_layers` for the last layer's output, before the final norm),
+## `dim` numbers each, kept by position, joined in the order of `layers`
+## (`f[pos]`); a position fed again overwrites its row.
+pub struct Taps
+    pub layers List[int]
+    pub dim int
+    pub f List[List[float]]
+    ## Layers whose cache blocks a helper reads (a Gemma 4 assistant,
+    ## g4assist.ail), and those blocks as the last step left them.
+    pub kvl List[int] = []
+    pub kv List[List[ref KvBlock]] = []
+
+## No taps.
+pub fn no_taps() Taps
+    Taps(layers: [], dim: 0, f: [])
+
+## Keeps `x`, the input of layer `li` (or the last output where `li` is
+## `n_layers`) at position `pos`, where a helper reads it (`Model.taps`).
+fn tap_put(m Model, li int, pos int, x List[float])
+    nl := m.taps.layers.len()
+    if nl == 0
+        return
+    for k in 0..nl
+        if m.taps.layers[k] == li
+            w := m.taps.dim
+            while m.taps.f.len() <= pos
+                m.taps.f.push([0.0 for _i in 0..w * nl])
+            for i in 0..w
+                m.taps.f[pos][k * w + i] = x[i]
+
+## `tap_put` for the tokens of a block (`x` by features, from position
+## `pos`).
+fn tap_cols(m Model, li int, pos int, x List[List[float]])
+    if m.taps.layers.is_empty() or not m.taps.layers.contains(li)
+        return
+    for t in 0..x[0].len()
+        tap_put(m, li, pos + t, [xf[t] for xf in x])
 
 ## The next token's logits from a token's last hidden state.
 ## With the head on the GPU (`--gpu-head`) a failed dispatch runs it on the
