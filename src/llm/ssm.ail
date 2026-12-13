@@ -57,6 +57,10 @@ pub struct Ssm
     ## `a` and `d` a head and one group; the input projection gives each
     ## head's gate then its inputs, and `dt` gives one time step a head.
     heads bool = false
+    ## Mamba-2's state of one token kept in single precision, as llama.cpp
+    ## keeps it (`ssm_f32_mode`, under `--act 8`): half the bytes, so the
+    ## scan of a decoded token runs in single-precision lanes.
+    f32 bool = false
 
 ## One layer's recurrent state: per convolution channel its last `d_conv -
 ## 1` inputs, oldest first (`conv[c * (d_conv - 1) + k]`), and the scan's
@@ -90,6 +94,28 @@ pub struct SsmState
 ## would be copied whole into the struct).
 pub struct SsmPart
     v List[float]
+    ## A part made in single precision (`Ssm.f32`): its state numbers (by
+    ## columns) here, and `v` only its outputs.
+    s32 List[f32] = []
+
+## The state numbers of part `r` (`rd` a row, `rd + 1` numbers a row in `v`).
+fn part_n(r ref SsmPart, rd int) int
+    if r.s32.is_empty() then r.v.len() / (rd + 1) * rd else r.s32.len()
+
+## The first `n` state numbers of part `r`, in double precision.
+fn part_state(r ref SsmPart, n int) List[float]
+    if r.s32.is_empty()
+        return r.v[0..n]
+    [r.s32[i].to_float() for i in 0..n]
+
+## Where part `r`'s outputs begin in `v`, after `n` state numbers.
+fn part_y0(r ref SsmPart, n int) int
+    if r.s32.is_empty() then n else 0
+
+## Whether Mamba-2 layers keep a token's state in single precision under
+## `--act 8` (`Ssm.f32`): on unless `AIL_LLM_SSM_F32=0`.
+pub fn ssm_f32_mode(act8 bool) bool
+    act8 and (env.get("AIL_LLM_SSM_F32") else "1") != "0"
 
 ## The states of every layer after position `pos`.
 pub struct SsmSnap
@@ -130,7 +156,7 @@ fn ssm_states(m Model) List[ref SsmState]
 fn ssm_zeroed(st ref SsmState) ref SsmState
     mut n := st.s.len().max(st.sn)
     for r in st.rows
-        n += r.v.len() / (st.rd + 1) * st.rd
+        n += part_n(r, st.rd)
     ref SsmState(conv: [0.0 for _ in 0..st.conv.len().max(st.cn)], s: [0.0 for _ in 0..n])
 
 ## The scan's state of `st` as one list, each head's rows one after the
@@ -140,9 +166,9 @@ pub fn ssm_flat(st ref SsmState) List[float]
         return st.s
     mut out := List[float]()
     for r in st.rows
-        n := r.v.len() / (st.rd + 1) * st.rd
+        n := part_n(r, st.rd)
         if st.cols > 0
-            out.extend(ssm_rows(r.v[0..n], st.cols, st.rd))
+            out.extend(ssm_rows(part_state(r, n), st.cols, st.rd))
         else
             for i in 0..n
                 out.push(r.v[i])
@@ -491,6 +517,8 @@ fn scan2_part(
     n := (h1 - h0) * hd * ds
     # A part by columns: the new state straight from the old, lent.
     if not flat and old.cols > 0
+        if s.f32
+            return scan2_from32(s, old.rows[pt], bc, sp, h0, h1, xo, bo)
         return scan2_from(s, old.rows[pt], bc, sp, h0, h1, xo, bo)
     # Else (the first token after a state by rows) the old by columns, then
     # each head's columns step on vectors over its rows (`scan2_cols`).
@@ -603,7 +631,7 @@ fn scan2_run_part(
     # vectors over a head's rows (`scan2_cols`), each row's sum still added
     # column after column, so the bits are those of the rows one at a time.
     mut tr := if old.rd
-        == 0 then ssm_cols(old.s[base..base + n], hd, ds) elif old.cols > 0 then old.rows[pt].v[0..n] else ssm_cols(
+        == 0 then ssm_cols(old.s[base..base + n], hd, ds) elif old.cols > 0 then part_state(old.rows[pt], n) else ssm_cols(
             old.rows[pt].v[0..n],
             hd,
             ds,
@@ -662,7 +690,7 @@ fn scan2_run4(
     n := (h1 - h0) * hd * ds
     mut t0, mut t1, mut t2, mut t3 := cols4_split(
         if old.rd
-            == 0 then ssm_cols(old.s[base..base + n], hd, ds) elif old.cols > 0 then old.rows[pt].v[0..n] else ssm_cols(
+            == 0 then ssm_cols(old.s[base..base + n], hd, ds) elif old.cols > 0 then part_state(old.rows[pt], n) else ssm_cols(
                 old.rows[pt].v[0..n],
                 hd,
                 ds,
@@ -889,6 +917,113 @@ fn scan2_from(
         )
     ns.extend(y)
     ref SsmPart(v: ns)
+
+## `scan2_from` in single precision (`Ssm.f32`): the state and each
+## column's step in singles, as llama.cpp's `ssm_scan` (the first token after
+## a state in doubles narrows it), the outputs in doubles.
+fn scan2_from32(
+    s Ssm,
+    pv ref SsmPart,
+    bc List[float],
+    sp List[float],
+    h0 int,
+    h1 int,
+    xo int,
+    bo int,
+) ref SsmPart
+    if pv.s32.is_empty()
+        n := (h1 - h0) * (s.d_inner / s.rank) * s.d_state
+        mut old := [pv.v[i].to_f32() for i in 0..n]
+        return scan2_heads32(s, mut old, bc, sp, h0, h1, xo, bo)
+    scan2_heads32(s, mut pv.s32, bc, sp, h0, h1, xo, bo)
+
+## The heads of `scan2_from32` from the old state `old` (lent).
+fn scan2_heads32(
+    s Ssm,
+    mut old List[f32],
+    bc List[float],
+    sp List[float],
+    h0 int,
+    h1 int,
+    xo int,
+    bo int,
+) ref SsmPart
+    ds := s.d_state
+    nh := s.rank
+    hd := s.d_inner / nh
+    ng := s.n_group
+    n := (h1 - h0) * hd * ds
+    mut ns := List[f32]()
+    ns.reserve(n)
+    mut acc := [0.0.to_f32() for _p in 0..hd]
+    mut xdt := [0.0.to_f32() for _p in 0..hd]
+    mut col := [0.0.to_f32() for _p in 0..hd]
+    mut y := List[float]()
+    y.reserve((h1 - h0) * hd)
+    for h in h0..h1
+        g := h / (nh / ng)
+        scan2_head32(
+            mut ns,
+            mut old,
+            mut acc,
+            mut xdt,
+            mut col,
+            mut y,
+            bc,
+            (sp[h] * s.a[h]).exp().to_f32(),
+            sp[h],
+            s.d[h],
+            (h - h0) * ds * hd,
+            h * hd - xo,
+            bo + g * ds,
+            bo + ng * ds + g * ds,
+            ds,
+        )
+    ref SsmPart(v: y, s32: ns)
+
+## One head of `scan2_from32`: its columns added to `ns`, its outputs to `y`.
+fn scan2_head32(
+    mut ns List[f32],
+    mut old List[f32],
+    mut acc List[f32],
+    mut xdt List[f32],
+    mut col List[f32],
+    mut y List[float],
+    bc List[float],
+    da f32,
+    sph float,
+    dh float,
+    hb int,
+    c0h int,
+    b0 int,
+    c0 int,
+    ds int,
+)
+    hd := acc.len()
+    for p in 0..hd
+        acc[p] = 0.0.to_f32()
+        xdt[p] = (bc[c0h + p] * sph).to_f32()
+    for j in 0..ds
+        ssm_col32(mut col, mut old, mut acc, xdt, hb + j * hd, da, bc[b0 + j].to_f32(), bc[c0 + j].to_f32())
+        ns.extend(col)
+    for p in 0..hd
+        y.push(acc[p].to_float() + bc[c0h + p] * dh)
+
+## `ssm_col_from` in singles: one loop in single-precision lanes (native.vec.14).
+fn ssm_col32(
+    mut col List[f32],
+    mut old List[f32],
+    mut acc List[f32],
+    xdt List[f32],
+    b int,
+    da f32,
+    bj f32,
+    cj f32,
+)
+    for p in 0..acc.len()
+        v := old[b + p] * da + bj * xdt[p]
+        col[p] = v
+        acc[p] = acc[p] + v * cj
 
 ## One head of `scan2_from` (its state from `hb` of `old`): its columns added
 ## to `ns`, its outputs to `y`. Every list a parameter, so the column steps
@@ -1153,8 +1288,7 @@ fn scan_outputs(parts List[ref SsmPart], ds int, ny int) List[float]
     mut y := List[float]()
     y.reserve(ny)
     for pt in parts
-        n := pt.v.len() / (ds + 1)
-        for i in n * ds..pt.v.len()
+        for i in part_y0(pt, part_n(pt, ds))..pt.v.len()
             y.push(pt.v[i])
     y
 
@@ -1312,8 +1446,8 @@ fn scan2_fused(
     mut bcl := xl
     bcl.extend(bcc)
     part := scan2_part(s, st, bcl, sp, bcl, pt, h0, h1, c0, nx)
-    n := (h1 - h0) * hd * s.d_state
-    ys := part.v[n..n + nx]
+    y0 := part_y0(part, (h1 - h0) * hd * s.d_state)
+    ys := part.v[y0..y0 + nx]
     ref Scan2Out(part: part, conv: cs, y: silu_gate(proj, c0, ys))
 
 ## PLaMo 2's mixer (`Ssm.heads`) of one token's input projection `proj`
