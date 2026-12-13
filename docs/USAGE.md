@@ -1246,6 +1246,17 @@ and `AIL_LLM_DECIDE_SCORES=1` the raw option scores on stderr. Measured (cloud x
 threads, Clef-Flash 9B Q4_K_M): 381 tokens in 114 s, 75 s with `--act 8` (llama-server 8 s);
 the probabilities match llama-server's to within 0.0008 either way.
 
+`serve` keeps a decision model loaded and answers request after request
+(`src/serve/serve_decide.ail`): with `--http ADDR` as llama-server does, `POST /v1/systemone`
+with the same body and answer (other paths are 404); over standard input one request a
+line, the answer line adding the request's `id` and `ms_total`, or `{"id", "error"}`.
+`--act 8` and `--hello` work as for text models; the answers are those of `decide`.
+
+```sh
+./run.sh serve Clef-Flash-Q4_K_M.gguf --http 127.0.0.1:8080
+curl -s -X POST --data-binary @request.json http://127.0.0.1:8080/v1/systemone
+```
+
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
@@ -1645,6 +1656,7 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
+src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
