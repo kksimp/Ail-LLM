@@ -590,7 +590,11 @@ scale), and attention runs on AIL's kernels for them (`scores_q8_0`, `mix_q8_0`)
 repository's loops, so it is the fast 8-bit form; its rounding is AIL's, stated in AIL's
 `type.bytes.57` and `type.bytes.60`. It needs heads of a multiple of 32 numbers. Its attention
 runs as the f16 cache's does: one kernel call scores all query heads of a KV head (each key read
-once), and the softmax is `softmax_rows`, with the same bits as one head at a time.
+once), and the softmax is `softmax_rows`, with the same bits as one head at a time. In the single-precision attention
+mode (the default with `--act 8`, `AIL_LLM_CPU_ATT=f32`) it runs on AIL's `attend_q8_0` instead, the
+`attend_f16` kernel widening each Q8_0 number exactly to `f32`, for one token and for a prompt
+block's tiles alike (the same bits); in the exact mode a prompt block's tiles use `scores_q8_0` and
+`mix_q8_0` with the same bits as one token at a time.
 
 Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
 
