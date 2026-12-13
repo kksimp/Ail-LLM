@@ -1082,8 +1082,8 @@ block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order),
 and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
 the TQ weight `d * (q - 1)` exactly and the experts run on the Q2_K kernels, a pass's tokens
 together. That costs 84 bytes a 256 weights (TQ2_0 is 66, TQ1_0 54), so it happens only while
-the widened file stays within `AIL_LLM_WIDEN_MAX` MiB (4096 by default, the load's peak about
-twice that); past it the experts stay dequantized rows, about a hundred times slower. Maple's
+the widened file stays within `AIL_LLM_WIDEN_MAX` MiB (by default half the machine's memory, or
+4096 MiB where the system does not say); past it the experts stay dequantized rows, about a hundred times slower. Maple's
 preview file needs `AIL_LLM_WIDEN_MAX=8000`, which fits a 32 GB machine, or the widening cache
 below. The TQ2_0 rows above are the OLMoE file requantized to TQ2_0 (`tools/check.py` all match).
 
