@@ -527,6 +527,30 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
+These run through `ail-llm diffuse` (`src/llm/diffuse.ail`, [USAGE.md](USAGE.md#diffusion-models-diffuse)),
+as llama.cpp's `llama-diffusion-cli`: the file's `attention.causal` false makes every token of
+a pass attend to every position (`Config.noncausal`), the plain run refuses such a file, and
+`diffuse` refuses a causal one. Their layers are those of the decoders they come from, told
+apart by llama.cpp's lists: Dream Qwen 2's, LLaDA Llama's (normal rotation), LLaDA-MoE a
+mixture with a query and key norm a head and softmax weights left as they are, RND1 Qwen 3
+MoE's (weights normalized).
+
+Checked (cloud x86-64) on random checkpoints of each (3 layers, 64 wide, 131k tokens; LLaDA-MoE
+157k, 8 experts, 2 used), converted by llama.cpp's converter (`conversion/dream.py`,
+`llada.py`, `qwen.py`) to F32: one step with `--top-k 1` (every masked position's top
+token) equals transformers' in double precision over the same prompt and masks, with an
+all-zero attention mask (27 of 27 positions each; the same pass causal differs by 14 to 15
+in the logits). Against `llama-diffusion-cli` with a seed, the text is the same in 91 of 94
+runs: the four models, both schedules (`--diffusion-eps 0.001`, `--diffusion-block-length
+16`), the five algorithms, two seeds and two prompts at the default sampler (80 runs, 77 the
+same), and 14 more with Gumbel noise, `--temp 0`, other top-k, top-p and temperatures and
+longer texts (all the same). The three others part at near ties: the draw falls between
+two candidates of nearly equal probability, or two candidates of nearly equal logits swap
+places in the top-k order (logits within 9e-4 of llama.cpp's, whose attention without a cache
+takes the keys and values in half precision, as the cache here does by default). On Q8_0
+copies the text parts from llama.cpp's after a few steps, as the plain text path's tokens do on
+these random checkpoints.
+
 ## Draft heads (3)
 
 `eagle3`, `dflash` and `gemma4-assistant` are not models on their own: they draft for

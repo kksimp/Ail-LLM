@@ -68,6 +68,10 @@ pub struct Config
     ## Falcon, Command R); the MLP's input is the input through `Layer.ln2`
     ## where the layer has one, else the attention's normed input.
     pub parallel bool = false
+    ## Every token attends to every position of its pass, after it too (the
+    ## diffusion models: Dream, LLaDA, LLaDA-MoE, RND1; llama.cpp's
+    ## `causal_attn` false), run by `ail-llm diffuse` (diffuse.ail).
+    pub noncausal bool = false
     ## ALiBi's largest bias (BLOOM, MPT): each head's scores get its slope
     ## times minus the distance; 0.0 for none.
     pub alibi float = 0.0
@@ -571,6 +575,17 @@ fn kv_push_all(
             kv_push(mut bs, ks[t], vs[t], w, false)
         return
     mut i := 0
+    # The open block filled first; the new blocks after it each built on a
+    # task (`f16_new`: the bytes that filling a block of zeros gives).
+    if not bs.is_empty() and bs[bs.len() - 1].kh.len() < 2 * KV_BLOCK * w
+        i = f16_fill(mut bs, ks, vs, w)
+    if i < ks.len() and ks.len() - i > KV_BLOCK
+        starts := [a for a in i..ks.len() if (a - i) % KV_BLOCK == 0]
+        nbs := [f16_new(ks, vs, a, (ks.len() - a).min(KV_BLOCK), w) par for a in starts]
+        for nb in nbs
+            kh, vh := nb
+            bs.push(f16_block(bytes.from_list(kh), bytes.from_list(vh)))
+        return
     while i < ks.len()
         if bs.is_empty() or bs[bs.len() - 1].kh.len() == 2 * KV_BLOCK * w
             mut z := List[u8]()
@@ -596,6 +611,47 @@ fn kv_push_all(
         b.kl = List[u8]()
         b.vl = List[u8]()
         i += n
+
+## Positions `a..a + n` of `ks` and `vs` as a new half-precision block's
+## `kh` and `vh` (`n` at most `KV_BLOCK`; the rest of each feature's row
+## zero).
+fn f16_new(ks List[List[float]], vs List[List[float]], a int, n int, w int) (List[u8], List[u8])
+    mut kh := List[u8]()
+    kh.reserve(2 * n * w)
+    for t in a..a + n
+        for x in ks[t]
+            kh.push_f16_le(x)
+    mut vh := List[u8]()
+    vh.reserve(w * VH_ROW)
+    for j in 0..w
+        for t in a..a + n
+            vh.push_f16_le(vs[t][j])
+        for _z in n..KV_BLOCK
+            vh.push_u16_le(0)
+    (kh, vh)
+
+## `kv_push_all`'s loop for the open last block alone: the positions of `ks`
+## and `vs` it takes, their number returned.
+fn f16_fill(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], w int) int
+    b := bs[bs.len() - 1]
+    t0 := b.kh.len() / (2 * w)
+    n := (KV_BLOCK - t0).min(ks.len())
+    mut kh := List[u8]()
+    kh.push_bytes(b.kh)
+    for t in 0..n
+        for x in ks[t]
+            kh.push_f16_le(x)
+    mut vh := List[u8]()
+    for j in 0..w
+        vh.push_bytes(b.vh[j * VH_ROW..j * VH_ROW + 2 * t0])
+        for t in 0..n
+            vh.push_f16_le(vs[t][j])
+        vh.push_bytes(b.vh[j * VH_ROW + 2 * (t0 + n)..(j + 1) * VH_ROW])
+    b.kh = bytes.from_list(kh)
+    b.vh = bytes.from_list(vh)
+    b.kl = List[u8]()
+    b.vl = List[u8]()
+    n
 
 ## A new block holding the first `n` positions of `b`. In `vh` (and `vi`) the
 ## later positions keep their numbers: they are not read (`head_out` gives
@@ -979,6 +1035,7 @@ fn fold_name(m Model, q QLin) str
 ## every 4-bit layer of `m`.
 pub fn set_act8(mut m Model, on bool)
     m.act8 = on
+    m.cfg.att32 = att32_mode(on)
     for i in 0..m.layers.len()
         m.layers[i].q.act8 = on
         m.layers[i].k.act8 = on
@@ -1206,8 +1263,8 @@ pub fn shape_from_env(mut m Model)
     # `AIL_LLM_FUSE=0` turns it off, `1` on everywhere.
     f := env.get("AIL_LLM_FUSE") else ""
     m.fuse = f == "1" or (f != "0" and fused())
-    # The single-precision attention (`AIL_LLM_CPU_ATT=f32`, pfatt.ail).
-    m.cfg.att32 = att32_on()
+    # The single-precision attention (`AIL_LLM_CPU_ATT`, `att32_mode`, pfatt.ail).
+    m.cfg.att32 = att32_mode(m.act8)
     # Each task packing its part for down measured level with packing after
     # the region (4 cores): off unless `AIL_LLM_FUSE_PARTS=1`.
     m.fuse_parts = (env.get("AIL_LLM_FUSE_PARTS") else "") == "1"
@@ -1356,6 +1413,17 @@ fn rms(x List[float], w List[float], eps float) List[float]
         # Padded norm weights (`pad_groups`): the output padded with zeros.
         return [if i < n then x[i] * k * w[i] else 0.0 for i in 0..w.len()]
     [x[i] * k * w[i] for i in 0..n]
+
+## `rms` of `v[b..b + n]` with weights `w[wb..wb + n]`, in place: the same
+## sum of squares, scale and products, so the same numbers.
+fn rms_in(mut v List[float], b int, n int, w List[float], wb int, eps float)
+    mut ss := 0.0
+    for i in b..b + n
+        x := v[i]
+        ss += x * x
+    k := 1.0 / (ss / n.to_float() + eps).sqrt()
+    for i in 0..n
+        v[b + i] = v[b + i] * k * w[wb + i]
 
 ## `rms` over each of `n` equal groups of `x`'s features (K2-Horizon's
 ## grouped RMSNorm, `Config.norm_groups`): each group by its own root mean
@@ -1823,6 +1891,10 @@ fn attention_ao(
 ## the pool tasks enough.
 PASS_TASK_HEADS := 2
 
+## Tokens of one stream from which a pass's attention runs in tiles
+## (`pf_att`).
+PASS_TILES := 32
+
 ## Attention on a half-precision or `q8_0` cache through the decode-step
 ## kernels (`att_heads`); off, `head_out`'s loops (one head a call for
 ## `q8_0`). The two give the same bits.
@@ -1994,9 +2066,16 @@ fn qk_norm(m Model, l Layer, mut v List[float], nh int, nw List[float], nb List[
     hd := m.cfg.hd
     if nw.is_empty()
         return
-    mut out := List[float]()
     np := m.cfg.qk_parts
     le := m.cfg.qk_ln_eps
+    if le == 0.0 and np <= 1 and not m.cfg.norm_ln and nb.is_empty() and (m.cfg.norm_groups <= 1 or hd != m.cfg.dim)
+        if l.qk_each or nw.len() == hd
+            # Each head's RMSNorm in place: `rms`'s sums and products in its
+            # order, with no list a head.
+            for h in 0..nh
+                rms_in(mut v, h * hd, hd, nw, if l.qk_each then h * hd else 0, m.cfg.eps)
+            return
+    mut out := List[float]()
     if le > 0.0
         for h in 0..nh
             a := if l.qk_each then h * hd else 0
@@ -2380,7 +2459,9 @@ fn layer_fwd_multi(
     cfg := m.cfg
     nt := xs.len()
     mut t := clock(ns)
-    hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
+    # Each token's norms and residual adds on the pool: the same numbers, one
+    # token's to a task.
+    hs := [pre_norm(m, xs[j], l.ln1, l.ln1b) par for j in 0..nt]
     t = lap(mut ns, ST_NORM, t)
     mut qkv := layer_qkv_k(m, l, hs, mut ns)
     t = clock(ns)
@@ -2396,9 +2477,13 @@ fn layer_fwd_multi(
             q1, g1 := split_qgate(qs[j], cfg.n_heads, cfg.hd)
             qs[j] = q1
             qgs.push(g1)
+    # The positions each token attends to: its own and those before it, or
+    # every position of its stream's pass where the model is not causal
+    # (`Config.noncausal`, one stream from position 0: `diffuse.ail`).
+    span := [if cfg.noncausal then at[nt - 1] + 1 else at[j] + 1 for j in 0..nt]
     mut work := 0
     for j in 0..nt
-        work += at[j] + 1
+        work += span[j]
     # Each token's queries and keys normed and rotated, the tokens on the
     # pool (a wide pass has many: `pass_max`).
     qks := [qk_token(m, l, qs[j], ks[j], at[j], cs[j], sn[j]) par for j in 0..nt]
@@ -2412,27 +2497,36 @@ fn layer_fwd_multi(
         mut j1 := j0 + 1
         while j1 < nt and owner[j1] == owner[j0]
             j1 += 1
-        kv_add(mut caches[owner[j0]].kv[li], ks[j0..j1], vs[j0..j1], m)
+        # A wide pass's new half-precision blocks are built on the pool
+        # (`glue_kv_add`, the bytes of `kv_add`).
+        glue_kv_add(mut caches[owner[j0]].kv[li], ks[j0..j1], vs[j0..j1], m)
         j0 = j1
     t = lap(mut ns, ST_KV, t)
     nh := cfg.n_heads
     nkv := cfg.n_kv
     hd := cfg.hd
-    # The tokens' heads in one parallel loop once their positions together
-    # reach `attention`'s bound; below it, each token's on this thread.
-    mut atts := if work >= 128
+    # One stream's run of a prompt (a wide pass, `pass_max`) in tiles where
+    # the scores keep their shape (`pf_att`, `heads16`'s numbers); else the
+    # tokens' heads in one parallel loop once their positions together reach
+    # `attention`'s bound; below it, each token's on this thread.
+    one := nt >= PASS_TILES and owner[nt - 1] == owner[0]
+    aol := att_opt(cfg, l, at[nt - 1] + 1)
+    mut atts := if one and pf_att_ok(caches[owner[0]].kv[li], aol, nh / nkv, nh, nkv)
+        heads := pf_att(qs, caches[owner[0]].kv[li], at[0], nh, nkv, hd, aol.scale, aol.f32)
+        [heads[j * nkv..(j + 1) * nkv].flatten() for j in 0..nt]
+    elif work >= 128
         tk := att_tasks(caches[owner[0]].kv[li], nh, nkv, PASS_TASK_HEADS)
         heads := [
             att_task(
                 qs[j / tk],
                 caches[owner[j / tk]].kv[li],
-                at[j / tk] + 1,
+                span[j / tk],
                 j % tk,
                 PASS_TASK_HEADS,
                 nh,
                 nkv,
                 hd,
-                att_opt(cfg, l, at[j / tk] + 1),
+                att_opt(cfg, l, span[j / tk]),
             ) par
             for j in 0..nt * tk
         ]
@@ -2442,11 +2536,11 @@ fn layer_fwd_multi(
             attention_ao(
                 qs[j],
                 caches[owner[j]].kv[li],
-                at[j] + 1,
+                span[j],
                 nh,
                 nkv,
                 hd,
-                att_opt(cfg, l, at[j] + 1),
+                att_opt(cfg, l, span[j]),
             )
             for j in 0..nt
         ]
@@ -2476,13 +2570,9 @@ fn layer_fwd_multi(
         t = lap(mut ns, ST_RES, t)
         return pout
     # The residual adds into `os` and the MLP's result, as `layer_fwd` does.
-    for j in 0..nt
-        if os[j].len() != cfg.dim
-            os[j] = os[j][..cfg.dim]
-        for i in 0..cfg.dim
-            os[j][i] = xs[j][i] + os[j][i]
+    os = [res_add(xs[j], os[j], cfg.dim) par for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
-    h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in os]
+    h2 := [pre_norm(m, os[j], l.ln2, l.ln2b) par for j in 0..nt]
     t = lap(mut ns, ST_NORM, t)
     mut dn := mlp_tokens(m, l, h2, xs, mut ns)
     if has_moe(l)
@@ -2490,13 +2580,17 @@ fn layer_fwd_multi(
     for j in 0..nt
         post_norm_in(m, mut dn[j], l.post2)
     t = clock(ns)
-    for j in 0..nt
-        if dn[j].len() != cfg.dim
-            dn[j] = dn[j][..cfg.dim]
-        for i in 0..cfg.dim
-            dn[j][i] = os[j][i] + dn[j][i]
+    dn = [res_add(os[j], dn[j], cfg.dim) par for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
     dn
+
+## `y` cut to `dim` numbers with `x` added: `x[i] + y[i]`, as the residual
+## loops of `layer_fwd_multi` add them.
+fn res_add(x List[float], y0 List[float], dim int) List[float]
+    mut y := if y0.len() != dim then y0[..dim] else y0
+    for i in 0..dim
+        y[i] = x[i] + y[i]
+    y
 
 ## The MLP of a pass's tokens as `layer_fwd` runs it for one: gate and up,
 ## each token's results copied out (`matvecs_k`), SwiGLU, then down.
@@ -2732,7 +2826,8 @@ fn streams_pass(
             at.push(caches[s].pos + j)
             flat.push(toks[s][j])
     nt := flat.len()
-    assert(nt > 0 and nt <= (if long then REC_PASS else pass_max(m)))
+    # A diffusion model's pass is its whole text at once (diffuse.ail).
+    assert(nt > 0 and (nt <= (if long then REC_PASS else pass_max(m)) or (long and m.cfg.noncausal)))
     cs := [[(at[j].to_float() * f).cos() for f in m.inv_freq] for j in 0..nt]
     sn := [[(at[j].to_float() * f).sin() for f in m.inv_freq] for j in 0..nt]
     mut xs := [embed_at(m, flat[j], at[j]) for j in 0..nt]
