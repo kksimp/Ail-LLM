@@ -308,17 +308,17 @@ its window layers rotate with the global base whatever `rope.freq_base_swa` says
 Ricursive (`ricursive`, `src/llm/ricursive.ail`) is dense, with query and key norms, an output gate,
 post norms, and rotation on its window layers only (four of five by default); its values may read
 the scaled embedding plus sigmoid(`attn_vres_lambda`) times the normed input's difference from it,
-and each layer's SwiGLU may be clamped (`swiglu_clamp`). A token runs alone.
+and each layer's SwiGLU may be clamped (`swiglu_clamp`). A prompt runs in passes, each token with its step's numbers.
 Ergo (`ergo`, `src/llm/ergo.ail`) has query and key norms, rotation on its window layers only
 (three of four by default), and post norms whose residuals are scaled per feature (the output plus
 the input times `attn_resid_scale` or `ffn_resid_scale`). Its leading dense layers and its experts
 are ReLU squared with no gate; each picked expert's output is RMS-normed and times its own row of
 `ffn_post_exp_norm` before the router's weight, and the shared expert has its own post norm.
-A token runs alone.
+A prompt runs in passes, each token with its step's numbers.
 Muse Glimmer (`muse-glimmer`, `src/llm/glimmer.ail`) norms its embedding with an RMSNorm without a
 weight, has query and key norms, an output gate, rotation on its window layers only (three of four
 by default), and post norms at an epsilon of their own (1e-8); its logits are times `logit_scale`,
-then capped. A token runs alone.
+then capped. A prompt runs in passes, each token with its step's numbers.
 SenseNova U1 (`sensenova_u1`) is Qwen 3's layout with two differences for a text token: the query
 and key norms are over each head's two halves apart (`Config.qk_parts`), and only the first half
 turns (its spatial quarters turn by position 0), so the rotation covers half the head whatever the
@@ -340,7 +340,7 @@ the file's `post_norm_epsilon`, and residual sums that scale the stream and the 
 feature (`attn_resid_alpha`, `attn_resid_beta` and the `ffn_` pair). Every layer is experts in a
 latent width: the latent input RMS-normed with a weight, the router on the full normed input,
 each picked expert's output times a weight and then RMS-normed before the router's weight, the
-widened output times `post_ffw_norm` and then RMS-normed. A token runs alone.
+widened output times `post_ffw_norm` and then RMS-normed. A prompt runs in passes, each token with its step's numbers.
 CogVLM (`cogvlm`) runs text as Llama with one fused q/k/v of full width and NEOX rotation; its
 image expert's weights (`vis_*`, for image embeddings only) are left unread.
 Laguna (`laguna`) is AFMoE's layout with its own query head count a layer (48 on the full layers,
@@ -398,7 +398,7 @@ pass after the first mixing messages from the one before into its q, k, v and ML
 low-rank gates, a cache slot for each layer of each pass. The history kept is a row a position
 and slot (the four convolution inputs, keys and values: `4 kv + 2 dim` numbers); logits past
 `vocab_size_unpadded` are banned. Files of varying loop length (`loop.varying`) are refused. A
-token runs alone.
+prompt runs in passes, each token with its step's numbers.
 
 ## On the GPU
 
