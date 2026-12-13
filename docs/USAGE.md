@@ -1272,6 +1272,46 @@ line, the answer line adding the request's `id` and `ms_total`, or `{"id", "erro
 curl -s -X POST --data-binary @request.json http://127.0.0.1:8080/v1/systemone
 ```
 
+## Diffusion models (`diffuse`)
+
+`diffuse` writes text with a diffusion language model (Dream, LLaDA, LLaDA-MoE, RND1: GGUF
+`attention.causal` false) as llama.cpp's `llama-diffusion-cli` does
+(`src/llm/diffuse.ail`). The prompt, rendered as one chat turn by the file's template and
+tokenized with the model's BOS and EOS added (a BOS the template writes stays, as there),
+is followed by the file's mask token (`tokenizer.ggml.mask_token_id`) up to `-ub`
+positions. Each step runs the whole text through the model at once, every token attending
+to every position, samples a token for each masked position through llama.cpp's chain
+(top-k, top-p, temperature, then the draw), and unmasks those the schedule asks for, by the
+algorithm's confidence. A position's logits are its own, or those of the position before it
+where the file's `diffusion.shift_logits` is true (the default; LLaDA's files say false).
+
+```sh
+./run.sh diffuse Dream-v0-Instruct-7B-Q4_K_M.gguf "Write a poem about the sea." --diffusion-eps 0.001 --seed 1
+./run.sh diffuse LLaDA-8B-Instruct-Q4_K_M.gguf "What is 7 * 8?" --diffusion-block-length 32 --seed 1
+```
+
+| option | what it does |
+|---|---|
+| `--diffusion-steps N` | steps (128) |
+| `--diffusion-eps F` | the timestep schedule (Dream): step `s` of `S` unmasks `1 - t(s+1)/t(s)` of what is left, `t(s) = 1 - s/S (1 - F)`, the last step all |
+| `--diffusion-block-length N` | the block schedule (LLaDA): blocks of N positions after the prompt, each unmasked over steps/blocks steps, the same number each (`-ub` a multiple of N, the steps of the blocks) |
+| `--diffusion-algorithm 0-4` | which positions a step unmasks: 0 at random, each with the step's share; 1 lowest entropy; 2 largest margin of the top two; 3 a random confidence; 4 the sampled token's probability (default) |
+| `--diffusion-add-gumbel-noise F` | Gumbel noise on the logits (llama.cpp adds it to the first position's row only) |
+| `--temp F`, `--top-k N`, `--top-p F` | the sampler (0.8, 40, 0.95; `--temp 0` leaves the temperature out) |
+| `--seed N` | the draws, `std::mt19937`'s (default: from the clock) |
+| `-ub N` | the text's length, prompt and masks (512) |
+| `--system TEXT`, `--no-chat` | a system turn; the prompt as given, no template |
+| `--kv f16\|f64` | keys and values in half precision (default, as llama.cpp's flash attention takes them) or whole |
+| `--act 8` | 8-bit activations, as for text |
+| `--ids` | every position's ids on standard error |
+
+One of `--diffusion-eps` and `--diffusion-block-length` is needed, as in llama.cpp. The
+sampler keeps llama.cpp's single-precision numbers (its softmax, top-p sums and
+temperature) and its draws (two 32-bit numbers to a double, one to a float), so with the
+same seed and logits within its rounding the text is llama.cpp's
+([ARCHITECTURES.md](ARCHITECTURES.md), "Diffusion language models"). A pass is the whole
+text, so a step costs a prompt pass of `-ub` tokens and each masked position's head.
+
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
