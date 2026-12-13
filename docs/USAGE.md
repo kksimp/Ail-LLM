@@ -1319,7 +1319,8 @@ not loaded. `--helper-force` runs it on the main model's cores anyway (tests).
 
 **Self-check.** Over each window of 48 output tokens the time is set against what plain
 decoding would take; when the helper does not pay it is switched off for the next 192
-tokens and drafts nothing meanwhile.
+tokens and drafts nothing meanwhile. A window ends early once it has lost a quarter of a
+window's tokens of time, so a slow helper costs about 12 tokens' time, not 48.
 
 **What it measured** (M2, a 1.5B main model with a 0.5B helper, CPU decode, 100 tokens,
 the wait for the helper's first token taken off): the helper on the Neural Engine takes
@@ -1351,6 +1352,29 @@ chosen, and where the two runs had the same tokens the head's drafts were llama.
 `draft-eagle3` ones (`AIL_LLM_E3_TRACE=1` against its `-lv 5` log); but a step of the head took about 13 ms and a pass of several tokens costs about
 as much as the tokens one by one there, so the self-check turns it off and decode stays at
 plain speed.
+
+**A DFlash draft.** `--helper FILE.gguf` takes a DFlash draft too (`general.architecture`
+`dflash`, from llama.cpp's converter with `--target-model-dir`;
+[src/llm/dflash.ail](../src/llm/dflash.ail)). It reads the main model's hidden states
+the same way (at the layers in `dflash.target_layers`) and turns each position's into a
+key and value for every one of its layers, so its cache follows the main model's. To
+draft it runs one block: the last token and `--helper-k` mask tokens
+(`tokenizer.ggml.mask_token_id`, at most `dflash.block_size` - 1), all through its layers
+at once, attending to the cache and to the whole block, and each mask position's output
+gives a drafted token (through the draft's output matrix, or the main model's when it
+borrows it, as it borrows the embedding). The plain DFlash graph on its base backbone
+runs; DSpark, DFlash2, LiliCorr, sliding-window and the DeepSeek and Mistral backbones
+are refused with a line saying so.
+
+Measured (cloud x86, 4 threads, Qwen3-4B Q4_K_M with a published DFlash draft for it,
+converted, Q8_0): output the same as plain decoding. On a tiny random pair (all F32, one
+with grouped heads) every drafted block of 15 equals llama.cpp's `draft-dflash` block (22
+of 22); on the real pair, where the two runs had the same tokens, 89% of drafted
+positions and 12 of 13 first positions are llama.cpp's, the rest near ties of a draft
+that is unsure (0.36 against 0.33). A block costs about 0.9 s there (5 layers for 16
+positions and the head for 15), as much as 6 of the main model's tokens, and the draft
+reads raw text badly, so the self-check turns it off: 64 tokens with `--chat` took 16.8 s
+against 10.3 s plain, the cost of one window.
 
 ## The checker gate, an opt-in mode (`--gate`)
 
