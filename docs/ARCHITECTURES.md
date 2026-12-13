@@ -450,9 +450,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (151)
+## Runs (152)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`, `deepseek32`, `glm-dsa`, `mistral-large4`, `dots3note`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `minimax-01`, `minimax-m3`, `deepseek4`, `deepseek41`, `qwen4exp`, `xing4_0`, `graniteswitch`, `raon1`
+`llama`, `falcon`, `gpt2`, `gptneox`, `gptj`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`, `deepseek32`, `glm-dsa`, `mistral-large4`, `dots3note`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `minimax-01`, `minimax-m3`, `deepseek4`, `deepseek41`, `qwen4exp`, `xing4_0`, `graniteswitch`, `raon1`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -466,7 +466,15 @@ become Q4_0 at load, value for value, and run on its kernels; its `attn_sub_norm
 `ffn_sub_norm` come before the output and down projections. Nanbeige's
 `num_loops` (`src/llm/nanbeige.ail`) runs the layers again, the final norm between loops;
 Apertus's xIELU (`src/llm/apertus.ail`) takes its four numbers per layer from the file.
-`gptj` stays out: llama.cpp names it but has no graph to compare with.
+`gptj` (GPT-J) has no graph in llama.cpp and no class in its converter, only the name and
+the tensor names: `tools/gptj_gguf.py HF_DIR --outfile OUT.gguf` adds the class to
+llama.cpp's converter, and the decoder runs it as metadata says (LayerNorm with biases,
+attention and MLP from the same norm, rotation of `rotary_dim` features in adjacent pairs,
+llama.cpp's normal rotation, a biased head). Checked against transformers' GPTJForCausalLM
+in float64 on two random checkpoints (64 wide, 4 layers, rotation of 8 of 16, GPT-J's
+tokenizer; cloud x86-64): the prompt ids equal, 32 greedy tokens equal on two prompts (down
+to a reference margin of 0.0009), first logits within 0.0016 (F32) and 0.0035 (F16), within
+0.0001 with `--kv f64`.
 
 ## Embeddings (6)
 
@@ -530,10 +538,6 @@ input (llama.cpp's mmproj) not yet. No published GGUF fits the machine, so
 `tools/tiny_clef.py` puts a random Clef head on a `tools/tiny_gguf.py qwen3vlmoe` backbone
 with Clef-Flash's tokenizer and template: two seeds, both requests, the same tokens and
 answers as llama-server, every probability and score within 0.0003.
-
-## Other decoders, not yet (1)
-
-`gptj` (llama.cpp names it but has no graph)
 
 ## Checked on the PC
 
