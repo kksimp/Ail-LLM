@@ -131,8 +131,227 @@ fn g4_step(m Model, g G4, mut c Cache, tok int) List[float]
         if gl.out_scale != 1.0
             y = [v * gl.out_scale for v in y]
         x = y
+    # A helper reading the hidden states (`Model.taps`): the last layer's
+    # output, and the cache blocks it reads.
+    if not m.taps.layers.is_empty()
+        tap_put(m, cfg.n_layers, pos, x)
+        if not m.taps.kvl.is_empty()
+            m.taps.kv = [c.kv[s] for s in m.taps.kvl]
     c.pos += 1
     x
+
+## `g4_step` on each of `toks` in turn at `c.pos..`, as one pass: each
+## layer's products read their matrices once for all the tokens (`matvecs_k`,
+## each token's bits those of `matvecs`), the rest token by token as
+## `g4_step` does it, so every token's last hidden state is the one
+## `g4_step` gives it.
+## With `last`, only the last token's hidden state is wanted (a prompt's
+## pass): the layers from `kv_from`, which keep no keys and values, run that
+## token alone and the list holds it alone (the same numbers).
+fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool) List[List[float]]
+    cfg := m.cfg
+    dim := cfg.dim
+    eps := cfg.eps
+    n0 := toks.len()
+    mut nt := n0
+    p0 := c.pos
+    mut ps := [p0 + t for t in 0..nt]
+    mut cs := [[(p.to_float() * f).cos() for f in m.inv_freq] for p in ps]
+    mut sn := [[(p.to_float() * f).sin() for f in m.inv_freq] for p in ps]
+    mut cw := [[(p.to_float() * f).cos() for f in g.inv_swa] for p in ps]
+    mut sw := [[(p.to_float() * f).sin() for f in g.inv_swa] for p in ps]
+    cut := last and m.taps.layers.is_empty() and nt > 1
+    mut x := [embed_row(m, tok) par for tok in toks]
+    pl := g.pl
+    mut pli := List[List[List[float]]]()
+    if pl > 0
+        projs := mv1(m, g.pl_proj, x)
+        pli = [g4_pl_inputs(m, g, toks[t], projs[t]) par for t in 0..nt]
+    nh := cfg.n_heads
+    nkv := cfg.n_kv
+    for li in 0..cfg.n_layers
+        if cut and li == g.kv_from and nt > 1
+            # From here no layer writes the cache: the other tokens' states
+            # are not wanted.
+            x = [x[nt - 1]]
+            if pl > 0
+                pli = [pli[nt - 1]]
+            ps = [ps[nt - 1]]
+            cs = [cs[nt - 1]]
+            sn = [sn[nt - 1]]
+            cw = [cw[nt - 1]]
+            sw = [sw[nt - 1]]
+            nt = 1
+        l := m.layers[li]
+        gl := g.layers[li]
+        hd := gl.hd
+        h := [rms(xt, l.ln1, eps) par for xt in x]
+        src := g4_kv_layer(m, g, li)
+        own := src == li
+        # Queries, and the keys and values where the layer keeps its own.
+        mut kvs := matvecs_k(m.d, if own then [l.q, l.k, l.v] else [l.q], m.bf, h)
+        mut vs0 := List[List[float]]()
+        mut ks0 := List[List[float]]()
+        if own
+            vs0 = kvs.pop() else []
+            ks0 = kvs.pop() else []
+        qs0 := kvs.pop() else []
+        # Each token's heads normed and rotated on the pool, as `g4_step`.
+        qkv := [
+            g4_qkv(
+                g,
+                l,
+                nh,
+                nkv,
+                hd,
+                qs0[t],
+                if own then ks0[t] else [],
+                if own then vs0[t] else [],
+                if l.swa then cw[t] else cs[t],
+                if l.swa then sw[t] else sn[t],
+                eps,
+            ) par
+            for t in 0..nt
+        ]
+        qs := [p.0 for p in qkv]
+        if own
+            # Every key and value before any token's attention: a token
+            # attends to the positions up to its own, as when it ran alone.
+            g4_kv_add(mut c.kv[li], [p.1 for p in qkv], [p.2 for p in qkv], m, hd)
+        aol := g4_att_opt(cfg, l, ps[nt - 1] + 1, hd)
+        att := if nt >= PASS_TILES and pf_att_ok(c.kv[src], aol, nh / nkv, nh, nkv)
+            heads := pf_att(qs, c.kv[src], ps[0], nh, nkv, hd, aol.scale, aol.f32)
+            [heads[t * nkv..(t + 1) * nkv].flatten() for t in 0..nt]
+        else
+            tk := att_tasks(c.kv[src], nh, nkv, PASS_TASK_HEADS)
+            heads := [
+                att_task(
+                    qs[j / tk],
+                    c.kv[src],
+                    ps[j / tk] + 1,
+                    j % tk,
+                    PASS_TASK_HEADS,
+                    nh,
+                    nkv,
+                    hd,
+                    g4_att_opt(cfg, l, ps[j / tk] + 1, hd),
+                ) par
+                for j in 0..nt * tk
+            ]
+            [heads[t * tk..(t + 1) * tk].flatten() for t in 0..nt]
+        os := mv1(m, l.o, att)
+        ao := [g4_add(rms_or(os[t], l.post1, eps), x[t]) par for t in 0..nt]
+        gu := matvecs_k(m.d, [l.gate, l.up], m.bf, [rms(a, l.ln2, eps) par for a in ao])
+        gs := gu[0]
+        us := gu[1]
+        acts := if cfg.act == ACT_SILU then [
+            gs[t].silu_mul(
+                us[t],
+                0,
+                gs[t].len(),
+            ) par
+            for t in 0..nt
+        ] else g4_gelu(gs, us)
+        dns := mv1(m, l.down, acts)
+        mut ys := [g4_add(rms_or(dns[t], l.post2, eps), ao[t]) par for t in 0..nt]
+        if pl > 0
+            gts := mv1(m, gl.inp_gate, ys)
+            gps := [[gelu_tanh(gts[t][j]) * pli[t][li][j] for j in 0..pl] par for t in 0..nt]
+            pps := mv1(m, gl.proj, gps)
+            ys = [g4_add_to(ys[t], rms(pps[t], gl.post_norm, eps)) par for t in 0..nt]
+        if gl.out_scale != 1.0
+            ys = [[v * gl.out_scale for v in y] par for y in ys]
+        x = ys
+    if not m.taps.layers.is_empty()
+        for t in 0..nt
+            tap_put(m, cfg.n_layers, ps[t], x[t])
+        if not m.taps.kvl.is_empty()
+            m.taps.kv = [c.kv[s] for s in m.taps.kvl]
+    c.pos += n0
+    x
+
+## Token `tok`'s per-layer inputs from its projection `proj` (`g4_step`'s).
+fn g4_pl_inputs(m Model, g G4, tok int, proj0 List[float]) List[List[float]]
+    pl := g.pl
+    rs := pl.to_float().sqrt()
+    ps1 := 1.0 / m.cfg.dim.to_float().sqrt()
+    is2 := 1.0 / 2.0.sqrt()
+    row := dequant_row(m.d, g.pl_embd, m.bf, tok)
+    proj := [v * ps1 for v in proj0]
+    mut one := List[List[float]]()
+    for li in 0..m.cfg.n_layers
+        pn := rms(proj[li * pl..(li + 1) * pl], g.pl_norm, m.cfg.eps)
+        one.push([(pn[j] + row[li * pl + j] * rs) * is2 for j in 0..pl])
+    one
+
+## A token's queries, keys and values of layer `l` as `g4_step` makes them
+## (the keys and values empty where `k0` is: a layer reading another's).
+fn g4_qkv(
+    g G4,
+    l Layer,
+    nh int,
+    nkv int,
+    hd int,
+    q0 List[float],
+    k0 List[float],
+    v0 List[float],
+    lc List[float],
+    ls List[float],
+    eps float,
+)(List[float], List[float], List[float])
+    mut q := heads_norm(q0, nh, hd, l.qn, eps)
+    if l.rope
+        rope_part(mut q, nh, hd, hd, lc, ls)
+    if k0.is_empty()
+        return (q, [], [])
+    mut k := heads_norm(k0, nkv, hd, l.kn, eps)
+    if l.rope
+        rope_part(mut k, nkv, hd, hd, lc, ls)
+    v := if g.v_norm then heads_norm(v0, nkv, hd, [], eps) else v0
+    (q, k, v)
+
+## `g4_step`'s attention options for a query at `n - 1`.
+fn g4_att_opt(cfg Config, l Layer, n int, hd int) AttOpt
+    mut ao := att_opt(cfg, l, n)
+    if cfg.att_scale <= 0.0
+        ao.scale = 1.0 / hd.to_float().sqrt()
+    ao
+
+## The keys and values of a pass (heads of `hd`) into the cache, as
+## `g4_step` pushes them one at a time: the half-precision blocks built on the
+## pool (`glue_kv_add_w`).
+fn g4_kv_add(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], m Model, hd int)
+    if m.kv_i8
+        i8_push_all(mut bs, ks, vs, m.cfg.n_kv, hd, m.kv8)
+        return
+    glue_kv_add_w(mut bs, ks, vs, m, m.cfg.n_kv * hd)
+
+## `[a[i] + b[i]]`, as `g4_step` adds a layer's output to its input.
+fn g4_add(a List[float], b List[float]) List[float]
+    [a[i] + b[i] for i in 0..a.len()]
+
+## `y` plus `p` on `y`'s features, as `g4_step` adds the per-layer input.
+fn g4_add_to(y List[float], p List[float]) List[float]
+    [y[i] + p[i] for i in 0..y.len()]
+
+## `gelu_mul` of every token's gate and up, all on the pool.
+fn g4_gelu(gs List[List[float]], us List[List[float]]) List[List[float]]
+    nt := gs.len()
+    parts := [
+        gelu_mul_part(
+            gs[j / ACT_PARTS],
+            us[j / ACT_PARTS],
+            (j % ACT_PARTS) * gs[j / ACT_PARTS].len() / ACT_PARTS,
+            (j % ACT_PARTS + 1) * gs[j / ACT_PARTS].len() / ACT_PARTS,
+        ) par
+        for j in 0..nt * ACT_PARTS
+    ]
+    [parts[t * ACT_PARTS..(t + 1) * ACT_PARTS].flatten() for t in 0..nt]
+
+## `l` times each of `xs`, as `matvecs_k` (a list a token).
+fn mv1(m Model, l QLin, xs List[List[float]]) List[List[float]]
+    mut r := matvecs_k(m.d, [l], m.bf, xs)
+    r.pop() else []
 
 ## Gemma 4's own tensors and shapes of a GGUF file (`load_gguf` reads the
 ## rest as for other models), or those of another `arch` whose window layers

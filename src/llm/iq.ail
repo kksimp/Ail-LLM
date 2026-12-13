@@ -292,10 +292,37 @@ fn iq_widens(d bytes, t TensorInfo) bool
 ## An `iq_widens` matrix as Q6_K, value for value.
 fn iq_as_q6_k(d bytes, t TensorInfo) List[u8]
     bs := gguf_nbytes(t.dtype, 256)
+    n := t.nbytes / bs
+    if n <= IQ_Q6_PART
+        return iq_q6_range(d, t, 0, n)
+    # Large matrices in parts on the cores, joined in order.
+    parts := [
+        iq_q6_range(d, t, i * IQ_Q6_PART, n.min((i + 1) * IQ_Q6_PART)) par
+        for i in 0..(n + IQ_Q6_PART - 1) / IQ_Q6_PART
+    ]
     mut out := List[u8]()
-    for sb in 0..t.nbytes / bs
+    out.reserve(210 * n)
+    for p in parts
+        out.extend(p)
+    out
+
+## Super-blocks a part of `iq_as_q6_k`.
+IQ_Q6_PART := 2048
+
+## Super-blocks `s0` to `s1 - 1` of `iq_as_q6_k`.
+fn iq_q6_range(d bytes, t TensorInfo, s0 int, s1 int) List[u8]
+    bs := gguf_nbytes(t.dtype, 256)
+    mut out := List[u8]()
+    out.reserve(210 * (s1 - s0))
+    mut sc := List[int]()
+    mut q := List[int]()
+    sc.reserve(16)
+    q.reserve(256)
+    for sb in s0..s1
         b := t.off + sb * bs
-        sc, q := iq_q6_parts(d, t.dtype, b)
+        sc.clear()
+        q.clear()
+        iq_q6_into(mut sc, mut q, d, t.dtype, b)
         push_q6_k(mut out, iq_q6_d(d, t, b), sc, q)
     out
 
@@ -303,6 +330,12 @@ fn iq_as_q6_k(d bytes, t TensorInfo) List[u8]
 fn iq_q6_parts(d bytes, dtype str, b int)(List[int], List[int])
     mut sc := List[int]()
     mut q := List[int]()
+    iq_q6_into(mut sc, mut q, d, dtype, b)
+    (sc, q)
+
+## `iq_q6_parts` pushed onto `sc` and `q` (lists a caller reuses), from the
+## grids as integers (`IQ3XXS_IGRID` and kin) with the signs as bits.
+fn iq_q6_into(mut sc List[int], mut q List[int], d bytes, dtype str, b int)
     if dtype == "IQ3_XXS"
         for ib in 0..8
             a := d.u32_le(b + 66 + 4 * ib)
@@ -314,7 +347,8 @@ fn iq_q6_parts(d bytes, dtype str, b int)(List[int], List[int])
                 for h in 0..2
                     g := 4 * d.u8(b + 2 + 8 * ib + 2 * l + h)
                     for j in 0..4
-                        q.push((IQ3XXS_GRID[g + j] * sgn(sg, 4 * h + j)).to_int() / 2)
+                        v := IQ3XXS_IGRID[g + j] / 2
+                        q.push(if ((sg >> (4 * h + j)) & 1) == 1 then -v else v)
     elif dtype == "IQ3_S"
         for ib in 0..8
             s := 2 * ((d.u8(b + 106 + ib / 2) >> (4 * (ib % 2))) & 15) + 1
@@ -326,7 +360,8 @@ fn iq_q6_parts(d bytes, dtype str, b int)(List[int], List[int])
                 for h in 0..2
                     g := 4 * (d.u8(b + 2 + 8 * ib + 2 * l + h) | ((qh << (8 - 2 * l - h)) & 256))
                     for j in 0..4
-                        q.push((IQ3S_GRID[g + j] * sgn(sg, 4 * h + j)).to_int())
+                        v := IQ3S_IGRID[g + j]
+                        q.push(if ((sg >> (4 * h + j)) & 1) == 1 then -v else v)
     elif dtype == "IQ1_S"
         for ib in 0..8
             h := d.u16_le(b + 34 + 2 * ib)
@@ -337,7 +372,7 @@ fn iq_q6_parts(d bytes, dtype str, b int)(List[int], List[int])
             for l in 0..4
                 g := 8 * (d.u8(b + 2 + 4 * ib + l) | (((h >> (3 * l)) & 7) << 8))
                 for j in 0..8
-                    q.push(8 * IQ1S_GRID[g + j].to_int() + dt)
+                    q.push(8 * IQ1S_IGRID[g + j] + dt)
     else
         sw := [d.u16_le(b + 48 + 2 * i) for i in 0..4]
         for ib in 0..8
@@ -348,30 +383,43 @@ fn iq_q6_parts(d bytes, dtype str, b int)(List[int], List[int])
                 g := 8 * (d.u8(b + 4 * ib + l) | ((qh & 7) << 8))
                 dt := if (qh & 8) != 0 then -1 else 1
                 for j in 0..8
-                    q.push(8 * IQ1S_GRID[g + j].to_int() + dt)
-    (sc, q)
+                    q.push(8 * IQ1S_IGRID[g + j] + dt)
+
+## The grids as integers, for `iq_q6_into`.
+IQ3XXS_IGRID := [g.to_int() for g in IQ3XXS_GRID]
+
+IQ3S_IGRID := [g.to_int() for g in IQ3S_GRID]
+
+IQ1S_IGRID := [g.to_int() for g in IQ1S_GRID]
 
 ## A Q6_K super-block (ggml's `block_q6_K`: 128 bytes of low nibbles, 64 of
 ## high bit pairs, 16 signed scales, the half `dq`) of the 256 values `q`
 ## (-32 to 31) and the 16 scales `sc`, pushed to `out`.
 fn push_q6_k(mut out List[u8], dq float, sc List[int], q List[int])
+    # Four bytes a push (`push_u32_le`).
     for n in 0..2
-        for l in 0..32
-            a := q[128 * n + l] + 32
-            c := q[128 * n + l + 64] + 32
-            out.push(((a & 15) | ((c & 15) << 4)).to_u8())
-        for l in 0..32
-            a := q[128 * n + l + 32] + 32
-            c := q[128 * n + l + 96] + 32
-            out.push(((a & 15) | ((c & 15) << 4)).to_u8())
+        for half in 0..2
+            for l4 in 0..8
+                mut w := 0
+                for i in 0..4
+                    v := 128 * n + 32 * half + 4 * l4 + i
+                    w = w | ((((q[v] + 32) & 15) | (((q[v + 64] + 32) & 15) << 4)) << (8 * i))
+                out.push_u32_le(w)
     for n in 0..2
-        for l in 0..32
-            mut h := 0
-            for k in 0..4
-                h = h | (((q[128 * n + l + 32 * k] + 32) >> 4) << (2 * k))
-            out.push(h.to_u8())
-    for s in sc
-        out.push((s & 255).to_u8())
+        for l4 in 0..8
+            mut w := 0
+            for i in 0..4
+                v := 128 * n + 4 * l4 + i
+                mut h := 0
+                for k in 0..4
+                    h = h | (((q[v + 32 * k] + 32) >> 4) << (2 * k))
+                w = w | (h << (8 * i))
+            out.push_u32_le(w)
+    for s4 in 0..4
+        mut w := 0
+        for i in 0..4
+            w = w | ((sc[4 * s4 + i] & 255) << (8 * i))
+        out.push_u32_le(w)
     out.push_f16_le(dq)
 
 ## One random super-block of each format (d = 0.75), and for each the sum

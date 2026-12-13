@@ -1,0 +1,450 @@
+# Qwen4-Exp (`qwen4exp`) as llama.cpp's graph runs it
+# (src/models/qwen4exp.cpp); the f64 reference is tools/ref/q4x_ref.py.
+#
+# - The hidden state is `hyper_connection.count` streams, each the
+#   embedding at first. Before a sublayer each stream is RMS-normed with its
+#   own row of `hc_*_norm`; `hc_*_down` of them all over the stream count,
+#   through SiLU and `hc_*_up`, gates each stream's every feature, and the
+#   sublayer reads the mean over the streams of the normed stream times the
+#   sigmoid of its gate. Stream s adds the output times
+#   `2 sigmoid(hc_*_inject xn / count)[s]` (`hc_*_down_inject` holds both).
+#   The last such read (`output_hc_*`, no inject) is the output norm.
+# - Layers are Qwen 3.5's gated delta nets, with the heads' normed outputs
+#   times the sigmoid of z (`Gdn.sig`), or its gated attention.
+# - An attention layer whose `attention.compress_ratios` entry r is not 0
+#   reads only some positions (QSA): block j of r positions has the key
+#   `rms(mean of its members' indexer.k_proj x) k_norm` turned at `j r`;
+#   the heads of `rms(indexer.q_proj x) q_norm` turned at the position score
+#   each complete block `sum_h relu(q_h . key) / sqrt(key_length)`; the
+#   members of the `top_k / r` best and the positions after the last
+#   complete block are read.
+# - PLE, before the `ple.layers` layer: the token and the `ngram_size - 1`
+#   before it (an EOS or a missing one, and every one before it, read as
+#   EOS) hash to rows of `per_layer_token_embd`; `ple_key` of them gives each
+#   stream a key, `ple_value` a value. Stream s adds `value * gate_s`,
+#   `gate_s = sigmoid(sign(d) sqrt(max(|d|, 1e-6)))`,
+#   `d = rms(key_s) nk_s . rms(x_s) nq_s / sqrt(dim)`, plus SiLU of a causal
+#   depthwise convolution (`ple.conv_kernel` taps `ngram_size` positions
+#   apart) over the positions' `rms(value * gate_s) ple_norm_conv`.
+#
+# `Cache.conv` holds, a layer, a QSA layer's raw indexer key and the pooled
+# key of the block a position completes (`q4x_row` numbers a position); the
+# lists after the layers' hold the PLE layer's convolution input and token
+# a position, `q4x_row` numbers to a list. A token runs alone (`q4x_step`).
+
+## A stream read and write: the norm rows, `down` (with the inject rows
+## after the low-rank ones where `fused`), the inject apart, and `up`.
+pub struct Q4xHc
+    norm List[float]
+    down QLin
+    inj QLin?
+    fused bool
+    up QLin
+
+pub struct Q4xLayer
+    att Q4xHc
+    ffn Q4xHc
+    ## The compression ratio, 0 for a layer that reads every position.
+    ratio int
+    iq QLin?
+    ik QLin?
+    iqn List[float]
+    ikn List[float]
+    ## PLE: key, value, norms and convolution taps (`ple.conv_kernel` a
+    ## feature of every stream); `pkey` none for a layer without.
+    pkey QLin?
+    pval QLin?
+    pnk List[float]
+    pnq List[float]
+    pnc List[float]
+    pw List[float]
+
+pub struct Q4x
+    layers List[Q4xLayer]
+    head Q4xHc
+    hc int
+    lr int
+    nih int
+    idim int
+    top int
+    ## PLE: n-gram size, heads a gram, multipliers, row offsets and sizes,
+    ## EOS, kernel and table.
+    ngram int = 0
+    nhpg int = 0
+    mult List[u64] = []
+    offs List[int] = []
+    sizes List[int] = []
+    eos int = -1
+    pk int = 0
+    tab QLin? = none
+    ## `per_layer_token_embd.scale`, 1 where the file has none.
+    tsc float = 1.0
+
+## Whether `m` is Qwen4-Exp.
+fn is_q4x(m Model) bool
+    m.q4x != none
+
+## The numbers a position of each history of `Cache.conv`: a QSA layer's
+## raw and pooled indexer keys, else the PLE row's.
+fn q4x_row(d Q4x, dim int) int
+    if d.idim > 0 then 2 * d.idim else d.hc * dim + 1
+
+## The histories of `Cache.conv`: one a layer, then the PLE row's.
+fn q4x_slots(d Q4x, n_layers int, dim int) int
+    if d.tab == none
+        return n_layers
+    w := q4x_row(d, dim)
+    n_layers + (d.hc * dim + 1 + w - 1) / w
+
+## Feeds token `tok` at position `c.pos` through Qwen4-Exp and returns the
+## output read of its streams (the output norm).
+fn q4x_step(m Model, d Q4x, mut c Cache, tok int) List[float]
+    pos := c.pos
+    cfg := m.cfg
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    e := embed_row(m, tok)
+    mut xs := [e for _s in 0..d.hc]
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        dl := d.layers[li]
+        if dl.pkey != none
+            xs = q4x_ple(m, d, dl, xs, c.conv, tok, pos)
+        cur, w := q4x_mix(m, d, dl.att, xs)
+        mut a := List[float]()
+        if g := l.gdn
+            mut p := matvecs(m.d, [l.q, l.k, l.v], m.bf, cur)
+            if al := g.alpha
+                p[2] = p[2].concat(matvec(m.d, al, m.bf, cur))
+            a = matvec(m.d, l.o, m.bf, gdn_token(g, p, c.gdn[li], cfg.eps))
+        else
+            a = q4x_att(m, d, dl, l, cur, mut c.kv[li], c.conv[li], c.f16, pos, cs, sn)
+        xs = q4x_add(xs, a, w)
+        cur2, w2 := q4x_mix(m, d, dl.ffn, xs)
+        xs = q4x_add(xs, mlp_one(m, l, cur2, cur2), w2)
+    c.pos += 1
+    out, _w := q4x_mix(m, d, d.head, xs)
+    out
+
+## What a sublayer reads of streams `xs` through `hc`, and each stream's
+## weight of its output (empty without an inject).
+fn q4x_mix(m Model, d Q4x, hc Q4xHc, xs List[List[float]])(List[float], List[float])
+    dim := m.cfg.dim
+    eps := m.cfg.eps
+    n := d.hc
+    nf := n.to_float()
+    mut flat := List[float]()
+    for s in 0..n
+        flat.extend(rms(xs[s], hc.norm[s * dim..(s + 1) * dim], eps))
+    li := [v / nf for v in matvec(m.d, hc.down, m.bf, flat)]
+    mut inj := List[float]()
+    if hc.fused
+        inj = li[d.lr..d.lr + n]
+    elif ij := hc.inj
+        inj = [v / nf for v in matvec(m.d, ij, m.bf, flat)]
+    lo := [v / (1.0 + (-v).exp()) for v in li[0..d.lr]]
+    gate := matvec(m.d, hc.up, m.bf, lo)
+    mut mixed := [0.0 for _i in 0..dim]
+    for s in 0..n
+        for i in 0..dim
+            mixed[i] += flat[s * dim + i] / (1.0 + (-gate[s * dim + i]).exp())
+    ([v / nf for v in mixed], [2.0 / (1.0 + (-v).exp()) for v in inj])
+
+## Streams `xs` after adding output `y` by each stream's weight `w`.
+fn q4x_add(xs List[List[float]], y List[float], w List[float]) List[List[float]]
+    [[xs[s][i] + y[i] * w[s] for i in 0..y.len()] for s in 0..xs.len()]
+
+## Gated attention of layer `l` (`dl`) for input `h` at position `pos`: every
+## position, or a QSA layer's picks.
+fn q4x_att(
+    m Model,
+    d Q4x,
+    dl Q4xLayer,
+    l Layer,
+    h List[float],
+    mut kv List[ref KvBlock],
+    hc ref ConvHist,
+    f16 bool,
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[float]
+    cfg := m.cfg
+    mut qkv := layer_qkv(m, l, h)
+    mut v := qkv.pop() else []
+    mut k := qkv.pop() else []
+    qf := qkv.pop() else []
+    q1, qg := split_qgate(qf, cfg.n_heads, cfg.hd)
+    mut q := q1
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, cs, sn)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, cs, sn)
+    kv_add1(mut kv, k, v, m)
+    n := pos + 1
+    sel := if dl.ratio > 0 then q4x_pick(m, d, dl, h, hc, f16, pos, cs, sn) else [t for t in 0..n]
+    ns := sel.len()
+    pk := if ns == n then kv else kv_pick(kv, sel, cfg.n_kv * cfg.hd)
+    att := attention_ao(q, pk, ns, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, ns))
+    matvec(m.d, l.o, m.bf, apply_qgate(att, qg))
+
+## The positions QSA layer `dl` reads at `pos`, in order; the position's raw
+## indexer key joins its history `hc` (in half precision when `f16`), and
+## the pooled key of the block it completes.
+fn q4x_pick(
+    m Model,
+    d Q4x,
+    dl Q4xLayer,
+    h List[float],
+    hc ref ConvHist,
+    f16 bool,
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[int]
+    w := d.idim
+    r := dl.ratio
+    eps := m.cfg.eps
+    nr := m.inv_freq.len() * 2
+    ikw := dl.ik else unreachable("qwen4exp: QSA without its indexer key")
+    iqw := dl.iq else unreachable("qwen4exp: QSA without its indexer query")
+    raw := matvec(m.d, ikw, m.bf, h)
+    hc.v.extend(if f16 then f16_vals(raw, 0, w) else raw)
+    hc.v.extend([0.0 for _i in 0..w])
+    if (pos + 1) % r == 0
+        j := pos / r
+        rf := r.to_float()
+        mut mean := List[float]()
+        for f in 0..w
+            mut s := 0.0
+            for i in 0..r
+                s += hc.v[(j * r + i) * 2 * w + f]
+            mean.push(s / rf)
+        mut pk := rms(mean, dl.ikn, eps)
+        bp := (j * r).to_float()
+        rope_part(
+            mut pk,
+            1,
+            w,
+            nr,
+            [(bp * f).cos() for f in m.inv_freq],
+            [(bp * f).sin() for f in m.inv_freq],
+        )
+        p2 := if f16 then f16_vals(pk, 0, w) else pk
+        at := pos * 2 * w + w
+        for f in 0..w
+            hc.v[at + f] = p2[f]
+    qr := matvec(m.d, iqw, m.bf, h)
+    mut q := [rms(qr[hh * w..(hh + 1) * w], dl.iqn, eps) for hh in 0..d.nih].flatten()
+    rope_part(mut q, d.nih, w, nr, cs, sn)
+    nv := (pos + 1) / r
+    mut out := List[int]()
+    if nv > 0
+        mut keys := List[float]()
+        for j in 0..nv
+            at := ((j + 1) * r - 1) * 2 * w + w
+            keys.extend(hc.v[at..at + w])
+        s := 1.0 / w.to_float().sqrt()
+        iw := [s for _h in 0..d.nih]
+        sc := [dsa_score(q, iw, keys, j * w, w) par for j in 0..nv]
+        for j in top_of(sc, d.top / r)
+            for t in j * r..(j + 1) * r
+                out.push(t)
+    for t in nv * r..pos + 1
+        out.push(t)
+    out
+
+## Streams `xs` after PLE layer `dl` for token `tok` at `pos`; the
+## position's convolution input and token join the PLE lists of `conv`.
+fn q4x_ple(
+    m Model,
+    d Q4x,
+    dl Q4xLayer,
+    xs List[List[float]],
+    conv List[ref ConvHist],
+    tok int,
+    pos int,
+) List[List[float]]
+    cfg := m.cfg
+    dim := cfg.dim
+    eps := cfg.eps
+    n := d.hc
+    w := q4x_row(d, dim)
+    s0 := cfg.n_layers
+    tw := n * dim
+    # The token and the ones before it, EOS from the first missing one on.
+    ng := d.ngram
+    mut toks := [tok]
+    mut cut := false
+    for s in 1..ng
+        p := pos - s
+        t := if p >= 0 then conv[s0 + tw / w].v[p * w + tw % w].to_int() else -1
+        cut = cut or t < 0 or t == d.eos
+        toks.push(if cut then d.eos else t)
+    tab := d.tab else unreachable("qwen4exp: PLE without its table")
+    mut rolling := toks[0].to_u64().wrapping_mul(d.mult[0])
+    mut emb := List[float]()
+    for o in 1..ng
+        rolling = rolling ^ toks[o].to_u64().wrapping_mul(d.mult[o])
+        for g in 0..d.nhpg
+            hh := (o - 1) * d.nhpg + g
+            rw := (rolling % d.sizes[hh].to_u64()).to_int() + d.offs[hh]
+            er := dequant_row(m.d, tab, m.bf, rw)
+            emb.extend(if d.tsc == 1.0 then er else [v * d.tsc for v in er])
+    pkey := dl.pkey else unreachable("qwen4exp: PLE without its key")
+    pval := dl.pval else unreachable("qwen4exp: PLE without its value")
+    kv := matvecs(m.d, [pkey, pval], m.bf, emb)
+    key := kv[0]
+    val := kv[1]
+    rd := 1.0 / dim.to_float().sqrt()
+    mut gated := List[List[float]]()
+    mut row := List[float]()
+    for s in 0..n
+        kn := rms(key[s * dim..(s + 1) * dim], dl.pnk[s * dim..(s + 1) * dim], eps)
+        qn := rms(xs[s], dl.pnq[s * dim..(s + 1) * dim], eps)
+        mut dd := 0.0
+        for i in 0..dim
+            dd += kn[i] * qn[i]
+        dd *= rd
+        mag := dd.abs().max(0.000001).sqrt()
+        gt := sigmoid(if dd < 0.0 then -mag else mag)
+        gs := [v * gt for v in val]
+        row.extend(rms(gs, dl.pnc[s * dim..(s + 1) * dim], eps))
+        gated.push(gs)
+    row.push(tok.to_float())
+    # The row across the PLE lists, `w` numbers to a list.
+    mut at := 0
+    while at < row.len()
+        e := (at + w).min(row.len())
+        mut part := row[at..e]
+        while part.len() < w
+            part.push(0.0)
+        conv[s0 + at / w].v.extend(part)
+        at += w
+    # The convolution over the rows `ngram_size` apart, through SiLU.
+    kk := d.pk
+    mut cv := [0.0 for _i in 0..tw]
+    for k in 0..kk
+        p := pos - (kk - 1 - k) * ng
+        if p < 0
+            continue
+        for f in 0..tw
+            cv[f] = cv[f] + q4x_ple_at(conv, s0, w, p, f) * dl.pw[f * kk + k]
+    mut out := List[List[float]]()
+    for s in 0..n
+        gs := gated[s]
+        x := xs[s]
+        out.push([
+            x[i] + gs[i] + cv[s * dim + i] / (1.0 + (-cv[s * dim + i]).exp())
+            for i in 0..dim
+        ])
+    out
+
+## Number `f` of position `p`'s PLE row (lists from `s0`, `w` numbers each).
+fn q4x_ple_at(conv List[ref ConvHist], s0 int, w int, p int, f int) float
+    conv[s0 + f / w].v[p * w + f % w]
+
+## Stream read and write `p` (`{p}_norm`, `{p}_down_inject` or `{p}_down`
+## and `{p}_inject`, `{p}_up`); `inject` false for the output read.
+fn q4x_hc(d bytes, g Gguf, p str, inject bool) Q4xHc ! Fail
+    fused := g.tensors.contains("{p}_down_inject.weight")
+    if inject and not fused and not g.tensors.contains("{p}_inject.weight")
+        return Fail(msg: "{p}: a stream write without its inject")
+    Q4xHc(
+        norm: gvec(d, g, "{p}_norm.weight")?,
+        down: glin(d, g, if fused then "{p}_down_inject" else "{p}_down")?,
+        inj: if not fused and g.tensors.contains("{p}_inject.weight") then glin(
+            d,
+            g,
+            "{p}_inject",
+        )? else none,
+        fused: fused,
+        up: glin(d, g, "{p}_up")?,
+    )
+
+## A QLin of `name` where `on`, else none.
+fn q4x_opt(d bytes, g Gguf, name str, on bool) QLin? ! Fail
+    if not on
+        return none
+    glin(d, g, name)?
+
+## A vector of `name` where `on`, else empty.
+fn q4x_vec(d bytes, g Gguf, name str, on bool) List[float] ! Fail
+    if not on
+        return List[float]()
+    gvec(d, g, name)?
+
+## Qwen4-Exp's own parts, layer by layer, and their numbers.
+fn gload_q4x(d bytes, g Gguf, arch str, n_layers int, dim int, n_rot int) Q4x ! Fail
+    ratios := meta_layers(
+        d,
+        g,
+        "{arch}.attention.compress_ratios",
+        n_layers,
+        [0 for _i in 0..n_layers],
+    )?
+    if ratios.len() < n_layers
+        return Fail(msg: "{arch}.attention.compress_ratios: {ratios.len()} entries for {n_layers} layers")
+    hc := meta_int(g, "{arch}.hyper_connection.count")?
+    lr := meta_int(g, "{arch}.hyper_connection.low_rank")?
+    nih := if v := g.meta.get("{arch}.attention.indexer.head_count") then v.i else 0
+    idim := if v := g.meta.get("{arch}.attention.indexer.key_length") then v.i else 0
+    top := if v := g.meta.get("{arch}.attention.indexer.top_k") then v.i else 0
+    el := hy4f_ints(d, g, "{arch}.ple.layers")?
+    if el.len() > 1
+        return Fail(msg: "{arch}: PLE in {el.len()} layers, expected one")
+    mut ls := List[Q4xLayer]()
+    for i in 0..n_layers
+        p := "blk.{i}"
+        r := ratios[i]
+        qsa := r > 0
+        if qsa and (r < 2 or top % r != 0 or idim < n_rot or nih < 1)
+            return Fail(msg: "{p}: QSA blocks of {r} with {top} kept, {nih} indexer heads of {idim}")
+        if qsa and g.tensors.contains("{p}.ssm_out.weight")
+            return Fail(msg: "{p}: QSA on a recurrent layer")
+        pl := el.contains(i)
+        ls.push(Q4xLayer(
+            att: q4x_hc(d, g, "{p}.hc_attn", true)?,
+            ffn: q4x_hc(d, g, "{p}.hc_ffn", true)?,
+            ratio: r,
+            iq: q4x_opt(d, g, "{p}.indexer.q_proj", qsa)?,
+            ik: q4x_opt(d, g, "{p}.indexer.k_proj", qsa)?,
+            iqn: q4x_vec(d, g, "{p}.indexer.q_norm.weight", qsa)?,
+            ikn: q4x_vec(d, g, "{p}.indexer.k_norm.weight", qsa)?,
+            pkey: q4x_opt(d, g, "{p}.ple_key", pl)?,
+            pval: q4x_opt(d, g, "{p}.ple_value", pl)?,
+            pnk: q4x_vec(d, g, "{p}.ple_norm_key.weight", pl)?,
+            pnq: q4x_vec(d, g, "{p}.ple_norm_query.weight", pl)?,
+            pnc: q4x_vec(d, g, "{p}.ple_norm_conv.weight", pl)?,
+            pw: q4x_vec(d, g, "{p}.ple_conv1d.weight", pl)?,
+        ))
+    mut out := Q4x(
+        layers: ls,
+        head: q4x_hc(d, g, "output_hc", false)?,
+        hc: hc,
+        lr: lr,
+        nih: nih,
+        idim: if ratios.any(|r| r > 0) then idim else 0,
+        top: top,
+    )
+    if el.is_empty()
+        return out
+    out.ngram = meta_int(g, "{arch}.ple.ngram_size")?
+    out.nhpg = meta_int(g, "{arch}.ple.heads_per_ngram")?
+    out.mult = hy4f_u64s(d, g, "{arch}.ple.layer_multipliers")?
+    out.offs = hy4f_ints(d, g, "{arch}.ple.head_offsets")?
+    out.sizes = hy4f_ints(d, g, "{arch}.ple.head_vocab_sizes")?
+    out.eos = meta_int(g, "{arch}.ple.eos_token_id")?
+    out.pk = meta_int(g, "{arch}.ple.conv_kernel")?
+    nc := (out.ngram - 1) * out.nhpg
+    if out.ngram < 2
+        or out.pk < 1
+        or out.mult.len() < out.ngram
+        or out.offs.len() < nc
+        or out.sizes.len() < nc
+        return Fail(msg: "{arch}: PLE's multipliers, offsets or sizes are short of {out.ngram}-grams")
+    pw := ls[el[0]].pw
+    if pw.len() != hc * dim * out.pk
+        return Fail(msg: "{arch}: PLE's convolution has {pw.len()} taps for {hc} streams of {dim} and {out.pk} taps")
+    out.tab = glin(d, g, "per_layer_token_embd")?
+    if g.tensors.contains("per_layer_token_embd.scale")
+        out.tsc = gvec(d, g, "per_layer_token_embd.scale")?[0]
+    out

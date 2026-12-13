@@ -6,7 +6,8 @@
 # RMSNorm without a weight and the logits times `logit_scale`. The attention
 # output and down matrices carry llama.cpp's weight scales
 # (`attn_output.scale`, `ffn_down.scale`: each product times its number). A
-# token runs alone (`talkie_step`).
+# token runs alone (`talkie_step`), or a pass of tokens together
+# (`talkie_steps`).
 
 pub struct Talkie
     ## Each layer's `layer_output_scale`.
@@ -55,8 +56,8 @@ fn talkie_layer(
     mut k := qkv.pop() else []
     mut q := qkv.pop() else []
     lc, ls := layer_rot(m, l, pos, cs, sn)
-    qk_ready(m, l, mut q, cfg.n_heads, l.qn, lc, ls)
-    qk_ready(m, l, mut k, cfg.n_kv, l.kn, lc, ls)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, lc, ls)
     kv_add1(mut kv, k, v, m)
     att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
     so := tk.o_s[li]
@@ -91,3 +92,55 @@ fn gload_talkie(d bytes, g Gguf, n_layers int) Talkie ! Fail
         os.push(talkie_one(d, g, "{p}.attn_output.scale", 1.0)?)
         ds.push(talkie_one(d, g, "{p}.ffn_down.scale", 1.0)?)
     Talkie(skip: skip, o_s: os, down_s: ds)
+
+## Feeds `toks` at `c.pos..` through Talkie together and returns each
+## token's last hidden state: the numbers `talkie_step` gives for each in
+## turn, each product run once for all the tokens (`matvecs_k`, `mlp_tokens`).
+fn talkie_steps(m Model, tk Talkie, mut c Cache, toks List[int]) List[List[float]]
+    cfg := m.cfg
+    nt := toks.len()
+    p0 := c.pos
+    cs := [[((p0 + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
+    sn := [[((p0 + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
+    e0s := [rms_plain(embed_at(m, toks[t], p0 + t), cfg.eps) for t in 0..nt]
+    mut xs := e0s
+    mut no := List[int]()
+    for li in 0..m.layers.len()
+        l := m.layers[li]
+        hs := [pre_norm(m, x, l.ln1, l.ln1b) par for x in xs]
+        mut qkv := layer_qkv_k(m, l, hs, mut no)
+        vs := qkv.pop() else []
+        ks0 := qkv.pop() else []
+        qs0 := qkv.pop() else []
+        qks := [glim_qk(m, l, qs0[t], ks0[t], p0 + t, cs[t], sn[t]) par for t in 0..nt]
+        for t in 0..nt
+            kv_add1(mut c.kv[li], qks[t].1, vs[t], m)
+        atts := [
+            attention_ao(
+                qks[t].0,
+                c.kv[li],
+                p0 + t + 1,
+                cfg.n_heads,
+                cfg.n_kv,
+                cfg.hd,
+                att_opt(cfg, l, p0 + t + 1),
+            )
+            for t in 0..nt
+        ]
+        os := matvecs_k(m.d, [l.o], m.bf, atts)[0]
+        so := tk.o_s[li]
+        x2s := [talkie_add(xs[t], os[t], so, cfg.dim) par for t in 0..nt]
+        h2s := [pre_norm(m, x, l.ln2, l.ln2b) par for x in x2s]
+        dns := mlp_tokens(m, l, h2s, xs, mut no)
+        sd := tk.down_s[li]
+        s := tk.skip[li]
+        xs = [
+            talkie_add(talkie_add(x2s[t], dns[t], sd, cfg.dim), e0s[t], s, cfg.dim) par
+            for t in 0..nt
+        ]
+    c.pos += nt
+    xs
+
+## `x + y * s` over the first `dim` numbers.
+fn talkie_add(x List[float], y List[float], s float, dim int) List[float]
+    [x[i] + y[i] * s for i in 0..dim]
