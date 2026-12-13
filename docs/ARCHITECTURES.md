@@ -506,7 +506,7 @@ their main model through `--helper` ([USAGE](USAGE.md), "A helper model drafts")
 `dflash` runs the plain DFlash graph only; its DSpark, DFlash2 and LiliCorr variants are
 refused.
 
-## Decision models (1)
+## Decision models (2)
 
 `clef` answers the questions of a request in one pass and writes no text
 (`ail-llm decide`, [USAGE](USAGE.md#decision-models-decide)): its Qwen 3.5 backbone runs as
@@ -515,9 +515,18 @@ decision file is refused. Checked against llama-server's `/v1/systemone` with
 ggml-org's Clef-Flash Q4_K_M (cloud x86-64): the same prompt tokens (381 and 253) and every
 probability within 0.0008 of llama.cpp's, the same choices.
 
-## Other decoders, not yet (3)
+`vllm-decision2` (vLLM Semantic Router's Decision 2.0) runs its Qwen 3 backbone as `qwen3`,
+a prompt a question, and scores each option from its last token and the question's. Checked
+against llama-server with Decision-2.0-Kai-0.6B converted by llama.cpp's
+`convert_hf_to_gguf.py` (Q8_0; the published GGUFs are an older layout llama.cpp does not
+load): the model's nine valid validation cases give the same answers, choices and token
+counts, probabilities within 0.008 and expected scores within 0.023; llama.cpp's own
+f16 and f32 caches differ by a third of that, ail-llm's f64 sits beyond its f32 one.
+The tenth case is refused with llama.cpp's message.
 
-`gptj`, `clef-omni` (Clef with audio and video input), `vllm-decision2`
+## Other decoders, not yet (2)
+
+`gptj`, `clef-omni` (Clef with audio and video input)
 
 ## Checked on the PC
 
