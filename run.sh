@@ -27,6 +27,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 pin="$(cat .ail-version)"
+# Transparent huge pages over AIL's heap on Linux (AIL_HUGE_PAGES, AIL's mem.tune.1): far fewer
+# page faults as the heap grows. On a 4-core x86-64 box, prompts of 400 tokens run 4-8% faster
+# (Qwen3.5, RWKV7, Mamba, LFM2, dense) and the peak resident size grows ~3%; the numbers are the
+# same bits. No effect on macOS or Windows. AIL_HUGE_PAGES=0 turns it off.
+export AIL_HUGE_PAGES="${AIL_HUGE_PAGES:-1}"
 
 # --accel: the matrix kernels in their GPU shape (quant.ail, qdot4), built with AIL's
 # `accel` offload, which runs them as Metal kernels on macOS and on the CPU elsewhere.

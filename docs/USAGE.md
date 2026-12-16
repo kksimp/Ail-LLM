@@ -39,6 +39,12 @@ With neither `AIL_THREADS` nor `--threads` set, ail-llm caps the pool at the phy
 on a 5900X (12 cores, 24 threads, `--act 8`) 6 to 12 threads decoded 28 tok/s and 24 threads 21.
 `AIL_LLM_PHYSICAL=0` keeps every logical core.
 
+`run.sh` sets `AIL_HUGE_PAGES=1` unless it is already set: AIL then asks Linux for transparent huge
+pages over its heap, which cuts the page faults of a growing heap (prompts of 400 tokens 4-8% faster
+on a 4-core x86-64 box, peak resident size ~3% higher, the same bits). It does nothing on macOS
+or Windows. `AIL_HUGE_PAGES=0 ./run.sh ...` turns it off; running `build/ail-llm` directly leaves
+it off unless the variable is set.
+
 `--gpu-head exact` (also `serve ... --gpu-head exact`) runs the output head's 4-bit product
 on the GPU through AIL's own kernels only (`std.gpu`: the `block_u4i8` integer kernel and the
 binary64 `fold` of `std.gpu.decode`), so it runs on Metal (macOS) and on Vulkan (Linux) alike:

@@ -16,7 +16,8 @@
 # nothing rotates.
 #
 # The tokens so far are `Cache.conv[0]` (one number a position), so cuts and
-# prefix files keep the router's inputs. A token runs alone (`gsw_step`).
+# prefix files keep the router's inputs. A pass runs its tokens together
+# (`gsw_steps`), the numbers of each token's step (`gsw_step`).
 
 ## A matrix's LoRA: every slot's `a` (`rank` rows) and `b` (`outs` rows).
 pub struct GswLin
@@ -49,11 +50,17 @@ fn is_gsw(m Model) bool
 
 ## `x` through matrix `w` plus its LoRA delta of slot `s`.
 fn gsw_mm(m Model, w QLin, lo GswLin, s int, x List[float]) List[float]
+    gsw_plus(matvec(m.d, w, m.bf, x), gsw_delta(m, lo, s, x))
+
+## The LoRA delta `B_s (A_s x)` of slot `s`.
+fn gsw_delta(m Model, lo GswLin, s int, x List[float]) List[float]
     a := glin_rows(lo.a, lo.dt_a, s * lo.rank, (s + 1) * lo.rank)
     b := glin_rows(lo.b, lo.dt_b, s * lo.outs, (s + 1) * lo.outs)
-    base := matvec(m.d, w, m.bf, x)
-    dl := matvec(m.d, b, m.bf, matvec(m.d, a, m.bf, x))
-    [base[i] + dl[i] for i in 0..base.len()]
+    matvec(m.d, b, m.bf, matvec(m.d, a, m.bf, x))
+
+## `y + d`, element by element.
+fn gsw_plus(y List[float], d List[float]) List[float]
+    [y[i] + d[i] for i in 0..y.len()]
 
 ## The adapter slot of the last of the tokens `toks` (the router).
 fn gsw_slot(gw Gsw, toks List[float]) int
@@ -97,9 +104,12 @@ fn gsw_step(m Model, gw Gsw, mut c Cache, tok int) List[float]
         l := m.layers[li]
         lo := gw.layers[li]
         h := pre_norm(m, x, l.ln1, l.ln1b)
-        mut q := gsw_mm(m, l.q, lo.q, s, h)
-        mut k := gsw_mm(m, l.k, lo.k, s, h)
-        v := gsw_mm(m, l.v, lo.v, s, h)
+        # q, k and v (and below gate and up) in one product of `h`: it is
+        # packed once.
+        qkv := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+        mut q := gsw_plus(qkv[0], gsw_delta(m, lo.q, s, h))
+        mut k := gsw_plus(qkv[1], gsw_delta(m, lo.k, s, h))
+        v := gsw_plus(qkv[2], gsw_delta(m, lo.v, s, h))
         if gw.rope
             qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, cs, sn)
             qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, cs, sn)
@@ -116,13 +126,101 @@ fn gsw_step(m Model, gw Gsw, mut c Cache, tok int) List[float]
         o := gsw_mm(m, l.o, lo.o, s, att)
         x2 := [x[i] + o[i] * rs for i in 0..cfg.dim]
         h2 := pre_norm(m, x2, l.ln2, l.ln2b)
-        gt := gsw_mm(m, l.gate, lo.g, s, h2)
-        up := gsw_mm(m, l.up, lo.u, s, h2)
+        gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
+        gt := gsw_plus(gu[0], gsw_delta(m, lo.g, s, h2))
+        up := gsw_plus(gu[1], gsw_delta(m, lo.u, s, h2))
         a := [gt[i] / (1.0 + (-gt[i]).exp()) * up[i] for i in 0..gt.len()]
         dn := gsw_mm(m, l.down, lo.dn, s, a)
         x = [x2[i] + dn[i] * rs for i in 0..cfg.dim]
     c.pos += 1
     x
+
+## `gsw_mm` of a pass's inputs `xs` through each of `ws` with its LoRA in
+## `los`, token `t` with slot `ss[t]`: the matrices' products once for all
+## the tokens (`xs` packed once), each slot's LoRA once for the tokens that
+## have it.
+fn gsw_mm_k(
+    m Model,
+    ws List[QLin],
+    los List[GswLin],
+    ss List[int],
+    xs List[List[float]],
+) List[List[List[float]]]
+    nt := xs.len()
+    mut out := matvecs_k(m.d, ws, m.bf, xs)
+    mut done := [false for _t in 0..nt]
+    for t0 in 0..nt
+        if done[t0]
+            continue
+        s := ss[t0]
+        mut ts := List[int]()
+        for t in t0..nt
+            if ss[t] == s
+                ts.push(t)
+                done[t] = true
+        ins := [xs[t] for t in ts]
+        for w in 0..ws.len()
+            lo := los[w]
+            a := glin_rows(lo.a, lo.dt_a, s * lo.rank, (s + 1) * lo.rank)
+            b := glin_rows(lo.b, lo.dt_b, s * lo.outs, (s + 1) * lo.outs)
+            dl := matvecs_k(m.d, [b], m.bf, matvecs_k(m.d, [a], m.bf, ins)[0])[0]
+            for j in 0..ts.len()
+                t := ts[j]
+                out[w][t] = gsw_plus(out[w][t], dl[j])
+    out
+
+## `gsw_step` for the tokens `toks` from position `c.pos`: each matrix's
+## products once for all of them (`gsw_mm_k`), each token's attention
+## against its own positions; every token's numbers those of its step.
+fn gsw_steps(m Model, gw Gsw, mut c Cache, toks List[int]) List[List[float]]
+    if toks.len() == 1
+        return [gsw_step(m, gw, mut c, toks[0])]
+    cfg := m.cfg
+    dim := cfg.dim
+    nt := toks.len()
+    p0 := c.pos
+    rs := cfg.residual_scale
+    mut ss := List[int]()
+    mut ets := List[int]()
+    for tok in toks
+        c.conv[0].v.push(tok.to_float())
+        ss.push(gsw_slot(gw, c.conv[0].v))
+        mut et := tok
+        for i in 0..gw.act.len()
+            if gw.act[i] == tok
+                et = gw.sub[i]
+        ets.push(et)
+    css := [[((p0 + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
+    sns := [[((p0 + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
+    mut xs := [embed_row(m, et) for et in ets]
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        lo := gw.layers[li]
+        hs := [pre_norm(m, xs[t], l.ln1, l.ln1b) par for t in 0..nt]
+        mut qkv := gsw_mm_k(m, [l.q, l.k, l.v], [lo.q, lo.k, lo.v], ss, hs)
+        vs := qkv.pop() else []
+        mut ks := qkv.pop() else []
+        mut qs := qkv.pop() else []
+        if gw.rope
+            qs = [qk_of(m, l, qs[t], cfg.n_heads, l.qn, l.qnb, css[t], sns[t]) par for t in 0..nt]
+            ks = [qk_of(m, l, ks[t], cfg.n_kv, l.kn, l.knb, css[t], sns[t]) par for t in 0..nt]
+        for t in 0..nt
+            kv_add1(mut c.kv[li], ks[t], vs[t], m)
+        atts := heads_k(m, l, qs, c.kv[li], [t for t in 0..nt], p0, false)
+        os := gsw_mm_k(m, [l.o], [lo.o], ss, atts)[0]
+        x2s := [[xs[t][i] + os[t][i] * rs for i in 0..dim] par for t in 0..nt]
+        h2s := [pre_norm(m, x2s[t], l.ln2, l.ln2b) par for t in 0..nt]
+        mut gu := gsw_mm_k(m, [l.gate, l.up], [lo.g, lo.u], ss, h2s)
+        ups := gu.pop() else []
+        gts := gu.pop() else []
+        acts := [
+            [gts[t][i] / (1.0 + (-gts[t][i]).exp()) * ups[t][i] for i in 0..gts[t].len()] par
+            for t in 0..nt
+        ]
+        dns := gsw_mm_k(m, [l.down], [lo.dn], ss, acts)[0]
+        xs = [[x2s[t][i] + dns[t][i] * rs for i in 0..dim] par for t in 0..nt]
+    c.pos += nt
+    xs
 
 ## The LoRA of matrix `name` (`{name}.lora_a`, `{name}.lora_b`) of `slots`
 ## slots.

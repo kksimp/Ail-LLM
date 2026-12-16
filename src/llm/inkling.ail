@@ -24,8 +24,9 @@
 # k, v and MLP inputs through low-rank gates. Each pass has its own cache
 # slot (keys, values and convolution inputs).
 #
-# A token runs alone (`ink_step`). Each slot's history is `Cache.conv`, a row
-# a position: the key, value, attention and MLP convolution inputs, then the
+# A pass runs its tokens together (`ink_steps`), the numbers of each
+# token's step (`ink_step`). Each slot's history is `Cache.conv`, a row a
+# position: the key, value, attention and MLP convolution inputs, then the
 # keys and values (`ink_row`).
 
 pub struct InkLayer
@@ -181,52 +182,7 @@ fn ink_layer(
     k := ink_clip(kc, [], nkv, hd, ik.qk_clip)
     v := [rms_plain(vc[g * hd..(g + 1) * hd], eps) for g in 0..nkv].flatten()
     r := [x * t for x in ink_clip(r0, il.relclip, nh, ik.n_rel, ik.rel_clip)]
-    extent := if l.swa then cfg.swa else ik.extent
-    from := if l.swa then (pos + 1 - cfg.swa).max(0) else 0
-    mut att := List[float]()
-    rep := nh / nkv
-    ko := 2 * nk + 2 * dim
-    vo := ko + nk
-    sc := 1.0 / hd.to_float().sqrt()
-    for h in 0..nh
-        g := h / rep
-        mut ss := List[float]()
-        for tp in from..pos + 1
-            d := pos - tp
-            e := d.min(extent)
-            mut b := 0.0
-            if e < extent
-                for j in 0..ik.n_rel
-                    b += il.relb[e * ik.n_rel + j] * r[h * ik.n_rel + j]
-            mut dot := 0.0
-            if tp == pos
-                for i in 0..hd
-                    dot += q[h * hd + i] * k[g * hd + i]
-            else
-                base := tp * w + ko + g * hd
-                for i in 0..hd
-                    dot += q[h * hd + i] * hist.v[base + i]
-            ss.push(dot * sc + b - sinks[h])
-        mut mx := 0.0
-        for x in ss
-            if x > mx
-                mx = x
-        ex := [(x - mx).exp() for x in ss]
-        mut den := (-mx).exp()
-        for x in ex
-            den += x
-        mut o := [0.0 for _i in 0..hd]
-        for j in 0..ex.len()
-            tp := from + j
-            p := ex[j] / den
-            if tp == pos
-                for i in 0..hd
-                    o[i] += p * v[g * hd + i]
-            else
-                base := tp * w + vo + g * hd
-                for i in 0..hd
-                    o[i] += p * hist.v[base + i]
-        att.extend(o)
+    att := ink_att(cfg, ik, il, l.swa, hist.v, w, pos, q, k, v, r, sinks)
     gt := matvec(m.d, il.gate, m.bf, ins[0])
     gated := [att[i] * sigmoid(gt[i]) for i in 0..att.len()]
     ain := matvec(m.d, l.o, m.bf, gated)
@@ -250,6 +206,77 @@ fn ink_layer(
     hist.v.extend(k)
     hist.v.extend(v)
     [cur2[i] + fout[i] for i in 0..dim]
+
+## Each head's attention at position `pos` of a layer (window or full,
+## `swa`) over the history rows `hv` (`w` numbers each) before it and the
+## token's own keys `k` and values `v`: scores plus the distance bias of
+## `r`, less the head's sink, with a zero sink in the softmax.
+fn ink_att(
+    cfg Config,
+    ik Ink,
+    il InkLayer,
+    swa bool,
+    hv List[float],
+    w int,
+    pos int,
+    q List[float],
+    k List[float],
+    v List[float],
+    r List[float],
+    sinks List[float],
+) List[float]
+    hd := cfg.hd
+    nh := cfg.n_heads
+    nkv := cfg.n_kv
+    nk := nkv * hd
+    dim := cfg.dim
+    extent := if swa then cfg.swa else ik.extent
+    from := if swa then (pos + 1 - cfg.swa).max(0) else 0
+    mut att := List[float]()
+    rep := nh / nkv
+    ko := 2 * nk + 2 * dim
+    vo := ko + nk
+    sc := 1.0 / hd.to_float().sqrt()
+    for h in 0..nh
+        g := h / rep
+        mut ss := List[float]()
+        for tp in from..pos + 1
+            d := pos - tp
+            e := d.min(extent)
+            mut b := 0.0
+            if e < extent
+                for j in 0..ik.n_rel
+                    b += il.relb[e * ik.n_rel + j] * r[h * ik.n_rel + j]
+            mut dot := 0.0
+            if tp == pos
+                for i in 0..hd
+                    dot += q[h * hd + i] * k[g * hd + i]
+            else
+                base := tp * w + ko + g * hd
+                for i in 0..hd
+                    dot += q[h * hd + i] * hv[base + i]
+            ss.push(dot * sc + b - sinks[h])
+        mut mx := 0.0
+        for x in ss
+            if x > mx
+                mx = x
+        ex := [(x - mx).exp() for x in ss]
+        mut den := (-mx).exp()
+        for x in ex
+            den += x
+        mut o := [0.0 for _i in 0..hd]
+        for j in 0..ex.len()
+            tp := from + j
+            p := ex[j] / den
+            if tp == pos
+                for i in 0..hd
+                    o[i] += p * v[g * hd + i]
+            else
+                base := tp * w + vo + g * hd
+                for i in 0..hd
+                    o[i] += p * hv[base + i]
+        att.extend(o)
+    att
 
 ## The causal short convolution at position `pos` of input `x` (channels at
 ## offset `off` of each history row of `w` numbers): `n` taps a channel of
@@ -334,7 +361,7 @@ fn ink_control(m Model, il InkLayer, j int, cur List[float], msg List[float]) Li
     z := rms_plain(cur, 0.000001).concat(rms_plain(msg, 0.000001))
     gt := matvec(m.d, il.ctrl[3 * j], m.bf, z)
     gf := matvecs(m.d, [il.ctrl[3 * j + 1], il.ctrl[3 * j + 2]], m.bf, gt)
-    [cur[i] - gf[1][i].tanh() * cur[i] + gf[0][i].tanh() * msg[i] for i in 0..cur.len()]
+    ink_gated(cur, msg, gf[0], gf[1])
 
 ## The experts of the MLP's normed input `x`: SiTU of each picked expert's
 ## gate and up, then its down, weighed by the router.
@@ -349,20 +376,247 @@ fn ink_moe(m Model, ik Ink, mo Moe, x List[float]) List[float]
     b := ik.beta
     lb := ik.lbeta
     for j in 0..ids.len()
-        g := gu[2 * j]
-        u := gu[2 * j + 1]
-        act := [
-            b
-                * (g[i] / b).tanh()
-                * sigmoid(g[i])
-                * (if lb > 0.0 then lb * (u[i] / lb).tanh() else u[i])
-            for i in 0..g.len()
-        ]
+        act := ink_situ(b, lb, gu[2 * j], gu[2 * j + 1])
         y := matvec(m.d, expert_down(mo, ids[j]), m.bf, act)
         wj := wts[j]
         for i in 0..mo.dim
             out[i] += y[i] * wj
     out
+
+## `cur - tanh(gf) cur + tanh(gg) msg`, element by element (`ink_control`).
+fn ink_gated(cur List[float], msg List[float], gg List[float], gf List[float]) List[float]
+    [cur[i] - gf[i].tanh() * cur[i] + gg[i].tanh() * msg[i] for i in 0..cur.len()]
+
+## SiTU of an expert's gate `g` and up `u`: `b tanh(g / b) sigmoid(g)`
+## times `lb tanh(u / lb)` (`u` where `lb` is 0).
+fn ink_situ(b float, lb float, g List[float], u List[float]) List[float]
+    [
+        b * (g[i] / b).tanh() * sigmoid(g[i]) * (if lb > 0.0 then lb * (u[i] / lb).tanh() else u[i])
+        for i in 0..g.len()
+    ]
+
+## `ink_step` for the tokens `toks` from position `c.pos`: each layer's
+## products once for all of them (`ink_layer_k`); every token's numbers
+## those of its step.
+fn ink_steps(m Model, ik Ink, mut c Cache, toks List[int]) List[List[float]]
+    if toks.len() == 1
+        return [ink_step(m, ik, mut c, toks[0])]
+    p0 := c.pos
+    dim := m.cfg.dim
+    nt := toks.len()
+    mut curs := [rms(embed_row(m, tok), ik.tok_norm, m.cfg.eps) for tok in toks]
+    taus := [1.0 + ik.alpha * (((p0 + t).to_float() + 1.0) / ik.floor).max(1.0).ln() for t in 0..nt]
+    mut blockss := [List[List[float]]() for _t in 0..nt]
+    none_msgs := [List[List[float]]() for _t in 0..nt]
+    n := ik.layers.len()
+    if ik.passes == 0
+        for i in 0..n
+            curs = ink_layer_k(m, ik, i, i, curs, mut blockss, mut c, p0, taus, none_msgs)
+    else
+        for i in 0..ik.start
+            curs = ink_layer_k(m, ik, i, i, curs, mut blockss, mut c, p0, taus, none_msgs)
+        prelude := curs
+        pre := blockss[0].len()
+        pre_blocks := blockss
+        for p in 0..ik.passes
+            mut banks := [List[List[float]]() for _t in 0..nt]
+            mut bank_outs := [List[float]() for _t in 0..nt]
+            if p > 0
+                banks = [blockss[t][pre + 1..] for t in 0..nt]
+                bank_outs = curs
+                curs = prelude
+                blockss = pre_blocks
+            for ip in ik.start..ik.end
+                sl := if p == 0 then ip else n + (p - 1) * (ik.end - ik.start) + ip - ik.start
+                mut msgss := none_msgs
+                if p > 0
+                    mq := ik.layers[ip].mq
+                    msgss = [ink_mix(banks[t], bank_outs[t], mq, dim) par for t in 0..nt]
+                curs = ink_layer_k(m, ik, sl, ip, curs, mut blockss, mut c, p0, taus, msgss)
+        for i in ik.end..n
+            curs = ink_layer_k(m, ik, i, i, curs, mut blockss, mut c, p0, taus, none_msgs)
+    c.pos += nt
+    [ink_mix(blockss[t], curs[t], ik.out_q, dim)[0] par for t in 0..nt]
+
+## `ink_layer` for a pass's tokens (from position `p0`): the products once
+## for all of them. Each token's history row is laid down first with its
+## key and value inputs, and every other part is written as soon as it is
+## known, so each token's convolutions and attention read the rows before
+## it as its step would.
+fn ink_layer_k(
+    m Model,
+    ik Ink,
+    s int,
+    ip int,
+    curs List[List[float]],
+    mut blockss List[List[List[float]]],
+    mut c Cache,
+    p0 int,
+    taus List[float],
+    msgss List[List[List[float]]],
+) List[List[float]]
+    cfg := m.cfg
+    il := ik.layers[ip]
+    l := m.layers[ip]
+    dim := cfg.dim
+    hd := cfg.hd
+    nh := cfg.n_heads
+    nkv := cfg.n_kv
+    nk := nkv * hd
+    eps := cfg.eps
+    nt := curs.len()
+    mut ins := [curs, curs, curs]
+    if il.aq.len() > 0
+        mixed := [ink_mix(blockss[t], curs[t], il.aq, dim) par for t in 0..nt]
+        ins = [[mixed[t][(if l.swa then 0 else j)] for t in 0..nt] for j in 0..3]
+    if msgss[0].len() == 4
+        ins = [ink_control_k(m, il, j, ins[j], [msgss[t][j] for t in 0..nt]) for j in 0..3]
+    i0 := ins[0]
+    i1 := ins[1]
+    i2 := ins[2]
+    in0 := [rms(i0[t], if l.swa then il.an else il.qn, eps) par for t in 0..nt]
+    in1 := [rms(i1[t], if l.swa then il.an else il.kn, eps) par for t in 0..nt]
+    in2 := [rms(i2[t], if l.swa then il.an else il.vn, eps) par for t in 0..nt]
+    hist := c.conv[s]
+    w := c.conv_w
+    nc := ik.n_conv
+    q0s := matvecs_k(m.d, [l.q], m.bf, in0)[0]
+    kins := matvecs_k(m.d, [l.k], m.bf, in1)[0]
+    vins := matvecs_k(m.d, [l.v], m.bf, in2)[0]
+    none_t := [List[float]() for _t in 0..nt]
+    kts := if il.taps.len() == 2 then matvecs_k(m.d, [il.taps[0]], m.bf, in1)[0] else none_t
+    vts := if il.taps.len() == 2 then matvecs_k(m.d, [il.taps[1]], m.bf, in2)[0] else none_t
+    r0s := matvecs_k(m.d, [il.rel], m.bf, in0)[0]
+    sinkss := matvecs_k(m.d, [il.sink], m.bf, in0)[0]
+    gts := matvecs_k(m.d, [il.gate], m.bf, in0)[0]
+    # The pass's rows: the key and value inputs now, the rest below.
+    for t in 0..nt
+        hist.v.extend(kins[t])
+        hist.v.extend(vins[t])
+        hist.v.extend([0.0 for _i in 0..2 * dim + 2 * nk])
+    hv := hist.v
+    kcs := [ink_conv(hv, p0 + t, w, 0, kins[t], il.kconv, kts[t], nkv, nc) par for t in 0..nt]
+    vcs := [ink_conv(hv, p0 + t, w, nk, vins[t], il.vconv, vts[t], nkv, nc) par for t in 0..nt]
+    ks := [ink_clip(kcs[t], [], nkv, hd, ik.qk_clip) par for t in 0..nt]
+    vs := [
+        [rms_plain(vcs[t][g * hd..(g + 1) * hd], eps) for g in 0..nkv].flatten() par
+        for t in 0..nt
+    ]
+    for t in 0..nt
+        ink_put(hist, (p0 + t) * w + 2 * nk + 2 * dim, ks[t])
+        ink_put(hist, (p0 + t) * w + 3 * nk + 2 * dim, vs[t])
+    qs := [
+        ink_scaled(
+            ink_clip(q0s[t], il.qclip, nh, hd, ik.qk_clip),
+            if l.swa then 1.0 else taus[t],
+        ) par
+        for t in 0..nt
+    ]
+    rs := [
+        ink_scaled(
+            ink_clip(r0s[t], il.relclip, nh, ik.n_rel, ik.rel_clip),
+            if l.swa then 1.0 else taus[t],
+        ) par
+        for t in 0..nt
+    ]
+    hv2 := hist.v
+    atts := [
+        ink_att(cfg, ik, il, l.swa, hv2, w, p0 + t, qs[t], ks[t], vs[t], rs[t], sinkss[t]) par
+        for t in 0..nt
+    ]
+    gated := [[atts[t][i] * sigmoid(gts[t][i]) for i in 0..atts[t].len()] par for t in 0..nt]
+    ains := matvecs_k(m.d, [l.o], m.bf, gated)[0]
+    for t in 0..nt
+        ink_put(hist, (p0 + t) * w + 2 * nk, ains[t])
+    hv3 := hist.v
+    aouts := [ink_conv(hv3, p0 + t, w, 2 * nk, ains[t], il.aconv, [], 1, nc) par for t in 0..nt]
+    mut cur2s := aouts
+    if ip % ik.block == 0
+        for t in 0..nt
+            blockss[t].push(curs[t])
+    else
+        cur2s = [[curs[t][i] + aouts[t][i] for i in 0..dim] par for t in 0..nt]
+    mut xs := [ink_mix(blockss[t], cur2s[t], il.fq, dim)[0] par for t in 0..nt]
+    if msgss[0].len() == 4
+        xs = ink_control_k(m, il, 3, xs, [msgss[t][3] for t in 0..nt])
+    mut fins := [[0.0 for _i in 0..dim] for _t in 0..nt]
+    if mo := l.moe
+        fins = ink_moe_k(m, ik, mo, [rms(xs[t], il.fnorm, eps) par for t in 0..nt])
+    for t in 0..nt
+        ink_put(hist, (p0 + t) * w + 2 * nk + dim, fins[t])
+    hv4 := hist.v
+    fouts := [
+        ink_conv(hv4, p0 + t, w, 2 * nk + dim, fins[t], il.fconv, [], 1, nc) par
+        for t in 0..nt
+    ]
+    [[cur2s[t][i] + fouts[t][i] for i in 0..dim] par for t in 0..nt]
+
+## `xs` times `k`.
+fn ink_scaled(xs List[float], k float) List[float]
+    [x * k for x in xs]
+
+## `xs` written into `hist` from `at`.
+fn ink_put(hist ref ConvHist, at int, xs List[float])
+    for i in 0..xs.len()
+        hist.v[at + i] = xs[i]
+
+## `ink_control` of a pass's inputs `curs` and messages `msgs`: the
+## products once for all the tokens.
+fn ink_control_k(
+    m Model,
+    il InkLayer,
+    j int,
+    curs List[List[float]],
+    msgs List[List[float]],
+) List[List[float]]
+    nt := curs.len()
+    zs := [rms_plain(curs[t], 0.000001).concat(rms_plain(msgs[t], 0.000001)) par for t in 0..nt]
+    gts := matvecs_k(m.d, [il.ctrl[3 * j]], m.bf, zs)[0]
+    gf := matvecs_k(m.d, [il.ctrl[3 * j + 1], il.ctrl[3 * j + 2]], m.bf, gts)
+    gg := gf[0]
+    gr := gf[1]
+    [ink_gated(curs[t], msgs[t], gg[t], gr[t]) par for t in 0..nt]
+
+## `ink_moe` of a pass's normed inputs `xs`: the router once for all the
+## tokens, each picked expert's products once for the tokens that picked
+## it; every token's sum in its own order of experts.
+fn ink_moe_k(m Model, ik Ink, mo Moe, xs List[List[float]]) List[List[float]]
+    nt := xs.len()
+    r := mo.router
+    lgs := if r.q.len() > 0 then [router_logits(m, r, x) for x in xs] else [
+        router_part(m, r, xs[t], 0, r.rows) par
+        for t in 0..nt
+    ]
+    picks := [moe_pick(mo, lgs[t]) par for t in 0..nt]
+    mut toks := [List[int]() for _e in 0..mo.n]
+    for t in 0..nt
+        ids, _w := picks[t]
+        for e in ids
+            toks[e].push(t)
+    mut ys := [List[List[float]]() for _e in 0..mo.n]
+    for e in 0..mo.n
+        if toks[e].is_empty()
+            continue
+        ins := [xs[t] for t in toks[e]]
+        gu := matvecs_k(m.d, [expert_gate(mo, e), expert_up(mo, e)], m.bf, ins)
+        gs := gu[0]
+        us := gu[1]
+        acts := [ink_situ(ik.beta, ik.lbeta, gs[j], us[j]) par for j in 0..ins.len()]
+        ys[e] = matvecs_k(m.d, [expert_down(mo, e)], m.bf, acts)[0]
+    mut at := [0 for _e in 0..mo.n]
+    mut outs := List[List[float]]()
+    for t in 0..nt
+        ids, wts := picks[t]
+        mut out := [0.0 for _i in 0..mo.dim]
+        for j in 0..ids.len()
+            e := ids[j]
+            y := ys[e][at[e]]
+            at[e] += 1
+            wj := wts[j]
+            for i in 0..mo.dim
+                out[i] += y[i] * wj
+        outs.push(out)
+    outs
 
 ## Inkling 2's own parts, layer by layer, and its numbers.
 fn gload_ink(d bytes, g Gguf, arch str, n_layers int) Ink ! Fail
