@@ -30,7 +30,8 @@
 # `Cache.conv` holds, a layer, a QSA layer's raw indexer key and the pooled
 # key of the block a position completes (`q4x_row` numbers a position); the
 # lists after the layers' hold the PLE layer's convolution input and token
-# a position, `q4x_row` numbers to a list. A token runs alone (`q4x_step`).
+# a position, `q4x_row` numbers to a list. A pass runs its tokens together
+# (`q4x_steps`), the numbers of each token's step (`q4x_step`).
 
 ## A stream read and write: the norm rows, `down` (with the inject rows
 ## after the low-rank ones where `fused`), the inject apart, and `up`.
@@ -130,25 +131,168 @@ fn q4x_step(m Model, d Q4x, mut c Cache, tok int) List[float]
 ## weight of its output (empty without an inject).
 fn q4x_mix(m Model, d Q4x, hc Q4xHc, xs List[List[float]])(List[float], List[float])
     dim := m.cfg.dim
-    eps := m.cfg.eps
     n := d.hc
     nf := n.to_float()
-    mut flat := List[float]()
-    for s in 0..n
-        flat.extend(rms(xs[s], hc.norm[s * dim..(s + 1) * dim], eps))
+    flat := q4x_flat(xs, hc.norm, dim, m.cfg.eps)
     li := [v / nf for v in matvec(m.d, hc.down, m.bf, flat)]
     mut inj := List[float]()
     if hc.fused
         inj = li[d.lr..d.lr + n]
     elif ij := hc.inj
         inj = [v / nf for v in matvec(m.d, ij, m.bf, flat)]
-    lo := [v / (1.0 + (-v).exp()) for v in li[0..d.lr]]
-    gate := matvec(m.d, hc.up, m.bf, lo)
+    gate := matvec(m.d, hc.up, m.bf, q4x_lo(li, d.lr))
+    (q4x_mixed(flat, gate, n, dim), q4x_w(inj))
+
+## The streams `xs`, each RMS-normed with its row of `norm`, side by side.
+fn q4x_flat(xs List[List[float]], norm List[float], dim int, eps float) List[float]
+    mut flat := List[float]()
+    for s in 0..xs.len()
+        flat.extend(rms(xs[s], norm[s * dim..(s + 1) * dim], eps))
+    flat
+
+## SiLU of the low-rank part (the first `lr`) of `li`.
+fn q4x_lo(li List[float], lr int) List[float]
+    [v / (1.0 + (-v).exp()) for v in li[0..lr]]
+
+## The mean over the `n` normed streams of `flat` times the sigmoid of
+## their gates.
+fn q4x_mixed(flat List[float], gate List[float], n int, dim int) List[float]
+    nf := n.to_float()
     mut mixed := [0.0 for _i in 0..dim]
     for s in 0..n
         for i in 0..dim
             mixed[i] += flat[s * dim + i] / (1.0 + (-gate[s * dim + i]).exp())
-    ([v / nf for v in mixed], [2.0 / (1.0 + (-v).exp()) for v in inj])
+    [v / nf for v in mixed]
+
+## Each stream's weight of the output, `2 sigmoid(inj)`.
+fn q4x_w(inj List[float]) List[float]
+    [2.0 / (1.0 + (-v).exp()) for v in inj]
+
+## `q4x_mix` of a pass's streams `xss` (a list a token): the products once
+## for all the tokens.
+fn q4x_mix_k(
+    m Model,
+    d Q4x,
+    hc Q4xHc,
+    xss List[List[List[float]]],
+)(List[List[float]], List[List[float]])
+    dim := m.cfg.dim
+    eps := m.cfg.eps
+    n := d.hc
+    nf := n.to_float()
+    nt := xss.len()
+    flats := [q4x_flat(xss[t], hc.norm, dim, eps) par for t in 0..nt]
+    l0 := matvecs_k(m.d, [hc.down], m.bf, flats)[0]
+    lis := [[v / nf for v in l0[t]] par for t in 0..nt]
+    mut injs := [List[float]() for _t in 0..nt]
+    if hc.fused
+        injs = [lis[t][d.lr..d.lr + n] for t in 0..nt]
+    elif ij := hc.inj
+        i0 := matvecs_k(m.d, [ij], m.bf, flats)[0]
+        injs = [[v / nf for v in i0[t]] par for t in 0..nt]
+    los := [q4x_lo(lis[t], d.lr) par for t in 0..nt]
+    gates := matvecs_k(m.d, [hc.up], m.bf, los)[0]
+    mixed := [q4x_mixed(flats[t], gates[t], n, dim) par for t in 0..nt]
+    (mixed, [q4x_w(injs[t]) par for t in 0..nt])
+
+## `q4x_step` for the tokens `toks` from position `c.pos`: each matrix's
+## products once for all of them; each token's PLE, picks and attention in
+## order. Every token's numbers are those of its step.
+fn q4x_steps(m Model, d Q4x, mut c Cache, toks List[int]) List[List[float]]
+    cfg := m.cfg
+    nt := toks.len()
+    p0 := c.pos
+    css := [[((p0 + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
+    sns := [[((p0 + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
+    mut xss := List[List[List[float]]]()
+    for tok in toks
+        e := embed_row(m, tok)
+        xss.push([e for _s in 0..d.hc])
+    mut no := List[int]()
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        dl := d.layers[li]
+        if dl.pkey != none
+            for t in 0..nt
+                xss[t] = q4x_ple(m, d, dl, xss[t], c.conv, toks[t], p0 + t)
+        curs, ws := q4x_mix_k(m, d, dl.att, xss)
+        mut atts := List[List[float]]()
+        if g := l.gdn
+            p := matvecs_k(m.d, [l.q, l.k, l.v], m.bf, curs)
+            pa := if al := g.alpha then matvecs_k(m.d, [al], m.bf, curs)[0] else List[List[float]]()
+            ys := gdn_run(g, p[0], p[1], p[2], pa, c.gdn[li], cfg.eps)
+            atts = matvecs_k(m.d, [l.o], m.bf, ys)[0]
+        else
+            atts = q4x_att_k(m, d, dl, l, li, curs, mut c, p0, css, sns)
+        xss = [q4x_add(xss[t], atts[t], ws[t]) par for t in 0..nt]
+        cur2s, w2s := q4x_mix_k(m, d, dl.ffn, xss)
+        fs := mlp_tokens(m, l, cur2s, cur2s, mut no)
+        xss = [q4x_add(xss[t], fs[t], w2s[t]) par for t in 0..nt]
+    c.pos += nt
+    outs, _w := q4x_mix_k(m, d, d.head, xss)
+    outs
+
+## A token's full queries `qf` split into its queries, normed and rotated,
+## and their gate (`split_qgate`).
+fn q4x_q(m Model, l Layer, qf List[float], cs List[float], sn List[float]) List[List[float]]
+    cfg := m.cfg
+    q1, qg := split_qgate(qf, cfg.n_heads, cfg.hd)
+    mut q := q1
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, cs, sn)
+    [q, qg]
+
+## `q4x_att` of a pass's inputs `hs` (from position `p0`): the products once
+## for all the tokens, every token's keys and values in the cache, then each
+## token's picks and attention in order.
+fn q4x_att_k(
+    m Model,
+    d Q4x,
+    dl Q4xLayer,
+    l Layer,
+    li int,
+    hs List[List[float]],
+    mut c Cache,
+    p0 int,
+    css List[List[float]],
+    sns List[List[float]],
+) List[List[float]]
+    cfg := m.cfg
+    nt := hs.len()
+    mut no := List[int]()
+    mut qkv := layer_qkv_k(m, l, hs, mut no)
+    vs := qkv.pop() else []
+    ks0 := qkv.pop() else []
+    qfs := qkv.pop() else []
+    qgs := [q4x_q(m, l, qfs[t], css[t], sns[t]) par for t in 0..nt]
+    ks := [qk_of(m, l, ks0[t], cfg.n_kv, l.kn, l.knb, css[t], sns[t]) par for t in 0..nt]
+    for t in 0..nt
+        kv_add1(mut c.kv[li], ks[t], vs[t], m)
+    mut atts := List[List[float]]()
+    if dl.ratio > 0
+        ikw := dl.ik else unreachable("qwen4exp: QSA without its indexer key")
+        iqw := dl.iq else unreachable("qwen4exp: QSA without its indexer query")
+        raws := matvecs_k(m.d, [ikw], m.bf, hs)[0]
+        qrs := matvecs_k(m.d, [iqw], m.bf, hs)[0]
+        for t in 0..nt
+            pos := p0 + t
+            sel := q4x_pick_of(m, d, dl, raws[t], qrs[t], c.conv[li], c.f16, pos, css[t], sns[t])
+            ns := sel.len()
+            kv := c.kv[li]
+            pk := if ns == pos + 1 then kv else kv_pick(kv, sel, cfg.n_kv * cfg.hd)
+            atts.push(attention_ao(
+                qgs[t][0],
+                pk,
+                ns,
+                cfg.n_heads,
+                cfg.n_kv,
+                cfg.hd,
+                att_opt(cfg, l, ns),
+            ))
+    else
+        qs := [qgs[t][0] for t in 0..nt]
+        atts = heads_k(m, l, qs, c.kv[li], [t for t in 0..nt], p0, false)
+    gated := [apply_qgate(atts[t], qgs[t][1]) par for t in 0..nt]
+    matvecs_k(m.d, [l.o], m.bf, gated)[0]
 
 ## Streams `xs` after adding output `y` by each stream's weight `w`.
 fn q4x_add(xs List[List[float]], y List[float], w List[float]) List[List[float]]
@@ -200,13 +344,38 @@ fn q4x_pick(
     cs List[float],
     sn List[float],
 ) List[int]
+    ikw := dl.ik else unreachable("qwen4exp: QSA without its indexer key")
+    iqw := dl.iq else unreachable("qwen4exp: QSA without its indexer query")
+    q4x_pick_of(
+        m,
+        d,
+        dl,
+        matvec(m.d, ikw, m.bf, h),
+        matvec(m.d, iqw, m.bf, h),
+        hc,
+        f16,
+        pos,
+        cs,
+        sn,
+    )
+
+## `q4x_pick` of the indexer's raw key `raw` and query `qr` products.
+fn q4x_pick_of(
+    m Model,
+    d Q4x,
+    dl Q4xLayer,
+    raw List[float],
+    qr List[float],
+    hc ref ConvHist,
+    f16 bool,
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[int]
     w := d.idim
     r := dl.ratio
     eps := m.cfg.eps
     nr := m.inv_freq.len() * 2
-    ikw := dl.ik else unreachable("qwen4exp: QSA without its indexer key")
-    iqw := dl.iq else unreachable("qwen4exp: QSA without its indexer query")
-    raw := matvec(m.d, ikw, m.bf, h)
     hc.v.extend(if f16 then f16_vals(raw, 0, w) else raw)
     hc.v.extend([0.0 for _i in 0..w])
     if (pos + 1) % r == 0
@@ -232,7 +401,6 @@ fn q4x_pick(
         at := pos * 2 * w + w
         for f in 0..w
             hc.v[at + f] = p2[f]
-    qr := matvec(m.d, iqw, m.bf, h)
     mut q := [rms(qr[hh * w..(hh + 1) * w], dl.iqn, eps) for hh in 0..d.nih].flatten()
     rope_part(mut q, d.nih, w, nr, cs, sn)
     nv := (pos + 1) / r

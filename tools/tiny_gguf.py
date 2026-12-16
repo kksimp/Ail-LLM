@@ -229,7 +229,7 @@ def main():
     else:
         w.add_key_value(f"{arch}.attention.head_count", s["heads_arr"], gguf.GGUFValueType.ARRAY,
                         sub_type=gguf.GGUFValueType.UINT32)
-    q_rank, kv_rank, nope, rope = 32, 32, hd, s["rope"]
+    q_rank, kv_rank, nope, rope = s.get("q_rank", 32), s.get("kv_rank", 32), hd, s["rope"]
     if s["mla"]:
         k("attention.key_length", kv_rank + rope)
         k("attention.value_length", kv_rank)
