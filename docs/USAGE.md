@@ -766,6 +766,18 @@ distribution is at most 0.0018 (without the correction: 3 of 12, 1.0 to 1.8 and 
 Whether the answers are as good has not been scored; `tools/check.sh` does not cover this
 mode.
 
+F16 and BF16 matrices keep their weights in this mode. A prompt's passes of more than 16
+tokens take their products in single precision: AIL's `matmul_q` with the kinds `"f16"` and
+`"bf16"` widens each weight exactly to `f32` and adds the `f32` products in order, unfused
+(the same numbers on every machine), and such a model's prompt goes in passes of 32 tokens
+(src/llm/half32.ail). That is not bit-exact. A token alone and a draft's pass (16 tokens at
+most) keep the exact product, so the drafts tried never change the output, but a prompt's
+tokens can differ in the last bits from the same tokens fed one by one (or in short pieces,
+as `serve` may feed a prompt typed ahead). On the cloud x86 box (4 threads, 1.5B, a
+396-token prompt) prefill went from 16-17 to 36 tok/s for F16 and BF16, and the greedy
+output of 4 prompts (160 tokens each, both formats) was the same as with every product in
+doubles.
+
 Q6_K matrices of a GGUF file (a Q4_K_M file's `attn_v`, `ffn_down` and head; every matrix
 of a Q6_K file) take their inputs at one `i8` scale a super-block of 256 in this mode, as
 llama.cpp's CPU products do, with no correction: AIL's `rows_q6_k_sb` joins the sixteen
