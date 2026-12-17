@@ -767,6 +767,26 @@ distribution is at most 0.0018 (without the correction: 3 of 12, 1.0 to 1.8 and 
 Whether the answers are as good has not been scored; `tools/check.sh` does not cover this
 mode.
 
+Q6_K matrices of a GGUF file (a Q4_K_M file's `attn_v`, `ffn_down` and head; every matrix
+of a Q6_K file) take their inputs at one `i8` scale a super-block of 256 in this mode, as
+llama.cpp's CPU products do, with no correction: AIL's `rows_q6_k_sb` joins the sixteen
+group scales in integers and folds once a super-block in double, so a token alone, in a
+block and on every machine gives the same bits (in a 1.5B Q4_K_M, `attn_v` then shares the
+packing of q and k). `AIL_LLM_Q6SB=0` keeps a scale and correction for each group of 16
+(the numbers before 2026-12-13); a prefix file records which. Cloud x86-64, 4 threads,
+`--act 8` (2026-12-13, AIL with `rows_q6_k_sb`), before and after:
+
+| | prompt 128 | prompt 512 | prompt 4,096 | decode |
+|---|---|---|---|---|
+| Qwen2.5 1.5B Q4_K_M | 119 → 137 | 120 → 150 | 98 → 115 | 33.9 → 44.1 |
+| Qwen2.5 1.5B Q6_K | 80 → 130 | 82 → 139 | 70 → 107 | 36.3 → 50.6 |
+| Llama 3.2 1B Q4_K_M | 154 → 214 | 170 → 182 | 121 → 131 | 47.1 → 62.1 |
+| Llama 3.2 1B Q6_K | 114 → 170 | 114 → 180 | 85 → 123 | 35.9 → 45.1 |
+
+The next-token KL divergence from the default mode's distribution, after prompts of 131 to
+2,042 tokens, goes from 0.0006-0.0068 to 0.0067-0.017; llama.cpp's own CPU logits for the
+same tokens are 0.0053-0.016 from it.
+
 ## 16-bit activations, an opt-in mode (`--act 16`)
 
 `--act 16` rounds each group of 64 inputs of a 4-bit layer to a 16-bit integer by its

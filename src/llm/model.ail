@@ -120,6 +120,9 @@ pub struct Config
     pub ctx int = 0
     ## The single-precision CPU attention (`att32_on`, pfatt.ail).
     pub att32 bool = false
+    ## The 8-bit activation mode (`set_act8`): GELU in its exponential form
+    ## (`geglu_fast_into`), whose numbers may part from the exact path's.
+    pub act8 bool = false
     ## Without `att32`, the single-precision CPU attention for a query that
     ## attends to more than this many positions (`att32_from`, pfatt.ail); 0
     ## for none.
@@ -425,6 +428,9 @@ pub struct Cache
     pub act16 bool
     ## Filled in the fast Q6_K mode (`Model.q6_fast`).
     pub q6f bool = false
+    ## Filled with the dense Q6_K products at one activation scale a
+    ## super-block (`q6sb_model`).
+    pub sb bool = false
     ## The state-space layers' recurrent states (ssm.ail), one a layer, and
     ## the states after each position of the last pass; empty without such
     ## layers.
@@ -468,6 +474,7 @@ pub fn new_cache(m Model) Cache
         act8: m.act8,
         act16: m.act16,
         q6f: m.q6_fast,
+        sb: q6sb_model(m),
         ss: ssm_states(m),
         conv: conv_lists(m),
         conv_w: conv_row(m),
@@ -1029,11 +1036,20 @@ fn fold_name(m Model, q QLin) str
         return "in the kernel (bf16 scales copied to half precision)"
     "in AIL (bf16 scales)"
 
+## Whether any dense Q6_K product of `m` takes one activation scale a
+## super-block (`q6sb`): the 8-bit mode's numbers then differ from those
+## before it, so a prefix file records it.
+pub fn q6sb_model(m Model) bool
+    if q6sb(m.head)
+        return true
+    m.layers.any(|l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down].any(|q| q6sb(q)))
+
 ## Turns the 8-bit activation mode (`--act 8`, `QLin.act8`) on or off for
 ## every 4-bit layer of `m`.
 pub fn set_act8(mut m Model, on bool)
     m.act8 = on
     m.cfg.att32 = att32_mode(on, m.cfg.hd)
+    m.cfg.act8 = on
     m.cfg.att32_from = att32_from(on, m.cfg.hd)
     for i in 0..m.layers.len()
         m.layers[i].q.act8 = on
@@ -1043,6 +1059,14 @@ pub fn set_act8(mut m Model, on bool)
         m.layers[i].gate.act8 = on
         m.layers[i].up.act8 = on
         m.layers[i].down.act8 = on
+        sb := on and q6sb_on()
+        m.layers[i].q.sb = sb
+        m.layers[i].k.sb = sb
+        m.layers[i].v.sb = sb
+        m.layers[i].o.sb = sb
+        m.layers[i].gate.sb = sb
+        m.layers[i].up.sb = sb
+        m.layers[i].down.sb = sb
         if mo := m.layers[i].moe
             m.layers[i].moe = moe_set_act8(mo, on)
         if s0 := m.layers[i].ssm
@@ -1064,6 +1088,7 @@ pub fn set_act8(mut m Model, on bool)
             a.v_b = [act8_of(q, on) for q in a0.v_b]
             m.layers[i].mla = a
     m.head.act8 = on
+    m.head.sb = on and q6sb_on()
     rwkv_set_act8(mut m, on)
 
 ## How `--act 16` runs its products (the same numbers either way):
@@ -1264,6 +1289,7 @@ pub fn shape_from_env(mut m Model)
     m.fuse = f == "1" or (f != "0" and fused())
     # The single-precision attention (`AIL_LLM_CPU_ATT`, `att32_mode`, pfatt.ail).
     m.cfg.att32 = att32_mode(m.act8, m.cfg.hd)
+    m.cfg.act8 = m.act8
     m.cfg.att32_from = att32_from(m.act8, m.cfg.hd)
     # Each task packing its part for down measured level with packing after
     # the region (4 cores): off unless `AIL_LLM_FUSE_PARTS=1`.
@@ -1567,11 +1593,13 @@ pub fn arch_blocks(m Model) bool
 pub fn arch_glue(m Model) bool
     if arch_blocks(m)
         return true
-    # K-quant MLPs only: Gemma 3 1B's Q5_0 ones measured 8% slower there
-    # than in the passes.
+    # K-quant, Q8_0 and Q5_0 MLPs. Gemma 3 1B, 615-token prompt, 4 threads,
+    # cloud x86, same bits: the Q8_0 file 20% faster than in the passes, the
+    # Q4_K_M file (Q5_0 MLPs) 30% faster with AIL's Q5_0 lanes (once 8%
+    # slower, before them).
     f := m.layers[0].gate.fmt
     arch_tm(m, true)
-        and (f == FMT_Q4_K or f == FMT_Q5_K or f == FMT_Q6_K)
+        and (f == FMT_Q4_K or f == FMT_Q5_K or f == FMT_Q6_K or f == FMT_Q8_0 or f == FMT_Q5_0)
         and not step_only(m)
         and m.g4 == none
         and m.g3n == none
@@ -2035,7 +2063,10 @@ fn act_mul(cfg Config, g List[float], u List[float], a int, b int) List[float]
     if cfg.act == ACT_SILU
         return g.silu_mul(u, a, b)
     mut ys := [0.0 for _i in a..b]
-    geglu_into(mut ys, g, u, a)
+    if cfg.act8
+        geglu_fast_into(mut ys, g, u, a)
+    else
+        geglu_into(mut ys, g, u, a)
     ys
 
 ## The plain MLP's activation (`Layer.gated` false, `Config.act_plain`) of
@@ -2047,7 +2078,10 @@ fn act_plain(cfg Config, l Layer, u List[float], a int, b int) List[float]
     if cfg.act_plain == PLAIN_RELU_SQR
         return [if u[i] > 0.0 then u[i] * u[i] else 0.0 for i in a..b]
     mut ys := [0.0 for _i in a..b]
-    gelu_into(mut ys, u, a)
+    if cfg.act8
+        gelu_fast_into(mut ys, u, a)
+    else
+        gelu_into(mut ys, u, a)
     ys
 
 ## `ys[i] = gelu_tanh(u[a + i])`, an indexed loop of its own so AIL runs it in
@@ -2062,6 +2096,24 @@ fn geglu_into(mut ys List[float], g List[float], u List[float], a int)
     for i in 0..ys.len()
         x := g[a + i]
         ys[i] = 0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh()) * u[a + i]
+
+## `-2 * sqrt(2 / pi)`: in the 8-bit mode (`Config.act8`) GELU is
+## `x / (1 + exp(GELU_K2 * (x + 0.044715 * x^3)))`, the tanh form rewritten
+## with `0.5 * (1 + tanh(z)) = 1 / (1 + exp(-2 z))`: `exp` in lanes costs a
+## third of `tanh` in lanes (cloud x86, 9,216 numbers 26 against 88 us).
+GELU_K2 := -1.5957691216057308
+
+## `gelu_into` in the 8-bit mode's exponential form (`GELU_K2`).
+fn gelu_fast_into(mut ys List[float], u List[float], a int)
+    for i in 0..ys.len()
+        x := u[a + i]
+        ys[i] = x / (1.0 + (GELU_K2 * (x + 0.044715 * x * x * x)).exp())
+
+## `geglu_into` in the 8-bit mode's exponential form (`GELU_K2`).
+fn geglu_fast_into(mut ys List[float], g List[float], u List[float], a int)
+    for i in 0..ys.len()
+        x := g[a + i]
+        ys[i] = x * u[a + i] / (1.0 + (GELU_K2 * (x + 0.044715 * x * x * x)).exp())
 
 ## GELU in its tanh form, as llama.cpp and PyTorch's `gelu_pytorch_tanh`
 ## write it.
