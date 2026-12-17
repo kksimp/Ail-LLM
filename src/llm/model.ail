@@ -120,6 +120,10 @@ pub struct Config
     pub ctx int = 0
     ## The single-precision CPU attention (`att32_on`, pfatt.ail).
     pub att32 bool = false
+    ## Without `att32`, the single-precision CPU attention for a query that
+    ## attends to more than this many positions (`att32_from`, pfatt.ail); 0
+    ## for none.
+    pub att32_from int = 0
     ## Query heads a task of a decode step takes; 0 chooses them from the pool
     ## (`step_heads`, `AIL_LLM_STEP_HEADS`).
     pub step_heads int = 0
@@ -1030,6 +1034,7 @@ fn fold_name(m Model, q QLin) str
 pub fn set_act8(mut m Model, on bool)
     m.act8 = on
     m.cfg.att32 = att32_mode(on, m.cfg.hd)
+    m.cfg.att32_from = att32_from(on, m.cfg.hd)
     for i in 0..m.layers.len()
         m.layers[i].q.act8 = on
         m.layers[i].k.act8 = on
@@ -1259,6 +1264,7 @@ pub fn shape_from_env(mut m Model)
     m.fuse = f == "1" or (f != "0" and fused())
     # The single-precision attention (`AIL_LLM_CPU_ATT`, `att32_mode`, pfatt.ail).
     m.cfg.att32 = att32_mode(m.act8, m.cfg.hd)
+    m.cfg.att32_from = att32_from(m.act8, m.cfg.hd)
     # Each task packing its part for down measured level with packing after
     # the region (4 cores): off unless `AIL_LLM_FUSE_PARTS=1`.
     m.fuse_parts = (env.get("AIL_LLM_FUSE_PARTS") else "") == "1"
@@ -1635,7 +1641,7 @@ fn att_plain(hd int) AttOpt
 ## `0..n`.
 fn att_opt(cfg Config, l Layer, n int) AttOpt
     AttOpt(
-        f32: cfg.att32,
+        f32: att32_at(cfg, n),
         scale: if cfg.att_scale > 0.0 then cfg.att_scale else 1.0 / cfg.hd.to_float().sqrt(),
         cap: cfg.att_softcap,
         from: if l.swa
@@ -1837,10 +1843,10 @@ fn att_heads(
     hd int,
     ao AttOpt,
 ) List[float]
-    if kv_q8(bs[0])
-        return heads_q8(q, bs, n, h0, cnt, rep, nkv, hd, ao)
     if att32_ok(bs, ao)
         return heads32(q, bs, n, h0, cnt, rep, nkv, hd, ao)
+    if kv_q8(bs[0])
+        return heads_q8(q, bs, n, h0, cnt, rep, nkv, hd, ao)
     heads16(q, bs, n, h0, cnt, rep, nkv, hd, ao)
 
 ## Attention runs as tasks, each a few heads of one token. On a
@@ -2232,6 +2238,8 @@ fn mlp_one(m Model, l Layer, h2 List[float], x List[float]) List[float]
             return moe_latent(m, mo, h2)
         return moe_fwd(m, mo, h2, x)
     if not l.gated
+        if pmlp_ok(m, l)
+            return pmlp_s(m.scr, m, l, h2)
         u := matvec(m.d, l.up, m.bf, h2)
         a := [
             act_plain(cfg, l, u, c * l.up.rows / ACT_PARTS, (c + 1) * l.up.rows / ACT_PARTS) par
@@ -2668,10 +2676,10 @@ fn layer_fwd_multi(
         )
     # `post_norm` of each in place (no copy where the layer has no such norm).
     mut os := om.pop() else []
-    for j in 0..nt
-        post_norm_in(m, mut os[j], l.post1)
     t = clock(ns)
     if cfg.parallel
+        for j in 0..nt
+            post_norm_in(m, mut os[j], l.post1)
         # As `layer_fwd`: attention and MLP both from the layer's input.
         ph := if l.ln2.is_empty() and b == 0 then hs else if l.ln2.is_empty() then hs[b..] else [
             pre_norm(m, xs[b + j], l.ln2, l.ln2b)
@@ -2691,8 +2699,9 @@ fn layer_fwd_multi(
         pout := [[xs[b + j][i] + (os[j][i] + pd[j][i]) for i in 0..cfg.dim] for j in 0..nt]
         t = lap(mut ns, ST_RES, t)
         return pout
-    # The residual adds into `os` and the MLP's result, as `layer_fwd` does.
-    os = [res_add(xs[b + j], os[j], cfg.dim) par for j in 0..nt]
+    # The residual adds into `os` and the MLP's result, as `layer_fwd` does,
+    # each after its `post_norm` (and residual scale) on the pool.
+    os = [res_add_post(m, xs[b + j], os[j], l.post1) par for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
     h2 := [pre_norm(m, os[j], l.ln2, l.ln2b) par for j in 0..nt]
     t = lap(mut ns, ST_NORM, t)
@@ -2705,10 +2714,8 @@ fn layer_fwd_multi(
     )
     if has_moe(l)
         t = lap(mut ns, ST_MOE, t)
-    for j in 0..nt
-        post_norm_in(m, mut dn[j], l.post2)
     t = clock(ns)
-    dn = [res_add(os[j], dn[j], cfg.dim) par for j in 0..nt]
+    dn = [res_add_post(m, os[j], dn[j], l.post2) par for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
     dn
 
@@ -2716,6 +2723,16 @@ fn layer_fwd_multi(
 ## loops of `layer_fwd_multi` add them.
 fn res_add(x List[float], y0 List[float], dim int) List[float]
     mut y := if y0.len() != dim then y0[..dim] else y0
+    for i in 0..dim
+        y[i] = x[i] + y[i]
+    y
+
+## `res_add` of `y0` after its `post_norm_in` by `w`: the same numbers, one
+## token's on a task (the scale of Granite's residual was a serial loop).
+fn res_add_post(m Model, x List[float], y0 List[float], w List[float]) List[float]
+    dim := m.cfg.dim
+    mut y := if y0.len() != dim then y0[..dim] else y0
+    post_norm_in(m, mut y, w)
     for i in 0..dim
         y[i] = x[i] + y[i]
     y
