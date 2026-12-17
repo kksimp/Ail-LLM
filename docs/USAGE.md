@@ -39,6 +39,12 @@ With neither `AIL_THREADS` nor `--threads` set, ail-llm caps the pool at the phy
 on a 5900X (12 cores, 24 threads, `--act 8`) 6 to 12 threads decoded 28 tok/s and 24 threads 21.
 `AIL_LLM_PHYSICAL=0` keeps every logical core.
 
+`run.sh` sets `AIL_HUGE_PAGES=1` unless it is already set: AIL then asks Linux for transparent huge
+pages over its heap, which cuts the page faults of a growing heap (prompts of 400 tokens 4-8% faster
+on a 4-core x86-64 box, peak resident size ~3% higher, the same bits). It does nothing on macOS
+or Windows. `AIL_HUGE_PAGES=0 ./run.sh ...` turns it off; running `build/ail-llm` directly leaves
+it off unless the variable is set.
+
 `--gpu-head exact` (also `serve ... --gpu-head exact`) runs the output head's 4-bit product
 on the GPU through AIL's own kernels only (`std.gpu`: the `block_u4i8` integer kernel and the
 binary64 `fold` of `std.gpu.decode`), so it runs on Metal (macOS) and on Vulkan (Linux) alike:
@@ -481,18 +487,31 @@ file keeps only the one a position before it (a prompt equal to the file's ids f
 id again), RWKV's checkpoints and the gated delta nets' last copy; a prompt that leaves the
 file's ids earlier is fed from the start (or the checkpoint or copy before). Files of 200
 ids with the default cache: LFM2 350M 18.8 MB (16.4 MB of it the convolutions' histories), Granite 4.0 H 350M 91 MB, Mamba 130M 11 MB; of 466 ids: RWKV7 0.1B 14.6 MB, Qwen 3.5
-0.8B 496 MB (the gated delta nets keep every position's inputs, 0.9 MB a position, in
-memory as in the file).
+0.8B 243 MB. The gated delta nets keep their convolution's inputs (0.9 MB a position on
+Qwen 3.5 0.8B) only from the copy before the last one on, dropped 256 positions at a time,
+with each copy's few inputs before it (`GdnState.h0`, `ckt`, `gdn_drop`): a cut before them
+feeds from a copy (`gdn_reach`), a cut after them replays from the history; short rewinds
+such as drafts always replay. A 2,000-token Qwen 3.5 0.8B prompt peaks at about 1.5 GB
+instead of 3.5. A file of such a cache writes its gated delta nets as part 16 in place of 8
+(the first position held, and the last copy's inputs); files with part 8 still load, and
+builds before this one refuse part 16. LFM2's short convolutions do the same: a copy of
+each layer's last few inputs every 32 positions (all of the last 2,048 positions' copies, then
+one for each power-of-two span), and the inputs only from the second-newest copy on, dropped
+256 at a time (`ConvHist.h0`, `conv_reach`); a 2,000-token LFM2 1.2B prompt peaks at about
+1.0 GB instead of 1.5 and decodes after it at 33-34 tok/s instead of 23-26 (cloud x86, 4
+threads, `--act 8`). Such a file writes the convolutions as part 32 in place of 4 (each
+layer's first position held and its copies); files with part 4 still load.
 `./run.sh prefixcheck MODEL...` checks a model's files against fresh runs (logits byte for
-byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, an edit
-37 positions back, one token at a time, and `serve --prefix` with a second request that
-shares part of the first. Both sides are the same binary, so a change that alters the
+byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly, edits
+37 and 9 positions back and at a third of the file, one token at a time, and
+`serve --prefix` with a second request that shares part of the first (`--long`: a
+700-token prompt and a file of 466 ids, past the gated delta nets' kept history). Both sides are the same binary, so a change that alters the
 numbers everywhere still prints "all same": it checks prefix files and state reuse, not
 that a change keeps main's output (compare `--logits` and ids against a main build for that).
 
 The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
-and drafts work on them as on any model: LFM2 keeps each convolution's input of
-every position (a cut drops the later ones), Qwen3-Next the inputs of every position and a
+and drafts work on them as on any model: LFM2 keeps each convolution's recent inputs and copies
+(a cut drops the later ones, or goes back to a copy), Qwen3-Next the inputs of every position and a
 few copies of each layer's state: at multiples of 32 positions, one for each power-of-two
 span back (about log2(n / 32) copies, as the state-space marks); a cut goes back to the copy
 at or before it and the next token replays the rest (at most about twice what was cut, plus
@@ -578,7 +597,11 @@ scale), and attention runs on AIL's kernels for them (`scores_q8_0`, `mix_q8_0`)
 repository's loops, so it is the fast 8-bit form; its rounding is AIL's, stated in AIL's
 `type.bytes.57` and `type.bytes.60`. It needs heads of a multiple of 32 numbers. Its attention
 runs as the f16 cache's does: one kernel call scores all query heads of a KV head (each key read
-once), and the softmax is `softmax_rows`, with the same bits as one head at a time.
+once), and the softmax is `softmax_rows`, with the same bits as one head at a time. In the single-precision attention
+mode (the default with `--act 8`, `AIL_LLM_CPU_ATT=f32`) it runs on AIL's `attend_q8_0` instead, the
+`attend_f16` kernel widening each Q8_0 number exactly to `f32`, for one token and for a prompt
+block's tiles alike (the same bits); in the exact mode a prompt block's tiles use `scores_q8_0` and
+`mix_q8_0` with the same bits as one token at a time.
 
 Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
 
@@ -708,7 +731,8 @@ form fast (2026-12-12, tables above); it stays the default for heads that `q8_0`
 By default the inputs of every 4-bit layer are rounded to 22-bit integers, which keeps the
 output on the reference's numbers. `--act 8` (also `serve ... --act 8`) rounds each group
 of 64 inputs to `i8` by its largest magnitude instead. One token is then one lane of AIL's
-`block_u4i8` kernel instead of three, in decode and in prefill.
+`block_u4i8` kernel instead of three, in decode and in prefill. That covers every layer's
+matrices, the state-space layers' (Mamba's input, x, time-step and output products) too.
 
 In this mode a prompt block goes through the same integer kernel as a multi-token pass:
 the block is cut into chunks of 16 tokens, each chunk packed once for the matrices that
@@ -840,7 +864,12 @@ input in the region's tasks (measured level). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
 tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_REC_PASS=N` sets the
 long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
-off). `AIL_LLM_TIME_PROMPT=1`
+off). A dense model whose prompts do not go in blocks (q/k norms, post norms, GELU,
+windows, LayerNorm, biases: Qwen3, Gemma 2 and 3, OLMo 2, Granite, EXAONE 4, Phi, StableLM,
+StarCoder 2, GPT-2, BLOOM...) feeds them in passes of up to 128 tokens (`DENSE_PASS`,
+`AIL_LLM_WIDE=N`, 0 for passes of `steps_max`), each pass's products reading every matrix
+once for its tokens: the same bits, prompts 1.2 to 1.9 times faster with `--act 8` (cloud
+x86, 4 threads, 425 tokens). `AIL_LLM_TIME_PROMPT=1`
 prints where the time of a GGUF prompt's blocks went, by stage, and of its passes (`passes:`,
 the stages of `PASS_STAGES`, `experts` a mixture's MLPs). A GGUF prompt block runs
 the work between its products on the pool too (gathering each run of 16 tokens' inputs for
@@ -863,14 +892,22 @@ a token, `AIL_LLM_CPU_FLASH_QB=N` sets the tokens of a tile). Measured on 4 clou
 4,573-token prompt's attention 56.7 s by tokens and 53.2 s in tiles; one layer of 256 tokens on one
 thread 13 to 23% less. `build/ail-llm pfatt MODEL --att N [--at T] [REPS]` times one layer's attention
 of a block of T tokens (default 256) ending at position N by tokens and in tiles of 1 to 32, and checks
-the bits. `AIL_LLM_CPU_ATT=f32` runs the CPU attention on a half-precision cache in single precision
+the bits. The CPU attention on a half-precision cache runs in single precision in the 8-bit mode
+(`--act 8`, whose numbers already part from the exact path's); otherwise exactly for a query that
+attends to up to 2,048 positions and in single precision past that (`AIL_LLM_CPU_ATT_FROM=N` moves
+the line, 0 keeps every query exact). Each token's mode follows its own position, so a token gets the
+same bits alone, in a draft pass, in a prompt block or after a prefix file.
+`AIL_LLM_CPU_ATT=f32` picks single precision and `AIL_LLM_CPU_ATT=exact` the exact path everywhere, in either mode.
+Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
 token give the same bits as each other, inside the mode, but not the default path's (outputs within
 about 5e-6 relative; greedy tokens may part where two are close). The options that reshape scores (a
 cap, a window, ALiBi, sinks) keep the default path. Measured on 4 cloud threads, `--act 8`: 993 tokens
 71.6 to 88.8 tok/s, 4,452 tokens 49.2 to 80.3 tok/s (processor time 290 s to 181 s; attention 41.3 s to
-9.2 s). `./run.sh attbench MODEL [ROUNDS]` (`.\run.ps1 attbench` on Windows) times both modes at about
+9.2 s); 2026-12-13, 1.5B Q4_K_M `--act 8` on 4 cloud threads, single precision as the 8-bit default:
+2,042 tokens 81 to 111 tok/s, 4,086 tokens 57 to 80 (decode at that length 14.6 to 18.8), the same greedy
+tokens. `./run.sh attbench MODEL [ROUNDS]` (`.\run.ps1 attbench` on Windows) times both modes at about
 1,000 and 4,500 tokens of this repository's sources, alternating, and compares the greedy tokens. `./run.sh shape MODEL_DIR
 [--variants "t128 tw tw+fuse a8+tw+fuse a16l ..."] [ROUNDS] [REPS]` times whole tokens of
 each variant alternated in one process, with processor time and context switches a token,
@@ -1038,8 +1075,18 @@ twice that); past it the experts stay dequantized rows, about a hundred times sl
 preview file needs `AIL_LLM_WIDEN_MAX=8000`, which fits a 32 GB machine, or the widening cache
 below. The TQ2_0 rows above are the OLMoE file requantized to TQ2_0 (`tools/check.py` all match).
 
-`AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` instead of memory, for any file that
-widens: the tensors are written 16 at a time and the file is mapped, so the load never holds
+Widening and the load-time copies (Q4_1/Q5_1 as Q4_0/Q5_0, the I-quant Q8_0 copies) go through a
+file in the system's temporary directory (`ail-llm-wide/PID`): written a batch at a time (at most
+16 tensors and 32 MiB of source), mapped and removed at once, and the source pages each batch
+read are let go, so a load never holds much more than the widened weights. A 1.5B on the cloud
+box (400-token prompt, 64 tokens): IQ3_S peaks at 1.5 GB instead of 4.2, IQ1_M 1.5 instead of
+3.7, Q5_0 1.8 instead of 5.6, TQ2_0 1.1 instead of 2.6, Q4_1 1.2 instead of 3.0, and the output
+is the same. Where a mapped file cannot be removed (Windows) the next load removes it.
+`AIL_LLM_WIDEN_MEM=1` widens and copies in memory instead (a peak of about twice the widened
+file).
+
+`AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` that is kept, for any file that
+widens: the tensors are written a batch at a time and the file is mapped, so the load never holds
 more than a batch beside the mapping, and the experts widen whatever `AIL_LLM_WIDEN_MAX` says.
 The file is named by the model's file name, size and modification time and the widened size,
 and later loads of the same model map it at once (Maple's preview on the cloud box: the first
@@ -1079,7 +1126,9 @@ about log2(n) earlier positions, further apart the further back: one `d` tokens 
 each `d` from 2^k to 2^(k+1) - 1. What that means:
 
 - A prompt goes in long runs of up to 256 tokens (`steps_hidden_long`, src/llm/model.ail;
-  `AIL_LLM_REC_PASS`): the products read each matrix once a 16-token pass as before, and
+  `AIL_LLM_REC_PASS`; LFM2 too): the products of a run's 16-token passes go in one
+  parallel loop, each task taking its rows through every pass while they are in cache
+  (`gmatvecs_k_runs`, src/llm/gq.ail; the same kernel calls, so the same numbers), and
   the scan of each state-space layer, each gated delta net and RWKV's wkv run a run at a
   time, a part of the heads a task over every token, with the state changed in place and
   only the states the cache can go back to kept (the run's last few, and its marks or
@@ -1090,7 +1139,12 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
   401 tokens, before and after (llama.cpp CPU, same box, prompt of 400): Falcon-H1 0.5B
   Q4_K_M 24 -> 44 (444), Granite 4.0 H 350M Q4_K_M 34 -> 67 (750), RWKV7 G1h 1.5B Q4_K_M
   12 -> 30, Qwen3.5 0.8B Q8_0 15 -> 31. The rest of the gap is mostly the products, as
-  for the plain decoder of the same size (Qwen2.5 0.5B Q4_K_M: 69 against 330).
+  for the plain decoder of the same size (Qwen2.5 0.5B Q4_K_M: 69 against 330). Products of
+  a run in one loop, and LFM2 in runs (another cloud box, 400 tokens, before -> after,
+  llama.cpp built for AVX2 only in brackets): LFM2 1.2B Q4_K_M 98-100 -> 136-140 (192),
+  Falcon-H1 0.5B 117-132 -> 144-147, Granite 4.0 H 350M 182-184 -> 207-208 (535), Qwen3.5
+  0.8B Q4_K_M 87-96 -> 95-101 (283), Mamba 1.4B 49 -> 56-57, RWKV7 1.5B 52-55 -> 61-63;
+  a run of LFM2 holds about 140 MB more at its peak.
   Mamba's (Mamba 1, Jamba, Falcon Mamba) run computes `ssm_x` and `ssm_dt` for the whole
   run at once, a dequantized-row matrix (Q5_0 `ssm_dt`, too few bytes to widen) dequantizing
   each row once for every token of the run (`dq_matvecs`, src/llm/gq.ail), and a row is
@@ -1205,6 +1259,96 @@ them at offsets; on Vulkan, whose built-in kernels ignore those offsets at this 
 (kksimp/ail#2471), each chunk of five tokens has buffers of its own instead
 (`AIL_LLM_GPU_OFFS=1` takes the offsets there, for an AIL with the fix).
 
+## Decision models (`decide`)
+
+`decide` answers a request of llama.cpp's `/v1/systemone` API with a decision model
+(GGUF `{arch}.decision.type` `clef` or `vllm-decision2`; architectures `clef`, `clef-omni`, `vllm-decision2`) and prints the response JSON: for each question
+its choice, score or `noul` probability, with the probabilities of the options and a
+confidence, as llama-server gives them. No text is generated: the file's `systemone`
+template lays out the state and every question in one prompt, each question and option a
+span tokenized alone, one pass reads it from an empty cache, and the head
+(`src/llm/decide.ail`) scores the options. A choice's options go in the order of their keys,
+a `noul` has "true" before "false", a score has 2 to 10 levels. The file's
+`{arch}.decision.temperature.*` keys set the softmax temperature where it has them.
+Images, audio and video in the request are not supported yet.
+
+vLLM Decision 2 takes a prompt and a pass a question (the same template machinery), reads
+each option's last token and the question's, keeps a choice's options in the request's
+order, puts a `noul`'s "false" first unless its criteria name "true" first, accepts only
+texts, objects and arrays as the state, instructions and descriptions, adds the file's
+`{arch}.decision.score_bias.N.L` offsets to a score question of N levels, and gives the
+normalized entropy as the confidence.
+
+```sh
+./run.sh decide Clef-Flash-Q4_K_M.gguf request.json            # {"model":...,"answers":{...},"usage":{...}}
+./run.sh decide Clef-Flash-Q4_K_M.gguf request.json --act 8
+./run.sh decide Clef-Flash-Q4_K_M.gguf request.json --kv f64      # the exact cache
+```
+
+A request is `{"state": TEXT_OR_JSON, "questions": {ID: {"type": "choice"|"score"|"noul",
+"instructions": ..., "criteria": ...}}}`. `AIL_LLM_DECIDE_IDS=1` prints the prompt's ids
+and `AIL_LLM_DECIDE_SCORES=1` the raw option scores on stderr. Measured (cloud x86, 4
+threads, Clef-Flash 9B Q4_K_M): 381 tokens in 114 s, 75 s with `--act 8` (llama-server 8 s);
+the probabilities match llama-server's to within 0.0008 either way. `decide` uses the
+attention cache of text models (`--kv f16` by default, as llama-server; `--kv f64` exact,
+`--kv i8`; `serve` takes the same). Its attention read each block's keys and values
+through a copy of the block until 2026-12-13: a 726-token request took 206 s with `--act 8`,
+75 s since (148 s exact; llama.cpp built for AVX2 alone: 400 tokens at 23 tok/s). On that
+request the largest difference from llama-server's probabilities is 0.013 with `--act 8`
+(0.009 with `--kv f64`), 0.017 exact (either cache), at the same speed. Half of what is left
+is the file's Q8_0 matrices, which still go through `gk_rows`.
+
+`serve` keeps a decision model loaded and answers request after request
+(`src/serve/serve_decide.ail`): with `--http ADDR` as llama-server does, `POST /v1/systemone`
+with the same body and answer (other paths are 404); over standard input one request a
+line, the answer line adding the request's `id` and `ms_total`, or `{"id", "error"}`.
+`--act 8` and `--hello` work as for text models; the answers are those of `decide`.
+
+```sh
+./run.sh serve Clef-Flash-Q4_K_M.gguf --http 127.0.0.1:8080
+curl -s -X POST --data-binary @request.json http://127.0.0.1:8080/v1/systemone
+```
+
+## Diffusion models (`diffuse`)
+
+`diffuse` writes text with a diffusion language model (Dream, LLaDA, LLaDA-MoE, RND1: GGUF
+`attention.causal` false) as llama.cpp's `llama-diffusion-cli` does
+(`src/llm/diffuse.ail`). The prompt, rendered as one chat turn by the file's template and
+tokenized with the model's BOS and EOS added (a BOS the template writes stays, as there),
+is followed by the file's mask token (`tokenizer.ggml.mask_token_id`) up to `-ub`
+positions. Each step runs the whole text through the model at once, every token attending
+to every position, samples a token for each masked position through llama.cpp's chain
+(top-k, top-p, temperature, then the draw), and unmasks those the schedule asks for, by the
+algorithm's confidence. A position's logits are its own, or those of the position before it
+where the file's `diffusion.shift_logits` is true (the default; LLaDA's files say false).
+
+```sh
+./run.sh diffuse Dream-v0-Instruct-7B-Q4_K_M.gguf "Write a poem about the sea." --diffusion-eps 0.001 --seed 1
+./run.sh diffuse LLaDA-8B-Instruct-Q4_K_M.gguf "What is 7 * 8?" --diffusion-block-length 32 --seed 1
+```
+
+| option | what it does |
+|---|---|
+| `--diffusion-steps N` | steps (128) |
+| `--diffusion-eps F` | the timestep schedule (Dream): step `s` of `S` unmasks `1 - t(s+1)/t(s)` of what is left, `t(s) = 1 - s/S (1 - F)`, the last step all |
+| `--diffusion-block-length N` | the block schedule (LLaDA): blocks of N positions after the prompt, each unmasked over steps/blocks steps, the same number each (`-ub` a multiple of N, the steps of the blocks) |
+| `--diffusion-algorithm 0-4` | which positions a step unmasks: 0 at random, each with the step's share; 1 lowest entropy; 2 largest margin of the top two; 3 a random confidence; 4 the sampled token's probability (default) |
+| `--diffusion-add-gumbel-noise F` | Gumbel noise on the logits (llama.cpp adds it to the first position's row only) |
+| `--temp F`, `--top-k N`, `--top-p F` | the sampler (0.8, 40, 0.95; `--temp 0` leaves the temperature out) |
+| `--seed N` | the draws, `std::mt19937`'s (default: from the clock) |
+| `-ub N` | the text's length, prompt and masks (512) |
+| `--system TEXT`, `--no-chat` | a system turn; the prompt as given, no template |
+| `--kv f16\|f64` | keys and values in half precision (default, as llama.cpp's flash attention takes them) or whole |
+| `--act 8` | 8-bit activations, as for text |
+| `--ids` | every position's ids on standard error |
+
+One of `--diffusion-eps` and `--diffusion-block-length` is needed, as in llama.cpp. The
+sampler keeps llama.cpp's single-precision numbers (its softmax, top-p sums and
+temperature) and its draws (two 32-bit numbers to a double, one to a float), so with the
+same seed and logits within its rounding the text is llama.cpp's
+([ARCHITECTURES.md](ARCHITECTURES.md), "Diffusion language models"). A pass is the whole
+text, so a step costs a prompt pass of `-ub` tokens and each masked position's head.
+
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
@@ -1309,7 +1453,8 @@ not loaded. `--helper-force` runs it on the main model's cores anyway (tests).
 
 **Self-check.** Over each window of 48 output tokens the time is set against what plain
 decoding would take; when the helper does not pay it is switched off for the next 192
-tokens and drafts nothing meanwhile.
+tokens and drafts nothing meanwhile. A window ends early once it has lost a quarter of a
+window's tokens of time, so a slow helper costs about 12 tokens' time, not 48.
 
 **What it measured** (M2, a 1.5B main model with a 0.5B helper, CPU decode, 100 tokens,
 the wait for the helper's first token taken off): the helper on the Neural Engine takes
@@ -1319,6 +1464,82 @@ the CPU costs nearly as much as the tokens one by one. On spare or efficiency co
 lost more. It is kept for machines where the main model is much slower than the helper
 and a several-token pass is cheap. `AIL_LLM_HELPER_WAIT=MS` makes the generation wait for
 the helper's first token (timing).
+
+**An EAGLE-3 head.** `--helper FILE.gguf` also takes an EAGLE-3 draft head
+(`general.architecture` `eagle3`, as llama.cpp's converter writes it with
+`--target-model-dir`; [src/llm/eagle3.ail](../src/llm/eagle3.ail)). It is one decoder
+layer that reads the main model's hidden states at the three layers in
+`eagle3.target_layers`, so it needs no second model: the main model keeps those layers'
+outputs while it decodes (only when such a head is loaded; otherwise nothing is kept), the
+head turns them into its own input with `fc`, and drafts greedily from there, each
+drafted position's state becoming the next one's input. Its small vocabulary maps to the
+main model's ids through `d2t`. It runs in turn with the main model on the same cores
+(there is no spare unit for it to own), CPU decode only: `--gpu-layers` refuses it. The
+drafts go through the usual checked pass, so output stays exactly the main model's alone,
+and the self-check above switches it off when it does not pay. `AIL_LLM_E3_TRACE=1` prints
+each proposal on stderr.
+
+Measured (cloud x86, 4 threads, Qwen3-0.6B Q4_K_M with a published EAGLE-3 head for it,
+converted to F16, greedy, 128 tokens): output the same as plain decoding; with the
+self-check held off (`AIL_LLM_HELPER_ALWAYS=1`, tests only) 54 of 55 drafted tokens were
+chosen, and where the two runs had the same tokens the head's drafts were llama.cpp's
+`draft-eagle3` ones (`AIL_LLM_E3_TRACE=1` against its `-lv 5` log); but a step of the head took about 13 ms and a pass of several tokens costs about
+as much as the tokens one by one there, so the self-check turns it off and decode stays at
+plain speed.
+
+**A DFlash draft.** `--helper FILE.gguf` takes a DFlash draft too (`general.architecture`
+`dflash`, from llama.cpp's converter with `--target-model-dir`;
+[src/llm/dflash.ail](../src/llm/dflash.ail)). It reads the main model's hidden states
+the same way (at the layers in `dflash.target_layers`) and turns each position's into a
+key and value for every one of its layers, so its cache follows the main model's. To
+draft it runs one block: the last token and `--helper-k` mask tokens
+(`tokenizer.ggml.mask_token_id`, at most `dflash.block_size` - 1), all through its layers
+at once, attending to the cache and to the whole block, and each mask position's output
+gives a drafted token (through the draft's output matrix, or the main model's when it
+borrows it, as it borrows the embedding). The plain DFlash graph on its base backbone
+runs; DSpark, DFlash2, LiliCorr, sliding-window and the DeepSeek and Mistral backbones
+are refused with a line saying so.
+
+Measured (cloud x86, 4 threads, Qwen3-4B Q4_K_M with a published DFlash draft for it,
+converted, Q8_0): output the same as plain decoding. On a tiny random pair (all F32, one
+with grouped heads) every drafted block of 15 equals llama.cpp's `draft-dflash` block (22
+of 22); on the real pair, where the two runs had the same tokens, 89% of drafted
+positions and 12 of 13 first positions are llama.cpp's, the rest near ties of a draft
+that is unsure (0.36 against 0.33). A block costs about 0.9 s there (5 layers for 16
+positions and the head for 15), as much as 6 of the main model's tokens, and the draft
+reads raw text badly, so the self-check turns it off: 64 tokens with `--chat` took 16.8 s
+against 10.3 s plain, the cost of one window.
+
+**A Gemma 4 assistant.** `--helper FILE.gguf` takes Gemma 4's assistant too
+(`general.architecture` `gemma4-assistant`, from llama.cpp's converter;
+[src/llm/g4assist.ail](../src/llm/g4assist.ail)), for a Gemma 4 main model. It keeps no
+cache: its layers' queries attend over the main model's keys and values (those its last
+window and global layers read), and each step reads a token with a hidden state, the
+first the main model's last one after its final norm, the next the one the step before
+gave, all at the next position, as llama.cpp's `draft-mtp` runs it.
+
+The assistant's logits cover the whole vocabulary, 262,144 rows of its embedding a
+drafted token. Google's assistants also carry an ordered embedding (Hugging Face's
+`use_ordered_embeddings`: 2048 centroids, and the tokens of each cluster), which llama.cpp's
+converter leaves out. `tools/g4a_centroids.py ASSISTANT.gguf HF_DIR OUT.gguf` adds it as
+`masked_embd_centroids.weight` and `masked_embd_ordering` (llama.cpp still loads the file),
+and the assistant then scores the centroids and gives logits only to the tokens of the best
+32 clusters, as Hugging Face's `Gemma4AssistantMaskedEmbedder` does; at load it copies its
+embedding's rows in cluster order, so the chosen clusters are one product. A drafted token's
+head went from 7 ms to 0.9 ms (cloud x86, 4 threads, Q8_0 assistant), the drafts and their
+acceptance unchanged on the prompt measured (37 of 43 chosen), the output that of plain
+decoding.
+
+Measured (cloud x86, 4 threads, Gemma 4 E2B Q4_K_M with Google's E2B assistant,
+converted to F32, greedy): output the same as plain decoding; with the self-check held
+off, 35 of 45 drafted tokens were chosen, and the drafts equal llama.cpp's at 17 of the
+20 prefixes both drafted after (51 of 60 tokens). Gemma 4's passes read each matrix once
+for all their tokens (`g4_steps`, the same bits as a token at a time), but its products are
+bound by arithmetic here, not reading: with `--act 8` a pass of 5 costs about 3.9 steps, so
+a draft still does not pay and the self-check turns it off (64 tokens: 12.1 tok/s with the
+assistant against 15.8 plain). llama.cpp gains with it on this box (19.3 tok/s against
+13.1 plain). Prompts gain: 145 tokens with `--act 8` 16.4 tok/s a token at a time, 33.1 in
+passes (cloud x86, 4 threads); without `--act 8` the passes gain nothing on this box.
 
 ## The checker gate, an opt-in mode (`--gate`)
 
@@ -1539,6 +1760,7 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
+src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
@@ -1572,6 +1794,7 @@ src/llm/tok_spm.ail    SentencePiece (by score), unigram (Viterbi) and BPE over 
 src/llm/tok_wpm.ail    WordPiece (GGUF `bert`)
 src/llm/tok_plamo.ail  PLaMo 2 and 3's tokenizer (Viterbi by scores, byte fallback)
 src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder, EmbeddingGemma
+src/llm/decide.ail     `ail-llm decide`: decision models (Clef's joint head, vLLM Decision 2's, the `/v1/systemone` request and answer)
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
 src/llm/genc.ail       the encoders' and T5's products on the GPU (`--gpu-layers exact`), the CPU's bits

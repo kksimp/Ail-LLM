@@ -56,9 +56,12 @@ hybrid with a dense MLP (`src/llm/gdn.ail`): fused `attn_qkv_gate`, `ssm_beta_al
 head h reading key head h mod the key heads, as ggml's `gated_delta_net` broadcasts. Qwen 3.5
 MoE (`qwen35moe`) is the same hybrid with Qwen3-Next's experts (softmax routing, always
 normalized) and its shared expert behind a sigmoid gate; Qwen3-VL MoE (`qwen3vlmoe`) is Qwen3-VL's
-text model with Qwen3's experts, normalized whatever the file says. Gemma 3n
+text model with Qwen3's experts, normalized whatever the file says. Clover MoE (`clover_moe`) is
+Qwen 3.5 MoE's hybrid with plain rotation (no M-RoPE sections); llama.cpp runs it left to right
+like any decoder, and so does ail-llm, though the model was trained for block diffusion. Gemma 3n
 (`src/llm/gemma3n.ail`) runs its AltUp streams, LAuReL, per-layer inputs, activation sparsity
-and shared keys and values one token at a time; Gemma 4's dense files (`src/llm/gemma4.ail`)
+and shared keys and values one token at a time; Gemma 4's dense files (`src/llm/gemma4.ail`) run
+in passes (`g4_steps`, each token's bits those of a step) with
 their heads of two widths, per-layer inputs and shared keys and values, with its tokenizer
 (`tokenizer.ggml.model` `gemma4`: BPE over raw UTF-8 with U+2581 for spaces). Granite SWA
 (`granite_swa`) is Granite with the per-layer window pattern and attention sinks. Kimi Linear
@@ -118,6 +121,163 @@ file: the delta attention's decay is the safe gate `gate_lower_bound * sigmoid((
 (`kda.safe_gate`) and its decay and output gates are full matrices (`ssm_f_a`, `ssm_g_a`, no `_b`);
 the latent attention layers rotate (NORM order) and gate each head's output by a sigmoid
 (`attn_gate`); the MoE is sigmoid-gated by groups with a shared expert after a dense first layer.
+Kimi K3 and K3.1 (`kimi-k3`, `kimi-k31`, `src/llm/kimik3.ail`) are Kimi Linear's layers with the
+decay `gate_lower_bound * sigmoid(-(f + dt) * A)`, one full-rank output gate (`ssm_g`), latent
+attention without rotation gated by `attn_gate`, and their own residual: attention over depth
+(the raw input of every `attn_res.block_size`-th layer banked, that layer's stream restarted from
+its attention output, and each attention, MLP and the output reading a softmax mix of the banked
+states and the current one, scored by each RMS-normed state's dot with `*_res_score`). Their MLPs
+use SiTU, and the experts run in a latent width (`ffn_routed_down`, then `ffn_routed_norm` and
+`ffn_routed_up` after the weighted sum) while the router and shared experts read the full width.
+K3.1's indexer is DeepSeek's sparse attention (below), unrotated. Tokens run one at a time.
+DeepSeek 3.2 (`deepseek32`) and GLM 5 (`glm-dsa`) are DeepSeek 2's graph with DeepSeek's sparse
+attention (`src/llm/dsa.ail`): past `attention.indexer.top_k` positions a lightning indexer picks
+the positions each attention layer reads. Position `s` scores `sum_h relu(iq_h . ik_s) iw_h`, with
+`iq` from the normed query latent (`indexer.attn_q_b`), `ik` the LayerNorm of `indexer.attn_k`
+kept a position in the cache's precision, and `iw` from `indexer.proj`; the indexer's queries and
+keys rotate on their first `rope.dimension_count` features (halves for DeepSeek 3.2, pairs for
+GLM 5) and turn by a Walsh-Hadamard transform, which changes no product but what a half-precision
+key keeps. Layers whose `attention.indexer.types` entry is false reuse the earlier layer's pick
+(GLM 5.2's files without the key use llama.cpp's default list). Attention reads the picked
+positions alone, copied out of the cache (full, half precision or `q8_0`). DeepSeek 3.2's YaRN
+attention factor is llama.cpp's generic one (as Mistral 4's); GLM 5's loader reads no log
+multiplier, and its indexer LayerNorm has epsilon 0 (DeepSeek 3.2's 1e-6). Tokens run one at a
+time.
+Mistral Large 4 (`mistral-large4`) is the same sparse attention over the absorbed latent attention
+with queries from `attn_q`. Layers whose `attention.rope_pattern` entry is false rotate nothing and
+keep zeros in place of the rotated features; a layer whose `attention.kv_source_map` entry names
+another reads that layer's cache and keeps none (no `attn_kv_a_mqa`). Its queries are multiplied
+per head by SSMax, `attn_ssmax.weight * ln(pos + 1) + attn_ssmax.bias`. The indexer's queries come
+from `indexer.attn_q_b` of a LayerNorm of the layer's normed input (`indexer.q_norm`), times their
+own SSMax (`indexer.ssmax`); the indexer rotates (pairs, with the learned `rope_freqs`) only on
+rotating layers. Scores are scaled by `1 / sqrt(key_length_mla)` alone, while the rotation keeps
+llama.cpp's generic YaRN factor, and the logits are capped (`final_logit_softcapping`). Sparse
+attention reads the 8-bit cache (`--kv i8`) only in its `q8_0` form, which heads of a multiple of
+32 get by default; other forms are refused at load.
+dots.llm3 (`dots3note`) mixes window layers (`attention.sliding_window_pattern`, their own
+`rope.freq_base_swa`) with full DSA layers. Window layers have their own head count
+(`head_count` per layer) and latent widths (`attention.kv_lora_rank_swa`, `key_length_swa`,
+`key_length_mla_swa`, `value_length_mla_swa`) and scale (`1 / sqrt(key_length_mla_swa)`), read
+no indexer pick, and are padded with zeros to the widest layer's cache width. The latent's
+rotated part is RMS-normed (`attn_k_norm`), heads are gated by a sigmoid (`attn_gate`), the
+experts route by sigmoid with a bias and a shared expert, and the indexer's norm epsilon is 1e-6.
+Byte-level vocabularies now print nothing for an unused token (GGUF type 5), as llama.cpp's
+`token_to_piece` does (the tiny file with dots.llm3's tokenizer drew one).
+GLM-5.3-Flash (`glm5-next`, `src/llm/g5n.ail`) is Kimi Linear's layers (KDA where
+`head_count_kv` is 0, its decay `gate_lower_bound * sigmoid(-(f + dt) * A)`, queries and keys
+L2-normed with 1e-6; latent attention without rotation elsewhere) with DeepSeek's experts and two
+parts of its own. The hidden state is `hyper_connection.count` streams (mHC): before the attention
+and the MLP, `hc_*_fn` of the streams' RMS norm gives each stream a read weight, a write weight and
+a stream-to-stream mix normalised by `sinkhorn_iterations` rounds of Sinkhorn; the sublayer reads
+the weighted sum, each stream becomes its write weight times the output plus its mix of the old
+streams, and the output norm reads their mean. The indexer scores pools of
+`attention.indexer.kpool` positions: a pool's key is, feature by feature, the softmax over its
+members of `indexer_compressor_gate` plus `indexer_compressor_ape` times their indexer keys
+(kept, with the gates and pooled keys, in the cache's precision as llama.cpp's indexer cache);
+attention reads the `top_k / kpool` best complete pools and the pool still filling
+(`kpool_select_tail`; files without it are refused). Every SwiGLU limit clamps the gate before
+the SiLU, the shared expert's and the dense layers' too. Tokens run one at a time.
+Xing 4.0 (`xing4_0`, also `src/llm/g5n.ail`) is DeepSeek 2's absorbed latent attention (YaRN
+read as Mistral 4's) and experts in the same streams, as llama.cpp's default fused stream kernels
+run them: the read weights have no epsilon, and stream d mixes the old streams by the Sinkhorn
+result's entries the other way round (`mix[src + dst * hc]`; `G5.xt`). llama.cpp's unfused path
+would clamp the mix logits to 30 and add no epsilon after the softmax; its default does neither.
+MTP layers are not read.
+Raon-1 (`raon1`, also `src/llm/g5n.ail`, `G5.ra`) is GLM-5.3-Flash's layers in streams that mix by
+a chart, not a Sinkhorn: the mix is `I + sigmoid(eta) (B + E / rho - I)` with `E = H Z H^T` of the
+`(hc - 1)^2` coordinates (H the Helmert basis, `B = I / 2 + 1 / (2 hc)`, `rho = 1 + max(0,
+max(-E / B))`), the read weights `sigmoid`, the write weights `magnitude * sigmoid`. Its delta
+attention scales each head's values after the convolution by `exp(softplus(-b) - softplus(-(b +
+d)))` (`ssm_rda`; gdn.ail `Kda.rda`), its decay without a lower bound is `-softplus(-(f + dt) a)`,
+its latent norms use `attention.latent_norm_rms_epsilon` (mla.ail `Mla.leps`), and the MLPs and
+experts are SiTU with a SiTU shared expert. MTP layers are not read.
+Hy4 (`hy_v4`, also `src/llm/g5n.ail`) keeps the streams apart (iHC): `hc_*_fn` gives only the
+read and write weights (the write `hyper_connection.magnitude * sigmoid + eps`), each stream adds
+its write weight times the output, and the output norm reads the streams weighted by
+`output_hc_fn`, `_base` and `_scale`. Its layers are DeepSeek 2's absorbed latent attention (the
+rotated features last, turned in pairs) with a sink logit a head and the output times
+`sigmoid(attn_gate x)`, then DeepSeek's sparse attention (`dsa.ail`) where the file has
+`attention.indexer.top_k`: the indexer turns the last `rope.dimension_count` features of each
+head, has no Walsh-Hadamard transform and norms its keys with the RMS epsilon. The routed experts'
+limit clamps the gate first; the dense and shared MLPs have none.
+Hy4-Flash (`hy_v4_flash`, `src/llm/hy4f.ail`) is Hy4 with window layers
+(`attention.sliding_window_pattern`, turned by `rope.freq_base_swa`), a pool indexer on the full
+layers, n-gram memory (Engram) and experts in a latent width. The indexer keeps a value and a gate
+a position (`indexer_compressor_value`, `_gate` of the RMS-normed indexer key, in the cache's
+precision); a complete pool's key is the softmax over its members of gate plus
+`indexer_compressor_ape` times their values, RMS-normed and turned at the pool's first position;
+past `top_k` positions attention reads the `top_k / kpool - 1` best pools and the pool still
+filling. Engram (`ple.layers`) hashes the token and the two before it (`engram.token_map`,
+64-bit `ple.layer_multipliers`) to rows of `per_layer_token_embd`, whose projection gives each
+stream a gated addition before the attention. The experts run between `ffn_routed_down` and
+`_up`; the router and the shared expert read the full width. Both sublayers' outputs are
+RMS-normed (`post_attention_norm`, `post_ffw_norm`).
+MiniMax-Text-01 and MiniMax-M1 (`minimax-01`, `src/llm/mm01.ail`) add each layer's normed input
+times `residual_scale` in place of the input itself, and route softmax experts whose weights sum to
+one. Most layers are lightning attention (`attention.recurrent_layers`, else all but every
+`full_attention_interval`-th): `silu(attn_qkv x)` gives each head's query, key and value, a head's
+state of key by value features decays by `exp(-slope * scale)` a position and adds key times value,
+and the output is the query times it, RMS-normed over all heads by `attn_norm_2` and times
+`sigmoid(attn_gate x)`. Head h's slope is `start^(h + 1)` with `start = 2^-(2^-(log2 heads - 3))`,
+layer l's scale `1 - l / (layers - 1) + 1e-5`. The lightning layers keep every position's keys and
+values in the cache and their state beside them; a state behind them (a cut, a prefix file) is
+rebuilt from them. The other layers are softmax attention. Tokens run one at a time. The file's
+`tokenizer.ggml.suppress_tokens` (added tokens with zero embeddings) are banned, as in any file
+that has the key (llama.cpp's common sampler bans them too).
+MiniMax-M3 (`minimax-m3`, `src/llm/mm3.ail`) is MiniMax-M2's attention (each head's query and key
+RMS-normed with one weight) with DeepSeek's experts (sigmoid router with a bias, a shared expert,
+dense lead layers), every SwiGLU gpt-oss's clamped form, and MiniMax Sparse Attention on the layers
+`attention.indexer.types` marks: an indexer key `rms(indexer.k_proj x)` is kept a position (in the
+cache's precision), one indexer query a key head scores every position, a block of
+`attention.indexer.block_size` positions scores its best, and once there are more blocks than
+`attention.indexer.top_k` each key head's query heads attend over its own top blocks, the last
+`local_blocks` always among them. Tokens run one at a time.
+DeepSeek V4 (`deepseek4`, `src/llm/ds4.ail`) keeps `hyper_connection.count` streams mixed as
+GLM-5.3-Flash's, the output norm reading them weighted by `output_hc_*`. Its attention has one key
+head that is also the value (the query from a latent, RMS-normed a head without a weight; the key
+`rms(attn_kv x)`; both turned in pairs on their last `rope.dimension_count` features); every head
+attends with its sink over the last `sliding_window` keys and, on a layer whose
+`attention.compress_ratios` entry is not 0, over compressed keys: each block of r positions is,
+feature by feature, a softmax over its members of `attn_compressor_gate x + ape` times their
+`attn_compressor_kv x`, normed and turned at the block's first position (r = 4 blocks also read the
+block before). Ratio-128 layers read every complete block, ratio-4 layers the `attention.indexer.top_k`
+blocks a lightning indexer (its own compressor, Walsh-Hadamard rotated as llama.cpp keeps it) scores
+best. The output is turned back, split into `output_group_count` groups each through its rows of
+`attn_output_a`, then `attn_output_b`. Experts take `sqrt(softplus)` probabilities; the first
+`hash_layer_count` layers take each token's experts from `ffn_gate_tid2eid`. Every position's key,
+compressor rows and compressed keys stay in the cache (keys in its precision, compressor rows in
+full, as llama.cpp's float state). Tokens run one at a time; `--kv i8` is refused.
+DeepSeek V4.1 (`deepseek41`, `src/llm/ds41.ail`) is DeepSeek V4 where each sublayer reads the
+streams with the read weights of the sublayer before it (the attention with the last MLP's, the MLP
+with its attention's, the output norm with the last MLP's; no `output_hc_*`) and the query has no
+norm a head. Compression ratios are 1 or 2, and a layer reads the compressed rows of the latest
+`attention.kv_source_layers` layer (no position bias; ratio 1 has no gate), picked by the latest
+`attention.indexer.source_layers` layer's indexer, whose keys come from each compressed row. The
+`candidate_source_layer` also keeps its `candidate_top_k_blocks` best blocks of
+`candidate_block_size` rows (the newest always), and later index sources score only rows inside
+them. Engram layers (`ple.layers`) add, before the layer, a hashed n-gram lookup in
+`per_layer_token_embd` (the pad id from the first missing or unmapped token on): `engram_kv` gives
+each stream a key and all of them a value, added times a gate from each stream's normed product with
+its key. Tokens run one at a time; `--kv i8` is refused.
+Qwen4-Exp (`qwen4exp`, `src/llm/q4x.ail`) keeps `hyper_connection.count` streams read and
+written through a low-rank map: each stream RMS-normed with its own row, `hc_*_down` over the
+stream count, SiLU and `hc_*_up` gate every feature of every stream, the sublayer reads the mean of
+the gated streams, and each stream adds the output times twice the sigmoid of its `hc_*_inject`
+(`output_hc_*` is the output norm). Its layers are Qwen 3.5's gated delta nets, the output gated by
+the sigmoid of z, not its SiLU (`Gdn.sig`), and its gated attention, with Qwen 3.5's experts.
+Attention layers whose `attention.compress_ratios` entry is not 0 read only some positions (QSA):
+each block of r positions has a pooled indexer key (the mean of its raw keys, normed, turned at its
+first position), the heads of the indexer query score the complete blocks, and attention reads the
+`top_k / r` best and the positions after the last complete block. The `ple.layers` layer first
+adds a hashed n-gram lookup (EOS from the first EOS or missing token on): a gated value a stream,
+and SiLU of a causal depthwise convolution `ngram_size` positions apart over its normed rows. Raw
+and pooled keys stay in the cache (in its precision), and the PLE rows in lists after the layers'.
+Tokens run one at a time; `--kv i8` needs its q8_0 form; MTP layers are not read.
+Granite Switch (`graniteswitch`, `src/llm/gsw.ail`) is Granite with LoRA adapters on all seven
+matrices of every layer (`NAME.lora_a`, `NAME.lora_b`, one slice a slot, slot 0 included), switched
+by control tokens (`adapter_token_ids`): each token's slot is the router's rounded softmax mean
+over the tokens so far, in f32 as llama.cpp, and a control token reads the embedding of its
+substitute. Tokens run one at a time; the tokens are kept in the cache.
 Talkie (`talkie`) is the plain decoder with weightless RMSNorms (the embedding normed too),
 the query normed after the rotation with one gain a head and the key without one; each layer adds
 the normed embedding times its `layer_output_scale`, and the logits are times `logit_scale`. Its
@@ -148,17 +308,17 @@ its window layers rotate with the global base whatever `rope.freq_base_swa` says
 Ricursive (`ricursive`, `src/llm/ricursive.ail`) is dense, with query and key norms, an output gate,
 post norms, and rotation on its window layers only (four of five by default); its values may read
 the scaled embedding plus sigmoid(`attn_vres_lambda`) times the normed input's difference from it,
-and each layer's SwiGLU may be clamped (`swiglu_clamp`). A token runs alone.
+and each layer's SwiGLU may be clamped (`swiglu_clamp`). A prompt runs in passes, each token with its step's numbers.
 Ergo (`ergo`, `src/llm/ergo.ail`) has query and key norms, rotation on its window layers only
 (three of four by default), and post norms whose residuals are scaled per feature (the output plus
 the input times `attn_resid_scale` or `ffn_resid_scale`). Its leading dense layers and its experts
 are ReLU squared with no gate; each picked expert's output is RMS-normed and times its own row of
 `ffn_post_exp_norm` before the router's weight, and the shared expert has its own post norm.
-A token runs alone.
+A prompt runs in passes, each token with its step's numbers.
 Muse Glimmer (`muse-glimmer`, `src/llm/glimmer.ail`) norms its embedding with an RMSNorm without a
 weight, has query and key norms, an output gate, rotation on its window layers only (three of four
 by default), and post norms at an epsilon of their own (1e-8); its logits are times `logit_scale`,
-then capped. A token runs alone.
+then capped. A prompt runs in passes, each token with its step's numbers.
 SenseNova U1 (`sensenova_u1`) is Qwen 3's layout with two differences for a text token: the query
 and key norms are over each head's two halves apart (`Config.qk_parts`), and only the first half
 turns (its spatial quarters turn by position 0), so the rotation covers half the head whatever the
@@ -180,7 +340,7 @@ the file's `post_norm_epsilon`, and residual sums that scale the stream and the 
 feature (`attn_resid_alpha`, `attn_resid_beta` and the `ffn_` pair). Every layer is experts in a
 latent width: the latent input RMS-normed with a weight, the router on the full normed input,
 each picked expert's output times a weight and then RMS-normed before the router's weight, the
-widened output times `post_ffw_norm` and then RMS-normed. A token runs alone.
+widened output times `post_ffw_norm` and then RMS-normed. A prompt runs in passes, each token with its step's numbers.
 CogVLM (`cogvlm`) runs text as Llama with one fused q/k/v of full width and NEOX rotation; its
 image expert's weights (`vis_*`, for image embeddings only) are left unread.
 Laguna (`laguna`) is AFMoE's layout with its own query head count a layer (48 on the full layers,
@@ -216,6 +376,14 @@ Grok (`grok`) scales its scores by `attention.output_scale` and caps them at 30,
 attention's and the MLP's outputs (`attn_output_norm`, `layer_output_norm`), runs GeGLU experts
 (softmax, normalized) and, in Grok 2, a dense MLP beside them, their sum times sqrt(2) / 2; the
 embeddings and logits take llama.cpp's defaults for old files (times 78.38 and 1 / sqrt(3)).
+Arctic (`arctic`) adds a dense SwiGLU of the MLP's normed input to experts (softmax, normalized)
+that read the layer's input, before the attention, through their own norm (`ffn_norm_exps`).
+Mistral 4 (`mistral4`) is DeepSeek 2's graph; its YaRN attention factor is llama.cpp's generic
+one (`(1 + 0.1 ln s) / (1 + 0.1 m ln s)` for factor s and log multiplier m, the file's key over
+0.1 as DeepSeek 2's loader reads it), where DeepSeek 2's is 1. For both, the latent attention's
+scores are scaled by the square of the rotation's magnitude times `1 + 0.1 m ln s`, as llama.cpp's
+deepseek2 graph does (other latent attention keeps the attention factor in its place) (this also changes DeepSeek 2 files with YaRN and no log multiplier, which
+before missed the `1 + 0.1 ln s`).
 Inkling 2 (`inkling2`, `src/llm/inkling.ail`) has no rotation: each head adds a learned bias by
 distance (a table against a clipped product of its input, zero past `relative_extent` or the
 window) less a sink, with a zero logit in the softmax; queries and keys are clipped to an L2 norm
@@ -230,7 +398,7 @@ pass after the first mixing messages from the one before into its q, k, v and ML
 low-rank gates, a cache slot for each layer of each pass. The history kept is a row a position
 and slot (the four convolution inputs, keys and values: `4 kv + 2 dim` numbers); logits past
 `vocab_size_unpadded` are banned. Files of varying loop length (`loop.varying`) are refused. A
-token runs alone.
+prompt runs in passes, each token with its step's numbers.
 
 ## On the GPU
 
@@ -282,9 +450,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (131)
+## Runs (156)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`
+`llama`, `falcon`, `gpt2`, `gptneox`, `gptj`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`, `deepseek32`, `glm-dsa`, `mistral-large4`, `dots3note`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `minimax-01`, `minimax-m3`, `deepseek4`, `deepseek41`, `qwen4exp`, `xing4_0`, `graniteswitch`, `raon1`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `pangu-embedded`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -298,7 +466,39 @@ become Q4_0 at load, value for value, and run on its kernels; its `attn_sub_norm
 `ffn_sub_norm` come before the output and down projections. Nanbeige's
 `num_loops` (`src/llm/nanbeige.ail`) runs the layers again, the final norm between loops;
 Apertus's xIELU (`src/llm/apertus.ail`) takes its four numbers per layer from the file.
-`gptj` stays out: llama.cpp names it but has no graph to compare with.
+`gptj` (GPT-J) has no graph in llama.cpp and no class in its converter, only the name and
+the tensor names: `tools/gptj_gguf.py HF_DIR --outfile OUT.gguf` adds the class to
+llama.cpp's converter, and the decoder runs it as metadata says (LayerNorm with biases,
+attention and MLP from the same norm, rotation of `rotary_dim` features in adjacent pairs,
+llama.cpp's normal rotation, a biased head). Checked against transformers' GPTJForCausalLM
+in float64 on two random checkpoints (64 wide, 4 layers, rotation of 8 of 16, GPT-J's
+tokenizer; cloud x86-64): the prompt ids equal, 32 greedy tokens equal on two prompts (down
+to a reference margin of 0.0009), first logits within 0.0016 (F32) and 0.0035 (F16), within
+0.0001 with `--kv f64`.
+
+`nemotron_h` (Nemotron-H) puts one part in each layer, read through the layer's one RMS norm
+into the residual: a Mamba 2 mixer, attention without positions, or an MLP of squared ReLU
+with no gate (llama.cpp's `src/models/nemotron-h.cpp`; the file's `head_count_kv` and
+`feed_forward_length` per layer say which). The mixers run as Mamba 2's (`src/llm/ssm.ail`),
+the other two as lone layers (`src/llm/lone.ail`). Checked on two random checkpoints from
+transformers' NemotronHForCausalLM (64 wide, pattern `M*-M-*`, 8 mixer heads in 2 groups,
+written by llama.cpp's `convert_hf_to_gguf.py`; cloud x86-64): against transformers in
+float64, the prompt ids equal, 32 greedy tokens equal on two prompts (down to a reference
+margin of 0.0011) in passes and with `--stepwise`, first logits within 0.0006 (F32) and 0.0052
+(F16), within 0.0000013 with `--kv f64`; 32 tokens equal llama.cpp's on both prompts.
+
+`nemotron_h_moe` (Nemotron-H MoE, Nemotron 3) has experts in place of the MLPs: the router's
+sigmoid with `exp_probs_b` picks them, their weights normalized and scaled as the file says;
+experts and the shared expert have no gate (`relu(up)^2`, `MOE_RELU_SQR` in
+`src/llm/moe.ail`, which reads each expert's up matrix as its gate), and a file with
+`moe_latent_size` runs the experts in the latent (`ffn_latent_down`, `ffn_latent_up`), the
+router and shared expert on the full width. Checked the same way on three random checkpoints
+(pattern `ME*EME`, 8 experts, 2 used, one shared; one with a latent of 32): against
+transformers in float64 (`experts_implementation="eager"`), 32 greedy tokens equal on two
+prompts each (passes and `--stepwise`, reference margin down to 0.0006), first logits within
+0.00036 (F32) and 0.0032 (F16), within 0.0000016 with `--kv f64`; 32 tokens equal
+llama.cpp's. On a Q8_0 copy the tokens part from llama.cpp's at near ties (the random
+checkpoints' margins are a few hundredths).
 
 ## Embeddings (6)
 
@@ -309,17 +509,13 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 `llama-embedding` does, pooling and dense projections from the metadata
 ([USAGE.md](USAGE.md#embeddings)).
 
-## Encoders and embedding models, not yet (8)
+## Encoders and embedding models, not yet (7)
 
-`clip`, `nomic-bert-moe`, `neo-bert`, `jina-bert-v3`, `eurobert`, `gemma-embedding2`, `pangu-embedded`, `llama-embed`
+`clip`, `nomic-bert-moe`, `neo-bert`, `jina-bert-v3`, `eurobert`, `gemma-embedding2`, `llama-embed`
 
-## State-space, recurrent and hybrid models (3)
+## Mixture of experts, not yet (1)
 
-`plamo2`, `nemotron_h`, `nemotron_h_moe`
-
-## Mixture of experts, not yet (12)
-
-`clover_moe`, `arctic`, `deepseek32`, `deepseek4`, `deepseek41`, `llada-moe`, `minimax-01`, `minimax-m3`, `mistral4`, `mistral-large4`, `kimi-k3`, `kimi-k31`
+`llada-moe`
 
 ## Speech and audio models (8)
 
@@ -331,9 +527,61 @@ tokenizer in `src/llm/tok_wpm.ail`) prints the pooled, normalized vector as
 
 `dream`, `llada`, `llada-moe`, `rnd1`
 
-## Other decoders, not yet (16)
+These run through `ail-llm diffuse` (`src/llm/diffuse.ail`, [USAGE.md](USAGE.md#diffusion-models-diffuse)),
+as llama.cpp's `llama-diffusion-cli`: the file's `attention.causal` false makes every token of
+a pass attend to every position (`Config.noncausal`), the plain run refuses such a file, and
+`diffuse` refuses a causal one. Their layers are those of the decoders they come from, told
+apart by llama.cpp's lists: Dream Qwen 2's, LLaDA Llama's (normal rotation), LLaDA-MoE a
+mixture with a query and key norm a head and softmax weights left as they are, RND1 Qwen 3
+MoE's (weights normalized).
 
-`gptj`, `clef`, `clef-omni`, `vllm-decision2`, `qwen4exp`, `gemma4-assistant`, `xing4_0`, `glm-dsa`, `graniteswitch`, `dots3note`, `hy_v4`, `hy_v4_flash`, `eagle3`, `dflash`, `raon1`, `glm5-next`
+Checked (cloud x86-64) on random checkpoints of each (3 layers, 64 wide, 131k tokens; LLaDA-MoE
+157k, 8 experts, 2 used), converted by llama.cpp's converter (`conversion/dream.py`,
+`llada.py`, `qwen.py`) to F32: one step with `--top-k 1` (every masked position's top
+token) equals transformers' in double precision over the same prompt and masks, with an
+all-zero attention mask (27 of 27 positions each; the same pass causal differs by 14 to 15
+in the logits). Against `llama-diffusion-cli` with a seed, the text is the same in 91 of 94
+runs: the four models, both schedules (`--diffusion-eps 0.001`, `--diffusion-block-length
+16`), the five algorithms, two seeds and two prompts at the default sampler (80 runs, 77 the
+same), and 14 more with Gumbel noise, `--temp 0`, other top-k, top-p and temperatures and
+longer texts (all the same). The three others part at near ties: the draw falls between
+two candidates of nearly equal probability, or two candidates of nearly equal logits swap
+places in the top-k order (logits within 9e-4 of llama.cpp's, whose attention without a cache
+takes the keys and values in half precision, as the cache here does by default). On Q8_0
+copies the text parts from llama.cpp's after a few steps, as the plain text path's tokens do on
+these random checkpoints.
+
+## Draft heads (3)
+
+`eagle3`, `dflash` and `gemma4-assistant` are not models on their own: they draft for
+their main model through `--helper` ([USAGE](USAGE.md), "A helper model drafts").
+`dflash` runs the plain DFlash graph only; its DSpark, DFlash2 and LiliCorr variants are
+refused.
+
+## Decision models (3)
+
+`clef` answers the questions of a request in one pass and writes no text
+(`ail-llm decide`, or `serve` answering `POST /v1/systemone`, [USAGE](USAGE.md#decision-models-decide)): its Qwen 3.5 backbone runs as
+`qwen35`, and its joint head (`src/llm/decide.ail`) scores each option. A plain run of a
+decision file is refused. Checked against llama-server's `/v1/systemone` with
+ggml-org's Clef-Flash Q4_K_M (cloud x86-64): the same prompt tokens (381 and 253) and every
+probability within 0.0008 of llama.cpp's, the same choices.
+
+`vllm-decision2` (vLLM Semantic Router's Decision 2.0) runs its Qwen 3 backbone as `qwen3`,
+a prompt a question, and scores each option from its last token and the question's. Checked
+against llama-server with Decision-2.0-Kai-0.6B converted by llama.cpp's
+`convert_hf_to_gguf.py` (Q8_0; the published GGUFs are an older layout llama.cpp does not
+load): the model's nine valid validation cases give the same answers, choices and token
+counts, probabilities within 0.008 and expected scores within 0.023; llama.cpp's own
+f16 and f32 caches differ by a third of that, ail-llm's f64 sits beyond its f32 one.
+The tenth case is refused with llama.cpp's message.
+
+`clef-omni` (Cloudflare's Clef Omni, 30B with 3B active) puts the same head on a Qwen 3 VL
+mixture of experts, run as `qwen3vlmoe`; text requests only, its audio, image and video
+input (llama.cpp's mmproj) not yet. No published GGUF fits the machine, so
+`tools/tiny_clef.py` puts a random Clef head on a `tools/tiny_gguf.py qwen3vlmoe` backbone
+with Clef-Flash's tokenizer and template: two seeds, both requests, the same tokens and
+answers as llama-server, every probability and score within 0.0003.
 
 ## Checked on the PC
 
@@ -455,6 +703,20 @@ same weights written out as F32 (`llama-quantize --allow-requantize`) every toke
 | Granite 4.0 H 350M (ibm-granite/granite-4.0-h-350m-GGUF) | `granitehybrid` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
 | Falcon-H1 0.5B Instruct (ggml-org/Falcon-H1-0.5B-Instruct-Q8_0-GGUF) | `falcon-h1` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on 4 prompts |
 | Jamba 900M v0.13 (bartowski/pszemraj_jamba-900M-v0.13-KIx2-GGUF) | `jamba` | Q8_0 | cloud x86-64 | all match; 32 tokens equal llama.cpp's on the F32 copy (4 prompts), near ties on the file |
+| PLaMo 2 1B (mmnga/plamo-2-1b-gguf) | `plamo2` | Q8_0 | cloud x86-64 | 32 tokens equal llama.cpp's on the F32 copy (4 prompts, English, code and Japanese, also `--stepwise`), prompt ids equal `llama-tokenize`'s; llama.cpp prints only `&` on the Q8_0 file (and on a Q8_0 it makes from the F32 copy), where this runs it to the same text as the F32 copy |
+| openPangu-Embedded 1B V1.1 (noctrex/openPangu-Embedded-1B-V1.1-GGUF) | `pangu-embedded` | Q4_K_M | cloud x86-64 | all match (3 prompts), prompt ids equal `llama-tokenize`'s |
+
+PLaMo 2's mixer (`Ssm.heads` in `src/llm/ssm.ail`) is Mamba's projections around Mamba-2's
+scan: each head's gate and input from the input projection, the convolution of the inputs
+(no bias), B, C and the time step's input from `ssm_x` each through its RMSNorm, one time step
+a head from `ssm_dt`, the scan with one decay and `D` a head and one group, then each head's
+gate. Its layers norm the mixer's and the MLP's outputs again (`post_attention_norm`,
+`post_ffw_norm`); its attention layers are plain ones (fused QKV, a query norm a head). The
+GPU's recurrent layers (`--gpu-layers exact`) refuse it.
+
+openPangu-Embedded is a llama-style decoder for devices (biases on the query, key, value and
+output projections, NEOX RoPE, a SentencePiece tokenizer), not an embedding model; it runs on the
+plain decoder path.
 
 ### On the GPU: the recurrent layers
 
@@ -804,6 +1066,27 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | tiny random (MiniMax-M2 is 230B; `tools/tiny_gguf.py minimax-m2`: 4 layers of 64, q and k norms over all heads, 8 of 16 features rotated, 8 sigmoid-routed experts with a selection bias, Qwen2.5's tokenizer) | `minimax-m2` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 | tiny random (Cohere 2 MoE is 30B-A3B; `tools/tiny_gguf.py cohere2moe`: 4 layers of 64, LayerNorms, parallel attention and MLP, window 8 on three of four from the second, one dense layer then 8 experts averaged with a shared one, logit scale 2, Qwen2.5's tokenizer) | `cohere2moe` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 | tiny random (Grok 1 and 2 are 270B and up; `tools/tiny_gguf.py grok`: 4 layers of 64, post norms on both branches, output scale 0.25 and cap 30, 8 GeGLU experts with a dense MLP beside them, default embedding and logit scales, Qwen2.5's tokenizer) | `grok` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
+| tiny random (the one Clover MoE file is 35B-A3B, 19.6 GB at Q4_0; `tools/tiny_gguf.py clover_moe`: 4 layers of 64, three gated delta nets of 2 key and 4 value heads, one gated-query attention layer, 8 experts with a gated shared expert, Clover's tokenizer) | `clover_moe` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
+| tiny random Kimi K3.1 (akopytko/tiny-kimi-k3.1-pro-GGUF, 8 wide, 17 layers, MXFP4 experts; its logits are within 0.01 of each other) | `kimi-k31` | BF16 | 32 tokens equal llama.cpp's on both prompts |
+| that file's shapes with new random F32 weights (`tools/reinit_gguf.py`; as `kimi-k3` with `--arch kimi-k3 --drop indexer --drop attention.indexer`) | `kimi-k3`, `kimi-k31` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
+| the same with `--set attention.indexer.top_k=4` (and `=80`), also with layers 7 and 15 sharing the pick (`--set attention.indexer.types=[...]`, `--drop-tensor blk.7.indexer`) | `kimi-k31` | F32 | all match; 32 tokens equal llama.cpp's on both prompts and, top_k 80, after a 280-token prompt |
+| tiny random (Arctic is 480B; `tools/tiny_gguf.py arctic`: 4 layers of 64, 8 experts of 32 on the layer's input beside a 64-wide dense SwiGLU, Qwen2.5's tokenizer) | `arctic` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
+| tiny random (DeepSeek 3.2 is 685B; `tools/tiny_gguf.py deepseek32`: DeepSeek 2's absorbed latent attention with an indexer of 32 heads of 64 on every layer keeping 4 positions, YaRN factor 4 with log multiplier 0.0707); also with `top_k` 40 after a 280-token prompt (`tools/reinit_gguf.py --keep --set attention.indexer.top_k=40`) | `deepseek32` | F32 | all match; 32 tokens equal llama.cpp's on both prompts and after the long prompt |
+| tiny random (GLM 5 is 744B; `tools/tiny_gguf.py glm-dsa`: the same with layers 1 and 3 reusing the earlier pick); also new weights and `top_k` 40 as above | `glm-dsa` | F32 | all match; 32 tokens equal llama.cpp's on both prompts and after the long prompt |
+| tiny random (Mistral Large 4 is 1T; `tools/tiny_gguf.py mistral-large4`: queries from `attn_q`, layers 1 and 2 not rotating, layer 2 reading layer 1's cache and pick, SSMax on the queries and the indexer's, learned frequencies, YaRN factor 4, logits capped at 30), with Mistral Small 4's tokenizer and with Mistral Large 4's (its file's first 30 MB, `tools/vocab_head.py`); also with `top_k` 40 after a 305-token prompt | `mistral-large4` | F32 | all match; 32 tokens equal llama.cpp's on both prompts and after the long prompt |
+| tiny random (dots.llm3 is 288B; `tools/tiny_gguf.py dots3note`: 4, 2, 2, 4 heads, window layers 1 and 2 with their own latent widths and window 3, indexer on layers 0 and 3, head gate, sigmoid experts), with dots.llm3's tokenizer (its file's first 30 MB, `tools/vocab_head.py`); also with `top_k` 40 after a 305-token prompt | `dots3note` | F32 | all match; 32 tokens equal llama.cpp's on both prompts and after the long prompt; `--kv f64` equals the reference |
+| a published tiny GLM-5.3-Flash checkpoint (malaiwah/glm5-next-tiny-random-bf16, 5 layers of 64: KDA on four, latent attention and a 4-position pool indexer on one, 2 dense then sigmoid experts, 4 streams) converted with llama.cpp's converter and given new random F32 weights, GLM-5.3-Flash's tokenizer (its file's first shard) and 32 indexer heads (`tools/reinit_gguf.py --vocab --set --shape`); also with pools of 2 keeping 2, and without the gate's lower bound (softplus decay) | `glm5-next` | F32 | all match; 24 to 32 tokens equal llama.cpp's on both prompts and after the long prompt; `--kv f64` equals the reference |
+| a published tiny Hy4 checkpoint (tiny-random/hy4, 10 layers of 8: latent attention with sinks and a gate, an indexer of 32 heads on layers 0, 1, 5 and 9, 1 dense then sigmoid experts, 4 streams) converted with llama.cpp's converter (its draft and vision tensors left out) and given new random F32 weights; also with `top_k` 4 (picks from the fifth position), and without the indexer | `hy_v4` | F32 | all match; 32 tokens equal llama.cpp's on both prompts and after the long prompt; `--kv f64` equals the reference |
+| a published tiny Hy4-Flash checkpoint (tiny-random/hy4-flash, 10 layers of 16: window 8 on six layers, a pool indexer of 16 heads, pools of 4, on the other four, Engram on layers 1 and 5, 1 dense then 8 sigmoid experts in a latent width of 128 and a shared one, 4 streams) converted with llama.cpp's converter (its draft and vision tensors left out, its layer type renamed to `sparse_attention`) and given new random F32 weights with `top_k` 12 | `hy_v4_flash` | F32 | all match (one near tie with the default cache, margin 0.0022, where the tokens equal llama.cpp's); 24 tokens equal llama.cpp's on the three check prompts, 16 on "The capital of France is", 12 after a 199-token prompt (picks from position 12), with the default and the f32 cache; after a 992-token prompt the first token equals llama.cpp's with either cache, and later ones drift as llama.cpp's two caches do from each other; `--kv f64` equals the reference (tools/ref/hy4f_ref.py) on all of them; prefix files same |
+| a published tiny MiniMax-M1 checkpoint (hyper-accel/tiny-random-minimax-m1, 8 layers of 512: 7 lightning, 1 softmax with 2 key heads, 4 experts using 2, MiniMax's tokenizer) converted with llama.cpp's converter and given new random F32 weights (embedding and output Q8_0) | `minimax-01` | F32, Q8_0 | all match; 32 tokens equal llama.cpp's on both prompts and after the long prompt; `--kv f64` equals the reference; prefix files and edits back (`tools/prefixcheck.py`) same |
+| a published tiny MiniMax-M3 checkpoint (hf-tiny-v2/tiny-random-MiniMaxM3VLForCausalLM, 2 layers of 32: a dense one, then sparse attention with 2 indexer heads, blocks of 8, top 4, 1 local, sigmoid experts and a shared one; MiniMax's tokenizer) renamed to the original tensor names, converted with llama.cpp's converter and given new random F32 weights (shared expert as wide as the routed ones, as llama.cpp expects) | `minimax-m3` | F32 | all match; 32 tokens equal llama.cpp's (flash attention, which MSA needs) on both prompts and after the long prompt (25 blocks, the sparse pick changes its text); `--kv f64` equals the reference; prefix files same |
+| a published tiny DeepSeek V4 checkpoint (hf-tiny-v2/tiny-random-DeepseekV4ForCausalLM, 2 layers of 64: compression ratios 128 and 4, window 8, 4 heads of 32, an indexer of 8 heads of 64 keeping 2 blocks, 4 experts using 2 and a shared one, 4 streams; DeepSeek's tokenizer) renamed to the original tensor names, converted with llama.cpp's converter (experts F32) and given new random F32 weights (4 streams and indexer keys of 64, which llama.cpp needs); also with layer 0 a hash layer (`hash_layer_count` 1, a random `ffn_gate_tid2eid`) | `deepseek4` | F32 | all match (both files); 24 tokens equal llama.cpp's on the three check prompts, 16 on "The capital of France is", 12 after a 3,899-token prompt (30 ratio-128 blocks, 974 ratio-4 blocks for the indexer), with the default and the f32 cache; `--kv f64` equals the reference (tools/ref/ds4_ref.py) on both; prefix files same; 1.7 s for the long prompt (cloud x86) |
+| a published tiny DeepSeek V4.1 checkpoint (tiny-random/deepseek-v4.1-flash-1017, 6 layers of 128: compression ratios 0, 2, 2, 1, 1, 0 with kv and index sources 1 and 3, candidate source 3 keeping 2 blocks of 2, window 128, 4 heads of 512, 32 experts using 6 and a shared one, Engram on layers 1 and 2, 4 streams; DeepSeek's tokenizer) converted with llama.cpp's converter (experts MXFP4), and the same given new random F32 weights with window 8, `top_k` 6 and 32 indexer heads; also that with `top_k` 8 and 100, and with ratios 1 on layers 1 to 4, candidate source 1 and `top_k` 3 (the candidate blocks change every token from the first) | `deepseek41` | MXFP4, F32 | all match; 16 tokens equal llama.cpp's on "The capital of France is" on all five files with the default cache (and with `--kv f64` against llama.cpp's f32 cache without flash attention), 12 on the three check prompts but one; 8 after a 281-token prompt and 6 after a 1,469-token prompt, both caches. Where they differ the scores are near ties: the 16-token check prompt's first token (margin 0.0018, the f16-cache reference agrees with ail-llm), and after 281 tokens on the candidate file two candidate blocks llama.cpp's f32 ranks the other way (2.361784 against 2.361497); `--kv f64` equals the reference (tools/ref/ds41_ref.py) on all of them; prefix files same |
+| a tiny random Qwen4-Exp checkpoint (hf-tiny-v2/tiny-random-Qwen4ExpForCausalLM, converted with `--no-mtp`) given new random F32 weights: 2 layers of 32 (a gated delta net with PLE, then QSA attention with blocks of 2, `top_k` 4, 16 indexer heads of 32), 2 streams of low rank 8, 2 heads of 24 (6 features turned), 4 experts using 2 and a shared one, PLE 3-grams of 2 heads a gram and 2 taps; also that with compression ratios 0 (full attention) | `qwen4exp` | F32 | all match; 16 tokens on "The capital of France is", 40 after a 38-token prompt and 12 after a 418-token prompt equal llama.cpp's with the default cache and with `--kv f64` against llama.cpp's f32 cache without flash attention, and the reference (tools/ref/q4x_ref.py); 20 on the full-attention file; prefix files same |
+| a tiny random file (`tools/tiny_gguf.py xing4_0` with Xing 4.0's tokenizer, read from the first bytes of XingChen-AGI's GGUF): 4 layers of 64, DeepSeek 2's latent attention with YaRN (factor 64, log multiplier 0.1, as the real file), 4 streams of 20 Sinkhorn rounds, 8 experts using 2 (sigmoid, a bias) and a shared one, the first layer dense | `xing4_0` | F32 | all match; 16 tokens on "The capital of France is" and 10 after a 474-token prompt equal llama.cpp's with the default cache and with `--kv f64` against llama.cpp's f32 cache without flash attention, and the reference (tools/ref/xing_ref.py); prefix files same |
+| ibm-granite's tiny Granite Switch test file (tiny-granite-switch-4.1-8b-for-testing, Q4_0) given new random F32 weights (embedding scale 0.3, residual scale 1): 2 layers of 256, 2 heads and 1 KV head of 128, two adapters of rank 16 with gain 15 | `graniteswitch` | F32 | all match; 12 tokens equal llama.cpp's and the reference (tools/ref/gsw_ref.py) with no adapter token, one at the start, and two (switching mid-prompt), with the default cache and `--kv f64`; 10 after a 401-token prompt with an adapter token at 300; prefix files same |
+| a tiny random Raon-1 mini checkpoint (tiny-random/raon-1-mini, converted) given new random F32 weights: 8 layers of 32 (delta attention, latent attention on layers 3 and 7), 4 streams, 64 experts using 6 and a shared one, the first layer dense; also that with 3 streams and no decay lower bound | `raon1` | F32 | all match; 16 tokens equal llama.cpp's and the reference (tools/ref/raon_ref.py) on both files, and 10 after a 420-token prompt, with the default cache and with `--kv f64` against llama.cpp's f32 cache without flash attention; prefix files same |
+| tiny random (Mistral Small 4 is 119B; `tools/tiny_gguf.py mistral4`: absorbed latent attention, YaRN factor 32 over 64 positions with log multiplier 0.0707, softmax experts with a shared expert, Mistral Small 4's tokenizer) | `mistral4` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 
 ### CPU decode of the newer architectures
 
