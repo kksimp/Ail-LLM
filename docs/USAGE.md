@@ -39,6 +39,12 @@ With neither `AIL_THREADS` nor `--threads` set, ail-llm caps the pool at the phy
 on a 5900X (12 cores, 24 threads, `--act 8`) 6 to 12 threads decoded 28 tok/s and 24 threads 21.
 `AIL_LLM_PHYSICAL=0` keeps every logical core.
 
+`run.sh` sets `AIL_HUGE_PAGES=1` unless it is already set: AIL then asks Linux for transparent huge
+pages over its heap, which cuts the page faults of a growing heap (prompts of 400 tokens 4-8% faster
+on a 4-core x86-64 box, peak resident size ~3% higher, the same bits). It does nothing on macOS
+or Windows. `AIL_HUGE_PAGES=0 ./run.sh ...` turns it off; running `build/ail-llm` directly leaves
+it off unless the variable is set.
+
 `--gpu-head exact` (also `serve ... --gpu-head exact`) runs the output head's 4-bit product
 on the GPU through AIL's own kernels only (`std.gpu`: the `block_u4i8` integer kernel and the
 binary64 `fold` of `std.gpu.decode`), so it runs on Metal (macOS) and on Vulkan (Linux) alike:
@@ -590,7 +596,11 @@ scale), and attention runs on AIL's kernels for them (`scores_q8_0`, `mix_q8_0`)
 repository's loops, so it is the fast 8-bit form; its rounding is AIL's, stated in AIL's
 `type.bytes.57` and `type.bytes.60`. It needs heads of a multiple of 32 numbers. Its attention
 runs as the f16 cache's does: one kernel call scores all query heads of a KV head (each key read
-once), and the softmax is `softmax_rows`, with the same bits as one head at a time.
+once), and the softmax is `softmax_rows`, with the same bits as one head at a time. In the single-precision attention
+mode (the default with `--act 8`, `AIL_LLM_CPU_ATT=f32`) it runs on AIL's `attend_q8_0` instead, the
+`attend_f16` kernel widening each Q8_0 number exactly to `f32`, for one token and for a prompt
+block's tiles alike (the same bits); in the exact mode a prompt block's tiles use `scores_q8_0` and
+`mix_q8_0` with the same bits as one token at a time.
 
 Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
 
@@ -894,8 +904,11 @@ a token, `AIL_LLM_CPU_FLASH_QB=N` sets the tokens of a tile). Measured on 4 clou
 thread 13 to 23% less. `build/ail-llm pfatt MODEL --att N [--at T] [REPS]` times one layer's attention
 of a block of T tokens (default 256) ending at position N by tokens and in tiles of 1 to 32, and checks
 the bits. The CPU attention on a half-precision cache runs in single precision in the 8-bit mode
-(`--act 8`, whose numbers already part from the exact path's) and exactly otherwise;
-`AIL_LLM_CPU_ATT=f32` picks single precision and `AIL_LLM_CPU_ATT=exact` the exact path in either mode.
+(`--act 8`, whose numbers already part from the exact path's); otherwise exactly for a query that
+attends to up to 2,048 positions and in single precision past that (`AIL_LLM_CPU_ATT_FROM=N` moves
+the line, 0 keeps every query exact). Each token's mode follows its own position, so a token gets the
+same bits alone, in a draft pass, in a prompt block or after a prefix file.
+`AIL_LLM_CPU_ATT=f32` picks single precision and `AIL_LLM_CPU_ATT=exact` the exact path everywhere, in either mode.
 Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one

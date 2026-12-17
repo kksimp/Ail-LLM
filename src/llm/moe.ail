@@ -658,15 +658,29 @@ fn moe_tokens(
     xs List[List[float]],
 ) List[List[float]]
     nt := h2.len()
-    r := mo.router
-    ins := if mo.router_raw then xs else h2
-    # A router read in place: each token's logits in a task (each row's sum
-    # in `router_part`'s order, so the numbers of `router_logits`).
-    lgs := if r.q.len() > 0 then [router_logits(m, r, x) for x in ins] else [
-        router_part(m, r, ins[j], 0, r.rows) par
-        for j in 0..nt
-    ]
+    # The router's inputs passed as they are (binding one of the two would
+    # copy it).
+    lgs := if mo.router_raw then moe_router_logits(m, mo.router, xs) else moe_router_logits(m, mo.router, h2)
     picks := [moe_pick(mo, lgs[j]) par for j in 0..nt]
+    moe_tokens_picked(m, mo, picks, h2)
+
+## The router's logits of each of `ins`: a router read in place, each token's
+## in a task (each row's sum in `router_part`'s order, so the numbers of
+## `router_logits`).
+fn moe_router_logits(m Model, r Router, ins List[List[float]]) List[List[float]]
+    if r.q.len() > 0
+        return [router_logits(m, r, x) for x in ins]
+    [router_part(m, r, ins[j], 0, r.rows) par for j in 0..ins.len()]
+
+## `moe_tokens` with each token's picks given (its experts and their
+## weights): the experts' tokens together, each expert's in tasks.
+fn moe_tokens_picked(
+    m Model,
+    mo Moe,
+    picks List[(List[int], List[float])],
+    h2 List[List[float]],
+) List[List[float]]
+    nt := h2.len()
     # Each expert's tokens and the place of the expert in each token's picks.
     mut toks := [List[int]() for _e in 0..mo.n]
     mut slots := [List[int]() for _e in 0..mo.n]
@@ -839,24 +853,19 @@ fn expert_task_pk(m Model, mo Moe, e int, pk List[TokPack], tj List[int]) List[L
     buf.reserve(nt * g.cols)
     for j in tj
         buf.push_bytes(pk[j].b)
-    mut sx := List[float]()
-    sx.reserve(2 * groups * nt)
-    for h in 0..2
-        for k in 0..groups
-            for j in tj
-                sx.push(pk[j].s[h * groups + k])
     gb := GBlock(
         runs: [bytes.from_list(buf).block_i8(g.cols)],
         n: [nt],
-        sx: [sx[0..groups * nt]],
-        cx: [sx[groups * nt..2 * groups * nt]],
+        sx: [pk_numbers(pk, tj, 0, groups)],
+        cx: [pk_numbers(pk, tj, groups, groups)],
         planes: 1,
         nt: nt,
     )
     rows := g.rows
-    all := gstack_ki(m.d, [g, u], m.bf, 0, 2 * rows, [gb], [0, 0])
+    # Gate's and up's outputs each a list of its own (one `gstack_k` call a
+    # matrix, the same rows' numbers): no slices of a joined list.
     n := rows * nt
-    acts := moe_act(mo, all[0..n], all[n..2 * n])
+    acts := moe_act(mo, gstack_k(m.d, [g], m.bf, 0, rows, [gb]), gstack_k(m.d, [u], m.bf, 0, rows, [gb]))
     mut flat := List[float]()
     flat.reserve(n)
     for t in 0..nt
@@ -864,6 +873,16 @@ fn expert_task_pk(m Model, mo Moe, e int, pk List[TokPack], tj List[int]) List[L
     db := gkblock_flat_one(flat, nt, dn)
     od := gstack_k(m.d, [dn], m.bf, 0, dn.rows, [db])
     [od_col(od, t, nt, dn.rows) for t in 0..nt]
+
+## The numbers of the tokens `tj` from their packs `pk` at `at..at + groups`,
+## group by group, the tokens side by side (`sx` or `cx` of a block).
+fn pk_numbers(pk List[TokPack], tj List[int], at int, groups int) List[float]
+    mut out := List[float]()
+    out.reserve(groups * tj.len())
+    for k in at..at + groups
+        for j in tj
+            out.push(pk[j].s[k])
+    out
 
 ## Pushes `xs[r * nt + t]` for each row `r` to `flat`.
 fn flat_col(mut flat List[float], xs List[float], t int, nt int, rows int)
@@ -980,7 +999,7 @@ fn gkblock_seq(xs List[List[float]], m QLin) GBlock
 ## so the bits are the same.
 pub fn pass_max(m Model) int
     if wide_ok(m)
-        n := (env.get("AIL_LLM_MOE_PASS") else "").to_int() else MOE_PASS
+        n := (env.get("AIL_LLM_MOE_PASS") else "").to_int() else moe_pass(m)
         return n.max(steps_max(m.act8))
     if half32_wide(m)
         return half32_pass()
@@ -990,6 +1009,27 @@ pub fn pass_max(m Model) int
     steps_max(m.act8)
 
 MOE_PASS := 128
+
+## The tokens of a mixture's pass: `MOE_PASS`, or in the 8-bit mode enough
+## for each expert to take about `MOE_FILL` tokens a pass on average
+## (`used` of `n` experts a token), so its chunks (`steps_max`) run full.
+## OLMoE 1B-7B Q4_K_M (64 experts, 8 a token), 500-token prompt, 4 cloud x86
+## cores, `--act 8`: 122 tok/s in passes of 128, 131 in 256, 129 in 512;
+## Granite 3.1 1B-A400M (32, 8) the same in 128 and 256; exact mode (chunks
+## of 5) 4% slower in 256.
+fn moe_pass(m Model) int
+    if not m.act8
+        return MOE_PASS
+    mut n := MOE_PASS
+    for l in m.layers
+        if mo := l.moe
+            if mo.used > 0
+                n = n.max(MOE_FILL * mo.n / mo.used)
+    n.min(MOE_PASS_MAX)
+
+MOE_FILL := 32
+
+MOE_PASS_MAX := 512
 
 ## A prompt of Qwen3 0.6B Q4_K_M (425 tokens, 4 cloud x86 cores) took 97 tok/s
 ## in passes of 16 and 113 in passes of 128 with `--act 8`, 43 and 53 exact;
@@ -1001,7 +1041,9 @@ DENSE_PASS := 128
 ## GGUF formats on the CPU, and not one whose prompts go in blocks
 ## (`arch_blocks`), or whose tokens go one at a time (`streams_pass`).
 fn dense_wide_ok(m Model) bool
-    if m.xmoe != none or m.grec != none or m.rwkv != none or m.q6_fast or is_g3n(m) or is_g4(m)
+    if m.xmoe != none or m.grec != none or m.rwkv != none or m.q6_fast
+        return false
+    if (is_g4(m) or is_g3n(m)) and m.dlay != none
         return false
     if m.layers[0].q.fmt == FMT_MLX or m.layers[0].q.accel or arch_blocks(m)
         return false
