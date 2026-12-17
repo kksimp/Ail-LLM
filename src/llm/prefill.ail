@@ -37,12 +37,13 @@ fn rope_cols(mut v List[List[float]], nh int, hd int, cs List[List[float]], sn L
     for h in 0..nh
         b := h * hd
         for i in 0..half
-            a := v[b + i]
-            c := v[b + i + half]
-            ci := cs[i]
-            si := sn[i]
-            v[b + i] = [a[t] * ci[t] - c[t] * si[t] for t in 0..a.len()]
-            v[b + i + half] = [c[t] * ci[t] + a[t] * si[t] for t in 0..a.len()]
+            # In place, each pair read before it is written: the same
+            # expressions, with no new rows.
+            for t in 0..v[b + i].len()
+                a := v[b + i][t]
+                c := v[b + i + half][t]
+                v[b + i][t] = a * cs[i][t] - c * sn[i][t]
+                v[b + i + half][t] = c * cs[i][t] + a * sn[i][t]
 
 ## `rope_cols` for model `cfg`'s queries or keys: first in Hugging Face's
 ## order where the file has llama.cpp's (`Config.rope_perm`).
@@ -59,6 +60,12 @@ fn rope_qk_cols(
 
 fn add_cols(x List[List[float]], y List[List[float]]) List[List[float]]
     [add_row(x[f], y[f]) for f in 0..x.len()]
+
+## `add_cols(x, y)` into `y`: each sum `x + y` as there.
+fn add_into(mut y List[List[float]], x List[List[float]])
+    for f in 0..x.len()
+        for t in 0..x[f].len()
+            y[f][t] = x[f][t] + y[f][t]
 
 fn add_row(a List[float], b List[float]) List[float]
     [a[t] + b[t] for t in 0..a.len()]
@@ -130,7 +137,7 @@ fn layer_block(
     pp := pf_par()
     h := if pp then rms_cols_par(x, l.ln1, cfg.eps) else rms_cols(x, l.ln1, cfg.eps)
     t0 = tmark(mut tm, TM_NORM, t0)
-    qkv := matmuls(m.d, [l.q, l.k, l.v], m.bf, h)
+    mut qkv := matmuls(m.d, [l.q, l.k, l.v], m.bf, h)
     t0 = tmark(mut tm, TM_QKV, t0)
     mut qt := List[List[float]]()
     if pp
@@ -139,9 +146,10 @@ fn layer_block(
         kv_add(mut kv, transpose_par(k), transpose_par(qkv[2]), m)
         qt = transpose_par(q)
     else
-        mut q := qkv[0]
-        mut k := qkv[1]
-        v := qkv[2]
+        # `pop` hands each list over; indexing would copy it.
+        v := qkv.pop() else []
+        mut k := qkv.pop() else []
+        mut q := qkv.pop() else []
         rope_qk_cols(cfg, mut q, cfg.n_heads, cs, sn)
         rope_qk_cols(cfg, mut k, cfg.n_kv, cs, sn)
         kv_add(mut kv, transpose(k), transpose(v), m)
@@ -152,7 +160,7 @@ fn layer_block(
     g := cfg.n_heads / cfg.n_kv
     nk := att_tasks(kv, cfg.n_heads, cfg.n_kv, g)
     aol := att_opt(cfg, l, pos + nt)
-    heads := if pf_att_ok(kv, aol, g, cfg.n_heads, cfg.n_kv) then pf_att(qt, kv, pos, cfg.n_heads, cfg.n_kv, cfg.hd, aol.scale) else [
+    heads := if pf_att_ok(kv, aol, g, cfg.n_heads, cfg.n_kv) then pf_att_modes(qt, kv, pos, cfg, aol) else [
         att_task(
             qt[j / nk],
             kv,
@@ -171,9 +179,12 @@ fn layer_block(
         for t in 0..nt
     ])
     t0 = tmark(mut tm, TM_ATT, t0)
-    o := matmul(m.d, l.o, m.bf, att)
+    mut x2 := matmul(m.d, l.o, m.bf, att)
     t0 = tmark(mut tm, TM_O, t0)
-    x2 := if pp then add_cols_par(x, o) else add_cols(x, o)
+    if pp
+        x2 = add_cols_par(x, x2)
+    else
+        add_into(mut x2, x)
     h2 := if pp then rms_cols_par(x2, l.ln2, cfg.eps) else rms_cols(x2, l.ln2, cfg.eps)
     t0 = tmark(mut tm, TM_NORM, t0)
     mut dn := List[List[float]]()
@@ -186,7 +197,10 @@ fn layer_block(
         t0 = tmark(mut tm, TM_FFN, t0)
         dn = matmul(m.d, l.down, m.bf, a)
     t0 = tmark(mut tm, TM_DOWN, t0)
-    y := if pp then add_cols_par(x2, dn) else add_cols(x2, dn)
+    if pp
+        dn = add_cols_par(x2, dn)
+    else
+        add_into(mut dn, x2)
     t0 = tmark(mut tm, TM_NORM, t0)
     if not tm.is_empty() and l.q.fmt != FMT_MLX
         # Beside the layer, not part of it: what packing costs, once for an
@@ -196,7 +210,7 @@ fn layer_block(
         if a.len() > 0
             _pd := gpacks(a, l.down)
             _t := tmark(mut tm, TM_PACK_DOWN, t0)
-    y
+    dn
 
 ## Feeds `toks` at positions `c.pos..` through every layer together and returns
 ## the last hidden state of every feature and token (`x[f][t]`).
@@ -212,7 +226,9 @@ fn prefill_block_tm(m Model, mut c Cache, toks List[int], mut tm List[int]) List
     sn := [[((pos + t).to_float() * f).sin() for t in 0..nt] for f in m.inv_freq]
     mut x := transpose([scale_emb(m, dequant_row(m.d, m.embed, m.bf, tok)) for tok in toks])
     for li in 0..m.cfg.n_layers
+        tap_cols(m, li, pos, x)
         x = layer_block(m, m.layers[li], x, mut c.kv[li], pos, cs, sn, mut tm)
+    tap_cols(m, m.cfg.n_layers, pos, x)
     c.pos += nt
     x
 
@@ -363,7 +379,12 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
     k := if long then rec_pass() else feed_pass(m)
     # The blocks run the plain decoder (`arch_blocks`); other models go in
     # passes, which run every option.
-    pm := if arch_blocks(m) then feed_max(m) else 1 << 30
+    # With EAGLE-3 taps (`Model.taps`) every token goes through the passes,
+    # which keep them.
+    # Models with q and k norms take only the token-major blocks
+    # (`arch_glue`); a run `glue_ok` refuses goes in passes.
+    blk := arch_blocks(m)
+    pm := if (blk or glue_ok(m, chunk_max(m))) and m.taps.layers.is_empty() then feed_max(m) else 1 << 30
     cm := chunk_max(m)
     mut out := List[List[float]]()
     mut tm := List[int]()
@@ -378,8 +399,12 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
     mut i := 0
     while i < n
         left := n - i
-        if left > pm
-            end := i + left.min(cm)
+        # A tail that would go in passes (at most `pm` tokens past a block)
+        # joins the block: 128 + 4 tokens measured 55 ms for the 4 in passes
+        # against about 20 in the block (Llama 1B Q6_K, cloud x86, 4 threads).
+        take := if left <= cm + pm then left else cm
+        if left > pm and (blk or glue_ok(m, take))
+            end := i + take
             if glue_ok(m, end - i)
                 # The token-major path (pfglue.ail): the same numbers.
                 x := glue_block_tm(m, mut c, toks[i..end], mut tm)
@@ -407,11 +432,17 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
             if not tm.is_empty() and pns.is_empty()
                 pns = [0 for _s in 0..PASS_STAGES.len()]
             p0 := time.mono_ns()
-            hs := if long and end - i > steps_max(m.act8) then steps_hidden_long(
+            hs := if long and end - i > steps_max(m.act8) then steps_hidden_long_ns(
                 m,
                 mut c,
                 toks[i..end],
-            ) else steps_hidden_ns(m, mut c, toks[i..end], mut pns)
+                mut pns,
+            ) else if all then steps_hidden_ns(m, mut c, toks[i..end], mut pns) else steps_hidden_last(
+                m,
+                mut c,
+                toks[i..end],
+                mut pns,
+            )
             pall += time.mono_ns() - p0
             ptoks += end - i
             if all
@@ -444,14 +475,15 @@ fn rec_pass() int
 
 ## Whether a prompt of `m` goes in long runs (`steps_hidden_long`): models
 ## with state-space or gated-delta-net layers in GGUF formats on the CPU,
-## which have no block form (`arch_blocks`). Their scans then run a run at a
-## time (`ssm2_run`, `gdn_run`). Short convolutions alone (LFM2) stay in
-## passes: 401 tokens of LFM2 1.2B Q4_K_M with `--act 8` measured 82 tok/s
-## in passes and 63 in runs of 128 (4 cloud cores), the products the same. RWKV
-## keeps its own passes; on the GPU (`--gpu-layers`) the passes stay.
+## which have no block form (`arch_blocks`), and short convolutions (LFM2).
+## Their scans then run a run at a time (`ssm2_run`, `gdn_run`), and a run's
+## products take every pass of `steps_max` tokens in one parallel loop
+## (`gmatvecs_k_runs`): 401 tokens of LFM2 1.2B Q4_K_M with `--act 8`
+## measured 101-104 tok/s in passes and 140-144 in runs (4 cloud cores).
+## RWKV keeps its own passes; on the GPU (`--gpu-layers`) the passes stay.
 fn rec_long(m Model) bool
     rec_pass() > steps_max(m.act8)
-        and (model_has_ssm(m) or m.layers.any(|l| has_gdn(l)) or has_rwkv(m))
+        and (model_has_ssm(m) or m.layers.any(|l| has_gdn(l)) or has_rwkv(m) or m.layers.any(|l| has_conv(l)))
         and m.grec == none
         and not m.q6_fast
         and not is_g3n(m)

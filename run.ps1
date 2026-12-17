@@ -41,8 +41,9 @@ if ($argv.Count -gt 0 -and $argv[0] -eq '--accel') {
 
 function Fail([string]$m) { [Console]::Error.WriteLine("run.ps1: $m"); exit 2 }
 
-function Ail-Bin {
-    if ($env:AIL) { return $env:AIL }
+# The pinned AIL source in .ail-src. The build needs it even with $env:AIL set: the checker-guided
+# mode (--check-guided) links the compiler's `guide` module from it (src/ail.pkg).
+function Ail-Src {
     if (-not (Test-Path .ail-src\.git)) {
         git clone -q https://github.com/kksimp/ail .ail-src
         if ($LASTEXITCODE -ne 0) { Fail 'git clone of kksimp/ail failed' }
@@ -53,16 +54,39 @@ function Ail-Bin {
         git -C .ail-src checkout -q $pin
         if ($LASTEXITCODE -ne 0) { Fail "cannot check out AIL $pin" }
     }
+}
+
+# build\guide-lite: level 1 of the compiler's guide for --check-guided, as run.sh's guide_lite makes it.
+function Guide-Lite {
+    $g = '.ail-src\compiler\guide'
+    $out = 'build\guide-lite'
+    $pkg = Join-Path $out 'ail.pkg'
+    if ((Test-Path $pkg) -and ((Get-Item $pkg).LastWriteTime -gt (Get-Item .ail-version).LastWriteTime) -and ((Get-Item $pkg).LastWriteTime -gt (Get-Item $PSCommandPath).LastWriteTime)) { return }
+    New-Item -ItemType Directory -Force $out | Out-Null
+    foreach ($f in 'chart.ail', 'grammar.ail', 'grammar_text.ail') { Copy-Item (Join-Path $g $f) $out -Force }
+    $lines = Get-Content (Join-Path $g 'guide.ail') | Where-Object {
+        $_ -ne 'use load' -and $_ -notmatch '## The prelude and standard types the checks load' -and $_ -notmatch 'cache load\.LoadCache' -and $_ -notmatch 'cache: load\.new_cache\(\),'
+    } | ForEach-Object { if ($_ -eq 'use syntax') { 'use ailc.syntax' } else { $_ } }
+    [IO.File]::WriteAllText((Join-Path $PWD (Join-Path $out 'guide.ail')), (($lines -join "`n") + "`n"))
+    [IO.File]::WriteAllText((Join-Path $PWD $pkg), "package ailguide`ndep ailc path ../../.ail-src/compiler caps fs,env,proc,clock,random`n")
+}
+
+function Ail-Bin {
+    if ($env:AIL) { return $env:AIL }
+    Ail-Src
     return (Join-Path $PWD '.ail-src\ail.ps1')
 }
 
 function Build {
     New-Item -ItemType Directory -Force build | Out-Null
+    Ail-Src
+    Guide-Lite
     $stale = -not (Test-Path $exe)
     if (-not $stale) {
         $t = (Get-Item $exe).LastWriteTime
         if ((Get-Item .ail-version).LastWriteTime -gt $t) { $stale = $true }
         elseif ((Get-Item $PSCommandPath).LastWriteTime -gt $t) { $stale = $true }
+        elseif ((Get-Item src\ail.pkg).LastWriteTime -gt $t) { $stale = $true }
         elseif (Get-ChildItem -Recurse src -Filter *.ail | Where-Object { $_.LastWriteTime -gt $t } | Select-Object -First 1) { $stale = $true }
     }
     if ($stale) {
@@ -156,6 +180,7 @@ switch ($cmd) {
             $t = (Get-Item $chat).LastWriteTime
             if ((Get-Item .ail-version).LastWriteTime -gt $t) { $stale = $true }
         elseif ((Get-Item $PSCommandPath).LastWriteTime -gt $t) { $stale = $true }
+        elseif ((Get-Item src\ail.pkg).LastWriteTime -gt $t) { $stale = $true }
             elseif (Get-ChildItem -Recurse src\chat, src\chat_main.ail | Where-Object { $_.LastWriteTime -gt $t } | Select-Object -First 1) { $stale = $true }
         }
         if ($stale) {
