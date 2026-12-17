@@ -36,8 +36,12 @@ fn meta_int(g Gguf, key str) int ! Fail
 
 fn gvec(d bytes, g Gguf, name str) List[float] ! Fail
     t := need(g.tensors, name)?
+    # A converter may keep small tensors (Qwen4-Exp's convolution taps) in
+    # half precision: each number widened exactly, as ggml reads them.
+    if t.dtype == "F16"
+        return [d.f16_le(t.off + 2 * i) for i in 0..t.nbytes / 2]
     if t.dtype != "F32"
-        return Fail(msg: "{name}: expected F32, found {t.dtype}")
+        return Fail(msg: "{name}: expected F32 or F16, found {t.dtype}")
     [d.f32_le(t.off + 4 * i) for i in 0..t.nbytes / 4]
 
 fn glin(d bytes, g Gguf, name str) QLin ! Fail
@@ -215,6 +219,7 @@ fn ggate_up(d bytes, g Gguf, p str, ffn int)(QLin, QLin) ! Fail
 ## LLAMA_ROPE_TYPE_NORM list; chatglm too, as before).
 ROPE_NORM_ARCHS := [
     "llama",
+    "gptj",
     "limite",
     "llada",
     "llama4",
@@ -309,6 +314,7 @@ ARCHS := [
     "mistral3",
     "gpt2",
     "gptneox",
+    "gptj",
     "phi2",
     "stablelm",
     "starcoder",
@@ -350,6 +356,14 @@ ARCHS := [
     "mamba",
     "mamba2",
     "granitehybrid",
+    "nemotron_h",
+    "nemotron_h_moe",
+    "plamo2",
+    "pangu-embedded",
+    "dream",
+    "llada",
+    "llada-moe",
+    "rnd1",
     "falcon-h1",
     "jamba",
     "smallthinker",
@@ -451,6 +465,7 @@ ARCHS := [
 LN_ARCHS := [
     "gpt2",
     "gptneox",
+    "gptj",
     "phi2",
     "stablelm",
     "starcoder",
@@ -472,7 +487,7 @@ LN_ARCHS := [
 ## Architectures whose attention and MLP read the same input
 ## (`Config.parallel`); GPT-NeoX by its `use_parallel_residual`, StableLM
 ## where its layers have no MLP norm.
-PARALLEL_ARCHS := ["phi2", "falcon", "command-r", "cohere2", "cohere2moe", "plamo"]
+PARALLEL_ARCHS := ["gptj", "phi2", "falcon", "command-r", "cohere2", "cohere2moe", "plamo"]
 
 ## Architectures without rotation: learned positions (GPT-2, StarCoder) or
 ## ALiBi (BLOOM, MPT, Refact).
@@ -1026,18 +1041,48 @@ pub fn gguf_arch_ok(arch str) bool
     ARCHS.contains(arch) or RWKV_ARCHS.contains(arch)
 
 pub fn load_gguf(path str) Model ! Fail
+    load_gguf_as(path, LOAD_TEXT)
+
+## What `load_gguf_as` loads a file for: text, one token after another
+## (`ail-llm MODEL PROMPT`), a decision model's backbone (`decision_base`,
+## decide.ail), loaded as the decoder it is built on, or a diffusion model's
+## passes (`ail-llm diffuse`, diffuse.ail).
+pub LOAD_TEXT := 0
+pub LOAD_DECIDE := 1
+pub LOAD_DIFFUSE := 2
+
+## `load_gguf` for `mode` (`LOAD_TEXT` and the others).
+pub fn load_gguf_as(path str, mode int) Model ! Fail
     d0 := fs.map(path) else return Fail(msg: "cannot map {path}")
+    # The whole file is asked for at once (std.fs.42, as llama.cpp's
+    # `MADV_WILLNEED`): pages first touched at random, a mixture's experts
+    # above all, came in a fault at a time, 20 to 50 times slower than a
+    # read from a cold page cache.
+    fs.will_need(d0, 0, d0.len())
     g0 := read_gguf(d0)?
     widen_temp_sweep("{fs.temp_dir()}/ail-llm-wide")
     # `widen_gguf` copies the file where it widens any tensor.
     d, gw, mapped := widen_gguf(d0, g0, path)
     mut g := gw
     g.d_map = mapped
-    arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
+    mut arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
+    base := decision_base(g, arch)
+    if base != ""
+        if mode != LOAD_DECIDE
+            return Fail(msg: "{path}: a decision model ({arch}) answers questions and writes no text: run `ail-llm decide {path} REQUEST.json` or `ail-llm serve {path} --http ADDR` (POST /v1/systemone)")
+        g = meta_as(g, arch, base)
+        arch = base
     if RWKV_ARCHS.contains(arch)
         return load_rwkv(path, d, g, arch)
     if not ARCHS.contains(arch)
         return Fail(msg: "{path}: architecture {arch} is not supported yet ({ARCHS.join(", ")} are)")
+    # Every token attends to every position (`attention.causal` false: the
+    # diffusion models), which only `ail-llm diffuse` runs.
+    noncausal := if c := g.meta.get("{arch}.attention.causal") then c.i == 0 else false
+    if noncausal and mode != LOAD_DIFFUSE
+        return Fail(msg: "{path}: a diffusion model ({arch}) writes all its tokens at once: run `ail-llm diffuse {path} PROMPT` (as llama-diffusion-cli)")
+    if mode == LOAD_DIFFUSE and not noncausal
+        return Fail(msg: "{path}: not a diffusion model (its attention is causal): run `ail-llm {path} PROMPT`")
     # llama.cpp's weight scales (`NAME.scale` beside `NAME.weight`: the
     # product times them) are read by Talkie's layers only (talkie.ail).
     if arch != "talkie"
@@ -1115,10 +1160,15 @@ pub fn load_gguf(path str) Model ! Fail
         return Fail(msg: "{path}: a rotation of {n_rot} of {hd} features a head")
     # A mixture of experts may have no dense width: its experts' then.
     ffl := meta_layers(d, g, "{arch}.feed_forward_length", n_layers, [])?
-    ffn := if ffl.is_empty() then meta_int(g, "{arch}.expert_feed_forward_length")? else ffl[0]
-    # A state-space layer may have no MLP (Mamba, ssm.ail).
+    ffn := if ffl.is_empty() then meta_int(
+        g,
+        "{arch}.expert_feed_forward_length",
+    )? elif ffl[0] != 0 then ffl[0] else ffl.max() else 0
+    # A state-space layer may have no MLP (Mamba, ssm.ail), nor may an
+    # attention layer of a hybrid (Nemotron-H, lone.ail).
+    hybrid := [i for i in 0..n_layers].any(|i| g.tensors.contains("blk.{i}.ssm_in.weight"))
     for i in 0..ffl.len()
-        if ffl[i] == 0 and not g.tensors.contains("blk.{i}.ssm_in.weight")
+        if ffl[i] == 0 and not hybrid
             return Fail(msg: "{path}: layers without an MLP are not supported yet")
     # Latent attention runs as one key and value head a query head.
     mut n_kv := if akv.is_empty() then heads else akv[0]
@@ -1633,6 +1683,8 @@ pub fn load_gguf(path str) Model ! Fail
         act_plain: if [
             "arcee",
             "nemotron",
+            "nemotron_h",
+            "nemotron_h_moe",
             "plm",
             "jais2",
             "ergo",
@@ -1640,6 +1692,7 @@ pub fn load_gguf(path str) Model ! Fail
         logit_scale: logit_div,
         norm_ln: ln,
         parallel: parallel,
+        noncausal: noncausal,
         alibi: alibi,
         clamp_kqv: meta_float(g, "{arch}.attention.clamp_kqv", 0.0),
         ctx: mint(g, "{arch}.context_length", 0),
@@ -1687,7 +1740,7 @@ pub fn load_gguf(path str) Model ! Fail
         fuse: false,
         fuse_parts: false,
         act16: false,
-        hb: no_head_bound(),
+        hb: head_bound(d, head, f16_table()),
     )
     if arch == "gemma3n"
         model.g3n = gload_g3n(d, g, n_layers, dim)?

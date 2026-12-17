@@ -11,7 +11,8 @@
 # each picked expert's output times `ffn_post_exp_norm` then RMS-normed before
 # the router's weight; the widened output times `post_ffw_norm`, then
 # RMS-normed. The logits are times `logit_scale`, then capped, both generic.
-# A token runs alone (`spark_step`).
+# A pass runs its tokens together (`spark_steps`), the numbers of each
+# token's step (`spark_step`).
 
 pub struct SparkLayer
     ## The attention's stream and branch scales.
@@ -103,6 +104,143 @@ fn spark_moe(m Model, sp Spark, sl SparkLayer, mo Moe, h List[float]) List[float
         for i in 0..mo.dim
             out[i] += yn[i] * wj
     matvec(m.d, mo.lat[1], m.bf, out)
+
+## `spark_step` for the tokens `toks` from position `c.pos`: each matrix's
+## products once for all of them, each token's attention against its own
+## positions; every token's numbers those of its step.
+fn spark_steps(m Model, sp Spark, mut c Cache, toks List[int]) List[List[float]]
+    cfg := m.cfg
+    dim := cfg.dim
+    hd := cfg.hd
+    eps := cfg.eps
+    nt := toks.len()
+    p0 := c.pos
+    css := [[((p0 + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
+    sns := [[((p0 + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
+    mut xs := [rms_plain(embed_at(m, toks[t], p0 + t), eps) for t in 0..nt]
+    mut no := List[int]()
+    for li in 0..m.layers.len()
+        l := m.layers[li]
+        sl := sp.layers[li]
+        hs := [pre_norm(m, xs[t], l.ln1, l.ln1b) par for t in 0..nt]
+        mut qkv := layer_qkv_k(m, l, hs, mut no)
+        vs := qkv.pop() else []
+        ks0 := qkv.pop() else []
+        qs0 := qkv.pop() else []
+        qs := [
+            spark_ready(m, l, qs0[t], cfg.n_heads, p0 + t, css[t], sns[t], true) par
+            for t in 0..nt
+        ]
+        ks := [
+            spark_ready(m, l, ks0[t], cfg.n_kv, p0 + t, css[t], sns[t], false) par
+            for t in 0..nt
+        ]
+        for t in 0..nt
+            kv_add1(mut c.kv[li], ks[t], vs[t], m)
+        as0 := heads_k(m, l, qs, c.kv[li], [t for t in 0..nt], p0, false)
+        atts := [
+            [rms_plain(as0[t][j * hd..(j + 1) * hd], eps) for j in 0..cfg.n_heads].flatten() par
+            for t in 0..nt
+        ]
+        os := matvecs_k(m.d, [l.o], m.bf, att_gated_k(m, l, hs, atts))[0]
+        x2s := [
+            spark_res(xs[t], sl.ra, rms_plain(os[t], sp.post_eps), sl.rb, dim) par
+            for t in 0..nt
+        ]
+        h2s := [pre_norm(m, x2s[t], l.ln2, l.ln2b) par for t in 0..nt]
+        mut dns := List[List[float]]()
+        if mo := l.moe
+            dns = spark_moe_k(m, sp, sl, mo, h2s)
+        else
+            dns = mlp_tokens(m, l, h2s, x2s, mut no)
+        xs = [
+            spark_res(
+                x2s[t],
+                sl.fa,
+                rms_plain([dns[t][i] * l.post2[i] for i in 0..dim], sp.post_eps),
+                sl.fb,
+                dim,
+            ) par
+            for t in 0..nt
+        ]
+    c.pos += nt
+    xs
+
+## Queries (`q`) or keys of `nh` heads at position `pos` ready for attention
+## (`qk_ready`, rotated on the window layers only: `layer_rot`).
+fn spark_ready(
+    m Model,
+    l Layer,
+    v0 List[float],
+    nh int,
+    pos int,
+    cs List[float],
+    sn List[float],
+    q bool,
+) List[float]
+    mut v := v0
+    lc, ls := layer_rot(m, l, pos, cs, sn)
+    if q
+        qk_ready(m, l, mut v, nh, l.qn, l.qnb, lc, ls)
+    else
+        qk_ready(m, l, mut v, nh, l.kn, l.knb, lc, ls)
+    v
+
+## The residual sum `x * a + y * b`, per feature.
+fn spark_res(x List[float], a List[float], y List[float], b List[float], dim int) List[float]
+    [x[i] * a[i] + y[i] * b[i] for i in 0..dim]
+
+## `spark_moe` of a pass's normed inputs `h2s`: the latent and router
+## products once for all the tokens, each picked expert's once for the
+## tokens that picked it; every token's sum in its own order of experts.
+fn spark_moe_k(m Model, sp Spark, sl SparkLayer, mo Moe, h2s List[List[float]]) List[List[float]]
+    nt := h2s.len()
+    eps := m.cfg.eps
+    r := mo.router
+    lgs := if r.q.len() > 0 then [router_logits(m, r, h) for h in h2s] else [
+        router_part(m, r, h2s[t], 0, r.rows) par
+        for t in 0..nt
+    ]
+    picks := [moe_pick(mo, lgs[t]) par for t in 0..nt]
+    l0 := matvecs_k(m.d, [mo.lat[0]], m.bf, h2s)[0]
+    lats := [rms(l0[t], sl.pre_n, eps) par for t in 0..nt]
+    mut toks := [List[int]() for _e in 0..mo.n]
+    for t in 0..nt
+        ids, _w := picks[t]
+        for e in ids
+            toks[e].push(t)
+    mut ys := [List[List[float]]() for _e in 0..mo.n]
+    for e in 0..mo.n
+        if toks[e].is_empty()
+            continue
+        ins := [lats[t] for t in toks[e]]
+        gu := matvecs_k(m.d, [expert_gate(mo, e), expert_up(mo, e)], m.bf, ins)
+        acts := [
+            [
+                gu[0][j][i] / (1.0 + (-gu[0][j][i]).exp()) * gu[1][j][i]
+                for i in 0..gu[0][j].len()
+            ] par
+            for j in 0..ins.len()
+        ]
+        dn := matvecs_k(m.d, [expert_down(mo, e)], m.bf, acts)[0]
+        ys[e] = [
+            rms_plain([dn[j][i] * sl.post_n[i] for i in 0..mo.dim], sp.post_eps) par
+            for j in 0..dn.len()
+        ]
+    mut at := [0 for _e in 0..mo.n]
+    mut outs := List[List[float]]()
+    for t in 0..nt
+        ids, wts := picks[t]
+        mut out := [0.0 for _i in 0..mo.dim]
+        for j in 0..ids.len()
+            e := ids[j]
+            y := ys[e][at[e]]
+            at[e] += 1
+            wj := wts[j]
+            for i in 0..mo.dim
+                out[i] += y[i] * wj
+        outs.push(out)
+    matvecs_k(m.d, [mo.lat[1]], m.bf, outs)[0]
 
 ## Muse Spark's residual scales and expert norms, layer by layer.
 fn gload_spark(d bytes, g Gguf, n_layers int) Spark ! Fail
