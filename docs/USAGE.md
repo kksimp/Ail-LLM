@@ -73,7 +73,7 @@ then the fold of each row in binary64 with the CPU's expression: on the device (
 CPU from the integer sums read back for the K formats in the exact mode and Q6_K and Q3_K. So
 the hidden states and logits are the CPU's bit for bit, in both activation modes. The ternary
 TQ formats run there too, as the Q4_0 they are widened to at load, IQ3_XXS, IQ3_S, IQ1_S and
-IQ1_M as the Q6_K they are widened to, and Q5_0 and IQ4_NL as Q8_0 when `AIL_LLM_WIDEN=1`
+IQ1_M as the Q6_K they are widened to with `AIL_LLM_WIDEN=1` (the CPU runs them in place on AIL's I-quant kernels otherwise), and Q5_0 and IQ4_NL as Q8_0 when `AIL_LLM_WIDEN=1`
 widens them at load (else they stay on the CPU, which runs them as they are). F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
 this program's own (`FL_MSL`): each row is AIL's `dot` (and `dot_f16_le`), the CPU's product of
 those formats, in software binary64 on the device, its 16 partial sums, their halvings and the
@@ -767,6 +767,18 @@ distribution is at most 0.0018 (without the correction: 3 of 12, 1.0 to 1.8 and 
 Whether the answers are as good has not been scored; `tools/check.sh` does not cover this
 mode.
 
+F16 and BF16 matrices keep their weights in this mode. A prompt's passes of more than 16
+tokens take their products in single precision: AIL's `matmul_q` with the kinds `"f16"` and
+`"bf16"` widens each weight exactly to `f32` and adds the `f32` products in order, unfused
+(the same numbers on every machine), and such a model's prompt goes in passes of 32 tokens
+(src/llm/half32.ail). That is not bit-exact. A token alone and a draft's pass (16 tokens at
+most) keep the exact product, so the drafts tried never change the output, but a prompt's
+tokens can differ in the last bits from the same tokens fed one by one (or in short pieces,
+as `serve` may feed a prompt typed ahead). On the cloud x86 box (4 threads, 1.5B, a
+396-token prompt) prefill went from 16-17 to 36 tok/s for F16 and BF16, and the greedy
+output of 4 prompts (160 tokens each, both formats) was the same as with every product in
+doubles.
+
 Q6_K matrices of a GGUF file (a Q4_K_M file's `attn_v`, `ffn_down` and head; every matrix
 of a Q6_K file) take their inputs at one `i8` scale a super-block of 256 in this mode, as
 llama.cpp's CPU products do, with no correction: AIL's `rows_q6_k_sb` joins the sixteen
@@ -1106,7 +1118,10 @@ box (400-token prompt, 64 tokens): IQ3_S peaks at 1.5 GB instead of 4.2, IQ1_M 1
 3.7, Q5_0 1.8 instead of 5.6, TQ2_0 1.1 instead of 2.6, Q4_1 1.2 instead of 3.0, and the output
 is the same. Where a mapped file cannot be removed (Windows) the next load removes it.
 `AIL_LLM_WIDEN_MEM=1` widens and copies in memory instead (a peak of about twice the widened
-file).
+file). IQ1_M runs in place under `--act 8` (0.5 GB; its kernel decodes as fast as the widened
+Q6_K). IQ3_S still widens there, since its prompts run about twice as fast as Q6_K;
+`AIL_LLM_WIDEN=0` keeps it in place (0.8 GB instead of 1.5, decode about 20% and prompts about
+half as fast on the cloud box).
 
 `AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` that is kept, for any file that
 widens: the tensors are written a batch at a time and the file is mapped, so the load never holds
