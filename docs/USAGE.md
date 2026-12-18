@@ -509,6 +509,12 @@ byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly
 numbers everywhere still prints "all same": it checks prefix files and state reuse, not
 that a change keeps main's output (compare `--logits` and ids against a main build for that).
 
+`./run.sh parcheck` builds with an empty AIL cache and fails when AIL prints conc.par.13: a
+`par for` over a nested list, or one whose body changes a captured list or assigns an outer
+variable, runs in order on one thread. The warning shows only when every module is checked,
+which a normal cached build skips. Loop over indices (`par for t in 0..n` with `xs[t]`) or move
+the body into a helper.
+
 The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
 and drafts work on them as on any model: LFM2 keeps each convolution's recent inputs and copies
 (a cut drops the later ones, or goes back to a copy), Qwen3-Next the inputs of every position and a
