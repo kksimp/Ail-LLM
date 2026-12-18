@@ -71,9 +71,10 @@ Q4_K, Q5_K, Q6_K, Q3_K and Q2_K of `std.gpu.quant`) over the inputs packed as th
 then the fold of each row in binary64 with the CPU's expression: on the device (`fold` of
 `std.gpu.decode`) for 4-bit MLX, Q4_0 and Q8_0, and Q4_K, Q5_K and Q2_K with `--act 8`; on the
 CPU from the integer sums read back for the K formats in the exact mode and Q6_K and Q3_K. So
-the hidden states and logits are the CPU's bit for bit, in both activation modes. IQ4_NL, IQ4_XS,
-Q5_0 and the ternary TQ formats run there too, as the Q8_0 or Q4_0 they are widened to at
-load, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M as the Q6_K they are widened to with `AIL_LLM_WIDEN=1` (the CPU runs them in place on AIL's I-quant kernels otherwise). F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
+the hidden states and logits are the CPU's bit for bit, in both activation modes. The ternary
+TQ formats run there too, as the Q4_0 they are widened to at load, IQ3_XXS, IQ3_S, IQ1_S and
+IQ1_M as the Q6_K they are widened to with `AIL_LLM_WIDEN=1` (the CPU runs them in place on AIL's I-quant kernels otherwise), and Q5_0 and IQ4_NL as Q8_0 when they are widened at load
+(exact mode, or `AIL_LLM_WIDEN=1`; else they stay on the CPU, which runs them as they are). F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
 this program's own (`FL_MSL`): each row is AIL's `dot` (and `dot_f16_le`), the CPU's product of
 those formats, in software binary64 on the device, its 16 partial sums, their halvings and the
 last columns in the CPU's order, each weight widened exactly from its bits. Q4_1, Q5_1 and MXFP4
@@ -1002,14 +1003,19 @@ planes each, or 16 tokens with `--act 8`. A token gives the same bits in a block
 (`--stepwise`). Decoding stays on the one-row kernels: the block form measured slower there
 on weights that are not in cache.
 
-IQ4_XS, F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q4_1 and Q5_1 matrices run on the Q4_0 and
-Q5_0 kernels from a copy made at load, plus a table of each block's offset (`AIL_LLM_Q41=rows`: dequantized rows); Q5_0 and IQ4_NL matrices are
-widened to Q8_0 at load, value for value (an IQ4_NL nibble indexes `kvalues_iq4nl`, whose
-values are whole numbers, so a Q8_0 block of the same scale holds it exactly); Q5_0 and MXFP4
-experts (3-D) run in place on AIL's block sums (`qmoe_rows`, below), IQ4_NL experts by dequantized rows in place.
-Widening copies the whole file into memory, so it is done only when the matrices to widen
-hold at least a sixteenth of the tensor bytes; fewer (Kimi Linear's Q2_K file: 47 small IQ4_NL
-matrices in 13 GB) run by dequantized rows in place and the file stays mapped. The other
+F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q4_1 and Q5_1 matrices run on the Q4_0 and
+Q5_0 kernels from a copy made at load, plus a table of each block's offset (`AIL_LLM_Q41=rows`: dequantized rows). Q5_0,
+IQ4_NL, IQ4_XS and MXFP4 matrices and experts with `--act 8` (and IQ4_XS and MXFP4 in exact mode) run in place on AIL's row calls (`rows_q5_0`,
+`rows_iq4_nl`, `rows_iq4_xs`, `rows_mxfp4`: `qmoe_rows`), one token alone or a pass's tokens
+in the lanes of one call (kksimp/ail 2587: the rows rewritten as Q8_0 blocks in scratch and
+summed by the Q8_0 lanes kernels), the same floats either way. In exact mode (and with `AIL_LLM_WIDEN=1`) Q5_0
+and IQ4_NL matrices are widened to Q8_0 at load instead, value for value (an IQ4_NL nibble indexes
+`kvalues_iq4nl`, whose values are whole numbers, so a Q8_0 block of the same scale holds it
+exactly): AIL's three-plane Q8_0 one-token kernel decodes about twice as fast as the in-place
+rows (cloud x86, 4 threads, 1.5B Q5_0: 16 against 7.4 tok/s), and the GPU options' kernels lack
+those formats. `AIL_LLM_WIDEN=0` keeps them in place in exact mode too (less memory). Widening copies the whole
+file into memory, so it is done only when the matrices to widen hold at least a sixteenth of
+the tensor bytes. The other
 I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
 tensor's name and type; `tokenize`, `template` and `gguf` still read such files.
 
@@ -1022,17 +1028,22 @@ each; llama.cpp CPU is `llama-bench -t 4 -p 128 -n 64` of the same file (build a
 |---|---|---|---|---|---|---|
 | Q8_0 | 5.8-6.3 tok/s | 17.3-24.2 tok/s | 28.1 tok/s | 48-65 tok/s | 324 tok/s | 1.75-1.80 GB (1.89) |
 | Q5_K_M | 12.5-13.0 tok/s | 22.9-24.0 tok/s | 17.1 tok/s | 37 tok/s | 232 tok/s | 1.18 GB (1.29) |
-| Q5_0 | 5.5-6.0 tok/s | 7.9-9.2 tok/s | 17.5 tok/s | 14 tok/s | 78 tok/s | 5.27 GB (1.26) |
+| Q5_0 | 6.6-7.5 tok/s | 22.6-25.2 tok/s | 17.5 tok/s | 41 tok/s | 78 tok/s | 1.17-1.24 GB (1.26) |
 | Q4_K_M | 10.1-12.1 tok/s | 23.4-24.2 tok/s | 23.3 tok/s | 51-57 tok/s | 278 tok/s | 1.04 GB (1.12) |
-| IQ4_NL | 6.0-6.5 tok/s | 11.4-11.6 tok/s | 21.9 tok/s | 17 tok/s | 147 tok/s | 5.06 GB (1.07) |
-| IQ4_XS | 0.42 tok/s | - | 21.0 tok/s | - | 296 tok/s | 0.98 GB (1.03) |
+| IQ4_NL | 6.1-6.9 tok/s | 22.5-29.2 tok/s | 21.9 tok/s | 39 tok/s | 147 tok/s | 1.02-1.09 GB (1.07) |
+| IQ4_XS | 6.5-7.2 tok/s | 19.7-22.4 tok/s | 21.0 tok/s | 40-41 tok/s | 296 tok/s | 0.98-1.05 GB (1.03) |
 | Q3_K_M | 9.4-10.0 tok/s | 16.7-24.8 tok/s | 24.0 tok/s | 35-40 tok/s | 258 tok/s | 0.96-0.97 GB (0.92) |
 | Q2_K | 8.2-8.8 tok/s | 21.5-27.5 tok/s | 25.7 tok/s | 40-45 tok/s | 172 tok/s | 0.83-0.88 GB (0.75) |
 
 The Q8_0, Q3_K_M and Q2_K rows were measured with AIL's fused Q3_K/Q2_K and Q8_0 changes
 (kksimp/ail 2578 and 2582); the ranges are two quiet runs on a shared cloud host.
 
-`tools/check.sh` gives "all match" for the Q4_0, Q4_K_M, Q8_0, Q5_K_M, Q3_K_M and Q2_K files: every greedy token equals the NumPy
+The Q5_0, IQ4_NL and IQ4_XS rows were measured with AIL's Q5_0/IQ4 changes (kksimp/ail
+2587 on 2585, and 2591: one token fused in the Q8_0 kernel); IQ4_XS runs on its own rows,
+not the Q8_0 copy of iq2q8.ail (as fast, 1.04 GB instead of 3.3); with `AIL_LLM_WIDEN=1` Q5_0 and IQ4_NL run as the widened Q8_0 at the old rows'
+speed and memory.
+
+`tools/check.sh` gives "all match" for the Q4_0, Q4_K_M, Q8_0, Q5_K_M, Q3_K_M, Q2_K and IQ4_XS files: every greedy token equals the NumPy
 reference's, which dequantizes each tensor as its format defines it. The reference keeps
 each matrix dequantized to float32 under `build/refcache`; `REF_CACHE=0` keeps them in
 memory instead, and `REF_CACHE=lazy` keeps none and dequantizes the rows again at every
