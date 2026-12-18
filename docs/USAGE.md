@@ -948,7 +948,13 @@ input themselves, new half-precision KV blocks are built on the pool, and the co
 allocate 128 MB between collections while the prompt's blocks run (`AIL_LLM_PF_GC_MB=N`, 0
 leaves it automatic; peak memory about 110 MB higher). `AIL_LLM_CPU_GLUE=0` keeps the
 feature-major path and the collector as it is; `AIL_LLM_GLUE_PARTS=N` sets the parts a run of 16
-tokens is packed in. The numbers are the same either way (timing only). A block's attention on the
+tokens is packed in. With 32 or more tokens a thread, a block runs in token slabs
+(`src/llm/pfslab.ail`): each thread takes its own tokens through a whole layer (the previous
+layer's `o`, MLP and residuals, then the norm, packing, q/k/v products and rotation, every
+product a tile of rows at a time), and only the cache add and the attention run across all tokens:
+two parallel loops a layer in place of about sixteen. `AIL_LLM_SLAB=0` keeps the row tasks,
+`AIL_LLM_SLABS=N` sets the slabs and `AIL_LLM_SLAB_TILE=N` the rows a tile. On 4 cloud cores it is level
+with the row tasks (1B and 1.5B Q4_K_M files); it is meant for 8 and more threads. The numbers are the same either way (timing only). A block's attention on the
 half-precision cache runs in tiles, a task being one KV head and 4 query tokens (all its query heads),
 so each block of 16 keys and values is read once for the tile's rows and the blocks past a tile's
 tokens are skipped; the numbers are the token tasks' bit for bit (`AIL_LLM_CPU_FLASH=0` keeps a task

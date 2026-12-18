@@ -1,0 +1,299 @@
+use std.env
+use std.task
+use std.time
+# Token slabs: a prompt block on the token-major path (`glue_block_tm`) with
+# each worker of the pool owning a fixed range of the block's tokens for the
+# whole of a layer. `glue_layer` splits every product by weight rows, so each
+# product, norm, packing and join is a parallel loop of its own (about 16 a
+# layer), each with a tail and a wait, and the rows a task writes are read by
+# another (the joins, the packings). Here a layer is two loops:
+# - a slab loop: each slab (a task) takes its tokens through the previous
+#   layer's `o` product, residual, norm and packing, gate/up, activation,
+#   down and residual, then this layer's norm, packing, q/k/v products and
+#   rotation, every product over all of its rows (a tile of rows at a time,
+#   every run of the slab against a tile before the next, so the tile stays
+#   in the cache);
+# - the attention, which reads the keys and values of every earlier token
+#   (the cache add and the attention loops as `glue_layer` runs them).
+# A slab's tokens go in runs of at most 16 from its first token. A token's
+# packed inputs are its own (each group of a token packed alone,
+# type.bytes.58 and type.bytes.59) and a token's product is the float it gives
+# alone in its lane (type.bytes.33, type.bytes.54), so every number is the
+# one `glue_layer` computes: the same bits. `AIL_LLM_SLAB=0` keeps
+# `glue_layer`.
+
+## Whether a block of `nt` tokens takes the slabs (`slab_ok`):
+## `AIL_LLM_SLAB=0` keeps `glue_layer`; only the time changes.
+fn slab_on() bool
+    (env.get("AIL_LLM_SLAB") else "") != "0"
+
+## Slabs a block of `nt` tokens takes: one a thread of the pool, each at
+## least `SLAB_MIN` tokens. `AIL_LLM_SLABS` sets it (timing).
+fn slab_count(nt int) int
+    if n := (env.get("AIL_LLM_SLABS") else "").to_int()
+        return n.max(1).min(nt)
+    task.threads().max(1).min(nt / SLAB_MIN).max(1)
+
+## The fewest tokens a slab takes: below that a slab's products read their
+## weights for too few tokens, and `glue_layer` splits them by rows.
+SLAB_MIN := 32
+
+## Rows of a product a slab takes at a time (`slab_products`, the MLP's
+## `glue_ffn_part`): every run of the slab against a tile before the next.
+## `AIL_LLM_SLAB_TILE` sets it (timing); only the time changes.
+fn slab_tile() int
+    n := (env.get("AIL_LLM_SLAB_TILE") else "").to_int() else SLAB_TILE
+    (n / 32 * 32).max(32)
+
+SLAB_TILE := 128
+
+## Whether `glue_block_tm` of `nt` tokens runs in slabs: `glue_ok` already
+## holds; more than one slab, and no layer with a norm before down
+## (`Layer.sub2`, BitNet), which packs from the floats.
+fn slab_ok(m Model, nt int) bool
+    slab_on() and slab_count(nt) > 1 and m.layers.all(|l| l.sub2.is_empty())
+
+## A slab's tokens after its loop: their hidden states (token-major, `dim` a
+## token) and, where the loop ran a layer's q/k/v, each token's rotated
+## queries and keys and its values.
+struct SlabOut
+    x List[float]
+    q List[List[float]]
+    k List[List[float]]
+    v List[List[float]]
+
+## The runs of a slab of `n` tokens: at most 16 tokens each from its first.
+fn slab_runs(n int) List[int]
+    [16.min(n - r * 16) for r in 0..(n + 15) / 16]
+
+## `gblock_join` with runs of `ns` tokens (`rs[r]` holds run `r`).
+fn slab_join(rs List[GRun], ns List[int], cols int, m QLin) GBlock
+    groups := cols / agroup(m)
+    mut runs := List[bytes]()
+    mut sx := List[List[float]]()
+    mut cx := List[List[float]]()
+    mut nt := 0
+    for r in 0..rs.len()
+        n := ns[r]
+        runs.push(rs[r].b)
+        sx.push(rs[r].s[0..groups * n])
+        cx.push(rs[r].s[groups * n..2 * groups * n])
+        nt += n
+    GBlock(runs: runs, n: ns, sx: sx, cx: cx, planes: 1, nt: nt)
+
+## The slab's tokens of `x` (`n` of them) normed with `w`, `nb` and packed
+## for `mm`, run after run, as `glue_rms_pack` packs them.
+fn slab_norm_pack(cfg Config, x List[float], w List[float], nb List[float], n int, mm QLin) GBlock
+    dim := cfg.dim
+    ks := if w.is_empty() and not cfg.norm_ln then List[float]() else [glue_norm_k(cfg, x, t, dim) for t in 0..n]
+    mu := if cfg.norm_ln then [glue_ln_mean(x, t, dim) for t in 0..n] else List[float]()
+    ns := slab_runs(n)
+    rs := [glue_rms_part(x, mu, ks, w, nb, dim, r * 16, r * 16 + ns[r], 0, dim, mm) for r in 0..ns.len()]
+    slab_join(rs, ns, dim, mm)
+
+## The attention's outputs of the slab's tokens (`t0..t0 + n` of `heads`,
+## `nk` a token) packed for `o`, a run at a time, through the layer's norm
+## before `o` where it has one (`sw`), as `glue_att_pack` packs them.
+fn slab_att_pack(heads List[List[float]], t0 int, n int, nk int, o QLin, sw List[float], eps float) GBlock
+    ns := slab_runs(n)
+    rs := [
+        if sw.is_empty() then glue_att_part(
+            heads,
+            t0 + r * 16,
+            t0 + r * 16 + ns[r],
+            nk,
+            0,
+            nk,
+            o,
+        ) else glue_att_sub(heads, t0 + r * 16, t0 + r * 16 + ns[r], nk, o, sw, eps)
+        for r in 0..ns.len()
+    ]
+    slab_join(rs, ns, o.cols, o)
+
+## `glue_products` for one slab: every row of each of `ms`, a tile of rows
+## at a time against every run of the slab, written token-major into `y`
+## (row `r` of `ms[i]` for token `t` at `y[t * w + offs[i] + r]`) with the
+## same operations: plus the bias, or added to what `y` holds (`add`).
+fn slab_products(
+    d bytes,
+    ms List[QLin],
+    gbs List[GBlock],
+    pk List[int],
+    mut y List[float],
+    w int,
+    offs List[int],
+    add bool,
+    tile int,
+)
+    mut ys := List[float]()
+    ys.reserve(tile * 16)
+    for i0 in 0..ms.len()
+        mm := ms[i0]
+        gb := gbs[pk[i0]]
+        nr := gb.runs.len()
+        mut a := 0
+        while a < mm.rows
+            e := mm.rows.min(a + tile)
+            nrow := e - a
+            base := offs[i0] + a
+            bias := glue_bias(ms, i0, a, nrow)
+            hb := bias.len() > 0
+            mut t0 := 0
+            for j in 0..nr
+                n := gb.n[j]
+                ys.clear()
+                krows_n(mut ys, d, mm, a, e, gb, j)
+                for t in 0..n
+                    mut at := (t0 + t) * w + base
+                    mut q := t
+                    if add and hb
+                        for r in 0..nrow
+                            y[at] = y[at] + (ys[q] + bias[r])
+                            at += 1
+                            q += n
+                    elif add
+                        for _r in 0..nrow
+                            y[at] = y[at] + ys[q]
+                            at += 1
+                            q += n
+                    elif hb
+                        for r in 0..nrow
+                            y[at] = ys[q] + bias[r]
+                            at += 1
+                            q += n
+                    else
+                        for _r in 0..nrow
+                            y[at] = ys[q]
+                            at += 1
+                            q += n
+                t0 += n
+            a = e
+
+## `glue_out` for one slab of `n` tokens: `x += mm * gb`, each token's
+## product through `post_norm_in` first where the layer or model asks.
+fn slab_out(m Model, mm QLin, gb GBlock, w List[float], mut x List[float], n int, tile int)
+    dim := m.cfg.dim
+    if w.is_empty() and m.cfg.residual_scale == 1.0
+        slab_products(m.d, [mm], [gb], [0], mut x, dim, [0], true, tile)
+        return
+    mut o := [0.0 for _i in 0..n * dim]
+    slab_products(m.d, [mm], [gb], [0], mut o, dim, [0], false, tile)
+    for t in 0..n
+        mut y := o[t * dim..(t + 1) * dim]
+        post_norm_in(m, mut y, w)
+        for i in 0..dim
+            x[t * dim + i] = x[t * dim + i] + y[i]
+
+## One slab's loop of layer `li`: tokens `t0..t0 + n` of the block (their
+## hidden states `x0`) through the rest of layer `li - 1` (its attention's
+## outputs are `heads`, `nk` a token: `o`, the MLP and both residuals) where
+## `li > 0`, then through layer `li`'s norm, q/k/v products and rotation
+## where `li` is a layer.
+fn slab_step(
+    m Model,
+    li int,
+    x0 List[float],
+    heads List[List[float]],
+    nk int,
+    t0 int,
+    n int,
+    pos int,
+    cs List[List[float]],
+    sn List[List[float]],
+    tile int,
+) SlabOut
+    cfg := m.cfg
+    mut x := x0
+    if li > 0
+        lp := m.layers[li - 1]
+        go := slab_att_pack(heads, t0, n, nk, lp.o, lp.sub1, cfg.eps)
+        slab_out(m, lp.o, go, lp.post1, mut x, n, tile)
+        fl := glue_ffn_in(lp)
+        gg := slab_norm_pack(cfg, x, lp.ln2, lp.ln2b, n, fl)
+        g := agroup(lp.down)
+        ft := (tile / g * g).max(g)
+        # A tile of rows at a time, every run against it, each tile's part
+        # of down's inputs packed by itself (whole groups), then each run's
+        # parts joined: no list of every activation of the slab.
+        nc := (fl.rows + ft - 1) / ft
+        parts := [glue_ffn_part(m.d, cfg, lp, i * ft, fl.rows.min((i + 1) * ft), ft, gg, true) for i in 0..nc]
+        rs := [glue_ffn_run(parts, j) for j in 0..gg.runs.len()]
+        gd := slab_join(rs, gg.n, lp.down.cols, lp.down)
+        slab_out(m, lp.down, gd, lp.post2, mut x, n, tile)
+    if li >= cfg.n_layers
+        return SlabOut(x: x, q: [], k: [], v: [])
+    l := m.layers[li]
+    kvd := cfg.n_kv * cfg.hd
+    qd := cfg.n_heads * cfg.hd
+    w := qd + 2 * kvd
+    mut gq := [slab_norm_pack(cfg, x, l.ln1, l.ln1b, n, l.q)]
+    if not gsame_pack(l.q, l.v)
+        gq.push(slab_norm_pack(cfg, x, l.ln1, l.ln1b, n, l.v))
+    mut qkv := [0.0 for _i in 0..n * w]
+    slab_products(m.d, [l.q, l.k, l.v], gq, [0, 0, gq.len() - 1], mut qkv, w, [0, qd, qd + kvd], false, tile)
+    qt := [glue_rope(m, l, qkv, t, w, 0, cfg.n_heads, l.qn, l.qnb, pos + t0 + t, cs[t0 + t], sn[t0 + t]) for t in 0..n]
+    kt := [glue_rope(m, l, qkv, t, w, qd, cfg.n_kv, l.kn, l.knb, pos + t0 + t, cs[t0 + t], sn[t0 + t]) for t in 0..n]
+    vt := [qkv[t * w + qd + kvd..(t + 1) * w] for t in 0..n]
+    SlabOut(x: x, q: qt, k: kt, v: vt)
+
+## `glue_block_tm`'s layers in slabs (`slab_ok`): `x` is the block's
+## embedded tokens, token-major; returns the last hidden state of every
+## token, as `glue_block_tm` does.
+fn slab_block_tm(
+    m Model,
+    mut c Cache,
+    x List[float],
+    nt int,
+    cs List[List[float]],
+    sn List[List[float]],
+    mut tm List[int],
+) List[float]
+    cfg := m.cfg
+    dim := cfg.dim
+    pos := c.pos
+    ns := slab_count(nt)
+    tile := slab_tile()
+    at := [nt * s / ns for s in 0..ns + 1]
+    mut xs := [x[at[s] * dim..at[s + 1] * dim] for s in 0..ns]
+    mut heads := List[List[float]]()
+    mut nk := 0
+    g := cfg.n_heads / cfg.n_kv
+    mut t0 := time.mono_ns()
+    for li in 0..cfg.n_layers + 1
+        outs := [slab_step(m, li, xs[s], heads, nk, at[s], at[s + 1] - at[s], pos, cs, sn, tile) par for s in 0..ns]
+        xs = [o.x for o in outs]
+        t0 = tmark(mut tm, TM_FFN, t0)
+        if li == cfg.n_layers
+            break
+        l := m.layers[li]
+        mut qt := List[List[float]]()
+        mut kt := List[List[float]]()
+        mut vt := List[List[float]]()
+        for o in outs
+            qt.extend(o.q)
+            kt.extend(o.k)
+            vt.extend(o.v)
+        glue_kv_add(mut c.kv[li], kt, vt, m)
+        t0 = tmark(mut tm, TM_KV, t0)
+        nk = att_tasks(c.kv[li], cfg.n_heads, cfg.n_kv, g)
+        aol := att_opt(cfg, l, pos + nt)
+        heads = if pf_att_ok(c.kv[li], aol, g, cfg.n_heads, cfg.n_kv) then pf_att_modes(qt, c.kv[li], pos, cfg, aol) else [
+            att_task(
+                qt[j / nk],
+                c.kv[li],
+                pos + j / nk + 1,
+                j % nk,
+                g,
+                cfg.n_heads,
+                cfg.n_kv,
+                cfg.hd,
+                att_opt(cfg, l, pos + j / nk + 1),
+            ) par
+            for j in 0..nt * nk
+        ]
+        t0 = tmark(mut tm, TM_ATT, t0)
+    mut out := List[float]()
+    out.reserve(nt * dim)
+    for s in 0..ns
+        out.extend(xs[s])
+    out
