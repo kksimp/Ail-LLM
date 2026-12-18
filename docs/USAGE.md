@@ -1030,7 +1030,10 @@ planes each, or 16 tokens with `--act 8`. A token gives the same bits in a block
 on weights that are not in cache.
 
 F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q4_1 and Q5_1 matrices run on the Q4_0 and
-Q5_0 kernels from a copy made at load, plus a table of each block's offset (`AIL_LLM_Q41=rows`: dequantized rows). Q5_0,
+Q5_0 kernels from a copy made at load, plus a table of each block's offset (`AIL_LLM_Q41=rows`: dequantized rows); with
+`--act 8` they run in place on AIL's `rows_q4_1` and `rows_q5_1`, and a run that starts in that mode makes no copy (a 1.5B
+Q4_1 file: load 2.4 s to 10 ms, peak memory 1.18-1.33 GB to 0.98-1.0; Q5_1 1.48-1.52 to 1.17). An exact-mode product on
+such a run (a later `--act` change) takes the dequantized rows. Q5_0,
 IQ4_NL, IQ4_XS and MXFP4 matrices and experts with `--act 8` (and IQ4_XS and MXFP4 in exact mode) run in place on AIL's row calls (`rows_q5_0`,
 `rows_iq4_nl`, `rows_iq4_xs`, `rows_mxfp4`: `qmoe_rows`), one token alone or a pass's tokens
 in the lanes of one call (kksimp/ail 2587: the rows rewritten as Q8_0 blocks in scratch and
