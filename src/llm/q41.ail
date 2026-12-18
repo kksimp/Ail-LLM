@@ -12,7 +12,9 @@ use std.env
 # table's row dotted with `k * X` and `X` interleaved (`X` the block sums of
 # the inputs, `k` 8 or 16), read in place (`dot_f16_le`, type.bytes.22).
 # Dequantized rows (`dq_row`) ran about 25 times slower; `AIL_LLM_Q41=rows`
-# keeps them.
+# keeps them. In the 8-bit mode the file's blocks are read in place instead
+# (`q41_rows8`, AIL's `rows_q4_1` and `rows_q5_1`): the same sum as the copy
+# and table give there, to rounding, at Q4_0's speed.
 
 ## Whether Q4_1 and Q5_1 matrices load with their copies (`AIL_LLM_Q41`).
 pub fn q41_on() bool
@@ -79,6 +81,84 @@ fn q41_sums(x List[float], fmt int) List[float]
         v.push(s)
     v
 
+## Whether `m`'s products read the file's blocks in place (`q41_rows8`):
+## the 8-bit mode.
+fn q41_in_place(m QLin) bool
+    m.act8
+
+## The 8-bit mode's products of `xs` (any number of tokens, each already
+## `llama_in`): the file's Q4_1 or Q5_1 blocks read in place by AIL's
+## `rows_q4_1` and `rows_q5_1` (type.bytes.61), each weight
+## `h * (2 * q - K) + c` and the offset term against each block's sum of the
+## token's inputs, no copy read. The tokens packed in runs of 16 at one
+## `i8` scale a block (`pack_i8_rows_block`, as the Q4_0 runs), so a token's
+## numbers are the same alone or in a run. `[t][r]`, each row plus its bias.
+fn q41_rows8(d bytes, m QLin, xs List[List[float]]) List[List[float]]
+    nt := xs.len()
+    nb := m.cols / GBLOCK
+    nr := (nt + 15) / 16
+    runs := [q41_run8(xs, r * 16, nt.min((r + 1) * 16), nb) par for r in 0..nr]
+    step := ROWS_STEP
+    n := (m.rows + step - 1) / step
+    parts := [q41_part8(d, m, runs, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+    mut out := List[List[float]]()
+    for t in 0..nt
+        run := runs[t / 16]
+        k := run.n
+        j := t % 16
+        mut y := List[float]()
+        y.reserve(m.rows)
+        for i in 0..n
+            p := parts[i][t / 16]
+            for r in 0..p.len() / k
+                y.push(p[r * k + j])
+        if m.bias.len() > 0
+            for r in 0..m.rows
+                y[r] += m.bias[r]
+        out.push(y)
+    out
+
+## A run of `q41_rows8`: tokens `t0` to `t1 - 1` in lanes, their scales,
+## and their blocks' sums of the inputs (token `j` of block `b` at
+## `b * n + j`).
+struct Q41Run
+    xt bytes
+    sx List[float]
+    cx List[float]
+    n int
+
+fn q41_run8(xs List[List[float]], t0 int, t1 int, nb int) Q41Run
+    n := t1 - t0
+    mut flat := List[float]()
+    flat.reserve(n * nb * GBLOCK)
+    for t in t0..t1
+        flat.extend(xs[t])
+    mut s := List[float]()
+    b := s.pack_i8_rows_block(flat, GBLOCK, 0.0, n)
+    sums := [group_sums(xs[t], GBLOCK) for t in t0..t1]
+    mut cx := List[float]()
+    cx.reserve(nb * n)
+    for g in 0..nb
+        for j in 0..n
+            cx.push(sums[j][g])
+    Q41Run(xt: b, sx: s[0..nb * n], cx: cx, n: n)
+
+## Rows `r0` to `r1 - 1` of `q41_rows8` against each run: `[run][(r - r0) * n + j]`.
+fn q41_part8(d bytes, m QLin, runs List[Q41Run], r0 int, r1 int) List[List[float]]
+    nb := m.cols / GBLOCK
+    bs := if m.fmt == FMT_Q5_1 then 24 else 20
+    w := d[m.woff..m.woff + m.rows * nb * bs]
+    mut out := List[List[float]]()
+    for run in runs
+        mut ys := List[float]()
+        ys.reserve((r1 - r0) * run.n)
+        if m.fmt == FMT_Q5_1
+            ys.rows_q5_1(w, run.xt, run.sx, run.cx, nb, r0, r1)
+        else
+            ys.rows_q4_1(w, run.xt, run.sx, run.cx, nb, r0, r1)
+        out.push(ys)
+    out
+
 ## `m` (with its copy) times `x0`, its rows in parallel parts; each row plus
 ## its bias.
 fn q41_matvec(d bytes, m QLin, x0 List[float]) List[float]
@@ -89,6 +169,8 @@ fn q41_matvec(d bytes, m QLin, x0 List[float]) List[float]
 ## `q41_matvec` of `x` as the product sees it (`llama_in`), passed on so
 ## that it is not copied.
 fn q41_matvec_in(d bytes, m QLin, x List[float]) List[float]
+    if q41_in_place(m)
+        return q41_rows8(d, m, [x])[0]
     mq := q41_as(m)
     p := gpack_par(x, mq)
     v := q41_sums(x, m.fmt)
@@ -96,8 +178,88 @@ fn q41_matvec_in(d bytes, m QLin, x List[float]) List[float]
     n := (m.rows + step - 1) / step
     [q41_part(m, mq, p, v, i * step, m.rows.min((i + 1) * step)) par for i in 0..n].flatten()
 
+## `q41_matvec` of each of `xs0` (a prompt run's tokens): the copy's
+## products in passes of `steps_max` tokens (`gmatvecs_k`, the copy read
+## once a pass; the bits of each token's own Q4_0 or Q5_0
+## product; a last lone token by itself), then every token's table term and
+## bias as `q41_part` adds them, each row's table widened once for the run
+## (`q41_add_k`): the bits of `q41_matvec` of each token. Before, each token
+## ran alone (about half of llama.cpp's prompt speed).
+fn q41_matvecs(d bytes, m QLin, xs0 List[List[float]]) List[List[float]]
+    if q41_in_place(m)
+        return q41_rows8(d, m, [llama_in(x, m) for x in xs0])
+    mut mq := q41_as(m)
+    mq.bias = []
+    k := steps_max(m.act8)
+    nt := xs0.len()
+    if nt < 2 or not gguf_k([mq], 2)
+        return [q41_matvec(b"", m, x) for x in xs0]
+    xs := if m.llr then [llama_input(x, m.fmt) for x in xs0] else xs0
+    full := if nt % k == 1 then nt - 1 else nt
+    # The passes side by side on the pool: one matrix's pass alone is too
+    # few rows to keep every thread busy (a 256-row key projection is one
+    # or two tasks).
+    np := (full + k - 1) / k
+    passes := [gmatvecs_k(m.aux[0], [mq], Q41_HALVES, xs[p * k..full.min((p + 1) * k)])[0] par for p in 0..np]
+    mut ys := List[List[float]]()
+    for ps in passes
+        ys.extend(ps)
+    if full < nt
+        ys.push(q41_copy1(mq, m, xs[nt - 1]))
+    q41_add_k(m, ys, xs)
+
+## `q41_add` of a run's tokens: each row's table widened once
+## (`f16s_le`) and dotted with every token's sums in one call (`dot_rows`),
+## the bits of `dot_f16_le` (type.bytes.22, type.coll.38); in parallel parts.
+fn q41_add_k(m QLin, ys List[List[float]], xs List[List[float]]) List[List[float]]
+    nt := xs.len()
+    mut vs := List[float]()
+    for x in xs
+        vs.extend(q41_sums(x, m.fmt))
+    step := 256
+    n := (m.rows + step - 1) / step
+    parts := [q41_add_kpart(m, ys, vs, nt, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+    mut out := List[List[float]]()
+    for t in 0..nt
+        mut y := List[float]()
+        y.reserve(m.rows)
+        for p in parts
+            y.extend(p[t])
+        out.push(y)
+    out
+
+## Rows `r0` to `r1 - 1` of `q41_add_k`: `[t][r - r0]`.
+fn q41_add_kpart(m QLin, ys List[List[float]], vs List[float], nt int, r0 int, r1 int) List[List[float]]
+    t := m.aux[1]
+    nb := m.cols / GBLOCK
+    mut out := [List[float]() for _t in 0..nt]
+    for r in r0..r1
+        w := t.f16s_le(4 * nb * r, 2 * nb)
+        ds := w.dot_rows(vs, 2 * nb, nt)
+        b := if m.bias.is_empty() then 0.0 else m.bias[r]
+        for j in 0..nt
+            y := ys[j][r] + ds[j]
+            out[j].push(if m.bias.is_empty() then y else y + b)
+    out
+
+## The copy's product of one token (`q41_part`'s first step), every row.
+fn q41_copy1(mq QLin, m QLin, x List[float]) List[float]
+    p := gpack_par(x, mq)
+    step := 64
+    n := (m.rows + step - 1) / step
+    [q41_copy_part(m, mq, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n].flatten()
+
+fn q41_copy_part(m QLin, mq QLin, p GPack, r0 int, r1 int) List[float]
+    mut ys := List[float]()
+    ys.reserve(r1 - r0)
+    gfmt_rows(mut ys, m.aux[0], mq, Q41_HALVES, r0, r1, p)
+    ys
+
 ## `q41_matvec` on this thread, rows `r0` to `r1 - 1` (`dq_rows`).
-fn q41_rows_seq(m QLin, x List[float], r0 int, r1 int) List[float]
+fn q41_rows_seq(d bytes, m QLin, x List[float], r0 int, r1 int) List[float]
+    if q41_in_place(m)
+        ys := q41_part8(d, m, [q41_run8([x], 0, 1, m.cols / GBLOCK)], r0, r1)[0]
+        return if m.bias.is_empty() then ys else [ys[i] + m.bias[r0 + i] for i in 0..r1 - r0]
     mq := q41_as(m)
     q41_part(m, mq, gpack(x, mq), q41_sums(x, m.fmt), r0, r1)
 
@@ -135,7 +297,7 @@ fn q41_part(m QLin, mq QLin, p GPack, v List[float], r0 int, r1 int) List[float]
         assert(has_q41(m))
         x := [((j * 37) % 101 - 50).to_float() / 7.0 for j in 0..128]
         got := q41_matvec(d, m, x)
-        assert_eq(q41_rows_seq(m, x, 0, 2), got)
+        assert_eq(q41_rows_seq(d, m, x, 0, 2), got)
         for r in 0..2
             w := dq_row(d, m, r)
             want := x.dot(w)
@@ -143,6 +305,19 @@ fn q41_part(m QLin, mq QLin, p GPack, v List[float], r0 int, r1 int) List[float]
             for j in 0..128
                 size += (w[j] * x[j]).abs()
             assert(size > 0.0 and (got[r] - want).abs() <= 1e-4 * size)
+        # Several tokens (`q41_matvecs`, in passes): each token's numbers
+        # those of `q41_matvec` alone, in both modes, a lone last token too.
+        xs := [[((j * 37 + t * 13) % 101 - 50).to_float() / 7.0 for j in 0..128] for t in 0..7]
+        mut mb := m
+        mb.bias = [0.5, -0.25]
+        for a8 in [false, true]
+            mb.act8 = a8
+            assert_eq(q41_rows_seq(d, mb, xs[0], 0, 2), q41_matvec(d, mb, xs[0]))
+            k := steps_max(a8)
+            for nt in [2, 3, k, k + 1, 2 * k + 3, 3 * k + 1]
+                gk := q41_matvecs(d, mb, [xs[t % 7] for t in 0..nt])
+                for t in 0..nt
+                    assert_eq(gk[t], q41_matvec(d, mb, xs[t % 7]))
         m.act8 = true
         got8 := q41_matvec(d, m, x)
         for r in 0..2
