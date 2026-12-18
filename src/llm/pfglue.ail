@@ -377,7 +377,7 @@ fn glue_ffn_cuts(l Layer, gg GBlock)(List[int], bool, int)
     rows := fl.rows
     g := agroup(l.down)
     p0 := grows_per(fl, gg)
-    if (env.get("AIL_LLM_FFN_SPLIT") else "") == "apart"
+    if (env.get("AIL_LLM_FFN_SPLIT") else "") == "apart" or not l.sub2.is_empty()
         return ([(i * p0).min(rows) for i in 0..(rows + p0 - 1) / p0 + 1], false, p0)
     per := (p0 / g * g).max(g)
     nu := (rows + per - 1) / per
@@ -544,25 +544,38 @@ fn glue_ffn_run(parts List[List[GRun]], j int) GRun
 ## Run `j` (`n` tokens) of down's input packed from the floats of the
 ## gate/up tasks' parts (`glue_ffn_part` without `pack`): each token's parts
 ## one after the other, the inputs `pf_run` packs.
-fn glue_ffn_pack(parts List[List[GRun]], j int, n int, dn QLin) GRun
+## Where the layer norms the activations before down (BitNet's
+## `ffn_sub_norm`, `sw`), each token's go through `rms` first, as
+## `sub_norm` takes them in the passes.
+fn glue_ffn_pack(parts List[List[GRun]], j int, n int, dn QLin, sw List[float], eps float) GRun
     mut flat := List[float]()
     flat.reserve(n * dn.cols)
     for t in 0..n
-        for p in parts
-            f := p[j].s
-            w := f.len() / n
+        mut a := List[float]()
+        a.reserve(dn.cols)
+        # Read in place: a binding of `parts[q][j].s` copies the list.
+        for q in 0..parts.len()
+            w := parts[q][j].s.len() / n
             for i in t * w..(t + 1) * w
-                flat.push(f[i])
+                a.push(parts[q][j].s[i])
+        if sw.is_empty()
+            flat.extend(a)
+        else
+            flat.extend(rms(a, sw, eps))
     mut s := List[float]()
     b := s.pack_i8_rows_block(flat, agroup(dn), gmid(dn.fmt), n)
     GRun(b: b, s: s)
 
 ## The attention's outputs (`heads[t * nk + k]`, `w` numbers each) packed for
 ## `o`: a part a run and task, which are whole groups, else a run's tokens'
-## heads joined.
-fn glue_att_pack(heads List[List[float]], nt int, nk int, o QLin) GBlock
+## heads joined; a run's tokens through the layer's norm before `o` where it
+## has one (`sw`, `glue_att_sub`).
+fn glue_att_pack(heads List[List[float]], nt int, nk int, o QLin, sw List[float], eps float) GBlock
     w := heads[0].len()
     nr := (nt + 15) / 16
+    if not sw.is_empty()
+        rs := [glue_att_sub(heads, j * 16, nt.min(j * 16 + 16), nk, o, sw, eps) par for j in 0..nr]
+        return gblock_join(rs, nt, o.cols, o)
     if w % agroup(o) != 0 or heads.any(|h| h.len() != w)
         rs := [glue_att_part(heads, j * 16, nt.min(j * 16 + 16), nk, 0, nk, o) par for j in 0..nr]
         return gblock_join(rs, nt, o.cols, o)
@@ -571,6 +584,22 @@ fn glue_att_pack(heads List[List[float]], nt int, nk int, o QLin) GBlock
         for i in 0..nr * nk
     ]
     glue_block(parts, nr, nk, nt, o.cols, o)
+
+## Tokens `t0..t1` of the heads, each token's heads joined and through the
+## layer's norm before `o` (BitNet's `attn_sub_norm`, `sw`) as `sub_norm`
+## takes them in the passes, packed for `o`.
+fn glue_att_sub(heads List[List[float]], t0 int, t1 int, nk int, o QLin, sw List[float], eps float) GRun
+    mut flat := List[float]()
+    flat.reserve((t1 - t0) * o.cols)
+    for t in t0..t1
+        mut a := List[float]()
+        a.reserve(o.cols)
+        for k in 0..nk
+            a.extend(heads[t * nk + k])
+        flat.extend(rms(a, sw, eps))
+    mut s := List[float]()
+    bb := s.pack_i8_rows_block(flat, agroup(o), gmid(o.fmt), t1 - t0)
+    GRun(b: bb, s: s)
 
 ## Tokens `t0..t1` of the heads of tasks `k0..k1`, one token after the
 ## other, packed for `o`.
@@ -639,7 +668,7 @@ fn glue_layer(
         for j in 0..nt * nk
     ]
     t0 = tmark(mut tm, TM_ATT, t0)
-    go := glue_att_pack(heads, nt, nk, l.o)
+    go := glue_att_pack(heads, nt, nk, l.o, l.sub1, cfg.eps)
     glue_out(m, l.o, go, l.post1, mut x, nt)
     t0 = tmark(mut tm, TM_O, t0)
     k2 := glue_norm_ks(cfg, x, l.ln2, dim, nt)
@@ -653,7 +682,7 @@ fn glue_layer(
         for i in 0..cuts.len() - 1
     ]
     rs := if pk then [glue_ffn_run(parts, j) par for j in 0..gg.runs.len()] else [
-        glue_ffn_pack(parts, j, gg.n[j], l.down) par
+        glue_ffn_pack(parts, j, gg.n[j], l.down, l.sub2, cfg.eps) par
         for j in 0..gg.runs.len()
     ]
     gd := gblock_join(rs, nt, l.down.cols, l.down)
