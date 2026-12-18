@@ -75,7 +75,6 @@ done
 
 # Profile (cpu-clock works without hardware counters in WSL2).
 PERF=$(command -v perf || ls /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
-if [ -z "$PERF" ] && sudo -n true 2>/dev/null; then sudo -n apt-get install -y -q linux-tools-generic >>"$LOG" 2>&1; PERF=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | head -1); fi
 if [ -n "$PERF" ] && [ -n "$FIRSTM" ]; then
   for b in main roll; do
     AIL_HUGE_PAGES=1 AIL_THREADS=1 AIL_LLM_IGNORE_EOS=1 "$PERF" record -e cpu-clock -F 2000 -o "$WORK/perf-$b.data" "$WORK/ail-llm-$b" "$FIRSTM" --prompt-file "$PROMPT" -n 1 --act 8 --no-lookup >/dev/null 2>>"$LOG"
