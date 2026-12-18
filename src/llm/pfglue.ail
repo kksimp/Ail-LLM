@@ -364,13 +364,14 @@ fn glue_rope(
 ## The gate/up tasks' row bounds (`cuts[i]..cuts[i + 1]` task `i`), whether
 ## each packs its part of down's input (`glue_ffn_part`), and the rows a
 ## task takes at a time. A packing task takes whole groups of down's inputs:
-## `per` rows (`grows_per` rounded to whole groups) at a time, and at most 4
-## tasks a thread, those with one `per` more first. The pool runs each task
-## as a chunk then (`conc.par.17`), and the larger ones start first: 35
-## tasks of 256 rows on 8 threads were 18 chunks of two, 3 rounds where 2.2
-## would do. `AIL_LLM_FFN_SPLIT=apart` takes `grows_per` rows a task and
-## packs down's runs apart (`glue_ffn_pack`), for timing; only the time
-## changes.
+## `per` rows (`grows_per` rounded to whole groups) at a time. A task a
+## `per` unless the pool's chunks of those (`conc.par.17`: at most 4 a
+## worker, of equal size) leave its busiest thread more units than it
+## needs: then at most 4 tasks a thread, those with one `per` more first,
+## each a chunk (35 tasks of 256 rows on 8 threads were 18 chunks of two,
+## 6 units where 5 do; on 12 threads 35 tasks are already 3 rounds).
+## `AIL_LLM_FFN_SPLIT=apart` takes `grows_per` rows a task and packs down's
+## runs apart (`glue_ffn_pack`), for timing; only the time changes.
 fn glue_ffn_cuts(l Layer, gg GBlock)(List[int], bool, int)
     fl := glue_ffn_in(l)
     rows := fl.rows
@@ -380,13 +381,36 @@ fn glue_ffn_cuts(l Layer, gg GBlock)(List[int], bool, int)
         return ([(i * p0).min(rows) for i in 0..(rows + p0 - 1) / p0 + 1], false, p0)
     per := (p0 / g * g).max(g)
     nu := (rows + per - 1) / per
-    n := nu.min(4 * task.threads().max(1))
+    th := task.threads().max(1)
+    # The pool's chunks of `nu` one-unit tasks against at most 4 tasks a
+    # thread, larger first: the busiest thread's units of each.
+    c := (nu + (4 * th).min(nu) - 1) / (4 * th).min(nu)
+    one := [c.min(nu - i * c) for i in 0..(nu + c - 1) / c]
+    n := nu.min(4 * th)
+    sz := [nu / n + (if i < nu % n then 1 else 0) for i in 0..n]
+    if glue_busiest(one, th) <= glue_busiest(sz, th)
+        return ([(i * per).min(rows) for i in 0..nu + 1], true, per)
     mut cuts := [0]
     mut u := 0
-    for i in 0..n
-        u += nu / n + (if i < nu % n then 1 else 0)
+    for k in sz
+        u += k
         cuts.push((u * per).min(rows))
     (cuts, true, per)
+
+## The busiest of `th` threads' work when each takes the next of `sizes` as
+## it becomes free (the least loaded first).
+fn glue_busiest(sizes List[int], th int) int
+    mut load := [0 for _i in 0..th]
+    for z in sizes
+        mut at := 0
+        for i in 1..th
+            if load[i] < load[at]
+                at = i
+        load[at] = load[at] + z
+    mut most := 0
+    for v in load
+        most = most.max(v)
+    most
 
 ## Rows `a..b` of `act_mul(gate, up)` (SwiGLU or GeGLU) for each run of
 ## `gg`, packed for down: a run's part is its tokens' activations
@@ -407,6 +431,8 @@ fn glue_ffn_part(
     nr := b - a
     dn := l.down
     mid := gmid(dn.fmt)
+    if nr <= tile
+        return glue_ffn_tile(d, cfg, l, a, b, gg, pack)
     nj := gg.runs.len()
     # Run `j`'s activations at `off[j]`, token-major (`t * nr + r`).
     mut off := List[int]()
@@ -457,6 +483,50 @@ fn glue_ffn_part(
             continue
         mut sc := List[float]()
         bb := sc.pack_i8_rows_block(oj, agroup(dn), mid, gg.n[j])
+        out.push(GRun(b: bb, s: sc))
+    out
+
+## Rows `a..b` of `act_mul(gate, up)` for each run of `gg` in one go
+## (`glue_ffn_part` of a task no larger than its tile).
+fn glue_ffn_tile(d bytes, cfg Config, l Layer, a int, b int, gg GBlock, pack bool) List[GRun]
+    nr := b - a
+    dn := l.down
+    mid := gmid(dn.fmt)
+    # A run at a time, the lists kept: the floats a block allocates are what
+    # sets how often the collector stops every thread.
+    mut g := List[float]()
+    mut u := List[float]()
+    mut o := List[float]()
+    g.reserve(nr * 16)
+    u.reserve(nr * 16)
+    o.reserve(nr * 16)
+    mut out := List[GRun]()
+    for j in 0..gg.runs.len()
+        n := gg.n[j]
+        g.clear()
+        u.clear()
+        krows_n(mut u, d, l.up, a, b, gg, j)
+        mut s := List[float]()
+        if l.gated
+            krows_n(mut g, d, l.gate, a, b, gg, j)
+            s = act_mul(cfg, g, u, 0, g.len())
+        else
+            # A plain MLP: up's bias, then `act_plain`, number by number as
+            # the passes' `mlp_split` (row `a + i / n` of a row's tokens).
+            if not l.up.bias.is_empty()
+                glue_add_rows(mut u, l.up.bias, a, nr, n)
+            s = act_plain(cfg, l, u, 0, u.len())
+        o.clear()
+        for t in 0..n
+            mut i := t
+            for _r in 0..nr
+                o.push(s[i])
+                i += n
+        if not pack
+            out.push(GRun(b: b"", s: o))
+            continue
+        mut sc := List[float]()
+        bb := sc.pack_i8_rows_block(o, agroup(dn), mid, n)
         out.push(GRun(b: bb, s: sc))
     out
 
