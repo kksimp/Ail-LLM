@@ -39,6 +39,12 @@ With neither `AIL_THREADS` nor `--threads` set, ail-llm caps the pool at the phy
 on a 5900X (12 cores, 24 threads, `--act 8`) 6 to 12 threads decoded 28 tok/s and 24 threads 21.
 `AIL_LLM_PHYSICAL=0` keeps every logical core.
 
+`run.sh` sets `AIL_HUGE_PAGES=1` unless it is already set: AIL then asks Linux for transparent huge
+pages over its heap, which cuts the page faults of a growing heap (prompts of 400 tokens 4-8% faster
+on a 4-core x86-64 box, peak resident size ~3% higher, the same bits). It does nothing on macOS
+or Windows. `AIL_HUGE_PAGES=0 ./run.sh ...` turns it off; running `build/ail-llm` directly leaves
+it off unless the variable is set.
+
 `--gpu-head exact` (also `serve ... --gpu-head exact`) runs the output head's 4-bit product
 on the GPU through AIL's own kernels only (`std.gpu`: the `block_u4i8` integer kernel and the
 binary64 `fold` of `std.gpu.decode`), so it runs on Metal (macOS) and on Vulkan (Linux) alike:
@@ -65,10 +71,10 @@ Q4_K, Q5_K, Q6_K, Q3_K and Q2_K of `std.gpu.quant`) over the inputs packed as th
 then the fold of each row in binary64 with the CPU's expression: on the device (`fold` of
 `std.gpu.decode`) for 4-bit MLX, Q4_0 and Q8_0, and Q4_K, Q5_K and Q2_K with `--act 8`; on the
 CPU from the integer sums read back for the K formats in the exact mode and Q6_K and Q3_K. So
-the hidden states and logits are the CPU's bit for bit, in both activation modes. IQ3_XXS,
-IQ3_S, IQ1_S and IQ1_M run there too as the Q6_K they are widened to, Q5_0 and IQ4_NL as Q8_0
-when `AIL_LLM_WIDEN=1` widens them at load (else they stay on the CPU, which runs them as they
-are), and TQ1_0 and TQ2_0 as Q4_0 with `AIL_LLM_TQ2=widen` (below). F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
+the hidden states and logits are the CPU's bit for bit, in both activation modes. The ternary
+TQ formats run there too with `AIL_LLM_TQ2=widen`, as the Q4_0 they are widened to at load, IQ3_XXS, IQ3_S, IQ1_S and
+IQ1_M as the Q6_K they are widened to with `AIL_LLM_WIDEN=1` (the CPU runs them in place on AIL's I-quant kernels otherwise), and Q5_0 and IQ4_NL as Q8_0 when they are widened at load
+(exact mode, or `AIL_LLM_WIDEN=1`; else they stay on the CPU, which runs them as they are). F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
 this program's own (`FL_MSL`): each row is AIL's `dot` (and `dot_f16_le`), the CPU's product of
 those formats, in software binary64 on the device, its 16 partial sums, their halvings and the
 last columns in the CPU's order, each weight widened exactly from its bits. Q4_1, Q5_1 and MXFP4
@@ -591,7 +597,11 @@ scale), and attention runs on AIL's kernels for them (`scores_q8_0`, `mix_q8_0`)
 repository's loops, so it is the fast 8-bit form; its rounding is AIL's, stated in AIL's
 `type.bytes.57` and `type.bytes.60`. It needs heads of a multiple of 32 numbers. Its attention
 runs as the f16 cache's does: one kernel call scores all query heads of a KV head (each key read
-once), and the softmax is `softmax_rows`, with the same bits as one head at a time.
+once), and the softmax is `softmax_rows`, with the same bits as one head at a time. In the single-precision attention
+mode (the default with `--act 8`, `AIL_LLM_CPU_ATT=f32`) it runs on AIL's `attend_q8_0` instead, the
+`attend_f16` kernel widening each Q8_0 number exactly to `f32`, for one token and for a prompt
+block's tiles alike (the same bits); in the exact mode a prompt block's tiles use `scores_q8_0` and
+`mix_q8_0` with the same bits as one token at a time.
 
 Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
 
@@ -770,6 +780,38 @@ distribution is at most 0.0018 (without the correction: 3 of 12, 1.0 to 1.8 and 
 Whether the answers are as good has not been scored; `tools/check.sh` does not cover this
 mode.
 
+F16 and BF16 matrices keep their weights in this mode. A prompt's passes of more than 16
+tokens take their products in single precision: AIL's `matmul_q` with the kinds `"f16"` and
+`"bf16"` widens each weight exactly to `f32` and adds the `f32` products in order, unfused
+(the same numbers on every machine), and such a model's prompt goes in passes of 32 tokens
+(src/llm/half32.ail). That is not bit-exact. A token alone and a draft's pass (16 tokens at
+most) keep the exact product, so the drafts tried never change the output, but a prompt's
+tokens can differ in the last bits from the same tokens fed one by one (or in short pieces,
+as `serve` may feed a prompt typed ahead). On the cloud x86 box (4 threads, 1.5B, a
+396-token prompt) prefill went from 16-17 to 36 tok/s for F16 and BF16, and the greedy
+output of 4 prompts (160 tokens each, both formats) was the same as with every product in
+doubles.
+
+Q6_K matrices of a GGUF file (a Q4_K_M file's `attn_v`, `ffn_down` and head; every matrix
+of a Q6_K file) take their inputs at one `i8` scale a super-block of 256 in this mode, as
+llama.cpp's CPU products do, with no correction: AIL's `rows_q6_k_sb` joins the sixteen
+group scales in integers and folds once a super-block in double, so a token alone, in a
+block and on every machine gives the same bits (in a 1.5B Q4_K_M, `attn_v` then shares the
+packing of q and k). `AIL_LLM_Q6SB=0` keeps a scale and correction for each group of 16
+(the numbers before 2026-12-13); a prefix file records which. Cloud x86-64, 4 threads,
+`--act 8` (2026-12-13, AIL with `rows_q6_k_sb`), before and after:
+
+| | prompt 128 | prompt 512 | prompt 4,096 | decode |
+|---|---|---|---|---|
+| Qwen2.5 1.5B Q4_K_M | 119 → 137 | 120 → 150 | 98 → 115 | 33.9 → 44.1 |
+| Qwen2.5 1.5B Q6_K | 80 → 130 | 82 → 139 | 70 → 107 | 36.3 → 50.6 |
+| Llama 3.2 1B Q4_K_M | 154 → 214 | 170 → 182 | 121 → 131 | 47.1 → 62.1 |
+| Llama 3.2 1B Q6_K | 114 → 170 | 114 → 180 | 85 → 123 | 35.9 → 45.1 |
+
+The next-token KL divergence from the default mode's distribution, after prompts of 131 to
+2,042 tokens, goes from 0.0006-0.0068 to 0.0067-0.017; llama.cpp's own CPU logits for the
+same tokens are 0.0053-0.016 from it.
+
 ## 16-bit activations, an opt-in mode (`--act 16`)
 
 `--act 16` rounds each group of 64 inputs of a 4-bit layer to a 16-bit integer by its
@@ -896,8 +938,11 @@ a token, `AIL_LLM_CPU_FLASH_QB=N` sets the tokens of a tile). Measured on 4 clou
 thread 13 to 23% less. `build/ail-llm pfatt MODEL --att N [--at T] [REPS]` times one layer's attention
 of a block of T tokens (default 256) ending at position N by tokens and in tiles of 1 to 32, and checks
 the bits. The CPU attention on a half-precision cache runs in single precision in the 8-bit mode
-(`--act 8`, whose numbers already part from the exact path's) and exactly otherwise;
-`AIL_LLM_CPU_ATT=f32` picks single precision and `AIL_LLM_CPU_ATT=exact` the exact path in either mode.
+(`--act 8`, whose numbers already part from the exact path's); otherwise exactly for a query that
+attends to up to 2,048 positions and in single precision past that (`AIL_LLM_CPU_ATT_FROM=N` moves
+the line, 0 keeps every query exact). Each token's mode follows its own position, so a token gets the
+same bits alone, in a draft pass, in a prompt block or after a prefix file.
+`AIL_LLM_CPU_ATT=f32` picks single precision and `AIL_LLM_CPU_ATT=exact` the exact path everywhere, in either mode.
 Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
@@ -978,13 +1023,15 @@ on weights that are not in cache.
 
 F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q4_1 and Q5_1 matrices run on the Q4_0 and
 Q5_0 kernels from a copy made at load, plus a table of each block's offset (`AIL_LLM_Q41=rows`: dequantized rows). Q5_0,
-IQ4_NL, IQ4_XS and MXFP4 matrices and experts run in place on AIL's row calls (`rows_q5_0`,
+IQ4_NL, IQ4_XS and MXFP4 matrices and experts with `--act 8` (and IQ4_XS and MXFP4 in exact mode) run in place on AIL's row calls (`rows_q5_0`,
 `rows_iq4_nl`, `rows_iq4_xs`, `rows_mxfp4`: `qmoe_rows`), one token alone or a pass's tokens
 in the lanes of one call (kksimp/ail 2587: the rows rewritten as Q8_0 blocks in scratch and
-summed by the Q8_0 lanes kernels), the same floats either way. `AIL_LLM_WIDEN=1` widens Q5_0
-and IQ4_NL matrices to Q8_0 at load instead, value for value (an IQ4_NL nibble indexes
+summed by the Q8_0 lanes kernels), the same floats either way. In exact mode (and with `AIL_LLM_WIDEN=1`) Q5_0
+and IQ4_NL matrices are widened to Q8_0 at load instead, value for value (an IQ4_NL nibble indexes
 `kvalues_iq4nl`, whose values are whole numbers, so a Q8_0 block of the same scale holds it
-exactly), for the GPU options, whose kernels lack those formats. Widening copies the whole
+exactly): AIL's three-plane Q8_0 one-token kernel decodes about twice as fast as the in-place
+rows (cloud x86, 4 threads, 1.5B Q5_0: 16 against 7.4 tok/s), and the GPU options' kernels lack
+those formats. `AIL_LLM_WIDEN=0` keeps them in place in exact mode too (less memory). Widening copies the whole
 file into memory, so it is done only when the matrices to widen hold at least a sixteenth of
 the tensor bytes. The other
 I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
@@ -997,14 +1044,17 @@ each; llama.cpp CPU is `llama-bench -t 4 -p 128 -n 64` of the same file (build a
 
 | file | decode, exact | decode, `--act 8` | llama.cpp decode | prompt, `--act 8` | llama.cpp prompt | peak memory (llama.cpp file size) |
 |---|---|---|---|---|---|---|
-| Q8_0 | 7.1-7.6 tok/s | 12.8-13.6 tok/s | 28.1 tok/s | 20 tok/s | 324 tok/s | 1.69 GB (1.89) |
+| Q8_0 | 5.8-6.3 tok/s | 17.3-24.2 tok/s | 28.1 tok/s | 48-65 tok/s | 324 tok/s | 1.75-1.80 GB (1.89) |
 | Q5_K_M | 12.5-13.0 tok/s | 22.9-24.0 tok/s | 17.1 tok/s | 37 tok/s | 232 tok/s | 1.18 GB (1.29) |
 | Q5_0 | 6.6-7.5 tok/s | 22.6-25.2 tok/s | 17.5 tok/s | 41 tok/s | 78 tok/s | 1.17-1.24 GB (1.26) |
 | Q4_K_M | 10.1-12.1 tok/s | 23.4-24.2 tok/s | 23.3 tok/s | 51-57 tok/s | 278 tok/s | 1.04 GB (1.12) |
 | IQ4_NL | 6.1-6.9 tok/s | 22.5-29.2 tok/s | 21.9 tok/s | 39 tok/s | 147 tok/s | 1.02-1.09 GB (1.07) |
 | IQ4_XS | 6.5-7.2 tok/s | 19.7-22.4 tok/s | 21.0 tok/s | 40-41 tok/s | 296 tok/s | 0.98-1.05 GB (1.03) |
-| Q3_K_M | 4.3 tok/s | 7.5-8.0 tok/s | 24.0 tok/s | 12 tok/s | 258 tok/s | 0.90 GB (0.92) |
-| Q2_K | 5.8-6.1 tok/s | 10.8-11.7 tok/s | 25.7 tok/s | 16-18 tok/s | 172 tok/s | 0.78 GB (0.75) |
+| Q3_K_M | 9.4-10.0 tok/s | 16.7-24.8 tok/s | 24.0 tok/s | 35-40 tok/s | 258 tok/s | 0.96-0.97 GB (0.92) |
+| Q2_K | 8.2-8.8 tok/s | 21.5-27.5 tok/s | 25.7 tok/s | 40-45 tok/s | 172 tok/s | 0.83-0.88 GB (0.75) |
+
+The Q8_0, Q3_K_M and Q2_K rows were measured with AIL's fused Q3_K/Q2_K and Q8_0 changes
+(kksimp/ail 2578 and 2582); the ranges are two quiet runs on a shared cloud host.
 
 The Q5_0, IQ4_NL and IQ4_XS rows were measured with AIL's Q5_0/IQ4 changes (kksimp/ail
 2587 on 2585, and 2591: one token fused in the Q8_0 kernel); IQ4_XS runs on its own rows,
@@ -1105,7 +1155,10 @@ box (400-token prompt, 64 tokens): IQ3_S peaks at 1.5 GB instead of 4.2, IQ1_M 1
 3.7, Q5_0 1.8 instead of 5.6, TQ2_0 1.1 instead of 2.6, Q4_1 1.2 instead of 3.0, and the output
 is the same. Where a mapped file cannot be removed (Windows) the next load removes it.
 `AIL_LLM_WIDEN_MEM=1` widens and copies in memory instead (a peak of about twice the widened
-file).
+file). IQ1_M runs in place under `--act 8` (0.5 GB; its kernel decodes as fast as the widened
+Q6_K). IQ3_S still widens there, since its prompts run about twice as fast as Q6_K;
+`AIL_LLM_WIDEN=0` keeps it in place (0.8 GB instead of 1.5, decode about 20% and prompts about
+half as fast on the cloud box).
 
 `AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` that is kept, for any file that
 widens: the tensors are written a batch at a time and the file is mapped, so the load never holds

@@ -18,26 +18,27 @@ as a whole token on the GPU (see [On the GPU](#on-the-gpu)). The recurrent and h
 and Neural Engine options refuse other architectures with a note. The encoders (`embed`) and
 T5 put their Q8_0 and Q4_0 products on the GPU with `--gpu-layers exact`, the CPU's bits
 (below, [USAGE.md](USAGE.md#embeddings)). Weights: Q2_K to Q6_K, Q4_0, Q5_0,
-Q8_0 on the integer kernels, TQ2_0 in place (`rows_tq2_0`, TQ1_0 rewritten as TQ2_0 at load), with Q5_0 and IQ4_NL matrices widened to Q8_0, and IQ3_XXS, IQ3_S, IQ1_S and IQ1_M to Q6_K at load, value for value
-(a matrix with a super-block whose Q6_K scale would not be an exact half takes the Q8_0 copy below;
-`src/llm/iq.ail`; the codebooks in `src/llm/iq_grids.ail` are generated from ggml's
-`ggml-common.h` by `tools/gen_iq_grids.py`); Q5_0 and MXFP4 experts on AIL's `sums_q5_0` and `sums_mxfp4` (one token at
+Q8_0 on the integer kernels, TQ2_0 in place (`rows_tq2_0`, TQ1_0 rewritten as TQ2_0 at load), with Q5_0 and IQ4_NL matrices widened to Q8_0 at load, value for value; Q5_0 and MXFP4 experts on AIL's `sums_q5_0` and `sums_mxfp4` (one token at
 a time; kksimp/ail#2270); F32, F16, BF16, Q4_1 and Q5_1 experts by dequantized rows (2-D Q4_1
 and Q5_1 matrices keep a Q4_0 or Q5_0 copy of their blocks and each block's `d` and `m`: a weight
 `d * q + m` is the Q4_0 weight `d * (q - 8)` plus `8 * d + m`, so a row is its Q4_0 or Q5_0
 product plus the table dotted with the inputs' block sums, `src/llm/q41.ail`, about 10 times
 faster; `AIL_LLM_Q41=rows` takes dequantized rows instead; IQ4_NL
-experts widen to Q8_0 and IQ4_XS matrices and experts take the Q8_0 copy below, experts within
-`AIL_LLM_WIDEN_MAX`),
-and IQ2_XXS, IQ2_XS and IQ2_S matrices on AIL's Q8_0 block sums: each keeps a Q8_0 copy
-of its signed grid weights (about 1.06 bytes a weight beside the file) and the scales are folded
-in AIL (`src/llm/iq2q8.ail`; `AIL_LLM_IQ2=rows` takes dequantized rows instead). That
-is about half llama.cpp's decode speed; kernels that read IQ2 in place are asked for in kksimp/ail#2583.
-IQ4_XS keeps the same copy (`q` the IQ4_NL value of each nibble, `d * (ls - 32)` the scale of
-each 32). I-quant experts (3-D) widen or take the copy only while the file so widened stays within
-`AIL_LLM_WIDEN_MAX` MiB (4096 by default; the load's peak is about twice that), IQ3 and IQ1 ones
-to Q6_K first; ternary TQ1_0 and TQ2_0 experts with `AIL_LLM_TQ2=widen` within the same limit become Q2_K (scales 1, `d`
-and `dmin` the block's scale: exact) and run on its kernels; past it they stay dequantized rows. Mixtures of experts (`src/llm/moe.ail`) follow
+experts widen to Q8_0 within `AIL_LLM_WIDEN_MAX`). The I-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS and IQ3_S, matrices and experts, run on AIL's `rows_iq1_*`, `rows_iq2_*` and `rows_iq3_*`
+kernels, read in place (`src/llm/iqk.ail`; the dequantized rows of `src/llm/iq.ail` are the
+reference, its codebooks in `src/llm/iq_grids.ail` generated from ggml's `ggml-common.h` by
+`tools/gen_iq_grids.py`). With `--act 8` IQ3_S matrices, where Q6_K prompts are about twice as fast
+(`AIL_LLM_WIDEN=0` keeps them in place, the low-memory form), and with
+`AIL_LLM_WIDEN=1` (for the GPU options) all IQ3 and IQ1 ones load as Q6_K instead, value for value, where every super-block's
+Q6_K scale is an exact half (experts within `AIL_LLM_WIDEN_MAX`), at 4 to 6 times the memory. IQ4_XS
+matrices run in place on AIL's `rows_iq4_xs` (`qmoe_rows`). With `AIL_LLM_IQ2=copy` they and their
+experts keep a Q8_0 copy instead (`src/llm/iqq8.ail`): each weight's `q`, the IQ4_NL value of
+its nibble, as Q8_0 blocks (about 1.06 bytes a weight beside the file) and `d * (ls - 32)` the
+scale of each 32, folded in AIL, experts only
+while the file and copies stay within `AIL_LLM_WIDEN_MAX` MiB (4096 by default; the load's peak is
+about twice that). Ternary TQ2_0 and TQ1_0 experts with `AIL_LLM_TQ2=widen` within the
+same limit become Q2_K (scales 1, `d` and `dmin` the block's scale: exact) and run on its kernels (in place on `rows_tq2_0` otherwise). Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
 routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
 GroveMoE's chunk experts. On the CPU a pass's tokens are grouped by expert, each picked expert
@@ -307,17 +308,17 @@ its window layers rotate with the global base whatever `rope.freq_base_swa` says
 Ricursive (`ricursive`, `src/llm/ricursive.ail`) is dense, with query and key norms, an output gate,
 post norms, and rotation on its window layers only (four of five by default); its values may read
 the scaled embedding plus sigmoid(`attn_vres_lambda`) times the normed input's difference from it,
-and each layer's SwiGLU may be clamped (`swiglu_clamp`). A token runs alone.
+and each layer's SwiGLU may be clamped (`swiglu_clamp`). A prompt runs in passes, each token with its step's numbers.
 Ergo (`ergo`, `src/llm/ergo.ail`) has query and key norms, rotation on its window layers only
 (three of four by default), and post norms whose residuals are scaled per feature (the output plus
 the input times `attn_resid_scale` or `ffn_resid_scale`). Its leading dense layers and its experts
 are ReLU squared with no gate; each picked expert's output is RMS-normed and times its own row of
 `ffn_post_exp_norm` before the router's weight, and the shared expert has its own post norm.
-A token runs alone.
+A prompt runs in passes, each token with its step's numbers.
 Muse Glimmer (`muse-glimmer`, `src/llm/glimmer.ail`) norms its embedding with an RMSNorm without a
 weight, has query and key norms, an output gate, rotation on its window layers only (three of four
 by default), and post norms at an epsilon of their own (1e-8); its logits are times `logit_scale`,
-then capped. A token runs alone.
+then capped. A prompt runs in passes, each token with its step's numbers.
 SenseNova U1 (`sensenova_u1`) is Qwen 3's layout with two differences for a text token: the query
 and key norms are over each head's two halves apart (`Config.qk_parts`), and only the first half
 turns (its spatial quarters turn by position 0), so the rotation covers half the head whatever the
@@ -339,7 +340,7 @@ the file's `post_norm_epsilon`, and residual sums that scale the stream and the 
 feature (`attn_resid_alpha`, `attn_resid_beta` and the `ffn_` pair). Every layer is experts in a
 latent width: the latent input RMS-normed with a weight, the router on the full normed input,
 each picked expert's output times a weight and then RMS-normed before the router's weight, the
-widened output times `post_ffw_norm` and then RMS-normed. A token runs alone.
+widened output times `post_ffw_norm` and then RMS-normed. A prompt runs in passes, each token with its step's numbers.
 CogVLM (`cogvlm`) runs text as Llama with one fused q/k/v of full width and NEOX rotation; its
 image expert's weights (`vis_*`, for image embeddings only) are left unread.
 Laguna (`laguna`) is AFMoE's layout with its own query head count a layer (48 on the full layers,
@@ -397,7 +398,7 @@ pass after the first mixing messages from the one before into its q, k, v and ML
 low-rank gates, a cache slot for each layer of each pass. The history kept is a row a position
 and slot (the four convolution inputs, keys and values: `4 kv + 2 dim` numbers); logits past
 `vocab_size_unpadded` are banned. Files of varying loop length (`loop.varying`) are refused. A
-token runs alone.
+prompt runs in passes, each token with its step's numbers.
 
 ## On the GPU
 

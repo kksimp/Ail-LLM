@@ -82,15 +82,43 @@ fn bound_part(d bytes, m QLin, f16 bool, r0 int, r1 int) bytes
     out.push_f64_le(if ok then ba else nan)
     bytes.from_list(out)
 
+## `bound_part` for a Q8_0 or Q4_0 head: each block's half-precision `d` is
+## its scale, and there is no bias.
+fn bound_part_gguf(d bytes, m QLin, bf List[float], r0 int, r1 int) bytes
+    bs := gblock_bytes(m.fmt)
+    nb := m.cols / GBLOCK
+    mut out := List[u8]()
+    mut sa := 0.0
+    mut ok := true
+    for r in r0..r1
+        mut at := m.woff + r * nb * bs
+        mut mx := 0.0
+        for _g in 0..nb
+            s := bf[d.u16_le(at)].abs()
+            if not (s < 1.0e300)
+                ok = false
+            mx = mx.max(s)
+            at += bs
+        out.push_f32_le(mx)
+        sa = sa.max(mx)
+    nan := 0.0 / 0.0
+    out.push_f64_le(if ok then sa else nan)
+    out.push_f64_le(0.0)
+    bytes.from_list(out)
+
 ## The `HeadBound` of `m` (empty when its head does not take the one-lane
 ## pass).
 pub fn head_bound(d bytes, m QLin, bf List[float]) HeadBound
-    if m.fmt != FMT_MLX or m.bits != 4 or m.cols / m.group > PICK_GROUPS
+    gguf := m.fmt == FMT_Q8_0 or m.fmt == FMT_Q4_0
+    if gguf
+        if m.cols % GBLOCK != 0 or m.cols / GBLOCK > PICK_GROUPS
+            return no_head_bound()
+    elif m.fmt != FMT_MLX or m.bits != 4 or m.cols / m.group > PICK_GROUPS
         return no_head_bound()
     f16 := bf[0x3c00] == 1.0
     steps := (m.rows + PICK_ROWS * 8 - 1) / (PICK_ROWS * 8)
     parts := [
-        bound_part(d, m, f16, i * PICK_ROWS * 8, m.rows.min((i + 1) * PICK_ROWS * 8)) par
+        (if gguf then bound_part_gguf(d, m, bf, i * PICK_ROWS * 8, m.rows.min((i + 1) * PICK_ROWS * 8)) else bound_part(d, m, f16, i * PICK_ROWS * 8, m.rows.min((i + 1) * PICK_ROWS * 8))) par
         for i in 0..steps
     ]
     mut raw := List[u8]()
@@ -426,6 +454,60 @@ fn bounds_block(
         a = b
     bounds
 
+## `bounds_gguf` for a Q8_0 or Q4_0 head with a `HeadBound`: the one-lane
+## value from the format's fused rows (`d * (ga * v + gb)` added in order,
+## `bounds_gguf`'s fold), the deviation and rounding first bounded as in
+## `bounds_u4rows`, by the row's largest `|d|`, then as in `bounds_gguf` for
+## the rows those intervals keep.
+fn bounds_gguf_rows(
+    d bytes,
+    m QLin,
+    bf List[float],
+    hb HeadBound,
+    r0 int,
+    r1 int,
+    cz Coarse,
+) List[float]
+    nb := m.cols / GBLOCK
+    rb := nb * gblock_bytes(m.fmt)
+    w0 := m.woff + r0 * rb
+    w1 := m.woff + r1 * rb
+    mut ys := List[float]()
+    if m.fmt == FMT_Q4_0
+        ys.rows_q4_0(d[w0..w1], cz.x0[0], cz.ga, cz.gb, nb, 0, r1 - r0)
+    else
+        ys.rows_q8_0(d[w0..w1], cz.x0[0], cz.ga, cz.gb, nb, 0, r1 - r0)
+    eps := (hb.s_all * cz.mag[0] + 2.0 * hb.b_all * cz.xa[0]) * PICK_EPS
+    mut bounds := List[float]()
+    bounds.reserve(2 * (r1 - r0))
+    mut floor := 0.0 - 1.0e308
+    for r in r0..r1
+        w := hb.smax.f32_le(4 * r) * cz.gts[0] + eps
+        y := ys[r - r0]
+        bounds.push(y + w)
+        bounds.push(y - w)
+        floor = floor.max(y - w)
+    # The rows these coarse intervals cannot rule out get `bounds_gguf`'s
+    # (inside them): a row left out has an upper end below a lower end here,
+    # so below the largest lower end either way.
+    bs := gblock_bytes(m.fmt)
+    for r in r0..r1
+        i := 2 * (r - r0)
+        if bounds[i] >= floor
+            mut dev := 0.0
+            mut mag := 0.0
+            mut sat := m.woff + r * rb
+            for g in 0..nb
+                sa := bf[d.u16_le(sat)].abs()
+                dev = dev + sa * cz.gt[g]
+                mag = mag + sa * cz.mg[g]
+                sat += bs
+            w := dev + mag * PICK_EPS
+            y := ys[r - r0]
+            bounds[i] = y + w
+            bounds[i + 1] = y - w
+    bounds
+
 ## The one-lane pass for one token on a GGUF head (Q4_0, Q8_0, Q6_K): a
 ## row's one-plane sums from its format's kernel, folded here with each
 ## group's `|scale|` times its `gt`.
@@ -504,7 +586,13 @@ fn gpu_on(m Model) bool
 ## only add work (a coarser cut runs the same kernel).
 fn pick_way(m Model, nt int) int
     h := m.head
-    if not m.pick or m.act8 or m.act16 or h.accel or h.bias.len() > 0 or gpu_on(m) or no_kernel(h.fmt)
+    if not m.pick
+        or m.act8
+        or m.act16
+        or h.accel
+        or h.bias.len() > 0
+        or gpu_on(m)
+        or no_kernel(h.fmt)
         return PICK_FULL
     # Banned tokens (`Config.ban_from`) change which logit is the largest.
     if m.cfg.ban_to > m.cfg.ban_from or not m.cfg.ban_ids.is_empty()
@@ -554,6 +642,8 @@ fn bounds_of(
         return bounds_u4rows(d, h, bf, hb, r0, r1, cz)
     if way == PICK_U4BLOCK
         return bounds_block(d, h, bf, hb, r0, r1, cz)
+    if hb.smax.len() > 0 and h.fmt != FMT_Q6_K
+        return bounds_gguf_rows(d, h, bf, hb, r0, r1, cz)
     bounds_gguf(d, h, bf, r0, r1, cz)
 
 ## For normed head inputs `xs` (1 to 16), by `way` (not `PICK_FULL`): the
@@ -1078,13 +1168,18 @@ fn test_inputs(nt int, cols int) List[List[float]]
             fmt: fmt,
             aux: [],
         )
-        mut fewer := 0
-        for x in xt
-            got, n := head_picks(d, m, bf, no_head_bound(), [x], PICK_GGUF)
-            assert_eq(got[0], argmax(matvec(d, m, bf, x)))
-            if n[0] * PICK_FALLBACK <= rows
-                fewer += 1
-        assert(fewer > 4)
+        # Without a `HeadBound`, and with one (Q8_0 and Q4_0: fused rows, the
+        # row's largest scale, then the tight bounds for the rows kept).
+        hb := head_bound(d, m, bf)
+        assert_eq(hb.smax.len() > 0, fmt != FMT_Q6_K)
+        for b in [no_head_bound(), hb]
+            mut fewer := 0
+            for x in xt
+                got, n := head_picks(d, m, bf, b, [x], PICK_GGUF)
+                assert_eq(got[0], argmax(matvec(d, m, bf, x)))
+                if n[0] * PICK_FALLBACK <= rows
+                    fewer += 1
+            assert(fewer > 4)
 
 ## Ties go to the lowest id as in the full head: the winning row of an input
 ## copied to an earlier row; and tokens the intervals cannot decide (zero

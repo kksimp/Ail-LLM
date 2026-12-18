@@ -57,6 +57,10 @@ pub struct Ssm
     ## `a` and `d` a head and one group; the input projection gives each
     ## head's gate then its inputs, and `dt` gives one time step a head.
     heads bool = false
+    ## Mamba-2's state of one token kept in single precision, as llama.cpp
+    ## keeps it (`ssm_f32_mode`, under `--act 8`): half the bytes, so the
+    ## scan of a decoded token runs in single-precision lanes.
+    f32 bool = false
 
 ## One layer's recurrent state: per convolution channel its last `d_conv -
 ## 1` inputs, oldest first (`conv[c * (d_conv - 1) + k]`), and the scan's
@@ -84,12 +88,39 @@ pub struct SsmState
     cn int = 0
     sn int = 0
     pool ref SsPool? = none
+    ## Something besides the cache's `ss` may read this state (a snapshot, a
+    ## mark, a sealed copy of the cache): a step makes a new one from it.
+    ## Unset, a step of a decoded token may update its parts in place
+    ## (`scan2_from32`, `ssm_note_one`).
+    shared bool = false
 
 ## A part of `SsmState.rows`, made in its task: a cell, so that the list of
 ## parts goes into the state as it is (a list of lists from a parallel loop
 ## would be copied whole into the struct).
 pub struct SsmPart
     v List[float]
+    ## A part made in single precision (`Ssm.f32`): its state numbers (by
+    ## columns) here, and `v` only its outputs.
+    s32 List[f32] = []
+
+## The state numbers of part `r` (`rd` a row, `rd + 1` numbers a row in `v`).
+fn part_n(r ref SsmPart, rd int) int
+    if r.s32.is_empty() then r.v.len() / (rd + 1) * rd else r.s32.len()
+
+## The first `n` state numbers of part `r`, in double precision.
+fn part_state(r ref SsmPart, n int) List[float]
+    if r.s32.is_empty()
+        return r.v[0..n]
+    [r.s32[i].to_float() for i in 0..n]
+
+## Where part `r`'s outputs begin in `v`, after `n` state numbers.
+fn part_y0(r ref SsmPart, n int) int
+    if r.s32.is_empty() then n else 0
+
+## Whether Mamba-2 layers keep a token's state in single precision under
+## `--act 8` (`Ssm.f32`): on unless `AIL_LLM_SSM_F32=0`.
+pub fn ssm_f32_mode(act8 bool) bool
+    act8 and (env.get("AIL_LLM_SSM_F32") else "1") != "0"
 
 ## The states of every layer after position `pos`.
 pub struct SsmSnap
@@ -130,7 +161,7 @@ fn ssm_states(m Model) List[ref SsmState]
 fn ssm_zeroed(st ref SsmState) ref SsmState
     mut n := st.s.len().max(st.sn)
     for r in st.rows
-        n += r.v.len() / (st.rd + 1) * st.rd
+        n += part_n(r, st.rd)
     ref SsmState(conv: [0.0 for _ in 0..st.conv.len().max(st.cn)], s: [0.0 for _ in 0..n])
 
 ## The scan's state of `st` as one list, each head's rows one after the
@@ -140,9 +171,9 @@ pub fn ssm_flat(st ref SsmState) List[float]
         return st.s
     mut out := List[float]()
     for r in st.rows
-        n := r.v.len() / (st.rd + 1) * st.rd
+        n := part_n(r, st.rd)
         if st.cols > 0
-            out.extend(ssm_rows(r.v[0..n], st.cols, st.rd))
+            out.extend(ssm_rows(part_state(r, n), st.cols, st.rd))
         else
             for i in 0..n
                 out.push(r.v[i])
@@ -182,22 +213,66 @@ fn ssm_cut(mut c Cache, n int)
             return
     unreachable("a state-space cache cut back to {n}, which it does not hold (ssm_reach)")
 
+## A snapshot of `st` at `pos`: its states marked shared, so that no step
+## updates them in place.
+fn ssm_snap(pos int, st List[ref SsmState]) SsmSnap
+    ssm_share(st)
+    SsmSnap(pos: pos, st: st)
+
+## Marks every state of `sts` shared (`SsmState.shared`).
+pub fn ssm_share(sts List[ref SsmState])
+    for st in sts
+        st.shared = true
+
+## Whether a decoded token's step on the CPU updates Mamba-2 states in place
+## (`--act 8`, `Ssm.f32`, `AIL_LLM_SSM_INPLACE=0` off): its snapshots and marks
+## then copy (`ssm_begin_one`, `ssm_note_one`).
+pub fn ssm_inplace(m Model) bool
+    if m.grec != none or (env.get("AIL_LLM_SSM_INPLACE") else "1") == "0"
+        return false
+    m.layers.any(|l| if s := l.ssm then s.f32 else false)
+
+## `ssm_begin` for one decoded token: with `ip` (`ssm_inplace`) no snapshot
+## of the states before it, which the step may overwrite.
+fn ssm_begin_one(mut c Cache, ip bool)
+    if not ip
+        ssm_begin(mut c)
+    elif not c.ss.is_empty()
+        c.ss_snaps = []
+
+## `ssm_note` for one decoded token: with `ip`, no snapshot, and a mark only
+## every `SSM_MARK_EVERY` positions (a cut refeeds at most that many tokens
+## more). The mark holds the states themselves, now shared, so the next
+## token's step writes new ones instead of updating them in place: no copy.
+fn ssm_note_one(mut c Cache, ip bool)
+    if not ip
+        ssm_note(mut c)
+        return
+    if c.ss.is_empty()
+        return
+    c.ss_snaps = []
+    if c.pos % SSM_MARK_EVERY == 0
+        ssm_mark(mut c, c.ss)
+
+## The positions between the marks of `ssm_note_one`.
+SSM_MARK_EVERY := 16
+
 ## Begins a pass of `k` tokens on `c`: its snapshots become the states
 ## before the pass, then one a token (`ssm_note`).
 fn ssm_begin(mut c Cache)
     if not c.ss.is_empty()
-        c.ss_snaps = [SsmSnap(pos: c.pos, st: c.ss)]
+        c.ss_snaps = [ssm_snap(c.pos, c.ss)]
 
 ## Records the states after the token at `c.pos - 1`.
 fn ssm_note(mut c Cache)
     if not c.ss.is_empty()
-        c.ss_snaps.push(SsmSnap(pos: c.pos, st: c.ss))
+        c.ss_snaps.push(ssm_snap(c.pos, c.ss))
         ssm_mark(mut c, c.ss)
 
 ## Records `st` as the states after the token at `c.pos - 1`.
 fn ssm_keep(mut c Cache, st List[ref SsmState])
     if not c.ss.is_empty()
-        c.ss_snaps.push(SsmSnap(pos: c.pos, st: st))
+        c.ss_snaps.push(ssm_snap(c.pos, st))
         ssm_mark(mut c, st)
 
 ## Keeps `st` as the states after the token at `c.pos - 1` among the cache's
@@ -205,7 +280,7 @@ fn ssm_keep(mut c Cache, st List[ref SsmState])
 ## `d` from 2^k to 2^(k+1) - 1, the oldest. A cut to any `n` then refeeds at
 ## most about twice as many tokens as it takes back, from about log2(pos) marks.
 fn ssm_mark(mut c Cache, st List[ref SsmState])
-    c.ss_marks.push(SsmSnap(pos: c.pos, st: st))
+    c.ss_marks.push(ssm_snap(c.pos, st))
     mut kept := List[SsmSnap]()
     mut last := -2
     for sn in c.ss_marks
@@ -265,7 +340,7 @@ fn ssm_keep_long(mut c Cache, pend List[List[ref SsmState]], keep List[bool])
     mut ms := [sn for sn in c.ss_marks if marks.contains(sn.pos)]
     for j in 0..nt
         if keep[j]
-            sn := SsmSnap(pos: c.pos + j + 1, st: pend[j])
+            sn := ssm_snap(c.pos + j + 1, pend[j])
             c.ss_snaps.push(sn)
             if marks.contains(sn.pos)
                 ms.push(sn)
@@ -489,6 +564,12 @@ fn scan2_part(
     flat := old.rd == 0
     base := h0 * hd * ds
     n := (h1 - h0) * hd * ds
+    if s.f32
+        # In singles: from a part in singles lent, else the old state narrowed.
+        if not flat and old.cols > 0 and not old.rows[pt].s32.is_empty()
+            return scan2_from32(s, old.rows[pt], not old.shared, bc, sp, h0, h1, xo, bo)
+        mut o32 := old32(s, old, pt, h0, h1)
+        return scan2_heads32(s, mut o32, bc, sp, h0, h1, xo, bo)
     # A part by columns: the new state straight from the old, lent.
     if not flat and old.cols > 0
         return scan2_from(s, old.rows[pt], bc, sp, h0, h1, xo, bo)
@@ -591,6 +672,8 @@ fn scan2_run_part(
     h1 int,
 ) RunPart
     ds := s.d_state
+    if s.f32
+        return scan2_run32(s, old, bcs, sps, keep, pt, h0, h1)
     if ds % 4 == 0
         return scan2_run4(s, old, bcs, sps, keep, pt, h0, h1)
     nh := s.rank
@@ -603,7 +686,7 @@ fn scan2_run_part(
     # vectors over a head's rows (`scan2_cols`), each row's sum still added
     # column after column, so the bits are those of the rows one at a time.
     mut tr := if old.rd
-        == 0 then ssm_cols(old.s[base..base + n], hd, ds) elif old.cols > 0 then old.rows[pt].v[0..n] else ssm_cols(
+        == 0 then ssm_cols(old.s[base..base + n], hd, ds) elif old.cols > 0 then part_state(old.rows[pt], n) else ssm_cols(
             old.rows[pt].v[0..n],
             hd,
             ds,
@@ -662,7 +745,7 @@ fn scan2_run4(
     n := (h1 - h0) * hd * ds
     mut t0, mut t1, mut t2, mut t3 := cols4_split(
         if old.rd
-            == 0 then ssm_cols(old.s[base..base + n], hd, ds) elif old.cols > 0 then old.rows[pt].v[0..n] else ssm_cols(
+            == 0 then ssm_cols(old.s[base..base + n], hd, ds) elif old.cols > 0 then part_state(old.rows[pt], n) else ssm_cols(
                 old.rows[pt].v[0..n],
                 hd,
                 ds,
@@ -889,6 +972,341 @@ fn scan2_from(
         )
     ns.extend(y)
     ref SsmPart(v: ns)
+
+## `scan2_from` in single precision (`Ssm.f32`) from a part in singles: the
+## state and each column's step in singles, as llama.cpp's `ssm_scan`, the
+## outputs in doubles; with `own` (the old state shared with nothing) in
+## place.
+fn scan2_from32(
+    s Ssm,
+    pv ref SsmPart,
+    own bool,
+    bc List[float],
+    sp List[float],
+    h0 int,
+    h1 int,
+    xo int,
+    bo int,
+) ref SsmPart
+    if own
+        # Nothing else reads the old state (`SsmState.shared`): stepped in
+        # place, the part itself is the new one (half the memory traffic).
+        pv.v = scan2_inplace32(s, mut pv.s32, bc, sp, h0, h1, xo, bo)
+        return pv
+    scan2_heads32(s, mut pv.s32, bc, sp, h0, h1, xo, bo)
+
+## The heads of `scan2_from32` stepped in place in `tr` (by columns, lent):
+## the outputs. The numbers `scan2_heads32` gives.
+fn scan2_inplace32(
+    s Ssm,
+    mut tr List[f32],
+    bc List[float],
+    sp List[float],
+    h0 int,
+    h1 int,
+    xo int,
+    bo int,
+) List[float]
+    ds := s.d_state
+    nh := s.rank
+    hd := s.d_inner / nh
+    ng := s.n_group
+    mut acc := [0.0.to_f32() for _p in 0..hd]
+    mut xdt := [0.0.to_f32() for _p in 0..hd]
+    mut y := List[float]()
+    y.reserve((h1 - h0) * hd)
+    for h in h0..h1
+        g := h / (nh / ng)
+        sph := sp[h]
+        da := (sp[h] * s.a[h]).exp().to_f32()
+        c0h := h * hd - xo
+        b0 := bo + g * ds
+        c0 := bo + ng * ds + g * ds
+        hb := (h - h0) * ds * hd
+        for p in 0..hd
+            acc[p] = 0.0.to_f32()
+            xdt[p] = (bc[c0h + p] * sph).to_f32()
+        for j in 0..ds
+            ssm_col_in32(mut tr, mut acc, xdt, hb + j * hd, da, bc[b0 + j].to_f32(), bc[c0 + j].to_f32())
+        for p in 0..hd
+            y.push(acc[p].to_float() + bc[c0h + p] * s.d[h])
+    y
+
+## `ssm_col32` in place: column `j` of a head (from `b` in `tr`).
+fn ssm_col_in32(mut tr List[f32], mut acc List[f32], xdt List[f32], b int, da f32, bj f32, cj f32)
+    for p in 0..acc.len()
+        v := tr[b + p] * da + bj * xdt[p]
+        tr[b + p] = v
+        acc[p] = acc[p] + v * cj
+
+## Heads `h0` to `h1 - 1` (part `pt`) of the old state `old` by columns in
+## singles: a part's own singles copied, any other layout narrowed (the
+## first step in singles after a state made in doubles).
+fn old32(s Ssm, old ref SsmState, pt int, h0 int, h1 int) List[f32]
+    ds := s.d_state
+    hd := s.d_inner / s.rank
+    base := h0 * hd * ds
+    n := (h1 - h0) * hd * ds
+    if old.rd == 0
+        return [x.to_f32() for x in ssm_cols(old.s[base..base + n], hd, ds)]
+    r := old.rows[pt]
+    if not r.s32.is_empty()
+        return r.s32
+    if old.cols > 0
+        return [r.v[i].to_f32() for i in 0..n]
+    [x.to_f32() for x in ssm_cols(r.v[0..n], hd, ds)]
+
+## `scan2_run_part` in singles (`Ssm.f32`): each token's step as
+## `scan2_from32` takes it, so a prompt run gives the bits of its tokens fed
+## one at a time.
+fn scan2_run32(
+    s Ssm,
+    old ref SsmState,
+    bcs List[List[float]],
+    sps List[List[float]],
+    keep List[bool],
+    pt int,
+    h0 int,
+    h1 int,
+) RunPart
+    if s.d_state % 4 == 0
+        return scan2_run4_32(s, old, bcs, sps, keep, pt, h0, h1)
+    mut tr := old32(s, old, pt, h0, h1)
+    mut ys := List[List[float]]()
+    mut sts := List[ref SsmPart]()
+    for t in 0..bcs.len()
+        y := scan2_inplace32(s, mut tr, bcs[t], sps[t], h0, h1, 0, s.d_inner)
+        if keep[t]
+            sts.push(ref SsmPart(v: y, s32: tr))
+        ys.push(y)
+    RunPart(ys: ys, sts: sts)
+
+## `scan2_run32` with the state's columns in four lists (column `j` in list
+## `j % 4`, as `cols4_split`): four columns step in one loop on single lanes
+## (`ssm_col4_32`), each row's sum still adding the columns in order, so the
+## bits are those of `scan2_inplace32`. Kept states are by columns as before.
+fn scan2_run4_32(
+    s Ssm,
+    old ref SsmState,
+    bcs List[List[float]],
+    sps List[List[float]],
+    keep List[bool],
+    pt int,
+    h0 int,
+    h1 int,
+) RunPart
+    ds := s.d_state
+    nh := s.rank
+    hd := s.d_inner / nh
+    di := s.d_inner
+    ng := s.n_group
+    mut t0, mut t1, mut t2, mut t3 := cols4_split32(old32(s, old, pt, h0, h1), hd, ds)
+    mut acc := [0.0.to_f32() for _p in 0..hd]
+    mut xdt := [0.0.to_f32() for _p in 0..hd]
+    mut ys := List[List[float]]()
+    mut sts := List[ref SsmPart]()
+    for t in 0..bcs.len()
+        bc := bcs[t]
+        mut y := List[float]()
+        y.reserve((h1 - h0) * hd)
+        for h in h0..h1
+            g := h / (nh / ng)
+            sph := sps[t][h]
+            da := (sph * s.a[h]).exp().to_f32()
+            b0 := di + g * ds
+            c0 := di + ng * ds + g * ds
+            c0h := h * hd
+            for p in 0..hd
+                acc[p] = 0.0.to_f32()
+                xdt[p] = (bc[c0h + p] * sph).to_f32()
+            hb := (h - h0) * ds / 4 * hd
+            for k in 0..ds / 4
+                j := 4 * k
+                ssm_col4_32(
+                    mut t0,
+                    mut t1,
+                    mut t2,
+                    mut t3,
+                    mut acc,
+                    xdt,
+                    hb + k * hd,
+                    da,
+                    bc,
+                    b0 + j,
+                    c0 + j,
+                )
+            dh := s.d[h]
+            for p in 0..hd
+                y.push(acc[p].to_float() + bc[c0h + p] * dh)
+        if keep[t]
+            sts.push(ref SsmPart(v: y, s32: cols4_join32(t0, t1, t2, t3, hd)))
+        ys.push(y)
+    RunPart(ys: ys, sts: sts)
+
+## `cols4_split` in singles.
+fn cols4_split32(tr List[f32], hd int, ds int)(List[f32], List[f32], List[f32], List[f32])
+    mut t0 := List[f32]()
+    mut t1 := List[f32]()
+    mut t2 := List[f32]()
+    mut t3 := List[f32]()
+    q := tr.len() / 4
+    t0.reserve(q)
+    t1.reserve(q)
+    t2.reserve(q)
+    t3.reserve(q)
+    for c in 0..tr.len() / hd
+        at := c * hd
+        k := c % ds % 4
+        for p in 0..hd
+            if k == 0
+                t0.push(tr[at + p])
+            elif k == 1
+                t1.push(tr[at + p])
+            elif k == 2
+                t2.push(tr[at + p])
+            else
+                t3.push(tr[at + p])
+    (t0, t1, t2, t3)
+
+## `cols4_split32` undone: the state by columns.
+fn cols4_join32(t0 List[f32], t1 List[f32], t2 List[f32], t3 List[f32], hd int) List[f32]
+    mut out := List[f32]()
+    out.reserve(4 * t0.len())
+    for b in 0..t0.len() / hd
+        at := b * hd
+        for p in 0..hd
+            out.push(t0[at + p])
+        for p in 0..hd
+            out.push(t1[at + p])
+        for p in 0..hd
+            out.push(t2[at + p])
+        for p in 0..hd
+            out.push(t3[at + p])
+    out
+
+## Four columns of `ssm_col_in32` (`b` in each of the four lists of
+## `cols4_split32`) in one loop on single lanes: each row's sum adds the four
+## columns in order, so the bits are those of four `ssm_col_in32` steps.
+fn ssm_col4_32(
+    mut t0 List[f32],
+    mut t1 List[f32],
+    mut t2 List[f32],
+    mut t3 List[f32],
+    mut acc List[f32],
+    xdt List[f32],
+    b int,
+    da f32,
+    bc List[float],
+    bj int,
+    cj int,
+)
+    b0 := bc[bj].to_f32()
+    b1 := bc[bj + 1].to_f32()
+    b2 := bc[bj + 2].to_f32()
+    b3 := bc[bj + 3].to_f32()
+    c0 := bc[cj].to_f32()
+    c1 := bc[cj + 1].to_f32()
+    c2 := bc[cj + 2].to_f32()
+    c3 := bc[cj + 3].to_f32()
+    for p in 0..acc.len()
+        x := xdt[p]
+        v0 := t0[b + p] * da + b0 * x
+        t0[b + p] = v0
+        v1 := t1[b + p] * da + b1 * x
+        t1[b + p] = v1
+        v2 := t2[b + p] * da + b2 * x
+        t2[b + p] = v2
+        v3 := t3[b + p] * da + b3 * x
+        t3[b + p] = v3
+        acc[p] = (((acc[p] + v0 * c0) + v1 * c1) + v2 * c2) + v3 * c3
+
+## The heads of `scan2_from32` from the old state `old` (lent).
+fn scan2_heads32(
+    s Ssm,
+    mut old List[f32],
+    bc List[float],
+    sp List[float],
+    h0 int,
+    h1 int,
+    xo int,
+    bo int,
+) ref SsmPart
+    ds := s.d_state
+    nh := s.rank
+    hd := s.d_inner / nh
+    ng := s.n_group
+    n := (h1 - h0) * hd * ds
+    mut ns := List[f32]()
+    ns.reserve(n)
+    mut acc := [0.0.to_f32() for _p in 0..hd]
+    mut xdt := [0.0.to_f32() for _p in 0..hd]
+    mut col := [0.0.to_f32() for _p in 0..hd]
+    mut y := List[float]()
+    y.reserve((h1 - h0) * hd)
+    for h in h0..h1
+        g := h / (nh / ng)
+        scan2_head32(
+            mut ns,
+            mut old,
+            mut acc,
+            mut xdt,
+            mut col,
+            mut y,
+            bc,
+            (sp[h] * s.a[h]).exp().to_f32(),
+            sp[h],
+            s.d[h],
+            (h - h0) * ds * hd,
+            h * hd - xo,
+            bo + g * ds,
+            bo + ng * ds + g * ds,
+            ds,
+        )
+    ref SsmPart(v: y, s32: ns)
+
+## One head of `scan2_from32`: its columns added to `ns`, its outputs to `y`.
+fn scan2_head32(
+    mut ns List[f32],
+    mut old List[f32],
+    mut acc List[f32],
+    mut xdt List[f32],
+    mut col List[f32],
+    mut y List[float],
+    bc List[float],
+    da f32,
+    sph float,
+    dh float,
+    hb int,
+    c0h int,
+    b0 int,
+    c0 int,
+    ds int,
+)
+    hd := acc.len()
+    for p in 0..hd
+        acc[p] = 0.0.to_f32()
+        xdt[p] = (bc[c0h + p] * sph).to_f32()
+    for j in 0..ds
+        ssm_col32(mut col, mut old, mut acc, xdt, hb + j * hd, da, bc[b0 + j].to_f32(), bc[c0 + j].to_f32())
+        ns.extend(col)
+    for p in 0..hd
+        y.push(acc[p].to_float() + bc[c0h + p] * dh)
+
+## `ssm_col_from` in singles: one loop in single-precision lanes (native.vec.14).
+fn ssm_col32(
+    mut col List[f32],
+    mut old List[f32],
+    mut acc List[f32],
+    xdt List[f32],
+    b int,
+    da f32,
+    bj f32,
+    cj f32,
+)
+    for p in 0..acc.len()
+        v := old[b + p] * da + bj * xdt[p]
+        col[p] = v
+        acc[p] = acc[p] + v * cj
 
 ## One head of `scan2_from` (its state from `hb` of `old`): its columns added
 ## to `ns`, its outputs to `y`. Every list a parameter, so the column steps
@@ -1153,8 +1571,7 @@ fn scan_outputs(parts List[ref SsmPart], ds int, ny int) List[float]
     mut y := List[float]()
     y.reserve(ny)
     for pt in parts
-        n := pt.v.len() / (ds + 1)
-        for i in n * ds..pt.v.len()
+        for i in part_y0(pt, part_n(pt, ds))..pt.v.len()
             y.push(pt.v[i])
     y
 
@@ -1312,8 +1729,8 @@ fn scan2_fused(
     mut bcl := xl
     bcl.extend(bcc)
     part := scan2_part(s, st, bcl, sp, bcl, pt, h0, h1, c0, nx)
-    n := (h1 - h0) * hd * s.d_state
-    ys := part.v[n..n + nx]
+    y0 := part_y0(part, (h1 - h0) * hd * s.d_state)
+    ys := part.v[y0..y0 + nx]
     ref Scan2Out(part: part, conv: cs, y: silu_gate(proj, c0, ys))
 
 ## PLaMo 2's mixer (`Ssm.heads`) of one token's input projection `proj`
@@ -1537,7 +1954,7 @@ fn ssm_layer_multi(
 ) List[List[float]]
     nt := xs.len()
     dim := m.cfg.dim
-    hs := [pre_norm(m, x, l.ln1, l.ln1b) for x in xs]
+    hs := pre_norms(m, xs, l.ln1, l.ln1b)
     projs := matvecs_k_ns(m.d, [s.inp], m.bf, hs, mut ns)[0]
     mut ys := List[List[float]]()
     if r := m.grec
@@ -1569,19 +1986,22 @@ fn ssm_layer_multi(
             ys.push(y)
             caches[owner[t]].ss[li] = nst
             if keep.is_empty() or keep[t]
+                # Kept for the token: the pass's next token must not step it in place.
+                nst.shared = true
                 pend[t][li] = nst
     mut ms := matvecs_k_ns(m.d, [s.out], m.bf, ys, mut ns)[0]
     if s.attn
         aw := ssm_att_multi(m, l, hs, mut caches, li, owner, at, cs, sn, mut ns)
         for t in 0..nt
             ms[t] = [aw[t][i] + ms[t][i] for i in 0..aw[t].len()]
-    os := [post_norm(m, o, l.post1) for o in ms]
-    x2 := [[xs[t][i] + os[t][i] for i in 0..dim] for t in 0..nt]
+    post_norms(m, mut ms, l.post1)
+    x2 := res_sums(xs, ms, dim)
     if not s.mlp
         return x2
-    h2 := [pre_norm(m, x, l.ln2, l.ln2b) for x in x2]
-    dn := [post_norm(m, y, l.post2) for y in mlp_tokens(m, l, h2, xs, mut ns)]
-    [[x2[t][i] + dn[t][i] for i in 0..dim] for t in 0..nt]
+    h2 := pre_norms(m, x2, l.ln2, l.ln2b)
+    mut dn := mlp_tokens(m, l, h2, xs, mut ns)
+    post_norms(m, mut dn, l.post2)
+    res_sums(x2, dn, dim)
 
 ## The mixer of layer prefix `p` of a GGUF file of architecture `arch`, or
 ## none where the layer has none (an attention layer of a hybrid). `mlp`:
