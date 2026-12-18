@@ -509,6 +509,12 @@ byte and 24 greedy tokens): the whole prompt from a file, the file's ids exactly
 numbers everywhere still prints "all same": it checks prefix files and state reuse, not
 that a change keeps main's output (compare `--logits` and ids against a main build for that).
 
+`./run.sh parcheck` builds with an empty AIL cache and fails when AIL prints conc.par.13: a
+`par for` over a nested list, or one whose body changes a captured list or assigns an outer
+variable, runs in order on one thread. The warning shows only when every module is checked,
+which a normal cached build skips. Loop over indices (`par for t in 0..n` with `xs[t]`) or move
+the body into a helper.
+
 The hybrids' state sits beside the KV cache and rewinds with it, so prompt reuse (`serve`),
 and drafts work on them as on any model: LFM2 keeps each convolution's recent inputs and copies
 (a cut drops the later ones, or goes back to a copy), Qwen3-Next the inputs of every position and a
@@ -929,8 +935,13 @@ the work between its products on the pool too (gathering each run of 16 tokens' 
 packing, norms, adds, the q/k/v biases, rotations, row and column swaps), and in the 8-bit mode its gate/up
 tasks hand their SwiGLU to down's packing token-major, with no feature-major copy between
 them; `AIL_LLM_PF_PAR=0` keeps the serial forms. Row tasks of a block's products shrink
-from 128 rows down to 32 so that a 1536-row matrix gives every thread a task
-(`AIL_LLM_PF_ROWS=0` keeps 128). In the 8-bit mode a GGUF block keeps its activations token-major in
+from 128 rows down to 32 so that a 1536-row matrix gives every thread a task, and to a
+count near whole rounds of the pool (16 tasks of 96 rows on 8 threads, not 12 of 128)
+(`AIL_LLM_PF_ROWS=0` keeps 128). Where the pool's chunks of one-group gate/up tasks would
+leave a thread more work than it needs (IQ4_XS on 8 threads: 35 tasks run as 18 chunks of
+two), the tasks are at most 4 a thread, the larger first, each taking its rows a group of
+down's inputs at a time; elsewhere a task is a group, as before. `AIL_LLM_FFN_SPLIT=apart`
+packs down's input apart instead, for timing. In the 8-bit mode a GGUF block keeps its activations token-major in
 one list (`src/llm/pfglue.ail`): each norm packs as it scales, the products write their rows
 straight into the block with the bias or the residual added, the gate/up tasks pack down's
 input themselves, new half-precision KV blocks are built on the pool, and the collector may
