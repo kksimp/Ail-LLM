@@ -20,6 +20,9 @@
 #   5. a `serve` request primed from the file (`--prefix`), then a request that shares
 #      part of it (the engine's reuse), each against a fresh `--ids` run.
 # --act8: every run with --act 8 (the f32 recurrent states, stepped in place).
+# --float-experts VOCAB.gguf: also tiny DeepSeek mixtures (tools/tiny_gguf.py, GGUF_PY) with F32,
+#   F16 and BF16 experts, with --act 8: the batched experts (`moe_tokens`) take the one-token
+#   path's single-precision products (`half32`), so --stepwise gives the same bits.
 # Without MODEL: the tiny samebits model (attention only, format 1).
 import json, os, subprocess, sys, tempfile
 
@@ -114,7 +117,7 @@ def check(exe, model, kv, long_prompt, work, act8=False):
 def main():
     exe = sys.argv[1]
     args = sys.argv[2:]
-    kv, long_prompt, act8, models = None, False, False, []
+    kv, long_prompt, act8, models, floats = None, False, False, [], []
     i = 0
     while i < len(args):
         if args[i] == "--kv":
@@ -125,9 +128,27 @@ def main():
             long_prompt = True
         elif args[i] == "--act8":
             act8 = True
+        elif args[i] == "--float-experts":
+            floats.append(args[i + 1])
+            i += 2
+            continue
         else:
             models.append(args[i])
         i += 1
+    float_models = []
+    for vocab in floats:
+        d = tempfile.mkdtemp()
+        for t in ("F32", "F16", "BF16"):
+            out = os.path.join(d, "tiny-ds-%s.gguf" % t)
+            extra = [] if t == "F32" else ["--experts", t]
+            subprocess.run([sys.executable, os.path.join(HERE, "tiny_gguf.py"), "deepseek", out, vocab] + extra,
+                           check=True, capture_output=True)
+            float_models.append(out)
+    if not models and float_models:
+        models = float_models
+        act8 = True
+    elif float_models:
+        models += float_models
     if not models:
         g = {"__file__": os.path.join(HERE, "samebits.py")}
         exec(open(os.path.join(HERE, "samebits.py")).read().replace("\nmain()\n", "\n"), g)

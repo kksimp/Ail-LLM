@@ -816,14 +816,14 @@ fn gmlp_ok(gate QLin, up QLin, dn QLin) bool
 
 ## One task of `gmlp`: rows `r0` to `r1 - 1` of gate and of up times `p`,
 ## their SwiGLU, packed for down (whole super-blocks).
-fn gmlp_part(d bytes, bf List[float], gate QLin, up QLin, dn QLin, p GPack, r0 int, r1 int, gelu bool) PackPart
+fn gmlp_part(d bytes, bf List[float], gate QLin, up QLin, dn QLin, p GPack, r0 int, r1 int, gelu bool, fast bool) PackPart
     mut g := List[float]()
     mut u := List[float]()
     g.reserve(r1 - r0)
     u.reserve(r1 - r0)
     gfmt_rows(mut g, d, gate, bf, r0, r1, p)
     gfmt_rows(mut u, d, up, bf, r0, r1, p)
-    a := if gelu then geglu_n(g, u, r1 - r0) else g.silu_mul(u, 0, r1 - r0)
+    a := if gelu then geglu_n(g, u, r1 - r0, fast) else g.silu_mul(u, 0, r1 - r0)
     if is_q6f(dn)
         return q6f_part(a, 0, a.len())
     gpack_part(a, dn, 0, a.len())
@@ -833,13 +833,13 @@ fn gmlp_part(d bytes, bf List[float], gate QLin, up QLin, dn QLin, p GPack, r0 i
 ## takes whole super-blocks of down's inputs), and down in a second, where
 ## the split form has four (two products, SwiGLU, and down's packing). Each
 ## row, activation and packed group is computed as there, so the same bits.
-fn gmlp(d bytes, bf List[float], gate QLin, up QLin, dn QLin, h List[float], gelu bool) List[float]
+fn gmlp(d bytes, bf List[float], gate QLin, up QLin, dn QLin, h List[float], gelu bool, fast bool) List[float]
     p := pack(h, gate).pg
     ffn := gate.rows
     rs := ((task_rows(gate, 2 * ffn) / 2 + 255) / 256 * 256).max(256)
     steps := (ffn + rs - 1) / rs
     parts := [
-        gmlp_part(d, bf, gate, up, dn, p, i * rs, ffn.min((i + 1) * rs), gelu) par
+        gmlp_part(d, bf, gate, up, dn, p, i * rs, ffn.min((i + 1) * rs), gelu, fast) par
         for i in 0..steps
     ]
     pd := if is_q6f(dn) then q6f_join(ffn, parts) else gpack_join(ffn, dn, parts)
@@ -2319,11 +2319,49 @@ fn gk_gelu_run(
     b := s.pack_i8_rows_block(run, agroup(down), gmid(down.fmt), nt)
     GRun(b: b, s: s)
 
-## Rows a task of `gmatvecs_k_runs` takes for `total` rows: `ROWS_STEP`,
-## or half that below 16 of them (a 768-row product had 6 tasks for 4
-## workers). Each row's numbers are the same either way.
+## Rows a task of `gmatvecs_k_runs` takes for `total` rows: about
+## `ROWS_STEP`, or half that below 16 of them (a 768-row product had 6 tasks
+## for 4 workers), in whole rounds of the pool (`gk_rounds`; GPT-2's 2,304
+## q/k/v rows had 18 tasks, 9 chunks for 4 workers, the last round a quarter
+## full). `AIL_LLM_GK_FIT=0` keeps the fixed size. Each row's numbers are the
+## same either way.
 fn gk_step(total int) int
-    if total < 16 * ROWS_STEP then ROWS_STEP / 2 else ROWS_STEP
+    base := if total < 16 * ROWS_STEP then ROWS_STEP / 2 else ROWS_STEP
+    if (env.get("AIL_LLM_GK_FIT") else "") == "0"
+        return base
+    n := gk_rounds((total + base - 1) / base, task.threads())
+    ((total + n - 1) / n + 15) / 16 * 16
+
+## The task count nearest `n` (the larger on a tie) that the pool runs in
+## whole rounds on `th` workers: chunks of equal tasks (four a worker at most,
+## conc.par.17) in a multiple of `th`; `n` itself below `th` or on one worker.
+fn gk_rounds(n int, th int) int
+    if th < 2 or n <= th
+        return n
+    mut d := 0
+    while d < n
+        if gk_whole(n + d, th)
+            return n + d
+        if gk_whole(n - d, th)
+            return n - d
+        d += 1
+    n
+
+## Whether `n` tasks make chunks of equal size in whole rounds of `th` workers
+## (`par_chunks`: at most `4 * th` chunks of `ceil(n / chunks)` tasks).
+fn gk_whole(n int, th int) bool
+    c0 := n.min(4 * th)
+    size := (n + c0 - 1) / c0
+    c := (n + size - 1) / size
+    c * size == n and c % th == 0
+
+@test fn gk_rounds_whole()
+    assert_eq(gk_rounds(18, 4), 16)
+    assert_eq(gk_rounds(24, 4), 24)
+    assert_eq(gk_rounds(11, 4), 12)
+    assert_eq(gk_rounds(3, 4), 3)
+    assert_eq(gk_rounds(18, 1), 18)
+    assert_eq(gk_rounds(36, 4), 36)
 
 ## `gstack_ki` of rows `a` to `b - 1` for each pass of `ps` (its blocks,
 ## `gi` as `gstack_ki`'s), one list a pass.
@@ -3157,7 +3195,7 @@ fn test_kblocks(fmt int, n int, seed int) bytes
                 assert(gmlp_ok(g, u, dn))
                 gu := matvecs(d, [g, u], bf, h)
                 a := gu[0].silu_mul(gu[1], 0, ffn)
-                assert_eq(gmlp(d, bf, g, u, dn, h, false), matvec(d, dn, bf, a))
+                assert_eq(gmlp(d, bf, g, u, dn, h, false, false), matvec(d, dn, bf, a))
                 # Mixed formats in one product: each matrix as alone.
                 v := test_glin(at, cols, ffn, dfmt, mode, t)
                 w := test_glin(at4 + d4.len(), cols, ffn, FMT_Q6_K, mode, t)

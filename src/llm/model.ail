@@ -442,6 +442,9 @@ pub struct Cache
     ## States kept across passes at fewer positions, further apart the further
     ## back (`ssm_mark`).
     ss_marks List[SsmSnap] = []
+    ## The bytes `ss_marks` may hold (`ssm_mark_count`): -1 for
+    ## `ssm_mark_mb`, 0 for no marks (`ssm_no_marks`).
+    ss_cap int = -1
     ## RWKV's recurrent state (rwkv.ail) after each of the last few
     ## positions: `rwkv[i]` after `rwkv_at + i` tokens; empty otherwise.
     rwkv List[ref RwkvState] = []
@@ -479,6 +482,7 @@ pub fn new_cache(m Model) Cache
         q6f: m.q6_fast,
         sb: q6sb_model(m),
         ss: ssm_states(m),
+        ss_cap: ssm_mark_cap(m),
         conv: conv_lists(m),
         conv_w: conv_row(m),
         gdn: gdn_states(m),
@@ -1419,7 +1423,7 @@ fn mlp_part(m Model, l Layer, p Packed, xs List[float], r0 int, r1 int) MlpPart
 ## is computed by the same expression as there, so the bits are the same.
 fn mlp_fused(m Model, l Layer, h2 List[float]) List[float]
     if l.gate.fmt != FMT_MLX
-        return gmlp(m.d, m.bf, l.gate, l.up, l.down, h2, m.cfg.act == ACT_GELU_TANH)
+        return gmlp(m.d, m.bf, l.gate, l.up, l.down, h2, m.cfg.act == ACT_GELU_TANH, m.cfg.act8)
     g0 := l.gate
     dn := l.down
     xs := group_sums(h2, g0.group)
@@ -1667,7 +1671,7 @@ pub fn arch_glue(m Model) bool
     f := if m.layers[0].gated then m.layers[0].gate.fmt else m.layers[0].up.fmt
     (glue_wide(m) or not glue_ln_kind(m))
         and arch_tm(m, true)
-        and (f == FMT_Q4_K or f == FMT_Q5_K or f == FMT_Q6_K or f == FMT_Q8_0 or f == FMT_Q5_0)
+        and (f == FMT_Q4_K or f == FMT_Q5_K or f == FMT_Q6_K or f == FMT_Q8_0 or f == FMT_Q5_0 or f == FMT_TQ2_0)
         and not step_only(m)
         and m.g4 == none
         and m.g3n == none
@@ -1707,7 +1711,7 @@ fn arch_tm(m Model, tm bool) bool
         and (tm or l.qn.is_empty())
         and (tm or l.post1.is_empty())
         and (tm or m.inv_swa.is_empty())
-        and not m.layers.any(|ly| has_moe(ly) or has_mla(ly) or is_rec(ly) or ly.qgate or has_vheads(ly) or ly.up.rows != c.ffn or has_sub(ly) or ly.loop_norm or not ly.xielu.is_empty() or has_ssm(ly))
+        and not m.layers.any(|ly| has_moe(ly) or has_mla(ly) or is_rec(ly) or ly.qgate or has_vheads(ly) or ly.up.rows != c.ffn or (not tm and has_sub(ly)) or ly.loop_norm or not ly.xielu.is_empty() or has_ssm(ly))
         and (tm or not c.norm_ln)
         and not c.parallel
         and c.alibi == 0.0
@@ -2181,9 +2185,12 @@ fn gelu_into(mut ys List[float], u List[float], a int)
         ys[i] = 0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh())
 
 ## `act_mul`'s GeGLU of `g` and `u`'s first `n` numbers (`geglu_into`).
-fn geglu_n(g List[float], u List[float], n int) List[float]
+fn geglu_n(g List[float], u List[float], n int, fast bool) List[float]
     mut ys := [0.0 for _i in 0..n]
-    geglu_into(mut ys, g, u, 0)
+    if fast
+        geglu_fast_into(mut ys, g, u, 0)
+    else
+        geglu_into(mut ys, g, u, 0)
     ys
 
 ## `ys[i] = gelu_tanh(g[a + i]) * u[a + i]`, in lanes like `gelu_into`.
@@ -2341,13 +2348,22 @@ fn post_norm_in(m Model, mut o List[float], w List[float])
     if rs != 1.0
         o = [v * rs for v in o]
 
-## `post_norm_in` of each token's list (`post_norm` of each copied it, even
-## with nothing to do).
+## `post_norm_in` of each token's list, a token a task (`post_norm` of each
+## copied it, even with nothing to do).
 fn post_norms(m Model, mut ys List[List[float]], w List[float])
     if w.is_empty() and m.cfg.residual_scale == 1.0
         return
-    for t in 0..ys.len()
-        post_norm_in(m, mut ys[t], w)
+    ys = [post_norm_of(m, ys[t], w) par for t in 0..ys.len()]
+
+## `post_norm_in` as a new list (`post_norms`' tasks).
+fn post_norm_of(m Model, o List[float], w List[float]) List[float]
+    rs := m.cfg.residual_scale
+    if w.is_empty()
+        return [v * rs for v in o]
+    n := rms(o[..m.cfg.dim], w, m.cfg.eps)
+    if rs == 1.0
+        return n
+    [v * rs for v in n]
 
 ## `pre_norm` of each token of a pass, each on its task (the numbers of one
 ## by one).
