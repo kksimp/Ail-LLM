@@ -332,16 +332,16 @@ pub fn gdn_reach(c Cache, n int) int
 ## one go (`gdn_drop`).
 fn gdn_keep(st ref GdnState, s List[List[float]], pos int, tl int)
     st.ck.push(s)
-    gdn_kept(st, pos, tl, true)
+    gdn_kept(st, pos, tl, true, [], 0)
 
 ## `gdn_keep` once the copy (or, where `real` is false, an empty stand-in
 ## that the thinning drops before anything reads it: `gdn_run`) is on
-## `st.ck`.
-fn gdn_kept(st ref GdnState, pos int, tl int, real bool)
+## `st.ck`. The positions past the history (`gdn_hend`) are `qkv`'s from
+## `t0` (`gdn_run`'s run, not yet on the history).
+fn gdn_kept(st ref GdnState, pos int, tl int, real bool, qkv List[List[float]], t0 int)
     st.tl = tl
-    a := (pos - tl - st.h0).max(0) * st.w
     st.ckp.push(pos)
-    st.ckt.push(if real then st.hist[a..(pos - st.h0) * st.w] else [])
+    st.ckt.push(if real then gdn_inputs(st, qkv, t0, (pos - tl).max(st.h0), pos) else [])
     mut drop := List[int]()
     mut last := -2
     for i in 0..st.ckp.len()
@@ -357,21 +357,43 @@ fn gdn_kept(st ref GdnState, pos int, tl int, real bool)
         _p := st.ckp.remove_at(drop[j])
         _t := st.ckt.remove_at(drop[j])
     if st.ckp.len() >= 2
-        gdn_drop(st, st.ckp[st.ckp.len() - 2] - tl)
+        gdn_drop(st, st.ckp[st.ckp.len() - 2] - tl, qkv, t0)
+
+## The end of the positions on the history of `st`.
+fn gdn_hend(st ref GdnState) int
+    st.h0 + st.hist.len() / st.w
+
+## The inputs of positions `r0` to `r1 - 1`: the history's, then past its
+## end `qkv`'s from `t0` (`gdn_kept`); the numbers a slice of the whole
+## history would hold.
+fn gdn_inputs(st ref GdnState, qkv List[List[float]], t0 int, r0 int, r1 int) List[float]
+    he := gdn_hend(st)
+    if r1 <= he
+        return st.hist[(r0 - st.h0) * st.w..(r1 - st.h0) * st.w]
+    mut out := List[float]()
+    out.reserve((r1 - r0) * st.w)
+    for r in r0..r1
+        if r < he
+            out.extend(st.hist[(r - st.h0) * st.w..(r - st.h0 + 1) * st.w])
+        else
+            out.extend(qkv[r - t0])
+    out
 
 ## Drops the histories before position `p` once at least `GDN_DROP`
 ## positions would go: a cut before them feeds again from a copy
 ## (`gdn_reach`). Each position is `conv` numbers (Qwen3.5 0.8B: about 0.9 MB
 ## a token over its layers).
-fn gdn_drop(st ref GdnState, p int)
+## Positions past the history are `qkv`'s from `t0` (`gdn_kept`): a drop
+## past its end empties it, and they join it from `p` on.
+fn gdn_drop(st ref GdnState, p int, qkv List[List[float]], t0 int)
     if p - st.h0 < GDN_DROP
         return
     # A copy without its inputs (read from a prefix file) takes them first.
     for i in 0..st.ckp.len()
         q := st.ckp[i]
         if st.ckt[i].is_empty() and not st.ck[i].is_empty() and q - st.tl >= st.h0
-            st.ckt[i] = st.hist[(q - st.tl - st.h0) * st.w..(q - st.h0) * st.w]
-    st.hist = st.hist[(p - st.h0) * st.w..]
+            st.ckt[i] = gdn_inputs(st, qkv, t0, q - st.tl, q)
+    st.hist = if p < gdn_hend(st) then st.hist[(p - st.h0) * st.w..] else []
     st.gb = st.gb[(p - st.h0) * st.nv2..]
     st.h0 = p
 
@@ -415,6 +437,59 @@ fn gdn_conv_parts(g Gdn, mut hist List[float], t0 int, nt int) List[List[List[fl
         gdn_conv_run(g, hist, t0, nt, c * w / GDN_PARTS, (c + 1) * w / GDN_PARTS) par
         for c in 0..GDN_PARTS
     ]
+
+## Each of the `nt` positions from `t0` of `gdn_conv_at` from the history
+## `hist`, a task a position: every channel at once, so no parts to join
+## (each channel's taps in the order `gdn_conv_part` adds them).
+fn gdn_conv_rows(g Gdn, mut hist List[float], t0 int, nt int) List[List[float]]
+    w := gdn_conv(g)
+    [gdn_conv_row(g, hist, t0 + t, w) par for t in 0..nt]
+
+## `gdn_conv_rows` of the run `qkv` (the positions after the history
+## `hist`) read where they are: each tap from its position's list, the
+## positions before the run from the history, none before the start.
+fn gdn_conv_run_rows(g Gdn, mut hist List[float], qkv List[List[float]], nt int) List[List[float]]
+    w := gdn_conv(g)
+    hn := hist.len() / w
+    [gdn_conv_run_row(g, hist, hn, qkv, t, w) par for t in 0..nt]
+
+## `gdn_conv_row` of run position `t` (`gdn_conv_run_rows`): the same taps
+## in the same order.
+fn gdn_conv_run_row(g Gdn, hist List[float], hn int, qkv List[List[float]], t int, w int) List[float]
+    k0 := (g.dc - 1 - t - hn).max(0)
+    j0 := t - (g.dc - 1) + k0
+    mut ys := if j0 >= 0 then gdn_tap0(qkv[j0], g.wt, 0, k0 * w, w) else gdn_tap0(
+        hist, g.wt, (hn + j0) * w, k0 * w, w
+    )
+    for k in k0 + 1..g.dc
+        j := t - (g.dc - 1) + k
+        if j >= 0
+            gdn_tap(mut ys, qkv[j], g.wt, 0, k * w)
+        else
+            gdn_tap(mut ys, hist, g.wt, (hn + j) * w, k * w)
+    silus(ys)
+
+## Puts the run's `qkv` (from position `t0`) from position `from` on the
+## history (`gdn_run`).
+fn gdn_join_hist(st ref GdnState, qkv List[List[float]], t0 int, from int)
+    st.hist.reserve((t0 + qkv.len() - from) * st.w)
+    for r in from..t0 + qkv.len()
+        st.hist.extend(qkv[r - t0])
+
+## `gdn_conv_part` of every channel at position `t`: the first tap that
+## reaches makes the list (`0.0 +` it, as the sums start), the rest add on.
+fn gdn_conv_row(g Gdn, hist List[float], t int, w int) List[float]
+    if g.wt.is_empty()
+        return gdn_conv_part(g, hist, t, 0, w)
+    k0 := (g.dc - 1 - t).max(0)
+    mut ys := gdn_tap0(hist, g.wt, (t - (g.dc - 1) + k0) * w, k0 * w, w)
+    for k in k0 + 1..g.dc
+        gdn_tap(mut ys, hist, g.wt, (t - (g.dc - 1) + k) * w, k * w)
+    silus(ys)
+
+## `0.0 + hist[hb + i] * wt[wb + i]` for `n` channels.
+fn gdn_tap0(hist List[float], wt List[float], hb int, wb int, n int) List[float]
+    [0.0 + hist[hb + i] * wt[wb + i] for i in 0..n]
 
 ## Parts `gdn_conv_at` cuts the channels into for the pool.
 GDN_PARTS := 8
@@ -786,13 +861,18 @@ fn gdn_run(
     if nt == 0
         return []
     gbs := [gdn_gb_at(g, ba, al, t) par for t in 0..nt]
-    st.hist.reserve(nt * qkv[0].len())
     st.gb.reserve(nt * gbs[0].len())
     for t in 0..nt
-        st.hist.extend(qkv[t])
         st.gb.extend(gbs[t])
-    parts := gdn_conv_parts(g, mut st.hist, t0 - st.h0, nt)
-    mut cs := [gdn_join(parts, t) par for t in 0..nt]
+    # The convolutions read the run's `qkv` where they are and the history
+    # before it; the inputs join the history after the copies, from where
+    # the drops leave it (`gdn_kept`), so the positions they drop are never
+    # copied.
+    if g.wt.is_empty()
+        gdn_join_hist(st, qkv, t0, t0)
+    mut cs := if g.wt.is_empty() then gdn_conv_rows(g, mut st.hist, t0 - st.h0, nt) else gdn_conv_run_rows(
+        g, mut st.hist, qkv, nt
+    )
     kd := g.nk * g.hk
     if gdn_rda(g)
         for t in 0..nt
@@ -800,8 +880,8 @@ fn gdn_run(
     scale := 1.0 / g.hv.to_float().sqrt()
     ng := gdn_gates(g)
     kda := g.kda != none
-    qs := [gdn_l2s(g, cs[t], 0, eps) par for t in 0..nt]
-    ks := [gdn_l2s(g, cs[t], kd, eps) par for t in 0..nt]
+    qs := [gdn_l2s_at(g, cs[t], 0, eps) par for t in 0..nt]
+    ks := [gdn_l2s_at(g, cs[t], kd, eps) par for t in 0..nt]
     ges := [exps(gbs[t], ng) par for t in 0..nt]
     # The copies the run makes: after the positions `GDN_CK` divides past
     # every copy kept (`gdn_copy_due`).
@@ -835,9 +915,10 @@ fn gdn_run(
             k += 1
         else
             st.ck.push([])
-        gdn_kept(st, t0 + cks[i] + 1, g.dc - 1, live[i])
+        gdn_kept(st, t0 + cks[i] + 1, g.dc - 1, live[i], qkv, t0)
+    gdn_join_hist(st, qkv, t0, gdn_hend(st))
     st.n = t0 + nt
-    [gdn_gate_out(g, gdn_join(os, t), z[t], eps) par for t in 0..nt]
+    [gdn_gate_tok(g, os, t, z[t], eps) par for t in 0..nt]
 
 ## Token `t`'s `gdn_gb` from its `ba` (with its `al` after it where the
 ## rates come apart).
@@ -882,10 +963,41 @@ fn gdn_join(parts List[List[List[float]]], t int) List[float]
         c.extend(pt[t])
     c
 
-## Each key head's `hk` channels of `c` from `o`, normed (`l2n`).
-fn gdn_l2s(g Gdn, c List[float], o int, eps float) List[List[float]]
+## `gdn_l2s` read in place: each key head's `l2n` of `c` from `o`, no
+## slices.
+fn gdn_l2s_at(g Gdn, c List[float], o int, eps float) List[List[float]]
     le := if g.l2 > 0.0 then g.l2 else eps
-    [l2n(c[o + h * g.hk..o + (h + 1) * g.hk], le) for h in 0..g.nk]
+    [l2n_at(c, o + h * g.hk, g.hk, le) for h in 0..g.nk]
+
+## `l2n` of `x[o..o + n]`, the same operations in the same order.
+fn l2n_at(x List[float], o int, n int, eps float) List[float]
+    nf := n.to_float()
+    mut ss := 0.0
+    for i in o..o + n
+        ss += x[i] * x[i]
+    k := 1.0 / (ss / nf + eps / nf).sqrt() * (1.0 / nf.sqrt())
+    [x[o + i] * k for i in 0..n]
+
+## Token `t`'s `gdn_gate_out` from the heads' outputs `os` (a list a head,
+## a list a token), no joined list: each head's `rms` and `silu_gate` in one
+## comprehension, each number's operations as there.
+fn gdn_gate_tok(g Gdn, os List[List[List[float]]], t int, z List[float], eps float) List[float]
+    if g.kda != none or g.sig or g.norm.len() != g.hv
+        return gdn_gate_out(g, gdn_join(os, t), z, eps)
+    mut out := List[float]()
+    out.reserve(g.nv * g.hv)
+    for h in 0..g.nv
+        out.extend(gdn_gate_head(os[h][t], g.norm, z, h * g.hv, eps))
+    out
+
+## One head of `gdn_gate_tok`: `silu1(z[zo + i]) * (x[i] * k * w[i])`, `k`
+## the head's `rms` factor.
+fn gdn_gate_head(x List[float], w List[float], z List[float], zo int, eps float) List[float]
+    mut ss := 0.0
+    for v in x
+        ss += v * v
+    k := 1.0 / (ss / x.len().to_float() + eps).sqrt()
+    [z[zo + i] / (1.0 + (-z[zo + i]).exp()) * (x[i] * k * w[i]) for i in 0..x.len()]
 
 ## `exp` of each of the first `n` of `x`.
 fn exps(x List[float], n int) List[float]
