@@ -454,10 +454,11 @@ fn rwkv_run(m Model, r Rwkv, mut c Cache, toks List[int], long bool) List[List[f
         att0 := prev.layers[li].att
         ffn0 := prev.layers[li].ffn
         xa := [rwkv_norm(r, xs[t], l.ln1, l.ln1b, eps) par for t in 0..nt]
-        pa := [if t == 0 then att0 else xa[t - 1] for t in 0..nt]
         # Bound as they come back: each token's wkv matrices not copied.
-        mut outs, mut ss, s1, vn := time_mix(m, r, l, xa, pa, vf, li, prev, keep)
-        vf = vn
+        mut outs, mut ss, s1, vn := time_mix(m, r, l, xa, att0, vf, li, prev, keep)
+        # The first layer's values (`time_mix` gives them once).
+        if vf.is_empty()
+            vf = vn
         xs = res_sums(xs, outs, dim)
         xf := [rwkv_norm(r, xs[t], l.ln2, l.ln2b, eps) par for t in 0..nt]
         if r.mlp
@@ -471,21 +472,29 @@ fn rwkv_run(m Model, r Rwkv, mut c Cache, toks List[int], long bool) List[List[f
                 [],
                 [],
             ).0[0]
+        elif r.v7
+            # Each token's shift and squared ReLU on its task (`shift_row`,
+            # `rwkv_relu_sq`): the numbers of the plain loops, no list of copies of
+            # the previous tokens' rows.
+            # Several tokens call `mk` as `rprods` does, without the list
+            # literal (`[xk]` copies every token's row).
+            xk := shifted_rows(xf, ffn0, l.c_lerp_k, 0)
+            if nt == 1
+                ks := rprods(m, [l.c_k], [xk], [], []).0[0]
+                outs = rprods(m, [l.c_v], [[rwkv_relu_sq(ks[0])]], [], []).0[0]
+            else
+                ks := mk(m, l.c_k, xk)
+                outs = mk(m, l.c_v, [rwkv_relu_sq(ks[t]) par for t in 0..nt])
         else
             pf := [if t == 0 then ffn0 else xf[t - 1] for t in 0..nt]
             sx := [[pf[t][i] - xf[t][i] for i in 0..dim] for t in 0..nt]
             xk := [[xf[t][i] + sx[t][i] * l.c_lerp_k[i] for i in 0..dim] for t in 0..nt]
-            if r.v7
-                ks := rprods(m, [l.c_k], [xk], [], []).0[0]
-                kc := [[v.max(0.0) * v.max(0.0) for v in y] for y in ks]
-                outs = rprods(m, [l.c_v], [kc], [], []).0[0]
-            else
-                xr := [[xf[t][i] + sx[t][i] * l.c_lerp_r[i] for i in 0..dim] for t in 0..nt]
-                kr := rprods(m, [l.c_k, l.c_r], [xk, xr], [], []).0
-                kc := [[v.max(0.0) * v.max(0.0) for v in y] for y in kr[0]]
-                vv := rprods(m, [l.c_v], [kc], [], []).0[0]
-                rr := kr[1]
-                outs = [[sigmoid(rr[t][i]) * vv[t][i] for i in 0..dim] for t in 0..nt]
+            xr := [[xf[t][i] + sx[t][i] * l.c_lerp_r[i] for i in 0..dim] for t in 0..nt]
+            kr := rprods(m, [l.c_k, l.c_r], [xk, xr], [], []).0
+            kc := [[v.max(0.0) * v.max(0.0) for v in y] for y in kr[0]]
+            vv := rprods(m, [l.c_v], [kc], [], []).0[0]
+            rr := kr[1]
+            outs = [[sigmoid(rr[t][i]) * vv[t][i] for i in 0..dim] for t in 0..nt]
         xs = res_sums(xs, outs, dim)
         if r.rescale > 0 and (li + 1) % r.rescale == 0
             xs = [[v * 0.5 for v in x] for x in xs]
@@ -549,17 +558,26 @@ fn mk(m Model, q QLin, xs List[List[float]]) List[List[float]]
 ## `lerp` holds (`dim` numbers each), token by token.
 fn shifted(
     xa List[List[float]],
-    pa List[List[float]],
+    att0 List[float],
     lerp List[float],
     dim int,
 ) List[List[List[float]]]
-    [
-        [
-            [xa[t][i] + (pa[t][i] - xa[t][i]) * lerp[j * dim + i] for i in 0..dim]
-            for t in 0..xa.len()
-        ]
-        for j in 0..lerp.len() / dim
-    ]
+    [shifted_rows(xa, att0, lerp, j * dim) for j in 0..lerp.len() / dim]
+
+## One mix of `shifted` (`lerp` from `o`): token `t`'s row from `xa[t]` and the
+## row before it (`p0` for the first), several tokens on the pool.
+fn shifted_rows(xa List[List[float]], p0 List[float], lerp List[float], o int) List[List[float]]
+    if xa.len() == 1
+        return [shift_row(xa[0], p0, lerp, o)]
+    [if t == 0 then shift_row(xa[0], p0, lerp, o) else shift_row(xa[t], xa[t - 1], lerp, o) par for t in 0..xa.len()]
+
+## `x + (p - x) * lerp[o..]`, element by element.
+fn shift_row(x List[float], p List[float], lerp List[float], o int) List[float]
+    [x[i] + (p[i] - x[i]) * lerp[o + i] for i in 0..x.len()]
+
+## RWKV's squared ReLU of each of `y`.
+fn rwkv_relu_sq(y List[float]) List[float]
+    [y[i].max(0.0) * y[i].max(0.0) for i in 0..y.len()]
 
 ## A LoRA's small product (`time_mix_w1` and the like): its rows one after
 ## the other on this task, the numbers `dq_matvec` gives (a parallel region
@@ -635,7 +653,7 @@ fn time_mix7(
     r Rwkv,
     l RwkvLayer,
     xa List[List[float]],
-    pa List[List[float]],
+    att0 List[float],
     vf List[List[float]],
     li int,
     prev ref RwkvState,
@@ -645,7 +663,7 @@ fn time_mix7(
     nt := xa.len()
     n := r.hs
     # Six mixes (r, w, k, v, a, g), five without the gate's LoRA.
-    xs := shifted(xa, pa, l.lerp, dim)
+    xs := shifted(xa, att0, l.lerp, dim)
     has_v := not vf.is_empty()
     # Several tokens: each token's elementwise steps on its task (the same
     # numbers as one by one).
@@ -699,7 +717,6 @@ fn time_mix7(
             hv = h2[2]
         if l.has_g
             hg2 = h2[h2.len() - 1]
-    first := if has_v then vf else vq
     mut ins := List[float]()
     mut ws := List[List[float]]()
     mut aas := List[List[float]]()
@@ -767,9 +784,17 @@ fn time_mix7(
     mut ys := List[List[float]]()
     if pt
         ys = [tm7_y(r, l, wy[t], rq[t], vs[t], ks[t], hg2, t) par for t in 0..nt]
-        return (mk(m, l.o, ys), ss, s1, first)
+        o := mk(m, l.o, ys)
+        # The first layer's values once (`vf` stays with the caller: an
+        # `if` value of the two would copy every token's row).
+        if has_v
+            return (o, ss, s1, [])
+        return (o, ss, s1, vq)
     ys.push(tm7_y(r, l, wy[0], rq[0], vs[0], ks[0], hg2, 0))
-    (rprods(m, [l.o], [ys], [], []).0[0], ss, s1, first)
+    o := rprods(m, [l.o], [ys], [], []).0[0]
+    if has_v
+        return (o, ss, s1, [])
+    (o, ss, s1, vq)
 
 ## Each token's `tanhs` and `sigmoids` of a run on the pool (`time_mix7`).
 fn tm7_tanhs(h List[List[float]]) List[List[float]]
@@ -876,16 +901,17 @@ fn time_mix(
     r Rwkv,
     l RwkvLayer,
     xa List[List[float]],
-    pa List[List[float]],
+    att0 List[float],
     vf List[List[float]],
     li int,
     prev ref RwkvState,
     keep List[bool],
 )(List[List[float]], List[List[float]], List[ref WkvCols], List[List[float]])
     if r.v7
-        return time_mix7(m, r, l, xa, pa, vf, li, prev, keep)
+        return time_mix7(m, r, l, xa, att0, vf, li, prev, keep)
+    pa := [if t == 0 then att0 else xa[t - 1] for t in 0..xa.len()]
     t6 := time_mix6(m, r, l, xa, pa, wkv_flat(prev.layers[li]), li, prev, keep)
-    (t6.0, t6.1, [], vf)
+    (t6.0, t6.1, [], [])
 
 ## `x` with each head's `n` numbers over their length (ggml's `l2_norm`,
 ## eps 1e-12).
