@@ -39,6 +39,11 @@ With neither `AIL_THREADS` nor `--threads` set, ail-llm caps the pool at the phy
 on a 5900X (12 cores, 24 threads, `--act 8`) 6 to 12 threads decoded 28 tok/s and 24 threads 21.
 `AIL_LLM_PHYSICAL=0` keeps every logical core.
 
+The pool's workers stay with ail-llm's parallel regions for the whole run (AIL `task.hold`,
+conc.par.29): a region needs no queue or wake, and each worker keeps the same rows of every product
+from token to token. 4 cloud vCPUs, `--act 8`, 4 threads: decode 1.5B Q4_K_M 28.2 to 28.65 tok/s,
+1B 34.9 to 35.8 (medians), the same bits. `AIL_HOLD=0` turns it off.
+
 `run.sh` sets `AIL_HUGE_PAGES=1` unless it is already set: AIL then asks Linux for transparent huge
 pages over its heap, which cuts the page faults of a growing heap (prompts of 400 tokens 4-8% faster
 on a 4-core x86-64 box, peak resident size ~3% higher, the same bits). It does nothing on macOS
