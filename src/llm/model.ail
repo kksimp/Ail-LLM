@@ -841,8 +841,14 @@ fn read_config(dir str) Config ! Fail
 ## small vectors (norms, biases). `AIL_LLM_ACCEL=1` picks the float kernels
 ## that a build with `--accel` offloads to the GPU (`./run.sh --accel`).
 pub fn load(dir str) Model ! Fail
+    load_for(dir, false)
+
+## `load` for a run in the 8-bit activation mode when `act8`: a GGUF file's
+## IQ3_S and IQ1_M matrices then widen to Q6_K (`load_gguf`), faster there
+## than AIL's in-place kernels.
+pub fn load_for(dir str, act8 bool) Model ! Fail
     if is_gguf(dir)
-        return load_gguf(dir)
+        return load_gguf(dir, act8)
     cfg := read_config(dir)?
     if cfg.bits != 4 and cfg.bits != 8
         return Fail(msg: "{cfg.bits}-bit weights are not supported (4 or 8)")
@@ -1093,6 +1099,7 @@ pub fn set_act8(mut m Model, on bool)
     m.head.act8 = on
     m.head.sb = on and q6sb_on()
     rwkv_set_act8(mut m, on)
+    metis_set_act8(mut m, on)
     if g0 := m.g4
         mut g := g0
         g.pl_proj.act8 = on
@@ -1347,7 +1354,10 @@ pub fn fit_round(args List[str])
 fn mlp_fusable(m Model, l Layer) bool
     g := l.gate
     dn := l.down
-    if m.cfg.act != ACT_SILU or not l.sub2.is_empty()
+    if not l.sub2.is_empty()
+        return false
+    # GeGLU (`act_mul`'s tanh form) only in the GGUF path (`gmlp`).
+    if m.cfg.act != ACT_SILU and (m.cfg.act != ACT_GELU_TANH or g.fmt == FMT_MLX)
         return false
     if g.fmt != FMT_MLX
         # A GGUF MLP: `gmlp`.
@@ -1395,7 +1405,7 @@ fn mlp_part(m Model, l Layer, p Packed, xs List[float], r0 int, r1 int) MlpPart
 ## is computed by the same expression as there, so the bits are the same.
 fn mlp_fused(m Model, l Layer, h2 List[float]) List[float]
     if l.gate.fmt != FMT_MLX
-        return gmlp(m.d, m.bf, l.gate, l.up, l.down, h2)
+        return gmlp(m.d, m.bf, l.gate, l.up, l.down, h2, m.cfg.act == ACT_GELU_TANH)
     g0 := l.gate
     dn := l.down
     xs := group_sums(h2, g0.group)
@@ -1595,6 +1605,17 @@ fn has_dq(m Model) bool
         |l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down].any(|q| no_kernel(q.fmt)),
     )
 
+## Whether any of `m`'s matrices keeps `m` out of the prompt blocks:
+## `no_kernel` but for the `is_qmoe` formats in the 8-bit mode (`qmoe_blocks`).
+## The embedding is a row lookup, not a product, so it goes by the model's mode.
+fn has_dq_cpu(m Model) bool
+    (no_kernel(m.embed.fmt) and not (is_qmoe(m.embed.fmt) and m.act8)) or no_block(m.head) or m.layers.any(
+        |l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down].any(|q| no_block(q)),
+    )
+
+fn no_block(q QLin) bool
+    no_kernel(q.fmt) and not qmoe_blocks(q)
+
 ## Whether the prompt blocks (prefill.ail) run `m`: the plain decoder, or
 ## one whose only difference is llama.cpp's rotation order, an embedding
 ## scale or both. Other models feed their prompts in passes
@@ -1656,7 +1677,7 @@ fn arch_tm(m Model, tm bool) bool
         and m.pos.is_empty()
         and m.embd_norm.is_empty()
         and m.layers.all(|ly| ly.gated and ly.att_gate.is_empty())
-        and not has_dq(m)
+        and not has_dq_cpu(m)
 
 ## How one layer's attention weighs its keys: the scores are `scale` times
 ## the dot product, then `cap * tanh(s / cap)` where `cap` is not 0, and
@@ -2112,6 +2133,12 @@ fn gelu_into(mut ys List[float], u List[float], a int)
     for i in 0..ys.len()
         x := u[a + i]
         ys[i] = 0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh())
+
+## `act_mul`'s GeGLU of `g` and `u`'s first `n` numbers (`geglu_into`).
+fn geglu_n(g List[float], u List[float], n int) List[float]
+    mut ys := [0.0 for _i in 0..n]
+    geglu_into(mut ys, g, u, 0)
+    ys
 
 ## `ys[i] = gelu_tanh(g[a + i]) * u[a + i]`, in lanes like `gelu_into`.
 fn geglu_into(mut ys List[float], g List[float], u List[float], a int)
@@ -2738,8 +2765,14 @@ fn layer_fwd_multi(
     # Each token's heads made the output projection's input in place: no copy
     # where there is nothing to do (`att_out_in`, `sub_norm_in`), and no
     # binding of `hs` or a slice of it (a copy) for the gate.
+    # Latent heads through `attn_v_b` once for all the tokens (`att_out_k`,
+    # the same numbers), not a token at a time on this thread.
+    vb := nt > 1 and mla_vb(l)
+    if vb
+        atts = att_out_k(m, l, atts)
     for j in 0..nt
-        att_out_in(m, l, mut atts[j])
+        if not vb
+            att_out_in(m, l, mut atts[j])
         sub_norm_in(m, mut atts[j], l.sub1)
     mut om := if l.att_gate.is_empty() then matvecs_k_ns(m.d, [l.o], m.bf, atts, mut ns) else if b
         == 0 then matvecs_k_ns(m.d, [l.o], m.bf, att_gated_k(m, l, hs, atts), mut ns) else matvecs_k_ns(

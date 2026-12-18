@@ -109,9 +109,9 @@ fn glin_t(d bytes, g Gguf, name str, wn str) QLin ! Fail
         aux: [],
         llr: llama_rounding(),
     )
-    # I-quant matrices left (IQ2, and IQ3 or IQ1 ones that did not widen)
-    # keep a Q8_0 copy of their weights (iq2q8.ail).
-    if is_iqc(fmt) and iq2_q8_on() and (nd == 2 or iq_experts_fit(d, g))
+    # IQ4_XS matrices keep a Q8_0 copy of their weights (iqq8.ail); the
+    # other I-quants are read in place (iqk.ail).
+    if is_iqc(fmt) and iq_q8_on() and (nd == 2 or iq_experts_fit(d, g))
         mut o := q
         o.aux = iq_q8_aux(d, q)
         copied_from(d, g, w)
@@ -173,12 +173,10 @@ fn glin_rows(q QLin, dtype str, r0 int, r1 int) QLin
     mut out := q
     out.woff = q.woff + r0 * gguf_nbytes(dtype, q.cols)
     out.rows = r1 - r0
-    if has_iq2_q8(q)
-        rb8 := iq2_q8_row_bytes(q)
-        out.aux = [q.aux[0][r0 * rb8..r1 * rb8]]
-        if q.aux.len() == 2
-            mb := iq_q8_meta_row_bytes(q)
-            out.aux.push(q.aux[1][r0 * mb..r1 * mb])
+    if has_iqc(q)
+        rb8 := iqc_row_bytes(q)
+        mb := iq_q8_meta_row_bytes(q)
+        out.aux = [q.aux[0][r0 * rb8..r1 * rb8], q.aux[1][r0 * mb..r1 * mb]]
     if has_q41(q)
         cb := (q.cols / GBLOCK) * q41_copy_block(q.fmt)
         tb := 4 * (q.cols / GBLOCK)
@@ -716,13 +714,37 @@ fn iq4_nl_as_q8_0(d bytes, t TensorInfo) List[u8]
 ## llama.cpp's `kvalues_iq4nl`: the 16 values an IQ4_NL nibble stands for.
 IQ4_NL_VALUES := [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
 
+## Whether TQ2_0 matrices widen at load (Q4_0, experts Q2_K), and TQ1_0 ones
+## with them, rather than run on `rows_tq2_0` (TQ1_0 rewritten as TQ2_0,
+## `tq1_as_tq2`) (`AIL_LLM_TQ2=widen`: the devices' kernels take the widened
+## forms).
+fn tq2_widen() bool
+    (env.get("AIL_LLM_TQ2") else "") == "widen"
+
 ## The matrices `widen_gguf` may widen (`wide_set` caps the 3-D ones):
-## Q5_0, TQ2_0 and TQ1_0 2-D ones, IQ4_NL ones to Q8_0, and `iq_widens`.
-fn widens(d bytes, t TensorInfo) bool
-    (["Q5_0", "IQ4_NL", "TQ2_0", "TQ1_0"].contains(t.dtype) and t.shape.len() == 2)
-        or (t.dtype == "IQ4_NL" and t.shape.len() == 3)
-        or (t.dtype.starts_with("TQ") and t.shape.len() == 3)
-        or iq_widens(d, t)
+## TQ1_0 ones (2-D to Q4_0, experts to Q2_K), TQ2_0 ones only with
+## `tq2_widen`, and Q5_0 2-D and IQ4_NL
+## ones to Q8_0 in exact mode (where AIL's three-plane Q8_0 one-token kernel
+## decodes about twice as fast as in place) or with `AIL_LLM_WIDEN=1` (the
+## GPU's kernels take them only as Q8_0); with `--act 8` the CPU runs those
+## as they are (AIL's `rows_q5_0` and `rows_iq4_nl`, `qmoe_rows`), and so
+## does exact mode with `AIL_LLM_WIDEN=0`; and `iq_widens` for IQ3_S when `wide_iq` (`--act 8`,
+## where Q6_K prompts are about twice as fast) unless `AIL_LLM_WIDEN=0`, and
+## for any IQ3 or IQ1 with `AIL_LLM_WIDEN=1` (they run on AIL's kernels in
+## place otherwise, iqk.ail).
+fn widens(d bytes, t TensorInfo, wide_iq bool) bool
+    q8 := widen_all() or (not wide_iq and not iq_widen_off())
+    wide := if q8 then ["Q5_0", "IQ4_NL", "TQ1_0"] else ["TQ1_0"]
+    (wide.contains(t.dtype) and t.shape.len() == 2)
+        or (q8 and t.dtype == "IQ4_NL" and t.shape.len() == 3)
+        or (t.dtype == "TQ1_0" and t.shape.len() == 3)
+        or (t.dtype == "TQ2_0" and tq2_widen())
+        or (((wide_iq and t.dtype == "IQ3_S" and not iq_widen_off()) or iq_widen_on()) and iq_widens(d, t))
+
+## Whether `AIL_LLM_WIDEN=1` asks for Q5_0 and IQ4_NL matrices as Q8_0 (for
+## `--gpu-layers` and `--gpu-token`, whose kernels lack those formats).
+fn widen_all() bool
+    (env.get("AIL_LLM_WIDEN") else "") == "1"
 
 ## `ps` as one `bytes`, joined in pairs: about log2 of the count copies of
 ## each byte.
@@ -741,12 +763,12 @@ fn join_pairs(ps List[bytes]) bytes
 ## ones (a mixture's experts: IQ4_NL as Q8_0, IQ3 and IQ1 as Q6_K, ternary
 ## as Q2_K, 1.3 to 4 times their bytes) only while the widened file stays
 ## within `max` bytes (any size when `max` is negative).
-fn wide_set(d bytes, g Gguf, max int) Set[str]
+fn wide_set(d bytes, g Gguf, max int, wide_iq bool) Set[str]
     mut wide := Set[str]()
     mut experts := List[str]()
     for n in g.names
         t := g.tensors[n]
-        if widens(d, t)
+        if widens(d, t, wide_iq)
             if t.shape.len() == 3
                 experts.push(n)
             else
@@ -762,13 +784,13 @@ fn wide_set(d bytes, g Gguf, max int) Set[str]
             wide.add(n)
     wide
 
-## Whether the Q8_0 copies of the 3-D I-quant matrices left in `g` (experts
-## that did not widen, iq2q8.ail) fit beside the file within `widen_max`.
+## Whether the Q8_0 copies of the IQ4_XS experts in `g` (iqq8.ail) fit
+## beside the file within `widen_max`.
 fn iq_experts_fit(d bytes, g Gguf) bool
     mut total := d.len()
     for n in g.names
         t := g.tensors[n]
-        if t.shape.len() == 3 and t.dtype.starts_with("IQ") and t.dtype != "IQ4_NL"
+        if t.shape.len() == 3 and t.dtype == "IQ4_XS"
             total += (t.nbytes / gguf_nbytes(t.dtype, 256)) * 272
     total <= widen_max()
 
@@ -781,8 +803,8 @@ fn widen_max() int
     mib * 1048576
 
 ## The file's bytes and header with the matrices of a format the kernels
-## lack turned into one they have, value for value: each Q5_0 and IQ4_NL
-## matrix as Q8_0, each TQ2_0 or TQ1_0 one as Q4_0 (bitnet.ail; experts as
+## lack turned into one they have, value for value (`widens`): each Q5_0 and
+## IQ4_NL matrix as Q8_0 (with `AIL_LLM_WIDEN=1`), each TQ2_0 or TQ1_0 one as Q4_0 (bitnet.ail; experts as
 ## Q2_K), each IQ3 or IQ1 one as Q6_K (iq.ail, `iq_widens`; experts of these
 ## within `widen_max`, other experts stay as they are: `FMT_Q5_0`,
 ## `FMT_IQ4_NL`), and whether the bytes are a file's mapping. With none, or
@@ -794,9 +816,9 @@ fn widen_max() int
 ## it is a file there instead (`widen_to_file`), written a batch at a time
 ## and mapped, kept for later loads of the same file, and the experts widen
 ## whatever `widen_max` says.
-fn widen_gguf(d bytes, g Gguf, path str)(bytes, Gguf, bool)
+fn widen_gguf(d bytes, g Gguf, path str, wide_iq bool)(bytes, Gguf, bool)
     dir := env.get("AIL_LLM_WIDEN_CACHE") else ""
-    wide := if dir == "" then wide_set(d, g, widen_max()) else wide_set(d, g, -1)
+    wide := if dir == "" then wide_set(d, g, widen_max(), wide_iq) else wide_set(d, g, -1, wide_iq)
     if not widen_pays(g, wide)
         return (d, g, path != "")
     out, total := wide_layout(g, wide)
@@ -806,6 +828,10 @@ fn widen_gguf(d bytes, g Gguf, path str)(bytes, Gguf, bool)
     if dir == "" and path != "" and (env.get("AIL_LLM_WIDEN_MEM") else "") == ""
         if w := widen_to_temp(path, d, g, wide, out, total)
             return (w, out, true)
+    (widen_mem(d, g, wide, out, total), out, false)
+
+## The widened file of `wide_layout`'s `out` and `total` in memory, `WIDEN_BATCH` tensors at a time.
+fn widen_mem(d bytes, g Gguf, wide Set[str], out Gguf, total int) bytes
     order := g.names.sorted(by: |n| g.tensors[n].off)
     mut buf := List[u8]()
     buf.reserve(total)
@@ -815,13 +841,19 @@ fn widen_gguf(d bytes, g Gguf, path str)(bytes, Gguf, bool)
         e := widen_batch_end(g, order, i)
         push_batch(mut buf, d, g, wide, out, order[i..e])
         i = e
-    (bytes.from_list(buf), out, false)
+    bytes.from_list(buf)
+
+## `widen_gguf` in memory of the tensors named in `wide` (tests).
+fn widen_some(d bytes, g Gguf, wide Set[str])(bytes, Gguf)
+    out, total := wide_layout(g, wide)
+    (widen_mem(d, g, wide, out, total), out)
 
 ## The tensors `batch` (in file order) pushed onto `buf` at their places in
 ## `out`: the widened ones (`widen_part`, on the cores) and the others from
 ## the file.
 fn push_batch(mut buf List[u8], d bytes, g Gguf, wide Set[str], out Gguf, batch List[str])
-    parts := [widen_part(d, g.tensors[n], wide.contains(n)) par for n in batch]
+    tw := tq2_widen()
+    parts := [widen_part(d, g.tensors[n], wide.contains(n), tw) par for n in batch]
     for k in 0..batch.len()
         o := out.tensors[batch[k]]
         while buf.len() < o.off
@@ -858,6 +890,8 @@ fn wide_layout(g Gguf, wide Set[str])(Gguf, int)
 
 ## The type a `widens` matrix becomes.
 fn wide_dtype(t TensorInfo) str
+    if t.dtype == "TQ1_0" and not tq2_widen()
+        return "TQ2_0"
     if t.dtype.starts_with("TQ")
         return if t.shape.len() == 3 then "Q2_K" else "Q4_0"
     if IQ_AS_Q6.contains(t.dtype)
@@ -865,14 +899,16 @@ fn wide_dtype(t TensorInfo) str
     "Q8_0"
 
 ## The bytes of `widens` matrix `t` widened (`wide_dtype`): 34 a block of
-## 32 as Q8_0, 144 (8 Q4_0 blocks) or 84 (Q2_K) a ternary 256, 210 a Q6_K
-## 256.
+## 32 as Q8_0, 66 (TQ2_0), 144 (8 Q4_0 blocks) or 84 (Q2_K) a ternary 256,
+## 210 a Q6_K 256.
 fn wide_nbytes(t TensorInfo) int
     if t.dtype == "Q5_0"
         return (t.nbytes / 22) * 34
     if t.dtype == "IQ4_NL"
         return (t.nbytes / 18) * 34
     blocks := t.nbytes / gguf_nbytes(t.dtype, 256)
+    if t.dtype == "TQ1_0" and not tq2_widen()
+        return blocks * 66
     if t.dtype.starts_with("TQ")
         return blocks * (if t.shape.len() == 3 then 84 else 144)
     blocks * 210
@@ -1001,11 +1037,13 @@ fn widen_batch_end(g Gguf, order List[str], i int) int
         e += 1
     e
 
-## Tensor `t` of `d` widened (to Q8_0, or Q4_0 for TQ2_0 and TQ1_0) where `wide`, else nothing (`widen_gguf`
+## Tensor `t` of `d` widened (to Q8_0; TQ1_0 to TQ2_0, or where `tq2w` (`tq2_widen`) both ternary types to Q4_0) where `wide`, else nothing (`widen_gguf`
 ## copies it from the file).
-fn widen_part(d bytes, t TensorInfo, wide bool) bytes
+fn widen_part(d bytes, t TensorInfo, wide bool, tq2w bool) bytes
     if not wide
         return b""
+    if t.dtype == "TQ1_0" and not tq2w
+        return bytes.from_list(tq1_as_tq2(d, t))
     if t.dtype.starts_with("TQ")
         fmt := if t.dtype == "TQ2_0" then FMT_TQ2_0 else FMT_TQ1_0
         if t.shape.len() == 3
@@ -1022,8 +1060,8 @@ fn widen_part(d bytes, t TensorInfo, wide bool) bytes
 pub fn gguf_arch_ok(arch str) bool
     ARCHS.contains(arch) or RWKV_ARCHS.contains(arch)
 
-pub fn load_gguf(path str) Model ! Fail
-    load_gguf_as(path, LOAD_TEXT)
+pub fn load_gguf(path str, wide_iq bool) Model ! Fail
+    load_gguf_as(path, LOAD_TEXT, wide_iq)
 
 ## What `load_gguf_as` loads a file for: text, one token after another
 ## (`ail-llm MODEL PROMPT`), a decision model's backbone (`decision_base`,
@@ -1034,7 +1072,7 @@ pub LOAD_DECIDE := 1
 pub LOAD_DIFFUSE := 2
 
 ## `load_gguf` for `mode` (`LOAD_TEXT` and the others).
-pub fn load_gguf_as(path str, mode int) Model ! Fail
+pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
     d0 := fs.map(path) else return Fail(msg: "cannot map {path}")
     # The whole file is asked for at once (std.fs.42, as llama.cpp's
     # `MADV_WILLNEED`): pages first touched at random, a mixture's experts
@@ -1044,7 +1082,7 @@ pub fn load_gguf_as(path str, mode int) Model ! Fail
     g0 := read_gguf(d0)?
     widen_temp_sweep("{fs.temp_dir()}/ail-llm-wide")
     # `widen_gguf` copies the file where it widens any tensor.
-    d, gw, mapped := widen_gguf(d0, g0, path)
+    d, gw, mapped := widen_gguf(d0, g0, path, wide_iq)
     mut g := gw
     g.d_map = mapped
     mut arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
@@ -1813,7 +1851,7 @@ pub fn load_gguf_as(path str, mode int) Model ! Fail
     ts["a"] = TensorInfo(dtype: "F32", shape: [3], off: 32, nbytes: 3)
     ts["b"] = TensorInfo(dtype: "Q5_0", shape: [1, 32], off: q5at, nbytes: 22)
     g := Gguf(version: 3, meta: Map[str, GVal](), tensors: ts, names: ["b", "a"])
-    w, wg, _ := widen_gguf(d, g, "")
+    w, wg := widen_some(d, g, {"b"})
     assert_eq(w.len(), 64 + 34)
     assert(w[0..32] == d[0..32])
     assert_eq(wg.tensors["a"].off, 32)
