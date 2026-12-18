@@ -826,6 +826,16 @@ group scales joined in integers, one fold a super-block in double, no correction
 `tools/modecheck.py` prompts goes from 0.0010 (max 0.0018) to 0.0126 (max 0.0356); all 12
 outputs stay identical for 8 tokens.
 
+Q8_0, Q4_0, Q5_0, MXFP4 and IQ4_NL products (dense and experts) fold their blocks in single
+precision in this mode, as llama.cpp's CPU products do: AIL's `rows_q8_0_s` and its kin
+(type.bytes.98) add `acc = fma(d, fma(sx, v, cx), acc)`, each rounded once to `f32`, the
+integer sums `v` unchanged. A token alone, in a block and on every machine still gives the
+same bits. `AIL_LLM_Q8F=0` keeps the fold in doubles (the numbers before 2026-12-18); a prefix
+file records which. Cloud x86-64, prompt of 72 tokens, double fold to single fold: Qwen2.5
+0.5B Q8_0 110 → 134 tok/s on 1 thread and 317 → 345 on 4 (llama.cpp `--repack 0`: 92 and
+328); its Q5_0 file 101 → 121 and 320 → 366 (llama.cpp 69 and 257). The logits stay as close
+to the default mode's (mean distance 0.0496 → 0.0471 on the Q8_0 file).
+
 ## 16-bit activations, an opt-in mode (`--act 16`)
 
 `--act 16` rounds each group of 64 inputs of a 4-bit layer to a 16-bit integer by its
