@@ -1506,6 +1506,32 @@ and a load-independent estimate; stderr's `pass sizes:` and `pass costs:` lines 
 passes fed and the costs in use (`k:cost/passes timed in this run`, `t` where still the
 table's). `AIL_LLM_PASS_SCALE=150` (testing only) makes multi-token passes 1.5x dearer.
 
+`./run.sh defaultbench MODEL.gguf [N] [--reps R] [--llama DIR] [-- --act 8]` measures decode as
+it runs by default (drafts on) on four fixed texts (`tools/draftbench/default/`: an edit of
+code, new code, a chat answer, a summary; the chat template written out, so both programs
+read the same ids) against `--no-lookup`, llama.cpp's `llama-completion` and its lookup
+example `llama-lookup` (`--llama` is llama.cpp's `build/bin`; it runs with `--no-repack
+-ngl 0`, `LLAMA_REPACK=1` and `LLAMA_NGL` change that). Greedy, R runs each interleaved,
+the best decode tok/s counts; the drafted and plain runs must give the same ids. Cloud x86
+(4 cores, AVX512-VNNI), `--act 8`, 128 tokens, 2026-12-18:
+
+| model | ail-llm default | `--no-lookup` | llama.cpp | `llama-lookup` |
+|---|---|---|---|---|
+| 1.5B Q4_K_M | 30.0-31.6 | 28.9-30.2 | 19.2-20.4 | 19.8-22.9 |
+| 1.5B Q8_0 | 23.5-25.8 | 23.6-24.6 | 13.9-14.6 | 14.7-20.8 |
+| 1B Q4_K_M | 39.0-46.6 | 39.6-40.2 | 23.8-25.4 | 24.8-29.0 |
+
+Drafts add up to 16% (new code) and lose at most 3% (chat). That box is compute-bound at
+decode (llama.cpp: 6.2, 11.0 and 20.7 tok/s at 1, 2 and 4 threads), so a drafted token
+costs its share of the kernels' integer work: a pass of 2 tokens costs 1.56 steps, 4
+tokens 2.2-2.3, 5 to 8 about 3.2 (the kernels' lanes come in 4, 8 and 16), against
+llama.cpp's own batches of 2, 4 and 8 at 1.25, 1.84 and 2.74 of its slower step. Running a
+pass's packing and output split with fewer parallel regions changed nothing. In the exact
+mode a pass of 2 costs 2 to 3 steps (Q4_K_M) and 4.5 (Q8_0, whose three planes have no
+multi-token kernel), so the timed costs keep drafts to long copies there. A history of
+earlier outputs as reference text, replayed over the 18 draftbench and defaultbench prompts
+with the other 17 outputs, came out level (-4% to +10% a prompt), so it is not kept.
+
 Drafts also come from the output's form ([src/llm/forms.ail](../src/llm/forms.ail)), with
 the same policy and a record and loss budget of their own, and only with drafts on
 (`--no-lookup` turns every source but a caller's `--draft` off):
