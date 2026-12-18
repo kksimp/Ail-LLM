@@ -72,7 +72,7 @@ then the fold of each row in binary64 with the CPU's expression: on the device (
 `std.gpu.decode`) for 4-bit MLX, Q4_0 and Q8_0, and Q4_K, Q5_K and Q2_K with `--act 8`; on the
 CPU from the integer sums read back for the K formats in the exact mode and Q6_K and Q3_K. So
 the hidden states and logits are the CPU's bit for bit, in both activation modes. The ternary
-TQ formats run there too, as the Q4_0 they are widened to at load, IQ3_XXS, IQ3_S, IQ1_S and
+TQ formats run there too with `AIL_LLM_TQ2=widen`, as the Q4_0 they are widened to at load, IQ3_XXS, IQ3_S, IQ1_S and
 IQ1_M as the Q6_K they are widened to with `AIL_LLM_WIDEN=1` (the CPU runs them in place on AIL's I-quant kernels otherwise), and Q5_0 and IQ4_NL as Q8_0 when they are widened at load
 (exact mode, or `AIL_LLM_WIDEN=1`; else they stay on the CPU, which runs them as they are). F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
 this program's own (`FL_MSL`): each row is AIL's `dot` (and `dot_f16_le`), the CPU's product of
@@ -751,6 +751,19 @@ output can leave the default's where two tokens are close. Inside the mode every
 still holds (same bits on every machine, a token alone equals a token in a block, a prefix
 file records the mode); `./run.sh samebits` checks it.
 
+Q5_0, IQ4_NL and IQ4_XS files take the prompt blocks and the fused MLP in this mode too, as
+the K-quants do (their products run on AIL's `rows_q8f` lanes). Cloud x86 (4 threads, 1.5B,
+97-token prompt): IQ4_XS 51 to 83 tok/s, IQ4_NL 53 to 86, Q5_0 56 to 88 with AVX-VNNI (AVX2:
+43 to 59, 44 to 63, 43 to 61). Output is unchanged.
+
+For IQ4_XS the mode rounds each super-block of 256 inputs at one scale instead of groups of
+32, as the K-quants and llama.cpp do, so a super-block is one call of AIL's `rows_iq4_xs_k`
+(the eight blocks' 6-bit scales meet integer sums, one float fold). **This changes `--act 8`
+output for IQ4_XS files**: on the 1.5B the logits sit 0.11 rms from the default mode's
+instead of 0.08, and greedy text can part where two tokens are close. The default mode and
+the other formats are unchanged. Cloud x86, as above: IQ4_XS prompt 86 to 119 tok/s with
+AVX-VNNI (56 to 83 on AVX2), decode 36 to 42 (27 to 34).
+
 Measured with `tools/modecheck.py MODEL_DIR 96 -- --act 8` on the real 1.5B 4-bit model
 (M2, 8 GB; 12 prompts of code and English, greedy, one prompt of 750 tokens):
 
@@ -987,8 +1000,13 @@ weights are read in place from the mapped file. What is there:
   ARM64 (`sdot`); `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so
   the bits are the same either way. Prompt blocks and passes of several tokens go through the
   same calls with the tokens in lanes (the fold in token lanes): Q6_K in both modes, and
-  Q4_K and Q5_K with `--act 8`. One token's Q8_0 rows with `--act 8` go through
-  `rows_q8_0` (the block sums and the fold in one call; same bits).
+  Q4_K and Q5_K with `--act 8`. One token's Q8_0 and Q4_0 rows with `--act 8` go through
+  `rows_q8_0` and `rows_q4_0` (the block sums and the fold in one call, four rows a kernel; same
+  bits). Q4_0 on the cloud box (4 x86 cores), 1.5B: 11.3 -> 31-32 tok/s (llama.cpp 35.6), at one
+  thread 4.4 -> 10.4-10.8 (10.5). Several tokens' Q8_0 and Q4_0 rows with `--act 8` (prompts,
+  drafts) take the same calls with the tokens in lanes (AIL reads the blocks in place, the sums and
+  the fold in one pass; same bits): Q4_0 128-token prompt on the cloud box 15 -> 69-77 tok/s with
+  AVX-VNNI, 38 with AVX2 only (llama.cpp pp128 275); Q8_0 15 -> 71 (298).
   Exact-mode Q4_K blocks keep the block kernels.
   On ARM64 the Q4_K block sums of a prompt block use AIL's two-row `sdot` kernel;
   `AIL_Q4K_MM=1` takes the `smmla` form where the CPU has it (M2 and later), and
@@ -1097,15 +1115,37 @@ scales (`qmoe_rows`): with one plane (`--act 8`) the fused `rows_q5_0` and `rows
 three planes the sums of each plane and the fold in AIL, the terms of the kernels' contract.
 Their several-token form runs AIL's definitions, so a pass's tokens take these one at a time.
 
-Ternary TQ2_0 and TQ1_0 experts (Maple) are widened at load to Q2_K, value for value: each
-block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
+Ternary TQ2_0 matrices and experts (BitNet b1.58, Maple) run in place on AIL's `rows_tq2_0`
+and `sums_tq2_0` (type.bytes.75): a block's sum is the exact `sum((q - 1) * x)` of its 2-bit
+codes against the packed inputs, folded with its half `d` as `qmoe_rows` folds Q5_0's, 66 bytes
+a 256 weights, nothing widened, the file mapped as it is. Several tokens, and the exact mode's
+three planes, are lanes of one call (AIL's lanes kernel decodes a block's codes once for them all).
+On the cloud box (4 x86 cores) against the widening, prompt and decode in tokens/s: BitNet b1.58
+2B `--act 8` 7.3 -> 15.7 and 4.3 -> 9.4-11.0, exact 6.4-6.8 -> 6.8-7.5 and 3.2-4.3 -> 4.5-5.3,
+load 10.7 s -> 0.02 s; OLMoE requantized to TQ2_0 `--act 8` 26.5 -> 37.4 and 11.4 -> 25.9, exact
+14.7 -> 16.1-18.5 and 6.2 -> 8.9-10.4; Maple's preview decodes at 24 tokens/s. The logits differ
+from the widened forms' by float rounding only (the same sums, scaled in another order).
+`AIL_LLM_TQ2=widen` widens them at load as before (Q4_0, experts Q2_K), for the GPU options,
+whose kernels take only the widened forms.
+
+TQ1_0 matrices and experts (five base-3 digits a byte, 54 bytes a 256) are rewritten at load as
+TQ2_0, value for value (`tq1_as_tq2`: each digit becomes its 2-bit code, the block's `d` kept), 66
+bytes a 256 where the Q4_0 they used to widen to took 144, and then run in place as above. BitNet
+b1.58 2B requantized to TQ1_0, on the cloud box (4 x86 cores), prompt and decode in tokens/s
+against the Q4_0 widening: `--act 8` 9.1-9.8 -> 20.3-20.6 and 6.1-6.2 -> 18.0-19.2, exact 6.2-7.0
+-> 8.2-8.6 and 3.5-3.9 -> 6.1, peak memory 3.85 -> 2.48 GB; llama.cpp on the same box: pp64 36,
+tg48 20.5. `tools/check.sh` all match; the tokens equal llama.cpp's.
+
+Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
+value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
 and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
 the TQ weight `d * (q - 1)` exactly and the experts run on the Q2_K kernels, a pass's tokens
 together. That costs 84 bytes a 256 weights (TQ2_0 is 66, TQ1_0 54), so it happens only while
 the widened file stays within `AIL_LLM_WIDEN_MAX` MiB (4096 by default, the load's peak about
 twice that); past it the experts stay dequantized rows, about a hundred times slower. Maple's
 preview file needs `AIL_LLM_WIDEN_MAX=8000`, which fits a 32 GB machine, or the widening cache
-below. The TQ2_0 rows above are the OLMoE file requantized to TQ2_0 (`tools/check.py` all match).
+below. The TQ2_0 rows above are the OLMoE file requantized to TQ2_0, widened (`tools/check.py` all
+match, in place too).
 
 Widening and the load-time copies (Q4_1/Q5_1 as Q4_0/Q5_0, the I-quant Q8_0 copies) go through a
 file in the system's temporary directory (`ail-llm-wide/PID`): written a batch at a time (at most

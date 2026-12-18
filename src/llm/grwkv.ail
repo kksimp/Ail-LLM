@@ -67,17 +67,37 @@ fn rprods(
     ls List[Lora],
     xl List[List[List[float]]],
 )(List[List[List[float]]], List[List[List[float]]])
-    if xq.len() + xl.len() > 0
-        nt := if xq.len() > 0 then xq[0].len() else xl[0].len()
+    rprods_ix(m, qs, xq, [i for i in 0..qs.len()], ls, xl, [i for i in 0..ls.len()])
+
+## `rprods` with matrix `i`'s inputs `xq[qi[i]]` and LoRA `i`'s `xl[li[i]]`:
+## the inputs read where they are, as a list of them (`[xs[0], xs[2]]`)
+## would copy each (own.val.1).
+fn rprods_ix(
+    m Model,
+    qs List[QLin],
+    xq List[List[List[float]]],
+    qi List[int],
+    ls List[Lora],
+    xl List[List[List[float]]],
+    li List[int],
+)(List[List[List[float]]], List[List[List[float]]])
+    if qi.len() + li.len() > 0
+        nt := if qi.len() > 0 then xq[qi[0]].len() else xl[li[0]].len()
         if nt == 1 and (qs.any(|q| q.dv != none) or ls.any(|lo| lo.q.dv != none))
-            ys := rstage(m, qs, [x[0] for x in xq], ls, [x[0] for x in xl])
+            ys := rstage(m, qs, [xq[i][0] for i in qi], ls, [xl[i][0] for i in li])
             return ([[ys[i]] for i in 0..qs.len()], [[ys[qs.len() + i]] for i in 0..ls.len()])
         if nt == 1
-            if ys := rstage_pool(m, qs, [x[0] for x in xq], ls, [x[0] for x in xl])
-                return ([[ys[i]] for i in 0..qs.len()], [[ys[qs.len() + i]] for i in 0..ls.len()])
+            if r := rstage_pool(m, qs, xq, qi, ls, xl, li)
+                return r
     # A LoRA's products token by token, the tokens on the pool (`lmv` runs
     # one on its task): the numbers of each token alone.
-    ([mk(m, qs[i], xq[i]) for i in 0..qs.len()], [lmvs(m, ls[i], xl[i]) for i in 0..ls.len()])
+    ([mk(m, qs[i], xq[qi[i]]) for i in 0..qs.len()], [lmvs(m, ls[i], xl[li[i]]) for i in 0..ls.len()])
+
+## `rprods` of one matrix `q` and its inputs `x`, the products themselves (the
+## result taken out of its list, not copied from it).
+fn rprod1(m Model, q QLin, x List[List[List[float]]]) List[List[float]]
+    mut r := rprods_ix(m, [q], x, [0], [], [], [])
+    r.0.pop() else []
 
 ## Rows of a LoRA's matrix a task of `rstage_pool`.
 LORA_ROWS := 128
@@ -93,10 +113,14 @@ fn lora_pooled(lo Lora) bool
 ## `lmv`'s input for LoRA `lo`: `x` as its product sees it (`llama_in`), as
 ## `lmv` and `dq_matvec` round it.
 fn lora_input(lo Lora, x List[float]) List[float]
+    if lora_rounds(lo) then llama_input(x, lo.q.fmt) else x
+
+## Whether `lora_input` rounds `lo`'s input (else it is the input itself).
+fn lora_rounds(lo Lora) bool
     q := lo.q
     if lo.f.is_empty() and (iq_kernel(q) or has_iqc(q) or has_q41(q))
-        return x
-    if q.llr then llama_input(x, q.fmt) else x
+        return false
+    q.llr
 
 ## Rows `r0` to `r1 - 1` of `lmv(m, lo, x)`, `xr` the input `lora_input` gives:
 ## each row the number `lmv` gives it.
@@ -110,66 +134,102 @@ fn lora_rows(m Model, lo Lora, xr List[float], r0 int, r1 int) List[float]
         return [dq_dot(m.d, q, xr, r) for r in r0..r1]
     dq_rows(m.d, q, xr, r0, r1)
 
-## One token's stage of `rprods` on the CPU in one parallel region: the rows of
+## `lora_rows` of the input `x`, or of `xr` where `lora_input` rounds it (`xr`
+## empty otherwise): both read in place.
+fn lora_rows_of(m Model, lo Lora, xr List[float], x List[float], r0 int, r1 int) List[float]
+    if xr.is_empty() then lora_rows(m, lo, x, r0, r1) else lora_rows(m, lo, xr, r0, r1)
+
+## One token's stage of `rprods_ix` on the CPU in one parallel region: the rows of
 ## the matrices `qs` (each times its own input, as `matvecs_each`) and the
 ## LoRAs' rows (`LORA_ROWS` a task) side by side, so that the LoRAs' small
 ## products no longer run on the main thread while the workers wait. The
-## matrices' results, then the LoRAs'; each number `matvec` or `lmv` gives.
-## None where a matrix or LoRA takes another path.
+## matrices' results, then the LoRAs', each in a list of its one token; each
+## number `matvec` or `lmv` gives. None where a matrix or LoRA takes another
+## path. The inputs are read in place and the results moved out, not copied.
 fn rstage_pool(
     m Model,
     qs List[QLin],
-    xq List[List[float]],
+    xq List[List[List[float]]],
+    qi List[int],
     ls List[Lora],
-    xl List[List[float]],
-) List[List[float]]?
+    xl List[List[List[float]]],
+    li List[int],
+)(List[List[List[float]]], List[List[List[float]]])?
     if qs.any(|q| q.fmt == FMT_MLX or q.accel or is_dq(q.fmt) or q.dv != none)
         return none
     if not ls.all(|lo| lora_pooled(lo))
         return none
-    xr := [lora_input(ls[i], xl[i]) for i in 0..ls.len()]
+    xr := [if lora_rounds(ls[i]) then llama_input(xl[li[i]][0], ls[i].q.fmt) else List[float]() for i in 0..ls.len()]
     # The LoRAs' tasks first: (LoRA, first row).
-    mut li := List[int]()
+    mut lk := List[int]()
     mut lr := List[int]()
     for i in 0..ls.len()
         mut r := 0
         while r < ls[i].q.rows
-            li.push(i)
+            lk.push(i)
             lr.push(r)
             r += LORA_ROWS
-    nl := li.len()
+    nl := lk.len()
     ps := if qs.any(|q| is_q6f(q))
-        [pack(xq[i], qs[i]).pg for i in 0..qs.len()]
+        [pack(xq[qi[i]][0], qs[i]).pg for i in 0..qs.len()]
     else
-        [gpack(xq[i], qs[i]) par for i in 0..qs.len()]
+        [gpack(xq[qi[i]][0], qs[i]) par for i in 0..qs.len()]
     mut total := 0
     for q in qs
         total += q.rows
     rs := if qs.is_empty() then 1 else task_rows(qs[0], total)
     steps := (total + rs - 1) / rs
     parts := [
-        if i < nl then lora_rows(m, ls[li[i]], xr[li[i]], lr[i], ls[li[i]].q.rows.min(lr[i] + LORA_ROWS)) else gstack_rows(
-            m.d,
-            qs,
-            m.bf,
-            (i - nl) * rs,
-            total.min((i - nl + 1) * rs),
-            ps,
-        ) par
+        if i < nl then lora_rows_of(
+            m,
+            ls[lk[i]],
+            xr[lk[i]],
+            xl[li[lk[i]]][0],
+            lr[i],
+            ls[lk[i]].q.rows.min(lr[i] + LORA_ROWS),
+        ) else gstack_rows(m.d, qs, m.bf, (i - nl) * rs, total.min((i - nl + 1) * rs), ps) par
         for i in 0..nl + steps
     ]
-    mut out := List[List[float]]()
-    if not qs.is_empty()
-        out = split_1([parts[i] for i in nl..nl + steps], qs)
+    # Each result pushed as it is made: a list of them, or one taken out of
+    # one, would be a copy.
+    mut oq := List[List[List[float]]]()
+    mut base := 0
+    for q in qs
+        mut w := List[List[float]]()
+        w.push(part_rows_at(parts, nl, rs, base, q.rows, q.bias))
+        oq.push(w)
+        base += q.rows
+    mut ol := List[List[List[float]]]()
     mut i := 0
     for k in 0..ls.len()
         mut y := List[float]()
         y.reserve(ls[k].q.rows)
-        while i < nl and li[i] == k
+        while i < nl and lk[i] == k
             y.extend(parts[i])
             i += 1
-        out.push(y)
-    out
+        mut w := List[List[float]]()
+        w.push(y)
+        ol.push(w)
+    (oq, ol)
+
+## `part_rows` of one token (`split_1`) with the parts from `parts[off]` on.
+fn part_rows_at(parts List[List[float]], off int, rs int, base int, n int, bias List[float]) List[float]
+    mut y := List[float]()
+    y.reserve(n)
+    mut r := base
+    while r < base + n
+        pi := r / rs
+        e := (base + n).min((pi + 1) * rs)
+        mut i := r - pi * rs
+        if bias.is_empty()
+            # A slice extended from is read in place: one block copy.
+            y.extend(parts[off + pi][i..i + e - r])
+        else
+            for k in r - base..e - base
+                y.push(parts[off + pi][i] + bias[k])
+                i += 1
+        r = e
+    y
 
 ## Tokens a task of `lora_h32_runs` takes.
 LORA_H32_TOKS := 16
