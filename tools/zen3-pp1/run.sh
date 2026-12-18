@@ -43,7 +43,7 @@ LB="${LLAMA_BENCH:-}"
 LFLAGS="--repack 0"; [ -n "${LLAMA_BENCH:-}" ] && LFLAGS="--repack 0 -ngl 0 -nopo 1"
 
 find_model() { [ -f "$1" ] && { echo "$1"; return; }; find $HOME/ail-scoreboard/models $HOME /mnt/e/AIL /mnt/e 2>/dev/null -maxdepth 4 -iname "$1" | head -1; }
-MODELS="${MODELS_LIST:-smollm2:*smollm2-1.7b*q4_k_m*.gguf llama32:*llama-3.2-1b*q4_k_m*.gguf}"
+MODELS="${MODELS_LIST:-smollm2:*smollm2-1.7b*q4_k_m*.gguf llama32:*llama-3.2-1b*q4_k_m*.gguf qwen15:qwen2.5-1.5b-instruct-q4_k_m.gguf}"
 
 {
   echo "# Zen 3 prompt at 1 thread, $(hostname), $(date -u +%Y-%m-%dT%H%MZ)"
@@ -54,12 +54,14 @@ MODELS="${MODELS_LIST:-smollm2:*smollm2-1.7b*q4_k_m*.gguf llama32:*llama-3.2-1b*
 pp() { local b=$1 m=$2; shift 2; env "$@" AIL_HUGE_PAGES=1 AIL_THREADS=1 AIL_LLM_IGNORE_EOS=1 "$WORK/ail-llm-$b" "$m" --prompt-file "$PROMPT" -n 1 --act 8 --no-lookup 2>&1 | grep -o "prompt [0-9]* tok in [0-9]* ms ([0-9.]*" | grep -o "([0-9.]*" | tr -d '('; }
 best() { printf "%s\n" "$@" | sort -g | tail -1; }
 r2() { awk -v x="$1" -v y="$2" 'BEGIN{if(y>0) printf "%.2f", x/y}'; }
-FIRSTM=""
+FIRSTM=""; : > "$WORK/types.txt"
 for spec in $MODELS; do
   name=${spec%%:*}; M=$(find_model "${spec#*:}")
   [ -f "$M" ] || { say "no $name model (MODELS_LIST=name:/path ...)"; continue; }
   case "$M" in /mnt/*) cp -n "$M" "$WORK/" && M="$WORK/$(basename "$M")";; esac   # time from ext4, not drvfs
   [ -z "$FIRSTM" ] && FIRSTM="$M"
+  # The file's tensor types (the PC files may not be the cloud's): name, bytes, types by tensor kind.
+  { echo; echo "$name: $(basename "$M") $(stat -c %s "$M") bytes"; python3 -I "$HERE/gguf_types.py" "$M" 2>&1 | sed 's/^/    /'; } >> "$WORK/types.txt"
   NT=$(AIL_THREADS=1 "$WORK/ail-llm-main" "$M" --prompt-file "$PROMPT" -n 1 --act 8 --no-lookup 2>&1 | grep -o "prompt [0-9]* tok" | grep -o "[0-9]*")
   for b in main roll; do AIL_THREADS=4 "$WORK/ail-llm-$b" "$M" --prompt-file "$PROMPT" -n 2 --act 8 --no-lookup --logits "$WORK/lg-$b.bin" >/dev/null 2>>"$LOG"; done
   cmp -s "$WORK/lg-main.bin" "$WORK/lg-roll.bin" && say "$name: same logits" || say "$name: LOGITS DIFFER"
@@ -88,4 +90,5 @@ if [ -n "$PERF" ] && [ -n "$FIRSTM" ]; then
 else
   echo; echo "(no perf here)" >> "$OUT"
 fi
+{ echo; echo "## Tensor types of the files"; echo '```'; cat "$WORK/types.txt" 2>/dev/null; echo '```'; } >> "$OUT"
 echo; cat "$OUT"
