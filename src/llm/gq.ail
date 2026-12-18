@@ -109,13 +109,13 @@ pub fn is_dq(fmt int) bool
 
 ## Whether `fmt` is a 32-weight block format that AIL's row kernels take
 ## (`rows_q5_0`, `rows_mxfp4`: type.bytes.61; `rows_iq4_nl`, `rows_iq4_xs`:
-## type.bytes.69): each weight a small integer times the block's scale, so a
+## type.bytes.69; `rows_tq2_0`: type.bytes.75, 256 ternary weights a block): each weight a small integer times the block's scale, so a
 ## row is the integer sums of the 8-bit inputs folded with the scales, as
 ## Q4_0's (`qmoe_rows`, `qmoe_call`), several tokens in the lanes of one call
 ## (`gguf_k`). Only the CPU's passes run them; the block prompts, the
 ## devices and the head picks treat them as `is_dq` (`no_kernel`).
 pub fn is_qmoe(fmt int) bool
-    fmt == FMT_Q5_0 or fmt == FMT_MXFP4 or fmt == FMT_IQ4_NL or fmt == FMT_IQ4_XS
+    fmt == FMT_Q5_0 or fmt == FMT_MXFP4 or fmt == FMT_IQ4_NL or fmt == FMT_IQ4_XS or fmt == FMT_TQ2_0
 
 ## Whether the CPU's prompt blocks and fused MLP (`gmlp`) take `is_qmoe`
 ## matrix `m`: in the 8-bit mode, where their rows are AIL's one-pass `rows_*`
@@ -515,7 +515,7 @@ fn gblock_bytes(fmt int) int
 ## The middle of a block format's weight range, for the 8-bit mode's rounding
 ## correction (`Q_MID`): a Q4_0 weight is -8 to 7 and a Q6_K one -32 to 31.
 fn gmid(fmt int) float
-    if fmt == FMT_Q8_0 or fmt == FMT_MXFP4 or fmt == FMT_IQ4_NL or fmt == FMT_IQ4_XS
+    if fmt == FMT_Q8_0 or fmt == FMT_MXFP4 or fmt == FMT_IQ4_NL or fmt == FMT_IQ4_XS or fmt == FMT_TQ2_0
         return 0.0
     -0.5
 
@@ -915,8 +915,13 @@ fn qmoe_rows(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, 
 ## (`block_i8`) with their scales `sx` and corrections `cx` (empty with
 ## three planes), by the runtime's call of the format.
 fn qmoe_call(mut ys List[float], d bytes, m QLin, xt bytes, sx List[float], cx List[float], a int, b int)
-    nb := m.cols / GBLOCK
     w := m.woff
+    if m.fmt == FMT_TQ2_0
+        # 256 ternary weights a block, the half `d` after its 64 code bytes (type.bytes.75).
+        tb := m.cols / 256
+        ys.rows_tq2_0(d[w..w + m.rows * tb * 66], xt, sx, cx, tb, a, b)
+        return
+    nb := m.cols / GBLOCK
     e := w + m.rows * nb * gblock_bytes(m.fmt)
     if xsk(m)
         ys.rows_iq4_xs_k(d[w..e], xt, sx, [], m.cols / 256, a, b)
@@ -969,7 +974,7 @@ fn xsk(m QLin) bool
 fn ggroup(fmt int) int
     if fmt == FMT_Q6_K or fmt == FMT_Q3_K
         return Q6_GROUP
-    if is_kfmt(fmt)
+    if is_kfmt(fmt) or fmt == FMT_TQ2_0
         return Q4K_GROUP
     GBLOCK
 
@@ -2030,9 +2035,10 @@ fn gmatvecs_k_runs(
     mut total := 0
     for m in ms
         total += m.rows
-    steps := (total + ROWS_STEP - 1) / ROWS_STEP
+    rs := gk_step(total)
+    steps := (total + rs - 1) / rs
     parts := [
-        gstack_kp(d, ms, bf, i * ROWS_STEP, total.min((i + 1) * ROWS_STEP), ps, gi) par
+        gstack_kp(d, ms, bf, i * rs, total.min((i + 1) * rs), ps, gi) par
         for i in 0..steps
     ]
     # Each token of every pass on its own task, one parallel loop a matrix:
@@ -2045,6 +2051,7 @@ fn gmatvecs_k_runs(
         outs.push([
             gk_out_p(
                 parts,
+                rs,
                 j / k,
                 at,
                 m.rows,
@@ -2056,6 +2063,12 @@ fn gmatvecs_k_runs(
         ])
         at += m.rows
     outs
+
+## Rows a task of `gmatvecs_k_runs` takes for `total` rows: `ROWS_STEP`,
+## or half that below 16 of them (a 768-row product had 6 tasks for 4
+## workers). Each row's numbers are the same either way.
+fn gk_step(total int) int
+    if total < 16 * ROWS_STEP then ROWS_STEP / 2 else ROWS_STEP
 
 ## `gstack_ki` of rows `a` to `b - 1` for each pass of `ps` (its blocks,
 ## `gi` as `gstack_ki`'s), one list a pass.
@@ -2071,15 +2084,16 @@ fn gstack_kp(
     [gstack_ki(d, ms, bf, a, b, ps[p], gi) for p in 0..ps.len()]
 
 ## `gk_out` of pass `p` of `gmatvecs_k_runs`' parts (`parts[task][p]`).
-fn gk_out_p(parts List[List[List[float]]], p int, at int, rows int, nt int, t int, bias List[float]) List[float]
+fn gk_out_p(parts List[List[List[float]]], rs int, p int, at int, rows int, nt int, t int, bias List[float]) List[float]
     mut y := List[float]()
     y.reserve(rows)
     mut r := at
     while r < at + rows
-        pi := r / ROWS_STEP
-        e := (at + rows).min((pi + 1) * ROWS_STEP)
-        for k in r - pi * ROWS_STEP..e - pi * ROWS_STEP
-            y.push(parts[pi][p][k * nt + t])
+        pi := r / rs
+        e := (at + rows).min((pi + 1) * rs)
+        src := parts[pi][p]
+        for k in r - pi * rs..e - pi * rs
+            y.push(src[k * nt + t])
         r = e
     if bias.len() > 0
         for i in 0..rows
@@ -2096,8 +2110,9 @@ fn gk_out(parts List[List[float]], at int, rows int, nt int, t int, bias List[fl
     while r < at + rows
         pi := r / ROWS_STEP
         e := (at + rows).min((pi + 1) * ROWS_STEP)
+        src := parts[pi]
         for k in r - pi * ROWS_STEP..e - pi * ROWS_STEP
-            y.push(parts[pi][k * nt + t])
+            y.push(src[k * nt + t])
         r = e
     if bias.len() > 0
         for i in 0..rows
