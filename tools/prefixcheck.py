@@ -2,7 +2,7 @@
 # Prefix files (--save-cache, --load-cache) against fresh runs, on any model, recurrent and
 # hybrid families included (their states go into format-2 files, src/llm/kvstate.ail).
 #
-#   ./run.sh prefixcheck MODEL [MODEL...] [--kv f64|f16|i8] [--long]
+#   ./run.sh prefixcheck MODEL [MODEL...] [--kv f64|f16|i8] [--long] [--act8]
 #
 # For each model: a prompt of about 300 tokens (--long: about 700, past RWKV's checkpoint
 # every 256 positions and many of the gated delta net's copies), its first K ids saved to a
@@ -15,9 +15,11 @@
 #      the last SSM_RUN_GAP positions of a long run, which keep no marks), and one at a
 #      third of the file (with --long, before the gated delta nets' kept history: it
 #      feeds again from the start),
-#   4. the whole prompt from the file, one token at a time (--stepwise),
+#   4. the whole prompt from the file, one token at a time (--stepwise), and the prompt
+#      with lookup drafts off (--no-lookup: a pass of drafts gives the same tokens),
 #   5. a `serve` request primed from the file (`--prefix`), then a request that shares
 #      part of it (the engine's reuse), each against a fresh `--ids` run.
+# --act8: every run with --act 8 (the f32 recurrent states, stepped in place).
 # Without MODEL: the tiny samebits model (attention only, format 1).
 import json, os, subprocess, sys, tempfile
 
@@ -54,11 +56,11 @@ def serve_pair(exe, model, kv, kvf, a, b):
     return out
 
 
-def check(exe, model, kv, long_prompt, work):
+def check(exe, model, kv, long_prompt, work, act8=False):
     # The text cut first: the whole file is about 3,000 tokens, which a large model's
     # tokenizing run would hold in memory for nothing.
     text = open(os.path.join(HERE, "trace-prompt.txt")).read()[:4000 if long_prompt else 1800]
-    base = [model, "--kv", kv] if kv else [model]
+    base = ([model, "--kv", kv] if kv else [model]) + (["--act", "8"] if act8 else [])
     prompt = run(exe, [model, text, "-n", "1", "--quiet"])["prompt"][:700 if long_prompt else 300]
     n = len(prompt)
     k = n * 2 // 3
@@ -89,6 +91,8 @@ def check(exe, model, kv, long_prompt, work):
     deep = prompt[:k // 3] + prompt[k + 5:k + 40]
     same("an edit at a third of the file", ids_run(deep, ["--load-cache", kvf], "h"), ids_run(deep, tag="hf"))
     same("whole prompt from the file, --stepwise", ids_run(prompt, ["--load-cache", kvf, "--stepwise"], "d"), fresh)
+    # Drafts never change the output: a pass of several decoded tokens keeps each one's state.
+    same("lookup drafts off", ids_run(prompt, ["--no-lookup"], "n"), fresh)
     if os.environ.get("PREFIXCHECK_SERVE", "1") != "0":
         part = prompt[:k + 20] + prompt[5:40]
         sv = serve_pair(exe, model, base[1:], kvf, prompt, part)
@@ -110,7 +114,7 @@ def check(exe, model, kv, long_prompt, work):
 def main():
     exe = sys.argv[1]
     args = sys.argv[2:]
-    kv, long_prompt, models = None, False, []
+    kv, long_prompt, act8, models = None, False, False, []
     i = 0
     while i < len(args):
         if args[i] == "--kv":
@@ -119,6 +123,8 @@ def main():
             continue
         if args[i] == "--long":
             long_prompt = True
+        elif args[i] == "--act8":
+            act8 = True
         else:
             models.append(args[i])
         i += 1
@@ -129,7 +135,7 @@ def main():
         g["tiny_model"](models[0])
     ok = True
     for m in models:
-        ok = check(exe, m, kv, long_prompt, tempfile.mkdtemp()) and ok
+        ok = check(exe, m, kv, long_prompt, tempfile.mkdtemp(), act8) and ok
     print("prefixcheck: " + ("all same" if ok else "FAILED")
           + " (this binary against itself; compare --logits with main's build for a change)")
     sys.exit(0 if ok else 1)
