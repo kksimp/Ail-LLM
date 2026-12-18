@@ -751,6 +751,19 @@ output can leave the default's where two tokens are close. Inside the mode every
 still holds (same bits on every machine, a token alone equals a token in a block, a prefix
 file records the mode); `./run.sh samebits` checks it.
 
+Q5_0, IQ4_NL and IQ4_XS files take the prompt blocks and the fused MLP in this mode too, as
+the K-quants do (their products run on AIL's `rows_q8f` lanes). Cloud x86 (4 threads, 1.5B,
+97-token prompt): IQ4_XS 51 to 83 tok/s, IQ4_NL 53 to 86, Q5_0 56 to 88 with AVX-VNNI (AVX2:
+43 to 59, 44 to 63, 43 to 61). Output is unchanged.
+
+For IQ4_XS the mode rounds each super-block of 256 inputs at one scale instead of groups of
+32, as the K-quants and llama.cpp do, so a super-block is one call of AIL's `rows_iq4_xs_k`
+(the eight blocks' 6-bit scales meet integer sums, one float fold). **This changes `--act 8`
+output for IQ4_XS files**: on the 1.5B the logits sit 0.11 rms from the default mode's
+instead of 0.08, and greedy text can part where two tokens are close. The default mode and
+the other formats are unchanged. Cloud x86, as above: IQ4_XS prompt 86 to 119 tok/s with
+AVX-VNNI (56 to 83 on AVX2), decode 36 to 42 (27 to 34).
+
 Measured with `tools/modecheck.py MODEL_DIR 96 -- --act 8` on the real 1.5B 4-bit model
 (M2, 8 GB; 12 prompts of code and English, greedy, one prompt of 750 tokens):
 
@@ -987,8 +1000,13 @@ weights are read in place from the mapped file. What is there:
   ARM64 (`sdot`); `AIL_ROWS4=0` turns them off. The terms and their order are the loop's, so
   the bits are the same either way. Prompt blocks and passes of several tokens go through the
   same calls with the tokens in lanes (the fold in token lanes): Q6_K in both modes, and
-  Q4_K and Q5_K with `--act 8`. One token's Q8_0 rows with `--act 8` go through
-  `rows_q8_0` (the block sums and the fold in one call; same bits).
+  Q4_K and Q5_K with `--act 8`. One token's Q8_0 and Q4_0 rows with `--act 8` go through
+  `rows_q8_0` and `rows_q4_0` (the block sums and the fold in one call, four rows a kernel; same
+  bits). Q4_0 on the cloud box (4 x86 cores), 1.5B: 11.3 -> 31-32 tok/s (llama.cpp 35.6), at one
+  thread 4.4 -> 10.4-10.8 (10.5). Several tokens' Q8_0 and Q4_0 rows with `--act 8` (prompts,
+  drafts) take the same calls with the tokens in lanes (AIL reads the blocks in place, the sums and
+  the fold in one pass; same bits): Q4_0 128-token prompt on the cloud box 15 -> 69-77 tok/s with
+  AVX-VNNI, 38 with AVX2 only (llama.cpp pp128 275); Q8_0 15 -> 71 (298).
   Exact-mode Q4_K blocks keep the block kernels.
   On ARM64 the Q4_K block sums of a prompt block use AIL's two-row `sdot` kernel;
   `AIL_Q4K_MM=1` takes the `smmla` form where the CPU has it (M2 and later), and
