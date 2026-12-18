@@ -1,16 +1,22 @@
-# K-quant prompt products in runs (AIL `rows_q4_k` past 16 tokens, type.bytes.33): every 16-token run of a packed block
+# K-quant prompt products in runs (AIL `rows_q4_k` and `rows_q6_k_sb` past 16 tokens, type.bytes.33 and .80): every 16-token run of a packed block
 # in one call a row task, so the kernel makes each super-block of its rows once for up to 8 runs, not once a run. Each
 # float is the one its token's run gives alone.
 use std.env
 
-## A packed block's runs joined for one call: the runs' bytes end to end and the scales at `block * nt + token`; empty
-## when the block can't go in one call.
+## A packed block's runs joined in groups of up to `kq_group()` runs, a call each: each group's bytes end to end, its
+## scales at `block * k + token` and its `k` tokens; empty when the block can't go in calls of runs.
 struct GJoin
-    xt bytes
-    sx List[float]
+    xt List[bytes]
+    sx List[List[float]]
+    k List[int]
 
-## Whether `gb` goes to one `rows_q4_k` call: one plane, at least two runs, every run but the last 16 tokens, not
-## turned off (`AIL_LLM_KQ_RUNS=0`).
+## Runs a call (`AIL_LLM_KQ_GROUP`, default 8, the kernels' runs a pass): a group's sums stay in cache.
+fn kq_group() int
+    v := (env.get("AIL_LLM_KQ_GROUP") else "8").to_int() else 8
+    v.max(2)
+
+## Whether `gb` goes in calls of runs: one plane, at least two runs, every run but the last 16 tokens, not turned off
+## (`AIL_LLM_KQ_RUNS=0`).
 fn gjoin_ok(gb GBlock) bool
     nr := gb.runs.len()
     if gb.planes != 1 or nr < 2 or gb.nt > (1 << 20)
@@ -20,36 +26,60 @@ fn gjoin_ok(gb GBlock) bool
             return false
     (env.get("AIL_LLM_KQ_RUNS") else "") != "0"
 
-## `gb` joined for one call (`GJoin`), empty when `gjoin_ok` doesn't hold or no matrix of `ms` is Q4_K.
+## `gb` joined in groups (`GJoin`), empty when `gjoin_ok` doesn't hold or no matrix of `ms` is Q4_K or Q6_K (`q6sb`).
 fn gjoin_of(gb GBlock, ms List[QLin]) GJoin
-    if not ms.any(|m| m.fmt == FMT_Q4_K) or not gjoin_ok(gb)
-        return GJoin(xt: b"", sx: [])
-    nt := gb.nt
+    if not ms.any(|m| m.fmt == FMT_Q4_K or q6sb(m)) or not gjoin_ok(gb)
+        return GJoin(xt: [], sx: [], k: [])
+    nr := gb.runs.len()
+    gs := kq_group()
+    ng := (nr + gs - 1) / gs
+    parts := [gjoin_group(gb, g * gs, nr.min((g + 1) * gs)) par for g in 0..ng]
+    mut xt := List[bytes]()
+    mut sx := List[List[float]]()
+    mut k := List[int]()
+    for p in parts
+        xt.push(p.xt[0])
+        sx.push(p.sx[0])
+        k.push(p.k[0])
+    GJoin(xt: xt, sx: sx, k: k)
+
+## Runs `j0..j1` of `gb` as one group of `GJoin`.
+fn gjoin_group(gb GBlock, j0 int, j1 int) GJoin
     mut n := 0
-    for r in gb.runs
-        n += r.len()
+    mut kt := 0
+    for j in j0..j1
+        n += gb.runs[j].len()
+        kt += gb.n[j]
     mut all := List[u8]()
     all.reserve(n)
-    for r in gb.runs
-        all.push_bytes(r)
+    for j in j0..j1
+        all.push_bytes(gb.runs[j])
     nb := gb.sx[0].len() / gb.n[0]
     mut sx := List[float]()
-    sx.reserve(nb * nt)
+    sx.reserve(nb * kt)
     for b in 0..nb
-        for j in 0..gb.runs.len()
+        for j in j0..j1
             k := gb.n[j]
             s := gb.sx[j]
             for t in 0..k
                 sx.push(s[b * k + t])
-    GJoin(xt: bytes.from_list(all), sx: sx)
+    GJoin(xt: [bytes.from_list(all)], sx: [sx], k: [kt])
 
-## Whether `m`'s rows go through `jn` in one call.
+## Whether `m`'s rows go through `jn` in calls of runs.
 fn gjoin_takes(m QLin, jn GJoin) bool
-    m.fmt == FMT_Q4_K and jn.xt.len() > 0
+    (m.fmt == FMT_Q4_K or q6sb(m)) and jn.xt.len() > 0
 
-## Rows `r0..r1` of the Q4_K `m` against every token of `jn` in one call: `row * nt + token`.
-fn krows_all(mut ys List[float], d bytes, m QLin, r0 int, r1 int, jn GJoin)
+## Rows `r0..r1` of the Q4_K or Q6_K (`q6sb`, AIL `rows_q6_k_sb`, type.bytes.80) `m` against the tokens of group `g` of
+## `jn` in one call, pushed to `ys`: `row * k + token`.
+fn krows_group(mut ys List[float], d bytes, m QLin, r0 int, r1 int, jn GJoin, g int)
     nb := m.cols / 256
     w := m.woff
     e := w + m.rows * nb * kblock_bytes(m.fmt)
-    ys.rows_q4_k(d[w..e], jn.xt, jn.sx, [], nb, r0, r1)
+    if m.fmt == FMT_Q4_K
+        ys.rows_q4_k(d[w..e], jn.xt[g], jn.sx[g], [], nb, r0, r1)
+    else
+        ys.rows_q6_k_sb(d[w..e], jn.xt[g], jn.sx[g], nb, r0, r1)
+
+## The runs in each group of `jn` but the last (`nr` the block's runs).
+fn gjoin_runs(jn GJoin, nr int) int
+    if jn.k.len() <= 1 then nr.max(1) else jn.k[0] / 16
