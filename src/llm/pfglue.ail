@@ -145,6 +145,7 @@ fn glue_rms_part(
     c0 int,
     c1 int,
     m QLin,
+    kb int,
 ) GRun
     n := t1 - t0
     mut flat := List[float]()
@@ -152,8 +153,8 @@ fn glue_rms_part(
     for t in t0..t1
         b := t * dim
         if not mu.is_empty()
-            mean := mu[t]
-            k := ks[t]
+            mean := mu[t - kb]
+            k := ks[t - kb]
             for c in c0..c1
                 flat.push(
                     (x[b + c] - mean) * k * (if w.is_empty() then 1.0 else w[c])
@@ -165,7 +166,7 @@ fn glue_rms_part(
             for c in c0..c1
                 flat.push(x[b + c])
             continue
-        k := ks[t]
+        k := ks[t - kb]
         if nb.is_empty()
             for c in c0..c1
                 flat.push(x[b + c] * k * w[c])
@@ -217,10 +218,59 @@ fn glue_rms_pack(
             glue_at(groups, agroup(m), np, i % np),
             glue_at(groups, agroup(m), np, i % np + 1),
             m,
+            0,
         ) par
         for i in 0..nr * np
     ]
     glue_block(parts, nr, np, nt, dim, m)
+
+## The norm of the block `x` with weights `w` (and bias `nb`) packed for
+## each of `ms`, as `glue_norm_ks`, `glue_norm_means` and `glue_rms_pack`
+## give it: the same bytes and scales. With one part a run (`glue_norm_parts`)
+## each task takes a run of 16 tokens whole, its tokens' norm factors and
+## every packing of it, so the norm is one region with no join; else the
+## factors are a region of their own and the runs are packed in parts.
+fn glue_norm_pack(cfg Config, x List[float], w List[float], nb List[float], dim int, nt int, ms List[QLin]) List[GBlock]
+    nr := (nt + 15) / 16
+    if glue_norm_parts(nr) != 1
+        ks := glue_norm_ks(cfg, x, w, dim, nt)
+        mu := glue_norm_means(cfg, x, dim, nt)
+        return [glue_rms_pack(x, mu, ks, w, nb, dim, nt, m) for m in ms]
+    mut rs := [glue_norm_run(cfg, x, w, nb, dim, j * 16, nt.min(j * 16 + 16), ms) par for j in 0..nr]
+    mut out := List[GBlock]()
+    mut k := ms.len()
+    while k > 0
+        k -= 1
+        mut col := List[GRun]()
+        for j in 0..nr
+            col.push(rs[j].pop() else GRun(b: bytes.from_list([]), s: []))
+        out.push(gblock_join(col, nt, dim, ms[k]))
+    out.reverse()
+    out
+
+## Tokens `t0..t1` normed and packed whole for each of `ms` (`glue_rms_part`),
+## their norm factors (`glue_norm_k`) and means computed here.
+fn glue_norm_run(
+    cfg Config,
+    x List[float],
+    w List[float],
+    nb List[float],
+    dim int,
+    t0 int,
+    t1 int,
+    ms List[QLin],
+) List[GRun]
+    ks := if w.is_empty() and not cfg.norm_ln then List[float]() else [glue_norm_k(cfg, x, t, dim) for t in t0..t1]
+    mu := if cfg.norm_ln then [glue_ln_mean(x, t, dim) for t in t0..t1] else List[float]()
+    [glue_rms_part(x, mu, ks, w, nb, dim, t0, t1, 0, dim, m, t0) for m in ms]
+
+## Parts a run takes in `glue_norm_pack`: 1 (a task a run, the norm in the
+## same task), else `AIL_LLM_NORM_PARTS=0`, the factors in a region of their
+## own and `glue_parts` parts a run (timing).
+fn glue_norm_parts(nr int) int
+    if (env.get("AIL_LLM_NORM_PARTS") else "") == "0"
+        return 0
+    1
 
 ## The block of `nr` runs from `parts` (`np` a run, run `j`'s at
 ## `j * np..`): each run's bytes, scales and corrections, part after part.
@@ -635,11 +685,7 @@ fn glue_layer(
     w := qd + 2 * kvd
     mut t0 := time.mono_ns()
     # v may pack apart from q and k (another group: Q6_K beside Q4_K).
-    ks := glue_norm_ks(cfg, x, l.ln1, dim, nt)
-    mu := glue_norm_means(cfg, x, dim, nt)
-    mut gq := [glue_rms_pack(x, mu, ks, l.ln1, l.ln1b, dim, nt, l.q)]
-    if not gsame_pack(l.q, l.v)
-        gq.push(glue_rms_pack(x, mu, ks, l.ln1, l.ln1b, dim, nt, l.v))
+    gq := glue_norm_pack(cfg, x, l.ln1, l.ln1b, dim, nt, if gsame_pack(l.q, l.v) then [l.q] else [l.q, l.v])
     t0 = tmark(mut tm, TM_NORM, t0)
     glue_products(m.d, [l.q, l.k, l.v], gq, [0, 0, gq.len() - 1], mut qkv, w, [0, qd, qd + kvd], false)
     t0 = tmark(mut tm, TM_QKV, t0)
@@ -671,10 +717,9 @@ fn glue_layer(
     go := glue_att_pack(heads, nt, nk, l.o, l.sub1, cfg.eps)
     glue_out(m, l.o, go, l.post1, mut x, nt)
     t0 = tmark(mut tm, TM_O, t0)
-    k2 := glue_norm_ks(cfg, x, l.ln2, dim, nt)
-    mu2 := glue_norm_means(cfg, x, dim, nt)
     fl := glue_ffn_in(l)
-    gg := glue_rms_pack(x, mu2, k2, l.ln2, l.ln2b, dim, nt, fl)
+    mut ggs := glue_norm_pack(cfg, x, l.ln2, l.ln2b, dim, nt, [fl])
+    gg := ggs.pop() else return
     t0 = tmark(mut tm, TM_NORM, t0)
     cuts, pk, tile := glue_ffn_cuts(l, gg)
     parts := [
