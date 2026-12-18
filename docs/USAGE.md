@@ -73,8 +73,8 @@ then the fold of each row in binary64 with the CPU's expression: on the device (
 CPU from the integer sums read back for the K formats in the exact mode and Q6_K and Q3_K. So
 the hidden states and logits are the CPU's bit for bit, in both activation modes. The ternary
 TQ formats run there too, as the Q4_0 they are widened to at load, IQ3_XXS, IQ3_S, IQ1_S and
-IQ1_M as the Q6_K they are widened to with `AIL_LLM_WIDEN=1` (the CPU runs them in place on AIL's I-quant kernels otherwise), and Q5_0 and IQ4_NL as Q8_0 when `AIL_LLM_WIDEN=1`
-widens them at load (else they stay on the CPU, which runs them as they are). F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
+IQ1_M as the Q6_K they are widened to with `AIL_LLM_WIDEN=1` (the CPU runs them in place on AIL's I-quant kernels otherwise), and Q5_0 and IQ4_NL as Q8_0 when they are widened at load
+(exact mode, or `AIL_LLM_WIDEN=1`; else they stay on the CPU, which runs them as they are). F32, F16 and BF16 matrices run there as the file holds them, through a float kernel of
 this program's own (`FL_MSL`): each row is AIL's `dot` (and `dot_f16_le`), the CPU's product of
 those formats, in software binary64 on the device, its 16 partial sums, their halvings and the
 last columns in the CPU's order, each weight widened exactly from its bits. Q4_1, Q5_1 and MXFP4
@@ -1010,13 +1010,15 @@ on weights that are not in cache.
 
 F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q4_1 and Q5_1 matrices run on the Q4_0 and
 Q5_0 kernels from a copy made at load, plus a table of each block's offset (`AIL_LLM_Q41=rows`: dequantized rows). Q5_0,
-IQ4_NL, IQ4_XS and MXFP4 matrices and experts run in place on AIL's row calls (`rows_q5_0`,
+IQ4_NL, IQ4_XS and MXFP4 matrices and experts with `--act 8` (and IQ4_XS and MXFP4 in exact mode) run in place on AIL's row calls (`rows_q5_0`,
 `rows_iq4_nl`, `rows_iq4_xs`, `rows_mxfp4`: `qmoe_rows`), one token alone or a pass's tokens
 in the lanes of one call (kksimp/ail 2587: the rows rewritten as Q8_0 blocks in scratch and
-summed by the Q8_0 lanes kernels), the same floats either way. `AIL_LLM_WIDEN=1` widens Q5_0
-and IQ4_NL matrices to Q8_0 at load instead, value for value (an IQ4_NL nibble indexes
+summed by the Q8_0 lanes kernels), the same floats either way. In exact mode (and with `AIL_LLM_WIDEN=1`) Q5_0
+and IQ4_NL matrices are widened to Q8_0 at load instead, value for value (an IQ4_NL nibble indexes
 `kvalues_iq4nl`, whose values are whole numbers, so a Q8_0 block of the same scale holds it
-exactly), for the GPU options, whose kernels lack those formats. Widening copies the whole
+exactly): AIL's three-plane Q8_0 one-token kernel decodes about twice as fast as the in-place
+rows (cloud x86, 4 threads, 1.5B Q5_0: 16 against 7.4 tok/s), and the GPU options' kernels lack
+those formats. `AIL_LLM_WIDEN=0` keeps them in place in exact mode too (less memory). Widening copies the whole
 file into memory, so it is done only when the matrices to widen hold at least a sixteenth of
 the tensor bytes. The other
 I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
