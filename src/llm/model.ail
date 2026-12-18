@@ -123,6 +123,8 @@ pub struct Config
     ## The 8-bit activation mode (`set_act8`): GELU in its exponential form
     ## (`geglu_fast_into`), whose numbers may part from the exact path's.
     pub act8 bool = false
+    ## SwiGLU in single precision (`act32_mode`, under `--act 8`): `silu_mul_k`.
+    pub act32 bool = false
     ## Without `att32`, the single-precision CPU attention for a query that
     ## attends to more than this many positions (`att32_from`, pfatt.ail); 0
     ## for none.
@@ -1067,6 +1069,7 @@ pub fn set_act8(mut m Model, on bool)
     m.act8 = on
     m.cfg.att32 = att32_mode(on, m.cfg.hd)
     m.cfg.act8 = on
+    m.cfg.act32 = act32_mode(on)
     m.cfg.att32_from = att32_from(on, m.cfg.hd)
     for i in 0..m.layers.len()
         m.layers[i].q.act8 = on
@@ -1334,6 +1337,7 @@ pub fn shape_from_env(mut m Model)
     # The single-precision attention (`AIL_LLM_CPU_ATT`, `att32_mode`, pfatt.ail).
     m.cfg.att32 = att32_mode(m.act8, m.cfg.hd)
     m.cfg.act8 = m.act8
+    m.cfg.act32 = act32_mode(m.act8)
     m.cfg.att32_from = att32_from(m.act8, m.cfg.hd)
     # Each task packing its part for down measured level with packing after
     # the region (4 cores): off unless `AIL_LLM_FUSE_PARTS=1`.
@@ -1400,7 +1404,7 @@ struct MlpPart
 fn mlp_part(m Model, l Layer, p Packed, xs List[float], r0 int, r1 int) MlpPart
     g := stack_rows(m.d, [l.gate], m.bf, r0, r1, p, xs)
     u := stack_rows(m.d, [l.up], m.bf, r0, r1, p, xs)
-    a := g.silu_mul(u, 0, r1 - r0)
+    a := silu_mul_k(g, u, 0, r1 - r0, m.cfg.act32)
     dn := l.down
     gd := dn.group
     if pack_std() and dn.act16 == 0 and not m.fuse_parts
@@ -1420,7 +1424,7 @@ fn mlp_part(m Model, l Layer, p Packed, xs List[float], r0 int, r1 int) MlpPart
 ## is computed by the same expression as there, so the bits are the same.
 fn mlp_fused(m Model, l Layer, h2 List[float]) List[float]
     if l.gate.fmt != FMT_MLX
-        return gmlp(m.d, m.bf, l.gate, l.up, l.down, h2, m.cfg.act == ACT_GELU_TANH, m.cfg.act8)
+        return gmlp(m.d, m.bf, l.gate, l.up, l.down, h2, m.cfg.act == ACT_GELU_TANH, m.cfg.act8, m.cfg.act32)
     g0 := l.gate
     dn := l.down
     xs := group_sums(h2, g0.group)
@@ -2137,14 +2141,29 @@ fn head_out(
 ACT_PARTS := 8
 
 ## SwiGLU of features `a` to `b - 1`: `silu(g) * u`.
-fn swiglu(g List[float], u List[float], a int, b int) List[float]
+fn swiglu(g List[float], u List[float], a int, b int, f32 bool) List[float]
+    silu_mul_k(g, u, a, b, f32)
+
+## `g.silu_mul(u, a, b)`, or with `f32` (`Config.act32`, under `--act 8`)
+## its single-precision form `silu_mul32`.
+fn silu_mul_k(g List[float], u List[float], a int, b int, f32 bool) List[float]
+    if f32
+        return silu_mul32(g, u, a, b)
     g.silu_mul(u, a, b)
+
+## SwiGLU in single precision, as llama.cpp's `ggml_swiglu_f32`: each number
+## made an `f32`, then `x / (1 + exp(-x)) * u` with every step rounded to
+## `f32` and `exp` of an `f32` (type.num.20), eight numbers a vector pass,
+## the same bits on x86-64 and ARM64.
+fn silu_mul32(g List[float], u List[float], a int, b int) List[float]
+    one := 1.0.to_f32()
+    [(g[i].to_f32() / (one + (-g[i].to_f32()).exp()) * u[i].to_f32()).to_float() for i in a..b]
 
 ## The gated activation of `cfg` (`Config.act`) for features `a` to `b - 1`:
 ## `act(g) * u`.
 fn act_mul(cfg Config, g List[float], u List[float], a int, b int) List[float]
     if cfg.act == ACT_SILU
-        return g.silu_mul(u, a, b)
+        return silu_mul_k(g, u, a, b, cfg.act32)
     mut ys := [0.0 for _i in a..b]
     if cfg.act8
         geglu_fast_into(mut ys, g, u, a)
@@ -3004,7 +3023,7 @@ fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List
     if cfg.act == ACT_SILU and l.sub2.is_empty()
         # SwiGLU by `silu_mul`'s expression (type.bytes.39) on vector lanes,
         # each token's gate and up rows read in place (a `pop` copied them).
-        gs := swiglu_rows(gu, nt, l.up.rows)
+        gs := swiglu_rows(gu, nt, l.up.rows, cfg.act32)
         t = lap(mut ns, ST_ACT, t)
         mut dn := matvecs_k_ns(m.d, [l.down], m.bf, gs, mut ns)
         return dn.pop() else []
@@ -3030,15 +3049,16 @@ fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List
 ## SwiGLU of `nt` tokens' gate rows `gu[0]` and up rows `gu[1]` (`nf`
 ## each): a token a task when there are enough of them, else each token's
 ## row in `ACT_PARTS` parts joined.
-fn swiglu_rows(gu List[List[List[float]]], nt int, nf int) List[List[float]]
+fn swiglu_rows(gu List[List[List[float]]], nt int, nf int, f32 bool) List[List[float]]
     if nt >= ACT_PARTS
-        return [swiglu_part(gu[0][t], gu[1][t], 0, nf) par for t in 0..nt]
+        return [swiglu_part(gu[0][t], gu[1][t], 0, nf, f32) par for t in 0..nt]
     ps := [
         swiglu_part(
             gu[0][j / ACT_PARTS],
             gu[1][j / ACT_PARTS],
             (j % ACT_PARTS) * nf / ACT_PARTS,
             (j % ACT_PARTS + 1) * nf / ACT_PARTS,
+            f32,
         ) par
         for j in 0..nt * ACT_PARTS
     ]
@@ -3046,8 +3066,10 @@ fn swiglu_rows(gu List[List[List[float]]], nt int, nf int) List[List[float]]
 
 ## `silu(g[i]) * u[i]` (`silu_mul`'s expression) for `i` in `a..b`, as one
 ## comprehension so that its `exp` runs on vector lanes (a loop storing in
-## place keeps it scalar).
-fn swiglu_part(g List[float], u List[float], a int, b int) List[float]
+## place keeps it scalar); with `f32` `silu_mul32`.
+fn swiglu_part(g List[float], u List[float], a int, b int, f32 bool) List[float]
+    if f32
+        return silu_mul32(g, u, a, b)
     [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in a..b]
 
 ## `mlp_k` serves the gate and up products of `l` for `nt` tokens: one pass
@@ -3696,7 +3718,7 @@ pub fn bench_kernels(m Model, reps int, at int) List[str]
         heads := attention(q, kv, na, cfg.n_heads, cfg.n_kv, cfg.hd)
         t3 := time.mono_ns()
         act := [
-            swiglu(a, a, k * cfg.ffn / ACT_PARTS, (k + 1) * cfg.ffn / ACT_PARTS) par
+            swiglu(a, a, k * cfg.ffn / ACT_PARTS, (k + 1) * cfg.ffn / ACT_PARTS, cfg.act32) par
             for k in 0..ACT_PARTS
         ].flatten()
         t4 := time.mono_ns()
