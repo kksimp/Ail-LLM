@@ -285,18 +285,52 @@ fn ssm_keep(mut c Cache, st List[ref SsmState])
 
 ## Keeps `st` as the states after the token at `c.pos - 1` among the cache's
 ## marks, which outlive passes: of the marks `d` positions back, one for each
-## `d` from 2^k to 2^(k+1) - 1, the oldest. A cut to any `n` then refeeds at
-## most about twice as many tokens as it takes back, from about log2(pos) marks.
+## `d` from 2^(s k) to 2^(s (k+1)) - 1, the oldest (`ssm_mark_bucket`, `s`
+## from `ssm_mark_step`). A cut to any `n` then refeeds at most about 2^s
+## times as many tokens as it takes back, from about log2(pos) / s marks.
 fn ssm_mark(mut c Cache, st List[ref SsmState])
+    s := ssm_mark_step(c)
     c.ss_marks.push(ssm_snap(c.pos, st))
     mut kept := List[SsmSnap]()
     mut last := -2
     for sn in c.ss_marks
-        b := log2_floor(c.pos - sn.pos)
+        b := ssm_mark_bucket(c.pos - sn.pos, s)
         if b != last
             kept.push(sn)
             last = b
     c.ss_marks = kept
+
+## The bucket of a mark `d` positions back with spacing `s`: one mark is kept
+## a bucket. `s` = 1 is log2 spacing.
+fn ssm_mark_bucket(d int, s int) int
+    b := log2_floor(d)
+    if b < 0 then b else b / s
+
+## Megabytes the marks may hold over a context of about 4096 positions
+## (`ssm_mark_step`): `AIL_LLM_SSM_MARK_MB`, else 64.
+fn ssm_mark_mb() int
+    ((env.get("AIL_LLM_SSM_MARK_MB") else "").to_int() else 64).max(1)
+
+## The spacing of the marks of `c` (`ssm_mark_bucket`): log2 spacing holds
+## about 12 marks at 4096 positions, each a copy of every layer's state, so
+## states over a twelfth of `ssm_mark_mb` space them wider. Granite 4.0 H
+## 350M's (about 25 MB in single precision) take 5: a 425-token prompt kept
+## 7 marks (about 170 MB, as much as the rest of the run's memory) and keeps
+## 2. Only how far back a cut refeeds changes, never the numbers.
+fn ssm_mark_step(c Cache) int
+    b := ssm_states_bytes(c.ss)
+    mb := ssm_mark_mb() * 1048576
+    ((12 * b + mb - 1) / mb).max(1).min(12)
+
+## The bytes the numbers of `sts` take: 8 a number in double precision, 4 in
+## single (`SsmPart.s32`).
+fn ssm_states_bytes(sts List[ref SsmState]) int
+    mut n := 0
+    for st in sts
+        n += 8 * (st.conv.len() + st.s.len())
+        for r in st.rows
+            n += 8 * r.v.len() + 4 * r.s32.len()
+    n
 
 ## Which of the next `nt` tokens fed to `c` keep their states in a long
 ## prompt run (`steps_hidden_long`): the last two, and those whose states
@@ -322,6 +356,7 @@ SSM_RUN_GAP := 32
 ## The positions of the marks `ssm_mark` leaves after the next `nt` tokens
 ## fed to `c` one by one: its rule on the positions alone.
 fn ssm_marks_after(c Cache, nt int) List[int]
+    s := ssm_mark_step(c)
     mut marks := [sn.pos for sn in c.ss_marks]
     for j in 0..nt
         now := c.pos + j + 1
@@ -329,7 +364,7 @@ fn ssm_marks_after(c Cache, nt int) List[int]
         mut kept := List[int]()
         mut last := -2
         for p in marks
-            b := log2_floor(now - p)
+            b := ssm_mark_bucket(now - p, s)
             if b != last
                 kept.push(p)
                 last = b
@@ -1941,14 +1976,26 @@ fn ssm_att_multi(
     mut work := 0
     for j in 0..nt
         work += at[j] + 1
-    for j in 0..nt
-        kv_add1(mut caches[owner[j]].kv[li], ks[j], qkv[2][j], m)
+    one := owner.all(|o| o == owner[0])
+    if one and nt > 1
+        # One stream's keys and values at once, the half-precision blocks
+        # built on the pool (`g4_kv_add`): the cache `kv_add1` a token gives.
+        g4_kv_add(mut caches[owner[0]].kv[li], ks, qkv[2], m, cfg.hd)
+    else
+        for j in 0..nt
+            kv_add1(mut caches[owner[j]].kv[li], ks[j], qkv[2][j], m)
     nh := cfg.n_heads
     nkv := cfg.n_kv
     hd := cfg.hd
-    # The tokens' heads in one parallel loop once their positions together
-    # reach `attention`'s bound; below it, each token's on this thread.
-    atts := if work >= 128
+    aol := att_opt(cfg, l, at[nt - 1] + 1)
+    # One stream's run in tiles of tokens (`pf_att`, as Gemma 4's passes),
+    # else the tokens' heads in one parallel loop once their positions
+    # together reach `attention`'s bound; below it, each token's on this
+    # thread.
+    atts := if one and nt >= PASS_TILES and pf_att_ok(caches[owner[0]].kv[li], aol, nh / nkv, nh, nkv)
+        heads := pf_att_modes(qs, caches[owner[0]].kv[li], at[0], cfg, aol)
+        [heads[t * nkv..(t + 1) * nkv].flatten() par for t in 0..nt]
+    elif work >= 128
         tk := att_tasks(caches[owner[0]].kv[li], nh, nkv, PASS_TASK_HEADS)
         heads := [
             att_task(
@@ -1964,7 +2011,7 @@ fn ssm_att_multi(
             ) par
             for j in 0..nt * tk
         ]
-        [heads[j * tk..(j + 1) * tk].flatten() for j in 0..nt]
+        [heads[j * tk..(j + 1) * tk].flatten() par for j in 0..nt]
     else
         [
             attention_ao(
@@ -2141,8 +2188,8 @@ fn ssm_layer_multi(
     mut ms := matvecs_k_ns(m.d, [s.out], m.bf, ys, mut ns)[0]
     if s.attn
         aw := ssm_att_multi(m, l, hs, mut caches, li, owner, at, cs, sn, mut ns)
-        for t in 0..nt
-            ms[t] = [aw[t][i] + ms[t][i] for i in 0..aw[t].len()]
+        # Token by token on the pool, as `aw[t][i] + ms[t][i]`.
+        ms = [g4_add(aw[t], ms[t]) par for t in 0..nt]
     post_norms(m, mut ms, l.post1)
     x2 := res_sums(xs, ms, dim)
     if not s.mlp

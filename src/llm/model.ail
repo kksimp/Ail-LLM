@@ -1516,11 +1516,20 @@ fn layer_norm(x List[float], w List[float], b List[float], eps float) List[float
     for v in x
         ss += (v - mean) * (v - mean)
     k := 1.0 / (ss / n.to_float() + eps).sqrt()
-    [
-        (x[i] - mean) * k * (if w.is_empty() then 1.0 else w[i])
-            + (if b.is_empty() then 0.0 else b[i])
-        for i in 0..n
-    ]
+    # One loop for each case, the same operations: a test inside the loop
+    # kept it scalar.
+    # (An `if` giving `w` itself would copy it.)
+    if w.is_empty() and b.is_empty()
+        return ln_out(x, mean, k, [1.0 for _i in 0..n], [0.0 for _i in 0..n])
+    if w.is_empty()
+        return ln_out(x, mean, k, [1.0 for _i in 0..n], b)
+    if b.is_empty()
+        return ln_out(x, mean, k, w, [0.0 for _i in 0..n])
+    ln_out(x, mean, k, w, b)
+
+## `(x[i] - mean) * k * w[i] + b[i]` of each element, in lanes.
+fn ln_out(x List[float], mean float, k float, w List[float], b List[float]) List[float]
+    [(x[i] - mean) * k * w[i] + b[i] for i in 0..x.len()]
 
 ## `x` through the model's kind of norm (`Config.norm_ln`) with weight `w`
 ## and bias `b`.
@@ -2184,6 +2193,12 @@ fn gelu_fast_into(mut ys List[float], u List[float], a int)
         x := u[a + i]
         ys[i] = x / (1.0 + (GELU_K2 * (x + 0.044715 * x * x * x)).exp())
 
+## `gelu_fast_into` of `y` in place.
+fn gelu_fast_in(mut y List[float])
+    for i in 0..y.len()
+        x := y[i]
+        y[i] = x / (1.0 + (GELU_K2 * (x + 0.044715 * x * x * x)).exp())
+
 ## `geglu_into` in the 8-bit mode's exponential form (`GELU_K2`).
 fn geglu_fast_into(mut ys List[float], g List[float], u List[float], a int)
     for i in 0..ys.len()
@@ -2699,10 +2714,10 @@ fn layer_fwd_multi(
     mut qs := qkv.pop() else []
     mut qgs := List[List[float]]()
     if l.qgate
-        for j in 0..nt
-            q1, g1 := split_qgate(qs[j], cfg.n_heads, cfg.hd)
-            qs[j] = q1
-            qgs.push(g1)
+        # Each half of `split_qgate` a token on the pool, gates first (a
+        # tuple's parts taken out would be copies).
+        qgs = [qgate_half(qs[j], cfg.n_heads, cfg.hd, 1) par for j in 0..nt]
+        qs = [qgate_half(qs[j], cfg.n_heads, cfg.hd, 0) par for j in 0..nt]
     # The positions each token attends to: its own and those before it, or
     # every position of its stream's pass where the model is not causal
     # (`Config.noncausal`, one stream from position 0: `diffuse.ail`).
@@ -2714,8 +2729,12 @@ fn layer_fwd_multi(
     # pool (a wide pass has many: `pass_max`).
     # Queries and keys in loops of their own: taking each out of a tuple
     # would copy it.
-    qs = [q_token(m, l, qs[j], at[j], cs[j], sn[j]) par for j in 0..nt]
-    ks = [k_token(m, l, ks[j], at[j], cs[j], sn[j]) par for j in 0..nt]
+    # None where the layer neither norms nor rotates them (GPT-2): the loop
+    # copied every token's list for nothing.
+    if not qk_idle(m, l, l.qn, true)
+        qs = [q_token(m, l, qs[j], at[j], cs[j], sn[j]) par for j in 0..nt]
+    if not qk_idle(m, l, l.kn, false)
+        ks = [k_token(m, l, ks[j], at[j], cs[j], sn[j]) par for j in 0..nt]
     t = lap(mut ns, ST_ROPE, t)
     # Each stream's tokens at once: a half-precision block is built once for
     # the positions it takes (`kv_push_all`), the same blocks.
@@ -2787,7 +2806,7 @@ fn layer_fwd_multi(
         ]
     t = lap(mut ns, ST_ATT, t)
     if l.qgate
-        atts = [apply_qgate(atts[j], qgs[j]) for j in 0..nt]
+        atts = [apply_qgate(atts[j], qgs[j]) par for j in 0..nt]
     # Each token's heads made the output projection's input in place: no copy
     # where there is nothing to do (`att_out_in`, `sub_norm_in`), and no
     # binding of `hs` or a slice of it (a copy) for the gate.
@@ -2800,7 +2819,10 @@ fn layer_fwd_multi(
         if not vb
             att_out_in(m, l, mut atts[j])
         sub_norm_in(m, mut atts[j], l.sub1)
-    mut om := if l.att_gate.is_empty() then matvecs_k_ns(m.d, [l.o], m.bf, atts, mut ns) else if b
+    # The residual add in the tasks that copy the product out where it
+    # takes no norm (`res_post_ok`, GPT-2).
+    fo := not cfg.parallel and l.att_gate.is_empty() and res_post_ok(m, l.o, l.post1)
+    mut om := if fo then [matvec_k_post(m.d, l.o, m.bf, atts, POST_RES, xs, b, mut ns)] else if l.att_gate.is_empty() then matvecs_k_ns(m.d, [l.o], m.bf, atts, mut ns) else if b
         == 0 then matvecs_k_ns(m.d, [l.o], m.bf, att_gated_k(m, l, hs, atts), mut ns) else matvecs_k_ns(
             m.d,
             [l.o],
@@ -2835,10 +2857,20 @@ fn layer_fwd_multi(
         return pout
     # The residual adds into `os` and the MLP's result, as `layer_fwd` does,
     # each after its `post_norm` (and residual scale) on the pool.
-    os = [res_add_post(m, xs[b + j], os[j], l.post1) par for j in 0..nt]
+    if not fo
+        os = [res_add_post(m, xs[b + j], os[j], l.post1) par for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
     h2 := [pre_norm(m, os[j], l.ln2, l.ln2b) par for j in 0..nt]
     t = lap(mut ns, ST_NORM, t)
+    if gelu8_post(m, l, nt) and res_post_ok(m, l.down, l.post2)
+        # `mlp_split`'s GELU path with the residual add in down's tasks.
+        if gmlp_gelu_ok(l.up, l.down, nt)
+            t = clock(ns)
+            y := gmlp_gelu_runs(m.d, l.up, l.down, m.bf, h2, POST_RES, os)
+            t = lap(mut ns, ST_PROD, t)
+            return y
+        pt := matvec_k_post(m.d, l.up, m.bf, h2, POST_GELU8, List[List[float]](), 0, mut ns)
+        return matvec_k_post(m.d, l.down, m.bf, pt, POST_RES, os, 0, mut ns)
     mut dn := if b == 0 then mlp_tokens(m, l, h2, xs, mut ns) else mlp_tokens(
         m,
         l,
@@ -2876,11 +2908,47 @@ fn res_add_post(m Model, x List[float], y0 List[float], w List[float]) List[floa
         y[i] = x[i] + y[i]
     y
 
+## `res_add_post` of `y0` and the `pre_norm` of that sum by `w` and `b`, as
+## the list `[sum, normed]`.
+fn res_norm(m Model, x List[float], y0 List[float], p List[float], w List[float], b List[float]) List[List[float]]
+    o := res_add_post(m, x, y0, p)
+    h := pre_norm(m, o, w, b)
+    [o, h]
+
+## True where `mlp_split` takes up's GELU in `gk_out_p`'s tasks
+## (`POST_GELU8`): a plain MLP with no sub-norm, `nt` tokens a task each, the
+## 8-bit mode's GELU.
+fn gelu8_post(m Model, l Layer, nt int) bool
+    not l.gated
+        and not has_moe(l)
+        and l.sub2.is_empty()
+        and nt >= ACT_PARTS
+        and m.cfg.act8
+        and l.xielu.is_empty()
+        and m.cfg.act_plain != PLAIN_RELU_SQR
+
+## True where the residual add after the product `o` (`post` the norm after
+## it) is `res_in` in `gk_out_p`'s tasks (`POST_RES`): no norm, no scale, `o`'s
+## rows the model's width.
+fn res_post_ok(m Model, o QLin, post List[float]) bool
+    post.is_empty() and m.cfg.residual_scale == 1.0 and o.rows == m.cfg.dim
+
 ## The MLP of a pass's tokens as `layer_fwd` runs it for one: gate and up,
 ## each token's results copied out (`matvecs_k`), SwiGLU, then down.
 fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List[float]]
     cfg := m.cfg
     nt := h2.len()
+    if gelu8_post(m, l, nt) and gmlp_gelu_ok(l.up, l.down, nt)
+        t := clock(ns)
+        y := gmlp_gelu_runs(m.d, l.up, l.down, m.bf, h2, POST_NONE, List[List[float]]())
+        _t2 := lap(mut ns, ST_PROD, t)
+        return y
+    if gelu8_post(m, l, nt)
+        # GELU in the task that copies each token's list out of up's product
+        # (`POST_GELU8`): a loop of its own was another region of small tasks.
+        pt := matvec_k_post(m.d, l.up, m.bf, h2, POST_GELU8, List[List[float]](), 0, mut ns)
+        mut dn := matvecs_k_ns(m.d, [l.down], m.bf, pt, mut ns)
+        return dn.pop() else []
     if not l.gated
         us := matvecs_k_ns(m.d, [l.up], m.bf, h2, mut ns)[0]
         t0 := clock(ns)
@@ -3008,6 +3076,11 @@ fn q_token(m Model, l Layer, q0 List[float], pos int, cs List[float], sn List[fl
     qk_ready(m, l, mut q, m.cfg.n_heads, l.qn, l.qnb, lc, ls)
     l4_temp(m.cfg, l, mut q, pos)
     q
+
+## True where `q_token` (`queries`) or `k_token` of layer `l` gives its list
+## back as it is: no norm `nw`, no rotation or reordering, no temperature.
+fn qk_idle(m Model, l Layer, nw List[float], queries bool) bool
+    nw.is_empty() and not l.rope and not m.cfg.rope_perm and not (queries and m.cfg.attn_temp)
 
 ## A token's keys normed and rotated, as `q_token` its queries.
 fn k_token(m Model, l Layer, k0 List[float], pos int, cs List[float], sn List[float]) List[float]
