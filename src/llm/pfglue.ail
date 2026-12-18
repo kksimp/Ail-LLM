@@ -36,7 +36,7 @@ fn cpu_glue() bool
 ## every run, gate and up and q, k and v sharing a packing, and biases only
 ## on q, k and v.
 fn glue_ok(m Model, nt int) bool
-    if not cpu_glue() or not pf_par() or nt < 1 or not arch_blocks(m)
+    if not cpu_glue() or not pf_par() or nt < 1 or not arch_glue(m)
         return false
     ns := gblock_ns(nt)
     dim := m.cfg.dim
@@ -51,6 +51,7 @@ fn glue_layer_ok(l Layer, ns List[int], dim int, nt int) bool
         and l.o.bias.is_empty()
         and l.down.bias.is_empty()
         and l.q.cols == dim
+        and l.q.rows == l.o.cols
         and l.o.rows == dim
         and l.down.rows == dim
         and dim % agroup(l.q) == 0
@@ -75,7 +76,7 @@ fn glue_rms_k(x List[float], t int, dim int, eps float) float
     1.0 / (ss / dim.to_float() + eps).sqrt()
 
 ## The `rms` inputs of tokens `t0..t1`, columns `c0..c1`, packed for `m`:
-## `x * k * w`, as `scale_row` rounds them.
+## `x * k * w`, as `scale_row` rounds them; `x` itself where `w` is empty.
 fn glue_rms_part(
     x List[float],
     ks List[float],
@@ -92,6 +93,11 @@ fn glue_rms_part(
     flat.reserve(n * (c1 - c0))
     for t in t0..t1
         b := t * dim
+        if w.is_empty()
+            # No norm there (OLMo 2, EXAONE 4): the layer's input itself.
+            for c in c0..c1
+                flat.push(x[b + c])
+            continue
         k := ks[t]
         for c in c0..c1
             flat.push(x[b + c] * k * w[c])
@@ -243,23 +249,27 @@ fn glue_bias(ms List[QLin], i int, a int, n int) List[float]
     if bs.is_empty() then bs else bs[a..a + n]
 
 ## Token `t`'s `nh` heads at `off` of the token-major `y` (`w` a token),
-## rotated as `rope_qk_cols` rotates them (`unperm` first where the file has
-## llama.cpp's order; `rope` is `rope_cols`' operations, type.bytes.39).
+## at position `p`, through their norm `nw` where the layer has one and
+## rotated by the layer's tables (`layer_rot`, `qk_ready`, as the passes do;
+## its `rope` is `rope_cols`' operations, type.bytes.39).
 fn glue_rope(
+    m Model,
+    l Layer,
     y List[float],
     t int,
     w int,
     off int,
     nh int,
-    cfg Config,
+    nw List[float],
+    nb List[float],
+    p int,
     cs List[float],
     sn List[float],
 ) List[float]
     b := t * w + off
-    mut v := y[b..b + nh * cfg.hd]
-    if cfg.rope_perm
-        v = unperm(v, nh, cfg.hd, 0)
-    v.rope(nh, cfg.hd, cs, sn)
+    mut v := y[b..b + nh * m.cfg.hd]
+    lc, ls := layer_rot(m, l, p, cs, sn)
+    qk_ready(m, l, mut v, nh, nw, nb, lc, ls)
     v
 
 ## Rows of a gate/up task, rounded down to whole groups of down's inputs so
@@ -275,10 +285,11 @@ fn glue_ffn_per(l Layer, gg GBlock) int
         return 0
     per
 
-## Rows `a..b` of `swiglu(gate, up)` for each run of `gg`, packed for down:
-## a run's part is its tokens' `swiglu` token-major (`pf_ffn_rows`' floats)
-## packed as down's inputs `a..b`; without `pack`, the floats (`s`) alone.
-fn glue_ffn_part(d bytes, l Layer, a int, b int, gg GBlock, pack bool) List[GRun]
+## Rows `a..b` of `act_mul(gate, up)` (SwiGLU or GeGLU) for each run of
+## `gg`, packed for down: a run's part is its tokens' activations
+## token-major (`pf_ffn_rows`' floats) packed as down's inputs `a..b`;
+## without `pack`, the floats (`s`) alone.
+fn glue_ffn_part(d bytes, cfg Config, l Layer, a int, b int, gg GBlock, pack bool) List[GRun]
     nr := b - a
     dn := l.down
     mid := gmid(dn.fmt)
@@ -297,7 +308,7 @@ fn glue_ffn_part(d bytes, l Layer, a int, b int, gg GBlock, pack bool) List[GRun
         u.clear()
         krows_n(mut g, d, l.gate, a, b, gg, j)
         krows_n(mut u, d, l.up, a, b, gg, j)
-        s := g.silu_mul(u, 0, g.len())
+        s := act_mul(cfg, g, u, 0, g.len())
         o.clear()
         for t in 0..n
             mut i := t
@@ -359,7 +370,8 @@ fn glue_att_part(heads List[List[float]], t0 int, t1 int, nk int, k0 int, k1 int
     GRun(b: bb, s: s)
 
 ## `layer_block` on the token-major block `x` (`nt` tokens), in place; `qkv`
-## is room for the q, k and v products (`nt * (dim + 2 * kv)` numbers), and
+## is room for the q, k and v products (`nt * (heads * hd + 2 * kv)` numbers:
+## the queries may be wider or narrower than `dim`, as ERNIE 4.5 0.3B's), and
 ## `cs[t]`, `sn[t]` are token `t`'s rotation.
 fn glue_layer(
     m Model,
@@ -376,24 +388,28 @@ fn glue_layer(
     cfg := m.cfg
     dim := cfg.dim
     kvd := cfg.n_kv * cfg.hd
-    w := dim + 2 * kvd
+    qd := cfg.n_heads * cfg.hd
+    w := qd + 2 * kvd
     mut t0 := time.mono_ns()
     # v may pack apart from q and k (another group: Q6_K beside Q4_K).
-    ks := [glue_rms_k(x, t, dim, cfg.eps) par for t in 0..nt]
+    ks := if l.ln1.is_empty() then List[float]() else [glue_rms_k(x, t, dim, cfg.eps) par for t in 0..nt]
     mut gq := [glue_rms_pack(x, ks, l.ln1, dim, nt, l.q)]
     if not gsame_pack(l.q, l.v)
         gq.push(glue_rms_pack(x, ks, l.ln1, dim, nt, l.v))
     t0 = tmark(mut tm, TM_NORM, t0)
-    glue_products(m.d, [l.q, l.k, l.v], gq, [0, 0, gq.len() - 1], mut qkv, w, [0, dim, dim + kvd], false)
+    glue_products(m.d, [l.q, l.k, l.v], gq, [0, 0, gq.len() - 1], mut qkv, w, [0, qd, qd + kvd], false)
     t0 = tmark(mut tm, TM_QKV, t0)
-    qt := [glue_rope(qkv, t, w, 0, cfg.n_heads, cfg, cs[t], sn[t]) par for t in 0..nt]
-    kt := [glue_rope(qkv, t, w, dim, cfg.n_kv, cfg, cs[t], sn[t]) par for t in 0..nt]
-    vt := [qkv[t * w + dim + kvd..(t + 1) * w] par for t in 0..nt]
+    qt := [glue_rope(m, l, qkv, t, w, 0, cfg.n_heads, l.qn, l.qnb, pos + t, cs[t], sn[t]) par for t in 0..nt]
+    kt := [glue_rope(m, l, qkv, t, w, qd, cfg.n_kv, l.kn, l.knb, pos + t, cs[t], sn[t]) par for t in 0..nt]
+    vt := [qkv[t * w + qd + kvd..(t + 1) * w] par for t in 0..nt]
     glue_kv_add(mut kv, kt, vt, m)
     t0 = tmark(mut tm, TM_KV, t0)
     g := cfg.n_heads / cfg.n_kv
     nk := att_tasks(kv, cfg.n_heads, cfg.n_kv, g)
-    heads := [
+    # Tiles of tokens a KV head when the block may (`pf_att_ok`): the same
+    # bits as one token at a time, each key read once a tile.
+    aol := att_opt(cfg, l, pos + nt)
+    heads := if pf_att_ok(kv, aol, g, cfg.n_heads, cfg.n_kv) then pf_att_modes(qt, kv, pos, cfg, aol) else [
         att_task(
             qt[j / nk],
             kv,
@@ -409,16 +425,16 @@ fn glue_layer(
     ]
     t0 = tmark(mut tm, TM_ATT, t0)
     go := glue_att_pack(heads, nt, nk, l.o)
-    glue_products(m.d, [l.o], [go], [0], mut x, dim, [0], true)
+    glue_out(m, l.o, go, l.post1, mut x, nt)
     t0 = tmark(mut tm, TM_O, t0)
-    k2 := [glue_rms_k(x, t, dim, cfg.eps) par for t in 0..nt]
+    k2 := if l.ln2.is_empty() then List[float]() else [glue_rms_k(x, t, dim, cfg.eps) par for t in 0..nt]
     gg := glue_rms_pack(x, k2, l.ln2, dim, nt, l.gate)
     t0 = tmark(mut tm, TM_NORM, t0)
     p1 := glue_ffn_per(l, gg)
     pk := p1 > 0
     per := if pk then p1 else grows_per(l.gate, gg)
     parts := [
-        glue_ffn_part(m.d, l, i * per, l.gate.rows.min((i + 1) * per), gg, pk) par
+        glue_ffn_part(m.d, cfg, l, i * per, l.gate.rows.min((i + 1) * per), gg, pk) par
         for i in 0..(l.gate.rows + per - 1) / per
     ]
     rs := if pk then [glue_ffn_run(parts, j) par for j in 0..gg.runs.len()] else [
@@ -427,8 +443,24 @@ fn glue_layer(
     ]
     gd := gblock_join(rs, nt, l.down.cols, l.down)
     t0 = tmark(mut tm, TM_FFN, t0)
-    glue_products(m.d, [l.down], [gd], [0], mut x, dim, [0], true)
+    glue_out(m, l.down, gd, l.post2, mut x, nt)
     _t := tmark(mut tm, TM_DOWN, t0)
+
+## `x += mm * gb` token by token; where the layer norms the product (`w`) or
+## the model scales it (`Config.residual_scale`), each token's product goes
+## through `post_norm_in` first, as in `layer_fwd_multi`.
+fn glue_out(m Model, mm QLin, gb GBlock, w List[float], mut x List[float], nt int)
+    dim := m.cfg.dim
+    if w.is_empty() and m.cfg.residual_scale == 1.0
+        glue_products(m.d, [mm], [gb], [0], mut x, dim, [0], true)
+        return
+    mut o := [0.0 for _i in 0..nt * dim]
+    glue_products(m.d, [mm], [gb], [0], mut o, dim, [0], false)
+    par for t in 0..nt
+        mut y := o[t * dim..(t + 1) * dim]
+        post_norm_in(m, mut y, w)
+        for i in 0..dim
+            x[t * dim + i] = x[t * dim + i] + y[i]
 
 ## `prefill_block_tm` on the token-major path (`glue_ok`): the last hidden
 ## state of every token, `x[t * dim + f]`.
@@ -444,7 +476,7 @@ fn glue_block_tm(m Model, mut c Cache, toks List[int], mut tm List[int]) List[fl
     x.reserve(nt * dim)
     for r in rows
         x.extend(r)
-    mut qkv := [0.0 for _i in 0..nt * (dim + 2 * cfg.n_kv * cfg.hd)]
+    mut qkv := [0.0 for _i in 0..nt * ((cfg.n_heads + 2 * cfg.n_kv) * cfg.hd)]
     for li in 0..cfg.n_layers
         glue_layer(m, m.layers[li], mut x, mut qkv, nt, mut c.kv[li], pos, cs, sn, mut tm)
     c.pos += nt
@@ -463,7 +495,14 @@ fn glue_kv_add(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[floa
     if m.kv_i8 or not m.kv_f16 or ks.is_empty()
         kv_add(mut bs, ks, vs, m)
         return
-    w := m.cfg.n_kv * m.cfg.hd
+    glue_kv_add_w(mut bs, ks, vs, m, m.cfg.n_kv * m.cfg.hd)
+
+## `glue_kv_add` of rows of `w` numbers (`kv_push_all`'s blocks; Gemma 4's
+## layers have heads of their own width).
+fn glue_kv_add_w(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], m Model, w int)
+    if not m.kv_f16 or ks.is_empty()
+        kv_push_all(mut bs, ks, vs, w, m.kv_f16)
+        return
     nt := ks.len()
     mut n0 := 0
     if not bs.is_empty() and bs[bs.len() - 1].kh.len() < 2 * KV_BLOCK * w
