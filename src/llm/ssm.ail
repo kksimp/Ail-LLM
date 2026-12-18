@@ -61,6 +61,9 @@ pub struct Ssm
     ## keeps it (`ssm_f32_mode`, under `--act 8`): half the bytes, so the
     ## scan of a decoded token runs in single-precision lanes.
     f32 bool = false
+    ## Mamba's decays by `fexp` instead of the exact `exp` (`ssm_fexp_mode`,
+    ## under `--act 8`): about the error of a single, a third of the time.
+    fexp bool = false
 
 ## One layer's recurrent state: per convolution channel its last `d_conv -
 ## 1` inputs, oldest first (`conv[c * (d_conv - 1) + k]`), and the scan's
@@ -121,6 +124,11 @@ fn part_y0(r ref SsmPart, n int) int
 ## `--act 8` (`Ssm.f32`): on unless `AIL_LLM_SSM_F32=0`.
 pub fn ssm_f32_mode(act8 bool) bool
     act8 and (env.get("AIL_LLM_SSM_F32") else "1") != "0"
+
+## Whether Mamba layers make their decays by `fexp` under `--act 8`
+## (`Ssm.fexp`): on unless `AIL_LLM_SSM_FEXP=0`.
+pub fn ssm_fexp_mode(act8 bool) bool
+    act8 and (env.get("AIL_LLM_SSM_FEXP") else "1") != "0"
 
 ## The states of every layer after position `pos`.
 pub struct SsmSnap
@@ -415,6 +423,66 @@ fn conv_at(s Ssm, st ref SsmState, projs List[List[float]], xo int, t int) List[
         y.push(sum + s.conv_b[c])
     silus(y)
 
+## A convolution of width 4's weights by tap (`wt[j * nc + c]`), for
+## `conv_at4`; empty for another width.
+fn conv_taps(s Ssm) List[float]
+    nc := ssm_channels(s)
+    if s.d_conv != 4
+        return []
+    [s.conv[c * 4 + j] for j in 0..4 for c in 0..nc]
+
+## `conv_at` for a convolution of width 4 (`wt` its `conv_taps`) at a token
+## whose window lies in the run: one loop over the channels on vectors
+## (native.vec.4), each sum added in `conv_at`'s order, so the bits are the
+## same.
+fn conv_at4(s Ssm, st ref SsmState, projs List[List[float]], xo int, t int, wt List[float]) List[float]
+    if wt.is_empty() or t < 3
+        return conv_at(s, st, projs, xo, t)
+    nc := ssm_channels(s)
+    mut y := [0.0 for _c in 0..nc]
+    conv4_into(mut y, projs[t - 3], projs[t - 2], projs[t - 1], projs[t], xo, wt, s.conv_b)
+    silus(y)
+
+## `y[c]` the sum of the four taps of channel `c` (`conv_at4`).
+fn conv4_into(
+    mut y List[float],
+    p0 List[float],
+    p1 List[float],
+    p2 List[float],
+    p3 List[float],
+    xo int,
+    wt List[float],
+    b List[float],
+)
+    nc := y.len()
+    n2 := 2 * nc
+    n3 := 3 * nc
+    for c in 0..nc
+        y[c] = 0.0 + p0[xo + c] * wt[c] + p1[xo + c] * wt[nc + c] + p2[xo + c] * wt[n2 + c] + p3[xo + c] * wt[n3 + c] + b[c]
+
+@test fn fexp_is_exp_to_a_single()
+    # Down to the clamp at -80: within 1e-7 of `exp`; below it `exp(-80)`.
+    for i in 0..1601
+        x := 0.0 - i.to_float() * 0.05
+        e := x.exp()
+        assert((fexp(x) - e).abs() <= 1e-7 * e + 1e-300)
+    assert(fexp(0.0) == 1.0)
+    assert(fexp(-1000.0) < 1e-30)
+
+@test fn conv4_into_sums_in_conv_at_order()
+    # Three channels at offset 1, taps by tap: each sum `conv_at`'s, bit for bit.
+    w := [0.5, -1.25, 2.0, 0.75, 1.5, 0.25, -0.5, 3.0, -2.0, 1.0, 0.125, -0.375]
+    b := [0.1, -0.2, 0.3]
+    ps := [[0.0, 1.5 * t.to_float() - 2.0, -0.75 * t.to_float(), 0.3 + t.to_float()] for t in 0..4]
+    wt := [w[c * 4 + j] for j in 0..4 for c in 0..3]
+    mut y := [0.0 for _c in 0..3]
+    conv4_into(mut y, ps[0], ps[1], ps[2], ps[3], 1, wt, b)
+    for c in 0..3
+        mut sum := 0.0
+        for j in 0..4
+            sum += ps[j][1 + c] * w[c * 4 + j]
+        assert(y[c] == sum + b[c])
+
 ## The convolution state after token `t` of a run (`conv_part`'s new
 ## state): the window of `conv_at` moved on by one.
 fn conv_state_at(s Ssm, st ref SsmState, projs List[List[float]], xo int, t int) List[float]
@@ -497,7 +565,10 @@ fn scan1_part_at(
         spc := sp[c - so]
         xdt := x[c] * spc
         ab := c * ds
-        decays(mut da, s.a, ab, spc)
+        if s.fexp
+            fexp_decays(mut da, s.a, ab, spc)
+        else
+            decays(mut da, s.a, ab, spc)
         mut sum := 0.0
         at := if flat then c * ds else c * ds - base
         for j in 0..ds
@@ -515,32 +586,27 @@ fn decays(mut da List[float], a List[float], ab int, sp float)
     for j in 0..da.len()
         da[j] = (sp * a[ab + j]).exp()
 
-## The decays of channels `c0` to `c1 - 1` (`ds` each) in `da`:
-## `exp(sp[c] * a[c * ds + j])`, the products first in `args`, then their
-## `exp` in one loop over the part the compiler runs on vectors (native.vec.7,
-## .8), each lane the bits of the scalar `exp`.
-fn part_decays(
-    mut da List[float],
-    mut args List[float],
-    a List[float],
-    sp List[float],
-    c0 int,
-    c1 int,
-    ds int,
-)
-    args.clear()
-    for c in c0..c1
-        spc := sp[c]
-        for j in 0..ds
-            args.push(spc * a[c * ds + j])
-    if da.len() != args.len()
-        da = [0.0 for _i in 0..args.len()]
-    exps_into(mut da, args)
+## `decays` by `fexp`: one loop on vectors (native.vec.4, .12).
+fn fexp_decays(mut da List[float], a List[float], ab int, sp float)
+    for j in 0..da.len()
+        da[j] = fexp(sp * a[ab + j])
 
-## `da[i] = exp(xs[i])` for each `i`: one loop on vectors.
-fn exps_into(mut da List[float], xs List[float])
-    for i in 0..xs.len()
-        da[i] = xs[i].exp()
+## `exp(x)` for `x <= 0` to about 1e-9 of itself (0 below -80 counts as
+## `exp(-80)`): `exp(x / 256)` by its series to `x^8`, squared eight times.
+## Only `max`, `*` and `+`, so a loop of it runs on vector lanes
+## (native.vec.4, .12) at a third of the exact `exp`'s time. For Mamba's
+## decays under `--act 8` (`Ssm.fexp`), as llama.cpp makes them in singles.
+fn fexp(x float) float
+    y := x.max(-80.0) * 0.00390625
+    p := 1.0 + y * (1.0 + y * (0.5 + y * (0.16666666666666666 + y * (0.041666666666666664 + y * (0.008333333333333333 + y * (0.001388888888888889 + y * (0.0001984126984126984 + y * 0.0000248015873015873)))))))
+    p2 := p * p
+    p4 := p2 * p2
+    p8 := p4 * p4
+    p16 := p8 * p8
+    p32 := p16 * p16
+    p64 := p32 * p32
+    p128 := p64 * p64
+    p128 * p128
 
 ## Mamba-2's scan of heads `h0` to `h1 - 1` (part `pt` of `scan2_all`; `hd`
 ## channels a head, one decay a head, B and C those of the head's group): as
@@ -1410,7 +1476,8 @@ fn ssm2_run(
     ch := ssm_channels(s)
     nt := projs.len()
     # Each token's convolution on its task, its window read from `projs`.
-    bcs := [conv_at(s, st, projs, di, t) par for t in 0..nt]
+    wt := conv_taps(s)
+    bcs := [conv_at4(s, st, projs, di, t, wt) par for t in 0..nt]
     sps := [dt_softplus(s, projs[t], di + ch) par for t in 0..nt]
     np := ssm_parts().min(nh)
     parts := [
@@ -1438,7 +1505,11 @@ fn ssm2_run(
 ## Mamba's scan of channels `c0` to `c1 - 1` (part `pt`) over the tokens of
 ## a run, from the state `old` (`scan2_run_part` for `scan1_part`): `xs[t]`,
 ## `sps[t]`, `bvs[t]` and `cvs[t]` token `t`'s convolved channels, time
-## steps, B and C. Each number is computed as `scan1_part` computes it.
+## steps, B and C. The part's state is held by columns (state number `j` of
+## channel `c0 + i` at `j * nc + i`), so the decays and each column's step
+## run on vectors across the channels (`scan1_decays`, `scan1_col`); each
+## number is computed as `scan1_part` computes it, a channel's sum over its
+## state numbers in the same order, so the bits are the same.
 fn scan1_run_part(
     s Ssm,
     old ref SsmState,
@@ -1453,35 +1524,74 @@ fn scan1_run_part(
 ) RunPart
     ds := s.d_state
     base := c0 * ds
-    n := (c1 - c0) * ds
-    mut cur := if old.rd == 0 then old.s[base..base + n] else old.rows[pt].v[0..n]
+    nc := c1 - c0
+    n := nc * ds
+    rows := if old.rd == 0 then old.s[base..base + n] else old.rows[pt].v[0..n]
+    mut cur := [rows[i * ds + j] for j in 0..ds for i in 0..nc]
+    at := [s.a[(c0 + i) * ds + j] for j in 0..ds for i in 0..nc]
     mut ys := List[List[float]]()
     mut sts := List[ref SsmPart]()
-    # The part's decays for a token in one loop on vectors (`part_decays`:
-    # the setup of the vector `exp` paid once a token, not once a channel).
-    mut da := List[float]()
-    mut args := List[float]()
+    mut da := [0.0 for _i in 0..n]
+    mut acc := [0.0 for _i in 0..nc]
+    mut xdt := [0.0 for _i in 0..nc]
+    dp := s.d[c0..c1]
     for t in 0..xs.len()
         x := xs[t]
-        sp := sps[t]
+        sp := sps[t][c0..c1]
         bv := bvs[t]
         cv := cvs[t]
-        mut y := List[float]()
-        y.reserve(c1 - c0)
-        part_decays(mut da, mut args, s.a, sp, c0, c1, ds)
-        for c in c0..c1
-            xdt := x[c] * sp[c]
-            at := c * ds - base
-            mut sum := 0.0
-            for j in 0..ds
-                v := cur[at + j] * da[at + j] + bv[j] * xdt
-                sum += v * cv[j]
-                cur[at + j] = v
-            y.push(sum + x[c] * s.d[c])
+        for i in 0..nc
+            xdt[i] = x[c0 + i] * sp[i]
+            acc[i] = 0.0
+        scan1_tok(mut cur, mut acc, mut da, at, sp, xdt, bv, cv, s.fexp)
+        y := [acc[i] + x[c0 + i] * dp[i] for i in 0..nc]
         if keep[t]
-            sts.push(ref SsmPart(v: joined(cur, y)))
+            sts.push(ref SsmPart(v: joined([cur[j * nc + i] for i in 0..nc for j in 0..ds], y)))
         ys.push(y)
     RunPart(ys: ys, sts: sts)
+
+## Column `b` of a part's decays by channels: `exp(sp[i] * at[b + i])`, one
+## loop on vectors (native.vec.7), each lane the bits of the scalar `exp`.
+fn scan1_decays(mut da List[float], at List[float], sp List[float], b int)
+    for i in 0..sp.len()
+        da[b + i] = (sp[i] * at[b + i]).exp()
+
+## `scan1_decays` by `fexp` (`Ssm.fexp`).
+fn scan1_fdecays(mut da List[float], at List[float], sp List[float], b int)
+    for i in 0..sp.len()
+        da[b + i] = fexp(sp[i] * at[b + i])
+
+## A token's step of a part by channels: its decays (`scan1_decays`, or by
+## `fexp`), then for each state number `j` in order each channel's number
+## decayed by its `da` plus `bv[j]` times its input, and added times `cv[j]`
+## to its sum (`acc`). The inner loops run on vectors (native.vec.4); this
+## function calls the decays so that it is not inlined, where its loop would
+## lose its vectors.
+fn scan1_tok(
+    mut cur List[float],
+    mut acc List[float],
+    mut da List[float],
+    at List[float],
+    sp List[float],
+    xdt List[float],
+    bv List[float],
+    cv List[float],
+    fx bool,
+)
+    nc := acc.len()
+    for j in 0..cur.len() / nc
+        if fx
+            scan1_fdecays(mut da, at, sp, j * nc)
+        else
+            scan1_decays(mut da, at, sp, j * nc)
+    for j in 0..cur.len() / nc
+        b := j * nc
+        bj := bv[j]
+        cj := cv[j]
+        for i in 0..nc
+            v := cur[b + i] * da[b + i] + bj * xdt[i]
+            cur[b + i] = v
+            acc[i] = acc[i] + v * cj
 
 ## Mamba's mixer over the tokens of a long prompt run (`ssm_mid` token after
 ## token, as `ssm2_run`): the convolution token after token, `ssm_x` and
@@ -1502,7 +1612,8 @@ fn ssm1_run(
     r := s.rank
     nt := projs.len()
     # Each token's convolution on its task, its window read from `projs`.
-    xs := [conv_at(s, st, projs, 0, t) par for t in 0..nt]
+    wt := conv_taps(s)
+    xs := [conv_at4(s, st, projs, 0, t, wt) par for t in 0..nt]
     xdbs := matvecs_k_ns(m.d, [s.xproj], m.bf, xs, mut ns)[0]
     mut dts := List[List[float]]()
     mut bvs := List[List[float]]()
