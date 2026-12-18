@@ -61,6 +61,9 @@ pub struct Ssm
     ## keeps it (`ssm_f32_mode`, under `--act 8`): half the bytes, so the
     ## scan of a decoded token runs in single-precision lanes.
     f32 bool = false
+    ## Mamba's decays by `fexp` instead of the exact `exp` (`ssm_fexp_mode`,
+    ## under `--act 8`): about the error of a single, a third of the time.
+    fexp bool = false
 
 ## One layer's recurrent state: per convolution channel its last `d_conv -
 ## 1` inputs, oldest first (`conv[c * (d_conv - 1) + k]`), and the scan's
@@ -121,6 +124,11 @@ fn part_y0(r ref SsmPart, n int) int
 ## `--act 8` (`Ssm.f32`): on unless `AIL_LLM_SSM_F32=0`.
 pub fn ssm_f32_mode(act8 bool) bool
     act8 and (env.get("AIL_LLM_SSM_F32") else "1") != "0"
+
+## Whether Mamba layers make their decays by `fexp` under `--act 8`
+## (`Ssm.fexp`): on unless `AIL_LLM_SSM_FEXP=0`.
+pub fn ssm_fexp_mode(act8 bool) bool
+    act8 and (env.get("AIL_LLM_SSM_FEXP") else "1") != "0"
 
 ## The states of every layer after position `pos`.
 pub struct SsmSnap
@@ -415,6 +423,66 @@ fn conv_at(s Ssm, st ref SsmState, projs List[List[float]], xo int, t int) List[
         y.push(sum + s.conv_b[c])
     silus(y)
 
+## A convolution of width 4's weights by tap (`wt[j * nc + c]`), for
+## `conv_at4`; empty for another width.
+fn conv_taps(s Ssm) List[float]
+    nc := ssm_channels(s)
+    if s.d_conv != 4
+        return []
+    [s.conv[c * 4 + j] for j in 0..4 for c in 0..nc]
+
+## `conv_at` for a convolution of width 4 (`wt` its `conv_taps`) at a token
+## whose window lies in the run: one loop over the channels on vectors
+## (native.vec.4), each sum added in `conv_at`'s order, so the bits are the
+## same.
+fn conv_at4(s Ssm, st ref SsmState, projs List[List[float]], xo int, t int, wt List[float]) List[float]
+    if wt.is_empty() or t < 3
+        return conv_at(s, st, projs, xo, t)
+    nc := ssm_channels(s)
+    mut y := [0.0 for _c in 0..nc]
+    conv4_into(mut y, projs[t - 3], projs[t - 2], projs[t - 1], projs[t], xo, wt, s.conv_b)
+    silus(y)
+
+## `y[c]` the sum of the four taps of channel `c` (`conv_at4`).
+fn conv4_into(
+    mut y List[float],
+    p0 List[float],
+    p1 List[float],
+    p2 List[float],
+    p3 List[float],
+    xo int,
+    wt List[float],
+    b List[float],
+)
+    nc := y.len()
+    n2 := 2 * nc
+    n3 := 3 * nc
+    for c in 0..nc
+        y[c] = 0.0 + p0[xo + c] * wt[c] + p1[xo + c] * wt[nc + c] + p2[xo + c] * wt[n2 + c] + p3[xo + c] * wt[n3 + c] + b[c]
+
+@test fn fexp_is_exp_to_a_single()
+    # Down to the clamp at -80: within 1e-7 of `exp`; below it `exp(-80)`.
+    for i in 0..1601
+        x := 0.0 - i.to_float() * 0.05
+        e := x.exp()
+        assert((fexp(x) - e).abs() <= 1e-7 * e + 1e-300)
+    assert(fexp(0.0) == 1.0)
+    assert(fexp(-1000.0) < 1e-30)
+
+@test fn conv4_into_sums_in_conv_at_order()
+    # Three channels at offset 1, taps by tap: each sum `conv_at`'s, bit for bit.
+    w := [0.5, -1.25, 2.0, 0.75, 1.5, 0.25, -0.5, 3.0, -2.0, 1.0, 0.125, -0.375]
+    b := [0.1, -0.2, 0.3]
+    ps := [[0.0, 1.5 * t.to_float() - 2.0, -0.75 * t.to_float(), 0.3 + t.to_float()] for t in 0..4]
+    wt := [w[c * 4 + j] for j in 0..4 for c in 0..3]
+    mut y := [0.0 for _c in 0..3]
+    conv4_into(mut y, ps[0], ps[1], ps[2], ps[3], 1, wt, b)
+    for c in 0..3
+        mut sum := 0.0
+        for j in 0..4
+            sum += ps[j][1 + c] * w[c * 4 + j]
+        assert(y[c] == sum + b[c])
+
 ## The convolution state after token `t` of a run (`conv_part`'s new
 ## state): the window of `conv_at` moved on by one.
 fn conv_state_at(s Ssm, st ref SsmState, projs List[List[float]], xo int, t int) List[float]
@@ -497,7 +565,10 @@ fn scan1_part_at(
         spc := sp[c - so]
         xdt := x[c] * spc
         ab := c * ds
-        decays(mut da, s.a, ab, spc)
+        if s.fexp
+            fexp_decays(mut da, s.a, ab, spc)
+        else
+            decays(mut da, s.a, ab, spc)
         mut sum := 0.0
         at := if flat then c * ds else c * ds - base
         for j in 0..ds
@@ -515,32 +586,27 @@ fn decays(mut da List[float], a List[float], ab int, sp float)
     for j in 0..da.len()
         da[j] = (sp * a[ab + j]).exp()
 
-## The decays of channels `c0` to `c1 - 1` (`ds` each) in `da`:
-## `exp(sp[c] * a[c * ds + j])`, the products first in `args`, then their
-## `exp` in one loop over the part the compiler runs on vectors (native.vec.7,
-## .8), each lane the bits of the scalar `exp`.
-fn part_decays(
-    mut da List[float],
-    mut args List[float],
-    a List[float],
-    sp List[float],
-    c0 int,
-    c1 int,
-    ds int,
-)
-    args.clear()
-    for c in c0..c1
-        spc := sp[c]
-        for j in 0..ds
-            args.push(spc * a[c * ds + j])
-    if da.len() != args.len()
-        da = [0.0 for _i in 0..args.len()]
-    exps_into(mut da, args)
+## `decays` by `fexp`: one loop on vectors (native.vec.4, .12).
+fn fexp_decays(mut da List[float], a List[float], ab int, sp float)
+    for j in 0..da.len()
+        da[j] = fexp(sp * a[ab + j])
 
-## `da[i] = exp(xs[i])` for each `i`: one loop on vectors.
-fn exps_into(mut da List[float], xs List[float])
-    for i in 0..xs.len()
-        da[i] = xs[i].exp()
+## `exp(x)` for `x <= 0` to about 1e-9 of itself (0 below -80 counts as
+## `exp(-80)`): `exp(x / 256)` by its series to `x^8`, squared eight times.
+## Only `max`, `*` and `+`, so a loop of it runs on vector lanes
+## (native.vec.4, .12) at a third of the exact `exp`'s time. For Mamba's
+## decays under `--act 8` (`Ssm.fexp`), as llama.cpp makes them in singles.
+fn fexp(x float) float
+    y := x.max(-80.0) * 0.00390625
+    p := 1.0 + y * (1.0 + y * (0.5 + y * (0.16666666666666666 + y * (0.041666666666666664 + y * (0.008333333333333333 + y * (0.001388888888888889 + y * (0.0001984126984126984 + y * 0.0000248015873015873)))))))
+    p2 := p * p
+    p4 := p2 * p2
+    p8 := p4 * p4
+    p16 := p8 * p8
+    p32 := p16 * p16
+    p64 := p32 * p32
+    p128 := p64 * p64
+    p128 * p128
 
 ## Mamba-2's scan of heads `h0` to `h1 - 1` (part `pt` of `scan2_all`; `hd`
 ## channels a head, one decay a head, B and C those of the head's group): as
@@ -1070,7 +1136,7 @@ fn scan2_run32(
     h1 int,
 ) RunPart
     if s.d_state % 4 == 0
-        return scan2_run4_32(s, old, bcs, sps, keep, pt, h0, h1)
+        return scan2_rung32(s, old, bcs, sps, keep, pt, h0, h1)
     mut tr := old32(s, old, pt, h0, h1)
     mut ys := List[List[float]]()
     mut sts := List[ref SsmPart]()
@@ -1082,10 +1148,13 @@ fn scan2_run32(
     RunPart(ys: ys, sts: sts)
 
 ## `scan2_run32` with the state's columns in four lists (column `j` in list
-## `j % 4`, as `cols4_split`): four columns step in one loop on single lanes
-## (`ssm_col4_32`), each row's sum still adding the columns in order, so the
+## `j % 4`) by column group, then head, then row (`cols4g_split32`): one loop
+## steps four columns of every head of a group (B and C shared) on single
+## lanes, `(h1 - h0) * hd` rows long rather than a head's `hd` (Granite-4.0-H:
+## 384 against 32), each head's decay a number of `dav`. Each row's sum adds
+## the columns in order and each state number is the same operation, so the
 ## bits are those of `scan2_inplace32`. Kept states are by columns as before.
-fn scan2_run4_32(
+fn scan2_rung32(
     s Ssm,
     old ref SsmState,
     bcs List[List[float]],
@@ -1100,181 +1169,142 @@ fn scan2_run4_32(
     hd := s.d_inner / nh
     di := s.d_inner
     ng := s.n_group
-    mut t0, mut t1, mut t2, mut t3 := cols4_split32(old32(s, old, pt, h0, h1), hd, ds)
-    mut acc := [0.0.to_f32() for _p in 0..hd]
-    mut xdt := [0.0.to_f32() for _p in 0..hd]
+    nhp := h1 - h0
+    n := nhp * hd
+    mut t0, mut t1, mut t2, mut t3 := cols4g_split32(old32(s, old, pt, h0, h1), hd, ds, nhp)
+    mut acc := [0.0.to_f32() for _q in 0..n]
+    mut xdt := [0.0.to_f32() for _q in 0..n]
+    mut dav := [0.0.to_f32() for _q in 0..n]
     mut ys := List[List[float]]()
     mut sts := List[ref SsmPart]()
     for t in 0..bcs.len()
         bc := bcs[t]
-        mut y := List[float]()
-        y.reserve((h1 - h0) * hd)
         for h in h0..h1
-            g := h / (nh / ng)
             sph := sps[t][h]
             da := (sph * s.a[h]).exp().to_f32()
+            c0h := h * hd
+            q0 := (h - h0) * hd
+            for p in 0..hd
+                acc[q0 + p] = 0.0.to_f32()
+                xdt[q0 + p] = (bc[c0h + p] * sph).to_f32()
+                dav[q0 + p] = da
+        # Runs of heads of one group (`h / (nh / ng)`).
+        mut ha := h0
+        while ha < h1
+            g := ha / (nh / ng)
+            hb := h1.min((g + 1) * (nh / ng))
             b0 := di + g * ds
             c0 := di + ng * ds + g * ds
-            c0h := h * hd
-            for p in 0..hd
-                acc[p] = 0.0.to_f32()
-                xdt[p] = (bc[c0h + p] * sph).to_f32()
-            hb := (h - h0) * ds / 4 * hd
             for k in 0..ds / 4
-                j := 4 * k
-                if hd % 16 == 0
-                    # Runs of 16 rows: a run that short takes no alignment
-                    # peel, whose steps run one at a time (same numbers).
-                    for q in 0..hd / 16
-                        ssm_col4_32_rows(
-                            mut t0,
-                            mut t1,
-                            mut t2,
-                            mut t3,
-                            mut acc,
-                            xdt,
-                            hb + k * hd,
-                            da,
-                            bc,
-                            b0 + j,
-                            c0 + j,
-                            16 * q,
-                            16 * q + 16,
-                        )
-                else
-                    ssm_col4_32(
-                        mut t0,
-                        mut t1,
-                        mut t2,
-                        mut t3,
-                        mut acc,
-                        xdt,
-                        hb + k * hd,
-                        da,
-                        bc,
-                        b0 + j,
-                        c0 + j,
-                    )
+                ssm_colg4_32(
+                    mut t0,
+                    mut t1,
+                    mut t2,
+                    mut t3,
+                    mut acc,
+                    xdt,
+                    dav,
+                    k * n + (ha - h0) * hd,
+                    (ha - h0) * hd,
+                    (hb - ha) * hd,
+                    bc,
+                    b0 + 4 * k,
+                    c0 + 4 * k,
+                )
+            ha = hb
+        mut y := List[float]()
+        y.reserve(n)
+        for h in h0..h1
             dh := s.d[h]
+            c0h := h * hd
+            q0 := (h - h0) * hd
             for p in 0..hd
-                y.push(acc[p].to_float() + bc[c0h + p] * dh)
+                y.push(acc[q0 + p].to_float() + bc[c0h + p] * dh)
         if keep[t]
-            sts.push(ref SsmPart(v: y, s32: cols4_join32(t0, t1, t2, t3, hd)))
+            sts.push(ref SsmPart(v: y, s32: cols4g_join32(t0, t1, t2, t3, hd, ds, nhp)))
         ys.push(y)
     RunPart(ys: ys, sts: sts)
 
-## `cols4_split` in singles.
-fn cols4_split32(tr List[f32], hd int, ds int)(List[f32], List[f32], List[f32], List[f32])
+## Four columns (`bc` from `bj` and `cj`) of the rows `q0..q0 + n` of
+## `scan2_rung32`'s lists from `b`: four `ssm_col_in32` steps, each row's
+## decay from `dav`.
+fn ssm_colg4_32(
+    mut t0 List[f32],
+    mut t1 List[f32],
+    mut t2 List[f32],
+    mut t3 List[f32],
+    mut acc List[f32],
+    xdt List[f32],
+    dav List[f32],
+    b int,
+    q0 int,
+    n int,
+    bc List[float],
+    bj int,
+    cj int,
+)
+    b0 := bc[bj].to_f32()
+    b1 := bc[bj + 1].to_f32()
+    b2 := bc[bj + 2].to_f32()
+    b3 := bc[bj + 3].to_f32()
+    c0 := bc[cj].to_f32()
+    c1 := bc[cj + 1].to_f32()
+    c2 := bc[cj + 2].to_f32()
+    c3 := bc[cj + 3].to_f32()
+    for q in 0..n
+        x := xdt[q0 + q]
+        da := dav[q0 + q]
+        v0 := t0[b + q] * da + b0 * x
+        t0[b + q] = v0
+        v1 := t1[b + q] * da + b1 * x
+        t1[b + q] = v1
+        v2 := t2[b + q] * da + b2 * x
+        t2[b + q] = v2
+        v3 := t3[b + q] * da + b3 * x
+        t3[b + q] = v3
+        acc[q0 + q] = (((acc[q0 + q] + v0 * c0) + v1 * c1) + v2 * c2) + v3 * c3
+
+## A state by columns (`tr[(h * ds + j) * hd + p]`, `nhp` heads) as four
+## lists, column `j` in list `j % 4` at `(j / 4 * nhp + h) * hd + p`.
+fn cols4g_split32(tr List[f32], hd int, ds int, nhp int)(List[f32], List[f32], List[f32], List[f32])
+    q := nhp * hd * ds / 4
     mut t0 := List[f32]()
     mut t1 := List[f32]()
     mut t2 := List[f32]()
     mut t3 := List[f32]()
-    q := tr.len() / 4
     t0.reserve(q)
     t1.reserve(q)
     t2.reserve(q)
     t3.reserve(q)
-    for c in 0..tr.len() / hd
-        at := c * hd
-        k := c % ds % 4
-        for p in 0..hd
-            if k == 0
-                t0.push(tr[at + p])
-            elif k == 1
-                t1.push(tr[at + p])
-            elif k == 2
-                t2.push(tr[at + p])
-            else
-                t3.push(tr[at + p])
+    for k in 0..ds / 4
+        for h in 0..nhp
+            a := (h * ds + 4 * k) * hd
+            for p in 0..hd
+                t0.push(tr[a + p])
+            for p in 0..hd
+                t1.push(tr[a + hd + p])
+            for p in 0..hd
+                t2.push(tr[a + 2 * hd + p])
+            for p in 0..hd
+                t3.push(tr[a + 3 * hd + p])
     (t0, t1, t2, t3)
 
-## `cols4_split32` undone: the state by columns.
-fn cols4_join32(t0 List[f32], t1 List[f32], t2 List[f32], t3 List[f32], hd int) List[f32]
+## `cols4g_split32` undone: the state by columns.
+fn cols4g_join32(t0 List[f32], t1 List[f32], t2 List[f32], t3 List[f32], hd int, ds int, nhp int) List[f32]
     mut out := List[f32]()
     out.reserve(4 * t0.len())
-    for b in 0..t0.len() / hd
-        at := b * hd
-        for p in 0..hd
-            out.push(t0[at + p])
-        for p in 0..hd
-            out.push(t1[at + p])
-        for p in 0..hd
-            out.push(t2[at + p])
-        for p in 0..hd
-            out.push(t3[at + p])
+    for h in 0..nhp
+        for k in 0..ds / 4
+            a := (k * nhp + h) * hd
+            for p in 0..hd
+                out.push(t0[a + p])
+            for p in 0..hd
+                out.push(t1[a + p])
+            for p in 0..hd
+                out.push(t2[a + p])
+            for p in 0..hd
+                out.push(t3[a + p])
     out
-
-## Four columns of `ssm_col_in32` (`b` in each of the four lists of
-## `cols4_split32`) in one loop on single lanes: each row's sum adds the four
-## columns in order, so the bits are those of four `ssm_col_in32` steps.
-fn ssm_col4_32(
-    mut t0 List[f32],
-    mut t1 List[f32],
-    mut t2 List[f32],
-    mut t3 List[f32],
-    mut acc List[f32],
-    xdt List[f32],
-    b int,
-    da f32,
-    bc List[float],
-    bj int,
-    cj int,
-)
-    b0 := bc[bj].to_f32()
-    b1 := bc[bj + 1].to_f32()
-    b2 := bc[bj + 2].to_f32()
-    b3 := bc[bj + 3].to_f32()
-    c0 := bc[cj].to_f32()
-    c1 := bc[cj + 1].to_f32()
-    c2 := bc[cj + 2].to_f32()
-    c3 := bc[cj + 3].to_f32()
-    for p in 0..acc.len()
-        x := xdt[p]
-        v0 := t0[b + p] * da + b0 * x
-        t0[b + p] = v0
-        v1 := t1[b + p] * da + b1 * x
-        t1[b + p] = v1
-        v2 := t2[b + p] * da + b2 * x
-        t2[b + p] = v2
-        v3 := t3[b + p] * da + b3 * x
-        t3[b + p] = v3
-        acc[p] = (((acc[p] + v0 * c0) + v1 * c1) + v2 * c2) + v3 * c3
-
-## `ssm_col4_32` for the rows `p0..p1` alone.
-fn ssm_col4_32_rows(
-    mut t0 List[f32],
-    mut t1 List[f32],
-    mut t2 List[f32],
-    mut t3 List[f32],
-    mut acc List[f32],
-    xdt List[f32],
-    b int,
-    da f32,
-    bc List[float],
-    bj int,
-    cj int,
-    p0 int,
-    p1 int,
-)
-    b0 := bc[bj].to_f32()
-    b1 := bc[bj + 1].to_f32()
-    b2 := bc[bj + 2].to_f32()
-    b3 := bc[bj + 3].to_f32()
-    c0 := bc[cj].to_f32()
-    c1 := bc[cj + 1].to_f32()
-    c2 := bc[cj + 2].to_f32()
-    c3 := bc[cj + 3].to_f32()
-    for p in p0..p1
-        x := xdt[p]
-        v0 := t0[b + p] * da + b0 * x
-        t0[b + p] = v0
-        v1 := t1[b + p] * da + b1 * x
-        t1[b + p] = v1
-        v2 := t2[b + p] * da + b2 * x
-        t2[b + p] = v2
-        v3 := t3[b + p] * da + b3 * x
-        t3[b + p] = v3
-        acc[p] = (((acc[p] + v0 * c0) + v1 * c1) + v2 * c2) + v3 * c3
 
 ## The heads of `scan2_from32` from the old state `old` (lent).
 fn scan2_heads32(
@@ -1446,7 +1476,8 @@ fn ssm2_run(
     ch := ssm_channels(s)
     nt := projs.len()
     # Each token's convolution on its task, its window read from `projs`.
-    bcs := [conv_at(s, st, projs, di, t) par for t in 0..nt]
+    wt := conv_taps(s)
+    bcs := [conv_at4(s, st, projs, di, t, wt) par for t in 0..nt]
     sps := [dt_softplus(s, projs[t], di + ch) par for t in 0..nt]
     np := ssm_parts().min(nh)
     parts := [
@@ -1474,7 +1505,11 @@ fn ssm2_run(
 ## Mamba's scan of channels `c0` to `c1 - 1` (part `pt`) over the tokens of
 ## a run, from the state `old` (`scan2_run_part` for `scan1_part`): `xs[t]`,
 ## `sps[t]`, `bvs[t]` and `cvs[t]` token `t`'s convolved channels, time
-## steps, B and C. Each number is computed as `scan1_part` computes it.
+## steps, B and C. The part's state is held by columns (state number `j` of
+## channel `c0 + i` at `j * nc + i`), so the decays and each column's step
+## run on vectors across the channels (`scan1_decays`, `scan1_col`); each
+## number is computed as `scan1_part` computes it, a channel's sum over its
+## state numbers in the same order, so the bits are the same.
 fn scan1_run_part(
     s Ssm,
     old ref SsmState,
@@ -1489,35 +1524,74 @@ fn scan1_run_part(
 ) RunPart
     ds := s.d_state
     base := c0 * ds
-    n := (c1 - c0) * ds
-    mut cur := if old.rd == 0 then old.s[base..base + n] else old.rows[pt].v[0..n]
+    nc := c1 - c0
+    n := nc * ds
+    rows := if old.rd == 0 then old.s[base..base + n] else old.rows[pt].v[0..n]
+    mut cur := [rows[i * ds + j] for j in 0..ds for i in 0..nc]
+    at := [s.a[(c0 + i) * ds + j] for j in 0..ds for i in 0..nc]
     mut ys := List[List[float]]()
     mut sts := List[ref SsmPart]()
-    # The part's decays for a token in one loop on vectors (`part_decays`:
-    # the setup of the vector `exp` paid once a token, not once a channel).
-    mut da := List[float]()
-    mut args := List[float]()
+    mut da := [0.0 for _i in 0..n]
+    mut acc := [0.0 for _i in 0..nc]
+    mut xdt := [0.0 for _i in 0..nc]
+    dp := s.d[c0..c1]
     for t in 0..xs.len()
         x := xs[t]
-        sp := sps[t]
+        sp := sps[t][c0..c1]
         bv := bvs[t]
         cv := cvs[t]
-        mut y := List[float]()
-        y.reserve(c1 - c0)
-        part_decays(mut da, mut args, s.a, sp, c0, c1, ds)
-        for c in c0..c1
-            xdt := x[c] * sp[c]
-            at := c * ds - base
-            mut sum := 0.0
-            for j in 0..ds
-                v := cur[at + j] * da[at + j] + bv[j] * xdt
-                sum += v * cv[j]
-                cur[at + j] = v
-            y.push(sum + x[c] * s.d[c])
+        for i in 0..nc
+            xdt[i] = x[c0 + i] * sp[i]
+            acc[i] = 0.0
+        scan1_tok(mut cur, mut acc, mut da, at, sp, xdt, bv, cv, s.fexp)
+        y := [acc[i] + x[c0 + i] * dp[i] for i in 0..nc]
         if keep[t]
-            sts.push(ref SsmPart(v: joined(cur, y)))
+            sts.push(ref SsmPart(v: joined([cur[j * nc + i] for i in 0..nc for j in 0..ds], y)))
         ys.push(y)
     RunPart(ys: ys, sts: sts)
+
+## Column `b` of a part's decays by channels: `exp(sp[i] * at[b + i])`, one
+## loop on vectors (native.vec.7), each lane the bits of the scalar `exp`.
+fn scan1_decays(mut da List[float], at List[float], sp List[float], b int)
+    for i in 0..sp.len()
+        da[b + i] = (sp[i] * at[b + i]).exp()
+
+## `scan1_decays` by `fexp` (`Ssm.fexp`).
+fn scan1_fdecays(mut da List[float], at List[float], sp List[float], b int)
+    for i in 0..sp.len()
+        da[b + i] = fexp(sp[i] * at[b + i])
+
+## A token's step of a part by channels: its decays (`scan1_decays`, or by
+## `fexp`), then for each state number `j` in order each channel's number
+## decayed by its `da` plus `bv[j]` times its input, and added times `cv[j]`
+## to its sum (`acc`). The inner loops run on vectors (native.vec.4); this
+## function calls the decays so that it is not inlined, where its loop would
+## lose its vectors.
+fn scan1_tok(
+    mut cur List[float],
+    mut acc List[float],
+    mut da List[float],
+    at List[float],
+    sp List[float],
+    xdt List[float],
+    bv List[float],
+    cv List[float],
+    fx bool,
+)
+    nc := acc.len()
+    for j in 0..cur.len() / nc
+        if fx
+            scan1_fdecays(mut da, at, sp, j * nc)
+        else
+            scan1_decays(mut da, at, sp, j * nc)
+    for j in 0..cur.len() / nc
+        b := j * nc
+        bj := bv[j]
+        cj := cv[j]
+        for i in 0..nc
+            v := cur[b + i] * da[b + i] + bj * xdt[i]
+            cur[b + i] = v
+            acc[i] = acc[i] + v * cj
 
 ## Mamba's mixer over the tokens of a long prompt run (`ssm_mid` token after
 ## token, as `ssm2_run`): the convolution token after token, `ssm_x` and
@@ -1538,7 +1612,8 @@ fn ssm1_run(
     r := s.rank
     nt := projs.len()
     # Each token's convolution on its task, its window read from `projs`.
-    xs := [conv_at(s, st, projs, 0, t) par for t in 0..nt]
+    wt := conv_taps(s)
+    xs := [conv_at4(s, st, projs, 0, t, wt) par for t in 0..nt]
     xdbs := matvecs_k_ns(m.d, [s.xproj], m.bf, xs, mut ns)[0]
     mut dts := List[List[float]]()
     mut bvs := List[List[float]]()
