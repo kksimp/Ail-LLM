@@ -33,11 +33,12 @@ reference, its codebooks in `src/llm/iq_grids.ail` generated from ggml's `ggml-c
 (`AIL_LLM_WIDEN=0` keeps them in place, the low-memory form), and with
 `AIL_LLM_WIDEN=1` (for the GPU options) all IQ3 and IQ1 ones load as Q6_K instead, value for value, where every super-block's
 Q6_K scale is an exact half (experts within `AIL_LLM_WIDEN_MAX`), at 4 to 6 times the memory. IQ4_XS
-matrices and experts keep a Q8_0 copy (`src/llm/iqq8.ail`): each weight's `q`, the IQ4_NL value of
+matrices run in place on AIL's `rows_iq4_xs` (`qmoe_rows`). With `AIL_LLM_IQ2=copy` they and their
+experts keep a Q8_0 copy instead (`src/llm/iqq8.ail`): each weight's `q`, the IQ4_NL value of
 its nibble, as Q8_0 blocks (about 1.06 bytes a weight beside the file) and `d * (ls - 32)` the
-scale of each 32, folded in AIL (`AIL_LLM_IQ2=rows` keeps dequantized rows instead), experts only
+scale of each 32, folded in AIL, experts only
 while the file and copies stay within `AIL_LLM_WIDEN_MAX` MiB (4096 by default; the load's peak is
-about twice that); past it they stay dequantized rows. Ternary TQ2_0 and TQ1_0 experts within the
+about twice that). Ternary TQ2_0 and TQ1_0 experts within the
 same limit become Q2_K (scales 1, `d` and `dmin` the block's scale: exact) and run on its kernels. Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
 routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
