@@ -7,7 +7,7 @@
 # ours runs at the cloud's speed while llama.cpp runs 1.7x faster. Suspect: the Q4_K prompt kernel (vec_rq4k_a2, 67% of
 # the time) is ~3 KB of unrolled code a row, and Zen 3 decodes 16 bytes a clock when a loop misses its op cache.
 # Builds: "main" = Ail-LLM 5b9ca0a on its pinned AIL 7c606aa2; "roll" = the same with AIL test branch
-# claude/rq4k-roll-zen3 (e0d81e2b6: the AVX2 column-group loop rolled, same logits; ~5% slower on the Xeon).
+# claude/rq4k-roll-zen3 (0ffc05fd3: the AVX2 Q4_K column-group loop and Q6_K group loop rolled, same logits; 0-8% slower on the Xeon).
 # Runs at 1 thread, 3 interleaved rounds, best taken: main, roll, main AIL_CPU_GEMM=0 (two-pass Q4_K kernels),
 # main AIL_LLM_CPU_GLUE=0, llama-bench --repack 0. Then a cpu-clock perf profile of main if perf exists.
 set -u
@@ -15,7 +15,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="${WORK:-$HOME/zen3-pp1}"; mkdir -p "$WORK"; cd "$WORK"
 LOG="$WORK/log.txt"; OUT="$WORK/result.md"; : > "$LOG"
 say() { echo "[zen3-pp1] $*" | tee -a "$LOG" >&2; }
-LLMC=5b9ca0a; AILROLL=e0d81e2b6
+LLMC=5b9ca0a; AILROLL=0ffc05fd3
 PROMPT="$HERE/prompt.txt"; [ -f "$PROMPT" ] || { say "missing $PROMPT"; exit 1; }
 cp "$PROMPT" "$WORK/prompt.txt"; PROMPT="$WORK/prompt.txt"
 
