@@ -15,6 +15,7 @@
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   ./run.sh prefixcheck [MODEL...]          prefix files (recurrent states too) against fresh runs
+#   ./run.sh parcheck                      fails when AIL runs a `par for` of src on one thread (conc.par.13)
 #   ./run.sh q6check MODEL.gguf [-n N]     --act 8 --q6 fast against --act 8: greedy tokens, first difference
 #   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
 #   ./run.sh chat                          the chat window (std.app; builds the app host on first use)
@@ -189,6 +190,28 @@ case "$cmd" in
         build
         shift
         exec python3 tools/samebits.py "$exe" "$@"
+        ;;
+    parcheck)
+        # AIL prints conc.par.13 when a `par for` must run in order (a nested or changed list,
+        # an outer variable assigned in the body). The warning comes only from a build that
+        # checks every module, so this one builds with an empty cache into a scratch file.
+        ail_src
+        tmp="$(mktemp -d)"
+        st=0
+        out="$(XDG_CACHE_HOME="$tmp/cache" env -u AIL_ACCEL "$(ail_bin)" build --gc default src/main.ail -o "$tmp/ail-llm" 2>&1)" || st=$?
+        rm -rf "$tmp"
+        if [ "$st" -ne 0 ]; then
+            printf '%s\n' "$out" >&2
+            echo "parcheck: the build failed" >&2
+            exit 1
+        fi
+        found="$(printf '%s\n' "$out" | grep 'conc\.par\.13' || true)"
+        if [ -n "$found" ]; then
+            printf '%s\n' "$found"
+            echo "parcheck: $(printf '%s\n' "$found" | wc -l | tr -d ' ') par loops run in order" >&2
+            exit 1
+        fi
+        echo "parcheck: every par loop runs on the pool"
         ;;
     prefixcheck)
         build
