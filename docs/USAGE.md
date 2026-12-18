@@ -941,7 +941,7 @@ count near whole rounds of the pool (16 tasks of 96 rows on 8 threads, not 12 of
 leave a thread more work than it needs (IQ4_XS on 8 threads: 35 tasks run as 18 chunks of
 two), the tasks are at most 4 a thread, the larger first, each taking its rows a group of
 down's inputs at a time; elsewhere a task is a group, as before. `AIL_LLM_FFN_SPLIT=apart`
-packs down's input apart instead, for timing. In the 8-bit mode a GGUF block keeps its activations token-major in
+packs down's input apart instead, for timing. BitNet (TQ2_0, and TQ1_0 as TQ2_0) takes this path too: its norm before `o` runs on each run's tokens as they are packed, and down's input, normed a token at a time, is packed apart. In the 8-bit mode a GGUF block keeps its activations token-major in
 one list (`src/llm/pfglue.ail`): each norm packs as it scales, the products write their rows
 straight into the block with the bias or the residual added, the gate/up tasks pack down's
 input themselves, new half-precision KV blocks are built on the pool, and the collector may
