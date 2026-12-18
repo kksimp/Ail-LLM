@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# The single-precision CPU attention (AIL_LLM_CPU_ATT=f32) against the default exact one: prompt
+# The single-precision CPU attention (AIL_LLM_CPU_ATT=f32) against the exact one (AIL_LLM_CPU_ATT=exact): prompt
 # speed at about 1,000 and 4,500 tokens, alternating the two modes in fresh processes, with the
 # processor time of each run, and whether the greedy tokens after the prompt are the same.
 #
@@ -104,9 +104,7 @@ def main():
         for s in sizes:
             for mode in ("exact", "f32"):
                 env = dict(os.environ)
-                env.pop("AIL_LLM_CPU_ATT", None)
-                if mode == "f32":
-                    env["AIL_LLM_CPU_ATT"] = "f32"
+                env["AIL_LLM_CPU_ATT"] = mode
                 env["AIL_LLM_TIME_PROMPT"] = "1"
                 cmd = [exe, model, "--prompt-file", prompts[s][0], "-n", n] + extra
                 wall, cpu, e = run(cmd, env, f"build/attbench/{s}-{mode}-{r}.out")

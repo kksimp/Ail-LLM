@@ -12,7 +12,8 @@
 # gate a stream. The MLP is a mixture of experts in a latent width whose
 # router also reads routing features (of the streams' mean, the retrieval
 # and the routing history). The end of a pass scores a continuation that
-# the next pass's entries carry. A token runs alone (`metis_step`).
+# the next pass's entries carry. A token runs alone (`metis_step`), or a
+# pass of tokens together (`metis_steps`).
 
 pub struct MtLayer
     ## The pass's mix (stream by stream), read and write vectors of the
@@ -72,6 +73,36 @@ pub struct Metis
     cob float
     layers List[MtLayer]
 
+## `--act 8` on Metis's own matrices (`set_act8` does those of `m.layers`):
+## the depth memory's, the routing and continuation products, and each
+## layer's pass term, latent projections and experts.
+fn metis_set_act8(mut m Model, on bool)
+    mt0 := m.metis else return
+    mut mt := mt0
+    mt.sw.act8 = on
+    mt.mw.act8 = on
+    mt.q.act8 = on
+    mt.k.act8 = on
+    mt.v.act8 = on
+    mt.o.act8 = on
+    mt.rs.act8 = on
+    mt.rr.act8 = on
+    mt.rd.act8 = on
+    mt.rh.act8 = on
+    mt.chs.act8 = on
+    mt.chr.act8 = on
+    mt.chd.act8 = on
+    mt.chroute.act8 = on
+    for i in 0..mt.layers.len()
+        mut l := mt.layers[i]
+        l.ld.act8 = on
+        l.lu.act8 = on
+        l.lat_d.act8 = on
+        l.lat_u.act8 = on
+        l.mo = moe_set_act8(l.mo, on)
+        mt.layers[i] = l
+    m.metis = mt
+
 ## Whether `m` is Metis.
 fn is_metis(m Model) bool
     m.metis != none
@@ -81,8 +112,33 @@ fn mt_mean(xs List[List[float]]) List[float]
     n := xs.len().to_float()
     mut out := xs[0]
     for s in 1..xs.len()
-        out = [out[i] + xs[s][i] for i in 0..out.len()]
+        mt_add(mut out, 1.0, xs[s], false)
     [v / n for v in out]
+
+## `row[e] + a * x[e]` (`x[e]` alone when `scaled` is false) into each
+## `row[e]`, in place.
+fn mt_add(mut row List[float], a float, x List[float], scaled bool)
+    if scaled
+        for e in 0..row.len()
+            row[e] = row[e] + a * x[e]
+    else
+        for e in 0..row.len()
+            row[e] = row[e] + x[e]
+
+## The sum of the streams `xs` by `a[b]`, `a[b + 1]` and on, added in
+## stream order to zeros.
+fn mt_comb(xs List[List[float]], a List[float], b int) List[float]
+    mut row := [0.0 for _e in 0..xs[0].len()]
+    for k in 0..xs.len()
+        mt_add(mut row, a[b + k], xs[k], true)
+    row
+
+## `matvec` of each `qs[i]` on `xs[i]`, the same numbers: matrices of
+## dequantized rows in one parallel loop (`dq_each`), the others one by one.
+fn mt_each(m Model, qs List[QLin], xs List[List[float]]) List[List[float]]
+    if qs.all(|q| dq_each_ok(q))
+        return dq_each(m.d, qs, xs)
+    [matvec(m.d, qs[i], m.bf, xs[i]) for i in 0..qs.len()]
 
 ## A sublayer's input from the streams `xs` in pass `p`: the read vector's
 ## sum of the streams, normed by `w`, and the mix's streams (`hc_read`).
@@ -95,20 +151,8 @@ fn mt_read(
     eps float,
 )(List[float], List[List[float]])
     ns := xs.len()
-    dim := xs[0].len()
-    mut mixed := List[List[float]]()
-    for i in 0..ns
-        b := p * ns * ns + i * ns
-        mut row := [0.0 for _e in 0..dim]
-        for k in 0..ns
-            a := mix[b + k]
-            row = [row[e] + a * xs[k][e] for e in 0..dim]
-        mixed.push(row)
-    mut src := [0.0 for _e in 0..dim]
-    for k in 0..ns
-        a := read[p * ns + k]
-        src = [src[e] + a * xs[k][e] for e in 0..dim]
-    (rms(src, w, eps), mixed)
+    mixed := [mt_comb(xs, mix, p * ns * ns + i * ns) for i in 0..ns]
+    (rms(mt_comb(xs, read, p * ns), w, eps), mixed)
 
 ## The mixed streams with the sublayer's output `u` written back by the
 ## pass's write vector (`hc_write`).
@@ -130,7 +174,12 @@ fn mt_mem_read(
     dim := m.cfg.dim
     nm := mt.n_mem
     sc := 1.0 / nm.to_float().sqrt()
-    qs := matvecs_each(m.d, [mt.q for _s in 0..ns], m.bf, xs)
+    qs := if dq_each_ok(mt.q) then dq_each(m.d, [mt.q for _s in 0..ns], xs) else matvecs_each(
+        m.d,
+        [mt.q for _s in 0..ns],
+        m.bf,
+        xs,
+    )
     mut rets := List[List[float]]()
     for s in 0..ns
         w := softmax_of([bk[j].dot(qs[s]) * sc for j in 0..bk.len()])
@@ -138,7 +187,12 @@ fn mt_mem_read(
         for j in 0..bv.len()
             r = [r[i] + w[j] * bv[j][i] for i in 0..nm]
         rets.push(r)
-    projs := matvecs_each(m.d, [mt.o for _s in 0..ns], m.bf, rets)
+    projs := if dq_each_ok(mt.o) then dq_each(m.d, [mt.o for _s in 0..ns], rets) else matvecs_each(
+        m.d,
+        [mt.o for _s in 0..ns],
+        m.bf,
+        rets,
+    )
     mut out := List[List[float]]()
     for s in 0..ns
         mut z := mt.sgb[s]
@@ -160,10 +214,17 @@ fn mt_entry(
     j int,
 )(List[float], List[float])
     nm := mt.n_mem
-    a := matvec(m.d, mt.sw, m.bf, mt_mean(xs))
-    b := matvec(m.d, mt.mw, m.bf, summ.concat(meta))
+    ab := mt_each(m, [mt.sw, mt.mw], [mt_mean(xs), summ.concat(meta)])
+    a := ab[0]
+    b := ab[1]
     e := [a[i] + b[i] + mt.eb[j * nm + i] for i in 0..nm]
-    kv := matvecs(m.d, [mt.k, mt.v], m.bf, e)
+    kv := if dq_each_ok(mt.k)
+        and dq_each_ok(mt.v) then dq_each(m.d, [mt.k, mt.v], [e, e]) else matvecs(
+            m.d,
+            [mt.k, mt.v],
+            m.bf,
+            e,
+        )
     (kv[0], kv[1])
 
 ## The routing features: `tanh` of the state's, the retrieval's, the
@@ -176,15 +237,17 @@ fn mt_route(
     diff List[float],
     hist List[float],
 ) List[float]
-    mut f := matvec(m.d, mt.rs, m.bf, state)
-    if not retr.is_empty()
-        r := matvec(m.d, mt.rr, m.bf, retr)
-        f = [f[i] + r[i] for i in 0..f.len()]
-    if not diff.is_empty()
-        r := matvec(m.d, mt.rd, m.bf, diff)
-        f = [f[i] + r[i] for i in 0..f.len()]
-    if not hist.is_empty()
-        r := matvec(m.d, mt.rh, m.bf, hist)
+    mut qs := [mt.rs]
+    mut xs := [state]
+    for pair in [(mt.rr, retr), (mt.rd, diff), (mt.rh, hist)]
+        if not pair.1.is_empty()
+            qs.push(pair.0)
+            xs.push(pair.1)
+    # One loop for the products, added in the same order.
+    ps := mt_each(m, qs, xs)
+    mut f := ps[0]
+    for k in 1..ps.len()
+        r := ps[k]
         f = [f[i] + r[i] for i in 0..f.len()]
     [(f[i] + mt.rb[i]).tanh() for i in 0..f.len()]
 
@@ -198,16 +261,51 @@ fn mt_moe(
     feats List[float],
     nr int,
 )(List[float], List[float], float, float)
-    mo := ml.mo
     lat := matvec(m.d, ml.lat_d, m.bf, h)
-    lg := router_logits(m, mo.router, lat.concat(feats))
-    sel := [lg[e] + mo.sel_bias[e] for e in 0..lg.len()]
-    ids := expert_top_k(sel, mo.used)
-    w := softmax_of([lg[e] for e in ids])
+    y, summ, ent, top := mt_moe_mid(m, ml, lat, feats, nr)
+    (matvec(m.d, ml.lat_u, m.bf, y), summ, ent, top)
+
+## `mt_moe` in the latent width: the experts' output for the latent `lat`
+## (before `lat_u`), the routing summary, the entropy and the top probability.
+fn mt_moe_mid(
+    m Model,
+    ml MtLayer,
+    lat List[float],
+    feats List[float],
+    nr int,
+)(List[float], List[float], float, float)
+    mo := ml.mo
+    lg, ids, w := mt_pick(m, ml, lat, feats)
     ms, _xs := moe_gu(mo, ids, w, lat)
     gu := moe_mvs(m, ms, lat)
     ys := moe_down_all(m, mo, ids, gu)
     y := moe_sum(mo, w, ys, lat)
+    summ, ent, top := mt_stats(ml, lg, ids, w, nr)
+    (y, summ, ent, top)
+
+## The router's logits for the latent `lat` and routing features `feats`,
+## the picked experts and their weights.
+fn mt_pick(
+    m Model,
+    ml MtLayer,
+    lat List[float],
+    feats List[float],
+)(List[float], List[int], List[float])
+    mo := ml.mo
+    lg := router_logits(m, mo.router, lat.concat(feats))
+    sel := [lg[e] + mo.sel_bias[e] for e in 0..lg.len()]
+    ids := expert_top_k(sel, mo.used)
+    (lg, ids, softmax_of([lg[e] for e in ids]))
+
+## The routing summary (the picked experts' routing vectors by their
+## weights), the router's entropy and its top probability.
+fn mt_stats(
+    ml MtLayer,
+    lg List[float],
+    ids List[int],
+    w List[float],
+    nr int,
+)(List[float], float, float)
     mut summ := [0.0 for _i in 0..nr]
     for j in 0..ids.len()
         b := ids[j] * nr
@@ -219,7 +317,7 @@ fn mt_moe(
         ent -= v * (if v < 1e-9 then 1e-9 elif v > 1.0 then 1.0 else v).ln()
         if v > top
             top = v
-    (matvec(m.d, ml.lat_u, m.bf, y), summ, ent, top)
+    (summ, ent, top)
 
 ## Attention layer `l` (virtual layer `li`) of pass `p` on its normed input
 ## `h`: no positions, the low-rank pass term added to the fused qkv.
@@ -252,7 +350,11 @@ fn metis_step(m Model, mt Metis, mut c Cache, tok int) List[float]
     dim := m.cfg.dim
     eps := m.cfg.eps
     ns := mt.ns
-    ssm_begin(mut c)
+    # As `cpu_step_hidden`: with the states stepped in place (`ssm_inplace`)
+    # no snapshot a token, a mark every `SSM_MARK_EVERY`, so the Mamba-2
+    # layers' states are not shared and copied each token.
+    inpl := ssm_inplace(m)
+    ssm_begin_one(mut c, inpl)
     e := embed_row(m, tok)
     mut xs := [[e[i] + mt.se[i * ns + s] for i in 0..dim] for s in 0..ns]
     mut bk := List[List[float]]()
@@ -306,10 +408,11 @@ fn metis_step(m Model, mt Metis, mut c Cache, tok int) List[float]
         state := mt_mean(xs)
         diff := [state[i] - prev[i] for i in 0..dim]
         feats := mt_route(m, mt, state, retr, diff, hist)
-        h0 := matvec(m.d, mt.chs, m.bf, state)
-        h1 := matvec(m.d, mt.chr, m.bf, retr)
-        h2 := matvec(m.d, mt.chd, m.bf, diff)
-        h3 := matvec(m.d, mt.chroute, m.bf, feats)
+        hs := mt_each(m, [mt.chs, mt.chr, mt.chd, mt.chroute], [state, retr, diff, feats])
+        h0 := hs[0]
+        h1 := hs[1]
+        h2 := hs[2]
+        h3 := hs[3]
         hh := [silu1(h0[i] + h1[i] + h2[i] + h3[i] + mt.chb[i]) for i in 0..mt.chb.len()]
         mut logit := hh.dot(mt.co) + mt.cob
         mut ss := 0.0
@@ -327,8 +430,289 @@ fn metis_step(m Model, mt Metis, mut c Cache, tok int) List[float]
         entry += 1
         prev = state
     c.pos += 1
-    ssm_note(mut c)
+    ssm_note_one(mut c, inpl)
     mt_mean(xs)
+
+## `matvec` of `q` on each of `xs`: one product for them all
+## (`matvecs_k`, each the numbers of `matvec` for it alone).
+fn mt_mk(m Model, q QLin, xs List[List[float]]) List[List[float]]
+    if xs.len() == 1
+        return [matvec(m.d, q, m.bf, xs[0])]
+    matvecs_k(m.d, [q], m.bf, xs)[0]
+
+## `mt_mem_read` for each token's streams `xss` and memory (`bks`, `bvs`):
+## the queries and outputs of every token's streams in one product each.
+fn mt_mem_read_k(
+    m Model,
+    mt Metis,
+    xss List[List[List[float]]],
+    bks List[List[List[float]]],
+    bvs List[List[List[float]]],
+)(List[List[List[float]]], List[List[float]])
+    ns := mt.ns
+    dim := m.cfg.dim
+    nm := mt.n_mem
+    nt := xss.len()
+    sc := 1.0 / nm.to_float().sqrt()
+    qs := mt_mk(m, mt.q, xss.flatten())
+    rets := [mt_ret(qs[i], bks[i / ns], bvs[i / ns], sc, nm) par for i in 0..nt * ns]
+    projs := mt_mk(m, mt.o, rets)
+    mut outs := List[List[List[float]]]()
+    mut means := List[List[float]]()
+    for t in 0..nt
+        xs := xss[t]
+        mut out := List[List[float]]()
+        for s in 0..ns
+            mut z := mt.sgb[s]
+            for e in 0..dim
+                z += xs[s][e] * mt.sg[s * dim + e]
+            gt := sigmoid(z)
+            pr := projs[t * ns + s]
+            out.push([xs[s][e] + pr[e] * gt for e in 0..dim])
+        outs.push(out)
+        means.push(mt_mean(projs[t * ns..(t + 1) * ns]))
+    (outs, means)
+
+## One stream's retrieval from the memory (`mt_mem_read`).
+fn mt_ret(q List[float], bk List[List[float]], bv List[List[float]], sc float, nm int) List[float]
+    w := softmax_of([bk[j].dot(q) * sc for j in 0..bk.len()])
+    mut r := [0.0 for _i in 0..nm]
+    for j in 0..bv.len()
+        r = [r[i] + w[j] * bv[j][i] for i in 0..nm]
+    r
+
+## `mt_route` for each token (each list empty, or one a token).
+fn mt_route_k(
+    m Model,
+    mt Metis,
+    states List[List[float]],
+    retrs List[List[float]],
+    diffs List[List[float]],
+    hists List[List[float]],
+) List[List[float]]
+    nt := states.len()
+    mut fs := mt_mk(m, mt.rs, states)
+    for pair in [(mt.rr, retrs), (mt.rd, diffs), (mt.rh, hists)]
+        if not pair.1.is_empty()
+            rs := mt_mk(m, pair.0, pair.1)
+            fs = [[fs[t][i] + rs[t][i] for i in 0..fs[t].len()] for t in 0..nt]
+    [[(f[i] + mt.rb[i]).tanh() for i in 0..f.len()] for f in fs]
+
+## `mt_entry` for each token: their keys and values.
+fn mt_entry_k(
+    m Model,
+    mt Metis,
+    xss List[List[List[float]]],
+    summs List[List[float]],
+    metas List[List[float]],
+    j int,
+)(List[List[float]], List[List[float]])
+    nm := mt.n_mem
+    nt := xss.len()
+    a := mt_mk(m, mt.sw, [mt_mean(xs) for xs in xss])
+    b := mt_mk(m, mt.mw, [summs[t].concat(metas[t]) for t in 0..nt])
+    es := [[a[t][i] + b[t][i] + mt.eb[j * nm + i] for i in 0..nm] for t in 0..nt]
+    if nt == 1
+        kv := matvecs(m.d, [mt.k, mt.v], m.bf, es[0])
+        return ([kv[0]], [kv[1]])
+    kv := matvecs_k(m.d, [mt.k, mt.v], m.bf, es)
+    (kv[0], kv[1])
+
+## `mt_attn` for the normed inputs `hs` of tokens at `c.pos`, `c.pos + 1`
+## and on: every token's key and value in the cache, then each token's
+## attention over the positions up to its own.
+fn mt_attn_k(
+    m Model,
+    l Layer,
+    ml MtLayer,
+    li int,
+    p int,
+    hs List[List[float]],
+    mut c Cache,
+) List[List[float]]
+    cfg := m.cfg
+    nt := hs.len()
+    qkv := if nt == 1 then [[x] for x in matvecs(
+        m.d,
+        [l.q, l.k, l.v],
+        m.bf,
+        hs[0],
+    )] else matvecs_k(m.d, [l.q, l.k, l.v], m.bf, hs)
+    los := mt_mk(m, ml.lu, mt_mk(m, ml.ld, hs))
+    gt := ml.pg[p]
+    nq := qkv[0][0].len()
+    nk := qkv[1][0].len()
+    mut qs := List[List[float]]()
+    for t in 0..nt
+        lo := los[t]
+        qs.push([qkv[0][t][i] + lo[i] * gt for i in 0..nq])
+        k := [qkv[1][t][i] + lo[nq + i] * gt for i in 0..nk]
+        v := [qkv[2][t][i] + lo[nq + nk + i] * gt for i in 0..nk]
+        kv_add1(mut c.kv[li], k, v, m)
+    pos := c.pos
+    kv := c.kv[li]
+    atts := [
+        attention_ao(
+            qs[t],
+            kv,
+            pos + t + 1,
+            cfg.n_heads,
+            cfg.n_kv,
+            cfg.hd,
+            att_opt(cfg, l, pos + t + 1),
+        )
+        for t in 0..nt
+    ]
+    mt_mk(m, l.o, atts)
+
+## Feeds `toks` at `c.pos..` through Metis together and returns each
+## token's last hidden state: the numbers `metis_step` gives for each in
+## turn, with each product run once for all the tokens (`matvecs_k`) and each
+## token's experts on its own. The recurrent states go token by token; the
+## cache keeps every token's (a pass), or in a long prompt run those
+## `ssm_kept` names.
+fn metis_steps(m Model, mt Metis, mut c Cache, toks List[int], long bool) List[List[float]]
+    dim := m.cfg.dim
+    eps := m.cfg.eps
+    ns := mt.ns
+    nt := toks.len()
+    keep := if long then ssm_kept(c, nt) else [true for _t in 0..nt]
+    ssm_begin(mut c)
+    ssm_share(c.ss)
+    mut pend := [c.ss for _t in 0..nt]
+    mut xss := List[List[List[float]]]()
+    for tok in toks
+        e := embed_row(m, tok)
+        xss.push([[e[i] + mt.se[i * ns + s] for i in 0..dim] for s in 0..ns])
+    mut bks := [List[List[float]]() for _t in 0..nt]
+    mut bvs := [List[List[float]]() for _t in 0..nt]
+    mut prev := [mt_mean(xs) for xs in xss]
+    mut hist := [List[float]() for _t in 0..nt]
+    mut cont := [0.0 for _t in 0..nt]
+    mut entry := 0
+    for p in 0..mt.n_pass
+        mut summ := [List[float]() for _t in 0..nt]
+        mut ent := [0.0 for _t in 0..nt]
+        mut conf := [0.0 for _t in 0..nt]
+        for ip in 0..mt.n_phys
+            li := p * mt.n_phys + ip
+            l := m.layers[li]
+            ml := mt.layers[ip]
+            mut retr := List[List[float]]()
+            if not bks[0].is_empty()
+                nx, r := mt_mem_read_k(m, mt, xss, bks, bvs)
+                xss = nx
+                retr = r
+            feats := mt_route_k(
+                m,
+                mt,
+                [mt_mean(xs) for xs in xss],
+                retr,
+                [],
+                if hist[0].is_empty() then [] else hist,
+            )
+            rd := [mt_read(xss[t], ml.mix_a, ml.read_a, l.ln1, p, eps) par for t in 0..nt]
+            hs := [r.0 for r in rd]
+            mixed := [r.1 for r in rd]
+            mut cur := List[List[float]]()
+            if ml.att
+                cur = mt_attn_k(m, l, ml, li, p, hs, mut c)
+            elif s := l.ssm
+                proj := mt_mk(m, s.inp, hs)
+                mut ys := List[List[float]]()
+                if long and s.v2 and not s.heads
+                    # The run's scan at once (`ssm2_run`), as
+                    # `ssm_layer_multi` takes it: the numbers of the steps.
+                    runs, nsts := ssm2_run(m, s, c.ss[li], proj, keep)
+                    ys = runs
+                    c.ss[li] = nsts[nt - 1]
+                    for t in 0..nt
+                        if keep[t]
+                            pend[t][li] = nsts[t]
+                for t in 0..(if ys.is_empty() then nt else 0)
+                    y0, nst := ssm_mid(m, s, c.ss[li], proj[t])
+                    c.ss[li] = nst
+                    if keep[t]
+                        # Kept for the token: the next token must not step it in place.
+                        nst.shared = true
+                        pend[t][li] = nst
+                    ys.push(y0)
+                cur = mt_mk(m, s.out, ys)
+            rd2 := [
+                mt_read(
+                    mt_write(mixed[t], ml.write_a, cur[t], p),
+                    ml.mix_f,
+                    ml.read_f,
+                    l.ln2,
+                    p,
+                    eps,
+                ) par
+                for t in 0..nt
+            ]
+            h2s := [r.0 for r in rd2]
+            mixed2 := [r.1 for r in rd2]
+            lats := mt_mk(m, ml.lat_d, h2s)
+            # Each token's picks, then every expert's tokens together
+            # (`moe_tokens_picked`): the numbers of `mt_moe_mid`.
+            pk := [mt_pick(m, ml, lats[t], feats[t]) for t in 0..nt]
+            ys := moe_tokens_picked(m, ml.mo, [(q.1, q.2) for q in pk], lats)
+            mids := [mt_stats(ml, pk[t].0, pk[t].1, pk[t].2, mt.n_route) par for t in 0..nt]
+            outs := mt_mk(m, ml.lat_u, ys)
+            for t in 0..nt
+                summ[t] = mids[t].0
+                if ml.att or ip == mt.n_phys - 1
+                    ent[t] = mids[t].1
+                    conf[t] = mids[t].2
+                xss[t] = mt_write(mixed2[t], ml.write_f, outs[t], p)
+                hist[t] = if hist[t].is_empty() then [0.5 * v for v in summ[t]] else [
+                    0.5 * hist[t][i] + 0.5 * summ[t][i]
+                    for i in 0..summ[t].len()
+                ]
+            if ml.att
+                ks, vs := mt_entry_k(
+                    m,
+                    mt,
+                    xss,
+                    summ,
+                    [[ent[t], conf[t], cont[t]] for t in 0..nt],
+                    entry,
+                )
+                for t in 0..nt
+                    bks[t].push(ks[t])
+                    bvs[t].push(vs[t])
+                entry += 1
+        nx, retr := mt_mem_read_k(m, mt, xss, bks, bvs)
+        xss = nx
+        states := [mt_mean(xs) for xs in xss]
+        diffs := [[states[t][i] - prev[t][i] for i in 0..dim] for t in 0..nt]
+        feats := mt_route_k(m, mt, states, retr, diffs, hist)
+        h0 := mt_mk(m, mt.chs, states)
+        h1 := mt_mk(m, mt.chr, retr)
+        h2 := mt_mk(m, mt.chd, diffs)
+        h3 := mt_mk(m, mt.chroute, feats)
+        for t in 0..nt
+            hh := [
+                silu1(h0[t][i] + h1[t][i] + h2[t][i] + h3[t][i] + mt.chb[i])
+                for i in 0..mt.chb.len()
+            ]
+            mut logit := hh.dot(mt.co) + mt.cob
+            mut ss := 0.0
+            mut dd := 0.0
+            for i in 0..dim
+                ss += states[t][i] * states[t][i]
+                dd += diffs[t][i] * diffs[t][i]
+            scale := (ss / dim.to_float()).sqrt().max(1e-6)
+            innov := (dd / dim.to_float()).sqrt()
+            logit += (innov / scale).tanh() - 0.5
+            cont[t] = sigmoid(if logit > mt.lim then mt.lim elif logit < -mt.lim then -mt.lim else logit)
+        ks, vs := mt_entry_k(m, mt, xss, summ, [[ent[t], conf[t], cont[t]] for t in 0..nt], entry)
+        for t in 0..nt
+            bks[t].push(ks[t])
+            bvs[t].push(vs[t])
+        entry += 1
+        prev = states
+    ssm_keep_long(mut c, pend, keep)
+    [mt_mean(xs) for xs in xss]
 
 ## Layer prefix `p`'s pass vectors of `name` (`hc_attn_mix` and the like):
 ## `n` numbers a pass.
