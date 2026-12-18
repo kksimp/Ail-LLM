@@ -92,7 +92,7 @@ busy_reason() {
   if [ -n "$WSL" ]; then
     # WSL2 sees only its own load: ask Windows for its CPU use and for a Windows-side gate.
     local w
-    w=$(powershell.exe -NoProfile -Command '$c = (Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average; $g = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "win-gate|self-host\\run" }).Count; "$c $g"' 2>/dev/null | tr -d '\r')
+    w=$(powershell.exe -NoProfile -Command '$c = (Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average; $g = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "win-gat[e]|self-hos[t]\\run" }).Count; "$c $g"' 2>/dev/null </dev/null | tr -d '\r')
     set -- $w
     if [ -n "${2:-}" ] && [ "$2" -gt 0 ]; then echo "an AIL gate is running on Windows"; return; fi
     if [ -n "${1:-}" ] && [ "$1" -ge "${WIN_QUIET_PCT:-25}" ]; then echo "Windows CPU at $1%"; return; fi
@@ -123,9 +123,9 @@ setup_ail_llm() {
   say "building Ail-LLM $AILLLM_SHA (log $WORK/logs/build-$AILLLM_SHA.log)"
   rm -f "$d/build/ail-llm"
   if [ -n "${AIL:-}" ]; then
-    ( cd "$d" && AIL="$AIL" ./run.sh build ) >"$WORK/logs/build-$AILLLM_SHA.log" 2>&1
+    ( cd "$d" && AIL="$AIL" ./run.sh build ) >"$WORK/logs/build-$AILLLM_SHA.log" 2>&1 </dev/null
   else
-    ( cd "$d" && ./run.sh build ) >"$WORK/logs/build-$AILLLM_SHA.log" 2>&1
+    ( cd "$d" && ./run.sh build ) >"$WORK/logs/build-$AILLLM_SHA.log" 2>&1 </dev/null
   fi
   [ -x "$d/build/ail-llm" ] || { say "build failed, see the log"; exit 1; }
   BIN="$d/build/ail-llm"
@@ -192,7 +192,7 @@ fetch_model() { # name hfpath
   if [ "${free:-0}" -lt 16 ]; then say "not fetching $1: under 16 GB free"; return 1; fi
   url="https://huggingface.co/$repo/resolve/main/$file"
   say "fetching $1 ($url)"
-  curl -fsSL -o "$dest.part" "$url" && mv "$dest.part" "$dest" && echo "$dest"
+  curl -fsSL -o "$dest.part" "$url" </dev/null && mv "$dest.part" "$dest" && echo "$dest"
 }
 
 # --- Timing --------------------------------------------------------------------------------------
@@ -209,7 +209,7 @@ EOF
 # One ail-llm run: prints "pp_tok pp_tps tg_tps".
 ail_run() { # model threads
   local o
-  o=$(AIL_HUGE_PAGES=1 AIL_THREADS="$2" AIL_LLM_IGNORE_EOS=1 "$BIN" "$1" --prompt-file "$PROMPT" -n $((GEN + 1)) $AIL_ARGS 2>&1)
+  o=$(AIL_HUGE_PAGES=1 AIL_THREADS="$2" AIL_LLM_IGNORE_EOS=1 "$BIN" "$1" --prompt-file "$PROMPT" -n $((GEN + 1)) $AIL_ARGS 2>&1 </dev/null)
   echo "$o" >>"$LOG"
   echo "$o" | awk '
     /prompt [0-9]+ tok in/ { for (i = 1; i <= NF; i++) { if ($i == "prompt" && $(i+2) == "tok") pt = $(i+1); } }
@@ -222,7 +222,7 @@ ail_run() { # model threads
 llama_run() { # model threads args...
   local m="$1" t="$2"; shift 2
   local o
-  o=$("$LB" -m "$m" -t "$t" -r 1 -o csv $LLAMA_FLAGS "$@" 2>>"$LOG")
+  o=$("$LB" -m "$m" -t "$t" -r 1 -o csv $LLAMA_FLAGS "$@" 2>>"$LOG" </dev/null)
   echo "$o" >>"$LOG"
   echo "$o" | python3 -c '
 import csv, sys
@@ -251,10 +251,23 @@ while read -r name pats hf; do
   if [ -z "$f" ] && [ "${FETCH:-0}" = 1 ]; then f=$(fetch_model "$name" "$hf"); fi
   if [ -z "$f" ]; then MISSING="$MISSING $name"; continue; fi
   case "$f" in /Volumes/*) if [ "$OS" = Darwin ] && [ "${ALLOW_VOLUMES:-0}" != 1 ]; then SKIPPED="$SKIPPED $name(on /Volumes)"; continue; fi;; esac
+  # WSL2: Windows drives (/mnt/<letter>, 9P drvfs) page in far slower than ext4 and cut ail-llm's
+  # prompt speed by up to 3x (2026-12-18, Eva's PC). Time from a copy on ext4 (LOCAL_COPY=0: as is).
+  if [ -n "$WSL" ] && [ "${LOCAL_COPY:-1}" = 1 ]; then
+    case "$f" in /mnt/[a-z]/*)
+      mkdir -p "$WORK/models"
+      lc="$WORK/models/$(basename "$f")"
+      if [ ! -f "$lc" ] || [ "$(stat -c %s "$lc")" != "$(stat -c %s "$f")" ]; then
+        say "$name: copying to ext4 ($lc)"
+        cp "$f" "$lc.part" && mv "$lc.part" "$lc"
+      fi
+      [ -f "$lc" ] && f="$lc";;
+    esac
+  fi
   say "$name: $f"
   wait_quiet || { SKIPPED="$SKIPPED $name(busy)"; continue; }
   # Warm-up, untimed: the file into the page cache, the binaries' pages in.
-  AIL_THREADS="$THREADS" "$BIN" "$f" "Hello" -n 1 $AIL_ARGS >/dev/null 2>&1
+  AIL_THREADS="$THREADS" "$BIN" "$f" "Hello" -n 1 $AIL_ARGS >/dev/null 2>&1 </dev/null
   llama_run "$f" "$THREADS" -p 16 -n 0 >/dev/null
   # Interleaved: for each run, ours then llama.cpp at 1 thread, then at THREADS.
   a1p=""; a1g=""; aNp=""; aNg=""; l1p=""; l1g=""; lNp=""; lNg=""; ptok=400
