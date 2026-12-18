@@ -812,6 +812,14 @@ The next-token KL divergence from the default mode's distribution, after prompts
 2,042 tokens, goes from 0.0006-0.0068 to 0.0067-0.017; llama.cpp's own CPU logits for the
 same tokens are 0.0053-0.016 from it.
 
+Q3_K matrices take the same form (AIL's `rows_q3_k_sb`): one `i8` scale a super-block, the
+group scales joined in integers, one fold a super-block in double, no correction;
+`AIL_LLM_Q6SB=0` turns both off. On a 1.5B Q3_K_S file (cloud x86-64, 4 threads, `--act 8`,
+450-token prompt, 2026-12-13) the prompt goes from 69 to 119 tok/s and decode from 24.8 to
+32.3 (llama.cpp `--repack 0`: 214 and 21.7). The next-token KL from the exact mode over the
+`tools/modecheck.py` prompts goes from 0.0010 (max 0.0018) to 0.0126 (max 0.0356); all 12
+outputs stay identical for 8 tokens.
+
 ## 16-bit activations, an opt-in mode (`--act 16`)
 
 `--act 16` rounds each group of 64 inputs of a 4-bit layer to a 16-bit integer by its
@@ -1022,7 +1030,10 @@ planes each, or 16 tokens with `--act 8`. A token gives the same bits in a block
 on weights that are not in cache.
 
 F16 and BF16 matrices run by dequantized rows (slower than the kernels); Q4_1 and Q5_1 matrices run on the Q4_0 and
-Q5_0 kernels from a copy made at load, plus a table of each block's offset (`AIL_LLM_Q41=rows`: dequantized rows). Q5_0,
+Q5_0 kernels from a copy made at load, plus a table of each block's offset (`AIL_LLM_Q41=rows`: dequantized rows); with
+`--act 8` they run in place on AIL's `rows_q4_1` and `rows_q5_1`, and a run that starts in that mode makes no copy (a 1.5B
+Q4_1 file: load 2.4 s to 10 ms, peak memory 1.18-1.33 GB to 0.98-1.0; Q5_1 1.48-1.52 to 1.17). An exact-mode product on
+such a run (a later `--act` change) takes the dequantized rows. Q5_0,
 IQ4_NL, IQ4_XS and MXFP4 matrices and experts with `--act 8` (and IQ4_XS and MXFP4 in exact mode) run in place on AIL's row calls (`rows_q5_0`,
 `rows_iq4_nl`, `rows_iq4_xs`, `rows_mxfp4`: `qmoe_rows`), one token alone or a pass's tokens
 in the lanes of one call (kksimp/ail 2587: the rows rewritten as Q8_0 blocks in scratch and

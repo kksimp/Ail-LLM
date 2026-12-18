@@ -248,7 +248,7 @@ fn dq_rows(d bytes, m QLin, x List[float], r0 int, r1 int) List[float]
     if has_iqc(m)
         return iqc_rows(d, m, iqc_pack_seq(x, m), r0, r1)
     if has_q41(m)
-        return q41_rows_seq(m, x, r0, r1)
+        return q41_rows_seq(d, m, x, r0, r1)
     inplace := m.fmt == FMT_F16 or m.fmt == FMT_F32 or m.fmt == FMT_BF16 or is_iq(m.fmt)
     mut out := List[float]()
     out.reserve(r1 - r0)
@@ -309,7 +309,7 @@ pub fn dq_matvecs(d bytes, m QLin, xs0 List[List[float]]) List[List[float]]
     if has_iqc(m)
         return [iqc_matvec(d, m, x) for x in xs0]
     if has_q41(m)
-        return [q41_matvec(d, m, x) for x in xs0]
+        return q41_matvecs(d, m, xs0)
     if m.llr
         return dq_matvecs_in(d, m, [llama_input(x, m.fmt) for x in xs0])
     dq_matvecs_in(d, m, xs0)
@@ -381,7 +381,7 @@ fn dq_rows_k(d bytes, m QLin, xs List[List[float]], r0 int, r1 int) List[List[fl
     if has_iqc(m)
         return [iqc_rows(d, m, iqc_pack_seq(x, m), r0, r1) for x in xs]
     if has_q41(m)
-        return [q41_rows_seq(m, x, r0, r1) for x in xs]
+        return [q41_rows_seq(d, m, x, r0, r1) for x in xs]
     nt := xs.len()
     inplace := m.fmt == FMT_F16 or m.fmt == FMT_F32 or m.fmt == FMT_BF16
     mut out := [List[float]() for _t in 0..nt]
@@ -487,6 +487,8 @@ fn krows_n(mut ys List[float], d bytes, m QLin, r0 int, r1 int, gb GBlock, j int
         ys.rows_q5_k(d[w..e], gb.runs[j], gb.sx[j], [], nb, r0, r1)
     elif m.fmt == FMT_Q2_K
         ys.rows_q2_k(d[w..e], gb.runs[j], gb.sx[j], [], nb, r0, r1)
+    elif q3sb(m)
+        ys.rows_q3_k_sb(d[w..e], gb.runs[j], gb.sx[j], nb, r0, r1)
     elif m.fmt == FMT_Q3_K
         ys.rows_q3_k(d[w..e], gb.runs[j], gb.sx[j], gb.cx[j], nb, r0, r1)
     elif m.fmt == FMT_Q4_K and gb.planes == 1
@@ -1037,13 +1039,22 @@ Q6_GROUP := 16
 fn q6sb(m QLin) bool
     m.sb and m.act8 and not m.q6f and m.fmt == FMT_Q6_K
 
-## The inputs that share an activation scale in `m`'s products: a super-block
-## (256) for `q6sb` and for IQ4_XS in the 8-bit mode (`xsk`), else `m.group`.
-fn agroup(m QLin) int
-    if q6sb(m) or xsk(m) then Q4K_GROUP else m.group
+## Whether `m`'s 8-bit products are Q3_K's at one activation scale a
+## super-block (`QLin.sb`): `rows_q3_k_sb` (AIL type.bytes.81), as `q6sb`
+## for Q6_K; the rounding correction `cx` is dropped, as llama.cpp's Q8_K
+## activations have none.
+fn q3sb(m QLin) bool
+    m.sb and m.act8 and m.fmt == FMT_Q3_K
 
-## Whether the 8-bit mode puts dense Q6_K matrices on `rows_q6_k_sb`
-## (`q6sb`): on unless `AIL_LLM_Q6SB=0`.
+## The inputs that share an activation scale in `m`'s products: a super-block
+## (256) for `q6sb`, `q3sb` and for IQ4_XS in the 8-bit mode (`xsk`), else
+## `m.group`.
+fn agroup(m QLin) int
+    if q6sb(m) or q3sb(m) or xsk(m) then Q4K_GROUP else m.group
+
+## Whether the 8-bit mode puts dense Q6_K and Q3_K matrices on
+## `rows_q6_k_sb` and `rows_q3_k_sb` (`q6sb`, `q3sb`): on unless
+## `AIL_LLM_Q6SB=0`.
 pub fn q6sb_on() bool
     (env.get("AIL_LLM_Q6SB") else "") != "0"
 
@@ -1057,6 +1068,10 @@ fn rows16(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p G
     if p.sf.len() > 0
         # `--q6 fast` (`gpack_q6f`): one token on the fast kernel.
         ys.rows_q6_k_fast(d[m.woff..m.woff + m.rows * rb], p.xf, p.sf, nsb, a, b)
+        return
+    if q3sb(m)
+        # One scale a super-block (`agroup`): every row count on the kernel.
+        ys.rows_q3_k_sb(d[m.woff..m.woff + m.rows * rb], p.xr, p.sx, nsb, a, b)
         return
     if kfused(m, a, b) and q3
         ys.rows_q3_k(d[m.woff..m.woff + m.rows * rb], p.xr, p.sx, p.cx, nsb, a, b)
@@ -2004,6 +2019,9 @@ fn gmatvecs_k_runs(
     t0 int,
     t1 int,
     k int,
+    post int,
+    rxs List[List[float]],
+    x0 int,
 ) List[List[List[float]]]
     np := (t1 - t0 + k - 1) / k
     mut gi := List[int]()
@@ -2032,17 +2050,38 @@ fn gmatvecs_k_runs(
             a := t0 + p * k
             b := t1.min(a + k)
             ps.push([gkblock_at(xs, a, b, ms[li]) for li in lead])
+    gk_runs_out(d, ms, bf, ps, gi, t0, t1, k, post, rxs, x0)
+
+## `gmatvecs_k_runs` of passes already packed (`ps`, `gi` as its own).
+fn gk_runs_out(
+    d bytes,
+    ms List[QLin],
+    bf List[float],
+    ps List[List[GBlock]],
+    gi List[int],
+    t0 int,
+    t1 int,
+    k int,
+    post int,
+    rxs List[List[float]],
+    x0 int,
+) List[List[List[float]]]
     mut total := 0
     for m in ms
         total += m.rows
     rs := gk_step(total)
-    steps := (total + rs - 1) / rs
     # Q4_K packings with one plane: every pass's run end to end, so each task makes a matrix's rows in one call for all
     # the passes (AIL's runs of 16, type.bytes.33: each row's super-block decoded once for up to eight runs).
+    mut lead := List[int]()
+    for mi in 0..ms.len()
+        if gi[mi] == lead.len()
+            lead.push(mi)
+    nl := lead.len()
     big := [gk_runs_of(ps, i, ms[lead[i]]) for i in 0..nl]
     nr0 := t1 - t0
-    if nl == 1 and big[0].xt.len() > 0 and ms.all(|m| m.fmt == FMT_Q4_K)
+    if post == POST_NONE and nl == 1 and big[0].xt.len() > 0 and ms.all(|m| m.fmt == FMT_Q4_K)
         # Every matrix on the one call: each token's rows read straight from the tasks' outputs (`row * nt + token`).
+        steps := (total + rs - 1) / rs
         bparts := [gstack_big(d, ms, i * rs, total.min((i + 1) * rs), big[0]) par for i in 0..steps]
         mut bouts := List[List[List[float]]]()
         mut bat := 0
@@ -2050,32 +2089,127 @@ fn gmatvecs_k_runs(
             bouts.push([gk_out_big(bparts, rs, bat, m.rows, nr0, j, m.bias) par for j in 0..nr0])
             bat += m.rows
         return bouts
-    parts := [
-        gstack_kp(d, ms, bf, i * rs, total.min((i + 1) * rs), ps, gi, big) par
-        for i in 0..steps
-    ]
+    parts := gk_parts(d, ms, bf, ps, gi, total, rs, big)
     # Each token of every pass on its own task, one parallel loop a matrix:
     # a loop a pass was a region of a pass's few tokens (Granite 4.0 H 350M,
     # 1800 tokens: about 23,000 regions, now 5,500).
     nr := t1 - t0
-    mut outs := List[List[List[float]]]()
+    nm := ms.len()
+    mut ats := List[int]()
     mut at := 0
     for m in ms
-        outs.push([
-            gk_out_p(
-                parts,
-                rs,
-                j / k,
-                at,
-                m.rows,
-                t1.min(t0 + (j / k + 1) * k) - (t0 + j / k * k),
-                j % k,
-                m.bias,
-            ) par
-            for j in 0..nr
-        ])
+        ats.push(at)
         at += m.rows
+    # Every matrix's tokens in one parallel loop (queries, keys and values:
+    # a loop a matrix was three regions of small tasks), task `q` matrix
+    # `q / nr`'s token `q % nr`.
+    mut fl := [
+        gk_out_p(
+            parts,
+            rs,
+            q % nr / k,
+            ats[q / nr],
+            ms[q / nr].rows,
+            t1.min(t0 + (q % nr / k + 1) * k) - (t0 + q % nr / k * k),
+            q % nr % k,
+            ms[q / nr].bias,
+            post,
+            rxs,
+            x0 + t0 + q % nr,
+        ) par
+        for q in 0..nm * nr
+    ]
+    # Each list taken out (`pop`, from the last); indexing would copy it.
+    mut outs := [[List[float]() for _j in 0..nr] for _m in ms]
+    for mi in 0..nm
+        for j in 0..nr
+            outs[nm - 1 - mi][nr - 1 - j] = fl.pop() else []
     outs
+
+## The products of `gk_runs_out`: `parts[task][pass]`, `rs` rows a task (`big`: `gk_runs_of` a packing, or empty).
+fn gk_parts(
+    d bytes,
+    ms List[QLin],
+    bf List[float],
+    ps List[List[GBlock]],
+    gi List[int],
+    total int,
+    rs int,
+    big List[GRuns],
+) List[List[List[float]]]
+    steps := (total + rs - 1) / rs
+    [gstack_kp(d, ms, bf, i * rs, total.min((i + 1) * rs), ps, gi, big) par for i in 0..steps]
+
+## True where `gmlp_gelu_runs` takes up and down for `nt` tokens.
+fn gmlp_gelu_ok(up QLin, down QLin, nt int) bool
+    k := steps_max(up.act8)
+    k == 16
+        and nt > k
+        and nt % k != 1
+        and gguf_k([up], k)
+        and gguf_k([down], k)
+        and gpack_rows(up)
+        and gpack_rows(down)
+
+## Down of up's 8-bit GELU (`POST_GELU8`) for the tokens `xs`, in passes as
+## `gmatvecs_k_runs` takes them: each pass's tokens copied out of up's
+## products, through the GELU and packed for down in one task (a loop
+## copying each token out, then one packing the runs, were two regions). The
+## numbers of `matvec_k_post` then `matvecs_k_ns` of down.
+fn gmlp_gelu_runs(
+    d bytes,
+    up QLin,
+    down QLin,
+    bf List[float],
+    xs List[List[float]],
+    post int,
+    rxs List[List[float]],
+) List[List[float]]
+    nt := xs.len()
+    k := steps_max(up.act8)
+    np := (nt + k - 1) / k
+    rs0 := [grun_toks(xs, q * k, nt.min((q + 1) * k), up) par for q in 0..np]
+    ups := [[gblock_join([rs0[p]], nt.min((p + 1) * k) - p * k, up.cols, up)] for p in 0..np]
+    urs := gk_step(up.rows)
+    parts := gk_parts(d, [up], bf, ups, [0], up.rows, urs, [])
+    runs := [gk_gelu_run(parts, urs, p, up.rows, nt.min((p + 1) * k) - p * k, up.bias, down) par for p in 0..np]
+    dps := [[gblock_join([runs[p]], nt.min((p + 1) * k) - p * k, down.cols, down)] for p in 0..np]
+    mut outs := gk_runs_out(d, [down], bf, dps, [0], 0, nt, k, post, rxs, 0)
+    outs.pop() else []
+
+## Pass `p`'s `nt` tokens of up's products (`gk_out_p` of each, `POST_GELU8`)
+## end to end, packed for `down` (`grun_toks`).
+fn gk_gelu_run(
+    parts List[List[List[float]]],
+    rs int,
+    p int,
+    rows int,
+    nt int,
+    bias List[float],
+    down QLin,
+) GRun
+    mut run := List[float]()
+    run.reserve(nt * rows)
+    mut y := List[float]()
+    y.reserve(rows)
+    for t in 0..nt
+        y.clear()
+        mut r := 0
+        while r < rows
+            pi := r / rs
+            e := rows.min((pi + 1) * rs)
+            src := parts[pi][p]
+            for kk in r - pi * rs..e - pi * rs
+                y.push(src[kk * nt + t])
+            r = e
+        if bias.len() > 0
+            for i in 0..rows
+                y[i] += bias[i]
+        gelu_fast_in(mut y)
+        run.extend(y)
+    mut s := List[float]()
+    b := s.pack_i8_rows_block(run, agroup(down), gmid(down.fmt), nt)
+    GRun(b: b, s: s)
 
 ## Rows a task of `gmatvecs_k_runs` takes for `total` rows: `ROWS_STEP`,
 ## or half that below 16 of them (a 768-row product had 6 tasks for 4
@@ -2096,7 +2230,7 @@ fn gstack_kp(
     big List[GRuns],
 ) List[List[float]]
     np := ps.len()
-    if np < 2 or not ms.any(|m| m.fmt == FMT_Q4_K)
+    if np < 2 or big.len() == 0 or not ms.any(|m| m.fmt == FMT_Q4_K)
         return [gstack_ki(d, ms, bf, a, b, ps[p], gi) for p in 0..np]
     nt := big[0].nt
     mut outs := [List[float]() for _p in 0..np]
@@ -2193,8 +2327,28 @@ fn gk_runs_of(ps List[List[GBlock]], i int, m QLin) GRuns
             sx.extend(ps[p][i].sx[0][bq * n..bq * n + n])
     GRuns(xt: bytes.from_list(xl), sx: sx, nt: nt)
 
-## `gk_out` of pass `p` of `gmatvecs_k_runs`' parts (`parts[task][p]`).
-fn gk_out_p(parts List[List[List[float]]], rs int, p int, at int, rows int, nt int, t int, bias List[float]) List[float]
+## What `gk_out_p` does to each token's list after its bias, in the task
+## that copies it out (a loop of its own was a region of small tasks): nothing,
+## the 8-bit mode's GELU (`gelu_fast_in`), or the residual `rxs[xi]` added.
+POST_NONE := 0
+POST_GELU8 := 1
+POST_RES := 2
+
+## `gk_out` of pass `p` of `gmatvecs_k_runs`' parts (`parts[task][p]`), then
+## `post` (`POST_NONE`; the residual is `rxs[xi]`).
+fn gk_out_p(
+    parts List[List[List[float]]],
+    rs int,
+    p int,
+    at int,
+    rows int,
+    nt int,
+    t int,
+    bias List[float],
+    post int,
+    rxs List[List[float]],
+    xi int,
+) List[float]
     mut y := List[float]()
     y.reserve(rows)
     mut r := at
@@ -2208,7 +2362,16 @@ fn gk_out_p(parts List[List[List[float]]], rs int, p int, at int, rows int, nt i
     if bias.len() > 0
         for i in 0..rows
             y[i] += bias[i]
+    if post == POST_GELU8
+        gelu_fast_in(mut y)
+    elif post == POST_RES
+        res_in(mut y, rxs[xi])
     y
+
+## `y[i] = x[i] + y[i]` for each of `y`'s numbers (`res_add`'s sums).
+fn res_in(mut y List[float], x List[float])
+    for i in 0..y.len()
+        y[i] = x[i] + y[i]
 
 ## Token `t`'s rows `at` to `at + rows - 1` of `gmatvecs_k_at`'s parts
 ## (`ROWS_STEP` rows each, a row's `nt` tokens side by side), plus `bias`
