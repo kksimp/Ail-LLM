@@ -10,6 +10,7 @@
 //   decode_read MODEL.gguf [threads, e.g. 1,4] [seconds per cell, default 2]
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -82,10 +83,11 @@ static void spin_barrier(void) {
     atomic_store_explicit(&arrived, 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&gen, 1, memory_order_release);
   } else {
-    while (atomic_load_explicit(&gen, memory_order_acquire) == g) {
+    for (long spins = 0; atomic_load_explicit(&gen, memory_order_acquire) == g; spins++) {
 #if defined(__aarch64__)
       __asm__ volatile("yield");
 #endif
+      if (spins > 200000) sched_yield();   // more threads than free cores: let the others run
     }
   }
 }
