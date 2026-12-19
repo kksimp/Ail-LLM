@@ -2228,6 +2228,12 @@ on rows padded to 16 numbers. The rest of the gap is mostly attention (`softmax_
 double, about 40% of a transformer layer): with AIL's single-precision attention kernel
 (`attend_f32`, pending in AIL) the same song takes 13.7-14.1 s.
 On the 3 min song: ail-llm 141 s, PyTorch AVX2 only 81 s, as is 64 s.
+On the PC (Ryzen 9 5900X, WSL2) at 12 threads: 20 s in 8.9 s against PyTorch's 5.9 s, the 3 min
+song in 67 s against 40 s. Each segment adds its weighted share straight into the stems, so only
+the stems and one segment's lists are alive: the 3 min song peaks at 2.2 GB (it was 3.0 GB on
+4 cloud cores; PyTorch 2.2 GB on the PC). GELU and the gates' sigmoids run as plain passes the
+compiler vectorizes. About a third of the CPU time is the product kernel itself; attention's
+`softmax_rows` and its narrow (64-number) products are the largest part left.
 
 ## Dereverberation (`dereverb`)
 
