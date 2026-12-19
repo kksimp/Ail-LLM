@@ -3,6 +3,8 @@
 # acestep.cpp (Metal and CPU), same inputs (acestep.cpp's --dump), on the M2.
 # Run from anywhere: bash /Volumes/ailshare/.../mac-run.sh  (or copy it). Writes results to RES (printed at the end).
 # Quiet-Mac rule: waits for no mac-gate and load < 3; models are copied to the internal disk first.
+# AIL_REF (optional): a kksimp/ail ref with Q8_0 in quant.gemm_k_pipeline; when set, ail-llm builds with it
+# (.ail-version replaced locally, not committed) and each case also runs `ace-dit --gpu`.
 set -euo pipefail
 ENGINE="${ENGINE:-$HOME/Documents/Projects/music/engine}"
 WORK="${WORK:-$HOME/ail-train-work/ace-dit}"
@@ -40,6 +42,11 @@ if [ ! -d "$WORK/Ail-LLM/.git" ]; then git clone -q https://github.com/kksimp/Ai
 git -C "$WORK/Ail-LLM" fetch -q origin "$BRANCH"
 git -C "$WORK/Ail-LLM" checkout -q --detach FETCH_HEAD
 log "ail-llm at $(git -C "$WORK/Ail-LLM" rev-parse --short HEAD)"
+if [ -n "${AIL_REF:-}" ]; then
+    (cd "$WORK/Ail-LLM" && git ls-remote https://github.com/kksimp/ail "$AIL_REF" | awk '{print $1}' | head -1 > .ail-version.new \
+        && if [ -s .ail-version.new ]; then mv .ail-version.new .ail-version; else echo "$AIL_REF" > .ail-version; rm -f .ail-version.new; fi)
+    log "ail-llm with AIL $(cat "$WORK/Ail-LLM/.ail-version")"
+fi
 (cd "$WORK/Ail-LLM" && ./run.sh build) >"$RES/build.log" 2>&1
 LLM="$WORK/Ail-LLM/build/ail-llm"
 
@@ -82,6 +89,16 @@ for c in $CASES; do
             --shift "$(grep -o '"shift": [0-9.]*' "$RES/$c.json" | grep -o '[0-9.]*$')" >"$RES/$c-ours-$run.log" 2>&1 || true
         log "$c ail-llm CPU run $run: $(grep -E 'guidance' "$RES/$c-ours-$run.log" | tail -1) peak $(grep 'maximum resident' "$RES/$c-ours-$run.log" | awk '{print int($1/1048576)}') MB"
     done
+    if [ -n "${AIL_REF:-}" ]; then
+        for run in 1 2; do
+            quiet
+            "$LLM" ace-dit "$MOD/$model" "$RES/$c-dump" "$RES/$c-gpu" --gpu \
+                --steps "$(grep -o '"inference_steps": [0-9]*' "$RES/$c.json" | grep -o '[0-9]*$')" \
+                --guidance "$(grep -o '"guidance_scale": [0-9.]*' "$RES/$c.json" | grep -o '[0-9.]*$')" \
+                --shift "$(grep -o '"shift": [0-9.]*' "$RES/$c.json" | grep -o '[0-9.]*$')" >"$RES/$c-gpu-$run.log" 2>&1 || true
+            log "$c ail-llm --gpu run $run: $(grep -E 'guidance|failed' "$RES/$c-gpu-$run.log" | tail -2 | tr '\n' ' ')"
+        done
+    fi
     python3 - "$RES/$c-dump" "$RES/$c-ours" <<'PY' 2>&1 | tee -a "$RES/summary.txt" || true
 import sys, struct, math
 def load(p):
