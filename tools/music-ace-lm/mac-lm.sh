@@ -90,14 +90,14 @@ while read -r sz f; do
             done
         done
     done
-    for q6 in item b; do for pf in rows gemm; do
+    for v in "item rows 1" "b rows 0" "b rows 1" "b gemm 1"; do set -- $v; q6=$1; pf=$2; fu=$3
         quiet
-        AIL_LLM_G3_Q6=$q6 AIL_LLM_G3_PREFILL=$pf AIL_LLM_ACE_CHECK=100 "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-d30-new/request.json" --device MTL0 </dev/null >"$RES/$sz-check-$q6-$pf.log" 2>&1
-        log "$sz Q6=$q6 prefill=$pf $(grep -E 'check:|Fail|rror' "$RES/$sz-check-$q6-$pf.log" | tr '\n' ' ')"
+        AIL_LLM_G3_Q6=$q6 AIL_LLM_G3_PREFILL=$pf AIL_LLM_G3_FUSE=$fu AIL_LLM_ACE_CHECK=100 "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-d30-new/request.json" --device MTL0 </dev/null >"$RES/$sz-check-$q6-$pf-$fu.log" 2>&1
+        log "$sz Q6=$q6 prefill=$pf fuse=$fu $(grep -E 'check:|Fail|rror' "$RES/$sz-check-$q6-$pf-$fu.log" | tr '\n' ' ')"
         quiet
-        AIL_LLM_G3_Q6=$q6 AIL_LLM_G3_PREFILL=$pf AIL_LLM_ACE_BENCH=200 "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-d30-new/request.json" --device MTL0 </dev/null >"$RES/$sz-bench-$q6-$pf.log" 2>&1
-        log "$sz Q6=$q6 prefill=$pf $(grep -E 'bench:|weights ready|Fail|rror' "$RES/$sz-bench-$q6-$pf.log" | tr '\n' ' ')"
-    done; done
+        AIL_LLM_G3_Q6=$q6 AIL_LLM_G3_PREFILL=$pf AIL_LLM_G3_FUSE=$fu AIL_LLM_ACE_BENCH=200 "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-d30-new/request.json" --device MTL0 </dev/null >"$RES/$sz-bench-$q6-$pf-$fu.log" 2>&1
+        log "$sz Q6=$q6 prefill=$pf fuse=$fu $(grep -E 'bench:|weights ready|Fail|rror' "$RES/$sz-bench-$q6-$pf-$fu.log" | tr '\n' ' ')"
+    done
 done < "$RES/models.txt"
 log "done: $RES"
 cat "$RES/summary.txt"
