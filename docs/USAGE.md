@@ -2298,11 +2298,12 @@ half the time) and the attention kernel at 16 numbers a head.
 `seedvc` sings or speaks a source clip in the voice of a reference clip with the 44.1 kHz,
 pitch-conditioned flow-matching voice converter the music engine uses (`src/media/seedvc*.ail`).
 Its five networks are read from one single-precision safetensors file that
-`tools/media/seedvc_convert.py` writes once from the PyTorch checkpoints (pickles; PyTorch is
-needed for that step only):
+`seedvc weights` writes once from the PyTorch checkpoints. It reads them without PyTorch
+(`src/media/torchpt.ail`: the zip and the legacy `torch.save` forms, the pickle opcodes
+`torch.save` writes, classes kept as names and never run):
 
 ```sh
-python3 tools/media/seedvc_convert.py seedvc.safetensors --dit DIT.pth --speaker SPEAKER.bin \
+./run.sh seedvc weights seedvc.safetensors --dit DIT.pth --speaker SPEAKER.bin \
     --vocoder GENERATOR.pt --pitch PITCH.pt --content CONTENT_DIR
 ./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0]
 ./run.sh seedvc run seedvc.safetensors jobs.json     # the engine's worker (vc_run.py's jobs file)
@@ -2312,7 +2313,12 @@ python3 tools/media/seedvc_convert.py seedvc.safetensors --dit DIT.pth --speaker
 `DIT.pth` is the converter's checkpoint (`net.cfm`, `net.length_regulator`; a fine-tuned one
 converts the same way), `SPEAKER.bin` the speaker encoder, `GENERATOR.pt` the 44.1 kHz
 vocoder, `PITCH.pt` the pitch tracker and `CONTENT_DIR` the content encoder's transformers
-directory. The conversion is the reference's `inference.py` as the engine's worker runs it
+directory. Names get the prefixes `dit.`, `lr.`, `spk.`, `voc.`, `pitch.` and `content.`,
+weight-norm pairs are folded into `weight`, and integer buffers are left out. The file is
+byte for byte the one `tools/media/seedvc_convert.py` (the PyTorch reference, kept for
+checking) writes, except the folded weight-norm weights: their norm is summed in double
+precision, so they can differ from PyTorch's by 2 units in the last place. On 58 M numbers
+it takes 0.3 s; the Python converter 2.5 s. The conversion is the reference's `inference.py` as the engine's worker runs it
 (pitch conditioning on, automatic pitch matching off, cfg 0.7, 30 steps): both clips at
 44.1 kHz (the reference cut to 25 s), resampled to 16 kHz as torchaudio does; content
 features (a 12-layer speech encoder over the 30 s log-mel window), the reference's speaker
@@ -2381,7 +2387,7 @@ are read in place from a single-precision safetensors file in the model's folder
 from its PyTorch file; the tokenizer is the folder's `tokenizer.json`.
 
 ```sh
-python3 tools/pt_to_safetensors.py MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once
+./run.sh pt2st MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once, no PyTorch
 ./run.sh clap MODEL_DIR song.wav [--prompts prompts.json]
 ```
 

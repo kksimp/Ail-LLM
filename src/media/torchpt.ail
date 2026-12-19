@@ -1,0 +1,498 @@
+## PyTorch checkpoints (`torch.save`, `.pt`/`.pth`/`.bin`) read without PyTorch: the zip form (torch 1.6 and later:
+## `ARCHIVE/data.pkl` plus one stored file per storage, `ARCHIVE/data/KEY`) and the legacy form (a magic number, the
+## protocol, system info, the object, the storage keys, then each storage as an 8-byte count and its bytes). The object
+## is a pickle (protocol 2 to 5) read into a node arena, so the dicts that later opcodes fill are filled in place;
+## tensors are `torch._utils._rebuild_tensor_v2` (and `_rebuild_parameter`) over typed storages. Only the opcodes
+## `torch.save` writes are read; classes are kept as names, never run.
+
+TP_NONE := 0
+TP_BOOL := 1
+TP_INT := 2
+TP_FLOAT := 3
+TP_STR := 4
+TP_BYTES := 5
+TP_LIST := 6
+TP_TUPLE := 7
+TP_DICT := 8
+TP_GLOBAL := 9
+TP_CALL := 10
+TP_PERSID := 11
+TP_MARK := 12
+
+## One value of the pickle. Containers hold arena indices.
+pub struct TpNode
+    pub kind int
+    pub s str = ""
+    pub s2 str = ""
+    pub n int = 0
+    pub x float = 0.0
+    pub items List[int] = []
+    pub keys List[int] = []
+    pub vals List[int] = []
+    pub fn_ int = -1
+    pub args int = -1
+    pub state int = -1
+
+## A checkpoint: its object, the arena, and where each storage's bytes are.
+pub struct TorchPt
+    pub nodes List[TpNode]
+    pub root int
+    d bytes
+    ## storage key -> (offset in d, byte length); the legacy form's lengths are known only after the count.
+    stor Map[str, (int, int)]
+
+## A tensor of the checkpoint: storage, element type, offset (elements), shape and strides.
+pub struct TpTensor
+    pub key str
+    pub dtype str
+    pub offset int
+    pub shape List[int]
+    pub stride List[int]
+
+pub fn TpTensor.count(self) int
+    shape.fold(1, |a, s| a * s)
+
+pub fn TpTensor.is_float(self) bool
+    dtype == "F32" or dtype == "F16" or dtype == "BF16" or dtype == "F64"
+
+# ---------------------------------------------------------------- zip
+
+## The stored files of a zip archive: name -> (data offset, size). Torch writes them uncompressed.
+pub fn tp_zip(d bytes) Map[str, (int, int)] ! Fail
+    mut e := d.len() - 22
+    lo := (d.len() - 22 - 65535).max(0)
+    while e >= lo and d.u32_le(e) != 0x06054b50
+        e -= 1
+    if e < lo
+        return Fail(msg: "not a zip archive (no end of central directory)")
+    mut count := d.u16_le(e + 10)
+    mut cd := d.u32_le(e + 16)
+    if count == 0xffff or cd == 0xffffffff
+        # zip64: its locator sits just before the end record
+        loc := e - 20
+        if loc < 0 or d.u32_le(loc) != 0x07064b50
+            return Fail(msg: "zip64 archive without a locator")
+        e64 := d.u64_le(loc + 8).to_int()
+        count = d.u64_le(e64 + 32).to_int()
+        cd = d.u64_le(e64 + 48).to_int()
+    mut out := Map[str, (int, int)]()
+    mut p := cd
+    for _ in 0..count
+        if d.u32_le(p) != 0x02014b50
+            return Fail(msg: "bad zip central directory at {p}")
+        method := d.u16_le(p + 10)
+        mut size := d.u32_le(p + 20)
+        nlen := d.u16_le(p + 28)
+        xlen := d.u16_le(p + 30)
+        clen := d.u16_le(p + 32)
+        mut local := d.u32_le(p + 42)
+        name := d[p + 46..p + 46 + nlen].text()
+        # zip64 extra field: sizes and offset that did not fit
+        mut x := p + 46 + nlen
+        xe := x + xlen
+        while x + 4 <= xe
+            id := d.u16_le(x)
+            len := d.u16_le(x + 2)
+            if id == 1
+                mut q := x + 4
+                if d.u32_le(p + 24) == 0xffffffff
+                    q += 8
+                if size == 0xffffffff
+                    size = d.u64_le(q).to_int()
+                    q += 8
+                if local == 0xffffffff
+                    local = d.u64_le(q).to_int()
+            x += 4 + len
+        if method != 0
+            return Fail(msg: "{name}: compressed (method {method}); torch.save stores files uncompressed")
+        lnlen := d.u16_le(local + 26)
+        lxlen := d.u16_le(local + 28)
+        out[name] = (local + 30 + lnlen + lxlen, size)
+        p += 46 + nlen + xlen + clen
+    out
+
+# ---------------------------------------------------------------- pickle
+
+struct Unpickler
+    d bytes
+    pos int
+    nodes List[TpNode]
+    stack List[int]
+    marks List[int]
+    memo Map[int, int]
+
+fn Unpickler.add(mut self, n TpNode) int
+    nodes.push(n)
+    nodes.len() - 1
+
+fn Unpickler.push(mut self, n TpNode)
+    i := self.add(n)
+    stack.push(i)
+
+fn Unpickler.pop(mut self) int
+    stack.pop() else -1
+
+fn Unpickler.top(self) int
+    stack[stack.len() - 1]
+
+## The values since the last mark, the mark taken off.
+fn Unpickler.pop_mark(mut self) List[int]
+    m := marks.pop() else 0
+    got := stack[m..]
+    stack = stack[..m]
+    got
+
+fn Unpickler.str_at(self, n int) str
+    d[pos..pos + n].text()
+
+fn Unpickler.line(mut self) str
+    mut e := pos
+    while e < d.len() and d[e] != 10
+        e += 1
+    s := d[pos..e].text()
+    pos = e + 1
+    s
+
+## A little-endian two's-complement integer of `n` bytes.
+fn le_signed(b bytes) int
+    if b.len() == 0
+        return 0
+    mut v := 0
+    for i in 0..b.len().min(8)
+        v = v | (b[i].to_int() << (8 * i))
+    if b.len() < 8 and b[b.len() - 1].to_int() >= 128
+        v -= 1 << (8 * b.len())
+    v
+
+fn Unpickler.set_items(mut self, target int, kv List[int])
+    mut i := 0
+    while i + 1 < kv.len()
+        nodes[target].keys.push(kv[i])
+        nodes[target].vals.push(kv[i + 1])
+        i += 2
+
+## Reads one pickle from `at`: the arena with the object's index, and where the pickle ended.
+pub fn tp_unpickle(d bytes, at int, mut nodes List[TpNode]) (int, int) ! Fail
+    mut u := Unpickler(d: d, pos: at, nodes: nodes, stack: [], marks: [], memo: Map[int, int]())
+    while u.pos < d.len()
+        op := d[u.pos].to_int()
+        u.pos += 1
+        match op
+            0x80 => u.pos += 1                                            # PROTO
+            0x95 => u.pos += 8                                            # FRAME
+            0x5d => u.push(TpNode(kind: TP_LIST))                         # ]
+            0x7d => u.push(TpNode(kind: TP_DICT))                         # }
+            0x29 => u.push(TpNode(kind: TP_TUPLE))                        # )
+            0x28 => u.marks.push(u.stack.len())                           # (
+            0x71 =>                                                       # q BINPUT
+                u.memo[d[u.pos].to_int()] = u.top()
+                u.pos += 1
+            0x72 =>                                                       # r LONG_BINPUT
+                u.memo[d.u32_le(u.pos)] = u.top()
+                u.pos += 4
+            0x94 => u.memo[u.memo.len()] = u.top()                        # MEMOIZE
+            0x68 =>                                                       # h BINGET
+                u.stack.push(u.memo.get(d[u.pos].to_int()) else return Fail(msg: "pickle: bad memo"))
+                u.pos += 1
+            0x6a =>                                                       # j LONG_BINGET
+                u.stack.push(u.memo.get(d.u32_le(u.pos)) else return Fail(msg: "pickle: bad memo"))
+                u.pos += 4
+            0x63 =>                                                       # c GLOBAL
+                m := u.line()
+                n := u.line()
+                u.push(TpNode(kind: TP_GLOBAL, s: m, s2: n))
+            0x93 =>                                                       # STACK_GLOBAL
+                n := u.pop()
+                m := u.pop()
+                u.push(TpNode(kind: TP_GLOBAL, s: u.nodes[m].s, s2: u.nodes[n].s))
+            0x58 =>                                                       # X BINUNICODE
+                n := d.u32_le(u.pos)
+                u.pos += 4
+                s := u.str_at(n)
+                u.pos += n
+                u.push(TpNode(kind: TP_STR, s: s))
+            0x8c | 0x55 =>                                                # SHORT_BINUNICODE, U SHORT_BINSTRING
+                n := d[u.pos].to_int()
+                u.pos += 1
+                s := u.str_at(n)
+                u.pos += n
+                u.push(TpNode(kind: TP_STR, s: s))
+            0x8d =>                                                       # BINUNICODE8
+                n := d.u64_le(u.pos).to_int()
+                u.pos += 8
+                s := u.str_at(n)
+                u.pos += n
+                u.push(TpNode(kind: TP_STR, s: s))
+            0x54 | 0x42 =>                                                # T BINSTRING, B BINBYTES
+                n := d.u32_le(u.pos)
+                u.pos += 4 + n
+                u.push(TpNode(kind: if op == 0x54 then TP_STR else TP_BYTES, s: d[u.pos - n..u.pos].text(), n: u.pos - n))
+            0x43 =>                                                       # C SHORT_BINBYTES
+                n := d[u.pos].to_int()
+                u.pos += 1 + n
+                u.push(TpNode(kind: TP_BYTES, n: u.pos - n))
+            0x4a =>                                                       # J BININT
+                u.push(TpNode(kind: TP_INT, n: d.i32_le(u.pos)))
+                u.pos += 4
+            0x4b =>                                                       # K BININT1
+                u.push(TpNode(kind: TP_INT, n: d[u.pos].to_int()))
+                u.pos += 1
+            0x4d =>                                                       # M BININT2
+                u.push(TpNode(kind: TP_INT, n: d.u16_le(u.pos)))
+                u.pos += 2
+            0x8a =>                                                       # LONG1
+                n := d[u.pos].to_int()
+                u.push(TpNode(kind: TP_INT, n: le_signed(d[u.pos + 1..u.pos + 1 + n])))
+                u.pos += 1 + n
+            0x8b =>                                                       # LONG4
+                n := d.u32_le(u.pos)
+                u.push(TpNode(kind: TP_INT, n: le_signed(d[u.pos + 4..u.pos + 4 + n])))
+                u.pos += 4 + n
+            0x47 =>                                                       # G BINFLOAT (big-endian)
+                u.push(TpNode(kind: TP_FLOAT, x: d.f64_be(u.pos)))
+                u.pos += 8
+            0x49 | 0x4c =>                                                # I INT, L LONG (text)
+                t := str_trim_l(u.line().trim())
+                if t == "01" or t == "00"
+                    u.push(TpNode(kind: TP_BOOL, n: if t == "01" then 1 else 0))
+                else
+                    u.push(TpNode(kind: TP_INT, n: t.to_int() else 0))
+            0x88 => u.push(TpNode(kind: TP_BOOL, n: 1))                   # NEWTRUE
+            0x89 => u.push(TpNode(kind: TP_BOOL, n: 0))                   # NEWFALSE
+            0x4e => u.push(TpNode(kind: TP_NONE))                         # N NONE
+            0x74 => u.push(TpNode(kind: TP_TUPLE, items: u.pop_mark()))   # t TUPLE
+            0x6c => u.push(TpNode(kind: TP_LIST, items: u.pop_mark()))    # l LIST
+            0x64 =>                                                       # d DICT
+                kv := u.pop_mark()
+                i := u.add(TpNode(kind: TP_DICT))
+                u.set_items(i, kv)
+                u.stack.push(i)
+            0x85 =>                                                       # TUPLE1
+                a := u.pop()
+                u.push(TpNode(kind: TP_TUPLE, items: [a]))
+            0x86 =>                                                       # TUPLE2
+                b := u.pop()
+                a := u.pop()
+                u.push(TpNode(kind: TP_TUPLE, items: [a, b]))
+            0x87 =>                                                       # TUPLE3
+                c := u.pop()
+                b := u.pop()
+                a := u.pop()
+                u.push(TpNode(kind: TP_TUPLE, items: [a, b, c]))
+            0x52 | 0x81 =>                                                # R REDUCE, NEWOBJ
+                a := u.pop()
+                f := u.pop()
+                u.push(TpNode(kind: TP_CALL, fn_: f, args: a))
+            0x62 =>                                                       # b BUILD
+                st := u.pop()
+                t := u.top()
+                u.nodes[t].state = st
+            0x73 =>                                                       # s SETITEM
+                v := u.pop()
+                k := u.pop()
+                u.set_items(u.top(), [k, v])
+            0x75 =>                                                       # u SETITEMS
+                kv := u.pop_mark()
+                u.set_items(u.top(), kv)
+            0x61 =>                                                       # a APPEND
+                v := u.pop()
+                t := u.top()
+                u.nodes[t].items.push(v)
+            0x65 =>                                                       # e APPENDS
+                vs := u.pop_mark()
+                t := u.top()
+                u.nodes[t].items.extend(vs)
+            0x51 =>                                                       # Q BINPERSID
+                p := u.pop()
+                u.push(TpNode(kind: TP_PERSID, args: p))
+            0x30 => _ := u.pop()                                          # 0 POP
+            0x32 => u.stack.push(u.top())                                 # 2 DUP
+            0x2e =>                                                       # . STOP
+                r := u.pop()
+                nodes = u.nodes
+                return (r, u.pos)
+            _ => return Fail(msg: "pickle: opcode {op:x} at {u.pos - 1} is not read")
+    Fail(msg: "pickle: no STOP")
+
+fn str_trim_l(s str) str
+    if s.ends_with("L") then s.slice(0, s.len() - 1) else s
+
+# ---------------------------------------------------------------- the checkpoint
+
+## Opens a checkpoint file (mapped, not read into memory).
+pub fn tp_open(file str) TorchPt ! Fail
+    d := fs.map(file) else return Fail(msg: "cannot read {file}")
+    mut nodes := List[TpNode]()
+    if d.len() >= 4 and d.u32_le(0) == 0x04034b50
+        files := tp_zip(d)?
+        mut pkl := ""
+        for name in files.keys()
+            if name.ends_with("/data.pkl") or name == "data.pkl"
+                pkl = name
+        if pkl == ""
+            return Fail(msg: "{file}: no data.pkl in the archive")
+        prefix := pkl.slice(0, pkl.len() - "data.pkl".len())
+        at := (files.get(pkl) else (0, 0)).0
+        root, _ := tp_unpickle(d, at, mut nodes)?
+        mut stor := Map[str, (int, int)]()
+        for name, v in files
+            if name.starts_with("{prefix}data/")
+                stor[name.slice(prefix.len() + 5, name.len())] = v
+        return TorchPt(nodes: nodes, root: root, d: d, stor: stor)
+    # legacy: magic number, protocol, system info, the object, the storage keys, the storages
+    _, p1 := tp_unpickle(d, 0, mut nodes)?
+    _, p2 := tp_unpickle(d, p1, mut nodes)?
+    _, p3 := tp_unpickle(d, p2, mut nodes)?
+    root, p4 := tp_unpickle(d, p3, mut nodes)?
+    keys_i, p5 := tp_unpickle(d, p4, mut nodes)?
+    mut sizes := Map[str, int]()
+    mut tmp := TorchPt(nodes: nodes, root: root, d: d, stor: Map[str, (int, int)]())
+    for k in tmp.tensors_any()
+        sizes[k.0] = k.1
+    mut stor := Map[str, (int, int)]()
+    mut p := p5
+    for ki in nodes[keys_i].items
+        key := nodes[ki].s
+        n := d.i64_le(p)
+        el := sizes.get(key) else return Fail(msg: "{file}: storage {key} is not used by any tensor")
+        stor[key] = (p + 8, n * el)
+        p += 8 + n * el
+    tmp.stor = stor
+    tmp
+
+## (storage key, element size) of every storage the object names.
+fn TorchPt.tensors_any(self) List[(str, int)]
+    mut out := List[(str, int)]()
+    for n in nodes
+        if n.kind == TP_PERSID
+            t := nodes[n.args]
+            if t.items.len() >= 3
+                cls := nodes[t.items[1]]
+                out.push((nodes[t.items[2]].s, tp_elem_size(tp_storage_dtype(cls.s2))))
+    out
+
+## The safetensors-style name of a storage class.
+pub fn tp_storage_dtype(cls str) str
+    match cls
+        "FloatStorage" => "F32"
+        "HalfStorage" => "F16"
+        "BFloat16Storage" => "BF16"
+        "DoubleStorage" => "F64"
+        "LongStorage" => "I64"
+        "IntStorage" => "I32"
+        "ShortStorage" => "I16"
+        "CharStorage" => "I8"
+        "ByteStorage" => "U8"
+        "BoolStorage" => "BOOL"
+        _ => "?{cls}"
+
+pub fn tp_elem_size(dtype str) int
+    match dtype
+        "F64" | "I64" => 8
+        "F32" | "I32" => 4
+        "F16" | "BF16" | "I16" => 2
+        _ => 1
+
+pub fn TorchPt.node(self, i int) TpNode
+    nodes[i]
+
+## The value of `key` in dict (or OrderedDict, or object state) `i`.
+pub fn TorchPt.get(self, i int, key str) int?
+    if i < 0
+        return none
+    n := nodes[i]
+    for k in 0..n.keys.len()
+        if nodes[n.keys[k]].s == key
+            return n.vals[k]
+    if n.state >= 0
+        return self.get(n.state, key)
+    none
+
+## The keys of dict `i`, in order.
+pub fn TorchPt.dict_keys(self, i int) List[str]
+    mut n := nodes[i]
+    if n.keys.is_empty() and n.state >= 0
+        n = nodes[n.state]
+    [nodes[k].s for k in n.keys]
+
+fn TorchPt.ints(self, i int) List[int]
+    [nodes[k].n for k in nodes[i].items]
+
+## Node `i` as a tensor, if it is one (`_rebuild_tensor_v2`, or a parameter around one).
+pub fn TorchPt.tensor(self, i int) TpTensor?
+    n := nodes[i]
+    if n.kind != TP_CALL
+        return none
+    f := nodes[n.fn_]
+    if f.kind != TP_GLOBAL
+        return none
+    a := nodes[n.args].items
+    if f.s2 == "_rebuild_parameter" or f.s2 == "_rebuild_parameter_with_state"
+        return self.tensor(a[0])
+    if f.s2 != "_rebuild_tensor_v2" and f.s2 != "_rebuild_tensor"
+        return none
+    pid := nodes[nodes[a[0]].args]
+    if pid.items.len() < 3
+        return none
+    cls := nodes[pid.items[1]]
+    TpTensor(key: nodes[pid.items[2]].s, dtype: tp_storage_dtype(cls.s2), offset: nodes[a[1]].n, shape: self.ints(a[2]),
+        stride: self.ints(a[3]))
+
+## A dict's tensors by name (the others left out), in the dict's order.
+pub fn TorchPt.state_dict(self, i int) List[(str, TpTensor)]
+    mut out := List[(str, TpTensor)]()
+    mut n := nodes[i]
+    if n.keys.is_empty() and n.state >= 0
+        n = nodes[n.state]
+    for k in 0..n.keys.len()
+        if t := self.tensor(n.vals[k])
+            out.push((nodes[n.keys[k]].s, t))
+    out
+
+## Half to float, exactly.
+pub fn tp_half(h int) float
+    s := if (h >> 15) == 1 then -1.0 else 1.0
+    e := (h >> 10) & 31
+    m := h & 1023
+    if e == 0
+        return s * m.to_float() * (2.0).pow(-24.0)
+    if e == 31
+        return if m == 0 then s * float.INF else float.NAN
+    s * (1.0 + m.to_float() / 1024.0) * (2.0).pow((e - 15).to_float())
+
+## A tensor's numbers as doubles, row-major (strides followed).
+pub fn TorchPt.floats(self, t TpTensor) List[float] ! Fail
+    st := stor.get(t.key) else return Fail(msg: "storage {t.key} is missing")
+    base := st.0
+    el := tp_elem_size(t.dtype)
+    n := t.count()
+    nd := t.shape.len()
+    mut out := List[float]()
+    mut idx := [0 for _ in 0..nd]
+    for _ in 0..n
+        mut e := t.offset
+        for k in 0..nd
+            e += idx[k] * t.stride[k]
+        at := base + e * el
+        if (e + 1) * el > st.1
+            return Fail(msg: "tensor past its storage {t.key}")
+        v := match t.dtype
+            "F32" => d.f32_le(at)
+            "F64" => d.f64_le(at)
+            "F16" => tp_half(d.u16_le(at))
+            "BF16" => bf16(d.u16_le(at))
+            _ => return Fail(msg: "{t.dtype} is not a floating-point tensor")
+        out.push(v)
+        mut k := nd - 1
+        while k >= 0
+            idx[k] += 1
+            if idx[k] < t.shape[k]
+                break
+            idx[k] = 0
+            k -= 1
+    out
+
+fn bf16(h int) float
+    mut b := List[u8]()
+    b.push_u32_le(h << 16)
+    bytes.from_list(b).f32_le(0)
