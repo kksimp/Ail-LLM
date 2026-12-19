@@ -1459,13 +1459,142 @@ fn gdn_run_heads32(
     r := g.nv / g.nk
     mut os := [List[List[float]]() for _h in 0..g.nv]
     mut cps := [List[List[f32]]() for _h in 0..g.nv]
+    p := gdn_split(g, cs.len())
+    if p > 1
+        return gdn_run_split32(g, mut heads, qs, ks, cs, ges, bs, scale, cks, p)
     par for h in 0..g.nv
         kh := if g.tiled then h % g.nk else h / r
-        s1, o1, c1 := gdn_run_head32(g, heads[h], qs, ks, cs, ges, bs, h, kh, scale, cks)
+        s1, o1, c1 := gdn_run_head32(g, heads[h], qs, ks, cs, ges, bs, h, kh, scale, cks, 0, g.hv)
         heads[h] = s1
         os[h] = o1
         cps[h] = c1
     (os, cps)
+
+## The column parts a value head of a run of `nt` tokens takes on the pool
+## (`gdn_run_split32`): 1, 2, 4 or 8 of `hv / 16` blocks of 16 columns, the
+## fewest whose rounds of the pool (`nv * p` tasks on `task.threads()`) cost
+## least, a task's cost its columns plus 8 for the rest. Qwen3.5 0.8B (16
+## heads of 128): 1 on 4 or 8 threads, 2 on 12 (the 16 heads ran two rounds,
+## the second a third full). `AIL_LLM_GDN_SPLIT=N` takes `N` where it divides
+## the blocks. Each column's numbers are the same either way.
+fn gdn_split(g Gdn, nt int) int
+    blocks := g.hv / 16
+    if g.hv % 16 != 0
+        return 1
+    if n := (env.get("AIL_LLM_GDN_SPLIT") else "").to_int()
+        return if n >= 1 and n <= blocks and blocks % n == 0 then n else 1
+    th := task.threads()
+    if nt < 8 or th < 2
+        return 1
+    mut best := 1
+    mut bc := (g.nv + th - 1) / th * (g.hv + 8)
+    mut p := 2
+    while p <= 8 and blocks % p == 0
+        c := (g.nv * p + th - 1) / th * (g.hv / p + 8)
+        if c < bc
+            best = p
+            bc = c
+        p *= 2
+    best
+
+## `gdn_run_heads32` with each value head in `p` parts of its columns, a
+## part a task (`gdn_split`): a column's sums, delta, decay and output use
+## only that column, so each part runs `gdn_run_head32` on its own columns'
+## state (`gdn_part32`) and the parts join back (`gdn_join32`) with every
+## number as one task would have made it.
+fn gdn_run_split32(
+    g Gdn,
+    mut heads List[List[f32]],
+    qs List[List[List[float]]],
+    ks List[List[List[float]]],
+    cs List[List[float]],
+    ges List[List[float]],
+    bs List[float],
+    scale float,
+    cks List[int],
+    p int,
+)(List[List[List[float]]], List[List[List[f32]]])
+    r := g.nv / g.nk
+    np := g.hv / p
+    n := g.nv * p
+    mut ss := [List[f32]() for _q in 0..n]
+    mut oo := [List[List[float]]() for _q in 0..n]
+    mut cc := [List[List[f32]]() for _q in 0..n]
+    par for q in 0..n
+        h := q / p
+        j0 := (q % p) * np
+        kh := if g.tiled then h % g.nk else h / r
+        old := gdn_part32(heads[h], g.hk, g.hv, j0, np)
+        s1, o1, c1 := gdn_run_head32(g, old, qs, ks, cs, ges, bs, h, kh, scale, cks, j0, np)
+        ss[q] = s1
+        oo[q] = o1
+        cc[q] = c1
+    mut os := [List[List[float]]() for _h in 0..g.nv]
+    mut cps := [List[List[f32]]() for _h in 0..g.nv]
+    par for h in 0..g.nv
+        heads[h] = gdn_join32(ss, h * p, p, g.hk, np)
+        os[h] = gdn_join_outs(oo, h * p, p)
+        cps[h] = [gdn_join_at32(cc, h * p, p, k, g.hk, np) for k in 0..cc[h * p].len()]
+    (os, cps)
+
+## Columns `j0` to `j0 + np - 1` of a head's state `s` in singles (`hk` rows
+## of `hv`, then its last outputs where `s` holds them): `hk` rows of `np`,
+## then those outputs.
+fn gdn_part32(s List[f32], hk int, hv int, j0 int, np int) List[f32]
+    hs := hk * hv
+    mut out := List[f32]()
+    out.reserve(hk * np + np)
+    for i in 0..hk
+        a := i * hv + j0
+        for j in 0..np
+            out.push(s[a + j])
+    if s.len() > hs
+        for j in 0..np
+            out.push(s[hs + j0 + j])
+    out
+
+## The state of a head from its `p` parts `ps[q0..q0 + p]` (`gdn_part32`'s
+## layout, `np` columns each): each row's parts side by side, then the
+## outputs' parts.
+fn gdn_join32(ps List[List[f32]], q0 int, p int, hk int, np int) List[f32]
+    gdn_join_parts32(ps[q0..q0 + p], hk, np)
+
+## `gdn_join32` of copy `k` of each part (`gdn_run_head32`'s copies).
+fn gdn_join_at32(cs List[List[List[f32]]], q0 int, p int, k int, hk int, np int) List[f32]
+    mut ps := List[List[f32]]()
+    for i in 0..p
+        ps.push(cs[q0 + i][k])
+    gdn_join_parts32(ps, hk, np)
+
+fn gdn_join_parts32(ps List[List[f32]], hk int, np int) List[f32]
+    p := ps.len()
+    hs := hk * np
+    mut out := List[f32]()
+    out.reserve((hk + 1) * np * p)
+    for i in 0..hk
+        for k in 0..p
+            pk := ps[k]
+            for j in 0..np
+                out.push(pk[i * np + j])
+    if ps[0].len() > hs
+        for k in 0..p
+            pk := ps[k]
+            for j in 0..np
+                out.push(pk[hs + j])
+    out
+
+## A head's outputs a token from its `p` parts' (`oo[q0..q0 + p]`), each
+## token's parts side by side.
+fn gdn_join_outs(oo List[List[List[float]]], q0 int, p int) List[List[float]]
+    nt := oo[q0].len()
+    mut out := List[List[float]]()
+    out.reserve(nt)
+    for t in 0..nt
+        mut row := List[float]()
+        for k in 0..p
+            row.extend(oo[q0 + k][t])
+        out.push(row)
+    out
 
 ## `gdn_run_head` in singles: the same sweeps (`gdn_tok32`), each an
 ## all-`f32` loop in single-precision lanes. Its state after the run (in
@@ -1483,10 +1612,14 @@ fn gdn_run_head32(
     kh int,
     scale float,
     cks List[int],
+    j0 int,
+    np int,
 )(List[f32], List[List[float]], List[List[f32]])
-    hv := g.hv
+    # Columns `j0` to `j0 + np - 1` of the head (`old` holds just those:
+    # `gdn_run_split32`), all of them where `np` is `hv`.
+    hv := np
     hk := g.hk
-    v0 := 2 * g.nk * hk + h * hv
+    v0 := 2 * g.nk * hk + h * g.hv + j0
     kda := g.kda != none
     nt := cs.len()
     if nt == 0
