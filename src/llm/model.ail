@@ -864,6 +864,8 @@ pub fn load_for(dir str, act8 bool) Model ! Fail
     m := load_model(dir, act8)?
     # The collector's settings for this model (pfglue.ail).
     gc_policy(m)
+    # The prompt's heap pages touched before its clock starts (pfglue.ail).
+    heap_warm(m)
     m
 
 fn load_model(dir str, act8 bool) Model ! Fail
@@ -1368,6 +1370,16 @@ pub fn shape_from_env(mut m Model)
     m.fuse_parts = (env.get("AIL_LLM_FUSE_PARTS") else "") == "1"
     # Heads a task of a decode step's attention (`step_heads`): only the time changes.
     m.cfg.step_heads = (env.get("AIL_LLM_STEP_HEADS") else "").to_int() else 0
+
+## AIL's pool in its `step` mode (`AIL_POOL=step`, AIL conc.par.22) unless the
+## environment names a mode: workers and the main thread look for the next
+## region for 3 ms before they sleep, so they stay awake through the serial
+## gaps between a token's regions. Decode on a 5900X (WSL2, `--act 8`, same
+## logits): 8 threads +2.6-4.1%, 12 threads +0-2%. Called first, before the
+## pool exists (AIL reads the variable when it makes the pool).
+pub fn fit_pool()
+    if (env.get("AIL_POOL") else "") == ""
+        env.set("AIL_POOL", "step")
 
 ## The pool on the physical cores (`task.cores_physical()`, AIL conc.par.28) when
 ## that is fewer than its threads: a token's products are bound by memory
@@ -3076,6 +3088,13 @@ fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List
         if l.sub2.is_empty()
             return matvecs_k_ns(m.d, [l.down], m.bf, pa, mut ns)[0]
         return matvecs_k_ns(m.d, [l.down], m.bf, [sub_norm(m, a, l.sub2) for a in pa], mut ns)[0]
+    if cfg.act == ACT_SILU and l.sub2.is_empty() and glu_runs_ok(l, nt)
+        # Gate, up, SwiGLU and down's packing in the row tasks (`mlp_glue_tok`):
+        # no list a token for gate, up or SwiGLU, no pass of its own for each.
+        t0 := clock(ns)
+        y := mlp_glue_tok(m, l, h2)
+        _t1 := lap(mut ns, ST_PROD, t0)
+        return y
     mut gu := matvecs_k_ns(m.d, [l.gate, l.up], m.bf, h2, mut ns)
     mut t := clock(ns)
     if cfg.act == ACT_SILU and l.sub2.is_empty()
@@ -3103,6 +3122,52 @@ fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List
     acts := [parts[j * ACT_PARTS..(j + 1) * ACT_PARTS].flatten() for j in 0..nt]
     t = lap(mut ns, ST_ACT, t)
     matvecs_k_ns(m.d, [l.down], m.bf, [sub_norm(m, a, l.sub2) for a in acts], mut ns)[0]
+
+## Whether `mlp_split` takes a gated SiLU MLP of `nt` tokens through
+## `mlp_glue_tok` (`gmlp_glu_ok`, `pf_ffn_ok`, `pf_ffn_runs`, gate and up
+## the same rows, no MoE);
+## `AIL_LLM_GLU_RUNS=0` keeps the products a token a list. Only the time
+## changes.
+fn glu_runs_ok(l Layer, nt int) bool
+    l.gated
+        and not has_moe(l)
+        and l.gate.rows == l.up.rows
+        and (env.get("AIL_LLM_GLU_RUNS") else "") != "0"
+        and gmlp_glu_ok(l.gate, l.up, l.down, nt)
+        and pf_ffn_ok(l, nt)
+        and pf_ffn_runs(l, gblock_ns(nt))
+
+## `mlp_split`'s gated MLP for the tokens `h2` on the prompt glue's tasks
+## (`glue_ffn_part`): each task takes rows of gate and up for every run of 16
+## tokens, their SwiGLU, and packs them as down's inputs, so no float of gate,
+## up or SwiGLU leaves its task and down's runs are joined bytes; down's
+## products then go token by token as `matvecs_k_ns` gives them. Each number
+## is the operation of `matvecs_k_ns`, `swiglu_rows` and `matvecs_k_ns`, so
+## the bits are the same.
+fn mlp_glue_tok(m Model, l Layer, h2 List[List[float]]) List[List[float]]
+    nt := h2.len()
+    gate := l.gate
+    dn := l.down
+    k := steps_max(gate.act8)
+    nr := (nt + 15) / 16
+    rs0 := [grun_toks(h2, r * 16, nt.min((r + 1) * 16), gate) par for r in 0..nr]
+    gg := gblock_join(rs0, nt, gate.cols, gate)
+    cuts, pk, tile := glue_ffn_cuts(l, gg)
+    parts := [
+        glue_ffn_part(m.d, m.cfg, l, cuts[i], cuts[i + 1], tile, gg, pk) par
+        for i in 0..cuts.len() - 1
+    ]
+    rs := if pk then [glue_ffn_run(parts, j) par for j in 0..nr] else [
+        glue_ffn_pack(parts, j, gg.n[j], dn, l.sub2, m.cfg.eps) par
+        for j in 0..nr
+    ]
+    np := (nt + k - 1) / k
+    mut dps := List[List[GBlock]]()
+    for p in 0..np
+        n := nt.min((p + 1) * k) - p * k
+        dps.push([gblock_join(rs[p * k / 16..((p + 1) * k / 16).min(nr)], n, dn.cols, dn)])
+    mut outs := gk_runs_out(m.d, [dn], m.bf, dps, [0], 0, nt, k, POST_NONE, List[List[float]](), 0)
+    outs.pop() else []
 
 ## SwiGLU of `nt` tokens' gate rows `gu[0]` and up rows `gu[1]` (`nf`
 ## each): a token a task when there are enough of them, else each token's

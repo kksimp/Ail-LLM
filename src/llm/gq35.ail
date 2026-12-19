@@ -56,7 +56,6 @@ pub struct Q35Dev
     x gpu.Buffer
     h gpu.Buffer
     raw gpu.Buffer
-    bb gpu.Buffer
     cv gpu.Buffer
     o gpu.Buffer
     o2 gpu.Buffer
@@ -101,7 +100,6 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         "q35_rms",
         "q35_gemv",
         "q35_conv",
-        "q35_qknorm",
         "q35_gdn",
         "q35_gnorm",
         "q35_attn_prep",
@@ -130,8 +128,7 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
     mut layers := List[Q35Layer]()
     for l in m.layers
         mats := if gd := l.gdn then [
-            [l.q, l.k],
-            [l.v, gd.alpha else l.v],
+            [l.q, l.k, l.v, gd.alpha else l.v],
             [l.o],
         ] else [[l.q, l.k, l.v], [l.o]]
         mut ms := List[Q35Mat]()
@@ -174,7 +171,7 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
             ))
     conv := 2 * g0.nk * g0.hk + g0.nv * g0.hv
     qrows := 2 * c.n_heads * c.hd + 2 * c.n_kv * c.hd
-    big := (conv + g0.nv * g0.hv).max(qrows).max(c.dim)
+    big := (conv + g0.nv * g0.hv + 2 * g0.nv).max(qrows).max(c.dim)
     tmax := (env.get("AIL_LLM_Q35_PASS") else "64").to_int() else 64
     tm := tmax.max(1)
     if (4 * c.dim) % 256 != 0
@@ -191,7 +188,6 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         h: zbuf(dev, tm * c.dim)?,
         tmp: zbuf(dev, tm * big)?,
         raw: zbuf(dev, tm * big)?,
-        bb: zbuf(dev, tm * 2 * g0.nv)?,
         cv: zbuf(dev, tm * conv)?,
         o: zbuf(dev, tm * big)?,
         o2: zbuf(dev, tm * big)?,
@@ -357,8 +353,6 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int)(List[gpu.Job], List[str])
         if l.gdn
             js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
             tag(mut ns, js.len(), "gdn qkvz")
-            js.extend(self.prod(l.mats[1], self.h, self.bb, self.bb, false, sfmt, nt))
-            tag(mut ns, js.len(), "gdn ba")
             js.push(gpu.Job(
                 p: self.ps["q35_conv"],
                 bufs: [self.raw, l.s0, l.v0, self.cv],
@@ -366,16 +360,8 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int)(List[gpu.Job], List[str])
                 n: conv,
             ))
             tag(mut ns, js.len(), "q35_conv")
-            js.push(gpu.Job(
-                p: self.ps["q35_qknorm"],
-                bufs: [self.cv],
-                consts: [self.nk, self.hk, conv],
-                n: nt * 2 * self.nk * self.hk,
-                tg: self.hk,
-            ))
-            tag(mut ns, js.len(), "q35_qknorm")
-            gbufs := [self.cv, self.bb, l.v1, l.v2, l.s1, self.o]
-            gconsts := [self.nk, self.nv, self.hk, self.hv, nt, conv]
+            gbufs := [self.cv, self.raw, l.v1, l.v2, l.s1, self.o]
+            gconsts := [self.nk, self.nv, self.hk, self.hv, nt, conv, l.mats[0].rows, conv + self.nv * self.hv]
             if self.fast and self.hk % 32 == 0 and self.hk <= 256
                 js.push(gpu.Job(
                     p: self.ps["q35_gdn_simd"],
@@ -401,7 +387,7 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int)(List[gpu.Job], List[str])
                 tg: self.hv,
             ))
             tag(mut ns, js.len(), "q35_gnorm")
-            js.extend(self.prod(l.mats[2], self.o2, self.x, self.x, true, sfmt, nt))
+            js.extend(self.prod(l.mats[1], self.o2, self.x, self.x, true, sfmt, nt))
             tag(mut ns, js.len(), "gdn out")
         else
             js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
@@ -577,7 +563,7 @@ Q35_SIMD_MSL := """
     kernel void q35_gdn_simd(device const float *cv [[buffer(0)]], device const float *ba [[buffer(1)]],
         device const float *dt [[buffer(2)]], device const float *A [[buffer(3)]], device float *S [[buffer(4)]], device float *o [[buffer(5)]],
         constant int &nk [[buffer(6)]], constant int &nv [[buffer(7)]], constant int &hk [[buffer(8)]], constant int &hv [[buffer(9)]],
-        constant int &nt [[buffer(10)]], constant int &conv [[buffer(11)]],
+        constant int &nt [[buffer(10)]], constant int &conv [[buffer(11)]], constant int &rs [[buffer(12)]], constant int &bo [[buffer(13)]],
         uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
         int row = int(tid) / 32;
         if (row >= nv * hv) return;
@@ -594,17 +580,30 @@ Q35_SIMD_MSL := """
             device const float *c0 = cv + long(tt) * long(conv);
             device const float *q = c0 + kh * hk;
             device const float *k = c0 + nk * hk + kh * hk;
-            float av = ba[tt * 2 * nv + nv + h] + dth;
+            float av = ba[long(tt) * long(rs) + bo + nv + h] + dth;
             float sp = av > 20.0f ? av : log(1.0f + exp(av));
             float g = exp(ah * sp);
-            float beta = 1.0f / (1.0f + exp(-ba[tt * 2 * nv + h]));
+            float beta = 1.0f / (1.0f + exp(-ba[long(tt) * long(rs) + bo + h]));
             float v = c0[2 * nk * hk + h * hv + j];
+            // The L2 norms of the query (then times hk^-1/2) and key heads.
+            float qv[8];
+            float kv8[8];
+            float qq = 0.0f;
+            float kk = 0.0f;
+            for (int r = 0; r < per; r++) \{
+                qv[r] = q[int(lane) + 32 * r];
+                kv8[r] = k[int(lane) + 32 * r];
+                qq += qv[r] * qv[r];
+                kk += kv8[r] * kv8[r];
+            }
+            float qi = rsqrt(simd_sum(qq) + 1e-6f) * rsqrt(float(hk));
+            float ki = rsqrt(simd_sum(kk) + 1e-6f);
             float kv = 0.0f;
-            for (int r = 0; r < per; r++) \{ s[r] = s[r] * g; kv += s[r] * k[int(lane) + 32 * r]; }
+            for (int r = 0; r < per; r++) \{ kv8[r] *= ki; qv[r] *= qi; s[r] = s[r] * g; kv += s[r] * kv8[r]; }
             kv = simd_sum(kv);
             float d = (v - kv) * beta;
             float y = 0.0f;
-            for (int r = 0; r < per; r++) \{ s[r] = s[r] + k[int(lane) + 32 * r] * d; y += s[r] * q[int(lane) + 32 * r]; }
+            for (int r = 0; r < per; r++) \{ s[r] = s[r] + kv8[r] * d; y += s[r] * qv[r]; }
             y = simd_sum(y);
             if (lane == 0) o[tt * nv * hv + row] = y;
         }
@@ -702,35 +701,16 @@ Q35_MSL := """
         hist[2 * C + int(c)] = h2;
     }
 
-    // L2 norms of the query heads (then times hk^-1/2) and the key heads, in place: a threadgroup of hk threads a head.
-    kernel void q35_qknorm(device float *cv [[buffer(0)]], constant int &nk [[buffer(1)]], constant int &hk [[buffer(2)]],
-        constant int &conv [[buffer(3)]],
-        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
-        threadgroup float sh[256];
-        int tt = int(gid) / (2 * nk);
-        int g = int(gid) % (2 * nk);
-        device float *p = cv + long(tt) * long(conv) + long(g * hk);
-        float v = p[t];
-        sh[t] = v * v;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k = uint(hk) / 2; k > 0; k >>= 1) \{
-            if (t < k) sh[t] += sh[t + k];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        float inv = rsqrt(sh[0] + 1e-6f);
-        if (g < nk) inv = inv * rsqrt(float(hk));
-        p[t] = v * inv;
-    }
-
     // The delta rule of value row j of value head h: a threadgroup of hk threads, thread c holding S[h][j][c] in a register
     // for all `nt` tokens (read and written once). Per token: S *= g; d = (v - S.k) * beta; S += k * d; o = S.q.
-    // `ba` holds each token's b then a (2 nv numbers).
+    // `ba` is the stacked product: token tt's b at tt * rs + bo, then its a (nv numbers each); q and k are L2-normed here.
     kernel void q35_gdn(device const float *cv [[buffer(0)]], device const float *ba [[buffer(1)]],
         device const float *dt [[buffer(2)]], device const float *A [[buffer(3)]], device float *S [[buffer(4)]], device float *o [[buffer(5)]],
         constant int &nk [[buffer(6)]], constant int &nv [[buffer(7)]], constant int &hk [[buffer(8)]], constant int &hv [[buffer(9)]],
-        constant int &nt [[buffer(10)]], constant int &conv [[buffer(11)]],
+        constant int &nt [[buffer(10)]], constant int &conv [[buffer(11)]], constant int &rs [[buffer(12)]], constant int &bo [[buffer(13)]],
         uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
         threadgroup float sh[256];
+        threadgroup float sh2[256];
         int h = int(gid) / hv;
         int j = int(gid) % hv;
         int kh = h / (nv / nk);
@@ -741,13 +721,24 @@ Q35_MSL := """
         float dth = dt[h];
         for (int tt = 0; tt < nt; tt++) \{
             device const float *c0 = cv + long(tt) * long(conv);
-            float av = ba[tt * 2 * nv + nv + h] + dth;
+            float av = ba[long(tt) * long(rs) + bo + nv + h] + dth;
             float sp = av > 20.0f ? av : log(1.0f + exp(av));
             float g = exp(ah * sp);
-            float beta = 1.0f / (1.0f + exp(-ba[tt * 2 * nv + h]));
+            float beta = 1.0f / (1.0f + exp(-ba[long(tt) * long(rs) + bo + h]));
             float qc = c0[kh * hk + c];
             float kc = c0[nk * hk + kh * hk + c];
             float v = c0[2 * nk * hk + h * hv + j];
+            // The L2 norms of the query (then times hk^-1/2) and key heads.
+            sh[t] = qc * qc;
+            sh2[t] = kc * kc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint k = uint(hk) / 2; k > 0; k >>= 1) \{
+                if (t < k) \{ sh[t] += sh[t + k]; sh2[t] += sh2[t + k]; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            qc = qc * rsqrt(sh[0] + 1e-6f) * rsqrt(float(hk));
+            kc = kc * rsqrt(sh2[0] + 1e-6f);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             s = s * g;
             sh[t] = s * kc;
             threadgroup_barrier(mem_flags::mem_threadgroup);
