@@ -324,18 +324,40 @@ pub fn ace_sample(mut ls List[float], temp float, top_p float, top_k int, mut rn
             sum = r32(sum + r32((l - mx).exp()))
         inv_sum := r32(1.0 / sum)
         cutoff := r32(mx - 16.0)
-        mut cand := List[(int, float)]()
+        # The candidates in falling probability (ties by index), kept while the
+        # sum before them is under top_p: found from the sorted probabilities
+        # alone (the k-th largest and how many of its ties the order keeps).
+        mut ps := List[float]()
+        ps.reserve(n)
         for i in 0..n
             if ls[i] >= cutoff
-                cand.push((i, r32(r32((ls[i] - mx).exp()) * inv_sum)))
+                ps.push(r32(r32((ls[i] - mx).exp()) * inv_sum))
             else
                 ls[i] = -float.INF
-        cand.sort(by: |c| -c.1)
+                ps.push(-1.0)
+        mut desc := [-p for p in ps if p >= 0.0].sorted()
         mut cum := 0.0
-        for k, c in cand.enumerate()
+        mut keep := desc.len()
+        for k in 0..desc.len()
             if k > 0 and cum >= r32(top_p)
-                ls[c.0] = -float.INF
-            cum = r32(cum + c.1)
+                keep = k
+                break
+            cum = r32(cum + -desc[k])
+        if keep < desc.len()
+            th := -desc[keep - 1]
+            mut above := 0
+            for k in 0..keep
+                if -desc[k] > th
+                    above += 1
+            mut ties := keep - above
+            for i in 0..n
+                if ps[i] >= 0.0 and ps[i] < th
+                    ls[i] = -float.INF
+                elif ps[i] == th
+                    if ties > 0
+                        ties -= 1
+                    else
+                        ls[i] = -float.INF
     mut mv := -float.INF
     for l in ls
         if l > mv
@@ -699,9 +721,19 @@ pub struct AceLm
     cs List[Cache]
     g G3Dev?
     pos List[int]
+    ## The time in the model (feeds and steps).
+    model_ns int
 
-pub fn ace_lm(m Model, g G3Dev?) AceLm
-    AceLm(m: m, cs: [], g: g, pos: [])
+## The model with caches for `streams` streams of `maxn` positions (on the
+## GPU: `close` gives them back).
+pub fn ace_lm(m Model, g G3Dev?, streams int, maxn int) AceLm ! Fail
+    if d := g
+        return AceLm(m: m, cs: [], g: d.with_kv(streams, maxn)?, pos: [], model_ns: 0)
+    AceLm(m: m, cs: [], g: none, pos: [], model_ns: 0)
+
+fn AceLm.close(self)
+    if d := self.g
+        d.drop_kv()
 
 ## Opens stream `len(pos)` and feeds it `toks` (rows `r0 .. r0 + n` of the
 ## last token's logits).
@@ -721,6 +753,12 @@ fn AceLm.feed(mut self, toks List[int], r0 int, n int) List[float] ! Fail
 
 ## The next logits of every stream, each fed `tok`.
 fn AceLm.steps(mut self, tok int, r0 int, n int) List[List[float]] ! Fail
+    t0 := time.mono_ns()
+    r := self.steps_in(tok, r0, n)?
+    self.model_ns += time.mono_ns() - t0
+    r
+
+fn AceLm.steps_in(mut self, tok int, r0 int, n int) List[List[float]] ! Fail
     ns := self.pos.len()
     if g := self.g
         r := g.run(self.m, [tok for _i in 0..ns], [i for i in 0..ns], self.pos, true, r0, n)?
@@ -751,7 +789,7 @@ pub fn ace_phase1(
     t0 := time.now_ms()
     use_cfg := cfg > 1.0 and uncond.len() > 0
     nv := m.cfg.vocab
-    mut lm := ace_lm(m, g)
+    mut lm := ace_lm(m, g, if use_cfg then 2 else 1, prompt.len().max(uncond.len()) + max_new + 2)?
     l0 := lm.feed(prompt, 0, nv)?
     mut lu := List[float]()
     if use_cfg
@@ -807,6 +845,8 @@ pub fn ace_phase1(
             el := (time.now_ms() - t1).to_float() / 1000.0
             io.eprint("[LM-Phase1] Step {st}, {if done then 0 else 1} active, {st.to_float() / el.max(0.001):.1} tok/s")
     io.eprint("[LM-Phase1] Decode {time.now_ms() - t1}ms")
+    io.eprint("[Ace-LM] phase 1 decode: {lm.model_ns / 1000000} ms in the model")
+    lm.close()
     io.eprint("[LM-Phase1 Batch0] seed={seed}, {gen.len()} tokens")
     ace_text(tk, gen)
 
@@ -829,11 +869,12 @@ pub fn ace_phase2(
     io.eprint("[LM-Phase2] max_tokens: {max_tokens}, CFG: {s.cfg:.2}, N=1, prompts=shared")
     t0 := time.now_ms()
     nv := m.cfg.vocab
-    mut lm := ace_lm(m, g)
+    uncond := ace_prompt_uncond_cot(tk, s.negative)
+    mut lm := ace_lm(m, g, if use_cfg then 2 else 1, prompt.len().max(uncond.len()) + max_tokens + 2)?
     l0 := lm.feed(prompt, 0, nv)?
     mut lu := List[float]()
     if use_cfg
-        lu = lm.feed(ace_prompt_uncond_cot(tk, s.negative), 0, nv)?
+        lu = lm.feed(uncond, 0, nv)?
     io.eprint("[LM-Phase2] Prefill {time.now_ms() - t0}ms (shared, 1 cond + 1 uncond)")
     mut rng := Mt.seeded(seed)
     mut codes := List[int]()
@@ -876,6 +917,8 @@ pub fn ace_phase2(
             io.eprint("[LM-Phase2] Step {st}, {if done then 0 else 1} active, {codes.len()} total codes, {st.to_float() / el.max(0.001):.1} tok/s")
             on_step(st, codes.len())
     io.eprint("[LM-Phase2] Decode {time.now_ms() - t1}ms")
+    io.eprint("[Ace-LM] phase 2 decode: {lm.model_ns / 1000000} ms in the model")
+    lm.close()
     io.eprint("[LM-Phase2 Batch0] seed={seed}, {codes.len()} codes")
     codes
 
@@ -929,10 +972,10 @@ pub fn ace_generate(
 
 ## The GPU plan of `m` for `device` (none for the CPU, or where the plan
 ## cannot run this model: then the CPU, said on stderr).
-fn ace_gpu(m Model, device str, max_seq int) G3Dev?
+fn ace_gpu(m Model, device str) G3Dev?
     if device == "" or device.to_upper() == "CPU"
         return none
-    d := g3_open(m, max_seq, 2) else err
+    d := g3_open(m) else err
         io.eprint("[Ace-LM] GPU plan not used: {err.msg}; on the CPU")
         return none
     d
@@ -944,7 +987,9 @@ fn ace_check(m Model, g G3Dev, prompt List[int], n int) ! Fail
     mut c := new_cache(m)
     a := prefill(m, mut c, toks)
     t0 := time.now_ms()
-    b := g.prefill(m, 0, toks, 0, 0, m.cfg.vocab)?
+    gk := g.with_kv(1, toks.len() + 1)?
+    b := gk.prefill(m, 0, toks, 0, 0, m.cfg.vocab)?
+    gk.drop_kv()
     mut d := 0.0
     mut ia := 0
     mut ib := 0
@@ -954,7 +999,21 @@ fn ace_check(m Model, g G3Dev, prompt List[int], n int) ! Fail
             ia = v
         if b[v] > b[ib]
             ib = v
-    io.eprint("[Ace-LM] check: {toks.len()} tokens, GPU {time.now_ms() - t0} ms, max |cpu - gpu| {d:.4}, argmax cpu {ia} gpu {ib}")
+    io.eprint("[Ace-LM] check: {toks.len()} tokens, GPU {time.now_ms() - t0} ms, max |cpu - gpu| {d:.6}, argmax cpu {ia} gpu {ib} ({a[ia]:.4} {b[ib]:.4})")
+
+## `AIL_LLM_ACE_BENCH=N`: `N` phase-2 steps (two streams, the end and code
+## rows of the head) from position 0, and their time a step.
+fn ace_bench(m Model, g G3Dev, n int) ! Fail
+    gk := g.with_kv(2, n + 1)?
+    r0 := ACE_IM_END
+    rows := ACE_CODE_BASE + ACE_CODE_COUNT - r0
+    _w := gk.run(m, [ACE_CODE_BASE, ACE_CODE_BASE], [0, 1], [0, 0], true, r0, rows)?
+    t0 := time.mono_ns()
+    for i in 1..n
+        _r := gk.run(m, [ACE_CODE_BASE + i, ACE_CODE_BASE + i], [0, 1], [i, i], true, r0, rows)?
+    dt := (time.mono_ns() - t0).to_float() / 1000000.0 / (n - 1).max(1).to_float()
+    io.eprint("[Ace-LM] bench: {n - 1} steps of two streams, {dt:.2} ms a step ({1000.0 / dt:.1} steps/s), products {env.get("AIL_LLM_G3_GEMV") else "row"}")
+    gk.drop_kv()
 
 fn no_progress(_st int, _codes int)
     return
@@ -999,7 +1058,7 @@ pub fn ace_lm_main(args List[str]) ! Fail
     mut use_fsm := true
     mut dump_tokens := ""
     mut device := ""
-    mut max_seq := 4096
+    mut _max_seq := 4096
     mut i := 0
     while i < args.len()
         a := args[i]
@@ -1014,7 +1073,7 @@ pub fn ace_lm_main(args List[str]) ! Fail
             device = args[i + 1]
             i += 2
         elif a == "--max-seq" and has
-            max_seq = args[i + 1].to_int() else return Fail(msg: "ace-lm: --max-seq {args[i + 1]} is not a number")
+            _max_seq = args[i + 1].to_int() else return Fail(msg: "ace-lm: --max-seq {args[i + 1]} is not a number")
             i += 2
         elif a == "--dump-logits" and has
             i += 2
@@ -1081,16 +1140,22 @@ pub fn ace_lm_main(args List[str]) ! Fail
     nb := jnum(j0, "lm_batch_size", 1.0).to_int().max(1).min(9)
     io.eprint("[Ace-LM] Ready: path={path}, ail-llm planner, fsm={if use_fsm then "yes" else "no"}")
     t0 := time.now_ms()
+    # The GPU plan reads every weight in its first pass: no asking the system
+    # to read the file ahead (`load_gguf_as`).
+    if device != "" and device.to_upper() != "CPU" and (env.get("AIL_LLM_WILL_NEED") else "") == ""
+        env.set("AIL_LLM_WILL_NEED", "0")
     m := load(path)?
     tk := model_tokenizer(path)?
     io.eprint("[Ace-LM] Loaded {path} in {time.now_ms() - t0} ms")
     # The GPU for any device but the CPU, where its plan can run this model.
-    g := ace_gpu(m, device, max_seq)
+    g := ace_gpu(m, device)
     if gg := g
         if n := (env.get("AIL_LLM_ACE_CHECK") else "").to_int()
             return ace_check(m, gg, ace_prompt(tk, base), n)
+        if n := (env.get("AIL_LLM_ACE_BENCH") else "").to_int()
+            return ace_bench(m, gg, n)
     if gg := g
-        io.eprint("[Ace-LM] GPU plan: {device}, 2 streams of {max_seq} positions, weights ready in {gg.upload_ms} ms")
+        io.eprint("[Ace-LM] GPU plan: {device}, weights ready in {gg.upload_ms} ms")
     codes_in := j0.text("audio_codes", "")
     stem := if r := req_path.rfind(".") then req_path.chars()[..r].join("") else req_path
     ext := if r := req_path.rfind(".") then req_path.chars()[r..].join("") else ".json"
@@ -1134,3 +1199,61 @@ pub fn ace_lm_main(args List[str]) ! Fail
             return Fail(msg: "cannot write {out}: {err}")
         io.eprint("[Request] Wrote {out.split("/").last() else out}")
     io.eprint("[Ace-LM] Total {time.now_ms() - t0}ms | N={nb} seed={seed}")
+
+## The filter chain as first written (every candidate sorted with its index),
+## to check `ace_sample`'s faster top-p against.
+fn sample_by_sort(mut ls List[float], temp float, top_p float, mut rng Mt) int
+    n := ls.len()
+    inv := r32(1.0 / r32(temp))
+    for i in 0..n
+        ls[i] = r32(ls[i] * inv)
+    mut mx := -float.INF
+    for l in ls
+        if l > mx
+            mx = l
+    mut sum := 0.0
+    for l in ls
+        sum = r32(sum + r32((l - mx).exp()))
+    inv_sum := r32(1.0 / sum)
+    cutoff := r32(mx - 16.0)
+    mut cand := List[(int, float)]()
+    for i in 0..n
+        if ls[i] >= cutoff
+            cand.push((i, r32(r32((ls[i] - mx).exp()) * inv_sum)))
+        else
+            ls[i] = -float.INF
+    cand.sort(by: |c| -c.1)
+    mut cum := 0.0
+    for k, c in cand.enumerate()
+        if k > 0 and cum >= r32(top_p)
+            ls[c.0] = -float.INF
+        cum = r32(cum + c.1)
+    mut mv := -float.INF
+    for l in ls
+        if l > mv
+            mv = l
+    mut sum2 := 0.0
+    for i in 0..n
+        ls[i] = r32((ls[i] - mv).exp())
+        sum2 = r32(sum2 + ls[i])
+    r := rng.uniform(sum2)
+    mut acc := 0.0
+    for i in 0..n
+        acc = r32(acc + ls[i])
+        if acc >= r
+            return i
+    0
+
+@test fn top_p_same_as_sorting_every_candidate()
+    mut a := Mt.seeded(5)
+    mut b := Mt.seeded(5)
+    mut g := Mt.seeded(9)
+    for round in 0..40
+        mut base := List[float]()
+        for i in 0..(500 + round * 37)
+            # Coarse values, so many ties sit at the cut.
+            base.push((g.next() % (6 + round)).to_float() * 0.75)
+        mut x := base
+        mut y := base
+        tp := [0.9, 0.5, 0.95, 0.3][round % 4]
+        assert(ace_sample(mut x, 0.85, tp, 0, mut a) == sample_by_sort(mut y, 0.85, tp, mut b))

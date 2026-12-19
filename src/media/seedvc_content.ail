@@ -1,0 +1,70 @@
+use std.env
+use std.task
+
+## The voice converter's content features: a speech encoder (`content.` tensors) over the log-mel spectrogram of
+## 16 kHz audio (`wh_log_mel`): two convolutions with GELU (the second of stride 2), the stored sinusoidal positions, pre-norm
+## transformer blocks with a GELU MLP, a last layer norm. In single precision like the rest of the converter.
+
+pub struct SvContent
+    wt SvWeights
+    pub n_mels int
+    pub hid int
+    pub layers int
+    # Attention with half-precision keys and values (AIL's `attend_f16`), `SV_ATT=f16`.
+    pub att16 bool
+
+pub fn sv_content_model(wt SvWeights) SvContent
+    mut n := 0
+    while wt.has("content.encoder.blocks.{n}.attn.query.weight")
+        n += 1
+    sh := wt.shape("content.encoder.conv1.weight")
+    SvContent(wt: wt, n_mels: sh[1], hid: sh[0], layers: n, att16: (env.get("SV_ATT") else "") == "f16")
+
+## GELU with the error function, rounded to single.
+fn sv_gelu(xs List[float]) List[float]
+    n := xs.len()
+    parts := [sv_gelu_part(xs, c * SV_EW, n.min(c * SV_EW + SV_EW)) par for c in 0..(n + SV_EW - 1) / SV_EW]
+    parts.flatten()
+
+fn sv_gelu_part(xs List[float], a int, b int) List[float]
+    [sv_r(0.5 * xs[i] * (1.0 + (xs[i] * 0.7071067811865476).erf())) for i in a..b]
+
+fn SvContent.lin(self, name str, xs List[float], nt int) List[float]
+    b := if wt.has("{name}.bias") then wt.vec("{name}.bias") else List[float]()
+    sv_mm(wt.mat("{name}.weight"), b, xs, nt)
+
+fn SvContent.ln(self, name str, xs List[float], nt int) List[float]
+    wh_ln_rows(xs, nt, hid, wt.vec("{name}.weight"), wt.vec("{name}.bias"))
+
+## The encoder over `nf` mel frames (`[frame][mel]`): `nf / 2` tokens of `hid`.
+pub fn SvContent.encode(self, mel List[float], nf int) List[float]
+    p := "content.encoder"
+    h1 := sv_gelu(sv_conv1d(wt.conv("{p}.conv1.weight"), wt.vec("{p}.conv1.bias"), mel, nf, n_mels, 3, 1, 1))
+    n := nf / 2
+    g := [sv_taps(h1, nf, hid, 3, 1, 1, 2 * t, 2 * t + 1, 3 * hid) par for t in 0..n].flatten()
+    h2 := sv_gelu(sv_mm(wt.conv("{p}.conv2.weight"), wt.vec("{p}.conv2.bias"), g, n))
+    # The checkpoint's positions (sinusoids as stored, which differ from computed ones by up to 2.4e-4).
+    mut x := sv_add(h2, wt.vec("{p}.embed_positions.weight")[0..n * hid])
+    for l in 0..layers
+        b := "{p}.blocks.{l}"
+        a := self.ln("{b}.attn_ln", x, n)
+        q := self.lin("{b}.attn.query", a, n)
+        k := self.lin("{b}.attn.key", a, n)
+        v := self.lin("{b}.attn.value", a, n)
+        mut o := List[float]()
+        if att16
+            ks, vs := sv_kv_f16(k, v, n, hid, hid, 0)
+            o = sv_attend_f16(q, n, ks, vs, n, hid, hid / 64)
+        else
+            o = sv_attend(q, n, sv_keys_h(k, n, hid, hid / 64), sv_values_t(v, n, hid), n, hid, hid / 64)
+        x = sv_add(x, self.lin("{b}.attn.out", o, n))
+        m := sv_gelu(self.lin("{b}.mlp1", self.ln("{b}.mlp_ln", x, n), n))
+        x = sv_add(x, self.lin("{b}.mlp2", m, n))
+    self.ln("{p}.ln_post", x, n)
+
+## The content features of `audio` (16 kHz, at most 30 s): one token every 320 samples and one more, of `hid`.
+pub fn sv_content(m SvContent, audio List[float]) List[float]
+    mel := wh_log_mel(audio, m.n_mels)
+    enc := m.encode(mel[0..WH_N_FRAMES * m.n_mels], WH_N_FRAMES)
+    n := (audio.len() / 320 + 1).min(WH_N_FRAMES / 2)
+    enc[0..n * m.hid]
