@@ -1921,6 +1921,49 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
   repeats only), and the output is that of plain decoding. The `--hello` line says
   `"helper": true` when one was placed.
 
+## The music DiT (`ace-dit`)
+
+`ace-dit` runs the music engine's 2B diffusion transformer, the flow-matching model that
+turns a song's conditions into audio latents (`src/media/ace_dit.ail`), from a Q8_0 GGUF
+file as acestep.cpp reads it (turbo: 8 steps, shift 3; SFT and base: more steps with
+classifier-free guidance). For now its inputs are acestep.cpp's own dumps (`ace-synth
+--dump DIR`): `enc_hidden.bin` (the text and lyric encoder's states), `context.bin` (the
+source latents and mask, 128 channels a frame) and `noise.bin`. It writes each step's
+`dit_stepN_vt.bin` and `dit_stepN_xt.bin` and the result `dit_x0.bin` in the same format,
+so the two compare file by file.
+
+```sh
+./run.sh ace-dit DIT-turbo-Q8_0.gguf dump out                                    # turbo, 8 steps
+./run.sh ace-dit DIT-sft-Q8_0.gguf dump out --steps 50 --shift 1 --guidance 7    # SFT with guidance
+```
+
+| option | what it does |
+|---|---|
+| `--steps N` | sampler steps (8) |
+| `--shift S` | the schedule: `t' = S t / (1 + (S - 1) t)`, `t = 1 - i/N` in single precision (3) |
+| `--guidance G` | over 1, a second pass with the null condition and acestep.cpp's APG guidance (momentum -0.75, norm 2.5, in double) |
+| `--seed N` | noise from Philox4x32-10 and Box-Muller rounded to bf16, as acestep.cpp draws it, in place of `noise.bin` |
+| `--noise-only` | write that noise and stop |
+| `--exact` | activations in single precision (default: 8-bit, as acestep.cpp's Q8_0 products quantize them) |
+
+A step is 24 layers: AdaLN from the timestep, self-attention (rope, 16 query heads over 8
+key heads, every other layer a window of 128 frames either side), cross-attention to the
+encoder states (their keys and values computed once a run), and a SwiGLU MLP. With
+guidance the null condition is one vector repeated, so its cross-attention output is the
+same for every frame and is computed once a layer. `AIL_ACE_PROF=1` prints each step's
+time by stage.
+
+Against a single-precision NumPy forward of the same weights on a 30 s song (turbo, seed
+42) the first step's velocity is within 23.2 dB (acestep.cpp's 25.2 dB) and the result
+within 15.8 dB, the same as acestep.cpp's (diffusion amplifies each step's rounding). SFT
+with guidance 7, 10 steps: first step 31.4 dB (acestep.cpp 31.5), result 15.7 dB (20.1).
+Speed on 4 x86-64 cores (AVX-512 VNNI), 30 s song, acestep.cpp at 4 threads:
+
+| run | ail-llm | acestep.cpp CPU |
+|---|---|---|
+| turbo, 8 steps | 47-52 s | 62.7 s |
+| SFT, 10 steps, guidance 7 | 101 s | 202.5 s |
+
 ## Source separation (`demucs`)
 
 `demucs` splits a song into four stems (drums, bass, other, vocals) with the hybrid
@@ -2010,8 +2053,10 @@ src/llm/chat.ail       chat templates (the ChatML family)
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
+src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
 src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
+src/llm/media.ail      products for the media models: GGUF weights by name, 8-bit token-batched matmuls
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
