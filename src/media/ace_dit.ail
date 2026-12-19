@@ -1,3 +1,4 @@
+use std.env
 use std.fs
 use std.io
 use std.time
@@ -195,7 +196,13 @@ fn adaln(
     scale int,
 ) List[List[float]]
     n := w.len()
-    [ada_one(x.rms_norm(w, eps), ada, shift * n, scale * n) par for x in xs]
+    [ada_one(rmsn(xs[j], w, eps), ada, shift * n, scale * n) par for j in 0..xs.len()]
+
+fn rmsn(x List[float], w List[float], eps float) List[float]
+    x.rms_norm(w, eps)
+
+fn add_vec(x List[float], c List[float]) List[float]
+    [x[i] + c[i] for i in 0..x.len()]
 
 fn ada_one(y List[float], ada List[float], so int, sc int) List[float]
     [y[i] * (1.0 + ada[sc + i]) + ada[so + i] for i in 0..y.len()]
@@ -215,6 +222,11 @@ fn add_rows(xs List[List[float]], ys List[List[float]]) List[List[float]]
     [[xs[t][i] + ys[t][i] for i in 0..xs[t].len()] par for t in 0..xs.len()]
 
 ## Each head of `hd` numbers of `x` RMS-normalized by `w`.
+## SiLU(`g`) times `u`, as a function so a `par for` over tokens runs on the
+## pool (a method call on a captured row reads as a change, conc.par.13).
+fn swiglu(g List[float], u List[float]) List[float]
+    g.silu_mul(u, 0, g.len())
+
 fn head_rms(x List[float], w List[float], hd int, eps float) List[float]
     nh := x.len() / hd
     mut out := List[float]()
@@ -321,23 +333,38 @@ struct DitRun
     ## Per layer, per kv head: key blocks and value blocks of the encoder states.
     cks List[List[List[bytes]]]
     cvs List[List[List[bytes]]]
+    ## Per layer, the cross-attention's constant output where the encoder
+    ## states are all one row; else empty.
+    cst List[List[float]]
     enc_n int
 
 fn dit_prepare(m Dit, enc List[List[float]], s int) DitRun
     rc := [rope_cs(p, m.hd, m.theta) par for p in 0..s]
-    e := llm.media_mm(m.d, m.bf, m.cond, enc)
+    # Encoder states that are all one row (the null condition of guidance):
+    # every key scores alike, so each head's output is that row's value and
+    # the cross-attention adds one constant row a layer.
+    same := enc.all(|x| x == enc[0])
+    e := llm.media_mm(m.d, m.bf, m.cond, if same then [enc[0]] else enc)
     mut cks := List[List[List[bytes]]]()
     mut cvs := List[List[List[bytes]]]()
+    mut cst := List[List[float]]()
+    rep := m.nh / m.nkv
     for l in m.layers
+        if same
+            v := llm.media_mm(m.d, m.bf, l.cv, e)[0]
+            heads := [v[(h / rep) * m.hd + i] for h in 0..m.nh for i in 0..m.hd]
+            cst.push(llm.media_mm(m.d, m.bf, l.co, [heads])[0])
+            continue
         kv := llm.media_mms(m.d, m.bf, [l.ck, l.cv], e)
         kn := [head_rms(k, l.ckn, m.hd, m.eps) par for k in kv[0]]
         cks.push([kv_blocks(kn, g, m.hd, false) for g in 0..m.nkv])
         cvs.push([kv_blocks(kv[1], g, m.hd, true) for g in 0..m.nkv])
-    DitRun(cos: [c.0 for c in rc], sin: [c.1 for c in rc], cks: cks, cvs: cvs, enc_n: enc.len())
+    DitRun(cos: [c.0 for c in rc], sin: [c.1 for c in rc], cks: cks, cvs: cvs, cst: cst, enc_n: enc.len())
 
 ## The velocity the DiT predicts for the latent frames `xin` (`in_ch` numbers
 ## a frame: context then noisy latents) at timestep `t`: `out_ch` numbers a frame.
-pub fn dit_forward(m Dit, r DitRun, xin List[List[float]], t float) List[List[float]]
+pub fn dit_forward(m Dit, r DitRun, xin List[List[float]], t float, mut pf List[int]) List[List[float]]
+    mut tk := time.mono_ns()
     nf := xin.len()
     s := nf / m.patch
     et, pt := temb_of(m, m.te, t)
@@ -346,12 +373,15 @@ pub fn dit_forward(m Dit, r DitRun, xin List[List[float]], t float) List[List[fl
     tproj := [pt[i] + pr[i] for i in 0..pt.len()]
     # proj_in over patches of frames.
     mut h := [patch_in(m, xin, j) par for j in 0..s]
+    mark(mut pf, 0, mut tk)
     for li in 0..m.layers.len()
         l := m.layers[li]
         ada := [l.sst[i] + tproj[i] for i in 0..6 * m.dim]
         # Self-attention.
         na := adaln(h, l.sa_norm, m.eps, ada, 0, 1)
+        mark(mut pf, 1, mut tk)
         qkv := llm.media_mms(m.d, m.bf, [l.q, l.k, l.v], na)
+        mark(mut pf, 2, mut tk)
         qs := [
             rope_heads(head_rms(qkv[0][j], l.qn, m.hd, m.eps), r, j, m.nh, m.hd) par
             for j in 0..s
@@ -362,19 +392,36 @@ pub fn dit_forward(m Dit, r DitRun, xin List[List[float]], t float) List[List[fl
         ]
         ks := [kv_blocks(kr, g, m.hd, false) for g in 0..m.nkv]
         vs := [kv_blocks(qkv[2], g, m.hd, true) for g in 0..m.nkv]
+        mark(mut pf, 3, mut tk)
         att := attend_all(qs, ks, vs, s, m.nh, m.nkv, m.hd, if l.sliding then m.win else 0)
+        mark(mut pf, 4, mut tk)
         h = gated_add(h, llm.media_mm(m.d, m.bf, l.o, att), ada, 2)
+        mark(mut pf, 5, mut tk)
         # Cross-attention (no gate).
-        nc := [x.rms_norm(l.ca_norm, m.eps) par for x in h]
-        cq := llm.media_mm(m.d, m.bf, l.cq, nc)
-        cqs := [head_rms(q, l.cqn, m.hd, m.eps) par for q in cq]
-        ca := attend_all(cqs, r.cks[li], r.cvs[li], r.enc_n, m.nh, m.nkv, m.hd, 0)
-        h = add_rows(h, llm.media_mm(m.d, m.bf, l.co, ca))
+        if r.cst.len() > 0
+            c := r.cst[li]
+            h = [add_vec(h[j], c) par for j in 0..s]
+            mark(mut pf, 8, mut tk)
+        else
+            nc := [rmsn(h[j], l.ca_norm, m.eps) par for j in 0..s]
+            cq := llm.media_mm(m.d, m.bf, l.cq, nc)
+            cqs := [head_rms(cq[j], l.cqn, m.hd, m.eps) par for j in 0..s]
+            mark(mut pf, 6, mut tk)
+            ca := attend_all(cqs, r.cks[li], r.cvs[li], r.enc_n, m.nh, m.nkv, m.hd, 0)
+            mark(mut pf, 7, mut tk)
+            h = add_rows(h, llm.media_mm(m.d, m.bf, l.co, ca))
+            mark(mut pf, 8, mut tk)
         # MLP.
         nm := adaln(h, l.mlp_norm, m.eps, ada, 3, 4)
+        mark(mut pf, 1, mut tk)
         gu := llm.media_mms(m.d, m.bf, [l.gate, l.up], nm)
-        f := [gu[0][j].silu_mul(gu[1][j], 0, m.ffn) par for j in 0..s]
+        mark(mut pf, 9, mut tk)
+        g0 := gu[0]
+        g1 := gu[1]
+        f := [swiglu(g0[j], g1[j]) par for j in 0..s]
+        mark(mut pf, 10, mut tk)
         h = gated_add(h, llm.media_mm(m.d, m.bf, l.down, f), ada, 5)
+        mark(mut pf, 11, mut tk)
     # Output: AdaLN from the embedding, then proj_out back to frames.
     oss := [m.out_ss[i] + temb[i % m.dim] for i in 0..2 * m.dim]
     no := adaln(h, m.norm_out, m.eps, oss, 0, 1)
@@ -383,7 +430,16 @@ pub fn dit_forward(m Dit, r DitRun, xin List[List[float]], t float) List[List[fl
     for j in 0..s
         for p in 0..m.patch
             frames.push(outs[j][p * m.out_ch..(p + 1) * m.out_ch])
+            mark(mut pf, 0, mut tk)
     frames
+
+## Where a forward pass spends its time (`AIL_ACE_PROF=1`), by `PROF_NAMES`.
+fn mark(mut pf List[int], k int, mut t0 int)
+    now := time.mono_ns()
+    pf[k] += now - t0
+    t0 = now
+
+PROF_NAMES := ["io", "norm", "qkv", "qk+kv", "attn", "o", "cq", "xattn", "co", "gate+up", "silu", "down"]
 
 fn patch_in(m Dit, xin List[List[float]], j int) List[float]
     mut x := List[float]()
@@ -479,14 +535,16 @@ pub fn dit_generate(
     mut xt := noise.flatten()
     mut buf := Apg.new()
     mut tr := DitTrace(xs: [], vs: [])
+    mut pf := [0 for _ in 0..PROF_NAMES.len()]
+    prof := (env.get("AIL_ACE_PROF") else "") == "1"
     oc := m.out_ch
     for st in 0..sched.len()
         t0 := time.mono_ns()
         tc := sched[st]
         xin := [ctx[f].concat(xt[f * oc..(f + 1) * oc]) for f in 0..nf]
-        mut v := dit_forward(m, r, xin, tc).flatten()
+        mut v := dit_forward(m, r, xin, tc, mut pf).flatten()
         if cfg
-            vu := dit_forward(m, ru, xin, tc).flatten()
+            vu := dit_forward(m, ru, xin, tc, mut pf).flatten()
             v = apg(v, vu, guidance, mut buf, oc)
         if st == sched.len() - 1
             xt = [f32r(xt[i] - f32r(v[i] * tc)) for i in 0..xt.len()]
@@ -497,6 +555,10 @@ pub fn dit_generate(
         tr.xs.push(xt)
         if verbose
             io.eprint("[ace-dit] step {st + 1}/{sched.len()} t={tc:.3} {time.since_ms(t0)} ms")
+        if prof
+            parts := ["{PROF_NAMES[k]} {pf[k] / 1000000}" for k in 0..pf.len()].join(", ")
+            io.eprint("[ace-dit]   {parts} ms")
+            pf = [0 for _ in 0..PROF_NAMES.len()]
     tr
 
 fn f32r(x float) float
@@ -538,8 +600,7 @@ fn philox(x0 int, x1 int, x2 int, x3 int, seed int)(int, int, int, int)
 ## The first normal of Philox draw `k` for `seed` (Box-Muller in single
 ## precision), rounded to bfloat16.
 fn philox_normal(seed int, k int) float
-    _x, y, _z, _w := philox(0, 0, k & M32, (k >> 32) & M32, seed)
-    x, _y2, _z2, _w2 := philox(0, 0, k & M32, (k >> 32) & M32, seed)
+    x, y, _z, _w := philox(0, 0, k & M32, (k >> 32) & M32, seed)
     inv := (2.3283064365386963e-10).to_f32()
     inv2pi := (1.4629180792671596e-09).to_f32()
     half := (0.5).to_f32()
@@ -603,11 +664,16 @@ pub fn ace_dit_run(args List[str]) ! Fail
     mut guidance := 1.0
     mut seed := -1
     mut act8 := true
+    mut noise_only := false
     mut i := 4
     while i < args.len()
         f := args[i]
         if f == "--exact"
             act8 = false
+            i += 1
+            continue
+        if f == "--noise-only"
+            noise_only = true
             i += 1
             continue
         if i + 1 >= args.len()
@@ -641,6 +707,11 @@ pub fn ace_dit_run(args List[str]) ! Fail
         philox_noise(seed, nf * m.out_ch),
         m.out_ch,
     ) else read_dump("{dir}/noise.bin")?
+    if noise_only
+        if not fs.exists(out)
+            fs.make_dir(out) else return Fail(msg: "cannot make {out}")
+        write_dump("{out}/noise.bin", nf, m.out_ch, noise.flatten())?
+        return
     sched := dit_schedule(steps, shift)
     t1 := time.mono_ns()
     tr := dit_generate(m, noise, ctx, enc, sched, guidance, true)
