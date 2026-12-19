@@ -1955,7 +1955,17 @@ taken as two equal channels). The products run in single precision (`scores32_f1
 weights' halves widened exactly), norms and the rest in double. Against the PyTorch
 package in `float32` on a synthetic 20 s song (one shift, seed 0) every stem is within
 2.7e-6 (SNR 100-131 dB); each layer's output is within ~1e-6 of PyTorch's.
-Speed on 4 x86-64 cores: 20 s of audio in 24.3 s, PyTorch 9.7 s.
+Speed on 4 x86-64 cores (cloud, 2026-12-19), 20 s of audio, one shift:
+
+| | time |
+|---|---|
+| ail-llm | 15.7-17.2 s |
+| PyTorch, AVX2 only (as on the PC) | 10.4-10.6 s |
+| PyTorch as is (AVX-512) | 7.9-8.3 s |
+
+Each product runs through `dm_mm` (src/media/demucs_ops.ail), one kernel call per 128
+positions; each task keeps its own buffers. The rest of the gap is attention (`softmax_rows`
+in double, about 40% of a transformer layer) and the narrow residual convolutions.
 
 ## Layout
 
