@@ -145,6 +145,7 @@ fn glue_rms_part(
     c0 int,
     c1 int,
     m QLin,
+    kb int,
 ) GRun
     n := t1 - t0
     mut flat := List[float]()
@@ -152,8 +153,8 @@ fn glue_rms_part(
     for t in t0..t1
         b := t * dim
         if not mu.is_empty()
-            mean := mu[t]
-            k := ks[t]
+            mean := mu[t - kb]
+            k := ks[t - kb]
             for c in c0..c1
                 flat.push(
                     (x[b + c] - mean) * k * (if w.is_empty() then 1.0 else w[c])
@@ -165,7 +166,7 @@ fn glue_rms_part(
             for c in c0..c1
                 flat.push(x[b + c])
             continue
-        k := ks[t]
+        k := ks[t - kb]
         if nb.is_empty()
             for c in c0..c1
                 flat.push(x[b + c] * k * w[c])
@@ -217,10 +218,59 @@ fn glue_rms_pack(
             glue_at(groups, agroup(m), np, i % np),
             glue_at(groups, agroup(m), np, i % np + 1),
             m,
+            0,
         ) par
         for i in 0..nr * np
     ]
     glue_block(parts, nr, np, nt, dim, m)
+
+## The norm of the block `x` with weights `w` (and bias `nb`) packed for
+## each of `ms`, as `glue_norm_ks`, `glue_norm_means` and `glue_rms_pack`
+## give it: the same bytes and scales. With one part a run (`glue_norm_parts`)
+## each task takes a run of 16 tokens whole, its tokens' norm factors and
+## every packing of it, so the norm is one region with no join; else the
+## factors are a region of their own and the runs are packed in parts.
+fn glue_norm_pack(cfg Config, x List[float], w List[float], nb List[float], dim int, nt int, ms List[QLin]) List[GBlock]
+    nr := (nt + 15) / 16
+    if glue_norm_parts(nr) != 1
+        ks := glue_norm_ks(cfg, x, w, dim, nt)
+        mu := glue_norm_means(cfg, x, dim, nt)
+        return [glue_rms_pack(x, mu, ks, w, nb, dim, nt, m) for m in ms]
+    mut rs := [glue_norm_run(cfg, x, w, nb, dim, j * 16, nt.min(j * 16 + 16), ms) par for j in 0..nr]
+    mut out := List[GBlock]()
+    mut k := ms.len()
+    while k > 0
+        k -= 1
+        mut col := List[GRun]()
+        for j in 0..nr
+            col.push(rs[j].pop() else GRun(b: bytes.from_list([]), s: []))
+        out.push(gblock_join(col, nt, dim, ms[k]))
+    out.reverse()
+    out
+
+## Tokens `t0..t1` normed and packed whole for each of `ms` (`glue_rms_part`),
+## their norm factors (`glue_norm_k`) and means computed here.
+fn glue_norm_run(
+    cfg Config,
+    x List[float],
+    w List[float],
+    nb List[float],
+    dim int,
+    t0 int,
+    t1 int,
+    ms List[QLin],
+) List[GRun]
+    ks := if w.is_empty() and not cfg.norm_ln then List[float]() else [glue_norm_k(cfg, x, t, dim) for t in t0..t1]
+    mu := if cfg.norm_ln then [glue_ln_mean(x, t, dim) for t in t0..t1] else List[float]()
+    [glue_rms_part(x, mu, ks, w, nb, dim, t0, t1, 0, dim, m, t0) for m in ms]
+
+## Parts a run takes in `glue_norm_pack`: 1 (a task a run, the norm in the
+## same task), else `AIL_LLM_NORM_PARTS=0`, the factors in a region of their
+## own and `glue_parts` parts a run (timing).
+fn glue_norm_parts(nr int) int
+    if (env.get("AIL_LLM_NORM_PARTS") else "") == "0"
+        return 0
+    1
 
 ## The block of `nr` runs from `parts` (`np` a run, run `j`'s at
 ## `j * np..`): each run's bytes, scales and corrections, part after part.
@@ -336,6 +386,30 @@ fn glue_rows(d bytes, ms List[QLin], i int, a int, b int, gbs List[GBlock], p in
 fn glue_bias(ms List[QLin], i int, a int, n int) List[float]
     bs := ms[i].bias
     if bs.is_empty() then bs else bs[a..a + n]
+
+## Token `t`'s rotated q (`glue_rope`, the `n_heads` heads from column 0), its
+## rotated k (the `n_kv` heads from `qd`) and its v (the `kvd` columns after
+## them), in that order, for one task a token.
+fn glue_qkv_tok(
+    m Model,
+    l Layer,
+    y List[float],
+    t int,
+    w int,
+    qd int,
+    kvd int,
+    p int,
+    cs List[float],
+    sn List[float],
+) List[List[float]]
+    q := glue_rope(m, l, y, t, w, 0, m.cfg.n_heads, l.qn, l.qnb, p, cs, sn)
+    k := glue_rope(m, l, y, t, w, qd, m.cfg.n_kv, l.kn, l.knb, p, cs, sn)
+    v := y[t * w + qd + kvd..(t + 1) * w]
+    mut r := List[List[float]]()
+    r.push(q)
+    r.push(k)
+    r.push(v)
+    r
 
 ## Token `t`'s `nh` heads at `off` of the token-major `y` (`w` a token),
 ## at position `p`, through their norm `nw` where the layer has one and
@@ -576,7 +650,10 @@ fn glue_att_pack(heads List[List[float]], nt int, nk int, o QLin, sw List[float]
     if not sw.is_empty()
         rs := [glue_att_sub(heads, j * 16, nt.min(j * 16 + 16), nk, o, sw, eps) par for j in 0..nr]
         return gblock_join(rs, nt, o.cols, o)
-    if w % agroup(o) != 0 or heads.any(|h| h.len() != w)
+    # A task a run, all its heads (one region, no join); by heads in parts
+    # (`AIL_LLM_ATT_PARTS=1`, a task a run and KV head, then a join a run) for
+    # timing. The same bytes.
+    if not glue_att_parted() or w % agroup(o) != 0 or heads.any(|h| h.len() != w)
         rs := [glue_att_part(heads, j * 16, nt.min(j * 16 + 16), nk, 0, nk, o) par for j in 0..nr]
         return gblock_join(rs, nt, o.cols, o)
     parts := [
@@ -584,6 +661,11 @@ fn glue_att_pack(heads List[List[float]], nt int, nk int, o QLin, sw List[float]
         for i in 0..nr * nk
     ]
     glue_block(parts, nr, nk, nt, o.cols, o)
+
+## Whether `glue_att_pack` packs a run's heads in parts and joins them:
+## `AIL_LLM_ATT_PARTS=1` (timing). Only the time changes.
+fn glue_att_parted() bool
+    (env.get("AIL_LLM_ATT_PARTS") else "") == "1"
 
 ## Tokens `t0..t1` of the heads, each token's heads joined and through the
 ## layer's norm before `o` (BitNet's `attn_sub_norm`, `sw`) as `sub_norm`
@@ -635,17 +717,26 @@ fn glue_layer(
     w := qd + 2 * kvd
     mut t0 := time.mono_ns()
     # v may pack apart from q and k (another group: Q6_K beside Q4_K).
-    ks := glue_norm_ks(cfg, x, l.ln1, dim, nt)
-    mu := glue_norm_means(cfg, x, dim, nt)
-    mut gq := [glue_rms_pack(x, mu, ks, l.ln1, l.ln1b, dim, nt, l.q)]
-    if not gsame_pack(l.q, l.v)
-        gq.push(glue_rms_pack(x, mu, ks, l.ln1, l.ln1b, dim, nt, l.v))
+    gq := glue_norm_pack(cfg, x, l.ln1, l.ln1b, dim, nt, if gsame_pack(l.q, l.v) then [l.q] else [l.q, l.v])
     t0 = tmark(mut tm, TM_NORM, t0)
     glue_products(m.d, [l.q, l.k, l.v], gq, [0, 0, gq.len() - 1], mut qkv, w, [0, qd, qd + kvd], false)
     t0 = tmark(mut tm, TM_QKV, t0)
-    qt := [glue_rope(m, l, qkv, t, w, 0, cfg.n_heads, l.qn, l.qnb, pos + t, cs[t], sn[t]) par for t in 0..nt]
-    kt := [glue_rope(m, l, qkv, t, w, qd, cfg.n_kv, l.kn, l.knb, pos + t, cs[t], sn[t]) par for t in 0..nt]
-    vt := [qkv[t * w + qd + kvd..(t + 1) * w] par for t in 0..nt]
+    # One task a token: its rotated q and k and its v (moved out below, not copied).
+    mut qkt := [glue_qkv_tok(m, l, qkv, t, w, qd, kvd, pos + t, cs[t], sn[t]) par for t in 0..nt]
+    mut qt := List[List[float]]()
+    mut kt := List[List[float]]()
+    mut vt := List[List[float]]()
+    qt.reserve(nt)
+    kt.reserve(nt)
+    vt.reserve(nt)
+    while not qkt.is_empty()
+        mut e := qkt.pop() else break
+        vt.push(e.pop() else [])
+        kt.push(e.pop() else [])
+        qt.push(e.pop() else [])
+    qt.reverse()
+    kt.reverse()
+    vt.reverse()
     glue_kv_add(mut kv, kt, vt, m)
     t0 = tmark(mut tm, TM_KV, t0)
     g := cfg.n_heads / cfg.n_kv
@@ -671,10 +762,9 @@ fn glue_layer(
     go := glue_att_pack(heads, nt, nk, l.o, l.sub1, cfg.eps)
     glue_out(m, l.o, go, l.post1, mut x, nt)
     t0 = tmark(mut tm, TM_O, t0)
-    k2 := glue_norm_ks(cfg, x, l.ln2, dim, nt)
-    mu2 := glue_norm_means(cfg, x, dim, nt)
     fl := glue_ffn_in(l)
-    gg := glue_rms_pack(x, mu2, k2, l.ln2, l.ln2b, dim, nt, fl)
+    mut ggs := glue_norm_pack(cfg, x, l.ln2, l.ln2b, dim, nt, [fl])
+    gg := ggs.pop() else return
     t0 = tmark(mut tm, TM_NORM, t0)
     cuts, pk, tile := glue_ffn_cuts(l, gg)
     parts := [
@@ -782,25 +872,86 @@ fn glue_kv_half(ks List[List[float]], vs List[List[float]], a int, e int, w int)
 
 ## Megabytes the collector lets a prompt's blocks allocate between two
 ## collections (`gc.tune`, mem.gc.9): `AIL_LLM_PF_GC_MB`, else 128; 0, or
-## `AIL_GC_GOAL_MB` set, leaves the collector as it is. A block allocates
-## tens of megabytes a layer, mostly floats that die within the layer: at the
-## automatic goal a 300-token prompt collected about 290 times, each stopping
-## every thread of the pool; at 128 about 37. The heap may hold that much
-## more garbage while the prompt runs. Only the time changes.
-fn glue_gc_mb() int
-    if (env.get("AIL_GC_GOAL_MB") else "") != "" or not cpu_glue()
+## `AIL_GC_GOAL_MB` set, or a least goal of `m`'s own (`gc_goal_mb`), leaves
+## the collector as it is. A block allocates tens of megabytes a layer, mostly
+## floats that die within the layer: at the automatic goal a 300-token prompt
+## collected about 290 times, each stopping every thread of the pool; at 128
+## about 37. The heap may hold that much more garbage while the prompt runs.
+## Only the time changes.
+fn glue_gc_mb(m Model) int
+    if (env.get("AIL_GC_GOAL_MB") else "") != "" or not cpu_glue() or gc_goal_mb(m) > 0
         return 0
     ((env.get("AIL_LLM_PF_GC_MB") else "").to_int() else 128).max(0)
 
 ## Sets the collector's goal for a prompt's blocks (`glue_gc_mb`); returns
 ## whether it did, for `glue_gc_end`.
-fn glue_gc_start() bool
-    mb := glue_gc_mb()
+fn glue_gc_start(m Model) bool
+    mb := glue_gc_mb(m)
     if mb > 0
         gc.tune(mb, 0)
     mb > 0
 
-## The automatic goal again after `glue_gc_start` set one.
-fn glue_gc_end(set bool)
+## `gc_policy`'s settings again after `glue_gc_start` set a goal.
+fn glue_gc_end(m Model, set bool)
     if set
         gc.tune(0, 0)
+        gc_policy(m)
+
+## The collector's settings for a run of `m` (`gc.tune`, mem.gc.9), set once
+## it is loaded (`load_for`): a growth of `gc_growth` percent of the live
+## bytes, and for a small model a least goal of `gc_goal_mb`. Settings in the
+## environment (`AIL_GC_GOAL_MB`, `AIL_GC_GROWTH`) are left as they are. Only
+## the memory and the time change, never the numbers.
+pub fn gc_policy(m Model)
+    if (env.get("AIL_GC_GOAL_MB") else "") != "" or (env.get("AIL_GC_GROWTH") else "") != ""
+        return
+    gc.tune(gc_goal_mb(m), gc_growth())
+
+## `AIL_LLM_GC_GROWTH`, else 100: the bytes allowed between collections are
+## the live bytes times this many percent. The automatic goal widens to three
+## times the live bytes once collecting takes over 6% of the time, which a
+## prompt pass reaches; held at once the live bytes, the peak resident size of
+## a 428-token prompt and 65 tokens (`--act 8`, 4 threads, cloud x86) fell
+## from 1035 to 945 MiB on Qwen3.5 0.8B, 670 to 617 on Falcon-H1 0.5B, 530 to
+## 501 on Granite 4.0 H 350M and 500 to 465 on LFM2 350M, at the same speed
+## (5 runs each, within the box's noise). 0 leaves the growth automatic.
+fn gc_growth() int
+    ((env.get("AIL_LLM_GC_GROWTH") else "").to_int() else 100).max(0).min(100000)
+
+## The least megabytes between collections for `m` (`gc_policy`): a quarter
+## of its weights file, from `GC_GOAL_MIN` to `GC_GOAL_CAP`, not the
+## automatic least, which with a pool of threads grows to 32 MB a thread
+## (128-160 MB), more than the whole model of a small one and many times the
+## live bytes of a dense one (Llama 3.2 1B: about 28 MB). 0 (automatic) for a
+## model whose prompts go in recurrent long runs (`rec_long`) where a quarter
+## of the file is at least `GC_GOAL_MAX`: their passes keep a hundred
+## megabytes and more live and collect often (Qwen3.5 0.8B's prompt measured
+## 12% slower at 64). Nor for a model of F16/BF16/F32 matrices (`half_file`):
+## Qwen2.5 1.5B F16 and BF16 4-thread prompts were 18-19% slower at 64 (60-61 tok/s against
+## 74), for 80 MiB less peak (3315 -> 3235). `AIL_LLM_GC_GOAL_MB` sets it (0: automatic).
+## Peak resident size, 428-token prompt and 65 (`--act 8`, 4 threads, cloud
+## x86, 5-6 interleaved runs, prompt and decode speed within the noise):
+## GPT-2 124M 290 -> 193 MiB, LFM2 350M 500 -> 396, Falcon-H1 0.5B 675 -> 560,
+## Llama 3.2 1B Q8_0 1467 -> 1404, Q4_K_M 975-1111 -> 911, Qwen2.5 1.5B
+## Q4_K_M 1146-1270 -> 1083. At 16 or 26 MB GPT-2's decode looked a few
+## percent slower.
+fn gc_goal_mb(m Model) int
+    if v := (env.get("AIL_LLM_GC_GOAL_MB") else "").to_int()
+        return v.max(0).min(1048576)
+    q := m.d.len() / 4 / 1048576
+    if q >= GC_GOAL_MAX and (rec_long(m) or half_file(m))
+        return 0
+    q.max(GC_GOAL_MIN).min(GC_GOAL_CAP)
+
+GC_GOAL_MAX := 96
+GC_GOAL_MIN := 32
+GC_GOAL_CAP := 64
+
+## Whether `m`'s attention and MLP matrices are F16, BF16 or F32 (`gc_goal_mb`;
+## known at load, before `--act 8` reaches the matrices): its prompt passes of
+## `HALF32_PASS` tokens keep large lists live.
+fn half_file(m Model) bool
+    if m.layers.is_empty()
+        return false
+    l := m.layers[0]
+    [l.q.fmt, l.gate.fmt].all(|f| f == FMT_F16 or f == FMT_BF16 or f == FMT_F32)

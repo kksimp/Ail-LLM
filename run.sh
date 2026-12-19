@@ -22,6 +22,8 @@
 #   ./run.sh chat-shots [DIR]              the window's demo states as PNGs (no model needed)
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
 #   ./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]  drafts on against --no-lookup, 14 editor prompts
+#   ./run.sh defaultbench MODEL.gguf [N] [--reps R] [--llama DIR] [-- --act 8]  default decode (drafts on) on code, chat
+#                                          and a summary against --no-lookup, llama.cpp and its lookup example
 #   ./run.sh attbench MODEL [ROUNDS]       CPU prompt attention, exact against AIL_LLM_CPU_ATT=f32 (tools/bench/attbench.py)
 #   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
 # Set AIL=/path/to/ail to use an AIL you already have.
@@ -156,10 +158,26 @@ case "$cmd" in
         if [ $# -gt 0 ] && [[ "$1" =~ ^[0-9]+$ ]]; then n="$1"; shift; fi
         exec python3 tools/draftbench/draftbench.py "$exe" "$model" -n "$n" "$@"
         ;;
+    defaultbench)
+        build
+        shift
+        model="${1:?MODEL.gguf}"
+        shift
+        n=128
+        if [ $# -gt 0 ] && [[ "$1" =~ ^[0-9]+$ ]]; then n="$1"; shift; fi
+        exec python3 tools/draftbench/defaultbench.py "$exe" "$model" -n "$n" "$@"
+        ;;
     bench)
         build
         shift
         AIL_LLM_BIN="$exe" exec tools/bench/bench.sh "$@"
+        ;;
+    q35bench)
+        build
+        shift
+        model="${1:?MODEL_DIR}"
+        shift
+        exec python3 tools/bench/q35bench.py "$exe" "$model" "$@"
         ;;
     attbench)
         build
