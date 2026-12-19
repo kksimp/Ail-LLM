@@ -2189,6 +2189,72 @@ Speed on 4 x86-64 cores (AVX-512): 14.4 s a piece; onnxruntime 5.5-5.9 s. The ga
 dense products and single-precision attention, AIL kernels in progress.
 
 
+## Voice conversion (`seedvc`)
+
+`seedvc` sings or speaks a source clip in the voice of a reference clip with the 44.1 kHz,
+pitch-conditioned flow-matching voice converter the music engine uses (`src/media/seedvc*.ail`).
+Its five networks are read from one single-precision safetensors file that
+`tools/media/seedvc_convert.py` writes once from the PyTorch checkpoints (pickles; PyTorch is
+needed for that step only):
+
+```sh
+python3 tools/media/seedvc_convert.py seedvc.safetensors --dit DIT.pth --speaker SPEAKER.bin \
+    --vocoder GENERATOR.pt --pitch PITCH.pt --content CONTENT_DIR
+./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0]
+./run.sh seedvc run seedvc.safetensors jobs.json     # the engine's worker (vc_run.py's jobs file)
+```
+
+`DIT.pth` is the converter's checkpoint (`net.cfm`, `net.length_regulator`; a fine-tuned one
+converts the same way), `SPEAKER.bin` the speaker encoder, `GENERATOR.pt` the 44.1 kHz
+vocoder, `PITCH.pt` the pitch tracker and `CONTENT_DIR` the content encoder's transformers
+directory. The conversion is the reference's `inference.py` as the engine's worker runs it
+(pitch conditioning on, automatic pitch matching off, cfg 0.7, 30 steps): both clips at
+44.1 kHz (the reference cut to 25 s), resampled to 16 kHz as torchaudio does; content
+features (a 12-layer speech encoder over the 30 s log-mel window), the reference's speaker
+vector (Kaldi filter banks, a 2-D convolutional front, densely connected context-aware
+layers), the pitch of both (a U-shaped network, a bidirectional GRU, local-average decoding,
+threshold 0.03), `--shift` semitones on the source's voiced frames, the length regulator,
+then the diffusion transformer (17 layers, U-shaped skips, time-conditioned RMS norms) in
+windows of at most 30 s with the reference's mels as the prompt (16 frames of cross-fade
+between windows), and the vocoder (anti-aliased Snake-beta) in pieces of 96 frames with 12
+frames of context each side, as the worker vocodes. `run` reads the worker's `jobs.json`
+(`ref`, `steps`, `shift`, `chunks`), writes `OUT_DIR/vc_SRC_REF_1.0_STEPS_0.7.wav` (32-bit
+float) per chunk and prints `{"event": "chunk", "done": k, "of": n}` after each. The noise
+is ail-llm's own (seeded; `--seed`, chunk `k` uses seed `k` in `run`), so a conversion is
+not the reference's sample for sample, only the same model under other noise.
+
+Against PyTorch `float32` on the CPU (10 s source, 10 s reference) with the same noise:
+
+| stage | SNR | max error |
+|---|---|---|
+| resample to 16 kHz | 112 dB | 5.0e-6 |
+| vocoder mels | 115-118 dB | 1.2e-3 |
+| content features | 111-114 dB | 7.8e-4 |
+| speaker vector | 106 dB | 1.1e-5 |
+| pitch (same voiced frames) | 136-138 dB | 2.2e-4 Hz |
+| length regulator | 132 dB | 2.1e-7 |
+| one estimator pass | 126 dB | 1.3e-4 |
+| 30 diffusion steps (mels) | 91 dB (half-precision attention) | 1.1e-2 |
+| vocoder (waveform) | 97 dB | 3.1e-4 |
+
+`ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
+a reference's raw `f32` dumps. `SV_ATT=f16` runs attention with half-precision keys and
+values (AIL's `attend_f16`, about half the attention time; the engine itself runs the
+converter in half precision); `SV_PROF=1` times the vocoder's parts.
+
+Speed on 4 x86-64 cores (cloud, 2026-12-19), 10 s source and 10 s reference:
+
+| stage | ail-llm | PyTorch AVX2 only | PyTorch as is (AVX-512) |
+|---|---|---|---|
+| 30 diffusion steps | 331 s (`SV_ATT=f16`) | 172 s | 105 s |
+| vocoder, whole window | 40 s | 35 s | 30 s |
+| pitch, both clips | 7.3 s | 1.0 s | 0.7 s |
+| content, both clips | 10 s | 3.4 s | 1.9 s |
+| speaker vector | 0.8 s | 0.15 s | 0.12 s |
+
+The diffusion transformer's products run at 80-100 GMAC/s (`scores32_f32`); PyTorch with
+AVX2 does an estimator pass in 2.9 s, ail-llm in 5.7 s. Closing that gap is AIL kernel work.
+
 ## Sound tags (`clap`)
 
 `clap` describes a song with the contrastive audio-text model the music engine's tagger
