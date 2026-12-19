@@ -1887,6 +1887,42 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
   repeats only), and the output is that of plain decoding. The `--hello` line says
   `"helper": true` when one was placed.
 
+## Source separation (`demucs`)
+
+`demucs` splits a song into four stems (drums, bass, other, vocals) with the hybrid
+transformer splitter the music engine uses, read from its safetensors file (half
+precision, read in place; `src/media/demucs.ail`). A 4096-point STFT branch (real and
+imaginary parts as channels) and a waveform branch each run four encoder layers, a
+cross-domain transformer (five layers a branch, the middle two attending across) joins
+them, and four decoder layers each give the spectrogram (inverse STFT) and the waveform
+parts of each stem. The separation is the reference separators' (`apply_model` of the
+PyTorch package and of its MLX port, as the engine runs it: one shift, overlap 0.25,
+seed 0): the mix is shifted by a random offset of up to half a second (Python's
+`random.Random(seed).randint`, so the same offset), cut into 7.8 s segments that overlap by
+a quarter, and the segments are cross-faded with a triangular weight.
+
+```sh
+./run.sh demucs MODEL.safetensors song.wav -o stems          # stems/drums.wav ... stems/vocals.wav
+./run.sh demucs MODEL.safetensors song.wav --f32 --raw all.f32 --verbose
+```
+
+| option | what it does |
+|---|---|
+| `-o DIR` | where the four WAV files go (`separated`) |
+| `--f32` | 32-bit float WAV files (default 16-bit); either way each stem is divided by `max(1.01 peak, 1)` first, the reference's `rescale` |
+| `--raw FILE` | also every stem's samples unscaled as little-endian `f32`, stem then channel |
+| `--shifts N` | random shifts averaged (1); 0 takes none |
+| `--seed S` | the shifts' seed (0) |
+| `--overlap F` | segment overlap (0.25) |
+| `--verbose` | each segment's time on standard error; `DM_PROF=1` times each layer |
+
+The input is a 44.1 kHz WAV file (16, 24 or 32-bit integers or 32/64-bit float; mono is
+taken as two equal channels). The products run in single precision (`scores32_f16`, the
+weights' halves widened exactly), norms and the rest in double. Against the PyTorch
+package in `float32` on a synthetic 20 s song (one shift, seed 0) every stem is within
+2.7e-6 (SNR 100-131 dB); each layer's output is within ~1e-6 of PyTorch's.
+Speed on 4 x86-64 cores: 20 s of audio in 24.3 s, PyTorch 9.7 s.
+
 ## Layout
 
 ```
@@ -1939,6 +1975,8 @@ src/llm/chat.ail       chat templates (the ChatML family)
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
+src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
+src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
