@@ -1,4 +1,6 @@
 use std.env
+use std.io
+use std.path
 use std.proc
 use std.os
 
@@ -985,11 +987,13 @@ fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, to
         push_batch(mut buf, d, g, wide, sub, order[i..e])
         fs.append_bytes(part, bytes.from_list(buf)) else return none
         at += buf.len()
-        # The batch's source pages (`d` is the file's mapping here) are not
-        # read again: they leave memory as the widening goes (std.fs.43).
-        lo := g.tensors[order[i]].off
-        last := g.tensors[order[e - 1]]
-        fs.drop(d, lo, last.off + last.nbytes - lo)
+        # The batch's source pages are not read again: they leave memory as
+        # the widening goes (std.fs.43), where `d` is the file's mapping
+        # (`Gguf.d_map`; a drop zeroes a copy read into memory).
+        if g.d_map
+            lo := g.tensors[order[i]].off
+            last := g.tensors[order[e - 1]]
+            fs.drop(d, lo, last.off + last.nbytes - lo)
         i = e
     fs.rename(part, f) else return none
     v := fs.map(f) else return none
@@ -1106,6 +1110,84 @@ pub LOAD_TEXT := 0
 pub LOAD_DECIDE := 1
 pub LOAD_DIFFUSE := 2
 
+## Whether `load_gguf_as` reads the file at `file` into memory in place of
+## mapping it: on Linux when it lies on a network or host-shared mount (9P,
+## WSL2's drvfs for a Windows drive, NFS, SMB), where each page of a mapping
+## is a round trip of its own the first time the prompt touches it and the
+## pages are not kept between runs (Ail-LLM issue 424: prompts 2 to 3 times
+## slower from `/mnt/e`). Not when the file is over three quarters of the
+## memory available. `AIL_LLM_READ=1` always reads, `AIL_LLM_READ=0` always
+## maps.
+fn read_whole(file str) bool
+    v := env.get("AIL_LLM_READ") else ""
+    if v != ""
+        return v == "1"
+    kind := mount_kind(real_path(path.abs(file), 0))
+    if not SLOW_FS.contains(kind)
+        return false
+    size := (fs.metadata(file) else return false).size
+    if size * 4 >= mem_available() * 3
+        return false
+    io.eprint("{file} is on a {kind} mount: reading it into memory (AIL_LLM_READ=0 maps it)")
+    true
+
+## `abs` (absolute and clean) with its symbolic links followed, component
+## by component, up to 16 deep (`/mnt/project-files` on a link to the mount).
+fn real_path(abs str, depth int) str
+    if depth > 16
+        return abs
+    cs := abs.split("/").filter(|c| c != "")
+    mut cur := "/"
+    for i in 0..cs.len()
+        next := path.join(cur, cs[i])
+        l := fs.read_link(next) else ""
+        if l != ""
+            rest := cs[i + 1..].join("/")
+            return real_path(path.clean(path.join(path.join(cur, l), rest)), depth + 1)
+        cur = next
+    cur
+
+## The filesystem type `/proc/self/mountinfo` gives for the mount holding
+## `abs` (the longest mount point that is a prefix of it), "" where it can't
+## be read.
+fn mount_kind(abs str) str
+    info := fs.read_text("/proc/self/mountinfo") else return ""
+    mut best := ""
+    mut kind := ""
+    for line in info.split("\n")
+        parts := line.split(" - ")
+        if parts.len() < 2
+            continue
+        head := parts[0].split(" ")
+        tail := parts[1].split(" ")
+        if head.len() < 5 or tail.is_empty()
+            continue
+        mp := head[4].replace("\\040", " ")
+        under := abs == mp or mp == "/" or abs.starts_with("{mp}/")
+        if under and mp.len() >= best.len()
+            best = mp
+            kind = tail[0]
+    kind
+
+## Filesystems whose mapped pages come in a round trip at a time.
+SLOW_FS := ["9p", "v9fs", "drvfs", "nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "fuse.rclone"]
+
+## `MemAvailable` of `/proc/meminfo` in bytes, 0 where it can't be read.
+fn mem_available() int
+    info := fs.read_text("/proc/meminfo") else return 0
+    for line in info.split("\n")
+        if line.starts_with("MemAvailable:")
+            w := line.words()
+            if w.len() >= 2
+                return (w[1].to_int() else 0) * 1024
+    0
+
+## The file at `path` read into memory (`read`) or mapped.
+fn load_bytes(path str, read bool) bytes ! Fail
+    if read
+        return fs.read_bytes(path) else return Fail(msg: "cannot read {path}")
+    fs.map(path) else return Fail(msg: "cannot map {path}")
+
 ## `load_gguf` for `mode` (`LOAD_TEXT` and the others).
 ## Whether the load reads every page of the file before the first token
 ## (`gguf_touch`): on unless `AIL_LLM_PREFAULT=0`.
@@ -1146,20 +1228,28 @@ fn gguf_touch_part(d bytes, a int, b int) int
     s
 
 pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
-    d0 := fs.map(path) else return Fail(msg: "cannot map {path}")
+    # On a mount that pages a mapping in a fault at a time (`read_whole`) the
+    # file is read once into memory instead.
+    read := read_whole(path)
+    d0 := load_bytes(path, read)?
     # The whole file is asked for at once (std.fs.42, as llama.cpp's
     # `MADV_WILLNEED`): pages first touched at random, a mixture's experts
     # above all, came in a fault at a time, 20 to 50 times slower than a
     # read from a cold page cache.
-    fs.will_need(d0, 0, d0.len())
-    if gguf_prefault() and gguf_touch(d0) < 0
-        return Fail(msg: "{path}: cannot read the file")
-    g0 := read_gguf(d0)?
+    # A copy read into memory (`read`) is resident already: no asking and no
+    # touching (`gguf_touch`).
+    if not read
+        fs.will_need(d0, 0, d0.len())
+        if gguf_prefault() and gguf_touch(d0) < 0
+            return Fail(msg: "{path}: cannot read the file")
+    mut g0 := read_gguf(d0)?
+    g0.d_map = not read
     widen_temp_sweep("{fs.temp_dir()}/ail-llm-wide")
     # `widen_gguf` copies the file where it widens any tensor.
     d, gw, mapped := widen_gguf(d0, g0, path, wide_iq)
     mut g := gw
-    g.d_map = mapped
+    # A copy read into memory is not a view `fs.drop` may let go.
+    g.d_map = mapped and not read
     g.act8 = wide_iq
     mut arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
     base := decision_base(g, arch)
