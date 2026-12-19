@@ -379,6 +379,9 @@ Generation ends at an end-of-sequence id (`config.json` and `generation_config.j
 `-n` tokens, or at a stop rule; the text that fires a rule is not output.
 `AIL_LLM_IGNORE_EOS=1` (for timing) drops the end-of-sequence ids, so a run decodes all `-n`
 tokens.
+A model with learned positions (GPT-2's `position_embd`, 1024 rows) takes no prompt longer than
+its table: the run (and a `serve` request) is refused with an error. Output stops where the table ends,
+and the run says how far it cut `-n`.
 `--stop STR` (repeatable) stops before `STR`; `--stop-line` at the first newline after
 non-whitespace output; `--stop-block` before the first line indented less than the first
 generated line (the end of an AIL or Python block). Output is streamed as soon as no rule
@@ -903,6 +906,25 @@ group scales joined in integers, one fold a super-block in double, no correction
 32.3 (llama.cpp `--repack 0`: 214 and 21.7). The next-token KL from the exact mode over the
 `tools/modecheck.py` prompts goes from 0.0010 (max 0.0018) to 0.0126 (max 0.0356); all 12
 outputs stay identical for 8 tokens.
+
+Q8_0, Q4_0, Q5_0, MXFP4, IQ4_NL, Q4_K, Q5_K and Q6_K products (dense and experts) fold in
+single precision in this mode, as llama.cpp's CPU products do: AIL's `rows_q8_0_s` and its kin
+(type.bytes.98) add `acc = fma(d, fma(sx, v, cx), acc)` a block (Q6_K a group of 16), Q4_K
+and Q5_K `acc = fma(sx, fma(d, f32(sumi), -f32(dmin * summs)), acc)` a super-block, each
+rounded once to `f32`, the integer sums unchanged (Q6_K at one scale a super-block and
+`--q6 fast` keep their own kernels). Qwen2.5 0.5B Q4_K_M, 144 tokens: 130 → 152 tok/s on 1
+thread, 413 → 460 on 4 (llama.cpp 81 and 303); mean KL to the exact mode 0.0046 → 0.0026. A token alone, in a block and on every machine still gives the
+same bits. `AIL_LLM_Q8F=0` keeps the fold in doubles (the numbers before 2026-12-18); a prefix
+file records which. Cloud x86-64, prompt of 72 tokens, double fold to single fold: Qwen2.5
+0.5B Q8_0 110 → 134 tok/s on 1 thread and 317 → 345 on 4 (llama.cpp `--repack 0`: 92 and
+328); its Q5_0 file 101 → 121 and 320 → 366 (llama.cpp 69 and 257). The logits stay as close
+to the default mode's (mean distance 0.0496 → 0.0471 on the Q8_0 file).
+
+Models with large activation outliers drift further from the exact mode on K-quant files; most
+of it comes from rounding the inputs to 8 bits, not from the fold. GPT-2 124M, KL of `--act 8` to the
+exact mode after six prompts (top-1 the same on all six; 2026-12-19, cloud x86-64): Q8_0 0.027 with
+the double fold, 0.029 with the single fold, 0.028 with GELU in `f32` too (`AIL_LLM_ACT32`);
+Q4_K_M 0.264, 0.282 and 0.293.
 
 ## 16-bit activations, an opt-in mode (`--act 16`)
 
@@ -2259,15 +2281,16 @@ feed-forward), a final norm, and a mask per band that multiplies the input spect
 The audio is processed as the engine does (`neural_dereverb`): each channel padded by 4.35 s
 (reflect), cut into 8.7 s pieces every 4.35 s, the pieces cross-faded over 0.87 s and
 averaged. The input must be 44.1 kHz (the model's rate); the output is a 32-bit float WAV.
-`AIL_DR_PROF=1` times each stage of a piece; `AIL_DR_ATT=f32` runs attention in single
-precision throughout (the default keeps keys and values in halves, `attend_f16`).
+`AIL_DR_PROF=1` times each stage of a piece. Attention runs in single precision throughout
+(`attend_f32`, keys and values read in place): each sequence's rotary queries, keys and values
+are gathered once for its 8 heads.
 
-Against onnxruntime on the same spectrum a piece's network output is at 60 dB SNR (112 dB
-with `AIL_DR_ATT=f32`). End to end against the engine (onnxruntime, NumPy STFT) on a 14.8 s
-reverberant voice, 29 dB SNR, max error 0.0033: onnxruntime itself moves by 26 dB when its
-input STFT changes by one rounding, so this is the model's sensitivity, not a mismatch.
-Speed on 4 x86-64 cores (AVX-512): 14.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in
-dense products and single-precision attention, AIL kernels in progress.
+Against onnxruntime on the same spectrum a piece's network output is at 113 dB SNR. End to
+end against the engine (onnxruntime, NumPy STFT) on a 14.8 s reverberant voice, 29 dB SNR,
+max error 0.0033: onnxruntime itself moves by 26 dB when its input STFT changes by one
+rounding, so this is the model's sensitivity, not a mismatch. Speed on 4 x86-64 cores
+(AVX-512): 10.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in the dense products (about
+half the time) and the attention kernel at 16 numbers a head.
 
 
 ## Voice conversion (`seedvc`)
@@ -2396,6 +2419,7 @@ snake and conv k 1), a snake and conv2 (to 2 channels). The weight norm is folde
 | `--chunk N` | latent frames a window decodes (1024, acestep.cpp's default; the engine passes 256) |
 | `--overlap N` | frames of context a side, decoded and cut (64; the engine passes 32) |
 | `--format wav16\|wav32` | 16-bit WAV normalised as acestep.cpp's (the 99.999th percentile of the absolute values to 1.0, then clipped), or the raw output as 32-bit float (default wav16) |
+| `--gpu` | decode on the system's GPU (Metal on macOS, CUDA or Vulkan elsewhere) through `std.gpu.conv`; see below |
 
 The input is acestep.cpp's latent file (`neural-codec --encode`, `.vae`: flat `[T, 64]` little-endian
 `f32`), and the windows are acestep.cpp's tiled decode (each keeps `chunk - 2 overlap` frames; a song
@@ -2419,6 +2443,17 @@ Against an f32 reference (numpy, the same tiling) on a 10.24 s window: max abs e
 119 dB; acestep.cpp's CPU build is at 3.7e-3 and 61 dB (its conv rounds the activations to half
 precision). One 256-frame window on 4 x86-64 cores (AVX-512 cloud box; AIL uses AVX2): decode
 8.7-10.8 s, peak RSS 1.27 GB; acestep.cpp 17.4-20.3 s, 1.95 GB (as built, and AVX2-only).
+
+With `--gpu` (`src/media/acevae_gpu.ail`) every conv is one job of AIL's `std.gpu.conv` (spec
+std.gpu.66), a windowed f32 product that applies the snake as it reads the activations and adds the bias
+and residual as it writes, so there is no im2col copy and no separate elementwise pass. A transposed conv is
+one job whose heads are its phases. A window runs as one batch of 37 jobs: its activations stay on the
+device from the latents to the audio, each layer a buffer with 32 zero rows a side that every dilation
+reads as its padding. Weights are rounded to f32 once at load. The context is still capped at the reach,
+so a window can be longer than `--chunk` with the same output: windows are at least `AIL_VAE_GPU_CHUNK`
+frames (512; a 512-frame window holds about 1.5 GB of activations). Against the CPU path, on Mesa's
+lavapipe (a CPU Vulkan driver), a 1.6 s window and a 4 s song in 48-frame windows: 114 dB SNR, max abs
+error 5.6e-6.
 
 `ace vae encode` is the other way: a 48 kHz WAV (16, 24 or 32-bit; mono is doubled) to latents, the
 mean (the first 64 of conv2's 128 channels) as a `.vae` file, tiled as `neural-codec --encode` (windows
