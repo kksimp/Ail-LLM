@@ -2345,7 +2345,9 @@ Against PyTorch `float32` on the CPU (10 s source, 10 s reference) with the same
 a reference's raw `f32` dumps. Attention (diffusion transformer and content encoder) runs
 AIL's `attend_f32`: single-precision keys and values in one pass, as fast as half precision.
 `SV_ATT=f16` runs it with half-precision keys and values (AIL's `attend_f16`; 30 steps 91 dB,
-content 67-72 dB); `SV_ATT=f32` keeps whole score rows (the old path, slower). `SV_PROF=1` times the vocoder's parts, the estimator's parts each step and the pitch tracker's
+content 67-72 dB); `SV_ATT=f32` keeps whole score rows (the old path, slower). The default
+path turns queries and keys as it gathers them (no turned copies; rotary turns plus attention
+79 to 69 ms a layer at 1,722 tokens). `SV_PROF=1` times the vocoder's parts, the estimator's parts each step and the pitch tracker's
 levels;
 `seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
 
