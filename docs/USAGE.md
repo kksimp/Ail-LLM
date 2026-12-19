@@ -912,7 +912,8 @@ tokens of `--no-lookup`.
 ## Task shape knobs (timing only, same bits)
 
 `AIL_LLM_TASKS=N` sets the rows a task of each product's parallel loop takes (`0`: 128),
-`AIL_LLM_TASKS=w` one contiguous run of rows a worker of the pool, and `AIL_LLM_FUSE=1`
+`AIL_LLM_TASKS=w` one contiguous run of rows a worker of the pool (two a worker from 8
+threads, where a late run would hold the rest: 12-thread decode +3-4%; `wN` exactly N runs), and `AIL_LLM_FUSE=1`
 runs a one-token step's gate, up, SwiGLU and the packing of down's input as one parallel
 region (needs `w` or 512: with 128-row tasks it is slower); passes of several tokens
 always do (`mlp_k`, 128 rows of gate and of up a task). Where AIL's fused kernels run
