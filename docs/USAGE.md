@@ -2108,12 +2108,14 @@ by 4.4 dB (diffusion amplifies rounding). Speed, 4 threads, turbo, 8 steps, 150 
 | 30 s: total | 101 s | 180 s | 204 s |
 | 30 s: DiT, VAE decode | 54 s, 41 s | 89 s, 79 s | 93 s, 99 s |
 | 30 s: peak RSS | 2.54 GB | 3.26 GB | 3.26 GB |
-| 3 min: total | 747-783 s | 960 s | 976 s |
-| 3 min: DiT, VAE decode | 470-490 s, 245-304 s | 517 s, 423 s | 495 s, 463 s |
-| 3 min: peak RSS | 4.08-4.52 GB | 3.26 GB | 3.26 GB |
+| 3 min: total | 572 s | 960 s | 976 s |
+| 3 min: DiT, VAE decode | 362 s, 200 s | 517 s, 423 s | 495 s, 463 s |
+| 3 min: peak RSS | 2.80 GB | 3.26 GB | 3.26 GB |
 
-The 3 min song's peak is the DiT stage: the mapped 2.5 GB file plus its activations at 2250
-tokens (the VAE stage stays near 2.2 GB).
+The peak is the DiT stage: its mapped 2.5 GB file plus the activations of one block (its MLP
+in chunks of 512 tokens). The text side runs in a call of its own, so its models and
+tokenizer tables are garbage before the DiT loads (`AFRONT_MEM=1` prints the live heap at
+both points: 132 MB after the text side, 42 MB once the DiT is loaded).
 
 ## The music DiT (`ace-dit`)
 
