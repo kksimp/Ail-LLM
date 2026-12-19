@@ -473,3 +473,101 @@ fn wh_bessel_i0(x float) float
             assert(fb[i * 201 + k] >= 0.0)
             s += fb[i * 201 + k]
         assert(s > 0.0)
+
+# ---- the encoder over tokens as rows ----
+# The encoder keeps each token's numbers in a list of its own, so every step
+# after a product (bias, GELU, the residual add, layer norm, the attention
+# join) runs in the parallel tasks, one token at a time, with no flat copy of
+# all the tokens on one thread between products.
+
+## The `xs.len()` tokens of `xs` (rows of `m.cols` numbers) times the rows of
+## `m`: a row of `m.rows` numbers a token, plus `bias` when it is not empty;
+## then exact GELU with `act` 1, or added to the token's row of `res` with
+## `act` 2 (`res[t] + (product + bias)`, as `wh_add_all` after `mm`). The same
+## numbers as `wh_mm_act` and `wh_add_all` over the tokens end to end.
+pub fn wh_mm_rows(d bytes, m WhMat, bias List[float], xs List[List[float]], act int, res List[List[float]]) List[List[float]]
+    nt := xs.len()
+    tk := wh_mm_toks(m.cols)
+    nc := (nt + tk - 1) / tk
+    parts := [wh_mm_rpart(d, m, xs, c * tk, nt.min((c + 1) * tk)) par for c in 0..nc]
+    [wh_mm_row(parts, t, tk, m.rows, bias, act, res) par for t in 0..nt]
+
+## Tokens `a` to `b - 1` times every row of `m`: `[t - a][r]` flat.
+fn wh_mm_rpart(d bytes, m WhMat, xs List[List[float]], a int, b int) List[float]
+    mut sc := List[float]()
+    sc.reserve((b - a) * m.rows)
+    sc.scores32_f16_lists(xs, a, b - a, d, m.off, 2 * m.cols, m.cols, m.rows, 1.0)
+    sc
+
+## Token `t`'s row from `mm_rows`'s parts (chunks of `tk` tokens, `n` numbers a token).
+fn wh_mm_row(parts List[List[float]], t int, tk int, n int, bias List[float], act int, res List[List[float]]) List[float]
+    c := t / tk
+    o := (t - c * tk) * n
+    if bias.is_empty()
+        if act == 1
+            return [0.5 * parts[c][o + i] * (1.0 + (parts[c][o + i] * 0.7071067811865476).erf()) for i in 0..n]
+        if act == 2
+            return [res[t][i] + parts[c][o + i] for i in 0..n]
+        return parts[c][o..o + n]
+    if act == 1
+        return [0.5 * (parts[c][o + i] + bias[i]) * (1.0 + ((parts[c][o + i] + bias[i]) * 0.7071067811865476).erf()) for i in 0..n]
+    if act == 2
+        return [res[t][i] + (parts[c][o + i] + bias[i]) for i in 0..n]
+    [parts[c][o + i] + bias[i] for i in 0..n]
+
+## Layer norm (eps 1e-5) of each row of `xs`: `wh_ln_one`'s numbers.
+pub fn wh_ln_rrows(xs List[List[float]], w List[float], b List[float]) List[List[float]]
+    # Indexed: `par for x in xs` over a list of lists ran on one thread here.
+    [wh_ln_row(xs, t, w, b) par for t in 0..xs.len()]
+
+fn wh_ln_row(xs List[List[float]], t int, w List[float], b List[float]) List[float]
+    n := xs[t].len()
+    mean := xs[t].sum() / n.to_float()
+    mut ss := 0.0
+    for i in 0..n
+        ss += (xs[t][i] - mean) * (xs[t][i] - mean)
+    k := 1.0 / (ss / n.to_float() + 0.00001).sqrt()
+    [(xs[t][i] - mean) * k * w[i] + b[i] for i in 0..n]
+
+## `kv16` over keys and values as rows (`nk` of them, `ns` numbers each).
+pub fn wh_kv16_rows(k List[List[float]], v List[List[float]], ns int) (List[bytes], List[bytes])
+    nk := k.len()
+    nb := (nk + 15) / 16
+    ks := [wh_kv16r_keys(k, nk, ns, j) par for j in 0..nb]
+    vs := [wh_kv16r_values(v, nk, ns, j) par for j in 0..nb]
+    (ks, vs)
+
+fn wh_kv16r_keys(k List[List[float]], nk int, ns int, j int) bytes
+    mut out := List[u8]()
+    out.reserve(32 * ns)
+    for t in 16 * j..16 * j + 16
+        if t < nk
+            out.push_f16s_le(k[t])
+        else
+            out.push_f16s_le([0.0 for _c in 0..ns])
+    bytes.from_list(out)
+
+fn wh_kv16r_values(v List[List[float]], nk int, ns int, j int) bytes
+    mut out := List[u8]()
+    out.reserve(32 * ns)
+    for c in 0..ns
+        out.push_f16s_le([if 16 * j + t < nk then v[16 * j + t][c] else 0.0 for t in 0..16])
+    bytes.from_list(out)
+
+## `attend16` over queries as rows: a row of `ns` numbers a query.
+pub fn wh_attend16_rows(q List[List[float]], ks List[bytes], vs List[bytes], nk int, ns int, nh int) List[List[float]]
+    nq := q.len()
+    hd := ns / nh
+    nc := (nq + WH_ATT_TOKS - 1) / WH_ATT_TOKS
+    parts := [wh_att16r_part(q, ks, vs, nk, ns, hd, j / nc, j % nc * WH_ATT_TOKS, nq.min((j % nc + 1) * WH_ATT_TOKS)) par for j in 0..nh * nc]
+    [wh_att_join(parts, t, nc, nh, hd) par for t in 0..nq]
+
+fn wh_att16r_part(q List[List[float]], ks List[bytes], vs List[bytes], nk int, ns int, hd int, h int, a int, b int) List[float]
+    mut qh := List[float]()
+    qh.reserve((b - a) * hd)
+    for t in a..b
+        qh.extend(q[t][h * hd..h * hd + hd])
+    mut o := List[float]()
+    o.reserve((b - a) * hd)
+    o.attend_f16(qh, 0, b - a, hd, nk, b - a + 1, 0, ks, 2 * h * hd, 2 * ns, vs, 32 * h * hd, 1.0 / hd.to_float().sqrt(), 0.0, 0.0)
+    o
