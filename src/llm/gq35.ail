@@ -1,0 +1,680 @@
+use std.env
+use std.gpu
+use std.gpu.decode as gdec
+use std.gpu.quant
+use std.gpu.token as gtk
+use std.time
+
+# `--gpu-token q35`: a whole decode token of Qwen 3.5 (`qwen35`, its MLX 4-bit
+# directory through mlxg.ail) on the GPU, in one `run_all`: every layer's
+# products, the gated delta nets with their convolution and state, the gated
+# attention with its q and k norms and partial rotation, the MLP, the head and
+# the argmax, with only the chosen token read back. std.gpu.token's plans have
+# no recurrent layer, so this plan is ail-llm's own: its kernels are `Q35_MSL`
+# (threadgroup sums, no SIMD-group operations, so they run on lavapipe too) and
+# the products are std.gpu.52's float product (`gemv_u4f`) where the device has
+# 32-lane SIMD groups, else `q35_gemv` of `Q35_MSL`. The numbers are single
+# precision in the GPU's order, as mlx-lm's: not the CPU's bits.
+
+## The products of one gated delta net layer, one attention layer and one MLP,
+## on the device.
+struct Q35Mat
+    rows int
+    cols int
+    m gtk.QMat
+
+struct Q35Layer
+    gdn bool
+    ## gdn: qkv, z, b, a, out; attention: q (with the gate), k, v, o.
+    mats List[Q35Mat]
+    gate Q35Mat
+    up Q35Mat
+    down Q35Mat
+    ln1 gpu.Buffer
+    ln2 gpu.Buffer
+    ## gdn: the convolution's taps (`conv * 4`), `dt`, `ssm_a`, the gated norm;
+    ## attention: the q and k norms.
+    v0 gpu.Buffer
+    v1 gpu.Buffer
+    v2 gpu.Buffer
+    v3 gpu.Buffer
+    ## gdn: the convolution's last three inputs and the state; attention: the
+    ## key and value caches.
+    s0 gpu.Buffer
+    s1 gpu.Buffer
+
+pub struct Q35Dev
+    dev gpu.Device
+    ps Map[str, gpu.Pipeline]
+    fast bool
+    layers List[Q35Layer]
+    head Q35Mat
+    lnf gpu.Buffer
+    inv gpu.Buffer
+    x gpu.Buffer
+    h gpu.Buffer
+    raw gpu.Buffer
+    zb gpu.Buffer
+    bb gpu.Buffer
+    ab gpu.Buffer
+    cv gpu.Buffer
+    o gpu.Buffer
+    o2 gpu.Buffer
+    qb gpu.Buffer
+    kb gpu.Buffer
+    vb gpu.Buffer
+    gt gpu.Buffer
+    sc gpu.Buffer
+    gb gpu.Buffer
+    ub gpu.Buffer
+    logits gpu.Buffer
+    tok gpu.Buffer
+    dim int
+    ffn int
+    nh int
+    nkv int
+    hd int
+    nrot int
+    nk int
+    nv int
+    hk int
+    hv int
+    group int
+    maxn int
+    eps float
+    ## The most tokens a pass (`prefill`).
+    tmax int
+    tmp gpu.Buffer
+    upload_ms int
+
+## The plan for `m`, or why it cannot run: a `qwen35` model whose matrices are
+## MLX 4-bit with bf16 or half scales, groups of 64.
+pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
+    if m.cfg.arch != "qwen35"
+        return Fail(msg: "--gpu-token q35 runs Qwen 3.5 (qwen35) only, not {m.cfg.arch}")
+    t0 := time.now_ms()
+    dev := gpu.open() else err
+        return Fail(msg: "--gpu-token q35: {err}")
+    fast := dev.msl_simd() and (env.get("AIL_LLM_Q35_GEMV") else "") != "tg"
+    lib := dev.library(Q35_MSL) else err
+        return Fail(msg: "--gpu-token q35: kernels: {err}")
+    mut ps := Map[str, gpu.Pipeline]()
+    for e in ["q35_rms", "q35_gemv", "q35_conv", "q35_qknorm", "q35_gdn", "q35_gnorm", "q35_attn_prep", "q35_attn", "q35_swiglu", "q35_argmax", "q35_add"]
+        ps[e] = lib.pipeline(dev, e) else err
+            return Fail(msg: "--gpu-token q35: {e}: {err}")
+    if fast
+        ps["gemv_u4f"] = quant.gemv_u4f_pipeline(dev) else err
+            return Fail(msg: "--gpu-token q35: gemv_u4f: {err}")
+        ps["gemm_u4f"] = quant.gemm_f_pipeline(dev, Q35_BT, false, false) else err
+            return Fail(msg: "--gpu-token q35: gemm_u4f: {err}")
+    l0 := m.layers.find(|l| l.gdn != none) else return Fail(msg: "--gpu-token q35: no gated delta net layer")
+    g0 := l0.gdn else unreachable("gdn")
+    c := m.cfg
+    mut layers := List[Q35Layer]()
+    for l in m.layers
+        mats := if gd := l.gdn then [l.q, l.k, l.v, gd.alpha else l.v, l.o] else [l.q, l.k, l.v, l.o]
+        mut ms := List[Q35Mat]()
+        for q in mats
+            ms.push(q35_mat(dev, m, q)?)
+        if gd := l.gdn
+            if gd.alpha == none or not gd.kdiv
+                return Fail(msg: "--gpu-token q35: an MLX directory's gated delta nets only (ssm_beta and ssm_alpha apart, Hugging Face's head order)")
+            conv := 2 * gd.nk * gd.hk + gd.nv * gd.hv
+            layers.push(Q35Layer(
+                gdn: true,
+                mats: ms,
+                gate: q35_mat(dev, m, l.gate)?,
+                up: q35_mat(dev, m, l.up)?,
+                down: q35_mat(dev, m, l.down)?,
+                ln1: fbuf(dev, l.ln1)?,
+                ln2: fbuf(dev, l.ln2)?,
+                v0: fbuf(dev, gd.w)?,
+                v1: fbuf(dev, gd.dt)?,
+                v2: fbuf(dev, gd.a)?,
+                v3: fbuf(dev, gd.norm)?,
+                s0: zbuf(dev, 3 * conv)?,
+                s1: zbuf(dev, gd.nv * gd.hv * gd.hk)?,
+            ))
+        else
+            if l.qn.len() != c.hd or l.kn.len() != c.hd
+                return Fail(msg: "--gpu-token q35: q and k norms of one head expected")
+            layers.push(Q35Layer(
+                gdn: false,
+                mats: ms,
+                gate: q35_mat(dev, m, l.gate)?,
+                up: q35_mat(dev, m, l.up)?,
+                down: q35_mat(dev, m, l.down)?,
+                ln1: fbuf(dev, l.ln1)?,
+                ln2: fbuf(dev, l.ln2)?,
+                v0: fbuf(dev, l.qn)?,
+                v1: fbuf(dev, l.kn)?,
+                v2: zbuf(dev, 1)?,
+                v3: zbuf(dev, 1)?,
+                s0: zbuf(dev, maxn * c.n_kv * c.hd)?,
+                s1: zbuf(dev, maxn * c.n_kv * c.hd)?,
+            ))
+    conv := 2 * g0.nk * g0.hk + g0.nv * g0.hv
+    qrows := 2 * c.n_heads * c.hd
+    big := conv.max(qrows).max(c.dim)
+    tmax := (env.get("AIL_LLM_Q35_PASS") else "64").to_int() else 64
+    tm := tmax.max(1)
+    if (4 * c.dim) % 256 != 0
+        return Fail(msg: "--gpu-token q35: a row of {c.dim} numbers is not a multiple of 256 bytes")
+    Q35Dev(
+        dev: dev,
+        ps: ps,
+        fast: fast,
+        layers: layers,
+        head: q35_mat(dev, m, m.head)?,
+        lnf: fbuf(dev, m.norm)?,
+        inv: fbuf(dev, m.inv_freq)?,
+        x: zbuf(dev, tm * c.dim)?,
+        h: zbuf(dev, tm * c.dim)?,
+        tmp: zbuf(dev, tm * big)?,
+        raw: zbuf(dev, tm * big)?,
+        zb: zbuf(dev, tm * g0.nv * g0.hv)?,
+        bb: zbuf(dev, tm * g0.nv)?,
+        ab: zbuf(dev, tm * g0.nv)?,
+        cv: zbuf(dev, tm * conv)?,
+        o: zbuf(dev, tm * big)?,
+        o2: zbuf(dev, tm * big)?,
+        qb: zbuf(dev, tm * c.n_heads * c.hd)?,
+        kb: zbuf(dev, tm * c.n_kv * c.hd)?,
+        vb: zbuf(dev, tm * c.n_kv * c.hd)?,
+        gt: zbuf(dev, tm * c.n_heads * c.hd)?,
+        sc: zbuf(dev, tm * c.n_heads * maxn)?,
+        gb: zbuf(dev, tm * c.ffn)?,
+        ub: zbuf(dev, tm * c.ffn)?,
+        tmax: tm,
+        logits: zbuf(dev, m.head.rows)?,
+        tok: zbuf(dev, 2)?,
+        dim: c.dim,
+        ffn: c.ffn,
+        nh: c.n_heads,
+        nkv: c.n_kv,
+        hd: c.hd,
+        nrot: c.n_rot,
+        nk: g0.nk,
+        nv: g0.nv,
+        hk: g0.hk,
+        hv: g0.hv,
+        group: m.head.group,
+        maxn: maxn,
+        eps: c.eps,
+        upload_ms: time.now_ms() - t0,
+    )
+
+fn fbuf(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
+    b := dev.buffer(4 * xs.len().max(1)) else err
+        return Fail(msg: "--gpu-token q35: {err}")
+    if xs.len() > 0
+        b.write_f32(xs)
+    b
+
+fn zbuf(dev gpu.Device, n int) gpu.Buffer ! Fail
+    fbuf(dev, [0.0 for _i in 0..n.max(1)])
+
+## An MLX 4-bit matrix of the model's file on the device: its own pages where
+## Metal can map them (`upload_qmat_at`).
+fn q35_mat(dev gpu.Device, m Model, q QLin) Q35Mat ! Fail
+    if q.fmt != FMT_MLX or q.bits != 4 or q.group != 64
+        return Fail(msg: "--gpu-token q35: MLX 4-bit matrices with groups of 64 only")
+    groups := q.cols / q.group
+    sp := gtk.QSpan(
+        rows: q.rows,
+        w: gtk.Span(off: q.woff, len: q.rows * q.cols / 2),
+        sc: gtk.Span(off: q.soff, len: q.rows * groups * 2),
+        bi: gtk.Span(off: q.boff, len: q.rows * groups * 2),
+        bias: [],
+    )
+    qm := gtk.upload_qmat_at(dev, m.d, q.cols, [sp]) else err
+        return Fail(msg: "--gpu-token q35: {err}")
+    Q35Mat(rows: q.rows, cols: q.cols, m: qm)
+
+fn fbits(x float) int
+    gdec.f32_bits(x.to_f32())
+
+## The product `out = mat * x` of `nt` tokens (token-major), plus `res`
+## where `has_res`: std.gpu.52's `gemv_u4f` for one token and std.gpu.55's
+## `gemm_u4f` (then `q35_add` for the residual) for more where the device has
+## 32-lane SIMD groups, else `q35_gemv`.
+fn Q35Dev.prod(self, a Q35Mat, x gpu.Buffer, res gpu.Buffer, out gpu.Buffer, has_res bool, sfmt int, nt int) List[gpu.Job]
+    groups := a.cols / 64
+    if self.fast and nt == 1
+        return [quant.gemv_u4f_job(self.ps["gemv_u4f"], a.m.w, x, a.m.sc, a.m.bi, res, out, a.rows, groups, a.cols / 2, 32, sfmt, has_res)]
+    if self.fast
+        dst := if has_res then self.tmp else out
+        mut js := [
+            quant.gemm_f_job(self.ps["gemm_u4f"], a.m.w, a.m.sc, a.m.bi, x, a.m.bias, dst, a.rows, a.cols, nt, 64, sfmt, false, Q35_BT, []),
+        ]
+        if has_res
+            js.push(gpu.Job(p: self.ps["q35_add"], bufs: [out, self.tmp], consts: [nt * a.rows], n: nt * a.rows))
+        return js
+    [
+        gpu.Job(
+            p: self.ps["q35_gemv"],
+            bufs: [a.m.w, x, a.m.sc, a.m.bi, res, out],
+            consts: [a.rows, groups, sfmt, if has_res then 1 else 0],
+            n: nt * a.rows * 64,
+            tg: 64,
+        ),
+    ]
+
+## The tokens of a `gemm_u4f` tile (std.gpu.55).
+Q35_BT := 32
+
+fn Q35Dev.rms(self, x gpu.Buffer, w gpu.Buffer, out gpu.Buffer, nt int) gpu.Job
+    gpu.Job(p: self.ps["q35_rms"], bufs: [x, w, out], consts: [self.dim, fbits(self.eps)], n: 256 * nt, tg: 256)
+
+## The jobs of `nt` tokens at positions `pos0` on (their embeddings already in
+## `x`), and the head and argmax of the last.
+fn Q35Dev.jobs(self, pos0 int, nt int, sfmt int) List[gpu.Job]
+    mut js := List[gpu.Job]()
+    conv := 2 * self.nk * self.hk + self.nv * self.hv
+    for l in self.layers
+        js.push(self.rms(self.x, l.ln1, self.h, nt))
+        if l.gdn
+            js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
+            js.extend(self.prod(l.mats[1], self.h, self.zb, self.zb, false, sfmt, nt))
+            js.extend(self.prod(l.mats[2], self.h, self.bb, self.bb, false, sfmt, nt))
+            js.extend(self.prod(l.mats[3], self.h, self.ab, self.ab, false, sfmt, nt))
+            js.push(gpu.Job(p: self.ps["q35_conv"], bufs: [self.raw, l.s0, l.v0, self.cv], consts: [conv, nt], n: conv))
+            js.push(gpu.Job(
+                p: self.ps["q35_qknorm"],
+                bufs: [self.cv],
+                consts: [self.nk, self.hk, conv],
+                n: nt * 2 * self.nk * self.hk,
+                tg: self.hk,
+            ))
+            js.push(gpu.Job(
+                p: self.ps["q35_gdn"],
+                bufs: [self.cv, self.bb, self.ab, l.v1, l.v2, l.s1, self.o],
+                consts: [self.nk, self.nv, self.hk, self.hv, nt, conv],
+                n: self.nv * self.hv,
+            ))
+            js.push(gpu.Job(
+                p: self.ps["q35_gnorm"],
+                bufs: [self.o, self.zb, l.v3, self.o2],
+                consts: [self.hv, fbits(self.eps)],
+                n: nt * self.nv * self.hv,
+                tg: self.hv,
+            ))
+            js.extend(self.prod(l.mats[4], self.o2, self.x, self.x, true, sfmt, nt))
+        else
+            js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
+            js.extend(self.prod(l.mats[1], self.h, self.kb, self.kb, false, sfmt, nt))
+            js.extend(self.prod(l.mats[2], self.h, self.vb, self.vb, false, sfmt, nt))
+            js.push(gpu.Job(
+                p: self.ps["q35_attn_prep"],
+                bufs: [self.raw, self.kb, self.vb, l.v0, l.v1, self.inv, l.s0, l.s1, self.qb, self.gt],
+                consts: [pos0, self.nh, self.nkv, self.hd, self.nrot, fbits(self.eps)],
+                n: nt * (self.nh + self.nkv) * self.hd,
+                tg: self.hd,
+            ))
+            js.push(gpu.Job(
+                p: self.ps["q35_attn"],
+                bufs: [self.qb, l.s0, l.s1, self.gt, self.sc, self.o2],
+                consts: [pos0, self.nh, self.nkv, self.hd, self.maxn, fbits(1.0 / self.hd.to_float().sqrt())],
+                n: nt * self.nh * 256,
+                tg: 256,
+            ))
+            js.extend(self.prod(l.mats[3], self.o2, self.x, self.x, true, sfmt, nt))
+        js.push(self.rms(self.x, l.ln2, self.h, nt))
+        js.extend(self.prod(l.gate, self.h, self.gb, self.gb, false, sfmt, nt))
+        js.extend(self.prod(l.up, self.h, self.ub, self.ub, false, sfmt, nt))
+        js.push(gpu.Job(p: self.ps["q35_swiglu"], bufs: [self.gb, self.ub], consts: [nt * self.ffn], n: nt * self.ffn))
+        js.extend(self.prod(l.down, self.gb, self.x, self.x, true, sfmt, nt))
+    # The head reads the last token's normed row (`offs`: a multiple of 256 bytes, checked at open).
+    js.push(self.rms(self.x, self.lnf, self.h, nt))
+    mut hj := self.prod(self.head, self.h, self.logits, self.logits, false, sfmt, 1)[0]
+    hj.offs = [0, 4 * (nt - 1) * self.dim]
+    js.push(hj)
+    js.push(gpu.Job(p: self.ps["q35_argmax"], bufs: [self.logits, self.tok], consts: [self.head.rows], n: 1024, tg: 1024))
+    js
+
+## `nt` tokens: `xs` their embedding rows, the first at position `pos`; the
+## greedy token after the last.
+pub fn Q35Dev.run(self, m Model, xs List[float], pos int, nt int) int ! Fail
+    if pos + nt > self.maxn
+        return Fail(msg: "--gpu-token q35: past the {self.maxn} positions of the cache (--gpu-ctx)")
+    self.x.write_f32(xs)
+    sfmt := if m.bf[0x3f80] == 1.0 then 1 else 0
+    self.dev.run_all(self.jobs(pos, nt, sfmt)) else err
+        return Fail(msg: "--gpu-token q35: {err}")
+    self.tok.read_i32(1)[0]
+
+## One token: `x` the embedding row of the token at position `pos`.
+pub fn Q35Dev.step(self, m Model, x List[float], pos int) int ! Fail
+    self.run(m, x, pos, 1)
+
+## The prompt `ids` from position `pos`, in passes of up to `tmax` tokens; the
+## greedy token after it.
+pub fn Q35Dev.prefill(self, m Model, ids List[int], pos int) int ! Fail
+    mut next := 0
+    mut i := 0
+    while i < ids.len()
+        nt := (ids.len() - i).min(self.tmax)
+        mut xs := List[float]()
+        for j in i..i + nt
+            xs.extend(embed_row(m, ids[j]))
+        next = self.run(m, xs, pos + i, nt)?
+        i += nt
+    next
+
+## The logits of the last step.
+pub fn Q35Dev.read_logits(self) List[float]
+    self.logits.read_f32(self.head.rows)
+
+## Greedy generation of `n` tokens after `ids` on the device; the generated
+## ids and the prompt's and the generation's times.
+pub fn q35_generate(m Model, ids List[int], n int, maxn int, eos List[int]) (List[int], int, int) ! Fail
+    d := q35_open(m, maxn)?
+    io.eprint("--gpu-token q35 on {d.dev.name()}: {d.layers.len()} layers uploaded in {d.upload_ms} ms, products by {if d.fast then "gemv_u4f and gemm_u4f" else "q35_gemv"}, passes of {d.tmax}")
+    t0 := time.now_ms()
+    mut next := d.prefill(m, ids, 0)?
+    t1 := time.now_ms()
+    mut out := List[int]()
+    mut pos := ids.len()
+    while out.len() < n
+        out.push(next)
+        if eos.contains(next)
+            break
+        if out.len() == n
+            break
+        next = d.step(m, embed_row(m, next), pos)?
+        pos += 1
+    (out, t1 - t0, time.now_ms() - t1)
+
+Q35_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    static inline float q35_bf(ushort u, int sfmt) \{
+        if (sfmt == 1) return as_type<float>(uint(u) << 16);
+        return float(as_type<half>(u));
+    }
+
+    static inline float q35_silu(float z) \{ return z / (1.0f + exp(-z)); }
+
+    // out = x * rsqrt(mean(x^2) + eps) * w, one threadgroup of 256 threads.
+    kernel void q35_rms(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &epsb [[buffer(4)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float sh[256];
+        x += long(g) * long(n);
+        out += long(g) * long(n);
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{ float v = x[i]; s += v * v; }
+        sh[t] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (t < k) sh[t] += sh[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv = rsqrt(sh[0] / float(n) + as_type<float>(epsb));
+        for (int i = int(t); i < n; i += 256) out[i] = x[i] * inv * w[i];
+    }
+
+    // One row of an MLX 4-bit matrix by `x` a threadgroup of 64 threads (groups of 64 columns: 32 bytes, a scale and a bias).
+    kernel void q35_gemv(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+        device const ushort *sc [[buffer(2)]], device const ushort *bi [[buffer(3)]],
+        device const float *res [[buffer(4)]], device float *out [[buffer(5)]],
+        constant int &rows [[buffer(6)]], constant int &groups [[buffer(7)]], constant int &sfmt [[buffer(8)]], constant int &has_res [[buffer(9)]],
+        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
+        threadgroup float sh[64];
+        uint row = gid % uint(rows);
+        uint tt = gid / uint(rows);
+        x += long(tt) * long(groups) * 64;
+        float s = 0.0f;
+        for (int g = int(t); g < groups; g += 64) \{
+            device const uchar *p = w + (long(row) * long(groups) + long(g)) * 32;
+            float a = 0.0f;
+            float xs = 0.0f;
+            for (int j = 0; j < 32; j++) \{
+                uint b = uint(p[j]);
+                float x0 = x[g * 64 + 2 * j];
+                float x1 = x[g * 64 + 2 * j + 1];
+                a += float(b & 15u) * x0 + float(b >> 4) * x1;
+                xs += x0 + x1;
+            }
+            int k = int(row) * groups + g;
+            s += q35_bf(sc[k], sfmt) * a + q35_bf(bi[k], sfmt) * xs;
+        }
+        sh[t] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 32; k > 0; k >>= 1) \{
+            if (t < k) sh[t] += sh[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (t == 0) out[gid] = sh[0] + (has_res != 0 ? res[gid] : 0.0f);
+    }
+
+    // The gated delta net's causal convolution of 4 taps over the last three inputs and this one, then SiLU; the inputs move on.
+    kernel void q35_conv(device const float *raw [[buffer(0)]], device float *hist [[buffer(1)]], device const float *cw [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &C [[buffer(4)]], constant int &nt [[buffer(5)]], uint c [[thread_position_in_grid]]) \{
+        if (int(c) >= C) return;
+        float h0 = hist[c];
+        float h1 = hist[C + int(c)];
+        float h2 = hist[2 * C + int(c)];
+        float w0 = cw[4 * int(c)];
+        float w1 = cw[4 * int(c) + 1];
+        float w2 = cw[4 * int(c) + 2];
+        float w3 = cw[4 * int(c) + 3];
+        for (int tt = 0; tt < nt; tt++) \{
+            float v = raw[tt * C + int(c)];
+            out[tt * C + int(c)] = q35_silu(w0 * h0 + w1 * h1 + w2 * h2 + w3 * v);
+            h0 = h1;
+            h1 = h2;
+            h2 = v;
+        }
+        hist[c] = h0;
+        hist[C + int(c)] = h1;
+        hist[2 * C + int(c)] = h2;
+    }
+
+    // L2 norms of the query heads (then times hk^-1/2) and the key heads, in place: a threadgroup of hk threads a head.
+    kernel void q35_qknorm(device float *cv [[buffer(0)]], constant int &nk [[buffer(1)]], constant int &hk [[buffer(2)]],
+        constant int &conv [[buffer(3)]],
+        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
+        threadgroup float sh[256];
+        int tt = int(gid) / (2 * nk);
+        int g = int(gid) % (2 * nk);
+        device float *p = cv + long(tt) * long(conv) + long(g * hk);
+        float v = p[t];
+        sh[t] = v * v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = uint(hk) / 2; k > 0; k >>= 1) \{
+            if (t < k) sh[t] += sh[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv = rsqrt(sh[0] + 1e-6f);
+        if (g < nk) inv = inv * rsqrt(float(hk));
+        p[t] = v * inv;
+    }
+
+    // The delta rule, one thread a row j of value head h: S = g S; d = (v_j - S.k) beta; S += k d; o_j = S.q.
+    kernel void q35_gdn(device const float *cv [[buffer(0)]], device const float *bb [[buffer(1)]], device const float *ab [[buffer(2)]],
+        device const float *dt [[buffer(3)]], device const float *A [[buffer(4)]], device float *S [[buffer(5)]], device float *o [[buffer(6)]],
+        constant int &nk [[buffer(7)]], constant int &nv [[buffer(8)]], constant int &hk [[buffer(9)]], constant int &hv [[buffer(10)]],
+        constant int &nt [[buffer(11)]], constant int &conv [[buffer(12)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= nv * hv) return;
+        int h = int(i) / hv;
+        int j = int(i) % hv;
+        int kh = h / (nv / nk);
+        device float *s = S + (long(h) * long(hv) + long(j)) * long(hk);
+        for (int tt = 0; tt < nt; tt++) \{
+            device const float *c0 = cv + long(tt) * long(conv);
+            float av = ab[tt * nv + h] + dt[h];
+            float sp = av > 20.0f ? av : log(1.0f + exp(av));
+            float g = exp(A[h] * sp);
+            float beta = 1.0f / (1.0f + exp(-bb[tt * nv + h]));
+            device const float *q = c0 + kh * hk;
+            device const float *k = c0 + nk * hk + kh * hk;
+            float v = c0[2 * nk * hk + h * hv + j];
+            float kv = 0.0f;
+            for (int c = 0; c < hk; c++) \{ float x = s[c] * g; s[c] = x; kv += x * k[c]; }
+            float d = (v - kv) * beta;
+            float y = 0.0f;
+            for (int c = 0; c < hk; c++) \{ float x = s[c] + k[c] * d; s[c] = x; y += x * q[c]; }
+            o[tt * nv * hv + int(i)] = y;
+        }
+    }
+
+    // The gated RMSNorm of each value head: rms(o) * w * silu(z), a threadgroup of hv threads a head.
+    kernel void q35_gnorm(device const float *o [[buffer(0)]], device const float *z [[buffer(1)]], device const float *w [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &hv [[buffer(4)]], constant int &epsb [[buffer(5)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float sh[256];
+        int i = int(g) * hv + int(t);
+        float v = o[i];
+        sh[t] = v * v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = uint(hv) / 2; k > 0; k >>= 1) \{
+            if (t < k) sh[t] += sh[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv = rsqrt(sh[0] / float(hv) + as_type<float>(epsb));
+        out[i] = v * inv * w[t] * q35_silu(z[i]);
+    }
+
+    // The attention's inputs: each query head (its q, then its gate, in `qraw`) and key head RMS-normed and rotated (the first
+    // `nrot` features, halves apart), the gate kept, the key and value written to the caches at `pos`. A threadgroup of hd a head.
+    kernel void q35_attn_prep(device const float *qraw [[buffer(0)]], device const float *kraw [[buffer(1)]], device const float *vraw [[buffer(2)]],
+        device const float *qn [[buffer(3)]], device const float *kn [[buffer(4)]], device const float *inv [[buffer(5)]],
+        device float *kc [[buffer(6)]], device float *vc [[buffer(7)]], device float *qo [[buffer(8)]], device float *gate [[buffer(9)]],
+        constant int &pos0 [[buffer(10)]], constant int &nh [[buffer(11)]], constant int &nkv [[buffer(12)]], constant int &hd [[buffer(13)]],
+        constant int &nrot [[buffer(14)]], constant int &epsb [[buffer(15)]],
+        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
+        threadgroup float sh[256];
+        threadgroup float xv[256];
+        int tt = int(gid) / (nh + nkv);
+        int g = int(gid) % (nh + nkv);
+        int pos = pos0 + tt;
+        qraw += long(tt) * long(2 * nh * hd);
+        kraw += long(tt) * long(nkv * hd);
+        vraw += long(tt) * long(nkv * hd);
+        qo += long(tt) * long(nh * hd);
+        gate += long(tt) * long(nh * hd);
+        bool isq = g < nh;
+        int hh = isq ? g : g - nh;
+        float v = isq ? qraw[hh * 2 * hd + int(t)] : kraw[hh * hd + int(t)];
+        sh[t] = v * v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = uint(hd) / 2; k > 0; k >>= 1) \{
+            if (t < k) sh[t] += sh[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float r = rsqrt(sh[0] / float(hd) + as_type<float>(epsb));
+        float y = v * r * (isq ? qn[t] : kn[t]);
+        xv[t] = y;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int half_ = nrot / 2;
+        if (int(t) < nrot) \{
+            int i = int(t) < half_ ? int(t) : int(t) - half_;
+            float a = float(pos) * inv[i];
+            float cs = cos(a);
+            float sn = sin(a);
+            y = int(t) < half_ ? xv[t] * cs - xv[t + uint(half_)] * sn : xv[t] * cs + xv[t - uint(half_)] * sn;
+        }
+        if (isq) \{
+            qo[hh * hd + int(t)] = y;
+            gate[hh * hd + int(t)] = qraw[hh * 2 * hd + hd + int(t)];
+        } else \{
+            long at = long(pos) * long(nkv * hd) + long(hh * hd) + long(t);
+            kc[at] = y;
+            vc[at] = vraw[hh * hd + int(t)];
+        }
+    }
+
+    // One query head's attention over positions 0..pos, then times sigmoid(gate): a threadgroup of 256 a head.
+    kernel void q35_attn(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]], device const float *vc [[buffer(2)]],
+        device const float *gate [[buffer(3)]], device float *sc [[buffer(4)]], device float *out [[buffer(5)]],
+        constant int &pos0 [[buffer(6)]], constant int &nh [[buffer(7)]], constant int &nkv [[buffer(8)]], constant int &hd [[buffer(9)]],
+        constant int &maxn [[buffer(10)]], constant int &scaleb [[buffer(11)]],
+        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
+        threadgroup float sh[256];
+        int tt = int(gid) / nh;
+        int h = int(gid) % nh;
+        int pos = pos0 + tt;
+        q += long(tt) * long(nh * hd);
+        gate += long(tt) * long(nh * hd);
+        out += long(tt) * long(nh * hd);
+        int kh = h / (nh / nkv);
+        int w = nkv * hd;
+        float scale = as_type<float>(scaleb);
+        device const float *qh = q + h * hd;
+        device float *s = sc + long(gid) * long(maxn);
+        float mx = -INFINITY;
+        for (int p = int(t); p <= pos; p += 256) \{
+            device const float *k = kc + long(p) * long(w) + long(kh * hd);
+            float d = 0.0f;
+            for (int c = 0; c < hd; c++) d += qh[c] * k[c];
+            d = d * scale;
+            s[p] = d;
+            mx = max(mx, d);
+        }
+        sh[t] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (t < k) sh[t] = max(sh[t], sh[t + k]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float m = sh[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sum = 0.0f;
+        for (int p = int(t); p <= pos; p += 256) \{ float e = exp(s[p] - m); s[p] = e; sum += e; }
+        sh[t] = sum;
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (t < k) sh[t] += sh[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float tot = sh[0];
+        for (int c = int(t); c < hd; c += 256) \{
+            float a = 0.0f;
+            for (int p = 0; p <= pos; p++) a += s[p] * vc[long(p) * long(w) + long(kh * hd + c)];
+            float gv = gate[h * hd + c];
+            out[h * hd + c] = a / tot * (1.0f / (1.0f + exp(-gv)));
+        }
+    }
+
+    kernel void q35_swiglu(device float *g [[buffer(0)]], device const float *u [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        g[i] = q35_silu(g[i]) * u[i];
+    }
+
+    kernel void q35_add(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        x[i] += y[i];
+    }
+
+    // The first largest of n numbers, one threadgroup of 1024.
+    kernel void q35_argmax(device const float *x [[buffer(0)]], device int *out [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint t [[thread_position_in_threadgroup]]) \{
+        threadgroup float bv[1024];
+        threadgroup int bi[1024];
+        float best = -INFINITY;
+        int at = 0x7fffffff;
+        for (int i = int(t); i < n; i += 1024) \{
+            float v = x[i];
+            if (v > best) \{ best = v; at = i; }
+        }
+        bv[t] = best;
+        bi[t] = at;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 512; k > 0; k >>= 1) \{
+            if (t < k) \{
+                float o = bv[t + k];
+                int oi = bi[t + k];
+                if (o > bv[t] || (o == bv[t] && oi < bi[t])) \{ bv[t] = o; bi[t] = oi; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (t == 0) out[0] = bi[0];
+    }
+    """
