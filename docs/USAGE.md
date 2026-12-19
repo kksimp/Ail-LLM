@@ -1999,6 +1999,58 @@ input STFT changes by one rounding, so this is the model's sensitivity, not a mi
 Speed on 4 x86-64 cores (AVX-512): 14.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in
 dense products and single-precision attention, AIL kernels in progress.
 
+## The music VAE (`ace vae`)
+
+`ace vae decode` turns the music model's latents (64 numbers a frame, 25 frames a second) into
+48 kHz stereo audio with the music engine's audio VAE (an Oobleck autoencoder, read from its GGUF
+file: `decoder.*`, BF16; `src/media/acevae.ail`). conv1 (64 to 2048 channels), five blocks (a snake,
+a transposed conv up by 10, 6, 4, 4 and 2, then three residual units of snake, dilated conv k 7,
+snake and conv k 1), a snake and conv2 (to 2 channels). The weight norm is folded in at load.
+
+```sh
+./run.sh ace vae decode VAE.gguf song.vae song.wav --chunk 256 --overlap 32 --format wav32
+```
+
+| option | what it does |
+|---|---|
+| `--chunk N` | latent frames a window decodes (1024, acestep.cpp's default; the engine passes 256) |
+| `--overlap N` | frames of context a side, decoded and cut (64; the engine passes 32) |
+| `--format wav16\|wav32` | 16-bit WAV normalised as acestep.cpp's (the 99.999th percentile of the absolute values to 1.0, then clipped), or the raw output as 32-bit float (default wav16) |
+
+The input is acestep.cpp's latent file (`neural-codec --encode`, `.vae`: flat `[T, 64]` little-endian
+`f32`), and the windows are acestep.cpp's tiled decode (each keeps `chunk - 2 overlap` frames; a song
+of at most `chunk` frames is one window). `AIL_VAE_TIME=1` prints each layer's time.
+
+Every conv is one call of `scores32_f32` (single-precision fused dots, ~200 GFLOP/s on 4 x86-64
+cores): the weights are the heads, one per output channel in key order, and the keys are K snake'd
+rows side by side, so key `t` starts one row after key `t - 1`. A dilated conv first sorts a block's
+rows by their residue modulo the dilation, so its taps are adjacent rows; a transposed conv by
+stride `s` is `s` two-tap convs (one per output phase). From the third block on, each task takes a
+segment of the output audio and runs the rest of the decoder for it alone (the segment plus the
+convs' reach a side, worked out backwards), so no 128-channel activation of a whole window is held.
+
+Against an f32 reference (numpy, the same tiling) on a 10.24 s window: max abs error 4.0e-6, SNR
+119 dB; acestep.cpp's CPU build is at 3.7e-3 and 61 dB (its conv rounds the activations to half
+precision). One 256-frame window on 4 x86-64 cores (AVX-512 cloud box; AIL uses AVX2): decode
+8.7-10.8 s, peak RSS 1.27 GB; acestep.cpp 17.4-20.3 s, 1.95 GB (as built, and AVX2-only).
+
+`ace vae encode` is the other way: a 48 kHz WAV (16, 24 or 32-bit; mono is doubled) to latents, the
+mean (the first 64 of conv2's 128 channels) as a `.vae` file, tiled as `neural-codec --encode` (windows
+of `chunk * 1920` samples, `overlap * 1920` of context a side; `src/media/acevae_enc.ail`). conv1 (2 to
+128), five blocks (three residual units at the block's input width, snake, a conv of `2 s` taps by stride
+`s` = 2, 4, 4, 6, 10), snake and conv2 (k 3). A strided conv is again one `scores32_f32` call: its keys
+are `2 s` rows side by side that start `s` rows apart. The first three blocks run per segment of the
+third block's output (512 rows, `AIL_VAE_ESEG`), each task from the audio it needs.
+
+```sh
+./run.sh ace vae encode VAE.gguf song.wav song.vae --chunk 256 --overlap 32
+```
+
+On the same box, 10.24 s of audio: encode 10.5 s, 1.42-1.45 GB peak; acestep.cpp 17.5-18.4 s, 1.77 GB
+(as built, and AVX2-only). Against an f32 reference: max abs error 3.9e-5, SNR 105 dB; acestep.cpp's
+latents are at 25 dB (the same f32 reference with the convs' inputs and weights rounded to half
+precision gives the same 25 dB).
+
 ## Layout
 
 ```
