@@ -1,0 +1,244 @@
+use std.env
+use std.task
+
+## The voice converter's diffusion transformer (the flow-matching estimator) and its length regulator, read from the
+## converted file's `dit.` and `lr.` tensors. Shapes come from the tensors: hidden size `HID` (768), `SV_HEADS`
+## heads, layers while `transformer.layers.N` exists; the first half of the layers hands its outputs to the second half
+## in reverse order (a U-shaped skip), each layer's norms are scaled and shifted by the time step.
+
+SV_HEADS := 12
+SV_MELS := 128
+
+pub struct SvDit
+    pub wt SvWeights
+    pub hid int
+    pub layers int
+    pub style int
+    # cos and sin of the rotary angles, `[position][pair]`, single precision.
+    cs List[float]
+    sn List[float]
+    maxpos int
+    # Attention with half-precision keys and values (AIL's `attend_f16`), `SV_ATT=f16`.
+    pub att16 bool
+
+pub fn sv_dit(wt SvWeights) SvDit
+    mut n := 0
+    while wt.has("dit.estimator.transformer.layers.{n}.attention.wqkv.weight")
+        n += 1
+    hid := wt.shape("dit.estimator.x_embedder.weight")[0]
+    merge := wt.shape("dit.estimator.cond_x_merge_linear.weight")[1]
+    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), maxpos: 0, att16: (env.get("SV_ATT") else "") == "f16")
+
+## The rotary tables for positions below `n`: the reference's `1 / 10000^(2i / hd)` in single precision, angle
+## `t * f` rounded to single, then its cosine and sine rounded to single.
+fn SvDit.ropes(mut self, n int)
+    if n <= maxpos
+        return
+    hd := hid / SV_HEADS
+    half := hd / 2
+    fr := [sv_r(1.0 / 10000.0.pow(sv_r((2 * i).to_float() / hd.to_float()))) for i in 0..half]
+    mut c := List[float]()
+    mut s := List[float]()
+    c.reserve(n * half)
+    s.reserve(n * half)
+    for t in 0..n
+        for i in 0..half
+            a := sv_r(t.to_float() * fr[i])
+            c.push(sv_r(a.cos()))
+            s.push(sv_r(a.sin()))
+    cs = c
+    sn = s
+    maxpos = n
+
+## The time step's sinusoidal embedding through its two-layer network (`dit.estimator.NAME.mlp`).
+fn SvDit.time_embed(self, name str, t float) List[float]
+    half := 128
+    lg := sv_r(-(10000.0.ln()))
+    f := [sv_r(sv_r(sv_r(lg * i.to_float()) / half.to_float()).exp()) for i in 0..half]
+    args := [sv_r(sv_r(1000.0 * sv_r(t)) * fr) for fr in f]
+    mut emb := [sv_r(a.cos()) for a in args]
+    emb.extend([sv_r(a.sin()) for a in args])
+    p := "dit.estimator.{name}.mlp"
+    h := sv_silu(sv_mm(wt.mat("{p}.0.weight"), wt.vec("{p}.0.bias"), emb, 1))
+    sv_mm(wt.mat("{p}.2.weight"), wt.vec("{p}.2.bias"), h, 1)
+
+## The scale and shift of an adaptive RMS norm for time embedding `c`: `project_layer(c)` split in two.
+fn SvDit.ada(self, p str, c List[float]) (List[float], List[float])
+    ws := sv_mm(wt.mat("{p}.project_layer.weight"), wt.vec("{p}.project_layer.bias"), c, 1)
+    (ws[0..hid], ws[hid..2 * hid])
+
+## `scale * rms_norm(x) + shift` over `nt` tokens.
+fn SvDit.ada_norm(self, p str, sc (List[float], List[float]), x List[float], nt int) List[float]
+    w, b := sc
+    g := wt.vec("{p}.norm.weight")
+    nc := (nt + 31) / 32
+    parts := [sv_ada_part(x, c * 32, nt.min(c * 32 + 32), hid, g, w, b) par for c in 0..nc]
+    parts.flatten()
+
+fn sv_ada_part(x List[float], a int, e int, n int, g List[float], w List[float], b List[float]) List[float]
+    mut out := List[float]()
+    out.reserve((e - a) * n)
+    for t in a..e
+        r := x[t * n..t * n + n]
+        k := sv_r(1.0 / sv_r(r.dot(r) / n.to_float() + 0.00001).sqrt())
+        for i in 0..n
+            out.push(sv_r(sv_r(w[i] * sv_r(sv_r(r[i] * k) * g[i])) + b[i]))
+    out
+
+## The rotary turn of every head of `nt` tokens (number `off` on of each `stride` numbers of `xs`, `hid` of them):
+## pairs `(2i, 2i + 1)` of each head.
+fn SvDit.rope_all(self, xs List[float], nt int, stride int, off int) List[float]
+    hd := hid / SV_HEADS
+    half := hd / 2
+    nc := (nt + 31) / 32
+    rows := [self.rope_part(xs, c * 32, nt.min(c * 32 + 32), stride, off, hd, half) par for c in 0..nc]
+    rows.flatten()
+
+fn SvDit.rope_part(self, xs List[float], a int, e int, stride int, off int, hd int, half int) List[float]
+    mut out := List[float]()
+    out.reserve((e - a) * hid)
+    for t in a..e
+        for h in 0..SV_HEADS
+            at := t * stride + off + h * hd
+            for i in 0..half
+                x0 := xs[at + 2 * i]
+                x1 := xs[at + 2 * i + 1]
+                c := cs[t * half + i]
+                s := sn[t * half + i]
+                out.push(sv_r(sv_r(x0 * c) - sv_r(x1 * s)))
+                out.push(sv_r(sv_r(x1 * c) + sv_r(x0 * s)))
+    out
+
+## One pass of the estimator: `x` and `prompt` are `nt` frames of `SV_MELS` mels (`[frame][mel]`), `cond` `nt` frames of
+## `hid`, `style` the speaker vector, `t` the flow time. Gives the velocity, `nt` frames of `SV_MELS`.
+pub fn SvDit.estimate(mut self, x List[float], prompt List[float], cond List[float], style List[float], t float, nt int) List[float]
+    self.ropes(nt)
+    e := "dit.estimator"
+    c := self.time_embed("t_embedder", t)
+    cp := sv_mm(wt.mat("{e}.cond_projection.weight"), wt.vec("{e}.cond_projection.bias"), cond, nt)
+    mut xin := List[float]()
+    xin.reserve(nt * (2 * SV_MELS + hid + self.style))
+    for f in 0..nt
+        xin.extend(x[f * SV_MELS..(f + 1) * SV_MELS])
+        xin.extend(prompt[f * SV_MELS..(f + 1) * SV_MELS])
+        xin.extend(cp[f * hid..(f + 1) * hid])
+        xin.extend(style)
+    mut h := sv_mm(wt.mat("{e}.cond_x_merge_linear.weight"), wt.vec("{e}.cond_x_merge_linear.bias"), xin, nt)
+    mut skips := List[List[float]]()
+    half := layers / 2
+    for l in 0..layers
+        p := "{e}.transformer.layers.{l}"
+        if l > half
+            s := skips.pop() else unreachable("skip stack")
+            mut cat := List[float]()
+            cat.reserve(2 * nt * hid)
+            for f in 0..nt
+                cat.extend(h[f * hid..(f + 1) * hid])
+                cat.extend(s[f * hid..(f + 1) * hid])
+            h = sv_mm(wt.mat("{p}.skip_in_linear.weight"), wt.vec("{p}.skip_in_linear.bias"), cat, nt)
+        a := self.ada_norm("{p}.attention_norm", self.ada("{p}.attention_norm", c), h, nt)
+        qkv := sv_mm(wt.mat("{p}.attention.wqkv.weight"), List[float](), a, nt)
+        qr := self.rope_all(qkv, nt, 3 * hid, 0)
+        kr := self.rope_all(qkv, nt, 3 * hid, hid)
+        mut o := List[float]()
+        if self.att16
+            ks, vs := sv_kv_f16(kr, qkv, nt, hid, 3 * hid, 2 * hid)
+            o = sv_attend_f16(qr, nt, ks, vs, nt, hid, SV_HEADS)
+        else
+            v := [qkv[f * 3 * hid + 2 * hid + c] for f in 0..nt for c in 0..hid]
+            o = sv_attend(qr, nt, sv_keys_h(kr, nt, hid, SV_HEADS), sv_values_t(v, nt, hid), nt, hid, SV_HEADS)
+        h = sv_add(h, sv_mm(wt.mat("{p}.attention.wo.weight"), List[float](), o, nt))
+        b := self.ada_norm("{p}.ffn_norm", self.ada("{p}.ffn_norm", c), h, nt)
+        g := sv_mm(wt.mat("{p}.feed_forward.w1.weight"), List[float](), b, nt)
+        u := sv_mm(wt.mat("{p}.feed_forward.w3.weight"), List[float](), b, nt)
+        gu := sv_swiglu(g, u)
+        h = sv_add(h, sv_mm(wt.mat("{p}.feed_forward.w2.weight"), List[float](), gu, nt))
+        if l < half
+            skips.push(h)
+    fin := self.ada_norm("{e}.transformer.norm", self.ada("{e}.transformer.norm", c), h, nt)
+    m := sv_silu(sv_mm(wt.mat("{e}.final_mlp.0.weight"), wt.vec("{e}.final_mlp.0.bias"), fin, nt))
+    sv_mm(wt.mat("{e}.final_mlp.2.weight"), wt.vec("{e}.final_mlp.2.bias"), m, nt)
+
+## The length regulator: content features (`ns` tokens of `hid`) to `nf` frames, with the pitch `f0` (one number a
+## pitch frame, `nf0` frames; empty for none) as coarse bins. Gives `nf` frames of `hid`.
+pub fn SvDit.regulate(self, s List[float], ns int, nf int, f0 List[float]) List[float]
+    p := "lr"
+    x := sv_mm(wt.mat("{p}.content_in_proj.weight"), wt.vec("{p}.content_in_proj.bias"), s, ns)
+    mut y := List[float]()
+    y.reserve(nf * hid)
+    for f in 0..nf
+        src := sv_nearest(f, ns, nf)
+        y.extend(x[src * hid..(src + 1) * hid])
+    if f0.is_empty()
+        m := wt.vec("{p}.f0_mask")
+        y = [sv_r(y[i] + m[i % hid]) for i in 0..y.len()]
+    else
+        emb := wt.vec("{p}.f0_embedding.weight")
+        bins := emb.len() / hid
+        nf0 := f0.len()
+        for f in 0..nf
+            q := sv_f0_coarse(f0[sv_nearest(f, nf0, nf)], bins)
+            for c in 0..hid
+                y[f * hid + c] = sv_r(y[f * hid + c] + emb[q * hid + c])
+    mut i := 0
+    while wt.has("{p}.model.{i}.weight") and wt.shape("{p}.model.{i}.weight").len() == 3 and wt.has("{p}.model.{i + 1}.weight")
+        y = sv_conv1d(wt.conv("{p}.model.{i}.weight"), wt.vec("{p}.model.{i}.bias"), y, nf, hid, 3, 1, 1)
+        y = sv_groupnorm1(y, nf, hid, wt.vec("{p}.model.{i + 1}.weight"), wt.vec("{p}.model.{i + 1}.bias"))
+        y = sv_mish(y)
+        i += 3
+    sv_mm(wt.mat("{p}.model.{i}.weight"), wt.vec("{p}.model.{i}.bias"), y, nf)
+
+## The source of output frame `f` of `n` for an input of `m` frames: PyTorch's nearest interpolation,
+## `floor(f * (m / n))` in single precision, at most `m - 1`.
+pub fn sv_nearest(f int, m int, n int) int
+    scale := sv_r(m.to_float() / n.to_float())
+    sv_r(f.to_float() * scale).floor().to_int().min(m - 1)
+
+## A pitch in Hz as a bin of `bins`: the reference's mel-scale quantizer between 50 and 1100 Hz (0 for unvoiced
+## frames maps to bin 1).
+pub fn sv_f0_coarse(f0 float, bins int) int
+    lo := 1127.0 * (1.0 + 50.0 / 700.0).ln()
+    hi := 1127.0 * (1.0 + 1100.0 / 700.0).ln()
+    mut m := sv_r(1127.0 * sv_r(sv_r(1.0 + sv_r(f0 / 700.0)).ln()))
+    a := (bins - 2).to_float() / (hi - lo)
+    b := lo * a - 1.0
+    if m > 0.0
+        m = sv_r(sv_r(m * sv_r(a)) - sv_r(b))
+    # torch.round: halves to even.
+    fl := m.floor()
+    d := m - fl
+    mut q := fl.to_int()
+    if d > 0.5 or (d == 0.5 and q % 2 != 0)
+        q += 1
+    if q < 1
+        return 1
+    if q >= bins
+        return 0
+    q
+
+## The flow-matching sampler: Euler steps from noise `z` (`nt` frames of `SV_MELS`) over `steps` steps from time 0 to
+## 1; the first `np` frames are the prompt (the reference's mels `prompt`, kept at zero in `x`); each step runs the
+## estimator with and without the conditions and mixes them by `cfg`. Gives the last `x`.
+pub fn SvDit.sample(mut self, z List[float], prompt List[float], np int, cond List[float], style List[float], steps int, cfg float, nt int) List[float]
+    mut x := z
+    mut px := [0.0 for _i in 0..nt * SV_MELS]
+    for i in 0..np * SV_MELS
+        px[i] = prompt[i]
+        x[i] = 0.0
+    zp := [0.0 for _i in 0..nt * SV_MELS]
+    zc := [0.0 for _i in 0..cond.len()]
+    zs := [0.0 for _i in 0..style.len()]
+    ts := [sv_r(i.to_float() / steps.to_float()) for i in 0..steps + 1]
+    mut t := ts[0]
+    for s in 1..steps + 1
+        dt := sv_r(ts[s] - ts[s - 1])
+        d1 := self.estimate(x, px, cond, style, t, nt)
+        d0 := self.estimate(x, zp, zc, zs, t, nt)
+        for i in 0..x.len()
+            d := sv_r(sv_r((1.0 + cfg) * d1[i]) - sv_r(cfg * d0[i]))
+            x[i] = sv_r(x[i] + sv_r(dt * d))
+        t = sv_r(t + dt)
+        if s < steps
+            for i in 0..np * SV_MELS
+                x[i] = 0.0
+    x

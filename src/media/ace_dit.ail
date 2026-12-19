@@ -1,0 +1,896 @@
+use std.env
+use std.fs
+use std.io
+use std.time
+use llm
+
+# The music model's diffusion transformer (lane ace-dit): a flow-matching
+# DiT that turns noise into 25 Hz audio latents (64 channels), conditioned on
+# the text and lyric states of the condition encoder (cross-attention) and on
+# context latents (128 channels: source latents and a mask), as acestep.cpp's
+# `dit.h`, `dit-graph.h` and `dit-sampler.h` run it. Each layer: AdaLN from the
+# timestep, self-attention (grouped heads, per-head RMSNorm, rotary positions,
+# a symmetric window on even layers), cross-attention, a SwiGLU MLP, gated
+# residuals. Patches of two frames go in and out. The sampler is Euler with the
+# last step predicting the clean latents, and classifier-free guidance by
+# APG (adaptive projected guidance) where the scale is above 1.
+
+## One timestep embedding: sinusoid (256) -> linear -> SiLU -> linear (the
+## embedding) -> SiLU -> linear (six modulation vectors).
+struct AditTemb
+    l1 llm.QLin
+    l2 llm.QLin
+    tp llm.QLin
+
+struct AditLayer
+    sa_norm List[float]
+    q llm.QLin
+    k llm.QLin
+    v llm.QLin
+    qn List[float]
+    kn List[float]
+    o llm.QLin
+    ca_norm List[float]
+    cq llm.QLin
+    ck llm.QLin
+    cv llm.QLin
+    cqn List[float]
+    ckn List[float]
+    co llm.QLin
+    mlp_norm List[float]
+    gate llm.QLin
+    up llm.QLin
+    down llm.QLin
+    ## The AdaLN table: six rows of `dim` (shift, scale, gate of the
+    ## attention; shift, scale, gate of the MLP).
+    sst List[float]
+    ## The symmetric window applies (even layers).
+    sliding bool
+
+pub struct AditModel
+    d bytes
+    bf List[float]
+    pub dim int
+    ffn int
+    nh int
+    nkv int
+    hd int
+    pub in_ch int
+    pub out_ch int
+    patch int
+    win int
+    theta float
+    eps float
+    pub enc_dim int
+    pub turbo bool
+    te AditTemb
+    tr AditTemb
+    ## proj_in: `dim` rows of `in_ch * patch` weights, input `j = p * in_ch + c`
+    ## (frame `p` of the patch, channel `c`).
+    pin List[List[float]]
+    pin_b List[float]
+    cond llm.QLin
+    layers List[AditLayer]
+    norm_out List[float]
+    out_ss List[float]
+    ## proj_out: `out_ch * patch` rows of `dim` weights, output `j = p * out_ch + c`.
+    pout List[List[float]]
+    pout_b List[float]
+    pub null_cond List[float]
+    ## The products of the layers' matrices on the GPU (`--gpu`), else none.
+    gpu AditGpu? = none
+
+fn adit_temb_load(d bytes, g llm.Gguf, p str, a8 bool) AditTemb ! Fail
+    AditTemb(
+        l1: llm.media_lin(d, g, "{p}.linear_1", a8)?,
+        l2: llm.media_lin(d, g, "{p}.linear_2", a8)?,
+        tp: llm.media_lin(d, g, "{p}.time_proj", a8)?,
+    )
+
+## The DiT of the GGUF file mapped in `d`, its matrices on the 8-bit mode's
+## prompt kernels where `act8`.
+pub fn adit_load(d bytes, g llm.Gguf, act8 bool) AditModel ! Fail
+    dim := llm.media_int(g, "acestep-dit.embedding_length")?
+    nl := llm.media_int(g, "acestep-dit.block_count")?
+    in_ch := llm.media_int(g, "acestep.in_channels")?
+    out_ch := llm.media_int(g, "acestep.audio_acoustic_hidden_dim")?
+    patch := llm.media_int(g, "acestep.patch_size")?
+    mut layers := List[AditLayer]()
+    for i in 0..nl
+        p := "decoder.layers.{i}"
+        layers.push(AditLayer(
+            sa_norm: llm.media_floats(d, g, "{p}.self_attn_norm.weight")?,
+            q: llm.media_lin(d, g, "{p}.self_attn.q_proj", act8)?,
+            k: llm.media_lin(d, g, "{p}.self_attn.k_proj", act8)?,
+            v: llm.media_lin(d, g, "{p}.self_attn.v_proj", act8)?,
+            qn: llm.media_floats(d, g, "{p}.self_attn.q_norm.weight")?,
+            kn: llm.media_floats(d, g, "{p}.self_attn.k_norm.weight")?,
+            o: llm.media_lin(d, g, "{p}.self_attn.o_proj", act8)?,
+            ca_norm: llm.media_floats(d, g, "{p}.cross_attn_norm.weight")?,
+            cq: llm.media_lin(d, g, "{p}.cross_attn.q_proj", act8)?,
+            ck: llm.media_lin(d, g, "{p}.cross_attn.k_proj", act8)?,
+            cv: llm.media_lin(d, g, "{p}.cross_attn.v_proj", act8)?,
+            cqn: llm.media_floats(d, g, "{p}.cross_attn.q_norm.weight")?,
+            ckn: llm.media_floats(d, g, "{p}.cross_attn.k_norm.weight")?,
+            co: llm.media_lin(d, g, "{p}.cross_attn.o_proj", act8)?,
+            mlp_norm: llm.media_floats(d, g, "{p}.mlp_norm.weight")?,
+            gate: llm.media_lin(d, g, "{p}.mlp.gate_proj", act8)?,
+            up: llm.media_lin(d, g, "{p}.mlp.up_proj", act8)?,
+            down: llm.media_lin(d, g, "{p}.mlp.down_proj", act8)?,
+            sst: llm.media_floats(d, g, "{p}.scale_shift_table")?,
+            sliding: i % 2 == 0,
+        ))
+    # proj_in: a Conv1d weight [dim, in_ch, patch]; proj_out: a ConvTranspose1d
+    # weight [dim, out_ch, patch] (file order, last index fastest).
+    wi := llm.media_floats(d, g, "decoder.proj_in.1.weight")?
+    pin := [
+        [wi[h * patch * in_ch + (j % in_ch) * patch + j / in_ch] for j in 0..in_ch * patch]
+        for h in 0..dim
+    ]
+    wo := llm.media_floats(d, g, "decoder.proj_out.1.weight")?
+    pout := [
+        [wo[h * patch * out_ch + (j % out_ch) * patch + j / out_ch] for h in 0..dim]
+        for j in 0..out_ch * patch
+    ]
+    cond := llm.media_lin(d, g, "decoder.condition_embedder", act8)?
+    turbo := if t := g.meta.get("acestep.is_turbo") then t.i != 0 else false
+    AditModel(
+        d: d,
+        bf: llm.f16_table(),
+        dim: dim,
+        ffn: llm.media_int(g, "acestep-dit.feed_forward_length")?,
+        nh: llm.media_int(g, "acestep-dit.attention.head_count")?,
+        nkv: llm.media_int(g, "acestep-dit.attention.head_count_kv")?,
+        hd: llm.media_int(g, "acestep-dit.attention.key_length")?,
+        in_ch: in_ch,
+        out_ch: out_ch,
+        patch: patch,
+        win: llm.media_int(g, "acestep.sliding_window")?,
+        theta: llm.media_float(g, "acestep-dit.rope.freq_base", 1000000.0),
+        eps: llm.media_float(g, "acestep-dit.attention.layer_norm_rms_epsilon", 0.000001),
+        enc_dim: cond.cols,
+        turbo: turbo,
+        te: adit_temb_load(d, g, "decoder.time_embed", act8)?,
+        tr: adit_temb_load(d, g, "decoder.time_embed_r", act8)?,
+        pin: pin,
+        pin_b: llm.media_floats(d, g, "decoder.proj_in.1.bias")?,
+        cond: cond,
+        layers: layers,
+        norm_out: llm.media_floats(d, g, "decoder.norm_out.weight")?,
+        out_ss: llm.media_floats(d, g, "decoder.scale_shift_table")?,
+        pout: pout,
+        pout_b: llm.media_floats(d, g, "decoder.proj_out.1.bias")?,
+        null_cond: if llm.media_has(g, "null_condition_emb") then llm.media_floats(
+            d,
+            g,
+            "null_condition_emb",
+        )? else [],
+    )
+
+fn adit_silu(x float) float
+    x / (1.0 + (-x).exp())
+
+## A timestep embedding of `t` (scaled by 1000), and its six modulation
+## vectors: (embedding, projection).
+fn adit_temb_of(m AditModel, te AditTemb, t float)(List[float], List[float])
+    half := 128
+    mut sin := List[float]()
+    mut cs := List[float]()
+    for i in 0..half
+        # ggml_timestep_embedding: freq = exp(-ln(10000) * i / half), in f32.
+        f := (-(10000.0).ln() * i.to_float() / half.to_float()).exp().to_f32().to_float()
+        a := (t * 1000.0).to_f32().to_float() * f
+        cs.push(a.cos())
+        sin.push(a.sin())
+    x := cs.concat(sin)
+    h := llm.media_mm(m.d, m.bf, te.l1, [x])[0]
+    e := llm.media_mm(m.d, m.bf, te.l2, [h.map(adit_silu)])[0]
+    p := llm.media_mm(m.d, m.bf, te.tp, [e.map(adit_silu)])[0]
+    (e, p)
+
+## `rms(x) * w * (1 + scale) + shift` for each token.
+fn adit_adaln(
+    xs List[List[float]],
+    w List[float],
+    eps float,
+    ada List[float],
+    shift int,
+    scale int,
+) List[List[float]]
+    n := w.len()
+    [adit_ada_one(adit_rmsn(xs[j], w, eps), ada, shift * n, scale * n) par for j in 0..xs.len()]
+
+fn adit_rmsn(x List[float], w List[float], eps float) List[float]
+    x.rms_norm(w, eps)
+
+fn adit_add_vec(x List[float], c List[float]) List[float]
+    [x[i] + c[i] for i in 0..x.len()]
+
+fn adit_ada_one(y List[float], ada List[float], so int, sc int) List[float]
+    [y[i] * (1.0 + ada[sc + i]) + ada[so + i] for i in 0..y.len()]
+
+## `x + y * ada[gate * n ..]` for each token.
+fn adit_gated_add(
+    xs List[List[float]],
+    ys List[List[float]],
+    ada List[float],
+    gate int,
+) List[List[float]]
+    n := xs[0].len()
+    g := gate * n
+    [[xs[t][i] + ys[t][i] * ada[g + i] for i in 0..n] par for t in 0..xs.len()]
+
+fn adit_add_rows(xs List[List[float]], ys List[List[float]]) List[List[float]]
+    [[xs[t][i] + ys[t][i] for i in 0..xs[t].len()] par for t in 0..xs.len()]
+
+## Each head of `hd` numbers of `x` RMS-normalized by `w`.
+## SiLU(`g`) times `u`, as a function so a `par for` over tokens runs on the
+## pool (a method call on a captured row reads as a change, conc.par.13).
+fn adit_swiglu(g List[float], u List[float]) List[float]
+    g.silu_mul(u, 0, g.len())
+
+fn adit_head_rms(x List[float], w List[float], hd int, eps float) List[float]
+    nh := x.len() / hd
+    mut out := List[float]()
+    out.reserve(x.len())
+    for h in 0..nh
+        out.extend(x[h * hd..(h + 1) * hd].rms_norm(w, eps))
+    out
+
+## The keys or values of kv head `g` of `xs` (`hd` numbers a head) in blocks
+## of 16 positions, half precision: keys position by position (`hd` numbers
+## each), values by feature (16 positions a row), as `attend_f16` reads them.
+fn adit_kv_blocks(xs List[List[float]], g int, hd int, by_feature bool) List[bytes]
+    n := xs.len()
+    nb := (n + 15) / 16
+    [adit_kv_block(xs, g, hd, j, by_feature) par for j in 0..nb]
+
+fn adit_kv_block(xs List[List[float]], g int, hd int, j int, by_feature bool) bytes
+    n := xs.len()
+    mut b := List[u8]()
+    b.reserve(32 * hd)
+    if by_feature
+        for i in 0..hd
+            for t in 0..16
+                p := 16 * j + t
+                b.push_f16_le(if p < n then xs[p][g * hd + i] else 0.0)
+    else
+        for t in 0..16
+            p := 16 * j + t
+            for i in 0..hd
+                b.push_f16_le(if p < n then xs[p][g * hd + i] else 0.0)
+    bytes.from_list(b)
+
+## The attention of every query token of `qs` (all heads) over the keys and
+## values `ks`, `vs` (kv heads in blocks, `adit_kv_blocks`), `n` positions; with
+## `win` above 0, query `s` sees positions within `win` of it.
+fn adit_attend_all(
+    qs List[List[float]],
+    ks List[List[bytes]],
+    vs List[List[bytes]],
+    n int,
+    nh int,
+    nkv int,
+    hd int,
+    win int,
+) List[List[float]]
+    rep := nh / nkv
+    scale := 1.0 / hd.to_float().sqrt()
+    nt := (qs.len() + ADIT_ATT_TILE - 1) / ADIT_ATT_TILE
+    tiles := [adit_attend_tile(qs, ks, vs, i * ADIT_ATT_TILE, n, nkv, rep, hd, win, scale) par for i in 0..nt]
+    mut out := List[List[float]]()
+    out.reserve(qs.len())
+    for t in tiles
+        out.extend(t)
+    out
+
+## Tokens of one MLP chunk (`adit_forward`): 512 x 6144 numbers a list.
+ADIT_MLP_CHUNK := 512
+
+## Query tokens a call of `attend_f16` takes at once: the rows share each block of keys and values widened once.
+ADIT_ATT_TILE := 32
+
+## The attention of tokens `s0..` (up to `ADIT_ATT_TILE`) of `qs`: one `attend_f16` call a kv head over all the tile's
+## rows (token by token, the heads of the group in each). A row reaches `n0 + r / grp - w` up to `n0 + r / grp`
+## (exclusive), so with `grp = rep` token `s0 + i` of a window `win` reaches `s0 + i - win` up to `s0 + i + win`
+## from `n0 = s0 + win + 1` and `w = 2 win + 1`; a tile whose last window passes the end runs token by token.
+fn adit_attend_tile(
+    qs List[List[float]],
+    ks List[List[bytes]],
+    vs List[List[bytes]],
+    s0 int,
+    n int,
+    nkv int,
+    rep int,
+    hd int,
+    win int,
+    scale float,
+) List[List[float]]
+    s1 := (s0 + ADIT_ATT_TILE).min(qs.len())
+    windowed := win > 0 and n > win
+    if windowed and s1 + win > n
+        return [adit_attend_one(qs[s], ks, vs, s, n, nkv, rep, hd, win, scale) for s in s0..s1]
+    tb := s1 - s0
+    gw := rep * hd
+    mut per := List[List[float]]()
+    for g in 0..nkv
+        mut q := List[float]()
+        q.reserve(tb * gw)
+        for s in s0..s1
+            q.extend(qs[s][g * gw..(g + 1) * gw])
+        mut o := List[float]()
+        o.reserve(tb * gw)
+        if windowed
+            o.attend_f16(q, 0, tb * rep, hd, s0 + win + 1, rep, 2 * win + 1, ks[g], 0, 2 * hd, vs[g], 0, scale, 0.0)
+        else
+            o.attend_f16(q, 0, tb * rep, hd, n, tb * rep, 0, ks[g], 0, 2 * hd, vs[g], 0, scale, 0.0)
+        per.push(o)
+    mut out := List[List[float]]()
+    for i in 0..tb
+        mut row := List[float]()
+        row.reserve(nkv * gw)
+        for g in 0..nkv
+            row.extend(per[g][i * gw..(i + 1) * gw])
+        out.push(row)
+    out
+
+fn adit_attend_one(
+    q List[float],
+    ks List[List[bytes]],
+    vs List[List[bytes]],
+    s int,
+    n int,
+    nkv int,
+    rep int,
+    hd int,
+    win int,
+    scale float,
+) List[float]
+    lo := if win > 0 and n > win then (s - win).max(0) else 0
+    hi := if win > 0 and n > win then (s + win + 1).min(n) else n
+    mut out := List[float]()
+    out.reserve(nkv * rep * hd)
+    for g in 0..nkv
+        out.attend_f16(
+            q,
+            g * rep * hd,
+            rep,
+            hd,
+            hi,
+            rep,
+            if lo > 0 then hi - lo else 0,
+            ks[g],
+            0,
+            2 * hd,
+            vs[g],
+            0,
+            scale,
+            0.0,
+        )
+    out
+
+## The rotation of position `p`: (cos, sin) for each of the `hd / 2` pairs.
+fn adit_rope_cs(p int, hd int, theta float)(List[float], List[float])
+    half := hd / 2
+    mut c := List[float]()
+    mut s := List[float]()
+    for i in 0..half
+        # ggml's rope: theta_i = p * base^(-2i/hd), in f32 steps.
+        f := theta.pow(-2.0 * i.to_float() / hd.to_float()).to_f32().to_float()
+        a := (p.to_float() * f).to_f32().to_float()
+        c.push(a.cos())
+        s.push(a.sin())
+    (c, s)
+
+## Per-step state that does not change across steps: the rotations, and the
+## cross-attention keys and values of each layer (the encoder states are
+## fixed for a run).
+struct AditRun
+    cos List[List[float]]
+    sin List[List[float]]
+    ## Per layer, per kv head: key blocks and value blocks of the encoder states.
+    cks List[List[List[bytes]]]
+    cvs List[List[List[bytes]]]
+    ## Per layer, the cross-attention's constant output where the encoder
+    ## states are all one row; else empty.
+    cst List[List[float]]
+    enc_n int
+
+fn adit_prepare(m AditModel, enc List[List[float]], s int) AditRun
+    rc := [adit_rope_cs(p, m.hd, m.theta) par for p in 0..s]
+    # Encoder states that are all one row (the null condition of guidance):
+    # every key scores alike, so each head's output is that row's value and
+    # the cross-attention adds one constant row a layer.
+    same := enc.all(|x| x == enc[0])
+    e := llm.media_mm(m.d, m.bf, m.cond, if same then [enc[0]] else enc)
+    mut cks := List[List[List[bytes]]]()
+    mut cvs := List[List[List[bytes]]]()
+    mut cst := List[List[float]]()
+    rep := m.nh / m.nkv
+    for l in m.layers
+        if same
+            v := llm.media_mm(m.d, m.bf, l.cv, e)[0]
+            heads := [v[(h / rep) * m.hd + i] for h in 0..m.nh for i in 0..m.hd]
+            cst.push(llm.media_mm(m.d, m.bf, l.co, [heads])[0])
+            continue
+        kv := adit_mms(m, [l.ck, l.cv], e)
+        kn := [adit_head_rms(k, l.ckn, m.hd, m.eps) par for k in kv[0]]
+        cks.push([adit_kv_blocks(kn, g, m.hd, false) for g in 0..m.nkv])
+        cvs.push([adit_kv_blocks(kv[1], g, m.hd, true) for g in 0..m.nkv])
+    AditRun(cos: [c.0 for c in rc], sin: [c.1 for c in rc], cks: cks, cvs: cvs, cst: cst, enc_n: enc.len())
+
+## The velocity the DiT predicts for the latent frames `xin` (`in_ch` numbers
+## a frame: context then noisy latents) at timestep `t`: `out_ch` numbers a frame.
+## `q` times each of `xs`: on the GPU where `m` has one (the CPU if it fails).
+fn adit_mm(m AditModel, q llm.QLin, xs List[List[float]]) List[List[float]]
+    adit_mms(m, [q], xs)[0]
+
+## Each of `qs` times each of `xs` (`llm.media_mms`), on the GPU where `m` has one.
+fn adit_mms(m AditModel, qs List[llm.QLin], xs List[List[float]]) List[List[List[float]]]
+    if g := m.gpu
+        r := adit_gpu_mms(g, qs, xs) else err
+            io.eprint("[ace-dit] GPU product failed, on the CPU: {err.msg}")
+            return llm.media_mms(m.d, m.bf, qs, xs)
+        return r
+    llm.media_mms(m.d, m.bf, qs, xs)
+
+## One layer's self-attention block on `h`, the new `h`. A function of its
+## own, so its intermediate lists are dropped when it returns (3 min songs).
+fn adit_sa(m AditModel, r AditRun, l AditLayer, h List[List[float]], ada List[float], mut pf List[int], mut tk int) List[List[float]]
+    s := h.len()
+    qs, ks, vs := adit_sa_qkv(m, r, l, h, ada, mut pf, mut tk)
+    att := adit_attend_all(qs, ks, vs, s, m.nh, m.nkv, m.hd, if l.sliding then m.win else 0)
+    adit_mark(mut pf, 4, mut tk)
+    out := adit_gated_add(h, adit_mm(m, l.o, att), ada, 2)
+    adit_mark(mut pf, 5, mut tk)
+    out
+
+## The self-attention's queries (normed, rotated) and its keys and values in
+## half-precision blocks a kv head, from `h`; the products' lists are dropped
+## on return.
+fn adit_sa_qkv(
+    m AditModel,
+    r AditRun,
+    l AditLayer,
+    h List[List[float]],
+    ada List[float],
+    mut pf List[int],
+    mut tk int,
+)(List[List[float]], List[List[bytes]], List[List[bytes]])
+    s := h.len()
+    na := adit_adaln(h, l.sa_norm, m.eps, ada, 0, 1)
+    adit_mark(mut pf, 1, mut tk)
+    qkv := adit_mms(m, [l.q, l.k, l.v], na)
+    adit_mark(mut pf, 2, mut tk)
+    qs := [
+        adit_rope_heads(adit_head_rms(qkv[0][j], l.qn, m.hd, m.eps), r, j, m.nh, m.hd) par
+        for j in 0..s
+    ]
+    kr := [
+        adit_rope_heads(adit_head_rms(qkv[1][j], l.kn, m.hd, m.eps), r, j, m.nkv, m.hd) par
+        for j in 0..s
+    ]
+    ks := [adit_kv_blocks(kr, g, m.hd, false) for g in 0..m.nkv]
+    vs := [adit_kv_blocks(qkv[2], g, m.hd, true) for g in 0..m.nkv]
+    adit_mark(mut pf, 3, mut tk)
+    (qs, ks, vs)
+
+## One layer's cross-attention block (no gate) on `h`, the new `h`.
+fn adit_ca(m AditModel, r AditRun, l AditLayer, li int, h List[List[float]], mut pf List[int], mut tk int) List[List[float]]
+    s := h.len()
+    if r.cst.len() > 0
+        c := r.cst[li]
+        out := [adit_add_vec(h[j], c) par for j in 0..s]
+        adit_mark(mut pf, 8, mut tk)
+        return out
+    else
+        nc := [adit_rmsn(h[j], l.ca_norm, m.eps) par for j in 0..s]
+        cq := adit_mm(m, l.cq, nc)
+        cqs := [adit_head_rms(cq[j], l.cqn, m.hd, m.eps) par for j in 0..s]
+        adit_mark(mut pf, 6, mut tk)
+        ca := adit_attend_all(cqs, r.cks[li], r.cvs[li], r.enc_n, m.nh, m.nkv, m.hd, 0)
+        adit_mark(mut pf, 7, mut tk)
+        out := adit_add_rows(h, adit_mm(m, l.co, ca))
+        adit_mark(mut pf, 8, mut tk)
+        return out
+
+## One layer's MLP block on `h`, the new `h`.
+fn adit_mlp(m AditModel, l AditLayer, h List[List[float]], ada List[float], mut pf List[int], mut tk int) List[List[float]]
+    s := h.len()
+    nm := adit_adaln(h, l.mlp_norm, m.eps, ada, 3, 4)
+    adit_mark(mut pf, 1, mut tk)
+    # In chunks of tokens, so the 3 x `ffn` wide lists of only one chunk
+    # live at a time (each token's numbers are those of the whole block).
+    mut dn := List[List[float]]()
+    dn.reserve(s)
+    mut c0 := 0
+    while c0 < s
+        c1 := s.min(c0 + ADIT_MLP_CHUNK)
+        gu := adit_mms(m, [l.gate, l.up], nm[c0..c1])
+        adit_mark(mut pf, 9, mut tk)
+        g0 := gu[0]
+        g1 := gu[1]
+        f := [adit_swiglu(g0[j], g1[j]) par for j in 0..c1 - c0]
+        adit_mark(mut pf, 10, mut tk)
+        dn.extend(adit_mm(m, l.down, f))
+        adit_mark(mut pf, 11, mut tk)
+        c0 = c1
+    adit_gated_add(h, dn, ada, 5)
+
+pub fn adit_forward(m AditModel, r AditRun, xin List[List[float]], t float, mut pf List[int]) List[List[float]]
+    mut tk := time.mono_ns()
+    nf := xin.len()
+    s := nf / m.patch
+    et, pt := adit_temb_of(m, m.te, t)
+    er, pr := adit_temb_of(m, m.tr, 0.0)
+    temb := [et[i] + er[i] for i in 0..m.dim]
+    tproj := [pt[i] + pr[i] for i in 0..pt.len()]
+    # proj_in over patches of frames.
+    mut h := [adit_patch_in(m, xin, j) par for j in 0..s]
+    adit_mark(mut pf, 0, mut tk)
+    for li in 0..m.layers.len()
+        l := m.layers[li]
+        ada := [l.sst[i] + tproj[i] for i in 0..6 * m.dim]
+        h = adit_sa(m, r, l, h, ada, mut pf, mut tk)
+        h = adit_ca(m, r, l, li, h, mut pf, mut tk)
+        h = adit_mlp(m, l, h, ada, mut pf, mut tk)
+    # Output: AdaLN from the embedding, then proj_out back to frames.
+    oss := [m.out_ss[i] + temb[i % m.dim] for i in 0..2 * m.dim]
+    no := adit_adaln(h, m.norm_out, m.eps, oss, 0, 1)
+    outs := [adit_patch_out(m, no[j]) par for j in 0..s]
+    mut frames := List[List[float]]()
+    for j in 0..s
+        for p in 0..m.patch
+            frames.push(outs[j][p * m.out_ch..(p + 1) * m.out_ch])
+            adit_mark(mut pf, 0, mut tk)
+    frames
+
+## Where a forward pass spends its time (`AIL_ACE_PROF=1`), by `ADIT_PROF_NAMES`.
+fn adit_mark(mut pf List[int], k int, mut t0 int)
+    now := time.mono_ns()
+    pf[k] += now - t0
+    t0 = now
+
+ADIT_PROF_NAMES := ["io", "norm", "qkv", "qk+kv", "attn", "o", "cq", "xattn", "co", "gate+up", "silu", "down"]
+
+fn adit_patch_in(m AditModel, xin List[List[float]], j int) List[float]
+    mut x := List[float]()
+    for p in 0..m.patch
+        x.extend(xin[j * m.patch + p])
+    [m.pin[h].dot(x) + m.pin_b[h] for h in 0..m.dim]
+
+fn adit_patch_out(m AditModel, x List[float]) List[float]
+    [m.pout[k].dot(x) + m.pout_b[k % m.out_ch] for k in 0..m.out_ch * m.patch]
+
+fn adit_rope_heads(x List[float], r AditRun, p int, nh int, hd int) List[float]
+    mut v := x
+    v.rope(nh, hd, r.cos[p], r.sin[p])
+    v
+
+## acestep.cpp's schedule: `t_i = shift * t / (1 + (shift - 1) * t)` with
+## `t = 1 - i / steps`, in single precision.
+pub fn adit_schedule(steps int, shift float) List[float]
+    sh := shift.to_f32()
+    one := (1.0).to_f32()
+    [adit_f32_sched(sh, one - i.to_f32() / steps.to_f32(), one).to_float() for i in 0..steps]
+
+fn adit_f32_sched(sh f32, t f32, one f32) f32
+    sh * t / (one + (sh - one) * t)
+
+## APG's momentum buffer: the running average of `cond - uncond`.
+pub struct AditApg
+    avg List[float]
+    started bool
+
+pub fn AditApg.new() AditApg
+    AditApg(avg: [], started: false)
+
+## Adaptive projected guidance (acestep.cpp's `apg_forward`, ACE-Step's
+## `apg_guidance.py`): momentum -0.75, per-channel norm clipped at 2.5, the
+## part of the difference orthogonal to the conditional prediction scaled by
+## `scale - 1`. Frames `nf` of `oc` channels, frame-major; in double precision.
+pub fn adit_apg(cond List[float], unc List[float], scale float, mut buf AditApg, oc int) List[float]
+    n := cond.len()
+    nf := n / oc
+    mut diff := [cond[i] - unc[i] for i in 0..n]
+    if buf.started
+        diff = [diff[i] + (-0.75) * buf.avg[i] for i in 0..n]
+    buf.avg = diff
+    buf.started = true
+    for c in 0..oc
+        mut n2 := 0.0
+        for t in 0..nf
+            n2 += diff[t * oc + c] * diff[t * oc + c]
+        nrm := n2.max(0.0).sqrt()
+        k := if nrm > 1e-60 then (2.5 / nrm).min(1.0) else 1.0
+        if k < 1.0
+            for t in 0..nf
+                diff[t * oc + c] = diff[t * oc + c] * k
+    mut out := [0.0 for _ in 0..n]
+    for c in 0..oc
+        mut n2 := 0.0
+        for t in 0..nf
+            n2 += cond[t * oc + c] * cond[t * oc + c]
+        inv := if n2 > 1e-60 then 1.0 / n2.sqrt() else 0.0
+        mut dot := 0.0
+        for t in 0..nf
+            dot += diff[t * oc + c] * (cond[t * oc + c] * inv)
+        for t in 0..nf
+            i := t * oc + c
+            par_i := dot * (cond[i] * inv)
+            out[i] = (cond[i] + (scale - 1.0) * (diff[i] - par_i)).to_f32().to_float()
+    out
+
+## What a run of the sampler hands back: the latents after each step (the
+## last one the predicted clean latents), and the velocities.
+pub struct AditTrace
+    pub xs List[List[float]]
+    pub vs List[List[float]]
+
+## The flow-matching sampler: `noise` (frames of `out_ch`), `ctx` (frames of
+## `in_ch - out_ch`), the encoder states `enc` (`enc_dim` a token), the
+## schedule, and the guidance scale (APG above 1, with the null condition).
+## Cover mode's switch (acestep.cpp `context_switch`, `enc_switch`,
+## `cover_steps`): from step `step` on, the conditional pass takes the context
+## `ctx` (frames of 128) and, where `enc` is not empty, the encoder states
+## `enc`; the unconditional pass keeps the null condition and takes the same
+## context.
+pub struct AditSwitch
+    pub ctx List[List[float]]
+    pub enc List[List[float]]
+    pub step int
+
+## The flow sampler from `noise` (frames of `out_ch`) with the context `ctx`
+## (frames of `in_ch - out_ch`) and the encoder states `enc` (rows of
+## `enc_dim`) over the timesteps `sched` (`adit_schedule`): Euler steps, with
+## APG guidance over a null-condition pass where `guidance` is above 1, and
+## cover mode's switch where `sw` is given. Repaint and lego regions, the
+## cover noise blend and the latent splice are the caller's (context, noise,
+## a shorter schedule), as in acestep.cpp's pipeline.
+pub fn adit_generate(
+    m AditModel,
+    noise List[List[float]],
+    ctx0 List[List[float]],
+    enc List[List[float]],
+    sched List[float],
+    guidance float,
+    sw AditSwitch?,
+    verbose bool,
+) AditTrace
+    nf := noise.len()
+    s := nf / m.patch
+    cfg := guidance > 1.0 and not m.null_cond.is_empty()
+    mut ctx := ctx0
+    mut r := adit_prepare(m, enc, s)
+    mut switched := false
+    ru := if cfg then adit_prepare(m, [m.null_cond for _ in 0..enc.len()], s) else r
+    mut xt := noise.flatten()
+    mut buf := AditApg.new()
+    mut tr := AditTrace(xs: [], vs: [])
+    mut pf := [0 for _ in 0..ADIT_PROF_NAMES.len()]
+    prof := (env.get("AIL_ACE_PROF") else "") == "1"
+    oc := m.out_ch
+    for st in 0..sched.len()
+        t0 := time.mono_ns()
+        tc := sched[st]
+        if c := sw
+            if not switched and st >= c.step
+                switched = true
+                ctx = c.ctx
+                if not c.enc.is_empty()
+                    r = adit_prepare(m, c.enc, s)
+                if verbose
+                    io.eprint("[DiT] Cover: switched to non-cover context at step {st}/{sched.len()}")
+        xin := [ctx[f].concat(xt[f * oc..(f + 1) * oc]) for f in 0..nf]
+        mut v := adit_forward(m, r, xin, tc, mut pf).flatten()
+        if cfg
+            vu := adit_forward(m, ru, xin, tc, mut pf).flatten()
+            v = adit_apg(v, vu, guidance, mut buf, oc)
+        if st == sched.len() - 1
+            xt = [adit_f32r(xt[i] - adit_f32r(v[i] * tc)) for i in 0..xt.len()]
+        else
+            dt := adit_f32r(tc - sched[st + 1])
+            xt = [adit_f32r(xt[i] - adit_f32r(v[i] * dt)) for i in 0..xt.len()]
+        tr.vs.push(v)
+        tr.xs.push(xt)
+        if verbose
+            io.eprint("[DiT] Step {st + 1}/{sched.len()} t={tc:.3} ({time.since_ms(t0)} ms)")
+        if prof
+            parts := ["{ADIT_PROF_NAMES[k]} {pf[k] / 1000000}" for k in 0..pf.len()].join(", ")
+            io.eprint("[ace-dit]   {parts} ms")
+            pf = [0 for _ in 0..ADIT_PROF_NAMES.len()]
+    tr
+
+fn adit_f32r(x float) float
+    x.to_f32().to_float()
+
+# Philox4x32-10 normals, as acestep.cpp's `adit_philox.h` makes the initial
+# noise (torch.randn on CUDA, rounded to bfloat16).
+
+ADIT_M32 := 4294967295
+
+## The high and low 32 bits of `a * b` (both below 2^32).
+fn adit_mulhilo(a int, b int)(int, int)
+    p0 := a * (b & 65535)
+    p1 := a * (b >> 16)
+    lo := p0 + ((p1 & 65535) << 16)
+    (((p1 >> 16) + (lo >> 32)) & ADIT_M32, lo & ADIT_M32)
+
+fn adit_philox(x0 int, x1 int, x2 int, x3 int, seed int)(int, int, int, int)
+    mut k0 := seed & ADIT_M32
+    mut k1 := (seed >> 32) & ADIT_M32
+    mut a := x0
+    mut b := x1
+    mut c := x2
+    mut e := x3
+    for i in 0..10
+        if i > 0
+            k0 = (k0 + 2654435769) & ADIT_M32
+            k1 = (k1 + 3144134277) & ADIT_M32
+        hi0, lo0 := adit_mulhilo(3528531795, a)
+        hi1, lo1 := adit_mulhilo(3449720151, c)
+        na := (hi1 ^ b) ^ k0
+        nc := (hi0 ^ e) ^ k1
+        a = na
+        b = lo1
+        c = nc
+        e = lo0
+    (a, b, c, e)
+
+## The first normal of Philox draw `k` for `seed` (Box-Muller in single
+## precision), rounded to bfloat16.
+fn adit_philox_normal(seed int, k int) float
+    x, y, _z, _w := adit_philox(0, 0, k & ADIT_M32, (k >> 32) & ADIT_M32, seed)
+    inv := (2.3283064365386963e-10).to_f32()
+    inv2pi := (1.4629180792671596e-09).to_f32()
+    half := (0.5).to_f32()
+    u := x.to_f32() * inv + inv * half
+    v := y.to_f32() * inv2pi + inv2pi * half
+    lg := u.to_float().ln().to_f32()
+    sq := ((-2.0).to_f32() * lg).to_float().sqrt().to_f32()
+    n0 := sq * v.to_float().sin().to_f32()
+    adit_bf16_round(n0.to_float())
+
+## `x` rounded to the nearest bfloat16, ties to even, as a float.
+fn adit_bf16_round(x float) float
+    mut l := List[u8]()
+    l.push_f32_le(x)
+    mut bits := l.u32_le(0)
+    bits = (bits + 32767 + ((bits >> 16) & 1)) & 4294901760
+    mut o := List[u8]()
+    o.push_u32_le(bits & ADIT_M32)
+    o.f32_le(0)
+
+## acestep.cpp's initial noise: `n` normals of Philox for `seed`.
+pub fn adit_philox_noise(seed int, n int) List[float]
+    [adit_philox_normal(seed, k) par for k in 0..n]
+
+# The dump format of acestep.cpp's `debug.h`: an i32 count of dimensions,
+# the i32 dimensions, then the f32 numbers.
+
+## The rows of a dumped 2-D tensor (rows of the last dimension).
+pub fn adit_read_dump(p str) List[List[float]] ! Fail
+    b := fs.read_bytes(p) else return Fail(msg: "cannot read {p}")
+    nd := b.i32_le(0)
+    if nd < 1 or nd > 2
+        return Fail(msg: "{p}: {nd} dimensions")
+    rows := if nd == 2 then b.i32_le(4) else 1
+    cols := b.i32_le(4 * nd)
+    at := 4 + 4 * nd
+    all := b.f32s_le(at, rows * cols)
+    [[all[r * cols + c].to_float() for c in 0..cols] for r in 0..rows]
+
+pub fn adit_write_dump(p str, rows int, cols int, xs List[float]) ! Fail
+    mut b := List[u8]()
+    b.push_i32_le(2)
+    b.push_i32_le(rows)
+    b.push_i32_le(cols)
+    b.push_f32s_le(xs.map(|x| x.to_f32()))
+    fs.write_bytes(p, bytes.from_list(b)) else return Fail(msg: "cannot write {p}")
+
+## `ail-llm ace-dit MODEL.gguf DUMPDIR OUTDIR [--steps N] [--shift S]
+## [--guidance G] [--seed N] [--exact]`: the DiT from acestep.cpp's dumped
+## inputs (`enc_hidden.bin`, `context.bin`, and `noise.bin` unless `--seed`),
+## each step's latents written to OUTDIR as `dit_stepI_xt.bin` and the
+## result as `dit_x0.bin`.
+pub fn ace_dit_run(args List[str]) ! Fail
+    if args.len() < 4
+        return Fail(msg: "ace-dit takes MODEL.gguf DUMPDIR OUTDIR [--steps N] [--shift S] [--guidance G] [--seed N] [--exact] [--gpu] [--noise-only]")
+    path := args[1]
+    dir := args[2]
+    out := args[3]
+    mut steps := 0
+    mut shift := 0.0
+    mut guidance := 1.0
+    mut seed := -1
+    mut act8 := true
+    mut noise_only := false
+    mut use_gpu := false
+    mut cover_steps := -1
+    mut i := 4
+    while i < args.len()
+        f := args[i]
+        if f == "--exact"
+            act8 = false
+            i += 1
+            continue
+        if f == "--gpu"
+            use_gpu = true
+            i += 1
+            continue
+        if f == "--noise-only"
+            noise_only = true
+            i += 1
+            continue
+        if i + 1 >= args.len()
+            return Fail(msg: "ace-dit: {f} needs a value")
+        v := args[i + 1]
+        bad := Fail(msg: "ace-dit: bad value {v} for {f}")
+        if f == "--steps"
+            steps = v.to_int() else return bad
+        elif f == "--shift"
+            shift = v.to_float() else return bad
+        elif f == "--guidance"
+            guidance = v.to_float() else return bad
+        elif f == "--seed"
+            seed = v.to_int() else return bad
+        elif f == "--cover-steps"
+            cover_steps = v.to_int() else return bad
+        else
+            return Fail(msg: "ace-dit: unknown option {f}")
+        i += 2
+    t0 := time.mono_ns()
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := llm.read_gguf(d)?
+    mut m := adit_load(d, g, act8)?
+    if use_gpu
+        m.gpu = adit_gpu_open(d, [q for l in m.layers for q in [l.q, l.k, l.v, l.o, l.cq, l.ck, l.cv, l.co, l.gate, l.up, l.down]])?
+    if steps <= 0
+        steps = if m.turbo then 8 else 50
+    if shift <= 0.0
+        shift = if m.turbo then 3.0 else 1.0
+    io.eprint("[ace-dit] load {time.since_ms(t0)} ms: {m.layers.len()} layers, {m.dim} wide, turbo {m.turbo}")
+    enc := adit_read_dump("{dir}/enc_hidden.bin")?
+    ctx := adit_read_dump("{dir}/context.bin")?
+    nf := ctx.len()
+    noise := if seed >= 0 then adit_chunk(
+        adit_philox_noise(seed, nf * m.out_ch),
+        m.out_ch,
+    ) else adit_read_dump("{dir}/noise.bin")?
+    if noise_only
+        if not fs.exists(out)
+            fs.make_dir(out) else return Fail(msg: "cannot make {out}")
+        adit_write_dump("{out}/noise.bin", nf, m.out_ch, noise.flatten())?
+        return
+    sched := adit_schedule(steps, shift)
+    t1 := time.mono_ns()
+    mut sw := none
+    if cover_steps >= 0
+        csw := adit_read_dump("{dir}/context_switch.bin")?
+        esw := if fs.exists("{dir}/enc_switch.bin") then adit_read_dump("{dir}/enc_switch.bin")? else List[List[float]]()
+        sw = AditSwitch(ctx: csw, enc: esw, step: cover_steps)
+    tr := adit_generate(m, noise, ctx, enc, sched, guidance, sw, true)
+    ms := time.since_ms(t1)
+    io.eprint("[ace-dit] {nf} frames, {enc.len()} encoder states, {steps} steps, guidance {guidance}: {ms} ms")
+    if not fs.exists(out)
+        fs.make_dir(out) else return Fail(msg: "cannot make {out}")
+    for st in 0..tr.xs.len()
+        name := if st == tr.xs.len() - 1 then "dit_x0" else "dit_step{st}_xt"
+        adit_write_dump("{out}/{name}.bin", nf, m.out_ch, tr.xs[st])?
+        adit_write_dump("{out}/dit_step{st}_vt.bin", nf, m.out_ch, tr.vs[st])?
+    if seed >= 0
+        adit_write_dump("{out}/noise.bin", nf, m.out_ch, noise.flatten())?
+
+fn adit_chunk(xs List[float], n int) List[List[float]]
+    [xs[i * n..(i + 1) * n] for i in 0..xs.len() / n]
+
+@test fn adit_mulhilo_splits_products()
+    hi, lo := adit_mulhilo(4294967295, 4294967295)
+    # (2^32 - 1)^2 = 2^64 - 2^33 + 1
+    assert_eq(hi, 4294967294)
+    assert_eq(lo, 1)
+
+@test fn adit_schedule_turbo()
+    s := adit_schedule(8, 3.0)
+    assert_eq(s[0], 1.0)
+    assert(s[7] > 0.29 and s[7] < 0.31)

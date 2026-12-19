@@ -1,0 +1,308 @@
+use std.env
+use std.time
+
+## The voice converter (`ail-llm seedvc`): content features of the source, the reference's mels, speaker vector and
+## pitch, the length regulator, the flow-matching diffusion transformer and the vocoder.
+
+## `ail-llm seedvc check WEIGHTS DUMPDIR`: each stage against the reference's dumps (raw singles named by stage).
+pub fn seedvc_cmd(args List[str]) ! Fail
+    if args.len() >= 4 and args[1] == "check"
+        return sv_check(args[2], args[3])
+    if args.len() >= 4 and args[1] == "content"
+        return sv_check_content(args[2], args[3])
+    if args.len() >= 4 and args[1] == "spk"
+        return sv_check_spk(args[2], args[3])
+    if args.len() >= 4 and args[1] == "pitch"
+        return sv_check_pitch(args[2], args[3])
+    if args.len() >= 5 and args[1] == "front"
+        return sv_check_front(args[2], args[3], args[4])
+    if args.len() >= 6 and args[1] == "convert"
+        return sv_convert_cmd(args)
+    if args.len() >= 4 and args[1] == "run"
+        return sv_run_jobs(args[2], args[3])
+    if args.len() >= 4 and args[1] == "voc"
+        return sv_check_voc(args[2], args[3])
+    if args.len() >= 3 and args[1] == "prof"
+        return sv_prof(args[2], if args.len() > 3 then args[3].to_int() else 1722 else 1722)
+    Fail(msg: "usage: ail-llm seedvc check WEIGHTS.safetensors DUMPDIR")
+
+## A dump `[1][rows][cols]` (channel-major, PyTorch's `[B, C, T]`) as `cols` frames of `rows`.
+fn sv_dump_ct(dir str, name str, rows int) List[float] ! Fail
+    xs := sv_read_f32(path.join(dir, "{name}.f32"))?
+    sv_transpose(xs, rows, xs.len() / rows)
+
+fn sv_dump(dir str, name str) List[float] ! Fail
+    sv_read_f32(path.join(dir, "{name}.f32"))?
+
+fn sv_report(name str, got List[float], want List[float])
+    mx, snr := sv_compare(got, want)
+    print("{name}: {got.len()} vs {want.len()} numbers, max abs err {mx:e}, SNR {snr:.1} dB")
+
+fn sv_check(weights str, dir str) ! Fail
+    wt := sv_open(weights)?
+    mut dit := sv_dit(wt)
+    print("dit: {dit.layers} layers, hidden {dit.hid}, style {dit.style}")
+    text := fs.read_text(path.join(dir, "meta.json")) else return Fail(msg: "no meta.json in {dir}")
+    meta := parse_json(text) else return Fail(msg: "meta.json")
+    steps := (meta.num("steps") else 30.0).to_int()
+    cfg := meta.num("cfg") else 0.7
+    hid := dit.hid
+    s_alt := sv_dump(dir, "S_alt")?
+    s_ori := sv_dump(dir, "S_ori")?
+    mel := sv_dump_ct(dir, "mel", SV_MELS)?
+    mel2 := sv_dump_ct(dir, "mel2", SV_MELS)?
+    nf := mel.len() / SV_MELS
+    np := mel2.len() / SV_MELS
+    f0s := sv_dump(dir, "F0_shift")?
+    f0o := sv_dump(dir, "F0_ori")?
+    mut t0 := time.mono_ns()
+    cond := dit.regulate(s_alt, s_alt.len() / hid, nf, f0s)
+    pcond := dit.regulate(s_ori, s_ori.len() / hid, np, f0o)
+    print("regulator: {time.since_ms(t0)} ms")
+    sv_report("cond", cond, sv_dump(dir, "cond")?)
+    sv_report("pcond", pcond, sv_dump(dir, "pcond")?)
+    # From here on the reference's own inputs, so each stage is checked alone.
+    rc := sv_dump(dir, "cond")?
+    rp := sv_dump(dir, "pcond")?
+    mut cat := rp
+    cat.extend(rc)
+    nt := np + nf
+    style := sv_dump(dir, "style2")?
+    z := sv_dump_ct(dir, "z", SV_MELS)?
+    mut x := z
+    mut px := [0.0 for _i in 0..nt * SV_MELS]
+    for i in 0..np * SV_MELS
+        px[i] = mel2[i]
+        x[i] = 0.0
+    t0 = time.mono_ns()
+    d1 := dit.estimate(x, px, cat, style, 0.0, nt)
+    print("one estimator pass, {nt} frames: {time.since_ms(t0)} ms")
+    d1r := sv_dump(dir, "dphi1")?
+    sv_report("velocity, first pass", d1, sv_transpose(d1r[0..nt * SV_MELS], SV_MELS, nt))
+    if (env.get("SV_ONLY_ONE") else "") != ""
+        return
+    t0 = time.mono_ns()
+    xs := dit.sample(z, mel2, np, cat, style, steps, cfg, nt)
+    print("sampler, {steps} steps: {time.since_ms(t0)} ms")
+    sv_report("mels after {steps} steps", xs, sv_dump_ct(dir, "x{steps}", SV_MELS)?)
+
+## `ail-llm seedvc prof WEIGHTS [FRAMES]`: the time of each piece of one transformer layer at `FRAMES` frames.
+fn sv_prof(weights str, nt int) ! Fail
+    wt := sv_open(weights)?
+    mut dit := sv_dit(wt)
+    hid := dit.hid
+    p := "dit.estimator.transformer.layers.0"
+    xs := [((i * 37) % 101).to_float() * 0.01 - 0.5 for i in 0..nt * hid]
+    mut t0 := time.mono_ns()
+    c := dit.time_embed("t_embedder", 0.5)
+    a := dit.ada_norm("{p}.attention_norm", dit.ada("{p}.attention_norm", c), xs, nt)
+    print("ada_norm: {(time.mono_ns() - t0) / 1000000} ms")
+    t0 = time.mono_ns()
+    qkv := sv_mm(wt.mat("{p}.attention.wqkv.weight"), List[float](), a, nt)
+    print("qkv {hid}->{3 * hid}: {(time.mono_ns() - t0) / 1000000} ms")
+    t0 = time.mono_ns()
+    dit.ropes(nt)
+    q := dit.rope_all(xs, nt, hid, 0)
+    print("rope: {(time.mono_ns() - t0) / 1000000} ms")
+    t0 = time.mono_ns()
+    kb := sv_keys_h(q, nt, hid, SV_HEADS)
+    vt := sv_values_t(xs, nt, hid)
+    print("keys+values layout: {(time.mono_ns() - t0) / 1000000} ms")
+    t0 = time.mono_ns()
+    o := sv_attend(q, nt, kb, vt, nt, hid, SV_HEADS)
+    print("attend: {(time.mono_ns() - t0) / 1000000} ms")
+    t0 = time.mono_ns()
+    ks, vs := sv_kv_f16(q, xs, nt, hid, hid, 0)
+    o16 := sv_attend_f16(q, nt, ks, vs, nt, hid, SV_HEADS)
+    print("attend f16: {(time.mono_ns() - t0) / 1000000} ms, vs f32 max err {sv_compare(o16, o).0:e}")
+    for stage in 0..3
+        t0 = time.mono_ns()
+        nc := (nt + 63) / 64
+        sums := [sv_prof_att(q, kb, vt, nt, hid, 64, j / nc, j % nc * 64, nt.min((j % nc + 1) * 64), stage) par for j in 0..SV_HEADS * nc]
+        print("attend stage {stage}: {(time.mono_ns() - t0) / 1000000} ms ({sums.len()})")
+    t0 = time.mono_ns()
+    g := sv_mm(wt.mat("{p}.feed_forward.w1.weight"), List[float](), o, nt)
+    print("w1 {hid}->{g.len() / nt}: {(time.mono_ns() - t0) / 1000000} ms")
+    t0 = time.mono_ns()
+    w2 := sv_mm(wt.mat("{p}.feed_forward.w2.weight"), List[float](), g, nt)
+    print("w2: {(time.mono_ns() - t0) / 1000000} ms")
+    t0 = time.mono_ns()
+    gu := [sv_r(sv_r(g[i] / (1.0 + (-g[i]).exp())) * g[i]) for i in 0..g.len()]
+    print("swiglu: {(time.mono_ns() - t0) / 1000000} ms ({gu.len()} {w2.len()} {qkv.len()})")
+
+fn sv_prof_att(q List[float], kb bytes, vt bytes, nk int, ns int, hd int, h int, a int, b int, stage int) int
+    mut qh := List[float]()
+    qh.reserve((b - a) * hd)
+    for t in a..b
+        qh.extend(q[t * ns + h * hd..t * ns + h * hd + hd])
+    if stage == 0
+        return qh.len()
+    kp := sv_pad16(nk)
+    mut sc := List[float]()
+    sc.reserve((b - a) * kp)
+    sc.scores32_f32(qh, 0, b - a, kb, 4 * h * hd * kp, 4 * hd, hd, kp, 0.125)
+    if stage == 1
+        return sc.len()
+    sc.softmax_rows(kp)
+    sc.len()
+
+## The vocoder on the reference's converted mels against its waveform.
+fn sv_check_voc(weights str, dir str) ! Fail
+    wt := sv_open(weights)?
+    mut t0 := time.mono_ns()
+    voc := sv_voc(wt)
+    print("vocoder: {voc.ups.len()} stages, load {(time.mono_ns() - t0) / 1000000} ms")
+    mel := sv_dump_ct(dir, "vc_mel", 128)?
+    nf := mel.len() / 128
+    t0 = time.mono_ns()
+    wav := voc.run(mel, nf)
+    print("vocoder, {nf} frames: {(time.mono_ns() - t0) / 1000000} ms")
+    sv_report("wav", wav, sv_dump(dir, "wav")?)
+
+## The content encoder on the reference's 16 kHz source and reference against its features.
+fn sv_check_content(weights str, dir str) ! Fail
+    wt := sv_open(weights)?
+    m := sv_content_model(wt)
+    print("content encoder: {m.layers} layers, {m.hid} wide")
+    for pair in [("src16", "S_alt", "src_logmel"), ("ref16", "S_ori", "ref_logmel")]
+        audio := sv_dump(dir, pair.0)?
+        mel := wh_log_mel(audio, m.n_mels)
+        sv_report("{pair.2}", mel[0..WH_N_FRAMES * m.n_mels], sv_dump_ct(dir, pair.2, m.n_mels)?)
+        t0 := time.mono_ns()
+        f := sv_content(m, audio)
+        print("content of {pair.0}: {(time.mono_ns() - t0) / 1000000} ms")
+        want := sv_dump(dir, pair.1)?
+        sv_report(pair.1, f, want)
+        dm := sv_dump_ct(dir, pair.2, m.n_mels)?
+        g := m.encode(dm, WH_N_FRAMES)
+        sv_report("{pair.1} from the reference's mels", g[0..want.len()], want)
+        mut worst := 0
+        mut we := 0.0
+        for t in 0..want.len() / m.hid
+            mut e := 0.0
+            for c in 0..m.hid
+                e = e.max((g[t * m.hid + c] - want[t * m.hid + c]).abs())
+            if e > we
+                we = e
+                worst = t
+        print("worst token {worst}: {we:e}")
+
+## The speaker encoder on the reference's 16 kHz reference audio against its filter banks and vector.
+fn sv_check_spk(weights str, dir str) ! Fail
+    wt := sv_open(weights)?
+    sp := sv_spk(wt)
+    audio := sv_dump(dir, "ref16")?
+    mut t0 := time.mono_ns()
+    fb := sv_fbank(audio, 80)
+    print("filter banks: {(time.mono_ns() - t0) / 1000000} ms")
+    sv_report("fbank", fb, sv_dump(dir, "fbank")?)
+    t0 = time.mono_ns()
+    e := sp.embed(fb, fb.len() / 80)
+    print("speaker vector: {(time.mono_ns() - t0) / 1000000} ms")
+    sv_report("style", e, sv_dump(dir, "style2")?)
+
+## The pitch tracker on the reference's 16 kHz audio against its pitch, with `DUMPDIR/pitch/` stages when present.
+fn sv_check_pitch(weights str, dir str) ! Fail
+    wt := sv_open(weights)?
+    pt := sv_pitch(wt)
+    for pair in [("ref16", "F0_ori"), ("src16", "F0_alt")]
+        audio := sv_dump(dir, pair.0)?
+        mut t0 := time.mono_ns()
+        mel := sv_pitch_mel(audio)
+        nf := mel.len() / 128
+        print("{pair.0}: mel {(time.mono_ns() - t0) / 1000000} ms")
+        if pair.0 == "ref16"
+            want := sv_read_f32(path.join(dir, "pitch/mel.f32")) else List[float]()
+            if not want.is_empty()
+                sv_report("pitch mel", mel, want)
+        t0 = time.mono_ns()
+        sal := pt.salience(mel, nf)
+        print("{pair.0}: network {(time.mono_ns() - t0) / 1000000} ms")
+        if pair.0 == "ref16"
+            want := sv_read_f32(path.join(dir, "pitch/hidden.f32")) else List[float]()
+            if not want.is_empty()
+                sv_report("saliences", sal, want)
+        f0 := sv_decode_f0(sal, nf, 0.03)
+        want := sv_dump(dir, pair.1)?
+        sv_report(pair.1, f0, want)
+        mut bad := 0
+        for i in 0..f0.len().min(want.len())
+            if (f0[i] == 0.0) != (want[i] == 0.0)
+                bad += 1
+        print("{pair.1}: {bad} frames voiced differently")
+
+## A WAV file as 44.1 kHz mono (channels averaged; other rates resampled).
+fn sv_load(file str) List[float] ! Fail
+    b := fs.read_bytes(file) else return Fail(msg: "cannot read {file}")
+    a := dm_read_wav(b)?
+    n := a.chans[0].len()
+    mono := [a.chans.map(|c| c[i]).sum() / a.chans.len().to_float() for i in 0..n]
+    if a.rate == SV_SR
+        return mono
+    sv_resample(mono, a.rate, SV_SR)
+
+fn sv_save(file str, wave List[float]) ! Fail
+    fs.write_bytes(file, dm_wav_bytes(DmAudio(rate: SV_SR, chans: [wave]), true)) else return Fail(msg: "cannot write {file}")
+
+fn sv_opt_int(args List[str], name str, d int) int
+    for i in 0..args.len() - 1
+        if args[i] == name
+            return args[i + 1].to_int() else d
+    d
+
+## `ail-llm seedvc convert WEIGHTS SOURCE.wav REFERENCE.wav OUT.wav [--steps N] [--shift N] [--seed N]`.
+fn sv_convert_cmd(args List[str]) ! Fail
+    t0 := time.mono_ns()
+    mut m := sv_models(args[2])?
+    mut o := sv_default_opts()
+    o.steps = sv_opt_int(args, "--steps", 30)
+    o.shift = sv_opt_int(args, "--shift", 0)
+    o.seed = sv_opt_int(args, "--seed", 0)
+    src := sv_load(args[3])?
+    refa := sv_load(args[4])?
+    io.eprint("load {time.since_ms(t0)} ms")
+    mut log := Map[str, int]()
+    wave := m.convert(src, refa, o, mut log)
+    sv_save(args[5], wave)?
+    for k, v in log
+        io.eprint("{k} {v} ms")
+    io.eprint("total {time.since_ms(t0)} ms, {wave.len()} samples")
+
+## `ail-llm seedvc run WEIGHTS JOBS.json`: the engine's worker. `JOBS.json` holds `ref`, `steps`, `shift` and
+## `chunks` (`[[in.wav, out_dir], ...]`); each chunk's result goes to `out_dir/vc_SRC_REF_1.0_STEPS_0.7.wav`, and a
+## line `{"event": "chunk", "done": k, "of": n}` follows each.
+fn sv_run_jobs(weights str, jobs str) ! Fail
+    text := fs.read_text(jobs) else return Fail(msg: "cannot read {jobs}")
+    j := parse_json(text) else return Fail(msg: "{jobs} is not JSON")
+    mut m := sv_models(weights)?
+    mut o := sv_default_opts()
+    o.steps = (j.num("steps") else 30.0).to_int()
+    o.shift = (j.num("shift") else 0.0).to_int()
+    refp := j.str("ref") else return Fail(msg: "{jobs}: no ref")
+    refa := sv_load(refp)?
+    chunks := j.arr("chunks") else return Fail(msg: "{jobs}: no chunks")
+    stem := |p str| path.base(p).split(".")[0]
+    for k in 0..chunks.len()
+        pair := chunks[k].as_arr() else return Fail(msg: "{jobs}: chunk {k} is not a pair")
+        src_p := pair[0].as_str() else return Fail(msg: "{jobs}: chunk {k}")
+        od := pair[1].as_str() else return Fail(msg: "{jobs}: chunk {k}")
+        src := sv_load(src_p)?
+        mut log := Map[str, int]()
+        o.seed = k
+        wave := m.convert(src, refa, o, mut log)
+        fs.make_dir(od) else return Fail(msg: "cannot make {od}")
+        sv_save(path.join(od, "vc_{stem(src_p)}_{stem(refp)}_1.0_{o.steps}_0.7.wav"), wave)?
+        print("\{\"event\": \"chunk\", \"done\": {k + 1}, \"of\": {chunks.len()}}")
+
+## Resampling and the converter's mels of the two clips against the reference's dumps.
+fn sv_check_front(srcp str, refp str, dir str) ! Fail
+    for pair in [(srcp, "src16", "mel"), (refp, "ref16", "mel2")]
+        a := sv_load(pair.0)?
+        mut t0 := time.mono_ns()
+        r := sv_resample(a, SV_SR, 16000)
+        print("resample: {time.since_ms(t0)} ms")
+        sv_report(pair.1, r, sv_dump(dir, pair.1)?)
+        t0 = time.mono_ns()
+        m := sv_voc_mel(a)
+        print("mel: {time.since_ms(t0)} ms")
+        sv_report(pair.2, m, sv_dump_ct(dir, pair.2, 128)?)
