@@ -90,13 +90,13 @@ while read -r sz f; do
             done
         done
     done
-    for v in "item rows 1" "b rows 0" "b rows 1" "b gemm 1"; do set -- $v; q6=$1; pf=$2; fu=$3
+    for v in "item rows 1 head f32" "b rows 0 head f32" "b rows 1 head f32" "b rows 1 g f32" "b rows 1 g f16" "b gemm 1 g f32"; do set -- $v; q6=$1; pf=$2; fu=$3; at=$4; kv=$5
         quiet
-        AIL_LLM_G3_Q6=$q6 AIL_LLM_G3_PREFILL=$pf AIL_LLM_G3_FUSE=$fu AIL_LLM_ACE_CHECK=100 "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-d30-new/request.json" --device MTL0 </dev/null >"$RES/$sz-check-$q6-$pf-$fu.log" 2>&1
-        log "$sz Q6=$q6 prefill=$pf fuse=$fu $(grep -E 'check:|Fail|rror' "$RES/$sz-check-$q6-$pf-$fu.log" | tr '\n' ' ')"
+        AIL_LLM_G3_Q6=$q6 AIL_LLM_G3_PREFILL=$pf AIL_LLM_G3_FUSE=$fu AIL_LLM_G3_ATTN=$at AIL_LLM_G3_KV=$kv AIL_LLM_ACE_CHECK=100 "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-d30-new/request.json" --device MTL0 </dev/null >"$RES/$sz-check-$q6-$pf-$fu-$at-$kv.log" 2>&1
+        log "$sz Q6=$q6 prefill=$pf fuse=$fu attn=$at kv=$kv $(grep -E 'check:|Fail|rror' "$RES/$sz-check-$q6-$pf-$fu-$at-$kv.log" | tr '\n' ' ')"
         quiet
-        AIL_LLM_G3_Q6=$q6 AIL_LLM_G3_PREFILL=$pf AIL_LLM_G3_FUSE=$fu AIL_LLM_ACE_BENCH=200 "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-d30-new/request.json" --device MTL0 </dev/null >"$RES/$sz-bench-$q6-$pf-$fu.log" 2>&1
-        log "$sz Q6=$q6 prefill=$pf fuse=$fu $(grep -E 'bench:|weights ready|Fail|rror' "$RES/$sz-bench-$q6-$pf-$fu.log" | tr '\n' ' ')"
+        AIL_LLM_G3_Q6=$q6 AIL_LLM_G3_PREFILL=$pf AIL_LLM_G3_FUSE=$fu AIL_LLM_G3_ATTN=$at AIL_LLM_G3_KV=$kv AIL_LLM_ACE_BENCH=200 "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-d30-new/request.json" --device MTL0 </dev/null >"$RES/$sz-bench-$q6-$pf-$fu-$at-$kv.log" 2>&1
+        log "$sz Q6=$q6 prefill=$pf fuse=$fu attn=$at kv=$kv $(grep -E 'bench:|weights ready|Fail|rror' "$RES/$sz-bench-$q6-$pf-$fu-$at-$kv.log" | tr '\n' ' ')"
     done
 done < "$RES/models.txt"
 log "done: $RES"
