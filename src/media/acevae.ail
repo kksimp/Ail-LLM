@@ -1,0 +1,423 @@
+# The music VAE decoder (an Oobleck audio autoencoder): latents of 64 numbers at 25 frames a second
+# to 48 kHz stereo. conv1 (64 to 2048, k 7), five blocks (snake, transposed conv up by 10, 6, 4, 4 and 2,
+# three residual units of snake, conv k 7 with dilation 1, 3 or 9, snake, conv k 1), then snake and conv2
+# (128 to 2, k 7). Weights are weight-normed (w = g v / |v|) and fused at load in f64.
+#
+# Activations are time-major `List[f32]` (row t holds the C channels). Every conv is one product of
+# f32 dot products (`scores32_f32`, type.bytes.77): the weights are the queries (one head per output
+# channel, laid out in key order) and the keys are windows of K snake'd rows that sit side by side in a
+# byte buffer, so a key is K * C numbers from row t - K/2 and the next key starts one row later. A
+# dilated conv first sorts the rows of a block by their residue modulo the dilation, so that its taps
+# are adjacent rows too. A transposed conv by stride s is s phases of a two-tap conv over the input rows.
+use llm
+
+pub struct VaeConv
+    ## The queries: `oc` heads of `hd` numbers each, in key order.
+    pub w List[float]
+    pub b List[float]
+    pub oc int
+    pub hd int
+
+pub struct VaeSnake
+    ## exp(alpha) and 1 / (exp(beta) + 1e-9), per channel.
+    pub a List[float]
+    pub ib List[float]
+
+pub struct VaeRes
+    pub s1 VaeSnake
+    pub c1 VaeConv
+    pub s2 VaeSnake
+    pub c2 VaeConv
+    pub dil int
+
+pub struct VaeBlock
+    pub s VaeSnake
+    ## Heads `r * oc + c` (phase r of the stride, output channel c) over keys of two input rows.
+    pub ct VaeConv
+    pub stride int
+    pub ic int
+    pub oc int
+    pub ru List[VaeRes]
+
+pub struct VaeDec
+    pub c1 VaeConv
+    pub blocks List[VaeBlock]
+    pub s VaeSnake
+    pub c2 VaeConv
+
+fn tensor_floats(d bytes, g llm.Gguf, name str) List[float] ! Fail
+    t := g.tensors.get(name) else return Fail(msg: "missing tensor {name}")
+    mut n := 1
+    for x in t.shape
+        n *= x
+    if t.dtype == "BF16"
+        return d.bf16s_le(t.off, n)
+    if t.dtype == "F16"
+        return d.f16s_le(t.off, n)
+    if t.dtype == "F32"
+        return [y.to_float() for y in d.f32s_le(t.off, n)]
+    Fail(msg: "{name}: type {t.dtype} is not supported")
+
+fn tensor_shape(g llm.Gguf, name str) List[int] ! Fail
+    t := g.tensors.get(name) else return Fail(msg: "missing tensor {name}")
+    t.shape
+
+fn snake_of(d bytes, g llm.Gguf, pfx str) VaeSnake ! Fail
+    al := tensor_floats(d, g, "{pfx}.alpha")?
+    be := tensor_floats(d, g, "{pfx}.beta")?
+    VaeSnake(a: [x.exp() for x in al], ib: [1.0 / (x.exp() + 0.000000001) for x in be])
+
+## A conv of weight `[oc, ic, k]` as `oc` heads of `k * ic` numbers: tap k of every input channel, then
+## tap k + 1 (the order of `k` rows side by side in a key).
+fn conv_of(d bytes, g llm.Gguf, pfx str, bias bool) VaeConv ! Fail
+    v := tensor_floats(d, g, "{pfx}.weight_v")?
+    gg := tensor_floats(d, g, "{pfx}.weight_g")?
+    sh := tensor_shape(g, "{pfx}.weight_v")?
+    oc := sh[0]
+    ic := sh[1]
+    k := sh[2]
+    fan := ic * k
+    mut w := List[float]()
+    w.reserve(oc * fan)
+    for o in 0..oc
+        mut nsq := 0.0
+        for i in 0..fan
+            x := v[o * fan + i]
+            nsq += x * x
+        s := gg[o] / nsq.sqrt()
+        for kk in 0..k
+            for c in 0..ic
+                w.push(v[o * fan + c * k + kk] * s)
+    b := if bias then tensor_floats(d, g, "{pfx}.bias")? else List[float]()
+    VaeConv(w: w, b: b, oc: oc, hd: fan)
+
+## A transposed conv of weight `[ic, oc, 2 s]` (normed over ic) as `s * oc` heads of `2 * ic` numbers:
+## head `r * oc + o` pairs input row q - 1 with tap r + s and row q with tap r, for output q * s + r - s / 2.
+fn convt_of(d bytes, g llm.Gguf, pfx str, s int) VaeConv ! Fail
+    v := tensor_floats(d, g, "{pfx}.weight_v")?
+    gg := tensor_floats(d, g, "{pfx}.weight_g")?
+    sh := tensor_shape(g, "{pfx}.weight_v")?
+    ic := sh[0]
+    oc := sh[1]
+    k := sh[2]
+    if k != 2 * s
+        return Fail(msg: "{pfx}: kernel {k} is not twice the stride {s}")
+    fan := oc * k
+    mut sc := List[float]()
+    for i in 0..ic
+        mut nsq := 0.0
+        for j in 0..fan
+            x := v[i * fan + j]
+            nsq += x * x
+        sc.push(gg[i] / nsq.sqrt())
+    mut w := List[float]()
+    w.reserve(s * oc * 2 * ic)
+    for r in 0..s
+        for o in 0..oc
+            for i in 0..ic
+                w.push(v[i * fan + o * k + r + s] * sc[i])
+            for i in 0..ic
+                w.push(v[i * fan + o * k + r] * sc[i])
+    b := tensor_floats(d, g, "{pfx}.bias")?
+    VaeConv(w: w, b: b, oc: s * oc, hd: 2 * ic)
+
+## The decoder of a VAE GGUF file (tensors `decoder.*`).
+pub fn vae_load(path str) VaeDec ! Fail
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := llm.read_gguf(d)?
+    strides := [10, 6, 4, 4, 2]
+    dils := [1, 3, 9]
+    mut blocks := List[VaeBlock]()
+    for i in 0..5
+        p := "decoder.block.{i}"
+        mut ru := List[VaeRes]()
+        for r in 0..3
+            q := "{p}.res_unit{r + 1}"
+            ru.push(VaeRes(
+                s1: snake_of(d, g, "{q}.snake1")?,
+                c1: conv_of(d, g, "{q}.conv1", true)?,
+                s2: snake_of(d, g, "{q}.snake2")?,
+                c2: conv_of(d, g, "{q}.conv2", true)?,
+                dil: dils[r],
+            ))
+        ct := convt_of(d, g, "{p}.conv_t1", strides[i])?
+        blocks.push(VaeBlock(
+            s: snake_of(d, g, "{p}.snake1")?,
+            ct: ct,
+            stride: strides[i],
+            ic: ct.hd / 2,
+            oc: ct.oc / strides[i],
+            ru: ru,
+        ))
+    VaeDec(
+        c1: conv_of(d, g, "decoder.conv1", true)?,
+        blocks: blocks,
+        s: snake_of(d, g, "decoder.snake1")?,
+        c2: conv_of(d, g, "decoder.conv2", false)?,
+    )
+
+## Pushes the `rep * n` dot products of heads `w` (each `hd` numbers) with `n` keys of `kc` from byte
+## `kb`, `step` bytes apart: head-major. At most 1024 heads a call (type.bytes.38).
+fn products(mut out List[float], w List[float], rep int, hd int, kc List[u8], kb int, step int, n int)
+    mut h := 0
+    while h < rep
+        m := (rep - h).min(1024)
+        out.scores32_f32(w, h * hd, m, kc, kb, step, hd, n, 1.0)
+        h += m
+
+INV_PI := 0.3183098861837907
+PI_HI := 3.141592653589793
+PI_LO := 1.2246467991473532e-16
+ROUND := 6755399441055744.0
+
+## sin(x) squared: x reduced by the nearest multiple of pi (pi in two parts), then the Taylor sine to
+## degree 13 on -pi/2..pi/2 (error under 2e-9 there; f32 needs 6e-8).
+fn sin2(x float) float
+    k := (x * INV_PI + ROUND) - ROUND
+    r := (x - k * PI_HI) - k * PI_LO
+    r2 := r * r
+    s := r * (1.0 + r2 * (-0.16666666666666666 + r2 * (0.008333333333333333 + r2 * (-0.0001984126984126984 + r2 * (0.0000027557319223985893 + r2 * (-0.00000002505210838544172 + r2 * 0.00000000016059043836821613))))))
+    s * s
+
+## An activation of `nt` rows of `c` channels, held in parts so that blocks of rows are written by
+## separate tasks with no join: row `t` is in part `(t % d) * per + t / d / nj`, from `(t / d % nj) * c`.
+pub struct Act
+    pub parts List[List[f32]]
+    pub nt int
+    pub c int
+    pub d int
+    pub nj int
+    pub per int
+
+fn part_of(x Act, t int) int
+    (t % x.d) * x.per + t / x.d / x.nj
+
+fn base_of(x Act, t int) int
+    (t / x.d % x.nj) * x.c
+
+## Pushes row `t` of `x` through the snake `s` as `f32` bytes, or `c` zeros outside 0..nt.
+fn push_row(mut keys List[u8], x Act, t int, s VaeSnake, snake bool)
+    c := x.c
+    if t < 0 or t >= x.nt
+        for _i in 0..c
+            keys.push_f32_le(0.0)
+        return
+    p := part_of(x, t)
+    b := base_of(x, t)
+    if not snake
+        for i in 0..c
+            keys.push_f32_le(x.parts[p][b + i].to_float())
+        return
+    for i in 0..c
+        v := x.parts[p][b + i].to_float()
+        keys.push_f32_le(v + s.ib[i] * sin2(s.a[i] * v))
+
+## Positions a task takes of each of `d` residues of `nt` rows: a part of `parts` (at least 16 tasks in
+## all where the rows allow), from 16 to 512 positions.
+fn task_rows(nt int, d int) int
+    j := (nt + d - 1) / d
+    want := (16 + d - 1) / d
+    ((j + want - 1) / want).max(16).min(512)
+
+## Outputs `t = r + (j0 + i) * dl`, `i < nj`, of a residual unit (`t` below nt): the conv k 7 (dilation dl)
+## of the snake, the snake, the conv k 1, added to the input. Rows in order of `i`.
+fn res_task(x Act, u VaeRes, r int, j0 int, nj int) List[f32]
+    c := x.c
+    dl := u.dil
+    mut keys := List[u8]()
+    keys.reserve((nj + 6) * c * 4)
+    for j in 0..nj + 6
+        push_row(mut keys, x, r + (j0 + j - 3) * dl, u.s1, true)
+    mut y1 := List[float]()
+    products(mut y1, u.c1.w, c, u.c1.hd, keys, 0, 4 * c, nj)
+    mut k2 := List[u8]()
+    k2.reserve(nj * c * 4)
+    for i in 0..nj
+        for o in 0..c
+            v := y1[o * nj + i] + u.c1.b[o]
+            k2.push_f32_le(v + u.s2.ib[o] * sin2(u.s2.a[o] * v))
+    mut y2 := List[float]()
+    products(mut y2, u.c2.w, c, c, k2, 0, 4 * c, nj)
+    nv := ((x.nt - r + dl - 1) / dl - j0).min(nj).max(0)
+    mut out := List[f32]()
+    out.reserve(nv * c)
+    for i in 0..nv
+        t := r + (j0 + i) * dl
+        p := part_of(x, t)
+        b := base_of(x, t)
+        for o in 0..c
+            out.push((x.parts[p][b + o].to_float() + (y2[o * nj + i] + u.c2.b[o])).to_f32())
+    out
+
+fn res_unit(x Act, u VaeRes) Act
+    dl := u.dil
+    nj := task_rows(x.nt, dl)
+    per := ((x.nt + dl - 1) / dl + nj - 1) / nj
+    parts := [res_task(x, u, p / per, (p % per) * nj, nj) par for p in 0..dl * per]
+    Act(parts: parts, nt: x.nt, c: x.c, d: dl, nj: nj, per: per)
+
+## Output rows `p * nq * s` to `(p + 1) * nq * s` (below nt * s) of the transposed conv: output
+## `o = q * s + r - s / 2` takes keys q (input rows q - 1 and q through the snake).
+fn convt_task(x Act, bl VaeBlock, p int, nq int) List[f32]
+    s := bl.stride
+    ic := bl.ic
+    oc := bl.oc
+    q0 := p * nq
+    mut keys := List[u8]()
+    keys.reserve((nq + 2) * ic * 4)
+    for j in 0..nq + 2
+        push_row(mut keys, x, q0 - 1 + j, bl.s, true)
+    mut y := List[float]()
+    products(mut y, bl.ct.w, bl.ct.oc, bl.ct.hd, keys, 0, 4 * ic, nq + 1)
+    pad := s / 2
+    lo := q0 * s
+    hi := ((q0 + nq) * s).min(x.nt * s)
+    mut out := List[f32]()
+    if hi <= lo
+        return out
+    out.reserve((hi - lo) * oc)
+    for o in lo..hi
+        q := (o + pad) / s - q0
+        rr := (o + pad) % s
+        for c in 0..oc
+            out.push((y[(rr * oc + c) * (nq + 1) + q] + bl.ct.b[c]).to_f32())
+    out
+
+## The products of phase `r` (heads `r * oc` to `(r + 1) * oc`) of the transposed conv over all `nt + 1` keys.
+fn convt_phase(keys List[u8], bl VaeBlock, r int, nk int) List[float]
+    mut y := List[float]()
+    oc := bl.oc
+    hd := bl.ct.hd
+    mut h := 0
+    while h < oc
+        m := (oc - h).min(1024)
+        y.scores32_f32(bl.ct.w, (r * oc + h) * hd, m, keys, 0, 4 * bl.ic, hd, nk, 1.0)
+        h += m
+    y
+
+## Output rows `p * n` to `(p + 1) * n` (below nt) gathered from the phases' products `ys`.
+fn convt_gather(ys List[List[float]], bl VaeBlock, nk int, nt int, p int, n int) List[f32]
+    s := bl.stride
+    oc := bl.oc
+    pad := s / 2
+    lo := p * n
+    hi := (lo + n).min(nt)
+    mut out := List[f32]()
+    out.reserve((hi - lo).max(0) * oc)
+    for o in lo..hi
+        q := (o + pad) / s
+        rr := (o + pad) % s
+        for c in 0..oc
+            out.push((ys[rr][c * nk + q] + bl.ct.b[c]).to_f32())
+    out
+
+fn convt(x Act, bl VaeBlock) Act
+    # Weights over 8 MB: one task per phase over every key, so the weights are read once.
+    if bl.ct.oc * bl.ct.hd > 2097152
+        nk := x.nt + 1
+        mut keys := List[u8]()
+        keys.reserve((nk + 1) * bl.ic * 4)
+        for j in 0..nk + 1
+            push_row(mut keys, x, j - 1, bl.s, true)
+        ys := [convt_phase(keys, bl, r, nk) par for r in 0..bl.stride]
+        nt := x.nt * bl.stride
+        n := task_rows(nt, 1)
+        per := (nt + n - 1) / n
+        parts := [convt_gather(ys, bl, nk, nt, p, n) par for p in 0..per]
+        return Act(parts: parts, nt: nt, c: bl.oc, d: 1, nj: n, per: per)
+    nq := (x.nt / 16).max(4).min(256)
+    per := (x.nt + nq - 1) / nq
+    parts := [convt_task(x, bl, p, nq) par for p in 0..per]
+    Act(parts: parts, nt: x.nt * bl.stride, c: bl.oc, d: 1, nj: nq * bl.stride, per: per)
+
+## conv1 of the latents (64 to 2048, k 7): rows `t0..t0 + n` time-major.
+fn conv_in_task(lat Act, cv VaeConv, t0 int, n int) List[f32]
+    mut keys := List[u8]()
+    for j in 0..n + 6
+        push_row(mut keys, lat, t0 + j - 3, VaeSnake(a: [], ib: []), false)
+    mut y := List[float]()
+    products(mut y, cv.w, cv.oc, cv.hd, keys, 0, 4 * 64, n)
+    nv := (lat.nt - t0).min(n)
+    mut out := List[f32]()
+    out.reserve(nv * cv.oc)
+    for i in 0..nv
+        for o in 0..cv.oc
+            out.push((y[o * n + i] + cv.b[o]).to_f32())
+    out
+
+## The final snake and conv2 (to 2 channels) of rows `t0..t0 + n`: `[2][nv]`.
+fn conv_out_task(x Act, dec VaeDec, t0 int, n int) List[f32]
+    mut keys := List[u8]()
+    keys.reserve((n + 6) * x.c * 4)
+    for j in 0..n + 6
+        push_row(mut keys, x, t0 + j - 3, dec.s, true)
+    mut y := List[float]()
+    products(mut y, dec.c2.w, 2, dec.c2.hd, keys, 0, 4 * x.c, n)
+    nv := (x.nt - t0).min(n)
+    mut out := List[f32]()
+    for ch in 0..2
+        for i in 0..nv
+            out.push(y[ch * n + i].to_f32())
+    out
+
+## Decodes `nt` latent frames (`lat` time-major, 64 a frame): the two channels, `[2][nt * 1920]`.
+pub fn vae_decode(dec VaeDec, lat List[f32], nt int) (List[f32], List[f32])
+    show := env.get("AIL_VAE_TIME") != none
+    mut tm := time.mono_ns()
+    la := Act(parts: [lat], nt: nt, c: 64, d: 1, nj: nt, per: 1)
+    n0 := (nt / 8).max(4).min(64)
+    per0 := (nt + n0 - 1) / n0
+    mut x := Act(parts: [conv_in_task(la, dec.c1, p * n0, n0) par for p in 0..per0], nt: nt, c: 2048, d: 1, nj: n0, per: per0)
+    for bl in dec.blocks
+        x = convt(x, bl)
+        if show
+            io.eprint("convt to {x.c} x {x.nt}: {time.since_ms(tm)} ms")
+            tm = time.mono_ns()
+        for u in bl.ru
+            x = res_unit(x, u)
+            if show
+                io.eprint("res {x.c} x {x.nt} dil {u.dil}: {time.since_ms(tm)} ms")
+                tm = time.mono_ns()
+    t := x.nt
+    n := task_rows(t, 1)
+    per := (t + n - 1) / n
+    parts := [conv_out_task(x, dec, p * n, n) par for p in 0..per]
+    mut l := List[f32]()
+    mut rr := List[f32]()
+    l.reserve(t)
+    rr.reserve(t)
+    for p in parts
+        h := p.len() / 2
+        l.extend(p[0..h])
+        rr.extend(p[h..])
+    if show
+        io.eprint("out: {time.since_ms(tm)} ms")
+    (l, rr)
+
+## Tiled decode as acestep.cpp's `vae_ggml_decode_tiled`: windows of `chunk` frames that keep
+## `chunk - 2 overlap` of them, each decoded with `overlap` frames of context a side, the context's audio cut.
+pub fn vae_decode_tiled(dec VaeDec, lat List[f32], nt int, chunk int, overlap0 int) (List[f32], List[f32])
+    mut overlap := overlap0
+    while chunk - 2 * overlap <= 0 and overlap > 0
+        overlap /= 2
+    if nt <= chunk
+        return vae_decode(dec, lat, nt)
+    stride := chunk - 2 * overlap
+    steps := (nt + stride - 1) / stride
+    mut l := List[f32]()
+    mut r := List[f32]()
+    for i in 0..steps
+        cs := i * stride
+        ce := (cs + stride).min(nt)
+        ws := (cs - overlap).max(0)
+        we := (ce + overlap).min(nt)
+        a, b := vae_decode(dec, lat[ws * 64..we * 64], we - ws)
+        tile := a.len()
+        up := tile.to_float() / (we - ws).to_float()
+        ts := ((cs - ws).to_float() * up).round().to_int()
+        te := ((we - ce).to_float() * up).round().to_int()
+        e := if te > 0 then tile - te else tile
+        if e > ts
+            l.extend(a[ts..e])
+            r.extend(b[ts..e])
+    (l, r)
