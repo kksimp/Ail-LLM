@@ -1998,12 +1998,54 @@ a quarter, and the segments are cross-faded with a triangular weight.
 | `--overlap F` | segment overlap (0.25) |
 | `--verbose` | each segment's time on standard error; `DM_PROF=1` times each layer |
 
-The input is a 44.1 kHz WAV file (16, 24 or 32-bit integers or 32/64-bit float; mono is
-taken as two equal channels). The products run in single precision (`scores32_f16`, the
+The input is a WAV file (16, 24 or 32-bit integers or 32/64-bit float; mono is taken as
+two equal channels). Another rate than 44.1 kHz (the engine renders 48 kHz) is resampled to
+44.1 kHz with the windowed-sinc resampler the PyTorch package uses (julius `resample_frac`:
+24 zero crossings, roll-off 0.945); the stems are written at 44.1 kHz, as both reference
+separators write them. On a 48 kHz copy of the 20 s song the stems are within 5.9e-6 of
+PyTorch's (julius-resampled input, SNR 104-131 dB). The MLX separator resamples with the
+Mac's own converter instead, so its stems from 48 kHz input differ by that resampler's error. The products run in single precision (`scores32_f16`, the
 weights' halves widened exactly), norms and the rest in double. Against the PyTorch
 package in `float32` on a synthetic 20 s song (one shift, seed 0) every stem is within
 2.7e-6 (SNR 100-131 dB); each layer's output is within ~1e-6 of PyTorch's.
-Speed on 4 x86-64 cores: 20 s of audio in 24.3 s, PyTorch 9.7 s.
+Speed on 4 x86-64 cores (cloud, 2026-12-19), 20 s of audio, one shift:
+
+| | time |
+|---|---|
+| ail-llm | 15.7-17.2 s |
+| PyTorch, AVX2 only (as on the PC) | 10.4-10.6 s |
+| PyTorch as is (AVX-512) | 7.9-8.3 s |
+
+Each product runs through `dm_mm` (src/media/demucs_ops.ail), one kernel call per 128
+positions; each task keeps its own buffers. The rest of the gap is attention (`softmax_rows`
+in double, about 40% of a transformer layer) and the narrow residual convolutions.
+
+## Dereverberation (`dereverb`)
+
+`dereverb` takes the room reverberation out of a voice recording with the band-split
+RoFormer the music engine's vocal polish uses, read straight from its half-precision ONNX
+file (`src/media/dereverb.ail`; the protobuf is parsed in AIL, `src/media/small_audio_ops.ail`).
+The graph's own weights and tables are found by walking its nodes: 63 frequency bands of a
+2048-point STFT (hop 512), each mapped to 128 numbers, 16 blocks that each attend across
+time and then across the bands (8 heads of 16, rotary positions, gated output, GELU
+feed-forward), a final norm, and a mask per band that multiplies the input spectrum.
+
+```sh
+./run.sh dereverb MODEL.onnx voice.wav dry.wav
+```
+
+The audio is processed as the engine does (`neural_dereverb`): each channel padded by 4.35 s
+(reflect), cut into 8.7 s pieces every 4.35 s, the pieces cross-faded over 0.87 s and
+averaged. The input must be 44.1 kHz (the model's rate); the output is a 32-bit float WAV.
+`AIL_DR_PROF=1` times each stage of a piece; `AIL_DR_ATT=f32` runs attention in single
+precision throughout (the default keeps keys and values in halves, `attend_f16`).
+
+Against onnxruntime on the same spectrum a piece's network output is at 60 dB SNR (112 dB
+with `AIL_DR_ATT=f32`). End to end against the engine (onnxruntime, NumPy STFT) on a 14.8 s
+reverberant voice, 29 dB SNR, max error 0.0033: onnxruntime itself moves by 26 dB when its
+input STFT changes by one rounding, so this is the model's sensitivity, not a mismatch.
+Speed on 4 x86-64 cores (AVX-512): 14.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in
+dense products and single-precision attention, AIL kernels in progress.
 
 ## Layout
 
