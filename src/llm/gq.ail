@@ -1953,6 +1953,21 @@ fn gstack_ki(
     gi List[int],
 ) List[float]
     mut out := List[float]()
+    gstack_fill(mut out, d, ms, bf, a, b, gbs, gi)
+    out
+
+## `gstack_ki` into `out`, emptied first (a pool's buffer, `gstack_kp_in`).
+fn gstack_fill(
+    mut out List[float],
+    d bytes,
+    ms List[QLin],
+    bf List[float],
+    a int,
+    b int,
+    gbs List[GBlock],
+    gi List[int],
+)
+    out.clear()
     out.reserve((b - a) * gbs[0].nt)
     mut base := 0
     for i in 0..ms.len()
@@ -1962,7 +1977,6 @@ fn gstack_ki(
         if lo < hi
             gk_rows(mut out, d, m, bf, lo, hi, gbs[gi[i]])
         base += m.rows
-    out
 
 ## Whether `matvecs_k` takes `gmatvecs_k` for `ms` and `nt` tokens: GGUF
 ## formats (they may mix, as in a `Q4_K_M` file), 2 to `steps_max` tokens,
@@ -2108,7 +2122,7 @@ fn gk_runs_out(
     for m in ms
         total += m.rows
     rs := gk_step(total)
-    parts := gk_parts(d, ms, bf, ps, gi, total, rs)
+    mut parts := gk_parts(d, ms, bf, ps, gi, total, rs)
     # Each token of every pass on its own task, one parallel loop a matrix:
     # a loop a pass was a region of a pass's few tokens (Granite 4.0 H 350M,
     # 1800 tokens: about 23,000 regions, now 5,500).
@@ -2138,6 +2152,7 @@ fn gk_runs_out(
         ) par
         for q in 0..nm * np
     ]
+    pool_give(ms[0].pool, mut parts)
     # Each row moved off the ends (`pop`, last first), then the order turned:
     # storing into `outs[m][t]` would copy every row.
     mut outs := List[List[List[float]]]()
@@ -2164,7 +2179,59 @@ fn gk_parts(
     rs int,
 ) List[List[List[float]]]
     steps := (total + rs - 1) / rs
-    [gstack_kp(d, ms, bf, i * rs, total.min((i + 1) * rs), ps, gi) par for i in 0..steps]
+    # Each task fills lists made ready here, from the matrices' pool where
+    # they share one (`QLin.pool`); `gk_runs_out` gives them back.
+    mut parts := pool_parts(ms[0].pool, steps, ps.len())
+    par for i in 0..steps
+        gstack_kp_in(mut parts[i], d, ms, bf, i * rs, total.min((i + 1) * rs), ps, gi)
+    parts
+
+## `gstack_ki` of rows `a` to `b - 1` for each pass of `ps` (its blocks,
+## `gi` as `gstack_ki`'s) into `out`'s lists, one a pass, each emptied first.
+fn gstack_kp_in(
+    mut out List[List[float]],
+    d bytes,
+    ms List[QLin],
+    bf List[float],
+    a int,
+    b int,
+    ps List[List[GBlock]],
+    gi List[int],
+)
+    for p in 0..ps.len()
+        gstack_fill(mut out[p], d, ms, bf, a, b, ps[p], gi)
+
+## The most buffers a pool keeps (`pool_give`): more than a prompt pass's
+## products hold at once (tasks times passes) on any pool size here.
+POOL_MAX := 512
+
+## `n` lists of `np` lists each, from `pool` while it has them (under one
+## lock), else new: the lists `gk_parts`' tasks fill.
+fn pool_parts(pool BufPool?, n int, np int) List[List[List[float]]]
+    mut out := List[List[List[float]]]()
+    out.reserve(n)
+    for _i in 0..n
+        out.push(List[List[float]]())
+    if pl := pool
+        with pl.bufs as mut xs
+            for i in 0..n
+                for _p in 0..np
+                    out[i].push(xs.pop() else List[float]())
+    else
+        for i in 0..n
+            for _p in 0..np
+                out[i].push(List[float]())
+    out
+
+## Every list of `parts` (`gk_parts`' products, read by now) moved into
+## `pool`, up to `POOL_MAX`; `parts` is left empty.
+fn pool_give(pool BufPool?, mut parts List[List[List[float]]])
+    if pl := pool
+        with pl.bufs as mut xs
+            while xs.len() < POOL_MAX
+                mut pt := parts.pop() else break
+                while xs.len() < POOL_MAX
+                    xs.push(pt.pop() else break)
 
 ## True where `gmlp_gelu_runs` takes up and down for `nt` tokens.
 fn gmlp_gelu_ok(up QLin, down QLin, nt int) bool
@@ -2197,8 +2264,9 @@ fn gmlp_gelu_runs(
     rs0 := [grun_toks(xs, q * k, nt.min((q + 1) * k), up) par for q in 0..np]
     ups := [[gblock_join([rs0[p]], nt.min((p + 1) * k) - p * k, up.cols, up)] for p in 0..np]
     urs := gk_step(up.rows)
-    parts := gk_parts(d, [up], bf, ups, [0], up.rows, urs)
+    mut parts := gk_parts(d, [up], bf, ups, [0], up.rows, urs)
     runs := [gk_gelu_run(parts, urs, p, up.rows, nt.min((p + 1) * k) - p * k, up.bias, down) par for p in 0..np]
+    pool_give(up.pool, mut parts)
     dps := [[gblock_join([runs[p]], nt.min((p + 1) * k) - p * k, down.cols, down)] for p in 0..np]
     mut outs := gk_runs_out(d, [down], bf, dps, [0], 0, nt, k, post, rxs, 0)
     outs.pop() else []
@@ -2238,8 +2306,9 @@ fn gmlp_glu_runs(
         ps.push([gblock_join([rs0[p * nl + i]], n, lead[i].cols, lead[i]) for i in 0..nl])
     total := gate.rows + up.rows
     rs := gk_step(total)
-    parts := gk_parts(d, ms, bf, ps, gi, total, rs)
+    mut parts := gk_parts(d, ms, bf, ps, gi, total, rs)
     runs := [gk_glu_run(parts, rs, p, gate, up, nt.min((p + 1) * k) - p * k, fast, down) par for p in 0..np]
+    pool_give(gate.pool, mut parts)
     dps := [[gblock_join([runs[p]], nt.min((p + 1) * k) - p * k, down.cols, down)] for p in 0..np]
     mut outs := gk_runs_out(d, [down], bf, dps, [0], 0, nt, k, POST_NONE, List[List[float]](), 0)
     outs.pop() else []
@@ -2398,19 +2467,6 @@ fn gk_whole(n int, th int) bool
     assert_eq(gk_twice(12, 768, 4), 12)
     assert_eq(gk_twice(12, 768, 1), 12)
     assert_eq(gk_twice(4, 96, 12), 6)
-
-## `gstack_ki` of rows `a` to `b - 1` for each pass of `ps` (its blocks,
-## `gi` as `gstack_ki`'s), one list a pass.
-fn gstack_kp(
-    d bytes,
-    ms List[QLin],
-    bf List[float],
-    a int,
-    b int,
-    ps List[List[GBlock]],
-    gi List[int],
-) List[List[float]]
-    [gstack_ki(d, ms, bf, a, b, ps[p], gi) for p in 0..ps.len()]
 
 ## What `gk_out_p` does to each token's list after its bias, in the task
 ## that copies it out (a loop of its own was a region of small tasks): nothing,
