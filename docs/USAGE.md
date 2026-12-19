@@ -1587,6 +1587,7 @@ standardized, median-filtered, averaged, then dynamic time warping, as the refer
 | `--hallucination-silence S` | skip silences over `S` seconds around a segment whose words look hallucinated (needs `--words`) |
 | `--no-speech-threshold P` | skip a window whose no-speech probability is over `P` and whose log probability is under -1 (off by default) |
 | `--temperature T`, `--no-fallback` | one temperature, or no fallback |
+| `--no-condition` | no previous text as the prompt (`condition_on_previous_text=False`) |
 | `--seed N` | the draws of the fallback's sampling |
 | `--verbose` | each segment on standard error as it is made |
 
