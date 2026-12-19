@@ -175,10 +175,12 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool) List[List[flo
     mut nt := n0
     p0 := c.pos
     mut ps := [p0 + t for t in 0..nt]
-    mut cs := [[(p.to_float() * f).cos() for f in m.inv_freq] for p in ps]
-    mut sn := [[(p.to_float() * f).sin() for f in m.inv_freq] for p in ps]
-    mut cw := [[(p.to_float() * f).cos() for f in g.inv_swa] for p in ps]
-    mut sw := [[(p.to_float() * f).sin() for f in g.inv_swa] for p in ps]
+    # The rotations on the pool: on the calling thread they were ~3 ms of a
+    # 256-token pass with the workers idle.
+    mut cs := [g4_cos(ps[t], m.inv_freq) par for t in 0..nt]
+    mut sn := [g4_sin(ps[t], m.inv_freq) par for t in 0..nt]
+    mut cw := [g4_cos(ps[t], g.inv_swa) par for t in 0..nt]
+    mut sw := [g4_sin(ps[t], g.inv_swa) par for t in 0..nt]
     cut := last and m.taps.layers.is_empty() and nt > 1
     mut x := [embed_row(m, tok) par for tok in toks]
     pl := g.pl
@@ -216,7 +218,7 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool) List[List[flo
             ks0 = kvs.pop() else []
         qs0 := kvs.pop() else []
         # Each token's heads normed and rotated on the pool, as `g4_step`.
-        qkv := [
+        mut qkv := [
             g4_qkv(
                 g,
                 l,
@@ -232,15 +234,19 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool) List[List[flo
             ) par
             for t in 0..nt
         ]
-        qs := [p.0 for p in qkv]
+        mut qs := List[List[float]]()
+        mut kn := List[List[float]]()
+        mut vn := List[List[float]]()
+        g4_unzip(mut qkv, mut qs, mut kn, mut vn)
         if own
             # Every key and value before any token's attention: a token
             # attends to the positions up to its own, as when it ran alone.
-            g4_kv_add(mut c.kv[li], [p.1 for p in qkv], [p.2 for p in qkv], m, hd)
+            g4_kv_add(mut c.kv[li], kn, vn, m, hd)
         aol := g4_att_opt(cfg, l, ps[nt - 1] + 1, hd)
         att := if nt >= PASS_TILES and pf_att_ok(c.kv[src], aol, nh / nkv, nh, nkv)
-            heads := pf_att(qs, c.kv[src], ps[0], nh, nkv, hd, aol)
-            [heads[t * nkv..(t + 1) * nkv].flatten() for t in 0..nt]
+            # Each token's heads joined in its own task (`pf_att_flat`): on
+            # the calling thread the join was ~2% of a 4-thread prompt.
+            pf_att_flat(qs, c.kv[src], ps[0], nh, nkv, hd, aol)
         else
             tk := att_tasks(c.kv[src], nh, nkv, PASS_TASK_HEADS)
             heads := [
@@ -305,6 +311,14 @@ fn g4_tail(
         ys = [g4_scale(ys[t], gl.out_scale) par for t in 0..nt]
     ys
 
+## The cosines of position `p` times each of `fs`.
+fn g4_cos(p int, fs List[float]) List[float]
+    [(p.to_float() * f).cos() for f in fs]
+
+## The sines of position `p` times each of `fs`.
+fn g4_sin(p int, fs List[float]) List[float]
+    [(p.to_float() * f).sin() for f in fs]
+
 ## SiLU(`g`) times `u`: a helper, so that a `par for` over the tokens runs
 ## on the pool (a method call on a captured row reads as a change to it,
 ## conc.par.13).
@@ -343,17 +357,37 @@ fn g4_qkv(
     lc List[float],
     ls List[float],
     eps float,
-)(List[float], List[float], List[float])
+) List[List[float]]
+    mut out := List[List[float]]()
     mut q := heads_norm(q0, nh, hd, l.qn, eps)
     if l.rope
         rope_part(mut q, nh, hd, hd, lc, ls)
+    out.push(q)
     if k0.is_empty()
-        return (q, [], [])
+        return out
     mut k := heads_norm(k0, nkv, hd, l.kn, eps)
     if l.rope
         rope_part(mut k, nkv, hd, hd, lc, ls)
-    v := if g.v_norm then heads_norm(v0, nkv, hd, [], eps) else v0
-    (q, k, v)
+    out.push(k)
+    out.push(if g.v_norm then heads_norm(v0, nkv, hd, [], eps) else v0)
+    out
+
+## Each token's query, and key and value where it has them (`g4_qkv`), moved
+## out of `qkv` into `qs`, `ks` and `vs`: popped, so no row is copied (a
+## comprehension over the tokens' parts copies each).
+fn g4_unzip(
+    mut qkv List[List[List[float]]],
+    mut qs List[List[float]],
+    mut ks List[List[float]],
+    mut vs List[List[float]],
+)
+    qkv.reverse()
+    while not qkv.is_empty()
+        mut r := qkv.pop() else []
+        if r.len() == 3
+            vs.push(r.pop() else [])
+            ks.push(r.pop() else [])
+        qs.push(r.pop() else [])
 
 ## `g4_step`'s attention options for a query at `n - 1`.
 fn g4_att_opt(cfg Config, l Layer, n int, hd int) AttOpt

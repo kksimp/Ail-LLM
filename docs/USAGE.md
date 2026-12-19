@@ -330,7 +330,10 @@ Generation is greedy unless `--sample` or any sampling flag is given (`--temp T`
 from the model's `generation_config.json`, else Hugging Face's defaults (temperature 1, top-k
 50, top-p 1, no penalty), and `--temp 0` is greedy after the penalty. The chain runs in
 Hugging Face's order: repetition penalty (over the prompt and the output), temperature,
-top-k, top-p, min-p. Random numbers are xoshiro256** seeded through splitmix64, so a seed
+top-k, top-p, min-p. `--sample-order mlx` takes mlx-lm's order instead (top-p and min-p on the
+probabilities at temperature 1, then top-k, then the draw at the temperature), and
+`--presence-penalty P` is mlx-lm's: `P` comes off the logit of each token among the last 20 of
+the prompt and the output, once a token (`serve`: `presence_penalty`, `sample_order`). Random numbers are xoshiro256** seeded through splitmix64, so a seed
 gives the same tokens everywhere; with no `--seed` the clock picks one and it is printed.
 
 Greedy decoding with no repeat penalty needs only the largest logit, so the generation loop
@@ -385,6 +388,75 @@ identical bit for bit: the block kernel quantizes each token's inputs as the one
 kernel does and gets the same exact integer sums per group. With 4-bit weights the inputs
 are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
 tokens in each float lane (one multiply-add does both) and still be exact.
+
+**MLX directories of other architectures.** A directory whose `model_type` is Qwen 3.5's
+(`qwen3_5`, as `mlx-community/Qwen3.5-4B-MLX-4bit`) runs through the GGUF loader
+(`src/llm/mlxg.ail`): `config.json` becomes the metadata llama.cpp's converter writes, each
+tensor gets its GGUF name, the 4- and 8-bit matrices stay in the mapped file (`FMT_MLX`) and
+the small tensors are read once with the converter's changes (`ssm_a` is `-exp(A_log)`).
+The gated delta net's value heads stay in Hugging Face's order (value head `h` reads key head
+`h / (nv / nk)`, `Gdn.kdiv`), where llama.cpp's converter reorders them; the vision tower is
+not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
+prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
+
+**ACE-Step's planner.** `ail-llm ace-lm --models DIR --request JSON` is acestep.cpp's `ace-lm`
+(`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
+metadata the request lacks under the same constraint machine (phase 1), writes the audio
+codes with classifier-free guidance (phase 2), and writes `request0.json` beside the request
+with the same progress lines on standard error. Its model files (`acestep-5Hz-lm-*.gguf`,
+architecture `acestep-lm`) load as Qwen3 (`src/llm/acestep.ail` renames the header). Generate
+mode only; `--device`, `--max-seq`, `--no-fa`, `--no-batch-cfg` and `--clamp-fp16` are taken
+and ignored. Against ace-lm on the CPU (0.6B Q8_0, 2026-12-19): phase 2's prompt ids are the
+same, phase 1's greedy text the same but one digit, and phase 2's first code distribution
+within 0.013 nats (KL); the codes themselves differ, as any two backends' do. It runs on the
+CPU for now.
+
+**The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8]` runs
+acestep.cpp's `ace-synth` text side (`src/media/ace_front.ail`, ported from its MIT sources):
+its byte-level BPE with its own pre-tokenizer (`bpe.h`), the causal text encoder whose last
+hidden states are kept (the file of architecture `acestep-text-enc` in `DIR`, `qwen3-enc.h`),
+the lyric rows of that encoder's table, the condition encoder of the DiT file named by the
+request's `synth_model` (lyric encoder with its 128-position window on alternate layers, timbre
+encoder, text projection, `cond-enc.h`) packed as the DiT takes them, and the FSQ detokenizer of
+the request's `audio_codes` (`fsq-detok.h`). The result is `AceCond`, what the DiT
+(`src/media/ace_dit.ail`) takes; the tokenizer (`fsq-tok.h`, latents to codes for covers) is
+`ace_fsq_tokenize`. The stacks are `enc_qwen3` stacks of `src/llm/enc.ail`. Each stage's
+weights leave memory after it (`fs.drop`), as ace-synth unloads each model.
+
+| option | |
+|---|---|
+| `--act 8` | the 8-bit activation mode: every product's inputs rounded to `i8` a block of 32, as ggml's CPU products round them for Q8_0 weights; about 3 times faster than the exact mode |
+| `--dit FILE`, `--text-encoder FILE` | the files, instead of those in `--models` |
+| `--dump DIR` | `text_hidden.bin`, `lyric_embed.bin`, `enc_hidden.bin`, `detok_output.bin` in acestep.cpp's `--dump` format (`debug.h`), and the token ids in `ids.txt` |
+| `--check DIR` | each stage against acestep.cpp's dumps there: max abs error, cosine, SNR |
+| `--tokenize LATENTS.bin` | the FSQ tokenizer of a latent dump; with `--check`, against its `fsq_codes.bin` |
+| `--reps N` | run the request N times (timing) |
+
+Against acestep.cpp de858d8 on the CPU (cloud x86-64, 4 threads, the 2B turbo Q8_0 DiT file,
+2026-12-19), a 3-minute request (82 caption tokens, 541 lyric tokens, 900 audio codes); errors
+are SNR against an f64 NumPy run of the same dequantized weights:
+
+| stage | ail-llm `--act 8` | ail-llm exact | acestep.cpp | acestep.cpp AVX2 only |
+|---|---|---|---|---|
+| text encoder | **0.48-0.60 s**, 28.0 dB | 1.4-1.9 s, 100.1 dB | 0.51-0.58 s, 28.1 dB | 0.58-0.64 s |
+| condition encoder | **2.7-3.2 s**, 28.6 dB | 7.6-8.1 s, 100.8 dB | 3.0-4.0 s, 28.6 dB | 3.2-3.4 s |
+| detokenizer | **4.6-5.5 s**, 55.3 dB | 15.8-16.0 s, 121.5 dB | 7.5-10.2 s, 46.7 dB | 8.2-9.0 s |
+| peak memory | **1.16-1.39 GB** | 1.11-1.14 GB | 1.54 GB | 1.54 GB |
+
+The token ids are acestep.cpp's and the lyric rows the same bits. The tokenizer of a 10-second
+cover's latents gives the f64 run's 50 codes in the exact mode, 35 in the 8-bit mode and 34 in
+acestep.cpp (a code is six rounded values, so small errors move some). The detokenizer is
+faster because every code of a run shares each product (`ACE_DETOK_RUN` codes), where
+acestep.cpp runs one graph a code.
+
+`--gpu-token q35` runs such a directory's whole token on the GPU through ail-llm's own plan
+(`src/llm/gq35.ail`; also `./run.sh q35 MODEL_DIR PROMPT [N]` and `./run.sh q35bench`): one
+command buffer a token, the 4-bit products by std.gpu.quant's `gemv_u4f` and, for prompt
+passes of up to `AIL_LLM_Q35_PASS` (64) tokens, `gemm_u4f` where the device has SIMD groups,
+else a threadgroup product (`AIL_LLM_Q35_GEMV=tg` forces it). Its numbers are not the CPU's
+bits; the greedy tokens were the CPU's and mlx-lm's on the checked prompts (lavapipe,
+2026-12-19). The recurrent state cannot go back, so a request reuses the device's positions
+only when it extends the last one.
 
 `./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
@@ -912,7 +984,8 @@ tokens of `--no-lookup`.
 ## Task shape knobs (timing only, same bits)
 
 `AIL_LLM_TASKS=N` sets the rows a task of each product's parallel loop takes (`0`: 128),
-`AIL_LLM_TASKS=w` one contiguous run of rows a worker of the pool, and `AIL_LLM_FUSE=1`
+`AIL_LLM_TASKS=w` one contiguous run of rows a worker of the pool (two a worker from 8
+threads, where a late run would hold the rest: 12-thread decode +3-4%; `wN` exactly N runs), and `AIL_LLM_FUSE=1`
 runs a one-token step's gate, up, SwiGLU and the packing of down's input as one parallel
 region (needs `w` or 512: with 128-row tasks it is slower); passes of several tokens
 always do (`mlp_k`, 128 rows of gate and of up a task). Where AIL's fused kernels run
@@ -941,14 +1014,16 @@ count near whole rounds of the pool (16 tasks of 96 rows on 8 threads, not 12 of
 leave a thread more work than it needs (IQ4_XS on 8 threads: 35 tasks run as 18 chunks of
 two), the tasks are at most 4 a thread, the larger first, each taking its rows a group of
 down's inputs at a time; elsewhere a task is a group, as before. `AIL_LLM_FFN_SPLIT=apart`
-packs down's input apart instead, for timing. In the 8-bit mode a GGUF block keeps its activations token-major in
+packs down's input apart instead, for timing. BitNet (TQ2_0, and TQ1_0 as TQ2_0) takes this path too: its norm before `o` runs on each run's tokens as they are packed, and down's input, normed a token at a time, is packed apart. In the 8-bit mode a GGUF block keeps its activations token-major in
 one list (`src/llm/pfglue.ail`): each norm packs as it scales, the products write their rows
 straight into the block with the bias or the residual added, the gate/up tasks pack down's
 input themselves, new half-precision KV blocks are built on the pool, and the collector may
 allocate 128 MB between collections while the prompt's blocks run (`AIL_LLM_PF_GC_MB=N`, 0
 leaves it automatic; peak memory about 110 MB higher). `AIL_LLM_CPU_GLUE=0` keeps the
 feature-major path and the collector as it is; `AIL_LLM_GLUE_PARTS=N` sets the parts a run of 16
-tokens is packed in. The numbers are the same either way (timing only). A block's attention on the
+tokens is packed in. With 8 or more threads such a block takes 512 tokens instead of 128 (its per-run
+regions and product tasks then have work for every thread; peak memory about 40 MB higher on a 1B-1.5B
+file); `AIL_LLM_CHUNK=N` sets a block's tokens for timing. The numbers are the same either way (timing only). A block's attention on the
 half-precision cache runs in tiles, a task being one KV head and 4 query tokens (all its query heads),
 so each block of 16 keys and values is read once for the tile's rows and the blocks past a tile's
 tokens are skipped; the numbers are the token tasks' bit for bit (`AIL_LLM_CPU_FLASH=0` keeps a task
@@ -999,6 +1074,13 @@ A model can be one GGUF file in place of a model directory, in every command:
 tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
 CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```
+
+The file is mapped, and its pages come in as the first prompt touches them. On Linux, a file on a
+network or host-shared mount (9P, which includes a Windows drive such as `/mnt/e` under WSL2, NFS, SMB,
+sshfs, rclone) is read into memory at load instead, with a line on stderr saying so: there each page
+of a mapping is a round trip of its own and is not kept between runs, which made prompts 2 to 3
+times slower (issue 424). The same numbers either way. A file over three quarters of the available
+memory is still mapped. `AIL_LLM_READ=1` always reads, `AIL_LLM_READ=0` always maps.
 
 The config, the tokenizer and the chat template come from the file's metadata, and the
 weights are read in place from the mapped file. What is there:
@@ -1205,6 +1287,30 @@ took 16 s before):
 | Q5_0 | `--act 8` | 0.52 | 17.9 | 0.51 | 12.7 | 39 (pp64) / 14.3 |
 | TQ2_0 experts | exact | under 0.22 | 12.5 | under 0.22 | 7.0 | |
 | TQ2_0 experts | `--act 8` | 0.22 | 21.8 | 0.22 | 10.4 | |
+
+### Guessing experts a layer early (`AIL_LLM_PF_PROBE`, `AIL_LLM_MOE_PREFETCH`)
+
+Layer T's own router, applied to an earlier layer's input through T's FFN norm, guesses T's
+experts before T runs (src/llm/moepf.ail). Share of the experts T then picked that the guess one
+layer ahead holds in its top `used` / top `2 * used`, decode on 16 varied prompts (cloud x86,
+2026-12-19, 500 to 750 tokens a model; `--no-lookup`):
+
+| model | top used | top 2 used | previous token's picks |
+|---|---|---|---|
+| OLMoE 1B-7B Q4_K_M (64 experts, 8 used) | 0.78 | 0.92 | 0.48 / 0.59 |
+| Granite 3.1 1B-A400M Q4_K_M (32, 8) | 0.86 | 0.97 | 0.45 / 0.64 |
+| gpt-oss-20b MXFP4 (32, 4) | 0.82 | 0.95 | 0.41 / 0.53 |
+| Qwen3-30B-A3B Q4_K_M (128, 8) | 0.84 | 0.96 | 0.41 / 0.51 |
+
+`AIL_LLM_PF_PROBE=1` prints the guesses and picks to stderr; `python3 tools/pf_score.py FILE`
+scores them. `AIL_LLM_MOE_PREFETCH=N` asks the system to start reading the guessed experts of
+the next N layers of a mapped file (`AIL_LLM_MOE_PF_N` experts a layer, default `used`). Neither
+changes a number. On the cloud box with the 18.6 GB Qwen3-30B-A3B and about 6 GB of page cache,
+decode is bound by the disk's bandwidth (about 1.3 GB/s) and the hint gains nothing (decode 2.4
+to 2.7 tok/s either way with 8 experts, 1.8 with 16); with the model resident it costs the
+router twice (OLMoE decode -22%). It stays opt-in. In that over-memory case llama.cpp
+(`--repack 0`, mapped) gives prompt 4.4 / decode 2.2 tok/s against our 4.8 to 6.1 / 2.4 to 2.7.
+Mapping a file larger than memory and swap on Linux needs kksimp/ail PR 2797.
 
 ## State-space models (Mamba and its hybrids)
 
@@ -1446,6 +1552,51 @@ same seed and logits within its rounding the text is llama.cpp's
 ([ARCHITECTURES.md](ARCHITECTURES.md), "Diffusion language models"). A pass is the whole
 text, so a step costs a prompt pass of `-ub` tokens and each masked position's head.
 
+## Speech recognition (`whisper`)
+
+`whisper` transcribes a WAV file with an encoder-decoder speech recognizer of the Whisper
+family, read from an MLX directory (`config.json`, `weights.safetensors` in half precision),
+with the byte-pair vocabulary `multilingual.tiktoken` beside it (or `--vocab FILE`; the file
+ships in the reference's and mlx-whisper's packages, `assets/multilingual.tiktoken`). It is
+the reference's long-form `transcribe` (`src/media/whisper_run.ail`): 30-second windows of
+the log-mel spectrogram, each chained to the next by the timestamps the decoder writes, the
+text so far as the prompt, greedy decoding with the reference's logit filters (no blank start,
+no speaker tags or music signs, the timestamp rules), and the fallback to temperatures 0.2 to
+1.0 (best of 5) when a window's text compresses too well or its average log probability is
+under -1. With `--words` each word gets its times from the cross-attention of the model's
+alignment heads (`alignment_heads` in the weights): softmax over the window's frames,
+standardized, median-filtered, averaged, then dynamic time warping, as the reference does.
+
+```sh
+./run.sh whisper MODEL_DIR song.wav --words --hallucination-silence 2.0
+./run.sh whisper MODEL_DIR talk.wav --json > talk.json
+```
+
+| option | what it does |
+|---|---|
+| `--words` | word timestamps (and the reference's word-based seeking) |
+| `--json` | the text and every segment with its tokens, times and words `[word, start, end, probability]` |
+| `--language L` | the language token (`en` default) |
+| `--task translate` | the translate task token |
+| `--hallucination-silence S` | skip silences over `S` seconds around a segment whose words look hallucinated (needs `--words`) |
+| `--no-speech-threshold P` | skip a window whose no-speech probability is over `P` and whose log probability is under -1 (off by default) |
+| `--temperature T`, `--no-fallback` | one temperature, or no fallback |
+| `--seed N` | the draws of the fallback's sampling |
+| `--verbose` | each segment on standard error as it is made |
+
+The input is a RIFF/WAVE file: 16-bit, 24-bit or 32-bit PCM or 32-bit float, channels
+averaged; at 16 kHz the samples are the reference's exactly (16-bit), other rates are
+resampled by a windowed-sinc filter (not ffmpeg's, so the numbers differ slightly).
+Every product is computed in single precision (`scores32_f16` over the half-precision
+weights); the encoder's attention reads its keys and values in half precision, in one fused
+pass a head (scores, online softmax and weighted values in single precision, `attend_f16`),
+about 4x faster than scoring and mixing in two passes; `AIL_LLM_WHISPER_ATT=f32` keeps them
+in single precision. The reference's numbers are those of PyTorch in single precision on the
+CPU; at temperature 0 the words match it on the test recordings and the word times are the
+same or within 40 ms. Where a window falls back to sampling, the draws differ from PyTorch's,
+so that window's text (and the windows it prompts) can differ, as between any two runners.
+`AIL_LLM_WHISPER_PROF=1` prints the encoder's stage times.
+
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
@@ -1492,6 +1643,32 @@ prompts both ways, checks the ids are identical and prints tok/s, drafted and ch
 and a load-independent estimate; stderr's `pass sizes:` and `pass costs:` lines show the
 passes fed and the costs in use (`k:cost/passes timed in this run`, `t` where still the
 table's). `AIL_LLM_PASS_SCALE=150` (testing only) makes multi-token passes 1.5x dearer.
+
+`./run.sh defaultbench MODEL.gguf [N] [--reps R] [--llama DIR] [-- --act 8]` measures decode as
+it runs by default (drafts on) on four fixed texts (`tools/draftbench/default/`: an edit of
+code, new code, a chat answer, a summary; the chat template written out, so both programs
+read the same ids) against `--no-lookup`, llama.cpp's `llama-completion` and its lookup
+example `llama-lookup` (`--llama` is llama.cpp's `build/bin`; it runs with `--no-repack
+-ngl 0`, `LLAMA_REPACK=1` and `LLAMA_NGL` change that). Greedy, R runs each interleaved,
+the best decode tok/s counts; the drafted and plain runs must give the same ids. Cloud x86
+(4 cores, AVX512-VNNI), `--act 8`, 128 tokens, 2026-12-18:
+
+| model | ail-llm default | `--no-lookup` | llama.cpp | `llama-lookup` |
+|---|---|---|---|---|
+| 1.5B Q4_K_M | 30.0-31.6 | 28.9-30.2 | 19.2-20.4 | 19.8-22.9 |
+| 1.5B Q8_0 | 23.5-25.8 | 23.6-24.6 | 13.9-14.6 | 14.7-20.8 |
+| 1B Q4_K_M | 39.0-46.6 | 39.6-40.2 | 23.8-25.4 | 24.8-29.0 |
+
+Drafts add up to 16% (new code) and lose at most 3% (chat). That box is compute-bound at
+decode (llama.cpp: 6.2, 11.0 and 20.7 tok/s at 1, 2 and 4 threads), so a drafted token
+costs its share of the kernels' integer work: a pass of 2 tokens costs 1.56 steps, 4
+tokens 2.2-2.3, 5 to 8 about 3.2 (the kernels' lanes come in 4, 8 and 16), against
+llama.cpp's own batches of 2, 4 and 8 at 1.25, 1.84 and 2.74 of its slower step. Running a
+pass's packing and output split with fewer parallel regions changed nothing. In the exact
+mode a pass of 2 costs 2 to 3 steps (Q4_K_M) and 4.5 (Q8_0, whose three planes have no
+multi-token kernel), so the timed costs keep drafts to long copies there. A history of
+earlier outputs as reference text, replayed over the 18 draftbench and defaultbench prompts
+with the other 17 outputs, came out level (-4% to +10% a prompt), so it is not kept.
 
 Drafts also come from the output's form ([src/llm/forms.ail](../src/llm/forms.ail)), with
 the same policy and a record and loss budget of their own, and only with drafts on
@@ -1637,6 +1814,34 @@ a draft still does not pay and the self-check turns it off (64 tokens: 12.1 tok/
 assistant against 15.8 plain). llama.cpp gains with it on this box (19.3 tok/s against
 13.1 plain). Prompts gain: 145 tokens with `--act 8` 16.4 tok/s a token at a time, 33.1 in
 passes (cloud x86, 4 threads); without `--act 8` the passes gain nothing on this box.
+
+**The model's own multi-token prediction blocks.** `--helper mtp` drafts with the blocks
+that Qwen 3.5 and 3.6 (`qwen35`, `qwen35moe`) and GLM 4.5 and later (`glm4`, `glm4moe`)
+files keep after their layers (`nextn_predict_layers`; [src/llm/mtp.ail](../src/llm/mtp.ail)),
+which the main pass leaves out, as llama.cpp's `--spec-type draft-mtp` runs them. Files
+that keep the blocks in a sidecar (llama.cpp's `mtp-MODEL.gguf`, as ggml-org publishes
+Qwen 3.5 4B and Qwen 3.6) take `--helper mtp-MODEL.gguf`. At position P the block reads
+token P and the main model's last hidden state at P - 1 after its final norm, each
+RMS-normed, joined, through `eh_proj`, then its one layer with a cache of its own and its
+norm; its state gives the logits through the head, and the next drafted position reads it.
+It runs in turn with the main model (CPU decode). A draft scores the head's first 32,768
+rows (`MTP_ROWS`; BPE vocabularies keep their frequent tokens first) and the prefix's
+tokens past them, or the whole head where more than one token of the prefix in ten is past
+them (Chinese, say); `--helper-head N` sets the rows. The drafts go through the usual
+checked pass and the self-check, so output is the main model's alone.
+
+Measured (cloud x86, 4 threads, greedy, `--act 8`, 6 prompts of
+`tools/draftbench/mtp/mtpbench.py`, 96 tokens, best of 2): output the same as plain
+decoding, and where the two runs had the same prefix the drafts were llama.cpp's
+`draft-mtp` ones (Qwen 3.5 0.8B: `311 198 1445` after 37 tokens in both). Qwen 3.5 4B
+Q4_K_M with ggml-org's Q4_0 sidecar: 8.0 tok/s plain, 7.9 with `--helper mtp-...gguf`
+(65-80% of drafted tokens chosen), llama.cpp 8.6 plain and 11.3 with `draft-mtp`. The
+drafts are good; what does not pay here is the check: a pass of 2 tokens costs 1.2-1.5 steps
+and of 4 tokens 1.8-2.3 (products 1.8 times one token's), llama.cpp's about 1.3, so the
+self-check keeps it off most of the time. Qwen 3.5 0.8B Q8_0 (blocks in the file): plain
+27.8, with the blocks 23.7 (whole head), llama.cpp 41.2 plain and 38.8 with `draft-mtp` (its head is a
+third of a step). It is kept for machines where a pass of a few tokens is cheap (bandwidth-
+bound ones) and for when the few-token kernels are.
 
 ## The checker gate, an opt-in mode (`--gate`)
 
@@ -1832,7 +2037,7 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
     [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact]
     [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh [--gpu-ctx N]]
     [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]
-    [--helper MODEL_DIR [--helper-k K] [--helper-p P] [--helper-threads N]
+    [--helper MODEL_DIR|mtp [--helper-k K] [--helper-p P] [--helper-threads N]
         [--helper-act 8|exact] [--helper-head N] [--threads N] [--helper-force]]
     [--hello] [--cancel-file PATH]
 ```
@@ -1851,6 +2056,190 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
   repeats only), and the output is that of plain decoding. The `--hello` line says
   `"helper": true` when one was placed.
 
+## The music DiT (`ace-dit`)
+
+`ace-dit` runs the music engine's 2B diffusion transformer, the flow-matching model that
+turns a song's conditions into audio latents (`src/media/ace_dit.ail`), from a Q8_0 GGUF
+file as acestep.cpp reads it (turbo: 8 steps, shift 3; SFT and base: more steps with
+classifier-free guidance). For now its inputs are acestep.cpp's own dumps (`ace-synth
+--dump DIR`): `enc_hidden.bin` (the text and lyric encoder's states), `context.bin` (the
+source latents and mask, 128 channels a frame) and `noise.bin`. It writes each step's
+`dit_stepN_vt.bin` and `dit_stepN_xt.bin` and the result `dit_x0.bin` in the same format,
+so the two compare file by file.
+
+```sh
+./run.sh ace-dit DIT-turbo-Q8_0.gguf dump out                                    # turbo, 8 steps
+./run.sh ace-dit DIT-sft-Q8_0.gguf dump out --steps 50 --shift 1 --guidance 7    # SFT with guidance
+```
+
+| option | what it does |
+|---|---|
+| `--steps N` | sampler steps (8) |
+| `--shift S` | the schedule: `t' = S t / (1 + (S - 1) t)`, `t = 1 - i/N` in single precision (3) |
+| `--guidance G` | over 1, a second pass with the null condition and acestep.cpp's APG guidance (momentum -0.75, norm 2.5, in double) |
+| `--seed N` | noise from Philox4x32-10 and Box-Muller rounded to bf16, as acestep.cpp draws it, in place of `noise.bin` |
+| `--noise-only` | write that noise and stop |
+| `--exact` | activations in single precision (default: 8-bit, as acestep.cpp's Q8_0 products quantize them) |
+| `--gpu` | the layers' Q8_0 products on the GPU (`src/media/ace_dit_gpu.ail`: std.gpu's batched float product, matrices mapped from the file, f32 activations); norms, attention and the sampler stay on the CPU. Needs an AIL with Q8_0 in `quant.gemm_k_pipeline` |
+
+A step is 24 layers: AdaLN from the timestep, self-attention (rope, 16 query heads over 8
+key heads, every other layer a window of 128 frames either side), cross-attention to the
+encoder states (their keys and values computed once a run), and a SwiGLU MLP. With
+guidance the null condition is one vector repeated, so its cross-attention output is the
+same for every frame and is computed once a layer. `AIL_ACE_PROF=1` prints each step's
+time by stage.
+
+Against a single-precision NumPy forward of the same weights on a 30 s song (turbo, seed
+42) the first step's velocity is within 23.2 dB (acestep.cpp's 25.2 dB) and the result
+within 15.8 dB, the same as acestep.cpp's (diffusion amplifies each step's rounding). SFT
+with guidance 7, 10 steps: first step 31.4 dB (acestep.cpp 31.5), result 15.7 dB (20.1).
+Speed on 4 x86-64 cores (the cloud box; AIL's kernels use AVX2 and VEX VNNI), acestep.cpp's
+DiT at 4 threads built as is (AVX-512) and limited to AVX2:
+
+| run | ail-llm | acestep.cpp | acestep.cpp AVX2 |
+|---|---|---|---|
+| 30 s, turbo, 8 steps | 47-52 s | 62.7 s | 69.3 s |
+| 30 s, SFT, 10 steps, guidance 7 | 101 s | 202.5 s | 169.7 s |
+| 3 min, turbo, 8 steps | 397 s | 487.2 s | 445.4 s |
+
+Attention takes up to 32 tokens of one kv head at once, so each block of keys and values is
+widened once for all their rows (the same numbers as one token at a time).
+
+## Source separation (`demucs`)
+
+`demucs` splits a song into four stems (drums, bass, other, vocals) with the hybrid
+transformer splitter the music engine uses, read from its safetensors file: the PyTorch
+package's (half precision, read in place) or the MLX separator's own
+(`~/.cache/demucs-mlx/htdemucs.safetensors`, the same numbers in single precision with
+other names and layouts, turned into the first form on load; `src/media/demucs.ail`). A 4096-point STFT branch (real and
+imaginary parts as channels) and a waveform branch each run four encoder layers, a
+cross-domain transformer (five layers a branch, the middle two attending across) joins
+them, and four decoder layers each give the spectrogram (inverse STFT) and the waveform
+parts of each stem. The separation is the reference separators' (`apply_model` of the
+PyTorch package and of its MLX port, as the engine runs it: one shift, overlap 0.25,
+seed 0): the mix is shifted by a random offset of up to half a second (Python's
+`random.Random(seed).randint`, so the same offset), cut into 7.8 s segments that overlap by
+a quarter, and the segments are cross-faded with a triangular weight.
+
+```sh
+./run.sh demucs MODEL.safetensors song.wav -o stems          # stems/drums.wav ... stems/vocals.wav
+./run.sh demucs MODEL.safetensors song.wav --f32 --raw all.f32 --verbose
+```
+
+| option | what it does |
+|---|---|
+| `-o DIR` | where the four WAV files go (`separated`) |
+| `--f32` | 32-bit float WAV files (default 16-bit); either way each stem is divided by `max(1.01 peak, 1)` first, the reference's `rescale` |
+| `--raw FILE` | also every stem's samples unscaled as little-endian `f32`, stem then channel |
+| `--shifts N` | random shifts averaged (1); 0 takes none |
+| `--seed S` | the shifts' seed (0) |
+| `--overlap F` | segment overlap (0.25) |
+| `--verbose` | each segment's time on standard error; `DM_PROF=1` times each layer |
+
+The input is a WAV file (16, 24 or 32-bit integers or 32/64-bit float; mono is taken as
+two equal channels). Another rate than 44.1 kHz (the engine renders 48 kHz) is resampled to
+44.1 kHz with the windowed-sinc resampler the PyTorch package uses (julius `resample_frac`:
+24 zero crossings, roll-off 0.945); the stems are written at 44.1 kHz, as both reference
+separators write them. On a 48 kHz copy of the 20 s song the stems are within 5.9e-6 of
+PyTorch's (julius-resampled input, SNR 104-131 dB). The MLX separator resamples with the
+Mac's own converter instead, so its stems from 48 kHz input differ by that resampler's error. The products run in single precision (`scores32_f16`, the
+weights' halves widened exactly), norms and the rest in double. Against the PyTorch
+package in `float32` on a synthetic 20 s song (one shift, seed 0) every stem is within
+2.7e-6 (SNR 100-131 dB); each layer's output is within ~1e-6 of PyTorch's.
+Speed on 4 x86-64 cores (cloud, 2026-12-19), 20 s of audio, one shift:
+
+| | time |
+|---|---|
+| ail-llm | 16.5 s |
+| PyTorch, AVX2 only (as on the PC) | 10.4-10.6 s |
+| PyTorch as is (AVX-512) | 7.9-8.3 s |
+
+Each product runs through `dm_mm` (src/media/demucs_ops.ail), one kernel call per 128
+positions; each task keeps its own buffers; the residual branches' narrow 1x1 products run
+on rows padded to 16 numbers. The rest of the gap is mostly attention (`softmax_rows` in
+double, about 40% of a transformer layer): with AIL's single-precision attention kernel
+(`attend_f32`, pending in AIL) the same song takes 13.7-14.1 s.
+On the 3 min song: ail-llm 141 s, PyTorch AVX2 only 81 s, as is 64 s.
+
+## Dereverberation (`dereverb`)
+
+`dereverb` takes the room reverberation out of a voice recording with the band-split
+RoFormer the music engine's vocal polish uses, read straight from its half-precision ONNX
+file (`src/media/dereverb.ail`; the protobuf is parsed in AIL, `src/media/small_audio_ops.ail`).
+The graph's own weights and tables are found by walking its nodes: 63 frequency bands of a
+2048-point STFT (hop 512), each mapped to 128 numbers, 16 blocks that each attend across
+time and then across the bands (8 heads of 16, rotary positions, gated output, GELU
+feed-forward), a final norm, and a mask per band that multiplies the input spectrum.
+
+```sh
+./run.sh dereverb MODEL.onnx voice.wav dry.wav
+```
+
+The audio is processed as the engine does (`neural_dereverb`): each channel padded by 4.35 s
+(reflect), cut into 8.7 s pieces every 4.35 s, the pieces cross-faded over 0.87 s and
+averaged. The input must be 44.1 kHz (the model's rate); the output is a 32-bit float WAV.
+`AIL_DR_PROF=1` times each stage of a piece; `AIL_DR_ATT=f32` runs attention in single
+precision throughout (the default keeps keys and values in halves, `attend_f16`).
+
+Against onnxruntime on the same spectrum a piece's network output is at 60 dB SNR (112 dB
+with `AIL_DR_ATT=f32`). End to end against the engine (onnxruntime, NumPy STFT) on a 14.8 s
+reverberant voice, 29 dB SNR, max error 0.0033: onnxruntime itself moves by 26 dB when its
+input STFT changes by one rounding, so this is the model's sensitivity, not a mismatch.
+Speed on 4 x86-64 cores (AVX-512): 14.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in
+dense products and single-precision attention, AIL kernels in progress.
+
+## The music VAE (`ace vae`)
+
+`ace vae decode` turns the music model's latents (64 numbers a frame, 25 frames a second) into
+48 kHz stereo audio with the music engine's audio VAE (an Oobleck autoencoder, read from its GGUF
+file: `decoder.*`, BF16; `src/media/acevae.ail`). conv1 (64 to 2048 channels), five blocks (a snake,
+a transposed conv up by 10, 6, 4, 4 and 2, then three residual units of snake, dilated conv k 7,
+snake and conv k 1), a snake and conv2 (to 2 channels). The weight norm is folded in at load.
+
+```sh
+./run.sh ace vae decode VAE.gguf song.vae song.wav --chunk 256 --overlap 32 --format wav32
+```
+
+| option | what it does |
+|---|---|
+| `--chunk N` | latent frames a window decodes (1024, acestep.cpp's default; the engine passes 256) |
+| `--overlap N` | frames of context a side, decoded and cut (64; the engine passes 32) |
+| `--format wav16\|wav32` | 16-bit WAV normalised as acestep.cpp's (the 99.999th percentile of the absolute values to 1.0, then clipped), or the raw output as 32-bit float (default wav16) |
+
+The input is acestep.cpp's latent file (`neural-codec --encode`, `.vae`: flat `[T, 64]` little-endian
+`f32`), and the windows are acestep.cpp's tiled decode (each keeps `chunk - 2 overlap` frames; a song
+of at most `chunk` frames is one window). `AIL_VAE_TIME=1` prints each layer's time.
+
+Every conv is one call of `scores32_f32` (single-precision fused dots, ~200 GFLOP/s on 4 x86-64
+cores): the weights are the heads, one per output channel in key order, and the keys are K snake'd
+rows side by side, so key `t` starts one row after key `t - 1`. A dilated conv first sorts a block's
+rows by their residue modulo the dilation, so its taps are adjacent rows; a transposed conv by
+stride `s` is `s` two-tap convs (one per output phase). From the third block on, each task takes a
+segment of the output audio and runs the rest of the decoder for it alone (the segment plus the
+convs' reach a side, worked out backwards), so no 128-channel activation of a whole window is held.
+
+Against an f32 reference (numpy, the same tiling) on a 10.24 s window: max abs error 4.0e-6, SNR
+119 dB; acestep.cpp's CPU build is at 3.7e-3 and 61 dB (its conv rounds the activations to half
+precision). One 256-frame window on 4 x86-64 cores (AVX-512 cloud box; AIL uses AVX2): decode
+8.7-10.8 s, peak RSS 1.27 GB; acestep.cpp 17.4-20.3 s, 1.95 GB (as built, and AVX2-only).
+
+`ace vae encode` is the other way: a 48 kHz WAV (16, 24 or 32-bit; mono is doubled) to latents, the
+mean (the first 64 of conv2's 128 channels) as a `.vae` file, tiled as `neural-codec --encode` (windows
+of `chunk * 1920` samples, `overlap * 1920` of context a side; `src/media/acevae_enc.ail`). conv1 (2 to
+128), five blocks (three residual units at the block's input width, snake, a conv of `2 s` taps by stride
+`s` = 2, 4, 4, 6, 10), snake and conv2 (k 3). A strided conv is again one `scores32_f32` call: its keys
+are `2 s` rows side by side that start `s` rows apart. The first three blocks run per segment of the
+third block's output (512 rows, `AIL_VAE_ESEG`), each task from the audio it needs.
+
+```sh
+./run.sh ace vae encode VAE.gguf song.wav song.vae --chunk 256 --overlap 32
+```
+
+On the same box, 10.24 s of audio: encode 10.5 s, 1.42-1.45 GB peak; acestep.cpp 17.5-18.4 s, 1.77 GB
+(as built, and AVX2-only). Against an f32 reference: max abs error 3.9e-5, SNR 105 dB; acestep.cpp's
+latents are at 25 dB (the same f32 reference with the convs' inputs and weights rounded to half
+precision gives the same 25 dB).
+
 ## Layout
 
 ```
@@ -1859,8 +2248,13 @@ src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
 src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
+src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder with cross-attention
+src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
+src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
+src/media/whisper_ops.ail  products over half-precision rows, layer norm, GELU, attention, log-mel, WAV input
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
+src/llm/mlxg.ail       an MLX directory read as a GGUF file (Qwen 3.5): metadata from config.json, GGUF names, matrices in place
 src/llm/gmoe.ail       the mixtures' experts on the GPU (`--gpu-moe exact`): block kernels, folds, a pass's tokens batched
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
@@ -1903,6 +2297,11 @@ src/llm/chat.ail       chat templates (the ChatML family)
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
+src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
+src/media/ace_dit_gpu.ail the DiT's Q8_0 products on the GPU (`--gpu`)
+src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
+src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
+src/llm/media.ail      products for the media models: GGUF weights by name, 8-bit token-batched matmuls
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
