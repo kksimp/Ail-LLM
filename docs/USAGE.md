@@ -991,6 +991,13 @@ by three; after 19,025 tokens 4.35-4.52 and 5.43-5.46; the same logits.
 
 A model can be one GGUF file in place of a model directory, in every command:
 
+The file is mapped, and its pages come in as the first prompt touches them. On Linux, a file on a
+network or host-shared mount (9P, which includes a Windows drive such as `/mnt/e` under WSL2, NFS, SMB,
+sshfs, rclone) is read into memory at load instead, with a line on stderr saying so: there each page
+of a mapping is a round trip of its own and is not kept between runs, which made prompts 2 to 3
+times slower (issue 424). The same numbers either way. A file over three quarters of the available
+memory is still mapped. `AIL_LLM_READ=1` always reads, `AIL_LLM_READ=0` always maps.
+
 ```sh
 ./run.sh FILE.gguf "Write hello world in AIL" --chat
 ./run.sh serve FILE.gguf
