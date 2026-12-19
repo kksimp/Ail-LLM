@@ -119,26 +119,23 @@ pub fn g3_open(m Model) G3Dev ! Fail
     t0 := time.now_ms()
     dev := gpu.open() else err
         return Fail(msg: "--gpu-token g3: {err}")
-    lib := dev.library(G3_MSL.replace("G3_NT", G3_T.to_str())) else err
+    # One library: the shared kernels, and the products of G3_T tokens (a
+    # prompt pass) and of two (a step, a token a stream), on Metal with
+    # 32-lane SIMD groups a SIMD group a row.
+    fast := dev.msl_simd() and (env.get("AIL_LLM_G3_GEMV") else "") != "tg"
+    gm := if fast then G3_SIMD_MSL else G3_GEMV_MSL
+    g16 := gm.replace("G3_NT", G3_T.to_str())
+    g2 := gm.replace("G3_NT", "2")
+    lib := dev.library("{G3_MSL}\n{g16}\n{g2}") else err
         return Fail(msg: "--gpu-token g3: kernels: {err}")
     mut ps := Map[str, gpu.Pipeline]()
-    for e in ["g3_rms", "g3_gemv", "g3_prep", "g3_attn", "g3_swiglu"]
+    for e in ["g3_rms", "g3_prep", "g3_attn", "g3_swiglu"]
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "--gpu-token g3: {e}: {err}")
-    # The products of a step's few tokens (a stream each) unrolled for two.
-    lib2 := dev.library(G3_MSL.replace("G3_NT", "2")) else err
-        return Fail(msg: "--gpu-token g3: kernels: {err}")
-    ps["g3_gemv2"] = lib2.pipeline(dev, "g3_gemv") else err
-        return Fail(msg: "--gpu-token g3: g3_gemv: {err}")
-    # Metal with 32-lane SIMD groups: a SIMD group a row, no barriers.
-    fast := dev.msl_simd() and (env.get("AIL_LLM_G3_GEMV") else "") != "tg"
-    if fast
-        for nt in [G3_T, 2]
-            src := "{G3_MSL}\n{G3_SIMD_MSL}".replace("G3_NT", nt.to_str())
-            sl := dev.library(src) else err
-                return Fail(msg: "--gpu-token g3: SIMD kernels: {err}")
-            ps["g3_gemv_simd{if nt == 2 then "2" else ""}"] = sl.pipeline(dev, "g3_gemv_simd") else err
-                return Fail(msg: "--gpu-token g3: g3_gemv_simd: {err}")
+    stem := if fast then "g3_gemv_simd" else "g3_gemv"
+    for nt in [G3_T, 2]
+        ps["g3_gemv_{nt}"] = lib.pipeline(dev, "{stem}_{nt}") else err
+            return Fail(msg: "--gpu-token g3: {stem}_{nt}: {err}")
     mut layers := List[G3Layer]()
     for l in m.layers
         if l.qn.len() != c.hd or l.kn.len() != c.hd or l.moe != none
@@ -216,16 +213,17 @@ fn g3_bits(x float) int
 ## The product `out[t * ostride + r - r0] (+)= mat[r] . x[t]` of rows `r0 ..
 ## r0 + rows` for the `nt` tokens of `x`.
 fn G3Dev.prod(self, a G3Mat, x gpu.Buffer, out gpu.Buffer, has_res bool, nt int, r0 int, rows int, ostride int) gpu.Job
+    p := self.ps[(if nt <= 2 then "g3_gemv_2" else "g3_gemv_{G3_T}")]
     if self.fast
         return gpu.Job(
-            p: self.ps[(if nt <= 2 then "g3_gemv_simd2" else "g3_gemv_simd")],
+            p: p,
             bufs: [a.w, x, out],
             consts: [a.fmt, a.cols, g3_row_bytes(a.fmt, a.cols), r0, nt, ostride, if has_res then 1 else 0, rows],
             n: (rows + 3) / 4 * 128,
             tg: 128,
         )
     gpu.Job(
-        p: self.ps[(if nt <= 2 then "g3_gemv2" else "g3_gemv")],
+        p: p,
         bufs: [a.w, x, out],
         consts: [a.fmt, a.cols, g3_row_bytes(a.fmt, a.cols), r0, nt, ostride, if has_res then 1 else 0],
         n: rows * 64,
@@ -411,41 +409,6 @@ G3_MSL := """
         }
     }
 
-    // out[t * ostride + r] (+)= row r0 + r of the matrix . x[t], for the nt (<= G3_NT) tokens: a threadgroup of 64 a row,
-    // a thread a piece of 8 columns at a time; the token loop is unrolled to G3_NT (tokens past nt read rows of x that
-    // are there and are not written).
-    kernel void g3_gemv(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
-        constant int &fmt [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rbytes [[buffer(5)]], constant int &r0 [[buffer(6)]],
-        constant int &nt [[buffer(7)]], constant int &ostride [[buffer(8)]], constant int &has_res [[buffer(9)]],
-        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
-        threadgroup float sh[G3_NT * 64];
-        long rb = long(r0 + int(g)) * long(rbytes);
-        float acc[G3_NT];
-        for (int k = 0; k < G3_NT; k++) acc[k] = 0.0f;
-        float wv[8];
-        int np = cols / 8;
-        int c4 = cols / 4;
-        for (int c = int(t); c < np; c += 64) \{
-            g3_piece(w, rb, fmt, c, wv);
-            float4 w0 = float4(wv[0], wv[1], wv[2], wv[3]);
-            float4 w1 = float4(wv[4], wv[5], wv[6], wv[7]);
-            for (int k = 0; k < G3_NT; k++) \{
-                device const float4 *xk = x + long(k) * long(c4) + long(2 * c);
-                acc[k] += dot(w0, xk[0]) + dot(w1, xk[1]);
-            }
-        }
-        for (int k = 0; k < G3_NT; k++) sh[k * 64 + int(t)] = acc[k];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint s = 32; s > 0; s >>= 1) \{
-            if (t < s) for (int k = 0; k < G3_NT; k++) sh[k * 64 + int(t)] += sh[k * 64 + int(t + s)];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (int(t) < nt) \{
-            long o = long(t) * long(ostride) + long(g);
-            out[o] = (has_res != 0 ? out[o] : 0.0f) + sh[int(t) * 64];
-        }
-    }
-
     // Each query and key head RMS-normed (qn, kn) and rotated (NeoX halves, the whole head), the key and value written to
     // the token's stream's caches at its position (tp: stream, position a token). A threadgroup of hd a head.
     kernel void g3_prep(device const float *qb [[buffer(0)]], device const float *kb [[buffer(1)]], device const float *vb [[buffer(2)]],
@@ -564,10 +527,49 @@ G3_MSL := """
     }
 """
 
+## The product of `G3_NT` tokens (the name says how many), a threadgroup of 64
+## a row; appended to `G3_MSL` once for each count.
+G3_GEMV_MSL := """
+    // out[t * ostride + r] (+)= row r0 + r of the matrix . x[t], for the nt (<= G3_NT) tokens: a threadgroup of 64 a row,
+    // a thread a piece of 8 columns at a time; the token loop is unrolled to G3_NT (tokens past nt read rows of x that
+    // are there and are not written).
+    kernel void g3_gemv_G3_NT(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &fmt [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rbytes [[buffer(5)]], constant int &r0 [[buffer(6)]],
+        constant int &nt [[buffer(7)]], constant int &ostride [[buffer(8)]], constant int &has_res [[buffer(9)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float sh[G3_NT * 64];
+        long rb = long(r0 + int(g)) * long(rbytes);
+        float acc[G3_NT];
+        for (int k = 0; k < G3_NT; k++) acc[k] = 0.0f;
+        float wv[8];
+        int np = cols / 8;
+        int c4 = cols / 4;
+        for (int c = int(t); c < np; c += 64) \{
+            g3_piece(w, rb, fmt, c, wv);
+            float4 w0 = float4(wv[0], wv[1], wv[2], wv[3]);
+            float4 w1 = float4(wv[4], wv[5], wv[6], wv[7]);
+            for (int k = 0; k < G3_NT; k++) \{
+                device const float4 *xk = x + long(k) * long(c4) + long(2 * c);
+                acc[k] += dot(w0, xk[0]) + dot(w1, xk[1]);
+            }
+        }
+        for (int k = 0; k < G3_NT; k++) sh[k * 64 + int(t)] = acc[k];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 32; s > 0; s >>= 1) \{
+            if (t < s) for (int k = 0; k < G3_NT; k++) sh[k * 64 + int(t)] += sh[k * 64 + int(t + s)];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (int(t) < nt) \{
+            long o = long(t) * long(ostride) + long(g);
+            out[o] = (has_res != 0 ? out[o] : 0.0f) + sh[int(t) * 64];
+        }
+    }
+"""
+
 ## `g3_gemv` with a SIMD group of 32 lanes a row (four rows a threadgroup of 128), the lanes' sums by `simd_sum`;
 ## appended to `G3_MSL` (its `g3_piece`), Metal only.
 G3_SIMD_MSL := """
-    kernel void g3_gemv_simd(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
+    kernel void g3_gemv_simd_G3_NT(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
         constant int &fmt [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rbytes [[buffer(5)]], constant int &r0 [[buffer(6)]],
         constant int &nt [[buffer(7)]], constant int &ostride [[buffer(8)]], constant int &has_res [[buffer(9)]], constant int &rows [[buffer(10)]],
         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
