@@ -26,7 +26,7 @@ pub struct SvDit
     # Attention with half-precision keys and values (AIL's `attend_f16`, the default; the engine runs the reference in
     # half precision on the GPU): twice as fast as single-precision keys and values (`SV_ATT=f32`), 89 dB against 126
     # dB for one estimator pass.
-    pub att16 bool
+    pub att int
     # Per layer, the query-key-value matrix with permuted query and key rows (`sv_qkv_perm`).
     qkv List[SvMat]
     # Nanoseconds spent per part of the estimator (`SV_DIT_PARTS`), printed by `sample` when `SV_PROF=1`.
@@ -39,7 +39,16 @@ pub fn sv_dit(wt SvWeights) SvDit
     hid := wt.shape("dit.estimator.x_embedder.weight")[0]
     merge := wt.shape("dit.estimator.cond_x_merge_linear.weight")[1]
     qkv := [sv_qkv_perm(wt, "dit.estimator.transformer.layers.{l}.attention.wqkv.weight", hid) par for l in 0..n]
-    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), maxpos: 0, att16: (env.get("SV_ATT") else "") != "f32", qkv: qkv, tm: [0 for _i in 0..SV_DIT_PARTS.len()])
+    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), maxpos: 0, att: sv_att_mode(env.get("SV_ATT") else ""), qkv: qkv, tm: [0 for _i in 0..SV_DIT_PARTS.len()])
+
+## The attention form `SV_ATT` names: 0 half-precision keys and values (`attend_f16`, the default), 1 single precision
+## through score rows (`f32`), 2 single precision through AIL's `attend_f32` (`f32k`).
+fn sv_att_mode(s str) int
+    if s == "f32"
+        return 1
+    if s == "f32k"
+        return 2
+    0
 
 ## The rotary tables for positions below `n`: the reference's `1 / 10000^(2i / hd)` in single precision, angle
 ## `t * f` rounded to single, then its cosine and sine rounded to single.
@@ -102,11 +111,11 @@ fn sv_ada_part(x List[float], a int, e int, n int, g List[float], w List[float],
 ## The rotary turn of every head of `nt` tokens (number `off` on of each `stride` numbers of `xs`, `hid` of them). The
 ## query and key rows of `SvDit.qkv` are permuted so each head's pairs `(2i, 2i + 1)` lie at `(i, i + hd / 2)`; the
 ## scores are the same sums, and each half is one loop of plain arithmetic (vector lanes).
-fn SvDit.rope_all(self, xs List[float], nt int, stride int, off int) List[float]
+fn SvDit.rope_all(self, xs List[float], base int, nt int, stride int, off int) List[float]
     hd := hid / SV_HEADS
     half := hd / 2
     nc := (nt + 31) / 32
-    rows := [self.rope_part(xs, c * 32, nt.min(c * 32 + 32), stride, off, hd, half) par for c in 0..nc]
+    rows := [self.rope_part(xs, c * 32, nt.min(c * 32 + 32), stride, base * stride + off, hd, half) par for c in 0..nc]
     rows.flatten()
 
 fn SvDit.rope_part(self, xs List[float], a int, e int, stride int, off int, hd int, half int) List[float]
@@ -144,18 +153,28 @@ fn sv_qkv_src(r int, hid int, hd int, half int) int
 ## One pass of the estimator: `x` and `prompt` are `nt` frames of `SV_MELS` mels (`[frame][mel]`), `cond` `nt` frames of
 ## `hid`, `style` the speaker vector, `t` the flow time. Gives the velocity, `nt` frames of `SV_MELS`.
 pub fn SvDit.estimate(mut self, x List[float], prompt List[float], cond List[float], style List[float], t float, nt int) List[float]
+    self.estimate_n(x, prompt, cond, style, t, nt, 1)
+
+## `nb` passes of the estimator at the same flow time in one: `x`, `prompt` and `cond` hold `nb` sequences of `nt`
+## frames one after another and `style` `nb` speaker vectors. Every product runs over all `nb * nt` frames at once (the
+## weights read once a layer for both halves of the guidance); attention stays within each sequence. Gives the `nb`
+## velocities one after another, the numbers `estimate` gives for each sequence alone.
+pub fn SvDit.estimate_n(mut self, x List[float], prompt List[float], cond List[float], style List[float], t float, nt int, nb int) List[float]
     self.ropes(nt)
     e := "dit.estimator"
+    n2 := nb * nt
+    sd := self.style
     c := self.time_embed("t_embedder", t)
-    cp := sv_mm(wt.mat("{e}.cond_projection.weight"), wt.vec("{e}.cond_projection.bias"), cond, nt)
+    cp := sv_mm(wt.mat("{e}.cond_projection.weight"), wt.vec("{e}.cond_projection.bias"), cond, n2)
     mut xin := List[float]()
-    xin.reserve(nt * (2 * SV_MELS + hid + self.style))
-    for f in 0..nt
+    xin.reserve(n2 * (2 * SV_MELS + hid + sd))
+    for f in 0..n2
+        b := f / nt
         xin.extend(x[f * SV_MELS..(f + 1) * SV_MELS])
         xin.extend(prompt[f * SV_MELS..(f + 1) * SV_MELS])
         xin.extend(cp[f * hid..(f + 1) * hid])
-        xin.extend(style)
-    mut h := sv_mm(wt.mat("{e}.cond_x_merge_linear.weight"), wt.vec("{e}.cond_x_merge_linear.bias"), xin, nt)
+        xin.extend(style[b * sd..(b + 1) * sd])
+    mut h := sv_mm(wt.mat("{e}.cond_x_merge_linear.weight"), wt.vec("{e}.cond_x_merge_linear.bias"), xin, n2)
     mut skips := List[List[float]]()
     half := layers / 2
     for l in 0..layers
@@ -164,44 +183,49 @@ pub fn SvDit.estimate(mut self, x List[float], prompt List[float], cond List[flo
             ts := time.mono_ns()
             s := skips.pop() else unreachable("skip stack")
             mut cat := List[float]()
-            cat.reserve(2 * nt * hid)
-            for f in 0..nt
+            cat.reserve(2 * n2 * hid)
+            for f in 0..n2
                 cat.extend(h[f * hid..(f + 1) * hid])
                 cat.extend(s[f * hid..(f + 1) * hid])
-            h = sv_mm(wt.mat("{p}.skip_in_linear.weight"), wt.vec("{p}.skip_in_linear.bias"), cat, nt)
+            h = sv_mm(wt.mat("{p}.skip_in_linear.weight"), wt.vec("{p}.skip_in_linear.bias"), cat, n2)
             self.tick(0, ts)
         mut t0 := time.mono_ns()
-        a := self.ada_norm("{p}.attention_norm", self.ada("{p}.attention_norm", c), h, nt)
+        a := self.ada_norm("{p}.attention_norm", self.ada("{p}.attention_norm", c), h, n2)
         t0 = self.tick(1, t0)
-        qkv := sv_mm(self.qkv[l], List[float](), a, nt)
+        qkv := sv_mm(self.qkv[l], List[float](), a, n2)
         t0 = self.tick(2, t0)
-        qr := self.rope_all(qkv, nt, 3 * hid, 0)
-        kr := self.rope_all(qkv, nt, 3 * hid, hid)
-        t0 = self.tick(3, t0)
         mut o := List[float]()
-        if self.att16
-            ks, vs := sv_kv_f16(kr, qkv, nt, hid, 3 * hid, 2 * hid)
-            o = sv_attend_f16(qr, nt, ks, vs, nt, hid, SV_HEADS)
-        else
-            v := [qkv[f * 3 * hid + 2 * hid + c] for f in 0..nt for c in 0..hid]
-            o = sv_attend(qr, nt, sv_keys_h(kr, nt, hid, SV_HEADS), sv_values_t(v, nt, hid), nt, hid, SV_HEADS)
-        t0 = self.tick(4, t0)
-        h = sv_add(h, sv_mm(wt.mat("{p}.attention.wo.weight"), List[float](), o, nt))
+        o.reserve(n2 * hid)
+        for b in 0..nb
+            qr := self.rope_all(qkv, b * nt, nt, 3 * hid, 0)
+            kr := self.rope_all(qkv, b * nt, nt, 3 * hid, hid)
+            t0 = self.tick(3, t0)
+            if self.att == 2
+                kv := sv_kv_f32(kr, qkv, nt, hid, 3 * hid, b * nt * 3 * hid + 2 * hid)
+                o.extend(sv_attend_f32(qr, nt, kv, nt, hid, SV_HEADS))
+            elif self.att == 0
+                ks, vs := sv_kv_f16(kr, qkv, nt, hid, 3 * hid, b * nt * 3 * hid + 2 * hid)
+                o.extend(sv_attend_f16(qr, nt, ks, vs, nt, hid, SV_HEADS))
+            else
+                v := [qkv[(b * nt + f) * 3 * hid + 2 * hid + c] for f in 0..nt for c in 0..hid]
+                o.extend(sv_attend(qr, nt, sv_keys_h(kr, nt, hid, SV_HEADS), sv_values_t(v, nt, hid), nt, hid, SV_HEADS))
+            t0 = self.tick(4, t0)
+        h = sv_add(h, sv_mm(wt.mat("{p}.attention.wo.weight"), List[float](), o, n2))
         t0 = self.tick(5, t0)
-        b := self.ada_norm("{p}.ffn_norm", self.ada("{p}.ffn_norm", c), h, nt)
+        bn := self.ada_norm("{p}.ffn_norm", self.ada("{p}.ffn_norm", c), h, n2)
         t0 = self.tick(1, t0)
-        g := sv_mm(wt.mat("{p}.feed_forward.w1.weight"), List[float](), b, nt)
-        u := sv_mm(wt.mat("{p}.feed_forward.w3.weight"), List[float](), b, nt)
+        g := sv_mm(wt.mat("{p}.feed_forward.w1.weight"), List[float](), bn, n2)
+        u := sv_mm(wt.mat("{p}.feed_forward.w3.weight"), List[float](), bn, n2)
         t0 = self.tick(6, t0)
         gu := sv_swiglu(g, u)
         t0 = self.tick(7, t0)
-        h = sv_add(h, sv_mm(wt.mat("{p}.feed_forward.w2.weight"), List[float](), gu, nt))
+        h = sv_add(h, sv_mm(wt.mat("{p}.feed_forward.w2.weight"), List[float](), gu, n2))
         t0 = self.tick(8, t0)
         if l < half
             skips.push(h)
-    fin := self.ada_norm("{e}.transformer.norm", self.ada("{e}.transformer.norm", c), h, nt)
-    m := sv_silu(sv_mm(wt.mat("{e}.final_mlp.0.weight"), wt.vec("{e}.final_mlp.0.bias"), fin, nt))
-    sv_mm(wt.mat("{e}.final_mlp.2.weight"), wt.vec("{e}.final_mlp.2.bias"), m, nt)
+    fin := self.ada_norm("{e}.transformer.norm", self.ada("{e}.transformer.norm", c), h, n2)
+    m := sv_silu(sv_mm(wt.mat("{e}.final_mlp.0.weight"), wt.vec("{e}.final_mlp.0.bias"), fin, n2))
+    sv_mm(wt.mat("{e}.final_mlp.2.weight"), wt.vec("{e}.final_mlp.2.bias"), m, n2)
 
 ## Adds the time since `t0` to part `k` of `tm`; gives the time now.
 fn SvDit.tick(mut self, k int, t0 int) int
@@ -278,14 +302,23 @@ pub fn SvDit.sample(mut self, z List[float], prompt List[float], np int, cond Li
     zp := [0.0 for _i in 0..nt * SV_MELS]
     zc := [0.0 for _i in 0..cond.len()]
     zs := [0.0 for _i in 0..style.len()]
+    # The guidance's two halves, conditioned and not, stacked for `estimate_n`.
+    mut pp := px
+    pp.extend(zp)
+    mut cc := cond
+    cc.extend(zc)
+    mut ss := style
+    ss.extend(zs)
     ts := [sv_r(i.to_float() / steps.to_float()) for i in 0..steps + 1]
     mut t := ts[0]
     for s in 1..steps + 1
         dt := sv_r(ts[s] - ts[s - 1])
-        d1 := self.estimate(x, px, cond, style, t, nt)
-        d0 := self.estimate(x, zp, zc, zs, t, nt)
-        for i in 0..x.len()
-            d := sv_r(sv_r((1.0 + cfg) * d1[i]) - sv_r(cfg * d0[i]))
+        mut xx := x
+        xx.extend(x)
+        dd := self.estimate_n(xx, pp, cc, ss, t, nt, 2)
+        m := x.len()
+        for i in 0..m
+            d := sv_r(sv_r((1.0 + cfg) * dd[i]) - sv_r(cfg * dd[m + i]))
             x[i] = sv_r(x[i] + sv_r(dt * d))
         t = sv_r(t + dt)
         if (env.get("SV_PROF") else "") == "1"
