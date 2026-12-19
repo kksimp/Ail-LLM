@@ -51,7 +51,8 @@ The vision-language decoders (`qwen2vl`, `qwen3vl`, `hunyuan_vl`) run as text de
 their GGUF without the mmproj file: llama.cpp gives a text token the M-RoPE positions
 [p, p, p, 0], so the frequency pairs of the fourth section stay put and the others turn as plain
 rotation does (`mrope_rotates` in `src/llm/gguf_model.ail`). Qwen 3.5 (`qwen35`) is Qwen3-Next's
-hybrid with a dense MLP (`src/llm/gdn.ail`): fused `attn_qkv_gate`, `ssm_beta_alpha` (or `ssm_beta` and
+hybrid with a dense MLP (`src/llm/gdn.ail`; its MLX directories too, `src/llm/mlxg.ail`,
+[USAGE.md](USAGE.md)): fused `attn_qkv_gate`, `ssm_beta_alpha` (or `ssm_beta` and
 `ssm_alpha` apart, as unsloth's files keep them: `Gdn.alpha`), and value
 head h reading key head h mod the key heads, as ggml's `gated_delta_net` broadcasts. Qwen 3.5
 MoE (`qwen35moe`) is the same hybrid with Qwen3-Next's experts (softmax routing, always
