@@ -39,6 +39,12 @@ With neither `AIL_THREADS` nor `--threads` set, ail-llm caps the pool at the phy
 on a 5900X (12 cores, 24 threads, `--act 8`) 6 to 12 threads decoded 28 tok/s and 24 threads 21.
 `AIL_LLM_PHYSICAL=0` keeps every logical core.
 
+ail-llm runs AIL's pool in its `step` mode (`AIL_POOL=step`) unless `AIL_POOL` is set: workers and
+the main thread look for the next region for 3 ms before they sleep, so they stay awake through the
+serial gaps between a token's regions. Decode on a 5900X (`--act 8`, same tokens): 8 threads
++2.6-4.1%, 12 threads +0-2%; a 4-core x86-64 box +5%. It costs a little more CPU time while
+running. `AIL_POOL=spin` (any other value) keeps AIL's default pool.
+
 `run.sh` sets `AIL_HUGE_PAGES=1` unless it is already set: AIL then asks Linux for transparent huge
 pages over its heap, which cuts the page faults of a growing heap (prompts of 400 tokens 4-8% faster
 on a 4-core x86-64 box, peak resident size ~3% higher, the same bits). It does nothing on macOS
