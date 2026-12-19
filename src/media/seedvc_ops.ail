@@ -76,32 +76,51 @@ pub fn sv_pack(xs List[float], rows int, cols int, at fn(int, int) int) SvMat
         out.push_f32s_le(row)
     SvMat(d: bytes.from_list(out), off: 0, rows: rows, cols: cp, k: cols)
 
-## Tokens a task of `sv_mm` takes at once.
-SV_TOKS := 64
+## Tokens a task of a product takes at most when the tokens alone give every thread work.
+SV_TOKS := 384
 
-## The `nt` tokens of `m.k` numbers in `xs` times the rows of `m`, plus `bias` when it is not empty: `nt` tokens of
-## `m.rows` numbers. Tasks take chunks of `SV_TOKS` tokens; with fewer chunks than twice the threads, the rows are
-## split as well.
-pub fn sv_mm(m SvMat, bias List[float], xs List[float], nt int) List[float]
-    if nt == 0
-        return List[float]()
-    tk := SV_TOKS
-    nc := (nt + tk - 1) / tk
+## Fewest tokens a thread takes before the rows are split as well.
+SV_MIN_TOKS := 16
+
+## How a product of `nt` tokens by `rows` rows is cut into tasks: `(tk, nc, step, np)`, chunks of `tk` tokens (`nc` of
+## them) by blocks of `step` rows (`np` of them, `step` a multiple of 3). With enough tokens the chunks come in whole
+## rounds, one a thread (at most `cap` tokens each) and the rows stay whole, so no thread waits and each chunk widens
+## the rows once (1,300 tokens by 2,048 rows on 4 threads: 103 GMAC/s against 85 with 64-token chunks); with fewer
+## than `SV_MIN_TOKS` tokens a thread, one chunk and the rows in about one block a thread.
+pub fn sv_plan(nt int, rows int, cap int) (int, int, int, int)
     th := task.threads().max(1)
-    rp := if nc >= 2 * th then 1 else ((2 * th + nc - 1) / nc).min((m.rows + 47) / 48).max(1)
-    step := ((m.rows + rp - 1) / rp + 2) / 3 * 3
-    np := (m.rows + step - 1) / step
-    parts := [sv_mm_part(m, bias, xs, j % nc * tk, nt.min((j % nc + 1) * tk), j / nc * step, m.rows.min((j / nc + 1) * step)) par for j in 0..np * nc]
+    if nt >= th * SV_MIN_TOKS
+        mut nc := th * ((nt + th * cap - 1) / (th * cap))
+        tk := (nt + nc - 1) / nc
+        nc = (nt + tk - 1) / tk
+        return (tk, nc, rows, 1)
+    step := (((rows + th - 1) / th).max(48) + 2) / 3 * 3
+    (nt.max(1), 1, step, (rows + step - 1) / step)
+
+## The parts of a product planned by `sv_plan` (part `i * nc + c` is row block `i` of chunk `c`, `[t][r]`) as `nt`
+## tokens of `rows` numbers.
+pub fn sv_join(parts List[List[float]], nt int, rows int, tk int, nc int, step int, np int) List[float]
     if np == 1
         if nc == 1
             return parts[0]
         mut out := List[float]()
-        out.reserve(nt * m.rows)
+        out.reserve(nt * rows)
         for p in parts
             out.extend(p)
         return out
-    rows := [sv_mm_join(parts, t, nc, step, m.rows, tk) par for t in 0..nt]
-    rows.flatten()
+    ys := [sv_mm_join(parts, t, nc, step, rows, tk) par for t in 0..nt]
+    ys.flatten()
+
+## The `nt` tokens of `m.k` numbers in `xs` times the rows of `m`, plus `bias` when it is not empty: `nt` tokens of
+## `m.rows` numbers, in tasks as `sv_plan` cuts them.
+pub fn sv_mm(m SvMat, bias List[float], xs List[float], nt int) List[float]
+    if nt == 0
+        return List[float]()
+    # At most as many tokens as `scores32_f32` keeps in one block of heads (1.6 MB of singles), so each chunk widens
+    # the rows once (2,048-wide rows: 195 tokens).
+    tk, nc, step, np := sv_plan(nt, m.rows, SV_TOKS.min(1600000 / (4 * m.cols)).max(32))
+    parts := [sv_mm_part(m, bias, xs, j % nc * tk, nt.min((j % nc + 1) * tk), j / nc * step, m.rows.min((j / nc + 1) * step)) par for j in 0..np * nc]
+    sv_join(parts, nt, m.rows, tk, nc, step, np)
 
 ## Rows `r0` to `r1 - 1` of `m` times tokens `a` to `b - 1`: `[t - a][r - r0]` flat.
 fn sv_mm_part(m SvMat, bias List[float], xs List[float], a int, b int, r0 int, r1 int) List[float]
@@ -148,25 +167,25 @@ pub fn sv_conv1d(m SvMat, bias List[float], xs List[float], nt int, ci int, kk i
     no := nt + 2 * pad - dil * (kk - 1)
     if kk == 1 and pad == 0
         return sv_mm(m, bias, xs, nt)
-    # Tokens a task gathers: as many as fit 1.5 MiB of taps (so the product keeps them in the second level of the
-    # cache), 32 to 256.
-    tk := (1572864 / (4 * m.cols)).max(32).min(256) / 4 * 4
-    nc := (no + tk - 1) / tk
-    parts := [sv_conv_part(m, bias, xs, nt, ci, kk, dil, pad, c * tk, no.min((c + 1) * tk)) par for c in 0..nc]
-    parts.flatten()
+    # Tokens a task gathers at most: as many as fit 1.5 MiB of taps (so the product keeps them in the second level of
+    # the cache), 32 to 256.
+    cap := (1572864 / (4 * m.cols)).max(32).min(256)
+    tk, nc, step, np := sv_plan(no, m.rows, cap)
+    parts := [sv_conv_part(m, bias, xs, nt, ci, kk, dil, pad, j % nc * tk, no.min((j % nc + 1) * tk), j / nc * step, m.rows.min((j / nc + 1) * step)) par for j in 0..np * nc]
+    sv_join(parts, no, m.rows, tk, nc, step, np)
 
 ## Output tokens `a` to `b - 1` of `sv_conv1d`: their taps gathered, then the product on this task.
-fn sv_conv_part(m SvMat, bias List[float], xs List[float], nt int, ci int, kk int, dil int, pad int, a int, b int) List[float]
+fn sv_conv_part(m SvMat, bias List[float], xs List[float], nt int, ci int, kk int, dil int, pad int, a int, b int, r0 int, r1 int) List[float]
     g := sv_taps(xs, nt, ci, kk, dil, pad, a, b, m.cols)
     rb := 4 * m.cols
+    n := r1 - r0
     mut sc := List[float]()
-    sc.reserve((b - a) * m.rows)
-    sc.scores32_f32(g, 0, b - a, m.d, m.off, rb, m.cols, m.rows, 1.0)
+    sc.reserve((b - a) * n)
+    sc.scores32_f32(g, 0, b - a, m.d, m.off + r0 * rb, rb, m.cols, n, 1.0)
     if not bias.is_empty()
-        n := m.rows
         for t in 0..b - a
             for r in 0..n
-                sc[t * n + r] = sv_r(sc[t * n + r] + bias[r])
+                sc[t * n + r] = sv_r(sc[t * n + r] + bias[r0 + r])
     sc
 
 ## The taps of output tokens `a` to `b - 1`: for each, its `kk` input tokens side by side (zeros outside), padded to
@@ -204,20 +223,21 @@ pub fn sv_add(a List[float], b List[float]) List[float]
 SV_EW := 32768
 
 fn sv_add_part(a List[float], b List[float], s int, e int) List[float]
-    [sv_r(a[i] + b[i]) for i in s..e]
+    [a[i] + b[i] for i in s..e]
 
-## `silu(g) * u` elementwise, each step rounded to single.
+## `silu(g) * u` elementwise, in `float` (plain arithmetic and `exp`, so the loop runs in vector lanes; the products
+## round to single when they read it).
 pub fn sv_swiglu(g List[float], u List[float]) List[float]
     n := g.len()
     parts := [sv_swiglu_part(g, u, c * SV_EW, n.min(c * SV_EW + SV_EW)) par for c in 0..(n + SV_EW - 1) / SV_EW]
     parts.flatten()
 
 fn sv_swiglu_part(g List[float], u List[float], s int, e int) List[float]
-    [sv_r(sv_r(g[i] / (1.0 + (-g[i]).exp())) * u[i]) for i in s..e]
+    [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in s..e]
 
-## SiLU of each number, in single precision.
+## SiLU of each number, in `float` (vector lanes, as `sv_swiglu`).
 pub fn sv_silu(xs List[float]) List[float]
-    [sv_r(x / (1.0 + (-x).exp())) for x in xs]
+    [xs[i] / (1.0 + (-xs[i]).exp()) for i in 0..xs.len()]
 
 ## Mish (`x * tanh(softplus(x))`) of each number.
 pub fn sv_mish(xs List[float]) List[float]
@@ -438,13 +458,13 @@ SV_CONVK_TOKS := 128
 ## they lie (no gathered copy), the taps' results added in order, then the bias; `co` outputs.
 pub fn sv_convk(m SvMat, bias List[float], xs List[float], nt int, ci int, co int, kk int, dil int, pad int) List[float]
     no := nt + 2 * pad - dil * (kk - 1)
-    tk := SV_CONVK_TOKS
-    nc := (no + tk - 1) / tk
-    parts := [sv_convk_part(m, bias, xs, nt, ci, co, kk, dil, pad, c * tk, no.min((c + 1) * tk)) par for c in 0..nc]
-    parts.flatten()
+    tk, nc, step, np := sv_plan(no, co, SV_CONVK_TOKS)
+    parts := [sv_convk_part(m, bias, xs, nt, ci, co, kk, dil, pad, j % nc * tk, no.min((j % nc + 1) * tk), j / nc * step, co.min((j / nc + 1) * step)) par for j in 0..np * nc]
+    sv_join(parts, no, co, tk, nc, step, np)
 
-fn sv_convk_part(m SvMat, bias List[float], xs List[float], nt int, ci int, co int, kk int, dil int, pad int, a int, b int) List[float]
-    mut acc := [0.0 for _i in 0..(b - a) * co]
+fn sv_convk_part(m SvMat, bias List[float], xs List[float], nt int, ci int, co int, kk int, dil int, pad int, a int, b int, r0 int, r1 int) List[float]
+    n := r1 - r0
+    mut acc := [0.0 for _i in 0..(b - a) * n]
     rb := 4 * m.cols
     for j in 0..kk
         sh := j * dil - pad
@@ -452,9 +472,9 @@ fn sv_convk_part(m SvMat, bias List[float], xs List[float], nt int, ci int, co i
         t1 := b.min(nt - sh)
         if t1 > t0
             mut sc := List[float]()
-            sc.reserve((t1 - t0) * co)
-            sc.scores32_f32(xs, (t0 + sh) * ci, t1 - t0, m.d, m.off + j * co * rb, rb, ci, co, 1.0)
-            base := (t0 - a) * co
+            sc.reserve((t1 - t0) * n)
+            sc.scores32_f32(xs, (t0 + sh) * ci, t1 - t0, m.d, m.off + (j * co + r0) * rb, rb, ci, n, 1.0)
+            base := (t0 - a) * n
             for i in 0..sc.len()
                 acc[base + i] += sc[i]
     if bias.is_empty()
@@ -462,6 +482,6 @@ fn sv_convk_part(m SvMat, bias List[float], xs List[float], nt int, ci int, co i
             acc[i] = sv_r(acc[i])
     else
         for t in 0..b - a
-            for r in 0..co
-                acc[t * co + r] = sv_r(acc[t * co + r] + bias[r])
+            for r in 0..n
+                acc[t * n + r] = sv_r(acc[t * n + r] + bias[r0 + r])
     acc
