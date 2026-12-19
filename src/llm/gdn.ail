@@ -80,6 +80,10 @@ pub struct Gdn
     ## and `ba` is every head's `b`, then every head's `a`
     ## (`ssm_beta_alpha`), not `b` and `a` a key head (`ssm_ba`).
     tiled bool = false
+    ## With `tiled`: value head `h` reads key head `h / (nv / nk)` all the
+    ## same (an MLX directory keeps Hugging Face's order, which llama.cpp's
+    ## converter changes to ggml's; `Gguf.hf_heads`).
+    kdiv bool = false
     ## Qwen 3.5's `ssm_alpha` where the file keeps `ssm_beta` (then the
     ## layer's `v`) and it apart: its product follows `v`'s, as the halves of
     ## `ssm_beta_alpha`.
@@ -188,8 +192,13 @@ pub fn gdn_s(st ref GdnState) List[List[float]]
 ## columns already (`gdn_catch_up`).
 fn gdn_to32(g Gdn, st ref GdnState)
     if g.f32 and st.s32.is_empty() and not st.s.is_empty()
-        st.s32 = [[x.to_f32() for x in r] for r in st.s]
-        st.s = []
+        # Rows popped off, not read by `for r in st.s` (which copied each row first).
+        # Converted on the pool (a row a task), from the rows moved into `rows`.
+        n := st.s.len()
+        mut rows := [List[float]() for _i in 0..n]
+        for i in 0..n
+            rows[n - 1 - i] = st.s.pop() else []
+        st.s32 = [gdn_row32(rows[i]) par for i in 0..n]
 
 ## Positions between the copies of a state (`GdnState.ck`).
 GDN_CK := 32
@@ -256,13 +265,14 @@ fn new_gdn_state(l Layer) GdnState
     GdnState(
         hist: [],
         gb: [],
-        s: [[0.0 for _i in 0..g.hv * g.hk + g.hv] for _h in 0..g.nv],
+        s: if g.f32 then [] else [[0.0 for _i in 0..g.hv * g.hk + g.hv] for _h in 0..g.nv],
         n: 0,
         ck: [],
         w: gdn_conv(g),
         nv2: gdn_gbw(g),
         cols: g.hv,
         h32: g.f32,
+        s32: if g.f32 then [[(0.0).to_f32() for _i in 0..g.hv * g.hk + g.hv] for _h in 0..g.nv] else [],
     )
 
 ## A copy of `st` in a cell of its own (`sealed`).
@@ -416,10 +426,14 @@ fn gdn_ck_full(st ref GdnState, i int) bool
 ## where `s` is empty, `s32` in singles (`GdnState.ck32`).
 fn gdn_ck_push(st ref GdnState, s List[List[float]], s32 List[List[f32]])
     if not s32.is_empty() or not st.ck32.is_empty()
-        while st.ck32.len() < st.ck.len()
-            st.ck32.push([])
+        gdn_ck_pad32(st)
         st.ck32.push(s32)
     st.ck.push(s)
+
+## Fills `GdnState.ck32` with stand-ins up to `ck`'s length.
+fn gdn_ck_pad32(st ref GdnState)
+    while st.ck32.len() < st.ck.len()
+        st.ck32.push([])
 
 ## `gdn_truncate`: `st`'s state becomes zeros, in singles where it was kept so.
 fn gdn_cut_zero(st ref GdnState, f32 bool)
@@ -731,9 +745,12 @@ fn gdn_join_hist(st ref GdnState, mut qkv List[List[float]], t0 int, from int)
     for _i in 0..n
         moved.push(qkv.pop() else [])
     if st.h32
+        # In singles on the pool (a position a task), then moved on in order.
+        mut m32 := [gdn_row32(moved[n - 1 - i]) par for i in 0..n]
+        m32.reverse()
         st.hist32.reserve(n)
         for _i in 0..n
-            gdn_hpush(st, moved.pop() else [])
+            st.hist32.push(m32.pop() else [])
         return
     st.hist.reserve(n)
     for _i in 0..n
@@ -864,7 +881,7 @@ fn gdn_heads32(
     r := g.nv / g.nk
     hs := g.hv * g.hk
     par for h in 0..g.nv
-        kh := if g.tiled then h % g.nk else h / r
+        kh := if g.tiled and not g.kdiv then h % g.nk else h / r
         heads[h] = gdn_head32(
             heads[h],
             qs[kh],
@@ -936,7 +953,7 @@ fn gdn_heads(
     kd := g.nk * g.hk
     hs := g.hv * g.hk
     par for h in 0..g.nv
-        kh := if g.tiled then h % g.nk else h / r
+        kh := if g.tiled and not g.kdiv then h % g.nk else h / r
         heads[h] = gdn_head(
             heads[h],
             qs[kh],
@@ -1187,7 +1204,15 @@ fn gdn_run(
         # of `cps` (pops: no copy).
         mut byk := gdn_ck_take32(mut hr.1)
         for i in 0..cks.len()
-            gdn_ck_push(st, [], if live[i] then byk.pop() else [] else [])
+            # Popped straight onto `ck32` (a move): passing the copy to
+            # `gdn_ck_push`, or pushing a local it was popped into, copied it.
+            if live[i]
+                gdn_ck_pad32(st)
+                st.ck32.push(byk.pop() else [])
+            elif not st.ck32.is_empty()
+                gdn_ck_pad32(st)
+                st.ck32.push([])
+            st.ck.push([])
             gdn_kept(st, t0 + cks[i] + 1, g.dc - 1, live[i], qkv, t0)
         gdn_join_hist(st, mut qkv, t0, gdn_hend(st))
         st.n = t0 + nt
@@ -1196,7 +1221,13 @@ fn gdn_run(
     # Each live copy's heads, moved out of `cps` (pops: no copy).
     mut byk := gdn_ck_take(mut hr.1)
     for i in 0..cks.len()
-        gdn_ck_push(st, if live[i] then byk.pop() else [] else [], [])
+        if not st.ck32.is_empty()
+            gdn_ck_pad32(st)
+            st.ck32.push([])
+        if live[i]
+            st.ck.push(byk.pop() else [])
+        else
+            st.ck.push([])
         gdn_kept(st, t0 + cks[i] + 1, g.dc - 1, live[i], qkv, t0)
     gdn_join_hist(st, mut qkv, t0, gdn_hend(st))
     st.n = t0 + nt
@@ -1312,7 +1343,7 @@ fn gdn_run_heads(
     mut os := [List[List[float]]() for _h in 0..g.nv]
     mut cps := [List[List[float]]() for _h in 0..g.nv]
     par for h in 0..g.nv
-        kh := if g.tiled then h % g.nk else h / r
+        kh := if g.tiled and not g.kdiv then h % g.nk else h / r
         s1, o1, c1 := gdn_run_head(g, heads[h], qs, ks, cs, ges, bs, h, kh, scale, cks)
         heads[h] = s1
         os[h] = o1
@@ -1429,7 +1460,7 @@ fn gdn_run_heads32(
     mut os := [List[List[float]]() for _h in 0..g.nv]
     mut cps := [List[List[f32]]() for _h in 0..g.nv]
     par for h in 0..g.nv
-        kh := if g.tiled then h % g.nk else h / r
+        kh := if g.tiled and not g.kdiv then h % g.nk else h / r
         s1, o1, c1 := gdn_run_head32(g, heads[h], qs, ks, cs, ges, bs, h, kh, scale, cks)
         heads[h] = s1
         os[h] = o1
@@ -1802,6 +1833,7 @@ fn ggdn(d bytes, g Gguf, arch str, p str) Gdn ! Fail
         hk: hk,
         hv: hv,
         tiled: arch == "qwen35" or arch == "qwen35moe" or arch == "clover_moe" or arch == "qwen4exp",
+        kdiv: g.hf_heads,
         sig: arch == "qwen4exp",
     )
 
