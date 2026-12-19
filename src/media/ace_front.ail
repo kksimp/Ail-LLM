@@ -337,6 +337,12 @@ pub struct AceFront
     pool_cls List[float]
     fsq_in llm.QLin
     bf List[float]
+    dit_d bytes
+    ## The byte ranges of the DiT file's condition encoder and detokenizer
+    ## tensors, dropped from memory after their stage (`fs.drop`): the next
+    ## request reads them back from the page cache.
+    cond_rs List[(int, int)]
+    detok_rs List[(int, int)]
 
 fn floats(d bytes, g llm.Gguf, name str) List[float] ! Fail
     t := g.tensors.get(name) else return Fail(msg: "{name}: not in the file")
@@ -394,7 +400,23 @@ pub fn ace_front_load(te_path str, dit_path str, act8 bool) AceFront ! Fail
         pool_cls: floats(dd, dg, "tokenizer.attention_pooler.special_token")?,
         fsq_in: llm.gguf_lin(dd, dg, "tokenizer.quantizer.project_in")?,
         bf: bf,
+        dit_d: dd,
+        cond_rs: ranges(dg, "encoder."),
+        detok_rs: ranges(dg, "detokenizer."),
     )
+
+fn ranges(g llm.Gguf, pre str) List[(int, int)]
+    mut out := List[(int, int)]()
+    for n in g.names
+        if n.starts_with(pre)
+            t := g.tensors[n]
+            out.push((t.off, t.nbytes))
+    out
+
+## Drops the pages of `rs` in `d` from memory (they stay in the page cache).
+fn drop_ranges(d bytes, rs List[(int, int)])
+    for r in rs
+        fs.drop(d, r.0, r.1)
 
 ## The text encoder's last hidden states of `ids` (1024 a token,
 ## `qwen3_forward`).
@@ -533,15 +555,18 @@ pub struct AceTimes
 ## The front end of one request (`ops_encode_text` and the detokenizer of
 ## `ops_build_context`): `timbre` the reference latents (64 a frame), empty
 ## for none, which is the silence latent's first frame. `instr` the DiT
-## instruction; `ace_instr_for` gives the one ace-synth picks.
-pub fn ace_encode(f AceFront, r AceReq, instr str, timbre List[List[float]], mut tm AceTimes) AceCond
+## instruction (`ace_instr_for` gives the one ace-synth picks for a plain
+## request); `nc` also encodes the text-to-music prompt for a cover that
+## switches encodings (`need_enc_switch`: source context, not repaint or
+## lego, `audio_cover_strength` below 1).
+pub fn ace_encode(f AceFront, r AceReq, instr str, nc bool, timbre List[List[float]], mut tm AceTimes) AceCond
     duration := if r.duration > 0.0 then r.duration else 30.0
     tb := if timbre.is_empty() then [f.silence[0..64]] else timbre
     t0 := time.mono_ns()
     text, lyr := ace_prompts(r, instr, duration)
     th := ace_text_hidden(f, ace_bpe_encode(f.bpe, text, true))
     le := ace_lyric_embed(f, ace_bpe_encode(f.bpe, lyr, true))
-    switch := not r.audio_codes.is_empty() and r.audio_cover_strength < 1.0
+    switch := nc
     mut th2 := List[List[float]]()
     mut le2 := List[List[float]]()
     if switch
@@ -549,13 +574,18 @@ pub fn ace_encode(f AceFront, r AceReq, instr str, timbre List[List[float]], mut
         th2 = ace_text_hidden(f, ace_bpe_encode(f.bpe, text2, true))
         le2 = ace_lyric_embed(f, ace_bpe_encode(f.bpe, lyr2, true))
     tm.text_ms = time.since_ms(t0)
+    # Each stage's weights leave memory after it, as acestep.cpp unloads each
+    # model: the peak is one stage's weights, not all of them.
+    fs.drop(f.te_d, 0, f.te_d.len())
     t1 := time.mono_ns()
     enc := ace_cond(f, th, le, tb)
     enc2 := if switch then ace_cond(f, th2, le2, tb) else List[List[float]]()
     tm.cond_ms = time.since_ms(t1)
+    drop_ranges(f.dit_d, f.cond_rs)
     t2 := time.mono_ns()
     ctx := if r.audio_codes.is_empty() then List[float]() else ace_detok(f, r.audio_codes)
     tm.detok_ms = time.since_ms(t2)
+    drop_ranges(f.dit_d, f.detok_rs)
     AceCond(
         enc: enc.flatten(),
         enc_s: enc.len(),
@@ -625,7 +655,7 @@ fn find_text_encoder(dir str) str ! Fail
 ## [--text-encoder FILE] [--dump DIR] [--check REFDIR] [--codes-from FILE]`:
 ## the conditioning of a request, its stage times, dumps and comparisons.
 pub fn ace_front_run(args List[str]) List[str] ! Fail
-    usage := "ace-front takes --models DIR --request REQ.json [--dit FILE] [--text-encoder FILE] [--dump DIR] [--check REFDIR] [--reps N] [--act 8]"
+    usage := "ace-front takes --models DIR --request REQ.json [--dit FILE] [--text-encoder FILE] [--dump DIR] [--check REFDIR] [--reps N] [--act 8] [--tokenize LATENTS.bin]"
     mut models := ""
     mut req := ""
     mut dit := ""
@@ -634,6 +664,7 @@ pub fn ace_front_run(args List[str]) List[str] ! Fail
     mut check := ""
     mut reps := 1
     mut act8 := false
+    mut tokenize := ""
     mut i := 1
     while i < args.len()
         if i + 1 >= args.len()
@@ -648,6 +679,7 @@ pub fn ace_front_run(args List[str]) List[str] ! Fail
             "--check" => check = v
             "--reps" => reps = v.to_int() else return Fail(msg: usage)
             "--act" => act8 = v == "8"
+            "--tokenize" => tokenize = v
             _ => return Fail(msg: usage)
         i += 2
     if req == ""
@@ -662,11 +694,26 @@ pub fn ace_front_run(args List[str]) List[str] ! Fail
     t0 := time.mono_ns()
     f := ace_front_load(te, dit, act8)?
     mut out := ["[Ace-Front] Load: {time.since_ms(t0)} ms"]
+    if tokenize != ""
+        shape, lat := ace_load_dump(tokenize)?
+        t1 := time.mono_ns()
+        codes := ace_fsq_tokenize(f, lat, shape[0])
+        out.push("[Ace-Front] tokenizer: {shape[0]} frames -> {codes.len()} codes, {time.since_ms(t1)} ms")
+        if dump != ""
+            fs.write_text("{dump}/fsq_codes.txt", "{ints_str(codes)}\n") else return Fail(msg: "cannot write {dump}/fsq_codes.txt")
+        if check != ""
+            _s, want := ace_load_dump("{check}/fsq_codes.bin")?
+            mut same := 0
+            for k in 0..codes.len().min(want.len())
+                if codes[k] == want[k].to_int()
+                    same += 1
+            out.push("[Ace-Front] fsq_codes: {same} of {want.len()} the same")
+        return out
     mut c := AceCond(enc: [], enc_s: 0, enc_nc: [], enc_s_nc: 0, null_cond: [], codes_ctx: [], t25: 0)
     for _k in 0..reps
         mut tm := AceTimes()
         t1 := time.mono_ns()
-        c = ace_encode(f, r, ace_instr_for(r), [], mut tm)
+        c = ace_encode(f, r, ace_instr_for(r), not r.audio_codes.is_empty() and r.audio_cover_strength < 1.0, [], mut tm)
         out.push("[Ace-Front] text {tm.text_ms} ms, cond {tm.cond_ms} ms, detok {tm.detok_ms} ms ({r.audio_codes.len()} codes), total {time.since_ms(t1)} ms, enc_S={c.enc_s}")
     duration := if r.duration > 0.0 then r.duration else 30.0
     text, lyr := ace_prompts(r, ace_instr_for(r), duration)
@@ -697,3 +744,24 @@ pub fn ace_front_run(args List[str]) List[str] ! Fail
                     cmp := ace_compare(s.1, want)
                     out.push("[Ace-Front] {s.0} [{s.2}, {s.3}] vs [{sh}]: {cmp}")
     out
+
+@test fn pre_tokenize_matches_acestep()
+    # Chunks printed by acestep.cpp's `gpt2_pre_tokenize` (bpe.h, de858d8).
+    assert_eq(ace_pre_tokenize("# Instruction\nFill the audio:\n\n- bpm: 120\n"), ["#", " Instruction", "\n", "Fill", " the", " audio", ":\n\n", "-", " bpm", ":", " ", "1", "2", "0", "\n"])
+    assert_eq(ace_pre_tokenize("I'm  don't  WE'LL 42x  \t\n end "), ["I", "'m", " ", " don", "'t", " ", " WE", "'LL", " ", "4", "2", "x", "  \t\n ", "end", " "])
+    assert_eq(ace_pre_tokenize("[Verse]\nCity lights \u{2014} na\u{ef}ve caf\u{e9}"), ["[Verse", "]\n", "City", " lights", " \u{2014}", " na\u{ef}ve", " caf\u{e9}"])
+    assert_eq(ace_pre_tokenize("a\r\n\r\nb   c!!\n"), ["a", "\r\n\r\n", "b", "  ", " c", "!!\n"])
+
+@test fn fsq_codes_round_trip()
+    # A code's six levels decoded to [-1, 1] and encoded back (tanh's inverse
+    # of each level) give the code.
+    for code in [0, 1, 511, 4000, 63999]
+        vals := fsq_decode(code)
+        raw := [((1.0 + v) / (1.0 - v + 0.0000001)).ln() / 2.0 for v in vals]
+        assert_eq(ace_fsq_encode([r.min(20.0).max(-20.0) for r in raw]), code)
+
+@test fn prompts_as_acestep_writes_them()
+    r := AceReq(caption: "pop", lyrics: "la", bpm: 120, keyscale: "G major", timesignature: "4", vocal_language: "en")
+    text, lyric := ace_prompts(r, ACE_INSTR_TEXT2MUSIC, 10.0)
+    assert_eq(text, "# Instruction\nFill the audio semantic mask based on the given conditions:\n\n# Caption\npop\n\n# Metas\n- bpm: 120\n- timesignature: 4\n- keyscale: G major\n- duration: 10 seconds\n<|endoftext|>\n")
+    assert_eq(lyric, "# Languages\nen\n\n# Lyric\nla<|endoftext|>")

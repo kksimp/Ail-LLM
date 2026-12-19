@@ -558,8 +558,6 @@ fn enc_attn(
 ) List[List[float]]
     n := hs.len()
     qkv := encmms(m, [l.q, l.k, l.v], hs)
-    if m.arch == "qwen3-enc"
-        return enc_attn_rows(m, l, qkv, st, en)
     qs := [
         rope_halves(head_norm(m, qkv[0][t], l.qn, l.qnb), m.n_heads, m.hd, l.inv, t - st[t])
         for t in 0..n
@@ -598,36 +596,69 @@ fn enc_attn(
     ]
     encmm(m, l.o, att)
 
-## `enc_attn` of a stack with no score bias (`enc_qwen3`): each kv head's
-## keys token after token and its values feature after feature in one list,
-## so a query head's scores are one `dot_rows` over its keys and its outputs
-## one `dot_rows` of the weights over the value rows.
-fn enc_attn_rows(m EncModel, l EncLayer, qkv List[List[List[float]]], st List[int], en List[int]) List[List[float]]
-    n := qkv[0].len()
+## A layer of a stack with no score bias (`enc_qwen3`): the norms, the
+## rotation and the MLP's SiLU by AIL's row methods (`rms_norm`, `rope`,
+## `silu_mul`), a token a task; each kv head's keys token after token and
+## its values feature after feature in one list, so a query head's scores are
+## one `dot_rows` over its keys and its outputs one `dot_rows` of the weights
+## over the value rows.
+fn q3_layer(m EncModel, l EncLayer, xs List[List[float]], st List[int], en List[int]) List[List[float]]
+    n := xs.len()
     hd := m.hd
-    qs := [rope_rows(m, l, qkv[0][t], l.qn, m.n_heads, t - st[t]) for t in 0..n]
-    ks := [rope_rows(m, l, qkv[1][t], l.kn, m.n_kv, t - st[t]) for t in 0..n]
-    mut kf := List[List[float]]()
-    mut vt := List[List[float]]()
-    for g in 0..m.n_kv
-        mut k := List[float]()
-        k.reserve(n * hd)
-        for t in 0..n
-            k.extend(ks[t][g * hd..(g + 1) * hd])
-        kf.push(k)
-        mut v := List[float]()
-        v.reserve(n * hd)
-        for f in 0..hd
-            for t in 0..n
-                v.push(qkv[2][t][g * hd + f])
-        vt.push(v)
+    eps := m.eps
+    hs := [x.rms_norm(l.na, eps) par for x in xs]
+    qkv := encmms(m, [l.q, l.k, l.v], hs)
+    mut np := 1
+    for t in 0..n
+        np = np.max(t - st[t] + 1)
+    inv := l.inv
+    cs := [[(p.to_float() * f).cos() for f in inv] par for p in 0..np]
+    sn := [[(p.to_float() * f).sin() for f in inv] par for p in 0..np]
+    qs := [q3_heads(qkv[0][t], l.qn, m.n_heads, hd, eps, cs[t - st[t]], sn[t - st[t]]) par for t in 0..n]
+    ks := [q3_heads(qkv[1][t], l.kn, m.n_kv, hd, eps, cs[t - st[t]], sn[t - st[t]]) par for t in 0..n]
+    vs := qkv[2]
+    kf := [q3_keys(ks, g, hd) par for g in 0..m.n_kv]
+    vt := [q3_values(vs, g, hd) par for g in 0..m.n_kv]
     half := if l.swa and m.swa > 0 then m.swa / 2 else n
     att := [att_rows_tok(qs[t], kf, vt, t, st[t], en[t], half, m.causal, m.n_heads, m.n_kv, hd, n, m.att_scale) par for t in 0..n]
-    encmm(m, l.o, att)
+    o := encmm(m, l.o, att)
+    r := [q3_add(o[t], xs[t]) par for t in 0..n]
+    gu := encmms(m, [l.gate, l.up], [x.rms_norm(l.nf, eps) par for x in r])
+    gs := gu[0]
+    us := gu[1]
+    f := encmm(m, l.down, [gs[t].silu_mul(us[t], 0, us[t].len()) par for t in 0..n])
+    [q3_add(f[t], r[t]) par for t in 0..n]
 
-## A token's query or key heads through their RMSNorm, rotated for `pos`.
-fn rope_rows(m EncModel, l EncLayer, x List[float], w List[float], nh int, pos int) List[float]
-    rope_halves(head_norm(m, x, w, []), nh, m.hd, l.inv, pos)
+fn q3_add(a List[float], b List[float]) List[float]
+    [a[i] + b[i] for i in 0..a.len()]
+
+## A token's `nh` heads through their RMSNorm `w`, rotated by `cs`, `sn`.
+fn q3_heads(x List[float], w List[float], nh int, hd int, eps float, cs List[float], sn List[float]) List[float]
+    mut out := List[float]()
+    out.reserve(nh * hd)
+    for h in 0..nh
+        out.extend(x[h * hd..(h + 1) * hd].rms_norm(w, eps))
+    out.rope(nh, hd, cs, sn)
+    out
+
+## KV head `g`'s keys, token after token.
+fn q3_keys(ks List[List[float]], g int, hd int) List[float]
+    mut k := List[float]()
+    k.reserve(ks.len() * hd)
+    for t in 0..ks.len()
+        k.extend(ks[t][g * hd..(g + 1) * hd])
+    k
+
+## KV head `g`'s values, feature after feature (`n` a feature).
+fn q3_values(vs List[List[float]], g int, hd int) List[float]
+    n := vs.len()
+    mut v := List[float]()
+    v.reserve(n * hd)
+    for f in 0..hd
+        c := g * hd + f
+        for t in 0..n
+            v.push(vs[t][c])
+    v
 
 ## Token `t`'s heads attending to the keys `lo..hi` of its text (`st..en`,
 ## within `half` positions, not after it when causal).
@@ -692,6 +723,8 @@ fn enc_layer(
     st List[int],
     en List[int],
 ) List[List[float]]
+    if m.arch == "qwen3-enc"
+        return q3_layer(m, l, xs, st, en)
     n := xs.len()
     if m.style == ENC_POST
         o := enc_attn(m, l, xs, st, en)

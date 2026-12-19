@@ -411,6 +411,44 @@ same, phase 1's greedy text the same but one digit, and phase 2's first code dis
 within 0.013 nats (KL); the codes themselves differ, as any two backends' do. It runs on the
 CPU for now.
 
+**The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8]` runs
+acestep.cpp's `ace-synth` text side (`src/media/ace_front.ail`, ported from its MIT sources):
+its byte-level BPE with its own pre-tokenizer (`bpe.h`), the causal text encoder whose last
+hidden states are kept (the file of architecture `acestep-text-enc` in `DIR`, `qwen3-enc.h`),
+the lyric rows of that encoder's table, the condition encoder of the DiT file named by the
+request's `synth_model` (lyric encoder with its 128-position window on alternate layers, timbre
+encoder, text projection, `cond-enc.h`) packed as the DiT takes them, and the FSQ detokenizer of
+the request's `audio_codes` (`fsq-detok.h`). The result is `AceCond`, what the DiT
+(`src/media/ace_dit.ail`) takes; the tokenizer (`fsq-tok.h`, latents to codes for covers) is
+`ace_fsq_tokenize`. The stacks are `enc_qwen3` stacks of `src/llm/enc.ail`. Each stage's
+weights leave memory after it (`fs.drop`), as ace-synth unloads each model.
+
+| option | |
+|---|---|
+| `--act 8` | the 8-bit activation mode: every product's inputs rounded to `i8` a block of 32, as ggml's CPU products round them for Q8_0 weights; about 3 times faster than the exact mode |
+| `--dit FILE`, `--text-encoder FILE` | the files, instead of those in `--models` |
+| `--dump DIR` | `text_hidden.bin`, `lyric_embed.bin`, `enc_hidden.bin`, `detok_output.bin` in acestep.cpp's `--dump` format (`debug.h`), and the token ids in `ids.txt` |
+| `--check DIR` | each stage against acestep.cpp's dumps there: max abs error, cosine, SNR |
+| `--tokenize LATENTS.bin` | the FSQ tokenizer of a latent dump; with `--check`, against its `fsq_codes.bin` |
+| `--reps N` | run the request N times (timing) |
+
+Against acestep.cpp de858d8 on the CPU (cloud x86-64, 4 threads, the 2B turbo Q8_0 DiT file,
+2026-12-19), a 3-minute request (82 caption tokens, 541 lyric tokens, 900 audio codes); errors
+are SNR against an f64 NumPy run of the same dequantized weights:
+
+| stage | ail-llm `--act 8` | ail-llm exact | acestep.cpp | acestep.cpp AVX2 only |
+|---|---|---|---|---|
+| text encoder | **0.48-0.60 s**, 28.0 dB | 1.4-1.9 s, 100.1 dB | 0.51-0.58 s, 28.1 dB | 0.58-0.64 s |
+| condition encoder | **2.7-3.2 s**, 28.6 dB | 7.6-8.1 s, 100.8 dB | 3.0-4.0 s, 28.6 dB | 3.2-3.4 s |
+| detokenizer | **4.6-5.5 s**, 55.3 dB | 15.8-16.0 s, 121.5 dB | 7.5-10.2 s, 46.7 dB | 8.2-9.0 s |
+| peak memory | **1.16-1.39 GB** | 1.11-1.14 GB | 1.54 GB | 1.54 GB |
+
+The token ids are acestep.cpp's and the lyric rows the same bits. The tokenizer of a 10-second
+cover's latents gives the f64 run's 50 codes in the exact mode, 35 in the 8-bit mode and 34 in
+acestep.cpp (a code is six rounded values, so small errors move some). The detokenizer is
+faster because every code of a run shares each product (`ACE_DETOK_RUN` codes), where
+acestep.cpp runs one graph a code.
+
 `--gpu-token q35` runs such a directory's whole token on the GPU through ail-llm's own plan
 (`src/llm/gq35.ail`; also `./run.sh q35 MODEL_DIR PROMPT [N]` and `./run.sh q35bench`): one
 command buffer a token, the 4-bit products by std.gpu.quant's `gemv_u4f` and, for prompt
