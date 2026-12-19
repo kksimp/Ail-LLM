@@ -2070,7 +2070,26 @@ fn gk_runs_out(
     for m in ms
         total += m.rows
     rs := gk_step(total)
-    parts := gk_parts(d, ms, bf, ps, gi, total, rs)
+    # Q4_K packings with one plane: every pass's run end to end, so each task makes a matrix's rows in one call for all
+    # the passes (AIL's runs of 16, type.bytes.33: each row's super-block decoded once for up to eight runs).
+    mut lead := List[int]()
+    for mi in 0..ms.len()
+        if gi[mi] == lead.len()
+            lead.push(mi)
+    nl := lead.len()
+    big := [gk_runs_of(ps, i, ms[lead[i]]) for i in 0..nl]
+    nr0 := t1 - t0
+    if post == POST_NONE and nl == 1 and big[0].xt.len() > 0 and ms.all(|m| m.fmt == FMT_Q4_K)
+        # Every matrix on the one call: each token's rows read straight from the tasks' outputs (`row * nt + token`).
+        steps := (total + rs - 1) / rs
+        bparts := [gstack_big(d, ms, i * rs, total.min((i + 1) * rs), big[0]) par for i in 0..steps]
+        mut bouts := List[List[List[float]]]()
+        mut bat := 0
+        for m in ms
+            bouts.push([gk_out_big(bparts, rs, bat, m.rows, nr0, j, m.bias) par for j in 0..nr0])
+            bat += m.rows
+        return bouts
+    parts := gk_parts(d, ms, bf, ps, gi, total, rs, big)
     # Each token of every pass on its own task, one parallel loop a matrix:
     # a loop a pass was a region of a pass's few tokens (Granite 4.0 H 350M,
     # 1800 tokens: about 23,000 regions, now 5,500).
@@ -2115,7 +2134,7 @@ fn gk_runs_out(
     outs.reverse()
     outs
 
-## The products of `gk_runs_out`: `parts[task][pass]`, `rs` rows a task.
+## The products of `gk_runs_out`: `parts[task][pass]`, `rs` rows a task (`big`: `gk_runs_of` a packing, or empty).
 fn gk_parts(
     d bytes,
     ms List[QLin],
@@ -2124,9 +2143,10 @@ fn gk_parts(
     gi List[int],
     total int,
     rs int,
+    big List[GRuns],
 ) List[List[List[float]]]
     steps := (total + rs - 1) / rs
-    [gstack_kp(d, ms, bf, i * rs, total.min((i + 1) * rs), ps, gi) par for i in 0..steps]
+    [gstack_kp(d, ms, bf, i * rs, total.min((i + 1) * rs), ps, gi, big) par for i in 0..steps]
 
 ## True where `gmlp_gelu_runs` takes up and down for `nt` tokens.
 fn gmlp_gelu_ok(up QLin, down QLin, nt int) bool
@@ -2159,7 +2179,7 @@ fn gmlp_gelu_runs(
     rs0 := [grun_toks(xs, q * k, nt.min((q + 1) * k), up) par for q in 0..np]
     ups := [[gblock_join([rs0[p]], nt.min((p + 1) * k) - p * k, up.cols, up)] for p in 0..np]
     urs := gk_step(up.rows)
-    parts := gk_parts(d, [up], bf, ups, [0], up.rows, urs)
+    parts := gk_parts(d, [up], bf, ups, [0], up.rows, urs, [])
     runs := [gk_gelu_run(parts, urs, p, up.rows, nt.min((p + 1) * k) - p * k, up.bias, down) par for p in 0..np]
     dps := [[gblock_join([runs[p]], nt.min((p + 1) * k) - p * k, down.cols, down)] for p in 0..np]
     mut outs := gk_runs_out(d, [down], bf, dps, [0], 0, nt, k, post, rxs, 0)
@@ -2353,8 +2373,105 @@ fn gstack_kp(
     b int,
     ps List[List[GBlock]],
     gi List[int],
+    big List[GRuns],
 ) List[List[float]]
-    [gstack_ki(d, ms, bf, a, b, ps[p], gi) for p in 0..ps.len()]
+    np := ps.len()
+    if np < 2 or big.len() == 0 or not ms.any(|m| m.fmt == FMT_Q4_K)
+        return [gstack_ki(d, ms, bf, a, b, ps[p], gi) for p in 0..np]
+    nt := big[0].nt
+    mut outs := [List[float]() for _p in 0..np]
+    for p in 0..np
+        outs[p].reserve((b - a) * ps[p][0].nt)
+    mut base := 0
+    for i in 0..ms.len()
+        m := ms[i]
+        lo := a.max(base) - base
+        hi := b.min(base + m.rows) - base
+        if lo < hi
+            g := big[gi[i]]
+            if m.fmt == FMT_Q4_K and g.xt.len() > 0
+                nb := m.cols / 256
+                mut ys := List[float]()
+                ys.rows_q4_k(d[m.woff..m.woff + m.rows * nb * kblock_bytes(m.fmt)], g.xt, g.sx, [], nb, lo, hi)
+                for p in 0..np
+                    t0 := 16 * p
+                    n := ps[p][gi[i]].nt
+                    for r in 0..hi - lo
+                        at := r * nt + t0
+                        for j in 0..n
+                            outs[p].push(ys[at + j])
+            else
+                for p in 0..np
+                    gk_rows(mut outs[p], d, m, bf, lo, hi, ps[p][gi[i]])
+        base += m.rows
+    outs
+
+## Rows `a` to `b - 1` of the Q4_K matrices `ms` stacked, against every token of `g` in one call a matrix: `row * nt +
+## token`.
+fn gstack_big(d bytes, ms List[QLin], a int, b int, g GRuns) List[float]
+    mut ys := List[float]()
+    mut base := 0
+    for m in ms
+        lo := a.max(base) - base
+        hi := b.min(base + m.rows) - base
+        if lo < hi
+            nb := m.cols / 256
+            ys.rows_q4_k(d[m.woff..m.woff + m.rows * nb * kblock_bytes(m.fmt)], g.xt, g.sx, [], nb, lo, hi)
+        base += m.rows
+    ys
+
+## Token `t`'s rows `at` to `at + rows - 1` of `gstack_big`'s parts (`rs` rows each, `nt` tokens a row), plus `bias`.
+fn gk_out_big(parts List[List[float]], rs int, at int, rows int, nt int, t int, bias List[float]) List[float]
+    mut y := List[float]()
+    y.reserve(rows)
+    mut r := at
+    while r < at + rows
+        pi := r / rs
+        e := (at + rows).min((pi + 1) * rs)
+        src := parts[pi]
+        for k in r - pi * rs..e - pi * rs
+            y.push(src[k * nt + t])
+        r = e
+    if bias.len() > 0
+        for i in 0..rows
+            y[i] += bias[i]
+    y
+
+## Every pass's run of packing `i` end to end for one Q4_K call of more than 16 tokens (`gstack_kp`): the runs as they
+## are, the scales `sx[b * nt + t]`; empty bytes when the packing is not one plane of 16-token passes.
+struct GRuns
+    xt bytes
+    sx List[float]
+    nt int
+
+## The fewest super-blocks a row for `gk_runs_of`'s one call (`AIL_LLM_Q4K_RUNS_NB`, default 8; a large number turns
+## it off).
+fn q4k_runs_nb() int
+    (env.get("AIL_LLM_Q4K_RUNS_NB") else "8").to_int() else 8
+
+fn gk_runs_of(ps List[List[GBlock]], i int, m QLin) GRuns
+    np := ps.len()
+    mut nt := 0
+    for p in 0..np
+        nt += ps[p][i].nt
+    # Rows of fewer than `q4k_runs_nb()` super-blocks keep a call a pass: the decoding saved is less than the copies.
+    mut ok := np >= 2 and m.fmt == FMT_Q4_K and m.act8 and m.cols / 256 >= q4k_runs_nb()
+    for p in 0..np
+        g := ps[p][i]
+        ok = ok and g.planes == 1 and g.runs.len() == 1 and (p == np - 1 or g.nt == 16)
+    if not ok
+        return GRuns(xt: b"", sx: [], nt: nt)
+    nb := m.cols / 256
+    mut xl := List[u8]()
+    for p in 0..np
+        xl.push_bytes(ps[p][i].runs[0])
+    mut sx := List[float]()
+    sx.reserve(nb * nt)
+    for bq in 0..nb
+        for p in 0..np
+            n := ps[p][i].nt
+            sx.extend(ps[p][i].sx[0][bq * n..bq * n + n])
+    GRuns(xt: bytes.from_list(xl), sx: sx, nt: nt)
 
 ## What `gk_out_p` does to each token's list after its bias, in the task
 ## that copies it out (a loop of its own was a region of small tasks): nothing,
