@@ -2,6 +2,7 @@ use std.fs
 use std.env
 use std.io
 use std.time
+use std.task
 
 # `ail-llm dereverb MODEL.onnx IN.wav OUT.wav`: the room dereverb model (a
 # band-split RoFormer, mono, 44.1 kHz) read straight from its ONNX file, run as
@@ -351,7 +352,8 @@ DR_TOKS := 64
 ## One block over `x` (chunks of `DR_TOKS` tokens of `nb` bands of `nt`
 ## frames of `DR_DIM`, band by band): attention (along time when `l.seq` is
 ## the frames, else along the bands) and the feed-forward, each with its
-## residual. Token-wise steps run a chunk a task, attention a sequence a task.
+## residual. Token-wise steps run a chunk a task, attention a range of
+## sequences a worker.
 fn dr_block(l DrLayer, x List[List[float]], nb int, nt int, prof bool) List[List[float]]
     n := nb * nt
     mut t0 := time.mono_ns()
@@ -359,16 +361,30 @@ fn dr_block(l DrLayer, x List[List[float]], nb int, nt int, prof bool) List[List
     t0 = dr_lap(prof, "  qkvg", t0)
     time_axis := l.seq == nt
     seqs := if time_axis then nb else nt
+    len := l.seq
+    nw := task.threads().max(1).min(seqs)
     mut att := [0.0 for _ in 0..n * DR_DIM]
-    par for s in 0..seqs
-        # token of position p: band s, frame p (time) or band p, frame s (bands)
-        b0 := if time_axis then s * nt else s
-        st := if time_axis then 1 else nt
-        o := dr_seq(l, qkvg, b0, st, l.seq)
-        for p in 0..l.seq
-            tk := (b0 + p * st) * DR_DIM
-            for j in 0..DR_DIM
-                att[tk + j] = o[p * DR_DIM + j]
+    # one task a worker over a range of sequences, its buffers reused (no large list per sequence)
+    par for w in 0..nw
+        s0 := seqs * w / nw
+        s1 := seqs * (w + 1) / nw
+        nbk := (len + 15) / 16
+        mut q := [0.0 for _ in 0..DR_HEADS * len * DR_HD]
+        mut k := [0.0.to_f32() for _ in 0..DR_HEADS * nbk * 16 * DR_HD]
+        mut v := [0.0.to_f32() for _ in 0..DR_HEADS * nbk * 16 * DR_HD]
+        mut g := [0.0 for _ in 0..DR_HEADS * len]
+        for s in s0..s1
+            # token of position p: band s, frame p (time) or band p, frame s (bands)
+            b0 := if time_axis then s * nt else s
+            st := if time_axis then 1 else nt
+            dr_gather(l, qkvg, b0, st, len, mut q, mut k, mut v, mut g)
+            for h in 0..DR_HEADS
+                o := dr_head(q, k, v, h, len)
+                for p in 0..len
+                    gt := g[h * len + p]
+                    tk := (b0 + p * st) * DR_DIM + h * DR_HD
+                    for d in 0..DR_HD
+                        att[tk + d] = o[p * DR_HD + d] * gt
     t0 = dr_lap(prof, "  attention {l.seq}", t0)
     z := [dr_ffn_part(l, x[c], att, c) par for c in 0..x.len()]
     t0 = dr_lap(prof, "  out+ffn", t0)
@@ -406,21 +422,16 @@ fn dr_dump(dir str, name str, x List[float])
         ob.push_f32_le(v)
     fs.write_bytes("{dir}/{name}.f32", bytes.from_list(ob)) else return
 
-## One sequence of `len` tokens (`base + p * stride`) of a block's attention: each head's
-## rotary queries and keys and its values gathered once from the tokens' rows, then for each
-## head the softmax of the products times the values (`attend_f32`: keys and values in
-## single precision, blocks of 16 positions read in place), times the head's gate:
-## `[p][DR_DIM]`, heads side by side.
-fn dr_seq(l DrLayer, qkvg List[List[float]], base int, stride int, len int) List[float]
+## One sequence of `len` tokens (`base + p * stride`) of a block's attention,
+## gathered from the tokens' rows for all heads at once: rotary queries `q`
+## (`[h][p][d]`), keys and values `k`, `v` in single precision (`[h][block of 16
+## positions][d]`, the last block's padding left as it is, past the count) and
+## gates `g` (`[h][p]`).
+fn dr_gather(l DrLayer, qkvg List[List[float]], base int, stride int, len int, mut q List[float], mut k List[f32], mut v List[f32], mut g List[float])
     row := 3 * DR_DIM + DR_HEADS
     half := DR_HD / 2
     n := len * DR_HD
-    nblk := (len + 15) / 16
-    mut q := [0.0 for _ in 0..DR_HEADS * n]
-    mut k := [0.0.to_f32() for _ in 0..DR_HEADS * nblk * 16 * DR_HD]
-    mut v := [0.0.to_f32() for _ in 0..DR_HEADS * nblk * 16 * DR_HD]
-    mut g := [0.0 for _ in 0..DR_HEADS * len]
-    hs := nblk * 16 * DR_HD
+    hs := k.len() / DR_HEADS
     for p in 0..len
         tok := base + p * stride
         c := tok / DR_TOKS
@@ -438,25 +449,26 @@ fn dr_seq(l DrLayer, qkvg List[List[float]], base int, stride int, len int) List
                 k[ok + d] = (qkvg[c][a + DR_DIM + d] * cs + rk * sn).to_f32()
                 v[ok + d] = qkvg[c][a + 2 * DR_DIM + d].to_f32()
             g[h * len + p] = 1.0 / (1.0 + (-(qkvg[c][r + 3 * DR_DIM + h] + l.gate_b[h])).exp())
-    mut out := [0.0 for _ in 0..len * DR_DIM]
-    for h in 0..DR_HEADS
-        mut ks := List[bytes]()
-        mut vs := List[bytes]()
-        for j in 0..nblk
-            a := h * hs + j * 16 * DR_HD
-            mut kb := List[u8]()
-            kb.push_f32s_le(k[a..a + 16 * DR_HD])
-            ks.push(bytes.from_list(kb))
-            mut vb := List[u8]()
-            vb.push_f32s_le(v[a..a + 16 * DR_HD])
-            vs.push(bytes.from_list(vb))
-        mut o := List[float]()
-        o.attend_f32(q, h * n, len, DR_HD, len, 1 << 40, 0, ks, 0, 4 * DR_HD, vs, 0, 4 * DR_HD, 1.0, 0.0)
-        for p in 0..len
-            gt := g[h * len + p]
-            for d in 0..DR_HD
-                out[p * DR_DIM + h * DR_HD + d] = o[p * DR_HD + d] * gt
-    out
+
+## Head `h` of a gathered sequence: the softmax of its queries' products with
+## the keys, times the values (`attend_f32`, keys and values read in place a
+## block of 16 positions at a time): `[p][d]`.
+fn dr_head(q List[float], k List[f32], v List[f32], h int, len int) List[float]
+    hs := k.len() / DR_HEADS
+    nbk := hs / (16 * DR_HD)
+    mut ks := List[bytes]()
+    mut vs := List[bytes]()
+    for j in 0..nbk
+        a := h * hs + j * 16 * DR_HD
+        mut kb := List[u8]()
+        kb.push_f32s_le(k[a..a + 16 * DR_HD])
+        ks.push(bytes.from_list(kb))
+        mut vb := List[u8]()
+        vb.push_f32s_le(v[a..a + 16 * DR_HD])
+        vs.push(bytes.from_list(vb))
+    mut o := List[float]()
+    o.attend_f32(q, h * len * DR_HD, len, DR_HD, len, 1 << 40, 0, ks, 0, 4 * DR_HD, vs, 0, 4 * DR_HD, 1.0, 0.0)
+    o
 
 ## The engine's pipeline over one channel of 44.1 kHz samples.
 fn dr_channel(m Dereverb, x List[float], mut secs List[float]) List[float]
