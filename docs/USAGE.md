@@ -1027,7 +1027,10 @@ input themselves, new half-precision KV blocks are built on the pool, and the co
 allocate 128 MB between collections while the prompt's blocks run (`AIL_LLM_PF_GC_MB=N`, 0
 leaves it automatic; peak memory about 110 MB higher). `AIL_LLM_CPU_GLUE=0` keeps the
 feature-major path and the collector as it is; `AIL_LLM_GLUE_PARTS=N` sets the parts a run of 16
-tokens is packed in. With 8 or more threads such a block takes 512 tokens instead of 128 (its per-run
+tokens is packed in. The token-major passes of models that don't take the block (hybrids such as Granite 4.0 H,
+Falcon-H1, Qwen3.5 and LFM2, and their dense layers) run a gated SiLU MLP on the same gate/up tasks:
+SwiGLU packed for down in the tasks, no list a token for gate, up or SwiGLU (Granite 4.0 H 350M,
+450 tokens, cloud x86: +4-7% at 1 and 4 threads); `AIL_LLM_GLU_RUNS=0` keeps the lists (same numbers). With 8 or more threads such a block takes 512 tokens instead of 128 (its per-run
 regions and product tasks then have work for every thread; peak memory about 40 MB higher on a 1B-1.5B
 file); `AIL_LLM_CHUNK=N` sets a block's tokens for timing. The numbers are the same either way (timing only). A block's attention on the
 half-precision cache runs in tiles, a task being one KV head and 4 query tokens (all its query heads),
