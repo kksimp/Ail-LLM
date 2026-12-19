@@ -1,5 +1,9 @@
 use std.env
+use std.io
+use std.path
 use std.proc
+use std.os
+use std.time
 
 # A model from one GGUF file: the config from its metadata, the layers in
 # their block formats read in place (gq.ail), the norms and biases as floats.
@@ -35,6 +39,8 @@ fn meta_int(g Gguf, key str) int ! Fail
     v.i
 
 fn gvec(d bytes, g Gguf, name str) List[float] ! Fail
+    if v := g.vecs.get(name)
+        return v
     t := need(g.tensors, name)?
     # A converter may keep small tensors (Qwen4-Exp's convolution taps) in
     # half precision: each number widened exactly, as ggml reads them.
@@ -46,6 +52,15 @@ fn gvec(d bytes, g Gguf, name str) List[float] ! Fail
 
 fn glin(d bytes, g Gguf, name str) QLin ! Fail
     glin_t(d, g, name, "{name}.weight")?
+
+## `glin` for other modules (src/media): the matrix `{name}.weight` of the
+## file and its bias `{name}.bias` where it has one.
+pub fn gguf_lin(d bytes, g Gguf, name str) QLin ! Fail
+    glin(d, g, name)?
+
+## `gguf_lin` of the tensor named `wn` in full.
+pub fn gguf_lin_t(d bytes, g Gguf, name str, wn str) QLin ! Fail
+    glin_t(d, g, name, wn)?
 
 ## `glin` of a lookup table (Gemma 3n's and 4's `per_layer_token_embd`, an
 ## Engram table): read only a row at a time by `dequant_row`, which reads
@@ -62,6 +77,9 @@ fn glin_t(d bytes, g Gguf, name str, wn str) QLin ! Fail
 
 ## `glin_t`, with the copies some formats keep for products where `copies`.
 fn glin_tc(d bytes, g Gguf, name str, wn str, copies bool) QLin ! Fail
+    if wn == "{name}.weight"
+        if q := g.mlx.get(name)
+            return q
     w := need(g.tensors, wn)?
     fmt := match w.dtype
         "Q4_0" => FMT_Q4_0
@@ -984,11 +1002,13 @@ fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, to
         push_batch(mut buf, d, g, wide, sub, order[i..e])
         fs.append_bytes(part, bytes.from_list(buf)) else return none
         at += buf.len()
-        # The batch's source pages (`d` is the file's mapping here) are not
-        # read again: they leave memory as the widening goes (std.fs.43).
-        lo := g.tensors[order[i]].off
-        last := g.tensors[order[e - 1]]
-        fs.drop(d, lo, last.off + last.nbytes - lo)
+        # The batch's source pages are not read again: they leave memory as
+        # the widening goes (std.fs.43), where `d` is the file's mapping
+        # (`Gguf.d_map`; a drop zeroes a copy read into memory).
+        if g.d_map
+            lo := g.tensors[order[i]].off
+            last := g.tensors[order[e - 1]]
+            fs.drop(d, lo, last.off + last.nbytes - lo)
         i = e
     fs.rename(part, f) else return none
     v := fs.map(f) else return none
@@ -1105,21 +1125,190 @@ pub LOAD_TEXT := 0
 pub LOAD_DECIDE := 1
 pub LOAD_DIFFUSE := 2
 
+## Whether `load_gguf_as` reads the file at `file` into memory in place of
+## mapping it: on Linux when it lies on a network or host-shared mount (9P,
+## WSL2's drvfs for a Windows drive, NFS, SMB), where each page of a mapping
+## is a round trip of its own the first time the prompt touches it and the
+## pages are not kept between runs (Ail-LLM issue 424: prompts 2 to 3 times
+## slower from `/mnt/e`). Not when the file is over three quarters of the
+## memory available. `AIL_LLM_READ=1` always reads, `AIL_LLM_READ=0` always
+## maps.
+fn read_whole(file str) bool
+    v := env.get("AIL_LLM_READ") else ""
+    if v != ""
+        return v == "1"
+    kind := mount_kind(real_path(path.abs(file), 0))
+    if not SLOW_FS.contains(kind)
+        return false
+    size := (fs.metadata(file) else return false).size
+    if size * 4 >= mem_available() * 3
+        return false
+    io.eprint("{file} is on a {kind} mount: reading it into memory (AIL_LLM_READ=0 maps it)")
+    true
+
+## `abs` (absolute and clean) with its symbolic links followed, component
+## by component, up to 16 deep (`/mnt/project-files` on a link to the mount).
+fn real_path(abs str, depth int) str
+    if depth > 16
+        return abs
+    cs := abs.split("/").filter(|c| c != "")
+    mut cur := "/"
+    for i in 0..cs.len()
+        next := path.join(cur, cs[i])
+        l := fs.read_link(next) else ""
+        if l != ""
+            rest := cs[i + 1..].join("/")
+            return real_path(path.clean(path.join(path.join(cur, l), rest)), depth + 1)
+        cur = next
+    cur
+
+## The filesystem type `/proc/self/mountinfo` gives for the mount holding
+## `abs` (the longest mount point that is a prefix of it), "" where it can't
+## be read.
+fn mount_kind(abs str) str
+    info := fs.read_text("/proc/self/mountinfo") else return ""
+    mut best := ""
+    mut kind := ""
+    for line in info.split("\n")
+        parts := line.split(" - ")
+        if parts.len() < 2
+            continue
+        head := parts[0].split(" ")
+        tail := parts[1].split(" ")
+        if head.len() < 5 or tail.is_empty()
+            continue
+        mp := head[4].replace("\\040", " ")
+        under := abs == mp or mp == "/" or abs.starts_with("{mp}/")
+        if under and mp.len() >= best.len()
+            best = mp
+            kind = tail[0]
+    kind
+
+## Filesystems whose mapped pages come in a round trip at a time.
+SLOW_FS := ["9p", "v9fs", "drvfs", "nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "fuse.rclone"]
+
+## `MemAvailable` of `/proc/meminfo` in bytes, 0 where it can't be read.
+fn mem_available() int
+    info := fs.read_text("/proc/meminfo") else return 0
+    for line in info.split("\n")
+        if line.starts_with("MemAvailable:")
+            w := line.words()
+            if w.len() >= 2
+                return (w[1].to_int() else 0) * 1024
+    0
+
+## The file at `path` read into memory (`read`) or mapped.
+fn load_bytes(path str, read bool) bytes ! Fail
+    if read
+        return fs.read_bytes(path) else return Fail(msg: "cannot read {path}")
+    fs.map(path) else return Fail(msg: "cannot map {path}")
+
 ## `load_gguf` for `mode` (`LOAD_TEXT` and the others).
+## Whether the load reads every page of the file before the first token
+## (`gguf_touch`): `AIL_LLM_PREFAULT=0` never, `1` always, and by default
+## only when `gguf_resident` finds the file already in the page cache.
+fn gguf_prefault(d bytes) bool
+    v := env.get("AIL_LLM_PREFAULT") else ""
+    if v == "0"
+        return false
+    v == "1" or gguf_resident(d)
+
+## Pages the probe reads, spread evenly over the file.
+TOUCH_PROBE := 64
+## Their average time at most, in ns, for the file to count as resident: a
+## page already in the page cache maps in about a microsecond, one from a disk
+## takes 50 to several hundred.
+TOUCH_PROBE_NS := 20000
+
+## Whether `d` looks to be in the page cache: `TOUCH_PROBE` pages spread over
+## it read in under `TOUCH_PROBE_NS` each on average. A file on a cold disk is
+## left to fault in as the model reads it: reading every page first read the
+## experts a prompt never uses and put off the first token (OLMoE 1B-7B on a
+## cold ext4 cache, 4 cloud cores: 12.3 s to 15.9 s).
+fn gguf_resident(d bytes) bool
+    n := d.len()
+    if n < TOUCH_PROBE * 4096
+        return true
+    t0 := time.mono_ns()
+    mut s := 0
+    for i in 0..TOUCH_PROBE
+        s += d.u8(n / TOUCH_PROBE * i / 4096 * 4096)
+    dt := time.mono_ns() - t0
+    s >= 0 and dt < TOUCH_PROBE * TOUCH_PROBE_NS
+
+## Every page of `d` read once (up to `gguf_touch_cap`), 16 MiB a task on the pool, so the prompt
+## never waits on the disk: `fs.will_need` only asks, and where the pages
+## have left the page cache (a cold start, or a file the system drops
+## between runs) a mixture's experts came in a fault at a time inside the
+## first prompt (OLMoE 1B-7B on a cold cache, 4 cloud cores: 32 tok/s
+## against 158 warm). llama.cpp's load and warm-up read them too. Gives the
+## sum of the bytes read (0 or more).
+fn gguf_touch(d bytes) int
+    n := d.len().min(gguf_touch_cap())
+    step := 16777216
+    parts := [gguf_touch_part(d, i * step, n.min((i + 1) * step)) par for i in 0..(n + step - 1) / step]
+    mut s := 0
+    for v in parts
+        s += v
+    s
+
+## The bytes `gguf_touch` reads at most, so a file near or above what is free
+## is read only as far as it fits and pushes neither itself nor other programs
+## out: on Linux three quarters of `MemAvailable` (/proc/meminfo), elsewhere
+## 80% of the machine's memory (`os.memory`); no cap where neither says.
+fn gguf_touch_cap() int
+    a := mem_available()
+    if a > 0
+        return a / 4 * 3
+    m := os.memory()
+    if m <= 0 then 9223372036854775807 else m / 10 * 8
+
+## The bytes at every 4,096th position of `d[a..b]`, summed.
+fn gguf_touch_part(d bytes, a int, b int) int
+    mut s := 0
+    mut i := a
+    while i < b
+        s += d.u8(i)
+        i += 4096
+    s
+
 pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
-    d0 := fs.map(path) else return Fail(msg: "cannot map {path}")
+    # An MLX directory of an architecture this loader runs (mlxg.ail): its
+    # weights in place, its metadata from config.json.
+    if not is_gguf(path) and is_mlx_gguf(path)
+        dm, gm := mlx_gguf(path)?
+        return load_gguf_with(path, dm, gm, true, mode)
+    # On a mount that pages a mapping in a fault at a time (`read_whole`) the
+    # file is read once into memory instead.
+    read := read_whole(path)
+    d0 := load_bytes(path, read)?
     # The whole file is asked for at once (std.fs.42, as llama.cpp's
     # `MADV_WILLNEED`): pages first touched at random, a mixture's experts
     # above all, came in a fault at a time, 20 to 50 times slower than a
     # read from a cold page cache.
-    fs.will_need(d0, 0, d0.len())
-    g0 := read_gguf(d0)?
+    # A copy read into memory (`read`) is resident already: no asking and no
+    # touching (`gguf_touch`).
+    if not read
+        fs.will_need(d0, 0, d0.len())
+        if gguf_prefault(d0)
+            # The sum keeps the reads from being dropped as unused.
+            if gguf_touch(d0) < 0
+                return Fail(msg: "{path}: cannot read the file")
+    mut g0 := read_gguf(d0)?
+    g0.d_map = not read
     widen_temp_sweep("{fs.temp_dir()}/ail-llm-wide")
     # `widen_gguf` copies the file where it widens any tensor.
     d, gw, mapped := widen_gguf(d0, g0, path, wide_iq)
     mut g := gw
-    g.d_map = mapped
+    # A copy read into memory is not a view `fs.drop` may let go.
+    g.d_map = mapped and not read
     g.act8 = wide_iq
+    load_gguf_with(path, d, g, mapped, mode)
+
+## `load_gguf_as` of the bytes `d` with the header `g` (a GGUF file's, or an
+## MLX directory's made by `mlx_gguf`); `mapped` whether `d` is a mapping.
+fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fail
+    mut g := g0
     mut arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
     base := decision_base(g, arch)
     if base != ""
@@ -1304,9 +1493,13 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
     )?.max(1) else n_layers
     if n_layers % n_phys != 0
         return Fail(msg: "{path}: {n_layers} layers do not split into passes of {n_phys}")
+    # The multi-token prediction blocks (mtp.ail) load as layers of the
+    # model's last layer's kind, after it, and are taken off below.
+    n_mtp := mtp_count(g, arch, n_layers)
     mut layers := List[Layer]()
-    for i in 0..n_layers
-        p := "blk.{i % n_phys}"
+    for ii in 0..n_layers + n_mtp
+        i := if ii < n_layers then ii else n_layers - 1
+        p := if ii < n_layers then "blk.{i % n_phys}" else "blk.{ii}"
         if sl := gssm_layer(d, g, arch, p, i, dim, ffn, embed0, heads * hd, n_kv * hd)?
             layers.push(sl)
             continue
@@ -1484,6 +1677,8 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
                 and layer_rotates(arch, i, swa_layer[i], swa, n_layers, lead)
                 and (if ec := g.meta.get("{arch}.expert_count") then ec.i != 128 else true),
             ))
+    mtp_layers := layers[n_layers..]
+    layers = layers[..n_layers]
     layers = loop_layers(g, arch, layers)
     # CodeShell's files may keep only `output` for both.
     embed := glin(d, g, if g.tensors.contains("token_embd.weight") then "token_embd" else "output")?
@@ -1761,7 +1956,7 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
         cfg: cfg,
         d: d,
         d_map: mapped,
-        bf: f16_table(),
+        bf: if g.bf16 then bf16_table() else f16_table(),
         layers: layers,
         embed: embed,
         head: head,
@@ -1795,8 +1990,12 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
         fuse: false,
         fuse_parts: false,
         act16: false,
-        hb: head_bound(d, head, f16_table()),
+        hb: head_bound(d, head, if g.bf16 then bf16_table() else f16_table()),
+        mtp: gload_mtp(d, g, arch, n_layers, mtp_layers)?,
     )
+    pf, probe := moe_pf_env()
+    model.moe_pf = pf
+    model.pf_probe = probe
     if arch == "gemma3n"
         model.g3n = gload_g3n(d, g, n_layers, dim)?
     # Gemma 4, and other decoders whose window layers have heads of their own
