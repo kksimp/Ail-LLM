@@ -4,6 +4,7 @@
 #   ./run.sh build                         build only
 #   ./run.sh MODEL_DIR "prompt" [options]  generate (-n N, --chat, --sample, --stop, --gpu-head...; see docs/USAGE.md)
 #   ./run.sh tokenize MODEL_DIR FILE       print token ids
+#   ./run.sh whisper MODEL_DIR FILE.wav [--words] [--json]  speech to text (docs/USAGE.md, "Speech recognition")
 #   ./run.sh templatecheck [MODEL]...      the chat template engine against jinja2 (and llama-server's
 #                                          render with LLAMA_SERVER set); tools/chat/check.py
 #   ./run.sh tokcheck MODEL...             token ids against llama.cpp (GGUF) or Hugging Face (tools/tokcheck.py)
