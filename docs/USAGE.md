@@ -2306,6 +2306,7 @@ python3 tools/media/seedvc_convert.py seedvc.safetensors --dit DIT.pth --speaker
     --vocoder GENERATOR.pt --pitch PITCH.pt --content CONTENT_DIR
 ./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0]
 ./run.sh seedvc run seedvc.safetensors jobs.json     # the engine's worker (vc_run.py's jobs file)
+./run.sh seedvc sim seedvc.safetensors reference.wav a.wav [b.wav ...]   # voice match (vc_sim.py): {"sims": [...]}
 ```
 
 `DIT.pth` is the converter's checkpoint (`net.cfm`, `net.length_regulator`; a fine-tuned one
@@ -2340,6 +2341,10 @@ Against PyTorch `float32` on the CPU (10 s source, 10 s reference) with the same
 | one estimator pass | 126 dB | 1.3e-4 |
 | 30 diffusion steps (mels) | 91 dB (half-precision attention) | 1.1e-2 |
 | vocoder (waveform) | 97 dB | 3.1e-4 |
+
+`sim` is the music engine's voice match (the vocal polish watchdog's `vc_sim.py`): each clip at 44.1 kHz,
+resampled to 16 kHz as the converter resamples (`vc_sim.py` loads at 16 kHz with librosa, so the numbers can differ
+in the last digits), through the speaker encoder above, and the cosine of each vector with the reference's, -1..1.
 
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
 a reference's raw `f32` dumps. The diffusion transformer's attention runs with half-precision
