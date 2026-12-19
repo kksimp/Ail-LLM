@@ -66,9 +66,9 @@ pub struct G3Dev
     eps float
     pub vocab int
     fast bool = false
-    ## The SIMD product's form (`AIL_LLM_G3_GEMV`): `row` a SIMD group a
-    ## row, `half` sixteen lanes a row, `wide` a lane 32 columns at a time.
-    form str = "row"
+    ## Q6_K rows read 16 weights a lane at a time, each byte once
+    ## (`g3_q6_item`); `AIL_LLM_G3_Q6=piece` for 8 (`g3_piece`, Metal only).
+    q6i bool = true
     pub upload_ms int
 
 fn g3_fmt_ok(fmt int) bool
@@ -126,8 +126,8 @@ pub fn g3_open(m Model) G3Dev ! Fail
     # prompt pass) and of two (a step, a token a stream), on Metal with
     # 32-lane SIMD groups a SIMD group a row.
     form := env.get("AIL_LLM_G3_GEMV") else "row"
-    if not ["row", "half", "wide", "tg"].contains(form)
-        return Fail(msg: "--gpu-token g3: AIL_LLM_G3_GEMV={form}: row, half, wide or tg")
+    if not ["row", "tg"].contains(form)
+        return Fail(msg: "--gpu-token g3: AIL_LLM_G3_GEMV={form}: row or tg")
     fast := dev.msl_simd() and form != "tg"
     gm := if fast then G3_SIMD_MSL else G3_GEMV_MSL
     g16 := gm.replace("G3_NT", G3_T.to_str())
@@ -138,7 +138,7 @@ pub fn g3_open(m Model) G3Dev ! Fail
     for e in ["g3_rms", "g3_prep", "g3_attn", "g3_swiglu"]
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "--gpu-token g3: {e}: {err}")
-    stem := if not fast then "g3_gemv" elif form == "row" then "g3_gemv_simd" else "g3_gemv_{form}"
+    stem := if fast then "g3_gemv_simd" else "g3_gemv"
     for nt in [G3_T, 2]
         ps["g3_gemv_{nt}"] = lib.pipeline(dev, "{stem}_{nt}") else err
             return Fail(msg: "--gpu-token g3: {stem}_{nt}: {err}")
@@ -186,7 +186,7 @@ pub fn g3_open(m Model) G3Dev ! Fail
         eps: c.eps,
         vocab: m.head.rows,
         fast: fast,
-        form: form,
+        q6i: (env.get("AIL_LLM_G3_Q6") else "") != "piece",
         upload_ms: time.now_ms() - t0,
     )
 
@@ -225,8 +225,8 @@ fn G3Dev.prod(self, a G3Mat, x gpu.Buffer, out gpu.Buffer, has_res bool, nt int,
         return gpu.Job(
             p: p,
             bufs: [a.w, x, out],
-            consts: [a.fmt, a.cols, g3_row_bytes(a.fmt, a.cols), r0, nt, ostride, if has_res then 1 else 0, rows],
-            n: (if self.form == "half" then (rows + 7) / 8 * 128 else (rows + 3) / 4 * 128),
+            consts: [a.fmt, a.cols, g3_row_bytes(a.fmt, a.cols), r0, nt, ostride, if has_res then 1 else 0, rows, if self.q6i then 1 else 0],
+            n: (rows + 3) / 4 * 128,
             tg: 128,
         )
     gpu.Job(
@@ -416,6 +416,41 @@ G3_MSL := """
         }
     }
 
+    // Q6_K item i of a row (16 items a block of 256): the four bytes l0..l0+3 of one half's low quants at l and l + 32
+    // and its high bits give 16 weights, 4 at each of the columns 128 n + 32 k + l (k = 0..3), scales applied, into
+    // `o[k]` (a float4 each); the first column of `o[0]` comes back. ggml's layout, as `g3_piece` reads it.
+    static inline int g3_q6_item(device const uchar *w, long rb, int i, thread float4 *o) \{
+        long b = rb + long(i / 16) * 210;
+        int n = (i % 16) / 8;
+        int l0 = 4 * (i % 8);
+        float d = g3_h(g3_u16(w, b + 208));
+        long ql = b + 64 * n + l0;
+        long qh = b + 128 + 32 * n + l0;
+        long sc = b + 192 + 8 * n + l0 / 16;
+        float s0 = d * float(g3_i8(w, sc));
+        float s1 = d * float(g3_i8(w, sc + 2));
+        float s2 = d * float(g3_i8(w, sc + 4));
+        float s3 = d * float(g3_i8(w, sc + 6));
+        float a[4];
+        float bq[4];
+        float c[4];
+        float e[4];
+        for (int j = 0; j < 4; j++) \{
+            uint lo = g3_u8(w, ql + j);
+            uint hi = g3_u8(w, ql + 32 + j);
+            uint h = g3_u8(w, qh + j);
+            a[j] = float(int((lo & 15u) | ((h & 3u) << 4)) - 32);
+            bq[j] = float(int((hi & 15u) | (((h >> 2) & 3u) << 4)) - 32);
+            c[j] = float(int((lo >> 4) | (((h >> 4) & 3u) << 4)) - 32);
+            e[j] = float(int((hi >> 4) | ((h >> 6) << 4)) - 32);
+        }
+        o[0] = s0 * float4(a[0], a[1], a[2], a[3]);
+        o[1] = s1 * float4(bq[0], bq[1], bq[2], bq[3]);
+        o[2] = s2 * float4(c[0], c[1], c[2], c[3]);
+        o[3] = s3 * float4(e[0], e[1], e[2], e[3]);
+        return (i / 16) * 256 + 128 * n + l0;
+    }
+
     // Each query and key head RMS-normed (qn, kn) and rotated (NeoX halves, the whole head), the key and value written to
     // the token's stream's caches at its position (tp: stream, position a token). A threadgroup of hd a head.
     kernel void g3_prep(device const float *qb [[buffer(0)]], device const float *kb [[buffer(1)]], device const float *vb [[buffer(2)]],
@@ -551,6 +586,17 @@ G3_GEMV_MSL := """
         float wv[8];
         int np = cols / 8;
         int c4 = cols / 4;
+        if (fmt == 3) \{
+            float4 q[4];
+            int ni = cols / 16;
+            for (int i = int(t); i < ni; i += 64) \{
+                int col = g3_q6_item(w, rb, i, q);
+                for (int k = 0; k < G3_NT; k++) \{
+                    device const float4 *xk = x + long(k) * long(c4) + long(col / 4);
+                    acc[k] += dot(q[0], xk[0]) + dot(q[1], xk[8]) + dot(q[2], xk[16]) + dot(q[3], xk[24]);
+                }
+            }
+        } else \{
         for (int c = int(t); c < np; c += 64) \{
             g3_piece(w, rb, fmt, c, wv);
             float4 w0 = float4(wv[0], wv[1], wv[2], wv[3]);
@@ -559,6 +605,7 @@ G3_GEMV_MSL := """
                 device const float4 *xk = x + long(k) * long(c4) + long(2 * c);
                 acc[k] += dot(w0, xk[0]) + dot(w1, xk[1]);
             }
+        }
         }
         for (int k = 0; k < G3_NT; k++) sh[k * 64 + int(t)] = acc[k];
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -579,6 +626,7 @@ G3_SIMD_MSL := """
     kernel void g3_gemv_simd_G3_NT(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
         constant int &fmt [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rbytes [[buffer(5)]], constant int &r0 [[buffer(6)]],
         constant int &nt [[buffer(7)]], constant int &ostride [[buffer(8)]], constant int &has_res [[buffer(9)]], constant int &rows [[buffer(10)]],
+        constant int &q6i [[buffer(11)]],
         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
         int r = int(g) * 4 + int(sg);
         if (r >= rows) return;
@@ -588,6 +636,17 @@ G3_SIMD_MSL := """
         float wv[8];
         int np = cols / 8;
         int c4 = cols / 4;
+        if (fmt == 3 && q6i != 0) \{
+            float4 q[4];
+            int ni = cols / 16;
+            for (int i = int(lane); i < ni; i += 32) \{
+                int col = g3_q6_item(w, rb, i, q);
+                for (int k = 0; k < G3_NT; k++) \{
+                    device const float4 *xk = x + long(k) * long(c4) + long(col / 4);
+                    acc[k] += dot(q[0], xk[0]) + dot(q[1], xk[8]) + dot(q[2], xk[16]) + dot(q[3], xk[24]);
+                }
+            }
+        } else \{
         for (int c = int(lane); c < np; c += 32) \{
             g3_piece(w, rb, fmt, c, wv);
             float4 w0 = float4(wv[0], wv[1], wv[2], wv[3]);
@@ -597,75 +656,6 @@ G3_SIMD_MSL := """
                 acc[k] += dot(w0, xk[0]) + dot(w1, xk[1]);
             }
         }
-        for (int k = 0; k < G3_NT; k++) \{
-            float v = simd_sum(acc[k]);
-            if (lane == 0 && k < nt) \{
-                long o = long(k) * long(ostride) + long(r);
-                out[o] = (has_res != 0 ? out[o] : 0.0f) + v;
-            }
-        }
-    }
-
-    // Sixteen lanes a row (two rows a SIMD group, eight a threadgroup of 128), the halves summed by shuffles.
-    kernel void g3_gemv_half_G3_NT(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
-        constant int &fmt [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rbytes [[buffer(5)]], constant int &r0 [[buffer(6)]],
-        constant int &nt [[buffer(7)]], constant int &ostride [[buffer(8)]], constant int &has_res [[buffer(9)]], constant int &rows [[buffer(10)]],
-        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
-        int r = int(g) * 8 + int(sg) * 2 + int(lane) / 16;
-        int ln = int(lane) % 16;
-        bool ok = r < rows;
-        long rb = long(r0 + (ok ? r : 0)) * long(rbytes);
-        float acc[G3_NT];
-        for (int k = 0; k < G3_NT; k++) acc[k] = 0.0f;
-        float wv[8];
-        int np = ok ? cols / 8 : 0;
-        int c4 = cols / 4;
-        for (int c = ln; c < np; c += 16) \{
-            g3_piece(w, rb, fmt, c, wv);
-            float4 w0 = float4(wv[0], wv[1], wv[2], wv[3]);
-            float4 w1 = float4(wv[4], wv[5], wv[6], wv[7]);
-            for (int k = 0; k < G3_NT; k++) \{
-                device const float4 *xk = x + long(k) * long(c4) + long(2 * c);
-                acc[k] += dot(w0, xk[0]) + dot(w1, xk[1]);
-            }
-        }
-        for (int k = 0; k < G3_NT; k++) \{
-            float v = acc[k];
-            v += simd_shuffle_down(v, 8u);
-            v += simd_shuffle_down(v, 4u);
-            v += simd_shuffle_down(v, 2u);
-            v += simd_shuffle_down(v, 1u);
-            if (ln == 0 && ok && k < nt) \{
-                long o = long(k) * long(ostride) + long(r);
-                out[o] = (has_res != 0 ? out[o] : 0.0f) + v;
-            }
-        }
-    }
-
-    // A SIMD group a row, a lane four neighbouring pieces (32 columns) at a time.
-    kernel void g3_gemv_wide_G3_NT(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
-        constant int &fmt [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rbytes [[buffer(5)]], constant int &r0 [[buffer(6)]],
-        constant int &nt [[buffer(7)]], constant int &ostride [[buffer(8)]], constant int &has_res [[buffer(9)]], constant int &rows [[buffer(10)]],
-        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
-        int r = int(g) * 4 + int(sg);
-        if (r >= rows) return;
-        long rb = long(r0 + r) * long(rbytes);
-        float acc[G3_NT];
-        for (int k = 0; k < G3_NT; k++) acc[k] = 0.0f;
-        float wv[8];
-        int nq = cols / 32;
-        int c4 = cols / 4;
-        for (int q = int(lane); q < nq; q += 32) \{
-            for (int e = 0; e < 4; e++) \{
-                int c = 4 * q + e;
-                g3_piece(w, rb, fmt, c, wv);
-                float4 w0 = float4(wv[0], wv[1], wv[2], wv[3]);
-                float4 w1 = float4(wv[4], wv[5], wv[6], wv[7]);
-                for (int k = 0; k < G3_NT; k++) \{
-                    device const float4 *xk = x + long(k) * long(c4) + long(2 * c);
-                    acc[k] += dot(w0, xk[0]) + dot(w1, xk[1]);
-                }
-            }
         }
         for (int k = 0; k < G3_NT; k++) \{
             float v = simd_sum(acc[k]);
@@ -675,4 +665,5 @@ G3_SIMD_MSL := """
             }
         }
     }
+
 """
