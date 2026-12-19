@@ -2,13 +2,14 @@
 # The 4-bit matrices are mapped in place from the files (`Device.map_range`, no copy on Metal) and
 # multiplied with std.gpu's batched float product (`gemm_u4f`, f32 activations); the attention is
 # std.gpu's flash attention (`attn_flash_mx`, Metal) run over every position (the batch's positions
-# set past the last key, so nothing is masked); the norms, rotations and gates are `FLUX_MSL` below.
+# set past the last key, so nothing is masked); the norms, rotations and gates are std.gpu.dit's.
 # Where the device has no 32-lane SIMD groups (a software Vulkan, say), plain kernels of `FLUX_MSL`
 # do the products and the attention instead: slow, for checking. The time embedding, modulations,
 # patch embedding and the final norm and projection (one token, or 128 columns) stay on the CPU.
 use std.gpu
 use std.gpu.quant
 use std.gpu.token as gtk
+use std.gpu.dit
 
 ## A 4-bit matrix on the device.
 struct FluxGMat
@@ -46,6 +47,7 @@ pub struct FluxGDit
     m FluxDit
     dev gpu.Device
     ps Map[str, gpu.Pipeline]
+    dk dit.DitKernels
     ## gemm_u4f and the flash attention (32-lane SIMD groups), else the plain kernels.
     simd bool
     flash bool
@@ -122,17 +124,10 @@ pub fn flux_gdit_open(dir str, ntxt int, nimg int, cs List[f32], sn List[f32]) F
     flash := simd and dev.msl() and not dev.spirv()
     lib := dev.library(FLUX_MSL) else err
         return Fail(msg: "flux --gpu: kernels: {err.why}")
+    dk := dit.open(dev) else err
+        return Fail(msg: "flux --gpu: std.gpu.dit: {err.why}")
     mut ps := Map[str, gpu.Pipeline]()
-    for e in [
-        "flux_g_ln_mod",
-        "flux_g_add_gated",
-        "flux_g_norm_rope",
-        "flux_g_cols",
-        "flux_g_half",
-        "flux_g_swiglu",
-        "flux_g_gemm",
-        "flux_g_attn",
-    ]
+    for e in ["flux_g_gemm", "flux_g_attn"]
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "flux --gpu: {e}: {err.why}")
     if simd
@@ -195,6 +190,7 @@ pub fn flux_gdit_open(dir str, ntxt int, nimg int, cs List[f32], sn List[f32]) F
         m: m,
         dev: dev,
         ps: ps,
+        dk: dk,
         simd: simd,
         flash: flash,
         blocks: blocks,
@@ -271,7 +267,7 @@ fn FluxGDit.prod(
     )
 
 ## Layer norm (no weight) of tokens `t0..t0 + nt` of `x` into `out`, then `* (1 + scale) + shift`
-## with the modulation chunks `sc` and `sh` of `md`.
+## with the modulation chunks `sc` and `sh` of `md` (std.gpu.66).
 fn FluxGDit.ln_mod(
     self,
     x gpu.Buffer,
@@ -282,17 +278,11 @@ fn FluxGDit.ln_mod(
     t0 int,
     nt int,
 ) gpu.Job
-    gpu.Job(
-        p: self.ps["flux_g_ln_mod"],
-        bufs: [x, md, out],
-        consts: [FLUX_DIM, flux_fbits(0.000001), sc * FLUX_DIM, sh * FLUX_DIM],
-        n: nt * 256,
-        tg: 256,
-        offs: [4 * t0 * FLUX_DIM, 0, 4 * t0 * FLUX_DIM],
-    )
+    o := 4 * t0 * FLUX_DIM
+    self.dk.ln_mod(x, md, out, FLUX_DIM, 0.000001, sc * FLUX_DIM, sh * FLUX_DIM, nt, [o, 0, o])
 
 ## `x += gate * y` for tokens `t0..t0 + nt` (`y` from its start at token `t0` too), the gate the
-## modulation chunk `g` of `md`.
+## modulation chunk `g` of `md` (std.gpu.66).
 fn FluxGDit.add_gated(
     self,
     x gpu.Buffer,
@@ -302,67 +292,26 @@ fn FluxGDit.add_gated(
     t0 int,
     nt int,
 ) gpu.Job
-    gpu.Job(
-        p: self.ps["flux_g_add_gated"],
-        bufs: [x, y, md],
-        consts: [FLUX_DIM, g * FLUX_DIM, nt * FLUX_DIM],
-        n: nt * FLUX_DIM,
-        offs: [4 * t0 * FLUX_DIM, 4 * t0 * FLUX_DIM, 0],
-    )
+    o := 4 * t0 * FLUX_DIM
+    self.dk.add_gated(x, y, md, FLUX_DIM, g * FLUX_DIM, nt, [o, o, 0])
 
 ## Each head of columns `c0..c0 + FLUX_DIM` of tokens `t0..t0 + nt` of `pr` (`FLUX_GW` a token):
-## RMS norm with `w`, then the rotation of position `t0 + t`, into `out` (`FLUX_DIM` a token).
+## RMS norm with `w`, then the rotation of position `t0 + t`, into `out` (`FLUX_DIM` a token) (std.gpu.66).
 fn FluxGDit.norm_rope(self, w gpu.Buffer, c0 int, out gpu.Buffer, t0 int, nt int) gpu.Job
-    gpu.Job(
-        p: self.ps["flux_g_norm_rope"],
-        bufs: [self.pr, w, self.cs, self.sn, out],
-        consts: [FLUX_GW, c0, FLUX_HEADS, flux_fbits(0.00001), t0],
-        n: nt * FLUX_HEADS * 64,
-        tg: 64,
-        offs: [4 * t0 * FLUX_GW, 0, 0, 0, 4 * t0 * FLUX_DIM],
-    )
-
-## Columns `c0..c0 + w` of the `nt` tokens of `x` (`c` a token) as halves, `w` a token.
-fn FluxGDit.half(self, x gpu.Buffer, c int, c0 int, w int, out gpu.Buffer, nt int) gpu.Job
-    gpu.Job(p: self.ps["flux_g_half"], bufs: [x, out], consts: [c, c0, w, nt * w], n: nt * w)
-
-## Columns `c0..c0 + w` of the `nt` tokens of `x` (`c` a token) to `out[t * os + ob + i]`.
-fn FluxGDit.cols(
-    self,
-    x gpu.Buffer,
-    c int,
-    c0 int,
-    w int,
-    out gpu.Buffer,
-    os int,
-    ob int,
-    nt int,
-) gpu.Job
-    gpu.Job(
-        p: self.ps["flux_g_cols"],
-        bufs: [x, out],
-        consts: [c, c0, w, os, ob, nt * w],
-        n: nt * w,
-    )
-
-## `silu(a) * b` of each token's `[a, b]` at columns `c0..c0 + 2 * hw` of `x` (`c` a token), to
-## `out[t * os + ob + i]`.
-fn FluxGDit.swiglu(
-    self,
-    x gpu.Buffer,
-    c int,
-    c0 int,
-    hw int,
-    out gpu.Buffer,
-    os int,
-    ob int,
-    nt int,
-) gpu.Job
-    gpu.Job(
-        p: self.ps["flux_g_swiglu"],
-        bufs: [x, out],
-        consts: [c, c0, hw, os, ob, nt * hw],
-        n: nt * hw,
+    self.dk.norm_rope(
+        self.pr,
+        w,
+        self.cs,
+        self.sn,
+        out,
+        FLUX_GW,
+        c0,
+        FLUX_HEADS,
+        FLUX_HD,
+        0.00001,
+        t0,
+        nt,
+        [4 * t0 * FLUX_GW, 0, 0, 0, 4 * t0 * FLUX_DIM],
     )
 
 ## The attention of every token over every token: queries `qf`, keys and values `kh`, `vh`
@@ -392,8 +341,8 @@ fn FluxGDit.attention(self) List[gpu.Job]
 ## the attention.
 fn FluxGDit.attend(self, vx gpu.Buffer, vc int, vc0 int) List[gpu.Job]
     mut js := [
-        self.half(self.kf, FLUX_DIM, 0, FLUX_DIM, self.kh, self.s),
-        self.half(vx, vc, vc0, FLUX_DIM, self.vh, self.s),
+        self.dk.half(self.kf, self.kh, FLUX_DIM, 0, FLUX_DIM, self.s),
+        self.dk.half(vx, self.vh, vc, vc0, FLUX_DIM, self.s),
     ]
     js.extend(self.attention())
     js
@@ -427,7 +376,7 @@ fn FluxGDit.double_jobs(self, b FluxGDBlock) List[gpu.Job]
         self.ln_mod(self.h, self.n, self.mi, 4, 3, nt, ni),
         self.prod(b.fci, self.n, 0, nt, self.pr, FLUX_GW, 3 * FLUX_DIM),
         self.prod(b.ffi, self.n, nt, ni, self.pr, FLUX_GW, 3 * FLUX_DIM),
-        self.swiglu(self.pr, FLUX_GW, 3 * FLUX_DIM, FLUX_MLP, self.jo, FLUX_MLP, 0, self.s),
+        self.dk.swiglu(self.pr, self.jo, FLUX_GW, 3 * FLUX_DIM, FLUX_MLP, FLUX_MLP, 0, self.s),
         self.prod(b.fco, self.jo, 0, nt, self.y, FLUX_DIM, 0),
         self.prod(b.ffo, self.jo, nt, ni, self.y, FLUX_DIM, 0),
         self.add_gated(self.h, self.y, self.mt, 5, 0, nt),
@@ -447,8 +396,8 @@ fn FluxGDit.single_jobs(self, b FluxGSBlock) List[gpu.Job]
     ]
     js.extend(self.attend(self.pr, FLUX_GW, 2 * FLUX_DIM))
     js.extend([
-        self.cols(self.att, FLUX_DIM, 0, FLUX_DIM, self.jo, jw, 0, s),
-        self.swiglu(self.pr, FLUX_GW, 3 * FLUX_DIM, FLUX_MLP, self.jo, jw, FLUX_DIM, s),
+        self.dk.cols(self.att, self.jo, FLUX_DIM, 0, FLUX_DIM, jw, 0, s),
+        self.dk.swiglu(self.pr, self.jo, FLUX_GW, 3 * FLUX_DIM, FLUX_MLP, jw, FLUX_DIM, s),
         self.prod(b.o, self.jo, 0, s, self.y, FLUX_DIM, 0),
         self.add_gated(self.h, self.y, self.ms, 2, 0, s),
     ])
@@ -496,102 +445,6 @@ FLUX_MSL := """
     #endif
 
     static inline float flux_g_bf(ushort u) \{ return as_type<float>(uint(u) << 16); }
-
-    // Layer norm of one token (a threadgroup of 256), then * (1 + md[sc + i]) + md[sh + i].
-    kernel void flux_g_ln_mod(device const float *x [[buffer(0)]], device const float *md [[buffer(1)]], device float *out [[buffer(2)]],
-        constant int &c [[buffer(3)]], constant int &epsb [[buffer(4)]], constant int &sc [[buffer(5)]], constant int &sh [[buffer(6)]],
-        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
-        threadgroup float red[256];
-        x += long(g) * long(c);
-        out += long(g) * long(c);
-        float s = 0.0f;
-        for (int i = int(t); i < c; i += 256) s += x[i];
-        red[t] = s;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k = 128; k > 0; k >>= 1) \{
-            if (t < k) red[t] += red[t + k];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        float mean = red[0] / float(c);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float v = 0.0f;
-        for (int i = int(t); i < c; i += 256) \{ float d = x[i] - mean; v += d * d; }
-        red[t] = v;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k = 128; k > 0; k >>= 1) \{
-            if (t < k) red[t] += red[t + k];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        float r = 1.0f / sqrt(red[0] / float(c) + as_type<float>(epsb));
-        for (int i = int(t); i < c; i += 256) out[i] = (x[i] - mean) * r * (1.0f + md[sc + i]) + md[sh + i];
-    }
-
-    // x[i] += md[go + i % c] * y[i].
-    kernel void flux_g_add_gated(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *md [[buffer(2)]],
-        constant int &c [[buffer(3)]], constant int &go [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
-        if (int(i) >= n) return;
-        x[i] += md[go + int(i) % c] * y[i];
-    }
-
-    // One head of one token (a threadgroup of 64, a pair a thread): RMS norm with w, then the rotation of the token's position
-    // (tables of 64 pairs a position from p0); heads of 128 at columns c0 + 128 h of rows of c, out rows of 128 nh.
-    kernel void flux_g_norm_rope(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *cs [[buffer(2)]],
-        device const float *sn [[buffer(3)]], device float *out [[buffer(4)]], constant int &c [[buffer(5)]], constant int &c0 [[buffer(6)]],
-        constant int &nh [[buffer(7)]], constant int &epsb [[buffer(8)]], constant int &p0 [[buffer(9)]],
-        uint k [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
-        threadgroup float red[64];
-        int t = int(g) / nh;
-        int h = int(g) % nh;
-        device const float *xp = x + long(t) * long(c) + long(c0 + 128 * h);
-        float a = xp[2 * k];
-        float b = xp[2 * k + 1];
-        red[k] = a * a + b * b;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint q = 32; q > 0; q >>= 1) \{
-            if (k < q) red[k] += red[k + q];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        float r = 1.0f / sqrt(red[0] / 128.0f + as_type<float>(epsb));
-        float x0 = (a * r) * w[2 * k];
-        float x1 = (b * r) * w[2 * k + 1];
-        int rt = (p0 + t) * 64 + int(k);
-        float co = cs[rt];
-        float si = sn[rt];
-        device float *op = out + long(t) * long(128 * nh) + long(128 * h + 2 * int(k));
-        op[0] = x0 * co - x1 * si;
-        op[1] = x1 * co + x0 * si;
-    }
-
-    // out[t * os + ob + i] = x[t * c + c0 + i], i < w.
-    kernel void flux_g_cols(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant int &c [[buffer(2)]],
-        constant int &c0 [[buffer(3)]], constant int &w [[buffer(4)]], constant int &os [[buffer(5)]], constant int &ob [[buffer(6)]],
-        constant int &n [[buffer(7)]], uint i [[thread_position_in_grid]]) \{
-        if (int(i) >= n) return;
-        int t = int(i) / w;
-        int j = int(i) % w;
-        out[long(t) * long(os) + long(ob + j)] = x[long(t) * long(c) + long(c0 + j)];
-    }
-
-    // out[t * w + i] = half(x[t * c + c0 + i]).
-    kernel void flux_g_half(device const float *x [[buffer(0)]], device half *out [[buffer(1)]], constant int &c [[buffer(2)]],
-        constant int &c0 [[buffer(3)]], constant int &w [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
-        if (int(i) >= n) return;
-        int t = int(i) / w;
-        int j = int(i) % w;
-        out[i] = half(x[long(t) * long(c) + long(c0 + j)]);
-    }
-
-    // out[t * os + ob + i] = silu(a) * b, a = x[t * c + c0 + i], b = x[t * c + c0 + hw + i].
-    kernel void flux_g_swiglu(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant int &c [[buffer(2)]],
-        constant int &c0 [[buffer(3)]], constant int &hw [[buffer(4)]], constant int &os [[buffer(5)]], constant int &ob [[buffer(6)]],
-        constant int &n [[buffer(7)]], uint i [[thread_position_in_grid]]) \{
-        if (int(i) >= n) return;
-        int t = int(i) / hw;
-        int j = int(i) % hw;
-        long b = long(t) * long(c) + long(c0 + j);
-        float a = x[b];
-        out[long(t) * long(os) + long(ob + j)] = a / (1.0f + exp(-a)) * x[b + hw];
-    }
 
     // The plain product: one row of an MLX 4-bit matrix (groups of 64, bf16 scales and biases) by one token a threadgroup of 64,
     // out[t * os + ob + row].
