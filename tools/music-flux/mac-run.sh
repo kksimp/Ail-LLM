@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Lane flux, Mac job (M2, internal disk): the image model as the engine runs it (mflux-generate-flux2 from the
-# engine's .venv-img, --steps 4 --guidance 1.0 --low-ram, GPU) against `ail-llm flux` (CPU), same model folder,
+# engine's .venv-img, --steps 4 --guidance 1.0 --low-ram, GPU) against `ail-llm flux` (CPU, and `--gpu`: the
+# transformer on Metal), same model folder,
 # prompt and seed (ail-llm draws MLX's own noise, so the pictures should match to about bf16 accuracy).
 # 256x256 and 1024x1024 (the engine's size): wall time and peak memory, two runs each on a quiet Mac, and the
 # 8-bit PSNR of ail-llm's picture against mflux's.
@@ -56,8 +57,13 @@ print('%s: ail-llm vs mflux picture 8-bit PSNR %.1f dB' % (sys.argv[3], 10*np.lo
       quiet
       /usr/bin/time -l Ail-LLM/build/ail-llm flux "$model" "$prompt" --seed 7 --size $size -o "ail$size.png" --verbose > ail.out 2> ail.err || echo "ail-llm failed: $(tail -2 ail.err)"
       echo "ail-llm run $rep: $(tr '\n' ' ' < ail.out); $(grep -E 'maximum resident' ail.err | xargs)"
+      quiet
+      /usr/bin/time -l Ail-LLM/build/ail-llm flux "$model" "$prompt" --seed 7 --size $size -o "ailg$size.png" --verbose --gpu > ail.out 2> ail.err || echo "ail-llm --gpu failed: $(tail -3 ail.err)"
+      echo "ail-llm --gpu run $rep: $(tr '\n' ' ' < ail.out); $(grep -E 'maximum resident' ail.err | xargs)"
     done
-    psnr "ail$size.png" "mflux$size.png" "$size"
+    psnr "ail$size.png" "mflux$size.png" "$size CPU"
+    psnr "ailg$size.png" "mflux$size.png" "$size --gpu"
+    psnr "ailg$size.png" "ail$size.png" "$size --gpu vs CPU (ail-llm vs mflux reads as ail-llm --gpu vs ail-llm CPU)"
   done
 } > "$out" 2>&1
 cp "$out" "$here/" 2>/dev/null || true
