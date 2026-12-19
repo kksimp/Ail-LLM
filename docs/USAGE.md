@@ -1633,6 +1633,12 @@ bytes; 64 tokens for rows of 1,280, 16 for the MLP's second product), so they st
 512 KiB second-level cache: on a 5900X the 180 s recording went from 72.0 to 65.8 s
 (second MLP product 1.9-2.2 to 1.1-1.3 s a window), level on a 2 MiB-cache Xeon.
 `AIL_LLM_WHISPER_TOKS` sets the count outright.
+The encoder keeps each token's numbers in a list of its own, so the bias, GELU, residual
+add, layer norm and attention join after each product run in the parallel tasks, a token
+at a time, rather than as copies of all 1,500 tokens on one thread (the same numbers;
+`AIL_LLM_WHISPER_FLAT=1` keeps the earlier form). A decode pass of a few tokens splits each
+product's rows evenly over the threads, two parts a thread (`AIL_LLM_WHISPER_DPARTS` a
+thread), and runs the self-attention's heads as tasks of their own over the cache as it is.
 
 ## Drafts
 
