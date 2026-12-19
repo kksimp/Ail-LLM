@@ -2138,6 +2138,9 @@ of at most `chunk` frames is one window). An output sample reads at most 12 fram
 context is capped at 16 frames (12 for the encoder, whose latents read at most 8): the output is bit
 for bit the same as with any longer context, or as the whole song in one window, with less work (a 40 s
 song at `--chunk 256 --overlap 32`: 49.3 to 41.1 s). `AIL_VAE_TIME=1` prints each layer's time.
+Segments are sized so that about 64 Ki samples are in flight whatever the thread count (`AIL_VAE_SEG`
+and, for the encoder, `AIL_VAE_ESEG` override it; 12 threads: decode peak 1676 to 1401 MB), and the
+decoder collects garbage at 25% growth over the live bytes (`AIL_VAE_GC_GROWTH`, 0 for automatic).
 
 Every conv is one call of `scores32_f32` (single-precision fused dots, ~200 GFLOP/s on 4 x86-64
 cores): the weights are the heads, one per output channel in key order, and the keys are K snake'd
