@@ -351,29 +351,24 @@ DR_TOKS := 64
 ## One block over `x` (chunks of `DR_TOKS` tokens of `nb` bands of `nt`
 ## frames of `DR_DIM`, band by band): attention (along time when `l.seq` is
 ## the frames, else along the bands) and the feed-forward, each with its
-## residual. Token-wise steps run a chunk a task, attention a head a task.
+## residual. Token-wise steps run a chunk a task, attention a sequence a task.
 fn dr_block(l DrLayer, x List[List[float]], nb int, nt int, prof bool) List[List[float]]
     n := nb * nt
     mut t0 := time.mono_ns()
     qkvg := [dr_qkvg_part(l, x[c]) par for c in 0..x.len()]
     t0 = dr_lap(prof, "  qkvg", t0)
     time_axis := l.seq == nt
-    exact := (env.get("AIL_DR_ATT") else "") == "f32"
-    groups := if time_axis then nb * DR_HEADS else nt * DR_HEADS
+    seqs := if time_axis then nb else nt
     mut att := [0.0 for _ in 0..n * DR_DIM]
-    row := 3 * DR_DIM + DR_HEADS
-    par for gi in 0..groups
-        h := gi % DR_HEADS
-        s := gi / DR_HEADS
+    par for s in 0..seqs
         # token of position p: band s, frame p (time) or band p, frame s (bands)
-        base := if time_axis then s * nt else s
-        stride := if time_axis then 1 else nt
-        o := dr_head(l, qkvg, base, stride, l.seq, h, exact)
+        b0 := if time_axis then s * nt else s
+        st := if time_axis then 1 else nt
+        o := dr_seq(l, qkvg, b0, st, l.seq)
         for p in 0..l.seq
-            tok := base + p * stride
-            gate := 1.0 / (1.0 + (-(qkvg[tok / DR_TOKS][(tok % DR_TOKS) * row + 3 * DR_DIM + h] + l.gate_b[h])).exp())
-            for d in 0..DR_HD
-                att[tok * DR_DIM + h * DR_HD + d] = o[p * DR_HD + d] * gate
+            tk := (b0 + p * st) * DR_DIM
+            for j in 0..DR_DIM
+                att[tk + j] = o[p * DR_DIM + j]
     t0 = dr_lap(prof, "  attention {l.seq}", t0)
     z := [dr_ffn_part(l, x[c], att, c) par for c in 0..x.len()]
     t0 = dr_lap(prof, "  out+ffn", t0)
@@ -411,67 +406,57 @@ fn dr_dump(dir str, name str, x List[float])
         ob.push_f32_le(v)
     fs.write_bytes("{dir}/{name}.f32", bytes.from_list(ob)) else return
 
-## Head `h` of one sequence of `len` tokens (`base + p * stride`): rotary
-## queries and keys, the softmax of their products, times the values: `[p][d]`.
-## The keys and values go to `attend_f16` in half precision (blocks of 16
-## positions); `AIL_DR_ATT=f32` keeps them single (products, `softmax_rows`
-## and the weighted values apart: slow, for checks).
-fn dr_head(l DrLayer, qkvg List[List[float]], base int, stride int, len int, h int, exact bool) List[float]
+## One sequence of `len` tokens (`base + p * stride`) of a block's attention: each head's
+## rotary queries and keys and its values gathered once from the tokens' rows, then for each
+## head the softmax of the products times the values (`attend_f32`: keys and values in
+## single precision, blocks of 16 positions read in place), times the head's gate:
+## `[p][DR_DIM]`, heads side by side.
+fn dr_seq(l DrLayer, qkvg List[List[float]], base int, stride int, len int) List[float]
     row := 3 * DR_DIM + DR_HEADS
     half := DR_HD / 2
-    mut q := [0.0 for _ in 0..len * DR_HD]
-    mut k := [0.0 for _ in 0..len * DR_HD]
-    mut v := [0.0 for _ in 0..len * DR_HD]
+    n := len * DR_HD
+    nblk := (len + 15) / 16
+    mut q := [0.0 for _ in 0..DR_HEADS * n]
+    mut k := [0.0.to_f32() for _ in 0..DR_HEADS * nblk * 16 * DR_HD]
+    mut v := [0.0.to_f32() for _ in 0..DR_HEADS * nblk * 16 * DR_HD]
+    mut g := [0.0 for _ in 0..DR_HEADS * len]
+    hs := nblk * 16 * DR_HD
     for p in 0..len
         tok := base + p * stride
         c := tok / DR_TOKS
-        r := (tok % DR_TOKS) * row + h * DR_HD
-        k0 := r + DR_DIM
-        for d in 0..DR_HD
-            rq := if d < half then -qkvg[c][r + d + half] else qkvg[c][r + d - half]
-            q[p * DR_HD + d] = qkvg[c][r + d] * l.cos[p * DR_HD + d] + rq * l.sin[p * DR_HD + d]
-            rk := if d < half then -qkvg[c][k0 + d + half] else qkvg[c][k0 + d - half]
-            k[p * DR_HD + d] = qkvg[c][k0 + d] * l.cos[p * DR_HD + d] + rk * l.sin[p * DR_HD + d]
-            v[p * DR_HD + d] = qkvg[c][r + 2 * DR_DIM + d]
-    if exact
-        return dr_head_f32(q, k, v, len)
-
-    nblk := (len + 15) / 16
-    mut ks := List[bytes]()
-    mut vs := List[bytes]()
-    for j in 0..nblk
-        mut kb := List[u8]()
-        kb.reserve(32 * DR_HD)
-        mut vb := List[u8]()
-        vb.reserve(32 * DR_HD)
-        for t in 0..16
-            p := (j * 16 + t).min(len - 1)
+        r := (tok % DR_TOKS) * row
+        for h in 0..DR_HEADS
+            a := r + h * DR_HD
+            oq := h * n + p * DR_HD
+            ok := h * hs + p * DR_HD
             for d in 0..DR_HD
-                kb.push_f16_le(k[p * DR_HD + d])
-        for d in 0..DR_HD
-            for t in 0..16
-                p := (j * 16 + t).min(len - 1)
-                vb.push_f16_le(v[p * DR_HD + d])
-        ks.push(bytes.from_list(kb))
-        vs.push(bytes.from_list(vb))
-    mut o := List[float]()
-    o.attend_f16(q, 0, len, DR_HD, len, 1 << 40, 0, ks, 0, 2 * DR_HD, vs, 0, 1.0, 0.0)
-    o
-
-fn dr_head_f32(q List[float], k List[float], v List[float], len int) List[float]
-    mut kb := List[u8]()
-    for x in k
-        kb.push_f32_le(x)
-    mut vb := List[u8]()
-    for d in 0..DR_HD
+                cs := l.cos[p * DR_HD + d]
+                sn := l.sin[p * DR_HD + d]
+                rq := if d < half then -qkvg[c][a + d + half] else qkvg[c][a + d - half]
+                q[oq + d] = qkvg[c][a + d] * cs + rq * sn
+                rk := if d < half then -qkvg[c][a + DR_DIM + d + half] else qkvg[c][a + DR_DIM + d - half]
+                k[ok + d] = (qkvg[c][a + DR_DIM + d] * cs + rk * sn).to_f32()
+                v[ok + d] = qkvg[c][a + 2 * DR_DIM + d].to_f32()
+            g[h * len + p] = 1.0 / (1.0 + (-(qkvg[c][r + 3 * DR_DIM + h] + l.gate_b[h])).exp())
+    mut out := [0.0 for _ in 0..len * DR_DIM]
+    for h in 0..DR_HEADS
+        mut ks := List[bytes]()
+        mut vs := List[bytes]()
+        for j in 0..nblk
+            a := h * hs + j * 16 * DR_HD
+            mut kb := List[u8]()
+            kb.push_f32s_le(k[a..a + 16 * DR_HD])
+            ks.push(bytes.from_list(kb))
+            mut vb := List[u8]()
+            vb.push_f32s_le(v[a..a + 16 * DR_HD])
+            vs.push(bytes.from_list(vb))
+        mut o := List[float]()
+        o.attend_f32(q, h * n, len, DR_HD, len, 1 << 40, 0, ks, 0, 4 * DR_HD, vs, 0, 4 * DR_HD, 1.0, 0.0)
         for p in 0..len
-            vb.push_f32_le(v[p * DR_HD + d])
-    mut sc := List[float]()
-    sc.scores32_f32(q, 0, len, bytes.from_list(kb), 0, 4 * DR_HD, DR_HD, len, 1.0)
-    sc.softmax_rows(len)
-    mut o := List[float]()
-    o.scores32_f32(sc, 0, len, bytes.from_list(vb), 0, 4 * len, len, DR_HD, 1.0)
-    o
+            gt := g[h * len + p]
+            for d in 0..DR_HD
+                out[p * DR_DIM + h * DR_HD + d] = o[p * DR_HD + d] * gt
+    out
 
 ## The engine's pipeline over one channel of 44.1 kHz samples.
 fn dr_channel(m Dereverb, x List[float], mut secs List[float]) List[float]
