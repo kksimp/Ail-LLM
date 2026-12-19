@@ -284,43 +284,70 @@ fn ssm_keep(mut c Cache, st List[ref SsmState])
         ssm_mark(mut c, st)
 
 ## Keeps `st` as the states after the token at `c.pos - 1` among the cache's
-## marks, which outlive passes: of the marks `d` positions back, one for each
-## `d` from 2^(s k) to 2^(s (k+1)) - 1, the oldest (`ssm_mark_bucket`, `s`
-## from `ssm_mark_step`). A cut to any `n` then refeeds at most about 2^s
-## times as many tokens as it takes back, from about log2(pos) / s marks.
+## marks, which outlive passes (`ssm_thin`: about log2(pos) of them, as many
+## as `ssm_mark_cap` bytes hold). A cut to any `n` refeeds from the mark at or
+## before it. A cache with no budget (`ssm_no_marks`: a one-shot run, which
+## never cuts further back than its last pass) keeps none.
 fn ssm_mark(mut c Cache, st List[ref SsmState])
-    s := ssm_mark_step(c)
+    n := ssm_mark_count(c)
+    if n == 0
+        if not c.ss_marks.is_empty()
+            c.ss_marks = []
+        return
     c.ss_marks.push(ssm_snap(c.pos, st))
-    mut kept := List[SsmSnap]()
+    kept := ssm_thin([sn.pos for sn in c.ss_marks], c.pos, n)
+    if kept.len() < c.ss_marks.len()
+        c.ss_marks = [sn for sn in c.ss_marks if kept.contains(sn.pos)]
+
+## The positions of `marks` (oldest first, the last at `now`) that the cache
+## keeps: the oldest of each `log2_floor(now - p)` bucket, then, while more
+## than `n` remain, the older of the two closest together is dropped (the
+## newest always stays). Only how far back a cut refeeds changes, never the
+## numbers.
+fn ssm_thin(marks List[int], now int, n int) List[int]
+    mut kept := List[int]()
     mut last := -2
-    for sn in c.ss_marks
-        b := ssm_mark_bucket(c.pos - sn.pos, s)
+    for p in marks
+        b := log2_floor(now - p)
         if b != last
-            kept.push(sn)
+            kept.push(p)
             last = b
-    c.ss_marks = kept
+    while kept.len() > n.max(1)
+        mut at := 0
+        mut gap := kept[1] - kept[0]
+        for i in 1..kept.len() - 1
+            if kept[i + 1] - kept[i] <= gap
+                at = i
+                gap = kept[i + 1] - kept[i]
+        _ := kept.remove_at(at)
+    kept
 
-## The bucket of a mark `d` positions back with spacing `s`: one mark is kept
-## a bucket. `s` = 1 is log2 spacing.
-fn ssm_mark_bucket(d int, s int) int
-    b := log2_floor(d)
-    if b < 0 then b else b / s
-
-## Megabytes the marks may hold over a context of about 4096 positions
-## (`ssm_mark_step`): `AIL_LLM_SSM_MARK_MB`, else 64.
+## Megabytes the marks may always hold (`ssm_mark_cap`):
+## `AIL_LLM_SSM_MARK_MB`, else 64.
 fn ssm_mark_mb() int
     ((env.get("AIL_LLM_SSM_MARK_MB") else "").to_int() else 64).max(1)
 
-## The spacing of the marks of `c` (`ssm_mark_bucket`): log2 spacing holds
-## about 12 marks at 4096 positions, each a copy of every layer's state, so
-## states over a twelfth of `ssm_mark_mb` space them wider. Granite 4.0 H
-## 350M's (about 25 MB in single precision) take 5: a 425-token prompt kept
-## 7 marks (about 170 MB, as much as the rest of the run's memory) and keeps
-## 2. Only how far back a cut refeeds changes, never the numbers.
-fn ssm_mark_step(c Cache) int
-    b := ssm_states_bytes(c.ss)
-    mb := ssm_mark_mb() * 1048576
-    ((12 * b + mb - 1) / mb).max(1).min(12)
+## The bytes the marks of a cache for `m` may hold: `ssm_mark_mb`, or a
+## quarter of the model file, whichever is larger. Granite 4.0 H 350M's states
+## (about 25 MB in single precision) then keep 2 marks.
+pub fn ssm_mark_cap(m Model) int
+    (ssm_mark_mb() * 1048576).max(m.d.len() / 4)
+
+## No marks on `c`: a one-shot run, whose only cuts (drafts the model did not
+## choose, the prompt's last token fed again) stay within its last pass
+## (`Cache.ss_snaps`), keeps none and copies no state for them.
+pub fn ssm_no_marks(mut c Cache)
+    c.ss_cap = 0
+    c.ss_marks = []
+    gdn_one_shot(mut c)
+
+## How many marks the cache's budget (`Cache.ss_cap`) holds: 0 for none, else
+## at least 1.
+fn ssm_mark_count(c Cache) int
+    if c.ss_cap == 0 or c.ss.is_empty()
+        return 0
+    cap := if c.ss_cap < 0 then ssm_mark_mb() * 1048576 else c.ss_cap
+    (cap / ssm_states_bytes(c.ss).max(1)).max(1)
 
 ## The bytes the numbers of `sts` take: 8 a number in double precision, 4 in
 ## single (`SsmPart.s32`).
@@ -333,14 +360,15 @@ fn ssm_states_bytes(sts List[ref SsmState]) int
     n
 
 ## Which of the next `nt` tokens fed to `c` keep their states in a long
-## prompt run (`steps_hidden_long`): the last two, and those whose states
-## `ssm_mark` would still hold after the run (marks the run's later tokens
+## prompt run (`steps_hidden_long`): the last two (only the last on a cache
+## with no marks, `ssm_no_marks`, which nothing cuts back into the prompt),
+## and those whose states `ssm_mark` would still hold after the run (marks the run's later tokens
 ## drop never need a state) at least `SSM_RUN_GAP` positions before its end.
 ## Each is a copy of every layer's state (about 40 MB a token on Granite 4.0
 ## H 350M); a cut into the last `SSM_RUN_GAP` positions refeeds from the
 ## mark before them.
 fn ssm_kept(c Cache, nt int) List[bool]
-    mut keep := [j >= nt - 2 for j in 0..nt]
+    mut keep := [j >= nt - (if c.ss_cap == 0 then 1 else 2) for j in 0..nt]
     if c.ss.is_empty()
         return keep
     end := c.pos + nt
@@ -356,19 +384,14 @@ SSM_RUN_GAP := 32
 ## The positions of the marks `ssm_mark` leaves after the next `nt` tokens
 ## fed to `c` one by one: its rule on the positions alone.
 fn ssm_marks_after(c Cache, nt int) List[int]
-    s := ssm_mark_step(c)
+    n := ssm_mark_count(c)
+    if n == 0
+        return List[int]()
     mut marks := [sn.pos for sn in c.ss_marks]
     for j in 0..nt
         now := c.pos + j + 1
         marks.push(now)
-        mut kept := List[int]()
-        mut last := -2
-        for p in marks
-            b := ssm_mark_bucket(now - p, s)
-            if b != last
-                kept.push(p)
-                last = b
-        marks = kept
+        marks = ssm_thin(marks, now, n)
     marks
 
 ## Ends a long prompt run of `nt` tokens on `c` (at `c.pos` still before it):
@@ -1671,7 +1694,7 @@ fn ssm1_run(
         for p in 0..np
     ]
     # Each token's gate on its task.
-    outs := [silu_gate(projs[t], di, run_ys(parts, t, di)) par for t in 0..nt]
+    outs := [silu_gate_parts(projs[t], di, parts, t, di) par for t in 0..nt]
     mut sts := List[ref SsmState]()
     mut k := 0
     for t in 0..nt
@@ -1698,17 +1721,24 @@ fn softpluses(w List[float]) List[float]
             ys[i] = w[i]
     ys
 
-## Token `t`'s outputs of a run's scan parts, joined.
-fn run_ys(parts List[RunPart], t int, n int) List[float]
-    mut y := List[float]()
-    y.reserve(n)
+## `silu_gate(z, zo, y)` of token `t`'s outputs `y` of a run's scan parts (`n`
+## in all), read part by part instead of joined first.
+fn silu_gate_parts(z List[float], zo int, parts List[RunPart], t int, n int) List[float]
+    mut out := List[float]()
+    out.reserve(n)
     for pt in parts
-        y.extend(pt.ys[t])
-    y
+        silu_gate_onto(mut out, z, zo, pt.ys[t])
+    out
+
+## `silu_gate(z, zo + out.len(), y)` pushed onto `out`.
+fn silu_gate_onto(mut out List[float], z List[float], zo int, y List[float])
+    o := zo + out.len()
+    for i in 0..y.len()
+        out.push(z[o + i] / (1.0 + (-z[o + i]).exp()) * y[i])
 
 ## Token `t`'s gated and normed output of a Mamba-2 run (`ssm2_run`).
 fn ssm2_out(m Model, s Ssm, proj List[float], parts List[RunPart], t int) List[float]
-    ssm2_norm(m, s, silu_gate(proj, 0, run_ys(parts, t, s.d_inner)))
+    ssm2_norm(m, s, silu_gate_parts(proj, 0, parts, t, s.d_inner))
 
 ## Mamba-2's time steps of one token: `softplus` of each head's `dt` (from
 ## `o` of `proj`) plus its bias.
@@ -1994,7 +2024,7 @@ fn ssm_att_multi(
     # thread.
     atts := if one and nt >= PASS_TILES and pf_att_ok(caches[owner[0]].kv[li], aol, nh / nkv, nh, nkv)
         heads := pf_att_modes(qs, caches[owner[0]].kv[li], at[0], cfg, aol)
-        [heads[t * nkv..(t + 1) * nkv].flatten() par for t in 0..nt]
+        [ssm_heads_row(heads, t * nkv, (t + 1) * nkv) par for t in 0..nt]
     elif work >= 128
         tk := att_tasks(caches[owner[0]].kv[li], nh, nkv, PASS_TASK_HEADS)
         heads := [
@@ -2011,7 +2041,7 @@ fn ssm_att_multi(
             ) par
             for j in 0..nt * tk
         ]
-        [heads[j * tk..(j + 1) * tk].flatten() par for j in 0..nt]
+        [ssm_heads_row(heads, j * tk, (j + 1) * tk) par for j in 0..nt]
     else
         [
             attention_ao(
@@ -2025,7 +2055,17 @@ fn ssm_att_multi(
             )
             for j in 0..nt
         ]
-    matvecs_k_ns(m.d, [l.o], m.bf, [att_out(m, l, a) for a in atts], mut ns)[0]
+    # The heads as they are where `att_out` would give each unchanged (it
+    # copied each token's list on this thread).
+    if l.mla == none and not has_vheads(l) and m.cfg.v_scale == 1.0 and atts.all(|a| a.len() == l.o.cols)
+        return matvecs_k_ns(m.d, [l.o], m.bf, atts, mut ns)[0]
+    matvecs_k_ns(m.d, [l.o], m.bf, [att_out(m, l, atts[j]) for j in 0..atts.len()], mut ns)[0]
+
+## The heads `a..b` of `heads` as one row: a helper, so that a `par for`
+## over the tokens runs on the pool (a slice of the captured list in the
+## body makes it run in order, conc.par.13).
+fn ssm_heads_row(heads List[List[float]], a int, b int) List[float]
+    heads[a..b].flatten()
 
 ## Token `x`'s queries (`q`) or keys at position `pos` as `qk_ready` makes them.
 fn ssm_qk_ready(m Model, l Layer, x List[float], pos int, cs List[float], sn List[float], q bool) List[float]

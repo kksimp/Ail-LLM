@@ -1,0 +1,267 @@
+use std.protobuf
+use std.fs
+
+# Shared pieces of the small-audio models (dereverb, sound tagger): an ONNX
+# reader, linear maps on half-precision weights, row norms, and the padding
+# helpers of NumPy that the engine's pipelines use.
+
+## One initializer of an ONNX graph: `raw` holds the elements little-endian
+## (`dtype` 1 is f32, 10 f16, 7 int64, 6 int32), whatever field the file kept them in.
+pub struct SaOnnxTensor
+    pub name str
+    pub dims List[int]
+    pub dtype int
+    pub raw bytes
+
+## One node: its operator and the names of its inputs and outputs.
+pub struct SaOnnxNode
+    pub op str
+    pub ins List[str]
+    pub outs List[str]
+
+## The nodes of an ONNX graph in file order and its initializers by name.
+pub struct SaOnnxGraph
+    pub nodes List[SaOnnxNode]
+    pub inits Map[str, SaOnnxTensor]
+    ## The input of each `Cast` of an initializer, by the cast's output name.
+    pub casts Map[str, str]
+
+## The ONNX model file at `path` (ModelProto: graph = 7; GraphProto: node = 1,
+## initializer = 5; NodeProto: input = 1, output = 2, op_type = 4; TensorProto:
+## dims = 1, data_type = 2, name = 8, raw_data = 9, float_data = 4, int32_data = 5, int64_data = 7).
+pub fn sa_onnx_load(path str) SaOnnxGraph ! Fail
+    b := fs.read_bytes(path) else err
+        return Fail(msg: "{path}: {err}")
+    m := protobuf.decode(b) else err
+        return Fail(msg: "{path}: not an ONNX file ({err})")
+    g := m.get_message(7) else err
+        return Fail(msg: "{path}: no graph ({err})")
+    mut nodes := List[SaOnnxNode]()
+    mut casts := Map[str, str]()
+    for nm in g.messages(1) else []
+        node := SaOnnxNode(op: nm.get_str(4) else "", ins: nm.strs(1) else [], outs: nm.strs(2) else [])
+        if node.op == "Cast" and node.ins.len() == 1 and node.outs.len() == 1
+            casts[node.outs[0]] = node.ins[0]
+        nodes.push(node)
+    mut inits := Map[str, SaOnnxTensor]()
+    for tm in g.messages(5) else []
+        t := sa_onnx_tensor(tm) else err
+            return Fail(msg: "{path}: {err.msg}")
+        inits[t.name] = t
+    SaOnnxGraph(nodes: nodes, inits: inits, casts: casts)
+
+fn sa_onnx_tensor(tm protobuf.Message) SaOnnxTensor ! Fail
+    name := tm.get_str(8) else ""
+    dims := tm.ints(1) else return Fail(msg: "tensor {name}: bad dims")
+    dtype := tm.get_int(2) else 0
+    mut raw := tm.get_bytes(9) else bytes.from_list(List[u8]())
+    if raw.len() == 0
+        mut out := List[u8]()
+        if dtype == 1
+            for x in tm.floats(4) else []
+                out.push_f32_le(x)
+        elif dtype == 7
+            for x in tm.ints(7) else []
+                out.push_i64_le(x)
+        elif dtype == 6
+            for x in tm.ints(5) else []
+                out.push_i32_le(x)
+        raw = bytes.from_list(out)
+    SaOnnxTensor(name: name, dims: dims, dtype: dtype, raw: raw)
+
+## The elements of `t`.
+pub fn SaOnnxTensor.count(self) int
+    mut n := 1
+    for d in self.dims
+        n *= d
+    n
+
+## The elements of `t` as numbers (f32, f16, int64 or int32 kept as they are).
+pub fn SaOnnxTensor.floats(self) List[float]
+    n := self.count()
+    if self.dtype == 10
+        return self.raw.f16s_le(0, n)
+    if self.dtype == 7
+        return [self.raw.i64_le(8 * i).to_float() for i in 0..n]
+    if self.dtype == 6
+        return [self.raw.i32_le(4 * i).to_float() for i in 0..n]
+    [v.to_float() for v in self.raw.f32s_le(0, n)]
+
+## The elements of an integer tensor.
+pub fn SaOnnxTensor.ints(self) List[int]
+    n := self.count()
+    if self.dtype == 6
+        return [self.raw.i32_le(4 * i) for i in 0..n]
+    [self.raw.i64_le(8 * i) for i in 0..n]
+
+## The initializer a node input names, through a `Cast` of one.
+pub fn SaOnnxGraph.init(self, name str) SaOnnxTensor?
+    if t := self.inits.get(name)
+        return t
+    src := self.casts.get(name) else return none
+    self.inits.get(src)
+
+## A linear map: `rows` outputs of `cols` inputs, half-precision weights row
+## by row (`[rows][cols]`), and a bias of `rows` numbers or none.
+pub struct SaLin
+    pub rows int
+    pub cols int
+    pub w bytes
+    pub bias List[float]
+
+## The map of `x @ W` for an ONNX MatMul weight `W` of `cols` by `rows`
+## half-precision numbers starting at element `at` of `t`: transposed to rows.
+pub fn sa_hlin_from(t SaOnnxTensor, at int, cols int, rows int, bias List[float]) SaLin
+    mut out := List[u8]()
+    out.reserve(2 * rows * cols)
+    for r in 0..rows
+        for c in 0..cols
+            o := 2 * (at + c * rows + r)
+            out.push(t.raw[o])
+            out.push(t.raw[o + 1])
+    SaLin(rows: rows, cols: cols, w: bytes.from_list(out), bias: bias)
+
+## Tokens a task of `sa_hlin` takes.
+SA_HLIN_TOKS := 64
+
+## `x` (`nt` tokens of `l.cols` numbers, end to end) times `l`, plus its bias:
+## `[t][r]` flat, computed in single precision (`scores32_f16`), chunks of
+## tokens on all cores.
+pub fn sa_hlin(x List[float], nt int, l SaLin) List[float]
+    nc := (nt + SA_HLIN_TOKS - 1) / SA_HLIN_TOKS
+    parts := [sa_hlin_part(x, l, c * SA_HLIN_TOKS, nt.min((c + 1) * SA_HLIN_TOKS)) par for c in 0..nc]
+    parts.flatten()
+
+fn sa_hlin_part(x List[float], l SaLin, a int, b int) List[float]
+    mut sc := List[float]()
+    sc.scores32_f16(x, a * l.cols, b - a, l.w, 0, 2 * l.cols, l.cols, l.rows, 1.0)
+    if not l.bias.is_empty()
+        for t in 0..b - a
+            for i in 0..l.rows
+                sc[t * l.rows + i] = sc[t * l.rows + i] + l.bias[i]
+    sc
+
+## Each row of `d` numbers of `x` divided by its Euclidean length, at least
+## `eps` (ONNX ReduceL2, Clip, Div).
+pub fn sa_l2rows(x List[float], d int, eps float) List[float]
+    nt := x.len() / d
+    nc := (nt + 255) / 256
+    parts := [sa_l2rows_part(x, d, eps, c * 256, nt.min((c + 1) * 256)) par for c in 0..nc]
+    parts.flatten()
+
+fn sa_l2rows_part(x List[float], d int, eps float, a int, b int) List[float]
+    mut out := x[a * d..b * d]
+    for t in 0..b - a
+        s := out[t * d..(t + 1) * d].dot(out[t * d..(t + 1) * d]).sqrt().max(eps)
+        for i in 0..d
+            out[t * d + i] = out[t * d + i] / s
+    out
+
+## NumPy's `pad(x, (before, after), mode="reflect")`: the samples mirrored at
+## each end, the edge sample not repeated.
+pub fn sa_pad_reflect(x List[float], before int, after int) List[float]
+    n := x.len()
+    mut out := [0.0 for _ in 0..n + before + after]
+    for i in 0..n + before + after
+        out[i] = x[sa_mirror_at(i - before, n)]
+    out
+
+fn sa_mirror_at(i int, n int) int
+    if n == 1
+        return 0
+    period := 2 * (n - 1)
+    mut j := i % period
+    if j < 0
+        j += period
+    if j >= n then period - j else j
+
+## NumPy's `sa_linspace(a, b, n)`.
+pub fn sa_linspace(a float, b float, n int) List[float]
+    if n == 1
+        return [a]
+    [a + (b - a) * k.to_float() / (n - 1).to_float() for k in 0..n]
+
+## A periodic Hann window of `n` points (NumPy's and torch's for STFTs).
+pub fn sa_hann(n int) List[float]
+    [0.5 - 0.5 * (2.0 * float.PI * k.to_float() / n.to_float()).cos() for k in 0..n]
+
+## The centred STFT (reflect padding of half a window) of `x` as single-precision
+## numbers, frame-major with re, im of each bin side by side: [frame][2 * bin],
+## the layout the dereverb network takes. Products in double, as NumPy's.
+pub fn sa_stft(x List[float], win List[float], hop int) (List[float], int)
+    n := win.len()
+    xp := sa_pad_reflect(x, n / 2, n / 2)
+    frames := 1 + (xp.len() - n) / hop
+    p := dm_fft_plan(n)
+    rows := [sa_stft_frame(p, xp, win, t * hop) par for t in 0..frames]
+    mut out := List[float]()
+    out.reserve(frames * (n + 2))
+    for r in rows
+        out.extend(r)
+    (out, frames)
+
+fn sa_stft_frame(p DmFft, xp List[float], win List[float], at int) List[float]
+    n := win.len()
+    mut re := [xp[at + k] * win[k] for k in 0..n]
+    mut im := [0.0 for _ in 0..n]
+    dm_fft(p, mut re, mut im, false)
+    mut o := List[float]()
+    o.reserve(n + 2)
+    for f in 0..n / 2 + 1
+        o.push(re[f].to_f32().to_float())
+        o.push(im[f].to_f32().to_float())
+    o
+
+## The inverse of `sa_stft` for a spectrum in the same layout: each frame's real
+## inverse FFT (no imaginary part at 0 Hz and Nyquist, as NumPy's irfft) times the
+## window, overlap-added, divided by the summed squared window (at least 1e-8),
+## the centre padding cut off: `len` samples.
+pub fn sa_istft(spec List[float], frames int, win List[float], hop int, len int) List[float]
+    n := win.len()
+    p := dm_fft_plan(n)
+    rows := [sa_istft_frame(p, spec, win, t) par for t in 0..frames]
+    total := n + hop * (frames - 1)
+    mut y := [0.0 for _ in 0..total]
+    mut norm := [0.0 for _ in 0..total]
+    for t in 0..frames
+        at := t * hop
+        for k in 0..n
+            y[at + k] = y[at + k] + rows[t][k]
+            norm[at + k] = norm[at + k] + win[k] * win[k]
+    [y[n / 2 + k] / norm[n / 2 + k].max(0.00000001) for k in 0..len]
+
+fn sa_istft_frame(p DmFft, spec List[float], win List[float], t int) List[float]
+    n := win.len()
+    nb := n / 2 + 1
+    base := t * 2 * nb
+    mut re := [0.0 for _ in 0..n]
+    mut im := [0.0 for _ in 0..n]
+    for f in 0..nb
+        re[f] = spec[base + 2 * f]
+        if f > 0 and f < nb - 1
+            im[f] = spec[base + 2 * f + 1]
+            re[n - f] = re[f]
+            im[n - f] = -im[f]
+    dm_fft(p, mut re, mut im, true)
+    [re[k] / n.to_float() * win[k] for k in 0..n]
+
+@test fn sa_stft_round_trips()
+    x := [((k * 7919) % 1000).to_float() / 500.0 - 1.0 for k in 0..5000]
+    w := sa_hann(256)
+    s, frames := sa_stft(x, w, 64)
+    assert(frames == 1 + 5000 / 64)
+    y := sa_istft(s, frames, w, 64, x.len())
+    mut worst := 0.0
+    for k in 0..x.len()
+        worst = worst.max((y[k] - x[k]).abs())
+    assert(worst < 0.00001)
+
+## Parts of `each` numbers (the last maybe fewer) side by side: `total` numbers.
+pub fn sa_join(parts List[List[float]], each int, total int) List[float]
+    mut out := [0.0 for _ in 0..total]
+    par for i in 0..parts.len()
+        pp := parts[i]
+        base := i * each
+        for j in 0..pp.len()
+            out[base + j] = pp[j]
+    out

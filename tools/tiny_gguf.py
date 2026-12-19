@@ -5,7 +5,10 @@ machine. Its weights are random F32 numbers and its text is noise; only the arit
 being checked. The tokenizer is copied from another GGUF file's metadata (tools/vocab_head.py makes
 one from the first bytes of a model too big to download).
 
-    tools/tiny_gguf.py ARCH OUT.gguf VOCAB_FROM.gguf [--seed N] [--size KEY=N,...]
+    tools/tiny_gguf.py ARCH OUT.gguf VOCAB_FROM.gguf [--seed N] [--size KEY=N,...] [--experts F16|BF16|Q8_0]
+
+--experts stores the routed experts' matrices (`*_exps`) in that type instead of F32 (the
+float-expert rows of tools/prefixcheck.py).
 
 Needs numpy and llama.cpp's gguf-py (GGUF_PY names its directory, default
 ../llama.cpp/gguf-py). ARCH is one of the keys of SPECS below.
@@ -291,11 +294,19 @@ def main():
             else:
                 w.add_key_value(name, v, f.types[0])
 
+    etype = sys.argv[sys.argv.index("--experts") + 1] if "--experts" in sys.argv else None
+
     def t(name, *shape, sd=None, one=False):
         if one:
             a = 1.0 + 0.1 * rng.standard_normal(shape)
         else:
             a = rng.standard_normal(shape) * (sd if sd is not None else 1.0 / np.sqrt(shape[-1]))
+        if etype and "_exps" in name and shape[-1] % 32 == 0:
+            from gguf import quants
+            qt = getattr(gguf.GGMLQuantizationType, etype)
+            q = quants.quantize(a.astype(np.float32), qt)
+            w.add_tensor(name, q, raw_shape=q.shape, raw_dtype=qt)
+            return
         w.add_tensor(name, a.astype(np.float32))
 
     t("token_embd.weight", vocab, dim, sd=1.0)

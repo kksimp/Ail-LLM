@@ -127,17 +127,95 @@ fn scr_ok(ms List[QLin]) bool
     not ms.any(|m| m.dv != none or is_dq(m.fmt))
         and not (m0.accel and ms.any(|m| m.rows >= ACCEL_MIN))
 
+## Whether `matvec_s` and `matvecs_s` take `ms` by `iqk_s`: the I-quant
+## kernels on the CPU (`iq_kernel`), no device products.
+fn iqk_scr_ok(ms List[QLin]) bool
+    ms.all(|m| iq_kernel(m) and not m.accel and m.dv == none)
+
+## `iqk_matvecs` (and `iqk_matvec` of one matrix) with the parts in the
+## scratch: the same packing, rows, kernel calls and bias, so the same
+## numbers; a task pushes its rows into its own `TaskBuf` and the token
+## allocates only each product's output.
+fn iqk_s(sc ref Scratch, d bytes, ms List[QLin], x List[float]) List[List[float]]
+    mut ps := List[GPack]()
+    for i in 0..ms.len()
+        if i > 0 and iqk_packs_alike(ms[i - 1], ms[i])
+            ps.push(ps[i - 1])
+        else
+            ps.push(iqk_pack(llama_in(x, ms[i]), ms[i]))
+    mut total := 0
+    for m in ms
+        total += m.rows
+    rs := task_rows(ms[0], total)
+    steps := (total + rs - 1) / rs
+    bs := scr_bufs(sc, steps)
+    _ := [iqk_stack_rows_s(bs[i], d, ms, ps, i * rs, total.min((i + 1) * rs)) par for i in 0..steps]
+    split_s(sc, rs, ms)
+
+## `iqk_stack_rows` into `b.ys`, with no bias (`split_s` adds it). Gives the
+## number of rows.
+fn iqk_stack_rows_s(b ref TaskBuf, d bytes, ms List[QLin], ps List[GPack], a int, e int) int
+    b.ys.clear()
+    mut base := 0
+    for i in 0..ms.len()
+        lo := a.max(base) - base
+        hi := e.min(base + ms[i].rows) - base
+        if lo < hi
+            iqk_into(mut b.ys, d, ms[i], ps[i].xr, ps[i].sx, lo, hi)
+        base += ms[i].rows
+    b.ys.len()
+
 ## `matvec` with its parts in the scratch: the same numbers.
 pub fn matvec_s(sc ref Scratch, d bytes, m QLin, bf List[float], x List[float]) List[float]
     ms := [m]
+    if iqk_scr_ok(ms)
+        return iqk_s(sc, d, ms, x)[0]
     if not scr_ok(ms)
         return matvec(d, m, bf, x)
     xs := if m.fmt == FMT_MLX then group_sums(x, agroup(m)) else []
     rs := products_s(sc, d, ms, bf, pack(x, m), xs, m.rows)
     gather_rows(sc, rs, 0, m.rows, m.bias)
 
+## `argmax(matvec_s(sc, d, m, bf, x))` for a matrix with no bias: the rows stay in the
+## scratch's task lists (no list of every row is made) and each list's largest is found on
+## the pool. The same index: the first of the largest rows, NaN never larger than another
+## row, and row 0 when row 0 is NaN (`argmax`).
+pub fn argmax_s(sc ref Scratch, d bytes, m QLin, bf List[float], x List[float]) int
+    requires m.bias.is_empty()
+    if not scr_ok([m])
+        return argmax(matvec(d, m, bf, x))
+    xs := if m.fmt == FMT_MLX then group_sums(x, agroup(m)) else []
+    rs := products_s(sc, d, [m], bf, pack(x, m), xs, m.rows)
+    steps := (m.rows + rs - 1) / rs
+    bs := sc.bufs
+    first := bs[0].ys[0]
+    if first != first
+        return 0
+    tops := [part_top(bs[i]) par for i in 0..steps]
+    mut best := 0
+    mut bv := first
+    for i in 0..steps
+        t := tops[i]
+        if t >= 0 and bs[i].ys[t] > bv
+            best = i * rs + t
+            bv = bs[i].ys[t]
+    best
+
+## The first index of the largest number of `b.ys` that is not NaN, -1 when all are NaN.
+fn part_top(b ref TaskBuf) int
+    mut best := -1
+    mut bv := 0.0
+    for i in 0..b.ys.len()
+        v := b.ys[i]
+        if v == v and (best < 0 or v > bv)
+            best = i
+            bv = v
+    best
+
 ## `matvecs` with its parts in the scratch: the same numbers.
 pub fn matvecs_s(sc ref Scratch, d bytes, ms List[QLin], bf List[float], x List[float]) List[List[float]]
+    if iqk_scr_ok(ms)
+        return iqk_s(sc, d, ms, x)
     if not scr_ok(ms)
         return matvecs(d, ms, bf, x)
     m0 := ms[0]
@@ -185,6 +263,13 @@ fn geglu_in(b ref TaskBuf, n int)
         x := b.g[i]
         b.g[i] = 0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh()) * b.u[i]
 
+## `geglu_in` in the 8-bit mode's exponential form (`geglu_fast_into`, as a
+## pass's `gk_glu_run` computes it).
+fn geglu_fast_in(b ref TaskBuf, n int)
+    for i in 0..n
+        x := b.g[i]
+        b.g[i] = x * b.u[i] / (1.0 + (GELU_K2 * (x + 0.044715 * x * x * x)).exp())
+
 ## The task's activations `b.g` packed for down as `gmlp_part` packs them.
 fn gpack_g(b ref TaskBuf, dn QLin) PackPart
     if is_q6f(dn)
@@ -220,19 +305,22 @@ fn gmlp_part_s(
     r0 int,
     r1 int,
     gelu bool,
+    fast bool,
 ) PackPart
     b.g.clear()
     b.u.clear()
     gfmt_rows(mut b.g, d, gate, bf, r0, r1, p)
     gfmt_rows(mut b.u, d, up, bf, r0, r1, p)
-    if gelu
+    if gelu and fast
+        geglu_fast_in(b, r1 - r0)
+    elif gelu
         geglu_in(b, r1 - r0)
     else
         silu_in(b, r1 - r0)
     gpack_g(b, dn)
 
 ## `gmlp` with its rows in the scratch: the same numbers.
-fn gmlp_s(sc ref Scratch, d bytes, bf List[float], gate QLin, up QLin, dn QLin, h List[float], gelu bool) List[float]
+fn gmlp_s(sc ref Scratch, d bytes, bf List[float], gate QLin, up QLin, dn QLin, h List[float], gelu bool, fast bool) List[float]
     # The packing kept whole: taking its field `pg` out would copy it.
     pk := pack(h, gate)
     ffn := gate.rows
@@ -240,7 +328,7 @@ fn gmlp_s(sc ref Scratch, d bytes, bf List[float], gate QLin, up QLin, dn QLin, 
     steps := (ffn + rs - 1) / rs
     bs := scr_bufs(sc, steps)
     parts := [
-        gmlp_part_s(bs[i], d, bf, gate, up, dn, pk.pg, i * rs, ffn.min((i + 1) * rs), gelu) par
+        gmlp_part_s(bs[i], d, bf, gate, up, dn, pk.pg, i * rs, ffn.min((i + 1) * rs), gelu, fast) par
         for i in 0..steps
     ]
     pd := if is_q6f(dn) then q6f_join(ffn, parts) else gpack_join(ffn, dn, parts)
@@ -375,7 +463,7 @@ fn mlp_fused_s(sc ref Scratch, m Model, l Layer, h2 List[float]) List[float]
     g0 := l.gate
     dn := l.down
     if g0.fmt != FMT_MLX
-        return gmlp_s(sc, m.d, m.bf, g0, l.up, dn, h2, m.cfg.act == ACT_GELU_TANH)
+        return gmlp_s(sc, m.d, m.bf, g0, l.up, dn, h2, m.cfg.act == ACT_GELU_TANH, m.cfg.act8)
     if not pack_std() or dn.act16 != 0 or m.fuse_parts or not scr_ok([g0, l.up, dn])
         return mlp_fused(m, l, h2)
     xs := group_sums(h2, g0.group)
