@@ -1250,6 +1250,30 @@ took 16 s before):
 | TQ2_0 experts | exact | under 0.22 | 12.5 | under 0.22 | 7.0 | |
 | TQ2_0 experts | `--act 8` | 0.22 | 21.8 | 0.22 | 10.4 | |
 
+### Guessing experts a layer early (`AIL_LLM_PF_PROBE`, `AIL_LLM_MOE_PREFETCH`)
+
+Layer T's own router, applied to an earlier layer's input through T's FFN norm, guesses T's
+experts before T runs (src/llm/moepf.ail). Share of the experts T then picked that the guess one
+layer ahead holds in its top `used` / top `2 * used`, decode on 16 varied prompts (cloud x86,
+2026-12-19, 500 to 750 tokens a model; `--no-lookup`):
+
+| model | top used | top 2 used | previous token's picks |
+|---|---|---|---|
+| OLMoE 1B-7B Q4_K_M (64 experts, 8 used) | 0.78 | 0.92 | 0.48 / 0.59 |
+| Granite 3.1 1B-A400M Q4_K_M (32, 8) | 0.86 | 0.97 | 0.45 / 0.64 |
+| gpt-oss-20b MXFP4 (32, 4) | 0.82 | 0.95 | 0.41 / 0.53 |
+| Qwen3-30B-A3B Q4_K_M (128, 8) | 0.84 | 0.96 | 0.41 / 0.51 |
+
+`AIL_LLM_PF_PROBE=1` prints the guesses and picks to stderr; `python3 tools/pf_score.py FILE`
+scores them. `AIL_LLM_MOE_PREFETCH=N` asks the system to start reading the guessed experts of
+the next N layers of a mapped file (`AIL_LLM_MOE_PF_N` experts a layer, default `used`). Neither
+changes a number. On the cloud box with the 18.6 GB Qwen3-30B-A3B and about 6 GB of page cache,
+decode is bound by the disk's bandwidth (about 1.3 GB/s) and the hint gains nothing (decode 2.4
+to 2.7 tok/s either way with 8 experts, 1.8 with 16); with the model resident it costs the
+router twice (OLMoE decode -22%). It stays opt-in. In that over-memory case llama.cpp
+(`--repack 0`, mapped) gives prompt 4.4 / decode 2.2 tok/s against our 4.8 to 6.1 / 2.4 to 2.7.
+Mapping a file larger than memory and swap on Linux needs kksimp/ail PR 2797.
+
 ## State-space models (Mamba and its hybrids)
 
 GGUF files of `mamba`, `mamba2`, `jamba`, `granitehybrid` (Granite 4.0 H) and `falcon-h1` run
