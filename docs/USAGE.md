@@ -2337,27 +2337,31 @@ Against PyTorch `float32` on the CPU (10 s source, 10 s reference) with the same
 | speaker vector | 106 dB | 1.1e-5 |
 | pitch (same voiced frames) | 136-138 dB | 2.2e-4 Hz |
 | length regulator | 132 dB | 2.1e-7 |
-| one estimator pass | 126 dB | 1.3e-4 |
-| 30 diffusion steps (mels) | 91 dB (half-precision attention) | 1.1e-2 |
+| one estimator pass (first velocity) | 123 dB | 2.4e-4 |
+| 30 diffusion steps (mels) | 127 dB | 1.2e-4 |
 | vocoder (waveform) | 97 dB | 3.1e-4 |
 
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
-a reference's raw `f32` dumps. The diffusion transformer's attention runs with half-precision
-keys and values (AIL's `attend_f16`, about half the attention time; the engine itself runs the
-converter in half precision on the GPU); `SV_ATT=f32` keeps them in single precision (one
-estimator pass 126 dB instead of 88 dB). `SV_ATT=f16` also runs the content encoder's attention
-in half precision (67-72 dB instead of 111-114 dB, about 2 s less). `SV_PROF=1` times the vocoder's parts and the estimator's parts each step;
+a reference's raw `f32` dumps. Attention (diffusion transformer and content encoder) runs
+AIL's `attend_f32`: single-precision keys and values in one pass, as fast as half precision.
+`SV_ATT=f16` runs it with half-precision keys and values (AIL's `attend_f16`; 30 steps 91 dB,
+content 67-72 dB); `SV_ATT=f32` keeps whole score rows (the old path, slower). `SV_PROF=1` times the vocoder's parts, the estimator's parts each step and the pitch tracker's
+levels;
 `seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
 
 Speed on 4 x86-64 cores (cloud, 2026-12-19), 10 s source and 10 s reference:
 
-| stage | ail-llm | before (PR 473) | PyTorch AVX2 only | PyTorch as is (AVX-512) |
+| stage | ail-llm | before (PR 481) | PyTorch AVX2 only | PyTorch as is (AVX-512) |
 |---|---|---|---|---|
-| 30 diffusion steps | 303 s | 331 s | 172 s | 105 s |
-| vocoder, 96-frame pieces (the worker's) | 52 s | 53 s | | 18.7 s |
-| vocoder, whole window | 37-43 s | 40 s | 35 s | 30-37 s |
-| pitch, both clips | 7.6-8.1 s | 7.3 s | 1.0 s | 0.7 s |
-| content, both clips | 8.5-10 s | 10 s | 3.4 s | 1.9 s |
+| 30 diffusion steps | 317 s (305 s with `SV_ATT=f16`) | 303 s (half-precision attention) | 172 s | 105 s |
+| vocoder, 96-frame pieces (the worker's) | 52 s | 52 s | | 18.7 s |
+| vocoder, whole window | 37-43 s | 37-43 s | 35 s | 30-37 s |
+| pitch, both clips | 2.9-3.3 s | 7.6-8.1 s | 1.0 s | 0.7 s |
+| content, both clips | 6.2-6.6 s | 8.0 s | 3.4 s | 1.9 s |
+
+The pitch tracker packs its convolution weights once at load, splits each level's pixels over
+all threads, runs narrow layers (32 channels or fewer) four pixels at a time and its
+upsampling convolutions as four phases of a 2x2 patch.
 | speaker vector | 0.7-0.9 s | 0.8 s | 0.15 s | 0.12 s |
 
 Products are cut into whole rounds of equal token chunks, one a thread (`sv_plan`): 85 to
@@ -2365,7 +2369,7 @@ Products are cut into whole rounds of equal token chunks, one a thread (`sv_plan
 about 74 ms in attention, 171 ms in products and 45 ms in norms, rotary turns and SwiGLU;
 PyTorch with AVX2 does the whole pass in 2.9 s, ail-llm in 5.0 s. The vocoder's convolutions
 run at 9-70 GMAC/s (narrow stages are slowest). Closing the rest is AIL kernel work
-(single-precision attention, a fused f32 product, cheaper narrow convolutions).
+(a fused f32 product, cheaper narrow convolutions).
 
 ## Sound tags (`clap`)
 
