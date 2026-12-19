@@ -1950,12 +1950,27 @@ a quarter, and the segments are cross-faded with a triangular weight.
 | `--overlap F` | segment overlap (0.25) |
 | `--verbose` | each segment's time on standard error; `DM_PROF=1` times each layer |
 
-The input is a 44.1 kHz WAV file (16, 24 or 32-bit integers or 32/64-bit float; mono is
-taken as two equal channels). The products run in single precision (`scores32_f16`, the
+The input is a WAV file (16, 24 or 32-bit integers or 32/64-bit float; mono is taken as
+two equal channels). Another rate than 44.1 kHz (the engine renders 48 kHz) is resampled to
+44.1 kHz with the windowed-sinc resampler the PyTorch package uses (julius `resample_frac`:
+24 zero crossings, roll-off 0.945); the stems are written at 44.1 kHz, as both reference
+separators write them. On a 48 kHz copy of the 20 s song the stems are within 5.9e-6 of
+PyTorch's (julius-resampled input, SNR 104-131 dB). The MLX separator resamples with the
+Mac's own converter instead, so its stems from 48 kHz input differ by that resampler's error. The products run in single precision (`scores32_f16`, the
 weights' halves widened exactly), norms and the rest in double. Against the PyTorch
 package in `float32` on a synthetic 20 s song (one shift, seed 0) every stem is within
 2.7e-6 (SNR 100-131 dB); each layer's output is within ~1e-6 of PyTorch's.
-Speed on 4 x86-64 cores: 20 s of audio in 24.3 s, PyTorch 9.7 s.
+Speed on 4 x86-64 cores (cloud, 2026-12-19), 20 s of audio, one shift:
+
+| | time |
+|---|---|
+| ail-llm | 15.7-17.2 s |
+| PyTorch, AVX2 only (as on the PC) | 10.4-10.6 s |
+| PyTorch as is (AVX-512) | 7.9-8.3 s |
+
+Each product runs through `dm_mm` (src/media/demucs_ops.ail), one kernel call per 128
+positions; each task keeps its own buffers. The rest of the gap is attention (`softmax_rows`
+in double, about 40% of a transformer layer) and the narrow residual convolutions.
 
 ## Layout
 
