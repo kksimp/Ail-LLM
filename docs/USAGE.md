@@ -1605,7 +1605,12 @@ in single precision. The reference's numbers are those of PyTorch in single prec
 CPU; at temperature 0 the words match it on the test recordings and the word times are the
 same or within 40 ms. Where a window falls back to sampling, the draws differ from PyTorch's,
 so that window's text (and the windows it prompts) can differ, as between any two runners.
-`AIL_LLM_WHISPER_PROF=1` prints the encoder's stage times.
+`AIL_LLM_WHISPER_PROF=1` prints the encoder's and the decoder's stage times. Each product
+takes its tokens in chunks of about 320 KiB in single precision (`AIL_LLM_WHISPER_TOKB`
+bytes; 64 tokens for rows of 1,280, 16 for the MLP's second product), so they stay in a
+512 KiB second-level cache: on a 5900X the 180 s recording went from 72.0 to 65.8 s
+(second MLP product 1.9-2.2 to 1.1-1.3 s a window), level on a 2 MiB-cache Xeon.
+`AIL_LLM_WHISPER_TOKS` sets the count outright.
 
 ## Drafts
 
