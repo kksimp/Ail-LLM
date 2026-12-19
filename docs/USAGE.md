@@ -414,11 +414,27 @@ metadata the request lacks under the same constraint machine (phase 1), writes t
 codes with classifier-free guidance (phase 2), and writes `request0.json` beside the request
 with the same progress lines on standard error. Its model files (`acestep-5Hz-lm-*.gguf`,
 architecture `acestep-lm`) load as Qwen3 (`src/llm/acestep.ail` renames the header). Generate
-mode only; `--device`, `--max-seq`, `--no-fa`, `--no-batch-cfg` and `--clamp-fp16` are taken
-and ignored. Against ace-lm on the CPU (0.6B Q8_0, 2026-12-19): phase 2's prompt ids are the
-same, phase 1's greedy text the same but one digit, and phase 2's first code distribution
-within 0.013 nats (KL); the codes themselves differ, as any two backends' do. It runs on the
-CPU for now.
+mode only; `--max-seq`, `--no-fa`, `--no-batch-cfg` and `--clamp-fp16` are taken and ignored.
+Against ace-lm on the CPU (0.6B Q8_0, 2026-12-19): phase 2's prompt ids are the same, phase 1's
+greedy text the same but one digit, and phase 2's first code distribution within 0.013 nats
+(KL); the codes themselves differ, as any two backends' do.
+
+`--device` other than `CPU` (the engine passes `MTL0`) runs the planner on the GPU
+(`src/llm/gq3.ail`: std.gpu, Metal on macOS, CUDA or Vulkan elsewhere): the guided and the
+unguided stream in one pass a step, the GGUF blocks (Q8_0, Q6_K, Q4_K, F16, F32) read in place,
+phase 2's head over the end and code rows only. Its forms, each with a switch to the older one:
+
+| Part | Default | Switch |
+|---|---|---|
+| Q6_K rows | two rows a 32-lane group, the quants read once for every token of the pass (`g3_q6b`) | `AIL_LLM_G3_Q6=item` |
+| q, k, v and gate, up, SwiGLU | one dispatch each group (Q6_K) | `AIL_LLM_G3_FUSE=0` |
+| prompt passes | 64 tokens, std.gpu.quant's tiled products (Metal) | `AIL_LLM_G3_PREFILL=rows` (16, row products) |
+| attention | a threadgroup a key head, the cache read once for its query heads | `AIL_LLM_G3_ATTN=head` |
+| caches | f32 | `AIL_LLM_G3_KV=f16` (half precision, opt-in) |
+
+`AIL_LLM_ACE_CHECK=N` prints the largest CPU/GPU logit difference over the first `N` prompt
+tokens and over steps of one and two streams; `AIL_LLM_ACE_BENCH=N` times a 256-token prompt
+and `N` two-stream steps from positions 0 and 1000.
 
 **The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8]` runs
 acestep.cpp's `ace-synth` text side (`src/media/ace_front.ail`, ported from its MIT sources):
