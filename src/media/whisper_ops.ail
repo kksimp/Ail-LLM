@@ -1,0 +1,463 @@
+use std.env
+use std.task
+
+## Building blocks of the speech recognizer (`whisper.ail`): products against
+## half-precision weight rows, layer norm, GELU, attention over single-precision
+## keys, the log-mel front end and WAV input. Every product is computed in
+## single precision (`scores32_f16` / `scores32_f32`, AIL type.bytes.77).
+
+## A matrix of half-precision rows in a mapped file: row `r` starts at
+## `off + 2 * cols * r`.
+pub struct WhMat
+    pub off int
+    pub rows int
+    pub cols int
+
+## Tokens a task of `mm` takes at once: 64, or AIL_LLM_WHISPER_TOKS.
+fn wh_mm_toks() int
+    n := (env.get("AIL_LLM_WHISPER_TOKS") else "").to_int() else 64
+    n.max(1)
+
+## The `nt` tokens end to end in `xs` (`m.cols` numbers each) times the rows of
+## `m`, plus `bias` when it is not empty: `nt` tokens of `m.rows` numbers, flat.
+## Tasks take chunks of `wh_mm_toks()` tokens; with fewer chunks than twice the
+## threads, the rows are split as well.
+pub fn wh_mm(d bytes, m WhMat, bias List[float], xs List[float], nt int) List[float]
+    wh_mm_act(d, m, bias, xs, nt, false)
+
+## `mm`, then exact GELU of each number when `gelu` is set (in the tasks, on
+## each part as it is made).
+pub fn wh_mm_act(d bytes, m WhMat, bias List[float], xs List[float], nt int, gelu bool) List[float]
+    tk := wh_mm_toks()
+    nc := (nt + tk - 1) / tk
+    th := task.threads().max(1)
+    rp := if nc >= 2 * th then 1 else ((2 * th + nc - 1) / nc).min((m.rows + 47) / 48)
+    step := ((m.rows + rp - 1) / rp + 2) / 3 * 3
+    np := (m.rows + step - 1) / step
+    parts := [wh_mm_part(d, m, bias, xs, j % nc * tk, nt.min((j % nc + 1) * tk), j / nc * step, m.rows.min((j / nc + 1) * step), gelu) par for j in 0..np * nc]
+    if np == 1
+        if nc == 1
+            return parts[0]
+        mut out := List[float]()
+        out.reserve(nt * m.rows)
+        for p in parts
+            out.extend(p)
+        return out
+    rows := [wh_mm_join(parts, t, tk, nc, step, m.rows) par for t in 0..nt]
+    rows.flatten()
+
+## Rows `r0` to `r1 - 1` of `m` times tokens `a` to `b - 1`: `[t - a][r - r0]` flat.
+fn wh_mm_part(d bytes, m WhMat, bias List[float], xs List[float], a int, b int, r0 int, r1 int, gelu bool) List[float]
+    n := r1 - r0
+    rb := 2 * m.cols
+    mut sc := List[float]()
+    sc.reserve((b - a) * n)
+    sc.scores32_f16(xs, a * m.cols, b - a, d, m.off + r0 * rb, rb, m.cols, n, 1.0)
+    if not bias.is_empty()
+        bs := bias[r0..r1]
+        for t in 0..b - a
+            wh_add_at(mut sc, t * n, bs)
+    if gelu
+        wh_gelu_in(mut sc)
+    sc
+
+## `ys[a + i] += xs[i]` for each `i`.
+fn wh_add_at(mut ys List[float], a int, xs List[float])
+    for i in 0..xs.len()
+        ys[a + i] = ys[a + i] + xs[i]
+
+## Exact GELU in place: a counted loop from 0, so `erf` runs in lanes (AIL
+## native.vec.11; a comprehension over a range from `a` stays scalar, half the
+## speed).
+fn wh_gelu_in(mut xs List[float])
+    for i in 0..xs.len()
+        x := xs[i]
+        xs[i] = 0.5 * x * (1.0 + (x * 0.7071067811865476).erf())
+
+## Token `t`'s numbers from `mm`'s parts (part `i * nc + c` holds rows
+## `i * step` on of chunk `c`).
+fn wh_mm_join(parts List[List[float]], t int, tk int, nc int, step int, rows int) List[float]
+    c := t / tk
+    lt := t - c * tk
+    mut y := List[float]()
+    y.reserve(rows)
+    mut i := 0
+    while i * step < rows
+        w := rows.min(i * step + step) - i * step
+        y.extend(parts[i * nc + c][lt * w..(lt + 1) * w])
+        i += 1
+    y
+
+## Layer norm of each of the `nt` tokens of `n` numbers in `xs`.
+pub fn wh_ln_rows(xs List[float], nt int, n int, w List[float], b List[float]) List[float]
+    rows := [wh_ln_one(xs, t * n, n, w, b) par for t in 0..nt]
+    rows.flatten()
+
+## Layer norm (eps 1e-5) of `xs[a..a + n]`.
+fn wh_ln_one(xs List[float], a int, n int, w List[float], b List[float]) List[float]
+    x := xs[a..a + n]
+    mean := x.sum() / n.to_float()
+    mut ss := 0.0
+    for v in x
+        ss += (v - mean) * (v - mean)
+    k := 1.0 / (ss / n.to_float() + 0.00001).sqrt()
+    [(x[i] - mean) * k * w[i] + b[i] for i in 0..n]
+
+## `a + b` elementwise.
+pub fn wh_add_all(a List[float], b List[float]) List[float]
+    [a[i] + b[i] for i in 0..a.len()]
+
+## Single-precision little-endian bytes of `xs`.
+pub fn wh_f32_bytes(xs List[float]) bytes
+    mut out := List[u8]()
+    out.reserve(4 * xs.len())
+    out.push_f32s_le([x.to_f32() for x in xs])
+    bytes.from_list(out)
+
+## `n` rounded up to a multiple of 16: the length of a value row. The
+## weights-times-values product is `scores32_f32` with the positions as the
+## dot's length, and lengths that are not a multiple of 16 take its slow path
+## (1,500 positions: 70 times slower than 1,504); the padding is zeros.
+pub fn wh_pad16(n int) int
+    (n + 15) / 16 * 16
+
+## The values `v` (`nk` tokens of `ns` numbers) by head and dimension:
+## `[h][dim][token]` single-precision bytes, each row `wh_pad16(nk)` long (zeros
+## after `nk`), the keys of the weights-times-values product.
+pub fn wh_values_t(v List[float], nk int, ns int) bytes
+    cols := [wh_values_col(v, nk, ns, c) par for c in 0..ns]
+    mut out := List[u8]()
+    out.reserve(4 * wh_pad16(nk) * ns)
+    for c in cols
+        out.push_f32s_le([x.to_f32() for x in c])
+    bytes.from_list(out)
+
+fn wh_values_col(v List[float], nk int, ns int, c int) List[float]
+    mut col := [v[j * ns + c] for j in 0..nk]
+    col.extend([0.0 for _j in nk..wh_pad16(nk)])
+    col
+
+## The keys `k` (`nk` tokens of `ns` numbers) by head: `[h][token][dim]`
+## single-precision bytes, so a head's keys are one dense block.
+pub fn wh_keys_h(k List[float], nk int, ns int, nh int) bytes
+    hd := ns / nh
+    heads := [wh_keys_head(k, nk, ns, hd, h) par for h in 0..nh]
+    mut out := List[u8]()
+    out.reserve(4 * nk * ns)
+    for kh in heads
+        out.push_f32s_le(kh)
+    bytes.from_list(out)
+
+fn wh_keys_head(k List[float], nk int, ns int, hd int, h int) List[f32]
+    mut out := List[f32]()
+    out.reserve(nk * hd)
+    for t in 0..nk
+        for x in k[t * ns + h * hd..t * ns + h * hd + hd]
+            out.push(x.to_f32())
+    out
+
+## Queries a task of `attend` takes.
+WH_ATT_TOKS := 64
+
+## Attention of `nq` queries (`q`, `ns` numbers each, `nh` heads) over `nk`
+## keys (`kb`, as `keys_h` writes them) and values (`vt`, as `values_t` writes
+## them), no mask: `nq` rows of `ns` numbers.
+pub fn wh_attend(q List[float], nq int, kb bytes, vt bytes, nk int, ns int, nh int) List[float]
+    hd := ns / nh
+    nc := (nq + WH_ATT_TOKS - 1) / WH_ATT_TOKS
+    parts := [wh_att_part(q, kb, vt, nk, ns, hd, j / nc, j % nc * WH_ATT_TOKS, nq.min((j % nc + 1) * WH_ATT_TOKS)) par for j in 0..nh * nc]
+    rows := [wh_att_join(parts, t, nc, nh, hd) par for t in 0..nq]
+    rows.flatten()
+
+## Head `h` of queries `a` to `b - 1`: `[t - a][dim]`.
+fn wh_att_part(q List[float], kb bytes, vt bytes, nk int, ns int, hd int, h int, a int, b int) List[float]
+    mut qh := List[float]()
+    qh.reserve((b - a) * hd)
+    for t in a..b
+        qh.extend(q[t * ns + h * hd..t * ns + h * hd + hd])
+    mut sc := List[float]()
+    sc.reserve((b - a) * nk)
+    sc.scores32_f32(qh, 0, b - a, kb, 4 * h * hd * nk, 4 * hd, hd, nk, 1.0 / hd.to_float().sqrt())
+    sc.softmax_rows(nk)
+    kp := wh_pad16(nk)
+    wts := if kp == nk then sc else wh_pad_rows(sc, b - a, nk, kp)
+    mut o := List[float]()
+    o.reserve((b - a) * hd)
+    o.scores32_f32(wts, 0, b - a, vt, 4 * h * hd * kp, 4 * kp, kp, hd, 1.0)
+    o
+
+## Keys and values in half precision, in blocks of 16 positions, as
+## `attend_f16` (type.bytes.65) reads them: block `j` of keys is
+## `[position][channel]`, of values `[channel][position]`; positions past `nk`
+## are zeros.
+pub fn wh_kv16(k List[float], v List[float], nk int, ns int) (List[bytes], List[bytes])
+    nb := (nk + 15) / 16
+    ks := [wh_kv16_keys(k, nk, ns, j) par for j in 0..nb]
+    vs := [wh_kv16_values(v, nk, ns, j) par for j in 0..nb]
+    (ks, vs)
+
+fn wh_kv16_keys(k List[float], nk int, ns int, j int) bytes
+    mut out := List[u8]()
+    out.reserve(32 * ns)
+    for t in 16 * j..16 * j + 16
+        for c in 0..ns
+            out.push_f16_le(if t < nk then k[t * ns + c] else 0.0)
+    bytes.from_list(out)
+
+fn wh_kv16_values(v List[float], nk int, ns int, j int) bytes
+    mut out := List[u8]()
+    out.reserve(32 * ns)
+    for c in 0..ns
+        for t in 16 * j..16 * j + 16
+            out.push_f16_le(if t < nk then v[t * ns + c] else 0.0)
+    bytes.from_list(out)
+
+## `attend` over keys and values from `kv16`: one fused pass a head and
+## 64 queries (scores, online softmax and weighted values in `f32`,
+## type.bytes.65), no mask.
+pub fn wh_attend16(q List[float], nq int, ks List[bytes], vs List[bytes], nk int, ns int, nh int) List[float]
+    hd := ns / nh
+    nc := (nq + WH_ATT_TOKS - 1) / WH_ATT_TOKS
+    parts := [wh_att16_part(q, ks, vs, nk, ns, hd, j / nc, j % nc * WH_ATT_TOKS, nq.min((j % nc + 1) * WH_ATT_TOKS)) par for j in 0..nh * nc]
+    rows := [wh_att_join(parts, t, nc, nh, hd) par for t in 0..nq]
+    rows.flatten()
+
+fn wh_att16_part(q List[float], ks List[bytes], vs List[bytes], nk int, ns int, hd int, h int, a int, b int) List[float]
+    mut qh := List[float]()
+    qh.reserve((b - a) * hd)
+    for t in a..b
+        qh.extend(q[t * ns + h * hd..t * ns + h * hd + hd])
+    mut o := List[float]()
+    o.reserve((b - a) * hd)
+    # Every row reaches all `nk` positions: `n0` is `nk` and `grp` above the row count.
+    o.attend_f16(qh, 0, b - a, hd, nk, b - a + 1, 0, ks, 2 * h * hd, 2 * ns, vs, 32 * h * hd, 1.0 / hd.to_float().sqrt(), 0.0)
+    o
+
+## `nr` rows of `n` numbers widened to `w` with zeros.
+fn wh_pad_rows(xs List[float], nr int, n int, w int) List[float]
+    mut out := List[float]()
+    out.reserve(nr * w)
+    for r in 0..nr
+        out.extend(xs[r * n..(r + 1) * n])
+        out.extend([0.0 for _j in n..w])
+    out
+
+fn wh_att_join(parts List[List[float]], t int, nc int, nh int, hd int) List[float]
+    c := t / WH_ATT_TOKS
+    lt := t - c * WH_ATT_TOKS
+    mut y := List[float]()
+    y.reserve(nh * hd)
+    for h in 0..nh
+        y.extend(parts[h * nc + c][lt * hd..(lt + 1) * hd])
+    y
+
+## The sinusoidal positions of the audio encoder: `n` rows of `ch` numbers,
+## sines then cosines, timescales from 1 to 10,000.
+pub fn wh_sinusoids(n int, ch int) List[float]
+    half := ch / 2
+    inc := 10000.0.ln() / (half - 1).to_float()
+    inv := [wh_f32r((-inc * i.to_float()).exp()) for i in 0..half]
+    mut out := List[float]()
+    out.reserve(n * ch)
+    for t in 0..n
+        for i in 0..half
+            out.push(wh_f32r(t.to_float() * inv[i]).sin())
+        for i in 0..half
+            out.push(wh_f32r(t.to_float() * inv[i]).cos())
+    [wh_f32r(x) for x in out]
+
+## `x` rounded to single precision.
+pub fn wh_f32r(x float) float
+    x.to_f32().to_float()
+
+# ---- front end ----
+
+pub WH_SAMPLE_RATE := 16000
+pub WH_N_FFT := 400
+pub WH_HOP := 160
+pub WH_CHUNK_SAMPLES := 480000
+pub WH_N_FRAMES := 3000
+
+## Slaney-style mel scale (librosa's default): linear below 1 kHz, logarithmic above.
+fn wh_hz_to_mel(f float) float
+    if f < 1000.0
+        return f * 3.0 / 200.0
+    15.0 + (f / 1000.0).ln() / (6.4.ln() / 27.0)
+
+fn wh_mel_to_hz(m float) float
+    if m < 15.0
+        return m * 200.0 / 3.0
+    1000.0 * ((m - 15.0) * (6.4.ln() / 27.0)).exp()
+
+## The mel filter bank of `n_mels` filters over the `WH_N_FFT / 2 + 1` bins at
+## `WH_SAMPLE_RATE`, area-normalized: librosa's `filters.mel(sr=16000,
+## n_fft=400, n_mels=n)` in single precision, row-major `[mel][bin]`.
+pub fn wh_mel_filters(n_mels int) List[float]
+    nb := WH_N_FFT / 2 + 1
+    fft_f := [i.to_float() * (WH_SAMPLE_RATE / 2).to_float() / (nb - 1).to_float() for i in 0..nb]
+    lo := wh_hz_to_mel(0.0)
+    hi := wh_hz_to_mel((WH_SAMPLE_RATE / 2).to_float())
+    mel_f := [wh_mel_to_hz(lo + (hi - lo) * i.to_float() / (n_mels + 1).to_float()) for i in 0..n_mels + 2]
+    mut out := List[float]()
+    out.reserve(n_mels * nb)
+    for i in 0..n_mels
+        enorm := 2.0 / (mel_f[i + 2] - mel_f[i])
+        for k in 0..nb
+            lower := (fft_f[k] - mel_f[i]) / (mel_f[i + 1] - mel_f[i])
+            upper := (mel_f[i + 2] - fft_f[k]) / (mel_f[i + 2] - mel_f[i + 1])
+            out.push(wh_f32r(0.0.max(lower.min(upper)) * enorm))
+    out
+
+## The DFT of a periodic Hann-windowed frame as a product: rows `2k` and
+## `2k + 1` are the window times `cos` and `-sin` of bin `k`, single precision.
+fn wh_dft_rows() bytes
+    nb := WH_N_FFT / 2 + 1
+    win := [wh_f32r(0.5 - 0.5 * (float.TAU * i.to_float() / WH_N_FFT.to_float()).cos()) for i in 0..WH_N_FFT]
+    mut rows := List[float]()
+    rows.reserve(2 * nb * WH_N_FFT)
+    for k in 0..nb
+        for i in 0..WH_N_FFT
+            rows.push(win[i] * (float.TAU * ((k * i) % WH_N_FFT).to_float() / WH_N_FFT.to_float()).cos())
+        for i in 0..WH_N_FFT
+            rows.push(-win[i] * (float.TAU * ((k * i) % WH_N_FFT).to_float() / WH_N_FFT.to_float()).sin())
+    wh_f32_bytes(rows)
+
+## The log-mel spectrogram of `audio` (16 kHz samples) followed by
+## `WH_CHUNK_SAMPLES` zeros, as the reference computes it: centered frames with
+## reflected edges, every `WH_HOP` samples, the last frame dropped, power through
+## the filters, `log10` floored at 1e-10 and at 8 below the largest, then
+## `(x + 4) / 4`. Frame-major: `[frame][mel]`.
+pub fn wh_log_mel(audio List[float], n_mels int) List[float]
+    n := audio.len() + WH_CHUNK_SAMPLES
+    nf := n / WH_HOP
+    dft := wh_dft_rows()
+    fb := wh_f32_bytes(wh_mel_filters(n_mels))
+    step := 256
+    parts := [wh_mel_part(audio, n, i * step, nf.min((i + 1) * step), dft, fb, n_mels) par for i in 0..(nf + step - 1) / step]
+    mut out := parts.flatten()
+    mut top := -1.0e30
+    for v in out
+        if v > top
+            top = v
+    floor := wh_f32r(top - 8.0)
+    [wh_f32r((v.max(floor) + 4.0) / 4.0) for v in out]
+
+## `log_mel`'s frames `a` to `b - 1` before the floor at 8 below the largest.
+fn wh_mel_part(audio List[float], n int, a int, b int, dft bytes, fb bytes, n_mels int) List[float]
+    pad := WH_N_FFT / 2
+    nb := WH_N_FFT / 2 + 1
+    mut fr := List[float]()
+    fr.reserve((b - a) * WH_N_FFT)
+    for f in a..b
+        for i in 0..WH_N_FFT
+            p := f * WH_HOP + i - pad
+            j := if p < 0 then -p elif p >= n then 2 * (n - 1) - p else p
+            fr.push(if j < audio.len() then audio[j] else 0.0)
+    mut re := List[float]()
+    re.reserve((b - a) * 2 * nb)
+    re.scores32_f32(fr, 0, b - a, dft, 0, 4 * WH_N_FFT, WH_N_FFT, 2 * nb, 1.0)
+    mut pw := List[float]()
+    pw.reserve((b - a) * nb)
+    for i in 0..(b - a) * nb
+        pw.push(wh_f32r(re[2 * i] * re[2 * i] + re[2 * i + 1] * re[2 * i + 1]))
+    mut ms := List[float]()
+    ms.reserve((b - a) * n_mels)
+    ms.scores32_f32(pw, 0, b - a, fb, 0, 4 * nb, nb, n_mels, 1.0)
+    [wh_f32r(v.max(0.0000000001).log10()) for v in ms]
+
+## The samples of a RIFF/WAVE file as numbers in [-1, 1), the channels
+## averaged: 16-bit, 24-bit and 32-bit integer or 32-bit float PCM. Gives the
+## samples and the sample rate.
+pub fn wh_read_wav(b bytes) (List[float], int) ! Fail
+    if b.len() < 12 or b[0..4] != b"RIFF" or b[8..12] != b"WAVE"
+        return Fail(msg: "not a RIFF/WAVE file")
+    mut at := 12
+    mut fmt := 0
+    mut ch := 0
+    mut rate := 0
+    mut bits := 0
+    while at + 8 <= b.len()
+        id := b[at..at + 4]
+        size := b.u32_le(at + 4)
+        body := at + 8
+        if id == b"fmt "
+            fmt = b.u16_le(body)
+            ch = b.u16_le(body + 2)
+            rate = b.u32_le(body + 4)
+            bits = b.u16_le(body + 14)
+            if fmt == 65534 and size >= 26
+                fmt = b.u16_le(body + 24)
+        elif id == b"data"
+            if ch == 0
+                return Fail(msg: "WAVE data before its format")
+            end := b.len().min(body + size)
+            bps := bits / 8
+            frames := (end - body) / (bps * ch)
+            mut out := List[float]()
+            out.reserve(frames)
+            for f in 0..frames
+                mut s := 0.0
+                for c in 0..ch
+                    p := body + (f * ch + c) * bps
+                    s += if fmt == 3 and bits == 32
+                        b.f32_le(p)
+                    elif bits == 16
+                        b.i16_le(p).to_float() / 32768.0
+                    elif bits == 24
+                        ((b.u16_le(p) | (b[p + 2].to_int() << 16)) - (if b[p + 2] >= 128 then 16777216 else 0)).to_float() / 8388608.0
+                    elif bits == 32
+                        b.i32_le(p).to_float() / 2147483648.0
+                    else
+                        return Fail(msg: "unsupported WAVE sample format {fmt}, {bits} bits")
+                out.push(s / ch.to_float())
+            return (out, rate)
+        at = body + size + (size % 2)
+    Fail(msg: "WAVE file without data")
+
+## `xs` resampled from `from` Hz to `to` Hz with a windowed-sinc filter
+## (Kaiser window, 32 taps a side at the lower rate's Nyquist).
+pub fn wh_resample(xs List[float], from int, to int) List[float]
+    if from == to
+        return xs
+    ratio := to.to_float() / from.to_float()
+    cut := ratio.min(1.0) * 0.97
+    half := 32.0 / cut
+    n := (xs.len().to_float() * ratio).to_int()
+    beta := 9.0
+    i0b := wh_bessel_i0(beta)
+    [wh_resample_one(xs, k, ratio, cut, half, beta, i0b) par for k in 0..n]
+
+fn wh_resample_one(xs List[float], k int, ratio float, cut float, half float, beta float, i0b float) float
+    t := k.to_float() / ratio
+    lo := (t - half).ceil().to_int().max(0)
+    hi := (t + half).floor().to_int().min(xs.len() - 1)
+    mut s := 0.0
+    for j in lo..=hi
+        x := j.to_float() - t
+        r := x / half
+        w := wh_bessel_i0(beta * (1.0 - r * r).max(0.0).sqrt()) / i0b
+        arg := float.PI * x * cut
+        sinc := if x == 0.0 then 1.0 else arg.sin() / arg
+        s += xs[j] * cut * sinc * w
+    s
+
+fn wh_bessel_i0(x float) float
+    mut s := 1.0
+    mut term := 1.0
+    for k in 1..30
+        term *= (x / 2.0) * (x / 2.0) / (k * k).to_float()
+        s += term
+    s
+
+@test fn whisper_mel_scale()
+    assert_eq(wh_hz_to_mel(600.0), 9.0)
+    assert(((wh_mel_to_hz(wh_hz_to_mel(4000.0)) - 4000.0)).abs() < 0.000001)
+    fb := wh_mel_filters(128)
+    assert_eq(fb.len(), 128 * 201)
+    # Each filter is a triangle with a non-empty support.
+    for i in 0..128
+        mut s := 0.0
+        for k in 0..201
+            assert(fb[i * 201 + k] >= 0.0)
+            s += fb[i * 201 + k]
+        assert(s > 0.0)
