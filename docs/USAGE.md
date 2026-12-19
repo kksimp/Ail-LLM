@@ -330,7 +330,10 @@ Generation is greedy unless `--sample` or any sampling flag is given (`--temp T`
 from the model's `generation_config.json`, else Hugging Face's defaults (temperature 1, top-k
 50, top-p 1, no penalty), and `--temp 0` is greedy after the penalty. The chain runs in
 Hugging Face's order: repetition penalty (over the prompt and the output), temperature,
-top-k, top-p, min-p. Random numbers are xoshiro256** seeded through splitmix64, so a seed
+top-k, top-p, min-p. `--sample-order mlx` takes mlx-lm's order instead (top-p and min-p on the
+probabilities at temperature 1, then top-k, then the draw at the temperature), and
+`--presence-penalty P` is mlx-lm's: `P` comes off the logit of each token among the last 20 of
+the prompt and the output, once a token (`serve`: `presence_penalty`, `sample_order`). Random numbers are xoshiro256** seeded through splitmix64, so a seed
 gives the same tokens everywhere; with no `--seed` the clock picks one and it is printed.
 
 Greedy decoding with no repeat penalty needs only the largest logit, so the generation loop
@@ -385,6 +388,37 @@ identical bit for bit: the block kernel quantizes each token's inputs as the one
 kernel does and gets the same exact integer sums per group. With 4-bit weights the inputs
 are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
 tokens in each float lane (one multiply-add does both) and still be exact.
+
+**MLX directories of other architectures.** A directory whose `model_type` is Qwen 3.5's
+(`qwen3_5`, as `mlx-community/Qwen3.5-4B-MLX-4bit`) runs through the GGUF loader
+(`src/llm/mlxg.ail`): `config.json` becomes the metadata llama.cpp's converter writes, each
+tensor gets its GGUF name, the 4- and 8-bit matrices stay in the mapped file (`FMT_MLX`) and
+the small tensors are read once with the converter's changes (`ssm_a` is `-exp(A_log)`).
+The gated delta net's value heads stay in Hugging Face's order (value head `h` reads key head
+`h / (nv / nk)`, `Gdn.kdiv`), where llama.cpp's converter reorders them; the vision tower is
+not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
+prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
+
+**ACE-Step's planner.** `ail-llm ace-lm --models DIR --request JSON` is acestep.cpp's `ace-lm`
+(`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
+metadata the request lacks under the same constraint machine (phase 1), writes the audio
+codes with classifier-free guidance (phase 2), and writes `request0.json` beside the request
+with the same progress lines on standard error. Its model files (`acestep-5Hz-lm-*.gguf`,
+architecture `acestep-lm`) load as Qwen3 (`src/llm/acestep.ail` renames the header). Generate
+mode only; `--device`, `--max-seq`, `--no-fa`, `--no-batch-cfg` and `--clamp-fp16` are taken
+and ignored. Against ace-lm on the CPU (0.6B Q8_0, 2026-12-19): phase 2's prompt ids are the
+same, phase 1's greedy text the same but one digit, and phase 2's first code distribution
+within 0.013 nats (KL); the codes themselves differ, as any two backends' do. It runs on the
+CPU for now.
+
+`--gpu-token q35` runs such a directory's whole token on the GPU through ail-llm's own plan
+(`src/llm/gq35.ail`; also `./run.sh q35 MODEL_DIR PROMPT [N]` and `./run.sh q35bench`): one
+command buffer a token, the 4-bit products by std.gpu.quant's `gemv_u4f` and, for prompt
+passes of up to `AIL_LLM_Q35_PASS` (64) tokens, `gemm_u4f` where the device has SIMD groups,
+else a threadgroup product (`AIL_LLM_Q35_GEMV=tg` forces it). Its numbers are not the CPU's
+bits; the greedy tokens were the CPU's and mlx-lm's on the checked prompts (lavapipe,
+2026-12-19). The recurrent state cannot go back, so a request reuses the device's positions
+only when it extends the last one.
 
 `./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
@@ -1897,6 +1931,7 @@ src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
+src/llm/mlxg.ail       an MLX directory read as a GGUF file (Qwen 3.5): metadata from config.json, GGUF names, matrices in place
 src/llm/gmoe.ail       the mixtures' experts on the GPU (`--gpu-moe exact`): block kernels, folds, a pass's tokens batched
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
