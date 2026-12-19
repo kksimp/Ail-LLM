@@ -5,11 +5,13 @@
 # (900 codes) and a 30 s one. Prints phase-1/phase-2 prefill and decode times, total, peak memory,
 # and ail-llm's two-stream step time (AIL_LLM_ACE_BENCH) and CPU/GPU logit check (AIL_LLM_ACE_CHECK).
 # Quiet-Mac rule: waits for no mac-gate and load < 3; models copied to the internal disk; two runs each.
-# BRANCH: Ail-LLM branch to build (default main). MODELS_LM: planners to run (default "4B 0.6B").
+# Builds two ail-llm heads: main ("main") and the lane's branch ("new", BRANCH). For the branch it also
+# times its product forms one by one (AIL_LLM_G3_Q6=item|b, AIL_LLM_G3_PREFILL=rows|gemm) with the CPU check.
+# MODELS_LM: planners to run (default "4B 0.6B").
 set -uo pipefail
 ENGINE="${ENGINE:-$HOME/Documents/Projects/music/engine}"
 WORK="${WORK:-$HOME/ail-train-work/ace-lm}"
-BRANCH="${BRANCH:-main}"
+BRANCH="${BRANCH:-claude/project-thread-fubf24}"
 MODELS_LM="${MODELS_LM:-4B 0.6B}"
 CASES="${CASES:-d180 d30}"
 STAMP="$(date -u +%Y%m%dT%H%MZ)"
@@ -39,11 +41,16 @@ for sz in $MODELS_LM; do
     echo "$sz $f" >> "$RES/models.txt"
 done
 
-if [ ! -d "$WORK/Ail-LLM/.git" ]; then git clone -q https://github.com/kksimp/Ail-LLM "$WORK/Ail-LLM"; fi
-git -C "$WORK/Ail-LLM" fetch -q origin "$BRANCH" && git -C "$WORK/Ail-LLM" checkout -q --detach FETCH_HEAD
-log "ail-llm at $(git -C "$WORK/Ail-LLM" rev-parse --short HEAD), AIL $(cut -c1-9 "$WORK/Ail-LLM/.ail-version")"
-(cd "$WORK/Ail-LLM" && ./run.sh build) >"$RES/build.log" 2>&1 || { log "build failed: $(tail -5 "$RES/build.log")"; exit 1; }
-OURS="$WORK/Ail-LLM/build/ail-llm"
+build() { # ref dir
+    if [ ! -d "$2/.git" ]; then git clone -q https://github.com/kksimp/Ail-LLM "$2"; fi
+    git -C "$2" fetch -q origin "$1" && git -C "$2" checkout -q --detach FETCH_HEAD
+    log "ail-llm $1 at $(git -C "$2" rev-parse --short HEAD), AIL $(cut -c1-9 "$2/.ail-version")"
+    (cd "$2" && ./run.sh build) >"$RES/build-$(basename "$2").log" 2>&1 || { log "build of $1 failed: $(tail -5 "$RES/build-$(basename "$2").log")"; exit 1; }
+}
+build main "$WORK/Ail-LLM"
+build "$BRANCH" "$WORK/Ail-LLM-new"
+MAIN="$WORK/Ail-LLM/build/ail-llm"
+OURS="$WORK/Ail-LLM-new/build/ail-llm"
 
 # The request: a 3-verse/2-chorus song as lyric2req writes it (caption, lyrics, duration; tempo,
 # key and metre left for the planner to fill, as in a real render).
@@ -70,24 +77,27 @@ summ() { # log
 while read -r sz f; do
     for c in $CASES; do
         dur="${c#d}"
-        for who in ace ours; do mkreq "$RES/$sz-$c-$who" "$f" "$dur"; done
+        for who in ace main new; do mkreq "$RES/$sz-$c-$who" "$f" "$dur"; done
         for run in 1 2; do
             quiet; rm -f "$RES/$sz-$c-ace/request0.json"
-            GGML_METAL_F32_ACT=1 /usr/bin/time -l "$LM" --models "$MOD" --request "$RES/$sz-$c-ace/request.json" --device MTL0 --max-seq 4096 >"$RES/$sz-$c-ace-$run.log" 2>&1
+            GGML_METAL_F32_ACT=1 /usr/bin/time -l "$LM" --models "$MOD" --request "$RES/$sz-$c-ace/request.json" --device MTL0 --max-seq 4096 </dev/null >"$RES/$sz-$c-ace-$run.log" 2>&1
             log "$sz $c acestep.cpp Metal run $run:"; summ "$RES/$sz-$c-ace-$run.log" "$RES/$sz-$c-ace/request0.json" | tee -a "$RES/summary.txt"
-            quiet; rm -f "$RES/$sz-$c-ours/request0.json"
-            /usr/bin/time -l "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-$c-ours/request.json" --device MTL0 --max-seq 4096 >"$RES/$sz-$c-ours-$run.log" 2>&1
-            log "$sz $c ail-llm MTL0 run $run:"; summ "$RES/$sz-$c-ours-$run.log" "$RES/$sz-$c-ours/request0.json" | tee -a "$RES/summary.txt"
+            for who in main new; do
+                bin="$MAIN"; [ "$who" = new ] && bin="$OURS"
+                quiet; rm -f "$RES/$sz-$c-$who/request0.json"
+                /usr/bin/time -l "$bin" ace-lm --models "$MOD" --request "$RES/$sz-$c-$who/request.json" --device MTL0 --max-seq 4096 </dev/null >"$RES/$sz-$c-$who-$run.log" 2>&1
+                log "$sz $c ail-llm $who MTL0 run $run:"; summ "$RES/$sz-$c-$who-$run.log" "$RES/$sz-$c-$who/request0.json" | tee -a "$RES/summary.txt"
+            done
         done
     done
-    quiet
-    AIL_LLM_ACE_CHECK=32 "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-d30-ours/request.json" --device MTL0 >"$RES/$sz-check.log" 2>&1
-    log "$sz $(grep -E 'check:|Fail|rror' "$RES/$sz-check.log" | tr '\n' ' ')"
-    for g in row tg; do
+    for q6 in item b; do for pf in rows gemm; do
         quiet
-        AIL_LLM_G3_GEMV=$g AIL_LLM_ACE_BENCH=200 "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-d30-ours/request.json" --device MTL0 >"$RES/$sz-bench-$g.log" 2>&1
-        log "$sz $(grep -E 'bench:|weights ready|Fail|rror' "$RES/$sz-bench-$g.log" | tr '\n' ' ')"
-    done
+        AIL_LLM_G3_Q6=$q6 AIL_LLM_G3_PREFILL=$pf AIL_LLM_ACE_CHECK=100 "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-d30-new/request.json" --device MTL0 </dev/null >"$RES/$sz-check-$q6-$pf.log" 2>&1
+        log "$sz Q6=$q6 prefill=$pf $(grep -E 'check:|Fail|rror' "$RES/$sz-check-$q6-$pf.log" | tr '\n' ' ')"
+        quiet
+        AIL_LLM_G3_Q6=$q6 AIL_LLM_G3_PREFILL=$pf AIL_LLM_ACE_BENCH=200 "$OURS" ace-lm --models "$MOD" --request "$RES/$sz-d30-new/request.json" --device MTL0 </dev/null >"$RES/$sz-bench-$q6-$pf.log" 2>&1
+        log "$sz Q6=$q6 prefill=$pf $(grep -E 'bench:|weights ready|Fail|rror' "$RES/$sz-bench-$q6-$pf.log" | tr '\n' ' ')"
+    done; done
 done < "$RES/models.txt"
 log "done: $RES"
 cat "$RES/summary.txt"
