@@ -1,0 +1,282 @@
+use std.env
+use std.io
+use std.task
+use std.time
+
+## The voice converter's vocoder (the converted file's `voc.` tensors): mels to a waveform at 512 samples a frame.
+## A convolution in, then per stage a transposed convolution that upsamples, and three residual blocks of
+## convolutions with anti-aliased Snake-beta activations (upsample twice, the activation, low-pass and downsample) whose
+## outputs are averaged; a last activation, a convolution to one channel, and a clamp to [-1, 1]. Shapes and rates
+## come from the tensors. Activations are token-major: `[sample][channel]`.
+
+## One anti-aliased Snake-beta activation: `exp(alpha)`, `1 / (exp(beta) + 1e-9)` and the two 12-tap filters.
+struct SvAct
+    ae List[float]
+    bi List[float]
+    fu List[float]
+    fd List[float]
+
+struct SvConv
+    m SvMat
+    # The same weights as `SvWeights.conv` gives them, for the gathered path of few input channels.
+    g SvMat
+    bias List[float]
+    ci int
+    co int
+    kk int
+
+pub struct SvVoc
+    pre SvConv
+    # Per stage: the transposed convolution as one product (`sv_convt`), its rate, its output channels.
+    ups List[SvMat]
+    ubias List[List[float]]
+    rates List[int]
+    chans List[int]
+    # Per residual block (3 a stage): kernel size, and per dilation its two convolutions and two activations.
+    kernels List[int]
+    dils List[List[int]]
+    c1 List[List[SvConv]]
+    c2 List[List[SvConv]]
+    a1 List[List[SvAct]]
+    a2 List[List[SvAct]]
+    post_act SvAct
+    post SvConv
+
+fn sv_act(wt SvWeights, p str) SvAct
+    SvAct(
+        ae: wt.vec("{p}.act.alpha").map(|a| a.exp()),
+        bi: wt.vec("{p}.act.beta").map(|b| 1.0 / (b.exp() + 0.000000001)),
+        fu: wt.vec("{p}.upsample.filter"),
+        fd: wt.vec("{p}.downsample.lowpass.filter"),
+    )
+
+fn sv_conv_w(wt SvWeights, p str) SvConv
+    sh := wt.shape("{p}.weight")
+    b := if wt.has("{p}.bias") then wt.vec("{p}.bias") else List[float]()
+    SvConv(m: wt.conv_taps("{p}.weight"), g: wt.conv("{p}.weight"), bias: b, ci: sh[1], co: sh[0], kk: sh[2])
+
+## A transposed convolution `[in][out][2u]` with stride `u` and padding `u / 2` as one product: output phase `r` of
+## input position `q` is `W[.][o][r] x[q] + W[.][o][r + u] x[q - 1]`, so rows `r * out + o` over `[x[q], x[q - 1]]`.
+fn sv_convt_w(wt SvWeights, name str) SvMat
+    sh := wt.shape(name)
+    ci := sh[0]
+    co := sh[1]
+    k := sh[2]
+    u := k / 2
+    xs := wt.vec(name)
+    sv_pack(xs, u * co, 2 * ci, |rr, c| if c < ci then (c * co + rr % co) * k + rr / co else ((c - ci) * co + rr % co) * k + rr / co + u)
+
+pub fn sv_voc(wt SvWeights) SvVoc
+    mut ups := List[SvMat]()
+    mut ub := List[List[float]]()
+    mut rates := List[int]()
+    mut chans := List[int]()
+    while wt.has("voc.ups.{ups.len()}.0.weight")
+        i := ups.len()
+        sh := wt.shape("voc.ups.{i}.0.weight")
+        ups.push(sv_convt_w(wt, "voc.ups.{i}.0.weight"))
+        ub.push(wt.vec("voc.ups.{i}.0.bias"))
+        rates.push(sh[2] / 2)
+        chans.push(sh[1])
+    mut kernels := List[int]()
+    mut dils := List[List[int]]()
+    mut c1 := List[List[SvConv]]()
+    mut c2 := List[List[SvConv]]()
+    mut a1 := List[List[SvAct]]()
+    mut a2 := List[List[SvAct]]()
+    # The dilations are the reference's (1, 3, 5) for every block; the tensors do not record them.
+    while wt.has("voc.resblocks.{kernels.len()}.convs1.0.weight")
+        n := kernels.len()
+        p := "voc.resblocks.{n}"
+        kernels.push(wt.shape("{p}.convs1.0.weight")[2])
+        mut d := List[int]()
+        mut x1 := List[SvConv]()
+        mut x2 := List[SvConv]()
+        mut y1 := List[SvAct]()
+        mut y2 := List[SvAct]()
+        mut j := 0
+        while wt.has("{p}.convs1.{j}.weight")
+            d.push(2 * j + 1)
+            x1.push(sv_conv_w(wt, "{p}.convs1.{j}"))
+            x2.push(sv_conv_w(wt, "{p}.convs2.{j}"))
+            y1.push(sv_act(wt, "{p}.activations.{2 * j}"))
+            y2.push(sv_act(wt, "{p}.activations.{2 * j + 1}"))
+            j += 1
+        dils.push(d)
+        c1.push(x1)
+        c2.push(x2)
+        a1.push(y1)
+        a2.push(y2)
+    SvVoc(
+        pre: sv_conv_w(wt, "voc.conv_pre"),
+        ups: ups,
+        ubias: ub,
+        rates: rates,
+        chans: chans,
+        kernels: kernels,
+        dils: dils,
+        c1: c1,
+        c2: c2,
+        a1: a1,
+        a2: a2,
+        post_act: sv_act(wt, "voc.activation_post"),
+        post: sv_conv_w(wt, "voc.conv_post"),
+    )
+
+fn sv_conv_run(c SvConv, xs List[float], nt int, dil int) List[float]
+    # Few input channels: one product over the gathered taps beats one product a tap.
+    if c.ci < 64
+        return sv_conv1d(c.g, c.bias, xs, nt, c.ci, c.kk, dil, (c.kk * dil - dil) / 2)
+    sv_convk(c.m, c.bias, xs, nt, c.ci, c.co, c.kk, dil, (c.kk * dil - dil) / 2)
+
+## `nf` frames of mels (`[frame][mel]`) to `nf * 512` samples. `SV_PROF=1` prints each stage's time in its parts.
+pub fn SvVoc.run(self, mel List[float], nf int) List[float]
+    prof := (env.get("SV_PROF") else "") == "1"
+    mut x := sv_conv_run(pre, mel, nf, 1)
+    mut n := nf
+    mut ci := pre.co
+    nb := kernels.len() / ups.len()
+    for i in 0..ups.len()
+        u := rates[i]
+        co := chans[i]
+        mut t0 := time.mono_ns()
+        x = sv_convt(ups[i], ubias[i], x, n, ci, co, u)
+        tu := time.mono_ns() - t0
+        n *= u
+        ci = co
+        mut ta := 0
+        mut tc := 0
+        mut tr := 0
+        mut acc := List[float]()
+        for b in 0..nb
+            k := i * nb + b
+            mut r := x
+            for j in 0..dils[k].len()
+                t0 = time.mono_ns()
+                t := sv_act1d(a1[k][j], r, n, ci)
+                ta += time.mono_ns() - t0
+                t0 = time.mono_ns()
+                t2 := sv_conv_run(c1[k][j], t, n, dils[k][j])
+                tc += time.mono_ns() - t0
+                t0 = time.mono_ns()
+                t3 := sv_act1d(a2[k][j], t2, n, ci)
+                ta += time.mono_ns() - t0
+                t0 = time.mono_ns()
+                t4 := sv_conv_run(c2[k][j], t3, n, 1)
+                tc += time.mono_ns() - t0
+                t0 = time.mono_ns()
+                r = sv_add(t4, r)
+                tr += time.mono_ns() - t0
+            t0 = time.mono_ns()
+            acc = if b == 0 then r else sv_add(acc, r)
+            tr += time.mono_ns() - t0
+        t0 = time.mono_ns()
+        x = sv_scale(acc, 1.0 / nb.to_float())
+        tr += time.mono_ns() - t0
+        if prof
+            io.eprint("stage {i}: {n} x {ci}: up {tu / 1000000} ms, activations {ta / 1000000} ms, convolutions {tc / 1000000} ms, adds {tr / 1000000} ms\n")
+    a := sv_act1d(post_act, x, n, ci)
+    y := sv_conv_run(post, a, n, 1)
+    y.map(|v| v.max(-1.0).min(1.0))
+
+## `xs` times `k`, rounded to single.
+pub fn sv_scale(xs List[float], k float) List[float]
+    n := xs.len()
+    parts := [sv_scale_part(xs, k, s * SV_EW, n.min(s * SV_EW + SV_EW)) par for s in 0..(n + SV_EW - 1) / SV_EW]
+    parts.flatten()
+
+fn sv_scale_part(xs List[float], k float, a int, b int) List[float]
+    [sv_r(xs[i] * k) for i in a..b]
+
+## The transposed convolution of `sv_convt_w` over `n` tokens of `ci`: `n * u` tokens of `co`.
+fn sv_convt(m SvMat, bias List[float], x List[float], n int, ci int, co int, u int) List[float]
+    mut tok := List[float]()
+    tok.reserve((n + 1) * 2 * ci)
+    for q in 0..n + 1
+        if q < n
+            tok.extend(x[q * ci..(q + 1) * ci])
+        else
+            for _c in 0..ci
+                tok.push(0.0)
+        if q > 0
+            tok.extend(x[(q - 1) * ci..q * ci])
+        else
+            for _c in 0..ci
+                tok.push(0.0)
+    mut b := List[float]()
+    for _r in 0..u
+        b.extend(bias)
+    y := sv_mm(m, b, tok, n + 1)
+    p := u / 2
+    y[p * co..(p + n * u) * co]
+
+## Tokens a task of `sv_act1d` takes.
+SV_ACT_TOKS := 256
+
+## The anti-aliased activation of `n` tokens of `c` channels: upsample twice (replicate padding, the 12-tap filter
+## times 2), Snake-beta (`x + sin(x exp(alpha))^2 / (exp(beta) + 1e-9)`), low-pass and keep every second sample.
+pub fn sv_act1d(f SvAct, xs List[float], n int, c int) List[float]
+    nc := (n + SV_ACT_TOKS - 1) / SV_ACT_TOKS
+    parts := [sv_act_part(f, xs, n, c, k * SV_ACT_TOKS, n.min(k * SV_ACT_TOKS + SV_ACT_TOKS)) par for k in 0..nc]
+    parts.flatten()
+
+fn sv_act_part(f SvAct, xs List[float], n int, c int, a int, b int) List[float]
+    m0 := (2 * a - 5).max(0)
+    m1 := (2 * b + 6).min(2 * n - 1)
+    mut z := List[float]()
+    z.reserve((m1 - m0 + 1) * c)
+    mut o := [0 for _j in 0..12]
+    fu := f.fu
+    fd := f.fd
+    ae := f.ae
+    bi := f.bi
+    for m in m0..m1 + 1
+        s := m / 2
+        # Even samples take the odd taps of inputs s + 2 down to s - 3; odd samples the even taps of s + 3 down.
+        e := if m % 2 == 0 then 1 else 0
+        b0 := s + 3 - e
+        o0 := b0.max(0).min(n - 1) * c
+        o1 := (b0 - 1).max(0).min(n - 1) * c
+        o2 := (b0 - 2).max(0).min(n - 1) * c
+        o3 := (b0 - 3).max(0).min(n - 1) * c
+        o4 := (b0 - 4).max(0).min(n - 1) * c
+        o5 := (b0 - 5).max(0).min(n - 1) * c
+        w0 := fu[e]
+        w1 := fu[e + 2]
+        w2 := fu[e + 4]
+        w3 := fu[e + 6]
+        w4 := fu[e + 8]
+        w5 := fu[e + 10]
+        for ch in 0..c
+            u := sv_r(2.0 * (w0 * xs[o0 + ch] + w1 * xs[o1 + ch] + w2 * xs[o2 + ch] + w3 * xs[o3 + ch] + w4 * xs[o4 + ch] + w5 * xs[o5 + ch]))
+            z.push(sv_r(u + bi[ch] * sv_sin2(u * ae[ch])))
+    mut out := List[float]()
+    out.reserve((b - a) * c)
+    for t in a..b
+        for j in 0..12
+            o[j] = ((2 * t + j - 5).max(0).min(2 * n - 1) - m0) * c
+        p0 := o[0]
+        p1 := o[1]
+        p2 := o[2]
+        p3 := o[3]
+        p4 := o[4]
+        p5 := o[5]
+        p6 := o[6]
+        p7 := o[7]
+        p8 := o[8]
+        p9 := o[9]
+        p10 := o[10]
+        p11 := o[11]
+        for ch in 0..c
+            v := fd[0] * z[p0 + ch] + fd[1] * z[p1 + ch] + fd[2] * z[p2 + ch] + fd[3] * z[p3 + ch] + fd[4] * z[p4 + ch] + fd[5] * z[p5 + ch] + fd[6] * z[p6 + ch] + fd[7] * z[p7 + ch] + fd[8] * z[p8 + ch] + fd[9] * z[p9 + ch] + fd[10] * z[p10 + ch] + fd[11] * z[p11 + ch]
+            out.push(sv_r(v))
+    out
+
+## `sin(v)^2`: `v` less the nearest multiple of pi (the square has that period), then sine's series to the 15th power
+## (error under 4e-12 on [-pi/2, pi/2], far below single precision).
+pub fn sv_sin2(v float) float
+    k := (v * 0.3183098861837907).round()
+    r := (v - k * 3.141592653589793) - k * 1.2246467991473532e-16
+    r2 := r * r
+    p := r * (1.0 + r2 * (-0.16666666666666666 + r2 * (0.008333333333333333 + r2 * (-0.0001984126984126984 + r2 * (2.7557319223985893e-6 + r2 * (-2.505210838544172e-8 + r2 * (1.6059043836821613e-10 - r2 * 7.647163731819816e-13)))))))
+    p * p
