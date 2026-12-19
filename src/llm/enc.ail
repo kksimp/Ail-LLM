@@ -111,6 +111,9 @@ pub struct EncModel
     ## The products on the GPU (`--gpu-layers exact`, genc.ail); none for
     ## the CPU.
     pub gpu GEnc? = none
+    ## Each token attends only to itself and the tokens before it in its
+    ## text (a causal stack run as an encoder: ACE-Step's text encoder).
+    pub causal bool = false
 
 fn mint(g Gguf, key str, dflt int) int
     v := g.meta.get(key) else return dflt
@@ -376,6 +379,12 @@ pub fn encmms(m EncModel, qs List[QLin], xs List[List[float]]) List[List[List[fl
     encmms_cpu(m, qs, xs)
 
 fn encmms_cpu(m EncModel, qs List[QLin], xs List[List[float]]) List[List[List[float]]]
+    if m.arch == "qwen3-enc"
+        # Every token in one `matvecs_k` call: the weights are read once a
+        # task for the whole run (`gmatvecs_k_runs`), not once each 5 tokens.
+        # The matrices of one input (queries, keys and values; gate and up)
+        # in one call: the inputs packed once for all of them.
+        return matvecs_k(m.d, qs, m.bf, xs)
     [
         if m.llama_acts then enc_mm(m.d, m.bf, q, [
             llama_input(x, q.fmt)
@@ -549,6 +558,8 @@ fn enc_attn(
 ) List[List[float]]
     n := hs.len()
     qkv := encmms(m, [l.q, l.k, l.v], hs)
+    if m.arch == "qwen3-enc"
+        return enc_attn_rows(m, l, qkv, st, en)
     qs := [
         rope_halves(head_norm(m, qkv[0][t], l.qn, l.qnb), m.n_heads, m.hd, l.inv, t - st[t])
         for t in 0..n
@@ -567,6 +578,7 @@ fn enc_attn(
     rel := l.rel
     half := m.swa / 2
     win := l.swa and m.swa > 0
+    causal := m.causal
     att := [
         att_span(
             qs[t],
@@ -580,11 +592,88 @@ fn enc_attn(
             m.att_scale,
             |h,
             j | enc_bias(slopes, rel, nb, nh, h, j, t - st[t]),
-            |j| not win or (j - (t - st[t])).abs() <= half,
+            |j| (not win or (j - (t - st[t])).abs() <= half) and (not causal or j <= t - st[t]),
         ) par
         for t in 0..n
     ]
     encmm(m, l.o, att)
+
+## `enc_attn` of a stack with no score bias (`enc_qwen3`): each kv head's
+## keys token after token and its values feature after feature in one list,
+## so a query head's scores are one `dot_rows` over its keys and its outputs
+## one `dot_rows` of the weights over the value rows.
+fn enc_attn_rows(m EncModel, l EncLayer, qkv List[List[List[float]]], st List[int], en List[int]) List[List[float]]
+    n := qkv[0].len()
+    hd := m.hd
+    qs := [rope_rows(m, l, qkv[0][t], l.qn, m.n_heads, t - st[t]) for t in 0..n]
+    ks := [rope_rows(m, l, qkv[1][t], l.kn, m.n_kv, t - st[t]) for t in 0..n]
+    mut kf := List[List[float]]()
+    mut vt := List[List[float]]()
+    for g in 0..m.n_kv
+        mut k := List[float]()
+        k.reserve(n * hd)
+        for t in 0..n
+            k.extend(ks[t][g * hd..(g + 1) * hd])
+        kf.push(k)
+        mut v := List[float]()
+        v.reserve(n * hd)
+        for f in 0..hd
+            for t in 0..n
+                v.push(qkv[2][t][g * hd + f])
+        vt.push(v)
+    half := if l.swa and m.swa > 0 then m.swa / 2 else n
+    att := [att_rows_tok(qs[t], kf, vt, t, st[t], en[t], half, m.causal, m.n_heads, m.n_kv, hd, n, m.att_scale) par for t in 0..n]
+    encmm(m, l.o, att)
+
+## A token's query or key heads through their RMSNorm, rotated for `pos`.
+fn rope_rows(m EncModel, l EncLayer, x List[float], w List[float], nh int, pos int) List[float]
+    rope_halves(head_norm(m, x, w, []), nh, m.hd, l.inv, pos)
+
+## Token `t`'s heads attending to the keys `lo..hi` of its text (`st..en`,
+## within `half` positions, not after it when causal).
+fn att_rows_tok(
+    q List[float],
+    kf List[List[float]],
+    vt List[List[float]],
+    t int,
+    st int,
+    en int,
+    half int,
+    causal bool,
+    nh int,
+    nkv int,
+    hd int,
+    n int,
+    scale float,
+) List[float]
+    lo := st.max(t - half)
+    mut hi := en.min(t + half + 1)
+    if causal
+        hi = hi.min(t + 1)
+    nn := hi - lo
+    grp := nh / nkv
+    mut out := List[float]()
+    out.reserve(nh * hd)
+    for h in 0..nh
+        g := h / grp
+        kg := kf[g]
+        vg := vt[g]
+        qh := q[h * hd..(h + 1) * hd]
+        mut sc := qh.dot_rows(kg[lo * hd..], hd, nn)
+        mut mx := -1.0e300
+        for j in 0..nn
+            sc[j] = sc[j] * scale
+            mx = mx.max(sc[j])
+        mut sum := 0.0
+        for j in 0..nn
+            e := (sc[j] - mx).exp()
+            sc[j] = e
+            sum += e
+        k := 1.0 / sum
+        for j in 0..nn
+            sc[j] = sc[j] * k
+        out.extend(sc.dot_rows(vg[lo..], n, hd))
+    out
 
 ## The score bias of head `h` for key `j` and query `t`: ALiBi's, T5's
 ## relative bucket's, or none.
@@ -636,6 +725,124 @@ fn enc_embed(m EncModel, tok int, pos int) List[float]
         pe := dequant_row(m.d, p, m.bf, pos)
         x = [x[i] + pe[i] for i in 0..x.len()]
     x
+
+## A Qwen3 stack written with Hugging Face's tensor names (ACE-Step's
+## text, lyric, timbre and pooling encoders, acestep.cpp's `qwen3-enc.h`):
+## layers `{lp}.{i}` (RMSNorm before each block, per-head RMSNorms of the
+## queries and keys, NeoX rotation with base `theta`, SwiGLU), the final
+## RMSNorm `{norm}.weight`, the lookup table or input projection `emb`.
+## Every `swa_every`-th layer from the first sees only the tokens at most
+## `window` positions away (0: none); `causal` for a causal stack.
+pub fn enc_qwen3(
+    d bytes,
+    g Gguf,
+    lp str,
+    n_layers int,
+    emb str,
+    norm str,
+    window int,
+    swa_every int,
+    causal bool,
+) EncModel ! Fail
+    p0 := "{lp}.0.self_attn"
+    hd := need(g.tensors, "{p0}.q_norm.weight")?.shape[0]
+    nq := need(g.tensors, "{p0}.q_proj.weight")?.shape[0]
+    nk := need(g.tensors, "{p0}.k_proj.weight")?.shape[0]
+    dim := need(g.tensors, "{p0}.q_proj.weight")?.shape[1]
+    theta := 1000000.0
+    mut layers := List[EncLayer]()
+    for i in 0..n_layers
+        p := "{lp}.{i}"
+        up := glin(d, g, "{p}.mlp.up_proj")?
+        swa := window > 0 and swa_every > 0 and i % swa_every == 0
+        layers.push(EncLayer(
+            q: glin(d, g, "{p}.self_attn.q_proj")?,
+            k: glin(d, g, "{p}.self_attn.k_proj")?,
+            v: glin(d, g, "{p}.self_attn.v_proj")?,
+            o: glin(d, g, "{p}.self_attn.o_proj")?,
+            up: up,
+            gate: glin(d, g, "{p}.mlp.gate_proj")?,
+            down: glin(d, g, "{p}.mlp.down_proj")?,
+            gated: true,
+            fused: false,
+            na: gfloats(d, g, "{p}.input_layernorm.weight")?,
+            nab: [],
+            na2: [],
+            na2b: [],
+            nf: gfloats(d, g, "{p}.post_attention_layernorm.weight")?,
+            nfb: [],
+            qn: gfloats(d, g, "{p}.self_attn.q_norm.weight")?,
+            qnb: [],
+            kn: gfloats(d, g, "{p}.self_attn.k_norm.weight")?,
+            knb: [],
+            post_a: [],
+            post_f: [],
+            rel: [],
+            swa: swa,
+            inv: inv_freqs(theta, hd),
+        ))
+    EncModel(
+        arch: "qwen3-enc",
+        d: d,
+        bf: f16_table(),
+        dim: dim,
+        n_heads: nq / hd,
+        n_kv: nk / hd,
+        hd: hd,
+        eps: 0.000001,
+        rms: true,
+        style: ENC_PRE,
+        act: EACT_SILU,
+        embed: glin(d, g, emb)?,
+        emb_scale: 1.0,
+        type_row: [],
+        pos: [],
+        embd_norm: [],
+        embd_norm_b: [],
+        out_norm: gfloats(d, g, "{norm}.weight")?,
+        out_norm_b: [],
+        layers: layers,
+        alibi: 0.0,
+        att_scale: 1.0 / hd.to_float().sqrt(),
+        n_bkts: 0,
+        swa: 2 * window,
+        pooling: POOL_NONE,
+        dense: [],
+        eos: [],
+        causal: causal,
+    )
+
+## The model with every layer's products in the 8-bit activation mode
+## (`QLin.act8`: each block of 32 inputs rounded to `i8` by its largest
+## magnitude, as ggml's CPU products round them for Q8_0 weights).
+pub fn enc_set_act8(mut m EncModel, on bool)
+    for i in 0..m.layers.len()
+        m.layers[i].q.act8 = on
+        m.layers[i].k.act8 = on
+        m.layers[i].v.act8 = on
+        m.layers[i].o.act8 = on
+        m.layers[i].gate.act8 = on
+        m.layers[i].up.act8 = on
+        m.layers[i].down.act8 = on
+    m.embed.act8 = on
+
+## The input projection or lookup table of the model (`EncModel.embed`).
+pub fn enc_embed_lin(m EncModel) QLin
+    m.embed
+
+## The model's layers and final norm over inputs `xs` already embedded:
+## token `t` attends within its text, tokens `st[t]` to `en[t]` (exclusive).
+pub fn enc_run(m EncModel, xs List[List[float]], st List[int], en List[int]) List[List[float]]
+    mut hs := xs
+    for l in m.layers
+        hs = enc_layer(m, l, hs, st, en)
+    if not m.out_norm.is_empty()
+        hs = [enc_norm(m, x, m.out_norm, m.out_norm_b) for x in hs]
+    hs
+
+## `matvecs_k` of `q` over `xs` as the model's products run (bias added).
+pub fn enc_lin(m EncModel, q QLin, xs List[List[float]]) List[List[float]]
+    encmm(m, q, xs)
 
 ## The last hidden state of every token of `ids` (after the final norm
 ## where the model has one).
