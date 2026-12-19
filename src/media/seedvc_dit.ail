@@ -1,4 +1,6 @@
 use std.env
+use std.io
+use std.time
 use std.task
 
 ## The voice converter's diffusion transformer (the flow-matching estimator) and its length regulator, read from the
@@ -7,6 +9,9 @@ use std.task
 ## in reverse order (a U-shaped skip), each layer's norms are scaled and shifted by the time step.
 
 SV_HEADS := 12
+
+## The parts of an estimator pass `SvDit.tm` times.
+SV_DIT_PARTS := ["skip", "norms", "qkv", "rope", "attention", "wo+add", "w1 w3", "swiglu", "w2+add", "other"]
 SV_MELS := 128
 
 pub struct SvDit
@@ -18,8 +23,14 @@ pub struct SvDit
     cs List[float]
     sn List[float]
     maxpos int
-    # Attention with half-precision keys and values (AIL's `attend_f16`), `SV_ATT=f16`.
+    # Attention with half-precision keys and values (AIL's `attend_f16`, the default; the engine runs the reference in
+    # half precision on the GPU): twice as fast as single-precision keys and values (`SV_ATT=f32`), 89 dB against 126
+    # dB for one estimator pass.
     pub att16 bool
+    # Per layer, the query-key-value matrix with permuted query and key rows (`sv_qkv_perm`).
+    qkv List[SvMat]
+    # Nanoseconds spent per part of the estimator (`SV_DIT_PARTS`), printed by `sample` when `SV_PROF=1`.
+    pub tm List[int]
 
 pub fn sv_dit(wt SvWeights) SvDit
     mut n := 0
@@ -27,7 +38,8 @@ pub fn sv_dit(wt SvWeights) SvDit
         n += 1
     hid := wt.shape("dit.estimator.x_embedder.weight")[0]
     merge := wt.shape("dit.estimator.cond_x_merge_linear.weight")[1]
-    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), maxpos: 0, att16: (env.get("SV_ATT") else "") == "f16")
+    qkv := [sv_qkv_perm(wt, "dit.estimator.transformer.layers.{l}.attention.wqkv.weight", hid) par for l in 0..n]
+    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), maxpos: 0, att16: (env.get("SV_ATT") else "") != "f32", qkv: qkv, tm: [0 for _i in 0..SV_DIT_PARTS.len()])
 
 ## The rotary tables for positions below `n`: the reference's `1 / 10000^(2i / hd)` in single precision, angle
 ## `t * f` rounded to single, then its cosine and sine rounded to single.
@@ -79,14 +91,17 @@ fn sv_ada_part(x List[float], a int, e int, n int, g List[float], w List[float],
     mut out := List[float]()
     out.reserve((e - a) * n)
     for t in a..e
-        r := x[t * n..t * n + n]
-        k := sv_r(1.0 / sv_r(r.dot(r) / n.to_float() + 0.00001).sqrt())
+        o := t * n
+        mut ss := 0.0
         for i in 0..n
-            out.push(sv_r(sv_r(w[i] * sv_r(sv_r(r[i] * k) * g[i])) + b[i]))
+            ss += x[o + i] * x[o + i]
+        k := sv_r(1.0 / sv_r(sv_r(ss) / n.to_float() + 0.00001).sqrt())
+        out.extend([w[i] * (x[o + i] * k * g[i]) + b[i] for i in 0..n])
     out
 
-## The rotary turn of every head of `nt` tokens (number `off` on of each `stride` numbers of `xs`, `hid` of them):
-## pairs `(2i, 2i + 1)` of each head.
+## The rotary turn of every head of `nt` tokens (number `off` on of each `stride` numbers of `xs`, `hid` of them). The
+## query and key rows of `SvDit.qkv` are permuted so each head's pairs `(2i, 2i + 1)` lie at `(i, i + hd / 2)`; the
+## scores are the same sums, and each half is one loop of plain arithmetic (vector lanes).
 fn SvDit.rope_all(self, xs List[float], nt int, stride int, off int) List[float]
     hd := hid / SV_HEADS
     half := hd / 2
@@ -98,16 +113,33 @@ fn SvDit.rope_part(self, xs List[float], a int, e int, stride int, off int, hd i
     mut out := List[float]()
     out.reserve((e - a) * hid)
     for t in a..e
+        tb := t * half
         for h in 0..SV_HEADS
             at := t * stride + off + h * hd
-            for i in 0..half
-                x0 := xs[at + 2 * i]
-                x1 := xs[at + 2 * i + 1]
-                c := cs[t * half + i]
-                s := sn[t * half + i]
-                out.push(sv_r(sv_r(x0 * c) - sv_r(x1 * s)))
-                out.push(sv_r(sv_r(x1 * c) + sv_r(x0 * s)))
+            bt := at + half
+            out.extend([xs[at + i] * cs[tb + i] - xs[bt + i] * sn[tb + i] for i in 0..half])
+            out.extend([xs[bt + i] * cs[tb + i] + xs[at + i] * sn[tb + i] for i in 0..half])
     out
+
+## Layer `l`'s query-key-value matrix with each query and key head's rows permuted from pairs `(2i, 2i + 1)` to
+## `(i, i + hd / 2)` (`SvDit.rope_all`); the value rows as they are.
+fn sv_qkv_perm(wt SvWeights, name str, hid int) SvMat
+    t := wt.shape(name)
+    rows := t[0]
+    cols := t[1]
+    hd := hid / SV_HEADS
+    half := hd / 2
+    xs := wt.vec(name)
+    sv_pack(xs, rows, cols, |r, c| sv_qkv_src(r, hid, hd, half) * cols + c)
+
+fn sv_qkv_src(r int, hid int, hd int, half int) int
+    if r >= 2 * hid
+        return r
+    j := r % hd
+    base := r - j
+    if j < half
+        return base + 2 * j
+    base + 2 * (j - half) + 1
 
 ## One pass of the estimator: `x` and `prompt` are `nt` frames of `SV_MELS` mels (`[frame][mel]`), `cond` `nt` frames of
 ## `hid`, `style` the speaker vector, `t` the flow time. Gives the velocity, `nt` frames of `SV_MELS`.
@@ -129,6 +161,7 @@ pub fn SvDit.estimate(mut self, x List[float], prompt List[float], cond List[flo
     for l in 0..layers
         p := "{e}.transformer.layers.{l}"
         if l > half
+            ts := time.mono_ns()
             s := skips.pop() else unreachable("skip stack")
             mut cat := List[float]()
             cat.reserve(2 * nt * hid)
@@ -136,10 +169,15 @@ pub fn SvDit.estimate(mut self, x List[float], prompt List[float], cond List[flo
                 cat.extend(h[f * hid..(f + 1) * hid])
                 cat.extend(s[f * hid..(f + 1) * hid])
             h = sv_mm(wt.mat("{p}.skip_in_linear.weight"), wt.vec("{p}.skip_in_linear.bias"), cat, nt)
+            self.tick(0, ts)
+        mut t0 := time.mono_ns()
         a := self.ada_norm("{p}.attention_norm", self.ada("{p}.attention_norm", c), h, nt)
-        qkv := sv_mm(wt.mat("{p}.attention.wqkv.weight"), List[float](), a, nt)
+        t0 = self.tick(1, t0)
+        qkv := sv_mm(self.qkv[l], List[float](), a, nt)
+        t0 = self.tick(2, t0)
         qr := self.rope_all(qkv, nt, 3 * hid, 0)
         kr := self.rope_all(qkv, nt, 3 * hid, hid)
+        t0 = self.tick(3, t0)
         mut o := List[float]()
         if self.att16
             ks, vs := sv_kv_f16(kr, qkv, nt, hid, 3 * hid, 2 * hid)
@@ -147,17 +185,29 @@ pub fn SvDit.estimate(mut self, x List[float], prompt List[float], cond List[flo
         else
             v := [qkv[f * 3 * hid + 2 * hid + c] for f in 0..nt for c in 0..hid]
             o = sv_attend(qr, nt, sv_keys_h(kr, nt, hid, SV_HEADS), sv_values_t(v, nt, hid), nt, hid, SV_HEADS)
+        t0 = self.tick(4, t0)
         h = sv_add(h, sv_mm(wt.mat("{p}.attention.wo.weight"), List[float](), o, nt))
+        t0 = self.tick(5, t0)
         b := self.ada_norm("{p}.ffn_norm", self.ada("{p}.ffn_norm", c), h, nt)
+        t0 = self.tick(1, t0)
         g := sv_mm(wt.mat("{p}.feed_forward.w1.weight"), List[float](), b, nt)
         u := sv_mm(wt.mat("{p}.feed_forward.w3.weight"), List[float](), b, nt)
+        t0 = self.tick(6, t0)
         gu := sv_swiglu(g, u)
+        t0 = self.tick(7, t0)
         h = sv_add(h, sv_mm(wt.mat("{p}.feed_forward.w2.weight"), List[float](), gu, nt))
+        t0 = self.tick(8, t0)
         if l < half
             skips.push(h)
     fin := self.ada_norm("{e}.transformer.norm", self.ada("{e}.transformer.norm", c), h, nt)
     m := sv_silu(sv_mm(wt.mat("{e}.final_mlp.0.weight"), wt.vec("{e}.final_mlp.0.bias"), fin, nt))
     sv_mm(wt.mat("{e}.final_mlp.2.weight"), wt.vec("{e}.final_mlp.2.bias"), m, nt)
+
+## Adds the time since `t0` to part `k` of `tm`; gives the time now.
+fn SvDit.tick(mut self, k int, t0 int) int
+    now := time.mono_ns()
+    tm[k] += now - t0
+    now
 
 ## The length regulator: content features (`ns` tokens of `hid`) to `nf` frames, with the pitch `f0` (one number a
 ## pitch frame, `nf0` frames; empty for none) as coarse bins. Gives `nf` frames of `hid`.
@@ -238,6 +288,9 @@ pub fn SvDit.sample(mut self, z List[float], prompt List[float], np int, cond Li
             d := sv_r(sv_r((1.0 + cfg) * d1[i]) - sv_r(cfg * d0[i]))
             x[i] = sv_r(x[i] + sv_r(dt * d))
         t = sv_r(t + dt)
+        if (env.get("SV_PROF") else "") == "1"
+            parts := ["{SV_DIT_PARTS[k]} {tm[k] / 1000000} ms" for k in 0..tm.len()].join(", ")
+            io.eprint("step {s}: {parts}")
         if s < steps
             for i in 0..np * SV_MELS
                 x[i] = 0.0

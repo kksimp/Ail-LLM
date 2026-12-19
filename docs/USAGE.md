@@ -2302,22 +2302,30 @@ Against PyTorch `float32` on the CPU (10 s source, 10 s reference) with the same
 | vocoder (waveform) | 97 dB | 3.1e-4 |
 
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
-a reference's raw `f32` dumps. `SV_ATT=f16` runs attention with half-precision keys and
-values (AIL's `attend_f16`, about half the attention time; the engine itself runs the
-converter in half precision); `SV_PROF=1` times the vocoder's parts.
+a reference's raw `f32` dumps. The diffusion transformer's attention runs with half-precision
+keys and values (AIL's `attend_f16`, about half the attention time; the engine itself runs the
+converter in half precision on the GPU); `SV_ATT=f32` keeps them in single precision (one
+estimator pass 126 dB instead of 88 dB). `SV_ATT=f16` also runs the content encoder's attention
+in half precision (67-72 dB instead of 111-114 dB, about 2 s less). `SV_PROF=1` times the vocoder's parts and the estimator's parts each step;
+`seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
 
 Speed on 4 x86-64 cores (cloud, 2026-12-19), 10 s source and 10 s reference:
 
-| stage | ail-llm | PyTorch AVX2 only | PyTorch as is (AVX-512) |
-|---|---|---|---|
-| 30 diffusion steps | 331 s (`SV_ATT=f16`) | 172 s | 105 s |
-| vocoder, whole window | 40 s | 35 s | 30 s |
-| pitch, both clips | 7.3 s | 1.0 s | 0.7 s |
-| content, both clips | 10 s | 3.4 s | 1.9 s |
-| speaker vector | 0.8 s | 0.15 s | 0.12 s |
+| stage | ail-llm | before (PR 473) | PyTorch AVX2 only | PyTorch as is (AVX-512) |
+|---|---|---|---|---|
+| 30 diffusion steps | 303 s | 331 s | 172 s | 105 s |
+| vocoder, 96-frame pieces (the worker's) | 52 s | 53 s | | 18.7 s |
+| vocoder, whole window | 37-43 s | 40 s | 35 s | 30-37 s |
+| pitch, both clips | 7.6-8.1 s | 7.3 s | 1.0 s | 0.7 s |
+| content, both clips | 8.5-10 s | 10 s | 3.4 s | 1.9 s |
+| speaker vector | 0.7-0.9 s | 0.8 s | 0.15 s | 0.12 s |
 
-The diffusion transformer's products run at 80-100 GMAC/s (`scores32_f32`); PyTorch with
-AVX2 does an estimator pass in 2.9 s, ail-llm in 5.7 s. Closing that gap is AIL kernel work.
+Products are cut into whole rounds of equal token chunks, one a thread (`sv_plan`): 85 to
+103 GMAC/s on 1,300 tokens (PyTorch AVX2: 115). An estimator pass at 1,722 tokens spends, a layer,
+about 74 ms in attention, 171 ms in products and 45 ms in norms, rotary turns and SwiGLU;
+PyTorch with AVX2 does the whole pass in 2.9 s, ail-llm in 5.0 s. The vocoder's convolutions
+run at 9-70 GMAC/s (narrow stages are slowest). Closing the rest is AIL kernel work
+(single-precision attention, a fused f32 product, cheaper narrow convolutions).
 
 ## Sound tags (`clap`)
 
