@@ -386,6 +386,16 @@ kernel does and gets the same exact integer sums per group. With 4-bit weights t
 are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
 tokens in each float lane (one multiply-add does both) and still be exact.
 
+**MLX directories of other architectures.** A directory whose `model_type` is Qwen 3.5's
+(`qwen3_5`, as `mlx-community/Qwen3.5-4B-MLX-4bit`) runs through the GGUF loader
+(`src/llm/mlxg.ail`): `config.json` becomes the metadata llama.cpp's converter writes, each
+tensor gets its GGUF name, the 4- and 8-bit matrices stay in the mapped file (`FMT_MLX`) and
+the small tensors are read once with the converter's changes (`ssm_a` is `-exp(A_log)`).
+The gated delta net's value heads stay in Hugging Face's order (value head `h` reads key head
+`h / (nv / nk)`, `Gdn.kdiv`), where llama.cpp's converter reorders them; the vision tower is
+not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
+prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
+
 `./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
 token and one layer's parts outside the products, with attention over N positions (default
@@ -1897,6 +1907,7 @@ src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
+src/llm/mlxg.ail       an MLX directory read as a GGUF file (Qwen 3.5): metadata from config.json, GGUF names, matrices in place
 src/llm/gmoe.ail       the mixtures' experts on the GPU (`--gpu-moe exact`): block kernels, folds, a pass's tokens batched
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
