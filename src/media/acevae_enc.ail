@@ -1,0 +1,281 @@
+# The music VAE encoder (the Oobleck encoder): 48 kHz stereo to latents of 64 numbers (the mean) at 25
+# frames a second. conv1 (2 to 128, k 7), five blocks (three residual units at the block's input width,
+# snake, a conv of 2 s taps by stride s = 2, 4, 4, 6, 10 with padding s / 2), snake and conv2 (2048 to 128,
+# k 3; the first 64 channels are the mean). Convs are products of f32 dot products as in the decoder
+# (acevae.ail): a strided conv's keys are k rows side by side that start `st` rows apart.
+#
+# The first `ENC_SEG` blocks run per segment of their output, each segment on its own task from the audio
+# it needs; the rest run over the whole tile with the work split by rows or output channels.
+use llm
+
+pub struct VaeEncBlock
+    pub ru List[VaeRes]
+    pub s VaeSnake
+    ## The strided conv: `oc` heads of `2 s * ic` numbers.
+    pub cv VaeConv
+    pub stride int
+
+pub struct VaeEnc
+    pub c1 VaeConv
+    pub blocks List[VaeEncBlock]
+    pub s VaeSnake
+    ## conv2's first 64 output channels (the mean).
+    pub c2 VaeConv
+
+## The encoder of a VAE GGUF file (tensors `encoder.*`).
+pub fn vae_enc_load(path str) VaeEnc ! Fail
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := llm.read_gguf(d)?
+    strides := [2, 4, 4, 6, 10]
+    dils := [1, 3, 9]
+    mut blocks := List[VaeEncBlock]()
+    for i in 0..5
+        p := "encoder.block.{i}"
+        mut ru := List[VaeRes]()
+        for r in 0..3
+            q := "{p}.res_unit{r + 1}"
+            ru.push(VaeRes(
+                s1: snake_of(d, g, "{q}.snake1")?,
+                c1: conv_of(d, g, "{q}.conv1", true)?,
+                s2: snake_of(d, g, "{q}.snake2")?,
+                c2: conv_of(d, g, "{q}.conv2", true)?,
+                dil: dils[r],
+            ))
+        blocks.push(VaeEncBlock(ru: ru, s: snake_of(d, g, "{p}.snake1")?, cv: conv_of(d, g, "{p}.conv1", true)?, stride: strides[i]))
+    c2 := conv_of(d, g, "encoder.conv2", true)?
+    VaeEnc(
+        c1: conv_of(d, g, "encoder.conv1", true)?,
+        blocks: blocks,
+        s: snake_of(d, g, "encoder.snake1")?,
+        c2: VaeConv(w: c2.w[0..64 * c2.hd], b: c2.b[0..64], oc: 64, hd: c2.hd),
+    )
+
+ENC_SEG := 3
+
+## Pushes row `t` of `x` as f32 bytes, through the snake `s` unless it has no channels; zeros outside 0..nt.
+fn push_seg_any(mut keys List[u8], x Seg, t int, s VaeSnake)
+    if s.a.len() > 0
+        push_seg_row(mut keys, x, t, s)
+        return
+    c := x.c
+    if t < 0 or t >= x.nt
+        for _i in 0..c
+            keys.push_f32_le(0.0)
+        return
+    b := (t - x.lo) * c
+    for i in 0..c
+        keys.push_f32_le(x.data[b + i].to_float())
+
+## Output rows of a conv of `k` taps by stride `st` with `pad` zeros a side over `nt` input rows.
+fn conv_len(nt int, st int, pad int, k int) int
+    (nt + 2 * pad - k) / st + 1
+
+## The input rows outputs `lo..hi` of that conv read, within 0..nt.
+fn conv_need(lo int, hi int, st int, pad int, k int, nt int) (int, int)
+    ((lo * st - pad).max(0), ((hi - 1) * st - pad + k).min(nt))
+
+## Rows `lo..hi` of the conv `cv` (`k` taps, stride `st`, padding `pad`) of the snake `sn` of `x`, pushed to
+## `out`: output o reads input rows `o st - pad` to `o st - pad + k`.
+fn sconv_rows(mut out List[f32], x Seg, cv VaeConv, sn VaeSnake, st int, pad int, k int, lo int, hi int)
+    n := hi - lo
+    r0 := lo * st - pad
+    nr := (n - 1) * st + k
+    mut keys := List[u8]()
+    keys.reserve(nr * x.c * 4)
+    for j in 0..nr
+        push_seg_any(mut keys, x, r0 + j, sn)
+    mut y := List[float]()
+    products(mut y, cv.w, cv.oc, cv.hd, keys, 0, 4 * x.c * st, n)
+    for i in 0..n
+        for o in 0..cv.oc
+            out.push((y[o * n + i] + cv.b[o]).to_f32())
+
+fn sconv_seg(x Seg, cv VaeConv, sn VaeSnake, st int, pad int, k int, lo int, hi int, ck int) Seg
+    mut out := List[f32]()
+    out.reserve((hi - lo) * cv.oc)
+    step := chunk_rows(cv.oc.max(x.c * st), ck)
+    mut t := lo
+    while t < hi
+        e := (t + step).min(hi)
+        sconv_rows(mut out, x, cv, sn, st, pad, k, t, e)
+        t = e
+    Seg(data: out, lo: lo, hi: hi, nt: conv_len(x.nt, st, pad, k), c: cv.oc)
+
+## Rows `a..b` of the output of block `ENC_SEG - 1`, from the audio `au` (`nt` samples, `[t * 2 + c]`).
+fn enc_seg_task(enc VaeEnc, au List[f32], nt int, a int, b int, ck int) List[f32]
+    # Lengths: lens[k] rows into block k (lens[0] is conv1's output, as long as the audio).
+    mut lens := [nt]
+    for k in 0..ENC_SEG
+        s := enc.blocks[k].stride
+        lens.push(conv_len(lens[k], s, (s + 1) / 2, 2 * s))
+    # Ranges backwards, per block from the last: [res3 out, res2 out, res1 out, res1 in, conv out].
+    mut ranges := List[List[(int, int)]]()
+    mut lo := a
+    mut hi := b
+    mut k := ENC_SEG - 1
+    while k >= 0
+        bl := enc.blocks[k]
+        s := bl.stride
+        out := (lo, hi)
+        need := conv_need(lo, hi, s, (s + 1) / 2, 2 * s, lens[k])
+        lo = need.0
+        hi = need.1
+        mut rs := List[(int, int)]()
+        for ri in 0..3
+            u := bl.ru[2 - ri]
+            rs.push((lo, hi))
+            lo = (lo - 3 * u.dil).max(0)
+            hi = (hi + 3 * u.dil).min(lens[k])
+        rs.push((lo, hi))
+        rs.push(out)
+        ranges.push(rs)
+        k -= 1
+    first := conv_need(lo, hi, 1, 3, 7, nt)
+    mut sg := Seg(data: au[first.0 * 2..first.1 * 2], lo: first.0, hi: first.1, nt: nt, c: 2)
+    sg = sconv_seg(sg, enc.c1, VaeSnake(a: [], ib: []), 1, 3, 7, lo, hi, ck)
+    for k2 in 0..ENC_SEG
+        bl := enc.blocks[k2]
+        rs := ranges[ENC_SEG - 1 - k2]
+        for ri in 0..3
+            r := rs[2 - ri]
+            sg = res_seg(sg, bl.ru[ri], r.0, r.1, ck)
+        s := bl.stride
+        sg = sconv_seg(sg, bl.cv, bl.s, s, (s + 1) / 2, 2 * s, rs[4].0, rs[4].1, ck)
+    sg.data
+
+## Key rows `r0..r1` of a conv over `x` (through the snake), as f32 bytes.
+fn act_keys(x Act, sn VaeSnake, r0 int, r1 int) List[u8]
+    mut keys := List[u8]()
+    keys.reserve((r1 - r0) * x.c * 4)
+    for t in r0..r1
+        push_row(mut keys, x, t, sn, true)
+    keys
+
+## Heads `h0..h0 + m` of `cv` over `n` keys `step` bytes apart.
+fn heads_task(keys List[u8], cv VaeConv, h0 int, m int, step int, n int) List[float]
+    mut y := List[float]()
+    y.scores32_f32(cv.w, h0 * cv.hd, m, keys, 0, step, cv.hd, n, 1.0)
+    y
+
+## Output rows `lo..hi` gathered from the head groups' products (`g` heads a group, `n` keys).
+fn heads_gather(ys List[List[float]], cv VaeConv, g int, n int, lo int, hi int) List[f32]
+    mut out := List[f32]()
+    out.reserve((hi - lo).max(0) * cv.oc)
+    for i in lo..hi
+        for o in 0..cv.oc
+            out.push((ys[o / g][(o % g) * n + i] + cv.b[o]).to_f32())
+    out
+
+## The conv `cv` (`k` taps, stride `st`, padding `pad`) of the snake `sn` of all of `x`: the keys built in
+## parallel, then one task per group of output channels, so each weight is read once.
+fn sconv_act(x Act, cv VaeConv, sn VaeSnake, st int, pad int, k int) Act
+    n := conv_len(x.nt, st, pad, k)
+    nr := (n - 1) * st + k
+    kr := ((nr + 15) / 16).max(64)
+    kp := (nr + kr - 1) / kr
+    kparts := [act_keys(x, sn, p * kr - pad, ((p + 1) * kr).min(nr) - pad) par for p in 0..kp]
+    mut keys := List[u8]()
+    keys.reserve(nr * x.c * 4)
+    for p in kparts
+        keys.extend(p)
+    g := ((cv.oc + 15) / 16).max(8).min(1024)
+    ng := (cv.oc + g - 1) / g
+    ys := [heads_task(keys, cv, q * g, g.min(cv.oc - q * g), 4 * x.c * st, n) par for q in 0..ng]
+    rows := task_rows(n, 1)
+    per := (n + rows - 1) / rows
+    parts := [heads_gather(ys, cv, g, n, p * rows, (p * rows + rows).min(n)) par for p in 0..per]
+    Act(parts: parts, nt: n, c: cv.oc, d: 1, nj: rows, per: per)
+
+## Encodes `nt` samples of stereo audio (`[t * 2 + c]`): the latents, time-major, 64 a frame, and their count.
+pub fn vae_encode(enc VaeEnc, au List[f32], nt int) (List[f32], int)
+    show := env.get("AIL_VAE_TIME") != none
+    mut tm := time.mono_ns()
+    mut n := nt
+    for k in 0..ENC_SEG
+        s := enc.blocks[k].stride
+        n = conv_len(n, s, (s + 1) / 2, 2 * s)
+    seg := (env.get("AIL_VAE_ESEG") else "512").to_int() else 512
+    ck := (env.get("AIL_VAE_CHUNK") else "147456").to_int() else 147456
+    per := (n + seg - 1) / seg
+    parts := [enc_seg_task(enc, au, nt, p * seg, (p * seg + seg).min(n), ck) par for p in 0..per]
+    mut x := Act(parts: parts, nt: n, c: enc.blocks[ENC_SEG - 1].cv.oc, d: 1, nj: seg, per: per)
+    if show
+        io.eprint("segments ({per} of {seg}) to {x.c} x {x.nt}: {time.since_ms(tm)} ms")
+        tm = time.mono_ns()
+    for k in ENC_SEG..enc.blocks.len()
+        bl := enc.blocks[k]
+        for u in bl.ru
+            x = res_unit(x, u)
+            if show
+                io.eprint("res {x.c} x {x.nt} dil {u.dil}: {time.since_ms(tm)} ms")
+                tm = time.mono_ns()
+        s := bl.stride
+        x = sconv_act(x, bl.cv, bl.s, s, (s + 1) / 2, 2 * s)
+        if show
+            io.eprint("conv to {x.c} x {x.nt}: {time.since_ms(tm)} ms")
+            tm = time.mono_ns()
+    y := sconv_act(x, enc.c2, enc.s, 1, 1, 3)
+    mut out := List[f32]()
+    out.reserve(y.nt * 64)
+    for t in 0..y.nt
+        p := part_of(y, t)
+        b := base_of(y, t)
+        out.extend(y.parts[p][b..b + 64])
+    if show
+        io.eprint("conv2: {time.since_ms(tm)} ms")
+    (out, y.nt)
+
+## Tiled encode as acestep.cpp's `vae_enc_encode_tiled`: windows of `chunk * 1920` samples that keep
+## `(chunk - 2 overlap) * 1920`, each with `overlap * 1920` samples of context a side, whose frames are cut.
+pub fn vae_encode_tiled(enc VaeEnc, au List[f32], nt int, chunk int, overlap0 int) (List[f32], int)
+    ac := chunk * 1920
+    mut ao := overlap0 * 1920
+    while ac - 2 * ao <= 0 and ao > 0
+        ao /= 2
+    if nt <= ac
+        return vae_encode(enc, au, nt)
+    stride := ac - 2 * ao
+    steps := (nt + stride - 1) / stride
+    mut out := List[f32]()
+    mut nf := 0
+    mut f := 0.0.to_f32()
+    for i in 0..steps
+        cs := i * stride
+        ce := (cs + stride).min(nt)
+        ws := (cs - ao).max(0)
+        we := (ce + ao).min(nt)
+        lat, tt := vae_encode(enc, au[ws * 2..we * 2], we - ws)
+        if i == 0
+            f = tt.to_float().to_f32() / (we - ws).to_float().to_f32()
+        ts := ((cs - ws).to_float().to_f32() * f).to_float().round().to_int()
+        te := ((we - ce).to_float().to_f32() * f).to_float().round().to_int()
+        e := if te > 0 then tt - te else tt
+        if e > ts
+            out.extend(lat[ts * 64..e * 64])
+            nf += e - ts
+    (out, nf)
+
+@test fn sconv_seg_matches_a_plain_strided_conv()
+    # 37 input rows of 3 channels, a conv of 8 taps by stride 4 (padding 2) to 5 channels: outputs 1..8.
+    ic := 3
+    oc := 5
+    nt := 37
+    x := [((i * 11) % 23).to_f32() * 0.0625.to_f32() - 0.5.to_f32() for i in 0..nt * ic]
+    s := VaeSnake(a: [0.75 + j.to_float() * 0.25 for j in 0..ic], ib: [1.25 for _ in 0..ic])
+    cv := VaeConv(
+        w: [((j * 7 + 1) % 19).to_float() * 0.0625 - 0.5 for j in 0..oc * 8 * ic],
+        b: [j.to_float() * 0.1 for j in 0..oc],
+        oc: oc,
+        hd: 8 * ic,
+    )
+    y := sconv_seg(Seg(data: x, lo: 0, hi: nt, nt: nt, c: ic), cv, s, 4, 2, 8, 1, 8, 64)
+    assert(y.nt == 9)
+    for o in 1..8
+        for c in 0..oc
+            mut acc := cv.b[c]
+            for kk in 0..8
+                t := o * 4 - 2 + kk
+                if t >= 0 and t < nt
+                    for i in 0..ic
+                        acc += cv.w[c * 8 * ic + kk * ic + i] * test_snake(x[t * ic + i].to_float(), s, i)
+            assert((y.data[(o - 1) * oc + c].to_float() - acc).abs() < 0.0001)

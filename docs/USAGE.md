@@ -411,6 +411,44 @@ same, phase 1's greedy text the same but one digit, and phase 2's first code dis
 within 0.013 nats (KL); the codes themselves differ, as any two backends' do. It runs on the
 CPU for now.
 
+**The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8]` runs
+acestep.cpp's `ace-synth` text side (`src/media/ace_front.ail`, ported from its MIT sources):
+its byte-level BPE with its own pre-tokenizer (`bpe.h`), the causal text encoder whose last
+hidden states are kept (the file of architecture `acestep-text-enc` in `DIR`, `qwen3-enc.h`),
+the lyric rows of that encoder's table, the condition encoder of the DiT file named by the
+request's `synth_model` (lyric encoder with its 128-position window on alternate layers, timbre
+encoder, text projection, `cond-enc.h`) packed as the DiT takes them, and the FSQ detokenizer of
+the request's `audio_codes` (`fsq-detok.h`). The result is `AceCond`, what the DiT
+(`src/media/ace_dit.ail`) takes; the tokenizer (`fsq-tok.h`, latents to codes for covers) is
+`ace_fsq_tokenize`. The stacks are `enc_qwen3` stacks of `src/llm/enc.ail`. Each stage's
+weights leave memory after it (`fs.drop`), as ace-synth unloads each model.
+
+| option | |
+|---|---|
+| `--act 8` | the 8-bit activation mode: every product's inputs rounded to `i8` a block of 32, as ggml's CPU products round them for Q8_0 weights; about 3 times faster than the exact mode |
+| `--dit FILE`, `--text-encoder FILE` | the files, instead of those in `--models` |
+| `--dump DIR` | `text_hidden.bin`, `lyric_embed.bin`, `enc_hidden.bin`, `detok_output.bin` in acestep.cpp's `--dump` format (`debug.h`), and the token ids in `ids.txt` |
+| `--check DIR` | each stage against acestep.cpp's dumps there: max abs error, cosine, SNR |
+| `--tokenize LATENTS.bin` | the FSQ tokenizer of a latent dump; with `--check`, against its `fsq_codes.bin` |
+| `--reps N` | run the request N times (timing) |
+
+Against acestep.cpp de858d8 on the CPU (cloud x86-64, 4 threads, the 2B turbo Q8_0 DiT file,
+2026-12-19), a 3-minute request (82 caption tokens, 541 lyric tokens, 900 audio codes); errors
+are SNR against an f64 NumPy run of the same dequantized weights:
+
+| stage | ail-llm `--act 8` | ail-llm exact | acestep.cpp | acestep.cpp AVX2 only |
+|---|---|---|---|---|
+| text encoder | **0.48-0.60 s**, 28.0 dB | 1.4-1.9 s, 100.1 dB | 0.51-0.58 s, 28.1 dB | 0.58-0.64 s |
+| condition encoder | **2.7-3.2 s**, 28.6 dB | 7.6-8.1 s, 100.8 dB | 3.0-4.0 s, 28.6 dB | 3.2-3.4 s |
+| detokenizer | **4.6-5.5 s**, 55.3 dB | 15.8-16.0 s, 121.5 dB | 7.5-10.2 s, 46.7 dB | 8.2-9.0 s |
+| peak memory | **1.16-1.39 GB** | 1.11-1.14 GB | 1.54 GB | 1.54 GB |
+
+The token ids are acestep.cpp's and the lyric rows the same bits. The tokenizer of a 10-second
+cover's latents gives the f64 run's 50 codes in the exact mode, 35 in the 8-bit mode and 34 in
+acestep.cpp (a code is six rounded values, so small errors move some). The detokenizer is
+faster because every code of a run shares each product (`ACE_DETOK_RUN` codes), where
+acestep.cpp runs one graph a code.
+
 `--gpu-token q35` runs such a directory's whole token on the GPU through ail-llm's own plan
 (`src/llm/gq35.ail`; also `./run.sh q35 MODEL_DIR PROMPT [N]` and `./run.sh q35bench`): one
 command buffer a token, the 4-bit products by std.gpu.quant's `gemv_u4f` and, for prompt
@@ -1250,6 +1288,30 @@ took 16 s before):
 | TQ2_0 experts | exact | under 0.22 | 12.5 | under 0.22 | 7.0 | |
 | TQ2_0 experts | `--act 8` | 0.22 | 21.8 | 0.22 | 10.4 | |
 
+### Guessing experts a layer early (`AIL_LLM_PF_PROBE`, `AIL_LLM_MOE_PREFETCH`)
+
+Layer T's own router, applied to an earlier layer's input through T's FFN norm, guesses T's
+experts before T runs (src/llm/moepf.ail). Share of the experts T then picked that the guess one
+layer ahead holds in its top `used` / top `2 * used`, decode on 16 varied prompts (cloud x86,
+2026-12-19, 500 to 750 tokens a model; `--no-lookup`):
+
+| model | top used | top 2 used | previous token's picks |
+|---|---|---|---|
+| OLMoE 1B-7B Q4_K_M (64 experts, 8 used) | 0.78 | 0.92 | 0.48 / 0.59 |
+| Granite 3.1 1B-A400M Q4_K_M (32, 8) | 0.86 | 0.97 | 0.45 / 0.64 |
+| gpt-oss-20b MXFP4 (32, 4) | 0.82 | 0.95 | 0.41 / 0.53 |
+| Qwen3-30B-A3B Q4_K_M (128, 8) | 0.84 | 0.96 | 0.41 / 0.51 |
+
+`AIL_LLM_PF_PROBE=1` prints the guesses and picks to stderr; `python3 tools/pf_score.py FILE`
+scores them. `AIL_LLM_MOE_PREFETCH=N` asks the system to start reading the guessed experts of
+the next N layers of a mapped file (`AIL_LLM_MOE_PF_N` experts a layer, default `used`). Neither
+changes a number. On the cloud box with the 18.6 GB Qwen3-30B-A3B and about 6 GB of page cache,
+decode is bound by the disk's bandwidth (about 1.3 GB/s) and the hint gains nothing (decode 2.4
+to 2.7 tok/s either way with 8 experts, 1.8 with 16); with the model resident it costs the
+router twice (OLMoE decode -22%). It stays opt-in. In that over-memory case llama.cpp
+(`--repack 0`, mapped) gives prompt 4.4 / decode 2.2 tok/s against our 4.8 to 6.1 / 2.4 to 2.7.
+Mapping a file larger than memory and swap on Linux needs kksimp/ail PR 2797.
+
 ## State-space models (Mamba and its hybrids)
 
 GGUF files of `mamba`, `mamba2`, `jamba`, `granitehybrid` (Granite 4.0 H) and `falcon-h1` run
@@ -1921,11 +1983,61 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
   repeats only), and the output is that of plain decoding. The `--hello` line says
   `"helper": true` when one was placed.
 
+## The music DiT (`ace-dit`)
+
+`ace-dit` runs the music engine's 2B diffusion transformer, the flow-matching model that
+turns a song's conditions into audio latents (`src/media/ace_dit.ail`), from a Q8_0 GGUF
+file as acestep.cpp reads it (turbo: 8 steps, shift 3; SFT and base: more steps with
+classifier-free guidance). For now its inputs are acestep.cpp's own dumps (`ace-synth
+--dump DIR`): `enc_hidden.bin` (the text and lyric encoder's states), `context.bin` (the
+source latents and mask, 128 channels a frame) and `noise.bin`. It writes each step's
+`dit_stepN_vt.bin` and `dit_stepN_xt.bin` and the result `dit_x0.bin` in the same format,
+so the two compare file by file.
+
+```sh
+./run.sh ace-dit DIT-turbo-Q8_0.gguf dump out                                    # turbo, 8 steps
+./run.sh ace-dit DIT-sft-Q8_0.gguf dump out --steps 50 --shift 1 --guidance 7    # SFT with guidance
+```
+
+| option | what it does |
+|---|---|
+| `--steps N` | sampler steps (8) |
+| `--shift S` | the schedule: `t' = S t / (1 + (S - 1) t)`, `t = 1 - i/N` in single precision (3) |
+| `--guidance G` | over 1, a second pass with the null condition and acestep.cpp's APG guidance (momentum -0.75, norm 2.5, in double) |
+| `--seed N` | noise from Philox4x32-10 and Box-Muller rounded to bf16, as acestep.cpp draws it, in place of `noise.bin` |
+| `--noise-only` | write that noise and stop |
+| `--exact` | activations in single precision (default: 8-bit, as acestep.cpp's Q8_0 products quantize them) |
+
+A step is 24 layers: AdaLN from the timestep, self-attention (rope, 16 query heads over 8
+key heads, every other layer a window of 128 frames either side), cross-attention to the
+encoder states (their keys and values computed once a run), and a SwiGLU MLP. With
+guidance the null condition is one vector repeated, so its cross-attention output is the
+same for every frame and is computed once a layer. `AIL_ACE_PROF=1` prints each step's
+time by stage.
+
+Against a single-precision NumPy forward of the same weights on a 30 s song (turbo, seed
+42) the first step's velocity is within 23.2 dB (acestep.cpp's 25.2 dB) and the result
+within 15.8 dB, the same as acestep.cpp's (diffusion amplifies each step's rounding). SFT
+with guidance 7, 10 steps: first step 31.4 dB (acestep.cpp 31.5), result 15.7 dB (20.1).
+Speed on 4 x86-64 cores (the cloud box; AIL's kernels use AVX2 and VEX VNNI), acestep.cpp's
+DiT at 4 threads built as is (AVX-512) and limited to AVX2:
+
+| run | ail-llm | acestep.cpp | acestep.cpp AVX2 |
+|---|---|---|---|
+| 30 s, turbo, 8 steps | 47-52 s | 62.7 s | 69.3 s |
+| 30 s, SFT, 10 steps, guidance 7 | 101 s | 202.5 s | 169.7 s |
+| 3 min, turbo, 8 steps | 397 s | 487.2 s | 445.4 s |
+
+Attention takes up to 32 tokens of one kv head at once, so each block of keys and values is
+widened once for all their rows (the same numbers as one token at a time).
+
 ## Source separation (`demucs`)
 
 `demucs` splits a song into four stems (drums, bass, other, vocals) with the hybrid
-transformer splitter the music engine uses, read from its safetensors file (half
-precision, read in place; `src/media/demucs.ail`). A 4096-point STFT branch (real and
+transformer splitter the music engine uses, read from its safetensors file: the PyTorch
+package's (half precision, read in place) or the MLX separator's own
+(`~/.cache/demucs-mlx/htdemucs.safetensors`, the same numbers in single precision with
+other names and layouts, turned into the first form on load; `src/media/demucs.ail`). A 4096-point STFT branch (real and
 imaginary parts as channels) and a waveform branch each run four encoder layers, a
 cross-domain transformer (five layers a branch, the middle two attending across) joins
 them, and four decoder layers each give the spectrogram (inverse STFT) and the waveform
@@ -1950,12 +2062,109 @@ a quarter, and the segments are cross-faded with a triangular weight.
 | `--overlap F` | segment overlap (0.25) |
 | `--verbose` | each segment's time on standard error; `DM_PROF=1` times each layer |
 
-The input is a 44.1 kHz WAV file (16, 24 or 32-bit integers or 32/64-bit float; mono is
-taken as two equal channels). The products run in single precision (`scores32_f16`, the
+The input is a WAV file (16, 24 or 32-bit integers or 32/64-bit float; mono is taken as
+two equal channels). Another rate than 44.1 kHz (the engine renders 48 kHz) is resampled to
+44.1 kHz with the windowed-sinc resampler the PyTorch package uses (julius `resample_frac`:
+24 zero crossings, roll-off 0.945); the stems are written at 44.1 kHz, as both reference
+separators write them. On a 48 kHz copy of the 20 s song the stems are within 5.9e-6 of
+PyTorch's (julius-resampled input, SNR 104-131 dB). The MLX separator resamples with the
+Mac's own converter instead, so its stems from 48 kHz input differ by that resampler's error. The products run in single precision (`scores32_f16`, the
 weights' halves widened exactly), norms and the rest in double. Against the PyTorch
 package in `float32` on a synthetic 20 s song (one shift, seed 0) every stem is within
 2.7e-6 (SNR 100-131 dB); each layer's output is within ~1e-6 of PyTorch's.
-Speed on 4 x86-64 cores: 20 s of audio in 24.3 s, PyTorch 9.7 s.
+Speed on 4 x86-64 cores (cloud, 2026-12-19), 20 s of audio, one shift:
+
+| | time |
+|---|---|
+| ail-llm | 16.5 s |
+| PyTorch, AVX2 only (as on the PC) | 10.4-10.6 s |
+| PyTorch as is (AVX-512) | 7.9-8.3 s |
+
+Each product runs through `dm_mm` (src/media/demucs_ops.ail), one kernel call per 128
+positions; each task keeps its own buffers; the residual branches' narrow 1x1 products run
+on rows padded to 16 numbers. The rest of the gap is mostly attention (`softmax_rows` in
+double, about 40% of a transformer layer): with AIL's single-precision attention kernel
+(`attend_f32`, pending in AIL) the same song takes 13.7-14.1 s.
+On the 3 min song: ail-llm 141 s, PyTorch AVX2 only 81 s, as is 64 s.
+
+## Dereverberation (`dereverb`)
+
+`dereverb` takes the room reverberation out of a voice recording with the band-split
+RoFormer the music engine's vocal polish uses, read straight from its half-precision ONNX
+file (`src/media/dereverb.ail`; the protobuf is parsed in AIL, `src/media/small_audio_ops.ail`).
+The graph's own weights and tables are found by walking its nodes: 63 frequency bands of a
+2048-point STFT (hop 512), each mapped to 128 numbers, 16 blocks that each attend across
+time and then across the bands (8 heads of 16, rotary positions, gated output, GELU
+feed-forward), a final norm, and a mask per band that multiplies the input spectrum.
+
+```sh
+./run.sh dereverb MODEL.onnx voice.wav dry.wav
+```
+
+The audio is processed as the engine does (`neural_dereverb`): each channel padded by 4.35 s
+(reflect), cut into 8.7 s pieces every 4.35 s, the pieces cross-faded over 0.87 s and
+averaged. The input must be 44.1 kHz (the model's rate); the output is a 32-bit float WAV.
+`AIL_DR_PROF=1` times each stage of a piece; `AIL_DR_ATT=f32` runs attention in single
+precision throughout (the default keeps keys and values in halves, `attend_f16`).
+
+Against onnxruntime on the same spectrum a piece's network output is at 60 dB SNR (112 dB
+with `AIL_DR_ATT=f32`). End to end against the engine (onnxruntime, NumPy STFT) on a 14.8 s
+reverberant voice, 29 dB SNR, max error 0.0033: onnxruntime itself moves by 26 dB when its
+input STFT changes by one rounding, so this is the model's sensitivity, not a mismatch.
+Speed on 4 x86-64 cores (AVX-512): 14.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in
+dense products and single-precision attention, AIL kernels in progress.
+
+## The music VAE (`ace vae`)
+
+`ace vae decode` turns the music model's latents (64 numbers a frame, 25 frames a second) into
+48 kHz stereo audio with the music engine's audio VAE (an Oobleck autoencoder, read from its GGUF
+file: `decoder.*`, BF16; `src/media/acevae.ail`). conv1 (64 to 2048 channels), five blocks (a snake,
+a transposed conv up by 10, 6, 4, 4 and 2, then three residual units of snake, dilated conv k 7,
+snake and conv k 1), a snake and conv2 (to 2 channels). The weight norm is folded in at load.
+
+```sh
+./run.sh ace vae decode VAE.gguf song.vae song.wav --chunk 256 --overlap 32 --format wav32
+```
+
+| option | what it does |
+|---|---|
+| `--chunk N` | latent frames a window decodes (1024, acestep.cpp's default; the engine passes 256) |
+| `--overlap N` | frames of context a side, decoded and cut (64; the engine passes 32) |
+| `--format wav16\|wav32` | 16-bit WAV normalised as acestep.cpp's (the 99.999th percentile of the absolute values to 1.0, then clipped), or the raw output as 32-bit float (default wav16) |
+
+The input is acestep.cpp's latent file (`neural-codec --encode`, `.vae`: flat `[T, 64]` little-endian
+`f32`), and the windows are acestep.cpp's tiled decode (each keeps `chunk - 2 overlap` frames; a song
+of at most `chunk` frames is one window). `AIL_VAE_TIME=1` prints each layer's time.
+
+Every conv is one call of `scores32_f32` (single-precision fused dots, ~200 GFLOP/s on 4 x86-64
+cores): the weights are the heads, one per output channel in key order, and the keys are K snake'd
+rows side by side, so key `t` starts one row after key `t - 1`. A dilated conv first sorts a block's
+rows by their residue modulo the dilation, so its taps are adjacent rows; a transposed conv by
+stride `s` is `s` two-tap convs (one per output phase). From the third block on, each task takes a
+segment of the output audio and runs the rest of the decoder for it alone (the segment plus the
+convs' reach a side, worked out backwards), so no 128-channel activation of a whole window is held.
+
+Against an f32 reference (numpy, the same tiling) on a 10.24 s window: max abs error 4.0e-6, SNR
+119 dB; acestep.cpp's CPU build is at 3.7e-3 and 61 dB (its conv rounds the activations to half
+precision). One 256-frame window on 4 x86-64 cores (AVX-512 cloud box; AIL uses AVX2): decode
+8.7-10.8 s, peak RSS 1.27 GB; acestep.cpp 17.4-20.3 s, 1.95 GB (as built, and AVX2-only).
+
+`ace vae encode` is the other way: a 48 kHz WAV (16, 24 or 32-bit; mono is doubled) to latents, the
+mean (the first 64 of conv2's 128 channels) as a `.vae` file, tiled as `neural-codec --encode` (windows
+of `chunk * 1920` samples, `overlap * 1920` of context a side; `src/media/acevae_enc.ail`). conv1 (2 to
+128), five blocks (three residual units at the block's input width, snake, a conv of `2 s` taps by stride
+`s` = 2, 4, 4, 6, 10), snake and conv2 (k 3). A strided conv is again one `scores32_f32` call: its keys
+are `2 s` rows side by side that start `s` rows apart. The first three blocks run per segment of the
+third block's output (512 rows, `AIL_VAE_ESEG`), each task from the audio it needs.
+
+```sh
+./run.sh ace vae encode VAE.gguf song.wav song.vae --chunk 256 --overlap 32
+```
+
+On the same box, 10.24 s of audio: encode 10.5 s, 1.42-1.45 GB peak; acestep.cpp 17.5-18.4 s, 1.77 GB
+(as built, and AVX2-only). Against an f32 reference: max abs error 3.9e-5, SNR 105 dB; acestep.cpp's
+latents are at 25 dB (the same f32 reference with the convs' inputs and weights rounded to half
+precision gives the same 25 dB).
 
 ## Layout
 
@@ -2010,8 +2219,10 @@ src/llm/chat.ail       chat templates (the ChatML family)
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
+src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
 src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
+src/llm/media.ail      products for the media models: GGUF weights by name, 8-bit token-batched matmuls
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
