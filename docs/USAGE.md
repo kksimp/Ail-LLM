@@ -2240,6 +2240,7 @@ snake and conv k 1), a snake and conv2 (to 2 channels). The weight norm is folde
 | `--chunk N` | latent frames a window decodes (1024, acestep.cpp's default; the engine passes 256) |
 | `--overlap N` | frames of context a side, decoded and cut (64; the engine passes 32) |
 | `--format wav16\|wav32` | 16-bit WAV normalised as acestep.cpp's (the 99.999th percentile of the absolute values to 1.0, then clipped), or the raw output as 32-bit float (default wav16) |
+| `--gpu` | decode on the system's GPU (Metal on macOS, CUDA or Vulkan elsewhere) through `std.gpu.conv`; see below |
 
 The input is acestep.cpp's latent file (`neural-codec --encode`, `.vae`: flat `[T, 64]` little-endian
 `f32`), and the windows are acestep.cpp's tiled decode (each keeps `chunk - 2 overlap` frames; a song
@@ -2263,6 +2264,17 @@ Against an f32 reference (numpy, the same tiling) on a 10.24 s window: max abs e
 119 dB; acestep.cpp's CPU build is at 3.7e-3 and 61 dB (its conv rounds the activations to half
 precision). One 256-frame window on 4 x86-64 cores (AVX-512 cloud box; AIL uses AVX2): decode
 8.7-10.8 s, peak RSS 1.27 GB; acestep.cpp 17.4-20.3 s, 1.95 GB (as built, and AVX2-only).
+
+With `--gpu` (`src/media/acevae_gpu.ail`) every conv is one job of AIL's `std.gpu.conv` (spec
+std.gpu.66), a windowed f32 product that applies the snake as it reads the activations and adds the bias
+and residual as it writes, so there is no im2col copy and no separate elementwise pass. A transposed conv is
+one job whose heads are its phases. A window runs as one batch of 37 jobs: its activations stay on the
+device from the latents to the audio, each layer a buffer with 32 zero rows a side that every dilation
+reads as its padding. Weights are rounded to f32 once at load. The context is still capped at the reach,
+so a window can be longer than `--chunk` with the same output: windows are at least `AIL_VAE_GPU_CHUNK`
+frames (512; a 512-frame window holds about 1.5 GB of activations). Against the CPU path, on Mesa's
+lavapipe (a CPU Vulkan driver), a 1.6 s window and a 4 s song in 48-frame windows: 114 dB SNR, max abs
+error 5.6e-6.
 
 `ace vae encode` is the other way: a 48 kHz WAV (16, 24 or 32-bit; mono is doubled) to latents, the
 mean (the first 64 of conv2's 128 channels) as a `.vae` file, tiled as `neural-codec --encode` (windows
