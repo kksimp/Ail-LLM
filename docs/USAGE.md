@@ -2259,15 +2259,16 @@ feed-forward), a final norm, and a mask per band that multiplies the input spect
 The audio is processed as the engine does (`neural_dereverb`): each channel padded by 4.35 s
 (reflect), cut into 8.7 s pieces every 4.35 s, the pieces cross-faded over 0.87 s and
 averaged. The input must be 44.1 kHz (the model's rate); the output is a 32-bit float WAV.
-`AIL_DR_PROF=1` times each stage of a piece; `AIL_DR_ATT=f32` runs attention in single
-precision throughout (the default keeps keys and values in halves, `attend_f16`).
+`AIL_DR_PROF=1` times each stage of a piece. Attention runs in single precision throughout
+(`attend_f32`, keys and values read in place): each sequence's rotary queries, keys and values
+are gathered once for its 8 heads.
 
-Against onnxruntime on the same spectrum a piece's network output is at 60 dB SNR (112 dB
-with `AIL_DR_ATT=f32`). End to end against the engine (onnxruntime, NumPy STFT) on a 14.8 s
-reverberant voice, 29 dB SNR, max error 0.0033: onnxruntime itself moves by 26 dB when its
-input STFT changes by one rounding, so this is the model's sensitivity, not a mismatch.
-Speed on 4 x86-64 cores (AVX-512): 14.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in
-dense products and single-precision attention, AIL kernels in progress.
+Against onnxruntime on the same spectrum a piece's network output is at 113 dB SNR. End to
+end against the engine (onnxruntime, NumPy STFT) on a 14.8 s reverberant voice, 29 dB SNR,
+max error 0.0033: onnxruntime itself moves by 26 dB when its input STFT changes by one
+rounding, so this is the model's sensitivity, not a mismatch. Speed on 4 x86-64 cores
+(AVX-512): 10.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in the dense products (about
+half the time) and the attention kernel at 16 numbers a head.
 
 
 ## Voice conversion (`seedvc`)
