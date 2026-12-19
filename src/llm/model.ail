@@ -235,6 +235,11 @@ pub struct Model
     ## `fs.drop` may let go and the file gives back; false for a copy in
     ## memory (`widen_gguf`, `pad_groups`), which a drop would zero.
     d_map bool = false
+    ## MoE layers past the current one whose likely experts decode asks the
+    ## system to read ahead (`moe_prefetch`, moepf.ail); 0 off.
+    moe_pf int = 0
+    ## Whether decode prints its expert guesses and picks (moepf.ail).
+    pf_probe bool = false
     bf List[float]
     layers List[Layer]
     embed QLin
@@ -279,6 +284,9 @@ pub struct Model
     ## The hidden states an EAGLE-3 helper reads (eagle3.ail), kept as the
     ## tokens go through; no layers for none.
     pub taps ref Taps
+    ## The file's multi-token prediction blocks (mtp.ail; `--helper mtp`),
+    ## loaded but not run by the main pass; empty for none.
+    pub mtp List[MtpBlock] = []
     ## The head on the GPU (`use_gpu_head`, `--gpu-head`), else `none`.
     pub ghead GHead?
     ## The head on the GPU through AIL's own kernels (`use_gpu_head`, `--gpu-head
@@ -439,6 +447,9 @@ pub struct Cache
     ## States kept across passes at fewer positions, further apart the further
     ## back (`ssm_mark`).
     ss_marks List[SsmSnap] = []
+    ## The bytes `ss_marks` may hold (`ssm_mark_count`): -1 for
+    ## `ssm_mark_mb`, 0 for no marks (`ssm_no_marks`).
+    ss_cap int = -1
     ## RWKV's recurrent state (rwkv.ail) after each of the last few
     ## positions: `rwkv[i]` after `rwkv_at + i` tokens; empty otherwise.
     rwkv List[ref RwkvState] = []
@@ -476,6 +487,7 @@ pub fn new_cache(m Model) Cache
         q6f: m.q6_fast,
         sb: q6sb_model(m),
         ss: ssm_states(m),
+        ss_cap: ssm_mark_cap(m),
         conv: conv_lists(m),
         conv_w: conv_row(m),
         gdn: gdn_states(m),
@@ -847,7 +859,14 @@ pub fn load(dir str) Model ! Fail
 ## IQ3_S and IQ1_M matrices then widen to Q6_K (`load_gguf`), faster there
 ## than AIL's in-place kernels.
 pub fn load_for(dir str, act8 bool) Model ! Fail
-    if is_gguf(dir)
+    m := load_model(dir, act8)?
+    # The collector's settings for this model (pfglue.ail).
+    gc_policy(m)
+    m
+
+fn load_model(dir str, act8 bool) Model ! Fail
+    # An MLX directory of an architecture the GGUF loader runs (mlxg.ail).
+    if is_gguf(dir) or is_mlx_gguf(dir)
         return load_gguf(dir, act8)
     cfg := read_config(dir)?
     if cfg.bits != 4 and cfg.bits != 8
@@ -1044,13 +1063,18 @@ fn fold_name(m Model, q QLin) str
         return "in the kernel (bf16 scales copied to half precision)"
     "in AIL (bf16 scales)"
 
-## Whether any dense Q6_K product of `m` takes one activation scale a
-## super-block (`q6sb`): the 8-bit mode's numbers then differ from those
+## Whether any dense Q6_K or Q3_K product of `m` takes one activation scale a
+## super-block (`q6sb`, `q3sb`): the 8-bit mode's numbers then differ from those
 ## before it, so a prefix file records it.
 pub fn q6sb_model(m Model) bool
-    if q6sb(m.head)
+    if q6sb(m.head) or q3sb(m.head)
         return true
-    m.layers.any(|l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down].any(|q| q6sb(q)))
+    if m.layers.any(|l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down].any(|q| q6sb(q) or q3sb(q)))
+        return true
+    if m.layers.any(|l| if s := l.ssm then [s.inp, s.xproj, s.dt, s.out].any(|q| q6sb(q) or q3sb(q)) else false)
+        return true
+    r := m.rwkv else return false
+    r.layers.any(|l| [l.r, l.k, l.v, l.o, l.gate, l.c_k, l.c_v, l.c_r, l.f_gate, l.f_up, l.f_down].any(|q| q6sb(q) or q3sb(q)))
 
 ## Turns the 8-bit activation mode (`--act 8`, `QLin.act8`) on or off for
 ## every 4-bit layer of `m`.
@@ -1060,42 +1084,11 @@ pub fn set_act8(mut m Model, on bool)
     m.cfg.act8 = on
     m.cfg.att32_from = att32_from(on, m.cfg.hd)
     for i in 0..m.layers.len()
-        m.layers[i].q.act8 = on
-        m.layers[i].k.act8 = on
-        m.layers[i].v.act8 = on
-        m.layers[i].o.act8 = on
-        m.layers[i].gate.act8 = on
-        m.layers[i].up.act8 = on
-        m.layers[i].down.act8 = on
-        sb := on and q6sb_on()
-        m.layers[i].q.sb = sb
-        m.layers[i].k.sb = sb
-        m.layers[i].v.sb = sb
-        m.layers[i].o.sb = sb
-        m.layers[i].gate.sb = sb
-        m.layers[i].up.sb = sb
-        m.layers[i].down.sb = sb
-        if mo := m.layers[i].moe
-            m.layers[i].moe = moe_set_act8(mo, on)
-        if s0 := m.layers[i].ssm
-            mut s := s0
-            s.inp.act8 = on
-            s.xproj.act8 = on
-            s.dt.act8 = on
-            s.out.act8 = on
-            s.f32 = s.v2 and not s.heads and ssm_f32_mode(on)
-            m.layers[i].ssm = s
-        m.layers[i].att_gate = [act8_of(q, on) for q in m.layers[i].att_gate]
-        if g := m.layers[i].gdn
-            m.layers[i].gdn = gdn_set_act8(g, on)
-        if a0 := m.layers[i].mla
-            mut a := a0
-            a.q = [act8_of(q, on) for q in a0.q]
-            a.kv_a.act8 = on
-            a.kv_b.act8 = on
-            a.k_b = [act8_of(q, on) for q in a0.k_b]
-            a.v_b = [act8_of(q, on) for q in a0.v_b]
-            m.layers[i].mla = a
+        layer_act8(mut m.layers[i], on)
+    # The multi-token prediction blocks (mtp.ail) run in the same mode.
+    for j in 0..m.mtp.len()
+        layer_act8(mut m.mtp[j].layer, on)
+        m.mtp[j].eh.act8 = on
     m.head.act8 = on
     m.head.sb = on and q6sb_on()
     rwkv_set_act8(mut m, on)
@@ -1119,6 +1112,50 @@ pub fn set_act8(mut m Model, on bool)
             g.layers[i].inp_gate.act8 = on
             g.layers[i].proj.act8 = on
         m.g3n = g
+
+## `set_act8` of one layer's products.
+fn layer_act8(mut l Layer, on bool)
+    l.q.act8 = on
+    l.k.act8 = on
+    l.v.act8 = on
+    l.o.act8 = on
+    l.gate.act8 = on
+    l.up.act8 = on
+    l.down.act8 = on
+    sb := on and q6sb_on()
+    l.q.sb = sb
+    l.k.sb = sb
+    l.v.sb = sb
+    l.o.sb = sb
+    l.gate.sb = sb
+    l.up.sb = sb
+    l.down.sb = sb
+    if mo := l.moe
+        l.moe = moe_set_act8(mo, on)
+    if s0 := l.ssm
+        mut s := s0
+        s.inp.act8 = on
+        s.xproj.act8 = on
+        s.dt.act8 = on
+        s.out.act8 = on
+        s.inp.sb = sb
+        s.xproj.sb = sb
+        s.dt.sb = sb
+        s.out.sb = sb
+        s.f32 = s.v2 and not s.heads and ssm_f32_mode(on)
+        s.fexp = not s.v2 and ssm_fexp_mode(on)
+        l.ssm = s
+    l.att_gate = [act8_of(q, on) for q in l.att_gate]
+    if g := l.gdn
+        l.gdn = gdn_set_act8(g, on)
+    if a0 := l.mla
+        mut a := a0
+        a.q = [act8_of(q, on) for q in a0.q]
+        a.kv_a.act8 = on
+        a.kv_b.act8 = on
+        a.k_b = [act8_of(q, on) for q in a0.k_b]
+        a.v_b = [act8_of(q, on) for q in a0.v_b]
+        l.mla = a
 
 ## How `--act 16` runs its products (the same numbers either way):
 ## `AIL_LLM_ACT16=kernel` through `rows_u4i8` with a zero third plane (1),
@@ -1185,7 +1222,8 @@ pub fn set_act16(mut m Model, mode int)
     m.head.act16 = mode
 
 ## The rows a task of every product's parallel loop takes (`QLin.tasks`: 0
-## for `ROWS_STEP`, -1 for one run a worker). Only the time changes.
+## for `ROWS_STEP`, -1 for one run a worker, two from `RUNS2_THREADS`
+## threads). Only the time changes.
 pub fn set_tasks(mut m Model, rows int)
     for i in 0..m.layers.len()
         m.layers[i].q.tasks = rows
@@ -1405,7 +1443,7 @@ fn mlp_part(m Model, l Layer, p Packed, xs List[float], r0 int, r1 int) MlpPart
 ## is computed by the same expression as there, so the bits are the same.
 fn mlp_fused(m Model, l Layer, h2 List[float]) List[float]
     if l.gate.fmt != FMT_MLX
-        return gmlp(m.d, m.bf, l.gate, l.up, l.down, h2, m.cfg.act == ACT_GELU_TANH)
+        return gmlp(m.d, m.bf, l.gate, l.up, l.down, h2, m.cfg.act == ACT_GELU_TANH, m.cfg.act8)
     g0 := l.gate
     dn := l.down
     xs := group_sums(h2, g0.group)
@@ -1506,11 +1544,20 @@ fn layer_norm(x List[float], w List[float], b List[float], eps float) List[float
     for v in x
         ss += (v - mean) * (v - mean)
     k := 1.0 / (ss / n.to_float() + eps).sqrt()
-    [
-        (x[i] - mean) * k * (if w.is_empty() then 1.0 else w[i])
-            + (if b.is_empty() then 0.0 else b[i])
-        for i in 0..n
-    ]
+    # One loop for each case, the same operations: a test inside the loop
+    # kept it scalar.
+    # (An `if` giving `w` itself would copy it.)
+    if w.is_empty() and b.is_empty()
+        return ln_out(x, mean, k, [1.0 for _i in 0..n], [0.0 for _i in 0..n])
+    if w.is_empty()
+        return ln_out(x, mean, k, [1.0 for _i in 0..n], b)
+    if b.is_empty()
+        return ln_out(x, mean, k, w, [0.0 for _i in 0..n])
+    ln_out(x, mean, k, w, b)
+
+## `(x[i] - mean) * k * w[i] + b[i]` of each element, in lanes.
+fn ln_out(x List[float], mean float, k float, w List[float], b List[float]) List[float]
+    [(x[i] - mean) * k * w[i] + b[i] for i in 0..x.len()]
 
 ## `x` through the model's kind of norm (`Config.norm_ln`) with weight `w`
 ## and bias `b`.
@@ -1640,9 +1687,11 @@ pub fn arch_glue(m Model) bool
     # cloud x86, same bits: the Q8_0 file 20% faster than in the passes, the
     # Q4_K_M file (Q5_0 MLPs) 30% faster with AIL's Q5_0 lanes (once 8%
     # slower, before them).
-    f := m.layers[0].gate.fmt
-    arch_tm(m, true)
-        and (f == FMT_Q4_K or f == FMT_Q5_K or f == FMT_Q6_K or f == FMT_Q8_0 or f == FMT_Q5_0)
+    # Gate's format, or up's in a plain MLP (GPT-2).
+    f := if m.layers[0].gated then m.layers[0].gate.fmt else m.layers[0].up.fmt
+    (glue_wide(m) or not glue_ln_kind(m))
+        and arch_tm(m, true)
+        and (f == FMT_Q4_K or f == FMT_Q5_K or f == FMT_Q6_K or f == FMT_Q8_0 or f == FMT_Q5_0 or f == FMT_TQ2_0)
         and not step_only(m)
         and m.g4 == none
         and m.g3n == none
@@ -1650,6 +1699,20 @@ pub fn arch_glue(m Model) bool
         and m.grec == none
         and not m.q6_fast
         and m.dlay == none
+
+## LayerNorms, plain MLPs, learned positions or an embedding norm: what the
+## token-major path takes since 2026-12-18 (`glue_rms_part`, `glue_ffn_part`).
+fn glue_ln_kind(m Model) bool
+    m.cfg.norm_ln
+        or not m.pos.is_empty()
+        or not m.embd_norm.is_empty()
+        or m.layers.any(|ly| not ly.gated)
+
+## Models wide enough for the token-major path to pay with `glue_ln_kind`:
+## StarCoder2 3B (3072) 6% faster at 1 and 4 threads, GPT-2 (768) 5% slower
+## (its small products go faster in the passes' row tasks; cloud x86).
+fn glue_wide(m Model) bool
+    m.cfg.dim >= 2048
 
 ## `arch_blocks`, with what `arch_glue` adds allowed where `tm`.
 fn arch_tm(m Model, tm bool) bool
@@ -1668,15 +1731,15 @@ fn arch_tm(m Model, tm bool) bool
         and (tm or l.qn.is_empty())
         and (tm or l.post1.is_empty())
         and (tm or m.inv_swa.is_empty())
-        and not m.layers.any(|ly| has_moe(ly) or has_mla(ly) or is_rec(ly) or ly.qgate or has_vheads(ly) or ly.up.rows != c.ffn or has_sub(ly) or ly.loop_norm or not ly.xielu.is_empty() or has_ssm(ly))
-        and not c.norm_ln
+        and not m.layers.any(|ly| has_moe(ly) or has_mla(ly) or is_rec(ly) or ly.qgate or has_vheads(ly) or ly.up.rows != c.ffn or (not tm and has_sub(ly)) or ly.loop_norm or not ly.xielu.is_empty() or has_ssm(ly))
+        and (tm or not c.norm_ln)
         and not c.parallel
         and c.alibi == 0.0
         and c.clamp_kqv == 0.0
         and c.norm_groups <= 1
-        and m.pos.is_empty()
-        and m.embd_norm.is_empty()
-        and m.layers.all(|ly| ly.gated and ly.att_gate.is_empty())
+        and (tm or m.pos.is_empty())
+        and (tm or m.embd_norm.is_empty())
+        and m.layers.all(|ly| (tm or ly.gated) and ly.att_gate.is_empty())
         and not has_dq_cpu(m)
 
 ## How one layer's attention weighs its keys: the scores are `scale` times
@@ -2135,9 +2198,12 @@ fn gelu_into(mut ys List[float], u List[float], a int)
         ys[i] = 0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh())
 
 ## `act_mul`'s GeGLU of `g` and `u`'s first `n` numbers (`geglu_into`).
-fn geglu_n(g List[float], u List[float], n int) List[float]
+fn geglu_n(g List[float], u List[float], n int, fast bool) List[float]
     mut ys := [0.0 for _i in 0..n]
-    geglu_into(mut ys, g, u, 0)
+    if fast
+        geglu_fast_into(mut ys, g, u, 0)
+    else
+        geglu_into(mut ys, g, u, 0)
     ys
 
 ## `ys[i] = gelu_tanh(g[a + i]) * u[a + i]`, in lanes like `gelu_into`.
@@ -2157,6 +2223,12 @@ fn gelu_fast_into(mut ys List[float], u List[float], a int)
     for i in 0..ys.len()
         x := u[a + i]
         ys[i] = x / (1.0 + (GELU_K2 * (x + 0.044715 * x * x * x)).exp())
+
+## `gelu_fast_into` of `y` in place.
+fn gelu_fast_in(mut y List[float])
+    for i in 0..y.len()
+        x := y[i]
+        y[i] = x / (1.0 + (GELU_K2 * (x + 0.044715 * x * x * x)).exp())
 
 ## `geglu_into` in the 8-bit mode's exponential form (`GELU_K2`).
 fn geglu_fast_into(mut ys List[float], g List[float], u List[float], a int)
@@ -2289,13 +2361,22 @@ fn post_norm_in(m Model, mut o List[float], w List[float])
     if rs != 1.0
         o = [v * rs for v in o]
 
-## `post_norm_in` of each token's list (`post_norm` of each copied it, even
-## with nothing to do).
+## `post_norm_in` of each token's list, a token a task (`post_norm` of each
+## copied it, even with nothing to do).
 fn post_norms(m Model, mut ys List[List[float]], w List[float])
     if w.is_empty() and m.cfg.residual_scale == 1.0
         return
-    for t in 0..ys.len()
-        post_norm_in(m, mut ys[t], w)
+    ys = [post_norm_of(m, ys[t], w) par for t in 0..ys.len()]
+
+## `post_norm_in` as a new list (`post_norms`' tasks).
+fn post_norm_of(m Model, o List[float], w List[float]) List[float]
+    rs := m.cfg.residual_scale
+    if w.is_empty()
+        return [v * rs for v in o]
+    n := rms(o[..m.cfg.dim], w, m.cfg.eps)
+    if rs == 1.0
+        return n
+    [v * rs for v in n]
 
 ## `pre_norm` of each token of a pass, each on its task (the numbers of one
 ## by one).
@@ -2567,9 +2648,16 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
     if r := m.grec
         grec_pass(r, [c], [0]) else err
             unreachable("--gpu-layers: {err.msg}")
+    probe := m.pf_probe
+    if probe
+        pf_step(pos)
     for li in 0..m.cfg.n_layers
         l := m.layers[li]
         tap_put(m, li, pos, x)
+        if probe
+            pf_guess(m, li, x)
+        if m.moe_pf > 0
+            moe_prefetch(m, li, x, m.moe_pf)
         if s := l.ssm
             x = ssm_layer(m, l, s, x, mut c, li, pos, cs, sn)
             continue
@@ -2673,10 +2761,10 @@ fn layer_fwd_multi(
     mut qs := qkv.pop() else []
     mut qgs := List[List[float]]()
     if l.qgate
-        for j in 0..nt
-            q1, g1 := split_qgate(qs[j], cfg.n_heads, cfg.hd)
-            qs[j] = q1
-            qgs.push(g1)
+        # Each half of `split_qgate` a token on the pool, gates first (a
+        # tuple's parts taken out would be copies).
+        qgs = [qgate_half(qs[j], cfg.n_heads, cfg.hd, 1) par for j in 0..nt]
+        qs = [qgate_half(qs[j], cfg.n_heads, cfg.hd, 0) par for j in 0..nt]
     # The positions each token attends to: its own and those before it, or
     # every position of its stream's pass where the model is not causal
     # (`Config.noncausal`, one stream from position 0: `diffuse.ail`).
@@ -2688,8 +2776,12 @@ fn layer_fwd_multi(
     # pool (a wide pass has many: `pass_max`).
     # Queries and keys in loops of their own: taking each out of a tuple
     # would copy it.
-    qs = [q_token(m, l, qs[j], at[j], cs[j], sn[j]) par for j in 0..nt]
-    ks = [k_token(m, l, ks[j], at[j], cs[j], sn[j]) par for j in 0..nt]
+    # None where the layer neither norms nor rotates them (GPT-2): the loop
+    # copied every token's list for nothing.
+    if not qk_idle(m, l, l.qn, true)
+        qs = [q_token(m, l, qs[j], at[j], cs[j], sn[j]) par for j in 0..nt]
+    if not qk_idle(m, l, l.kn, false)
+        ks = [k_token(m, l, ks[j], at[j], cs[j], sn[j]) par for j in 0..nt]
     t = lap(mut ns, ST_ROPE, t)
     # Each stream's tokens at once: a half-precision block is built once for
     # the positions it takes (`kv_push_all`), the same blocks.
@@ -2761,14 +2853,23 @@ fn layer_fwd_multi(
         ]
     t = lap(mut ns, ST_ATT, t)
     if l.qgate
-        atts = [apply_qgate(atts[j], qgs[j]) for j in 0..nt]
+        atts = [apply_qgate(atts[j], qgs[j]) par for j in 0..nt]
     # Each token's heads made the output projection's input in place: no copy
     # where there is nothing to do (`att_out_in`, `sub_norm_in`), and no
     # binding of `hs` or a slice of it (a copy) for the gate.
+    # Latent heads through `attn_v_b` once for all the tokens (`att_out_k`,
+    # the same numbers), not a token at a time on this thread.
+    vb := nt > 1 and mla_vb(l)
+    if vb
+        atts = att_out_k(m, l, atts)
     for j in 0..nt
-        att_out_in(m, l, mut atts[j])
+        if not vb
+            att_out_in(m, l, mut atts[j])
         sub_norm_in(m, mut atts[j], l.sub1)
-    mut om := if l.att_gate.is_empty() then matvecs_k_ns(m.d, [l.o], m.bf, atts, mut ns) else if b
+    # The residual add in the tasks that copy the product out where it
+    # takes no norm (`res_post_ok`, GPT-2).
+    fo := not cfg.parallel and l.att_gate.is_empty() and res_post_ok(m, l.o, l.post1)
+    mut om := if fo then [matvec_k_post(m.d, l.o, m.bf, atts, POST_RES, xs, b, mut ns)] else if l.att_gate.is_empty() then matvecs_k_ns(m.d, [l.o], m.bf, atts, mut ns) else if b
         == 0 then matvecs_k_ns(m.d, [l.o], m.bf, att_gated_k(m, l, hs, atts), mut ns) else matvecs_k_ns(
             m.d,
             [l.o],
@@ -2784,7 +2885,7 @@ fn layer_fwd_multi(
             post_norm_in(m, mut os[j], l.post1)
         # As `layer_fwd`: attention and MLP both from the layer's input.
         ph := if l.ln2.is_empty() and b == 0 then hs else if l.ln2.is_empty() then hs[b..] else [
-            pre_norm(m, xs[b + j], l.ln2, l.ln2b)
+            pre_norm(m, xs[b + j], l.ln2, l.ln2b) par
             for j in 0..nt
         ]
         # A mixture layer's experts (Cohere 2 MoE), else the dense MLP.
@@ -2796,17 +2897,27 @@ fn layer_fwd_multi(
                 xs[b..],
                 mut ns,
             ) else mlp_split(m, l, ph, mut ns)
-        pd := [post_norm(m, y, l.post2) for y in pm]
+        # Token by token on the pool (on this thread the workers waited).
+        pout := [par_res(m, xs[b + j], os[j], pm[j], l.post2) par for j in 0..nt]
         t = clock(ns)
-        pout := [[xs[b + j][i] + (os[j][i] + pd[j][i]) for i in 0..cfg.dim] for j in 0..nt]
         t = lap(mut ns, ST_RES, t)
         return pout
     # The residual adds into `os` and the MLP's result, as `layer_fwd` does,
     # each after its `post_norm` (and residual scale) on the pool.
-    os = [res_add_post(m, xs[b + j], os[j], l.post1) par for j in 0..nt]
+    if not fo
+        os = [res_add_post(m, xs[b + j], os[j], l.post1) par for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
     h2 := [pre_norm(m, os[j], l.ln2, l.ln2b) par for j in 0..nt]
     t = lap(mut ns, ST_NORM, t)
+    if gelu8_post(m, l, nt) and res_post_ok(m, l.down, l.post2)
+        # `mlp_split`'s GELU path with the residual add in down's tasks.
+        if gmlp_gelu_ok(l.up, l.down, nt)
+            t = clock(ns)
+            y := gmlp_gelu_runs(m.d, l.up, l.down, m.bf, h2, POST_RES, os)
+            t = lap(mut ns, ST_PROD, t)
+            return y
+        pt := matvec_k_post(m.d, l.up, m.bf, h2, POST_GELU8, List[List[float]](), 0, mut ns)
+        return matvec_k_post(m.d, l.down, m.bf, pt, POST_RES, os, 0, mut ns)
     mut dn := if b == 0 then mlp_tokens(m, l, h2, xs, mut ns) else mlp_tokens(
         m,
         l,
@@ -2820,6 +2931,11 @@ fn layer_fwd_multi(
     dn = [res_add_post(m, os[j], dn[j], l.post2) par for j in 0..nt]
     t = lap(mut ns, ST_RES, t)
     dn
+
+## A parallel layer's output for one token: `x[i] + (o[i] + post_norm(y)[i])`.
+fn par_res(m Model, x List[float], o List[float], y List[float], w List[float]) List[float]
+    pd := post_norm(m, y, w)
+    [x[i] + (o[i] + pd[i]) for i in 0..m.cfg.dim]
 
 ## `y` cut to `dim` numbers with `x` added: `x[i] + y[i]`, as the residual
 ## loops of `layer_fwd_multi` add them.
@@ -2839,11 +2955,47 @@ fn res_add_post(m Model, x List[float], y0 List[float], w List[float]) List[floa
         y[i] = x[i] + y[i]
     y
 
+## `res_add_post` of `y0` and the `pre_norm` of that sum by `w` and `b`, as
+## the list `[sum, normed]`.
+fn res_norm(m Model, x List[float], y0 List[float], p List[float], w List[float], b List[float]) List[List[float]]
+    o := res_add_post(m, x, y0, p)
+    h := pre_norm(m, o, w, b)
+    [o, h]
+
+## True where `mlp_split` takes up's GELU in `gk_out_p`'s tasks
+## (`POST_GELU8`): a plain MLP with no sub-norm, `nt` tokens a task each, the
+## 8-bit mode's GELU.
+fn gelu8_post(m Model, l Layer, nt int) bool
+    not l.gated
+        and not has_moe(l)
+        and l.sub2.is_empty()
+        and nt >= ACT_PARTS
+        and m.cfg.act8
+        and l.xielu.is_empty()
+        and m.cfg.act_plain != PLAIN_RELU_SQR
+
+## True where the residual add after the product `o` (`post` the norm after
+## it) is `res_in` in `gk_out_p`'s tasks (`POST_RES`): no norm, no scale, `o`'s
+## rows the model's width.
+fn res_post_ok(m Model, o QLin, post List[float]) bool
+    post.is_empty() and m.cfg.residual_scale == 1.0 and o.rows == m.cfg.dim
+
 ## The MLP of a pass's tokens as `layer_fwd` runs it for one: gate and up,
 ## each token's results copied out (`matvecs_k`), SwiGLU, then down.
 fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List[float]]
     cfg := m.cfg
     nt := h2.len()
+    if gelu8_post(m, l, nt) and gmlp_gelu_ok(l.up, l.down, nt)
+        t := clock(ns)
+        y := gmlp_gelu_runs(m.d, l.up, l.down, m.bf, h2, POST_NONE, List[List[float]]())
+        _t2 := lap(mut ns, ST_PROD, t)
+        return y
+    if gelu8_post(m, l, nt)
+        # GELU in the task that copies each token's list out of up's product
+        # (`POST_GELU8`): a loop of its own was another region of small tasks.
+        pt := matvec_k_post(m.d, l.up, m.bf, h2, POST_GELU8, List[List[float]](), 0, mut ns)
+        mut dn := matvecs_k_ns(m.d, [l.down], m.bf, pt, mut ns)
+        return dn.pop() else []
     if not l.gated
         us := matvecs_k_ns(m.d, [l.up], m.bf, h2, mut ns)[0]
         t0 := clock(ns)
@@ -2851,6 +3003,10 @@ fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List
             # A token a task: no parts to join.
             pt := [act_plain(cfg, l, us[j], 0, l.up.rows) par for j in 0..nt]
             _t2 := lap(mut ns, ST_ACT, t0)
+            if l.sub2.is_empty()
+                # As they are: the comprehension below copied every token's
+                # list on this thread while the workers waited (GPT-2).
+                return matvecs_k_ns(m.d, [l.down], m.bf, pt, mut ns)[0]
             return matvecs_k_ns(
                 m.d,
                 [l.down],
@@ -2870,6 +3026,8 @@ fn mlp_split(m Model, l Layer, h2 List[List[float]], mut ns List[int]) List[List
         ]
         pa := [ps[j * ACT_PARTS..(j + 1) * ACT_PARTS].flatten() for j in 0..nt]
         _t1 := lap(mut ns, ST_ACT, t0)
+        if l.sub2.is_empty()
+            return matvecs_k_ns(m.d, [l.down], m.bf, pa, mut ns)[0]
         return matvecs_k_ns(m.d, [l.down], m.bf, [sub_norm(m, a, l.sub2) for a in pa], mut ns)[0]
     mut gu := matvecs_k_ns(m.d, [l.gate, l.up], m.bf, h2, mut ns)
     mut t := clock(ns)
@@ -2965,6 +3123,11 @@ fn q_token(m Model, l Layer, q0 List[float], pos int, cs List[float], sn List[fl
     qk_ready(m, l, mut q, m.cfg.n_heads, l.qn, l.qnb, lc, ls)
     l4_temp(m.cfg, l, mut q, pos)
     q
+
+## True where `q_token` (`queries`) or `k_token` of layer `l` gives its list
+## back as it is: no norm `nw`, no rotation or reordering, no temperature.
+fn qk_idle(m Model, l Layer, nw List[float], queries bool) bool
+    nw.is_empty() and not l.rope and not m.cfg.rope_perm and not (queries and m.cfg.attn_temp)
 
 ## A token's keys normed and rotated, as `q_token` its queries.
 fn k_token(m Model, l Layer, k0 List[float], pos int, cs List[float], sn List[float]) List[float]

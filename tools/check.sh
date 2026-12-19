@@ -37,7 +37,7 @@ margin16="${F16_MARGIN:-0.05}"
 py=python3
 if ! $py -c 'import numpy, tokenizers, gguf' 2>/dev/null; then
     [ -d .venv-ref ] || python3 -m venv .venv-ref
-    .venv-ref/bin/pip -q install numpy tokenizers gguf
+    .venv-ref/bin/pip -q install numpy "tokenizers<1" gguf
     py=.venv-ref/bin/python
 fi
 # Whether the first differing token is one where the reference's top two logits are closer

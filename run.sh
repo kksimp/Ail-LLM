@@ -4,6 +4,7 @@
 #   ./run.sh build                         build only
 #   ./run.sh MODEL_DIR "prompt" [options]  generate (-n N, --chat, --sample, --stop, --gpu-head...; see docs/USAGE.md)
 #   ./run.sh tokenize MODEL_DIR FILE       print token ids
+#   ./run.sh whisper MODEL_DIR FILE.wav [--words] [--json]  speech to text (docs/USAGE.md, "Speech recognition")
 #   ./run.sh templatecheck [MODEL]...      the chat template engine against jinja2 (and llama-server's
 #                                          render with LLAMA_SERVER set); tools/chat/check.py
 #   ./run.sh tokcheck MODEL...             token ids against llama.cpp (GGUF) or Hugging Face (tools/tokcheck.py)
@@ -15,12 +16,15 @@
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   ./run.sh prefixcheck [MODEL...]          prefix files (recurrent states too) against fresh runs
+#   ./run.sh parcheck                      fails when AIL runs a `par for` of src on one thread (conc.par.13)
 #   ./run.sh q6check MODEL.gguf [-n N]     --act 8 --q6 fast against --act 8: greedy tokens, first difference
 #   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
 #   ./run.sh chat                          the chat window (std.app; builds the app host on first use)
 #   ./run.sh chat-shots [DIR]              the window's demo states as PNGs (no model needed)
 #   ./run.sh bench MODEL_DIR [N]           race against mlx-lm / llama.cpp (tools/bench/bench.sh)
 #   ./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]  drafts on against --no-lookup, 14 editor prompts
+#   ./run.sh defaultbench MODEL.gguf [N] [--reps R] [--llama DIR] [-- --act 8]  default decode (drafts on) on code, chat
+#                                          and a summary against --no-lookup, llama.cpp and its lookup example
 #   ./run.sh attbench MODEL [ROUNDS]       CPU prompt attention, exact against AIL_LLM_CPU_ATT=f32 (tools/bench/attbench.py)
 #   ./run.sh --accel ...                   any of the above with the GPU build (macOS): build/ail-llm-accel
 # Set AIL=/path/to/ail to use an AIL you already have.
@@ -155,10 +159,26 @@ case "$cmd" in
         if [ $# -gt 0 ] && [[ "$1" =~ ^[0-9]+$ ]]; then n="$1"; shift; fi
         exec python3 tools/draftbench/draftbench.py "$exe" "$model" -n "$n" "$@"
         ;;
+    defaultbench)
+        build
+        shift
+        model="${1:?MODEL.gguf}"
+        shift
+        n=128
+        if [ $# -gt 0 ] && [[ "$1" =~ ^[0-9]+$ ]]; then n="$1"; shift; fi
+        exec python3 tools/draftbench/defaultbench.py "$exe" "$model" -n "$n" "$@"
+        ;;
     bench)
         build
         shift
         AIL_LLM_BIN="$exe" exec tools/bench/bench.sh "$@"
+        ;;
+    q35bench)
+        build
+        shift
+        model="${1:?MODEL_DIR}"
+        shift
+        exec python3 tools/bench/q35bench.py "$exe" "$model" "$@"
         ;;
     attbench)
         build
@@ -189,6 +209,28 @@ case "$cmd" in
         build
         shift
         exec python3 tools/samebits.py "$exe" "$@"
+        ;;
+    parcheck)
+        # AIL prints conc.par.13 when a `par for` must run in order (a nested or changed list,
+        # an outer variable assigned in the body). The warning comes only from a build that
+        # checks every module, so this one builds with an empty cache into a scratch file.
+        ail_src
+        tmp="$(mktemp -d)"
+        st=0
+        out="$(XDG_CACHE_HOME="$tmp/cache" env -u AIL_ACCEL "$(ail_bin)" build --gc default src/main.ail -o "$tmp/ail-llm" 2>&1)" || st=$?
+        rm -rf "$tmp"
+        if [ "$st" -ne 0 ]; then
+            printf '%s\n' "$out" >&2
+            echo "parcheck: the build failed" >&2
+            exit 1
+        fi
+        found="$(printf '%s\n' "$out" | grep 'conc\.par\.13' || true)"
+        if [ -n "$found" ]; then
+            printf '%s\n' "$found"
+            echo "parcheck: $(printf '%s\n' "$found" | wc -l | tr -d ' ') par loops run in order" >&2
+            exit 1
+        fi
+        echo "parcheck: every par loop runs on the pool"
         ;;
     prefixcheck)
         build

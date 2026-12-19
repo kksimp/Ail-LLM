@@ -12,6 +12,7 @@
 #   .\run.ps1 trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   .\run.ps1 kvcheck [MODEL] [...]          --kv i8 forms against f16 (tools\kvcheck.py; no peak memory on Windows)
 #   .\run.ps1 draftbench MODEL [N] [...]    drafts on against --no-lookup, 14 editor prompts
+#   .\run.ps1 defaultbench MODEL.gguf [N] [...]  default decode against --no-lookup, llama.cpp and llama-lookup
 #   .\run.ps1 attbench MODEL [ROUNDS]       CPU prompt attention, exact against AIL_LLM_CPU_ATT=f32
 #   .\run.ps1 check MODEL                   compare with the NumPy reference (tools\check.py)
 #   .\run.ps1 tokcheck MODEL...             token ids against llama.cpp's (GGUF) or Hugging Face's (tools\tokcheck.py)
@@ -166,6 +167,13 @@ switch ($cmd) {
         $model = $rest[0]; $more = @($rest | Select-Object -Skip 1); $n = '120'
         if ($more.Count -gt 0 -and $more[0] -match '^\d+$') { $n = $more[0]; $more = @($more | Select-Object -Skip 1) }
         Run-Py 'tools/draftbench/draftbench.py' (@($exe, $model, '-n', $n) + $more)
+    }
+    'defaultbench' {
+        Build
+        if ($rest.Count -lt 1) { Fail 'usage: .\run.ps1 defaultbench MODEL.gguf [N] [--reps R] [--llama DIR] [-- --act 8]' }
+        $model = $rest[0]; $more = @($rest | Select-Object -Skip 1); $n = '128'
+        if ($more.Count -gt 0 -and $more[0] -match '^\d+$') { $n = $more[0]; $more = @($more | Select-Object -Skip 1) }
+        Run-Py 'tools/draftbench/defaultbench.py' (@($exe, $model, '-n', $n) + $more)
     }
     { $_ -in 'chat', 'chat-shots' } {
         # The chat window (src\chat_main.ail), drawn by AIL's Windows app host
