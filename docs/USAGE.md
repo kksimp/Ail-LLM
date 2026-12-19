@@ -1972,6 +1972,33 @@ Each product runs through `dm_mm` (src/media/demucs_ops.ail), one kernel call pe
 positions; each task keeps its own buffers. The rest of the gap is attention (`softmax_rows`
 in double, about 40% of a transformer layer) and the narrow residual convolutions.
 
+## Dereverberation (`dereverb`)
+
+`dereverb` takes the room reverberation out of a voice recording with the band-split
+RoFormer the music engine's vocal polish uses, read straight from its half-precision ONNX
+file (`src/media/dereverb.ail`; the protobuf is parsed in AIL, `src/media/small_audio_ops.ail`).
+The graph's own weights and tables are found by walking its nodes: 63 frequency bands of a
+2048-point STFT (hop 512), each mapped to 128 numbers, 16 blocks that each attend across
+time and then across the bands (8 heads of 16, rotary positions, gated output, GELU
+feed-forward), a final norm, and a mask per band that multiplies the input spectrum.
+
+```sh
+./run.sh dereverb MODEL.onnx voice.wav dry.wav
+```
+
+The audio is processed as the engine does (`neural_dereverb`): each channel padded by 4.35 s
+(reflect), cut into 8.7 s pieces every 4.35 s, the pieces cross-faded over 0.87 s and
+averaged. The input must be 44.1 kHz (the model's rate); the output is a 32-bit float WAV.
+`AIL_DR_PROF=1` times each stage of a piece; `AIL_DR_ATT=f32` runs attention in single
+precision throughout (the default keeps keys and values in halves, `attend_f16`).
+
+Against onnxruntime on the same spectrum a piece's network output is at 60 dB SNR (112 dB
+with `AIL_DR_ATT=f32`). End to end against the engine (onnxruntime, NumPy STFT) on a 14.8 s
+reverberant voice, 29 dB SNR, max error 0.0033: onnxruntime itself moves by 26 dB when its
+input STFT changes by one rounding, so this is the model's sensitivity, not a mismatch.
+Speed on 4 x86-64 cores (AVX-512): 14.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in
+dense products and single-precision attention, AIL kernels in progress.
+
 ## Layout
 
 ```
