@@ -2240,6 +2240,45 @@ On the same box, 10.24 s of audio: encode 10.5 s, 1.42-1.45 GB peak; acestep.cpp
 latents are at 25 dB (the same f32 reference with the convs' inputs and weights rounded to half
 precision gives the same 25 dB).
 
+## Text to image (`flux`)
+
+`flux` paints a picture from a prompt with the 4-step image model the music engine uses for
+cover art, read from the reference runner's 4-bit MLX folder (`text_encoder/`,
+`transformer/`, `vae/`, `tokenizer/`; `src/media/flux*.ail`). The prompt goes in the text
+model's chat form (thinking off), padded to 512 tokens; the hidden states after layers 9, 18
+and 27 of the text encoder are the transformer's text input. The transformer (5 double-stream
+and 20 single-stream blocks) runs as a flow-matching Euler sampler (the reference's shifted
+schedule, no guidance), and the VAE decoder turns the latents into the picture. The starting
+noise is MLX's own for the seed (threefry bits, its `erfinv`, rounded to bfloat16), so a seed
+gives the reference runner's picture.
+
+```sh
+./run.sh flux MODEL_DIR "a red fox sitting in snow, album cover" --seed 7 -o cover.png
+./run.sh flux MODEL_DIR "PROMPT" --width 1024 --height 768 --steps 4 --verbose
+```
+
+| option | what it does |
+|---|---|
+| `-o FILE` | the PNG file (`image.png`) |
+| `--seed N` | the noise's seed (0) |
+| `--size N` | a square picture N wide (1024); `--width W --height H` for others, multiples of 16 |
+| `--steps N` | sampler steps (4, the model's) |
+| `--verbose` | each stage's time |
+
+The 4-bit matrices are repacked once at load as Q4_0 blocks (MLX's `s * q + b` is
+`s * (q - 8) + (b + 8 * s)`; the second part is a product of the inputs' group sums), so the
+products run on AIL's Q4_0 kernels. The transformer's inputs are 8-bit a block of 32; the text
+encoder's are 16-bit (two digit planes): with 8-bit inputs its padding tokens, which the
+transformer also reads, lose too much (`AIL_FLUX_PLANES=3` takes 24 bits). Each stage's
+weights are freed before the next loads and the file pages read for the copies are given
+back, so only one stage's matrices are in memory at a time.
+
+Against a `float32` PyTorch reference on the same dequantized weights (256x256, seed 7): the
+text encoder's taps 60-90 dB SNR, one transformer step 36.5 dB, the VAE 41 dB, the whole
+picture 31.9 dB 8-bit PSNR. Speed on 4 x86-64 cores at 256x256: 111 s (text encoder 23 s,
+four steps 82 s, VAE 5 s), peak 3.1 GB; PyTorch with bfloat16 weights limited to AVX2 480 s
+(text encoder 56 s, four steps 420 s, VAE 3 s), and 23 s with the box's AMX units.
+
 ## Layout
 
 ```
