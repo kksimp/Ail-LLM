@@ -1957,12 +1957,17 @@ Against a single-precision NumPy forward of the same weights on a 30 s song (tur
 42) the first step's velocity is within 23.2 dB (acestep.cpp's 25.2 dB) and the result
 within 15.8 dB, the same as acestep.cpp's (diffusion amplifies each step's rounding). SFT
 with guidance 7, 10 steps: first step 31.4 dB (acestep.cpp 31.5), result 15.7 dB (20.1).
-Speed on 4 x86-64 cores (AVX-512 VNNI), 30 s song, acestep.cpp at 4 threads:
+Speed on 4 x86-64 cores (the cloud box; AIL's kernels use AVX2 and VEX VNNI), acestep.cpp's
+DiT at 4 threads built as is (AVX-512) and limited to AVX2:
 
-| run | ail-llm | acestep.cpp CPU |
-|---|---|---|
-| turbo, 8 steps | 47-52 s | 62.7 s |
-| SFT, 10 steps, guidance 7 | 101 s | 202.5 s |
+| run | ail-llm | acestep.cpp | acestep.cpp AVX2 |
+|---|---|---|---|
+| 30 s, turbo, 8 steps | 47-52 s | 62.7 s | 69.3 s |
+| 30 s, SFT, 10 steps, guidance 7 | 101 s | 202.5 s | 169.7 s |
+| 3 min, turbo, 8 steps | 397 s | 487.2 s | 445.4 s |
+
+Attention takes up to 32 tokens of one kv head at once, so each block of keys and values is
+widened once for all their rows (the same numbers as one token at a time).
 
 ## Source separation (`demucs`)
 
