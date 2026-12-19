@@ -1,0 +1,713 @@
+use std.compress
+use std.env
+use std.time
+
+## Long-form transcription: the reference's `transcribe` (30-second windows
+## chained by the timestamps the decoder writes, temperature fallback, the
+## previous text as the prompt) and its word timestamps (dynamic time warping
+## over the alignment heads' cross-attention).
+
+pub struct WOpts
+    pub language str = "en"
+    pub task str = "transcribe"
+    pub temps List[float] = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    pub compression_threshold float = 2.4
+    pub logprob_threshold float = -1.0
+    ## Below zero: no threshold.
+    pub no_speech_threshold float = -1.0
+    pub condition_prev bool = true
+    pub words bool = false
+    ## Below zero: no threshold.
+    pub hallucination_silence float = -1.0
+    pub best_of int = 5
+    pub seed int = 0
+    pub verbose bool = false
+
+pub struct Word
+    pub word str
+    pub tokens List[int]
+    pub start float
+    pub end float
+    pub prob float
+
+pub struct Seg
+    pub seek int
+    pub start float
+    pub end float
+    pub text str
+    pub tokens List[int]
+    pub temperature float
+    pub avg_logprob float
+    pub compression float
+    pub no_speech float
+    pub words List[Word]
+
+struct DRes
+    tokens List[int]
+    sum_lp float
+    avg_logprob float
+    no_speech float
+    temperature float
+    compression float
+
+## Times of the run's stages, in milliseconds.
+pub struct WTimes
+    pub mel int = 0
+    pub encode int = 0
+    pub decode int = 0
+    pub align int = 0
+    pub windows int = 0
+    pub tokens int = 0
+
+pub struct WResult
+    pub text str
+    pub segments List[Seg]
+    pub times WTimes
+
+INF := 1.0 / 0.0
+
+## Transcribes `audio` (16 kHz samples).
+pub fn transcribe(m WModel, v Vocab, audio List[float], o WOpts) WResult ! Fail
+    mut times := WTimes()
+    t0 := time.mono_ns()
+    mel := log_mel(audio, m.n_mels)
+    times.mel = time.since_ms(t0)
+    nm := m.n_mels
+    content_frames := mel.len() / nm - N_FRAMES
+    content_duration := (content_frames * HOP).to_float() / SAMPLE_RATE.to_float()
+    lang := v.lang(o.language) else return Fail(msg: "unknown language {o.language}")
+    task_tok := if o.task == "translate" then v.translate else v.transcribe
+    sot_seq := [v.sot, lang, task_tok]
+    suppress := v.suppressed()
+    blank := v.encode(" ")
+    mut rng := o.seed * 2654435761 + 88172645463325252
+    input_stride := N_FRAMES / m.n_audio_ctx
+    time_precision := (input_stride * HOP).to_float() / SAMPLE_RATE.to_float()
+    mut seek := 0
+    mut all_tokens := List[int]()
+    mut all_segs := List[Seg]()
+    mut prompt_reset := 0
+    mut last_speech := 0.0
+    punctuation := "\"'“¿([\{-\"'.。,，!！?？:：”)]}、"
+    while seek < content_frames
+        time_offset := (seek * HOP).to_float() / SAMPLE_RATE.to_float()
+        window_end := ((seek + N_FRAMES) * HOP).to_float() / SAMPLE_RATE.to_float()
+        segment_size := N_FRAMES.min(content_frames - seek)
+        segment_duration := (segment_size * HOP).to_float() / SAMPLE_RATE.to_float()
+        mut seg_mel := mel[seek * nm..(seek + segment_size) * nm]
+        seg_mel.extend([0.0 for _i in 0..(N_FRAMES - segment_size) * nm])
+        t1 := time.mono_ns()
+        st := m.dec_state(m.encode(seg_mel))
+        times.encode += time.since_ms(t1)
+        times.windows += 1
+        prompt := all_tokens[prompt_reset..]
+        t2 := time.mono_ns()
+        mut r := decode_window(m, v, st, sot_seq, prompt, o.temps[0], suppress, blank, o, mut rng)
+        for ti in 1..o.temps.len()
+            mut fallback := false
+            if o.compression_threshold >= 0.0 and r.compression > o.compression_threshold
+                fallback = true
+            if o.logprob_threshold > -INF and r.avg_logprob < o.logprob_threshold
+                fallback = true
+            if o.no_speech_threshold >= 0.0 and r.no_speech > o.no_speech_threshold and r.avg_logprob < o.logprob_threshold
+                fallback = false
+            if not fallback
+                break
+            r = decode_window(m, v, st, sot_seq, prompt, o.temps[ti], suppress, blank, o, mut rng)
+        times.decode += time.since_ms(t2)
+        times.tokens += r.tokens.len()
+        toks := r.tokens
+        if o.no_speech_threshold >= 0.0 and r.no_speech > o.no_speech_threshold and not (r.avg_logprob > o.logprob_threshold)
+            seek += segment_size
+            continue
+        previous_seek := seek
+        mut cur := List[Seg]()
+        fn new_seg(start float, end float, ts List[int]) Seg
+            Seg(seek: seek, start: start, end: end, text: v.decode(ts), tokens: ts, temperature: r.temperature,
+                avg_logprob: r.avg_logprob, compression: r.compression, no_speech: r.no_speech, words: List[Word]())
+        is_ts := [t >= v.ts_begin for t in toks]
+        nt := toks.len()
+        single_ending := nt >= 2 and not is_ts[nt - 2] and is_ts[nt - 1]
+        mut consecutive := List[int]()
+        for i in 0..(nt - 1).max(0)
+            if is_ts[i] and is_ts[i + 1]
+                consecutive.push(i + 1)
+        if not consecutive.is_empty()
+            mut slices := consecutive
+            if single_ending
+                slices.push(nt)
+            mut last := 0
+            for cs in slices
+                sl := toks[last..cs]
+                sp := sl[0] - v.ts_begin
+                ep := sl[sl.len() - 1] - v.ts_begin
+                cur.push(new_seg(time_offset + sp.to_float() * time_precision, time_offset + ep.to_float() * time_precision, sl))
+                last = cs
+            if single_ending
+                seek += segment_size
+            else
+                seek += (toks[last - 1] - v.ts_begin) * input_stride
+        else
+            mut duration := segment_duration
+            tss := [t for t in toks if t >= v.ts_begin]
+            if not tss.is_empty() and tss[tss.len() - 1] != v.ts_begin
+                duration = (tss[tss.len() - 1] - v.ts_begin).to_float() * time_precision
+            cur.push(new_seg(time_offset, time_offset + duration, toks))
+            seek += segment_size
+        if o.words
+            t3 := time.mono_ns()
+            add_word_timestamps(mut cur, m, v, st, sot_seq, segment_size, last_speech)
+            times.align += time.since_ms(t3)
+            if not single_ending
+                if le := get_end(cur)
+                    if le > time_offset
+                        seek = (le * 100.0).round().to_int()
+            if o.hallucination_silence >= 0.0
+                th := o.hallucination_silence
+                if not single_ending
+                    if le := get_end(cur)
+                        if le > time_offset
+                            seek = if window_end - le > th then (le * 100.0).round().to_int() else previous_seek + segment_size
+                fi := next_words(cur, 0)
+                if fi >= 0 and is_anomaly(cur[fi], punctuation)
+                    gap := cur[fi].start - time_offset
+                    if gap > th
+                        seek = previous_seek + (gap * 100.0).round().to_int()
+                        continue
+                mut hal_last := last_speech
+                mut si := 0
+                while si < cur.len()
+                    sg := cur[si]
+                    if sg.words.is_empty()
+                        si += 1
+                        continue
+                    if is_anomaly(sg, punctuation)
+                        ni := next_words(cur, si + 1)
+                        hal_next := if ni >= 0 then cur[ni].words[0].start else time_offset + segment_duration
+                        before := sg.start - hal_last > th or sg.start < th or sg.start - time_offset < 2.0
+                        after := hal_next - sg.end > th or (ni >= 0 and is_anomaly(cur[ni], punctuation)) or window_end - sg.end < 2.0
+                        if before and after
+                            seek = ((time_offset + 1.0).max(sg.start) * 100.0).round().to_int()
+                            if content_duration - sg.end < th
+                                seek = content_frames
+                            cur = cur[0..si]
+                            break
+                    hal_last = sg.end
+                    si += 1
+            if le := get_end(cur)
+                last_speech = le
+        for mut sg in cur
+            if sg.start == sg.end or sg.text.trim() == ""
+                sg.text = ""
+                sg.tokens = List[int]()
+                sg.words = List[Word]()
+        if o.verbose
+            for sg in cur
+                io.eprint("[{sg.start:.2} --> {sg.end:.2}] {sg.text}")
+        for sg in cur
+            all_tokens.extend(sg.tokens)
+        all_segs.extend(cur)
+        if not o.condition_prev or r.temperature > 0.5
+            prompt_reset = all_tokens.len()
+    WResult(text: v.decode(all_tokens), segments: all_segs, times: times)
+
+## The end of the last word, else of the last segment.
+fn get_end(segs List[Seg]) float?
+    mut i := segs.len()
+    while i > 0
+        i -= 1
+        if not segs[i].words.is_empty()
+            return segs[i].words[segs[i].words.len() - 1].end
+    if segs.is_empty()
+        return none
+    segs[segs.len() - 1].end
+
+## The first segment from `from` on with words, or -1.
+fn next_words(segs List[Seg], from int) int
+    for i in from..segs.len()
+        if not segs[i].words.is_empty()
+            return i
+    -1
+
+fn word_anomaly(w Word) float
+    dur := w.end - w.start
+    mut s := 0.0
+    if w.prob < 0.15
+        s += 1.0
+    if dur < 0.133
+        s += (0.133 - dur) * 15.0
+    if dur > 2.0
+        s += dur - 2.0
+    s
+
+fn is_anomaly(sg Seg, punctuation str) bool
+    if sg.words.is_empty()
+        return false
+    ws := [w for w in sg.words if not punctuation.contains(w.word)].take(8)
+    mut score := 0.0
+    for w in ws
+        score += word_anomaly(w)
+    score >= 3.0 or score + 0.01 >= ws.len().to_float()
+
+## One decode of a window at `temp`: greedy at 0, else the most likely of
+## `best_of` samples.
+fn decode_window(m WModel, v Vocab, st DecState, sot_seq List[int], prompt List[int], temp float, suppress List[int], blank List[int],
+        o WOpts, mut rng int) DRes
+    mut initial := List[int]()
+    if not prompt.is_empty()
+        initial.push(v.sot_prev)
+        keep := m.n_text_ctx / 2 - 1
+        initial.extend(prompt[(prompt.len() - keep).max(0)..])
+    sot_index := initial.len()
+    initial.extend(sot_seq)
+    groups := if temp > 0.0 then o.best_of.max(1) else 1
+    mut best := DRes(tokens: [], sum_lp: 0.0, avg_logprob: 0.0, no_speech: 0.0, temperature: temp, compression: 0.0)
+    mut best_score := -INF
+    for _g in 0..groups
+        r := decode_one(m, v, st, initial, sot_index, temp, suppress, blank, mut rng)
+        score := r.sum_lp / r.tokens.len().max(1).to_float()
+        if score > best_score or best_score == -INF
+            best = r
+            best_score = score
+    best
+
+fn decode_one(m WModel, v Vocab, st DecState, initial List[int], sot_index int, temp float, suppress List[int], blank List[int], mut rng int) DRes
+    mut s := st.fresh()
+    # The prompt up to the start token, then the rest: the logits at the start
+    # token give the probability of no speech.
+    first := m.decode_toks(mut s, initial[0..sot_index + 1], false, false).logits[0]
+    no_speech := softmax_at(first, v.no_speech)
+    mut lg := if sot_index + 1 < initial.len() then m.decode_toks(mut s, initial[sot_index + 1..], false, false).logits[0] else first
+    sample_begin := initial.len()
+    sample_len := m.n_text_ctx / 2
+    mut toks := initial
+    mut sum_lp := 0.0
+    for _i in 0..sample_len
+        filter_logits(mut lg, toks, sample_begin, v, suppress, blank)
+        next := if temp == 0.0 then argmax(lg) else sample(lg, temp, mut rng)
+        sum_lp += log_softmax_at(lg, next)
+        toks.push(next)
+        if next == v.eot or toks.len() > m.n_text_ctx
+            break
+        lg = m.decode_toks(mut s, [next], false, false).logits[0]
+    mut out := List[int]()
+    for t in toks[sample_begin..]
+        if t == v.eot
+            break
+        out.push(t)
+    text := v.decode(out).trim()
+    DRes(tokens: out, sum_lp: sum_lp, avg_logprob: sum_lp / (out.len() + 1).to_float(), no_speech: no_speech, temperature: temp,
+        compression: compression_ratio(text))
+
+## Length of `text`'s UTF-8 over the length of its zlib stream (level 6).
+fn compression_ratio(text str) float
+    b := text.to_bytes()
+    z := compress.deflate(b).len() + 6
+    b.len().to_float() / z.to_float()
+
+fn argmax(xs List[float]) int
+    mut best := 0
+    for i in 1..xs.len()
+        if xs[i] > xs[best]
+            best = i
+    best
+
+fn log_sum_exp(xs List[float], a int, b int) float
+    mut top := -INF
+    for i in a..b
+        if xs[i] > top
+            top = xs[i]
+    if top == -INF
+        return -INF
+    mut s := 0.0
+    for i in a..b
+        s += (xs[i] - top).exp()
+    top + s.ln()
+
+fn log_softmax_at(xs List[float], i int) float
+    f32r(xs[i] - log_sum_exp(xs, 0, xs.len()))
+
+fn softmax_at(xs List[float], i int) float
+    (xs[i] - log_sum_exp(xs, 0, xs.len())).exp()
+
+## A token drawn from the softmax of `xs / temp`.
+fn sample(xs List[float], temp float, mut rng int) int
+    z := log_sum_exp([x / temp for x in xs], 0, xs.len())
+    rng = rng ^ ((rng << 13) & 9223372036854775807)
+    rng = rng ^ (rng >> 7)
+    rng = rng ^ ((rng << 17) & 9223372036854775807)
+    u := ((rng >> 11) & 4503599627370495).to_float() / 4503599627370496.0
+    mut acc := 0.0
+    for i in 0..xs.len()
+        acc += (xs[i] / temp - z).exp()
+        if acc > u
+            return i
+    argmax(xs)
+
+## The reference's logit filters: no blank start, the suppressed tokens, and
+## the timestamp rules (timestamps come in pairs and never go back; the first
+## is at most 1 s; a timestamp is forced when timestamps together are likelier
+## than any text token).
+fn filter_logits(mut lg List[float], toks List[int], sample_begin int, v Vocab, suppress List[int], blank List[int])
+    ni := -INF
+    if toks.len() == sample_begin
+        for t in blank
+            lg[t] = ni
+        lg[v.eot] = ni
+    for t in suppress
+        lg[t] = ni
+    lg[v.no_timestamps] = ni
+    seq := toks[sample_begin..]
+    n := seq.len()
+    last_ts := n >= 1 and seq[n - 1] >= v.ts_begin
+    pen_ts := n < 2 or seq[n - 2] >= v.ts_begin
+    if last_ts
+        if pen_ts
+            for i in v.ts_begin..lg.len()
+                lg[i] = ni
+        else
+            for i in 0..v.eot
+                lg[i] = ni
+    mut ts_last := -1
+    for t in seq
+        if t >= v.ts_begin
+            ts_last = t
+    if ts_last >= 0
+        upto := if last_ts and not pen_ts then ts_last else ts_last + 1
+        for i in v.ts_begin..upto
+            lg[i] = ni
+    if toks.len() == sample_begin
+        for i in 0..v.ts_begin
+            lg[i] = ni
+        last_allowed := v.ts_begin + 50
+        for i in last_allowed + 1..lg.len()
+            lg[i] = ni
+    z := log_sum_exp(lg, 0, lg.len())
+    ts_lp := log_sum_exp(lg, v.ts_begin, lg.len()) - z
+    mut max_text := -INF
+    for i in 0..v.ts_begin
+        if lg[i] > max_text
+            max_text = lg[i]
+    if ts_lp > max_text - z
+        for i in 0..v.ts_begin
+            lg[i] = ni
+
+# ---- word timestamps ----
+
+## Word timings of the window's segments `segs` (the reference's
+## `add_word_timestamps`): the alignment, then durations capped near sentence
+## ends, punctuation merged, and segment bounds adjusted to the words.
+fn add_word_timestamps(mut segs List[Seg], m WModel, v Vocab, st DecState, sot_seq List[int], num_frames int, last_speech0 float)
+    if segs.is_empty()
+        return
+    per_seg := [[t for t in sg.tokens if t < v.eot] for sg in segs]
+    text := per_seg.flatten()
+    mut al := find_alignment(m, v, st, sot_seq, text, num_frames)
+    durs := [w.end - w.start for w in al if w.end - w.start != 0.0]
+    median := if durs.is_empty() then 0.0 else 0.7.min(median_of(durs))
+    max_dur := median * 2.0
+    if not durs.is_empty()
+        ends := ".。!！?？"
+        for i in 1..al.len()
+            if al[i].end - al[i].start > max_dur
+                if ends.contains(al[i].word) and al[i].word != ""
+                    al[i].end = al[i].start + max_dur
+                elif ends.contains(al[i - 1].word) and al[i - 1].word != ""
+                    al[i].start = al[i].end - max_dur
+    merge_punctuations(mut al, "\"'“¿([\{-", "\"'.。,，!！?？:：”)]}、")
+    time_offset := (segs[0].seek * HOP).to_float() / SAMPLE_RATE.to_float()
+    mut wi := 0
+    mut last_speech := last_speech0
+    for si in 0..segs.len()
+        mut saved := 0
+        mut words := List[Word]()
+        while wi < al.len() and saved < per_seg[si].len()
+            tm := al[wi]
+            if tm.word != ""
+                words.push(Word(word: tm.word, tokens: tm.tokens, start: round2(time_offset + tm.start), end: round2(time_offset + tm.end), prob: tm.prob))
+            saved += tm.tokens.len()
+            wi += 1
+        if not words.is_empty()
+            if words[0].end - last_speech > median * 4.0
+                and (words[0].end - words[0].start > max_dur or (words.len() > 1 and words[1].end - words[0].start > max_dur * 2.0))
+                if words.len() > 1 and words[1].end - words[1].start > max_dur
+                    boundary := (words[1].end / 2.0).max(words[1].end - max_dur)
+                    words[0].end = boundary
+                    words[1].start = boundary
+                words[0].start = 0.0.max(words[0].end - max_dur)
+            if segs[si].start < words[0].end and segs[si].start - 0.5 > words[0].start
+                words[0].start = 0.0.max((words[0].end - median).min(segs[si].start))
+            else
+                segs[si].start = words[0].start
+            nw := words.len() - 1
+            if segs[si].end > words[nw].start and segs[si].end + 0.5 < words[nw].end
+                words[nw].end = (words[nw].start + median).max(segs[si].end)
+            else
+                segs[si].end = words[nw].end
+            last_speech = segs[si].end
+        segs[si].words = words
+
+## Python's `round(x, 2)` for the times here (ties do not occur in practice).
+fn round2(x float) float
+    (x * 100.0).round() / 100.0
+
+fn median_of(xs List[float]) float
+    s := xs.sorted()
+    n := s.len()
+    if n % 2 == 1 then s[n / 2] else (s[n / 2 - 1] + s[n / 2]) / 2.0
+
+fn merge_punctuations(mut al List[Word], prepended str, appended str)
+    mut i := al.len() - 2
+    mut j := al.len() - 1
+    while i >= 0
+        if al[i].word.starts_with(" ") and prepended.contains(al[i].word.trim())
+            al[j].word = "{al[i].word}{al[j].word}"
+            mut tk := al[i].tokens
+            tk.extend(al[j].tokens)
+            al[j].tokens = tk
+            al[i].word = ""
+            al[i].tokens = List[int]()
+        else
+            j = i
+        i -= 1
+    i = 0
+    j = 1
+    while j < al.len()
+        if not al[i].word.ends_with(" ") and appended.contains(al[j].word)
+            al[i].word = "{al[i].word}{al[j].word}"
+            al[i].tokens.extend(al[j].tokens)
+            al[j].word = ""
+            al[j].tokens = List[int]()
+        else
+            i = j
+        j += 1
+
+## The reference's `find_alignment`: the decoder over the start tokens, no
+## timestamps, `text` and the end; the alignment heads' cross-attention over
+## the window's frames, softmaxed, standardized over tokens, median-filtered
+## (width 7) and averaged; then a monotonic path through it.
+fn find_alignment(m WModel, v Vocab, st DecState, sot_seq List[int], text List[int], num_frames int) List[Word]
+    if text.is_empty()
+        return []
+    mut toks := sot_seq
+    toks.push(v.no_timestamps)
+    toks.extend(text)
+    toks.push(v.eot)
+    nt := toks.len()
+    mut s := st.fresh()
+    out := m.decode_toks(mut s, toks, true, true)
+    ns := sot_seq.len()
+    probs := [softmax_prob(out.logits[ns + i], v.eot, text[i]) for i in 0..text.len()]
+    nf := num_frames / 2
+    na := m.n_audio_ctx
+    nh := out.qk.len()
+    mut mat := [0.0 for _i in 0..nt * nf]
+    for a in 0..nh
+        w := head_weights(out.qk[a], nt, na, nf)
+        for i in 0..nt * nf
+            mat[i] += w[i]
+    # The mean over the heads, in single precision.
+    rows := nt - ns - 1
+    mut x := List[float]()
+    x.reserve(rows * nf)
+    for r in ns..nt - 1
+        for f in 0..nf
+            x.push(-f32r(mat[r * nf + f] / nh.to_float()))
+    ti, fi := dtw(x, rows, nf)
+    mut all := text
+    all.push(v.eot)
+    words, wtoks := v.split_words(all)
+    if wtoks.len() <= 1
+        return []
+    mut bounds := [0]
+    for k in 0..wtoks.len() - 1
+        bounds.push(bounds[k] + wtoks[k].len())
+    mut jump_times := List[float]()
+    for k in 0..ti.len()
+        if k == 0 or ti[k] != ti[k - 1]
+            jump_times.push(fi[k].to_float() / 50.0)
+    mut out_w := List[Word]()
+    for k in 0..wtoks.len() - 1
+        a := bounds[k]
+        b := bounds[k + 1]
+        mut p := 0.0
+        for i in a..b
+            p += probs[i]
+        out_w.push(Word(word: words[k], tokens: wtoks[k], start: jump_times[a], end: jump_times[b], prob: p / (b - a).to_float()))
+    out_w
+
+## Probability of token `t` under the softmax of `lg[0..upto]`.
+fn softmax_prob(lg List[float], upto int, t int) float
+    (lg[t] - log_sum_exp(lg, 0, upto)).exp()
+
+## One head's weights: softmax over the first `nf` frames of each token's
+## scores (rows of `na`), then standardized over the tokens frame by frame and
+## median-filtered along the frames. `[token][frame]`.
+fn head_weights(qk List[float], nt int, na int, nf int) List[float]
+    mut w := List[float]()
+    w.reserve(nt * nf)
+    for t in 0..nt
+        z := log_sum_exp(qk, t * na, t * na + nf)
+        for f in 0..nf
+            w.push(f32r((qk[t * na + f] - z).exp()))
+    for f in 0..nf
+        mut mean := 0.0
+        for t in 0..nt
+            mean += w[t * nf + f]
+        mean = mean / nt.to_float()
+        mut var := 0.0
+        for t in 0..nt
+            var += (w[t * nf + f] - mean) * (w[t * nf + f] - mean)
+        sd := (var / nt.to_float()).sqrt()
+        for t in 0..nt
+            w[t * nf + f] = f32r((w[t * nf + f] - mean) / sd)
+    if nf <= 3
+        return w
+    mut out := List[float]()
+    out.reserve(nt * nf)
+    for t in 0..nt
+        for f in 0..nf
+            mut win := List[float]()
+            for k in -3..=3
+                mut g := f + k
+                if g < 0
+                    g = -g
+                if g >= nf
+                    g = 2 * (nf - 1) - g
+                win.push(w[t * nf + g])
+            win.sort()
+            out.push(win[3])
+    out
+
+## Dynamic time warping over `x` (`n` rows by `mm` columns; costs kept in
+## single precision as the reference keeps them): the path's row and column
+## indices.
+fn dtw(x List[float], n int, mm int) (List[int], List[int])
+    w := mm + 1
+    mut cost := [INF for _i in 0..(n + 1) * w]
+    mut trace := [-1 for _i in 0..(n + 1) * w]
+    cost[0] = 0.0
+    for j in 1..=mm
+        for i in 1..=n
+            c0 := cost[(i - 1) * w + j - 1]
+            c1 := cost[(i - 1) * w + j]
+            c2 := cost[i * w + j - 1]
+            mut c := c2
+            mut t := 2
+            if c0 < c1 and c0 < c2
+                c = c0
+                t = 0
+            elif c1 < c0 and c1 < c2
+                c = c1
+                t = 1
+            cost[i * w + j] = f32r(x[(i - 1) * mm + j - 1] + c)
+            trace[i * w + j] = t
+    for j in 0..w
+        trace[j] = 2
+    for i in 0..n + 1
+        trace[i * w] = 1
+    mut i := n
+    mut j := mm
+    mut ri := List[int]()
+    mut rj := List[int]()
+    while i > 0 or j > 0
+        ri.push(i - 1)
+        rj.push(j - 1)
+        t := trace[i * w + j]
+        if t == 0
+            i -= 1
+            j -= 1
+        elif t == 1
+            i -= 1
+        else
+            j -= 1
+    ri.reverse()
+    rj.reverse()
+    (ri, rj)
+
+# ---- command ----
+
+fn json_str(s str) str
+    Json.Str(s).to_text()
+
+## The result as JSON: the text and each segment with its words.
+pub fn result_json(r WResult) str
+    mut out := List[str]()
+    out.push("\{\"text\": {json_str(r.text)}, \"segments\": [")
+    for k in 0..r.segments.len()
+        sg := r.segments[k]
+        comma := if k + 1 < r.segments.len() then "," else ""
+        ws := ["[{json_str(w.word)}, {w.start}, {w.end}, {w.prob}]" for w in sg.words].join(", ")
+        out.push("  \{\"start\": {sg.start}, \"end\": {sg.end}, \"text\": {json_str(sg.text)}, \"tokens\": {sg.tokens}, \"temperature\": {sg.temperature}, \"avg_logprob\": {sg.avg_logprob}, \"words\": [{ws}]}{comma}")
+    out.push("]}")
+    out.join("\n")
+
+## `ail-llm whisper MODEL_DIR FILE.wav [options]`.
+pub fn whisper_cmd(args List[str]) ! Fail
+    if args.len() < 3
+        return Fail(msg: "usage: ail-llm whisper MODEL_DIR FILE.wav [--words] [--json] [--language L] [--vocab FILE] [--hallucination-silence S] [--no-speech-threshold P] [--temperature T] [--verbose]")
+    dir := args[1]
+    wav := args[2]
+    mut o := WOpts()
+    mut vocab_path := path.join(dir, "multilingual.tiktoken")
+    mut json := false
+    mut i := 3
+    while i < args.len()
+        a := args[i]
+        fn val() str
+            if i + 1 < args.len() then args[i + 1] else ""
+        if a == "--words"
+            o.words = true
+        elif a == "--json"
+            json = true
+        elif a == "--verbose"
+            o.verbose = true
+        elif a == "--language"
+            o.language = val()
+            i += 1
+        elif a == "--task"
+            o.task = val()
+            i += 1
+        elif a == "--vocab"
+            vocab_path = val()
+            i += 1
+        elif a == "--hallucination-silence"
+            o.hallucination_silence = val().to_float() else return Fail(msg: "--hallucination-silence needs seconds")
+            i += 1
+        elif a == "--no-speech-threshold"
+            o.no_speech_threshold = val().to_float() else return Fail(msg: "--no-speech-threshold needs a probability")
+            i += 1
+        elif a == "--temperature"
+            t := val().to_float() else return Fail(msg: "--temperature needs a number")
+            o.temps = [t]
+            i += 1
+        elif a == "--no-fallback"
+            o.temps = [o.temps[0]]
+        elif a == "--seed"
+            o.seed = val().to_int() else return Fail(msg: "--seed needs a number")
+            i += 1
+        else
+            return Fail(msg: "unknown option {a}")
+        i += 1
+    t0 := time.mono_ns()
+    m := load_model(dir)?
+    vt := fs.read_text(vocab_path) else return Fail(msg: "cannot read the vocabulary {vocab_path} (pass --vocab FILE)")
+    v := load_vocab(vt, m.n_vocab)?
+    b := fs.read_bytes(wav) else return Fail(msg: "cannot read {wav}")
+    samples, rate := read_wav(b)?
+    audio := if rate == SAMPLE_RATE then samples else resample(samples, rate, SAMPLE_RATE)
+    load_ms := time.since_ms(t0)
+    t1 := time.mono_ns()
+    r := transcribe(m, v, audio, o)?
+    total := time.since_ms(t1)
+    if json
+        print(result_json(r))
+    else
+        for sg in r.segments
+            if o.words
+                ws := sg.words.map(|w| " {w.word.trim()}@{w.start:.2}-{w.end:.2}").join("")
+                print("[{sg.start:.2} --> {sg.end:.2}]{ws}")
+            else
+                print("[{sg.start:.2} --> {sg.end:.2}] {sg.text.trim()}")
+    tm := r.times
+    io.eprint("whisper: {audio.len().to_float() / 16000.0:.1} s of audio, load {load_ms} ms, run {total} ms (mel {tm.mel}, encode {tm.encode} in {tm.windows} windows, decode {tm.decode} for {tm.tokens} tokens, words {tm.align})")

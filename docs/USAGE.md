@@ -1456,6 +1456,46 @@ same seed and logits within its rounding the text is llama.cpp's
 ([ARCHITECTURES.md](ARCHITECTURES.md), "Diffusion language models"). A pass is the whole
 text, so a step costs a prompt pass of `-ub` tokens and each masked position's head.
 
+## Speech recognition (`whisper`)
+
+`whisper` transcribes a WAV file with an encoder-decoder speech recognizer of the Whisper
+family, read from an MLX directory (`config.json`, `weights.safetensors` in half precision),
+with the byte-pair vocabulary `multilingual.tiktoken` beside it (or `--vocab FILE`; the file
+ships in the reference's and mlx-whisper's packages, `assets/multilingual.tiktoken`). It is
+the reference's long-form `transcribe` (`src/media/whisper_run.ail`): 30-second windows of
+the log-mel spectrogram, each chained to the next by the timestamps the decoder writes, the
+text so far as the prompt, greedy decoding with the reference's logit filters (no blank start,
+no speaker tags or music signs, the timestamp rules), and the fallback to temperatures 0.2 to
+1.0 (best of 5) when a window's text compresses too well or its average log probability is
+under -1. With `--words` each word gets its times from the cross-attention of the model's
+alignment heads (`alignment_heads` in the weights): softmax over the window's frames,
+standardized, median-filtered, averaged, then dynamic time warping, as the reference does.
+
+```sh
+./run.sh whisper MODEL_DIR song.wav --words --hallucination-silence 2.0
+./run.sh whisper MODEL_DIR talk.wav --json > talk.json
+```
+
+| option | what it does |
+|---|---|
+| `--words` | word timestamps (and the reference's word-based seeking) |
+| `--json` | the text and every segment with its tokens, times and words `[word, start, end, probability]` |
+| `--language L` | the language token (`en` default) |
+| `--task translate` | the translate task token |
+| `--hallucination-silence S` | skip silences over `S` seconds around a segment whose words look hallucinated (needs `--words`) |
+| `--no-speech-threshold P` | skip a window whose no-speech probability is over `P` and whose log probability is under -1 (off by default) |
+| `--temperature T`, `--no-fallback` | one temperature, or no fallback |
+| `--seed N` | the draws of the fallback's sampling |
+| `--verbose` | each segment on standard error as it is made |
+
+The input is a RIFF/WAVE file: 16-bit, 24-bit or 32-bit PCM or 32-bit float, channels
+averaged; at 16 kHz the samples are the reference's exactly (16-bit), other rates are
+resampled by a windowed-sinc filter (not ffmpeg's, so the numbers differ slightly).
+Every product is computed in single precision (`scores32_f16` over the half-precision
+weights); the reference's numbers are those of PyTorch in single precision on the CPU, and
+the words and their times match it on the test recordings (`docs/BENCHMARKS.md`).
+`AIL_LLM_WHISPER_PROF=1` prints the encoder's stage times.
+
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
@@ -1895,6 +1935,10 @@ src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
 src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
+src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder with cross-attention
+src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
+src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
+src/media/whisper_ops.ail  products over half-precision rows, layer norm, GELU, attention, log-mel, WAV input
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
 src/llm/gmoe.ail       the mixtures' experts on the GPU (`--gpu-moe exact`): block kernels, folds, a pass's tokens batched
