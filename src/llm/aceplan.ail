@@ -6,6 +6,7 @@
 ## `src/sampling.h`; `ail-llm ace-lm` takes its command line and writes the
 ## same `request0.json`, and its progress lines are the same.
 
+use std.env
 use std.fs
 use std.time
 
@@ -690,18 +691,54 @@ fn ace_text(tk Tokenizer, ids List[int]) str
 fn cfg_mix(ls_c List[float], ls_u List[float], cfg float) List[float]
     [r32(ls_u[v] + r32(r32(cfg) * r32(ls_c[v] - ls_u[v]))) for v in 0..ls_c.len()]
 
-## The next logits of the conditional stream and, with guidance, of the
-## unconditional one, each fed `tok`.
-fn ace_steps(m Model, mut cs List[Cache], tok int) List[List[float]]
-    if cs.len() == 1
-        return [step(m, mut cs[0], tok)]
-    hs := steps_multi(m, mut cs, [tok, tok])
-    heads_logits(m, hs)
+## The planner's model and its streams' caches: on the CPU (`step`, one
+## stream; `steps_multi`, two) or on the GPU (gq3.ail, every stream in one
+## pass). Logits are of rows `r0 .. r0 + n`.
+pub struct AceLm
+    m Model
+    cs List[Cache]
+    g G3Dev?
+    pos List[int]
+
+pub fn ace_lm(m Model, g G3Dev?) AceLm
+    AceLm(m: m, cs: [], g: g, pos: [])
+
+## Opens stream `len(pos)` and feeds it `toks` (rows `r0 .. r0 + n` of the
+## last token's logits).
+fn AceLm.feed(mut self, toks List[int], r0 int, n int) List[float] ! Fail
+    s := self.pos.len()
+    self.pos.push(toks.len())
+    if g := self.g
+        if s >= g.streams
+            return Fail(msg: "ace-lm: more streams than the GPU plan has")
+        return g.prefill(self.m, s, toks, 0, r0, n)?
+    mut c := new_cache(self.m)
+    l := prefill(self.m, mut c, toks)
+    self.cs.push(c)
+    if r0 == 0 and n == l.len()
+        return l
+    l[r0..r0 + n]
+
+## The next logits of every stream, each fed `tok`.
+fn AceLm.steps(mut self, tok int, r0 int, n int) List[List[float]] ! Fail
+    ns := self.pos.len()
+    if g := self.g
+        r := g.run(self.m, [tok for _i in 0..ns], [i for i in 0..ns], self.pos, true, r0, n)?
+        for i in 0..ns
+            self.pos[i] += 1
+        return r
+    for i in 0..ns
+        self.pos[i] += 1
+    full := if ns == 1 then [step(self.m, mut self.cs[0], tok)] else heads_logits(self.m, steps_multi(self.m, mut self.cs, [tok for _i in 0..ns]))
+    if r0 == 0 and n == full[0].len()
+        return full
+    [l[r0..r0 + n] for l in full]
 
 ## Phase 1: the metadata the request lacks, written by the model under the
 ## machine `fsm` (`none`: unconstrained), up to the end of the thought block.
 pub fn ace_phase1(
     m Model,
+    g G3Dev?,
     tk Tokenizer,
     prompt List[int],
     uncond List[int],
@@ -710,15 +747,15 @@ pub fn ace_phase1(
     seed int,
     fsm0 AceFsm?,
     max_new int,
-) str
+) str ! Fail
     t0 := time.now_ms()
     use_cfg := cfg > 1.0 and uncond.len() > 0
-    mut cs := [new_cache(m)]
-    l0 := prefill(m, mut cs[0], prompt)
+    nv := m.cfg.vocab
+    mut lm := ace_lm(m, g)
+    l0 := lm.feed(prompt, 0, nv)?
     mut lu := List[float]()
     if use_cfg
-        cs.push(new_cache(m))
-        lu = prefill(m, mut cs[1], uncond)
+        lu = lm.feed(uncond, 0, nv)?
     io.eprint("[LM-Phase1] Prefill {time.now_ms() - t0}ms, {prompt.len()} tokens, N=1, CFG={cfg:.2}, prompts=shared")
     mut rng := Mt.seeded(seed)
     mut fsm := fsm0
@@ -745,7 +782,7 @@ pub fn ace_phase1(
     t1 := time.now_ms()
     mut st := 0
     while st < max_new and not done
-        outs := ace_steps(m, mut cs, tok)
+        outs := lm.steps(tok, 0, nv)?
         mut lc := if use_cfg then cfg_mix(outs[0], outs[1], cfg) else outs[0]
         if not codes_phase
             if f := fsm
@@ -777,12 +814,13 @@ pub fn ace_phase1(
 ## against the negative prompt; the codes as acestep.cpp writes them.
 pub fn ace_phase2(
     m Model,
+    g G3Dev?,
     tk Tokenizer,
     p AcePrompt,
     s AceSample,
     seed int,
     on_step fn(int, int),
-) List[int]
+) List[int] ! Fail
     cot := ace_cot(p)
     io.eprint("[LM-Phase2] N=1, CoT[0]:\n{cot}")
     prompt := ace_prompt_cot(tk, p, cot)
@@ -790,12 +828,12 @@ pub fn ace_phase2(
     max_tokens := (p.duration * 5.0).to_int() + 100
     io.eprint("[LM-Phase2] max_tokens: {max_tokens}, CFG: {s.cfg:.2}, N=1, prompts=shared")
     t0 := time.now_ms()
-    mut cs := [new_cache(m)]
-    l0 := prefill(m, mut cs[0], prompt)
+    nv := m.cfg.vocab
+    mut lm := ace_lm(m, g)
+    l0 := lm.feed(prompt, 0, nv)?
     mut lu := List[float]()
     if use_cfg
-        cs.push(new_cache(m))
-        lu = prefill(m, mut cs[1], ace_prompt_uncond_cot(tk, s.negative))
+        lu = lm.feed(ace_prompt_uncond_cot(tk, s.negative), 0, nv)?
     io.eprint("[LM-Phase2] Prefill {time.now_ms() - t0}ms (shared, 1 cond + 1 uncond)")
     mut rng := Mt.seeded(seed)
     mut codes := List[int]()
@@ -810,21 +848,22 @@ pub fn ace_phase2(
     t1 := time.now_ms()
     mut st := 0
     while st < max_tokens and not done
-        outs := ace_steps(m, mut cs, tok)
+        # EOS and the codes only (rows from EOS), the guidance on those alone.
+        r0 := ACE_IM_END
+        outs := lm.steps(tok, r0, ACE_CODE_BASE + ACE_CODE_COUNT - r0)?
         lc := outs[0]
-        # EOS and the codes only, the guidance on those alone.
         mut compact := List[float]()
         compact.reserve(ACE_CODE_COUNT + 1)
         if use_cfg
             lu2 := outs[1]
-            compact.push(r32(lu2[ACE_IM_END] + r32(r32(s.cfg) * r32(lc[ACE_IM_END] - lu2[ACE_IM_END]))))
+            compact.push(r32(lu2[0] + r32(r32(s.cfg) * r32(lc[0] - lu2[0]))))
             for c in 0..ACE_CODE_COUNT
-                i := ACE_CODE_BASE + c
+                i := ACE_CODE_BASE + c - r0
                 compact.push(r32(lu2[i] + r32(r32(s.cfg) * r32(lc[i] - lu2[i]))))
         else
-            compact.push(lc[ACE_IM_END])
+            compact.push(lc[0])
             for c in 0..ACE_CODE_COUNT
-                compact.push(lc[ACE_CODE_BASE + c])
+                compact.push(lc[ACE_CODE_BASE + c - r0])
         k := ace_sample(mut compact, s.temperature, s.top_p, s.top_k, mut rng)
         tok = if k == 0 then ACE_IM_END else ACE_CODE_BASE + k - 1
         if tok == ACE_IM_END
@@ -844,13 +883,14 @@ pub fn ace_phase2(
 ## one request): the request with its metadata filled and its audio codes.
 pub fn ace_generate(
     m Model,
+    g G3Dev?,
     tk Tokenizer,
     base AcePrompt,
     s AceSample,
     seed int,
     use_cot_caption bool,
     use_fsm bool,
-)(AcePrompt, List[int])
+)(AcePrompt, List[int]) ! Fail
     has_all := base.bpm > 0
         and base.duration > 0.0
         and base.keyscale != ""
@@ -879,13 +919,42 @@ pub fn ace_generate(
                 f.force_field("timesignature", base.timesignature)
             fsm = f
         io.eprint("[LM-Generate] mode=fill lyrics=keep metas={if has_all then "complete" else "fill gaps"} | {prompt.len()} tokens, CFG: {fill_cfg:.2}, N=1")
-        text := ace_phase1(m, tk, prompt, uncond, s, fill_cfg, seed, fsm, 2048)
+        text := ace_phase1(m, g, tk, prompt, uncond, s, fill_cfg, seed, fsm, 2048)?
         io.eprint("[fill Batch0] seed={seed}:\n{text}")
         ace = ace_merge(text, base, use_cot_caption)
         if ace.caption == "" and base.caption != ""
             ace.caption = base.caption
-    codes := ace_phase2(m, tk, ace, s, seed, no_progress)
+    codes := ace_phase2(m, g, tk, ace, s, seed, no_progress)?
     (ace, codes)
+
+## The GPU plan of `m` for `device` (none for the CPU, or where the plan
+## cannot run this model: then the CPU, said on stderr).
+fn ace_gpu(m Model, device str, max_seq int) G3Dev?
+    if device == "" or device.to_upper() == "CPU"
+        return none
+    d := g3_open(m, max_seq, 2) else err
+        io.eprint("[Ace-LM] GPU plan not used: {err.msg}; on the CPU")
+        return none
+    d
+
+## `AIL_LLM_ACE_CHECK=N`: the first `N` prompt tokens on the CPU and on the
+## GPU plan, the largest difference of their last logits printed.
+fn ace_check(m Model, g G3Dev, prompt List[int], n int) ! Fail
+    toks := prompt[..n.min(prompt.len())]
+    mut c := new_cache(m)
+    a := prefill(m, mut c, toks)
+    t0 := time.now_ms()
+    b := g.prefill(m, 0, toks, 0, 0, m.cfg.vocab)?
+    mut d := 0.0
+    mut ia := 0
+    mut ib := 0
+    for v in 0..a.len()
+        d = d.max((a[v] - b[v]).abs())
+        if a[v] > a[ia]
+            ia = v
+        if b[v] > b[ib]
+            ib = v
+    io.eprint("[Ace-LM] check: {toks.len()} tokens, GPU {time.now_ms() - t0} ms, max |cpu - gpu| {d:.4}, argmax cpu {ia} gpu {ib}")
 
 fn no_progress(_st int, _codes int)
     return
@@ -929,6 +998,8 @@ pub fn ace_lm_main(args List[str]) ! Fail
     mut req_path := ""
     mut use_fsm := true
     mut dump_tokens := ""
+    mut device := ""
+    mut max_seq := 4096
     mut i := 0
     while i < args.len()
         a := args[i]
@@ -939,7 +1010,13 @@ pub fn ace_lm_main(args List[str]) ! Fail
         elif a == "--request" and has
             req_path = args[i + 1]
             i += 2
-        elif (a == "--device" or a == "--max-seq" or a == "--dump-logits") and has
+        elif a == "--device" and has
+            device = args[i + 1]
+            i += 2
+        elif a == "--max-seq" and has
+            max_seq = args[i + 1].to_int() else return Fail(msg: "ace-lm: --max-seq {args[i + 1]} is not a number")
+            i += 2
+        elif a == "--dump-logits" and has
             i += 2
         elif a == "--dump-tokens" and has
             dump_tokens = args[i + 1]
@@ -1007,6 +1084,13 @@ pub fn ace_lm_main(args List[str]) ! Fail
     m := load(path)?
     tk := model_tokenizer(path)?
     io.eprint("[Ace-LM] Loaded {path} in {time.now_ms() - t0} ms")
+    # The GPU for any device but the CPU, where its plan can run this model.
+    g := ace_gpu(m, device, max_seq)
+    if gg := g
+        if n := (env.get("AIL_LLM_ACE_CHECK") else "").to_int()
+            return ace_check(m, gg, ace_prompt(tk, base), n)
+    if gg := g
+        io.eprint("[Ace-LM] GPU plan: {device}, 2 streams of {max_seq} positions, weights ready in {gg.upload_ms} ms")
     codes_in := j0.text("audio_codes", "")
     stem := if r := req_path.rfind(".") then req_path.chars()[..r].join("") else req_path
     ext := if r := req_path.rfind(".") then req_path.chars()[r..].join("") else ".json"
@@ -1017,13 +1101,14 @@ pub fn ace_lm_main(args List[str]) ! Fail
         if codes_in == ""
             plan, codes := ace_generate(
                 m,
+                g,
                 tk,
                 base,
                 s,
                 (lm_seed + b) & 0xffffffff,
                 use_cot,
                 use_fsm,
-            )
+            )?
             ace = plan
             codes_s = [c.to_str() for c in codes].join(",")
             if dump_tokens != "" and b == 0
