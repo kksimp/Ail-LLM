@@ -1605,7 +1605,12 @@ in single precision. The reference's numbers are those of PyTorch in single prec
 CPU; at temperature 0 the words match it on the test recordings and the word times are the
 same or within 40 ms. Where a window falls back to sampling, the draws differ from PyTorch's,
 so that window's text (and the windows it prompts) can differ, as between any two runners.
-`AIL_LLM_WHISPER_PROF=1` prints the encoder's stage times.
+`AIL_LLM_WHISPER_PROF=1` prints the encoder's and the decoder's stage times. Each product
+takes its tokens in chunks of about 320 KiB in single precision (`AIL_LLM_WHISPER_TOKB`
+bytes; 64 tokens for rows of 1,280, 16 for the MLP's second product), so they stay in a
+512 KiB second-level cache: on a 5900X the 180 s recording went from 72.0 to 65.8 s
+(second MLP product 1.9-2.2 to 1.1-1.3 s a window), level on a 2 MiB-cache Xeon.
+`AIL_LLM_WHISPER_TOKS` sets the count outright.
 
 ## Drafts
 
@@ -2228,6 +2233,14 @@ on rows padded to 16 numbers. The rest of the gap is mostly attention (`softmax_
 double, about 40% of a transformer layer): with AIL's single-precision attention kernel
 (`attend_f32`, pending in AIL) the same song takes 13.7-14.1 s.
 On the 3 min song: ail-llm 141 s, PyTorch AVX2 only 81 s, as is 64 s.
+On the PC (Ryzen 9 5900X, WSL2) at 12 threads: 20 s in 8.9 s against PyTorch's 5.9 s, the 3 min
+song in 67 s against 40 s. Each segment adds its weighted share straight into the stems (kept
+in single precision, as the reference keeps them), the transposed convolutions walk their input
+step by step instead of holding the whole product, the MLX file's mapping is released once it is
+converted and the input file's bytes die after decoding: on 4 cloud cores the 3 min song peaks at
+1.39 GB with PyTorch's file (it was 3.0 GB, then 2.2 GB) and the 20 s song at 0.93 GB (1.31 GB). GELU and the gates' sigmoids run as plain passes the
+compiler vectorizes. About a third of the CPU time is the product kernel itself; attention's
+`softmax_rows` and its narrow (64-number) products are the largest part left.
 
 ## Dereverberation (`dereverb`)
 
