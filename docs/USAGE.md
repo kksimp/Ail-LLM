@@ -399,6 +399,18 @@ The gated delta net's value heads stay in Hugging Face's order (value head `h` r
 not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
 prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 
+**ACE-Step's planner.** `ail-llm ace-lm --models DIR --request JSON` is acestep.cpp's `ace-lm`
+(`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
+metadata the request lacks under the same constraint machine (phase 1), writes the audio
+codes with classifier-free guidance (phase 2), and writes `request0.json` beside the request
+with the same progress lines on standard error. Its model files (`acestep-5Hz-lm-*.gguf`,
+architecture `acestep-lm`) load as Qwen3 (`src/llm/acestep.ail` renames the header). Generate
+mode only; `--device`, `--max-seq`, `--no-fa`, `--no-batch-cfg` and `--clamp-fp16` are taken
+and ignored. Against ace-lm on the CPU (0.6B Q8_0, 2026-12-19): phase 2's prompt ids are the
+same, phase 1's greedy text the same but one digit, and phase 2's first code distribution
+within 0.013 nats (KL); the codes themselves differ, as any two backends' do. It runs on the
+CPU for now.
+
 `--gpu-token q35` runs such a directory's whole token on the GPU through ail-llm's own plan
 (`src/llm/gq35.ail`; also `./run.sh q35 MODEL_DIR PROMPT [N]` and `./run.sh q35bench`): one
 command buffer a token, the 4-bit products by std.gpu.quant's `gemv_u4f` and, for prompt
