@@ -2337,12 +2337,14 @@ from its PyTorch file; the tokenizer is the folder's `tokenizer.json`.
 
 ```sh
 python3 tools/pt_to_safetensors.py MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once
-./run.sh clap MODEL_DIR song.wav
+./run.sh clap MODEL_DIR song.wav [--prompts prompts.json]
 ```
 
 It prints the engine's JSON line: up to three 10 s clips (at 20, 45 and 70 % of a song longer
-than 30 s, else the first 10 s, repeated to fill 10 s), each scored against the 84
-descriptions ("a song with ..."), the mean cosine of each turned into a z-score; `tags` are the
+than 30 s, else the first 10 s, repeated to fill 10 s), each scored against the
+descriptions ("a song with ..."; the engine's 84 by default, or the caller's with `--prompts
+FILE`: `{"tags": [...], "effects": {"description": "effect", ...}}`, effects also as
+`[description, effect]` pairs), the mean cosine of each turned into a z-score; `tags` are the
 sound descriptions with z above 1 among the top ten (eight at most), `effects` the production
 effects above 1 (six at most), `scores` the top twenty, rounded to two places. The input must
 be a 48 kHz WAV (the model's rate; channels are averaged). Timings go to standard error;
