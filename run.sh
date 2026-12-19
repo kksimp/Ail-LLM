@@ -173,6 +173,13 @@ case "$cmd" in
         shift
         AIL_LLM_BIN="$exe" exec tools/bench/bench.sh "$@"
         ;;
+    q35bench)
+        build
+        shift
+        model="${1:?MODEL_DIR}"
+        shift
+        exec python3 tools/bench/q35bench.py "$exe" "$model" "$@"
+        ;;
     attbench)
         build
         shift

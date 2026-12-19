@@ -330,7 +330,10 @@ Generation is greedy unless `--sample` or any sampling flag is given (`--temp T`
 from the model's `generation_config.json`, else Hugging Face's defaults (temperature 1, top-k
 50, top-p 1, no penalty), and `--temp 0` is greedy after the penalty. The chain runs in
 Hugging Face's order: repetition penalty (over the prompt and the output), temperature,
-top-k, top-p, min-p. Random numbers are xoshiro256** seeded through splitmix64, so a seed
+top-k, top-p, min-p. `--sample-order mlx` takes mlx-lm's order instead (top-p and min-p on the
+probabilities at temperature 1, then top-k, then the draw at the temperature), and
+`--presence-penalty P` is mlx-lm's: `P` comes off the logit of each token among the last 20 of
+the prompt and the output, once a token (`serve`: `presence_penalty`, `sample_order`). Random numbers are xoshiro256** seeded through splitmix64, so a seed
 gives the same tokens everywhere; with no `--seed` the clock picks one and it is printed.
 
 Greedy decoding with no repeat penalty needs only the largest logit, so the generation loop
@@ -385,6 +388,37 @@ identical bit for bit: the block kernel quantizes each token's inputs as the one
 kernel does and gets the same exact integer sums per group. With 4-bit weights the inputs
 are scaled so that a group's sum stays below 2^25, which lets the block kernel carry two
 tokens in each float lane (one multiply-add does both) and still be exact.
+
+**MLX directories of other architectures.** A directory whose `model_type` is Qwen 3.5's
+(`qwen3_5`, as `mlx-community/Qwen3.5-4B-MLX-4bit`) runs through the GGUF loader
+(`src/llm/mlxg.ail`): `config.json` becomes the metadata llama.cpp's converter writes, each
+tensor gets its GGUF name, the 4- and 8-bit matrices stay in the mapped file (`FMT_MLX`) and
+the small tensors are read once with the converter's changes (`ssm_a` is `-exp(A_log)`).
+The gated delta net's value heads stay in Hugging Face's order (value head `h` reads key head
+`h / (nv / nk)`, `Gdn.kdiv`), where llama.cpp's converter reorders them; the vision tower is
+not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
+prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
+
+**ACE-Step's planner.** `ail-llm ace-lm --models DIR --request JSON` is acestep.cpp's `ace-lm`
+(`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
+metadata the request lacks under the same constraint machine (phase 1), writes the audio
+codes with classifier-free guidance (phase 2), and writes `request0.json` beside the request
+with the same progress lines on standard error. Its model files (`acestep-5Hz-lm-*.gguf`,
+architecture `acestep-lm`) load as Qwen3 (`src/llm/acestep.ail` renames the header). Generate
+mode only; `--device`, `--max-seq`, `--no-fa`, `--no-batch-cfg` and `--clamp-fp16` are taken
+and ignored. Against ace-lm on the CPU (0.6B Q8_0, 2026-12-19): phase 2's prompt ids are the
+same, phase 1's greedy text the same but one digit, and phase 2's first code distribution
+within 0.013 nats (KL); the codes themselves differ, as any two backends' do. It runs on the
+CPU for now.
+
+`--gpu-token q35` runs such a directory's whole token on the GPU through ail-llm's own plan
+(`src/llm/gq35.ail`; also `./run.sh q35 MODEL_DIR PROMPT [N]` and `./run.sh q35bench`): one
+command buffer a token, the 4-bit products by std.gpu.quant's `gemv_u4f` and, for prompt
+passes of up to `AIL_LLM_Q35_PASS` (64) tokens, `gemm_u4f` where the device has SIMD groups,
+else a threadgroup product (`AIL_LLM_Q35_GEMV=tg` forces it). Its numbers are not the CPU's
+bits; the greedy tokens were the CPU's and mlx-lm's on the checked prompts (lavapipe,
+2026-12-19). The recurrent state cannot go back, so a request reuses the device's positions
+only when it extends the last one.
 
 `./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
@@ -1927,6 +1961,42 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
   repeats only), and the output is that of plain decoding. The `--hello` line says
   `"helper": true` when one was placed.
 
+## Source separation (`demucs`)
+
+`demucs` splits a song into four stems (drums, bass, other, vocals) with the hybrid
+transformer splitter the music engine uses, read from its safetensors file (half
+precision, read in place; `src/media/demucs.ail`). A 4096-point STFT branch (real and
+imaginary parts as channels) and a waveform branch each run four encoder layers, a
+cross-domain transformer (five layers a branch, the middle two attending across) joins
+them, and four decoder layers each give the spectrogram (inverse STFT) and the waveform
+parts of each stem. The separation is the reference separators' (`apply_model` of the
+PyTorch package and of its MLX port, as the engine runs it: one shift, overlap 0.25,
+seed 0): the mix is shifted by a random offset of up to half a second (Python's
+`random.Random(seed).randint`, so the same offset), cut into 7.8 s segments that overlap by
+a quarter, and the segments are cross-faded with a triangular weight.
+
+```sh
+./run.sh demucs MODEL.safetensors song.wav -o stems          # stems/drums.wav ... stems/vocals.wav
+./run.sh demucs MODEL.safetensors song.wav --f32 --raw all.f32 --verbose
+```
+
+| option | what it does |
+|---|---|
+| `-o DIR` | where the four WAV files go (`separated`) |
+| `--f32` | 32-bit float WAV files (default 16-bit); either way each stem is divided by `max(1.01 peak, 1)` first, the reference's `rescale` |
+| `--raw FILE` | also every stem's samples unscaled as little-endian `f32`, stem then channel |
+| `--shifts N` | random shifts averaged (1); 0 takes none |
+| `--seed S` | the shifts' seed (0) |
+| `--overlap F` | segment overlap (0.25) |
+| `--verbose` | each segment's time on standard error; `DM_PROF=1` times each layer |
+
+The input is a 44.1 kHz WAV file (16, 24 or 32-bit integers or 32/64-bit float; mono is
+taken as two equal channels). The products run in single precision (`scores32_f16`, the
+weights' halves widened exactly), norms and the rest in double. Against the PyTorch
+package in `float32` on a synthetic 20 s song (one shift, seed 0) every stem is within
+2.7e-6 (SNR 100-131 dB); each layer's output is within ~1e-6 of PyTorch's.
+Speed on 4 x86-64 cores: 20 s of audio in 24.3 s, PyTorch 9.7 s.
+
 ## Layout
 
 ```
@@ -1941,6 +2011,7 @@ src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
 src/media/whisper_ops.ail  products over half-precision rows, layer norm, GELU, attention, log-mel, WAV input
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
+src/llm/mlxg.ail       an MLX directory read as a GGUF file (Qwen 3.5): metadata from config.json, GGUF names, matrices in place
 src/llm/gmoe.ail       the mixtures' experts on the GPU (`--gpu-moe exact`): block kernels, folds, a pass's tokens batched
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
@@ -1983,6 +2054,8 @@ src/llm/chat.ail       chat templates (the ChatML family)
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
+src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
+src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
 tools/ref/ref.py       NumPy reference forward pass (test oracle only)
