@@ -92,11 +92,19 @@ fn g3_buf(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
 fn g3_zero(dev gpu.Device, n int) gpu.Buffer ! Fail
     g3_buf(dev, [0.0 for _i in 0..n.max(1)])
 
+fn g3_weights(dev gpu.Device, d bytes, off int, n int, copy bool) gpu.Buffer ! gpu.GpuError
+    if copy
+        return dev.upload_range(d, off, n)?
+    dev.map_range(d, off, n)?
+
 fn g3_mat(dev gpu.Device, m Model, q QLin) G3Mat ! Fail
     if not g3_fmt_ok(q.fmt)
         return Fail(msg: "--gpu-token g3: a matrix in format {q.fmt}, not Q8_0, Q6_K, Q4_K, F16 or F32")
     n := q.rows * g3_row_bytes(q.fmt, q.cols)
-    w := dev.map_range(m.d, q.woff, n) else err
+    # The file's own pages (no copy), or with AIL_LLM_G3_COPY=1 a copy the
+    # system cannot page out.
+    copy := (env.get("AIL_LLM_G3_COPY") else "") == "1"
+    w := g3_weights(dev, m.d, q.woff, n, copy) else err
         return Fail(msg: "--gpu-token g3: {err}")
     G3Mat(w: w, fmt: q.fmt, rows: q.rows, cols: q.cols)
 
@@ -480,28 +488,36 @@ G3_MSL := """
     }
 
     // One query head's attention over its stream's positions 0..pos: a threadgroup of 256 a (token, head).
+    // One query head's attention over its stream's positions 0..pos: a threadgroup of 256 a (token, head). The query
+    // is kept in threadgroup memory; the scores a position a thread (float4 loads); the values in 256 / (hd / 4) parts of
+    // the positions at once, each thread four features, the parts summed at the end.
     kernel void g3_attn(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]], device const float *vc [[buffer(2)]],
         device const int *tp [[buffer(3)]], device float *sc [[buffer(4)]], device float *out [[buffer(5)]],
         constant int &nh [[buffer(6)]], constant int &nkv [[buffer(7)]], constant int &hd [[buffer(8)]], constant int &maxn [[buffer(9)]],
         constant int &scaleb [[buffer(10)]],
         uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
         threadgroup float sh[256];
+        threadgroup float4 qs[64];
+        threadgroup float4 pt[256];
         int tt = int(gid) / nh;
         int h = int(gid) % nh;
         int st = tp[2 * tt];
         int pos = tp[2 * tt + 1];
         int kh = h / (nh / nkv);
-        int w = nkv * hd;
+        int w4 = nkv * hd / 4;
+        int hd4 = hd / 4;
         float scale = as_type<float>(scaleb);
-        device const float *qh = q + long(tt) * long(nh * hd) + long(h * hd);
-        device const float *kbase = kc + long(st) * long(maxn) * long(w) + long(kh * hd);
-        device const float *vbase = vc + long(st) * long(maxn) * long(w) + long(kh * hd);
+        device const float4 *qh = (device const float4 *)(q + long(tt) * long(nh * hd) + long(h * hd));
+        device const float4 *kbase = (device const float4 *)(kc + long(st) * long(maxn) * long(nkv * hd) + long(kh * hd));
+        device const float4 *vbase = (device const float4 *)(vc + long(st) * long(maxn) * long(nkv * hd) + long(kh * hd));
         device float *s = sc + long(gid) * long(maxn);
+        if (int(t) < hd4) qs[t] = qh[t];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         float mx = -INFINITY;
         for (int p = int(t); p <= pos; p += 256) \{
-            device const float *k = kbase + long(p) * long(w);
+            device const float4 *k = kbase + long(p) * long(w4);
             float d = 0.0f;
-            for (int c = 0; c < hd; c++) d += qh[c] * k[c];
+            for (int c = 0; c < hd4; c++) d += dot(qs[c], k[c]);
             d = d * scale;
             s[p] = d;
             mx = max(mx, d);
@@ -523,10 +539,20 @@ G3_MSL := """
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         float tot = sh[0];
-        for (int c = int(t); c < hd; c += 256) \{
-            float a = 0.0f;
-            for (int p = 0; p <= pos; p++) a += s[p] * vbase[long(p) * long(w) + long(c)];
-            out[long(tt) * long(nh * hd) + long(h * hd) + long(c)] = a / tot;
+        int np = 256 / hd4;
+        int c4 = int(t) % hd4;
+        int part = int(t) / hd4;
+        float4 acc = float4(0.0f);
+        if (part < np) \{
+            for (int p = part; p <= pos; p += np) acc += s[p] * vbase[long(p) * long(w4) + long(c4)];
+        }
+        pt[t] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(t) < hd4) \{
+            float4 a = float4(0.0f);
+            for (int i = 0; i < np; i++) a += pt[i * hd4 + int(t)];
+            device float4 *o4 = (device float4 *)(out + long(tt) * long(nh * hd) + long(h * hd));
+            o4[t] = a / tot;
         }
     }
 
