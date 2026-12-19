@@ -284,6 +284,9 @@ fn adit_attend_all(
         out.extend(t)
     out
 
+## Tokens of one MLP chunk (`adit_forward`): 512 x 6144 numbers a list.
+ADIT_MLP_CHUNK := 512
+
 ## Query tokens a call of `attend_f16` takes at once: the rows share each block of keys and values widened once.
 ADIT_ATT_TILE := 32
 
@@ -431,6 +434,89 @@ fn adit_mms(m AditModel, qs List[llm.QLin], xs List[List[float]]) List[List[List
         return r
     llm.media_mms(m.d, m.bf, qs, xs)
 
+## One layer's self-attention block on `h`, the new `h`. A function of its
+## own, so its intermediate lists are dropped when it returns (3 min songs).
+fn adit_sa(m AditModel, r AditRun, l AditLayer, h List[List[float]], ada List[float], mut pf List[int], mut tk int) List[List[float]]
+    s := h.len()
+    qs, ks, vs := adit_sa_qkv(m, r, l, h, ada, mut pf, mut tk)
+    att := adit_attend_all(qs, ks, vs, s, m.nh, m.nkv, m.hd, if l.sliding then m.win else 0)
+    adit_mark(mut pf, 4, mut tk)
+    out := adit_gated_add(h, adit_mm(m, l.o, att), ada, 2)
+    adit_mark(mut pf, 5, mut tk)
+    out
+
+## The self-attention's queries (normed, rotated) and its keys and values in
+## half-precision blocks a kv head, from `h`; the products' lists are dropped
+## on return.
+fn adit_sa_qkv(
+    m AditModel,
+    r AditRun,
+    l AditLayer,
+    h List[List[float]],
+    ada List[float],
+    mut pf List[int],
+    mut tk int,
+)(List[List[float]], List[List[bytes]], List[List[bytes]])
+    s := h.len()
+    na := adit_adaln(h, l.sa_norm, m.eps, ada, 0, 1)
+    adit_mark(mut pf, 1, mut tk)
+    qkv := adit_mms(m, [l.q, l.k, l.v], na)
+    adit_mark(mut pf, 2, mut tk)
+    qs := [
+        adit_rope_heads(adit_head_rms(qkv[0][j], l.qn, m.hd, m.eps), r, j, m.nh, m.hd) par
+        for j in 0..s
+    ]
+    kr := [
+        adit_rope_heads(adit_head_rms(qkv[1][j], l.kn, m.hd, m.eps), r, j, m.nkv, m.hd) par
+        for j in 0..s
+    ]
+    ks := [adit_kv_blocks(kr, g, m.hd, false) for g in 0..m.nkv]
+    vs := [adit_kv_blocks(qkv[2], g, m.hd, true) for g in 0..m.nkv]
+    adit_mark(mut pf, 3, mut tk)
+    (qs, ks, vs)
+
+## One layer's cross-attention block (no gate) on `h`, the new `h`.
+fn adit_ca(m AditModel, r AditRun, l AditLayer, li int, h List[List[float]], mut pf List[int], mut tk int) List[List[float]]
+    s := h.len()
+    if r.cst.len() > 0
+        c := r.cst[li]
+        out := [adit_add_vec(h[j], c) par for j in 0..s]
+        adit_mark(mut pf, 8, mut tk)
+        return out
+    else
+        nc := [adit_rmsn(h[j], l.ca_norm, m.eps) par for j in 0..s]
+        cq := adit_mm(m, l.cq, nc)
+        cqs := [adit_head_rms(cq[j], l.cqn, m.hd, m.eps) par for j in 0..s]
+        adit_mark(mut pf, 6, mut tk)
+        ca := adit_attend_all(cqs, r.cks[li], r.cvs[li], r.enc_n, m.nh, m.nkv, m.hd, 0)
+        adit_mark(mut pf, 7, mut tk)
+        out := adit_add_rows(h, adit_mm(m, l.co, ca))
+        adit_mark(mut pf, 8, mut tk)
+        return out
+
+## One layer's MLP block on `h`, the new `h`.
+fn adit_mlp(m AditModel, l AditLayer, h List[List[float]], ada List[float], mut pf List[int], mut tk int) List[List[float]]
+    s := h.len()
+    nm := adit_adaln(h, l.mlp_norm, m.eps, ada, 3, 4)
+    adit_mark(mut pf, 1, mut tk)
+    # In chunks of tokens, so the 3 x `ffn` wide lists of only one chunk
+    # live at a time (each token's numbers are those of the whole block).
+    mut dn := List[List[float]]()
+    dn.reserve(s)
+    mut c0 := 0
+    while c0 < s
+        c1 := s.min(c0 + ADIT_MLP_CHUNK)
+        gu := adit_mms(m, [l.gate, l.up], nm[c0..c1])
+        adit_mark(mut pf, 9, mut tk)
+        g0 := gu[0]
+        g1 := gu[1]
+        f := [adit_swiglu(g0[j], g1[j]) par for j in 0..c1 - c0]
+        adit_mark(mut pf, 10, mut tk)
+        dn.extend(adit_mm(m, l.down, f))
+        adit_mark(mut pf, 11, mut tk)
+        c0 = c1
+    adit_gated_add(h, dn, ada, 5)
+
 pub fn adit_forward(m AditModel, r AditRun, xin List[List[float]], t float, mut pf List[int]) List[List[float]]
     mut tk := time.mono_ns()
     nf := xin.len()
@@ -445,51 +531,9 @@ pub fn adit_forward(m AditModel, r AditRun, xin List[List[float]], t float, mut 
     for li in 0..m.layers.len()
         l := m.layers[li]
         ada := [l.sst[i] + tproj[i] for i in 0..6 * m.dim]
-        # Self-attention.
-        na := adit_adaln(h, l.sa_norm, m.eps, ada, 0, 1)
-        adit_mark(mut pf, 1, mut tk)
-        qkv := adit_mms(m, [l.q, l.k, l.v], na)
-        adit_mark(mut pf, 2, mut tk)
-        qs := [
-            adit_rope_heads(adit_head_rms(qkv[0][j], l.qn, m.hd, m.eps), r, j, m.nh, m.hd) par
-            for j in 0..s
-        ]
-        kr := [
-            adit_rope_heads(adit_head_rms(qkv[1][j], l.kn, m.hd, m.eps), r, j, m.nkv, m.hd) par
-            for j in 0..s
-        ]
-        ks := [adit_kv_blocks(kr, g, m.hd, false) for g in 0..m.nkv]
-        vs := [adit_kv_blocks(qkv[2], g, m.hd, true) for g in 0..m.nkv]
-        adit_mark(mut pf, 3, mut tk)
-        att := adit_attend_all(qs, ks, vs, s, m.nh, m.nkv, m.hd, if l.sliding then m.win else 0)
-        adit_mark(mut pf, 4, mut tk)
-        h = adit_gated_add(h, adit_mm(m, l.o, att), ada, 2)
-        adit_mark(mut pf, 5, mut tk)
-        # Cross-attention (no gate).
-        if r.cst.len() > 0
-            c := r.cst[li]
-            h = [adit_add_vec(h[j], c) par for j in 0..s]
-            adit_mark(mut pf, 8, mut tk)
-        else
-            nc := [adit_rmsn(h[j], l.ca_norm, m.eps) par for j in 0..s]
-            cq := adit_mm(m, l.cq, nc)
-            cqs := [adit_head_rms(cq[j], l.cqn, m.hd, m.eps) par for j in 0..s]
-            adit_mark(mut pf, 6, mut tk)
-            ca := adit_attend_all(cqs, r.cks[li], r.cvs[li], r.enc_n, m.nh, m.nkv, m.hd, 0)
-            adit_mark(mut pf, 7, mut tk)
-            h = adit_add_rows(h, adit_mm(m, l.co, ca))
-            adit_mark(mut pf, 8, mut tk)
-        # MLP.
-        nm := adit_adaln(h, l.mlp_norm, m.eps, ada, 3, 4)
-        adit_mark(mut pf, 1, mut tk)
-        gu := adit_mms(m, [l.gate, l.up], nm)
-        adit_mark(mut pf, 9, mut tk)
-        g0 := gu[0]
-        g1 := gu[1]
-        f := [adit_swiglu(g0[j], g1[j]) par for j in 0..s]
-        adit_mark(mut pf, 10, mut tk)
-        h = adit_gated_add(h, adit_mm(m, l.down, f), ada, 5)
-        adit_mark(mut pf, 11, mut tk)
+        h = adit_sa(m, r, l, h, ada, mut pf, mut tk)
+        h = adit_ca(m, r, l, li, h, mut pf, mut tk)
+        h = adit_mlp(m, l, h, ada, mut pf, mut tk)
     # Output: AdaLN from the embedding, then proj_out back to frames.
     oss := [m.out_ss[i] + temb[i % m.dim] for i in 0..2 * m.dim]
     no := adit_adaln(h, m.norm_out, m.eps, oss, 0, 1)
