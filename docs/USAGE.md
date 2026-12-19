@@ -330,7 +330,10 @@ Generation is greedy unless `--sample` or any sampling flag is given (`--temp T`
 from the model's `generation_config.json`, else Hugging Face's defaults (temperature 1, top-k
 50, top-p 1, no penalty), and `--temp 0` is greedy after the penalty. The chain runs in
 Hugging Face's order: repetition penalty (over the prompt and the output), temperature,
-top-k, top-p, min-p. Random numbers are xoshiro256** seeded through splitmix64, so a seed
+top-k, top-p, min-p. `--sample-order mlx` takes mlx-lm's order instead (top-p and min-p on the
+probabilities at temperature 1, then top-k, then the draw at the temperature), and
+`--presence-penalty P` is mlx-lm's: `P` comes off the logit of each token among the last 20 of
+the prompt and the output, once a token (`serve`: `presence_penalty`, `sample_order`). Random numbers are xoshiro256** seeded through splitmix64, so a seed
 gives the same tokens everywhere; with no `--seed` the clock picks one and it is printed.
 
 Greedy decoding with no repeat penalty needs only the largest logit, so the generation loop
@@ -395,6 +398,15 @@ The gated delta net's value heads stay in Hugging Face's order (value head `h` r
 `h / (nv / nk)`, `Gdn.kdiv`), where llama.cpp's converter reorders them; the vision tower is
 not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
 prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
+
+`--gpu-token q35` runs such a directory's whole token on the GPU through ail-llm's own plan
+(`src/llm/gq35.ail`; also `./run.sh q35 MODEL_DIR PROMPT [N]` and `./run.sh q35bench`): one
+command buffer a token, the 4-bit products by std.gpu.quant's `gemv_u4f` and, for prompt
+passes of up to `AIL_LLM_Q35_PASS` (64) tokens, `gemm_u4f` where the device has SIMD groups,
+else a threadgroup product (`AIL_LLM_Q35_GEMV=tg` forces it). Its numbers are not the CPU's
+bits; the greedy tokens were the CPU's and mlx-lm's on the checked prompts (lavapipe,
+2026-12-19). The recurrent state cannot go back, so a request reuses the device's positions
+only when it extends the last one.
 
 `./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
