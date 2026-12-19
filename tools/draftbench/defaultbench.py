@@ -26,10 +26,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def ail(binary, model, path, n, threads, flags, lookup):
-    cmd = [binary, model, "--prompt-file", path, "-n", str(n), "--quiet", "--threads", str(threads)] + flags
+    # ail-llm's `--threads` is the helper's; the pool size is AIL_THREADS.
+    cmd = [binary, model, "--prompt-file", path, "-n", str(n), "--quiet"] + flags
     if not lookup:
         cmd.append("--no-lookup")
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    env = dict(os.environ, AIL_THREADS=str(threads))
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if p.returncode != 0:
         sys.exit(f"failed ({p.returncode}): {' '.join(cmd)}\n{p.stderr[-2000:]}")
     m = re.search(r"generated (\d+) tok in (\d+) ms", p.stderr)
