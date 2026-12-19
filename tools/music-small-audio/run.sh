@@ -18,13 +18,14 @@ MODEL="$W/models/dereverb-room.fp16.onnx"
 if [ ! -f "$MODEL" ]; then cp "$SRC" "$MODEL" || { say "cannot copy $SRC"; exit 1; }; fi
 cp "$HERE/voice20.wav" "$HERE/engine_dereverb.py" "$OUT/"
 
-# ail-llm at the PR branch
+# ail-llm at BRANCH (default main)
 R="$W/Ail-LLM"
 if [ ! -d "$R/.git" ]; then
     url="$(git -C "$HOME/ail-train-work/ail-llm-chat" remote get-url origin 2>/dev/null || echo https://github.com/kksimp/Ail-LLM.git)"
     git clone -q "$url" "$R" || { say "clone failed"; exit 1; }
 fi
-git -C "$R" fetch -q origin claude/project-thread-9nfna9 && git -C "$R" checkout -q --detach FETCH_HEAD || { say "fetch failed"; exit 1; }
+BRANCH="${BRANCH:-main}"
+git -C "$R" fetch -q origin "$BRANCH" && git -C "$R" checkout -q --detach FETCH_HEAD || { say "fetch failed"; exit 1; }
 say "ail-llm $(git -C "$R" log --oneline -1)"
 (cd "$R" && ./run.sh build > "$OUT/build.log" 2>&1) || { say "build failed, see $OUT/build.log"; tail -20 "$OUT/build.log"; exit 1; }
 
