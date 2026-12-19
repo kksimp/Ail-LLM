@@ -1638,6 +1638,34 @@ assistant against 15.8 plain). llama.cpp gains with it on this box (19.3 tok/s a
 13.1 plain). Prompts gain: 145 tokens with `--act 8` 16.4 tok/s a token at a time, 33.1 in
 passes (cloud x86, 4 threads); without `--act 8` the passes gain nothing on this box.
 
+**The model's own multi-token prediction blocks.** `--helper mtp` drafts with the blocks
+that Qwen 3.5 and 3.6 (`qwen35`, `qwen35moe`) and GLM 4.5 and later (`glm4`, `glm4moe`)
+files keep after their layers (`nextn_predict_layers`; [src/llm/mtp.ail](../src/llm/mtp.ail)),
+which the main pass leaves out, as llama.cpp's `--spec-type draft-mtp` runs them. Files
+that keep the blocks in a sidecar (llama.cpp's `mtp-MODEL.gguf`, as ggml-org publishes
+Qwen 3.5 4B and Qwen 3.6) take `--helper mtp-MODEL.gguf`. At position P the block reads
+token P and the main model's last hidden state at P - 1 after its final norm, each
+RMS-normed, joined, through `eh_proj`, then its one layer with a cache of its own and its
+norm; its state gives the logits through the head, and the next drafted position reads it.
+It runs in turn with the main model (CPU decode). A draft scores the head's first 32,768
+rows (`MTP_ROWS`; BPE vocabularies keep their frequent tokens first) and the prefix's
+tokens past them, or the whole head where more than one token of the prefix in ten is past
+them (Chinese, say); `--helper-head N` sets the rows. The drafts go through the usual
+checked pass and the self-check, so output is the main model's alone.
+
+Measured (cloud x86, 4 threads, greedy, `--act 8`, 6 prompts of
+`tools/draftbench/mtp/mtpbench.py`, 96 tokens, best of 2): output the same as plain
+decoding, and where the two runs had the same prefix the drafts were llama.cpp's
+`draft-mtp` ones (Qwen 3.5 0.8B: `311 198 1445` after 37 tokens in both). Qwen 3.5 4B
+Q4_K_M with ggml-org's Q4_0 sidecar: 8.0 tok/s plain, 7.9 with `--helper mtp-...gguf`
+(65-80% of drafted tokens chosen), llama.cpp 8.6 plain and 11.3 with `draft-mtp`. The
+drafts are good; what does not pay here is the check: a pass of 2 tokens costs 1.2-1.5 steps
+and of 4 tokens 1.8-2.3 (products 1.8 times one token's), llama.cpp's about 1.3, so the
+self-check keeps it off most of the time. Qwen 3.5 0.8B Q8_0 (blocks in the file): plain
+27.8, with the blocks 23.7 (whole head), llama.cpp 41.2 plain and 38.8 with `draft-mtp` (its head is a
+third of a step). It is kept for machines where a pass of a few tokens is cheap (bandwidth-
+bound ones) and for when the few-token kernels are.
+
 ## The checker gate, an opt-in mode (`--gate`)
 
 Off unless asked for. With `--gate` each finished line of generated AIL is checked by
@@ -1832,7 +1860,7 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
     [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact]
     [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh [--gpu-ctx N]]
     [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]
-    [--helper MODEL_DIR [--helper-k K] [--helper-p P] [--helper-threads N]
+    [--helper MODEL_DIR|mtp [--helper-k K] [--helper-p P] [--helper-threads N]
         [--helper-act 8|exact] [--helper-head N] [--threads N] [--helper-force]]
     [--hello] [--cancel-file PATH]
 ```
