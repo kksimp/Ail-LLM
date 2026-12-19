@@ -1,0 +1,302 @@
+use std.env
+use std.task
+use std.time
+
+## The voice converter end to end, as the reference's inference with pitch conditioning runs it: both clips at
+## 44.1 kHz (the reference cut to 25 s), content features of each at 16 kHz, the reference's mels, speaker vector and
+## pitch, the source's pitch (shifted by whole semitones when asked), the length regulator, then the diffusion
+## transformer window by window (the reference's mels as the prompt, at most 30 s of frames in all, 16 frames of
+## overlap cross-faded) and the vocoder in short overlapping pieces.
+
+## Every model of the converter, loaded once.
+pub struct SvModels
+    pub wt SvWeights
+    pub dit SvDit
+    pub voc SvVoc
+    pub content SvContent
+    pub spk SvSpk
+    pub pitch SvPitch
+
+pub fn sv_models(file str) SvModels ! Fail
+    wt := sv_open(file)?
+    for p in ["dit.estimator.x_embedder.weight", "lr.content_in_proj.weight", "voc.conv_pre.weight", "content.encoder.conv1.weight", "spk.head.conv1.weight", "pitch.cnn.weight"]
+        if not wt.has(p)
+            return Fail(msg: "{file}: no {p}; convert the checkpoints with tools/media/seedvc_convert.py")
+    SvModels(wt: wt, dit: sv_dit(wt), voc: sv_voc(wt), content: sv_content_model(wt), spk: sv_spk(wt), pitch: sv_pitch(wt))
+
+## Settings of one conversion.
+pub struct SvOpts
+    pub steps int
+    pub cfg float
+    pub shift int
+    pub seed int
+    # Frames of mels the vocoder takes at a time, and the frames of context on each side (0: the whole window).
+    pub piece int
+    pub piece_ctx int
+
+pub fn sv_default_opts() SvOpts
+    SvOpts(steps: 30, cfg: 0.7, shift: 0, seed: 0, piece: 96, piece_ctx: 12)
+
+SV_SR := 44100
+SV_HOP := 512
+
+## `xs` resampled from `orig` Hz to `new` Hz as torchaudio's default (`sinc_interp_hann`, 6 zero crossings, roll-off
+## 0.99): `ceil(new * len / orig)` samples.
+pub fn sv_resample(xs List[float], orig0 int, new0 int) List[float]
+    if orig0 == new0
+        return xs
+    g := orig0.gcd(new0)
+    orig := orig0 / g
+    new := new0 / g
+    base := orig.min(new).to_float() * 0.99
+    width := (6.0 * orig.to_float() / base).ceil().to_int()
+    kl := 2 * width + orig
+    mut k := List[float]()
+    for i in 0..new
+        for j in 0..kl
+            idx := (j - width).to_float() / orig.to_float()
+            mut t := (-(i.to_float()) / new.to_float() + idx) * base
+            t = t.max(-6.0).min(6.0)
+            w := (t * float.PI / 6.0 / 2.0).cos()
+            tp := t * float.PI
+            s := if tp == 0.0 then 1.0 else tp.sin() / tp
+            k.push(sv_r(s * w * w * base / orig.to_float()))
+    n := xs.len()
+    nout := (new * n + orig - 1) / orig
+    nb := (nout + new - 1) / new
+    parts := [sv_resample_part(xs, k, orig, new, width, kl, nout, b * 256, nb.min(b * 256 + 256)) par for b in 0..(nb + 255) / 256]
+    parts.flatten()
+
+fn sv_resample_part(xs List[float], k List[float], orig int, new int, width int, kl int, nout int, b0 int, b1 int) List[float]
+    n := xs.len()
+    mut out := List[float]()
+    for b in b0..b1
+        for i in 0..new
+            if b * new + i >= nout
+                break
+            mut s := 0.0
+            for j in 0..kl
+                p := b * orig + j - width
+                if p >= 0 and p < n
+                    s += k[i * kl + j] * xs[p]
+            out.push(sv_r(s))
+    out
+
+## The converter's mel spectrogram of 44.1 kHz audio: reflected padding of 768, 2048-sample Hann frames every 512
+## (not centered), `sqrt(power + 1e-9)` through 128 Slaney-scale, Slaney-normed filters (0 Hz to 22.05 kHz), `ln`
+## floored at 1e-5. `[frame][band]`.
+pub fn sv_voc_mel(audio List[float]) List[float]
+    nfft := 2048
+    nbin := nfft / 2 + 1
+    nm := 128
+    pad := (nfft - SV_HOP) / 2
+    n := audio.len()
+    nf := (n + 2 * pad - nfft) / SV_HOP + 1
+    win := [0.5 - 0.5 * (float.TAU * i.to_float() / nfft.to_float()).cos() for i in 0..nfft]
+    mut dft := List[float]()
+    for kk in 0..nbin
+        for i in 0..nfft
+            dft.push(win[i] * (float.TAU * ((kk * i) % nfft).to_float() / nfft.to_float()).cos())
+        for i in 0..nfft
+            dft.push(-win[i] * (float.TAU * ((kk * i) % nfft).to_float() / nfft.to_float()).sin())
+    db := sv_f32_bytes(dft)
+    lo := sv_slaney(0.0)
+    hi := sv_slaney(SV_SR.to_float() / 2.0)
+    pts := [sv_slaney_hz(lo + (hi - lo) * i.to_float() / (nm + 1).to_float()) for i in 0..nm + 2]
+    mut fb := List[float]()
+    for b in 0..nm
+        en := 2.0 / (pts[b + 2] - pts[b])
+        for kk in 0..nbin
+            fk := SV_SR.to_float() / 2.0 * kk.to_float() / (nbin - 1).to_float()
+            lower := (fk - pts[b]) / (pts[b + 1] - pts[b])
+            upper := (pts[b + 2] - fk) / (pts[b + 2] - pts[b + 1])
+            fb.push(sv_r(lower.min(upper).max(0.0) * en))
+    fbb := sv_f32_bytes(fb)
+    parts := [sv_vmel_part(audio, db, fbb, pad, c * 32, nf.min(c * 32 + 32)) par for c in 0..(nf + 31) / 32]
+    parts.flatten()
+
+fn sv_slaney(f float) float
+    if f < 1000.0
+        return 3.0 * f / 200.0
+    15.0 + (f / 1000.0).ln() / (6.4.ln() / 27.0)
+
+fn sv_slaney_hz(m float) float
+    if m < 15.0
+        return 200.0 * m / 3.0
+    1000.0 * ((m - 15.0) * (6.4.ln() / 27.0)).exp()
+
+fn sv_vmel_part(audio List[float], db bytes, fbb bytes, pad int, a int, b int) List[float]
+    nfft := 2048
+    nbin := nfft / 2 + 1
+    n := audio.len()
+    mut fr := List[float]()
+    fr.reserve((b - a) * nfft)
+    for f in a..b
+        for i in 0..nfft
+            p := f * SV_HOP + i - pad
+            j := if p < 0 then -p elif p >= n then 2 * (n - 1) - p else p
+            fr.push(audio[j])
+    mut re := List[float]()
+    re.scores32_f32(fr, 0, b - a, db, 0, 4 * nfft, nfft, 2 * nbin, 1.0)
+    mut mag := List[float]()
+    mag.reserve((b - a) * nbin)
+    for i in 0..(b - a) * nbin
+        mag.push(sv_r((sv_r(re[2 * i] * re[2 * i] + re[2 * i + 1] * re[2 * i + 1]) + 0.000000001).sqrt()))
+    mut ms := List[float]()
+    ms.scores32_f32(mag, 0, b - a, fbb, 0, 4 * nbin, nbin, 128, 1.0)
+    [sv_r(v.max(0.00001).ln()) for v in ms]
+
+## Standard normal numbers from `seed` (xorshift64*, then Box-Muller), rounded to single.
+pub fn sv_normal(n int, seed int) List[float]
+    mut s := (seed * 2 + 1).to_u64()
+    mul := 2685821657736338717.to_u64()
+    mut out := List[float]()
+    out.reserve(n + 1)
+    while out.len() < n
+        s = s ^ (s >> 12)
+        s = s ^ (s << 25)
+        s = s ^ (s >> 27)
+        z := s.wrapping_mul(mul)
+        s = s ^ (s >> 12)
+        s = s ^ (s << 25)
+        s = s ^ (s >> 27)
+        y := s.wrapping_mul(mul)
+        u1 := ((z >> 11).to_int().to_float() + 1.0) / 9007199254740993.0
+        u2 := (y >> 11).to_int().to_float() / 9007199254740992.0
+        r := (-2.0 * u1.ln()).sqrt()
+        out.push(sv_r(r * (float.TAU * u2).cos()))
+        out.push(sv_r(r * (float.TAU * u2).sin()))
+    out[0..n]
+
+## The median of `xs` as torch takes it (the lower middle).
+fn sv_median(xs List[float]) float
+    s := xs.sorted()
+    s[(s.len() - 1) / 2]
+
+## Converts `src` (44.1 kHz) to the voice of `ref0` (44.1 kHz). `log` gets each stage's time in ms.
+pub fn SvModels.convert(mut self, src List[float], ref0 List[float], o SvOpts, mut log Map[str, int]) List[float]
+    refa := ref0[0..ref0.len().min(SV_SR * 25)]
+    mut t0 := time.mono_ns()
+    s16 := sv_resample(src, SV_SR, 16000)
+    r16 := sv_resample(refa, SV_SR, 16000)
+    log["resample"] = time.since_ms(t0)
+    t0 = time.mono_ns()
+    s_alt := sv_content_long(content, s16)
+    s_ori := sv_content(content, r16)
+    log["content"] = time.since_ms(t0)
+    t0 = time.mono_ns()
+    mel := sv_voc_mel(src)
+    mel2 := sv_voc_mel(refa)
+    nf := mel.len() / SV_MELS
+    nf2 := mel2.len() / SV_MELS
+    log["mel"] = time.since_ms(t0)
+    t0 = time.mono_ns()
+    fb := sv_fbank(r16, 80)
+    style := spk.embed(fb, fb.len() / 80)
+    log["speaker"] = time.since_ms(t0)
+    t0 = time.mono_ns()
+    pm_r := sv_pitch_mel(r16)
+    f0_ori := sv_decode_f0(pitch.salience(pm_r, pm_r.len() / 128), pm_r.len() / 128, 0.03)
+    pm_s := sv_pitch_mel(s16)
+    f0_alt := sv_decode_f0(pitch.salience(pm_s, pm_s.len() / 128), pm_s.len() / 128, 0.03)
+    log["pitch"] = time.since_ms(t0)
+    # The source's pitch, rounded through single precision as the reference's log and exp, shifted when asked.
+    k := 2.0.pow(o.shift.to_float() / 12.0)
+    f0s := [if f > 1.0 and o.shift != 0 then sv_r(sv_r(sv_r(f + 0.00001).ln().exp()) * k) else sv_r(sv_r(f + 0.00001).ln().exp()) for f in f0_alt]
+    t0 = time.mono_ns()
+    hid := dit.hid
+    cond := dit.regulate(s_alt, s_alt.len() / hid, nf, f0s)
+    pcond := dit.regulate(s_ori, s_ori.len() / hid, nf2, f0_ori)
+    log["regulator"] = time.since_ms(t0)
+    # Windows of at most 30 s of frames, the prompt included.
+    maxw := SV_SR / SV_HOP * 30 - nf2
+    ov := 16
+    mut out := List[float]()
+    mut prev := List[float]()
+    mut done := 0
+    mut win := 0
+    mut tc := 0
+    mut tv := 0
+    while done < nf
+        n := maxw.min(nf - done)
+        last := done + maxw >= nf
+        mut c := pcond
+        c.extend(cond[done * hid..(done + n) * hid])
+        nt := nf2 + n
+        z := sv_normal(nt * SV_MELS, o.seed + win)
+        mut prompt := mel2
+        prompt.extend([0.0 for _i in 0..n * SV_MELS])
+        t1 := time.mono_ns()
+        x := dit.sample(z, prompt, nf2, c, style, o.steps, o.cfg, nt)
+        tc += time.since_ms(t1)
+        t2 := time.mono_ns()
+        wave := self.vocode(x[nf2 * SV_MELS..], n, o)
+        tv += time.since_ms(t2)
+        ow := ov * SV_HOP
+        if done == 0
+            if last
+                out.extend(wave)
+                break
+            out.extend(wave[0..wave.len() - ow])
+            prev = wave[wave.len() - ow..]
+        else
+            body := if last then wave else wave[0..wave.len() - ow]
+            out.extend(sv_crossfade(prev, body, ow))
+            if last
+                break
+            prev = wave[wave.len() - ow..]
+        done += n - ov
+        win += 1
+    log["diffusion"] = tc
+    log["vocoder"] = tv
+    out
+
+## The reference's cross-fade: the first `ov` samples of `b` fade in (cos^2) as the last of `a` fade out.
+fn sv_crossfade(a List[float], b0 List[float], ov int) List[float]
+    mut b := b0
+    m := ov.min(b.len())
+    for i in 0..m
+        t := float.PI / 2.0 * i.to_float() / (ov - 1).to_float()
+        fo := t.cos() * t.cos()
+        fi := (float.PI / 2.0 - t).cos() * (float.PI / 2.0 - t).cos()
+        b[i] = sv_r(b[i] * fi + a[a.len() - ov + i] * fo)
+    b
+
+## `nf` frames of mels to samples in pieces of `o.piece` frames with `o.piece_ctx` frames of context on each side,
+## keeping each piece's middle (as the engine's worker vocodes).
+pub fn SvModels.vocode(self, mel List[float], nf int, o SvOpts) List[float]
+    if o.piece == 0 or nf <= o.piece + 2 * o.piece_ctx
+        return voc.run(mel, nf)
+    mut out := List[float]()
+    mut a := 0
+    while a < nf
+        b := nf.min(a + o.piece)
+        lo := (a - o.piece_ctx).max(0)
+        hi := nf.min(b + o.piece_ctx)
+        w := voc.run(mel[lo * SV_MELS..hi * SV_MELS], hi - lo)
+        out.extend(w[(a - lo) * SV_HOP..(b - lo) * SV_HOP])
+        a = b
+    out
+
+## Content features of 16 kHz audio of any length: 30 s windows overlapping by 5 s, each later window's first 5 s of
+## features dropped (the reference's long-source path).
+pub fn sv_content_long(m SvContent, audio List[float]) List[float]
+    if audio.len() <= 16000 * 30
+        return sv_content(m, audio)
+    mut out := List[float]()
+    mut buf := List[float]()
+    mut at := 0
+    while at < audio.len()
+        mut chunk := buf
+        if at == 0
+            chunk = audio[0..audio.len().min(16000 * 30)]
+        else
+            chunk.extend(audio[at..audio.len().min(at + 16000 * 25)])
+        f := sv_content(m, chunk)
+        if at == 0
+            out.extend(f)
+        else
+            out.extend(f[50 * 5 * m.hid..])
+        buf = chunk[chunk.len() - 16000 * 5..]
+        at += if at == 0 then 30 * 16000 else chunk.len() - 16000 * 5
+    out
