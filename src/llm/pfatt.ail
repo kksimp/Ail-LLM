@@ -1,4 +1,5 @@
 use std.env
+use std.task
 use std.time
 # A prompt block's attention on a half-precision cache in tiles: a task is one
 # KV head and a run of `PF_ATT_QB` query tokens, all of that KV head's query
@@ -29,9 +30,16 @@ PF_ATT_QB := 4
 ## path 200 ms in tiles of 4). `AIL_LLM_CPU_FLASH_QB` sets it too.
 PF_ATT32_QB := 16
 
+## `PF_ATT32_QB` for a pool of 8 threads or more: a 128-token block of a
+## model with 2 KV heads is 32 tiles, not 16 (two rounds of 12 threads at
+## 67%). Ryzen 9 5900X, 1.5B Q4_K_M, 548 tokens, 12 threads: attention 79 ->
+## 67 ms, prompt 466 -> 471 tok/s; 4 threads level. The same bits.
+PF_ATT32_QB_WIDE := 8
+
 fn pf_att32_qb() int
-    s := env.get("AIL_LLM_CPU_FLASH_QB") else return PF_ATT32_QB
-    v := s.to_int() else return PF_ATT32_QB
+    dflt := if task.threads() >= 8 then PF_ATT32_QB_WIDE else PF_ATT32_QB
+    s := env.get("AIL_LLM_CPU_FLASH_QB") else return dflt
+    v := s.to_int() else return dflt
     v.max(1).min(64)
 
 ## Whether a prompt block's attention runs in tiles (`pf_att`):
@@ -91,14 +99,22 @@ fn pf_att(
 ) List[List[float]]
     qb := if pf_f32(ao) then pf_att32_qb() else pf_att_qb()
     nq := (qt.len() + qb - 1) / qb
-    tiles := pf_att_tiles(qt, kv, pos, nh, nkv, hd, ao, qb)
+    mut tiles := pf_att_tiles(qt, kv, pos, nh, nkv, hd, ao, qb)
     # tiles[(nq - 1 - a) * nkv + h] is tile `a` of KV head `h`: a list of its
-    # tokens' outputs.
+    # tokens' outputs. The rows are moved out (popped, the last token first),
+    # not copied: on the calling thread a copy of each was ~3% of a Qwen3
+    # prompt.
     mut out := List[List[float]]()
-    for t in 0..qt.len()
+    out.reserve(qt.len() * nkv)
+    mut t := qt.len()
+    while t > 0
+        t -= 1
         a := t / qb
-        for h in 0..nkv
-            out.push(tiles[(nq - 1 - a) * nkv + h][t - a * qb])
+        mut h := nkv
+        while h > 0
+            h -= 1
+            out.push(tiles[(nq - 1 - a) * nkv + h].pop() else [])
+    out.reverse()
     out
 
 ## `pf_att` with each token's heads joined: `pf_att(..)[t * nkv..(t + 1) *
@@ -128,11 +144,11 @@ fn pf_att_join(tiles List[List[List[float]]], t int, qb int, nq int, nkv int, w 
     o
 
 ## Whether a block's tiles take the single-precision mode: as each of its
-## tokens would (`att32_ok`), the mode on with no cap, no ALiBi and no window
-## reaching the last token (`pf_att_ok` leaves a window past the first
-## position to the tokens, so none reaches any of them).
+## tokens would (`att32_ok`), the mode on with no window reaching the last
+## token (`pf_att_ok` leaves a window past the first position to the tokens,
+## so none reaches any of them).
 fn pf_f32(ao AttOpt) bool
-    ao.f32 and ao.alibi == 0.0 and (ao.from == 0 or att32_win(ao) > 0)
+    ao.f32 and (ao.from == 0 or att32_win(ao) > 0)
 
 ## The tiles of `pf_att` (`qb` tokens each), the later tokens' first.
 fn pf_att_tiles(
@@ -315,7 +331,6 @@ fn att32_ok(bs List[ref KvBlock], ao AttOpt) bool
     ao.f32
         and (bs[0].vh.len() > 0 or kv_q8(bs[0]))
         and (ao.from == 0 or att32_win(ao) > 0)
-        and ao.alibi == 0.0
         and ao.sinks.is_empty()
 
 ## `heads16` in the single-precision mode: heads `h0..h0 + cnt` of query `q`
@@ -333,13 +348,20 @@ fn heads32(
 ) List[float]
     kvh := h0 / rep
     nb := (n + KV_BLOCK - 1) / KV_BLOCK
+    if ao.alibi != 0.0 and cnt > 1
+        # A slope a head: one call each.
+        mut all := List[float]()
+        for i in 0..cnt
+            all.extend(heads32(q, bs, n, h0 + i, 1, rep, nkv, hd, ao))
+        return all
+    sl := att32_slope(ao, h0)
     mut out := List[float]()
     if kv_q8(bs[0])
         ki := [bs[j].ki for j in 0..nb]
         vi := [bs[j].vi for j in 0..nb]
         rb := q8_row(nkv * hd)
         hb := kvh * q8_row(hd)
-        out.attend_q8_0(q, h0 * hd, cnt, hd, n, cnt, att32_win(ao), ki, hb, rb, vi, hb, rb, ao.scale, ao.cap)
+        out.attend_q8_0(q, h0 * hd, cnt, hd, n, cnt, att32_win(ao), ki, hb, rb, vi, hb, rb, ao.scale, ao.cap, sl)
         return out
     ks := [bs[j].kh for j in 0..nb]
     vs := [bs[j].vh for j in 0..nb]
@@ -358,8 +380,14 @@ fn heads32(
         kvh * hd * VH_ROW,
         ao.scale,
         ao.cap,
+        sl,
     )
     out
+
+## The ALiBi slope `attend_f16` adds for query head `h` (`alibi_slope`), 0.0
+## for none.
+fn att32_slope(ao AttOpt, h int) float
+    if ao.alibi == 0.0 then 0.0 else alibi_slope(ao.alibi, ao.nh, h)
 
 ## The tiles of `pf_att` in the single-precision mode: `qb` tokens a KV head, each
 ## one `attend_f16` call (row `r` is token `r / rep`, its heads in turn).
@@ -391,9 +419,44 @@ fn pf_att32(
             rep,
             nkv,
             hd,
-            ao.scale,
-            ao.cap,
-            att32_win(ao),
+            ao,
+            q8,
+        ) par
+        for j in 0..nq * nkv
+    ]
+
+## `pf_att32`'s tiles each as one list (`pf_att32_tile_o`): tile `(nq - 1 - a) * nkv + h` holds tokens `a * qb..` of KV
+## head `h`, `rep * hd` numbers a token. A block that packs the outputs reads them from here (`glue_att_tiles`), with no
+## list a token between.
+fn pf_att32_raw(
+    qt List[List[float]],
+    kv List[ref KvBlock],
+    pos int,
+    nh int,
+    nkv int,
+    hd int,
+    ao AttOpt,
+    qb int,
+) List[List[float]]
+    nt := qt.len()
+    nq := (nt + qb - 1) / qb
+    q8 := kv_q8(kv[0])
+    ks := if q8 then [b.ki for b in kv] else [b.kh for b in kv]
+    vs := if q8 then [b.vi for b in kv] else [b.vh for b in kv]
+    rep := nh / nkv
+    [
+        pf_att32_tile_o(
+            qt,
+            ks,
+            vs,
+            pos,
+            (nq - 1 - j / nkv) * qb,
+            (nt.min((nq - j / nkv) * qb)),
+            j % nkv,
+            rep,
+            nkv,
+            hd,
+            ao,
             q8,
         ) par
         for j in 0..nq * nkv
@@ -412,12 +475,43 @@ fn pf_att32_tile(
     rep int,
     nkv int,
     hd int,
-    scale float,
-    cap float,
-    win int,
+    ao AttOpt,
     q8 bool,
 ) List[List[float]]
     qw := rep * hd
+    o := pf_att32_tile_o(qt, ks, vs, pos, a, b, kvh, rep, nkv, hd, ao, q8)
+    [o[i * qw..(i + 1) * qw] for i in 0..b - a]
+
+## `pf_att32_tile`'s outputs in one list, token after token (`rep * hd` numbers each), not split.
+fn pf_att32_tile_o(
+    qt List[List[float]],
+    ks List[bytes],
+    vs List[bytes],
+    pos int,
+    a int,
+    b int,
+    kvh int,
+    rep int,
+    nkv int,
+    hd int,
+    ao AttOpt,
+    q8 bool,
+) List[float]
+    qw := rep * hd
+    if ao.alibi != 0.0 and rep > 1
+        # A slope a head: each head's rows on a call of their own, then each
+        # token's heads in turn.
+        hs := [pf_att32_head(qt, ks, vs, pos, a, b, kvh, rep, nkv, hd, ao, q8, i) for i in 0..rep]
+        mut oh := List[float]()
+        oh.reserve((b - a) * qw)
+        for t in a..b
+            for i in 0..rep
+                oh.extend(hs[i][(t - a) * hd..(t - a + 1) * hd])
+        return oh
+    scale := ao.scale
+    cap := ao.cap
+    win := att32_win(ao)
+    sl := att32_slope(ao, kvh * rep)
     mut q := List[float]()
     q.reserve((b - a) * qw)
     for i in a..b
@@ -426,8 +520,8 @@ fn pf_att32_tile(
     if q8
         rb := q8_row(nkv * hd)
         hb := kvh * q8_row(hd)
-        o.attend_q8_0(q, 0, (b - a) * rep, hd, pos + a + 1, rep, win, ks, hb, rb, vs, hb, rb, scale, cap)
-        return [o[i * qw..(i + 1) * qw] for i in 0..b - a]
+        o.attend_q8_0(q, 0, (b - a) * rep, hd, pos + a + 1, rep, win, ks, hb, rb, vs, hb, rb, scale, cap, sl)
+        return o
     o.attend_f16(
         q,
         0,
@@ -443,8 +537,42 @@ fn pf_att32_tile(
         kvh * hd * VH_ROW,
         scale,
         cap,
+        sl,
     )
-    [o[i * qw..(i + 1) * qw] for i in 0..b - a]
+    o
+
+## Query head `kvh * rep + i` of tokens `a..b` against KV head `kvh` with its
+## ALiBi slope: the tokens' outputs one after the other.
+fn pf_att32_head(
+    qt List[List[float]],
+    ks List[bytes],
+    vs List[bytes],
+    pos int,
+    a int,
+    b int,
+    kvh int,
+    rep int,
+    nkv int,
+    hd int,
+    ao AttOpt,
+    q8 bool,
+    i int,
+) List[float]
+    h := kvh * rep + i
+    mut q := List[float]()
+    q.reserve((b - a) * hd)
+    for t in a..b
+        q.extend(qt[t][h * hd..(h + 1) * hd])
+    sl := att32_slope(ao, h)
+    win := att32_win(ao)
+    mut o := List[float]()
+    if q8
+        rb := q8_row(nkv * hd)
+        hb := kvh * q8_row(hd)
+        o.attend_q8_0(q, 0, b - a, hd, pos + a + 1, 1, win, ks, hb, rb, vs, hb, rb, ao.scale, ao.cap, sl)
+        return o
+    o.attend_f16(q, 0, b - a, hd, pos + a + 1, 1, win, ks, 2 * kvh * hd, 2 * nkv * hd, vs, kvh * hd * VH_ROW, ao.scale, ao.cap, sl)
+    o
 
 ## `ail-llm pfatt MODEL --att N`: a block of `nt` tokens at positions
 ## `N - nt..N` of a made-up half-precision cache, one layer's attention by

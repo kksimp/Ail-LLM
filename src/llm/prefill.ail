@@ -1,4 +1,5 @@
 use std.env
+use std.task
 use std.time
 # Batched prompt processing: a block of prompt tokens goes through each layer
 # together, so every weight is decoded once per block instead of once per
@@ -70,8 +71,8 @@ fn add_into(mut y List[List[float]], x List[List[float]])
 fn add_row(a List[float], b List[float]) List[float]
     [a[t] + b[t] for t in 0..a.len()]
 
-fn swiglu_row(g List[float], u List[float]) List[float]
-    g.silu_mul(u, 0, g.len())
+fn swiglu_row(g List[float], u List[float], f32 bool) List[float]
+    silu_mul_k(g, u, 0, g.len(), f32)
 
 ## `swiglu` of gate and up times `h` (`ffn` rows of every token). Each task
 ## takes the same rows of both and gives their `swiglu` at once, so neither
@@ -80,17 +81,17 @@ fn ffn_act(m Model, l Layer, h List[List[float]]) List[List[float]]
     if KBLOCK and kblock_ok([l.gate, l.up], m.bf, h[0].len())
         return kffn(m, l, h)
     if l.gate.fmt != FMT_MLX and not (l.gate.accel and l.gate.rows * h[0].len() >= ACCEL_MIN)
-        return gffn(m.d, l.gate, l.up, m.bf, h)
+        return gffn(m.d, l.gate, l.up, m.bf, h, m.cfg.act32)
     if l.gate.fmt != FMT_MLX or (l.gate.accel and l.gate.rows * h[0].len() >= ACCEL_MIN)
         gu := matmuls(m.d, [l.gate, l.up], m.bf, h)
-        return [swiglu_row(gu[0][f], gu[1][f]) par for f in 0..m.cfg.ffn]
+        return [swiglu_row(gu[0][f], gu[1][f], m.cfg.act32) par for f in 0..m.cfg.ffn]
     bx := block_for(h, l.gate)
     [gate_up_block(m, l, b, bx) par for b in 0..(m.cfg.ffn + ROWS - 1) / ROWS].flatten()
 
 fn gate_up_block(m Model, l Layer, b int, bx BlockX) List[List[float]]
     g := row_block(m.d, l.gate, m.bf, b, bx)
     u := row_block(m.d, l.up, m.bf, b, bx)
-    [swiglu_row(g[i], u[i]) for i in 0..g.len()]
+    [swiglu_row(g[i], u[i], m.cfg.act32) for i in 0..g.len()]
 
 # Where a prompt block's time goes (`AIL_LLM_TIME_PROMPT=1`): slots of the
 # list `layer_block` adds nanoseconds to. An empty list times nothing.
@@ -348,13 +349,32 @@ fn feed_pass(m Model) int
 
 ## Tokens a block takes at most (`CHUNK`, or `KCHUNK` when blocks go through
 ## the pass kernels: their activations are packed per chunk of 16 tokens, and
-## 256 tokens measured 5% faster a token than 128).
+## 256 tokens measured 5% faster a token than 128). `AIL_LLM_CHUNK=N` sets it
+## (timing; the same bits, since a block's runs of 16 start at multiples of 16).
 fn chunk_max(m Model) int
+    if n := (env.get("AIL_LLM_CHUNK") else "").to_int()
+        return (n / 16 * 16).max(16)
+    if task.threads() >= WIDE_THREADS and glue_ok(m, WIDE_CHUNK)
+        return WIDE_CHUNK
     if m.act8 and kblock_ok([m.layers[0].gate], m.bf, KCHUNK)
         return KCHUNK
     CHUNK
 
 KCHUNK := 256
+
+## Tokens a token-major block (`glue_ok`) takes on `WIDE_THREADS` or more
+## threads: a block's runs of 16 are its per-run regions' tasks and each
+## product task's tokens, so 128 tokens left 4 of 12 threads idle in those
+## regions. Ryzen 9 5900X, WSL2, ~500-token prompt, `--act 8`, median tok/s
+## at 4 / 8 / 12 threads, blocks of 128 against 512: Llama 3.2 1B Q4_K_M
+## 315/491/586 against 312/520/606, SmolLM2 1.7B 185/291/343 against
+## 182/295/351, Gemma 3 1B 272/406/446 against 271/420/475, Qwen2.5 1.5B
+## 232/355/409 against 230/363/435. The same bits: a block's runs of 16
+## start at multiples of 16 from the prompt's start, and a token's numbers
+## do not depend on the other tokens of its run.
+WIDE_CHUNK := 512
+
+WIDE_THREADS := 8
 
 ## Tokens fed one by one when `steps_hidden` cannot batch them: a block of
 ## so few costs more than the steps.
@@ -367,6 +387,16 @@ STEP_ALONE := 6
 ## with it, within what a build with unrelated code added moved its prompt
 ## speed (up to 10%, the same path run), so not settled.
 LAST_ONLY := true
+
+## The first block of `left` tokens cut into blocks of at most `cm` (a multiple of 16), as even as runs of 16 allow:
+## 548 tokens in blocks of 512 go as 288 and 260, not 512 and 36, so the last block does not leave most threads idle
+## in its per-run regions (36 tokens are 3 runs) nor read every weight for a few tokens. The same bits: every block
+## but the last is whole runs of 16, so runs still start at multiples of 16. `AIL_LLM_EVEN=0` keeps full blocks.
+fn even_take(left int, cm int) int
+    if (env.get("AIL_LLM_EVEN") else "") == "0"
+        return cm
+    nb := (left + cm - 1) / cm
+    (((left + nb - 1) / nb + 15) / 16 * 16).min(cm)
 
 ## Feeds `toks` at `c.pos..` and returns the last hidden state of each (`all`)
 ## or of the last only. Runs longer than `passes_max` go in blocks of up to
@@ -392,7 +422,7 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
         tm = [0 for _s in 0..TM_SLOTS]
     mut timed := 0
     # The collector's goal for the blocks (pfglue.ail), when any will run.
-    gcs := n > pm and glue_gc_start()
+    gcs := n > pm and glue_gc_start(m)
     mut pns := List[int]()
     mut pall := 0
     mut ptoks := 0
@@ -402,7 +432,7 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
         # A tail that would go in passes (at most `pm` tokens past a block)
         # joins the block: 128 + 4 tokens measured 55 ms for the 4 in passes
         # against about 20 in the block (Llama 1B Q6_K, cloud x86, 4 threads).
-        take := if left <= cm + pm then left else cm
+        take := if left <= cm + pm then left else even_take(left, cm)
         if left > pm and (blk or glue_ok(m, take))
             end := i + take
             if glue_ok(m, end - i)
@@ -450,7 +480,7 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
             else
                 out = [hs.last() else []]
             i = end
-    glue_gc_end(gcs)
+    glue_gc_end(m, gcs)
     if timed > 0 and not tm.is_empty()
         io.eprint(tm_line(tm, timed))
     if ptoks > 0 and not pns.is_empty()

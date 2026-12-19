@@ -1,0 +1,194 @@
+# An MLX model directory read as a GGUF file: `config.json` becomes the
+# metadata llama.cpp's converter would write, and each tensor of
+# `model.safetensors` gets the GGUF name of the same weights. The 4- and
+# 8-bit matrices stay in the mapped file (`Gguf.mlx`, `FMT_MLX`); the small
+# tensors are read once as floats, after the converter's changes
+# (`Gguf.vecs`). So the generic GGUF loader (`load_gguf_with`) runs an MLX
+# directory of an architecture it knows with no copy of the weights.
+#
+# Qwen 3.5 (`model_type` `qwen3_5`, MLX's `Qwen3_5ForConditionalGeneration`)
+# runs as `qwen35`. Its value heads stay in Hugging Face's order
+# (`Gguf.hf_heads`); the vision tower is not read.
+
+## The architectures `mlx_gguf` reads: MLX `model_type` to GGUF
+## `general.architecture`.
+pub fn mlx_arch(model_type str) str
+    match model_type
+        "qwen3_5" => "qwen35"
+        "qwen3_5_text" => "qwen35"
+        _ => ""
+
+## Whether `dir` is an MLX directory that `mlx_gguf` reads (its
+## `model_type` is in `mlx_arch`).
+pub fn is_mlx_gguf(dir str) bool
+    text := fs.read_text("{dir}/config.json") else return false
+    c := parse_json(text) else return false
+    mt := c.str("model_type") else return false
+    mlx_arch(mt) != ""
+
+## The weights of the MLX directory `dir` (mapped) and a GGUF header for them.
+pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
+    text := fs.read_text("{dir}/config.json") else return Fail(msg: "cannot read {dir}/config.json")
+    top := parse_json(text) else return Fail(msg: "{dir}/config.json is not JSON")
+    mt := top.str("model_type") else return Fail(msg: "{dir}/config.json: no model_type")
+    arch := mlx_arch(mt)
+    if arch == ""
+        return Fail(msg: "{dir}: MLX model_type {mt} is not read as a GGUF file")
+    c := top.get("text_config") else top
+    q := top.get("quantization") else return Fail(msg: "the model is not MLX-quantized (no \"quantization\")")
+    group := q.int("group_size") else 64
+    d := fs.map("{dir}/model.safetensors") else return Fail(msg: "cannot map {dir}/model.safetensors")
+    h := read_header(d)?
+    # The language model's tensors, under any of MLX's prefixes.
+    pre := mlx_prefix(h)?
+    ft := need(h, "{pre}norm.weight")?.dtype
+    if ft != "BF16" and ft != "F16"
+        return Fail(msg: "{pre}norm.weight: expected BF16 or F16, found {ft}")
+    bf := if ft == "F16" then f16_table() else bf16_table()
+    mut g := Gguf(version: 3, meta: Map[str, GVal](), tensors: Map[str, TensorInfo](), names: [])
+    g.bf16 = ft == "BF16"
+    g.hf_heads = true
+    g.d_map = true
+    n_layers := c.int("num_hidden_layers") else return Fail(msg: "config: no num_hidden_layers")
+    dim := c.int("hidden_size") else return Fail(msg: "config: no hidden_size")
+    heads := c.int("num_attention_heads") else return Fail(msg: "config: no num_attention_heads")
+    hd := c.int("head_dim") else (dim / heads)
+    rp := c.get("rope_parameters") else c
+    theta := rp.num("rope_theta") else (c.num("rope_theta") else 10000.0)
+    partial := rp.num("partial_rotary_factor") else (c.num("partial_rotary_factor") else 1.0)
+    set_str(mut g, "general.architecture", arch)
+    set_int(mut g, "{arch}.block_count", n_layers)
+    set_int(mut g, "{arch}.embedding_length", dim)
+    set_int(mut g, "{arch}.feed_forward_length", c.int("intermediate_size") else 0)
+    set_int(mut g, "{arch}.attention.head_count", heads)
+    set_int(mut g, "{arch}.attention.head_count_kv", c.int("num_key_value_heads") else heads)
+    set_int(mut g, "{arch}.attention.key_length", hd)
+    set_int(mut g, "{arch}.attention.value_length", hd)
+    set_float(mut g, "{arch}.attention.layer_norm_rms_epsilon", c.num("rms_norm_eps") else 0.000001)
+    set_float(mut g, "{arch}.rope.freq_base", theta)
+    set_int(mut g, "{arch}.rope.dimension_count", (hd.to_float() * partial).to_int())
+    set_int(mut g, "{arch}.context_length", c.int("max_position_embeddings") else 0)
+    mut secs := List[int]()
+    for e in rp.arr("mrope_section") else []
+        secs.push(e.as_int() else 0)
+    if not secs.is_empty()
+        while secs.len() < 4
+            secs.push(0)
+        set_ints(mut g, "{arch}.rope.dimension_sections", secs)
+    # The gated delta net's shape (llama.cpp's `ssm.*` keys).
+    nk := c.int("linear_num_key_heads") else 0
+    nv := c.int("linear_num_value_heads") else 0
+    set_int(mut g, "{arch}.ssm.state_size", c.int("linear_key_head_dim") else 0)
+    set_int(mut g, "{arch}.ssm.group_count", nk)
+    set_int(mut g, "{arch}.ssm.time_step_rank", nv)
+    set_int(mut g, "{arch}.ssm.inner_size", nv * (c.int("linear_value_head_dim") else 0))
+    set_int(mut g, "{arch}.ssm.conv_kernel", c.int("linear_conv_kernel_dim") else 4)
+    set_int(mut g, "{arch}.full_attention_interval", c.int("full_attention_interval") else 4)
+    eos := c.int("eos_token_id") else (top.int("eos_token_id") else -1)
+    if eos >= 0
+        set_int(mut g, "tokenizer.ggml.eos_token_id", eos)
+    # The tensors: one table from MLX's names to the converter's.
+    mut ts := List[(str, str)]()
+    ts.push(("{pre}embed_tokens", "token_embd"))
+    ts.push(("{pre}norm.weight", "output_norm.weight"))
+    lmh := "{pre.replace("model.", "")}lm_head"
+    if h.contains("{lmh}.weight")
+        ts.push((lmh, "output"))
+    for i in 0..n_layers
+        a := "{pre}layers.{i}."
+        b := "blk.{i}."
+        ts.extend([
+            ("{a}input_layernorm.weight", "{b}attn_norm.weight"),
+            ("{a}post_attention_layernorm.weight", "{b}post_attention_norm.weight"),
+            ("{a}mlp.gate_proj", "{b}ffn_gate"),
+            ("{a}mlp.up_proj", "{b}ffn_up"),
+            ("{a}mlp.down_proj", "{b}ffn_down"),
+            ("{a}self_attn.q_proj", "{b}attn_q"),
+            ("{a}self_attn.k_proj", "{b}attn_k"),
+            ("{a}self_attn.v_proj", "{b}attn_v"),
+            ("{a}self_attn.o_proj", "{b}attn_output"),
+            ("{a}self_attn.q_norm.weight", "{b}attn_q_norm.weight"),
+            ("{a}self_attn.k_norm.weight", "{b}attn_k_norm.weight"),
+            ("{a}linear_attn.in_proj_qkv", "{b}attn_qkv"),
+            ("{a}linear_attn.in_proj_z", "{b}attn_gate"),
+            ("{a}linear_attn.in_proj_b", "{b}ssm_beta"),
+            ("{a}linear_attn.in_proj_a", "{b}ssm_alpha"),
+            ("{a}linear_attn.out_proj", "{b}ssm_out"),
+            ("{a}linear_attn.conv1d.weight", "{b}ssm_conv1d.weight"),
+            ("{a}linear_attn.dt_bias", "{b}ssm_dt.bias"),
+            ("{a}linear_attn.A_log", "{b}ssm_a"),
+            ("{a}linear_attn.norm.weight", "{b}ssm_norm.weight"),
+        ])
+    for t in ts
+        src := t.0
+        name := t.1
+        if h.contains("{src}.scales")
+            m := mlx_qlin(d, bf, h, src, group, ft)?
+            g.mlx[name] = m
+            g.tensors["{name}.weight"] = TensorInfo(dtype: "MLX", shape: [m.rows, m.cols], off: m.woff, nbytes: 0)
+            g.names.push("{name}.weight")
+        elif w := h.get(src)
+            mut v := floats_of(d, bf, w, src)?
+            # llama.cpp's converter writes `ssm_a` as `-exp(A_log)`.
+            if src.ends_with(".A_log")
+                v = [-(x.exp()) for x in v]
+            g.vecs[name] = v
+            g.tensors[name] = TensorInfo(dtype: "F32", shape: [v.len()], off: -1, nbytes: 4 * v.len())
+            g.names.push(name)
+    (d, g)
+
+## The prefix of the language model's tensors: `language_model.model.`
+## (a vision-language directory), else `model.`.
+fn mlx_prefix(h Map[str, TensorInfo]) str ! Fail
+    for p in ["language_model.model.", "model.language_model.", "model."]
+        if h.contains("{p}norm.weight")
+            return p
+    Fail(msg: "model.safetensors: no final norm (model.norm.weight)")
+
+## The matrix `name` of an MLX file: its bits from the shapes of its weights
+## and scales (a file may mix 4 and 8 bits), read in place.
+fn mlx_qlin(d bytes, bf List[float], h Map[str, TensorInfo], name str, group int, half str) QLin ! Fail
+    w := need(h, "{name}.weight")?
+    s := need(h, "{name}.scales")?
+    if w.shape.len() != 2 or s.shape.len() != 2
+        return Fail(msg: "{name}: expected 2-D weights and scales")
+    cols := s.shape[1] * group
+    bits := w.shape[1] * 32 / cols
+    if bits != 4 and bits != 8
+        return Fail(msg: "{name}: {bits}-bit weights are not supported (4 or 8)")
+    qlin(d, bf, h, name, bits, group, false, half)?
+
+## A small tensor's numbers: F32, or BF16 or F16 by `bf`.
+fn floats_of(d bytes, bf List[float], t TensorInfo, name str) List[float] ! Fail
+    if t.dtype == "F32"
+        return [d.f32_le(t.off + 4 * i) for i in 0..t.nbytes / 4]
+    if t.dtype == "BF16" or t.dtype == "F16"
+        if (t.dtype == "F16") != (bf[0x3c00] == 1.0)
+            # The other half type than the file's norms: its own table.
+            tb := if t.dtype == "F16" then f16_table() else bf16_table()
+            return bf16_list(d, tb, t.off, t.nbytes / 2)
+        return bf16_list(d, bf, t.off, t.nbytes / 2)
+    Fail(msg: "{name}: expected F32, BF16 or F16, found {t.dtype}")
+
+fn set_int(mut g Gguf, key str, v int)
+    g.meta[key] = GVal(ty: 4, i: v, f: 0.0, s: "", ety: 0, n: 0, off: 0)
+
+fn set_float(mut g Gguf, key str, v float)
+    g.meta[key] = GVal(ty: 6, i: 0, f: v, s: "", ety: 0, n: 0, off: 0)
+
+fn set_str(mut g Gguf, key str, v str)
+    g.meta[key] = GVal(ty: GGUF_STR, i: 0, f: 0.0, s: v, ety: 0, n: 0, off: 0)
+
+fn set_ints(mut g Gguf, key str, v List[int])
+    g.meta[key] = GVal(ty: GGUF_ARR, i: 0, f: 0.0, s: "", ety: 4, n: v.len(), off: -1, ints: v)
+
+@test fn mlx_arch_names()
+    assert_eq(mlx_arch("qwen3_5"), "qwen35")
+    assert_eq(mlx_arch("qwen2"), "")
+
+@test fn made_arrays_read_back()
+    mut g := Gguf(version: 3, meta: Map[str, GVal](), tensors: Map[str, TensorInfo](), names: [])
+    set_ints(mut g, "a", [11, 11, 10, 0])
+    d := bytes.from_list([0.to_u8()])
+    xs := gguf_ints(d, g.meta["a"]) else unreachable("ints")
+    assert_eq(xs, [11, 11, 10, 0])
