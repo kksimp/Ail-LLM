@@ -2154,9 +2154,11 @@ DiT at 4 threads built as is (AVX-512) and limited to AVX2:
 |---|---|---|---|
 | 30 s, turbo, 8 steps | 47-52 s | 62.7 s | 69.3 s |
 | 30 s, SFT, 10 steps, guidance 7 | 101 s | 202.5 s | 169.7 s |
-| 3 min, turbo, 8 steps | 397 s | 487.2 s | 445.4 s |
+| 3 min, turbo, 8 steps | 307 s | 487.2 s | 445.4 s |
 
-Attention takes up to 32 tokens of one kv head at once, so each block of keys and values is
+Each block of a layer (self-attention, cross-attention, MLP) is a function of its own and the MLP
+runs 512 tokens at a time, so only one block's lists are alive: a 3 min song peaks at 2.8 GB of
+resident memory (the mapped file included; acestep.cpp's whole run 3.26 GB). Attention takes up to 32 tokens of one kv head at once, so each block of keys and values is
 widened once for all their rows (the same numbers as one token at a time).
 
 ## Source separation (`demucs`)
