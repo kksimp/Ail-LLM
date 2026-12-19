@@ -1,0 +1,207 @@
+# The image model's text encoder: a decoder-only language model (MLX 4-bit) whose hidden states after layers
+# 9, 18 and 27 are joined, a token's 3 * 2560 numbers, as the transformer's text input.
+
+struct TLayer
+    q Lin
+    k Lin
+    v Lin
+    o Lin
+    gate Lin
+    up Lin
+    down Lin
+    ln1 List[f32]
+    ln2 List[f32]
+    qn List[f32]
+    kn List[f32]
+
+pub struct TextEnc
+    ## The products' inputs in the exact mode (`mm_exact`), not 8-bit.
+    exact bool
+    embed Lin
+    layers List[TLayer]
+    hidden int
+    heads int
+    kv_heads int
+    hd int
+
+# The layers whose outputs the transformer reads (1-based: the output of layer 9, 18 and 27).
+TE_TAPS := [9, 18, 27]
+
+pub fn load_te(dir str) TextEnc ! Fail
+    d := open_dir(dir)?
+    mut layers := List[TLayer]()
+    for i in 0..TE_TAPS[2]
+        p := "layers.{i}"
+        layers.push(TLayer(
+            q: tql(d, "{p}.self_attn.q_proj")?,
+            k: tql(d, "{p}.self_attn.k_proj")?,
+            v: tql(d, "{p}.self_attn.v_proj")?,
+            o: tql(d, "{p}.self_attn.o_proj")?,
+            gate: tql(d, "{p}.mlp.gate_proj")?,
+            up: tql(d, "{p}.mlp.up_proj")?,
+            down: tql(d, "{p}.mlp.down_proj")?,
+            ln1: d.vec("{p}.input_layernorm.weight")?,
+            ln2: d.vec("{p}.post_attention_layernorm.weight")?,
+            qn: d.vec("{p}.self_attn.q_norm.weight")?,
+            kn: d.vec("{p}.self_attn.k_norm.weight")?,
+        ))
+    e := d.lin("embed_tokens")?
+    hd := layers[0].qn.len()
+    Dit_te(e, layers, hd)
+
+fn Dit_te(e Lin, layers List[TLayer], hd int) TextEnc
+    TextEnc(
+        exact: (env.get("AIL_FLUX_TE8") else "") != "1",
+        embed: e,
+        layers: layers,
+        hidden: e.cols,
+        heads: layers[0].q.rows / hd,
+        kv_heads: layers[0].k.rows / hd,
+        hd: hd,
+    )
+
+## Row `r` of an MLX 4-bit matrix as floats (an embedding lookup).
+pub fn lin_row(l Lin, r int) List[f32]
+    gpr := l.cols / 64
+    rb := l.cols / 2
+    mut o := List[f32]()
+    for g in 0..gpr
+        s := l.ds.bf16_le(l.soff + 2 * (r * gpr + g))
+        b := l.db.bf16_le(l.boff + 2 * (r * gpr + g))
+        for j in 0..32
+            byte := l.d[l.woff + r * rb + g * 32 + j].to_int()
+            o.push(((byte & 15).to_float() * s + b).to_f32())
+            o.push(((byte >> 4).to_float() * s + b).to_f32())
+    o
+
+## RMS norm of each token with weight `w`.
+pub fn rms_rows(x List[f32], nt int, c int, w List[f32], eps float) List[f32]
+    [rms_part(x, p * EW, (nt - p * EW).min(EW), c, w, eps) par for p in 0..parts(nt)].flatten()
+
+fn rms_part(x List[f32], t0 int, n int, c int, w List[f32], eps float) List[f32]
+    mut o := [0.0.to_f32() for _i in 0..n * c]
+    for t in 0..n
+        a := (t0 + t) * c
+        mut ss := 0.0
+        for i in 0..c
+            v := x[a + i].to_float()
+            ss += v * v
+        r := 1.0 / (ss / c.to_float() + eps).sqrt()
+        for i in 0..c
+            o[t * c + i] = (x[a + i].to_float() * r).to_f32() * w[i]
+    o
+
+## RMS norm of each head, then the half-split rotation of position `t` (the text model's rope).
+fn qk_norm_rope(
+    x List[f32],
+    nt int,
+    nh int,
+    hd int,
+    w List[f32],
+    cs List[f32],
+    sn List[f32],
+) List[f32]
+    [
+        qk_part(x, p * EW, (nt - p * EW).min(EW), nh, hd, w, cs, sn) par
+        for p in 0..parts(nt)
+    ].flatten()
+
+fn qk_part(
+    x List[f32],
+    t0 int,
+    n int,
+    nh int,
+    hd int,
+    w List[f32],
+    cs List[f32],
+    sn List[f32],
+) List[f32]
+    c := nh * hd
+    half := hd / 2
+    mut o := [0.0.to_f32() for _i in 0..n * c]
+    mut y := [0.0.to_f32() for _i in 0..hd]
+    for t in 0..n
+        for h in 0..nh
+            a := (t0 + t) * c + h * hd
+            mut ss := 0.0
+            for i in 0..hd
+                v := x[a + i].to_float()
+                ss += v * v
+            r := 1.0 / (ss / hd.to_float() + 0.000001).sqrt()
+            for i in 0..hd
+                y[i] = (x[a + i].to_float() * r).to_f32() * w[i]
+            rt := (t0 + t) * half
+            for i in 0..half
+                co := cs[rt + i]
+                si := sn[rt + i]
+                o[t * c + h * hd + i] = y[i] * co - y[i + half] * si
+                o[t * c + h * hd + i + half] = y[i + half] * co + y[i] * si
+    o
+
+## The transformer's text input for `ids` (padded to their length; the first `nreal` are the
+## prompt): each token's hidden states after the tap layers, side by side.
+pub fn te_forward(m TextEnc, ids List[int], nreal int) List[f32]
+    nt := ids.len()
+    c := m.hidden
+    mut x := [lin_row(m.embed, id) par for id in ids].flatten()
+    half := m.hd / 2
+    inv := [(1.0 / 1000000.0.pow((2 * i).to_float() / m.hd.to_float())).to_f32() for i in 0..half]
+    mut cs := List[f32]()
+    mut sn := List[f32]()
+    for p in 0..nt
+        for i in 0..half
+            ang := (p.to_float().to_f32() * inv[i]).to_float()
+            cs.push(ang.cos().to_f32())
+            sn.push(ang.sin().to_f32())
+    mut taps := List[List[f32]]()
+    g := m.heads / m.kv_heads
+    for li in 0..m.layers.len()
+        l := m.layers[li]
+        h := rms_rows(x, nt, c, l.ln1, 0.000001)
+        q := qk_norm_rope(tm(m, l.q, h, nt), nt, m.heads, m.hd, l.qn, cs, sn)
+        k := qk_norm_rope(tm(m, l.k, h, nt), nt, m.kv_heads, m.hd, l.kn, cs, sn)
+        v := tm(m, l.v, h, nt)
+        kv := kv_blocks(k, v, nt, m.kv_heads * m.hd)
+        # The prompt's tokens see the tokens up to themselves; the padding sees the prompt only.
+        mut a := attend(q, kv, m.heads, g, m.hd, 0, nreal, 1, 1)
+        if nreal < nt
+            a.extend(attend(q, kv, m.heads, g, m.hd, nreal, nt - nreal, nreal, nt + 1))
+        x = add_rows(x, tm(m, l.o, a, nt))
+        h2 := rms_rows(x, nt, c, l.ln2, 0.000001)
+        gu := join_cols(tm(m, l.gate, h2, nt), l.gate.rows, tm(m, l.up, h2, nt), l.up.rows, nt)
+        x = add_rows(x, tm(m, l.down, swiglu(gu, nt, 2 * l.gate.rows, 0, l.gate.rows), nt))
+        if TE_TAPS.contains(li + 1)
+            taps.push(x)
+    mut out := List[f32]()
+    out.reserve(nt * 3 * c)
+    for t in 0..nt
+        for tp in taps
+            out.extend(tp[t * c..(t + 1) * c])
+    out
+
+## `x + y`, element by element.
+pub fn add_rows(x List[f32], y List[f32]) List[f32]
+    [x[i] + y[i] for i in 0..x.len()]
+
+pub fn te_check(model str, refdir str) ! Fail
+    t0 := time.mono_ns()
+    m := load_te("{model}/text_encoder")?
+    idf := read_npy_f32("{refdir}/ids.npy")?
+    mk := read_npy_f32("{refdir}/mask.npy")?
+    ids := [v.to_float().to_int() for v in idf]
+    mut nreal := 0
+    for v in mk
+        if v > 0.5.to_f32()
+            nreal += 1
+    t1 := time.mono_ns()
+    pe := te_forward(m, ids, nreal)
+    t2 := time.mono_ns()
+    print("load {(t1 - t0) / 1000000} ms, encode {(t2 - t1) / 1000000} ms")
+    write_npy_f32("{refdir}/ail_pe.npy", pe, [ids.len(), 3 * m.hidden])?
+
+fn tm(m TextEnc, l Lin, x List[f32], nt int) List[f32]
+    if m.exact then mm_exact(l, x, nt) else mm(l, x, nt)
+
+## A matrix of the encoder in Q4_0 form (`q4_of`).
+fn tql(d Dir, p str) Lin ! Fail
+    q4_of(d.lin(p)?)

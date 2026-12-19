@@ -1,0 +1,265 @@
+# The image model's transformer (5 double-stream blocks, 20 single-stream blocks, 24 heads of
+# 128, a 3072-wide stream): text tokens first, then the image's 2x2 latent patches.
+
+struct DBlock
+    q Lin
+    k Lin
+    v Lin
+    o Lin
+    aq Lin
+    ak Lin
+    av Lin
+    ao Lin
+    nq List[f32]
+    nk List[f32]
+    naq List[f32]
+    nak List[f32]
+    ffi Lin
+    ffo Lin
+    fci Lin
+    fco Lin
+
+struct SBlock
+    qkvm Lin
+    o Lin
+    nq List[f32]
+    nk List[f32]
+
+pub struct Dit
+    ## The products' inputs in the exact mode (`mm_exact`), not 8-bit.
+    exact bool
+    xe Lin
+    ce Lin
+    t1 Lin
+    t2 Lin
+    mi Lin
+    mt Lin
+    ms Lin
+    blocks List[DBlock]
+    singles List[SBlock]
+    no Lin
+    po Lin
+
+DIM := 3072
+HEADS := 24
+HD := 128
+MLP := 9216
+
+pub fn load_dit(dir str) Dit ! Fail
+    d := open_dir(dir)?
+    mut blocks := List[DBlock]()
+    mut i := 0
+    while d.t.contains("transformer_blocks.{i}.attn.to_q.weight")
+        p := "transformer_blocks.{i}"
+        blocks.push(DBlock(
+            q: ql(d, "{p}.attn.to_q")?,
+            k: ql(d, "{p}.attn.to_k")?,
+            v: ql(d, "{p}.attn.to_v")?,
+            o: ql(d, "{p}.attn.to_out")?,
+            aq: ql(d, "{p}.attn.add_q_proj")?,
+            ak: ql(d, "{p}.attn.add_k_proj")?,
+            av: ql(d, "{p}.attn.add_v_proj")?,
+            ao: ql(d, "{p}.attn.to_add_out")?,
+            nq: d.vec("{p}.attn.norm_q.weight")?,
+            nk: d.vec("{p}.attn.norm_k.weight")?,
+            naq: d.vec("{p}.attn.norm_added_q.weight")?,
+            nak: d.vec("{p}.attn.norm_added_k.weight")?,
+            ffi: ql(d, "{p}.ff.linear_in")?,
+            ffo: ql(d, "{p}.ff.linear_out")?,
+            fci: ql(d, "{p}.ff_context.linear_in")?,
+            fco: ql(d, "{p}.ff_context.linear_out")?,
+        ))
+        i += 1
+    mut singles := List[SBlock]()
+    i = 0
+    while d.t.contains("single_transformer_blocks.{i}.attn.to_out.weight")
+        p := "single_transformer_blocks.{i}.attn"
+        singles.push(SBlock(
+            qkvm: ql(d, "{p}.to_qkv_mlp_proj")?,
+            o: ql(d, "{p}.to_out")?,
+            nq: d.vec("{p}.norm_q.weight")?,
+            nk: d.vec("{p}.norm_k.weight")?,
+        ))
+        i += 1
+    Dit(
+        exact: (env.get("AIL_FLUX_EXACT") else "") == "1",
+        xe: ql(d, "x_embedder")?,
+        ce: ql(d, "context_embedder")?,
+        t1: ql(d, "time_guidance_embed.linear_1")?,
+        t2: ql(d, "time_guidance_embed.linear_2")?,
+        mi: ql(d, "double_stream_modulation_img.linear")?,
+        mt: ql(d, "double_stream_modulation_txt.linear")?,
+        ms: ql(d, "single_stream_modulation.linear")?,
+        blocks: blocks,
+        singles: singles,
+        no: ql(d, "norm_out.linear")?,
+        po: ql(d, "proj_out")?,
+    )
+
+fn silu_list(x List[f32]) List[f32]
+    [silu(v.to_float()).to_f32() for v in x]
+
+## The 256-wide sinusoidal embedding of timestep `t` (cos half first) through the two linears.
+fn time_embed(m Dit, t float) List[f32]
+    half := 128
+    mut e := List[f32]()
+    for i in 0..half
+        f := ((-(10000.0.ln()) * i.to_float()).to_f32() / half.to_f32()).to_float().exp().to_f32()
+        e.push(((t.to_f32() * f).to_float()).cos().to_f32())
+    for i in 0..half
+        f := ((-(10000.0.ln()) * i.to_float()).to_f32() / half.to_f32()).to_float().exp().to_f32()
+        e.push(((t.to_f32() * f).to_float()).sin().to_f32())
+    mm(m.t2, silu_list(mm(m.t1, e, 1)), 1)
+
+fn chunk(x List[f32], i int) List[f32]
+    x[i * DIM..(i + 1) * DIM]
+
+## The text conditioning through the context embedder, once for all steps.
+pub fn dit_context(m Dit, pe List[f32], ntxt int) List[f32]
+    mm(m.ce, pe, ntxt)
+
+## The velocity for the latent tokens `lat` (`nimg` tokens of 128) at timestep `t` (sigma times
+## 1000), given the embedded text `ctx` (`ntxt` tokens) and the rotation tables of all positions
+## (text, then image).
+fn stat(name str, x List[f32])
+    if (env.get("AIL_FLUX_DEBUG") else "") != "1"
+        return
+    mut sa := 0.0
+    mut nan := 0
+    for v in x
+        f := v.to_float()
+        if f.is_nan() or f.is_infinite()
+            nan += 1
+        else
+            sa += f.abs()
+    print("{name}: n {x.len()} mean|x| {sa / x.len().to_float()} nan/inf {nan}")
+
+pub fn dit_forward(
+    m Dit,
+    lat List[f32],
+    nimg int,
+    ctx List[f32],
+    ntxt int,
+    t float,
+    cs List[f32],
+    sn List[f32],
+) List[f32]
+    temb := time_embed(m, t)
+    st := silu_list(temb)
+    mi := dm(m, m.mi, st, 1)
+    mt := dm(m, m.mt, st, 1)
+    ms := dm(m, m.ms, st, 1)
+    mut x := dm(m, m.xe, lat, nimg)
+    mut c := ctx
+    stat("temb", temb)
+    stat("mi", mi)
+    stat("x", x)
+    stat("ctx", c)
+    s := ntxt + nimg
+    for b in m.blocks
+        nx := ln_mod(x, nimg, DIM, chunk(mi, 1), chunk(mi, 0), 0.000001)
+        nc := ln_mod(c, ntxt, DIM, chunk(mt, 1), chunk(mt, 0), 0.000001)
+        q := norm_rope(dm(m, b.q, nx, nimg), nimg, DIM, 0, HEADS, HD, b.nq, 0.00001, cs, sn, ntxt)
+        k := norm_rope(dm(m, b.k, nx, nimg), nimg, DIM, 0, HEADS, HD, b.nk, 0.00001, cs, sn, ntxt)
+        v := dm(m, b.v, nx, nimg)
+        cq := norm_rope(dm(m, b.aq, nc, ntxt), ntxt, DIM, 0, HEADS, HD, b.naq, 0.00001, cs, sn, 0)
+        ck := norm_rope(dm(m, b.ak, nc, ntxt), ntxt, DIM, 0, HEADS, HD, b.nak, 0.00001, cs, sn, 0)
+        cv := dm(m, b.av, nc, ntxt)
+        stat("q", q)
+        stat("cq", cq)
+        stat("cv", cv)
+        a := attention([cq, q].flatten(), [ck, k].flatten(), [cv, v].flatten(), s, HEADS, HD)
+        stat("att", a)
+        x = add_gated(x, dm(m, b.o, a[ntxt * DIM..], nimg), nimg, DIM, chunk(mi, 2))
+        c = add_gated(c, dm(m, b.ao, a[..ntxt * DIM], ntxt), ntxt, DIM, chunk(mt, 2))
+        hx := dm(m, b.ffi, ln_mod(x, nimg, DIM, chunk(mi, 4), chunk(mi, 3), 0.000001), nimg)
+        x = add_gated(
+            x,
+            dm(m, b.ffo, swiglu(hx, nimg, 2 * MLP, 0, MLP), nimg),
+            nimg,
+            DIM,
+            chunk(mi, 5),
+        )
+        hc := dm(m, b.fci, ln_mod(c, ntxt, DIM, chunk(mt, 4), chunk(mt, 3), 0.000001), ntxt)
+        c = add_gated(
+            c,
+            dm(m, b.fco, swiglu(hc, ntxt, 2 * MLP, 0, MLP), ntxt),
+            ntxt,
+            DIM,
+            chunk(mt, 5),
+        )
+        stat("block x", x)
+        stat("block c", c)
+    mut h := [c, x].flatten()
+    mut tm := [0 for _i in 0..8]
+    for b in m.singles
+        t0 := time.mono_ns()
+        n := ln_mod(h, s, DIM, chunk(ms, 1), chunk(ms, 0), 0.000001)
+        t1 := time.mono_ns()
+        pr := dm(m, b.qkvm, n, s)
+        t2 := time.mono_ns()
+        w := 3 * DIM + 2 * MLP
+        q := norm_rope(pr, s, w, 0, HEADS, HD, b.nq, 0.00001, cs, sn, 0)
+        k := norm_rope(pr, s, w, DIM, HEADS, HD, b.nk, 0.00001, cs, sn, 0)
+        v := take_cols(pr, s, w, 2 * DIM, DIM)
+        t3 := time.mono_ns()
+        a := attention(q, k, v, s, HEADS, HD)
+        t4 := time.mono_ns()
+        g := swiglu(pr, s, w, 3 * DIM, MLP)
+        jo := join_cols(a, DIM, g, MLP, s)
+        t5 := time.mono_ns()
+        oo := dm(m, b.o, jo, s)
+        t6 := time.mono_ns()
+        h = add_gated(h, oo, s, DIM, chunk(ms, 2))
+        t7 := time.mono_ns()
+        tm[0] = tm[0] + (t1 - t0) + (t7 - t6)
+        tm[1] = tm[1] + (t2 - t1) + (t6 - t5)
+        tm[2] = tm[2] + (t3 - t2) + (t5 - t4)
+        tm[3] = tm[3] + (t4 - t3)
+    if (env.get("AIL_FLUX_PROF") else "") == "1"
+        print("single blocks ms: ln+add {tm[0] / 1000000}, products {tm[1] / 1000000}, rope/cols/swiglu/join {tm[2] / 1000000}, attention {tm[3] / 1000000}")
+    stat("h", h)
+    xo := h[ntxt * DIM..]
+    e := dm(m, m.no, st, 1)
+    dm(m, m.po, ln_mod(xo, nimg, DIM, e[..DIM], e[DIM..2 * DIM], 0.000001), nimg)
+
+## The position ids of the text tokens (`ntxt`) then the image's `lh` by `lw` patches.
+pub fn flux_ids(ntxt int, lh int, lw int) List[int]
+    mut ids := List[int]()
+    for i in 0..ntxt
+        ids.extend([0, 0, 0, i])
+    for y in 0..lh
+        for x in 0..lw
+            ids.extend([0, y, x, 0])
+    ids
+
+pub fn dit_check(model str, refdir str, size int, step int) ! Fail
+    t0 := time.mono_ns()
+    m := load_dit("{model}/transformer")?
+    pe := read_npy_f32("{refdir}/prompt_embeds.npy")?
+    sig := read_npy_f32("{refdir}/sigmas.npy")?
+    lh := size / 16
+    nimg := lh * lh
+    ntxt := pe.len() / 7680
+    # The latents before the step, token-major (the reference's are channel-major noise first).
+    mut lat := List[f32]()
+    if step == 0
+        nz := read_npy_f32("{refdir}/noise_bf16.npy")?
+        lat = [nz[c * nimg + t] for t in 0..nimg for c in 0..128]
+    else
+        lat = read_npy_f32("{refdir}/lat{step - 1}.npy")?
+    ids := flux_ids(ntxt, lh, lh)
+    cs, sn := rope_tables(ids, ntxt + nimg)
+    t1 := time.mono_ns()
+    ctx := dit_context(m, pe, ntxt)
+    v := dit_forward(m, lat, nimg, ctx, ntxt, sig[step].to_float() * 1000.0, cs, sn)
+    t2 := time.mono_ns()
+    print("load {(t1 - t0) / 1000000} ms, step {(t2 - t1) / 1000000} ms")
+    write_npy_f32("{refdir}/ail_v{step}.npy", v, [nimg, 128])?
+
+fn dm(m Dit, l Lin, x List[f32], nt int) List[f32]
+    if m.exact then mm_exact(l, x, nt) else mm(l, x, nt)
+
+## A matrix of the transformer in Q4_0 form (`q4_of`).
+fn ql(d Dir, p str) Lin ! Fail
+    q4_of(d.lin(p)?)

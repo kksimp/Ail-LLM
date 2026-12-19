@@ -1,0 +1,619 @@
+# Building blocks of the image model on the CPU. Activations are token-major `List[f32]`:
+# token `t`'s `c` numbers at `t * c..(t + 1) * c`.
+
+## An MLX 4-bit affine matrix (group 64, bf16 scales and biases) read in place from its file.
+pub struct Lin
+    ## The files of the weights, the scales and the biases (a matrix may span two).
+    pub d bytes
+    pub ds bytes
+    pub db bytes
+    pub woff int
+    pub wn int
+    pub soff int
+    pub sn int
+    pub boff int
+    pub bn int
+    pub rows int
+    pub cols int
+    ## An added bias a row (the VAE's attention), or empty.
+    pub bias List[f32]
+    ## The matrix repacked by `q4_of` (empty until then): Q4_0 rows, each row's scale `qe`, and
+    ## the group offsets `b + 8 * s` as `f32` rows of `qgp` (the groups padded to 16).
+    pub q4 bytes
+    pub qe List[f32]
+    pub qb bytes
+    pub qgp int
+
+pub fn Dir.lin(self, p str) Lin ! Fail
+    w := self.need("{p}.weight")?
+    s := self.need("{p}.scales")?
+    b := self.need("{p}.biases")?
+    if w.dtype != "U32" or s.dtype != "BF16"
+        return Fail(msg: "{p}: expected MLX 4-bit U32 weights with BF16 scales")
+    cols := w.shape[1] * 8
+    if cols / s.shape[1] != 64
+        return Fail(msg: "{p}: group {cols / s.shape[1]}, only 64 is read")
+    bias := if self.t.contains("{p}.bias") then self.vec("{p}.bias")? else List[f32]()
+    Lin(
+        d: self.files[w.f],
+        ds: self.files[s.f],
+        db: self.files[b.f],
+        woff: w.off,
+        wn: w.n,
+        soff: s.off,
+        sn: s.n,
+        boff: b.off,
+        bn: b.n,
+        rows: w.shape[0],
+        cols: cols,
+        bias: bias,
+        q4: b"",
+        qe: [],
+        qb: b"",
+        qgp: 0,
+    )
+
+## Up to 16 tokens packed for `rows_u4i8_f32_bf16`: 8-bit activations a group of 64, in lanes.
+struct Blk
+    xt bytes
+    sx List[f32]
+    cx List[f32]
+    xs List[f32]
+    nt int
+
+fn pack_block(x List[f32], cols int, t0 int, nt int, exact bool) Blk
+    if exact
+        return pack_planes_block(x, cols, t0, nt)
+    gpr := cols / 64
+    mut raw := List[u8]()
+    raw.reserve(nt * cols)
+    mut sx := [0.0.to_f32() for _i in 0..gpr * nt]
+    mut cx := [0.0.to_f32() for _i in 0..gpr * nt]
+    mut xs := [0.0.to_f32() for _i in 0..gpr * nt]
+    mut t := List[float]()
+    for j in 0..nt
+        a := (t0 + j) * cols
+        row := [v.to_float() for v in x[a..a + cols]]
+        raw.push_bytes(t.pack_i8(row, 64))
+        for g in 0..gpr
+            sx[g * nt + j] = t[g].to_f32()
+            cx[g * nt + j] = t[gpr + g].to_f32()
+            mut s := 0.0
+            for c in g * 64..(g + 1) * 64
+                s += row[c]
+            xs[g * nt + j] = s.to_f32()
+    Blk(xt: bytes.from_list(raw).block_i8(cols), sx: sx, cx: cx, xs: xs, nt: nt)
+
+## `pack_block` with each token's inputs as three planes of base-256 digits (about 24 bits:
+## the exact mode), up to 5 tokens.
+fn pack_planes_block(x List[f32], cols int, t0 int, nt int) Blk
+    gpr := cols / 64
+    mut raw := List[u8]()
+    raw.reserve(3 * nt * cols)
+    mut sx := [0.0.to_f32() for _i in 0..gpr * nt]
+    mut xs := [0.0.to_f32() for _i in 0..gpr * nt]
+    mut t := List[float]()
+    for j in 0..nt
+        a := (t0 + j) * cols
+        row := [v.to_float() for v in x[a..a + cols]]
+        raw.push_bytes(t.pack_planes(row, 64))
+        for g in 0..gpr
+            sx[g * nt + j] = t[g].to_f32()
+            mut s := 0.0
+            for c in g * 64..(g + 1) * 64
+                s += row[c]
+            xs[g * nt + j] = s.to_f32()
+    Blk(xt: bytes.from_list(raw).block_i8(cols), sx: sx, cx: [], xs: xs, nt: nt)
+
+## Rows `r0..r1` of `l` as Q4_0 blocks: MLX's `s * q + b` is `s * (q - 8) + (b + 8 * s)`, the scale over
+## the row's power of two `e` (so a half-precision scale keeps its bits), and `b + 8 * s` for the bias product.
+fn q4_rows(l Lin, r0 int, r1 int)(bytes, List[f32], bytes)
+    gpr := l.cols / 64
+    gp := (gpr + 15) / 16 * 16
+    rb := l.cols / 2
+    mut q := List[u8]()
+    q.reserve((r1 - r0) * gpr * 36)
+    mut qb := List[u8]()
+    qb.reserve((r1 - r0) * gp * 4)
+    mut es := List[f32]()
+    for r in r0..r1
+        mut mx := 0.0
+        for g in 0..gpr
+            mx = mx.max(l.ds.bf16_le(l.soff + 2 * (r * gpr + g)).abs())
+        e := if mx > 0.0 then 2.0.pow(mx.log2().ceil()) else 1.0
+        es.push(e.to_f32())
+        for g in 0..gpr
+            s := l.ds.bf16_le(l.soff + 2 * (r * gpr + g))
+            b := l.db.bf16_le(l.boff + 2 * (r * gpr + g))
+            qb.push_f32_le(b + 8.0 * s)
+            for h in 0..2
+                q.push_f16_le(s / e)
+                at := l.woff + r * rb + g * 32 + h * 16
+                for j in 0..16
+                    lo := l.d[at + j / 2].to_int()
+                    hi := l.d[at + 8 + j / 2].to_int()
+                    a := if j % 2 == 0 then lo & 15 else lo >> 4
+                    c := if j % 2 == 0 then hi & 15 else hi >> 4
+                    q.push((a | (c << 4)).to_u8())
+        for _g in gpr..gp
+            qb.push_f32_le(0.0)
+    (bytes.from_list(q), es, bytes.from_list(qb))
+
+## `l` with its Q4_0 form (`q4_rows`), made in parts on the pool.
+pub fn q4_of(l Lin) Lin
+    step := 256
+    n := (l.rows + step - 1) / step
+    parts := [q4_rows(l, i * step, (l.rows.min((i + 1) * step))) par for i in 0..n]
+    mut q := List[u8]()
+    mut qe := List[f32]()
+    mut qb := List[u8]()
+    for p in parts
+        q.push_bytes(p.0)
+        qe.extend(p.1)
+        qb.push_bytes(p.2)
+    gpr := l.cols / 64
+    Lin(
+        d: l.d,
+        ds: l.ds,
+        db: l.db,
+        woff: l.woff,
+        wn: l.wn,
+        soff: l.soff,
+        sn: l.sn,
+        boff: l.boff,
+        bn: l.bn,
+        rows: l.rows,
+        cols: l.cols,
+        bias: l.bias,
+        q4: bytes.from_list(q),
+        qe: qe,
+        qb: bytes.from_list(qb),
+        qgp: (gpr + 15) / 16 * 16,
+    )
+
+## Tokens `t0..t0 + n` times a matrix in Q4_0 form: the inputs a scale a block of 32 as `planes` signed
+## base-256 digit planes (1: 8-bit; 3: about 24 bits, the exact mode), each plane a lane of
+## `block_i8` (16 lanes a call), the rows in runs of `MM_ROWS`, each row times its `qe`, plus the
+## group sums times `b + 8 * s` (`scores32_f32`).
+fn mm_q4_part(l Lin, x List[f32], t0 int, n int, planes int) List[f32]
+    per := 16 / planes
+    nb := l.cols / 32
+    gpr := l.cols / 64
+    mut y := [0.0.to_f32() for _i in 0..n * l.rows]
+    mut ys := List[float]()
+    mut xs := List[float]()
+    xs.reserve(n * l.qgp)
+    mut b := 0
+    while b < n
+        m := (n - b).min(per)
+        row := [v.to_float() for v in x[(t0 + b) * l.cols..(t0 + b + m) * l.cols]]
+        k := m * planes
+        mut sx := List[float]()
+        xt := digit_block(row, l.cols, m, planes, mut sx)
+        cx := [0.0 for _i in 0..nb * k]
+        for j in 0..m
+            for g in 0..l.qgp
+                mut s := 0.0
+                if g < gpr
+                    for c in (j * l.cols + g * 64)..(j * l.cols + g * 64 + 64)
+                        s += row[c]
+                xs.push(s)
+        mut r0 := 0
+        while r0 < l.rows
+            r1 := (r0 + MM_ROWS).min(l.rows)
+            ys.clear()
+            ys.rows_q4_0(l.q4, xt, sx, cx, nb, r0, r1)
+            for r in r0..r1
+                e := l.qe[r].to_float()
+                at := (r - r0) * k
+                for j in 0..m
+                    mut v := 0.0
+                    for p in 0..planes
+                        v += ys[at + j * planes + p]
+                    y[(b + j) * l.rows + r] = (v * e).to_f32()
+            r0 = r1
+        b += m
+    mut bs := List[float]()
+    bs.scores32_f32(xs, 0, n, l.qb, 0, 4 * l.qgp, l.qgp, l.rows, 1.0)
+    for t in 0..n
+        for r in 0..l.rows
+            mut v := y[t * l.rows + r].to_float() + bs[t * l.rows + r]
+            if l.bias.len() > 0
+                v += l.bias[r].to_float()
+            y[t * l.rows + r] = v.to_f32()
+    y
+
+## `m` tokens of `cols` inputs as `planes` signed base-256 digit planes each, plane `p` of token `j`
+## lane `j * planes + p` of `block_i8`: each block of 32 a scale `d` (its largest over
+## `127 * 256^(planes - 1)`), plane `p`'s scale `d * 256^p` pushed to `sx` at `block * lanes + lane`.
+fn digit_block(row List[float], cols int, m int, planes int, mut sx List[float]) bytes
+    nb := cols / 32
+    k := m * planes
+    top := 127.0 * 256.0.pow((planes - 1).to_float())
+    mut sc := [0.0 for _i in 0..nb * k]
+    mut ps := [[0.to_u8() for _c in 0..cols] for _l in 0..k]
+    for j in 0..m
+        for bk in 0..nb
+            a := j * cols + bk * 32
+            mut mx := 0.0
+            for c in a..a + 32
+                mx = mx.max(row[c].abs())
+            d := mx / top
+            mut f := d
+            for p in 0..planes
+                sc[bk * k + j * planes + p] = f
+                f = f * 256.0
+            id := if d > 0.0 then 1.0 / d else 0.0
+            for c in 0..32
+                mut q := (row[a + c] * id).round().to_int()
+                for p in 0..planes
+                    dg := if p == planes - 1 then q else ((q + 128) & 255) - 128
+                    ps[j * planes + p][bk * 32 + c] = (dg & 255).to_u8()
+                    q = (q - dg) >> 8
+    sx.extend(sc)
+    mut raw := List[u8]()
+    raw.reserve(k * cols)
+    for p in ps
+        raw.extend(p)
+    bytes.from_list(raw).block_i8(cols)
+
+# Tokens a task of `mm`: their blocks are packed once and meet each run of `MM_ROWS` rows in turn.
+MM_TOKS := 64
+MM_ROWS := 128
+
+fn mm_part(l Lin, x List[f32], t0 int, n int, exact bool) List[f32]
+    per := if exact then 5 else 16
+    nb := (n + per - 1) / per
+    bs := [pack_block(x, l.cols, t0 + b * per, (n - b * per).min(per), exact) for b in 0..nb]
+    rb := l.cols / 2
+    mut y := [0.0.to_f32() for _i in 0..n * l.rows]
+    mut ys := List[f32]()
+    mut r0 := 0
+    while r0 < l.rows
+        r1 := (r0 + MM_ROWS).min(l.rows)
+        for b in 0..nb
+            ys.clear()
+            ys.rows_u4i8_f32_bf16(
+                l.d[l.woff..l.woff + l.wn],
+                l.ds[l.soff..l.soff + l.sn],
+                l.db[l.boff..l.boff + l.bn],
+                bs[b].xt,
+                bs[b].sx,
+                bs[b].cx,
+                bs[b].xs,
+                rb,
+                32,
+                r0,
+                r1,
+            )
+            nt := bs[b].nt
+            for r in r0..r1
+                for j in 0..nt
+                    y[(b * per + j) * l.rows + r] = ys[(r - r0) * nt + j]
+        r0 = r1
+    if l.bias.len() > 0
+        for t in 0..n
+            for r in 0..l.rows
+                y[t * l.rows + r] = y[t * l.rows + r] + l.bias[r]
+    y
+
+## `x` (`nt` tokens of `l.cols`) times the matrix: `nt` tokens of `l.rows`.
+pub fn mm(l Lin, x List[f32], nt int) List[f32]
+    if l.q4.len() > 0
+        return [
+            mm_q4_part(l, x, s * MM_TOKS, (nt - s * MM_TOKS).min(MM_TOKS), 1) par
+            for s in 0..(nt + MM_TOKS - 1) / MM_TOKS
+        ].flatten()
+    [
+        mm_part(l, x, s * MM_TOKS, (nt - s * MM_TOKS).min(MM_TOKS), false) par
+        for s in 0..(nt + MM_TOKS - 1) / MM_TOKS
+    ].flatten()
+
+## `mm` with the inputs in the exact mode (three digit planes): about three times the work.
+pub fn mm_exact(l Lin, x List[f32], nt int) List[f32]
+    sb := 60
+    if l.q4.len() > 0
+        pl := q4_planes()
+        return [
+            mm_q4_part(l, x, s * sb, (nt - s * sb).min(sb), pl) par
+            for s in 0..(nt + sb - 1) / sb
+        ].flatten()
+    [
+        mm_part(l, x, s * sb, (nt - s * sb).min(sb), true) par
+        for s in 0..(nt + sb - 1) / sb
+    ].flatten()
+
+# Elementwise work goes in parts of `EW` tokens over the pool.
+EW := 32
+
+fn parts(nt int) int
+    (nt + EW - 1) / EW
+
+## LayerNorm with no affine (eps `eps`) of each token, then `(1 + scale) * x + shift`.
+pub fn ln_mod(x List[f32], nt int, c int, scale List[f32], shift List[f32], eps float) List[f32]
+    [
+        ln_mod_part(x, p * EW, (nt - p * EW).min(EW), c, scale, shift, eps) par
+        for p in 0..parts(nt)
+    ].flatten()
+
+fn ln_mod_part(
+    x List[f32],
+    t0 int,
+    n int,
+    c int,
+    scale List[f32],
+    shift List[f32],
+    eps float,
+) List[f32]
+    mut y := [0.0.to_f32() for _i in 0..n * c]
+    for t in 0..n
+        a := (t0 + t) * c
+        mut s := 0.0
+        for i in 0..c
+            s += x[a + i].to_float()
+        m := s / c.to_float()
+        mut v := 0.0
+        for i in 0..c
+            dd := x[a + i].to_float() - m
+            v += dd * dd
+        r := 1.0 / (v / c.to_float() + eps).sqrt()
+        for i in 0..c
+            y[t * c + i] = ((x[a + i].to_float() - m) * r * (1.0 + scale[i].to_float()) + shift[i].to_float()).to_f32()
+    y
+
+## `x + gate * y` for every token.
+pub fn add_gated(x List[f32], y List[f32], nt int, c int, gate List[f32]) List[f32]
+    [
+        add_gated_part(x, y, p * EW, (nt - p * EW).min(EW), c, gate) par
+        for p in 0..parts(nt)
+    ].flatten()
+
+fn add_gated_part(x List[f32], y List[f32], t0 int, n int, c int, gate List[f32]) List[f32]
+    mut o := [0.0.to_f32() for _i in 0..n * c]
+    for t in 0..n
+        a := (t0 + t) * c
+        for i in 0..c
+            o[t * c + i] = x[a + i] + gate[i] * y[a + i]
+    o
+
+pub fn silu(v float) float
+    v / (1.0 + (-v).exp())
+
+## Each token's `2 * h` numbers `[a, b]` to `silu(a) * b` (`h` numbers), taken from columns
+## `c0..c0 + 2 * h` of tokens of `c` numbers.
+pub fn swiglu(x List[f32], nt int, c int, c0 int, h int) List[f32]
+    [swiglu_part(x, p * EW, (nt - p * EW).min(EW), c, c0, h) par for p in 0..parts(nt)].flatten()
+
+fn swiglu_part(x List[f32], t0 int, n int, c int, c0 int, h int) List[f32]
+    mut o := [0.0.to_f32() for _i in 0..n * h]
+    for t in 0..n
+        a := (t0 + t) * c + c0
+        for i in 0..h
+            o[t * h + i] = (silu(x[a + i].to_float()) * x[a + h + i].to_float()).to_f32()
+    o
+
+## Columns `c0..c0 + w` of every token (`c` numbers a token).
+pub fn cols_of(x List[f32], nt int, c int, c0 int, w int) List[f32]
+    [x[(t * c + c0)..(t * c + c0 + w)] for t in 0..nt].flatten()
+
+## Two token-major inputs side by side: each token's `ca` numbers of `a`, then its `cb` of `b`.
+pub fn join_cols(a List[f32], ca int, b List[f32], cb int, nt int) List[f32]
+    [
+        join_cols_part(a, ca, b, cb, p * EW, (nt - p * EW).min(EW)) par
+        for p in 0..parts(nt)
+    ].flatten()
+
+fn join_cols_part(a List[f32], ca int, b List[f32], cb int, t0 int, n int) List[f32]
+    mut o := List[f32]()
+    o.reserve(n * (ca + cb))
+    for t in t0..t0 + n
+        o.extend(a[t * ca..(t + 1) * ca])
+        o.extend(b[t * cb..(t + 1) * cb])
+    o
+
+## The rotation tables of the image model's 4-axis position ids (`ids`, 4 a position): for each
+## position its 64 pairs' cos and sin (axes of 32 dimensions, theta 2000).
+pub fn rope_tables(ids List[int], n int)(List[f32], List[f32])
+    mut cs := List[f32]()
+    mut sn := List[f32]()
+    om := [1.0 / 2000.0.pow((2 * i).to_float() / 32.0) for i in 0..16]
+    for p in 0..n
+        for a in 0..4
+            pos := ids[p * 4 + a].to_float()
+            for i in 0..16
+                ang := (pos.to_f32() * om[i].to_f32()).to_float()
+                cs.push(ang.cos().to_f32())
+                sn.push(ang.sin().to_f32())
+    (cs, sn)
+
+## RMS norm of each head (`nh` heads of `hd` numbers, weight `w`, eps `eps`) of tokens of `c`
+## numbers starting at column `c0`, then the rotation of interleaved pairs by the tables' rows
+## `p0..p0 + nt`: a token-major result of `nh * hd` numbers a token.
+pub fn norm_rope(
+    x List[f32],
+    nt int,
+    c int,
+    c0 int,
+    nh int,
+    hd int,
+    w List[f32],
+    eps float,
+    cs List[f32],
+    sn List[f32],
+    p0 int,
+) List[f32]
+    [
+        norm_rope_part(x, p * EW, (nt - p * EW).min(EW), c, c0, nh, hd, w, eps, cs, sn, p0) par
+        for p in 0..parts(nt)
+    ].flatten()
+
+fn norm_rope_part(
+    x List[f32],
+    t0 int,
+    n int,
+    c int,
+    c0 int,
+    nh int,
+    hd int,
+    w List[f32],
+    eps float,
+    cs List[f32],
+    sn List[f32],
+    p0 int,
+) List[f32]
+    mut o := [0.0.to_f32() for _i in 0..n * nh * hd]
+    half := hd / 2
+    for t in 0..n
+        a := (t0 + t) * c + c0
+        rt := (p0 + t0 + t) * half
+        for h in 0..nh
+            b := a + h * hd
+            mut ss := 0.0
+            for i in 0..hd
+                v := x[b + i].to_float()
+                ss += v * v
+            r := 1.0 / (ss / hd.to_float() + eps).sqrt()
+            ob := (t * nh + h) * hd
+            for k in 0..half
+                x0 := (x[b + 2 * k].to_float() * r).to_f32() * w[2 * k]
+                x1 := (x[b + 2 * k + 1].to_float() * r).to_f32() * w[2 * k + 1]
+                co := cs[rt + k]
+                si := sn[rt + k]
+                o[ob + 2 * k] = x0 * co - x1 * si
+                o[ob + 2 * k + 1] = x1 * co + x0 * si
+    o
+
+## Columns `c0..c0 + w` of tokens of `c` numbers, as they are.
+pub fn take_cols(x List[f32], nt int, c int, c0 int, w int) List[f32]
+    [take_cols_part(x, p * EW, (nt - p * EW).min(EW), c, c0, w) par for p in 0..parts(nt)].flatten()
+
+fn take_cols_part(x List[f32], t0 int, n int, c int, c0 int, w int) List[f32]
+    mut o := List[f32]()
+    o.reserve(n * w)
+    for t in t0..t0 + n
+        o.extend(x[t * c + c0..t * c + c0 + w])
+    o
+
+# Positions a key/value block holds (attend_f16).
+KB := 16
+
+## Keys and values of `s` tokens (`c` numbers a token: every head) in the half-precision
+## blocks of 16 positions `attend_f16` reads.
+pub struct KV
+    ks List[bytes]
+    vs List[bytes]
+    c int
+
+pub fn kv_blocks(k List[f32], v List[f32], s int, c int) KV
+    nb := (s + KB - 1) / KB
+    KV(
+        ks: [k_block(k, s, c, j) par for j in 0..nb],
+        vs: [v_block(v, s, c, j) par for j in 0..nb],
+        c: c,
+    )
+
+## Attention of query tokens `t0..t0 + n` (`nh` heads of `hd`, token-major `q`) over `kv`
+## (`nh / g` heads, `g` query heads a key head). Query `t0 + r` reaches positions
+## `0..n0 + r / grp` (attend_f16): `n0` the token count and `grp` above `n` for full attention,
+## `n0` 1 and `grp` 1 for causal attention from token 0.
+pub fn attend(q List[f32], kv KV, nh int, g int, hd int, t0 int, n int, n0 int, grp int) List[f32]
+    nq := (n + AQ - 1) / AQ
+    outs := [
+        att_part(
+            q,
+            kv,
+            nh,
+            g,
+            hd,
+            j / nq,
+            t0 + (j % nq) * AQ,
+            (n - (j % nq) * AQ).min(AQ),
+            n0 + (j % nq) * AQ / grp,
+            grp,
+        ) par
+        for j in 0..nh * nq
+    ]
+    [att_join(outs, nq, nh, hd, p * EW, (n - p * EW).min(EW)) par for p in 0..parts(n)].flatten()
+
+## Full (bidirectional) attention of `s` tokens, `nh` heads of `hd`: `q`, `k`, `v` token-major
+## (`nh * hd` a token), the result token-major too. Keys and values in half precision, the
+## rest in single (attend_f16).
+pub fn attention(q List[f32], k List[f32], v List[f32], s int, nh int, hd int) List[f32]
+    kv := kv_blocks(k, v, s, nh * hd)
+    attend(q, kv, nh, 1, hd, 0, s, s, s + 1)
+
+# Query rows of a task of `attention`.
+AQ := 128
+
+fn k_block(k List[f32], s int, c int, j int) bytes
+    mut b := List[u8]()
+    b.reserve(KB * c * 2)
+    for t in j * KB..j * KB + KB
+        if t < s
+            for i in 0..c
+                b.push_f16_le(k[t * c + i].to_float())
+        else
+            for _i in 0..c
+                b.push_f16_le(0.0)
+    bytes.from_list(b)
+
+fn v_block(v List[f32], s int, c int, j int) bytes
+    mut b := List[u8]()
+    b.reserve(KB * c * 2)
+    for i in 0..c
+        for t in j * KB..j * KB + KB
+            b.push_f16_le(if t < s then v[t * c + i].to_float() else 0.0)
+    bytes.from_list(b)
+
+fn att_part(
+    q List[f32],
+    kv KV,
+    nh int,
+    g int,
+    hd int,
+    h int,
+    t0 int,
+    n int,
+    n0 int,
+    grp int,
+) List[float]
+    c := nh * hd
+    mut qr := List[float]()
+    qr.reserve(n * hd)
+    for t in t0..t0 + n
+        for i in 0..hd
+            qr.push(q[t * c + h * hd + i].to_float())
+    kh := h / g
+    mut out := List[float]()
+    out.attend_f16(
+        qr,
+        0,
+        n,
+        hd,
+        n0,
+        grp,
+        0,
+        kv.ks,
+        2 * kh * hd,
+        2 * kv.c,
+        kv.vs,
+        kh * hd * 2 * KB,
+        1.0 / hd.to_float().sqrt(),
+        0.0,
+    )
+    out
+
+fn att_join(outs List[List[float]], nq int, nh int, hd int, t0 int, n int) List[f32]
+    mut o := List[f32]()
+    o.reserve(n * nh * hd)
+    for t in t0..t0 + n
+        for h in 0..nh
+            part := outs[h * nq + t / AQ]
+            r := t % AQ
+            for i in 0..hd
+                o.push(part[r * hd + i].to_f32())
+    o
+
+## Digit planes of the exact mode: 2 (16 bits; the text encoder measured the same as with 3, 24 bits, which `AIL_FLUX_PLANES=3` takes).
+fn q4_planes() int
+    (env.get("AIL_FLUX_PLANES") else "2").to_int() else 2

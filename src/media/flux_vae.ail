@@ -1,0 +1,318 @@
+# The image model's VAE decoder: 32 latent channels at 1/8 of the image's size to RGB. Pixels
+# are tokens: an image is pixel-major `List[f32]` (a pixel's channels side by side). The
+# convolutions are matrix products over each pixel's neighbourhood with the bf16 weights as
+# Q8_0 rows (blocks of 32, a half-precision scale each) against 8-bit activations.
+
+pub struct Conv
+    q bytes
+    bias List[f32]
+    cout int
+    cin int
+    k int
+
+struct Res
+    n1w List[f32]
+    n1b List[f32]
+    c1 Conv
+    n2w List[f32]
+    n2b List[f32]
+    c2 Conv
+    sc Conv?
+
+struct Up
+    res List[Res]
+    up Conv?
+
+pub struct Vae
+    bn_mean List[f32]
+    bn_var List[f32]
+    pq Conv
+    cin Conv
+    mid0 Res
+    mid1 Res
+    agw List[f32]
+    agb List[f32]
+    aq Lin
+    ak Lin
+    av Lin
+    ao Lin
+    ups List[Up]
+    nw List[f32]
+    nb List[f32]
+    cout Conv
+
+## A bf16 convolution `[out, kh, kw, in]` (MLX's layout) as Q8_0 rows of `kh * kw * in`.
+fn conv_of(d Dir, p str) Conv ! Fail
+    t := d.need("{p}.weight")?
+    if t.dtype != "BF16"
+        return Fail(msg: "{p}.weight: expected BF16")
+    f := d.files[t.f]
+    co := t.shape[0]
+    k := t.shape[1]
+    ci := t.shape[3]
+    kk := k * k * ci
+    if kk % 32 != 0
+        return Fail(msg: "{p}: {kk} inputs a row, not whole blocks of 32")
+    rows := [q8_row(f, t.off + 2 * r * kk, kk) par for r in 0..co]
+    mut all := List[u8]()
+    for r in rows
+        all.push_bytes(r)
+    Conv(q: bytes.from_list(all), bias: d.vec("{p}.bias")?, cout: co, cin: ci, k: k)
+
+fn q8_row(f bytes, at int, n int) bytes
+    mut o := List[u8]()
+    for b in 0..n / 32
+        mut mx := 0.0
+        for i in 0..32
+            mx = mx.max(f.bf16_le(at + 2 * (b * 32 + i)).abs())
+        mut h := List[u8]()
+        h.push_f16_le(mx / 127.0)
+        dd := bytes.from_list(h).f16_le(0)
+        id := if dd > 0.0 then 1.0 / dd else 0.0
+        o.push_bytes(bytes.from_list(h))
+        for i in 0..32
+            v := (f.bf16_le(at + 2 * (b * 32 + i)) * id).round().to_int().max(-127).min(127)
+            o.push((v & 255).to_u8())
+    bytes.from_list(o)
+
+fn res_of(d Dir, p str) Res ! Fail
+    Res(
+        n1w: d.vec("{p}.norm1.weight")?,
+        n1b: d.vec("{p}.norm1.bias")?,
+        c1: conv_of(d, "{p}.conv1")?,
+        n2w: d.vec("{p}.norm2.weight")?,
+        n2b: d.vec("{p}.norm2.bias")?,
+        c2: conv_of(d, "{p}.conv2")?,
+        sc: if d.t.contains("{p}.conv_shortcut.weight") then conv_of(
+            d,
+            "{p}.conv_shortcut",
+        )? else none,
+    )
+
+pub fn load_vae(dir str) Vae ! Fail
+    d := open_dir(dir)?
+    mut ups := List[Up]()
+    mut i := 0
+    while d.t.contains("decoder.up_blocks.{i}.resnets.0.conv1.weight")
+        p := "decoder.up_blocks.{i}"
+        mut res := List[Res]()
+        mut j := 0
+        while d.t.contains("{p}.resnets.{j}.conv1.weight")
+            res.push(res_of(d, "{p}.resnets.{j}")?)
+            j += 1
+        ups.push(Up(
+            res: res,
+            up: if d.t.contains("{p}.upsamplers.0.conv.weight") then conv_of(
+                d,
+                "{p}.upsamplers.0.conv",
+            )? else none,
+        ))
+        i += 1
+    a := "decoder.mid_block.attentions.0"
+    Vae(
+        bn_mean: d.vec("bn.running_mean")?,
+        bn_var: d.vec("bn.running_var")?,
+        pq: conv_of(d, "post_quant_conv")?,
+        cin: conv_of(d, "decoder.conv_in")?,
+        mid0: res_of(d, "decoder.mid_block.resnets.0")?,
+        mid1: res_of(d, "decoder.mid_block.resnets.1")?,
+        agw: d.vec("{a}.group_norm.weight")?,
+        agb: d.vec("{a}.group_norm.bias")?,
+        aq: d.lin("{a}.to_q")?,
+        ak: d.lin("{a}.to_k")?,
+        av: d.lin("{a}.to_v")?,
+        ao: d.lin("{a}.to_out")?,
+        ups: ups,
+        nw: d.vec("decoder.conv_norm_out.weight")?,
+        nb: d.vec("decoder.conv_norm_out.bias")?,
+        cout: conv_of(d, "decoder.conv_out")?,
+    )
+
+# Pixels a call of the Q8_0 rows takes (its most).
+CP := 16
+# Pixels a task of a convolution.
+CT := 256
+
+## `cv` over the `h` by `w` image `x` (stride 1, zero padding to keep the size).
+pub fn conv2d(cv Conv, x List[f32], h int, w int) List[f32]
+    n := h * w
+    [
+        conv_part(cv, x, h, w, p * CT, (n - p * CT).min(CT)) par
+        for p in 0..(n + CT - 1) / CT
+    ].flatten()
+
+fn conv_part(cv Conv, x List[f32], h int, w int, p0 int, n int) List[f32]
+    kk := cv.k * cv.k * cv.cin
+    nb := kk / 32
+    pad := cv.k / 2
+    mut o := [0.0.to_f32() for _i in 0..n * cv.cout]
+    mut patch := List[float]()
+    mut sx := List[float]()
+    mut ys := List[float]()
+    zeros := [0.0 for _i in 0..cv.cin]
+    mut a := 0
+    while a < n
+        m := (n - a).min(CP)
+        patch.clear()
+        for j in 0..m
+            p := p0 + a + j
+            py := p / w
+            px := p % w
+            for ky in 0..cv.k
+                for kx in 0..cv.k
+                    yy := py + ky - pad
+                    xx := px + kx - pad
+                    if yy < 0 or yy >= h or xx < 0 or xx >= w
+                        patch.extend(zeros)
+                    else
+                        at := (yy * w + xx) * cv.cin
+                        for c in 0..cv.cin
+                            patch.push(x[at + c].to_float())
+        xt := sx.pack_i8_rows_block(patch, 32, 0.0, m)
+        ys.clear()
+        ys.rows_q8_0(cv.q, xt, sx[0..nb * m], sx[nb * m..2 * nb * m], nb, 0, cv.cout)
+        for r in 0..cv.cout
+            br := cv.bias[r].to_float()
+            for j in 0..m
+                o[(a + j) * cv.cout + r] = (ys[r * m + j] + br).to_f32()
+        a += m
+    o
+
+## Group norm (32 groups, eps `eps`) of a pixel-major image with `c` channels, then SiLU when `act`.
+pub fn group_norm(
+    x List[f32],
+    n int,
+    c int,
+    wt List[f32],
+    bs List[f32],
+    eps float,
+    act bool,
+) List[f32]
+    np := (n + CT - 1) / CT
+    sums := [gn_sums(x, p * CT, (n - p * CT).min(CT), c) par for p in 0..np]
+    gs := c / 32
+    mut mean := [0.0 for _g in 0..32]
+    for s in sums
+        for g in 0..32
+            mean[g] = mean[g] + s[g]
+    cnt := (n * gs).to_float()
+    for g in 0..32
+        mean[g] = mean[g] / cnt
+    vs := [gn_var(x, p * CT, (n - p * CT).min(CT), c, mean) par for p in 0..np]
+    mut rstd := [0.0 for _g in 0..32]
+    for s in vs
+        for g in 0..32
+            rstd[g] = rstd[g] + s[g]
+    for g in 0..32
+        rstd[g] = 1.0 / (rstd[g] / cnt + eps).sqrt()
+    [
+        gn_apply(x, p * CT, (n - p * CT).min(CT), c, mean, rstd, wt, bs, act) par
+        for p in 0..np
+    ].flatten()
+
+fn gn_sums(x List[f32], p0 int, n int, c int) List[float]
+    gs := c / 32
+    mut s := [0.0 for _g in 0..32]
+    for p in p0..p0 + n
+        for i in 0..c
+            s[i / gs] = s[i / gs] + x[p * c + i].to_float()
+    s
+
+fn gn_var(x List[f32], p0 int, n int, c int, mean List[float]) List[float]
+    gs := c / 32
+    mut s := [0.0 for _g in 0..32]
+    for p in p0..p0 + n
+        for i in 0..c
+            dd := x[p * c + i].to_float() - mean[i / gs]
+            s[i / gs] = s[i / gs] + dd * dd
+    s
+
+fn gn_apply(
+    x List[f32],
+    p0 int,
+    n int,
+    c int,
+    mean List[float],
+    rstd List[float],
+    wt List[f32],
+    bs List[f32],
+    act bool,
+) List[f32]
+    gs := c / 32
+    mut o := [0.0.to_f32() for _i in 0..n * c]
+    for p in 0..n
+        for i in 0..c
+            v := (x[(p0 + p) * c + i].to_float() - mean[i / gs]) * rstd[i / gs] * wt[i].to_float()
+                + bs[i].to_float()
+            o[p * c + i] = (if act then silu(v) else v).to_f32()
+    o
+
+fn resnet(r Res, x List[f32], h int, w int, cin int) List[f32]
+    n := h * w
+    a := conv2d(r.c1, group_norm(x, n, cin, r.n1w, r.n1b, 0.000001, true), h, w)
+    b := conv2d(r.c2, group_norm(a, n, r.c1.cout, r.n2w, r.n2b, 0.000001, true), h, w)
+    sc := if c := r.sc then conv2d(c, x, h, w) else x
+    add_rows(sc, b)
+
+## Nearest-neighbour upsampling by 2 of a pixel-major image.
+fn up2(x List[f32], h int, w int, c int) List[f32]
+    [up2_row(x, w, c, y) par for y in 0..2 * h].flatten()
+
+fn up2_row(x List[f32], w int, c int, y int) List[f32]
+    mut o := List[f32]()
+    o.reserve(2 * w * c)
+    sy := y / 2
+    for xx in 0..2 * w
+        at := (sy * w + xx / 2) * c
+        o.extend(x[at..at + c])
+    o
+
+## The transformer's latent tokens (`lh` by `lw`, 128 numbers each) to the RGB image (pixel-major,
+## 3 numbers a pixel in -1..1 nominal, `8 * 2 * lh` by `8 * 2 * lw`).
+pub fn vae_decode(v Vae, lat List[f32], lh int, lw int) List[f32]
+    # The batch-norm statistics undone, then each token's 128 numbers as a 2x2 patch of 32 channels.
+    h0 := 2 * lh
+    w0 := 2 * lw
+    mut z := [0.0.to_f32() for _i in 0..h0 * w0 * 32]
+    for t in 0..lh * lw
+        ty := t / lw
+        tx := t % lw
+        for ch in 0..128
+            val := (lat[t * 128 + ch].to_float() * (v.bn_var[ch].to_float() + 0.0001).sqrt() + v.bn_mean[ch].to_float()).to_f32()
+            c := ch / 4
+            dy := (ch % 4) / 2
+            dx := ch % 2
+            z[((2 * ty + dy) * w0 + 2 * tx + dx) * 32 + c] = val
+    mut x := conv2d(v.pq, z, h0, w0)
+    x = conv2d(v.cin, x, h0, w0)
+    mut c := v.cin.cout
+    mut h := h0
+    mut w := w0
+    x = resnet(v.mid0, x, h, w, c)
+    # One-head attention over all positions.
+    n := h * w
+    gn := group_norm(x, n, c, v.agw, v.agb, 0.000001, false)
+    a := attention(mm(v.aq, gn, n), mm(v.ak, gn, n), mm(v.av, gn, n), n, 1, c)
+    x = add_rows(x, mm(v.ao, a, n))
+    x = resnet(v.mid1, x, h, w, c)
+    for u in v.ups
+        for r in u.res
+            x = resnet(r, x, h, w, c)
+            c = r.c1.cout
+        if cv := u.up
+            x = up2(x, h, w, c)
+            h = 2 * h
+            w = 2 * w
+            x = conv2d(cv, x, h, w)
+    conv2d(v.cout, group_norm(x, h * w, c, v.nw, v.nb, 0.000001, true), h, w)
+
+pub fn vae_check(model str, refdir str, size int) ! Fail
+    t0 := time.mono_ns()
+    v := load_vae("{model}/vae")?
+    lat := read_npy_f32("{refdir}/lat3.npy")?
+    t1 := time.mono_ns()
+    lh := size / 16
+    img := vae_decode(v, lat, lh, lh)
+    t2 := time.mono_ns()
+    print("load {(t1 - t0) / 1000000} ms, decode {(t2 - t1) / 1000000} ms")
+    write_npy_f32("{refdir}/ail_image.npy", img, [size, size, 3])?
