@@ -35,6 +35,13 @@ struct XTen
     nb int
     fmt int
     w gpu.Buffer
+    ## A routed-expert tensor kept in part (`--gpu-moe cache:MIB`, `XCache`):
+    ## the tensor's bytes in the file, one expert's bytes, and its cached
+    ## layer; `w` then holds `XCache.slots` experts' rows, slot by slot, and
+    ## `rows` is its rows. 0, 0 and -1 for a tensor held whole.
+    span int = 0
+    erb int = 0
+    lay int = -1
 
 ## The block kernel of `fmt` for `tw` lanes and its rows a thread (`gq_pipe`).
 struct XPipe
@@ -64,15 +71,55 @@ pub struct XMoe
     pub upload_bytes int
     ## The formats of the expert tensors left on the CPU, one entry each.
     pub left List[str]
+    ## The expert cache (`--gpu-moe cache:MIB`); `slots` 0 where every
+    ## expert is on the device (`--gpu-moe exact`).
+    xc ref XCache
+
+## The routed experts kept on the device in part (`--gpu-moe cache:MIB`): a
+## mixture of experts larger than the device's memory gets `slots` experts a
+## layer on the device, picked from the router's own picks as the model runs
+## (no calibration file). Each layer counts its experts' picks, decayed by
+## `decay` a token (a decayed LFU); a picked expert not on the device runs on
+## the CPU, at the same time as the picked experts on the device, and up to
+## `up_max` of them a layer and token move to the device when their count
+## passes the lowest count there. A prompt pass counts its tokens' picks and
+## then refills each layer with its most-picked experts. The device's products
+## are the CPU's bit for bit (`use_gpu_moe` checks), so where an expert runs
+## changes no number.
+struct XCache
+    slots int
+    decay float
+    up_max int
+    ## Each cached layer: the file offset of its down tensor (its key), its
+    ## experts, and the first index of its experts in `slot_of` and `score`.
+    key List[int]
+    ne List[int]
+    base List[int]
+    ## The slot of each expert, -1 where it is on the CPU; the expert in
+    ## each layer's slots (`l * slots + s`), -1 for an empty slot; each
+    ## expert's decayed count of picks.
+    slot_of List[int]
+    owner List[int]
+    score List[float]
+    ## The counts `AIL_LLM_XCACHE_LOG=N` prints every `N` tokens.
+    log int
+    tokens int = 0
+    hits int = 0
+    misses int = 0
+    ups int = 0
+    up_bytes int = 0
 
 fn xerr(e gpu.GpuError) Fail
     Fail(msg: "{e}")
 
 ## Whether a product of `q` can run on the device's block kernels: a GGUF
-## block format with kernels, not `--q6 fast`'s Q6_K or `--accel`.
+## block format with kernels, not `--q6 fast`'s Q6_K, not a Q6_K packed by
+## super-blocks (`QLin.sb`, `--act 8`: one scale a super-block, which the
+## folds here don't read), and not `--accel`.
 fn xfmt_ok(q QLin) bool
     ok := q.fmt == FMT_Q4_0 or q.fmt == FMT_Q8_0 or is_kfmt(q.fmt)
-    ok and not (q.fmt == FMT_Q6_K and q.q6f and q.act8) and not q.accel
+    q6 := q.fmt == FMT_Q6_K and q.act8 and (q.q6f or q.sb)
+    ok and not q6 and not q.accel
 
 ## Bytes of a row of the GGUF-format `q` and its blocks a row.
 fn xrow_shape(q QLin)(int, int)
@@ -106,12 +153,59 @@ fn xmoe_tensors(mo Moe) List[(QLin, int, int)]
         out.push((q, q.rows, if k == 2 then mo.dim else mo.ch_ffn))
     out
 
+## The bytes of one routed expert of `mo` on the device (its gate, up and
+## down rows in formats with kernels) and the number of its routed tensors
+## (gate and down, and up where it is its own tensor).
+fn xexpert_bytes(mo Moe) int
+    mut b := 0
+    ts := xmoe_tensors(mo)
+    for k in 0..xrouted(mo)
+        q, rows, _p := ts[k]
+        if xfmt_ok(q)
+            rb, _nb := xrow_shape(q)
+            b += rows / mo.n * rb
+    b
+
+fn xrouted(mo Moe) int
+    if mo.uoff > 0 then 2 else 3
+
 ## Every mixture layer's expert tensors uploaded, with the kernels and the
-## buffers of the largest `run_all`.
-fn xmoe_open(m Model) XMoe ! Fail
+## buffers of the largest `run_all`; with `budget` bytes (`--gpu-moe
+## cache:MIB`, more than 0) the shared and chunk experts whole and as many
+## routed experts a layer as the rest of the budget holds (`XCache`), the
+## first of each layer to start with.
+fn xmoe_open(m Model, budget int) XMoe ! Fail
     dev := gpu.open() else err
         return xerr(err)
     t0 := time.mono_ns()
+    # The expert cache's slots a layer: the budget less the tensors held
+    # whole, over one expert of every layer.
+    mut slots := 0
+    mut nmax := 0
+    if budget > 0
+        mut whole := 0
+        mut per := 0
+        for l in m.layers
+            mo := l.moe else
+                continue
+            if mo.n == 0
+                continue
+            nmax = nmax.max(mo.n)
+            per += xexpert_bytes(mo)
+            ts := xmoe_tensors(mo)
+            for k in xrouted(mo)..ts.len()
+                q, rows, _p := ts[k]
+                if xfmt_ok(q)
+                    rb, _nb := xrow_shape(q)
+                    whole += rows * rb
+        if per == 0
+            return Fail(msg: "no routed expert tensor is in a format with GPU kernels")
+        slots = ((budget - whole) / per).min(nmax)
+        if slots < 1
+            return Fail(msg: "{budget / 1048576} MiB holds no routed expert a layer (the shared experts take {whole / 1048576} MiB, one expert of every layer {per / 1048576} MiB)")
+    mut key := List[int]()
+    mut nes := List[int]()
+    mut bases := List[int]()
     # Metal's `map_range` is the file's own pages; CUDA and Vulkan copy them.
     copied := dev.cuda() or dev.vulkan()
     mut tens := List[XTen]()
@@ -128,12 +222,42 @@ fn xmoe_open(m Model) XMoe ! Fail
         if mo.n == 0
             continue
         most_used = most_used.max(mo.used + mo.used.min(mo.ch_n) + 1)
-        for qr in xmoe_tensors(mo)
+        lay := key.len()
+        cached := slots > 0
+        if cached
+            key.push(mo.down.woff)
+            nes.push(mo.n)
+            bases.push(if lay == 0 then 0 else bases[lay - 1] + nes[lay - 1])
+        for k, qr in xmoe_tensors(mo).enumerate()
             q, rows, prows := qr
             if not xfmt_ok(q)
                 left.push(fmt_name(q.fmt))
                 continue
             rb, nb := xrow_shape(q)
+            if cached and k < xrouted(mo)
+                # The first `slots` experts to start with, in slots 0 on;
+                # the file's pages stay (the CPU runs the other experts).
+                erb := rows / mo.n * rb
+                sl := slots.min(mo.n)
+                w := dev.upload_range(m.d, q.woff, sl * erb) else err
+                    return xerr(err)
+                tens.push(XTen(
+                    woff: q.woff,
+                    rows: sl * rows / mo.n,
+                    rb: rb,
+                    nb: nb,
+                    fmt: q.fmt,
+                    w: w,
+                    span: rows * rb,
+                    erb: erb,
+                    lay: lay,
+                ))
+                total += sl * erb
+                out_max = out_max.max(4 * prows * nb * xper(q.fmt) * 4)
+                in_max = in_max.max(4 * q.cols)
+                rows_max = rows_max.max(prows)
+                xpipes(dev, mut pipes, q.fmt)?
+                continue
             w := dev.map_range(m.d, q.woff, rows * rb) else err
                 return xerr(err)
             if copied and m.d_map
@@ -143,31 +267,26 @@ fn xmoe_open(m Model) XMoe ! Fail
                 # planes reads the block scales). Not where the weights are a
                 # copy in memory (`Model.d_map`): dropping those zeroes them.
                 fs.drop(m.d, q.woff, rows * rb)
-            tens.push(XTen(woff: q.woff, rows: rows, rb: rb, nb: nb, fmt: q.fmt, w: w))
+            tens.push(XTen(woff: q.woff, rows: rows, rb: rb, nb: nb, fmt: q.fmt, w: w, span: rows * rb))
             total += rows * rb
             # The sums of one product's rows in four lanes, and its inputs
             # in four lanes.
             out_max = out_max.max(4 * prows * nb * xper(q.fmt) * 4)
             in_max = in_max.max(4 * q.cols)
             rows_max = rows_max.max(prows)
-            for tw in [1, 4]
-                if not pipes.any(|p| p.fmt == q.fmt and p.tw == tw)
-                    pr := gq_pipe(dev, q.fmt, tw) else err
-                        return xerr(err)
-                    p, rpt := pr
-                    pipes.push(XPipe(fmt: q.fmt, tw: tw, rpt: rpt, p: p))
+            xpipes(dev, mut pipes, q.fmt)?
     if tens.is_empty()
         return Fail(msg: "no expert tensor is in a format with GPU kernels ({left.join(", ")})")
     # Two products for each picked expert (gate and up), the shared expert's
     # two, and the chunk experts' two each, for `XMOE_TOKENS` tokens.
-    slots := 2 * most_used * XMOE_TOKENS
+    nslot := 2 * most_used * XMOE_TOKENS
     mut xin := List[gpu.Buffer]()
     mut outs := List[gpu.Buffer]()
     mut sxb := List[gpu.Buffer]()
     mut cxb := List[gpu.Buffer]()
     mut fout := List[gpu.Buffer]()
     ops := xops(dev)
-    for _i in 0..slots
+    for _i in 0..nslot
         xin.push(xbuf(dev, in_max)?)
         outs.push(xbuf(dev, out_max)?)
         if ops != none
@@ -188,6 +307,42 @@ fn xmoe_open(m Model) XMoe ! Fail
         upload_ms: (time.mono_ns() - t0) / 1000000,
         upload_bytes: total,
         left: left,
+        xc: ref xcache_new(slots, key, nes, bases),
+    )
+
+## The kernels of `fmt` for one and four lanes, added to `pipes` once.
+fn xpipes(dev gpu.Device, mut pipes List[XPipe], fmt int) ! Fail
+    for tw in [1, 4]
+        if not pipes.any(|p| p.fmt == fmt and p.tw == tw)
+            pr := gq_pipe(dev, fmt, tw) else err
+                return xerr(err)
+            p, rpt := pr
+            pipes.push(XPipe(fmt: fmt, tw: tw, rpt: rpt, p: p))
+
+## The cache of `slots` experts for the layers `key` (`nes` experts each,
+## from `bases`), each layer's first experts in its slots; `AIL_LLM_XCACHE_DECAY`
+## (0.97), `AIL_LLM_XCACHE_UP` (uploads a layer and token, 2) and
+## `AIL_LLM_XCACHE_LOG` (0) to tune.
+fn xcache_new(slots int, key List[int], nes List[int], bases List[int]) XCache
+    mut slot_of := List[int]()
+    mut owner := List[int]()
+    for l in 0..key.len()
+        for e in 0..nes[l]
+            slot_of.push(if e < slots then e else -1)
+        for s in 0..slots
+            owner.push(if s < nes[l] then s else -1)
+    total := slot_of.len()
+    XCache(
+        slots: slots,
+        decay: (env.get("AIL_LLM_XCACHE_DECAY") else "0.97").to_float() else 0.97,
+        up_max: (env.get("AIL_LLM_XCACHE_UP") else "2").to_int() else 2,
+        key: key,
+        ne: nes,
+        base: bases,
+        slot_of: slot_of,
+        owner: owner,
+        score: [0.0 for _i in 0..total],
+        log: (env.get("AIL_LLM_XCACHE_LOG") else "0").to_int() else 0,
     )
 
 ## The fold's ops on `dev`, `none` where they do not open or
@@ -211,14 +366,135 @@ fn xbuf(dev gpu.Device, size int) gpu.Buffer ! Fail
 ## The tokens of a pass whose products share a `run_all` (`xmoe_tokens`).
 XMOE_TOKENS := 4
 
-## The tensor on the device that holds the rows of `q`, -1 for none.
-fn xten_of(xm XMoe, q QLin) int
+## The tensor on the device that holds the rows of `q` and the row of `q`'s
+## first row in its buffer, `(-1, 0)` where the rows are on the CPU: a format
+## without kernels, or a routed expert not in the cache's slots.
+fn xplace(xm XMoe, q QLin)(int, int)
     if not xfmt_ok(q)
-        return -1
+        return (-1, 0)
     for i, t in xm.tens.enumerate()
-        if t.fmt == q.fmt and q.woff >= t.woff and q.woff < t.woff + t.rows * t.rb
-            return i
+        if t.fmt == q.fmt and q.woff >= t.woff and q.woff < t.woff + t.span
+            if t.lay < 0
+                return (i, (q.woff - t.woff) / t.rb)
+            e := (q.woff - t.woff) / t.erb
+            s := xm.xc.slot_of[xm.xc.base[t.lay] + e]
+            if s < 0
+                return (-1, 0)
+            return (i, (s * t.erb + (q.woff - t.woff) % t.erb) / t.rb)
+    (-1, 0)
+
+## The cached layer of mixture `mo`, -1 where its experts are held whole or
+## the cache is off.
+fn xcache_layer(xm XMoe, mo Moe) int
+    if xm.xc.slots == 0
+        return -1
+    for l, k in xm.xc.key.enumerate()
+        if k == mo.down.woff
+            return l
     -1
+
+## One token's picks `ids` at mixture `mo`: every count of the layer decays,
+## the picked experts' grow by one, and up to `up` picked experts on the CPU
+## move to the device, each into the slot of the expert with the lowest count
+## (an empty slot first) where its own count is higher. Before the token's
+## products, so a moved expert runs on the device this token.
+fn xcache_touch(m Model, xm XMoe, mo Moe, ids List[int], up int)
+    l := xcache_layer(xm, mo)
+    if l < 0
+        return
+    xc := xm.xc
+    b := xc.base[l]
+    ne := xc.ne[l]
+    for e in 0..ne
+        xc.score[b + e] = xc.score[b + e] * xc.decay
+    for e in ids
+        xc.score[b + e] = xc.score[b + e] + 1.0
+        if xc.slot_of[b + e] >= 0
+            xc.hits = xc.hits + 1
+        else
+            xc.misses = xc.misses + 1
+    mut moved := 0
+    for e in ids
+        if moved < up and xc.slot_of[b + e] < 0
+            s := xcache_victim(xc, l, ids)
+            if s >= 0
+                v := xc.owner[l * xc.slots + s]
+                if v < 0 or xc.score[b + e] > xc.score[b + v]
+                    xcache_put(m, xm, l, e, s)
+                    moved += 1
+    if l == 0
+        xc.tokens = xc.tokens + 1
+        if xc.log > 0 and xc.tokens % xc.log == 0
+            xcache_report(xm)
+
+## The slot of layer `l` to give a new expert: an empty one, else the one
+## whose expert has the lowest count and is not among `keep`; -1 for none.
+fn xcache_victim(xc XCache, l int, keep List[int]) int
+    b := xc.base[l]
+    mut best := -1
+    mut low := 0.0
+    for s in 0..xc.slots
+        v := xc.owner[l * xc.slots + s]
+        if v < 0
+            return s
+        if not keep.contains(v) and (best < 0 or xc.score[b + v] < low)
+            best = s
+            low = xc.score[b + v]
+    best
+
+## Expert `e` of cached layer `l` into slot `s`: its rows of every routed
+## tensor of the layer copied from the file.
+fn xcache_put(m Model, xm XMoe, l int, e int, s int)
+    xc := xm.xc
+    b := xc.base[l]
+    old := xc.owner[l * xc.slots + s]
+    if old >= 0
+        xc.slot_of[b + old] = -1
+    for t in xm.tens
+        if t.lay == l
+            t.w.put_range(s * t.erb, m.d, t.woff + e * t.erb, t.erb)
+            xc.up_bytes = xc.up_bytes + t.erb
+    xc.slot_of[b + e] = s
+    xc.owner[l * xc.slots + s] = e
+    xc.ups = xc.ups + 1
+
+## A prompt pass's picks at mixture `mo` (`picks`, a token each, in order):
+## counted as `xcache_touch` counts them, then the layer's slots refilled with
+## its experts of the highest counts.
+fn xcache_prompt(m Model, xm XMoe, mo Moe, picks List[(List[int], List[float])])
+    l := xcache_layer(xm, mo)
+    if l < 0
+        return
+    for pk in picks
+        ids, _w := pk
+        xcache_touch(m, xm, mo, ids, 0)
+    xc := xm.xc
+    b := xc.base[l]
+    ne := xc.ne[l]
+    order := [e for e in 0..ne].sorted(by: |e| -xc.score[b + e])
+    top := order[0..xc.slots.min(ne)]
+    for e in top
+        if xc.slot_of[b + e] < 0 and xc.score[b + e] > 0.0
+            s := xcache_victim(xc, l, top)
+            if s >= 0
+                xcache_put(m, xm, l, e, s)
+
+## `AIL_LLM_XCACHE_LOG`'s line: the hit rate and the bytes moved a token.
+fn xcache_report(xm XMoe)
+    xc := xm.xc
+    all := (xc.hits + xc.misses).max(1)
+    io.eprint("--gpu-moe cache: {xc.tokens} tokens, {xc.slots} slots a layer, hits {100.0 * xc.hits.to_float() / all.to_float():.1}%, {xc.ups} experts moved, {xc.up_bytes / xc.tokens.max(1) / 1024} KiB a token")
+
+## Clears the cache's counts (after `use_gpu_moe`'s check).
+fn xcache_reset(xm XMoe)
+    xc := xm.xc
+    for i in 0..xc.score.len()
+        xc.score[i] = 0.0
+    xc.tokens = 0
+    xc.hits = 0
+    xc.misses = 0
+    xc.ups = 0
+    xc.up_bytes = 0
 
 ## The block kernel job of rows `r0` to `r1 - 1` of `t` against `xt` (`tw`
 ## lanes) into `out`.
@@ -285,9 +561,10 @@ fn xmoe_prods(
             all.extend(xmoe_prods(m, xm, ms[i..e], ins, xi[i..e]))
             i = e
         return all
-    ti := [xten_of(xm, q) for q in ms]
+    pl := [xplace(xm, q) for q in ms]
+    ti := [p.0 for p in pl]
     if ti.all(|t| t < 0)
-        return [matvec(m.d, ms[i], m.bf, ins[xi[i]]) for i in 0..n]
+        return matvecs_each(m.d, ms, m.bf, [ins[xi[i]] for i in 0..n])
     # The packings: `pk[i]` the one matrix `i` reads, `pm[j]` a matrix of
     # packing `j`.
     mut pk := List[int]()
@@ -321,15 +598,32 @@ fn xmoe_prods(
     for i in 0..n
         if ti[i] >= 0
             t := xm.tens[ti[i]]
-            r0 := (ms[i].woff - t.woff) / t.rb
+            r0 := pl[i].1
             tw := xlanes(packs[pk[i]])
             jobs.push(xjob(xm, t, xm.xin[pk[i]], xm.outs[i], r0, r0 + ms[i].rows, tw))
             if ops := xm.ops
                 if fm[i] >= 0
                     jobs.push(xfold_job(ops, xm, t, i, pk[i], fm[i], r0, ms[i].rows, tw))
-    xm.dev.run_all(jobs) else err
-        io.eprint("--gpu-moe: {err}; this product runs on the CPU")
-        return [matvec(m.d, ms[i], m.bf, ins[xi[i]]) for i in 0..n]
+    # The products on the CPU (the cache's misses) while the device runs
+    # the others: the jobs submitted without waiting (std.gpu.50), the CPU's
+    # products, then the wait (`xsubmit_ok`); else one after the other.
+    cpu := [i for i in 0..n if ti[i] < 0]
+    mut why := ""
+    mut on_cpu := List[List[float]]()
+    if not cpu.is_empty() and xsubmit_ok(xm.dev)
+        pr := xm.dev.submit_chunks([jobs], 0) else err
+            io.eprint("--gpu-moe: {err}; this product runs on the CPU")
+            return matvecs_each(m.d, ms, m.bf, [ins[xi[i]] for i in 0..n])
+        on_cpu = matvecs_each(m.d, [ms[i] for i in cpu], m.bf, [ins[xi[i]] for i in cpu])
+        xm.dev.wait_prepared(pr, 0) else err
+            why = "{err}"
+    else
+        why = xrun(xm.dev, jobs)
+        if not cpu.is_empty()
+            on_cpu = matvecs_each(m.d, [ms[i] for i in cpu], m.bf, [ins[xi[i]] for i in cpu])
+    if why != ""
+        io.eprint("--gpu-moe: {why}; this product runs on the CPU")
+        return matvecs_each(m.d, ms, m.bf, [ins[xi[i]] for i in 0..n])
     sums := [
         if ti[i] < 0 or fm[i] >= 0 then List[int]() else xsums(
             ms[i],
@@ -345,7 +639,27 @@ fn xmoe_prods(
             >= 0 then add_bias(ms[i], folded[i]) else xfold_out(m, ms[i], sums[i], packs[pk[i]]) par
         for i in 0..n
     ]
-    [if ti[i] < 0 then matvec(m.d, ms[i], m.bf, ins[xi[i]]) else dev[i] for i in 0..n]
+    mut out := dev
+    for k, i in cpu.enumerate()
+        out[i] = on_cpu[k]
+    out
+
+## Whether `dev` submits jobs without waiting (std.gpu.50): Metal; CUDA
+## with `AIL_LLM_XCACHE_SUBMIT=1` and an AIL whose `submit_chunks` launches
+## on CUDA (kksimp/ail PR, not yet in the pinned AIL, where it traps);
+## `AIL_LLM_XCACHE_SUBMIT=0` never.
+fn xsubmit_ok(dev gpu.Device) bool
+    v := env.get("AIL_LLM_XCACHE_SUBMIT") else ""
+    if v == "0"
+        return false
+    metal := not dev.cuda() and not dev.vulkan()
+    metal or (v == "1" and dev.cuda())
+
+## `run_all` of `jobs` on `dev`: "" when it ran, else why not.
+fn xrun(dev gpu.Device, jobs List[gpu.Job]) str
+    dev.run_all(jobs) else err
+        return "{err}"
+    ""
 
 ## The mode of std.gpu.decode's fold (std.gpu.11) whose expression is the
 ## CPU's for a product of format `fmt` with `planes` planes of inputs, -1
@@ -525,26 +839,66 @@ fn first_moe(m Model) Moe?
                 return mo
     none
 
-## `--gpu-moe exact`: every mixture layer's experts on the GPU (`XMoe`), after
+## Whether `v` is a value of `--gpu-moe`: `exact`, or `cache:MIB` with a
+## budget in MiB.
+pub fn gpu_moe_ok(v str) bool
+    xcache_mib(v) > 0 or v == "exact"
+
+## The MiB of `cache:MIB`, 0 for anything else.
+fn xcache_mib(v str) int
+    if not v.starts_with("cache:")
+        return 0
+    n := v.replace("cache:", "").to_int() else 0
+    n.max(0)
+
+## Whether every expert of `m` is on the device (`--gpu-moe exact`).
+fn xmoe_whole(m Model) bool
+    if xm := m.xmoe
+        return xm.xc.slots == 0
+    false
+
+## `--gpu-moe exact`: every mixture layer's experts on the GPU (`XMoe`);
+## `--gpu-moe cache:MIB`: as many routed experts a layer as MIB MiB holds,
+## the most picked ones (`XCache`), the rest on the CPU. Either after
 ## checking a made-up input through the first mixture layer against the CPU,
 ## bit for bit. The line to print.
 pub fn use_gpu_moe(mut m Model, name str) str
-    if name != "exact"
-        return "--gpu-moe takes exact; the experts stay on the CPU"
+    mib := xcache_mib(name)
+    if name != "exact" and mib == 0
+        return "--gpu-moe takes exact or cache:MIB; the experts stay on the CPU"
+    # The device folds Q6_K by groups of 16, not by `--act 8`'s super-blocks
+    # (`QLin.sb`): the routed experts go back to groups (`AIL_LLM_Q6SB=0`'s
+    # numbers), so the device and the CPU give the same bits for every expert.
+    for i in 0..m.layers.len()
+        if lm := m.layers[i].moe
+            if lm.gate.sb or lm.up.sb or lm.down.sb
+                mut un := lm
+                un.gate.sb = false
+                un.up.sb = false
+                un.down.sb = false
+                m.layers[i].moe = un
     mo := first_moe(m) else return "--gpu-moe: the model has no mixture-of-experts layers; nothing to put on the GPU"
-    xm := xmoe_open(m) else err
+    xm := xmoe_open(m, mib * 1048576) else err
         return "--gpu-moe: the experts stay on the CPU: {err.msg}"
     x := probe_input(mo.dim)
     want := moe_fwd(m, mo, x, x)
     m.xmoe = xm
+    # The check's experts on the device, whatever the cache holds: the
+    # made-up token's picks moved in.
+    if xm.xc.slots > 0
+        lg := router_logits(m, mo.router, x)
+        ids, _w := moe_pick(mo, lg)
+        xcache_touch(m, xm, mo, ids, ids.len())
     got := moe_fwd(m, mo, x, x)
+    xcache_reset(xm)
     if not same_bits(got, want)
         m.xmoe = none
         return "--gpu-moe: the GPU's numbers differ from the CPU's; the experts stay on the CPU"
     fold := if xm.ops
         == none then "the CPU folds the sums" else "Q4_0, Q8_0 and one-plane K-quant sums folded on the GPU"
     cpu := if xm.left.is_empty() then "" else "; {xm.left.len()} tensors stay on the CPU (no kernels for {xm.left.join(", ")})"
-    "--gpu-moe exact on {xm.dev.name()} ({gpu_host(xm.dev)}): {xm.tens.len()} expert tensors, {xm.upload_bytes / 1048576} MiB, uploaded in {xm.upload_ms} ms, {fold}, the same bits as the CPU{cpu}"
+    what := if xm.xc.slots == 0 then "{xm.tens.len()} expert tensors" else "{xm.xc.slots} routed experts a layer of {mo.n} (cache), the shared experts whole"
+    "--gpu-moe {name} on {xm.dev.name()} ({gpu_host(xm.dev)}): {what}, {xm.upload_bytes / 1048576} MiB, uploaded in {xm.upload_ms} ms, {fold}, the same bits as the CPU{cpu}"
 
 ## `moe_fwd` of each of a pass's tokens (`h2` their normed inputs, `x0s`
 ## their layer inputs) with the experts on the device: every token's gate and
