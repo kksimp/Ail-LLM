@@ -76,6 +76,7 @@ pub struct G3Dev
     ## Q6_K rows by the masked form of std.gpu.kquant's lane (`g3_q6b_lane`: two rows a group of 32 lanes, each row's
     ## quants read once as 16-bit words for every token of the pass); `AIL_LLM_G3_Q6=item` or `piece` for the older forms.
     pub q6b bool = true
+    fused bool = true
     ## Prompt passes of more than two tokens: std.gpu.quant's tiled products of the file's blocks (`gemm_k`, SIMD-group
     ## matrices, Metal) by format, the residual added by `g3_add` from `tmp`; empty (`AIL_LLM_G3_PREFILL=rows`, or a device
     ## without them) for the row products. `pt` is the most tokens of a pass.
@@ -161,6 +162,10 @@ pub fn g3_open(m Model) G3Dev ! Fail
         qs := if fast then "g3_q6b_simd" else "g3_q6b_tg"
         ps["g3_q6b_{nt}"] = lib.pipeline(dev, "{qs}_{nt}") else err
             return Fail(msg: "--gpu-token g3: {qs}_{nt}: {err}")
+        for e in ["qkv", "gu"]
+            fs := if fast then "g3_q6b_{e}_simd" else "g3_q6b_{e}_tg"
+            ps["g3_q6b_{e}_{nt}"] = lib.pipeline(dev, "{fs}_{nt}") else err
+                return Fail(msg: "--gpu-token g3: {fs}_{nt}: {err}")
     mut layers := List[G3Layer]()
     for l in m.layers
         if l.qn.len() != c.hd or l.kn.len() != c.hd or l.moe != none
@@ -220,6 +225,7 @@ pub fn g3_open(m Model) G3Dev ! Fail
         fast: fast,
         q6i: (env.get("AIL_LLM_G3_Q6") else "") != "piece",
         q6b: not ["item", "piece"].contains(env.get("AIL_LLM_G3_Q6") else ""),
+        fused: (env.get("AIL_LLM_G3_FUSE") else "") != "0",
         upload_ms: time.now_ms() - t0,
     )
 
@@ -332,6 +338,15 @@ fn G3Dev.rms(self, x gpu.Buffer, w gpu.Buffer, out gpu.Buffer, nt int) gpu.Job
         tg: 256,
     )
 
+## Whether `a`'s product for `nt` tokens goes into the fused Q6_K dispatches (`g3_q6b_qkv`, `g3_q6b_gu`): rows by
+## `g3_q6b`, where the tiled products do not take the pass; `AIL_LLM_G3_FUSE=0` keeps one dispatch a matrix.
+fn G3Dev.fuse(self, a G3Mat, nt int) bool
+    a.fmt == FMT_Q6_K
+        and self.q6b
+        and self.fused
+        and a.rows % 2 == 0
+        and not (nt > 2 and self.gks.contains(a.fmt))
+
 ## `x += mat . in` for the `nt` tokens: the tiled product into `tmp` and `g3_add` where prompt passes have it, else the
 ## row product adding in place.
 fn G3Dev.prod_res(self, a G3Mat, inp gpu.Buffer, nt int) List[gpu.Job]
@@ -408,9 +423,20 @@ pub fn G3Dev.run_last(
         kc := self.kcs[li]
         vc := self.vcs[li]
         js.push(self.rms(self.x, l.ln1, self.h, nt))
-        js.push(self.prod(l.q, self.h, self.qb, false, nt, 0, qd, qd))
-        js.push(self.prod(l.k, self.h, self.kb, false, nt, 0, kd, kd))
-        js.push(self.prod(l.v, self.h, self.vb, false, nt, 0, kd, kd))
+        if self.fuse(l.q, nt) and self.fuse(l.k, nt) and self.fuse(l.v, nt)
+            # q, k and v in one dispatch
+            ng := (qd + 2 * kd) / 2
+            js.push(gpu.Job(
+                p: self.ps[(if nt <= 2 then "g3_q6b_qkv_2" else "g3_q6b_qkv_{G3_T}")],
+                bufs: [l.q.w, l.k.w, l.v.w, self.h, self.qb, self.kb, self.vb],
+                consts: [self.dim, nt, qd, kd],
+                n: if self.fast then (ng + 3) / 4 * 128 else ng * 32,
+                tg: if self.fast then 128 else 32,
+            ))
+        else
+            js.push(self.prod(l.q, self.h, self.qb, false, nt, 0, qd, qd))
+            js.push(self.prod(l.k, self.h, self.kb, false, nt, 0, kd, kd))
+            js.push(self.prod(l.v, self.h, self.vb, false, nt, 0, kd, kd))
         js.push(gpu.Job(
             p: self.ps["g3_prep"],
             bufs: [self.qb, self.kb, self.vb, l.qn, l.kn, self.inv, self.tp, kc, vc, self.q2],
@@ -433,14 +459,25 @@ pub fn G3Dev.run_last(
         ))
         js.extend(self.prod_res(l.o, self.o2, nt))
         js.push(self.rms(self.x, l.ln2, self.h, nt))
-        js.push(self.prod(l.gate, self.h, self.gb, false, nt, 0, self.ffn, self.ffn))
-        js.push(self.prod(l.up, self.h, self.ub, false, nt, 0, self.ffn, self.ffn))
-        js.push(gpu.Job(
-            p: self.ps["g3_swiglu"],
-            bufs: [self.gb, self.ub],
-            consts: [nt * self.ffn],
-            n: nt * self.ffn,
-        ))
+        if self.fuse(l.gate, nt) and self.fuse(l.up, nt)
+            # gate, up and their SwiGLU in one dispatch
+            ng := (self.ffn + 1) / 2
+            js.push(gpu.Job(
+                p: self.ps[(if nt <= 2 then "g3_q6b_gu_2" else "g3_q6b_gu_{G3_T}")],
+                bufs: [l.gate.w, l.up.w, self.h, self.gb],
+                consts: [self.dim, nt, self.ffn],
+                n: if self.fast then (ng + 3) / 4 * 128 else ng * 32,
+                tg: if self.fast then 128 else 32,
+            ))
+        else
+            js.push(self.prod(l.gate, self.h, self.gb, false, nt, 0, self.ffn, self.ffn))
+            js.push(self.prod(l.up, self.h, self.ub, false, nt, 0, self.ffn, self.ffn))
+            js.push(gpu.Job(
+                p: self.ps["g3_swiglu"],
+                bufs: [self.gb, self.ub],
+                consts: [nt * self.ffn],
+                n: nt * self.ffn,
+            ))
         js.extend(self.prod_res(l.down, self.gb, nt))
     # The head of every token of a step; of the last token alone in a prompt pass (`last`).
     hn := if last then 1 else nt
@@ -852,6 +889,87 @@ G3_Q6B_MSL := """
             }
         }
     }
+    // q, k and v of the G3_NT tokens in one dispatch (rows 0 .. nq of wq, then nk of wk, then nk of wv; nq and nk even):
+    // a threadgroup of 32 two rows.
+    kernel void g3_q6b_qkv_tg_G3_NT(device const uchar *wq [[buffer(0)]], device const uchar *wk [[buffer(1)]],
+        device const uchar *wv [[buffer(2)]], device const float *x [[buffer(3)]], device float *oq [[buffer(4)]],
+        device float *ok [[buffer(5)]], device float *ov [[buffer(6)]], constant int &cols [[buffer(7)]], constant int &nt [[buffer(8)]],
+        constant int &nq [[buffer(9)]], constant int &nk [[buffer(10)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float sh[2 * G3_NT * 32];
+        int rr = int(g) * 2;
+        float part[2 * G3_NT];
+        int rows = nk;
+        int row0 = rr - nq;
+        if (rr < nq) \{
+            rows = nq;
+            row0 = rr;
+            g3_q6b_lane_G3_NT(wq, x, cols, 0, nq, rr, int(t), part);
+        } else if (rr < nq + nk) \{
+            g3_q6b_lane_G3_NT(wk, x, cols, 0, nk, rr - nq, int(t), part);
+        } else \{
+            row0 = rr - nq - nk;
+            g3_q6b_lane_G3_NT(wv, x, cols, 0, nk, rr - nq - nk, int(t), part);
+        }
+        for (int i = 0; i < 2 * G3_NT; i++) sh[i * 32 + int(t)] = part[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 16; s > 0; s >>= 1) \{
+            if (t < s) \{
+                for (int i = 0; i < 2 * G3_NT; i++) sh[i * 32 + int(t)] += sh[i * 32 + int(t + s)];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (int(t) < 2 * G3_NT) \{
+            int tk = int(t) / 2;
+            long o = long(tk) * long(rows) + long(row0 + int(t) % 2);
+            if (tk < nt) \{
+                if (rr < nq) \{
+                    oq[o] = sh[int(t) * 32];
+                } else if (rr < nq + nk) \{
+                    ok[o] = sh[int(t) * 32];
+                } else \{
+                    ov[o] = sh[int(t) * 32];
+                }
+            }
+        }
+    }
+
+    // The gate and up products of the G3_NT tokens and their SwiGLU, out[t * rows + r] = silu(gate[r] . x[t]) up[r] . x[t]:
+    // a threadgroup of 32 two rows of each.
+    kernel void g3_q6b_gu_tg_G3_NT(device const uchar *wg [[buffer(0)]], device const uchar *wu [[buffer(1)]],
+        device const float *x [[buffer(2)]], device float *out [[buffer(3)]], constant int &cols [[buffer(4)]],
+        constant int &nt [[buffer(5)]], constant int &rows [[buffer(6)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float sg_[2 * G3_NT * 32];
+        threadgroup float su[2 * G3_NT * 32];
+        int row0 = int(g) * 2;
+        float pg[2 * G3_NT];
+        float pu[2 * G3_NT];
+        g3_q6b_lane_G3_NT(wg, x, cols, 0, rows, row0, int(t), pg);
+        g3_q6b_lane_G3_NT(wu, x, cols, 0, rows, row0, int(t), pu);
+        for (int i = 0; i < 2 * G3_NT; i++) \{
+            sg_[i * 32 + int(t)] = pg[i];
+            su[i * 32 + int(t)] = pu[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 16; s > 0; s >>= 1) \{
+            if (t < s) \{
+                for (int i = 0; i < 2 * G3_NT; i++) \{
+                    sg_[i * 32 + int(t)] += sg_[i * 32 + int(t + s)];
+                    su[i * 32 + int(t)] += su[i * 32 + int(t + s)];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (int(t) < 2 * G3_NT) \{
+            int tk = int(t) / 2;
+            int r = row0 + int(t) % 2;
+            if (tk < nt && r < rows) \{
+                float a = sg_[int(t) * 32];
+                out[long(tk) * long(rows) + long(r)] = a / (1.0f + exp(-a)) * su[int(t) * 32];
+            }
+        }
+    }
 """
 
 G3_Q6B_SIMD_MSL := """
@@ -872,6 +990,63 @@ G3_Q6B_SIMD_MSL := """
                 long o = long(tk) * long(ostride) + long(r);
                 out[o] = (has_res != 0 ? out[o] : 0.0f) + v;
             }
+        }
+    }
+
+    // `g3_q6b_qkv_tg` with a SIMD group the two rows.
+    kernel void g3_q6b_qkv_simd_G3_NT(device const uchar *wq [[buffer(0)]], device const uchar *wk [[buffer(1)]],
+        device const uchar *wv [[buffer(2)]], device const float *x [[buffer(3)]], device float *oq [[buffer(4)]],
+        device float *ok [[buffer(5)]], device float *ov [[buffer(6)]], constant int &cols [[buffer(7)]], constant int &nt [[buffer(8)]],
+        constant int &nq [[buffer(9)]], constant int &nk [[buffer(10)]],
+        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        int rr = (int(g) * 4 + int(sg)) * 2;
+        if (rr >= nq + 2 * nk) return;
+        float part[2 * G3_NT];
+        int rows = nk;
+        int row0 = rr - nq;
+        if (rr < nq) \{
+            rows = nq;
+            row0 = rr;
+            g3_q6b_lane_G3_NT(wq, x, cols, 0, nq, rr, int(lane), part);
+        } else if (rr < nq + nk) \{
+            g3_q6b_lane_G3_NT(wk, x, cols, 0, nk, rr - nq, int(lane), part);
+        } else \{
+            row0 = rr - nq - nk;
+            g3_q6b_lane_G3_NT(wv, x, cols, 0, nk, rr - nq - nk, int(lane), part);
+        }
+        for (int i = 0; i < 2 * G3_NT; i++) \{
+            float v = simd_sum(part[i]);
+            int tk = i / 2;
+            long o = long(tk) * long(rows) + long(row0 + i % 2);
+            if (lane == 0u && tk < nt) \{
+                if (rr < nq) \{
+                    oq[o] = v;
+                } else if (rr < nq + nk) \{
+                    ok[o] = v;
+                } else \{
+                    ov[o] = v;
+                }
+            }
+        }
+    }
+
+    // `g3_q6b_gu_tg` with a SIMD group the two rows of each.
+    kernel void g3_q6b_gu_simd_G3_NT(device const uchar *wg [[buffer(0)]], device const uchar *wu [[buffer(1)]],
+        device const float *x [[buffer(2)]], device float *out [[buffer(3)]], constant int &cols [[buffer(4)]],
+        constant int &nt [[buffer(5)]], constant int &rows [[buffer(6)]],
+        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        int row0 = (int(g) * 4 + int(sg)) * 2;
+        if (row0 >= rows) return;
+        float pg[2 * G3_NT];
+        float pu[2 * G3_NT];
+        g3_q6b_lane_G3_NT(wg, x, cols, 0, rows, row0, int(lane), pg);
+        g3_q6b_lane_G3_NT(wu, x, cols, 0, rows, row0, int(lane), pu);
+        for (int i = 0; i < 2 * G3_NT; i++) \{
+            float a = simd_sum(pg[i]);
+            float b = simd_sum(pu[i]);
+            int tk = i / 2;
+            int r = row0 + i % 2;
+            if (lane == 0u && tk < nt && r < rows) out[long(tk) * long(rows) + long(r)] = a / (1.0f + exp(-a)) * b;
         }
     }
 """
