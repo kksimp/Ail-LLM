@@ -508,9 +508,8 @@ pub fn dm_add(mut x List[float], y List[float])
 ## holds `nl` lines of `per` positions of `k` numbers; `w` is the product
 ## (`2 c` rows of `k`, with its bias), `wf` the same numbers as a list. The
 ## norm's statistics come from the mean and second moments of `h` (k x k), so
-## the `2 c`-wide product is never stored whole: with 32 inputs or more each
-## task runs it `DM_POS` positions at a time (`dm_mm`); with fewer, the
-## norm is folded into the weights of each line and the product runs inline.
+## the `2 c`-wide product is never stored whole: each task runs it `DM_POS`
+## positions at a time (`dm_mm`) and applies the norm, GLU and residual.
 pub fn dm_small_glu_res(
     mut x List[float],
     h List[float],
@@ -571,51 +570,45 @@ pub fn dm_small_glu_res(
     n := nl * per
     nt := dm_tasks(n)
     pt := (n + nt - 1) / nt
-    if k >= 32
-        par for i in 0..nt
-            a := (i * pt).min(n)
-            e := ((i + 1) * pt).min(n)
-            mut sc := [0.0]
-            mut p0 := a
-            while p0 < e
-                p1 := e.min(p0 + DM_POS)
-                sc.clear()
-                dm_mm(mut sc, h, p0 * k, p1 - p0, w)
+    # The kernel takes rows of a multiple of 16 numbers at full speed: narrower
+    # inputs are copied into rows padded with zeros, against weights padded alike.
+    kp := if k >= 32 and k % 16 == 0 then k else ((k + 15) / 16 * 16).max(16)
+    wp := if kp == k then w else dm_pad_cols(w, kp)
+    par for i in 0..nt
+        a := (i * pt).min(n)
+        e := ((i + 1) * pt).min(n)
+        mut sc := [0.0]
+        hn := if kp == k then 0 else DM_POS * kp
+        mut hp := [0.0 for _ in 0..hn]
+        mut p0 := a
+        while p0 < e
+            p1 := e.min(p0 + DM_POS)
+            sc.clear()
+            if kp == k
+                dm_mm(mut sc, h, p0 * k, p1 - p0, wp)
+            else
                 for p in p0..p1
-                    m, v := stats[p / per]
-                    kk := 1.0 / (v + 0.00001).sqrt()
-                    o := (p - p0) * r
-                    for j in 0..c
-                        za := (sc[o + j] + bias[j] - m) * kk * g[j] + b[j]
-                        zb := (sc[o + c + j] + bias[c + j] - m) * kk * g[c + j] + b[c + j]
-                        x[p * c + j] = x[p * c + j] + s[j] * za / (1.0 + (-zb).exp())
-                p0 = p1
-        return
-    # The norm folded into each line's weights and bias:
-    # `(w . h + bias - m) kk g + b = (w kk g) . h + ((bias - m) kk g + b)`.
-    mut fw := List[float]()
-    fw.reserve(nl * r * (k + 1))
-    for l in 0..nl
-        m, v := stats[l]
-        kk := 1.0 / (v + 0.00001).sqrt()
-        for o in 0..r
-            f := kk * g[o]
-            for a in 0..k
-                fw.push(wf[o * k + a] * f)
-            fw.push((bias[o] - m) * f + b[o])
-    rk := r * (k + 1)
-    par for p in 0..n
-        lw := p / per * rk
-        hb := p * k
-        for j in 0..c
-            wa := lw + j * (k + 1)
-            wb := lw + (c + j) * (k + 1)
-            mut za := fw[wa + k]
-            mut zb := fw[wb + k]
-            for a in 0..k
-                za += fw[wa + a] * h[hb + a]
-                zb += fw[wb + a] * h[hb + a]
-            x[p * c + j] = x[p * c + j] + s[j] * za / (1.0 + (-zb).exp())
+                    for j in 0..k
+                        hp[(p - p0) * kp + j] = h[p * k + j]
+                dm_mm(mut sc, hp, 0, p1 - p0, wp)
+            for p in p0..p1
+                m, v := stats[p / per]
+                kk := 1.0 / (v + 0.00001).sqrt()
+                o := (p - p0) * r
+                for j in 0..c
+                    za := (sc[o + j] + bias[j] - m) * kk * g[j] + b[j]
+                    zb := (sc[o + c + j] + bias[c + j] - m) * kk * g[c + j] + b[c + j]
+                    x[p * c + j] = x[p * c + j] + s[j] * za / (1.0 + (-zb).exp())
+            p0 = p1
+
+## `w` with each row padded with zeros to `kp` numbers.
+pub fn dm_pad_cols(w DmW, kp int) DmW
+    mut o := List[u8]()
+    o.reserve(2 * w.rows * kp)
+    for r in 0..w.rows
+        for j in 0..kp
+            o.push_u16_le(if j < w.cols then w.d.u16_le(w.off + 2 * (r * w.cols + j)) else 0)
+    DmW(d: bytes.from_list(o), off: 0, rows: w.rows, cols: kp, bias: w.bias)
 
 fn dm_moments(h List[float], k int, a int, b int) List[float]
     mut o := [0.0 for _ in 0..k + k * k]
@@ -732,10 +725,10 @@ pub fn dm_push_f32(o List[u8], xs List[float]) List[u8]
                 assert((y[(oh * wo + ow) * co + o] - s).abs() < 0.0001)
 
 @test fn dm_small_glu_res_matches_the_unfused_steps()
-    # Three inputs (the norm folded into the weights, in `float`) and 32 (the
-    # product in single precision).
+    # Three inputs (rows padded to 16 for the kernel) and 32 (as they are); the
+    # product runs in single precision.
     for k in [3, 32]
-        dm_check_glu_res(k, if k < 32 then 0.000000001 else 0.0001)
+        dm_check_glu_res(k, 0.0001)
 
 fn dm_check_glu_res(k int, tol float)
     nl := 2
