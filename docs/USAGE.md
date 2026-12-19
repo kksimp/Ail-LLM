@@ -2056,6 +2056,59 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
   repeats only), and the output is that of plain decoding. The `--hello` line says
   `"helper": true` when one was placed.
 
+## The music renderer (`ace-synth`)
+
+`ace-synth` renders a song the way acestep.cpp's `ace-synth` does, with the same command
+line, request JSON, progress lines and WAV files, so the music engine can run it in place
+of that program (`src/media/afront_synth.ail`). It chains the text and condition encoders
+(`ace-front`), the DiT (`ace-dit`, its sampler `adit_generate`) and the VAE decoder, one
+model in memory at a time; source and reference audio go through the VAE encoder.
+
+```sh
+./run.sh ace-synth --models MODELS --request song.json --vae-chunk 256 --vae-overlap 32
+./run.sh ace-synth --models MODELS --request cover.json --src-audio in.wav --ref-audio timbre.wav
+```
+
+Each request `NAME.json` writes `NAME0.wav` (and `NAME1.wav`... for `synth_batch_size`)
+beside it. Tasks: `text2music` (with or without `audio_codes`), `cover` (source latents
+through the FSQ tokenizer and back), `cover-nofsq`, `repaint` (with outpainting),
+`lego` (with a region), `extract` and `complete`; `audio_cover_strength` below 1 switches to
+the silence context at that step, `cover_noise_strength` starts the schedule part way, and
+`repainting_start`/`end` keep the source outside the region (latents and samples).
+Models are picked from `--models` by each file's `general.architecture`, as acestep.cpp does.
+
+| option | what it does |
+|---|---|
+| `--request R.json...` | one or more requests |
+| `--src-audio WAV` | source audio (cover, repaint, lego...): PCM 16/24 bit or float, any rate (resampled to 48 kHz) |
+| `--ref-audio WAV` | reference audio for the timbre |
+| `--vae-chunk N`, `--vae-overlap N` | the VAE's tiles in latent frames (1024, 64) |
+| `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`) |
+| `--dump DIR` | acestep.cpp's dumps: `noise.bin`, `context.bin`, `enc_hidden.bin`, `dit_output.bin` |
+| `--exact` | the text side in single precision (the DiT stays on 8-bit activations, as acestep.cpp) |
+
+`--no-fa`, `--no-batch-cfg`, `--clamp-fp16` and `--adapters` are accepted and ignored. Not
+yet: MP3 output (`output_format` must be `wav16`, `wav24` or `wav32`), adapters, solvers
+other than Euler, and DCW; a request that asks for one fails with a message.
+
+Against acestep.cpp on the CPU (4 x86-64 cores, same seed): the noise is bit-identical; a 10 s
+song's latents are within 20 dB and its audio 16.7 dB; cover, repaint and lego, given
+acestep.cpp's own source latents, 20-26 dB latents and 17-20 dB audio. Over a 3 min song
+acestep.cpp's own AVX-512 and AVX2 builds differ by 4.5 dB in the audio, ail-llm from either
+by 4.4 dB (diffusion amplifies rounding). Speed, 4 threads, turbo, 8 steps, 150 or 900 codes:
+
+| song | ail-llm | acestep.cpp | acestep.cpp AVX2 |
+|---|---|---|---|
+| 30 s: total | 101 s | 180 s | 204 s |
+| 30 s: DiT, VAE decode | 54 s, 41 s | 89 s, 79 s | 93 s, 99 s |
+| 30 s: peak RSS | 2.54 GB | 3.26 GB | 3.26 GB |
+| 3 min: total | 747-783 s | 960 s | 976 s |
+| 3 min: DiT, VAE decode | 470-490 s, 245-304 s | 517 s, 423 s | 495 s, 463 s |
+| 3 min: peak RSS | 4.08-4.52 GB | 3.26 GB | 3.26 GB |
+
+The 3 min song's peak is the DiT stage: the mapped 2.5 GB file plus its activations at 2250
+tokens (the VAE stage stays near 2.2 GB).
+
 ## The music DiT (`ace-dit`)
 
 `ace-dit` runs the music engine's 2B diffusion transformer, the flow-matching model that
