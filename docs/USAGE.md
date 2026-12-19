@@ -379,6 +379,9 @@ Generation ends at an end-of-sequence id (`config.json` and `generation_config.j
 `-n` tokens, or at a stop rule; the text that fires a rule is not output.
 `AIL_LLM_IGNORE_EOS=1` (for timing) drops the end-of-sequence ids, so a run decodes all `-n`
 tokens.
+A model with learned positions (GPT-2's `position_embd`, 1024 rows) takes no prompt longer than
+its table: the run (and a `serve` request) is refused with an error. Output stops where the table ends,
+and the run says how far it cut `-n`.
 `--stop STR` (repeatable) stops before `STR`; `--stop-line` at the first newline after
 non-whitespace output; `--stop-block` before the first line indented less than the first
 generated line (the end of an AIL or Python block). Output is streamed as soon as no rule
@@ -916,6 +919,12 @@ file records which. Cloud x86-64, prompt of 72 tokens, double fold to single fol
 0.5B Q8_0 110 → 134 tok/s on 1 thread and 317 → 345 on 4 (llama.cpp `--repack 0`: 92 and
 328); its Q5_0 file 101 → 121 and 320 → 366 (llama.cpp 69 and 257). The logits stay as close
 to the default mode's (mean distance 0.0496 → 0.0471 on the Q8_0 file).
+
+Models with large activation outliers drift further from the exact mode on K-quant files; most
+of it comes from rounding the inputs to 8 bits, not from the fold. GPT-2 124M, KL of `--act 8` to the
+exact mode after six prompts (top-1 the same on all six; 2026-12-19, cloud x86-64): Q8_0 0.027 with
+the double fold, 0.029 with the single fold, 0.028 with GELU in `f32` too (`AIL_LLM_ACT32`);
+Q4_K_M 0.264, 0.282 and 0.293.
 
 ## 16-bit activations, an opt-in mode (`--act 16`)
 
