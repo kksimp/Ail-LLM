@@ -92,6 +92,9 @@ pub fn WModel.encode(self, mel List[float]) List[float]
     pos := sinusoids(n, n_state)
     mut x := add_all(h2, pos)
     prof := (env.get("AIL_LLM_WHISPER_PROF") else "") != ""
+    # The encoder's attention reads keys and values in half precision in one
+    # fused pass (attend16); AIL_LLM_WHISPER_ATT=f32 keeps them in `f32`.
+    att32 := (env.get("AIL_LLM_WHISPER_ATT") else "") == "f32"
     mut tm := [0 for _i in 0..8]
     for l in 0..n_enc
         p := "encoder.blocks.{l}"
@@ -104,11 +107,18 @@ pub fn WModel.encode(self, mel List[float]) List[float]
         vf := lin("{p}.attn.value", a, n)
         tm[1] += time.since_ms(t0)
         t0 = time.mono_ns()
-        k := keys_h(kf, n, n_state, n_head)
-        vt := values_t(vf, n, n_state)
-        tm[2] += time.since_ms(t0)
-        t0 = time.mono_ns()
-        o := attend(q, n, k, vt, n, n_state, n_head)
+        mut o := List[float]()
+        if att32
+            k := keys_h(kf, n, n_state, n_head)
+            vt := values_t(vf, n, n_state)
+            tm[2] += time.since_ms(t0)
+            t0 = time.mono_ns()
+            o = attend(q, n, k, vt, n, n_state, n_head)
+        else
+            kv := kv16(kf, vf, n, n_state)
+            tm[2] += time.since_ms(t0)
+            t0 = time.mono_ns()
+            o = attend16(q, n, kv.0, kv.1, n, n_state, n_head)
         tm[3] += time.since_ms(t0)
         t0 = time.mono_ns()
         x = add_all(x, lin("{p}.attn.out", o, n))
@@ -140,26 +150,36 @@ fn conv_in(x List[float], c int, nf int, t int, stride int) List[float]
 ## The decoder's state for one window: the cross-attention keys and values of
 ## the audio, and the self-attention cache.
 pub struct DecState
+    ## The cross keys in `f32` (keys_h), for the alignment heads' scores.
     xk List[bytes]
-    xvt List[bytes]
+    ## The cross keys and values in half precision (kv16), what `attend16` reads.
+    xk16 List[List[bytes]]
+    xv16 List[List[bytes]]
     k List[List[u8]]
     vt List[List[List[float]]]
     pub n int
+    ## Decoder stage times in ns (AIL_LLM_WHISPER_PROF): embed+ln, self qkv, self att, cross q+out, cross att, mlp, logits.
+    pub tm List[int] = [0, 0, 0, 0, 0, 0, 0]
 
 ## A fresh decoder state over the encoder output `audio`.
 pub fn WModel.dec_state(self, audio List[float]) DecState
     na := n_audio_ctx
     mut xk := List[bytes]()
-    mut xvt := List[bytes]()
+    mut xk16 := List[List[bytes]]()
+    mut xv16 := List[List[bytes]]()
     for l in 0..n_dec
         p := "decoder.blocks.{l}.cross_attn"
-        xk.push(keys_h(lin("{p}.key", audio, na), na, n_state, n_head))
-        xvt.push(values_t(lin("{p}.value", audio, na), na, n_state))
-    DecState(xk: xk, xvt: xvt, k: [List[u8]() for _l in 0..n_dec], vt: [[List[float]() for _c in 0..n_state] for _l in 0..n_dec], n: 0)
+        kf := lin("{p}.key", audio, na)
+        vf := lin("{p}.value", audio, na)
+        xk.push(keys_h(kf, na, n_state, n_head))
+        kv := kv16(kf, vf, na, n_state)
+        xk16.push(kv.0)
+        xv16.push(kv.1)
+    DecState(xk: xk, xk16: xk16, xv16: xv16, k: [List[u8]() for _l in 0..n_dec], vt: [[List[float]() for _c in 0..n_state] for _l in 0..n_dec], n: 0)
 
 ## A copy of `s` with no self-attention cache (the same audio).
 pub fn DecState.fresh(self) DecState
-    DecState(xk: xk, xvt: xvt, k: [List[u8]() for _l in 0..k.len()], vt: [[List[float]() for _c in 0..vt[0].len()] for _l in 0..vt.len()], n: 0)
+    DecState(xk: xk, xk16: xk16, xv16: xv16, k: [List[u8]() for _l in 0..k.len()], vt: [[List[float]() for _c in 0..vt[0].len()] for _l in 0..vt.len()], n: 0)
 
 ## What `WModel.decode_toks` gives: the logits of each token asked for, and
 ## the cross-attention scores of the alignment heads when asked for.
@@ -184,9 +204,12 @@ pub fn WModel.decode_toks(self, mut s DecState, toks List[int], all bool, want_q
         p := d.f16s_le(pe.off + 2 * ns * (s.n + i), ns)
         x.extend([f32r(e[c] + p[c]) for c in 0..ns])
     mut qks := [List[float]() for _a in 0..align.len()]
+    mut t0 := time.mono_ns()
     for l in 0..n_dec
         pre := "decoder.blocks.{l}"
         a := ln("{pre}.attn_ln", x, nt)
+        s.tm[0] += time.mono_ns() - t0
+        t0 = time.mono_ns()
         q := lin("{pre}.attn.query", a, nt)
         kn := lin("{pre}.attn.key", a, nt)
         vn := lin("{pre}.attn.value", a, nt)
@@ -194,10 +217,14 @@ pub fn WModel.decode_toks(self, mut s DecState, toks List[int], all bool, want_q
         for t in 0..nt
             for c in 0..ns
                 s.vt[l][c].push(vn[t * ns + c])
+        s.tm[1] += time.mono_ns() - t0
+        t0 = time.mono_ns()
         n0 := s.n
         kl := s.k[l]
         vl := s.vt[l]
         o := [self_att(q, t, n0 + t + 1, kl, vl, ns, hd) par for t in 0..nt].flatten()
+        s.tm[2] += time.mono_ns() - t0
+        t0 = time.mono_ns()
         x = add_all(x, lin("{pre}.attn.out", o, nt))
         b := ln("{pre}.cross_attn_ln", x, nt)
         xq := lin("{pre}.cross_attn.query", b, nt)
@@ -205,14 +232,21 @@ pub fn WModel.decode_toks(self, mut s DecState, toks List[int], all bool, want_q
         if want_qk and not heads.is_empty()
             for ai in heads
                 qks[ai] = cross_scores(xq, nt, s.xk[l], n_audio_ctx, ns, hd, align[ai].1)
-        xo := attend(xq, nt, s.xk[l], s.xvt[l], n_audio_ctx, ns, n_head)
+        s.tm[3] += time.mono_ns() - t0
+        t0 = time.mono_ns()
+        xo := attend16(xq, nt, s.xk16[l], s.xv16[l], n_audio_ctx, ns, n_head)
+        s.tm[4] += time.mono_ns() - t0
+        t0 = time.mono_ns()
         x = add_all(x, lin("{pre}.cross_attn.out", xo, nt))
         c := ln("{pre}.mlp_ln", x, nt)
         x = add_all(x, lin("{pre}.mlp2", mm_act(d, mat("{pre}.mlp1.weight"), vec("{pre}.mlp1.bias"), c, nt, true), nt))
+        s.tm[5] += time.mono_ns() - t0
+        t0 = time.mono_ns()
     s.n += nt
     f := ln("decoder.ln", x, nt)
     first := if all then 0 else nt - 1
     lg := mm(d, emb, List[float](), f[first * ns..], nt - first)
+    s.tm[6] += time.mono_ns() - t0
     DecOut(logits: [lg[i * n_vocab..(i + 1) * n_vocab] for i in 0..nt - first], qk: qks)
 
 ## Causal self-attention of query `t` over the first `n` cached keys and values.

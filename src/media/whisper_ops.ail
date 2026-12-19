@@ -13,12 +13,14 @@ pub struct Mat
     pub rows int
     pub cols int
 
-## Tokens a task of `mm` takes at once.
-MM_TOKS := 64
+## Tokens a task of `mm` takes at once: 64, or AIL_LLM_WHISPER_TOKS.
+fn mm_toks() int
+    n := (env.get("AIL_LLM_WHISPER_TOKS") else "").to_int() else 64
+    n.max(1)
 
 ## The `nt` tokens end to end in `xs` (`m.cols` numbers each) times the rows of
 ## `m`, plus `bias` when it is not empty: `nt` tokens of `m.rows` numbers, flat.
-## Tasks take chunks of `MM_TOKS` tokens; with fewer chunks than twice the
+## Tasks take chunks of `mm_toks()` tokens; with fewer chunks than twice the
 ## threads, the rows are split as well.
 pub fn mm(d bytes, m Mat, bias List[float], xs List[float], nt int) List[float]
     mm_act(d, m, bias, xs, nt, false)
@@ -26,12 +28,13 @@ pub fn mm(d bytes, m Mat, bias List[float], xs List[float], nt int) List[float]
 ## `mm`, then exact GELU of each number when `gelu` is set (in the tasks, on
 ## each part as it is made).
 pub fn mm_act(d bytes, m Mat, bias List[float], xs List[float], nt int, gelu bool) List[float]
-    nc := (nt + MM_TOKS - 1) / MM_TOKS
+    tk := mm_toks()
+    nc := (nt + tk - 1) / tk
     th := task.threads().max(1)
     rp := if nc >= 2 * th then 1 else ((2 * th + nc - 1) / nc).min((m.rows + 47) / 48)
     step := ((m.rows + rp - 1) / rp + 2) / 3 * 3
     np := (m.rows + step - 1) / step
-    parts := [mm_part(d, m, bias, xs, j % nc * MM_TOKS, nt.min((j % nc + 1) * MM_TOKS), j / nc * step, m.rows.min((j / nc + 1) * step), gelu) par for j in 0..np * nc]
+    parts := [mm_part(d, m, bias, xs, j % nc * tk, nt.min((j % nc + 1) * tk), j / nc * step, m.rows.min((j / nc + 1) * step), gelu) par for j in 0..np * nc]
     if np == 1
         if nc == 1
             return parts[0]
@@ -40,7 +43,7 @@ pub fn mm_act(d bytes, m Mat, bias List[float], xs List[float], nt int, gelu boo
         for p in parts
             out.extend(p)
         return out
-    rows := [mm_join(parts, t, nc, step, m.rows) par for t in 0..nt]
+    rows := [mm_join(parts, t, tk, nc, step, m.rows) par for t in 0..nt]
     rows.flatten()
 
 ## Rows `r0` to `r1 - 1` of `m` times tokens `a` to `b - 1`: `[t - a][r - r0]` flat.
@@ -73,9 +76,9 @@ fn gelu_in(mut xs List[float])
 
 ## Token `t`'s numbers from `mm`'s parts (part `i * nc + c` holds rows
 ## `i * step` on of chunk `c`).
-fn mm_join(parts List[List[float]], t int, nc int, step int, rows int) List[float]
-    c := t / MM_TOKS
-    lt := t - c * MM_TOKS
+fn mm_join(parts List[List[float]], t int, tk int, nc int, step int, rows int) List[float]
+    c := t / tk
+    lt := t - c * tk
     mut y := List[float]()
     y.reserve(rows)
     mut i := 0
@@ -181,6 +184,53 @@ fn att_part(q List[float], kb bytes, vt bytes, nk int, ns int, hd int, h int, a 
     mut o := List[float]()
     o.reserve((b - a) * hd)
     o.scores32_f32(wts, 0, b - a, vt, 4 * h * hd * kp, 4 * kp, kp, hd, 1.0)
+    o
+
+## Keys and values in half precision, in blocks of 16 positions, as
+## `attend_f16` (type.bytes.65) reads them: block `j` of keys is
+## `[position][channel]`, of values `[channel][position]`; positions past `nk`
+## are zeros.
+pub fn kv16(k List[float], v List[float], nk int, ns int) (List[bytes], List[bytes])
+    nb := (nk + 15) / 16
+    ks := [kv16_keys(k, nk, ns, j) par for j in 0..nb]
+    vs := [kv16_values(v, nk, ns, j) par for j in 0..nb]
+    (ks, vs)
+
+fn kv16_keys(k List[float], nk int, ns int, j int) bytes
+    mut out := List[u8]()
+    out.reserve(32 * ns)
+    for t in 16 * j..16 * j + 16
+        for c in 0..ns
+            out.push_f16_le(if t < nk then k[t * ns + c] else 0.0)
+    bytes.from_list(out)
+
+fn kv16_values(v List[float], nk int, ns int, j int) bytes
+    mut out := List[u8]()
+    out.reserve(32 * ns)
+    for c in 0..ns
+        for t in 16 * j..16 * j + 16
+            out.push_f16_le(if t < nk then v[t * ns + c] else 0.0)
+    bytes.from_list(out)
+
+## `attend` over keys and values from `kv16`: one fused pass a head and
+## 64 queries (scores, online softmax and weighted values in `f32`,
+## type.bytes.65), no mask.
+pub fn attend16(q List[float], nq int, ks List[bytes], vs List[bytes], nk int, ns int, nh int) List[float]
+    hd := ns / nh
+    nc := (nq + ATT_TOKS - 1) / ATT_TOKS
+    parts := [att16_part(q, ks, vs, nk, ns, hd, j / nc, j % nc * ATT_TOKS, nq.min((j % nc + 1) * ATT_TOKS)) par for j in 0..nh * nc]
+    rows := [att_join(parts, t, nc, nh, hd) par for t in 0..nq]
+    rows.flatten()
+
+fn att16_part(q List[float], ks List[bytes], vs List[bytes], nk int, ns int, hd int, h int, a int, b int) List[float]
+    mut qh := List[float]()
+    qh.reserve((b - a) * hd)
+    for t in a..b
+        qh.extend(q[t * ns + h * hd..t * ns + h * hd + hd])
+    mut o := List[float]()
+    o.reserve((b - a) * hd)
+    # Every row reaches all `nk` positions: `n0` is `nk` and `grp` above the row count.
+    o.attend_f16(qh, 0, b - a, hd, nk, b - a + 1, 0, ks, 2 * h * hd, 2 * ns, vs, 32 * h * hd, 1.0 / hd.to_float().sqrt(), 0.0)
     o
 
 ## `nr` rows of `n` numbers widened to `w` with zeros.

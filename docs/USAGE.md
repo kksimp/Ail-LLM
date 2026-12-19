@@ -1526,8 +1526,13 @@ The input is a RIFF/WAVE file: 16-bit, 24-bit or 32-bit PCM or 32-bit float, cha
 averaged; at 16 kHz the samples are the reference's exactly (16-bit), other rates are
 resampled by a windowed-sinc filter (not ffmpeg's, so the numbers differ slightly).
 Every product is computed in single precision (`scores32_f16` over the half-precision
-weights); the reference's numbers are those of PyTorch in single precision on the CPU, and
-the words and their times match it on the test recordings (`docs/BENCHMARKS.md`).
+weights); the encoder's attention reads its keys and values in half precision, in one fused
+pass a head (scores, online softmax and weighted values in single precision, `attend_f16`),
+about 4x faster than scoring and mixing in two passes; `AIL_LLM_WHISPER_ATT=f32` keeps them
+in single precision. The reference's numbers are those of PyTorch in single precision on the
+CPU; at temperature 0 the words match it on the test recordings and the word times are the
+same or within 40 ms. Where a window falls back to sampling, the draws differ from PyTorch's,
+so that window's text (and the windows it prompts) can differ, as between any two runners.
 `AIL_LLM_WHISPER_PROF=1` prints the encoder's stage times.
 
 ## Drafts
