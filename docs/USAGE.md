@@ -2079,6 +2079,7 @@ so the two compare file by file.
 | `--guidance G` | over 1, a second pass with the null condition and acestep.cpp's APG guidance (momentum -0.75, norm 2.5, in double) |
 | `--seed N` | noise from Philox4x32-10 and Box-Muller rounded to bf16, as acestep.cpp draws it, in place of `noise.bin` |
 | `--noise-only` | write that noise and stop |
+| `--cover-steps N` | cover mode's switch: from step N on, the context `context_switch.bin` (and the encoder states `enc_switch.bin` where the dump has it) in place of the cover ones, the null pass unchanged (`AditSwitch`) |
 | `--exact` | activations in single precision (default: 8-bit, as acestep.cpp's Q8_0 products quantize them) |
 | `--gpu` | the layers' Q8_0 products on the GPU (`src/media/ace_dit_gpu.ail`: std.gpu's batched float product, matrices mapped from the file, f32 activations); norms, attention and the sampler stay on the CPU. Needs an AIL with Q8_0 in `quant.gemm_k_pipeline` |
 
