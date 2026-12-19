@@ -991,13 +991,6 @@ by three; after 19,025 tokens 4.35-4.52 and 5.43-5.46; the same logits.
 
 A model can be one GGUF file in place of a model directory, in every command:
 
-The file is mapped, and its pages come in as the first prompt touches them. On Linux, a file on a
-network or host-shared mount (9P, which includes a Windows drive such as `/mnt/e` under WSL2, NFS, SMB,
-sshfs, rclone) is read into memory at load instead, with a line on stderr saying so: there each page
-of a mapping is a round trip of its own and is not kept between runs, which made prompts 2 to 3
-times slower (issue 424). The same numbers either way. A file over three quarters of the available
-memory is still mapped. `AIL_LLM_READ=1` always reads, `AIL_LLM_READ=0` always maps.
-
 ```sh
 ./run.sh FILE.gguf "Write hello world in AIL" --chat
 ./run.sh serve FILE.gguf
@@ -1006,6 +999,13 @@ memory is still mapped. `AIL_LLM_READ=1` always reads, `AIL_LLM_READ=0` always m
 tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
 CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```
+
+The file is mapped, and its pages come in as the first prompt touches them. On Linux, a file on a
+network or host-shared mount (9P, which includes a Windows drive such as `/mnt/e` under WSL2, NFS, SMB,
+sshfs, rclone) is read into memory at load instead, with a line on stderr saying so: there each page
+of a mapping is a round trip of its own and is not kept between runs, which made prompts 2 to 3
+times slower (issue 424). The same numbers either way. A file over three quarters of the available
+memory is still mapped. `AIL_LLM_READ=1` always reads, `AIL_LLM_READ=0` always maps.
 
 The config, the tokenizer and the chat template come from the file's metadata, and the
 weights are read in place from the mapped file. What is there:
