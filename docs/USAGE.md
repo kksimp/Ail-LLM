@@ -2186,7 +2186,7 @@ Against onnxruntime on the same spectrum a piece's network output is at 113 dB S
 end against the engine (onnxruntime, NumPy STFT) on a 14.8 s reverberant voice, 29 dB SNR,
 max error 0.0033: onnxruntime itself moves by 26 dB when its input STFT changes by one
 rounding, so this is the model's sensitivity, not a mismatch. Speed on 4 x86-64 cores
-(AVX-512): 12.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in the dense products (about
+(AVX-512): 10.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in the dense products (about
 half the time) and the attention kernel at 16 numbers a head.
 
 
