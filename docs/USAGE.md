@@ -39,6 +39,12 @@ With neither `AIL_THREADS` nor `--threads` set, ail-llm caps the pool at the phy
 on a 5900X (12 cores, 24 threads, `--act 8`) 6 to 12 threads decoded 28 tok/s and 24 threads 21.
 `AIL_LLM_PHYSICAL=0` keeps every logical core.
 
+ail-llm runs AIL's pool in its `step` mode (`AIL_POOL=step`) unless `AIL_POOL` is set: workers and
+the main thread look for the next region for 3 ms before they sleep, so they stay awake through the
+serial gaps between a token's regions. Decode on a 5900X (`--act 8`, same tokens): 8 threads
++2.6-4.1%, 12 threads +0-2%; a 4-core x86-64 box +5%. It costs a little more CPU time while
+running. `AIL_POOL=spin` (any other value) keeps AIL's default pool.
+
 `run.sh` sets `AIL_HUGE_PAGES=1` unless it is already set: AIL then asks Linux for transparent huge
 pages over its heap, which cuts the page faults of a growing heap (prompts of 400 tokens 4-8% faster
 on a 4-core x86-64 box, peak resident size ~3% higher, the same bits). It does nothing on macOS
@@ -2057,6 +2063,61 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
   repeats only), and the output is that of plain decoding. The `--hello` line says
   `"helper": true` when one was placed.
 
+## The music renderer (`ace-synth`)
+
+`ace-synth` renders a song the way acestep.cpp's `ace-synth` does, with the same command
+line, request JSON, progress lines and WAV files, so the music engine can run it in place
+of that program (`src/media/afront_synth.ail`). It chains the text and condition encoders
+(`ace-front`), the DiT (`ace-dit`, its sampler `adit_generate`) and the VAE decoder, one
+model in memory at a time; source and reference audio go through the VAE encoder.
+
+```sh
+./run.sh ace-synth --models MODELS --request song.json --vae-chunk 256 --vae-overlap 32
+./run.sh ace-synth --models MODELS --request cover.json --src-audio in.wav --ref-audio timbre.wav
+```
+
+Each request `NAME.json` writes `NAME0.wav` (and `NAME1.wav`... for `synth_batch_size`)
+beside it. Tasks: `text2music` (with or without `audio_codes`), `cover` (source latents
+through the FSQ tokenizer and back), `cover-nofsq`, `repaint` (with outpainting),
+`lego` (with a region), `extract` and `complete`; `audio_cover_strength` below 1 switches to
+the silence context at that step, `cover_noise_strength` starts the schedule part way, and
+`repainting_start`/`end` keep the source outside the region (latents and samples).
+Models are picked from `--models` by each file's `general.architecture`, as acestep.cpp does.
+
+| option | what it does |
+|---|---|
+| `--request R.json...` | one or more requests |
+| `--src-audio WAV` | source audio (cover, repaint, lego...): PCM 16/24 bit or float, any rate (resampled to 48 kHz) |
+| `--ref-audio WAV` | reference audio for the timbre |
+| `--vae-chunk N`, `--vae-overlap N` | the VAE's tiles in latent frames (1024, 64) |
+| `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`) |
+| `--dump DIR` | acestep.cpp's dumps: `noise.bin`, `context.bin`, `enc_hidden.bin`, `dit_output.bin` |
+| `--exact` | the text side in single precision (the DiT stays on 8-bit activations, as acestep.cpp) |
+
+`--no-fa`, `--no-batch-cfg`, `--clamp-fp16` and `--adapters` are accepted and ignored. Not
+yet: MP3 output (`output_format` must be `wav16`, `wav24` or `wav32`), adapters, solvers
+other than Euler, and DCW; a request that asks for one fails with a message.
+
+Against acestep.cpp on the CPU (4 x86-64 cores, same seed): the noise is bit-identical; a 10 s
+song's latents are within 20 dB and its audio 16.7 dB; cover, repaint and lego, given
+acestep.cpp's own source latents, 20-26 dB latents and 17-20 dB audio. Over a 3 min song
+acestep.cpp's own AVX-512 and AVX2 builds differ by 4.5 dB in the audio, ail-llm from either
+by 4.4 dB (diffusion amplifies rounding). Speed, 4 threads, turbo, 8 steps, 150 or 900 codes:
+
+| song | ail-llm | acestep.cpp | acestep.cpp AVX2 |
+|---|---|---|---|
+| 30 s: total | 101 s | 180 s | 204 s |
+| 30 s: DiT, VAE decode | 54 s, 41 s | 89 s, 79 s | 93 s, 99 s |
+| 30 s: peak RSS | 2.54 GB | 3.26 GB | 3.26 GB |
+| 3 min: total | 572 s | 960 s | 976 s |
+| 3 min: DiT, VAE decode | 362 s, 200 s | 517 s, 423 s | 495 s, 463 s |
+| 3 min: peak RSS | 2.80 GB | 3.26 GB | 3.26 GB |
+
+The peak is the DiT stage: its mapped 2.5 GB file plus the activations of one block (its MLP
+in chunks of 512 tokens). The text side runs in a call of its own, so its models and
+tokenizer tables are garbage before the DiT loads (`AFRONT_MEM=1` prints the live heap at
+both points: 132 MB after the text side, 42 MB once the DiT is loaded).
+
 ## The music DiT (`ace-dit`)
 
 `ace-dit` runs the music engine's 2B diffusion transformer, the flow-matching model that
@@ -2080,7 +2141,8 @@ so the two compare file by file.
 | `--guidance G` | over 1, a second pass with the null condition and acestep.cpp's APG guidance (momentum -0.75, norm 2.5, in double) |
 | `--seed N` | noise from Philox4x32-10 and Box-Muller rounded to bf16, as acestep.cpp draws it, in place of `noise.bin` |
 | `--noise-only` | write that noise and stop |
-| `--exact` | activations in single precision (default: 8-bit, as acestep.cpp's Q8_0 products quantize them) |
+| `--cover-steps N` | cover mode's switch: from step N on, the context `context_switch.bin` (and the encoder states `enc_switch.bin` where the dump has it) in place of the cover ones, the null pass unchanged (`AditSwitch`) |
+| `--exact` | activations in single precision (default: 8-bit, as acestep.cpp's Q8_0 products quantize them): 30 s turbo result within 40.9 dB of the f32 forward (8-bit and acestep.cpp: 15.8 dB), about 4x slower |
 | `--gpu` | the layers' Q8_0 products on the GPU (`src/media/ace_dit_gpu.ail`: std.gpu's batched float product, matrices mapped from the file, f32 activations); norms, attention and the sampler stay on the CPU. Needs an AIL with Q8_0 in `quant.gemm_k_pipeline` |
 
 A step is 24 layers: AdaLN from the timestep, self-attention (rope, 16 query heads over 8
@@ -2101,9 +2163,11 @@ DiT at 4 threads built as is (AVX-512) and limited to AVX2:
 |---|---|---|---|
 | 30 s, turbo, 8 steps | 47-52 s | 62.7 s | 69.3 s |
 | 30 s, SFT, 10 steps, guidance 7 | 101 s | 202.5 s | 169.7 s |
-| 3 min, turbo, 8 steps | 397 s | 487.2 s | 445.4 s |
+| 3 min, turbo, 8 steps | 307 s | 487.2 s | 445.4 s |
 
-Attention takes up to 32 tokens of one kv head at once, so each block of keys and values is
+Each block of a layer (self-attention, cross-attention, MLP) is a function of its own and the MLP
+runs 512 tokens at a time, so only one block's lists are alive: a 3 min song peaks at 2.8 GB of
+resident memory (the mapped file included; acestep.cpp's whole run 3.26 GB). Attention takes up to 32 tokens of one kv head at once, so each block of keys and values is
 widened once for all their rows (the same numbers as one token at a time).
 
 ## Source separation (`demucs`)
@@ -2190,6 +2254,72 @@ Speed on 4 x86-64 cores (AVX-512): 14.4 s a piece; onnxruntime 5.5-5.9 s. The ga
 dense products and single-precision attention, AIL kernels in progress.
 
 
+## Voice conversion (`seedvc`)
+
+`seedvc` sings or speaks a source clip in the voice of a reference clip with the 44.1 kHz,
+pitch-conditioned flow-matching voice converter the music engine uses (`src/media/seedvc*.ail`).
+Its five networks are read from one single-precision safetensors file that
+`tools/media/seedvc_convert.py` writes once from the PyTorch checkpoints (pickles; PyTorch is
+needed for that step only):
+
+```sh
+python3 tools/media/seedvc_convert.py seedvc.safetensors --dit DIT.pth --speaker SPEAKER.bin \
+    --vocoder GENERATOR.pt --pitch PITCH.pt --content CONTENT_DIR
+./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0]
+./run.sh seedvc run seedvc.safetensors jobs.json     # the engine's worker (vc_run.py's jobs file)
+```
+
+`DIT.pth` is the converter's checkpoint (`net.cfm`, `net.length_regulator`; a fine-tuned one
+converts the same way), `SPEAKER.bin` the speaker encoder, `GENERATOR.pt` the 44.1 kHz
+vocoder, `PITCH.pt` the pitch tracker and `CONTENT_DIR` the content encoder's transformers
+directory. The conversion is the reference's `inference.py` as the engine's worker runs it
+(pitch conditioning on, automatic pitch matching off, cfg 0.7, 30 steps): both clips at
+44.1 kHz (the reference cut to 25 s), resampled to 16 kHz as torchaudio does; content
+features (a 12-layer speech encoder over the 30 s log-mel window), the reference's speaker
+vector (Kaldi filter banks, a 2-D convolutional front, densely connected context-aware
+layers), the pitch of both (a U-shaped network, a bidirectional GRU, local-average decoding,
+threshold 0.03), `--shift` semitones on the source's voiced frames, the length regulator,
+then the diffusion transformer (17 layers, U-shaped skips, time-conditioned RMS norms) in
+windows of at most 30 s with the reference's mels as the prompt (16 frames of cross-fade
+between windows), and the vocoder (anti-aliased Snake-beta) in pieces of 96 frames with 12
+frames of context each side, as the worker vocodes. `run` reads the worker's `jobs.json`
+(`ref`, `steps`, `shift`, `chunks`), writes `OUT_DIR/vc_SRC_REF_1.0_STEPS_0.7.wav` (32-bit
+float) per chunk and prints `{"event": "chunk", "done": k, "of": n}` after each. The noise
+is ail-llm's own (seeded; `--seed`, chunk `k` uses seed `k` in `run`), so a conversion is
+not the reference's sample for sample, only the same model under other noise.
+
+Against PyTorch `float32` on the CPU (10 s source, 10 s reference) with the same noise:
+
+| stage | SNR | max error |
+|---|---|---|
+| resample to 16 kHz | 112 dB | 5.0e-6 |
+| vocoder mels | 115-118 dB | 1.2e-3 |
+| content features | 111-114 dB | 7.8e-4 |
+| speaker vector | 106 dB | 1.1e-5 |
+| pitch (same voiced frames) | 136-138 dB | 2.2e-4 Hz |
+| length regulator | 132 dB | 2.1e-7 |
+| one estimator pass | 126 dB | 1.3e-4 |
+| 30 diffusion steps (mels) | 91 dB (half-precision attention) | 1.1e-2 |
+| vocoder (waveform) | 97 dB | 3.1e-4 |
+
+`ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
+a reference's raw `f32` dumps. `SV_ATT=f16` runs attention with half-precision keys and
+values (AIL's `attend_f16`, about half the attention time; the engine itself runs the
+converter in half precision); `SV_PROF=1` times the vocoder's parts.
+
+Speed on 4 x86-64 cores (cloud, 2026-12-19), 10 s source and 10 s reference:
+
+| stage | ail-llm | PyTorch AVX2 only | PyTorch as is (AVX-512) |
+|---|---|---|---|
+| 30 diffusion steps | 331 s (`SV_ATT=f16`) | 172 s | 105 s |
+| vocoder, whole window | 40 s | 35 s | 30 s |
+| pitch, both clips | 7.3 s | 1.0 s | 0.7 s |
+| content, both clips | 10 s | 3.4 s | 1.9 s |
+| speaker vector | 0.8 s | 0.15 s | 0.12 s |
+
+The diffusion transformer's products run at 80-100 GMAC/s (`scores32_f32`); PyTorch with
+AVX2 does an estimator pass in 2.9 s, ail-llm in 5.7 s. Closing that gap is AIL kernel work.
+
 ## Sound tags (`clap`)
 
 `clap` describes a song with the contrastive audio-text model the music engine's tagger
@@ -2243,7 +2373,13 @@ snake and conv k 1), a snake and conv2 (to 2 channels). The weight norm is folde
 
 The input is acestep.cpp's latent file (`neural-codec --encode`, `.vae`: flat `[T, 64]` little-endian
 `f32`), and the windows are acestep.cpp's tiled decode (each keeps `chunk - 2 overlap` frames; a song
-of at most `chunk` frames is one window). `AIL_VAE_TIME=1` prints each layer's time.
+of at most `chunk` frames is one window). An output sample reads at most 12 frames a side, so the
+context is capped at 16 frames (12 for the encoder, whose latents read at most 8): the output is bit
+for bit the same as with any longer context, or as the whole song in one window, with less work (a 40 s
+song at `--chunk 256 --overlap 32`: 49.3 to 41.1 s). `AIL_VAE_TIME=1` prints each layer's time.
+Segments are sized so that about 64 Ki samples are in flight whatever the thread count (`AIL_VAE_SEG`
+and, for the encoder, `AIL_VAE_ESEG` override it; 12 threads: decode peak 1676 to 1401 MB), and the
+decoder collects garbage at 25% growth over the live bytes (`AIL_VAE_GC_GROWTH`, 0 for automatic).
 
 Every conv is one call of `scores32_f32` (single-precision fused dots, ~200 GFLOP/s on 4 x86-64
 cores): the weights are the heads, one per output channel in key order, and the keys are K snake'd
