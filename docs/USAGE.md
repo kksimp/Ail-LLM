@@ -2188,6 +2188,40 @@ input STFT changes by one rounding, so this is the model's sensitivity, not a mi
 Speed on 4 x86-64 cores (AVX-512): 14.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in
 dense products and single-precision attention, AIL kernels in progress.
 
+
+## Sound tags (`clap`)
+
+`clap` describes a song with the contrastive audio-text model the music engine's tagger
+uses (`clap_tags.py`; `src/media/clap.ail`): a Swin transformer over a log-mel image of the
+audio (HTSAT) and a RoBERTa text encoder, each followed by a two-layer projection. The weights
+are read in place from a single-precision safetensors file in the model's folder, made once
+from its PyTorch file; the tokenizer is the folder's `tokenizer.json`.
+
+```sh
+python3 tools/pt_to_safetensors.py MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once
+./run.sh clap MODEL_DIR song.wav
+```
+
+It prints the engine's JSON line: up to three 10 s clips (at 20, 45 and 70 % of a song longer
+than 30 s, else the first 10 s, repeated to fill 10 s), each scored against the 84
+descriptions ("a song with ..."), the mean cosine of each turned into a z-score; `tags` are the
+sound descriptions with z above 1 among the top ten (eight at most), `effects` the production
+effects above 1 (six at most), `scores` the top twenty, rounded to two places. The input must
+be a 48 kHz WAV (the model's rate; channels are averaged). Timings go to standard error;
+`AIL_CLAP_PROF=1` times each stage, `AIL_CLAP_DUMP=DIR` writes the features, embeddings and
+scores.
+
+The features are the feature extractor's (Hann window of 1,024, hop 480, 64 Slaney mel bands
+from 50 Hz to 14 kHz, power in dB, the complex spectrum rounded to singles first as NumPy's
+`complex64` keeps it); the products run in single precision (`scores32_f32` on the weights in
+place), norms, softmax and GELU in double. Against the PyTorch model in `float32` on two test
+songs every one of the 84 scores is within 7.4e-7 and the printed JSON is the same.
+
+Speed on 4 x86-64 cores (AVX-512), three clips: the whole run 2.3-2.5 s, PyTorch's process
+6.2-7.6 s. The text side (84 descriptions, one batch of 637 tokens) takes 0.80 s, PyTorch 0.89 s
+(1.3 s limited to AVX2); the audio side 1.2 s, PyTorch 0.49-0.64 s (0.62-0.76 s with AVX2),
+where the gap is the thin products of the first stages (128 and 256 inputs a token). Peak
+memory 0.97 GB, PyTorch 1.25 GB.
 ## The music VAE (`ace vae`)
 
 `ace vae decode` turns the music model's latents (64 numbers a frame, 25 frames a second) into
