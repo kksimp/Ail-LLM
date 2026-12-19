@@ -1924,8 +1924,10 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
 ## Source separation (`demucs`)
 
 `demucs` splits a song into four stems (drums, bass, other, vocals) with the hybrid
-transformer splitter the music engine uses, read from its safetensors file (half
-precision, read in place; `src/media/demucs.ail`). A 4096-point STFT branch (real and
+transformer splitter the music engine uses, read from its safetensors file: the PyTorch
+package's (half precision, read in place) or the MLX separator's own
+(`~/.cache/demucs-mlx/htdemucs.safetensors`, the same numbers in single precision with
+other names and layouts, turned into the first form on load; `src/media/demucs.ail`). A 4096-point STFT branch (real and
 imaginary parts as channels) and a waveform branch each run four encoder layers, a
 cross-domain transformer (five layers a branch, the middle two attending across) joins
 them, and four decoder layers each give the spectrogram (inverse STFT) and the waveform
@@ -1964,13 +1966,16 @@ Speed on 4 x86-64 cores (cloud, 2026-12-19), 20 s of audio, one shift:
 
 | | time |
 |---|---|
-| ail-llm | 15.7-17.2 s |
+| ail-llm | 16.5 s |
 | PyTorch, AVX2 only (as on the PC) | 10.4-10.6 s |
 | PyTorch as is (AVX-512) | 7.9-8.3 s |
 
 Each product runs through `dm_mm` (src/media/demucs_ops.ail), one kernel call per 128
-positions; each task keeps its own buffers. The rest of the gap is attention (`softmax_rows`
-in double, about 40% of a transformer layer) and the narrow residual convolutions.
+positions; each task keeps its own buffers; the residual branches' narrow 1x1 products run
+on rows padded to 16 numbers. The rest of the gap is mostly attention (`softmax_rows` in
+double, about 40% of a transformer layer): with AIL's single-precision attention kernel
+(`attend_f32`, pending in AIL) the same song takes 13.7-14.1 s.
+On the 3 min song: ail-llm 141 s, PyTorch AVX2 only 81 s, as is 64 s.
 
 ## Dereverberation (`dereverb`)
 
