@@ -1,0 +1,100 @@
+use std.env
+use std.fs
+use std.io
+# Guessing a mixture's experts a layer early (Betelgeuse study, 2026-12-19):
+# layer T's own router on an earlier layer's input, through T's FFN norm.
+# Over 500 to 750 decode tokens (16 varied prompts, cloud x86) the guess one
+# layer ahead holds this share of the experts T then picks, in its top `used`
+# and its top `2 * used`: OLMoE 1B-7B 0.78 / 0.92, Granite 3.1 1B-A400M
+# 0.86 / 0.97, gpt-oss-20b 0.82 / 0.95, Qwen3-30B-A3B 0.84 / 0.96 (the
+# previous token's experts: 0.41 to 0.48 / 0.51 to 0.64). Layer 1, guessed
+# from the embedding, is the weak one (0.5 to 0.76).
+#
+# Two uses, both off by default and neither changing a number:
+# - `AIL_LLM_PF_PROBE=1` prints the guesses and the picks to stderr
+#   (`PFS pos`, `PFP li t [ids]`, `PFT [ids]`) for tools that score them.
+# - `AIL_LLM_MOE_PREFETCH=N` asks the system (`fs.will_need_ranges`,
+#   std.fs.56) to start reading the guessed experts of the next N layers of
+#   a mapped file. On a cloud box with the 18.6 GB Qwen3-30B-A3B and about
+#   6 GB of page cache, decode was bound by the disk's bandwidth and the hint
+#   gained nothing (8 experts a layer: level; 16: 2.6 to 1.8 tok/s), and with
+#   the model resident it costs the router twice (OLMoE decode -22%), so it
+#   stays opt-in for slower or higher-latency storage.
+
+## The settings above, read once at load: `AIL_LLM_MOE_PREFETCH` layers
+## ahead (0 off) and whether the probe prints.
+pub fn moe_pf_env()(int, bool)
+    n := (env.get("AIL_LLM_MOE_PREFETCH") else "").to_int() else 0
+    (n.max(0), (env.get("AIL_LLM_PF_PROBE") else "") == "1")
+
+## Whether layer `l`'s experts can be guessed: a router that reads the
+## layer's normed FFN input (not the raw input, a latent or Arctic's own
+## norm), and experts in a GGUF block format.
+fn pf_ok(l Layer) bool
+    if mo := l.moe
+        return mo.n > 0
+            and not mo.router_raw
+            and mo.res_norm.is_empty()
+            and mo.lat.len() != 2
+            and mo.gate.fmt != FMT_MLX
+    false
+
+## The `n` experts the router of `mo` ranks first for the normed input `h`,
+## in `moe_pick`'s order.
+pub fn moe_rank(m Model, mo Moe, h List[float], n int) List[int]
+    lg := router_logits(m, mo.router, h)
+    probs := moe_probs(mo, lg)
+    base := if mo.sel_logits then lg else probs
+    sel := if mo.sel_bias.is_empty() then base else [
+        base[e] + mo.sel_bias[e]
+        for e in 0..base.len()
+    ]
+    expert_top_k(group_mask(mo, sel), n.min(sel.len()))
+
+## Layer `t`'s guessed experts from `x`, the input of an earlier layer.
+fn pf_guess_at(m Model, t int, x List[float], n int) List[int]
+    lt := m.layers[t]
+    if mo := lt.moe
+        return moe_rank(m, mo, pre_norm(m, x, lt.ln2, lt.ln2b), n)
+    []
+
+## The probe's lines for layers `li` to `li + 2`, guessed from layer `li`'s
+## input `x` (the top `2 * used` of each).
+pub fn pf_guess(m Model, li int, x List[float])
+    for t in li..(li + 3).min(m.cfg.n_layers)
+        if pf_ok(m.layers[t])
+            if mo := m.layers[t].moe
+                io.eprint("PFP {li} {t} {pf_guess_at(m, t, x, 2 * mo.used)}")
+
+## The probe's line that starts a decode step at position `pos`.
+pub fn pf_step(pos int)
+    io.eprint("PFS {pos}")
+
+## The probe's line for the experts a layer picked.
+pub fn pf_pick(ids List[int])
+    io.eprint("PFT {ids}")
+
+## Asks the system to start reading the experts that layers `li + 1` to
+## `li + ahead` will likely pick, guessed from layer `li`'s input `x`: each
+## layer's top `AIL_LLM_MOE_PF_N` (default `used`). A hint only.
+pub fn moe_prefetch(m Model, li int, x List[float], ahead int)
+    mut rs := List[int]()
+    for t in (li + 1)..(li + ahead + 1).min(m.cfg.n_layers)
+        if pf_ok(m.layers[t])
+            if mo := m.layers[t].moe
+                for e in pf_guess_at(m, t, x, pf_experts(mo))
+                    if not mo.ungated
+                        pf_span(mut rs, expert_gate(mo, e), mo.gate_dt)
+                    pf_span(mut rs, expert_up(mo, e), mo.up_dt)
+                    pf_span(mut rs, expert_down(mo, e), mo.down_dt)
+    if rs.len() > 0
+        fs.will_need_ranges(m.d, rs)
+
+## The experts a layer asks for: `AIL_LLM_MOE_PF_N`, else those it uses.
+fn pf_experts(mo Moe) int
+    (env.get("AIL_LLM_MOE_PF_N") else "").to_int() else mo.used
+
+## The offset and length of matrix `q`'s rows (GGUF type `dt`) added to `rs`.
+fn pf_span(mut rs List[int], q QLin, dt str)
+    rs.push(q.woff)
+    rs.push(q.rows * gguf_nbytes(dt, q.cols))
