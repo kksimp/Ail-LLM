@@ -18,6 +18,9 @@ pub G3_T := 16
 ## The most tokens of a prompt pass where the tiled products run (`G3Dev.gks`).
 pub G3_PT := 64
 
+## The positions a threadgroup of the split attention takes (`g3_attn_p`).
+G3_CH := 64
+
 struct G3Mat
     w gpu.Buffer
     fmt int
@@ -79,6 +82,11 @@ pub struct G3Dev
     ## The most rows a Q6_K row product splits its columns over a threadgroup's four SIMD groups for
     ## (`g3_q6b_sk`; `AIL_LLM_G3_SPLIT=N`, 0 never).
     split int = 0
+    ## Steps' attention split over chunks of `G3_CH` positions (`g3_attn_p`, `g3_attn_c`; where the plan reads the
+    ## SPIR-V kernels, or `AIL_LLM_G3_ATTN=split`), with the chunks' partial sums in `pa`.
+    attn_s bool = false
+    pa gpu.Buffer? = none
+    nch int = 0
     invf List[float] = []
     ## Q6_K rows read 16 weights a lane at a time, each byte once
     ## (`g3_q6_item`); `AIL_LLM_G3_Q6=piece` for 8 (`g3_piece`, Metal only).
@@ -142,6 +150,11 @@ fn g3_attn_kv(dev gpu.Device, sw str) bool
         return false
     sw == "kv" or not dev.spirv()
 
+fn g3_attn_split(dev gpu.Device, sw str) bool
+    if sw != ""
+        return sw == "split"
+    dev.spirv()
+
 fn g3_weights(dev gpu.Device, d bytes, off int, n int, copy bool) gpu.Buffer ! gpu.GpuError
     if copy
         return dev.upload_range(d, off, n)?
@@ -193,6 +206,8 @@ pub fn g3_open(m Model) G3Dev ! Fail
         "g3_attn",
         "g3_attn_g",
         "g3_attn_gh",
+        "g3_attn_p",
+        "g3_attn_c",
         "g3_swiglu",
         "g3_add",
     ]
@@ -286,6 +301,10 @@ pub fn g3_open(m Model) G3Dev ! Fail
         skip: g3_skip(ps),
         invf: m.inv_freq,
         split: (env.get("AIL_LLM_G3_SPLIT") else "").to_int() else 4096,
+        attn_s: g3_attn_split(dev, env.get("AIL_LLM_G3_ATTN") else "")
+        and c.n_heads % c.n_kv == 0
+        and c.n_heads / c.n_kv <= 8
+        and c.n_heads / c.n_kv * c.hd <= 1024,
     )
 
 ## The plan with new caches for `streams` streams of `maxn` positions (any
@@ -312,6 +331,9 @@ pub fn G3Dev.with_kv(self, streams int, maxn int) G3Dev ! Fail
             for i in 0..half
                 tb.push((p.to_float() * self.invf[i]).sin())
         d.rope = g3_buf(self.dev, tb)?
+    if self.attn_s
+        d.nch = (maxn + G3_CH - 1) / G3_CH
+        d.pa = g3_zero(self.dev, 2 * self.nh * d.nch * (self.hd + 2))?
     d
 
 ## Gives the caches' memory back.
@@ -324,6 +346,8 @@ pub fn G3Dev.drop_kv(self)
         b.release()
     if r := self.rope
         r.release()
+    if b := self.pa
+        b.release()
 
 fn g3_bits(x float) int
     gdec.f32_bits(x.to_f32())
@@ -550,19 +574,44 @@ pub fn G3Dev.run_last(
             n: nt * (self.nh + self.nkv) * self.hd,
             tg: self.hd,
         ))
-        js.push(gpu.Job(
-            p: self.ps[(if not self.attn_g then "g3_attn" else if self.kv16 then "g3_attn_gh" else "g3_attn_g")],
-            bufs: [self.q2, kc, vc, self.tp, self.sc[0], self.o2],
-            consts: [
-                self.nh,
-                self.nkv,
-                self.hd,
-                self.maxn,
-                g3_bits(1.0 / self.hd.to_float().sqrt()),
-            ],
-            n: nt * (if self.attn_g then self.nkv else self.nh) * 256,
-            tg: 256,
-        ))
+        if self.attn_s and nt <= 2 and not self.kv16 and self.pa != none
+            pa := self.pa else self.o2
+            js.push(gpu.Job(
+                p: self.ps["g3_attn_p"],
+                bufs: [self.q2, kc, vc, self.tp, pa],
+                consts: [
+                    self.nh,
+                    self.nkv,
+                    self.hd,
+                    self.maxn,
+                    g3_bits(1.0 / self.hd.to_float().sqrt()),
+                    G3_CH,
+                    self.nch,
+                ],
+                n: nt * self.nkv * self.nch * 256,
+                tg: 256,
+            ))
+            js.push(gpu.Job(
+                p: self.ps["g3_attn_c"],
+                bufs: [pa, self.o2],
+                consts: [self.hd, self.nch],
+                n: nt * self.nh * 128,
+                tg: 128,
+            ))
+        else
+            js.push(gpu.Job(
+                p: self.ps[(if not self.attn_g then "g3_attn" else if self.kv16 then "g3_attn_gh" else "g3_attn_g")],
+                bufs: [self.q2, kc, vc, self.tp, self.sc[0], self.o2],
+                consts: [
+                    self.nh,
+                    self.nkv,
+                    self.hd,
+                    self.maxn,
+                    g3_bits(1.0 / self.hd.to_float().sqrt()),
+                ],
+                n: nt * (if self.attn_g then self.nkv else self.nh) * 256,
+                tg: 256,
+            ))
         js.extend(self.prod_res(l.o, self.o2, nt))
         js.push(self.rms(self.x, l.ln2, self.h, nt))
         if self.fuse(l.gate, nt) and self.fuse(l.up, nt)
@@ -891,6 +940,107 @@ G3_MSL := """
             for (int i = 0; i < np; i++) a += pt[i * hd4 + int(t)];
             device float4 *o4 = (device float4 *)(out + long(tt) * long(nh * hd) + long(h * hd));
             o4[t] = a / tot;
+        }
+    }
+
+    // Split attention for a step (flash decoding): a threadgroup of 256 a (token, key head, chunk of ch positions) takes
+    // the rep = nh / nkv query heads of key head kh over the chunk's positions (each key and value row read once for
+    // them) and writes each head's largest score, its sum of exponentials and its unnormalised output to pa at
+    // ((tt nh + h) nch + c) (hd + 2); `g3_attn_c` combines the chunks. rep hd / 4 <= 256, rep <= 8, ch <= 64.
+    kernel void g3_attn_p(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]], device const float *vc [[buffer(2)]],
+        device const int *tp [[buffer(3)]], device float *pa [[buffer(4)]],
+        constant int &nh [[buffer(5)]], constant int &nkv [[buffer(6)]], constant int &hd [[buffer(7)]], constant int &maxn [[buffer(8)]],
+        constant int &scaleb [[buffer(9)]], constant int &ch [[buffer(10)]], constant int &nch [[buffer(11)]],
+        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
+        threadgroup float4 qs[256];
+        threadgroup float ss[512];
+        threadgroup float hm[8];
+        threadgroup float hl[8];
+        int c = int(gid) % nch;
+        int kh = (int(gid) / nch) % nkv;
+        int tt = int(gid) / (nch * nkv);
+        int rep = nh / nkv;
+        int hd4 = hd / 4;
+        int w4 = nkv * hd4;
+        int st = tp[2 * tt];
+        int pos = tp[2 * tt + 1];
+        int p0 = c * ch;
+        int np = min(ch, pos + 1 - p0);
+        float scale = as_type<float>(scaleb);
+        if (np <= 0) \{
+            if (int(t) < rep) \{
+                long o = ((long(tt) * long(nh) + long(kh * rep + int(t))) * long(nch) + long(c)) * long(hd + 2);
+                pa[o + long(hd)] = -INFINITY;
+                pa[o + long(hd) + 1] = 0.0f;
+            }
+            return;
+        }
+        device const float4 *q4 = (device const float4 *)(q + long(tt) * long(nh * hd) + long(kh * rep * hd));
+        device const float4 *kbase = (device const float4 *)(kc + long(st) * long(maxn) * long(nkv * hd) + long(kh * hd));
+        device const float4 *vbase = (device const float4 *)(vc + long(st) * long(maxn) * long(nkv * hd) + long(kh * hd));
+        for (int e = int(t); e < rep * hd4; e += 256) qs[e] = q4[e];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int e = int(t); e < rep * ch; e += 256) \{
+            int h = e / ch;
+            int j = e % ch;
+            float d = -INFINITY;
+            if (j < np) \{
+                device const float4 *k = kbase + long(p0 + j) * long(w4);
+                float a = 0.0f;
+                for (int c4 = 0; c4 < hd4; c4++) a += dot(qs[h * hd4 + c4], k[c4]);
+                d = a * scale;
+            }
+            ss[h * 64 + j] = d;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(t) < rep) \{
+            int h = int(t);
+            float m = -INFINITY;
+            for (int j = 0; j < np; j++) m = max(m, ss[h * 64 + j]);
+            float l = 0.0f;
+            for (int j = 0; j < np; j++) \{
+                float e = exp(ss[h * 64 + j] - m);
+                ss[h * 64 + j] = e;
+                l += e;
+            }
+            hm[h] = m;
+            hl[h] = l;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int e = int(t); e < rep * hd4; e += 256) \{
+            int h = e / hd4;
+            int c4 = e % hd4;
+            float4 acc = float4(0.0f);
+            for (int j = 0; j < np; j++) acc += ss[h * 64 + j] * vbase[long(p0 + j) * long(w4) + long(c4)];
+            long o = ((long(tt) * long(nh) + long(kh * rep + h)) * long(nch) + long(c)) * long(hd + 2);
+            pa[o + long(4 * c4)] = acc.x;
+            pa[o + long(4 * c4 + 1)] = acc.y;
+            pa[o + long(4 * c4 + 2)] = acc.z;
+            pa[o + long(4 * c4 + 3)] = acc.w;
+            if (c4 == 0) \{
+                pa[o + long(hd)] = hm[h];
+                pa[o + long(hd) + 1] = hl[h];
+            }
+        }
+    }
+
+    // The chunks of `g3_attn_p` combined: a threadgroup of 128 a (token, query head), out at (tt nh + h) hd.
+    kernel void g3_attn_c(device const float *pa [[buffer(0)]], device float *out [[buffer(1)]], constant int &hd [[buffer(2)]],
+        constant int &nch [[buffer(3)]],
+        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
+        long b = long(gid) * long(nch) * long(hd + 2);
+        float mx = -INFINITY;
+        for (int c = 0; c < nch; c++) mx = max(mx, pa[b + long(c) * long(hd + 2) + long(hd)]);
+        for (int d = int(t); d < hd; d += 128) \{
+            float acc = 0.0f;
+            float l = 0.0f;
+            for (int c = 0; c < nch; c++) \{
+                long o = b + long(c) * long(hd + 2);
+                float w = exp(pa[o + long(hd)] - mx);
+                acc += w * pa[o + long(d)];
+                l += w * pa[o + long(hd) + 1];
+            }
+            out[long(gid) * long(hd) + long(d)] = acc / l;
         }
     }
 
