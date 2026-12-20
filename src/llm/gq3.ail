@@ -88,6 +88,9 @@ pub struct G3Dev
     split int = 0
     ## Steps' attention split over chunks of `G3_CH` positions (`g3_attn_p`, `g3_attn_c`; `AIL_LLM_G3_ATTN=split`), with the chunks' partial sums in `pa`.
     attn_s bool = false
+    ## Steps' norms, rotation and attention in one dispatch (`g3_attn_f`; `AIL_LLM_G3_FATTN=0` for `g3_prep` then
+    ## `g3_attn`), where attention takes a query head a threadgroup.
+    fattn bool = true
     ## The SIMD groups a row pair of the fused q/k/v and gate/up products takes (1, 2 or 4; `AIL_LLM_G3_SPQKV`,
     ## `AIL_LLM_G3_SPGU`).
     sp_qkv int = 1
@@ -224,6 +227,7 @@ pub fn g3_open(m Model) G3Dev ! Fail
         "g3_attn_g",
         "g3_attn_gh",
         "g3_attn_p",
+        "g3_attn_f",
         "g3_attn_c",
         "g3_swiglu",
         "g3_add",
@@ -329,6 +333,7 @@ pub fn g3_open(m Model) G3Dev ! Fail
         skip: g3_skip(ps),
         invf: m.inv_freq,
         split: (env.get("AIL_LLM_G3_SPLIT") else "").to_int() else 4096,
+        fattn: (env.get("AIL_LLM_G3_FATTN") else "") != "0",
         sp_qkv: g3_sp("AIL_LLM_G3_SPQKV"),
         sp_gu: g3_sp("AIL_LLM_G3_SPGU"),
         attn_s: g3_attn_split(env.get("AIL_LLM_G3_ATTN") else "")
@@ -610,69 +615,103 @@ pub fn G3Dev.run_last(
             js.push(self.prod(l.q, self.h, self.qb, false, nt, 0, qd, qd))
             js.push(self.prod(l.k, self.h, self.kb, false, nt, 0, kd, kd))
             js.push(self.prod(l.v, self.h, self.vb, false, nt, 0, kd, kd))
-        js.push(gpu.Job(
-            p: self.ps[(if self.kv16 and self.attn_g then "g3_prep_h" else if self.ps.contains("g3_prep_s") and self.hd % 32 == 0 then "g3_prep_s" else "g3_prep")],
-            bufs: [
-                self.qb,
-                self.kb,
-                self.vb,
-                l.qn,
-                l.kn,
-                self.rope else self.inv,
-                self.tp,
-                kc,
-                vc,
-                self.q2,
-            ],
-            consts: [
-                self.nh,
-                self.nkv,
-                self.hd,
-                self.maxn,
-                g3_bits(self.eps),
-                if self.rope != none then 1 else 0,
-            ],
-            n: nt * (self.nh + self.nkv) * self.hd,
-            tg: self.hd,
-        ))
-        if self.attn_s and nt <= 2 and not self.kv16 and self.pa != none
-            pa := self.pa else self.o2
+        if self.fattn
+            and nt <= 2
+            and not self.attn_g
+            and not self.attn_s
+            and not self.kv16
+            and self.hd <= 128
+            and self.rope != none
             js.push(gpu.Job(
-                p: self.ps["g3_attn_p"],
-                bufs: [self.q2, kc, vc, self.tp, pa],
+                p: self.ps["g3_attn_f"],
+                bufs: [
+                    self.qb,
+                    self.kb,
+                    self.vb,
+                    l.qn,
+                    l.kn,
+                    self.rope else self.inv,
+                    self.tp,
+                    kc,
+                    vc,
+                    self.sc[0],
+                    self.o2,
+                ],
                 consts: [
                     self.nh,
                     self.nkv,
                     self.hd,
                     self.maxn,
                     g3_bits(1.0 / self.hd.to_float().sqrt()),
-                    G3_CH,
-                    self.nch,
+                    g3_bits(self.eps),
                 ],
-                n: nt * self.nkv * self.nch * 256,
+                n: nt * self.nh * 256,
                 tg: 256,
-            ))
-            js.push(gpu.Job(
-                p: self.ps["g3_attn_c"],
-                bufs: [pa, self.o2],
-                consts: [self.hd, self.nch],
-                n: nt * self.nh * 128,
-                tg: 128,
             ))
         else
             js.push(gpu.Job(
-                p: self.ps[(if not self.attn_g then "g3_attn" else if self.kv16 then "g3_attn_gh" else "g3_attn_g")],
-                bufs: [self.q2, kc, vc, self.tp, self.sc[0], self.o2],
+                p: self.ps[(if self.kv16 and self.attn_g then "g3_prep_h" else if self.ps.contains("g3_prep_s") and self.hd % 32 == 0 then "g3_prep_s" else "g3_prep")],
+                bufs: [
+                    self.qb,
+                    self.kb,
+                    self.vb,
+                    l.qn,
+                    l.kn,
+                    self.rope else self.inv,
+                    self.tp,
+                    kc,
+                    vc,
+                    self.q2,
+                ],
                 consts: [
                     self.nh,
                     self.nkv,
                     self.hd,
                     self.maxn,
-                    g3_bits(1.0 / self.hd.to_float().sqrt()),
+                    g3_bits(self.eps),
+                    if self.rope != none then 1 else 0,
                 ],
-                n: nt * (if self.attn_g then self.nkv else self.nh) * 256,
-                tg: 256,
+                n: nt * (self.nh + self.nkv) * self.hd,
+                tg: self.hd,
             ))
+            if self.attn_s and nt <= 2 and not self.kv16 and self.pa != none
+                pa := self.pa else self.o2
+                js.push(gpu.Job(
+                    p: self.ps["g3_attn_p"],
+                    bufs: [self.q2, kc, vc, self.tp, pa],
+                    consts: [
+                        self.nh,
+                        self.nkv,
+                        self.hd,
+                        self.maxn,
+                        g3_bits(1.0 / self.hd.to_float().sqrt()),
+                        G3_CH,
+                        self.nch,
+                    ],
+                    n: nt * self.nkv * self.nch * 256,
+                    tg: 256,
+                ))
+                js.push(gpu.Job(
+                    p: self.ps["g3_attn_c"],
+                    bufs: [pa, self.o2],
+                    consts: [self.hd, self.nch],
+                    n: nt * self.nh * 128,
+                    tg: 128,
+                ))
+            else
+                js.push(gpu.Job(
+                    p: self.ps[(if not self.attn_g then "g3_attn" else if self.kv16 then "g3_attn_gh" else "g3_attn_g")],
+                    bufs: [self.q2, kc, vc, self.tp, self.sc[0], self.o2],
+                    consts: [
+                        self.nh,
+                        self.nkv,
+                        self.hd,
+                        self.maxn,
+                        g3_bits(1.0 / self.hd.to_float().sqrt()),
+                    ],
+                    n: nt * (if self.attn_g then self.nkv else self.nh) * 256,
+                    tg: 256,
+                ))
         js.extend(self.prod_res(l.o, self.o2, nt))
         js.push(self.rms(self.x, l.ln2, self.h, nt))
         if self.fuse(l.gate, nt) and self.fuse(l.up, nt)
@@ -998,6 +1037,135 @@ G3_MSL := """
         float4 acc = float4(0.0f);
         if (part < np) \{
             for (int p = part; p <= pos; p += np) acc += s[p] * vbase[long(p) * long(w4) + long(c4)];
+        }
+        pt[t] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(t) < hd4) \{
+            float4 a = float4(0.0f);
+            for (int i = 0; i < np; i++) a += pt[i * hd4 + int(t)];
+            device float4 *o4 = (device float4 *)(out + long(tt) * long(nh * hd) + long(h * hd));
+            o4[t] = a / tot;
+        }
+    }
+
+    // `g3_prep` and `g3_attn` in one dispatch for a step (each token its own stream; 2 hd <= 256, the rotation from the
+    // table `rope`): a threadgroup of 256 a (token, query head) norms and rotates its query head and its key head's new
+    // key, uses the new key and value from threadgroup memory at its own position, and the first query head of each key
+    // head writes them to the caches (the others read only earlier positions there).
+    kernel void g3_attn_f(device const float *qb [[buffer(0)]], device const float *kb [[buffer(1)]], device const float *vb [[buffer(2)]],
+        device const float *qn [[buffer(3)]], device const float *kn [[buffer(4)]], device const float *rope [[buffer(5)]],
+        device const int *tp [[buffer(6)]], device float *kc [[buffer(7)]], device float *vc [[buffer(8)]],
+        device float *sc [[buffer(9)]], device float *out [[buffer(10)]],
+        constant int &nh [[buffer(11)]], constant int &nkv [[buffer(12)]], constant int &hd [[buffer(13)]], constant int &maxn [[buffer(14)]],
+        constant int &scaleb [[buffer(15)]], constant int &epsb [[buffer(16)]],
+        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
+        threadgroup float sh[256];
+        threadgroup float xq[128];
+        threadgroup float xk[128];
+        threadgroup float4 qs[64];
+        threadgroup float4 kn4[32];
+        threadgroup float4 vn4[32];
+        threadgroup float4 pt[256];
+        int tt = int(gid) / nh;
+        int h = int(gid) % nh;
+        int st = tp[2 * tt];
+        int pos = tp[2 * tt + 1];
+        int rep = nh / nkv;
+        int kh = h / rep;
+        int w4 = nkv * hd / 4;
+        int hd4 = hd / 4;
+        int half_ = hd / 2;
+        float scale = as_type<float>(scaleb);
+        bool isk = int(t) >= hd;
+        bool live = int(t) < 2 * hd;
+        int e = isk ? int(t) - hd : int(t);
+        float v = 0.0f;
+        if (live) v = isk ? kb[long(tt) * long(nkv * hd) + long(kh * hd + e)] : qb[long(tt) * long(nh * hd) + long(h * hd + e)];
+        sh[t] = v * v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = uint(hd) / 2; k > 0; k >>= 1) \{
+            if (live && uint(e) < k) sh[t] += sh[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float r = rsqrt(sh[isk ? hd : 0] / float(hd) + as_type<float>(epsb));
+        if (live) \{
+            if (isk) \{
+                xk[e] = v * r * kn[e];
+            } else \{
+                xq[e] = v * r * qn[e];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float y = 0.0f;
+        if (live) \{
+            int i = e < half_ ? e : e - half_;
+            float cs = rope[long(pos) * long(hd) + long(i)];
+            float sn = rope[long(pos) * long(hd) + long(half_ + i)];
+            if (isk) \{
+                y = e < half_ ? xk[e] * cs - xk[e + half_] * sn : xk[e] * cs + xk[e - half_] * sn;
+            } else \{
+                y = e < half_ ? xq[e] * cs - xq[e + half_] * sn : xq[e] * cs + xq[e - half_] * sn;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sh[t] = y;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device const float4 *kbase = (device const float4 *)(kc + long(st) * long(maxn) * long(nkv * hd) + long(kh * hd));
+        device const float4 *vbase = (device const float4 *)(vc + long(st) * long(maxn) * long(nkv * hd) + long(kh * hd));
+        device float *s = sc + long(gid) * long(maxn);
+        if (int(t) < hd4) \{
+            int b = 4 * int(t);
+            qs[t] = float4(sh[b], sh[b + 1], sh[b + 2], sh[b + 3]);
+            float4 kk = float4(sh[hd + b], sh[hd + b + 1], sh[hd + b + 2], sh[hd + b + 3]);
+            device const float4 *vp = (device const float4 *)(vb + long(tt) * long(nkv * hd) + long(kh * hd));
+            float4 vv = vp[t];
+            kn4[t] = kk;
+            vn4[t] = vv;
+            if (h % rep == 0) \{
+                long at = (long(st) * long(maxn) + long(pos)) * long(nkv * hd) + long(kh * hd);
+                device float4 *kw = (device float4 *)(kc + at);
+                device float4 *vw = (device float4 *)(vc + at);
+                kw[t] = kk;
+                vw[t] = vv;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mx = -INFINITY;
+        for (int p = int(t); p <= pos; p += 256) \{
+            float d = 0.0f;
+            if (p == pos) \{
+                for (int c = 0; c < hd4; c++) d += dot(qs[c], kn4[c]);
+            } else \{
+                device const float4 *k = kbase + long(p) * long(w4);
+                for (int c = 0; c < hd4; c++) d += dot(qs[c], k[c]);
+            }
+            d = d * scale;
+            s[p] = d;
+            mx = max(mx, d);
+        }
+        sh[t] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (t < k) sh[t] = max(sh[t], sh[t + k]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float m = sh[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sum = 0.0f;
+        for (int p = int(t); p <= pos; p += 256) \{ float e = exp(s[p] - m); s[p] = e; sum += e; }
+        sh[t] = sum;
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (t < k) sh[t] += sh[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float tot = sh[0];
+        int np = 256 / hd4;
+        int c4 = int(t) % hd4;
+        int part = int(t) / hd4;
+        float4 acc = float4(0.0f);
+        if (part < np) \{
+            for (int p = part; p <= pos; p += np) acc += s[p] * (p == pos ? vn4[c4] : vbase[long(p) * long(w4) + long(c4)]);
         }
         pt[t] = acc;
         threadgroup_barrier(mem_flags::mem_threadgroup);
