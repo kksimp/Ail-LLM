@@ -2380,8 +2380,8 @@ Against PyTorch `float32` on the CPU (10 s source, 10 s reference) with the same
 resampled to 16 kHz as the converter resamples (`vc_sim.py` loads at 16 kHz with librosa, so the numbers can differ
 in the last digits), through the speaker encoder above, and the cosine of each vector with the reference's, -1..1.
 
-Fine-tuning on one voice (`src/media/seedvc_train.ail`; the engine's `vc_train.py` over the reference's `train.py`,
-the `seedvc train` command still to come) learns only the top 5 transformer layers and the head (the transformer's
+Fine-tuning on one voice (`src/media/seedvc_train.ail`; the engine's `vc_train.py` over the reference's `train.py`)
+learns only the top 5 transformer layers and the head (the transformer's
 final norm and `final_mlp`), with the flow-matching L1 loss outside the prompt, the gradient norm clipped at 10 and
 AdamW (rate 1e-5, betas 0.9 and 0.98, eps 1e-6, weight decay 0.01, the rate times 0.999996 a step). The gradients are
 written by hand for that part (adaptive RMS norms, rotary attention, SwiGLU, the U-shaped skip's merge, the head);
@@ -2391,6 +2391,19 @@ and 517 frames, with and without the condition dropout, the loss agrees to 7 dig
 gradient of the 72 trainable tensors to 124 dB or better, and after each AdamW step no weight is more than 0.001 of
 a step from PyTorch's. One step of a 6 s clip (517 frames) takes 1.5 s forward and 2.0-2.3 s backward on 4 cloud
 cores.
+
+`ail-llm seedvc train WEIGHTS JOB.json` is the whole run (`src/media/seedvc_fit.ail`), with the engine's job file:
+`{"data": DIR, "out": DIR, "steps": 600, "train_layers": 5}` (and `"seed"`). Every `.wav` under `data` of 1 to 30 s
+is a clip (others print the reference's "too short or too long, skipping"); each is read once for its mels, content
+features, pitch and speaker style. Steps go through the clips in a fresh shuffled order each pass, as the reference's
+loader does at batch 1, each with a random prompt (`floor(rand * (frames - 1))` frames, none one time in ten), noise
+at a uniform time and class dropout one time in ten. It prints the reference's `epoch E, step S, loss: L` every 10
+steps (the loss smoothed by 0.99) and `{"event": "trained", "model": ...}` at the end, and writes
+`OUT/ft_model.ail.safetensors`: WEIGHTS with the trained tensors replaced (same header and offsets), which `seedvc
+run` and `convert` take in place of WEIGHTS. The "other voice" copy the reference makes of each clip with OpenVoice
+(`S_alt`, what the model learns to undo) is not in AIL yet: until it is, `S_alt` is the clip's own content and the
+final line says `"alt": false`. `tools/media/seedvc_random.py` writes random checkpoints of every part at the real
+shapes for testing where the real ones are not at hand.
 
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
 a reference's raw `f32` dumps. Attention (diffusion transformer and content encoder) runs

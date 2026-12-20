@@ -1,0 +1,183 @@
+use std.file
+use std.fs
+use std.path
+use std.time
+
+## `ail-llm seedvc train WEIGHTS JOB.json`: teaches the voice converter one voice from a folder of clips, as the
+## music engine's `vc_train.py` runs Seed-VC's `train.py` (batch 1). JOB.json is the engine's:
+## `{"data": dir of .wav, "out": dir, "steps": 600, "train_layers": 5}`.
+##
+## Each clip (1 to 30 s; others are skipped as the reference's loader skips them) is read once at 44.1 kHz and gives
+## its target mels, content features (`S_ori`, 16 kHz), pitch and speaker style. Every step takes the next clip of a
+## shuffled pass and does `train_one_step`: the "other voice" content `S_alt`, the length regulator on both with the
+## clip's pitch, a random prompt (`floor(rand * (T - 1))` frames, none one time in ten) whose frames take `S_ori`'s
+## condition and the target as prompt, flow-matching noise at a uniform time, class dropout one time in ten, then
+## `SvTrainer`'s step. Lines `epoch E, step S, loss: L` (the loss smoothed by 0.99) every 10 steps, as the reference
+## prints them, and at the end `{"event": "trained", "model": ...}`.
+##
+## The result `<out>/ft_model.ail.safetensors` is WEIGHTS with the trained tensors replaced: the same header and
+## offsets, so `seedvc run` and `seedvc convert` take it as they take WEIGHTS.
+
+## One training clip's fixed inputs.
+struct FitClip
+    name str
+    wave List[float]
+    mel List[float]
+    nf int
+    s_ori List[float]
+    ns int
+    f0 List[float]
+    style List[float]
+
+## A small seeded generator (xorshift64*): uniform numbers in [0, 1).
+struct FitRng
+    s u64
+
+fn FitRng.next(mut self) float
+    self.s = self.s ^ (self.s >> 12)
+    self.s = self.s ^ (self.s << 25)
+    self.s = self.s ^ (self.s >> 27)
+    z := self.s.wrapping_mul(2685821657736338717.to_u64())
+    (z >> 11).to_int().to_float() / 9007199254740992.0
+
+fn FitRng.below(mut self, n int) int
+    (self.next() * n.to_float()).to_int().min(n - 1)
+
+## The `.wav` files under `dir` (every depth), sorted.
+fn fit_wavs(dir str) List[str]
+    mut out := List[str]()
+    for f in fs.list_dir(dir) else []
+        p := path.join(dir, f)
+        if (fs.metadata(p) else continue).is_dir
+            out.extend(fit_wavs(p))
+        elif f.to_lower().ends_with(".wav")
+            out.push(p)
+    out.sorted()
+
+## Reads and analyses one clip; none when it is shorter than 1 s or longer than 30 s.
+fn fit_clip(m SvModels, file str) FitClip? ! Fail
+    wave := sv_load(file)?
+    if wave.len() < SV_SR or wave.len() > SV_SR * 30
+        return none
+    w16 := sv_resample(wave, SV_SR, 16000)
+    mel := sv_voc_mel(wave)
+    s := sv_content(m.content, w16)
+    pm := sv_pitch_mel(w16)
+    f0 := sv_decode_f0(m.pitch.salience(pm, pm.len() / 128), pm.len() / 128, 0.03)
+    fb := sv_fbank(w16, 80)
+    FitClip(
+        name: path.base(file),
+        wave: wave,
+        mel: mel,
+        nf: mel.len() / SV_MELS,
+        s_ori: s,
+        ns: s.len() / m.dit.hid,
+        f0: f0,
+        style: m.spk.embed(fb, fb.len() / 80),
+    )
+
+## The "other voice" content of a clip: what `S_alt` is in the reference, the clip's words in another speaker's voice.
+## The tone-color converter that makes that copy is not in AIL yet, so for now this is the clip's own content and the
+## model learns plain reconstruction (`alt` false in the log).
+fn fit_alt(c FitClip) List[float]
+    c.s_ori
+
+pub fn sv_train_cmd(weights str, jobfile str) ! Fail
+    text := fs.read_text(jobfile) else return Fail(msg: "cannot read {jobfile}")
+    j := parse_json(text) else return Fail(msg: "{jobfile} is not JSON")
+    data := j.str("data") else return Fail(msg: "{jobfile}: no data")
+    out := j.str("out") else return Fail(msg: "{jobfile}: no out")
+    steps := (j.num("steps") else 600.0).to_int()
+    keep := (j.num("train_layers") else 5.0).to_int()
+    seed := (j.num("seed") else 0.0).to_int()
+    fs.make_dir(out) else return Fail(msg: "cannot make {out}")
+    t0 := time.mono_ns()
+    m := sv_models(weights)?
+    mut clips := List[FitClip]()
+    for f in fit_wavs(data)
+        if c := fit_clip(m, f)?
+            clips.push(c)
+        else
+            print("Audio {f} is too short or too long, skipping")
+    if clips.is_empty()
+        return Fail(msg: "{data}: no .wav clips of 1 to 30 s")
+    print("\{\"event\": \"clips\", \"count\": {clips.len()}, \"ms\": {time.since_ms(t0)}}")
+    mut tr := sv_trainer(m.wt, keep)
+    mut rng := FitRng(s: (seed * 2 + 1).to_u64() * 2654435761.to_u64() + 88172645463325252.to_u64())
+    hid := m.dit.hid
+    mut ema := 0.0
+    mut it := 0
+    mut epoch := 0
+    while it < steps
+        mut order := [i for i in 0..clips.len()]
+        for i in 0..order.len()
+            k := order.len() - 1 - i
+            r := rng.below(k + 1)
+            sw := order[k]
+            order[k] = order[r]
+            order[r] = sw
+        for ci in order
+            c := clips[ci]
+            nt := c.nf
+            alt := fit_alt(c)
+            alt_cond := m.dit.regulate(alt, alt.len() / hid, nt, c.f0)
+            ori_cond := m.dit.regulate(c.s_ori, c.ns, nt, c.f0)
+            mut pl := (rng.next() * (nt - 1).to_float()).floor().to_int()
+            if rng.next() < 0.1
+                pl = 0
+            mut cond := ori_cond[0..pl * hid]
+            cond.extend(alt_cond[pl * hid..])
+            t := sv_r(rng.next())
+            z := sv_normal(nt * SV_MELS, seed * 1000003 + it)
+            sig := 0.000001
+            mut y := [sv_r((1.0 - (1.0 - sig) * t) * z[i] + t * c.mel[i]) for i in 0..nt * SV_MELS]
+            u := [sv_r(c.mel[i] - (1.0 - sig) * z[i]) for i in 0..nt * SV_MELS]
+            mut prompt := [0.0 for _i in 0..nt * SV_MELS]
+            for i in 0..pl * SV_MELS
+                prompt[i] = c.mel[i]
+                y[i] = 0.0
+            drop := rng.next() < 0.1
+            vel, tape := tr.forward(y, prompt, cond, c.style, t, nt, drop)
+            loss, dout := st_l1(vel, u, nt, pl)
+            grads := tr.back(tape, dout, nt)
+            tr.update(grads, 10.0)
+            ema = if it > 0 then ema * 0.99 + loss * 0.01 else loss
+            if it % 10 == 0
+                print("epoch {epoch}, step {it}, loss: {ema}")
+            it += 1
+            if it >= steps
+                break
+        epoch += 1
+    model := path.join(out, "ft_model.ail.safetensors")
+    fit_write(weights, m.wt, tr, model)?
+    print("\{\"event\": \"trained\", \"model\": \"{model}\", \"alt\": false, \"ms\": {time.since_ms(t0)}}")
+
+## WEIGHTS with the trainer's tensors in place of their originals, written beside `out` then renamed onto it.
+fn fit_write(weights str, wt SvWeights, tr SvTrainer, out str) ! Fail
+    mut at := List[(int, str)]()
+    for n in tr.names
+        info := wt.w.get(n) else return Fail(msg: "{weights}: no {n}")
+        if info.dtype != "F32"
+            return Fail(msg: "{weights}: {n} is {info.dtype}, not F32")
+        at.push((info.off, n))
+    at.sort()
+    tmp := "{out}.part"
+    mut f := file.create(tmp) else err
+        return Fail(msg: "cannot write {tmp}: {err}")
+    mut prev := 0
+    for e in at
+        info := wt.w[e.1]
+        f.write_bytes(wt.d[prev..e.0]) else err
+            return Fail(msg: "cannot write {tmp}: {err}")
+        xs := tr.p[e.1]
+        if xs.len() * 4 != info.nbytes
+            return Fail(msg: "{e.1}: {xs.len()} numbers for {info.nbytes} bytes")
+        f.write_bytes(sv_f32_bytes(xs)) else err
+            return Fail(msg: "cannot write {tmp}: {err}")
+        prev = e.0 + info.nbytes
+    f.write_bytes(wt.d[prev..wt.d.len()]) else err
+        return Fail(msg: "cannot write {tmp}: {err}")
+    f.close() else err
+        return Fail(msg: "cannot write {tmp}: {err}")
+    fs.rename(tmp, out) else err
+        return Fail(msg: "cannot write {out}: {err}")
