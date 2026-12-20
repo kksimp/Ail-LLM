@@ -165,12 +165,32 @@ fn iqk_matvecs_k(d bytes, m QLin, xs0 List[List[float]]) List[List[float]]
     nt := xs0.len()
     if not m.act8 or nt < 2
         return [iqk_matvec(d, m, x) for x in xs0]
+    l := iqk_lanes_of(xs0, m)
+    iqk_run(d, m, l.xt, l.sx, nt)
+
+## Whether every matrix of `ms` is an I-quant in the 8-bit mode packing the input as the first does, more than one of
+## them, for `nt >= 2` tokens (`iqk_matvecs_shared`).
+fn iqk_shared_ok(ms List[QLin], nt int) bool
+    if nt < 2 or ms.len() < 2 or not ms[0].act8 or not iq_kernel(ms[0])
+        return false
+    ms.all(|m| iq_kernel(m) and m.act8 and m.dv == none and iqk_packs_alike(ms[0], m))
+
+## `iqk_matvecs_k` of each of `ms` (`iqk_shared_ok`), the tokens packed and laid in lanes once for all of them.
+fn iqk_matvecs_shared(d bytes, ms List[QLin], xs0 List[List[float]]) List[List[List[float]]]
+    l := iqk_lanes_of(xs0, ms[0])
+    [iqk_run(d, m, l.xt, l.sx, xs0.len()) for m in ms]
+
+## The tokens of a pass packed for an I-quant product in the 8-bit mode: `iqk_lanes` and the scales super-block-major.
+struct IqkLanes
+    xt bytes
+    sx List[float]
+
+## `xs0` packed for `m` (`iqk_pack_one`) and laid as `iqk_run` takes them.
+fn iqk_lanes_of(xs0 List[List[float]], m QLin) IqkLanes
+    nt := xs0.len()
     mq := iqk_as_q8(m)
     ps := [iqk_pack_one(xs0, t, m, mq) par for t in 0..nt]
     nb := m.cols / 256
-    sh := 6
-    step := 1 << sh
-    n := (m.rows + step - 1) / step
     # Each token's 8-bit row and its `sx` read out of the packs once: indexing `ps[t].sx` in the loops copied the pack.
     mut sxf := List[float]()
     sxf.reserve(nt * nb)
@@ -178,33 +198,162 @@ fn iqk_matvecs_k(d bytes, m QLin, xs0 List[List[float]]) List[List[float]]
     for p in ps
         sxf.extend(p.sx)
         xrs.push(p.xr)
-    # Each group's parts (`g` sums a row, the parts in row order), then every token's column read out of them in
-    # place on the pool: the columns are the comprehension's own lists, so nothing is copied again.
-    mut gp := List[List[List[float]]]()
-    mut c0 := 0
-    while c0 < nt
-        g := (nt - c0).min(16)
-        mut all := List[u8]()
-        all.reserve(g * m.cols)
-        for t in c0..c0 + g
-            all.push_bytes(xrs[t])
-        xt := bytes.from_list(all).block_i8(m.cols)
-        mut sx := List[float]()
-        sx.reserve(g * nb)
-        for b in 0..nb
-            for t in c0..c0 + g
-                sx.push(sxf[t * nb + b])
-        gp.push([iqk_call(d, m, xt, sx, i * step, m.rows.min((i + 1) * step)) par for i in 0..n])
-        c0 += g
-    [iqk_col(gp[t / 16], t % 16, (nt - t / 16 * 16).min(16), m.rows, sh, m.bias) par for t in 0..nt]
+    mut sx := List[float]()
+    sx.reserve(nt * nb)
+    for b in 0..nb
+        for t in 0..nt
+            sx.push(sxf[t * nb + b])
+    IqkLanes(xt: iqk_lanes(xrs, m.cols), sx: sx)
 
-## Token `j`'s column of the parts (`g` sums a row, `1 << sh` rows a part as `iqk_matvecs_k` splits them), plus
-## `bias` when it is set; the parts read in place by index, in one comprehension.
-fn iqk_col(parts List[List[float]], j int, g int, rows int, sh int, bias List[float]) List[float]
-    lo := (1 << sh) - 1
+## The 8-bit rows `xrs` (`cols` each) in runs of 16 tokens, each run `block_i8` of its tokens, end to end: each run on
+## its own task, joined in order.
+fn iqk_lanes(xrs List[bytes], cols int) bytes
+    nt := xrs.len()
+    runs := [iqk_lanes_run(xrs, c * 16, (nt - c * 16).min(16), cols) par for c in 0..(nt + 15) / 16]
+    iqk_join(runs, (nt + 16) * cols)
+
+## Tokens `t0` to `t0 + g - 1` of `iqk_lanes` in `block_i8` lanes.
+fn iqk_lanes_run(xrs List[bytes], t0 int, g int, cols int) bytes
+    mut run := List[u8]()
+    run.reserve(g * cols)
+    for t in t0..t0 + g
+        run.push_bytes(xrs[t])
+    bytes.from_list(run).block_i8(cols)
+
+## `runs` end to end (`room` bytes reserved).
+fn iqk_join(runs List[bytes], room int) bytes
+    mut all := List[u8]()
+    all.reserve(room)
+    for r in runs
+        all.push_bytes(r)
+    bytes.from_list(all)
+
+## `m` against the `nt` tokens of `iqk_lanes` `xt` and their scales `sx` (super-block-major), each token's rows plus the
+## bias. All the pass's tokens in one call a part, in runs of 16, so AIL makes each super-block of a part's rows once
+## for the pass, not once a sixteen (type.bytes.73 and .74). Each part turned token-major on its own task, then every
+## token's column copied out of the parts in runs on the pool (a gather by index read one sum a cache line and cost 11%
+## of a prompt).
+fn iqk_run(d bytes, m QLin, xt bytes, sx List[float], nt int) List[List[float]]
+    sh := 6
+    step := 1 << sh
+    n := (m.rows + step - 1) / step
+    parts := [
+        iqk_part_t(iqk_call(d, m, xt, sx, i * step, m.rows.min((i + 1) * step)), nt) par
+        for i in 0..n
+    ]
+    [iqk_colt(parts, t, m.rows, sh, m.bias) par for t in 0..nt]
+
+## Whether `l`'s gated SiLU MLP runs as one I-quant pass (`iqk_mlp`): gate, up and down on the I-quant kernels in the
+## 8-bit mode, read as they are (no `llama_in`), gate and up packed alike with no bias, `AIL_LLM_IQ_MLP` not `0`.
+fn iqk_mlp_ok(l Layer, nt int) bool
+    g := l.gate
+    u := l.up
+    w := l.down
+    nt >= 2
+        and g.act8
+        and w.act8
+        and iq_kernel(g)
+        and iq_kernel(u)
+        and iq_kernel(w)
+        and not g.llr
+        and not w.llr
+        and not g.accel
+        and not u.accel
+        and not w.accel
+        and g.dv == none
+        and u.dv == none
+        and w.dv == none
+        and g.bias.is_empty()
+        and u.bias.is_empty()
+        and iqk_packs_alike(g, u)
+        and g.rows == u.rows
+        and g.rows % 256 == 0
+        and w.cols == g.rows
+        and (env.get("AIL_LLM_IQ_MLP") else "") != "0"
+
+## A super-block of 256 features of `iqk_mlp` for every token: their 8-bit rows end to end and a scale each.
+struct IqkChunk
+    xr bytes
+    sx List[float]
+
+## `l`'s gated SiLU MLP for the tokens `h2`, each token's numbers `mlp_split`'s: the inputs packed once for gate and up;
+## a task takes 256 rows of each against every token, their SwiGLU (`swiglu_part`'s expression) and each token's
+## packing of those 256 features for down (`gpack`, one scale a group of 256, so a group's bytes are those of the whole
+## row's packing), while they are in its cache. Down's inputs are the chunks' bytes side by side; only down's rows are
+## turned token-major and copied out.
+fn iqk_mlp(d bytes, l Layer, h2 List[List[float]], f32 bool) List[List[float]]
+    nt := h2.len()
+    g := l.gate
+    xl := iqk_lanes_of(h2, g)
+    xt := xl.xt
+    sx := xl.sx
+    nf := g.rows
+    dq := iqk_as_q8(l.down)
+    cs := [iqk_mlp_chunk(d, g, l.up, dq, xt, sx, nt, c * 256, f32) par for c in 0..nf / 256]
+    mut dsx := List[float]()
+    dsx.reserve(nt * cs.len())
+    for c in cs
+        dsx.extend(c.sx)
+    iqk_run(d, l.down, iqk_mlp_lanes(cs, nt, nf), dsx, nt)
+
+## `iqk_lanes` of down's inputs, each token's row the chunks' 256 bytes of it side by side, made from the chunks: each
+## run of 16 tokens on its own task (one thread making them all was ~2% of a 4-thread IQ prompt), joined in order.
+fn iqk_mlp_lanes(cs List[IqkChunk], nt int, nf int) bytes
+    runs := [iqk_mlp_run(cs, c * 16, (nt - c * 16).min(16), nf) par for c in 0..(nt + 15) / 16]
+    iqk_join(runs, (nt + 16) * nf)
+
+## Tokens `t0` to `t0 + g - 1` of `iqk_mlp_lanes` in `block_i8` lanes.
+fn iqk_mlp_run(cs List[IqkChunk], t0 int, g int, nf int) bytes
+    mut run := List[u8]()
+    run.reserve(g * nf)
+    for t in t0..t0 + g
+        for c in cs
+            run.push_bytes(c.xr[t * 256..t * 256 + 256])
+    bytes.from_list(run).block_i8(nf)
+
+## Rows `r0` to `r0 + 255` of gate `g` and up `u` against the tokens `xt`, `sx`, their SwiGLU, and each token's 256
+## features packed for down (`dq`).
+fn iqk_mlp_chunk(
+    d bytes,
+    g QLin,
+    u QLin,
+    dq QLin,
+    xt bytes,
+    sx List[float],
+    nt int,
+    r0 int,
+    f32 bool,
+) IqkChunk
+    yg := iqk_call(d, g, xt, sx, r0, r0 + 256)
+    yu := iqk_call(d, u, xt, sx, r0, r0 + 256)
+    # SwiGLU over the chunk as it is (one comprehension, `exp` on vector lanes), then turned token-major and packed in
+    # one call: a group of 256 is a token's features, packed as alone.
+    p := gpack(iqk_part_t(swiglu_part(yg, yu, 0, yg.len(), f32), nt), dq)
+    IqkChunk(xr: p.xr, sx: p.sx)
+
+## A part's sums turned token-major (`g` sums a row in, each token's rows end to end out) on the task that made them,
+## while they are in its cache, so the columns read each part's rows of a token in one run.
+fn iqk_part_t(ys List[float], g int) List[float]
+    pr := ys.len() / g
+    # A loop of pushes: the comprehension took twice as long.
+    mut o := List[float]()
+    o.reserve(ys.len())
+    for j in 0..g
+        for r in 0..pr
+            o.push(ys[r * g + j])
+    o
+
+## Token `j`'s column of token-major parts (`1 << sh` rows a part), plus `bias` when it is set.
+fn iqk_colt(parts List[List[float]], j int, rows int, sh int, bias List[float]) List[float]
+    pr := 1 << sh
+    mut out := List[float]()
+    out.reserve(rows)
+    for p in 0..parts.len()
+        n := (rows - p * pr).min(pr)
+        out.extend(parts[p][j * n..j * n + n])
     if bias.is_empty()
-        return [parts[r.shr(sh)][r.bit_and(lo) * g + j] for r in 0..rows]
-    [parts[r.shr(sh)][r.bit_and(lo) * g + j] + bias[r] for r in 0..rows]
+        return out
+    [out[r] + bias[r] for r in 0..rows]
 
 @test fn iq_kernels_match_the_rows()
     # One row of each I-quant format from the test blocks, against inputs of
