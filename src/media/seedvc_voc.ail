@@ -23,8 +23,9 @@ struct SvAct
     bit32 List[f32]
 
 struct SvConv
+    # The weights as `SvWeights.conv_taps` gives them, for one product a tap; empty where `sv_conv_gathered`.
     m SvMat
-    # The same weights as `SvWeights.conv` gives them, for the gathered path of few input channels.
+    # The weights as `SvWeights.conv` gives them, for the gathered path; empty where not read (`sv_conv_w`, `sv_conv_v`).
     g SvMat
     bias List[float]
     # The bias (zeros when there is none) tiled to `sv_tile_rows` rows.
@@ -73,10 +74,31 @@ fn sv_act(wt SvWeights, p str) SvAct
 fn sv_conv_w(wt SvWeights, p str) SvConv
     sh := wt.shape("{p}.weight")
     b := if wt.has("{p}.bias") then wt.vec("{p}.bias") else List[float]()
+    # Only the layout `sv_conv_run` reads: both took the vocoder's weights twice over (about 465 MB more).
+    no_w := SvMat(d: bytes.from_list(List[u8]()), off: 0, rows: 0, cols: 0, k: 0)
+    m := if sv_conv_gathered(sh[1]) then no_w else wt.conv_taps("{p}.weight")
+    g := if sv_conv_gathered(sh[1]) then wt.conv("{p}.weight") else no_w
+    SvConv(m: m, g: g, bias: b, bt: List[float](), ci: sh[1], co: sh[0], kk: sh[2], wl: List[float]())
+
+## A vocoder convolution for `SvVoc.run_many` (`seedvc_vocb.ail`): the weights as the product's rows (`wl`) where
+## `sv_vswap` picks them, else gathered (`g`), and the bias tiled; `SV_VOC_OLD=1` keeps `sv_conv_w`'s layout instead.
+fn sv_conv_v(wt SvWeights, p str) SvConv
+    if (env.get("SV_VOC_OLD") else "") == "1"
+        return sv_conv_w(wt, p)
+    sh := wt.shape("{p}.weight")
+    b := if wt.has("{p}.bias") then wt.vec("{p}.bias") else List[float]()
     bz := if b.is_empty() then [0.0 for _i in 0..sh[0]] else b
-    g := wt.conv("{p}.weight")
-    wl := if sv_vswap(sh[1], sh[0], sh[2]) then sv_wl(g, sh[0], sh[1], sh[2]) else List[float]()
-    SvConv(m: wt.conv_taps("{p}.weight"), g: g, bias: b, bt: sv_tile(bz, sv_tile_rows(sh[0])), ci: sh[1], co: sh[0], kk: sh[2], wl: wl)
+    no_w := SvMat(d: bytes.from_list(List[u8]()), off: 0, rows: 0, cols: 0, k: 0)
+    swap := sv_vswap(sh[1], sh[0], sh[2])
+    gw := wt.conv("{p}.weight")
+    wl := if swap then sv_wl(gw, sh[0], sh[1], sh[2]) else List[float]()
+    SvConv(m: no_w, g: if swap then no_w else gw, bias: b, bt: sv_tile(bz, sv_tile_rows(sh[0])), ci: sh[1], co: sh[0], kk: sh[2], wl: wl)
+
+## Whether a convolution of `ci` input channels runs as one product over the gathered taps (`SvConv.g`) rather than
+## one product a tap (`SvConv.m`): up to 384 input channels the gathered product is faster (768: 61 against 71
+## GMAC/s; 384: 61 against 49; `seedvc profconv`).
+fn sv_conv_gathered(ci int) bool
+    ci < 512
 
 ## The weights `g` (`co` rows `[tap][in]`) as `co` rows of `kk` taps of `sv_vpitch(ci, kk)` numbers, each tap's
 ## channels past `ci` zero (so a row is a whole number of 16s, the kernel's fast rows).
@@ -115,8 +137,7 @@ fn sv_convt_w(wt SvWeights, name str) SvMat
     co := sh[1]
     k := sh[2]
     u := k / 2
-    xs := wt.vec(name)
-    sv_pack(xs, u * co, 2 * ci, |rr, c| if c < ci then (c * co + rr % co) * k + rr / co else ((c - ci) * co + rr % co) * k + rr / co + u)
+    wt.pack(name, u * co, 2 * ci, |rr, c| if c < ci then (c * co + rr % co) * k + rr / co else ((c - ci) * co + rr % co) * k + rr / co + u)
 
 pub fn sv_voc(wt SvWeights) SvVoc
     mut ups := List[SvMat]()
@@ -149,8 +170,8 @@ pub fn sv_voc(wt SvWeights) SvVoc
         mut j := 0
         while wt.has("{p}.convs1.{j}.weight")
             d.push(2 * j + 1)
-            x1.push(sv_conv_w(wt, "{p}.convs1.{j}"))
-            x2.push(sv_conv_w(wt, "{p}.convs2.{j}"))
+            x1.push(sv_conv_v(wt, "{p}.convs1.{j}"))
+            x2.push(sv_conv_v(wt, "{p}.convs2.{j}"))
             y1.push(sv_act(wt, "{p}.activations.{2 * j}"))
             y2.push(sv_act(wt, "{p}.activations.{2 * j + 1}"))
             j += 1
@@ -160,7 +181,7 @@ pub fn sv_voc(wt SvWeights) SvVoc
         a1.push(y1)
         a2.push(y2)
     SvVoc(
-        pre: sv_conv_w(wt, "voc.conv_pre"),
+        pre: sv_conv_v(wt, "voc.conv_pre"),
         ups: ups,
         ubias: ub,
         rates: rates,
@@ -172,13 +193,11 @@ pub fn sv_voc(wt SvWeights) SvVoc
         a1: a1,
         a2: a2,
         post_act: sv_act(wt, "voc.activation_post"),
-        post: sv_conv_w(wt, "voc.conv_post"),
+        post: sv_conv_v(wt, "voc.conv_post"),
     )
 
 fn sv_conv_run(c SvConv, xs List[float], nt int, dil int) List[float]
-    # Up to 384 input channels, one product over the gathered taps beats one product a tap (768: 61 against 71
-    # GMAC/s; 384: 61 against 49; `seedvc profconv`).
-    if c.ci < 512
+    if sv_conv_gathered(c.ci)
         return sv_conv1d(c.g, c.bias, xs, nt, c.ci, c.kk, dil, (c.kk * dil - dil) / 2)
     sv_convk(c.m, c.bias, xs, nt, c.ci, c.co, c.kk, dil, (c.kk * dil - dil) / 2)
 
