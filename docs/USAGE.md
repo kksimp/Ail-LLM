@@ -2402,6 +2402,40 @@ Speed on 4 x86-64 cores (AVX-512), three clips: the whole run 2.3-2.5 s, PyTorch
 (1.3 s limited to AVX2); the audio side 1.2 s, PyTorch 0.49-0.64 s (0.62-0.76 s with AVX2),
 where the gap is the thin products of the first stages (128 and 256 inputs a token). Peak
 memory 0.97 GB, PyTorch 1.25 GB.
+## Word alignment (`fa-serve`)
+
+`fa-serve` is the music engine's fine word aligner (`engine/fa.py`; `src/media/w2v.ail`,
+`src/media/w2v_align.ail`): wav2vec2 base fine-tuned on 960 h of LibriSpeech for English
+letters, torchaudio's `WAV2VEC2_ASR_BASE_960H` (MIT). Its weights are the same numbers as
+[facebook/wav2vec2-base-960h](https://huggingface.co/facebook/wav2vec2-base-960h)'s
+`model.safetensors`, read in place (360 MB of singles, no conversion); torchaudio's head
+keeps rows 0 and 4-31 of that file's 32 (the blank, `|`, 26 letters and `'`).
+
+```sh
+./run.sh fa-serve model.safetensors vocals.wav
+```
+
+It reads the vocal as `fa.load_vocals` does (channels averaged, torchaudio's resample to
+16 kHz) and prints `{"ready": true, "total": SECONDS}`. Each line on standard input,
+`{"ws": S, "we": E, "words": ["LETTERS", ...]}`, is answered with
+`{"placed": [[k, start, end, ctc], ...]}`: the window's audio through the model, the CTC
+forced alignment of the words' letters joined by `|` (torchaudio's `forced_align`, a
+Viterbi pass kept in singles with its tie order), the letter spans (`merge_tokens`), and
+for each word its first letter's start, its last letter's end and the mean probability of
+its letters, rounded to 3 places as Python rounds. Lyric Studio runs it for `studio words`.
+
+Checked against torchaudio on the engine's test take (195 s, 62 line windows, 752 words;
+`tools/w2v/ref.py` writes the reference, then `fa-serve MODEL VOCALS --check REF.jsonl`
+compares): every start and end the same, 749 of the 752 ctc values the same and 3 off by
+0.001 (the model's sums in another order). Through Lyric Studio's whole fine
+pass (`studio words fine`, 806 words with ad-libs) every time matches `fa.py` and 3 ctc
+values differ in the third place. The convolutions, products and attention run in single
+precision (`std.audio.conv`, `scores32_f32`), norms, softmax and GELU in double.
+
+Speed on 4 x86-64 cores: 46-52 s for the 62 windows, PyTorch 17 s (the convolutions and the
+products are the gap); peak memory 0.88 GB, PyTorch
+0.92 GB. `AIL_W2V_PROF=1` times each stage.
+
 ## The music VAE (`ace vae`)
 
 `ace vae decode` turns the music model's latents (64 numbers a frame, 25 frames a second) into
