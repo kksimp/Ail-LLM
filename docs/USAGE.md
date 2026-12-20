@@ -1668,6 +1668,11 @@ at a time, rather than as copies of all 1,500 tokens on one thread (the same num
 `AIL_LLM_WHISPER_FLAT=1` keeps the earlier form). A decode pass of a few tokens splits each
 product's rows evenly over the threads, two parts a thread (`AIL_LLM_WHISPER_DPARTS` a
 thread), and runs the self-attention's heads as tasks of their own over the cache as it is.
+On a machine with two threads a core, the encoder (and the cross keys and values) runs on every
+logical core and the decoder goes back to one thread a core; each thread's heads block for the
+products is then half the second level of the cache over the threads of a core (`AIL_S32_HEADS`,
+when not set: 128 KiB on Zen 3). On a 5900X a window encoded in 4.06-4.12 s instead of 4.78-4.91,
+the same numbers. `AIL_LLM_WHISPER_SMT=0` (or `AIL_THREADS`) keeps one pool for both.
 `AIL_LLM_WHISPER_READ=1` reads the weights into memory instead of mapping the file (slower
 to load; a test of whether mapped pages slow the decoder's streaming of the weights).
 
