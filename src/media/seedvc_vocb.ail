@@ -58,10 +58,13 @@ fn sv_rows_clamped(ps List[List[float]], tk int, n int, c int, lo int, hi int) L
 ## input rows `lo - 6` to `hi + 5` (edge rows repeated), the even and odd upsampled rows `lo - 3` to `hi + 2` through
 ## the snake, then the low-pass at every second sample.
 fn sv_act_rows(f SvAct, ps List[List[float]], tk int, n int, c int, lo int, hi int) List[float]
+    sv_act_xp(f, sv_rows_clamped(ps, tk, n, c, lo - 6, hi + 6), n, c, lo, hi)
+
+## `sv_act_rows` from `xp`, the input rows `lo - 6` to `hi + 5` (edge rows repeated).
+fn sv_act_xp(f SvAct, xp List[float], n int, c int, lo int, hi int) List[float]
     s0 := lo - 3
     ns := hi - lo + 6
     # xp row k is input row s0 - 3 + k.
-    xp := sv_rows_clamped(ps, tk, n, c, s0 - 3, hi + 6)
     fu := f.fu
     e0 := 2.0 * fu[1]
     e1 := 2.0 * fu[3]
@@ -172,8 +175,96 @@ fn sv_vtask(cv SvConv, f SvAct, act bool, x SvSeg, s int, i int, tk int, dil int
     lo := (a - h).max(0)
     hi := (b + h).min(n)
     z := if act then sv_act_rows(f, x.p[s], x.tk, n, ci, lo, hi) else sv_rows_clamped(x.p[s], x.tk, n, ci, lo, hi)
-    sc := if cv.co >= 16 then sv_vn_conv(cv, z, ci, a, b, lo, hi, dil) else sv_vprod(cv, sv_vgather(cv, z, ci, a, b, lo, hi, dil), b - a)
+    # Sixteen output channels or more: AIL's register-blocked product, taps read in place (`seedvc_vocn.ail`).
+    if cv.co >= 16
+        return sv_vend(cv, sv_vn_conv(cv, z, ci, a, b, lo, hi, dil), s, i, b - a, mode, res, acc, scale)
+    if not cv.wl.is_empty()
+        return sv_vend(cv, sv_vprod_sw(cv, z, ci, a, b, lo, hi, dil), s, i, b - a, mode, res, acc, scale)
+    g := sv_vgather(cv, z, ci, a, b, lo, hi, dil)
+    sc := sv_vprod(cv, g, b - a)
     sv_vend(cv, sc, s, i, b - a, mode, res, acc, scale)
+
+## The products of output tokens `a` to `b - 1` (`[t][o]`) with the weights as the rows (`cv.wl`, `scores32_f32`'s
+## heads) and the activation `z` (tokens `lo` to `hi - 1`, zeros outside) as its columns: rounded to singles, each
+## token's taps are `kk` consecutive rows of a row-major copy, read in place (no gathered taps). Dilation `d` above 1
+## splits the tokens into `d` phases (rows `a + r - h + d q`), each a run of consecutive rows. The products come out
+## `[o][t]` and are turned to `[t][o]`.
+fn sv_vprod_sw(cv SvConv, z List[float], ci int, a int, b int, lo int, hi int, dil int) List[float]
+    kk := cv.kk
+    co := cv.co
+    h := dil * (kk - 1) / 2
+    cp := sv_vpitch(ci, kk)
+    z32 := if cp == ci then sv_singles(z) else sv_singles_pad(z, ci, cp)
+    zr := sv_zeros32(cp)
+    mut outs := List[List[float]]()
+    mut cnts := List[int]()
+    for r in 0..dil.min(b - a)
+        cnt := (b - a - r + dil - 1) / dil
+        # Pushed straight from the call: a bound local would be copied (kksimp/ail#2847).
+        outs.push(sv_vphase(cv, z32, zr, cp, a + r - h, dil, cnt, lo, hi))
+        cnts.push(cnt)
+    mut y := List[float]()
+    y.reserve((b - a) * co)
+    for t in 0..b - a
+        r := t % dil
+        y.extend(sv_vcol(outs[r], t / dil, cnts[r], co))
+    y
+
+## The `[o][t]` products of `cnt` tokens whose taps are `kk` consecutive rows from row `r0` at a stride of `dil`
+## (rows `r0 + dil q` of `z32`, which holds rows `lo` to `hi - 1`; zeros outside).
+fn sv_vphase(cv SvConv, z32 List[f32], zr List[f32], ci int, r0 int, dil int, cnt int, lo int, hi int) List[float]
+    kk := cv.kk
+    mut zf := List[f32]()
+    zf.reserve((cnt + kk - 1) * ci)
+    nr := cnt + kk - 1
+    mut q := 0
+    while q < nr
+        row := r0 + dil * q
+        if row < lo or row >= hi
+            zf.extend(zr)
+            q += 1
+        elif dil == 1
+            # A run of rows in range in one slice.
+            e := (hi - r0).min(nr)
+            zf.extend(z32[(row - lo) * ci..(r0 + e - lo) * ci])
+            q = e
+        else
+            o := (row - lo) * ci
+            zf.extend(z32[o..o + ci])
+            q += 1
+    mut zb := List[u8]()
+    zb.reserve(4 * zf.len())
+    zb.push_f32s_le(zf)
+    mut sc := List[float]()
+    sc.reserve(cv.co * cnt)
+    sc.scores32_f32(cv.wl, 0, cv.co, bytes.from_list(zb), 0, 4 * ci, kk * ci, cnt, 1.0)
+    sc
+
+## Column `m` of a `[o][t]` product of `cnt` tokens: its `co` numbers.
+fn sv_vcol(sc List[float], m int, cnt int, co int) List[float]
+    [sc[j * cnt + m] for j in 0..co]
+
+## `z` rounded to singles.
+fn sv_singles(z List[float]) List[f32]
+    [z[i].to_f32() for i in 0..z.len()]
+
+## Rows of `ci` numbers of `z` rounded to singles, each padded with zeros to `cp`.
+fn sv_singles_pad(z List[float], ci int, cp int) List[f32]
+    zp := sv_zeros32(cp - ci)
+    mut out := List[f32]()
+    out.reserve(z.len() / ci * cp)
+    for r in 0..z.len() / ci
+        out.extend(sv_singles_at(z, r * ci, ci))
+        out.extend(zp)
+    out
+
+## `m` numbers of `z` from `o` rounded to singles.
+fn sv_singles_at(z List[float], o int, m int) List[f32]
+    [z[o + i].to_f32() for i in 0..m]
+
+## `m` single zeros.
+fn sv_zeros32(m int) List[f32]
+    [0.0.to_f32() for _i in 0..m]
 
 ## The taps of output tokens `a` to `b - 1` from the activation `z` of tokens `lo` to `hi - 1` (zeros outside).
 fn sv_vgather(cv SvConv, z List[float], ci int, a int, b int, lo int, hi int, dil int) List[float]
@@ -207,7 +298,12 @@ fn sv_vprod(cv SvConv, g List[float], nt int) List[float]
     m := cv.g
     mut sc := List[float]()
     sc.reserve(nt * cv.co)
-    sc.scores32_f32(g, 0, nt, m.d, m.off, 4 * m.cols, m.cols, cv.co, 1.0)
+    # At most 1,024 tokens a call (`scores32_f32`'s heads); each call appends its tokens' rows.
+    mut h0 := 0
+    while h0 < nt
+        hn := (nt - h0).min(1024)
+        sc.scores32_f32(g, h0 * m.cols, hn, m.d, m.off, 4 * m.cols, m.cols, cv.co, 1.0)
+        h0 += hn
     sc
 
 ## The products `sc` of part `i` of segment `s` (`nt` tokens) ended by `mode`.
@@ -387,6 +483,148 @@ fn sv_vnone() SvSeg
     SvSeg(p: List[List[List[float]]](), ns: List[int](), c: 0, tk: 1)
 
 ## Every segment `mels[s]` (`nfs[s]` frames of mels) to `nfs[s] * 512` samples, as `SvVoc.run` makes each.
+## A stage's residual blocks by tiles (`sv_tstage_on`): each task takes `tt` output tokens of one segment through
+## every block, from the input rows it needs (`SvVoc.tile`), so a tile's activations stay in the cache instead of
+## going through memory between steps. Every output is computed as `SvVoc.block` computes it (same bits).
+fn SvVoc.tblocks(self, st int, x SvSeg, tt int) SvSeg
+    mut ts := List[int]()
+    mut ti := List[int]()
+    for s in 0..x.ns.len()
+        for i in 0..(x.ns[s] + tt - 1) / tt
+            ts.push(s)
+            ti.push(i)
+    hx := self.thalo(st)
+    mut parts := [self.tile(st, x, ts[j], ti[j] * tt, x.ns[ts[j]].min(ti[j] * tt + tt), hx) par for j in 0..ts.len()]
+    sv_seg_of(mut parts, ts, x.ns, x.c, tt)
+
+## Input rows a stage's blocks read either side of an output row: per dilation, the convolutions' reach plus the
+## activations' six rows, summed, the most of any block.
+fn SvVoc.thalo(self, st int) int
+    nb := kernels.len() / ups.len()
+    mut hx := 0
+    for bi in 0..nb
+        k := st * nb + bi
+        kk := kernels[k]
+        mut h := 0
+        for d in dils[k]
+            h += d * (kk - 1) / 2 + 6 + (kk - 1) / 2 + 6
+        hx = hx.max(h)
+    hx
+
+## Output rows `a` to `b - 1` of stage `st`'s blocks over segment `s` of `x` (`hx` from `thalo`).
+fn SvVoc.tile(self, st int, x SvSeg, s int, a int, b int, hx int) List[float]
+    n := x.ns[s]
+    c := x.c
+    nb := kernels.len() / ups.len()
+    sc := 1.0 / nb.to_float()
+    xlo := (a - hx).max(0)
+    xs := sv_rows_clamped(x.p[s], x.tk, n, c, xlo, (b + hx).min(n))
+    mut acc := List[float]()
+    for bi in 0..nb
+        k := st * nb + bi
+        kk := kernels[k]
+        nd := dils[k].len()
+        # rem[j]: the rows the dilations after j still read either side.
+        mut rem := [0 for _j in 0..nd]
+        mut j := nd - 1
+        while j > 0
+            rem[j - 1] = rem[j] + dils[k][j] * (kk - 1) / 2 + 6 + (kk - 1) / 2 + 6
+            j -= 1
+        mut r := List[float]()
+        mut rlo := xlo
+        for jj in 0..nd
+            d := dils[k][jj]
+            h2 := (kk - 1) / 2 + 6
+            tlo := (a - rem[jj] - h2).max(0)
+            thi := (b + rem[jj] + h2).min(n)
+            t := if jj == 0 then sv_tconv(c1[k][jj], a1[k][jj], xs, xlo, n, c, tlo, thi, d, 0, sv_vnil(), 0, sv_vnil(), 0, 1.0) else sv_tconv(c1[k][jj], a1[k][jj], r, rlo, n, c, tlo, thi, d, 0, sv_vnil(), 0, sv_vnil(), 0, 1.0)
+            olo := (a - rem[jj]).max(0)
+            ohi := (b + rem[jj]).min(n)
+            mode := if jj < nd - 1 then 1 elif nb == 1 then 4 elif bi == 0 then 1 elif bi == nb - 1 then 3 else 2
+            # The residual is the dilation's input: `xs` for the first, `r` after.
+            r = if jj == 0 then sv_tconv(c2[k][jj], a2[k][jj], t, tlo, n, c, olo, ohi, 1, mode, xs, (olo - xlo) * c, acc, 0, sc) else sv_tconv(c2[k][jj], a2[k][jj], t, tlo, n, c, olo, ohi, 1, mode, r, (olo - rlo) * c, acc, 0, sc)
+            rlo = olo
+        acc = r
+    acc
+
+## No rows.
+fn sv_vnil() List[float]
+    List[float]()
+
+## Output rows `olo` to `ohi - 1` of convolution `cv` (dilation `dil`) over the activation `f` of `src` (rows from
+## `slo`, edge rows repeated outside `0..n`), ended by `mode` with the residual `rs` and the average `ac` read from
+## element `ro` and `ao` (`sv_vend`'s modes).
+fn sv_tconv(cv SvConv, f SvAct, src List[float], slo int, n int, c int, olo int, ohi int, dil int, mode int, rs List[float], ro int, ac List[float], ao int, scale float) List[float]
+    h := dil * (cv.kk - 1) / 2
+    lo := (olo - h).max(0)
+    hi := (ohi + h).min(n)
+    z := sv_act_xp(f, sv_rows_off(src, slo, n, c, lo - 6, hi + 6), n, c, lo, hi)
+    sc := if cv.wl.is_empty() then sv_vprod(cv, sv_vgather(cv, z, c, olo, ohi, lo, hi, dil), ohi - olo) else sv_vprod_sw(cv, z, c, olo, ohi, lo, hi, dil)
+    sv_vend_rows(cv, sc, ohi - olo, mode, rs, ro, ac, ao, scale)
+
+## Rows `lo` to `hi - 1` of `v`, which holds rows `off` on of a segment of `n` rows of `c` numbers; rows outside `0..n`
+## are the nearest edge row (which `v` must hold).
+fn sv_rows_off(v List[float], off int, n int, c int, lo int, hi int) List[float]
+    mut out := List[float]()
+    out.reserve((hi - lo) * c)
+    mut r := lo
+    while r < hi
+        if r < 0 or r >= n
+            o := (r.max(0).min(n - 1) - off) * c
+            out.extend(v[o..o + c])
+            r += 1
+        else
+            e := hi.min(n)
+            out.extend(v[(r - off) * c..(e - off) * c])
+            r = e
+    out
+
+## `sv_vend` with the residual and average as rows read from elements `ro` and `ao`.
+fn sv_vend_rows(cv SvConv, sc List[float], nt int, mode int, rs List[float], ro int, ac List[float], ao int, scale float) List[float]
+    co := cv.co
+    bt := cv.bt
+    rt := bt.len() / co
+    mut y := List[float]()
+    y.reserve(nt * co)
+    mut k := 0
+    while k < nt
+        nn := (nt - k).min(rt) * co
+        o := k * co
+        if mode == 0
+            y.extend(sv_end0(sc, o, bt, nn))
+        elif mode == 1
+            y.extend(sv_end1o(sc, o, bt, rs, ro + o, nn))
+        elif mode == 2
+            y.extend(sv_end2o(sc, o, bt, rs, ro + o, ac, ao + o, nn))
+        elif mode == 3
+            y.extend(sv_end3o(sc, o, bt, rs, ro + o, ac, ao + o, scale, nn))
+        else
+            y.extend(sv_end4o(sc, o, bt, rs, ro + o, scale, nn))
+        k += rt
+    y
+
+fn sv_end1o(sc List[float], o int, bt List[float], rs List[float], q int, nn int) List[float]
+    [sv_r(sc[o + j] + bt[j]) + rs[q + j] for j in 0..nn]
+
+fn sv_end2o(sc List[float], o int, bt List[float], rs List[float], q int, ac List[float], p int, nn int) List[float]
+    [ac[p + j] + (sv_r(sc[o + j] + bt[j]) + rs[q + j]) for j in 0..nn]
+
+fn sv_end3o(sc List[float], o int, bt List[float], rs List[float], q int, ac List[float], p int, k float, nn int) List[float]
+    [sv_r((ac[p + j] + (sv_r(sc[o + j] + bt[j]) + rs[q + j])) * k) for j in 0..nn]
+
+fn sv_end4o(sc List[float], o int, bt List[float], rs List[float], q int, k float, nn int) List[float]
+    [sv_r((sv_r(sc[o + j] + bt[j]) + rs[q + j]) * k) for j in 0..nn]
+
+## Whether stage blocks of `c` channels run by tiles, and the tile's tokens: `SV_TT` numbers a tile (default 0: off;
+## 4 cores ran 24,576 2x slower, the halos computed again) over `c`, at least 256 tokens, for `c` up to `SV_TC`
+## (default 192).
+fn sv_ttokens(c int) int
+    per := (env.get("SV_TT") else "0").to_int() else 0
+    cmax := (env.get("SV_TC") else "192").to_int() else 192
+    if per <= 0 or c > cmax
+        return 0
+    (per / c).max(256)
+
 pub fn SvVoc.run_many(self, mels List[List[float]], nfs List[int]) List[List[float]]
     prof := (env.get("SV_PROF") else "") == "1"
     mut mp := List[List[List[float]]]()
@@ -404,10 +642,14 @@ pub fn SvVoc.run_many(self, mels List[List[float]], nfs List[int]) List[List[flo
         x = sv_vup(ups[i], ubias[i], x, chans[i], rates[i])
         tu := time.mono_ns() - t0
         t0 = time.mono_ns()
-        mut acc := self.block(i * nb, x, nos, if nb == 1 then 4 else 1)
-        for b in 1..nb
-            acc = self.block(i * nb + b, x, acc, if b == nb - 1 then 3 else 2)
-        x = acc
+        tt := sv_ttokens(chans[i])
+        if tt > 0
+            x = self.tblocks(i, x, tt)
+        else
+            mut acc := self.block(i * nb, x, nos, if nb == 1 then 4 else 1)
+            for b in 1..nb
+                acc = self.block(i * nb + b, x, acc, if b == nb - 1 then 3 else 2)
+            x = acc
         if prof
             io.eprint("stage {i}: {x.ns[0]} x {chans[i]} ({x.ns.len()} segments, parts of {x.tk}): up {tu / 1000000} ms, blocks {(time.mono_ns() - t0) / 1000000} ms\n")
     y := sv_vconv(post, post_act, true, x, 1, 0, nos, nos, 1.0)
