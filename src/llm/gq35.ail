@@ -51,9 +51,6 @@ pub struct Q35Dev
     fast bool
     ## `gemv_u4f`'s shape (`q35_gemv_shape`).
     gv List[int] = [4, 2, 1]
-    ## A token alone runs its norms and SwiGLU inside the products (`mv`);
-    ## `AIL_LLM_Q35_MV=0` for the separate kernels.
-    mv1 bool = true
     layers List[Q35Layer]
     head Q35Mat
     lnf gpu.Buffer
@@ -101,7 +98,7 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
     # The one-token product's shape (std.gpu.52): rows a SIMD group, SIMD
     # groups a threadgroup, loads in flight; `AIL_LLM_Q35_GEMV_SHAPE=R,S,U`.
     gv := q35_gemv_shape()?
-    lib := dev.library(Q35_MSL.replace("// Q35_MV_COMMON", Q35_MV_COMMON)) else err
+    lib := dev.library(Q35_MSL) else err
         return Fail(msg: "--gpu-token q35: kernels: {err}")
     mut ps := Map[str, gpu.Pipeline]()
     for e in [
@@ -115,15 +112,12 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         "q35_swiglu",
         "q35_argmax",
         "q35_add",
-        "q35_mv",
     ]
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "--gpu-token q35: {e}: {err}")
     if fast
-        slib := dev.library(Q35_SIMD_MSL.replace("// Q35_MV_COMMON", Q35_MV_COMMON)) else err
+        slib := dev.library(Q35_SIMD_MSL) else err
             return Fail(msg: "--gpu-token q35: SIMD kernels: {err}")
-        ps["q35_mv_simd"] = slib.pipeline(dev, "q35_mv_simd") else err
-            return Fail(msg: "--gpu-token q35: q35_mv_simd: {err}")
         ps["q35_gdn_simd"] = slib.pipeline(dev, "q35_gdn_simd") else err
             return Fail(msg: "--gpu-token q35: q35_gdn_simd: {err}")
         ps["gemv_u4f"] = quant.gemv_u4f_pipeline_with(dev, gv[0], gv[1], gv[2]) else err
@@ -192,7 +186,6 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         ps: ps,
         fast: fast,
         gv: gv,
-        mv1: (env.get("AIL_LLM_Q35_MV") else "") != "0",
         layers: layers,
         head: q35_mat(dev, m, [m.head])?,
         lnf: fbuf(dev, m.norm)?,
@@ -349,16 +342,6 @@ fn Q35Dev.prod(
 ## The tokens of a `gemm_u4f` tile (std.gpu.55).
 Q35_BT := 32
 
-## The one-token product of `a` by `x` made in the kernel (`q35_mv`): as it
-## is (`xm` 0), RMS-normed with the weights `nw` (1), or SwiGLU of the stacked
-## gate and up (2, `a.cols` of each); `out` (+)= it.
-fn Q35Dev.mv(self, a Q35Mat, x gpu.Buffer, nw gpu.Buffer, xm int, out gpu.Buffer, has_res bool, sfmt int) gpu.Job
-    consts := [a.rows, a.cols, sfmt, if has_res then 1 else 0, xm, fbits(self.eps)]
-    bufs := [a.m.w, x, a.m.sc, a.m.bi, nw, out]
-    if self.fast
-        return gpu.Job(p: self.ps["q35_mv_simd"], bufs: bufs, consts: consts, n: (a.rows + 3) / 4 * 64, tg: 64)
-    gpu.Job(p: self.ps["q35_mv"], bufs: bufs, consts: consts, n: a.rows * 64, tg: 64)
-
 fn Q35Dev.rms(self, x gpu.Buffer, w gpu.Buffer, out gpu.Buffer, nt int) gpu.Job
     gpu.Job(
         p: self.ps["q35_rms"],
@@ -379,19 +362,12 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int)(List[gpu.Job], List[str])
     mut js := List[gpu.Job]()
     mut ns := List[str]()
     conv := 2 * self.nk * self.hk + self.nv * self.hv
-    # One token: the norms and SwiGLU inside the products (`mv`).
-    one := nt == 1 and self.mv1
     for l in self.layers
-        if one
-            js.push(self.mv(l.mats[0], self.x, l.ln1, 1, self.raw, false, sfmt))
-            tag(mut ns, js.len(), "mv rms qkv(z)")
-        else
-            js.push(self.rms(self.x, l.ln1, self.h, nt))
-            tag(mut ns, js.len(), "rms")
+        js.push(self.rms(self.x, l.ln1, self.h, nt))
+        tag(mut ns, js.len(), "rms")
         if l.gdn
-            if not one
-                js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
-                tag(mut ns, js.len(), "gdn qkvz")
+            js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
+            tag(mut ns, js.len(), "gdn qkvz")
             js.push(gpu.Job(
                 p: self.ps["q35_conv"],
                 bufs: [self.raw, l.s0, l.v0, self.cv],
@@ -429,9 +405,8 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int)(List[gpu.Job], List[str])
             js.extend(self.prod(l.mats[1], self.o2, self.x, self.x, true, sfmt, nt))
             tag(mut ns, js.len(), "gdn out")
         else
-            if not one
-                js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
-                tag(mut ns, js.len(), "attn qkv")
+            js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
+            tag(mut ns, js.len(), "attn qkv")
             js.push(gpu.Job(
                 p: self.ps["q35_attn_prep"],
                 bufs: [self.raw, l.v0, l.v1, self.inv, l.s0, l.s1, self.qb, self.gt],
@@ -465,12 +440,6 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int)(List[gpu.Job], List[str])
             tag(mut ns, js.len(), "q35_attn")
             js.extend(self.prod(l.mats[1], self.o2, self.x, self.x, true, sfmt, nt))
             tag(mut ns, js.len(), "attn o")
-        if one
-            js.push(self.mv(l.gate, self.x, l.ln2, 1, self.ub, false, sfmt))
-            tag(mut ns, js.len(), "mv rms gate up")
-            js.push(self.mv(l.down, self.ub, l.ln2, 2, self.x, true, sfmt))
-            tag(mut ns, js.len(), "mv swiglu down")
-            continue
         js.push(self.rms(self.x, l.ln2, self.h, nt))
         tag(mut ns, js.len(), "rms")
         js.extend(self.prod(l.gate, self.h, self.ub, self.ub, false, sfmt, nt))
@@ -602,43 +571,9 @@ pub fn q35_generate(
 ## The delta rule where the device has 32-lane SIMD groups: a SIMD group a
 ## state row, each lane holding `hk / 32` of its numbers, the sums by
 ## `simd_sum` (no barriers).
-
-## The one-token product with its input made in the kernel (`Q35Dev.mv`):
-## shared by the portable form (in `Q35_MSL`) and the SIMD form.
-Q35_MV_COMMON := """
-    static inline float q35_mv_bf(ushort u, int sfmt) \{
-        if (sfmt == 1) return as_type<float>(uint(u) << 16);
-        return float(as_type<half>(u));
-    }
-
-    // Input feature i of the product: x[i] (xm 0), x[i] * inv * nw[i] (xm 1, the RMS norm, `inv` its scale), or
-    // silu(x[i]) * x[cols + i] (xm 2, SwiGLU of the stacked gate and up).
-    static inline float q35_mv_in(device const float *x, device const float *nw, int xm, float inv, int cols, int i) \{
-        if (xm == 1) return x[i] * inv * nw[i];
-        if (xm == 2) \{ float z = x[i]; return z / (1.0f + exp(-z)) * x[cols + i]; }
-        return x[i];
-    }
-
-    // Piece c (8 columns, 4 bytes) of an MLX 4-bit row by its inputs: sc * sum(q x) + bi * sum(x), the group's
-    // scale and bias from `sc` and `bi` at `k` (row * groups + c / 8).
-    static inline float q35_mv_piece(device const uchar *w, device const ushort *sc, device const ushort *bi, int sfmt,
-        long rbase, long k, int c, thread const float *xv) \{
-        uint b = *((device const uint *)(w + rbase + long(c) * 4));
-        float a = 0.0f;
-        float xs = 0.0f;
-        for (int j = 0; j < 8; j++) \{
-            a += float((b >> (4 * j)) & 15u) * xv[j];
-            xs += xv[j];
-        }
-        return q35_mv_bf(sc[k], sfmt) * a + q35_mv_bf(bi[k], sfmt) * xs;
-    }
-"""
-
 Q35_SIMD_MSL := """
     #include <metal_stdlib>
     using namespace metal;
-
-    // Q35_MV_COMMON
 
     kernel void q35_gdn_simd(device const float *cv [[buffer(0)]], device const float *ba [[buffer(1)]],
         device const float *dt [[buffer(2)]], device const float *A [[buffer(3)]], device float *S [[buffer(4)]], device float *o [[buffer(5)]],
@@ -689,43 +624,6 @@ Q35_SIMD_MSL := """
         }
         for (int r = 0; r < per; r++) S0[int(lane) + 32 * r] = s[r];
     }
-
-    // The one-token product, two rows a SIMD group and two SIMD groups a threadgroup: each lane makes its 8 inputs of a
-    // piece once for both rows; out[r] (+)= the product (has_res adds out[r] itself).
-    kernel void q35_mv_simd(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
-        device const ushort *sc [[buffer(2)]], device const ushort *bi [[buffer(3)]], device const float *nw [[buffer(4)]],
-        device float *out [[buffer(5)]],
-        constant int &rows [[buffer(6)]], constant int &cols [[buffer(7)]], constant int &sfmt [[buffer(8)]], constant int &has_res [[buffer(9)]],
-        constant int &xm [[buffer(10)]], constant int &epsb [[buffer(11)]],
-        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
-        int r0 = (int(g) * 2 + int(sg)) * 2;
-        if (r0 >= rows) return;
-        bool two = r0 + 1 < rows;
-        float inv = 1.0f;
-        if (xm == 1) \{
-            float ss = 0.0f;
-            for (int i = int(lane); i < cols; i += 32) \{ float v = x[i]; ss += v * v; }
-            inv = rsqrt(simd_sum(ss) / float(cols) + as_type<float>(epsb));
-        }
-        int groups = cols / 64;
-        long rb0 = long(r0) * long(cols / 2);
-        long rb1 = rb0 + long(cols / 2);
-        float a0 = 0.0f;
-        float a1 = 0.0f;
-        float xv[8];
-        int np = cols / 8;
-        for (int c = int(lane); c < np; c += 32) \{
-            for (int j = 0; j < 8; j++) xv[j] = q35_mv_in(x, nw, xm, inv, cols, 8 * c + j);
-            a0 += q35_mv_piece(w, sc, bi, sfmt, rb0, long(r0) * long(groups) + long(c / 8), c, xv);
-            if (two) a1 += q35_mv_piece(w, sc, bi, sfmt, rb1, long(r0 + 1) * long(groups) + long(c / 8), c, xv);
-        }
-        a0 = simd_sum(a0);
-        a1 = simd_sum(a1);
-        if (lane == 0) \{
-            out[r0] = (has_res != 0 ? out[r0] : 0.0f) + a0;
-            if (two) out[r0 + 1] = (has_res != 0 ? out[r0 + 1] : 0.0f) + a1;
-        }
-    }
 """
 
 Q35_MSL := """
@@ -733,8 +631,6 @@ Q35_MSL := """
     #include <metal_stdlib>
     using namespace metal;
     #endif
-
-    // Q35_MV_COMMON
 
     static inline float q35_bf(ushort u, int sfmt) \{
         if (sfmt == 1) return as_type<float>(uint(u) << 16);
@@ -794,46 +690,6 @@ Q35_MSL := """
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (t == 0) out[gid] = sh[0] + (has_res != 0 ? res[gid] : 0.0f);
-    }
-
-    // `q35_mv_simd` for any GPU: a threadgroup of 64 a row, its sums in threadgroup memory.
-    kernel void q35_mv(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
-        device const ushort *sc [[buffer(2)]], device const ushort *bi [[buffer(3)]], device const float *nw [[buffer(4)]],
-        device float *out [[buffer(5)]],
-        constant int &rows [[buffer(6)]], constant int &cols [[buffer(7)]], constant int &sfmt [[buffer(8)]], constant int &has_res [[buffer(9)]],
-        constant int &xm [[buffer(10)]], constant int &epsb [[buffer(11)]],
-        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
-        threadgroup float sh[64];
-        int r = int(gid);
-        float inv = 1.0f;
-        if (xm == 1) \{
-            float ss = 0.0f;
-            for (int i = int(t); i < cols; i += 64) \{ float v = x[i]; ss += v * v; }
-            sh[t] = ss;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint k = 32; k > 0; k >>= 1) \{
-                if (t < k) sh[t] += sh[t + k];
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-            inv = rsqrt(sh[0] / float(cols) + as_type<float>(epsb));
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        int groups = cols / 64;
-        long rb = long(r) * long(cols / 2);
-        float acc = 0.0f;
-        float xv[8];
-        int np = cols / 8;
-        for (int c = int(t); c < np; c += 64) \{
-            for (int j = 0; j < 8; j++) xv[j] = q35_mv_in(x, nw, xm, inv, cols, 8 * c + j);
-            acc += q35_mv_piece(w, sc, bi, sfmt, rb, long(r) * long(groups) + long(c / 8), c, xv);
-        }
-        sh[t] = acc;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k = 32; k > 0; k >>= 1) \{
-            if (t < k) sh[t] += sh[t + k];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (t == 0) out[r] = (has_res != 0 ? out[r] : 0.0f) + sh[0];
     }
 
     // The gated delta net's causal convolution of 4 taps over the last three inputs and this one, then SiLU; the inputs move on.
