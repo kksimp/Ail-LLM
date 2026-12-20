@@ -2204,7 +2204,8 @@ widened once for all their rows (the same numbers as one token at a time).
 
 `demucs` splits a song into four stems (drums, bass, other, vocals) with the hybrid
 transformer splitter the music engine uses, read from its safetensors file: the PyTorch
-package's (half precision, read in place) or the MLX separator's own
+package's (half precision, read in place: `955717e8.safetensors` from Hugging Face's
+`adefossez/HTDemucs`, which the package itself downloads) or the MLX separator's own
 (`~/.cache/demucs-mlx/htdemucs.safetensors`, the same numbers in single precision with
 other names and layouts, turned into the first form on load; `src/media/demucs.ail`). A 4096-point STFT branch (real and
 imaginary parts as channels) and a waveform branch each run four encoder layers, a
@@ -2367,16 +2368,46 @@ PyTorch with AVX2 does the whole pass in 2.9 s, ail-llm in 5.0 s. The vocoder's 
 run at 9-70 GMAC/s (narrow stages are slowest). Closing the rest is AIL kernel work
 (single-precision attention, a fused f32 product, cheaper narrow convolutions).
 
+## PyTorch checkpoints (`pt2st`)
+
+`pt2st` turns a PyTorch checkpoint (`torch.save`: `pytorch_model.bin`, `.pt`, `.pth`, `.th`)
+into a safetensors file, in AIL (`src/media/torchfile.ail`), so the models that ship only as
+pickles need no Python. The file is a zip archive (entries stored) of a pickle and the raw
+storages; the pickle runs on a small machine that knows dicts, lists, tuples, numbers,
+strings, `collections.OrderedDict` and torch's tensor rebuild calls. Any other class becomes
+an opaque object (its tensors are not kept) and nothing is imported or called, so an untrusted
+file can't run code. Tensors in nested dicts get dotted names (`net.cfm.x.weight`); a view is
+written in row-major order.
+
+```sh
+./run.sh pt2st IN.pt OUT.safetensors [--select NAME] [--f32] [--ints]
+./run.sh pt2st IN.pt --list
+```
+
+| option | what it does |
+|---|---|
+| `--select NAME` | only the tensors under `NAME.` (a dotted prefix), with it taken off their names |
+| `--f32` | every float tensor as F32 (F16, BF16 and F64 widened or rounded) |
+| `--ints` | integer and bool tensors too (left out by default) |
+| `--list` | each tensor's name, dtype and shape |
+
+Without options the output is `tools/pt_to_safetensors.py`'s byte for byte (float tensors,
+names sorted, dtypes kept): checked on the CLAP model's `pytorch_model.bin` (534 tensors,
+0.6 s), and every tensor of the voice converter's DiT `.pth` (nested `net`), the speaker
+encoder's `.bin` and the pitch tracker's F16 `.pt` equal to `torch.load`'s, also with `--f32`.
+Older (pre-zip, torch < 1.6) files are not read. `pt_read(d)` gives the tensors' byte ranges
+in a mapped file for a loader that wants to read a checkpoint in place.
+
 ## Sound tags (`clap`)
 
 `clap` describes a song with the contrastive audio-text model the music engine's tagger
 uses (`clap_tags.py`; `src/media/clap.ail`): a Swin transformer over a log-mel image of the
 audio (HTSAT) and a RoBERTa text encoder, each followed by a two-layer projection. The weights
 are read in place from a single-precision safetensors file in the model's folder, made once
-from its PyTorch file; the tokenizer is the folder's `tokenizer.json`.
+from its PyTorch file by `pt2st` (below; no Python); the tokenizer is the folder's `tokenizer.json`.
 
 ```sh
-python3 tools/pt_to_safetensors.py MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once
+./run.sh pt2st MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once
 ./run.sh clap MODEL_DIR song.wav [--prompts prompts.json]
 ```
 
@@ -2572,6 +2603,7 @@ src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance a
 src/media/ace_dit_gpu.ail the DiT's Q8_0 products on the GPU (`--gpu`)
 src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
+src/media/torchfile.ail `ail-llm pt2st`: PyTorch checkpoints (zip + pickle) read in AIL, written as safetensors
 src/llm/media.ail      products for the media models: GGUF weights by name, 8-bit token-batched matmuls
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
