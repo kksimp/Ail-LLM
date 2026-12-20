@@ -1676,6 +1676,17 @@ the same numbers. `AIL_LLM_WHISPER_SMT=0` (or `AIL_THREADS`) keeps one pool for 
 `AIL_LLM_WHISPER_READ=1` reads the weights into memory instead of mapping the file (slower
 to load; a test of whether mapped pages slow the decoder's streaming of the weights).
 
+Greedy decoding takes one token a step through `decode_tok1`
+([src/media/whisper_dec.ail](../src/media/whisper_dec.ail)): each decoder layer's matrices,
+biases and norms are looked up once at load, query, key and value run as one parallel region,
+and the parts of a product are put end to end with no region of their own. The logit
+filter's log-sum-exp over the vocabulary is the one the step's log-probability uses, and its
+exponentials run in tasks and are summed in order, so a step makes one pass over the 51,866
+logits instead of two on one thread. The same numbers; `AIL_LLM_WHISPER_TOK1=0` runs the
+general `decode_toks`. Eva's PC (Ryzen 9 5900X, WSL2, 12 threads), 180 s of speech, 672
+tokens, encoder output cached: decode 8.22-8.30 s before, 7.79-7.84 s after (12.3 -> 11.6
+ms a token; whisper.cpp at 24 threads, greedy: 9.0-9.3), identical JSON.
+
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
@@ -2794,6 +2805,7 @@ src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder wi
 src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
 src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
 src/media/whisper_ops.ail  products over half-precision rows, layer norm, GELU, attention, log-mel, WAV input
+src/media/whisper_dec.ail  the decoder's one-token step: weights looked up once, q/k/v in one region
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
 src/llm/mlxg.ail       an MLX directory read as a GGUF file (Qwen 3.5): metadata from config.json, GGUF names, matrices in place
