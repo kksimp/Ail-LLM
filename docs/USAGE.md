@@ -2359,11 +2359,19 @@ path turns queries and keys as it gathers them (no turned copies; rotary turns p
 levels;
 `seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
 
+The estimator runs both halves of the guidance (with and without the prompt) through each
+product at once, and runs each layer as three rounds of tasks over chunks of frames (about
+`SV_TOKS` frames, never across the halves; `SV_CH=N` sets the chunks per half): the skip,
+norm, query-key-value product, turns and key blocks of a chunk; its attention over every
+block of its half; then its output product, norm and feed-forward network. The tasks carry
+plain structs of weights (`SvLayer`, `SvEnds`), not the model, so they scale with the threads.
+Same numbers as before (30 steps 130 dB); 3 steps on 4 cloud cores 18.5 s against 23.3 s.
+
 Speed on 4 x86-64 cores (cloud, 2026-12-19), 10 s source and 10 s reference:
 
 | stage | ail-llm | before (PR 481) | PyTorch AVX2 only | PyTorch as is (AVX-512) |
 |---|---|---|---|---|
-| 30 diffusion steps | 317 s (305 s with `SV_ATT=f16`) | 303 s (half-precision attention) | 172 s | 105 s |
+| 30 diffusion steps | 193 s (2026-12-20; 317 s on 2026-12-19) | 303 s (half-precision attention) | 172 s | 105 s |
 | vocoder, 96-frame pieces (the worker's) | 52 s | 52 s | | 18.7 s |
 | vocoder, whole window | 37-43 s | 37-43 s | 35 s | 30-37 s |
 | pitch, both clips | 2.9-3.3 s | 7.6-8.1 s | 1.0 s | 0.7 s |
