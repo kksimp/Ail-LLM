@@ -2461,11 +2461,18 @@ std.gpu.66), a windowed f32 product that applies the snake as it reads the activ
 and residual as it writes, so there is no im2col copy and no separate elementwise pass. A transposed conv is
 one job whose heads are its phases. A window runs as one batch of 37 jobs: its activations stay on the
 device from the latents to the audio, each layer a buffer with 32 zero rows a side that every dilation
-reads as its padding. Weights are rounded to f32 once at load. The context is still capped at the reach,
+reads as its padding. Weights go from the file straight to the device: each conv is read a few output
+channels at a time on every core, its weight norm folded in f64 and rounded to f32, so the decoder is never
+held whole on the host (load 2.6 to 1.1 s and peak 1.66 to 1.20 GB on a 4-core box, the same output bits). The context is still capped at the reach,
 so a window can be longer than `--chunk` with the same output: windows are at least `AIL_VAE_GPU_CHUNK`
 frames (512; a 512-frame window holds about 1.5 GB of activations). Against the CPU path, on Mesa's
 lavapipe (a CPU Vulkan driver), a 1.6 s window and a 4 s song in 48-frame windows: 114 dB SNR, max abs
 error 5.6e-6.
+
+On an RTX 3070 (CUDA, Linux under WSL2) with AIL's 128 x 128 conv tiles (kksimp/ail#2838), 180 s of audio
+decodes in 5.48 s (acestep.cpp's CUDA build: 5.84 s for the whole run, load included; our CPU path on 12 cores:
+64 s), 106 dB from the CPU path. On the same latents acestep.cpp's output is 58 dB from an f32 reference on
+the CPU and about 43 dB on CUDA (half-precision convs); ours is 116 dB.
 
 `ace vae encode` is the other way: a 48 kHz WAV (16, 24 or 32-bit; mono is doubled) to latents, the
 mean (the first 64 of conv2's 128 channels) as a `.vae` file, tiled as `neural-codec --encode` (windows
