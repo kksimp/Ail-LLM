@@ -70,6 +70,13 @@ pub struct G3Dev
     eps float
     pub vocab int
     fast bool = false
+    ## The kernels left out of every run (`AIL_LLM_G3_SKIP=g3_rms,g3_prep,..`, their pipelines' functions): for timing
+    ## what each costs only; the logits are then wrong.
+    skip List[gpu.Pipeline] = []
+    ## The rotation's cosines and sines, `hd` a position (`with_kv`; `AIL_LLM_G3_ROPE=trig` computes them in the kernel
+    ## instead), made on the host from `invf`.
+    rope gpu.Buffer? = none
+    invf List[float] = []
     ## Q6_K rows read 16 weights a lane at a time, each byte once
     ## (`g3_q6_item`); `AIL_LLM_G3_Q6=piece` for 8 (`g3_piece`, Metal only).
     q6i bool = true
@@ -116,6 +123,16 @@ fn g3_buf(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
 fn g3_zero(dev gpu.Device, n int) gpu.Buffer ! Fail
     dev.buffer(4 * n.max(1)) else err
         return Fail(msg: "--gpu-token g3: {err}")
+
+fn g3_skip(ps Map[str, gpu.Pipeline]) List[gpu.Pipeline]
+    sw := env.get("AIL_LLM_G3_SKIP") else ""
+    if sw == ""
+        return []
+    mut r := List[gpu.Pipeline]()
+    for nm in sw.split(",")
+        if p := ps.get(nm)
+            r.push(p)
+    r
 
 fn g3_attn_kv(dev gpu.Device, sw str) bool
     if sw == "head"
@@ -255,6 +272,8 @@ pub fn g3_open(m Model) G3Dev ! Fail
         and c.n_heads / c.n_kv <= 8,
         kv16: (env.get("AIL_LLM_G3_KV") else "") == "f16",
         upload_ms: time.now_ms() - t0,
+        skip: g3_skip(ps),
+        invf: m.inv_freq,
     )
 
 ## The plan with new caches for `streams` streams of `maxn` positions (any
@@ -272,6 +291,15 @@ pub fn G3Dev.with_kv(self, streams int, maxn int) G3Dev ! Fail
     d.sc = [g3_zero(self.dev, self.pt * self.nh * maxn)?]
     d.streams = streams
     d.maxn = maxn
+    if (env.get("AIL_LLM_G3_ROPE") else "") != "trig"
+        half := self.hd / 2
+        mut tb := List[float]()
+        for p in 0..maxn
+            for i in 0..half
+                tb.push((p.to_float() * self.invf[i]).cos())
+            for i in 0..half
+                tb.push((p.to_float() * self.invf[i]).sin())
+        d.rope = g3_buf(self.dev, tb)?
     d
 
 ## Gives the caches' memory back.
@@ -282,6 +310,8 @@ pub fn G3Dev.drop_kv(self)
         b.release()
     for b in self.sc
         b.release()
+    if r := self.rope
+        r.release()
 
 fn g3_bits(x float) int
     gdec.f32_bits(x.to_f32())
@@ -469,8 +499,26 @@ pub fn G3Dev.run_last(
             js.push(self.prod(l.v, self.h, self.vb, false, nt, 0, kd, kd))
         js.push(gpu.Job(
             p: self.ps[(if self.kv16 and self.attn_g then "g3_prep_h" else "g3_prep")],
-            bufs: [self.qb, self.kb, self.vb, l.qn, l.kn, self.inv, self.tp, kc, vc, self.q2],
-            consts: [self.nh, self.nkv, self.hd, self.maxn, g3_bits(self.eps)],
+            bufs: [
+                self.qb,
+                self.kb,
+                self.vb,
+                l.qn,
+                l.kn,
+                self.rope else self.inv,
+                self.tp,
+                kc,
+                vc,
+                self.q2,
+            ],
+            consts: [
+                self.nh,
+                self.nkv,
+                self.hd,
+                self.maxn,
+                g3_bits(self.eps),
+                if self.rope != none then 1 else 0,
+            ],
             n: nt * (self.nh + self.nkv) * self.hd,
             tg: self.hd,
         ))
@@ -524,7 +572,8 @@ pub fn G3Dev.run_last(
         else
             js.push(self.rms(self.x, self.lnf, self.h, nt))
         js.push(self.prod(self.head, self.h, self.logits, false, hn, r0, nrows, nrows))
-    self.dev.run_all(js) else err
+    run := if self.skip.len() == 0 then js else [j for j in js if not self.skip.contains(j.p)]
+    self.dev.run_all(run) else err
         return Fail(msg: "--gpu-token g3: {err}")
     if not head
         return List[List[float]]()
@@ -706,7 +755,7 @@ G3_MSL := """
         device const float *qn [[buffer(3)]], device const float *kn [[buffer(4)]], device const float *inv [[buffer(5)]],
         device const int *tp [[buffer(6)]], device float *kc [[buffer(7)]], device float *vc [[buffer(8)]], device float *qo [[buffer(9)]],
         constant int &nh [[buffer(10)]], constant int &nkv [[buffer(11)]], constant int &hd [[buffer(12)]], constant int &maxn [[buffer(13)]],
-        constant int &epsb [[buffer(14)]],
+        constant int &epsb [[buffer(14)]], constant int &tab [[buffer(15)]],
         uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
         threadgroup float sh[256];
         threadgroup float xv[256];
@@ -728,9 +777,16 @@ G3_MSL := """
         threadgroup_barrier(mem_flags::mem_threadgroup);
         int half_ = hd / 2;
         int i = int(t) < half_ ? int(t) : int(t) - half_;
-        float a = float(pos) * inv[i];
-        float cs = cos(a);
-        float sn = sin(a);
+        float cs;
+        float sn;
+        if (tab != 0) \{
+            cs = inv[long(pos) * long(hd) + long(i)];
+            sn = inv[long(pos) * long(hd) + long(half_ + i)];
+        } else \{
+            float a = float(pos) * inv[i];
+            cs = cos(a);
+            sn = sin(a);
+        }
         float y = int(t) < half_ ? xv[t] * cs - xv[t + uint(half_)] * sn : xv[t] * cs + xv[t - uint(half_)] * sn;
         if (isq) \{
             qo[long(tt) * long(nh * hd) + long(hh * hd) + long(t)] = y;
@@ -918,7 +974,7 @@ G3_MSL := """
         device const float *qn [[buffer(3)]], device const float *kn [[buffer(4)]], device const float *inv [[buffer(5)]],
         device const int *tp [[buffer(6)]], device half *kc [[buffer(7)]], device half *vc [[buffer(8)]], device float *qo [[buffer(9)]],
         constant int &nh [[buffer(10)]], constant int &nkv [[buffer(11)]], constant int &hd [[buffer(12)]], constant int &maxn [[buffer(13)]],
-        constant int &epsb [[buffer(14)]],
+        constant int &epsb [[buffer(14)]], constant int &tab [[buffer(15)]],
         uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
         threadgroup float sh[256];
         threadgroup float xv[256];
@@ -940,9 +996,16 @@ G3_MSL := """
         threadgroup_barrier(mem_flags::mem_threadgroup);
         int half_ = hd / 2;
         int i = int(t) < half_ ? int(t) : int(t) - half_;
-        float a = float(pos) * inv[i];
-        float cs = cos(a);
-        float sn = sin(a);
+        float cs;
+        float sn;
+        if (tab != 0) \{
+            cs = inv[long(pos) * long(hd) + long(i)];
+            sn = inv[long(pos) * long(hd) + long(half_ + i)];
+        } else \{
+            float a = float(pos) * inv[i];
+            cs = cos(a);
+            sn = sin(a);
+        }
         float y = int(t) < half_ ? xv[t] * cs - xv[t + uint(half_)] * sn : xv[t] * cs + xv[t - uint(half_)] * sn;
         if (isq) \{
             qo[long(tt) * long(nh * hd) + long(hh * hd) + long(t)] = y;
