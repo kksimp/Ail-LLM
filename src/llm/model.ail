@@ -129,6 +129,9 @@ pub struct Config
     ## attends to more than this many positions (`att32_from`, pfatt.ail); 0
     ## for none.
     pub att32_from int = 0
+    ## Positions a chunk of the single-precision attention (`att32_split`,
+    ## `AIL_LLM_ATT_SPLIT`); 0 for none, -1 the default for the cache.
+    pub att_split int = 0
     ## Query heads a task of a decode step takes; 0 chooses them from the pool
     ## (`step_heads`, `AIL_LLM_STEP_HEADS`).
     pub step_heads int = 0
@@ -426,6 +429,10 @@ pub struct Cache
     ## Each layer's width where they differ (Gemma 4's window and global
     ## layers), else empty and every layer's is `w` (`layer_w`).
     ws List[int] = []
+    ## A prompt pass whose hidden state nobody reads (not the prompt's last,
+    ## `prefill`): a model may stop at its last layer that writes the cache
+    ## (Gemma 4's `kv_from`).
+    pub tail_off bool = false
     pub pos int
     ## Keys and values are half precision (`Model.kv_f16`).
     pub f16 bool
@@ -543,8 +550,7 @@ fn f16_push(b ref KvBlock, k List[float], v List[float], t int)
         vl.push_bytes(b.vh)
         b.kl = kl
         b.vl = vl
-    for i in 0..k.len()
-        b.kl.push_f16_le(k[i])
+    b.kl.push_f16s_le(k)
     for j in 0..v.len()
         b.vl.set_f16_le(j * VH_ROW + 2 * t, v[j])
     b.kh = bytes.from_list(b.kl)
@@ -1111,6 +1117,7 @@ pub fn set_act8(mut m Model, on bool)
     m.cfg.act8 = on
     m.cfg.act32 = act32_mode(on)
     m.cfg.att32_from = att32_from(on, m.cfg.hd)
+    m.cfg.att_split = att32_split_env()
     for i in 0..m.layers.len()
         layer_act8(mut m.layers[i], on)
     # The multi-token prediction blocks (mtp.ail) run in the same mode.
@@ -1412,6 +1419,7 @@ pub fn shape_from_env(mut m Model)
     m.cfg.act8 = m.act8
     m.cfg.act32 = act32_mode(m.act8)
     m.cfg.att32_from = att32_from(m.act8, m.cfg.hd)
+    m.cfg.att_split = att32_split_env()
     # Each task packing its part for down measured level with packing after
     # the region (4 cores): off unless `AIL_LLM_FUSE_PARTS=1`.
     m.fuse_parts = (env.get("AIL_LLM_FUSE_PARTS") else "") == "1"
@@ -1830,6 +1838,9 @@ pub struct AttOpt
     ## token's row as that token's own options would.
     win int = 0
     win_chunked bool = false
+    ## Positions a chunk of the single-precision attention (`att32_split`); 0
+    ## for none, -1 the default for the cache.
+    split int = 0
 
 ## The options of the plain decoder, heads of `hd`.
 fn att_plain(hd int) AttOpt
@@ -1840,6 +1851,7 @@ fn att_plain(hd int) AttOpt
 fn att_opt(cfg Config, l Layer, n int) AttOpt
     AttOpt(
         f32: att32_at(cfg, n),
+        split: cfg.att_split,
         scale: if cfg.att_scale > 0.0 then cfg.att_scale else 1.0 / cfg.hd.to_float().sqrt(),
         cap: cfg.att_softcap,
         from: if l.swa
@@ -2130,6 +2142,9 @@ fn attention_ao(
             rep := nh / nkv
             return [att_heads(q, bs, n, g * rep, rep, rep, nkv, hd, ao) for g in 0..nkv].flatten()
         return [att_task(q, bs, n, k, 1, nh, nkv, hd, ao) for k in 0..nh].flatten()
+    sp := att32_split(ao, kv_q8(bs[0]))
+    if sp > 0 and n > sp and att_kernels(bs) and ao.sinks.is_empty() and att32_ok(bs, ao)
+        return att32_split_step(q, bs, n, nh, nkv, hd, ao, sp)
     g := if ao.heads > 0 then ao.heads.min(nh / nkv) else step_heads(nh / nkv, nkv, task.threads())
     [att_task(q, bs, n, k, g, nh, nkv, hd, ao) par for k in 0..att_tasks(bs, nh, nkv, g)].flatten()
 
@@ -2248,10 +2263,7 @@ fn act_mul(cfg Config, g List[float], u List[float], a int, b int) List[float]
     if cfg.act == ACT_SILU
         return silu_mul_k(g, u, a, b, cfg.act32)
     mut ys := [0.0 for _i in a..b]
-    if cfg.act8
-        geglu_fast_into(mut ys, g, u, a)
-    else
-        geglu_into(mut ys, g, u, a)
+    geglu_k(mut ys, g, u, a, geglu_mode(cfg))
     ys
 
 ## The plain MLP's activation (`Layer.gated` false, `Config.act_plain`) of
@@ -2278,14 +2290,67 @@ fn gelu_into(mut ys List[float], u List[float], a int)
         x := u[a + i]
         ys[i] = 0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh())
 
-## `act_mul`'s GeGLU of `g` and `u`'s first `n` numbers (`geglu_into`).
-fn geglu_n(g List[float], u List[float], n int, fast bool) List[float]
+## `act_mul`'s GeGLU of `g` and `u`'s first `n` numbers in form `gm`
+## (`geglu_k`).
+fn geglu_n(g List[float], u List[float], n int, gm int) List[float]
     mut ys := [0.0 for _i in 0..n]
-    if fast
-        geglu_fast_into(mut ys, g, u, 0)
-    else
-        geglu_into(mut ys, g, u, 0)
+    geglu_k(mut ys, g, u, 0, gm)
     ys
+
+## The forms of GeGLU (`geglu_k`): the exact tanh form (`geglu_into`), the
+## 8-bit mode's exponential form (`geglu_fast_into`, `Config.act8`) and that
+## form in single precision (`geglu_fast_into32`, `Config.act32`).
+GG_EXACT := 0
+GG_FAST := 1
+GG_FAST32 := 2
+
+## The GeGLU form of `cfg`.
+fn geglu_mode(cfg Config) int
+    gg_of(cfg.act8, cfg.act32)
+
+## The GeGLU form of the 8-bit mode `fast` with single precision `f32`.
+fn gg_of(fast bool, f32 bool) int
+    if not fast
+        return GG_EXACT
+    if f32 then GG_FAST32 else GG_FAST
+
+## `ys[i] = gelu(g[a + i]) * u[a + i]` in form `gm` (`GG_EXACT` ...).
+fn geglu_k(mut ys List[float], g List[float], u List[float], a int, gm int)
+    if gm == GG_FAST32
+        geglu_fast_into32(mut ys, g, u, a)
+    elif gm == GG_FAST
+        geglu_fast_into(mut ys, g, u, a)
+    else
+        geglu_into(mut ys, g, u, a)
+
+## `geglu_k` of `g` from `ga` and `u` from `ua` into all of `ys`.
+fn geglu_span(mut ys List[float], g List[float], ga int, u List[float], ua int, gm int)
+    if gm == GG_FAST32
+        one := 1.0.to_f32()
+        k2 := GELU_K2.to_f32()
+        c := 0.044715.to_f32()
+        for i in 0..ys.len()
+            x := g[ga + i].to_f32()
+            ys[i] = (x * u[ua + i].to_f32() / (one + (k2 * (x + c * x * x * x)).exp())).to_float()
+    elif gm == GG_FAST
+        for i in 0..ys.len()
+            x := g[ga + i]
+            ys[i] = x * u[ua + i] / (1.0 + (GELU_K2 * (x + 0.044715 * x * x * x)).exp())
+    else
+        for i in 0..ys.len()
+            x := g[ga + i]
+            ys[i] = 0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh()) * u[ua + i]
+
+## `geglu_fast_into` in single precision, as llama.cpp's `f32` GeGLU: each
+## number made an `f32`, every step rounded to `f32` and `exp` of an `f32`
+## (type.num.20), the same bits on x86-64 and ARM64.
+fn geglu_fast_into32(mut ys List[float], g List[float], u List[float], a int)
+    one := 1.0.to_f32()
+    k2 := GELU_K2.to_f32()
+    c := 0.044715.to_f32()
+    for i in 0..ys.len()
+        x := g[a + i].to_f32()
+        ys[i] = (x * u[a + i].to_f32() / (one + (k2 * (x + c * x * x * x)).exp())).to_float()
 
 ## `ys[i] = gelu_tanh(g[a + i]) * u[a + i]`, in lanes like `gelu_into`.
 fn geglu_into(mut ys List[float], g List[float], u List[float], a int)
