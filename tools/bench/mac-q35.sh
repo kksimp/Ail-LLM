@@ -2,7 +2,7 @@
 # Lyric assistant (Qwen 3.5 4B, MLX directory) GPU decode on the Mac: ail-llm `q35` vs mlx-lm on the same prompt
 # (./run.sh q35bench), then AIL_LLM_Q35_PROF=1 per-kernel times of decode steps.
 # Quiet-Mac rule: waits for no mac-gate and load < 3; model on the internal disk; two runs each.
-# REF: Ail-LLM ref to build (default the runner branch, main + AIL_LLM_Q35_TIME). N: tokens to generate (default 256).
+# REF: Ail-LLM ref to build (default the runner branch: main + AIL_LLM_Q35_TIME + pipelined decode). N: tokens to generate (default 256).
 set -uo pipefail
 ENGINE="${ENGINE:-$HOME/Documents/Projects/music/engine}"
 WORK="${WORK:-$HOME/ail-train-work/lyric-q35}"
@@ -60,10 +60,13 @@ git -C "$D" fetch -q origin "$REF" && git -C "$D" checkout -q --detach FETCH_HEA
 log "ail-llm $REF at $(git -C "$D" rev-parse --short HEAD), AIL $(cut -c1-9 "$D/.ail-version")"
 (cd "$D" && ./run.sh build) >"$RES/build.log" 2>&1 || { log "build failed: $(tail -5 "$RES/build.log")"; exit 1; }
 
+# AIL_LLM_Q35_PIPE=1 (default on this branch): each step encoded and committed while the one before runs; 0: the old loop.
 for run in 1 2; do
-    quiet
-    (cd "$D" && ./run.sh q35bench "$MODEL" "$PY" -n "$N") >"$RES/bench-$run.log" 2>&1
-    log "q35bench run $run (-n $N):"; sed 's/^/    /' "$RES/bench-$run.log" | grep -v '^    \[' | tail -8 | tee -a "$RES/summary.txt"
+    for pipe in 1 0; do
+        quiet
+        (cd "$D" && AIL_LLM_Q35_PIPE=$pipe ./run.sh q35bench "$MODEL" "$PY" -n "$N") >"$RES/bench-$run-pipe$pipe.log" 2>&1
+        log "q35bench run $run, AIL_LLM_Q35_PIPE=$pipe (-n $N):"; sed 's/^/    /' "$RES/bench-$run-pipe$pipe.log" | grep -v '^    \[' | tail -8 | tee -a "$RES/summary.txt"
+    done
 done
 
 # Per-kernel times: each job alone in its own command buffer (sums are above a real token's, the split is what counts).
@@ -84,7 +87,7 @@ grep 'q35 prof' "$RES/prof.log" | tail -3 | sed 's/^/    /' | tee -a "$RES/summa
 grep '^q35:' "$RES/prof.log" | sed 's/^/    /' | tee -a "$RES/summary.txt"
 # Host side of a decode step: building the jobs, run_all (encode + GPU + wait), the token read, the embedding row.
 quiet
-AIL_LLM_Q35_TIME=1 "$D/build/ail-llm" q35 "$MODEL" "$PROMPT" 128 >"$RES/time.out" 2>"$RES/time.log"
+AIL_LLM_Q35_PIPE=0 AIL_LLM_Q35_TIME=1 "$D/build/ail-llm" q35 "$MODEL" "$PROMPT" 128 >"$RES/time.out" 2>"$RES/time.log"
 log "AIL_LLM_Q35_TIME=1, decode steps 9-128 (mean us):"
 python3 - "$RES/time.log" <<'PY' | tee -a "$RES/summary.txt"
 import re, sys
