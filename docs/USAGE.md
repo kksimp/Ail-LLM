@@ -426,8 +426,23 @@ architecture `acestep-lm`) load as Qwen3 (`src/llm/acestep.ail` renames the head
 mode only; `--device`, `--max-seq`, `--no-fa`, `--no-batch-cfg` and `--clamp-fp16` are taken
 and ignored. Against ace-lm on the CPU (0.6B Q8_0, 2026-12-19): phase 2's prompt ids are the
 same, phase 1's greedy text the same but one digit, and phase 2's first code distribution
-within 0.013 nats (KL); the codes themselves differ, as any two backends' do. It runs on the
-CPU for now.
+within 0.013 nats (KL); the codes themselves differ, as any two backends' do. On the CPU it
+takes the runner's defaults: products that round their inputs to 8 bits (`--act 8`, as ggml's CPU
+products do) and a half-precision cache (as acestep.cpp's); `--exact` gives single precision
+and a double-precision cache. Phase 2 reads only the head rows it samples from (the end token
+and the audio codes, 65,560 of 217,204, as acestep.cpp's partial head), with the same bits as
+the whole head. Any `--device` but `CPU` runs the GPU plan (`src/llm/gq3.ail`).
+
+| 0.6B planner, CPU (cloud x86-64, 4 threads, 2026-12-20) | 30 s song | 3-min song |
+|---|---|---|
+| ail-llm before (now `--exact`, whole head) | 58.3 s | 176.8 s |
+| ail-llm | 17.4 s | 52.2 s |
+| acestep.cpp ace-lm, as built | 32.5 s | 95.5 s |
+| acestep.cpp ace-lm, AVX2-only build | 28.1 s | 94.8 s |
+
+Same request and seeds (tempo, key and metre left to the planner): every run plans 115 BPM in
+C# major. acestep.cpp's planner takes half the logical cores (2 here: 172.3 s for the 3-min song); these
+rows give it 4 (a one-line local patch of `backend_cpu_n_threads`).
 
 **The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8]` runs
 acestep.cpp's `ace-synth` text side (`src/media/ace_front.ail`, ported from its MIT sources):
@@ -1653,8 +1668,24 @@ at a time, rather than as copies of all 1,500 tokens on one thread (the same num
 `AIL_LLM_WHISPER_FLAT=1` keeps the earlier form). A decode pass of a few tokens splits each
 product's rows evenly over the threads, two parts a thread (`AIL_LLM_WHISPER_DPARTS` a
 thread), and runs the self-attention's heads as tasks of their own over the cache as it is.
+On a machine with two threads a core, the encoder (and the cross keys and values) runs on every
+logical core and the decoder goes back to one thread a core; each thread's heads block for the
+products is then half the second level of the cache over the threads of a core (`AIL_S32_HEADS`,
+when not set: 128 KiB on Zen 3). On a 5900X a window encoded in 4.06-4.12 s instead of 4.78-4.91,
+the same numbers. `AIL_LLM_WHISPER_SMT=0` (or `AIL_THREADS`) keeps one pool for both.
 `AIL_LLM_WHISPER_READ=1` reads the weights into memory instead of mapping the file (slower
 to load; a test of whether mapped pages slow the decoder's streaming of the weights).
+
+Greedy decoding takes one token a step through `decode_tok1`
+([src/media/whisper_dec.ail](../src/media/whisper_dec.ail)): each decoder layer's matrices,
+biases and norms are looked up once at load, query, key and value run as one parallel region,
+and the parts of a product are put end to end with no region of their own. The logit
+filter's log-sum-exp over the vocabulary is the one the step's log-probability uses, and its
+exponentials run in tasks and are summed in order, so a step makes one pass over the 51,866
+logits instead of two on one thread. The same numbers; `AIL_LLM_WHISPER_TOK1=0` runs the
+general `decode_toks`. Eva's PC (Ryzen 9 5900X, WSL2, 12 threads), 180 s of speech, 672
+tokens, encoder output cached: decode 8.22-8.30 s before, 7.79-7.84 s after (12.3 -> 11.6
+ms a token; whisper.cpp at 24 threads, greedy: 9.0-9.3), identical JSON.
 
 ## Drafts
 
@@ -2447,6 +2478,46 @@ block of its half; then its output product, norm and feed-forward network. The t
 plain structs of weights (`SvLayer`, `SvEnds`), not the model, so they scale with the threads.
 Same numbers as before (30 steps 130 dB); 3 steps on 4 cloud cores 18.5 s against 23.3 s.
 
+The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
+Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
+thread) across every piece at once, so the narrow late stages keep every thread busy too, and a
+part's activation (2x upsample, Snake-beta, downsample, in vector lanes), taps, product and
+bias or residual adds run in one task that reads its input rows in place. `SV_VOC_OLD=1` runs
+the pieces one at a time through the old path (the waveforms agree to 2e-5). `SV_PROF=2` times
+one part of each convolution step by step (activation, taps, product, end).
+
+The activation runs in single precision, as PyTorch does (`SV_ACT32=0` runs it in doubles): on
+4 cloud cores pieces take about 10% less time and the whole window about 5% less, at 98 dB
+against PyTorch. Convolutions of 48 to 192 input channels use the weights as the product's rows
+and read the activation in place (`SV_SWAP=0` gathers taps instead; `SV_SWAP24=1` also pads 24
+channels to 32, which is no faster). More settings, for timing only:
+
+| setting | what it does | default |
+|---|---|---|
+| `SV_VTK` | numbers in a part | 49,152 (the PC: 24,576-49,152 best, 12,288 3x slower) |
+| `SV_VBATCH` | pieces in one pass | 0, all of them |
+| `SV_GC_MB` | heap goal around the vocoder (`gc.tune`); 0 leaves the collector automatic | 0 (2,048: the PC 14-15% faster, a conversion's peak +1.8 GB) |
+| `SV_TT`, `SV_TC`, `SV_TH` | late stages in tiles of `SV_TT / c` tokens, at least `SV_TH` halos | 0, off (slower on 4 cores) |
+
+At the automatic heap goal a 10 s clip took 5.65 million page faults on Eva's PC; the vocoder's
+2,048 MB goal (`SV_GC_MB=2048`, opt-in: it sets a whole conversion's peak, 5.8 against 4.0 GB on cloud) cuts them to 0.9 million. `AIL_HUGE_PAGES=1` adds nothing on top. 12 threads beat
+24 by 14-15% in every setting on the PC (Ryzen 9 5900X, WSL2), PC job 4 at 4b7099b (100.7 dB
+whole, 100.4 dB pieces against PyTorch `float32`):
+
+| vocoder, 10 s clip, t12 | ail-llm, `SV_GC_MB` 2,048 | heap automatic | PyTorch AVX2 |
+|---|---|---|---|
+| 96-frame pieces (the worker's) | 15.0-15.3 s | 17.65 s | 11.5-12.4 s |
+| whole window | 12.66-12.68 s | 14.72 s | 21.9-22.3 s |
+
+The vocoder alone on 4 x86-64 cores (cloud Xeon, 2026-12-20, 10 s clip, all on one box):
+
+| vocoder | ail-llm | before (main 7bccbd6) | PyTorch AVX2 only |
+|---|---|---|---|
+| 96-frame pieces (the worker's) | 37-41 s | 48 s | 43 s |
+| whole window | 31-33 s | 40-44 s | 63-65 s |
+
+Accuracy is unchanged: 102 dB whole and 103 dB in pieces against PyTorch `float32`.
+
 Speed on 4 x86-64 cores (cloud, 2026-12-19), 10 s source and 10 s reference:
 
 | stage | ail-llm | before (PR 481) | PyTorch AVX2 only | PyTorch as is (AVX-512) |
@@ -2734,6 +2805,7 @@ src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder wi
 src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
 src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
 src/media/whisper_ops.ail  products over half-precision rows, layer norm, GELU, attention, log-mel, WAV input
+src/media/whisper_dec.ail  the decoder's one-token step: weights looked up once, q/k/v in one region
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
 src/llm/mlxg.ail       an MLX directory read as a GGUF file (Qwen 3.5): metadata from config.json, GGUF names, matrices in place
