@@ -11,7 +11,7 @@ use std.task
 SV_HEADS := 12
 
 ## The parts of an estimator pass `SvDit.tm` times.
-SV_DIT_PARTS := ["skip+norm+qkv+rope+kv", "attention", "wo+norm+ffn", "embed+final"]
+SV_DIT_PARTS := ["skip+norm+qkv+turn+kv", "attention", "wo+norm+ffn", "embed+final"]
 SV_MELS := 128
 
 pub struct SvDit
@@ -19,14 +19,17 @@ pub struct SvDit
     pub hid int
     pub layers int
     pub style int
-    # cos and sin of the rotary angles, `[position][pair]`, single precision.
+    # cos and sin of the rotary angles, `[position][head number]` (a head's two halves share its pair's angle; the sine
+    # negated on the first half), single precision.
     cs List[float]
     sn List[float]
+    # For each number of a row of heads: its number within the head, and the index of its rotary partner.
+    rj List[int]
+    rp List[int]
     maxpos int
-    # Attention with half-precision keys and values (AIL's `attend_f16`, the default; the engine runs the reference in
-    # half precision on the GPU): twice as fast as single-precision keys and values (`SV_ATT=f32`), 89 dB against 126
-    # dB for one estimator pass.
-    pub att int
+    # Attention: AIL's `attend_f32` over single-precision keys and values (the default), or `attend_f16` over
+    # half-precision ones with `SV_ATT=f16` (89 dB against 123 dB for one estimator pass, about 10% faster).
+    pub att str
     # Per layer, the query-key-value matrix with permuted query and key rows (`sv_qkv_perm`).
     qkv List[SvMat]
     # Each layer's weights for the chunk tasks, and those of the input and output networks (`SvLayer`, `SvEnds`).
@@ -56,14 +59,7 @@ pub fn sv_dit(wt SvWeights) SvDit
         f2_b: wt.vec("{e}.final_mlp.2.bias"),
         norm: wt.vec("{e}.transformer.norm.norm.weight"),
     )
-    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), maxpos: 0, att: sv_att_mode(env.get("SV_ATT") else ""), qkv: qkv, ly: ly, ends: ends, tm: [0 for _i in 0..SV_DIT_PARTS.len()])
-
-## The attention form `SV_ATT` names: 0 half-precision keys and values (`attend_f16`, the default), 2 single precision
-## (`f32`: AIL's `attend_f32`).
-fn sv_att_mode(s str) int
-    if s == "f32" or s == "f32k"
-        return 2
-    0
+    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), rj: [i % (hid / SV_HEADS) for i in 0..hid], rp: [sv_rope_partner(i, hid / SV_HEADS) for i in 0..hid], maxpos: 0, att: env.get("SV_ATT") else "flash", qkv: qkv, ly: ly, ends: ends, tm: [0 for _i in 0..SV_DIT_PARTS.len()])
 
 ## The rotary tables for positions below `n`: the reference's `1 / 10000^(2i / hd)` in single precision, angle
 ## `t * f` rounded to single, then its cosine and sine rounded to single.
@@ -75,13 +71,13 @@ fn SvDit.ropes(mut self, n int)
     fr := [sv_r(1.0 / 10000.0.pow(sv_r((2 * i).to_float() / hd.to_float()))) for i in 0..half]
     mut c := List[float]()
     mut s := List[float]()
-    c.reserve(n * half)
-    s.reserve(n * half)
+    c.reserve(n * hd)
+    s.reserve(n * hd)
     for t in 0..n
-        for i in 0..half
-            a := sv_r(t.to_float() * fr[i])
+        for j in 0..hd
+            a := sv_r(t.to_float() * fr[j % half])
             c.push(sv_r(a.cos()))
-            s.push(sv_r(a.sin()))
+            s.push(if j < half then -sv_r(a.sin()) else sv_r(a.sin()))
     cs = c
     sn = s
     maxpos = n
@@ -126,24 +122,19 @@ fn sv_ada_part(x List[float], a int, e int, n int, g List[float], w List[float],
 ## The rotary turn of every head of `nt` tokens (number `off` on of each `stride` numbers of `xs`, `hid` of them). The
 ## query and key rows of `SvDit.qkv` are permuted so each head's pairs `(2i, 2i + 1)` lie at `(i, i + hd / 2)`; the
 ## scores are the same sums, and each half is one loop of plain arithmetic (vector lanes).
-fn SvDit.rope_all(self, xs List[float], base int, nt int, stride int, off int) List[float]
+fn SvDit.rope_all(self, xs List[float], nt int, stride int, off int) List[float]
     hd := hid / SV_HEADS
     half := hd / 2
     nc := (nt + 31) / 32
-    rows := [self.rope_part(xs, c * 32, nt.min(c * 32 + 32), stride, base * stride + off, hd, half) par for c in 0..nc]
+    rows := [self.rope_part(xs, c * 32, nt.min(c * 32 + 32), stride, off, hd, half) par for c in 0..nc]
     rows.flatten()
 
 fn SvDit.rope_part(self, xs List[float], a int, e int, stride int, off int, hd int, half int) List[float]
-    mut out := List[float]()
-    out.reserve((e - a) * hid)
-    for t in a..e
-        tb := t * half
-        for h in 0..SV_HEADS
-            at := t * stride + off + h * hd
-            bt := at + half
-            out.extend([xs[at + i] * cs[tb + i] - xs[bt + i] * sn[tb + i] for i in 0..half])
-            out.extend([xs[bt + i] * cs[tb + i] + xs[at + i] * sn[tb + i] for i in 0..half])
-    out
+    [xs[t * stride + off + i] * cs[t * hd + rj[i]] + xs[t * stride + off + rp[i]] * sn[t * hd + rj[i]] for t in a..e for i in 0..hid]
+
+## The number a rotary turn pairs with number `i` of a row of heads of `hd`: the same place in the head's other half.
+fn sv_rope_partner(i int, hd int) int
+    if i % hd < hd / 2 then i + hd / 2 else i - hd / 2
 
 ## Layer `l`'s query-key-value matrix with each query and key head's rows permuted from pairs `(2i, 2i + 1)` to
 ## `(i, i + hd / 2)` (`SvDit.rope_all`); the value rows as they are.
@@ -186,7 +177,7 @@ pub fn SvDit.estimate_n(mut self, x List[float], prompt List[float], cond List[f
     c := self.time_embed("t_embedder", t)
     ch := sv_chunks(nt, nb)
     mut t0 := time.mono_ns()
-    rp := SvRope(cs: cs, sn: sn, hid: hid)
+    f16 := self.att == "f16"
     en := self.ends
     mut hs := [sv_embed_chunk(en, x, prompt, cond, style, sd, hid, ch[i]) par for i in 0..ch.len()]
     t0 = self.tick(3, t0)
@@ -197,15 +188,14 @@ pub fn SvDit.estimate_n(mut self, x List[float], prompt List[float], cond List[f
         sa := self.ada("{p}.attention_norm", c)
         sf := self.ada("{p}.ffn_norm", c)
         L := self.ly[l]
-        at := self.att
         # Empty skips below the middle (a `par for` body that makes a list runs in order, kksimp/ail#2728).
         mut sk := [List[float]() for _i in 0..ch.len()]
         if l > half
             sk = skips.pop() else unreachable("skip stack")
         t0 = time.mono_ns()
-        st := [sv_qkv_chunk(L, rp, at, sa, hs[i], sk[i], ch[i]) par for i in 0..ch.len()]
+        st := [sv_qkv_chunk(L, cs, sn, rj, rp, f16, sa, hs[i], sk[i], ch[i], hid) par for i in 0..ch.len()]
         t0 = self.tick(0, t0)
-        o := [sv_attend_chunk(st, ch, i, at, hid) par for i in 0..ch.len()]
+        o := [sv_attend_chunk(st, ch, i, f16, hid) par for i in 0..ch.len()]
         t0 = self.tick(1, t0)
         hs = [sv_ffn_chunk(L, sf, st[i].h, o[i], ch[i].n, hid) par for i in 0..ch.len()]
         t0 = self.tick(2, t0)
@@ -300,12 +290,6 @@ pub struct SvEnds
     f2_b List[float]
     norm List[float]
 
-## The rotary tables (`SvDit.ropes`) for the chunk tasks.
-pub struct SvRope
-    cs List[float]
-    sn List[float]
-    hid int
-
 ## The estimator's input of one chunk: its frames' mels, prompt mels, projected conditions and the speaker vector side by
 ## side, through the merge product.
 fn sv_embed_chunk(en SvEnds, x List[float], prompt List[float], cond List[float], styles List[float], sd int, hid int, k SvChunk) List[float]
@@ -328,27 +312,16 @@ struct SvQkv
     ks List[bytes]
     vs List[bytes]
 
-## The rotary turn of frames `a` to `e - 1` (positions) of `xs`, row `t` at `t * stride + off`, every head (as
-## `SvDit.rope_part`).
-fn sv_rope_rows(r SvRope, xs List[float], a int, e int, stride int, off int) List[float]
-    hd := r.hid / SV_HEADS
-    half := hd / 2
-    mut out := List[float]()
-    out.reserve((e - a) * r.hid)
-    for t in a..e
-        tb := t * half
-        for h in 0..SV_HEADS
-            at := t * stride + off + h * hd
-            bt := at + half
-            out.extend([xs[at + i] * r.cs[tb + i] - xs[bt + i] * r.sn[tb + i] for i in 0..half])
-            out.extend([xs[bt + i] * r.cs[tb + i] + xs[at + i] * r.sn[tb + i] for i in 0..half])
-    out
+## The rotary turn of `n` rows of `xs` (row `f` at `f * stride + off`, every head), the tables `cs` and `sn` from the
+## rows' first position on (`SvDit.ropes`; `rj`, `rp` its numbers' places and partners). The tables are parameters, not
+## fields, so the loop runs in vector lanes (kksimp/ail#2846).
+fn sv_turn_rows(xs List[float], n int, stride int, off int, cs List[float], sn List[float], rj List[int], rp List[int], hd int, hid int) List[float]
+    [xs[f * stride + off + i] * cs[f * hd + rj[i]] + xs[f * stride + off + rp[i]] * sn[f * hd + rj[i]] for f in 0..n for i in 0..hid]
 
 ## A layer up to attention on one chunk (its hidden states `h0`; the skip `s` for the second half's layers, else
 ## empty): the skip product, the adaptive norm (`sa`), the query-key-value product, the turned queries, and the chunk's
 ## key and value blocks (half precision, or single with `att` 2).
-fn sv_qkv_chunk(L SvLayer, rp SvRope, att int, sa (List[float], List[float]), h0 List[float], s List[float], k SvChunk) SvQkv
-    hid := rp.hid
+fn sv_qkv_chunk(L SvLayer, cs0 List[float], sn0 List[float], rj List[int], rp List[int], f16 bool, sa (List[float], List[float]), h0 List[float], s List[float], k SvChunk, hid int) SvQkv
     mut h := h0
     if not s.is_empty()
         mut cat := List[float]()
@@ -360,18 +333,22 @@ fn sv_qkv_chunk(L SvLayer, rp SvRope, att int, sa (List[float], List[float]), h0
     w, b := sa
     a := sv_ada_part(h, 0, k.n, hid, L.an, w, b)
     qkv := sv_mulc(L.qkv, List[float](), a, 0, k.n)
-    q := sv_rope_rows(rp, qkv, k.s, k.s + k.n, 3 * hid, -k.s * 3 * hid)
-    kr := sv_rope_rows(rp, qkv, k.s, k.s + k.n, 3 * hid, hid - k.s * 3 * hid)
+    hd := hid / SV_HEADS
+    cs := cs0[k.s * hd..(k.s + k.n) * hd]
+    sn := sn0[k.s * hd..(k.s + k.n) * hd]
+    q := sv_turn_rows(qkv, k.n, 3 * hid, 0, cs, sn, rj, rp, hd, hid)
+    kr := sv_turn_rows(qkv, k.n, 3 * hid, hid, cs, sn, rj, rp, hd, hid)
     nbk := (k.n + 15) / 16
-    if att != 0
-        kv := [sv_kv32_block(kr, qkv, k.n, hid, j, 3 * hid, 2 * hid) for j in 0..nbk]
+    if not f16
+        nr := sv_no_rope()
+        kv := [sv_kv32_block(kr, hid, 0, qkv, 3 * hid, 2 * hid, k.n, hid, nr, j) for j in 0..nbk]
         return SvQkv(h: h, q: q, ks: kv, vs: List[bytes]())
     ks := [sv_k_block(kr, k.n, hid, j) for j in 0..nbk]
     vs := [sv_v_block(qkv, k.n, hid, j, 3 * hid, 2 * hid) for j in 0..nbk]
     SvQkv(h: h, q: q, ks: ks, vs: vs)
 
 ## Attention of chunk `i`'s queries over every key and value block of its sequence, head by head: `[frame][hid]`.
-fn sv_attend_chunk(st List[SvQkv], ch List[SvChunk], i int, att int, hid int) List[float]
+fn sv_attend_chunk(st List[SvQkv], ch List[SvChunk], i int, f16 bool, hid int) List[float]
     k := ch[i]
     hd := hid / SV_HEADS
     mut ks := List[bytes]()
@@ -390,7 +367,7 @@ fn sv_attend_chunk(st List[SvQkv], ch List[SvChunk], i int, att int, hid int) Li
             qh.extend(q[f * hid + h * hd..f * hid + h * hd + hd])
         mut o := List[float]()
         o.reserve(k.n * hd)
-        if att != 0
+        if not f16
             o.attend_f32(qh, 0, k.n, hd, k.nt, k.n, 0, ks, 4 * h * hd, 8 * hid, ks, 4 * hid + 4 * h * hd, 8 * hid, sc, 0.0, 0.0)
         else
             o.attend_f16(qh, 0, k.n, hd, k.nt, k.n, 0, ks, 2 * h * hd, 2 * hid, vs, 32 * h * hd, sc, 0.0, 0.0)

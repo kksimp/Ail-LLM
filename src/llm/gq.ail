@@ -845,7 +845,7 @@ fn gmlp_part(
     u.reserve(r1 - r0)
     gfmt_rows(mut g, d, gate, bf, r0, r1, p)
     gfmt_rows(mut u, d, up, bf, r0, r1, p)
-    a := if gelu then geglu_n(g, u, r1 - r0, fast) else silu_mul_k(g, u, 0, r1 - r0, f32)
+    a := if gelu then geglu_n(g, u, r1 - r0, gg_of(fast, f32)) else silu_mul_k(g, u, 0, r1 - r0, f32)
     if is_q6f(dn)
         return q6f_part(a, 0, a.len())
     gpack_part(a, dn, 0, a.len())
@@ -893,11 +893,14 @@ fn grows(mut ys List[float], d bytes, m QLin, bf List[float], a int, b int, p GP
         else
             ys.rows_q8_0(d[w..w + m.rows * rb], p.xt, p.sx, p.cx, nb, a, b)
         return
-    # One exact-mode token of Q8_0: the three planes as they are, the sums and
-    # the fold of the loop below in one kernel (type.bytes.33).
-    if not q4 and p.planes == 3 and p.cx.len() == 0 and rows_q8_raw3(p.xr, p.sx, nb)
+    # One exact-mode token of Q8_0 or Q4_0: the three planes as they are, the
+    # sums and the fold of the loop below in one kernel (type.bytes.33).
+    if p.planes == 3 and p.cx.len() == 0 and rows_q8_raw3(p.xr, p.sx, nb)
         w := m.woff
-        ys.rows_q8_0(d[w..w + m.rows * rb], p.xr, p.sx, [], nb, a, b)
+        if q4
+            ys.rows_q4_0(d[w..w + m.rows * rb], p.xr, p.sx, [], nb, a, b)
+        else
+            ys.rows_q8_0(d[w..w + m.rows * rb], p.xr, p.sx, [], nb, a, b)
         return
     mut s0 := List[int]()
     mut s1 := List[int]()
@@ -2359,7 +2362,7 @@ fn gmlp_glu_runs(
     down QLin,
     bf List[float],
     xs List[List[float]],
-    fast bool,
+    gm int,
     mut ns List[int],
 ) List[List[float]]
     mut tc := clock(ns)
@@ -2379,9 +2382,21 @@ fn gmlp_glu_runs(
     tc = lap(mut ns, ST_PACK, tc)
     total := gate.rows + up.rows
     rs := gk_step(total)
-    parts := gk_parts(d, ms, bf, ps, gi, total, rs)
-    tc = lap(mut ns, ST_PROD, tc)
-    runs := [gk_glu_run(parts, rs, p, gate, up, nt.min((p + 1) * k) - p * k, fast, down) par for p in 0..np]
+    mut runs := List[GRun]()
+    if gate.bias.is_empty() and up.bias.is_empty() and up.rows == gate.rows and (env.get("AIL_LLM_GLU_FUSE") else "") != "0"
+        # Gate and up of the same rows in one task, gated there (`gstack_glu`):
+        # the products are read hot, once, instead of copied out of two
+        # parts' lists in another task (Gemma 4 E2B, PC, 12 threads: the
+        # GeGLU step scaled 3.2x from 1 thread).
+        rg := (rs / 2 + 15) / 16 * 16
+        steps := (gate.rows + rg - 1) / rg
+        hs := [gstack_glu(d, ms, bf, i * rg, gate.rows.min((i + 1) * rg), gate.rows, ps, gi, gm) par for i in 0..steps]
+        tc = lap(mut ns, ST_PROD, tc)
+        runs = [gk_glu_pack(hs, rg, p, gate.rows, nt.min((p + 1) * k) - p * k, down) par for p in 0..np]
+    else
+        parts := gk_parts(d, ms, bf, ps, gi, total, rs)
+        tc = lap(mut ns, ST_PROD, tc)
+        runs = [gk_glu_run(parts, rs, p, gate, up, nt.min((p + 1) * k) - p * k, gm, down) par for p in 0..np]
     dps := [[gblock_join([runs[p]], nt.min((p + 1) * k) - p * k, down.cols, down)] for p in 0..np]
     lap(mut ns, ST_ACT, tc)
     mut outs := gk_runs_out(d, [down], bf, dps, [0], 0, nt, k, POST_NONE, List[List[float]](), 0, mut ns)
@@ -2423,7 +2438,7 @@ fn gk_glu_run(
     gate QLin,
     up QLin,
     nt int,
-    fast bool,
+    gm int,
     down QLin,
 ) GRun
     rows := gate.rows
@@ -2437,11 +2452,36 @@ fn gk_glu_run(
     for t in 0..nt
         gk_copy_into(mut g, parts, rs, p, 0, rows, nt, t, gate.bias)
         gk_copy_into(mut u, parts, rs, p, rows, up.rows, nt, t, up.bias)
-        if fast
-            geglu_fast_into(mut ys, g, u, 0)
-        else
-            geglu_into(mut ys, g, u, 0)
+        geglu_k(mut ys, g, u, 0, gm)
         run.extend(ys)
+    mut s := List[float]()
+    b := s.pack_i8_rows_block(run, agroup(down), gmid(down.fmt), nt)
+    GRun(b: b, s: s)
+
+## Gate's and up's rows `a` to `b - 1` of every pass (`gstack_kp`), gated in
+## the task that computed them, while they are in its cache (`geglu_span`):
+## `[pass][(r - a) * n + t]`, a row's tokens side by side. Each number is
+## `gk_glu_run`'s: the same products, the same expression.
+fn gstack_glu(d bytes, ms List[QLin], bf List[float], a int, b int, rows int, ps List[List[GBlock]], gi List[int], gm int) List[List[float]]
+    gs := gstack_kp(d, ms, bf, a, b, ps, gi)
+    us := gstack_kp(d, ms, bf, rows + a, rows + b, ps, gi)
+    mut hs := List[List[float]]()
+    for p in 0..gs.len()
+        mut h := [0.0 for _i in 0..gs[p].len()]
+        geglu_span(mut h, gs[p], 0, us[p], 0, gm)
+        hs.push(h)
+    hs
+
+## Pass `p`'s `nt` tokens of `gstack_glu`'s gated rows (`rs` rows a task) in
+## token order, packed for `down` (`gk_glu_run`'s run).
+fn gk_glu_pack(hs List[List[List[float]]], rs int, p int, rows int, nt int, down QLin) GRun
+    mut run := List[float]()
+    run.reserve(nt * rows)
+    for t in 0..nt
+        for pi in 0..hs.len()
+            src := hs[pi][p]
+            for kk in 0..src.len() / nt
+                run.push(src[kk * nt + t])
     mut s := List[float]()
     b := s.pack_i8_rows_block(run, agroup(down), gmid(down.fmt), nt)
     GRun(b: b, s: s)
