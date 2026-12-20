@@ -2237,6 +2237,7 @@ a quarter, and the segments are cross-faded with a triangular weight.
 | `--seed S` | the shifts' seed (0) |
 | `--overlap F` | segment overlap (0.25) |
 | `--verbose` | each segment's time on standard error; `DM_PROF=1` times each layer |
+| `--gpu` | the network on the GPU (below); where there is none, a message and the CPU |
 
 The input is a WAV file (16, 24 or 32-bit integers or 32/64-bit float; mono is taken as
 two equal channels). Another rate than 44.1 kHz (the engine renders 48 kHz) is resampled to
@@ -2270,6 +2271,27 @@ converted and the input file's bytes die after decoding: on 4 cloud cores the 3 
 1.39 GB with PyTorch's file (it was 3.0 GB, then 2.2 GB) and the 20 s song at 0.93 GB (1.31 GB). GELU and the gates' sigmoids run as plain passes the
 compiler vectorizes. About a third of the CPU time is the product kernel itself; attention's
 `softmax_rows` and its narrow (64-number) products are the largest part left.
+
+### On the GPU (`--gpu`)
+
+With `--gpu` (`src/media/demucs_gpu.ail`) every layer runs on the device; the STFT, its
+inverse and the input normalizations stay on the CPU. A segment is always 7.8 s, so the
+whole forward pass is built once at load as one list of 633 jobs over fixed buffers, and each
+segment writes its two inputs, runs that list in one submission and reads its two outputs.
+Every product is one kernel, `dmg_conv`: a 64 x 64 tile of keys by heads (std.gpu.conv's
+windowed product, with a 2-D key), so the strided, dilated and 3x3 convolutions read their
+taps with zero padding straight from channels-last activations, the transposed convolutions
+are products over two input steps whose heads are the four output phases, and attention is
+two products a head (scores, then the values transposed) around a softmax. The norms, GLU,
+the residual branches' norm + GLU + scale, layer norm and the adds are plain kernels. f32
+throughout, the weights the file's halves widened. Values that die inside a layer share
+buffers by role: 647 MB of activations and 170 MB of weights. A segment that fails on the
+device runs on the CPU.
+
+Against the CPU path on Mesa's lavapipe (a CPU Vulkan driver, `AIL_GPU=vulkan`), 10 s of a
+song (two segments): every stem within 1.2e-6 (SNR 111-125 dB; a near-silent stem 79 dB at
+7.7e-8). lavapipe takes 33 s a segment on 4 cores (the CPU path 3.9 s); the Mac's speed is
+still to be measured.
 
 ## Dereverberation (`dereverb`)
 
@@ -2619,6 +2641,7 @@ src/media/ace_dit_gpu.ail the DiT's Q8_0 products on the GPU (`--gpu`)
 src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
 src/media/torchfile.ail `ail-llm pt2st`: PyTorch checkpoints (zip or legacy form) read in AIL, written as safetensors
+src/media/demucs_gpu.ail `demucs --gpu`: the splitter's network on the GPU, one list of jobs a segment
 src/llm/media.ail      products for the media models: GGUF weights by name, 8-bit token-batched matmuls
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
