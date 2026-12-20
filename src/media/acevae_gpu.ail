@@ -9,6 +9,7 @@ use std.env
 use std.fs
 use std.gpu
 use std.gpu.conv
+use std.task
 use std.time
 
 AVAE_GPU_PAD := 32
@@ -58,22 +59,27 @@ fn avae_gpu_snake(dev gpu.Device, s VaeSnake) AvaeGpuSnake ! Fail
 
 # ---- Loading straight from the file ----
 #
-# `vae_gpu_open` reads each conv's weights from the GGUF file a few output channels at a time, folds the weight norm in
-# f64, rounds to f32 and uploads the conv's bytes: the decoder's weights are never held whole on the host (as
-# `vae_load`'s f64 lists, 0.7 GB), and the channels are read on every core.
+# `vae_gpu_open` reads each conv's weights from the GGUF file 64 output channels a task on every core, folds the weight
+# norm in f64, rounds to f32 and copies each batch of tasks into the conv's device buffer: the host holds a few MB of
+# weights at a time, never the decoder (`vae_load`'s f64 lists, 0.7 GB) nor a whole conv (up to 168 MB).
 
 AVAE_GPU_ROWS := 64
 
-fn avae_gpu_upload(dev gpu.Device, parts List[List[f32]]) gpu.Buffer ! Fail
-    mut n := 0
-    for p in parts
-        n += p.len()
-    mut b := List[u8]()
-    b.reserve(n * 4)
-    for p in parts
-        b.push_f32s_le(p)
-    dev.upload(bytes.from_list(b)) else err
-        return Fail(msg: "GPU upload: {err.why}")
+fn avae_gpu_wbuf(dev gpu.Device, n int) gpu.Buffer ! Fail
+    dev.buffer(n.max(1) * 4) else err
+        return Fail(msg: "GPU buffer of {n} weights: {err.why}")
+
+## Writes `xs` into `b` from float `at`.
+fn avae_gpu_put(b gpu.Buffer, at int, xs List[f32])
+    mut u := List[u8]()
+    u.reserve(xs.len() * 4)
+    u.push_f32s_le(xs)
+    d := bytes.from_list(u)
+    b.put_range(at * 4, d, 0, d.len())
+
+## Chunks of output channels read at once: a few per thread, so the host holds a few MB of a conv at a time.
+fn avae_gpu_batch() int
+    (task.threads() * 2).max(4)
 
 ## Rows `o0..o0 + n` of a conv of weight `[oc, ic, k]`, normed and in key order (tap-major), as `avae_conv_of` makes them.
 fn avae_gpu_rows(d bytes, dt str, off int, gg List[float], o0 int, n int, ic int, k int) List[f32]
@@ -96,21 +102,29 @@ fn avae_gpu_conv_file(dev gpu.Device, d bytes, g llm.Gguf, pfx str, bias bool) A
     ic := vt.shape[1]
     k := vt.shape[2]
     per := (oc + AVAE_GPU_ROWS - 1) / AVAE_GPU_ROWS
-    parts := [
-        avae_gpu_rows(
-            d,
-            vt.dtype,
-            vt.off,
-            gg,
-            p * AVAE_GPU_ROWS,
-            (oc - p * AVAE_GPU_ROWS).min(AVAE_GPU_ROWS),
-            ic,
-            k,
-        ) par
-        for p in 0..per
-    ]
+    fan := ic * k
+    w := avae_gpu_wbuf(dev, oc * fan)?
+    mut p0 := 0
+    while p0 < per
+        p1 := (p0 + avae_gpu_batch()).min(per)
+        parts := [
+            avae_gpu_rows(
+                d,
+                vt.dtype,
+                vt.off,
+                gg,
+                p * AVAE_GPU_ROWS,
+                (oc - p * AVAE_GPU_ROWS).min(AVAE_GPU_ROWS),
+                ic,
+                k,
+            ) par
+            for p in p0..p1
+        ]
+        for i in 0..parts.len()
+            avae_gpu_put(w, (p0 + i) * AVAE_GPU_ROWS * fan, parts[i])
+        p0 = p1
     b := if bias then avae_tensor_floats(d, g, "{pfx}.bias")? else List[float]()
-    AvaeGpuConv(w: avae_gpu_upload(dev, parts)?, b: avae_gpu_floats(dev, b)?, heads: oc, hd: ic * k)
+    AvaeGpuConv(w: w, b: avae_gpu_floats(dev, b)?, heads: oc, hd: fan)
 
 ## The norm scale of input channels `i0..i0 + n` of a transposed conv of weight `[ic, oc, k]` (normed over ic).
 fn avae_gpu_tscale(d bytes, dt str, off int, gg List[float], i0 int, n int, fan int) List[float]
@@ -170,34 +184,34 @@ fn avae_gpu_convt_file(dev gpu.Device, d bytes, g llm.Gguf, pfx str, s int) Avae
     for x in scs
         sc.extend(x)
     po := (oc + AVAE_GPU_ROWS - 1) / AVAE_GPU_ROWS
-    parts := [
-        avae_gpu_trows(
-            d,
-            vt.dtype,
-            vt.off,
-            sc,
-            p * AVAE_GPU_ROWS,
-            (oc - p * AVAE_GPU_ROWS).min(AVAE_GPU_ROWS),
-            ic,
-            oc,
-            s,
-        ) par
-        for p in 0..po
-    ]
-    mut order := List[List[f32]]()
-    for r in 0..s
-        for p in parts
-            order.push(p[r])
+    w := avae_gpu_wbuf(dev, s * oc * 2 * ic)?
+    mut p0 := 0
+    while p0 < po
+        p1 := (p0 + avae_gpu_batch()).min(po)
+        parts := [
+            avae_gpu_trows(
+                d,
+                vt.dtype,
+                vt.off,
+                sc,
+                p * AVAE_GPU_ROWS,
+                (oc - p * AVAE_GPU_ROWS).min(AVAE_GPU_ROWS),
+                ic,
+                oc,
+                s,
+            ) par
+            for p in p0..p1
+        ]
+        # Phase r of output channels o0.. is heads r * oc + o0..: rows of 2 ic numbers.
+        for i in 0..parts.len()
+            for r in 0..s
+                avae_gpu_put(w, (r * oc + (p0 + i) * AVAE_GPU_ROWS) * 2 * ic, parts[i][r])
+        p0 = p1
     bo := avae_tensor_floats(d, g, "{pfx}.bias")?
     mut b := List[float]()
     for r in 0..s
         b.extend(bo)
-    AvaeGpuConv(
-        w: avae_gpu_upload(dev, order)?,
-        b: avae_gpu_floats(dev, b)?,
-        heads: s * oc,
-        hd: 2 * ic,
-    )
+    AvaeGpuConv(w: w, b: avae_gpu_floats(dev, b)?, heads: s * oc, hd: 2 * ic)
 
 fn avae_gpu_snake_file(dev gpu.Device, d bytes, g llm.Gguf, pfx str) AvaeGpuSnake ! Fail
     avae_gpu_snake(dev, avae_snake_of(d, g, pfx)?)
