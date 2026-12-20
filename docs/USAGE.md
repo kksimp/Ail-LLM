@@ -2373,7 +2373,8 @@ run at 9-70 GMAC/s (narrow stages are slowest). Closing the rest is AIL kernel w
 `pt2st` turns a PyTorch checkpoint (`torch.save`: `pytorch_model.bin`, `.pt`, `.pth`, `.th`)
 into a safetensors file, in AIL (`src/media/torchfile.ail`), so the models that ship only as
 pickles need no Python. The file is a zip archive (entries stored) of a pickle and the raw
-storages; the pickle runs on a small machine that knows dicts, lists, tuples, numbers,
+storages, or, when saved before PyTorch 1.6 or with `_use_new_zipfile_serialization=False`,
+the legacy form (five pickles, then the storages one after another); both read. the pickle runs on a small machine that knows dicts, lists, tuples, numbers,
 strings, `collections.OrderedDict` and torch's tensor rebuild calls. Any other class becomes
 an opaque object (its tensors are not kept) and nothing is imported or called, so an untrusted
 file can't run code. Tensors in nested dicts get dotted names (`net.cfm.x.weight`); a view is
@@ -2395,7 +2396,9 @@ Without options the output is `tools/pt_to_safetensors.py`'s byte for byte (floa
 names sorted, dtypes kept): checked on the CLAP model's `pytorch_model.bin` (534 tensors,
 0.6 s), and every tensor of the voice converter's DiT `.pth` (nested `net`), the speaker
 encoder's `.bin` and the pitch tracker's F16 `.pt` equal to `torch.load`'s, also with `--f32`.
-Older (pre-zip, torch < 1.6) files are not read. `pt_read(d)` gives the tensors' byte ranges
+A legacy-form file gives the same tensors as the zip form of the same object (checked with
+views, F16, BF16, F64, a scalar and a `Parameter`). Storage views of other storages (PyTorch
+before 0.4) are refused with a message. `pt_read(d)` gives the tensors' byte ranges
 in a mapped file for a loader that wants to read a checkpoint in place.
 
 ## Sound tags (`clap`)
@@ -2603,7 +2606,7 @@ src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance a
 src/media/ace_dit_gpu.ail the DiT's Q8_0 products on the GPU (`--gpu`)
 src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
-src/media/torchfile.ail `ail-llm pt2st`: PyTorch checkpoints (zip + pickle) read in AIL, written as safetensors
+src/media/torchfile.ail `ail-llm pt2st`: PyTorch checkpoints (zip or legacy form) read in AIL, written as safetensors
 src/llm/media.ail      products for the media models: GGUF weights by name, 8-bit token-batched matmuls
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)

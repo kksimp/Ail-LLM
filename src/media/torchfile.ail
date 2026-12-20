@@ -2,7 +2,9 @@
 ## read in AIL so the models that ship only as pickles need no Python. Such a
 ## file is a zip archive (entries stored, not compressed) holding `PREFIX/data.pkl`,
 ## a pickle (protocol 2) that names each tensor's storage, offset, shape and
-## stride, and the storages themselves as `PREFIX/data/KEY`. The pickle is run on a
+## stride, and the storages themselves as `PREFIX/data/KEY`. Files saved before
+## PyTorch 1.6 (or with `_use_new_zipfile_serialization=False`) are the legacy form
+## instead, five pickles and then the storages (`pt_legacy`); both read. The pickle is run on a
 ## small machine that knows only what checkpoints use: dicts, lists, tuples,
 ## numbers, strings, `collections.OrderedDict`, `torch._utils._rebuild_tensor_v2`
 ## and `_rebuild_parameter`; any other class becomes an opaque object, so a
@@ -58,6 +60,7 @@ struct PtRaw
 struct PtVm
     arena List[PtObj]
     tensors List[PtRaw]
+    stor_dtype Map[str, str]
 
 fn pt_new(mut vm PtVm, kind str, name str) PtVal
     vm.arena.push(PtObj(kind: kind, items: [], keys: [], name: name))
@@ -164,9 +167,14 @@ fn pt_line(d bytes, mut p int) (str, int) ! Fail
 
 ## Runs a checkpoint's pickle; the value it ends with.
 fn pt_unpickle(mut vm PtVm, d bytes) PtVal ! Fail
+    r := pt_unpickle_at(mut vm, d, 0)?
+    r.0
+
+## Runs the pickle that starts at `start`; its value and the position after its STOP.
+fn pt_unpickle_at(mut vm PtVm, d bytes, start int) (PtVal, int) ! Fail
     mut st := List[PtVal]()
     mut memo := Map[int, PtVal]()
-    mut p := 0
+    mut p := start
     while p < d.len()
         op := d[p].to_int()
         p += 1
@@ -175,7 +183,7 @@ fn pt_unpickle(mut vm PtVm, d bytes) PtVal ! Fail
         elif op == 0x95 # FRAME
             p += 8
         elif op == 0x2e # STOP
-            return pt_pop(mut st)?
+            return (pt_pop(mut st)?, p)
         elif op == 0x28 # MARK
             st.push(PtVal.Mark)
         elif op == 0x4e # NONE
@@ -196,7 +204,7 @@ fn pt_unpickle(mut vm PtVm, d bytes) PtVal ! Fail
         elif op == 0x8a # LONG1
             n := d[p].to_int()
             mut v := 0
-            for i in 0..n
+            for i in 0..n.min(8) # wider ones (the legacy form's magic number) are only checked, never used
                 v = v | (d[p + 1 + i].to_int() << (8 * i))
             if n > 0 and n < 8 and d[p + n].to_int() >= 128
                 v -= 1 << (8 * n)
@@ -313,6 +321,13 @@ fn pt_unpickle(mut vm PtVm, d bytes) PtVal ! Fail
                         Str(s) => s
                         Int(i) => "{i}"
                         _ => ""
+                    view := if items.len() > 5 then items[5] else PtVal.Nil
+                    is_view := match view
+                        Nil => false
+                        _ => true
+                    if is_view
+                        return Fail(msg: "pickle: storage {key} is a view of another storage (a pre-0.4 checkpoint); load and save it once with a newer PyTorch")
+                    vm.stor_dtype[key] = dt
                     st.push(PtVal.Storage(dt, key))
                 _ => return Fail(msg: "pickle: persistent id is not a tuple")
         elif op == 0x71 # BINPUT
@@ -432,34 +447,74 @@ fn pt_contiguous(shape List[int], stride List[int]) bool
 ## joined with dots, as `net.cfm.weight`). Shared storages give each tensor its own
 ## byte range.
 pub fn pt_read(d bytes) Map[str, PtTensor] ! Fail
-    z := pt_zip(d)?
-    mut pkl := ""
-    for k in z.keys()
-        if k.ends_with("/data.pkl") or k == "data.pkl"
-            pkl = k
-    if pkl == ""
-        return Fail(msg: "no data.pkl in the checkpoint")
-    prefix := pkl.slice(0, pkl.len() - 8)
-    pe := z[pkl]
-    if pe.method != 0
-        return Fail(msg: "{pkl} is compressed; torch writes it stored")
-    mut vm := PtVm(arena: [], tensors: [])
-    top := pt_unpickle(mut vm, d[pe.off..pe.off + pe.size])?
+    mut vm := PtVm(arena: [], tensors: [], stor_dtype: Map[str, str]())
+    # storage key -> where its first element is in the file
+    mut stor := Map[str, int]()
+    mut top := PtVal.Nil
+    if d.len() >= 4 and d.u32_le(0) == 0x04034b50
+        z := pt_zip(d)?
+        mut pkl := ""
+        for k in z.keys()
+            if k.ends_with("/data.pkl") or k == "data.pkl"
+                pkl = k
+        if pkl == ""
+            return Fail(msg: "no data.pkl in the checkpoint")
+        prefix := pkl.slice(0, pkl.len() - 8)
+        pe := z[pkl]
+        if pe.method != 0
+            return Fail(msg: "{pkl} is compressed; torch writes it stored")
+        top = pt_unpickle(mut vm, d[pe.off..pe.off + pe.size])?
+        for k, e in z
+            if k.starts_with("{prefix}data/") and e.method == 0
+                stor[k.slice(prefix.len() + 5, k.len())] = e.off
+    else
+        top = pt_legacy(mut vm, d, mut stor)?
     mut names := List[(str, int)]()
     pt_walk(vm, top, "", mut names)
     mut out := Map[str, PtTensor]()
     for name, ti in names
         r := vm.tensors[ti]
-        e := z.get("{prefix}data/{r.key}") else return Fail(msg: "{name}: storage {r.key} is not in the archive")
-        if e.method != 0
-            return Fail(msg: "{name}: storage {r.key} is compressed")
+        at := stor.get(r.key) else return Fail(msg: "{name}: storage {r.key} is not in the checkpoint (or is compressed)")
         es := pt_elem(r.dtype)
         mut n := 1
         for s in r.shape
             n *= s
-        out[name] = PtTensor(dtype: r.dtype, shape: r.shape, stride: r.stride, off: e.off + r.offset * es, nbytes: n * es,
+        out[name] = PtTensor(dtype: r.dtype, shape: r.shape, stride: r.stride, off: at + r.offset * es, nbytes: n * es,
             contiguous: pt_contiguous(r.shape, r.stride))
     out
+
+## The legacy form (torch.save before PyTorch 1.6, or `_use_new_zipfile_serialization=False`):
+## five pickles back to back (the magic number, the protocol version, system information,
+## the object, the list of storage keys), then each storage in that order as an 8-byte
+## element count and its elements. Fills `stor` and gives the object.
+fn pt_legacy(mut vm PtVm, d bytes, mut stor Map[str, int]) PtVal ! Fail
+    if d.len() < 12 or d[0].to_int() != 0x80 or d[2].to_int() != 0x8a or d[3].to_int() != 10
+        return Fail(msg: "not a PyTorch checkpoint (neither a zip archive nor the legacy pickle form)")
+    if d[4..14] != pt_hex("6cfc9c46f9206aa85019") # torch.serialization's MAGIC_NUMBER
+        return Fail(msg: "not a PyTorch checkpoint (the legacy form's magic number is missing)")
+    r1 := pt_unpickle_at(mut vm, d, 0)?
+    r2 := pt_unpickle_at(mut vm, d, r1.1)?
+    r3 := pt_unpickle_at(mut vm, d, r2.1)?
+    obj := pt_unpickle_at(mut vm, d, r3.1)?
+    keys := pt_unpickle_at(mut vm, d, obj.1)?
+    mut p := keys.1
+    items := match keys.0
+        Ref(h) => vm.arena[h].items
+        _ => return Fail(msg: "legacy checkpoint: the storage keys are not a list")
+    for kv in items
+        key := match kv
+            Str(s) => s
+            Int(i) => "{i}"
+            _ => return Fail(msg: "legacy checkpoint: a storage key is not a string")
+        dt := vm.stor_dtype.get(key) else return Fail(msg: "legacy checkpoint: storage {key} is not named by the object")
+        if p + 8 > d.len()
+            return Fail(msg: "legacy checkpoint: storage {key} is past the end of the file")
+        n := d.i64_le(p)
+        stor[key] = p + 8
+        p += 8 + n * pt_elem(dt)
+    if p > d.len()
+        return Fail(msg: "legacy checkpoint: the storages run past the end of the file ({p} > {d.len()})")
+    obj.0
 
 ## The bytes of tensor `t` in row-major order (a copy only when it is a view).
 pub fn pt_tensor_bytes(d bytes, t PtTensor) bytes
@@ -606,7 +661,7 @@ fn pt_hex(s str) bytes
 PT_TINY := "80027d710058030000006e657471017d710228580100000077710363746f7263682e5f7574696c730a5f72656275696c645f74656e736f725f76320a71042828580700000073746f72616765710563746f7263680a466c6f617453746f726167650a71065801000000307107580300000063707571084b06747109514b004b034b0286710a4b014b0386710b8963636f6c6c656374696f6e730a4f726465726564446963740a710c2952710d74710e52710f580100000062711068042828680563746f7263680a48616c6653746f726167650a7111580100000031711268084b02747113514b004b028571144b0185711589680c2952711674711752711875732e"
 
 @test fn pt_unpickles_a_state_dict()
-    mut vm := PtVm(arena: [], tensors: [])
+    mut vm := PtVm(arena: [], tensors: [], stor_dtype: Map[str, str]())
     top := pt_unpickle(mut vm, pt_hex(PT_TINY)) else
         assert(false)
         return
@@ -620,3 +675,20 @@ PT_TINY := "80027d710058030000006e657471017d710228580100000077710363746f7263682e
     assert(not pt_contiguous(w.shape, w.stride))
     assert(pt_contiguous(b.shape, b.stride))
     assert(pt_contiguous([1, 4], [99, 1]))
+
+# torch.save({"w": arange(6.).reshape(2, 3).t(), "b": ones(2).half()}, _use_new_zipfile_serialization=False)
+PT_TINY_LEGACY := "80028a0a6cfc9c46f9206aa850192e80024de9032e80027d710028581000000070726f746f636f6c5f76657273696f6e71014de903580d0000006c6974746c655f656e6469616e710288580a000000747970655f73697a657371037d710428580500000073686f727471054b025803000000696e7471064b0458040000006c6f6e6771074b0475752e80027d710028580100000077710163746f7263682e5f7574696c730a5f72656275696c645f74656e736f725f76320a71022828580700000073746f72616765710363746f7263680a466c6f617453746f726167650a7104580a000000313031323830313737367105580300000063707571064b064e747107514b004b034b028671084b014b038671098963636f6c6c656374696f6e730a4f726465726564446963740a710a2952710b74710c52710d580100000062710e68022828680363746f7263680a48616c6653746f726167650a710f580a00000031303334333836313736711068064b024e747111514b004b028571124b0185711389680a29527114747115527116752e80025d710028580a000000313031323830313737367101580a000000313033343338363137367102652e0600000000000000000000000000803f0000004000004040000080400000a0400200000000000000003c003c"
+
+@test fn pt_reads_the_legacy_form()
+    d := pt_hex(PT_TINY_LEGACY)
+    all := pt_read(d) else
+        assert(false)
+        return
+    w := all["w"]
+    assert_eq((w.dtype, w.shape, w.stride, w.contiguous), ("F32", [3, 2], [1, 3], false))
+    # the transposed view, read back row-major: [[0, 3], [1, 4], [2, 5]]
+    wb := pt_tensor_bytes(d, w)
+    assert_eq([wb.f32_le(4 * i) for i in 0..6], [0.0, 3.0, 1.0, 4.0, 2.0, 5.0])
+    b := all["b"]
+    assert_eq((b.dtype, b.shape, b.nbytes), ("F16", [2], 4))
+    assert_eq(d.u16_le(b.off), 0x3c00)
