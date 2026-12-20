@@ -8,17 +8,17 @@ use std.safetensors
 ## prefixes dit., lr., spk., voc., pitch. and content.; PyTorch's `module.` prefix is dropped; weight-norm pairs
 ## (`weight_g`, `weight_v`) become `weight` (g * v / |v| over every axis but the first); integer buffers are left out;
 ## the content encoder keeps only `model.encoder.` under the speech recognizer's names. Tensors in name order, a
-## compact JSON header padded to 8 bytes with spaces.
+## compact JSON header padded to 8 bytes with spaces. Checkpoints are read with torchfile.ail (`pt2st`'s reader).
 
 ## One tensor of the output: where its numbers come from.
 struct SwItem
     name str
     shape List[int]
-    ## index into the checkpoints, or -1 for the content encoder's safetensors
+    ## the checkpoint (index into the mapped files) and its tensor; `v` for a weight-norm pair (`t` is g)
     part int
-    t TpTensor?
-    ## weight norm: `t` is g, `v` is v
-    v TpTensor?
+    t PtTensor?
+    v PtTensor?
+    ## a tensor of the content encoder's safetensors
     st safetensors.Entry?
 
 pub fn sv_weights_cmd(args List[str]) ! Fail
@@ -34,25 +34,26 @@ pub fn sv_weights_cmd(args List[str]) ! Fail
     for k in ["dit", "speaker", "vocoder", "pitch", "content"]
         if not opt.contains(k)
             return Fail(msg: "seedvc weights: --{k} is missing")
-    mut pts := List[TorchPt]()
+    mut files := List[bytes]()
     mut items := List[SwItem]()
-    dit := tp_open(opt["dit"])?
-    net := dit.get(dit.root, "net") else return Fail(msg: "{opt["dit"]}: no `net`")
-    cfm := dit.get(net, "cfm") else return Fail(msg: "{opt["dit"]}: no `net.cfm`")
-    lr := dit.get(net, "length_regulator") else return Fail(msg: "{opt["dit"]}: no `net.length_regulator`")
-    pts.push(dit)
-    sw_fold(pts, 0, cfm, "dit.", mut items)
-    sw_fold(pts, 0, lr, "lr.", mut items)
-    spk := tp_open(opt["speaker"])?
-    pts.push(spk)
-    sw_fold(pts, 1, spk.root, "spk.", mut items)
-    voc := tp_open(opt["vocoder"])?
-    gen := voc.get(voc.root, "generator") else return Fail(msg: "{opt["vocoder"]}: no `generator`")
-    pts.push(voc)
-    sw_fold(pts, 2, gen, "voc.", mut items)
-    pitch := tp_open(opt["pitch"])?
-    pts.push(pitch)
-    sw_fold(pts, 3, pitch.root, "pitch.", mut items)
+    # (option, the checkpoint's dotted prefix, the output prefix)
+    plan := [("dit", "net.cfm.", "dit."), ("dit", "net.length_regulator.", "lr."), ("speaker", "", "spk."),
+        ("vocoder", "generator.", "voc."), ("pitch", "", "pitch.")]
+    mut seen := Map[str, int]()
+    mut tables := List[Map[str, PtTensor]]()
+    for p in plan
+        if not seen.contains(p.0)
+            d := fs.map(opt[p.0]) else return Fail(msg: "cannot read {opt[p.0]}")
+            t := pt_read(d) else err
+                return Fail(msg: "{opt[p.0]}: {err.msg}")
+            seen[p.0] = files.len()
+            files.push(d)
+            tables.push(t)
+        k := seen[p.0]
+        n0 := items.len()
+        sw_fold(tables[k], k, p.1, p.2, mut items)
+        if items.len() == n0
+            return Fail(msg: "{opt[p.0]}: no tensors under `{p.1}`")
     cfile := path.join(opt["content"], "model.safetensors")
     cd := fs.map(cfile) else return Fail(msg: "cannot read {cfile}")
     ch := safetensors.read(cd) else err
@@ -61,7 +62,7 @@ pub fn sv_weights_cmd(args List[str]) ! Fail
         if e.name.starts_with("model.encoder.")
             items.push(SwItem(name: "content.encoder.{sw_content_name(e.name.slice(14, e.name.len()))}", shape: e.shape, part: -1,
                 t: none, v: none, st: e))
-    sw_write(out, pts, cd, mut items)?
+    sw_write(out, files, cd, mut items)?
     mut numbers := 0
     for it in items
         numbers += it.shape.fold(1, |a, s| a * s)
@@ -74,29 +75,32 @@ pub fn sw_content_name(k str) str
         .replace("self_attn.v_proj", "attn.value").replace("self_attn.out_proj", "attn.out")
         .replace("fc1", "mlp1").replace("fc2", "mlp2").replace("layer_norm", "ln_post")
 
-## The floating-point tensors of state dict `sd` of checkpoint `part`, weight norm folded, under `prefix`.
-fn sw_fold(pts List[TorchPt], part int, sd int, prefix str, mut items List[SwItem])
-    mut named := Map[str, TpTensor]()
-    mut order := List[str]()
-    for kt in pts[part].state_dict(sd)
-        k := if kt.0.starts_with("module.") then kt.0.slice(7, kt.0.len()) else kt.0
-        if not named.contains(k)
-            order.push(k)
-        named[k] = kt.1
-    for k in order
+## The floating-point tensors of checkpoint `part` under the dotted name `from` (a state dict), weight norm
+## folded, PyTorch's `module.` prefix dropped, named `prefix` + the rest.
+fn sw_fold(table Map[str, PtTensor], part int, from str, prefix str, mut items List[SwItem])
+    mut named := Map[str, PtTensor]()
+    for name, t in table
+        if not name.starts_with(from)
+            continue
+        k0 := name.slice(from.len(), name.len())
+        k := if k0.starts_with("module.") then k0.slice(7, k0.len()) else k0
+        named[k] = t
+    for k, t in named
         if k.ends_with(".weight_v") and named.contains("{k.slice(0, k.len() - 2)}_g")
             continue
-        t := named[k]
         if k.ends_with(".weight_g")
             base := k.slice(0, k.len() - 2)
             if v := named.get("{base}_v")
                 items.push(SwItem(name: "{prefix}{base}", shape: v.shape, part: part, t: t, v: v, st: none))
                 continue
-        if t.is_float()
+        if sw_is_float(t.dtype)
             items.push(SwItem(name: "{prefix}{k}", shape: t.shape, part: part, t: t, v: none, st: none))
 
+fn sw_is_float(dtype str) bool
+    dtype == "F32" or dtype == "F16" or dtype == "BF16" or dtype == "F64"
+
 ## Writes the safetensors file: header, then each tensor's single-precision numbers in name order.
-fn sw_write(out str, pts List[TorchPt], cd bytes, mut items List[SwItem]) ! Fail
+fn sw_write(out str, files List[bytes], cd bytes, mut items List[SwItem]) ! Fail
     mut at := Map[str, int]()
     for i in 0..items.len()
         at[items[i].name] = i
@@ -122,7 +126,7 @@ fn sw_write(out str, pts List[TorchPt], cd bytes, mut items List[SwItem]) ! Fail
     w.write_bytes(bytes.from_list(head)) else err
         return Fail(msg: "cannot write {tmp}: {err}")
     for it in items
-        data := sw_data(pts, cd, it)?
+        data := sw_data(files, cd, it)?
         w.write_bytes(data) else err
             return Fail(msg: "cannot write {tmp}: {err}")
     w.close() else err
@@ -131,35 +135,31 @@ fn sw_write(out str, pts List[TorchPt], cd bytes, mut items List[SwItem]) ! Fail
         return Fail(msg: "cannot write {out}: {err}")
 
 ## A tensor's single-precision little-endian bytes.
-fn sw_data(pts List[TorchPt], cd bytes, it SwItem) bytes ! Fail
+fn sw_data(files List[bytes], cd bytes, it SwItem) bytes ! Fail
     if e := it.st
         if e.dtype == "F32"
             return e.data(cd)
         xs := e.floats(cd) else err
             return Fail(msg: "{e.name}: {err.why}")
         return sw_f32(xs)
-    pt := pts[it.part]
+    d := files[it.part]
     t := it.t else return Fail(msg: "{it.name}: no tensor")
     if v := it.v
-        return sw_f32_from32(sw_weight_norm(pt.floats(t)?, pt.floats(v)?, v.shape))
-    if t.dtype == "F32" and sw_contiguous(t)
-        st := pt.stor.get(t.key) else return Fail(msg: "{it.name}: storage {t.key} is missing")
-        a := st.0 + t.offset * 4
-        b := a + t.count() * 4
-        if b > st.0 + st.1
-            return Fail(msg: "{it.name}: tensor past its storage")
-        return pt.d[a..b]
-    sw_f32(pt.floats(t)?)
+        return sw_f32_from32(sw_weight_norm(sw_floats(d, t)?, sw_floats(d, v)?, v.shape))
+    if t.dtype == "F32"
+        return pt_tensor_bytes(d, t)
+    sw_f32(sw_floats(d, t)?)
 
-fn sw_contiguous(t TpTensor) bool
-    mut want := 1
-    mut k := t.shape.len() - 1
-    while k >= 0
-        if t.shape[k] != 1 and t.stride[k] != want
-            return false
-        want *= t.shape[k]
-        k -= 1
-    true
+## A checkpoint tensor's numbers, row-major, widened to double.
+fn sw_floats(d bytes, t PtTensor) List[float] ! Fail
+    b := pt_tensor_bytes(d, t)
+    n := b.len() / pt_elem(t.dtype).max(1)
+    match t.dtype
+        "F32" => [x.to_float() for x in b.f32s_le(0, n)]
+        "F64" => b.f64s_le(0, n)
+        "F16" => b.f16s_le(0, n)
+        "BF16" => b.bf16s_le(0, n)
+        _ => Fail(msg: "{t.dtype} is not a floating-point type")
 
 fn sw_f32(xs List[float]) bytes
     mut b := List[u8]()
