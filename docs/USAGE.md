@@ -2603,8 +2603,10 @@ weight packed once at load into panels of 16 rows: one chain of fused multiply-a
 number instead of `scores32_f32`'s 16 partial sums, so the log-probabilities move in the
 last bits. Every word time stays the same as torchaudio's on the speech take (427 of 427)
 and a sung carol (265 of 265), and ctc values stay within the reference's 0.001 rounding.
-Tiles are 96 tokens by 256 outputs (`AIL_W2V_PT`, `AIL_W2V_PO`). The packed copies
-raise peak memory from 0.97 to 1.68 GB on the carol (cloud). `AIL_W2V_PANELS=0` keeps `scores32_f32`.
+Tiles are 96 tokens by 256 outputs (`AIL_W2V_PT`, `AIL_W2V_PO`). After packing, the file's pages
+of those weights are given back (`fs.drop`), so they are in memory once: peak 0.97 -> 1.37 GB
+on the carol, 0.93 GB on the speech (cloud). The convolutions with 16k output channels and few
+taps a step (convs 1-6) run on the same register tiles inside `std.audio.conv`. `AIL_W2V_PANELS=0` keeps `scores32_f32`.
 Cloud, 4 cores: speech 22.7 -> 21.1 s, carol 17.7 -> 15.5 s. `--check` also prints the
 largest ctc difference.
 
