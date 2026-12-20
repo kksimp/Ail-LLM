@@ -375,6 +375,15 @@ rendered by hand, with a default system text the template spells out as one lite
 a model with no template whose tokenizer has `<|im_start|>` and `<|im_end|>` is taken as
 ChatML. Any other template is an error.
 
+`--messages FILE.json` (with `--chat`) is the whole conversation instead, a list of
+`{"role", "content"}` (system, user and assistant turns), and `--no-think` sets the template's
+`enable_thinking` to false, as Hugging Face's `apply_chat_template(..., enable_thinking=False)`
+does (Qwen 3 and 3.5 then open the answer with an empty `<think>` block). `--prefill TEXT` is
+the start of the answer: it goes after the rendered prompt, and the output is what follows it.
+The music engine's lyric assistant runs this way: `ail-llm Qwen3.5-4B-MLX-4bit --chat --messages
+m.json --no-think -n 900 --temp 0.7 --top-p 0.8 --top-k 20 --presence-penalty 1.2 --sample-order
+mlx`. `ail-llm template MODEL --messages FILE.json --no-think` prints the prompt.
+
 Generation ends at an end-of-sequence id (`config.json` and `generation_config.json`), at
 `-n` tokens, or at a stop rule; the text that fires a rule is not output.
 `AIL_LLM_IGNORE_EOS=1` (for timing) drops the end-of-sequence ids, so a run decodes all `-n`
@@ -2596,6 +2605,27 @@ picture 31.9 dB 8-bit PSNR. Speed on 4 x86-64 cores at 256x256: 111 s (text enco
 four steps 82 s, VAE 5 s), peak 3.1 GB; PyTorch with bfloat16 weights limited to AVX2 480 s
 (text encoder 56 s, four steps 420 s, VAE 3 s), and 23 s with the box's AMX units.
 
+## Picture upscaling (`esrgan`)
+
+`esrgan` makes a picture 4 times larger with Real-ESRGAN (`realesrgan-x4plus`, BSD-3-Clause), the
+step the music engine runs after the image model for full-size covers. It reads the ncnn model files
+that the reference program `realesrgan-ncnn-vulkan` ships (`models/realesrgan-x4plus.param` and
+`.bin`) and runs their graph (`src/media/esrgan.ail`): 3x3 convolutions with their fused LeakyReLU,
+channel concatenations (never copied: a convolution reads the parts as it builds its rows), scaled
+sums, and nearest-neighbour doubling. Each convolution row is one `scores32_f32` product over the
+three input rows woven pixel by pixel. The picture goes through in tiles (`--tile`, 200 pixels)
+with a margin of 10 pixels mirrored past the picture's border, as the reference does, so the
+tiles join with no seam.
+
+```sh
+build/ail-llm esrgan path/to/models/realesrgan-x4plus cover.png cover4x.png --verbose
+```
+
+Against the reference program on the CPU's Vulkan (lavapipe, `-t 64`) on its 220x220 sample:
+52.7 dB PSNR, 73% of the numbers the same and 98% within 1 (the reference stores half-precision
+numbers on the GPU; the largest difference is 11). Speed on 4 x86-64 cores: 46 s for that picture
+(lavapipe 156 s), so a 1024x1024 cover takes minutes on the CPU; a GPU path is next.
+
 ## Layout
 
 ```
@@ -2604,6 +2634,7 @@ src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
 src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
+src/media/esrgan.ail   `ail-llm esrgan`: Real-ESRGAN x4 from ncnn's model files, in tiles
 src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder with cross-attention
 src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
 src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
