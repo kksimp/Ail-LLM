@@ -2462,8 +2462,9 @@ and residual as it writes, so there is no im2col copy and no separate elementwis
 one job whose heads are its phases. A window runs as one batch of 37 jobs: its activations stay on the
 device from the latents to the audio, each layer a buffer with 32 zero rows a side that every dilation
 reads as its padding. Weights go from the file straight to the device: each conv is read a few output
-channels at a time on every core, its weight norm folded in f64 and rounded to f32, so the decoder is never
-held whole on the host (load 2.6 to 1.1 s and peak 1.66 to 1.20 GB on a 4-core box, the same output bits). The context is still capped at the reach,
+channels a task on every core, its weight norm folded in f64 and rounded to f32, and copied to the device a
+batch of tasks at a time, so the host holds a few MB of weights at once (4-core box, lavapipe: load 2.6 to
+0.9 s, peak 1.66 to 0.78 GB, the same output bits; RTX 3070: load 0.8 s). The context is still capped at the reach,
 so a window can be longer than `--chunk` with the same output: windows are at least `AIL_VAE_GPU_CHUNK`
 frames (512; a 512-frame window holds about 1.5 GB of activations). Against the CPU path, on Mesa's
 lavapipe (a CPU Vulkan driver), a 1.6 s window and a 4 s song in 48-frame windows: 114 dB SNR, max abs
