@@ -2352,6 +2352,18 @@ Against PyTorch `float32` on the CPU (10 s source, 10 s reference) with the same
 resampled to 16 kHz as the converter resamples (`vc_sim.py` loads at 16 kHz with librosa, so the numbers can differ
 in the last digits), through the speaker encoder above, and the cosine of each vector with the reference's, -1..1.
 
+Fine-tuning on one voice (`src/media/seedvc_train.ail`; the engine's `vc_train.py` over the reference's `train.py`,
+the `seedvc train` command still to come) learns only the top 5 transformer layers and the head (the transformer's
+final norm and `final_mlp`), with the flow-matching L1 loss outside the prompt, the gradient norm clipped at 10 and
+AdamW (rate 1e-5, betas 0.9 and 0.98, eps 1e-6, weight decay 0.01, the rate times 0.999996 a step). The gradients are
+written by hand for that part (adaptive RMS norms, rotary attention, SwiGLU, the U-shaped skip's merge, the head);
+the frozen layers run forward only. `seedvc gradcheck WEIGHTS DUMPDIR` runs steps on the inputs
+`tools/media/seedvc_train_ref.py` dumps from PyTorch (random weights of the real shapes; nothing downloaded): on 160
+and 517 frames, with and without the condition dropout, the loss agrees to 7 digits, the velocity to 126 dB, every
+gradient of the 72 trainable tensors to 124 dB or better, and after each AdamW step no weight is more than 0.001 of
+a step from PyTorch's. One step of a 6 s clip (517 frames) takes 1.5 s forward and 2.0-2.3 s backward on 4 cloud
+cores.
+
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
 a reference's raw `f32` dumps. The diffusion transformer's attention runs with half-precision
 keys and values (AIL's `attend_f16`, about half the attention time; the engine itself runs the
