@@ -152,9 +152,9 @@ fn dm_tlayer(d bytes, h Map[str, DmTensor], p str, cross bool) DmTLayer ! Fail
     n3 := if cross then "{p}.norm3" else "{p}.norm2"
     DmTLayer(
         cross: cross,
-        q: DmW(d: d, off: ip.off, rows: c, cols: c, bias: ib[0..c]),
-        k: DmW(d: d, off: ip.off + 2 * c * c, rows: c, cols: c, bias: ib[c..2 * c]),
-        v: DmW(d: d, off: ip.off + 4 * c * c, rows: c, cols: c, bias: ib[2 * c..3 * c]),
+        q: dm_w(d, ip.off, c, c, ib[0..c]),
+        k: dm_w(d, ip.off + 2 * c * c, c, c, ib[c..2 * c]),
+        v: dm_w(d, ip.off + 4 * c * c, c, c, ib[2 * c..3 * c]),
         out: dm_cw(d, h, "{a}.out_proj")?,
         lin1: dm_cw(d, h, "{p}.linear1")?,
         lin2: dm_cw(d, h, "{p}.linear2")?,
@@ -457,33 +457,28 @@ fn dm_mean_std(x List[float])(float, float)
 ## `f * t1 + t` at frequency row `f`, frame `t`).
 fn dm_pos2d(c int, fr int, t1 int) List[float]
     half := c / 2
-    mut out := List[float]()
-    out.reserve(c * fr * t1)
     div := [((2 * i).to_float() * -(10000.0.ln() / half.to_float())).exp() for i in 0..half / 2]
-    for f in 0..fr
-        for t in 0..t1
-            for ch in 0..c
-                v := if ch < half
-                    i := ch / 2
-                    if ch % 2
-                        == 0 then (t.to_float() * div[i]).sin() else (t.to_float() * div[i]).cos()
-                else
-                    i := (ch - half) / 2
-                    if ch % 2
-                        == 0 then (f.to_float() * div[i]).sin() else (f.to_float() * div[i]).cos()
-                out.push(v)
+    mut out := [0.0 for _ in 0..c * fr * t1]
+    par for tok in 0..fr * t1
+        f := (tok / t1).to_float()
+        t := (tok % t1).to_float()
+        for i in 0..half / 2
+            out[tok * c + 2 * i] = (t * div[i]).sin()
+            out[tok * c + 2 * i + 1] = (t * div[i]).cos()
+            out[tok * c + half + 2 * i] = (f * div[i]).sin()
+            out[tok * c + half + 2 * i + 1] = (f * div[i]).cos()
     out
 
 ## The 1-D sine embedding of the waveform tokens: cosines then sines.
 fn dm_pos1d(c int, n int) List[float]
     half := c / 2
-    mut out := List[float]()
-    out.reserve(c * n)
-    for t in 0..n
-        for ch in 0..c
-            i := ch % half
-            ph := t.to_float() / 10000.0.pow(i.to_float() / (half - 1).to_float())
-            out.push(if ch < half then ph.cos() else ph.sin())
+    div := [10000.0.pow(i.to_float() / (half - 1).to_float()) for i in 0..half]
+    mut out := [0.0 for _ in 0..c * n]
+    par for t in 0..n
+        for i in 0..half
+            ph := t.to_float() / div[i]
+            out[t * c + i] = ph.cos()
+            out[t * c + half + i] = ph.sin()
     out
 
 ## Multi-head attention (8 heads) of the `nq` tokens `qx` over the `nk`
@@ -491,7 +486,7 @@ fn dm_pos1d(c int, n int) List[float]
 ## Keys and values go to `attend_f32` (AIL type.bytes.65) as blocks of 16
 ## positions of little-endian `f32` (all heads of a position together), read
 ## in place; the softmax runs inside the kernel, block by block.
-fn dm_attn(qx List[float], nq int, kx List[float], nk int, l DmTLayer) List[float]
+fn dm_attn(qx List[float], nq int, kx List[float], nk int, l DmTLayer) DmParts
     c := l.q.rows
     heads := 8
     hd := c / heads
@@ -508,15 +503,24 @@ fn dm_attn(qx List[float], nq int, kx List[float], nk int, l DmTLayer) List[floa
         dm_attn_head(q, ks, vs, nk, c, hd, i / nr, ((i % nr) * per).min(nq), ((i % nr + 1) * per).min(nq)) par
         for i in 0..heads * nr
     ]
+    # The heads back together, position by position, in the parts the output
+    # product splits `nq` into (each task gathers its own).
+    lp := dm_per(nq)
+    os := [dm_attn_gather(parts, nr, per, heads, hd, (i * lp).min(nq), ((i + 1) * lp).min(nq)) par for i in 0..dm_tasks(nq)]
+    dm_lin_parts_of(DmParts(parts: os, per: lp, width: c), nq, l.out, Plain)
+
+## Positions `a..b` of the attention outputs (all heads) from the parts of
+## `dm_attn`'s tasks (head `hh`, range `r` at `hh * nr + r`).
+fn dm_attn_gather(parts List[List[float]], nr int, per int, heads int, hd int, a int, b int) List[float]
     mut o := List[float]()
-    o.reserve(nq * c)
-    for t in 0..nq
+    o.reserve((b - a) * heads * hd)
+    for t in a..b
         r := t / per
         for hh in 0..heads
             pt := parts[hh * nr + r]
             at := (t - r * per) * hd
             o.extend(pt[at..at + hd])
-    dm_lin(o, nq, l.out)
+    o
 
 ## Block `j` of 16 positions of the parts `x` (`c` numbers a position) as
 ## little-endian `f32`; positions past `n` are zeros (no row reaches them).
@@ -568,10 +572,10 @@ fn dm_tlayer_run(mut x List[float], n int, kv List[float], nk int, l DmTLayer)
         dm_attn(y, n, dm_layer_norm(kv, nk, c, l.n2g, l.n2b), nk, l)
     else
         dm_attn(y, n, y, n, l)
-    dm_add_scaled(mut x, a, l.gamma1, c)
+    dm_add_scaled_parts(mut x, a, l.gamma1, c)
     y2 := dm_layer_norm(x, n, c, l.n3g, l.n3b)
-    f := dm_lin(dm_lin_act(y2, n, l.lin1, Gelu), n, l.lin2)
-    dm_add_scaled(mut x, f, l.gamma2, c)
+    f := dm_lin_parts_of(dm_lin_parts(y2, n, l.lin1, Gelu), n, l.lin2, Plain)
+    dm_add_scaled_parts(mut x, f, l.gamma2, c)
     dm_group_norm(mut x, 1, n, c, l.nog, l.nob, 0.00001, false)
 
 ## The model on one segment: `mix` is 2 channels of `DM_SEG` samples; the
