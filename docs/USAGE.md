@@ -2470,6 +2470,22 @@ bias or residual adds run in one task that reads its input rows in place. `SV_VO
 the pieces one at a time through the old path (the waveforms agree to 2e-5). `SV_PROF=2` times
 one part of each convolution step by step (activation, taps, product, end).
 
+The activation runs in single precision, as PyTorch does (`SV_ACT32=0` runs it in doubles): on
+4 cloud cores pieces take about 10% less time and the whole window about 5% less, at 98 dB
+against PyTorch. Convolutions of 48 to 192 input channels use the weights as the product's rows
+and read the activation in place (`SV_SWAP=0` gathers taps instead; `SV_SWAP24=1` also pads 24
+channels to 32, which is no faster). More settings, for timing only:
+
+| setting | what it does | default |
+|---|---|---|
+| `SV_VTK` | numbers in a part | 49,152 (the PC: 24,576-49,152 best, 12,288 3x slower) |
+| `SV_VBATCH` | pieces in one pass | 0, all of them |
+| `SV_GC_MB` | heap goal around the vocoder (`gc.tune`) | 0, off (1,024: half the page faults, +400 MB) |
+| `SV_TT`, `SV_TC`, `SV_TH` | late stages in tiles of `SV_TT / c` tokens, at least `SV_TH` halos | 0, off (slower on 4 cores) |
+
+`AIL_HUGE_PAGES=1` with `AIL_GC_GOAL_MB=2048` cut a 10 s clip's page faults from 2.5 million
+to 14,000 on 4 cloud cores, for 1-5% of the time.
+
 The vocoder alone on 4 x86-64 cores (cloud Xeon, 2026-12-20, 10 s clip, all on one box):
 
 | vocoder | ail-llm | before (main 7bccbd6) | PyTorch AVX2 only |
