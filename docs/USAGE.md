@@ -426,8 +426,23 @@ architecture `acestep-lm`) load as Qwen3 (`src/llm/acestep.ail` renames the head
 mode only; `--device`, `--max-seq`, `--no-fa`, `--no-batch-cfg` and `--clamp-fp16` are taken
 and ignored. Against ace-lm on the CPU (0.6B Q8_0, 2026-12-19): phase 2's prompt ids are the
 same, phase 1's greedy text the same but one digit, and phase 2's first code distribution
-within 0.013 nats (KL); the codes themselves differ, as any two backends' do. It runs on the
-CPU for now.
+within 0.013 nats (KL); the codes themselves differ, as any two backends' do. On the CPU it
+takes the runner's defaults: products that round their inputs to 8 bits (`--act 8`, as ggml's CPU
+products do) and a half-precision cache (as acestep.cpp's); `--exact` gives single precision
+and a double-precision cache. Phase 2 reads only the head rows it samples from (the end token
+and the audio codes, 65,560 of 217,204, as acestep.cpp's partial head), with the same bits as
+the whole head. Any `--device` but `CPU` runs the GPU plan (`src/llm/gq3.ail`).
+
+| 0.6B planner, CPU (cloud x86-64, 4 threads, 2026-12-20) | 30 s song | 3-min song |
+|---|---|---|
+| ail-llm before (now `--exact`, whole head) | 58.3 s | 176.8 s |
+| ail-llm | 17.4 s | 52.2 s |
+| acestep.cpp ace-lm, as built | 32.5 s | 95.5 s |
+| acestep.cpp ace-lm, AVX2-only build | 28.1 s | 94.8 s |
+
+Same request and seeds (tempo, key and metre left to the planner): every run plans 115 BPM in
+C# major. acestep.cpp's planner takes half the logical cores (2 here: 172.3 s for the 3-min song); these
+rows give it 4 (a one-line local patch of `backend_cpu_n_threads`).
 
 **The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8]` runs
 acestep.cpp's `ace-synth` text side (`src/media/ace_front.ail`, ported from its MIT sources):
