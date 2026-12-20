@@ -2400,9 +2400,17 @@ loader does at batch 1, each with a random prompt (`floor(rand * (frames - 1))` 
 at a uniform time and class dropout one time in ten. It prints the reference's `epoch E, step S, loss: L` every 10
 steps (the loss smoothed by 0.99) and `{"event": "trained", "model": ...}` at the end, and writes
 `OUT/ft_model.ail.safetensors`: WEIGHTS with the trained tensors replaced (same header and offsets), which `seedvc
-run` and `convert` take in place of WEIGHTS. The "other voice" copy the reference makes of each clip with OpenVoice
-(`S_alt`, what the model learns to undo) is not in AIL yet: until it is, `S_alt` is the clip's own content and the
-final line says `"alt": false`. `tools/media/seedvc_random.py` writes random checkpoints of every part at the real
+run` and `convert` take in place of WEIGHTS. What the model learns to undo is the reference's "other voice" copy of
+each clip (`S_alt`): every step, the clip at 22.05 kHz goes through OpenVoice V2's tone-color converter
+(`src/media/seedvc_ov.ail`) from its own speaker vector to a random one of Seed-VC's table, back to 44.1 kHz and
+16 kHz, and through the content encoder. The converter and the table come into WEIGHTS with `seedvc weights ...
+--openvoice converter/checkpoint.pth --se-db se_db.pt` (`ov.`, `ov.se_db`); without them `S_alt` is the clip's own
+content and the last line says `"alt": false`. `seedvc ovcheck WEIGHTS DUMPDIR` compares the converter with
+`tools/media/seedvc_ov_ref.py`'s PyTorch dumps (random weights of the real shapes): spectrogram 136 dB, speaker vector
+141 dB, posterior 124 dB, flow 144 dB, audio 128 dB. Its decoder is about 5x slower than PyTorch on the 4 cloud
+cores (2.0 s against 0.4 s for 2.5 s of audio; PyTorch uses AVX-512 there, AIL's products AVX2), and the content
+encoder always runs a whole 30 s window, so a step of a few seconds of audio takes about 11 s on those cores.
+`tools/media/seedvc_random.py` writes random checkpoints of every part at the real
 shapes for testing where the real ones are not at hand.
 
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
