@@ -375,6 +375,15 @@ rendered by hand, with a default system text the template spells out as one lite
 a model with no template whose tokenizer has `<|im_start|>` and `<|im_end|>` is taken as
 ChatML. Any other template is an error.
 
+`--messages FILE.json` (with `--chat`) is the whole conversation instead, a list of
+`{"role", "content"}` (system, user and assistant turns), and `--no-think` sets the template's
+`enable_thinking` to false, as Hugging Face's `apply_chat_template(..., enable_thinking=False)`
+does (Qwen 3 and 3.5 then open the answer with an empty `<think>` block). `--prefill TEXT` is
+the start of the answer: it goes after the rendered prompt, and the output is what follows it.
+The music engine's lyric assistant runs this way: `ail-llm Qwen3.5-4B-MLX-4bit --chat --messages
+m.json --no-think -n 900 --temp 0.7 --top-p 0.8 --top-k 20 --presence-penalty 1.2 --sample-order
+mlx`. `ail-llm template MODEL --messages FILE.json --no-think` prints the prompt.
+
 Generation ends at an end-of-sequence id (`config.json` and `generation_config.json`), at
 `-n` tokens, or at a stop rule; the text that fires a rule is not output.
 `AIL_LLM_IGNORE_EOS=1` (for timing) drops the end-of-sequence ids, so a run decodes all `-n`
@@ -2212,7 +2221,8 @@ widened once for all their rows (the same numbers as one token at a time).
 
 `demucs` splits a song into four stems (drums, bass, other, vocals) with the hybrid
 transformer splitter the music engine uses, read from its safetensors file: the PyTorch
-package's (half precision, read in place) or the MLX separator's own
+package's (half precision, read in place: `955717e8.safetensors` from Hugging Face's
+`adefossez/HTDemucs`, which the package itself downloads) or the MLX separator's own
 (`~/.cache/demucs-mlx/htdemucs.safetensors`, the same numbers in single precision with
 other names and layouts, turned into the first form on load; `src/media/demucs.ail`). A 4096-point STFT branch (real and
 imaginary parts as channels) and a waveform branch each run four encoder layers, a
@@ -2238,6 +2248,7 @@ a quarter, and the segments are cross-faded with a triangular weight.
 | `--seed S` | the shifts' seed (0) |
 | `--overlap F` | segment overlap (0.25) |
 | `--verbose` | each segment's time on standard error; `DM_PROF=1` times each layer |
+| `--gpu` | the network on the GPU (below); where there is none, a message and the CPU |
 
 The input is a WAV file (16, 24 or 32-bit integers or 32/64-bit float; mono is taken as
 two equal channels). Another rate than 44.1 kHz (the engine renders 48 kHz) is resampled to
@@ -2271,6 +2282,27 @@ converted and the input file's bytes die after decoding: on 4 cloud cores the 3 
 1.39 GB with PyTorch's file (it was 3.0 GB, then 2.2 GB) and the 20 s song at 0.93 GB (1.31 GB). GELU and the gates' sigmoids run as plain passes the
 compiler vectorizes. About a third of the CPU time is the product kernel itself; attention's
 `softmax_rows` and its narrow (64-number) products are the largest part left.
+
+### On the GPU (`--gpu`)
+
+With `--gpu` (`src/media/demucs_gpu.ail`) every layer runs on the device; the STFT, its
+inverse and the input normalizations stay on the CPU. A segment is always 7.8 s, so the
+whole forward pass is built once at load as one list of 633 jobs over fixed buffers, and each
+segment writes its two inputs, runs that list in one submission and reads its two outputs.
+Every product is one kernel, `dmg_conv`: a 64 x 64 tile of keys by heads (std.gpu.conv's
+windowed product, with a 2-D key), so the strided, dilated and 3x3 convolutions read their
+taps with zero padding straight from channels-last activations, the transposed convolutions
+are products over two input steps whose heads are the four output phases, and attention is
+two products a head (scores, then the values transposed) around a softmax. The norms, GLU,
+the residual branches' norm + GLU + scale, layer norm and the adds are plain kernels. f32
+throughout, the weights the file's halves widened. Values that die inside a layer share
+buffers by role: 647 MB of activations and 170 MB of weights. A segment that fails on the
+device runs on the CPU.
+
+Against the CPU path on Mesa's lavapipe (a CPU Vulkan driver, `AIL_GPU=vulkan`), 10 s of a
+song (two segments): every stem within 1.2e-6 (SNR 111-125 dB; a near-silent stem 79 dB at
+7.7e-8). lavapipe takes 33 s a segment on 4 cores (the CPU path 3.9 s); the Mac's speed is
+still to be measured.
 
 ## Dereverberation (`dereverb`)
 
@@ -2306,20 +2338,26 @@ half the time) and the attention kernel at 16 numbers a head.
 `seedvc` sings or speaks a source clip in the voice of a reference clip with the 44.1 kHz,
 pitch-conditioned flow-matching voice converter the music engine uses (`src/media/seedvc*.ail`).
 Its five networks are read from one single-precision safetensors file that
-`tools/media/seedvc_convert.py` writes once from the PyTorch checkpoints (pickles; PyTorch is
-needed for that step only):
+`seedvc weights` writes once from the PyTorch checkpoints, read without PyTorch
+(`src/media/torchfile.ail`, as `pt2st`):
 
 ```sh
-python3 tools/media/seedvc_convert.py seedvc.safetensors --dit DIT.pth --speaker SPEAKER.bin \
+./run.sh seedvc weights seedvc.safetensors --dit DIT.pth --speaker SPEAKER.bin \
     --vocoder GENERATOR.pt --pitch PITCH.pt --content CONTENT_DIR
 ./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0]
 ./run.sh seedvc run seedvc.safetensors jobs.json     # the engine's worker (vc_run.py's jobs file)
+./run.sh seedvc sim seedvc.safetensors reference.wav a.wav [b.wav ...]   # voice match (vc_sim.py): {"sims": [...]}
 ```
 
 `DIT.pth` is the converter's checkpoint (`net.cfm`, `net.length_regulator`; a fine-tuned one
 converts the same way), `SPEAKER.bin` the speaker encoder, `GENERATOR.pt` the 44.1 kHz
 vocoder, `PITCH.pt` the pitch tracker and `CONTENT_DIR` the content encoder's transformers
-directory. The conversion is the reference's `inference.py` as the engine's worker runs it
+directory. Names get the prefixes `dit.`, `lr.`, `spk.`, `voc.`, `pitch.` and `content.`,
+weight-norm pairs are folded into `weight`, and integer buffers are left out. The file is
+byte for byte the one `tools/media/seedvc_convert.py` (the PyTorch reference, kept for
+checking) writes, except the folded weight-norm weights: their norm is summed in double
+precision, so they can differ from PyTorch's by 2 units in the last place. On 58 M numbers
+it takes 0.3 s; the Python converter 2.5 s. The conversion is the reference's `inference.py` as the engine's worker runs it
 (pitch conditioning on, automatic pitch matching off, cfg 0.7, 30 steps): both clips at
 44.1 kHz (the reference cut to 25 s), resampled to 16 kHz as torchaudio does; content
 features (a 12-layer speech encoder over the 30 s log-mel window), the reference's speaker
@@ -2348,6 +2386,43 @@ Against PyTorch `float32` on the CPU (10 s source, 10 s reference) with the same
 | one estimator pass (first velocity) | 123 dB | 2.4e-4 |
 | 30 diffusion steps (mels) | 127 dB | 1.2e-4 |
 | vocoder (waveform) | 97 dB | 3.1e-4 |
+
+`sim` is the music engine's voice match (the vocal polish watchdog's `vc_sim.py`): each clip at 44.1 kHz,
+resampled to 16 kHz as the converter resamples (`vc_sim.py` loads at 16 kHz with librosa, so the numbers can differ
+in the last digits), through the speaker encoder above, and the cosine of each vector with the reference's, -1..1.
+
+Fine-tuning on one voice (`src/media/seedvc_train.ail`; the engine's `vc_train.py` over the reference's `train.py`)
+learns only the top 5 transformer layers and the head (the transformer's
+final norm and `final_mlp`), with the flow-matching L1 loss outside the prompt, the gradient norm clipped at 10 and
+AdamW (rate 1e-5, betas 0.9 and 0.98, eps 1e-6, weight decay 0.01, the rate times 0.999996 a step). The gradients are
+written by hand for that part (adaptive RMS norms, rotary attention, SwiGLU, the U-shaped skip's merge, the head);
+the frozen layers run forward only. `seedvc gradcheck WEIGHTS DUMPDIR` runs steps on the inputs
+`tools/media/seedvc_train_ref.py` dumps from PyTorch (random weights of the real shapes; nothing downloaded): on 160
+and 517 frames, with and without the condition dropout, the loss agrees to 7 digits, the velocity to 126 dB, every
+gradient of the 72 trainable tensors to 124 dB or better, and after each AdamW step no weight is more than 0.001 of
+a step from PyTorch's. One step of a 6 s clip (517 frames) takes 1.5 s forward and 2.0-2.3 s backward on 4 cloud
+cores.
+
+`ail-llm seedvc train WEIGHTS JOB.json` is the whole run (`src/media/seedvc_fit.ail`), with the engine's job file:
+`{"data": DIR, "out": DIR, "steps": 600, "train_layers": 5}` (and `"seed"`). Every `.wav` under `data` of 1 to 30 s
+is a clip (others print the reference's "too short or too long, skipping"); each is read once for its mels, content
+features, pitch and speaker style. Steps go through the clips in a fresh shuffled order each pass, as the reference's
+loader does at batch 1, each with a random prompt (`floor(rand * (frames - 1))` frames, none one time in ten), noise
+at a uniform time and class dropout one time in ten. It prints the reference's `epoch E, step S, loss: L` every 10
+steps (the loss smoothed by 0.99) and `{"event": "trained", "model": ...}` at the end, and writes
+`OUT/ft_model.ail.safetensors`: WEIGHTS with the trained tensors replaced and the training's `ov.` tensors left out,
+which `seedvc run` and `convert` take in place of WEIGHTS. What the model learns to undo is the reference's "other voice" copy of
+each clip (`S_alt`): every step, the clip at 22.05 kHz goes through OpenVoice V2's tone-color converter
+(`src/media/seedvc_ov.ail`) from its own speaker vector to a random one of Seed-VC's table, back to 44.1 kHz and
+16 kHz, and through the content encoder. The converter and the table come into WEIGHTS with `seedvc weights ...
+--openvoice converter/checkpoint.pth --se-db se_db.pt` (`ov.`, `ov.se_db`); without them `S_alt` is the clip's own
+content and the last line says `"alt": false`. `seedvc ovcheck WEIGHTS DUMPDIR` compares the converter with
+`tools/media/seedvc_ov_ref.py`'s PyTorch dumps (random weights of the real shapes): spectrogram 136 dB, speaker vector
+141 dB, posterior 124 dB, flow 144 dB, audio 128 dB. Its decoder is about 5x slower than PyTorch on the 4 cloud
+cores (2.0 s against 0.4 s for 2.5 s of audio; PyTorch uses AVX-512 there, AIL's products AVX2), and the content
+encoder always runs a whole 30 s window, so a step of a few seconds of audio takes about 11 s on those cores.
+`tools/media/seedvc_random.py` writes random checkpoints of every part at the real
+shapes for testing where the real ones are not at hand.
 
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
 a reference's raw `f32` dumps. Attention (diffusion transformer and content encoder) runs
@@ -2396,16 +2471,49 @@ PyTorch with AVX2 does the whole pass in 2.9 s, ail-llm in 5.0 s. The vocoder's 
 run at 9-70 GMAC/s (narrow stages are slowest). Closing the rest is AIL kernel work
 (a fused f32 product, cheaper narrow convolutions).
 
+## PyTorch checkpoints (`pt2st`)
+
+`pt2st` turns a PyTorch checkpoint (`torch.save`: `pytorch_model.bin`, `.pt`, `.pth`, `.th`)
+into a safetensors file, in AIL (`src/media/torchfile.ail`), so the models that ship only as
+pickles need no Python. The file is a zip archive (entries stored) of a pickle and the raw
+storages, or, when saved before PyTorch 1.6 or with `_use_new_zipfile_serialization=False`,
+the legacy form (five pickles, then the storages one after another); both read. the pickle runs on a small machine that knows dicts, lists, tuples, numbers,
+strings, `collections.OrderedDict` and torch's tensor rebuild calls. Any other class becomes
+an opaque object (its tensors are not kept) and nothing is imported or called, so an untrusted
+file can't run code. Tensors in nested dicts get dotted names (`net.cfm.x.weight`); a view is
+written in row-major order.
+
+```sh
+./run.sh pt2st IN.pt OUT.safetensors [--select NAME] [--f32] [--ints]
+./run.sh pt2st IN.pt --list
+```
+
+| option | what it does |
+|---|---|
+| `--select NAME` | only the tensors under `NAME.` (a dotted prefix), with it taken off their names |
+| `--f32` | every float tensor as F32 (F16, BF16 and F64 widened or rounded) |
+| `--ints` | integer and bool tensors too (left out by default) |
+| `--list` | each tensor's name, dtype and shape |
+
+Without options the output is `tools/pt_to_safetensors.py`'s byte for byte (float tensors,
+names sorted, dtypes kept): checked on the CLAP model's `pytorch_model.bin` (534 tensors,
+0.6 s), and every tensor of the voice converter's DiT `.pth` (nested `net`), the speaker
+encoder's `.bin` and the pitch tracker's F16 `.pt` equal to `torch.load`'s, also with `--f32`.
+A legacy-form file gives the same tensors as the zip form of the same object (checked with
+views, F16, BF16, F64, a scalar and a `Parameter`). Storage views of other storages (PyTorch
+before 0.4) are refused with a message. `pt_read(d)` gives the tensors' byte ranges
+in a mapped file for a loader that wants to read a checkpoint in place.
+
 ## Sound tags (`clap`)
 
 `clap` describes a song with the contrastive audio-text model the music engine's tagger
 uses (`clap_tags.py`; `src/media/clap.ail`): a Swin transformer over a log-mel image of the
 audio (HTSAT) and a RoBERTa text encoder, each followed by a two-layer projection. The weights
 are read in place from a single-precision safetensors file in the model's folder, made once
-from its PyTorch file; the tokenizer is the folder's `tokenizer.json`.
+from its PyTorch file by `pt2st` (below; no Python); the tokenizer is the folder's `tokenizer.json`.
 
 ```sh
-python3 tools/pt_to_safetensors.py MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once
+./run.sh pt2st MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once
 ./run.sh clap MODEL_DIR song.wav [--prompts prompts.json]
 ```
 
@@ -2431,6 +2539,40 @@ Speed on 4 x86-64 cores (AVX-512), three clips: the whole run 2.3-2.5 s, PyTorch
 (1.3 s limited to AVX2); the audio side 1.2 s, PyTorch 0.49-0.64 s (0.62-0.76 s with AVX2),
 where the gap is the thin products of the first stages (128 and 256 inputs a token). Peak
 memory 0.97 GB, PyTorch 1.25 GB.
+## Word alignment (`fa-serve`)
+
+`fa-serve` is the music engine's fine word aligner (`engine/fa.py`; `src/media/w2v.ail`,
+`src/media/w2v_align.ail`): wav2vec2 base fine-tuned on 960 h of LibriSpeech for English
+letters, torchaudio's `WAV2VEC2_ASR_BASE_960H` (MIT). Its weights are the same numbers as
+[facebook/wav2vec2-base-960h](https://huggingface.co/facebook/wav2vec2-base-960h)'s
+`model.safetensors`, read in place (360 MB of singles, no conversion); torchaudio's head
+keeps rows 0 and 4-31 of that file's 32 (the blank, `|`, 26 letters and `'`).
+
+```sh
+./run.sh fa-serve model.safetensors vocals.wav
+```
+
+It reads the vocal as `fa.load_vocals` does (channels averaged, torchaudio's resample to
+16 kHz) and prints `{"ready": true, "total": SECONDS}`. Each line on standard input,
+`{"ws": S, "we": E, "words": ["LETTERS", ...]}`, is answered with
+`{"placed": [[k, start, end, ctc], ...]}`: the window's audio through the model, the CTC
+forced alignment of the words' letters joined by `|` (torchaudio's `forced_align`, a
+Viterbi pass kept in singles with its tie order), the letter spans (`merge_tokens`), and
+for each word its first letter's start, its last letter's end and the mean probability of
+its letters, rounded to 3 places as Python rounds. Lyric Studio runs it for `studio words`.
+
+Checked against torchaudio on the engine's test take (195 s, 62 line windows, 752 words;
+`tools/w2v/ref.py` writes the reference, then `fa-serve MODEL VOCALS --check REF.jsonl`
+compares): every start and end the same, 749 of the 752 ctc values the same and 3 off by
+0.001 (the model's sums in another order). Through Lyric Studio's whole fine
+pass (`studio words fine`, 806 words with ad-libs) every time matches `fa.py` and 3 ctc
+values differ in the third place. The convolutions, products and attention run in single
+precision (`std.audio.conv`, `scores32_f32`), norms, softmax and GELU in double.
+
+Speed on 4 x86-64 cores: 46-52 s for the 62 windows, PyTorch 17 s (the convolutions and the
+products are the gap); peak memory 0.88 GB, PyTorch
+0.92 GB. `AIL_W2V_PROF=1` times each stage.
+
 ## The music VAE (`ace vae`)
 
 `ace vae decode` turns the music model's latents (64 numbers a frame, 25 frames a second) into
@@ -2479,8 +2621,9 @@ and residual as it writes, so there is no im2col copy and no separate elementwis
 one job whose heads are its phases. A window runs as one batch of 37 jobs: its activations stay on the
 device from the latents to the audio, each layer a buffer with 32 zero rows a side that every dilation
 reads as its padding. Weights go from the file straight to the device: each conv is read a few output
-channels at a time on every core, its weight norm folded in f64 and rounded to f32, so the decoder is never
-held whole on the host (load 2.6 to 1.1 s and peak 1.66 to 1.20 GB on a 4-core box, the same output bits). The context is still capped at the reach,
+channels a task on every core, its weight norm folded in f64 and rounded to f32, and copied to the device a
+batch of tasks at a time, so the host holds a few MB of weights at once (4-core box, lavapipe: load 2.6 to
+0.9 s, peak 1.66 to 0.78 GB, the same output bits; RTX 3070: load 0.8 s). The context is still capped at the reach,
 so a window can be longer than `--chunk` with the same output: windows are at least `AIL_VAE_GPU_CHUNK`
 frames (512; a 512-frame window holds about 1.5 GB of activations). Against the CPU path, on Mesa's
 lavapipe (a CPU Vulkan driver), a 1.6 s window and a 4 s song in 48-frame windows: 114 dB SNR, max abs
@@ -2547,6 +2690,27 @@ picture 31.9 dB 8-bit PSNR. Speed on 4 x86-64 cores at 256x256: 111 s (text enco
 four steps 82 s, VAE 5 s), peak 3.1 GB; PyTorch with bfloat16 weights limited to AVX2 480 s
 (text encoder 56 s, four steps 420 s, VAE 3 s), and 23 s with the box's AMX units.
 
+## Picture upscaling (`esrgan`)
+
+`esrgan` makes a picture 4 times larger with Real-ESRGAN (`realesrgan-x4plus`, BSD-3-Clause), the
+step the music engine runs after the image model for full-size covers. It reads the ncnn model files
+that the reference program `realesrgan-ncnn-vulkan` ships (`models/realesrgan-x4plus.param` and
+`.bin`) and runs their graph (`src/media/esrgan.ail`): 3x3 convolutions with their fused LeakyReLU,
+channel concatenations (never copied: a convolution reads the parts as it builds its rows), scaled
+sums, and nearest-neighbour doubling. Each convolution row is one `scores32_f32` product over the
+three input rows woven pixel by pixel. The picture goes through in tiles (`--tile`, 200 pixels)
+with a margin of 10 pixels mirrored past the picture's border, as the reference does, so the
+tiles join with no seam.
+
+```sh
+build/ail-llm esrgan path/to/models/realesrgan-x4plus cover.png cover4x.png --verbose
+```
+
+Against the reference program on the CPU's Vulkan (lavapipe, `-t 64`) on its 220x220 sample:
+52.7 dB PSNR, 73% of the numbers the same and 98% within 1 (the reference stores half-precision
+numbers on the GPU; the largest difference is 11). Speed on 4 x86-64 cores: 46 s for that picture
+(lavapipe 156 s), so a 1024x1024 cover takes minutes on the CPU; a GPU path is next.
+
 ## Layout
 
 ```
@@ -2555,6 +2719,7 @@ src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
 src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
+src/media/esrgan.ail   `ail-llm esrgan`: Real-ESRGAN x4 from ncnn's model files, in tiles
 src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder with cross-attention
 src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
 src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
@@ -2608,6 +2773,8 @@ src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance a
 src/media/ace_dit_gpu.ail the DiT's Q8_0 products on the GPU (`--gpu`)
 src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
+src/media/torchfile.ail `ail-llm pt2st`: PyTorch checkpoints (zip or legacy form) read in AIL, written as safetensors
+src/media/demucs_gpu.ail `demucs --gpu`: the splitter's network on the GPU, one list of jobs a segment
 src/llm/media.ail      products for the media models: GGUF weights by name, 8-bit token-batched matmuls
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
