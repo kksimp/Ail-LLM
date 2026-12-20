@@ -2329,20 +2329,26 @@ half the time) and the attention kernel at 16 numbers a head.
 `seedvc` sings or speaks a source clip in the voice of a reference clip with the 44.1 kHz,
 pitch-conditioned flow-matching voice converter the music engine uses (`src/media/seedvc*.ail`).
 Its five networks are read from one single-precision safetensors file that
-`tools/media/seedvc_convert.py` writes once from the PyTorch checkpoints (pickles; PyTorch is
-needed for that step only):
+`seedvc weights` writes once from the PyTorch checkpoints, read without PyTorch
+(`src/media/torchfile.ail`, as `pt2st`):
 
 ```sh
-python3 tools/media/seedvc_convert.py seedvc.safetensors --dit DIT.pth --speaker SPEAKER.bin \
+./run.sh seedvc weights seedvc.safetensors --dit DIT.pth --speaker SPEAKER.bin \
     --vocoder GENERATOR.pt --pitch PITCH.pt --content CONTENT_DIR
 ./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0]
 ./run.sh seedvc run seedvc.safetensors jobs.json     # the engine's worker (vc_run.py's jobs file)
+./run.sh seedvc sim seedvc.safetensors reference.wav a.wav [b.wav ...]   # voice match (vc_sim.py): {"sims": [...]}
 ```
 
 `DIT.pth` is the converter's checkpoint (`net.cfm`, `net.length_regulator`; a fine-tuned one
 converts the same way), `SPEAKER.bin` the speaker encoder, `GENERATOR.pt` the 44.1 kHz
 vocoder, `PITCH.pt` the pitch tracker and `CONTENT_DIR` the content encoder's transformers
-directory. The conversion is the reference's `inference.py` as the engine's worker runs it
+directory. Names get the prefixes `dit.`, `lr.`, `spk.`, `voc.`, `pitch.` and `content.`,
+weight-norm pairs are folded into `weight`, and integer buffers are left out. The file is
+byte for byte the one `tools/media/seedvc_convert.py` (the PyTorch reference, kept for
+checking) writes, except the folded weight-norm weights: their norm is summed in double
+precision, so they can differ from PyTorch's by 2 units in the last place. On 58 M numbers
+it takes 0.3 s; the Python converter 2.5 s. The conversion is the reference's `inference.py` as the engine's worker runs it
 (pitch conditioning on, automatic pitch matching off, cfg 0.7, 30 steps): both clips at
 44.1 kHz (the reference cut to 25 s), resampled to 16 kHz as torchaudio does; content
 features (a 12-layer speech encoder over the 30 s log-mel window), the reference's speaker
@@ -2371,6 +2377,43 @@ Against PyTorch `float32` on the CPU (10 s source, 10 s reference) with the same
 | one estimator pass (first velocity) | 123 dB | 2.4e-4 |
 | 30 diffusion steps (mels) | 127 dB | 1.2e-4 |
 | vocoder (waveform) | 97 dB | 3.1e-4 |
+
+`sim` is the music engine's voice match (the vocal polish watchdog's `vc_sim.py`): each clip at 44.1 kHz,
+resampled to 16 kHz as the converter resamples (`vc_sim.py` loads at 16 kHz with librosa, so the numbers can differ
+in the last digits), through the speaker encoder above, and the cosine of each vector with the reference's, -1..1.
+
+Fine-tuning on one voice (`src/media/seedvc_train.ail`; the engine's `vc_train.py` over the reference's `train.py`)
+learns only the top 5 transformer layers and the head (the transformer's
+final norm and `final_mlp`), with the flow-matching L1 loss outside the prompt, the gradient norm clipped at 10 and
+AdamW (rate 1e-5, betas 0.9 and 0.98, eps 1e-6, weight decay 0.01, the rate times 0.999996 a step). The gradients are
+written by hand for that part (adaptive RMS norms, rotary attention, SwiGLU, the U-shaped skip's merge, the head);
+the frozen layers run forward only. `seedvc gradcheck WEIGHTS DUMPDIR` runs steps on the inputs
+`tools/media/seedvc_train_ref.py` dumps from PyTorch (random weights of the real shapes; nothing downloaded): on 160
+and 517 frames, with and without the condition dropout, the loss agrees to 7 digits, the velocity to 126 dB, every
+gradient of the 72 trainable tensors to 124 dB or better, and after each AdamW step no weight is more than 0.001 of
+a step from PyTorch's. One step of a 6 s clip (517 frames) takes 1.5 s forward and 2.0-2.3 s backward on 4 cloud
+cores.
+
+`ail-llm seedvc train WEIGHTS JOB.json` is the whole run (`src/media/seedvc_fit.ail`), with the engine's job file:
+`{"data": DIR, "out": DIR, "steps": 600, "train_layers": 5}` (and `"seed"`). Every `.wav` under `data` of 1 to 30 s
+is a clip (others print the reference's "too short or too long, skipping"); each is read once for its mels, content
+features, pitch and speaker style. Steps go through the clips in a fresh shuffled order each pass, as the reference's
+loader does at batch 1, each with a random prompt (`floor(rand * (frames - 1))` frames, none one time in ten), noise
+at a uniform time and class dropout one time in ten. It prints the reference's `epoch E, step S, loss: L` every 10
+steps (the loss smoothed by 0.99) and `{"event": "trained", "model": ...}` at the end, and writes
+`OUT/ft_model.ail.safetensors`: WEIGHTS with the trained tensors replaced and the training's `ov.` tensors left out,
+which `seedvc run` and `convert` take in place of WEIGHTS. What the model learns to undo is the reference's "other voice" copy of
+each clip (`S_alt`): every step, the clip at 22.05 kHz goes through OpenVoice V2's tone-color converter
+(`src/media/seedvc_ov.ail`) from its own speaker vector to a random one of Seed-VC's table, back to 44.1 kHz and
+16 kHz, and through the content encoder. The converter and the table come into WEIGHTS with `seedvc weights ...
+--openvoice converter/checkpoint.pth --se-db se_db.pt` (`ov.`, `ov.se_db`); without them `S_alt` is the clip's own
+content and the last line says `"alt": false`. `seedvc ovcheck WEIGHTS DUMPDIR` compares the converter with
+`tools/media/seedvc_ov_ref.py`'s PyTorch dumps (random weights of the real shapes): spectrogram 136 dB, speaker vector
+141 dB, posterior 124 dB, flow 144 dB, audio 128 dB. Its decoder is about 5x slower than PyTorch on the 4 cloud
+cores (2.0 s against 0.4 s for 2.5 s of audio; PyTorch uses AVX-512 there, AIL's products AVX2), and the content
+encoder always runs a whole 30 s window, so a step of a few seconds of audio takes about 11 s on those cores.
+`tools/media/seedvc_random.py` writes random checkpoints of every part at the real
+shapes for testing where the real ones are not at hand.
 
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
 a reference's raw `f32` dumps. Attention (diffusion transformer and content encoder) runs
