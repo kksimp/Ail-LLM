@@ -108,6 +108,19 @@ struct XCache
     misses int = 0
     ups int = 0
     up_bytes int = 0
+    ## Nanoseconds in `xmoe_prods` (with `AIL_LLM_XCACHE_LOG`): packing,
+    ## copies to the device, the device's run, the CPU's products, reading
+    ## back and folding; and the calls.
+    ## The first mixture layer's down tensor (counting tokens when every
+    ## expert is on the device).
+    first int = -1
+    t_pack int = 0
+    t_put int = 0
+    t_run int = 0
+    t_cpu int = 0
+    t_read int = 0
+    calls int = 0
+    jobs int = 0
 
 fn xerr(e gpu.GpuError) Fail
     Fail(msg: "{e}")
@@ -307,7 +320,7 @@ fn xmoe_open(m Model, budget int) XMoe ! Fail
         upload_ms: (time.mono_ns() - t0) / 1000000,
         upload_bytes: total,
         left: left,
-        xc: ref xcache_new(slots, key, nes, bases),
+        xc: ref xcache_with_first(xcache_new(slots, key, nes, bases), m),
     )
 
 ## The kernels of `fmt` for one and four lanes, added to `pipes` once.
@@ -318,6 +331,12 @@ fn xpipes(dev gpu.Device, mut pipes List[XPipe], fmt int) ! Fail
                 return xerr(err)
             p, rpt := pr
             pipes.push(XPipe(fmt: fmt, tw: tw, rpt: rpt, p: p))
+
+fn xcache_with_first(c XCache, m Model) XCache
+    mut out := c
+    if mo := first_moe(m)
+        out.first = mo.down.woff
+    out
 
 ## The cache of `slots` experts for the layers `key` (`nes` experts each,
 ## from `bases`), each layer's first experts in its slots; `AIL_LLM_XCACHE_DECAY`
@@ -401,6 +420,10 @@ fn xcache_layer(xm XMoe, mo Moe) int
 fn xcache_touch(m Model, xm XMoe, mo Moe, ids List[int], up int)
     l := xcache_layer(xm, mo)
     if l < 0
+        if xm.xc.log > 0 and mo.down.woff == xm.xc.first
+            xm.xc.tokens = xm.xc.tokens + 1
+            if xm.xc.tokens % xm.xc.log == 0
+                xcache_report(xm)
         return
     xc := xm.xc
     b := xc.base[l]
@@ -484,6 +507,8 @@ fn xcache_report(xm XMoe)
     xc := xm.xc
     all := (xc.hits + xc.misses).max(1)
     io.eprint("--gpu-moe cache: {xc.tokens} tokens, {xc.slots} slots a layer, hits {100.0 * xc.hits.to_float() / all.to_float():.1}%, {xc.ups} experts moved, {xc.up_bytes / xc.tokens.max(1) / 1024} KiB a token")
+    tk := xc.tokens.max(1) * 1000
+    io.eprint("--gpu-moe time a token (us): pack {xc.t_pack / tk}, copies in {xc.t_put / tk}, device run {xc.t_run / tk}, CPU products {xc.t_cpu / tk}, read back and fold {xc.t_read / tk}; {xc.calls / xc.tokens.max(1)} device calls, {xc.jobs / xc.tokens.max(1)} jobs a token")
 
 ## Clears the cache's counts (after `use_gpu_moe`'s check).
 fn xcache_reset(xm XMoe)
@@ -495,6 +520,13 @@ fn xcache_reset(xm XMoe)
     xc.misses = 0
     xc.ups = 0
     xc.up_bytes = 0
+    xc.t_pack = 0
+    xc.t_put = 0
+    xc.t_run = 0
+    xc.t_cpu = 0
+    xc.t_read = 0
+    xc.calls = 0
+    xc.jobs = 0
 
 ## The block kernel job of rows `r0` to `r1 - 1` of `t` against `xt` (`tw`
 ## lanes) into `out`.
@@ -581,7 +613,10 @@ fn xmoe_prods(
             s = pm.len()
             pm.push(i)
         pk.push(s)
+    tm := xm.xc.log > 0
+    c0 := if tm then time.mono_ns() else 0
     packs := [gpack(ins[xi[pm[j]]], ms[pm[j]]) par for j in 0..pm.len()]
+    c1 := if tm then time.mono_ns() else 0
     # The fold's mode of each product on the device, -1 to fold on the CPU.
     fm := [
         if ti[i] < 0 or xm.ops == none then -1 else xfold_mode(ms[i].fmt, packs[pk[i]].planes)
@@ -594,6 +629,7 @@ fn xmoe_prods(
             xm.sxb[j].write_f64(p.sx)
             if p.cx.len() > 0
                 xm.cxb[j].write_f64(p.cx)
+    c2 := if tm then time.mono_ns() else 0
     mut jobs := List[gpu.Job]()
     for i in 0..n
         if ti[i] >= 0
@@ -610,6 +646,7 @@ fn xmoe_prods(
     cpu := [i for i in 0..n if ti[i] < 0]
     mut why := ""
     mut on_cpu := List[List[float]]()
+    mut c3 := 0
     if not cpu.is_empty() and xsubmit_ok(xm.dev)
         pr := xm.dev.submit_chunks([jobs], 0) else err
             io.eprint("--gpu-moe: {err}; this product runs on the CPU")
@@ -617,10 +654,13 @@ fn xmoe_prods(
         on_cpu = matvecs_each(m.d, [ms[i] for i in cpu], m.bf, [ins[xi[i]] for i in cpu])
         xm.dev.wait_prepared(pr, 0) else err
             why = "{err}"
+        c3 = if tm then time.mono_ns() else 0
     else
         why = xrun(xm.dev, jobs)
+        c3 = if tm then time.mono_ns() else 0
         if not cpu.is_empty()
             on_cpu = matvecs_each(m.d, [ms[i] for i in cpu], m.bf, [ins[xi[i]] for i in cpu])
+    c4 := if tm then time.mono_ns() else 0
     if why != ""
         io.eprint("--gpu-moe: {why}; this product runs on the CPU")
         return matvecs_each(m.d, ms, m.bf, [ins[xi[i]] for i in 0..n])
@@ -642,6 +682,16 @@ fn xmoe_prods(
     mut out := dev
     for k, i in cpu.enumerate()
         out[i] = on_cpu[k]
+    if tm
+        xc := xm.xc
+        c5 := time.mono_ns()
+        xc.t_pack = xc.t_pack + (c1 - c0)
+        xc.t_put = xc.t_put + (c2 - c1)
+        xc.t_run = xc.t_run + (c3 - c2)
+        xc.t_cpu = xc.t_cpu + (c4 - c3)
+        xc.t_read = xc.t_read + (c5 - c4)
+        xc.calls = xc.calls + 1
+        xc.jobs = xc.jobs + jobs.len()
     out
 
 ## Whether `dev` submits jobs without waiting (std.gpu.50): Metal; CUDA
