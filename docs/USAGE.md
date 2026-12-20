@@ -432,6 +432,13 @@ products do) and a half-precision cache (as acestep.cpp's); `--exact` gives sing
 and a double-precision cache. Phase 2 reads only the head rows it samples from (the end token
 and the audio codes, 65,560 of 217,204, as acestep.cpp's partial head), with the same bits as
 the whole head. Any `--device` but `CPU` runs the GPU plan (`src/llm/gq3.ail`).
+The sampler (`ace_sample`, acestep.cpp's `sample_top_k_p` in f32) skips the terms that cannot
+change its sums (under `e^-105`, or under `e^-17` once the maximum is in), scales by the
+temperature only the logits within reach of the maximum, and sorts only the probabilities above
+a floor that it lowers until top-p is met inside them: the same draws as sorting every
+candidate (`top_p_same_as_sorting_every_candidate`), at about half the host time a step (the
+sampler's passes over 65,536 code rows and the 217,204-row phase 1 vocabulary are what a step
+costs outside the model).
 
 | 0.6B planner, CPU (cloud x86-64, 4 threads, 2026-12-20) | 30 s song | 3-min song |
 |---|---|---|
