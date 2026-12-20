@@ -2480,11 +2480,18 @@ channels to 32, which is no faster). More settings, for timing only:
 |---|---|---|
 | `SV_VTK` | numbers in a part | 49,152 (the PC: 24,576-49,152 best, 12,288 3x slower) |
 | `SV_VBATCH` | pieces in one pass | 0, all of them |
-| `SV_GC_MB` | heap goal around the vocoder (`gc.tune`) | 0, off (1,024: half the page faults, +400 MB) |
+| `SV_GC_MB` | heap goal around the vocoder (`gc.tune`); 0 leaves the collector automatic | 2,048 (the PC: 14-15% faster, peak 2.5 -> 4.1 GB) |
 | `SV_TT`, `SV_TC`, `SV_TH` | late stages in tiles of `SV_TT / c` tokens, at least `SV_TH` halos | 0, off (slower on 4 cores) |
 
-`AIL_HUGE_PAGES=1` with `AIL_GC_GOAL_MB=2048` cut a 10 s clip's page faults from 2.5 million
-to 14,000 on 4 cloud cores, for 1-5% of the time.
+At the automatic heap goal a 10 s clip took 5.65 million page faults on Eva's PC; the vocoder's
+2,048 MB goal cuts them to 0.9 million. `AIL_HUGE_PAGES=1` adds nothing on top. 12 threads beat
+24 by 14-15% in every setting on the PC (Ryzen 9 5900X, WSL2), PC job 4 at 4b7099b (100.7 dB
+whole, 100.4 dB pieces against PyTorch `float32`):
+
+| vocoder, 10 s clip, t12 | ail-llm, `SV_GC_MB` 2,048 | heap automatic | PyTorch AVX2 |
+|---|---|---|---|
+| 96-frame pieces (the worker's) | 15.0-15.3 s | 17.65 s | 11.5-12.4 s |
+| whole window | 12.66-12.68 s | 14.72 s | 21.9-22.3 s |
 
 The vocoder alone on 4 x86-64 cores (cloud Xeon, 2026-12-20, 10 s clip, all on one box):
 
