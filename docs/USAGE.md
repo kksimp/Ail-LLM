@@ -1077,6 +1077,11 @@ attends to up to 2,048 positions and in single precision past that (`AIL_LLM_CPU
 the line, 0 keeps every query exact). Each token's mode follows its own position, so a token gets the
 same bits alone, in a draft pass, in a prompt block or after a prefix file.
 `AIL_LLM_CPU_ATT=f32` picks single precision and `AIL_LLM_CPU_ATT=exact` the exact path everywhere, in either mode.
+`AIL_LLM_KV_T=1` (experimental, off by default) keeps a single-precision half cache in the layout of AIL's
+`attend_f16_t` (type.bytes.99): keys by feature, values by position, so no call transposes keys. The bits
+are the same, and so are the prefix files. It needs single precision with no window chunks, ALiBi, sinks,
+8-bit cache or GPU forms, and it turns the chunked split of long attention (`AIL_LLM_ATT_SPLIT`) off.
+Measured on cloud x86-64 it is level with the default (Qwen2.5 3B, 18,149 tokens, 4 threads).
 Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
