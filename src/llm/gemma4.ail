@@ -282,9 +282,14 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool, mut ns List[i
             ]
             [heads[t * tk..(t + 1) * tk].flatten() for t in 0..nt]
         t0 = lap(mut ns, ST_ATT, t0)
-        os := mv1_ns(m, l.o, att, mut ns)
+        mut ao := mv1_ns(m, l.o, att, mut ns)
         t0 = clock(ns)
-        ao := [g4_add(rms_or(os[t], l.post1, eps), x[t]) par for t in 0..nt]
+        if g4_res_in_ok(l.post1, ao)
+            # In place: the same numbers as `g4_add(rms_or(..))`, no list a token.
+            par for t in 0..nt
+                g4_res_in(mut ao[t], l.post1, x[t], eps)
+        else
+            ao = [g4_add(rms_or(ao[t], l.post1, eps), x[t]) par for t in 0..nt]
         t0 = lap(mut ns, ST_RES, t0)
         if cfg.act != ACT_SILU and gmlp_glu_ok(l.gate, l.up, l.down, nt) and l.gate.rows == l.up.rows
             # Gate, up, the GELU gate and down's packing a pass a task
@@ -328,15 +333,30 @@ fn g4_tail(
 ) List[List[float]]
     mut t0 := clock(ns)
     pl := g.pl
-    mut ys := [g4_add(rms_or(dns[t], l.post2, eps), ao[t]) par for t in 0..nt]
+    mut ys := dns
+    if g4_res_in_ok(l.post2, ys)
+        par for t in 0..nt
+            g4_res_in(mut ys[t], l.post2, ao[t], eps)
+    else
+        ys = [g4_add(rms_or(ys[t], l.post2, eps), ao[t]) par for t in 0..nt]
     t0 = lap(mut ns, ST_RES, t0)
     if pl > 0
-        gts := mv1_ns(m, gl.inp_gate, ys, mut ns)
+        mut gps := mv1_ns(m, gl.inp_gate, ys, mut ns)
         t0 = clock(ns)
-        gps := [[gelu_tanh(gts[t][j]) * pli[t][li][j] for j in 0..pl] par for t in 0..nt]
+        if gps.is_empty() or gps[0].len() == pl
+            # In place: the same numbers, no list a token.
+            par for t in 0..nt
+                g4_gate_pl_in(mut gps[t], pli[t][li])
+        else
+            gps = [[gelu_tanh(gps[t][j]) * pli[t][li][j] for j in 0..pl] par for t in 0..nt]
         t0 = lap(mut ns, ST_SETUP, t0)
         pps := mv1_ns(m, gl.proj, gps, mut ns)
         t0 = clock(ns)
+        if g4_res_in_ok(gl.post_norm, pps)
+            par for t in 0..nt
+                g4_res_add_in(mut ys[t], pps[t], gl.post_norm, eps, gl.out_scale)
+            lap(mut ns, ST_RES, t0)
+            return ys
         ys = [g4_add_to(ys[t], rms(pps[t], gl.post_norm, eps)) par for t in 0..nt]
     if gl.out_scale != 1.0
         ys = [g4_scale(ys[t], gl.out_scale) par for t in 0..nt]
@@ -432,6 +452,10 @@ fn g4_att_opt(cfg Config, l Layer, n int, hd int) AttOpt
 ## `g4_step` pushes them one at a time: the half-precision blocks built on the
 ## pool (`glue_kv_add_w`).
 fn g4_kv_add(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], m Model, hd int)
+    if m.kv_i8 and m.kv8 == KV8_Q8 and ks.len() > KV_BLOCK
+        # New blocks' q8_0 rows on the pool (`glue_kv_q8`, as `glue_kv_add`).
+        glue_kv_q8(mut bs, ks, vs, m.cfg.n_kv * hd)
+        return
     if m.kv_i8
         i8_push_all(mut bs, ks, vs, m.cfg.n_kv, hd, m.kv8)
         return
@@ -440,6 +464,46 @@ fn g4_kv_add(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]
 ## `[a[i] + b[i]]`, as `g4_step` adds a layer's output to its input.
 fn g4_add(a List[float], b List[float]) List[float]
     [a[i] + b[i] for i in 0..a.len()]
+
+## Whether `g4_res_in` can work on `xs` with norm weights `w`: no padded
+## weights (`rms`'s padded output is longer than its input).
+fn g4_res_in_ok(w List[float], xs List[List[float]]) bool
+    xs.is_empty() or w.len() <= xs[0].len()
+
+## `o` set to `g4_add(rms_or(o, w, eps), x)` in place: the same sum of
+## squares, products and sums, so the same numbers.
+fn g4_res_in(mut o List[float], w List[float], x List[float], eps float)
+    n := o.len()
+    if w.is_empty()
+        for i in 0..n
+            o[i] = o[i] + x[i]
+        return
+    mut ss := 0.0
+    for v in o
+        ss += v * v
+    k := 1.0 / (ss / n.to_float() + eps).sqrt()
+    for i in 0..n
+        o[i] = o[i] * k * w[i] + x[i]
+
+## `y` set to `g4_add_to(y, rms(p, w, eps))`, then times `s` when `s` is not
+## 1 (`g4_scale`), in place: the same numbers.
+fn g4_res_add_in(mut y List[float], p List[float], w List[float], eps float, s float)
+    mut ss := 0.0
+    for v in p
+        ss += v * v
+    k := 1.0 / (ss / p.len().to_float() + eps).sqrt()
+    if s == 1.0
+        for i in 0..y.len()
+            y[i] = y[i] + p[i] * k * w[i]
+        return
+    for i in 0..y.len()
+        y[i] = (y[i] + p[i] * k * w[i]) * s
+
+## `g[j]` set to `gelu_tanh(g[j]) * p[j]` in place (`g4_tail`'s gated
+## per-layer input).
+fn g4_gate_pl_in(mut g List[float], p List[float])
+    for j in 0..g.len()
+        g[j] = gelu_tanh(g[j]) * p[j]
 
 ## `y` plus `p` on `y`'s features, as `g4_step` adds the per-layer input.
 fn g4_add_to(y List[float], p List[float]) List[float]

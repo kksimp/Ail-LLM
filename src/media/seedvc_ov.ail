@@ -1,0 +1,364 @@
+use std.env
+use std.fs
+use std.io
+use std.path
+use std.time
+
+## The tone-color converter Seed-VC's training uses to make the "other voice" copy of each clip (OpenVoice V2's
+## `ToneColorConverter`, weights under `ov.` from `seedvc weights --openvoice`): 22.05 kHz audio, its linear
+## spectrogram (1024-point Hann frames every 256, reflected padding of 384, not centered, `sqrt(power + 1e-6)`), the
+## speaker vector of a clip (`extract_se`: layer norm, six stride-2 3x3 convolutions with ReLU, a GRU, a linear map
+## to 256), and `convert` (`voice_conversion`, tau 0.3): the posterior encoder (WaveNet of 16 layers, no speaker
+## since the model sets `zero_g`) samples `z`, the flow (four mean-only couplings of 4-layer WaveNets, each followed
+## by a channel flip) takes it to the speaker-free `z_p` with the source's vector and back with the target's, and the
+## HiFi-GAN decoder makes `256` samples a frame. Activations are token-major: `[frame][channel]`.
+
+pub struct SvOv
+    pub wt SvWeights
+    hid int
+    pub inter int
+    # The speaker table (`se_db.pt`): `ndb` vectors of 256.
+    db List[float]
+    pub ndb int
+    # Every 1-D convolution of more than one tap, packed once.
+    convs Map[str, SvConv]
+
+pub fn sv_ov(wt SvWeights) SvOv
+    db := if wt.has("ov.se_db") then wt.vec("ov.se_db") else List[float]()
+    mut convs := Map[str, SvConv]()
+    for n in wt.names()
+        sh := wt.shape(n)
+        if n.starts_with("ov.")
+            and n.ends_with(".weight")
+            and sh.len() == 3
+            and sh[2] > 1
+            and not n.contains(".ups.")
+            p := n.slice(0, n.len() - 7)
+            convs[p] = sv_conv_w(wt, p)
+    SvOv(
+        wt: wt,
+        hid: wt.shape("ov.enc_q.pre.weight")[0],
+        inter: wt.shape("ov.enc_q.proj.weight")[0] / 2,
+        db: db,
+        ndb: db.len() / 256,
+        convs: convs,
+    )
+
+pub fn SvOv.has_db(self) bool
+    self.ndb > 0
+
+## Speaker vector `k` of the table.
+pub fn SvOv.db_se(self, k int) List[float]
+    self.db[k * 256..(k + 1) * 256]
+
+OV_NFFT := 1024
+OV_HOP := 256
+
+## Frames of `ov_spec` of `n` samples.
+pub fn ov_spec_frames(n int) int
+    (n + OV_NFFT - OV_HOP - OV_NFFT) / OV_HOP + 1
+
+## The linear spectrogram of 22.05 kHz audio: `[frame][513]`, `len / 256` frames.
+pub fn ov_spec(audio List[float]) List[float]
+    nbin := OV_NFFT / 2 + 1
+    pad := (OV_NFFT - OV_HOP) / 2
+    nf := (audio.len() + 2 * pad - OV_NFFT) / OV_HOP + 1
+    win := [0.5 - 0.5 * (float.TAU * i.to_float() / OV_NFFT.to_float()).cos() for i in 0..OV_NFFT]
+    mut dft := List[float]()
+    for kk in 0..nbin
+        for i in 0..OV_NFFT
+            dft.push(win[i] * (float.TAU * ((kk * i) % OV_NFFT).to_float() / OV_NFFT.to_float()).cos())
+        for i in 0..OV_NFFT
+            dft.push(-win[i] * (float.TAU * ((kk * i) % OV_NFFT).to_float() / OV_NFFT.to_float()).sin())
+    db := sv_f32_bytes(dft)
+    parts := [
+        ov_spec_part(audio, db, pad, c * 32, nf.min(c * 32 + 32)) par
+        for c in 0..(nf + 31) / 32
+    ]
+    parts.flatten()
+
+fn ov_spec_part(audio List[float], db bytes, pad int, a int, b int) List[float]
+    nbin := OV_NFFT / 2 + 1
+    n := audio.len()
+    mut fr := List[float]()
+    fr.reserve((b - a) * OV_NFFT)
+    for f in a..b
+        for i in 0..OV_NFFT
+            p := f * OV_HOP + i - pad
+            j := if p < 0 then -p elif p >= n then 2 * (n - 1) - p else p
+            fr.push(audio[j])
+    mut re := List[float]()
+    re.scores32_f32(fr, 0, b - a, db, 0, 4 * OV_NFFT, OV_NFFT, 2 * nbin, 1.0)
+    [
+        sv_r((sv_r(re[2 * i] * re[2 * i] + re[2 * i + 1] * re[2 * i + 1]) + 0.000001).sqrt())
+        for i in 0..(b - a) * nbin
+    ]
+
+# ---------------------------------------------------------------- the speaker vector
+
+## A 3x3 convolution with stride 2 and padding 1 of an `h` by `w` image of `c` channels (`[y][x][c]`), weights
+## `[out][in][3][3]` as `SvWeights.mat` gives them; ReLU after. Gives the image and its size.
+fn ov_conv2s(m SvMat, bias List[float], xs List[float], h int, w int, c int)(List[float], int, int)
+    oh := (h - 1) / 2 + 1
+    ow := (w - 1) / 2 + 1
+    nt := oh * ow
+    tk := (1572864 / (4 * m.cols)).max(32).min(1024)
+    parts := [
+        ov_conv2s_part(m, bias, xs, h, w, c, ow, j * tk, nt.min((j + 1) * tk)) par
+        for j in 0..(nt + tk - 1) / tk
+    ]
+    (parts.flatten(), oh, ow)
+
+fn ov_conv2s_part(
+    m SvMat,
+    bias List[float],
+    xs List[float],
+    h int,
+    w int,
+    c int,
+    ow int,
+    a int,
+    b int,
+) List[float]
+    mut g := List[float]()
+    g.reserve((b - a) * m.cols)
+    for t in a..b
+        oy := t / ow
+        ox := t % ow
+        for ci in 0..c
+            for ky in 0..3
+                y := 2 * oy + ky - 1
+                for kx in 0..3
+                    x := 2 * ox + kx - 1
+                    g.push(if y < 0 or y >= h or x < 0 or x >= w then 0.0 else xs[(y * w + x) * c + ci])
+        for _c in 9 * c..m.cols
+            g.push(0.0)
+    rb := 4 * m.cols
+    mut sc := List[float]()
+    sc.reserve((b - a) * m.rows)
+    sc.scores32_f32(g, 0, b - a, m.d, m.off, rb, m.cols, m.rows, 1.0)
+    for t in 0..b - a
+        for r in 0..m.rows
+            sc[t * m.rows + r] = sv_r(sc[t * m.rows + r] + bias[r]).max(0.0)
+    sc
+
+## The speaker vector (256) of a clip's spectrogram (`nf` frames of 513).
+pub fn SvOv.se(self, spec List[float], nf int) List[float]
+    p := "ov.ref_enc"
+    nb := spec.len() / nf.max(1)
+    lw := self.wt.vec("{p}.layernorm.weight")
+    lb := self.wt.vec("{p}.layernorm.bias")
+    ln := sv_ln_rows(spec, nf, nb, 0.00001)
+    mut x := [sv_r(sv_r(ln[i] * lw[i % nb]) + lb[i % nb]) for i in 0..ln.len()]
+    mut h := nf
+    mut w := nb
+    mut c := 1
+    mut i := 0
+    while self.wt.has("{p}.convs.{i}.weight")
+        m := self.wt.mat("{p}.convs.{i}.weight")
+        y, oh, ow := ov_conv2s(m, self.wt.vec("{p}.convs.{i}.bias"), x, h, w, c)
+        x = y
+        h = oh
+        w = ow
+        c = m.rows
+        i += 1
+    # [frame][channel][width] for the GRU
+    seq := [x[(t * w + xx) * c + ch] for t in 0..h for ch in 0..c for xx in 0..w]
+    gi := sv_mm(self.wt.mat("{p}.gru.weight_ih_l0"), self.wt.vec("{p}.gru.bias_ih_l0"), seq, h)
+    hs := sv_gru(self.wt, "{p}.gru", "", gi, h, false)
+    hd := hs.len() / h.max(1)
+    sv_mm(self.wt.mat("{p}.proj.weight"), self.wt.vec("{p}.proj.bias"), hs[(h - 1) * hd..h * hd], 1)
+
+# ---------------------------------------------------------------- posterior encoder and flow
+
+## The WaveNet stack under `p` over `nt` tokens of `hc` channels with the speaker vector `g` (256; zeros for none):
+## per layer a 5-tap convolution, `tanh(a + g_a) * sigmoid(b + g_b)`, a 1x1 to the residual and skip halves.
+fn SvOv.wn(self, p str, x0 List[float], nt int, hc int, g List[float]) List[float]
+    gc := sv_mm(self.wt.mat("{p}.cond_layer.weight"), self.wt.vec("{p}.cond_layer.bias"), g, 1)
+    mut x := x0
+    mut out := [0.0 for _i in 0..nt * hc]
+    mut i := 0
+    while self.wt.has("{p}.in_layers.{i}.weight")
+        xin := self.conv("{p}.in_layers.{i}", x, nt, 1)
+        off := i * 2 * hc
+        mut acts := List[float]()
+        acts.reserve(nt * hc)
+        for t in 0..nt
+            for ch in 0..hc
+                a := sv_r(xin[t * 2 * hc + ch] + gc[off + ch])
+                b := sv_r(xin[t * 2 * hc + hc + ch] + gc[off + hc + ch])
+                acts.push(sv_r(sv_r(a.tanh()) * sv_r(1.0 / (1.0 + (-b).exp()))))
+        rs := sv_mm(
+            self.wt.mat("{p}.res_skip_layers.{i}.weight"),
+            self.wt.vec("{p}.res_skip_layers.{i}.bias"),
+            acts,
+            nt,
+        )
+        last := not self.wt.has("{p}.in_layers.{i + 1}.weight")
+        if last
+            for k in 0..nt * hc
+                out[k] = sv_r(out[k] + rs[k])
+        else
+            for t in 0..nt
+                for ch in 0..hc
+                    x[t * hc + ch] = sv_r(x[t * hc + ch] + rs[t * 2 * hc + ch])
+                    out[t * hc + ch] = sv_r(out[t * hc + ch] + rs[t * 2 * hc + hc + ch])
+        i += 1
+    out
+
+## The posterior's `z` of a spectrogram: mean plus `eps * tau * exp(logs)`.
+pub fn SvOv.posterior(self, spec List[float], nf int, eps List[float], tau float) List[float]
+    p := "ov.enc_q"
+    x := sv_mm(self.wt.mat("{p}.pre.weight"), self.wt.vec("{p}.pre.bias"), spec, nf)
+    h := self.wn("{p}.enc", x, nf, self.hid, [0.0 for _i in 0..256])
+    st := sv_mm(self.wt.mat("{p}.proj.weight"), self.wt.vec("{p}.proj.bias"), h, nf)
+    [
+        sv_r(st[t * 2 * self.inter + c] + sv_r(sv_r(eps[t * self.inter + c] * tau) * st[t * 2 * self.inter + self.inter + c].exp()))
+        for t in 0..nf
+        for c in 0..self.inter
+    ]
+
+## The flow with speaker `g`: forward (to `z_p`) or reverse.
+pub fn SvOv.flow(self, z List[float], nf int, g List[float], reverse bool) List[float]
+    mut ids := List[int]()
+    mut i := 0
+    while self.wt.has("ov.flow.flows.{i}.pre.weight")
+        ids.push(i)
+        i += 2
+    if reverse
+        ids = ids.reversed()
+    half := self.inter / 2
+    mut x := z
+    for k in ids
+        p := "ov.flow.flows.{k}"
+        if reverse
+            x = ov_flip(x, nf, self.inter)
+        x0 := [x[t * self.inter + c] for t in 0..nf for c in 0..half]
+        h0 := sv_mm(self.wt.mat("{p}.pre.weight"), self.wt.vec("{p}.pre.bias"), x0, nf)
+        h := self.wn("{p}.enc", h0, nf, self.hid, g)
+        m := sv_mm(self.wt.mat("{p}.post.weight"), self.wt.vec("{p}.post.bias"), h, nf)
+        for t in 0..nf
+            for c in 0..half
+                v := x[t * self.inter + half + c]
+                x[t * self.inter + half + c] = if reverse then sv_r(v - m[t * half + c]) else sv_r(m[t * half + c] + v)
+        if not reverse
+            x = ov_flip(x, nf, self.inter)
+    x
+
+fn ov_flip(x List[float], nf int, n int) List[float]
+    [x[t * n + n - 1 - c] for t in 0..nf for c in 0..n]
+
+# ---------------------------------------------------------------- decoder
+
+## Leaky ReLU of slope `s`, in parallel chunks.
+fn ov_lrelu(xs List[float], s float) List[float]
+    n := xs.len()
+    ck := 65536
+    parts := [ov_lrelu_part(xs, s, c * ck, n.min((c + 1) * ck)) par for c in 0..(n + ck - 1) / ck]
+    parts.flatten()
+
+fn ov_lrelu_part(xs List[float], s float, a int, b int) List[float]
+    [if xs[i] < 0.0 then sv_r(xs[i] * s) else xs[i] for i in a..b]
+
+## The packed convolution `name` (padding to keep the length).
+fn SvOv.conv(self, name str, xs List[float], nt int, dil int) List[float]
+    c := self.convs.get(name) else unreachable("no convolution {name}")
+    sv_conv_run(c, xs, nt, dil)
+
+## `nf` frames of `z` to `256 * nf` samples (the decoder's speaker input is zero: `zero_g`).
+pub fn SvOv.decode(self, z List[float], nf int) List[float]
+    p := "ov.dec"
+    mut x := self.conv("{p}.conv_pre", z, nf, 1)
+    cb := self.wt.vec("{p}.cond.bias")
+    ch0 := cb.len()
+    x = [sv_r(x[i] + cb[i % ch0]) for i in 0..x.len()]
+    mut n := nf
+    mut ch := ch0
+    mut u := 0
+    prof := (env.get("SV_PROF") else "") == "1"
+    while self.wt.has("{p}.ups.{u}.weight")
+        t0 := time.mono_ns()
+        sh := self.wt.shape("{p}.ups.{u}.weight")
+        rate := sh[2] / 2
+        x = ov_lrelu(x, 0.1)
+        x = sv_convt(
+            sv_convt_w(self.wt, "{p}.ups.{u}.weight"),
+            self.wt.vec("{p}.ups.{u}.bias"),
+            x,
+            n,
+            sh[0],
+            sh[1],
+            rate,
+        )
+        n *= rate
+        ch = sh[1]
+        mut acc := List[float]()
+        for j in 0..3
+            r := self.resblock("{p}.resblocks.{u * 3 + j}", x, n)
+            acc = if j == 0 then r else sv_add(acc, r)
+        x = sv_scale(acc, 1.0 / 3.0)
+        if prof
+            io.eprint("ov stage {u}: {n} x {ch}: {time.since_ms(t0)} ms\n")
+        u += 1
+    x = ov_lrelu(x, 0.01)
+    y := self.conv("{p}.conv_post", x, n, 1)
+    y.map(|v| sv_r(v.tanh()))
+
+fn SvOv.resblock(self, p str, x0 List[float], n int) List[float]
+    mut x := x0
+    for j in 0..3
+        dil := [1, 3, 5][j]
+        mut xt := ov_lrelu(x, 0.1)
+        xt = self.conv("{p}.convs1.{j}", xt, n, dil)
+        xt = ov_lrelu(xt, 0.1)
+        xt = self.conv("{p}.convs2.{j}", xt, n, 1)
+        x = sv_add(xt, x)
+    x
+
+## The clip `w22` (22.05 kHz) in the voice of `tgt` (a speaker vector), as the reference's `convert` with tau 0.3:
+## the source vector is the clip's own; `eps` the posterior's noise (`frames * inter`).
+pub fn SvOv.convert(self, w22 List[float], tgt List[float], eps List[float]) List[float]
+    spec := ov_spec(w22)
+    nf := spec.len() / (OV_NFFT / 2 + 1)
+    src := self.se(spec, nf)
+    z := self.posterior(spec, nf, eps, 0.3)
+    zp := self.flow(z, nf, src, false)
+    zh := self.flow(zp, nf, tgt, true)
+    self.decode(zh, nf)
+
+# ---------------------------------------------------------------- check against PyTorch
+
+## `ail-llm seedvc ovcheck WEIGHTS DUMPDIR`: each stage against tools/media/seedvc_ov_ref.py's dumps.
+pub fn sv_ovcheck(weights str, dir str) ! Fail
+    wt := sv_open(weights)?
+    ov := sv_ov(wt)
+    wave := sv_dump(dir, "wave")?
+    mut t0 := time.mono_ns()
+    spec := ov_spec(wave)
+    nf := spec.len() / (OV_NFFT / 2 + 1)
+    print("spec: {nf} frames, {time.since_ms(t0)} ms")
+    sv_report("spec", spec, sv_dump(dir, "spec")?)
+    t0 = time.mono_ns()
+    se := ov.se(sv_dump(dir, "spec")?, nf)
+    print("se: {time.since_ms(t0)} ms")
+    sv_report("se", se, sv_dump(dir, "se")?)
+    eps := sv_dump(dir, "eps")?
+    wse := sv_dump(dir, "se")?
+    t0 = time.mono_ns()
+    z := ov.posterior(sv_dump(dir, "spec")?, nf, eps, 0.3)
+    print("posterior: {time.since_ms(t0)} ms")
+    sv_report("z", z, sv_dump(dir, "z")?)
+    t0 = time.mono_ns()
+    zp := ov.flow(sv_dump(dir, "z")?, nf, wse, false)
+    sv_report("zp", zp, sv_dump(dir, "zp")?)
+    zh := ov.flow(sv_dump(dir, "zp")?, nf, ov.db_se(3), true)
+    print("flow both ways: {time.since_ms(t0)} ms")
+    sv_report("zhat", zh, sv_dump(dir, "zhat")?)
+    t0 = time.mono_ns()
+    audio := ov.decode(sv_dump(dir, "zhat")?, nf)
+    print("decoder: {time.since_ms(t0)} ms")
+    sv_report("audio", audio, sv_dump(dir, "audio")?)
+    t0 = time.mono_ns()
+    whole := ov.convert(wave, ov.db_se(3), eps)
+    print("convert end to end: {time.since_ms(t0)} ms")
+    sv_report("convert", whole, sv_dump(dir, "audio")?)

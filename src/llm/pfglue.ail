@@ -437,6 +437,8 @@ fn glue_rope_kv(
 ) List[List[float]]
     if m.kv_i8 or not m.kv_f16 or nt == 0 or (env.get("AIL_LLM_ROPE_KV") else "") == "0"
         return List[List[float]]()
+    # In `attend_f16_t`'s layout (`KvBlock.t`) the keys are written as values and the values as keys.
+    lt := kv_lay_t(bs, kv_t_on(m))
     mut n0 := 0
     if not bs.is_empty() and bs[bs.len() - 1].kh.len() < 2 * KV_BLOCK * kvd
         n0 = (KV_BLOCK - bs[bs.len() - 1].kh.len() / (2 * kvd)).min(nt)
@@ -450,10 +452,23 @@ fn glue_rope_kv(
             vs.push(e.pop() else [])
             ks.push(e.pop() else [])
             qt.push(e.pop() else [])
-        kv_push_all(mut bs, ks, vs, kvd, true)
+        kv_push_all_t(mut bs, ks, vs, kvd, true, lt)
     nb := (nt - n0 + KV_BLOCK - 1) / KV_BLOCK
     mut rs := [
-        glue_qkv_run(m, l, y, n0 + b * KV_BLOCK, nt.min(n0 + (b + 1) * KV_BLOCK), w, qd, kvd, pos, cs, sn) par
+        glue_qkv_run(
+            m,
+            l,
+            y,
+            n0 + b * KV_BLOCK,
+            nt.min(n0 + (b + 1) * KV_BLOCK),
+            w,
+            qd,
+            kvd,
+            pos,
+            cs,
+            sn,
+            lt,
+        ) par
         for b in 0..nb
     ]
     # Moved out, not copied: the runs from the last, each run's tokens from its last, then turned round.
@@ -468,7 +483,7 @@ fn glue_rope_kv(
     tail.reverse()
     hs.reverse()
     for h in hs
-        bs.push(f16_block(h.kh, h.vh))
+        bs.push(f16_block_t(h.kh, h.vh, lt))
     while not tail.is_empty()
         qt.push(tail.pop() else [])
     if n0 > 0
@@ -499,7 +514,10 @@ fn glue_qkv_run(
     pos int,
     cs List[List[float]],
     sn List[List[float]],
+    lt bool,
 ) QkvRun
+    if lt
+        return glue_qkv_run_t(m, l, y, a, e, w, qd, kvd, pos, cs, sn)
     mut qs := List[List[float]]()
     qs.reserve(e - a)
     mut kh := List[u8]()
@@ -514,6 +532,41 @@ fn glue_qkv_run(
     for j in 0..kvd
         for t in a..e
             vh.push_f16_le(y[t * w + qd + kvd + j])
+        for _z in 0..2 * (KV_BLOCK - (e - a))
+            vh.push(0)
+    QkvRun(qs: qs, h: KvHalf(kh: bytes.from_list(kh), vh: bytes.from_list(vh)))
+
+## `glue_qkv_run` in `attend_f16_t`'s layout (`KvBlock.t`): `kh` the values position by position, `vh` the rotated keys
+## feature by feature.
+fn glue_qkv_run_t(
+    m Model,
+    l Layer,
+    y List[float],
+    a int,
+    e int,
+    w int,
+    qd int,
+    kvd int,
+    pos int,
+    cs List[List[float]],
+    sn List[List[float]],
+) QkvRun
+    mut qs := List[List[float]]()
+    qs.reserve(e - a)
+    mut ks := List[List[float]]()
+    ks.reserve(e - a)
+    mut kh := List[u8]()
+    kh.reserve(2 * (e - a) * kvd)
+    for t in a..e
+        qs.push(glue_rope(m, l, y, t, w, 0, m.cfg.n_heads, l.qn, l.qnb, pos + t, cs[t], sn[t]))
+        ks.push(glue_rope(m, l, y, t, w, qd, m.cfg.n_kv, l.kn, l.knb, pos + t, cs[t], sn[t]))
+        for j in 0..kvd
+            kh.push_f16_le(y[t * w + qd + kvd + j])
+    mut vh := List[u8]()
+    vh.reserve(kvd * VH_ROW)
+    for j in 0..kvd
+        for i in 0..e - a
+            vh.push_f16_le(ks[i][j])
         for _z in 0..2 * (KV_BLOCK - (e - a))
             vh.push(0)
     QkvRun(qs: qs, h: KvHalf(kh: bytes.from_list(kh), vh: bytes.from_list(vh)))
@@ -981,10 +1034,49 @@ struct KvHalf
 ## block's bytes are made in a task of the pool (`glue_kv_half`, the bytes
 ## `kv_push_all` writes into a new block); other caches take `kv_add`.
 fn glue_kv_add(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], m Model)
+    if m.kv_i8 and m.kv8 == KV8_Q8 and ks.len() > KV_BLOCK
+        glue_kv_q8(mut bs, ks, vs, m.cfg.n_kv * m.cfg.hd)
+        return
     if m.kv_i8 or not m.kv_f16 or ks.is_empty()
         kv_add(mut bs, ks, vs, m)
         return
     glue_kv_add_w(mut bs, ks, vs, m, m.cfg.n_kv * m.cfg.hd)
+
+## `glue_kv_add` in the q8_0 cache (`KV8_Q8`): the open block filled as
+## `q8_push_all` fills it, each new block's rows made in a task of the pool
+## (the same bytes, `push_q8_0` a position).
+fn glue_kv_q8(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], w int)
+    nt := ks.len()
+    mut n0 := 0
+    if not bs.is_empty() and i8_count(bs[bs.len() - 1], w) < KV_BLOCK
+        n0 = (KV_BLOCK - i8_count(bs[bs.len() - 1], w)).min(nt)
+        q8_push_all(mut bs, ks[0..n0], vs[0..n0], w)
+    nb := (nt - n0 + KV_BLOCK - 1) / KV_BLOCK
+    rows := [glue_kv_q8_rows(ks, vs, n0 + b * KV_BLOCK, nt.min(n0 + (b + 1) * KV_BLOCK)) par for b in 0..nb]
+    for r in rows
+        bs.push(ref KvBlock(
+            k: List[float](),
+            v: List[float](),
+            kh: b"",
+            vh: b"",
+            ki: r[0],
+            ks: b"",
+            vi: r[1],
+            vs: b"",
+        ))
+
+## Positions `a..e` of `ks` and `vs` as q8_0 rows, keys then values
+## (`q8_push_all`'s bytes).
+fn glue_kv_q8_rows(ks List[List[float]], vs List[List[float]], a int, e int) List[bytes]
+    mut ki := List[u8]()
+    mut vi := List[u8]()
+    for t in a..e
+        ki.push_q8_0(ks[t])
+        vi.push_q8_0(vs[t])
+    mut out := List[bytes]()
+    out.push(bytes.from_list(ki))
+    out.push(bytes.from_list(vi))
+    out
 
 ## `glue_kv_add` of rows of `w` numbers (`kv_push_all`'s blocks; Gemma 4's
 ## layers have heads of their own width).
@@ -993,17 +1085,25 @@ fn glue_kv_add_w(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[fl
         kv_push_all(mut bs, ks, vs, w, m.kv_f16)
         return
     nt := ks.len()
+    # In `attend_f16_t`'s layout (`KvBlock.t`) the keys are written as values and the values as keys.
+    t := kv_lay_t(bs, kv_t_on(m))
     mut n0 := 0
     if not bs.is_empty() and bs[bs.len() - 1].kh.len() < 2 * KV_BLOCK * w
         n0 = (KV_BLOCK - bs[bs.len() - 1].kh.len() / (2 * w)).min(nt)
-        kv_push_all(mut bs, ks[0..n0], vs[0..n0], w, true)
-    nb := (nt - n0 + KV_BLOCK - 1) / KV_BLOCK
-    hs := [
-        glue_kv_half(ks, vs, n0 + b * KV_BLOCK, nt.min(n0 + (b + 1) * KV_BLOCK), w) par
-        for b in 0..nb
-    ]
+        kv_push_all_t(mut bs, ks[0..n0], vs[0..n0], w, true, t)
+    mut hs := List[KvHalf]()
+    if t
+        hs = glue_kv_halves(vs, ks, n0, w)
+    else
+        hs = glue_kv_halves(ks, vs, n0, w)
     for h in hs
-        bs.push(f16_block(h.kh, h.vh))
+        bs.push(f16_block_t(h.kh, h.vh, t))
+
+## `glue_kv_half` of positions `n0..` of `ks` and `vs`, a new block a task.
+fn glue_kv_halves(ks List[List[float]], vs List[List[float]], n0 int, w int) List[KvHalf]
+    nt := ks.len()
+    nb := (nt - n0 + KV_BLOCK - 1) / KV_BLOCK
+    [glue_kv_half(ks, vs, n0 + b * KV_BLOCK, nt.min(n0 + (b + 1) * KV_BLOCK), w) par for b in 0..nb]
 
 ## The bytes of a new half-precision block holding positions `a..e` of `ks`
 ## and `vs` (`w` numbers each): keys one position after the other, values by
