@@ -2467,6 +2467,46 @@ block of its half; then its output product, norm and feed-forward network. The t
 plain structs of weights (`SvLayer`, `SvEnds`), not the model, so they scale with the threads.
 Same numbers as before (30 steps 130 dB); 3 steps on 4 cloud cores 18.5 s against 23.3 s.
 
+The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
+Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
+thread) across every piece at once, so the narrow late stages keep every thread busy too, and a
+part's activation (2x upsample, Snake-beta, downsample, in vector lanes), taps, product and
+bias or residual adds run in one task that reads its input rows in place. `SV_VOC_OLD=1` runs
+the pieces one at a time through the old path (the waveforms agree to 2e-5). `SV_PROF=2` times
+one part of each convolution step by step (activation, taps, product, end).
+
+The activation runs in single precision, as PyTorch does (`SV_ACT32=0` runs it in doubles): on
+4 cloud cores pieces take about 10% less time and the whole window about 5% less, at 98 dB
+against PyTorch. Convolutions of 48 to 192 input channels use the weights as the product's rows
+and read the activation in place (`SV_SWAP=0` gathers taps instead; `SV_SWAP24=1` also pads 24
+channels to 32, which is no faster). More settings, for timing only:
+
+| setting | what it does | default |
+|---|---|---|
+| `SV_VTK` | numbers in a part | 49,152 (the PC: 24,576-49,152 best, 12,288 3x slower) |
+| `SV_VBATCH` | pieces in one pass | 0, all of them |
+| `SV_GC_MB` | heap goal around the vocoder (`gc.tune`); 0 leaves the collector automatic | 2,048 (the PC: 14-15% faster, peak 2.5 -> 4.1 GB) |
+| `SV_TT`, `SV_TC`, `SV_TH` | late stages in tiles of `SV_TT / c` tokens, at least `SV_TH` halos | 0, off (slower on 4 cores) |
+
+At the automatic heap goal a 10 s clip took 5.65 million page faults on Eva's PC; the vocoder's
+2,048 MB goal cuts them to 0.9 million. `AIL_HUGE_PAGES=1` adds nothing on top. 12 threads beat
+24 by 14-15% in every setting on the PC (Ryzen 9 5900X, WSL2), PC job 4 at 4b7099b (100.7 dB
+whole, 100.4 dB pieces against PyTorch `float32`):
+
+| vocoder, 10 s clip, t12 | ail-llm, `SV_GC_MB` 2,048 | heap automatic | PyTorch AVX2 |
+|---|---|---|---|
+| 96-frame pieces (the worker's) | 15.0-15.3 s | 17.65 s | 11.5-12.4 s |
+| whole window | 12.66-12.68 s | 14.72 s | 21.9-22.3 s |
+
+The vocoder alone on 4 x86-64 cores (cloud Xeon, 2026-12-20, 10 s clip, all on one box):
+
+| vocoder | ail-llm | before (main 7bccbd6) | PyTorch AVX2 only |
+|---|---|---|---|
+| 96-frame pieces (the worker's) | 37-41 s | 48 s | 43 s |
+| whole window | 31-33 s | 40-44 s | 63-65 s |
+
+Accuracy is unchanged: 102 dB whole and 103 dB in pieces against PyTorch `float32`.
+
 Speed on 4 x86-64 cores (cloud, 2026-12-19), 10 s source and 10 s reference:
 
 | stage | ail-llm | before (PR 481) | PyTorch AVX2 only | PyTorch as is (AVX-512) |
