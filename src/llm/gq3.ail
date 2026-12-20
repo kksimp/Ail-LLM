@@ -85,6 +85,10 @@ pub struct G3Dev
     ## Steps' attention split over chunks of `G3_CH` positions (`g3_attn_p`, `g3_attn_c`; where the plan reads the
     ## SPIR-V kernels, or `AIL_LLM_G3_ATTN=split`), with the chunks' partial sums in `pa`.
     attn_s bool = false
+    ## The SIMD groups a row pair of the fused q/k/v and gate/up products takes (1, 2 or 4; `AIL_LLM_G3_SPQKV`,
+    ## `AIL_LLM_G3_SPGU`).
+    sp_qkv int = 1
+    sp_gu int = 1
     pa gpu.Buffer? = none
     nch int = 0
     invf List[float] = []
@@ -149,6 +153,10 @@ fn g3_attn_kv(dev gpu.Device, sw str) bool
     if sw == "head"
         return false
     sw == "kv" or not dev.spirv()
+
+fn g3_sp(name str) int
+    n := (env.get(name) else "").to_int() else 1
+    if [1, 2, 4].contains(n) then n else 1
 
 fn g3_attn_split(dev gpu.Device, sw str) bool
     if sw != ""
@@ -301,6 +309,8 @@ pub fn g3_open(m Model) G3Dev ! Fail
         skip: g3_skip(ps),
         invf: m.inv_freq,
         split: (env.get("AIL_LLM_G3_SPLIT") else "").to_int() else 4096,
+        sp_qkv: g3_sp("AIL_LLM_G3_SPQKV"),
+        sp_gu: g3_sp("AIL_LLM_G3_SPGU"),
         attn_s: g3_attn_split(dev, env.get("AIL_LLM_G3_ATTN") else "")
         and c.n_heads % c.n_kv == 0
         and c.n_heads / c.n_kv <= 8
@@ -541,8 +551,14 @@ pub fn G3Dev.run_last(
             js.push(gpu.Job(
                 p: self.ps[(if nt <= 2 then "g3_q6b_qkv_2" else "g3_q6b_qkv_{G3_T}")],
                 bufs: [l.q.w, l.k.w, l.v.w, self.h, self.qb, self.kb, self.vb],
-                consts: [self.dim, nt, qd, kd],
-                n: if self.fast then (ng + 3) / 4 * 128 else ng * 32,
+                consts: if self.fast then [
+                    self.dim,
+                    nt,
+                    qd,
+                    kd,
+                    self.sp_qkv,
+                ] else [self.dim, nt, qd, kd],
+                n: if self.fast then (ng * self.sp_qkv + 3) / 4 * 128 else ng * 32,
                 tg: if self.fast then 128 else 32,
             ))
         else
@@ -620,8 +636,13 @@ pub fn G3Dev.run_last(
             js.push(gpu.Job(
                 p: self.ps[(if nt <= 2 then "g3_q6b_gu_2" else "g3_q6b_gu_{G3_T}")],
                 bufs: [l.gate.w, l.up.w, self.h, self.gb],
-                consts: [self.dim, nt, self.ffn],
-                n: if self.fast then (ng + 3) / 4 * 128 else ng * 32,
+                consts: if self.fast then [
+                    self.dim,
+                    nt,
+                    self.ffn,
+                    self.sp_gu,
+                ] else [self.dim, nt, self.ffn],
+                n: if self.fast then (ng * self.sp_gu + 3) / 4 * 128 else ng * 32,
                 tg: if self.fast then 128 else 32,
             ))
         else
@@ -1534,32 +1555,44 @@ G3_Q6B_SIMD_MSL := """
         }
     }
 
-    // `g3_q6b_qkv_tg` with a SIMD group the two rows.
+    // `g3_q6b_qkv_tg` with sp (1, 2 or 4) SIMD groups the two rows, each every sp-th piece of the row (four groups a
+    // threadgroup of 128: 4 / sp row pairs), the groups' sums added in threadgroup memory when sp > 1.
     kernel void g3_q6b_qkv_simd_G3_NT(device const uchar *wq [[buffer(0)]], device const uchar *wk [[buffer(1)]],
         device const uchar *wv [[buffer(2)]], device const float *x [[buffer(3)]], device float *oq [[buffer(4)]],
         device float *ok [[buffer(5)]], device float *ov [[buffer(6)]], constant int &cols [[buffer(7)]], constant int &nt [[buffer(8)]],
-        constant int &nq [[buffer(9)]], constant int &nk [[buffer(10)]],
+        constant int &nq [[buffer(9)]], constant int &nk [[buffer(10)]], constant int &sp [[buffer(11)]],
         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
-        int rr = (int(g) * 4 + int(sg)) * 2;
-        if (rr >= nq + 2 * nk) return;
+        threadgroup float sh[4 * 2 * G3_NT];
+        int rr = (int(g) * (4 / sp) + int(sg) / sp) * 2;
+        int sl = (int(sg) % sp) * 32 + int(lane);
         float part[2 * G3_NT];
+        for (int i = 0; i < 2 * G3_NT; i++) part[i] = 0.0f;
         int rows = nk;
         int row0 = rr - nq;
         if (rr < nq) \{
             rows = nq;
             row0 = rr;
-            g3_q6b_lane_G3_NT(wq, x, cols, 0, nq, rr, int(lane), part);
+            g3_q6b_lane_s_G3_NT(wq, x, cols, 0, nq, rr, sl, 32 * sp, part);
         } else if (rr < nq + nk) \{
-            g3_q6b_lane_G3_NT(wk, x, cols, 0, nk, rr - nq, int(lane), part);
-        } else \{
+            g3_q6b_lane_s_G3_NT(wk, x, cols, 0, nk, rr - nq, sl, 32 * sp, part);
+        } else if (rr < nq + 2 * nk) \{
             row0 = rr - nq - nk;
-            g3_q6b_lane_G3_NT(wv, x, cols, 0, nk, rr - nq - nk, int(lane), part);
+            g3_q6b_lane_s_G3_NT(wv, x, cols, 0, nk, rr - nq - nk, sl, 32 * sp, part);
         }
+        bool lead = int(sg) % sp == 0 && lane == 0u;
         for (int i = 0; i < 2 * G3_NT; i++) \{
             float v = simd_sum(part[i]);
+            if (sp > 1) \{
+                if (lane == 0u) sh[int(sg) * 2 * G3_NT + i] = v;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (lead) \{
+                    v = 0.0f;
+                    for (int k = 0; k < sp; k++) v += sh[(int(sg) + k) * 2 * G3_NT + i];
+                }
+            }
             int tk = i / 2;
             long o = long(tk) * long(rows) + long(row0 + i % 2);
-            if (lane == 0u && tk < nt) \{
+            if (lead && tk < nt && rr < nq + 2 * nk) \{
                 if (rr < nq) \{
                     oq[o] = v;
                 } else if (rr < nq + nk) \{
@@ -1571,23 +1604,44 @@ G3_Q6B_SIMD_MSL := """
         }
     }
 
-    // `g3_q6b_gu_tg` with a SIMD group the two rows of each.
+    // `g3_q6b_gu_tg` with sp SIMD groups the two rows of each (as `g3_q6b_qkv_simd`).
     kernel void g3_q6b_gu_simd_G3_NT(device const uchar *wg [[buffer(0)]], device const uchar *wu [[buffer(1)]],
         device const float *x [[buffer(2)]], device float *out [[buffer(3)]], constant int &cols [[buffer(4)]],
-        constant int &nt [[buffer(5)]], constant int &rows [[buffer(6)]],
+        constant int &nt [[buffer(5)]], constant int &rows [[buffer(6)]], constant int &sp [[buffer(7)]],
         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
-        int row0 = (int(g) * 4 + int(sg)) * 2;
-        if (row0 >= rows) return;
+        threadgroup float shg[4 * 2 * G3_NT];
+        threadgroup float shu[4 * 2 * G3_NT];
+        int row0 = (int(g) * (4 / sp) + int(sg) / sp) * 2;
+        int sl = (int(sg) % sp) * 32 + int(lane);
         float pg[2 * G3_NT];
         float pu[2 * G3_NT];
-        g3_q6b_lane_G3_NT(wg, x, cols, 0, rows, row0, int(lane), pg);
-        g3_q6b_lane_G3_NT(wu, x, cols, 0, rows, row0, int(lane), pu);
+        for (int i = 0; i < 2 * G3_NT; i++) \{ pg[i] = 0.0f; pu[i] = 0.0f; }
+        if (row0 < rows) \{
+            g3_q6b_lane_s_G3_NT(wg, x, cols, 0, rows, row0, sl, 32 * sp, pg);
+            g3_q6b_lane_s_G3_NT(wu, x, cols, 0, rows, row0, sl, 32 * sp, pu);
+        }
+        bool lead = int(sg) % sp == 0 && lane == 0u;
         for (int i = 0; i < 2 * G3_NT; i++) \{
             float a = simd_sum(pg[i]);
             float b = simd_sum(pu[i]);
+            if (sp > 1) \{
+                if (lane == 0u) \{
+                    shg[int(sg) * 2 * G3_NT + i] = a;
+                    shu[int(sg) * 2 * G3_NT + i] = b;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (lead) \{
+                    a = 0.0f;
+                    b = 0.0f;
+                    for (int k = 0; k < sp; k++) \{
+                        a += shg[(int(sg) + k) * 2 * G3_NT + i];
+                        b += shu[(int(sg) + k) * 2 * G3_NT + i];
+                    }
+                }
+            }
             int tk = i / 2;
             int r = row0 + i % 2;
-            if (lane == 0u && tk < nt && r < rows) out[long(tk) * long(rows) + long(r)] = a / (1.0f + exp(-a)) * b;
+            if (lead && tk < nt && r < rows) out[long(tk) * long(rows) + long(r)] = a / (1.0f + exp(-a)) * b;
         }
     }
 """
