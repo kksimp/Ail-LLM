@@ -1687,6 +1687,12 @@ general `decode_toks`. Eva's PC (Ryzen 9 5900X, WSL2, 12 threads), 180 s of spee
 tokens, encoder output cached: decode 8.22-8.30 s before, 7.79-7.84 s after (12.3 -> 11.6
 ms a token; whisper.cpp at 24 threads, greedy: 9.0-9.3), identical JSON.
 
+Word times (`--words`) weigh each alignment head's cross-attention as a task of its own and
+take the median of each 7-frame window by sorting it in place, with no list for each of the
+token-by-frame numbers; the heads are still added in head order, so the numbers are the same.
+Eva's PC, 180 s of speech: word times 1.88-1.96 s before, 0.84-0.85 s after (the run 10.9-11.1
+s to 10.0-10.3 s, encoder output cached), identical JSON.
+
 ## Drafts
 
 `--draft "ids"` (server: `"draft": "TEXT"` or `"draft_ids"`) gives a guess at the output:
