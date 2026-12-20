@@ -42,6 +42,13 @@ pub struct QLin
     ## the inputs at one `i8` scale a super-block (`gpack_q6f`). Its own
     ## numbers, which may differ between targets.
     pub q6f bool = false
+    ## A dense Q6_K matrix in the 8-bit mode at one activation scale a
+    ## super-block (`set_act8`, `q6sb`).
+    pub sb bool = false
+    ## A Q8_0, Q4_0, Q5_0, MXFP4 or IQ4_NL matrix in the 8-bit mode with the
+    ## fold in singles (`set_act8`, AIL's `rows_q8_0_s` and its kin,
+    ## type.bytes.98); off with `AIL_LLM_Q8F=0`.
+    pub q8f bool = false
     ## llama.cpp's rounding of the inputs (`--act llama`, `llama_in`): a GGUF
     ## matrix's products see their inputs as ggml's CPU products do.
     pub llr bool = false
@@ -622,16 +629,30 @@ ROWS_STEP := 128
 ## The rows a task of the parallel loop over `total` rows of `m`'s product
 ## takes: `m.tasks`, `ROWS_STEP` when that is 0, or with -1 a whole number
 ## of groups of 16 rows such that each worker of the pool takes one
-## contiguous run (`task.threads()` tasks). Only the time changes: a row's
-## number never depends on its task (`AIL_LLM_TASKS`, `set_tasks`).
+## contiguous run (`task.threads()` tasks), two from `RUNS2_THREADS` threads
+## on. Only the time changes: a row's number never depends on its task
+## (`AIL_LLM_TASKS`, `set_tasks`).
 fn task_rows(m QLin, total int) int
     if m.tasks > 0
         return m.tasks
     if m.tasks == 0
         return ROWS_STEP
     # Below -1: a run for each of `-tasks - 1` workers (`set_workers`).
-    w := if m.tasks < -1 then -m.tasks - 1 else task.threads().max(1)
+    w := if m.tasks < -1 then -m.tasks - 1 else runs_a_step()
     ((total + w - 1) / w + 15) / 16 * 16
+
+## From this many threads a one-token product runs two contiguous runs a
+## worker (`task_rows`): a region waits for its slowest run, and at many
+## threads a run that starts late (a worker the system ran something else
+## on) holds every other one. Decode on 12 threads (5900X, WSL2, `--act 8`,
+## same logits): 1B 44.0 -> 45.1 tok/s, 1.5B 34.5 -> 35.8, 1.7B 30.3 -> 31.5;
+## 128 rows a task gave +2-3%, 64 rows and one run a worker level.
+RUNS2_THREADS := 8
+
+## The runs of a product with one run a worker by default (`tasks` -1).
+fn runs_a_step() int
+    w := task.threads().max(1)
+    if w >= RUNS2_THREADS then 2 * w else w
 
 ## The 8-bit packing, empty for a 4-bit layer, and the 4-bit one, empty for an
 ## 8-bit layer.
@@ -1365,9 +1386,24 @@ fn matvecs_k_ns(
     m0 := ms[0]
     mut t := clock(ns)
     k := steps_max(m0.act8)
+    if nt > 1 and ms.len() > 1 and ms.all(|m| m.dv == none) and ms.any(|m| is_dq(m.fmt)) and ms.any(|m| not is_dq(m.fmt))
+        # Dequantized-row matrices beside GGUF ones (a mixed file's I-quant queries and keys, its Q4_K
+        # values): each matrix on its own multi-token path, the numbers each one's alone. Together they
+        # fell to one token at a time below (`no_kernel`), the I-quants on their one-token kernels.
+        return [matvecs_k_ns(d, [m], bf, xs, mut ns)[0] for m in ms]
     if ms.all(|m| is_dq(m.fmt) and m.dv == none)
         # Each token's numbers those of `matvecs`, each row dequantized once
         # for all the tokens (`dq_matvecs`), the whole run at once.
+        if ms.len() > 1 and ms.all(|m| not half32_mm() or m.fmt == FMT_F32) and ms.all(|m| half32_on(m, nt) and not m.llr)
+            # Each matrix reads the tokens where they are (`half32_lists`).
+            hs := [half32_lists(d, m, xs) for m in ms]
+            t = lap(mut ns, ST_PROD, t)
+            return hs
+        if iqk_shared_ok(ms, nt)
+            # I-quant matrices that pack the input alike (a layer's query, key and value): packed once for all.
+            o := iqk_matvecs_shared(d, ms, xs)
+            t = lap(mut ns, ST_PROD, t)
+            return o
         out := [dq_matvecs(d, m, xs) for m in ms]
         t = lap(mut ns, ST_PROD, t)
         return out
@@ -1384,9 +1420,7 @@ fn matvecs_k_ns(
         # each task's rows through every pass, read from memory once).
         full := if nt % k == 1 then nt - 1 else nt
         if full > k and gguf_k(ms, k)
-            t = clock(ns)
-            outs = gmatvecs_k_runs(d, ms, bf, xs, 0, full, k)
-            t = lap(mut ns, ST_PROD, t)
+            outs = gmatvecs_k_runs(d, ms, bf, xs, 0, full, k, POST_NONE, List[List[float]](), 0, mut ns)
             i = full
         while i < nt
             j := nt.min(i + k)
@@ -1403,9 +1437,8 @@ fn matvecs_k_ns(
                 outs[mi].extend(part[mi])
             i += k
         return outs
-    if ms.any(|m| no_kernel(m.fmt))
-        # Each token alone (`matvecs`): the rows are dequantized once a token,
-        # or `qmoe_rows` runs its one-token kernels.
+    if ms.any(|m| is_dq(m.fmt))
+        # Each token alone (`matvecs`): the rows are dequantized once a token.
         per := [matvecs(d, ms, bf, x) for x in xs]
         out := [[per[j][mi] for j in 0..nt] for mi in 0..ms.len()]
         t = lap(mut ns, ST_PROD, t)
@@ -1444,6 +1477,38 @@ fn matvecs_k_ns(
     outs := split_k(parts, ms, p.nt)
     t = lap(mut ns, ST_SPLIT, t)
     outs
+
+## `matvecs_k_ns` of the one matrix `m`, each token's list then through
+## `post` (`gk_out_p`; the residual of token `j` is `rxs[x0 + j]`): in the task
+## that copies the list out where the run takes `gmatvecs_k_runs`, else in a
+## loop of its own. The same numbers either way.
+fn matvec_k_post(
+    d bytes,
+    m QLin,
+    bf List[float],
+    xs List[List[float]],
+    post int,
+    rxs List[List[float]],
+    x0 int,
+    mut ns List[int],
+) List[List[float]]
+    nt := xs.len()
+    k := steps_max(m.act8)
+    if nt > k and nt % k != 1 and not is_dq(m.fmt) and gguf_k([m], k)
+        mut outs := gmatvecs_k_runs(d, [m], bf, xs, 0, nt, k, post, rxs, x0, mut ns)
+        return outs.pop() else []
+    mut ys := matvecs_k_ns(d, [m], bf, xs, mut ns)
+    y0 := ys.pop() else []
+    [post_one(y0[j], post, rxs, x0 + j) par for j in 0..nt]
+
+## `y0` through `post` as `gk_out_p` takes it.
+fn post_one(y0 List[float], post int, rxs List[List[float]], xi int) List[float]
+    mut y := y0
+    if post == POST_GELU8 or post == POST_GELU32
+        gelu_post_in(mut y, post)
+    elif post == POST_RES
+        res_in(mut y, rxs[xi])
+    y
 
 ## `matvecs_k` of tokens already packed.
 fn products_k(d bytes, ms List[QLin], bf List[float], p PackedK) List[List[List[float]]]

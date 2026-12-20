@@ -1,0 +1,81 @@
+# The music DiT's matrix products on the GPU (`ace-dit --gpu`): every Q8_0
+# matrix mapped in place from the file (`Device.map_range`, no copy on Metal)
+# and multiplied by a block of tokens with std.gpu's batched float product
+# (`quant.gemm_k_pipeline` format 8, f32 activations and sums, tiles of 32
+# tokens). Norms, attention and the sampler stay on the CPU.
+use std.gpu
+use std.gpu.quant
+use llm
+
+## The device, the product's pipeline and each matrix's weights by the offset
+## of its first block in the file (`woffs[i]` names `ws[i]`).
+pub struct AditGpu
+    pub dev gpu.Device
+    pub pipe gpu.Pipeline
+    pub woffs List[int]
+    pub ws List[gpu.Buffer]
+    pub zero gpu.Buffer
+
+## Tokens a tile of the product.
+ADIT_GPU_TILE := 32
+
+## The GGUF block format of Q8_0 in `llm.QLin.fmt` (gq.ail) and its bytes a
+## block of 32 weights.
+ADIT_Q8_0_FMT := 2
+ADIT_Q8_0_BLOCK := 34
+
+## Opens the GPU and maps the matrices `qs` of the file `d` (all Q8_0).
+pub fn adit_gpu_open(d bytes, qs List[llm.QLin]) AditGpu ! Fail
+    dev := gpu.open() else err
+        return Fail(msg: "ace-dit --gpu: no GPU ({err})")
+    pipe := quant.gemm_k_pipeline(dev, 8, ADIT_GPU_TILE, false) else err
+        return Fail(msg: "ace-dit --gpu: the Q8_0 product ({err})")
+    mut woffs := List[int]()
+    mut ws := List[gpu.Buffer]()
+    for q in qs
+        if q.fmt != ADIT_Q8_0_FMT or q.cols % 256 != 0
+            return Fail(msg: "ace-dit --gpu: a matrix that is not Q8_0 with whole blocks of 256 ({q.rows} x {q.cols})")
+        if woffs.contains(q.woff)
+            continue
+        w := dev.map_range(d, q.woff, q.rows * q.cols / 32 * ADIT_Q8_0_BLOCK) else err
+            return Fail(msg: "ace-dit --gpu: mapping a matrix ({err})")
+        woffs.push(q.woff)
+        ws.push(w)
+    zero := dev.buffer(8) else err
+        return Fail(msg: "ace-dit --gpu: {err}")
+    AditGpu(dev: dev, pipe: pipe, woffs: woffs, ws: ws, zero: zero)
+
+## Each of `qs` (the same columns) times each of `xs`, plus its bias: one list
+## of tokens for each matrix, as `llm.media_mms`. One upload of the tokens, one
+## submission for every matrix.
+pub fn adit_gpu_mms(g AditGpu, qs List[llm.QLin], xs List[List[float]]) List[List[List[float]]] ! Fail
+    ntok := xs.len()
+    if ntok == 0
+        return [List[List[float]]() for _q in qs]
+    cols := qs[0].cols
+    x := g.dev.buffer(4 * ntok * cols) else err
+        return Fail(msg: "ace-dit --gpu: {err}")
+    x.write_f32(xs.flatten())
+    mut outs := List[gpu.Buffer]()
+    mut jobs := List[gpu.Job]()
+    for q in qs
+        i := g.woffs.index_of(q.woff) else
+            return Fail(msg: "ace-dit --gpu: a matrix that was not mapped")
+        out := g.dev.buffer(4 * ntok * q.rows) else err
+            return Fail(msg: "ace-dit --gpu: {err}")
+        hasb := not q.bias.is_empty()
+        mut b := g.zero
+        if hasb
+            b = g.dev.buffer(4 * q.rows) else err
+                return Fail(msg: "ace-dit --gpu: {err}")
+            b.write_f32(q.bias)
+        jobs.push(quant.gemm_k_job(g.pipe, g.ws[i], x, b, out, q.rows, cols, ntok, hasb, ADIT_GPU_TILE, q.rows, 0, []))
+        outs.push(out)
+    g.dev.run_all(jobs) else err
+        return Fail(msg: "ace-dit --gpu: {err}")
+    mut res := List[List[List[float]]]()
+    for k in 0..qs.len()
+        n := qs[k].rows
+        flat := outs[k].read_f32(ntok * n)
+        res.push([flat[t * n..(t + 1) * n] for t in 0..ntok])
+    res

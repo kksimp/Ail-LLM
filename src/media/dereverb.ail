@@ -1,0 +1,573 @@
+use std.fs
+use std.env
+use std.io
+use std.time
+use std.task
+
+# `ail-llm dereverb MODEL.onnx IN.wav OUT.wav`: the room dereverb model (a
+# band-split RoFormer, mono, 44.1 kHz) read straight from its ONNX file, run as
+# the music engine runs it: 8.7 s pieces every 4.35 s with 0.87 s fades, the
+# ends reflected; for each piece the centered STFT (2048, hop 512, periodic
+# Hann), the network on its 1025 bins x 751 frames, and the inverse STFT.
+# The network is computed in single precision on the file's half-precision
+# weights, as onnxruntime computes it.
+
+DR_DIM := 128
+DR_HEADS := 8
+DR_HD := 16
+DR_NFFT := 2048
+DR_HOP := 512
+DR_SEG := 384000
+DR_STEP := 192000
+DR_FADE := 38400
+DR_EPS := 0.000000000001
+
+## One band of the band split: the input columns it gathers (`dr_cols` for a
+## padding zero) and its map to `DR_DIM` features.
+struct DrBand
+    cols List[int]
+    lin SaLin
+
+## One RoFormer block over time (`seq` the frames) or frequency (`seq` the
+## bands): the norm folded into its maps, rotary tables by position.
+struct DrLayer
+    seq int
+    qkvg SaLin
+    gate_b List[float]
+    out SaLin
+    ff1 SaLin
+    ff2 SaLin
+    cos List[float]
+    sin List[float]
+
+## The mask head of one band: two tanh layers and a gated output of `w` numbers.
+struct DrMask
+    w int
+    l1 SaLin
+    l2 SaLin
+    l3 SaLin
+
+struct Dereverb
+    frames int
+    ## Input columns: re, im of each bin, then the padding zero.
+    ncols int
+    bands List[DrBand]
+    layers List[DrLayer]
+    masks List[DrMask]
+    ## The final norm's scale.
+    gamma List[float]
+    ## The mask's columns: `(cat[c] + cat[d]) * e`.
+    mc List[int]
+    md List[int]
+    me List[float]
+
+## The model from the graph: its weights found by the nodes that use them.
+fn dr_load(path str) Dereverb ! Fail
+    g := sa_onnx_load(path)?
+    nn := g.nodes.len()
+    mut bands := List[DrBand]()
+    mut layers := List[DrLayer]()
+    mut masks := List[DrMask]()
+    mut mask_groups := List[(int, int)]()
+    mut gathers := List[SaOnnxTensor]()
+    mut cur := ""
+    mut gamma := List[float]()
+    mut frames := 0
+    mut ncols := 0
+    for i in 0..nn
+        node := g.nodes[i]
+        if node.op == "Gather" and node.ins.len() == 2
+            if t := g.init(node.ins[1])
+                if t.dims.len() == 2 and frames == 0
+                    gathers.push(t)
+                elif t.dims.len() == 1 and t.dims[0] > 1
+                    gathers.push(t)
+        if node.op == "Mul" and node.ins.len() == 2 and gamma.is_empty()
+            if t := g.init(node.ins[1])
+                if t.dims == [DR_DIM]
+                    gamma = t.floats()
+        if node.op != "MatMul" or node.ins.len() != 2
+            continue
+        w := g.init(node.ins[1]) else continue
+        d := w.dims
+        if d.len() == 3 and d[2] == DR_DIM and d[1] != 512 and frames == 0
+            # band split group: gather [n, w] -> [n, frames, w] -> l2 -> @ [n, w, 128] + [n, 1, 128]
+            idx := gathers[gathers.len() - 1]
+            b := g.init(dr_add_after(g, i)) else return Fail(msg: "band bias after node {i}")
+            n := d[0]
+            wd := d[1]
+            cols := idx.ints()
+            bias := b.floats()
+            for j in 0..n
+                bands.push(DrBand(cols: cols[j * wd..(j + 1) * wd], lin: sa_hlin_from(w, j * wd * DR_DIM, wd, DR_DIM, bias[j * DR_DIM..(j + 1) * DR_DIM])))
+        elif d.len() == 2 and d[0] == DR_DIM and d[1] == 3 * DR_DIM + DR_HEADS
+            if node.ins[1] != cur
+                cur = node.ins[1]
+                l := dr_layer(g, i, w)?
+                if frames == 0
+                    frames = l.seq
+                layers.push(l)
+        elif d.len() == 3 and d[1] == DR_DIM and d[2] == 512
+            n := d[0]
+            b1 := g.init(dr_add_after(g, i)) else return Fail(msg: "mask bias 1")
+            # the next two MatMuls of this group
+            i2 := dr_next_mm(g, i + 1)
+            w2 := g.init(g.nodes[i2].ins[1]) else return Fail(msg: "mask 2")
+            b2 := g.init(dr_add_after(g, i2)) else return Fail(msg: "mask bias 2")
+            i3 := dr_next_mm(g, i2 + 1)
+            w3 := g.init(g.nodes[i3].ins[1]) else return Fail(msg: "mask 3")
+            b3 := g.init(dr_add_after(g, i3)) else return Fail(msg: "mask bias 3")
+            o3 := w3.dims[2]
+            f1 := b1.floats()
+            f2 := b2.floats()
+            f3 := b3.floats()
+            for j in 0..n
+                masks.push(DrMask(
+                    w: o3 / 2,
+                    l1: sa_hlin_from(w, j * DR_DIM * 512, DR_DIM, 512, f1[j * 512..(j + 1) * 512]),
+                    l2: sa_hlin_from(w2, j * 512 * 512, 512, 512, f2[j * 512..(j + 1) * 512]),
+                    l3: sa_hlin_from(w3, j * 512 * o3, 512, o3, f3[j * o3..(j + 1) * o3]),
+                ))
+    if gamma.len() != DR_DIM or gathers.len() < 2 or bands.is_empty() or layers.is_empty() or masks.len() != bands.len()
+        return Fail(msg: "{path}: not the band-split RoFormer this reads ({bands.len()} bands, {layers.len()} blocks, {masks.len()} masks)")
+    mc := gathers[gathers.len() - 2].ints()
+    md := gathers[gathers.len() - 1].ints()
+    mut me := List[float]()
+    for i in 0..nn
+        node := g.nodes[nn - 1 - i]
+        if node.op == "Mul" and node.ins.len() == 2
+            if t := g.init(node.ins[1])
+                if t.count() == mc.len()
+                    me = t.floats()
+                    break
+    if me.len() != mc.len()
+        return Fail(msg: "{path}: no mask scale")
+    mut nc := 0
+    for b in bands
+        for c in b.cols
+            nc = nc.max(c)
+    Dereverb(frames: frames, ncols: nc, bands: bands, layers: layers, masks: masks, gamma: gamma, mc: mc, md: md, me: me)
+
+## The first node from `i` on with operator `op` whose input `k` is `name`.
+fn dr_next(g SaOnnxGraph, i int, op str, name str, k int) str
+    for j in i..g.nodes.len()
+        n := g.nodes[j]
+        if n.op == op and n.ins.len() > k and n.ins[k] == name
+            return n.ins[1 - k]
+    ""
+
+## The initializer added to the output of node `i` (the bias after a MatMul).
+fn dr_add_after(g SaOnnxGraph, i int) str
+    dr_next(g, i + 1, "Add", g.nodes[i].outs[0], 0)
+
+## The next MatMul from `i` on that takes an initializer.
+fn dr_next_mm(g SaOnnxGraph, i int) int
+    for j in i..g.nodes.len()
+        n := g.nodes[j]
+        if n.op == "MatMul" and n.ins.len() == 2 and g.init(n.ins[1]) != none
+            return j
+    g.nodes.len() - 1
+
+## The block whose qkv-and-gates MatMul is node `i`: the gate bias, the rotary
+## tables (the first two products with a position table), then the output and
+## the two feed-forward maps and their biases.
+fn dr_layer(g SaOnnxGraph, i int, w SaOnnxTensor) DrLayer ! Fail
+    mut gate_b := List[float]()
+    mut tabs := List[SaOnnxTensor]()
+    mut o := -1
+    mut f1 := -1
+    mut f2 := -1
+    mut j := i + 1
+    while j < g.nodes.len() and f2 < 0
+        n := g.nodes[j]
+        if n.ins.len() == 2
+            if t := g.init(n.ins[1])
+                if n.op == "Add" and t.dims.len() == 1 and t.dims[0] == DR_HEADS and gate_b.is_empty()
+                    gate_b = t.floats()
+                elif n.op == "Mul" and t.dims.len() == 2 and t.dims[1] == DR_HD and tabs.len() < 2
+                    tabs.push(t)
+                elif n.op == "MatMul" and t.dims.len() == 2 and t.dims[0] == DR_HD
+                    rot := t.floats()
+                    if not dr_is_half_rotation(rot)
+                        return Fail(msg: "rotation at node {j} is not the half-split one")
+                elif n.op == "MatMul" and t.dims.len() == 2
+                    if t.dims[0] == DR_DIM and t.dims[1] == DR_DIM and o < 0
+                        o = j
+                    elif t.dims[0] == DR_DIM and t.dims[1] == 512 and f1 < 0
+                        f1 = j
+                    elif t.dims[0] == 512 and t.dims[1] == DR_DIM and f1 >= 0
+                        f2 = j
+        j += 1
+    if o < 0 or f2 < 0 or tabs.len() != 2 or gate_b.len() != DR_HEADS
+        return Fail(msg: "block at node {i}: parts missing")
+    wo := g.init(g.nodes[o].ins[1]) else return Fail(msg: "out")
+    w1 := g.init(g.nodes[f1].ins[1]) else return Fail(msg: "ff1")
+    w2 := g.init(g.nodes[f2].ins[1]) else return Fail(msg: "ff2")
+    b1 := g.init(dr_add_after(g, f1)) else return Fail(msg: "ff1 bias")
+    b2 := g.init(dr_add_after(g, f2)) else return Fail(msg: "ff2 bias")
+    DrLayer(
+        seq: tabs[0].dims[0],
+        qkvg: sa_hlin_from(w, 0, DR_DIM, 3 * DR_DIM + DR_HEADS, []),
+        gate_b: gate_b,
+        out: sa_hlin_from(wo, 0, DR_DIM, DR_DIM, []),
+        ff1: sa_hlin_from(w1, 0, DR_DIM, 512, b1.floats()),
+        ff2: sa_hlin_from(w2, 0, 512, DR_DIM, b2.floats()),
+        cos: tabs[0].floats(),
+        sin: tabs[1].floats(),
+    )
+
+## Whether `r` (16 x 16) is x -> (-x[8..16], x[0..8]): the rotation the rotary
+## tables are written for.
+fn dr_is_half_rotation(r List[float]) bool
+    h := DR_HD / 2
+    for i in 0..DR_HD
+        for j in 0..DR_HD
+            want := if j == i + h then 1.0 elif i == j + h then -1.0 else 0.0
+            if r[i * DR_HD + j] != want
+                return false
+    true
+
+## The network on one piece: `spec` is `[frame][2 * bin + re/im]`
+## (`frames * 2050` numbers); the result has the same layout.
+fn dr_net(m Dereverb, spec List[float]) List[float]
+    nt := m.frames
+    nb := m.bands.len()
+    nin := spec.len() / nt
+    # the band split: tokens band by band, frame by frame ([b][t][DR_DIM])
+    prof := env.get("AIL_DR_PROF") != none
+    dump := env.get("AIL_DR_DUMP") else ""
+    mut t0 := time.mono_ns()
+    parts := [dr_band(m.bands[b], spec, nt, nin) par for b in 0..nb]
+    flat := parts.flatten()
+    dr_dump(dump, "i0", flat)
+    nx := nb * nt
+    mut x := [flat[c * DR_TOKS * DR_DIM..nx.min((c + 1) * DR_TOKS) * DR_DIM] for c in 0..(nx + DR_TOKS - 1) / DR_TOKS]
+    t0 = dr_lap(prof, "band split", t0)
+    mut li := 0
+    for l in m.layers
+        x = dr_block(l, x, nb, nt, prof)
+        if li == 0
+            dr_dump(dump, "zq", x.flatten())
+        if li == 1
+            dr_dump(dump, "f114", x.flatten())
+        li += 1
+    t0 = dr_lap(prof, "blocks", t0)
+    # the masks of each band
+    mut xn := sa_l2rows(x.flatten(), DR_DIM, DR_EPS)
+    for i in 0..xn.len()
+        xn[i] = xn[i] * m.gamma[i % DR_DIM]
+    outs := [dr_mask(m.masks[b], xn, b, nt) par for b in 0..nb]
+    # the bands' outputs side by side by frame, then the padding zero
+    mut offs := List[int]()
+    mut width := 0
+    for mk in m.masks
+        offs.push(width)
+        width += mk.w
+    mut out := [0.0 for _ in 0..nt * nin]
+    par for t in 0..nt
+        for k in 0..m.mc.len()
+            a := m.mc[k]
+            c := m.md[k]
+            mut v := 0.0
+            if a < width
+                v = dr_cat(outs, offs, m.masks, a, t)
+            if c < width
+                v = v + dr_cat(outs, offs, m.masks, c, t)
+            v = v * m.me[k]
+            out[t * nin + k] = v
+    dr_dump(dump, "mask", out)
+    t0 = dr_lap(prof, "masks", t0)
+    # the spectrum times the mask, bin by bin (complex)
+    mut y := [0.0 for _ in 0..nt * nin]
+    par for t in 0..nt
+        for f in 0..m.mc.len() / 2
+            j := t * nin + 2 * f
+            sr := spec[j]
+            si := spec[j + 1]
+            mr := out[j]
+            mi := out[j + 1]
+            y[j] = sr * mr - si * mi
+            y[j + 1] = sr * mi + si * mr
+    y
+
+## Column `c` of the bands' outputs side by side, at frame `t`.
+fn dr_cat(outs List[List[float]], offs List[int], masks List[DrMask], c int, t int) float
+    mut b := 0
+    while b + 1 < offs.len() and offs[b + 1] <= c
+        b += 1
+    w := masks[b].w
+    outs[b][t * w + c - offs[b]]
+
+## Band `b` of the split: its columns of every frame, normalized, mapped.
+fn dr_band(b DrBand, spec List[float], nt int, nin int) List[float]
+    wd := b.cols.len()
+    mut v := [0.0 for _ in 0..nt * wd]
+    for t in 0..nt
+        for i in 0..wd
+            c := b.cols[i]
+            if c < nin
+                v[t * wd + i] = spec[t * nin + c]
+    sa_hlin(sa_l2rows(v, wd, DR_EPS), nt, b.lin)
+
+## The mask of band `b` from the final features: `w` numbers a frame.
+fn dr_mask(mk DrMask, xn List[float], b int, nt int) List[float]
+    x := xn[b * nt * DR_DIM..(b + 1) * nt * DR_DIM]
+    h1 := [v.tanh() for v in sa_hlin(x, nt, mk.l1)]
+    h2 := [v.tanh() for v in sa_hlin(h1, nt, mk.l2)]
+    o := sa_hlin(h2, nt, mk.l3)
+    w := mk.w
+    mut out := [0.0 for _ in 0..nt * w]
+    for t in 0..nt
+        for i in 0..w
+            a := o[t * 2 * w + i]
+            g := o[t * 2 * w + w + i]
+            out[t * w + i] = a * (1.0 / (1.0 + (-g).exp()))
+    out
+
+## GELU with a rational erf of x^2 on [-4, 4] (Eigen's single-precision
+## erf, here in doubles): within 5e-8 of `erf`, and only `+ - * /`, `min`,
+## `max`, so the loop runs in vector lanes (native.vec.4, native.vec.12).
+fn dr_gelu_poly(f List[float]) List[float]
+    mut out := [0.0 for _ in 0..f.len()]
+    for i in 0..f.len()
+        v := f[i]
+        x := (v * 0.7071067811865476).max(-4.0).min(4.0)
+        x2 := x * x
+        p0 := x2 * -2.72614225801306e-10 + 2.77068142495902e-08
+        p1 := x2 * p0 + -2.10102402082508e-06
+        p2 := x2 * p1 + -5.69250639462346e-05
+        p3 := x2 * p2 + -7.34990630326855e-04
+        p4 := x2 * p3 + -2.95459980854025e-03
+        p5 := x2 * p4 + -1.60960333262415e-02
+        q0 := x2 * -1.45660718464996e-05 + -2.13374055278905e-04
+        q1 := x2 * q0 + -1.68282697438203e-03
+        q2 := x2 * q1 + -7.37332916720468e-03
+        q3 := x2 * q2 + -1.42647390514189e-02
+        out[i] = 0.5 * v * (1.0 + x * p5 / q3)
+    out
+
+## Tokens a task of a block's token-wise steps takes.
+DR_TOKS := 256
+
+## One block over `x` (chunks of `DR_TOKS` tokens of `nb` bands of `nt`
+## frames of `DR_DIM`, band by band): attention (along time when `l.seq` is
+## the frames, else along the bands) and the feed-forward, each with its
+## residual. Token-wise steps run a chunk a task, attention a range of
+## sequences a worker.
+fn dr_block(l DrLayer, x List[List[float]], nb int, nt int, prof bool) List[List[float]]
+    n := nb * nt
+    mut t0 := time.mono_ns()
+    qkvg := [dr_qkvg_part(l, x[c]) par for c in 0..x.len()]
+    t0 = dr_lap(prof, "  qkvg", t0)
+    time_axis := l.seq == nt
+    seqs := if time_axis then nb else nt
+    len := l.seq
+    nw := task.threads().max(1).min(seqs)
+    mut att := [0.0 for _ in 0..n * DR_DIM]
+    # one task a worker over a range of sequences, its buffers reused (no large list per sequence)
+    par for w in 0..nw
+        s0 := seqs * w / nw
+        s1 := seqs * (w + 1) / nw
+        nbk := (len + 15) / 16
+        mut q := [0.0 for _ in 0..DR_HEADS * len * DR_HD]
+        mut k := [0.0.to_f32() for _ in 0..DR_HEADS * nbk * 16 * DR_HD]
+        mut v := [0.0.to_f32() for _ in 0..DR_HEADS * nbk * 16 * DR_HD]
+        mut g := [0.0 for _ in 0..DR_HEADS * len]
+        for s in s0..s1
+            # token of position p: band s, frame p (time) or band p, frame s (bands)
+            b0 := if time_axis then s * nt else s
+            st := if time_axis then 1 else nt
+            dr_gather(l, qkvg, b0, st, len, mut q, mut k, mut v, mut g)
+            for h in 0..DR_HEADS
+                o := dr_head(q, k, v, h, len)
+                for p in 0..len
+                    gt := g[h * len + p]
+                    tk := (b0 + p * st) * DR_DIM + h * DR_HD
+                    for d in 0..DR_HD
+                        att[tk + d] = o[p * DR_HD + d] * gt
+    t0 = dr_lap(prof, "  attention {l.seq}", t0)
+    z := [dr_ffn_part(l, x[c], att, c) par for c in 0..x.len()]
+    t0 = dr_lap(prof, "  out+ffn", t0)
+    z
+
+## A chunk's queries, keys, values and gates: `[t][3 * DR_DIM + DR_HEADS]`.
+fn dr_qkvg_part(l DrLayer, xc List[float]) List[float]
+    sa_hlin_part(sa_l2rows_part(xc, DR_DIM, DR_EPS, 0, xc.len() / DR_DIM), l.qkvg, 0, xc.len() / DR_DIM)
+
+## Chunk `c`: the attention's output map and residual, then the feed-forward
+## (norm, map, GELU, map) and its residual.
+fn dr_ffn_part(l DrLayer, xc List[float], att List[float], c int) List[float]
+    nt := xc.len() / DR_DIM
+    a := c * DR_TOKS * DR_DIM
+    mut y := sa_hlin_part(att[a..a + nt * DR_DIM], l.out, 0, nt)
+    for i in 0..y.len()
+        y[i] = y[i] + xc[i]
+    f := sa_hlin_part(sa_l2rows_part(y, DR_DIM, DR_EPS, 0, nt), l.ff1, 0, nt)
+    mut z := sa_hlin_part(dr_gelu_poly(f), l.ff2, 0, nt)
+    for i in 0..z.len()
+        z[i] = z[i] + y[i]
+    z
+
+fn dr_lap(prof bool, what str, t0 int) int
+    t := time.mono_ns()
+    if prof
+        io.eprint("{what}: {(t - t0) / 1000000} ms")
+    t
+
+fn dr_dump(dir str, name str, x List[float])
+    if dir == ""
+        return
+    mut ob := List[u8]()
+    for v in x
+        ob.push_f32_le(v)
+    fs.write_bytes("{dir}/{name}.f32", bytes.from_list(ob)) else return
+
+## One sequence of `len` tokens (`base + p * stride`) of a block's attention,
+## gathered from the tokens' rows for all heads at once: rotary queries `q`
+## (`[h][p][d]`), keys and values `k`, `v` in single precision (`[h][block of 16
+## positions][d]`, the last block's padding left as it is, past the count) and
+## gates `g` (`[h][p]`).
+fn dr_gather(l DrLayer, qkvg List[List[float]], base int, stride int, len int, mut q List[float], mut k List[f32], mut v List[f32], mut g List[float])
+    row := 3 * DR_DIM + DR_HEADS
+    half := DR_HD / 2
+    n := len * DR_HD
+    hs := k.len() / DR_HEADS
+    for p in 0..len
+        tok := base + p * stride
+        c := tok / DR_TOKS
+        r := (tok % DR_TOKS) * row
+        for h in 0..DR_HEADS
+            a := r + h * DR_HD
+            oq := h * n + p * DR_HD
+            ok := h * hs + p * DR_HD
+            for d in 0..DR_HD
+                cs := l.cos[p * DR_HD + d]
+                sn := l.sin[p * DR_HD + d]
+                rq := if d < half then -qkvg[c][a + d + half] else qkvg[c][a + d - half]
+                q[oq + d] = qkvg[c][a + d] * cs + rq * sn
+                rk := if d < half then -qkvg[c][a + DR_DIM + d + half] else qkvg[c][a + DR_DIM + d - half]
+                k[ok + d] = (qkvg[c][a + DR_DIM + d] * cs + rk * sn).to_f32()
+                v[ok + d] = qkvg[c][a + 2 * DR_DIM + d].to_f32()
+            g[h * len + p] = 1.0 / (1.0 + (-(qkvg[c][r + 3 * DR_DIM + h] + l.gate_b[h])).exp())
+
+## Head `h` of a gathered sequence: the softmax of its queries' products with
+## the keys, times the values (`attend_f32`, keys and values read in place a
+## block of 16 positions at a time): `[p][d]`.
+fn dr_head(q List[float], k List[f32], v List[f32], h int, len int) List[float]
+    hs := k.len() / DR_HEADS
+    nbk := hs / (16 * DR_HD)
+    mut ks := List[bytes]()
+    mut vs := List[bytes]()
+    for j in 0..nbk
+        a := h * hs + j * 16 * DR_HD
+        mut kb := List[u8]()
+        kb.push_f32s_le(k[a..a + 16 * DR_HD])
+        ks.push(bytes.from_list(kb))
+        mut vb := List[u8]()
+        vb.push_f32s_le(v[a..a + 16 * DR_HD])
+        vs.push(bytes.from_list(vb))
+    mut o := List[float]()
+    o.attend_f32(q, h * len * DR_HD, len, DR_HD, len, 1 << 40, 0, ks, 0, 4 * DR_HD, vs, 0, 4 * DR_HD, 1.0, 0.0, 0.0)
+    o
+
+## The engine's pipeline over one channel of 44.1 kHz samples.
+fn dr_channel(m Dereverb, x List[float], mut secs List[float]) List[float]
+    border := DR_SEG - DR_STEP
+    n0 := x.len()
+    xp := if n0 > 2 * border then sa_pad_reflect(x, border, border) else dr_pad_zero(x, border, border)
+    n := xp.len()
+    mut win := [1.0 for _ in 0..DR_SEG]
+    fin := sa_linspace(0.0, 1.0, DR_FADE)
+    fout := sa_linspace(1.0, 0.0, DR_FADE)
+    for k in 0..DR_FADE
+        win[k] = fin[k]
+        win[DR_SEG - DR_FADE + k] = fout[k]
+    mut out := [0.0 for _ in 0..n + DR_SEG]
+    mut cnt := [0.0 for _ in 0..n + DR_SEG]
+    hw := sa_hann(DR_NFFT)
+    mut i := 0
+    while i < n
+        len := DR_SEG.min(n - i)
+        mut seg := xp[i..i + len]
+        if len < DR_SEG
+            seg = if len > DR_SEG / 2 + 1 then sa_pad_reflect(seg, 0, DR_SEG - len) else dr_pad_zero(seg, 0, DR_SEG - len)
+        t0 := time.mono_ns()
+        y := dr_piece(m, seg, hw)
+        secs.push((time.mono_ns() - t0).to_float() / 1e9)
+        for k in 0..len
+            mut w := win[k]
+            if i == 0 and k < DR_FADE
+                w = 1.0
+            if i + DR_STEP >= n and k >= DR_SEG - DR_FADE
+                w = 1.0
+            out[i + k] = out[i + k] + y[k] * w
+            cnt[i + k] = cnt[i + k] + w
+        i += DR_STEP
+    [out[border + k] / cnt[border + k].max(0.000001) for k in 0..n0]
+
+fn dr_pad_zero(x List[float], before int, after int) List[float]
+    mut out := [0.0 for _ in 0..x.len() + before + after]
+    for i in 0..x.len()
+        out[before + i] = x[i]
+    out
+
+## One piece: STFT, the network, inverse STFT (the engine's `_stft_c`, `_istft_c`).
+fn dr_piece(m Dereverb, seg List[float], hw List[float]) List[float]
+    spec, frames := sa_stft(seg, hw, DR_HOP)
+    dr_dump(env.get("AIL_DR_DUMP") else "", "stft", spec)
+    y := dr_net(m, spec)
+    dr_dump(env.get("AIL_DR_DUMP") else "", "netout", y)
+    sa_istft(y, frames, hw, DR_HOP, seg.len())
+
+## `ail-llm dereverb MODEL.onnx IN.wav OUT.wav [--spec-in F --spec-out F]`.
+pub fn dereverb_run(args List[str]) str ! Fail
+    if args.len() < 4
+        return Fail(msg: "dereverb takes MODEL.onnx IN.wav OUT.wav")
+    t0 := time.mono_ns()
+    m := dr_load(args[1])?
+    t1 := time.mono_ns()
+    if args.len() >= 5 and args[4] == "--piece"
+        raw := fs.read_bytes(args[2]) else err
+            return Fail(msg: "{args[2]}: {err}")
+        seg := [v.to_float() for v in raw.f32s_le(0, raw.len() / 4)]
+        y := dr_piece(m, seg, sa_hann(DR_NFFT))
+        mut ob := List[u8]()
+        for v in y
+            ob.push_f32_le(v)
+        fs.write_bytes(args[3], bytes.from_list(ob)) else err
+            return Fail(msg: "{args[3]}: {err}")
+        return "piece done"
+    if args.len() >= 6 and args[4] == "--spec"
+        # one piece's network alone: raw f32 [frame][2 * bin] in, out
+        raw := fs.read_bytes(args[2]) else err
+            return Fail(msg: "{args[2]}: {err}")
+        spec := [v.to_float() for v in raw.f32s_le(0, raw.len() / 4)]
+        t2 := time.mono_ns()
+        y := dr_net(m, spec)
+        t3 := time.mono_ns()
+        mut ob := List[u8]()
+        for v in y
+            ob.push_f32_le(v)
+        fs.write_bytes(args[3], bytes.from_list(ob)) else err
+            return Fail(msg: "{args[3]}: {err}")
+        return "load {dr_ms(t0, t1)} ms, network {dr_ms(t2, t3)} ms"
+    data := fs.read_bytes(args[2]) else err
+        return Fail(msg: "{args[2]}: {err}")
+    au := dm_read_wav(data) else err
+        return Fail(msg: "{args[2]}: {err}")
+    if au.rate != 44100
+        return Fail(msg: "{args[2]}: the model takes 44.1 kHz, not {au.rate} Hz")
+    mut secs := List[float]()
+    mut outs := List[List[float]]()
+    for x in au.chans
+        outs.push(dr_channel(m, x, mut secs))
+    fs.write_bytes(args[3], dm_wav_bytes(DmAudio(rate: au.rate, chans: outs), true)) else err
+        return Fail(msg: "{args[3]}: {err}")
+    t4 := time.mono_ns()
+    mut tot := 0.0
+    for s in secs
+        tot += s
+    "load {dr_ms(t0, t1)} ms; {secs.len()} pieces, {(tot / secs.len().to_float() * 1000.0).round()} ms a piece; total {dr_ms(t0, t4)} ms"
+
+fn dr_ms(a int, b int) int
+    (b - a) / 1000000

@@ -1,0 +1,1259 @@
+## ACE-Step's planner (acestep.cpp's `ace-lm`, MIT): a request's missing
+## metadata filled in by the language model (phase 1, under a constraint
+## machine), then the song's audio codes (phase 2, with classifier-free
+## guidance against a prompt without the caption). Ported from acestep.cpp's
+## `src/pipeline-lm.cpp`, `src/prompt.h`, `src/metadata-fsm.h` and
+## `src/sampling.h`; `ail-llm ace-lm` takes its command line and writes the
+## same `request0.json`, and its progress lines are the same.
+
+use std.env
+use std.fs
+use std.time
+
+pub ACE_IM_START := 151644
+pub ACE_IM_END := 151645
+pub ACE_THINK := 151667
+pub ACE_THINK_END := 151668
+pub ACE_CODE_BASE := 151669
+pub ACE_CODE_COUNT := 65535
+
+ACE_INSTRUCTION := "Generate audio semantic tokens based on the given conditions:"
+
+## What the planner reads and writes of a request.
+pub struct AcePrompt
+    pub caption str
+    pub lyrics str
+    pub duration float
+    pub bpm int
+    pub keyscale str
+    pub timesignature str
+    pub vocal_language str
+
+## The sampling settings of a request (acestep.cpp's defaults).
+pub struct AceSample
+    pub temperature float = 0.85
+    pub top_p float = 0.9
+    pub top_k int = 0
+    pub cfg float = 2.0
+    pub negative str = ""
+
+# ---- Prompts (prompt.h) ----
+
+fn ace_enc(tk Tokenizer, s str) List[int]
+    if s == ""
+        return []
+    encode(tk, s)
+
+## The Qwen3 chat prompt of phase 1.
+pub fn ace_prompt(tk Tokenizer, p AcePrompt) List[int]
+    mut ids := [ACE_IM_START]
+    ids.extend(ace_enc(tk, "system\n# Instruction\n{ACE_INSTRUCTION}\n\n"))
+    ids.push(ACE_IM_END)
+    ids.extend(ace_enc(tk, "\n"))
+    ids.push(ACE_IM_START)
+    ids.extend(ace_enc(tk, "user\n# Caption\n{p.caption}\n\n# Lyric\n{p.lyrics}\n"))
+    ids.push(ACE_IM_END)
+    ids.extend(ace_enc(tk, "\n"))
+    ids.push(ACE_IM_START)
+    ids.extend(ace_enc(tk, "assistant\n"))
+    ids
+
+## Phase 1's prompt for the guidance: the lyrics alone, or under the
+## negative prompt as the caption.
+pub fn ace_prompt_uncond(tk Tokenizer, p AcePrompt, neg str) List[int]
+    mut ids := [ACE_IM_START]
+    ids.extend(ace_enc(tk, "system\n# Instruction\n{ACE_INSTRUCTION}\n\n"))
+    ids.push(ACE_IM_END)
+    ids.extend(ace_enc(tk, "\n"))
+    ids.push(ACE_IM_START)
+    if neg != ""
+        ids.extend(ace_enc(tk, "user\n# Caption\n{neg}\n\n# Lyric\n{p.lyrics}\n"))
+    else
+        ids.extend(ace_enc(tk, "user\n# Lyric\n{p.lyrics}\n"))
+    ids.push(ACE_IM_END)
+    ids.extend(ace_enc(tk, "\n"))
+    ids.push(ACE_IM_START)
+    ids.extend(ace_enc(tk, "assistant\n"))
+    ids
+
+## `key: value`, the value's words wrapped as Python's `yaml.dump` does: a
+## line break and two spaces once the column passes 80.
+fn yaml_wrap(key str, val str) str
+    mut out := "{key}:"
+    mut col := key.byte_len() + 1
+    mut words := if val == "" then List[str]() else val.split(" ")
+    if val.ends_with(" ") and words.len() > 0
+        _ := words.pop()
+    for w in words
+        if col > 80
+            out = "{out}\n  "
+            col = 2
+        else
+            out = "{out} "
+            col += 1
+        out = "{out}{w}"
+        col += w.byte_len()
+    "{out}\n"
+
+## The chain-of-thought block of phase 2 (sorted keys, as `yaml.dump`).
+pub fn ace_cot(p AcePrompt) str
+    mut y := ""
+    if p.bpm > 0
+        y = "{y}bpm: {p.bpm}\n"
+    if p.caption != ""
+        y = "{y}{yaml_wrap("caption", p.caption)}"
+    if p.duration > 0.0
+        y = "{y}duration: {p.duration.to_int()}\n"
+    if p.keyscale != ""
+        y = "{y}keyscale: {p.keyscale}\n"
+    if p.vocal_language != ""
+        y = "{y}language: {p.vocal_language}\n"
+    if p.timesignature != ""
+        y = "{y}timesignature: {p.timesignature}\n"
+    y
+
+## Phase 2's prompt: phase 1's prompt with the thought block written in.
+pub fn ace_prompt_cot(tk Tokenizer, p AcePrompt, cot str) List[int]
+    mut ids := ace_prompt(tk, p)
+    ids.push(ACE_THINK)
+    ids.extend(ace_enc(tk, "\n{cot}"))
+    ids.push(ACE_THINK_END)
+    ids.extend(ace_enc(tk, "\n\n"))
+    ids
+
+## Phase 2's prompt for the guidance: the negative prompt alone and an empty
+## thought block.
+pub fn ace_prompt_uncond_cot(tk Tokenizer, neg str) List[int]
+    mut ids := [ACE_IM_START]
+    ids.extend(ace_enc(tk, "system\n# Instruction\n{ACE_INSTRUCTION}\n\n"))
+    ids.push(ACE_IM_END)
+    ids.extend(ace_enc(tk, "\n"))
+    ids.push(ACE_IM_START)
+    ids.extend(ace_enc(tk, "user\n{neg}"))
+    ids.push(ACE_IM_END)
+    ids.extend(ace_enc(tk, "\n"))
+    ids.push(ACE_IM_START)
+    ids.extend(ace_enc(tk, "assistant\n"))
+    ids.push(ACE_THINK)
+    ids.extend(ace_enc(tk, "\n\n"))
+    ids.push(ACE_THINK_END)
+    ids.extend(ace_enc(tk, "\n\n"))
+    ids
+
+# ---- Reading phase 1's text (prompt.h) ----
+
+## C's `atoi`: an optional sign and the digits after leading spaces.
+fn c_atoi(s str) int
+    t := s.trim_start()
+    mut n := 0
+    mut neg := false
+    for k, c in t.chars().enumerate()
+        if k == 0 and (c == '-' or c == '+')
+            neg = c == '-'
+            continue
+        d := c.to_digit(10) else break
+        n = n * 10 + d
+    if neg then -n else n
+
+## C's `atof` for the numbers phase 1 writes: the longest number at the start.
+fn c_atof(s str) float
+    t := s.trim_start()
+    mut best := 0.0
+    mut acc := ""
+    for c in t.chars()
+        if not (c.is_digit() or c == '.' or c == '-' or c == '+' or c == 'e' or c == 'E')
+            break
+        acc = "{acc}{c.to_str()}"
+        if v := acc.to_float()
+            best = v
+    best
+
+## The value after `key:` in `cot` (spaces and quotes trimmed), "" without one.
+fn cot_field(cot str, key str) str
+    at := cot.find("{key}:") else return ""
+    cs := cot.chars()
+    mut p := at + key.len() + 1
+    while p < cs.len() and (cs[p] == ' ' or cs[p] == '\'')
+        p += 1
+    mut e := p
+    while e < cs.len() and cs[e] != '\n'
+        e += 1
+    mut v := cs[p..e]
+    while v.len() > 0
+        and (v[v.len() - 1] == ' ' or v[v.len() - 1] == '\'' or v[v.len() - 1] == '\r')
+        _ := v.pop()
+    v.join("")
+
+## Phase 1's metadata (and lyrics after the thought block) read into `out`;
+## whether a tempo or a duration was found.
+pub fn ace_parse_cot(text str, mut out AcePrompt) bool
+    mut cot := text
+    mut after := ""
+    ts := text.find("<think>")
+    if te := text.find("</think>")
+        cs := text.chars()
+        if t0 := ts
+            cot = cs[t0 + 7..te].join("")
+        else
+            cot = cs[..te].join("")
+        after = cs[te + 8..].join("")
+    if b := nonempty_str(cot_field(cot, "bpm"))
+        out.bpm = c_atoi(b)
+    if d := nonempty_str(cot_field(cot, "duration"))
+        out.duration = c_atof(d)
+    if k := nonempty_str(cot_field(cot, "keyscale"))
+        out.keyscale = k
+    if t := nonempty_str(cot_field(cot, "timesignature"))
+        out.timesignature = t
+    if l := nonempty_str(cot_field(cot, "language"))
+        out.vocal_language = l
+    if cot_field(cot, "caption") != ""
+        if cp := cot.find("caption:")
+            cs := cot.chars()
+            from := cp + 8
+            rest := cs[from..].join("")
+            e := rest.find("\nduration:") else (rest.find("\nkeyscale:") else rest.len())
+            mut cleaned := ""
+            mut in_space := true
+            for ch0 in rest.chars()[..e]
+                ch := if ch0 == '\n' or ch0 == '\r' then ' ' else ch0
+                if ch == ' '
+                    if not in_space
+                        cleaned = "{cleaned} "
+                    in_space = true
+                else
+                    cleaned = "{cleaned}{ch.to_str()}"
+                    in_space = false
+            cleaned = trim_spaces_end(cleaned)
+            if cleaned != ""
+                out.caption = cleaned
+    if after != ""
+        mut ly := after.trim_start()
+        if lp := ly.find("# Lyric\n")
+            if lp < 64
+                ly = ly.chars()[lp + 8..].join("")
+        ly = ly.trim_end()
+        if ly != ""
+            out.lyrics = ly
+    out.bpm > 0 or out.duration > 0.0
+
+fn nonempty_str(s str) str?
+    if s == "" then none else s
+
+## `s` without the spaces at its end (spaces only, as acestep.cpp trims).
+fn trim_spaces_end(x str) str
+    mut cs := x.chars()
+    while cs.len() > 0 and cs[cs.len() - 1] == ' '
+        _ := cs.pop()
+    cs.join("")
+
+## Phase 1's text merged into `base`: only the fields the request left empty
+## (the caption when `use_cot_caption`), the duration kept in 120 s.. 600 s.
+pub fn ace_merge(text str, base AcePrompt, use_cot_caption bool) AcePrompt
+    mut parsed := AcePrompt(
+        caption: "",
+        lyrics: "",
+        duration: 0.0,
+        bpm: 0,
+        keyscale: "",
+        timesignature: "",
+        vocal_language: "",
+    )
+    if not ace_parse_cot(text, mut parsed)
+        io.eprint("WARNING: batch 0 CoT parse incomplete")
+    mut a := base
+    if parsed.bpm > 0 and base.bpm <= 0
+        a.bpm = parsed.bpm
+    if parsed.duration > 0.0 and base.duration <= 0.0
+        a.duration = parsed.duration
+    if parsed.keyscale != "" and base.keyscale == ""
+        a.keyscale = parsed.keyscale
+    if parsed.timesignature != "" and base.timesignature == ""
+        a.timesignature = parsed.timesignature
+    if parsed.vocal_language != ""
+        and (base.vocal_language == "" or base.vocal_language == "unknown")
+        a.vocal_language = parsed.vocal_language
+    if parsed.caption != "" and use_cot_caption
+        a.caption = parsed.caption
+    if a.duration <= 0.0
+        a.duration = 120.0
+    if a.duration > 600.0
+        a.duration = 600.0
+    a
+
+# ---- Sampling (sampling.h): Mersenne Twister and the filter chain in f32 ----
+
+# `Mt` is C++'s `std::mt19937` (diffuse.ail).
+
+## `std::uniform_real_distribution<float>(0, b)`: one draw over 2^32, in f32.
+fn Mt.uniform(mut self, b float) float
+    u := r32(r32(self.next().to_float()) / 4294967296.0)
+    r32(u * b)
+
+## `x` rounded to f32.
+fn r32(x float) float
+    x.to_f32().to_float()
+
+## acestep.cpp's `sample_top_k_p` over `ls` (changed in place): greedy at
+## temperature 0, else temperature, top-k, top-p (over the probabilities of
+## the whole list), and a draw; f32 arithmetic throughout.
+pub fn ace_sample(mut ls List[float], temp float, top_p float, top_k int, mut rng Mt) int
+    n := ls.len()
+    if temp <= 0.0
+        mut best := 0
+        for i in 1..n
+            if ls[i] > ls[best]
+                best = i
+        return best
+    inv := r32(1.0 / r32(temp))
+    for i in 0..n
+        ls[i] = r32(ls[i] * inv)
+    if top_k > 0 and top_k < n
+        sorted := ls.sorted(by: |x| -x)
+        th := sorted[top_k - 1]
+        for i in 0..n
+            if ls[i] < th
+                ls[i] = -float.INF
+    if top_p > 0.0 and top_p < 1.0
+        mut mx := -float.INF
+        for l in ls
+            if l > mx
+                mx = l
+        mut sum := 0.0
+        for l in ls
+            sum = r32(sum + r32((l - mx).exp()))
+        inv_sum := r32(1.0 / sum)
+        cutoff := r32(mx - 16.0)
+        # The candidates in falling probability (ties by index), kept while the
+        # sum before them is under top_p: found from the sorted probabilities
+        # alone (the k-th largest and how many of its ties the order keeps).
+        mut ps := List[float]()
+        ps.reserve(n)
+        for i in 0..n
+            if ls[i] >= cutoff
+                ps.push(r32(r32((ls[i] - mx).exp()) * inv_sum))
+            else
+                ls[i] = -float.INF
+                ps.push(-1.0)
+        mut desc := [-p for p in ps if p >= 0.0].sorted()
+        mut cum := 0.0
+        mut keep := desc.len()
+        for k in 0..desc.len()
+            if k > 0 and cum >= r32(top_p)
+                keep = k
+                break
+            cum = r32(cum + -desc[k])
+        if keep < desc.len()
+            th := -desc[keep - 1]
+            mut above := 0
+            for k in 0..keep
+                if -desc[k] > th
+                    above += 1
+            mut ties := keep - above
+            for i in 0..n
+                if ps[i] >= 0.0 and ps[i] < th
+                    ls[i] = -float.INF
+                elif ps[i] == th
+                    if ties > 0
+                        ties -= 1
+                    else
+                        ls[i] = -float.INF
+    mut mv := -float.INF
+    for l in ls
+        if l > mv
+            mv = l
+    mut sum2 := 0.0
+    for i in 0..n
+        ls[i] = r32((ls[i] - mv).exp())
+        sum2 = r32(sum2 + ls[i])
+    r := rng.uniform(sum2)
+    mut acc := 0.0
+    for i in 0..n
+        acc = r32(acc + ls[i])
+        if acc >= r
+            return i
+    0
+
+# ---- The metadata machine (metadata-fsm.h) ----
+
+pub enum FsmState
+    BpmName
+    BpmValue
+    CaptionName
+    CaptionValue
+    DurationName
+    DurationValue
+    KeyName
+    KeyValue
+    LangName
+    LangValue
+    TsigName
+    TsigValue
+    ThinkEnd
+    Codes
+    Disabled
+
+## Token prefixes and the tokens that may follow each.
+struct Ptree
+    nodes Map[str, List[int]]
+
+fn ptree() Ptree
+    Ptree(nodes: Map[str, List[int]]())
+
+fn ids_key(ids List[int]) str
+    [i.to_str() for i in ids].join(",")
+
+fn Ptree.add(mut self, seq List[int])
+    for i in 0..seq.len()
+        k := ids_key(seq[..i])
+        mut v := self.nodes.get(k) else List[int]()
+        if not v.contains(seq[i])
+            v.push(seq[i])
+        self.nodes[k] = v
+
+fn Ptree.get(self, prefix List[int]) List[int]?
+    self.nodes.get(ids_key(prefix))
+
+pub struct AceFsm
+    tk Tokenizer
+    vocab int
+    state FsmState = FsmState.Disabled
+    name_pos int = 0
+    value_acc List[int] = []
+    enabled bool = false
+    caption_pending_newline bool = false
+    pub skip_caption bool = false
+    names Map[str, List[int]] = Map[str, List[int]]()
+    trees Map[str, Ptree] = Map[str, Ptree]()
+    forced Map[str, str] = Map[str, str]()
+    newline_tok int = -1
+    caption_ending bool = false
+    pending_field_name str = ""
+    inject_queue List[int] = []
+
+## The field of a name or value state: "bpm", "caption", "duration",
+## "keyscale", "language", "timesignature"; "" for the others.
+fn fsm_field(s FsmState) str
+    match s
+        FsmState.BpmName | FsmState.BpmValue => "bpm"
+        FsmState.CaptionName | FsmState.CaptionValue => "caption"
+        FsmState.DurationName | FsmState.DurationValue => "duration"
+        FsmState.KeyName | FsmState.KeyValue => "keyscale"
+        FsmState.LangName | FsmState.LangValue => "language"
+        FsmState.TsigName | FsmState.TsigValue => "timesignature"
+        _ => ""
+
+fn is_name_state(s FsmState) bool
+    s == FsmState.BpmName
+        or s == FsmState.CaptionName
+        or s == FsmState.DurationName
+        or s == FsmState.KeyName
+        or s == FsmState.LangName
+        or s == FsmState.TsigName
+
+fn is_tree_state(s FsmState) bool
+    s == FsmState.BpmValue
+        or s == FsmState.DurationValue
+        or s == FsmState.KeyValue
+        or s == FsmState.LangValue
+        or s == FsmState.TsigValue
+
+fn value_state_of(field str) FsmState
+    match field
+        "bpm" => FsmState.BpmValue
+        "duration" => FsmState.DurationValue
+        "keyscale" => FsmState.KeyValue
+        "language" => FsmState.LangValue
+        "timesignature" => FsmState.TsigValue
+        _ => FsmState.Disabled
+
+fn value_of_name(s FsmState) FsmState
+    match s
+        FsmState.BpmName => FsmState.BpmValue
+        FsmState.CaptionName => FsmState.CaptionValue
+        FsmState.DurationName => FsmState.DurationValue
+        FsmState.KeyName => FsmState.KeyValue
+        FsmState.LangName => FsmState.LangValue
+        FsmState.TsigName => FsmState.TsigValue
+        _ => s
+
+## `full`'s tokens after those of `prefix` (the value's own tokens when the
+## two split differently).
+fn tokenize_strip(tk Tokenizer, full str, prefix str) List[int]
+    ft := ace_enc(tk, full)
+    pt := ace_enc(tk, prefix)
+    if ft.len() >= pt.len() and ft[..pt.len()] == pt
+        return ft[pt.len()..]
+    ace_enc(tk, full.chars()[prefix.len()..].join(""))
+
+fn value_tree(tk Tokenizer, prefix str, vals List[str]) Ptree
+    mut t := ptree()
+    for v in vals
+        t.add(tokenize_strip(tk, "{prefix}{v}\n", prefix))
+    t
+
+## The machine for tokenizer `tk` (`vocab` logits), at its start.
+pub fn ace_fsm(tk Tokenizer, vocab int) AceFsm
+    mut f := AceFsm(tk: tk, vocab: vocab)
+    nl := ace_enc(tk, "\n")
+    f.newline_tok = if nl.len() > 0 then nl[0] else -1
+    for name in ["bpm", "caption", "duration", "keyscale", "language", "timesignature"]
+        f.names[name] = ace_enc(tk, "{name}:")
+    f.trees["bpm"] = value_tree(tk, "bpm:", [i.to_str() for i in 30..301])
+    f.trees["duration"] = value_tree(tk, "duration:", [i.to_str() for i in 10..601])
+    mut keys := List[str]()
+    for n in ["A", "B", "C", "D", "E", "F", "G"]
+        for a in ["", "#", "b", "\u{266f}", "\u{266d}"]
+            for m in ["major", "minor"]
+                keys.push("{n}{a} {m}")
+    f.trees["keyscale"] = value_tree(tk, "keyscale:", keys)
+    langs := [
+        "ar",
+        "az",
+        "bg",
+        "bn",
+        "ca",
+        "cs",
+        "da",
+        "de",
+        "el",
+        "en",
+        "es",
+        "fa",
+        "fi",
+        "fr",
+        "he",
+        "hi",
+        "hr",
+        "ht",
+        "hu",
+        "id",
+        "is",
+        "it",
+        "ja",
+        "ko",
+        "la",
+        "lt",
+        "ms",
+        "ne",
+        "nl",
+        "no",
+        "pa",
+        "pl",
+        "pt",
+        "ro",
+        "ru",
+        "sa",
+        "sk",
+        "sr",
+        "sv",
+        "sw",
+        "ta",
+        "te",
+        "th",
+        "tl",
+        "tr",
+        "uk",
+        "ur",
+        "vi",
+        "yue",
+        "zh",
+        "unknown",
+    ]
+    f.trees["language"] = value_tree(tk, "language:", langs)
+    f.trees["timesignature"] = value_tree(tk, "timesignature:", ["2", "3", "4", "6"])
+    io.eprint("[FSM] Prefix trees: bpm={f.trees["bpm"].nodes.len()}, dur={f.trees["duration"].nodes.len()}, key={f.trees["keyscale"].nodes.len()}, lang={f.trees["language"].nodes.len()}, tsig={f.trees["timesignature"].nodes.len()} nodes")
+    f.enabled = true
+    f.state = FsmState.BpmName
+    f
+
+## Makes the machine write `val` for `field` (the request's own value).
+pub fn AceFsm.force_field(mut self, field str, val str)
+    self.forced[field] = val
+    self.trees[field] = value_tree(self.tk, "{field}:", [val])
+
+fn AceFsm.next_name_state(self) FsmState
+    match self.state
+        FsmState.BpmName | FsmState.BpmValue => if self.skip_caption then FsmState.DurationName else FsmState.CaptionName
+        FsmState.CaptionName | FsmState.CaptionValue => FsmState.DurationName
+        FsmState.DurationName | FsmState.DurationValue => FsmState.KeyName
+        FsmState.KeyName | FsmState.KeyValue => FsmState.LangName
+        FsmState.LangName | FsmState.LangValue => FsmState.TsigName
+        FsmState.TsigName | FsmState.TsigValue => FsmState.ThinkEnd
+        _ => FsmState.Codes
+
+fn only(mut ls List[float], keep int)
+    for v in 0..ls.len()
+        if v != keep
+            ls[v] = -1e9
+
+## Masks `ls` to the tokens the machine allows next.
+pub fn AceFsm.apply_mask(mut self, mut ls List[float])
+    if not self.enabled or self.state == FsmState.Codes or self.state == FsmState.Disabled
+        return
+    if self.inject_queue.len() > 0
+        only(mut ls, self.inject_queue[0])
+        return
+    if is_name_state(self.state)
+        name := self.names[fsm_field(self.state)]
+        if self.name_pos < name.len()
+            only(mut ls, name[self.name_pos])
+            return
+    field := fsm_field(self.state)
+    if is_tree_state(self.state)
+        if fv := self.forced.get(field)
+            if fv != ""
+                vt := tokenize_strip(self.tk, "{field}:{fv}\n", "{field}:")
+                if vt.len() > 0
+                    self.inject_queue = vt
+                    only(mut ls, vt[0])
+                    return
+        tree := self.trees[field]
+        if allowed := tree.get(self.value_acc)
+            if allowed.len() > 0
+                saved := [ls[a] for a in allowed]
+                for v in 0..ls.len()
+                    ls[v] = -1e9
+                for k, a in allowed.enumerate()
+                    ls[a] = saved[k]
+                return
+        if self.newline_tok >= 0
+            only(mut ls, self.newline_tok)
+        return
+    if self.state == FsmState.CaptionValue
+        for v in ACE_CODE_BASE..ACE_CODE_BASE + ACE_CODE_COUNT
+            if v < ls.len()
+                ls[v] = -1e9
+        return
+    if self.state == FsmState.ThinkEnd
+        only(mut ls, ACE_THINK_END)
+
+## The text of token `id` ("" for a special token).
+fn AceFsm.text_of(self, id int) str
+    bytes.from_list(token_bytes(self.tk, id)).text()
+
+## Moves the machine on by token `tok`.
+pub fn AceFsm.update(mut self, tok int)
+    if not self.enabled or self.state == FsmState.Codes or self.state == FsmState.Disabled
+        return
+    if self.inject_queue.len() > 0
+        _ := self.inject_queue.remove_at(0)
+        if self.inject_queue.is_empty()
+            self.state = self.next_name_state()
+            self.name_pos = 0
+            self.value_acc = []
+        return
+    if self.caption_pending_newline
+        self.caption_pending_newline = false
+        t := self.text_of(tok)
+        if t != "" and not t.starts_with(" ") and not t.starts_with("\t")
+            self.caption_ending = true
+            self.pending_field_name = t
+            if t.contains(":")
+                self.jump_to_field()
+        return
+    if self.caption_ending
+        t := self.text_of(tok)
+        self.pending_field_name = "{self.pending_field_name}{t}"
+        if self.pending_field_name.contains(":")
+            self.jump_to_field()
+        return
+    if is_name_state(self.state)
+        name := self.names[fsm_field(self.state)]
+        if self.name_pos < name.len()
+            self.name_pos += 1
+            if self.name_pos >= name.len()
+                self.state = value_of_name(self.state)
+                self.value_acc = []
+            return
+    if is_tree_state(self.state)
+        if tok == self.newline_tok
+            self.state = self.next_name_state()
+            self.name_pos = 0
+            self.value_acc = []
+        else
+            self.value_acc.push(tok)
+        return
+    if self.state == FsmState.CaptionValue
+        if tok == self.newline_tok
+            self.caption_pending_newline = true
+        return
+    if self.state == FsmState.ThinkEnd
+        self.state = FsmState.Codes
+
+## After a caption's last line: the field whose name was written, if one is known.
+fn AceFsm.jump_to_field(mut self)
+    head := self.pending_field_name.split(":")[0]
+    target := value_state_of(trim_spaces_end(head))
+    if target != FsmState.Disabled
+        self.state = target
+        self.name_pos = 0
+        self.value_acc = []
+        self.caption_ending = false
+        self.pending_field_name = ""
+
+# ---- The two phases ----
+
+## The text of phase 1's tokens (special tokens dropped, the thought marks
+## written out).
+fn ace_text(tk Tokenizer, ids List[int]) str
+    mut out := List[u8]()
+    for id in ids
+        if id == ACE_THINK
+            out.extend("<think>".to_bytes().to_list())
+        elif id == ACE_THINK_END
+            out.extend("</think>".to_bytes().to_list())
+        elif id == ACE_IM_START or id == ACE_IM_END or id >= ACE_CODE_BASE
+            continue
+        else
+            out.extend(token_bytes(tk, id))
+    bytes.from_list(out).text()
+
+## The logits after `ls_c` with guidance against `ls_u`: u + cfg (c - u), in f32.
+fn cfg_mix(ls_c List[float], ls_u List[float], cfg float) List[float]
+    [r32(ls_u[v] + r32(r32(cfg) * r32(ls_c[v] - ls_u[v]))) for v in 0..ls_c.len()]
+
+## The planner's model and its streams' caches: on the CPU (`step`, one
+## stream; `steps_multi`, two) or on the GPU (gq3.ail, every stream in one
+## pass). Logits are of rows `r0 .. r0 + n`.
+pub struct AceLm
+    m Model
+    cs List[Cache]
+    g G3Dev?
+    pos List[int]
+    ## The time in the model (feeds and steps).
+    model_ns int
+
+## The model with caches for `streams` streams of `maxn` positions (on the
+## GPU: `close` gives them back).
+pub fn ace_lm(m Model, g G3Dev?, streams int, maxn int) AceLm ! Fail
+    if d := g
+        return AceLm(m: m, cs: [], g: d.with_kv(streams, maxn)?, pos: [], model_ns: 0)
+    AceLm(m: m, cs: [], g: none, pos: [], model_ns: 0)
+
+fn AceLm.close(self)
+    if d := self.g
+        d.drop_kv()
+
+## Opens stream `len(pos)` and feeds it `toks` (rows `r0 .. r0 + n` of the
+## last token's logits).
+fn AceLm.feed(mut self, toks List[int], r0 int, n int) List[float] ! Fail
+    s := self.pos.len()
+    self.pos.push(toks.len())
+    if g := self.g
+        if s >= g.streams
+            return Fail(msg: "ace-lm: more streams than the GPU plan has")
+        return g.prefill(self.m, s, toks, 0, r0, n)?
+    mut c := new_cache(self.m)
+    l := prefill(self.m, mut c, toks)
+    self.cs.push(c)
+    if r0 == 0 and n == l.len()
+        return l
+    l[r0..r0 + n]
+
+## The next logits of every stream, each fed `tok`.
+fn AceLm.steps(mut self, tok int, r0 int, n int) List[List[float]] ! Fail
+    t0 := time.mono_ns()
+    r := self.steps_in(tok, r0, n)?
+    self.model_ns += time.mono_ns() - t0
+    r
+
+fn AceLm.steps_in(mut self, tok int, r0 int, n int) List[List[float]] ! Fail
+    ns := self.pos.len()
+    if g := self.g
+        r := g.run(self.m, [tok for _i in 0..ns], [i for i in 0..ns], self.pos, true, r0, n)?
+        for i in 0..ns
+            self.pos[i] += 1
+        return r
+    for i in 0..ns
+        self.pos[i] += 1
+    full := if ns == 1 then [step(self.m, mut self.cs[0], tok)] else heads_logits(self.m, steps_multi(self.m, mut self.cs, [tok for _i in 0..ns]))
+    if r0 == 0 and n == full[0].len()
+        return full
+    [l[r0..r0 + n] for l in full]
+
+## Phase 1: the metadata the request lacks, written by the model under the
+## machine `fsm` (`none`: unconstrained), up to the end of the thought block.
+pub fn ace_phase1(
+    m Model,
+    g G3Dev?,
+    tk Tokenizer,
+    prompt List[int],
+    uncond List[int],
+    s AceSample,
+    cfg float,
+    seed int,
+    fsm0 AceFsm?,
+    max_new int,
+) str ! Fail
+    t0 := time.now_ms()
+    use_cfg := cfg > 1.0 and uncond.len() > 0
+    nv := m.cfg.vocab
+    mut lm := ace_lm(m, g, if use_cfg then 2 else 1, prompt.len().max(uncond.len()) + max_new + 2)?
+    l0 := lm.feed(prompt, 0, nv)?
+    mut lu := List[float]()
+    if use_cfg
+        lu = lm.feed(uncond, 0, nv)?
+    io.eprint("[LM-Phase1] Prefill {time.now_ms() - t0}ms, {prompt.len()} tokens, N=1, CFG={cfg:.2}, prompts=shared")
+    mut rng := Mt.seeded(seed)
+    mut fsm := fsm0
+    mut gen := List[int]()
+    mut codes_phase := false
+    mut done := false
+    mut lg := if use_cfg then cfg_mix(l0, lu, cfg) else l0
+    if f := fsm
+        mut ff := f
+        ff.apply_mask(mut lg)
+        fsm = ff
+    mut tok := ace_sample(mut lg, s.temperature, s.top_p, s.top_k, mut rng)
+    if tok == ACE_IM_END
+        done = true
+    else
+        if f := fsm
+            mut ff := f
+            ff.update(tok)
+            fsm = ff
+        if tok == ACE_THINK_END
+            codes_phase = true
+            done = true
+        gen.push(tok)
+    t1 := time.now_ms()
+    mut st := 0
+    while st < max_new and not done
+        outs := lm.steps(tok, 0, nv)?
+        mut lc := if use_cfg then cfg_mix(outs[0], outs[1], cfg) else outs[0]
+        if not codes_phase
+            if f := fsm
+                mut ff := f
+                ff.apply_mask(mut lc)
+                fsm = ff
+        tok = ace_sample(mut lc, s.temperature, s.top_p, s.top_k, mut rng)
+        if tok == ACE_IM_END
+            done = true
+        else
+            if not codes_phase
+                if f := fsm
+                    mut ff := f
+                    ff.update(tok)
+                    fsm = ff
+            gen.push(tok)
+            if tok == ACE_THINK_END and not codes_phase
+                codes_phase = true
+                done = true
+        st += 1
+        if st % 100 == 0
+            el := (time.now_ms() - t1).to_float() / 1000.0
+            io.eprint("[LM-Phase1] Step {st}, {if done then 0 else 1} active, {st.to_float() / el.max(0.001):.1} tok/s")
+    io.eprint("[LM-Phase1] Decode {time.now_ms() - t1}ms")
+    io.eprint("[Ace-LM] phase 1 decode: {lm.model_ns / 1000000} ms in the model")
+    lm.close()
+    io.eprint("[LM-Phase1 Batch0] seed={seed}, {gen.len()} tokens")
+    ace_text(tk, gen)
+
+## Phase 2: the audio codes of `p` (5 a second), with guidance `s.cfg`
+## against the negative prompt; the codes as acestep.cpp writes them.
+pub fn ace_phase2(
+    m Model,
+    g G3Dev?,
+    tk Tokenizer,
+    p AcePrompt,
+    s AceSample,
+    seed int,
+    on_step fn(int, int),
+) List[int] ! Fail
+    cot := ace_cot(p)
+    io.eprint("[LM-Phase2] N=1, CoT[0]:\n{cot}")
+    prompt := ace_prompt_cot(tk, p, cot)
+    use_cfg := s.cfg > 1.0
+    max_tokens := (p.duration * 5.0).to_int() + 100
+    io.eprint("[LM-Phase2] max_tokens: {max_tokens}, CFG: {s.cfg:.2}, N=1, prompts=shared")
+    t0 := time.now_ms()
+    nv := m.cfg.vocab
+    uncond := ace_prompt_uncond_cot(tk, s.negative)
+    mut lm := ace_lm(m, g, if use_cfg then 2 else 1, prompt.len().max(uncond.len()) + max_tokens + 2)?
+    l0 := lm.feed(prompt, 0, nv)?
+    mut lu := List[float]()
+    if use_cfg
+        lu = lm.feed(uncond, 0, nv)?
+    io.eprint("[LM-Phase2] Prefill {time.now_ms() - t0}ms (shared, 1 cond + 1 uncond)")
+    mut rng := Mt.seeded(seed)
+    mut codes := List[int]()
+    mut lg := if use_cfg then cfg_mix(l0, lu, s.cfg) else l0
+    for v in 0..ACE_CODE_BASE
+        if v != ACE_IM_END
+            lg[v] = -1e9
+    mut tok := ace_sample(mut lg, s.temperature, s.top_p, s.top_k, mut rng)
+    mut done := tok == ACE_IM_END
+    if not done and tok >= ACE_CODE_BASE and tok < ACE_CODE_BASE + ACE_CODE_COUNT
+        codes.push(tok - ACE_CODE_BASE)
+    t1 := time.now_ms()
+    mut st := 0
+    while st < max_tokens and not done
+        # EOS and the codes only (rows from EOS), the guidance on those alone.
+        r0 := ACE_IM_END
+        outs := lm.steps(tok, r0, ACE_CODE_BASE + ACE_CODE_COUNT - r0)?
+        lc := outs[0]
+        mut compact := List[float]()
+        compact.reserve(ACE_CODE_COUNT + 1)
+        if use_cfg
+            lu2 := outs[1]
+            compact.push(r32(lu2[0] + r32(r32(s.cfg) * r32(lc[0] - lu2[0]))))
+            for c in 0..ACE_CODE_COUNT
+                i := ACE_CODE_BASE + c - r0
+                compact.push(r32(lu2[i] + r32(r32(s.cfg) * r32(lc[i] - lu2[i]))))
+        else
+            compact.push(lc[0])
+            for c in 0..ACE_CODE_COUNT
+                compact.push(lc[ACE_CODE_BASE + c - r0])
+        k := ace_sample(mut compact, s.temperature, s.top_p, s.top_k, mut rng)
+        tok = if k == 0 then ACE_IM_END else ACE_CODE_BASE + k - 1
+        if tok == ACE_IM_END
+            done = true
+        else
+            codes.push(tok - ACE_CODE_BASE)
+        st += 1
+        if st % 50 == 0
+            el := (time.now_ms() - t1).to_float() / 1000.0
+            io.eprint("[LM-Phase2] Step {st}, {if done then 0 else 1} active, {codes.len()} total codes, {st.to_float() / el.max(0.001):.1} tok/s")
+            on_step(st, codes.len())
+    io.eprint("[LM-Phase2] Decode {time.now_ms() - t1}ms")
+    io.eprint("[Ace-LM] phase 2 decode: {lm.model_ns / 1000000} ms in the model")
+    lm.close()
+    io.eprint("[LM-Phase2 Batch0] seed={seed}, {codes.len()} codes")
+    codes
+
+## A request's planner run (acestep.cpp's `ace_lm_generate`, generate mode,
+## one request): the request with its metadata filled and its audio codes.
+pub fn ace_generate(
+    m Model,
+    g G3Dev?,
+    tk Tokenizer,
+    base AcePrompt,
+    s AceSample,
+    seed int,
+    use_cot_caption bool,
+    use_fsm bool,
+)(AcePrompt, List[int]) ! Fail
+    has_all := base.bpm > 0
+        and base.duration > 0.0
+        and base.keyscale != ""
+        and base.timesignature != ""
+    need_lyrics := base.lyrics == ""
+    mut ace := base
+    if need_lyrics or not has_all
+        if need_lyrics
+            io.eprint("[LM-Generate] empty lyrics are not supported by ail-llm's planner yet; the caption is planned with no lyrics")
+        fill_cfg := if use_cot_caption then 1.0 else s.cfg
+        prompt := ace_prompt(tk, base)
+        uncond := if fill_cfg > 1.0 then ace_prompt_uncond(tk, base, s.negative) else List[int]()
+        mut fsm := none
+        if use_fsm
+            mut f := ace_fsm(tk, m.cfg.vocab)
+            f.skip_caption = not use_cot_caption
+            if base.bpm > 0
+                f.force_field("bpm", base.bpm.to_str())
+            if base.duration > 0.0
+                f.force_field("duration", base.duration.to_int().to_str())
+            if base.keyscale != ""
+                f.force_field("keyscale", base.keyscale)
+            if base.vocal_language != "" and base.vocal_language != "unknown"
+                f.force_field("language", base.vocal_language)
+            if base.timesignature != ""
+                f.force_field("timesignature", base.timesignature)
+            fsm = f
+        io.eprint("[LM-Generate] mode=fill lyrics=keep metas={if has_all then "complete" else "fill gaps"} | {prompt.len()} tokens, CFG: {fill_cfg:.2}, N=1")
+        text := ace_phase1(m, g, tk, prompt, uncond, s, fill_cfg, seed, fsm, 2048)?
+        io.eprint("[fill Batch0] seed={seed}:\n{text}")
+        ace = ace_merge(text, base, use_cot_caption)
+        if ace.caption == "" and base.caption != ""
+            ace.caption = base.caption
+    codes := ace_phase2(m, g, tk, ace, s, seed, no_progress)?
+    (ace, codes)
+
+## The GPU plan of `m` for `device` (none for the CPU, or where the plan
+## cannot run this model: then the CPU, said on stderr).
+fn ace_gpu(m Model, device str) G3Dev?
+    if device == "" or device.to_upper() == "CPU"
+        return none
+    d := g3_open(m) else err
+        io.eprint("[Ace-LM] GPU plan not used: {err.msg}; on the CPU")
+        return none
+    d
+
+## `AIL_LLM_ACE_CHECK=N`: the first `N` prompt tokens on the CPU and on the
+## GPU plan, the largest difference of their last logits printed.
+fn ace_check(m Model, g G3Dev, prompt List[int], n int) ! Fail
+    toks := prompt[..n.min(prompt.len())]
+    mut c := new_cache(m)
+    a := prefill(m, mut c, toks)
+    t0 := time.now_ms()
+    gk := g.with_kv(1, toks.len() + 1)?
+    b := gk.prefill(m, 0, toks, 0, 0, m.cfg.vocab)?
+    gk.drop_kv()
+    mut d := 0.0
+    mut ia := 0
+    mut ib := 0
+    for v in 0..a.len()
+        d = d.max((a[v] - b[v]).abs())
+        if a[v] > a[ia]
+            ia = v
+        if b[v] > b[ib]
+            ib = v
+    io.eprint("[Ace-LM] check: {toks.len()} tokens, GPU {time.now_ms() - t0} ms, max |cpu - gpu| {d:.6}, argmax cpu {ia} gpu {ib} ({a[ia]:.4} {b[ib]:.4})")
+
+## `AIL_LLM_ACE_BENCH=N`: `N` phase-2 steps (two streams, the end and code
+## rows of the head) from position 0, and their time a step.
+fn ace_bench(m Model, g G3Dev, n int) ! Fail
+    gk := g.with_kv(2, n + 1)?
+    r0 := ACE_IM_END
+    rows := ACE_CODE_BASE + ACE_CODE_COUNT - r0
+    _w := gk.run(m, [ACE_CODE_BASE, ACE_CODE_BASE], [0, 1], [0, 0], true, r0, rows)?
+    t0 := time.mono_ns()
+    for i in 1..n
+        _r := gk.run(m, [ACE_CODE_BASE + i, ACE_CODE_BASE + i], [0, 1], [i, i], true, r0, rows)?
+    dt := (time.mono_ns() - t0).to_float() / 1000000.0 / (n - 1).max(1).to_float()
+    io.eprint("[Ace-LM] bench: {n - 1} steps of two streams, {dt:.2} ms a step ({1000.0 / dt:.1} steps/s), products {env.get("AIL_LLM_G3_GEMV") else "row"}")
+    gk.drop_kv()
+
+fn no_progress(_st int, _codes int)
+    return
+
+@test fn yaml_wraps_past_80()
+    long := "aaaa ".repeat(30)
+    y := yaml_wrap("caption", long.trim_end())
+    assert(y.contains("\n  "))
+    assert(y.starts_with("caption: aaaa"))
+
+@test fn cot_parse_reads_fields()
+    text := "bpm:140\ncaption: A song\n  that wraps\nduration: 30\nkeyscale:A minor\nlanguage:en\ntimesignature:2\n</think>"
+    mut p := AcePrompt(
+        caption: "",
+        lyrics: "",
+        duration: 0.0,
+        bpm: 0,
+        keyscale: "",
+        timesignature: "",
+        vocal_language: "",
+    )
+    assert(ace_parse_cot(text, mut p))
+    assert_eq(p.bpm, 140)
+    assert_eq(p.caption, "A song that wraps")
+    assert_eq(p.keyscale, "A minor")
+    assert_eq(p.timesignature, "2")
+    assert_eq(p.duration.to_int(), 30)
+
+# ---- `ail-llm ace-lm`: acestep.cpp's ace-lm command line ----
+
+fn jnum(j Json, k str, fallback float) float
+    j.num(k) else fallback
+
+## `ail-llm ace-lm --models DIR --request JSON [...]`: plans the request as
+## acestep.cpp's `ace-lm` does and writes `request0.json` (one file a batch
+## element) beside it. `--device`, `--max-seq`, `--no-fa`, `--no-batch-cfg`
+## and `--clamp-fp16` are taken and ignored; `--no-fsm` drops the machine;
+## `--dump-tokens PATH` writes phase 2's prompt ids.
+pub fn ace_lm_main(args List[str]) ! Fail
+    mut models := ""
+    mut req_path := ""
+    mut use_fsm := true
+    mut dump_tokens := ""
+    mut device := ""
+    mut _max_seq := 4096
+    mut i := 0
+    while i < args.len()
+        a := args[i]
+        has := i + 1 < args.len()
+        if a == "--models" and has
+            models = args[i + 1]
+            i += 2
+        elif a == "--request" and has
+            req_path = args[i + 1]
+            i += 2
+        elif a == "--device" and has
+            device = args[i + 1]
+            i += 2
+        elif a == "--max-seq" and has
+            _max_seq = args[i + 1].to_int() else return Fail(msg: "ace-lm: --max-seq {args[i + 1]} is not a number")
+            i += 2
+        elif a == "--dump-logits" and has
+            i += 2
+        elif a == "--dump-tokens" and has
+            dump_tokens = args[i + 1]
+            i += 2
+        elif a == "--no-fsm"
+            use_fsm = false
+            i += 1
+        elif a == "--no-fa" or a == "--no-batch-cfg" or a == "--clamp-fp16"
+            i += 1
+        else
+            return Fail(msg: "ace-lm: usage: ace-lm --models DIR --request JSON [--device NAME] [--max-seq N] [--no-fsm]")
+    if models == "" or req_path == ""
+        return Fail(msg: "ace-lm: --models and --request are required")
+    text := fs.read_text(req_path) else return Fail(msg: "[Request] cannot read {req_path}")
+    j0 := parse_json(text) else return Fail(msg: "[Request] {req_path} is not JSON")
+    mode := j0.text("lm_mode", "generate")
+    if mode != "generate"
+        return Fail(msg: "[Ace-LM] lm_mode {mode} is not supported by ail-llm's planner (generate only)")
+    mut lm := j0.text("lm_model", "")
+    if lm == ""
+        mut found := [f for f in fs.glob("{models}/*.gguf") if f.contains("-lm-")].sorted()
+        lm = (found.first() else return Fail(msg: "[Ace-LM] FATAL: no LM models found under {models}")).split("/").last() else ""
+    path := "{models}/{lm}"
+    if not fs.exists(path)
+        return Fail(msg: "[Ace-LM] FATAL: lm_model '{lm}' not found in registry")
+    caption := j0.text("caption", "")
+    if caption == ""
+        return Fail(msg: "[Ace-LM] ERROR: caption is empty (batch 0)")
+    lyrics := j0.text("lyrics", "")
+    mut lang := j0.text("vocal_language", "")
+    if lyrics == "[Instrumental]"
+        lang = "unknown"
+    base := AcePrompt(
+        caption: caption,
+        lyrics: lyrics,
+        duration: jnum(j0, "duration", 0.0),
+        bpm: jnum(j0, "bpm", 0.0).to_int(),
+        keyscale: j0.text("keyscale", ""),
+        timesignature: j0.text("timesignature", ""),
+        vocal_language: lang,
+    )
+    s := AceSample(
+        temperature: jnum(j0, "lm_temperature", 0.85),
+        top_p: jnum(j0, "lm_top_p", 0.9),
+        top_k: jnum(j0, "lm_top_k", 0.0).to_int(),
+        cfg: jnum(j0, "lm_cfg_scale", 2.0),
+        negative: j0.text("lm_negative_prompt", ""),
+    )
+    mut use_cot := true
+    if v := j0.get("use_cot_caption")
+        use_cot = match v
+            Json.Bool(b) => b
+            Json.Str(t) => t == "true" or t == "1"
+            Json.Num(x) => x != 0.0
+            _ => true
+    mut lm_seed := jnum(j0, "lm_seed", -1.0).to_int()
+    if lm_seed < 0
+        lm_seed = (time.now_ms() * 1000003 + time.mono_ns()) & 0x7fffffff
+    mut seed := jnum(j0, "seed", -1.0).to_int()
+    if seed < 0
+        seed = (time.mono_ns() >> 7) & 0x7fffffff
+    nb := jnum(j0, "lm_batch_size", 1.0).to_int().max(1).min(9)
+    io.eprint("[Ace-LM] Ready: path={path}, ail-llm planner, fsm={if use_fsm then "yes" else "no"}")
+    t0 := time.now_ms()
+    # The GPU plan reads every weight in its first pass: no asking the system
+    # to read the file ahead (`load_gguf_as`).
+    if device != "" and device.to_upper() != "CPU" and (env.get("AIL_LLM_WILL_NEED") else "") == ""
+        env.set("AIL_LLM_WILL_NEED", "0")
+    m := load(path)?
+    tk := model_tokenizer(path)?
+    io.eprint("[Ace-LM] Loaded {path} in {time.now_ms() - t0} ms")
+    # The GPU for any device but the CPU, where its plan can run this model.
+    g := ace_gpu(m, device)
+    if gg := g
+        if n := (env.get("AIL_LLM_ACE_CHECK") else "").to_int()
+            return ace_check(m, gg, ace_prompt(tk, base), n)
+        if n := (env.get("AIL_LLM_ACE_BENCH") else "").to_int()
+            return ace_bench(m, gg, n)
+    if gg := g
+        io.eprint("[Ace-LM] GPU plan: {device}, weights ready in {gg.upload_ms} ms")
+    codes_in := j0.text("audio_codes", "")
+    stem := if r := req_path.rfind(".") then req_path.chars()[..r].join("") else req_path
+    ext := if r := req_path.rfind(".") then req_path.chars()[r..].join("") else ".json"
+    for b in 0..nb
+        mut j := j0
+        mut ace := base
+        mut codes_s := codes_in
+        if codes_in == ""
+            plan, codes := ace_generate(
+                m,
+                g,
+                tk,
+                base,
+                s,
+                (lm_seed + b) & 0xffffffff,
+                use_cot,
+                use_fsm,
+            )?
+            ace = plan
+            codes_s = [c.to_str() for c in codes].join(",")
+            if dump_tokens != "" and b == 0
+                ids := ace_prompt_cot(tk, ace, ace_cot(ace))
+                line := [x.to_str() for x in ids].join(",")
+                fs.write_text(dump_tokens, "{line}\n") else err
+                    return Fail(msg: "cannot write {dump_tokens}: {err}")
+        else
+            io.eprint("[LM-Generate] audio_codes present, skip LM")
+        j.set("caption", Json.Str(ace.caption))
+        j.set("lyrics", Json.Str(ace.lyrics))
+        j.set("bpm", Json.Num(ace.bpm.to_float()))
+        j.set("duration", Json.Num(ace.duration))
+        j.set("keyscale", Json.Str(ace.keyscale))
+        j.set("timesignature", Json.Str(ace.timesignature))
+        j.set("vocal_language", Json.Str(ace.vocal_language))
+        j.set("audio_codes", Json.Str(codes_s))
+        j.set("lm_seed", Json.Num((lm_seed + b).to_float()))
+        j.set("seed", Json.Num((seed + b).to_float()))
+        j.set("lm_batch_size", Json.Num(1.0))
+        out := "{stem}{b}{ext}"
+        fs.write_text(out, "{j.pretty(1)}\n") else err
+            return Fail(msg: "cannot write {out}: {err}")
+        io.eprint("[Request] Wrote {out.split("/").last() else out}")
+    io.eprint("[Ace-LM] Total {time.now_ms() - t0}ms | N={nb} seed={seed}")
+
+## The filter chain as first written (every candidate sorted with its index),
+## to check `ace_sample`'s faster top-p against.
+fn sample_by_sort(mut ls List[float], temp float, top_p float, mut rng Mt) int
+    n := ls.len()
+    inv := r32(1.0 / r32(temp))
+    for i in 0..n
+        ls[i] = r32(ls[i] * inv)
+    mut mx := -float.INF
+    for l in ls
+        if l > mx
+            mx = l
+    mut sum := 0.0
+    for l in ls
+        sum = r32(sum + r32((l - mx).exp()))
+    inv_sum := r32(1.0 / sum)
+    cutoff := r32(mx - 16.0)
+    mut cand := List[(int, float)]()
+    for i in 0..n
+        if ls[i] >= cutoff
+            cand.push((i, r32(r32((ls[i] - mx).exp()) * inv_sum)))
+        else
+            ls[i] = -float.INF
+    cand.sort(by: |c| -c.1)
+    mut cum := 0.0
+    for k, c in cand.enumerate()
+        if k > 0 and cum >= r32(top_p)
+            ls[c.0] = -float.INF
+        cum = r32(cum + c.1)
+    mut mv := -float.INF
+    for l in ls
+        if l > mv
+            mv = l
+    mut sum2 := 0.0
+    for i in 0..n
+        ls[i] = r32((ls[i] - mv).exp())
+        sum2 = r32(sum2 + ls[i])
+    r := rng.uniform(sum2)
+    mut acc := 0.0
+    for i in 0..n
+        acc = r32(acc + ls[i])
+        if acc >= r
+            return i
+    0
+
+@test fn top_p_same_as_sorting_every_candidate()
+    mut a := Mt.seeded(5)
+    mut b := Mt.seeded(5)
+    mut g := Mt.seeded(9)
+    for round in 0..40
+        mut base := List[float]()
+        for i in 0..(500 + round * 37)
+            # Coarse values, so many ties sit at the cut.
+            base.push((g.next() % (6 + round)).to_float() * 0.75)
+        mut x := base
+        mut y := base
+        tp := [0.9, 0.5, 0.95, 0.3][round % 4]
+        assert(ace_sample(mut x, 0.85, tp, 0, mut a) == sample_by_sort(mut y, 0.85, tp, mut b))

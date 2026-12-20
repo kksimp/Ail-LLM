@@ -1,5 +1,9 @@
 use std.env
+use std.io
+use std.path
 use std.proc
+use std.os
+use std.time
 
 # A model from one GGUF file: the config from its metadata, the layers in
 # their block formats read in place (gq.ail), the norms and biases as floats.
@@ -35,6 +39,8 @@ fn meta_int(g Gguf, key str) int ! Fail
     v.i
 
 fn gvec(d bytes, g Gguf, name str) List[float] ! Fail
+    if v := g.vecs.get(name)
+        return v
     t := need(g.tensors, name)?
     # A converter may keep small tensors (Qwen4-Exp's convolution taps) in
     # half precision: each number widened exactly, as ggml reads them.
@@ -47,9 +53,33 @@ fn gvec(d bytes, g Gguf, name str) List[float] ! Fail
 fn glin(d bytes, g Gguf, name str) QLin ! Fail
     glin_t(d, g, name, "{name}.weight")?
 
+## `glin` for other modules (src/media): the matrix `{name}.weight` of the
+## file and its bias `{name}.bias` where it has one.
+pub fn gguf_lin(d bytes, g Gguf, name str) QLin ! Fail
+    glin(d, g, name)?
+
+## `gguf_lin` of the tensor named `wn` in full.
+pub fn gguf_lin_t(d bytes, g Gguf, name str, wn str) QLin ! Fail
+    glin_t(d, g, name, wn)?
+
+## `glin` of a lookup table (Gemma 3n's and 4's `per_layer_token_embd`, an
+## Engram table): read only a row at a time by `dequant_row`, which reads
+## the file's blocks in place, so no copy is made for products (IQ4_XS's
+## Q8_0 copy, Q4_1's and Q5_1's Q4_0 and Q5_0 copies). The rows are the
+## same numbers; the copy of a Gemma 3n file's Q5_1 table was 1.4 GB.
+fn glin_table(d bytes, g Gguf, name str) QLin ! Fail
+    glin_tc(d, g, name, "{name}.weight", false)?
+
 ## `glin` of the tensor named `wn` in full (Granite Switch's `NAME.lora_a`),
 ## its bias `{name}.bias` where the file has one.
 fn glin_t(d bytes, g Gguf, name str, wn str) QLin ! Fail
+    glin_tc(d, g, name, wn, true)?
+
+## `glin_t`, with the copies some formats keep for products where `copies`.
+fn glin_tc(d bytes, g Gguf, name str, wn str, copies bool) QLin ! Fail
+    if wn == "{name}.weight"
+        if q := g.mlx.get(name)
+            return q
     w := need(g.tensors, wn)?
     fmt := match w.dtype
         "Q4_0" => FMT_Q4_0
@@ -111,13 +141,15 @@ fn glin_t(d bytes, g Gguf, name str, wn str) QLin ! Fail
     )
     # IQ4_XS matrices keep a Q8_0 copy of their weights (iqq8.ail); the
     # other I-quants are read in place (iqk.ail).
-    if is_iqc(fmt) and iq_q8_on() and (nd == 2 or iq_experts_fit(d, g))
+    if copies and is_iqc(fmt) and iq_q8_on() and (nd == 2 or iq_experts_fit(d, g))
         mut o := q
         o.aux = iq_q8_aux(d, q)
         copied_from(d, g, w)
         return o
-    # Q4_1 and Q5_1 matrices keep a Q4_0 or Q5_0 copy (q41.ail).
-    if is_q41(fmt) and nd == 2 and q41_on()
+    # Q4_1 and Q5_1 matrices keep a Q4_0 or Q5_0 copy (q41.ail) for the
+    # exact mode; a run that starts in the 8-bit mode reads the file's
+    # blocks in place and makes none.
+    if copies and is_q41(fmt) and nd == 2 and q41_on() and not g.act8
         mut o := q
         o.aux = q41_aux(d, q)
         copied_from(d, g, w)
@@ -170,20 +202,41 @@ fn temp_map(parts List[List[bytes]], k int, tag str) bytes?
 ## `r0` rows' bytes into the tensor; the bias is cut alike. For fused
 ## tensors (`attn_qkv`, a gate and up in one `ffn_up`).
 fn glin_rows(q QLin, dtype str, r0 int, r1 int) QLin
-    mut out := q
-    out.woff = q.woff + r0 * gguf_nbytes(dtype, q.cols)
-    out.rows = r1 - r0
+    # Built field by field: `mut out := q` copied the whole bias (all of a
+    # mixture's experts' biases: about 5% of a gpt-oss decode step).
+    QLin(
+        woff: q.woff + r0 * gguf_nbytes(dtype, q.cols),
+        soff: q.soff,
+        boff: q.boff,
+        rows: r1 - r0,
+        cols: q.cols,
+        bits: q.bits,
+        group: q.group,
+        bias: q.bias[r0.min(q.bias.len())..r1.min(q.bias.len())],
+        accel: q.accel,
+        act8: q.act8,
+        act16: q.act16,
+        tasks: q.tasks,
+        fmt: q.fmt,
+        aux: glin_rows_aux(q, r0, r1),
+        q6f: q.q6f,
+        sb: q.sb,
+        q8f: q.q8f,
+        llr: q.llr,
+        dv: q.dv,
+    )
+
+## `glin_rows`' `aux`: the rows' part of an I-quant or Q4_1 copy, else `q.aux`.
+fn glin_rows_aux(q QLin, r0 int, r1 int) List[bytes]
     if has_iqc(q)
         rb8 := iqc_row_bytes(q)
         mb := iq_q8_meta_row_bytes(q)
-        out.aux = [q.aux[0][r0 * rb8..r1 * rb8], q.aux[1][r0 * mb..r1 * mb]]
-    if has_q41(q)
+        return [q.aux[0][r0 * rb8..r1 * rb8], q.aux[1][r0 * mb..r1 * mb]]
+    if has_q41(q) and q.aux.len() == 2
         cb := (q.cols / GBLOCK) * q41_copy_block(q.fmt)
         tb := 4 * (q.cols / GBLOCK)
-        out.aux = [q.aux[0][r0 * cb..r1 * cb], q.aux[1][r0 * tb..r1 * tb]]
-    if q.bias.len() > 0
-        out.bias = q.bias[r0..r1]
-    out
+        return [q.aux[0][r0 * cb..r1 * cb], q.aux[1][r0 * tb..r1 * tb]]
+    q.aux
 
 ## The query, key and value matrices of layer prefix `p`: three tensors, or
 ## one `attn_qkv` cut into them (Phi 3).
@@ -714,16 +767,37 @@ fn iq4_nl_as_q8_0(d bytes, t TensorInfo) List[u8]
 ## llama.cpp's `kvalues_iq4nl`: the 16 values an IQ4_NL nibble stands for.
 IQ4_NL_VALUES := [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
 
+## Whether TQ2_0 matrices widen at load (Q4_0, experts Q2_K), and TQ1_0 ones
+## with them, rather than run on `rows_tq2_0` (TQ1_0 rewritten as TQ2_0,
+## `tq1_as_tq2`) (`AIL_LLM_TQ2=widen`: the devices' kernels take the widened
+## forms).
+fn tq2_widen() bool
+    (env.get("AIL_LLM_TQ2") else "") == "widen"
+
 ## The matrices `widen_gguf` may widen (`wide_set` caps the 3-D ones):
-## Q5_0, TQ2_0 and TQ1_0 2-D ones, IQ4_NL ones to Q8_0, TQ experts, and
-## `iq_widens` for IQ3_S when `wide_iq` (`--act 8`, where Q6_K prompts are
-## about twice as fast) unless `AIL_LLM_WIDEN=0`, and for any IQ3 or IQ1 with
-## `AIL_LLM_WIDEN=1` (they run on AIL's kernels in place otherwise, iqk.ail).
+## TQ1_0 ones (2-D to Q4_0, experts to Q2_K), TQ2_0 ones only with
+## `tq2_widen`, and Q5_0 2-D and IQ4_NL
+## ones to Q8_0 in exact mode (where AIL's three-plane Q8_0 one-token kernel
+## decodes about twice as fast as in place) or with `AIL_LLM_WIDEN=1` (the
+## GPU's kernels take them only as Q8_0); with `--act 8` the CPU runs those
+## as they are (AIL's `rows_q5_0` and `rows_iq4_nl`, `qmoe_rows`), and so
+## does exact mode with `AIL_LLM_WIDEN=0`; and `iq_widens` for IQ3_S when `wide_iq` (`--act 8`,
+## where Q6_K prompts are about twice as fast) unless `AIL_LLM_WIDEN=0`, and
+## for any IQ3 or IQ1 with `AIL_LLM_WIDEN=1` (they run on AIL's kernels in
+## place otherwise, iqk.ail).
 fn widens(d bytes, t TensorInfo, wide_iq bool) bool
-    (["Q5_0", "IQ4_NL", "TQ2_0", "TQ1_0"].contains(t.dtype) and t.shape.len() == 2)
-        or (t.dtype == "IQ4_NL" and t.shape.len() == 3)
-        or (t.dtype.starts_with("TQ") and t.shape.len() == 3)
+    q8 := widen_all() or (not wide_iq and not iq_widen_off())
+    wide := if q8 then ["Q5_0", "IQ4_NL", "TQ1_0"] else ["TQ1_0"]
+    (wide.contains(t.dtype) and t.shape.len() == 2)
+        or (q8 and t.dtype == "IQ4_NL" and t.shape.len() == 3)
+        or (t.dtype == "TQ1_0" and t.shape.len() == 3)
+        or (t.dtype == "TQ2_0" and tq2_widen())
         or (((wide_iq and t.dtype == "IQ3_S" and not iq_widen_off()) or iq_widen_on()) and iq_widens(d, t))
+
+## Whether `AIL_LLM_WIDEN=1` asks for Q5_0 and IQ4_NL matrices as Q8_0 (for
+## `--gpu-layers` and `--gpu-token`, whose kernels lack those formats).
+fn widen_all() bool
+    (env.get("AIL_LLM_WIDEN") else "") == "1"
 
 ## `ps` as one `bytes`, joined in pairs: about log2 of the count copies of
 ## each byte.
@@ -782,8 +856,8 @@ fn widen_max() int
     mib * 1048576
 
 ## The file's bytes and header with the matrices of a format the kernels
-## lack turned into one they have, value for value: each Q5_0 and IQ4_NL
-## matrix as Q8_0, each TQ2_0 or TQ1_0 one as Q4_0 (bitnet.ail; experts as
+## lack turned into one they have, value for value (`widens`): each Q5_0 and
+## IQ4_NL matrix as Q8_0 (with `AIL_LLM_WIDEN=1`), each TQ2_0 or TQ1_0 one as Q4_0 (bitnet.ail; experts as
 ## Q2_K), each IQ3 or IQ1 one as Q6_K (iq.ail, `iq_widens`; experts of these
 ## within `widen_max`, other experts stay as they are: `FMT_Q5_0`,
 ## `FMT_IQ4_NL`), and whether the bytes are a file's mapping. With none, or
@@ -807,6 +881,10 @@ fn widen_gguf(d bytes, g Gguf, path str, wide_iq bool)(bytes, Gguf, bool)
     if dir == "" and path != "" and (env.get("AIL_LLM_WIDEN_MEM") else "") == ""
         if w := widen_to_temp(path, d, g, wide, out, total)
             return (w, out, true)
+    (widen_mem(d, g, wide, out, total), out, false)
+
+## The widened file of `wide_layout`'s `out` and `total` in memory, `WIDEN_BATCH` tensors at a time.
+fn widen_mem(d bytes, g Gguf, wide Set[str], out Gguf, total int) bytes
     order := g.names.sorted(by: |n| g.tensors[n].off)
     mut buf := List[u8]()
     buf.reserve(total)
@@ -816,13 +894,19 @@ fn widen_gguf(d bytes, g Gguf, path str, wide_iq bool)(bytes, Gguf, bool)
         e := widen_batch_end(g, order, i)
         push_batch(mut buf, d, g, wide, out, order[i..e])
         i = e
-    (bytes.from_list(buf), out, false)
+    bytes.from_list(buf)
+
+## `widen_gguf` in memory of the tensors named in `wide` (tests).
+fn widen_some(d bytes, g Gguf, wide Set[str])(bytes, Gguf)
+    out, total := wide_layout(g, wide)
+    (widen_mem(d, g, wide, out, total), out)
 
 ## The tensors `batch` (in file order) pushed onto `buf` at their places in
 ## `out`: the widened ones (`widen_part`, on the cores) and the others from
 ## the file.
 fn push_batch(mut buf List[u8], d bytes, g Gguf, wide Set[str], out Gguf, batch List[str])
-    parts := [widen_part(d, g.tensors[n], wide.contains(n)) par for n in batch]
+    tw := tq2_widen()
+    parts := [widen_part(d, g.tensors[n], wide.contains(n), tw) par for n in batch]
     for k in 0..batch.len()
         o := out.tensors[batch[k]]
         while buf.len() < o.off
@@ -859,6 +943,8 @@ fn wide_layout(g Gguf, wide Set[str])(Gguf, int)
 
 ## The type a `widens` matrix becomes.
 fn wide_dtype(t TensorInfo) str
+    if t.dtype == "TQ1_0" and not tq2_widen()
+        return "TQ2_0"
     if t.dtype.starts_with("TQ")
         return if t.shape.len() == 3 then "Q2_K" else "Q4_0"
     if IQ_AS_Q6.contains(t.dtype)
@@ -866,14 +952,16 @@ fn wide_dtype(t TensorInfo) str
     "Q8_0"
 
 ## The bytes of `widens` matrix `t` widened (`wide_dtype`): 34 a block of
-## 32 as Q8_0, 144 (8 Q4_0 blocks) or 84 (Q2_K) a ternary 256, 210 a Q6_K
-## 256.
+## 32 as Q8_0, 66 (TQ2_0), 144 (8 Q4_0 blocks) or 84 (Q2_K) a ternary 256,
+## 210 a Q6_K 256.
 fn wide_nbytes(t TensorInfo) int
     if t.dtype == "Q5_0"
         return (t.nbytes / 22) * 34
     if t.dtype == "IQ4_NL"
         return (t.nbytes / 18) * 34
     blocks := t.nbytes / gguf_nbytes(t.dtype, 256)
+    if t.dtype == "TQ1_0" and not tq2_widen()
+        return blocks * 66
     if t.dtype.starts_with("TQ")
         return blocks * (if t.shape.len() == 3 then 84 else 144)
     blocks * 210
@@ -915,11 +1003,13 @@ fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, to
         push_batch(mut buf, d, g, wide, sub, order[i..e])
         fs.append_bytes(part, bytes.from_list(buf)) else return none
         at += buf.len()
-        # The batch's source pages (`d` is the file's mapping here) are not
-        # read again: they leave memory as the widening goes (std.fs.43).
-        lo := g.tensors[order[i]].off
-        last := g.tensors[order[e - 1]]
-        fs.drop(d, lo, last.off + last.nbytes - lo)
+        # The batch's source pages are not read again: they leave memory as
+        # the widening goes (std.fs.43), where `d` is the file's mapping
+        # (`Gguf.d_map`; a drop zeroes a copy read into memory).
+        if g.d_map
+            lo := g.tensors[order[i]].off
+            last := g.tensors[order[e - 1]]
+            fs.drop(d, lo, last.off + last.nbytes - lo)
         i = e
     fs.rename(part, f) else return none
     v := fs.map(f) else return none
@@ -1002,11 +1092,13 @@ fn widen_batch_end(g Gguf, order List[str], i int) int
         e += 1
     e
 
-## Tensor `t` of `d` widened (to Q8_0, or Q4_0 for TQ2_0 and TQ1_0) where `wide`, else nothing (`widen_gguf`
+## Tensor `t` of `d` widened (to Q8_0; TQ1_0 to TQ2_0, or where `tq2w` (`tq2_widen`) both ternary types to Q4_0) where `wide`, else nothing (`widen_gguf`
 ## copies it from the file).
-fn widen_part(d bytes, t TensorInfo, wide bool) bytes
+fn widen_part(d bytes, t TensorInfo, wide bool, tq2w bool) bytes
     if not wide
         return b""
+    if t.dtype == "TQ1_0" and not tq2w
+        return bytes.from_list(tq1_as_tq2(d, t))
     if t.dtype.starts_with("TQ")
         fmt := if t.dtype == "TQ2_0" then FMT_TQ2_0 else FMT_TQ1_0
         if t.shape.len() == 3
@@ -1034,20 +1126,195 @@ pub LOAD_TEXT := 0
 pub LOAD_DECIDE := 1
 pub LOAD_DIFFUSE := 2
 
+## Whether `load_gguf_as` reads the file at `file` into memory in place of
+## mapping it: on Linux when it lies on a network or host-shared mount (9P,
+## WSL2's drvfs for a Windows drive, NFS, SMB), where each page of a mapping
+## is a round trip of its own the first time the prompt touches it and the
+## pages are not kept between runs (Ail-LLM issue 424: prompts 2 to 3 times
+## slower from `/mnt/e`). Not when the file is over three quarters of the
+## memory available. `AIL_LLM_READ=1` always reads, `AIL_LLM_READ=0` always
+## maps.
+fn read_whole(file str) bool
+    v := env.get("AIL_LLM_READ") else ""
+    if v != ""
+        return v == "1"
+    kind := mount_kind(real_path(path.abs(file), 0))
+    if not SLOW_FS.contains(kind)
+        return false
+    size := (fs.metadata(file) else return false).size
+    if size * 4 >= mem_available() * 3
+        return false
+    io.eprint("{file} is on a {kind} mount: reading it into memory (AIL_LLM_READ=0 maps it)")
+    true
+
+## `abs` (absolute and clean) with its symbolic links followed, component
+## by component, up to 16 deep (`/mnt/project-files` on a link to the mount).
+fn real_path(abs str, depth int) str
+    if depth > 16
+        return abs
+    cs := abs.split("/").filter(|c| c != "")
+    mut cur := "/"
+    for i in 0..cs.len()
+        next := path.join(cur, cs[i])
+        l := fs.read_link(next) else ""
+        if l != ""
+            rest := cs[i + 1..].join("/")
+            return real_path(path.clean(path.join(path.join(cur, l), rest)), depth + 1)
+        cur = next
+    cur
+
+## The filesystem type `/proc/self/mountinfo` gives for the mount holding
+## `abs` (the longest mount point that is a prefix of it), "" where it can't
+## be read.
+fn mount_kind(abs str) str
+    info := fs.read_text("/proc/self/mountinfo") else return ""
+    mut best := ""
+    mut kind := ""
+    for line in info.split("\n")
+        parts := line.split(" - ")
+        if parts.len() < 2
+            continue
+        head := parts[0].split(" ")
+        tail := parts[1].split(" ")
+        if head.len() < 5 or tail.is_empty()
+            continue
+        mp := head[4].replace("\\040", " ")
+        under := abs == mp or mp == "/" or abs.starts_with("{mp}/")
+        if under and mp.len() >= best.len()
+            best = mp
+            kind = tail[0]
+    kind
+
+## Filesystems whose mapped pages come in a round trip at a time.
+SLOW_FS := ["9p", "v9fs", "drvfs", "nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "fuse.rclone"]
+
+## `MemAvailable` of `/proc/meminfo` in bytes, 0 where it can't be read.
+fn mem_available() int
+    info := fs.read_text("/proc/meminfo") else return 0
+    for line in info.split("\n")
+        if line.starts_with("MemAvailable:")
+            w := line.words()
+            if w.len() >= 2
+                return (w[1].to_int() else 0) * 1024
+    0
+
+## The file at `path` read into memory (`read`) or mapped.
+fn load_bytes(path str, read bool) bytes ! Fail
+    if read
+        return fs.read_bytes(path) else return Fail(msg: "cannot read {path}")
+    fs.map(path) else return Fail(msg: "cannot map {path}")
+
 ## `load_gguf` for `mode` (`LOAD_TEXT` and the others).
+## Whether the load reads every page of the file before the first token
+## (`gguf_touch`): `AIL_LLM_PREFAULT=0` never, `1` always, and by default
+## only when `gguf_resident` finds the file already in the page cache.
+fn gguf_prefault(d bytes) bool
+    v := env.get("AIL_LLM_PREFAULT") else ""
+    if v == "0"
+        return false
+    v == "1" or gguf_resident(d)
+
+## Pages the probe reads, spread evenly over the file.
+TOUCH_PROBE := 64
+## Their average time at most, in ns, for the file to count as resident: a
+## page already in the page cache maps in about a microsecond, one from a disk
+## takes 50 to several hundred.
+TOUCH_PROBE_NS := 20000
+
+## Whether `d` looks to be in the page cache: `TOUCH_PROBE` pages spread over
+## it read in under `TOUCH_PROBE_NS` each on average. A file on a cold disk is
+## left to fault in as the model reads it: reading every page first read the
+## experts a prompt never uses and put off the first token (OLMoE 1B-7B on a
+## cold ext4 cache, 4 cloud cores: 12.3 s to 15.9 s).
+fn gguf_resident(d bytes) bool
+    n := d.len()
+    if n < TOUCH_PROBE * 4096
+        return true
+    t0 := time.mono_ns()
+    mut s := 0
+    for i in 0..TOUCH_PROBE
+        s += d.u8(n / TOUCH_PROBE * i / 4096 * 4096)
+    dt := time.mono_ns() - t0
+    s >= 0 and dt < TOUCH_PROBE * TOUCH_PROBE_NS
+
+## Every page of `d` read once (up to `gguf_touch_cap`), 16 MiB a task on the pool, so the prompt
+## never waits on the disk: `fs.will_need` only asks, and where the pages
+## have left the page cache (a cold start, or a file the system drops
+## between runs) a mixture's experts came in a fault at a time inside the
+## first prompt (OLMoE 1B-7B on a cold cache, 4 cloud cores: 32 tok/s
+## against 158 warm). llama.cpp's load and warm-up read them too. Gives the
+## sum of the bytes read (0 or more).
+fn gguf_touch(d bytes) int
+    n := d.len().min(gguf_touch_cap())
+    step := 16777216
+    parts := [gguf_touch_part(d, i * step, n.min((i + 1) * step)) par for i in 0..(n + step - 1) / step]
+    mut s := 0
+    for v in parts
+        s += v
+    s
+
+## The bytes `gguf_touch` reads at most, so a file near or above what is free
+## is read only as far as it fits and pushes neither itself nor other programs
+## out: on Linux three quarters of `MemAvailable` (/proc/meminfo), elsewhere
+## 80% of the machine's memory (`os.memory`); no cap where neither says.
+fn gguf_touch_cap() int
+    a := mem_available()
+    if a > 0
+        return a / 4 * 3
+    m := os.memory()
+    if m <= 0 then 9223372036854775807 else m / 10 * 8
+
+## The bytes at every 4,096th position of `d[a..b]`, summed.
+fn gguf_touch_part(d bytes, a int, b int) int
+    mut s := 0
+    mut i := a
+    while i < b
+        s += d.u8(i)
+        i += 4096
+    s
+
 pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
-    d0 := fs.map(path) else return Fail(msg: "cannot map {path}")
+    # An MLX directory of an architecture this loader runs (mlxg.ail): its
+    # weights in place, its metadata from config.json.
+    if not is_gguf(path) and is_mlx_gguf(path)
+        dm, gm := mlx_gguf(path)?
+        return load_gguf_with(path, dm, gm, true, mode)
+    # On a mount that pages a mapping in a fault at a time (`read_whole`) the
+    # file is read once into memory instead.
+    read := read_whole(path)
+    d0 := load_bytes(path, read)?
     # The whole file is asked for at once (std.fs.42, as llama.cpp's
     # `MADV_WILLNEED`): pages first touched at random, a mixture's experts
     # above all, came in a fault at a time, 20 to 50 times slower than a
     # read from a cold page cache.
-    fs.will_need(d0, 0, d0.len())
-    g0 := read_gguf(d0)?
+    # A copy read into memory (`read`) is resident already: no asking and no
+    # touching (`gguf_touch`).
+    # `AIL_LLM_WILL_NEED=0` asks for nothing: a run whose first pass touches
+    # every page anyway (the GPU plans), where on macOS the ask reads the
+    # whole file and, on a slow or full machine, the pages leave again before
+    # the first pass (`ail-llm ace-lm`'s 4B from a USB drive on 8 GB: 38 s
+    # of load, then the pass paged it in again).
+    if not read and (env.get("AIL_LLM_WILL_NEED") else "") != "0"
+        fs.will_need(d0, 0, d0.len())
+        if gguf_prefault(d0)
+            # The sum keeps the reads from being dropped as unused.
+            if gguf_touch(d0) < 0
+                return Fail(msg: "{path}: cannot read the file")
+    mut g0 := read_gguf(d0)?
+    g0.d_map = not read
     widen_temp_sweep("{fs.temp_dir()}/ail-llm-wide")
     # `widen_gguf` copies the file where it widens any tensor.
     d, gw, mapped := widen_gguf(d0, g0, path, wide_iq)
     mut g := gw
-    g.d_map = mapped
+    # A copy read into memory is not a view `fs.drop` may let go.
+    g.d_map = mapped and not read
+    g.act8 = wide_iq
+    load_gguf_with(path, d, g, mapped, mode)
+
+## `load_gguf_as` of the bytes `d` with the header `g` (a GGUF file's, or an
+## MLX directory's made by `mlx_gguf`); `mapped` whether `d` is a mapping.
+fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fail
+    mut g := g0
     mut arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
     base := decision_base(g, arch)
     if base != ""
@@ -1232,9 +1499,13 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
     )?.max(1) else n_layers
     if n_layers % n_phys != 0
         return Fail(msg: "{path}: {n_layers} layers do not split into passes of {n_phys}")
+    # The multi-token prediction blocks (mtp.ail) load as layers of the
+    # model's last layer's kind, after it, and are taken off below.
+    n_mtp := mtp_count(g, arch, n_layers)
     mut layers := List[Layer]()
-    for i in 0..n_layers
-        p := "blk.{i % n_phys}"
+    for ii in 0..n_layers + n_mtp
+        i := if ii < n_layers then ii else n_layers - 1
+        p := if ii < n_layers then "blk.{i % n_phys}" else "blk.{ii}"
         if sl := gssm_layer(d, g, arch, p, i, dim, ffn, embed0, heads * hd, n_kv * hd)?
             layers.push(sl)
             continue
@@ -1412,6 +1683,8 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
                 and layer_rotates(arch, i, swa_layer[i], swa, n_layers, lead)
                 and (if ec := g.meta.get("{arch}.expert_count") then ec.i != 128 else true),
             ))
+    mtp_layers := layers[n_layers..]
+    layers = layers[..n_layers]
     layers = loop_layers(g, arch, layers)
     # CodeShell's files may keep only `output` for both.
     embed := glin(d, g, if g.tensors.contains("token_embd.weight") then "token_embd" else "output")?
@@ -1689,7 +1962,7 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
         cfg: cfg,
         d: d,
         d_map: mapped,
-        bf: f16_table(),
+        bf: if g.bf16 then bf16_table() else f16_table(),
         layers: layers,
         embed: embed,
         head: head,
@@ -1723,8 +1996,12 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
         fuse: false,
         fuse_parts: false,
         act16: false,
-        hb: head_bound(d, head, f16_table()),
+        hb: head_bound(d, head, if g.bf16 then bf16_table() else f16_table()),
+        mtp: gload_mtp(d, g, arch, n_layers, mtp_layers)?,
     )
+    pf, probe := moe_pf_env()
+    model.moe_pf = pf
+    model.pf_probe = probe
     if arch == "gemma3n"
         model.g3n = gload_g3n(d, g, n_layers, dim)?
     # Gemma 4, and other decoders whose window layers have heads of their own
@@ -1814,7 +2091,7 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
     ts["a"] = TensorInfo(dtype: "F32", shape: [3], off: 32, nbytes: 3)
     ts["b"] = TensorInfo(dtype: "Q5_0", shape: [1, 32], off: q5at, nbytes: 22)
     g := Gguf(version: 3, meta: Map[str, GVal](), tensors: ts, names: ["b", "a"])
-    w, wg, _ := widen_gguf(d, g, "", false)
+    w, wg := widen_some(d, g, {"b"})
     assert_eq(w.len(), 64 + 34)
     assert(w[0..32] == d[0..32])
     assert_eq(wg.tensors["a"].off, 32)

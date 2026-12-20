@@ -1,0 +1,553 @@
+use llm
+use std.task
+
+## Building blocks of the voice converter (`seedvc.ail`): products against single-precision weight rows in the
+## converted safetensors file (`tools/media/seedvc_convert.py`), convolutions as products over gathered taps, norms
+## and activations. Activations are token-major `List[float]`s: `nt` tokens of `n` numbers, flat. Every product is
+## computed in single precision (`scores32_f32`, AIL type.bytes.77).
+
+## A weight file: the mapped bytes and the header.
+pub struct SvWeights
+    pub d bytes
+    w Map[str, llm.TensorInfo]
+
+## A matrix of single-precision rows: row `r` starts at `off + 4 * cols * r` of `d`. `cols` is a multiple of 16 (rows
+## are padded with zeros where the file's are not) and `k` the numbers a token brings (`k <= cols`).
+pub struct SvMat
+    pub d bytes
+    pub off int
+    pub rows int
+    pub cols int
+    pub k int
+
+pub fn sv_open(file str) SvWeights ! Fail
+    d := fs.map(file) else return Fail(msg: "cannot map {file}")
+    w := llm.read_header(d)?
+    SvWeights(d: d, w: w)
+
+## The names of every tensor.
+pub fn SvWeights.names(self) List[str]
+    w.keys()
+
+pub fn SvWeights.has(self, name str) bool
+    w.contains(name)
+
+## The shape of tensor `name` (empty when there is none).
+pub fn SvWeights.shape(self, name str) List[int]
+    t := w.get(name) else return List[int]()
+    t.shape
+
+## Tensor `name` widened to `float`.
+pub fn SvWeights.vec(self, name str) List[float]
+    t := w.get(name) else unreachable("no tensor {name}")
+    d.f32s_le(t.off, t.nbytes / 4).map(|v| v.to_float())
+
+## Matrix `name`: the first axis is the rows, the rest the columns, in the file's order.
+pub fn SvWeights.mat(self, name str) SvMat
+    t := w.get(name) else unreachable("no tensor {name}")
+    mut cols := 1
+    for s in t.shape[1..]
+        cols *= s
+    rows := t.shape[0]
+    if cols % 16 == 0
+        return SvMat(d: d, off: t.off, rows: rows, cols: cols, k: cols)
+    xs := d.f32s_le(t.off, rows * cols).map(|v| v.to_float())
+    sv_pack(xs, rows, cols, |r, c| r * cols + c)
+
+## A convolution's weights `[out][in][tap]` as a matrix of rows `[tap][in]`, the order `sv_taps` gathers a token's
+## input in.
+pub fn SvWeights.conv(self, name str) SvMat
+    t := w.get(name) else unreachable("no tensor {name}")
+    co := t.shape[0]
+    ci := t.shape[1]
+    kk := t.shape[2]
+    xs := d.f32s_le(t.off, co * ci * kk).map(|v| v.to_float())
+    sv_pack(xs, co, ci * kk, |r, c| r * ci * kk + (c % ci) * kk + c / ci)
+
+## `rows` rows of `cols` numbers, number `(r, c)` read at `at(r, c)` of `xs`, as single-precision rows padded to a
+## multiple of 16.
+pub fn sv_pack(xs List[float], rows int, cols int, at fn(int, int) int) SvMat
+    cp := (cols + 15) / 16 * 16
+    mut out := List[u8]()
+    out.reserve(4 * rows * cp)
+    for r in 0..rows
+        mut row := List[f32]()
+        row.reserve(cp)
+        for c in 0..cols
+            row.push(xs[at(r, c)].to_f32())
+        for _c in cols..cp
+            row.push(0.0.to_f32())
+        out.push_f32s_le(row)
+    SvMat(d: bytes.from_list(out), off: 0, rows: rows, cols: cp, k: cols)
+
+## Tokens a task of a product takes at most when the tokens alone give every thread work.
+SV_TOKS := 384
+
+## Fewest tokens a thread takes before the rows are split as well.
+SV_MIN_TOKS := 16
+
+## How a product of `nt` tokens by `rows` rows is cut into tasks: `(tk, nc, step, np)`, chunks of `tk` tokens (`nc` of
+## them) by blocks of `step` rows (`np` of them, `step` a multiple of 3). With enough tokens the chunks come in whole
+## rounds, one a thread (at most `cap` tokens each) and the rows stay whole, so no thread waits and each chunk widens
+## the rows once (1,300 tokens by 2,048 rows on 4 threads: 103 GMAC/s against 85 with 64-token chunks); with fewer
+## than `SV_MIN_TOKS` tokens a thread, one chunk and the rows in about one block a thread.
+pub fn sv_plan(nt int, rows int, cap int) (int, int, int, int)
+    th := task.threads().max(1)
+    if nt >= th * SV_MIN_TOKS
+        mut nc := th * ((nt + th * cap - 1) / (th * cap))
+        tk := (nt + nc - 1) / nc
+        nc = (nt + tk - 1) / tk
+        return (tk, nc, rows, 1)
+    step := (((rows + th - 1) / th).max(48) + 2) / 3 * 3
+    (nt.max(1), 1, step, (rows + step - 1) / step)
+
+## The parts of a product planned by `sv_plan` (part `i * nc + c` is row block `i` of chunk `c`, `[t][r]`) as `nt`
+## tokens of `rows` numbers.
+pub fn sv_join(parts List[List[float]], nt int, rows int, tk int, nc int, step int, np int) List[float]
+    if np == 1
+        if nc == 1
+            return parts[0]
+        mut out := List[float]()
+        out.reserve(nt * rows)
+        for p in parts
+            out.extend(p)
+        return out
+    ys := [sv_mm_join(parts, t, nc, step, rows, tk) par for t in 0..nt]
+    ys.flatten()
+
+## The `nt` tokens of `m.k` numbers in `xs` times the rows of `m`, plus `bias` when it is not empty: `nt` tokens of
+## `m.rows` numbers, in tasks as `sv_plan` cuts them.
+pub fn sv_mm(m SvMat, bias List[float], xs List[float], nt int) List[float]
+    if nt == 0
+        return List[float]()
+    # At most as many tokens as `scores32_f32` keeps in one block of heads (1.6 MB of singles), so each chunk widens
+    # the rows once (2,048-wide rows: 195 tokens).
+    tk, nc, step, np := sv_plan(nt, m.rows, SV_TOKS.min(1600000 / (4 * m.cols)).max(32))
+    parts := [sv_mm_part(m, bias, xs, j % nc * tk, nt.min((j % nc + 1) * tk), j / nc * step, m.rows.min((j / nc + 1) * step)) par for j in 0..np * nc]
+    sv_join(parts, nt, m.rows, tk, nc, step, np)
+
+## Rows `r0` to `r1 - 1` of `m` times tokens `a` to `b - 1`: `[t - a][r - r0]` flat.
+fn sv_mm_part(m SvMat, bias List[float], xs List[float], a int, b int, r0 int, r1 int) List[float]
+    n := r1 - r0
+    rb := 4 * m.cols
+    mut sc := List[float]()
+    sc.reserve((b - a) * n)
+    if m.k == m.cols
+        sc.scores32_f32(xs, a * m.k, b - a, m.d, m.off + r0 * rb, rb, m.cols, n, 1.0)
+    else
+        mut q := List[float]()
+        q.reserve((b - a) * m.cols)
+        for t in a..b
+            q.extend(xs[t * m.k..(t + 1) * m.k])
+            for _c in m.k..m.cols
+                q.push(0.0)
+        sc.scores32_f32(q, 0, b - a, m.d, m.off + r0 * rb, rb, m.cols, n, 1.0)
+    if not bias.is_empty()
+        for t in 0..b - a
+            for r in 0..n
+                sc[t * n + r] = sv_r(sc[t * n + r] + bias[r0 + r])
+    sc
+
+## Token `t`'s numbers from `sv_mm`'s parts (part `i * nc + c` holds rows `i * step` on of chunk `c`).
+fn sv_mm_join(parts List[List[float]], t int, nc int, step int, rows int, tk int) List[float]
+    c := t / tk
+    lt := t - c * tk
+    mut y := List[float]()
+    y.reserve(rows)
+    mut i := 0
+    while i * step < rows
+        w := rows.min(i * step + step) - i * step
+        y.extend(parts[i * nc + c][lt * w..(lt + 1) * w])
+        i += 1
+    y
+
+## `x` rounded to single precision.
+pub fn sv_r(x float) float
+    x.to_f32().to_float()
+
+## A 1-D convolution of `nt` tokens of `ci` numbers (`xs`) with the weights of `SvWeights.conv`: `kk` taps `dil`
+## apart, `pad` zeros before the first token, stride 1, `nt + 2 * pad - dil * (kk - 1)` tokens out.
+pub fn sv_conv1d(m SvMat, bias List[float], xs List[float], nt int, ci int, kk int, dil int, pad int) List[float]
+    no := nt + 2 * pad - dil * (kk - 1)
+    if kk == 1 and pad == 0
+        return sv_mm(m, bias, xs, nt)
+    # Tokens a task gathers at most: as many as fit 1.5 MiB of taps (so the product keeps them in the second level of
+    # the cache), 32 to 256.
+    cap := (1572864 / (4 * m.cols)).max(32).min(256)
+    tk, nc, step, np := sv_plan(no, m.rows, cap)
+    parts := [sv_conv_part(m, bias, xs, nt, ci, kk, dil, pad, j % nc * tk, no.min((j % nc + 1) * tk), j / nc * step, m.rows.min((j / nc + 1) * step)) par for j in 0..np * nc]
+    sv_join(parts, no, m.rows, tk, nc, step, np)
+
+## Output tokens `a` to `b - 1` of `sv_conv1d`: their taps gathered, then the product on this task.
+fn sv_conv_part(m SvMat, bias List[float], xs List[float], nt int, ci int, kk int, dil int, pad int, a int, b int, r0 int, r1 int) List[float]
+    g := sv_taps(xs, nt, ci, kk, dil, pad, a, b, m.cols)
+    rb := 4 * m.cols
+    n := r1 - r0
+    mut sc := List[float]()
+    sc.reserve((b - a) * n)
+    sc.scores32_f32(g, 0, b - a, m.d, m.off + r0 * rb, rb, m.cols, n, 1.0)
+    if not bias.is_empty()
+        for t in 0..b - a
+            for r in 0..n
+                sc[t * n + r] = sv_r(sc[t * n + r] + bias[r0 + r])
+    sc
+
+## The taps of output tokens `a` to `b - 1`: for each, its `kk` input tokens side by side (zeros outside), padded to
+## `width` numbers.
+pub fn sv_taps(xs List[float], nt int, ci int, kk int, dil int, pad int, a int, b int, width int) List[float]
+    mut g := List[float]()
+    g.reserve((b - a) * width)
+    for t in a..b
+        for j in 0..kk
+            s := t + j * dil - pad
+            if s < 0 or s >= nt
+                for _c in 0..ci
+                    g.push(0.0)
+            else
+                g.extend(xs[s * ci..(s + 1) * ci])
+        for _c in kk * ci..width
+            g.push(0.0)
+    g
+
+## `nt` tokens of `n` numbers transposed to `n` rows of `nt`.
+pub fn sv_transpose(xs List[float], nt int, n int) List[float]
+    rows := [sv_col(xs, nt, n, c) par for c in 0..n]
+    rows.flatten()
+
+fn sv_col(xs List[float], nt int, n int, c int) List[float]
+    [xs[t * n + c] for t in 0..nt]
+
+## `a + b` elementwise.
+pub fn sv_add(a List[float], b List[float]) List[float]
+    n := a.len()
+    parts := [sv_add_part(a, b, c * SV_EW, n.min(c * SV_EW + SV_EW)) par for c in 0..(n + SV_EW - 1) / SV_EW]
+    parts.flatten()
+
+## Numbers a task of an elementwise step takes.
+SV_EW := 32768
+
+fn sv_add_part(a List[float], b List[float], s int, e int) List[float]
+    [a[i] + b[i] for i in s..e]
+
+## `silu(g) * u` elementwise, in `float` (plain arithmetic and `exp`, so the loop runs in vector lanes; the products
+## round to single when they read it).
+pub fn sv_swiglu(g List[float], u List[float]) List[float]
+    n := g.len()
+    parts := [sv_swiglu_part(g, u, c * SV_EW, n.min(c * SV_EW + SV_EW)) par for c in 0..(n + SV_EW - 1) / SV_EW]
+    parts.flatten()
+
+fn sv_swiglu_part(g List[float], u List[float], s int, e int) List[float]
+    [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in s..e]
+
+## SiLU of each number, in `float` (vector lanes, as `sv_swiglu`).
+pub fn sv_silu(xs List[float]) List[float]
+    [xs[i] / (1.0 + (-xs[i]).exp()) for i in 0..xs.len()]
+
+## Mish (`x * tanh(softplus(x))`) of each number.
+pub fn sv_mish(xs List[float]) List[float]
+    [sv_r(x * sv_softplus(x).tanh()) for x in xs]
+
+## `ln(1 + exp(x))`, as PyTorch's softplus (threshold 20).
+fn sv_softplus(x float) float
+    if x > 20.0
+        return x
+    (1.0 + x.exp()).ln()
+
+## Group norm with one group over `nt` tokens of `n` channels (every number of the sequence), eps 1e-5, then the
+## channels' scale and shift.
+pub fn sv_groupnorm1(xs List[float], nt int, n int, w List[float], b List[float]) List[float]
+    cnt := (nt * n).to_float()
+    mean := xs.sum() / cnt
+    mut ss := 0.0
+    for x in xs
+        ss += (x - mean) * (x - mean)
+    k := 1.0 / (ss / cnt + 0.00001).sqrt()
+    [sv_r((xs[i] - mean) * k * w[i % n] + b[i % n]) for i in 0..xs.len()]
+
+## RMS norm of each of `nt` tokens of `n` numbers, eps `eps`, times `w`.
+pub fn sv_rms_rows(xs List[float], nt int, n int, w List[float], eps float) List[float]
+    rows := [sv_rms_one(xs, t * n, n, w, eps) par for t in 0..nt]
+    rows.flatten()
+
+fn sv_rms_one(xs List[float], a int, n int, w List[float], eps float) List[float]
+    x := xs[a..a + n]
+    k := sv_r(1.0 / sv_r(x.dot(x) / n.to_float() + eps).sqrt())
+    [sv_r(sv_r(x[i] * k) * w[i]) for i in 0..n]
+
+## Layer norm with no scale or shift (eps `eps`) of each of `nt` tokens of `n` numbers.
+pub fn sv_ln_rows(xs List[float], nt int, n int, eps float) List[float]
+    rows := [sv_ln_one(xs, t * n, n, eps) par for t in 0..nt]
+    rows.flatten()
+
+fn sv_ln_one(xs List[float], a int, n int, eps float) List[float]
+    x := xs[a..a + n]
+    mean := x.sum() / n.to_float()
+    mut ss := 0.0
+    for v in x
+        ss += (v - mean) * (v - mean)
+    k := 1.0 / (ss / n.to_float() + eps).sqrt()
+    [sv_r((v - mean) * k) for v in x]
+
+## `n` rounded up to a multiple of 16.
+pub fn sv_pad16(n int) int
+    (n + 15) / 16 * 16
+
+## Single-precision little-endian bytes of `xs`.
+pub fn sv_f32_bytes(xs List[float]) bytes
+    mut out := List[u8]()
+    out.reserve(4 * xs.len())
+    out.push_f32s_le([x.to_f32() for x in xs])
+    bytes.from_list(out)
+
+## The keys `k` (`nk` tokens of `ns` numbers) by head: `[h][token][dim]` single-precision bytes, `sv_pad16(nk)`
+## tokens a head.
+pub fn sv_keys_h(k List[float], nk int, ns int, nh int) bytes
+    hd := ns / nh
+    heads := [sv_keys_head(k, nk, ns, hd, h) par for h in 0..nh]
+    mut out := List[u8]()
+    out.reserve(4 * sv_pad16(nk) * ns)
+    for kh in heads
+        out.push_f32s_le(kh)
+    bytes.from_list(out)
+
+## Head `h` of the keys, zero rows after `nk` up to `sv_pad16(nk)`.
+fn sv_keys_head(k List[float], nk int, ns int, hd int, h int) List[f32]
+    mut out := List[f32]()
+    out.reserve(sv_pad16(nk) * hd)
+    for t in 0..nk
+        for x in k[t * ns + h * hd..t * ns + h * hd + hd]
+            out.push(x.to_f32())
+    for _i in nk * hd..sv_pad16(nk) * hd
+        out.push(0.0.to_f32())
+    out
+
+## The values `v` (`nk` tokens of `ns` numbers) by head and dimension: `[h][dim][token]` single-precision bytes, each
+## row `sv_pad16(nk)` long (zeros after `nk`).
+pub fn sv_values_t(v List[float], nk int, ns int) bytes
+    cols := [sv_values_col(v, nk, ns, c) par for c in 0..ns]
+    mut out := List[u8]()
+    out.reserve(4 * sv_pad16(nk) * ns)
+    for c in cols
+        out.push_f32s_le(c)
+    bytes.from_list(out)
+
+fn sv_values_col(v List[float], nk int, ns int, c int) List[f32]
+    mut col := List[f32]()
+    col.reserve(sv_pad16(nk))
+    for j in 0..nk
+        col.push(v[j * ns + c].to_f32())
+    for _j in nk..sv_pad16(nk)
+        col.push(0.0.to_f32())
+    col
+
+## Queries a task of `sv_attend` takes.
+SV_ATT_TOKS := 64
+
+## Attention of `nq` queries (`q`, `ns` numbers each, `nh` heads) over `nk` keys (`kb`, as `sv_keys_h` writes them)
+## and values (`vt`, as `sv_values_t` writes them), no mask, scale `1 / sqrt(head size)`: `nq` rows of `ns` numbers.
+pub fn sv_attend(q List[float], nq int, kb bytes, vt bytes, nk int, ns int, nh int) List[float]
+    hd := ns / nh
+    qt := SV_ATT_TOKS
+    nc := (nq + qt - 1) / qt
+    parts := [sv_att_part(q, kb, vt, nk, ns, hd, j / nc, j % nc * qt, nq.min((j % nc + 1) * qt)) par for j in 0..nh * nc]
+    rows := [sv_att_join(parts, t, nc, nh, hd, qt) par for t in 0..nq]
+    rows.flatten()
+
+## Head `h` of queries `a` to `b - 1`: `[t - a][dim]`. The keys past `nk` (zero rows up to `sv_pad16(nk)`) score
+## minus infinity, so they weigh nothing and the weights need no copy before the values.
+fn sv_att_part(q List[float], kb bytes, vt bytes, nk int, ns int, hd int, h int, a int, b int) List[float]
+    mut qh := List[float]()
+    qh.reserve((b - a) * hd)
+    for t in a..b
+        qh.extend(q[t * ns + h * hd..t * ns + h * hd + hd])
+    kp := sv_pad16(nk)
+    mut sc := List[float]()
+    sc.reserve((b - a) * kp)
+    sc.scores32_f32(qh, 0, b - a, kb, 4 * h * hd * kp, 4 * hd, hd, kp, 1.0 / hd.to_float().sqrt())
+    if kp != nk
+        for r in 0..b - a
+            for j in nk..kp
+                sc[r * kp + j] = -1.0 / 0.0
+    sc.softmax_rows(kp)
+    mut o := List[float]()
+    o.reserve((b - a) * hd)
+    o.scores32_f32(sc, 0, b - a, vt, 4 * h * hd * kp, 4 * kp, kp, hd, 1.0)
+    o
+
+fn sv_att_join(parts List[List[float]], t int, nc int, nh int, hd int, qt int) List[float]
+    c := t / qt
+    lt := t - c * qt
+    mut y := List[float]()
+    y.reserve(nh * hd)
+    for h in 0..nh
+        y.extend(parts[h * nc + c][lt * hd..(lt + 1) * hd])
+    y
+
+## Little-endian singles of a raw dump file, widened.
+pub fn sv_read_f32(file str) List[float] ! Fail
+    b := fs.read_bytes(file) else return Fail(msg: "cannot read {file}")
+    b.f32s_le(0, b.len() / 4).map(|v| v.to_float())
+
+## The largest absolute difference of `a` and `b`, and the signal-to-noise ratio of `a` against `b` in dB.
+pub fn sv_compare(a List[float], b List[float]) (float, float)
+    mut mx := 0.0
+    mut sig := 0.0
+    mut err := 0.0
+    for i in 0..a.len().min(b.len())
+        e := a[i] - b[i]
+        mx = mx.max(e.abs())
+        sig += b[i] * b[i]
+        err += e * e
+    snr := if err == 0.0 then 999.0 else 10.0 * (sig / err).log10()
+    (mx, snr)
+
+## Keys `k` and values `v` (`nk` tokens of `ns` numbers) as half-precision blocks of 16 positions for AIL's
+## `attend_f16`: keys position by position (`2 * ns` bytes each), values by feature (16 positions a row of 32 bytes,
+## zeros past `nk`); value `t` is number `voff` on of `v[t * vstride..]`.
+pub fn sv_kv_f16(k List[float], v List[float], nk int, ns int, vstride int, voff int) (List[bytes], List[bytes])
+    nb := (nk + 15) / 16
+    ks := [sv_k_block(k, nk, ns, j) par for j in 0..nb]
+    vs := [sv_v_block(v, nk, ns, j, vstride, voff) par for j in 0..nb]
+    (ks, vs)
+
+fn sv_k_block(k List[float], nk int, ns int, j int) bytes
+    mut out := List[u8]()
+    out.reserve(32 * ns)
+    for t in 16 * j..16 * j + 16
+        for c in 0..ns
+            out.push_f16_le(if t < nk then k[t * ns + c] else 0.0)
+    bytes.from_list(out)
+
+fn sv_v_block(v List[float], nk int, ns int, j int, vstride int, voff int) bytes
+    mut out := List[u8]()
+    out.reserve(32 * ns)
+    for c in 0..ns
+        for t in 16 * j..16 * j + 16
+            out.push_f16_le(if t < nk then v[t * vstride + voff + c] else 0.0)
+    bytes.from_list(out)
+
+## `sv_attend` over the blocks of `sv_kv_f16` with AIL's `attend_f16` (one pass over the keys, no score rows).
+pub fn sv_attend_f16(q List[float], nq int, ks List[bytes], vs List[bytes], nk int, ns int, nh int) List[float]
+    hd := ns / nh
+    qt := SV_ATT_TOKS
+    nc := (nq + qt - 1) / qt
+    parts := [sv_att16_part(q, ks, vs, nk, ns, hd, j / nc, j % nc * qt, nq.min((j % nc + 1) * qt)) par for j in 0..nh * nc]
+    rows := [sv_att_join(parts, t, nc, nh, hd, qt) par for t in 0..nq]
+    rows.flatten()
+
+fn sv_att16_part(q List[float], ks List[bytes], vs List[bytes], nk int, ns int, hd int, h int, a int, b int) List[float]
+    mut qh := List[float]()
+    qh.reserve((b - a) * hd)
+    for t in a..b
+        qh.extend(q[t * ns + h * hd..t * ns + h * hd + hd])
+    mut o := List[float]()
+    o.reserve((b - a) * hd)
+    o.attend_f16(qh, 0, b - a, hd, nk, b - a, 0, ks, 2 * h * hd, 2 * ns, vs, 32 * h * hd, 1.0 / hd.to_float().sqrt(), 0.0, 0.0)
+    o
+
+## Rotary turns applied as queries and keys are read (`SvDit.rope`): per position, a cosine and a signed sine for each
+## number of a head (`cs`, `sn`, `[position][hd]`), and for each number of a row of heads its rotary partner (`rp`).
+## No tables: no turns.
+pub struct SvRope
+    pub cs List[float]
+    pub sn List[float]
+    pub rp List[int]
+    pub hd int
+
+pub fn sv_no_rope() SvRope
+    SvRope(cs: List[float](), sn: List[float](), rp: List[int](), hd: 1)
+
+## Keys and values in single precision for AIL's `attend_f32`, in blocks of 16 positions: position `t` of block `j` holds
+## its `ns` key numbers (`k[t * kstride + koff..]`, turned by `r`) then its `ns` value numbers (`v[t * vstride + voff..]`),
+## little-endian `f32`; positions past `nk` are zeros.
+pub fn sv_kv_f32(k List[float], kstride int, koff int, v List[float], vstride int, voff int, nk int, ns int, r SvRope) List[bytes]
+    [sv_kv32_block(k, kstride, koff, v, vstride, voff, nk, ns, r, j) par for j in 0..(nk + 15) / 16]
+
+fn sv_kv32_block(k List[float], kstride int, koff int, v List[float], vstride int, voff int, nk int, ns int, r SvRope, j int) bytes
+    mut out := List[u8]()
+    out.reserve(128 * ns)
+    for t in 16 * j..16 * j + 16
+        if t < nk
+            kb := t * kstride + koff
+            if r.cs.len() == 0
+                out.push_f32s_le(k[kb..kb + ns].map(|x| x.to_f32()))
+            else
+                out.push_f32s_le(sv_rope_row(k, kb, ns, r, t))
+            out.push_f32s_le(v[t * vstride + voff..t * vstride + voff + ns].map(|x| x.to_f32()))
+        else
+            out.push_f32s_le([0.0.to_f32() for _i in 0..2 * ns])
+    bytes.from_list(out)
+
+## Row `xs[b..b + ns]` (position `t`) turned by `r`, in single precision.
+fn sv_rope_row(xs List[float], b int, ns int, r SvRope, t int) List[f32]
+    hd := r.hd
+    [(xs[b + i] * r.cs[t * hd + i % hd] + xs[b + r.rp[i]] * r.sn[t * hd + i % hd]).to_f32() for i in 0..ns]
+
+## `sv_attend` over the blocks of `sv_kv_f32` with AIL's `attend_f32` (one pass over the keys in single precision,
+## fused products; `nh` heads of `ns / nh`); query `t` is `q[t * qs + qo..]`, turned by `r`.
+pub fn sv_attend_f32(q List[float], qs int, qo int, nq int, kv List[bytes], nk int, ns int, nh int, r SvRope) List[float]
+    hd := ns / nh
+    qt := SV_ATT_TOKS
+    nc := (nq + qt - 1) / qt
+    parts := [sv_att32_part(q, qs, qo, kv, nk, ns, hd, j / nc, j % nc * qt, nq.min((j % nc + 1) * qt), r) par for j in 0..nh * nc]
+    rows := [sv_att_join(parts, t, nc, nh, hd, qt) par for t in 0..nq]
+    rows.flatten()
+
+fn sv_att32_part(q List[float], qs int, qo int, kv List[bytes], nk int, ns int, hd int, h int, a int, b int, r SvRope) List[float]
+    mut qh := List[float]()
+    qh.reserve((b - a) * hd)
+    for t in a..b
+        qb := t * qs + qo
+        if r.cs.len() == 0
+            qh.extend(q[qb + h * hd..qb + h * hd + hd])
+        else
+            qh.extend([q[qb + h * hd + i] * r.cs[t * hd + i] + q[qb + r.rp[h * hd + i]] * r.sn[t * hd + i] for i in 0..hd])
+    mut o := List[float]()
+    o.reserve((b - a) * hd)
+    o.attend_f32(qh, 0, b - a, hd, nk, b - a, 0, kv, 4 * h * hd, 8 * ns, kv, 4 * ns + 4 * h * hd, 8 * ns, 1.0 / hd.to_float().sqrt(), 0.0, 0.0)
+    o
+
+## A convolution's weights `[out][in][tap]` as one matrix per tap: rows `tap * out + o` of `in` numbers (padded to 16),
+## for `sv_convk`.
+pub fn SvWeights.conv_taps(self, name str) SvMat
+    t := w.get(name) else unreachable("no tensor {name}")
+    co := t.shape[0]
+    ci := t.shape[1]
+    kk := t.shape[2]
+    xs := d.f32s_le(t.off, co * ci * kk).map(|v| v.to_float())
+    sv_pack(xs, kk * co, ci, |r, c| ((r % co) * ci + c) * kk + r / co)
+
+## Output tokens a task of `sv_convk` takes (measured: 32 to 512 within noise, 128 best).
+SV_CONVK_TOKS := 128
+
+## `sv_conv1d` with the weights of `SvWeights.conv_taps`: per tap, one product of the weights by the input tokens as
+## they lie (no gathered copy), the taps' results added in order, then the bias; `co` outputs.
+pub fn sv_convk(m SvMat, bias List[float], xs List[float], nt int, ci int, co int, kk int, dil int, pad int) List[float]
+    no := nt + 2 * pad - dil * (kk - 1)
+    tk, nc, step, np := sv_plan(no, co, SV_CONVK_TOKS)
+    parts := [sv_convk_part(m, bias, xs, nt, ci, co, kk, dil, pad, j % nc * tk, no.min((j % nc + 1) * tk), j / nc * step, co.min((j / nc + 1) * step)) par for j in 0..np * nc]
+    sv_join(parts, no, co, tk, nc, step, np)
+
+fn sv_convk_part(m SvMat, bias List[float], xs List[float], nt int, ci int, co int, kk int, dil int, pad int, a int, b int, r0 int, r1 int) List[float]
+    n := r1 - r0
+    mut acc := [0.0 for _i in 0..(b - a) * n]
+    rb := 4 * m.cols
+    for j in 0..kk
+        sh := j * dil - pad
+        t0 := a.max(-sh)
+        t1 := b.min(nt - sh)
+        if t1 > t0
+            mut sc := List[float]()
+            sc.reserve((t1 - t0) * n)
+            sc.scores32_f32(xs, (t0 + sh) * ci, t1 - t0, m.d, m.off + (j * co + r0) * rb, rb, ci, n, 1.0)
+            base := (t0 - a) * n
+            for i in 0..sc.len()
+                acc[base + i] += sc[i]
+    if bias.is_empty()
+        for i in 0..acc.len()
+            acc[i] = sv_r(acc[i])
+    else
+        for t in 0..b - a
+            for r in 0..n
+                acc[t * n + r] = sv_r(acc[t * n + r] + bias[r0 + r])
+    acc

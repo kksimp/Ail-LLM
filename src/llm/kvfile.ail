@@ -51,13 +51,16 @@ pub struct Prefix
 pub fn model_id(dir str, m Model) bytes
     path := weights_path(dir)
     meta := fs.metadata(path) else return hash.sha256_bytes(m.d)
-    h := (sample_hash(m.d) & 0xFFFFFFFFFFFF).to_hex()
+    # The file itself, not `m.d`: a model may run from a converted copy
+    # (`serve` of a Gemma 3 file maps one), whose bytes differ.
+    d := fs.map(path) else return hash.sha256_bytes(m.d)
+    h := (sample_hash(d) & 0xFFFFFFFFFFFF).to_hex()
     name := "id-{meta.size}-{meta.modified_ms}-{h}.bin"
     for cd in cache_dirs()
         got := fs.read_bytes("{cd}/{name}") else continue
         if got.len() == 32
             return got
-    id := hash.sha256_bytes(m.d)
+    id := hash.sha256_bytes(d)
     save_cache(name, id)
     id
 
@@ -190,22 +193,25 @@ pub fn save_prefix(path str, id bytes, ids List[int], c Cache) ! Fail
 fn write_prefix(path str, id bytes, ids List[int], c Cache) ! fs.IoError
     mut w := file.create(path)?
     st := has_state(c)
+    # Layers of different widths (Gemma 4) take format 2: each layer's data
+    # with its length, none for a layer that reads another's cache.
+    v2 := st or not c.ws.is_empty()
     mut head := List[u8]()
-    head.push_bytes(if st then KV_MAGIC2 else KV_MAGIC)
+    head.push_bytes(if v2 then KV_MAGIC2 else KV_MAGIC)
     head.push_u32_le(c.kv.len())
     head.push_u32_le(c.w)
     head.push_u32_le(c.pos)
     flags := (if c.f16 then 1 else 0) + (if c.act8 then 2 else 0) + (if c.act16 then 4 else 0)
-    head.push_u32_le(flags + (if c.i8 then 8 + 16 * c.kv8 else 0) + (if c.q6f then 256 else 0))
+    head.push_u32_le(flags + (if c.i8 then 8 + 16 * c.kv8 else 0) + (if c.q6f then 256 else 0) + (if c.sb then 512 else 0) + (if c.q8f then 1024 else 0))
     head.push_bytes(id)
     for t in ids
         head.push_i32_le(t)
     w.write_bytes(bytes.from_list(head))?
-    for bs in c.kv
-        data := layer_bytes(bs, c.w)
+    for li in 0..c.kv.len()
+        data := layer_bytes(c.kv[li], layer_w(c, li))
         mut sum := List[u8]()
         sum.push_i64_le(hash.hash64(data))
-        if c.i8 or st
+        if c.i8 or v2
             sum.push_i64_le(data.len())
         w.write_bytes(bytes.from_list(sum))?
         w.write_bytes(data)?
@@ -241,6 +247,12 @@ pub fn load_prefix(path str, id bytes, m Model) Prefix ! Fail
     if ((flags & 256) != 0) != m.q6_fast
         how := if (flags & 256) != 0 then "with" else "without"
         return Fail(msg: "{path} was made {how} --q6 fast")
+    if ((flags & 512) != 0) != q6sb_model(m)
+        how := if (flags & 512) != 0 then "with" else "without"
+        return Fail(msg: "{path} was made {how} Q6_K at one activation scale a super-block (AIL_LLM_Q6SB)")
+    if ((flags & 1024) != 0) != q8f_model(m)
+        how := if (flags & 1024) != 0 then "with" else "without"
+        return Fail(msg: "{path} was made {how} the products folded in singles (AIL_LLM_Q8F)")
     i8 := (flags & 8) != 0
     if i8 != m.kv_i8
         how := if i8 then "with" else "without"
@@ -304,16 +316,16 @@ fn load_i8(path str, d bytes, n int, w int, var int, m Model, v2 bool) Prefix ! 
         end := at + 16 + d.i64_le(at + 8)
         if hash.hash64(d[at + 16..end]) != d.i64_le(at)
             return Fail(msg: "{path} is damaged (layer {li})")
-        bs := i8_layer_at(d, at + 16, end, w) else err
+        bs := i8_layer_at(d, at + 16, end, layer_w(c, li)) else err
             return Fail(msg: "{path}: {err.msg} (layer {li})")
         mut got := 0
         for b in bs
-            got += i8_count(b, w)
+            got += i8_count(b, layer_w(c, li))
         if got != n and not (v2 and got == 0)
             return Fail(msg: "{path} is damaged (layer {li})")
         c.kv[li] = bs
         at = end
-    if v2
+    if v2 and (at < d.len() or c.ws.is_empty())
         at = state_at(path, d, at, n, m, mut c)?
     elif has_rwkv(m) or has_state(c)
         return Fail(msg: "{path} holds no recurrent state, which this model needs")
@@ -333,24 +345,25 @@ fn load_v2(path str, d bytes, n int, w int, f16 bool, m Model) Prefix ! Fail
     mut c := new_cache(m)
     mut at := KV_HEAD + 4 * n
     for li in 0..c.kv.len()
+        lw := layer_w(c, li)
         if at + 16 > d.len()
             return Fail(msg: "{path} is cut short or damaged")
         ln := d.i64_le(at + 8)
-        if ln != 0 and ln != 2 * n * w * sz or at + 16 + ln > d.len()
+        if ln != 0 and ln != 2 * n * lw * sz or at + 16 + ln > d.len()
             return Fail(msg: "{path} is cut short or damaged")
         if hash.hash64(d[at + 16..at + 16 + ln]) != d.i64_le(at)
             return Fail(msg: "{path} is damaged (layer {li})")
         ks := at + 16
-        vs := ks + n * w * sz
+        vs := ks + n * lw * sz
         mut p := 0
         while ln > 0 and p < n
             e := (p + KV_BLOCK).min(n)
             if f16
-                c.kv[li].push(f16_block_at(d, ks, vs, p, e, w))
+                c.kv[li].push(f16_block_at(d, ks, vs, p, e, lw))
             else
                 c.kv[li].push(ref KvBlock(
-                    k: [d.f64_le(ks + 8 * i) for i in p * w..e * w],
-                    v: [d.f64_le(vs + 8 * i) for i in p * w..e * w],
+                    k: [d.f64_le(ks + 8 * i) for i in p * lw..e * lw],
+                    v: [d.f64_le(vs + 8 * i) for i in p * lw..e * lw],
                     kh: b"",
                     vh: b"",
                     ki: b"",
@@ -360,7 +373,8 @@ fn load_v2(path str, d bytes, n int, w int, f16 bool, m Model) Prefix ! Fail
                 ))
             p = e
         at += 16 + ln
-    at = state_at(path, d, at, n, m, mut c)?
+    if at < d.len() or c.ws.is_empty()
+        at = state_at(path, d, at, n, m, mut c)?
     if at != d.len()
         return Fail(msg: "{path} is cut short or damaged")
     c.pos = n
