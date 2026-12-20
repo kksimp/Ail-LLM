@@ -216,19 +216,34 @@ pub fn dm_load(file bytes) Demucs ! Fail
 ## The residual branches of a layer on `x`, `h` lines of `w` positions of `c`
 ## channels; each branch's group norms are over one line (a frequency row).
 fn dm_dconv_run(mut y List[float], h int, w int, c int, ls List[DmDLayer])
+    mut t := time.mono_ns()
     for l in ls
         hid := l.conv1.w.rows
         mut a, _, _ := dm_conv(y, h, w, c, l.conv1)
+        dm_p2("dconv.conv1 {h}x{w} {c}->{hid}", mut t)
         dm_group_norm(mut a, h, w, hid, l.g1, l.b1, 0.00001, true)
+        dm_p2("dconv.gn", mut t)
         dm_small_glu_res(mut y, a, h, w, hid, l.w2, l.w2f, l.g2, l.b2, l.scale, c)
+        dm_p2("dconv.glures", mut t)
+
+fn dm_p2(what str, mut t int)
+    if env.get("DM_PROF") != none
+        n := time.mono_ns()
+        print("P2 {what}: {(n - t) / 1000} us")
+        t = time.mono_ns()
 
 ## An encoder layer on `h` by `w` positions of `c` channels: the strided
 ## convolution, GELU, the residual branches, the 1x1 rewrite and GLU.
 fn dm_enc_run(x List[float], h int, w int, c int, e DmEnc)(List[float], int, int)
+    mut t := time.mono_ns()
     mut y, ho, wo := dm_conv_act(x, h, w, c, e.conv, Gelu)
     co := e.conv.w.rows
+    dm_p2("enc.conv {h}x{w} {c}->{co}", mut t)
     dm_dconv_run(mut y, ho, wo, co, e.dconv)
-    (dm_lin_act(y, ho * wo, e.rewrite, Glu), ho, wo)
+    t = time.mono_ns()
+    o := dm_lin_act(y, ho * wo, e.rewrite, Glu)
+    dm_p2("enc.rewrite", mut t)
+    (o, ho, wo)
 
 ## A decoder layer: `x + skip`, the rewrite (3x3 or 3) and GLU, the residual
 ## branches, then the transposed convolution along the first axis (`freq`) or
@@ -243,41 +258,56 @@ fn dm_dec_run(
     freq bool,
     out_len int,
 )(List[float], int, int)
+    mut t := time.mono_ns()
     dm_add(mut x, skip)
+    dm_p2("dec.add", mut t)
     mut y, _, _ := dm_conv_act(x, h, w, c, dd.rewrite, Glu)
+    dm_p2("dec.rewrite {h}x{w} {c}", mut t)
     dm_dconv_run(mut y, h, w, c, dd.dconv)
-    z := dm_lin_parts(y, h * w, dd.convtr, Plain)
+    t = time.mono_ns()
     co := dd.cout
     if freq
-        o := dm_convtr_join(z, h, w, co, 4 * h, dd.bias, not dd.last)
+        o := dm_convtr(y, h, w, c, dd.convtr, co, 4 * h, dd.bias, not dd.last)
+        dm_p2("dec.convtr", mut t)
         return (o, 4 * h, w)
-    o := dm_convtr_join(z, w, 1, co, out_len, dd.bias, not dd.last)
+    o := dm_convtr(y, w, 1, c, dd.convtr, co, out_len, dd.bias, not dd.last)
+    dm_p2("dec.convtr", mut t)
     (o, 1, out_len)
 
-## The transposed convolution (kernel 8, stride 4, cut 2 on the left) from its
-## products `z`: `n` input steps along the axis of `lines` lines each, rows
-## (k, out channel); output step `o` adds input `i` with `4 i + k = o + 2`.
-fn dm_convtr_join(
-    z DmParts,
+## The transposed convolution (kernel 8, stride 4, cut 2 on the left) of `y`:
+## `n` input steps along the axis of `lines` positions of `c` numbers each; `w`
+## has rows (k, out channel). Output step `o` adds input `i` with `4 i + k = o + 2`,
+## so step `i0` of the input gives output steps `4 i0 - 2 .. 4 i0 + 2` from its
+## own products (k 0-3) and those of step `i0 - 1` (k 4-7). Each task walks its
+## steps in order, keeping only the previous step's products: the whole
+## product (8 times the output) is never held at once.
+fn dm_convtr(
+    y List[float],
     n int,
     lines int,
+    c int,
+    w DmW,
     co int,
     out_n int,
     bias List[float],
     gelu bool,
 ) List[float]
-    ch := (out_n + task.threads().max(1) - 1) / task.threads().max(1)
-    step := ch.max(1)
+    # Output step o comes from i0 = (o + 2) / 4: steps 0..ni of i0.
+    ni := (out_n + 1) / 4 + 1
+    nt := task.threads().max(1).min(ni)
+    per := (ni + nt - 1) / nt
     parts := [
-        dm_convtr_part(z, n, lines, co, out_n, bias, gelu, i * step, out_n.min((i + 1) * step)) par
-        for i in 0..(out_n + step - 1) / step
+        dm_convtr_range(y, n, lines, c, w, co, out_n, bias, gelu, (t * per).min(ni), ((t + 1) * per).min(ni)) par
+        for t in 0..nt
     ]
     parts.flatten()
 
-fn dm_convtr_part(
-    z DmParts,
+fn dm_convtr_range(
+    y List[float],
     n int,
     lines int,
+    c int,
+    w DmW,
     co int,
     out_n int,
     bias List[float],
@@ -285,19 +315,56 @@ fn dm_convtr_part(
     a int,
     b int,
 ) List[float]
+    r := w.rows
     mut out := List[float]()
-    out.reserve((b - a) * lines * co)
-    for o in a..b
-        k0 := (o + 2) % 4
-        i0 := (o + 2 - k0) / 4
-        for l in 0..lines
-            for c in 0..co
-                mut v := bias[c]
-                if i0 < n
-                    v += z.at(i0 * lines + l, k0 * co + c)
-                if i0 >= 1 and i0 - 1 < n
-                    v += z.at((i0 - 1) * lines + l, (k0 + 4) * co + c)
-                out.push(if gelu then 0.5 * v * (1.0 + (v * 0.7071067811865476).erf()) else v)
+    out.reserve(4 * (b - a) * lines * co)
+    # Steps a block at a time (at least DM_POS positions), the previous step's
+    # products kept in `prev`.
+    bs := (DM_POS / lines).max(1)
+    mut prev := [0.0]
+    prev.clear()
+    if a >= 1 and a - 1 < n
+        dm_mm(mut prev, y, (a - 1) * lines * c, lines, w)
+    mut cur := [0.0]
+    mut s := a
+    while s < b
+        e := b.min(s + bs)
+        cur.clear()
+        ce := e.min(n)
+        mut p := s
+        while p < ce
+            pe := ce.min(p + (DM_POS / lines).max(1))
+            dm_mm(mut cur, y, p * lines * c, (pe - p) * lines, w)
+            p = pe
+        for i0 in s..e
+            for k0 in 0..4
+                o := 4 * i0 + k0 - 2
+                if o >= 0 and o < out_n
+                    for l in 0..lines
+                        at := out.len()
+                        out.extend(bias)
+                        if i0 < n
+                            cb := ((i0 - s) * lines + l) * r + k0 * co
+                            for ch in 0..co
+                                out[at + ch] = out[at + ch] + cur[cb + ch]
+                        if i0 >= 1 and i0 - 1 < n
+                            if i0 == s
+                                pb := l * r + (k0 + 4) * co
+                                for ch in 0..co
+                                    out[at + ch] = out[at + ch] + prev[pb + ch]
+                            else
+                                cb := ((i0 - 1 - s) * lines + l) * r + (k0 + 4) * co
+                                for ch in 0..co
+                                    out[at + ch] = out[at + ch] + cur[cb + ch]
+        # The last step's products become `prev`.
+        if e - 1 < n and e > s
+            prev.clear()
+            base := (e - 1 - s) * lines * r
+            for q in 0..lines * r
+                prev.push(cur[base + q])
+        s = e
+    if gelu
+        dm_gelu_pass(mut out, 0, out.len())
     out
 
 ## The STFT the model takes of a segment's channel `x` (`DM_SEG` samples): 336
@@ -421,84 +488,76 @@ fn dm_pos1d(c int, n int) List[float]
 
 ## Multi-head attention (8 heads) of the `nq` tokens `qx` over the `nk`
 ## tokens `kx` (both already normed), through the layer's projections.
+## Keys and values go to `attend_f32` (AIL type.bytes.65) as blocks of 16
+## positions of little-endian `f32` (all heads of a position together), read
+## in place; the softmax runs inside the kernel, block by block.
 fn dm_attn(qx List[float], nq int, kx List[float], nk int, l DmTLayer) List[float]
     c := l.q.rows
     heads := 8
     hd := c / heads
-    q := dm_lin(qx, nq, l.q)
+    q := dm_lin_parts(qx, nq, l.q, Plain)
     kp := dm_lin_parts(kx, nk, l.k, Plain)
     vp := dm_lin_parts(kx, nk, l.v, Plain)
-    # The keys as little-endian `f32` (position by position) and each head's
-    # values transposed (a row of `nk` numbers per dimension), built in parallel.
-    kparts := [dm_push_f32(List[u8](), pp) par for pp in kp.parts]
-    mut kb := List[u8]()
-    kb.reserve(4 * nk * c)
-    for pp in kparts
-        kb.extend(pp)
-    kbytes := bytes.from_list(kb)
-    vts := [dm_vt(vp, nk, hh * hd, hd) par for hh in 0..heads]
-    nt := dm_tasks(nq)
-    per := (nq + nt - 1) / nt
+    nb := (nk + 15) / 16
+    ks := [dm_block16(kp, nk, c, j) par for j in 0..nb]
+    vs := [dm_block16(vp, nk, c, j) par for j in 0..nb]
+    # Tasks over (head, query range) pairs, each its own output list.
+    nr := (task.threads().max(1) * 2 + heads - 1) / heads
+    per := (nq + nr - 1) / nr
     parts := [
-        dm_attn_range(q, kbytes, vts, nk, c, hd, (i * per).min(nq), ((i + 1) * per).min(nq)) par
-        for i in 0..nt
+        dm_attn_head(q, ks, vs, nk, c, hd, i / nr, ((i % nr) * per).min(nq), ((i % nr + 1) * per).min(nq)) par
+        for i in 0..heads * nr
     ]
-    o := DmParts(parts: parts, per: per, width: c).flat()
+    mut o := List[float]()
+    o.reserve(nq * c)
+    for t in 0..nq
+        r := t / per
+        for hh in 0..heads
+            pt := parts[hh * nr + r]
+            at := (t - r * per) * hd
+            o.extend(pt[at..at + hd])
     dm_lin(o, nq, l.out)
 
-## Head columns `h0..h0 + hd` of the values `v` transposed (a row of `nk`
-## numbers per dimension), as little-endian `f32`.
-fn dm_vt(v DmParts, nk int, h0 int, hd int) bytes
+## Block `j` of 16 positions of the parts `x` (`c` numbers a position) as
+## little-endian `f32`; positions past `n` are zeros (no row reaches them).
+fn dm_block16(x DmParts, n int, c int, j int) bytes
     mut o := List[u8]()
-    o.reserve(4 * hd * nk)
-    for e in 0..hd
-        for t in 0..nk
-            o.push_f32_le(v.at(t, h0 + e))
+    o.reserve(64 * c)
+    for t in 16 * j..16 * j + 16
+        if t < n
+            pi := t / x.per
+            at := (t % x.per) * c
+            pp := x.parts[pi]
+            for i in at..at + c
+                o.push_f32_le(pp[i])
+        else
+            for _ in 0..c
+                o.push_f32_le(0.0)
     bytes.from_list(o)
 
-## The attention outputs of queries `a..b` (all heads, `c` numbers a query),
-## `DM_POS` queries at a time, the buffers reused.
-fn dm_attn_range(
-    q List[float],
-    kb bytes,
-    vts List[bytes],
+## Head `hh`'s attention outputs of queries `a..b` (`hd` numbers each).
+fn dm_attn_head(
+    q DmParts,
+    ks List[bytes],
+    vs List[bytes],
     nk int,
     c int,
     hd int,
+    hh int,
     a int,
     b int,
 ) List[float]
-    heads := c / hd
-    mut out := List[float]()
-    out.reserve((b - a) * c)
     mut qh := List[float]()
-    mut sc := List[float]()
-    mut os := [List[float]() for _ in 0..heads]
-    scale := 1.0 / hd.to_float().sqrt()
-    mut t0 := a
-    while t0 < b
-        e := b.min(t0 + DM_POS)
-        for hh in 0..heads
-            qh.clear()
-            for t in t0..e
-                for i in 0..hd
-                    qh.push(q[t * c + hh * hd + i])
-            sc.clear()
-            sc.scores32_f32(qh, 0, e - t0, kb, 4 * hh * hd, 4 * c, hd, nk, scale)
-            sc.softmax_rows(nk)
-            # Weights below the smallest normal `f32` are zeros: as subnormals
-            # they would slow the product 4-8x on x86 (assists) and change no sum.
-            for i in 0..sc.len()
-                if sc[i] < 0.00000000000000000000000000000000000001
-                    sc[i] = 0.0
-            os[hh].clear()
-            os[hh].scores32_f32(sc, 0, e - t0, vts[hh], 0, 4 * nk, nk, hd, 1.0)
-        for t in 0..e - t0
-            for hh in 0..heads
-                for i in 0..hd
-                    out.push(os[hh][t * hd + i])
-        t0 = e
-    out
+    qh.reserve((b - a) * hd)
+    for t in a..b
+        pp := q.parts[t / q.per]
+        at := (t % q.per) * c + hh * hd
+        qh.extend(pp[at..at + hd])
+    mut o := List[float]()
+    if b > a
+        scale := 1.0 / hd.to_float().sqrt()
+        o.attend_f32(qh, 0, b - a, hd, nk, 1 << 40, 0, ks, 4 * hh * hd, 4 * c, vs, 4 * hh * hd, 4 * c, scale, 0.0, 0.0)
+    o
 
 ## A transformer layer on `x` (`n` tokens), in place; a cross layer attends
 ## to `kv` (`nk` tokens) instead of itself (`kv` is unused in a self layer).
@@ -521,29 +580,12 @@ pub fn dm_forward(m Demucs, p DmFft, win List[float], mix List[List[float]]) Lis
     prof := env.get("DM_PROF") != none
     mut tp := time.mono_ns()
     n := mix[0].len()
-    s0 := dm_stft(p, win, mix[0])
-    s1 := dm_stft(p, win, mix[1])
     le := (n + DM_HOP - 1) / DM_HOP
     nb := DM_NFFT / 2
-    # Spectrogram input [F][T][4]: channel 0 re, 0 im, 1 re, 1 im.
-    mut xs := List[float]()
-    xs.reserve(nb * le * 4)
-    for i in 0..nb * le
-        xs.push(s0.0[i])
-        xs.push(s0.1[i])
-        xs.push(s1.0[i])
-        xs.push(s1.1[i])
-    mean, std := dm_mean_std(xs)
-    mut x := [(v - mean) / (0.00001 + std) for v in xs]
+    # The inputs are built in their own functions, so their temporaries die there.
+    mut x, mean, std := dm_spec_in(p, win, mix)
     dm_dump("in", x)
-    # Waveform input [T][2].
-    mut xw := List[float]()
-    xw.reserve(2 * n)
-    for i in 0..n
-        xw.push(mix[0][i])
-        xw.push(mix[1][i])
-    meant, stdt := dm_mean_std(xw)
-    mut xt := [(v - meant) / (0.00001 + stdt) for v in xw]
+    mut xt, meant, stdt := dm_wave_in(mix)
     if prof
         io.eprint("stft+norm: {(time.mono_ns() - tp) / 1000000} ms")
         tp = time.mono_ns()
@@ -642,6 +684,38 @@ pub fn dm_forward(m Demucs, p DmFft, win List[float], mix List[List[float]]) Lis
     if prof
         io.eprint("istft: {(time.mono_ns() - tp) / 1000000} ms")
     out
+
+## The spectrogram input [F][T][4] (channel 0 re, 0 im, 1 re, 1 im),
+## normalized, with its mean and deviation.
+fn dm_spec_in(p DmFft, win List[float], mix List[List[float]])(List[float], float, float)
+    s0 := dm_stft(p, win, mix[0])
+    s1 := dm_stft(p, win, mix[1])
+    nb := DM_NFFT / 2
+    le := (mix[0].len() + DM_HOP - 1) / DM_HOP
+    mut xs := List[float]()
+    xs.reserve(nb * le * 4)
+    for i in 0..nb * le
+        xs.push(s0.0[i])
+        xs.push(s0.1[i])
+        xs.push(s1.0[i])
+        xs.push(s1.1[i])
+    mean, std := dm_mean_std(xs)
+    for i in 0..xs.len()
+        xs[i] = (xs[i] - mean) / (0.00001 + std)
+    (xs, mean, std)
+
+## The waveform input [T][2], normalized, with its mean and deviation.
+fn dm_wave_in(mix List[List[float]])(List[float], float, float)
+    n := mix[0].len()
+    mut xw := List[float]()
+    xw.reserve(2 * n)
+    for i in 0..n
+        xw.push(mix[0][i])
+        xw.push(mix[1][i])
+    meant, stdt := dm_mean_std(xw)
+    for i in 0..xw.len()
+        xw[i] = (xw[i] - meant) / (0.00001 + stdt)
+    (xw, meant, stdt)
 
 ## Output `k` (source `k / 2`, channel `k % 2`) of a segment: the inverse of
 ## the frequency branch's spectrogram plus the time branch, both denormalized.
@@ -831,7 +905,7 @@ pub struct DmOpts
 
 ## The four stems of `mix` (2 channels at 44.1 kHz), each 2 channels: the
 ## shift and segment scheme of the reference `apply_model`.
-pub fn dm_separate(m Demucs, mix List[List[float]], o DmOpts) List[List[float]]
+pub fn dm_separate(m Demucs, mix List[List[float]], o DmOpts) List[List[f32]]
     p := dm_fft_plan(DM_NFFT)
     win := [
         0.5 - 0.5 * (2.0 * float.PI * i.to_float() / DM_NFFT.to_float()).cos()
@@ -841,8 +915,9 @@ pub fn dm_separate(m Demucs, mix List[List[float]], o DmOpts) List[List[float]]
     max_shift := DM_RATE / 2
     mut rng := dm_rng(o.seed)
     # Every segment adds its weighted share straight into `out`: no whole-song
-    # copy of the padded mix, no per-shift buffers.
-    mut out := [[0.0 for _ in 0..length] for _ in 0..8]
+    # copy of the padded mix, no per-shift buffers. The stems are singles, as the
+    # reference separators keep them.
+    mut out := [[(0.0).to_f32() for _ in 0..length] for _ in 0..8]
     shifts := o.shifts.max(1)
     for _ in 0..shifts
         # The mix with `max_shift` zeros on each side; the shifted view starts at
@@ -854,7 +929,7 @@ pub fn dm_separate(m Demucs, mix List[List[float]], o DmOpts) List[List[float]]
         k := 1.0 / shifts.to_float()
         for ch in 0..8
             par for i in 0..length
-                out[ch][i] = out[ch][i] * k
+                out[ch][i] = (out[ch][i].to_float() * k).to_f32()
     out
 
 ## The segments of the view `mix[off..off + sl]` (zeros outside the mix),
@@ -864,7 +939,7 @@ fn dm_split(
     p DmFft,
     win List[float],
     mix List[List[float]],
-    mut out List[List[float]],
+    mut out List[List[f32]],
     off int,
     sl int,
     skip int,
@@ -877,17 +952,9 @@ fn dm_split(
         (if i < half then (i + 1).to_float() else (seg - i).to_float()) / half.to_float()
         for i in 0..seg
     ]
-    # The weights' sum at each view sample, known before any segment runs.
-    mut sum := [0.0 for _ in 0..sl]
-    mut so := 0
-    while so < sl
-        clen := seg.min(sl - so)
-        for i in 0..clen
-            sum[so + i] = sum[so + i] + weight[i]
-        so += stride
     total := mix[0].len()
     length := out[0].len()
-    so = 0
+    mut so := 0
     while so < sl
         clen := seg.min(sl - so)
         delta := seg - clen
@@ -902,11 +969,34 @@ fn dm_split(
             io.eprint("segment at {so}: {(time.mono_ns() - t0) / 1000000} ms")
         lo := (skip - so).max(0)
         hi := clen.min(length + skip - so)
-        for k in 0..8
-            par for i in lo..hi
-                v := so + i
-                out[k][v - skip] = out[k][v - skip] + weight[i] * y[k][delta / 2 + i] / sum[v]
+        par for i in lo..hi
+            v := so + i
+            sum := dm_wsum(weight, v, sl, stride)
+            for k in 0..8
+                out[k][v - skip] = (out[k][v - skip].to_float() + weight[i] * y[k][delta / 2 + i] / sum).to_f32()
         so += stride
+
+## The cross-fade weights' sum at view sample `v`: those of the segments (every
+## `stride` samples, the last cut at the view's end `sl`) that cover it, in order.
+fn dm_wsum(weight List[float], v int, sl int, stride int) float
+    seg := weight.len()
+    mut sum := 0.0
+    mut k := if v >= seg then (v - seg) / stride else 0
+    while k * stride <= v
+        so := k * stride
+        if v < so + seg.min(sl - so)
+            sum += weight[v - so]
+        k += 1
+    sum
+
+## The two channels of the WAV file at `path` at 44.1 kHz: another rate is
+## resampled (the stems stay at 44.1 kHz), mono is taken twice. The file's
+## bytes and decoded channels die here.
+fn dm_input(path str) List[List[float]] ! Fail
+    wb := fs.read_bytes(path) else return Fail(msg: "cannot read {path}")
+    au := dm_read_wav(wb)?
+    ch2 := if au.chans.len() == 1 then [au.chans[0], au.chans[0]] else au.chans[0..2]
+    if au.rate == DM_RATE then ch2 else [dm_resample(c, au.rate, DM_RATE) for c in ch2]
 
 ## `ail-llm demucs MODEL.safetensors IN.wav [-o DIR] [--f32] [--raw FILE]
 ## [--shifts N] [--seed S] [--overlap F] [--verbose]`: writes DIR/STEM.wav.
@@ -946,11 +1036,11 @@ pub fn demucs_run(args List[str]) List[str] ! Fail
     t0 := time.mono_ns()
     d := fs.map(args[1]) else return Fail(msg: "cannot map {args[1]}")
     m := dm_load(d)?
-    wb := fs.read_bytes(args[2]) else return Fail(msg: "cannot read {args[2]}")
-    au := dm_read_wav(wb)?
-    ch2 := if au.chans.len() == 1 then [au.chans[0], au.chans[0]] else au.chans[0..2]
-    # Another rate is resampled to the model's 44.1 kHz; the stems stay at 44.1 kHz.
-    mix := if au.rate == DM_RATE then ch2 else [dm_resample(c, au.rate, DM_RATE) for c in ch2]
+    # The MLX file was copied into the PyTorch form: its mapping is not read again.
+    if dm_st_header(d)?.get("model_0.encoder.0.conv.conv.weight") != none
+        fs.unmap(d)
+    mix := dm_input(args[2])?
+    secs := mix[0].len().to_float() / DM_RATE.to_float()
     t1 := time.mono_ns()
     stems := dm_separate(m, mix, o)
     t2 := time.mono_ns()
@@ -958,7 +1048,9 @@ pub fn demucs_run(args List[str]) List[str] ! Fail
     if raw != ""
         mut rb := List[u8]()
         for ch in stems
-            rb = dm_push_f32(rb, ch)
+            rb.reserve(4 * ch.len())
+            for v in ch
+                rb.push_f32_le(v.to_float())
         fs.write_bytes(raw, bytes.from_list(rb)) else return Fail(msg: "cannot write {raw}")
     mut lines := List[str]()
     for s in 0..4
@@ -966,16 +1058,15 @@ pub fn demucs_run(args List[str]) List[str] ! Fail
         b := stems[2 * s + 1]
         mut peak := 0.0
         for v in a
-            peak = peak.max(v.abs())
+            peak = peak.max(v.to_float().abs())
         for v in b
-            peak = peak.max(v.abs())
+            peak = peak.max(v.to_float().abs())
         # The reference's "rescale": divide by max(1.01 * peak, 1).
         k := 1.0 / (1.01 * peak).max(1.0)
         path := "{dir}/{DM_SOURCES[s]}.wav"
-        au2 := DmAudio(rate: DM_RATE, chans: [a.map(|v| v * k), b.map(|v| v * k)])
+        au2 := DmAudio(rate: DM_RATE, chans: [[v.to_float() * k for v in a], [v.to_float() * k for v in b]])
         fs.write_bytes(path, dm_wav_bytes(au2, f32)) else return Fail(msg: "cannot write {path}")
         lines.push(path)
-    secs := mix[0].len().to_float() / DM_RATE.to_float()
     lines.push("demucs: {secs:.1} s of audio in {(t2 - t1).to_float() / 1000000000.0:.2} s (load {(t1 - t0) / 1000000} ms), {task.threads()} threads")
     lines
 

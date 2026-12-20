@@ -379,6 +379,9 @@ Generation ends at an end-of-sequence id (`config.json` and `generation_config.j
 `-n` tokens, or at a stop rule; the text that fires a rule is not output.
 `AIL_LLM_IGNORE_EOS=1` (for timing) drops the end-of-sequence ids, so a run decodes all `-n`
 tokens.
+A model with learned positions (GPT-2's `position_embd`, 1024 rows) takes no prompt longer than
+its table: the run (and a `serve` request) is refused with an error. Output stops where the table ends,
+and the run says how far it cut `-n`.
 `--stop STR` (repeatable) stops before `STR`; `--stop-line` at the first newline after
 non-whitespace output; `--stop-block` before the first line indented less than the first
 generated line (the end of an AIL or Python block). Output is streamed as soon as no rule
@@ -904,6 +907,25 @@ group scales joined in integers, one fold a super-block in double, no correction
 `tools/modecheck.py` prompts goes from 0.0010 (max 0.0018) to 0.0126 (max 0.0356); all 12
 outputs stay identical for 8 tokens.
 
+Q8_0, Q4_0, Q5_0, MXFP4, IQ4_NL, Q4_K, Q5_K and Q6_K products (dense and experts) fold in
+single precision in this mode, as llama.cpp's CPU products do: AIL's `rows_q8_0_s` and its kin
+(type.bytes.98) add `acc = fma(d, fma(sx, v, cx), acc)` a block (Q6_K a group of 16), Q4_K
+and Q5_K `acc = fma(sx, fma(d, f32(sumi), -f32(dmin * summs)), acc)` a super-block, each
+rounded once to `f32`, the integer sums unchanged (Q6_K at one scale a super-block and
+`--q6 fast` keep their own kernels). Qwen2.5 0.5B Q4_K_M, 144 tokens: 130 → 152 tok/s on 1
+thread, 413 → 460 on 4 (llama.cpp 81 and 303); mean KL to the exact mode 0.0046 → 0.0026. A token alone, in a block and on every machine still gives the
+same bits. `AIL_LLM_Q8F=0` keeps the fold in doubles (the numbers before 2026-12-18); a prefix
+file records which. Cloud x86-64, prompt of 72 tokens, double fold to single fold: Qwen2.5
+0.5B Q8_0 110 → 134 tok/s on 1 thread and 317 → 345 on 4 (llama.cpp `--repack 0`: 92 and
+328); its Q5_0 file 101 → 121 and 320 → 366 (llama.cpp 69 and 257). The logits stay as close
+to the default mode's (mean distance 0.0496 → 0.0471 on the Q8_0 file).
+
+Models with large activation outliers drift further from the exact mode on K-quant files; most
+of it comes from rounding the inputs to 8 bits, not from the fold. GPT-2 124M, KL of `--act 8` to the
+exact mode after six prompts (top-1 the same on all six; 2026-12-19, cloud x86-64): Q8_0 0.027 with
+the double fold, 0.029 with the single fold, 0.028 with GELU in `f32` too (`AIL_LLM_ACT32`);
+Q4_K_M 0.264, 0.282 and 0.293.
+
 ## 16-bit activations, an opt-in mode (`--act 16`)
 
 `--act 16` rounds each group of 64 inputs of a 4-bit layer to a 16-bit integer by its
@@ -1046,6 +1068,11 @@ attends to up to 2,048 positions and in single precision past that (`AIL_LLM_CPU
 the line, 0 keeps every query exact). Each token's mode follows its own position, so a token gets the
 same bits alone, in a draft pass, in a prompt block or after a prefix file.
 `AIL_LLM_CPU_ATT=f32` picks single precision and `AIL_LLM_CPU_ATT=exact` the exact path everywhere, in either mode.
+`AIL_LLM_KV_T=1` (experimental, off by default) keeps a single-precision half cache in the layout of AIL's
+`attend_f16_t` (type.bytes.99): keys by feature, values by position, so no call transposes keys. The bits
+are the same, and so are the prefix files. It needs single precision with no window chunks, ALiBi, sinks,
+8-bit cache or GPU forms, and it turns the chunked split of long attention (`AIL_LLM_ATT_SPLIT`) off.
+Measured on cloud x86-64 it is level with the default (Qwen2.5 3B, 18,149 tokens, 4 threads).
 Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
@@ -1611,6 +1638,12 @@ bytes; 64 tokens for rows of 1,280, 16 for the MLP's second product), so they st
 512 KiB second-level cache: on a 5900X the 180 s recording went from 72.0 to 65.8 s
 (second MLP product 1.9-2.2 to 1.1-1.3 s a window), level on a 2 MiB-cache Xeon.
 `AIL_LLM_WHISPER_TOKS` sets the count outright.
+The encoder keeps each token's numbers in a list of its own, so the bias, GELU, residual
+add, layer norm and attention join after each product run in the parallel tasks, a token
+at a time, rather than as copies of all 1,500 tokens on one thread (the same numbers;
+`AIL_LLM_WHISPER_FLAT=1` keeps the earlier form). A decode pass of a few tokens splits each
+product's rows evenly over the threads, two parts a thread (`AIL_LLM_WHISPER_DPARTS` a
+thread), and runs the self-attention's heads as tasks of their own over the cache as it is.
 
 ## Drafts
 
@@ -2234,9 +2267,11 @@ double, about 40% of a transformer layer): with AIL's single-precision attention
 (`attend_f32`, pending in AIL) the same song takes 13.7-14.1 s.
 On the 3 min song: ail-llm 141 s, PyTorch AVX2 only 81 s, as is 64 s.
 On the PC (Ryzen 9 5900X, WSL2) at 12 threads: 20 s in 8.9 s against PyTorch's 5.9 s, the 3 min
-song in 67 s against 40 s. Each segment adds its weighted share straight into the stems, so only
-the stems and one segment's lists are alive: the 3 min song peaks at 2.2 GB (it was 3.0 GB on
-4 cloud cores; PyTorch 2.2 GB on the PC). GELU and the gates' sigmoids run as plain passes the
+song in 67 s against 40 s. Each segment adds its weighted share straight into the stems (kept
+in single precision, as the reference keeps them), the transposed convolutions walk their input
+step by step instead of holding the whole product, the MLX file's mapping is released once it is
+converted and the input file's bytes die after decoding: on 4 cloud cores the 3 min song peaks at
+1.39 GB with PyTorch's file (it was 3.0 GB, then 2.2 GB) and the 20 s song at 0.93 GB (1.31 GB). GELU and the gates' sigmoids run as plain passes the
 compiler vectorizes. About a third of the CPU time is the product kernel itself; attention's
 `softmax_rows` and its narrow (64-number) products are the largest part left.
 
@@ -2257,15 +2292,16 @@ feed-forward), a final norm, and a mask per band that multiplies the input spect
 The audio is processed as the engine does (`neural_dereverb`): each channel padded by 4.35 s
 (reflect), cut into 8.7 s pieces every 4.35 s, the pieces cross-faded over 0.87 s and
 averaged. The input must be 44.1 kHz (the model's rate); the output is a 32-bit float WAV.
-`AIL_DR_PROF=1` times each stage of a piece; `AIL_DR_ATT=f32` runs attention in single
-precision throughout (the default keeps keys and values in halves, `attend_f16`).
+`AIL_DR_PROF=1` times each stage of a piece. Attention runs in single precision throughout
+(`attend_f32`, keys and values read in place): each sequence's rotary queries, keys and values
+are gathered once for its 8 heads.
 
-Against onnxruntime on the same spectrum a piece's network output is at 60 dB SNR (112 dB
-with `AIL_DR_ATT=f32`). End to end against the engine (onnxruntime, NumPy STFT) on a 14.8 s
-reverberant voice, 29 dB SNR, max error 0.0033: onnxruntime itself moves by 26 dB when its
-input STFT changes by one rounding, so this is the model's sensitivity, not a mismatch.
-Speed on 4 x86-64 cores (AVX-512): 14.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in
-dense products and single-precision attention, AIL kernels in progress.
+Against onnxruntime on the same spectrum a piece's network output is at 113 dB SNR. End to
+end against the engine (onnxruntime, NumPy STFT) on a 14.8 s reverberant voice, 29 dB SNR,
+max error 0.0033: onnxruntime itself moves by 26 dB when its input STFT changes by one
+rounding, so this is the model's sensitivity, not a mismatch. Speed on 4 x86-64 cores
+(AVX-512): 10.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in the dense products (about
+half the time) and the attention kernel at 16 numbers a head.
 
 
 ## Voice conversion (`seedvc`)
@@ -2312,27 +2348,33 @@ Against PyTorch `float32` on the CPU (10 s source, 10 s reference) with the same
 | speaker vector | 106 dB | 1.1e-5 |
 | pitch (same voiced frames) | 136-138 dB | 2.2e-4 Hz |
 | length regulator | 132 dB | 2.1e-7 |
-| one estimator pass | 126 dB | 1.3e-4 |
-| 30 diffusion steps (mels) | 91 dB (half-precision attention) | 1.1e-2 |
+| one estimator pass (first velocity) | 123 dB | 2.4e-4 |
+| 30 diffusion steps (mels) | 127 dB | 1.2e-4 |
 | vocoder (waveform) | 97 dB | 3.1e-4 |
 
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
-a reference's raw `f32` dumps. The diffusion transformer's attention runs with half-precision
-keys and values (AIL's `attend_f16`, about half the attention time; the engine itself runs the
-converter in half precision on the GPU); `SV_ATT=f32` keeps them in single precision (one
-estimator pass 126 dB instead of 88 dB). `SV_ATT=f16` also runs the content encoder's attention
-in half precision (67-72 dB instead of 111-114 dB, about 2 s less). `SV_PROF=1` times the vocoder's parts and the estimator's parts each step;
+a reference's raw `f32` dumps. Attention (diffusion transformer and content encoder) runs
+AIL's `attend_f32`: single-precision keys and values in one pass, as fast as half precision.
+`SV_ATT=f16` runs it with half-precision keys and values (AIL's `attend_f16`; 30 steps 91 dB,
+content 67-72 dB); `SV_ATT=f32` keeps whole score rows (the old path, slower). The default
+path turns queries and keys as it gathers them (no turned copies; rotary turns plus attention
+79 to 69 ms a layer at 1,722 tokens). `SV_PROF=1` times the vocoder's parts, the estimator's parts each step and the pitch tracker's
+levels;
 `seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
 
 Speed on 4 x86-64 cores (cloud, 2026-12-19), 10 s source and 10 s reference:
 
-| stage | ail-llm | before (PR 473) | PyTorch AVX2 only | PyTorch as is (AVX-512) |
+| stage | ail-llm | before (PR 481) | PyTorch AVX2 only | PyTorch as is (AVX-512) |
 |---|---|---|---|---|
-| 30 diffusion steps | 303 s | 331 s | 172 s | 105 s |
-| vocoder, 96-frame pieces (the worker's) | 52 s | 53 s | | 18.7 s |
-| vocoder, whole window | 37-43 s | 40 s | 35 s | 30-37 s |
-| pitch, both clips | 7.6-8.1 s | 7.3 s | 1.0 s | 0.7 s |
-| content, both clips | 8.5-10 s | 10 s | 3.4 s | 1.9 s |
+| 30 diffusion steps | 317 s (305 s with `SV_ATT=f16`) | 303 s (half-precision attention) | 172 s | 105 s |
+| vocoder, 96-frame pieces (the worker's) | 52 s | 52 s | | 18.7 s |
+| vocoder, whole window | 37-43 s | 37-43 s | 35 s | 30-37 s |
+| pitch, both clips | 2.9-3.3 s | 7.6-8.1 s | 1.0 s | 0.7 s |
+| content, both clips | 6.2-6.6 s | 8.0 s | 3.4 s | 1.9 s |
+
+The pitch tracker packs its convolution weights once at load, splits each level's pixels over
+all threads, runs narrow layers (32 channels or fewer) four pixels at a time and its
+upsampling convolutions as four phases of a 2x2 patch.
 | speaker vector | 0.7-0.9 s | 0.8 s | 0.15 s | 0.12 s |
 
 Products are cut into whole rounds of equal token chunks, one a thread (`sv_plan`): 85 to
@@ -2340,7 +2382,7 @@ Products are cut into whole rounds of equal token chunks, one a thread (`sv_plan
 about 74 ms in attention, 171 ms in products and 45 ms in norms, rotary turns and SwiGLU;
 PyTorch with AVX2 does the whole pass in 2.9 s, ail-llm in 5.0 s. The vocoder's convolutions
 run at 9-70 GMAC/s (narrow stages are slowest). Closing the rest is AIL kernel work
-(single-precision attention, a fused f32 product, cheaper narrow convolutions).
+(a fused f32 product, cheaper narrow convolutions).
 
 ## Sound tags (`clap`)
 
@@ -2394,6 +2436,7 @@ snake and conv k 1), a snake and conv2 (to 2 channels). The weight norm is folde
 | `--chunk N` | latent frames a window decodes (1024, acestep.cpp's default; the engine passes 256) |
 | `--overlap N` | frames of context a side, decoded and cut (64; the engine passes 32) |
 | `--format wav16\|wav32` | 16-bit WAV normalised as acestep.cpp's (the 99.999th percentile of the absolute values to 1.0, then clipped), or the raw output as 32-bit float (default wav16) |
+| `--gpu` | decode on the system's GPU (Metal on macOS, CUDA or Vulkan elsewhere) through `std.gpu.conv`; see below |
 
 The input is acestep.cpp's latent file (`neural-codec --encode`, `.vae`: flat `[T, 64]` little-endian
 `f32`), and the windows are acestep.cpp's tiled decode (each keeps `chunk - 2 overlap` frames; a song
@@ -2417,6 +2460,24 @@ Against an f32 reference (numpy, the same tiling) on a 10.24 s window: max abs e
 119 dB; acestep.cpp's CPU build is at 3.7e-3 and 61 dB (its conv rounds the activations to half
 precision). One 256-frame window on 4 x86-64 cores (AVX-512 cloud box; AIL uses AVX2): decode
 8.7-10.8 s, peak RSS 1.27 GB; acestep.cpp 17.4-20.3 s, 1.95 GB (as built, and AVX2-only).
+
+With `--gpu` (`src/media/acevae_gpu.ail`) every conv is one job of AIL's `std.gpu.conv` (spec
+std.gpu.66), a windowed f32 product that applies the snake as it reads the activations and adds the bias
+and residual as it writes, so there is no im2col copy and no separate elementwise pass. A transposed conv is
+one job whose heads are its phases. A window runs as one batch of 37 jobs: its activations stay on the
+device from the latents to the audio, each layer a buffer with 32 zero rows a side that every dilation
+reads as its padding. Weights go from the file straight to the device: each conv is read a few output
+channels at a time on every core, its weight norm folded in f64 and rounded to f32, so the decoder is never
+held whole on the host (load 2.6 to 1.1 s and peak 1.66 to 1.20 GB on a 4-core box, the same output bits). The context is still capped at the reach,
+so a window can be longer than `--chunk` with the same output: windows are at least `AIL_VAE_GPU_CHUNK`
+frames (512; a 512-frame window holds about 1.5 GB of activations). Against the CPU path, on Mesa's
+lavapipe (a CPU Vulkan driver), a 1.6 s window and a 4 s song in 48-frame windows: 114 dB SNR, max abs
+error 5.6e-6.
+
+On an RTX 3070 (CUDA, Linux under WSL2) with AIL's 128 x 128 conv tiles (kksimp/ail#2838), 180 s of audio
+decodes in 5.48 s (acestep.cpp's CUDA build: 5.84 s for the whole run, load included; our CPU path on 12 cores:
+64 s), 106 dB from the CPU path. On the same latents acestep.cpp's output is 58 dB from an f32 reference on
+the CPU and about 43 dB on CUDA (half-precision convs); ours is 116 dB.
 
 `ace vae encode` is the other way: a 48 kHz WAV (16, 24 or 32-bit; mono is doubled) to latents, the
 mean (the first 64 of conv2's 128 channels) as a `.vae` file, tiled as `neural-codec --encode` (windows
