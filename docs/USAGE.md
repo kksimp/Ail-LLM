@@ -2349,6 +2349,23 @@ estimator pass 126 dB instead of 88 dB). `SV_ATT=f16` also runs the content enco
 in half precision (67-72 dB instead of 111-114 dB, about 2 s less). `SV_PROF=1` times the vocoder's parts and the estimator's parts each step;
 `seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
 
+The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
+Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
+thread) across every piece at once, so the narrow late stages keep every thread busy too, and a
+part's activation (2x upsample, Snake-beta, downsample, in vector lanes), taps, product and
+bias or residual adds run in one task that reads its input rows in place. `SV_VOC_OLD=1` runs
+the pieces one at a time through the old path (the waveforms agree to 2e-5). `SV_PROF=2` times
+one part of each convolution step by step (activation, taps, product, end).
+
+The vocoder alone on 4 x86-64 cores (cloud Xeon, 2026-12-20, 10 s clip, all on one box):
+
+| vocoder | ail-llm | before (main 7bccbd6) | PyTorch AVX2 only |
+|---|---|---|---|
+| 96-frame pieces (the worker's) | 37-41 s | 48 s | 43 s |
+| whole window | 31-33 s | 40-44 s | 63-65 s |
+
+Accuracy is unchanged: 102 dB whole and 103 dB in pieces against PyTorch `float32`.
+
 Speed on 4 x86-64 cores (cloud, 2026-12-19), 10 s source and 10 s reference:
 
 | stage | ail-llm | before (PR 473) | PyTorch AVX2 only | PyTorch as is (AVX-512) |
