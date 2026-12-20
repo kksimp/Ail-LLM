@@ -1639,6 +1639,8 @@ at a time, rather than as copies of all 1,500 tokens on one thread (the same num
 `AIL_LLM_WHISPER_FLAT=1` keeps the earlier form). A decode pass of a few tokens splits each
 product's rows evenly over the threads, two parts a thread (`AIL_LLM_WHISPER_DPARTS` a
 thread), and runs the self-attention's heads as tasks of their own over the cache as it is.
+`AIL_LLM_WHISPER_READ=1` reads the weights into memory instead of mapping the file (slower
+to load; a test of whether mapped pages slow the decoder's streaming of the weights).
 
 ## Drafts
 
