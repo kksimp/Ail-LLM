@@ -2298,9 +2298,8 @@ half the time) and the attention kernel at 16 numbers a head.
 `seedvc` sings or speaks a source clip in the voice of a reference clip with the 44.1 kHz,
 pitch-conditioned flow-matching voice converter the music engine uses (`src/media/seedvc*.ail`).
 Its five networks are read from one single-precision safetensors file that
-`seedvc weights` writes once from the PyTorch checkpoints. It reads them without PyTorch
-(`src/media/torchpt.ail`: the zip and the legacy `torch.save` forms, the pickle opcodes
-`torch.save` writes, classes kept as names and never run):
+`seedvc weights` writes once from the PyTorch checkpoints, read without PyTorch
+(`src/media/torchfile.ail`, as `pt2st`):
 
 ```sh
 ./run.sh seedvc weights seedvc.safetensors --dit DIT.pth --speaker SPEAKER.bin \
@@ -2387,7 +2386,7 @@ are read in place from a single-precision safetensors file in the model's folder
 from its PyTorch file; the tokenizer is the folder's `tokenizer.json`.
 
 ```sh
-./run.sh pt2st MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once, no PyTorch
+python3 tools/pt_to_safetensors.py MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once
 ./run.sh clap MODEL_DIR song.wav [--prompts prompts.json]
 ```
 
