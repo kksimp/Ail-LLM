@@ -2377,6 +2377,10 @@ Speed on 4 x86-64 cores (cloud, 2026-12-19), 10 s source and 10 s reference:
 | pitch, both clips | 2.9-3.3 s | 7.6-8.1 s | 1.0 s | 0.7 s |
 | content, both clips | 6.2-6.6 s | 8.0 s | 3.4 s | 1.9 s |
 
+The content encoder's GELU runs fused into the product before it, as a branch-free fit of the
+error function (vector lanes; `.erf()` runs a lane at a time): 45 to 6 ms a layer, content
+12-14% faster, 112.3 dB. `SV_PROF=1` also times the content encoder's parts.
+
 The pitch tracker packs its convolution weights once at load, splits each level's pixels over
 all threads, runs narrow layers (32 channels or fewer) four pixels at a time and its
 upsampling convolutions as four phases of a 2x2 patch.
