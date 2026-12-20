@@ -1639,6 +1639,8 @@ at a time, rather than as copies of all 1,500 tokens on one thread (the same num
 `AIL_LLM_WHISPER_FLAT=1` keeps the earlier form). A decode pass of a few tokens splits each
 product's rows evenly over the threads, two parts a thread (`AIL_LLM_WHISPER_DPARTS` a
 thread), and runs the self-attention's heads as tasks of their own over the cache as it is.
+`AIL_LLM_WHISPER_READ=1` reads the weights into memory instead of mapping the file (slower
+to load; a test of whether mapped pages slow the decoder's streaming of the weights).
 
 ## Drafts
 
@@ -2357,15 +2359,27 @@ path turns queries and keys as it gathers them (no turned copies; rotary turns p
 levels;
 `seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
 
+The estimator runs both halves of the guidance (with and without the prompt) through each
+product at once, and runs each layer as three rounds of tasks over chunks of frames (about
+`SV_TOKS` frames, never across the halves; `SV_CH=N` sets the chunks per half): the skip,
+norm, query-key-value product, turns and key blocks of a chunk; its attention over every
+block of its half; then its output product, norm and feed-forward network. The tasks carry
+plain structs of weights (`SvLayer`, `SvEnds`), not the model, so they scale with the threads.
+Same numbers as before (30 steps 130 dB); 3 steps on 4 cloud cores 18.5 s against 23.3 s.
+
 Speed on 4 x86-64 cores (cloud, 2026-12-19), 10 s source and 10 s reference:
 
 | stage | ail-llm | before (PR 481) | PyTorch AVX2 only | PyTorch as is (AVX-512) |
 |---|---|---|---|---|
-| 30 diffusion steps | 317 s (305 s with `SV_ATT=f16`) | 303 s (half-precision attention) | 172 s | 105 s |
+| 30 diffusion steps | 193 s (2026-12-20; 317 s on 2026-12-19) | 303 s (half-precision attention) | 172 s | 105 s |
 | vocoder, 96-frame pieces (the worker's) | 52 s | 52 s | | 18.7 s |
 | vocoder, whole window | 37-43 s | 37-43 s | 35 s | 30-37 s |
 | pitch, both clips | 2.9-3.3 s | 7.6-8.1 s | 1.0 s | 0.7 s |
 | content, both clips | 6.2-6.6 s | 8.0 s | 3.4 s | 1.9 s |
+
+The content encoder's GELU runs fused into the product before it, as a branch-free fit of the
+error function (vector lanes; `.erf()` runs a lane at a time): 45 to 6 ms a layer, content
+12-14% faster, 112.3 dB. `SV_PROF=1` also times the content encoder's parts.
 
 The pitch tracker packs its convolution weights once at load, splits each level's pixels over
 all threads, runs narrow layers (32 channels or fewer) four pixels at a time and its
@@ -2462,8 +2476,9 @@ and residual as it writes, so there is no im2col copy and no separate elementwis
 one job whose heads are its phases. A window runs as one batch of 37 jobs: its activations stay on the
 device from the latents to the audio, each layer a buffer with 32 zero rows a side that every dilation
 reads as its padding. Weights go from the file straight to the device: each conv is read a few output
-channels at a time on every core, its weight norm folded in f64 and rounded to f32, so the decoder is never
-held whole on the host (load 2.6 to 1.1 s and peak 1.66 to 1.20 GB on a 4-core box, the same output bits). The context is still capped at the reach,
+channels a task on every core, its weight norm folded in f64 and rounded to f32, and copied to the device a
+batch of tasks at a time, so the host holds a few MB of weights at once (4-core box, lavapipe: load 2.6 to
+0.9 s, peak 1.66 to 0.78 GB, the same output bits; RTX 3070: load 0.8 s). The context is still capped at the reach,
 so a window can be longer than `--chunk` with the same output: windows are at least `AIL_VAE_GPU_CHUNK`
 frames (512; a 512-frame window holds about 1.5 GB of activations). Against the CPU path, on Mesa's
 lavapipe (a CPU Vulkan driver), a 1.6 s window and a 4 s song in 48-frame windows: 114 dB SNR, max abs
