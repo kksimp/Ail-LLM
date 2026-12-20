@@ -24,6 +24,9 @@ pub struct W2v
     t Map[str, DmTensor]
     convs List[conv.Conv1d]
     pos List[conv.Conv1d]
+    ## Each product's weights again in panels of 16 rows (`mm32_panels`,
+    ## type.bytes.100), by the name `lin` takes; empty with `AIL_W2V_PANELS=0`.
+    pan Map[str, bytes]
 
 fn W2v.ten(self, name str) DmTensor
     self.t.get("wav2vec2.{name}") else self.t.get(name) else DmTensor(dtype: "", shape: [], off: 0, nbytes: 0)
@@ -46,7 +49,7 @@ pub fn w2_label(c char) int?
 pub fn w2_load(path str) W2v ! Fail
     d := fs.map(path) else return Fail(msg: "{path}: cannot map the aligner's weights")
     t := dm_st_header(d)?
-    mut m := W2v(d: d, t: t, convs: [], pos: [])
+    mut m := W2v(d: d, t: t, convs: [], pos: [], pan: Map[str, bytes]())
     head := m.ten("lm_head.weight")
     if head.dtype != "F32" or head.shape.len() != 2 or head.shape[0] != 32 or head.shape[1] != W2_DIM
         return Fail(msg: "{path}: not wav2vec2-base-960h (lm_head {head.shape}, {head.dtype})")
@@ -74,7 +77,33 @@ pub fn w2_load(path str) W2v ! Fail
         c := conv.conv1d(wn[gi * 48 * 48 * k..(gi + 1) * 48 * 48 * k], b[gi * 48..(gi + 1) * 48], 48, 48, k, 1, 64, 1) else err
             return Fail(msg: "positional conv: {err}")
         m.pos.push(c)
+    if (env.get("AIL_W2V_PANELS") else "") != "0"
+        names := w2_lin_names()
+        packs := [w2_panels(m.d, m.ten("{names[i]}.weight")) par for i in 0..names.len()]
+        for i in 0..names.len()
+            m.pan[names[i]] = packs[i]
     m
+
+## The names of the products `lin` runs.
+fn w2_lin_names() List[str]
+    mut out := ["feature_projection.projection", "lm_head"]
+    for li in 0..12
+        for nm in ["attention.q_proj", "attention.k_proj", "attention.v_proj", "attention.out_proj", "feed_forward.intermediate_dense", "feed_forward.output_dense"]
+            out.push("encoder.layers.{li}.{nm}")
+    out
+
+## The `f32` weight `w` (rows of `cin`) in panels of 16 rows: number `p` of row
+## `16 j + r` at `4 * (16 * cin * j + 16 * p + r)`.
+fn w2_panels(d bytes, w DmTensor) bytes
+    rows := w.shape[0]
+    cin := w.nbytes / 4 / rows.max(1)
+    mut o := List[u8]()
+    o.reserve(w.nbytes)
+    for j in 0..rows / 16
+        for p in 0..cin
+            for r in 0..16
+                o.push_f32_le(d.f32_le(w.off + 4 * ((16 * j + r) * cin + p)))
+    bytes.from_list(o)
 
 ## `x` (`nt` rows) times the weight `name` plus its bias, in `f32` products
 ## read in place, in tiles of `w2_toks` tokens by `CL_OUTS` outputs, so a
@@ -84,21 +113,25 @@ fn W2v.lin(self, x List[float], nt int, name str, gelu bool, res List[float]) Li
     b := self.vec("{name}.bias")
     cout := w.shape[0]
     cin := w.nbytes / 4 / cout
-    tt := w2_toks(cin)
+    pan := self.pan.get(name) else bytes.from_list(List[u8]())
+    pn := pan.len() > 0
+    # Panels: tiles of `AIL_W2V_PT` tokens by `AIL_W2V_PO` outputs (a multiple of 16).
+    tt := if pn then (env.get("AIL_W2V_PT") else "").to_int() else 96 else w2_toks(cin)
+    ow := if pn then ((env.get("AIL_W2V_PO") else "").to_int() else 256).min(cout) else CL_OUTS
     nto := (nt + tt - 1) / tt
-    nou := (cout + CL_OUTS - 1) / CL_OUTS
+    nou := (cout + ow - 1) / ow
     d := self.d
     hasr := res.len() > 0
     ex := w2_exact()
     # Each tile of tokens rounded to singles once, on the pool, and read in place by its `nou` tiles of
     # output rows (`scores32_f32_singles`), not rounded again by each.
-    x32 := [w2_f32s_at(x, j * tt * cin, ((j + 1) * tt).min(nt) * cin) par for j in 0..nto]
+    x32 := if pn then List[List[f32]]() else [w2_f32s_at(x, j * tt * cin, ((j + 1) * tt).min(nt) * cin) par for j in 0..nto]
     mut out := [0.0 for _ in 0..nt * cout]
     par for i in 0..nto * nou
         r0 := (i / nou) * tt
-        j0 := (i % nou) * CL_OUTS
-        nj := CL_OUTS.min(cout - j0)
-        mut tl := w2_lin_tile(d, w, b, x32[i / nou], cin, r0, (r0 + tt).min(nt), j0, nj)
+        j0 := (i % nou) * ow
+        nj := ow.min(cout - j0)
+        mut tl := if pn then w2_lin_pan(pan, b, x, cin, r0, (r0 + tt).min(nt), j0, nj) else w2_lin_tile(d, w, b, x32[i / nou], cin, r0, (r0 + tt).min(nt), j0, nj)
         if gelu
             w2_gelu_in(mut tl, ex)
         for p in 0..tl.len() / nj
@@ -123,6 +156,18 @@ fn w2_lin_tile(d bytes, w DmTensor, b List[float], x List[f32], cin int, t0 int,
     mut sc := List[float]()
     sc.reserve((t1 - t0) * nj)
     sc.scores32_f32_singles(x, 0, t1 - t0, d, w.off + 4 * cin * j0, 4 * cin, cin, nj, 1.0)
+    if b.len() > 0
+        for p in 0..t1 - t0
+            for j in 0..nj
+                sc[p * nj + j] = sc[p * nj + j] + b[j0 + j]
+    sc
+
+## `w2_lin_tile` on the weights in panels (`mm32_panels`: one chain of fused
+## multiply-adds a number, register tiles; not the bits of `scores32_f32`).
+fn w2_lin_pan(pan bytes, b List[float], x List[float], cin int, t0 int, t1 int, j0 int, nj int) List[float]
+    mut sc := List[float]()
+    sc.reserve((t1 - t0) * nj)
+    sc.mm32_panels(x, t0 * cin, t1 - t0, cin, pan, 4 * cin * j0, nj)
     if b.len() > 0
         for p in 0..t1 - t0
             for j in 0..nj
