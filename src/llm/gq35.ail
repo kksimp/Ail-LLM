@@ -55,6 +55,8 @@ pub struct Q35Dev
     ## them), for `AIL_LLM_Q35_PIPE`'s steps that pick their row there.
     emb Q35Mat
     emb_scale float
+    ## One-token products make their own norm and SwiGLU input (`q35_mvx`).
+    fuse bool
     ## The one-token product's rows a threadgroup and its threads.
     gper int
     gtg int
@@ -101,8 +103,8 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         return Fail(msg: "--gpu-token q35: {err}")
     fast := dev.msl_simd() and (env.get("AIL_LLM_Q35_GEMV") else "") != "tg"
     # `AIL_LLM_Q35_GEMV_SHAPE=RPS,NSG,UNROLL`: the one-token product's rows a SIMD group, SIMD groups a threadgroup
-    # and chunks in flight (std.gpu.52's default 4,2,1).
-    mut shape := [4, 2, 1]
+    # and chunks in flight (std.gpu.52's default is 4,2,1; 2,4,1 was 3.5% faster on the M2's 4B decode).
+    mut shape := [2, 4, 1]
     sh := (env.get("AIL_LLM_Q35_GEMV_SHAPE") else "").split(",")
     if sh.len() == 3
         for i in 0..3
@@ -130,6 +132,8 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
             return Fail(msg: "--gpu-token q35: SIMD kernels: {err}")
         ps["q35_gdn_simd"] = slib.pipeline(dev, "q35_gdn_simd") else err
             return Fail(msg: "--gpu-token q35: q35_gdn_simd: {err}")
+        ps["q35_mvx"] = slib.pipeline(dev, "q35_mvx") else err
+            return Fail(msg: "--gpu-token q35: q35_mvx: {err}")
         ps["gemv_u4f"] = quant.gemv_u4f_pipeline_with(dev, shape[0], shape[1], shape[2]) else err
             return Fail(msg: "--gpu-token q35: gemv_u4f: {err}")
         ps["gemm_u4f"] = quant.gemm_f_pipeline(dev, Q35_BT, false, false) else err
@@ -201,6 +205,7 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         head: hm,
         emb: if tied then hm else q35_mat(dev, m, [m.embed])?,
         emb_scale: c.emb_scale,
+        fuse: fast and (env.get("AIL_LLM_Q35_FUSE") else "1") != "0",
         gper: shape[0] * shape[1],
         gtg: 32 * shape[1],
         lnf: fbuf(dev, m.norm)?,
@@ -347,6 +352,17 @@ fn Q35Dev.prod(
         tg: 64,
     )]
 
+## One token's product `out = a * f(x)` (+ `res`) by `q35_mvx`: `mode` 1 `f` the RMS norm by `nw`, 2 SwiGLU of
+## gate and up stacked, 0 none.
+fn Q35Dev.mvx(self, a Q35Mat, x gpu.Buffer, nw gpu.Buffer, res gpu.Buffer, out gpu.Buffer, has_res bool, sfmt int, mode int) gpu.Job
+    gpu.Job(
+        p: self.ps["q35_mvx"],
+        bufs: [a.m.w, x, a.m.sc, a.m.bi, res, out, nw],
+        consts: [a.rows, a.cols / 64, sfmt, if has_res then 1 else 0, mode, fbits(self.eps), a.cols],
+        n: (a.rows + 7) / 8 * 128,
+        tg: 128,
+    )
+
 ## The tokens of a `gemm_u4f` tile (std.gpu.55).
 Q35_BT := 32
 
@@ -385,11 +401,15 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job],
     mut js := List[gpu.Job]()
     mut ns := List[str]()
     conv := 2 * self.nk * self.hk + self.nv * self.hv
+    fz := self.fuse and nt == 1
     for l in self.layers
-        js.push(self.rms(self.x, l.ln1, self.h, nt))
-        tag(mut ns, js.len(), "rms")
-        if l.gdn
+        if fz
+            js.push(self.mvx(l.mats[0], self.x, l.ln1, self.raw, self.raw, false, sfmt, 1))
+        else
+            js.push(self.rms(self.x, l.ln1, self.h, nt))
+            tag(mut ns, js.len(), "rms")
             js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
+        if l.gdn
             tag(mut ns, js.len(), "gdn qkvz")
             js.push(gpu.Job(
                 p: self.ps["q35_conv"],
@@ -428,7 +448,6 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job],
             js.extend(self.prod(l.mats[1], self.o2, self.x, self.x, true, sfmt, nt))
             tag(mut ns, js.len(), "gdn out")
         else
-            js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
             tag(mut ns, js.len(), "attn qkv")
             js.push(gpu.Job(
                 p: self.ps["q35_attn_prep"],
@@ -463,6 +482,12 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job],
             tag(mut ns, js.len(), "q35_attn")
             js.extend(self.prod(l.mats[1], self.o2, self.x, self.x, true, sfmt, nt))
             tag(mut ns, js.len(), "attn o")
+        if fz
+            js.push(self.mvx(l.gate, self.x, l.ln2, self.ub, self.ub, false, sfmt, 1))
+            tag(mut ns, js.len(), "rms+gate up")
+            js.push(self.mvx(l.down, self.ub, l.ln2, self.x, self.x, true, sfmt, 2))
+            tag(mut ns, js.len(), "swiglu+down")
+            continue
         js.push(self.rms(self.x, l.ln2, self.h, nt))
         tag(mut ns, js.len(), "rms")
         js.extend(self.prod(l.gate, self.h, self.ub, self.ub, false, sfmt, nt))
@@ -477,12 +502,16 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job],
         js.extend(self.prod(l.down, self.gb, self.x, self.x, true, sfmt, nt))
         tag(mut ns, js.len(), "prod down")
     # The head reads the last token's normed row (`offs`: a multiple of 256 bytes, checked at open).
-    js.push(self.rms(self.x, self.lnf, self.h, nt))
-    tag(mut ns, js.len(), "rms")
-    mut hj := self.prod(self.head, self.h, self.logits, self.logits, false, sfmt, 1)[0]
-    hj.offs = [0, 4 * (nt - 1) * self.dim]
-    js.push(hj)
-    tag(mut ns, js.len(), "head")
+    if fz
+        js.push(self.mvx(self.head, self.x, self.lnf, self.logits, self.logits, false, sfmt, 1))
+        tag(mut ns, js.len(), "rms+head")
+    else
+        js.push(self.rms(self.x, self.lnf, self.h, nt))
+        tag(mut ns, js.len(), "rms")
+        mut hj := self.prod(self.head, self.h, self.logits, self.logits, false, sfmt, 1)[0]
+        hj.offs = [0, 4 * (nt - 1) * self.dim]
+        js.push(hj)
+        tag(mut ns, js.len(), "head")
     js.push(gpu.Job(
         p: self.ps["q35_argmax"],
         bufs: [self.logits, self.tok],
@@ -705,6 +734,82 @@ Q35_SIMD_MSL := """
             if (lane == 0) o[tt * nv * hv + row] = y;
         }
         for (int r = 0; r < per; r++) S0[int(lane) + 32 * r] = s[r];
+    }
+    // One token's MLX 4-bit product with its input made on the fly (`AIL_LLM_Q35_FUSE`): `mode` 1 the RMS norm of `x`
+    // times `nw` (the norm before it), 2 SwiGLU of `x` = gate and up stacked (`ffn` each), 0 `x` as it is. As std.gpu.52's
+    // `gemv_u4f` (a SIMD group `Q35MV_RPS` rows, a lane 16-byte chunks of a row, the activations read once for every row),
+    // so the norm and SwiGLU need no dispatch and no buffer of their own. Buffers: 0 weights, 1 x, 2 scales, 3 biases,
+    // 4 res, 5 out, 6 nw; constants: 7 rows, 8 groups, 9 sfmt, 10 has_res, 11 mode, 12 eps bits, 13 ffn.
+    #define Q35MV_RPS 2
+    #define Q35MV_NSG 4
+    static inline float q35_sc(ushort h, int sfmt) \{
+        return sfmt == 1 ? as_type<float>(uint(h) << 16) : float(as_type<half>(h));
+    }
+    static inline float4 q35_silu4(float4 z) \{ return z / (1.0f + exp(-z)); }
+    kernel void q35_mvx(device const uchar *w [[buffer(0)]], device const float4 *x4 [[buffer(1)]],
+        device const ushort *sc [[buffer(2)]], device const ushort *bi [[buffer(3)]],
+        device const float *res [[buffer(4)]], device float *out [[buffer(5)]], device const float4 *nw4 [[buffer(6)]],
+        constant int &rows [[buffer(7)]], constant int &groups [[buffer(8)]], constant int &sfmt [[buffer(9)]],
+        constant int &has_res [[buffer(10)]], constant int &mode [[buffer(11)]], constant uint &epsb [[buffer(12)]],
+        constant int &ffn [[buffer(13)]],
+        uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        int row0 = (int(tg) * Q35MV_NSG + int(sg)) * Q35MV_RPS;
+        if (row0 >= rows) return;
+        int cols = groups * 64;
+        float inv = 1.0f;
+        if (mode == 1) \{
+            float ss = 0.0f;
+            for (int i = int(lane); i < cols / 4; i += 32) \{ float4 v = x4[i]; ss += dot(v, v); }
+            inv = rsqrt(simd_sum(ss) / float(cols) + as_type<float>(epsb));
+        }
+        int rb = groups * 32;
+        int nchunk = groups * 2;
+        float part[Q35MV_RPS];
+        for (int r = 0; r < Q35MV_RPS; r++) part[r] = 0.0f;
+        for (int c = int(lane); c < nchunk; c += 32) \{
+            uint4 v[Q35MV_RPS];
+            int g = c / 2;
+            int h = c - g * 2;
+            for (int r = 0; r < Q35MV_RPS; r++) \{
+                int row = row0 + r < rows ? row0 + r : rows - 1;
+                v[r] = *(device const uint4 *)(w + ulong(row) * ulong(rb) + ulong(g) * 32ul + ulong(16 * h));
+            }
+            int col4 = (g * 64 + 32 * h) / 4;
+            float4 u[8];
+            if (mode == 2) \{
+                for (int q = 0; q < 8; q++) u[q] = q35_silu4(x4[col4 + q]) * x4[ffn / 4 + col4 + q];
+            } else if (mode == 1) \{
+                for (int q = 0; q < 8; q++) u[q] = x4[col4 + q] * inv * nw4[col4 + q];
+            } else \{
+                for (int q = 0; q < 8; q++) u[q] = x4[col4 + q];
+            }
+            float4 l0 = float4(u[0].x, u[0].z, u[1].x, u[1].z), h0 = float4(u[0].y, u[0].w, u[1].y, u[1].w);
+            float4 l1 = float4(u[2].x, u[2].z, u[3].x, u[3].z), h1 = float4(u[2].y, u[2].w, u[3].y, u[3].w);
+            float4 l2 = float4(u[4].x, u[4].z, u[5].x, u[5].z), h2 = float4(u[4].y, u[4].w, u[5].y, u[5].w);
+            float4 l3 = float4(u[6].x, u[6].z, u[7].x, u[7].z), h3 = float4(u[6].y, u[6].w, u[7].y, u[7].w);
+            float4 sx4 = (l0 + l1) + (l2 + l3) + ((h0 + h1) + (h2 + h3));
+            float sumx = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+            for (int r = 0; r < Q35MV_RPS; r++) \{
+                int row = row0 + r < rows ? row0 + r : rows - 1;
+                uint4 wv = v[r];
+                float4 a = float4(as_type<uchar4>(wv.x & 0x0F0F0F0Fu)) * l0;
+                a = fma(float4(as_type<uchar4>(wv.y & 0x0F0F0F0Fu)), l1, a);
+                a = fma(float4(as_type<uchar4>(wv.z & 0x0F0F0F0Fu)), l2, a);
+                a = fma(float4(as_type<uchar4>(wv.w & 0x0F0F0F0Fu)), l3, a);
+                a = fma(float4(as_type<uchar4>((wv.x >> 4) & 0x0F0F0F0Fu)), h0, a);
+                a = fma(float4(as_type<uchar4>((wv.y >> 4) & 0x0F0F0F0Fu)), h1, a);
+                a = fma(float4(as_type<uchar4>((wv.z >> 4) & 0x0F0F0F0Fu)), h2, a);
+                a = fma(float4(as_type<uchar4>((wv.w >> 4) & 0x0F0F0F0Fu)), h3, a);
+                float d = (a.x + a.y) + (a.z + a.w);
+                float sv = q35_sc(sc[row * groups + g], sfmt);
+                float bv = q35_sc(bi[row * groups + g], sfmt);
+                part[r] = fma(sv, d, fma(bv, sumx, part[r]));
+            }
+        }
+        for (int r = 0; r < Q35MV_RPS; r++) \{
+            float t = simd_sum(part[r]);
+            if (lane == 0 && row0 + r < rows) out[row0 + r] = has_res != 0 ? res[row0 + r] + t : t;
+        }
     }
 """
 
