@@ -1,0 +1,564 @@
+use std.task
+use std.env
+use std.io
+use std.time
+
+## The voice converter's pitch tracker (`pitch.` tensors): the log mel spectrogram of 16 kHz audio (128 bands, 30 Hz
+## to 8 kHz, 10 ms hop), a U-shaped network of residual 3x3 convolutions over time and frequency (five levels down
+## with 2x2 average pooling, four middle blocks, five levels up with stride-2 transposed convolutions and the skips),
+## a 3-channel convolution, a bidirectional GRU over the frames, a projection to 360 pitch bins with a sigmoid, and the
+## reference's decoding (local average of cents around the peak; unvoiced below the threshold). Images are
+## `[time][freq][channel]`.
+
+## The tracker's tensors, and its 3x3 convolutions' weights packed once (`sv_c2_w`) by name.
+pub struct SvPitch
+    wt SvWeights
+    c2 Map[str, SvMat]
+    # Narrow 3x3 convolutions (`SV_C2_NARROW` input channels or fewer) as products over runs of `SV_C2_RUN` pixels
+    # (`sv_c2r_w`).
+    c2r Map[str, SvMat]
+    # The stride-2 transposed convolutions as products over 2x2 input patches giving their four output phases
+    # (`sv_c2t_w`).
+    c2t Map[str, SvMat]
+    # The batch norm after each 3x3 convolution folded into it (weights scaled per output channel at load): the bias
+    # it adds, one a row of the packed weights (`c2r` and `c2t` rows repeat the channels), by convolution name; ReLU
+    # follows every folded one.
+    fb Map[str, List[float]]
+    fbr Map[str, List[float]]
+    fbt Map[str, List[float]]
+
+pub fn sv_pitch(wt SvWeights) SvPitch
+    mut names := List[(str, bool)]()
+    for name in wt.names()
+        if name.starts_with("pitch.") and name.ends_with(".weight") and wt.shape(name).len() == 4 and wt.shape(name)[2] == 3
+            names.push((name, name.contains(".conv1.0.")))
+    folds := [sv_fold(wt, n.0, n.1) par for n in names]
+    packed := [sv_c2_w(folds[i].0, wt.shape(names[i].0), names[i].1) par for i in 0..names.len()]
+    runs := [if not names[i].1 and wt.shape(names[i].0)[1] <= SV_C2_NARROW then sv_c2r_w(folds[i].0, wt.shape(names[i].0)) else packed[0] par for i in 0..names.len()]
+    phases := [if names[i].1 then sv_c2t_w(folds[i].0, wt.shape(names[i].0)) else packed[0] par for i in 0..names.len()]
+    mut c2 := Map[str, SvMat]()
+    mut c2r := Map[str, SvMat]()
+    mut c2t := Map[str, SvMat]()
+    mut fb := Map[str, List[float]]()
+    mut fbr := Map[str, List[float]]()
+    mut fbt := Map[str, List[float]]()
+    for i in 0..names.len()
+        n := names[i].0
+        c2[n] = packed[i]
+        bias := folds[i].1
+        if not bias.is_empty()
+            fb[n] = bias
+            fbr[n] = [bias[r % bias.len()] for r in 0..SV_C2_RUN * bias.len()]
+            fbt[n] = [bias[r % bias.len()] for r in 0..4 * bias.len()]
+        if names[i].1
+            c2t[n] = phases[i]
+        if not names[i].1 and wt.shape(n)[1] <= SV_C2_NARROW
+            c2r[n] = runs[i]
+    SvPitch(wt: wt, c2: c2, c2r: c2r, c2t: c2t, fb: fb, fbr: fbr, fbt: fbt)
+
+## The batch norm that follows 3x3 convolution `name` in the tracker (`...conv.0` -> `...conv.1`, `...conv.3` ->
+## `...conv.4`, the decoder's `conv1.0` -> `conv1.1`), "" when none.
+fn sv_bn_of(wt SvWeights, name str) str
+    n := name.len()
+    for ab in [(".conv.0.weight", ".conv.1"), (".conv.3.weight", ".conv.4"), (".conv1.0.weight", ".conv1.1")]
+        if name.ends_with(ab.0)
+            bn := "{name.slice(0, n - ab.0.len())}{ab.1}"
+            return if wt.has("{bn}.running_mean") then bn else ""
+    ""
+
+## Convolution `name`'s weights with the batch norm after it folded in: each output channel's weights times
+## `g / sqrt(var + 1e-5)` (rounded to single), and the bias `beta - mean * scale`; the weights as stored and no bias
+## when no batch norm follows.
+fn sv_fold(wt SvWeights, name str, tr bool) (List[float], List[float])
+    xs := wt.vec(name)
+    bn := sv_bn_of(wt, name)
+    if bn == ""
+        return (xs, List[float]())
+    sh := wt.shape(name)
+    co := if tr then sh[1] else sh[0]
+    ci := if tr then sh[0] else sh[1]
+    m := wt.vec("{bn}.running_mean")
+    v := wt.vec("{bn}.running_var")
+    g := if wt.has("{bn}.weight") then wt.vec("{bn}.weight") else [1.0 for _i in 0..co]
+    b := if wt.has("{bn}.bias") then wt.vec("{bn}.bias") else [0.0 for _i in 0..co]
+    k := [sv_r(g[o] / (v[o] + 0.00001).sqrt()) for o in 0..co]
+    # `[out][in][3][3]`, or `[in][out][3][3]` when transposed: element `e`'s output channel.
+    ws := [sv_r(xs[e] * k[sv_fold_out(e, tr, co, ci)]) for e in 0..xs.len()]
+    (ws, [sv_r(b[o] - m[o] * k[o]) for o in 0..co])
+
+fn sv_fold_out(e int, tr bool, co int, ci int) int
+    if tr then e / 9 % co else e / (9 * ci)
+
+## Products' rows `[t][r]` (`nt` tokens of `n`) plus `bs[r]`, then ReLU (`(v + |v|) / 2`, exact; `max` does not run in
+## vector lanes); `bs` a parameter so the loop does (kksimp/ail#2846).
+## With `res` not empty, token `t`'s row also adds `res[ro + t * rs + r]` after the ReLU (a residual block's sum).
+fn sv_bias_relu(sc List[float], bs List[float], n int, nt int, res List[float], ro int, rs int) List[float]
+    mut out := List[float]()
+    out.reserve(nt * n)
+    for t in 0..nt
+        o := t * n
+        if res.is_empty()
+            out.extend([(sc[o + r] + bs[r] + (sc[o + r] + bs[r]).abs()) * 0.5 for r in 0..n])
+        else
+            q := ro + t * rs
+            out.extend([(sc[o + r] + bs[r] + (sc[o + r] + bs[r]).abs()) * 0.5 + res[q + r] for r in 0..n])
+    out
+
+## Transposed 3x3 weights `[in][out][3][3]` (stride 2, padding 1, output padding 1) as rows `(py, px, o)` (output phase
+## and channel) over a 2x2 input patch `(di, dj, in)`: output row `2a + py` takes input row `a` with tap 1 when `py` is
+## 0, and rows `a` (tap 2) and `a + 1` (tap 0) when it is 1; columns alike. Zero where a phase does not use an input.
+fn sv_c2t_w(xs List[float], sh List[int]) SvMat
+    ci := sh[0]
+    co := sh[1]
+    mut zs := xs
+    zs.push(0.0)
+    z := xs.len()
+    sv_pack(zs, 4 * co, 4 * ci, |r, col| sv_c2t_src(r, col, ci, co, z))
+
+fn sv_c2t_src(r int, col int, ci int, co int, z int) int
+    o := r % co
+    py := r / co / 2
+    px := r / co % 2
+    i := col % ci
+    di := col / ci / 2
+    dj := col / ci % 2
+    dy := sv_c2t_tap(py, di)
+    dx := sv_c2t_tap(px, dj)
+    if dy < 0 or dx < 0
+        return z
+    ((i * co + o) * 3 + dy) * 3 + dx
+
+## The kernel tap that output phase `p` takes from input offset `d` (-1 for none).
+fn sv_c2t_tap(p int, d int) int
+    if p == 0
+        return if d == 0 then 1 else -1
+    if d == 0 then 2 else 0
+
+## The stride-2 transposed convolution of an `h` by `w` image of `c` channels with the weights of `sv_c2t_w`: `2h` by
+## `2w` pixels of `m.rows / 4` channels.
+fn sv_c2t(m SvMat, fb List[float], xs List[float], h int, w int, c int) List[float]
+    nt := h * w
+    tk, nc, step, np := sv_c2_plan(nt, m)
+    parts := [sv_c2t_part(m, fb, List[float](), xs, h, w, c, j % nc * tk, nt.min((j % nc + 1) * tk), j / nc * step, m.rows.min((j / nc + 1) * step)) par for j in 0..np * nc]
+    y := sv_join(parts, nt, m.rows, tk, nc, step, np)
+    co := m.rows / 4
+    ow := 2 * w
+    rows := [sv_c2t_row(y, oy, w, co) par for oy in 0..2 * h]
+    rows.flatten()
+
+## Output row `oy` of `sv_c2t` from the phases `y` (`[a][b][py][px][o]`).
+fn sv_c2t_row(y List[float], oy int, w int, co int) List[float]
+    a := oy / 2
+    py := oy % 2
+    mut out := List[float]()
+    out.reserve(2 * w * co)
+    for ox in 0..2 * w
+        at := ((a * w + ox / 2) * 4 + py * 2 + ox % 2) * co
+        out.extend(y[at..at + co])
+    out
+
+fn sv_c2t_part(m SvMat, fb List[float], res List[float], xs List[float], h int, w int, c int, a int, b int, r0 int, r1 int) List[float]
+    mut q := List[float]()
+    q.reserve((b - a) * m.cols)
+    for t in a..b
+        y := t / w
+        x := t % w
+        for di in 0..2
+            for dj in 0..2
+                i := y + di
+                j := x + dj
+                if i >= h or j >= w
+                    for _c in 0..c
+                        q.push(0.0)
+                else
+                    q.extend(xs[(i * w + j) * c..(i * w + j + 1) * c])
+        for _c in 4 * c..m.cols
+            q.push(0.0)
+    n := r1 - r0
+    rb := 4 * m.cols
+    mut sc := List[float]()
+    sc.reserve((b - a) * n)
+    sc.scores32_f32(q, 0, b - a, m.d, m.off + r0 * rb, rb, m.cols, n, 1.0)
+    if fb.is_empty()
+        return sc
+    sv_bias_relu(sc, fb[r0..r1], n, b - a, res, a * m.rows + r0, m.rows)
+
+## `sv_plan` for a convolution's product, except that with too few pixels for every thread to take `SV_MIN_TOKS` the
+## pixels are still split, in chunks of at least `SV_C2_MIN` (some threads may idle), and the rows stay whole: split
+## rows made each task gather every pixel's patch again (the 512-channel middle on 12 threads: 200 -> 60 ms on a
+## 5900X). Same numbers either way.
+fn sv_c2_plan(nt int, m SvMat) (int, int, int, int)
+    tk, nc, step, np := sv_plan(nt, m.rows, SV_TOKS.min(1600000 / (4 * m.cols)).max(32))
+    if np == 1
+        return (tk, nc, step, np)
+    th := task.threads().max(1)
+    k := ((nt + th - 1) / th).max(SV_C2_MIN)
+    (k, (nt + k - 1) / k, m.rows, 1)
+
+SV_C2_MIN := 8
+
+## Input channels up to which a 3x3 convolution runs over runs of pixels, and the pixels in a run.
+SV_C2_NARROW := 32
+SV_C2_RUN := 4
+
+## 3x3 weights `[out][in][3][3]` for a run of `SV_C2_RUN` pixels of a row: row `(g, o)` (pixel `g` of the run, output
+## `o`) over the run's input patch `[dy][xx][in]` (3 rows of `SV_C2_RUN + 2` pixels), zero where tap `xx - g` is outside
+## the kernel.
+fn sv_c2r_w(xs List[float], sh List[int]) SvMat
+    co := sh[0]
+    ci := sh[1]
+    g := SV_C2_RUN
+    mut zs := xs
+    zs.push(0.0)
+    z := xs.len()
+    sv_pack(zs, g * co, 3 * (g + 2) * ci, |r, col| sv_c2r_src(r, col, co, ci, g, z))
+
+fn sv_c2r_src(r int, col int, co int, ci int, g int, z int) int
+    p := r / co
+    o := r % co
+    i := col % ci
+    xx := col / ci % (g + 2)
+    dy := col / ci / (g + 2)
+    dx := xx - p
+    if dx < 0 or dx > 2
+        return z
+    ((o * ci + i) * 3 + dy) * 3 + dx
+
+## The packed weights of 3x3 convolution `name`.
+fn SvPitch.conv(self, name str) SvMat
+    c2.get(name) else unreachable("no convolution {name}")
+
+## 3x3 convolution `name` (stride 1, padding 1) of an `h` by `w` image of `c` channels: over runs of pixels when it is
+## narrow and the rows hold whole runs, else as `sv_c2`.
+## A convolution with a folded batch norm (`SvPitch.fb`) adds its bias and applies ReLU; others add `bias`.
+## With `res` not empty (only for a folded one), `res` is added after the ReLU (`[pixel][channel]`, the output's shape).
+fn SvPitch.c2(self, name str, bias List[float], xs List[float], h int, w int, c int, res List[float]) List[float]
+    if c2r.contains(name) and w % SV_C2_RUN == 0 and bias.is_empty()
+        return sv_c2r(c2r.get(name) else unreachable("runs"), fbr.get(name) else List[float](), xs, h, w, c, res)
+    if fb.contains(name)
+        return sv_c2(self.conv(name), fb.get(name) else unreachable("fold"), xs, h, w, c, false, true, res)
+    sv_c2(self.conv(name), bias, xs, h, w, c, false, false, List[float]())
+
+## `sv_c2` over runs of `SV_C2_RUN` pixels of a row (weights of `sv_c2r_w`): each run's 3 by `SV_C2_RUN + 2` input patch
+## gathered once, a product with `SV_C2_RUN` times the output channels; the runs' outputs are already in pixel order.
+## `fb`: a folded batch norm's bias, a row (`SvPitch.fbr`), then ReLU; none when empty.
+fn sv_c2r(m SvMat, fb List[float], xs List[float], h int, w int, c int, res List[float]) List[float]
+    g := SV_C2_RUN
+    nt := h * w / g
+    tk, nc, step, np := sv_c2_plan(nt, m)
+    xp := sv_pad_img(xs, h, w, c)
+    parts := [sv_c2r_part(m, fb, res, xp, h, w, c, j % nc * tk, nt.min((j % nc + 1) * tk), j / nc * step, m.rows.min((j / nc + 1) * step)) par for j in 0..np * nc]
+    sv_join(parts, nt, m.rows, tk, nc, step, np)
+
+## `xp`: the image padded with a pixel of zeros all round (`sv_pad_img`), so each of a run's three patch rows is one
+## slice.
+fn sv_c2r_part(m SvMat, fb List[float], res List[float], xp List[float], h int, w int, c int, a int, b int, r0 int, r1 int) List[float]
+    g := SV_C2_RUN
+    wr := w / g
+    pw := (w + 2) * c
+    zs := [0.0 for _c in 3 * (g + 2) * c..m.cols]
+    mut q := List[float]()
+    q.reserve((b - a) * m.cols)
+    for t in a..b
+        y := t / wr
+        x0 := t % wr * g
+        for dy in 0..3
+            at := (y + dy) * pw + x0 * c
+            q.extend(xp[at..at + (g + 2) * c])
+        q.extend(zs)
+    n := r1 - r0
+    rb := 4 * m.cols
+    mut sc := List[float]()
+    sc.reserve((b - a) * n)
+    sc.scores32_f32(q, 0, b - a, m.d, m.off + r0 * rb, rb, m.cols, n, 1.0)
+    if fb.is_empty()
+        return sc
+    sv_bias_relu(sc, fb[r0..r1], n, b - a, res, a * m.rows + r0, m.rows)
+
+## Batch norm `p` (running statistics, eps 1e-5) over the last axis (`c` channels), then ReLU when `relu`.
+pub fn sv_bn(wt SvWeights, p str, xs List[float], c int, relu bool) List[float]
+    m := wt.vec("{p}.running_mean")
+    v := wt.vec("{p}.running_var")
+    g := if wt.has("{p}.weight") then wt.vec("{p}.weight") else [1.0 for _i in 0..c]
+    b := if wt.has("{p}.bias") then wt.vec("{p}.bias") else [0.0 for _i in 0..c]
+    k := [sv_r(g[i] / (v[i] + 0.00001).sqrt()) for i in 0..c]
+    n := xs.len()
+    parts := [sv_bn_part(xs, c, m, k, b, relu, s * SV_EW, n.min(s * SV_EW + SV_EW)) par for s in 0..(n + SV_EW - 1) / SV_EW]
+    parts.flatten()
+
+## 3x3 (or 1x1) convolution weights `[out][in][kh][kw]` as rows of `[kh][kw][in]`; transposed ones (`[in][out][kh][kw]`)
+## when `tr`.
+fn sv_c2_w(xs List[float], sh List[int], tr bool) SvMat
+    ci := if tr then sh[0] else sh[1]
+    co := if tr then sh[1] else sh[0]
+    k := sh[2]
+    if tr
+        return sv_pack(xs, co, k * k * ci, |o, col| ((col % ci * co + o) * k + col / ci / k) * k + col / ci % k)
+    sv_pack(xs, co, k * k * ci, |o, col| ((o * ci + col % ci) * k + col / ci / k) * k + col / ci % k)
+
+## A 3x3 convolution (padding 1, stride 1) of an `h` by `w` image of `c` channels with the weights of `sv_c2_w`; with
+## `tr`, the stride-2 transposed one (padding 1, output padding 1) to `2h` by `2w`.
+fn sv_c2(m SvMat, bias List[float], xs List[float], h int, w int, c int, tr bool, relu bool, res List[float]) List[float]
+    oh := if tr then 2 * h else h
+    ow := if tr then 2 * w else w
+    nt := oh * ow
+    tk, nc, step, np := sv_c2_plan(nt, m)
+    parts := [sv_c2_part(m, bias, res, xs, h, w, c, tr, relu, ow, j % nc * tk, nt.min((j % nc + 1) * tk), j / nc * step, m.rows.min((j / nc + 1) * step)) par for j in 0..np * nc]
+    sv_join(parts, nt, m.rows, tk, nc, step, np)
+
+## Output pixels `a` to `b - 1` (row-major, `ow` a row) of `sv_c2`, output channels `r0` to `r1 - 1`: their 3x3 taps
+## gathered, then the product on this task.
+fn sv_c2_part(m SvMat, bias List[float], res List[float], xs List[float], h int, w int, c int, tr bool, relu bool, ow int, a int, b int, r0 int, r1 int) List[float]
+    mut g := List[float]()
+    g.reserve((b - a) * m.cols)
+    for q in a..b
+        y := q / ow
+        x := q % ow
+        for dy in 0..3
+            for dx in 0..3
+                mut i := -1
+                mut j := -1
+                if tr
+                    ya := y + 1 - dy
+                    xb := x + 1 - dx
+                    if ya % 2 == 0 and xb % 2 == 0
+                        i = ya / 2
+                        j = xb / 2
+                else
+                    i = y + dy - 1
+                    j = x + dx - 1
+                if i < 0 or i >= h or j < 0 or j >= w
+                    for _c in 0..c
+                        g.push(0.0)
+                else
+                    g.extend(xs[(i * w + j) * c..(i * w + j + 1) * c])
+        for _c in 9 * c..m.cols
+            g.push(0.0)
+    n := r1 - r0
+    rb := 4 * m.cols
+    nt := b - a
+    mut sc := List[float]()
+    sc.reserve(nt * n)
+    sc.scores32_f32(g, 0, nt, m.d, m.off + r0 * rb, rb, m.cols, n, 1.0)
+    if relu
+        return sv_bias_relu(sc, bias[r0..r1], n, nt, res, a * m.rows + r0, m.rows)
+    if bias.is_empty()
+        return sc
+    sv_post_bias(sc, bias[r0..r1], n, nt, false)
+
+## An `h` by `w` image of `c` channels with a pixel of zeros all round: `h + 2` by `w + 2`.
+fn sv_pad_img(xs List[float], h int, w int, c int) List[float]
+    pw := (w + 2) * c
+    mut out := List[float]()
+    out.reserve((h + 2) * pw)
+    out.extend([0.0 for _i in 0..pw + c])
+    for i in 0..h
+        out.extend(xs[i * w * c..(i + 1) * w * c])
+        out.extend([0.0 for _i in 0..2 * c])
+    out.extend([0.0 for _i in 0..pw - c])
+    out
+
+## Two images of `c` channels a pixel side by side: `n` pixels of `2c` (`a`'s channels first).
+fn sv_cat_px(a List[float], b List[float], n int, c int) List[float]
+    mut out := List[float]()
+    out.reserve(2 * n * c)
+    for q in 0..n
+        out.extend(a[q * c..(q + 1) * c])
+        out.extend(b[q * c..(q + 1) * c])
+    out
+
+## A residual block: conv, batch norm, ReLU twice, plus the input (through a 1x1 convolution with bias when the width
+## changes).
+fn SvPitch.cbr(self, p str, xs List[float], h int, w int, c int) List[float]
+    # Each convolution's batch norm and ReLU are folded into it (`sv_fold`), and the block's sum into the second.
+    a := self.c2("{p}.conv.0.weight", List[float](), xs, h, w, c, List[float]())
+    if wt.has("{p}.shortcut.weight")
+        s := sv_mm(wt.mat("{p}.shortcut.weight"), wt.vec("{p}.shortcut.bias"), xs, h * w)
+        return self.c2("{p}.conv.3.weight", List[float](), a, h, w, wt.shape("{p}.conv.0.weight")[0], s)
+    self.c2("{p}.conv.3.weight", List[float](), a, h, w, wt.shape("{p}.conv.0.weight")[0], xs)
+
+## 2x2 average pooling.
+fn sv_pool2(xs List[float], h int, w int, c int) List[float]
+    [sv_r((xs[((2 * y) * w + 2 * x) * c + ch] + xs[((2 * y) * w + 2 * x + 1) * c + ch] + xs[((2 * y + 1) * w + 2 * x) * c + ch] + xs[((2 * y + 1) * w + 2 * x + 1) * c + ch]) * 0.25) for y in 0..h / 2 for x in 0..w / 2 for ch in 0..c]
+
+## The 360 pitch-bin saliences of each of `nf` frames of the tracker's log mels (`[frame][band]`).
+pub fn SvPitch.salience(self, mel List[float], nf int) List[float]
+    nm := 128
+    t := (nf + 31) / 32 * 32
+    mut x := mel
+    x.extend([0.0 for _i in 0..(t - nf) * nm])
+    x = sv_bn(wt, "pitch.unet.encoder.bn", x, 1, false)
+    prof := (env.get("SV_PROF") else "") == "1"
+    mut tp := time.mono_ns()
+    mut h := t
+    mut w := nm
+    mut c := 1
+    mut cats := List[List[float]]()
+    mut l := 0
+    while wt.has("pitch.unet.encoder.layers.{l}.conv.0.conv.0.weight")
+        mut b := 0
+        while wt.has("pitch.unet.encoder.layers.{l}.conv.{b}.conv.0.weight")
+            p := "pitch.unet.encoder.layers.{l}.conv.{b}"
+            x = self.cbr(p, x, h, w, c)
+            c = wt.shape("{p}.conv.0.weight")[0]
+            b += 1
+        cats.push(x)
+        if prof
+            io.eprint("enc {l}: {h} x {w} x {c}: {(time.mono_ns() - tp) / 1000000} ms")
+            tp = time.mono_ns()
+        x = sv_pool2(x, h, w, c)
+        h /= 2
+        w /= 2
+        l += 1
+    l = 0
+    while wt.has("pitch.unet.intermediate.layers.{l}.conv.0.conv.0.weight")
+        mut b := 0
+        while wt.has("pitch.unet.intermediate.layers.{l}.conv.{b}.conv.0.weight")
+            p := "pitch.unet.intermediate.layers.{l}.conv.{b}"
+            x = self.cbr(p, x, h, w, c)
+            c = wt.shape("{p}.conv.0.weight")[0]
+            b += 1
+        l += 1
+    if prof
+        io.eprint("middle: {h} x {w} x {c}: {(time.mono_ns() - tp) / 1000000} ms")
+        tp = time.mono_ns()
+    l = 0
+    while wt.has("pitch.unet.decoder.layers.{l}.conv1.0.weight")
+        p := "pitch.unet.decoder.layers.{l}"
+        co := wt.shape("{p}.conv1.0.weight")[1]
+        u := sv_c2t(c2t.get("{p}.conv1.0.weight") else unreachable("phases"), fbt.get("{p}.conv1.0.weight") else List[float](), x, h, w, c)
+        h *= 2
+        w *= 2
+        sk := cats[cats.len() - 1 - l]
+        x = sv_cat_px(u, sk, h * w, co)
+        c = 2 * co
+        mut b := 0
+        while wt.has("{p}.conv2.{b}.conv.0.weight")
+            x = self.cbr("{p}.conv2.{b}", x, h, w, c)
+            c = wt.shape("{p}.conv2.{b}.conv.0.weight")[0]
+            b += 1
+        if prof
+            io.eprint("dec {l}: {h} x {w} x {c}: {(time.mono_ns() - tp) / 1000000} ms")
+            tp = time.mono_ns()
+        l += 1
+    oc := wt.shape("pitch.cnn.weight")[0]
+    y := self.c2("pitch.cnn.weight", wt.vec("pitch.cnn.bias"), x, h, w, c, List[float]())
+    # `[time][freq][3]` to `[time][3 * freq]`, channel-major as the reference flattens it.
+    feat := [y[(q * w + f) * oc + ch] for q in 0..h for ch in 0..oc for f in 0..w]
+    if prof
+        io.eprint("mid+cnn: {(time.mono_ns() - tp) / 1000000} ms")
+        tp = time.mono_ns()
+    g := sv_bigru(wt, "pitch.fc.0.gru", feat, h)
+    if prof
+        io.eprint("gru: {(time.mono_ns() - tp) / 1000000} ms")
+    s := sv_mm(wt.mat("pitch.fc.1.weight"), wt.vec("pitch.fc.1.bias"), g, h)
+    nb := s.len() / h
+    [sv_r(1.0 / (1.0 + (-v).exp())) for v in s[0..nf * nb]]
+
+## A bidirectional one-layer GRU `p` over `nt` tokens: `[forward, backward]` hidden states a token.
+pub fn sv_bigru(wt SvWeights, p str, xs List[float], nt int) List[float]
+    gis := [sv_mm(wt.mat("{p}.weight_ih_l0{sfx}"), wt.vec("{p}.bias_ih_l0{sfx}"), xs, nt) for sfx in ["", "_reverse"]]
+    dirs := [sv_gru(wt, p, if d == 0 then "" else "_reverse", gis[d], nt, d == 1) par for d in 0..2]
+    hd := dirs[0].len() / nt
+    [if i < hd then dirs[0][t * hd + i] else dirs[1][t * hd + i - hd] for t in 0..nt for i in 0..2 * hd]
+
+## One direction of `sv_bigru` from its input projections `gi` (PyTorch's gate order: reset, update, new).
+fn sv_gru(wt SvWeights, p str, sfx str, gi List[float], nt int, rev bool) List[float]
+    whh := wt.mat("{p}.weight_hh_l0{sfx}")
+    bhh := wt.vec("{p}.bias_hh_l0{sfx}")
+    hd := whh.rows / 3
+    mut h := [0.0 for _i in 0..hd]
+    mut out := [0.0 for _i in 0..nt * hd]
+    for s in 0..nt
+        t := if rev then nt - 1 - s else s
+        mut gh := List[float]()
+        gh.reserve(3 * hd)
+        gh.scores32_f32(h, 0, 1, whh.d, whh.off, 4 * whh.cols, whh.k, 3 * hd, 1.0)
+        for i in 0..hd
+            r := sv_r(1.0 / (1.0 + (-(gi[t * 3 * hd + i] + sv_r(gh[i] + bhh[i]))).exp()))
+            z := sv_r(1.0 / (1.0 + (-(gi[t * 3 * hd + hd + i] + sv_r(gh[hd + i] + bhh[hd + i]))).exp()))
+            n := sv_r(act_tanh(gi[t * 3 * hd + 2 * hd + i] + r * sv_r(gh[2 * hd + i] + bhh[2 * hd + i])))
+            h[i] = sv_r((1.0 - z) * n + z * h[i])
+            out[t * hd + i] = h[i]
+    out
+
+## The pitch in Hz of each frame from its saliences (0 when unvoiced): the cents of the nine bins around the peak
+## weighted by their saliences, when the peak is above `thred`.
+pub fn sv_decode_f0(sal List[float], nf int, thred float) List[float]
+    nb := sal.len() / nf.max(1)
+    mut out := List[float]()
+    for t in 0..nf
+        s := sal[t * nb..(t + 1) * nb]
+        mut c := 0
+        for i in 0..nb
+            if s[i] > s[c]
+                c = i
+        if s[c] <= thred
+            out.push(0.0)
+            continue
+        mut ps := 0.0
+        mut ws := 0.0
+        for i in c - 4..c + 5
+            if i >= 0 and i < nb
+                cents := 20.0 * i.to_float() + 1997.3794084376191
+                ps += s[i] * cents
+                ws += s[i]
+        cents := ps / ws
+        f := 10.0 * 2.0.pow(cents / 1200.0)
+        out.push(if f == 10.0 then 0.0 else f)
+    out
+
+## The tracker's log mel spectrogram of 16 kHz `audio`: centered 1024-sample Hann frames (reflected edges) every 160
+## samples, magnitudes through 128 HTK-scale filters (30 Hz to 8 kHz, Slaney area norm), `ln` floored at 1e-5.
+## `[frame][band]`.
+pub fn sv_pitch_mel(audio List[float]) List[float]
+    nfft := 1024
+    nbin := nfft / 2 + 1
+    nm := 128
+    nf := 1 + audio.len() / 160
+    win := [0.5 - 0.5 * (float.TAU * i.to_float() / nfft.to_float()).cos() for i in 0..nfft]
+    mut dft := List[float]()
+    for k in 0..nbin
+        for i in 0..nfft
+            dft.push(win[i] * (float.TAU * ((k * i) % nfft).to_float() / nfft.to_float()).cos())
+        for i in 0..nfft
+            dft.push(-win[i] * (float.TAU * ((k * i) % nfft).to_float() / nfft.to_float()).sin())
+    db := sv_f32_bytes(dft)
+    lo := sv_htk(30.0)
+    hi := sv_htk(8000.0)
+    pts := [700.0 * (10.0.pow((lo + (hi - lo) * i.to_float() / (nm + 1).to_float()) / 2595.0) - 1.0) for i in 0..nm + 2]
+    mut fb := List[float]()
+    for b in 0..nm
+        en := 2.0 / (pts[b + 2] - pts[b])
+        for k in 0..nbin
+            fk := 8000.0 * k.to_float() / (nbin - 1).to_float()
+            lower := (fk - pts[b]) / (pts[b + 1] - pts[b])
+            upper := (pts[b + 2] - fk) / (pts[b + 2] - pts[b + 1])
+            fb.push(sv_r(lower.min(upper).max(0.0) * en))
+    fbb := sv_f32_bytes(fb)
+    parts := [sv_pmel_part(audio, db, fbb, c * 64, nf.min(c * 64 + 64)) par for c in 0..(nf + 63) / 64]
+    parts.flatten()
+
+fn sv_htk(f float) float
+    2595.0 * (1.0 + f / 700.0).log10()
+
+fn sv_pmel_part(audio List[float], db bytes, fbb bytes, a int, b int) List[float]
+    nfft := 1024
+    nbin := nfft / 2 + 1
+    n := audio.len()
+    mut fr := List[float]()
+    fr.reserve((b - a) * nfft)
+    for f in a..b
+        for i in 0..nfft
+            p := f * 160 + i - nfft / 2
+            j := if p < 0 then -p elif p >= n then 2 * (n - 1) - p else p
+            fr.push(audio[j])
+    mut re := List[float]()
+    re.scores32_f32(fr, 0, b - a, db, 0, 4 * nfft, nfft, 2 * nbin, 1.0)
+    mut mag := List[float]()
+    mag.reserve((b - a) * nbin)
+    for i in 0..(b - a) * nbin
+        mag.push(sv_r((re[2 * i] * re[2 * i] + re[2 * i + 1] * re[2 * i + 1]).sqrt()))
+    mut ms := List[float]()
+    ms.scores32_f32(mag, 0, b - a, fbb, 0, 4 * nbin, nbin, 128, 1.0)
+    [sv_r(v.max(0.00001).ln()) for v in ms]

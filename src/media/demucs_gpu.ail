@@ -1,0 +1,845 @@
+# The source splitter on the GPU (`ail-llm demucs --gpu`): the network of demucs.ail with every layer on the device
+# and the STFT, its inverse and the normalizations on the CPU. A segment is always `DM_SEG` samples, so the whole
+# forward pass is built once at load as one list of jobs over fixed buffers (`DmGpu.jobs`), and each segment writes
+# its two inputs, runs that list in one submission and reads its two outputs. Every product (convolutions of any
+# kernel, stride, padding and dilation, the transposed convolutions as products over two input steps whose heads
+# are the four output phases, the linear layers, and attention's two products per head) is one kernel, `dmg_conv`:
+# a 64 x 64 tile of keys by heads in threadgroup memory, 16 numbers a step, as std.gpu.conv's windowed product, with
+# a 2-D key (output row, column) whose taps are read with zero padding from a channels-last input. The rest are
+# plain kernels: a line's mean and deviation, the norm with its affine and GELU, GLU, the residual branch's
+# norm + GLU + scale, layer norm, softmax, a transpose and adds. f32 throughout (weights are the file's halves
+# widened, so exact); the GPU's sums are in another order than the CPU's, so the stems differ in the last bits.
+use std.env
+use std.gpu
+use std.time
+
+## Weights of one product on the device: `heads` rows of `kk` = `kh * kw * cin` numbers (tap row, tap column,
+## input channel), and the bias (`hasb`).
+struct DmgConv
+    w gpu.Buffer
+    b gpu.Buffer
+    hasb bool
+    heads int
+    cin int
+    kh int
+    kw int
+    sh int
+    sw int
+    ph int
+    pw int
+    dh int
+    dw int
+
+struct DmgDLayer
+    c1 DmgConv
+    g1 gpu.Buffer
+    b1 gpu.Buffer
+    c2 DmgConv
+    g2 gpu.Buffer
+    b2 gpu.Buffer
+    s gpu.Buffer
+
+struct DmgTLayer
+    cross bool
+    q DmgConv
+    k DmgConv
+    v DmgConv
+    o DmgConv
+    l1 DmgConv
+    l2 DmgConv
+    n1g gpu.Buffer
+    n1b gpu.Buffer
+    n2g gpu.Buffer
+    n2b gpu.Buffer
+    n3g gpu.Buffer
+    n3b gpu.Buffer
+    nog gpu.Buffer
+    nob gpu.Buffer
+    g1 gpu.Buffer
+    g2 gpu.Buffer
+
+## The model on the device and the jobs of one segment's forward pass.
+pub struct DmGpu
+    dev gpu.Device
+    jobs List[gpu.Job]
+    ## The spectrogram input [2048][336][4] and the waveform input [DM_SEG][2]; the outputs [2048][336][16] and
+    ## [DM_SEG][8].
+    xin gpu.Buffer
+    xtin gpu.Buffer
+    xout gpu.Buffer
+    xtout gpu.Buffer
+    le int
+
+## One product's shape (`dmg_conv`): `n` keys, key `t` at output row `t / wo`, column `t % wo`; its taps read input
+## positions (`hin` by `win`, `xs` numbers apart, `cin` read from each) at `(row * sh - ph + i * dh, col * sw - pw +
+## j * dw)`, zeros outside. Head `h` is phase `h / pwid` and column `h % pwid` of output position (`row * omy + oay`,
+## `col * omx + oax`), the phase added to the row (`phase_y`) or the column; positions outside `oh` by `ow` are
+## dropped. Weight row `h` starts `h * wst` numbers in.
+struct DmgProd
+    n int
+    heads int
+    kk int
+    cin int
+    kw int
+    wo int
+    hin int
+    win int
+    sh int = 1
+    sw int = 1
+    ph int = 0
+    pw int = 0
+    dh int = 1
+    dw int = 1
+    xs int
+    wst int
+    ostride int
+    pwid int
+    omy int = 1
+    oay int = 0
+    omx int = 1
+    oax int = 0
+    oh int
+    ow int
+    bias bool = false
+    gelu bool = false
+    phase_y bool = false
+
+## The kernels by entry name, the device and the jobs being built.
+struct DmgB
+    dev gpu.Device
+    ps Map[str, gpu.Pipeline]
+    jobs List[gpu.Job]
+    ## Buffers of values that die inside a layer, by role, reused by every later layer they are big enough for
+    ## (the jobs run in order); a bigger one replaces it for the jobs after.
+    scr Map[str, gpu.Buffer]
+    scr_n Map[str, int]
+    bytes int
+
+## A scratch buffer for role `name` of at least `n` numbers.
+fn DmgB.scratch(mut self, name str, n int) gpu.Buffer ! Fail
+    if have := self.scr.get(name)
+        if (self.scr_n.get(name) else 0) >= n
+            return have
+    b := dmg_buf(self.dev, n)?
+    self.bytes += 4 * n
+    self.scr[name] = b
+    self.scr_n[name] = n
+    b
+
+## A buffer that outlives its layer.
+fn DmgB.keep(mut self, n int) gpu.Buffer ! Fail
+    self.bytes += 4 * n
+    dmg_buf(self.dev, n)
+
+fn dmg_buf(dev gpu.Device, n int) gpu.Buffer ! Fail
+    dev.buffer(n.max(1) * 4) else err
+        return Fail(msg: "GPU buffer of {n} numbers: {err.why}")
+
+fn dmg_up(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
+    b := dmg_buf(dev, xs.len())?
+    if xs.len() > 0
+        b.write_f32(xs)
+    b
+
+fn dmg_halves(w DmW) List[float]
+    w.d.f16s_le(w.off, w.rows * w.cols)
+
+fn dmg_conv_of(dev gpu.Device, cv DmConv) DmgConv ! Fail
+    w := cv.w
+    DmgConv(
+        w: dmg_up(dev, dmg_halves(w))?,
+        b: dmg_up(dev, w.bias)?,
+        hasb: w.bias.len() > 0,
+        heads: w.rows,
+        cin: w.cols / (cv.kh * cv.kw),
+        kh: cv.kh,
+        kw: cv.kw,
+        sh: cv.sh,
+        sw: cv.sw,
+        ph: cv.ph,
+        pw: cv.pw,
+        dh: cv.dh,
+        dw: cv.dw,
+    )
+
+fn dmg_lin_of(dev gpu.Device, w DmW) DmgConv ! Fail
+    dmg_conv_of(dev, DmConv(w: w, kh: 1, kw: 1))
+
+## A transposed convolution (kernel 8, stride 4, cut 2) as a product over two input steps (`i0 - 1`, `i0`) whose
+## `4 co` heads are the output phases: head `(r, o)` holds kernel taps `r + 4` (step `i0 - 1`) then `r` (step `i0`).
+fn dmg_convtr_of(dev gpu.Device, dd DmDec, freq bool) DmgConv ! Fail
+    w := dd.convtr
+    co := dd.cout
+    ci := w.cols
+    all := dmg_halves(w)
+    mut o := List[float]()
+    o.reserve(8 * co * ci)
+    mut b := List[float]()
+    for r in 0..4
+        for c in 0..co
+            o.extend(all[((r + 4) * co + c) * ci..((r + 4) * co + c + 1) * ci])
+            o.extend(all[(r * co + c) * ci..(r * co + c + 1) * ci])
+            b.push(dd.bias[c])
+    DmgConv(
+        w: dmg_up(dev, o)?,
+        b: dmg_up(dev, b)?,
+        hasb: true,
+        heads: 4 * co,
+        cin: ci,
+        kh: if freq then 2 else 1,
+        kw: if freq then 1 else 2,
+        sh: 1,
+        sw: 1,
+        ph: if freq then 1 else 0,
+        pw: if freq then 0 else 1,
+        dh: 1,
+        dw: 1,
+    )
+
+fn dmg_dlayers(dev gpu.Device, ls List[DmDLayer]) List[DmgDLayer] ! Fail
+    mut out := List[DmgDLayer]()
+    for l in ls
+        out.push(DmgDLayer(
+            c1: dmg_conv_of(dev, l.conv1)?,
+            g1: dmg_up(dev, l.g1)?,
+            b1: dmg_up(dev, l.b1)?,
+            c2: dmg_lin_of(dev, l.w2)?,
+            g2: dmg_up(dev, l.g2)?,
+            b2: dmg_up(dev, l.b2)?,
+            s: dmg_up(dev, l.scale)?,
+        ))
+    out
+
+fn dmg_tlayer(dev gpu.Device, l DmTLayer) DmgTLayer ! Fail
+    DmgTLayer(
+        cross: l.cross,
+        q: dmg_lin_of(dev, l.q)?,
+        k: dmg_lin_of(dev, l.k)?,
+        v: dmg_lin_of(dev, l.v)?,
+        o: dmg_lin_of(dev, l.out)?,
+        l1: dmg_lin_of(dev, l.lin1)?,
+        l2: dmg_lin_of(dev, l.lin2)?,
+        n1g: dmg_up(dev, l.n1g)?,
+        n1b: dmg_up(dev, l.n1b)?,
+        n2g: dmg_up(dev, l.n2g)?,
+        n2b: dmg_up(dev, l.n2b)?,
+        n3g: dmg_up(dev, l.n3g)?,
+        n3b: dmg_up(dev, l.n3b)?,
+        nog: dmg_up(dev, l.nog)?,
+        nob: dmg_up(dev, l.nob)?,
+        g1: dmg_up(dev, l.gamma1)?,
+        g2: dmg_up(dev, l.gamma2)?,
+    )
+
+# ---------------------------------------------------------------- jobs
+
+fn DmgB.prod(mut self, s DmgProd, w gpu.Buffer, woff int, x gpu.Buffer, xoff int, b gpu.Buffer, out gpu.Buffer, ooff int)
+    tiles := ((s.n + 63) / 64) * ((s.heads + 63) / 64)
+    flags := (if s.bias then 1 else 0) + (if s.gelu then 4 else 0) + (if s.phase_y then 8 else 0)
+    self.jobs.push(gpu.Job(
+        p: self.ps["dmg_conv"],
+        bufs: [w, x, b, out],
+        consts: [
+            s.n,
+            s.heads,
+            s.kk,
+            s.cin,
+            s.kw,
+            s.wo,
+            s.hin,
+            s.win,
+            s.sh,
+            s.sw,
+            s.ph,
+            s.pw,
+            s.dh,
+            s.dw,
+            s.xs,
+            s.wst,
+            s.ostride,
+            s.pwid,
+            s.omy,
+            s.oay,
+            s.omx,
+            s.oax,
+            s.oh,
+            s.ow,
+            flags,
+        ],
+        n: tiles * 256,
+        tg: 256,
+        offs: [woff, xoff, 0, ooff],
+    ))
+
+## Convolution `c` over `x` (`h` by `w` positions of `c.cin`; `wpad` the width the output size comes from, past
+## `w` zeros) into a new buffer; its height and width.
+## `scr` names the scratch role of the result ("" for a buffer of its own).
+fn DmgB.conv(mut self, c DmgConv, x gpu.Buffer, h int, w int, wpad int, gelu bool, scr str)(gpu.Buffer, int, int) ! Fail
+    ho := (h + 2 * c.ph - c.dh * (c.kh - 1) - 1) / c.sh + 1
+    wo := (wpad + 2 * c.pw - c.dw * (c.kw - 1) - 1) / c.sw + 1
+    out := if scr == "" then self.keep(ho * wo * c.heads)? else self.scratch(scr, ho * wo * c.heads)?
+    self.prod(DmgProd(
+        n: ho * wo,
+        heads: c.heads,
+        kk: c.kh * c.kw * c.cin,
+        cin: c.cin,
+        kw: c.kw,
+        wo: wo,
+        hin: h,
+        win: w,
+        sh: c.sh,
+        sw: c.sw,
+        ph: c.ph,
+        pw: c.pw,
+        dh: c.dh,
+        dw: c.dw,
+        xs: c.cin,
+        wst: c.kh * c.kw * c.cin,
+        ostride: c.heads,
+        pwid: c.heads,
+        oh: ho,
+        ow: wo,
+        bias: c.hasb,
+        gelu: gelu,
+    ), c.w, 0, x, 0, c.b, out, 0)
+    (out, ho, wo)
+
+## A linear layer over `n` positions.
+fn DmgB.lin(mut self, c DmgConv, x gpu.Buffer, n int, gelu bool, scr str) gpu.Buffer ! Fail
+    r := self.conv(c, x, 1, n, n, gelu, scr)?
+    r.0
+
+fn DmgB.ew(mut self, entry str, bufs List[gpu.Buffer], consts List[int], n int)
+    self.jobs.push(gpu.Job(p: self.ps[entry], bufs: bufs, consts: consts, n: n, tg: 256))
+
+## One threadgroup a row.
+fn DmgB.rows(mut self, entry str, bufs List[gpu.Buffer], consts List[int], rows int)
+    self.jobs.push(gpu.Job(p: self.ps[entry], bufs: bufs, consts: consts, n: rows * 256, tg: 256))
+
+## Group norm with one group a line (`nl` lines of `len` numbers, `c` channels), affine, then GELU when `gelu`,
+## in place.
+fn DmgB.gnorm(mut self, x gpu.Buffer, nl int, len int, c int, g gpu.Buffer, b gpu.Buffer, gelu bool) ! Fail
+    st := self.scratch("stats", 2 * nl)?
+    self.rows("dmg_lstats", [x, st], [len], nl)
+    self.ew("dmg_lnorm", [x, st, g, b], [nl * len, len, c, if gelu then 1 else 0], nl * len)
+
+fn DmgB.add(mut self, x gpu.Buffer, t gpu.Buffer, n int)
+    self.ew("dmg_addt", [x, t], [n, n, n], n)
+
+## The residual branches on `y` (`h` lines of `w` positions of `c`), in place.
+fn DmgB.dconv(mut self, y gpu.Buffer, h int, w int, c int, ls List[DmgDLayer]) ! Fail
+    for l in ls
+        a, _, _ := self.conv(l.c1, y, h, w, w, false, "dc.a")?
+        hid := l.c1.heads
+        self.gnorm(a, h, w * hid, hid, l.g1, l.b1, true)?
+        z := self.lin(l.c2, a, h * w, false, "dc.z")?
+        st := self.scratch("stats", 2 * h)?
+        self.rows("dmg_lstats", [z, st], [w * 2 * c], h)
+        self.ew("dmg_glures", [y, z, st, l.g2, l.b2, l.s], [h * w * c, c, w], h * w * c)
+
+fn DmgB.glu(mut self, y gpu.Buffer, n int, c int, scr str) gpu.Buffer ! Fail
+    out := if scr == "" then self.keep(n * c)? else self.scratch(scr, n * c)?
+    self.ew("dmg_glu", [y, out], [n * c, c], n * c)
+    out
+
+## An encoder layer on `x` (`h` by `w` positions of `c`, `wpad` as `conv`).
+fn DmgB.enc(mut self, e DmEnc, x gpu.Buffer, h int, w int, wpad int)(gpu.Buffer, int, int) ! Fail
+    cv := dmg_conv_of(self.dev, e.conv)?
+    y, ho, wo := self.conv(cv, x, h, w, wpad, true, "enc.y")?
+    co := cv.heads
+    self.dconv(y, ho, wo, co, dmg_dlayers(self.dev, e.dconv)?)?
+    z := self.lin(dmg_lin_of(self.dev, e.rewrite)?, y, ho * wo, false, "rw")?
+    (self.glu(z, ho * wo, co, "")?, ho, wo)
+
+## A decoder layer: `x += skip`, the rewrite and GLU, the residual branches, the transposed convolution along
+## the rows (`freq`, to `4 h` rows) or the columns (to `out_len`).
+fn DmgB.dec(mut self, dd DmDec, x gpu.Buffer, skip gpu.Buffer, h int, w int, c int, freq bool, out_len int)(
+    gpu.Buffer,
+    int,
+    int,
+) ! Fail
+    self.add(x, skip, h * w * c)
+    rw := dmg_conv_of(self.dev, dd.rewrite)?
+    z, _, _ := self.conv(rw, x, h, w, w, false, "rw")?
+    y := self.glu(z, h * w, c, "dec.y")?
+    self.dconv(y, h, w, c, dmg_dlayers(self.dev, dd.dconv)?)?
+    ct := dmg_convtr_of(self.dev, dd, freq)?
+    co := dd.cout
+    oh := if freq then 4 * h else 1
+    ow := if freq then w else out_len
+    out := self.keep(oh * ow * co)?
+    self.prod(DmgProd(
+        n: (if freq then h + 1 else 1) * (if freq then w else w + 1),
+        heads: 4 * co,
+        kk: 2 * c,
+        cin: c,
+        kw: ct.kw,
+        wo: if freq then w else w + 1,
+        hin: h,
+        win: w,
+        ph: ct.ph,
+        pw: ct.pw,
+        xs: c,
+        wst: 2 * c,
+        ostride: co,
+        pwid: co,
+        omy: if freq then 4 else 1,
+        oay: if freq then -2 else 0,
+        omx: if freq then 1 else 4,
+        oax: if freq then 0 else -2,
+        oh: oh,
+        ow: ow,
+        bias: true,
+        gelu: not dd.last,
+        phase_y: freq,
+    ), ct.w, 0, y, 0, ct.b, out, 0)
+    (out, oh, ow)
+
+## Layer norm of `n` rows of `c` into a new buffer.
+fn DmgB.ln(mut self, x gpu.Buffer, n int, c int, g gpu.Buffer, b gpu.Buffer, scr str) gpu.Buffer ! Fail
+    out := if scr == "" then self.keep(n * c)? else self.scratch(scr, n * c)?
+    self.rows("dmg_ln", [x, out, g, b], [c], n)
+    out
+
+## Multi-head attention (8 heads) of the `nq` normed tokens `qx` over the `nk` normed tokens `kx`.
+fn DmgB.attn(mut self, l DmgTLayer, qx gpu.Buffer, nq int, kx gpu.Buffer, nk int) gpu.Buffer ! Fail
+    c := l.q.heads
+    heads := 8
+    hd := c / heads
+    q := self.lin(l.q, qx, nq, false, "at.q")?
+    k := self.lin(l.k, kx, nk, false, "at.k")?
+    v := self.lin(l.v, kx, nk, false, "at.v")?
+    vt := self.scratch("at.vt", nk * c)?
+    self.ew("dmg_transpose", [v, vt], [nk * c, nk, c], nk * c)
+    s := self.scratch("at.s", nq * nk)?
+    o := self.scratch("at.o", nq * c)?
+    scale := dmg_f32_bits(1.0 / hd.to_float().sqrt())
+    for h in 0..heads
+        self.prod(DmgProd(
+            n: nq,
+            heads: nk,
+            kk: hd,
+            cin: hd,
+            kw: 1,
+            wo: nq,
+            hin: 1,
+            win: nq,
+            xs: c,
+            wst: c,
+            ostride: nk,
+            pwid: nk,
+            oh: 1,
+            ow: nq,
+        ), k, 4 * h * hd, q, 4 * h * hd, k, s, 0)
+        self.rows("dmg_softmax", [s], [nk, scale], nq)
+        self.prod(DmgProd(
+            n: nq,
+            heads: hd,
+            kk: nk,
+            cin: nk,
+            kw: 1,
+            wo: nq,
+            hin: 1,
+            win: nq,
+            xs: nk,
+            wst: nk,
+            ostride: c,
+            pwid: hd,
+            oh: 1,
+            ow: nq,
+        ), vt, 4 * h * hd * nk, s, 0, vt, o, 4 * h * hd)
+    self.lin(l.o, o, nq, false, "at.out")
+
+## A transformer layer on `x` (`n` tokens of `c`), in place; a cross layer attends to `kv` (`nk` tokens).
+fn DmgB.tlayer(mut self, l DmgTLayer, x gpu.Buffer, n int, kv gpu.Buffer, nk int) ! Fail
+    c := l.q.heads
+    y := self.ln(x, n, c, l.n1g, l.n1b, "tl.y")?
+    a := if l.cross then self.attn(l, y, n, self.ln(kv, nk, c, l.n2g, l.n2b, "tl.kv")?, nk)? else self.attn(l, y, n, y, n)?
+    self.ew("dmg_addsc", [x, a, l.g1], [n * c, c], n * c)
+    y2 := self.ln(x, n, c, l.n3g, l.n3b, "tl.y")?
+    f1 := self.lin(l.l1, y2, n, true, "tl.f1")?
+    f := self.lin(l.l2, f1, n, false, "tl.f")?
+    self.ew("dmg_addsc", [x, f, l.g2], [n * c, c], n * c)
+    self.gnorm(x, 1, n * c, c, l.nog, l.nob, false)?
+
+## The f32 bits of `v` (a kernel constant).
+fn dmg_f32_bits(v float) int
+    mut o := List[u8]()
+    o.push_f32_le(v)
+    bytes.from_list(o).u32_le(0)
+
+fn dmg_copy(mut b DmgB, x gpu.Buffer, n int) gpu.Buffer ! Fail
+    out := b.scratch("tr.old", n)?
+    b.ew("dmg_copy", [x, out], [n], n)
+    out
+
+## The model `m` on the system's GPU: its weights in f32 device buffers and the jobs of one segment.
+pub fn dmg_load(m Demucs) DmGpu ! Fail
+    dev := gpu.open() else err
+        return Fail(msg: "no GPU: {err.why}")
+    lib := dev.library(DMG_MSL) else err
+        return Fail(msg: "demucs GPU kernels: {err.why}")
+    mut ps := Map[str, gpu.Pipeline]()
+    for e in ["dmg_conv", "dmg_lstats", "dmg_lnorm", "dmg_glures", "dmg_glu", "dmg_addt", "dmg_addsc", "dmg_ln", "dmg_softmax", "dmg_transpose", "dmg_copy"]
+        ps[e] = lib.pipeline(dev, e) else err
+            return Fail(msg: "demucs GPU kernel {e}: {err.why}")
+    mut b := DmgB(dev: dev, ps: ps, jobs: [], scr: Map[str, gpu.Buffer](), scr_n: Map[str, int](), bytes: 0)
+    n := DM_SEG
+    le := (n + DM_HOP - 1) / DM_HOP
+    nb := DM_NFFT / 2
+    xin := dmg_buf(dev, nb * le * 4)?
+    xtin := dmg_buf(dev, n * 2)?
+    mut x := xin
+    mut xt := xtin
+    mut fh := nb
+    mut c := 4
+    mut tl := n
+    mut ct := 2
+    mut saved := List[gpu.Buffer]()
+    mut saved_t := List[gpu.Buffer]()
+    mut lens_t := List[int]()
+    for i in 0..4
+        lens_t.push(tl)
+        tlp := (tl + 3) / 4 * 4
+        yt, _, wt := b.enc(m.tenc[i], xt, 1, tl, tlp)?
+        xt = yt
+        tl = wt
+        ct = m.tenc[i].conv.w.rows
+        saved_t.push(xt)
+        y, ho, _ := b.enc(m.enc[i], x, fh, le, le)?
+        fh = ho
+        c = m.enc[i].conv.w.rows
+        if i == 0
+            # The frequency embedding: row `f` of the table on every frame.
+            b.ew("dmg_addt", [y, dmg_up(dev, m.femb)?], [fh * le * c, le * c, c], fh * le * c)
+        x = y
+        saved.push(x)
+    # The cross-domain transformer.
+    ntok := fh * le
+    up := dmg_lin_of(dev, m.up)?
+    cz := up.heads
+    z0 := b.lin(up, x, ntok, false, "tr.in")?
+    z := b.ln(z0, ntok, cz, dmg_up(dev, m.nig)?, dmg_up(dev, m.nib)?, "")?
+    b.add(z, dmg_up(dev, dm_pos2d(cz, fh, le))?, ntok * cz)
+    zt0 := b.lin(dmg_lin_of(dev, m.up_t)?, xt, tl, false, "tr.in")?
+    zt := b.ln(zt0, tl, cz, dmg_up(dev, m.nitg)?, dmg_up(dev, m.nitb)?, "")?
+    b.add(zt, dmg_up(dev, dm_pos1d(cz, tl))?, tl * cz)
+    for i in 0..5
+        l := dmg_tlayer(dev, m.layers[i])?
+        lt := dmg_tlayer(dev, m.layers_t[i])?
+        if i % 2 == 0
+            b.tlayer(l, z, ntok, z, 0)?
+            b.tlayer(lt, zt, tl, zt, 0)?
+        else
+            old := dmg_copy(mut b, z, ntok * cz)?
+            b.tlayer(l, z, ntok, zt, tl)?
+            b.tlayer(lt, zt, tl, old, ntok)?
+    x = b.lin(dmg_lin_of(dev, m.down)?, z, ntok, false, "")?
+    xt = b.lin(dmg_lin_of(dev, m.down_t)?, zt, tl, false, "")?
+    for i in 0..4
+        skip := saved.pop() else return Fail(msg: "demucs GPU: skips")
+        y, ho, _ := b.dec(m.dec[i], x, skip, fh, le, c, true, 0)?
+        x = y
+        fh = ho
+        c = m.dec[i].cout
+        skt := saved_t.pop() else return Fail(msg: "demucs GPU: skips")
+        lt := lens_t.pop() else 0
+        yt, _, wt := b.dec(m.tdec[i], xt, skt, 1, tl, ct, false, lt)?
+        xt = yt
+        tl = wt
+        ct = m.tdec[i].cout
+    if env.get("DM_PROF") != none
+        io.eprint("demucs GPU: {b.jobs.len()} jobs, {b.bytes / 1048576} MB of activations")
+    DmGpu(dev: dev, jobs: b.jobs, xin: xin, xtin: xtin, xout: x, xtout: xt, le: le)
+
+## The model on one segment on the GPU, as `dm_forward`.
+pub fn dmg_forward(g DmGpu, p DmFft, win List[float], mix List[List[float]]) List[List[float]] ! Fail
+    prof := env.get("DM_PROF") != none
+    mut tp := time.mono_ns()
+    n := mix[0].len()
+    le := g.le
+    x, mean, std := dm_spec_in(p, win, mix)
+    xt, meant, stdt := dm_wave_in(mix)
+    g.xin.write_f32(x)
+    g.xtin.write_f32(xt)
+    if prof
+        io.eprint("stft+norm: {(time.mono_ns() - tp) / 1000000} ms")
+        tp = time.mono_ns()
+    g.dev.run_all(g.jobs) else err
+        return Fail(msg: "demucs on the GPU: {err.why}")
+    if prof
+        io.eprint("gpu ({g.jobs.len()} jobs): {(time.mono_ns() - tp) / 1000000} ms")
+        tp = time.mono_ns()
+    xo := g.xout.read_f32(DM_NFFT / 2 * le * 16)
+    xto := g.xtout.read_f32(n * 8)
+    out := [dm_out_chan(p, win, xo, xto, k, le, n, mean, std, meant, stdt) par for k in 0..8]
+    if prof
+        io.eprint("istft: {(time.mono_ns() - tp) / 1000000} ms")
+    out
+
+DMG_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // erf to about 1.2e-7 (Numerical Recipes' erfc), for the exact GELU.
+    static inline float dmg_erf(float x) \{
+        float z = fabs(x);
+        float t = 1.0f / (1.0f + 0.5f * z);
+        float r = t * exp(-z * z - 1.26551223f + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f + t * (-0.18628806f
+            + t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f)))))))));
+        return x >= 0.0f ? 1.0f - r : r - 1.0f;
+    }
+
+    static inline float dmg_gelu(float v) \{ return 0.5f * v * (1.0f + dmg_erf(v * 0.70710678118654752f)); }
+
+    // The product of every layer: a tile of 64 keys by 64 heads, 16 numbers a step, 256 threads of 4 x 4 sums.
+    kernel void dmg_conv(device const float *w [[buffer(0)]], device const float *x [[buffer(1)]],
+        device const float *bias [[buffer(2)]], device float *out [[buffer(3)]],
+        constant int &n [[buffer(4)]], constant int &heads [[buffer(5)]], constant int &kk [[buffer(6)]],
+        constant int &cin [[buffer(7)]], constant int &kw [[buffer(8)]], constant int &wo [[buffer(9)]],
+        constant int &hin [[buffer(10)]], constant int &win [[buffer(11)]], constant int &sh [[buffer(12)]],
+        constant int &sw [[buffer(13)]], constant int &ph [[buffer(14)]], constant int &pw [[buffer(15)]],
+        constant int &dh [[buffer(16)]], constant int &dw [[buffer(17)]], constant int &xs [[buffer(18)]],
+        constant int &wst [[buffer(19)]], constant int &ostride [[buffer(20)]], constant int &pwid [[buffer(21)]],
+        constant int &omy [[buffer(22)]], constant int &oay [[buffer(23)]], constant int &omx [[buffer(24)]],
+        constant int &oax [[buffer(25)]], constant int &oh [[buffer(26)]], constant int &ow [[buffer(27)]],
+        constant int &flags [[buffer(28)]],
+        uint gid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) \{
+        threadgroup float xsm[16 * 68];
+        threadgroup float wsm[16 * 68];
+        int tiles_n = (heads + 63) / 64;
+        int t0 = (int(gid) / tiles_n) * 64;
+        int h0 = (int(gid) % tiles_n) * 64;
+        int li = int(lid);
+        int tx = li % 16;
+        int ty = li / 16;
+        float acc[16];
+        for (int i = 0; i < 16; i++) acc[i] = 0.0f;
+        for (int k0 = 0; k0 < kk; k0 += 16) \{
+            for (int r = 0; r < 4; r++) \{
+                int e = li + 256 * r;
+                int i = e / 16;
+                int c = e % 16;
+                int k = k0 + c;
+                int t = t0 + i;
+                float v = 0.0f;
+                if (t < n && k < kk) \{
+                    int tap = k / cin;
+                    int kc = k - tap * cin;
+                    int ti = tap / kw;
+                    int tj = tap - ti * kw;
+                    int orow = t / wo;
+                    int ocol = t - orow * wo;
+                    int hi = orow * sh - ph + ti * dh;
+                    int wi = ocol * sw - pw + tj * dw;
+                    if (hi >= 0 && hi < hin && wi >= 0 && wi < win) v = x[(long(hi) * long(win) + long(wi)) * long(xs) + long(kc)];
+                }
+                xsm[c * 68 + i] = v;
+                int h = h0 + i;
+                float u = 0.0f;
+                if (h < heads && k < kk) u = w[long(h) * long(wst) + long(k)];
+                wsm[c * 68 + i] = u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int c = 0; c < 16; c++) \{
+                float a0 = xsm[c * 68 + ty];
+                float a1 = xsm[c * 68 + ty + 16];
+                float a2 = xsm[c * 68 + ty + 32];
+                float a3 = xsm[c * 68 + ty + 48];
+                float b0 = wsm[c * 68 + tx];
+                float b1 = wsm[c * 68 + tx + 16];
+                float b2 = wsm[c * 68 + tx + 32];
+                float b3 = wsm[c * 68 + tx + 48];
+                acc[0] = fma(a0, b0, acc[0]); acc[1] = fma(a0, b1, acc[1]); acc[2] = fma(a0, b2, acc[2]); acc[3] = fma(a0, b3, acc[3]);
+                acc[4] = fma(a1, b0, acc[4]); acc[5] = fma(a1, b1, acc[5]); acc[6] = fma(a1, b2, acc[6]); acc[7] = fma(a1, b3, acc[7]);
+                acc[8] = fma(a2, b0, acc[8]); acc[9] = fma(a2, b1, acc[9]); acc[10] = fma(a2, b2, acc[10]); acc[11] = fma(a2, b3, acc[11]);
+                acc[12] = fma(a3, b0, acc[12]); acc[13] = fma(a3, b1, acc[13]); acc[14] = fma(a3, b2, acc[14]); acc[15] = fma(a3, b3, acc[15]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (int j = 0; j < 4; j++) \{
+            int t = t0 + ty + 16 * j;
+            if (t >= n) continue;
+            int orow = t / wo;
+            int ocol = t - orow * wo;
+            for (int l = 0; l < 4; l++) \{
+                int h = h0 + tx + 16 * l;
+                if (h >= heads) continue;
+                int phase = h / pwid;
+                int col = h - phase * pwid;
+                int y = orow * omy + oay + ((flags & 8) != 0 ? phase : 0);
+                int xo = ocol * omx + oax + ((flags & 8) != 0 ? 0 : phase);
+                if (y < 0 || y >= oh || xo < 0 || xo >= ow) continue;
+                float v = acc[j * 4 + l];
+                if ((flags & 1) != 0) v = v + bias[h];
+                if ((flags & 4) != 0) v = dmg_gelu(v);
+                out[(long(y) * long(ow) + long(xo)) * long(ostride) + long(col)] = v;
+            }
+        }
+    }
+
+    // The mean and 1 / sqrt(variance + 1e-5) of each line of `len` numbers (one threadgroup a line).
+    kernel void dmg_lstats(device const float *x [[buffer(0)]], device float *st [[buffer(1)]],
+        constant int &len [[buffer(2)]], uint gid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) \{
+        threadgroup float red[256];
+        long base = long(gid) * long(len);
+        float s = 0.0f;
+        for (int i = int(lid); i < len; i += 256) s += x[base + long(i)];
+        red[lid] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (lid < k) red[lid] += red[lid + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float m = red[0] / float(len);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float q = 0.0f;
+        for (int i = int(lid); i < len; i += 256) \{
+            float d = x[base + long(i)] - m;
+            q += d * d;
+        }
+        red[lid] = q;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (lid < k) red[lid] += red[lid + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (lid == 0) \{
+            st[2 * gid] = m;
+            st[2 * gid + 1] = 1.0f / sqrt(red[0] / float(len) + 0.00001f);
+        }
+    }
+
+    // A line norm with its stats, the channel affine, GELU when `gelu`, in place.
+    kernel void dmg_lnorm(device float *x [[buffer(0)]], device const float *st [[buffer(1)]],
+        device const float *g [[buffer(2)]], device const float *b [[buffer(3)]],
+        constant int &total [[buffer(4)]], constant int &len [[buffer(5)]], constant int &c [[buffer(6)]],
+        constant int &gelu [[buffer(7)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= total) return;
+        int l = int(i) / len;
+        int j = int(i) % c;
+        float y = (x[i] - st[2 * l]) * st[2 * l + 1] * g[j] + b[j];
+        x[i] = gelu != 0 ? dmg_gelu(y) : y;
+    }
+
+    // The second half of a residual branch: `x += s * glu(norm(z))`, `z` 2c wide, lines of `per` positions.
+    kernel void dmg_glures(device float *x [[buffer(0)]], device const float *z [[buffer(1)]],
+        device const float *st [[buffer(2)]], device const float *g [[buffer(3)]], device const float *b [[buffer(4)]],
+        device const float *s [[buffer(5)]], constant int &total [[buffer(6)]], constant int &c [[buffer(7)]],
+        constant int &per [[buffer(8)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= total) return;
+        int p = int(i) / c;
+        int j = int(i) - p * c;
+        int l = p / per;
+        float m = st[2 * l];
+        float k = st[2 * l + 1];
+        long at = long(p) * long(2 * c);
+        float za = (z[at + j] - m) * k * g[j] + b[j];
+        float zb = (z[at + c + j] - m) * k * g[c + j] + b[c + j];
+        x[i] = x[i] + s[j] * za / (1.0f + exp(-zb));
+    }
+
+    kernel void dmg_glu(device const float *y [[buffer(0)]], device float *out [[buffer(1)]],
+        constant int &total [[buffer(2)]], constant int &c [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= total) return;
+        int p = int(i) / c;
+        int j = int(i) - p * c;
+        long at = long(p) * long(2 * c);
+        out[i] = y[at + j] / (1.0f + exp(-y[at + c + j]));
+    }
+
+    // x[i] += t[(i / per) * c + i % c]: a table added on every `per`-th block (per = c = total: plain add).
+    kernel void dmg_addt(device float *x [[buffer(0)]], device const float *t [[buffer(1)]],
+        constant int &total [[buffer(2)]], constant int &per [[buffer(3)]], constant int &c [[buffer(4)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= total) return;
+        x[i] = x[i] + t[(int(i) / per) * c + int(i) % c];
+    }
+
+    kernel void dmg_addsc(device float *x [[buffer(0)]], device const float *y [[buffer(1)]],
+        device const float *s [[buffer(2)]], constant int &total [[buffer(3)]], constant int &c [[buffer(4)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= total) return;
+        x[i] = x[i] + s[int(i) % c] * y[i];
+    }
+
+    kernel void dmg_ln(device const float *x [[buffer(0)]], device float *out [[buffer(1)]],
+        device const float *g [[buffer(2)]], device const float *b [[buffer(3)]], constant int &c [[buffer(4)]],
+        uint gid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) \{
+        threadgroup float red[256];
+        long base = long(gid) * long(c);
+        float s = 0.0f;
+        for (int i = int(lid); i < c; i += 256) s += x[base + long(i)];
+        red[lid] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (lid < k) red[lid] += red[lid + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float m = red[0] / float(c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float q = 0.0f;
+        for (int i = int(lid); i < c; i += 256) \{
+            float d = x[base + long(i)] - m;
+            q += d * d;
+        }
+        red[lid] = q;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (lid < k) red[lid] += red[lid + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float r = 1.0f / sqrt(red[0] / float(c) + 0.00001f);
+        for (int i = int(lid); i < c; i += 256) out[base + long(i)] = (x[base + long(i)] - m) * r * g[i] + b[i];
+    }
+
+    // Softmax of each row of `nk` scores times `scale` (its f32 bits), in place.
+    kernel void dmg_softmax(device float *s [[buffer(0)]], constant int &nk [[buffer(1)]], constant int &sb [[buffer(2)]],
+        uint gid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) \{
+        threadgroup float red[256];
+        float scale = as_type<float>(sb);
+        long base = long(gid) * long(nk);
+        float m = -3.0e38f;
+        for (int i = int(lid); i < nk; i += 256) m = max(m, s[base + long(i)] * scale);
+        red[lid] = m;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (lid < k) red[lid] = max(red[lid], red[lid + k]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float mx = red[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sum = 0.0f;
+        for (int i = int(lid); i < nk; i += 256) \{
+            float e = exp(s[base + long(i)] * scale - mx);
+            s[base + long(i)] = e;
+            sum += e;
+        }
+        red[lid] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (lid < k) red[lid] += red[lid + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv = 1.0f / red[0];
+        for (int i = int(lid); i < nk; i += 256) s[base + long(i)] = s[base + long(i)] * inv;
+    }
+
+    // out[j * nk + t] = v[t * c + j].
+    kernel void dmg_transpose(device const float *v [[buffer(0)]], device float *out [[buffer(1)]],
+        constant int &total [[buffer(2)]], constant int &nk [[buffer(3)]], constant int &c [[buffer(4)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= total) return;
+        int j = int(i) / nk;
+        int t = int(i) - j * nk;
+        out[i] = v[long(t) * long(c) + long(j)];
+    }
+
+    kernel void dmg_copy(device const float *x [[buffer(0)]], device float *out [[buffer(1)]],
+        constant int &total [[buffer(2)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= total) return;
+        out[i] = x[i];
+    }
+"""

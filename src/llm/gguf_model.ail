@@ -221,6 +221,7 @@ fn glin_rows(q QLin, dtype str, r0 int, r1 int) QLin
         aux: glin_rows_aux(q, r0, r1),
         q6f: q.q6f,
         sb: q.sb,
+        q8f: q.q8f,
         llr: q.llr,
         dv: q.dv,
     )
@@ -905,15 +906,43 @@ fn widen_some(d bytes, g Gguf, wide Set[str])(bytes, Gguf)
 ## the file.
 fn push_batch(mut buf List[u8], d bytes, g Gguf, wide Set[str], out Gguf, batch List[str])
     tw := tq2_widen()
-    parts := [widen_part(d, g.tensors[n], wide.contains(n), tw) par for n in batch]
+    # One region over the tensors and the parts of the large IQ ones
+    # (`iq_q6_range`): a task that waited on a region of its own would make
+    # the pool start a worker in its place, which then stays for the whole
+    # run, one runnable thread more than the cores.
+    mut jk := List[int]()
+    mut j0 := List[int]()
+    mut j1 := List[int]()
+    for k in 0..batch.len()
+        t := g.tensors[batch[k]]
+        if wide.contains(batch[k]) and IQ_AS_Q6.contains(t.dtype)
+            n := t.nbytes / gguf_nbytes(t.dtype, 256)
+            mut s := 0
+            while s < n
+                jk.push(k)
+                j0.push(s)
+                j1.push(n.min(s + IQ_Q6_PART))
+                s += IQ_Q6_PART
+        else
+            jk.push(k)
+            j0.push(-1)
+            j1.push(-1)
+    parts := [
+        widen_job(d, g.tensors[batch[jk[j]]], wide.contains(batch[jk[j]]), tw, j0[j], j1[j]) par
+        for j in 0..jk.len()
+    ]
+    mut j := 0
     for k in 0..batch.len()
         o := out.tensors[batch[k]]
         while buf.len() < o.off
             buf.push(0.to_u8())
         t := g.tensors[batch[k]]
         if wide.contains(batch[k])
-            push_chunked(mut buf, parts[k], 0, parts[k].len())
+            while j < jk.len() and jk[j] == k
+                push_chunked(mut buf, parts[j], 0, parts[j].len())
+                j += 1
         else
+            j += 1
             push_chunked(mut buf, d, t.off, t.off + t.nbytes)
         assert(buf.len() == o.off + o.nbytes)
 
@@ -1093,6 +1122,13 @@ fn widen_batch_end(g Gguf, order List[str], i int) int
 
 ## Tensor `t` of `d` widened (to Q8_0; TQ1_0 to TQ2_0, or where `tq2w` (`tq2_widen`) both ternary types to Q4_0) where `wide`, else nothing (`widen_gguf`
 ## copies it from the file).
+## Super-blocks `s0` to `s1 - 1` of an IQ tensor widened (`iq_q6_range`), or
+## the whole tensor (`widen_part`) where `s0` is -1.
+fn widen_job(d bytes, t TensorInfo, wide bool, tq2w bool, s0 int, s1 int) bytes
+    if s0 < 0
+        return widen_part(d, t, wide, tq2w)
+    bytes.from_list(iq_q6_range(d, t, s0, s1))
+
 fn widen_part(d bytes, t TensorInfo, wide bool, tq2w bool) bytes
     if not wide
         return b""
@@ -1288,7 +1324,12 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
     # read from a cold page cache.
     # A copy read into memory (`read`) is resident already: no asking and no
     # touching (`gguf_touch`).
-    if not read
+    # `AIL_LLM_WILL_NEED=0` asks for nothing: a run whose first pass touches
+    # every page anyway (the GPU plans), where on macOS the ask reads the
+    # whole file and, on a slow or full machine, the pages leave again before
+    # the first pass (`ail-llm ace-lm`'s 4B from a USB drive on 8 GB: 38 s
+    # of load, then the pass paged it in again).
+    if not read and (env.get("AIL_LLM_WILL_NEED") else "") != "0"
         fs.will_need(d0, 0, d0.len())
         if gguf_prefault(d0)
             # The sum keeps the reads from being dropped as unused.
@@ -1493,9 +1534,13 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     )?.max(1) else n_layers
     if n_layers % n_phys != 0
         return Fail(msg: "{path}: {n_layers} layers do not split into passes of {n_phys}")
+    # The multi-token prediction blocks (mtp.ail) load as layers of the
+    # model's last layer's kind, after it, and are taken off below.
+    n_mtp := mtp_count(g, arch, n_layers)
     mut layers := List[Layer]()
-    for i in 0..n_layers
-        p := "blk.{i % n_phys}"
+    for ii in 0..n_layers + n_mtp
+        i := if ii < n_layers then ii else n_layers - 1
+        p := if ii < n_layers then "blk.{i % n_phys}" else "blk.{ii}"
         if sl := gssm_layer(d, g, arch, p, i, dim, ffn, embed0, heads * hd, n_kv * hd)?
             layers.push(sl)
             continue
@@ -1673,6 +1718,8 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
                 and layer_rotates(arch, i, swa_layer[i], swa, n_layers, lead)
                 and (if ec := g.meta.get("{arch}.expert_count") then ec.i != 128 else true),
             ))
+    mtp_layers := layers[n_layers..]
+    layers = layers[..n_layers]
     layers = loop_layers(g, arch, layers)
     # CodeShell's files may keep only `output` for both.
     embed := glin(d, g, if g.tensors.contains("token_embd.weight") then "token_embd" else "output")?
@@ -1985,6 +2032,7 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         fuse_parts: false,
         act16: false,
         hb: head_bound(d, head, if g.bf16 then bf16_table() else f16_table()),
+        mtp: gload_mtp(d, g, arch, n_layers, mtp_layers)?,
     )
     pf, probe := moe_pf_env()
     model.moe_pf = pf

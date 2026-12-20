@@ -36,7 +36,7 @@ fn half32_matvecs(d bytes, m QLin, xs List[List[float]]) List[List[float]]
         return half32_matvecs_mm(d, m, xs)
     if xs.len() >= 2 * HALF32_TOKS and m.cols <= HALF32_CHUNK_COLS
         return half32_chunks(d, m, xs)
-    half32_flat(d, m, xs.flatten(), xs.len())
+    half32_lists(d, m, xs)
 
 ## Tokens a task of `half32_chunks` flattens and takes at once: enough that
 ## the kernel's blocks amortize widening the rows (three or fewer go to the
@@ -59,20 +59,36 @@ fn half32_chunks(d bytes, m QLin, xs List[List[float]]) List[List[float]]
     step := half32_rows(m.rows)
     n := (m.rows + step - 1) / step
     nc := (nt + HALF32_TOKS - 1) / HALF32_TOKS
+    # Each chunk's tokens flattened once, read in place by every part of
+    # rows: a part flattening its own copy cost more than its product once
+    # the parts got narrow (Gemma 4 E2B's per-layer gate, 256 rows, PC
+    # native: 64 ms at 4 threads, 95 at 12).
+    if (env.get("AIL_LLM_HALF32_SHARE") else "") == "0"
+        return half32_chunks_own(d, m, xs, step, n, nc)
+    qs := [half32_flat_toks(xs, c * HALF32_TOKS, nt.min((c + 1) * HALF32_TOKS)) par for c in 0..nc]
     parts := [
-        half32_chunk(d, m, xs, j % nc * HALF32_TOKS, nt.min((j % nc + 1) * HALF32_TOKS), j / nc * step, m.rows.min((j / nc + 1) * step)) par
+        half32_s32(d, m, qs[j % nc], nt.min((j % nc + 1) * HALF32_TOKS) - j % nc * HALF32_TOKS, j / nc * step, m.rows.min((j / nc + 1) * step)) par
         for j in 0..n * nc
     ]
     [half32_chunk_join(parts, t, nc, step, m.rows) par for t in 0..nt]
 
-## Rows `r0` to `r1 - 1` of `m` times tokens `a` to `b - 1` of `xs`, as
-## `half32_s32` (`[t - a][r - r0]` flat).
-fn half32_chunk(d bytes, m QLin, xs List[List[float]], a int, b int, r0 int, r1 int) List[float]
+## `half32_chunks` with each part flattening its own tokens
+## (`AIL_LLM_HALF32_SHARE=0`): the same numbers.
+fn half32_chunks_own(d bytes, m QLin, xs List[List[float]], step int, n int, nc int) List[List[float]]
+    nt := xs.len()
+    parts := [
+        half32_s32(d, m, half32_flat_toks(xs, j % nc * HALF32_TOKS, nt.min((j % nc + 1) * HALF32_TOKS)), nt.min((j % nc + 1) * HALF32_TOKS) - j % nc * HALF32_TOKS, j / nc * step, m.rows.min((j / nc + 1) * step)) par
+        for j in 0..n * nc
+    ]
+    [half32_chunk_join(parts, t, nc, step, m.rows) par for t in 0..nt]
+
+## Tokens `a` to `b - 1` of `xs` end to end.
+fn half32_flat_toks(xs List[List[float]], a int, b int) List[float]
     mut q := List[float]()
-    q.reserve((b - a) * m.cols)
+    q.reserve((b - a) * xs[a].len())
     for t in a..b
         q.extend(xs[t])
-    half32_s32(d, m, q, b - a, r0, r1)
+    q
 
 ## Token `t`'s `rows` numbers from `half32_chunks`' parts (part `i * nc + c`
 ## holds rows `i * step` on of chunk `c`).
@@ -99,6 +115,34 @@ fn half32_flat(d bytes, m QLin, q List[float], nt int) List[List[float]]
     # Each token's row joined from the parts on the pool: on the main thread
     # alone the workers waited for it (4 threads, 1.5B F16 prompt).
     [half32_join(parts, t, step, m.rows) par for t in 0..nt]
+
+## `half32_flat` of the tokens `xs` read where they are (`scores32_f16_lists`,
+## type.bytes.77): no flatten of all the tokens on the calling thread first
+## (a 256-token pass of 8,960 numbers took 2.5 ms there while the workers waited).
+fn half32_lists(d bytes, m QLin, xs List[List[float]]) List[List[float]]
+    nt := xs.len()
+    step := half32_rows(m.rows)
+    n := (m.rows + step - 1) / step
+    parts := [half32_s32l(d, m, xs, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+    [half32_join(parts, t, step, m.rows) par for t in 0..nt]
+
+## `half32_s32` of the tokens `xs` read where they are.
+fn half32_s32l(d bytes, m QLin, xs List[List[float]], r0 int, r1 int) List[float]
+    nt := xs.len()
+    rb := (if m.fmt == FMT_F32 then 4 else 2) * m.cols
+    n := r1 - r0
+    mut sc := List[float]()
+    if m.fmt == FMT_F32
+        sc.scores32_f32_lists(xs, 0, nt, d, m.woff + r0 * rb, rb, m.cols, n, 1.0)
+    elif m.fmt == FMT_BF16
+        sc.scores32_bf16_lists(xs, 0, nt, d, m.woff + r0 * rb, rb, m.cols, n, 1.0)
+    else
+        sc.scores32_f16_lists(xs, 0, nt, d, m.woff + r0 * rb, rb, m.cols, n, 1.0)
+    if not m.bias.is_empty()
+        for t in 0..nt
+            for i in 0..n
+                sc[t * n + i] = sc[t * n + i] + m.bias[r0 + i]
+    sc
 
 ## Token `t`'s `rows` numbers from `parts` (part `i` holds rows `i * step` on,
 ## `[t][r - r0]` flat).
@@ -133,7 +177,7 @@ fn half32_s32(d bytes, m QLin, q List[float], nt int, r0 int, r1 int) List[float
 fn half32_rows(rows int) int
     per := (env.get("AIL_LLM_HALF32_PER") else "").to_int() else 1
     each := (rows + per * task.threads().max(1) - 1) / (per * task.threads().max(1))
-    (env.get("AIL_LLM_HALF32_ROWS") else "").to_int() else (each + 2) / 3 * 3
+    (env.get("AIL_LLM_HALF32_ROWS") else "").to_int() else ((each + 2) / 3 * 3)
 
 fn half32_mm() bool
     (env.get("AIL_LLM_HALF32") else "") == "mm"

@@ -1,0 +1,547 @@
+use std.fs
+use std.time
+
+## Teaching the voice converter one voice (`ail-llm seedvc train`), the reference's fine-tuning as the music engine
+## runs it (`vc_train.py` over Seed-VC's `train.py`): only the top `keep` transformer layers of the diffusion
+## transformer and its head (`transformer.norm`, `final_mlp`) learn; everything below stays as converted. One step is
+## the flow-matching loss (L1 between the estimator's velocity and the target's, outside the prompt), its gradients by
+## hand for the trainable part, the gradient norm clipped at 10, and AdamW (lr 1e-5, betas 0.9 and 0.98, eps 1e-6,
+## weight decay 0.01, the rate times 0.999996 after each step).
+##
+## Activations are token-major as everywhere in `seedvc`: `nt` frames of `n` numbers, flat. Products go through
+## `sv_mm` (single precision); a weight's gradient is `dY^T X` and an input's `dY W`, both as `sv_mm` with packed
+## transposes.
+
+## What the backward pass needs of one trainable layer (the forward's values).
+struct StLayer
+    ## the input and the skip joined (`2 * hid` a frame), empty for a layer with no skip
+    cat List[float]
+    h0 List[float]
+    ## the attention norm's output and each frame's `1 / rms`
+    a List[float]
+    ak List[float]
+    ## queries and keys after the rotary turn, values, the attention's output
+    q List[float]
+    k List[float]
+    v List[float]
+    o List[float]
+    h1 List[float]
+    b List[float]
+    bk List[float]
+    g List[float]
+    u List[float]
+    gu List[float]
+    h2 List[float]
+
+## The forward's values the backward pass needs.
+struct StTape
+    layers List[StLayer]
+    ## the time embedding (the norms' condition)
+    c List[float]
+    hl List[float]
+    fin List[float]
+    fk List[float]
+    m1 List[float]
+    m List[float]
+
+## The trainer: the converted weights, the trainable tensors (single-precision values kept as doubles), AdamW's moments.
+pub struct SvTrainer
+    pub dit SvDit
+    pub keep int
+    pub first int
+    pub names List[str]
+    pub p Map[str, List[float]]
+    pub shape Map[str, List[int]]
+    m Map[str, List[float]]
+    v Map[str, List[float]]
+    mats Map[str, SvMat]
+    pub step int
+    pub lr float
+    cs List[float]
+    sn List[float]
+    maxpos int
+
+ST_LAYER_PARTS := ["skip_in_linear.weight", "skip_in_linear.bias", "attention_norm.project_layer.weight",
+    "attention_norm.project_layer.bias", "attention_norm.norm.weight", "attention.wqkv.weight", "attention.wo.weight",
+    "ffn_norm.project_layer.weight", "ffn_norm.project_layer.bias", "ffn_norm.norm.weight", "feed_forward.w1.weight",
+    "feed_forward.w3.weight", "feed_forward.w2.weight"]
+
+ST_HEAD := ["transformer.norm.project_layer.weight", "transformer.norm.project_layer.bias", "transformer.norm.norm.weight",
+    "final_mlp.0.weight", "final_mlp.0.bias", "final_mlp.2.weight", "final_mlp.2.bias"]
+
+ST_EST := "dit.estimator"
+
+## A trainer over the converted weights `wt` with the top `keep` layers learning (at most the layers above the
+## U-shaped skip's middle, so no gradient has to cross into the frozen half).
+pub fn sv_trainer(wt SvWeights, keep int) SvTrainer
+    dit := sv_dit(wt)
+    k := keep.max(1).min(dit.layers - dit.layers / 2 - 1)
+    first := dit.layers - k
+    mut names := List[str]()
+    for l in first..dit.layers
+        for part in ST_LAYER_PARTS
+            names.push("{ST_EST}.transformer.layers.{l}.{part}")
+    for part in ST_HEAD
+        names.push("{ST_EST}.{part}")
+    names = names.filter(|n| wt.has(n))
+    mut p := Map[str, List[float]]()
+    mut shape := Map[str, List[int]]()
+    mut m := Map[str, List[float]]()
+    mut v := Map[str, List[float]]()
+    for n in names
+        x := wt.vec(n)
+        p[n] = x
+        shape[n] = wt.shape(n)
+        m[n] = [0.0 for _i in 0..x.len()]
+        v[n] = [0.0 for _i in 0..x.len()]
+    mut t := SvTrainer(dit: dit, keep: k, first: first, names: names, p: p, shape: shape, m: m, v: v,
+        mats: Map[str, SvMat](), step: 0, lr: 0.00001, cs: List[float](), sn: List[float](), maxpos: 0)
+    t.repack()
+    t
+
+## Packs the trainable matrices again (after an update).
+fn SvTrainer.repack(mut self)
+    for n in names
+        s := shape[n]
+        if s.len() == 2
+            mats[n] = st_mat(p[n], s[0], s[1])
+
+fn SvTrainer.mat(self, name str) SvMat
+    if mm := mats.get(name)
+        return mm
+    dit.wt.mat(name)
+
+fn SvTrainer.vec(self, name str) List[float]
+    if x := p.get(name)
+        return x
+    dit.wt.vec(name)
+
+## `rows` rows of `cols` numbers as a matrix.
+fn st_mat(xs List[float], rows int, cols int) SvMat
+    sv_pack(xs, rows, cols, |r, c| r * cols + c)
+
+## The transpose of `rows` rows of `cols` numbers as a matrix (`cols` rows of `rows`).
+fn st_mat_t(xs List[float], rows int, cols int) SvMat
+    sv_pack(xs, cols, rows, |r, c| c * cols + r)
+
+## The gradient of a product's input: `dy` (`nt` frames of `out`) times `w` (`out` rows of `inn`).
+fn st_dx(w List[float], out int, inn int, dy List[float], nt int) List[float]
+    sv_mm(st_mat_t(w, out, inn), List[float](), dy, nt)
+
+## The gradient of a product's weight: `dy^T x` (`out` rows of `inn`) for input `x` (`nt` frames of `inn`).
+fn st_dw(x List[float], nt int, inn int, dy List[float], out int) List[float]
+    sv_mm(st_mat_t(x, nt, inn), List[float](), sv_transpose(dy, nt, out), out)
+
+## The sums over frames of `nt` frames of `n` numbers.
+fn st_colsum(dy List[float], nt int, n int) List[float]
+    mut s := [0.0 for _i in 0..n]
+    for t in 0..nt
+        for i in 0..n
+            s[i] += dy[t * n + i]
+    s
+
+fn st_acc(mut g Map[str, List[float]], name str, d List[float])
+    if old := g.get(name)
+        g[name] = sv_add(old, d)
+    else
+        g[name] = d
+
+## The rotary tables (as `SvDit.ropes`).
+fn SvTrainer.ropes(mut self, n int)
+    if n <= maxpos
+        return
+    hd := dit.hid / SV_HEADS
+    half := hd / 2
+    fr := [sv_r(1.0 / 10000.0.pow(sv_r((2 * i).to_float() / hd.to_float()))) for i in 0..half]
+    mut c := List[float]()
+    mut s := List[float]()
+    for t in 0..n
+        for i in 0..half
+            a := sv_r(t.to_float() * fr[i])
+            c.push(sv_r(a.cos()))
+            s.push(sv_r(a.sin()))
+    cs = c
+    sn = s
+    maxpos = n
+
+## The rotary turn of `nt` frames of `hid` numbers (each head's pairs `(2i, 2i + 1)`), or its inverse (`back`).
+fn SvTrainer.rope(self, xs List[float], nt int, back bool) List[float]
+    hid := dit.hid
+    hd := hid / SV_HEADS
+    half := hd / 2
+    sg := if back then -1.0 else 1.0
+    mut out := xs
+    for t in 0..nt
+        for h in 0..SV_HEADS
+            for i in 0..half
+                at := t * hid + h * hd + 2 * i
+                c := cs[t * half + i]
+                s := sg * sn[t * half + i]
+                x0 := xs[at]
+                x1 := xs[at + 1]
+                out[at] = x0 * c - x1 * s
+                out[at + 1] = x1 * c + x0 * s
+    out
+
+## An adaptive norm's scale and shift for condition `c`.
+fn SvTrainer.ada_vecs(self, p str, c List[float]) (List[float], List[float])
+    hid := dit.hid
+    ws := sv_mm(self.mat("{p}.project_layer.weight"), self.vec("{p}.project_layer.bias"), c, 1)
+    (ws[0..hid], ws[hid..2 * hid])
+
+## `sc * rms_norm(x) * gn + sh` of `nt` frames of `n`, and each frame's `1 / rms` (eps 1e-5).
+fn st_ada(x List[float], nt int, n int, gn List[float], sc List[float], sh List[float]) (List[float], List[float])
+    ks := [st_rms_k(x, t * n, n) par for t in 0..nt]
+    y := [sc[i] * (x[t * n + i] * ks[t] * gn[i]) + sh[i] for t in 0..nt for i in 0..n]
+    (y, ks)
+
+fn st_rms_k(x List[float], a int, n int) float
+    mut ss := 0.0
+    for i in a..a + n
+        ss += x[i] * x[i]
+    1.0 / (ss / n.to_float() + 0.00001).sqrt()
+
+## One layer forward, keeping what its backward pass needs.
+fn SvTrainer.layer(self, l int, hin List[float], skip List[float], c List[float], nt int) StLayer
+    hid := dit.hid
+    p := "{ST_EST}.transformer.layers.{l}"
+    mut cat := List[float]()
+    mut h0 := hin
+    if not skip.is_empty()
+        cat.reserve(2 * nt * hid)
+        for f in 0..nt
+            cat.extend(hin[f * hid..(f + 1) * hid])
+            cat.extend(skip[f * hid..(f + 1) * hid])
+        h0 = sv_mm(self.mat("{p}.skip_in_linear.weight"), self.vec("{p}.skip_in_linear.bias"), cat, nt)
+    asc, ash := self.ada_vecs("{p}.attention_norm", c)
+    a, ak := st_ada(h0, nt, hid, self.vec("{p}.attention_norm.norm.weight"), asc, ash)
+    qkv := sv_mm(self.mat("{p}.attention.wqkv.weight"), List[float](), a, nt)
+    q := self.rope([qkv[f * 3 * hid + i] for f in 0..nt for i in 0..hid], nt, false)
+    k := self.rope([qkv[f * 3 * hid + hid + i] for f in 0..nt for i in 0..hid], nt, false)
+    v := [qkv[f * 3 * hid + 2 * hid + i] for f in 0..nt for i in 0..hid]
+    o := sv_attend(q, nt, sv_keys_h(k, nt, hid, SV_HEADS), sv_values_t(v, nt, hid), nt, hid, SV_HEADS)
+    h1 := sv_add(h0, sv_mm(self.mat("{p}.attention.wo.weight"), List[float](), o, nt))
+    bsc, bsh := self.ada_vecs("{p}.ffn_norm", c)
+    b, bk := st_ada(h1, nt, hid, self.vec("{p}.ffn_norm.norm.weight"), bsc, bsh)
+    g := sv_mm(self.mat("{p}.feed_forward.w1.weight"), List[float](), b, nt)
+    u := sv_mm(self.mat("{p}.feed_forward.w3.weight"), List[float](), b, nt)
+    gu := sv_swiglu(g, u)
+    h2 := sv_add(h1, sv_mm(self.mat("{p}.feed_forward.w2.weight"), List[float](), gu, nt))
+    StLayer(cat: cat, h0: h0, a: a, ak: ak, q: q, k: k, v: v, o: o, h1: h1, b: b, bk: bk, g: g, u: u, gu: gu, h2: h2)
+
+## The estimator's velocity (`nt` frames of `SV_MELS`) for noisy mels `x`, the prompt's mels, content `cond`
+## (`nt` frames of `hid`), speaker vector `style` and time `t`; with `drop` the conditions are zeroed (the reference's
+## class dropout). The tape keeps what `back` needs.
+fn SvTrainer.forward(mut self, x List[float], prompt List[float], cond List[float], style List[float], t float, nt int, drop bool) (List[float], StTape)
+    self.ropes(nt)
+    hid := dit.hid
+    e := ST_EST
+    c := dit.time_embed("t_embedder", t)
+    cp := sv_mm(self.mat("{e}.cond_projection.weight"), self.vec("{e}.cond_projection.bias"), cond, nt)
+    mut xin := List[float]()
+    xin.reserve(nt * (2 * SV_MELS + hid + dit.style))
+    for f in 0..nt
+        xin.extend(x[f * SV_MELS..(f + 1) * SV_MELS])
+        if drop
+            xin.extend([0.0 for _i in 0..SV_MELS + hid + dit.style])
+        else
+            xin.extend(prompt[f * SV_MELS..(f + 1) * SV_MELS])
+            xin.extend(cp[f * hid..(f + 1) * hid])
+            xin.extend(style)
+    mut h := sv_mm(self.mat("{e}.cond_x_merge_linear.weight"), self.vec("{e}.cond_x_merge_linear.bias"), xin, nt)
+    mut skips := List[List[float]]()
+    mut tape := List[StLayer]()
+    half := dit.layers / 2
+    for l in 0..dit.layers
+        skip := if l > half then skips.pop() else List[float]() else List[float]()
+        r := self.layer(l, h, skip, c, nt)
+        h = r.h2
+        if l < half
+            skips.push(h)
+        if l >= first
+            tape.push(r)
+    fsc, fsh := self.ada_vecs("{e}.transformer.norm", c)
+    fin, fk := st_ada(h, nt, hid, self.vec("{e}.transformer.norm.norm.weight"), fsc, fsh)
+    m1 := sv_mm(self.mat("{e}.final_mlp.0.weight"), self.vec("{e}.final_mlp.0.bias"), fin, nt)
+    m := sv_silu(m1)
+    out := sv_mm(self.mat("{e}.final_mlp.2.weight"), self.vec("{e}.final_mlp.2.bias"), m, nt)
+    (out, StTape(layers: tape, c: c, hl: h, fin: fin, fk: fk, m1: m1, m: m))
+
+## An adaptive norm backward: the gradient of its input for output gradient `dy`, adding the gradients of its norm
+## weight and condition projection to `g` (when they learn).
+fn SvTrainer.ada_back(self, pfx str, dy List[float], x List[float], ks List[float], nt int, c List[float], mut g Map[str, List[float]]) List[float]
+    n := dit.hid
+    gn := self.vec("{pfx}.norm.weight")
+    sc, _sh := self.ada_vecs(pfx, c)
+    mut dsc := [0.0 for _i in 0..n]
+    mut dsh := [0.0 for _i in 0..n]
+    mut dgn := [0.0 for _i in 0..n]
+    mut dx := List[float]()
+    dx.reserve(nt * n)
+    mut dr := [0.0 for _i in 0..n]
+    for t in 0..nt
+        k := ks[t]
+        mut dot := 0.0
+        for i in 0..n
+            d := dy[t * n + i]
+            r := x[t * n + i] * k
+            dsc[i] += d * r * gn[i]
+            dsh[i] += d
+            dgn[i] += d * sc[i] * r
+            dr[i] = d * sc[i] * gn[i]
+            dot += dr[i] * r
+        dot = dot / n.to_float()
+        for i in 0..n
+            dx.push(k * (dr[i] - x[t * n + i] * k * dot))
+    if p.contains("{pfx}.norm.weight")
+        st_acc(mut g, "{pfx}.norm.weight", dgn)
+    if p.contains("{pfx}.project_layer.weight")
+        mut d := dsc
+        d.extend(dsh)
+        st_acc(mut g, "{pfx}.project_layer.weight", [d[j] * c[i] for j in 0..2 * n for i in 0..c.len()])
+        st_acc(mut g, "{pfx}.project_layer.bias", d)
+    dx
+
+## Attention backward for every head: the gradients of the (turned) queries and keys and of the values, from the
+## gradient `do` of the attention's output.
+fn st_attn_back(q List[float], k List[float], v List[float], do List[float], nt int, hid int) (List[float], List[float], List[float])
+    hd := hid / SV_HEADS
+    krows := sv_keys_h(k, nt, hid, SV_HEADS)
+    vrows := sv_keys_h(v, nt, hid, SV_HEADS)
+    kcols := sv_values_t(k, nt, hid)
+    qcols := sv_values_t(q, nt, hid)
+    docols := sv_values_t(do, nt, hid)
+    heads := [st_head_back(q, do, krows, vrows, kcols, qcols, docols, nt, hid, hd, h) par for h in 0..SV_HEADS]
+    mut dq := [0.0 for _i in 0..nt * hid]
+    mut dk := [0.0 for _i in 0..nt * hid]
+    mut dv := [0.0 for _i in 0..nt * hid]
+    for h in 0..SV_HEADS
+        r := heads[h]
+        for t in 0..nt
+            for i in 0..hd
+                dq[t * hid + h * hd + i] = r[t * hd + i]
+                dk[t * hid + h * hd + i] = r[nt * hd + t * hd + i]
+                dv[t * hid + h * hd + i] = r[2 * nt * hd + t * hd + i]
+    (dq, dk, dv)
+
+## Head `h`: `[dq; dk; dv]`, each `nt` frames of `hd`.
+fn st_head_back(q List[float], do List[float], krows bytes, vrows bytes, kcols bytes, qcols bytes, docols bytes, nt int, hid int, hd int, h int) List[float]
+    kp := sv_pad16(nt)
+    scale := 1.0 / hd.to_float().sqrt()
+    off := 4 * h * hd * kp
+    mut qh := List[float]()
+    mut doh := List[float]()
+    qh.reserve(nt * hd)
+    doh.reserve(nt * hd)
+    for t in 0..nt
+        qh.extend(q[t * hid + h * hd..t * hid + h * hd + hd])
+        doh.extend(do[t * hid + h * hd..t * hid + h * hd + hd])
+    mut pr := List[float]()
+    pr.reserve(nt * kp)
+    pr.scores32_f32(qh, 0, nt, krows, off, 4 * hd, hd, kp, scale)
+    if kp != nt
+        for r in 0..nt
+            for j in nt..kp
+                pr[r * kp + j] = -1.0 / 0.0
+    pr.softmax_rows(kp)
+    mut dp := List[float]()
+    dp.reserve(nt * kp)
+    dp.scores32_f32(doh, 0, nt, vrows, off, 4 * hd, hd, kp, 1.0)
+    mut ds := [0.0 for _i in 0..nt * kp]
+    for r in 0..nt
+        mut s := 0.0
+        for j in 0..nt
+            s += pr[r * kp + j] * dp[r * kp + j]
+        for j in 0..nt
+            ds[r * kp + j] = pr[r * kp + j] * (dp[r * kp + j] - s)
+    mut out := List[float]()
+    out.reserve(3 * nt * hd)
+    out.scores32_f32(ds, 0, nt, kcols, off, 4 * kp, kp, hd, scale)
+    # keys: dS^T Q; values: P^T dO (rows padded to kp with zeros)
+    mut dst := [0.0 for _i in 0..nt * kp]
+    mut pt := [0.0 for _i in 0..nt * kp]
+    for r in 0..nt
+        for j in 0..nt
+            dst[j * kp + r] = ds[r * kp + j]
+            pt[j * kp + r] = pr[r * kp + j]
+    out.scores32_f32(dst, 0, nt, qcols, off, 4 * kp, kp, hd, scale)
+    out.scores32_f32(pt, 0, nt, docols, off, 4 * kp, kp, hd, 1.0)
+    out
+
+## One trainable layer backward from the gradient of its output; gives the gradient of its input (the skip's own
+## half left out: the layers it comes from don't learn).
+fn SvTrainer.layer_back(self, l int, r StLayer, dh2 List[float], c List[float], nt int, mut g Map[str, List[float]]) List[float]
+    hid := dit.hid
+    pf := "{ST_EST}.transformer.layers.{l}"
+    w1 := "{pf}.feed_forward.w1.weight"
+    w2 := "{pf}.feed_forward.w2.weight"
+    w3 := "{pf}.feed_forward.w3.weight"
+    inter := shape[w1][0]
+    dgu := st_dx(p[w2], hid, inter, dh2, nt)
+    st_acc(mut g, w2, st_dw(r.gu, nt, inter, dh2, hid))
+    mut dg := List[float]()
+    mut du := List[float]()
+    dg.reserve(nt * inter)
+    du.reserve(nt * inter)
+    for i in 0..nt * inter
+        s := 1.0 / (1.0 + (-r.g[i]).exp())
+        du.push(dgu[i] * r.g[i] * s)
+        dg.push(dgu[i] * r.u[i] * s * (1.0 + r.g[i] * (1.0 - s)))
+    db := sv_add(st_dx(p[w1], inter, hid, dg, nt), st_dx(p[w3], inter, hid, du, nt))
+    st_acc(mut g, w1, st_dw(r.b, nt, hid, dg, inter))
+    st_acc(mut g, w3, st_dw(r.b, nt, hid, du, inter))
+    dh1 := sv_add(dh2, self.ada_back("{pf}.ffn_norm", db, r.h1, r.bk, nt, c, mut g))
+    wo := "{pf}.attention.wo.weight"
+    do := st_dx(p[wo], hid, hid, dh1, nt)
+    st_acc(mut g, wo, st_dw(r.o, nt, hid, dh1, hid))
+    dq0, dk0, dv := st_attn_back(r.q, r.k, r.v, do, nt, hid)
+    dq := self.rope(dq0, nt, true)
+    dk := self.rope(dk0, nt, true)
+    mut dqkv := List[float]()
+    dqkv.reserve(3 * nt * hid)
+    for f in 0..nt
+        dqkv.extend(dq[f * hid..(f + 1) * hid])
+        dqkv.extend(dk[f * hid..(f + 1) * hid])
+        dqkv.extend(dv[f * hid..(f + 1) * hid])
+    wq := "{pf}.attention.wqkv.weight"
+    da := st_dx(p[wq], 3 * hid, hid, dqkv, nt)
+    st_acc(mut g, wq, st_dw(r.a, nt, hid, dqkv, 3 * hid))
+    dh0 := sv_add(dh1, self.ada_back("{pf}.attention_norm", da, r.h0, r.ak, nt, c, mut g))
+    if r.cat.is_empty()
+        return dh0
+    ws := "{pf}.skip_in_linear.weight"
+    dcat := st_dx(p[ws], hid, 2 * hid, dh0, nt)
+    st_acc(mut g, ws, st_dw(r.cat, nt, 2 * hid, dh0, hid))
+    st_acc(mut g, "{pf}.skip_in_linear.bias", st_colsum(dh0, nt, hid))
+    [dcat[f * 2 * hid + i] for f in 0..nt for i in 0..hid]
+
+## The gradients of the trainable tensors for output gradient `dout` (`nt` frames of `SV_MELS`).
+fn SvTrainer.back(self, tp StTape, dout List[float], nt int) Map[str, List[float]]
+    hid := dit.hid
+    e := ST_EST
+    mut g := Map[str, List[float]]()
+    m2 := "{e}.final_mlp.2.weight"
+    m0 := "{e}.final_mlp.0.weight"
+    dm := st_dx(p[m2], SV_MELS, hid, dout, nt)
+    st_acc(mut g, m2, st_dw(tp.m, nt, hid, dout, SV_MELS))
+    st_acc(mut g, "{e}.final_mlp.2.bias", st_colsum(dout, nt, SV_MELS))
+    mut dm1 := List[float]()
+    dm1.reserve(nt * hid)
+    for i in 0..nt * hid
+        s := 1.0 / (1.0 + (-tp.m1[i]).exp())
+        dm1.push(dm[i] * s * (1.0 + tp.m1[i] * (1.0 - s)))
+    dfin := st_dx(p[m0], hid, hid, dm1, nt)
+    st_acc(mut g, m0, st_dw(tp.fin, nt, hid, dm1, hid))
+    st_acc(mut g, "{e}.final_mlp.0.bias", st_colsum(dm1, nt, hid))
+    mut dh := self.ada_back("{e}.transformer.norm", dfin, tp.hl, tp.fk, nt, tp.c, mut g)
+    mut li := tp.layers.len() - 1
+    while li >= 0
+        dh = self.layer_back(first + li, tp.layers[li], dh, tp.c, nt, mut g)
+        li -= 1
+    g
+
+## The L1 loss over frames `pl` on (every mel) and its gradient.
+pub fn st_l1(out List[float], u List[float], nt int, pl int) (float, List[float])
+    cnt := ((nt - pl) * SV_MELS).max(1).to_float()
+    mut loss := 0.0
+    mut d := [0.0 for _i in 0..nt * SV_MELS]
+    for i in pl * SV_MELS..nt * SV_MELS
+        e := out[i] - u[i]
+        loss += e.abs()
+        d[i] = (if e > 0.0 then 1.0 else if e < 0.0 then -1.0 else 0.0) / cnt
+    (loss / cnt, d)
+
+## The gradients' norm clipped at `max_norm`, then one AdamW step and the rate's decay; gives the norm before clipping.
+pub fn SvTrainer.update(mut self, grads Map[str, List[float]], max_norm float) float
+    mut ss := 0.0
+    for n in names
+        if gr := grads.get(n)
+            for x in gr
+                ss += x * x
+    norm := ss.sqrt()
+    coef := (max_norm / (norm + 0.000001)).min(1.0)
+    step += 1
+    b1 := 0.9
+    b2 := 0.98
+    bc1 := 1.0 - b1.pow(step.to_float())
+    bc2 := 1.0 - b2.pow(step.to_float())
+    for n in names
+        gr := grads.get(n) else continue
+        mut w := p[n]
+        mut mm := m[n]
+        mut vv := v[n]
+        for i in 0..w.len()
+            gi := sv_r(gr[i] * coef)
+            w[i] = sv_r(w[i] * (1.0 - lr * 0.01))
+            mm[i] = sv_r(b1 * mm[i] + (1.0 - b1) * gi)
+            vv[i] = sv_r(b2 * vv[i] + (1.0 - b2) * gi * gi)
+            den := sv_r(vv[i].sqrt() / bc2.sqrt()) + 0.000001
+            w[i] = sv_r(w[i] - lr / bc1 * mm[i] / den)
+        p[n] = w
+        m[n] = mm
+        v[n] = vv
+    lr = lr * 0.999996
+    self.repack()
+    norm
+
+# ---------------------------------------------------------------- check against PyTorch
+
+## `ail-llm seedvc gradcheck WEIGHTS DUMPDIR`: steps of the trainer on the reference's inputs (tools/media/
+## seedvc_train_ref.py), each value against the reference's: the velocity, the loss, every gradient of the first
+## step and every trainable tensor after each step.
+pub fn sv_gradcheck(weights str, dir str) ! Fail
+    wt := sv_open(weights)?
+    text := fs.read_text(path.join(dir, "meta.json")) else return Fail(msg: "no meta.json in {dir}")
+    meta := parse_json(text) else return Fail(msg: "meta.json")
+    nt := (meta.num("nt") else 0.0).to_int()
+    pl := (meta.num("prompt_len") else 0.0).to_int()
+    t := meta.num("t") else 0.5
+    keep := (meta.num("keep") else 5.0).to_int()
+    steps := (meta.num("steps") else 1.0).to_int()
+    drop := (meta.num("drop") else 0.0) > 0.5
+    losses := meta.arr("losses") else []
+    y := sv_dump(dir, "y")?
+    prompt := sv_dump(dir, "prompt")?
+    cond := sv_dump(dir, "mu")?
+    style := sv_dump(dir, "style")?
+    u := sv_dump(dir, "u")?
+    mut tr := sv_trainer(wt, keep)
+    print("trainer: layers {tr.first}..{tr.dit.layers - 1} and the head learn, {tr.names.len()} tensors")
+    for s in 0..steps
+        t0 := time.mono_ns()
+        out, tape := tr.forward(y, prompt, cond, style, t, nt, drop)
+        t1 := time.mono_ns()
+        loss, dout := st_l1(out, u, nt, pl)
+        want := (losses.get(s) else Json.Null).as_num() else 0.0
+        print("step {s}: loss {loss:.7} (reference {want:.7})")
+        if s == 0
+            sv_report("velocity", out, sv_dump(dir, "out0")?)
+        grads := tr.back(tape, dout, nt)
+        t2 := time.mono_ns()
+        if s == 0
+            mut worst := 999.0
+            for n in tr.names
+                wg := sv_read_f32(path.join(dir, "g.{n}.f32"))?
+                gr := grads.get(n) else [0.0 for _i in 0..wg.len()]
+                _mx, snr := sv_compare(gr, wg)
+                worst = worst.min(snr)
+                if snr < 60.0
+                    sv_report("grad {n}", gr, wg)
+            print("gradients: worst SNR {worst:.1} dB over {tr.names.len()} tensors")
+        norm := tr.update(grads, 10.0)
+        # the tensors after the step against PyTorch's, in learning rates (one AdamW step moves a weight by about the
+        # rate; where a gradient is a rounding error away from zero its sign, and so the step, can flip)
+        mut worst := 0.0
+        mut off := 0
+        mut total := 0
+        for n in tr.names
+            r1 := sv_read_f32(path.join(dir, "p{s + 1}.{n}.f32"))?
+            mine := tr.p[n]
+            for i in 0..r1.len()
+                d := (mine[i] - r1[i]).abs() / 0.00001
+                worst = worst.max(d)
+                total += 1
+                if d > 0.01
+                    off += 1
+        print("  grad norm {norm:.5}; weights after the step: {off} of {total} more than 1% of a step from PyTorch's (most {worst:.3} steps); forward {(t1 - t0) / 1000000} ms, backward {(t2 - t1) / 1000000} ms")
+

@@ -1,0 +1,722 @@
+use std.fs
+use std.env
+use std.time
+use llm
+
+# The music engine's sound tagger: a contrastive audio-text model (a Swin
+# transformer over log-mel images, HTSAT, and a RoBERTa text encoder, each
+# with a two-layer projection) read in place from its single-precision
+# safetensors file (`tools/pt_to_safetensors.py` makes it from the PyTorch
+# file), and the engine's tagging: up to three 10 s clips of 48 kHz audio
+# scored against a fixed list of descriptions, the mean cosine of each turned
+# into a z-score.
+
+## The tagger's descriptions: sounds, vocals, feel and genre, then the
+## production effects with the engine effect each maps to.
+CL_TAGS := [
+    "distorted electric guitar", "clean electric guitar", "acoustic guitar", "piano", "dark piano", "synth pads",
+    "synth lead", "808 bass", "sliding 808s", "heavy bass", "bass guitar", "trap hi-hats", "live rock drums",
+    "boom bap drums", "punchy kick", "claps", "strings", "orchestral", "choir", "bells", "plucks",
+    "vocal chops", "brass", "flute", "organ", "lo-fi texture", "vinyl crackle", "atmospheric pads",
+    "aggressive rap vocals", "melodic rap vocals", "sung vocals", "emotional sung chorus", "screamed vocals",
+    "auto-tuned vocals", "layered vocal harmonies", "whispered vocals", "ad-libs", "female vocals", "male vocals",
+    "dark", "aggressive", "energetic", "anthemic", "emotional", "sad", "melancholic", "uplifting", "chill",
+    "dreamy", "hard-hitting", "cinematic", "gritty", "bouncy", "epic build-up", "heavy breakdown",
+    "rap rock", "trap", "drill", "emo rap", "pop punk", "alternative rock", "nu metal", "pop", "r&b",
+    "hip hop", "edm", "lo-fi hip hop", "rock ballad",
+]
+
+CL_EFFECTS := [
+    ("heavy reverb on the vocals", "reverb"), ("vocal delay echoes", "echo"), ("auto-tuned vocals", "autotune"),
+    ("telephone radio filtered vocals", "radio"), ("stuttered vocal edits", "stutter"),
+    ("reverse reverb swells", "swell"), ("sidechain pumping", "beat_pump"), ("the beat drops out", "beat_dropout"),
+    ("filter sweep build-up", "filter_build"), ("tape stop effect", "tape_stop"), ("doubled vocals", "double"),
+    ("stacked vocal harmonies", "ai_harmonies"), ("risers and impacts", "riser"), ("vocals panning left and right", "pan"),
+    ("distorted vocals", "distorted vocals"), ("pitched down vocals", "pitched down vocals"),
+]
+
+CL_RATE := 48000
+CL_CLIP := 480000
+CL_NFFT := 1024
+CL_HOP := 480
+CL_MELS := 64
+CL_WIN := 8
+CL_TOKS := 128
+CL_OUTS := 64
+
+## The mapped weights and their tensors by name.
+pub struct Clap
+    d bytes
+    t Map[str, DmTensor]
+
+fn Clap.ten(self, name str) DmTensor
+    self.t.get(name) else DmTensor(dtype: "", shape: [], off: 0, nbytes: 0)
+
+## A small tensor's numbers.
+fn Clap.vec(self, name str) List[float]
+    t := self.ten(name)
+    [v.to_float() for v in self.d.f32s_le(t.off, t.nbytes / 4)]
+
+## `x` (`nt` rows of the weight's input width) times the weight `name`
+## (`[out][in]` singles, read in place) plus its bias when `bias`. Tasks take
+## tiles of up to `CL_TOKS` tokens by `CL_OUTS` outputs, so that a task's
+## weight rows stay in cache while its tokens pass.
+fn Clap.lin(self, x List[float], nt int, name str, bias bool) List[float]
+    self.lin_ex(x, nt, name, bias, false, [])
+
+## `lin`, then GELU (`gelu`) or plus `res` (not empty), in the same pass.
+fn Clap.lin_ex(self, x List[float], nt int, name str, bias bool, gelu bool, res List[float]) List[float]
+    w := self.ten("{name}.weight")
+    b := if bias then self.vec("{name}.bias") else []
+    cout := w.shape[0]
+    nto := (nt + CL_TOKS - 1) / CL_TOKS
+    nou := (cout + CL_OUTS - 1) / CL_OUTS
+    d := self.d
+    hasr := res.len() > 0
+    mut out := [0.0 for _ in 0..nt * cout]
+    par for i in 0..nto * nou
+        r0 := (i / nou) * CL_TOKS
+        j0 := (i % nou) * CL_OUTS
+        nj := CL_OUTS.min(cout - j0)
+        tl := cl_lin_tile(d, w, b, x, nt, i / nou, i % nou)
+        if gelu
+            g := dr_gelu_poly(tl)
+            for p in 0..g.len() / nj
+                for j in 0..nj
+                    out[(r0 + p) * cout + j0 + j] = g[p * nj + j]
+        elif hasr
+            for p in 0..tl.len() / nj
+                for j in 0..nj
+                    q := (r0 + p) * cout + j0 + j
+                    out[q] = tl[p * nj + j] + res[q]
+        else
+            for p in 0..tl.len() / nj
+                for j in 0..nj
+                    out[(r0 + p) * cout + j0 + j] = tl[p * nj + j]
+    out
+
+fn cl_lin_tile(d bytes, w DmTensor, b List[float], x List[float], nt int, ti int, oi int) List[float]
+    cout := w.shape[0]
+    cin := w.nbytes / 4 / cout
+    t0 := ti * CL_TOKS
+    t1 := (t0 + CL_TOKS).min(nt)
+    j0 := oi * CL_OUTS
+    nj := CL_OUTS.min(cout - j0)
+    mut sc := List[float]()
+    sc.scores32_f32(x, t0 * cin, t1 - t0, d, w.off + 4 * cin * j0, 4 * cin, cin, nj, 1.0)
+    if b.len() > 0
+        for p in 0..t1 - t0
+            for j in 0..nj
+                sc[p * nj + j] = sc[p * nj + j] + b[j0 + j]
+    sc
+
+## Layer norm of each row of `n` numbers.
+fn Clap.norm(self, x List[float], n int, name str, eps float) List[float]
+    g := self.vec("{name}.weight")
+    b := self.vec("{name}.bias")
+    rows := x.len() / n
+    mut out := [0.0 for _ in 0..x.len()]
+    par for r in 0..rows
+        base := r * n
+        mut m := 0.0
+        for i in 0..n
+            m += x[base + i]
+        m = m / n.to_float()
+        mut v := 0.0
+        for i in 0..n
+            dd := x[base + i] - m
+            v += dd * dd
+        sc := 1.0 / (v / n.to_float() + eps).sqrt()
+        for i in 0..n
+            out[base + i] = (x[base + i] - m) * sc * g[i] + b[i]
+    out
+
+fn cl_gelu(x List[float]) List[float]
+    each := 16384
+    parts := [cl_gelu_part(x, c * each, (c * each + each).min(x.len())) par for c in 0..(x.len() + each - 1) / each]
+    sa_join(parts, each, x.len())
+
+fn cl_gelu_part(x List[float], a int, b int) List[float]
+    dr_gelu_poly(x[a..b])
+
+fn cl_add(x List[float], y List[float]) List[float]
+    [x[i] + y[i] for i in 0..x.len()]
+
+## A projection head: linear, ReLU, linear.
+fn Clap.project(self, x List[float], name str) List[float]
+    w := self.ten("{name}.linear1.weight")
+    n := x.len() / (w.nbytes / 4 / w.shape[0])
+    h := self.lin(x, n, "{name}.linear1", true)
+    self.lin([v.max(0.0) for v in h], n, "{name}.linear2", true)
+
+# ---------------------------------------------------------------- text
+
+## The embeddings of descriptions given by their ids (RoBERTa's `<s>` ids
+## `</s>`), all their tokens in one batch through the products: positions from
+## 2, twelve post-norm layers, attention within each description, the first
+## token's pooler, the projection. One row of 512 a description.
+fn Clap.texts(self, idss List[List[int]]) List[List[float]]
+    dim := 768
+    mut starts := List[int]()
+    mut N := 0
+    for ids in idss
+        starts.push(N)
+        N += ids.len()
+    starts.push(N)
+    we := self.ten("text_model.embeddings.word_embeddings.weight")
+    pe := self.ten("text_model.embeddings.position_embeddings.weight")
+    tt := self.vec("text_model.embeddings.token_type_embeddings.weight")
+    mut h := List[float]()
+    h.reserve(N * dim)
+    for ids in idss
+        for p in 0..ids.len()
+            w := self.d.f32s_le(we.off + 4 * dim * ids[p], dim)
+            q := self.d.f32s_le(pe.off + 4 * dim * (p + 2), dim)
+            for i in 0..dim
+                h.push(w[i].to_float() + tt[i] + q[i].to_float())
+    h = self.norm(h, dim, "text_model.embeddings.LayerNorm", 1e-12)
+    prof := env.get("AIL_CLAP_PROF") != none
+    for li in 0..12
+        pre := "text_model.encoder.layer.{li}"
+        mut t0 := time.mono_ns()
+        q := self.lin(h, N, "{pre}.attention.self.query", true)
+        k := self.lin(h, N, "{pre}.attention.self.key", true)
+        v := self.lin(h, N, "{pre}.attention.self.value", true)
+        t0 = dr_lap(prof and li == 0, "  qkv", t0)
+        parts := [cl_text_attn(q[starts[i] * dim..starts[i + 1] * dim], k[starts[i] * dim..starts[i + 1] * dim], v[starts[i] * dim..starts[i + 1] * dim], 0, starts[i + 1] - starts[i]) par for i in 0..idss.len()]
+        t0 = dr_lap(prof and li == 0, "  attn", t0)
+        mut ctx := List[float]()
+        ctx.reserve(N * dim)
+        for pp in parts
+            ctx.extend(pp)
+        o1 := self.lin_ex(ctx, N, "{pre}.attention.output.dense", true, false, h)
+        t0 = dr_lap(prof and li == 0, "  out", t0)
+        a := self.norm(o1, dim, "{pre}.attention.output.LayerNorm", 1e-12)
+        t0 = dr_lap(prof and li == 0, "  norm", t0)
+        f := self.lin_ex(a, N, "{pre}.intermediate.dense", true, true, [])
+        t0 = dr_lap(prof and li == 0, "  ff1+gelu", t0)
+        f2 := self.lin_ex(f, N, "{pre}.output.dense", true, false, a)
+        t0 = dr_lap(prof and li == 0, "  ff2", t0)
+        h = self.norm(f2, dim, "{pre}.output.LayerNorm", 1e-12)
+        t0 = dr_lap(prof and li == 0, "  norm2", t0)
+    mut firsts := List[float]()
+    for i in 0..idss.len()
+        firsts.extend(h[starts[i] * dim..starts[i] * dim + dim])
+    mut pooled := self.lin(firsts, idss.len(), "text_model.pooler.dense", true)
+    act_tanh_in(mut pooled, 0, pooled.len())
+    e := self.project(pooled, "text_projection")
+    [e[i * 512..i * 512 + 512] for i in 0..idss.len()]
+
+## Twelve heads of 64 over tokens `a..b`, every token seeing every token of
+## its description: the context rows of those tokens.
+fn cl_text_attn(q List[float], k List[float], v List[float], a int, b int) List[float]
+    L := b - a
+    mut out := [0.0 for _ in 0..L * 768]
+    for hh in 0..12
+        o := hh * 64
+        for i in 0..L
+            qi := (a + i) * 768 + o
+            mut s := [0.0 for _ in 0..L]
+            mut m := -1.0e300
+            for j in 0..L
+                kj := (a + j) * 768 + o
+                mut d := 0.0
+                for e in 0..64
+                    d += q[qi + e] * k[kj + e]
+                s[j] = d * 0.125
+                m = m.max(s[j])
+            mut z := 0.0
+            for j in 0..L
+                s[j] = (s[j] - m).exp()
+                z += s[j]
+            for j in 0..L
+                p := s[j] / z
+                vj := (a + j) * 768 + o
+                for e in 0..64
+                    out[i * 768 + o + e] = out[i * 768 + o + e] + p * v[vj + e]
+    out
+
+# ---------------------------------------------------------------- audio
+
+## Slaney's mel scale (librosa's default).
+fn cl_hz_to_mel(f float) float
+    if f >= 1000.0
+        return 15.0 + (f / 1000.0).ln() * (27.0 / 6.4.ln())
+    3.0 * f / 200.0
+
+fn cl_mel_to_hz(m float) float
+    if m >= 15.0
+        return 1000.0 * ((6.4.ln() / 27.0) * (m - 15.0)).exp()
+    200.0 * m / 3.0
+
+## 64 triangular filters from 50 Hz to 14 kHz over the 513 bins, each scaled
+## to unit area (Slaney's norm): `[bin][mel]`.
+fn cl_mel_filters() List[float]
+    nb := CL_NFFT / 2 + 1
+    lo := cl_hz_to_mel(50.0)
+    hi := cl_hz_to_mel(14000.0)
+    ff := [cl_mel_to_hz(lo + (hi - lo) * i.to_float() / (CL_MELS + 1).to_float()) for i in 0..CL_MELS + 2]
+    mut out := [0.0 for _ in 0..nb * CL_MELS]
+    for b in 0..nb
+        f := (CL_RATE / 2).to_float() * b.to_float() / (nb - 1).to_float()
+        for m in 0..CL_MELS
+            down := -(ff[m] - f) / (ff[m + 1] - ff[m])
+            up := (ff[m + 2] - f) / (ff[m + 2] - ff[m + 1])
+            out[b * CL_MELS + m] = down.min(up).max(0.0) * (2.0 / (ff[m + 2] - ff[m]))
+    out
+
+## The log-mel features of a 10 s clip: 1,001 frames of 64 (dB of the power
+## through the filters, floored at 1e-10), as the feature extractor gives them.
+fn cl_features(x List[float], fb List[float]) List[float]
+    win := sa_hann(CL_NFFT)
+    xp := sa_pad_reflect(x, CL_NFFT / 2, CL_NFFT / 2)
+    frames := 1 + (xp.len() - CL_NFFT) / CL_HOP
+    p := dm_fft_plan(CL_NFFT)
+    rows := [cl_frame(p, xp, win, fb, t * CL_HOP) par for t in 0..frames]
+    mut out := List[float]()
+    for r in rows
+        out.extend(r)
+    out
+
+fn cl_frame(p DmFft, xp List[float], win List[float], fb List[float], at int) List[float]
+    n := CL_NFFT
+    mut re := [xp[at + k] * win[k] for k in 0..n]
+    mut im := [0.0 for _ in 0..n]
+    dm_fft(p, mut re, mut im, false)
+    mut mel := [0.0 for _ in 0..CL_MELS]
+    for b in 0..n / 2 + 1
+        # the spectrum is kept as single-precision complex numbers first
+        r := re[b].to_f32().to_float()
+        i := im[b].to_f32().to_float()
+        a := (r * r + i * i).sqrt()
+        pw := a * a
+        for m in 0..CL_MELS
+            mel[m] = mel[m] + fb[b * CL_MELS + m] * pw
+    [(10.0 * mel[m].max(0.0000000001).log10()).to_f32().to_float() for m in 0..CL_MELS]
+
+## PyTorch's bicubic weights (A = -0.75) at fraction `t`.
+fn cl_cubic(t float) List[float]
+    [cl_c2(t + 1.0), cl_c1(t), cl_c1(1.0 - t), cl_c2(2.0 - t)]
+
+fn cl_c1(x float) float
+    ((-0.75 + 2.0) * x - (-0.75 + 3.0)) * x * x + 1.0
+
+fn cl_c2(x float) float
+    ((-0.75 * x - 5.0 * -0.75) * x + 8.0 * -0.75) * x - 4.0 * -0.75
+
+## The features normalised per mel bin (the batch norm), stretched in time to
+## 1,024 frames (bicubic, corners aligned), and folded into a 256 x 256 image:
+## row `64 c + m` is mel `m` of the quarter `c`, column the frame in it.
+fn Clap.image(self, f List[float]) List[float]
+    nt := f.len() / CL_MELS
+    g := self.vec("audio_model.audio_encoder.batch_norm.weight")
+    b := self.vec("audio_model.audio_encoder.batch_norm.bias")
+    mu := self.vec("audio_model.audio_encoder.batch_norm.running_mean")
+    va := self.vec("audio_model.audio_encoder.batch_norm.running_var")
+    xn := [((f[i] - mu[i % CL_MELS]) / (va[i % CL_MELS] + 0.00001).sqrt() * g[i % CL_MELS] + b[i % CL_MELS]).to_f32().to_float() for i in 0..f.len()]
+    T := 1024
+    scale := (nt - 1).to_float() / (T - 1).to_float()
+    mut img := [0.0 for _ in 0..T * CL_MELS]
+    for o in 0..T
+        real := scale * o.to_float()
+        i0 := real.floor().to_int()
+        w := cl_cubic(real - i0.to_float())
+        for m in 0..CL_MELS
+            mut s := 0.0
+            for k in 0..4
+                idx := (i0 - 1 + k).max(0).min(nt - 1)
+                s += w[k] * xn[idx * CL_MELS + m]
+            c := o / 256
+            img[(64 * c + m) * 256 + o % 256] = s.to_f32().to_float()
+    img
+
+## Window attention of one block over `nb` grids of `hw` x `hw` tokens of
+## `dim` (grid after grid), `nh` heads of 32, windows of 8 shifted by `shift`.
+fn Clap.win_attn(self, x List[float], nb int, hw int, dim int, nh int, shift int, pre str) List[float]
+    n := nb * hw * hw
+    q := self.lin(x, n, "{pre}.attention.self.query", true)
+    k := self.lin(x, n, "{pre}.attention.self.key", true)
+    v := self.lin(x, n, "{pre}.attention.self.value", true)
+    bt := self.vec("{pre}.attention.self.relative_position_bias_table")
+    # the relative position bias of each head, [head][i][j]
+    mut bias := List[float]()
+    for h in 0..nh
+        for i in 0..64
+            for j in 0..64
+                ri := (i / CL_WIN - j / CL_WIN + CL_WIN - 1) * (2 * CL_WIN - 1) + (i % CL_WIN - j % CL_WIN + CL_WIN - 1)
+                bias.push(bt[ri * nh + h])
+    nw := hw / CL_WIN
+    mut out := [0.0 for _ in 0..n * dim]
+    par for wi in 0..nb * nw * nw
+        wo := cl_window(q, k, v, bias, hw, dim, nh, shift, wi)
+        gb := (wi / (nw * nw)) * hw * hw
+        for wt in 0..64
+            dst := gb + cl_win_token(hw, shift, wi % (nw * nw), wt)
+            for wc in 0..dim
+                out[dst * dim + wc] = wo[wt * dim + wc]
+    out
+
+## The grid index of token `t` of window `wi` (the grid rolled by `-shift`).
+fn cl_win_token(hw int, shift int, wi int, t int) int
+    nw := hw / CL_WIN
+    r := ((wi / nw) * CL_WIN + t / CL_WIN + shift) % hw
+    c := ((wi % nw) * CL_WIN + t % CL_WIN + shift) % hw
+    r * hw + c
+
+fn cl_region(i int, hw int, shift int) int
+    (if i >= hw - CL_WIN then 1 else 0) + (if i >= hw - shift then 1 else 0)
+
+## One window (`wi` counts windows over all grids): its 64 tokens' queries by
+## head, keys and the values by feature packed once as singles, then per head
+## the scores, bias and shift mask (-100 across regions), softmax, and mix.
+fn cl_window(q List[float], k List[float], v List[float], bias List[float], hw int, dim int, nh int, shift int, wi int) List[float]
+    nw := hw / CL_WIN
+    lw := wi % (nw * nw)
+    base := (wi / (nw * nw)) * hw * hw
+    toks := [base + cl_win_token(hw, shift, lw, t) for t in 0..64]
+    mut reg := [0 for _ in 0..64]
+    masked := shift > 0 and ((lw / nw) == nw - 1 or (lw % nw) == nw - 1)
+    if masked
+        for t in 0..64
+            r := (lw / nw) * CL_WIN + t / CL_WIN
+            c := (lw % nw) * CL_WIN + t % CL_WIN
+            reg[t] = cl_region(r, hw, shift) * 3 + cl_region(c, hw, shift)
+    mut qh := List[float]()
+    qh.reserve(64 * dim)
+    for h in 0..nh
+        for t in 0..64
+            for e in 0..32
+                qh.push(q[toks[t] * dim + 32 * h + e] * 0.17677669529663687)
+    mut kb := List[u8]()
+    kb.reserve(4 * 64 * dim)
+    for t in 0..64
+        for e in 0..dim
+            kb.push_f32_le(k[toks[t] * dim + e])
+    mut vt := List[u8]()
+    vt.reserve(4 * 64 * dim)
+    for e in 0..dim
+        for t in 0..64
+            vt.push_f32_le(v[toks[t] * dim + e])
+    kbb := bytes.from_list(kb)
+    vtb := bytes.from_list(vt)
+    mut out := [0.0 for _ in 0..64 * dim]
+    for h in 0..nh
+        mut sc := List[float]()
+        sc.scores32_f32(qh, h * 64 * 32, 64, kbb, 4 * 32 * h, 4 * dim, 32, 64, 1.0)
+        bo := h * 4096
+        for i in 0..4096
+            sc[i] = sc[i] + bias[bo + i]
+        if masked
+            for i in 0..64
+                for j in 0..64
+                    if reg[i] != reg[j]
+                        sc[i * 64 + j] = sc[i * 64 + j] - 100.0
+        sc.softmax_rows(64)
+        mut o := List[float]()
+        o.scores32_f32(sc, 0, 64, vtb, 4 * 64 * 32 * h, 4 * 64, 64, 32, 1.0)
+        for t in 0..64
+            for e in 0..32
+                out[t * dim + 32 * h + e] = o[t * 32 + e]
+    out
+
+## Patch merging: each 2 x 2 group's four tokens side by side (rows then
+## columns), normed, and mapped to twice the width.
+fn Clap.merge(self, x List[float], nb int, hw int, dim int, pre str) List[float]
+    h2 := hw / 2
+    mut y := List[float]()
+    y.reserve(nb * h2 * h2 * 4 * dim)
+    for g in 0..nb
+        for r in 0..h2
+            for c in 0..h2
+                for d in [(0, 0), (1, 0), (0, 1), (1, 1)]
+                    src := g * hw * hw + (2 * r + d.0) * hw + 2 * c + d.1
+                    for e in 0..dim
+                        y.push(x[src * dim + e])
+    y = self.norm(y, 4 * dim, "{pre}.downsample.norm", 0.00001)
+    self.lin(y, nb * h2 * h2, "{pre}.downsample.reduction", false)
+
+## The embeddings of clips' features, the clips in one batch.
+fn Clap.audios(self, fs List[List[float]]) List[List[float]]
+    nb := fs.len()
+    prof := env.get("AIL_CLAP_PROF") != none
+    mut tp := time.mono_ns()
+    imgs := [self.image(f) for f in fs]
+    tp = dr_lap(prof, "  image", tp)
+    dd := env.get("AIL_CLAP_DUMP") else ""
+    if dd != ""
+        cl_dump("{dd}/img.f64", imgs[0])
+    pre := "audio_model.audio_encoder"
+    # 4 x 4 patches of the image, 64 x 64 of them
+    mut pat := List[float]()
+    pat.reserve(nb * 4096 * 16)
+    for g in 0..nb
+        for r in 0..64
+            for c in 0..64
+                for i in 0..4
+                    for j in 0..4
+                        pat.push(imgs[g][(4 * r + i) * 256 + 4 * c + j])
+    mut x := self.lin(pat, nb * 4096, "{pre}.patch_embed.proj", true)
+    x = self.norm(x, 128, "{pre}.patch_embed.norm", 0.00001)
+    tp = dr_lap(prof, "  patches", tp)
+    if dd != ""
+        cl_dump("{dd}/pe.f64", x[0..4096 * 128])
+    mut hw := 64
+    mut dim := 128
+    depths := [2, 2, 12, 2]
+    heads := [4, 8, 16, 32]
+    for s in 0..4
+        for bi in 0..depths[s]
+            bp := "{pre}.layers.{s}.blocks.{bi}"
+            shift := if bi % 2 == 1 and hw > CL_WIN then CL_WIN / 2 else 0
+            n := nb * hw * hw
+            pf := prof and bi == 0
+            mut t0 := time.mono_ns()
+            xn := self.norm(x, dim, "{bp}.layernorm_before", 0.00001)
+            t0 = dr_lap(pf, "  s{s} norm", t0)
+            a := self.win_attn(xn, nb, hw, dim, heads[s], shift, bp)
+            t0 = dr_lap(pf, "  s{s} attention", t0)
+            x = self.lin_ex(a, n, "{bp}.attention.output.dense", true, false, x)
+            t0 = dr_lap(pf, "  s{s} out", t0)
+            f2 := self.lin_ex(self.norm(x, dim, "{bp}.layernorm_after", 0.00001), n, "{bp}.intermediate.dense", true, true, [])
+            t0 = dr_lap(pf, "  s{s} norm+ff1+gelu", t0)
+            x = self.lin_ex(f2, n, "{bp}.output.dense", true, false, x)
+            t0 = dr_lap(pf, "  s{s} ff2", t0)
+        if dd != ""
+            cl_dump("{dd}/st{s}.f64", x[0..hw * hw * dim])
+        tp = dr_lap(prof, "  stage {s}", tp)
+        if s < 3
+            x = self.merge(x, nb, hw, dim, "{pre}.layers.{s}")
+            tp = dr_lap(prof, "  merge {s}", tp)
+            hw = hw / 2
+            dim = dim * 2
+    x = self.norm(x, dim, "{pre}.norm", 0.00001)
+    mut pooled := [0.0 for _ in 0..nb * dim]
+    for g in 0..nb
+        for t in 0..hw * hw
+            for e in 0..dim
+                pooled[g * dim + e] = pooled[g * dim + e] + x[(g * hw * hw + t) * dim + e]
+    e := self.project([v / (hw * hw).to_float() for v in pooled], "audio_projection")
+    [e[g * 512..g * 512 + 512] for g in 0..nb]
+
+fn cl_unit(x List[float]) List[float]
+    mut s := 0.0
+    for v in x
+        s += v * v
+    n := s.sqrt()
+    [v / n for v in x]
+
+fn cl_round2(x float) str
+    r := (x * 100.0).round() / 100.0
+    "{r}"
+
+## The descriptions the audio is scored against: tags, then effects (each
+## description with the engine effect it maps to).
+struct ClPrompts
+    tags List[str]
+    effects List[(str, str)]
+
+## The prompt file of `--prompts`: `{"tags": [...], "effects": {"description":
+## "effect", ...}}` (or `effects` as a list of `[description, effect]` pairs), in order.
+fn cl_prompts(path str) ClPrompts ! Fail
+    text := fs.read_text(path) else err
+        return Fail(msg: "{path}: {err}")
+    doc := parse_json(text) else err
+        return Fail(msg: "{path}: not JSON ({err})")
+    mut tags := List[str]()
+    for t in doc.arr("tags") else []
+        tags.push(t.as_str() else return Fail(msg: "{path}: a tag that is not a string"))
+    ej := doc.get("effects") else Json.Null
+    fx := cl_prompt_pairs(ej, path)?
+    if tags.is_empty()
+        return Fail(msg: "{path}: no tags")
+    ClPrompts(tags: tags, effects: fx)
+
+fn cl_prompt_pairs(ej Json, path str) List[(str, str)] ! Fail
+    mut fx := List[(str, str)]()
+    match ej
+        Json.Obj(members) =>
+            for m in members
+                e := m.value.as_str() else return Fail(msg: "{path}: effect {m.key} does not map to a string")
+                fx.push((m.key, e))
+        Json.Arr(items) =>
+            for p in items
+                d := p.at(0) else Json.Null
+                e := p.at(1) else Json.Null
+                ds := d.as_str() else return Fail(msg: "{path}: a bad effect pair")
+                es := e.as_str() else return Fail(msg: "{path}: a bad effect pair")
+                fx.push((ds, es))
+        _ => return fx
+    fx
+
+## `ail-llm clap MODEL_DIR AUDIO.wav [--prompts FILE]`: the engine's tags,
+## effects and top twenty scores as one line of JSON; timings on standard
+## error. `--prompts` takes the descriptions from the caller (`cl_prompts`);
+## the built-in lists (the engine's at the time of the port) are the default.
+pub fn clap_run(args List[str]) (str, str) ! Fail
+    if args.len() < 3
+        return Fail(msg: "clap takes MODEL_DIR AUDIO.wav [--prompts FILE]")
+    mut pr := ClPrompts(tags: [x for x in CL_TAGS], effects: [e for e in CL_EFFECTS])
+    mut ai := 3
+    while ai < args.len()
+        if args[ai] == "--prompts" and ai + 1 < args.len()
+            pr = cl_prompts(args[ai + 1])?
+            ai += 2
+        else
+            return Fail(msg: "clap: unknown option {args[ai]} (takes --prompts FILE)")
+    t0 := time.mono_ns()
+    path := "{args[1]}/model.safetensors"
+    d := fs.map(path) else return Fail(msg: "{path}: cannot map (make it with tools/pt_to_safetensors.py)")
+    m := Clap(d: d, t: dm_st_header(d)?)
+    tok := llm.load_tokenizer("{args[1]}/tokenizer.json")?
+    wb := fs.read_bytes(args[2]) else err
+        return Fail(msg: "{args[2]}: {err}")
+    au := dm_read_wav(wb)?
+    if au.rate != CL_RATE
+        return Fail(msg: "{args[2]}: the tagger takes 48 kHz audio, not {au.rate} Hz")
+    nc := au.chans.len()
+    mut mono := List[float]()
+    n := au.chans[0].len()
+    for i in 0..n
+        mut s := 0.0
+        for c in 0..nc
+            s += au.chans[c][i]
+        mono.push((s / nc.to_float()).to_f32().to_float())
+    t1 := time.mono_ns()
+    # the descriptions
+    mut names := [x for x in pr.tags]
+    for e in pr.effects
+        names.push(e.0)
+    tes := [cl_unit(e) for e in m.texts([cl_ids(tok, "a song with {x}") for x in names])]
+    t2 := time.mono_ns()
+    # the clips: three 10 s clips at 20, 45 and 70 % of a song over 30 s, else the start
+    win := 10 * CL_RATE
+    starts := if n > 3 * win then [(n.to_float() * 0.2).to_int(), (n.to_float() * 0.45).to_int(), (n.to_float() * 0.7).to_int()] else [0]
+    fb := cl_mel_filters()
+    mut feats := List[List[float]]()
+    for s in starts
+        e := (s + win).min(n)
+        if e - s <= CL_RATE
+            continue
+        tf := time.mono_ns()
+        f := cl_features(cl_clip(mono[s..e]), fb)
+        dr_lap(env.get("AIL_CLAP_PROF") != none, "  features", tf)
+        if dump := env.get("AIL_CLAP_DUMP")
+            cl_dump("{dump}/feat{feats.len()}.f64", f)
+        feats.push(f)
+    aes := [cl_unit(a) for a in m.audios(feats)]
+    t3 := time.mono_ns()
+    nn := names.len()
+    sc := [cl_mean_cos(aes, tes[i]) for i in 0..nn]
+    mut mean := 0.0
+    for v in sc
+        mean += v
+    mean = mean / nn.to_float()
+    mut var := 0.0
+    for v in sc
+        var += (v - mean) * (v - mean)
+    sd := (var / nn.to_float()).sqrt()
+    z := [(v - mean) / (sd + 0.000000001) for v in sc]
+    order := cl_argsort_desc(z)
+    nt := pr.tags.len()
+    mut tags := List[str]()
+    mut seen := 0
+    for i in order
+        if i >= nt
+            continue
+        if seen < 10 and z[i] > 1.0 and tags.len() < 8
+            tags.push(pr.tags[i])
+        seen += 1
+    mut effects := List[str]()
+    for i in order
+        if i < nt
+            continue
+        e := pr.effects[i - nt].1
+        if z[i] > 1.0 and not effects.contains(e)
+            effects.push(e)
+    tj := [cl_jstr(t) for t in tags].join(", ")
+    ej := [cl_jstr(e) for e in effects[0..effects.len().min(6)]].join(", ")
+    sj := ["{cl_jstr(names[order[k]])}: {cl_round2(z[order[k]])}" for k in 0..nn.min(20)].join(", ")
+    js := "\{\"tags\": [{tj}], \"effects\": [{ej}], \"scores\": \{{sj}}}"
+    if dump := env.get("AIL_CLAP_DUMP")
+        cl_dump("{dump}/s.f64", sc)
+        mut all := List[float]()
+        for t in tes
+            all.extend(t)
+        cl_dump("{dump}/te.f64", all)
+        mut aa := List[float]()
+        for a in aes
+            aa.extend(a)
+        cl_dump("{dump}/ae.f64", aa)
+    (js, "load {dr_ms(t0, t1)} ms, text {dr_ms(t1, t2)} ms, audio {dr_ms(t2, t3)} ms ({aes.len()} clips)")
+
+## RoBERTa's ids of a text: `<s>`, the byte-level pieces, `</s>`.
+fn cl_ids(tok llm.Tokenizer, s str) List[int]
+    mut ids := [0]
+    ids.extend(llm.encode(tok, s))
+    ids.push(2)
+    ids
+
+## A clip shorter than 10 s repeated whole as often as it fits, then zeros.
+fn cl_clip(x List[float]) List[float]
+    if x.len() >= CL_CLIP
+        return x[0..CL_CLIP]
+    reps := CL_CLIP / x.len()
+    mut out := List[float]()
+    for _ in 0..reps
+        out.extend(x)
+    while out.len() < CL_CLIP
+        out.push(0.0)
+    out
+
+fn cl_mean_cos(aes List[List[float]], te List[float]) float
+    mut s := 0.0
+    for a in aes
+        mut d := 0.0
+        for i in 0..te.len()
+            d += a[i] * te[i]
+        s += d
+    s / aes.len().to_float()
+
+## Indexes of `z` from the largest down.
+fn cl_argsort_desc(z List[float]) List[int]
+    mut idx := [i for i in 0..z.len()]
+    for i in 1..idx.len()
+        mut j := i
+        while j > 0 and z[idx[j - 1]] < z[idx[j]]
+            idx.swap(j - 1, j)
+            j -= 1
+    idx
+
+fn cl_jstr(s str) str
+    "\"{s}\""
+
+fn cl_dump(path str, x List[float])
+    mut b := List[u8]()
+    for v in x
+        b.push_f64_le(v)
+    fs.write_bytes(path, bytes.from_list(b)) else return
+
+@test fn cl_cubic_weights_sum_to_one()
+    for t in [0.0, 0.25, 0.5, 0.9]
+        w := cl_cubic(t)
+        err := (w[0] + w[1] + w[2] + w[3] - 1.0).abs()
+        assert(err < 0.000000000001)
+    assert(cl_cubic(0.0)[1] == 1.0)
+
+@test fn cl_clip_repeats_then_pads()
+    c := cl_clip([1.0 for _ in 0..200000])
+    assert(c.len() == CL_CLIP)
+    assert(c[399999] == 1.0 and c[400000] == 0.0)
+
+@test fn cl_mel_filters_match_slaney()
+    fb := cl_mel_filters()
+    # the first filter starts at 50 Hz (bin 1 is 46.9 Hz, below it) and peaks near 85 Hz
+    assert(fb[0 * CL_MELS] == 0.0)
+    assert(fb[2 * CL_MELS] > 0.0)
+    mut s := 0.0
+    for b in 0..CL_NFFT / 2 + 1
+        s += fb[b * CL_MELS + 40]
+    assert(s > 0.0)
+    assert(cl_hz_to_mel(1000.0) == 15.0)
+    back := (cl_mel_to_hz(cl_hz_to_mel(5000.0)) - 5000.0).abs()
+    assert(back < 0.000001)
