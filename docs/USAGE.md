@@ -2399,8 +2399,8 @@ features, pitch and speaker style. Steps go through the clips in a fresh shuffle
 loader does at batch 1, each with a random prompt (`floor(rand * (frames - 1))` frames, none one time in ten), noise
 at a uniform time and class dropout one time in ten. It prints the reference's `epoch E, step S, loss: L` every 10
 steps (the loss smoothed by 0.99) and `{"event": "trained", "model": ...}` at the end, and writes
-`OUT/ft_model.ail.safetensors`: WEIGHTS with the trained tensors replaced (same header and offsets), which `seedvc
-run` and `convert` take in place of WEIGHTS. What the model learns to undo is the reference's "other voice" copy of
+`OUT/ft_model.ail.safetensors`: WEIGHTS with the trained tensors replaced and the training's `ov.` tensors left out,
+which `seedvc run` and `convert` take in place of WEIGHTS. What the model learns to undo is the reference's "other voice" copy of
 each clip (`S_alt`): every step, the clip at 22.05 kHz goes through OpenVoice V2's tone-color converter
 (`src/media/seedvc_ov.ail`) from its own speaker vector to a random one of Seed-VC's table, back to 44.1 kHz and
 16 kHz, and through the content encoder. The converter and the table come into WEIGHTS with `seedvc weights ...
