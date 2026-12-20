@@ -1633,6 +1633,12 @@ bytes; 64 tokens for rows of 1,280, 16 for the MLP's second product), so they st
 512 KiB second-level cache: on a 5900X the 180 s recording went from 72.0 to 65.8 s
 (second MLP product 1.9-2.2 to 1.1-1.3 s a window), level on a 2 MiB-cache Xeon.
 `AIL_LLM_WHISPER_TOKS` sets the count outright.
+The encoder keeps each token's numbers in a list of its own, so the bias, GELU, residual
+add, layer norm and attention join after each product run in the parallel tasks, a token
+at a time, rather than as copies of all 1,500 tokens on one thread (the same numbers;
+`AIL_LLM_WHISPER_FLAT=1` keeps the earlier form). A decode pass of a few tokens splits each
+product's rows evenly over the threads, two parts a thread (`AIL_LLM_WHISPER_DPARTS` a
+thread), and runs the self-attention's heads as tasks of their own over the cache as it is.
 
 ## Drafts
 
@@ -2231,6 +2237,7 @@ a quarter, and the segments are cross-faded with a triangular weight.
 | `--seed S` | the shifts' seed (0) |
 | `--overlap F` | segment overlap (0.25) |
 | `--verbose` | each segment's time on standard error; `DM_PROF=1` times each layer |
+| `--gpu` | the network on the GPU (below); where there is none, a message and the CPU |
 
 The input is a WAV file (16, 24 or 32-bit integers or 32/64-bit float; mono is taken as
 two equal channels). Another rate than 44.1 kHz (the engine renders 48 kHz) is resampled to
@@ -2264,6 +2271,27 @@ converted and the input file's bytes die after decoding: on 4 cloud cores the 3 
 1.39 GB with PyTorch's file (it was 3.0 GB, then 2.2 GB) and the 20 s song at 0.93 GB (1.31 GB). GELU and the gates' sigmoids run as plain passes the
 compiler vectorizes. About a third of the CPU time is the product kernel itself; attention's
 `softmax_rows` and its narrow (64-number) products are the largest part left.
+
+### On the GPU (`--gpu`)
+
+With `--gpu` (`src/media/demucs_gpu.ail`) every layer runs on the device; the STFT, its
+inverse and the input normalizations stay on the CPU. A segment is always 7.8 s, so the
+whole forward pass is built once at load as one list of 633 jobs over fixed buffers, and each
+segment writes its two inputs, runs that list in one submission and reads its two outputs.
+Every product is one kernel, `dmg_conv`: a 64 x 64 tile of keys by heads (std.gpu.conv's
+windowed product, with a 2-D key), so the strided, dilated and 3x3 convolutions read their
+taps with zero padding straight from channels-last activations, the transposed convolutions
+are products over two input steps whose heads are the four output phases, and attention is
+two products a head (scores, then the values transposed) around a softmax. The norms, GLU,
+the residual branches' norm + GLU + scale, layer norm and the adds are plain kernels. f32
+throughout, the weights the file's halves widened. Values that die inside a layer share
+buffers by role: 647 MB of activations and 170 MB of weights. A segment that fails on the
+device runs on the CPU.
+
+Against the CPU path on Mesa's lavapipe (a CPU Vulkan driver, `AIL_GPU=vulkan`), 10 s of a
+song (two segments): every stem within 1.2e-6 (SNR 111-125 dB; a near-silent stem 79 dB at
+7.7e-8). lavapipe takes 33 s a segment on 4 cores (the CPU path 3.9 s); the Mac's speed is
+still to be measured.
 
 ## Dereverberation (`dereverb`)
 
@@ -2344,8 +2372,8 @@ Against PyTorch `float32` on the CPU (10 s source, 10 s reference) with the same
 | speaker vector | 106 dB | 1.1e-5 |
 | pitch (same voiced frames) | 136-138 dB | 2.2e-4 Hz |
 | length regulator | 132 dB | 2.1e-7 |
-| one estimator pass | 126 dB | 1.3e-4 |
-| 30 diffusion steps (mels) | 91 dB (half-precision attention) | 1.1e-2 |
+| one estimator pass (first velocity) | 123 dB | 2.4e-4 |
+| 30 diffusion steps (mels) | 127 dB | 1.2e-4 |
 | vocoder (waveform) | 97 dB | 3.1e-4 |
 
 `sim` is the music engine's voice match (the vocal polish watchdog's `vc_sim.py`): each clip at 44.1 kHz,
@@ -2365,22 +2393,28 @@ a step from PyTorch's. One step of a 6 s clip (517 frames) takes 1.5 s forward a
 cores.
 
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
-a reference's raw `f32` dumps. The diffusion transformer's attention runs with half-precision
-keys and values (AIL's `attend_f16`, about half the attention time; the engine itself runs the
-converter in half precision on the GPU); `SV_ATT=f32` keeps them in single precision (one
-estimator pass 126 dB instead of 88 dB). `SV_ATT=f16` also runs the content encoder's attention
-in half precision (67-72 dB instead of 111-114 dB, about 2 s less). `SV_PROF=1` times the vocoder's parts and the estimator's parts each step;
+a reference's raw `f32` dumps. Attention (diffusion transformer and content encoder) runs
+AIL's `attend_f32`: single-precision keys and values in one pass, as fast as half precision.
+`SV_ATT=f16` runs it with half-precision keys and values (AIL's `attend_f16`; 30 steps 91 dB,
+content 67-72 dB); `SV_ATT=f32` keeps whole score rows (the old path, slower). The default
+path turns queries and keys as it gathers them (no turned copies; rotary turns plus attention
+79 to 69 ms a layer at 1,722 tokens). `SV_PROF=1` times the vocoder's parts, the estimator's parts each step and the pitch tracker's
+levels;
 `seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
 
 Speed on 4 x86-64 cores (cloud, 2026-12-19), 10 s source and 10 s reference:
 
-| stage | ail-llm | before (PR 473) | PyTorch AVX2 only | PyTorch as is (AVX-512) |
+| stage | ail-llm | before (PR 481) | PyTorch AVX2 only | PyTorch as is (AVX-512) |
 |---|---|---|---|---|
-| 30 diffusion steps | 303 s | 331 s | 172 s | 105 s |
-| vocoder, 96-frame pieces (the worker's) | 52 s | 53 s | | 18.7 s |
-| vocoder, whole window | 37-43 s | 40 s | 35 s | 30-37 s |
-| pitch, both clips | 7.6-8.1 s | 7.3 s | 1.0 s | 0.7 s |
-| content, both clips | 8.5-10 s | 10 s | 3.4 s | 1.9 s |
+| 30 diffusion steps | 317 s (305 s with `SV_ATT=f16`) | 303 s (half-precision attention) | 172 s | 105 s |
+| vocoder, 96-frame pieces (the worker's) | 52 s | 52 s | | 18.7 s |
+| vocoder, whole window | 37-43 s | 37-43 s | 35 s | 30-37 s |
+| pitch, both clips | 2.9-3.3 s | 7.6-8.1 s | 1.0 s | 0.7 s |
+| content, both clips | 6.2-6.6 s | 8.0 s | 3.4 s | 1.9 s |
+
+The pitch tracker packs its convolution weights once at load, splits each level's pixels over
+all threads, runs narrow layers (32 channels or fewer) four pixels at a time and its
+upsampling convolutions as four phases of a 2x2 patch.
 | speaker vector | 0.7-0.9 s | 0.8 s | 0.15 s | 0.12 s |
 
 Products are cut into whole rounds of equal token chunks, one a thread (`sv_plan`): 85 to
@@ -2388,14 +2422,15 @@ Products are cut into whole rounds of equal token chunks, one a thread (`sv_plan
 about 74 ms in attention, 171 ms in products and 45 ms in norms, rotary turns and SwiGLU;
 PyTorch with AVX2 does the whole pass in 2.9 s, ail-llm in 5.0 s. The vocoder's convolutions
 run at 9-70 GMAC/s (narrow stages are slowest). Closing the rest is AIL kernel work
-(single-precision attention, a fused f32 product, cheaper narrow convolutions).
+(a fused f32 product, cheaper narrow convolutions).
 
 ## PyTorch checkpoints (`pt2st`)
 
 `pt2st` turns a PyTorch checkpoint (`torch.save`: `pytorch_model.bin`, `.pt`, `.pth`, `.th`)
 into a safetensors file, in AIL (`src/media/torchfile.ail`), so the models that ship only as
 pickles need no Python. The file is a zip archive (entries stored) of a pickle and the raw
-storages; the pickle runs on a small machine that knows dicts, lists, tuples, numbers,
+storages, or, when saved before PyTorch 1.6 or with `_use_new_zipfile_serialization=False`,
+the legacy form (five pickles, then the storages one after another); both read. the pickle runs on a small machine that knows dicts, lists, tuples, numbers,
 strings, `collections.OrderedDict` and torch's tensor rebuild calls. Any other class becomes
 an opaque object (its tensors are not kept) and nothing is imported or called, so an untrusted
 file can't run code. Tensors in nested dicts get dotted names (`net.cfm.x.weight`); a view is
@@ -2417,7 +2452,9 @@ Without options the output is `tools/pt_to_safetensors.py`'s byte for byte (floa
 names sorted, dtypes kept): checked on the CLAP model's `pytorch_model.bin` (534 tensors,
 0.6 s), and every tensor of the voice converter's DiT `.pth` (nested `net`), the speaker
 encoder's `.bin` and the pitch tracker's F16 `.pt` equal to `torch.load`'s, also with `--f32`.
-Older (pre-zip, torch < 1.6) files are not read. `pt_read(d)` gives the tensors' byte ranges
+A legacy-form file gives the same tensors as the zip form of the same object (checked with
+views, F16, BF16, F64, a scalar and a `Parameter`). Storage views of other storages (PyTorch
+before 0.4) are refused with a message. `pt_read(d)` gives the tensors' byte ranges
 in a mapped file for a loader that wants to read a checkpoint in place.
 
 ## Sound tags (`clap`)
@@ -2625,7 +2662,8 @@ src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance a
 src/media/ace_dit_gpu.ail the DiT's Q8_0 products on the GPU (`--gpu`)
 src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
-src/media/torchfile.ail `ail-llm pt2st`: PyTorch checkpoints (zip + pickle) read in AIL, written as safetensors
+src/media/torchfile.ail `ail-llm pt2st`: PyTorch checkpoints (zip or legacy form) read in AIL, written as safetensors
+src/media/demucs_gpu.ail `demucs --gpu`: the splitter's network on the GPU, one list of jobs a segment
 src/llm/media.ail      products for the media models: GGUF weights by name, 8-bit token-batched matmuls
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)

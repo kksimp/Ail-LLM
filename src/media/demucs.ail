@@ -70,6 +70,8 @@ pub struct Demucs
     nitb List[float]
     layers List[DmTLayer]
     layers_t List[DmTLayer]
+    ## The model on the GPU (`--gpu`, demucs_gpu.ail), or empty: the CPU.
+    gpu List[DmGpu]
 
 ## Samples of a segment (7.8 s at 44.1 kHz) and the STFT's size and hop.
 DM_SEG := 343980
@@ -211,24 +213,40 @@ pub fn dm_load(file bytes) Demucs ! Fail
         nitb: dm_f(d, h, "crosstransformer.norm_in_t.bias")?,
         layers: layers,
         layers_t: layers_t,
+        gpu: [],
     )
 
 ## The residual branches of a layer on `x`, `h` lines of `w` positions of `c`
 ## channels; each branch's group norms are over one line (a frequency row).
 fn dm_dconv_run(mut y List[float], h int, w int, c int, ls List[DmDLayer])
+    mut t := time.mono_ns()
     for l in ls
         hid := l.conv1.w.rows
         mut a, _, _ := dm_conv(y, h, w, c, l.conv1)
+        dm_p2("dconv.conv1 {h}x{w} {c}->{hid}", mut t)
         dm_group_norm(mut a, h, w, hid, l.g1, l.b1, 0.00001, true)
+        dm_p2("dconv.gn", mut t)
         dm_small_glu_res(mut y, a, h, w, hid, l.w2, l.w2f, l.g2, l.b2, l.scale, c)
+        dm_p2("dconv.glures", mut t)
+
+fn dm_p2(what str, mut t int)
+    if env.get("DM_PROF") != none
+        n := time.mono_ns()
+        print("P2 {what}: {(n - t) / 1000} us")
+        t = time.mono_ns()
 
 ## An encoder layer on `h` by `w` positions of `c` channels: the strided
 ## convolution, GELU, the residual branches, the 1x1 rewrite and GLU.
 fn dm_enc_run(x List[float], h int, w int, c int, e DmEnc)(List[float], int, int)
+    mut t := time.mono_ns()
     mut y, ho, wo := dm_conv_act(x, h, w, c, e.conv, Gelu)
     co := e.conv.w.rows
+    dm_p2("enc.conv {h}x{w} {c}->{co}", mut t)
     dm_dconv_run(mut y, ho, wo, co, e.dconv)
-    (dm_lin_act(y, ho * wo, e.rewrite, Glu), ho, wo)
+    t = time.mono_ns()
+    o := dm_lin_act(y, ho * wo, e.rewrite, Glu)
+    dm_p2("enc.rewrite", mut t)
+    (o, ho, wo)
 
 ## A decoder layer: `x + skip`, the rewrite (3x3 or 3) and GLU, the residual
 ## branches, then the transposed convolution along the first axis (`freq`) or
@@ -243,14 +261,20 @@ fn dm_dec_run(
     freq bool,
     out_len int,
 )(List[float], int, int)
+    mut t := time.mono_ns()
     dm_add(mut x, skip)
+    dm_p2("dec.add", mut t)
     mut y, _, _ := dm_conv_act(x, h, w, c, dd.rewrite, Glu)
+    dm_p2("dec.rewrite {h}x{w} {c}", mut t)
     dm_dconv_run(mut y, h, w, c, dd.dconv)
+    t = time.mono_ns()
     co := dd.cout
     if freq
         o := dm_convtr(y, h, w, c, dd.convtr, co, 4 * h, dd.bias, not dd.last)
+        dm_p2("dec.convtr", mut t)
         return (o, 4 * h, w)
     o := dm_convtr(y, w, 1, c, dd.convtr, co, out_len, dd.bias, not dd.last)
+    dm_p2("dec.convtr", mut t)
     (o, 1, out_len)
 
 ## The transposed convolution (kernel 8, stride 4, cut 2 on the left) of `y`:
@@ -320,13 +344,21 @@ fn dm_convtr_range(
                 o := 4 * i0 + k0 - 2
                 if o >= 0 and o < out_n
                     for l in 0..lines
-                        for ch in 0..co
-                            mut v := bias[ch]
-                            if i0 < n
-                                v += cur[((i0 - s) * lines + l) * r + k0 * co + ch]
-                            if i0 >= 1 and i0 - 1 < n
-                                v += if i0 == s then prev[l * r + (k0 + 4) * co + ch] else cur[((i0 - 1 - s) * lines + l) * r + (k0 + 4) * co + ch]
-                            out.push(if gelu then 0.5 * v * (1.0 + (v * 0.7071067811865476).erf()) else v)
+                        at := out.len()
+                        out.extend(bias)
+                        if i0 < n
+                            cb := ((i0 - s) * lines + l) * r + k0 * co
+                            for ch in 0..co
+                                out[at + ch] = out[at + ch] + cur[cb + ch]
+                        if i0 >= 1 and i0 - 1 < n
+                            if i0 == s
+                                pb := l * r + (k0 + 4) * co
+                                for ch in 0..co
+                                    out[at + ch] = out[at + ch] + prev[pb + ch]
+                            else
+                                cb := ((i0 - 1 - s) * lines + l) * r + (k0 + 4) * co
+                                for ch in 0..co
+                                    out[at + ch] = out[at + ch] + cur[cb + ch]
         # The last step's products become `prev`.
         if e - 1 < n and e > s
             prev.clear()
@@ -334,6 +366,8 @@ fn dm_convtr_range(
             for q in 0..lines * r
                 prev.push(cur[base + q])
         s = e
+    if gelu
+        dm_gelu_pass(mut out, 0, out.len())
     out
 
 ## The STFT the model takes of a segment's channel `x` (`DM_SEG` samples): 336
@@ -457,84 +491,76 @@ fn dm_pos1d(c int, n int) List[float]
 
 ## Multi-head attention (8 heads) of the `nq` tokens `qx` over the `nk`
 ## tokens `kx` (both already normed), through the layer's projections.
+## Keys and values go to `attend_f32` (AIL type.bytes.65) as blocks of 16
+## positions of little-endian `f32` (all heads of a position together), read
+## in place; the softmax runs inside the kernel, block by block.
 fn dm_attn(qx List[float], nq int, kx List[float], nk int, l DmTLayer) List[float]
     c := l.q.rows
     heads := 8
     hd := c / heads
-    q := dm_lin(qx, nq, l.q)
+    q := dm_lin_parts(qx, nq, l.q, Plain)
     kp := dm_lin_parts(kx, nk, l.k, Plain)
     vp := dm_lin_parts(kx, nk, l.v, Plain)
-    # The keys as little-endian `f32` (position by position) and each head's
-    # values transposed (a row of `nk` numbers per dimension), built in parallel.
-    kparts := [dm_push_f32(List[u8](), pp) par for pp in kp.parts]
-    mut kb := List[u8]()
-    kb.reserve(4 * nk * c)
-    for pp in kparts
-        kb.extend(pp)
-    kbytes := bytes.from_list(kb)
-    vts := [dm_vt(vp, nk, hh * hd, hd) par for hh in 0..heads]
-    nt := dm_tasks(nq)
-    per := (nq + nt - 1) / nt
+    nb := (nk + 15) / 16
+    ks := [dm_block16(kp, nk, c, j) par for j in 0..nb]
+    vs := [dm_block16(vp, nk, c, j) par for j in 0..nb]
+    # Tasks over (head, query range) pairs, each its own output list.
+    nr := (task.threads().max(1) * 2 + heads - 1) / heads
+    per := (nq + nr - 1) / nr
     parts := [
-        dm_attn_range(q, kbytes, vts, nk, c, hd, (i * per).min(nq), ((i + 1) * per).min(nq)) par
-        for i in 0..nt
+        dm_attn_head(q, ks, vs, nk, c, hd, i / nr, ((i % nr) * per).min(nq), ((i % nr + 1) * per).min(nq)) par
+        for i in 0..heads * nr
     ]
-    o := DmParts(parts: parts, per: per, width: c).flat()
+    mut o := List[float]()
+    o.reserve(nq * c)
+    for t in 0..nq
+        r := t / per
+        for hh in 0..heads
+            pt := parts[hh * nr + r]
+            at := (t - r * per) * hd
+            o.extend(pt[at..at + hd])
     dm_lin(o, nq, l.out)
 
-## Head columns `h0..h0 + hd` of the values `v` transposed (a row of `nk`
-## numbers per dimension), as little-endian `f32`.
-fn dm_vt(v DmParts, nk int, h0 int, hd int) bytes
+## Block `j` of 16 positions of the parts `x` (`c` numbers a position) as
+## little-endian `f32`; positions past `n` are zeros (no row reaches them).
+fn dm_block16(x DmParts, n int, c int, j int) bytes
     mut o := List[u8]()
-    o.reserve(4 * hd * nk)
-    for e in 0..hd
-        for t in 0..nk
-            o.push_f32_le(v.at(t, h0 + e))
+    o.reserve(64 * c)
+    for t in 16 * j..16 * j + 16
+        if t < n
+            pi := t / x.per
+            at := (t % x.per) * c
+            pp := x.parts[pi]
+            for i in at..at + c
+                o.push_f32_le(pp[i])
+        else
+            for _ in 0..c
+                o.push_f32_le(0.0)
     bytes.from_list(o)
 
-## The attention outputs of queries `a..b` (all heads, `c` numbers a query),
-## `DM_POS` queries at a time, the buffers reused.
-fn dm_attn_range(
-    q List[float],
-    kb bytes,
-    vts List[bytes],
+## Head `hh`'s attention outputs of queries `a..b` (`hd` numbers each).
+fn dm_attn_head(
+    q DmParts,
+    ks List[bytes],
+    vs List[bytes],
     nk int,
     c int,
     hd int,
+    hh int,
     a int,
     b int,
 ) List[float]
-    heads := c / hd
-    mut out := List[float]()
-    out.reserve((b - a) * c)
     mut qh := List[float]()
-    mut sc := List[float]()
-    mut os := [List[float]() for _ in 0..heads]
-    scale := 1.0 / hd.to_float().sqrt()
-    mut t0 := a
-    while t0 < b
-        e := b.min(t0 + DM_POS)
-        for hh in 0..heads
-            qh.clear()
-            for t in t0..e
-                for i in 0..hd
-                    qh.push(q[t * c + hh * hd + i])
-            sc.clear()
-            sc.scores32_f32(qh, 0, e - t0, kb, 4 * hh * hd, 4 * c, hd, nk, scale)
-            sc.softmax_rows(nk)
-            # Weights below the smallest normal `f32` are zeros: as subnormals
-            # they would slow the product 4-8x on x86 (assists) and change no sum.
-            for i in 0..sc.len()
-                if sc[i] < 0.00000000000000000000000000000000000001
-                    sc[i] = 0.0
-            os[hh].clear()
-            os[hh].scores32_f32(sc, 0, e - t0, vts[hh], 0, 4 * nk, nk, hd, 1.0)
-        for t in 0..e - t0
-            for hh in 0..heads
-                for i in 0..hd
-                    out.push(os[hh][t * hd + i])
-        t0 = e
-    out
+    qh.reserve((b - a) * hd)
+    for t in a..b
+        pp := q.parts[t / q.per]
+        at := (t % q.per) * c + hh * hd
+        qh.extend(pp[at..at + hd])
+    mut o := List[float]()
+    if b > a
+        scale := 1.0 / hd.to_float().sqrt()
+        o.attend_f32(qh, 0, b - a, hd, nk, 1 << 40, 0, ks, 4 * hh * hd, 4 * c, vs, 4 * hh * hd, 4 * c, scale, 0.0, 0.0)
+    o
 
 ## A transformer layer on `x` (`n` tokens), in place; a cross layer attends
 ## to `kv` (`nk` tokens) instead of itself (`kv` is unused in a self layer).
@@ -554,6 +580,11 @@ fn dm_tlayer_run(mut x List[float], n int, kv List[float], nk int, l DmTLayer)
 ## The model on one segment: `mix` is 2 channels of `DM_SEG` samples; the
 ## result 4 sources x 2 channels of `DM_SEG` samples.
 pub fn dm_forward(m Demucs, p DmFft, win List[float], mix List[List[float]]) List[List[float]]
+    if m.gpu.len() > 0
+        r := dmg_forward(m.gpu[0], p, win, mix) else err
+            io.eprint("{err.msg}; this segment runs on the CPU")
+            return dm_forward(dm_cpu(m), p, win, mix)
+        return r
     prof := env.get("DM_PROF") != none
     mut tp := time.mono_ns()
     n := mix[0].len()
@@ -661,6 +692,18 @@ pub fn dm_forward(m Demucs, p DmFft, win List[float], mix List[List[float]]) Lis
     if prof
         io.eprint("istft: {(time.mono_ns() - tp) / 1000000} ms")
     out
+
+## The model on the GPU, or nothing (said on stderr) where it can't run there.
+fn dm_try_gpu(m Demucs) List[DmGpu]
+    g := dmg_load(m) else err
+        io.eprint("demucs: {err.msg}; running on the CPU")
+        return []
+    [g]
+
+fn dm_cpu(m Demucs) Demucs
+    mut c := m
+    c.gpu = []
+    c
 
 ## The spectrogram input [F][T][4] (channel 0 re, 0 im, 1 re, 1 im),
 ## normalized, with its mean and deviation.
@@ -984,6 +1027,7 @@ pub fn demucs_run(args List[str]) List[str] ! Fail
     mut f32 := false
     mut raw := ""
     mut o := DmOpts()
+    mut gpu := false
     mut i := 3
     while i < args.len()
         a := args[i]
@@ -1007,12 +1051,16 @@ pub fn demucs_run(args List[str]) List[str] ! Fail
             i += 1
         elif a == "--verbose"
             o.verbose = true
+        elif a == "--gpu"
+            gpu = true
         else
             return Fail(msg: "demucs: unknown option {a}")
         i += 1
     t0 := time.mono_ns()
     d := fs.map(args[1]) else return Fail(msg: "cannot map {args[1]}")
-    m := dm_load(d)?
+    mut m := dm_load(d)?
+    if gpu
+        m.gpu = dm_try_gpu(m)
     # The MLX file was copied into the PyTorch form: its mapping is not read again.
     if dm_st_header(d)?.get("model_0.encoder.0.conv.conv.weight") != none
         fs.unmap(d)
