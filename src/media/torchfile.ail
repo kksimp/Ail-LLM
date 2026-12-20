@@ -1,0 +1,622 @@
+## PyTorch checkpoint files (`torch.save`: pytorch_model.bin, .pt, .pth, .th),
+## read in AIL so the models that ship only as pickles need no Python. Such a
+## file is a zip archive (entries stored, not compressed) holding `PREFIX/data.pkl`,
+## a pickle (protocol 2) that names each tensor's storage, offset, shape and
+## stride, and the storages themselves as `PREFIX/data/KEY`. The pickle is run on a
+## small machine that knows only what checkpoints use: dicts, lists, tuples,
+## numbers, strings, `collections.OrderedDict`, `torch._utils._rebuild_tensor_v2`
+## and `_rebuild_parameter`; any other class becomes an opaque object, so a
+## checkpoint with optimizer or config objects still reads (their tensors are not
+## kept). Nothing is ever imported or called.
+##
+## `pt_read(d)` gives every tensor in nested dicts, named with dots
+## (`net.cfm.x.weight`), with its byte range in the mapped file when the tensor is
+## contiguous; `pt_to_safetensors` writes them as a safetensors file
+## (`ail-llm pt2st`), as tools/pt_to_safetensors.py did with torch.
+
+## One tensor of a checkpoint: `off` is the absolute position of its first element
+## in the mapped file and `nbytes` its size; `stride` in elements. A tensor that is
+## not contiguous (a view) has `contiguous` false: read it with `pt_tensor_bytes`.
+pub struct PtTensor
+    pub dtype str
+    pub shape List[int]
+    pub stride List[int]
+    pub off int
+    pub nbytes int
+    pub contiguous bool
+
+## A value on the pickle machine's stack. Containers (lists, dicts, objects) are
+## handles into the machine's arena, so a change made through one reference is seen
+## through every other, as in Python.
+enum PtVal
+    Nil
+    Bool(b bool)
+    Int(i int)
+    Float(f float)
+    Str(s str)
+    Bin(b bytes)
+    Tup(items List[PtVal])
+    Ref(h int)
+    Global(name str)
+    Storage(dtype str, key str)
+    Tensor(t int)
+    Mark
+
+struct PtObj
+    kind str
+    items List[PtVal]
+    keys List[PtVal]
+    name str
+
+struct PtRaw
+    dtype str
+    key str
+    offset int
+    shape List[int]
+    stride List[int]
+
+struct PtVm
+    arena List[PtObj]
+    tensors List[PtRaw]
+
+fn pt_new(mut vm PtVm, kind str, name str) PtVal
+    vm.arena.push(PtObj(kind: kind, items: [], keys: [], name: name))
+    PtVal.Ref(vm.arena.len() - 1)
+
+## Bytes per element of a storage dtype (safetensors names).
+pub fn pt_elem(dtype str) int
+    match dtype
+        "F64" => 8
+        "I64" => 8
+        "F32" => 4
+        "I32" => 4
+        "F16" => 2
+        "BF16" => 2
+        "I16" => 2
+        _ => 1
+
+fn pt_storage_dtype(name str) str
+    match name
+        "torch.FloatStorage" => "F32"
+        "torch.HalfStorage" => "F16"
+        "torch.BFloat16Storage" => "BF16"
+        "torch.DoubleStorage" => "F64"
+        "torch.LongStorage" => "I64"
+        "torch.IntStorage" => "I32"
+        "torch.ShortStorage" => "I16"
+        "torch.CharStorage" => "I8"
+        "torch.ByteStorage" => "U8"
+        "torch.BoolStorage" => "BOOL"
+        _ => "?{name}"
+
+fn pt_ints(v PtVal) List[int]
+    match v
+        Tup(items) => [pt_int(x) for x in items]
+        _ => []
+
+fn pt_int(v PtVal) int
+    match v
+        Int(i) => i
+        _ => 0
+
+fn pt_pop_mark(mut st List[PtVal]) List[PtVal] ! Fail
+    mut i := st.len() - 1
+    while i >= 0
+        if st[i] == PtVal.Mark
+            items := st[i + 1..]
+            st = st[..i]
+            return items
+        i -= 1
+    Fail(msg: "pickle: MARK not found")
+
+fn pt_pop(mut st List[PtVal]) PtVal ! Fail
+    st.pop() else return Fail(msg: "pickle: stack empty")
+
+fn pt_dict_set(mut vm PtVm, d PtVal, k PtVal, v PtVal)
+    match d
+        Ref(h) =>
+            if vm.arena[h].kind == "dict"
+                vm.arena[h].keys.push(k)
+                vm.arena[h].items.push(v)
+        _ => return
+
+fn pt_list_add(mut vm PtVm, l PtVal, v PtVal)
+    match l
+        Ref(h) => vm.arena[h].items.push(v)
+        _ => return
+
+## `callable(*args)` for the few callables a checkpoint uses; anything else is an
+## opaque object.
+fn pt_reduce(mut vm PtVm, f PtVal, args PtVal) PtVal ! Fail
+    name := match f
+        Global(n) => n
+        _ => ""
+    a := match args
+        Tup(items) => items
+        _ => List[PtVal]()
+    if name == "torch._utils._rebuild_tensor_v2" or name == "torch._utils._rebuild_tensor"
+        if a.len() < 4
+            return Fail(msg: "pickle: {name} with {a.len()} arguments")
+        match a[0]
+            Storage(dt, key) =>
+                off := match a[1]
+                    Int(i) => i
+                    _ => 0
+                vm.tensors.push(PtRaw(dtype: dt, key: key, offset: off, shape: pt_ints(a[2]), stride: pt_ints(a[3])))
+                return PtVal.Tensor(vm.tensors.len() - 1)
+            _ => return Fail(msg: "pickle: {name} without a storage")
+    if name == "torch._utils._rebuild_parameter" or name == "torch._utils._rebuild_parameter_with_state"
+        return a.first() else PtVal.Nil
+    if name == "collections.OrderedDict" or name == "builtins.dict"
+        return pt_new(mut vm, "dict", name)
+    if name == "builtins.list"
+        return pt_new(mut vm, "list", name)
+    pt_new(mut vm, "obj", name)
+
+fn pt_str(d bytes, a int, n int) str ! Fail
+    d[a..a + n].to_str() else return Fail(msg: "pickle: a string is not UTF-8")
+
+fn pt_line(d bytes, mut p int) (str, int) ! Fail
+    mut e := p
+    while e < d.len() and d[e] != 10
+        e += 1
+    (pt_str(d, p, e - p)?, e + 1)
+
+## Runs a checkpoint's pickle; the value it ends with.
+fn pt_unpickle(mut vm PtVm, d bytes) PtVal ! Fail
+    mut st := List[PtVal]()
+    mut memo := Map[int, PtVal]()
+    mut p := 0
+    while p < d.len()
+        op := d[p].to_int()
+        p += 1
+        if op == 0x80 # PROTO
+            p += 1
+        elif op == 0x95 # FRAME
+            p += 8
+        elif op == 0x2e # STOP
+            return pt_pop(mut st)?
+        elif op == 0x28 # MARK
+            st.push(PtVal.Mark)
+        elif op == 0x4e # NONE
+            st.push(PtVal.Nil)
+        elif op == 0x88
+            st.push(PtVal.Bool(true))
+        elif op == 0x89
+            st.push(PtVal.Bool(false))
+        elif op == 0x4b # BININT1
+            st.push(PtVal.Int(d[p].to_int()))
+            p += 1
+        elif op == 0x4d # BININT2
+            st.push(PtVal.Int(d.u16_le(p)))
+            p += 2
+        elif op == 0x4a # BININT
+            st.push(PtVal.Int(d.i32_le(p)))
+            p += 4
+        elif op == 0x8a # LONG1
+            n := d[p].to_int()
+            mut v := 0
+            for i in 0..n
+                v = v | (d[p + 1 + i].to_int() << (8 * i))
+            if n > 0 and n < 8 and d[p + n].to_int() >= 128
+                v -= 1 << (8 * n)
+            st.push(PtVal.Int(v))
+            p += 1 + n
+        elif op == 0x47 # BINFLOAT
+            st.push(PtVal.Float(d.f64_be(p)))
+            p += 8
+        elif op == 0x58 # BINUNICODE
+            n := d.u32_le(p)
+            st.push(PtVal.Str(pt_str(d, p + 4, n)?))
+            p += 4 + n
+        elif op == 0x8c # SHORT_BINUNICODE
+            n := d[p].to_int()
+            st.push(PtVal.Str(pt_str(d, p + 1, n)?))
+            p += 1 + n
+        elif op == 0x8d # BINUNICODE8
+            n := d.i64_le(p)
+            st.push(PtVal.Str(pt_str(d, p + 8, n)?))
+            p += 8 + n
+        elif op == 0x55 # SHORT_BINSTRING
+            n := d[p].to_int()
+            st.push(PtVal.Bin(d[p + 1..p + 1 + n]))
+            p += 1 + n
+        elif op == 0x54 # BINSTRING
+            n := d.i32_le(p)
+            st.push(PtVal.Bin(d[p + 4..p + 4 + n]))
+            p += 4 + n
+        elif op == 0x43 # SHORT_BINBYTES
+            n := d[p].to_int()
+            st.push(PtVal.Bin(d[p + 1..p + 1 + n]))
+            p += 1 + n
+        elif op == 0x42 # BINBYTES
+            n := d.u32_le(p)
+            st.push(PtVal.Bin(d[p + 4..p + 4 + n]))
+            p += 4 + n
+        elif op == 0x29 # EMPTY_TUPLE
+            st.push(PtVal.Tup([]))
+        elif op == 0x85 or op == 0x86 or op == 0x87 # TUPLE1-3
+            n := op - 0x84
+            if st.len() < n
+                return Fail(msg: "pickle: stack too short for a tuple")
+            items := st[st.len() - n..]
+            st = st[..st.len() - n]
+            st.push(PtVal.Tup(items))
+        elif op == 0x74 # TUPLE
+            st.push(PtVal.Tup(pt_pop_mark(mut st)?))
+        elif op == 0x7d # EMPTY_DICT
+            st.push(pt_new(mut vm, "dict", ""))
+        elif op == 0x64 # DICT
+            items := pt_pop_mark(mut st)?
+            dv := pt_new(mut vm, "dict", "")
+            for i in 0..items.len() / 2
+                pt_dict_set(mut vm, dv, items[2 * i], items[2 * i + 1])
+            st.push(dv)
+        elif op == 0x5d or op == 0x8f # EMPTY_LIST, EMPTY_SET
+            st.push(pt_new(mut vm, "list", ""))
+        elif op == 0x6c or op == 0x91 # LIST, FROZENSET
+            items := pt_pop_mark(mut st)?
+            lv := pt_new(mut vm, "list", "")
+            for x in items
+                pt_list_add(mut vm, lv, x)
+            st.push(lv)
+        elif op == 0x61 # APPEND
+            v := pt_pop(mut st)?
+            l := st.last() else return Fail(msg: "pickle: APPEND on an empty stack")
+            pt_list_add(mut vm, l, v)
+        elif op == 0x65 or op == 0x90 # APPENDS, ADDITEMS
+            items := pt_pop_mark(mut st)?
+            l := st.last() else return Fail(msg: "pickle: APPENDS on an empty stack")
+            for x in items
+                pt_list_add(mut vm, l, x)
+        elif op == 0x73 # SETITEM
+            v := pt_pop(mut st)?
+            k := pt_pop(mut st)?
+            dv := st.last() else return Fail(msg: "pickle: SETITEM on an empty stack")
+            pt_dict_set(mut vm, dv, k, v)
+        elif op == 0x75 # SETITEMS
+            items := pt_pop_mark(mut st)?
+            dv := st.last() else return Fail(msg: "pickle: SETITEMS on an empty stack")
+            for i in 0..items.len() / 2
+                pt_dict_set(mut vm, dv, items[2 * i], items[2 * i + 1])
+        elif op == 0x63 # GLOBAL
+            m, mut p2 := pt_line(d, mut p)?
+            n, p3 := pt_line(d, mut p2)?
+            st.push(PtVal.Global("{m}.{n}"))
+            p = p3
+        elif op == 0x93 # STACK_GLOBAL
+            n := pt_pop(mut st)?
+            m := pt_pop(mut st)?
+            match (m, n)
+                (Str(a), Str(b)) => st.push(PtVal.Global("{a}.{b}"))
+                _ => return Fail(msg: "pickle: STACK_GLOBAL without names")
+        elif op == 0x52 # REDUCE
+            args := pt_pop(mut st)?
+            f := pt_pop(mut st)?
+            st.push(pt_reduce(mut vm, f, args)?)
+        elif op == 0x81 # NEWOBJ
+            args := pt_pop(mut st)?
+            cls := pt_pop(mut st)?
+            st.push(pt_reduce(mut vm, cls, args)?)
+        elif op == 0x62 # BUILD: an object's state; nothing in it is needed
+            pt_pop(mut st)?
+        elif op == 0x51 # BINPERSID: ('storage', type, key, location, numel)
+            pid := pt_pop(mut st)?
+            match pid
+                Tup(items) =>
+                    if items.len() < 3
+                        return Fail(msg: "pickle: short persistent id")
+                    dt := match items[1]
+                        Global(n) => pt_storage_dtype(n)
+                        _ => "?"
+                    key := match items[2]
+                        Str(s) => s
+                        Int(i) => "{i}"
+                        _ => ""
+                    st.push(PtVal.Storage(dt, key))
+                _ => return Fail(msg: "pickle: persistent id is not a tuple")
+        elif op == 0x71 # BINPUT
+            memo[d[p].to_int()] = st.last() else PtVal.Nil
+            p += 1
+        elif op == 0x72 # LONG_BINPUT
+            memo[d.u32_le(p)] = st.last() else PtVal.Nil
+            p += 4
+        elif op == 0x94 # MEMOIZE
+            memo[memo.len()] = st.last() else PtVal.Nil
+        elif op == 0x68 # BINGET
+            st.push(memo.get(d[p].to_int()) else return Fail(msg: "pickle: memo {d[p].to_int()} unset"))
+            p += 1
+        elif op == 0x6a # LONG_BINGET
+            st.push(memo.get(d.u32_le(p)) else return Fail(msg: "pickle: memo {d.u32_le(p)} unset"))
+            p += 4
+        elif op == 0x30 # POP
+            pt_pop(mut st)?
+        elif op == 0x31 # POP_MARK
+            pt_pop_mark(mut st)?
+        elif op == 0x32 # DUP
+            st.push(st.last() else PtVal.Nil)
+        else
+            return Fail(msg: "pickle: opcode 0x{op.to_hex()} at {p - 1} is not one a checkpoint uses")
+    Fail(msg: "pickle: no STOP")
+
+# ---------------------------------------------------------------- the zip archive
+
+## A zip entry: where its data starts in the file and how long it is.
+struct PtEntry
+    off int
+    size int
+    method int
+
+fn pt_u32_or(d bytes, at int) int
+    d.u32_le(at)
+
+## The entries of the zip archive in `d` (central directory; zip64 sizes and
+## offsets read from the extra field).
+fn pt_zip(d bytes) Map[str, PtEntry] ! Fail
+    mut e := d.len() - 22
+    while e >= 0 and d.u32_le(e) != 0x06054b50
+        e -= 1
+    if e < 0
+        return Fail(msg: "not a PyTorch zip checkpoint (no zip directory); older torch files are not read")
+    mut count := d.u16_le(e + 10)
+    mut cd := d.u32_le(e + 16)
+    if (cd == 0xffffffff or count == 0xffff) and e >= 20 and d.u32_le(e - 20) == 0x07064b50
+        z := d.i64_le(e - 20 + 8)
+        count = d.i64_le(z + 32)
+        cd = d.i64_le(z + 48)
+    mut out := Map[str, PtEntry]()
+    mut p := cd
+    for _ in 0..count
+        if d.u32_le(p) != 0x02014b50
+            return Fail(msg: "zip: bad directory entry at {p}")
+        method := d.u16_le(p + 10)
+        mut size := d.u32_le(p + 20)
+        mut usize := d.u32_le(p + 24)
+        nl := d.u16_le(p + 28)
+        xl := d.u16_le(p + 30)
+        cl := d.u16_le(p + 32)
+        mut local := d.u32_le(p + 42)
+        name := pt_str(d, p + 46, nl)?
+        # zip64: the extra field holds the 64-bit values that are all ones here, in order
+        mut x := p + 46 + nl
+        xe := x + xl
+        while x + 4 <= xe
+            id := d.u16_le(x)
+            len := d.u16_le(x + 2)
+            if id == 1
+                mut q := x + 4
+                if usize == 0xffffffff
+                    usize = d.i64_le(q)
+                    q += 8
+                if size == 0xffffffff
+                    size = d.i64_le(q)
+                    q += 8
+                if local == 0xffffffff
+                    local = d.i64_le(q)
+            x += 4 + len
+        if d.u32_le(local) != 0x04034b50
+            return Fail(msg: "zip: bad local header for {name}")
+        data := local + 30 + d.u16_le(local + 26) + d.u16_le(local + 28)
+        out[name] = PtEntry(off: data, size: size, method: method)
+        p += 46 + nl + xl + cl
+    out
+
+# ---------------------------------------------------------------- tensors
+
+fn pt_walk(vm PtVm, v PtVal, prefix str, mut out List[(str, int)])
+    match v
+        Tensor(t) => out.push((prefix, t))
+        Ref(h) =>
+            o := vm.arena[h]
+            if o.kind == "dict"
+                for i in 0..o.keys.len()
+                    k := match o.keys[i]
+                        Str(s) => s
+                        Int(n) => "{n}"
+                        _ => continue
+                    name := if prefix == "" then k else "{prefix}.{k}"
+                    pt_walk(vm, o.items[i], name, mut out)
+        _ => return
+
+fn pt_contiguous(shape List[int], stride List[int]) bool
+    mut want := 1
+    mut i := shape.len() - 1
+    while i >= 0
+        if shape[i] != 1 and stride[i] != want
+            return false
+        want *= shape[i]
+        i -= 1
+    true
+
+## Every tensor of the checkpoint mapped in `d`, by dotted name (nested dicts
+## joined with dots, as `net.cfm.weight`). Shared storages give each tensor its own
+## byte range.
+pub fn pt_read(d bytes) Map[str, PtTensor] ! Fail
+    z := pt_zip(d)?
+    mut pkl := ""
+    for k in z.keys()
+        if k.ends_with("/data.pkl") or k == "data.pkl"
+            pkl = k
+    if pkl == ""
+        return Fail(msg: "no data.pkl in the checkpoint")
+    prefix := pkl.slice(0, pkl.len() - 8)
+    pe := z[pkl]
+    if pe.method != 0
+        return Fail(msg: "{pkl} is compressed; torch writes it stored")
+    mut vm := PtVm(arena: [], tensors: [])
+    top := pt_unpickle(mut vm, d[pe.off..pe.off + pe.size])?
+    mut names := List[(str, int)]()
+    pt_walk(vm, top, "", mut names)
+    mut out := Map[str, PtTensor]()
+    for name, ti in names
+        r := vm.tensors[ti]
+        e := z.get("{prefix}data/{r.key}") else return Fail(msg: "{name}: storage {r.key} is not in the archive")
+        if e.method != 0
+            return Fail(msg: "{name}: storage {r.key} is compressed")
+        es := pt_elem(r.dtype)
+        mut n := 1
+        for s in r.shape
+            n *= s
+        out[name] = PtTensor(dtype: r.dtype, shape: r.shape, stride: r.stride, off: e.off + r.offset * es, nbytes: n * es,
+            contiguous: pt_contiguous(r.shape, r.stride))
+    out
+
+## The bytes of tensor `t` in row-major order (a copy only when it is a view).
+pub fn pt_tensor_bytes(d bytes, t PtTensor) bytes
+    if t.contiguous
+        return d[t.off..t.off + t.nbytes]
+    es := pt_elem(t.dtype)
+    mut o := List[u8]()
+    o.reserve(t.nbytes)
+    n := t.nbytes / es.max(1)
+    mut idx := [0 for _ in t.shape]
+    for _ in 0..n
+        mut at := 0
+        for k in 0..t.shape.len()
+            at += idx[k] * t.stride[k]
+        o.push_bytes(d[t.off + at * es..t.off + (at + 1) * es])
+        mut k := t.shape.len() - 1
+        while k >= 0
+            idx[k] += 1
+            if idx[k] < t.shape[k]
+                break
+            idx[k] = 0
+            k -= 1
+    bytes.from_list(o)
+
+fn pt_is_float(dtype str) bool
+    dtype == "F32" or dtype == "F16" or dtype == "BF16" or dtype == "F64"
+
+## Tensor `t` as single-precision floats, little-endian.
+fn pt_as_f32(d bytes, t PtTensor) bytes
+    b := pt_tensor_bytes(d, t)
+    if t.dtype == "F32"
+        return b
+    mut o := List[u8]()
+    o.reserve(b.len() * 4 / pt_elem(t.dtype))
+    if t.dtype == "F16"
+        for v in b.f16s_le(0, b.len() / 2)
+            o.push_f32_le(v)
+    elif t.dtype == "BF16"
+        for i in 0..b.len() / 2
+            o.push_u32_le(b.u16_le(2 * i) << 16)
+    else
+        for v in b.f64s_le(0, b.len() / 8)
+            o.push_f32_le(v)
+    bytes.from_list(o)
+
+## What `pt_to_safetensors` keeps.
+pub struct PtOptions
+    ## Only tensors under this dotted name (and without it in their names), "" = all.
+    pub select str = ""
+    ## Every float tensor as F32.
+    pub f32 bool = false
+    ## Integer and bool tensors too (left out by default, as the Python tool did).
+    pub ints bool = false
+
+## Writes the checkpoint mapped in `d` as a safetensors file: the float tensors,
+## names sorted, dtypes and shapes kept (tools/pt_to_safetensors.py's file, byte
+## for byte). Returns the number of tensors and of data bytes.
+pub fn pt_to_safetensors(d bytes, out_path str, o PtOptions) (int, int) ! Fail
+    all := pt_read(d)?
+    mut names := List[str]()
+    for k in all.keys()
+        t := all[k]
+        if not (pt_is_float(t.dtype) or (o.ints and not t.dtype.starts_with("?")))
+            continue
+        if o.select != "" and not k.starts_with("{o.select}.")
+            continue
+        names.push(k)
+    names.sort()
+    mut header := List[str]()
+    mut sizes := List[int]()
+    mut off := 0
+    for k in names
+        t := all[k]
+        dt := if o.f32 and pt_is_float(t.dtype) then "F32" else t.dtype
+        mut n := 1
+        for s in t.shape
+            n *= s
+        size := n * pt_elem(dt)
+        name := if o.select != "" then k.slice(o.select.len() + 1, k.len()) else k
+        shape := ["{s}" for s in t.shape].join(",")
+        header.push("{Json.Str(name).to_text()}:\{\"dtype\":\"{dt}\",\"shape\":[{shape}],\"data_offsets\":[{off},{off + size}]}")
+        sizes.push(size)
+        off += size
+    mut h := "\{{header.join(",")}}"
+    while h.len() % 8 != 0
+        h = "{h} "
+    mut w := file.create(out_path) else err
+        return Fail(msg: "{out_path}: {err}")
+    mut head := List[u8]()
+    head.push_i64_le(h.len())
+    head.push_bytes(h.to_bytes())
+    w.write_bytes(bytes.from_list(head)) else err
+        return Fail(msg: "{out_path}: {err}")
+    for k in names
+        t := all[k]
+        b := if o.f32 and pt_is_float(t.dtype) then pt_as_f32(d, t) else pt_tensor_bytes(d, t)
+        w.write_bytes(b) else err
+            return Fail(msg: "{out_path}: {err}")
+    w.close() else err
+        return Fail(msg: "{out_path}: {err}")
+    (names.len(), off)
+
+## `ail-llm pt2st IN OUT [--select NAME] [--f32] [--ints]`, or `ail-llm pt2st IN --list`.
+pub fn pt2st_run(args List[str]) List[str] ! Fail
+    mut pos := List[str]()
+    mut o := PtOptions()
+    mut list := false
+    mut i := 1
+    while i < args.len()
+        a := args[i]
+        if a == "--select" and i + 1 < args.len()
+            o.select = args[i + 1]
+            i += 1
+        elif a == "--f32"
+            o.f32 = true
+        elif a == "--ints"
+            o.ints = true
+        elif a == "--list"
+            list = true
+        else
+            pos.push(a)
+        i += 1
+    if pos.is_empty() or (not list and pos.len() < 2)
+        return Fail(msg: "pt2st IN.pt OUT.safetensors [--select NAME] [--f32] [--ints] | pt2st IN.pt --list")
+    d := fs.map(pos[0]) else return Fail(msg: "cannot map {pos[0]}")
+    if list
+        all := pt_read(d)?
+        mut keys := all.keys()
+        keys.sort()
+        return ["{k} {all[k].dtype} {all[k].shape}" for k in keys]
+    n, size := pt_to_safetensors(d, pos[1], o)?
+    ["{pos[1]}: {n} tensors, {size} bytes"]
+
+fn pt_hex(s str) bytes
+    mut o := List[u8]()
+    digits := "0123456789abcdef"
+    for i in 0..s.len() / 2
+        hi := digits.find(s.slice(2 * i, 2 * i + 1)) else 0
+        lo := digits.find(s.slice(2 * i + 1, 2 * i + 2)) else 0
+        o.push((hi * 16 + lo).to_u8())
+    bytes.from_list(o)
+
+# torch.save({"net": {"w": arange(6).reshape(2, 3).t(), "b": ones(2).half()}})'s data.pkl
+PT_TINY := "80027d710058030000006e657471017d710228580100000077710363746f7263682e5f7574696c730a5f72656275696c645f74656e736f725f76320a71042828580700000073746f72616765710563746f7263680a466c6f617453746f726167650a71065801000000307107580300000063707571084b06747109514b004b034b0286710a4b014b0386710b8963636f6c6c656374696f6e730a4f726465726564446963740a710c2952710d74710e52710f580100000062711068042828680563746f7263680a48616c6653746f726167650a7111580100000031711268084b02747113514b004b028571144b0185711589680c2952711674711752711875732e"
+
+@test fn pt_unpickles_a_state_dict()
+    mut vm := PtVm(arena: [], tensors: [])
+    top := pt_unpickle(mut vm, pt_hex(PT_TINY)) else
+        assert(false)
+        return
+    mut names := List[(str, int)]()
+    pt_walk(vm, top, "", mut names)
+    assert_eq([n.0 for n in names], ["net.w", "net.b"])
+    w := vm.tensors[names[0].1]
+    assert_eq((w.dtype, w.key, w.shape, w.stride), ("F32", "0", [3, 2], [1, 3]))
+    b := vm.tensors[names[1].1]
+    assert_eq((b.dtype, b.key, b.shape, b.stride), ("F16", "1", [2], [1]))
+    assert(not pt_contiguous(w.shape, w.stride))
+    assert(pt_contiguous(b.shape, b.stride))
+    assert(pt_contiguous([1, 4], [99, 1]))
