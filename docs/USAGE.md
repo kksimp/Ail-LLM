@@ -451,7 +451,7 @@ phase 2's head over the end and code rows only. Its forms, each with a switch to
 
 | Part | Default | Switch |
 |---|---|---|
-| Q6_K rows | two rows a 32-lane group, the quants read once for every token of the pass (`g3_q6b`) | `AIL_LLM_G3_Q6=item` |
+| Q6_K rows | CUDA and Vulkan: two rows a 32-lane group, the quants read once for every token of the pass (`g3_q6b`; the fused and split rows below build on it); Metal: a row a SIMD group (faster there) | `AIL_LLM_G3_Q6=item\|b` |
 | q, k, v and gate, up, SwiGLU | one dispatch each group (Q6_K) | `AIL_LLM_G3_FUSE=0` |
 | o and down in steps | a row pair's columns over four SIMD groups, up to 4,096 rows | `AIL_LLM_G3_SPLIT=0` (`=N` rows) |
 | fused products' SIMD groups a row pair | 1 | `AIL_LLM_G3_SPQKV=2\|4`, `AIL_LLM_G3_SPGU=2\|4` |
