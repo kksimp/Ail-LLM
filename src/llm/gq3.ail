@@ -108,6 +108,12 @@ pub struct G3Dev
     ## matrices, Metal) by format, the residual added by `g3_add` from `tmp`; empty (`AIL_LLM_G3_PREFILL=rows`, or a device
     ## without them) for the row products. `pt` is the most tokens of a pass.
     gks Map[int, gpu.Pipeline] = Map[int, gpu.Pipeline]()
+    ## The same products with 16 x 16 cooperative matrices (`gquant.gemm_c_pipeline`: tensor cores on CUDA, Vulkan with the
+    ## extension) by format, a tile of `G3_PT` tokens, where the device has them: the weights and activations of a step in
+    ## half precision. `AIL_LLM_G3_COOP=0` keeps `gks`; `all` takes down too, whose SwiGLU inputs can pass half's range
+    ## (the default leaves down on `gks`).
+    gcs Map[int, gpu.Pipeline] = Map[int, gpu.Pipeline]()
+    coop_down bool = false
     tmp gpu.Buffer? = none
     pub pt int = 16
     pub upload_ms int
@@ -266,6 +272,15 @@ pub fn g3_open(m Model) G3Dev ! Fail
                 gks[f] = pl
             else
                 break
+    mut gcs := Map[int, gpu.Pipeline]()
+    coop := env.get("AIL_LLM_G3_COOP") else ""
+    if gks.len() > 0 and coop != "0" and dev.coop_matrix()
+        for f in [FMT_Q6_K, FMT_Q8_0, FMT_Q4_K]
+            k := if f == FMT_Q6_K then 6 else if f == FMT_Q8_0 then 8 else 4
+            if pl := gquant.gemm_c_pipeline(dev, k, G3_PT)
+                gcs[f] = pl
+            else
+                break
     t := if gks.len() > 0 then G3_PT else G3_T
     G3Dev(
         dev: dev,
@@ -285,6 +300,8 @@ pub fn g3_open(m Model) G3Dev ! Fail
         ub: g3_zero(dev, t * c.ffn)?,
         tp: g3_zero(dev, 2 * t)?,
         gks: gks,
+        gcs: gcs,
+        coop_down: coop == "all",
         tmp: if gks.len() > 0 then g3_zero(dev, t * c.ffn.max(c.dim))? else none,
         pt: t,
         logits: g3_zero(dev, t * m.head.rows)?,
@@ -376,7 +393,7 @@ fn G3Dev.prod(
     ostride int,
 ) gpu.Job
     if nt > 2 and r0 == 0 and not has_res
-        if gp := self.gks.get(a.fmt)
+        if gp := self.gk(a)
             return gquant.gemm_k_job(
                 gp,
                 a.w,
@@ -387,7 +404,7 @@ fn G3Dev.prod(
                 a.cols,
                 nt,
                 false,
-                32,
+                self.gk_bt(a),
                 ostride,
                 0,
                 [],
@@ -460,6 +477,20 @@ fn G3Dev.rms(self, x gpu.Buffer, w gpu.Buffer, out gpu.Buffer, nt int) gpu.Job
         tg: 256,
     )
 
+## Whether `a` (down when its columns are the feed-forward's) takes the cooperative product (`gcs`).
+fn G3Dev.coop(self, a G3Mat) bool
+    self.gcs.contains(a.fmt) and (a.cols != self.ffn or self.coop_down)
+
+## The tiled product of a prompt pass for `a`: the cooperative one where `coop`, else `gks`'s.
+fn G3Dev.gk(self, a G3Mat) gpu.Pipeline?
+    if self.coop(a)
+        return self.gcs.get(a.fmt)
+    self.gks.get(a.fmt)
+
+## The tile of tokens of `gk(a)`'s jobs.
+fn G3Dev.gk_bt(self, a G3Mat) int
+    if self.coop(a) then G3_PT else 32
+
 ## Whether `a`'s product for `nt` tokens goes into the fused Q6_K dispatches (`g3_q6b_qkv`, `g3_q6b_gu`): rows by
 ## `g3_q6b`, where the tiled products do not take the pass; `AIL_LLM_G3_FUSE=0` keeps one dispatch a matrix.
 fn G3Dev.fuse(self, a G3Mat, nt int) bool
@@ -473,7 +504,7 @@ fn G3Dev.fuse(self, a G3Mat, nt int) bool
 ## row product adding in place.
 fn G3Dev.prod_res(self, a G3Mat, inp gpu.Buffer, nt int) List[gpu.Job]
     if nt > 2
-        if gp := self.gks.get(a.fmt)
+        if gp := self.gk(a)
             if tb := self.tmp
                 n := nt * self.dim
                 return [
@@ -487,7 +518,7 @@ fn G3Dev.prod_res(self, a G3Mat, inp gpu.Buffer, nt int) List[gpu.Job]
                         a.cols,
                         nt,
                         false,
-                        32,
+                        self.gk_bt(a),
                         self.dim,
                         0,
                         [],
