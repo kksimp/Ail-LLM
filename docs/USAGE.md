@@ -2381,9 +2381,12 @@ The content encoder's GELU runs fused into the product before it, as a branch-fr
 error function (vector lanes; `.erf()` runs a lane at a time): 45 to 6 ms a layer, content
 12-14% faster, 112.3 dB. `SV_PROF=1` also times the content encoder's parts.
 
-The pitch tracker packs its convolution weights once at load, splits each level's pixels over
-all threads, runs narrow layers (32 channels or fewer) four pixels at a time and its
-upsampling convolutions as four phases of a 2x2 patch.
+The pitch tracker packs its convolution weights once at load, with each batch norm folded
+into the convolution before it (scaled weights and a bias; ReLU and the residual sum applied in
+the product's task, no separate passes), splits each level's pixels over all threads, runs
+narrow layers (32 channels or fewer) four pixels at a time from a zero-padded copy of the image,
+and its upsampling convolutions as four phases of a 2x2 patch. Saliences 126.4 dB against
+PyTorch f32, F0 136-138 dB, no voicing differences.
 | speaker vector | 0.7-0.9 s | 0.8 s | 0.15 s | 0.12 s |
 
 Products are cut into whole rounds of equal token chunks, one a thread (`sv_plan`): 85 to
