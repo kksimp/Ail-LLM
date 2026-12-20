@@ -2566,9 +2566,14 @@ pass (`studio words fine`, 806 words with ad-libs) every time matches `fa.py` an
 values differ in the third place. The convolutions, products and attention run in single
 precision (`std.audio.conv`, `scores32_f32`), norms, softmax and GELU in double.
 
-Speed on 4 x86-64 cores: 46-52 s for the 62 windows, PyTorch 17 s (the convolutions and the
-products are the gap); peak memory 0.88 GB, PyTorch
-0.92 GB. `AIL_W2V_PROF=1` times each stage.
+Attention is one fused pass a head (`attend_f32`); the first convolution takes each block of
+256 frames' windows (10 taps padded to 16) against the 512 filters in one product, and its
+group norm runs by blocks of frames; GELU uses a rational erf in vector lanes (Eigen's
+single-precision erf in doubles, within 5e-8; `AIL_W2V_ERF=exact` takes `erf`); the layer
+products take tiles of about 320 KiB of tokens (`AIL_W2V_TOKB`). Speed on 4 x86-64 cores
+(cloud Xeon, 180 s of LibriVox speech, 32 line windows, 427 words): 19.0 s, from 36.7 s,
+PyTorch 11.0 s (12.2 s AVX2 only); every word time the same as before and as torchaudio's.
+Peak memory 0.83 GB, PyTorch 0.95 GB. `AIL_W2V_PROF=1` times each stage.
 
 ## The music VAE (`ace vae`)
 

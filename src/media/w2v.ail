@@ -77,27 +77,54 @@ pub fn w2_load(path str) W2v ! Fail
     m
 
 ## `x` (`nt` rows) times the weight `name` plus its bias, in `f32` products
-## read in place, tiled as the tagger's (clap.ail).
+## read in place, in tiles of `w2_toks` tokens by `CL_OUTS` outputs, so a
+## task's weight rows stay in cache while its tokens pass.
 fn W2v.lin(self, x List[float], nt int, name str, gelu bool, res List[float]) List[float]
     w := self.ten("{name}.weight")
     b := self.vec("{name}.bias")
     cout := w.shape[0]
-    nto := (nt + CL_TOKS - 1) / CL_TOKS
+    cin := w.nbytes / 4 / cout
+    tt := w2_toks(cin)
+    nto := (nt + tt - 1) / tt
     nou := (cout + CL_OUTS - 1) / CL_OUTS
     d := self.d
     hasr := res.len() > 0
+    ex := w2_exact()
     mut out := [0.0 for _ in 0..nt * cout]
     par for i in 0..nto * nou
-        r0 := (i / nou) * CL_TOKS
+        r0 := (i / nou) * tt
         j0 := (i % nou) * CL_OUTS
         nj := CL_OUTS.min(cout - j0)
-        tl := cl_lin_tile(d, w, b, x, nt, i / nou, i % nou)
+        mut tl := w2_lin_tile(d, w, b, x, cin, r0, (r0 + tt).min(nt), j0, nj)
+        if gelu
+            w2_gelu_in(mut tl, ex)
         for p in 0..tl.len() / nj
             for j in 0..nj
                 q := (r0 + p) * cout + j0 + j
                 y := tl[p * nj + j]
-                out[q] = if gelu then w2_gelu(y) elif hasr then y + res[q] else y
+                out[q] = if hasr then y + res[q] else y
     out
+
+## Tokens a tile of `lin` takes for rows of `cin` numbers: as many as fill
+## about 320 KiB in singles (`AIL_W2V_TOKB` bytes), a multiple of 8 from 8 to
+## 128, so they stay in a 512 KiB second-level cache (Zen 3) while the kernel
+## passes the tile's weight rows: 104 for rows of 768, 24 for the
+## feed-forward's second product (3,072).
+fn w2_toks(cin int) int
+    bud := (env.get("AIL_W2V_TOKB") else "").to_int() else 327680
+    (bud / (4 * cin.max(1)) / 8 * 8).max(8).min(128)
+
+## Tokens `t0..t1` of `x` (rows of `cin`) times weight rows `j0..j0 + nj` of
+## `w`, plus the bias: `[t - t0][j]` flat.
+fn w2_lin_tile(d bytes, w DmTensor, b List[float], x List[float], cin int, t0 int, t1 int, j0 int, nj int) List[float]
+    mut sc := List[float]()
+    sc.reserve((t1 - t0) * nj)
+    sc.scores32_f32(x, t0 * cin, t1 - t0, d, w.off + 4 * cin * j0, 4 * cin, cin, nj, 1.0)
+    if b.len() > 0
+        for p in 0..t1 - t0
+            for j in 0..nj
+                sc[p * nj + j] = sc[p * nj + j] + b[j0 + j]
+    sc
 
 ## Layer norm of each row of `n` numbers (eps 1e-5).
 fn W2v.norm(self, x List[float], n int, name str) List[float]
@@ -131,22 +158,25 @@ fn W2v.features(self, audio List[float]) (List[float], int) ! Fail
     mut nt := audio.len()
     mut x := w2_f32s(audio)
     prof := env.get("AIL_W2V_PROF") != none
+    ex := w2_exact()
     g := self.vec("feature_extractor.conv_layers.0.layer_norm.weight")
     b := self.vec("feature_extractor.conv_layers.0.layer_norm.bias")
     for i, c in self.convs.enumerate()
         mut t0 := time.mono_ns()
-        mut y := List[f32]()
         if i == 0
-            y = w2_conv0(c, x, nt)
-        else
-            y = c.run(x, nt) else err
-                return Fail(msg: "conv {i}: {err}")
+            # the first conv's group norm has a group per channel: each channel over time
+            y0 := w2_conv0(c, x, nt)
+            nt = c.out_len(nt)
+            t0 = dr_lap(prof, "  conv 0 run", t0)
+            x = w2_norm0(y0, nt, g, b, ex)
+            t0 = dr_lap(prof, "  conv 0 norm + gelu", t0)
+            continue
+        y := c.run(x, nt) else err
+            return Fail(msg: "conv {i}: {err}")
         t0 = dr_lap(prof, "  conv {i} run", t0)
         nt = c.out_len(nt)
-        # the first conv's group norm has a group per channel: each channel over time
-        stats := if i == 0 then [w2_chan_stats(y, nt, ch) par for ch in 0..512] else List[(float, float)]()
         each := 64
-        parts := [w2_norm_gelu(y, stats, g, b, r * each, (r * each + each).min(nt)) par for r in 0..(nt + each - 1) / each]
+        parts := [w2_gelu_rows(y, r * each, (r * each + each).min(nt), ex) par for r in 0..(nt + each - 1) / each]
         mut nx := List[f32]()
         nx.reserve(nt * 512)
         for pp in parts
@@ -155,55 +185,92 @@ fn W2v.features(self, audio List[float]) (List[float], int) ! Fail
         t0 = dr_lap(prof, "  conv {i} norm + gelu", t0)
     (w2_floats(x), nt)
 
-## The first conv (one input channel, 10 taps by 5): the audio's bytes are the
-## keys of one `f32` product per block of outputs, read in place.
-fn w2_conv0(c conv.Conv1d, x List[f32], nt int) List[f32]
+## The first conv (one input channel, 10 taps by 5), in blocks of 256 output
+## frames: each block copies its windows of 10 samples, padded to 16 with zeros
+## (the kernel's lanes), as the heads of one `f32` product against the 512
+## filters (the keys, padded the same), so the product comes out frame by frame.
+fn w2_conv0(c conv.Conv1d, x List[f32], nt int) List[List[float]]
     n := c.out_len(nt)
-    mut ab := List[u8]()
-    ab.reserve(nt * 4)
-    for v in x
-        ab.push_f32_le(v.to_float())
-    au := bytes.from_list(ab)
-    each := 256
-    parts := [w2_conv0_part(c.w, au, r * each, (r * each + each).min(n)) par for r in 0..(n + each - 1) / each]
-    mut out := List[f32]()
-    out.reserve(n * 512)
-    for pp in parts
-        out.extend(pp)
-    out
+    mut wb := List[u8]()
+    wb.reserve(512 * 64)
+    for o in 0..512
+        for k in 0..16
+            wb.push_f32_le(if k < 10 then c.w[o * 10 + k] else 0.0)
+    wk := bytes.from_list(wb)
+    [w2_conv0_part(wk, x, r * W2_C0, (r * W2_C0 + W2_C0).min(n)) par for r in 0..(n + W2_C0 - 1) / W2_C0]
 
-fn w2_conv0_part(w List[float], au bytes, a int, b int) List[f32]
-    mut sc := List[float]()
-    sc.scores32_f32(w, 0, 512, au, a * 20, 20, 10, b - a, 1.0)
-    mut out := List[f32]()
-    out.reserve((b - a) * 512)
-    for t in 0..b - a
-        for o in 0..512
-            out.push(sc[o * (b - a) + t].to_f32())
-    out
+W2_C0 := 256
 
-## Rows `a..b` of a conv's output, normed per channel when `stats` (mean,
-## 1 / std) are given, and through GELU.
-fn w2_norm_gelu(y List[f32], stats List[(float, float)], g List[float], bias List[float], a int, b int) List[f32]
-    norm := stats.len() > 0
-    mut out := List[f32]()
-    out.reserve((b - a) * 512)
+fn w2_conv0_part(wk bytes, x List[f32], a int, b int) List[float]
+    mut fr := List[float]()
+    fr.reserve((b - a) * 16)
     for t in a..b
+        for k in 0..16
+            fr.push(if k < 10 then x[5 * t + k].to_float() else 0.0)
+    mut sc := List[float]()
+    sc.reserve((b - a) * 512)
+    sc.scores32_f32(fr, 0, b - a, wk, 0, 64, 16, 512, 1.0)
+    sc
+
+## The first conv's output (`w2_conv0`'s blocks, `nt` frames) normed per
+## channel over time (mean, then the mean square deviation, by blocks in
+## double), scaled by `g`, shifted by `bias` and through GELU, in singles.
+fn w2_norm0(parts List[List[float]], nt int, g List[float], bias List[float], ex bool) List[f32]
+    # Indexed: `par for p in parts` over a list of lists runs on one thread.
+    sums := [w2_chan_sums(parts[i], List[float]()) par for i in 0..parts.len()]
+    mut m := [0.0 for _ in 0..512]
+    for sm in sums
         for ch in 0..512
-            v := y[t * 512 + ch].to_float()
-            out.push(w2_gelu(if norm then (v - stats[ch].0) * stats[ch].1 * g[ch] + bias[ch] else v).to_f32())
+            m[ch] = m[ch] + sm[ch]
+    for ch in 0..512
+        m[ch] = m[ch] / nt.to_float()
+    devs := [w2_chan_sums(parts[i], m) par for i in 0..parts.len()]
+    mut v := [0.0 for _ in 0..512]
+    for sm in devs
+        for ch in 0..512
+            v[ch] = v[ch] + sm[ch]
+    sc := [1.0 / (v[ch] / nt.to_float() + 1e-5).sqrt() for ch in 0..512]
+    outs := [w2_norm0_part(parts[i], m, sc, g, bias, ex) par for i in 0..parts.len()]
+    mut out := List[f32]()
+    out.reserve(nt * 512)
+    for o in outs
+        out.extend(o)
     out
 
-fn w2_chan_stats(h List[f32], nt int, ch int) (float, float)
-    mut m := 0.0
-    for t in 0..nt
-        m += h[t * 512 + ch].to_float()
-    m = m / nt.to_float()
-    mut v := 0.0
-    for t in 0..nt
-        dd := h[t * 512 + ch].to_float() - m
-        v += dd * dd
-    (m, 1.0 / (v / nt.to_float() + 1e-5).sqrt())
+## Per channel, the sum over a block's frames of each number (`m` empty) or of
+## its squared distance from `m`.
+fn w2_chan_sums(p List[float], m List[float]) List[float]
+    mut s := [0.0 for _ in 0..512]
+    if m.len() == 0
+        for t in 0..p.len() / 512
+            b := t * 512
+            for ch in 0..512
+                s[ch] = s[ch] + p[b + ch]
+        return s
+    for t in 0..p.len() / 512
+        b := t * 512
+        for ch in 0..512
+            d := p[b + ch] - m[ch]
+            s[ch] = s[ch] + d * d
+    s
+
+fn w2_norm0_part(p List[float], m List[float], sc List[float], g List[float], bias List[float], ex bool) List[f32]
+    mut xs := p
+    for t in 0..p.len() / 512
+        b := t * 512
+        for ch in 0..512
+            xs[b + ch] = (xs[b + ch] - m[ch]) * sc[ch] * g[ch] + bias[ch]
+    w2_gelu_in(mut xs, ex)
+    [x.to_f32() for x in xs]
+
+## Rows `a..b` of a conv's output (512 channels) through GELU.
+fn w2_gelu_rows(y List[f32], a int, b int, ex bool) List[f32]
+    mut xs := List[float]()
+    xs.reserve((b - a) * 512)
+    for i in a * 512..b * 512
+        xs.push(y[i].to_float())
+    w2_gelu_in(mut xs, ex)
+    [x.to_f32() for x in xs]
 
 ## Log-probabilities of the 29 labels for each 20 ms frame of `audio` (16 kHz),
 ## rounded to singles as PyTorch keeps them: `frames * 29` numbers.
@@ -218,28 +285,25 @@ pub fn W2v.emission(self, audio List[float]) (List[float], int) ! Fail
     p := self.norm(f, 512, "feature_projection.layer_norm")
     mut h := self.lin(p, nt, "feature_projection.projection", false, [])
     # positional conv per group of 48 channels; drop its last output (even kernel), GELU, add
-    parts := [w2_pos_group(self.pos[gi], h, nt, gi) par for gi in 0..16]
+    ex := w2_exact()
+    parts := [w2_pos_group(self.pos[gi], h, nt, gi, ex) par for gi in 0..16]
     for t in 0..nt
         for gi in 0..16
             for c in 0..48
                 q := t * dim + gi * 48 + c
-                h[q] = h[q] + w2_gelu(parts[gi][t * 48 + c])
+                h[q] = h[q] + parts[gi][t * 48 + c]
     h = self.norm(h, dim, "encoder.layer_norm")
     t0 = dr_lap(prof, "w2v projection + positions", t0)
     mut ta := 0
+    att2 := (env.get("AIL_W2V_ATT") else "") == "two"
     for li in 0..12
         pre := "encoder.layers.{li}"
         q := self.lin(h, nt, "{pre}.attention.q_proj", false, [])
         k := self.lin(h, nt, "{pre}.attention.k_proj", false, [])
         v := self.lin(h, nt, "{pre}.attention.v_proj", false, [])
         t1 := time.mono_ns()
-        heads := [w2_attn_head(q, k, v, nt, hh) par for hh in 0..W2_HEADS]
+        ctx := if att2 then wh_attend(q, nt, wh_keys_h(k, nt, dim, W2_HEADS), wh_values_t(v, nt, dim), nt, dim, W2_HEADS) else sv_attend_f32(q, dim, 0, nt, sv_kv_f32(k, dim, 0, v, dim, 0, nt, dim, sv_no_rope()), nt, dim, W2_HEADS, sv_no_rope())
         ta += time.mono_ns() - t1
-        mut ctx := [0.0 for _ in 0..nt * dim]
-        for hh in 0..W2_HEADS
-            for t in 0..nt
-                for e in 0..64
-                    ctx[t * dim + hh * 64 + e] = heads[hh][t * 64 + e]
         a := self.norm(self.lin(ctx, nt, "{pre}.attention.out_proj", false, h), dim, "{pre}.layer_norm")
         ff := self.lin(a, nt, "{pre}.feed_forward.intermediate_dense", true, [])
         h = self.norm(self.lin(ff, nt, "{pre}.feed_forward.output_dense", false, a), dim, "{pre}.final_layer_norm")
@@ -261,51 +325,43 @@ pub fn W2v.emission(self, audio List[float]) (List[float], int) ! Fail
             out.push((x - lz).to_f32().to_float())
     (out, nt)
 
-fn w2_pos_group(c conv.Conv1d, h List[float], nt int, gi int) List[float]
+fn w2_pos_group(c conv.Conv1d, h List[float], nt int, gi int, ex bool) List[float]
     mut x := List[f32]()
     x.reserve(nt * 48)
     for t in 0..nt
         for ch in 0..48
             x.push(h[t * W2_DIM + gi * 48 + ch].to_f32())
     y := c.run(x, nt) else return [0.0 for _ in 0..nt * 48]
-    w2_floats(y[0..nt * 48])
-
-## One head of 64 over all frames: its context rows (`nt * 64`). The scores
-## and the weighted sum are `f32` products (`scores32_f32`), the softmax in
-## double.
-fn w2_attn_head(q List[float], k List[float], v List[float], nt int, hh int) List[float]
-    o := hh * 64
-    dim := W2_DIM
-    mut qh := List[float]()
-    qh.reserve(nt * 64)
-    mut kc := List[u8]()
-    kc.reserve(nt * 256)
-    for j in 0..nt
-        qh.extend(q[j * dim + o..j * dim + o + 64])
-        for e in 0..64
-            kc.push_f32_le(k[j * dim + o + e])
-    mut vc := List[u8]()
-    vc.reserve(nt * 256)
-    for e in 0..64
-        for j in 0..nt
-            vc.push_f32_le(v[j * dim + o + e])
-    mut sc := List[float]()
-    sc.scores32_f32(qh, 0, nt, bytes.from_list(kc), 0, 256, 64, nt, 0.125)
-    for i in 0..nt
-        mut m := -1.0e300
-        for j in 0..nt
-            m = m.max(sc[i * nt + j])
-        mut z := 0.0
-        for j in 0..nt
-            e := (sc[i * nt + j] - m).exp()
-            sc[i * nt + j] = e
-            z += e
-        for j in 0..nt
-            sc[i * nt + j] = sc[i * nt + j] / z
-    mut out := List[float]()
-    out.scores32_f32(sc, 0, nt, bytes.from_list(vc), 0, 4 * nt, nt, 64, 1.0)
+    mut out := w2_floats(y[0..nt * 48])
+    w2_gelu_in(mut out, ex)
     out
 
-## GELU with the exact erf (PyTorch's default).
-fn w2_gelu(v float) float
-    0.5 * v * (1.0 + (v * 0.7071067811865476).erf())
+## GELU in place with `dr_gelu_poly`'s rational erf (Eigen's single-precision
+## erf in doubles, within 5e-8 of `erf`; PyTorch's CPU GELU is a
+## single-precision erf too): only `+ - * /`, `min` and `max`, so the loop runs
+## in vector lanes. `exact` (`AIL_W2V_ERF=exact`, `w2_exact`) takes `erf`.
+fn w2_exact() bool
+    (env.get("AIL_W2V_ERF") else "") == "exact"
+
+fn w2_gelu_in(mut xs List[float], exact bool)
+    if exact
+        for i in 0..xs.len()
+            v := xs[i]
+            xs[i] = 0.5 * v * (1.0 + (v * 0.7071067811865476).erf())
+        return
+    for i in 0..xs.len()
+        v := xs[i]
+        x := (v * 0.7071067811865476).max(-4.0).min(4.0)
+        x2 := x * x
+        p0 := x2 * -2.72614225801306e-10 + 2.77068142495902e-08
+        p1 := x2 * p0 + -2.10102402082508e-06
+        p2 := x2 * p1 + -5.69250639462346e-05
+        p3 := x2 * p2 + -7.34990630326855e-04
+        p4 := x2 * p3 + -2.95459980854025e-03
+        p5 := x2 * p4 + -1.60960333262415e-02
+        q0 := x2 * -1.45660718464996e-05 + -2.13374055278905e-04
+        q1 := x2 * q0 + -1.68282697438203e-03
+        q2 := x2 * q1 + -7.37332916720468e-03
+        q3 := x2 * q2 + -1.42647390514189e-02
+        xs[i] = 0.5 * v * (1.0 + x * p5 / q3)
+
