@@ -306,58 +306,159 @@ pub fn ace_sample(mut ls List[float], temp float, top_p float, top_k int, mut rn
                 best = i
         return best
     inv := r32(1.0 / r32(temp))
-    for i in 0..n
-        ls[i] = r32(ls[i] * inv)
-    if top_k > 0 and top_k < n
-        sorted := ls.sorted(by: |x| -x)
-        th := sorted[top_k - 1]
+    mut mx := -float.INF
+    mut imx := 0
+    # `lazy`: the logits are scaled by the temperature only where they can
+    # matter (the f32 rounding is most of a pass's time).
+    lazy := top_p > 0.0 and top_p < 1.0 and not (top_k > 0 and top_k < n)
+    if lazy
+        # The scaled maximum, and the first logit that scales to it (rounding
+        # can tie a lower one with it).
+        mut raw := -float.INF
         for i in 0..n
-            if ls[i] < th
-                ls[i] = -float.INF
-    if top_p > 0.0 and top_p < 1.0
-        mut mx := -float.INF
-        for l in ls
+            if ls[i] > raw
+                raw = ls[i]
+                imx = i
+        mx = r32(raw * inv)
+        for i in 0..imx
+            if ls[i] * inv >= mx - 0.001 and r32(ls[i] * inv) == mx
+                imx = i
+                break
+    else
+        for i in 0..n
+            l := r32(ls[i] * inv)
+            ls[i] = l
             if l > mx
                 mx = l
-        mut sum := 0.0
-        for l in ls
-            sum = r32(sum + r32((l - mx).exp()))
-        inv_sum := r32(1.0 / sum)
-        cutoff := r32(mx - 16.0)
-        # The candidates in falling probability (ties by index), kept while the
-        # sum before them is under top_p: found from the sorted probabilities
-        # alone (the k-th largest and how many of its ties the order keeps).
-        mut ps := List[float]()
-        ps.reserve(n)
-        for i in 0..n
-            if ls[i] >= cutoff
-                ps.push(r32(r32((ls[i] - mx).exp()) * inv_sum))
+                imx = i
+        if top_k > 0 and top_k < n
+            sorted := ls.sorted(by: |x| -x)
+            th := sorted[top_k - 1]
+            for i in 0..n
+                if ls[i] < th
+                    ls[i] = -float.INF
+        if not (top_p > 0.0 and top_p < 1.0)
+            return ace_draw(mut ls, mut rng)
+    # `es`: each logit's exp against the maximum (the probabilities times the
+    # sum, and the draw's weights). Terms that cannot change the sum are not
+    # computed: under e^-105 a term rounds to 0 in f32; after the maximum's 1
+    # the sum is at least 1, and a term under e^-17 (< 2^-24, half its unit)
+    # leaves it as it is. Both lie under the cutoff, so nothing else reads them.
+    cutoff := r32(mx - 16.0)
+    mut es := List[float]()
+    es.reserve(n)
+    mut sum := 0.0
+    mut ncand := 0
+    for i in 0..n
+        # Far under the maximum (a margin over the f32 rounding): not scaled.
+        if lazy
+            f := ls[i] * inv - mx
+            if f < -106.0 or (i > imx and f < -18.0)
+                es.push(0.0)
+                ls[i] = -float.INF
+                continue
+        l := if lazy then r32(ls[i] * inv) else ls[i]
+        ls[i] = l
+        d := l - mx
+        if d < -105.0 or (i > imx and d < -17.0)
+            es.push(0.0)
+            ls[i] = -float.INF
+        else
+            e := r32(d.exp())
+            es.push(e)
+            sum = r32(sum + e)
+            if l >= cutoff
+                ncand += 1
             else
                 ls[i] = -float.INF
-                ps.push(-1.0)
-        mut desc := [-p for p in ps if p >= 0.0].sorted()
+    inv_sum := r32(1.0 / sum)
+    # The candidates (those at or above the cutoff) in falling probability
+    # (ties by index), kept while the sum before them is under top_p: found
+    # from the sorted probabilities alone (the k-th largest and how many of its
+    # ties the order keeps). Only those at or above a floor `t` are sorted,
+    # the floor lowered until the sum reaches top_p inside them: the same
+    # prefix as sorting every candidate.
+    mut qs := List[float]()
+    qs.reserve(ncand)
+    for i in 0..n
+        if ls[i] != -float.INF
+            qs.push(r32(es[i] * inv_sum))
+    mut t := inv_sum / 8.0
+    mut desc := List[float]()
+    mut keep := 0
+    while true
+        desc = List[float]()
+        for q in qs
+            if q >= t
+                desc.push(-q)
+        desc.sort()
         mut cum := 0.0
-        mut keep := desc.len()
+        mut stop := -1
         for k in 0..desc.len()
             if k > 0 and cum >= r32(top_p)
-                keep = k
+                stop = k
                 break
             cum = r32(cum + -desc[k])
-        if keep < desc.len()
-            th := -desc[keep - 1]
-            mut above := 0
-            for k in 0..keep
-                if -desc[k] > th
-                    above += 1
-            mut ties := keep - above
-            for i in 0..n
-                if ps[i] >= 0.0 and ps[i] < th
-                    ls[i] = -float.INF
-                elif ps[i] == th
+        if stop < 0 and desc.len() > 0 and cum >= r32(top_p)
+            stop = desc.len()
+        if stop >= 0 or desc.len() == ncand
+            keep = if stop >= 0 then stop else desc.len()
+            break
+        t = if t < 1e-30 then 0.0 else t / 4.0
+    filt := keep < ncand
+    mut th := 0.0
+    mut ties := 0
+    if filt
+        th = -desc[keep - 1]
+        mut above := 0
+        for k in 0..keep
+            if -desc[k] > th
+                above += 1
+        ties = keep - above
+        # The draw's weights are the exps against the maximum while the first
+        # maximum stays; where its probability is the cut and its ties before
+        # it fill the cut (rounding can tie a lower logit with it), the filter
+        # and the weights are worked out as first written.
+        if r32(es[imx] * inv_sum) == th
+            mut before := 0
+            for i in 0..imx
+                if ls[i] != -float.INF and r32(es[i] * inv_sum) == th
+                    before += 1
+            if before >= ties
+                for i in 0..n
+                    if ls[i] != -float.INF
+                        q := r32(es[i] * inv_sum)
+                        if q < th
+                            ls[i] = -float.INF
+                        elif q == th
+                            if ties > 0
+                                ties -= 1
+                            else
+                                ls[i] = -float.INF
+                return ace_draw(mut ls, mut rng)
+    mut sum2 := 0.0
+    for i in 0..n
+        mut w := 0.0
+        if ls[i] != -float.INF
+            w = es[i]
+            if filt
+                q := r32(es[i] * inv_sum)
+                if q < th
+                    w = 0.0
+                elif q == th
                     if ties > 0
                         ties -= 1
                     else
-                        ls[i] = -float.INF
+                        w = 0.0
+        ls[i] = w
+        # A zero weight leaves the sum as it is.
+        if w != 0.0
+            sum2 = r32(sum2 + w)
+    ace_pick(ls, sum2, mut rng)
+
+## The draw over logits `ls` (changed in place to their weights).
+fn ace_draw(mut ls List[float], mut rng Mt) int
+    n := ls.len()
     mut mv := -float.INF
     for l in ls
         if l > mv
@@ -366,12 +467,22 @@ pub fn ace_sample(mut ls List[float], temp float, top_p float, top_k int, mut rn
     for i in 0..n
         ls[i] = r32((ls[i] - mv).exp())
         sum2 = r32(sum2 + ls[i])
-    r := rng.uniform(sum2)
+    ace_pick(ls, sum2, mut rng)
+
+## The index a uniform draw over the weights `ws` (summing to `sum`) falls on.
+fn ace_pick(ws List[float], sum float, mut rng Mt) int
+    r := rng.uniform(sum)
+    # The first weight meets a draw of 0; after it, a zero weight leaves the
+    # running sum where it was (under the draw).
+    if r <= 0.0
+        return 0
     mut acc := 0.0
-    for i in 0..n
-        acc = r32(acc + ls[i])
-        if acc >= r
-            return i
+    for i in 0..ws.len()
+        w := ws[i]
+        if w != 0.0
+            acc = r32(acc + w)
+            if acc >= r
+                return i
     0
 
 # ---- The metadata machine (metadata-fsm.h) ----
@@ -1301,4 +1412,18 @@ fn sample_by_sort(mut ls List[float], temp float, top_p float, mut rng Mt) int
         mut x := base
         mut y := base
         tp := [0.9, 0.5, 0.95, 0.3][round % 4]
+        assert(ace_sample(mut x, 0.85, tp, 0, mut a) == sample_by_sort(mut y, 0.85, tp, mut b))
+    # Spread logits over a code-sized list (a few candidates carry the mass,
+    # the floor is lowered for the flatter ones).
+    for round in 0..12
+        mut base := List[float]()
+        for i in 0..20000
+            mut v := 0.0
+            for _j in 0..4
+                v += (g.next() % 1000).to_float() / 1000.0
+            # Every seventh masked, as the metadata machine masks.
+            base.push(if i % 7 == 3 then -1e9 else v * (2.0 + round.to_float() * 2.0))
+        mut x := base
+        mut y := base
+        tp := [0.9, 0.5, 0.95, 0.99][round % 4]
         assert(ace_sample(mut x, 0.85, tp, 0, mut a) == sample_by_sort(mut y, 0.85, tp, mut b))
