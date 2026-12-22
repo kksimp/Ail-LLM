@@ -366,6 +366,7 @@ other engine ran in the same session.
 | song of 180 s | 63.20 s (DiT 24.8, VAE 32.2) | 0596ca46, one run | acestep.cpp 168.0 s, best of 2 | earlier the same day |
 | song of 30 s, SFT Q8_0, 50 steps, guidance 7 | 57.27, 56.31 s (DiT 47.0, 46.8; decode 6.1) | f7e737e9, two runs | acestep.cpp 5212e209: 84.71, 83.70, 85.76 s (DiT 50.5; decode 20.1 to 20.2) | same session, alternating |
 | song of 180 s, the same | 334.23 s (DiT 294.1, decode 33.2) | f7e737e9, one run | acestep.cpp 461.71 s (DiT 317.7, decode 127.9), one run | same session |
+| final songs with less memory in the decode (#587), 30 s and 180 s | 55.33, 56.02 s (DiT 46.3, 46.5; decode 5.8, 5.5) and 331.09 s (DiT 292.1, decode 32.5) | 3e6b654, two runs and one | as above | earlier the same day |
 | stems of 180 s | 9.77 s | the options 8ff581be makes the default, median of 4 | demucs-mlx 10.6 s, one run | earlier the same day |
 | the same | 10.47 s | a69483f4, one run | as above | as above |
 | the same | 10.20, 10.22, 10.43, 10.19, 9.99 s | f7e737e9 | demucs-mlx 1.6.1: 10.90, 11.43, 10.97 s | same session, alternating |
@@ -378,6 +379,7 @@ other engine ran in the same session.
 | vocoder, 10 s, 96-frame pieces | 5.33 s | a69483f4 with 573's tiles, median of 3 | PyTorch, MPS: 9.96 to 10.03 s | earlier the same day |
 | voice conversion, 10 s clip, 30 steps | 33.0 to 34.3 s | 25c5a20, two runs | loading not timed | - |
 | the same, loading left out | 31.2 to 36.8 s (diffusion 21.4 to 25.6 s) | 032b84a (#578), three runs | PyTorch 2.5.1, MPS, half precision: 70.7, 75.2 s (diffusion 51.5, 54.7 s) | same day, same clips and settings |
+| the same, loading included | 34.85, 32.79, 32.55 s (35.84, 34.59, 35.03 before #578) | 2c1b4f00 and ce095770, alternating | loading not timed | - |
 | song planner, Draft / Final, 3 min | 19.6 / 85.1 to 85.8 s | 2026-12-20 | acestep.cpp 17.7 to 17.8 / 79.4 to 80.6 s | 2026-12-20 |
 | lyric assistant, decode | 35.5 tok/s | a69483f4, two runs | mlx-lm 0.32.2: 32.8 tok/s | earlier the same day |
 | lyric assistant, prompt of 198 tokens | 1,249 and 1,211 ms | a69483f4 | mlx-lm 1,010 to 1,024 ms | earlier the same day |
@@ -389,8 +391,9 @@ commands are timed, start and load included. Two more demucs-mlx runs were
 stopped by the job's guard at the end of the track, after swap had grown by 1.2 and 1.3 GB. Peak footprint 1.8 to 1.9 GB
 against 5.2 to 5.3; the stems agree to 67 to 83 dB. A third final song of 30 s was stopped by the job's memory guard after
 its DiT (47.0 s): swap had grown by 661 MB, past the 512 MB limit. Peak memory footprint of the final songs
-(`/usr/bin/time -l`), ours and theirs: 1.85 and 1.67 GB (30 s), 1.91 and 1.73 GB (180 s). Peak resident memory (30 s):
-1.55 to 1.57 and 2.92 to 2.96 GB. With the same codes and seed the two programs' audio agrees to 31.4 dB (30 s)
+(`/usr/bin/time -l`), ours and theirs: 1.85 and 1.67 GB (30 s), 1.91 and 1.73 GB (180 s); since #587 ours is 1.61 and
+1.65 GB, with the same WAVs (GB of 1024^3 bytes). Peak resident memory (30 s): 1.55 to 1.57 and 2.92 to 2.96 GB,
+ours 1.57 to 1.60 since #587. With the same codes and seed the two programs' audio agrees to 31.4 dB (30 s)
 and 33.8 dB (180 s). With the loops of
 [kksimp/ail#2984](https://github.com/kksimp/ail/pull/2984), not pinned yet, a test build read 1,043 tokens in 4,006 to
 4,048 ms.
