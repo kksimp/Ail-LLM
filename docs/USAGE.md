@@ -1754,9 +1754,9 @@ single precision at load, twice their size in the file (2.5 GB for 32 layers of 
 reads to half precision. Sums are
 single precision in the GPU's order, so the numbers are not the CPU encoder's bits. A window the
 GPU fails runs on the CPU, with a line on standard error. `AIL_LLM_WHISPER_GPU_CHECK=1` also
-runs the CPU encoder on every window and prints how far apart they are. Metal takes its flash
-attention (keys and values in half precision); `AIL_LLM_WHISPER_GPU_ATT=f32` takes the
-single-precision one. `AIL_LLM_WHISPER_PROF=1` prints the time the weights took. On an M2 a
+runs the CPU encoder on every window and prints how far apart they are. The attention
+reads its keys and values in half precision (a flash attention) on Metal and wherever the
+half-precision products run; `AIL_LLM_WHISPER_GPU_ATT=f32` takes the single-precision one. `AIL_LLM_WHISPER_PROF=1` prints the time the weights took. On an M2 a
 window encodes in 2.0-2.1 s (10-14 s on the CPU), and a 10.4 s clip with word times takes 2.8 s
 in all, 8.3 s with mlx-whisper (both with the decoder still on the CPU).
 

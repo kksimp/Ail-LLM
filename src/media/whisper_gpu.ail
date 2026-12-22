@@ -8,8 +8,10 @@
 # - single precision (elsewhere, or AIL_LLM_WHISPER_GPU_W=f32): std.gpu.conv's windowed product with `step` = the row, over
 #   weights widened at load, twice the encoder's size in the file. `WHG_MSL` holds its two extra steps, the widening and
 #   the exact GELU.
-# The attention is Metal's flash attention (keys and values in half precision, every query over every key; on an M2 six
-# times faster a window), elsewhere std.gpu.dit's in single precision; AIL_LLM_WHISPER_GPU_ATT=flash or f32 chooses. f32
+# The attention is a flash attention (keys and values in half precision, every query over every key): Metal's own (on an M2 a
+# window is six times faster with it), or elsewhere with SIMD groups std.gpu.quant's `attn_flash_tok` (on an RTX 3070 2.3 ms
+# a layer where std.gpu.dit's takes 45.6). Without SIMD groups it is std.gpu.dit's in single precision;
+# AIL_LLM_WHISPER_GPU_ATT=flash or f32 chooses. f32
 # sums in the GPU's order: not the CPU path's bits.
 use std.env
 use std.gpu
@@ -59,7 +61,7 @@ pub struct WhGpu
     gelu_p gpu.Pipeline
     ## The half-precision form's products; empty: the single-precision form.
     hp List[WhgHalf]
-    ## The flash attention (Metal), else empty: `dit_attn`.
+    ## The flash attention (Metal's or `attn_flash_tok`), else empty: `dit_attn`.
     flash List[gpu.Pipeline]
     c1 WhgLin
     c2 WhgLin
@@ -189,6 +191,18 @@ fn whg_half(dev gpu.Device, half bool) WhgHalf ! Fail
         return whg_err(e)
     WhgHalf(p: p, up: up, cv: c)
 
+## SIMD groups a threadgroup of `attn_flash_tok`, with blocks of 64 positions: the fastest on an RTX 3070 with CUDA and with
+## Vulkan (kksimp/ail#2784).
+WHG_NSG := 1
+
+fn whg_flash(dev gpu.Device, hd int, nt int) gpu.Pipeline ! Fail
+    if dev.spirv()
+        p := quant.attn_flash_pipeline(dev, hd, 64, WHG_NSG) else e
+            return whg_err(e)
+        return p
+    quant.attn_flash_mx_pipeline(dev, hd, quant.flash_mx_knob(nt)) else e
+        return whg_err(e)
+
 ## The encoder of `m` on the system's GPU.
 pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
     t0 := time.mono_ns()
@@ -238,10 +252,10 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
         hp.push(whg_half(dev, wform == "half")?)
     mut flash := List[gpu.Pipeline]()
     want := env.get("AIL_LLM_WHISPER_GPU_ATT") else ""
-    if want == "flash" or (want == "" and not dev.spirv())
-        fp := quant.attn_flash_mx_pipeline(dev, hd, quant.flash_mx_knob(nt)) else e
-            return whg_err(e)
-        flash.push(fp)
+    if want == "flash" or (want == "" and dev.msl_simd())
+        if not dev.msl_simd()
+            return Fail(msg: "whisper --gpu: the flash attention needs SIMD groups of 32 lanes; AIL_LLM_WHISPER_GPU_ATT=f32 does without")
+        flash.push(whg_flash(dev, hd, nt)?)
     if not half
         # A block's worth at a time, so few of the half-precision copies are up at once.
         mut i := 0
@@ -260,7 +274,8 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
     if with_enc and blocks.is_empty()
         return Fail(msg: "whisper --gpu: no encoder blocks")
     dec := if with_dec then [whd_open(dev, m, ws[n_enc..])?] else List[WhGpuDec]()
-    nh2 := if flash.is_empty() then 1 else nt * ns / 2
+    # `attn_flash_tok` reads 8 positions at a time.
+    nh2 := if flash.is_empty() then 1 else (nt + 7) / 8 * 8 * ns / 2
     g := WhGpu(
         dev: dev,
         cv: cv,
@@ -335,6 +350,9 @@ fn WhGpu.attention(self) List[gpu.Job]
     if self.flash.is_empty()
         return [self.dk.attn(self.qf, self.kf, self.vf, self.att, nt, nt, nh, 1, hd, sc, 0, ns, 0, ns, 0, ns, 0)]
     f := quant.flash_mx_knob(nt)
+    plain := self.dev.spirv()
+    nsg := if plain then WHG_NSG else f.nsg
+    tgs := if plain then nh * (((nt + 7) / 8 + nsg - 1) / nsg) else quant.attn_flash_mx_tgs(f, nt, nh, 1, 1)
     mut sb := List[u8]()
     sb.push_f32_le(sc)
     sbits := bytes.from_list(sb).i32_le(0)
@@ -346,8 +364,8 @@ fn WhGpu.attention(self) List[gpu.Job]
             p: self.flash[0],
             bufs: [self.qf, self.kh, self.vh, self.att, self.zero],
             consts: [nt - 1, nt, nh, 1, sbits, ns, 1, nt],
-            n: quant.attn_flash_mx_tgs(f, nt, nh, 1, 1) * 32 * f.nsg,
-            tg: 32 * f.nsg,
+            n: tgs * 32 * nsg,
+            tg: 32 * nsg,
         ),
     ]
 
