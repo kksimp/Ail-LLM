@@ -9,6 +9,7 @@ the output has ref.py's lines. Formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, 
 and (through gguf-py, llama.cpp's own Python package, MIT) IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
 IQ2_S, IQ3_XXS and IQ3_S.
 """
+import math
 import os
 import struct
 import sys
@@ -311,7 +312,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4, "mimo2": 0, "step35": 0, "dots3note": 0, "cohere2moe": 4}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4, "mimo2": 0, "step35": 0, "dots3note": 0, "cohere2moe": 4, "aion": 0}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "cohere2moe", "plamo"}
@@ -376,6 +377,11 @@ class GModel(Model):
         self.alibi = g("attention.max_alibi_bias",
                        8.0 if arch in ("bloom", "refact") or (arch == "baichuan" and self.n_layers == 40) else 0.0)
         self.relu_sqr = arch in RELU_SQR
+        # GPT-NeoX: the file's activation, else the exact GELU (llama.cpp; the 20B says gelu_fast).
+        self.neox_act = None
+        if arch == "gptneox":
+            big = self.n_layers == 44 and self.ffn_l[0] == 24576
+            self.neox_act = g("hidden_activation", "gelu_fast" if big else "gelu")
         self.clamp = g("attention.clamp_kqv", 0.0)
         self.theta = g("rope.freq_base", 10000.0)
         if arch == "hunyuan_vl" and g("rope.scaling.alpha", 0.0) > 0.0:
@@ -522,8 +528,8 @@ class GModel(Model):
             if arch in ("plamo3", "laguna") and swa:
                 # PLaMo 3, Laguna: the window layers' frequency scale stays 1 (their own base, plain).
                 self.swa_plain = True
-            if arch == "mellum" and swa:
-                # Mellum: so do its window layers, by the global base where the file has none.
+            if arch in ("mellum", "aion") and swa:
+                # Mellum, Aion: so do their window layers, by the global base where the file has none.
                 if self.inv_swa is None:
                     self.inv_swa = self.inv.copy()
                 self.swa_plain = True
@@ -1119,6 +1125,12 @@ class GModel(Model):
             a = np.where(u > 0.0, ap * u * u + be * u, np.expm1(np.minimum(u, ep)) * an - u * an + be * u)
         elif L["gate_proj"] is None and self.relu_sqr:
             a = np.maximum(u, 0.0) ** 2
+        elif L["gate_proj"] is None and self.neox_act in ("gelu", "gelu_python"):
+            a = 0.5 * u * np.array([math.erfc(-x * 0.7071067811865476) for x in u.tolist()])
+        elif L["gate_proj"] is None and self.neox_act in ("silu", "swish"):
+            a = u / (1.0 + np.exp(-u))
+        elif L["gate_proj"] is None and self.neox_act == "relu":
+            a = np.maximum(u, 0.0)
         elif L["gate_proj"] is None:
             a = 0.5 * u * (1.0 + np.tanh(0.7978845608028654 * (u + 0.044715 * u ** 3)))
         else:
@@ -1509,6 +1521,9 @@ def main():
     elif arch == "minimax-01":
         from mm01_ref import Mm01Model
         m = Mm01Model(path)
+    elif arch == "quark":
+        from quark_ref import QuarkModel
+        m = QuarkModel(path)
     elif arch == "limite":
         from limite_ref import LimModel
         m = LimModel(path)
