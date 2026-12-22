@@ -62,6 +62,8 @@ struct DmgTLayer
 pub struct DmGpu
     dev gpu.Device
     jobs List[gpu.Job]
+    ## What each job is (`dmg_run`'s timing): "BRANCH KIND", a product's shape after a "|".
+    tags List[str]
     ## The spectrogram input [2048][336][4] and the waveform input [DM_SEG][2]; the outputs [2048][336][16] and
     ## [DM_SEG][8].
     xin gpu.Buffer
@@ -109,11 +111,18 @@ struct DmgB
     dev gpu.Device
     ps Map[str, gpu.Pipeline]
     jobs List[gpu.Job]
+    ## A label a job (`DmGpu.tags`) and the branch being built: `spec`, `wave` or `tr`.
+    tags List[str]
+    part str
     ## Buffers of values that die inside a layer, by role, reused by every later layer they are big enough for
     ## (the jobs run in order); a bigger one replaces it for the jobs after.
     scr Map[str, gpu.Buffer]
     scr_n Map[str, int]
     bytes int
+
+fn DmgB.push(mut self, kind str, j gpu.Job)
+    self.tags.push("{self.part} {kind}")
+    self.jobs.push(j)
 
 ## A scratch buffer for role `name` of at least `n` numbers.
 fn DmgB.scratch(mut self, name str, n int) gpu.Buffer ! Fail
@@ -233,10 +242,12 @@ fn dmg_tlayer(dev gpu.Device, l DmTLayer) DmgTLayer ! Fail
 
 # ---------------------------------------------------------------- jobs
 
-fn DmgB.prod(mut self, s DmgProd, w gpu.Buffer, woff int, x gpu.Buffer, xoff int, b gpu.Buffer, out gpu.Buffer, ooff int)
+## `kind` names the product in the timing.
+fn DmgB.prod(mut self, kind str, s DmgProd, w gpu.Buffer, woff int, x gpu.Buffer, xoff int, b gpu.Buffer, out gpu.Buffer, ooff int)
     tiles := ((s.n + 63) / 64) * ((s.heads + 63) / 64)
     flags := (if s.bias then 1 else 0) + (if s.gelu then 4 else 0) + (if s.phase_y then 8 else 0)
-    self.jobs.push(gpu.Job(
+    shape := "in {s.hin}x{s.win}x{s.cin}, {s.heads} heads, kernel {s.kk / s.cin / s.kw}x{s.kw}, stride {s.sh}x{s.sw}, dilation {s.dh}x{s.dw}"
+    self.push("{kind}|{shape}", gpu.Job(
         p: self.ps["dmg_conv"],
         bufs: [w, x, b, out],
         consts: [
@@ -278,7 +289,8 @@ fn DmgB.conv(mut self, c DmgConv, x gpu.Buffer, h int, w int, wpad int, gelu boo
     ho := (h + 2 * c.ph - c.dh * (c.kh - 1) - 1) / c.sh + 1
     wo := (wpad + 2 * c.pw - c.dw * (c.kw - 1) - 1) / c.sw + 1
     out := if scr == "" then self.keep(ho * wo * c.heads)? else self.scratch(scr, ho * wo * c.heads)?
-    self.prod(DmgProd(
+    kind := if c.kh * c.kw == 1 then "1x1 product" elif c.kh > 1 then "2-D conv" else "1-D conv"
+    self.prod(kind, DmgProd(
         n: ho * wo,
         heads: c.heads,
         kk: c.kh * c.kw * c.cin,
@@ -310,11 +322,11 @@ fn DmgB.lin(mut self, c DmgConv, x gpu.Buffer, n int, gelu bool, scr str) gpu.Bu
     r.0
 
 fn DmgB.ew(mut self, entry str, bufs List[gpu.Buffer], consts List[int], n int)
-    self.jobs.push(gpu.Job(p: self.ps[entry], bufs: bufs, consts: consts, n: n, tg: 256))
+    self.push(entry, gpu.Job(p: self.ps[entry], bufs: bufs, consts: consts, n: n, tg: 256))
 
 ## One threadgroup a row.
 fn DmgB.rows(mut self, entry str, bufs List[gpu.Buffer], consts List[int], rows int)
-    self.jobs.push(gpu.Job(p: self.ps[entry], bufs: bufs, consts: consts, n: rows * 256, tg: 256))
+    self.push(entry, gpu.Job(p: self.ps[entry], bufs: bufs, consts: consts, n: rows * 256, tg: 256))
 
 ## Group norm with one group a line (`nl` lines of `len` numbers, `c` channels), affine, then GELU when `gelu`,
 ## in place.
@@ -368,7 +380,7 @@ fn DmgB.dec(mut self, dd DmDec, x gpu.Buffer, skip gpu.Buffer, h int, w int, c i
     oh := if freq then 4 * h else 1
     ow := if freq then w else out_len
     out := self.keep(oh * ow * co)?
-    self.prod(DmgProd(
+    self.prod("transposed conv", DmgProd(
         n: (if freq then h + 1 else 1) * (if freq then w else w + 1),
         heads: 4 * co,
         kk: 2 * c,
@@ -415,7 +427,7 @@ fn DmgB.attn(mut self, l DmgTLayer, qx gpu.Buffer, nq int, kx gpu.Buffer, nk int
     o := self.scratch("at.o", nq * c)?
     scale := dmg_f32_bits(1.0 / hd.to_float().sqrt())
     for h in 0..heads
-        self.prod(DmgProd(
+        self.prod("attention product", DmgProd(
             n: nq,
             heads: nk,
             kk: hd,
@@ -432,7 +444,7 @@ fn DmgB.attn(mut self, l DmgTLayer, qx gpu.Buffer, nq int, kx gpu.Buffer, nk int
             ow: nq,
         ), k, 4 * h * hd, q, 4 * h * hd, k, s, 0)
         self.rows("dmg_softmax", [s], [nk, scale], nq)
-        self.prod(DmgProd(
+        self.prod("attention product", DmgProd(
             n: nq,
             heads: hd,
             kk: nk,
@@ -483,7 +495,7 @@ pub fn dmg_load(m Demucs) DmGpu ! Fail
     for e in ["dmg_conv", "dmg_lstats", "dmg_lnorm", "dmg_glures", "dmg_glu", "dmg_addt", "dmg_addsc", "dmg_ln", "dmg_softmax", "dmg_transpose", "dmg_copy"]
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "demucs GPU kernel {e}: {err.why}")
-    mut b := DmgB(dev: dev, ps: ps, jobs: [], scr: Map[str, gpu.Buffer](), scr_n: Map[str, int](), bytes: 0)
+    mut b := DmgB(dev: dev, ps: ps, jobs: [], tags: [], part: "spec", scr: Map[str, gpu.Buffer](), scr_n: Map[str, int](), bytes: 0)
     n := DM_SEG
     le := (n + DM_HOP - 1) / DM_HOP
     nb := DM_NFFT / 2
@@ -501,11 +513,13 @@ pub fn dmg_load(m Demucs) DmGpu ! Fail
     for i in 0..4
         lens_t.push(tl)
         tlp := (tl + 3) / 4 * 4
+        b.part = "wave"
         yt, _, wt := b.enc(m.tenc[i], xt, 1, tl, tlp)?
         xt = yt
         tl = wt
         ct = m.tenc[i].conv.w.rows
         saved_t.push(xt)
+        b.part = "spec"
         y, ho, _ := b.enc(m.enc[i], x, fh, le, le)?
         fh = ho
         c = m.enc[i].conv.w.rows
@@ -516,6 +530,7 @@ pub fn dmg_load(m Demucs) DmGpu ! Fail
         saved.push(x)
     # The cross-domain transformer.
     ntok := fh * le
+    b.part = "tr"
     up := dmg_lin_of(dev, m.up)?
     cz := up.heads
     z0 := b.lin(up, x, ntok, false, "tr.in")?
@@ -538,43 +553,82 @@ pub fn dmg_load(m Demucs) DmGpu ! Fail
     xt = b.lin(dmg_lin_of(dev, m.down_t)?, zt, tl, false, "")?
     for i in 0..4
         skip := saved.pop() else return Fail(msg: "demucs GPU: skips")
+        b.part = "spec"
         y, ho, _ := b.dec(m.dec[i], x, skip, fh, le, c, true, 0)?
         x = y
         fh = ho
         c = m.dec[i].cout
         skt := saved_t.pop() else return Fail(msg: "demucs GPU: skips")
         lt := lens_t.pop() else 0
+        b.part = "wave"
         yt, _, wt := b.dec(m.tdec[i], xt, skt, 1, tl, ct, false, lt)?
         xt = yt
         tl = wt
         ct = m.tdec[i].cout
     if env.get("DM_PROF") != none
         io.eprint("demucs GPU: {b.jobs.len()} jobs, {b.bytes / 1048576} MB of activations")
-    DmGpu(dev: dev, jobs: b.jobs, xin: xin, xtin: xtin, xout: x, xtout: xt, le: le)
+    DmGpu(dev: dev, jobs: b.jobs, tags: b.tags, xin: xin, xtin: xtin, xout: x, xtout: xt, le: le)
 
-## The model on one segment on the GPU, as `dm_forward`.
+## Runs a segment's jobs. `timing` 0 is the plain run and gives 0. 1 submits the same single command buffer and gives
+## the device's own time for it in nanoseconds (its start to its end; 0 where the device reports none). 2 submits each
+## run of jobs with the same label as a command buffer of its own, one at a time, prints the device time of every label
+## and gives their sum: the split costs time between the buffers, so only the shares count, not the segment's time.
+fn dmg_run(g DmGpu, timing int) int ! Fail
+    if timing == 0
+        g.dev.run_all(g.jobs) else err
+            return Fail(msg: "demucs on the GPU: {err.why}")
+        return 0
+    if timing == 1
+        return dmg_timed(g, 0, g.jobs.len())
+    mut ns := Map[str, int]()
+    mut calls := Map[str, int]()
+    mut sum := 0
+    mut a := 0
+    while a < g.jobs.len()
+        tag := g.tags[a]
+        mut e := a + 1
+        while e < g.jobs.len() and g.tags[e] == tag
+            e += 1
+        t := dmg_timed(g, a, e)?
+        sum += t
+        ns[tag] = (ns.get(tag) else 0) + t
+        calls[tag] = (calls.get(tag) else 0) + e - a
+        a = e
+    for tag, t in ns
+        io.eprint("demucs-gpu-stage {t / 1000} us {calls.get(tag) else 0} jobs: {tag}")
+    sum
+
+## Jobs `a..e` in one command buffer, waited for; the device's time in nanoseconds.
+fn dmg_timed(g DmGpu, a int, e int) int ! Fail
+    p := g.dev.submit_chunks([g.jobs[a..e]], 0) else err
+        return Fail(msg: "demucs on the GPU: {err.why}")
+    g.dev.wait_prepared(p, 0) else err
+        return Fail(msg: "demucs on the GPU: {err.why}")
+    g.dev.prepared_ns(p)
+
+## The model on one segment on the GPU, as `dm_forward`. `DM_GPU_TIME=1` prints a line a segment with where its time
+## went, `DM_GPU_TIME=2` also the device time by kind of job (`dmg_run`).
 pub fn dmg_forward(g DmGpu, p DmFft, win List[float], mix List[List[float]]) List[List[float]] ! Fail
-    prof := env.get("DM_PROF") != none
-    mut tp := time.mono_ns()
+    timing := (env.get("DM_GPU_TIME") else "0").to_int() else 0
     n := mix[0].len()
     le := g.le
+    t0 := time.mono_ns()
     x, mean, std := dm_spec_in(p, win, mix)
+    t1 := time.mono_ns()
     xt, meant, stdt := dm_wave_in(mix)
+    t2 := time.mono_ns()
     g.xin.write_f32(x)
     g.xtin.write_f32(xt)
-    if prof
-        io.eprint("stft+norm: {(time.mono_ns() - tp) / 1000000} ms")
-        tp = time.mono_ns()
-    g.dev.run_all(g.jobs) else err
-        return Fail(msg: "demucs on the GPU: {err.why}")
-    if prof
-        io.eprint("gpu ({g.jobs.len()} jobs): {(time.mono_ns() - tp) / 1000000} ms")
-        tp = time.mono_ns()
+    t3 := time.mono_ns()
+    dev := dmg_run(g, timing.max(0).min(2))?
+    t4 := time.mono_ns()
     xo := g.xout.read_f32(DM_NFFT / 2 * le * 16)
     xto := g.xtout.read_f32(n * 8)
+    t5 := time.mono_ns()
     out := [dm_out_chan(p, win, xo, xto, k, le, n, mean, std, meant, stdt) par for k in 0..8]
-    if prof
-        io.eprint("istft: {(time.mono_ns() - tp) / 1000000} ms")
+    t6 := time.mono_ns()
+    if timing > 0
+        io.eprint("demucs-gpu-time us: stft {(t1 - t0) / 1000} wave {(t2 - t1) / 1000} write {(t3 - t2) / 1000} run {(t4 - t3) / 1000} device {dev / 1000} read {(t5 - t4) / 1000} istft {(t6 - t5) / 1000}")
     out
 
 DMG_MSL := """

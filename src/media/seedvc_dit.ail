@@ -30,35 +30,41 @@ pub struct SvDit
     # Attention: AIL's `attend_f32` over single-precision keys and values (the default), or `attend_f16` over
     # half-precision ones with `SV_ATT=f16` (89 dB against 123 dB for one estimator pass, about 10% faster).
     pub att str
-    # Per layer, the query-key-value matrix with permuted query and key rows (`sv_qkv_perm`).
-    qkv List[SvMat]
-    # Each layer's weights for the chunk tasks, and those of the input and output networks (`SvLayer`, `SvEnds`).
+    # Each layer's weights for the chunk tasks, and those of the input and output networks (`SvLayer`, `SvEnds`), in
+    # panels; empty in `sv_dit_bare`.
     ly List[SvLayer]
-    ends SvEnds
+    ends SvEnds?
     # Nanoseconds spent per part of the estimator (`SV_DIT_PARTS`), printed by `sample` when `SV_PROF=1`.
     pub tm List[int]
 
 pub fn sv_dit(wt SvWeights) SvDit
+    mut dit := sv_dit_bare(wt)
+    e := "dit.estimator"
+    hid := dit.hid
+    # One layer at a time: each matrix is packed over all threads, then its pages are let go.
+    dit.ly = [sv_layer(wt, "{e}.transformer.layers.{l}", hid) for l in 0..dit.layers]
+    dit.ends = SvEnds(
+        cproj: wt.panels("{e}.cond_projection.weight"),
+        cproj_b: wt.vec("{e}.cond_projection.bias"),
+        merge: wt.panels("{e}.cond_x_merge_linear.weight"),
+        merge_b: wt.vec("{e}.cond_x_merge_linear.bias"),
+        f0: wt.panels("{e}.final_mlp.0.weight"),
+        f0_b: wt.vec("{e}.final_mlp.0.bias"),
+        f2: wt.panels("{e}.final_mlp.2.weight"),
+        f2_b: wt.vec("{e}.final_mlp.2.bias"),
+        norm: wt.vec("{e}.transformer.norm.norm.weight"),
+    )
+    dit
+
+## `sv_dit` with no packed products: its sizes, norms and time network, for training, which packs its own matrices.
+## `estimate` and `sample` need `sv_dit`.
+pub fn sv_dit_bare(wt SvWeights) SvDit
     mut n := 0
     while wt.has("dit.estimator.transformer.layers.{n}.attention.wqkv.weight")
         n += 1
     hid := wt.shape("dit.estimator.x_embedder.weight")[0]
     merge := wt.shape("dit.estimator.cond_x_merge_linear.weight")[1]
-    qkv := [sv_qkv_perm(wt, "dit.estimator.transformer.layers.{l}.attention.wqkv.weight", hid) par for l in 0..n]
-    e := "dit.estimator"
-    ly := [sv_layer(wt, "{e}.transformer.layers.{l}", qkv[l]) par for l in 0..n]
-    ends := SvEnds(
-        cproj: wt.mat("{e}.cond_projection.weight"),
-        cproj_b: wt.vec("{e}.cond_projection.bias"),
-        merge: wt.mat("{e}.cond_x_merge_linear.weight"),
-        merge_b: wt.vec("{e}.cond_x_merge_linear.bias"),
-        f0: wt.mat("{e}.final_mlp.0.weight"),
-        f0_b: wt.vec("{e}.final_mlp.0.bias"),
-        f2: wt.mat("{e}.final_mlp.2.weight"),
-        f2_b: wt.vec("{e}.final_mlp.2.bias"),
-        norm: wt.vec("{e}.transformer.norm.norm.weight"),
-    )
-    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), rj: [i % (hid / SV_HEADS) for i in 0..hid], rp: [sv_rope_partner(i, hid / SV_HEADS) for i in 0..hid], maxpos: 0, att: env.get("SV_ATT") else "flash", qkv: qkv, ly: ly, ends: ends, tm: [0 for _i in 0..SV_DIT_PARTS.len()])
+    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), rj: [i % (hid / SV_HEADS) for i in 0..hid], rp: [sv_rope_partner(i, hid / SV_HEADS) for i in 0..hid], maxpos: 0, att: env.get("SV_ATT") else "flash", ly: List[SvLayer](), ends: none, tm: [0 for _i in 0..SV_DIT_PARTS.len()])
 
 ## The rotary tables for positions below `n`: the reference's `1 / 10000^(2i / hd)` in single precision, angle
 ## `t * f` rounded to single, then its cosine and sine rounded to single.
@@ -177,7 +183,7 @@ pub fn SvDit.estimate_n(mut self, x List[float], prompt List[float], cond List[f
     ch := sv_chunks(nt, nb)
     mut t0 := time.mono_ns()
     f16 := self.att == "f16"
-    en := self.ends
+    en := self.ends else unreachable("the estimator runs on sv_dit, not sv_dit_bare")
     mut hs := [sv_embed_chunk(en, x, prompt, cond, style, sd, hid, ch[i]) par for i in 0..ch.len()]
     t0 = self.tick(3, t0)
     mut skips := List[List[List[float]]]()
@@ -231,33 +237,31 @@ pub fn sv_chunks(nt int, nb int) List[SvChunk]
             s += n
     out
 
-## Tokens `a` to `b - 1` of `xs` times `m` on this task, plus `bias` when it is not empty.
-fn sv_mulc(m SvMat, bias List[float], xs List[float], a int, b int) List[float]
-    sv_mm_part(m, bias, xs, a, b, 0, m.rows, false)
-
 ## One layer's weights, as the chunk tasks take them (they carry no `SvDit`, whose maps every task would share).
 pub struct SvLayer
-    qkv SvMat
-    wo SvMat
-    w1 SvMat
-    w3 SvMat
-    w2 SvMat
-    skip SvMat
+    qkv SvPan
+    wo SvPan
+    w1 SvPan
+    w3 SvPan
+    w2 SvPan
+    skip SvPan
     skip_b List[float]
     has_skip bool
     an List[float]
     fnw List[float]
 
-fn sv_layer(wt SvWeights, p str, qkv SvMat) SvLayer
+fn sv_layer(wt SvWeights, p str, hid int) SvLayer
     hs := wt.has("{p}.skip_in_linear.weight")
-    sk := if hs then wt.mat("{p}.skip_in_linear.weight") else qkv
+    qn := "{p}.attention.wqkv.weight"
+    qkv := sv_panels(sv_qkv_perm(wt, qn, hid))
+    wt.let_go(qn)
     SvLayer(
         qkv: qkv,
-        wo: wt.mat("{p}.attention.wo.weight"),
-        w1: wt.mat("{p}.feed_forward.w1.weight"),
-        w3: wt.mat("{p}.feed_forward.w3.weight"),
-        w2: wt.mat("{p}.feed_forward.w2.weight"),
-        skip: sk,
+        wo: wt.panels("{p}.attention.wo.weight"),
+        w1: wt.panels("{p}.feed_forward.w1.weight"),
+        w3: wt.panels("{p}.feed_forward.w3.weight"),
+        w2: wt.panels("{p}.feed_forward.w2.weight"),
+        skip: if hs then wt.panels("{p}.skip_in_linear.weight") else SvPan(d: b"", rows: 0, k: 0),
         skip_b: if hs then wt.vec("{p}.skip_in_linear.bias") else List[float](),
         has_skip: hs,
         an: wt.vec("{p}.attention_norm.norm.weight"),
@@ -266,13 +270,13 @@ fn sv_layer(wt SvWeights, p str, qkv SvMat) SvLayer
 
 ## The input and output networks' weights.
 pub struct SvEnds
-    cproj SvMat
+    cproj SvPan
     cproj_b List[float]
-    merge SvMat
+    merge SvPan
     merge_b List[float]
-    f0 SvMat
+    f0 SvPan
     f0_b List[float]
-    f2 SvMat
+    f2 SvPan
     f2_b List[float]
     norm List[float]
 
@@ -280,7 +284,7 @@ pub struct SvEnds
 ## side, through the merge product.
 fn sv_embed_chunk(en SvEnds, x List[float], prompt List[float], cond List[float], styles List[float], sd int, hid int, k SvChunk) List[float]
     style := styles[k.seq * sd..(k.seq + 1) * sd]
-    cp := sv_mulc(en.cproj, en.cproj_b, cond, k.g, k.g + k.n)
+    cp := sv_pan_mul(en.cproj, en.cproj_b, cond, k.g, k.g + k.n)
     mut xin := List[float]()
     xin.reserve(k.n * (2 * SV_MELS + hid + sd))
     for f in 0..k.n
@@ -289,7 +293,7 @@ fn sv_embed_chunk(en SvEnds, x List[float], prompt List[float], cond List[float]
         xin.extend(prompt[gf * SV_MELS..(gf + 1) * SV_MELS])
         xin.extend(cp[f * hid..(f + 1) * hid])
         xin.extend(style)
-    sv_mulc(en.merge, en.merge_b, xin, 0, k.n)
+    sv_pan_mul(en.merge, en.merge_b, xin, 0, k.n)
 
 ## A layer's first half on one chunk.
 struct SvQkv
@@ -315,10 +319,10 @@ fn sv_qkv_chunk(L SvLayer, cs0 List[float], sn0 List[float], rj List[int], rp Li
         for f in 0..k.n
             cat.extend(h0[f * hid..(f + 1) * hid])
             cat.extend(s[f * hid..(f + 1) * hid])
-        h = sv_mulc(L.skip, L.skip_b, cat, 0, k.n)
+        h = sv_pan_mul(L.skip, L.skip_b, cat, 0, k.n)
     w, b := sa
     a := sv_ada_part(h, 0, k.n, hid, L.an, w, b)
-    qkv := sv_mulc(L.qkv, List[float](), a, 0, k.n)
+    qkv := sv_pan_mul(L.qkv, List[float](), a, 0, k.n)
     hd := hid / SV_HEADS
     cs := cs0[k.s * hd..(k.s + k.n) * hd]
     sn := sn0[k.s * hd..(k.s + k.n) * hd]
@@ -368,22 +372,21 @@ fn sv_attend_chunk(st List[SvQkv], ch List[SvChunk], i int, f16 bool, hid int) L
 ## A layer's second half on one chunk: the output product added to `h0`, the adaptive norm (`sf`), the feed-forward
 ## products with SwiGLU, added.
 fn sv_ffn_chunk(L SvLayer, sf (List[float], List[float]), h0 List[float], o List[float], n int, hid int) List[float]
-    ao := sv_mulc(L.wo, List[float](), o, 0, n)
+    ao := sv_pan_mul(L.wo, List[float](), o, 0, n)
     h := sv_add_part(h0, ao, 0, h0.len())
     w, b := sf
     bn := sv_ada_part(h, 0, n, hid, L.fnw, w, b)
-    g := sv_mulc(L.w1, List[float](), bn, 0, n)
-    u := sv_mulc(L.w3, List[float](), bn, 0, n)
+    g, u := sv_pan_mul2(L.w1, L.w3, bn, n)
     gu := sv_swiglu_part(g, u, 0, g.len())
-    d := sv_mulc(L.w2, List[float](), gu, 0, n)
+    d := sv_pan_mul(L.w2, List[float](), gu, 0, n)
     sv_add_part(h, d, 0, h.len())
 
 ## The final norm and output network on one chunk.
 fn sv_final_chunk(en SvEnds, sfin (List[float], List[float]), h List[float], n int, hid int) List[float]
     w, b := sfin
     fin := sv_ada_part(h, 0, n, hid, en.norm, w, b)
-    m := sv_silu(sv_mulc(en.f0, en.f0_b, fin, 0, n))
-    sv_mulc(en.f2, en.f2_b, m, 0, n)
+    m := sv_silu(sv_pan_mul(en.f0, en.f0_b, fin, 0, n))
+    sv_pan_mul(en.f2, en.f2_b, m, 0, n)
 
 ## Adds the time since `t0` to part `k` of `tm`; gives the time now.
 fn SvDit.tick(mut self, k int, t0 int) int
