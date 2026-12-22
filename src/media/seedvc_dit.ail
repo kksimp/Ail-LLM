@@ -1,4 +1,5 @@
 use std.env
+use std.gpu
 use std.io
 use std.time
 use std.task
@@ -34,6 +35,8 @@ pub struct SvDit
     # panels; empty in `sv_dit_bare`.
     ly List[SvLayer]
     ends SvEnds?
+    # The estimator on the GPU (`sv_dit_gpu`); then `ly` and `ends` are empty.
+    gpu SvGpu?
     # Nanoseconds spent per part of the estimator (`SV_DIT_PARTS`), printed by `sample` when `SV_PROF=1`.
     pub tm List[int]
 
@@ -56,6 +59,42 @@ pub fn sv_dit(wt SvWeights) SvDit
     )
     dit
 
+## `sv_dit` with the estimator on the GPU (`seedvc_gpu.ail`); `estimate` and `sample` give its numbers.
+pub fn sv_dit_gpu(dev gpu.Device, wt SvWeights) SvDit ! Fail
+    mut dit := sv_dit_bare(wt)
+    dit.gpu = sv_gpu_open(dev, wt)?
+    dit
+
+## `sv_dit_gpu`, or `sv_dit` (said on stderr) where the device can't run it.
+pub fn sv_try_dit_gpu(dev gpu.Device, wt SvWeights) SvDit
+    sv_dit_gpu(dev, wt) else err
+        io.eprint("seedvc: {err.msg}; the diffusion runs on the CPU")
+        return sv_dit(wt)
+
+## Whether the estimator runs on the GPU.
+pub fn SvDit.on_gpu(self) bool
+    gpu != none
+
+## The buffers of `nb` sequences on the GPU, with what every step shares: the prompts, the projected conditions, the
+## speaker vectors and the rotary tables (`estimate_n`'s arguments).
+fn SvDit.gpu_begin(self, g SvGpu, prompt List[float], cond List[float], style List[float], nt int, nb int) SvGpuRun ! Fail
+    e := "dit.estimator.cond_projection"
+    cp := sv_mm(wt.mat("{e}.weight"), wt.vec("{e}.bias"), cond, nt * nb)
+    hd := hid / SV_HEADS
+    ang := [t.to_float() * sv_rope_freq(j, hd) for t in 0..nt for j in 0..hd / 2]
+    g.begin(prompt, cp, style, [sv_r(sv_r(a).cos()) for a in ang], [sv_r(sv_r(a).sin()) for a in ang], nt, nb)
+
+## One pass at flow time `t` over the run `r`.
+fn SvDit.gpu_pass(self, g SvGpu, r SvGpuRun, x List[float], t float) List[float] ! Fail
+    c := self.time_embed("t_embedder", t)
+    e := "dit.estimator.transformer"
+    mut mods := List[(List[float], List[float])]()
+    for l in 0..layers
+        mods.push(self.ada("{e}.layers.{l}.attention_norm", c))
+        mods.push(self.ada("{e}.layers.{l}.ffn_norm", c))
+    mods.push(self.ada("{e}.norm", c))
+    g.pass(r, x, mods)
+
 ## `sv_dit` with no packed products: its sizes, norms and time network, for training, which packs its own matrices.
 ## `estimate` and `sample` need `sv_dit`.
 pub fn sv_dit_bare(wt SvWeights) SvDit
@@ -64,7 +103,11 @@ pub fn sv_dit_bare(wt SvWeights) SvDit
         n += 1
     hid := wt.shape("dit.estimator.x_embedder.weight")[0]
     merge := wt.shape("dit.estimator.cond_x_merge_linear.weight")[1]
-    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), rj: [i % (hid / SV_HEADS) for i in 0..hid], rp: [sv_rope_partner(i, hid / SV_HEADS) for i in 0..hid], maxpos: 0, att: env.get("SV_ATT") else "flash", ly: List[SvLayer](), ends: none, tm: [0 for _i in 0..SV_DIT_PARTS.len()])
+    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), rj: [i % (hid / SV_HEADS) for i in 0..hid], rp: [sv_rope_partner(i, hid / SV_HEADS) for i in 0..hid], maxpos: 0, att: env.get("SV_ATT") else "flash", ly: List[SvLayer](), ends: none, gpu: none, tm: [0 for _i in 0..SV_DIT_PARTS.len()])
+
+## The rotary frequency of pair `i` of a head of `hd`.
+fn sv_rope_freq(i int, hd int) float
+    sv_r(1.0 / 10000.0.pow(sv_r((2 * i).to_float() / hd.to_float())))
 
 ## The rotary tables for positions below `n`: the reference's `1 / 10000^(2i / hd)` in single precision, angle
 ## `t * f` rounded to single, then its cosine and sine rounded to single.
@@ -73,7 +116,7 @@ fn SvDit.ropes(mut self, n int)
         return
     hd := hid / SV_HEADS
     half := hd / 2
-    fr := [sv_r(1.0 / 10000.0.pow(sv_r((2 * i).to_float() / hd.to_float()))) for i in 0..half]
+    fr := [sv_rope_freq(i, hd) for i in 0..half]
     mut c := List[float]()
     mut s := List[float]()
     c.reserve(n * hd)
@@ -164,7 +207,12 @@ fn sv_qkv_src(r int, hid int, hd int, half int) int
 
 ## One pass of the estimator: `x` and `prompt` are `nt` frames of `SV_MELS` mels (`[frame][mel]`), `cond` `nt` frames of
 ## `hid`, `style` the speaker vector, `t` the flow time. Gives the velocity, `nt` frames of `SV_MELS`.
-pub fn SvDit.estimate(mut self, x List[float], prompt List[float], cond List[float], style List[float], t float, nt int) List[float]
+pub fn SvDit.estimate(mut self, x List[float], prompt List[float], cond List[float], style List[float], t float, nt int) List[float] ! Fail
+    if g := self.gpu
+        r := self.gpu_begin(g, prompt, cond, style, nt, 1)?
+        d := self.gpu_pass(g, r, x, t)?
+        r.close()
+        return d
     self.estimate_n(x, prompt, cond, style, t, nt, 1)
 
 ## `nb` passes of the estimator at the same flow time in one: `x`, `prompt` and `cond` hold `nb` sequences of `nt`
@@ -497,7 +545,7 @@ pub fn sv_f0_coarse(f0 float, bins int) int
 ## The flow-matching sampler: Euler steps from noise `z` (`nt` frames of `SV_MELS`) over `steps` steps from time 0 to
 ## 1; the first `np` frames are the prompt (the reference's mels `prompt`, kept at zero in `x`); each step runs the
 ## estimator with and without the conditions and mixes them by `cfg`. Gives the last `x`.
-pub fn SvDit.sample(mut self, z List[float], prompt List[float], np int, cond List[float], style List[float], steps int, cfg float, nt int) List[float]
+pub fn SvDit.sample(mut self, z List[float], prompt List[float], np int, cond List[float], style List[float], steps int, cfg float, nt int) List[float] ! Fail
     mut x := z
     mut px := [0.0 for _i in 0..nt * SV_MELS]
     for i in 0..np * SV_MELS
@@ -515,20 +563,35 @@ pub fn SvDit.sample(mut self, z List[float], prompt List[float], np int, cond Li
     ss.extend(zs)
     ts := [sv_r(i.to_float() / steps.to_float()) for i in 0..steps + 1]
     mut t := ts[0]
+    mut run := List[SvGpuRun]()
+    if g := self.gpu
+        run.push(self.gpu_begin(g, pp, cc, ss, nt, 2)?)
     for s in 1..steps + 1
         dt := sv_r(ts[s] - ts[s - 1])
         mut xx := x
         xx.extend(x)
-        dd := self.estimate_n(xx, pp, cc, ss, t, nt, 2)
+        mut dd := List[float]()
+        if g := self.gpu
+            # `SV_GPU_FAIL=diffusion` fails the last step, to try the caller's way back to the CPU.
+            if s == steps and (env.get("SV_GPU_FAIL") else "") == "diffusion"
+                run[0].close()
+                return Fail(msg: "the diffusion on the GPU: failed for SV_GPU_FAIL")
+            dd = self.gpu_pass(g, run[0], xx, t) else err
+                run[0].close()
+                return err
+        else
+            dd = self.estimate_n(xx, pp, cc, ss, t, nt, 2)
         m := x.len()
         for i in 0..m
             d := sv_r(sv_r((1.0 + cfg) * dd[i]) - sv_r(cfg * dd[m + i]))
             x[i] = sv_r(x[i] + sv_r(dt * d))
         t = sv_r(t + dt)
-        if (env.get("SV_PROF") else "") == "1"
+        if (env.get("SV_PROF") else "") == "1" and run.is_empty()
             parts := ["{SV_DIT_PARTS[k]} {tm[k] / 1000000} ms" for k in 0..tm.len()].join(", ")
             io.eprint("step {s}: {parts}")
         if s < steps
             for i in 0..np * SV_MELS
                 x[i] = 0.0
+    for r in run
+        r.close()
     x

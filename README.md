@@ -39,6 +39,23 @@ Peak memory on the GPU:
 | Qwen2.5-Coder-7B | MLX 4-bit | **3.05 GB** owned (0.64 GB in the memory mode) | mlx-lm 4.77 GB owned |
 | Qwen2.5-Coder-7B | Q4_K_M GGUF | **0.27 GB** owned | llama.cpp 0.33 GB owned |
 
+Music, speech and voice models on the same M2, on the GPU (seconds, lower is better):
+
+| task | ail-llm | other engine |
+|---|---|---|
+| song of 30 s, draft quality | **13.0 to 13.5** | acestep.cpp 37.2 |
+| song of 180 s, draft quality | **63.2** | acestep.cpp 168.0 |
+| song of 30 s, final quality | **56.3 to 57.3** | acestep.cpp 83.7 to 85.8 |
+| song of 180 s, final quality | **334** | acestep.cpp 462 |
+| split 180 s into stems | **10.0 to 10.4** | demucs-mlx 10.9 to 11.4 |
+| transcribe a 10.4 s clip | **2.8 to 3.9** | mlx-whisper 8.2 to 8.3 |
+| transcribe a 90 s song | 26.5 to 26.8 | mlx-whisper 26.5 to 29.2 |
+| align words, 180 s of speech | **2.9 to 3.1** | PyTorch (CPU) 4.9 |
+| lyric assistant (Qwen3.5 4B), load and read 198 tokens | **3.3** | mlx-lm 3.4 |
+
+More rows and memory:
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md#music-speech-and-voice-models).
+
 The 7B MLX row is with the directory passed once through `./run.sh align` (see
 [docs/USAGE.md](docs/USAGE.md)). The MLX models carry the AIL LoRA of [ail-train](https://github.com/kksimp/ail-train), as
 does the 7B GGUF file; the 1.5B GGUF file is the public base model. Exact files, commands,
@@ -52,9 +69,10 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **Starting a 7B model:** 26 to 28 s on the GGUF file and 42 to 47 s on the MLX file after
   `./run.sh align`, against 5 to 17 s ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
 - **CPU decode on GGUF files:** about half llama.cpp's speed in the exact mode.
-- **Breadth:** one architecture (Qwen2). Windows runs with the same bits as macOS and Linux, on the
-  CPU and on CUDA or Vulkan (`--gpu-token stdh`), at about a fifth of llama.cpp's GPU speed so
-  far ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
+- **Breadth on the GPU:** most of llama.cpp's architectures run from GGUF files on the CPU
+  ([docs/ARCHITECTURES.md](docs/ARCHITECTURES.md)); the fast whole-token GPU path covers fewer. Windows runs
+  with the same bits as macOS and Linux, on the CPU and on CUDA or Vulkan (`--gpu-token stdh`), at about a
+  fifth of llama.cpp's GPU speed so far ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
 
 ## Quick start
 
