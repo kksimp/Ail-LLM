@@ -339,6 +339,16 @@ MLP, the 30B) are refused.
 GPT-NeoX (`gptneox`) takes its activation from the file's `hidden_activation`, and without one the
 exact GELU, but the 20B's tanh form (`neox_act`), as llama.cpp's loader does. EXAONE 4 (`exaone4`)
 with no window layer rotates every layer.
+Quark (`quark`, `src/llm/quark.ail`) norms its embedding, then runs two kinds of layer by
+`attention.sliding_window_pattern` (every fourth full where the file has none). A window layer's
+attention has a sink a head and rotates plainly; its output is blended by learned weights
+(`local_mix`) with LFM2's gated short convolution of the same input. A full layer has its own
+number of KV heads and rotates by `rope_freqs` and `rope.scaling.attn_factor`. From the second layer
+on the values are gated a head and take in layer 0's (`attn_value_res_z`, `attn_value_res_lambda`).
+The MLP is gated by ReLU squared, and branch `n` joins the stream as `x sqrt((n - 1) / n) + y / sqrt(n)`.
+Aion (`aion`) is the plain decoder whose window layers (`attention.sliding_window_pattern`)
+rotate with plain RoPE, without the YaRN of its full layers, like Mellum's. Its chat and tool tokens
+take the white space after them (`AION_RSTRIP` in `tok_table.ail`; the file does not say so).
 Muse Spark (`muse-spark`, `src/llm/spark.ail`) is Muse Glimmer's attention with each head of its
 output RMS-normed without a weight before the gate, the projection RMS-normed without a weight at
 the file's `post_norm_epsilon`, and residual sums that scale the stream and the branch per
@@ -457,6 +467,7 @@ equal the CPU exact path's, 24 tokens of "The capital of France is" and "def fib
 | EXAONE 4.0 1.2B | `exaone4` | Q4_K_M | no pre-norms, window layers, global layers without positions (std.gpu.63) | yes (and on a chat prompt) |
 | Granite 3.3 2B Instruct | `granite` | Q4_K_M | residual scale (std.gpu.63) | yes |
 | Pythia 410M | `gptneox` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP (then run in its tanh form), rotation of 16 of 64 (std.gpu.64) | yes in that form; the exact GELU it runs now was checked with Pythia 160M (above) |
+| Pythia 410M | `gptneox` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP (then run in its tanh form), rotation of 16 of 64 (std.gpu.64) | yes; refused since the exact GELU (`neox_act`) |
 | StableLM 2 Zephyr 1.6B | `stablelm` | Q4_K_M | LayerNorm with biases, qkv bias, rotation of 16 of 64 (std.gpu.64) | yes |
 | Phi-2 | `phi2` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP with biases, rotation of 32 of 80 (std.gpu.64) | yes |
 | GPT-2 124M | `gpt2` | Q4_K_M made pure Q4_K | learned positions, LayerNorm with biases, plain GELU MLP (std.gpu.64) | yes |
@@ -466,9 +477,9 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
-## Runs (156)
+## Runs (158)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `gptj`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`, `deepseek32`, `glm-dsa`, `mistral-large4`, `dots3note`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `minimax-01`, `minimax-m3`, `deepseek4`, `deepseek41`, `qwen4exp`, `xing4_0`, `graniteswitch`, `raon1`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `pangu-embedded`
+`llama`, `falcon`, `gpt2`, `gptneox`, `gptj`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`, `deepseek32`, `glm-dsa`, `mistral-large4`, `dots3note`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `minimax-01`, `minimax-m3`, `deepseek4`, `deepseek41`, `qwen4exp`, `xing4_0`, `graniteswitch`, `raon1`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `pangu-embedded`, `aion`, `quark`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -1103,6 +1114,8 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | ibm-granite's tiny Granite Switch test file (tiny-granite-switch-4.1-8b-for-testing, Q4_0) given new random F32 weights (embedding scale 0.3, residual scale 1): 2 layers of 256, 2 heads and 1 KV head of 128, two adapters of rank 16 with gain 15 | `graniteswitch` | F32 | all match; 12 tokens equal llama.cpp's and the reference (tools/ref/gsw_ref.py) with no adapter token, one at the start, and two (switching mid-prompt), with the default cache and `--kv f64`; 10 after a 401-token prompt with an adapter token at 300; prefix files same |
 | a tiny random Raon-1 mini checkpoint (tiny-random/raon-1-mini, converted) given new random F32 weights: 8 layers of 32 (delta attention, latent attention on layers 3 and 7), 4 streams, 64 experts using 6 and a shared one, the first layer dense; also that with 3 streams and no decay lower bound | `raon1` | F32 | all match; 16 tokens equal llama.cpp's and the reference (tools/ref/raon_ref.py) on both files, and 10 after a 420-token prompt, with the default cache and with `--kv f64` against llama.cpp's f32 cache without flash attention; prefix files same |
 | tiny random (Mistral Small 4 is 119B; `tools/tiny_gguf.py mistral4`: absorbed latent attention, YaRN factor 32 over 64 positions with log multiplier 0.0707, softmax experts with a shared expert, Mistral Small 4's tokenizer) | `mistral4` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
+| Quark 150M 1M RL | `quark` | F32, Q8_0, Q4_K_M | F32 and Q4_K_M: all match; on 7 texts, one of 2,149 tokens (past the window of 256), the F32 file's next-token log probabilities are within 0.002 of llama.cpp's; Q8_0 and Q4_K_M pick llama.cpp's token on all 6 short texts |
+| Aion 1.0 Instruct 2.3B | `aion` | Q8_0 | all match; the prompt ids equal llama.cpp's; on a 2,424-token prompt (past the window of 2,048) the tokens up to the end equal llama.cpp's with `--act llama`; on short prompts the texts part at near ties (0.08 between the two log probabilities) |
 
 ### CPU decode of the newer architectures
 
