@@ -421,7 +421,8 @@ prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 (`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
 metadata the request lacks under the same constraint machine (phase 1), writes the audio
 codes with classifier-free guidance (phase 2), and writes `request0.json` beside the request
-with the same progress lines on standard error. Its model files (`acestep-5Hz-lm-*.gguf`,
+with the same progress lines on standard error. `--dump-tokens PATH` writes phase 2's prompt ids and
+`--dump-logits PATH` the scores after that prompt (single precision), as acestep.cpp's options do, to compare the two. Its model files (`acestep-5Hz-lm-*.gguf`,
 architecture `acestep-lm`) load as Qwen3 (`src/llm/acestep.ail` renames the header). Generate
 mode only; `--device`, `--max-seq`, `--no-fa`, `--no-batch-cfg` and `--clamp-fp16` are taken
 and ignored. Against ace-lm on the CPU (0.6B Q8_0, 2026-12-19): phase 2's prompt ids are the
@@ -3080,6 +3081,22 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
 | `whisper-gpu` | `whisper --gpu`: the audio encoder on the GPU |
+
+## Checking the audio and picture commands (`tools/media/accept/accept.sh`)
+
+`tools/media/accept/accept.sh` runs `demucs`, `clap`, `pt2st`, `dereverb`, `whisper`, `fa-serve`, `ace-lm`, `ace-synth`, `seedvc`,
+`flux`, `esrgan` and a lyric assistant's `--chat` with the arguments Lyric Studio gives them, on the real models, and compares each
+output with the reference program's (PyTorch, onnxruntime, ncnn, acestep.cpp, mlx-lm). It is for Linux and sets itself up: about
+35 GB of models and packages in `WORK` (default `~/ail-llm-accept`), fetched only for the commands asked for.
+
+| option | meaning |
+|---|---|
+| `--only demucs,clap` | only these commands |
+| `--edge` | odd inputs instead: silence, mono, other rates and sample formats, 50 ms, one sample, empty, clipped, damaged and compressed files. Where the reference takes the input, the outputs are compared; where it does not, the command must fail with a message and no output |
+| `--long` | ten minutes of input |
+
+The references' answers stay in `WORK/ref`, so a second run only runs `ail-llm`. `WORK/results.jsonl` keeps every result. Song
+planner codes are sampled, so only their count, the prompt's ids and the first code's scores are compared.
 
 ## Layout
 
