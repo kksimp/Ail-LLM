@@ -67,6 +67,10 @@ pub struct Q35Dev
     gtg int
     ## Rows of a state a SIMD group of `q35_gdn_simd` moves on (`AIL_LLM_Q35_GDN_ROWS`).
     grows int
+    ## SIMD groups a threadgroup of `q35_attn_simd` (`AIL_LLM_Q35_ATT`); 0: `q35_attn`.
+    att int
+    ## Prompt tiles of 64 tokens (`AIL_LLM_Q35_TILE=32`: 32).
+    wide bool
     ## Kernels left out of every run, for timing only (`AIL_LLM_Q35_SKIP`).
     skip List[str]
     lnf gpu.Buffer
@@ -151,6 +155,14 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
     ]
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "--gpu-token q35: {e}: {err}")
+    # The attention in one walk of the caches, Metal only (`AIL_LLM_Q35_ATT=8|16`: SIMD groups a threadgroup;
+    # `tree`: the threadgroup form, which keeps its scores in a buffer).
+    nq := m.cfg.n_heads / m.cfg.n_kv.max(1)
+    at := (env.get("AIL_LLM_Q35_ATT") else "16").to_int() else 0
+    att := if fast and not dev.spirv() and [
+        8,
+        16,
+    ].contains(at) and nq >= 2 and nq <= 4 and m.cfg.hd % 32 == 0 then at else 0
     if fast
         # The state's row width and rows a SIMD group are fixed when the kernels compile, so their loops unroll.
         slib := dev.library("{defs}#define Q35_PER {(g0.hk / 32).max(1)}\n#define Q35_GR {grows}\n{Q35_SIMD_MSL}") else err
@@ -164,14 +176,20 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
             if g0.hv % 32 == 0
                 ps["q35_gnorm"] = slib.pipeline(dev, "q35_gnorm_simd") else err
                     return Fail(msg: "--gpu-token q35: q35_gnorm_simd: {err}")
+    if att > 0
+        alib := dev.library("{defs}#define Q35_ATT {att}\n#define Q35_HP {m.cfg.hd / 32}\n{Q35_ATTN_MSL}") else err
+            return Fail(msg: "--gpu-token q35: attention kernel: {err}")
+        ps["q35_attn"] = alib.pipeline(dev, "q35_attn_simd") else err
+            return Fail(msg: "--gpu-token q35: q35_attn_simd: {err}")
     if fast and half
         for k in Q35_KINDS
             st := q35_stream_shape(k)
             ps["s {k}"] = quant.gemv_s_pipeline(dev, st[0], st[1], st[2], st[3]) else err
                 return Fail(msg: "--gpu-token q35: gemv_s: {err}")
             if k != "HEAD"
-                ps["x {k}"] = quant.gemm_x_pipeline(dev, q35_mx_shape(k)) else err
-                    return Fail(msg: "--gpu-token q35: gemm_mx: {err}")
+                for wide in [false, true]
+                    ps["x {k} {wide}"] = quant.gemm_x_pipeline(dev, q35_mx_shape(k, wide)) else err
+                        return Fail(msg: "--gpu-token q35: gemm_mx: {err}")
     elif fast
         ps["gemv_u4f"] = quant.gemv_u4f_pipeline_with(dev, shape[0], shape[1], shape[2]) else err
             return Fail(msg: "--gpu-token q35: gemv_u4f: {err}")
@@ -243,6 +261,8 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         gper: shape[0] * shape[1],
         gtg: 32 * shape[1],
         grows: grows,
+        att: att,
+        wide: (env.get("AIL_LLM_Q35_TILE") else "") != "32",
         skip: (env.get("AIL_LLM_Q35_SKIP") else "").split(","),
         lnf: fbuf(dev, m.norm)?,
         inv: fbuf(dev, m.inv_freq)?,
@@ -255,7 +275,7 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         o2: q35_xbuf(dev, tm * big, half)?,
         qb: zbuf(dev, tm * c.n_heads * c.hd)?,
         gt: zbuf(dev, tm * c.n_heads * c.hd)?,
-        sc: zbuf(dev, tm * c.n_heads * maxn)?,
+        sc: zbuf(dev, if att > 0 then 1 else tm * c.n_heads * maxn)?,
         gb: zbuf(dev, tm * c.ffn)?,
         ub: zbuf(dev, tm * 2 * c.ffn)?,
         tmax: tm,
@@ -310,20 +330,27 @@ fn q35_stream_shape(kind str) List[int]
         return [8, 4, 4, 4]
     if kind == "O"
         return [8, 1, 8, 1]
-    [4, 4, 8, 1]
+    [8, 4, 4, 4]
 
 fn q35_ints(s str) List[int]
     [w.to_int() else 0 for w in s.split(",")]
 
-## The MLX-shaped tile of a kind: 32 tokens by 64 rows, the residual of o and
-## down and the SwiGLU of gate and up inside the product. Down reads the
-## SwiGLU's floats, the others halves.
-fn q35_mx_shape(kind str) quant.GemmX
+## The MLX-shaped tile of a kind: 32 tokens by 64 rows, or 64 by 64 with half
+## fragments (`wide`, the fastest on an M2 where a tile is over half full), the
+## residual of o and down and the SwiGLU of gate and up inside the product, all
+## reading halves.
+fn q35_mx_shape(kind str, wide bool) quant.GemmX
+    bm := if wide then 64 else 32
     if kind == "GU"
-        return quant.GemmX(wm: 1, xh: true, glu: true)
-    if kind == "DOWN"
-        return quant.GemmX(res: true)
-    quant.GemmX(xh: true, res: kind == "O")
+        return quant.GemmX(
+            bm: bm,
+            hmma: wide,
+            wm: if wide then 2 else 1,
+            xh: true,
+            glu: true,
+            oh: true,
+        )
+    quant.GemmX(bm: bm, hmma: wide, xh: true, res: kind != "QKV")
 
 ## MLX 4-bit matrices of the model's file stacked into one on the device
 ## (rows one after another): its own pages where Metal can map a lone matrix
@@ -396,10 +423,11 @@ fn Q35Dev.prod(
                 sh[2],
                 sh[3],
             )]
-        g := q35_mx_shape(kind)
+        wide := self.wide and (nt - 1) % 64 >= 32
+        g := q35_mx_shape(kind, wide)
         rows := if g.glu then a.rows / 2 else a.rows
         return [quant.gemm_x_job_ex(
-            self.ps["x {kind}"],
+            self.ps["x {kind} {wide}"],
             g,
             a.m.w,
             a.m.sc,
@@ -578,6 +606,7 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job],
             js.extend(self.prod("O", l.mats[1], self.o2, self.x, self.x, true, sfmt, nt))
             tag(mut ns, js.len(), "gdn out")
         else
+            atg := if self.att > 0 then 32 * self.att else 256
             tag(mut ns, js.len(), "attn qkv")
             js.push(gpu.Job(
                 p: self.ps["q35_attn_prep"],
@@ -606,8 +635,8 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job],
                     self.maxn,
                     fbits(1.0 / self.hd.to_float().sqrt()),
                 ],
-                n: nt * self.nkv * 256,
-                tg: 256,
+                n: nt * self.nkv * atg,
+                tg: atg,
             ))
             tag(mut ns, js.len(), "q35_attn")
             js.extend(self.prod("O", l.mats[1], self.o2, self.x, self.x, true, sfmt, nt))
@@ -900,6 +929,80 @@ Q35_SIMD_MSL := """
         long zi = long(int(g) / nv) * long(zs) + long(zo) + long((int(g) % nv) * hv + int(t));
         float zv = z[zi];
         out[i] = Q35_XT(v * inv * w[t] * (zv / (1.0f + exp(-zv))));
+    }
+"""
+
+Q35_ATTN_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    // `q35_attn` in one walk of the caches, with its arguments (`sc` unused): a threadgroup of `Q35_ATT` SIMD groups a key head.
+    // SIMD group `sg` takes positions sg, sg + Q35_ATT, ..; a lane holds `Q35_HP` features of the query heads and of their sums.
+    // Each SIMD group keeps its largest score so far and rescales its sums when that grows, so no score is stored; the groups'
+    // sums then meet in threadgroup memory.
+    typedef vec<float, Q35_NQ> q35_v;
+    kernel void q35_attn_simd(device const float *q [[buffer(0)]], device const Q35_XT *kc [[buffer(1)]], device const Q35_XT *vc [[buffer(2)]],
+        device const float *gate [[buffer(3)]], device float *sc [[buffer(4)]], device Q35_XT *out [[buffer(5)]],
+        constant int &pos0 [[buffer(6)]], constant int &nh [[buffer(7)]], constant int &nkv [[buffer(8)]], constant int &hd [[buffer(9)]],
+        constant int &maxn [[buffer(10)]], constant int &scaleb [[buffer(11)]],
+        uint gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup q35_v to[Q35_ATT * 32];
+        threadgroup q35_v tm[Q35_ATT];
+        threadgroup q35_v ts[Q35_ATT];
+        int tt = int(gid) / nkv;
+        int kh = int(gid) % nkv;
+        int pos = pos0 + tt;
+        long w = long(nkv * hd);
+        float scale = as_type<float>(scaleb);
+        long at = (long(tt) * long(nh) + long(kh * Q35_NQ)) * long(hd);
+        device const float *gh = gate + at;
+        device Q35_XT *oh = out + at;
+        q35_v qv[Q35_HP];
+        q35_v o[Q35_HP];
+        for (int r = 0; r < Q35_HP; r++) \{
+            for (int e = 0; e < Q35_NQ; e++) qv[r][e] = q[at + long(e * hd + int(lane) + 32 * r)] * scale;
+            o[r] = q35_v(0.0f);
+        }
+        q35_v m = q35_v(-1e30f);
+        q35_v sum = q35_v(0.0f);
+        device const Q35_XT *k = kc + long(sg) * w + long(kh * hd + int(lane));
+        device const Q35_XT *v = vc + long(sg) * w + long(kh * hd + int(lane));
+        for (int p = int(sg); p <= pos; p += Q35_ATT) \{
+            q35_v d = q35_v(0.0f);
+            for (int r = 0; r < Q35_HP; r++) d += qv[r] * float(k[32 * r]);
+            d = simd_sum(d);
+            q35_v nm = max(m, d);
+            q35_v f = exp(m - nm);
+            q35_v x = exp(d - nm);
+            m = nm;
+            sum = sum * f + x;
+            for (int r = 0; r < Q35_HP; r++) o[r] = o[r] * f + x * float(v[32 * r]);
+            k += long(Q35_ATT) * w;
+            v += long(Q35_ATT) * w;
+        }
+        if (lane == 0) \{ tm[sg] = m; ts[sg] = sum; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        q35_v top = tm[0];
+        for (int i = 1; i < Q35_ATT; i++) top = max(top, tm[i]);
+        q35_v all = q35_v(0.0f);
+        for (int i = 0; i < Q35_ATT; i++) all += ts[i] * exp(tm[i] - top);
+        q35_v fac = q35_v(0.0f);
+        if (lane < Q35_ATT) fac = exp(tm[lane] - top) / all;
+        for (int r = 0; r < Q35_HP; r++) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            to[sg * 32 + lane] = o[r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = int(sg); j < 32; j += Q35_ATT) \{
+                q35_v a = q35_v(0.0f);
+                if (lane < Q35_ATT) a = to[int(lane) * 32 + j] * fac;
+                a = simd_sum(a);
+                if (lane == 0)
+                    for (int e = 0; e < Q35_NQ; e++) \{
+                        int c = e * hd + j + 32 * r;
+                        oh[c] = Q35_XT(a[e] / (1.0f + exp(-gh[c])));
+                    }
+            }
+        }
     }
 """
 
