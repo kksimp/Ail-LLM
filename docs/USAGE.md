@@ -2232,7 +2232,7 @@ Models are picked from `--models` by each file's `general.architecture`, as aces
 | `--vae-chunk N`, `--vae-overlap N` | the VAE's tiles in latent frames (1024, 64) |
 | `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`) |
 | `--dump DIR` | acestep.cpp's dumps: `noise.bin`, `context.bin`, `enc_hidden.bin`, `dit_output.bin` |
-| `--exact` | the text side in single precision (the DiT stays on 8-bit activations, as acestep.cpp) |
+| `--act f32\|8` | the text side's products (encoders, detokenizer): `f32`, the default, in single precision, near what acestep.cpp's Metal build does; `8` rounds their inputs to 8 bits as its CPU build does. The DiT is not changed by it: 8-bit activations on the CPU, single precision on the GPU. `--exact`, the old name of `f32`, is still accepted |
 
 `--no-fa`, `--no-batch-cfg`, `--clamp-fp16` and `--adapters` are accepted and ignored. Not
 yet: MP3 output (`output_format` must be `wav16`, `wav24` or `wav32`), adapters, solvers
@@ -2252,6 +2252,18 @@ by 4.4 dB (diffusion amplifies rounding). Speed, 4 threads, turbo, 8 steps, 150 
 | 3 min: total | 572 s | 960 s | 976 s |
 | 3 min: DiT, VAE decode | 362 s, 200 s | 517 s, 423 s | 495 s, 463 s |
 | 3 min: peak RSS | 2.80 GB | 3.26 GB | 3.26 GB |
+
+That table is from `--act 8`, the default until 2026-12-22. On the Mac (M2, `--device MTL0`, turbo,
+8 steps, one run each, 2026-12-22) the two modes against acestep.cpp's Metal build, SNR of its dumps:
+
+| song | mode | text encoder, both encoders, context | whole song | `enc_hidden` | `context` | `dit_output` |
+|---|---|---|---|---|---|---|
+| 30 s | `--act 8` | 1.46 s, 2.79 s, 0.80 s | 25.5 s | 30.4 dB | 56.4 dB | 17.7 dB |
+| 30 s | `--act f32` | 1.53 s, 2.74 s, 0.87 s | 25.5 s | 59.1 dB | 94.1 dB | 39.3 dB |
+| 3 min | `--act 8` | 1.34 s, 2.74 s, 2.64 s | 90.9 s | 30.4 dB | 56.7 dB | 15.3 dB |
+| 3 min | `--act f32` | 1.46 s, 2.79 s, 3.34 s | 91.6 s | 59.2 dB | 94.2 dB | 32.2 dB |
+
+`dit_output` is the song's latents before the VAE; the WAV files were not compared.
 
 The peak is the DiT stage: its mapped 2.5 GB file plus the activations of one block (its MLP
 in chunks of 512 tokens). The text side runs in a call of its own, so its models and
