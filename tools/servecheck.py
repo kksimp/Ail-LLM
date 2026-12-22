@@ -7,6 +7,8 @@ Three clients send prompts that share beginnings of 1 token and more, some
 leave before their answer, and every greedy answer has to equal the one-shot
 run of the same prompt. Then 60 completions and 60 chats may not add memory
 mappings (`fs.map` never releases one, and Linux allows 65,530): Linux only.
+Then token ids the model doesn't have, and a prompt far past its context, have
+to be refused at once.
 Takes about a minute with a 0.5B model. Exits 1 at the first kind of failure.
 """
 import http.client
@@ -113,20 +115,34 @@ def check_mappings(s):
     return bad
 
 
+def check_refusals(s):
+    bad = []
+    for name, ids in (("a token past the vocabulary", [1, 99999999]), ("a negative token", [1, -1]),
+                      ("two million tokens", [1] * 2000000)):
+        t = time.time()
+        try:
+            got = s.post({"ids": ids, "max_tokens": 2})
+        except (OSError, http.client.HTTPException) as e:
+            return bad + [f"{name}: the server gave no answer, {e!r}"]
+        if got[0] != 400 or time.time() - t > 20:
+            bad.append(f"{name}: status {got[0]} after {time.time() - t:.1f} s")
+    return bad
+
+
 def main():
     cases = prompts()
     want = [one_shot(p, n) for p, n in cases]
     s = Server()
     try:
         bad = check_answers(s, cases, want)
-        bad = bad or check_mappings(s)
+        bad = bad or check_mappings(s) or check_refusals(s)
         if s.p.poll() is not None:
             bad.append(f"the server stopped, code {s.p.returncode}")
     finally:
         s.p.kill()
     for b in bad:
         print("FAIL", b)
-    print("servecheck:", "failed" if bad else "all answers equal the one-shot runs, no mappings left behind")
+    print("servecheck:", "failed" if bad else "all answers equal the one-shot runs, no mappings left behind, bad requests refused")
     sys.exit(1 if bad else 0)
 
 
