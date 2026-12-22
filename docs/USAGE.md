@@ -2361,30 +2361,46 @@ compiler vectorizes. About a third of the CPU time is the product kernel itself;
 
 With `--gpu` (`src/media/demucs_gpu.ail`) every layer runs on the device; the STFT, its
 inverse and the input normalizations stay on the CPU. A segment is always 7.8 s, so the
-whole forward pass is built once at load as one list of 633 jobs over fixed buffers, and each
+whole forward pass is built once at load as one list of jobs over fixed buffers, and each
 segment writes its two inputs, runs that list in one submission and reads its two outputs.
-Every product is one kernel, `dmg_conv`: a 64 x 64 tile of keys by heads (std.gpu.conv's
-windowed product, with a 2-D key), so the strided, dilated and 3x3 convolutions read their
-taps with zero padding straight from channels-last activations, the transposed convolutions
-are products over two input steps whose heads are the four output phases, and attention is
-two products a head (scores, then the values transposed) around a softmax. The norms, GLU,
-the residual branches' norm + GLU + scale, layer norm and the adds are plain kernels. f32
-throughout, the weights the file's halves widened. Values that die inside a layer share
-buffers by role: 647 MB of activations and 170 MB of weights. A segment that fails on the
-device runs on the CPU.
+The inputs and outputs are there twice: while the device runs a segment, the CPU makes the
+next one's input, puts it in line and turns the one before's output into samples (one
+complex FFT for both channels, the spectrograms turned frame by frame on the device).
 
-Against the CPU path on Mesa's lavapipe (a CPU Vulkan driver, `AIL_GPU=vulkan`), 10 s of a
-song (two segments): every stem within 1.2e-6 (SNR 111-125 dB; a near-silent stem 79 dB at
-7.7e-8). lavapipe takes 33 s a segment on 4 cores (the CPU path 3.9 s). On an M2 (2026-12-22,
-one run each) a 3 min clip takes 34.8 s with `--gpu` and 77.0 s without, and no 16-bit sample differs by more than one step.
+On Metal every product with weights is `dmg_mm` (`src/media/demucs_gpu_simd.ail`): 8 x 8
+SIMD-group fragments over a tile of 64 keys by 64, 32 or 16 heads, the shape of MLX's
+`BlockMMA`, with a 2-D key, so the strided, dilated and 3x3 convolutions read their taps with
+zero padding straight from channels-last activations and the transposed convolutions are
+products over two input steps whose heads are the four output phases. Attention is `dmg_fl`,
+MLX's block walk with an online softmax, so no scores are stored. A device without SIMD-group
+matrices (Vulkan) runs one plain kernel for both, `dmg_conv`, with a softmax between
+attention's two products. The norms, GLU, the residual branches' norm + GLU + scale, layer
+norm and the adds are plain kernels, four numbers a thread where the channels allow. The
+weights are the file's halves, activations f32; values that die inside a layer share buffers
+by role. A segment that fails on the device runs on the CPU.
 
-`DM_GPU_TIME=1` prints a line a segment on standard error: the STFT, the waveform input,
-writing the inputs, the run and the device's own time in it (Metal only), reading the outputs and the inverse
-STFT, in microseconds. `DM_GPU_TIME=2` also submits each kind of job on its own and prints the
-device time of each kind and product shape; the split itself costs time, so read shares from it, not the total.
+- `AIL_DEMUCS_GPU` takes words, to compare: `plain` (the kernels without SIMD groups), `half`
+  (the products' keys rounded to halves in the tile), `nopf` (no loads ahead of a step),
+  `ftr2`, `fbk16`, `fbk64` (attention's rows a SIMD group and positions a block).
+- `DM_PROF=1` prints each segment's times (input, device, wait, output), `DM_PROF=kernels`
+  also the device time of one segment by kernel, each job run alone.
+- `tools/media/demucs_gpu_sim.sh` runs the two Metal kernels as C++ against a
+  double-precision reference on any host, for every shape of product the network has.
+
+Against the CPU path on Mesa's lavapipe (a CPU Vulkan driver, `AIL_GPU=vulkan`: the plain
+kernels), 10 s of a song (two segments): every stem within 1.1e-6 (SNR 120-130 dB; a
+near-silent stem 79 dB at 7.3e-8). On an M2 (2026-12-22, quiet, two runs) a 3 min clip takes
+11.5 s with `--gpu`, against 33.5 s before these Metal kernels and the overlap and 62 s on
+the CPU; no 16-bit sample differs from the CPU's by more than one step.
+
+`DM_GPU_TIME=1` prints a line a segment on standard error: the STFT with its write, the waveform
+input, its write, the wait for the device and the device's own time (Metal only), reading the
+outputs and the inverse STFT, in microseconds. The CPU works while the device runs, so the wait can
+be the shorter. `DM_GPU_TIME=2` also runs each segment's jobs one kind at a time first and prints the
+device time of each kind and product shape: read shares from it, not the total.
 
 The CPU's products read an `f32` copy of the weights in panels (`dm_panel`, about 250 MB). It is
-built only when the CPU runs the network: without `--gpu`, or for a segment the GPU failed.
+built only when the CPU runs the network: without `--gpu`, or at the first segment the GPU failed.
 
 ## Dereverberation (`dereverb`)
 
@@ -2980,6 +2996,7 @@ src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and s
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
 src/media/torchfile.ail `ail-llm pt2st`: PyTorch checkpoints (zip or legacy form) read in AIL, written as safetensors
 src/media/demucs_gpu.ail `demucs --gpu`: the splitter's network on the GPU, one list of jobs a segment
+src/media/demucs_gpu_simd.ail its Metal kernels: products and attention over SIMD groups (`tools/media/demucs_gpu_sim.sh` checks them)
 src/llm/media.ail      products for the media models: GGUF weights by name, 8-bit token-batched matmuls
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
