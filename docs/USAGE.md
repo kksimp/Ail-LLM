@@ -3046,6 +3046,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `esrgan-gpu` | `esrgan --gpu` |
 | `esrgan-stored` | `esrgan --stored` |
 | `fa-serve-gpu` | `fa-serve --gpu` |
+| `q35-greedy` | `--gpu-token q35` answers a greedy request (`--temp 0`, the default) in `--chat` and `serve`. Earlier builds answer token 0 (`!!!!`) every time; sampled requests (`--temp` above 0) and `ail-llm q35` were right |
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `whisper-gpu` | `whisper --gpu`: the audio encoder on the GPU |
 
