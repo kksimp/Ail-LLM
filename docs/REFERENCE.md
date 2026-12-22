@@ -388,6 +388,25 @@ its DiT (47.0 s): swap had grown by 661 MB, past the 512 MB limit. Peak memory f
 and 33.8 dB (180 s). With the attention and norms of #574 and the loops of
 [kksimp/ail#2984](https://github.com/kksimp/ail/pull/2984), not pinned yet, the 198-token prompt took 1,078 ms.
 
+## Speech recognition (RTX 3070, 2026-12-22)
+
+Kaleb's desktop PC (Ryzen 9 5900X, driver 621.47, native Windows), idle at the start. ail-llm 8f354317: main 1724e014 with
+opt-in number formats, timed here at main's defaults. openai-whisper 20250625, torch 2.16.0 with CUDA 13.2, half
+precision. No fallback. ail-llm's rows are the first of three runs. Seconds.
+
+| clip | engine | whole command | loading | transcribing | encoder | decoder |
+|---|---|---|---|---|---|---|
+| 60 s of speech | ail-llm CUDA | 9.80 | 0.82 | 8.73 | 6.66 | 1.79 |
+| 60 s of speech | ail-llm Vulkan | 9.36 | 0.93 | 8.12 | 6.03 | 1.82 |
+| 90 s song | ail-llm CUDA | 12.31 | 0.83 | 11.23 | 8.89 | 2.06 |
+| 90 s song | ail-llm Vulkan | 11.66 | 0.93 | 10.42 | 8.02 | 2.09 |
+
+ail-llm on the CPU: 16.09 s (speech) and 20.22 s (song, encoder 17.56), one run each. openai-whisper: 13.28 and 13.78 s, 8.2 s of
+each loading. Its first transcription then took 4.48 and 4.99 s; in a
+process that had already transcribed, with its fallback on, 2.30 and 2.33 s (speech) and 2.81 s twice (song, encoder
+1.04 s). ail-llm's words and word times on the GPU are its CPU path's. Against openai-whisper the words of the speech are
+the same, and 113 of the song's 116.
+
 ## Cloud box (4-core x86, noisy by about 10%)
 
 | | reference | current | change |
