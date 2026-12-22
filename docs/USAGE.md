@@ -2775,11 +2775,15 @@ largest ctc difference.
 `--gpu` ([src/media/w2v_gpu.ail](../src/media/w2v_gpu.ail)) runs the whole model on the system's GPU
 through `std.gpu` (Metal, Vulkan or CUDA), from the 16 kHz samples to the letters' scores; the softmax and
 the alignment stay on the CPU. The first convolution's output is made in parts and never held whole, since
-its norm is over the window. The weights are the file's own pages on Metal where a matrix starts on 16
-bytes, a copy elsewhere, and the CPU's panels are not made. Sums are single precision in the GPU's order. A
-window the GPU fails runs on the CPU, with a line on standard error. `AIL_W2V_GPU_ATT=flash` takes Metal's
-flash attention (keys and values in half precision) in place of the single-precision one. On Metal the
-products run in tiles of 64 x 64; `AIL_GPU_CONV_TILE=128` takes `std.gpu.conv`'s default of 128 x 128.
+its norm is over the window. On Metal the products, the convolutions but the first, and the attention run on
+the SIMD-group kernels of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gpu_simd.ail), with the weights in
+half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
+device, with `AIL_W2V_GPU=plain`, or where those kernels do not compile, `std.gpu`'s plain ones run with the
+file's own singles. The CPU's panels are not made. A window the GPU fails runs on the CPU, with a line on
+standard error. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
+window's time goes. For the SIMD-group kernels `AIL_W2V_GPU` also takes the words `half` (activations in half
+precision), `nopf`, `ftr2`, `fbk16` and `fbk64`; for the plain ones `AIL_GPU_CONV_TILE=128` takes
+`std.gpu.conv`'s default tiles of 128 x 128 in place of 64 x 64.
 
 ## The music VAE (`ace vae`)
 
