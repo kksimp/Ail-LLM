@@ -2491,7 +2491,14 @@ product at once, and runs each layer as three rounds of tasks over chunks of fra
 norm, query-key-value product, turns and key blocks of a chunk; its attention over every
 block of its half; then its output product, norm and feed-forward network. The tasks carry
 plain structs of weights (`SvLayer`, `SvEnds`), not the model, so they scale with the threads.
-Same numbers as before (30 steps 130 dB); 3 steps on 4 cloud cores 18.5 s against 23.3 s.
+3 steps on 4 cloud cores took 18.5 s against 23.3 s before, 30 steps 130 dB.
+
+The estimator's weights are packed once at load in panels of sixteen rows and its products
+run on AIL's register-blocked `mm32_panels` (`src/media/seedvc_pan.ail`); the feed-forward
+network's two input products share one pack of the tokens. The file's own pages are let go
+after packing. On a Ryzen 9 5900X (WSL2, 12 threads, 2026-12-20, separate packs) 30 steps
+took 65.2-65.7 s, PyTorch 69.0 s; the first velocity was at 120 dB and the mels at 125 dB
+against PyTorch's.
 
 The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
 Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
