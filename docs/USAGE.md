@@ -1207,7 +1207,11 @@ tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (
 CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```
 
-The file is mapped, and its pages come in as the first prompt touches them. On Linux, a file on a
+The file is mapped, and its pages come in as the first prompt touches them. On Linux and Windows a file
+that is not in memory yet is also read from start to end, by a task beside the load and the prompt, up to
+three quarters of the free memory (Windows: 80% of the memory), so a first prompt waits less for the disk
+(issue 347): not with a GPU option, nor on macOS, where the system reads the whole file when asked.
+`AIL_LLM_AHEAD=0` never does it, `1` always; `AIL_LLM_AHEAD_LOG=1` prints how long it took. On Linux, a file on a
 network or host-shared mount (9P, which includes a Windows drive such as `/mnt/e` under WSL2, NFS, SMB,
 sshfs, rclone) is read into memory at load instead, with a line on stderr saying so: there each page
 of a mapping is a round trip of its own and is not kept between runs, which made prompts 2 to 3
