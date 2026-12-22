@@ -491,18 +491,28 @@ acestep.cpp runs one graph a code.
 
 `--gpu-token q35` runs such a directory's whole token on the GPU through ail-llm's own plan
 (`src/llm/gq35.ail`; also `./run.sh q35 MODEL_DIR PROMPT [N]` and `./run.sh q35bench`): one
-command buffer a token, the 4-bit products by std.gpu.quant's `gemv_u4f` and, for prompt
-passes of up to `AIL_LLM_Q35_PASS` (64) tokens, `gemm_u4f` where the device has SIMD groups,
+command buffer a token. Where the device has 32-lane SIMD groups the 4-bit products are
+std.gpu.quant's stream form (`gemv_s`) for one token and its MLX-shaped tiles (`gemm_mx`) for
+prompt passes of up to `AIL_LLM_Q35_PASS` (64) tokens, with the activations, the recurrent
+states and the attention caches in half precision (`AIL_LLM_Q35_HALF=0`: single precision,
+by `gemv_u4f` and `gemm_u4f`),
 else a threadgroup product (`AIL_LLM_Q35_GEMV=tg` forces it). Its numbers are not the CPU's
 bits; the greedy tokens were the CPU's and mlx-lm's on the checked prompts (lavapipe,
 2026-12-19). The recurrent state cannot go back, so a request reuses the device's positions
 only when it extends the last one.
 In greedy runs the device picks the next token's embedding row itself, so each step is
 committed while the one before it runs (`AIL_LLM_Q35_PIPE=0`: one at a time, as `chat` does).
-`AIL_LLM_Q35_GEMV_SHAPE=RPS,NSG,UNROLL` (default 2,4,1) sets the one-token product's rows a
-SIMD group, SIMD groups a threadgroup and chunks in flight. `AIL_LLM_Q35_TIME=1` prints the
-host's time a step. On an M2 a 4B model of this kind decodes 27.8 tokens a second this way,
-25.7 before, 32.5 to 33.3 in mlx-lm, with the same 256 greedy tokens (2026-12-21).
+`AIL_LLM_Q35_STREAM="GU=8,4,4,1 HEAD=8,4,4,4"` sets `gemv_s`'s shape for some kinds of product
+(QKV, O, GU, DOWN, HEAD: bytes a load, rows a SIMD group, SIMD groups a threadgroup, SIMD
+groups splitting a row), and `AIL_LLM_Q35_SWEEP=1` with `ail-llm q35` times a list of shapes
+of both kernels on the model's own matrices instead of generating.
+`AIL_LLM_Q35_GEMV_SHAPE=RPS,NSG,UNROLL` (default 2,4,1) sets the shape of `gemv_u4f` (rows a
+SIMD group, SIMD groups a threadgroup, chunks in flight). `AIL_LLM_Q35_TIME=1` prints the
+host's time a step. On Metal the norms sum by SIMD group (`AIL_LLM_Q35_SUMS=tree`: threadgroup
+trees) and a SIMD group moves four state rows on (`AIL_LLM_Q35_GDN_ROWS=1|2|4|8`).
+`AIL_LLM_Q35_SKIP=NAMES` leaves kernels out, by the names `AIL_LLM_Q35_PROF` prints: for timing
+only, the tokens are then wrong. On an M2 a 4B model of this kind decoded 27.8 tokens a second in single
+precision, 25.7 before the overlap, 32.5 to 33.3 in mlx-lm, with the same 256 greedy tokens (2026-12-21).
 
 `./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
