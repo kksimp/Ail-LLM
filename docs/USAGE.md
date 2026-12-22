@@ -2428,7 +2428,8 @@ by role. A segment that fails on the device runs on the CPU.
 - `AIL_DEMUCS_GPU` takes words, to compare: `plain` (the kernels without SIMD groups), `half`
   (the products' keys rounded to halves in the tile), `nopf` (no loads ahead of a step),
   `ftr2`, `fbk16`, `fbk64` (attention's rows a SIMD group and positions a block).
-- `DM_PROF=1` prints each segment's times (input, device, wait, output), `DM_PROF=kernels`
+- `DM_PROF=1` prints the load's parts, each segment's times (input, device, wait, output) and the
+  stems' writing, `DM_PROF=kernels`
   also the device time of one segment by kernel, each job run alone.
 - `tools/media/demucs_gpu_sim.sh` runs the two Metal kernels as C++ against a
   double-precision reference on any host, for every shape of product the network has.
