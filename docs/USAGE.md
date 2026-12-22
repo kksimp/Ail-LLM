@@ -1769,9 +1769,7 @@ as well, so the order they run in does not matter. The word times' pass runs the
 whose decoder fails on the GPU is decoded on the CPU, with a line on standard error.
 `AIL_LLM_WHISPER_GPU_DEC=0` keeps the decoder on the CPU, and that is the default where the
 half-precision products cannot run: the single-precision product works through 128 tokens however
-few there are (`=1` runs it anyway). `AIL_LLM_WHISPER_GPU_ENC=0` keeps the encoder on the CPU. On
-Metal a small job has the GPU read a number of each page of the weights while the kernels compile,
-so the first window need not wait for them (`AIL_LLM_WHISPER_GPU_WARM=0` leaves it out).
+few there are (`=1` runs it anyway). `AIL_LLM_WHISPER_GPU_ENC=0` keeps the encoder on the CPU.
 
 Greedy decoding takes one token a step through `decode_tok1`
 ([src/media/whisper_dec.ail](../src/media/whisper_dec.ail)): each decoder layer's matrices,

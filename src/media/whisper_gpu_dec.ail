@@ -36,7 +36,7 @@ pub struct WhGpuDec
     blocks List[WhdBlock]
     ln gpu.Buffer
     emb WhgLin
-    ## Attention over f32 and over half-precision keys and values; the scores of one head; a token's probability; rows copied.
+    ## Attention over f32 keys and values, and over half-precision ones where there is no flash attention; the scores of one head; a token's probability; rows copied.
     at gpu.Pipeline
     ah gpu.Pipeline
     sc gpu.Pipeline
@@ -82,9 +82,9 @@ fn whd_open(dev gpu.Device, m WhWModel, ws List[WhgLin]) WhGpuDec ! Fail
     ns := m.n_state
     na := m.n_audio_ctx
     cap := m.n_text_ctx
-    fl := dev.library("#define WHD_T float\n{WHD_MSL}") else e
+    fl := dev.library("#define WHD_HD {ns / m.n_head}\n#define WHD_T float\n#define WHD_T4 packed_float4\n#define WHD_V4 float4\n{WHD_MSL}") else e
         return whg_err(e)
-    hl := dev.library("#define WHD_T half\n{WHD_MSL}") else e
+    hl := dev.library("#define WHD_HD {ns / m.n_head}\n#define WHD_T half\n#define WHD_T4 packed_half4\n#define WHD_V4 half4\n{WHD_MSL}") else e
         return whg_err(e)
     fn pipe(l gpu.Library, name str) gpu.Pipeline ! Fail
         l.pipeline(dev, name) else e
@@ -103,10 +103,11 @@ fn whd_open(dev gpu.Device, m WhWModel, ws List[WhgLin]) WhGpuDec ! Fail
             ln3: whg_norm(dev, m, "{p}.mlp_ln")?, up: ws[i + 8], down: ws[i + 9]))
         kc.push(whg_buf(dev, WHD_ROWS * cap * ns)?)
         vc.push(whg_buf(dev, WHD_ROWS * cap * ns)?)
-        xk.push(whg_buf(dev, na * ns / 2)?)
-        xv.push(whg_buf(dev, na * ns / 2)?)
+        # The flash attention reads 8 positions at a time.
+        xk.push(whg_buf(dev, (na + 7) / 8 * 8 * ns / 2)?)
+        xv.push(whg_buf(dev, (na + 7) / 8 * 8 * ns / 2)?)
         xf.push(whg_buf(dev, na * ns)?)
-    if blocks.is_empty() or ns % 64 != 0 or ns / m.n_head > 128
+    if blocks.is_empty() or ns % 64 != 0 or ns / m.n_head > 128 or ns / m.n_head % 4 != 0
         return Fail(msg: "whisper --gpu: unsupported decoder")
     WhGpuDec(
         blocks: blocks,
@@ -156,7 +157,7 @@ fn whd_bits(x float) int
 fn WhGpu.d_attn(self, p gpu.Pipeline, k gpu.Buffer, v gpu.Buffer, n int, kb int, nk int, inc int) gpu.Job
     d := self.dec[0]
     hd := self.ns / self.nh
-    gpu.Job(p: p, bufs: [d.q, k, v, d.att], consts: [self.nh, hd, kb, nk, inc, whd_bits(1.0 / hd.to_float().sqrt())],
+    gpu.Job(p: p, bufs: [d.q, k, v, d.att], consts: [self.nh, kb, nk, inc, whd_bits(1.0 / hd.to_float().sqrt())],
         n: n * self.nh * 32, tg: 32)
 
 ## The jobs that make the window's cross keys and values from the encoder's output in `self.n`.
@@ -195,7 +196,8 @@ fn WhGpu.d_blocks(self, n int, n0 int, side bool, heads List[(int, int)], nf int
             if heads[a].0 == l
                 js.push(gpu.Job(p: d.sc, bufs: [d.q, d.xf[l], d.qk],
                     consts: [ns, hd, heads[a].1 * hd, nf, whd_bits(1.0 / hd.to_float().sqrt()), a * n * nf], n: n * nf))
-        js.push(self.d_attn(d.ah, d.xk[l], d.xv[l], n, 0, self.nt, 0))
+        js.push(if self.flash.is_empty() then self.d_attn(d.ah, d.xk[l], d.xv[l], n, 0, self.nt, 0)
+            else self.flash_job(d.q, d.xk[l], d.xv[l], d.att, n))
         js.push(self.rows(b.xo, d.att, 0, n, d.x, 1, 0, n, true))
         js.push(self.dk.ln_mod(d.x, b.ln3, d.n, ns, 0.00001, 0, ns, n, [0, 0, 0]))
         if self.hp.is_empty()
@@ -239,7 +241,9 @@ fn whd_step(m WhWModel, g WhGpu, toks List[int], n0 int) List[List[float]] ! Fai
     whd_embed(m, g, toks, n0, 0)
     mut js := g.d_blocks(n, n0, true, List[(int, int)](), 0)
     js.push(g.rows(d.emb, d.n, 0, n, d.lg, 1, 0, n, false))
-    g.dev.run_all(js) else e
+    # AIL_LLM_WHISPER_PROF=2 with AIL_GPU_CHUNK_TIMING=1: each job's time.
+    chunks := if (env.get("AIL_LLM_WHISPER_PROF") else "") == "2" then [[j] for j in js] else [js]
+    g.dev.run_chunks(chunks) else e
         return whg_err(e)
     lg := d.lg.read_f32(n * d.nv)
     if n == 1
@@ -266,6 +270,7 @@ pub fn wh_gpu_decode(m WhWModel, g WhGpu, v WhVocab, initial List[int], sot_inde
     lg0 := if sot_index + 1 < n0 then whd_prompt(m, g, initial[sot_index + 1..], sot_index + 1)? else first
     if nr > 1
         whd_share(g, n0, nr)?
+    prompt_ms := time.since_ms(t0)
     mut rows := [WhRow(toks: initial, sum_lp: 0.0, rng: j.1, temp: j.0, done: false) for j in jobs]
     mut lg := [lg0 for _r in 0..nr]
     mut res := List[WhDRes]()
@@ -291,7 +296,7 @@ pub fn wh_gpu_decode(m WhWModel, g WhGpu, v WhVocab, initial List[int], sot_inde
         while res.len() < nr
             res.push(wh_row_result(rows[res.len()], n0, no_speech, v))
     if (env.get("AIL_LLM_WHISPER_PROF") else "") != ""
-        io.eprint("whisper --gpu decoder ms: {nr} side by side, {steps} steps in {time.since_ms(t0)}, the device's {gpu_ns / 1000000}")
+        io.eprint("whisper --gpu decoder ms: {nr} side by side, {steps} steps in {time.since_ms(t0)}, the prompt of {n0} in {prompt_ms}, the steps' passes in {gpu_ns / 1000000}")
     res
 
 ## What the word times need of a pass over `toks`: the alignment heads' scores over the first `nf` frames, `[token][frame]`
@@ -324,56 +329,77 @@ WHD_MSL := """
     using namespace metal;
     #endif
 
+    #define WHD_N4 (WHD_HD / 4)
+    #define WHD_UNROLL _Pragma("clang loop unroll(full)")
+
     // The attention of query `t` (threadgroup `t * nh + h`: its head `h`) over the first `nk + t * inc` keys from row `t * kb`
-    // of `k` and `v`, rows of `nh * hd` numbers. Each of the 32 threads takes every 32nd key and keeps a softmax of its own
-    // (the largest score so far, the sum of the exponentials, the sums of the values); then they are joined.
+    // of `k` and `v`, rows of `nh * WHD_HD` numbers. Each of the 32 threads takes every 32nd key and keeps a softmax of its
+    // own (the largest score so far, the sum of the exponentials, the sums of the values); then they are joined. The loops over
+    // a head are unrolled in full: indexed by a variable, a thread's sums would live in memory (an M2 then took 1.4 ms for a
+    // query over 1,500 keys).
     kernel void whd_attn(device const float *q [[buffer(0)]], device const WHD_T *k [[buffer(1)]], device const WHD_T *v [[buffer(2)]],
-        device float *out [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &hd [[buffer(5)]], constant int &kb [[buffer(6)]],
-        constant int &nk [[buffer(7)]], constant int &inc [[buffer(8)]], constant int &scb [[buffer(9)]],
+        device float *out [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &kb [[buffer(5)]],
+        constant int &nk [[buffer(6)]], constant int &inc [[buffer(7)]], constant int &scb [[buffer(8)]],
         uint i [[thread_position_in_threadgroup]], uint tg [[threadgroup_position_in_grid]]) \{
         threadgroup float ms[32];
         threadgroup float ls[32];
-        threadgroup float os[32 * 128];
+        threadgroup float os[32 * WHD_HD];
         int t = int(tg) / nh;
         int h = int(tg) % nh;
         int n = nk + t * inc;
-        int c = nh * hd;
+        int c = nh * WHD_HD;
         float sc = as_type<float>(scb);
-        q += long(t) * long(c) + long(h * hd);
-        k += long(t) * long(kb) * long(c) + long(h * hd);
-        v += long(t) * long(kb) * long(c) + long(h * hd);
+        q += long(t) * long(c) + long(h * WHD_HD);
+        k += long(t) * long(kb) * long(c) + long(h * WHD_HD);
+        v += long(t) * long(kb) * long(c) + long(h * WHD_HD);
         float m = -1e30f;
         float l = 0.0f;
-        float o[128];
-        for (int j = 0; j < hd; j++) o[j] = 0.0f;
+        float4 qv[WHD_N4];
+        float4 o[WHD_N4];
+        WHD_UNROLL
+        for (int j = 0; j < WHD_N4; j++) \{
+            float4 a = *(device const packed_float4 *)(q + 4 * j);
+            qv[j] = a * sc;
+            o[j] = float4(0.0f);
+        }
         for (int p = int(i); p < n; p += 32) \{
             device const WHD_T *kp = k + long(p) * long(c);
             device const WHD_T *vp = v + long(p) * long(c);
             float s = 0.0f;
-            for (int j = 0; j < hd; j++) s += q[j] * float(kp[j]);
-            s *= sc;
-            if (s > m) \{
-                float f = exp(m - s);
-                l *= f;
-                for (int j = 0; j < hd; j++) o[j] *= f;
-                m = s;
+            WHD_UNROLL
+            for (int j = 0; j < WHD_N4; j++) \{
+                WHD_V4 a = *(device const WHD_T4 *)(kp + 4 * j);
+                s += dot(qv[j], float4(a));
             }
-            float w = exp(s - m);
-            l += w;
-            for (int j = 0; j < hd; j++) o[j] += w * float(vp[j]);
+            float top = max(m, s);
+            float f = exp(m - top);
+            float w = exp(s - top);
+            m = top;
+            l = l * f + w;
+            WHD_UNROLL
+            for (int j = 0; j < WHD_N4; j++) \{
+                WHD_V4 a = *(device const WHD_T4 *)(vp + 4 * j);
+                o[j] = o[j] * f + w * float4(a);
+            }
         }
         ms[i] = m;
         ls[i] = l;
-        for (int j = 0; j < hd; j++) os[int(i) * 128 + j] = o[j];
+        WHD_UNROLL
+        for (int j = 0; j < WHD_N4; j++) \{
+            os[int(i) * WHD_HD + 4 * j] = o[j].x;
+            os[int(i) * WHD_HD + 4 * j + 1] = o[j].y;
+            os[int(i) * WHD_HD + 4 * j + 2] = o[j].z;
+            os[int(i) * WHD_HD + 4 * j + 3] = o[j].w;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float mx = ms[0];
         for (int a = 1; a < 32; a++) mx = max(mx, ms[a]);
         float tot = 0.0f;
         for (int a = 0; a < 32; a++) tot += ls[a] * exp(ms[a] - mx);
-        out += long(t) * long(c) + long(h * hd);
-        for (int j = int(i); j < hd; j += 32) \{
+        out += long(t) * long(c) + long(h * WHD_HD);
+        for (int j = int(i); j < WHD_HD; j += 32) \{
             float r = 0.0f;
-            for (int a = 0; a < 32; a++) r += os[a * 128 + j] * exp(ms[a] - mx);
+            for (int a = 0; a < 32; a++) r += os[a * WHD_HD + j] * exp(ms[a] - mx);
             out[j] = r / tot;
         }
     }

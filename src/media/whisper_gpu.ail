@@ -48,11 +48,6 @@ struct WhgHalf
     up dense.Product
     cv conv.Conv2
 
-## The job that brings the file's weights into the device's reach (`whg_warm`) while the CPU compiles; empty: none is
-## running.
-struct WhgWarm
-    p List[gpu.Prepared]
-
 ## The encoder on the device with the buffers of one window.
 pub struct WhGpu
     dev gpu.Device
@@ -87,7 +82,6 @@ pub struct WhGpu
     ns int
     nh int
     nm int
-    warm ref WhgWarm
     ## The decoder (whisper_gpu_dec.ail); empty: the CPU's.
     dec List[WhGpuDec] = List[WhGpuDec]()
 
@@ -158,29 +152,6 @@ fn whg_file(dev gpu.Device, m WhWModel, names List[str]) List[WhgLin] ! Fail
         out.push(WhgLin(w: w, wat: (t.off - lo) / 2, b: whg_vec(dev, b)?, rows: t.rows, cols: t.cols, has_b: b.len() > 0))
     out
 
-## Has the device read a number of each page of `w`, the mapped weights, without waiting: the first window's first product
-## otherwise waits for all of them (`WhGpu.warmed`). Metal only: elsewhere the weights are a copy.
-fn whg_warm(dev gpu.Device, w gpu.Buffer) ref WhgWarm
-    none_ := ref WhgWarm(p: List[gpu.Prepared]())
-    if dev.spirv() or (env.get("AIL_LLM_WHISPER_GPU_WARM") else "") == "0"
-        return none_
-    p := dev.pipeline(WHG_WARM_MSL, "whg_warm") else return none_
-    mark := dev.buffer(16) else return none_
-    j := gpu.Job(p: p, bufs: [w, mark], consts: [w.size() / 4], n: w.size() / 16384 + 1)
-    r := dev.submit_chunks([[j]], 0) else return none_
-    ref WhgWarm(p: [r])
-
-## Waits for `whg_warm`'s job, once.
-fn WhGpu.warmed(self)
-    if self.warm.p.is_empty()
-        return
-    t0 := time.mono_ns()
-    r := self.warm.p[0]
-    self.warm.p = List[gpu.Prepared]()
-    self.dev.wait_prepared(r, 0) else return
-    if (env.get("AIL_LLM_WHISPER_PROF") else "") != ""
-        io.eprint("whisper --gpu: waited {time.since_ms(t0)} ms for the weights")
-
 ## The products over half-precision weights.
 fn whg_half(dev gpu.Device, half bool) WhgHalf ! Fail
     p := dense.open(dev, dense.Kind(half: half)) else e
@@ -233,10 +204,8 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
     if with_dec
         names.extend(whd_names(m))
     mut ws := List[WhgLin]()
-    mut warm := ref WhgWarm(p: List[gpu.Prepared]())
     if half
         ws = whg_file(dev, m, names)?
-        warm = whg_warm(dev, ws[0].w)
     cv := conv.open(dev) else e
         return whg_err(e)
     dk := dit.open(dev) else e
@@ -305,7 +274,6 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
         ns: ns,
         nh: m.n_head,
         nm: m.n_mels,
-        warm: warm,
         dec: dec,
     )
     if (env.get("AIL_LLM_WHISPER_PROF") else "") != ""
@@ -349,25 +317,30 @@ fn WhGpu.attention(self) List[gpu.Job]
     sc := 1.0 / hd.to_float().sqrt()
     if self.flash.is_empty()
         return [self.dk.attn(self.qf, self.kf, self.vf, self.att, nt, nt, nh, 1, hd, sc, 0, ns, 0, ns, 0, ns, 0)]
-    f := quant.flash_mx_knob(nt)
-    plain := self.dev.spirv()
-    nsg := if plain then WHG_NSG else f.nsg
-    tgs := if plain then nh * (((nt + 7) / 8 + nsg - 1) / nsg) else quant.attn_flash_mx_tgs(f, nt, nh, 1, 1)
-    mut sb := List[u8]()
-    sb.push_f32_le(sc)
-    sbits := bytes.from_list(sb).i32_le(0)
-    # Every query at a position past the last key, in one part: nothing is masked (as flux_gpu.ail).
     [
         self.dk.half(self.kf, self.kh, ns, 0, ns, nt),
         self.dk.half(self.vf, self.vh, ns, 0, ns, nt),
-        gpu.Job(
-            p: self.flash[0],
-            bufs: [self.qf, self.kh, self.vh, self.att, self.zero],
-            consts: [nt - 1, nt, nh, 1, sbits, ns, 1, nt],
-            n: tgs * 32 * nsg,
-            tg: 32 * nsg,
-        ),
+        self.flash_job(self.qf, self.kh, self.vh, self.att, nt),
     ]
+
+## The flash attention of `n` queries over all `nt` half-precision keys, scores times `1 / sqrt(hd)`.
+fn WhGpu.flash_job(self, q gpu.Buffer, k gpu.Buffer, v gpu.Buffer, out gpu.Buffer, n int) gpu.Job
+    nt := self.nt
+    nh := self.nh
+    f := quant.flash_mx_knob(nt)
+    plain := self.dev.spirv()
+    nsg := if plain then WHG_NSG else f.nsg
+    tgs := if plain then nh * (((n + 7) / 8 + nsg - 1) / nsg) else quant.attn_flash_mx_tgs(f, n, nh, 1, 1)
+    mut sb := List[u8]()
+    sb.push_f32_le(1.0 / (self.ns / nh).to_float().sqrt())
+    # Every query at a position past the last key, in one part: nothing is masked (as flux_gpu.ail).
+    gpu.Job(
+        p: self.flash[0],
+        bufs: [q, k, v, out, self.zero],
+        consts: [nt - 1, n, nh, 1, bytes.from_list(sb).i32_le(0), self.ns, 1, nt],
+        n: tgs * 32 * nsg,
+        tg: 32 * nsg,
+    )
 
 fn WhGpu.block_jobs(self, b WhgBlock) List[gpu.Job]
     mut js := [
@@ -425,7 +398,6 @@ pub fn WhGpu.encodes(self) bool
 
 ## `wh_gpu_encode` with the output left on the device, and with the decoder there the window's cross keys and values made.
 pub fn wh_gpu_window(g WhGpu, mel List[float]) ! Fail
-    g.warmed()
     mut rows := [0.0 for _i in 0..g.nm]
     rows.extend(mel)
     g.mel.write_f32(rows)
@@ -440,7 +412,6 @@ pub fn wh_gpu_window(g WhGpu, mel List[float]) ! Fail
 
 ## A window whose encoder output `y` the CPU made, for the decoder on the device.
 pub fn wh_gpu_window_of(g WhGpu, y List[float]) ! Fail
-    g.warmed()
     g.n.write_f32(y)
     g.dev.run_all(g.cross_jobs()) else e
         return whg_err(e)
@@ -457,17 +428,6 @@ pub fn wh_gpu_report(y List[float], r List[float])
         mx = mx.max(e.abs())
     db := if d > 0.0 then "{10.0 * (s / d).ln() / 10.0.ln():.1} dB" else "equal"
     io.eprint("whisper --gpu check: against the CPU encoder {db}, largest difference {mx}")
-
-WHG_WARM_MSL := """
-    #include <metal_stdlib>
-    using namespace metal;
-    // Reads a number a page of `b`; the write, which never happens, keeps the reads.
-    kernel void whg_warm(device const uint *b [[buffer(0)]], device uint *mark [[buffer(1)]], constant int &n [[buffer(2)]],
-        uint i [[thread_position_in_grid]]) \{
-        long at = long(i) * 4096;
-        if (at < long(n) && b[at] == 0x9e3779b9u) mark[0] = i;
-    }
-"""
 
 WHG_MSL := """
     #ifdef __METAL_VERSION__
