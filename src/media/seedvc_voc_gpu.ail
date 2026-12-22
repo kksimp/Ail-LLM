@@ -1,0 +1,534 @@
+# The voice converter's vocoder on the GPU (`ail-llm seedvc ... --gpu`): the network of seedvc_voc.ail with every
+# layer on the device from the mels to the samples. Each convolution, the upsampling ones included, is one job of
+# std.gpu.conv's windowed product (std.gpu.66), which adds the bias and the residual as it writes. The activations are
+# anti-aliased (upsample twice, the Snake-beta, low-pass and keep every second sample), which that product's own snake is
+# not, so `sv_act_f32` below computes them.
+#
+# Layers are time-major rows of singles from element `SV_GPU_AT` of their buffer. Nothing writes before that element, so
+# the rows a convolution reads ahead of the first are zeros, and `sv_act_f32` and `sv_sum_f32` write zeros past the last,
+# so one set of buffers serves every stage and pieces of any length.
+use std.env
+use std.gpu
+use std.gpu.conv
+use std.io
+use std.task
+use std.time
+
+## Zero rows a convolution may read either side of its input: past the widest reach, 25 rows (11 taps, 5 apart).
+SV_GPU_PAD := 32
+
+## The element a layer's first row starts at: `SV_GPU_PAD` rows of the widest layer a convolution reads with its padding
+## (768 channels), and one row of the upsamplers' 1,536; its bytes are a multiple of the 256 a buffer offset must be.
+SV_GPU_AT := 24576
+
+## Weight rows read from the file at once, on every core.
+SV_GPU_ROWS := 64
+
+struct SvGpuConv
+    w gpu.Buffer
+    b gpu.Buffer
+    # Whether there is a bias (`b` is one zero otherwise).
+    bias bool
+    heads int
+    ci int
+    # Taps (2 for an upsampler: the two input rows an output phase reads).
+    kk int
+
+pub struct SvVocGpu
+    dev gpu.Device
+    cv conv.Conv
+    act gpu.Pipeline
+    sum gpu.Pipeline
+    mels int
+    pre SvGpuConv
+    ups List[SvGpuConv]
+    rates List[int]
+    chans List[int]
+    dils List[List[int]]
+    c1 List[List[SvGpuConv]]
+    c2 List[List[SvGpuConv]]
+    # An activation's numbers in one buffer: the two filters, `exp(alpha)`, `1 / (exp(beta) + 1e-9)`.
+    a1 List[List[gpu.Buffer]]
+    a2 List[List[gpu.Buffer]]
+    post_act gpu.Buffer
+    post SvGpuConv
+
+## The layers of one pass, each of `cap` rows of the vocoder's widest stage: the stage's input, a block's running
+## result, the sum of the blocks, an activation's result, a first convolution's.
+struct SvGpuBufs
+    x gpu.Buffer
+    r gpu.Buffer
+    acc gpu.Buffer
+    a gpu.Buffer
+    t gpu.Buffer
+
+fn sv_gpu_buf(dev gpu.Device, n int) gpu.Buffer ! Fail
+    dev.buffer(n * 4) else err
+        return Fail(msg: "GPU buffer of {n} numbers: {err.why}")
+
+fn sv_gpu_floats(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
+    b := sv_gpu_buf(dev, xs.len())?
+    b.write_f32(xs)
+    b
+
+## Rows `r0..r1` of `cols` numbers, number `(r, c)` at `at(r, c)` of the singles at `d[off..]`.
+fn sv_gpu_rows(d bytes, off int, r0 int, r1 int, cols int, at fn(int, int) int) bytes
+    mut out := List[u8]()
+    out.reserve((r1 - r0) * cols * 4)
+    for r in r0..r1
+        mut row := List[f32]()
+        row.reserve(cols)
+        for c in 0..cols
+            row.push(d.f32_le(off + 4 * at(r, c)).to_f32())
+        out.push_f32s_le(row)
+    bytes.from_list(out)
+
+## Tensor `name` as a device buffer of `rows` rows of `cols` numbers, a few rows a core in the host's memory at a time.
+fn sv_gpu_weights(
+    dev gpu.Device,
+    wt SvWeights,
+    name str,
+    rows int,
+    cols int,
+    at fn(int, int) int,
+) gpu.Buffer ! Fail
+    t := wt.w.get(name) else return Fail(msg: "no tensor {name}")
+    if t.nbytes != rows * cols * 4
+        return Fail(msg: "{name} is not {rows} x {cols} singles")
+    b := sv_gpu_buf(dev, rows * cols)?
+    np := (rows + SV_GPU_ROWS - 1) / SV_GPU_ROWS
+    step := (2 * task.threads()).max(4)
+    mut p := 0
+    while p < np
+        e := np.min(p + step)
+        parts := [
+            sv_gpu_rows(wt.d, t.off, i * SV_GPU_ROWS, rows.min((i + 1) * SV_GPU_ROWS), cols, at) par
+            for i in p..e
+        ]
+        for i in 0..parts.len()
+            b.put_range((p + i) * SV_GPU_ROWS * cols * 4, parts[i], 0, parts[i].len())
+        p = e
+    b
+
+fn sv_gpu_conv(dev gpu.Device, wt SvWeights, p str) SvGpuConv ! Fail
+    sh := wt.shape("{p}.weight")
+    if sh.len() != 3
+        return Fail(msg: "no convolution {p}")
+    ci := sh[1]
+    kk := sh[2]
+    w := sv_gpu_weights(
+        dev,
+        wt,
+        "{p}.weight",
+        sh[0],
+        ci * kk,
+        |r,
+        c | r * ci * kk + (c % ci) * kk + c / ci,
+    )?
+    bias := wt.has("{p}.bias")
+    b := sv_gpu_floats(dev, if bias then wt.vec("{p}.bias") else [0.0])?
+    SvGpuConv(w: w, b: b, bias: bias, heads: sh[0], ci: ci, kk: kk)
+
+## An upsampler `[in][out][2u]` of stride `u` and padding `u / 2` as one product: output phase `r` of input row `q` is
+## head `r * out + o` over rows `q - 1` (tap `r + u`) and `q` (tap `r`).
+fn sv_gpu_up(dev gpu.Device, wt SvWeights, p str) SvGpuConv ! Fail
+    sh := wt.shape("{p}.weight")
+    ci := sh[0]
+    co := sh[1]
+    k := sh[2]
+    u := k / 2
+    w := sv_gpu_weights(
+        dev,
+        wt,
+        "{p}.weight",
+        u * co,
+        2 * ci,
+        |r,
+        c | ((c % ci) * co + r % co) * k + r / co + (if c < ci then u else 0),
+    )?
+    one := wt.vec("{p}.bias")
+    mut b := List[float]()
+    for _r in 0..u
+        b.extend(one)
+    SvGpuConv(w: w, b: sv_gpu_floats(dev, b)?, bias: true, heads: u * co, ci: ci, kk: 2)
+
+fn sv_gpu_act(dev gpu.Device, wt SvWeights, p str) gpu.Buffer ! Fail
+    mut xs := wt.vec("{p}.upsample.filter")
+    xs.extend(wt.vec("{p}.downsample.lowpass.filter"))
+    ae := wt.vec("{p}.act.alpha")
+    if xs.len() != 24 or ae.len() % 4 != 0
+        return Fail(msg: "{p}: the GPU path takes 12-tap filters and channels in fours")
+    xs.extend(ae.map(|a| a.exp()))
+    xs.extend(wt.vec("{p}.act.beta").map(|b| 1.0 / (b.exp() + 0.000000001)))
+    sv_gpu_floats(dev, xs)
+
+## std.gpu.conv's kernels, with 64 x 64 tiles on Metal, where its 128 x 128 default is about ten times slower on an M2
+## (`avae_gpu_kernels`, the music VAE's). `AIL_GPU_CONV_TILE`, where set, decides everywhere.
+fn sv_gpu_kernels(dev gpu.Device)(conv.Conv, gpu.Pipeline, gpu.Pipeline) ! gpu.GpuError
+    (avae_gpu_kernels(dev)?, dev.pipeline(SV_GPU_MSL, "sv_act_f32")?, dev.pipeline(SV_GPU_MSL, "sv_sum_f32")?)
+
+## The vocoder of the weights `wt` on the system's GPU (std.gpu.1), read from the file straight into device buffers.
+pub fn sv_voc_gpu(wt SvWeights) SvVocGpu ! Fail
+    dev := gpu.open() else err
+        return Fail(msg: "no GPU: {err.why}")
+    if not dev.msl()
+        return Fail(msg: "{dev.name()} does not run std.gpu's MSL kernels")
+    ks := sv_gpu_kernels(dev) else err
+        return Fail(msg: "the vocoder's GPU kernels: {err.why}")
+    mut ups := List[SvGpuConv]()
+    mut rates := List[int]()
+    mut chans := List[int]()
+    while wt.has("voc.ups.{ups.len()}.0.weight")
+        i := ups.len()
+        sh := wt.shape("voc.ups.{i}.0.weight")
+        ups.push(sv_gpu_up(dev, wt, "voc.ups.{i}.0")?)
+        rates.push(sh[2] / 2)
+        chans.push(sh[1])
+    mut dils := List[List[int]]()
+    mut c1 := List[List[SvGpuConv]]()
+    mut c2 := List[List[SvGpuConv]]()
+    mut a1 := List[List[gpu.Buffer]]()
+    mut a2 := List[List[gpu.Buffer]]()
+    while wt.has("voc.resblocks.{dils.len()}.convs1.0.weight")
+        p := "voc.resblocks.{dils.len()}"
+        mut d := List[int]()
+        mut x1 := List[SvGpuConv]()
+        mut x2 := List[SvGpuConv]()
+        mut y1 := List[gpu.Buffer]()
+        mut y2 := List[gpu.Buffer]()
+        mut j := 0
+        while wt.has("{p}.convs1.{j}.weight")
+            # The dilations 1, 3, 5, as `sv_voc` takes them.
+            d.push(2 * j + 1)
+            x1.push(sv_gpu_conv(dev, wt, "{p}.convs1.{j}")?)
+            x2.push(sv_gpu_conv(dev, wt, "{p}.convs2.{j}")?)
+            y1.push(sv_gpu_act(dev, wt, "{p}.activations.{2 * j}")?)
+            y2.push(sv_gpu_act(dev, wt, "{p}.activations.{2 * j + 1}")?)
+            if (x1[j].kk - 1) / 2 * d[j] > SV_GPU_PAD or SV_GPU_PAD * x1[j].ci > SV_GPU_AT
+                return Fail(msg: "{p}.convs1.{j} reads past the GPU path's padding")
+            j += 1
+        dils.push(d)
+        c1.push(x1)
+        c2.push(x2)
+        a1.push(y1)
+        a2.push(y2)
+    pre := sv_gpu_conv(dev, wt, "voc.conv_pre")?
+    SvVocGpu(
+        dev: dev,
+        cv: ks.0,
+        act: ks.1,
+        sum: ks.2,
+        mels: pre.ci,
+        pre: pre,
+        ups: ups,
+        rates: rates,
+        chans: chans,
+        dils: dils,
+        c1: c1,
+        c2: c2,
+        a1: a1,
+        a2: a2,
+        post_act: sv_gpu_act(dev, wt, "voc.activation_post")?,
+        post: sv_gpu_conv(dev, wt, "voc.conv_post")?,
+    )
+
+## Frees the vocoder's weights (a device buffer is freed only by `release`, std.gpu.3).
+pub fn SvVocGpu.close(self)
+    mut cs := [self.pre, self.post]
+    cs.extend(self.ups)
+    mut bs := [self.post_act]
+    for k in 0..self.dils.len()
+        cs.extend(self.c1[k])
+        cs.extend(self.c2[k])
+        bs.extend(self.a1[k])
+        bs.extend(self.a2[k])
+    for c in cs
+        c.w.release()
+        c.b.release()
+    for b in bs
+        b.release()
+
+## A convolution (taps `dil` rows apart) of the `n` rows of `x` into `out`, plus `res`'s rows when `add`.
+fn SvVocGpu.conv_job(
+    self,
+    c SvGpuConv,
+    x gpu.Buffer,
+    n int,
+    dil int,
+    res gpu.Buffer,
+    add bool,
+    out gpu.Buffer,
+) gpu.Job
+    s := conv.Shape(
+        n: n,
+        heads: c.heads,
+        k: c.kk * c.ci,
+        step: c.ci,
+        xbase: SV_GPU_AT - (c.kk - 1) / 2 * dil * c.ci,
+        ch: c.ci,
+        rj: dil * c.ci,
+        ostride: c.heads,
+        om: 1,
+        oa: 0,
+        orows: n,
+        pw: c.heads,
+        snake: false,
+        res: add,
+        bias: c.bias,
+    )
+    sv_gpu_at(self.cv.job(c.w, x, c.b, c.b, c.b, res, out, s))
+
+## Upsampler `c` by `u` of the `n` rows of `x` into `out`.
+fn SvVocGpu.up_job(self, c SvGpuConv, x gpu.Buffer, n int, u int, out gpu.Buffer) gpu.Job
+    co := c.heads / u
+    s := conv.Shape(
+        n: n + 1,
+        heads: c.heads,
+        k: 2 * c.ci,
+        step: c.ci,
+        xbase: SV_GPU_AT - c.ci,
+        ch: c.ci,
+        rj: c.ci,
+        ostride: co,
+        om: u,
+        oa: -u / 2,
+        orows: n * u,
+        pw: co,
+        snake: false,
+        res: false,
+        bias: true,
+    )
+    sv_gpu_at(self.cv.job(c.w, x, c.b, c.b, c.b, out, out, s))
+
+## `j`'s residual and output bound from their first rows.
+fn sv_gpu_at(j gpu.Job) gpu.Job
+    at := SV_GPU_AT * 4
+    gpu.Job(p: j.p, bufs: j.bufs, consts: j.consts, n: j.n, tg: j.tg, offs: [0, 0, 0, 0, 0, at, at])
+
+## The activation `f` of the `n` rows of `x` (`ch` channels) into `out`, zeros in the `SV_GPU_PAD` rows after.
+fn SvVocGpu.act_job(self, f gpu.Buffer, x gpu.Buffer, n int, ch int, out gpu.Buffer) gpu.Job
+    at := SV_GPU_AT * 4
+    gpu.Job(
+        p: self.act,
+        bufs: [x, f, out],
+        consts: [n, ch],
+        n: (n + SV_GPU_PAD + 15) / 16 * (ch / 4),
+        offs: [at, 0, at],
+    )
+
+## Adds the `n` rows of `x` to `out` (over it when `first`), divided by `div`, zeros in the row after.
+fn SvVocGpu.sum_job(self, x gpu.Buffer, n int, ch int, first bool, div int, out gpu.Buffer) gpu.Job
+    at := SV_GPU_AT * 4
+    gpu.Job(
+        p: self.sum,
+        bufs: [x, out],
+        consts: [n * ch / 4, if first then 1 else 0, div],
+        n: (n + 1) * ch / 4,
+        offs: [at, at],
+    )
+
+fn SvVocGpu.go(self, jobs List[gpu.Job]) ! Fail
+    self.dev.run_all(jobs) else err
+        return Fail(msg: "the vocoder on the GPU: {err.why}")
+
+## Frames a pass runs in one command buffer; a longer one waits after every stage, so no command buffer runs for seconds.
+SV_GPU_ONE := 256
+
+## `nf` frames of mels in the buffers `b` to samples.
+fn SvVocGpu.pass(self, b SvGpuBufs, mel List[float], nf int) List[float] ! Fail
+    u8s := sv_gpu_bytes(mel, nf * self.mels, SV_GPU_PAD * self.mels)
+    b.a.put_range(SV_GPU_AT * 4, u8s, 0, u8s.len())
+    mut jobs := [
+        self.conv_job(self.pre, b.a, nf, 1, b.t, false, b.t),
+        self.sum_job(b.t, nf, self.pre.heads, true, 1, b.acc),
+    ]
+    mut n := nf
+    nb := self.dils.len() / self.ups.len()
+    for i in 0..self.ups.len()
+        ch := self.chans[i]
+        jobs.push(self.up_job(self.ups[i], b.acc, n, self.rates[i], b.x))
+        n *= self.rates[i]
+        for k in i * nb..(i + 1) * nb
+            for j in 0..self.dils[k].len()
+                from := if j == 0 then b.x else b.r
+                jobs.push(self.act_job(self.a1[k][j], from, n, ch, b.a))
+                jobs.push(self.conv_job(self.c1[k][j], b.a, n, self.dils[k][j], b.t, false, b.t))
+                jobs.push(self.act_job(self.a2[k][j], b.t, n, ch, b.a))
+                jobs.push(self.conv_job(self.c2[k][j], b.a, n, 1, from, true, b.r))
+            jobs.push(self.sum_job(
+                b.r,
+                n,
+                ch,
+                k == i * nb,
+                if k == (i + 1) * nb - 1 then nb else 1,
+                b.acc,
+            ))
+        if nf > SV_GPU_ONE
+            self.go(jobs)?
+            jobs = []
+    jobs.push(self.act_job(self.post_act, b.acc, n, self.post.ci, b.a))
+    # The samples go to the start of their buffer, where `read_f32` reads.
+    y := self.conv_job(self.post, b.a, n, 1, b.t, false, b.t)
+    jobs.push(gpu.Job(p: y.p, bufs: y.bufs, consts: y.consts, n: y.n, tg: y.tg))
+    self.go(jobs)?
+    b.t.read_f32(n).map(|v| v.max(-1.0).min(1.0))
+
+## The first `n` of `xs` as singles, then `z` zeros.
+fn sv_gpu_bytes(xs List[float], n int, z int) bytes
+    mut out := List[u8]()
+    out.reserve((n + z) * 4)
+    out.push_f32s_le([xs[i].to_f32() for i in 0..n])
+    out.push_f32s_le([0.0.to_f32() for _i in 0..z])
+    bytes.from_list(out)
+
+## Mels (segment `i` has `nfs[i]` frames, `[frame][mel]`) to each segment's samples, one segment after another in one set
+## of buffers, which go back at the end. `SV_PROF=1` prints the time.
+pub fn SvVocGpu.run_many(self, ms List[List[float]], nfs List[int]) List[List[float]] ! Fail
+    t0 := time.mono_ns()
+    mut top := 1
+    for n in nfs
+        top = top.max(n)
+    # The numbers of the largest layer.
+    mut size := top * self.pre.heads
+    mut n := top
+    for i in 0..self.ups.len()
+        n *= self.rates[i]
+        size = size.max(n * self.chans[i])
+    size += 2 * SV_GPU_AT + 64 * self.pre.heads
+    mut bs := List[gpu.Buffer]()
+    for _i in 0..5
+        b := sv_gpu_buf(self.dev, size) else err
+            for q in bs
+                q.release()
+            return Fail(msg: err.msg)
+        bs.push(b)
+    b := SvGpuBufs(x: bs[0], r: bs[1], acc: bs[2], a: bs[3], t: bs[4])
+    mut out := List[List[float]]()
+    mut why := ""
+    for i in 0..ms.len()
+        w := self.pass(b, ms[i], nfs[i]) else err
+            why = err.msg
+            break
+        out.push(w)
+    for q in bs
+        q.release()
+    if why != ""
+        return Fail(msg: why)
+    if (env.get("SV_PROF") else "") == "1"
+        io.eprint("vocoder on {self.dev.name()}: {ms.len()} segments, {5 * size * 4 / 1000000} MB of layers, {time.since_ms(t0)} ms")
+    out
+
+## The vocoder on the GPU, or nothing (said on stderr) where it can't run there.
+pub fn sv_try_voc_gpu(wt SvWeights) List[SvVocGpu]
+    g := sv_voc_gpu(wt) else err
+        io.eprint("seedvc: {err.msg}; the vocoder runs on the CPU")
+        return []
+    [g]
+
+## `sv_act_f32`: thread `i` takes 4 channels of 16 rows: the 28 input rows they reach (the edge rows repeated), the 42
+## samples of twice the rate through the first filter (times 2) and the Snake-beta, then the second filter at every second
+## sample. The sine's square is taken of the nearest multiple of pi's remainder, where the fast sine is exact enough.
+## `sv_sum_f32`: `out = (out + x) / div`, or `x / div` when `first`; zeros past the first `n` fours.
+SV_GPU_MSL := """
+#include <metal_stdlib>
+using namespace metal;
+kernel void sv_act_f32(
+    device const float *x [[buffer(0)]],
+    device const float *f [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant int &n [[buffer(3)]],
+    constant int &ch [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+\{
+    int q = ch / 4;
+    int c = int(i) % q;
+    int t0 = (int(i) / q) * 16;
+    device float4 *y = (device float4 *)out;
+    if (t0 >= n) \{
+        for (int t = t0; t < t0 + 16; t++) y[t * q + c] = float4(0.0f);
+        return;
+    }
+    device const float4 *xv = (device const float4 *)x;
+    device const float4 *pv = (device const float4 *)(f + 24);
+    float4 ae = pv[c] * 0.31830988618f;
+    float4 ib = pv[q + c];
+    float4 w[28];
+    for (int r = 0; r < 28; r++) w[r] = xv[clamp(t0 - 6 + r, 0, n - 1) * q + c];
+    float4 z[42];
+    for (int k = 0; k < 42; k++) \{
+        int m = clamp(2 * t0 - 5 + k, 0, 2 * n - 1);
+        int e = 1 - (m & 1);
+        int b = m / 2 + 3 - e - (t0 - 6);
+        float4 v = float4(0.0f);
+        for (int j = 0; j < 6; j++) v = v + w[b - j] * f[e + 2 * j];
+        v = v * 2.0f;
+        float4 a = v * ae;
+        float4 s = sin((a - rint(a)) * 3.14159265359f);
+        z[k] = v + s * s * ib;
+    }
+    for (int r = 0; r < 16; r++) \{
+        float4 v = float4(0.0f);
+        if (t0 + r < n) \{
+            for (int j = 0; j < 12; j++) v = v + z[2 * r + j] * f[12 + j];
+        }
+        y[(t0 + r) * q + c] = v;
+    }
+}
+kernel void sv_sum_f32(
+    device const float4 *x [[buffer(0)]],
+    device float4 *out [[buffer(1)]],
+    constant int &n [[buffer(2)]],
+    constant int &first [[buffer(3)]],
+    constant int &div [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+\{
+    float4 v = float4(0.0f);
+    if (int(i) < n) \{
+        v = x[i];
+        if (first == 0) v = v + out[i];
+        v = v * (1.0f / float(div));
+    }
+    out[i] = v;
+}
+"""
+
+## The activation's kernel against `sv_act_part` on 1, 5, 16 and 37 rows (the repeated edges, a short last thread), and
+## the zeros after them. Passes where there is no GPU to run it.
+@needs(fs) @test fn sv_act_gpu_matches_the_cpu()
+    dev := gpu.open() else return
+    if not dev.msl()
+        return
+    p := dev.pipeline(SV_GPU_MSL, "sv_act_f32") else err
+        assert(false, "the kernel compiles: {err.why}")
+        return
+    ch := 8
+    fu := [0.01 * (i * 7 % 12).to_float() - 0.02 for i in 0..12]
+    fd := [0.1 - 0.013 * (i * 5 % 12).to_float() for i in 0..12]
+    ae := [0.5 + 0.9 * c.to_float() for c in 0..ch]
+    bi := [1.5 - 0.17 * c.to_float() for c in 0..ch]
+    f := SvAct(ae: ae, bi: bi, fu: fu, fd: fd, aet: [], bit: [], apt32: [], bit32: [])
+    mut ps := fu
+    ps.extend(fd)
+    ps.extend(ae)
+    ps.extend(bi)
+    for n in [1, 5, 16, 37]
+        xs := [((i * 37 + 11) % 101).to_float() * 0.0625 - 3.0 for i in 0..n * ch]
+        want := sv_act_part(f, xs, n, ch, 0, n)
+        rows := (n + SV_GPU_PAD + 15) / 16 * 16
+        pb := sv_gpu_floats(dev, ps) else unreachable("a buffer")
+        xb := sv_gpu_floats(dev, xs) else unreachable("a buffer")
+        yb := sv_gpu_floats(dev, [7.0 for _i in 0..rows * ch]) else unreachable("a buffer")
+        dev.run_all([gpu.Job(
+            p: p,
+            bufs: [xb, pb, yb],
+            consts: [n, ch],
+            n: rows / 16 * (ch / 4),
+        )]) else err
+            assert(false, "the kernel runs: {err.why}")
+            return
+        got := yb.read_f32(rows * ch)
+        for i in 0..rows * ch
+            w := if i < n * ch then want[i] else 0.0
+            assert((got[i] - w).abs() < 0.00002, "{n} rows, number {i}: {got[i]} against {w}")
+        for b in [pb, xb, yb]
+            b.release()
