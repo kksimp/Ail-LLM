@@ -2270,6 +2270,13 @@ in chunks of 512 tokens). The text side runs in a call of its own, so its models
 tokenizer tables are garbage before the DiT loads (`AFRONT_MEM=1` prints the live heap at
 both points: 132 MB after the text side, 42 MB once the DiT is loaded).
 
+With `--device MTL0` one task reads the models' files from end to end, in the order the song uses them, while
+the text encoder computes, and a small GPU job takes the DiT's pages over before the first step
+([src/media/ace_dit_warm.ail](../src/media/ace_dit_warm.ail)). A Mac with 8 GB does not keep the 3 GB from
+one song to the next, so without it the condition encoder and the first step wait for the disk page by page.
+M2, 30 s song, medians of 5 runs each: 18.6 -> 15.9 s, first step 2.6 -> 0.94 s, same bytes, peak memory 1.72 GB
+either way. `AIL_ACE_GPU_WARM=off` turns it off.
+
 ## The music DiT (`ace-dit`)
 
 `ace-dit` runs the music engine's 2B diffusion transformer, the flow-matching model that
@@ -2413,7 +2420,8 @@ by role. A segment that fails on the device runs on the CPU.
 - `AIL_DEMUCS_GPU` takes words, to compare: `plain` (the kernels without SIMD groups), `half`
   (the products' keys rounded to halves in the tile), `nopf` (no loads ahead of a step),
   `ftr2`, `fbk16`, `fbk64` (attention's rows a SIMD group and positions a block).
-- `DM_PROF=1` prints each segment's times (input, device, wait, output), `DM_PROF=kernels`
+- `DM_PROF=1` prints the load's parts, each segment's times (input, device, wait, output) and the
+  stems' writing, `DM_PROF=kernels`
   also the device time of one segment by kernel, each job run alone.
 - `tools/media/demucs_gpu_sim.sh` runs the two Metal kernels as C++ against a
   double-precision reference on any host, for every shape of product the network has.
