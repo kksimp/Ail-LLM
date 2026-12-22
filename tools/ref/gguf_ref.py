@@ -9,6 +9,7 @@ the output has ref.py's lines. Formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, 
 and (through gguf-py, llama.cpp's own Python package, MIT) IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
 IQ2_S, IQ3_XXS and IQ3_S.
 """
+import math
 import os
 import struct
 import sys
@@ -376,6 +377,11 @@ class GModel(Model):
         self.alibi = g("attention.max_alibi_bias",
                        8.0 if arch in ("bloom", "refact") or (arch == "baichuan" and self.n_layers == 40) else 0.0)
         self.relu_sqr = arch in RELU_SQR
+        # GPT-NeoX: the file's activation, else the exact GELU (llama.cpp; the 20B says gelu_fast).
+        self.neox_act = None
+        if arch == "gptneox":
+            big = self.n_layers == 44 and self.ffn_l[0] == 24576
+            self.neox_act = g("hidden_activation", "gelu_fast" if big else "gelu")
         self.clamp = g("attention.clamp_kqv", 0.0)
         self.theta = g("rope.freq_base", 10000.0)
         if arch == "hunyuan_vl" and g("rope.scaling.alpha", 0.0) > 0.0:
@@ -1119,6 +1125,12 @@ class GModel(Model):
             a = np.where(u > 0.0, ap * u * u + be * u, np.expm1(np.minimum(u, ep)) * an - u * an + be * u)
         elif L["gate_proj"] is None and self.relu_sqr:
             a = np.maximum(u, 0.0) ** 2
+        elif L["gate_proj"] is None and self.neox_act in ("gelu", "gelu_python"):
+            a = 0.5 * u * np.array([math.erfc(-x * 0.7071067811865476) for x in u.tolist()])
+        elif L["gate_proj"] is None and self.neox_act in ("silu", "swish"):
+            a = u / (1.0 + np.exp(-u))
+        elif L["gate_proj"] is None and self.neox_act == "relu":
+            a = np.maximum(u, 0.0)
         elif L["gate_proj"] is None:
             a = 0.5 * u * (1.0 + np.tanh(0.7978845608028654 * (u + 0.044715 * u ** 3)))
         else:

@@ -336,6 +336,9 @@ queries and keys at epsilon 1e-5 (`Config.qk_ln_eps`), and the logits of its ima
 4 to 8195, held at the lowest float (`Config.ban_from`, `ban_to`) so text alone comes out, as
 llama.cpp's graph does. Files with `chameleon.swin_norm` set (norms after the attention and the
 MLP, the 30B) are refused.
+GPT-NeoX (`gptneox`) takes its activation from the file's `hidden_activation`, and without one the
+exact GELU, but the 20B's tanh form (`neox_act`), as llama.cpp's loader does. EXAONE 4 (`exaone4`)
+with no window layer rotates every layer.
 Muse Spark (`muse-spark`, `src/llm/spark.ail`) is Muse Glimmer's attention with each head of its
 output RMS-normed without a weight before the gate, the projection RMS-normed without a weight at
 the file's `post_norm_epsilon`, and residual sums that scale the stream and the branch per
@@ -442,7 +445,7 @@ equal the CPU exact path's, 24 tokens of "The capital of France is" and "def fib
 | OLMo 2 0425 1B Instruct | `olmo2` | Q4_K_M | no pre-norms, norms over all heads (std.gpu.63) | yes |
 | EXAONE 4.0 1.2B | `exaone4` | Q4_K_M | no pre-norms, window layers, global layers without positions (std.gpu.63) | yes (and on a chat prompt) |
 | Granite 3.3 2B Instruct | `granite` | Q4_K_M | residual scale (std.gpu.63) | yes |
-| Pythia 410M | `gptneox` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP, rotation of 16 of 64 (std.gpu.64) | yes |
+| Pythia 410M | `gptneox` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP (then run in its tanh form), rotation of 16 of 64 (std.gpu.64) | yes; refused since the exact GELU (`neox_act`) |
 | StableLM 2 Zephyr 1.6B | `stablelm` | Q4_K_M | LayerNorm with biases, qkv bias, rotation of 16 of 64 (std.gpu.64) | yes |
 | Phi-2 | `phi2` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP with biases, rotation of 32 of 80 (std.gpu.64) | yes |
 | GPT-2 124M | `gpt2` | Q4_K_M made pure Q4_K | learned positions, LayerNorm with biases, plain GELU MLP (std.gpu.64) | yes |
