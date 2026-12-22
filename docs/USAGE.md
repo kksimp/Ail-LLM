@@ -3042,8 +3042,12 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | name | meaning |
 |---|---|
 | `ace-synth-gpu` | `ace-synth --device MTL0` runs the whole step and the decoder on the GPU and gives its buffers back (#498: a 30 s and a 180 s Draft both peaked at 1.7 GB on an M2). Earlier builds take `--device MTL0` too, but a 30 s Draft peaked at 12 GB |
+| `demucs-gpu` | `demucs --gpu` |
 | `esrgan-gpu` | `esrgan --gpu` |
 | `esrgan-stored` | `esrgan --stored` |
+| `fa-serve-gpu` | `fa-serve --gpu` |
+| `seedvc-gpu` | `seedvc run --gpu` |
+| `whisper-gpu` | `whisper --gpu`: the audio encoder on the GPU |
 
 ## Layout
 
