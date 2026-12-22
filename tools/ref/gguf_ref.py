@@ -19,10 +19,10 @@ from ref import Model
 import ssm_ref
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4", 26: "I32",
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 143: "PTQ1_0", 39: "MXFP4", 26: "I32",
          16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 21: "IQ3_S", 22: "IQ2_S", 29: "IQ1_M"}
 BLOCK = {"I32": (1, 4), "MXFP4": (32, 17), "IQ4_NL": (32, 18), "IQ4_XS": (256, 136), "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
-         "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176), "TQ1_0": (256, 54), "TQ2_0": (256, 66),
+         "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176), "TQ1_0": (256, 54), "TQ2_0": (256, 66), "PTQ1_0": (128, 28),
          "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74), "IQ2_S": (256, 82), "IQ3_XXS": (256, 98), "IQ3_S": (256, 110), "IQ1_S": (256, 50), "IQ1_M": (256, 56)}
 
 
@@ -47,6 +47,9 @@ def read_gguf(path):
             return text()
         if t == 9:
             et, n = take("I"), take("Q")
+            if key[0].startswith("prism.hadamard."):
+                # The folded matrices' names and signs (`unfolder`).
+                return [text() if et == 8 else take(SCALAR[et]) for _ in range(n)]
             if et == 8:
                 # Strings are skipped, but for the vocabulary's end-of-turn texts (stop_ids).
                 found = {}
@@ -194,6 +197,14 @@ def dequant(data, info):
         qh = b[:, 48:52].astype(np.int64)
         q = np.concatenate([digits(qa, 5), digits(qb, 5), digits(qh, 4)], axis=1)
         return ((q - 1).astype(np.float32) * d).reshape(shape)
+    if kind == "PTQ1_0":
+        # ggml's dequantize_row_ptq1_0: TQ1_0's digits in blocks of 128.
+        d = b[:, 26:28].copy().view(np.float16).astype(np.float32)
+        out = []
+        for lo, hi, n in ((0, 16, 5), (16, 24, 5), (24, 26, 4)):
+            qb = b[:, None, lo:hi].astype(np.int64) * 3 ** np.arange(n)[:, None]
+            out.append((((qb & 255) * 3) >> 8).reshape(len(b), -1))
+        return ((np.concatenate(out, axis=1) - 1).astype(np.float32) * d).reshape(shape)
     if kind == "Q8_0":
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
         q = b[:, 2:].copy().view(np.int8).astype(np.float32)
@@ -341,6 +352,37 @@ def mrope_rotates(secs, imrope, half):
 NO_ROPE = {"gpt2", "starcoder", "bloom", "mpt", "refact", "jais", "kimi-linear"}
 
 
+def unfolder(meta):
+    """Turns the Hadamard-folded matrices of a file (`prism.hadamard.*`) back into the plain
+    ones: a folded row is the plain row times the signs of its columns, then transformed
+    in blocks (the transform undoes itself), and so is a row of a folded embedding. A function
+    of a tensor's name and value."""
+    m = lambda k, d=None: meta.get(f"prism.hadamard.{k}", d)
+    if m("version") is None:
+        return lambda name, w: w
+    names, block = set(m("weight_names")) | set(m("inverse_weight_names", [])), m("block_size")
+    if m("tied_output"):
+        names.add("token_embd.weight")
+    signs, at = {}, 0
+    if m("sign_mode") == "explicit":
+        for n in m("sign_widths"):
+            signs[n] = np.array(m("sign_values")[at:at + n], dtype=np.float32)
+            at += n
+
+    def f(name, w):
+        if name not in names:
+            return w
+        x = w.reshape(-1, block).copy()
+        s = 1
+        while s < block:
+            y = x.reshape(len(x), -1, 2, s)
+            x = np.stack([y[:, :, 0] + y[:, :, 1], y[:, :, 0] - y[:, :, 1]], axis=2)
+            s *= 2
+        x = x.reshape(w.shape) / np.sqrt(block).astype(np.float32)
+        return x * signs[w.shape[-1]] if w.shape[-1] in signs else x
+    return f
+
+
 class GModel(Model):
     """The decoder as llama.cpp's graphs for these architectures compute it, in float64:
     llama/qwen2/qwen3/gemma2/gemma3 (RMSNorm, GQA, rotary, gated MLP, optional q/k norms,
@@ -458,7 +500,8 @@ class GModel(Model):
         if isinstance(rp, list):
             # llama.cpp's per-layer rope_pattern (Granite SWA, Domyn-Edge).
             self.rope_on = [i < len(rp) and bool(rp[i]) for i in range(self.n_layers)]
-        get = lambda name: self.cached(path, data, t[name])
+        unfold = unfolder(meta)
+        get = lambda name: unfold(name, self.cached(path, data, t[name]))
         opt = lambda name: get(name).astype(np.float64) if name in t else None
         # A post norm named NAME.weight, or NAME alone (PLaMo 3's files).
         post = lambda name: opt(name + ".weight") if name + ".weight" in t else opt(name)
