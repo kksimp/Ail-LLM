@@ -391,6 +391,8 @@ tokens.
 A model with learned positions (GPT-2's `position_embd`, 1024 rows) takes no prompt longer than
 its table: the run (and a `serve` request) is refused with an error. Output stops where the table ends,
 and the run says how far it cut `-n`.
+`serve` also refuses a prompt that fills the context the model was made for, and one whose `ids` name a
+token the model doesn't have; its output stops where the context ends.
 `--stop STR` (repeatable) stops before `STR`; `--stop-line` at the first newline after
 non-whitespace output; `--stop-block` before the first line indented less than the first
 generated line (the end of an AIL or Python block). Output is streamed as soon as no rule
@@ -594,11 +596,14 @@ directory is never written to; delete the cache directory to rebuild.
 ### Tokenizer models
 
 The tokenizer follows llama.cpp's rules for each model kind, from the metadata alone, and
-gives llama.cpp's ids (or Hugging Face's for a `tokenizer.json`):
+gives llama.cpp's ids (checked against its tag b13638; Hugging Face's ids for a `tokenizer.json`):
 
 | model | from | how |
 |---|---|---|
 | byte-level BPE | GGUF `gpt2`, `tokenizer.json` with ByteLevel | the pre-tokenizer of `tokenizer.ggml.pre`, then merges by rank |
+| BPE over raw UTF-8 | GGUF `gemma4`, and `gpt2` with a raw pre-tokenizer (Sarvam MoE, Domyn Small, mmBERT, Granite Embedding, Soprano) | spaces as `▁`, merges by rank over characters, `<0xXX>` byte tokens for characters with none |
+| white space | GGUF `whitespace` | white space dropped, the words (in lowercase with `tokenizer.ggml.normalizer.lowercase`) merged by rank |
+| hybrid DNA | GGUF `hybriddna` (Carbon) | six bases a token between `<dna>` and `</dna>` (and in runs of bases outside them with `tokenizer.ggml.dna_auto_tags`), byte-level BPE elsewhere (`src/llm/tok_dna.ail`) |
 | SentencePiece | GGUF `llama` (Llama 2, Mistral, Gemma 1-3, Phi-3, TinyLlama) | spaces as `▁`, adjacent pieces joined by the score of the token they make, `<0xXX>` byte tokens for the rest |
 | unigram | GGUF `t5` | the charsmap normalizer, then the split whose scores add up highest |
 | WordPiece | GGUF `bert` (BERT, BGE, MiniLM, Nomic, Jina v2) | lowercase and accents off (`tokenizer.ggml.normalizer.*`), words cut at white space and around punctuation and CJK, each matched longest first from the left; `[CLS]` first and `[SEP]` last (`src/llm/tok_wpm.ail`) |
@@ -609,9 +614,15 @@ gives llama.cpp's ids (or Hugging Face's for a `tokenizer.json`):
 Special tokens (types control, user-defined and unknown, and the end-of-turn and
 fill-in-the-middle texts llama.cpp takes as control) are cut out first, longest first;
 `tokenizer.ggml.add_bos_token`, `add_eos_token`, `add_space_prefix`,
-`remove_extra_whitespaces` and `metaspace.prepend_scheme` are honoured. GGUF `gemma4` is BPE
-over raw UTF-8 (U+2581 for spaces, `<0xXX>` byte tokens for characters with none); a byte with
-no token in byte-level BPE is dropped, as llama.cpp drops it. Not yet: `plamo2`.
+`remove_extra_whitespaces` and `metaspace.prepend_scheme` are honoured. A byte with no token
+in byte-level BPE is dropped, as llama.cpp drops it, and a merge may make a text that is no
+token: it merges on, or ends as its bytes. A unigram model with all 256 byte tokens uses them
+for unknown characters. One difference is kept: a text that already starts with the BOS token
+gets no second one (llama.cpp adds it and warns).
+
+An answer ends at the tokens llama.cpp ends it at: the metadata's EOS, EOT and EOM, the
+end-of-turn texts of its list, and the fill-in-the-middle padding, repository and file
+separators; not at gpt-oss's `<|end|>`, which ends a message only.
 
 `./run.sh tokcheck MODEL...` (`.\run.ps1 tokcheck` on Windows) checks the ids text by text
 over `tools/tok-cases.txt` against llama.cpp's `llama-tokenize` (named by `LLAMA_TOKENIZE`)
@@ -620,17 +631,15 @@ for a GGUF file, or the `tokenizers` package for a model directory, and against 
 `ail-llm tokenize MODEL FILE --cases` prints one line of ids a text of such a file.
 
 Pre-tokenizers: every `tokenizer.ggml.pre` name llama.cpp knows (`src/llm/pre_data.ail`,
-written by `tools/unicode/gen_pre.py` from llama.cpp's sources at the tag it names) splits
-as llama.cpp does: its hand-written splitters ported, the other regexes run by a
-backtracking engine in AIL (`src/llm/rx.ail`) over the Unicode 15.1 categories of
-`src/llm/ucat_data.ail` (`tools/unicode/gen_ucat.py`). The name also sets llama.cpp's
-`ignore_merges` and BOS defaults. A `tokenizer.json` pre-tokenizer runs its own
-normalizers, Split regexes, ByteLevel, Digits, Whitespace and Punctuation steps. Names
-whose pieces are raw UTF-8 rather than bytes are refused for now. `python3
-tools/pre_sweep.py MODEL.gguf` gives one vocabulary every name in turn and compares each
-with `llama-tokenize`. Windows builds of llama.cpp cut code points above U+FFFF in regexes
-with no Unicode class, so `afmoe` differs there on some emoji; take a Linux or macOS
-`llama-tokenize` as the reference for it.
+written by `python3 tools/unicode/gen_pre.py LLAMA_CPP_DIR` from llama.cpp's sources at the
+tag it names) splits as llama.cpp does: six common shapes by hand-written splitters, the rest
+by their patterns, as Unicode regexes, on a backtracking engine in AIL (`src/llm/rx.ail`) over
+the Unicode 15.1 categories of `src/llm/ucat_data.ail` (`tools/unicode/gen_ucat.py`). The name
+also sets llama.cpp's `ignore_merges`, BOS and Metaspace defaults. A `tokenizer.json`
+pre-tokenizer runs its own normalizers, Split regexes, ByteLevel, Digits, Whitespace and
+Punctuation steps. `python3 tools/pre_sweep.py MODEL.gguf` gives one vocabulary every name in
+turn and compares each with `llama-tokenize`; `--raw GEMMA4.gguf` names a vocabulary of raw
+UTF-8 texts for the names that need one.
 
 ## Same bits on every machine
 
@@ -1718,11 +1727,12 @@ standardized, median-filtered, averaged, then dynamic time warping, as the refer
 | `--task translate` | the translate task token |
 | `--hallucination-silence S` | skip silences over `S` seconds around a segment whose words look hallucinated (needs `--words`) |
 | `--no-speech-threshold P` | skip a window whose no-speech probability is over `P` and whose log probability is under -1 (off by default) |
+| `--logprob-threshold L`, `--compression-threshold R` | a window's text whose mean log probability is under `L` (-1) or whose compression ratio is over `R` (2.4) is decoded again at the next temperature |
 | `--temperature T`, `--no-fallback` | one temperature, or no fallback |
 | `--best-of N` | samples for each fallback temperature, the likeliest kept (1, as `transcribe` in the reference and mlx-whisper; their command lines take 5; each sample is one more decode of the window) |
 | `--no-condition` | no previous text as the prompt (`condition_on_previous_text=False`) |
 | `--seed N` | the draws of the fallback's sampling |
-| `--gpu` | the audio encoder on the GPU, the decoder on the CPU (below) |
+| `--gpu` | the audio encoder and the decoder on the GPU (below) |
 | `--verbose` | each segment on standard error as it is made |
 
 The input is a RIFF/WAVE file: 16-bit, 24-bit or 32-bit PCM or 32-bit float, channels
@@ -1756,20 +1766,34 @@ the same numbers. `AIL_LLM_WHISPER_SMT=0` (or `AIL_THREADS`) keeps one pool for 
 `AIL_LLM_WHISPER_READ=1` reads the weights into memory instead of mapping the file (slower
 to load; a test of whether mapped pages slow the decoder's streaming of the weights).
 
-`--gpu` ([src/media/whisper_gpu.ail](../src/media/whisper_gpu.ail)) runs the encoder on the
+`--gpu` ([src/media/whisper_gpu.ail](../src/media/whisper_gpu.ail)) runs the encoder and the
+decoder ([src/media/whisper_gpu_dec.ail](../src/media/whisper_gpu_dec.ail)) on the
 system's GPU through `std.gpu` (Metal, Vulkan or CUDA): the activations stay on the device from
-the mel frames to the encoder's output, one command buffer a block, and the decoder stays on
-the CPU. The products read the file's half-precision weights where they lie (on Metal the file's
+the mel frames to the encoder's output and the decoder's cross keys and values, one command buffer
+a block. The products read the file's half-precision weights where they lie (on Metal the file's
 own pages, no copy). Where a device cannot run those kernels (a Vulkan device without SIMD
 groups of 32 or 64 lanes), or with `AIL_LLM_WHISPER_GPU_W=f32`, the weights are widened to
-single precision at load, twice their size in the file (2.5 GB for 32 layers of 1,280). Sums are
+single precision at load, twice their size in the file (2.5 GB for 32 layers of 1,280).
+`AIL_LLM_WHISPER_GPU_W=half` reads them where they lie and also rounds the activations a product
+reads to half precision. Sums are
 single precision in the GPU's order, so the numbers are not the CPU encoder's bits. A window the
 GPU fails runs on the CPU, with a line on standard error. `AIL_LLM_WHISPER_GPU_CHECK=1` also
-runs the CPU encoder on every window and prints how far apart they are. Metal takes its flash
-attention (keys and values in half precision); `AIL_LLM_WHISPER_GPU_ATT=f32` takes the
-single-precision one. `AIL_LLM_WHISPER_PROF=1` prints the time the weights took. On an M2 a
+runs the CPU encoder on every window and prints how far apart they are. The attention
+reads its keys and values in half precision (a flash attention) on Metal and wherever the
+half-precision products run; `AIL_LLM_WHISPER_GPU_ATT=f32` takes the single-precision one. `AIL_LLM_WHISPER_PROF=1` prints the time the weights took. On an M2 a
 window encodes in 2.0-2.1 s (10-14 s on the CPU), and a 10.4 s clip with word times takes 2.8 s
-in all, 8.3 s with mlx-whisper.
+in all, 8.3 s with mlx-whisper (both with the decoder still on the CPU).
+
+The decoder on the GPU takes a token of up to six decodes of a window in one pass. A pass spends
+its time reading the weights once, so when the text at temperature 0 fails the thresholds, the
+five other temperatures run side by side and the first in order that passes is kept, as soon as
+those before it have failed. The samples of `--best-of` run side by side too. Each decode has
+random numbers of its own (from the seed, the window, the temperature and the sample), on the CPU
+as well, so the order they run in does not matter. The word times' pass runs there too. A window
+whose decoder fails on the GPU is decoded on the CPU, with a line on standard error.
+`AIL_LLM_WHISPER_GPU_DEC=0` keeps the decoder on the CPU, and that is the default where the
+half-precision products cannot run: the single-precision product works through 128 tokens however
+few there are (`=1` runs it anyway). `AIL_LLM_WHISPER_GPU_ENC=0` keeps the encoder on the CPU.
 
 Greedy decoding takes one token a step through `decode_tok1`
 ([src/media/whisper_dec.ail](../src/media/whisper_dec.ail)): each decoder layer's matrices,
@@ -3089,7 +3113,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `q35-serve-starts` | `serve --gpu-token q35` goes on from where two prompts part, and keeps the starts of several kinds |
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
-| `whisper-gpu` | `whisper --gpu`: the audio encoder on the GPU |
+| `whisper-gpu` | `whisper --gpu`: the audio encoder and decoder on the GPU |
 
 ## Layout
 
@@ -3106,6 +3130,7 @@ src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit fil
 src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
 src/media/whisper_ops.ail  products over half-precision rows, layer norm, GELU, attention, log-mel, WAV input
 src/media/whisper_gpu.ail  the audio encoder on the GPU (`whisper --gpu`)
+src/media/whisper_gpu_dec.ail  the decoder on the GPU: up to six decodes of a window a pass, the word times' pass
 src/media/whisper_dec.ail  the decoder's one-token step: weights looked up once, q/k/v in one region
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
@@ -3177,6 +3202,7 @@ tools/trace.py         keystroke trace: serve against fresh runs, timings and eq
 tools/trace-prompt.txt the trace's fixed prompt text
 tools/ahead.py         work ahead over --http: paced sessions, off against on, equality
 tools/share.py         concurrent requests over --http: K clients, solo against shared, tok/s, latency, equality
+tools/servecheck.py    serve under load: 3 clients against one-shot runs, memory mappings left behind
 tools/modecheck.py     how far an opt-in mode moves tokens and logits from the default, and the speeds
 tools/kvcheck.py       `--kv i8` against f16: exactness, tokens, long prompts' memory and speed
 tools/samebits.py      same-bits test: logits and tokens of a tiny built-in model, hashed (samebits.expect)
