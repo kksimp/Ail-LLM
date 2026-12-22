@@ -2418,18 +2418,19 @@ weights are the file's halves, activations f32; values that die inside a layer s
 by role. A segment that fails on the device runs on the CPU.
 
 - `AIL_DEMUCS_GPU` takes words, to compare: `plain` (the kernels without SIMD groups), `half`
-  (the products' keys rounded to halves in the tile), `nopf` (no loads ahead of a step),
-  `ftr2`, `fbk16`, `fbk64` (attention's rows a SIMD group and positions a block).
+  (the products' keys rounded to halves in the tile), `pf` (a step's loads ahead of the
+  step before's products), `ftr1` (attention's rows a SIMD group: 8, not 16), `fbk16`, `fbk64`
+  (its positions a block, not 32; `fbk64` is too big for an M2). On an M2 (four rounds, 180 s) `pf ftr1`,
+  the default until 2026-12-22, takes a median of 10.7 s, the default now 9.8 s, `fbk16 ftr1` 9.7 s.
 - `DM_PROF=1` prints the load's parts, each segment's times (input, device, wait, output) and the
-  stems' writing, `DM_PROF=kernels`
-  also the device time of one segment by kernel, each job run alone.
+  stems' writing, `DM_PROF=kernels` also the device time of one segment by kernel, each job run alone.
 - `tools/media/demucs_gpu_sim.sh` runs the two Metal kernels as C++ against a
   double-precision reference on any host, for every shape of product the network has.
 
 Against the CPU path on Mesa's lavapipe (a CPU Vulkan driver, `AIL_GPU=vulkan`: the plain
 kernels), 10 s of a song (two segments): every stem within 1.1e-6 (SNR 120-130 dB; a
-near-silent stem 79 dB at 7.3e-8). On an M2 (2026-12-22, quiet, two runs) a 3 min clip takes
-11.5 s with `--gpu`, against 33.5 s before these Metal kernels and the overlap and 62 s on
+near-silent stem 79 dB at 7.3e-8). On an M2 (2026-12-22, quiet) a 3 min clip takes
+9.8 s with `--gpu` (median of four), against 33.5 s before these Metal kernels and the overlap and 62 s on
 the CPU; no 16-bit sample differs from the CPU's by more than one step.
 
 `DM_GPU_TIME=1` prints a line a segment on standard error: the STFT with its write, the waveform
