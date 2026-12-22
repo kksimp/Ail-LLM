@@ -58,6 +58,12 @@ pub struct Q35Dev
     ## The one-token product's rows a threadgroup and its threads.
     gper int
     gtg int
+    ## Rows of a state a SIMD group of `q35_gdn_simd` moves on (`AIL_LLM_Q35_GDN_ROWS`).
+    grows int
+    ## One-token gate and up products make their SwiGLU themselves (`q35_mvglu`).
+    glu bool
+    ## Kernels left out of every run, for timing only (`AIL_LLM_Q35_SKIP`).
+    skip List[str]
     lnf gpu.Buffer
     inv gpu.Buffer
     x gpu.Buffer
@@ -107,9 +113,21 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
     if sh.len() == 3
         for i in 0..3
             shape[i] = sh[i].to_int() else shape[i]
+    l0 := m.layers.find(|l| l.gdn != none) else return Fail(msg: "--gpu-token q35: no gated delta net layer")
+    g0 := l0.gdn else unreachable("gdn")
+    for w in [g0.hk, g0.hv]
+        if w > 256 or (w & (w - 1)) != 0
+            return Fail(msg: "--gpu-token q35: head widths {g0.hk} and {g0.hv} must be powers of two up to 256 (the tree sums)")
     lib := dev.library(Q35_MSL) else err
         return Fail(msg: "--gpu-token q35: kernels: {err}")
     mut ps := Map[str, gpu.Pipeline]()
+    gr := (env.get("AIL_LLM_Q35_GDN_ROWS") else "4").to_int() else 4
+    grows := if [
+        1,
+        2,
+        4,
+        8,
+    ].contains(gr) and g0.nv * g0.hv % (4 * gr) == 0 and g0.hv % gr == 0 then gr else 1
     for e in [
         "q35_rms",
         "q35_gemv",
@@ -126,19 +144,23 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "--gpu-token q35: {e}: {err}")
     if fast
-        slib := dev.library(Q35_SIMD_MSL) else err
+        # The state's row width and rows a SIMD group are fixed when the kernels compile, so their loops unroll.
+        slib := dev.library("#define Q35_PER {(g0.hk / 32).max(1)}\n#define Q35_GR {grows}\n{Q35_SIMD_MSL}") else err
             return Fail(msg: "--gpu-token q35: SIMD kernels: {err}")
-        ps["q35_gdn_simd"] = slib.pipeline(dev, "q35_gdn_simd") else err
-            return Fail(msg: "--gpu-token q35: q35_gdn_simd: {err}")
+        for e in ["q35_gdn_simd", "q35_mvglu"]
+            ps[e] = slib.pipeline(dev, e) else err
+                return Fail(msg: "--gpu-token q35: {e}: {err}")
+        # The norms' sums by SIMD group, with the arguments of the tree sums (`AIL_LLM_Q35_SUMS=tree` keeps those).
+        if (env.get("AIL_LLM_Q35_SUMS") else "") != "tree"
+            ps["q35_rms"] = slib.pipeline(dev, "q35_rms_simd") else err
+                return Fail(msg: "--gpu-token q35: q35_rms_simd: {err}")
+            if g0.hv % 32 == 0
+                ps["q35_gnorm"] = slib.pipeline(dev, "q35_gnorm_simd") else err
+                    return Fail(msg: "--gpu-token q35: q35_gnorm_simd: {err}")
         ps["gemv_u4f"] = quant.gemv_u4f_pipeline_with(dev, shape[0], shape[1], shape[2]) else err
             return Fail(msg: "--gpu-token q35: gemv_u4f: {err}")
         ps["gemm_u4f"] = quant.gemm_f_pipeline(dev, Q35_BT, false, false) else err
             return Fail(msg: "--gpu-token q35: gemm_u4f: {err}")
-    l0 := m.layers.find(|l| l.gdn != none) else return Fail(msg: "--gpu-token q35: no gated delta net layer")
-    g0 := l0.gdn else unreachable("gdn")
-    for w in [g0.hk, g0.hv]
-        if w > 256 or (w & (w - 1)) != 0
-            return Fail(msg: "--gpu-token q35: head widths {g0.hk} and {g0.hv} must be powers of two up to 256 (the tree sums)")
     c := m.cfg
     mut layers := List[Q35Layer]()
     for l in m.layers
@@ -203,6 +225,9 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         emb_scale: c.emb_scale,
         gper: shape[0] * shape[1],
         gtg: 32 * shape[1],
+        grows: grows,
+        glu: fast and (env.get("AIL_LLM_Q35_GLU") else "1") != "0",
+        skip: (env.get("AIL_LLM_Q35_SKIP") else "").split(","),
         lnf: fbuf(dev, m.norm)?,
         inv: fbuf(dev, m.inv_freq)?,
         x: zbuf(dev, tm * c.dim)?,
@@ -362,8 +387,8 @@ fn Q35Dev.rms(self, x gpu.Buffer, w gpu.Buffer, out gpu.Buffer, nt int) gpu.Job
 ## The jobs of `nt` tokens at positions `pos0` on (their embeddings already in
 ## `x`), and the head and argmax of the last.
 fn Q35Dev.jobs(self, pos0 int, nt int, sfmt int) List[gpu.Job]
-    js, _ := self.named_jobs(pos0, nt, sfmt, 0)
-    js
+    js, ns := self.named_jobs(pos0, nt, sfmt, 0)
+    self.kept(js, ns)
 
 ## One token's jobs whose embedding row the device picks itself: the token in
 ## `tok[islot]` (the argmax of the step before), its own argmax to
@@ -376,9 +401,20 @@ fn Q35Dev.tok_jobs(self, pos int, sfmt int, islot int, oslot int) List[gpu.Job]
         consts: [self.dim / 64, sfmt, fbits(self.emb_scale), islot],
         n: self.dim,
     )]
-    jt, _ := self.named_jobs(pos, 1, sfmt, oslot)
-    js.extend(jt)
+    jt, ns := self.named_jobs(pos, 1, sfmt, oslot)
+    js.extend(self.kept(jt, ns))
     js
+
+## The jobs without the kernels of `AIL_LLM_Q35_SKIP` (names as `AIL_LLM_Q35_PROF` prints them): the tokens are then
+## wrong, and the time a step loses is what those kernels cost beside the others.
+fn Q35Dev.kept(self, js List[gpu.Job], ns List[str]) List[gpu.Job]
+    if self.skip == [""]
+        return js
+    mut out := List[gpu.Job]()
+    for i, j in js.enumerate()
+        if not self.skip.contains(ns[i])
+            out.push(j)
+    out
 
 ## `jobs` and each job's kernel, for `AIL_LLM_Q35_PROF`.
 fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job], List[str])
@@ -414,7 +450,7 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job],
                     p: self.ps["q35_gdn_simd"],
                     bufs: gbufs,
                     consts: gconsts,
-                    n: self.nv * self.hv * 32,
+                    n: self.nv * self.hv / self.grows * 32,
                     tg: 128,
                 ))
             else
@@ -473,15 +509,25 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job],
             tag(mut ns, js.len(), "attn o")
         js.push(self.rms(self.x, l.ln2, self.h, nt))
         tag(mut ns, js.len(), "rms")
-        js.extend(self.prod(l.gate, self.h, self.ub, self.ub, false, sfmt, nt))
-        tag(mut ns, js.len(), "prod gate up")
-        js.push(gpu.Job(
-            p: self.ps["q35_swiglu"],
-            bufs: [self.ub, self.gb],
-            consts: [self.ffn, nt * self.ffn],
-            n: nt * self.ffn,
-        ))
-        tag(mut ns, js.len(), "q35_swiglu")
+        if self.glu and nt == 1
+            js.push(gpu.Job(
+                p: self.ps["q35_mvglu"],
+                bufs: [l.gate.m.w, self.h, l.gate.m.sc, l.gate.m.bi, self.gb],
+                consts: [self.ffn, l.gate.cols / 64, sfmt],
+                n: (self.ffn + 3) / 4 * 128,
+                tg: 128,
+            ))
+            tag(mut ns, js.len(), "gate up glu")
+        else
+            js.extend(self.prod(l.gate, self.h, self.ub, self.ub, false, sfmt, nt))
+            tag(mut ns, js.len(), "prod gate up")
+            js.push(gpu.Job(
+                p: self.ps["q35_swiglu"],
+                bufs: [self.ub, self.gb],
+                consts: [self.ffn, nt * self.ffn],
+                n: nt * self.ffn,
+            ))
+            tag(mut ns, js.len(), "q35_swiglu")
         js.extend(self.prod(l.down, self.gb, self.x, self.x, true, sfmt, nt))
         tag(mut ns, js.len(), "prod down")
     # The head reads the last token's normed row (`offs`: a multiple of 256 bytes, checked at open).
@@ -670,15 +716,15 @@ Q35_SIMD_MSL := """
         constant int &nk [[buffer(6)]], constant int &nv [[buffer(7)]], constant int &hk [[buffer(8)]], constant int &hv [[buffer(9)]],
         constant int &nt [[buffer(10)]], constant int &conv [[buffer(11)]], constant int &rs [[buffer(12)]], constant int &bo [[buffer(13)]],
         uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
-        int row = int(tid) / 32;
+        int row = int(tid) / 32 * Q35_GR;
         if (row >= nv * hv) return;
         int h = row / hv;
         int j = row % hv;
         int kh = h / (nv / nk);
-        int per = hk / 32;
-        float s[8];
+        float s[Q35_GR * Q35_PER];
         device float *S0 = S + long(row) * long(hk);
-        for (int r = 0; r < per; r++) s[r] = S0[int(lane) + 32 * r];
+        for (int i = 0; i < Q35_GR; i++)
+            for (int r = 0; r < Q35_PER; r++) s[i * Q35_PER + r] = S0[i * hk + int(lane) + 32 * r];
         float ah = A[h];
         float dth = dt[h];
         for (int tt = 0; tt < nt; tt++) \{
@@ -689,13 +735,12 @@ Q35_SIMD_MSL := """
             float sp = av > 20.0f ? av : log(1.0f + exp(av));
             float g = exp(ah * sp);
             float beta = 1.0f / (1.0f + exp(-ba[long(tt) * long(rs) + bo + h]));
-            float v = c0[2 * nk * hk + h * hv + j];
             // The L2 norms of the query (then times hk^-1/2) and key heads.
-            float qv[8];
-            float kv8[8];
+            float qv[Q35_PER];
+            float kv8[Q35_PER];
             float qq = 0.0f;
             float kk = 0.0f;
-            for (int r = 0; r < per; r++) \{
+            for (int r = 0; r < Q35_PER; r++) \{
                 qv[r] = q[int(lane) + 32 * r];
                 kv8[r] = k[int(lane) + 32 * r];
                 qq += qv[r] * qv[r];
@@ -703,16 +748,105 @@ Q35_SIMD_MSL := """
             }
             float qi = rsqrt(simd_sum(qq) + 1e-6f) * rsqrt(float(hk));
             float ki = rsqrt(simd_sum(kk) + 1e-6f);
-            float kv = 0.0f;
-            for (int r = 0; r < per; r++) \{ kv8[r] *= ki; qv[r] *= qi; s[r] = s[r] * g; kv += s[r] * kv8[r]; }
-            kv = simd_sum(kv);
-            float d = (v - kv) * beta;
-            float y = 0.0f;
-            for (int r = 0; r < per; r++) \{ s[r] = s[r] + kv8[r] * d; y += s[r] * qv[r]; }
-            y = simd_sum(y);
-            if (lane == 0) o[tt * nv * hv + row] = y;
+            for (int r = 0; r < Q35_PER; r++) \{ kv8[r] *= ki; qv[r] *= qi; }
+            for (int i = 0; i < Q35_GR; i++) \{
+                float v = c0[2 * nk * hk + h * hv + j + i];
+                float kv = 0.0f;
+                for (int r = 0; r < Q35_PER; r++) \{ s[i * Q35_PER + r] = s[i * Q35_PER + r] * g; kv += s[i * Q35_PER + r] * kv8[r]; }
+                kv = simd_sum(kv);
+                float d = (v - kv) * beta;
+                float y = 0.0f;
+                for (int r = 0; r < Q35_PER; r++) \{ s[i * Q35_PER + r] = s[i * Q35_PER + r] + kv8[r] * d; y += s[i * Q35_PER + r] * qv[r]; }
+                y = simd_sum(y);
+                if (lane == 0) o[tt * nv * hv + row + i] = y;
+            }
         }
-        for (int r = 0; r < per; r++) S0[int(lane) + 32 * r] = s[r];
+        for (int i = 0; i < Q35_GR; i++)
+            for (int r = 0; r < Q35_PER; r++) S0[i * hk + int(lane) + 32 * r] = s[i * Q35_PER + r];
+    }
+
+    // `q35_rms` with its sum by SIMD group: 256 threads, 8 SIMD groups.
+    kernel void q35_rms_simd(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &epsb [[buffer(4)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        x += long(g) * long(n);
+        out += long(g) * long(n);
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{ float v = x[i]; s += v * v; }
+        sh[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int k = 0; k < 8; k++) a += sh[k];
+        float inv = rsqrt(a / float(n) + as_type<float>(epsb));
+        for (int i = int(t); i < n; i += 256) out[i] = x[i] * inv * w[i];
+    }
+
+    // `q35_gnorm` with its sum by SIMD group: `hv` threads, a multiple of 32.
+    kernel void q35_gnorm_simd(device const float *o [[buffer(0)]], device const float *z [[buffer(1)]], device const float *w [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &hv [[buffer(4)]], constant int &epsb [[buffer(5)]],
+        constant int &nv [[buffer(6)]], constant int &zs [[buffer(7)]], constant int &zo [[buffer(8)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        int i = int(g) * hv + int(t);
+        float v = o[i];
+        sh[sg] = simd_sum(v * v);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int k = 0; k < hv / 32; k++) a += sh[k];
+        float inv = rsqrt(a / float(hv) + as_type<float>(epsb));
+        long zi = long(int(g) / nv) * long(zs) + long(zo) + long((int(g) % nv) * hv + int(t));
+        float zv = z[zi];
+        out[i] = v * inv * w[t] * (zv / (1.0f + exp(-zv)));
+    }
+
+    // One token's MLX 4-bit gate and up products and their SwiGLU: a SIMD group makes row `r` of the gate and row `r` of
+    // up (`rows` further on) and writes `silu(gate) * up`, so nothing is stored in between and no work is done twice.
+    // Four SIMD groups a threadgroup, a lane 16-byte chunks of a row, as std.gpu.52's `gemv_u4f` in its 2,4,1 shape.
+    static inline float q35_sc(ushort h, int sfmt) \{
+        return sfmt == 1 ? as_type<float>(uint(h) << 16) : float(as_type<half>(h));
+    }
+    kernel void q35_mvglu(device const uchar *w [[buffer(0)]], device const float4 *x4 [[buffer(1)]],
+        device const ushort *sc [[buffer(2)]], device const ushort *bi [[buffer(3)]], device float *out [[buffer(4)]],
+        constant int &rows [[buffer(5)]], constant int &groups [[buffer(6)]], constant int &sfmt [[buffer(7)]],
+        uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        int row0 = int(tg) * 4 + int(sg);
+        if (row0 >= rows) return;
+        long rb = long(groups) * 32;
+        float part[2];
+        part[0] = 0.0f;
+        part[1] = 0.0f;
+        for (int c = int(lane); c < groups * 2; c += 32) \{
+            int g = c / 2;
+            uint4 v[2];
+            for (int r = 0; r < 2; r++) v[r] = *(device const uint4 *)(w + long(row0 + r * rows) * rb + long(16 * c));
+            device const float4 *u = x4 + 8 * c;
+            float4 u0 = u[0], u1 = u[1], u2 = u[2], u3 = u[3], u4 = u[4], u5 = u[5], u6 = u[6], u7 = u[7];
+            float4 l0 = float4(u0.x, u0.z, u1.x, u1.z), h0 = float4(u0.y, u0.w, u1.y, u1.w);
+            float4 l1 = float4(u2.x, u2.z, u3.x, u3.z), h1 = float4(u2.y, u2.w, u3.y, u3.w);
+            float4 l2 = float4(u4.x, u4.z, u5.x, u5.z), h2 = float4(u4.y, u4.w, u5.y, u5.w);
+            float4 l3 = float4(u6.x, u6.z, u7.x, u7.z), h3 = float4(u6.y, u6.w, u7.y, u7.w);
+            float4 sx4 = (l0 + l1) + (l2 + l3) + ((h0 + h1) + (h2 + h3));
+            float sumx = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+            for (int r = 0; r < 2; r++) \{
+                uint4 wv = v[r];
+                float4 a = float4(as_type<uchar4>(wv.x & 0x0F0F0F0Fu)) * l0;
+                a = fma(float4(as_type<uchar4>(wv.y & 0x0F0F0F0Fu)), l1, a);
+                a = fma(float4(as_type<uchar4>(wv.z & 0x0F0F0F0Fu)), l2, a);
+                a = fma(float4(as_type<uchar4>(wv.w & 0x0F0F0F0Fu)), l3, a);
+                a = fma(float4(as_type<uchar4>((wv.x >> 4) & 0x0F0F0F0Fu)), h0, a);
+                a = fma(float4(as_type<uchar4>((wv.y >> 4) & 0x0F0F0F0Fu)), h1, a);
+                a = fma(float4(as_type<uchar4>((wv.z >> 4) & 0x0F0F0F0Fu)), h2, a);
+                a = fma(float4(as_type<uchar4>((wv.w >> 4) & 0x0F0F0F0Fu)), h3, a);
+                float d = (a.x + a.y) + (a.z + a.w);
+                long k = long(row0 + r * rows) * long(groups) + long(g);
+                part[r] = fma(q35_sc(sc[k], sfmt), d, fma(q35_sc(bi[k], sfmt), sumx, part[r]));
+            }
+        }
+        float ga = simd_sum(part[0]);
+        float up = simd_sum(part[1]);
+        if (lane == 0) out[row0] = ga / (1.0f + exp(-ga)) * up;
     }
 """
 
