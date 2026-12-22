@@ -382,8 +382,9 @@ other engine ran in the same session.
 
 acestep.cpp runs with `--vae-chunk 256 --vae-overlap 32` on this machine (its default decode does not fit in 8 GB). Whole
 commands are timed, start and load included. A third final song of 30 s was stopped by the job's memory guard after
-its DiT (47.0 s): swap had grown by 661 MB, past the 512 MB limit. Peaks of the final songs, ours and theirs: 1.85 and
-1.67 GB (30 s), 1.91 and 1.73 GB (180 s). With the same codes and seed the two programs' audio agrees to 31.4 dB (30 s)
+its DiT (47.0 s): swap had grown by 661 MB, past the 512 MB limit. Peak memory footprint of the final songs
+(`/usr/bin/time -l`), ours and theirs: 1.85 and 1.67 GB (30 s), 1.91 and 1.73 GB (180 s). Peak resident memory (30 s):
+1.55 to 1.57 and 2.92 to 2.96 GB. With the same codes and seed the two programs' audio agrees to 31.4 dB (30 s)
 and 33.8 dB (180 s). With the attention and norms of #574 and the loops of
 [kksimp/ail#2984](https://github.com/kksimp/ail/pull/2984), not pinned yet, the 198-token prompt took 1,078 ms.
 

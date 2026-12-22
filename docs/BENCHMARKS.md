@@ -168,7 +168,8 @@ Peak memory of the same runs:
 
 | task | ail-llm | other engine |
 |---|---|---|
-| final song of 180 s | 1.91 GB | **acestep.cpp 1.73 GB** |
+| final song of 180 s (memory footprint) | 1.91 GB | **acestep.cpp 1.73 GB** |
+| final song of 30 s (resident memory) | **1.6 GB** | acestep.cpp 2.9 to 3.0 GB |
 | split into stems | **1.9 GB** | demucs-mlx 5.3 GB |
 | transcribe the song | **0.9 GB** | mlx-whisper 4.0 GB |
 | align 180 s of speech | **0.67 GB** | PyTorch 1.36 GB |
