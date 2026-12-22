@@ -364,6 +364,8 @@ other engine ran in the same session.
 | the same | 13.53, 13.44 s | a69483f4 | as above | as above |
 | the same, before the files are read ahead | 15.39 s | 0596ca46, `AIL_ACE_GPU_WARM=off`, median of 5 | as above | as above |
 | song of 180 s | 63.20 s (DiT 24.8, VAE 32.2) | 0596ca46, one run | acestep.cpp 168.0 s, best of 2 | earlier the same day |
+| song of 30 s, SFT Q8_0, 50 steps, guidance 7 | 57.27, 56.31 s (DiT 47.0, 46.8; decode 6.1) | f7e737e9, two runs | acestep.cpp 5212e209: 84.71, 83.70, 85.76 s (DiT 50.5; decode 20.1 to 20.2) | same session, alternating |
+| song of 180 s, the same | 334.23 s (DiT 294.1, decode 33.2) | f7e737e9, one run | acestep.cpp 461.71 s (DiT 317.7, decode 127.9), one run | same session |
 | stems of 180 s | 9.77 s | the options 8ff581be makes the default, median of 4 | demucs-mlx 10.6 s, one run | earlier the same day |
 | the same | 10.47 s | a69483f4, one run | as above | as above |
 | words of a 10.4 s clip | 3.89, 2.78 s | 3dfe958a | mlx-whisper 0.4.3: 8.24, 8.31 s | same session |
@@ -379,8 +381,31 @@ other engine ran in the same session.
 | lyric assistant, prompt of 198 tokens | 1,249 and 1,211 ms | a69483f4 | mlx-lm 1,010 to 1,024 ms | earlier the same day |
 
 acestep.cpp runs with `--vae-chunk 256 --vae-overlap 32` on this machine (its default decode does not fit in 8 GB). Whole
-commands are timed, start and load included. With the attention and norms of #574 and the loops of
+commands are timed, start and load included. A third final song of 30 s was stopped by the job's memory guard after
+its DiT (47.0 s): swap had grown by 661 MB, past the 512 MB limit. Peak memory footprint of the final songs
+(`/usr/bin/time -l`), ours and theirs: 1.85 and 1.67 GB (30 s), 1.91 and 1.73 GB (180 s). Peak resident memory (30 s):
+1.55 to 1.57 and 2.92 to 2.96 GB. With the same codes and seed the two programs' audio agrees to 31.4 dB (30 s)
+and 33.8 dB (180 s). With the attention and norms of #574 and the loops of
 [kksimp/ail#2984](https://github.com/kksimp/ail/pull/2984), not pinned yet, the 198-token prompt took 1,078 ms.
+
+## Speech recognition (RTX 3070, 2026-12-22)
+
+Kaleb's desktop PC (Ryzen 9 5900X, driver 621.47, native Windows), idle at the start. ail-llm 8f354317: main 1724e014 with
+opt-in number formats, timed here at main's defaults. openai-whisper 20250625, torch 2.16.0 with CUDA 13.2, half
+precision. No fallback. ail-llm's rows are the first of three runs. Seconds.
+
+| clip | engine | whole command | loading | transcribing | encoder | decoder |
+|---|---|---|---|---|---|---|
+| 60 s of speech | ail-llm CUDA | 9.80 | 0.82 | 8.73 | 6.66 | 1.79 |
+| 60 s of speech | ail-llm Vulkan | 9.36 | 0.93 | 8.12 | 6.03 | 1.82 |
+| 90 s song | ail-llm CUDA | 12.31 | 0.83 | 11.23 | 8.89 | 2.06 |
+| 90 s song | ail-llm Vulkan | 11.66 | 0.93 | 10.42 | 8.02 | 2.09 |
+
+ail-llm on the CPU: 16.09 s (speech) and 20.22 s (song, encoder 17.56), one run each. openai-whisper: 13.28 and 13.78 s, 8.2 s of
+each loading. Its first transcription then took 4.48 and 4.99 s; in a
+process that had already transcribed, with its fallback on, 2.30 and 2.33 s (speech) and 2.81 s twice (song, encoder
+1.04 s). ail-llm's words and word times on the GPU are its CPU path's. Against openai-whisper the words of the speech are
+the same, and 113 of the song's 116.
 
 ## Cloud box (4-core x86, noisy by about 10%)
 
