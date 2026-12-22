@@ -2291,8 +2291,7 @@ With `--device MTL0` one task reads the models' files from end to end, in the or
 the text encoder computes, and a small GPU job takes the DiT's pages over before the first step
 ([src/media/ace_dit_warm.ail](../src/media/ace_dit_warm.ail)). A Mac with 8 GB does not keep the 3 GB from
 one song to the next, so without it the condition encoder and the first step wait for the disk page by page.
-M2, 30 s song, medians of 5 runs each: 18.6 -> 15.9 s, first step 2.6 -> 0.94 s, same bytes, peak memory 1.72 GB
-either way. `AIL_ACE_GPU_WARM=off` turns it off.
+M2, medians of 5 runs each: a 30 s song 15.4 -> 13.0 s, first step 2.1-2.4 -> 0.53-0.55 s, same bytes, peak memory 1.69 GB. `AIL_ACE_GPU_WARM=off` turns it off.
 
 ## The music DiT (`ace-dit`)
 
@@ -2832,6 +2831,26 @@ The collector runs at half the live bytes; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` i
 taps a step (convs 1-6) run on the same register tiles inside `std.audio.conv`. `AIL_W2V_PANELS=0` keeps `scores32_f32`.
 Cloud, 4 cores: speech 22.7 -> 21.1 s, carol 17.7 -> 15.5 s. `--check` also prints the
 largest ctc difference.
+
+`--gpu` ([src/media/w2v_gpu.ail](../src/media/w2v_gpu.ail)) runs the whole model on the system's GPU
+through `std.gpu` (Metal, Vulkan or CUDA), from the 16 kHz samples to the letters' scores; the softmax and
+the alignment stay on the CPU. The first convolution's output is made in parts and never held whole, since
+its norm is over the window. On Metal the products, the convolutions but the first, and the attention run on
+the SIMD-group kernels of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gpu_simd.ail), with the weights in
+half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
+device, with `AIL_W2V_GPU=plain`, or where those kernels do not compile, `std.gpu`'s plain ones run with the
+file's own singles. The CPU's panels are not made. A window the GPU fails runs on the CPU, with a line on
+standard error. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
+window's time goes. `AIL_W2V_GPU=pf` issues a step's loads ahead (slower on an M2).
+
+M2, medians of 3, against PyTorch 2.10 on its CPU (before `pf` was turned off, which takes another 6-7% off the alignment):
+
+| clip | `--gpu`: align, whole run, peak memory | PyTorch |
+|---|---|---|
+| 180 s of speech | 2.32 s, 2.88 s, 674 MB | 3.85 s, 4.91 s, 1361 MB |
+| 139 s carol | 1.73 s, 2.20 s, 612 MB | 3.07 s, 4.10 s, 1646 MB |
+
+Every word time is PyTorch's but one, a word whose end is a toss-up (its score is 0.0) and moves on the CPU too.
 
 ## The music VAE (`ace vae`)
 

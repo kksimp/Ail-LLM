@@ -178,7 +178,7 @@ static bool dispatch(int groups) {
 struct Prod {
     const char *name;
     int heads, cin, kh, kw, hin, win, ho, wo;
-    int sh = 1, sw = 1, ph = 0, pw = 0, dh = 1, dw = 1, pwid = 0, omy = 1, oay = 0, omx = 1, oax = 0, oh = 0, ow = 0, flags = 1;
+    int sh = 1, sw = 1, ph = 0, pw = 0, dh = 1, dw = 1, pwid = 0, omy = 1, oay = 0, omx = 1, oax = 0, oh = 0, ow = 0, flags = 1, xs = 0;
 };
 
 static std::mt19937 rng(2026);
@@ -186,20 +186,24 @@ static float rnd() { return std::uniform_real_distribution<float>(-1.0f, 1.0f)(r
 
 static int product(Prod p, double &worst) {
     if (!p.pwid) p.pwid = p.heads, p.oh = p.ho, p.ow = p.wo;
+    if (!p.xs) p.xs = p.cin;
     int kk = p.kh * p.kw * p.cin, wst = (kk + 15) / 16 * 16, n = p.ho * p.wo;
-    std::vector<half4> wa(size_t(p.heads) * wst / 4, half4(half(0)));
-    std::vector<float4> xa4((size_t(p.hin) * p.win * p.cin + 3) / 4);
-    half *w = (half *)wa.data();
+    std::vector<DM_WT4> wa(size_t(p.heads) * wst / 4, DM_WT4(DM_WT(0)));
+    std::vector<float4> xa4((size_t(p.hin) * p.win * p.xs + 3) / 4);
+    DM_WT *w = (DM_WT *)wa.data();
     float *x = (float *)xa4.data();
     std::vector<float> bias(p.heads), out(size_t(p.oh) * p.ow * p.pwid, NAN);
     for (int h = 0; h < p.heads; h++) {
         bias[h] = rnd();
-        for (int k = 0; k < kk; k++) w[size_t(h) * wst + k] = half(rnd());
+        for (int k = 0; k < kk; k++) w[size_t(h) * wst + k] = DM_WT(rnd());
     }
     // short of a multiple of four, the numbers past the input are NaN: read, they spoil the output
-    for (size_t e = 0; e < xa4.size() * 4; e++) x[e] = e < size_t(p.hin) * p.win * p.cin ? rnd() : NAN;
+    for (size_t e = 0; e < xa4.size() * 4; e++) x[e] = e < size_t(p.hin) * p.win * p.xs && int(e % p.xs) < p.cin ? rnd() : NAN;
+    // a sum onto what the output holds
+    std::vector<float> was(out.size());
+    if (p.flags & 32) for (size_t e = 0; e < out.size(); e++) was[e] = out[e] = rnd();
     int gr = ((n + 63) / 64) * ((p.heads + DM_BN - 1) / DM_BN);
-    int xs = p.cin, ost = p.pwid;
+    int xs = p.xs, ost = p.pwid;
     body = [&](uint g, uint t) {
         dmg_mm(w, x, bias.data(), out.data(), n, p.heads, kk, p.cin, p.kw, p.wo, p.hin, p.win, p.sh, p.sw, p.ph, p.pw, p.dh, p.dw,
                xs, wst, ost, p.pwid, p.omy, p.oay, p.omx, p.oax, p.oh, p.ow, p.flags, g, t, t / 32, t % 32);
@@ -215,7 +219,7 @@ static int product(Prod p, double &worst) {
             int hi = r * p.sh - p.ph + i * p.dh, wi = c * p.sw - p.pw + j * p.dw;
             if (hi < 0 || hi >= p.hin || wi < 0 || wi >= p.win) continue;
             for (int k = 0; k < p.cin; k++) {
-                float xv = x[(size_t(hi) * p.win + wi) * p.cin + k];
+                float xv = x[(size_t(hi) * p.win + wi) * p.xs + k];
                 double pr = double(w[size_t(h) * wst + size_t(i * p.kw + j) * p.cin + k]) * double(DM_XH ? float(half(xv)) : xv);
                 s += pr;
                 a += std::fabs(pr);
@@ -223,11 +227,14 @@ static int product(Prod p, double &worst) {
         }
         if (p.flags & 4) s = 0.5 * s * (1.0 + std::erf(s * 0.70710678118654752));
         size_t at = (size_t(y) * p.ow + xo) * p.pwid + h % p.pwid;
+        if (p.flags & 32) s += was[at];
         want[at] = s;
         mag[at] = a;
     }
     int bad = 0;
     for (size_t e = 0; e < out.size(); e++) {
+        // a place no key goes to stays as it was
+        if (std::isnan(want[e]) && std::isnan(out[e])) continue;
         double err = std::fabs(out[e] - want[e]);
         if (!(err <= 1e-6 + 4e-7 * mag[e])) bad++;
         if (!(err <= worst)) worst = std::isnan(err) ? INFINITY : err;
@@ -283,13 +290,17 @@ int main() {
         {.name = "transposed, frequency", .heads = 4 * 48, .cin = 96, .kh = 2, .kw = 1, .hin = 8, .win = 9, .ho = 9, .wo = 9, .ph = 1, .pwid = 48, .omy = 4, .oay = -2, .oh = 32, .ow = 9, .flags = 13},
         {.name = "transposed, time", .heads = 4 * 8, .cin = 48, .kh = 1, .kw = 2, .hin = 1, .win = 65, .ho = 1, .wo = 66, .pw = 1, .pwid = 8, .omx = 4, .oax = -2, .oh = 1, .ow = 259, .flags = 1},
         {.name = "linear", .heads = 512, .cin = 512, .kh = 1, .kw = 1, .hin = 1, .win = 70, .ho = 1, .wo = 70, .flags = 5},
+        {.name = "aligner, sum", .heads = 768, .cin = 768, .kh = 1, .kw = 1, .hin = 1, .win = 65, .ho = 1, .wo = 65, .flags = 33},
+        {.name = "aligner, conv by 2", .heads = 512, .cin = 512, .kh = 1, .kw = 3, .hin = 1, .win = 81, .ho = 1, .wo = 40, .sw = 2, .flags = 4},
+        {.name = "aligner, conv into later rows", .heads = 128, .cin = 64, .kh = 1, .kw = 2, .hin = 1, .win = 80, .ho = 1, .wo = 40, .sw = 2, .pwid = 128, .oax = 7, .oh = 1, .ow = 47, .flags = 0},
+        {.name = "aligner, positions", .heads = 48, .cin = 48, .kh = 1, .kw = 128, .hin = 1, .win = 167, .ho = 1, .wo = 40, .xs = 768},
         {.name = "linear, no bias", .heads = 384, .cin = 512, .kh = 1, .kw = 1, .hin = 1, .win = 65, .ho = 1, .wo = 65, .flags = 0},
     };
     int bad = 0;
     double wp = 0.0, wa = 0.0;
     for (const Prod &p : ps) bad += product(p, wp);
     for (auto [q, k, h] : {std::array<int, 3>{70, 131, 8}, {33, 64, 2}, {1, 1, 1}, {64, 16, 3}, {9, 200, 8}}) bad += attention(q, k, h, wa);
-    printf("BN %d WM %d XH %d PF %d FBK %d FTR %d: %s, largest error %.3g (products) %.3g (attention)\n", DM_BN, DM_WM, DM_XH, DM_PF,
-           DM_FBK, DM_FTR, bad ? "FAIL" : "ok", wp, wa);
+    printf("BN %d WM %d XH %d PF %d FBK %d FTR %d WF %d: %s, largest error %.3g (products) %.3g (attention)\n", DM_BN, DM_WM, DM_XH, DM_PF,
+           DM_FBK, DM_FTR, DM_WF, bad ? "FAIL" : "ok", wp, wa);
     return bad ? 1 : 0;
 }
