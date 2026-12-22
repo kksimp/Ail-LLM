@@ -1,0 +1,446 @@
+# The voice converter's pitch tracker on the GPU (`seedvc convert|run --gpu`): the U-shaped network's convolutions, from the
+# mels to the three-channel picture; the GRU over the frames, a token at a time, stays on the CPU (`sv_pitch_bins`). The
+# products are std.gpu.conv's 2-D one over half-precision weights, the batch norm after a convolution folded into them as
+# on the CPU. f32 sums in the GPU's order: not the CPU path's bits.
+#
+# A level's skip and what comes up to it lie side by side in one buffer from the start: the way down keeps its picture in
+# the skip's channels, the way up fills the others, and nothing is copied.
+use std.env
+use std.gpu
+use std.gpu.conv
+use std.io
+use std.time
+
+## A convolution: its weights from number `wat` of the tracker's buffer, `heads` filters of `kk` x `kk` x `cin`.
+struct SvpConv
+    wat int
+    b gpu.Buffer
+    heads int
+    cin int
+    kk int
+    relu bool
+    up bool
+
+## A residual block: two 3x3 convolutions and, where the width changes, the 1x1 shortcut (else empty).
+struct SvpBlock
+    c0 SvpConv
+    c3 SvpConv
+    short List[SvpConv]
+
+struct SvpUp
+    up SvpConv
+    blocks List[SvpBlock]
+
+## A picture of `c` channels in `b`: position `p`'s numbers start at `at + p * s`.
+struct SvpImg
+    b gpu.Buffer
+    c int
+    s int
+    at int
+
+## The tracker's convolutions and kernels on the device.
+pub struct SvPitchGpu
+    dev gpu.Device
+    cv conv.Conv2
+    pool gpu.Pipeline
+    w gpu.Buffer
+    enc List[List[SvpBlock]]
+    mid List[SvpBlock]
+    dec List[SvpUp]
+    cnn SvpConv
+    zero gpu.Buffer
+
+## Puts the tracker's convolutions on the device one after another in one buffer.
+struct SvpLoad
+    dev gpu.Device
+    wt SvWeights
+    fold gpu.Pipeline
+    # The file's numbers of one convolution, and its channels' factors.
+    raw gpu.Buffer
+    k gpu.Buffer
+    w gpu.Buffer
+    at int
+    bs List[gpu.Buffer]
+
+## Convolution `name`, its batch norm folded in: filters in the order `[row][column][in]`, times the norm's factor.
+fn SvpLoad.conv(mut self, name str) SvpConv ! Fail
+    t := self.wt.w.get(name) else return Fail(msg: "seedvc --gpu: no tensor {name}")
+    up := name.contains(".conv1.0.")
+    co := if up then t.shape[1] else t.shape[0]
+    ci := if up then t.shape[0] else t.shape[1]
+    kk := t.shape[2]
+    n := co * ci * kk * kk
+    if t.shape[3] != kk or t.nbytes != 4 * n
+        return Fail(msg: "seedvc --gpu: unsupported convolution {name}")
+    bn := sv_bn_of(self.wt, name)
+    k, bias := if bn
+        == "" then ([1.0 for _i in 0..co], self.wt.vec("{name.slice(0, name.len() - 7)}.bias")) else sv_bn_fold(
+            self.wt,
+            bn,
+            co,
+        )
+    self.k.write_f32(k)
+    svg_put(self.wt, self.raw, 0, t.off, t.nbytes)
+    j := gpu.Job(
+        p: self.fold,
+        bufs: [self.raw, self.k, self.w],
+        consts: [co, ci, kk * kk, if up then 1 else 0, self.at, n],
+        n: n,
+    )
+    self.dev.run_all([j]) else e
+        return svg_err(e)
+    self.wt.let_go(name)
+    c := SvpConv(
+        wat: self.at,
+        b: svg_vec(self.dev, bias)?,
+        heads: co,
+        cin: ci,
+        kk: kk,
+        relu: bn != "",
+        up: up,
+    )
+    self.bs.push(c.b)
+    self.at += n
+    c
+
+## The residual blocks `p.0`, `p.1`, ...
+fn SvpLoad.blocks(mut self, p str) List[SvpBlock] ! Fail
+    mut bs := List[SvpBlock]()
+    while self.wt.has("{p}.{bs.len()}.conv.0.weight")
+        q := "{p}.{bs.len()}"
+        c0 := self.conv("{q}.conv.0.weight")?
+        c3 := self.conv("{q}.conv.3.weight")?
+        mut short := List[SvpConv]()
+        if self.wt.has("{q}.shortcut.weight")
+            short.push(self.conv("{q}.shortcut.weight")?)
+        elif c0.cin != c3.heads
+            return Fail(msg: "seedvc --gpu: no shortcut in {q}")
+        bs.push(SvpBlock(c0: c0, c3: c3, short: short))
+    if bs.is_empty()
+        return Fail(msg: "seedvc --gpu: no blocks {p}")
+    bs
+
+## The tracker of `wt` on the device `dev`.
+pub fn sv_pitch_gpu(dev gpu.Device, wt SvWeights) SvPitchGpu ! Fail
+    cv := conv.open2(dev, conv.Kind2(f16: true)) else e
+        return svg_err(e)
+    svp_open(dev, wt, cv)
+
+## `sv_pitch_gpu` with the product `cv`.
+fn svp_open(dev gpu.Device, wt SvWeights, cv conv.Conv2) SvPitchGpu ! Fail
+    lib := dev.library(SVP_MSL) else e
+        return svg_err(e)
+    fold := lib.pipeline(dev, "svp_fold") else e
+        return svg_err(e)
+    pool := lib.pipeline(dev, "svp_pool") else e
+        return svg_err(e)
+    sizes := [
+        wt.w[n].nbytes / 4
+        for n in wt.names() if n.starts_with("pitch.")
+            and n.ends_with(".weight")
+            and wt.shape(n).len() == 4
+    ]
+    if sizes.is_empty()
+        return Fail(msg: "seedvc --gpu: no pitch tracker")
+    mut ld := SvpLoad(
+        dev: dev,
+        wt: wt,
+        fold: fold,
+        raw: svg_buf(dev, sizes.max() else 0)?,
+        k: svg_buf(dev, 4096)?,
+        w: svg_buf(dev, (sizes.sum() + 1) / 2)?,
+        at: 0,
+        bs: List[gpu.Buffer](),
+    )
+    g := ld.net(cv, pool) else err
+        for b in ld.bs
+            b.release()
+        for b in [ld.raw, ld.k, ld.w]
+            b.release()
+        return err
+    ld.raw.release()
+    ld.k.release()
+    g
+
+fn SvpLoad.net(mut self, cv conv.Conv2, pool gpu.Pipeline) SvPitchGpu ! Fail
+    mut enc := List[List[SvpBlock]]()
+    while self.wt.has("pitch.unet.encoder.layers.{enc.len()}.conv.0.conv.0.weight")
+        enc.push(self.blocks("pitch.unet.encoder.layers.{enc.len()}.conv")?)
+    mut mid := List[SvpBlock]()
+    mut l := 0
+    while self.wt.has("pitch.unet.intermediate.layers.{l}.conv.0.conv.0.weight")
+        mid.extend(self.blocks("pitch.unet.intermediate.layers.{l}.conv")?)
+        l += 1
+    mut dec := List[SvpUp]()
+    while self.wt.has("pitch.unet.decoder.layers.{dec.len()}.conv1.0.weight")
+        p := "pitch.unet.decoder.layers.{dec.len()}"
+        up := self.conv("{p}.conv1.0.weight")?
+        dec.push(SvpUp(up: up, blocks: self.blocks("{p}.conv2")?))
+    cnn := self.conv("pitch.cnn.weight")?
+    zero := svg_vec(self.dev, [0.0 for _i in 0..64])?
+    self.bs.push(zero)
+    if enc.is_empty() or mid.is_empty() or mid[0].short.is_empty() or dec.len() != enc.len()
+        return Fail(msg: "seedvc --gpu: unsupported pitch tracker")
+    for i in 0..enc.len()
+        if enc[i][0].short.is_empty() or dec[i].blocks[0].short.is_empty()
+            return Fail(msg: "seedvc --gpu: unsupported pitch tracker")
+    SvPitchGpu(
+        dev: self.dev,
+        cv: cv,
+        pool: pool,
+        w: self.w,
+        enc: enc,
+        mid: mid,
+        dec: dec,
+        cnn: cnn,
+        zero: zero,
+    )
+
+## Convolution `c` of the `h` x `w` picture `x` into `y`; with `res` added to what `y` holds.
+fn SvPitchGpu.job(self, c SvpConv, h int, w int, x SvpImg, y SvpImg, res bool) gpu.Job ! Fail
+    pad := c.kk / 2
+    st := if c.up then 2 else 1
+    s := conv.Shape2(
+        h: h,
+        w: w,
+        cin: c.cin,
+        heads: c.heads,
+        kh: c.kk,
+        kw: c.kk,
+        sh: st,
+        sw: st,
+        ph: pad,
+        pw: pad,
+        transposed: c.up,
+        oph: st - 1,
+        opw: st - 1,
+        xs: x.s,
+        xat: x.at,
+        ostride: y.s,
+        obase: y.at,
+        wat: c.wat,
+        slope: if c.relu then 0.0 else 1.0,
+        res: res,
+    )
+    self.cv.job(self.w, x.b, c.b, if res then y.b else self.zero, y.b, s) else e
+        return svg_err(e)
+
+## Residual blocks `bs` from `x` to `y`, through `t`.
+fn SvPitchGpu.run_blocks(
+    self,
+    bs List[SvpBlock],
+    h int,
+    w int,
+    x SvpImg,
+    y SvpImg,
+    t gpu.Buffer,
+) List[gpu.Job] ! Fail
+    mut js := List[gpu.Job]()
+    mut at := x
+    for b in bs
+        m := SvpImg(b: t, c: b.c0.heads, s: b.c0.heads, at: 0)
+        js.push(self.job(b.c0, h, w, at, m, false)?)
+        for s in b.short
+            js.push(self.job(s, h, w, at, y, false)?)
+        js.push(self.job(b.c3, h, w, m, y, true)?)
+        at = y
+    js
+
+## The picture after the last convolution, `[time][band][channel]`, of `t` frames of `nm` normed mels (`x`; both a multiple
+## of 2 to the power of the levels).
+fn SvPitchGpu.run(self, x List[float], t int, nm int) List[float] ! Fail
+    mut all := List[gpu.Buffer]()
+    y := self.run_in(x, t, nm, mut all) else err
+        for b in all
+            b.release()
+        return err
+    for b in all
+        b.release()
+    y
+
+fn SvPitchGpu.run_in(
+    self,
+    x List[float],
+    t int,
+    nm int,
+    mut all List[gpu.Buffer],
+) List[float] ! Fail
+    nl := self.enc.len()
+    mut big := 1
+    mut cats := List[SvpImg]()
+    # Level `l`: what comes up (`c` channels), then the skip.
+    for l in 0..nl
+        c := self.dec[nl - 1 - l].up.heads
+        sk := self.enc[l][0].c3.heads
+        px := (t >> l) * (nm >> l)
+        b := svg_buf(self.dev, px * (c + sk))?
+        all.push(b)
+        cats.push(SvpImg(b: b, c: sk, s: c + sk, at: c))
+        big = big.max(px * c.max(sk))
+    mc := self.mid[0].c3.heads
+    tb := svg_buf(self.dev, big.max((t >> nl) * (nm >> nl) * mc))?
+    all.push(tb)
+    # The picture between levels: pooled on the way down, a level's result on the way up.
+    db := svg_buf(self.dev, big)?
+    all.push(db)
+    mb := svg_buf(self.dev, (t >> nl) * (nm >> nl) * mc)?
+    all.push(mb)
+    ib := svg_vec(self.dev, x)?
+    all.push(ib)
+    ob := svg_buf(self.dev, t * nm * self.cnn.heads)?
+    all.push(ob)
+    mut chunks := List[List[gpu.Job]]()
+    mut at := SvpImg(b: ib, c: 1, s: 1, at: 0)
+    for l in 0..nl
+        h := t >> l
+        w := nm >> l
+        k := cats[l]
+        mut js := self.run_blocks(self.enc[l], h, w, at, k, tb)?
+        n := h / 2 * (w / 2) * k.c
+        js.push(gpu.Job(p: self.pool, bufs: [k.b, db], consts: [w, k.c, k.s, k.at, n], n: n))
+        at = SvpImg(b: db, c: k.c, s: k.c, at: 0)
+        chunks.push(js)
+    m := SvpImg(b: mb, c: mc, s: mc, at: 0)
+    chunks.push(self.run_blocks(self.mid, t >> nl, nm >> nl, at, m, tb)?)
+    at = m
+    for i in 0..nl
+        l := nl - 1 - i
+        k := cats[l]
+        d := self.dec[i]
+        both := SvpImg(b: k.b, c: k.s, s: k.s, at: 0)
+        mut js := [self.job(d.up, t >> (l + 1), nm >> (l + 1), at, both, false)?]
+        c := d.blocks[0].c3.heads
+        y := SvpImg(b: db, c: c, s: c, at: 0)
+        js.extend(self.run_blocks(d.blocks, t >> l, nm >> l, both, y, tb)?)
+        at = y
+        chunks.push(js)
+    chunks.push([
+        self.job(
+            self.cnn,
+            t,
+            nm,
+            at,
+            SvpImg(b: ob, c: self.cnn.heads, s: self.cnn.heads, at: 0),
+            false,
+        )?,
+    ])
+    self.dev.run_chunks(chunks) else e
+        return svg_err(e)
+    ob.read_f32(t * nm * self.cnn.heads)
+
+## `SvPitch.salience` with the convolutions on the device.
+fn SvPitchGpu.salience(self, wt SvWeights, mel List[float], nf int) List[float] ! Fail
+    nm := 128
+    r := 1 << self.enc.len()
+    t := (nf + r - 1) / r * r
+    mut x := mel
+    x.extend([0.0 for _i in 0..(t - nf) * nm])
+    y := self.run(sv_bn(wt, "pitch.unet.encoder.bn", x, 1, false), t, nm)?
+    oc := self.cnn.heads
+    # As in `SvPitch.salience`.
+    feat := [y[(q * nm + f) * oc + ch] for q in 0..t for ch in 0..oc for f in 0..nm]
+    sv_pitch_bins(wt, feat, t, nf)
+
+## Frees the tracker's buffers.
+pub fn SvPitchGpu.close(self)
+    mut cs := [self.cnn]
+    mut bs := self.mid
+    for e in self.enc
+        bs.extend(e)
+    for d in self.dec
+        cs.push(d.up)
+        bs.extend(d.blocks)
+    for b in bs
+        cs.extend([b.c0, b.c3])
+        cs.extend(b.short)
+    for c in cs
+        c.b.release()
+    self.w.release()
+    self.zero.release()
+
+## The saliences of each of `mels` (`[frame][band]`, 128 bands) on the device `dev`: the tracker goes up for them and is let
+## go after. `SV_GPU_CHECK=1` prints how far they and the pitch are from the CPU's.
+pub fn sv_saliences_gpu(
+    dev gpu.Device,
+    wt SvWeights,
+    mels List[List[float]],
+) List[List[float]] ! Fail
+    if (env.get("SV_GPU_FAIL") else "") == "pitch"
+        return Fail(msg: "SV_GPU_FAIL")
+    t0 := time.mono_ns()
+    g := sv_pitch_gpu(dev, wt)?
+    up := time.since_ms(t0)
+    mut out := List[List[float]]()
+    for m in mels
+        s := g.salience(wt, m, m.len() / 128) else err
+            g.close()
+            return err
+        out.push(s)
+    g.close()
+    run := time.since_ms(t0) - up
+    if (env.get("SV_GPU_CHECK") else "") == "1"
+        p := sv_pitch(wt)
+        for i, m in mels.enumerate()
+            nf := m.len() / 128
+            want := p.salience(m, nf)
+            _mx, snr := sv_compare(out[i], want)
+            a := sv_decode_f0(out[i], nf, 0.03)
+            b := sv_decode_f0(want, nf, 0.03)
+            mut voiced := 0
+            mut far := 0.0
+            for t in 0..nf
+                if (a[t] == 0.0) != (b[t] == 0.0)
+                    voiced += 1
+                elif b[t] > 0.0
+                    far = far.max((a[t] / b[t] - 1.0).abs())
+            io.eprint("pitch --gpu check: against the CPU {snr:.1} dB, {voiced} of {nf} frames voiced differently, the pitch of the others at most {far:e} of itself off")
+    if (env.get("SV_PROF") else "") != ""
+        io.eprint("pitch --gpu: weights up in {up} ms, {mels.len()} clips in {run} ms")
+    out
+
+## The saliences of `mels` on `dev` where there is one and it can; the CPU otherwise (said on stderr), with the tracker
+## `p` or, where that is not packed, one packed here and dropped on return.
+fn sv_saliences_on(
+    dev List[SvDev],
+    p SvPitch,
+    wt SvWeights,
+    mels List[List[float]],
+) List[List[float]]
+    if not dev.is_empty()
+        got := sv_saliences_gpu(dev[0].dev, wt, mels) else err
+            io.eprint("seedvc: {err.msg}; the pitch tracker runs on the CPU")
+            return sv_saliences_on(List[SvDev](), p, wt, mels)
+        return got
+    q := if p.packed() then p else sv_pitch(wt)
+    mels.map(|m| q.salience(m, m.len() / 128))
+
+SVP_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // The filters x, [out][in][tap] or with `up` [in][out][tap], as [out][tap][in] from number `at` of w, each times k[out].
+    kernel void svp_fold(device const float *x [[buffer(0)]], device const float *k [[buffer(1)]], device half *w [[buffer(2)]],
+        constant int &co [[buffer(3)]], constant int &ci [[buffer(4)]], constant int &taps [[buffer(5)]], constant int &up [[buffer(6)]],
+        constant int &at [[buffer(7)]], constant int &n [[buffer(8)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int o = int(i) / (taps * ci);
+        int r = int(i) % (taps * ci);
+        int c = r % ci;
+        int f = up != 0 ? c * co + o : o * ci + c;
+        w[int(i) + at] = half(x[f * taps + r / ci] * k[o]);
+    }
+
+    // 2x2 average pooling of the picture x, w columns of c channels, position p's from number at + p * s.
+    kernel void svp_pool(device const float *x [[buffer(0)]], device float *y [[buffer(1)]], constant int &w [[buffer(2)]],
+        constant int &c [[buffer(3)]], constant int &s [[buffer(4)]], constant int &at [[buffer(5)]], constant int &n [[buffer(6)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int p = int(i) / c;
+        int hw = w / 2;
+        long a = (long(p / hw) * long(2 * w) + long(p % hw * 2)) * long(s) + long(at + int(i) % c);
+        long d = a + long(w) * long(s);
+        y[i] = (x[a] + x[a + long(s)] + x[d] + x[d + long(s)]) * 0.25f;
+    }
+"""
