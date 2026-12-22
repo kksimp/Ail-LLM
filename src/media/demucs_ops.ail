@@ -185,6 +185,32 @@ pub struct DmW
     pub rows int
     pub cols int
     pub bias List[float]
+    ## The weights again as `f32` in panels of 16 rows (`mm32_panels`'s
+    ## layout) once `dm_panel` made them; else empty.
+    pub kt bytes
+
+## A weight of `rows` rows of `cols` half-precision numbers at `d[off..]`.
+pub fn dm_w(d bytes, off int, rows int, cols int, bias List[float]) DmW
+    DmW(d: d, off: off, rows: rows, cols: cols, bias: bias, kt: bytes.from_list(List[u8]()))
+
+## `w` ready for the CPU's products. With a whole number of 16 rows it also
+## keeps an `f32` copy in panels of 16 rows (number `p` of row `16 j + r` at
+## `4 * (16 * cols * j + 16 * p + r)`): AIL's `mm32_panels` (type.bytes.100)
+## runs those products as register tiles, 1.3-5x faster than `scores32_f16`,
+## whose every output ends in a 16-way sum. The copy costs twice the
+## half-precision bytes, so the GPU path does without it.
+pub fn dm_panel(w DmW) DmW
+    if w.rows % 16 != 0 or w.kt.len() > 0
+        return w
+    mut o := List[u8]()
+    o.reserve(4 * w.rows * w.cols)
+    for j in 0..w.rows / 16
+        for p in 0..w.cols
+            for r in 0..16
+                o.push_f32_le(w.d.f16_le(w.off + 2 * ((16 * j + r) * w.cols + p)))
+    mut out := w
+    out.kt = bytes.from_list(o)
+    out
 
 ## What a product does to its numbers after the bias: nothing, the exact GELU,
 ## or GLU over the channels (`a * sigmoid(b)`, half as many channels).
@@ -211,7 +237,10 @@ fn dm_tasks(npos int) int
 ## position (`w.rows` numbers each), in single precision (`scores32_f16`, AIL
 ## type.bytes.77). A faster single-precision matrix product drops in here.
 fn dm_mm(mut sc List[float], x List[float], xb int, np int, w DmW)
-    sc.scores32_f16(x, xb, np, w.d, w.off, 2 * w.cols, w.cols, w.rows, 1.0)
+    if w.kt.len() > 0
+        sc.mm32_panels(x, xb, np, w.cols, w.kt, 0, w.rows)
+    else
+        sc.scores32_f16(x, xb, np, w.d, w.off, 2 * w.cols, w.cols, w.rows, 1.0)
 
 ## A product's result as the lists of its tasks: task `i` holds positions
 ## `i * per` to `(i + 1) * per` (the last fewer), `width` numbers each.
@@ -237,14 +266,33 @@ pub fn dm_lin_act(x List[float], npos int, w DmW, act DmAct) List[float]
     dm_lin_parts(x, npos, w, act).flat()
 
 pub fn dm_lin_parts(x List[float], npos int, w DmW, act DmAct) DmParts
-    nt := dm_tasks(npos)
-    per := (npos + nt - 1) / nt
+    per := dm_per(npos)
     parts := [
         dm_lin_range(x, (i * per).min(npos), ((i + 1) * per).min(npos), w, act) par
-        for i in 0..nt
+        for i in 0..dm_tasks(npos)
     ]
     DmParts(parts: parts, per: per, width: dm_width(w, act))
 
+## Positions a task of `dm_lin_parts` over `npos` positions takes.
+pub fn dm_per(npos int) int
+    nt := dm_tasks(npos)
+    (npos + nt - 1) / nt
+
+## `dm_lin_parts` of the positions held as parts `x` (split as `dm_lin_parts`
+## splits `npos`): each task reads its own part, so nothing is joined.
+pub fn dm_lin_parts_of(x DmParts, npos int, w DmW, act DmAct) DmParts
+    if x.per != dm_per(npos) or x.parts.len() != dm_tasks(npos)
+        return dm_lin_parts(x.flat(), npos, w, act)
+    per := x.per
+    parts := [
+        dm_lin_range(x.parts[i], 0, ((i + 1) * per).min(npos) - (i * per).min(npos), w, act) par
+        for i in 0..x.parts.len()
+    ]
+    DmParts(parts: parts, per: per, width: dm_width(w, act))
+
+## Positions `a..b` of `x` through `w` and `act`. Plain and GELU products
+## append straight to the result and finish there; GLU halves the numbers, so
+## its products go through a scratch list.
 fn dm_lin_range(x List[float], a int, b int, w DmW, act DmAct) List[float]
     mut out := List[float]()
     out.reserve((b - a) * dm_width(w, act))
@@ -252,11 +300,29 @@ fn dm_lin_range(x List[float], a int, b int, w DmW, act DmAct) List[float]
     mut p := a
     while p < b
         e := b.min(p + DM_POS)
-        sc.clear()
-        dm_mm(mut sc, x, p * w.cols, e - p, w)
-        dm_epilogue(mut out, mut sc, e - p, w, act)
+        if act == Glu
+            sc.clear()
+            dm_mm(mut sc, x, p * w.cols, e - p, w)
+            dm_epilogue(mut out, mut sc, e - p, w, act)
+        else
+            at := out.len()
+            dm_mm(mut out, x, p * w.cols, e - p, w)
+            dm_finish(mut out, at, e - p, w, act)
         p = e
     out
+
+## The bias and `act` (Plain or GELU) on the `np` positions of `w.rows`
+## numbers at `x[at..]`, in place.
+fn dm_finish(mut x List[float], at int, np int, w DmW, act DmAct)
+    bias := w.bias
+    r := w.rows
+    if bias.len() > 0
+        for p in 0..np
+            o := at + p * r
+            for j in 0..r
+                x[o + j] = x[o + j] + bias[j]
+    if act == Gelu
+        dm_gelu_pass(mut x, at, at + np * r)
 
 ## The kernel's numbers `sc` (`np` positions of `w.rows`) with the bias and
 ## `act`, appended to `out`.
@@ -401,7 +467,7 @@ pub fn dm_conv_w(d bytes, t DmTensor, bias List[float]) DmW
             for j in 0..k2
                 for c in 0..ci
                     o.push_u16_le(d.u16_le(t.off + 2 * (((r * ci + c) * k1 + i) * k2 + j)))
-    DmW(d: bytes.from_list(o), off: 0, rows: co, cols: k1 * k2 * ci, bias: bias)
+    dm_w(bytes.from_list(o), 0, co, k1 * k2 * ci, bias)
 
 ## A transposed-convolution weight of PyTorch layout (in, out, k, 1) as `DmW`
 ## rows (k, out) of `in` numbers.
@@ -415,7 +481,7 @@ pub fn dm_convtr_w(d bytes, t DmTensor) DmW
         for r in 0..co
             for c in 0..ci
                 o.push_u16_le(d.u16_le(t.off + 2 * ((c * co + r) * k + kk)))
-    DmW(d: bytes.from_list(o), off: 0, rows: k * co, cols: ci, bias: [])
+    dm_w(bytes.from_list(o), 0, k * co, ci, [])
 
 ## The mean and variance of each of `nb` blocks of `sz` numbers of `x`
 ## (block `i` from `i * sz`), from parallel pieces combined exactly as sums.
@@ -500,12 +566,18 @@ pub fn dm_layer_norm(x List[float], n int, c int, g List[float], b List[float]) 
             out[p * c + j] = (x[p * c + j] - m) * k * g[j] + b[j]
     out
 
-## `x += s * y` with `s` a per-channel scale of `c` channels, in place.
-pub fn dm_add_scaled(mut x List[float], y List[float], s List[float], c int)
+## `x += s * y` with `s` a per-channel scale of `c` channels, in place; `y`
+## as the parts of a product.
+pub fn dm_add_scaled_parts(mut x List[float], y DmParts, s List[float], c int)
     n := x.len() / c
-    par for p in 0..n
-        for j in 0..c
-            x[p * c + j] = x[p * c + j] + s[j] * y[p * c + j]
+    per := y.per
+    par for i in 0..y.parts.len()
+        yp := y.parts[i]
+        for q in 0..(n - i * per).min(per).max(0)
+            o := (i * per + q) * c
+            r := q * c
+            for j in 0..c
+                x[o + j] = x[o + j] + s[j] * yp[r + j]
 
 ## `x += y`, in place.
 pub fn dm_add(mut x List[float], y List[float])
@@ -582,7 +654,7 @@ pub fn dm_small_glu_res(
     pt := (n + nt - 1) / nt
     # The kernel takes rows of a multiple of 16 numbers at full speed: narrower
     # inputs are copied into rows padded with zeros, against weights padded alike.
-    kp := if k >= 32 and k % 16 == 0 then k else ((k + 15) / 16 * 16).max(16)
+    kp := if w.kt.len() > 0 or (k >= 32 and k % 16 == 0) then k else ((k + 15) / 16 * 16).max(16)
     wp := if kp == k then w else dm_pad_cols(w, kp)
     par for i in 0..nt
         a := (i * pt).min(n)
@@ -605,14 +677,19 @@ pub fn dm_small_glu_res(
                 m, v := stats[p / per]
                 kk := 1.0 / (v + 0.00001).sqrt()
                 o := (p - p0) * r
-                # The gates first, in a plain pass the compiler vectorizes.
+                # Plain passes with one fixed offset each, which the compiler
+                # runs four numbers at a time: the normed gates, their
+                # `1 + exp(-z)`, the scaled GLU values, then the residual add.
+                for j in c..r
+                    sc[o + j] = (sc[o + j] + bias[j] - m) * kk * g[j] + b[j]
+                oc := o + c
                 for j in 0..c
-                    sc[o + c + j] = (sc[o + c + j] + bias[c + j] - m) * kk * g[c + j] + b[c + j]
-                for j in o + c..o + r
-                    sc[j] = 1.0 + (-sc[j]).exp()
+                    sc[oc + j] = 1.0 + (-sc[oc + j]).exp()
                 for j in 0..c
-                    za := (sc[o + j] + bias[j] - m) * kk * g[j] + b[j]
-                    x[p * c + j] = x[p * c + j] + s[j] * za / sc[o + c + j]
+                    sc[o + j] = s[j] * ((sc[o + j] + bias[j] - m) * kk * g[j] + b[j]) / sc[oc + j]
+                q := p * c
+                for j in 0..c
+                    x[q + j] = x[q + j] + sc[o + j]
             p0 = p1
 
 ## `w` with each row padded with zeros to `kp` numbers.
@@ -622,7 +699,7 @@ pub fn dm_pad_cols(w DmW, kp int) DmW
     for r in 0..w.rows
         for j in 0..kp
             o.push_u16_le(if j < w.cols then w.d.u16_le(w.off + 2 * (r * w.cols + j)) else 0)
-    DmW(d: bytes.from_list(o), off: 0, rows: w.rows, cols: kp, bias: w.bias)
+    dm_w(bytes.from_list(o), 0, w.rows, kp, w.bias)
 
 fn dm_moments(h List[float], k int, a int, b int) List[float]
     mut o := [0.0 for _ in 0..k + k * k]
@@ -738,6 +815,19 @@ pub fn dm_push_f32(o List[u8], xs List[float]) List[u8]
                                     * wv[((o * cin + c) * 2 + i) * 3 + j]
                 assert((y[(oh * wo + ow) * co + o] - s).abs() < 0.0001)
 
+@test fn dm_panel_gives_the_same_products()
+    # 32 rows of 5 numbers (two panels), 7 positions; every number is a small
+    # multiple of 1/8, so both kernels' sums are exact.
+    mut wb := List[u8]()
+    for i in 0..32 * 5
+        wb.push_f16_le(((i * 7) % 13).to_float() * 0.125 - 0.75)
+    w := dm_w(bytes.from_list(wb), 0, 32, 5, [(i % 3).to_float() * 0.5 for i in 0..32])
+    x := [((i * 5) % 9).to_float() * 0.25 - 1.0 for i in 0..7 * 5]
+    q := dm_panel(w)
+    assert_eq(w.kt.len(), 0)
+    assert_eq(q.kt.len(), 4 * 32 * 5)
+    assert_eq(dm_lin(x, 7, q), dm_lin(x, 7, w))
+
 @test fn dm_small_glu_res_matches_the_unfused_steps()
     # Three inputs (rows padded to 16 for the kernel) and 32 (as they are); the
     # product runs in single precision.
@@ -760,7 +850,7 @@ fn dm_check_glu_res(k int, tol float)
     s := [0.5, 2.0]
     x0 := [((i * 3) % 4).to_float() for i in 0..nl * per * c]
     mut x := x0
-    dw := DmW(d: wd, off: 0, rows: 2 * c, cols: k, bias: bias)
+    dw := dm_w(wd, 0, 2 * c, k, bias)
     dm_small_glu_res(mut x, h, nl, per, k, dw, w, g, b, s, c)
     for l in 0..nl
         mut ys := List[float]()
