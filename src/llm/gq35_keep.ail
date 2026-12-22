@@ -1,0 +1,292 @@
+# Going back in a `--gpu-token q35` cache. The attention layers' keys and values can be cut at any position, the gated
+# delta nets' states cannot, so while a prompt is read a few copies of the states are kept (marks), and a request that
+# shares a prefix with the last one goes on from the nearest mark. A chat whose first thousands of tokens are always the
+# same (an app's instructions) then reads only what differs: the place where two requests part gets a mark of its own.
+
+#
+# The file of `--prefix-file` (`q35_prefix_open`, `q35_prefix_save`), for a program started anew for every request:
+#   0   magic "AILQ35P1", then i64 each: `sample_hash` and size of the weights, 1 for half precision (else 0), tokens
+#       `n`, marks, bytes of one mark, bytes of one attention layer's keys (its values take as many), attention layers,
+#       token ids `t`
+#   80  t x i32: the ids of the `n` tokens and of those the prompt went on with, so the next prompt knows where it parts
+#   then `hash64` of all before it (i64), the marks' positions (i64 each), each mark's states, and each attention
+#   layer's keys and values of the `n` positions
+# Its length must fit those numbers, and it is written beside its place and renamed, so a half-written one is never read.
+
+use std.file
+use std.gpu
+use std.hash
+
+## The gated delta nets' states after the first `n` tokens of what the cache holds, layer by layer.
+struct Q35Mark
+    n int
+    st List[bytes]
+
+## Marks kept at most (a 4B model's take about 25 MB each).
+Q35_MARKS := 6
+
+## Tokens between the marks a first prompt leaves on its way.
+Q35_MARK_STEP := 1024
+
+## A stretch shorter than this before the place two requests part gets no mark: reading it again costs one pass.
+Q35_MARK_MIN := 32
+
+fn Q35Dev.mark(self, n int) Q35Mark
+    mut st := List[bytes]()
+    for l in self.layers
+        if l.gdn
+            st.push(l.s0.take(l.s0.size()))
+            st.push(l.s1.take(l.s1.size()))
+    Q35Mark(n: n, st: st)
+
+## Puts the states of `mk` back.
+fn Q35Dev.go_back(self, mk Q35Mark)
+    mut i := 0
+    for l in self.layers
+        if l.gdn
+            l.s0.put_range(0, mk.st[i], 0, mk.st[i].len())
+            l.s1.put_range(0, mk.st[i + 1], 0, mk.st[i + 1].len())
+            i += 2
+
+## Of the marks at `ns` (rising) the one to give up when there are too many: the one whose loss costs the fewest tokens
+## read again, the gap before it; never the last, nor the one at `part`.
+fn q35_drop_mark(ns List[int], part int) int
+    mut at := 0
+    mut least := -1
+    for i in 0..ns.len() - 1
+        gap := if i == 0 then ns[0] else ns[i] - ns[i - 1]
+        if ns[i] != part and (least < 0 or gap < least)
+            least = gap
+            at = i
+    at
+
+## `ms` with `mk` at its end; the one at `part` stays.
+fn q35_with_mark(ms List[Q35Mark], mk Q35Mark, part int) List[Q35Mark]
+    mut out := [m for m in ms if m.n < mk.n]
+    out.push(mk)
+    if out.len() > Q35_MARKS
+        at := q35_drop_mark([m.n for m in out], part)
+        out = out[..at].concat(out[at + 1..])
+    out
+
+## Where the prompt's passes stop for a mark, over tokens `from..n`: every `Q35_MARK_STEP`, and at `part`, where this
+## request leaves the last one's tokens (0: nowhere). No stop at `n`: the last token's pass gives the logits.
+fn q35_stops(from int, n int, part int, pass int) List[int]
+    mut out := List[int]()
+    mut at := from
+    while at < n
+        # The end of the pass from `at`; the pass that holds `part` ends there.
+        mut to := (at + pass).min(n)
+        if part - from >= Q35_MARK_MIN and at < part and part < to
+            to = part
+        if to < n
+            out.push(to)
+        at = to
+    out
+
+## Whether a pass that ends at `at` leaves a mark: at `part`, where a multiple of `Q35_MARK_STEP` was passed, and before
+## the last pass (the next turn of a chat goes on from there).
+fn q35_marks_at(at int, from int, part int, last int) bool
+    at == part or at == last or at / Q35_MARK_STEP > from / Q35_MARK_STEP
+
+## Reads `ids[keep..]` on the device after the tokens `dt` holds, going back to the best mark first. The output of the
+## last token, and how many ids were not read again.
+fn q35_feed(m Model, dt DTok, qd Q35Dev, ids List[int], want int)(TokOut, int) ! Fail
+    held := dt.st.ids
+    part := common_prefix(held, ids).min(ids.len() - 1)
+    mut keep := 0
+    if part == held.len()
+        keep = part
+    else
+        # The keys and values up to `part` are these tokens'; the states are the last mark's before it.
+        dt.st.marks = [mk for mk in dt.st.marks if mk.n <= part]
+        if mk := dt.st.marks.last()
+            qd.go_back(mk)
+            keep = mk.n
+    dt.st.ids = ids[0..keep]
+    if keep == 0
+        dt.st.marks = []
+        qd.reset()
+    # A saved prefix knows more of the last prompt than it holds the numbers of.
+    parting := part.max(common_prefix(dt.st.before, ids).min(ids.len() - 1))
+    dt.st.before = []
+    here := if parting > keep then parting else 0
+    stops := q35_stops(keep, ids.len(), here, qd.tmax)
+    last := stops.last() else 0
+    mut at := keep
+    for to in stops
+        _ := q35_read(m, qd, ids[at..to], at, 0)?
+        if q35_marks_at(to, at, here, last)
+            dt.st.marks = q35_with_mark(dt.st.marks, qd.mark(to), here)
+        at = to
+        dt.st.ids = ids[0..at]
+    out := q35_read(m, qd, ids[at..], at, want)?
+    dt.st.ids = ids
+    (out, keep)
+
+## One pass: `toks` (at most `qd.tmax`) from position `pos`.
+fn q35_read(m Model, qd Q35Dev, toks List[int], pos int, want int) TokOut ! Fail
+    mut xs := List[float]()
+    for t in toks
+        xs.extend(embed_row(m, t))
+    q35_tok(m, qd, xs, pos, toks.len(), want)
+
+Q35_FILE_MAGIC := b"AILQ35P1"
+Q35_FILE_HEAD := 80
+
+## A saved prefix that shares fewer tokens than this with a prompt is another kind of prompt's: the file starts over.
+Q35_FILE_MIN := 64
+
+## The numbers after the magic, but for the tokens and marks.
+fn q35_file_key(m Model, qd Q35Dev) List[int]
+    [sample_hash(m.d), m.d.len(), if qd.half then 1 else 0]
+
+## Bytes of one mark.
+fn Q35Dev.mark_size(self) int
+    mut n := 0
+    for l in self.layers
+        if l.gdn
+            n += l.s0.size() + l.s1.size()
+    n
+
+## Bytes of an attention layer's keys of `n` positions.
+fn Q35Dev.keys_size(self, n int) int
+    n * self.nkv * self.hd * (if self.half then 2 else 4)
+
+## Puts the prefix saved at `path` on the device, as if its tokens had just been read. The ids in the file: empty
+## when there is none yet, and a failure when there is one that does not fit.
+pub fn q35_prefix_open(m Model, dt DTok, path str) List[int] ! Fail
+    qd := dt.q35 else return Fail(msg: "--prefix-file is for --gpu-token q35")
+    if not fs.exists(path)
+        return List[int]()
+    d := fs.map(path) else return Fail(msg: "cannot read {path}")
+    if d.len() < Q35_FILE_HEAD or d[0..8] != Q35_FILE_MAGIC
+        return Fail(msg: "{path} is not a saved prefix of --gpu-token q35")
+    f := [d.i64_le(8 + 8 * i) for i in 0..9]
+    if f[..3] != q35_file_key(m, qd)
+        return Fail(msg: "{path} was made with other weights or another precision")
+    n := f[3]
+    marks := f[4]
+    atts := qd.layers.filter(|l| not l.gdn)
+    if n < 1 or n > qd.maxn
+        return Fail(msg: "{path} holds {n} tokens, the device cache {qd.maxn} (--gpu-ctx)")
+    if marks < 1
+        or marks > Q35_MARKS
+        or f[5] != qd.mark_size()
+        or f[6] != qd.keys_size(n)
+        or f[7] != atts.len()
+        return Fail(msg: "{path} does not fit this model")
+    if f[8] < n or f[8] > d.len() / 4
+        return Fail(msg: "{path} is damaged")
+    ids_end := Q35_FILE_HEAD + 4 * f[8]
+    if d.len() != ids_end + 8 + 8 * marks + marks * f[5] + 2 * atts.len() * f[6]
+        return Fail(msg: "{path} is cut short")
+    if hash.hash64(d[0..ids_end]) != d.i64_le(ids_end)
+        return Fail(msg: "{path} is damaged")
+    mut at := ids_end + 8 + 8 * marks
+    mut ms := List[Q35Mark]()
+    for k in 0..marks
+        mut st := List[bytes]()
+        for l in qd.layers
+            if l.gdn
+                for b in [l.s0, l.s1]
+                    st.push(d[at..at + b.size()])
+                    at += b.size()
+        ms.push(Q35Mark(n: d.i64_le(ids_end + 8 + 8 * k), st: st))
+    if ms[marks - 1].n != n
+        return Fail(msg: "{path} is damaged")
+    for l in atts
+        for b in [l.s0, l.s1]
+            b.put_range(0, d, at, f[6])
+            at += f[6]
+    qd.go_back(ms[marks - 1])
+    ids := [d.i32_le(Q35_FILE_HEAD + 4 * i) for i in 0..f[8]]
+    dt.st.ids = ids[..n]
+    dt.st.before = ids
+    dt.st.marks = ms
+    ids
+
+## The tokens worth saving after the prompt `ids`, which shared `part` tokens with the `had` of the file: the last mark
+## where they part, or before a new kind of prompt's end; 0: the file is right as it is.
+fn q35_prefix_len(marks List[int], had int, part int) int
+    if had > 0 and part >= had
+        return 0
+    mut n := 0
+    for k in marks
+        if k <= part or part < Q35_FILE_MIN
+            n = k
+    n
+
+## Saves at `path` what the prompt `ids` has in common with the prefix `had` that `q35_prefix_open` read (empty: none),
+## so after two prompts the file holds just what they share, and stays as it is while prompts start with all of it. The
+## tokens saved, 0 when there was nothing to change. The device must still hold `ids`.
+pub fn q35_prefix_save(m Model, dt DTok, path str, ids List[int], had List[int]) int ! Fail
+    qd := dt.q35 else return 0
+    if common_prefix(dt.st.ids, ids) < ids.len()
+        return 0
+    part := common_prefix(had, ids)
+    n := q35_prefix_len([mk.n for mk in dt.st.marks], had.len(), part)
+    if n == 0
+        return 0
+    if fs.exists(path)
+        d := fs.map(path) else return Fail(msg: "cannot read {path}")
+        if d.len() < 8 or d[0..8] != Q35_FILE_MAGIC
+            return Fail(msg: "{path} is another program's file: left as it is")
+    tmp := "{path}.{proc.pid()}.tmp"
+    q35_prefix_write(m, dt, qd, tmp, n, if part < Q35_FILE_MIN then ids else ids[..part]) else err
+        fs.remove(tmp) else return Fail(msg: "cannot write {path}: {err}")
+        return Fail(msg: "cannot write {path}: {err}")
+    fs.rename(tmp, path) else err
+        return Fail(msg: "cannot write {path}: {err}")
+    n
+
+fn q35_prefix_write(m Model, dt DTok, qd Q35Dev, path str, n int, ids List[int]) ! fs.IoError
+    ms := [mk for mk in dt.st.marks if mk.n <= n]
+    atts := qd.layers.filter(|l| not l.gdn)
+    mut head := List[u8]()
+    head.push_bytes(Q35_FILE_MAGIC)
+    for x in q35_file_key(m, qd).concat([
+        n,
+        ms.len(),
+        qd.mark_size(),
+        qd.keys_size(n),
+        atts.len(),
+        ids.len(),
+    ])
+        head.push_i64_le(x)
+    for t in ids
+        head.push_i32_le(t)
+    hb := bytes.from_list(head)
+    mut tail := List[u8]()
+    tail.push_i64_le(hash.hash64(hb))
+    for mk in ms
+        tail.push_i64_le(mk.n)
+    mut w := file.create(path)?
+    w.write_bytes(hb)?
+    w.write_bytes(bytes.from_list(tail))?
+    for mk in ms
+        for b in mk.st
+            w.write_bytes(b)?
+    for l in atts
+        for b in [l.s0, l.s1]
+            w.write_bytes(b.take(qd.keys_size(n)))?
+    w.close()?
+
+@test fn a_prompt_stops_where_requests_part()
+    assert(q35_stops(0, 200, 0, 64) == [64, 128, 192])
+    assert(q35_stops(0, 200, 100, 64) == [64, 100, 164])
+    assert(q35_stops(64, 200, 80, 64) == [128, 192])
+    assert(q35_stops(0, 64, 0, 64) == List[int]())
+    assert(q35_stops(0, 128, 64, 64) == [64])
+    assert(q35_drop_mark([1024, 2048, 2100, 3072], 0) == 2)
+    assert(q35_drop_mark([1024, 2048, 2100, 3072], 2100) == 0)
+
+@test fn a_prefix_file_keeps_what_prompts_share()
+    # No file yet: up to the last mark. The same start again: nothing to change.
+    assert(q35_prefix_len([64, 128], 0, 0) == 128)
+    assert(q35_prefix_len([64, 128], 128, 128) == 0)
+    # They part at 100, where the prompt left a mark; or a little after 64, where it left none.
+    assert(q35_prefix_len([64, 100, 164], 128, 100) == 100)
+    assert(q35_prefix_len([64, 164], 128, 70) == 64)
+    # Another kind of prompt.
+    assert(q35_prefix_len([64, 164], 128, 5) == 164)
