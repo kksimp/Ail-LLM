@@ -432,6 +432,13 @@ products do) and a half-precision cache (as acestep.cpp's); `--exact` gives sing
 and a double-precision cache. Phase 2 reads only the head rows it samples from (the end token
 and the audio codes, 65,560 of 217,204, as acestep.cpp's partial head), with the same bits as
 the whole head. Any `--device` but `CPU` runs the GPU plan (`src/llm/gq3.ail`).
+The sampler (`ace_sample`, acestep.cpp's `sample_top_k_p` in f32) skips the terms that cannot
+change its sums (under `e^-105`, or under `e^-17` once the maximum is in), scales by the
+temperature only the logits within reach of the maximum, and sorts only the probabilities above
+a floor that it lowers until top-p is met inside them: the same draws as sorting every
+candidate (`top_p_same_as_sorting_every_candidate`), at about half the host time a step (the
+sampler's passes over 65,536 code rows and the 217,204-row phase 1 vocabulary are what a step
+costs outside the model).
 
 | 0.6B planner, CPU (cloud x86-64, 4 threads, 2026-12-20) | 30 s song | 3-min song |
 |---|---|---|
@@ -1320,9 +1327,11 @@ box (400-token prompt, 64 tokens): IQ3_S peaks at 1.5 GB instead of 4.2, IQ1_M 1
 is the same. Where a mapped file cannot be removed (Windows) the next load removes it.
 `AIL_LLM_WIDEN_MEM=1` widens and copies in memory instead (a peak of about twice the widened
 file). IQ1_M runs in place under `--act 8` (0.5 GB; its kernel decodes as fast as the widened
-Q6_K). IQ3_S still widens there, since its prompts run about twice as fast as Q6_K;
-`AIL_LLM_WIDEN=0` keeps it in place (0.8 GB instead of 1.5, decode about 20% and prompts about
-half as fast on the cloud box).
+Q6_K). IQ3_S still widens there on fewer than 8 threads, since its prompts run about twice as fast
+as Q6_K; `AIL_LLM_WIDEN=0` keeps it in place (0.8 GB instead of 1.5, decode about 20% and prompts
+about half as fast on the cloud box). From 8 threads it stays in place: decode is bound by memory
+there and the widened copy is twice the bytes (Ryzen 9 5900X, 12 threads: 31.1 tok/s in place, 36.5 with AIL's
+AMD kernel without the gather, 28.7 widened; prompts 3-8% slower in place). `AIL_LLM_WIDEN=iq3s` widens it at any thread count.
 
 `AIL_LLM_WIDEN_CACHE=DIR` widens into a file in `DIR` that is kept, for any file that
 widens: the tensors are written a batch at a time and the file is mapped, so the load never holds
@@ -1686,6 +1695,12 @@ logits instead of two on one thread. The same numbers; `AIL_LLM_WHISPER_TOK1=0` 
 general `decode_toks`. Eva's PC (Ryzen 9 5900X, WSL2, 12 threads), 180 s of speech, 672
 tokens, encoder output cached: decode 8.22-8.30 s before, 7.79-7.84 s after (12.3 -> 11.6
 ms a token; whisper.cpp at 24 threads, greedy: 9.0-9.3), identical JSON.
+
+Word times (`--words`) weigh each alignment head's cross-attention as a task of its own and
+take the median of each 7-frame window by sorting it in place, with no list for each of the
+token-by-frame numbers; the heads are still added in head order, so the numbers are the same.
+Eva's PC, 180 s of speech: word times 1.88-1.96 s before, 0.84-0.85 s after (the run 10.9-11.1
+s to 10.0-10.3 s, encoder output cached), identical JSON.
 
 ## Drafts
 
