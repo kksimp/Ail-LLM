@@ -19,7 +19,8 @@ use std.time
 # attention caches are half precision (mlx-lm keeps them in bfloat16, three
 # bits fewer): one token's products are std.gpu.52's stream form (`gemv_s`), a
 # prompt's std.gpu.55's MLX-shaped one (`gemm_mx`), its residuals and SwiGLU
-# inside the product. The sums are single precision in the GPU's order: not
+# inside the product. A prompt's attention and delta rule norms are
+# gq35_pass.ail's. The sums are single precision in the GPU's order: not
 # the CPU's bits.
 
 ## The products of one gated delta net layer, one attention layer and one MLP,
@@ -158,7 +159,6 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         "q35_argmax",
         "q35_add",
         "q35_embed",
-        "q35_touch",
     ]
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "--gpu-token q35: {e}: {err}")
@@ -218,7 +218,7 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
     pk := env.get("AIL_LLM_Q35_PATT") else "fl"
     simd := fast and not dev.spirv() and half
     patt := if c.hd % 32 != 0 or pk == "none" then "" elif pk == "fl" and simd then "fl" else "pass"
-    pmin := (env.get("AIL_LLM_Q35_PMIN") else "").to_int() else (if patt == "fl" then 2 else Q35_ATT_MIN)
+    pmin := if patt == "fl" then 2 else Q35_ATT_MIN
     bdefs := "{defs}#define Q35_XT4 {num}4\n#define Q35_T8 {tm}\n#define FL_D {c.hd}\n"
     if patt != ""
         plib := dev.library("{bdefs}{if patt == "fl" then Q35_FL_MSL else Q35_PASS_ATT_MSL}") else err
@@ -243,11 +243,6 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
     t1 := time.now_ms()
     mut layers := List[Q35Layer]()
     ahead := q35_ahead(m)
-    # The GPU's first use of a weight costs far more than the next (a 4B's first pass on an M2: 0.3 s more), so it reads
-    # a number a page of each layer here while the next one loads (`AIL_LLM_Q35_WARM=0`: not).
-    warm := not dev.spirv() and (env.get("AIL_LLM_Q35_WARM") else "1") != "0"
-    mark := zbuf(dev, 1)?
-    mut going := List[gpu.Prepared]()
     for li, l in m.layers.enumerate()
         # The file's pages of the layers after this one, read while this one is copied.
         for k in (if li == 0 then 0 else li + ahead)..li + ahead + 1
@@ -295,20 +290,12 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
                 s0: q35_xbuf(dev, maxn * c.n_kv * c.hd, half)?,
                 s1: q35_xbuf(dev, maxn * c.n_kv * c.hd, half)?,
             ))
-        if warm
-            q := layers[layers.len() - 1]
-            going.push(q35_touch(dev, ps["q35_touch"], q.mats.concat([q.gate, q.down]), mark)?)
     conv := 2 * g0.nk * g0.hk + g0.nv * g0.hv
     qrows := 2 * c.n_heads * c.hd + 2 * c.n_kv * c.hd
     big := (conv + g0.nv * g0.hv + 2 * g0.nv).max(qrows).max(c.dim)
     if (2 * c.dim) % 256 != 0
         return Fail(msg: "--gpu-token q35: a row of {c.dim} halves is not a multiple of 256 bytes")
     hm := q35_mat(dev, m, [m.head])?
-    if warm
-        going.push(q35_touch(dev, ps["q35_touch"], [hm], mark)?)
-    for g in going
-        dev.wait_prepared(g, 0) else err
-            return Fail(msg: "--gpu-token q35: warm-up: {err}")
     if (env.get("AIL_LLM_Q35_TIME") else "") == "1"
         io.eprint("q35 time: kernels {t1 - t0} ms, weights {time.now_ms() - t1} ms, {ahead} layers ahead")
     tied := m.embed.woff == m.head.woff and m.embed.rows == m.head.rows
@@ -406,7 +393,7 @@ fn q35_ints(s str) List[int]
 ## for a short last pass), the residual of o and down and the SwiGLU of gate
 ## and up inside the product, all reading halves.
 fn q35_mx_shape(kind str, bm int) quant.GemmX
-    pf := (env.get("AIL_LLM_Q35_MX") else "") != "nopf"
+    pf := (env.get("AIL_LLM_Q35_MX") else "") == "pf"
     bk := if bm == 8 then 64 else 32
     if kind == "GU"
         return quant.GemmX(
@@ -472,15 +459,6 @@ fn q35_mat(dev gpu.Device, m Model, qs List[QLin]) Q35Mat ! Fail
             fs.drop(m.d, sp.sc.off, sp.sc.len)
             fs.drop(m.d, sp.bi.off, sp.bi.len)
     Q35Mat(rows: rows, cols: qs[0].cols, m: qm)
-
-## Commits a job a buffer of `ms` that reads a number of each of its pages; `mark` takes the write that never happens.
-fn q35_touch(dev gpu.Device, p gpu.Pipeline, ms List[Q35Mat], mark gpu.Buffer) gpu.Prepared ! Fail
-    mut js := List[gpu.Job]()
-    for q in ms
-        for b in [q.m.w, q.m.sc, q.m.bi]
-            js.push(gpu.Job(p: p, bufs: [b, mark], consts: [b.size() / 4], n: b.size() / 16384 + 1))
-    dev.submit_chunks([js], 0) else err
-        return Fail(msg: "--gpu-token q35: warm-up: {err}")
 
 fn fbits(x float) int
     gdec.f32_bits(x.to_f32())
@@ -1209,13 +1187,6 @@ Q35_MSL := """
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (t == 0) out[gid] = sh[0] + (has_res != 0 ? res[gid] : 0.0f);
-    }
-
-    // Reads a number a page of `b`; the write keeps the reads.
-    kernel void q35_touch(device const uint *b [[buffer(0)]], device uint *mark [[buffer(1)]], constant int &n [[buffer(2)]],
-        uint i [[thread_position_in_grid]]) \{
-        long at = long(i) * 4096;
-        if (at < long(n) && b[at] == 0x9e3779b9u) mark[0] = i;
     }
 
     // The gated delta net's causal convolution of 4 taps over the last three inputs and this one, then SiLU; the inputs move on.
