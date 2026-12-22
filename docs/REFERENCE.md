@@ -353,6 +353,35 @@ script; the other engines were not re-run.
 Earlier points, for the trend: exact decode was 5.2 tok/s before `block_u4i8`
 (2026-11-28) and 10.9 with it; `--act 8` was 10.6 before its kernel path.
 
+## Music, speech and voice models (M2, 2026-12-22)
+
+Quiet Mac (M2, 8 GB), models on the internal disk, ail-llm on the GPU. "When" says whether the
+other engine ran in the same session.
+
+| task | ail-llm | commit, runs | other engine | when |
+|---|---|---|---|---|
+| song of 30 s, turbo Q8_0, 8 steps | 12.96 s | 0596ca46, median of 5 | acestep.cpp (Metal) 37.2 s, best of 2 | earlier the same day |
+| the same | 13.53, 13.44 s | a69483f4 | as above | as above |
+| the same, before the files are read ahead | 15.39 s | 0596ca46, `AIL_ACE_GPU_WARM=off`, median of 5 | as above | as above |
+| song of 180 s | 63.20 s (DiT 24.8, VAE 32.2) | 0596ca46, one run | acestep.cpp 168.0 s, best of 2 | earlier the same day |
+| stems of 180 s | 9.77 s | the options 8ff581be makes the default, median of 4 | demucs-mlx 10.6 s, one run | earlier the same day |
+| the same | 10.47 s | a69483f4, one run | as above | as above |
+| words of a 10.4 s clip | 3.89, 2.78 s | 3dfe958a | mlx-whisper 0.4.3: 8.24, 8.31 s | same session |
+| words of a 90 s song | 26.5, 26.8 s | a7d24c74 | mlx-whisper 29.2, 26.5 s | same session |
+| the same, no fallback | 13.9 s | a7d24c74, one run | mlx-whisper 18.2 s | same session |
+| align 180 s of speech, 427 words | 2.88 s | 76aa2c80, median of 3 | PyTorch 2.10, CPU: 4.91 s | same session |
+| the same | 3.09 s | a69483f4, one run | as above | as above |
+| align 139 s of singing, 265 words | 2.20 s | 76aa2c80, median of 3 | PyTorch 4.10 s | same session |
+| vocoder, 10 s, 96-frame pieces | 5.33 s | a69483f4 with 573's tiles, median of 3 | PyTorch, MPS: 9.96 to 10.03 s | earlier the same day |
+| voice conversion, 10 s clip, 30 steps | 33.0 to 34.3 s | 25c5a20, two runs | not timed | - |
+| song planner, Draft / Final, 3 min | 19.6 / 85.1 to 85.8 s | 2026-12-20 | acestep.cpp 17.7 to 17.8 / 79.4 to 80.6 s | 2026-12-20 |
+| lyric assistant, decode | 35.5 tok/s | a69483f4, two runs | mlx-lm 0.32.2: 32.8 tok/s | earlier the same day |
+| lyric assistant, prompt of 198 tokens | 1,249 and 1,211 ms | a69483f4 | mlx-lm 1,010 to 1,024 ms | earlier the same day |
+
+acestep.cpp runs with `--vae-chunk 256 --vae-overlap 32` on this machine (its default decode does not fit in 8 GB). Whole
+commands are timed, start and load included. With the attention and norms of #574 and the loops of
+[kksimp/ail#2984](https://github.com/kksimp/ail/pull/2984), not pinned yet, the 198-token prompt took 1,078 ms.
+
 ## Cloud box (4-core x86, noisy by about 10%)
 
 | | reference | current | change |

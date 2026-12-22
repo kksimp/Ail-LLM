@@ -19,7 +19,8 @@ use std.time
 # attention caches are half precision (mlx-lm keeps them in bfloat16, three
 # bits fewer): one token's products are std.gpu.52's stream form (`gemv_s`), a
 # prompt's std.gpu.55's MLX-shaped one (`gemm_mx`), its residuals and SwiGLU
-# inside the product. The sums are single precision in the GPU's order: not
+# inside the product. A prompt's attention and delta rule norms are
+# gq35_pass.ail's. The sums are single precision in the GPU's order: not
 # the CPU's bits.
 
 ## The products of one gated delta net layer, one attention layer and one MLP,
@@ -71,6 +72,12 @@ pub struct Q35Dev
     att int
     ## The prompt products' tiles in tokens, smallest first (`AIL_LLM_Q35_TILE`).
     tiles List[int]
+    ## A pass's attention (gq35_pass.ail): "fl" on SIMD-group fragments, "pass" a thread a query, "" as one token's
+    ## (`AIL_LLM_Q35_PATT`); the fewest tokens that take it.
+    patt str
+    pmin int
+    ## A pass's convolution leaves the delta rule its norms and factors (`q35_conv_pre`, `AIL_LLM_Q35_PRE`).
+    pre bool
     ## Kernels left out of every run, for timing only (`AIL_LLM_Q35_SKIP`).
     skip List[str]
     lnf gpu.Buffer
@@ -205,6 +212,34 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         ps["gemm_u4f"] = quant.gemm_f_pipeline(dev, Q35_BT, false, false) else err
             return Fail(msg: "--gpu-token q35: gemm_u4f: {err}")
     c := m.cfg
+    tmax := (env.get("AIL_LLM_Q35_PASS") else "64").to_int() else 64
+    tm := tmax.max(1)
+    # `AIL_LLM_Q35_PATT=fl`, `pass` or `none`; `fl` needs Metal's SIMD groups and half caches.
+    pk := env.get("AIL_LLM_Q35_PATT") else "fl"
+    simd := fast and not dev.spirv() and half
+    patt := if c.hd % 32 != 0 or pk == "none" then "" elif pk == "fl" and simd then "fl" else "pass"
+    pmin := if patt == "fl" then 2 else Q35_ATT_MIN
+    bdefs := "{defs}#define Q35_XT4 {num}4\n#define Q35_T8 {tm}\n#define FL_D {c.hd}\n"
+    if patt != ""
+        plib := dev.library("{bdefs}{if patt == "fl" then Q35_FL_MSL else Q35_PASS_ATT_MSL}") else err
+            return Fail(msg: "--gpu-token q35: a pass's attention: {err}")
+        ps["q35_attn_pass"] = plib.pipeline(dev, "q35_attn_{patt}") else err
+            return Fail(msg: "--gpu-token q35: q35_attn_{patt}: {err}")
+    cw := 2 * g0.nk * g0.hk + g0.nv * g0.hv
+    pre := simd
+        and (env.get("AIL_LLM_Q35_PRE") else "1") != "0"
+        and g0.hk % 32 == 0
+        and cw % g0.hk == 0
+        and tm <= 512
+    if pre
+        rlib := dev.library("{bdefs}{Q35_PRE_MSL}") else err
+            return Fail(msg: "--gpu-token q35: q35_conv_pre: {err}")
+        ps["q35_conv_pre"] = rlib.pipeline(dev, "q35_conv_pre") else err
+            return Fail(msg: "--gpu-token q35: q35_conv_pre: {err}")
+        rlib2 := dev.library("{defs}#define Q35_PRE 1\n#define Q35_PER {g0.hk / 32}\n#define Q35_GR {grows}\n{Q35_SIMD_MSL}") else err
+            return Fail(msg: "--gpu-token q35: SIMD kernels: {err}")
+        ps["q35_gdn_pre"] = rlib2.pipeline(dev, "q35_gdn_simd") else err
+            return Fail(msg: "--gpu-token q35: q35_gdn_simd: {err}")
     t1 := time.now_ms()
     mut layers := List[Q35Layer]()
     ahead := q35_ahead(m)
@@ -258,8 +293,6 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
     conv := 2 * g0.nk * g0.hk + g0.nv * g0.hv
     qrows := 2 * c.n_heads * c.hd + 2 * c.n_kv * c.hd
     big := (conv + g0.nv * g0.hv + 2 * g0.nv).max(qrows).max(c.dim)
-    tmax := (env.get("AIL_LLM_Q35_PASS") else "64").to_int() else 64
-    tm := tmax.max(1)
     if (2 * c.dim) % 256 != 0
         return Fail(msg: "--gpu-token q35: a row of {c.dim} halves is not a multiple of 256 bytes")
     hm := q35_mat(dev, m, [m.head])?
@@ -280,6 +313,9 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         grows: grows,
         att: att,
         tiles: tiles,
+        patt: patt,
+        pmin: pmin,
+        pre: pre,
         skip: (env.get("AIL_LLM_Q35_SKIP") else "").split(","),
         lnf: fbuf(dev, m.norm)?,
         inv: fbuf(dev, m.inv_freq)?,
@@ -357,6 +393,7 @@ fn q35_ints(s str) List[int]
 ## for a short last pass), the residual of o and down and the SwiGLU of gate
 ## and up inside the product, all reading halves.
 fn q35_mx_shape(kind str, bm int) quant.GemmX
+    pf := (env.get("AIL_LLM_Q35_MX") else "") == "pf"
     bk := if bm == 8 then 64 else 32
     if kind == "GU"
         return quant.GemmX(
@@ -364,6 +401,7 @@ fn q35_mx_shape(kind str, bm int) quant.GemmX
             bk: bk,
             hmma: bm == 64,
             wm: if bm == 64 then 2 else 1,
+            pf: pf,
             xh: true,
             glu: true,
             oh: true,
@@ -373,6 +411,7 @@ fn q35_mx_shape(kind str, bm int) quant.GemmX
         bk: bk,
         hmma: bm == 64,
         wm: if bm <= 16 then 1 else 2,
+        pf: pf,
         xh: true,
         res: kind != "QKV",
     )
@@ -601,12 +640,30 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job],
         js.extend(self.prod("QKV", l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
         if l.gdn
             tag(mut ns, js.len(), "gdn qkvz")
-            js.push(gpu.Job(
-                p: self.ps["q35_conv"],
-                bufs: [self.raw, l.s0, l.v0, self.cv],
-                consts: [conv, nt, l.mats[0].rows],
-                n: conv,
-            ))
+            pre := self.pre and nt > 1
+            if pre
+                js.push(gpu.Job(
+                    p: self.ps["q35_conv_pre"],
+                    bufs: [self.raw, l.s0, l.v0, self.cv, l.v1, l.v2],
+                    consts: [
+                        conv,
+                        nt,
+                        l.mats[0].rows,
+                        self.nk,
+                        self.nv,
+                        self.hk,
+                        conv + self.nv * self.hv,
+                    ],
+                    n: conv + (nt * self.nv + self.hk - 1) / self.hk * self.hk,
+                    tg: self.hk,
+                ))
+            else
+                js.push(gpu.Job(
+                    p: self.ps["q35_conv"],
+                    bufs: [self.raw, l.s0, l.v0, self.cv],
+                    consts: [conv, nt, l.mats[0].rows],
+                    n: conv,
+                ))
             tag(mut ns, js.len(), "q35_conv")
             gbufs := [self.cv, self.raw, l.v1, l.v2, l.s1, self.o]
             gconsts := [
@@ -621,7 +678,7 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job],
             ]
             if self.fast and self.hk % 32 == 0 and self.hk <= 256
                 js.push(gpu.Job(
-                    p: self.ps["q35_gdn_simd"],
+                    p: self.ps[(if pre then "q35_gdn_pre" else "q35_gdn_simd")],
                     bufs: gbufs,
                     consts: gconsts,
                     n: self.nv * self.hv / self.grows * 32,
@@ -665,20 +722,31 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job],
                 tg: self.hd,
             ))
             tag(mut ns, js.len(), "q35_attn_prep")
-            js.push(gpu.Job(
-                p: self.ps["q35_attn"],
-                bufs: [self.qb, l.s0, l.s1, self.gt, self.sc, self.o2],
-                consts: [
-                    pos0,
-                    self.nh,
-                    self.nkv,
-                    self.hd,
-                    self.maxn,
-                    fbits(1.0 / self.hd.to_float().sqrt()),
-                ],
-                n: nt * self.nkv * atg,
-                tg: atg,
-            ))
+            aconsts := [
+                pos0,
+                self.nh,
+                self.nkv,
+                self.hd,
+                self.maxn,
+                fbits(1.0 / self.hd.to_float().sqrt()),
+            ]
+            if self.patt != "" and nt >= self.pmin
+                js.push(gpu.Job(
+                    p: self.ps["q35_attn_pass"],
+                    bufs: [self.qb, l.s0, l.s1, self.gt, self.o, self.o2],
+                    consts: aconsts.concat([nt]),
+                    n: if self.patt
+                        == "fl" then (nt * self.nh / self.nkv + 31) / 32 * self.nkv * 128 else nt * self.nh,
+                    tg: if self.patt == "fl" then 128 else 32,
+                ))
+            else
+                js.push(gpu.Job(
+                    p: self.ps["q35_attn"],
+                    bufs: [self.qb, l.s0, l.s1, self.gt, self.sc, self.o2],
+                    consts: aconsts,
+                    n: nt * self.nkv * atg,
+                    tg: atg,
+                ))
             tag(mut ns, js.len(), "q35_attn")
             js.extend(self.prod("O", l.mats[1], self.o2, self.x, self.x, true, sfmt, nt))
             tag(mut ns, js.len(), "attn o")
@@ -902,6 +970,13 @@ Q35_SIMD_MSL := """
             device const float *c0 = cv + long(tt) * long(conv);
             device const float *q = c0 + kh * hk;
             device const float *k = c0 + nk * hk + kh * hk;
+    #ifdef Q35_PRE
+            float g = ba[long(tt) * long(rs) + bo + nv + h];
+            float beta = ba[long(tt) * long(rs) + bo + h];
+            float qv[Q35_PER];
+            float kv8[Q35_PER];
+            for (int r = 0; r < Q35_PER; r++) \{ qv[r] = q[int(lane) + 32 * r]; kv8[r] = k[int(lane) + 32 * r]; }
+    #else
             float av = ba[long(tt) * long(rs) + bo + nv + h] + dth;
             float sp = av > 20.0f ? av : log(1.0f + exp(av));
             float g = exp(ah * sp);
@@ -920,6 +995,7 @@ Q35_SIMD_MSL := """
             float qi = rsqrt(simd_sum(qq) + 1e-6f) * rsqrt(float(hk));
             float ki = rsqrt(simd_sum(kk) + 1e-6f);
             for (int r = 0; r < Q35_PER; r++) \{ kv8[r] *= ki; qv[r] *= qi; }
+    #endif
             for (int i = 0; i < Q35_GR; i++) \{
                 float v = c0[2 * nk * hk + h * hv + j + i];
                 float kv = 0.0f;

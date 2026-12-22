@@ -12,6 +12,7 @@ speed, lower for load time and memory.
   [long prompts, KV cache forms (cloud)](#15b-long-prompts-kv-cache-forms-cloud)
 - [7B model](#7b-model): [against mlx-lm](#7b-against-mlx-lm-mlx-4-bit-file),
   [against llama.cpp](#7b-against-llamacpp-q4_k_m-gguf-file)
+- [Music, speech and voice models](#music-speech-and-voice-models)
 - [Where it is behind](#where-it-is-behind)
 - [How it was measured](#how-it-was-measured) and [how to reproduce](#reproduce)
 
@@ -142,6 +143,51 @@ them (`AIL_LLM_GPU_MAP=0`) the same run took 111 s and owned 4.89 GB.
 A 7B model on the CPU alone (ail-llm exact, MLX file, measured 2026-12-02): decode 10.2,
 prompt 5.0, 166 MB owned. `--act 8` does not fit in 8 GB at this size.
 
+## Music, speech and voice models
+
+The models a music app needs, each against the program people usually run it with, on the
+same M2 (8 GB) with nothing else running, 2026-12-22. Seconds for the whole command unless a
+row says otherwise, start and loading included; lower is better. ail-llm's rows use the GPU, with the weights and
+settings of the other engine.
+
+| task | ail-llm | other engine |
+|---|---|---|
+| song of 30 s (`ace-synth`, 8 steps) | **13.0 to 13.5** | acestep.cpp 37.2 |
+| song of 180 s | **63.2** | acestep.cpp 168.0 |
+| split 180 s into stems (`demucs`) | 9.8 to 10.5 | demucs-mlx 10.6 |
+| transcribe a 10.4 s clip, word times (`whisper`) | **2.8 to 3.9** | mlx-whisper 8.2 to 8.3 |
+| transcribe a 90 s song, with fallback | 26.5 to 26.8 | mlx-whisper 26.5 to 29.2 |
+| transcribe a 90 s song, `--no-fallback` | **13.9** | mlx-whisper 18.2 |
+| align words, 180 s of speech (`fa-serve`) | **2.9 to 3.1** | PyTorch on the CPU 4.9 |
+| align words, 139 s of singing | **2.2** | PyTorch on the CPU 4.1 |
+| voice converter's vocoder, 10 s in pieces (`seedvc`) | **5.3** | PyTorch on the GPU 10.0 |
+
+Peak memory of the same runs:
+
+| task | ail-llm | other engine |
+|---|---|---|
+| split into stems | **1.9 GB** | demucs-mlx 5.3 GB |
+| transcribe the song | **0.9 GB** | mlx-whisper 4.0 GB |
+| align 180 s of speech | **0.67 GB** | PyTorch 1.36 GB |
+| voice converter's vocoder | **0.88 GB** | PyTorch 2.8 GB |
+
+A song's peak is 1.7 GB. The outputs are the other engine's where they can be compared: the same
+words and word times from the aligner (one word with a score of 0.0 aside), and the transcripts
+and stems of ail-llm's own CPU path (stems within one 16-bit step).
+
+A whole voice conversion (10 s clip, 30 steps) takes 33.0 to 34.3 s with `--gpu`, against 157 to
+165 s on ail-llm's CPU path. PyTorch has not been timed on it.
+
+**Lyric assistant.** Qwen3.5 4B, MLX 4-bit, `--gpu-token q35`, the same tokens as mlx-lm:
+
+| GPU | ail-llm | mlx-lm |
+|---|---|---|
+| decode, tok/s | **35.5** | 32.8 |
+| prompt of 198 tokens | 1.21 to 1.25 s | **1.01 to 1.02 s** |
+| peak memory | **2.7 GB** | 3.6 GB |
+
+Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-voice-models-m2-2026-12-22).
+
 ## Where it is behind
 
 - **Prompts on the GPU.** ail-llm reads a 1.5B prompt at 409 to 489 tok/s on the MLX file
@@ -156,7 +202,11 @@ prompt 5.0, 166 MB owned. `--act 8` does not fit in 8 GB at this size.
   llama.cpp; the exact mode reads it slower.
 - **Memory on the MLX file on the GPU.** More resident memory than mlx-lm: an MLX matrix
   is stored in several parts, which ail-llm copies once into one device buffer.
-- **Breadth.** One architecture (Qwen2). Windows: see [Windows](#windows).
+- **The lyric assistant's prompt.** 1.21 to 1.25 s for 198 tokens, where mlx-lm takes 1.01 to 1.02 s.
+- **The song planner.** 19.6 s for a Draft plan of 3 min against 17.7 to 17.8 s in acestep.cpp, and 85.1 to
+  85.8 s against 79.4 to 80.6 s for a Final one (2026-12-20).
+- **Breadth on the GPU.** Most of llama.cpp's architectures run from GGUF files on the CPU
+  ([ARCHITECTURES.md](ARCHITECTURES.md)); the fast whole-token GPU path covers fewer. Windows: see [Windows](#windows).
 
 ## Windows
 
