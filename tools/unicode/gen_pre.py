@@ -348,6 +348,15 @@ CUSTOMS = {
 }
 
 
+def listing(items, lead, tail):
+    """A list as `ail fmt` lays it out: on one line when it has one item or fits 100 columns."""
+    line = f"{lead}[{', '.join(items)}]{tail}"
+    if len(items) == 1 or len(line) <= 100:
+        return line + "\n"
+    pad = " " * (len(lead) - len(lead.lstrip()))
+    return f"{lead}[\n" + "".join(f"{pad}    {x},\n" for x in items) + f"{pad}]{tail}\n"
+
+
 def main():
     src = sys.argv[1] if len(sys.argv) > 1 else None
     vocab = fetch(src, "llama-vocab.cpp")
@@ -372,16 +381,9 @@ def main():
     o.append("]\n\n## The regexes of each type, by number: each regex re-splits the pieces of the one before.\nPRE_TYPE_EXPRS := [\n")
     for labels, exprs, _ in groups:
         for _t in labels:
-            o.append("    [\n")
-            for e in exprs:
-                o.append(f'        r"{e.text}",\n')
-            o.append("    ],\n")
-    o.append("]\n\n## The types whose pieces are raw UTF-8, not GPT-2's byte characters.\nPRE_RAW_TYPES := [\n")
-    for labels, _e, raw in groups:
-        if raw:
-            for t in labels:
-                o.append(f'    "{t}",\n')
-    o.append("]\n\n")
+            o.append(listing([f'r"{e.text}"' for e in exprs], "    ", ","))
+    o.append("]\n\n## The types whose pieces are raw UTF-8, not GPT-2's byte characters.\n")
+    o.append(listing([f'"{t}"' for labels, _e, raw in groups if raw for t in labels], "PRE_RAW_TYPES := ", "") + "\n")
     o.append("## The options a `tokenizer.ggml.pre` name sets (llama_vocab::impl::load).\n")
     for i, f in enumerate(["PF_IGNORE_MERGES", "PF_ADD_BOS", "PF_NO_CLEAN", "PF_ESCAPE_SPACES", "PF_NO_BOS_TOKEN", "PF_METASPACE_ALWAYS", "PF_ADD_SEP"]):
         o.append(f"pub {f} := {1 << i}\n")

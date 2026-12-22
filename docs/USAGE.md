@@ -594,11 +594,14 @@ directory is never written to; delete the cache directory to rebuild.
 ### Tokenizer models
 
 The tokenizer follows llama.cpp's rules for each model kind, from the metadata alone, and
-gives llama.cpp's ids (or Hugging Face's for a `tokenizer.json`):
+gives llama.cpp's ids (checked against its tag b13638; Hugging Face's ids for a `tokenizer.json`):
 
 | model | from | how |
 |---|---|---|
 | byte-level BPE | GGUF `gpt2`, `tokenizer.json` with ByteLevel | the pre-tokenizer of `tokenizer.ggml.pre`, then merges by rank |
+| BPE over raw UTF-8 | GGUF `gemma4`, and `gpt2` with a raw pre-tokenizer (Sarvam MoE, Domyn Small, mmBERT, Granite Embedding, Soprano) | spaces as `▁`, merges by rank over characters, `<0xXX>` byte tokens for characters with none |
+| white space | GGUF `whitespace` | white space dropped, the words (in lowercase with `tokenizer.ggml.normalizer.lowercase`) merged by rank |
+| hybrid DNA | GGUF `hybriddna` (Carbon) | six bases a token between `<dna>` and `</dna>` (and in runs of bases outside them with `tokenizer.ggml.dna_auto_tags`), byte-level BPE elsewhere (`src/llm/tok_dna.ail`) |
 | SentencePiece | GGUF `llama` (Llama 2, Mistral, Gemma 1-3, Phi-3, TinyLlama) | spaces as `▁`, adjacent pieces joined by the score of the token they make, `<0xXX>` byte tokens for the rest |
 | unigram | GGUF `t5` | the charsmap normalizer, then the split whose scores add up highest |
 | WordPiece | GGUF `bert` (BERT, BGE, MiniLM, Nomic, Jina v2) | lowercase and accents off (`tokenizer.ggml.normalizer.*`), words cut at white space and around punctuation and CJK, each matched longest first from the left; `[CLS]` first and `[SEP]` last (`src/llm/tok_wpm.ail`) |
@@ -609,9 +612,15 @@ gives llama.cpp's ids (or Hugging Face's for a `tokenizer.json`):
 Special tokens (types control, user-defined and unknown, and the end-of-turn and
 fill-in-the-middle texts llama.cpp takes as control) are cut out first, longest first;
 `tokenizer.ggml.add_bos_token`, `add_eos_token`, `add_space_prefix`,
-`remove_extra_whitespaces` and `metaspace.prepend_scheme` are honoured. GGUF `gemma4` is BPE
-over raw UTF-8 (U+2581 for spaces, `<0xXX>` byte tokens for characters with none); a byte with
-no token in byte-level BPE is dropped, as llama.cpp drops it. Not yet: `plamo2`.
+`remove_extra_whitespaces` and `metaspace.prepend_scheme` are honoured. A byte with no token
+in byte-level BPE is dropped, as llama.cpp drops it, and a merge may make a text that is no
+token: it merges on, or ends as its bytes. A unigram model with all 256 byte tokens uses them
+for unknown characters. One difference is kept: a text that already starts with the BOS token
+gets no second one (llama.cpp adds it and warns).
+
+An answer ends at the tokens llama.cpp ends it at: the metadata's EOS, EOT and EOM, the
+end-of-turn texts of its list, and the fill-in-the-middle padding, repository and file
+separators; not at gpt-oss's `<|end|>`, which ends a message only.
 
 `./run.sh tokcheck MODEL...` (`.\run.ps1 tokcheck` on Windows) checks the ids text by text
 over `tools/tok-cases.txt` against llama.cpp's `llama-tokenize` (named by `LLAMA_TOKENIZE`)
@@ -620,17 +629,15 @@ for a GGUF file, or the `tokenizers` package for a model directory, and against 
 `ail-llm tokenize MODEL FILE --cases` prints one line of ids a text of such a file.
 
 Pre-tokenizers: every `tokenizer.ggml.pre` name llama.cpp knows (`src/llm/pre_data.ail`,
-written by `tools/unicode/gen_pre.py` from llama.cpp's sources at the tag it names) splits
-as llama.cpp does: its hand-written splitters ported, the other regexes run by a
-backtracking engine in AIL (`src/llm/rx.ail`) over the Unicode 15.1 categories of
-`src/llm/ucat_data.ail` (`tools/unicode/gen_ucat.py`). The name also sets llama.cpp's
-`ignore_merges` and BOS defaults. A `tokenizer.json` pre-tokenizer runs its own
-normalizers, Split regexes, ByteLevel, Digits, Whitespace and Punctuation steps. Names
-whose pieces are raw UTF-8 rather than bytes are refused for now. `python3
-tools/pre_sweep.py MODEL.gguf` gives one vocabulary every name in turn and compares each
-with `llama-tokenize`. Windows builds of llama.cpp cut code points above U+FFFF in regexes
-with no Unicode class, so `afmoe` differs there on some emoji; take a Linux or macOS
-`llama-tokenize` as the reference for it.
+written by `python3 tools/unicode/gen_pre.py LLAMA_CPP_DIR` from llama.cpp's sources at the
+tag it names) splits as llama.cpp does: six common shapes by hand-written splitters, the rest
+by their patterns, as Unicode regexes, on a backtracking engine in AIL (`src/llm/rx.ail`) over
+the Unicode 15.1 categories of `src/llm/ucat_data.ail` (`tools/unicode/gen_ucat.py`). The name
+also sets llama.cpp's `ignore_merges`, BOS and Metaspace defaults. A `tokenizer.json`
+pre-tokenizer runs its own normalizers, Split regexes, ByteLevel, Digits, Whitespace and
+Punctuation steps. `python3 tools/pre_sweep.py MODEL.gguf` gives one vocabulary every name in
+turn and compares each with `llama-tokenize`; `--raw GEMMA4.gguf` names a vocabulary of raw
+UTF-8 texts for the names that need one.
 
 ## Same bits on every machine
 
