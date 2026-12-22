@@ -519,7 +519,8 @@ bits; the greedy tokens were the CPU's and mlx-lm's on the checked prompts (lava
 are kept: every 1024 tokens, before the last pass, and where two requests part (`src/llm/gq35_keep.ail`).
 A request to `serve` goes on from the last copy before the place where it differs from the one before,
 so prompts that start alike (an app's instructions) are read from there on only: `reused_tokens` says how
-many tokens were not read again. `--prefix-file FILE` does the same for a program started anew for each prompt: the
+many tokens were not read again. The starts of up to four other kinds of prompt are kept in memory beside it, so
+requests of several kinds can take turns. `--prefix-file FILE` does the same for a program started anew for each prompt: the
 first run writes the states and the attention's keys and values to `FILE`, a run whose prompt leaves it earlier
 cuts it to what the two share, and one that starts with all of it only reads it. Use one file for each kind of
 prompt. A file of other weights, of another precision or cut short is not used, and written anew. A prompt
@@ -3060,8 +3061,10 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `esrgan-stored` | `esrgan --stored` |
 | `fa-serve-gpu` | `fa-serve --gpu` |
 | `q35-greedy` | `--gpu-token q35` answers a greedy request (`--temp 0`, the default) in `--chat` and `serve`. Earlier builds answer token 0 (`!!!!`) every time; sampled requests (`--temp` above 0) and `ail-llm q35` were right |
-| `q35-prefix-file` | `--prefix-file` with `--gpu-token q35`, and `serve` going on from where two prompts part |
+| `q35-prefix-file` | `--prefix-file` with `--gpu-token q35`, to keep a prompt's start between runs |
+| `q35-serve-starts` | `serve --gpu-token q35` goes on from where two prompts part, and keeps the starts of several kinds |
 | `seedvc-gpu` | `seedvc run --gpu` |
+| `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
 | `whisper-gpu` | `whisper --gpu`: the audio encoder on the GPU |
 
 ## Layout
