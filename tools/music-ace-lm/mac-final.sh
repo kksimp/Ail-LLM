@@ -8,12 +8,15 @@
 # Builds two ail-llm heads: main ("main") and the lane's branch ("new", BRANCH). For the branch it also
 # times its product forms one by one (AIL_LLM_G3_Q6=item|b, AIL_LLM_G3_PREFILL=rows|gemm) with the CPU check.
 # MODELS_LM: planners to run (default "4B 0.6B").
+# BUILD_ONLY=1: build and stop (book it with the compiler's memory). SKIP_BUILD=1: use that build, time only.
 set -uo pipefail
 ENGINE="${ENGINE:-$HOME/Documents/Projects/music/engine}"
 WORK="${WORK:-$HOME/ail-train-work/ace-lm}"
 BRANCH="${BRANCH:-claude/project-thread-fubf24}"
 MODELS_LM="${MODELS_LM:-4B 0.6B}"
 CASES="${CASES:-d180 d30}"
+BUILD_ONLY="${BUILD_ONLY:-0}"; SKIP_BUILD="${SKIP_BUILD:-0}"
+[ "$BUILD_ONLY" = 1 ] && MODELS_LM=""
 STAMP="$(date -u +%Y%m%dT%H%MZ)"
 RES="$WORK/results-$STAMP"
 mkdir -p "$WORK" "$RES"
@@ -42,6 +45,11 @@ for sz in $MODELS_LM; do
 done
 
 build() { # ref dir
+    if [ "$SKIP_BUILD" = 1 ]; then
+        [ -x "$2/build/ail-llm" ] || { log "SKIP_BUILD=1 but no $2/build/ail-llm"; exit 1; }
+        log "ail-llm $1: using the build at $(git -C "$2" rev-parse --short HEAD)"; return
+    fi
+    rm -f "$2/build/ail-llm"
     if [ ! -d "$2/.git" ]; then git clone -q https://github.com/kksimp/Ail-LLM "$2"; fi
     git -C "$2" fetch -q origin "$1" && git -C "$2" checkout -q --detach FETCH_HEAD
     log "ail-llm $1 at $(git -C "$2" rev-parse --short HEAD), AIL $(cut -c1-9 "$2/.ail-version")"
@@ -50,6 +58,7 @@ build() { # ref dir
 RACE="${RACE:-new}"
 case " $RACE " in *" main "*) build main "$WORK/Ail-LLM";; esac
 build "$BRANCH" "$WORK/Ail-LLM-new"
+[ "$BUILD_ONLY" = 1 ] && { log "built, not timed (BUILD_ONLY=1)"; exit 0; }
 MAIN="$WORK/Ail-LLM/build/ail-llm"
 OURS="$WORK/Ail-LLM-new/build/ail-llm"
 
