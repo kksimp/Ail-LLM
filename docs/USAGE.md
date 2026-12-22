@@ -2640,7 +2640,10 @@ The content encoder on the GPU (`src/media/seedvc_content_gpu.ail`) is `whisper 
 over the converter's weights, rounded to half precision on the device where the products read
 that. It goes up for its stage and is let go before the diffusion. `SV_GPU_CHECK=1` prints how
 far its features are from the CPU's (on lavapipe, in single precision, 110-116 dB), and
-`SV_GPU_FAIL=content` fails it, to try the way back to the CPU.
+`SV_GPU_FAIL=content` fails it, to try the way back to the CPU. On an M2 its stage takes
+1.7-1.8 s for a 10 s clip and a 10 s reference, against 3.4-4.5 s on the CPU (three runs each, in
+turn): 0.48 s for the two clips and about 1.25 s to bring the weights up. Its features are
+73-74 dB from the CPU's there, and the whole conversion is 43.1 dB from the CPU path's.
 
 A whole conversion on a quiet Mac M2 (2026-12-22, 10 s clip, 10 s reference, 30 steps, two runs
 each; the waveform against the CPU path's):
@@ -2652,7 +2655,8 @@ each; the waveform against the CPU path's):
 | `--gpu`, `SV_GPU_W=f32` | 36.6-36.9 s | 49.6-50.2 s | 1.65 GB | 50.7 dB |
 | CPU | 134.6-139.7 s | 157-165 s | 2.9 GB | |
 
-The rest of the 33-34 s is the vocoder (5.5 s), the content encoder (3.3-3.7 s), loading
+These are from before the content encoder went to the GPU. The rest of the 33-34 s was the
+vocoder (5.5 s), the content encoder (3.3-3.7 s, now 1.7-1.8 s), loading
 (1.0-1.9 s) and the pitch tracker (1.0-1.2 s). PyTorch has not been timed on this clip.
 
 The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
