@@ -96,10 +96,12 @@ fn whg_vec(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
 
 ## A layer norm's weight and bias as `ln_mod`'s scale and shift: `y * (1 + (w - 1)) + b`.
 fn whg_norm(dev gpu.Device, m WhWModel, name str) gpu.Buffer ! Fail
-    w := m.vec("{name}.weight")
-    b := m.vec("{name}.bias")
-    if w.len() != m.n_state or b.len() != m.n_state
-        return Fail(msg: "whisper --gpu: {name} is not a norm of {m.n_state} numbers")
+    whg_norm_of(dev, m.vec("{name}.weight"), m.vec("{name}.bias"), m.n_state, name)
+
+## `whg_norm` of the weight `w` and bias `b` of `name`, `ns` numbers each.
+fn whg_norm_of(dev gpu.Device, w List[float], b List[float], ns int, name str) gpu.Buffer ! Fail
+    if w.len() != ns or b.len() != ns
+        return Fail(msg: "whisper --gpu: {name} is not a norm of {ns} numbers")
     mut md := [x - 1.0 for x in w]
     md.extend(b)
     whg_vec(dev, md)
@@ -157,19 +159,16 @@ fn whg_half(dev gpu.Device) WhgHalf ! Fail
         return whg_err(e)
     WhgHalf(p: p, up: up, cv: c)
 
-## The encoder of `m` on the system's GPU.
-pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
-    t0 := time.mono_ns()
-    dev := gpu.open() else e
-        return Fail(msg: "whisper --gpu: no GPU ({e.why})")
-    if not dev.msl()
-        return Fail(msg: "whisper --gpu: {dev.name()} does not run std.gpu's MSL kernels")
-    ns := m.n_state
-    nt := m.n_audio_ctx
-    nf := WH_N_FRAMES
-    hd := ns / m.n_head
-    if hd * m.n_head != ns or hd > 256 or nf != 2 * nt
-        return Fail(msg: "whisper --gpu: unsupported shape")
+## The kernels of an encoder of `nt` positions and heads of `hd` numbers.
+struct WhgKit
+    cv conv.Conv
+    dk dit.DitKernels
+    widen gpu.Pipeline
+    gelu_p gpu.Pipeline
+    hp List[WhgHalf]
+    flash List[gpu.Pipeline]
+
+fn whg_kit(dev gpu.Device, hd int, nt int) WhgKit ! Fail
     cv := conv.open(dev) else e
         return whg_err(e)
     dk := dit.open(dev) else e
@@ -189,45 +188,36 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
         fp := quant.attn_flash_mx_pipeline(dev, hd, quant.flash_mx_knob(nt)) else e
             return whg_err(e)
         flash.push(fp)
-    # The two convolutions, then six matrices a block.
-    mut names := ["encoder.conv1", "encoder.conv2"]
-    for l in 0..m.n_enc
-        for part in ["attn.query", "attn.key", "attn.value", "attn.out", "mlp1", "mlp2"]
-            names.push("encoder.blocks.{l}.{part}")
-    mut ws := List[WhgLin]()
-    if hp.is_empty()
-        # A block at a time, so the half-precision copies of one block at most are up at once.
-        mut i := 0
-        while i < names.len()
-            j := if i == 0 then 2 else i + 6
-            ws.extend(whg_lins(dev, widen, m, names[i..j])?)
-            i = j
-    else
-        ws = whg_file(dev, m, names)?
-    if ws[0].cols != 3 * m.n_mels or ws[1].cols != 3 * ns
+    WhgKit(cv: cv, dk: dk, widen: widen, gelu_p: gelu_p, hp: hp, flash: flash)
+
+## An encoder of `ws` (the two convolutions, then a block's query, key, value, output and MLP matrices), `norms` (a
+## block's two, then the final one) and the positions `pos` (`nt` rows of the width), with `nh` heads over `nm` mels.
+fn whg_new(dev gpu.Device, kit WhgKit, ws List[WhgLin], norms List[gpu.Buffer], pos List[float], nt int, nh int, nm int) WhGpu ! Fail
+    nf := WH_N_FRAMES
+    ns := ws[0].rows
+    if ws[0].cols != 3 * nm or ws[1].cols != 3 * ns
         return Fail(msg: "whisper --gpu: unsupported convolutions")
     mut blocks := List[WhgBlock]()
-    for l in 0..m.n_enc
-        p := "encoder.blocks.{l}"
+    for l in 0..norms.len() / 2
         i := 2 + 6 * l
-        blocks.push(WhgBlock(ln1: whg_norm(dev, m, "{p}.attn_ln")?, q: ws[i], k: ws[i + 1], v: ws[i + 2], o: ws[i + 3],
-            ln2: whg_norm(dev, m, "{p}.mlp_ln")?, up: ws[i + 4], down: ws[i + 5]))
+        blocks.push(WhgBlock(ln1: norms[2 * l], q: ws[i], k: ws[i + 1], v: ws[i + 2], o: ws[i + 3],
+            ln2: norms[2 * l + 1], up: ws[i + 4], down: ws[i + 5]))
     if blocks.is_empty()
         return Fail(msg: "whisper --gpu: no encoder blocks")
-    nh2 := if flash.is_empty() then 1 else nt * ns / 2
-    g := WhGpu(
+    nh2 := if kit.flash.is_empty() then 1 else nt * ns / 2
+    WhGpu(
         dev: dev,
-        cv: cv,
-        dk: dk,
-        gelu_p: gelu_p,
-        hp: hp,
-        flash: flash,
+        cv: kit.cv,
+        dk: kit.dk,
+        gelu_p: kit.gelu_p,
+        hp: kit.hp,
+        flash: kit.flash,
         c1: ws[0],
         c2: ws[1],
         blocks: blocks,
-        ln_post: whg_norm(dev, m, "encoder.ln_post")?,
-        pos: whg_vec(dev, wh_sinusoid_rows(nt, ns).flatten())?,
-        mel: whg_buf(dev, (nf + 2) * m.n_mels)?,
+        ln_post: norms[norms.len() - 1],
+        pos: whg_vec(dev, pos)?,
+        mel: whg_buf(dev, (nf + 2) * nm)?,
         h1: whg_buf(dev, (nf + 2) * ns)?,
         x: whg_buf(dev, nt * ns)?,
         n: whg_buf(dev, nt * ns)?,
@@ -241,12 +231,48 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
         zero: whg_buf(dev, 64)?,
         nt: nt,
         ns: ns,
-        nh: m.n_head,
-        nm: m.n_mels,
+        nh: nh,
+        nm: nm,
     )
+
+## The encoder of `m` on the system's GPU.
+pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
+    t0 := time.mono_ns()
+    dev := gpu.open() else e
+        return Fail(msg: "whisper --gpu: no GPU ({e.why})")
+    if not dev.msl()
+        return Fail(msg: "whisper --gpu: {dev.name()} does not run std.gpu's MSL kernels")
+    ns := m.n_state
+    nt := m.n_audio_ctx
+    nf := WH_N_FRAMES
+    hd := ns / m.n_head
+    if hd * m.n_head != ns or hd > 256 or nf != 2 * nt
+        return Fail(msg: "whisper --gpu: unsupported shape")
+    kit := whg_kit(dev, hd, nt)?
+    # The two convolutions, then six matrices a block.
+    mut names := ["encoder.conv1", "encoder.conv2"]
+    for l in 0..m.n_enc
+        for part in ["attn.query", "attn.key", "attn.value", "attn.out", "mlp1", "mlp2"]
+            names.push("encoder.blocks.{l}.{part}")
+    mut ws := List[WhgLin]()
+    if kit.hp.is_empty()
+        # A block at a time, so the half-precision copies of one block at most are up at once.
+        mut i := 0
+        while i < names.len()
+            j := if i == 0 then 2 else i + 6
+            ws.extend(whg_lins(dev, kit.widen, m, names[i..j])?)
+            i = j
+    else
+        ws = whg_file(dev, m, names)?
+    mut norms := List[gpu.Buffer]()
+    for l in 0..m.n_enc
+        norms.push(whg_norm(dev, m, "encoder.blocks.{l}.attn_ln")?)
+        norms.push(whg_norm(dev, m, "encoder.blocks.{l}.mlp_ln")?)
+    norms.push(whg_norm(dev, m, "encoder.ln_post")?)
+    g := whg_new(dev, kit, ws, norms, wh_sinusoid_rows(nt, ns).flatten(), nt, m.n_head, m.n_mels)?
     if (env.get("AIL_LLM_WHISPER_PROF") else "") != ""
-        att := if flash.is_empty() then "f32" else "flash"
-        wt := if hp.is_empty() then "f32" else "f16"
+        att := if g.flash.is_empty() then "f32" else "flash"
+        wt := if g.hp.is_empty() then "f32" else "f16"
         io.eprint("whisper --gpu: {dev.name()}, {m.n_enc} layers up in {time.since_ms(t0)} ms, weights {wt}, attention {att}")
     g
 
@@ -349,6 +375,10 @@ fn WhGpu.front(self) List[gpu.Job] ! Fail
 ## The encoder over one window of `WH_N_FRAMES` mel frames (`[frame][mel]`): `n_audio_ctx` rows of `n_state` numbers,
 ## as `WhWModel.encode`. One command buffer a block, committed as it is encoded.
 pub fn wh_gpu_encode(g WhGpu, mel List[float]) List[float] ! Fail
+    wh_gpu_first(g, mel, g.nt)
+
+## The first `n` rows of `wh_gpu_encode`.
+pub fn wh_gpu_first(g WhGpu, mel List[float], n int) List[float] ! Fail
     mut rows := [0.0 for _i in 0..g.nm]
     rows.extend(mel)
     g.mel.write_f32(rows)
@@ -358,7 +388,21 @@ pub fn wh_gpu_encode(g WhGpu, mel List[float]) List[float] ! Fail
     chunks.push([g.norm(g.ln_post)])
     g.dev.run_chunks(chunks) else e
         return whg_err(e)
-    g.n.read_f32(g.nt * g.ns)
+    g.n.read_f32(n * g.ns)
+
+## Frees the encoder's buffers (device buffers are freed only by `release`, std.gpu.3). Not for one over the file's own
+## buffer.
+pub fn WhGpu.close(self)
+    mut ls := [self.c1, self.c2]
+    mut bs := [self.ln_post, self.pos, self.mel, self.h1, self.x, self.n, self.qf, self.kf, self.vf, self.att, self.g,
+        self.kh, self.vh, self.zero]
+    for b in self.blocks
+        ls.extend([b.q, b.k, b.v, b.o, b.up, b.down])
+        bs.extend([b.ln1, b.ln2])
+    for a in ls
+        bs.extend([a.w, a.b])
+    for b in bs
+        b.release()
 
 ## Prints how far `y` is from the CPU encoder's output `r` (AIL_LLM_WHISPER_GPU_CHECK=1).
 pub fn wh_gpu_report(y List[float], r List[float])

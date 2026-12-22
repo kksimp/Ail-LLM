@@ -2629,10 +2629,21 @@ rounded to half precision on the device (240 MB; `SV_GPU_HALF=1` rounds their in
 elsewhere, or with `SV_GPU_W=f32`, they are `std.gpu.conv`'s over single-precision ones (480 MB).
 On Metal the attention is `std.gpu`'s flash attention over half-precision keys and values;
 `SV_GPU_ATT=f32` takes the single-precision one, which other devices always use. `convert` and
-`run` put the vocoder on the same device (below); every other stage stays on the CPU. A window
+`run` put the vocoder (below) and the content encoder on the same device; every other stage
+stays on the CPU. `SV_PROF=gpu` runs the last pass again with each job alone and prints the
+device time of each kind of job. A window
 whose diffusion fails on the device is done on the CPU, with a line on stderr. On Mesa's lavapipe
 (a CPU Vulkan driver, `AIL_GPU=vulkan`), which takes the single-precision products and attention,
 one estimator pass of 1,722 frames is 119.3 dB from PyTorch's (the CPU path 119.6 dB).
+
+The content encoder on the GPU (`src/media/seedvc_content_gpu.ail`) is `whisper --gpu`'s encoder
+over the converter's weights, rounded to half precision on the device where the products read
+that. It goes up for its stage and is let go before the diffusion. `SV_GPU_CHECK=1` prints how
+far its features are from the CPU's (on lavapipe, in single precision, 110-116 dB), and
+`SV_GPU_FAIL=content` fails it, to try the way back to the CPU. On an M2 its stage takes
+1.7-1.8 s for a 10 s clip and a 10 s reference, against 3.4-4.5 s on the CPU (three runs each, in
+turn): 0.48 s for the two clips and about 1.25 s to bring the weights up. Its features are
+73-74 dB from the CPU's there, and the whole conversion is 43.1 dB from the CPU path's.
 
 A whole conversion on a quiet Mac M2 (2026-12-22, 10 s clip, 10 s reference, 30 steps, two runs
 each; the waveform against the CPU path's):
@@ -2644,7 +2655,8 @@ each; the waveform against the CPU path's):
 | `--gpu`, `SV_GPU_W=f32` | 36.6-36.9 s | 49.6-50.2 s | 1.65 GB | 50.7 dB |
 | CPU | 134.6-139.7 s | 157-165 s | 2.9 GB | |
 
-The rest of the 33-34 s is the vocoder (5.5 s), the content encoder (3.3-3.7 s), loading
+These are from before the content encoder went to the GPU. The rest of the 33-34 s was the
+vocoder (5.5 s), the content encoder (3.3-3.7 s, now 1.7-1.8 s), loading
 (1.0-1.9 s) and the pitch tracker (1.0-1.2 s). PyTorch has not been timed on this clip.
 
 The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
@@ -3118,6 +3130,7 @@ src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line check
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
 src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
 src/media/seedvc_gpu.ail `seedvc --gpu`: the voice converter's diffusion network on the GPU
+src/media/seedvc_content_gpu.ail its speech encoder there, on whisper_gpu.ail's
 src/media/ace_dit_gpu.ail the DiT's Q8_0 products on the GPU (`--gpu`)
 src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
