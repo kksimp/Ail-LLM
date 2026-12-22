@@ -17,7 +17,7 @@ sed -n '/^DMG_SIMD_MSL := """/,/^"""/p' src/media/demucs_gpu_simd.ail | sed -e '
 # BN WM XH PF FBK FTR WF, each built and run beside the others
 run() {
     g++ "${flags[@]}" -std=c++20 -Wno-attributes -DDM_BN=$1 -DDM_WM=$2 -DDM_XH=$3 -DDM_PF=$4 -DDM_FBK=$5 -DDM_FTR=$6 -DDM_WF=$7 \
-        -I"$out" -o "$out/sim$1$2$3$4$5$6$7" tools/media/demucs_gpu_sim.cpp
+        -I"$out" -Itools/media -o "$out/sim$1$2$3$4$5$6$7" tools/media/demucs_gpu_sim.cpp
     "$out/sim$1$2$3$4$5$6$7"
 }
 pids=()
