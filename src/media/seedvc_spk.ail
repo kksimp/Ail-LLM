@@ -38,7 +38,7 @@ fn sv_bn_part(xs List[float], c int, m List[float], k List[float], b List[float]
     while i + c <= e
         o := i
         if relu
-            out.extend([((xs[o + j] - m[j]) * k[j] + b[j]).max(0.0) for j in 0..c])
+            out.extend([((xs[o + j] - m[j]) * k[j] + b[j] + ((xs[o + j] - m[j]) * k[j] + b[j]).abs()) * 0.5 for j in 0..c])
         else
             out.extend([(xs[o + j] - m[j]) * k[j] + b[j] for j in 0..c])
         i += c
@@ -61,8 +61,19 @@ fn SvSpk.conv2d(self, name str, xs List[float], nt int, nf int, c int, sf int) L
     p := (kh - 1) / 2
     fo := (nf + 2 * p - kh) / sf + 1
     m := wt.mat(name)
-    g := [sv_patches(xs, nt, nf, c, kh, kw, p, sf, fo, t, m.k) par for t in 0..nt].flatten()
-    sv_mm(m, List[float](), g, nt * fo)
+    # Two runs of frames a thread, each run's patches gathered and multiplied in one task.
+    tk := (nt + 2 * task.threads().max(1) - 1) / (2 * task.threads().max(1))
+    parts := [sv_spk_conv_part(m, xs, nt, nf, c, kh, kw, p, sf, fo, i * tk, nt.min((i + 1) * tk)) par for i in 0..(nt + tk - 1) / tk]
+    parts.flatten()
+
+## Frames `a` to `e - 1` of `SvSpk.conv2d`.
+fn sv_spk_conv_part(m SvMat, xs List[float], nt int, nf int, c int, kh int, kw int, p int, sf int, fo int, a int, e int) List[float]
+    mut out := List[float]()
+    out.reserve((e - a) * fo * m.rows)
+    for t in a..e
+        g := sv_patches(xs, nt, nf, c, kh, kw, p, sf, fo, t, m.cols)
+        out.scores32_f32(g, 0, fo, m.d, m.off, 4 * m.cols, m.cols, m.rows, 1.0)
+    out
 
 ## The patches of frame `t`'s `fo` output frequencies: `[in][kh][kw]`, zeros outside, padded to `width`.
 fn sv_patches(xs List[float], nt int, nf int, c int, kh int, kw int, p int, sf int, fo int, t int, width int) List[float]
@@ -87,7 +98,13 @@ fn SvSpk.res(self, p str, xs List[float], nt int, nf int, c int, sf int) (List[f
     y := self.bn("{p}.bn2", self.conv2d("{p}.conv2.weight", h, nt, fo, c, 1), c, false)
     s := if wt.has("{p}.shortcut.0.weight") then self.bn("{p}.shortcut.1", self.conv2d("{p}.shortcut.0.weight", xs, nt, nf, c, sf), c, false) else xs
     out := sv_add(y, s)
-    (out.map(|v| v.max(0.0)), fo)
+    n := out.len()
+    parts := [sv_relu_part(out, i * SV_EW, n.min(i * SV_EW + SV_EW)) par for i in 0..(n + SV_EW - 1) / SV_EW]
+    (parts.flatten(), fo)
+
+## ReLU of `xs[a..e]` (`(v + |v|) / 2`, exact, in vector lanes).
+fn sv_relu_part(xs List[float], a int, e int) List[float]
+    [(xs[i] + xs[i].abs()) * 0.5 for i in a..e]
 
 ## A 1x1 convolution `name` (no bias unless the file has one) of `nt` tokens.
 fn SvSpk.lin(self, name str, xs List[float], nt int) List[float]
@@ -159,7 +176,12 @@ pub fn SvSpk.embed(self, fb List[float], nt int) List[float]
         while wt.has("{p}.tdnnd{l}.linear1.weight")
             y := self.cam("{p}.tdnnd{l}", h, n, ch, dil)
             oc := y.len() / n
-            h = [if i < ch then h[t * ch + i] else y[t * oc + i - ch] for t in 0..n for i in 0..ch + oc]
+            mut hy := List[float]()
+            hy.reserve(n * (ch + oc))
+            for t in 0..n
+                hy.extend(h[t * ch..(t + 1) * ch])
+                hy.extend(y[t * oc..(t + 1) * oc])
+            h = hy
             ch += oc
             l += 1
         sv_dbg("block{bi}", h)
@@ -200,13 +222,7 @@ pub fn sv_fbank(audio List[float], nb int) List[float]
     nfft := 512
     nt := if audio.len() < fl then 0 else 1 + (audio.len() - fl) / sh
     win := [(0.5 - 0.5 * (float.TAU * i.to_float() / (fl - 1).to_float()).cos()).pow(0.85) for i in 0..fl]
-    mut dft := List[float]()
-    for k in 0..nfft / 2 + 1
-        for i in 0..nfft
-            dft.push((float.TAU * ((k * i) % nfft).to_float() / nfft.to_float()).cos())
-        for i in 0..nfft
-            dft.push(-(float.TAU * ((k * i) % nfft).to_float() / nfft.to_float()).sin())
-    db := sv_f32_bytes(dft)
+    db := sv_dft_rows(nfft, [1.0 for _i in 0..nfft])
     lo := sv_kmel(20.0)
     hi := sv_kmel(8000.0)
     delta := (hi - lo) / (nb + 1).to_float()
