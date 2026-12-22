@@ -51,6 +51,7 @@ Music, speech and voice models on the same M2, on the GPU (seconds, lower is bet
 | transcribe a 10.4 s clip | **2.8 to 3.9** | mlx-whisper 8.2 to 8.3 |
 | transcribe a 90 s song | 26.5 to 26.8 | mlx-whisper 26.5 to 29.2 |
 | align words, 180 s of speech | **2.9 to 3.1** | PyTorch (CPU) 4.9 |
+| convert a voice, 10 s clip | **31 to 37** | PyTorch 71 to 75 |
 | lyric assistant (Qwen3.5 4B), load and read 198 tokens | **3.3** | mlx-lm 3.4 |
 
 More rows and memory:

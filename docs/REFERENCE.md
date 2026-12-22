@@ -376,7 +376,8 @@ other engine ran in the same session.
 | the same | 3.09 s | a69483f4, one run | as above | as above |
 | align 139 s of singing, 265 words | 2.20 s | 76aa2c80, median of 3 | PyTorch 4.10 s | same session |
 | vocoder, 10 s, 96-frame pieces | 5.33 s | a69483f4 with 573's tiles, median of 3 | PyTorch, MPS: 9.96 to 10.03 s | earlier the same day |
-| voice conversion, 10 s clip, 30 steps | 33.0 to 34.3 s | 25c5a20, two runs | not timed | - |
+| voice conversion, 10 s clip, 30 steps | 33.0 to 34.3 s | 25c5a20, two runs | loading not timed | - |
+| the same, loading left out | 31.2 to 36.8 s (diffusion 21.4 to 25.6 s) | 032b84a (#578), three runs | PyTorch 2.5.1, MPS, half precision: 70.7, 75.2 s (diffusion 51.5, 54.7 s) | same day, same clips and settings |
 | song planner, Draft / Final, 3 min | 19.6 / 85.1 to 85.8 s | 2026-12-20 | acestep.cpp 17.7 to 17.8 / 79.4 to 80.6 s | 2026-12-20 |
 | lyric assistant, decode | 35.5 tok/s | a69483f4, two runs | mlx-lm 0.32.2: 32.8 tok/s | earlier the same day |
 | lyric assistant, prompt of 198 tokens | 1,249 and 1,211 ms | a69483f4 | mlx-lm 1,010 to 1,024 ms | earlier the same day |
