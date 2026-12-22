@@ -2531,9 +2531,27 @@ one part of each convolution step by step (activation, taps, product, end).
 
 The activation runs in single precision, as PyTorch does (`SV_ACT32=0` runs it in doubles): on
 4 cloud cores pieces take about 10% less time and the whole window about 5% less, at 98 dB
-against PyTorch. Convolutions of 48 to 192 input channels use the weights as the product's rows
-and read the activation in place (`SV_SWAP=0` gathers taps instead; `SV_SWAP24=1` also pads 24
-channels to 32, which is no faster). More settings, for timing only:
+against PyTorch.
+
+Convolutions with 16 output channels or more (all but the last one) run on AIL's register-blocked
+product `mm32_panels_at` (`src/media/seedvc_vocn.ail`). Their weights are packed at load in panels
+of 16 rows. A product reads an output token's taps straight from the activation: in place at
+dilation 1, and from one copy of the rows in phase order at a larger dilation, so no taps are
+gathered. `SV_SWAP` and `SV_SWAP24` no longer do anything, and `SV_PROF=2` does not time these
+convolutions. On Eva's PC (Ryzen 9 5900X, WSL2, 2026-12-20,
+10 s clip, both builds with a 2,048 MB heap goal, branch 40c9b5c, 94.0 dB against PyTorch):
+
+| vocoder, 10 s clip | ail-llm | before (main 98abbd1) | PyTorch AVX2 |
+|---|---|---|---|
+| 96-frame pieces, t12 | 8.7-9.0 s | 12.7 s | 11.5-11.9 s |
+| 96-frame pieces, t24 | 8.8-9.1 s | 14.8 s | 10.1-10.7 s |
+| whole window, t12 | 7.4 s | 10.6-10.7 s | 21.8-22.6 s |
+| whole window, t24 | 7.3-7.4 s | 12.2-12.3 s | 23.6-23.8 s |
+
+Against main 6809751, whose AIL is newer, the gain on 4 noisy cloud cores is smaller (2026-12-22, same
+goal, medians of 3): pieces 29.7 against 31.9 s, whole window 25.3 against 26.7 s.
+
+More settings, for timing only:
 
 | setting | what it does | default |
 |---|---|---|
