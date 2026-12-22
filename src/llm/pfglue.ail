@@ -646,6 +646,29 @@ fn glue_busiest(sizes List[int], th int) int
         most = most.max(v)
     most
 
+## Groups of runs the gate/up tasks of `glue_ffn_cuts` are split over (`nu`
+## tasks of rows each, `nj` runs): 1, or 2 to 4 where the rows alone leave
+## threads idle. Down's columns go in whole groups of 256, so a 2048-row MLP
+## is 8 tasks of rows at most: one round on 12 threads with 4 idle. In 3
+## groups of runs it is 24 tasks of a third the work, two rounds. Only where
+## the tasks pack (`pk`): the bytes are the same. `AIL_LLM_FFN_RUNS` sets the
+## number for timing and checks.
+fn glue_ffn_groups(nu int, nj int, pk bool) int
+    if not pk
+        return 1
+    if v := (env.get("AIL_LLM_FFN_RUNS") else "").to_int()
+        return v.max(1).min(nj)
+    th := task.threads().max(1)
+    mut best := 1
+    # A thread's busiest share in twelfths of a row task: rounds / groups.
+    mut cost := (nu + th - 1) / th * 12
+    for h in 2..5
+        c := (nu * h + th - 1) / th * (12 / h)
+        if h <= nj and c < cost
+            best = h
+            cost = c
+    best
+
 ## Rows `a..b` of `act_mul(gate, up)` (SwiGLU or GeGLU) for each run of
 ## `gg`, packed for down: a run's part is its tokens' activations
 ## token-major (`pf_ffn_rows`' floats) packed as down's inputs `a..b`;
@@ -661,17 +684,19 @@ fn glue_ffn_part(
     tile int,
     gg GBlock,
     pack bool,
+    j0 int,
+    j1 int,
 ) List[GRun]
     nr := b - a
     dn := l.down
     mid := gmid(dn.fmt)
     if nr <= tile
-        return glue_ffn_tile(d, cfg, l, a, b, gg, pack)
-    nj := gg.runs.len()
+        return glue_ffn_tile(d, cfg, l, a, b, gg, pack, j0, j1)
+    nj := j1 - j0
     # Run `j`'s activations at `off[j]`, token-major (`t * nr + r`).
     mut off := List[int]()
     mut tot := 0
-    for j in 0..nj
+    for j in j0..j1
         off.push(tot)
         tot += nr * gg.n[j]
     mut o := [0.0 for _i in 0..tot]
@@ -685,7 +710,7 @@ fn glue_ffn_part(
     while c < b
         e := b.min(c + tile)
         nc := e - c
-        for j in 0..nj
+        for j in j0..j1
             n := gg.n[j]
             g.clear()
             u.clear()
@@ -703,15 +728,15 @@ fn glue_ffn_part(
                 s = act_plain(cfg, l, u, 0, u.len())
             for t in 0..n
                 mut i := t
-                mut at := off[j] + t * nr + c - a
+                mut at := off[j - j0] + t * nr + c - a
                 for _r in 0..nc
                     o[at] = s[i]
                     at += 1
                     i += n
         c = e
     mut out := List[GRun]()
-    for j in 0..nj
-        oj := o[off[j]..off[j] + nr * gg.n[j]]
+    for j in j0..j1
+        oj := o[off[j - j0]..off[j - j0] + nr * gg.n[j]]
         if not pack
             out.push(GRun(b: b"", s: oj))
             continue
@@ -722,7 +747,17 @@ fn glue_ffn_part(
 
 ## Rows `a..b` of `act_mul(gate, up)` for each run of `gg` in one go
 ## (`glue_ffn_part` of a task no larger than its tile).
-fn glue_ffn_tile(d bytes, cfg Config, l Layer, a int, b int, gg GBlock, pack bool) List[GRun]
+fn glue_ffn_tile(
+    d bytes,
+    cfg Config,
+    l Layer,
+    a int,
+    b int,
+    gg GBlock,
+    pack bool,
+    j0 int,
+    j1 int,
+) List[GRun]
     nr := b - a
     dn := l.down
     mid := gmid(dn.fmt)
@@ -735,7 +770,7 @@ fn glue_ffn_tile(d bytes, cfg Config, l Layer, a int, b int, gg GBlock, pack boo
     u.reserve(nr * 16)
     o.reserve(nr * 16)
     mut out := List[GRun]()
-    for j in 0..gg.runs.len()
+    for j in j0..j1
         n := gg.n[j]
         g.clear()
         u.clear()
@@ -774,6 +809,13 @@ fn glue_add_rows(mut u List[float], bias List[float], a int, nr int, n int)
 ## Run `j` of down's input from the gate/up tasks' parts.
 fn glue_ffn_run(parts List[List[GRun]], j int) GRun
     glue_run([p[j] for p in parts], 0, parts.len())
+
+## Run `j` of `nj` where the tasks took the runs in `h` groups
+## (`glue_ffn_groups`): group `q`'s `nc` tasks are `parts[q * nc..]`, each
+## holding the runs from `q * nj / h`.
+fn glue_ffn_run_in(parts List[List[GRun]], j int, nj int, h int, nc int) GRun
+    q := ((j + 1) * h - 1) / nj
+    glue_run([parts[q * nc + i][j - q * nj / h] for i in 0..nc], 0, nc)
 
 ## Run `j` (`n` tokens) of down's input packed from the floats of the
 ## gate/up tasks' parts (`glue_ffn_part` without `pack`): each token's parts
@@ -973,11 +1015,25 @@ fn glue_layer(
     gg := ggs.pop() else return
     t0 = tmark(mut tm, TM_NORM, t0)
     cuts, pk, tile := glue_ffn_cuts(l, gg)
+    nc := cuts.len() - 1
+    nj := gg.runs.len()
+    h := glue_ffn_groups(nc, nj, pk)
     parts := [
-        glue_ffn_part(m.d, cfg, l, cuts[i], cuts[i + 1], tile, gg, pk) par
-        for i in 0..cuts.len() - 1
+        glue_ffn_part(
+            m.d,
+            cfg,
+            l,
+            cuts[i % nc],
+            cuts[i % nc + 1],
+            tile,
+            gg,
+            pk,
+            i / nc * nj / h,
+            (i / nc + 1) * nj / h,
+        ) par
+        for i in 0..nc * h
     ]
-    rs := if pk then [glue_ffn_run(parts, j) par for j in 0..gg.runs.len()] else [
+    rs := if pk then [glue_ffn_run_in(parts, j, nj, h, nc) par for j in 0..nj] else [
         glue_ffn_pack(parts, j, gg.n[j], l.down, l.sub2, cfg.eps) par
         for j in 0..gg.runs.len()
     ]
