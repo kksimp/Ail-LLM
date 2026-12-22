@@ -2877,30 +2877,24 @@ compares): every start and end the same, 749 of the 752 ctc values the same and 
 0.001 (the model's sums in another order). Through Lyric Studio's whole fine
 pass (`studio words fine`, 806 words with ad-libs) every time matches `fa.py` and 3 ctc
 values differ in the third place. The convolutions, products and attention run in single
-precision (`std.audio.conv`, `scores32_f32`), norms, softmax and GELU in double.
+precision; the sums of the norms, GELU and the softmax are taken in double.
 
-Attention is one fused pass a head (`attend_f32`); the first convolution takes each block of
-256 frames' windows (10 taps padded to 16) against the 512 filters in one product, and its
-group norm runs by blocks of frames; GELU uses a rational erf in vector lanes (Eigen's
-single-precision erf in doubles, within 5e-8; `AIL_W2V_ERF=exact` takes `erf`); the layer
-products take tiles of about 320 KiB of tokens (`AIL_W2V_TOKB`). Speed on 4 x86-64 cores
-(cloud Xeon, 180 s of LibriVox speech, 32 line windows, 427 words): 19.0 s, from 36.7 s,
-PyTorch 11.0 s (12.2 s AVX2 only); every word time the same as before and as torchaudio's.
-Peak memory 0.83 GB, PyTorch 0.95 GB. `AIL_W2V_PROF=1` times each stage.
+On the CPU every number between two steps is a single, and every product is one `mm32_conv`
+(type.bytes.103) that reads its input where it lies. The convolutions are the same product: a
+window's taps are one row of it, so no window is copied out. The weights are packed once at load
+into panels of 16 rows, a few at a time, and their file pages given back (`fs.drop`), so they are
+in memory once. A task takes 96 rows by 256 outputs. The first convolution's group norm is over
+time, so its blocks of 256 frames are made again for each pass of the norm instead of keeping the
+whole output, and the last pass takes a block straight through the second convolution. Attention
+is one fused pass a head (`attend_full_f32`). GELU uses a rational erf in vector lanes (Eigen's
+single-precision erf in doubles, within 5e-8).
 
-The layer products run on AIL's register-tiled `mm32_panels` (type.bytes.100), with each
-weight packed once at load into panels of 16 rows: one chain of fused multiply-adds per
-number instead of `scores32_f32`'s 16 partial sums, so the log-probabilities move in the
-last bits. Every word time stays the same as torchaudio's on the speech take (427 of 427)
-and a sung carol (265 of 265), and ctc values stay within the reference's 0.001 rounding.
-Tiles are 48 tokens by 256 outputs (best on the PC; level with 96 on the cloud) (`AIL_W2V_PT`, `AIL_W2V_PO`). Loading
-packs a few weights at a time and gives their file pages back (`fs.drop`), so they are in memory once, and
-the first convolution makes its blocks again for each pass of its group norm instead of keeping the whole
-output. Peak on 4 cloud cores: 0.96 GB on the carol (windows of up to 21 s), 0.71 GB on the speech (8 s).
-The collector runs at half the live bytes, with 128 MB or more between two runs; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` in the environment replace that. The convolutions with 16k output channels and few
-taps a step (convs 1-6) run on the same register tiles inside `std.audio.conv`. `AIL_W2V_PANELS=0` keeps `scores32_f32`.
-Cloud, 4 cores: speech 22.7 -> 21.1 s, carol 17.7 -> 15.5 s. `--check` also prints the
-largest ctc difference.
+On a processor with AVX-512 the product has its own kernel, with the same bits; `AIL_AVX512=0`
+turns it off. `AIL_W2V_PROF=1` times each stage. The collector runs at half the live bytes, with
+128 MB or more between two runs; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` in the environment replace
+that. `--check` also prints the largest ctc difference: every word time is the same as
+torchaudio's on a speech take (427 of 427) and a sung carol (265 of 265), and ctc values stay
+within the reference's 0.001 rounding.
 
 `--gpu` ([src/media/w2v_gpu.ail](../src/media/w2v_gpu.ail)) runs the whole model on the system's GPU
 through `std.gpu` (Metal, Vulkan or CUDA), from the 16 kHz samples to the letters' scores; the softmax and
