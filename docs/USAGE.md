@@ -2595,11 +2595,13 @@ residual before it hands the strip back; no step joins the image.
 With `--gpu` (`convert`, `run` and `check`; `src/media/seedvc_gpu.ail`) the diffusion network
 runs on the device: both guidance halves in one batch, one command buffer a layer, and only the
 mels, the norms' scales and the velocity cross between the CPU and the GPU at each step. The
-products are `std.gpu.conv`'s, the norms and SwiGLU `std.gpu.dit`'s. On Metal the attention is
+norms and SwiGLU are `std.gpu.dit`'s. On Metal the products are `std.gpu.dense`'s over weights rounded to half
+precision on the device (240 MB; `SV_GPU_HALF=1` rounds their inputs too), elsewhere, or with `SV_GPU_W=f32`,
+`std.gpu.conv`'s over single-precision ones (480 MB). On Metal the attention is
 `std.gpu`'s flash attention over half-precision keys and values; `SV_GPU_ATT=f32` takes the
 single-precision one, which other devices always use. `convert` and `run` put the vocoder on the same
 device (below); every other stage stays on the CPU. A window whose diffusion fails on the device is
-done on the CPU, with a line on stderr. The weights are single precision on the device (480 MB). On Mesa's lavapipe (a CPU Vulkan driver,
+done on the CPU, with a line on stderr. On Mesa's lavapipe (a CPU Vulkan driver,
 `AIL_GPU=vulkan`) one estimator pass of 1,722 frames is 119.3 dB from PyTorch's (the CPU path
 119.6 dB). It has not been run on a real GPU yet: the flash attention and the speed are unchecked.
 

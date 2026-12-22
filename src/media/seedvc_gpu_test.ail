@@ -1,5 +1,6 @@
 use llm
 use std.gpu
+use std.gpu.dense
 use std.proc
 
 ## Tests of the diffusion transformer's GPU path (`seedvc_gpu.ail`) on a small random transformer. They pass with
@@ -84,11 +85,29 @@ fn svt_has_gpu() bool
         return
     file := "{fs.temp_dir()}/ail-llm-svgpu-{proc.pid()}.bin"
     wt := svt_weights(file)?
+    svt_matches(wt, sv_gpu_open(sv_gpu_dev()?, wt)?)?
+    fs.remove(file) else return
+
+## The path of std.gpu.dense's products (weights rounded to f16, sums added in place) with a plain product in place of its
+## SIMD-group one, so that it is checked on any device.
+@needs(fs) @test fn sv_gpu_half_weights_match_the_cpu() !
+    if not svt_has_gpu()
+        return
+    file := "{fs.temp_dir()}/ail-llm-svhalf-{proc.pid()}.bin"
+    dev := sv_gpu_dev()?
+    p := dev.pipeline(SVT_MSL, "svt_gemm") else e
+        return Fail(msg: e.why)
+    wt := svt_weights(file)?
+    svt_matches(wt, svg_open(dev, wt, [dense.Product(wide: p, few: p, one: p)])?)?
+    fs.remove(file) else return
+
+## The passes and the sampler of `g`, the estimator of `wt`, against the CPU's.
+fn svt_matches(wt SvWeights, g SvGpu) ! Fail
     mut c := sv_dit(wt)
-    mut gd := sv_dit_gpu(sv_gpu_dev()?, wt)?
-    g := gd.gpu else return Fail(msg: "no GPU path")
-    # Half-precision keys and values cost the flash attention some of the digits.
-    least := if g.flash.is_empty() then 110.0 else 60.0
+    mut gd := sv_dit_bare(wt)
+    gd.gpu = g
+    # The digits lost to half-precision weights, and to the flash attention's half-precision keys and values.
+    least := if not g.flash.is_empty() then 55.0 elif g.dn.is_empty() then 110.0 else 70.0
     for nb in [1, 2]
         nt := 50
         m := nt * nb
@@ -113,7 +132,6 @@ fn svt_has_gpu() bool
     b := gd.sample(z, pr, 10, co, st, 3, 0.7, 40)?
     _mx, snr := sv_compare(b, a)
     assert(snr > least, "sampler: {snr} dB")
-    fs.remove(file) else return
 
 ## The turn kernel of the flash attention gives the f32 one's queries, and its keys and values in half precision.
 @needs(fs) @test fn sv_gpu_half_turn_matches() !
@@ -145,3 +163,25 @@ fn svt_has_gpu() bool
     assert(bs[3].take(2 * n) == kh.take(2 * n))
     assert(bs[4].take(2 * n) == vh.take(2 * n))
     fs.remove(file) else return
+
+## `std.gpu.dense`'s wide product (32 tokens by 64 rows a threadgroup of 128), number by number: its buffers and constants.
+SVT_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void svt_gemm(device const half *w [[buffer(0)]], device const float *x [[buffer(1)]], device const float *bias [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &rows [[buffer(4)]], constant int &cols [[buffer(5)]], constant int &ntok [[buffer(6)]],
+        constant int &wat [[buffer(7)]], constant int &hasb [[buffer(8)]], constant int &ostride [[buffer(9)]], constant int &obase [[buffer(10)]],
+        constant int &add [[buffer(11)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{
+        int nrt = (rows + 63) / 64;
+        for (int e = int(tid); e < 2048; e += 128) \{
+            int t = (int(tg) / nrt) * 32 + e / 64;
+            int r = (int(tg) % nrt) * 64 + e % 64;
+            if (t >= ntok || r >= rows) continue;
+            float s = 0.0f;
+            for (int k = 0; k < cols; k++) s += float(w[wat + r * cols + k]) * x[t * cols + k];
+            if (hasb != 0) s += bias[r];
+            if (add != 0) s += out[t * ostride + obase + r];
+            out[t * ostride + obase + r] = s;
+        }
+    }
+"""

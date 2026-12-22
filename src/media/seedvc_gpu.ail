@@ -1,7 +1,8 @@
 # The voice converter's diffusion transformer on the GPU (`seedvc ... --gpu`): every step's estimator, both guidance
 # halves in one batch, with the activations on the device from the mels to the velocity. The time network and the
-# adaptive norms' scales (small) stay on the CPU, as does the sampler. Every product is std.gpu.conv's windowed product
-# with `step` = the row (a dense f32 product), the norms, SwiGLU and plain attention are std.gpu.dit's, and on Metal the
+# adaptive norms' scales (small) stay on the CPU, as does the sampler. Where SIMD-group kernels run (Metal), every product
+# is std.gpu.dense's over weights in half precision; elsewhere, or with `SV_GPU_W=f32`, std.gpu.conv's windowed product with
+# `step` = the row (a dense f32 product). The norms, SwiGLU and plain attention are std.gpu.dit's, and on Metal the
 # attention is std.gpu's flash attention over half-precision keys and values (`SV_GPU_ATT=f32` for the plain one).
 # `SVG_MSL` holds what std has no job for: the rotary turn without a norm, and SiLU. f32 sums in the GPU's order: not
 # the CPU path's bits.
@@ -12,11 +13,13 @@
 use std.env
 use std.gpu
 use std.gpu.conv
+use std.gpu.dense
 use std.gpu.dit
 use std.gpu.quant
 use std.time
 
-## A matrix (`rows` outputs of `k` numbers) in f32, and its bias.
+## A matrix (`rows` outputs of `k` numbers), and its bias. In f32; or, for std.gpu.dense, in f16, a matrix of `parts` parts
+## as `parts` blocks of `rows` rows of `k / parts` numbers.
 struct SvgLin
     w gpu.Buffer
     b gpu.Buffer
@@ -39,6 +42,8 @@ struct SvgLayer
 pub struct SvGpu
     dev gpu.Device
     cv conv.Conv
+    ## std.gpu.dense's product over half-precision weights, else empty: `cv` over single-precision ones.
+    dn List[dense.Product]
     dk dit.DitKernels
     turn gpu.Pipeline
     turn_h gpu.Pipeline
@@ -79,17 +84,36 @@ fn svg_vec(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
     b
 
 ## The matrices `names` of the file, one under the other (the same `k`), and the bias of the first. The file's pages are
-## let go once copied.
-fn svg_lin(dev gpu.Device, wt SvWeights, names List[str]) SvgLin ! Fail
+## let go once copied. With `half` the device rounds them to f16, each of the `parts` parts of a row in a block of its own.
+fn svg_lin(
+    dev gpu.Device,
+    dk dit.DitKernels,
+    half bool,
+    wt SvWeights,
+    names List[str],
+    parts int,
+) SvgLin ! Fail
     k := wt.shape("{names[0]}.weight")[1]
     rows := names.map(|n| wt.shape("{n}.weight")[0]).sum()
-    w := svg_buf(dev, rows * k)?
+    mut w := svg_buf(dev, rows * k)?
     mut at := 0
     for n in names
         t := wt.w.get("{n}.weight") else return Fail(msg: "seedvc --gpu: no tensor {n}.weight")
         w.put_range(at, wt.d, t.off, t.nbytes)
         at += t.nbytes
         wt.let_go("{n}.weight")
+    if half
+        hw := svg_buf(dev, (rows * k + 1) / 2)?
+        ch := k / parts
+        mut js := List[gpu.Job]()
+        for p in 0..parts
+            mut j := dk.half(w, hw, k, p * ch, ch, rows)
+            j.offs = [0, 2 * p * rows * ch]
+            js.push(j)
+        dev.run_all(js) else e
+            return svg_err(e)
+        w.release()
+        w = hw
     hb := wt.has("{names[0]}.bias")
     b := svg_vec(dev, if hb then wt.vec("{names[0]}.bias") else List[float]())?
     SvgLin(w: w, b: b, rows: rows, k: k, has_b: hb)
@@ -109,8 +133,18 @@ pub fn sv_try_gpu() gpu.Device?
         return none
     dev
 
-## The estimator of `wt` on the device `dev`.
+## The estimator of `wt` on the device `dev`: with std.gpu.dense's products over f16 weights where the device runs them
+## (`SV_GPU_W=f32` for the f32 ones), which with `SV_GPU_HALF=1` round the activations to half precision too.
 pub fn sv_gpu_open(dev gpu.Device, wt SvWeights) SvGpu ! Fail
+    mut dn := List[dense.Product]()
+    if dev.msl_simd() and (env.get("SV_GPU_W") else "") != "f32"
+        p := dense.open(dev, dense.Kind(half: (env.get("SV_GPU_HALF") else "") == "1")) else e
+            return svg_err(e)
+        dn.push(p)
+    svg_open(dev, wt, dn)
+
+## `sv_gpu_open` with the product `dn` (empty: std.gpu.conv's).
+fn svg_open(dev gpu.Device, wt SvWeights, dn List[dense.Product]) SvGpu ! Fail
     t0 := time.mono_ns()
     cv := conv.open(dev) else e
         return svg_err(e)
@@ -126,6 +160,7 @@ pub fn sv_gpu_open(dev gpu.Device, wt SvWeights) SvGpu ! Fail
         return svg_err(e)
     e := "dit.estimator"
     hid := wt.shape("{e}.x_embedder.weight")[0]
+    half := not dn.is_empty()
     hd := hid / SV_HEADS
     if hd * SV_HEADS != hid or hd > 128 or hid % 64 != 0
         return Fail(msg: "seedvc --gpu: unsupported width {hid}")
@@ -143,13 +178,13 @@ pub fn sv_gpu_open(dev gpu.Device, wt SvWeights) SvGpu ! Fail
         p := "{e}.transformer.layers.{l}"
         # The file has a skip matrix for every layer; only those above the middle use theirs.
         hs := l > nl / 2
-        wo := svg_lin(dev, wt, ["{p}.attention.wo"])?
+        wo := svg_lin(dev, dk, half, wt, ["{p}.attention.wo"], 1)?
         layers.push(SvgLayer(
-            qkv: svg_lin(dev, wt, ["{p}.attention.wqkv"])?,
+            qkv: svg_lin(dev, dk, half, wt, ["{p}.attention.wqkv"], 1)?,
             wo: wo,
-            gu: svg_lin(dev, wt, ["{p}.feed_forward.w1", "{p}.feed_forward.w3"])?,
-            w2: svg_lin(dev, wt, ["{p}.feed_forward.w2"])?,
-            skip: if hs then svg_lin(dev, wt, ["{p}.skip_in_linear"])? else wo,
+            gu: svg_lin(dev, dk, half, wt, ["{p}.feed_forward.w1", "{p}.feed_forward.w3"], 1)?,
+            w2: svg_lin(dev, dk, half, wt, ["{p}.feed_forward.w2"], 1)?,
+            skip: if hs then svg_lin(dev, dk, half, wt, ["{p}.skip_in_linear"], 2)? else wo,
             has_skip: hs,
             an: svg_vec(dev, wt.vec("{p}.attention_norm.norm.weight"))?,
             fnw: svg_vec(dev, wt.vec("{p}.ffn_norm.norm.weight"))?,
@@ -159,15 +194,16 @@ pub fn sv_gpu_open(dev gpu.Device, wt SvWeights) SvGpu ! Fail
     g := SvGpu(
         dev: dev,
         cv: cv,
+        dn: dn,
         dk: dk,
         turn: turn,
         turn_h: turn_h,
         silu: silu,
         flash: flash,
         layers: layers,
-        merge: svg_lin(dev, wt, ["{e}.cond_x_merge_linear"])?,
-        f0: svg_lin(dev, wt, ["{e}.final_mlp.0"])?,
-        f2: svg_lin(dev, wt, ["{e}.final_mlp.2"])?,
+        merge: svg_lin(dev, dk, half, wt, ["{e}.cond_x_merge_linear"], 1)?,
+        f0: svg_lin(dev, dk, half, wt, ["{e}.final_mlp.0"], 1)?,
+        f2: svg_lin(dev, dk, half, wt, ["{e}.final_mlp.2"], 1)?,
         norm: svg_vec(dev, wt.vec("{e}.transformer.norm.norm.weight"))?,
         zero: svg_vec(dev, [0.0 for _i in 0..64])?,
         hid: hid,
@@ -175,14 +211,14 @@ pub fn sv_gpu_open(dev gpu.Device, wt SvWeights) SvGpu ! Fail
     )
     if (env.get("SV_PROF") else "") != ""
         att := if flash.is_empty() then "f32" else "flash"
-        io.eprint("seedvc --gpu: {dev.name()}, {layers.len()} layers up in {time.since_ms(t0)} ms, attention {att}")
+        io.eprint("seedvc --gpu: {dev.name()}, {layers.len()} layers up in {time.since_ms(t0)} ms, attention {att}, weights {if half then "f16" else "f32"}")
     g
 
 fn svg_flash() quant.FlashMx
     quant.flash_mx_knob(quant.FLASH_MX_LONG)
 
 ## `n` rows of `x` (from byte `xo`) times `a`, plus its bias, into `out` from byte `oo`; with `res`, plus the numbers of
-## `out`'s buffer from byte `ro`. A row is `k / parts` numbers, the next part of its token `far` numbers on.
+## `out`'s buffer from byte `ro`. A row is `k / parts` numbers, the next part of its token `far` numbers on (it may be behind).
 fn SvGpu.lin(
     self,
     a SvgLin,
@@ -195,8 +231,26 @@ fn SvGpu.lin(
     res bool,
     ro int,
     n int,
-) gpu.Job
+) List[gpu.Job]
     ch := a.k / parts
+    if not self.dn.is_empty()
+        mut js := List[gpu.Job]()
+        if res and ro != oo
+            # The product only adds to what is there.
+            mut j := self.dk.cols(out, out, a.rows, 0, a.rows, a.rows, 0, n)
+            j.offs = [ro, oo]
+            js.push(j)
+        for p in 0..parts
+            js.push(self.dn[0].job(a.w, x, a.b, out, dense.Shape(
+                rows: a.rows,
+                cols: ch,
+                ntok: n,
+                wat: p * a.rows * ch,
+                biased: a.has_b and p == 0,
+                add: res or p > 0,
+                offs: [0, xo + 4 * far * p, 0, oo],
+            )))
+        return js
     s := conv.Shape(
         n: n,
         heads: a.rows,
@@ -217,7 +271,7 @@ fn SvGpu.lin(
     z := self.zero
     mut j := self.cv.job(a.w, x, a.b, z, z, out, out, s)
     j.offs = [0, xo, 0, 0, 0, ro, oo]
-    j
+    [j]
 
 fn svg_fbits(x float) int
     mut l := List[u8]()
@@ -274,23 +328,39 @@ pub fn SvGpu.begin(
     snb := svg_vec(dev, sn)?
     dk := self.dk
     sb := 4 * slot
-    mut chunks := [[
-        dk.cols(x, xin, SV_MELS, 0, SV_MELS, iw, 0, n),
-        self.lin(self.merge, xin, 0, 1, iw, h, 0, false, 0, n),
-    ]]
+    mut head := [dk.cols(x, xin, SV_MELS, 0, SV_MELS, iw, 0, n)]
+    head.extend(self.lin(self.merge, xin, 0, 1, iw, h, 0, false, 0, n))
+    mut chunks := [head]
+    # The slot of the state under way.
+    mut cur := 0
     sc := svg_fbits(1.0 / hd.to_float().sqrt())
     for l in 0..nl
         L := self.layers[l]
         mut js := List[gpu.Job]()
-        # The layer reads slot `i` and leaves its state in slot `o`.
-        mut i := if l <= half then l else 0
-        o := if l < half then l + 1 else 0
+        # The layer reads slot `i` and leaves its state in slot `o`: the next one below the middle (its skip), else slot 0
+        # or, where std.gpu.dense adds in place, the slot its skip product wrote, 0 and `half + 1` in turn.
+        mut i := cur
+        mut o := if l < half then l + 1 else 0
         if L.has_skip
-            js.push(self.lin(L.skip, h, 0, 2, (nl - l) * slot, h, (half + 1) * sb, false, 0, n))
-            i = half + 1
+            i = if cur == 0 then half + 1 else 0
+            js.extend(self.lin(
+                L.skip,
+                h,
+                cur * sb,
+                2,
+                (nl - l - cur) * slot,
+                h,
+                i * sb,
+                false,
+                0,
+                n,
+            ))
+            if not self.dn.is_empty()
+                o = i
+        cur = o
         mo := 4 * hid * l
         js.push(dk.rms_mod(h, L.an, md, a, hid, 0.00001, mo, mo + hid, n, [i * sb]))
-        js.push(self.lin(L.qkv, a, 0, 1, hid, qkv, 0, false, 0, n))
+        js.extend(self.lin(L.qkv, a, 0, 1, hid, qkv, 0, false, 0, n))
         if self.flash.is_empty()
             js.push(gpu.Job(
                 p: self.turn,
@@ -340,19 +410,18 @@ pub fn SvGpu.begin(
                     tg: 32 * fm.nsg,
                     offs: [4 * at, 2 * at, 2 * at, 4 * at],
                 ))
-        js.push(self.lin(L.wo, a, 0, 1, hid, h, o * sb, true, i * sb, n))
+        js.extend(self.lin(L.wo, a, 0, 1, hid, h, o * sb, true, i * sb, n))
         js.push(dk.rms_mod(h, L.fnw, md, a, hid, 0.00001, mo + 2 * hid, mo + 3 * hid, n, [o * sb]))
-        js.push(self.lin(L.gu, a, 0, 1, hid, gu, 0, false, 0, n))
+        js.extend(self.lin(L.gu, a, 0, 1, hid, gu, 0, false, 0, n))
         js.push(dk.swiglu(gu, f, 2 * self.ffn, 0, self.ffn, self.ffn, 0, n))
-        js.push(self.lin(L.w2, f, 0, 1, self.ffn, h, o * sb, true, o * sb, n))
+        js.extend(self.lin(L.w2, f, 0, 1, self.ffn, h, o * sb, true, o * sb, n))
         chunks.push(js)
     mo := 4 * hid * nl
-    chunks.push([
-        dk.rms_mod(h, self.norm, md, a, hid, 0.00001, mo, mo + hid, n, []),
-        self.lin(self.f0, a, 0, 1, hid, qf, 0, false, 0, n),
-        gpu.Job(p: self.silu, bufs: [qf], consts: [n * self.f0.rows], n: n * self.f0.rows),
-        self.lin(self.f2, qf, 0, 1, self.f2.k, out, 0, false, 0, n),
-    ])
+    mut tail := [dk.rms_mod(h, self.norm, md, a, hid, 0.00001, mo, mo + hid, n, [cur * sb])]
+    tail.extend(self.lin(self.f0, a, 0, 1, hid, qf, 0, false, 0, n))
+    tail.push(gpu.Job(p: self.silu, bufs: [qf], consts: [n * self.f0.rows], n: n * self.f0.rows))
+    tail.extend(self.lin(self.f2, qf, 0, 1, self.f2.k, out, 0, false, 0, n))
+    chunks.push(tail)
     SvGpuRun(
         nt: nt,
         nb: nb,
