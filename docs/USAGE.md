@@ -2274,8 +2274,7 @@ With `--device MTL0` one task reads the models' files from end to end, in the or
 the text encoder computes, and a small GPU job takes the DiT's pages over before the first step
 ([src/media/ace_dit_warm.ail](../src/media/ace_dit_warm.ail)). A Mac with 8 GB does not keep the 3 GB from
 one song to the next, so without it the condition encoder and the first step wait for the disk page by page.
-M2, 30 s song, medians of 5 runs each: 18.6 -> 15.9 s, first step 2.6 -> 0.94 s, same bytes, peak memory 1.72 GB
-either way. `AIL_ACE_GPU_WARM=off` turns it off.
+M2, medians of 5 runs each: a 30 s song 15.4 -> 13.0 s, first step 2.1-2.4 -> 0.53-0.55 s, same bytes, peak memory 1.69 GB. `AIL_ACE_GPU_WARM=off` turns it off.
 
 ## The music DiT (`ace-dit`)
 
@@ -2824,9 +2823,16 @@ half precision (the scores move by about 0.001 at root mean square) and everythi
 device, with `AIL_W2V_GPU=plain`, or where those kernels do not compile, `std.gpu`'s plain ones run with the
 file's own singles. The CPU's panels are not made. A window the GPU fails runs on the CPU, with a line on
 standard error. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
-window's time goes. For the SIMD-group kernels `AIL_W2V_GPU` also takes the words `half` (activations in half
-precision), `nopf`, `ftr2`, `fbk16` and `fbk64`; for the plain ones `AIL_GPU_CONV_TILE=128` takes
-`std.gpu.conv`'s default tiles of 128 x 128 in place of 64 x 64.
+window's time goes. `AIL_W2V_GPU=pf` issues a step's loads ahead (slower on an M2).
+
+M2, medians of 3, against PyTorch 2.10 on its CPU (before `pf` was turned off, which takes another 6-7% off the alignment):
+
+| clip | `--gpu`: align, whole run, peak memory | PyTorch |
+|---|---|---|
+| 180 s of speech | 2.32 s, 2.88 s, 674 MB | 3.85 s, 4.91 s, 1361 MB |
+| 139 s carol | 1.73 s, 2.20 s, 612 MB | 3.07 s, 4.10 s, 1646 MB |
+
+Every word time is PyTorch's but one, a word whose end is a toss-up (its score is 0.0) and moves on the CPU too.
 
 ## The music VAE (`ace vae`)
 
