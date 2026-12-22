@@ -508,8 +508,18 @@ groups splitting a row), and `AIL_LLM_Q35_SWEEP=1` with `ail-llm q35` times a li
 of both kernels on the model's own matrices instead of generating.
 `AIL_LLM_Q35_GEMV_SHAPE=RPS,NSG,UNROLL` (default 2,4,1) sets the shape of `gemv_u4f` (rows a
 SIMD group, SIMD groups a threadgroup, chunks in flight). `AIL_LLM_Q35_TIME=1` prints the
-host's time a step. On an M2 a 4B model of this kind decoded 27.8 tokens a second in single
+host's time a step. On Metal the norms sum by SIMD group (`AIL_LLM_Q35_SUMS=tree`: threadgroup
+trees) and a SIMD group moves four state rows on (`AIL_LLM_Q35_GDN_ROWS=1|2|4|8`).
+The attention walks the caches once, with `AIL_LLM_Q35_ATT=8|16` SIMD groups a key head (16;
+`tree`: the form that stores its scores), and a prompt's products take tiles of 64 tokens
+(`AIL_LLM_Q35_TILE=32`).
+`AIL_LLM_Q35_SKIP=NAMES` leaves kernels out, by the names `AIL_LLM_Q35_PROF` prints: for timing
+only, the tokens are then wrong. On an M2 a 4B model of this kind decoded 27.8 tokens a second in single
 precision, 25.7 before the overlap, 32.5 to 33.3 in mlx-lm, with the same 256 greedy tokens (2026-12-21).
+In half precision with the norms and state above: 34.4, against 32.9 in mlx-lm (medians of three runs, 198-token
+prompt, 2026-12-22), again with the same 256 tokens; the prompt took 1.29 s against 1.02 s. With the one-walk
+attention: 35.2 after 198 tokens and 33.7 after 953, where mlx-lm wrote 32.9 and 32.3; the 953-token prompt took
+4.6 s against 3.9 s.
 
 `./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
@@ -2417,7 +2427,7 @@ Its five networks are read from one single-precision safetensors file that
 ./run.sh seedvc weights seedvc.safetensors --dit DIT.pth --speaker SPEAKER.bin \
     --vocoder GENERATOR.pt --pitch PITCH.pt --content CONTENT_DIR
 ./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0] [--gpu]
-./run.sh seedvc run seedvc.safetensors jobs.json [--gpu]     # the engine's worker (vc_run.py's jobs file)
+./run.sh seedvc run seedvc.safetensors jobs.json [--gpu]   # the engine's worker (vc_run.py's jobs file)
 ./run.sh seedvc sim seedvc.safetensors reference.wav a.wav [b.wav ...]   # voice match (vc_sim.py): {"sims": [...]}
 ```
 
@@ -2526,7 +2536,9 @@ runs on the device: both guidance halves in one batch, one command buffer a laye
 mels, the norms' scales and the velocity cross between the CPU and the GPU at each step. The
 products are `std.gpu.conv`'s, the norms and SwiGLU `std.gpu.dit`'s. On Metal the attention is
 `std.gpu`'s flash attention over half-precision keys and values; `SV_GPU_ATT=f32` takes the
-single-precision one, which other devices always use. Every other stage stays on the CPU. The
+single-precision one, which other devices always use. `convert` and `run` put the vocoder on the same
+device (below); every other stage stays on the CPU. A window whose diffusion fails on the device is
+done on the CPU, with a line on stderr. The
 weights are single precision on the device (480 MB). On Mesa's lavapipe (a CPU Vulkan driver,
 `AIL_GPU=vulkan`) one estimator pass of 1,722 frames is 119.3 dB from PyTorch's (the CPU path
 119.6 dB). It has not been run on a real GPU yet: the flash attention and the speed are unchecked.
@@ -2547,8 +2559,7 @@ Convolutions with 16 output channels or more (all but the last one) run on AIL's
 product `mm32_panels_at` (`src/media/seedvc_vocn.ail`). Their weights are packed at load in panels
 of 16 rows. A product reads an output token's taps straight from the activation: in place at
 dilation 1, and from one copy of the rows in phase order at a larger dilation, so no taps are
-gathered. `SV_SWAP` and `SV_SWAP24` no longer do anything, and `SV_PROF=2` does not time these
-convolutions. On Eva's PC (Ryzen 9 5900X, WSL2, 2026-12-20,
+gathered. `SV_PROF=2` does not time these convolutions. On Eva's PC (Ryzen 9 5900X, WSL2, 2026-12-20,
 10 s clip, both builds with a 2,048 MB heap goal, branch 40c9b5c, 94.0 dB against PyTorch):
 
 | vocoder, 10 s clip | ail-llm | before (main 98abbd1) | PyTorch AVX2 |
@@ -2579,6 +2590,22 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 |---|---|---|---|
 | 96-frame pieces (the worker's) | 15.0-15.3 s | 17.65 s | 11.5-12.4 s |
 | whole window | 12.66-12.68 s | 14.72 s | 21.9-22.3 s |
+
+`--gpu` on `convert` and `run` puts the vocoder on the GPU too (`src/media/seedvc_voc_gpu.ail`:
+Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
+upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with 64 x 64 tiles on Metal as the music VAE takes them,
+and a small kernel does the anti-aliased activation. The weights go from the file straight to the device, the CPU's
+copy is not loaded, and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
+job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
+(`SV_FRAMES=N` takes the first N frames, `SV_GPU_ONLY=1` leaves the CPU out; `SV_GPU_FAIL=1` fails the last piece and `SV_GPU_FAIL=diffusion` the last diffusion step, to try the way back to the CPU). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip.
+
+The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip, 25b95f41, second pass of two processes; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
+
+| vocoder, 10 s clip | ail-llm `--gpu` | ail-llm, CPU | PyTorch on the GPU (MPS) |
+|---|---|---|---|
+| 96-frame pieces (the worker's) | 5.50-5.51 s, 94.8 dB | 18.4 s, 93.5 dB | 9.96-10.03 s, 94.5 dB |
+| whole window | 4.28 s, 94.9 dB | 14.7 s, 93.3 dB | not run (the engine's pieces are there for a limit of MPS) |
+| peak memory (footprint) | 776-839 MB | 1,749 MB | 2,806 MB |
 
 The vocoder alone on 4 x86-64 cores (cloud Xeon, 2026-12-20, 10 s clip, all on one box):
 
@@ -2730,9 +2757,11 @@ weight packed once at load into panels of 16 rows: one chain of fused multiply-a
 number instead of `scores32_f32`'s 16 partial sums, so the log-probabilities move in the
 last bits. Every word time stays the same as torchaudio's on the speech take (427 of 427)
 and a sung carol (265 of 265), and ctc values stay within the reference's 0.001 rounding.
-Tiles are 48 tokens by 256 outputs (best on the PC; level with 96 on the cloud) (`AIL_W2V_PT`, `AIL_W2V_PO`). After packing, the file's pages
-of those weights are given back (`fs.drop`), so they are in memory once: peak 0.97 -> 1.37 GB
-on the carol, 0.93 GB on the speech (cloud). The convolutions with 16k output channels and few
+Tiles are 48 tokens by 256 outputs (best on the PC; level with 96 on the cloud) (`AIL_W2V_PT`, `AIL_W2V_PO`). Loading
+packs a few weights at a time and gives their file pages back (`fs.drop`), so they are in memory once, and
+the first convolution makes its blocks again for each pass of its group norm instead of keeping the whole
+output. Peak on 4 cloud cores: 0.91 GB on the carol (windows of up to 21 s), 0.72 GB on the speech (8 s).
+The collector runs at half the live bytes; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` in the environment replace that. The convolutions with 16k output channels and few
 taps a step (convs 1-6) run on the same register tiles inside `std.audio.conv`. `AIL_W2V_PANELS=0` keeps `scores32_f32`.
 Cloud, 4 cores: speech 22.7 -> 21.1 s, carol 17.7 -> 15.5 s. `--check` also prints the
 largest ctc difference.
