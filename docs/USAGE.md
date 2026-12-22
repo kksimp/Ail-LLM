@@ -3044,6 +3044,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `ace-synth-gpu` | `ace-synth --device MTL0` runs the whole step and the decoder on the GPU and gives its buffers back (#498: a 30 s and a 180 s Draft both peaked at 1.7 GB on an M2). Earlier builds take `--device MTL0` too, but a 30 s Draft peaked at 12 GB |
 | `esrgan-gpu` | `esrgan --gpu` |
 | `esrgan-stored` | `esrgan --stored` |
+| `q35-greedy` | `--gpu-token q35` answers a greedy request (`--temp 0`, the default) in `--chat` and `serve`. Earlier builds answer token 0 (`!!!!`) every time; sampled requests (`--temp` above 0) and `ail-llm q35` were right |
 
 ## Layout
 
