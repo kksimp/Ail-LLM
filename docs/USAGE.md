@@ -528,8 +528,8 @@ SIMD group, SIMD groups a threadgroup, chunks in flight). `AIL_LLM_Q35_TIME=1` p
 host's time a step. On Metal the norms sum by SIMD group (`AIL_LLM_Q35_SUMS=tree`: threadgroup
 trees) and a SIMD group moves four state rows on (`AIL_LLM_Q35_GDN_ROWS=1|2|4|8`).
 The attention walks the caches once, with `AIL_LLM_Q35_ATT=8|16` SIMD groups a key head (16;
-`tree`: the form that stores its scores), and a prompt's products take tiles of 64 tokens
-(`AIL_LLM_Q35_TILE=32`).
+`tree`: the form that stores its scores), and a prompt's products take the smallest
+tile of 8, 16, 32 or 64 tokens that holds the pass (`AIL_LLM_Q35_TILE=32,64` leaves the others out).
 While loading, the system is asked for the model file's next four layers ahead of the copy to the
 GPU (`AIL_LLM_Q35_AHEAD=N`, 0 for none).
 `AIL_LLM_Q35_SKIP=NAMES` leaves kernels out, by the names `AIL_LLM_Q35_PROF` prints: for timing
@@ -1673,7 +1673,7 @@ the reference's long-form `transcribe` (`src/media/whisper_run.ail`): 30-second 
 the log-mel spectrogram, each chained to the next by the timestamps the decoder writes, the
 text so far as the prompt, greedy decoding with the reference's logit filters (no blank start,
 no speaker tags or music signs, the timestamp rules), and the fallback to temperatures 0.2 to
-1.0 (best of 5) when a window's text compresses too well or its average log probability is
+1.0 when a window's text compresses too well or its average log probability is
 under -1. With `--words` each word gets its times from the cross-attention of the model's
 alignment heads (`alignment_heads` in the weights): softmax over the window's frames,
 standardized, median-filtered, averaged, then dynamic time warping, as the reference does.
@@ -1692,8 +1692,10 @@ standardized, median-filtered, averaged, then dynamic time warping, as the refer
 | `--hallucination-silence S` | skip silences over `S` seconds around a segment whose words look hallucinated (needs `--words`) |
 | `--no-speech-threshold P` | skip a window whose no-speech probability is over `P` and whose log probability is under -1 (off by default) |
 | `--temperature T`, `--no-fallback` | one temperature, or no fallback |
+| `--best-of N` | samples for each fallback temperature, the likeliest kept (1, as `transcribe` in the reference and mlx-whisper; their command lines take 5; each sample is one more decode of the window) |
 | `--no-condition` | no previous text as the prompt (`condition_on_previous_text=False`) |
 | `--seed N` | the draws of the fallback's sampling |
+| `--gpu` | the audio encoder on the GPU, the decoder on the CPU (below) |
 | `--verbose` | each segment on standard error as it is made |
 
 The input is a RIFF/WAVE file: 16-bit, 24-bit or 32-bit PCM or 32-bit float, channels
@@ -1726,6 +1728,21 @@ when not set: 128 KiB on Zen 3). On a 5900X a window encoded in 4.06-4.12 s inst
 the same numbers. `AIL_LLM_WHISPER_SMT=0` (or `AIL_THREADS`) keeps one pool for both.
 `AIL_LLM_WHISPER_READ=1` reads the weights into memory instead of mapping the file (slower
 to load; a test of whether mapped pages slow the decoder's streaming of the weights).
+
+`--gpu` ([src/media/whisper_gpu.ail](../src/media/whisper_gpu.ail)) runs the encoder on the
+system's GPU through `std.gpu` (Metal, Vulkan or CUDA): the activations stay on the device from
+the mel frames to the encoder's output, one command buffer a block, and the decoder stays on
+the CPU. The products read the file's half-precision weights where they lie (on Metal the file's
+own pages, no copy). Where a device cannot run those kernels (a Vulkan device without SIMD
+groups of 32 or 64 lanes), or with `AIL_LLM_WHISPER_GPU_W=f32`, the weights are widened to
+single precision at load, twice their size in the file (2.5 GB for 32 layers of 1,280). Sums are
+single precision in the GPU's order, so the numbers are not the CPU encoder's bits. A window the
+GPU fails runs on the CPU, with a line on standard error. `AIL_LLM_WHISPER_GPU_CHECK=1` also
+runs the CPU encoder on every window and prints how far apart they are. Metal takes its flash
+attention (keys and values in half precision); `AIL_LLM_WHISPER_GPU_ATT=f32` takes the
+single-precision one. `AIL_LLM_WHISPER_PROF=1` prints the time the weights took. On an M2 a
+window encodes in 2.0-2.1 s (10-14 s on the CPU), and a 10.4 s clip with word times takes 2.8 s
+in all, 8.3 s with mlx-whisper.
 
 Greedy decoding takes one token a step through `decode_tok1`
 ([src/media/whisper_dec.ail](../src/media/whisper_dec.ail)): each decoder layer's matrices,
@@ -2274,8 +2291,7 @@ With `--device MTL0` one task reads the models' files from end to end, in the or
 the text encoder computes, and a small GPU job takes the DiT's pages over before the first step
 ([src/media/ace_dit_warm.ail](../src/media/ace_dit_warm.ail)). A Mac with 8 GB does not keep the 3 GB from
 one song to the next, so without it the condition encoder and the first step wait for the disk page by page.
-M2, 30 s song, medians of 5 runs each: 18.6 -> 15.9 s, first step 2.6 -> 0.94 s, same bytes, peak memory 1.72 GB
-either way. `AIL_ACE_GPU_WARM=off` turns it off.
+M2, medians of 5 runs each: a 30 s song 15.4 -> 13.0 s, first step 2.1-2.4 -> 0.53-0.55 s, same bytes, peak memory 1.69 GB. `AIL_ACE_GPU_WARM=off` turns it off.
 
 ## The music DiT (`ace-dit`)
 
@@ -2643,7 +2659,7 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 
 `--gpu` on `convert` and `run` puts the vocoder, and only the vocoder, on the GPU (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
-upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with 64 x 64 tiles on Metal as the music VAE takes them,
+upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with 64 x 64 tiles on Metal (AIL's own default there takes 7% longer on an M2; `SV_GPU_TILE=mix`, not timed yet, takes it for the widths that fill it),
 and a small kernel does the anti-aliased activation. The weights go from the file straight to the device, the CPU's
 copy is not loaded, and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
 job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
@@ -2815,6 +2831,26 @@ The collector runs at half the live bytes; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` i
 taps a step (convs 1-6) run on the same register tiles inside `std.audio.conv`. `AIL_W2V_PANELS=0` keeps `scores32_f32`.
 Cloud, 4 cores: speech 22.7 -> 21.1 s, carol 17.7 -> 15.5 s. `--check` also prints the
 largest ctc difference.
+
+`--gpu` ([src/media/w2v_gpu.ail](../src/media/w2v_gpu.ail)) runs the whole model on the system's GPU
+through `std.gpu` (Metal, Vulkan or CUDA), from the 16 kHz samples to the letters' scores; the softmax and
+the alignment stay on the CPU. The first convolution's output is made in parts and never held whole, since
+its norm is over the window. On Metal the products, the convolutions but the first, and the attention run on
+the SIMD-group kernels of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gpu_simd.ail), with the weights in
+half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
+device, with `AIL_W2V_GPU=plain`, or where those kernels do not compile, `std.gpu`'s plain ones run with the
+file's own singles. The CPU's panels are not made. A window the GPU fails runs on the CPU, with a line on
+standard error. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
+window's time goes. `AIL_W2V_GPU=pf` issues a step's loads ahead (slower on an M2).
+
+M2, medians of 3, against PyTorch 2.10 on its CPU (before `pf` was turned off, which takes another 6-7% off the alignment):
+
+| clip | `--gpu`: align, whole run, peak memory | PyTorch |
+|---|---|---|
+| 180 s of speech | 2.32 s, 2.88 s, 674 MB | 3.85 s, 4.91 s, 1361 MB |
+| 139 s carol | 1.73 s, 2.20 s, 612 MB | 3.07 s, 4.10 s, 1646 MB |
+
+Every word time is PyTorch's but one, a word whose end is a toss-up (its score is 0.0) and moves on the CPU too.
 
 ## The music VAE (`ace vae`)
 
@@ -2990,6 +3026,7 @@ src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder wi
 src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
 src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
 src/media/whisper_ops.ail  products over half-precision rows, layer norm, GELU, attention, log-mel, WAV input
+src/media/whisper_gpu.ail  the audio encoder on the GPU (`whisper --gpu`)
 src/media/whisper_dec.ail  the decoder's one-token step: weights looked up once, q/k/v in one region
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
