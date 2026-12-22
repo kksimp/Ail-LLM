@@ -2682,6 +2682,18 @@ products take tiles of about 320 KiB of tokens (`AIL_W2V_TOKB`). Speed on 4 x86-
 PyTorch 11.0 s (12.2 s AVX2 only); every word time the same as before and as torchaudio's.
 Peak memory 0.83 GB, PyTorch 0.95 GB. `AIL_W2V_PROF=1` times each stage.
 
+The layer products run on AIL's register-tiled `mm32_panels` (type.bytes.100), with each
+weight packed once at load into panels of 16 rows: one chain of fused multiply-adds per
+number instead of `scores32_f32`'s 16 partial sums, so the log-probabilities move in the
+last bits. Every word time stays the same as torchaudio's on the speech take (427 of 427)
+and a sung carol (265 of 265), and ctc values stay within the reference's 0.001 rounding.
+Tiles are 48 tokens by 256 outputs (best on the PC; level with 96 on the cloud) (`AIL_W2V_PT`, `AIL_W2V_PO`). After packing, the file's pages
+of those weights are given back (`fs.drop`), so they are in memory once: peak 0.97 -> 1.37 GB
+on the carol, 0.93 GB on the speech (cloud). The convolutions with 16k output channels and few
+taps a step (convs 1-6) run on the same register tiles inside `std.audio.conv`. `AIL_W2V_PANELS=0` keeps `scores32_f32`.
+Cloud, 4 cores: speech 22.7 -> 21.1 s, carol 17.7 -> 15.5 s. `--check` also prints the
+largest ctc difference.
+
 ## The music VAE (`ace vae`)
 
 `ace vae decode` turns the music model's latents (64 numbers a frame, 25 frames a second) into
