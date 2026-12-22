@@ -17,11 +17,18 @@ pub struct WhMat
 ## fill about 320 KiB in singles (AIL_LLM_WHISPER_TOKB bytes), a multiple of 4
 ## from 4 to 64, so a chunk's tokens stay in a 512 KiB second-level cache (Zen 3)
 ## while the kernel passes the weight rows over them: 64 for rows of 1,280, 16 for
-## the second MLP product's 5,120. AIL_LLM_WHISPER_TOKS sets the count outright.
+## the second MLP product's 5,120. With two threads a core (the encoder on every
+## logical core, `wh_encode_threads`) AIL's own heads blocks already fit the shared
+## second level, and 64 tokens a task did better: Eva's PC (5900X, 24 threads) mlp2
+## 838-881 ms a window instead of 1088-1113, 180 s encode 35.2 s instead of 36.9.
+## AIL_LLM_WHISPER_TOKS sets the count outright.
 fn wh_mm_toks(cols int) int
     n := (env.get("AIL_LLM_WHISPER_TOKS") else "").to_int() else 0
     if n > 0
         return n
+    pc := task.cores_physical()
+    if pc > 0 and task.threads() > pc
+        return 64
     b := (env.get("AIL_LLM_WHISPER_TOKB") else "").to_int() else 327680
     (b / (4 * cols.max(1)) / 4 * 4).max(4).min(64)
 
@@ -57,8 +64,31 @@ pub fn wh_mm_act(d bytes, m WhMat, bias List[float], xs List[float], nt int, gel
         for p in parts
             out.extend(p)
         return out
+    # One token: its row is the parts end to end, joined here rather than in a region of one task.
+    if nt == 1
+        return parts.flatten()
     rows := [wh_mm_join(parts, t, tk, nc, step, m.rows) par for t in 0..nt]
     rows.flatten()
+
+## `mm` of one token by each matrix of `ms` (plus the bias of the same
+## index when it is not empty) in one parallel region: every matrix's rows
+## split as `mm_act` splits them for a pass of a few tokens. One list a matrix.
+pub fn wh_mm_one_n(d bytes, ms List[WhMat], bs List[List[float]], xs List[float]) List[List[float]]
+    th := task.threads().max(1)
+    dp := (env.get("AIL_LLM_WHISPER_DPARTS") else "").to_int() else 2
+    mut jobs := List[(int, int, int)]()
+    for i in 0..ms.len()
+        rp := (dp * th).min((ms[i].rows + 31) / 32).max(1)
+        step := ((ms[i].rows + rp - 1) / rp + 2) / 3 * 3
+        mut r := 0
+        while r < ms[i].rows
+            jobs.push((i, r, ms[i].rows.min(r + step)))
+            r += step
+    parts := [wh_mm_part(d, ms[jobs[j].0], bs[jobs[j].0], xs, 0, 1, jobs[j].1, jobs[j].2, false) par for j in 0..jobs.len()]
+    mut outs := [List[float]() for _i in 0..ms.len()]
+    for j in 0..jobs.len()
+        outs[jobs[j].0].extend(parts[j])
+    outs
 
 ## Rows `r0` to `r1 - 1` of `m` times tokens `a` to `b - 1`: `[t - a][r - r0]` flat.
 fn wh_mm_part(d bytes, m WhMat, bias List[float], xs List[float], a int, b int, r0 int, r1 int, gelu bool) List[float]
@@ -104,6 +134,9 @@ fn wh_mm_join(parts List[List[float]], t int, tk int, nc int, step int, rows int
 
 ## Layer norm of each of the `nt` tokens of `n` numbers in `xs`.
 pub fn wh_ln_rows(xs List[float], nt int, n int, w List[float], b List[float]) List[float]
+    # One token (decode): no parallel region for a single task.
+    if nt == 1
+        return wh_ln_one(xs, 0, n, w, b)
     rows := [wh_ln_one(xs, t * n, n, w, b) par for t in 0..nt]
     rows.flatten()
 
@@ -233,6 +266,8 @@ pub fn wh_attend16(q List[float], nq int, ks List[bytes], vs List[bytes], nk int
     hd := ns / nh
     nc := (nq + WH_ATT_TOKS - 1) / WH_ATT_TOKS
     parts := [wh_att16_part(q, ks, vs, nk, ns, hd, j / nc, j % nc * WH_ATT_TOKS, nq.min((j % nc + 1) * WH_ATT_TOKS)) par for j in 0..nh * nc]
+    if nq == 1
+        return parts.flatten()
     rows := [wh_att_join(parts, t, nc, nh, hd) par for t in 0..nq]
     rows.flatten()
 
@@ -510,6 +545,24 @@ pub fn wh_mm_rows(d bytes, m WhMat, bias List[float], xs List[List[float]], act 
     nc := (nt + tk - 1) / tk
     parts := [wh_mm_rpart(d, m, xs, c * tk, nt.min((c + 1) * tk)) par for c in 0..nc]
     [wh_mm_row(parts, t, tk, m.rows, bias, act, res) par for t in 0..nt]
+
+## `mm_rows` (act 0: product plus bias) of the same tokens by each matrix of `ms`, in one parallel region for the
+## kernel parts of all of them, then one for each matrix's rows: one list of token rows a matrix (the same numbers).
+pub fn wh_mm_rows_n(d bytes, ms List[WhMat], bs List[List[float]], xs List[List[float]]) List[List[List[float]]]
+    nt := xs.len()
+    nm := ms.len()
+    tk := wh_mm_toks(ms[0].cols)
+    nc := (nt + tk - 1) / tk
+    parts := [wh_mm_rpart(d, ms[j / nc], xs, j % nc * tk, nt.min((j % nc + 1) * tk)) par for j in 0..nm * nc]
+    [[wh_mm_row_at(parts, i * nc, t, tk, ms[i].rows, bs[i]) par for t in 0..nt] for i in 0..nm]
+
+## Token `t`'s row of the matrix whose parts start at `parts[pb]` (`mm_row` act 0).
+fn wh_mm_row_at(parts List[List[float]], pb int, t int, tk int, n int, bias List[float]) List[float]
+    c := pb + t / tk
+    o := (t - t / tk * tk) * n
+    if bias.is_empty()
+        return parts[c][o..o + n]
+    [parts[c][o + i] + bias[i] for i in 0..n]
 
 ## Tokens `a` to `b - 1` times every row of `m`: `[t - a][r]` flat.
 fn wh_mm_rpart(d bytes, m WhMat, xs List[List[float]], a int, b int) List[float]
