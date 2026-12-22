@@ -2612,15 +2612,28 @@ residual before it hands the strip back; no step joins the image.
 With `--gpu` (`convert`, `run` and `check`; `src/media/seedvc_gpu.ail`) the diffusion network
 runs on the device: both guidance halves in one batch, one command buffer a layer, and only the
 mels, the norms' scales and the velocity cross between the CPU and the GPU at each step. The
-norms and SwiGLU are `std.gpu.dit`'s. On Metal the products are `std.gpu.dense`'s over weights rounded to half
-precision on the device (240 MB; `SV_GPU_HALF=1` rounds their inputs too), elsewhere, or with `SV_GPU_W=f32`,
-`std.gpu.conv`'s over single-precision ones (480 MB). On Metal the attention is
-`std.gpu`'s flash attention over half-precision keys and values; `SV_GPU_ATT=f32` takes the
-single-precision one, which other devices always use. `convert` and `run` put the vocoder on the same
-device (below); every other stage stays on the CPU. A window whose diffusion fails on the device is
-done on the CPU, with a line on stderr. On Mesa's lavapipe (a CPU Vulkan driver,
-`AIL_GPU=vulkan`) one estimator pass of 1,722 frames is 119.3 dB from PyTorch's (the CPU path
-119.6 dB). It has not been run on a real GPU yet: the flash attention and the speed are unchecked.
+norms and SwiGLU are `std.gpu.dit`'s. On Metal the products are `std.gpu.dense`'s over weights
+rounded to half precision on the device (240 MB; `SV_GPU_HALF=1` rounds their inputs too);
+elsewhere, or with `SV_GPU_W=f32`, they are `std.gpu.conv`'s over single-precision ones (480 MB).
+On Metal the attention is `std.gpu`'s flash attention over half-precision keys and values;
+`SV_GPU_ATT=f32` takes the single-precision one, which other devices always use. `convert` and
+`run` put the vocoder on the same device (below); every other stage stays on the CPU. A window
+whose diffusion fails on the device is done on the CPU, with a line on stderr. On Mesa's lavapipe
+(a CPU Vulkan driver, `AIL_GPU=vulkan`), which takes the single-precision products and attention,
+one estimator pass of 1,722 frames is 119.3 dB from PyTorch's (the CPU path 119.6 dB).
+
+A whole conversion on a quiet Mac M2 (2026-12-22, 10 s clip, 10 s reference, 30 steps, two runs
+each; the waveform against the CPU path's):
+
+| | diffusion | whole conversion | peak memory (footprint) | waveform |
+|---|---|---|---|---|
+| `--gpu` | 21.4-21.6 s | 33.0-34.3 s | 1.40 GB | 42.9 dB |
+| `--gpu`, `SV_GPU_HALF=1` | 21.2 s | 33.2-33.8 s | 1.40 GB | 30.7 dB |
+| `--gpu`, `SV_GPU_W=f32` | 36.6-36.9 s | 49.6-50.2 s | 1.65 GB | 50.7 dB |
+| CPU | 134.6-139.7 s | 157-165 s | 2.9 GB | |
+
+The rest of the 33-34 s is the vocoder (5.5 s), the content encoder (3.3-3.7 s), loading
+(1.0-1.9 s) and the pitch tracker (1.0-1.2 s). PyTorch has not been timed on this clip.
 
 The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
 Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
