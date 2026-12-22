@@ -61,7 +61,13 @@ pub fn ncnn_parse(text str) List[NcnnLayer] ! Fail
             eq := kv.find("=") else return Fail(msg: "ncnn param: {kv}")
             k := kv.slice(0, eq).to_int() else return Fail(msg: "ncnn param: {kv}")
             ps[k] = kv.slice(eq + 1, kv.len())
-        out.push(NcnnLayer(kind: f[0], name: f[1], ins: f[4..4 + ni], outs: f[4 + ni..4 + ni + no], ps: ps))
+        out.push(NcnnLayer(
+            kind: f[0],
+            name: f[1],
+            ins: f[4..4 + ni],
+            outs: f[4 + ni..4 + ni + no],
+            ps: ps,
+        ))
     out
 
 fn pint(l NcnnLayer, k int, dflt int) int
@@ -71,46 +77,44 @@ fn pint(l NcnnLayer, k int, dflt int) int
 fn pfloat(s str) float
     s.to_float() else 0.0
 
-## The weights of one convolution at `at` of the `.bin` file: a 4-byte tag (0x01306B47: half
-## precision, padded to 4 bytes; 0: f32), then the biases as f32. Returns the convolution and the
-## offset after it.
-fn ncnn_conv(l NcnnLayer, d bytes, at0 int) (EsrConv, int) ! Fail
+## Where one convolution's numbers lie in the `.bin` file: `oc` x `ic` x 3 x 3 weights from byte `wat`
+## (half precision, or f32), `oc` f32 biases from byte `bat` (-1: none), and its negative slope.
+struct NcnnConv
+    oc int
+    ic int
+    half bool
+    wat int
+    bat int
+    leaky float
+    ## The offset after the convolution.
+    past int
+
+## The convolution of layer `l` at `at0` of the `.bin` file: a 4-byte tag (0x01306B47: half
+## precision, padded to 4 bytes; 0: f32), the weights, then the biases as f32.
+fn ncnn_conv_at(l NcnnLayer, d bytes, at0 int) NcnnConv ! Fail
     oc := pint(l, 0, 0)
     k := pint(l, 1, 0)
     n := pint(l, 6, 0)
-    if k != 3 or pint(l, 4, 0) != 1 or pint(l, 3, 1) != 1 or pint(l, 2, 1) != 1 or oc < 1 or n % (9 * oc) != 0
+    if k != 3 or pint(
+        l,
+        4,
+        0,
+    ) != 1 or pint(l, 3, 1) != 1 or pint(l, 2, 1) != 1 or oc < 1 or n % (9 * oc) != 0
         return Fail(msg: "esrgan: {l.name}: only 3x3 convolutions of stride 1 and padding 1")
     ic := n / (9 * oc)
-    mut at := at0
-    tag := d.u32_le(at)
-    at += 4
-    mut raw := List[float]()
-    raw.reserve(n)
-    if tag == 0x01306B47
-        for i in 0..n
-            raw.push(d.f16_le(at + 2 * i))
-        at += (2 * n + 3) / 4 * 4
-    elif tag == 0
-        for i in 0..n
-            raw.push(d.f32_le(at + 4 * i))
-        at += 4 * n
-    else
+    if at0 + 4 > d.len()
+        return Fail(msg: "esrgan: {l.name}: the .bin file ends early")
+    tag := d.u32_le(at0)
+    if tag != 0x01306B47 and tag != 0
         return Fail(msg: "esrgan: {l.name}: weight tag {tag} not read (half or f32 only)")
-    mut b := List[float]()
+    wat := at0 + 4
+    mut at := wat + (if tag == 0 then 4 * n else (2 * n + 3) / 4 * 4)
+    mut bat := -1
     if pint(l, 5, 0) == 1
-        for o in 0..oc
-            b.push(d.f32_le(at + 4 * o))
+        bat = at
         at += 4 * oc
-    else
-        b = [0.0 for _ in 0..oc]
-    # ncnn's layout is [oc][ic][ky][kx]; a woven key is [kx][ky][ic]
-    mut w := List[float]()
-    w.reserve(n)
-    for o in 0..oc
-        for kx in 0..3
-            for ky in 0..3
-                for c in 0..ic
-                    w.push(raw[((o * ic + c) * 3 + ky) * 3 + kx])
+    if at > d.len()
+        return Fail(msg: "esrgan: {l.name}: the .bin file ends early")
     mut leaky := 1.0
     act := pint(l, 9, 0)
     if act == 1
@@ -120,23 +124,56 @@ fn ncnn_conv(l NcnnLayer, d bytes, at0 int) (EsrConv, int) ! Fail
         leaky = if arr.len() > 1 then pfloat(arr[1]) else 0.0
     elif act != 0
         return Fail(msg: "esrgan: {l.name}: activation {act} not supported")
-    (EsrConv(w: w, b: b, ic: ic, oc: oc, leaky: leaky), at)
+    NcnnConv(oc: oc, ic: ic, half: tag != 0, wat: wat, bat: bat, leaky: leaky, past: at)
 
-## Loads `NAME.param` and `NAME.bin` (`path` without the extension, or either file).
-pub fn esrgan_load(path0 str) Esrgan ! Fail
-    base := if path0.ends_with(".param") or path0.ends_with(".bin") then path0.slice(0, path0.rfind(".") else path0.len()) else path0
+## The weights of the convolution `c` in the order the CPU's products read them.
+fn ncnn_conv(c NcnnConv, d bytes) EsrConv
+    oc := c.oc
+    ic := c.ic
+    n := 9 * oc * ic
+    raw := [(if c.half then d.f16_le(c.wat + 2 * i) else d.f32_le(c.wat + 4 * i)) for i in 0..n]
+    b := [(if c.bat < 0 then 0.0 else d.f32_le(c.bat + 4 * o)) for o in 0..oc]
+    # ncnn's layout is [oc][ic][ky][kx]; a woven key is [kx][ky][ic]
+    mut w := List[float]()
+    w.reserve(n)
+    for o in 0..oc
+        for kx in 0..3
+            for ky in 0..3
+                for c1 in 0..ic
+                    w.push(raw[((o * ic + c1) * 3 + ky) * 3 + kx])
+    EsrConv(w: w, b: b, ic: ic, oc: oc, leaky: c.leaky)
+
+## The graph and the weight file of a model.
+struct NcnnFiles
+    base str
+    layers List[NcnnLayer]
+    d bytes
+
+## Reads `NAME.param` and `NAME.bin` (`path0` without the extension, or either file).
+fn ncnn_open(path0 str) NcnnFiles ! Fail
+    base := if path0.ends_with(".param") or path0.ends_with(".bin") then path0.slice(
+        0,
+        path0.rfind(".") else path0.len(),
+    ) else path0
     text := fs.read_text("{base}.param") else return Fail(msg: "cannot read {base}.param")
     layers := ncnn_parse(text)?
     d := fs.read_bytes("{base}.bin") else return Fail(msg: "cannot read {base}.bin")
+    NcnnFiles(base: base, layers: layers, d: d)
+
+## Loads a model for the CPU (`path0` as `ncnn_open`).
+pub fn esrgan_load(path0 str) Esrgan ! Fail
+    f := ncnn_open(path0)?
+    layers := f.layers
+    d := f.d
     mut convs := Map[str, EsrConv]()
     mut at := 0
     mut ups := 0
     for l in layers
         match l.kind
             "Convolution" =>
-                c, nx := ncnn_conv(l, d, at)?
-                convs[l.name] = c
-                at = nx
+                c := ncnn_conv_at(l, d, at)?
+                convs[l.name] = ncnn_conv(c, d)
+                at = c.past
             "Interp" =>
                 if pint(l, 0, 0) != 1
                     return Fail(msg: "esrgan: {l.name}: only nearest-neighbour resizing")
@@ -144,7 +181,7 @@ pub fn esrgan_load(path0 str) Esrgan ! Fail
             "Input" | "Split" | "Concat" | "Eltwise" | "BinaryOp" => continue
             _ => return Fail(msg: "esrgan: layer {l.kind} ({l.name}) not supported")
     if at != d.len()
-        return Fail(msg: "esrgan: {base}.bin has {d.len()} bytes, the graph reads {at}")
+        return Fail(msg: "esrgan: {f.base}.bin has {d.len()} bytes, the graph reads {at}")
     Esrgan(layers: layers, convs: convs, scale: 1 << ups)
 
 # Output rows a task of a convolution.
@@ -153,7 +190,10 @@ ESR_ROWS := 4
 ## `c` over blob `x` (zero padding, the size kept).
 fn esr_conv(c EsrConv, x EsrBlob) List[f32]
     nt := (x.h + ESR_ROWS - 1) / ESR_ROWS
-    [esr_conv_rows(c, x, t * ESR_ROWS, (t * ESR_ROWS + ESR_ROWS).min(x.h)) par for t in 0..nt].flatten()
+    [
+        esr_conv_rows(c, x, t * ESR_ROWS, (t * ESR_ROWS + ESR_ROWS).min(x.h)) par
+        for t in 0..nt
+    ].flatten()
 
 ## Rows `y0..y1` of `c` over `x`.
 fn esr_conv_rows(c EsrConv, x EsrBlob, y0 int, y1 int) List[f32]
@@ -258,7 +298,12 @@ pub fn esrgan_run(g Esrgan, x List[f32], h int, w int) List[f32] ! Fail
                     return Fail(msg: "esrgan: {l.name}: only additions")
                 a := esr_flat(ins[0])
                 bk := esr_flat(ins[1])
-                esr_one([(a[i].to_float() + bk[i].to_float()).to_f32() for i in 0..a.len()], esr_chans(ins[0]), ins[0].h, ins[0].w)
+                esr_one(
+                    [(a[i].to_float() + bk[i].to_float()).to_f32() for i in 0..a.len()],
+                    esr_chans(ins[0]),
+                    ins[0].h,
+                    ins[0].w,
+                )
             "Interp" =>
                 b := ins[0]
                 ch := esr_chans(b)
@@ -329,18 +374,27 @@ pub fn esrgan_picture(g Esrgan, px bytes, h int, w int, tile int, verbose bool) 
                 io.eprint("esrgan: tile {yi * tx + xi + 1} of {ty * tx} ({x1 - x0}x{y1 - y0}) in {(time.mono_ns() - t0) / 1000000} ms")
     bytes.from_list(out)
 
-## `ail-llm esrgan MODEL IN.png OUT.png [--tile N] [--verbose]`: MODEL is the ncnn files' path
-## without the extension (`models/realesrgan-x4plus`). PNG or JPEG in, PNG out.
+## `ail-llm esrgan MODEL IN.png OUT.png [--tile N] [--gpu] [--stored] [--verbose]`: MODEL is the ncnn files' path
+## without the extension (`models/realesrgan-x4plus`). PNG or JPEG in, PNG out. `--gpu` runs the network on the GPU
+## (esrgan_gpu.ail); `--stored` writes the PNG without compressing it, for a caller that reads it back and deletes it.
 pub fn esrgan_cmd(args List[str]) List[str] ! Fail
     if args.len() < 4
         return Fail(msg: "esrgan needs MODEL IN OUT")
     mut tile := 200
     mut verbose := false
+    mut on_gpu := false
+    mut stored := false
     mut i := 4
     while i < args.len()
         if args[i] == "--tile" and i + 1 < args.len()
             tile = args[i + 1].to_int() else return Fail(msg: "--tile N")
             i += 2
+        elif args[i] == "--gpu"
+            on_gpu = true
+            i += 1
+        elif args[i] == "--stored"
+            stored = true
+            i += 1
         elif args[i] == "--verbose"
             verbose = true
             i += 1
@@ -349,16 +403,89 @@ pub fn esrgan_cmd(args List[str]) List[str] ! Fail
     if tile < 16
         return Fail(msg: "esrgan: --tile must be 16 or more")
     t0 := time.mono_ns()
-    g := esrgan_load(args[1])?
     data := fs.read_bytes(args[2]) else return Fail(msg: "cannot read {args[2]}")
     pic := esr_decode(data) else err
         return Fail(msg: "{args[2]}: {err.msg}")
-    big := esrgan_picture(g, pic.pixels, pic.height, pic.width, tile, verbose)?
-    outp := image.image(pic.width * g.scale, pic.height * g.scale, big) else err
-        return Fail(msg: "image: {err.why}")
-    enc := png.encode(outp) else return Fail(msg: "cannot encode the PNG")
+    mut scale := 4
+    mut big := b""
+    if on_gpu
+        big = esrgan_picture_gpu(args[1], pic.pixels, pic.height, pic.width, tile, verbose)?
+    else
+        g := esrgan_load(args[1])?
+        scale = g.scale
+        big = esrgan_picture(g, pic.pixels, pic.height, pic.width, tile, verbose)?
+    t1 := time.mono_ns()
+    ow := pic.width * scale
+    oh := pic.height * scale
+    enc := if stored then esr_png_stored(big, ow, oh) else esr_png(big, ow, oh)?
     fs.write_bytes(args[3], enc) else return Fail(msg: "cannot write {args[3]}")
-    ["{args[3]}: {pic.width * g.scale}x{pic.height * g.scale}, x{g.scale}, {(time.mono_ns() - t0) / 1000000} ms"]
+    if verbose
+        io.eprint("esrgan: PNG written in {(time.mono_ns() - t1) / 1000000} ms")
+    ["{args[3]}: {ow}x{oh}, x{scale}, {(time.mono_ns() - t0) / 1000000} ms"]
+
+fn esr_png(px bytes, w int, h int) bytes ! Fail
+    outp := image.image(w, h, px) else err
+        return Fail(msg: "image: {err.why}")
+    png.encode(outp) else return Fail(msg: "cannot encode the PNG")
+
+fn esr_chunk(mut out List[u8], kind str, body bytes)
+    tagged := kind.to_bytes() + body
+    out.push_u32_be(body.len())
+    out.push_bytes(tagged)
+    out.push_u32_be(hash.crc32(tagged))
+
+## The Adler-32 checksum of `d` (the end of a zlib stream).
+fn esr_adler(d bytes) int
+    mut a := 1
+    mut b := 0
+    mut i := 0
+    while i < d.len()
+        # sums stay far below 63 bits for this many bytes
+        stop := (i + 65536).min(d.len())
+        for k in i..stop
+            a += d[k].to_int()
+            b += a
+        a = a % 65521
+        b = b % 65521
+        i = stop
+    b * 65536 + a
+
+## `px` (RGBA8, `w` by `h`, opaque) as an RGB PNG of stored blocks: no filter and no compression.
+fn esr_png_stored(px bytes, w int, h int) bytes
+    mut raw := List[u8]()
+    raw.reserve(h * (3 * w + 1))
+    for y in 0..h
+        raw.push_u8(0)
+        for x in y * w..(y + 1) * w
+            raw.push(px[4 * x])
+            raw.push(px[4 * x + 1])
+            raw.push(px[4 * x + 2])
+    rb := bytes.from_list(raw)
+    mut z := List[u8]()
+    z.reserve(rb.len() + rb.len() / 13000 + 16)
+    z.push_u8(0x78)
+    z.push_u8(1)
+    mut at := 0
+    while at < rb.len()
+        n := (rb.len() - at).min(65535)
+        z.push_u8(if at + n == rb.len() then 1 else 0)
+        z.push_u16_le(n)
+        z.push_u16_le(65535 - n)
+        z.push_bytes(rb[at..at + n])
+        at += n
+    z.push_u32_be(esr_adler(rb))
+    mut head := List[u8]()
+    head.push_u32_be(w)
+    head.push_u32_be(h)
+    for v in [8, 2, 0, 0, 0]
+        head.push_u8(v)
+    mut out := List[u8]()
+    for v in [137, 80, 78, 71, 13, 10, 26, 10]
+        out.push_u8(v)
+    esr_chunk(mut out, "IHDR", bytes.from_list(head))
+    esr_chunk(mut out, "IDAT", bytes.from_list(z))
+    esr_chunk(mut out, "IEND", b"")
+    bytes.from_list(out)
 
 ## Pixel `i` of a side of `n` pixels, mirrored past the border (no edge pixel repeated), as the
 ## reference program pads its tiles.
@@ -380,6 +507,18 @@ fn esr_decode(data bytes) image.Image ! Fail
 @test fn the_margin_mirrors()
     assert_eq([esr_mirror(i, 5) for i in -3..8], [3, 2, 1, 0, 1, 2, 3, 4, 3, 2, 1])
 
+@test fn a_stored_png_reads_back()
+    # 200 rows of 150 pixels: more than one stored block
+    mut px := List[u8]()
+    for i in 0..200 * 150
+        px.push((i % 251).to_u8())
+        px.push((i / 150).to_u8())
+        px.push((i % 7).to_u8())
+        px.push(255.to_u8())
+    img := png.decode(esr_png_stored(bytes.from_list(px), 150, 200))?
+    assert_eq((img.width, img.height), (150, 200))
+    assert(img.pixels == bytes.from_list(px))
+
 @test fn ncnn_lines_parse()
     t := "7767517\n3 3\nInput in 0 1 data\nConvolution c1 1 1 data a 0=4 1=3 4=1 5=1 6=108 9=2 -23310=1,2.000000e-01\nInterp up 1 1 a out 0=1 1=2.0 2=2.0\n"
     ls := ncnn_parse(t)?
@@ -400,6 +539,11 @@ fn esr_decode(data bytes) image.Image ! Fail
             for c in 0..2
                 wv.push(w[c * 9 + ky * 3 + kx])
     c := EsrConv(w: wv, b: [0.5], ic: 2, oc: 1, leaky: 1.0)
-    x := EsrBlob(parts: [[(1.0).to_f32() for _ in 0..9], [(0.0).to_f32() for _ in 0..9]], chans: [1, 1], h: 3, w: 3)
+    x := EsrBlob(
+        parts: [[(1.0).to_f32() for _ in 0..9], [(0.0).to_f32() for _ in 0..9]],
+        chans: [1, 1],
+        h: 3,
+        w: 3,
+    )
     y := esr_conv(c, x)
     assert_eq([v.to_float() for v in y], [4.5, 6.5, 4.5, 6.5, 9.5, 6.5, 4.5, 6.5, 4.5])
