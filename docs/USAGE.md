@@ -2643,7 +2643,7 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 
 `--gpu` on `convert` and `run` puts the vocoder, and only the vocoder, on the GPU (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
-upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with 64 x 64 tiles on Metal as the music VAE takes them,
+upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with 64 x 64 tiles on Metal (AIL's own default there takes 7% longer on an M2; `SV_GPU_TILE=mix`, not timed yet, takes it for the widths that fill it),
 and a small kernel does the anti-aliased activation. The weights go from the file straight to the device, the CPU's
 copy is not loaded, and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
 job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
