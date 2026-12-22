@@ -1698,11 +1698,12 @@ standardized, median-filtered, averaged, then dynamic time warping, as the refer
 | `--task translate` | the translate task token |
 | `--hallucination-silence S` | skip silences over `S` seconds around a segment whose words look hallucinated (needs `--words`) |
 | `--no-speech-threshold P` | skip a window whose no-speech probability is over `P` and whose log probability is under -1 (off by default) |
+| `--logprob-threshold L`, `--compression-threshold R` | a window's text whose mean log probability is under `L` (-1) or whose compression ratio is over `R` (2.4) is decoded again at the next temperature |
 | `--temperature T`, `--no-fallback` | one temperature, or no fallback |
 | `--best-of N` | samples for each fallback temperature, the likeliest kept (1, as `transcribe` in the reference and mlx-whisper; their command lines take 5; each sample is one more decode of the window) |
 | `--no-condition` | no previous text as the prompt (`condition_on_previous_text=False`) |
 | `--seed N` | the draws of the fallback's sampling |
-| `--gpu` | the audio encoder on the GPU, the decoder on the CPU (below) |
+| `--gpu` | the audio encoder and the decoder on the GPU (below) |
 | `--verbose` | each segment on standard error as it is made |
 
 The input is a RIFF/WAVE file: 16-bit, 24-bit or 32-bit PCM or 32-bit float, channels
@@ -1736,10 +1737,11 @@ the same numbers. `AIL_LLM_WHISPER_SMT=0` (or `AIL_THREADS`) keeps one pool for 
 `AIL_LLM_WHISPER_READ=1` reads the weights into memory instead of mapping the file (slower
 to load; a test of whether mapped pages slow the decoder's streaming of the weights).
 
-`--gpu` ([src/media/whisper_gpu.ail](../src/media/whisper_gpu.ail)) runs the encoder on the
+`--gpu` ([src/media/whisper_gpu.ail](../src/media/whisper_gpu.ail)) runs the encoder and the
+decoder ([src/media/whisper_gpu_dec.ail](../src/media/whisper_gpu_dec.ail)) on the
 system's GPU through `std.gpu` (Metal, Vulkan or CUDA): the activations stay on the device from
-the mel frames to the encoder's output, one command buffer a block, and the decoder stays on
-the CPU. The products read the file's half-precision weights where they lie (on Metal the file's
+the mel frames to the encoder's output and the decoder's cross keys and values, one command buffer
+a block. The products read the file's half-precision weights where they lie (on Metal the file's
 own pages, no copy). Where a device cannot run those kernels (a Vulkan device without SIMD
 groups of 32 or 64 lanes), or with `AIL_LLM_WHISPER_GPU_W=f32`, the weights are widened to
 single precision at load, twice their size in the file (2.5 GB for 32 layers of 1,280).
@@ -1751,7 +1753,20 @@ runs the CPU encoder on every window and prints how far apart they are. Metal ta
 attention (keys and values in half precision); `AIL_LLM_WHISPER_GPU_ATT=f32` takes the
 single-precision one. `AIL_LLM_WHISPER_PROF=1` prints the time the weights took. On an M2 a
 window encodes in 2.0-2.1 s (10-14 s on the CPU), and a 10.4 s clip with word times takes 2.8 s
-in all, 8.3 s with mlx-whisper.
+in all, 8.3 s with mlx-whisper (both with the decoder still on the CPU).
+
+The decoder on the GPU takes a token of up to six decodes of a window in one pass. A pass spends
+its time reading the weights once, so when the text at temperature 0 fails the thresholds, the
+five other temperatures run side by side and the first in order that passes is kept, as soon as
+those before it have failed. The samples of `--best-of` run side by side too. Each decode has
+random numbers of its own (from the seed, the window, the temperature and the sample), on the CPU
+as well, so the order they run in does not matter. The word times' pass runs there too. A window
+whose decoder fails on the GPU is decoded on the CPU, with a line on standard error.
+`AIL_LLM_WHISPER_GPU_DEC=0` keeps the decoder on the CPU, and that is the default where the
+half-precision products cannot run: the single-precision product works through 128 tokens however
+few there are (`=1` runs it anyway). `AIL_LLM_WHISPER_GPU_ENC=0` keeps the encoder on the CPU. On
+Metal a small job has the GPU read a number of each page of the weights while the kernels compile,
+so the first window need not wait for them (`AIL_LLM_WHISPER_GPU_WARM=0` leaves it out).
 
 Greedy decoding takes one token a step through `decode_tok1`
 ([src/media/whisper_dec.ail](../src/media/whisper_dec.ail)): each decoder layer's matrices,
@@ -3049,7 +3064,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `esrgan-stored` | `esrgan --stored` |
 | `fa-serve-gpu` | `fa-serve --gpu` |
 | `seedvc-gpu` | `seedvc run --gpu` |
-| `whisper-gpu` | `whisper --gpu`: the audio encoder on the GPU |
+| `whisper-gpu` | `whisper --gpu`: the audio encoder and decoder on the GPU |
 
 ## Layout
 
@@ -3066,6 +3081,7 @@ src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit fil
 src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
 src/media/whisper_ops.ail  products over half-precision rows, layer norm, GELU, attention, log-mel, WAV input
 src/media/whisper_gpu.ail  the audio encoder on the GPU (`whisper --gpu`)
+src/media/whisper_gpu_dec.ail  the decoder on the GPU: up to six decodes of a window a pass, the word times' pass
 src/media/whisper_dec.ail  the decoder's one-token step: weights looked up once, q/k/v in one region
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms

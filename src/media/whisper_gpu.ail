@@ -1,6 +1,6 @@
 # The speech recognizer's audio encoder on the GPU (`whisper --gpu`): the two convolutions, every block and the final
-# norm of a window, with the activations on the device from the mel frames to the encoder's output. The decoder stays on
-# the CPU. The layer norms are std.gpu.dit's `ln_mod` with the weight less one as the scale. Two forms of the products:
+# norm of a window, with the activations on the device from the mel frames to the encoder's output, then the decoder's
+# (whisper_gpu_dec.ail). AIL_LLM_WHISPER_GPU_ENC=0 leaves the encoder on the CPU. The layer norms are std.gpu.dit's `ln_mod` with the weight less one as the scale. Two forms of the products:
 # - half precision (the default where `dev.msl_simd()`): std.gpu.dense's and `conv.open2`'s products read the file's
 #   half-precision weights where they lie, one buffer over the encoder's part of the file (on Metal its own pages, no
 #   copy). The GELU is in the product, and a block's two residuals are added by the products that end them.
@@ -46,6 +46,11 @@ struct WhgHalf
     up dense.Product
     cv conv.Conv2
 
+## The job that brings the file's weights into the device's reach (`whg_warm`) while the CPU compiles; empty: none is
+## running.
+struct WhgWarm
+    p List[gpu.Prepared]
+
 ## The encoder on the device with the buffers of one window.
 pub struct WhGpu
     dev gpu.Device
@@ -80,6 +85,9 @@ pub struct WhGpu
     ns int
     nh int
     nm int
+    warm ref WhgWarm
+    ## The decoder (whisper_gpu_dec.ail); empty: the CPU's.
+    dec List[WhGpuDec] = List[WhGpuDec]()
 
 fn whg_err(e gpu.GpuError) Fail
     Fail(msg: "whisper --gpu: {e.why}")
@@ -148,6 +156,29 @@ fn whg_file(dev gpu.Device, m WhWModel, names List[str]) List[WhgLin] ! Fail
         out.push(WhgLin(w: w, wat: (t.off - lo) / 2, b: whg_vec(dev, b)?, rows: t.rows, cols: t.cols, has_b: b.len() > 0))
     out
 
+## Has the device read a number of each page of `w`, the mapped weights, without waiting: the first window's first product
+## otherwise waits for all of them (`WhGpu.warmed`). Metal only: elsewhere the weights are a copy.
+fn whg_warm(dev gpu.Device, w gpu.Buffer) ref WhgWarm
+    none_ := ref WhgWarm(p: List[gpu.Prepared]())
+    if dev.spirv() or (env.get("AIL_LLM_WHISPER_GPU_WARM") else "") == "0"
+        return none_
+    p := dev.pipeline(WHG_WARM_MSL, "whg_warm") else return none_
+    mark := dev.buffer(16) else return none_
+    j := gpu.Job(p: p, bufs: [w, mark], consts: [w.size() / 4], n: w.size() / 16384 + 1)
+    r := dev.submit_chunks([[j]], 0) else return none_
+    ref WhgWarm(p: [r])
+
+## Waits for `whg_warm`'s job, once.
+fn WhGpu.warmed(self)
+    if self.warm.p.is_empty()
+        return
+    t0 := time.mono_ns()
+    r := self.warm.p[0]
+    self.warm.p = List[gpu.Prepared]()
+    self.dev.wait_prepared(r, 0) else return
+    if (env.get("AIL_LLM_WHISPER_PROF") else "") != ""
+        io.eprint("whisper --gpu: waited {time.since_ms(t0)} ms for the weights")
+
 ## The products over half-precision weights.
 fn whg_half(dev gpu.Device, half bool) WhgHalf ! Fail
     p := dense.open(dev, dense.Kind(half: half)) else e
@@ -171,6 +202,27 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
     hd := ns / m.n_head
     if hd * m.n_head != ns or hd > 256 or nf != 2 * nt
         return Fail(msg: "whisper --gpu: unsupported shape")
+    with_enc := (env.get("AIL_LLM_WHISPER_GPU_ENC") else "") != "0"
+    wform := env.get("AIL_LLM_WHISPER_GPU_W") else ""
+    half := dev.msl_simd() and wform != "f32"
+    with_dec := wh_gpu_dec_on(half)
+    if not with_enc and not with_dec
+        return Fail(msg: "whisper --gpu: neither the encoder nor the decoder is to run on it")
+    # The encoder's two convolutions and six matrices a block, then the decoder's.
+    mut names := List[str]()
+    if with_enc
+        names.extend(["encoder.conv1", "encoder.conv2"])
+        for l in 0..m.n_enc
+            for part in ["attn.query", "attn.key", "attn.value", "attn.out", "mlp1", "mlp2"]
+                names.push("encoder.blocks.{l}.{part}")
+    n_enc := names.len()
+    if with_dec
+        names.extend(whd_names(m))
+    mut ws := List[WhgLin]()
+    mut warm := ref WhgWarm(p: List[gpu.Prepared]())
+    if half
+        ws = whg_file(dev, m, names)?
+        warm = whg_warm(dev, ws[0].w)
     cv := conv.open(dev) else e
         return whg_err(e)
     dk := dit.open(dev) else e
@@ -182,8 +234,7 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
     gelu_p := lib.pipeline(dev, "whg_gelu") else e
         return whg_err(e)
     mut hp := List[WhgHalf]()
-    wform := env.get("AIL_LLM_WHISPER_GPU_W") else ""
-    if dev.msl_simd() and wform != "f32"
+    if half
         hp.push(whg_half(dev, wform == "half")?)
     mut flash := List[gpu.Pipeline]()
     want := env.get("AIL_LLM_WHISPER_GPU_ATT") else ""
@@ -191,31 +242,24 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
         fp := quant.attn_flash_mx_pipeline(dev, hd, quant.flash_mx_knob(nt)) else e
             return whg_err(e)
         flash.push(fp)
-    # The two convolutions, then six matrices a block.
-    mut names := ["encoder.conv1", "encoder.conv2"]
-    for l in 0..m.n_enc
-        for part in ["attn.query", "attn.key", "attn.value", "attn.out", "mlp1", "mlp2"]
-            names.push("encoder.blocks.{l}.{part}")
-    mut ws := List[WhgLin]()
-    if hp.is_empty()
-        # A block at a time, so the half-precision copies of one block at most are up at once.
+    if not half
+        # A block's worth at a time, so few of the half-precision copies are up at once.
         mut i := 0
         while i < names.len()
-            j := if i == 0 then 2 else i + 6
+            j := names.len().min(i + 6)
             ws.extend(whg_lins(dev, widen, m, names[i..j])?)
             i = j
-    else
-        ws = whg_file(dev, m, names)?
-    if ws[0].cols != 3 * m.n_mels or ws[1].cols != 3 * ns
+    if with_enc and (ws[0].cols != 3 * m.n_mels or ws[1].cols != 3 * ns)
         return Fail(msg: "whisper --gpu: unsupported convolutions")
     mut blocks := List[WhgBlock]()
-    for l in 0..m.n_enc
+    for l in 0..(if with_enc then m.n_enc else 0)
         p := "encoder.blocks.{l}"
         i := 2 + 6 * l
         blocks.push(WhgBlock(ln1: whg_norm(dev, m, "{p}.attn_ln")?, q: ws[i], k: ws[i + 1], v: ws[i + 2], o: ws[i + 3],
             ln2: whg_norm(dev, m, "{p}.mlp_ln")?, up: ws[i + 4], down: ws[i + 5]))
-    if blocks.is_empty()
+    if with_enc and blocks.is_empty()
         return Fail(msg: "whisper --gpu: no encoder blocks")
+    dec := if with_dec then [whd_open(dev, m, ws[n_enc..])?] else List[WhGpuDec]()
     nh2 := if flash.is_empty() then 1 else nt * ns / 2
     g := WhGpu(
         dev: dev,
@@ -224,6 +268,7 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
         gelu_p: gelu_p,
         hp: hp,
         flash: flash,
+        # Without the encoder nothing reads the convolutions.
         c1: ws[0],
         c2: ws[1],
         blocks: blocks,
@@ -237,7 +282,7 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
         kf: whg_buf(dev, nt * ns)?,
         vf: whg_buf(dev, nt * ns)?,
         att: whg_buf(dev, nt * ns)?,
-        g: whg_buf(dev, nt * blocks[0].up.rows)?,
+        g: whg_buf(dev, if with_enc then nt * blocks[0].up.rows else 1)?,
         kh: whg_buf(dev, nh2)?,
         vh: whg_buf(dev, nh2)?,
         zero: whg_buf(dev, 64)?,
@@ -245,11 +290,13 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
         ns: ns,
         nh: m.n_head,
         nm: m.n_mels,
+        warm: warm,
+        dec: dec,
     )
     if (env.get("AIL_LLM_WHISPER_PROF") else "") != ""
         att := if flash.is_empty() then "f32" else "flash"
         wt := if hp.is_empty() then "f32" else "f16"
-        io.eprint("whisper --gpu: {dev.name()}, {m.n_enc} layers up in {time.since_ms(t0)} ms, weights {wt}, attention {att}")
+        io.eprint("whisper --gpu: {dev.name()}, {g.blocks.len()} layers and {if with_dec then m.n_dec else 0} of the decoder up in {time.since_ms(t0)} ms, weights {wt}, attention {att}")
     g
 
 ## The rows of `xb` by `a` plus its bias into `out`, and with `res` onto what `out` holds.
@@ -351,6 +398,16 @@ fn WhGpu.front(self) List[gpu.Job] ! Fail
 ## The encoder over one window of `WH_N_FRAMES` mel frames (`[frame][mel]`): `n_audio_ctx` rows of `n_state` numbers,
 ## as `WhWModel.encode`. One command buffer a block, committed as it is encoded.
 pub fn wh_gpu_encode(g WhGpu, mel List[float]) List[float] ! Fail
+    wh_gpu_window(g, mel)?
+    g.n.read_f32(g.nt * g.ns)
+
+## Whether the encoder runs on the device.
+pub fn WhGpu.encodes(self) bool
+    not self.blocks.is_empty()
+
+## `wh_gpu_encode` with the output left on the device, and with the decoder there the window's cross keys and values made.
+pub fn wh_gpu_window(g WhGpu, mel List[float]) ! Fail
+    g.warmed()
     mut rows := [0.0 for _i in 0..g.nm]
     rows.extend(mel)
     g.mel.write_f32(rows)
@@ -358,9 +415,17 @@ pub fn wh_gpu_encode(g WhGpu, mel List[float]) List[float] ! Fail
     for b in g.blocks
         chunks.push(g.block_jobs(b))
     chunks.push([g.norm(g.ln_post)])
+    if not g.dec.is_empty()
+        chunks.push(g.cross_jobs())
     g.dev.run_chunks(chunks) else e
         return whg_err(e)
-    g.n.read_f32(g.nt * g.ns)
+
+## A window whose encoder output `y` the CPU made, for the decoder on the device.
+pub fn wh_gpu_window_of(g WhGpu, y List[float]) ! Fail
+    g.warmed()
+    g.n.write_f32(y)
+    g.dev.run_all(g.cross_jobs()) else e
+        return whg_err(e)
 
 ## Prints how far `y` is from the CPU encoder's output `r` (AIL_LLM_WHISPER_GPU_CHECK=1).
 pub fn wh_gpu_report(y List[float], r List[float])
@@ -374,6 +439,17 @@ pub fn wh_gpu_report(y List[float], r List[float])
         mx = mx.max(e.abs())
     db := if d > 0.0 then "{10.0 * (s / d).ln() / 10.0.ln():.1} dB" else "equal"
     io.eprint("whisper --gpu check: against the CPU encoder {db}, largest difference {mx}")
+
+WHG_WARM_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    // Reads a number a page of `b`; the write, which never happens, keeps the reads.
+    kernel void whg_warm(device const uint *b [[buffer(0)]], device uint *mark [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        long at = long(i) * 4096;
+        if (at < long(n) && b[at] == 0x9e3779b9u) mark[0] = i;
+    }
+"""
 
 WHG_MSL := """
     #ifdef __METAL_VERSION__
