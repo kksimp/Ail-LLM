@@ -2253,6 +2253,12 @@ the silence context at that step, `cover_noise_strength` starts the schedule par
 `repainting_start`/`end` keep the source outside the region (latents and samples).
 Models are picked from `--models` by each file's `general.architecture`, as acestep.cpp does.
 
+A run of several tracks (several requests, or a request's `synth_batch_size` seeds) does the text side of every request
+first, then every track's DiT steps, then every track's audio, so the DiT is loaded once and a request's text side is
+made once for all its seeds. The source and the reference audio are encoded once a run, and only once where both are the
+same audio, as when a piece of a song is made again in its own sound. Each file has the bytes of a run of its own.
+The files are written once every track's latents are made.
+
 | option | what it does |
 |---|---|
 | `--request R.json...` | one or more requests |
@@ -2330,7 +2336,7 @@ so the two compare file by file.
 | `--noise-only` | write that noise and stop |
 | `--cover-steps N` | cover mode's switch: from step N on, the context `context_switch.bin` (and the encoder states `enc_switch.bin` where the dump has it) in place of the cover ones, the null pass unchanged (`AditSwitch`) |
 | `--exact` | activations in single precision (default: 8-bit, as acestep.cpp's Q8_0 products quantize them): 30 s turbo result within 40.9 dB of the f32 forward (8-bit and acestep.cpp: 15.8 dB), about 4x slower |
-| `--gpu` | the layers' Q8_0 products on the GPU (`src/media/ace_dit_gpu.ail`: std.gpu's batched float product, matrices mapped from the file, f32 activations); norms, attention and the sampler stay on the CPU. Needs an AIL with Q8_0 in `quant.gemm_k_pipeline` |
+| `--gpu` | a step's passes on the GPU from the latents to the velocity (`src/media/ace_dit_gfull.ail`: matrices mapped from the file, f32 activations); the timestep embeddings (made once a song), the guidance and the sampler stay on the CPU. Where those kernels don't build, the layers' Q8_0 products alone (`ace_dit_gpu.ail`). `AIL_ACE_GPU_SPLIT=1` prints each step's time before, in and after the GPU's work |
 
 A step is 24 layers: AdaLN from the timestep, self-attention (rope, 16 query heads over 8
 key heads, every other layer a window of 128 frames either side), cross-attention to the
