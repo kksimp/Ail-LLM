@@ -2365,8 +2365,16 @@ device runs on the CPU.
 
 Against the CPU path on Mesa's lavapipe (a CPU Vulkan driver, `AIL_GPU=vulkan`), 10 s of a
 song (two segments): every stem within 1.2e-6 (SNR 111-125 dB; a near-silent stem 79 dB at
-7.7e-8). lavapipe takes 33 s a segment on 4 cores (the CPU path 3.9 s); the Mac's speed is
-still to be measured.
+7.7e-8). lavapipe takes 33 s a segment on 4 cores (the CPU path 3.9 s). On an M2 (2026-12-22,
+one run each) a 3 min clip takes 34.8 s with `--gpu` and 77.0 s without, and no 16-bit sample differs by more than one step.
+
+`DM_GPU_TIME=1` prints a line a segment on standard error: the STFT, the waveform input,
+writing the inputs, the run and the device's own time in it (Metal only), reading the outputs and the inverse
+STFT, in microseconds. `DM_GPU_TIME=2` also submits each kind of job on its own and prints the
+device time of each kind and product shape; the split itself costs time, so read shares from it, not the total.
+
+The CPU's products read an `f32` copy of the weights in panels (`dm_panel`, about 250 MB). It is
+built only when the CPU runs the network: without `--gpu`, or for a segment the GPU failed.
 
 ## Dereverberation (`dereverb`)
 
