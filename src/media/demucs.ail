@@ -1001,8 +1001,28 @@ pub fn dm_separate(m Demucs, mix List[List[float]], o DmOpts) List[List[f32]]
                 out[ch][i] = (out[ch][i].to_float() * k).to_f32()
     out
 
-## The segments of the view `mix[off..off + sl]` (zeros outside the mix),
-## cross-faded and added into `out`, whose sample `i` is view sample `i + skip`.
+## A segment of the view `mix[off..off + sl]` (zeros outside the mix) and where it goes: the network reads `mix` from
+## `start`; its samples from `delta / 2` are view samples `so .. so + clen`.
+struct DmSpan
+    so int
+    clen int
+    start int
+    delta int
+
+fn dm_span(so int, off int, sl int) DmSpan
+    clen := DM_SEG.min(sl - so)
+    delta := DM_SEG - clen
+    DmSpan(so: so, clen: clen, start: off + so - delta / 2, delta: delta)
+
+fn dm_window(mix List[List[float]], s DmSpan) List[List[float]]
+    total := mix[0].len()
+    [
+        [(if s.start + i >= 0 and s.start + i < total then ch[s.start + i] else 0.0) for i in 0..DM_SEG]
+        for ch in mix
+    ]
+
+## The segments of the view `mix[off..off + sl]`, cross-faded and added into `out`, whose sample `i` is view sample
+## `i + skip`.
 fn dm_split(
     m Demucs,
     p DmFft,
@@ -1014,36 +1034,99 @@ fn dm_split(
     skip int,
     o DmOpts,
 )
-    seg := DM_SEG
-    stride := ((1.0 - o.overlap) * seg.to_float()).to_int()
-    half := seg / 2
+    stride := ((1.0 - o.overlap) * DM_SEG.to_float()).to_int()
+    half := DM_SEG / 2
     weight := [
-        (if i < half then (i + 1).to_float() else (seg - i).to_float()) / half.to_float()
-        for i in 0..seg
+        (if i < half then (i + 1).to_float() else (DM_SEG - i).to_float()) / half.to_float()
+        for i in 0..DM_SEG
     ]
-    total := mix[0].len()
-    length := out[0].len()
-    mut so := 0
-    while so < sl
-        clen := seg.min(sl - so)
-        delta := seg - clen
-        start := off + so - delta / 2
-        win_mix := [
-            [(if start + i >= 0 and start + i < total then ch[start + i] else 0.0) for i in 0..seg]
-            for ch in mix
-        ]
+    spans := [dm_span(k * stride, off, sl) for k in 0..(sl + stride - 1) / stride]
+    if m.gpu.len() > 0
+        dm_split_gpu(m, p, win, mix, mut out, spans, weight, sl, skip, stride, o)
+        return
+    for s in spans
         t0 := time.mono_ns()
-        y := dm_forward(m, p, win, win_mix)
+        y := dm_forward(m, p, win, dm_window(mix, s))
         if o.verbose
-            io.eprint("segment at {so}: {(time.mono_ns() - t0) / 1000000} ms")
-        lo := (skip - so).max(0)
-        hi := clen.min(length + skip - so)
-        par for i in lo..hi
-            v := so + i
-            sum := dm_wsum(weight, v, sl, stride)
-            for k in 0..8
-                out[k][v - skip] = (out[k][v - skip].to_float() + weight[i] * y[k][delta / 2 + i] / sum).to_f32()
-        so += stride
+            io.eprint("segment at {s.so}: {(time.mono_ns() - t0) / 1000000} ms")
+        dm_fade(mut out, y, s, weight, sl, skip, stride)
+
+## Adds a segment's stems `y` into `out` with their share of the cross-fade.
+fn dm_fade(
+    mut out List[List[f32]],
+    y List[List[float]],
+    s DmSpan,
+    weight List[float],
+    sl int,
+    skip int,
+    stride int,
+)
+    lo := (skip - s.so).max(0)
+    hi := s.clen.min(out[0].len() + skip - s.so)
+    par for i in lo..hi
+        v := s.so + i
+        sum := dm_wsum(weight, v, sl, stride)
+        for k in 0..8
+            out[k][v - skip] = (out[k][v - skip].to_float() + weight[i] * y[k][s.delta / 2 + i] / sum).to_f32()
+
+## The segments on the device, two under way at a time: while one runs, the CPU makes the next one's input and puts it
+## in line, then turns the one before's output into samples. A segment the device fails on runs on the CPU.
+fn dm_split_gpu(
+    m Demucs,
+    p DmFft,
+    win List[float],
+    mix List[List[float]],
+    mut out List[List[f32]],
+    spans List[DmSpan],
+    weight List[float],
+    sl int,
+    skip int,
+    stride int,
+    o DmOpts,
+)
+    g := m.gpu[0]
+    mut before := List[DmgRun]()
+    # The CPU's model, made at the first segment the device fails on.
+    mut cpu := List[Demucs]()
+    for i in 0..spans.len() + 1
+        mut now := List[DmgRun]()
+        if i < spans.len()
+            now = dm_gpu_start(g, i % 2, p, win, dm_window(mix, spans[i]))
+        if i > 0
+            s := spans[i - 1]
+            t0 := time.mono_ns()
+            y := dm_gpu_finish(m, mut cpu, before, p, win, mix, s)
+            if o.verbose
+                io.eprint("segment at {s.so}: {(time.mono_ns() - t0) / 1000000} ms")
+            dm_fade(mut out, y, s, weight, sl, skip, stride)
+        before = now
+
+## The segment started in slot `slot`; none where the device refuses it.
+fn dm_gpu_start(g DmGpu, slot int, p DmFft, win List[float], mix List[List[float]]) List[DmgRun]
+    r := dmg_start(g, slot, p, win, mix) else err
+        io.eprint(err.msg)
+        return []
+    [r]
+
+## The stems of the segment `s` that `r` runs, on the CPU where the device refused or failed it. `cpu` keeps the model
+## with its panels for the next such segment.
+fn dm_gpu_finish(
+    m Demucs,
+    mut cpu List[Demucs],
+    r List[DmgRun],
+    p DmFft,
+    win List[float],
+    mix List[List[float]],
+    s DmSpan,
+) List[List[float]]
+    if r.len() > 0
+        y := dmg_finish(m.gpu[0], r[0], p, win) else err
+            io.eprint("{err.msg}; this segment runs on the CPU")
+            return dm_gpu_finish(m, mut cpu, [], p, win, mix, s)
+        return y
+    if cpu.len() == 0
+        cpu.push(dm_panels(m))
+    dm_forward(cpu[0], p, win, dm_window(mix, s))
 
 ## The cross-fade weights' sum at view sample `v`: those of the segments (every
 ## `stride` samples, the last cut at the view's end `sl`) that cover it, in order.
