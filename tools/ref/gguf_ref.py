@@ -1509,6 +1509,9 @@ def main():
     elif arch == "minimax-01":
         from mm01_ref import Mm01Model
         m = Mm01Model(path)
+    elif arch == "quark":
+        from quark_ref import QuarkModel
+        m = QuarkModel(path)
     elif arch == "limite":
         from limite_ref import LimModel
         m = LimModel(path)
