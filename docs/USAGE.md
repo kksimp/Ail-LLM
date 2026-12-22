@@ -535,8 +535,10 @@ a query, what devices without them use; `none`: as for one token), and the convo
 norms and exponentials once a head (`AIL_LLM_Q35_PRE=0`: every group of rows again). The products load a
 step's numbers after the barrier (`AIL_LLM_Q35_MX=pf`: ahead of it). `tools/media/q35_gpu_sim.sh` checks the
 two Metal kernels without a GPU.
-While loading, the system is asked for the model file's next four layers ahead of the copy to the
-GPU (`AIL_LLM_Q35_AHEAD=N`, 0 for none).
+Four tasks (`AIL_LLM_Q35_COPY=N`) read the weights from the model's file into the GPU's memory.
+`AIL_LLM_Q35_READ=0` copies them from the mapped file instead, the system asked for the next four layers ahead of
+the copy (`AIL_LLM_Q35_AHEAD=N`, 0 for none). A prompt's first pass goes to the GPU in 16 command buffers
+(`AIL_LLM_Q35_SPLIT=N`), so its first layers run while the weights of the next are made ready.
 `AIL_LLM_Q35_SKIP=NAMES` leaves kernels out, by the names `AIL_LLM_Q35_PROF` prints: for timing
 only, the tokens are then wrong. On an M2 a 4B model of this kind decoded 27.8 tokens a second in single
 precision, 25.7 before the overlap, 32.5 to 33.3 in mlx-lm, with the same 256 greedy tokens (2026-12-21).
@@ -545,7 +547,10 @@ prompt, 2026-12-22), again with the same 256 tokens; the prompt took 1.29 s agai
 attention: 35.2 after 198 tokens and 33.7 after 953, where mlx-lm wrote 32.9 and 32.3; the 953-token prompt took
 4.6 s against 3.9 s. With the prompt's kernels above and kksimp/ail#2984's loops, medians
 of three runs on 2026-12-22: 198 tokens 1.08 s (1.21 s before, mlx-lm 1.01 s) and 1043 tokens 4.31 s (5.08 s,
-4.23 s), a pass of 64 tokens after the first 234 to 246 ms (272 to 301 ms).
+4.23 s), a pass of 64 tokens after the first 234 to 246 ms (272 to 301 ms). With the weights read by four tasks and
+the first pass in 16 command buffers (same day, medians of three, the same loops): 198 tokens 0.96 s (mlx-lm 1.02 s),
+1043 tokens 4.04 s (4.27 s), loading 2.5 to 2.6 s (4.2 to 4.6 s before, mlx-lm 2.2 to 2.5 s), peak memory 1.8 to
+2.0 GB (3.1 GB before).
 
 `./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
@@ -3063,6 +3068,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `esrgan-gpu` | `esrgan --gpu` |
 | `esrgan-stored` | `esrgan --stored` |
 | `fa-serve-gpu` | `fa-serve --gpu` |
+| `q35-greedy` | `--gpu-token q35` answers a greedy request (`--temp 0`, the default) in `--chat` and `serve`. Earlier builds answer token 0 (`!!!!`) every time; sampled requests (`--temp` above 0) and `ail-llm q35` were right |
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `whisper-gpu` | `whisper --gpu`: the audio encoder and decoder on the GPU |
 
