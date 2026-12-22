@@ -1,0 +1,560 @@
+## The `qwen3-enc` stacks (enc.ail: the song's text, lyric and timbre encoders and its detokenizer) on the GPU, whole
+## (`ace-synth --device MTL0`, `ace-front --device MTL0`): the tokens go up once, every layer runs there and the last norm's
+## output comes back. The Q8_0 matrices are the file's own pages on Metal, multiplied in single precision by std.gpu's batched
+## product; norms, rotation and SwiGLU are std.gpu.dit's; the attention over one whole text is std.gpu's flash attention on
+## Metal (keys and values in half precision) and `encg_attn` elsewhere and for many short texts (the detokenizer's groups of
+## five). The numbers are the GPU's, not the CPU's bits.
+##
+## `AIL_ACE_ENC_GPU`: `off` keeps the encoders on the CPU; `x` makes the products with half-precision fragments (`gemm_x`, the
+## music DiT's), `plain` the attention with `encg_attn`, `prof` prints each stack's time.
+use std.env
+use std.gpu
+use std.gpu.dit
+use std.gpu.quant
+use std.io
+use std.time
+
+## Tokens a tile of the products.
+ENCG_BT := 32
+
+## The device and the kernels, shared by the stacks.
+pub struct EncGpu
+    dev gpu.Device
+    dk dit.DitKernels
+    mm gpu.Pipeline
+    mx quant.GemmX
+    mxp gpu.Pipeline?
+    attn gpu.Pipeline
+    fm quant.FlashMx
+    fl gpu.Pipeline?
+    prof bool
+
+## A stack's buffers for `n` tokens.
+struct EncGBufs
+    x gpu.Buffer
+    h gpu.Buffer
+    qkv gpu.Buffer
+    q gpu.Buffer
+    k gpu.Buffer
+    kh gpu.Buffer
+    vh gpu.Buffer
+    att gpu.Buffer
+    gu gpu.Buffer
+    f gpu.Buffer
+    y gpu.Buffer
+    cs gpu.Buffer
+    sn gpu.Buffer
+    one gpu.Buffer
+    zero gpu.Buffer
+
+fn encg_err(e gpu.GpuError) Fail
+    Fail(msg: e.why)
+
+fn encg_knob(word str) bool
+    (env.get("AIL_ACE_ENC_GPU") else "").split(" ").contains(word)
+
+## Whether the encoders may run on the GPU.
+pub fn enc_gpu_on() bool
+    not encg_knob("off")
+
+pub fn enc_gpu_open() EncGpu ! Fail
+    dev := gpu.open() else e
+        return encg_err(e)
+    if not dev.msl()
+        return Fail(msg: "{dev.name()} does not run std.gpu's MSL kernels")
+    encg_build(dev) else e
+        return encg_err(e)
+
+fn encg_build(dev gpu.Device) EncGpu ! gpu.GpuError
+    metal := not dev.spirv()
+    mx := quant.gemm_x_parse("64 64 32 hmma nopf q8")
+    fm := quant.flash_mx_of("16 1 8 kf qt win")
+    mut mxp := List[gpu.Pipeline]()
+    if metal and encg_knob("x")
+        mxp.push(quant.gemm_x_pipeline(dev, mx)?)
+    mut fl := List[gpu.Pipeline]()
+    if metal and quant.flash_mx_on() and not encg_knob("plain")
+        fl.push(quant.attn_flash_mx_pipeline(dev, 128, fm)?)
+    EncGpu(
+        dev: dev,
+        dk: dit.open(dev)?,
+        mm: quant.gemm_k_pipeline(dev, 8, ENCG_BT, false)?,
+        mx: mx,
+        mxp: mxp.get(0),
+        attn: dev.pipeline(ENCG_MSL, "encg_attn")?,
+        fm: fm,
+        fl: fl.get(0),
+        prof: encg_knob("prof"),
+    )
+
+## What runs where, for a progress line.
+pub fn EncGpu.about(self) str
+    p := if self.mxp == none then "single-precision" else "half-precision"
+    a := if self.fl == none then "plain" else "flash"
+    "{self.dev.name()}, {p} products, {a} attention"
+
+fn encg_bits(x float) int
+    mut l := List[u8]()
+    l.push_f32_le(x)
+    bytes.from_list(l).i32_le(0)
+
+## The buffers made in a run, given back at its end.
+struct EncGPool
+    dev gpu.Device
+    all List[gpu.Buffer]
+
+fn EncGPool.buf(mut self, n int) gpu.Buffer ! Fail
+    b := self.dev.buffer(4 * n.max(2)) else e
+        return encg_err(e)
+    self.all.push(b)
+    b
+
+fn EncGPool.vec(mut self, xs List[float]) gpu.Buffer ! Fail
+    b := self.buf(xs.len())?
+    b.write_f32(xs)
+    b
+
+fn EncGPool.map(mut self, d bytes, q QLin) gpu.Buffer ! Fail
+    b := self.dev.map_range(d, q.woff, q.rows * q.cols / 32 * 34) else e
+        return encg_err(e)
+    self.all.push(b)
+    b
+
+## The tokens a text has where every text has as many and they follow each other; 0 for one text. None otherwise.
+fn encg_group(st List[int], en List[int]) int?
+    n := st.len()
+    if n == 0
+        return none
+    g := en[0]
+    if g < 1 or n % g != 0
+        return none
+    for t in 0..n
+        a := t / g * g
+        if st[t] != a or en[t] != a + g
+            return none
+    if g == n then 0 else g
+
+## Whether `m`'s matrices are ones the products take.
+fn encg_fits(m EncModel) bool
+    m.arch == "qwen3-enc" and m.hd % 4 == 0 and m.hd <= 256 and m.layers.all(
+        |l| [
+            l.q,
+            l.k,
+            l.v,
+            l.o,
+            l.gate,
+            l.up,
+            l.down,
+        ].all(|q| q.fmt == FMT_Q8_0 and q.cols % 256 == 0 and q.bias.is_empty()),
+    )
+
+## `enc_run(m, xs, st, en)` on the device.
+fn enc_gpu_run(
+    g EncGpu,
+    m EncModel,
+    xs List[List[float]],
+    st List[int],
+    en List[int],
+) List[List[float]] ! Fail
+    grp := encg_group(st, en) else return Fail(msg: "texts of different lengths")
+    if not encg_fits(m)
+        return Fail(msg: "a stack whose matrices are not Q8_0 with whole blocks of 256")
+    mut pool := EncGPool(dev: g.dev, all: [])
+    r := encg_pass(g, m, xs, grp, mut pool) else e
+        for b in pool.all
+            b.release()
+        return e
+    for b in pool.all
+        b.release()
+    r
+
+fn encg_pass(
+    g EncGpu,
+    m EncModel,
+    xs List[List[float]],
+    grp int,
+    mut pool EncGPool,
+) List[List[float]] ! Fail
+    t0 := time.mono_ns()
+    n := xs.len()
+    dim := m.dim
+    hd := m.hd
+    kw := m.n_kv * hd
+    nhw := m.n_heads * hd
+    qw := nhw + 2 * kw
+    ffn := m.layers[0].up.rows
+    span := if grp == 0 then n else grp
+    # A row of the tables a token: its position in its text.
+    inv := m.layers[0].inv
+    cs := [[(p.to_float() * f).cos() for f in inv] for p in 0..span]
+    sn := [[(p.to_float() * f).sin() for f in inv] for p in 0..span]
+    b := EncGBufs(
+        x: pool.vec(xs.flatten())?,
+        h: pool.buf(n * dim)?,
+        qkv: pool.buf(n * qw)?,
+        q: pool.buf(n * nhw)?,
+        k: pool.buf(n * kw)?,
+        kh: pool.buf(n * kw / 2)?,
+        vh: pool.buf(n * kw / 2)?,
+        att: pool.buf(n * nhw)?,
+        gu: pool.buf(n * 2 * ffn)?,
+        f: pool.buf(n * ffn)?,
+        y: pool.buf(n * dim)?,
+        cs: pool.vec([cs[t % span] for t in 0..n].flatten())?,
+        sn: pool.vec([sn[t % span] for t in 0..n].flatten())?,
+        one: pool.vec([1.0 for _i in 0..dim])?,
+        zero: pool.vec([0.0 for _i in 0..dim])?,
+    )
+    mut chunks := List[List[gpu.Job]]()
+    for l in m.layers
+        mut js := List[gpu.Job]()
+        js.push(g.dk.rms_mod(b.x, pool.vec(l.na)?, b.zero, b.h, dim, m.eps, 0, 0, n, []))
+        mut at := 0
+        for q in [l.q, l.k, l.v]
+            js.push(g.product(pool.map(m.d, q)?, q, b.h, b.zero, b.qkv, n, qw, at))
+            at += q.rows
+        js.push(g.dk.norm_rope_h(
+            b.qkv,
+            pool.vec(l.qn)?,
+            b.cs,
+            b.sn,
+            b.q,
+            qw,
+            0,
+            m.n_heads,
+            hd,
+            m.eps,
+            0,
+            n,
+            [],
+        ))
+        js.push(g.dk.norm_rope_h(
+            b.qkv,
+            pool.vec(l.kn)?,
+            b.cs,
+            b.sn,
+            b.k,
+            qw,
+            nhw,
+            m.n_kv,
+            hd,
+            m.eps,
+            0,
+            n,
+            [],
+        ))
+        win := if l.swa and m.swa > 0 then m.swa / 2 else 0
+        js.extend(g.attention(m, b, n, grp, win))
+        js.push(g.product(pool.map(m.d, l.o)?, l.o, b.att, b.zero, b.y, n, dim, 0))
+        js.push(g.dk.add_gated(b.x, b.y, b.one, dim, 0, n, []))
+        js.push(g.dk.rms_mod(b.x, pool.vec(l.nf)?, b.zero, b.h, dim, m.eps, 0, 0, n, []))
+        js.push(g.product(pool.map(m.d, l.gate)?, l.gate, b.h, b.zero, b.gu, n, 2 * ffn, 0))
+        js.push(g.product(pool.map(m.d, l.up)?, l.up, b.h, b.zero, b.gu, n, 2 * ffn, ffn))
+        js.push(g.dk.swiglu(b.gu, b.f, 2 * ffn, 0, ffn, ffn, 0, n))
+        js.push(g.product(pool.map(m.d, l.down)?, l.down, b.f, b.zero, b.y, n, dim, 0))
+        js.push(g.dk.add_gated(b.x, b.y, b.one, dim, 0, n, []))
+        chunks.push(js)
+    mut out := b.x
+    if not m.out_norm.is_empty()
+        chunks.push([g.dk.rms_mod(
+            b.x,
+            pool.vec(m.out_norm)?,
+            b.zero,
+            b.h,
+            dim,
+            m.eps,
+            0,
+            0,
+            n,
+            [],
+        )])
+        out = b.h
+    t1 := time.mono_ns()
+    g.dev.run_chunks(chunks) else e
+        return encg_err(e)
+    t2 := time.mono_ns()
+    flat := out.read_f32(n * dim)
+    # A number that is none spreads to its token's whole row.
+    for t in 0..n
+        if flat[t * dim].is_nan() or flat[t * dim].is_infinite()
+            return Fail(msg: "the device's output is not numbers")
+    r := [flat[t * dim..(t + 1) * dim] for t in 0..n]
+    if g.prof
+        io.eprint("[Encode-GPU] {m.layers.len()} layers of {dim}, {n} tokens: ready in {(t1 - t0) / 1000000} ms, run {(t2 - t1) / 1000000} ms, back {time.since_ms(t2)} ms")
+    r
+
+## `out[t * os + at + r]` = row `r` of `q` (its weights in `w`) by token `t` of `x`.
+fn EncGpu.product(
+    self,
+    w gpu.Buffer,
+    q QLin,
+    x gpu.Buffer,
+    none_ gpu.Buffer,
+    out gpu.Buffer,
+    n int,
+    os int,
+    at int,
+) gpu.Job
+    if p := self.mxp
+        return quant.gemm_x_job_q8(
+            p,
+            self.mx,
+            w,
+            x,
+            none_,
+            out,
+            q.rows,
+            q.cols,
+            n,
+            false,
+            os,
+            at,
+            [],
+        )
+    quant.gemm_k_job(self.mm, w, x, none_, out, q.rows, q.cols, n, false, ENCG_BT, os, at, [])
+
+## Attention of `n` tokens in texts of `grp` (0: one text), `win` positions to each side (0: all), causal where `m` is.
+fn EncGpu.attention(self, m EncModel, b EncGBufs, n int, grp int, win int) List[gpu.Job]
+    hd := m.hd
+    kw := m.n_kv * hd
+    nhw := m.n_heads * hd
+    qw := nhw + 2 * kw
+    rep := m.n_heads / m.n_kv
+    scale := encg_bits(m.att_scale)
+    if p := self.fl
+        if grp == 0 and hd == 128
+            pos0 := if m.causal then 0 else n - 1
+            return [
+                self.dk.half(b.k, b.kh, kw, 0, kw, n),
+                self.dk.half(b.qkv, b.vh, qw, nhw + kw, kw, n),
+                gpu.Job(
+                    p: p,
+                    bufs: [b.q, b.kh, b.vh, b.att, b.zero],
+                    consts: [pos0, n, m.n_kv, rep, scale, nhw, 1, n, win],
+                    n: quant.attn_flash_mx_tgs(self.fm, n, m.n_kv, rep, 1) * 32 * self.fm.nsg,
+                    tg: 32 * self.fm.nsg,
+                ),
+            ]
+    [gpu.Job(
+        p: self.attn,
+        bufs: [b.q, b.k, b.qkv, b.att],
+        consts: [n, m.n_kv, rep, hd, scale, win, grp, if m.causal then 1 else 0, qw, nhw + kw],
+        n: n * m.n_heads * 32,
+        tg: 32,
+    )]
+
+ENCG_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // A query head of a token, a threadgroup of 32: q and k in rows of all heads, values in rows of vs numbers from column vc.
+    // The token sees its text (tokens g * (t / g) .. + g; g 0: all n), at most win to each side (win 0: no limit), and with
+    // causal none after it. Blocks of 32 keys: a thread a key for the scores, then a thread four numbers of the head for the
+    // sums, which are rescaled when the largest score so far grows.
+    kernel void encg_attn(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &n [[buffer(4)]], constant int &nkv [[buffer(5)]], constant int &rep [[buffer(6)]],
+        constant int &hd [[buffer(7)]], constant int &scb [[buffer(8)]], constant int &win [[buffer(9)]], constant int &grp [[buffer(10)]],
+        constant int &causal [[buffer(11)]], constant int &vs [[buffer(12)]], constant int &vc [[buffer(13)]],
+        uint l [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
+        threadgroup float qv[256];
+        threadgroup float sc[32];
+        int nh = nkv * rep;
+        int t = int(gid) / nh;
+        int h = int(gid) % nh;
+        int kh = h / rep;
+        device const float *qp = q + long(t) * long(nh * hd) + long(h * hd);
+        for (int i = int(l); i < hd; i += 32) qv[i] = qp[i];
+        int lo = 0;
+        int hi = n;
+        if (grp > 0) \{ lo = t / grp * grp; hi = lo + grp; }
+        if (win > 0) \{ lo = max(lo, t - win); hi = min(hi, t + win + 1); }
+        if (causal != 0) hi = min(hi, t + 1);
+        float scale = as_type<float>(scb);
+        float m = -3.0e38f;
+        float sum = 0.0f;
+        float acc[8];
+        for (int j = 0; j < 8; j++) acc[j] = 0.0f;
+        for (int b = lo; b < hi; b += 32) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int p = b + int(l);
+            if (p < hi) \{
+                device const float *kp = k + long(p) * long(nkv * hd) + long(kh * hd);
+                float d = 0.0f;
+                for (int i = 0; i < hd; i++) d += qv[i] * kp[i];
+                sc[l] = d * scale;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int nb = min(32, hi - b);
+            float nm = m;
+            for (int j = 0; j < nb; j++) nm = max(nm, sc[j]);
+            float a = exp(m - nm);
+            float e[32];
+            float bs = 0.0f;
+            for (int j = 0; j < nb; j++) \{
+                e[j] = exp(sc[j] - nm);
+                bs += e[j];
+            }
+            sum = sum * a + bs;
+            for (int j = 0; j < 8; j++) \{
+                int f = int(l) + 32 * j;
+                if (f < hd) \{
+                    float o = acc[j] * a;
+                    for (int u = 0; u < nb; u++) o += e[u] * v[long(b + u) * long(vs) + long(vc + kh * hd + f)];
+                    acc[j] = o;
+                }
+            }
+            m = nm;
+        }
+        device float *op = out + long(t) * long(nh * hd) + long(h * hd);
+        for (int j = 0; j < 8; j++) \{
+            int f = int(l) + 32 * j;
+            if (f < hd) op[f] = acc[j] / sum;
+        }
+    }
+"""
+
+@test fn encg_groups_of_texts()
+    assert(encg_group([0, 0, 0], [3, 3, 3]) == 0)
+    assert(encg_group([0, 0, 2, 2], [2, 2, 4, 4]) == 2)
+    assert(encg_group([0, 0, 2], [2, 2, 3]) == none)
+    assert(encg_group([], []) == none)
+
+## A small stack of made-up Q8_0 weights: `dim` 256, two query heads of 128 to one key head, two layers.
+fn encg_small(causal bool, window int) EncModel
+    mut b := List[u8]()
+    mut seed := 7
+    dim := 256
+    hd := 128
+    lin := |rows int, cols int| QLin(
+        woff: 0,
+        soff: 0,
+        boff: 0,
+        rows: rows,
+        cols: cols,
+        bits: 8,
+        group: 32,
+        bias: [],
+        accel: false,
+        act8: false,
+        act16: 0,
+        tasks: 0,
+        fmt: FMT_Q8_0,
+        aux: [],
+    )
+    mut layers := List[EncLayer]()
+    for i in 0..2
+        mut qs := [
+            lin(2 * hd, dim),
+            lin(hd, dim),
+            lin(hd, dim),
+            lin(dim, 2 * hd),
+            lin(512, dim),
+            lin(512, dim),
+            lin(dim, 512),
+        ]
+        for k in 0..qs.len()
+            qs[k].woff = b.len()
+            for j in 0..qs[k].rows * qs[k].cols / 32
+                # A half-precision scale of about 0.0005, then 32 weights.
+                b.push((j % 200).to_u8())
+                b.push(16.to_u8())
+                for _p in 0..32
+                    seed = (seed * 1103515245 + 12345) % 2147483648
+                    b.push((seed / 65536 % 256).to_u8())
+            while b.len() % 16 != 0
+                b.push(0.to_u8())
+        norm := |n int, a float| [a + (j % 7).to_float() * 0.05 for j in 0..n]
+        layers.push(EncLayer(
+            q: qs[0],
+            k: qs[1],
+            v: qs[2],
+            o: qs[3],
+            up: qs[4],
+            gate: qs[5],
+            down: qs[6],
+            gated: true,
+            fused: false,
+            na: norm(dim, 0.9),
+            nab: [],
+            na2: [],
+            na2b: [],
+            nf: norm(dim, 1.1),
+            nfb: [],
+            qn: norm(hd, 1.0),
+            qnb: [],
+            kn: norm(hd, 0.8),
+            knb: [],
+            post_a: [],
+            post_f: [],
+            rel: [],
+            swa: window > 0 and i == 0,
+            inv: inv_freqs(1000000.0, hd),
+        ))
+    EncModel(
+        arch: "qwen3-enc",
+        d: bytes.from_list(b),
+        bf: f16_table(),
+        dim: dim,
+        n_heads: 2,
+        n_kv: 1,
+        hd: hd,
+        eps: 0.000001,
+        rms: true,
+        style: ENC_PRE,
+        act: EACT_SILU,
+        embed: lin(dim, dim),
+        emb_scale: 1.0,
+        type_row: [],
+        pos: [],
+        embd_norm: [],
+        embd_norm_b: [],
+        out_norm: [1.0 + (j % 5).to_float() * 0.1 for j in 0..dim],
+        out_norm_b: [],
+        layers: layers,
+        alibi: 0.0,
+        att_scale: 1.0 / hd.to_float().sqrt(),
+        n_bkts: 0,
+        swa: 2 * window,
+        pooling: POOL_NONE,
+        dense: [],
+        eos: [],
+        causal: causal,
+    )
+
+## The GPU's stack within `db` of the CPU's over `n` tokens in texts of `grp` (0: one text).
+fn encg_same(m EncModel, g EncGpu, n int, grp int, db float) bool
+    xs := [
+        [((t * 31 + c * 17 + t * c % 13) % 41).to_float() * 0.05 - 1.0 for c in 0..m.dim]
+        for t in 0..n
+    ]
+    size := if grp == 0 then n else grp
+    st := [t / size * size for t in 0..n]
+    en := [s + size for s in st]
+    want := enc_run(m, xs, st, en)
+    got := enc_gpu_run(g, m, xs, st, en) else err
+        io.eprint("encg_same: {err.msg}")
+        return false
+    mut s := 0.0
+    mut e := 0.0
+    for t in 0..n
+        for c in 0..m.dim
+            s += want[t][c] * want[t][c]
+            e += (got[t][c] - want[t][c]) * (got[t][c] - want[t][c])
+    snr := 10.0 * (s / e.max(1.0e-300)).log10()
+    if (env.get("ENCG_SHOW") else "") != ""
+        io.eprint("encg_same: {n} tokens, groups {grp}, causal {m.causal}, window {m.swa / 2}: {snr:.1} dB")
+    snr > db
+
+# The whole stack on the device where there is one: Metal, or lavapipe where it runs SIMD-group kernels (AIL_GPU_VK_SPLIT=1).
+@test fn encg_stack_matches_the_cpu()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    g := encg_build(dev) else return
+    # Keys, values and queries of the flash attention are in half precision.
+    db := if g.fl == none and g.mxp == none then 90.0 else 50.0
+    assert(encg_same(encg_small(true, 0), g, 70, 0, db), "causal")
+    assert(encg_same(encg_small(false, 20), g, 70, 0, db), "a window")
+    assert(encg_same(encg_small(false, 0), g, 35, 5, db), "groups of five")
