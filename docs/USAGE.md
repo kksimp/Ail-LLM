@@ -2542,8 +2542,7 @@ Convolutions with 16 output channels or more (all but the last one) run on AIL's
 product `mm32_panels_at` (`src/media/seedvc_vocn.ail`). Their weights are packed at load in panels
 of 16 rows. A product reads an output token's taps straight from the activation: in place at
 dilation 1, and from one copy of the rows in phase order at a larger dilation, so no taps are
-gathered. `SV_SWAP` and `SV_SWAP24` no longer do anything, and `SV_PROF=2` does not time these
-convolutions. On Eva's PC (Ryzen 9 5900X, WSL2, 2026-12-20,
+gathered. `SV_PROF=2` does not time these convolutions. On Eva's PC (Ryzen 9 5900X, WSL2, 2026-12-20,
 10 s clip, both builds with a 2,048 MB heap goal, branch 40c9b5c, 94.0 dB against PyTorch):
 
 | vocoder, 10 s clip | ail-llm | before (main 98abbd1) | PyTorch AVX2 |
