@@ -156,7 +156,7 @@ settings of the other engine.
 | song of 180 s, draft | **63.2** | acestep.cpp 168.0 |
 | song of 30 s, final (SFT model, 50 steps) | **56.3 to 57.3** | acestep.cpp 83.7 to 85.8 |
 | song of 180 s, final | **334.2** (one run) | acestep.cpp 461.7 (one run) |
-| split 180 s into stems (`demucs`) | 9.8 to 10.5 | demucs-mlx 10.6 |
+| split 180 s into stems (`demucs`) | **10.0 to 10.4** (5 runs) | demucs-mlx 10.9 to 11.4 (3 runs) |
 | transcribe a 10.4 s clip, word times (`whisper`) | **2.8 to 3.9** | mlx-whisper 8.2 to 8.3 |
 | transcribe a 90 s song, with fallback | 26.5 to 26.8 | mlx-whisper 26.5 to 29.2 |
 | transcribe a 90 s song, `--no-fallback` | **13.9** | mlx-whisper 18.2 |
@@ -175,7 +175,8 @@ Peak memory of the same runs:
 | align 180 s of speech | **0.67 GB** | PyTorch 1.36 GB |
 | voice converter's vocoder | **0.88 GB** | PyTorch 2.8 GB |
 
-A draft song's peak is 1.7 GB. In a final song most of the lead is in loading and in turning the result into
+demucs-mlx pushed this 8 GB Mac into swap in every run, which may cost it time; with more memory the two may be
+closer. A draft song's peak is 1.7 GB. In a final song most of the lead is in loading and in turning the result into
 sound; the music model itself is 7 to 8% faster. The outputs are the other engine's where they can be compared: the same
 words and word times from the aligner (one word with a score of 0.0 aside), and the transcripts
 and stems of ail-llm's own CPU path (stems within one 16-bit step).
