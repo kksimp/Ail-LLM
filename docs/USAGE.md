@@ -1735,7 +1735,9 @@ the mel frames to the encoder's output, one command buffer a block, and the deco
 the CPU. The products read the file's half-precision weights where they lie (on Metal the file's
 own pages, no copy). Where a device cannot run those kernels (a Vulkan device without SIMD
 groups of 32 or 64 lanes), or with `AIL_LLM_WHISPER_GPU_W=f32`, the weights are widened to
-single precision at load, twice their size in the file (2.5 GB for 32 layers of 1,280). Sums are
+single precision at load, twice their size in the file (2.5 GB for 32 layers of 1,280).
+`AIL_LLM_WHISPER_GPU_W=half` reads them where they lie and also rounds the activations a product
+reads to half precision. Sums are
 single precision in the GPU's order, so the numbers are not the CPU encoder's bits. A window the
 GPU fails runs on the CPU, with a line on standard error. `AIL_LLM_WHISPER_GPU_CHECK=1` also
 runs the CPU encoder on every window and prints how far apart they are. Metal takes its flash
