@@ -2504,10 +2504,9 @@ shapes for testing where the real ones are not at hand.
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
 a reference's raw `f32` dumps. Attention (diffusion transformer and content encoder) runs
 AIL's `attend_f32`: single-precision keys and values in one pass, as fast as half precision.
-`SV_ATT=f16` runs it with half-precision keys and values (AIL's `attend_f16`; 30 steps 91 dB,
-content 67-72 dB); `SV_ATT=f32` keeps whole score rows (the old path, slower). The default
-path turns queries and keys as it gathers them (no turned copies; rotary turns plus attention
-79 to 69 ms a layer at 1,722 tokens). `SV_PROF=1` times the vocoder's parts, the estimator's parts each step and the pitch tracker's
+`SV_ATT=f16` runs the diffusion transformer's with half-precision keys and values (AIL's
+`attend_f16`; 30 steps 91 dB). Queries are turned straight into the order attention reads them
+in, keys straight into their blocks. `SV_PROF=1` times the vocoder's parts, the estimator's parts each step and the pitch tracker's
 levels;
 `seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
 
@@ -2525,6 +2524,13 @@ network's two input products share one pack of the tokens. The file's own pages 
 after packing. On a Ryzen 9 5900X (WSL2, 12 threads, 2026-12-20, separate packs) 30 steps
 took 65.2-65.7 s, PyTorch 69.0 s; the first velocity was at 120 dB and the mels at 125 dB
 against PyTorch's.
+
+The content encoder takes all its clips (the source's windows and the reference) through a
+block together, in the same three rounds of chunk tasks, with each block's weights packed in
+panels once, just before it runs, and let go after. The pitch tracker keeps an image as strips
+of whole rows (`src/media/seedvc_img.ail`): a task gathers a strip's 3x3 taps column by column,
+so neighbouring pixels share them, and multiplies, adds the bias, applies ReLU and adds the
+residual before it hands the strip back; no step joins the image.
 
 The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
 Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
