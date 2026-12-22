@@ -209,8 +209,8 @@ stacked MLX matrix stays in its mapped parts and runs a product a part. On an M2
 2 to 4% slower decoding. `AIL_LLM_GPU_MAP=0` copies every matrix as before. A GGUF file's prompt goes through the same batched pass, over the K-quant
 blocks (std.gpu.55). A GGUF file in llama.cpp's rotation order (Llama and its kin) runs too:
 its q and k rows are copied in Hugging Face's order at upload (the rest maps as it is).
-A GGUF file whose matrices are all Q4_K or Q6_K (a Q4_K_M file) runs in these two forms as
-well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
+A GGUF file in the K-quants, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, F16, BF16 or F32 runs in these
+two forms as well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
 compares the logits with the CPU exact path's.
 
 The dense families run there through std.gpu.token's model options (AIL's std.gpu.62;
@@ -221,8 +221,9 @@ partial rotation (the q and k rows put so the rotated pairs are the device's, th
 at frequency 0), layers without positions (a table of zeros) and a rotation magnitude on every
 feature (joined to the attention's scale). A file whose graph needs more says why and stays on
 the CPU. A residual scale and layers without a norm before the attention or the MLP run through
-AIL's std.gpu.63, LayerNorm (with biases), parallel blocks and plain MLPs (GELU, ReLU squared)
-through std.gpu.64, ALiBi through std.gpu.65. Learned positions are added to the embedding row
+AIL's std.gpu.63, LayerNorm (with biases), parallel blocks and plain MLPs (both forms of GELU,
+ReLU, ReLU squared, SiLU) through std.gpu.64, ALiBi through std.gpu.65, and a mixture's experts
+through `TokenLayer.moe`. Learned positions are added to the embedding row
 before it goes to the device.
 `AIL_LLM_TOKEN_CPU=1` with such a file runs the device's plan on the CPU in double precision
 (the rows in the device's order, its tables, scale and window, the caches in half precision):
