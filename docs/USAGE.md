@@ -1208,7 +1208,11 @@ tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (
 CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```
 
-The file is mapped, and its pages come in as the first prompt touches them. On Linux, a file on a
+The file is mapped, and its pages come in as the first prompt touches them. On Linux and Windows a file
+that is not in memory yet is also read from start to end, by a task beside the load and the prompt, up to
+three quarters of the free memory (Windows: 80% of the memory), so a first prompt waits less for the disk
+(issue 347): not with a GPU option, nor on macOS, where the system reads the whole file when asked.
+`AIL_LLM_AHEAD=0` never does it, `1` always; `AIL_LLM_AHEAD_LOG=1` prints how long it took. On Linux, a file on a
 network or host-shared mount (9P, which includes a Windows drive such as `/mnt/e` under WSL2, NFS, SMB,
 sshfs, rclone) is read into memory at load instead, with a line on stderr saying so: there each page
 of a mapping is a round trip of its own and is not kept between runs, which made prompts 2 to 3
@@ -2863,6 +2867,11 @@ Viterbi pass kept in singles with its tie order), the letter spans (`merge_token
 for each word its first letter's start, its last letter's end and the mean probability of
 its letters, rounded to 3 places as Python rounds. Lyric Studio runs it for `studio words`.
 
+A window is cut to the song (`0` to `total`). Nothing is placed (`{"placed": []}`) in one under 0.3 s, with no
+letters, with a letter outside A-Z and `'`, or with fewer frames (one every 20 ms) than its letters need. A line that
+is not a request, a window over 120 s and a window the model fails are answered with an `"error"` beside the empty
+`placed`, and the next line is read as usual.
+
 Checked against torchaudio on the engine's test take (195 s, 62 line windows, 752 words;
 `tools/w2v/ref.py` writes the reference, then `fa-serve MODEL VOCALS --check REF.jsonl`
 compares): every start and end the same, 749 of the 752 ctc values the same and 3 off by
@@ -2888,8 +2897,8 @@ and a sung carol (265 of 265), and ctc values stay within the reference's 0.001 
 Tiles are 48 tokens by 256 outputs (best on the PC; level with 96 on the cloud) (`AIL_W2V_PT`, `AIL_W2V_PO`). Loading
 packs a few weights at a time and gives their file pages back (`fs.drop`), so they are in memory once, and
 the first convolution makes its blocks again for each pass of its group norm instead of keeping the whole
-output. Peak on 4 cloud cores: 0.91 GB on the carol (windows of up to 21 s), 0.72 GB on the speech (8 s).
-The collector runs at half the live bytes; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` in the environment replace that. The convolutions with 16k output channels and few
+output. Peak on 4 cloud cores: 0.96 GB on the carol (windows of up to 21 s), 0.71 GB on the speech (8 s).
+The collector runs at half the live bytes, with 128 MB or more between two runs; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` in the environment replace that. The convolutions with 16k output channels and few
 taps a step (convs 1-6) run on the same register tiles inside `std.audio.conv`. `AIL_W2V_PANELS=0` keeps `scores32_f32`.
 Cloud, 4 cores: speech 22.7 -> 21.1 s, carol 17.7 -> 15.5 s. `--check` also prints the
 largest ctc difference.
@@ -2902,7 +2911,8 @@ the SIMD-group kernels of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gp
 half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
 device, with `AIL_W2V_GPU=plain`, or where those kernels do not compile, `std.gpu`'s plain ones run with the
 file's own singles. The CPU's panels are not made. A window the GPU fails runs on the CPU, with a line on
-standard error. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
+standard error, and so do all after it: the GPU is not asked again, and the CPU's model is loaded once.
+`AIL_W2V_GPU=fail3` fails the third window to test that. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
 window's time goes. `AIL_W2V_GPU=pf` issues a step's loads ahead (slower on an M2).
 
 M2, medians of 3, against PyTorch 2.10 on its CPU (before `pf` was turned off, which takes another 6-7% off the alignment):
@@ -3128,6 +3138,7 @@ src/llm/grec.ail       the recurrent layers' convolutions, scans, delta rule and
 src/llm/gemma3n.ail    Gemma 3n: AltUp streams, LAuReL, per-layer inputs, sparsity, shared KV (`gemma3n`)
 src/llm/gemma4.ail     Gemma 4's dense decoders: heads of two widths, per-layer inputs, shared KV (`gemma4`; also Domyn-Edge)
 src/llm/limite.ail     Limite: value embeddings, exclusive self attention, MUDD connections (`limite`)
+src/llm/quark.ail      Quark: value residuals, short convolutions beside the window attention (`quark`)
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
