@@ -183,13 +183,20 @@ and stems of ail-llm's own CPU path (stems within one 16-bit step).
 A whole voice conversion (10 s clip, 30 steps) takes 33.0 to 34.3 s with `--gpu`, against 157 to
 165 s on ail-llm's CPU path. PyTorch has not been timed on it.
 
-**Lyric assistant.** Qwen3.5 4B, MLX 4-bit, `--gpu-token q35`, the same tokens as mlx-lm:
+**Lyric assistant.** Qwen3.5 4B, MLX 4-bit, `--gpu-token q35`, medians of 3, ail-llm and mlx-lm in turn:
 
 | GPU | ail-llm | mlx-lm |
 |---|---|---|
-| decode, tok/s | **35.5** | 32.8 |
-| prompt of 198 tokens | 1.21 to 1.25 s | **1.01 to 1.02 s** |
-| peak memory | **2.7 GB** | 3.6 GB |
+| prompt of 198 tokens | **0.83 s** | 1.01 s |
+| prompt of 1,043 tokens | 4.25 s | 4.24 s |
+| loading and a prompt of 198 tokens | **3.3 s** | 3.4 s |
+| loading and a prompt of 1,043 tokens | 6.7 s | **6.5 s** |
+| decode after 198 tokens, tok/s | **34.7** | 32.9 |
+| decode after 1,043 tokens, tok/s | **33.6** | 32.1 |
+| peak memory footprint | **2.6 GB** | 3.5 to 4.1 GB |
+| peak resident memory | 2.0 to 2.4 GB | **1.7 to 2.0 GB** |
+
+The two write the same 256 tokens after the short prompt. After the long one they agree for 102 tokens, up to a near tie.
 
 Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-voice-models-m2-2026-12-22).
 
@@ -207,7 +214,6 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
   llama.cpp; the exact mode reads it slower.
 - **Memory on the MLX file on the GPU.** More resident memory than mlx-lm: an MLX matrix
   is stored in several parts, which ail-llm copies once into one device buffer.
-- **The lyric assistant's prompt.** 1.21 to 1.25 s for 198 tokens, where mlx-lm takes 1.01 to 1.02 s.
 - **Speech recognition on an NVIDIA card.** Once loaded, a 90 s song takes 10.4 to 11.2 s on an RTX 3070, where
   openai-whisper takes 2.8 s ([Windows](#windows)).
 - **The song planner.** 19.6 s for a Draft plan of 3 min against 17.7 to 17.8 s in acestep.cpp, and 85.1 to
