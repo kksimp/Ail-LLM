@@ -2830,6 +2830,18 @@ numbers on the GPU; the largest difference is 11). Speed on 4 x86-64 cores: 46 s
 52.6 dB against the reference, 109 s for that picture at the reference's 64-pixel tiles; against the CPU path every
 number within 2 of 255 in halves and equal in f32 but for a few 1 apart (48x40 sample, one tile).
 
+## What a build can do (`features`)
+
+`ail-llm features` prints one name a line, for a program that runs whichever `ail-llm` it finds and must know
+before it picks options. A name keeps its meaning. Builds from before this command print nothing on standard output
+and exit with 2, so "the name is not there" is the safe answer for them too.
+
+| name | meaning |
+|---|---|
+| `ace-synth-gpu` | `ace-synth --device MTL0` runs the whole step and the decoder on the GPU and gives its buffers back (#498: a 30 s and a 180 s Draft both peaked at 1.7 GB on an M2). Earlier builds take `--device MTL0` too, but a 30 s Draft peaked at 12 GB |
+| `esrgan-gpu` | `esrgan --gpu` |
+| `esrgan-stored` | `esrgan --stored` |
+
 ## Layout
 
 ```
