@@ -51,6 +51,13 @@ pub struct Q35Dev
     fast bool
     layers List[Q35Layer]
     head Q35Mat
+    ## The embedding table on the device (the head's own when the model ties
+    ## them), for `AIL_LLM_Q35_PIPE`'s steps that pick their row there.
+    emb Q35Mat
+    emb_scale float
+    ## The one-token product's rows a threadgroup and its threads.
+    gper int
+    gtg int
     lnf gpu.Buffer
     inv gpu.Buffer
     x gpu.Buffer
@@ -93,6 +100,13 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
     dev := gpu.open() else err
         return Fail(msg: "--gpu-token q35: {err}")
     fast := dev.msl_simd() and (env.get("AIL_LLM_Q35_GEMV") else "") != "tg"
+    # `AIL_LLM_Q35_GEMV_SHAPE=RPS,NSG,UNROLL`: the one-token product's rows a SIMD group, SIMD groups a threadgroup
+    # and chunks in flight (std.gpu.52's default is 4,2,1; 2,4,1 was 3.5% faster on the M2's 4B decode).
+    mut shape := [2, 4, 1]
+    sh := (env.get("AIL_LLM_Q35_GEMV_SHAPE") else "").split(",")
+    if sh.len() == 3
+        for i in 0..3
+            shape[i] = sh[i].to_int() else shape[i]
     lib := dev.library(Q35_MSL) else err
         return Fail(msg: "--gpu-token q35: kernels: {err}")
     mut ps := Map[str, gpu.Pipeline]()
@@ -107,6 +121,7 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         "q35_swiglu",
         "q35_argmax",
         "q35_add",
+        "q35_embed",
     ]
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "--gpu-token q35: {e}: {err}")
@@ -115,7 +130,7 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
             return Fail(msg: "--gpu-token q35: SIMD kernels: {err}")
         ps["q35_gdn_simd"] = slib.pipeline(dev, "q35_gdn_simd") else err
             return Fail(msg: "--gpu-token q35: q35_gdn_simd: {err}")
-        ps["gemv_u4f"] = quant.gemv_u4f_pipeline(dev) else err
+        ps["gemv_u4f"] = quant.gemv_u4f_pipeline_with(dev, shape[0], shape[1], shape[2]) else err
             return Fail(msg: "--gpu-token q35: gemv_u4f: {err}")
         ps["gemm_u4f"] = quant.gemm_f_pipeline(dev, Q35_BT, false, false) else err
             return Fail(msg: "--gpu-token q35: gemm_u4f: {err}")
@@ -176,12 +191,18 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
     tm := tmax.max(1)
     if (4 * c.dim) % 256 != 0
         return Fail(msg: "--gpu-token q35: a row of {c.dim} numbers is not a multiple of 256 bytes")
+    hm := q35_mat(dev, m, [m.head])?
+    tied := m.embed.woff == m.head.woff and m.embed.rows == m.head.rows
     Q35Dev(
         dev: dev,
         ps: ps,
         fast: fast,
         layers: layers,
-        head: q35_mat(dev, m, [m.head])?,
+        head: hm,
+        emb: if tied then hm else q35_mat(dev, m, [m.embed])?,
+        emb_scale: c.emb_scale,
+        gper: shape[0] * shape[1],
+        gtg: 32 * shape[1],
         lnf: fbuf(dev, m.norm)?,
         inv: fbuf(dev, m.inv_freq)?,
         x: zbuf(dev, tm * c.dim)?,
@@ -274,7 +295,7 @@ fn Q35Dev.prod(
 ) List[gpu.Job]
     groups := a.cols / 64
     if self.fast and nt == 1
-        return [quant.gemv_u4f_job(
+        return [quant.gemv_u4f_job_sized(
             self.ps["gemv_u4f"],
             a.m.w,
             x,
@@ -288,6 +309,8 @@ fn Q35Dev.prod(
             32,
             sfmt,
             has_res,
+            self.gper,
+            self.gtg,
         )]
     if self.fast
         dst := if has_res then self.tmp else out
@@ -339,19 +362,34 @@ fn Q35Dev.rms(self, x gpu.Buffer, w gpu.Buffer, out gpu.Buffer, nt int) gpu.Job
 ## The jobs of `nt` tokens at positions `pos0` on (their embeddings already in
 ## `x`), and the head and argmax of the last.
 fn Q35Dev.jobs(self, pos0 int, nt int, sfmt int) List[gpu.Job]
-    js, _ := self.named_jobs(pos0, nt, sfmt)
+    js, _ := self.named_jobs(pos0, nt, sfmt, 0)
+    js
+
+## One token's jobs whose embedding row the device picks itself: the token in
+## `tok[islot]` (the argmax of the step before), its own argmax to
+## `tok[oslot]`, so a step can be encoded and committed before the one before
+## it is done (`AIL_LLM_Q35_PIPE`).
+fn Q35Dev.tok_jobs(self, pos int, sfmt int, islot int, oslot int) List[gpu.Job]
+    mut js := [gpu.Job(
+        p: self.ps["q35_embed"],
+        bufs: [self.emb.m.w, self.emb.m.sc, self.emb.m.bi, self.tok, self.x],
+        consts: [self.dim / 64, sfmt, fbits(self.emb_scale), islot],
+        n: self.dim,
+    )]
+    jt, _ := self.named_jobs(pos, 1, sfmt, oslot)
+    js.extend(jt)
     js
 
 ## `jobs` and each job's kernel, for `AIL_LLM_Q35_PROF`.
-fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int)(List[gpu.Job], List[str])
+fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int, oslot int)(List[gpu.Job], List[str])
     mut js := List[gpu.Job]()
     mut ns := List[str]()
     conv := 2 * self.nk * self.hk + self.nv * self.hv
     for l in self.layers
         js.push(self.rms(self.x, l.ln1, self.h, nt))
         tag(mut ns, js.len(), "rms")
+        js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
         if l.gdn
-            js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
             tag(mut ns, js.len(), "gdn qkvz")
             js.push(gpu.Job(
                 p: self.ps["q35_conv"],
@@ -361,7 +399,16 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int)(List[gpu.Job], List[str])
             ))
             tag(mut ns, js.len(), "q35_conv")
             gbufs := [self.cv, self.raw, l.v1, l.v2, l.s1, self.o]
-            gconsts := [self.nk, self.nv, self.hk, self.hv, nt, conv, l.mats[0].rows, conv + self.nv * self.hv]
+            gconsts := [
+                self.nk,
+                self.nv,
+                self.hk,
+                self.hv,
+                nt,
+                conv,
+                l.mats[0].rows,
+                conv + self.nv * self.hv,
+            ]
             if self.fast and self.hk % 32 == 0 and self.hk <= 256
                 js.push(gpu.Job(
                     p: self.ps["q35_gdn_simd"],
@@ -390,7 +437,6 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int)(List[gpu.Job], List[str])
             js.extend(self.prod(l.mats[1], self.o2, self.x, self.x, true, sfmt, nt))
             tag(mut ns, js.len(), "gdn out")
         else
-            js.extend(self.prod(l.mats[0], self.h, self.raw, self.raw, false, sfmt, nt))
             tag(mut ns, js.len(), "attn qkv")
             js.push(gpu.Job(
                 p: self.ps["q35_attn_prep"],
@@ -448,7 +494,7 @@ fn Q35Dev.named_jobs(self, pos0 int, nt int, sfmt int)(List[gpu.Job], List[str])
     js.push(gpu.Job(
         p: self.ps["q35_argmax"],
         bufs: [self.logits, self.tok],
-        consts: [self.head.rows],
+        consts: [self.head.rows, oslot],
         n: 1024,
         tg: 1024,
     ))
@@ -469,6 +515,18 @@ pub fn Q35Dev.run(self, m Model, xs List[float], pos int, nt int) int ! Fail
     sfmt := if m.bf[0x3f80] == 1.0 then 1 else 0
     if (env.get("AIL_LLM_Q35_PROF") else "") == "1"
         self.profile(pos, nt, sfmt)?
+    elif (env.get("AIL_LLM_Q35_TIME") else "") == "1"
+        # Where a run's wall time goes on the host: building the jobs, the
+        # command buffer (encode, run, wait) and the token's read.
+        t0 := time.mono_ns()
+        js := self.jobs(pos, nt, sfmt)
+        t1 := time.mono_ns()
+        self.dev.run_all(js) else err
+            return Fail(msg: "--gpu-token q35: {err}")
+        t2 := time.mono_ns()
+        tk := self.tok.read_i32(1)[0]
+        io.eprint("q35 time: {nt} tok at {pos}, {js.len()} jobs: build {(t1 - t0) / 1000} us, run_all {(t2 - t1) / 1000} us, read {(time.mono_ns() - t2) / 1000} us")
+        return tk
     else
         self.dev.run_all(self.jobs(pos, nt, sfmt)) else err
             return Fail(msg: "--gpu-token q35: {err}")
@@ -477,7 +535,7 @@ pub fn Q35Dev.run(self, m Model, xs List[float], pos int, nt int) int ! Fail
 ## `AIL_LLM_Q35_PROF=1`: runs each job alone (its own command buffer and
 ## wait) and prints, on standard error, each kernel's milliseconds in the run.
 fn Q35Dev.profile(self, pos int, nt int, sfmt int) ! Fail
-    js, ns := self.named_jobs(pos, nt, sfmt)
+    js, ns := self.named_jobs(pos, nt, sfmt, 0)
     mut ms := Map[str, int]()
     mut count := Map[str, int]()
     mut order := List[str]()
@@ -527,6 +585,45 @@ pub fn Q35Dev.reset(self)
 pub fn Q35Dev.read_logits(self) List[float]
     self.logits.read_f32(self.head.rows)
 
+## Greedy tokens after `first` (the token the prompt chose, `pos` its
+## position) until `n` or one of `eos`, each step encoded and committed while
+## the one before it runs: the device picks each step's embedding row from the
+## token the step before wrote (`tok_jobs`, two slots), and the host reads a
+## token only to stop. The last step runs one token past the end (the state
+## moves on with it), so the plan takes a new sequence after this.
+pub fn Q35Dev.pipe(self, m Model, first int, pos0 int, n int, eos List[int]) List[int] ! Fail
+    sfmt := if m.bf[0x3f80] == 1.0 then 1 else 0
+    opts := gpu.ENC_SPIN
+    mut out := [first]
+    if n <= 1 or eos.contains(first)
+        return out
+    self.tok.write_i32([first, 0])
+    mut pos := pos0
+    mut slot := 0
+    mut cur := self.submit_tok(pos, sfmt, slot, opts)?
+    while true
+        # The next step goes in before this one's token is known, when one more may be wanted.
+        more := out.len() + 1 < n
+        nxt := if more then self.submit_tok(pos + 1, sfmt, 1 - slot, opts)? else cur
+        self.dev.wait_prepared(cur, opts) else err
+            return Fail(msg: "--gpu-token q35: {err}")
+        t := self.tok.read_i32(2)[1 - slot]
+        out.push(t)
+        if not more or eos.contains(t)
+            if more
+                self.dev.wait_prepared(nxt, opts) else err
+                    return Fail(msg: "--gpu-token q35: {err}")
+            break
+        cur = nxt
+        slot = 1 - slot
+        pos += 1
+    out
+
+## Commits one `tok_jobs` step reading `tok[islot]` and writing the other slot.
+fn Q35Dev.submit_tok(self, pos int, sfmt int, islot int, opts int) gpu.Prepared ! Fail
+    self.dev.submit_chunks([self.tok_jobs(pos, sfmt, islot, 1 - islot)], opts) else err
+        return Fail(msg: "--gpu-token q35: {err}")
+
 ## Greedy generation of `n` tokens after `ids` on the device; the generated
 ## ids and the prompt's and the generation's times.
 pub fn q35_generate(
@@ -543,13 +640,21 @@ pub fn q35_generate(
     t1 := time.now_ms()
     mut out := List[int]()
     mut pos := ids.len()
+    timing := (env.get("AIL_LLM_Q35_TIME") else "") == "1"
+    if (env.get("AIL_LLM_Q35_PIPE") else "1") != "0"
+        out = d.pipe(m, next, pos, n, eos)?
+        return (out, t1 - t0, time.now_ms() - t1)
     while out.len() < n
         out.push(next)
         if eos.contains(next)
             break
         if out.len() == n
             break
-        next = d.step(m, embed_row(m, next), pos)?
+        te := time.mono_ns()
+        x := embed_row(m, next)
+        if timing
+            io.eprint("q35 time: embed {(time.mono_ns() - te) / 1000} us")
+        next = d.step(m, x, pos)?
         pos += 1
     (out, t1 - t0, time.now_ms() - t1)
 
@@ -899,7 +1004,7 @@ Q35_MSL := """
 
     // The first largest of n numbers, one threadgroup of 1024.
     kernel void q35_argmax(device const float *x [[buffer(0)]], device int *out [[buffer(1)]], constant int &n [[buffer(2)]],
-        uint t [[thread_position_in_threadgroup]]) \{
+        constant int &slot [[buffer(3)]], uint t [[thread_position_in_threadgroup]]) \{
         threadgroup float bv[1024];
         threadgroup int bi[1024];
         float best = -INFINITY;
@@ -919,6 +1024,19 @@ Q35_MSL := """
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (t == 0) out[0] = bi[0];
+        if (t == 0) out[slot] = bi[0];
+    }
+
+    // The embedding row of the token in `tok[slot]`: MLX 4-bit (two numbers a byte, the low half first), times `scale`.
+    kernel void q35_embed(device const uchar *w [[buffer(0)]], device const ushort *sc [[buffer(1)]], device const ushort *bi [[buffer(2)]],
+        device const int *tok [[buffer(3)]], device float *x [[buffer(4)]],
+        constant int &groups [[buffer(5)]], constant int &sfmt [[buffer(6)]], constant uint &scale [[buffer(7)]], constant int &slot [[buffer(8)]],
+        uint c [[thread_position_in_grid]]) \{
+        if (int(c) >= groups * 64) return;
+        long row = long(tok[slot]);
+        uint b = uint(w[row * long(groups) * 32 + long(c / 2)]);
+        float q = float((c & 1u) != 0u ? (b >> 4) : (b & 15u));
+        long k = row * long(groups) + long(c / 64);
+        x[c] = (q * q35_bf(sc[k], sfmt) + q35_bf(bi[k], sfmt)) * as_type<float>(scale);
     }
     """

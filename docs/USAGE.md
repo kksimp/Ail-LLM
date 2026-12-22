@@ -497,6 +497,12 @@ else a threadgroup product (`AIL_LLM_Q35_GEMV=tg` forces it). Its numbers are no
 bits; the greedy tokens were the CPU's and mlx-lm's on the checked prompts (lavapipe,
 2026-12-19). The recurrent state cannot go back, so a request reuses the device's positions
 only when it extends the last one.
+In greedy runs the device picks the next token's embedding row itself, so each step is
+committed while the one before it runs (`AIL_LLM_Q35_PIPE=0`: one at a time, as `chat` does).
+`AIL_LLM_Q35_GEMV_SHAPE=RPS,NSG,UNROLL` (default 2,4,1) sets the one-token product's rows a
+SIMD group, SIMD groups a threadgroup and chunks in flight. `AIL_LLM_Q35_TIME=1` prints the
+host's time a step. On an M2 a 4B model of this kind decodes 27.8 tokens a second this way,
+25.7 before, 32.5 to 33.3 in mlx-lm, with the same 256 greedy tokens (2026-12-21).
 
 `./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
