@@ -154,8 +154,8 @@ settings of the other engine.
 |---|---|---|
 | song of 30 s, draft (`ace-synth`, turbo model, 8 steps) | **13.0 to 13.5** | acestep.cpp 37.2 |
 | song of 180 s, draft | **63.2** | acestep.cpp 168.0 |
-| song of 30 s, final (SFT model, 50 steps) | **56.3 to 57.3** | acestep.cpp 83.7 to 85.8 |
-| song of 180 s, final | **334.2** (one run) | acestep.cpp 461.7 (one run) |
+| song of 30 s, final (SFT model, 50 steps) | **55.3 to 56.0** | acestep.cpp 83.7 to 85.8 |
+| song of 180 s, final | **331.1** (one run) | acestep.cpp 461.7 (one run) |
 | split 180 s into stems (`demucs`) | **10.0 to 10.4** (5 runs) | demucs-mlx 10.9 to 11.4 (3 runs) |
 | transcribe a 10.4 s clip, word times (`whisper`) | **2.8 to 3.9** | mlx-whisper 8.2 to 8.3 |
 | transcribe a 90 s song, with fallback | 26.5 to 26.8 | mlx-whisper 26.5 to 29.2 |
@@ -169,7 +169,7 @@ Peak memory of the same runs:
 
 | task | ail-llm | other engine |
 |---|---|---|
-| final song of 180 s (memory footprint) | 1.91 GB | **acestep.cpp 1.73 GB** |
+| final song of 180 s (memory footprint) | **1.65 GB** | acestep.cpp 1.73 GB |
 | final song of 30 s (resident memory) | **1.6 GB** | acestep.cpp 2.9 to 3.0 GB |
 | split into stems | **1.9 GB** | demucs-mlx 5.3 GB |
 | transcribe the song | **0.9 GB** | mlx-whisper 4.0 GB |
