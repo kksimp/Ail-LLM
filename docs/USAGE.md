@@ -510,13 +510,24 @@ acestep.cpp runs one graph a code.
 (`src/llm/gq35.ail`; also `./run.sh q35 MODEL_DIR PROMPT [N]` and `./run.sh q35bench`): one
 command buffer a token. Where the device has 32-lane SIMD groups the 4-bit products are
 std.gpu.quant's stream form (`gemv_s`) for one token and its MLX-shaped tiles (`gemm_mx`) for
-prompt passes of up to `AIL_LLM_Q35_PASS` (64) tokens, with the activations, the recurrent
+prompt passes of `AIL_LLM_Q35_PASS` (256) tokens and, for what is left, of up to 64, with the activations, the recurrent
 states and the attention caches in half precision (`AIL_LLM_Q35_HALF=0`: single precision,
 by `gemv_u4f` and `gemm_u4f`),
 else a threadgroup product (`AIL_LLM_Q35_GEMV=tg` forces it). Its numbers are not the CPU's
 bits; the greedy tokens were the CPU's and mlx-lm's on the checked prompts (lavapipe,
-2026-12-19). The recurrent state cannot go back, so a request reuses the device's positions
-only when it extends the last one.
+2026-12-19). The recurrent state cannot go back, so while a prompt is read up to six copies of it
+are kept: every 1024 tokens, before the last pass, and where two requests part (`src/llm/gq35_keep.ail`).
+A request to `serve` goes on from the last copy before the place where it differs from the one before,
+so prompts that start alike (an app's instructions) are read from there on only: `reused_tokens` says how
+many tokens were not read again. The starts of up to four other kinds of prompt are kept in memory beside it, so
+requests of several kinds can take turns. `--prefix-file FILE` does the same for a program started anew for each prompt: the
+first run writes the states and the attention's keys and values to `FILE`, a run whose prompt leaves it earlier
+cuts it to what the two share, and one that starts with all of it only reads it. Use one file for each kind of
+prompt. A file of other weights, of another precision or cut short is not used, and written anew. A prompt
+read from a copy goes in other passes than one read from the start, so a near tie between two tokens can fall the
+other way. On an M2, a 4B model and prompts of about 3,076 tokens that share 3,057 (2026-12-22): in `serve` the first
+token came after 12.4 s, 4.5 s for the second prompt and 0.11 to 0.16 s from the third on; started anew with
+`--prefix-file` (174 MB) a whole reply took 4.1 to 4.5 s from the third on, 16.1 s without.
 In greedy runs the device picks the next token's embedding row itself, so each step is
 committed while the one before it runs (`AIL_LLM_Q35_PIPE=0`: one at a time, as `chat` does).
 `AIL_LLM_Q35_STREAM="GU=8,4,4,1 HEAD=8,4,4,4"` sets `gemv_s`'s shape for some kinds of product
@@ -537,7 +548,7 @@ step's numbers after the barrier (`AIL_LLM_Q35_MX=pf`: ahead of it). `tools/medi
 two Metal kernels without a GPU.
 Four tasks (`AIL_LLM_Q35_COPY=N`) read the weights from the model's file into the GPU's memory.
 `AIL_LLM_Q35_READ=0` copies them from the mapped file instead, the system asked for the next four layers ahead of
-the copy (`AIL_LLM_Q35_AHEAD=N`, 0 for none). A prompt's first pass goes to the GPU in 16 command buffers
+the copy (`AIL_LLM_Q35_AHEAD=N`, 0 for none). The first pass goes to the GPU in 16 command buffers
 (`AIL_LLM_Q35_SPLIT=N`), so its first layers run while the weights of the next are made ready.
 `AIL_LLM_Q35_SKIP=NAMES` leaves kernels out, by the names `AIL_LLM_Q35_PROF` prints: for timing
 only, the tokens are then wrong. On an M2 a 4B model of this kind decoded 27.8 tokens a second in single
@@ -2866,6 +2877,11 @@ Viterbi pass kept in singles with its tie order), the letter spans (`merge_token
 for each word its first letter's start, its last letter's end and the mean probability of
 its letters, rounded to 3 places as Python rounds. Lyric Studio runs it for `studio words`.
 
+A window is cut to the song (`0` to `total`). Nothing is placed (`{"placed": []}`) in one under 0.3 s, with no
+letters, with a letter outside A-Z and `'`, or with fewer frames (one every 20 ms) than its letters need. A line that
+is not a request, a window over 120 s and a window the model fails are answered with an `"error"` beside the empty
+`placed`, and the next line is read as usual.
+
 Checked against torchaudio on the engine's test take (195 s, 62 line windows, 752 words;
 `tools/w2v/ref.py` writes the reference, then `fa-serve MODEL VOCALS --check REF.jsonl`
 compares): every start and end the same, 749 of the 752 ctc values the same and 3 off by
@@ -2891,8 +2907,8 @@ and a sung carol (265 of 265), and ctc values stay within the reference's 0.001 
 Tiles are 48 tokens by 256 outputs (best on the PC; level with 96 on the cloud) (`AIL_W2V_PT`, `AIL_W2V_PO`). Loading
 packs a few weights at a time and gives their file pages back (`fs.drop`), so they are in memory once, and
 the first convolution makes its blocks again for each pass of its group norm instead of keeping the whole
-output. Peak on 4 cloud cores: 0.91 GB on the carol (windows of up to 21 s), 0.72 GB on the speech (8 s).
-The collector runs at half the live bytes; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` in the environment replace that. The convolutions with 16k output channels and few
+output. Peak on 4 cloud cores: 0.96 GB on the carol (windows of up to 21 s), 0.71 GB on the speech (8 s).
+The collector runs at half the live bytes, with 128 MB or more between two runs; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` in the environment replace that. The convolutions with 16k output channels and few
 taps a step (convs 1-6) run on the same register tiles inside `std.audio.conv`. `AIL_W2V_PANELS=0` keeps `scores32_f32`.
 Cloud, 4 cores: speech 22.7 -> 21.1 s, carol 17.7 -> 15.5 s. `--check` also prints the
 largest ctc difference.
@@ -2905,7 +2921,8 @@ the SIMD-group kernels of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gp
 half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
 device, with `AIL_W2V_GPU=plain`, or where those kernels do not compile, `std.gpu`'s plain ones run with the
 file's own singles. The CPU's panels are not made. A window the GPU fails runs on the CPU, with a line on
-standard error. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
+standard error, and so do all after it: the GPU is not asked again, and the CPU's model is loaded once.
+`AIL_W2V_GPU=fail3` fails the third window to test that. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
 window's time goes. `AIL_W2V_GPU=pf` issues a step's loads ahead (slower on an M2).
 
 M2, medians of 3, against PyTorch 2.10 on its CPU (before `pf` was turned off, which takes another 6-7% off the alignment):
@@ -3081,7 +3098,10 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `esrgan-stored` | `esrgan --stored` |
 | `fa-serve-gpu` | `fa-serve --gpu` |
 | `q35-greedy` | `--gpu-token q35` answers a greedy request (`--temp 0`, the default) in `--chat` and `serve`. Earlier builds answer token 0 (`!!!!`) every time; sampled requests (`--temp` above 0) and `ail-llm q35` were right |
+| `q35-prefix-file` | `--prefix-file` with `--gpu-token q35`, to keep a prompt's start between runs |
+| `q35-serve-starts` | `serve --gpu-token q35` goes on from where two prompts part, and keeps the starts of several kinds |
 | `seedvc-gpu` | `seedvc run --gpu` |
+| `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
 | `whisper-gpu` | `whisper --gpu`: the audio encoder on the GPU |
 
 ## Layout
