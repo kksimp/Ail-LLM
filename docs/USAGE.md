@@ -465,12 +465,29 @@ weights leave memory after it (`fs.drop`), as ace-synth unloads each model.
 
 | option | |
 |---|---|
-| `--act 8` | the 8-bit activation mode: every product's inputs rounded to `i8` a block of 32, as ggml's CPU products round them for Q8_0 weights; about 3 times faster than the exact mode |
+| `--act 8` | the 8-bit activation mode: every product's inputs rounded to `i8` a block of 32, as ggml's CPU products round them for Q8_0 weights; without it the products run in single precision (below) |
 | `--dit FILE`, `--text-encoder FILE` | the files, instead of those in `--models` |
 | `--dump DIR` | `text_hidden.bin`, `lyric_embed.bin`, `enc_hidden.bin`, `detok_output.bin` in acestep.cpp's `--dump` format (`debug.h`), and the token ids in `ids.txt` |
 | `--check DIR` | each stage against acestep.cpp's dumps there: max abs error, cosine, SNR |
 | `--tokenize LATENTS.bin` | the FSQ tokenizer of a latent dump; with `--check`, against its `fsq_codes.bin` |
 | `--reps N` | run the request N times (timing) |
+
+Without `--act 8` the Q8_0 products run in single precision (`src/llm/enc_pan.ail`): each band of
+weight rows is unpacked to `f32` by the task that uses it and multiplied by every token
+(`mm32_panels`, type.bytes.100), so no second copy of the weights is kept. `AIL_LLM_ENC_PAN=0`
+gives the integer products it replaces. A 30 s request (179 caption and 541 lyric tokens, 196
+codes; cloud x86-64 with AVX-VNNI, 4 threads, 2026-12-22, two runs in turn), SNR against the f64 run:
+
+| mode | total | text | condition | detokenizer |
+|---|---|---|---|---|
+| single precision | 5.8-8.2 s | 109.3 dB | 110.2 dB | 120.6 dB |
+| integer products (`AIL_LLM_ENC_PAN=0`) | 12.1-14.0 s | 100.7 dB | 101.4 dB | |
+| `--act 8` | 4.3 s | 29.4 dB | 30.4 dB | |
+
+The 8-bit rounding is heard by the diffusion: with only the encoders' weights in `f32`,
+acestep.cpp's own audio for this request moves to 11.2 dB of its Q8_0 render.
+
+The table below is from before the single-precision products ("exact" is the integer ones).
 
 Against acestep.cpp de858d8 on the CPU (cloud x86-64, 4 threads, the 2B turbo Q8_0 DiT file,
 2026-12-19), a 3-minute request (82 caption tokens, 541 lyric tokens, 900 audio codes); errors
@@ -2215,7 +2232,7 @@ Models are picked from `--models` by each file's `general.architecture`, as aces
 | `--vae-chunk N`, `--vae-overlap N` | the VAE's tiles in latent frames (1024, 64) |
 | `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`) |
 | `--dump DIR` | acestep.cpp's dumps: `noise.bin`, `context.bin`, `enc_hidden.bin`, `dit_output.bin` |
-| `--exact` | the text side in single precision (the DiT stays on 8-bit activations, as acestep.cpp) |
+| `--act f32\|8` | the text side's products (encoders, detokenizer): `f32`, the default, in single precision, near what acestep.cpp's Metal build does; `8` rounds their inputs to 8 bits as its CPU build does. The DiT is not changed by it: 8-bit activations on the CPU, single precision on the GPU. `--exact`, the old name of `f32`, is still accepted |
 
 `--no-fa`, `--no-batch-cfg`, `--clamp-fp16` and `--adapters` are accepted and ignored. Not
 yet: MP3 output (`output_format` must be `wav16`, `wav24` or `wav32`), adapters, solvers
@@ -2236,10 +2253,29 @@ by 4.4 dB (diffusion amplifies rounding). Speed, 4 threads, turbo, 8 steps, 150 
 | 3 min: DiT, VAE decode | 362 s, 200 s | 517 s, 423 s | 495 s, 463 s |
 | 3 min: peak RSS | 2.80 GB | 3.26 GB | 3.26 GB |
 
+That table is from `--act 8`, the default until 2026-12-22. On the Mac (M2, `--device MTL0`, turbo,
+8 steps, one run each, 2026-12-22) the two modes against acestep.cpp's Metal build, SNR of its dumps:
+
+| song | mode | text encoder, condition encoder, detokenizer | whole song | `enc_hidden` | `context` | `dit_output` |
+|---|---|---|---|---|---|---|
+| 30 s | `--act 8` | 1.46 s, 2.79 s, 0.80 s | 25.5 s | 30.4 dB | 56.4 dB | 17.7 dB |
+| 30 s | `--act f32` | 1.53 s, 2.74 s, 0.87 s | 25.5 s | 59.1 dB | 94.1 dB | 39.3 dB |
+| 3 min | `--act 8` | 1.34 s, 2.74 s, 2.64 s | 90.9 s | 30.4 dB | 56.7 dB | 15.3 dB |
+| 3 min | `--act f32` | 1.46 s, 2.79 s, 3.34 s | 91.6 s | 59.2 dB | 94.2 dB | 32.2 dB |
+
+`dit_output` is the song's latents before the VAE; the WAV files were not compared.
+
 The peak is the DiT stage: its mapped 2.5 GB file plus the activations of one block (its MLP
 in chunks of 512 tokens). The text side runs in a call of its own, so its models and
 tokenizer tables are garbage before the DiT loads (`AFRONT_MEM=1` prints the live heap at
 both points: 132 MB after the text side, 42 MB once the DiT is loaded).
+
+With `--device MTL0` one task reads the models' files from end to end, in the order the song uses them, while
+the text encoder computes, and a small GPU job takes the DiT's pages over before the first step
+([src/media/ace_dit_warm.ail](../src/media/ace_dit_warm.ail)). A Mac with 8 GB does not keep the 3 GB from
+one song to the next, so without it the condition encoder and the first step wait for the disk page by page.
+M2, 30 s song, medians of 5 runs each: 18.6 -> 15.9 s, first step 2.6 -> 0.94 s, same bytes, peak memory 1.72 GB
+either way. `AIL_ACE_GPU_WARM=off` turns it off.
 
 ## The music DiT (`ace-dit`)
 
@@ -2384,7 +2420,8 @@ by role. A segment that fails on the device runs on the CPU.
 - `AIL_DEMUCS_GPU` takes words, to compare: `plain` (the kernels without SIMD groups), `half`
   (the products' keys rounded to halves in the tile), `nopf` (no loads ahead of a step),
   `ftr2`, `fbk16`, `fbk64` (attention's rows a SIMD group and positions a block).
-- `DM_PROF=1` prints each segment's times (input, device, wait, output), `DM_PROF=kernels`
+- `DM_PROF=1` prints the load's parts, each segment's times (input, device, wait, output) and the
+  stems' writing, `DM_PROF=kernels`
   also the device time of one segment by kernel, each job run alone.
 - `tools/media/demucs_gpu_sim.sh` runs the two Metal kernels as C++ against a
   double-precision reference on any host, for every shape of product the network has.
@@ -2527,10 +2564,9 @@ shapes for testing where the real ones are not at hand.
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
 a reference's raw `f32` dumps. Attention (diffusion transformer and content encoder) runs
 AIL's `attend_f32`: single-precision keys and values in one pass, as fast as half precision.
-`SV_ATT=f16` runs it with half-precision keys and values (AIL's `attend_f16`; 30 steps 91 dB,
-content 67-72 dB); `SV_ATT=f32` keeps whole score rows (the old path, slower). The default
-path turns queries and keys as it gathers them (no turned copies; rotary turns plus attention
-79 to 69 ms a layer at 1,722 tokens). `SV_PROF=1` times the vocoder's parts, the estimator's parts each step and the pitch tracker's
+`SV_ATT=f16` runs the diffusion transformer's with half-precision keys and values (AIL's
+`attend_f16`; 30 steps 91 dB). Queries are turned straight into the order attention reads them
+in, keys straight into their blocks. `SV_PROF=1` times the vocoder's parts, the estimator's parts each step and the pitch tracker's
 levels;
 `seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
 
@@ -2548,6 +2584,13 @@ network's two input products share one pack of the tokens. The file's own pages 
 after packing. On a Ryzen 9 5900X (WSL2, 12 threads, 2026-12-20, separate packs) 30 steps
 took 65.2-65.7 s, PyTorch 69.0 s; the first velocity was at 120 dB and the mels at 125 dB
 against PyTorch's.
+
+The content encoder takes all its clips (the source's windows and the reference) through a
+block together, in the same three rounds of chunk tasks, with each block's weights packed in
+panels once, just before it runs, and let go after. The pitch tracker keeps an image as strips
+of whole rows (`src/media/seedvc_img.ail`): a task gathers a strip's 3x3 taps column by column,
+so neighbouring pixels share them, and multiplies, adds the bias, applies ReLU and adds the
+residual before it hands the strip back; no step joins the image.
 
 The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
 Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
