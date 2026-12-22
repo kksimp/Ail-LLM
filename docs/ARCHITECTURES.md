@@ -38,7 +38,7 @@ experts keep a Q8_0 copy instead (`src/llm/iqq8.ail`): each weight's `q`, the IQ
 its nibble, as Q8_0 blocks (about 1.06 bytes a weight beside the file) and `d * (ls - 32)` the
 scale of each 32, folded in AIL, experts only
 while the file and copies stay within `AIL_LLM_WIDEN_MAX` MiB (4096 by default for these copies, half
-of the machine's memory for widened experts). Ternary TQ2_0 and TQ1_0 experts with `AIL_LLM_TQ2=widen` within the
+of the machine's memory up to 8 GiB for widened experts). Ternary TQ2_0 and TQ1_0 experts with `AIL_LLM_TQ2=widen` within the
 same limit become Q2_K (scales 1, `d` and `dmin` the block's scale: exact) and run on its kernels (in place on `rows_tq2_0` otherwise). Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
 routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
