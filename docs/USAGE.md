@@ -2268,6 +2268,7 @@ The files are written once every track's latents are made.
 | `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`) |
 | `--dump DIR` | acestep.cpp's dumps: `noise.bin`, `context.bin`, `enc_hidden.bin`, `dit_output.bin` |
 | `--act f32\|8` | the text side's products (encoders, detokenizer): `f32`, the default, in single precision, near what acestep.cpp's Metal build does; `8` rounds their inputs to 8 bits as its CPU build does. The DiT is not changed by it: 8-bit activations on the CPU, single precision on the GPU. `--exact`, the old name of `f32`, is still accepted |
+| `--predict-steps` | part of a long schedule's steps predicted instead of run: see the music DiT's option below. Off by default; it changes the song slightly |
 
 `--no-fa`, `--no-batch-cfg`, `--clamp-fp16` and `--adapters` are accepted and ignored. Not
 yet: MP3 output (`output_format` must be `wav16`, `wav24` or `wav32`), adapters, solvers
@@ -2337,6 +2338,23 @@ so the two compare file by file.
 | `--cover-steps N` | cover mode's switch: from step N on, the context `context_switch.bin` (and the encoder states `enc_switch.bin` where the dump has it) in place of the cover ones, the null pass unchanged (`AditSwitch`) |
 | `--exact` | activations in single precision (default: 8-bit, as acestep.cpp's Q8_0 products quantize them): 30 s turbo result within 40.9 dB of the f32 forward (8-bit and acestep.cpp: 15.8 dB), about 4x slower |
 | `--gpu` | a step's passes on the GPU from the latents to the velocity (`src/media/ace_dit_gfull.ail`: matrices mapped from the file, f32 activations); the timestep embeddings (made once a song), the guidance and the sampler stay on the CPU. Where those kernels don't build, the layers' Q8_0 products alone (`ace_dit_gpu.ail`). `AIL_ACE_GPU_SPLIT=1` prints each step's time before, in and after the GPU's work |
+| `--predict-steps` | of a schedule of 20 steps or more, run the model for the first fifth of the steps, then for fewer and fewer (22 of 50), and take the others' velocities from the line through the last two runs (`src/media/ace_dit_predict.ail`); see below |
+
+**Predicted steps.** With guidance 7 and 50 steps, 22 runs of the model in place of 50. How far the final latents are from
+the same song with every step run, computed with a PyTorch forward of the same weights (bf16 products), and, for scale,
+how far they move when only the starting noise is changed by one part in a thousand:
+
+| song | predicted steps | noise changed by 0.1% |
+|---|---|---|
+| pop, 30 s | 24.5 dB | not run (single precision in place of bf16 products: 15.2 dB) |
+| rap, 30 s | 22.1 dB | 26.7 dB |
+| ambient piano, 30 s | 30.6 dB | 37.6 dB |
+| punk rock, 60 s | 24.0 dB | not run |
+
+Fewer steps in place of predicted ones make another song: 25 steps are 4.8 dB from 50. So does predicting from the
+start: every second null-condition pass left out from the first step on gives 4.7 dB. ail-llm's own CPU path with predicted
+steps is as far from the PyTorch song with every step (19.0 dB, ambient) as from the one with predicted steps (19.1): its
+8-bit activations move the song more than the prediction does.
 
 A step is 24 layers: AdaLN from the timestep, self-attention (rope, 16 query heads over 8
 key heads, every other layer a window of 128 frames either side), cross-attention to the
