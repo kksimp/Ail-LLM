@@ -2930,7 +2930,7 @@ snake and conv k 1), a snake and conv2 (to 2 channels). The weight norm is folde
 | `--chunk N` | latent frames a window decodes (1024, acestep.cpp's default; the engine passes 256) |
 | `--overlap N` | frames of context a side, decoded and cut (64; the engine passes 32) |
 | `--format wav16\|wav32` | 16-bit WAV normalised as acestep.cpp's (the 99.999th percentile of the absolute values to 1.0, then clipped), or the raw output as 32-bit float (default wav16) |
-| `--gpu` | decode on the system's GPU (Metal on macOS, CUDA or Vulkan elsewhere) through `std.gpu.conv`; see below |
+| `--gpu` | decode on the system's GPU (Metal on macOS, CUDA or Vulkan elsewhere); see below. `ace vae encode` takes it too |
 
 The input is acestep.cpp's latent file (`neural-codec --encode`, `.vae`: flat `[T, 64]` little-endian
 `f32`), and the windows are acestep.cpp's tiled decode (each keeps `chunk - 2 overlap` frames; a song
@@ -2971,7 +2971,16 @@ error 5.6e-6.
 
 On an RTX 3070 (CUDA, Linux under WSL2) with AIL's 128 x 128 conv tiles (kksimp/ail#2838), 180 s of audio
 decodes in 5.48 s (acestep.cpp's CUDA build: 5.84 s for the whole run, load included; our CPU path on 12 cores:
-64 s), 106 dB from the CPU path. On the same latents acestep.cpp's output is 58 dB from an f32 reference on
+64 s), 106 dB from the CPU path.
+
+On Metal the product is `av_mm` (`src/media/acevae_gpu_simd.ail`) instead: the same jobs in 8 x 8 SIMD-group fragments,
+64 keys by 64 heads a tile (64 by 16 for the last conv). The weights stay the file's own BF16 numbers, half the device memory
+(162 instead of 322 MB), and the weight norm's scale is a factor beside them: of a head's sum, or for a transposed conv
+of the input channel, so nothing is rounded. `AIL_VAE_GPU_MM` takes another tile (`64x128`, `32x128`, `32x64`; with `pf` a
+step's loads are issued early) or `conv` for `std.gpu.conv`. `tools/media/avae_gpu_sim.sh` checks the kernel as C++
+against double precision on any host.
+
+On the same latents acestep.cpp's output is 58 dB from an f32 reference on
 the CPU and about 43 dB on CUDA (half-precision convs); ours is 116 dB.
 
 `ace vae encode` is the other way: a 48 kHz WAV (16, 24 or 32-bit; mono is doubled) to latents, the
@@ -2990,6 +2999,10 @@ On the same box, 10.24 s of audio: encode 10.5 s, 1.42-1.45 GB peak; acestep.cpp
 (as built, and AVX2-only). Against an f32 reference: max abs error 3.9e-5, SNR 105 dB; acestep.cpp's
 latents are at 25 dB (the same f32 reference with the convs' inputs and weights rounded to half
 precision gives the same 25 dB).
+
+With `--gpu` (`src/media/acevae_gpu_enc.ail`) the encoder runs on the system's GPU with the decoder's products, layers
+and weights, in windows of at least `AIL_VAE_GPU_ECHUNK` frames (256, about 0.5 GB of activations). `ace-synth
+--device MTL0` uses it for the source of a cover or repaint and for a reference recording.
 
 ## Text to image (`flux`)
 
