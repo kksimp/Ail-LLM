@@ -1714,15 +1714,16 @@ to load; a test of whether mapped pages slow the decoder's streaming of the weig
 `--gpu` ([src/media/whisper_gpu.ail](../src/media/whisper_gpu.ail)) runs the encoder on the
 system's GPU through `std.gpu` (Metal, Vulkan or CUDA): the activations stay on the device from
 the mel frames to the encoder's output, one command buffer a block, and the decoder stays on
-the CPU. The encoder's weights are widened to single precision at load, twice their size in the
-file (2.5 GB for 32 layers of 1,280), until `std.gpu` has a product over half-precision weights
-(kksimp/ail#2784). Sums are single precision in the GPU's order, so the numbers are not the CPU
-encoder's bits. A window the GPU fails runs on the CPU, with a line on standard error.
-`AIL_LLM_WHISPER_GPU_CHECK=1` also runs the CPU encoder on every window and prints how far
-apart they are; `AIL_LLM_WHISPER_GPU_ATT=flash` takes Metal's flash attention (keys and values
-in half precision) in place of the single-precision one; `AIL_LLM_WHISPER_PROF=1` prints the
-time the weights took. On Metal the products run in tiles of 64 x 64; `AIL_GPU_CONV_TILE=128`
-takes `std.gpu.conv`'s default of 128 x 128.
+the CPU. The products read the file's half-precision weights where they lie (on Metal the file's
+own pages, no copy). Where a device cannot run those kernels (a Vulkan device without SIMD
+groups of 32 or 64 lanes), or with `AIL_LLM_WHISPER_GPU_W=f32`, the weights are widened to
+single precision at load, twice their size in the file (2.5 GB for 32 layers of 1,280). Sums are
+single precision in the GPU's order, so the numbers are not the CPU encoder's bits. A window the
+GPU fails runs on the CPU, with a line on standard error. `AIL_LLM_WHISPER_GPU_CHECK=1` also
+runs the CPU encoder on every window and prints how far apart they are. With the half-precision
+weights Metal takes its flash attention (keys and values in half precision);
+`AIL_LLM_WHISPER_GPU_ATT=f32` takes the single-precision one, and `flash` the flash one with
+either weights. `AIL_LLM_WHISPER_PROF=1` prints the time the weights took.
 
 Greedy decoding takes one token a step through `decode_tok1`
 ([src/media/whisper_dec.ail](../src/media/whisper_dec.ail)): each decoder layer's matrices,
