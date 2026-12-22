@@ -1652,6 +1652,7 @@ standardized, median-filtered, averaged, then dynamic time warping, as the refer
 | `--temperature T`, `--no-fallback` | one temperature, or no fallback |
 | `--no-condition` | no previous text as the prompt (`condition_on_previous_text=False`) |
 | `--seed N` | the draws of the fallback's sampling |
+| `--gpu` | the audio encoder on the GPU, the decoder on the CPU (below) |
 | `--verbose` | each segment on standard error as it is made |
 
 The input is a RIFF/WAVE file: 16-bit, 24-bit or 32-bit PCM or 32-bit float, channels
@@ -1684,6 +1685,18 @@ when not set: 128 KiB on Zen 3). On a 5900X a window encoded in 4.06-4.12 s inst
 the same numbers. `AIL_LLM_WHISPER_SMT=0` (or `AIL_THREADS`) keeps one pool for both.
 `AIL_LLM_WHISPER_READ=1` reads the weights into memory instead of mapping the file (slower
 to load; a test of whether mapped pages slow the decoder's streaming of the weights).
+
+`--gpu` ([src/media/whisper_gpu.ail](../src/media/whisper_gpu.ail)) runs the encoder on the
+system's GPU through `std.gpu` (Metal, Vulkan or CUDA): the activations stay on the device from
+the mel frames to the encoder's output, one command buffer a block, and the decoder stays on
+the CPU. The encoder's weights are widened to single precision at load, twice their size in the
+file (2.5 GB for 32 layers of 1,280), until `std.gpu` has a product over half-precision weights
+(kksimp/ail#2784). Sums are single precision in the GPU's order, so the numbers are not the CPU
+encoder's bits. A window the GPU fails runs on the CPU, with a line on standard error.
+`AIL_LLM_WHISPER_GPU_CHECK=1` also runs the CPU encoder on every window and prints how far
+apart they are; `AIL_LLM_WHISPER_GPU_ATT=flash` takes Metal's flash attention (keys and values
+in half precision) in place of the single-precision one; `AIL_LLM_WHISPER_PROF=1` prints the
+time the weights took.
 
 Greedy decoding takes one token a step through `decode_tok1`
 ([src/media/whisper_dec.ail](../src/media/whisper_dec.ail)): each decoder layer's matrices,
@@ -2820,6 +2833,7 @@ src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder wi
 src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
 src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
 src/media/whisper_ops.ail  products over half-precision rows, layer norm, GELU, attention, log-mel, WAV input
+src/media/whisper_gpu.ail  the audio encoder on the GPU (`whisper --gpu`)
 src/media/whisper_dec.ail  the decoder's one-token step: weights looked up once, q/k/v in one region
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
