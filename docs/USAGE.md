@@ -2653,7 +2653,8 @@ one estimator pass of 1,722 frames is 119.3 dB from PyTorch's (the CPU path 119.
 
 The content encoder on the GPU (`src/media/seedvc_content_gpu.ail`) is `whisper --gpu`'s encoder
 over the converter's weights, rounded to half precision on the device where the products read
-that. It goes up for its stage and is let go before the diffusion. `SV_GPU_CHECK=1` prints how
+that. It goes up for its stage and is let go before the diffusion. Its weights and the
+diffusion's are read from the file by four tasks (`SV_READ=0`: through the file's mapping). `SV_GPU_CHECK=1` prints how
 far its features are from the CPU's (on lavapipe, in single precision, 110-116 dB), and
 `SV_GPU_FAIL=content` fails it, to try the way back to the CPU. On an M2 its stage takes
 1.7-1.8 s for a 10 s clip and a 10 s reference, against 3.4-4.5 s on the CPU (three runs each, in
@@ -2672,7 +2673,8 @@ each; the waveform against the CPU path's):
 
 These are from before the content encoder went to the GPU. The rest of the 33-34 s was the
 vocoder (5.5 s), the content encoder (3.3-3.7 s, now 1.7-1.8 s), loading
-(1.0-1.9 s) and the pitch tracker (1.0-1.2 s). PyTorch has not been timed on this clip.
+(1.0-1.9 s) and the pitch tracker (1.0-1.2 s). PyTorch on the same
+clip is in [BENCHMARKS.md](BENCHMARKS.md).
 
 The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
 Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
