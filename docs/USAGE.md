@@ -2274,8 +2274,7 @@ With `--device MTL0` one task reads the models' files from end to end, in the or
 the text encoder computes, and a small GPU job takes the DiT's pages over before the first step
 ([src/media/ace_dit_warm.ail](../src/media/ace_dit_warm.ail)). A Mac with 8 GB does not keep the 3 GB from
 one song to the next, so without it the condition encoder and the first step wait for the disk page by page.
-M2, 30 s song, medians of 5 runs each: 18.6 -> 15.9 s, first step 2.6 -> 0.94 s, same bytes, peak memory 1.72 GB
-either way. `AIL_ACE_GPU_WARM=off` turns it off.
+M2, medians of 5 runs each: a 30 s song 15.4 -> 13.0 s, first step 2.1-2.4 -> 0.53-0.55 s, same bytes, peak memory 1.69 GB. `AIL_ACE_GPU_WARM=off` turns it off.
 
 ## The music DiT (`ace-dit`)
 
@@ -2418,18 +2417,19 @@ weights are the file's halves, activations f32; values that die inside a layer s
 by role. A segment that fails on the device runs on the CPU.
 
 - `AIL_DEMUCS_GPU` takes words, to compare: `plain` (the kernels without SIMD groups), `half`
-  (the products' keys rounded to halves in the tile), `nopf` (no loads ahead of a step),
-  `ftr2`, `fbk16`, `fbk64` (attention's rows a SIMD group and positions a block).
+  (the products' keys rounded to halves in the tile), `pf` (a step's loads ahead of the
+  step before's products), `ftr1` (attention's rows a SIMD group: 8, not 16), `fbk16`, `fbk64`
+  (its positions a block, not 32; `fbk64` is too big for an M2). On an M2 (four rounds, 180 s) `pf ftr1`,
+  the default until 2026-12-22, takes a median of 10.7 s, the default now 9.8 s, `fbk16 ftr1` 9.7 s.
 - `DM_PROF=1` prints the load's parts, each segment's times (input, device, wait, output) and the
-  stems' writing, `DM_PROF=kernels`
-  also the device time of one segment by kernel, each job run alone.
+  stems' writing, `DM_PROF=kernels` also the device time of one segment by kernel, each job run alone.
 - `tools/media/demucs_gpu_sim.sh` runs the two Metal kernels as C++ against a
   double-precision reference on any host, for every shape of product the network has.
 
 Against the CPU path on Mesa's lavapipe (a CPU Vulkan driver, `AIL_GPU=vulkan`: the plain
 kernels), 10 s of a song (two segments): every stem within 1.1e-6 (SNR 120-130 dB; a
-near-silent stem 79 dB at 7.3e-8). On an M2 (2026-12-22, quiet, two runs) a 3 min clip takes
-11.5 s with `--gpu`, against 33.5 s before these Metal kernels and the overlap and 62 s on
+near-silent stem 79 dB at 7.3e-8). On an M2 (2026-12-22, quiet) a 3 min clip takes
+9.8 s with `--gpu` (median of four), against 33.5 s before these Metal kernels and the overlap and 62 s on
 the CPU; no 16-bit sample differs from the CPU's by more than one step.
 
 `DM_GPU_TIME=1` prints a line a segment on standard error: the STFT with its write, the waveform
@@ -2653,7 +2653,7 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 
 `--gpu` on `convert` and `run` puts the vocoder on the GPU too (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
-upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with 64 x 64 tiles on Metal as the music VAE takes them,
+upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with 64 x 64 tiles on Metal (AIL's own default there takes 7% longer on an M2; `SV_GPU_TILE=mix`, not timed yet, takes it for the widths that fill it),
 and a small kernel does the anti-aliased activation. The weights go from the file straight to the device, the CPU's
 copy is not loaded, and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
 job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
@@ -2825,6 +2825,26 @@ The collector runs at half the live bytes; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` i
 taps a step (convs 1-6) run on the same register tiles inside `std.audio.conv`. `AIL_W2V_PANELS=0` keeps `scores32_f32`.
 Cloud, 4 cores: speech 22.7 -> 21.1 s, carol 17.7 -> 15.5 s. `--check` also prints the
 largest ctc difference.
+
+`--gpu` ([src/media/w2v_gpu.ail](../src/media/w2v_gpu.ail)) runs the whole model on the system's GPU
+through `std.gpu` (Metal, Vulkan or CUDA), from the 16 kHz samples to the letters' scores; the softmax and
+the alignment stay on the CPU. The first convolution's output is made in parts and never held whole, since
+its norm is over the window. On Metal the products, the convolutions but the first, and the attention run on
+the SIMD-group kernels of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gpu_simd.ail), with the weights in
+half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
+device, with `AIL_W2V_GPU=plain`, or where those kernels do not compile, `std.gpu`'s plain ones run with the
+file's own singles. The CPU's panels are not made. A window the GPU fails runs on the CPU, with a line on
+standard error. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
+window's time goes. `AIL_W2V_GPU=pf` issues a step's loads ahead (slower on an M2).
+
+M2, medians of 3, against PyTorch 2.10 on its CPU (before `pf` was turned off, which takes another 6-7% off the alignment):
+
+| clip | `--gpu`: align, whole run, peak memory | PyTorch |
+|---|---|---|
+| 180 s of speech | 2.32 s, 2.88 s, 674 MB | 3.85 s, 4.91 s, 1361 MB |
+| 139 s carol | 1.73 s, 2.20 s, 612 MB | 3.07 s, 4.10 s, 1646 MB |
+
+Every word time is PyTorch's but one, a word whose end is a toss-up (its score is 0.0) and moves on the CPU too.
 
 ## The music VAE (`ace vae`)
 
