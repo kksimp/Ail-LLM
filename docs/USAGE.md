@@ -1702,7 +1702,8 @@ encoder's bits. A window the GPU fails runs on the CPU, with a line on standard 
 `AIL_LLM_WHISPER_GPU_CHECK=1` also runs the CPU encoder on every window and prints how far
 apart they are; `AIL_LLM_WHISPER_GPU_ATT=flash` takes Metal's flash attention (keys and values
 in half precision) in place of the single-precision one; `AIL_LLM_WHISPER_PROF=1` prints the
-time the weights took.
+time the weights took. On Metal the products run in tiles of 64 x 64; `AIL_GPU_CONV_TILE=128`
+takes `std.gpu.conv`'s default of 128 x 128.
 
 Greedy decoding takes one token a step through `decode_tok1`
 ([src/media/whisper_dec.ail](../src/media/whisper_dec.ail)): each decoder layer's matrices,
