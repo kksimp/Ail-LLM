@@ -228,35 +228,26 @@ fn dr_is_half_rotation(r List[float]) bool
     true
 
 ## The network on one piece: `spec` is `[frame][2 * bin + re/im]`
-## (`frames * 2050` numbers); the result has the same layout.
-fn dr_net(m Dereverb, spec List[float]) List[float]
+## (`frames * 2050` numbers); the result has the same layout. With a device in
+## `gp` the bands, blocks and mask layers run there, and on the CPU if it fails.
+fn dr_net(m Dereverb, spec List[float], mut gp List[DrGpu]) List[float]
     nt := m.frames
-    nb := m.bands.len()
     nin := spec.len() / nt
-    # the band split: tokens band by band, frame by frame ([b][t][DR_DIM])
     prof := env.get("AIL_DR_PROF") != none
     dump := env.get("AIL_DR_DUMP") else ""
     mut t0 := time.mono_ns()
-    parts := [dr_band(m.bands[b], spec, nt, nin) par for b in 0..nb]
-    flat := parts.flatten()
-    dr_dump(dump, "i0", flat)
-    nx := nb * nt
-    mut x := [flat[c * DR_TOKS * DR_DIM..nx.min((c + 1) * DR_TOKS) * DR_DIM] for c in 0..(nx + DR_TOKS - 1) / DR_TOKS]
-    t0 = dr_lap(prof, "band split", t0)
-    mut li := 0
-    for l in m.layers
-        x = dr_block(l, x, nb, nt, prof)
-        if li == 0
-            dr_dump(dump, "zq", x.flatten())
-        if li == 1
-            dr_dump(dump, "f114", x.flatten())
-        li += 1
-    t0 = dr_lap(prof, "blocks", t0)
-    # the masks of each band
-    mut xn := sa_l2rows(x.flatten(), DR_DIM, DR_EPS)
-    for i in 0..xn.len()
-        xn[i] = xn[i] * m.gamma[i % DR_DIM]
-    outs := [dr_mask(m.masks[b], xn, b, nt) par for b in 0..nb]
+    mut raw := List[List[float]]()
+    if not gp.is_empty()
+        cols := [dr_band_cols(m.bands[b], spec, nt, nin) par for b in 0..m.bands.len()]
+        raw = gp[0].run(cols) else e
+            io.eprint("{e.msg}; on the CPU")
+            gp.clear()
+            List[List[float]]()
+        t0 = dr_lap(prof, "gpu", t0)
+    if raw.is_empty()
+        raw = dr_net_cpu(m, spec, prof, dump)
+        t0 = time.mono_ns()
+    outs := [dr_gate(m.masks[b].w, raw[b], nt) par for b in 0..m.masks.len()]
     # the bands' outputs side by side by frame, then the padding zero
     mut offs := List[int]()
     mut width := 0
@@ -290,6 +281,34 @@ fn dr_net(m Dereverb, spec List[float]) List[float]
             y[j + 1] = sr * mi + si * mr
     y
 
+## Each band's mask layers' output (`[t][2 w]`) on the CPU.
+fn dr_net_cpu(m Dereverb, spec List[float], prof bool, dump str) List[List[float]]
+    nt := m.frames
+    nb := m.bands.len()
+    nin := spec.len() / nt
+    # the band split: tokens band by band, frame by frame ([b][t][DR_DIM])
+    mut t0 := time.mono_ns()
+    parts := [dr_band(m.bands[b], spec, nt, nin) par for b in 0..nb]
+    flat := parts.flatten()
+    dr_dump(dump, "i0", flat)
+    nx := nb * nt
+    mut x := [flat[c * DR_TOKS * DR_DIM..nx.min((c + 1) * DR_TOKS) * DR_DIM] for c in 0..(nx + DR_TOKS - 1) / DR_TOKS]
+    t0 = dr_lap(prof, "band split", t0)
+    mut li := 0
+    for l in m.layers
+        x = dr_block(l, x, nb, nt, prof)
+        if li == 0
+            dr_dump(dump, "zq", x.flatten())
+        if li == 1
+            dr_dump(dump, "f114", x.flatten())
+        li += 1
+    t0 = dr_lap(prof, "blocks", t0)
+    # the masks of each band
+    mut xn := sa_l2rows(x.flatten(), DR_DIM, DR_EPS)
+    for i in 0..xn.len()
+        xn[i] = xn[i] * m.gamma[i % DR_DIM]
+    [dr_mask(m.masks[b], xn, b, nt) par for b in 0..nb]
+
 ## Column `c` of the bands' outputs side by side, at frame `t`.
 fn dr_cat(outs List[List[float]], offs List[int], masks List[DrMask], c int, t int) float
     mut b := 0
@@ -300,6 +319,10 @@ fn dr_cat(outs List[List[float]], offs List[int], masks List[DrMask], c int, t i
 
 ## Band `b` of the split: its columns of every frame, normalized, mapped.
 fn dr_band(b DrBand, spec List[float], nt int, nin int) List[float]
+    sa_hlin(sa_l2rows(dr_band_cols(b, spec, nt, nin), b.cols.len(), DR_EPS), nt, b.lin)
+
+## The columns of band `b` of every frame, `[t][width]`.
+fn dr_band_cols(b DrBand, spec List[float], nt int, nin int) List[float]
     wd := b.cols.len()
     mut v := [0.0 for _ in 0..nt * wd]
     for t in 0..nt
@@ -307,17 +330,19 @@ fn dr_band(b DrBand, spec List[float], nt int, nin int) List[float]
             c := b.cols[i]
             if c < nin
                 v[t * wd + i] = spec[t * nin + c]
-    sa_hlin(sa_l2rows(v, wd, DR_EPS), nt, b.lin)
+    v
 
-## The mask of band `b` from the final features: `w` numbers a frame.
+## The mask layers of band `b` over the final features: `2 w` numbers a frame.
 fn dr_mask(mk DrMask, xn List[float], b int, nt int) List[float]
     x := xn[b * nt * DR_DIM..(b + 1) * nt * DR_DIM]
     mut h1 := sa_hlin(x, nt, mk.l1)
     act_tanh_in(mut h1, 0, h1.len())
     mut h2 := sa_hlin(h1, nt, mk.l2)
     act_tanh_in(mut h2, 0, h2.len())
-    o := sa_hlin(h2, nt, mk.l3)
-    w := mk.w
+    sa_hlin(h2, nt, mk.l3)
+
+## The gated mask of `w` numbers a frame from the layers' `2 w`.
+fn dr_gate(w int, o List[float], nt int) List[float]
     mut out := [0.0 for _ in 0..nt * w]
     for t in 0..nt
         for i in 0..w
@@ -458,7 +483,7 @@ fn dr_head(q List[float], k List[f32], v List[f32], h int, len int) List[float]
     o
 
 ## The engine's pipeline over one channel of 44.1 kHz samples.
-fn dr_channel(m Dereverb, x List[float], mut secs List[float]) List[float]
+fn dr_channel(m Dereverb, x List[float], mut secs List[float], mut gp List[DrGpu]) List[float]
     border := DR_SEG - DR_STEP
     n0 := x.len()
     xp := if n0 > 2 * border then sa_pad_reflect(x, border, border) else dr_pad_zero(x, border, border)
@@ -479,7 +504,7 @@ fn dr_channel(m Dereverb, x List[float], mut secs List[float]) List[float]
         if len < DR_SEG
             seg = if len > DR_SEG / 2 + 1 then sa_pad_reflect(seg, 0, DR_SEG - len) else dr_pad_zero(seg, 0, DR_SEG - len)
         t0 := time.mono_ns()
-        y := dr_piece(m, seg, hw)
+        y := dr_piece(m, seg, hw, mut gp)
         secs.push((time.mono_ns() - t0).to_float() / 1e9)
         for k in 0..len
             mut w := win[k]
@@ -499,25 +524,28 @@ fn dr_pad_zero(x List[float], before int, after int) List[float]
     out
 
 ## One piece: STFT, the network, inverse STFT (the engine's `_stft_c`, `_istft_c`).
-fn dr_piece(m Dereverb, seg List[float], hw List[float]) List[float]
+fn dr_piece(m Dereverb, seg List[float], hw List[float], mut gp List[DrGpu]) List[float]
     spec, frames := sa_stft(seg, hw, DR_HOP)
     dr_dump(env.get("AIL_DR_DUMP") else "", "stft", spec)
-    y := dr_net(m, spec)
+    y := dr_net(m, spec, mut gp)
     dr_dump(env.get("AIL_DR_DUMP") else "", "netout", y)
     sa_istft(y, frames, hw, DR_HOP, seg.len())
 
-## `ail-llm dereverb MODEL.onnx IN.wav OUT.wav [--spec-in F --spec-out F]`.
-pub fn dereverb_run(args List[str]) str ! Fail
+## `ail-llm dereverb MODEL.onnx IN.wav OUT.wav [--gpu]`.
+pub fn dereverb_run(argv List[str]) str ! Fail
+    args := [a for a in argv if a != "--gpu"]
     if args.len() < 4
-        return Fail(msg: "dereverb takes MODEL.onnx IN.wav OUT.wav")
+        return Fail(msg: "dereverb takes MODEL.onnx IN.wav OUT.wav [--gpu]")
     t0 := time.mono_ns()
     m := dr_load(args[1])?
+    # the device with the network on it, or none: without one the CPU path runs
+    mut gp := if args.len() < argv.len() then dr_try_gpu(m) else List[DrGpu]()
     t1 := time.mono_ns()
     if args.len() >= 5 and args[4] == "--piece"
         raw := fs.read_bytes(args[2]) else err
             return Fail(msg: "{args[2]}: {err}")
         seg := [v.to_float() for v in raw.f32s_le(0, raw.len() / 4)]
-        y := dr_piece(m, seg, sa_hann(DR_NFFT))
+        y := dr_piece(m, seg, sa_hann(DR_NFFT), mut gp)
         mut ob := List[u8]()
         for v in y
             ob.push_f32_le(v)
@@ -530,7 +558,7 @@ pub fn dereverb_run(args List[str]) str ! Fail
             return Fail(msg: "{args[2]}: {err}")
         spec := [v.to_float() for v in raw.f32s_le(0, raw.len() / 4)]
         t2 := time.mono_ns()
-        y := dr_net(m, spec)
+        y := dr_net(m, spec, mut gp)
         t3 := time.mono_ns()
         mut ob := List[u8]()
         for v in y
@@ -547,7 +575,7 @@ pub fn dereverb_run(args List[str]) str ! Fail
     mut secs := List[float]()
     mut outs := List[List[float]]()
     for x in au.chans
-        outs.push(dr_channel(m, x, mut secs))
+        outs.push(dr_channel(m, x, mut secs, mut gp))
     fs.write_bytes(args[3], dm_wav_bytes(DmAudio(rate: au.rate, chans: outs), true)) else err
         return Fail(msg: "{args[3]}: {err}")
     t4 := time.mono_ns()
@@ -555,6 +583,12 @@ pub fn dereverb_run(args List[str]) str ! Fail
     for s in secs
         tot += s
     "load {dr_ms(t0, t1)} ms; {secs.len()} pieces, {(tot / secs.len().to_float() * 1000.0).round()} ms a piece; total {dr_ms(t0, t4)} ms"
+
+fn dr_try_gpu(m Dereverb) List[DrGpu]
+    g := drg_open(m) else e
+        io.eprint("{e.msg}; on the CPU")
+        return List[DrGpu]()
+    [g]
 
 fn dr_ms(a int, b int) int
     (b - a) / 1000000

@@ -1,0 +1,186 @@
+# What `clap --gpu` and `dereverb --gpu` share: the device, linear maps (std.gpu.dense with weights in half
+# precision on Metal; elsewhere, or with `AIL_AUDIO_GPU=plain`, std.gpu.conv's plain windowed product with single
+# weights), the erf GELU and each row divided by its length. f32 sums in the GPU's order: not the CPU path's bits.
+use std.env
+use std.gpu
+use std.gpu.conv
+use std.gpu.dense
+
+## A linear map on the device: `rows` outputs of `cols` inputs (`w` `[out][in]`, halves where `half`) and its bias.
+struct SaGLin
+    w gpu.Buffer
+    b gpu.Buffer
+    rows int
+    cols int
+    biased bool
+    half bool
+
+struct SaGpu
+    dev gpu.Device
+    ## std.gpu.dense's products, without and with the GELU: one of each where its SIMD-group kernels are used.
+    plain List[dense.Product]
+    fused List[dense.Product]
+    cv conv.Conv
+    gelu_p gpu.Pipeline
+    l2_p gpu.Pipeline
+    ## A buffer for a job's unused places.
+    none gpu.Buffer
+
+fn sa_gerr(e gpu.GpuError) Fail
+    Fail(msg: "--gpu: {e.why}")
+
+fn sa_gbuf(dev gpu.Device, n int) gpu.Buffer ! Fail
+    dev.buffer(4 * n.max(1)) else e
+        return sa_gerr(e)
+
+fn sa_gvec(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
+    b := sa_gbuf(dev, xs.len())?
+    if xs.len() > 0
+        b.write_f32(xs)
+    b
+
+fn sa_grun(dev gpu.Device, chunks List[List[gpu.Job]]) ! Fail
+    dev.run_chunks(chunks) else e
+        return sa_gerr(e)
+
+fn sa_gpipe(lib gpu.Library, dev gpu.Device, name str) gpu.Pipeline ! Fail
+    p := lib.pipeline(dev, name) else e
+        return sa_gerr(e)
+    p
+
+## The system's GPU where std.gpu's MSL kernels run.
+fn sa_gpu_open() SaGpu ! Fail
+    dev := gpu.open() else e
+        return Fail(msg: "--gpu: no GPU ({e.why})")
+    if not dev.msl()
+        return Fail(msg: "--gpu: {dev.name()} does not run std.gpu's MSL kernels")
+    lib := dev.library(SA_MSL) else e
+        return sa_gerr(e)
+    mut plain := List[dense.Product]()
+    mut fused := List[dense.Product]()
+    if dev.msl_simd() and not dev.spirv() and (env.get("AIL_AUDIO_GPU") else "") != "plain"
+        p := dense.open(dev, dense.Kind()) else e
+            return sa_gerr(e)
+        g := dense.open(dev, dense.Kind(gelu: true)) else e
+            return sa_gerr(e)
+        plain.push(p)
+        fused.push(g)
+    cv := conv.open(dev) else e
+        return sa_gerr(e)
+    SaGpu(
+        dev: dev,
+        plain: plain,
+        fused: fused,
+        cv: cv,
+        gelu_p: sa_gpipe(lib, dev, "sa_gelu")?,
+        l2_p: sa_gpipe(lib, dev, "sa_l2")?,
+        none: sa_gbuf(dev, 64)?,
+    )
+
+## A map from half-precision weights held in memory (`l.w`, row-major).
+fn SaGpu.upload(self, l SaLin) SaGLin ! Fail
+    b := sa_gvec(self.dev, l.bias)?
+    if self.plain.is_empty()
+        w := sa_gvec(self.dev, l.w.f16s_le(0, l.rows * l.cols))?
+        return SaGLin(w: w, b: b, rows: l.rows, cols: l.cols, biased: not l.bias.is_empty(), half: false)
+    w := self.dev.upload(l.w) else e
+        return sa_gerr(e)
+    SaGLin(w: w, b: b, rows: l.rows, cols: l.cols, biased: not l.bias.is_empty(), half: true)
+
+## The product of the `ntok` rows of `x` from row `xat` into the rows of `out` from row `oat`, or with `add` onto them.
+fn SaGpu.lin_at(self, a SaGLin, x gpu.Buffer, xat int, out gpu.Buffer, oat int, ntok int, add bool) gpu.Job
+    if a.half
+        return self.plain[0].job(
+            a.w,
+            x,
+            a.b,
+            out,
+            dense.Shape(
+                rows: a.rows,
+                cols: a.cols,
+                ntok: ntok,
+                biased: a.biased,
+                add: add,
+                offs: [0, 4 * a.cols * xat, 0, 4 * a.rows * oat],
+            ),
+        )
+    z := self.none
+    s := conv.Shape(
+        n: ntok,
+        heads: a.rows,
+        k: a.cols,
+        step: a.cols,
+        xbase: a.cols * xat,
+        ch: a.cols,
+        rj: a.cols,
+        ostride: a.rows,
+        om: 1,
+        oa: oat,
+        orows: oat + ntok,
+        pw: a.rows,
+        snake: false,
+        res: add,
+        bias: a.biased,
+    )
+    self.cv.job(a.w, x, a.b, z, z, out, out, s)
+
+fn SaGpu.lin(self, a SaGLin, x gpu.Buffer, out gpu.Buffer, ntok int, add bool) gpu.Job
+    self.lin_at(a, x, 0, out, 0, ntok, add)
+
+## The product then the erf GELU.
+fn SaGpu.lin_gelu(self, a SaGLin, x gpu.Buffer, out gpu.Buffer, ntok int) List[gpu.Job]
+    if a.half
+        shape := dense.Shape(rows: a.rows, cols: a.cols, ntok: ntok, biased: a.biased)
+        return [self.fused[0].job(a.w, x, a.b, out, shape)]
+    n := ntok * a.rows
+    [self.lin(a, x, out, ntok, false), gpu.Job(p: self.gelu_p, bufs: [out], consts: [n], n: n)]
+
+## Each of `nrow` rows of `d` numbers of `x` from row `at`, divided by its length (at least `eps`) and then, with
+## `scale`, by `gain` element by element, into `out` (rows from 0).
+fn SaGpu.l2rows(self, x gpu.Buffer, at int, out gpu.Buffer, d int, nrow int, eps float, gain gpu.Buffer, scale bool) gpu.Job
+    gpu.Job(
+        p: self.l2_p,
+        bufs: [x, out, gain],
+        consts: [at, d, sa_bits(eps), if scale then 1 else 0],
+        n: nrow,
+    )
+
+fn sa_bits(x float) int
+    mut l := List[u8]()
+    l.push_f32_le(x)
+    bytes.from_list(l).i32_le(0)
+
+SA_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // The erf GELU in place (Numerical Recipes' erfc, about 1.2e-7).
+    kernel void sa_gelu(device float *x [[buffer(0)]], constant int &n [[buffer(1)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        float v = x[i];
+        float a = fabs(v) * 0.70710678118654752f;
+        float t = 1.0f / (1.0f + 0.5f * a);
+        float r = t * exp(-a * a - 1.26551223f + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f + t * (-0.18628806f
+            + t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f)))))))));
+        float e = v >= 0.0f ? 1.0f - r : r - 1.0f;
+        x[i] = 0.5f * v * (1.0f + e);
+    }
+
+    // A thread a row of d numbers: over its length, at least eps, then by gain with scale.
+    kernel void sa_l2(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], device const float *gain [[buffer(2)]],
+        constant int &at [[buffer(3)]], constant int &d [[buffer(4)]], constant int &epsb [[buffer(5)]],
+        constant int &scale [[buffer(6)]], uint r [[thread_position_in_grid]]) \{
+        long a = long(at + int(r)) * long(d);
+        long o = long(r) * long(d);
+        float s = 0.0f;
+        for (int i = 0; i < d; i++) s = fma(x[a + long(i)], x[a + long(i)], s);
+        float k = 1.0f / max(sqrt(s), as_type<float>(epsb));
+        for (int i = 0; i < d; i++) \{
+            float v = x[a + long(i)] * k;
+            if (scale != 0) v = v * gain[i];
+            out[o + long(i)] = v;
+        }
+    }
+"""
