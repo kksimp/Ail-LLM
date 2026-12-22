@@ -78,6 +78,8 @@ pub struct Q35Dev
     pmin int
     ## A pass's convolution leaves the delta rule its norms and factors (`q35_conv_pre`, `AIL_LLM_Q35_PRE`).
     pre bool
+    ## Command buffers of a prompt's first pass (`AIL_LLM_Q35_SPLIT`).
+    split int
     ## Kernels left out of every run, for timing only (`AIL_LLM_Q35_SKIP`).
     skip List[str]
     lnf gpu.Buffer
@@ -316,6 +318,7 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         patt: patt,
         pmin: pmin,
         pre: pre,
+        split: (env.get("AIL_LLM_Q35_SPLIT") else "16").to_int() else 16,
         skip: (env.get("AIL_LLM_Q35_SKIP") else "").split(","),
         lnf: fbuf(dev, m.norm)?,
         inv: fbuf(dev, m.inv_freq)?,
@@ -420,15 +423,92 @@ fn q35_mx_shape(kind str, bm int) quant.GemmX
 fn q35_ahead(m Model) int
     if m.d_map then (env.get("AIL_LLM_Q35_AHEAD") else "4").to_int() else 4 else 0
 
+## Whether the weights are read from the model's file into the GPU's memory, not copied from its mapping
+## (`AIL_LLM_Q35_READ=0`): 2.5 s against 4.6 for a 4B on an M2, and the file's pages do not count as the program's memory.
+fn q35_reads(m Model) bool
+    m.d_map and m.d_path != "" and (env.get("AIL_LLM_Q35_READ") else "") != "0"
+
 ## Asks the system to read the pages of a layer's matrices (std.fs.42).
 fn q35_need(m Model, l Layer)
-    if not m.d_map or (env.get("AIL_LLM_Q35_AHEAD") else "") == "0"
+    if not m.d_map
+        or (env.get("AIL_LLM_Q35_AHEAD") else "") == "0"
+        or q35_reads(m)
         return
     mut qs := [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
     if gd := l.gdn
         qs.push(gd.alpha else l.v)
     for q in qs
         fs.will_need(m.d, q.woff, q.rows * q.cols / 2)
+
+## A stretch of the model's file and its place in a stacked matrix.
+struct Q35Cut
+    at int
+    off int
+    n int
+
+## Copies every `of`-th of `cuts`, from the `k`-th: from the mapping `d`, or read from the file `path`. False when a read
+## fails.
+fn q35_copy_part(b gpu.Buffer, d bytes, path str, cuts List[Q35Cut], k int, of int) bool
+    mut i := k
+    if path != ""
+        mut r := file.open(path) else return false
+        while i < cuts.len()
+            c := cuts[i]
+            got := r.read_at(c.off, c.n) else return false
+            if got.len() != c.n
+                return false
+            b.put_range(c.at, got, 0, c.n)
+            i += of
+        r.close()
+        return true
+    while i < cuts.len()
+        b.put_range(cuts[i].at, d, cuts[i].off, cuts[i].n)
+        i += of
+    true
+
+## Bytes of a piece of a copy.
+Q35_CUT := 1048576
+
+## `gtk.upload_qmat_at` with a copy, by `tasks` tasks in pieces: most of a copy is the first touch of the file's pages and
+## of the buffer's. With a `path` the weights are read from that file, not through its mapping. Fewer than two tasks: `gtk.upload_qmat_at`.
+fn q35_stack(
+    dev gpu.Device,
+    d bytes,
+    path str,
+    cols int,
+    sps List[gtk.QSpan],
+    tasks int,
+) gtk.QMat ! gpu.GpuError
+    if tasks < 2
+        return gtk.upload_qmat_at(dev, d, cols, sps)
+    mut rows := 0
+    mut wn := 0
+    mut sn := 0
+    mut cuts := List[Q35Cut]()
+    for sp in sps
+        mut k := 0
+        while k < sp.w.len
+            n := (sp.w.len - k).min(Q35_CUT)
+            cuts.push(Q35Cut(at: wn + k, off: sp.w.off + k, n: n))
+            k += n
+        rows += sp.rows
+        wn += sp.w.len
+        sn += sp.sc.len
+    w := dev.buffer(wn)?
+    sc := dev.buffer(sn)?
+    bi := dev.buffer(sn)?
+    g := TaskGroup[bool]()
+    for k in 0..tasks
+        g.add(spawn q35_copy_part(w, d, path, cuts, k, tasks))
+    mut at := 0
+    for sp in sps
+        sc.put_range(at, d, sp.sc.off, sp.sc.len)
+        bi.put_range(at, d, sp.bi.off, sp.bi.len)
+        at += sp.sc.len
+    done := g.wait_all() else [false]
+    if done.contains(false)
+        return gpu.GpuError(why: "cannot read the weights")
+    gtk.QMat(rows: rows, cols: cols, w: w, sc: sc, bi: bi, bias: dev.buffer(8)?, has_bias: false)
 
 ## MLX 4-bit matrices of the model's file stacked into one on the device
 ## (rows one after another): its own pages where Metal can map a lone matrix
@@ -451,9 +531,14 @@ fn q35_mat(dev gpu.Device, m Model, qs List[QLin]) Q35Mat ! Fail
             bias: [],
         ))
         rows += q.rows
-    qm := gtk.upload_qmat_at(dev, m.d, qs[0].cols, sps) else err
+    tasks := (env.get("AIL_LLM_Q35_COPY") else "4").to_int() else 4
+    path := if q35_reads(m) then m.d_path else ""
+    # A lone matrix on a multiple of 16 bytes can be the file's own pages.
+    own := qs.len() == 1 and qs[0].woff % 16 == 0 and path == ""
+    copy := if own then 1 else tasks
+    qm := q35_stack(dev, m.d, path, qs[0].cols, sps, copy) else err
         return Fail(msg: "--gpu-token q35: {err}")
-    if m.d_map and (qs.len() > 1 or qs[0].woff % 16 != 0)
+    if m.d_map and not own
         for sp in sps
             fs.drop(m.d, sp.w.off, sp.w.len)
             fs.drop(m.d, sp.sc.off, sp.sc.len)
@@ -803,16 +888,26 @@ pub fn Q35Dev.run(self, m Model, xs List[float], pos int, nt int) int ! Fail
         t0 := time.mono_ns()
         js := self.jobs(pos, nt, sfmt)
         t1 := time.mono_ns()
-        self.dev.run_all(js) else err
+        self.run_jobs(js, pos == 0 and nt > 1) else err
             return Fail(msg: "--gpu-token q35: {err}")
         t2 := time.mono_ns()
         tk := self.tok.read_i32(1)[0]
         io.eprint("q35 time: {nt} tok at {pos}, {js.len()} jobs: build {(t1 - t0) / 1000} us, run_all {(t2 - t1) / 1000} us, read {(time.mono_ns() - t2) / 1000} us")
         return tk
     else
-        self.dev.run_all(self.jobs(pos, nt, sfmt)) else err
+        self.run_jobs(self.jobs(pos, nt, sfmt), pos == 0 and nt > 1) else err
             return Fail(msg: "--gpu-token q35: {err}")
     self.tok.read_i32(1)[0]
+
+## Runs `js` in order. A command buffer whose weights the GPU has not used yet starts late, 0.3 s in all for a 4B on an M2,
+## so a prompt's `first` pass goes in `split` command buffers: the first layers run while the next are made ready (556 ms
+## in one, 365 in 16).
+fn Q35Dev.run_jobs(self, js List[gpu.Job], first bool) ! gpu.GpuError
+    if not first or self.split < 2
+        return self.dev.run_all(js)
+    k := js.len()
+    n := self.split
+    self.dev.run_chunks([js[i * k / n..(i + 1) * k / n] for i in 0..n])?
 
 ## `AIL_LLM_Q35_PROF=1`: runs each job alone (its own command buffer and
 ## wait) and prints, on standard error, each kernel's milliseconds in the run.
