@@ -28,8 +28,9 @@ experts widen to Q8_0 within `AIL_LLM_WIDEN_MAX`). The I-quants IQ1_S, IQ1_M, IQ
 IQ3_XXS and IQ3_S, matrices and experts, run on AIL's `rows_iq1_*`, `rows_iq2_*` and `rows_iq3_*`
 kernels, read in place (`src/llm/iqk.ail`; the dequantized rows of `src/llm/iq.ail` are the
 reference, its codebooks in `src/llm/iq_grids.ail` generated from ggml's `ggml-common.h` by
-`tools/gen_iq_grids.py`). With `--act 8` IQ3_S matrices, where Q6_K prompts are about twice as fast
-(`AIL_LLM_WIDEN=0` keeps them in place, the low-memory form), and with
+`tools/gen_iq_grids.py`). With `--act 8` on fewer than 8 threads IQ3_S matrices, where Q6_K prompts are about twice as fast
+(`AIL_LLM_WIDEN=0` keeps them in place, the low-memory form; from 8 threads they stay in place, where decode is bound
+by memory; `AIL_LLM_WIDEN=iq3s` widens at any count), and with
 `AIL_LLM_WIDEN=1` (for the GPU options) all IQ3 and IQ1 ones load as Q6_K instead, value for value, where every super-block's
 Q6_K scale is an exact half (experts within `AIL_LLM_WIDEN_MAX`), at 4 to 6 times the memory. IQ4_XS
 matrices run in place on AIL's `rows_iq4_xs` (`qmoe_rows`). With `AIL_LLM_IQ2=copy` they and their

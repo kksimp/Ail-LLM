@@ -17,11 +17,18 @@ pub struct WhMat
 ## fill about 320 KiB in singles (AIL_LLM_WHISPER_TOKB bytes), a multiple of 4
 ## from 4 to 64, so a chunk's tokens stay in a 512 KiB second-level cache (Zen 3)
 ## while the kernel passes the weight rows over them: 64 for rows of 1,280, 16 for
-## the second MLP product's 5,120. AIL_LLM_WHISPER_TOKS sets the count outright.
+## the second MLP product's 5,120. With two threads a core (the encoder on every
+## logical core, `wh_encode_threads`) AIL's own heads blocks already fit the shared
+## second level, and 64 tokens a task did better: Eva's PC (5900X, 24 threads) mlp2
+## 838-881 ms a window instead of 1088-1113, 180 s encode 35.2 s instead of 36.9.
+## AIL_LLM_WHISPER_TOKS sets the count outright.
 fn wh_mm_toks(cols int) int
     n := (env.get("AIL_LLM_WHISPER_TOKS") else "").to_int() else 0
     if n > 0
         return n
+    pc := task.cores_physical()
+    if pc > 0 and task.threads() > pc
+        return 64
     b := (env.get("AIL_LLM_WHISPER_TOKB") else "").to_int() else 327680
     (b / (4 * cols.max(1)) / 4 * 4).max(4).min(64)
 
@@ -39,11 +46,13 @@ pub fn wh_mm_act(d bytes, m WhMat, bias List[float], xs List[float], nt int, gel
     nc := (nt + tk - 1) / tk
     th := task.threads().max(1)
     # About four tasks a thread (even out the last wave), parts of at least
-    # 48 rows; a pass of a few tokens (decode) takes parts of at least 256
-    # rows, where more tasks cost more than they share.
+    # 48 rows.
     want := (env.get("AIL_LLM_WHISPER_TASKS") else "").to_int() else 4
-    min_rows := if nt <= 8 then 256 else 48
-    rp := if nc >= want * th then 1 else ((want * th + nc - 1) / nc).min((m.rows + min_rows - 1) / min_rows).max(1)
+    # A pass of a few tokens (decode) reads each weight once: two parts a
+    # thread (AIL_LLM_WHISPER_DPARTS a thread), at least 32 rows each, so
+    # every thread streams its share of the weights.
+    dp := (env.get("AIL_LLM_WHISPER_DPARTS") else "").to_int() else 2
+    rp := if nt <= 8 then (dp * th).min((m.rows + 31) / 32).max(1) else if nc >= want * th then 1 else ((want * th + nc - 1) / nc).min((m.rows + 47) / 48).max(1)
     step := ((m.rows + rp - 1) / rp + 2) / 3 * 3
     np := (m.rows + step - 1) / step
     parts := [wh_mm_part(d, m, bias, xs, j % nc * tk, nt.min((j % nc + 1) * tk), j / nc * step, m.rows.min((j / nc + 1) * step), gelu) par for j in 0..np * nc]
@@ -55,8 +64,31 @@ pub fn wh_mm_act(d bytes, m WhMat, bias List[float], xs List[float], nt int, gel
         for p in parts
             out.extend(p)
         return out
+    # One token: its row is the parts end to end, joined here rather than in a region of one task.
+    if nt == 1
+        return parts.flatten()
     rows := [wh_mm_join(parts, t, tk, nc, step, m.rows) par for t in 0..nt]
     rows.flatten()
+
+## `mm` of one token by each matrix of `ms` (plus the bias of the same
+## index when it is not empty) in one parallel region: every matrix's rows
+## split as `mm_act` splits them for a pass of a few tokens. One list a matrix.
+pub fn wh_mm_one_n(d bytes, ms List[WhMat], bs List[List[float]], xs List[float]) List[List[float]]
+    th := task.threads().max(1)
+    dp := (env.get("AIL_LLM_WHISPER_DPARTS") else "").to_int() else 2
+    mut jobs := List[(int, int, int)]()
+    for i in 0..ms.len()
+        rp := (dp * th).min((ms[i].rows + 31) / 32).max(1)
+        step := ((ms[i].rows + rp - 1) / rp + 2) / 3 * 3
+        mut r := 0
+        while r < ms[i].rows
+            jobs.push((i, r, ms[i].rows.min(r + step)))
+            r += step
+    parts := [wh_mm_part(d, ms[jobs[j].0], bs[jobs[j].0], xs, 0, 1, jobs[j].1, jobs[j].2, false) par for j in 0..jobs.len()]
+    mut outs := [List[float]() for _i in 0..ms.len()]
+    for j in 0..jobs.len()
+        outs[jobs[j].0].extend(parts[j])
+    outs
 
 ## Rows `r0` to `r1 - 1` of `m` times tokens `a` to `b - 1`: `[t - a][r - r0]` flat.
 fn wh_mm_part(d bytes, m WhMat, bias List[float], xs List[float], a int, b int, r0 int, r1 int, gelu bool) List[float]
@@ -102,6 +134,9 @@ fn wh_mm_join(parts List[List[float]], t int, tk int, nc int, step int, rows int
 
 ## Layer norm of each of the `nt` tokens of `n` numbers in `xs`.
 pub fn wh_ln_rows(xs List[float], nt int, n int, w List[float], b List[float]) List[float]
+    # One token (decode): no parallel region for a single task.
+    if nt == 1
+        return wh_ln_one(xs, 0, n, w, b)
     rows := [wh_ln_one(xs, t * n, n, w, b) par for t in 0..nt]
     rows.flatten()
 
@@ -231,6 +266,8 @@ pub fn wh_attend16(q List[float], nq int, ks List[bytes], vs List[bytes], nk int
     hd := ns / nh
     nc := (nq + WH_ATT_TOKS - 1) / WH_ATT_TOKS
     parts := [wh_att16_part(q, ks, vs, nk, ns, hd, j / nc, j % nc * WH_ATT_TOKS, nq.min((j % nc + 1) * WH_ATT_TOKS)) par for j in 0..nh * nc]
+    if nq == 1
+        return parts.flatten()
     rows := [wh_att_join(parts, t, nc, nh, hd) par for t in 0..nq]
     rows.flatten()
 
@@ -242,7 +279,7 @@ fn wh_att16_part(q List[float], ks List[bytes], vs List[bytes], nk int, ns int, 
     mut o := List[float]()
     o.reserve((b - a) * hd)
     # Every row reaches all `nk` positions: `n0` is `nk` and `grp` above the row count.
-    o.attend_f16(qh, 0, b - a, hd, nk, b - a + 1, 0, ks, 2 * h * hd, 2 * ns, vs, 32 * h * hd, 1.0 / hd.to_float().sqrt(), 0.0)
+    o.attend_f16(qh, 0, b - a, hd, nk, b - a + 1, 0, ks, 2 * h * hd, 2 * ns, vs, 32 * h * hd, 1.0 / hd.to_float().sqrt(), 0.0, 0.0)
     o
 
 ## `nr` rows of `n` numbers widened to `w` with zeros.
@@ -277,6 +314,22 @@ pub fn wh_sinusoids(n int, ch int) List[float]
         for i in 0..half
             out.push(wh_f32r(t.to_float() * inv[i]).cos())
     [wh_f32r(x) for x in out]
+
+## `sinusoids` as rows: row `t` is `wh_sinusoids(n, ch)[t * ch..][..ch]`.
+pub fn wh_sinusoid_rows(n int, ch int) List[List[float]]
+    half := ch / 2
+    inc := 10000.0.ln() / (half - 1).to_float()
+    inv := [wh_f32r((-inc * i.to_float()).exp()) for i in 0..half]
+    [wh_sinusoid_row(t, inv, half) par for t in 0..n]
+
+fn wh_sinusoid_row(t int, inv List[float], half int) List[float]
+    mut out := List[float]()
+    out.reserve(2 * half)
+    for i in 0..half
+        out.push(wh_f32r(wh_f32r(t.to_float() * inv[i]).sin()))
+    for i in 0..half
+        out.push(wh_f32r(wh_f32r(t.to_float() * inv[i]).cos()))
+    out
 
 ## `x` rounded to single precision.
 pub fn wh_f32r(x float) float
@@ -473,3 +526,122 @@ fn wh_bessel_i0(x float) float
             assert(fb[i * 201 + k] >= 0.0)
             s += fb[i * 201 + k]
         assert(s > 0.0)
+
+# ---- the encoder over tokens as rows ----
+# The encoder keeps each token's numbers in a list of its own, so every step
+# after a product (bias, GELU, the residual add, layer norm, the attention
+# join) runs in the parallel tasks, one token at a time, with no flat copy of
+# all the tokens on one thread between products.
+
+## The `xs.len()` tokens of `xs` (rows of `m.cols` numbers) times the rows of
+## `m`: a row of `m.rows` numbers a token, plus `bias` when it is not empty;
+## then exact GELU with `act` 1, or added to the token's row of `res` with
+## `act` 2 (`res[t] + (product + bias)`, as `wh_add_all` after `mm`), or GELU
+## then `res[t]` added with `act` 3 (bias required for 3). The same
+## numbers as `wh_mm_act` and `wh_add_all` over the tokens end to end.
+pub fn wh_mm_rows(d bytes, m WhMat, bias List[float], xs List[List[float]], act int, res List[List[float]]) List[List[float]]
+    nt := xs.len()
+    tk := wh_mm_toks(m.cols)
+    nc := (nt + tk - 1) / tk
+    parts := [wh_mm_rpart(d, m, xs, c * tk, nt.min((c + 1) * tk)) par for c in 0..nc]
+    [wh_mm_row(parts, t, tk, m.rows, bias, act, res) par for t in 0..nt]
+
+## `mm_rows` (act 0: product plus bias) of the same tokens by each matrix of `ms`, in one parallel region for the
+## kernel parts of all of them, then one for each matrix's rows: one list of token rows a matrix (the same numbers).
+pub fn wh_mm_rows_n(d bytes, ms List[WhMat], bs List[List[float]], xs List[List[float]]) List[List[List[float]]]
+    nt := xs.len()
+    nm := ms.len()
+    tk := wh_mm_toks(ms[0].cols)
+    nc := (nt + tk - 1) / tk
+    parts := [wh_mm_rpart(d, ms[j / nc], xs, j % nc * tk, nt.min((j % nc + 1) * tk)) par for j in 0..nm * nc]
+    [[wh_mm_row_at(parts, i * nc, t, tk, ms[i].rows, bs[i]) par for t in 0..nt] for i in 0..nm]
+
+## Token `t`'s row of the matrix whose parts start at `parts[pb]` (`mm_row` act 0).
+fn wh_mm_row_at(parts List[List[float]], pb int, t int, tk int, n int, bias List[float]) List[float]
+    c := pb + t / tk
+    o := (t - t / tk * tk) * n
+    if bias.is_empty()
+        return parts[c][o..o + n]
+    [parts[c][o + i] + bias[i] for i in 0..n]
+
+## Tokens `a` to `b - 1` times every row of `m`: `[t - a][r]` flat.
+fn wh_mm_rpart(d bytes, m WhMat, xs List[List[float]], a int, b int) List[float]
+    mut sc := List[float]()
+    sc.reserve((b - a) * m.rows)
+    sc.scores32_f16_lists(xs, a, b - a, d, m.off, 2 * m.cols, m.cols, m.rows, 1.0)
+    sc
+
+## Token `t`'s row from `mm_rows`'s parts (chunks of `tk` tokens, `n` numbers a token).
+fn wh_mm_row(parts List[List[float]], t int, tk int, n int, bias List[float], act int, res List[List[float]]) List[float]
+    c := t / tk
+    o := (t - c * tk) * n
+    if bias.is_empty()
+        if act == 1
+            return [0.5 * parts[c][o + i] * (1.0 + (parts[c][o + i] * 0.7071067811865476).erf()) for i in 0..n]
+        if act == 2
+            return [res[t][i] + parts[c][o + i] for i in 0..n]
+        return parts[c][o..o + n]
+    if act == 1
+        return [0.5 * (parts[c][o + i] + bias[i]) * (1.0 + ((parts[c][o + i] + bias[i]) * 0.7071067811865476).erf()) for i in 0..n]
+    if act == 2
+        return [res[t][i] + (parts[c][o + i] + bias[i]) for i in 0..n]
+    if act == 3
+        return [0.5 * (parts[c][o + i] + bias[i]) * (1.0 + ((parts[c][o + i] + bias[i]) * 0.7071067811865476).erf()) + res[t][i] for i in 0..n]
+    [parts[c][o + i] + bias[i] for i in 0..n]
+
+## Layer norm (eps 1e-5) of each row of `xs`: `wh_ln_one`'s numbers.
+pub fn wh_ln_rrows(xs List[List[float]], w List[float], b List[float]) List[List[float]]
+    # Indexed: `par for x in xs` over a list of lists ran on one thread here.
+    [wh_ln_row(xs, t, w, b) par for t in 0..xs.len()]
+
+fn wh_ln_row(xs List[List[float]], t int, w List[float], b List[float]) List[float]
+    n := xs[t].len()
+    mean := xs[t].sum() / n.to_float()
+    mut ss := 0.0
+    for i in 0..n
+        ss += (xs[t][i] - mean) * (xs[t][i] - mean)
+    k := 1.0 / (ss / n.to_float() + 0.00001).sqrt()
+    [(xs[t][i] - mean) * k * w[i] + b[i] for i in 0..n]
+
+## `kv16` over keys and values as rows (`nk` of them, `ns` numbers each).
+pub fn wh_kv16_rows(k List[List[float]], v List[List[float]], ns int) (List[bytes], List[bytes])
+    nk := k.len()
+    nb := (nk + 15) / 16
+    ks := [wh_kv16r_keys(k, nk, ns, j) par for j in 0..nb]
+    vs := [wh_kv16r_values(v, nk, ns, j) par for j in 0..nb]
+    (ks, vs)
+
+fn wh_kv16r_keys(k List[List[float]], nk int, ns int, j int) bytes
+    mut out := List[u8]()
+    out.reserve(32 * ns)
+    for t in 16 * j..16 * j + 16
+        if t < nk
+            out.push_f16s_le(k[t])
+        else
+            out.push_f16s_le([0.0 for _c in 0..ns])
+    bytes.from_list(out)
+
+fn wh_kv16r_values(v List[List[float]], nk int, ns int, j int) bytes
+    mut out := List[u8]()
+    out.reserve(32 * ns)
+    for c in 0..ns
+        out.push_f16s_le([if 16 * j + t < nk then v[16 * j + t][c] else 0.0 for t in 0..16])
+    bytes.from_list(out)
+
+## `attend16` over queries as rows: a row of `ns` numbers a query.
+pub fn wh_attend16_rows(q List[List[float]], ks List[bytes], vs List[bytes], nk int, ns int, nh int) List[List[float]]
+    nq := q.len()
+    hd := ns / nh
+    nc := (nq + WH_ATT_TOKS - 1) / WH_ATT_TOKS
+    parts := [wh_att16r_part(q, ks, vs, nk, ns, hd, j / nc, j % nc * WH_ATT_TOKS, nq.min((j % nc + 1) * WH_ATT_TOKS)) par for j in 0..nh * nc]
+    [wh_att_join(parts, t, nc, nh, hd) par for t in 0..nq]
+
+fn wh_att16r_part(q List[List[float]], ks List[bytes], vs List[bytes], nk int, ns int, hd int, h int, a int, b int) List[float]
+    mut qh := List[float]()
+    qh.reserve((b - a) * hd)
+    for t in a..b
+        qh.extend(q[t][h * hd..h * hd + hd])
+    mut o := List[float]()
+    o.reserve((b - a) * hd)
+    o.attend_f16(qh, 0, b - a, hd, nk, b - a + 1, 0, ks, 2 * h * hd, 2 * ns, vs, 32 * h * hd, 1.0 / hd.to_float().sqrt(), 0.0, 0.0)
+    o
