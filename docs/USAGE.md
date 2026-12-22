@@ -2526,6 +2526,9 @@ convolutions. On Eva's PC (Ryzen 9 5900X, WSL2, 2026-12-20,
 | whole window, t12 | 7.4 s | 10.6-10.7 s | 21.8-22.6 s |
 | whole window, t24 | 7.3-7.4 s | 12.2-12.3 s | 23.6-23.8 s |
 
+Against main 6809751, whose AIL is newer, the gain on 4 noisy cloud cores is smaller (2026-12-22, same
+goal, medians of 3): pieces 29.7 against 31.9 s, whole window 25.3 against 26.7 s.
+
 More settings, for timing only:
 
 | setting | what it does | default |
