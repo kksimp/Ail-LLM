@@ -510,15 +510,16 @@ of both kernels on the model's own matrices instead of generating.
 SIMD group, SIMD groups a threadgroup, chunks in flight). `AIL_LLM_Q35_TIME=1` prints the
 host's time a step. On Metal the norms sum by SIMD group (`AIL_LLM_Q35_SUMS=tree`: threadgroup
 trees) and a SIMD group moves four state rows on (`AIL_LLM_Q35_GDN_ROWS=1|2|4|8`).
-The attention walks the caches once, with
-`AIL_LLM_Q35_ATT=8|16|32` SIMD groups a key head (16; `tree`: the form that stores its scores).
-The GPU reads the weights once while the model loads (`AIL_LLM_Q35_WARM=0`: not), and a prompt's
-products take tiles of 64 tokens (`AIL_LLM_Q35_TILE=32`).
+The attention walks the caches once, with `AIL_LLM_Q35_ATT=8|16` SIMD groups a key head (16;
+`tree`: the form that stores its scores), and a prompt's products take tiles of 64 tokens
+(`AIL_LLM_Q35_TILE=32`).
 `AIL_LLM_Q35_SKIP=NAMES` leaves kernels out, by the names `AIL_LLM_Q35_PROF` prints: for timing
 only, the tokens are then wrong. On an M2 a 4B model of this kind decoded 27.8 tokens a second in single
 precision, 25.7 before the overlap, 32.5 to 33.3 in mlx-lm, with the same 256 greedy tokens (2026-12-21).
 In half precision with the norms and state above: 34.4, against 32.9 in mlx-lm (medians of three runs, 198-token
-prompt, 2026-12-22), again with the same 256 tokens; the prompt took 1.29 s against 1.02 s.
+prompt, 2026-12-22), again with the same 256 tokens; the prompt took 1.29 s against 1.02 s. With the one-walk
+attention: 35.2 after 198 tokens and 33.7 after 953, where mlx-lm wrote 32.9 and 32.3; the 953-token prompt took
+4.6 s against 3.9 s.
 
 `./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
