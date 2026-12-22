@@ -2,6 +2,7 @@ use std.env
 use std.io
 use std.path
 use std.proc
+use std.task
 use std.os
 use std.time
 
@@ -782,7 +783,7 @@ fn tq2_widen() bool
 ## GPU's kernels take them only as Q8_0); with `--act 8` the CPU runs those
 ## as they are (AIL's `rows_q5_0` and `rows_iq4_nl`, `qmoe_rows`), and so
 ## does exact mode with `AIL_LLM_WIDEN=0`; and `iq_widens` for IQ3_S when `wide_iq` (`--act 8`,
-## where Q6_K prompts are about twice as fast) unless `AIL_LLM_WIDEN=0`, and
+## where Q6_K prompts are about twice as fast) below 8 threads (`iq3s_widens`) unless `AIL_LLM_WIDEN=0`, and
 ## for any IQ3 or IQ1 with `AIL_LLM_WIDEN=1` (they run on AIL's kernels in
 ## place otherwise, iqk.ail).
 fn widens(d bytes, t TensorInfo, wide_iq bool) bool
@@ -792,7 +793,18 @@ fn widens(d bytes, t TensorInfo, wide_iq bool) bool
         or (q8 and t.dtype == "IQ4_NL" and t.shape.len() == 3)
         or (t.dtype == "TQ1_0" and t.shape.len() == 3)
         or (t.dtype == "TQ2_0" and tq2_widen())
-        or (((wide_iq and t.dtype == "IQ3_S" and not iq_widen_off()) or iq_widen_on()) and iq_widens(d, t))
+        or (((wide_iq and t.dtype == "IQ3_S" and not iq_widen_off() and iq3s_widens()) or iq_widen_on()) and iq_widens(d, t))
+
+## Whether IQ3_S widens to Q6_K under `--act 8` at this thread count: below `IQ3S_INPLACE_THREADS`, where Q6_K's
+## kernels decode faster, or with `AIL_LLM_WIDEN=iq3s` at any count. From that many threads decode is bound by memory
+## and the widened bytes (about twice IQ3_S's) cost more than AIL's in-place kernel. 5900X `--act 8` decode, tok/s at
+## 6, 8 and 12 threads: widened 28.6, ~29, 28.7 (flat from 4); in place 25.4, 31.5, 31.1 on AIL 7197243d, and 32.3 at 6,
+## 36.5 at 12 with AIL's no-gather kernel for AMD (`riq3_nogather`); prompts 3-8% slower in place; one thread widened
+## 13.3, in place 5.0-6.4.
+fn iq3s_widens() bool
+    (env.get("AIL_LLM_WIDEN") else "") == "iq3s" or task.threads() < IQ3S_INPLACE_THREADS
+
+IQ3S_INPLACE_THREADS := 8
 
 ## Whether `AIL_LLM_WIDEN=1` asks for Q5_0 and IQ4_NL matrices as Q8_0 (for
 ## `--gpu-layers` and `--gpu-token`, whose kernels lack those formats).
@@ -906,15 +918,43 @@ fn widen_some(d bytes, g Gguf, wide Set[str])(bytes, Gguf)
 ## the file.
 fn push_batch(mut buf List[u8], d bytes, g Gguf, wide Set[str], out Gguf, batch List[str])
     tw := tq2_widen()
-    parts := [widen_part(d, g.tensors[n], wide.contains(n), tw) par for n in batch]
+    # One region over the tensors and the parts of the large IQ ones
+    # (`iq_q6_range`): a task that waited on a region of its own would make
+    # the pool start a worker in its place, which then stays for the whole
+    # run, one runnable thread more than the cores.
+    mut jk := List[int]()
+    mut j0 := List[int]()
+    mut j1 := List[int]()
+    for k in 0..batch.len()
+        t := g.tensors[batch[k]]
+        if wide.contains(batch[k]) and IQ_AS_Q6.contains(t.dtype)
+            n := t.nbytes / gguf_nbytes(t.dtype, 256)
+            mut s := 0
+            while s < n
+                jk.push(k)
+                j0.push(s)
+                j1.push(n.min(s + IQ_Q6_PART))
+                s += IQ_Q6_PART
+        else
+            jk.push(k)
+            j0.push(-1)
+            j1.push(-1)
+    parts := [
+        widen_job(d, g.tensors[batch[jk[j]]], wide.contains(batch[jk[j]]), tw, j0[j], j1[j]) par
+        for j in 0..jk.len()
+    ]
+    mut j := 0
     for k in 0..batch.len()
         o := out.tensors[batch[k]]
         while buf.len() < o.off
             buf.push(0.to_u8())
         t := g.tensors[batch[k]]
         if wide.contains(batch[k])
-            push_chunked(mut buf, parts[k], 0, parts[k].len())
+            while j < jk.len() and jk[j] == k
+                push_chunked(mut buf, parts[j], 0, parts[j].len())
+                j += 1
         else
+            j += 1
             push_chunked(mut buf, d, t.off, t.off + t.nbytes)
         assert(buf.len() == o.off + o.nbytes)
 
@@ -1094,6 +1134,13 @@ fn widen_batch_end(g Gguf, order List[str], i int) int
 
 ## Tensor `t` of `d` widened (to Q8_0; TQ1_0 to TQ2_0, or where `tq2w` (`tq2_widen`) both ternary types to Q4_0) where `wide`, else nothing (`widen_gguf`
 ## copies it from the file).
+## Super-blocks `s0` to `s1 - 1` of an IQ tensor widened (`iq_q6_range`), or
+## the whole tensor (`widen_part`) where `s0` is -1.
+fn widen_job(d bytes, t TensorInfo, wide bool, tq2w bool, s0 int, s1 int) bytes
+    if s0 < 0
+        return widen_part(d, t, wide, tq2w)
+    bytes.from_list(iq_q6_range(d, t, s0, s1))
+
 fn widen_part(d bytes, t TensorInfo, wide bool, tq2w bool) bytes
     if not wide
         return b""
