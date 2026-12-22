@@ -3175,6 +3175,7 @@ tools/trace.py         keystroke trace: serve against fresh runs, timings and eq
 tools/trace-prompt.txt the trace's fixed prompt text
 tools/ahead.py         work ahead over --http: paced sessions, off against on, equality
 tools/share.py         concurrent requests over --http: K clients, solo against shared, tok/s, latency, equality
+tools/servecheck.py    serve under load: 3 clients against one-shot runs, memory mappings left behind
 tools/modecheck.py     how far an opt-in mode moves tokens and logits from the default, and the speeds
 tools/kvcheck.py       `--kv i8` against f16: exactness, tokens, long prompts' memory and speed
 tools/samebits.py      same-bits test: logits and tokens of a tiny built-in model, hashed (samebits.expect)
