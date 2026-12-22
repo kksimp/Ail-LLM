@@ -528,8 +528,8 @@ SIMD group, SIMD groups a threadgroup, chunks in flight). `AIL_LLM_Q35_TIME=1` p
 host's time a step. On Metal the norms sum by SIMD group (`AIL_LLM_Q35_SUMS=tree`: threadgroup
 trees) and a SIMD group moves four state rows on (`AIL_LLM_Q35_GDN_ROWS=1|2|4|8`).
 The attention walks the caches once, with `AIL_LLM_Q35_ATT=8|16` SIMD groups a key head (16;
-`tree`: the form that stores its scores), and a prompt's products take tiles of 64 tokens
-(`AIL_LLM_Q35_TILE=32`).
+`tree`: the form that stores its scores), and a prompt's products take the smallest
+tile of 8, 16, 32 or 64 tokens that holds the pass (`AIL_LLM_Q35_TILE=32,64` leaves the others out).
 While loading, the system is asked for the model file's next four layers ahead of the copy to the
 GPU (`AIL_LLM_Q35_AHEAD=N`, 0 for none).
 `AIL_LLM_Q35_SKIP=NAMES` leaves kernels out, by the names `AIL_LLM_Q35_PROF` prints: for timing
