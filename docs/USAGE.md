@@ -391,6 +391,8 @@ tokens.
 A model with learned positions (GPT-2's `position_embd`, 1024 rows) takes no prompt longer than
 its table: the run (and a `serve` request) is refused with an error. Output stops where the table ends,
 and the run says how far it cut `-n`.
+`serve` also refuses a prompt that fills the context the model was made for, and one whose `ids` name a
+token the model doesn't have; its output stops where the context ends.
 `--stop STR` (repeatable) stops before `STR`; `--stop-line` at the first newline after
 non-whitespace output; `--stop-block` before the first line indented less than the first
 generated line (the end of an AIL or Python block). Output is streamed as soon as no rule
