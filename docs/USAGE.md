@@ -2551,9 +2551,15 @@ upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with 
 and a small kernel does the anti-aliased activation. The weights go from the file straight to the device, the CPU's
 copy is not loaded, and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
 job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
-(`SV_FRAMES=N` takes the first N frames, `SV_GPU_ONLY=1` leaves the CPU out). On software Vulkan (llvmpipe, 10 s clip) it is 95.8 dB whole and
-95.6 dB in pieces against PyTorch `float32`, and a whole conversion is 92 dB against the CPU vocoder's; its layers take 32 MB for the pieces, 214 MB for
-the whole clip. Times on a real GPU are still to be measured.
+(`SV_FRAMES=N` takes the first N frames, `SV_GPU_ONLY=1` leaves the CPU out). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip.
+
+The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip, 25b95f41, second pass of two processes; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
+
+| vocoder, 10 s clip | ail-llm `--gpu` | ail-llm, CPU | PyTorch on the GPU (MPS) |
+|---|---|---|---|
+| 96-frame pieces (the worker's) | 5.50-5.51 s, 94.8 dB | 18.4 s, 93.5 dB | 9.96-10.03 s, 94.5 dB |
+| whole window | 4.28 s, 94.9 dB | 14.7 s, 93.3 dB | not run (the engine's pieces are there for a limit of MPS) |
+| peak memory (footprint) | 776-839 MB | 1,749 MB | 2,806 MB |
 
 The vocoder alone on 4 x86-64 cores (cloud Xeon, 2026-12-20, 10 s clip, all on one box):
 
