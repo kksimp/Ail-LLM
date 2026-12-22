@@ -158,8 +158,8 @@ settings of the other engine.
 | song of 180 s, final | **331.1** (one run) | acestep.cpp 461.7 (one run) |
 | split 180 s into stems (`demucs`) | **10.0 to 10.4** (5 runs) | demucs-mlx 10.9 to 11.4 (3 runs) |
 | transcribe a 10.4 s clip, word times (`whisper`) | **2.8 to 3.9** | mlx-whisper 8.2 to 8.3 |
-| transcribe a 90 s song, with fallback | 26.5 to 26.8 | mlx-whisper 26.5 to 29.2 |
-| transcribe a 90 s song, `--no-fallback` | **13.9** | mlx-whisper 18.2 |
+| transcribe a 90 s song, with fallback, no previous text | **14.1 to 14.5** (3 runs) | mlx-whisper 28.1 to 28.6 (3 runs) |
+| the same, loading left out | **13.9 to 14.2** | mlx-whisper 23.5 to 24.1 |
 | align words, 180 s of speech (`fa-serve`) | **2.9 to 3.1** | PyTorch on the CPU 4.9 |
 | align words, 139 s of singing | **2.2** | PyTorch on the CPU 4.1 |
 | voice conversion, 10 s clip, 30 steps, loading left out (`seedvc`) | **31.2 to 36.8** | PyTorch on the GPU 70.7 to 75.2 |
@@ -172,12 +172,12 @@ Peak memory of the same runs:
 | final song of 180 s (memory footprint) | **1.65 GB** | acestep.cpp 1.73 GB |
 | final song of 30 s (resident memory) | **1.6 GB** | acestep.cpp 2.9 to 3.0 GB |
 | split into stems | **1.9 GB** | demucs-mlx 5.3 GB |
-| transcribe the song | **0.9 GB** | mlx-whisper 4.0 GB |
+| transcribe the song (memory footprint) | **0.62 GB** | mlx-whisper 3.1 to 3.2 GB |
 | align 180 s of speech | **0.67 GB** | PyTorch 1.36 GB |
 | voice conversion (memory footprint) | **1.4 GB** | PyTorch 6.1 GB |
 | voice converter's vocoder | **0.88 GB** | PyTorch 2.8 GB |
 
-demucs-mlx pushed this 8 GB Mac into swap in every run, which may cost it time; with more memory the two may be
+mlx-whisper loaded its Python from an external drive in the song's runs, so the row without loading is the fairer one. demucs-mlx pushed this 8 GB Mac into swap in every run, which may cost it time; with more memory the two may be
 closer. A draft song's peak is 1.7 GB. In a final song most of the lead is in loading and in turning the result into
 sound; the music model itself is 7 to 8% faster. The outputs are the other engine's where they can be compared: the same
 words and word times from the aligner (one word with a score of 0.0 aside), and the transcripts
@@ -217,8 +217,8 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
   llama.cpp; the exact mode reads it slower.
 - **Memory on the MLX file on the GPU.** More resident memory than mlx-lm: an MLX matrix
   is stored in several parts, which ail-llm copies once into one device buffer.
-- **Speech recognition on an NVIDIA card.** Once loaded, a 90 s song takes 10.4 to 11.2 s on an RTX 3070, where
-  openai-whisper takes 2.8 s ([Windows](#windows)).
+- **Speech recognition on an NVIDIA card.** Once loaded, a 90 s song takes 4.8 s on an RTX 3070, where
+  openai-whisper takes 2.8 s in a process that has already transcribed ([Windows](#windows)).
 - **The song planner.** 19.6 s for a Draft plan of 3 min against 17.7 to 17.8 s in acestep.cpp, and 85.1 to
   85.8 s against 79.4 to 80.6 s for a Final one (2026-12-20).
 - **Breadth on the GPU.** Most of llama.cpp's architectures run from GGUF files on the CPU
@@ -265,13 +265,14 @@ on CUDA:
 
 | clip | ail-llm Vulkan | ail-llm CUDA | openai-whisper |
 |---|---|---|---|
-| 60 s of speech, whole command | **9.4** | 9.8 | 13.3 |
-| 90 s song, whole command | **11.7** | 12.3 | 13.8 |
-| 90 s song, loading left out | 10.4 | 11.2 | **2.8** |
-| GPU memory | **1.5 GB** | 1.7 GB | 5.4 GB |
+| 60 s of speech, whole command | 5.2 | **4.9** | 13.4 |
+| 90 s song, whole command | 6.2 | **6.0** | 14.0 |
+| 90 s song, loading left out | 4.8 | 4.8 | **2.8** |
+| GPU memory | **1.9 GB** | 2.0 GB | 5.4 GB |
 
-The last speed row is openai-whisper's second transcription in a process; its first took 5.0 s. The whole command is shorter only because openai-whisper spends 8 s on loading. Once loaded it is about four times as
-fast: its encoder takes 1.0 s where ail-llm's takes 8.0 to 8.9 s. ail-llm's own CPU path takes 20.2 s for the song.
+One run each. The last speed row is openai-whisper's second transcription in a process; its first took 5.9 s. The whole
+command is shorter because openai-whisper spends 8 s on loading. Once both are warm it is 1.7 times as fast: its encoder
+takes 1.0 s where ail-llm's takes 3.5 s. ail-llm's own CPU path takes 20.3 s for the song.
 
 ## How it was measured
 
