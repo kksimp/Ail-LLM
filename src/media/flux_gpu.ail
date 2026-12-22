@@ -1,21 +1,10 @@
-# The image model's transformer on the GPU (`flux --gpu`): every block of a step in one submission.
-# The 4-bit matrices are mapped in place from the files (`Device.map_range`, no copy on Metal) and
-# multiplied with std.gpu's batched float product (`gemm_u4f`, f32 activations); the attention is
-# std.gpu's flash attention (`attn_flash_mx`, Metal) run over every position (the batch's positions
-# set past the last key, so nothing is masked); the norms, rotations and gates are std.gpu.dit's.
-# Where the device has no 32-lane SIMD groups (a software Vulkan, say), plain kernels of `FLUX_MSL`
-# do the products and the attention instead: slow, for checking. The time embedding, modulations,
-# patch embedding and the final norm and projection (one token, or 128 columns) stay on the CPU.
+# The image model's transformer on the GPU (`flux --gpu`): the embeddings, every block, the last norm and projection and the
+# sampler's step, a block a command buffer. The 4-bit matrices stay in the files' own pages on Metal where the files keep
+# them on 16 bytes, else they are copied once. The products and the attention are flux_gk.ail's; the norms, rotations and
+# gates std.gpu.dit's. Every step's modulations are made at once, before the first. A block's MLP and its output product go
+# in runs of `FLUX_GCT` tokens, so no buffer holds the wide middle of all tokens.
 use std.gpu
-use std.gpu.quant
-use std.gpu.token as gtk
-use std.gpu.dit
-
-## A 4-bit matrix on the device.
-struct FluxGMat
-    rows int
-    cols int
-    m gtk.QMat
+use std.time
 
 struct FluxGDBlock
     q FluxGMat
@@ -41,471 +30,398 @@ struct FluxGSBlock
     nq gpu.Buffer
     nk gpu.Buffer
 
-## The transformer on the device; `m` holds the small matrices the CPU runs (`blocks` and `singles`
-## empty) and the buffers of one step of `s` tokens.
+## The matrices outside the blocks.
+struct FluxGEnds
+    xe FluxGMat
+    ce FluxGMat
+    t1 FluxGMat
+    t2 FluxGMat
+    mi FluxGMat
+    mt FluxGMat
+    ms FluxGMat
+    no FluxGMat
+    po FluxGMat
+
+## The transformer on the device, with the buffers of a step of `s` tokens (`ntxt` of them text).
 pub struct FluxGDit
-    m FluxDit
-    dev gpu.Device
-    ps Map[str, gpu.Pipeline]
-    dk dit.DitKernels
-    ## gemm_u4f and the flash attention (32-lane SIMD groups), else the plain kernels.
-    simd bool
-    flash bool
+    k FluxGk
+    e FluxGEnds
     blocks List[FluxGDBlock]
     singles List[FluxGSBlock]
     s int
     ntxt int
+    ## The latent tokens, 128 numbers each, and their velocity.
+    lat gpu.Buffer
+    vel gpu.Buffer
+    ## The embedded text.
+    ctx gpu.Buffer
+    ## The stream of all tokens, and its norm.
     h gpu.Buffer
     n gpu.Buffer
+    ## Queries, keys and values side by side, then normed and turned; the keys and values as halves.
     pr gpu.Buffer
     qf gpu.Buffer
+    ## The keys, and once they are halves the attention's output.
     kf gpu.Buffer
     kh gpu.Buffer
     vh gpu.Buffer
-    att gpu.Buffer
+    ## A run of tokens: the gate and up products, the output product's input, the output.
+    gu gpu.Buffer
     jo gpu.Buffer
     y gpu.Buffer
+    ## Every step's modulations.
     mi gpu.Buffer
     mt gpu.Buffer
     ms gpu.Buffer
+    no gpu.Buffer
     cs gpu.Buffer
     sn gpu.Buffer
-    zero gpu.Buffer
-    upload_ms int
+    pub load_ms int
 
-## Columns of a single block's first product: q, k, v and the MLP's gate and up.
-FLUX_GW := 3 * FLUX_DIM + 2 * FLUX_MLP
+## Tokens of a run of the MLP.
+FLUX_GCT := 512
 
-## Tokens a tile of the batched product.
-FLUX_GBT := 32
+## Queries, keys and values of a token.
+FLUX_QKV := 3 * FLUX_DIM
 
-fn flux_gerr(e gpu.GpuError) Fail
-    Fail(msg: "flux --gpu: {e.why}")
-
-fn flux_gmat(dev gpu.Device, l FluxLin) FluxGMat ! Fail
-    if l.bias.len() > 0
-        return Fail(msg: "flux --gpu: a matrix with a bias")
-    w := dev.map_range(l.d, l.woff, l.wn) else err
-        return flux_gerr(err)
-    sc := dev.map_range(l.ds, l.soff, l.sn) else err
-        return flux_gerr(err)
-    bi := dev.map_range(l.db, l.boff, l.bn) else err
-        return flux_gerr(err)
-    zb := dev.buffer(8) else err
-        return flux_gerr(err)
-    FluxGMat(rows: l.rows, cols: l.cols, m: gtk.QMat(
-        rows: l.rows,
-        cols: l.cols,
-        w: w,
-        sc: sc,
-        bi: bi,
-        bias: zb,
-        has_bias: false,
-    ))
-
-fn flux_gvec(dev gpu.Device, xs List[f32]) gpu.Buffer ! Fail
-    b := dev.buffer(4 * xs.len().max(1)) else err
-        return flux_gerr(err)
-    if xs.len() > 0
-        b.write_f32([x.to_float() for x in xs])
-    b
-
-fn flux_gbuf(dev gpu.Device, n int) gpu.Buffer ! Fail
-    dev.buffer(4 * n.max(1)) else err
-        return flux_gerr(err)
-
-## Opens the GPU and maps the transformer of `dir` for steps of `ntxt` text and `nimg` image tokens,
-## with the rotation tables `cs` and `sn` of all positions.
-pub fn flux_gdit_open(dir str, ntxt int, nimg int, cs List[f32], sn List[f32]) FluxGDit ! Fail
+## Maps the transformer of `dir` for `steps` steps of `ntxt` text and `nimg` image tokens, with the rotation tables `cs` and `sn` of
+## all positions.
+pub fn flux_gdit_open(
+    k FluxGk,
+    dir str,
+    ntxt int,
+    nimg int,
+    steps int,
+    cs List[f32],
+    sn List[f32],
+) FluxGDit ! Fail
     t0 := time.now_ms()
-    dev := gpu.open() else err
-        return Fail(msg: "flux --gpu: no GPU ({err.why})")
-    simd := dev.msl_simd() and (env.get("AIL_FLUX_GPU_PLAIN") else "") != "1"
-    flash := simd and dev.msl() and not dev.spirv()
-    lib := dev.library(FLUX_MSL) else err
-        return Fail(msg: "flux --gpu: kernels: {err.why}")
-    dk := dit.open(dev) else err
-        return Fail(msg: "flux --gpu: std.gpu.dit: {err.why}")
-    mut ps := Map[str, gpu.Pipeline]()
-    for e in ["flux_g_gemm", "flux_g_attn"]
-        ps[e] = lib.pipeline(dev, e) else err
-            return Fail(msg: "flux --gpu: {e}: {err.why}")
-    if simd
-        ps["gemm"] = quant.gemm_f_pipeline_threads(dev, FLUX_GBT, 64, 32, 256, true, false) else err
-            return Fail(msg: "flux --gpu: gemm_u4f: {err.why}")
     s := ntxt + nimg
-    if flash
-        ps["flash"] = quant.attn_flash_mx_pipeline(dev, FLUX_HD, quant.flash_mx_knob(s)) else err
-            return Fail(msg: "flux --gpu: attn_flash_mx: {err.why}")
     d := flux_open_dir(dir)?
     mut blocks := List[FluxGDBlock]()
     mut i := 0
-    while d.t.contains("transformer_blocks.{i}.attn.to_q.weight")
+    while d.t.contains("transformer_blocks.{i}.attn.to_q.weight") and i < flux_layers()
         p := "transformer_blocks.{i}"
         blocks.push(FluxGDBlock(
-            q: flux_gmat(dev, d.lin("{p}.attn.to_q")?)?,
-            k: flux_gmat(dev, d.lin("{p}.attn.to_k")?)?,
-            v: flux_gmat(dev, d.lin("{p}.attn.to_v")?)?,
-            o: flux_gmat(dev, d.lin("{p}.attn.to_out")?)?,
-            aq: flux_gmat(dev, d.lin("{p}.attn.add_q_proj")?)?,
-            ak: flux_gmat(dev, d.lin("{p}.attn.add_k_proj")?)?,
-            av: flux_gmat(dev, d.lin("{p}.attn.add_v_proj")?)?,
-            ao: flux_gmat(dev, d.lin("{p}.attn.to_add_out")?)?,
-            nq: flux_gvec(dev, d.vec("{p}.attn.norm_q.weight")?)?,
-            nk: flux_gvec(dev, d.vec("{p}.attn.norm_k.weight")?)?,
-            naq: flux_gvec(dev, d.vec("{p}.attn.norm_added_q.weight")?)?,
-            nak: flux_gvec(dev, d.vec("{p}.attn.norm_added_k.weight")?)?,
-            ffi: flux_gmat(dev, d.lin("{p}.ff.linear_in")?)?,
-            ffo: flux_gmat(dev, d.lin("{p}.ff.linear_out")?)?,
-            fci: flux_gmat(dev, d.lin("{p}.ff_context.linear_in")?)?,
-            fco: flux_gmat(dev, d.lin("{p}.ff_context.linear_out")?)?,
+            q: k.mat(d.lin("{p}.attn.to_q")?)?,
+            k: k.mat(d.lin("{p}.attn.to_k")?)?,
+            v: k.mat(d.lin("{p}.attn.to_v")?)?,
+            o: k.mat(d.lin("{p}.attn.to_out")?)?,
+            aq: k.mat(d.lin("{p}.attn.add_q_proj")?)?,
+            ak: k.mat(d.lin("{p}.attn.add_k_proj")?)?,
+            av: k.mat(d.lin("{p}.attn.add_v_proj")?)?,
+            ao: k.mat(d.lin("{p}.attn.to_add_out")?)?,
+            nq: k.vec(d.vec("{p}.attn.norm_q.weight")?)?,
+            nk: k.vec(d.vec("{p}.attn.norm_k.weight")?)?,
+            naq: k.vec(d.vec("{p}.attn.norm_added_q.weight")?)?,
+            nak: k.vec(d.vec("{p}.attn.norm_added_k.weight")?)?,
+            ffi: k.mat(d.lin("{p}.ff.linear_in")?)?,
+            ffo: k.mat(d.lin("{p}.ff.linear_out")?)?,
+            fci: k.mat(d.lin("{p}.ff_context.linear_in")?)?,
+            fco: k.mat(d.lin("{p}.ff_context.linear_out")?)?,
         ))
         i += 1
     mut singles := List[FluxGSBlock]()
     i = 0
-    while d.t.contains("single_transformer_blocks.{i}.attn.to_out.weight")
+    while d.t.contains("single_transformer_blocks.{i}.attn.to_out.weight") and i < flux_layers()
         p := "single_transformer_blocks.{i}.attn"
         singles.push(FluxGSBlock(
-            qkvm: flux_gmat(dev, d.lin("{p}.to_qkv_mlp_proj")?)?,
-            o: flux_gmat(dev, d.lin("{p}.to_out")?)?,
-            nq: flux_gvec(dev, d.vec("{p}.norm_q.weight")?)?,
-            nk: flux_gvec(dev, d.vec("{p}.norm_k.weight")?)?,
+            qkvm: k.mat(d.lin("{p}.to_qkv_mlp_proj")?)?,
+            o: k.mat(d.lin("{p}.to_out")?)?,
+            nq: k.vec(d.vec("{p}.norm_q.weight")?)?,
+            nk: k.vec(d.vec("{p}.norm_k.weight")?)?,
         ))
         i += 1
-    m := FluxDit(
-        exact: (env.get("AIL_FLUX_EXACT") else "") == "1",
-        xe: flux_ql(d, "x_embedder")?,
-        ce: flux_ql(d, "context_embedder")?,
-        t1: flux_ql(d, "time_guidance_embed.linear_1")?,
-        t2: flux_ql(d, "time_guidance_embed.linear_2")?,
-        mi: flux_ql(d, "double_stream_modulation_img.linear")?,
-        mt: flux_ql(d, "double_stream_modulation_txt.linear")?,
-        ms: flux_ql(d, "single_stream_modulation.linear")?,
-        blocks: [],
-        singles: [],
-        no: flux_ql(d, "norm_out.linear")?,
-        po: flux_ql(d, "proj_out")?,
+    e := FluxGEnds(
+        xe: k.mat(d.lin("x_embedder")?)?,
+        ce: k.mat(d.lin("context_embedder")?)?,
+        t1: k.mat(d.lin("time_guidance_embed.linear_1")?)?,
+        t2: k.mat(d.lin("time_guidance_embed.linear_2")?)?,
+        mi: k.mat(d.lin("double_stream_modulation_img.linear")?)?,
+        mt: k.mat(d.lin("double_stream_modulation_txt.linear")?)?,
+        ms: k.mat(d.lin("single_stream_modulation.linear")?)?,
+        no: k.mat(d.lin("norm_out.linear")?)?,
+        po: k.mat(d.lin("proj_out")?)?,
     )
+    ct := FLUX_GCT.min(s)
     FluxGDit(
-        m: m,
-        dev: dev,
-        ps: ps,
-        dk: dk,
-        simd: simd,
-        flash: flash,
+        k: k,
+        e: e,
         blocks: blocks,
         singles: singles,
         s: s,
         ntxt: ntxt,
-        h: flux_gbuf(dev, s * FLUX_DIM)?,
-        n: flux_gbuf(dev, s * FLUX_DIM)?,
-        pr: flux_gbuf(dev, s * FLUX_GW)?,
-        qf: flux_gbuf(dev, s * FLUX_DIM)?,
-        kf: flux_gbuf(dev, s * FLUX_DIM)?,
-        kh: flux_gbuf(dev, s * FLUX_DIM / 2)?,
-        vh: flux_gbuf(dev, s * FLUX_DIM / 2)?,
-        att: flux_gbuf(dev, s * FLUX_DIM)?,
-        jo: flux_gbuf(dev, s * (FLUX_DIM + FLUX_MLP))?,
-        y: flux_gbuf(dev, s * FLUX_DIM)?,
-        mi: flux_gbuf(dev, 6 * FLUX_DIM)?,
-        mt: flux_gbuf(dev, 6 * FLUX_DIM)?,
-        ms: flux_gbuf(dev, 3 * FLUX_DIM)?,
-        cs: flux_gvec(dev, cs)?,
-        sn: flux_gvec(dev, sn)?,
-        zero: flux_gbuf(dev, 64)?,
-        upload_ms: time.now_ms() - t0,
+        lat: k.buf(nimg * 128)?,
+        vel: k.buf(nimg * 128)?,
+        ctx: k.buf(ntxt * FLUX_DIM)?,
+        h: k.buf(s * FLUX_DIM)?,
+        n: k.buf(s * FLUX_DIM)?,
+        pr: k.buf(s * FLUX_QKV)?,
+        qf: k.buf(s * FLUX_DIM)?,
+        kf: k.buf(s * FLUX_DIM)?,
+        kh: k.buf(s * FLUX_DIM / 2)?,
+        vh: k.buf(s * FLUX_DIM / 2)?,
+        gu: k.buf(ct * 2 * FLUX_MLP)?,
+        jo: k.buf(ct * (FLUX_DIM + FLUX_MLP))?,
+        y: k.buf(s * FLUX_DIM)?,
+        mi: k.buf(steps * e.mi.rows)?,
+        mt: k.buf(steps * e.mt.rows)?,
+        ms: k.buf(steps * e.ms.rows)?,
+        no: k.buf(steps * e.no.rows)?,
+        cs: k.vec(cs)?,
+        sn: k.vec(sn)?,
+        load_ms: time.now_ms() - t0,
     )
 
-fn flux_fbits(x float) int
-    mut l := List[u8]()
-    l.push_f32_le(x)
-    bytes.from_list(l).i32_le(0)
+## Gives the matrices and buffers back.
+pub fn FluxGDit.release(self)
+    for b in self.blocks
+        for m in [b.q, b.k, b.v, b.o, b.aq, b.ak, b.av, b.ao, b.ffi, b.ffo, b.fci, b.fco]
+            m.release()
+        for v in [b.nq, b.nk, b.naq, b.nak]
+            v.release()
+    for b in self.singles
+        for m in [b.qkvm, b.o]
+            m.release()
+        for v in [b.nq, b.nk]
+            v.release()
+    e := self.e
+    for m in [e.xe, e.ce, e.t1, e.t2, e.mi, e.mt, e.ms, e.no, e.po]
+        m.release()
+    for b in [
+        self.lat,
+        self.vel,
+        self.ctx,
+        self.h,
+        self.n,
+        self.pr,
+        self.qf,
+        self.kf,
+        self.kh,
+        self.vh,
+        self.gu,
+        self.jo,
+        self.y,
+        self.mi,
+        self.mt,
+        self.ms,
+        self.no,
+        self.cs,
+        self.sn,
+    ]
+        b.release()
 
-## `out[t * os + ob + r]` (tokens `t0..t0 + nt` of `x`, `x` and `out` token-major from their
-## starts) the product of `a` by token `t` of `x` (`a.cols` numbers a token).
-fn FluxGDit.prod(
-    self,
-    a FluxGMat,
-    x gpu.Buffer,
-    t0 int,
-    nt int,
-    out gpu.Buffer,
-    os int,
-    ob int,
-) gpu.Job
-    xo := 4 * t0 * a.cols
-    oo := 4 * t0 * os
-    if self.simd
-        return quant.gemm_f_job_threads(
-            self.ps["gemm"],
-            a.m.w,
-            a.m.sc,
-            a.m.bi,
-            x,
-            a.m.bias,
-            out,
-            a.rows,
-            a.cols,
-            nt,
-            64,
-            1,
-            false,
-            FLUX_GBT,
-            64,
-            256,
-            os,
-            ob,
-            [0, 0, 0, xo, 0, oo],
-        )
-    gpu.Job(
-        p: self.ps["flux_g_gemm"],
-        bufs: [a.m.w, x, a.m.sc, a.m.bi, out],
-        consts: [a.rows, a.cols / 64, os, ob],
-        n: nt * a.rows * 64,
-        tg: 64,
-        offs: [0, xo, 0, 0, oo],
+## The embedded text from the encoder's states `pe` (`FLUX_PE` numbers a token) and the modulations of the timesteps `ts`,
+## one a step, which `step` then takes by number.
+pub fn FluxGDit.condition(self, pe gpu.Buffer, ts List[float]) ! Fail
+    k := self.k
+    n := ts.len()
+    e := self.e
+    x := k.vec([flux_time_freqs(t) for t in ts].flatten())?
+    a := k.buf(n * FLUX_DIM)?
+    b := k.buf(n * FLUX_DIM)?
+    k.run([[
+        k.prod(e.ce, FluxAt(b: pe), self.ntxt, FluxAt(b: self.ctx), FLUX_DIM, 0),
+        k.prod(e.t1, FluxAt(b: x), n, FluxAt(b: a), FLUX_DIM, 0),
+        k.silu(a, b, n * FLUX_DIM),
+        k.prod(e.t2, FluxAt(b: b), n, FluxAt(b: a), FLUX_DIM, 0),
+        k.silu(a, b, n * FLUX_DIM),
+        k.prod(e.mi, FluxAt(b: b), n, FluxAt(b: self.mi), e.mi.rows, 0),
+        k.prod(e.mt, FluxAt(b: b), n, FluxAt(b: self.mt), e.mt.rows, 0),
+        k.prod(e.ms, FluxAt(b: b), n, FluxAt(b: self.ms), e.ms.rows, 0),
+        k.prod(e.no, FluxAt(b: b), n, FluxAt(b: self.no), e.no.rows, 0),
+    ]])?
+    for v in [x, a, b]
+        v.release()
+
+## A modulation of one step: `chunk`s of `FLUX_DIM` numbers from byte `at` of `b`.
+struct FluxGMod
+    b gpu.Buffer
+    at int
+
+## Layer norm (no weight) of tokens `t0..t0 + nt` of `h` into `n`, then `* (1 + scale) + shift` with the modulation chunks
+## `sc` and `sh` of `md` (std.gpu.66).
+fn FluxGDit.ln_mod(self, md FluxGMod, sc int, sh int, t0 int, nt int) gpu.Job
+    o := 4 * t0 * FLUX_DIM
+    self.k.dk.ln_mod(
+        self.h,
+        md.b,
+        self.n,
+        FLUX_DIM,
+        0.000001,
+        sc * FLUX_DIM,
+        sh * FLUX_DIM,
+        nt,
+        [o, md.at, o],
     )
 
-## Layer norm (no weight) of tokens `t0..t0 + nt` of `x` into `out`, then `* (1 + scale) + shift`
-## with the modulation chunks `sc` and `sh` of `md` (std.gpu.66).
-fn FluxGDit.ln_mod(
-    self,
-    x gpu.Buffer,
-    out gpu.Buffer,
-    md gpu.Buffer,
-    sc int,
-    sh int,
-    t0 int,
-    nt int,
-) gpu.Job
-    o := 4 * t0 * FLUX_DIM
-    self.dk.ln_mod(x, md, out, FLUX_DIM, 0.000001, sc * FLUX_DIM, sh * FLUX_DIM, nt, [o, 0, o])
+## Tokens `t0..t0 + nt` of `h` `+= gate * y` (`y` at its own token `yt`), the gate the modulation chunk `g` of `md` (std.gpu.66).
+fn FluxGDit.add_gated(self, yt int, md FluxGMod, g int, t0 int, nt int) gpu.Job
+    self.k.dk.add_gated(
+        self.h,
+        self.y,
+        md.b,
+        FLUX_DIM,
+        g * FLUX_DIM,
+        nt,
+        [4 * t0 * FLUX_DIM, 4 * yt * FLUX_DIM, md.at],
+    )
 
-## `x += gate * y` for tokens `t0..t0 + nt` (`y` from its start at token `t0` too), the gate the
-## modulation chunk `g` of `md` (std.gpu.66).
-fn FluxGDit.add_gated(
-    self,
-    x gpu.Buffer,
-    y gpu.Buffer,
-    md gpu.Buffer,
-    g int,
-    t0 int,
-    nt int,
-) gpu.Job
-    o := 4 * t0 * FLUX_DIM
-    self.dk.add_gated(x, y, md, FLUX_DIM, g * FLUX_DIM, nt, [o, o, 0])
-
-## Each head of columns `c0..c0 + FLUX_DIM` of tokens `t0..t0 + nt` of `pr` (`FLUX_GW` a token):
-## RMS norm with `w`, then the rotation of position `t0 + t`, into `out` (`FLUX_DIM` a token) (std.gpu.66).
+## Each head of columns `c0..c0 + FLUX_DIM` of tokens `t0..t0 + nt` of `pr`: RMS norm with `w`, then the rotation of position
+## `t0 + t`, into `out` (std.gpu.66).
 fn FluxGDit.norm_rope(self, w gpu.Buffer, c0 int, out gpu.Buffer, t0 int, nt int) gpu.Job
-    self.dk.norm_rope(
+    self.k.dk.norm_rope(
         self.pr,
         w,
         self.cs,
         self.sn,
         out,
-        FLUX_GW,
+        FLUX_QKV,
         c0,
         FLUX_HEADS,
         FLUX_HD,
         0.00001,
         t0,
         nt,
-        [4 * t0 * FLUX_GW, 0, 0, 0, 4 * t0 * FLUX_DIM],
+        [4 * t0 * FLUX_QKV, 0, 0, 0, 4 * t0 * FLUX_DIM],
     )
 
-## The attention of every token over every token: queries `qf`, keys and values `kh`, `vh`
-## (halves), into `att`; all token-major, `FLUX_DIM` a token.
+## The attention of every token over every token, from `qf`, `kf` and the values in `pr`, into `kf`.
 fn FluxGDit.attention(self) List[gpu.Job]
-    s := self.s
-    sb := flux_fbits(1.0 / FLUX_HD.to_float().sqrt())
-    if self.flash
-        f := quant.flash_mx_knob(s)
-        # every query at a position past the last key, the one part covering exactly the `s` keys
-        return [gpu.Job(
-            p: self.ps["flash"],
-            bufs: [self.qf, self.kh, self.vh, self.att, self.zero],
-            consts: [s - 1, s, FLUX_HEADS, 1, sb, FLUX_DIM, 1, s],
-            n: quant.attn_flash_mx_tgs(f, s, FLUX_HEADS, 1, 1) * 32 * f.nsg,
-            tg: 32 * f.nsg,
-        )]
-    [gpu.Job(
-        p: self.ps["flux_g_attn"],
-        bufs: [self.qf, self.kh, self.vh, self.att],
-        consts: [s, FLUX_HEADS, sb],
-        n: s * FLUX_HEADS,
-        tg: 64,
-    )]
-
-## The keys (`kf`) and values (columns `vc0..` of `vx`, `vc` a token) of all tokens as halves, then
-## the attention.
-fn FluxGDit.attend(self, vx gpu.Buffer, vc int, vc0 int) List[gpu.Job]
-    mut js := [
-        self.dk.half(self.kf, self.kh, FLUX_DIM, 0, FLUX_DIM, self.s),
-        self.dk.half(vx, self.vh, vc, vc0, FLUX_DIM, self.s),
+    dk := self.k.dk
+    [
+        dk.half(self.kf, self.kh, FLUX_DIM, 0, FLUX_DIM, self.s),
+        dk.half(self.pr, self.vh, FLUX_QKV, 2 * FLUX_DIM, FLUX_DIM, self.s),
+        self.k.attend(
+            self.qf,
+            self.kh,
+            self.vh,
+            self.kf,
+            FLUX_HEADS,
+            1,
+            0,
+            self.s,
+            self.s - 1,
+            self.s,
+        ),
     ]
-    js.extend(self.attention())
-    js
 
-## The jobs of a double-stream block: text tokens `0..ntxt` with the text weights and `mt`, image
-## tokens after them with the image weights and `mi`, in the shared stream `h`.
-fn FluxGDit.double_jobs(self, b FluxGDBlock) List[gpu.Job]
+fn flux_gtok(b gpu.Buffer, t int) FluxAt
+    FluxAt(b: b, off: t * FLUX_DIM)
+
+## The MLP of a double-stream block's tokens `t0..t0 + nt` from `n` onto `h`, in runs.
+fn FluxGDit.mlp(self, mut js List[gpu.Job], up FluxGMat, down FluxGMat, md FluxGMod, t0 int, nt int)
+    k := self.k
+    mut t := t0
+    while t < t0 + nt
+        m := (t0 + nt - t).min(FLUX_GCT)
+        js.extend(k.prod_glu(
+            up,
+            0,
+            FLUX_MLP,
+            flux_gtok(self.n, t),
+            m,
+            FluxAt(b: self.jo),
+            FLUX_MLP,
+            self.gu,
+        ))
+        js.push(k.prod(down, FluxAt(b: self.jo), m, FluxAt(b: self.y), FLUX_DIM, 0))
+        js.push(self.add_gated(0, md, 5, t, m))
+        t += m
+
+## The jobs of a double-stream block: text tokens `0..ntxt` with the text weights and `mt`, image tokens after them with the
+## image weights and `mi`, in the shared stream `h`.
+fn FluxGDit.double_jobs(self, b FluxGDBlock, mi FluxGMod, mt FluxGMod) List[gpu.Job]
+    k := self.k
     nt := self.ntxt
     ni := self.s - nt
+    txt := flux_gtok(self.n, 0)
+    img := flux_gtok(self.n, nt)
+    pt := FluxAt(b: self.pr)
+    pi := FluxAt(b: self.pr, off: nt * FLUX_QKV)
     mut js := [
-        self.ln_mod(self.h, self.n, self.mt, 1, 0, 0, nt),
-        self.ln_mod(self.h, self.n, self.mi, 1, 0, nt, ni),
-        self.prod(b.aq, self.n, 0, nt, self.pr, FLUX_GW, 0),
-        self.prod(b.ak, self.n, 0, nt, self.pr, FLUX_GW, FLUX_DIM),
-        self.prod(b.av, self.n, 0, nt, self.pr, FLUX_GW, 2 * FLUX_DIM),
-        self.prod(b.q, self.n, nt, ni, self.pr, FLUX_GW, 0),
-        self.prod(b.k, self.n, nt, ni, self.pr, FLUX_GW, FLUX_DIM),
-        self.prod(b.v, self.n, nt, ni, self.pr, FLUX_GW, 2 * FLUX_DIM),
+        self.ln_mod(mt, 1, 0, 0, nt),
+        self.ln_mod(mi, 1, 0, nt, ni),
+        k.prod(b.aq, txt, nt, pt, FLUX_QKV, 0),
+        k.prod(b.ak, txt, nt, pt, FLUX_QKV, FLUX_DIM),
+        k.prod(b.av, txt, nt, pt, FLUX_QKV, 2 * FLUX_DIM),
+        k.prod(b.q, img, ni, pi, FLUX_QKV, 0),
+        k.prod(b.k, img, ni, pi, FLUX_QKV, FLUX_DIM),
+        k.prod(b.v, img, ni, pi, FLUX_QKV, 2 * FLUX_DIM),
         self.norm_rope(b.naq, 0, self.qf, 0, nt),
         self.norm_rope(b.nak, FLUX_DIM, self.kf, 0, nt),
         self.norm_rope(b.nq, 0, self.qf, nt, ni),
         self.norm_rope(b.nk, FLUX_DIM, self.kf, nt, ni),
     ]
-    js.extend(self.attend(self.pr, FLUX_GW, 2 * FLUX_DIM))
+    js.extend(self.attention())
     js.extend([
-        self.prod(b.ao, self.att, 0, nt, self.y, FLUX_DIM, 0),
-        self.prod(b.o, self.att, nt, ni, self.y, FLUX_DIM, 0),
-        self.add_gated(self.h, self.y, self.mt, 2, 0, nt),
-        self.add_gated(self.h, self.y, self.mi, 2, nt, ni),
-        self.ln_mod(self.h, self.n, self.mt, 4, 3, 0, nt),
-        self.ln_mod(self.h, self.n, self.mi, 4, 3, nt, ni),
-        self.prod(b.fci, self.n, 0, nt, self.pr, FLUX_GW, 3 * FLUX_DIM),
-        self.prod(b.ffi, self.n, nt, ni, self.pr, FLUX_GW, 3 * FLUX_DIM),
-        self.dk.swiglu(self.pr, self.jo, FLUX_GW, 3 * FLUX_DIM, FLUX_MLP, FLUX_MLP, 0, self.s),
-        self.prod(b.fco, self.jo, 0, nt, self.y, FLUX_DIM, 0),
-        self.prod(b.ffo, self.jo, nt, ni, self.y, FLUX_DIM, 0),
-        self.add_gated(self.h, self.y, self.mt, 5, 0, nt),
-        self.add_gated(self.h, self.y, self.mi, 5, nt, ni),
+        k.prod(b.ao, flux_gtok(self.kf, 0), nt, flux_gtok(self.y, 0), FLUX_DIM, 0),
+        k.prod(b.o, flux_gtok(self.kf, nt), ni, flux_gtok(self.y, nt), FLUX_DIM, 0),
+        self.add_gated(0, mt, 2, 0, nt),
+        self.add_gated(nt, mi, 2, nt, ni),
+        self.ln_mod(mt, 4, 3, 0, nt),
+        self.ln_mod(mi, 4, 3, nt, ni),
     ])
+    self.mlp(mut js, b.fci, b.fco, mt, 0, nt)
+    self.mlp(mut js, b.ffi, b.ffo, mi, nt, ni)
     js
 
 ## The jobs of a single-stream block over all tokens of `h`.
-fn FluxGDit.single_jobs(self, b FluxGSBlock) List[gpu.Job]
+fn FluxGDit.single_jobs(self, b FluxGSBlock, ms FluxGMod) List[gpu.Job]
+    k := self.k
     s := self.s
     jw := FLUX_DIM + FLUX_MLP
     mut js := [
-        self.ln_mod(self.h, self.n, self.ms, 1, 0, 0, s),
-        self.prod(b.qkvm, self.n, 0, s, self.pr, FLUX_GW, 0),
+        self.ln_mod(ms, 1, 0, 0, s),
+        k.prod_rows(b.qkvm, 0, FLUX_QKV, flux_gtok(self.n, 0), s, FluxAt(b: self.pr), FLUX_QKV, 0),
         self.norm_rope(b.nq, 0, self.qf, 0, s),
         self.norm_rope(b.nk, FLUX_DIM, self.kf, 0, s),
     ]
-    js.extend(self.attend(self.pr, FLUX_GW, 2 * FLUX_DIM))
-    js.extend([
-        self.dk.cols(self.att, self.jo, FLUX_DIM, 0, FLUX_DIM, jw, 0, s),
-        self.dk.swiglu(self.pr, self.jo, FLUX_GW, 3 * FLUX_DIM, FLUX_MLP, jw, FLUX_DIM, s),
-        self.prod(b.o, self.jo, 0, s, self.y, FLUX_DIM, 0),
-        self.add_gated(self.h, self.y, self.ms, 2, 0, s),
-    ])
+    js.extend(self.attention())
+    mut t := 0
+    while t < s
+        m := (s - t).min(FLUX_GCT)
+        mut c := k.dk.cols(self.kf, self.jo, FLUX_DIM, 0, FLUX_DIM, jw, 0, m)
+        c.offs = [4 * t * FLUX_DIM, 0]
+        js.push(c)
+        js.extend(k.prod_glu(
+            b.qkvm,
+            FLUX_QKV,
+            FLUX_MLP,
+            flux_gtok(self.n, t),
+            m,
+            FluxAt(b: self.jo, off: FLUX_DIM),
+            jw,
+            self.gu,
+        ))
+        js.push(k.prod(b.o, FluxAt(b: self.jo), m, FluxAt(b: self.y), FLUX_DIM, 0))
+        js.push(self.add_gated(0, ms, 2, t, m))
+        t += m
     js
 
-fn flux_gput(b gpu.Buffer, xs List[f32])
-    b.write_f32([x.to_float() for x in xs])
-
-## `flux_dit_forward` with the blocks on the GPU: the velocity of the `nimg` latent tokens.
-pub fn flux_gdit_forward(
-    g FluxGDit,
-    lat List[f32],
-    nimg int,
-    ctx List[f32],
-    t float,
-) List[f32] ! Fail
-    m := g.m
-    temb := flux_time_embed(m, t)
-    st := flux_silu_list(temb)
-    flux_gput(g.mi, flux_dm(m, m.mi, st, 1))
-    flux_gput(g.mt, flux_dm(m, m.mt, st, 1))
-    flux_gput(g.ms, flux_dm(m, m.ms, st, 1))
-    flux_gput(g.h, [ctx, flux_dm(m, m.xe, lat, nimg)].flatten())
-    mut js := List[gpu.Job]()
-    for b in g.blocks
-        js.extend(g.double_jobs(b))
-    for b in g.singles
-        js.extend(g.single_jobs(b))
-    g.dev.run_all(js) else err
-        return flux_gerr(err)
-    hs := g.h.read_f32(g.s * FLUX_DIM)
-    xo := [v.to_f32() for v in hs[g.ntxt * FLUX_DIM..]]
-    e := flux_dm(m, m.no, st, 1)
-    flux_dm(
-        m,
-        m.po,
-        flux_ln_mod(xo, nimg, FLUX_DIM, e[..FLUX_DIM], e[FLUX_DIM..2 * FLUX_DIM], 0.000001),
-        nimg,
-    )
-
-FLUX_MSL := """
-    #ifdef __METAL_VERSION__
-    #include <metal_stdlib>
-    using namespace metal;
-    #endif
-
-    static inline float flux_g_bf(ushort u) \{ return as_type<float>(uint(u) << 16); }
-
-    // The plain product: one row of an MLX 4-bit matrix (groups of 64, bf16 scales and biases) by one token a threadgroup of 64,
-    // out[t * os + ob + row].
-    kernel void flux_g_gemm(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
-        device const ushort *sc [[buffer(2)]], device const ushort *bi [[buffer(3)]], device float *out [[buffer(4)]],
-        constant int &rows [[buffer(5)]], constant int &groups [[buffer(6)]], constant int &os [[buffer(7)]], constant int &ob [[buffer(8)]],
-        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
-        threadgroup float red[64];
-        uint row = gid % uint(rows);
-        uint tt = gid / uint(rows);
-        x += long(tt) * long(groups) * 64;
-        float s = 0.0f;
-        for (int g = int(t); g < groups; g += 64) \{
-            device const uchar *p = w + (long(row) * long(groups) + long(g)) * 32;
-            float a = 0.0f;
-            float xs = 0.0f;
-            for (int j = 0; j < 32; j++) \{
-                uint b = uint(p[j]);
-                float x0 = x[g * 64 + 2 * j];
-                float x1 = x[g * 64 + 2 * j + 1];
-                a += float(b & 15u) * x0 + float(b >> 4) * x1;
-                xs += x0 + x1;
-            }
-            long k = long(row) * long(groups) + long(g);
-            s += flux_g_bf(sc[k]) * a + flux_g_bf(bi[k]) * xs;
-        }
-        red[t] = s;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k = 32; k > 0; k >>= 1) \{
-            if (t < k) red[t] += red[t + k];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (t == 0) out[long(tt) * long(os) + long(ob) + long(row)] = red[0];
-    }
-
-    // The plain attention: one (token, head) a thread over all s positions with a running softmax; queries f32 (128 nh a token),
-    // keys and values halves in the same layout, out f32.
-    kernel void flux_g_attn(device const float *q [[buffer(0)]], device const half *kh [[buffer(1)]], device const half *vh [[buffer(2)]],
-        device float *out [[buffer(3)]], constant int &s [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &sb [[buffer(6)]],
-        uint i [[thread_position_in_grid]]) \{
-        if (int(i) >= s * nh) return;
-        int t = int(i) / nh;
-        int h = int(i) % nh;
-        long qo = long(t) * long(128 * nh) + long(128 * h);
-        float sc = as_type<float>(sb);
-        float o[128];
-        for (int d = 0; d < 128; d++) o[d] = 0.0f;
-        float mx = -1.0e30f;
-        float l = 0.0f;
-        for (int p = 0; p < s; p++) \{
-            long ko = long(p) * long(128 * nh) + long(128 * h);
-            float dot = 0.0f;
-            for (int d = 0; d < 128; d++) dot += q[qo + d] * float(kh[ko + d]);
-            dot *= sc;
-            float mn = max(mx, dot);
-            float a = exp(mx - mn);
-            float e = exp(dot - mn);
-            l = l * a + e;
-            for (int d = 0; d < 128; d++) o[d] = o[d] * a + e * float(vh[ko + d]);
-            mx = mn;
-        }
-        for (int d = 0; d < 128; d++) out[qo + d] = o[d] / l;
-    }
-"""
+## The velocity of the latent tokens `lat` at timestep number `i` of `condition` into `vel`, then with `dt` not 0
+## `lat += dt * vel`.
+pub fn FluxGDit.step(self, i int, dt float) ! Fail
+    k := self.k
+    nt := self.ntxt
+    ni := self.s - nt
+    e := self.e
+    mi := FluxGMod(b: self.mi, at: 4 * i * e.mi.rows)
+    mt := FluxGMod(b: self.mt, at: 4 * i * e.mt.rows)
+    ms := FluxGMod(b: self.ms, at: 4 * i * e.ms.rows)
+    mut chunks := [[
+        k.dk.cols(self.ctx, self.h, FLUX_DIM, 0, FLUX_DIM, FLUX_DIM, 0, nt),
+        k.prod(e.xe, FluxAt(b: self.lat), ni, flux_gtok(self.h, nt), FLUX_DIM, 0),
+    ]]
+    for b in self.blocks
+        chunks.push(self.double_jobs(b, mi, mt))
+    for b in self.singles
+        chunks.push(self.single_jobs(b, ms))
+    mut last := [
+        self.ln_mod(FluxGMod(b: self.no, at: 4 * i * e.no.rows), 0, 1, nt, ni),
+        k.prod(e.po, flux_gtok(self.n, nt), ni, FluxAt(b: self.vel), 128, 0),
+    ]
+    if dt != 0.0
+        last.push(k.axpy(self.lat, self.vel, dt, ni * 128))
+    chunks.push(last)
+    k.run(chunks)?

@@ -1,0 +1,455 @@
+# What the stages of `ail-llm flux --gpu` share: the device, the 4-bit matrices on it, the product of a run of a matrix's
+# rows by tokens, and the attention. On Metal the product is std.gpu's MLX-shaped one (`gemm_x`, half fragments; `AIL_FLUX_GEMM`
+# is another shape, or `u4f` for the older product) and the attention std.gpu's flash attention (`attn_flash_mx`). Where the
+# device has no 32-lane SIMD groups (a software Vulkan, say), or with AIL_FLUX_GPU_PLAIN=1, plain kernels of `FLUX_MSL` do
+# both instead: slow, for checking. AIL_FLUX_GPU_HALF=1 has them round weights and activations to half precision, as the
+# MLX-shaped product does.
+use std.env
+use std.file
+use std.fs
+use std.gpu
+use std.gpu.dit
+use std.gpu.quant
+use std.safetensors
+
+## The device and the kernels every stage uses.
+pub struct FluxGk
+    pub dev gpu.Device
+    pub dk dit.DitKernels
+    pub ps Map[str, gpu.Pipeline]
+    ## The products and the attention on SIMD groups, else the plain kernels.
+    pub simd bool
+    pub flash bool
+    mx quant.GemmX
+    ## `gemm_u4f` in place of the MLX-shaped product.
+    old bool
+    fm quant.FlashMx
+    zero gpu.Buffer
+
+## A 4-bit matrix on the device: weights, scales, group offsets, and the bias added to a product's row (`has_bias`).
+pub struct FluxGMat
+    pub rows int
+    pub cols int
+    w gpu.Buffer
+    sc gpu.Buffer
+    bi gpu.Buffer
+    bias gpu.Buffer
+    has_bias bool
+
+pub fn flux_gerr(e gpu.GpuError) Fail
+    Fail(msg: "flux --gpu: {e.why}")
+
+## The shape of the product on Metal: the fastest measured on an M2 for prompts of 512 tokens (std.gpu's `GemmX`).
+FLUX_GEMM := "64 64 32 hmma nopf"
+
+## Opens the GPU for steps whose attention spans up to `span` tokens.
+pub fn flux_gk_open(span int) FluxGk ! Fail
+    dev := gpu.open() else err
+        return Fail(msg: "flux --gpu: no GPU ({err.why})")
+    if not dev.msl()
+        return Fail(msg: "flux --gpu: {dev.name()} does not run std.gpu's MSL kernels")
+    simd := dev.msl_simd() and not dev.spirv() and (env.get("AIL_FLUX_GPU_PLAIN") else "") != "1"
+    half := if (env.get("AIL_FLUX_GPU_HALF") else "") == "1" then 1 else 0
+    lib := dev.library("#define FG_HALF {half}\n{FLUX_MSL}") else err
+        return Fail(msg: "flux --gpu: kernels: {err.why}")
+    dk := dit.open(dev) else err
+        return Fail(msg: "flux --gpu: std.gpu.dit: {err.why}")
+    mut ps := Map[str, gpu.Pipeline]()
+    for e in ["flux_g_gemm", "flux_g_attn", "flux_g_silu", "flux_g_axpy"]
+        ps[e] = lib.pipeline(dev, e) else err
+            return Fail(msg: "flux --gpu: {e}: {err.why}")
+    want := env.get("AIL_FLUX_GEMM") else FLUX_GEMM
+    old := want == "u4f"
+    mut mx := quant.gemm_x_parse(if old then FLUX_GEMM else want)
+    fm := quant.flash_mx_knob(span)
+    if simd
+        if old
+            ps["gemm"] = quant.gemm_f_pipeline_threads(dev, 32, 64, 32, 256, true, false) else err
+                return Fail(msg: "flux --gpu: gemm_u4f: {err.why}")
+        else
+            ps["gemm"] = quant.gemm_x_pipeline(dev, mx) else err
+                return Fail(msg: "flux --gpu: gemm_x: {err.why}")
+            mut g := mx
+            g.glu = true
+            ps["glu"] = quant.gemm_x_pipeline(dev, g) else err
+                return Fail(msg: "flux --gpu: gemm_x glu: {err.why}")
+        ps["flash"] = quant.attn_flash_mx_pipeline(dev, FLUX_HD, fm) else err
+            return Fail(msg: "flux --gpu: attn_flash_mx: {err.why}")
+    zero := dev.buffer(256) else err
+        return flux_gerr(err)
+    zero.write_f32([0.0 for _ in 0..64])
+    FluxGk(dev: dev, dk: dk, ps: ps, simd: simd, flash: simd, mx: mx, old: old, fm: fm, zero: zero)
+
+## What the device runs the products and the attention with, for the reports.
+pub fn FluxGk.how(self) str
+    if not self.simd
+        return "{self.dev.name()}, plain kernels"
+    p := if self.old then "gemm_u4f" else "gemm_x {self.mx.name()}"
+    "{self.dev.name()}, {p}, flash {self.fm.name(FLUX_HD)}"
+
+## A buffer of `n` singles.
+pub fn FluxGk.buf(self, n int) gpu.Buffer ! Fail
+    self.dev.buffer(4 * n.max(1)) else err
+        return flux_gerr(err)
+
+## The singles `xs` in a buffer.
+pub fn FluxGk.vec(self, xs List[f32]) gpu.Buffer ! Fail
+    b := self.buf(xs.len())?
+    flux_gput(b, xs)
+    b
+
+pub fn flux_gput(b gpu.Buffer, xs List[f32])
+    if xs.len() > 0
+        b.write_f32([x.to_float() for x in xs])
+
+## The `n` bytes at `off` of a mapped file on the device: the file's own pages on Metal where they start on 16 bytes, else a
+## copy, and then the file's pages are given back.
+fn FluxGk.pages(self, d bytes, off int, n int) gpu.Buffer ! Fail
+    b := self.dev.map_range(d, off, n) else err
+        return flux_gerr(err)
+    if off % 16 != 0 or self.dev.spirv()
+        fs.drop(d, off, n)
+    b
+
+pub fn FluxGk.mat(self, l FluxLin) FluxGMat ! Fail
+    FluxGMat(
+        rows: l.rows,
+        cols: l.cols,
+        w: self.pages(l.d, l.woff, l.wn)?,
+        sc: self.pages(l.ds, l.soff, l.sn)?,
+        bi: self.pages(l.db, l.boff, l.bn)?,
+        bias: if l.bias.is_empty() then self.zero else self.vec(l.bias)?,
+        has_bias: not l.bias.is_empty(),
+    )
+
+## A matrix of the shape of `l` with nothing in it yet (`FluxGMat.fill`).
+pub fn FluxGk.empty_mat(self, l FluxLin) FluxGMat ! Fail
+    FluxGMat(
+        rows: l.rows,
+        cols: l.cols,
+        w: self.buf(l.wn / 4)?,
+        sc: self.buf((l.sn + 3) / 4)?,
+        bi: self.buf((l.bn + 3) / 4)?,
+        bias: self.zero,
+        has_bias: false,
+    )
+
+## Copies `l` (of the same shape) over the matrix and gives the file's pages back.
+pub fn FluxGMat.fill(self, l FluxLin) ! Fail
+    if l.rows != self.rows or l.cols != self.cols or not l.bias.is_empty()
+        return Fail(msg: "flux --gpu: the layers' matrices differ in shape")
+    self.w.put_range(0, l.d, l.woff, l.wn)
+    self.sc.put_range(0, l.ds, l.soff, l.sn)
+    self.bi.put_range(0, l.db, l.boff, l.bn)
+    fs.drop(l.d, l.woff, l.wn)
+    fs.drop(l.ds, l.soff, l.sn)
+    fs.drop(l.db, l.boff, l.bn)
+
+pub fn FluxGMat.release(self)
+    for b in [self.w, self.sc, self.bi]
+        b.release()
+    if self.has_bias
+        self.bias.release()
+
+pub fn flux_fbits(x float) int
+    mut l := List[u8]()
+    l.push_f32_le(x)
+    bytes.from_list(l).i32_le(0)
+
+## Tokens and where they are: token `t`'s numbers start `off` numbers into `b` plus `t` strides.
+pub struct FluxAt
+    pub b gpu.Buffer
+    pub off int = 0
+
+## `out[t * os + ob + r]` the product of row `r0 + r` (`r < rows`) of `a` by token `t` of `x` (`nt` tokens of `a.cols`
+## numbers), plus the row's bias where `a` has one.
+pub fn FluxGk.prod_rows(
+    self,
+    a FluxGMat,
+    r0 int,
+    rows int,
+    x FluxAt,
+    nt int,
+    out FluxAt,
+    os int,
+    ob int,
+) gpu.Job
+    g := a.cols / 64
+    offs := [r0 * a.cols / 2, 2 * r0 * g, 2 * r0 * g, 4 * x.off, 4 * r0, 4 * out.off]
+    if not self.simd
+        return gpu.Job(
+            p: self.ps["flux_g_gemm"],
+            bufs: [a.w, a.sc, a.bi, x.b, a.bias, out.b],
+            consts: [rows, g, os, ob, if a.has_bias then 1 else 0],
+            n: nt * rows * 64,
+            tg: 64,
+            offs: if a.has_bias then offs else [offs[0], offs[1], offs[2], offs[3], 0, offs[5]],
+        )
+    at := if a.has_bias then offs else [offs[0], offs[1], offs[2], offs[3], 0, offs[5]]
+    if self.old
+        return quant.gemm_f_job_threads(
+            self.ps["gemm"],
+            a.w,
+            a.sc,
+            a.bi,
+            x.b,
+            a.bias,
+            out.b,
+            rows,
+            a.cols,
+            nt,
+            64,
+            1,
+            a.has_bias,
+            32,
+            64,
+            256,
+            os,
+            ob,
+            at,
+        )
+    quant.gemm_x_job(
+        self.ps["gemm"],
+        self.mx,
+        a.w,
+        a.sc,
+        a.bi,
+        x.b,
+        a.bias,
+        out.b,
+        rows,
+        a.cols,
+        nt,
+        64,
+        1,
+        a.has_bias,
+        os,
+        ob,
+        at,
+    )
+
+## `prod_rows` with every row.
+pub fn FluxGk.prod(self, a FluxGMat, x FluxAt, nt int, out FluxAt, os int, ob int) gpu.Job
+    self.prod_rows(a, 0, a.rows, x, nt, out, os, ob)
+
+## The gated product: rows `r0..r0 + hw` of `a` the gate, the `hw` after them the other factor, `silu(gate) * factor` at
+## `out[t * os + i]`. `tmp` holds `2 * hw` numbers a token where the device needs two steps.
+pub fn FluxGk.prod_glu(
+    self,
+    a FluxGMat,
+    r0 int,
+    hw int,
+    x FluxAt,
+    nt int,
+    out FluxAt,
+    os int,
+    tmp gpu.Buffer,
+) List[gpu.Job]
+    if self.simd and not self.old
+        mut m := self.mx
+        m.glu = true
+        g := a.cols / 64
+        return [quant.gemm_x_job_ex(
+            self.ps["glu"],
+            m,
+            a.w,
+            a.sc,
+            a.bi,
+            x.b,
+            a.bias,
+            out.b,
+            out.b,
+            hw,
+            a.cols,
+            nt,
+            64,
+            1,
+            false,
+            os,
+            0,
+            [r0 * a.cols / 2, 2 * r0 * g, 2 * r0 * g, 4 * x.off, 0, 4 * out.off],
+        )]
+    mut j := self.dk.swiglu(tmp, out.b, 2 * hw, 0, hw, os, 0, nt)
+    j.offs = [0, 4 * out.off]
+    [self.prod_rows(a, r0, 2 * hw, x, nt, FluxAt(b: tmp), 2 * hw, 0), j]
+
+## The attention of query tokens `t0..t0 + nq` of `q` (f32, `nkv * rep` heads of `FLUX_HD` side by side) over `k`, `v` (halves,
+## `nkv` heads a token) into the same tokens of `out`: query `t0 + t` sees positions `0..min(pos + t + 1, span)`.
+pub fn FluxGk.attend(
+    self,
+    q gpu.Buffer,
+    k gpu.Buffer,
+    v gpu.Buffer,
+    out gpu.Buffer,
+    nkv int,
+    rep int,
+    t0 int,
+    nq int,
+    pos int,
+    span int,
+) gpu.Job
+    sb := flux_fbits(1.0 / FLUX_HD.to_float().sqrt())
+    row := nkv * rep * FLUX_HD
+    at := 4 * t0 * row
+    if self.flash
+        f := self.fm
+        return gpu.Job(
+            p: self.ps["flash"],
+            bufs: [q, k, v, out, self.zero],
+            consts: [pos, nq, nkv, rep, sb, row, 1, span],
+            n: quant.attn_flash_mx_tgs(f, nq, nkv, rep, 1) * 32 * f.nsg,
+            tg: 32 * f.nsg,
+            offs: [at, 0, 0, at, 0],
+        )
+    gpu.Job(
+        p: self.ps["flux_g_attn"],
+        bufs: [q, k, v, out],
+        consts: [nq, nkv, rep, sb, pos, span],
+        n: nq * nkv * rep,
+        tg: 64,
+        offs: [at, 0, 0, at],
+    )
+
+## `out[i] = silu(x[i])` for `n` numbers.
+pub fn FluxGk.silu(self, x gpu.Buffer, out gpu.Buffer, n int) gpu.Job
+    gpu.Job(p: self.ps["flux_g_silu"], bufs: [x, out], consts: [n], n: n, tg: 64)
+
+## `x[i] += a * y[i]` for `n` numbers.
+pub fn FluxGk.axpy(self, x gpu.Buffer, y gpu.Buffer, a float, n int) gpu.Job
+    gpu.Job(p: self.ps["flux_g_axpy"], bufs: [x, y], consts: [n, flux_fbits(a)], n: n, tg: 64)
+
+## Runs `chunks` in order, a command buffer each, so the screen gets its turns.
+pub fn FluxGk.run(self, chunks List[List[gpu.Job]]) ! Fail
+    self.dev.run_chunks(chunks) else err
+        return flux_gerr(err)
+
+## Layers and blocks a check runs: AIL_FLUX_LAYERS, or all.
+pub fn flux_layers() int
+    (env.get("AIL_FLUX_LAYERS") else "").to_int() else 1000
+
+## What `flux --gpu` reads of the model folder, in the order it uses it: the text encoder's layers it runs, the
+## transformer, the VAE's decoder. Empty where a file can't be read; loading it then says why.
+pub fn flux_ahead_spans(model str) List[AditSpan]
+    mut out := List[AditSpan]()
+    mut want := [("text_encoder", "layers.{i}.") for i in 0..FLUX_TE_TAPS[2]]
+    want.extend([("transformer", ""), ("vae", "decoder.")])
+    mut dir := ""
+    mut at := List[(str, safetensors.Entry)]()
+    for w in want
+        if w.0 != dir
+            dir = w.0
+            at = flux_entries("{model}/{dir}")
+        for e in [e for e in at if e.1.name.starts_with(w.1)].sorted(by: |e| (e.0, e.1.start))
+            k := out.len() - 1
+            if k >= 0 and out[k].path == e.0 and out[k].off + out[k].n == e.1.start
+                out[k].n = out[k].n + e.1.len
+            else
+                out.push(AditSpan(path: e.0, off: e.1.start, n: e.1.len))
+    out
+
+fn flux_entries(dir str) List[(str, safetensors.Entry)]
+    mut out := List[(str, safetensors.Entry)]()
+    names := fs.list_dir(dir) else return out
+    for name in names.sorted()
+        if not name.ends_with(".safetensors")
+            continue
+        d := fs.map("{dir}/{name}") else return out
+        h := safetensors.read(d) else return out
+        out.extend([("{dir}/{name}", e) for e in h.tensors])
+    out
+
+FLUX_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    #if FG_HALF
+    #define FG_R(x) float(half(x))
+    #else
+    #define FG_R(x) (x)
+    #endif
+
+    static inline float flux_g_bf(ushort u) \{ return as_type<float>(uint(u) << 16); }
+
+    // The plain product: one row of an MLX 4-bit matrix (groups of 64, bf16 scales and biases) by one token a threadgroup of 64,
+    // out[t * os + ob + row].
+    kernel void flux_g_gemm(device const uchar *w [[buffer(0)]], device const ushort *sc [[buffer(1)]], device const ushort *bi [[buffer(2)]],
+        device const float *x [[buffer(3)]], device const float *bias [[buffer(4)]], device float *out [[buffer(5)]],
+        constant int &rows [[buffer(6)]], constant int &groups [[buffer(7)]], constant int &os [[buffer(8)]], constant int &ob [[buffer(9)]],
+        constant int &hasb [[buffer(10)]],
+        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
+        threadgroup float red[64];
+        uint row = gid % uint(rows);
+        uint tt = gid / uint(rows);
+        x += long(tt) * long(groups) * 64;
+        float s = 0.0f;
+        for (int g = int(t); g < groups; g += 64) \{
+            long k = long(row) * long(groups) + long(g);
+            device const uchar *p = w + k * 32;
+            float a = flux_g_bf(sc[k]);
+            float c = flux_g_bf(bi[k]);
+            for (int j = 0; j < 32; j++) \{
+                uint b = uint(p[j]);
+                float x0 = FG_R(x[g * 64 + 2 * j]);
+                float x1 = FG_R(x[g * 64 + 2 * j + 1]);
+                s += FG_R(a * float(b & 15u) + c) * x0 + FG_R(a * float(b >> 4) + c) * x1;
+            }
+        }
+        red[t] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 32; k > 0; k >>= 1) \{
+            if (t < k) red[t] += red[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (t == 0) \{
+            float r = red[0];
+            // read in place whether or not it is there: a driver may do the load before the test
+            r += bias[hasb != 0 ? row : 0u] * float(hasb);
+            out[long(tt) * long(os) + long(ob) + long(row)] = r;
+        }
+    }
+
+    // The plain attention: one (token, head) a thread with a running softmax over the positions it sees; queries f32
+    // (128 numbers a head, nkv rep heads a token), keys and values halves (nkv heads a token), out f32.
+    kernel void flux_g_attn(device const float *q [[buffer(0)]], device const half *kh [[buffer(1)]], device const half *vh [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &nq [[buffer(4)]], constant int &nkv [[buffer(5)]], constant int &rep [[buffer(6)]],
+        constant int &sb [[buffer(7)]], constant int &pos [[buffer(8)]], constant int &span [[buffer(9)]],
+        uint i [[thread_position_in_grid]]) \{
+        int nh = nkv * rep;
+        if (int(i) >= nq * nh) return;
+        int t = int(i) / nh;
+        int h = int(i) % nh;
+        long qo = long(t) * long(128 * nh) + long(128 * h);
+        int kg = h / rep;
+        float sc = as_type<float>(sb);
+        float o[128];
+        for (int d = 0; d < 128; d++) o[d] = 0.0f;
+        float mx = -1.0e30f;
+        float l = 0.0f;
+        int hi = min(pos + t + 1, span);
+        for (int p = 0; p < hi; p++) \{
+            long ko = long(p) * long(128 * nkv) + long(128 * kg);
+            float dot = 0.0f;
+            for (int d = 0; d < 128; d++) dot += q[qo + d] * float(kh[ko + d]);
+            dot *= sc;
+            float mn = max(mx, dot);
+            float a = exp(mx - mn);
+            float e = exp(dot - mn);
+            l = l * a + e;
+            for (int d = 0; d < 128; d++) o[d] = o[d] * a + e * float(vh[ko + d]);
+            mx = mn;
+        }
+        for (int d = 0; d < 128; d++) out[qo + d] = o[d] / l;
+    }
+
+    kernel void flux_g_silu(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) out[i] = x[i] / (1.0f + exp(-x[i]));
+    }
+
+    kernel void flux_g_axpy(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], constant int &n [[buffer(2)]],
+        constant int &ab [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) x[i] += as_type<float>(ab) * y[i];
+    }
+"""

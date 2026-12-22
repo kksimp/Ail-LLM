@@ -1,6 +1,6 @@
 # Text to image with the 4-step image model (`ail-llm flux`): a text encoder, a transformer run as
 # a flow-matching Euler sampler, and a VAE decoder, from the reference runner's 4-bit MLX folder
-# (text_encoder/, transformer/, vae/, tokenizer/), on the CPU.
+# (text_encoder/, transformer/, vae/, tokenizer/), on the CPU or with `--gpu` on the GPU.
 
 use llm
 
@@ -43,12 +43,14 @@ pub fn flux_run(
     verbose bool,
     gpu bool,
 ) List[f32] ! Fail
+    if gpu
+        return flux_grun(model, ids, nreal, noise, lh, lw, steps, verbose)
     # Each stage in its own function, so its weights are garbage once it returns (an 8 GB machine
     # holds one stage's matrices at a time).
     t0 := time.mono_ns()
     pe := flux_encode(model, ids, nreal)?
     t1 := time.mono_ns()
-    lat := flux_denoise(model, pe, ids.len(), noise, lh, lw, steps, gpu)?
+    lat := flux_denoise(model, pe, ids.len(), noise, lh, lw, steps)?
     t2 := time.mono_ns()
     img := flux_decode(model, lat, lh, lw)?
     t3 := time.mono_ns()
@@ -92,12 +94,9 @@ fn flux_denoise(
     lh int,
     lw int,
     steps int,
-    gpu bool,
 ) List[f32] ! Fail
     nimg := lh * lw
     cs, sn := flux_rope_tables(flux_ids(ntxt, lh, lw), ntxt + nimg)
-    if gpu
-        return flux_gdenoise(model, pe, ntxt, noise, nimg, steps, cs, sn)
     m := flux_load_dit("{model}/transformer")?
     ctx := flux_dit_context(m, pe, ntxt)
     sig := flux_sigmas(nimg, steps)
@@ -108,26 +107,50 @@ fn flux_denoise(
         lat = [lat[j] + dt * v[j] for j in 0..lat.len()]
     lat
 
-## `flux_denoise` with the transformer's blocks on the GPU (`--gpu`).
-fn flux_gdenoise(
+## `flux_run` on the GPU (`--gpu`): the text encoder, the transformer and the VAE's decoder, each with its weights only while
+## it runs. One task reads the model's files ahead of them (AIL_FLUX_AHEAD=off: none).
+fn flux_grun(
     model str,
-    pe List[f32],
-    ntxt int,
+    ids List[int],
+    nreal int,
     noise List[f32],
-    nimg int,
+    lh int,
+    lw int,
     steps int,
-    cs List[f32],
-    sn List[f32],
+    verbose bool,
 ) List[f32] ! Fail
-    g := flux_gdit_open("{model}/transformer", ntxt, nimg, cs, sn)?
-    ctx := flux_dit_context(g.m, pe, ntxt)
-    sig := flux_sigmas(nimg, steps)
-    mut lat := noise
+    # The group is waited for on a failure too.
+    g := TaskGroup[int]()
+    if (env.get("AIL_FLUX_AHEAD") else "") != "off"
+        g.add(spawn adit_read_ahead(flux_ahead_spans(model)))
+    ntxt := ids.len()
+    nimg := lh * lw
+    t0 := time.mono_ns()
+    k := flux_gk_open(ntxt + nimg)?
+    t1 := time.mono_ns()
+    pe := flux_gencode(k, "{model}/text_encoder", ids, nreal)?
+    t2 := time.mono_ns()
+    cs, sn := flux_rope_tables(flux_ids(ntxt, lh, lw), ntxt + nimg)
+    sig := [s.to_f32() for s in flux_sigmas(nimg, steps)]
+    m := flux_gdit_open(k, "{model}/transformer", ntxt, nimg, steps, cs, sn)?
+    m.condition(pe, [s.to_float() * 1000.0 for s in sig[..steps]])?
+    pe.release()
+    flux_gput(m.lat, noise)
+    t3 := time.mono_ns()
     for i in 0..steps
-        v := flux_gdit_forward(g, lat, nimg, ctx, sig[i].to_f32().to_float() * 1000.0)?
-        dt := (sig[i + 1].to_f32() - sig[i].to_f32())
-        lat = [lat[j] + dt * v[j] for j in 0..lat.len()]
-    lat
+        t := time.mono_ns()
+        m.step(i, (sig[i + 1] - sig[i]).to_float())?
+        if verbose
+            io.eprint("[flux] step {i + 1} of {steps}: {time.since_ms(t)} ms")
+    lat := [v.to_f32() for v in m.lat.read_f32(nimg * 128)]
+    m.release()
+    t4 := time.mono_ns()
+    img := flux_gvae(k, "{model}/vae", lat, lh, lw)?
+    t5 := time.mono_ns()
+    if verbose
+        io.eprint("[flux] {k.how()}")
+        print("kernels {(t1 - t0) / 1000000} ms, text encoder {(t2 - t1) / 1000000} ms, transformer's weights {(t3 - t2) / 1000000} ms and {steps} steps {(t4 - t3) / 1000000} ms, VAE {(t5 - t4) / 1000000} ms")
+    img
 
 fn flux_decode(model str, lat List[f32], lh int, lw int) List[f32] ! Fail
     flux_vae_decode(flux_load_vae("{model}/vae")?, lat, lh, lw)
@@ -167,7 +190,7 @@ pub fn flux_png(img List[f32], h int, w int) bytes ! Fail
         return Fail(msg: "image: {err.why}")
     png.encode(pic) else return Fail(msg: "cannot encode the PNG")
 
-## `ail-llm flux MODEL_DIR PROMPT [-o OUT.png] [--seed N] [--width W] [--height H] [--steps N] [--verbose]`.
+## `ail-llm flux MODEL_DIR PROMPT [-o OUT.png] [--seed N] [--width W] [--height H] [--steps N] [--gpu] [--verbose]`.
 pub fn flux_cmd(args List[str]) List[str] ! Fail
     if args.len() < 3
         return Fail(msg: "flux needs MODEL_DIR and PROMPT")

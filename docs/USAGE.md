@@ -3003,9 +3003,10 @@ gives the reference runner's picture.
 | `--seed N` | the noise's seed (0) |
 | `--size N` | a square picture N wide (1024); `--width W --height H` for others, multiples of 16 |
 | `--steps N` | sampler steps (4, the model's) |
+| `--gpu` | the whole model on the GPU (below) |
 | `--verbose` | each stage's time |
 
-The 4-bit matrices are repacked once at load as Q4_0 blocks (MLX's `s * q + b` is
+On the CPU the 4-bit matrices are repacked once at load as Q4_0 blocks (MLX's `s * q + b` is
 `s * (q - 8) + (b + 8 * s)`; the second part is a product of the inputs' group sums), so the
 products run on AIL's Q4_0 kernels. The transformer's inputs are 8-bit a block of 32; the text
 encoder's are 16-bit (two digit planes): with 8-bit inputs its padding tokens, which the
@@ -3018,6 +3019,21 @@ text encoder's taps 60-90 dB SNR, one transformer step 36.5 dB, the VAE 41 dB, t
 picture 31.9 dB 8-bit PSNR. Speed on 4 x86-64 cores at 256x256: 111 s (text encoder 23 s,
 four steps 82 s, VAE 5 s), peak 3.1 GB; PyTorch with bfloat16 weights limited to AVX2 480 s
 (text encoder 56 s, four steps 420 s, VAE 3 s), and 23 s with the box's AMX units.
+
+`--gpu` (`src/media/flux_gk.ail` and the `flux_*gpu.ail` files) runs every stage on the GPU, on Metal with std.gpu's
+MLX-shaped 4-bit product (`gemm_x`) and flash attention, each stage's weights there only while it runs. The text encoder
+uses a layer once, so two sets of buffers take turns: one is filled from the file while the other computes. The
+transformer runs its MLPs 512 tokens at a time and the VAE its convolutions (Winograd F(4x4, 3x3), as `esrgan --gpu`) in
+strips, so at 1024x1024 the buffers beside the weights stay near half a gigabyte for the transformer and 1.2 GB for
+the VAE. A task reads the model's files ahead of the stages (`AIL_FLUX_AHEAD=off`: none). Where a file keeps its
+matrices on 16 bytes Metal reads the file's own pages; where not, they are copied once.
+
+| variable | what it does |
+|---|---|
+| `AIL_FLUX_GEMM` | the 4-bit product: a shape of std.gpu's `GemmX` (`64 64 32 hmma nopf`), or `u4f` for the older one |
+| `AIL_WINO_MUL` | the convolutions' product here and in `esrgan --gpu`: `plain`, or a SIMD-group tile such as `64 32 16` (`src/media/wino_simd.ail`) |
+| `AIL_FLUX_GPU_PLAIN=1` | plain kernels for the products and the attention, as on a device without 32-lane SIMD groups; slow, for checking |
+| `AIL_FLUX_PROF=1` | the VAE's memory |
 
 ## Picture upscaling (`esrgan`)
 
@@ -3040,7 +3056,7 @@ build/ail-llm esrgan path/to/models/realesrgan-x4plus cover.png cover4x.png --gp
 picture's: the 3x3 convolutions are Winograd F(4x4, 3x3) in halves with f32 products, and each feature map of a
 dense block is transformed once for all the convolutions that read it. It runs RRDBNet x4 models (the `x4plus` files)
 and says so for any other. A 1024x1024 picture takes 0.53 GB on the device. `AIL_ESRGAN_GPU_F32=1` keeps every number in
-f32 (twice the memory), to compare. `--stored` writes the PNG uncompressed: a 4096x4096 picture takes seconds to
+f32 (twice the memory), to compare. `AIL_ESRGAN_PROF=gpu` runs a job at a time and says what each kernel took. `--stored` writes the PNG uncompressed: a 4096x4096 picture takes seconds to
 compress, which is wasted when the caller reads it back and deletes it.
 
 Against the reference program on the CPU's Vulkan (lavapipe, `-t 64`) on its 220x220 sample:
@@ -3063,6 +3079,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `esrgan-gpu` | `esrgan --gpu` |
 | `esrgan-stored` | `esrgan --stored` |
 | `fa-serve-gpu` | `fa-serve --gpu` |
+| `flux-gpu` | `flux --gpu` runs the text encoder and the VAE on the GPU too, not only the transformer |
 | `q35-greedy` | `--gpu-token q35` answers a greedy request (`--temp 0`, the default) in `--chat` and `serve`. Earlier builds answer token 0 (`!!!!`) every time; sampled requests (`--temp` above 0) and `ail-llm q35` were right |
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `whisper-gpu` | `whisper --gpu`: the audio encoder on the GPU |
@@ -3077,6 +3094,7 @@ src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
 src/media/esrgan.ail   `ail-llm esrgan`: Real-ESRGAN x4 from ncnn's model files, in tiles
 src/media/esrgan_gpu.ail  the same network on the GPU (`--gpu`)
+src/media/wino_simd.ail  its product on Metal's SIMD-group matrices, also the image decoder's (`AIL_WINO_MUL`)
 src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder with cross-attention
 src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
 src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words

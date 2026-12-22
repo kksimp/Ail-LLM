@@ -1,0 +1,187 @@
+# The product of Winograd's transformed maps on Metal's SIMD-group matrices, for the convolutions of `esrgan --gpu` and of
+# the VAE of `flux --gpu`: `wn_mul` takes the buffers and constants of esrgan_gpu.ail's `eg_mul` and makes the same numbers
+# up to the order of the sums. AIL_WINO_MUL picks the kernel: `plain` is `eg_mul`, else "BM BN BK" (blocks by outputs of a
+# tile, channels a step) and any of the words `wm1` (the SIMD groups side by side along the outputs, not two by two), `f`
+# (fragments in single precision) and `pf` (a step's loads before the products of the one before).
+# `tools/media/wino_gpu_sim.sh` runs it as C++ against a double-precision reference.
+#
+# The tile is the shape of MLX's `BlockMMA` (mlx/backend/metal/kernels/steel/gemm/mma.h, https://github.com/ml-explore/mlx,
+# MIT licence, Copyright © 2023-2024 Apple Inc.): rows in threadgroup memory padded by 8 numbers, 8 x 8 fragments loaded
+# element by element.
+use std.env
+use std.gpu
+
+## A product kernel and its tile: `bm` blocks by `bn` outputs, a threadgroup of 128.
+pub struct WnMul
+    pub p gpu.Pipeline
+    pub bm int
+    pub bn int
+    pub name str
+
+## The product for `dev`: as AIL_WINO_MUL says where SIMD-group matrices run, else `plain` (`eg_mul`, `EG_TM` by `EG_TN`).
+## `single`: the maps and weights are singles, not halves.
+pub fn wn_mul_open(dev gpu.Device, plain gpu.Pipeline, single bool) WnMul ! gpu.GpuError
+    want := env.get("AIL_WINO_MUL") else "plain"
+    if want == "plain" or not dev.msl_simd() or dev.spirv()
+        return WnMul(p: plain, bm: EG_TM, bn: EG_TN, name: "plain")
+    ws := want.split(" ")
+    if ws.len() < 3
+        return gpu.GpuError(why: "AIL_WINO_MUL={want}: not \"BM BN BK\"")
+    bm := ws[0].to_int() else 0
+    bn := ws[1].to_int() else 0
+    bk := ws[2].to_int() else 0
+    wm := if ws.contains("wm1") then 1 else 2
+    tiled := (bm == 32 or bm == 64)
+        and (bn == 32 or bn == 64)
+        and (bk == 16 or bk == 32)
+        and bm * bk >= 512
+        and bn * bk >= 512
+    if not tiled
+        return gpu.GpuError(why: "AIL_WINO_MUL={want}: tiles of 32 or 64 by 32 or 64, steps of 16 or 32")
+    f := if single or ws.contains("f") then 1 else 0
+    pf := if ws.contains("pf") then 1 else 0
+    ty := if single then "float" else "half"
+    defs := "#define WN_BM {bm}\n#define WN_BN {bn}\n#define WN_BK {bk}\n#define WN_WM {wm}\n#define WN_F {f}\n#define WN_PF {pf}\n#define WN_T {ty}\n#define WN_T4 {ty}4\n"
+    WnMul(p: dev.pipeline("{defs}{WN_MSL}", "wn_mul")?, bm: bm, bn: bn, name: want)
+
+## The products of `points` points (36, or 1 for a 1x1 convolution) of `n` blocks: `v` with `vs` channels a block, of which the
+## first `ic` are read, by `w` (`ic` by `ocp` a point) into `m`.
+pub fn WnMul.job(
+    self,
+    points int,
+    v gpu.Buffer,
+    w gpu.Buffer,
+    m gpu.Buffer,
+    n int,
+    ic int,
+    ocp int,
+    vs int,
+    offs List[int],
+) gpu.Job
+    gpu.Job(
+        p: self.p,
+        bufs: [v, w, m],
+        consts: [n, ic, ocp / 4, vs / 4],
+        n: points * ((n + self.bm - 1) / self.bm) * ((ocp + self.bn - 1) / self.bn) * EG_TT,
+        tg: EG_TT,
+        offs: offs,
+    )
+
+WN_MSL := """
+    #include <metal_stdlib>
+    #include <metal_simdgroup_matrix>
+    using namespace metal;
+
+    #define WN_UNROLL _Pragma("clang loop unroll(full)")
+    #define WN_WN (4 / WN_WM)
+    #define WN_TM (WN_BM / (8 * WN_WM))
+    #define WN_TN (WN_BN / (8 * WN_WN))
+    #define WN_LX (WN_BK + 8)
+    #define WN_LW (WN_BN + 8)
+    // groups of four numbers a thread loads a step
+    #define WN_NX (WN_BM * WN_BK / 4 / 128)
+    #define WN_NW (WN_BN * WN_BK / 4 / 128)
+    #if WN_F
+    #define WN_FM simdgroup_float8x8
+    #define WN_FE float
+    #define WN_FE2 float2
+    #else
+    #define WN_FM simdgroup_half8x8
+    #define WN_FE half
+    #define WN_FE2 half2
+    #endif
+
+    #define WN_LOAD(k0)                                                                                               \\
+        do \{                                                                                                          \\
+            WN_UNROLL for (int q = 0; q < WN_NX; q++) \{                                                               \\
+                int e = int(tid) + 128 * q;                                                                           \\
+                int t = t0 + e / (WN_BK / 4);                                                                         \\
+                int k = (k0) / 4 + e % (WN_BK / 4);                                                                   \\
+                u[q] = t < nb && 4 * k < ic ? vf[long(t) * long(vs) + long(k)] : WN_T4(WN_T(0));                      \\
+            }                                                                                                         \\
+            WN_UNROLL for (int q = 0; q < WN_NW; q++) \{                                                               \\
+                int e = int(tid) + 128 * q;                                                                           \\
+                int k = (k0) + e / (WN_BN / 4);                                                                       \\
+                int h = h0 / 4 + e % (WN_BN / 4);                                                                     \\
+                y[q] = k < ic && h < oq ? wf[long(k) * long(oq) + long(h)] : WN_T4(WN_T(0));                          \\
+            }                                                                                                         \\
+        } while (0)
+
+    kernel void wn_mul(device const WN_T4 *v [[buffer(0)]], device const WN_T4 *w [[buffer(1)]], device float *m [[buffer(2)]],
+        constant int &nb [[buffer(3)]], constant int &ic [[buffer(4)]], constant int &oq [[buffer(5)]], constant int &vs [[buffer(6)]],
+        uint gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup WN_T xt[WN_BM * WN_LX];
+        threadgroup WN_T wt[WN_BK * WN_LW];
+        int th = (4 * oq + WN_BN - 1) / WN_BN;
+        int tt = (nb + WN_BM - 1) / WN_BM;
+        int g = int(gid);
+        int h0 = (g % th) * WN_BN;
+        int t0 = (g / th % tt) * WN_BM;
+        int f = g / th / tt;
+        device const WN_T4 *vf = v + long(f) * long(nb) * long(vs);
+        device const WN_T4 *wf = w + long(f) * long(ic) * long(oq);
+        // this lane's two numbers of a fragment: row `fm`, columns `fn` and `fn + 1`
+        int qid = int(lane) / 4;
+        int fm = (qid & 4) + (int(lane) / 2) % 4;
+        int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+        int bm = int(sg) / WN_WN * 8 * WN_TM;
+        int bn = int(sg) % WN_WN * 8 * WN_TN;
+        simdgroup_float8x8 acc[WN_TM][WN_TN];
+        WN_UNROLL for (int i = 0; i < WN_TM; i++)
+            WN_UNROLL for (int j = 0; j < WN_TN; j++) acc[i][j] = simdgroup_float8x8(0.0f);
+        WN_T4 u[WN_NX];
+        WN_T4 y[WN_NW];
+    #if WN_PF
+        WN_LOAD(0);
+    #endif
+        for (int k0 = 0; k0 < ic; k0 += WN_BK) \{
+    #if !WN_PF
+            WN_LOAD(k0);
+    #endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            WN_UNROLL for (int q = 0; q < WN_NX; q++) \{
+                int e = int(tid) + 128 * q;
+                *(threadgroup WN_T4 *)(xt + e / (WN_BK / 4) * WN_LX + e % (WN_BK / 4) * 4) = u[q];
+            }
+            WN_UNROLL for (int q = 0; q < WN_NW; q++) \{
+                int e = int(tid) + 128 * q;
+                *(threadgroup WN_T4 *)(wt + e / (WN_BN / 4) * WN_LW + e % (WN_BN / 4) * 4) = y[q];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+    #if WN_PF
+            if (k0 + WN_BK < ic) WN_LOAD(k0 + WN_BK);
+    #endif
+            WN_UNROLL for (int k = 0; k < WN_BK; k += 8) \{
+                WN_FM a[WN_TM];
+                WN_FM b[WN_TN];
+                simdgroup_barrier(mem_flags::mem_none);
+                WN_UNROLL for (int i = 0; i < WN_TM; i++) \{
+                    threadgroup const WN_T *p = xt + (bm + 8 * i + fm) * WN_LX + k + fn;
+                    reinterpret_cast<thread WN_FE2 &>(a[i].thread_elements()) = WN_FE2(WN_FE(p[0]), WN_FE(p[1]));
+                }
+                simdgroup_barrier(mem_flags::mem_none);
+                WN_UNROLL for (int j = 0; j < WN_TN; j++) \{
+                    threadgroup const WN_T *p = wt + (k + fm) * WN_LW + bn + 8 * j + fn;
+                    reinterpret_cast<thread WN_FE2 &>(b[j].thread_elements()) = WN_FE2(WN_FE(p[0]), WN_FE(p[1]));
+                }
+                simdgroup_barrier(mem_flags::mem_none);
+                WN_UNROLL for (int i = 0; i < WN_TM; i++)
+                    WN_UNROLL for (int j = 0; j < WN_TN; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+            }
+        }
+        WN_UNROLL for (int i = 0; i < WN_TM; i++) \{
+            int t = t0 + bm + 8 * i + fm;
+            if (t >= nb) continue;
+            device float *o = m + (long(f) * long(nb) + long(t)) * long(4 * oq);
+            WN_UNROLL for (int j = 0; j < WN_TN; j++) \{
+                int h = h0 + bn + 8 * j + fn;
+                float2 r = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
+                if (h < 4 * oq) \{
+                    o[h] = r.x;
+                    o[h + 1] = r.y;
+                }
+            }
+        }
+    }
+"""
