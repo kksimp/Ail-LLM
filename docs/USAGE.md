@@ -2862,6 +2862,11 @@ Viterbi pass kept in singles with its tie order), the letter spans (`merge_token
 for each word its first letter's start, its last letter's end and the mean probability of
 its letters, rounded to 3 places as Python rounds. Lyric Studio runs it for `studio words`.
 
+A window is cut to the song (`0` to `total`). Nothing is placed (`{"placed": []}`) in one under 0.3 s, with no
+letters, with a letter outside A-Z and `'`, or with fewer frames (one every 20 ms) than its letters need. A line that
+is not a request, a window over 120 s and a window the model fails are answered with an `"error"` beside the empty
+`placed`, and the next line is read as usual.
+
 Checked against torchaudio on the engine's test take (195 s, 62 line windows, 752 words;
 `tools/w2v/ref.py` writes the reference, then `fa-serve MODEL VOCALS --check REF.jsonl`
 compares): every start and end the same, 749 of the 752 ctc values the same and 3 off by
@@ -2887,8 +2892,8 @@ and a sung carol (265 of 265), and ctc values stay within the reference's 0.001 
 Tiles are 48 tokens by 256 outputs (best on the PC; level with 96 on the cloud) (`AIL_W2V_PT`, `AIL_W2V_PO`). Loading
 packs a few weights at a time and gives their file pages back (`fs.drop`), so they are in memory once, and
 the first convolution makes its blocks again for each pass of its group norm instead of keeping the whole
-output. Peak on 4 cloud cores: 0.91 GB on the carol (windows of up to 21 s), 0.72 GB on the speech (8 s).
-The collector runs at half the live bytes; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` in the environment replace that. The convolutions with 16k output channels and few
+output. Peak on 4 cloud cores: 0.96 GB on the carol (windows of up to 21 s), 0.71 GB on the speech (8 s).
+The collector runs at half the live bytes, with 128 MB or more between two runs; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` in the environment replace that. The convolutions with 16k output channels and few
 taps a step (convs 1-6) run on the same register tiles inside `std.audio.conv`. `AIL_W2V_PANELS=0` keeps `scores32_f32`.
 Cloud, 4 cores: speech 22.7 -> 21.1 s, carol 17.7 -> 15.5 s. `--check` also prints the
 largest ctc difference.
@@ -2901,7 +2906,8 @@ the SIMD-group kernels of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gp
 half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
 device, with `AIL_W2V_GPU=plain`, or where those kernels do not compile, `std.gpu`'s plain ones run with the
 file's own singles. The CPU's panels are not made. A window the GPU fails runs on the CPU, with a line on
-standard error. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
+standard error, and so do all after it: the GPU is not asked again, and the CPU's model is loaded once.
+`AIL_W2V_GPU=fail3` fails the third window to test that. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
 window's time goes. `AIL_W2V_GPU=pf` issues a step's loads ahead (slower on an M2).
 
 M2, medians of 3, against PyTorch 2.10 on its CPU (before `pf` was turned off, which takes another 6-7% off the alignment):
