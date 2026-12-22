@@ -2616,6 +2616,32 @@ of whole rows (`src/media/seedvc_img.ail`): a task gathers a strip's 3x3 taps co
 so neighbouring pixels share them, and multiplies, adds the bias, applies ReLU and adds the
 residual before it hands the strip back; no step joins the image.
 
+With `--gpu` (`convert`, `run` and `check`; `src/media/seedvc_gpu.ail`) the diffusion network
+runs on the device: both guidance halves in one batch, one command buffer a layer, and only the
+mels, the norms' scales and the velocity cross between the CPU and the GPU at each step. The
+norms and SwiGLU are `std.gpu.dit`'s. On Metal the products are `std.gpu.dense`'s over weights
+rounded to half precision on the device (240 MB; `SV_GPU_HALF=1` rounds their inputs too);
+elsewhere, or with `SV_GPU_W=f32`, they are `std.gpu.conv`'s over single-precision ones (480 MB).
+On Metal the attention is `std.gpu`'s flash attention over half-precision keys and values;
+`SV_GPU_ATT=f32` takes the single-precision one, which other devices always use. `convert` and
+`run` put the vocoder on the same device (below); every other stage stays on the CPU. A window
+whose diffusion fails on the device is done on the CPU, with a line on stderr. On Mesa's lavapipe
+(a CPU Vulkan driver, `AIL_GPU=vulkan`), which takes the single-precision products and attention,
+one estimator pass of 1,722 frames is 119.3 dB from PyTorch's (the CPU path 119.6 dB).
+
+A whole conversion on a quiet Mac M2 (2026-12-22, 10 s clip, 10 s reference, 30 steps, two runs
+each; the waveform against the CPU path's):
+
+| | diffusion | whole conversion | peak memory (footprint) | waveform |
+|---|---|---|---|---|
+| `--gpu` | 21.4-21.6 s | 33.0-34.3 s | 1.40 GB | 42.9 dB |
+| `--gpu`, `SV_GPU_HALF=1` | 21.2 s | 33.2-33.8 s | 1.40 GB | 30.7 dB |
+| `--gpu`, `SV_GPU_W=f32` | 36.6-36.9 s | 49.6-50.2 s | 1.65 GB | 50.7 dB |
+| CPU | 134.6-139.7 s | 157-165 s | 2.9 GB | |
+
+The rest of the 33-34 s is the vocoder (5.5 s), the content encoder (3.3-3.7 s), loading
+(1.0-1.9 s) and the pitch tracker (1.0-1.2 s). PyTorch has not been timed on this clip.
+
 The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
 Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
 thread) across every piece at once, so the narrow late stages keep every thread busy too, and a
@@ -2664,21 +2690,21 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 | 96-frame pieces (the worker's) | 15.0-15.3 s | 17.65 s | 11.5-12.4 s |
 | whole window | 12.66-12.68 s | 14.72 s | 21.9-22.3 s |
 
-`--gpu` on `convert` and `run` puts the vocoder, and only the vocoder, on the GPU (`src/media/seedvc_voc_gpu.ail`:
+`--gpu` on `convert` and `run` puts the vocoder on the GPU too (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
-upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with 64 x 64 tiles on Metal (AIL's own default there takes 7% longer on an M2; `SV_GPU_TILE=mix`, not timed yet, takes it for the widths that fill it),
+upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with AIL's 64 x 128 tiles on Metal for the widths that fill them and 64 x 64 for the rest (M2, 10 s clip: 4.14 s, against 4.30 s with 64 x 64 for all, `SV_GPU_TILE=64`, and 4.61 s with AIL's for all),
 and a small kernel does the anti-aliased activation. The weights go from the file straight to the device, the CPU's
 copy is not loaded, and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
 job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
-(`SV_FRAMES=N` takes the first N frames, `SV_GPU_ONLY=1` leaves the CPU out; `SV_GPU_FAIL=1` fails the last piece, to try the way back to the CPU). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip.
+(`SV_FRAMES=N` takes the first N frames, `SV_GPU_ONLY=1` leaves the CPU out; `SV_GPU_FAIL=1` fails the last piece and `SV_GPU_FAIL=diffusion` the last diffusion step, to try the way back to the CPU). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip.
 
-The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip, 25b95f41, second pass of two processes; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
+The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip; the GPU column at a69483f4 with today's tiles, medians of 3 runs; the others at 25b95f41; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
 
 | vocoder, 10 s clip | ail-llm `--gpu` | ail-llm, CPU | PyTorch on the GPU (MPS) |
 |---|---|---|---|
-| 96-frame pieces (the worker's) | 5.50-5.51 s, 94.8 dB | 18.4 s, 93.5 dB | 9.96-10.03 s, 94.5 dB |
-| whole window | 4.28 s, 94.9 dB | 14.7 s, 93.3 dB | not run (the engine's pieces are there for a limit of MPS) |
-| peak memory (footprint) | 776-839 MB | 1,749 MB | 2,806 MB |
+| 96-frame pieces (the worker's) | 5.33 s, 94.8 dB | 18.4 s, 93.5 dB | 9.96-10.03 s, 94.5 dB |
+| whole window | 4.14 s, 94.9 dB | 14.7 s, 93.3 dB | not run (the engine's pieces are there for a limit of MPS) |
+| peak memory (footprint) | about 880 MB | 1,749 MB | 2,806 MB |
 
 The vocoder alone on 4 x86-64 cores (cloud Xeon, 2026-12-20, 10 s clip, all on one box):
 
@@ -3081,6 +3107,7 @@ src/llm/generate.ail   the generation loop that the command line and the server 
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
 src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
+src/media/seedvc_gpu.ail `seedvc --gpu`: the voice converter's diffusion network on the GPU
 src/media/ace_dit_gpu.ail the DiT's Q8_0 products on the GPU (`--gpu`)
 src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
