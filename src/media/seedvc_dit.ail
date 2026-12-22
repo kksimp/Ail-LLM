@@ -248,7 +248,7 @@ pub fn SvDit.estimate_n(mut self, x List[float], prompt List[float], cond List[f
         t0 = time.mono_ns()
         st := [sv_qkv_chunk(L, cs, sn, rj, rp, f16, sa, hs[i], sk[i], ch[i], hid) par for i in 0..ch.len()]
         t0 = self.tick(0, t0)
-        o := [sv_attend_chunk(st, ch, i, f16, hid) par for i in 0..ch.len()]
+        o := [sv_attend_chunk(st, ch, i, f16, hid, SV_HEADS) par for i in 0..ch.len()]
         t0 = self.tick(1, t0)
         hs = [sv_ffn_chunk(L, sf, st[i].h, o[i], ch[i].n, hid) par for i in 0..ch.len()]
         t0 = self.tick(2, t0)
@@ -346,6 +346,7 @@ fn sv_embed_chunk(en SvEnds, x List[float], prompt List[float], cond List[float]
 ## A layer's first half on one chunk.
 struct SvQkv
     h List[float]
+    # `[head][frame][head size]`.
     q List[float]
     ks List[bytes]
     vs List[bytes]
@@ -356,10 +357,52 @@ struct SvQkv
 fn sv_turn_rows(xs List[float], n int, stride int, off int, cs List[float], sn List[float], rj List[int], rp List[int], hd int, hid int) List[float]
     [xs[f * stride + off + i] * cs[f * hd + rj[i]] + xs[f * stride + off + rp[i]] * sn[f * hd + rj[i]] for f in 0..n for i in 0..hid]
 
+## The rotary turn of `n` rows of queries (row `f` at `xs[f * stride + off..]`, position `c0 + f`), a head at a time:
+## `[head][row][hd]`, the order `sv_attend_chunk` reads. The same numbers as `sv_turn_rows`; each half of a head is one
+## loop in vector lanes.
+fn sv_turn_heads(xs List[float], n int, stride int, off int, cs List[float], sn List[float], c0 int, hd int, hid int) List[float]
+    half := hd / 2
+    mut out := List[float]()
+    out.reserve(n * hid)
+    for h in 0..hid / hd
+        for f in 0..n
+            a := f * stride + off + h * hd
+            b := a + half
+            c := (c0 + f) * hd
+            d := c + half
+            out.extend([xs[a + i] * cs[c + i] + xs[b + i] * sn[c + i] for i in 0..half])
+            out.extend([xs[b + i] * cs[d + i] + xs[a + i] * sn[d + i] for i in 0..half])
+    out
+
+## Block `j` of the keys and values for `attend_f32` (`sv_kv32_block`'s layout) straight from the query-key-value
+## product `xs` (`3 * hid` numbers a row, row `f` at position `c0 + f`), the keys turned.
+fn sv_kv_turned(xs List[float], n int, hid int, j int, cs List[float], sn List[float], c0 int, hd int) bytes
+    half := hd / 2
+    mut row := List[f32]()
+    row.reserve(32 * hid)
+    for f in 16 * j..16 * j + 16
+        if f >= n
+            row.extend([0.0.to_f32() for _i in 0..2 * hid])
+        else
+            for h in 0..hid / hd
+                a := (3 * f + 1) * hid + h * hd
+                b := a + half
+                c := (c0 + f) * hd
+                d := c + half
+                row.extend([(xs[a + i] * cs[c + i] + xs[b + i] * sn[c + i]).to_f32() for i in 0..half])
+                row.extend([(xs[b + i] * cs[d + i] + xs[a + i] * sn[d + i]).to_f32() for i in 0..half])
+            v := (3 * f + 2) * hid
+            row.extend([xs[v + i].to_f32() for i in 0..hid])
+    mut out := List[u8]()
+    out.reserve(128 * hid)
+    out.push_f32s_le(row)
+    bytes.from_list(out)
+
 ## A layer up to attention on one chunk (its hidden states `h0`; the skip `s` for the second half's layers, else
 ## empty): the skip product, the adaptive norm (`sa`), the query-key-value product, the turned queries, and the chunk's
 ## key and value blocks (half precision, or single with `att` 2).
-fn sv_qkv_chunk(L SvLayer, cs0 List[float], sn0 List[float], rj List[int], rp List[int], f16 bool, sa (List[float], List[float]), h0 List[float], s List[float], k SvChunk, hid int) SvQkv
+fn sv_qkv_chunk(L SvLayer, cs List[float], sn List[float], rj List[int], rp List[int], f16 bool, sa (List[float], List[float]), h0 List[float], s List[float], k SvChunk, hid int) SvQkv
+    hd := hid / SV_HEADS
     mut h := h0
     if not s.is_empty()
         mut cat := List[float]()
@@ -369,52 +412,45 @@ fn sv_qkv_chunk(L SvLayer, cs0 List[float], sn0 List[float], rj List[int], rp Li
             cat.extend(s[f * hid..(f + 1) * hid])
         h = sv_pan_mul(L.skip, L.skip_b, cat, 0, k.n)
     w, b := sa
-    a := sv_ada_part(h, 0, k.n, hid, L.an, w, b)
-    qkv := sv_pan_mul(L.qkv, List[float](), a, 0, k.n)
-    hd := hid / SV_HEADS
-    cs := cs0[k.s * hd..(k.s + k.n) * hd]
-    sn := sn0[k.s * hd..(k.s + k.n) * hd]
-    q := sv_turn_rows(qkv, k.n, 3 * hid, 0, cs, sn, rj, rp, hd, hid)
-    kr := sv_turn_rows(qkv, k.n, 3 * hid, hid, cs, sn, rj, rp, hd, hid)
+    qkv := sv_pan_mul(L.qkv, List[float](), sv_ada_part(h, 0, k.n, hid, L.an, w, b), 0, k.n)
+    q := sv_turn_heads(qkv, k.n, 3 * hid, 0, cs, sn, k.s, hd, hid)
     nbk := (k.n + 15) / 16
     if not f16
-        nr := sv_no_rope()
-        kv := [sv_kv32_block(kr, hid, 0, qkv, 3 * hid, 2 * hid, k.n, hid, nr, j) for j in 0..nbk]
+        kv := [sv_kv_turned(qkv, k.n, hid, j, cs, sn, k.s, hd) for j in 0..nbk]
         return SvQkv(h: h, q: q, ks: kv, vs: List[bytes]())
+    ct := cs[k.s * hd..(k.s + k.n) * hd]
+    st := sn[k.s * hd..(k.s + k.n) * hd]
+    kr := sv_turn_rows(qkv, k.n, 3 * hid, hid, ct, st, rj, rp, hd, hid)
     ks := [sv_k_block(kr, k.n, hid, j) for j in 0..nbk]
     vs := [sv_v_block(qkv, k.n, hid, j, 3 * hid, 2 * hid) for j in 0..nbk]
     SvQkv(h: h, q: q, ks: ks, vs: vs)
 
 ## Attention of chunk `i`'s queries over every key and value block of its sequence, head by head: `[frame][hid]`.
-fn sv_attend_chunk(st List[SvQkv], ch List[SvChunk], i int, f16 bool, hid int) List[float]
+fn sv_attend_chunk(st List[SvQkv], ch List[SvChunk], i int, f16 bool, hid int, nh int) List[float]
     k := ch[i]
-    hd := hid / SV_HEADS
+    hd := hid / nh
+    n := st[i].q.len() / hid
+    if n == 0
+        return List[float]()
     mut ks := List[bytes]()
     mut vs := List[bytes]()
     for j in 0..ch.len()
         if ch[j].seq == k.seq
             ks.extend(st[j].ks)
             vs.extend(st[j].vs)
-    q := st[i].q
     sc := 1.0 / hd.to_float().sqrt()
-    mut heads := List[List[float]]()
-    for h in 0..SV_HEADS
-        mut qh := List[float]()
-        qh.reserve(k.n * hd)
-        for f in 0..k.n
-            qh.extend(q[f * hid + h * hd..f * hid + h * hd + hd])
-        mut o := List[float]()
-        o.reserve(k.n * hd)
+    mut o := List[float]()
+    o.reserve(n * hid)
+    for h in 0..nh
         if not f16
-            o.attend_f32(qh, 0, k.n, hd, k.nt, k.n, 0, ks, 4 * h * hd, 8 * hid, ks, 4 * hid + 4 * h * hd, 8 * hid, sc, 0.0, 0.0)
+            o.attend_f32(st[i].q, h * n * hd, n, hd, k.nt, n, 0, ks, 4 * h * hd, 8 * hid, ks, 4 * hid + 4 * h * hd, 8 * hid, sc, 0.0, 0.0)
         else
-            o.attend_f16(qh, 0, k.n, hd, k.nt, k.n, 0, ks, 2 * h * hd, 2 * hid, vs, 32 * h * hd, sc, 0.0, 0.0)
-        heads.push(o)
+            o.attend_f16(st[i].q, h * n * hd, n, hd, k.nt, n, 0, ks, 2 * h * hd, 2 * hid, vs, 32 * h * hd, sc, 0.0, 0.0)
     mut out := List[float]()
-    out.reserve(k.n * hid)
-    for f in 0..k.n
-        for h in 0..SV_HEADS
-            out.extend(heads[h][f * hd..(f + 1) * hd])
+    out.reserve(n * hid)
+    for f in 0..n
+        for h in 0..nh
+            out.extend(o[(h * n + f) * hd..(h * n + f + 1) * hd])
     out
 
 ## A layer's second half on one chunk: the output product added to `h0`, the adaptive norm (`sf`), the feed-forward
