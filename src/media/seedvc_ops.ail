@@ -42,6 +42,11 @@ pub fn SvWeights.vec(self, name str) List[float]
     t := w.get(name) else unreachable("no tensor {name}")
     d.f32s_le(t.off, t.nbytes / 4).map(|v| v.to_float())
 
+## Lets go of the file's pages under tensor `name` once its numbers are packed; a later read brings them back.
+pub fn SvWeights.let_go(self, name str)
+    t := w.get(name) else return
+    fs.drop(d, t.off, t.nbytes)
+
 ## Matrix `name`: the first axis is the rows, the rest the columns, in the file's order.
 pub fn SvWeights.mat(self, name str) SvMat
     t := w.get(name) else unreachable("no tensor {name}")
@@ -71,17 +76,47 @@ pub fn SvWeights.pack(self, name str, rows int, cols int, at fn(int, int) int) S
 ## of every number widened first, which made each packed weight's bytes three times over while loading.
 pub fn sv_pack_at(d bytes, off int, rows int, cols int, at fn(int, int) int) SvMat
     cp := (cols + 15) / 16 * 16
+    ps := [sv_pack_row(d, off, r, cols, cp, at) par for r in 0..rows]
+    SvMat(d: bytes.concat(ps), off: 0, rows: rows, cols: cp, k: cols)
+
+fn sv_pack_row(d bytes, off int, r int, cols int, cp int, at fn(int, int) int) bytes
+    mut row := List[f32]()
+    row.reserve(cp)
+    for c in 0..cols
+        row.push(d.f32_le(off + 4 * at(r, c)).to_f32())
+    for _c in cols..cp
+        row.push(0.0.to_f32())
     mut out := List[u8]()
-    out.reserve(4 * rows * cp)
-    for r in 0..rows
-        mut row := List[f32]()
-        row.reserve(cp)
-        for c in 0..cols
-            row.push(d.f32_le(off + 4 * at(r, c)).to_f32())
-        for _c in cols..cp
-            row.push(0.0.to_f32())
-        out.push_f32s_le(row)
-    SvMat(d: bytes.from_list(out), off: 0, rows: rows, cols: cp, k: cols)
+    out.reserve(4 * cp)
+    out.push_f32s_le(row)
+    bytes.from_list(out)
+
+## The first `nfft / 2 + 1` bins of an `nfft`-point Fourier transform of a frame windowed by `win`, as single-precision
+## rows of `nfft` for `scores32_f32`: bin `k`'s cosines, then its negated sines. Every angle is a multiple of
+## `TAU / nfft`, so the functions are taken once a multiple.
+pub fn sv_dft_rows(nfft int, win List[float]) bytes
+    cs := [(float.TAU * i.to_float() / nfft.to_float()).cos() for i in 0..nfft]
+    sn := [-(float.TAU * i.to_float() / nfft.to_float()).sin() for i in 0..nfft]
+    ps := [sv_dft_row(nfft, win, cs, sn, k) par for k in 0..nfft / 2 + 1]
+    bytes.concat(ps)
+
+fn sv_dft_row(nfft int, win List[float], cs List[float], sn List[float], k int) bytes
+    mut out := List[u8]()
+    out.reserve(8 * nfft)
+    out.push_f32s_le([(win[i] * cs[k * i % nfft]).to_f32() for i in 0..nfft])
+    out.push_f32s_le([(win[i] * sn[k * i % nfft]).to_f32() for i in 0..nfft])
+    bytes.from_list(out)
+
+@test fn sv_dft_rows_are_the_windowed_waves()
+    n := 16
+    win := [0.5 - 0.5 * (float.TAU * i.to_float() / n.to_float()).cos() for i in 0..n]
+    d := sv_dft_rows(n, win)
+    assert(d.len() == 4 * n * 2 * (n / 2 + 1))
+    for k in 0..n / 2 + 1
+        for i in 0..n
+            a := float.TAU * (k * i % n).to_float() / n.to_float()
+            assert(d.f32_le(4 * (2 * k * n + i)) == sv_r(win[i] * a.cos()))
+            assert(d.f32_le(4 * ((2 * k + 1) * n + i)) == sv_r(-win[i] * a.sin()))
 
 ## `rows` rows of `cols` numbers, number `(r, c)` read at `at(r, c)` of `xs`, as single-precision rows padded to a
 ## multiple of 16.
@@ -139,7 +174,7 @@ pub fn sv_join(parts List[List[float]], nt int, rows int, tk int, nc int, step i
 pub fn sv_mm(m SvMat, bias List[float], xs List[float], nt int) List[float]
     sv_mm_post(m, bias, xs, nt, false)
 
-## `sv_mm`, then GELU (`sv_gelu_fit`, flushed and rounded) on each number in the same task.
+## `sv_mm`, then GELU (`act_gelu`, flushed and rounded) on each number in the same task.
 pub fn sv_mm_gelu(m SvMat, bias List[float], xs List[float], nt int) List[float]
     sv_mm_post(m, bias, xs, nt, true)
 
@@ -184,7 +219,8 @@ fn sv_post_bias(sc List[float], bs List[float], n int, nt int, gelu bool) List[f
     for t in 0..nt
         o := t * n
         if gelu
-            out.extend([sv_r((sv_gelu_fit(sv_r(sc[o + r] + bs[r])) + SV_FLUSH) - SV_FLUSH) for r in 0..n])
+            out.extend([sv_r(sc[o + r] + bs[r]) for r in 0..n])
+            act_gelu_s(mut out, o, o + n)
         else
             out.extend([sv_r(sc[o + r] + bs[r]) for r in 0..n])
     out
@@ -280,15 +316,15 @@ fn sv_swiglu_part(g List[float], u List[float], s int, e int) List[float]
 pub fn sv_silu(xs List[float]) List[float]
     [xs[i] / (1.0 + (-xs[i]).exp()) for i in 0..xs.len()]
 
-## Mish (`x * tanh(softplus(x))`) of each number.
+## Mish (`x * tanh(softplus(x))`, PyTorch's softplus threshold 20) of each number, rounded to single precision
+## (`act_mish`, in vector lanes).
 pub fn sv_mish(xs List[float]) List[float]
-    [sv_r(x * sv_softplus(x).tanh()) for x in xs]
+    n := xs.len()
+    parts := [sv_mish_part(xs, c * SV_EW, n.min(c * SV_EW + SV_EW)) par for c in 0..(n + SV_EW - 1) / SV_EW]
+    parts.flatten()
 
-## `ln(1 + exp(x))`, as PyTorch's softplus (threshold 20).
-fn sv_softplus(x float) float
-    if x > 20.0
-        return x
-    (1.0 + x.exp()).ln()
+fn sv_mish_part(xs List[float], a int, b int) List[float]
+    [sv_r(act_mish(xs[i])) for i in a..b]
 
 ## Group norm with one group over `nt` tokens of `n` channels (every number of the sequence), eps 1e-5, then the
 ## channels' scale and shift.
@@ -299,7 +335,18 @@ pub fn sv_groupnorm1(xs List[float], nt int, n int, w List[float], b List[float]
     for x in xs
         ss += (x - mean) * (x - mean)
     k := 1.0 / (ss / cnt + 0.00001).sqrt()
-    [sv_r((xs[i] - mean) * k * w[i % n] + b[i % n]) for i in 0..xs.len()]
+    tk := SV_EW / n + 1
+    parts := [sv_gn_part(xs, c * tk, nt.min(c * tk + tk), n, mean, k, w, b) par for c in 0..(nt + tk - 1) / tk]
+    parts.flatten()
+
+## Tokens `a` to `e - 1` of `sv_groupnorm1`.
+fn sv_gn_part(xs List[float], a int, e int, n int, mean float, k float, w List[float], b List[float]) List[float]
+    mut out := List[float]()
+    out.reserve((e - a) * n)
+    for t in a..e
+        o := t * n
+        out.extend([sv_r((xs[o + i] - mean) * k * w[i] + b[i]) for i in 0..n])
+    out
 
 ## RMS norm of each of `nt` tokens of `n` numbers, eps `eps`, times `w`.
 pub fn sv_rms_rows(xs List[float], nt int, n int, w List[float], eps float) List[float]

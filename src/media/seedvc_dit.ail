@@ -1,4 +1,5 @@
 use std.env
+use std.gpu
 use std.io
 use std.time
 use std.task
@@ -30,35 +31,83 @@ pub struct SvDit
     # Attention: AIL's `attend_f32` over single-precision keys and values (the default), or `attend_f16` over
     # half-precision ones with `SV_ATT=f16` (89 dB against 123 dB for one estimator pass, about 10% faster).
     pub att str
-    # Per layer, the query-key-value matrix with permuted query and key rows (`sv_qkv_perm`).
-    qkv List[SvMat]
-    # Each layer's weights for the chunk tasks, and those of the input and output networks (`SvLayer`, `SvEnds`).
+    # Each layer's weights for the chunk tasks, and those of the input and output networks (`SvLayer`, `SvEnds`), in
+    # panels; empty in `sv_dit_bare`.
     ly List[SvLayer]
-    ends SvEnds
+    ends SvEnds?
+    # The estimator on the GPU (`sv_dit_gpu`); then `ly` and `ends` are empty.
+    gpu SvGpu?
     # Nanoseconds spent per part of the estimator (`SV_DIT_PARTS`), printed by `sample` when `SV_PROF=1`.
     pub tm List[int]
 
 pub fn sv_dit(wt SvWeights) SvDit
+    mut dit := sv_dit_bare(wt)
+    e := "dit.estimator"
+    hid := dit.hid
+    # One layer at a time: each matrix is packed over all threads, then its pages are let go.
+    dit.ly = [sv_layer(wt, "{e}.transformer.layers.{l}", hid) for l in 0..dit.layers]
+    dit.ends = SvEnds(
+        cproj: wt.panels("{e}.cond_projection.weight"),
+        cproj_b: wt.vec("{e}.cond_projection.bias"),
+        merge: wt.panels("{e}.cond_x_merge_linear.weight"),
+        merge_b: wt.vec("{e}.cond_x_merge_linear.bias"),
+        f0: wt.panels("{e}.final_mlp.0.weight"),
+        f0_b: wt.vec("{e}.final_mlp.0.bias"),
+        f2: wt.panels("{e}.final_mlp.2.weight"),
+        f2_b: wt.vec("{e}.final_mlp.2.bias"),
+        norm: wt.vec("{e}.transformer.norm.norm.weight"),
+    )
+    dit
+
+## `sv_dit` with the estimator on the GPU (`seedvc_gpu.ail`); `estimate` and `sample` give its numbers.
+pub fn sv_dit_gpu(dev gpu.Device, wt SvWeights) SvDit ! Fail
+    mut dit := sv_dit_bare(wt)
+    dit.gpu = sv_gpu_open(dev, wt)?
+    dit
+
+## `sv_dit_gpu`, or `sv_dit` (said on stderr) where the device can't run it.
+pub fn sv_try_dit_gpu(dev gpu.Device, wt SvWeights) SvDit
+    sv_dit_gpu(dev, wt) else err
+        io.eprint("seedvc: {err.msg}; the diffusion runs on the CPU")
+        return sv_dit(wt)
+
+## Whether the estimator runs on the GPU.
+pub fn SvDit.on_gpu(self) bool
+    gpu != none
+
+## The buffers of `nb` sequences on the GPU, with what every step shares: the prompts, the projected conditions, the
+## speaker vectors and the rotary tables (`estimate_n`'s arguments).
+fn SvDit.gpu_begin(self, g SvGpu, prompt List[float], cond List[float], style List[float], nt int, nb int) SvGpuRun ! Fail
+    e := "dit.estimator.cond_projection"
+    cp := sv_mm(wt.mat("{e}.weight"), wt.vec("{e}.bias"), cond, nt * nb)
+    hd := hid / SV_HEADS
+    ang := [t.to_float() * sv_rope_freq(j, hd) for t in 0..nt for j in 0..hd / 2]
+    g.begin(prompt, cp, style, [sv_r(sv_r(a).cos()) for a in ang], [sv_r(sv_r(a).sin()) for a in ang], nt, nb)
+
+## One pass at flow time `t` over the run `r`.
+fn SvDit.gpu_pass(self, g SvGpu, r SvGpuRun, x List[float], t float) List[float] ! Fail
+    c := self.time_embed("t_embedder", t)
+    e := "dit.estimator.transformer"
+    mut mods := List[(List[float], List[float])]()
+    for l in 0..layers
+        mods.push(self.ada("{e}.layers.{l}.attention_norm", c))
+        mods.push(self.ada("{e}.layers.{l}.ffn_norm", c))
+    mods.push(self.ada("{e}.norm", c))
+    g.pass(r, x, mods)
+
+## `sv_dit` with no packed products: its sizes, norms and time network, for training, which packs its own matrices.
+## `estimate` and `sample` need `sv_dit`.
+pub fn sv_dit_bare(wt SvWeights) SvDit
     mut n := 0
     while wt.has("dit.estimator.transformer.layers.{n}.attention.wqkv.weight")
         n += 1
     hid := wt.shape("dit.estimator.x_embedder.weight")[0]
     merge := wt.shape("dit.estimator.cond_x_merge_linear.weight")[1]
-    qkv := [sv_qkv_perm(wt, "dit.estimator.transformer.layers.{l}.attention.wqkv.weight", hid) par for l in 0..n]
-    e := "dit.estimator"
-    ly := [sv_layer(wt, "{e}.transformer.layers.{l}", qkv[l]) par for l in 0..n]
-    ends := SvEnds(
-        cproj: wt.mat("{e}.cond_projection.weight"),
-        cproj_b: wt.vec("{e}.cond_projection.bias"),
-        merge: wt.mat("{e}.cond_x_merge_linear.weight"),
-        merge_b: wt.vec("{e}.cond_x_merge_linear.bias"),
-        f0: wt.mat("{e}.final_mlp.0.weight"),
-        f0_b: wt.vec("{e}.final_mlp.0.bias"),
-        f2: wt.mat("{e}.final_mlp.2.weight"),
-        f2_b: wt.vec("{e}.final_mlp.2.bias"),
-        norm: wt.vec("{e}.transformer.norm.norm.weight"),
-    )
-    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), rj: [i % (hid / SV_HEADS) for i in 0..hid], rp: [sv_rope_partner(i, hid / SV_HEADS) for i in 0..hid], maxpos: 0, att: env.get("SV_ATT") else "flash", qkv: qkv, ly: ly, ends: ends, tm: [0 for _i in 0..SV_DIT_PARTS.len()])
+    SvDit(wt: wt, hid: hid, layers: n, style: merge - hid - 2 * SV_MELS, cs: List[float](), sn: List[float](), rj: [i % (hid / SV_HEADS) for i in 0..hid], rp: [sv_rope_partner(i, hid / SV_HEADS) for i in 0..hid], maxpos: 0, att: env.get("SV_ATT") else "flash", ly: List[SvLayer](), ends: none, gpu: none, tm: [0 for _i in 0..SV_DIT_PARTS.len()])
+
+## The rotary frequency of pair `i` of a head of `hd`.
+fn sv_rope_freq(i int, hd int) float
+    sv_r(1.0 / 10000.0.pow(sv_r((2 * i).to_float() / hd.to_float())))
 
 ## The rotary tables for positions below `n`: the reference's `1 / 10000^(2i / hd)` in single precision, angle
 ## `t * f` rounded to single, then its cosine and sine rounded to single.
@@ -67,7 +116,7 @@ fn SvDit.ropes(mut self, n int)
         return
     hd := hid / SV_HEADS
     half := hd / 2
-    fr := [sv_r(1.0 / 10000.0.pow(sv_r((2 * i).to_float() / hd.to_float()))) for i in 0..half]
+    fr := [sv_rope_freq(i, hd) for i in 0..half]
     mut c := List[float]()
     mut s := List[float]()
     c.reserve(n * hd)
@@ -103,7 +152,8 @@ fn SvDit.ada_norm(self, p str, sc (List[float], List[float]), x List[float], nt 
     w, b := sc
     g := wt.vec("{p}.norm.weight")
     nc := (nt + 31) / 32
-    parts := [sv_ada_part(x, c * 32, nt.min(c * 32 + 32), hid, g, w, b) par for c in 0..nc]
+    dim := hid
+    parts := [sv_ada_part(x, c * 32, nt.min(c * 32 + 32), dim, g, w, b) par for c in 0..nc]
     parts.flatten()
 
 fn sv_ada_part(x List[float], a int, e int, n int, g List[float], w List[float], b List[float]) List[float]
@@ -157,7 +207,12 @@ fn sv_qkv_src(r int, hid int, hd int, half int) int
 
 ## One pass of the estimator: `x` and `prompt` are `nt` frames of `SV_MELS` mels (`[frame][mel]`), `cond` `nt` frames of
 ## `hid`, `style` the speaker vector, `t` the flow time. Gives the velocity, `nt` frames of `SV_MELS`.
-pub fn SvDit.estimate(mut self, x List[float], prompt List[float], cond List[float], style List[float], t float, nt int) List[float]
+pub fn SvDit.estimate(mut self, x List[float], prompt List[float], cond List[float], style List[float], t float, nt int) List[float] ! Fail
+    if g := self.gpu
+        r := self.gpu_begin(g, prompt, cond, style, nt, 1)?
+        d := self.gpu_pass(g, r, x, t)?
+        r.close()
+        return d
     self.estimate_n(x, prompt, cond, style, t, nt, 1)
 
 ## `nb` passes of the estimator at the same flow time in one: `x`, `prompt` and `cond` hold `nb` sequences of `nt`
@@ -177,8 +232,14 @@ pub fn SvDit.estimate_n(mut self, x List[float], prompt List[float], cond List[f
     ch := sv_chunks(nt, nb)
     mut t0 := time.mono_ns()
     f16 := self.att == "f16"
-    en := self.ends
-    mut hs := [sv_embed_chunk(en, x, prompt, cond, style, sd, hid, ch[i]) par for i in 0..ch.len()]
+    en := self.ends else unreachable("the estimator runs on sv_dit, not sv_dit_bare")
+    # Locals for the parallel bodies: AIL 2cbb1440 warns about a bare field in one (kksimp/ail#2964).
+    dim := hid
+    rc := cs
+    rs := sn
+    ri := rj
+    rq := rp
+    mut hs := [sv_embed_chunk(en, x, prompt, cond, style, sd, dim, ch[i]) par for i in 0..ch.len()]
     t0 = self.tick(3, t0)
     mut skips := List[List[List[float]]]()
     half := layers / 2
@@ -192,17 +253,17 @@ pub fn SvDit.estimate_n(mut self, x List[float], prompt List[float], cond List[f
         if l > half
             sk = skips.pop() else unreachable("skip stack")
         t0 = time.mono_ns()
-        st := [sv_qkv_chunk(L, cs, sn, rj, rp, f16, sa, hs[i], sk[i], ch[i], hid) par for i in 0..ch.len()]
+        st := [sv_qkv_chunk(L, rc, rs, ri, rq, f16, sa, hs[i], sk[i], ch[i], dim) par for i in 0..ch.len()]
         t0 = self.tick(0, t0)
-        o := [sv_attend_chunk(st, ch, i, f16, hid) par for i in 0..ch.len()]
+        o := [sv_attend_chunk(st, ch, i, f16, dim, SV_HEADS) par for i in 0..ch.len()]
         t0 = self.tick(1, t0)
-        hs = [sv_ffn_chunk(L, sf, st[i].h, o[i], ch[i].n, hid) par for i in 0..ch.len()]
+        hs = [sv_ffn_chunk(L, sf, st[i].h, o[i], ch[i].n, dim) par for i in 0..ch.len()]
         t0 = self.tick(2, t0)
         if l < half
             skips.push(hs)
     sfin := self.ada("{e}.transformer.norm", c)
     t0 = time.mono_ns()
-    outs := [sv_final_chunk(en, sfin, hs[i], ch[i].n, hid) par for i in 0..ch.len()]
+    outs := [sv_final_chunk(en, sfin, hs[i], ch[i].n, dim) par for i in 0..ch.len()]
     self.tick(3, t0)
     outs.flatten()
 
@@ -231,33 +292,31 @@ pub fn sv_chunks(nt int, nb int) List[SvChunk]
             s += n
     out
 
-## Tokens `a` to `b - 1` of `xs` times `m` on this task, plus `bias` when it is not empty.
-fn sv_mulc(m SvMat, bias List[float], xs List[float], a int, b int) List[float]
-    sv_mm_part(m, bias, xs, a, b, 0, m.rows, false)
-
 ## One layer's weights, as the chunk tasks take them (they carry no `SvDit`, whose maps every task would share).
 pub struct SvLayer
-    qkv SvMat
-    wo SvMat
-    w1 SvMat
-    w3 SvMat
-    w2 SvMat
-    skip SvMat
+    qkv SvPan
+    wo SvPan
+    w1 SvPan
+    w3 SvPan
+    w2 SvPan
+    skip SvPan
     skip_b List[float]
     has_skip bool
     an List[float]
     fnw List[float]
 
-fn sv_layer(wt SvWeights, p str, qkv SvMat) SvLayer
+fn sv_layer(wt SvWeights, p str, hid int) SvLayer
     hs := wt.has("{p}.skip_in_linear.weight")
-    sk := if hs then wt.mat("{p}.skip_in_linear.weight") else qkv
+    qn := "{p}.attention.wqkv.weight"
+    qkv := sv_panels(sv_qkv_perm(wt, qn, hid))
+    wt.let_go(qn)
     SvLayer(
         qkv: qkv,
-        wo: wt.mat("{p}.attention.wo.weight"),
-        w1: wt.mat("{p}.feed_forward.w1.weight"),
-        w3: wt.mat("{p}.feed_forward.w3.weight"),
-        w2: wt.mat("{p}.feed_forward.w2.weight"),
-        skip: sk,
+        wo: wt.panels("{p}.attention.wo.weight"),
+        w1: wt.panels("{p}.feed_forward.w1.weight"),
+        w3: wt.panels("{p}.feed_forward.w3.weight"),
+        w2: wt.panels("{p}.feed_forward.w2.weight"),
+        skip: if hs then wt.panels("{p}.skip_in_linear.weight") else SvPan(d: b"", rows: 0, k: 0),
         skip_b: if hs then wt.vec("{p}.skip_in_linear.bias") else List[float](),
         has_skip: hs,
         an: wt.vec("{p}.attention_norm.norm.weight"),
@@ -266,13 +325,13 @@ fn sv_layer(wt SvWeights, p str, qkv SvMat) SvLayer
 
 ## The input and output networks' weights.
 pub struct SvEnds
-    cproj SvMat
+    cproj SvPan
     cproj_b List[float]
-    merge SvMat
+    merge SvPan
     merge_b List[float]
-    f0 SvMat
+    f0 SvPan
     f0_b List[float]
-    f2 SvMat
+    f2 SvPan
     f2_b List[float]
     norm List[float]
 
@@ -280,7 +339,7 @@ pub struct SvEnds
 ## side, through the merge product.
 fn sv_embed_chunk(en SvEnds, x List[float], prompt List[float], cond List[float], styles List[float], sd int, hid int, k SvChunk) List[float]
     style := styles[k.seq * sd..(k.seq + 1) * sd]
-    cp := sv_mulc(en.cproj, en.cproj_b, cond, k.g, k.g + k.n)
+    cp := sv_pan_mul(en.cproj, en.cproj_b, cond, k.g, k.g + k.n)
     mut xin := List[float]()
     xin.reserve(k.n * (2 * SV_MELS + hid + sd))
     for f in 0..k.n
@@ -289,11 +348,12 @@ fn sv_embed_chunk(en SvEnds, x List[float], prompt List[float], cond List[float]
         xin.extend(prompt[gf * SV_MELS..(gf + 1) * SV_MELS])
         xin.extend(cp[f * hid..(f + 1) * hid])
         xin.extend(style)
-    sv_mulc(en.merge, en.merge_b, xin, 0, k.n)
+    sv_pan_mul(en.merge, en.merge_b, xin, 0, k.n)
 
 ## A layer's first half on one chunk.
 struct SvQkv
     h List[float]
+    # `[head][frame][head size]`.
     q List[float]
     ks List[bytes]
     vs List[bytes]
@@ -304,10 +364,52 @@ struct SvQkv
 fn sv_turn_rows(xs List[float], n int, stride int, off int, cs List[float], sn List[float], rj List[int], rp List[int], hd int, hid int) List[float]
     [xs[f * stride + off + i] * cs[f * hd + rj[i]] + xs[f * stride + off + rp[i]] * sn[f * hd + rj[i]] for f in 0..n for i in 0..hid]
 
+## The rotary turn of `n` rows of queries (row `f` at `xs[f * stride + off..]`, position `c0 + f`), a head at a time:
+## `[head][row][hd]`, the order `sv_attend_chunk` reads. The same numbers as `sv_turn_rows`; each half of a head is one
+## loop in vector lanes.
+fn sv_turn_heads(xs List[float], n int, stride int, off int, cs List[float], sn List[float], c0 int, hd int, hid int) List[float]
+    half := hd / 2
+    mut out := List[float]()
+    out.reserve(n * hid)
+    for h in 0..hid / hd
+        for f in 0..n
+            a := f * stride + off + h * hd
+            b := a + half
+            c := (c0 + f) * hd
+            d := c + half
+            out.extend([xs[a + i] * cs[c + i] + xs[b + i] * sn[c + i] for i in 0..half])
+            out.extend([xs[b + i] * cs[d + i] + xs[a + i] * sn[d + i] for i in 0..half])
+    out
+
+## Block `j` of the keys and values for `attend_f32` (`sv_kv32_block`'s layout) straight from the query-key-value
+## product `xs` (`3 * hid` numbers a row, row `f` at position `c0 + f`), the keys turned.
+fn sv_kv_turned(xs List[float], n int, hid int, j int, cs List[float], sn List[float], c0 int, hd int) bytes
+    half := hd / 2
+    mut row := List[f32]()
+    row.reserve(32 * hid)
+    for f in 16 * j..16 * j + 16
+        if f >= n
+            row.extend([0.0.to_f32() for _i in 0..2 * hid])
+        else
+            for h in 0..hid / hd
+                a := (3 * f + 1) * hid + h * hd
+                b := a + half
+                c := (c0 + f) * hd
+                d := c + half
+                row.extend([(xs[a + i] * cs[c + i] + xs[b + i] * sn[c + i]).to_f32() for i in 0..half])
+                row.extend([(xs[b + i] * cs[d + i] + xs[a + i] * sn[d + i]).to_f32() for i in 0..half])
+            v := (3 * f + 2) * hid
+            row.extend([xs[v + i].to_f32() for i in 0..hid])
+    mut out := List[u8]()
+    out.reserve(128 * hid)
+    out.push_f32s_le(row)
+    bytes.from_list(out)
+
 ## A layer up to attention on one chunk (its hidden states `h0`; the skip `s` for the second half's layers, else
 ## empty): the skip product, the adaptive norm (`sa`), the query-key-value product, the turned queries, and the chunk's
 ## key and value blocks (half precision, or single with `att` 2).
-fn sv_qkv_chunk(L SvLayer, cs0 List[float], sn0 List[float], rj List[int], rp List[int], f16 bool, sa (List[float], List[float]), h0 List[float], s List[float], k SvChunk, hid int) SvQkv
+fn sv_qkv_chunk(L SvLayer, cs List[float], sn List[float], rj List[int], rp List[int], f16 bool, sa (List[float], List[float]), h0 List[float], s List[float], k SvChunk, hid int) SvQkv
+    hd := hid / SV_HEADS
     mut h := h0
     if not s.is_empty()
         mut cat := List[float]()
@@ -315,75 +417,67 @@ fn sv_qkv_chunk(L SvLayer, cs0 List[float], sn0 List[float], rj List[int], rp Li
         for f in 0..k.n
             cat.extend(h0[f * hid..(f + 1) * hid])
             cat.extend(s[f * hid..(f + 1) * hid])
-        h = sv_mulc(L.skip, L.skip_b, cat, 0, k.n)
+        h = sv_pan_mul(L.skip, L.skip_b, cat, 0, k.n)
     w, b := sa
-    a := sv_ada_part(h, 0, k.n, hid, L.an, w, b)
-    qkv := sv_mulc(L.qkv, List[float](), a, 0, k.n)
-    hd := hid / SV_HEADS
-    cs := cs0[k.s * hd..(k.s + k.n) * hd]
-    sn := sn0[k.s * hd..(k.s + k.n) * hd]
-    q := sv_turn_rows(qkv, k.n, 3 * hid, 0, cs, sn, rj, rp, hd, hid)
-    kr := sv_turn_rows(qkv, k.n, 3 * hid, hid, cs, sn, rj, rp, hd, hid)
+    qkv := sv_pan_mul(L.qkv, List[float](), sv_ada_part(h, 0, k.n, hid, L.an, w, b), 0, k.n)
+    q := sv_turn_heads(qkv, k.n, 3 * hid, 0, cs, sn, k.s, hd, hid)
     nbk := (k.n + 15) / 16
     if not f16
-        nr := sv_no_rope()
-        kv := [sv_kv32_block(kr, hid, 0, qkv, 3 * hid, 2 * hid, k.n, hid, nr, j) for j in 0..nbk]
+        kv := [sv_kv_turned(qkv, k.n, hid, j, cs, sn, k.s, hd) for j in 0..nbk]
         return SvQkv(h: h, q: q, ks: kv, vs: List[bytes]())
+    ct := cs[k.s * hd..(k.s + k.n) * hd]
+    st := sn[k.s * hd..(k.s + k.n) * hd]
+    kr := sv_turn_rows(qkv, k.n, 3 * hid, hid, ct, st, rj, rp, hd, hid)
     ks := [sv_k_block(kr, k.n, hid, j) for j in 0..nbk]
     vs := [sv_v_block(qkv, k.n, hid, j, 3 * hid, 2 * hid) for j in 0..nbk]
     SvQkv(h: h, q: q, ks: ks, vs: vs)
 
 ## Attention of chunk `i`'s queries over every key and value block of its sequence, head by head: `[frame][hid]`.
-fn sv_attend_chunk(st List[SvQkv], ch List[SvChunk], i int, f16 bool, hid int) List[float]
+fn sv_attend_chunk(st List[SvQkv], ch List[SvChunk], i int, f16 bool, hid int, nh int) List[float]
     k := ch[i]
-    hd := hid / SV_HEADS
+    hd := hid / nh
+    n := st[i].q.len() / hid
+    if n == 0
+        return List[float]()
     mut ks := List[bytes]()
     mut vs := List[bytes]()
     for j in 0..ch.len()
         if ch[j].seq == k.seq
             ks.extend(st[j].ks)
             vs.extend(st[j].vs)
-    q := st[i].q
     sc := 1.0 / hd.to_float().sqrt()
-    mut heads := List[List[float]]()
-    for h in 0..SV_HEADS
-        mut qh := List[float]()
-        qh.reserve(k.n * hd)
-        for f in 0..k.n
-            qh.extend(q[f * hid + h * hd..f * hid + h * hd + hd])
-        mut o := List[float]()
-        o.reserve(k.n * hd)
+    mut o := List[float]()
+    o.reserve(n * hid)
+    for h in 0..nh
         if not f16
-            o.attend_f32(qh, 0, k.n, hd, k.nt, k.n, 0, ks, 4 * h * hd, 8 * hid, ks, 4 * hid + 4 * h * hd, 8 * hid, sc, 0.0, 0.0)
+            o.attend_f32(st[i].q, h * n * hd, n, hd, k.nt, n, 0, ks, 4 * h * hd, 8 * hid, ks, 4 * hid + 4 * h * hd, 8 * hid, sc, 0.0, 0.0)
         else
-            o.attend_f16(qh, 0, k.n, hd, k.nt, k.n, 0, ks, 2 * h * hd, 2 * hid, vs, 32 * h * hd, sc, 0.0, 0.0)
-        heads.push(o)
+            o.attend_f16(st[i].q, h * n * hd, n, hd, k.nt, n, 0, ks, 2 * h * hd, 2 * hid, vs, 32 * h * hd, sc, 0.0, 0.0)
     mut out := List[float]()
-    out.reserve(k.n * hid)
-    for f in 0..k.n
-        for h in 0..SV_HEADS
-            out.extend(heads[h][f * hd..(f + 1) * hd])
+    out.reserve(n * hid)
+    for f in 0..n
+        for h in 0..nh
+            out.extend(o[(h * n + f) * hd..(h * n + f + 1) * hd])
     out
 
 ## A layer's second half on one chunk: the output product added to `h0`, the adaptive norm (`sf`), the feed-forward
 ## products with SwiGLU, added.
 fn sv_ffn_chunk(L SvLayer, sf (List[float], List[float]), h0 List[float], o List[float], n int, hid int) List[float]
-    ao := sv_mulc(L.wo, List[float](), o, 0, n)
+    ao := sv_pan_mul(L.wo, List[float](), o, 0, n)
     h := sv_add_part(h0, ao, 0, h0.len())
     w, b := sf
     bn := sv_ada_part(h, 0, n, hid, L.fnw, w, b)
-    g := sv_mulc(L.w1, List[float](), bn, 0, n)
-    u := sv_mulc(L.w3, List[float](), bn, 0, n)
+    g, u := sv_pan_mul2(L.w1, L.w3, bn, n)
     gu := sv_swiglu_part(g, u, 0, g.len())
-    d := sv_mulc(L.w2, List[float](), gu, 0, n)
+    d := sv_pan_mul(L.w2, List[float](), gu, 0, n)
     sv_add_part(h, d, 0, h.len())
 
 ## The final norm and output network on one chunk.
 fn sv_final_chunk(en SvEnds, sfin (List[float], List[float]), h List[float], n int, hid int) List[float]
     w, b := sfin
     fin := sv_ada_part(h, 0, n, hid, en.norm, w, b)
-    m := sv_silu(sv_mulc(en.f0, en.f0_b, fin, 0, n))
-    sv_mulc(en.f2, en.f2_b, m, 0, n)
+    m := sv_silu(sv_pan_mul(en.f0, en.f0_b, fin, 0, n))
+    sv_pan_mul(en.f2, en.f2_b, m, 0, n)
 
 ## Adds the time since `t0` to part `k` of `tm`; gives the time now.
 fn SvDit.tick(mut self, k int, t0 int) int
@@ -451,7 +545,7 @@ pub fn sv_f0_coarse(f0 float, bins int) int
 ## The flow-matching sampler: Euler steps from noise `z` (`nt` frames of `SV_MELS`) over `steps` steps from time 0 to
 ## 1; the first `np` frames are the prompt (the reference's mels `prompt`, kept at zero in `x`); each step runs the
 ## estimator with and without the conditions and mixes them by `cfg`. Gives the last `x`.
-pub fn SvDit.sample(mut self, z List[float], prompt List[float], np int, cond List[float], style List[float], steps int, cfg float, nt int) List[float]
+pub fn SvDit.sample(mut self, z List[float], prompt List[float], np int, cond List[float], style List[float], steps int, cfg float, nt int) List[float] ! Fail
     mut x := z
     mut px := [0.0 for _i in 0..nt * SV_MELS]
     for i in 0..np * SV_MELS
@@ -469,20 +563,40 @@ pub fn SvDit.sample(mut self, z List[float], prompt List[float], np int, cond Li
     ss.extend(zs)
     ts := [sv_r(i.to_float() / steps.to_float()) for i in 0..steps + 1]
     mut t := ts[0]
+    mut run := List[SvGpuRun]()
+    if g := self.gpu
+        run.push(self.gpu_begin(g, pp, cc, ss, nt, 2)?)
+    t0 := time.mono_ns()
     for s in 1..steps + 1
         dt := sv_r(ts[s] - ts[s - 1])
         mut xx := x
         xx.extend(x)
-        dd := self.estimate_n(xx, pp, cc, ss, t, nt, 2)
+        mut dd := List[float]()
+        if g := self.gpu
+            # `SV_GPU_FAIL=diffusion` fails the last step, to try the caller's way back to the CPU.
+            if s == steps and (env.get("SV_GPU_FAIL") else "") == "diffusion"
+                run[0].close()
+                return Fail(msg: "the diffusion on the GPU: failed for SV_GPU_FAIL")
+            dd = self.gpu_pass(g, run[0], xx, t) else err
+                run[0].close()
+                return err
+        else
+            dd = self.estimate_n(xx, pp, cc, ss, t, nt, 2)
         m := x.len()
         for i in 0..m
             d := sv_r(sv_r((1.0 + cfg) * dd[i]) - sv_r(cfg * dd[m + i]))
             x[i] = sv_r(x[i] + sv_r(dt * d))
         t = sv_r(t + dt)
-        if (env.get("SV_PROF") else "") == "1"
+        if (env.get("SV_PROF") else "") == "1" and run.is_empty()
             parts := ["{SV_DIT_PARTS[k]} {tm[k] / 1000000} ms" for k in 0..tm.len()].join(", ")
             io.eprint("step {s}: {parts}")
         if s < steps
             for i in 0..np * SV_MELS
                 x[i] = 0.0
+    if g := self.gpu
+        if (env.get("SV_PROF") else "") == "gpu"
+            io.eprint("seedvc --gpu: {time.since_ms(t0)} ms for {steps} steps, the processor's part with them")
+            g.prof(run[0])?
+    for r in run
+        r.close()
     x

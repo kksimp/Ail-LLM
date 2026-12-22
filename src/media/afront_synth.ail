@@ -1,6 +1,7 @@
 use llm
 use std.fs
 use std.gc
+use std.proc
 use std.time
 
 # `ail-llm ace-synth`: acestep.cpp's `ace-synth` (MIT, `tools/ace-synth.cpp`,
@@ -326,7 +327,8 @@ pub fn afront_wav_bytes(l List[f32], r List[f32], bits int) bytes
 pub struct AfrontOpts
     pub chunk int = 1024
     pub overlap int = 64
-    pub act8 bool = true
+    ## The encoders' inputs rounded to 8 bits, as acestep.cpp's CPU build does.
+    pub act8 bool = false
     pub gpu bool = false
     pub dump str = ""
 
@@ -485,7 +487,9 @@ pub fn afront_render(
     rr.duration = duration
     if use_src and have_cover
         rr.audio_codes = []
-    fr := afront_front(
+    warm := o.gpu and adit_warm_on()
+    fr := afront_front_ahead(
+        warm,
         te_path,
         dit_path,
         o.act8,
@@ -499,8 +503,7 @@ pub fn afront_render(
     cond := fr.cond
     cov := if fsq and have_cover then fr.cov else clean
     sil := fr.silence
-    if (env.get("AFRONT_MEM") else "") != ""
-        io.eprint("[Mem] after the front end: {(gc.stats().get("live_bytes") else 0) / 1048576} MB live")
+    afront_mem("after the front end")
     # The context (`ops_build_context`): 64 latents then 64 mask values a frame.
     mut t0r := 0
     mut t1r := 0
@@ -581,9 +584,11 @@ pub fn afront_render(
             l.up,
             l.down,
         ]])?
+        m = adit_gpu_full(m)
+        if warm
+            adit_warm(m)
     io.eprint("[Store] Load DiT: {time.since_ms(t_dl)} ms")
-    if (env.get("AFRONT_MEM") else "") != ""
-        io.eprint("[Mem] DiT loaded: {(gc.stats().get("live_bytes") else 0) / 1048576} MB live")
+    afront_mem("DiT loaded")
     t_dit := time.mono_ns()
     nf := ctx.len()
     noise_f := [noise[k * m.out_ch..(k + 1) * m.out_ch] for k in 0..nf]
@@ -597,9 +602,14 @@ pub fn afront_render(
         ) else List[List[float]]()
         sw = AditSwitch(ctx: ctx_sil, enc: enc_nc, step: cover_steps)
     tr := adit_generate(m, noise_f, ctx, enc, sched, guidance, sw, true)
+    afront_mem("DiT done")
+    # The DiT's device buffers go back before the VAE's weights go up.
+    if g := m.gpu
+        adit_gpu_close(g)
     mut x := tr.xs[tr.xs.len() - 1]
     io.eprint("[DiT-Generate] Total: {time.since_ms(t_dit)} ms")
     fs.drop(dd, 0, dd.len())
+    afront_mem("DiT released")
     if rq.latent_rescale != 1.0 or rq.latent_shift != 0.0
         io.eprint("[DiT-Generate] Latent post: shift={rq.latent_shift:.3} rescale={rq.latent_rescale:.3}")
         x = [
@@ -616,9 +626,6 @@ pub fn afront_render(
                     x[64 * k + c] = clean[64 * k + c]
         io.eprint("[Latent-Splice] kept generated frames [{t0r}, {t1r}) / {t}, source elsewhere")
     # The VAE decoder.
-    t_vl := time.mono_ns()
-    dec := vae_load(vae_path)?
-    io.eprint("[Store] Load VAE-Dec: {time.since_ms(t_vl)} ms")
     mut ov := o.overlap
     while o.chunk - 2 * ov <= 0 and ov > 0
         ov /= 2
@@ -626,10 +633,23 @@ pub fn afront_render(
         stride := o.chunk - 2 * ov
         io.eprint("[VAE] Tiled decode: {(t + stride - 1) / stride} tiles (chunk={o.chunk}, overlap={ov}, stride={stride})")
     t_vd := time.mono_ns()
-    l0, r0 := vae_decode_tiled(dec, [v.to_f32() for v in x], t, o.chunk, o.overlap)
-    mut l := l0
-    mut rch := r0
+    lat := [v.to_f32() for v in x]
+    mut l := List[f32]()
+    mut rch := List[f32]()
+    if o.gpu
+        # `--device MTL0`: the decoder on the GPU too (`ace vae decode --gpu`).
+        gl, gr, load_ms, _dec_ms := avae_decode_on(vae_path, true, lat, t, o.chunk, o.overlap)?
+        io.eprint("[Store] Load VAE-Dec: {load_ms} ms (GPU)")
+        l = gl
+        rch = gr
+    else
+        dec := vae_load(vae_path)?
+        io.eprint("[Store] Load VAE-Dec: {time.since_ms(t_vd)} ms")
+        cl, cr := vae_decode_tiled(dec, lat, t, o.chunk, o.overlap)
+        l = cl
+        rch = cr
     io.eprint("[VAE-Decode Batch0] Decode: {time.since_ms(t_vd)} ms")
+    afront_mem("VAE done")
     if (repaint or lego_region) and not padded.is_empty()
         ns := padded.len() / 2
         a := t0r * 1920
@@ -643,12 +663,47 @@ pub fn afront_render(
     io.eprint("[Ace-Synth] track: {time.since_ms(t_all)} ms")
     (l, rch)
 
+## With `AFRONT_MEM` set, the process's memory at `mark` (macOS physical footprint, else resident and swapped
+## bytes) and the collector's live bytes. `AFRONT_MEM=wait` also sleeps 5 s, for an outside tool to look.
+fn afront_mem(mark str)
+    how := env.get("AFRONT_MEM") else ""
+    if how == ""
+        return
+    mb := (proc.memory(proc.pid()) else 0) / 1048576
+    live := (gc.stats().get("live_bytes") else 0) / 1048576
+    io.eprint("[Mem] {mark}: {mb} MB, {live} MB live")
+    if how == "wait"
+        time.sleep_ms(5000)
+
 ## What the front end hands on: the conditions, the source latents after the
 ## FSQ round trip (where `fsq` is given), and the silence latents.
 struct AfrontFront
     cond AceCond
     cov List[float]
     silence List[float]
+
+## `afront_front`, while with `warm` the files it and the DiT use are read ahead (ace_dit_warm.ail).
+fn afront_front_ahead(
+    warm bool,
+    te_path str,
+    dit_path str,
+    act8 bool,
+    fsq List[float],
+    t_cover int,
+    rr AceReq,
+    instr str,
+    need_switch bool,
+    timbre List[List[float]],
+) AfrontFront ! Fail
+    # The group is waited for on a failure too.
+    g := TaskGroup[int]()
+    if warm
+        g.add(spawn adit_read_ahead(adit_ahead_spans(te_path, dit_path)))
+    fr := afront_front(te_path, dit_path, act8, fsq, t_cover, rr, instr, need_switch, timbre)?
+    t0 := time.mono_ns()
+    for ms in g.wait_all() else List[int]()
+        io.eprint("[Store] Read ahead: {ms} ms, {time.since_ms(t0)} ms of it waited for")
+    fr
 
 ## The text and condition encoders, the FSQ round trip of `fsq` (`t_cover`
 ## frames; empty for none) and the detokenizer, in a call of its own so that
@@ -704,10 +759,10 @@ fn afront_rows(e List[float], n int, w int) List[List[float]]
 
 ## `ail-llm ace-synth --models DIR --request REQ.json... [--src-audio WAV]
 ## [--ref-audio WAV] [--vae-chunk N] [--vae-overlap N] [--device NAME]
-## [--dump DIR] [--exact]`: acestep.cpp's ace-synth; each request's tracks as
+## [--dump DIR] [--act 8|f32]`: acestep.cpp's ace-synth; each request's tracks as
 ## `REQ{i}.wav` beside it.
 pub fn afront_synth_run(args List[str]) ! Fail
-    usage := "ace-synth takes --models DIR --request REQ.json... [--src-audio WAV] [--ref-audio WAV] [--vae-chunk N] [--vae-overlap N] [--device CPU|MTL0] [--dump DIR] [--exact]"
+    usage := "ace-synth takes --models DIR --request REQ.json... [--src-audio WAV] [--ref-audio WAV] [--vae-chunk N] [--vae-overlap N] [--device CPU|MTL0] [--dump DIR] [--act 8|f32]"
     mut reqs := List[str]()
     mut models := ""
     mut src_path := ""
@@ -735,6 +790,10 @@ pub fn afront_synth_run(args List[str]) ! Fail
         bad := Fail(msg: "ace-synth: bad value {v} for {a}")
         if a == "--models"
             models = v
+        elif a == "--act"
+            if v != "8" and v != "f32"
+                return bad
+            o.act8 = v == "8"
         elif a == "--src-audio"
             src_path = v
         elif a == "--ref-audio"

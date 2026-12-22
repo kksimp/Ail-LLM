@@ -1,5 +1,6 @@
 use std.compress
 use std.env
+use std.task
 use std.time
 
 ## Long-form transcription: the reference's `transcribe` (30-second windows
@@ -19,7 +20,9 @@ pub struct WhWOpts
     pub words bool = false
     ## Below zero: no threshold.
     pub hallucination_silence float = -1.0
-    pub best_of int = 5
+    ## Samples a decode above temperature 0 takes: 1 as the reference's and mlx-whisper's `transcribe` (their command
+    ## lines take 5).
+    pub best_of int = 1
     pub seed int = 0
     pub verbose bool = false
 
@@ -70,7 +73,14 @@ WH_INF := 1.0 / 0.0
 pub fn wh_transcribe(m WhWModel, v WhVocab, audio List[float], o WhWOpts) WhWResult ! Fail
     mut times := WhWTimes()
     t0 := time.mono_ns()
+    # Before the mel's products: each thread keeps the heads block it first sees (`wh_encode_threads`).
+    et := wh_encode_threads()
+    keep := task.threads()
+    if et > 0
+        task.set_threads(et)
     mel := wh_log_mel(audio, m.n_mels)
+    if et > 0
+        task.set_threads(keep)
     times.mel = time.since_ms(t0)
     nm := m.n_mels
     content_frames := mel.len() / nm - WH_N_FRAMES
@@ -97,7 +107,11 @@ pub fn wh_transcribe(m WhWModel, v WhVocab, audio List[float], o WhWOpts) WhWRes
         mut seg_mel := mel[seek * nm..(seek + segment_size) * nm]
         seg_mel.extend([0.0 for _i in 0..(WH_N_FRAMES - segment_size) * nm])
         t1 := time.mono_ns()
+        if et > 0
+            task.set_threads(et)
         st := m.dec_state(m.encode(seg_mel))
+        if et > 0
+            task.set_threads(keep)
         times.encode += time.since_ms(t1)
         times.windows += 1
         prompt := all_tokens[prompt_reset..]
@@ -282,14 +296,16 @@ fn wh_decode_one(m WhWModel, v WhVocab, st WhDecState, initial List[int], sot_in
     sample_len := m.n_text_ctx / 2
     mut toks := initial
     mut sum_lp := 0.0
+    # One token a step through `decode_tok1` (AIL_LLM_WHISPER_TOK1=0: `decode_toks`, the same numbers).
+    tok1 := (env.get("AIL_LLM_WHISPER_TOK1") else "") != "0"
     for _i in 0..sample_len
-        wh_filter_logits(mut lg, toks, sample_begin, v, suppress, blank)
+        z := wh_filter_logits(mut lg, toks, sample_begin, v, suppress, blank)
         next := if temp == 0.0 then wh_argmax(lg) else wh_sample(lg, temp, mut rng)
-        sum_lp += wh_log_softmax_at(lg, next)
+        sum_lp += wh_f32r(lg[next] - z)
         toks.push(next)
         if next == v.eot or toks.len() > m.n_text_ctx
             break
-        lg = m.decode_toks(mut s, [next], false, false).logits[0]
+        lg = if tok1 then m.decode_tok1(mut s, next) else m.decode_toks(mut s, [next], false, false).logits[0]
     mut out := List[int]()
     for t in toks[sample_begin..]
         if t == v.eot
@@ -322,12 +338,22 @@ fn wh_log_sum_exp(xs List[float], a int, b int) float
     if top == -WH_INF
         return -WH_INF
     mut s := 0.0
-    for i in a..b
-        s += (xs[i] - top).exp()
+    if b - a < 8192
+        for i in a..b
+            s += (xs[i] - top).exp()
+        return top + s.ln()
+    # A vocabulary's worth: the exponentials in tasks, summed here in order
+    # (the same number as the loop above).
+    k := 4096
+    parts := [wh_exps(xs, a + c * k, b.min(a + (c + 1) * k), top) par for c in 0..(b - a + k - 1) / k]
+    for p in parts
+        for e in p
+            s += e
     top + s.ln()
 
-fn wh_log_softmax_at(xs List[float], i int) float
-    wh_f32r(xs[i] - wh_log_sum_exp(xs, 0, xs.len()))
+## `exp(xs[i] - top)` for `i` from `a` to `b - 1`.
+fn wh_exps(xs List[float], a int, b int, top float) List[float]
+    [(xs[i] - top).exp() for i in a..b]
 
 fn wh_softmax_at(xs List[float], i int) float
     (xs[i] - wh_log_sum_exp(xs, 0, xs.len())).exp()
@@ -349,8 +375,9 @@ fn wh_sample(xs List[float], temp float, mut rng int) int
 ## The reference's logit filters: no blank start, the suppressed tokens, and
 ## the timestamp rules (timestamps come in pairs and never go back; the first
 ## is at most 1 s; a timestamp is forced when timestamps together are likelier
-## than any text token).
-fn wh_filter_logits(mut lg List[float], toks List[int], sample_begin int, v WhVocab, suppress List[int], blank List[int])
+## than any text token). Gives the log of the sum of the exponentials of the
+## filtered logits (`wh_log_sum_exp`, the same number).
+fn wh_filter_logits(mut lg List[float], toks List[int], sample_begin int, v WhVocab, suppress List[int], blank List[int]) float
     ni := -WH_INF
     if toks.len() == sample_begin
         for t in blank
@@ -393,6 +420,8 @@ fn wh_filter_logits(mut lg List[float], toks List[int], sample_begin int, v WhVo
     if ts_lp > max_text - z
         for i in 0..v.ts_begin
             lg[i] = ni
+        return wh_log_sum_exp(lg, 0, lg.len())
+    z
 
 # ---- word timestamps ----
 
@@ -504,8 +533,10 @@ fn wh_find_alignment(m WhWModel, v WhVocab, st WhDecState, sot_seq List[int], te
     na := m.n_audio_ctx
     nh := out.qk.len()
     mut mat := [0.0 for _i in 0..nt * nf]
+    # The heads as tasks, added in head order.
+    ws := [wh_head_weights(out.qk, a, nt, na, nf) par for a in 0..nh]
     for a in 0..nh
-        w := wh_head_weights(out.qk[a], nt, na, nf)
+        w := ws[a]
         for i in 0..nt * nf
             mat[i] += w[i]
     # The mean over the heads, in single precision.
@@ -544,8 +575,9 @@ fn wh_softmax_prob(lg List[float], upto int, t int) float
 
 ## One head's weights: softmax over the first `nf` frames of each token's
 ## scores (rows of `na`), then standardized over the tokens frame by frame and
-## median-filtered along the frames. `[token][frame]`.
-fn wh_head_weights(qk List[float], nt int, na int, nf int) List[float]
+## median-filtered along the frames: head `a` of `qks`, `[token][frame]`.
+fn wh_head_weights(qks List[List[float]], a int, nt int, na int, nf int) List[float]
+    qk := qks[a]
     mut w := List[float]()
     w.reserve(nt * nf)
     for t in 0..nt
@@ -567,17 +599,22 @@ fn wh_head_weights(qk List[float], nt int, na int, nf int) List[float]
         return w
     mut out := List[float]()
     out.reserve(nt * nf)
+    mut win := [0.0 for _k in 0..7]
     for t in 0..nt
         for f in 0..nf
-            mut win := List[float]()
-            for k in -3..=3
-                mut g := f + k
+            # The 7 reflected neighbours, insertion sorted in place: the middle one.
+            for k in 0..7
+                mut g := f + k - 3
                 if g < 0
                     g = -g
                 if g >= nf
                     g = 2 * (nf - 1) - g
-                win.push(w[t * nf + g])
-            win.sort()
+                v := w[t * nf + g]
+                mut i := k
+                while i > 0 and win[i - 1] > v
+                    win[i] = win[i - 1]
+                    i -= 1
+                win[i] = v
             out.push(win[3])
     out
 
@@ -647,13 +684,14 @@ pub fn wh_result_json(r WhWResult) str
 ## `ail-llm whisper MODEL_DIR FILE.wav [options]`.
 pub fn whisper_cmd(args List[str]) ! Fail
     if args.len() < 3
-        return Fail(msg: "usage: ail-llm whisper MODEL_DIR FILE.wav [--words] [--json] [--language L] [--vocab FILE] [--hallucination-silence S] [--no-speech-threshold P] [--temperature T] [--verbose]")
+        return Fail(msg: "usage: ail-llm whisper MODEL_DIR FILE.wav [--words] [--json] [--language L] [--vocab FILE] [--hallucination-silence S] [--no-speech-threshold P] [--temperature T] [--no-fallback] [--best-of N] [--gpu] [--verbose]")
     dir := args[1]
     wav := args[2]
     mut o := WhWOpts()
     mut vocab_path := path.join(dir, "multilingual.tiktoken")
     mut json := false
     mut neural_units := ""
+    mut use_gpu := false
     mut i := 3
     while i < args.len()
         a := args[i]
@@ -684,6 +722,8 @@ pub fn whisper_cmd(args List[str]) ! Fail
             t := val().to_float() else return Fail(msg: "--temperature needs a number")
             o.temps = [t]
             i += 1
+        elif a == "--gpu"
+            use_gpu = true
         elif a == "--neural"
             neural_units = "all"
         elif a == "--neural-units"
@@ -691,6 +731,9 @@ pub fn whisper_cmd(args List[str]) ! Fail
             i += 1
         elif a == "--no-condition"
             o.condition_prev = false
+        elif a == "--best-of"
+            o.best_of = val().to_int() else return Fail(msg: "--best-of needs a number")
+            i += 1
         elif a == "--no-fallback"
             o.temps = [o.temps[0]]
         elif a == "--seed"
@@ -701,6 +744,10 @@ pub fn whisper_cmd(args List[str]) ! Fail
         i += 1
     t0 := time.mono_ns()
     mut m := wh_load_model(dir)?
+    if use_gpu and neural_units != ""
+        return Fail(msg: "--gpu and --neural both run the encoder: pass one")
+    if use_gpu
+        m.on_gpu = [wh_gpu_open(m)?]
     if neural_units != ""
         m.ne = wh_ne_models(m, neural_units)?
     vt := fs.read_text(vocab_path) else return Fail(msg: "cannot read the vocabulary {vocab_path} (pass --vocab FILE)")
