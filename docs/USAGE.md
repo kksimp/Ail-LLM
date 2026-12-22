@@ -510,11 +510,18 @@ of both kernels on the model's own matrices instead of generating.
 SIMD group, SIMD groups a threadgroup, chunks in flight). `AIL_LLM_Q35_TIME=1` prints the
 host's time a step. On Metal the norms sum by SIMD group (`AIL_LLM_Q35_SUMS=tree`: threadgroup
 trees) and a SIMD group moves four state rows on (`AIL_LLM_Q35_GDN_ROWS=1|2|4|8`).
+The attention walks the caches once, with `AIL_LLM_Q35_ATT=8|16` SIMD groups a key head (16;
+`tree`: the form that stores its scores), and a prompt's products take tiles of 64 tokens
+(`AIL_LLM_Q35_TILE=32`).
+While loading, the system is asked for the model file's next four layers ahead of the copy to the
+GPU (`AIL_LLM_Q35_AHEAD=N`, 0 for none).
 `AIL_LLM_Q35_SKIP=NAMES` leaves kernels out, by the names `AIL_LLM_Q35_PROF` prints: for timing
 only, the tokens are then wrong. On an M2 a 4B model of this kind decoded 27.8 tokens a second in single
 precision, 25.7 before the overlap, 32.5 to 33.3 in mlx-lm, with the same 256 greedy tokens (2026-12-21).
 In half precision with the norms and state above: 34.4, against 32.9 in mlx-lm (medians of three runs, 198-token
-prompt, 2026-12-22), again with the same 256 tokens; the prompt took 1.29 s against 1.02 s.
+prompt, 2026-12-22), again with the same 256 tokens; the prompt took 1.29 s against 1.02 s. With the one-walk
+attention: 35.2 after 198 tokens and 33.7 after 953, where mlx-lm wrote 32.9 and 32.3; the 953-token prompt took
+4.6 s against 3.9 s.
 
 `./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
@@ -2356,30 +2363,46 @@ compiler vectorizes. About a third of the CPU time is the product kernel itself;
 
 With `--gpu` (`src/media/demucs_gpu.ail`) every layer runs on the device; the STFT, its
 inverse and the input normalizations stay on the CPU. A segment is always 7.8 s, so the
-whole forward pass is built once at load as one list of 633 jobs over fixed buffers, and each
+whole forward pass is built once at load as one list of jobs over fixed buffers, and each
 segment writes its two inputs, runs that list in one submission and reads its two outputs.
-Every product is one kernel, `dmg_conv`: a 64 x 64 tile of keys by heads (std.gpu.conv's
-windowed product, with a 2-D key), so the strided, dilated and 3x3 convolutions read their
-taps with zero padding straight from channels-last activations, the transposed convolutions
-are products over two input steps whose heads are the four output phases, and attention is
-two products a head (scores, then the values transposed) around a softmax. The norms, GLU,
-the residual branches' norm + GLU + scale, layer norm and the adds are plain kernels. f32
-throughout, the weights the file's halves widened. Values that die inside a layer share
-buffers by role: 647 MB of activations and 170 MB of weights. A segment that fails on the
-device runs on the CPU.
+The inputs and outputs are there twice: while the device runs a segment, the CPU makes the
+next one's input, puts it in line and turns the one before's output into samples (one
+complex FFT for both channels, the spectrograms turned frame by frame on the device).
 
-Against the CPU path on Mesa's lavapipe (a CPU Vulkan driver, `AIL_GPU=vulkan`), 10 s of a
-song (two segments): every stem within 1.2e-6 (SNR 111-125 dB; a near-silent stem 79 dB at
-7.7e-8). lavapipe takes 33 s a segment on 4 cores (the CPU path 3.9 s). On an M2 (2026-12-22,
-one run each) a 3 min clip takes 34.8 s with `--gpu` and 77.0 s without, and no 16-bit sample differs by more than one step.
+On Metal every product with weights is `dmg_mm` (`src/media/demucs_gpu_simd.ail`): 8 x 8
+SIMD-group fragments over a tile of 64 keys by 64, 32 or 16 heads, the shape of MLX's
+`BlockMMA`, with a 2-D key, so the strided, dilated and 3x3 convolutions read their taps with
+zero padding straight from channels-last activations and the transposed convolutions are
+products over two input steps whose heads are the four output phases. Attention is `dmg_fl`,
+MLX's block walk with an online softmax, so no scores are stored. A device without SIMD-group
+matrices (Vulkan) runs one plain kernel for both, `dmg_conv`, with a softmax between
+attention's two products. The norms, GLU, the residual branches' norm + GLU + scale, layer
+norm and the adds are plain kernels, four numbers a thread where the channels allow. The
+weights are the file's halves, activations f32; values that die inside a layer share buffers
+by role. A segment that fails on the device runs on the CPU.
 
-`DM_GPU_TIME=1` prints a line a segment on standard error: the STFT, the waveform input,
-writing the inputs, the run and the device's own time in it (Metal only), reading the outputs and the inverse
-STFT, in microseconds. `DM_GPU_TIME=2` also submits each kind of job on its own and prints the
-device time of each kind and product shape; the split itself costs time, so read shares from it, not the total.
+- `AIL_DEMUCS_GPU` takes words, to compare: `plain` (the kernels without SIMD groups), `half`
+  (the products' keys rounded to halves in the tile), `nopf` (no loads ahead of a step),
+  `ftr2`, `fbk16`, `fbk64` (attention's rows a SIMD group and positions a block).
+- `DM_PROF=1` prints each segment's times (input, device, wait, output), `DM_PROF=kernels`
+  also the device time of one segment by kernel, each job run alone.
+- `tools/media/demucs_gpu_sim.sh` runs the two Metal kernels as C++ against a
+  double-precision reference on any host, for every shape of product the network has.
+
+Against the CPU path on Mesa's lavapipe (a CPU Vulkan driver, `AIL_GPU=vulkan`: the plain
+kernels), 10 s of a song (two segments): every stem within 1.1e-6 (SNR 120-130 dB; a
+near-silent stem 79 dB at 7.3e-8). On an M2 (2026-12-22, quiet, two runs) a 3 min clip takes
+11.5 s with `--gpu`, against 33.5 s before these Metal kernels and the overlap and 62 s on
+the CPU; no 16-bit sample differs from the CPU's by more than one step.
+
+`DM_GPU_TIME=1` prints a line a segment on standard error: the STFT with its write, the waveform
+input, its write, the wait for the device and the device's own time (Metal only), reading the
+outputs and the inverse STFT, in microseconds. The CPU works while the device runs, so the wait can
+be the shorter. `DM_GPU_TIME=2` also runs each segment's jobs one kind at a time first and prints the
+device time of each kind and product shape: read shares from it, not the total.
 
 The CPU's products read an `f32` copy of the weights in panels (`dm_panel`, about 250 MB). It is
-built only when the CPU runs the network: without `--gpu`, or for a segment the GPU failed.
+built only when the CPU runs the network: without `--gpu`, or at the first segment the GPU failed.
 
 ## Dereverberation (`dereverb`)
 
@@ -2421,8 +2444,8 @@ Its five networks are read from one single-precision safetensors file that
 ```sh
 ./run.sh seedvc weights seedvc.safetensors --dit DIT.pth --speaker SPEAKER.bin \
     --vocoder GENERATOR.pt --pitch PITCH.pt --content CONTENT_DIR
-./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0]
-./run.sh seedvc run seedvc.safetensors jobs.json     # the engine's worker (vc_run.py's jobs file)
+./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0] [--gpu]
+./run.sh seedvc run seedvc.safetensors jobs.json [--gpu]   # the engine's worker (vc_run.py's jobs file)
 ./run.sh seedvc sim seedvc.safetensors reference.wav a.wav [b.wav ...]   # voice match (vc_sim.py): {"sims": [...]}
 ```
 
@@ -2579,6 +2602,22 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 |---|---|---|---|
 | 96-frame pieces (the worker's) | 15.0-15.3 s | 17.65 s | 11.5-12.4 s |
 | whole window | 12.66-12.68 s | 14.72 s | 21.9-22.3 s |
+
+`--gpu` on `convert` and `run` puts the vocoder, and only the vocoder, on the GPU (`src/media/seedvc_voc_gpu.ail`:
+Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
+upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with 64 x 64 tiles on Metal as the music VAE takes them,
+and a small kernel does the anti-aliased activation. The weights go from the file straight to the device, the CPU's
+copy is not loaded, and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
+job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
+(`SV_FRAMES=N` takes the first N frames, `SV_GPU_ONLY=1` leaves the CPU out; `SV_GPU_FAIL=1` fails the last piece, to try the way back to the CPU). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip.
+
+The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip, 25b95f41, second pass of two processes; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
+
+| vocoder, 10 s clip | ail-llm `--gpu` | ail-llm, CPU | PyTorch on the GPU (MPS) |
+|---|---|---|---|
+| 96-frame pieces (the worker's) | 5.50-5.51 s, 94.8 dB | 18.4 s, 93.5 dB | 9.96-10.03 s, 94.5 dB |
+| whole window | 4.28 s, 94.9 dB | 14.7 s, 93.3 dB | not run (the engine's pieces are there for a limit of MPS) |
+| peak memory (footprint) | 776-839 MB | 1,749 MB | 2,806 MB |
 
 The vocoder alone on 4 x86-64 cores (cloud Xeon, 2026-12-20, 10 s clip, all on one box):
 
@@ -2965,6 +3004,7 @@ src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and s
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
 src/media/torchfile.ail `ail-llm pt2st`: PyTorch checkpoints (zip or legacy form) read in AIL, written as safetensors
 src/media/demucs_gpu.ail `demucs --gpu`: the splitter's network on the GPU, one list of jobs a segment
+src/media/demucs_gpu_simd.ail its Metal kernels: products and attention over SIMD groups (`tools/media/demucs_gpu_sim.sh` checks them)
 src/llm/media.ail      products for the media models: GGUF weights by name, 8-bit token-batched matmuls
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
