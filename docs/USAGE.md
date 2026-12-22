@@ -510,7 +510,7 @@ acestep.cpp runs one graph a code.
 (`src/llm/gq35.ail`; also `./run.sh q35 MODEL_DIR PROMPT [N]` and `./run.sh q35bench`): one
 command buffer a token. Where the device has 32-lane SIMD groups the 4-bit products are
 std.gpu.quant's stream form (`gemv_s`) for one token and its MLX-shaped tiles (`gemm_mx`) for
-prompt passes of up to `AIL_LLM_Q35_PASS` (64) tokens, with the activations, the recurrent
+prompt passes of `AIL_LLM_Q35_PASS` (256) tokens and, for what is left, of up to 64, with the activations, the recurrent
 states and the attention caches in half precision (`AIL_LLM_Q35_HALF=0`: single precision,
 by `gemv_u4f` and `gemm_u4f`),
 else a threadgroup product (`AIL_LLM_Q35_GEMV=tg` forces it). Its numbers are not the CPU's
@@ -525,7 +525,9 @@ first run writes the states and the attention's keys and values to `FILE`, a run
 cuts it to what the two share, and one that starts with all of it only reads it. Use one file for each kind of
 prompt. A file of other weights, of another precision or cut short is not used, and written anew. A prompt
 read from a copy goes in other passes than one read from the start, so a near tie between two tokens can fall the
-other way.
+other way. On an M2, a 4B model and prompts of about 3,076 tokens that share 3,057 (2026-12-22): in `serve` the first
+token came after 12.4 s, 4.5 s for the second prompt and 0.11 to 0.16 s from the third on; started anew with
+`--prefix-file` (174 MB) a whole reply took 4.1 to 4.5 s from the third on, 16.1 s without.
 In greedy runs the device picks the next token's embedding row itself, so each step is
 committed while the one before it runs (`AIL_LLM_Q35_PIPE=0`: one at a time, as `chat` does).
 `AIL_LLM_Q35_STREAM="GU=8,4,4,1 HEAD=8,4,4,4"` sets `gemv_s`'s shape for some kinds of product
