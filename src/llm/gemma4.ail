@@ -1,3 +1,6 @@
+use std.env
+use std.task
+
 # Gemma 4's dense decoders (E2B, E4B) as llama.cpp's `gemma4` graph runs them
 # (src/models/gemma4.cpp): sliding-window layers with heads of
 # `key_length_swa` features rotated at `rope.freq_base_swa`, global layers
@@ -191,8 +194,14 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool, mut ns List[i
     pl := g.pl
     mut pli := List[List[List[float]]]()
     if pl > 0
-        projs := mv1(m, g.pl_proj, x)
-        pli = [g4_pl_inputs(m, g, toks[t], projs[t]) par for t in 0..nt]
+        # The layers from `kv_from` run the last token alone or not at all
+        # (`cut`): the other tokens' inputs for those layers are not made.
+        nl := if cut and g4_pl_part_ok(g) then g.kv_from else cfg.n_layers
+        mut projs := mv1(m, if nl < cfg.n_layers then g4_first_rows(g.pl_proj, nl * pl) else g.pl_proj, x)
+        full := if nl < cfg.n_layers and not c.tail_off then nt - 1 else nt
+        if full < nt
+            projs[full] = mv1(m, g.pl_proj, [x[full]])[0]
+        pli = [g4_pl_inputs(m, g, toks[t], projs[t], if t == full then cfg.n_layers else nl) par for t in 0..nt]
     t0 = lap(mut ns, ST_SETUP, t0)
     nh := cfg.n_heads
     nkv := cfg.n_kv
@@ -218,6 +227,10 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool, mut ns List[i
         l := m.layers[li]
         gl := g.layers[li]
         hd := gl.hd
+        if g4_runs_ok(g, gl, l, cfg, nt)
+            x = g4_layer_runs(m, g, mut c, li, x, pli, ps[0], if l.swa then cw else cs, if l.swa then sw else sn, mut ns)
+            t0 = clock(ns)
+            continue
         h := [rms(x[t], l.ln1, eps) par for t in 0..nt]
         t0 = lap(mut ns, ST_NORM, t0)
         src := g4_kv_layer(m, g, li)
@@ -259,28 +272,7 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool, mut ns List[i
             # attends to the positions up to its own, as when it ran alone.
             g4_kv_add(mut c.kv[li], kn, vn, m, hd)
         t0 = lap(mut ns, ST_KV, t0)
-        aol := g4_att_opt(cfg, l, ps[nt - 1] + 1, hd)
-        att := if nt >= PASS_TILES and pf_att_ok(c.kv[src], aol, nh / nkv, nh, nkv)
-            # Each token's heads joined in its own task (`pf_att_flat`): on
-            # the calling thread the join was ~2% of a 4-thread prompt.
-            pf_att_flat(qs, c.kv[src], ps[0], nh, nkv, hd, aol)
-        else
-            tk := att_tasks(c.kv[src], nh, nkv, PASS_TASK_HEADS)
-            heads := [
-                att_task(
-                    qs[j / tk],
-                    c.kv[src],
-                    ps[j / tk] + 1,
-                    j % tk,
-                    PASS_TASK_HEADS,
-                    nh,
-                    nkv,
-                    hd,
-                    g4_att_opt(cfg, l, ps[j / tk] + 1, hd),
-                ) par
-                for j in 0..nt * tk
-            ]
-            [heads[t * tk..(t + 1) * tk].flatten() for t in 0..nt]
+        att := g4_att(m, l, qs, c.kv[src], ps[0], hd)
         t0 = lap(mut ns, ST_ATT, t0)
         mut ao := mv1_ns(m, l.o, att, mut ns)
         t0 = clock(ns)
@@ -296,6 +288,13 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool, mut ns List[i
             # (`gmlp_glu_runs`): no list a token for gate, up or the gated.
             h2 := [rms(ao[t], l.ln2, eps) par for t in 0..nt]
             t0 = lap(mut ns, ST_NORM, t0)
+            if g4_tail_toks_ok(g, gl, l)
+                # Down's copy-out and the rest of the layer a range of tokens
+                # a task, the same numbers.
+                dps := gmlp_glu_dps(m.d, l.gate, l.up, l.down, m.bf, h2, geglu_mode(cfg), mut ns)
+                x = g4_tail_toks(m, gl, l, dps, ao, pli, li, nt, eps, mut ns)
+                t0 = clock(ns)
+                continue
             dn2 := gmlp_glu_runs(m.d, l.gate, l.up, l.down, m.bf, h2, geglu_mode(cfg), mut ns)
             x = g4_tail(m, g, gl, l, dn2, ao, pli, li, nt, eps, mut ns)
             t0 = clock(ns)
@@ -363,6 +362,306 @@ fn g4_tail(
     lap(mut ns, ST_RES, t0)
     ys
 
+## The attention outputs, heads joined, of the queries `qs` at positions `p0`
+## on.
+fn g4_att(m Model, l Layer, qs List[List[float]], kv List[ref KvBlock], p0 int, hd int) List[List[float]]
+    cfg := m.cfg
+    nt := qs.len()
+    nh := cfg.n_heads
+    nkv := cfg.n_kv
+    aol := g4_att_opt(cfg, l, p0 + nt, hd)
+    if nt >= PASS_TILES and pf_att_ok(kv, aol, nh / nkv, nh, nkv)
+        # Each token's heads joined in its own task (`pf_att_flat`): on the
+        # calling thread the join was ~2% of a 4-thread prompt.
+        return pf_att_flat(qs, kv, p0, nh, nkv, hd, aol)
+    tk := att_tasks(kv, nh, nkv, PASS_TASK_HEADS)
+    heads := [
+        att_task(
+            qs[j / tk],
+            kv,
+            p0 + j / tk + 1,
+            j % tk,
+            PASS_TASK_HEADS,
+            nh,
+            nkv,
+            hd,
+            g4_att_opt(cfg, l, p0 + j / tk + 1, hd),
+        ) par
+        for j in 0..nt * tk
+    ]
+    [heads[t * tk..(t + 1) * tk].flatten() for t in 0..nt]
+
+## Whether `g4_layer_runs` takes a layer for `nt` tokens: block formats whose
+## 8-bit packing the runtime does, no biases or padded norms, and an MLP and
+## tail that `gmlp_glu_packed` and `g4_tail_toks` take. `AIL_LLM_G4_RUNS=0`
+## keeps the stages apart.
+fn g4_runs_ok(g G4, gl G4Layer, l Layer, cfg Config, nt int) bool
+    dim := cfg.dim
+    ms := [l.q, l.k, l.v, l.o]
+    cfg.act != ACT_SILU
+        and gmlp_glu_ok(l.gate, l.up, l.down, nt)
+        and l.gate.rows == l.up.rows
+        and gguf_k(ms, steps_max(l.q.act8))
+        and ms.all(|q| gpack_rows(q) and q.bias.is_empty())
+        and l.o.rows == dim
+        and l.ln1.len() == dim
+        and l.ln2.len() == dim
+        and l.post1.len() <= dim
+        and g4_tail_toks_ok(g, gl, l)
+        and (env.get("AIL_LLM_G4_RUNS") else "") != "0"
+
+## A layer of `g4_steps` for the tokens `x`, the first at position `p0` and
+## token `t` rotated by `lc[t]` and `ls[t]`: the numbers of its stages one by
+## one. Between two products a task does all of a run of tokens' work (copies
+## them out, norms, adds, packs them for the next product), so a token's
+## numbers cross to another core once a product and not once a stage.
+fn g4_layer_runs(
+    m Model,
+    g G4,
+    mut c Cache,
+    li int,
+    x List[List[float]],
+    pli List[List[List[float]]],
+    p0 int,
+    lc List[List[float]],
+    ls List[List[float]],
+    mut ns List[int],
+) List[List[float]]
+    mut t0 := clock(ns)
+    cfg := m.cfg
+    eps := cfg.eps
+    l := m.layers[li]
+    gl := g.layers[li]
+    hd := gl.hd
+    nh := cfg.n_heads
+    nkv := cfg.n_kv
+    nt := x.len()
+    k := steps_max(l.q.act8)
+    np := (nt + k - 1) / k
+    src := g4_kv_layer(m, g, li)
+    own := src == li
+    # Two tasks a worker, in fours of tokens (`g4_tail_toks`).
+    n := 2 * task.threads().max(1)
+    step := ((nt + n - 1) / n + 3) / 4 * 4
+    nc := (nt + step - 1) / step
+    qms := if own then [l.q, l.k, l.v] else [l.q]
+    ql := gk_leads(qms)
+    qp := [g4_norm_pack(x, p * k, nt.min((p + 1) * k), l.ln1, eps, ql) par for p in 0..np]
+    t0 = lap(mut ns, ST_PACK, t0)
+    mut total := 0
+    for q in qms
+        total += q.rows
+    rq := gk_step(total)
+    parts := gk_parts(m.d, qms, m.bf, g4_blocks(qp, ql, nt, k), gk_lead_of(qms), total, rq)
+    t0 = lap(mut ns, ST_PROD, t0)
+    mut qc := [g4_qkv_toks(g, l, nh, nkv, hd, parts, rq, nt, k, i * step, nt.min((i + 1) * step), own, lc, ls, eps) par for i in 0..nc]
+    mut qkv := List[List[List[float]]]()
+    qkv.reserve(nt)
+    g4_unchunk(mut qc, mut qkv)
+    mut qs := List[List[float]]()
+    mut kn := List[List[float]]()
+    mut vn := List[List[float]]()
+    g4_unzip(mut qkv, mut qs, mut kn, mut vn)
+    t0 = lap(mut ns, ST_ROPE, t0)
+    if own
+        g4_kv_add(mut c.kv[li], kn, vn, m, hd)
+    t0 = lap(mut ns, ST_KV, t0)
+    aol := g4_att_opt(cfg, l, p0 + nt, hd)
+    mut op := List[GRun]()
+    if pf_att_ok(c.kv[src], aol, nh / nkv, nh, nkv) and pf_f32(aol)
+        qb := pf_att32_qb()
+        tiles := pf_att32_raw(qs, c.kv[src], p0, nh, nkv, hd, aol, qb)
+        nq := (nt + qb - 1) / qb
+        op = [glue_att_tiles_run(tiles, p * k, nt.min((p + 1) * k), qb, nq, nkv, nh / nkv * hd, l.o) par for p in 0..np]
+    else
+        att := g4_att(m, l, qs, c.kv[src], p0, hd)
+        op = [grun_toks(att, p * k, nt.min((p + 1) * k), l.o) par for p in 0..np]
+    t0 = lap(mut ns, ST_ATT, t0)
+    ro := gk_step(l.o.rows)
+    os := gk_parts(m.d, [l.o], m.bf, g4_blocks([[r] for r in op], [l.o], nt, k), [0], l.o.rows, ro)
+    t0 = lap(mut ns, ST_PROD, t0)
+    gul := gk_leads([l.gate, l.up])
+    mut ms := [g4_mid(gk_toks(os, ro, l.o.rows, nt, k, p * k, nt.min((p + 1) * k)), x, p * k, l.post1, l.ln2, eps, gul) par for p in 0..np]
+    mut ao := List[List[float]]()
+    mut gp := List[List[GRun]]()
+    ao.reserve(nt)
+    while true
+        mut e := ms.pop() else break
+        gp.push(e.rs)
+        while true
+            ao.push(e.ys.pop() else break)
+    ao.reverse()
+    gp.reverse()
+    t0 = lap(mut ns, ST_NORM, t0)
+    dps := gmlp_glu_packed(m.d, l.gate, l.up, l.down, m.bf, g4_blocks(gp, gul, nt, k), nt, geglu_mode(cfg), mut ns)
+    g4_tail_toks(m, gl, l, dps, ao, pli, li, nt, eps, mut ns)
+
+## `rms` of tokens `a` to `b - 1` of `x`, packed for each of `ms`.
+fn g4_norm_pack(x List[List[float]], a int, b int, w List[float], eps float, ms List[QLin]) List[GRun]
+    mut flat := List[float]()
+    flat.reserve((b - a) * w.len())
+    for t in a..b
+        g4_rms_to(mut flat, x[t], w, eps)
+    [grun_all(flat, b - a, q) for q in ms]
+
+## `rms(x, w, eps)` pushed on `o`.
+fn g4_rms_to(mut o List[float], x List[float], w List[float], eps float)
+    mut ss := 0.0
+    for v in x
+        ss += v * v
+    k := 1.0 / (ss / x.len().to_float() + eps).sqrt()
+    for i in 0..x.len()
+        o.push(x[i] * k * w[i])
+
+## Each pass's runs (one a lead of `ms`) as blocks for `gk_parts`.
+fn g4_blocks(rs List[List[GRun]], ms List[QLin], nt int, k int) List[List[GBlock]]
+    [[gblock_join([rs[p][i]], nt.min((p + 1) * k) - p * k, ms[i].cols, ms[i]) for i in 0..ms.len()] for p in 0..rs.len()]
+
+## `g4_qkv` of tokens `a` to `b - 1`, read from the products `parts`.
+fn g4_qkv_toks(
+    g G4,
+    l Layer,
+    nh int,
+    nkv int,
+    hd int,
+    parts List[List[List[float]]],
+    rs int,
+    nt int,
+    k int,
+    a int,
+    b int,
+    own bool,
+    lc List[List[float]],
+    ls List[List[float]],
+    eps float,
+) List[List[List[float]]]
+    q := gk_toks_at(parts, rs, 0, l.q.rows, nt, k, a, b)
+    if not own
+        return [g4_qkv(g, l, nh, nkv, hd, q[t - a], [], [], lc[t], ls[t], eps) for t in a..b]
+    ks := gk_toks_at(parts, rs, l.q.rows, l.k.rows, nt, k, a, b)
+    vs := gk_toks_at(parts, rs, l.q.rows + l.k.rows, l.v.rows, nt, k, a, b)
+    [g4_qkv(g, l, nh, nkv, hd, q[t - a], ks[t - a], vs[t - a], lc[t], ls[t], eps) for t in a..b]
+
+## The chunks `cs` end to end on `out`, moved.
+fn g4_unchunk(mut cs List[List[List[List[float]]]], mut out List[List[List[float]]])
+    while true
+        mut e := cs.pop() else break
+        while true
+            out.push(e.pop() else break)
+    out.reverse()
+
+## A run of tokens after attention: their states and those normed and packed
+## for the MLP, a run a packing.
+struct G4Mid
+    ys List[List[float]]
+    rs List[GRun]
+
+## Tokens `a` on, whose attention outputs are `o`: the post norm and
+## residual, then the MLP's norm packed for `ms`.
+fn g4_mid(o List[List[float]], x List[List[float]], a int, post List[float], w List[float], eps float, ms List[QLin]) G4Mid
+    mut ys := o
+    for j in 0..ys.len()
+        g4_res_in(mut ys[j], post, x[a + j], eps)
+    rs := g4_norm_pack(ys, 0, ys.len(), w, eps, ms)
+    G4Mid(ys: ys, rs: rs)
+
+## Whether `g4_tail_toks` takes a layer: single-precision per-layer products
+## and nothing `g4_res_in` and `g4_res_add_in` can't add in place.
+## `AIL_LLM_G4_TAIL=0` keeps `g4_tail`.
+fn g4_tail_toks_ok(g G4, gl G4Layer, l Layer) bool
+    g.pl > 0
+        and l.down.bias.is_empty()
+        and not half32_mm()
+        and half32_on(gl.inp_gate, 1)
+        and half32_on(gl.proj, 1)
+        and gl.inp_gate.rows == g.pl
+        and gl.post_norm.len() <= gl.proj.rows
+        and gl.proj.rows == l.down.rows
+        and l.post2.len() <= l.down.rows
+        and (env.get("AIL_LLM_G4_TAIL") else "") != "0"
+
+## Down's products of `dps` and `g4_tail`, the tokens split among the tasks:
+## each task copies its tokens out of the products and takes them through the
+## post norm, the residual, both small per-layer products and the scale, so
+## they stay in its core's cache. Stage by stage they were six regions, each
+## handing every token to other cores. The numbers are `g4_tail`'s: a token's single-precision product does not
+## depend on the tokens beside it.
+fn g4_tail_toks(
+    m Model,
+    gl G4Layer,
+    l Layer,
+    dps List[List[GBlock]],
+    ao List[List[float]],
+    pli List[List[List[float]]],
+    li int,
+    nt int,
+    eps float,
+    mut ns List[int],
+) List[List[float]]
+    mut t0 := clock(ns)
+    rs := gk_step(l.down.rows)
+    parts := gk_parts(m.d, [l.down], m.bf, dps, [0], l.down.rows, rs)
+    t0 = lap(mut ns, ST_PROD, t0)
+    k := steps_max(l.down.act8)
+    # Two tasks a worker, in fours of tokens (the kernel's group).
+    n := 2 * task.threads().max(1)
+    step := ((nt + n - 1) / n + 3) / 4 * 4
+    mut cs := [
+        g4_tail_part(m, gl, l, gk_toks(parts, rs, l.down.rows, nt, k, c * step, nt.min((c + 1) * step)), ao, pli, li, c * step, eps) par
+        for c in 0..(nt + step - 1) / step
+    ]
+    # Moved off the ends, then turned: no row is copied.
+    mut out := List[List[float]]()
+    out.reserve(nt)
+    while true
+        mut c := cs.pop() else break
+        while true
+            out.push(c.pop() else break)
+    out.reverse()
+    lap(mut ns, ST_RES, t0)
+    out
+
+## `g4_tail` for tokens `a` on, whose down outputs are `dn`.
+fn g4_tail_part(
+    m Model,
+    gl G4Layer,
+    l Layer,
+    dn List[List[float]],
+    ao List[List[float]],
+    pli List[List[List[float]]],
+    li int,
+    a int,
+    eps float,
+) List[List[float]]
+    mut ys := dn
+    n := ys.len()
+    pl := gl.inp_gate.rows
+    for j in 0..n
+        g4_res_in(mut ys[j], l.post2, ao[a + j], eps)
+    mut gp := half32_s32l(m.d, gl.inp_gate, ys, 0, pl)
+    for j in 0..n
+        g4_gate_pl_at(mut gp, j * pl, pli[a + j][li])
+    pp := half32_s32(m.d, gl.proj, gp, n, 0, gl.proj.rows)
+    for j in 0..n
+        g4_res_add_at(mut ys[j], pp, j * gl.proj.rows, gl.post_norm, eps, gl.out_scale)
+    ys
+
+## `g4_gate_pl_in` of the numbers of `g` from `o` on.
+fn g4_gate_pl_at(mut g List[float], o int, p List[float])
+    for j in 0..p.len()
+        g[o + j] = gelu_tanh(g[o + j]) * p[j]
+
+## `g4_res_add_in` of the `y.len()` numbers of `p` from `o` on.
+fn g4_res_add_at(mut y List[float], p List[float], o int, w List[float], eps float, s float)
+    n := y.len()
+    mut ss := 0.0
+    for i in 0..n
+        v := p[o + i]
+        ss += v * v
+    k := 1.0 / (ss / n.to_float() + eps).sqrt()
+    for i in 0..n
+        y[i] = (y[i] + p[o + i] * k * w[i]) * s
+
 ## The cosines of position `p` times each of `fs`.
 fn g4_cos(p int, fs List[float]) List[float]
     [(p.to_float() * f).cos() for f in fs]
@@ -381,16 +680,43 @@ fn g4_silu(g List[float], u List[float], f32 bool) List[float]
 fn g4_scale(y List[float], s float) List[float]
     [v * s for v in y]
 
-## Token `tok`'s per-layer inputs from its projection `proj` (`g4_step`'s).
-fn g4_pl_inputs(m Model, g G4, tok int, proj0 List[float]) List[List[float]]
+## Whether a prompt pass makes the per-layer inputs of the layers before
+## `kv_from` alone (`g4_first_rows`, `g4_row_start`): there are layers after
+## it, and the table's rows are super-blocks that end where those layers' do.
+fn g4_pl_part_ok(g G4) bool
+    g.kv_from > 0
+        and g.kv_from * g.pl < g.pl_embd.cols
+        and is_kfmt(g.pl_embd.fmt)
+        and g.kv_from * g.pl % 256 == 0
+        and half32_on(g.pl_proj, 1)
+        and g.pl_proj.bias.is_empty()
+
+## The first `n` rows of `m`, a matrix of whole rows end to end.
+fn g4_first_rows(m QLin, n int) QLin
+    mut v := m
+    v.rows = n
+    v
+
+## The first `n` numbers of row `r` of the K-quant table `q` (`n` a multiple
+## of 256): `dequant_row`'s.
+fn g4_row_start(m Model, q QLin, r int, n int) List[float]
+    mut v := q
+    v.woff = q.woff + r * (q.cols / 256) * kblock_bytes(q.fmt)
+    v.cols = n
+    v.rows = 1
+    dequant_row(m.d, v, m.bf, 0)
+
+## Token `tok`'s per-layer inputs of the first `nl` layers from its
+## projection `proj` (`g4_step`'s).
+fn g4_pl_inputs(m Model, g G4, tok int, proj0 List[float], nl int) List[List[float]]
     pl := g.pl
     rs := pl.to_float().sqrt()
     ps1 := 1.0 / m.cfg.dim.to_float().sqrt()
     is2 := 1.0 / 2.0.sqrt()
-    row := dequant_row(m.d, g.pl_embd, m.bf, tok)
+    row := if nl < m.cfg.n_layers then g4_row_start(m, g.pl_embd, tok, nl * pl) else dequant_row(m.d, g.pl_embd, m.bf, tok)
     proj := [v * ps1 for v in proj0]
     mut one := List[List[float]]()
-    for li in 0..m.cfg.n_layers
+    for li in 0..nl
         pn := rms(proj[li * pl..(li + 1) * pl], g.pl_norm, m.cfg.eps)
         one.push([(pn[j] + row[li * pl + j] * rs) * is2 for j in 0..pl])
     one
