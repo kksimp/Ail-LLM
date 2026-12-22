@@ -2726,11 +2726,19 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 
 `--gpu` on `convert` and `run` puts the vocoder on the GPU too (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
-upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with AIL's 64 x 128 tiles on Metal for the widths that fill them and 64 x 64 for the rest (M2, 10 s clip: 4.14 s, against 4.30 s with 64 x 64 for all, `SV_GPU_TILE=64`, and 4.61 s with AIL's for all),
-and a small kernel does the anti-aliased activation. The weights go from the file straight to the device, the CPU's
-copy is not loaded, and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
+upsampling ones included, is one job of a windowed product. On Metal that is the music VAE's SIMD-group kernel
+([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 96, 48 or 24 channels, which every
+width of the network fills, over weights rounded to half precision (59 dB against single precision's, in PyTorch; half the
+memory). `SV_GPU_MM` changes it: `64` for 64-channel tiles, `pf` to issue loads early (`64pf`), `f32` for
+single-precision weights, `conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
+64 x 64 tiles). A small kernel does the anti-aliased activation. Four tasks read the weights from the file and the
+device puts them in the product's order; the CPU's copy is not loaded,
+and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
 job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
-(`SV_FRAMES=N` takes the first N frames, `SV_GPU_ONLY=1` leaves the CPU out; `SV_GPU_FAIL=1` fails the last piece and `SV_GPU_FAIL=diffusion` the last diffusion step, to try the way back to the CPU). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip.
+(`SV_FRAMES=N` takes the first N frames, `SV_PROF=gpu` runs each job alone and prints its time, `SV_GPU_ONLY=1` leaves the CPU out; `SV_GPU_FAIL=1` fails the last piece and `SV_GPU_FAIL=diffusion` the last diffusion step, to try the way back to the CPU). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip. `convert --gpu`
+gives the vocoder pieces of 384 frames (`SV_GPU_PIECE`, 100 MB of layers) in place of the engine's 96: less context is
+worked out twice, and the seams are fewer (in PyTorch, 96-frame pieces are 51 dB from the clip vocoded whole, 288 are 58
+and 432 are 64).
 
 The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip; the GPU column at a69483f4 with today's tiles, medians of 3 runs; the others at 25b95f41; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
 
