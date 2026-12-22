@@ -1,0 +1,131 @@
+## The vocoder's convolution products with AIL's `mm32_panels` (register-blocked, no per-number sums across lanes):
+## the gathered taps are the heads, the weights are packed once at load in panels of sixteen rows.
+
+## The rows of `g` (`co` rows, their first `g.k` single-precision numbers) in panels of sixteen rows: number `p` of row `r` at
+## `4 * (16 * cols * (r / 16) + 16 * p + r % 16)`, rows past `co` zeros.
+pub fn sv_vn_panels(g SvMat, co int) bytes
+    k := g.k
+    np := (co + 15) / 16
+    mut out := List[u8]()
+    out.reserve(4 * 16 * k * np)
+    for pn in 0..np
+        mut rows := List[List[f32]]()
+        for r in 0..16
+            rr := 16 * pn + r
+            if rr < co
+                rows.push(g.d.f32s_le(g.off + 4 * rr * g.cols, k))
+            else
+                rows.push([0.0.to_f32() for _i in 0..k])
+        mut pl := List[f32]()
+        pl.reserve(16 * k)
+        for p in 0..k
+            for r in 0..16
+                pl.push(rows[r][p])
+        out.push_f32s_le(pl)
+    bytes.from_list(out)
+
+## Output tokens `a` to `b - 1` of `cv` (dilation `dil`) over the activation rows `z` of
+## tokens `lo` to `hi - 1` (zeros outside), token-major, with no gathered taps: an output token's `kk` taps are `kk * ci`
+## numbers side by side in the rows (dilation 1: `z` itself, padded with zero rows only at a segment's ends), or in one
+## phase of the rows (row `r0 + p + dil * q` at place `q` of phase `p`) for a larger dilation; `mm32_panels_at` reads
+## them `ci` apart.
+pub fn sv_vn_conv(
+    cv SvConv,
+    z List[float],
+    ci int,
+    a int,
+    b int,
+    lo int,
+    hi int,
+    dil int,
+) List[float]
+    kk := cv.kk
+    co := cv.co
+    h := dil * (kk - 1) / 2
+    k := kk * ci
+    nt := b - a
+    r0 := a - h
+    if dil == 1
+        mut sc := List[float]()
+        sc.reserve(nt * co)
+        if r0 >= lo and b + h <= hi
+            sc.mm32_panels_at(z, (r0 - lo) * ci, nt, ci, k, cv.pn, 0, co)
+        else
+            zp := sv_vn_rows(z, ci, r0, 1, nt + kk - 1, lo, hi)
+            sc.mm32_panels_at(zp, 0, nt, ci, k, cv.pn, 0, co)
+        return sc
+    mut y := sv_vn_zeros(nt * co)
+    for p in 0..dil.min(nt)
+        np := (nt - p + dil - 1) / dil
+        zp := sv_vn_rows(z, ci, r0 + p, dil, np + kk - 1, lo, hi)
+        mut sc := List[float]()
+        sc.reserve(np * co)
+        sc.mm32_panels_at(zp, 0, np, ci, k, cv.pn, 0, co)
+        sv_vn_place(mut y, sc, co, np, p, dil)
+    y
+
+## `n` rows of `z` (`ci` numbers a row, holding rows `lo` to `hi - 1`): rows `r0`, `r0 + d`, ..., zeros outside.
+fn sv_vn_rows(z List[float], ci int, r0 int, d int, n int, lo int, hi int) List[float]
+    mut out := List[float]()
+    out.reserve(n * ci)
+    zr := sv_vn_zeros(ci)
+    mut q := 0
+    while q < n
+        r := r0 + q * d
+        if r < lo or r >= hi
+            out.extend(zr)
+            q += 1
+        elif d == 1
+            e := (hi - r).min(n - q)
+            o := (r - lo) * ci
+            out.extend(z[o..o + e * ci])
+            q += e
+        else
+            o := (r - lo) * ci
+            out.extend(z[o..o + ci])
+            q += 1
+    out
+
+fn sv_vn_zeros(m int) List[float]
+    [0.0 for _i in 0..m]
+
+## Token rows `sc` of phase `p` (`np` tokens of `co`) into `y` at tokens `p`, `p + d`, ...
+fn sv_vn_place(mut y List[float], sc List[float], co int, np int, p int, d int)
+    for q in 0..np
+        o := (p + q * d) * co
+        s := q * co
+        for j in 0..co
+            y[o + j] = sc[s + j]
+
+## `sv_vn_conv` against the gathered product (`sv_vgather`, `sv_vprod`) and plain loops: 21 outputs (a panel and a part
+## of one), both ends of the segment and its middle, dilations 1, 3 and 5, a part shorter than the dilation. Weights
+## and activations are small multiples of 1/16 and 1/8, so every sum is exact and the order of the terms can't show.
+@test fn sv_vn_conv_matches_the_gathered_product()
+    co := 21
+    ci := 5
+    n := 40
+    x := [((i * 37) % 23 - 11).to_float() * 0.125 for i in 0..n * ci]
+    for kk in [3, 7]
+        ws := [((i * 53) % 31 - 15).to_float() * 0.0625 for i in 0..co * kk * ci]
+        g := sv_pack(ws, co, kk * ci, |r, c| r * kk * ci + c)
+        cv := SvConv(m: g, g: g, bias: List[float](), bt: List[float](), ci: ci, co: co, kk: kk, pn: sv_vn_panels(g, co))
+        for dil in [1, 3, 5]
+            h := dil * (kk - 1) / 2
+            for ab in [(0, 12), (12, 29), (29, 40), (18, 20), (0, 40)]
+                a := ab.0
+                b := ab.1
+                lo := (a - h).max(0)
+                hi := (b + h).min(n)
+                z := x[lo * ci..hi * ci]
+                y := sv_vn_conv(cv, z, ci, a, b, lo, hi, dil)
+                assert(y.len() == (b - a) * co)
+                assert(y == sv_vprod(cv, sv_vgather(cv, z, ci, a, b, lo, hi, dil), b - a))
+                for t in a..b
+                    for o in 0..co
+                        mut s := 0.0
+                        for q in 0..kk
+                            r := t - h + q * dil
+                            if r >= 0 and r < n
+                                for i in 0..ci
+                                    s += ws[(o * kk + q) * ci + i] * x[r * ci + i]
+                        assert(y[(t - a) * co + o] == s)

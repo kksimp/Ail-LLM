@@ -1,5 +1,7 @@
 use std.fs
 use std.env
+use std.gc
+use std.task
 use std.time
 use std.audio.conv
 
@@ -46,7 +48,23 @@ pub fn w2_label(c char) int?
     none
 
 ## Loads `path` (facebook/wav2vec2-base-960h's model.safetensors, singles).
+## The collector runs every few megabytes while the weights are unpacked:
+## each copy on the way is garbage at once, and left to the automatic goal
+## those copies made the run's peak. `AIL_GC_*` settings are left as they are.
 pub fn w2_load(path str) W2v ! Fail
+    own := (env.get("AIL_GC_GOAL_MB") else "") == "" and (env.get("AIL_GC_GROWTH") else "") == ""
+    if own
+        gc.tune(16, 10)
+    m := w2_load_at(path) else err
+        if own
+            gc.tune(0, 0)
+        return err
+    if own
+        # From here a collection for every half of the live bytes: less memory at the same speed.
+        gc.tune(0, 50)
+    m
+
+fn w2_load_at(path str) W2v ! Fail
     d := fs.map(path) else return Fail(msg: "{path}: cannot map the aligner's weights")
     t := dm_st_header(d)?
     mut m := W2v(d: d, t: t, convs: [], pos: [], pan: Map[str, bytes]())
@@ -79,11 +97,15 @@ pub fn w2_load(path str) W2v ! Fail
         m.pos.push(c)
     if (env.get("AIL_W2V_PANELS") else "") != "0"
         names := w2_lin_names()
-        packs := [w2_panels(m.d, m.ten("{names[i]}.weight")) par for i in 0..names.len()]
-        for i in 0..names.len()
-            m.pan[names[i]] = packs[i]
-            wt := m.ten("{names[i]}.weight")
-            fs.drop(m.d, wt.off, wt.nbytes)
+        # A few weights at a time, so the file's pages of one batch are gone before the next is read.
+        nb := task.threads().max(1).min(8)
+        for bi in 0..(names.len() + nb - 1) / nb
+            lo := bi * nb
+            packs := [w2_panels(m.d, m.ten("{names[i]}.weight")) par for i in lo..(lo + nb).min(names.len())]
+            for i in 0..packs.len()
+                m.pan[names[lo + i]] = packs[i]
+                wt := m.ten("{names[lo + i]}.weight")
+                fs.drop(m.d, wt.off, wt.nbytes)
     m
 
 ## The names of the products `lin` runs.
@@ -236,11 +258,9 @@ fn W2v.features(self, audio List[float]) (List[float], int) ! Fail
         mut t0 := time.mono_ns()
         if i == 0
             # the first conv's group norm has a group per channel: each channel over time
-            y0 := w2_conv0(c, x, nt)
+            x = w2_conv0(c, x, nt, g, b, ex)
             nt = c.out_len(nt)
-            t0 = dr_lap(prof, "  conv 0 run", t0)
-            x = w2_norm0(y0, nt, g, b, ex)
-            t0 = dr_lap(prof, "  conv 0 norm + gelu", t0)
+            t0 = dr_lap(prof, "  conv 0 run + norm + gelu", t0)
             continue
         y := c.run(x, nt) else err
             return Fail(msg: "conv {i}: {err}")
@@ -256,11 +276,16 @@ fn W2v.features(self, audio List[float]) (List[float], int) ! Fail
         t0 = dr_lap(prof, "  conv {i} norm + gelu", t0)
     (w2_floats(x), nt)
 
-## The first conv (one input channel, 10 taps by 5), in blocks of 256 output
-## frames: each block copies its windows of 10 samples, padded to 16 with zeros
-## (the kernel's lanes), as the heads of one `f32` product against the 512
-## filters (the keys, padded the same), so the product comes out frame by frame.
-fn w2_conv0(c conv.Conv1d, x List[f32], nt int) List[List[float]]
+## The first conv (one input channel, 10 taps by 5) with its group norm (a
+## channel over time: its mean, then its mean square deviation, summed by
+## blocks in double), scaled by `g`, shifted by `bias` and through GELU, in
+## singles. In blocks of 256 output frames: each block copies its windows of
+## 10 samples, padded to 16 with zeros (the kernel's lanes), as the heads of
+## one `f32` product against the 512 filters (the keys, padded the same), so
+## the product comes out frame by frame. Each of the three passes makes a
+## block's product again, in cache: the whole output in doubles would be the
+## run's largest list (270 MB for 21 s of audio), and the product is cheap.
+fn w2_conv0(c conv.Conv1d, x List[f32], nt int, g List[float], bias List[float], ex bool) List[f32]
     n := c.out_len(nt)
     mut wb := List[u8]()
     wb.reserve(512 * 64)
@@ -268,7 +293,17 @@ fn w2_conv0(c conv.Conv1d, x List[f32], nt int) List[List[float]]
         for k in 0..16
             wb.push_f32_le(if k < 10 then c.w[o * 10 + k].to_float() else 0.0)
     wk := bytes.from_list(wb)
-    [w2_conv0_part(wk, x, r * W2_C0, (r * W2_C0 + W2_C0).min(n)) par for r in 0..(n + W2_C0 - 1) / W2_C0]
+    nb := (n + W2_C0 - 1) / W2_C0
+    m := w2_chan_mean([w2_chan_sums(w2_conv0_part(wk, x, r * W2_C0, (r * W2_C0 + W2_C0).min(n)), []) par for r in 0..nb], n)
+    v := w2_chan_mean([w2_chan_sums(w2_conv0_part(wk, x, r * W2_C0, (r * W2_C0 + W2_C0).min(n)), m) par for r in 0..nb], n)
+    sc := [1.0 / (v[ch] + 1e-5).sqrt() for ch in 0..512]
+    mut out := [0.0.to_f32() for _ in 0..n * 512]
+    par for r in 0..nb
+        mut xs := w2_conv0_part(wk, x, r * W2_C0, (r * W2_C0 + W2_C0).min(n))
+        w2_norm0_in(mut xs, m, sc, g, bias, ex)
+        for i in 0..xs.len()
+            out[r * W2_C0 * 512 + i] = xs[i].to_f32()
+    out
 
 W2_C0 := 256
 
@@ -284,30 +319,13 @@ fn w2_conv0_part(wk bytes, x List[f32], a int, b int) List[float]
     sc.scores32_f32_singles(fr, 0, b - a, wk, 0, 64, 16, 512, 1.0)
     sc
 
-## The first conv's output (`w2_conv0`'s blocks, `nt` frames) normed per
-## channel over time (mean, then the mean square deviation, by blocks in
-## double), scaled by `g`, shifted by `bias` and through GELU, in singles.
-fn w2_norm0(parts List[List[float]], nt int, g List[float], bias List[float], ex bool) List[f32]
-    # Indexed: `par for p in parts` over a list of lists runs on one thread.
-    sums := [w2_chan_sums(parts[i], List[float]()) par for i in 0..parts.len()]
+## The blocks' sums (`w2_chan_sums`) added in order, over `nt` frames.
+fn w2_chan_mean(sums List[List[float]], nt int) List[float]
     mut m := [0.0 for _ in 0..512]
     for sm in sums
         for ch in 0..512
             m[ch] = m[ch] + sm[ch]
-    for ch in 0..512
-        m[ch] = m[ch] / nt.to_float()
-    devs := [w2_chan_sums(parts[i], m) par for i in 0..parts.len()]
-    mut v := [0.0 for _ in 0..512]
-    for sm in devs
-        for ch in 0..512
-            v[ch] = v[ch] + sm[ch]
-    sc := [1.0 / (v[ch] / nt.to_float() + 1e-5).sqrt() for ch in 0..512]
-    outs := [w2_norm0_part(parts[i], m, sc, g, bias, ex) par for i in 0..parts.len()]
-    mut out := List[f32]()
-    out.reserve(nt * 512)
-    for o in outs
-        out.extend(o)
-    out
+    [m[ch] / nt.to_float() for ch in 0..512]
 
 ## Per channel, the sum over a block's frames of each number (`m` empty) or of
 ## its squared distance from `m`.
@@ -326,14 +344,13 @@ fn w2_chan_sums(p List[float], m List[float]) List[float]
             s[ch] = s[ch] + d * d
     s
 
-fn w2_norm0_part(p List[float], m List[float], sc List[float], g List[float], bias List[float], ex bool) List[f32]
-    mut xs := p
-    for t in 0..p.len() / 512
+## A block of the first conv's output normed (`w2_conv0`), in place.
+fn w2_norm0_in(mut xs List[float], m List[float], sc List[float], g List[float], bias List[float], ex bool)
+    for t in 0..xs.len() / 512
         b := t * 512
         for ch in 0..512
             xs[b + ch] = (xs[b + ch] - m[ch]) * sc[ch] * g[ch] + bias[ch]
     w2_gelu_in(mut xs, ex)
-    [x.to_f32() for x in xs]
 
 ## Rows `a..b` of a conv's output (512 channels) through GELU.
 fn w2_gelu_rows(y List[f32], a int, b int, ex bool) List[f32]
