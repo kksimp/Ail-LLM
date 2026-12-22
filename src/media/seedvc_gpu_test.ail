@@ -1,0 +1,140 @@
+use llm
+use std.gpu
+use std.proc
+
+## Tests of the diffusion transformer's GPU path (`seedvc_gpu.ail`) on a small random transformer. They pass with
+## nothing run where there is no GPU that takes std.gpu's MSL kernels.
+
+fn svt_len(shape List[int]) int
+    mut n := 1
+    for s in shape
+        n *= s
+    n
+
+## The tensors of 5 layers of width 192, each with a skip matrix as the real file has (the lower layers' go unused).
+fn svt_shapes() List[(str, List[int])]
+    h := 192
+    ff := 256
+    e := "dit.estimator"
+    mut all := [
+        ("{e}.x_embedder.weight", [h, SV_MELS]),
+        ("{e}.cond_projection.weight", [h, h]),
+        ("{e}.cond_projection.bias", [h]),
+        ("{e}.cond_x_merge_linear.weight", [h, 2 * SV_MELS + h + 16]),
+        ("{e}.cond_x_merge_linear.bias", [h]),
+        ("{e}.final_mlp.0.weight", [h, h]),
+        ("{e}.final_mlp.0.bias", [h]),
+        ("{e}.final_mlp.2.weight", [SV_MELS, h]),
+        ("{e}.final_mlp.2.bias", [SV_MELS]),
+        ("{e}.t_embedder.mlp.0.weight", [h, 256]),
+        ("{e}.t_embedder.mlp.0.bias", [h]),
+        ("{e}.t_embedder.mlp.2.weight", [h, h]),
+        ("{e}.t_embedder.mlp.2.bias", [h]),
+    ]
+    mut norms := ["{e}.transformer.norm"]
+    for l in 0..5
+        p := "{e}.transformer.layers.{l}"
+        all.extend([
+            ("{p}.attention.wqkv.weight", [3 * h, h]),
+            ("{p}.attention.wo.weight", [h, h]),
+            ("{p}.feed_forward.w1.weight", [ff, h]),
+            ("{p}.feed_forward.w3.weight", [ff, h]),
+            ("{p}.feed_forward.w2.weight", [h, ff]),
+            ("{p}.skip_in_linear.weight", [h, 2 * h]),
+            ("{p}.skip_in_linear.bias", [h]),
+        ])
+        norms.extend(["{p}.attention_norm", "{p}.ffn_norm"])
+    for n in norms
+        all.extend([("{n}.norm.weight", [h]), ("{n}.project_layer.weight", [2 * h, h]), ("{n}.project_layer.bias", [2 * h])])
+    all
+
+## `svt_shapes` with random numbers, in `file` (`let_go` drops pages, so the weights must be a mapped file's).
+fn svt_weights(file str) SvWeights ! Fail
+    mut out := List[u8]()
+    mut w := Map[str, llm.TensorInfo]()
+    mut seed := 7
+    for a in svt_shapes()
+        name, shape := a
+        n := svt_len(shape)
+        sc := if shape.len() == 2 then 2.0 / shape[1].to_float().sqrt() else 0.3
+        base := if name.ends_with("norm.weight") then 1.0 else 0.0
+        w[name] = llm.TensorInfo(dtype: "F32", shape: shape, off: out.len(), nbytes: 4 * n)
+        mut xs := List[f32]()
+        for _i in 0..n
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            xs.push((base + sc * (seed.to_float() / 2147483648.0 - 0.5)).to_f32())
+        out.push_f32s_le(xs)
+    fs.write_bytes(file, bytes.from_list(out)) else return Fail(msg: "cannot write {file}")
+    d := fs.map(file) else return Fail(msg: "cannot map {file}")
+    SvWeights(d: d, w: w)
+
+fn svt_nums(n int, k int) List[float]
+    [((i * k) % 101).to_float() * 0.02 - 1.0 for i in 0..n]
+
+fn svt_has_gpu() bool
+    dev := gpu.open() else return false
+    dev.msl()
+
+@needs(fs) @test fn sv_gpu_matches_the_cpu() !
+    if not svt_has_gpu()
+        return
+    file := "{fs.temp_dir()}/ail-llm-svgpu-{proc.pid()}.bin"
+    wt := svt_weights(file)?
+    mut c := sv_dit(wt)
+    mut gd := sv_dit_gpu(wt)?
+    g := gd.gpu else return Fail(msg: "no GPU path")
+    # Half-precision keys and values cost the flash attention some of the digits.
+    least := if g.flash.is_empty() then 110.0 else 60.0
+    for nb in [1, 2]
+        nt := 50
+        m := nt * nb
+        x := svt_nums(m * SV_MELS, 37)
+        p := svt_nums(m * SV_MELS, 53)
+        co := svt_nums(m * 192, 29)
+        st := svt_nums(nb * 16, 17)
+        want := c.estimate_n(x, p, co, st, 0.3, nt, nb)
+        r := gd.gpu_begin(g, p, co, st, nt, nb)?
+        got := gd.gpu_pass(g, r, x, 0.3)?
+        # A second pass over the same buffers gives the same numbers.
+        assert(gd.gpu_pass(g, r, x, 0.3)? == got)
+        r.close()
+        _mx, snr := sv_compare(got, want)
+        assert(snr > least, "{nb} sequences: {snr} dB")
+    # The sampler with its guidance, over a few steps.
+    z := svt_nums(40 * SV_MELS, 41)
+    pr := svt_nums(40 * SV_MELS, 43)
+    co := svt_nums(40 * 192, 31)
+    st := svt_nums(16, 19)
+    a := c.sample(z, pr, 10, co, st, 3, 0.7, 40)?
+    b := gd.sample(z, pr, 10, co, st, 3, 0.7, 40)?
+    _mx, snr := sv_compare(b, a)
+    assert(snr > least, "sampler: {snr} dB")
+    fs.remove(file) else return
+
+## The turn kernel of the flash attention gives the f32 one's queries, and its keys and values in half precision.
+@needs(fs) @test fn sv_gpu_half_turn_matches() !
+    if not svt_has_gpu()
+        return
+    file := "{fs.temp_dir()}/ail-llm-svturn-{proc.pid()}.bin"
+    g := sv_gpu_open(svt_weights(file)?)?
+    nt := 7
+    n := 2 * nt * 192
+    x := svg_vec(g.dev, svt_nums(3 * n, 37))?
+    cs := svg_vec(g.dev, svt_nums(nt * 8, 23))?
+    sn := svg_vec(g.dev, svt_nums(nt * 8, 59))?
+    bs := [svg_buf(g.dev, n)? for _i in 0..5]
+    # The same numbers rounded to half by std's own job.
+    js := [
+        gpu.Job(p: g.turn, bufs: [x, cs, sn, bs[0], bs[1]], consts: [192, 16, nt, n], n: n),
+        gpu.Job(p: g.turn_h, bufs: [x, cs, sn, bs[2], bs[3], bs[4]], consts: [192, 16, nt, n], n: n),
+    ]
+    g.dev.run_all(js) else e
+        return svg_err(e)
+    assert(bs[0].read_f32(n) == bs[2].read_f32(n))
+    kh := svg_buf(g.dev, n)?
+    vh := svg_buf(g.dev, n)?
+    g.dev.run_all([g.dk.half(bs[1], kh, 192, 0, 192, 2 * nt), g.dk.half(x, vh, 576, 384, 192, 2 * nt)]) else e
+        return svg_err(e)
+    assert(bs[3].take(2 * n) == kh.take(2 * n))
+    assert(bs[4].take(2 * n) == vh.take(2 * n))
+    fs.remove(file) else return

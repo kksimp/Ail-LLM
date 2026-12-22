@@ -2416,8 +2416,8 @@ Its five networks are read from one single-precision safetensors file that
 ```sh
 ./run.sh seedvc weights seedvc.safetensors --dit DIT.pth --speaker SPEAKER.bin \
     --vocoder GENERATOR.pt --pitch PITCH.pt --content CONTENT_DIR
-./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0]
-./run.sh seedvc run seedvc.safetensors jobs.json     # the engine's worker (vc_run.py's jobs file)
+./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0] [--gpu]
+./run.sh seedvc run seedvc.safetensors jobs.json [--gpu]     # the engine's worker (vc_run.py's jobs file)
 ./run.sh seedvc sim seedvc.safetensors reference.wav a.wav [b.wav ...]   # voice match (vc_sim.py): {"sims": [...]}
 ```
 
@@ -2520,6 +2520,16 @@ network's two input products share one pack of the tokens. The file's own pages 
 after packing. On a Ryzen 9 5900X (WSL2, 12 threads, 2026-12-20, separate packs) 30 steps
 took 65.2-65.7 s, PyTorch 69.0 s; the first velocity was at 120 dB and the mels at 125 dB
 against PyTorch's.
+
+With `--gpu` (`convert`, `run` and `check`; `src/media/seedvc_gpu.ail`) the diffusion network
+runs on the device: both guidance halves in one batch, one command buffer a layer, and only the
+mels, the norms' scales and the velocity cross between the CPU and the GPU at each step. The
+products are `std.gpu.conv`'s, the norms and SwiGLU `std.gpu.dit`'s. On Metal the attention is
+`std.gpu`'s flash attention over half-precision keys and values; `SV_GPU_ATT=f32` takes the
+single-precision one, which other devices always use. Every other stage stays on the CPU. The
+weights are single precision on the device (480 MB). On Mesa's lavapipe (a CPU Vulkan driver,
+`AIL_GPU=vulkan`) one estimator pass of 1,722 frames is 119.3 dB from PyTorch's (the CPU path
+119.6 dB). It has not been run on a real GPU yet: the flash attention and the speed are unchecked.
 
 The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
 Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
@@ -2948,6 +2958,7 @@ src/llm/generate.ail   the generation loop that the command line and the server 
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
 src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
+src/media/seedvc_gpu.ail `seedvc --gpu`: the voice converter's diffusion network on the GPU
 src/media/ace_dit_gpu.ail the DiT's Q8_0 products on the GPU (`--gpu`)
 src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
