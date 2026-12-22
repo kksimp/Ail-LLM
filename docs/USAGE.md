@@ -2800,12 +2800,22 @@ tiles join with no seam.
 
 ```sh
 build/ail-llm esrgan path/to/models/realesrgan-x4plus cover.png cover4x.png --verbose
+build/ail-llm esrgan path/to/models/realesrgan-x4plus cover.png cover4x.png --gpu
 ```
+
+`--gpu` (`src/media/esrgan_gpu.ail`) runs the whole network on the GPU, from the picture's bytes to the large
+picture's: the 3x3 convolutions are Winograd F(4x4, 3x3) in halves with f32 products, and each feature map of a
+dense block is transformed once for all the convolutions that read it. It runs RRDBNet x4 models (the `x4plus` files)
+and says so for any other. A 1024x1024 picture takes 0.53 GB on the device. `AIL_ESRGAN_GPU_F32=1` keeps every number in
+f32 (twice the memory), to compare. `--stored` writes the PNG uncompressed: a 4096x4096 picture takes seconds to
+compress, which is wasted when the caller reads it back and deletes it.
 
 Against the reference program on the CPU's Vulkan (lavapipe, `-t 64`) on its 220x220 sample:
 52.7 dB PSNR, 73% of the numbers the same and 98% within 1 (the reference stores half-precision
 numbers on the GPU; the largest difference is 11). Speed on 4 x86-64 cores: 46 s for that picture
-(lavapipe 156 s), so a 1024x1024 cover takes minutes on the CPU; a GPU path is next.
+(lavapipe 156 s), so a 1024x1024 cover takes minutes on the CPU. `--gpu` on lavapipe: the same
+52.6 dB against the reference, 109 s for that picture at the reference's 64-pixel tiles; against the CPU path every
+number within 2 of 255 in halves and equal in f32 but for a few 1 apart (48x40 sample, one tile).
 
 ## Layout
 
@@ -2816,6 +2826,7 @@ src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
 src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
 src/media/esrgan.ail   `ail-llm esrgan`: Real-ESRGAN x4 from ncnn's model files, in tiles
+src/media/esrgan_gpu.ail  the same network on the GPU (`--gpu`)
 src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder with cross-attention
 src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
 src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
