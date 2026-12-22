@@ -2550,7 +2550,11 @@ windows of at most 30 s with the reference's mels as the prompt (16 frames of cr
 between windows), and the vocoder (anti-aliased Snake-beta) in pieces of 96 frames with 12
 frames of context each side, as the worker vocodes. `run` reads the worker's `jobs.json`
 (`ref`, `steps`, `shift`, `chunks`), writes `OUT_DIR/vc_SRC_REF_1.0_STEPS_0.7.wav` (32-bit
-float) per chunk and prints `{"event": "chunk", "done": k, "of": n}` after each. The noise
+float) per chunk and prints `{"event": "chunk", "done": k, "of": n}` after each. Every chunk goes
+through one network before the next is loaded, and the reference is read once, so a song in
+many chunks loads each network once; the first event comes after all of that. The zeros a chunk ends
+with (the engine pads each to 12 s) are not converted but for a quarter of a second: the
+output has zeros there. The noise
 is ail-llm's own (seeded; `--seed`, chunk `k` uses seed `k` in `run`), so a conversion is
 not the reference's sample for sample, only the same model under other noise.
 
@@ -2644,8 +2648,8 @@ rounded to half precision on the device (240 MB; `SV_GPU_HALF=1` rounds their in
 elsewhere, or with `SV_GPU_W=f32`, they are `std.gpu.conv`'s over single-precision ones (480 MB).
 On Metal the attention is `std.gpu`'s flash attention over half-precision keys and values;
 `SV_GPU_ATT=f32` takes the single-precision one, which other devices always use. `convert` and
-`run` put the vocoder (below) and the content encoder on the same device; every other stage
-stays on the CPU. `SV_PROF=gpu` runs the last pass again with each job alone and prints the
+`run` put the vocoder (below), the content encoder, the pitch tracker and the length regulator on
+the same device. `SV_PROF=gpu` runs the last pass again with each job alone and prints the
 device time of each kind of job. A window
 whose diffusion fails on the device is done on the CPU, with a line on stderr. On Mesa's lavapipe
 (a CPU Vulkan driver, `AIL_GPU=vulkan`), which takes the single-precision products and attention,
@@ -2660,6 +2664,15 @@ far its features are from the CPU's (on lavapipe, in single precision, 110-116 d
 1.7-1.8 s for a 10 s clip and a 10 s reference, against 3.4-4.5 s on the CPU (three runs each, in
 turn): 0.48 s for the two clips and about 1.25 s to bring the weights up. Its features are
 73-74 dB from the CPU's there, and the whole conversion is 43.1 dB from the CPU path's.
+
+The pitch tracker's convolutions (`src/media/seedvc_pitch_gpu.ail`) and the length regulator
+(`src/media/seedvc_reg_gpu.ail`) run there too, each up for its stage only, on `std.gpu.conv`'s
+2-D product over half-precision weights; on a device without that product (its SIMD-group
+operations of 32 lanes) they stay on the CPU, with a line on stderr. The tracker's GRU, a frame at a time, is the CPU's. While the
+device runs the content encoder the CPU makes the mels and the speaker vector, so those take no time of
+their own. With the real weights on lavapipe the saliences are 64-66 dB from the CPU's, the same frames are voiced and the pitch is
+within 0.04%; the regulator is 79 dB from the CPU's. `SV_GPU_CHECK=1` prints these, and
+`SV_GPU_FAIL=pitch` or `=regulator` fails one.
 
 A whole conversion on a quiet Mac M2 (2026-12-22, 10 s clip, 10 s reference, 30 steps, two runs
 each; the waveform against the CPU path's):
@@ -3157,6 +3170,8 @@ src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completio
 src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
 src/media/seedvc_gpu.ail `seedvc --gpu`: the voice converter's diffusion network on the GPU
 src/media/seedvc_content_gpu.ail its speech encoder there, on whisper_gpu.ail's
+src/media/seedvc_pitch_gpu.ail its pitch tracker's convolutions there
+src/media/seedvc_reg_gpu.ail its length regulator there
 src/media/ace_dit_gpu.ail the DiT's Q8_0 products on the GPU (`--gpu`)
 src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
