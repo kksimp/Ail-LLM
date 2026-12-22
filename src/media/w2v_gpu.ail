@@ -1,0 +1,479 @@
+# The word aligner's model on the GPU (`fa-serve --gpu`): the seven convolutions, the group norm, the projection, the
+# positional convolution, the twelve layers and the head of w2v.ail, on the device from the 16 kHz samples to the letters'
+# scores. The softmax and the alignment stay on the CPU. Every product and convolution is std.gpu.conv's windowed product,
+# the attention std.gpu.dit's over every frame, the layer norms its `ln_mod` with the weight less one as the scale.
+# `W2G_MSL` holds the steps std has no job for (kksimp/ail#2784): the exact GELU, a norm over time, the sum with the
+# positions. f32 sums in the GPU's order: not the CPU path's bits.
+use std.env
+use std.fs
+use std.gpu
+use std.gpu.conv
+use std.gpu.dit
+use std.gpu.quant
+use std.time
+
+## Output frames of the first convolution the front runs at a time: a multiple of `W2G_BLK` and even, so each part gives
+## `W2G_C0 / 2` whole outputs of the second.
+W2G_C0 := 7936
+
+## Frames a thread sums for the first convolution's norm; `W2G_MSL` has the same number.
+W2G_BLK := 256
+
+## A matrix (`rows` outputs of `cols` numbers) and its bias.
+struct W2gLin
+    w gpu.Buffer
+    b gpu.Buffer
+    rows int
+    cols int
+    has_b bool
+
+## A transformer layer; the norms as `[w - 1, b]`, the modulation `ln_mod` takes.
+struct W2gLayer
+    q W2gLin
+    k W2gLin
+    v W2gLin
+    o W2gLin
+    ln1 gpu.Buffer
+    up W2gLin
+    down W2gLin
+    ln2 gpu.Buffer
+
+## The buffers of a window of up to `cap` samples.
+struct W2gWin
+    cap int
+    wave gpu.Buffer
+    ## A part of the first convolution's output, then the later ones' in turn.
+    c0 gpu.Buffer
+    c1 gpu.Buffer
+    c2 gpu.Buffer
+    ## The first convolution's sums by block and channel.
+    sums gpu.Buffer
+    ## The projected frames with 64 zero rows before and after, and the positional convolution's output, a group after another.
+    pad gpu.Buffer
+    pos gpu.Buffer
+    x gpu.Buffer
+    n gpu.Buffer
+    q gpu.Buffer
+    k gpu.Buffer
+    v gpu.Buffer
+    att gpu.Buffer
+    g gpu.Buffer
+    ## The keys and values in half precision, for the flash attention.
+    kh gpu.Buffer
+    vh gpu.Buffer
+    out gpu.Buffer
+
+## The buffers in use, made again for a longer window.
+struct W2gCell
+    w W2gWin
+
+struct W2gKernels
+    gelu gpu.Pipeline
+    sums gpu.Pipeline
+    fold gpu.Pipeline
+    gnorm gpu.Pipeline
+    addpos gpu.Pipeline
+    fill gpu.Pipeline
+
+## The model on the device.
+pub struct W2Gpu
+    dev gpu.Device
+    cv conv.Conv
+    dk dit.DitKernels
+    kn W2gKernels
+    ## The flash attention (Metal, `AIL_W2V_GPU_ATT=flash`), else empty: `dit_attn`.
+    flash List[gpu.Pipeline]
+    convs List[W2gLin]
+    ## The first convolution's norm: weights then biases, and a window's means and scales.
+    gn gpu.Buffer
+    mean gpu.Buffer
+    scale gpu.Buffer
+    ln_f gpu.Buffer
+    proj W2gLin
+    pos List[W2gLin]
+    ln_p gpu.Buffer
+    layers List[W2gLayer]
+    head W2gLin
+    zero gpu.Buffer
+    win ref W2gCell
+
+fn w2g_err(e gpu.GpuError) Fail
+    Fail(msg: "fa-serve --gpu: {e.why}")
+
+## A zeroed buffer of `n` singles.
+fn w2g_buf(dev gpu.Device, n int) gpu.Buffer ! Fail
+    dev.buffer(4 * n.max(1)) else e
+        return w2g_err(e)
+
+fn w2g_vec(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
+    b := w2g_buf(dev, xs.len())?
+    if xs.len() > 0
+        b.write_f32(xs)
+    b
+
+## A norm's weight and bias as `ln_mod`'s scale and shift: `y * (1 + (w - 1)) + b`.
+fn w2g_norm(dev gpu.Device, m W2v, name str) gpu.Buffer ! Fail
+    mut md := [x - 1.0 for x in m.vec("{name}.weight")]
+    md.extend(m.vec("{name}.bias"))
+    w2g_vec(dev, md)
+
+## The matrix `name` as the file holds it: on Metal the file's own pages where it starts on 16 bytes, else a copy, and the
+## file's pages are given back.
+fn w2g_lin(dev gpu.Device, m W2v, name str) W2gLin ! Fail
+    t := m.ten("{name}.weight")
+    if t.dtype != "F32" or t.shape.len() != 2
+        return Fail(msg: "fa-serve --gpu: {name} is not a matrix of singles")
+    w := dev.map_range(m.d, t.off, t.nbytes) else e
+        return w2g_err(e)
+    if dev.spirv()
+        fs.drop(m.d, t.off, t.nbytes)
+    b := m.vec("{name}.bias")
+    W2gLin(w: w, b: w2g_vec(dev, b)?, rows: t.shape[0], cols: t.shape[1], has_b: b.len() > 0)
+
+## A convolution's weights (`[output][input][tap]`, `oc` outputs of `ic` inputs and `k` taps) with a tap's inputs side by
+## side, as `conv_win_f32` reads a window.
+fn w2g_conv(dev gpu.Device, w List[float], b List[float], oc int, ic int, k int) W2gLin ! Fail
+    if w.len() != oc * ic * k
+        return Fail(msg: "fa-serve --gpu: a convolution of {w.len()} weights, not {oc} x {ic} x {k}")
+    tw := [w[(o * ic + c) * k + t] for o in 0..oc for t in 0..k for c in 0..ic]
+    W2gLin(w: w2g_vec(dev, tw)?, b: w2g_vec(dev, b)?, rows: oc, cols: ic * k, has_b: b.len() > 0)
+
+## Taps and stride of each convolution.
+W2G_CONVS := [(10, 5), (3, 2), (3, 2), (3, 2), (3, 2), (2, 2), (2, 2)]
+
+## The frames each convolution makes of `n` samples; the last is the window's, 0 when it is too short.
+fn w2g_frames(n int) List[int]
+    mut out := List[int]()
+    mut c := n
+    for s in W2G_CONVS
+        c = if c < s.0 then 0 else (c - s.0) / s.1 + 1
+        out.push(c)
+    out
+
+fn w2g_win(dev gpu.Device, cap int, half bool) W2gWin ! Fail
+    f := w2g_frames(cap)
+    nt := f[6]
+    wide := nt * W2_DIM
+    h := if half then wide / 2 else 1
+    W2gWin(
+        cap: cap,
+        wave: w2g_buf(dev, cap)?,
+        c0: w2g_buf(dev, (W2G_C0 + 1).min(f[0]) * 512)?,
+        c1: w2g_buf(dev, f[1] * 512)?,
+        c2: w2g_buf(dev, f[2] * 512)?,
+        sums: w2g_buf(dev, (f[0] / W2G_BLK + 1) * 512)?,
+        pad: w2g_buf(dev, (nt + 128) * W2_DIM)?,
+        pos: w2g_buf(dev, wide)?,
+        x: w2g_buf(dev, wide)?,
+        n: w2g_buf(dev, wide)?,
+        q: w2g_buf(dev, wide)?,
+        k: w2g_buf(dev, wide)?,
+        v: w2g_buf(dev, wide)?,
+        att: w2g_buf(dev, wide)?,
+        g: w2g_buf(dev, 4 * wide)?,
+        kh: w2g_buf(dev, h)?,
+        vh: w2g_buf(dev, h)?,
+        out: w2g_buf(dev, nt * 32)?,
+    )
+
+fn W2gWin.release(self)
+    for b in [wave, c0, c1, c2, sums, pad, pos, x, n, q, k, v, att, g, kh, vh, out]
+        b.release()
+
+fn w2g_kernels(dev gpu.Device) W2gKernels ! gpu.GpuError
+    lib := dev.library(W2G_MSL)?
+    W2gKernels(
+        gelu: lib.pipeline(dev, "w2g_gelu")?,
+        sums: lib.pipeline(dev, "w2g_sums")?,
+        fold: lib.pipeline(dev, "w2g_fold")?,
+        gnorm: lib.pipeline(dev, "w2g_gnorm")?,
+        addpos: lib.pipeline(dev, "w2g_addpos")?,
+        fill: lib.pipeline(dev, "w2g_fill")?,
+    )
+
+## The model `m` (its file; no CPU weights are needed) on the system's GPU.
+pub fn w2g_open(m W2v) W2Gpu ! Fail
+    t0 := time.mono_ns()
+    dev := gpu.open() else e
+        return Fail(msg: "fa-serve --gpu: no GPU ({e.why})")
+    if not dev.msl()
+        return Fail(msg: "fa-serve --gpu: {dev.name()} does not run std.gpu's MSL kernels")
+    # On an M2 the product's default tiles of 128 x 128 are slow; `conv.open` reads the tile once, here.
+    if not dev.spirv() and (env.get("AIL_GPU_CONV_TILE") else "") == ""
+        env.set("AIL_GPU_CONV_TILE", "64")
+    cv := conv.open(dev) else e
+        return w2g_err(e)
+    dk := dit.open(dev) else e
+        return w2g_err(e)
+    kn := w2g_kernels(dev) else e
+        return w2g_err(e)
+    mut flash := List[gpu.Pipeline]()
+    if (env.get("AIL_W2V_GPU_ATT") else "") == "flash"
+        fp := quant.attn_flash_mx_pipeline(dev, W2_DIM / W2_HEADS, w2g_flash()) else e
+            return w2g_err(e)
+        flash.push(fp)
+    fe := "feature_extractor.conv_layers"
+    mut convs := List[W2gLin]()
+    for i, s in W2G_CONVS.enumerate()
+        convs.push(w2g_conv(dev, m.vec("{fe}.{i}.conv.weight"), [], 512, if i == 0 then 1 else 512, s.0)?)
+    mut gn := m.vec("{fe}.0.layer_norm.weight")
+    gn.extend(m.vec("{fe}.0.layer_norm.bias"))
+    pw := w2_pos_weights(m)?
+    pb := m.vec("encoder.pos_conv_embed.conv.bias")
+    mut pos := List[W2gLin]()
+    each := 48 * 48 * 128
+    for gi in 0..16
+        pos.push(w2g_conv(dev, pw[gi * each..(gi + 1) * each], pb[gi * 48..(gi + 1) * 48], 48, 48, 128)?)
+    mut layers := List[W2gLayer]()
+    for l in 0..12
+        p := "encoder.layers.{l}"
+        layers.push(W2gLayer(
+            q: w2g_lin(dev, m, "{p}.attention.q_proj")?,
+            k: w2g_lin(dev, m, "{p}.attention.k_proj")?,
+            v: w2g_lin(dev, m, "{p}.attention.v_proj")?,
+            o: w2g_lin(dev, m, "{p}.attention.out_proj")?,
+            ln1: w2g_norm(dev, m, "{p}.layer_norm")?,
+            up: w2g_lin(dev, m, "{p}.feed_forward.intermediate_dense")?,
+            down: w2g_lin(dev, m, "{p}.feed_forward.output_dense")?,
+            ln2: w2g_norm(dev, m, "{p}.final_layer_norm")?,
+        ))
+    g := W2Gpu(
+        dev: dev,
+        cv: cv,
+        dk: dk,
+        kn: kn,
+        flash: flash,
+        convs: convs,
+        gn: w2g_vec(dev, gn)?,
+        mean: w2g_buf(dev, 512)?,
+        scale: w2g_buf(dev, 512)?,
+        ln_f: w2g_norm(dev, m, "feature_projection.layer_norm")?,
+        proj: w2g_lin(dev, m, "feature_projection.projection")?,
+        pos: pos,
+        ln_p: w2g_norm(dev, m, "encoder.layer_norm")?,
+        layers: layers,
+        head: w2g_lin(dev, m, "lm_head")?,
+        zero: w2g_buf(dev, 64)?,
+        win: ref W2gCell(w: w2g_win(dev, 400, flash.len() > 0)?),
+    )
+    if env.get("AIL_W2V_PROF") != none
+        att := if flash.is_empty() then "f32" else "flash"
+        io.eprint("fa-serve --gpu: {dev.name()}, weights up in {time.since_ms(t0)} ms, attention {att}")
+    g
+
+## The flash attention's shape, one for every window.
+fn w2g_flash() quant.FlashMx
+    quant.flash_mx_knob(1024)
+
+## A product or convolution of `cnt` windows of `a.cols` numbers of `xb`, the first at number `base` and each `step` further,
+## read `ch` at a time from rows `rj` apart, into rows `oa..oa + cnt` of `out`; with `res` onto what `out` holds.
+fn W2Gpu.prod(self, a W2gLin, xb gpu.Buffer, base int, step int, ch int, rj int, cnt int, out gpu.Buffer, oa int, res bool) gpu.Job
+    z := self.zero
+    s := conv.Shape(n: cnt, heads: a.rows, k: a.cols, step: step, xbase: base, ch: ch, rj: rj, ostride: a.rows,
+        om: 1, oa: oa, orows: oa + cnt, pw: a.rows, snake: false, res: res, bias: a.has_b)
+    self.cv.job(a.w, xb, a.b, z, z, out, out, s)
+
+## `nt` rows of `xb` by `a` plus its bias.
+fn W2Gpu.lin(self, a W2gLin, xb gpu.Buffer, nt int, out gpu.Buffer, res bool) gpu.Job
+    self.prod(a, xb, 0, a.cols, a.cols, a.cols, nt, out, 0, res)
+
+fn W2Gpu.gelu(self, xb gpu.Buffer, cnt int) gpu.Job
+    gpu.Job(p: self.kn.gelu, bufs: [xb], consts: [cnt], n: cnt)
+
+fn W2Gpu.norm(self, xb gpu.Buffer, md gpu.Buffer, out gpu.Buffer, c int, nt int) gpu.Job
+    self.dk.ln_mod(xb, md, out, c, 0.00001, 0, c, nt, [0, 0, 0])
+
+## The convolutions over a window in `w.wave`, `f` the frames each makes: the last's rows are in `w.c2`. The first one's
+## norm is over time, so its output is made in parts three times (its sums, its squares, its numbers) and never held whole:
+## at 512 channels every 5 samples it would be the largest buffer.
+fn W2Gpu.front(self, w W2gWin, f List[int]) List[gpu.Job]
+    n0 := f[0]
+    kn := self.kn
+    parts := (n0 + W2G_C0 - 1) / W2G_C0
+    blocks := (n0 + W2G_BLK - 1) / W2G_BLK
+    mut js := List[gpu.Job]()
+    for sq in 0..2
+        for i in 0..parts
+            a := i * W2G_C0
+            cnt := W2G_C0.min(n0 - a)
+            js.push(self.prod(self.convs[0], w.wave, 5 * a, 5, 1, 1, cnt, w.c0, 0, false))
+            js.push(gpu.Job(p: kn.sums, bufs: [w.c0, self.mean, w.sums], consts: [cnt, a / W2G_BLK, sq],
+                n: (cnt + W2G_BLK - 1) / W2G_BLK * 512))
+        js.push(gpu.Job(p: kn.fold, bufs: [w.sums, if sq == 0 then self.mean else self.scale], consts: [blocks, n0, sq], n: 512))
+    for i in 0..parts
+        a := i * W2G_C0
+        cnt := (W2G_C0 + 1).min(n0 - a)
+        # The outputs of the second convolution that start in this part.
+        m := (W2G_C0 / 2).min(f[1] - a / 2)
+        if m < 1
+            break
+        js.push(self.prod(self.convs[0], w.wave, 5 * a, 5, 1, 1, cnt, w.c0, 0, false))
+        js.push(gpu.Job(p: kn.gnorm, bufs: [w.c0, self.mean, self.scale, self.gn], consts: [cnt * 512], n: cnt * 512))
+        js.push(self.prod(self.convs[1], w.c0, 0, 1024, 512, 512, m, w.c1, a / 2, false))
+    js.push(self.gelu(w.c1, f[1] * 512))
+    for i in 2..7
+        src := if i % 2 == 0 then w.c1 else w.c2
+        dst := if i % 2 == 0 then w.c2 else w.c1
+        js.push(self.prod(self.convs[i], src, 0, 1024, 512, 512, f[i], dst, 0, false))
+        js.push(self.gelu(dst, f[i] * 512))
+    js
+
+## The features normed and projected, plus the positional convolution (each 48 channels over 128 frames, 64 before),
+## normed: the first layer's input in `w.x`.
+fn W2Gpu.embed(self, w W2gWin, nt int) List[gpu.Job]
+    dim := W2_DIM
+    mut js := [
+        self.norm(w.c2, self.ln_f, w.c1, 512, nt),
+        self.prod(self.proj, w.c1, 0, 512, 512, 512, nt, w.pad, 64, false),
+        # A longer window's rows may be left there.
+        gpu.Job(p: self.kn.fill, bufs: [w.pad], consts: [(nt + 64) * dim, 64 * dim], n: 64 * dim),
+    ]
+    for gi in 0..16
+        js.push(self.prod(self.pos[gi], w.pad, gi * 48, dim, 48, dim, nt, w.pos, gi * nt, false))
+    js.push(gpu.Job(p: self.kn.addpos, bufs: [w.pad, w.pos, w.n], consts: [nt], n: nt * dim))
+    js.push(self.norm(w.n, self.ln_p, w.x, dim, nt))
+    js
+
+## Every query over every key, scores times `1 / sqrt(64)`.
+fn W2Gpu.attention(self, w W2gWin, nt int) List[gpu.Job]
+    dim := W2_DIM
+    nh := W2_HEADS
+    hd := dim / nh
+    sc := 1.0 / hd.to_float().sqrt()
+    if self.flash.is_empty()
+        return [self.dk.attn(w.q, w.k, w.v, w.att, nt, nt, nh, 1, hd, sc, 0, dim, 0, dim, 0, dim, 0)]
+    f := w2g_flash()
+    mut sb := List[u8]()
+    sb.push_f32_le(sc)
+    # Every query at a position past the last key, in one part: nothing is masked (as flux_gpu.ail).
+    [
+        self.dk.half(w.k, w.kh, dim, 0, dim, nt),
+        self.dk.half(w.v, w.vh, dim, 0, dim, nt),
+        gpu.Job(
+            p: self.flash[0],
+            bufs: [w.q, w.kh, w.vh, w.att, self.zero],
+            consts: [nt - 1, nt, nh, 1, bytes.from_list(sb).i32_le(0), dim, 1, nt],
+            n: quant.attn_flash_mx_tgs(f, nt, nh, 1, 1) * 32 * f.nsg,
+            tg: 32 * f.nsg,
+        ),
+    ]
+
+## A layer over `w.x`, its output there again: each norm is after its sum.
+fn W2Gpu.layer(self, a W2gLayer, w W2gWin, nt int) List[gpu.Job]
+    mut js := [
+        self.lin(a.q, w.x, nt, w.q, false),
+        self.lin(a.k, w.x, nt, w.k, false),
+        self.lin(a.v, w.x, nt, w.v, false),
+    ]
+    js.extend(self.attention(w, nt))
+    js.extend([
+        self.lin(a.o, w.att, nt, w.x, true),
+        self.norm(w.x, a.ln1, w.n, W2_DIM, nt),
+        self.lin(a.up, w.n, nt, w.g, false),
+        self.gelu(w.g, nt * a.up.rows),
+        self.lin(a.down, w.g, nt, w.n, true),
+        self.norm(w.n, a.ln2, w.x, W2_DIM, nt),
+    ])
+    js
+
+## The head's 32 scores of each 20 ms frame of `audio`, and the frames. One command buffer for the convolutions, one for the
+## projection and positions, one a layer, each committed as it is encoded.
+pub fn w2g_logits(g W2Gpu, audio List[float]) (List[float], int) ! Fail
+    f := w2g_frames(audio.len())
+    nt := f[6]
+    if nt < 1
+        return (List[float](), 0)
+    if audio.len() > g.win.w.cap
+        # With an eighth to spare, so windows that grow a little keep their buffers.
+        nw := w2g_win(g.dev, audio.len() + audio.len() / 8, g.flash.len() > 0)?
+        mut cell := g.win
+        cell.w.release()
+        cell.w = nw
+    w := g.win.w
+    w.wave.write_f32(audio)
+    mut chunks := [g.front(w, f), g.embed(w, nt)]
+    for a in g.layers
+        chunks.push(g.layer(a, w, nt))
+    chunks.push([g.lin(g.head, w.x, nt, w.out, false)])
+    g.dev.run_chunks(chunks) else e
+        return w2g_err(e)
+    (w.out.read_f32(nt * 32), nt)
+
+W2G_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // erf to about 1.2e-7 (Numerical Recipes' erfc), for the exact GELU.
+    static inline float w2g_erf(float x) \{
+        float z = fabs(x);
+        float t = 1.0f / (1.0f + 0.5f * z);
+        float r = t * exp(-z * z - 1.26551223f + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f + t * (-0.18628806f
+            + t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f)))))))));
+        return x >= 0.0f ? 1.0f - r : r - 1.0f;
+    }
+
+    static inline float w2g_act(float v) \{
+        return 0.5f * v * (1.0f + w2g_erf(v * 0.70710678118654752f));
+    }
+
+    kernel void w2g_gelu(device float *x [[buffer(0)]], constant int &n [[buffer(1)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        x[i] = w2g_act(x[i]);
+    }
+
+    // Sums of blocks of 256 rows of 512 channels, a thread a block and channel: of the numbers, or with sq of the squares
+    // of their distances from the channel's mean. Row block b goes to sums row b0 + b.
+    kernel void w2g_sums(device const float *x [[buffer(0)]], device const float *mean [[buffer(1)]],
+        device float *sums [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &b0 [[buffer(4)]],
+        constant int &sq [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        int c = int(i) % 512;
+        int b = int(i) / 512;
+        int t1 = min(b * 256 + 256, rows);
+        float s = 0.0f;
+        for (int t = b * 256; t < t1; t++) \{
+            float v = x[t * 512 + c];
+            if (sq != 0) \{
+                float d = v - mean[c];
+                v = d * d;
+            }
+            s = s + v;
+        }
+        sums[(b0 + b) * 512 + c] = s;
+    }
+
+    // A channel's mean over n rows from its blocks' sums, or with sq one over the square root of that mean plus 1e-5.
+    kernel void w2g_fold(device const float *sums [[buffer(0)]], device float *out [[buffer(1)]],
+        constant int &blocks [[buffer(2)]], constant int &n [[buffer(3)]], constant int &sq [[buffer(4)]],
+        uint i [[thread_position_in_grid]]) \{
+        float s = 0.0f;
+        for (int b = 0; b < blocks; b++) s = s + sums[b * 512 + int(i)];
+        s = s / float(n);
+        out[i] = sq != 0 ? 1.0f / sqrt(s + 0.00001f) : s;
+    }
+
+    // x = gelu((x - mean) * scale * w + b) a channel, gb the 512 w then the 512 b.
+    kernel void w2g_gnorm(device float *x [[buffer(0)]], device const float *mean [[buffer(1)]],
+        device const float *scale [[buffer(2)]], device const float *gb [[buffer(3)]], constant int &n [[buffer(4)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int c = int(i) % 512;
+        x[i] = w2g_act((x[i] - mean[c]) * scale[c] * gb[c] + gb[512 + c]);
+    }
+
+    // out[t][c] = pad[64 + t][c] + gelu(pos[c / 48][t][c % 48]), rows of 768.
+    kernel void w2g_addpos(device const float *pad [[buffer(0)]], device const float *pos [[buffer(1)]],
+        device float *out [[buffer(2)]], constant int &nt [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        int c = int(i) % 768;
+        int t = int(i) / 768;
+        if (t >= nt) return;
+        out[i] = pad[(64 + t) * 768 + c] + w2g_act(pos[((c / 48) * nt + t) * 48 + c % 48]);
+    }
+
+    kernel void w2g_fill(device float *x [[buffer(0)]], constant int &at [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) x[at + int(i)] = 0.0f;
+    }
+"""

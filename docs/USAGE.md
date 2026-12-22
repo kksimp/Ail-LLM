@@ -2729,6 +2729,15 @@ taps a step (convs 1-6) run on the same register tiles inside `std.audio.conv`. 
 Cloud, 4 cores: speech 22.7 -> 21.1 s, carol 17.7 -> 15.5 s. `--check` also prints the
 largest ctc difference.
 
+`--gpu` ([src/media/w2v_gpu.ail](../src/media/w2v_gpu.ail)) runs the whole model on the system's GPU
+through `std.gpu` (Metal, Vulkan or CUDA), from the 16 kHz samples to the letters' scores; the softmax and
+the alignment stay on the CPU. The first convolution's output is made in parts and never held whole, since
+its norm is over the window. The weights are the file's own pages on Metal where a matrix starts on 16
+bytes, a copy elsewhere, and the CPU's panels are not made. Sums are single precision in the GPU's order. A
+window the GPU fails runs on the CPU, with a line on standard error. `AIL_W2V_GPU_ATT=flash` takes Metal's
+flash attention (keys and values in half precision) in place of the single-precision one. On Metal the
+products run in tiles of 64 x 64; `AIL_GPU_CONV_TILE=128` takes `std.gpu.conv`'s default of 128 x 128.
+
 ## The music VAE (`ace vae`)
 
 `ace vae decode` turns the music model's latents (64 numbers a frame, 25 frames a second) into
