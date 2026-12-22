@@ -364,6 +364,8 @@ other engine ran in the same session.
 | the same | 13.53, 13.44 s | a69483f4 | as above | as above |
 | the same, before the files are read ahead | 15.39 s | 0596ca46, `AIL_ACE_GPU_WARM=off`, median of 5 | as above | as above |
 | song of 180 s | 63.20 s (DiT 24.8, VAE 32.2) | 0596ca46, one run | acestep.cpp 168.0 s, best of 2 | earlier the same day |
+| song of 30 s, SFT Q8_0, 50 steps, guidance 7 | 57.27, 56.31 s (DiT 47.0, 46.8; decode 6.1) | f7e737e9, two runs | acestep.cpp 5212e209: 84.71, 83.70, 85.76 s (DiT 50.5; decode 20.1 to 20.2) | same session, alternating |
+| song of 180 s, the same | 334.23 s (DiT 294.1, decode 33.2) | f7e737e9, one run | acestep.cpp 461.71 s (DiT 317.7, decode 127.9), one run | same session |
 | stems of 180 s | 9.77 s | the options 8ff581be makes the default, median of 4 | demucs-mlx 10.6 s, one run | earlier the same day |
 | the same | 10.47 s | a69483f4, one run | as above | as above |
 | words of a 10.4 s clip | 3.89, 2.78 s | 3dfe958a | mlx-whisper 0.4.3: 8.24, 8.31 s | same session |
@@ -379,7 +381,10 @@ other engine ran in the same session.
 | lyric assistant, prompt of 198 tokens | 1,249 and 1,211 ms | a69483f4 | mlx-lm 1,010 to 1,024 ms | earlier the same day |
 
 acestep.cpp runs with `--vae-chunk 256 --vae-overlap 32` on this machine (its default decode does not fit in 8 GB). Whole
-commands are timed, start and load included. With the attention and norms of #574 and the loops of
+commands are timed, start and load included. A third final song of 30 s was stopped by the job's memory guard after
+its DiT (47.0 s): swap had grown by 661 MB, past the 512 MB limit. Peaks of the final songs, ours and theirs: 1.85 and
+1.67 GB (30 s), 1.91 and 1.73 GB (180 s). With the same codes and seed the two programs' audio agrees to 31.4 dB (30 s)
+and 33.8 dB (180 s). With the attention and norms of #574 and the loops of
 [kksimp/ail#2984](https://github.com/kksimp/ail/pull/2984), not pinned yet, the 198-token prompt took 1,078 ms.
 
 ## Cloud box (4-core x86, noisy by about 10%)
