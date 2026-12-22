@@ -396,9 +396,24 @@ struct AditRun
     ## states are all one row; else empty.
     cst List[List[float]]
     enc_n int
+    ## The run on the device (the whole step on the GPU), else none.
+    gx AditGX? = none
 
 fn adit_prepare(m AditModel, enc List[List[float]], s int) AditRun
+    adit_prepare_share(m, enc, s, none)
+
+## `adit_prepare`, on the device where `m` runs the whole step there (the step buffers from `share`'s run).
+fn adit_prepare_share(m AditModel, enc List[List[float]], s int, share AditRun?) AditRun
     rc := [adit_rope_cs(p, m.hd, m.theta) par for p in 0..s]
+    if g := m.gpu
+        if f := g.full
+            cos := [c.0 for c in rc]
+            sin := [c.1 for c in rc]
+            sx := if sh := share then sh.gx else none
+            gx := adit_gx_prepare(m, g, f, enc, s, cos, sin, sx) else err
+                assert(false, "ace-dit --gpu: preparing the run: {err.msg}")
+                return AditRun(cos: cos, sin: sin, cks: [], cvs: [], cst: [], enc_n: enc.len())
+            return AditRun(cos: cos, sin: sin, cks: [], cvs: [], cst: [], enc_n: enc.len(), gx: gx)
     # Encoder states that are all one row (the null condition of guidance):
     # every key scores alike, so each head's output is that row's value and
     # the cross-attention adds one constant row a layer.
@@ -529,12 +544,20 @@ pub fn adit_forward(m AditModel, r AditRun, xin List[List[float]], t float, mut 
     # proj_in over patches of frames.
     mut h := [adit_patch_in(m, xin, j) par for j in 0..s]
     adit_mark(mut pf, 0, mut tk)
-    for li in 0..m.layers.len()
-        l := m.layers[li]
-        ada := [l.sst[i] + tproj[i] for i in 0..6 * m.dim]
-        h = adit_sa(m, r, l, h, ada, mut pf, mut tk)
-        h = adit_ca(m, r, l, li, h, mut pf, mut tk)
-        h = adit_mlp(m, l, h, ada, mut pf, mut tk)
+    if x := r.gx
+        if g := m.gpu
+            if f := g.full
+                h = adit_gforward(m, g, f, x, h, tproj) else err
+                    assert(false, "ace-dit --gpu: {err.msg}")
+                    return []
+                adit_mark(mut pf, 2, mut tk)
+    if r.gx == none
+        for li in 0..adit_nlayers(m)
+            l := m.layers[li]
+            ada := [l.sst[i] + tproj[i] for i in 0..6 * m.dim]
+            h = adit_sa(m, r, l, h, ada, mut pf, mut tk)
+            h = adit_ca(m, r, l, li, h, mut pf, mut tk)
+            h = adit_mlp(m, l, h, ada, mut pf, mut tk)
     # Output: AdaLN from the embedding, then proj_out back to frames.
     oss := [m.out_ss[i] + temb[i % m.dim] for i in 0..2 * m.dim]
     no := adit_adaln(h, m.norm_out, m.eps, oss, 0, 1)
@@ -545,6 +568,11 @@ pub fn adit_forward(m AditModel, r AditRun, xin List[List[float]], t float, mut 
             frames.push(outs[j][p * m.out_ch..(p + 1) * m.out_ch])
             adit_mark(mut pf, 0, mut tk)
     frames
+
+## The layers a forward pass runs: all, or the first `AIL_ACE_LAYERS` (for checking the GPU path layer by layer).
+fn adit_nlayers(m AditModel) int
+    n := (env.get("AIL_ACE_LAYERS") else "").to_int() else 0
+    if n > 0 then n.min(m.layers.len()) else m.layers.len()
 
 ## Where a forward pass spends its time (`AIL_ACE_PROF=1`), by `ADIT_PROF_NAMES`.
 fn adit_mark(mut pf List[int], k int, mut t0 int)
@@ -664,7 +692,7 @@ pub fn adit_generate(
     mut ctx := ctx0
     mut r := adit_prepare(m, enc, s)
     mut switched := false
-    ru := if cfg then adit_prepare(m, [m.null_cond for _ in 0..enc.len()], s) else r
+    ru := if cfg then adit_prepare_share(m, [m.null_cond for _ in 0..enc.len()], s, r) else r
     mut xt := noise.flatten()
     mut buf := AditApg.new()
     mut tr := AditTrace(xs: [], vs: [])
@@ -679,7 +707,10 @@ pub fn adit_generate(
                 switched = true
                 ctx = c.ctx
                 if not c.enc.is_empty()
-                    r = adit_prepare(m, c.enc, s)
+                    old := r.gx
+                    r = adit_prepare_share(m, c.enc, s, r)
+                    if o := old
+                        adit_gx_release(o)
                 if verbose
                     io.eprint("[DiT] Cover: switched to non-cover context at step {st}/{sched.len()}")
         xin := [ctx[f].concat(xt[f * oc..(f + 1) * oc]) for f in 0..nf]
@@ -700,6 +731,13 @@ pub fn adit_generate(
             parts := ["{ADIT_PROF_NAMES[k]} {pf[k] / 1000000}" for k in 0..pf.len()].join(", ")
             io.eprint("[ace-dit]   {parts} ms")
             pf = [0 for _ in 0..ADIT_PROF_NAMES.len()]
+    # The runs' device buffers, so a further song starts from the same memory.
+    if x := r.gx
+        if cfg
+            if u := ru.gx
+                adit_gx_release(u)
+        adit_gx_release(x)
+        adit_gstep_release(x.b)
     tr
 
 fn adit_f32r(x float) float
@@ -846,6 +884,7 @@ pub fn ace_dit_run(args List[str]) ! Fail
     mut m := adit_load(d, g, act8)?
     if use_gpu
         m.gpu = adit_gpu_open(d, [q for l in m.layers for q in [l.q, l.k, l.v, l.o, l.cq, l.ck, l.cv, l.co, l.gate, l.up, l.down]])?
+        m = adit_gpu_full(m)
     if steps <= 0
         steps = if m.turbo then 8 else 50
     if shift <= 0.0
