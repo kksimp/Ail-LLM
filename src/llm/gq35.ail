@@ -69,8 +69,8 @@ pub struct Q35Dev
     grows int
     ## SIMD groups a threadgroup of `q35_attn_simd` (`AIL_LLM_Q35_ATT`); 0: `q35_attn`.
     att int
-    ## Prompt tiles of 64 tokens (`AIL_LLM_Q35_TILE=32`: 32).
-    wide bool
+    ## The prompt products' tiles in tokens, smallest first (`AIL_LLM_Q35_TILE`).
+    tiles List[int]
     ## Kernels left out of every run, for timing only (`AIL_LLM_Q35_SKIP`).
     skip List[str]
     lnf gpu.Buffer
@@ -181,14 +181,23 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
             return Fail(msg: "--gpu-token q35: attention kernel: {err}")
         ps["q35_attn"] = alib.pipeline(dev, "q35_attn_simd") else err
             return Fail(msg: "--gpu-token q35: q35_attn_simd: {err}")
+    # `AIL_LLM_Q35_TILE=32` or `32,64`: these tiles only.
+    mut tiles := [
+        bm
+        for bm in [8, 16, 32, 64] if (env.get("AIL_LLM_Q35_TILE") else "8,16,32,64")
+            .split(",")
+            .contains("{bm}")
+    ]
+    if tiles.len() == 0
+        tiles = [32]
     if fast and half
         for k in Q35_KINDS
             st := q35_stream_shape(k)
             ps["s {k}"] = quant.gemv_s_pipeline(dev, st[0], st[1], st[2], st[3]) else err
                 return Fail(msg: "--gpu-token q35: gemv_s: {err}")
             if k != "HEAD"
-                for wide in [false, true]
-                    ps["x {k} {wide}"] = quant.gemm_x_pipeline(dev, q35_mx_shape(k, wide)) else err
+                for bm in tiles
+                    ps["x {k} {bm}"] = quant.gemm_x_pipeline(dev, q35_mx_shape(k, bm)) else err
                         return Fail(msg: "--gpu-token q35: gemm_mx: {err}")
     elif fast
         ps["gemv_u4f"] = quant.gemv_u4f_pipeline_with(dev, shape[0], shape[1], shape[2]) else err
@@ -262,7 +271,7 @@ pub fn q35_open(m Model, maxn int) Q35Dev ! Fail
         gtg: 32 * shape[1],
         grows: grows,
         att: att,
-        wide: (env.get("AIL_LLM_Q35_TILE") else "") != "32",
+        tiles: tiles,
         skip: (env.get("AIL_LLM_Q35_SKIP") else "").split(","),
         lnf: fbuf(dev, m.norm)?,
         inv: fbuf(dev, m.inv_freq)?,
@@ -335,22 +344,30 @@ fn q35_stream_shape(kind str) List[int]
 fn q35_ints(s str) List[int]
     [w.to_int() else 0 for w in s.split(",")]
 
-## The MLX-shaped tile of a kind: 32 tokens by 64 rows, or 64 by 64 with half
-## fragments (`wide`, the fastest on an M2 where a tile is over half full), the
-## residual of o and down and the SwiGLU of gate and up inside the product, all
-## reading halves.
-fn q35_mx_shape(kind str, wide bool) quant.GemmX
-    bm := if wide then 64 else 32
+## The MLX-shaped tile of a kind: `bm` tokens by 64 rows (64 with half
+## fragments, the fastest on an M2 where over half of them are used; 8 and 16
+## for a short last pass), the residual of o and down and the SwiGLU of gate
+## and up inside the product, all reading halves.
+fn q35_mx_shape(kind str, bm int) quant.GemmX
+    bk := if bm == 8 then 64 else 32
     if kind == "GU"
         return quant.GemmX(
             bm: bm,
-            hmma: wide,
-            wm: if wide then 2 else 1,
+            bk: bk,
+            hmma: bm == 64,
+            wm: if bm == 64 then 2 else 1,
             xh: true,
             glu: true,
             oh: true,
         )
-    quant.GemmX(bm: bm, hmma: wide, xh: true, res: kind != "QKV")
+    quant.GemmX(
+        bm: bm,
+        bk: bk,
+        hmma: bm == 64,
+        wm: if bm <= 16 then 1 else 2,
+        xh: true,
+        res: kind != "QKV",
+    )
 
 ## MLX 4-bit matrices of the model's file stacked into one on the device
 ## (rows one after another): its own pages where Metal can map a lone matrix
@@ -423,11 +440,13 @@ fn Q35Dev.prod(
                 sh[2],
                 sh[3],
             )]
-        wide := self.wide and (nt - 1) % 64 >= 32
-        g := q35_mx_shape(kind, wide)
+        # The smallest tile that holds what the last one of 64 tokens would hold.
+        rest := (nt - 1) % 64 + 1
+        bm := self.tiles.find(|t| t >= rest) else self.tiles[self.tiles.len() - 1]
+        g := q35_mx_shape(kind, bm)
         rows := if g.glu then a.rows / 2 else a.rows
         return [quant.gemm_x_job_ex(
-            self.ps["x {kind} {wide}"],
+            self.ps["x {kind} {bm}"],
             g,
             a.m.w,
             a.m.sc,

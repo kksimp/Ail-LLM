@@ -511,8 +511,8 @@ SIMD group, SIMD groups a threadgroup, chunks in flight). `AIL_LLM_Q35_TIME=1` p
 host's time a step. On Metal the norms sum by SIMD group (`AIL_LLM_Q35_SUMS=tree`: threadgroup
 trees) and a SIMD group moves four state rows on (`AIL_LLM_Q35_GDN_ROWS=1|2|4|8`).
 The attention walks the caches once, with `AIL_LLM_Q35_ATT=8|16` SIMD groups a key head (16;
-`tree`: the form that stores its scores), and a prompt's products take tiles of 64 tokens
-(`AIL_LLM_Q35_TILE=32`).
+`tree`: the form that stores its scores), and a prompt's products take the smallest
+tile of 8, 16, 32 or 64 tokens that holds the pass (`AIL_LLM_Q35_TILE=32,64` leaves the others out).
 `AIL_LLM_Q35_SKIP=NAMES` leaves kernels out, by the names `AIL_LLM_Q35_PROF` prints: for timing
 only, the tokens are then wrong. On an M2 a 4B model of this kind decoded 27.8 tokens a second in single
 precision, 25.7 before the overlap, 32.5 to 33.3 in mlx-lm, with the same 256 greedy tokens (2026-12-21).
