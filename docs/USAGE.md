@@ -465,12 +465,29 @@ weights leave memory after it (`fs.drop`), as ace-synth unloads each model.
 
 | option | |
 |---|---|
-| `--act 8` | the 8-bit activation mode: every product's inputs rounded to `i8` a block of 32, as ggml's CPU products round them for Q8_0 weights; about 3 times faster than the exact mode |
+| `--act 8` | the 8-bit activation mode: every product's inputs rounded to `i8` a block of 32, as ggml's CPU products round them for Q8_0 weights; without it the products run in single precision (below) |
 | `--dit FILE`, `--text-encoder FILE` | the files, instead of those in `--models` |
 | `--dump DIR` | `text_hidden.bin`, `lyric_embed.bin`, `enc_hidden.bin`, `detok_output.bin` in acestep.cpp's `--dump` format (`debug.h`), and the token ids in `ids.txt` |
 | `--check DIR` | each stage against acestep.cpp's dumps there: max abs error, cosine, SNR |
 | `--tokenize LATENTS.bin` | the FSQ tokenizer of a latent dump; with `--check`, against its `fsq_codes.bin` |
 | `--reps N` | run the request N times (timing) |
+
+Without `--act 8` the Q8_0 products run in single precision (`src/llm/enc_pan.ail`): each band of
+weight rows is unpacked to `f32` by the task that uses it and multiplied by every token
+(`mm32_panels`, type.bytes.100), so no second copy of the weights is kept. `AIL_LLM_ENC_PAN=0`
+gives the integer products it replaces. A 30 s request (179 caption and 541 lyric tokens, 196
+codes; cloud x86-64 with AVX-VNNI, 4 threads, 2026-12-22, two runs in turn), SNR against the f64 run:
+
+| mode | total | text | condition | detokenizer |
+|---|---|---|---|---|
+| single precision | 5.8-8.2 s | 109.3 dB | 110.2 dB | 120.6 dB |
+| integer products (`AIL_LLM_ENC_PAN=0`) | 12.1-14.0 s | 100.7 dB | 101.4 dB | |
+| `--act 8` | 4.3 s | 29.4 dB | 30.4 dB | |
+
+The 8-bit rounding is heard by the diffusion: with only the encoders' weights in `f32`,
+acestep.cpp's own audio for this request moves to 11.2 dB of its Q8_0 render.
+
+The table below is from before the single-precision products ("exact" is the integer ones).
 
 Against acestep.cpp de858d8 on the CPU (cloud x86-64, 4 threads, the 2B turbo Q8_0 DiT file,
 2026-12-19), a 3-minute request (82 caption tokens, 541 lyric tokens, 900 audio codes); errors
