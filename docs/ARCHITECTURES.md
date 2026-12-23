@@ -577,6 +577,15 @@ blocks for `rows_tq2_0`, so the numbers are those of the same weights in TQ2_0. 
 files and 43 in the preview's, a number llama.cpp has since given to F8_E4M3: a type 43 tensor with too
 little room for a byte a weight is STQ1_0.
 
+I2_S, the ternary type of Microsoft's bitnet.cpp (GGUF type 36, a number llama.cpp has retired), is read
+too (`src/llm/i2s.ail`): 64 bytes for 256 weights and one f32 scale for the whole matrix. At load it
+becomes TQ2_0, whose scale is a half, up to 0.05% off: exact mode does so only where the difference
+can go into the norms around the matrix (Microsoft's BitNet: the inner norms take out or carry every
+factor) and otherwise runs the matrices where they are, with the f32 scale. `--act 8` always
+turns them into TQ2_0, two to three times as fast; `AIL_LLM_WIDEN=0` never does. The layout is that of
+files made on x86 machines, as all those tried are (Microsoft's own file, whose weights equal the
+packed checkpoint's, and Falcon 3's).
+
 Files with Hadamard-folded weights (`prism.hadamard.*`, `src/llm/folded.ail`; usually PTQ1_0 or
 another ternary format) hold `W D H` for each matrix `W`, with `D` a sign a column and `H` the
 normalized Walsh-Hadamard matrix of each block of columns: every product's input is turned by the
@@ -1121,7 +1130,11 @@ against `llama-tokenize` (`tools/tokcheck.py`, 60 texts), and 32 greedy tokens a
 
 llama.cpp's `bitnet` graph gates its MLP with SiLU, which this file's model (trained with
 ReLU squared) did not use, so both programs write the same poor text; `ail-llm` follows
-llama.cpp.
+llama.cpp. Microsoft's own file (`microsoft/bitnet-b1.58-2B-4T-gguf`, I2_S) names itself
+`bitnet-b1.58`, and later bitnet.cpp files `bitnet-25`; llama.cpp knows neither. `ail-llm` runs both with
+ReLU squared: logits within 0.002 of `transformers`' BitNet on the file's weights (its rounding of
+activations to 8 bits left out), same top ten, and the same ids as `tokenizer.json` on 5,142 texts. With
+`--act 8` the inputs are rounded by blocks of 256, where the model's own code rounds each whole input.
 
 Apertus leaves llama.cpp only through llama.cpp's rounding of each CPU product's input to 8
 bits (`Q8_K`: blocks of 256 by their largest magnitude, for K-quant weights). Proven with a
