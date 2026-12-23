@@ -3469,6 +3469,9 @@ src/llm/quark.ail      Quark: value residuals, short convolutions beside the win
 src/llm/folded.ail     Hadamard-folded weights (`prism.hadamard.*`): the inputs' turn before each product
 src/llm/trellis.ail    the trellis formats of Gyro files (TQ2_T, TQK6 to TQP7), their codebook in `trellis_table.ail`
 src/llm/trellis_k.ail  their products for `--act 8`
+src/llm/ptq1s.ail      PTQ1_S, the ternary type of Pack of Pups' experts, and PTQ1_0 tables read in place
+src/llm/fq4.ail        FQ4_G256, the 4-bit type of Betelgeuse's Muse Glimmer file
+src/llm/forktypes.ail  type numbers with several meanings, told apart by the tensors' sizes
 src/llm/stq.ail        STQ1_0, the ternary type of AngelSlim's Hy4 files, its products by `rows_tq2_0`
 src/llm/i2s.ail        I2_S, bitnet.cpp's ternary type, and its BitNet files (`bitnet-b1.58`, `bitnet-25`)
 src/llm/hyv4.ail       Hy4 preview files under the name `hyv4`: the header renamed to `hy_v4`

@@ -1,0 +1,111 @@
+# FQ4_G256, the 4-bit type of the Betelgeuse runtime's GGUF files (Muse
+# Glimmer's own INT4 weights; GGUF type 44, which is STQ1_0 in other files:
+# `fork_types` tells them apart). llama.cpp does not have it; the layout was
+# read off a file and Muse Glimmer's BF16 weights.
+#
+# A block is 256 weights in 132 bytes: a scale `d` and an offset `z`, both
+# halves, then a number `q` of 4 bits a weight, the first of each two in the
+# low bits. A weight is `d * (q + z)`. The exact mode's products are by
+# dequantized rows; with `--act 8` the inputs are Q8_0's, and a block's
+# product is `d` times the sum of `q x` plus `z` times the sum of `x`, both
+# sums exact within each 32.
+
+FMT_FQ4 := 36
+
+FQ4_BLOCK := 132
+
+## The `cols` weights at byte `at` of `d`, pushed to `w`.
+fn fq4_row(mut w List[float], d bytes, at int, cols int)
+    for b in 0..cols / 256
+        q := at + b * FQ4_BLOCK
+        s := d.f16_le(q)
+        z := d.f16_le(q + 2)
+        for j in 0..256
+            w.push(s * (((d.u8(q + 4 + j / 2) >> (4 * (j % 2))) & 15).to_float() + z))
+
+## For each token of `p` and each block of 256, its inputs' sum.
+fn fq4_sums(p TrX, cols int) List[float]
+    mut out := List[float]()
+    for i in 0..p.n * cols / 256
+        mut t := 0.0
+        for g in 0..8
+            at := 8 * i + g
+            v := lane.I8x32.load(p.b, 32 * at)
+            t += v.widen(0).wrapping_add(v.widen(1)).madd_i16(lane.I16x16.splat(1)).sum().to_float() * p.s[at]
+        out.push(t)
+    out
+
+## Rows `r0` to `r1 - 1` of `m` against each token of `p`, row by row
+## (`(r - r0) * n + t`), with no bias. `xs` is `fq4_sums`.
+fn fq4_rows(d bytes, m QLin, p TrX, xs List[float], r0 int, r1 int) List[float]
+    mut ys := List[float]()
+    ys.reserve((r1 - r0) * p.n)
+    blocks := m.cols / 256
+    low := lane.U8x32.splat(15)
+    one := lane.I16x16.splat(1)
+    x8 := p.b
+    sc := p.s
+    for r in r0..r1
+        at := m.woff + r * blocks * FQ4_BLOCK
+        for t in 0..p.n
+            mut acc := 0.0
+            for b in 0..blocks
+                q := at + b * FQ4_BLOCK
+                i := t * blocks + b
+                mut sum := 0.0
+                for g in 0..8
+                    # Two numbers a byte to one a byte.
+                    v := lane.U8x32.bcast16(d, q + 4 + 16 * g).widen(0)
+                    u := v.as_u8x32().bit_or(v.shl(4).as_u8x32()).bit_and(low)
+                    h := u.madd_u8i8(lane.I8x32.load(x8, 256 * i + 32 * g)).madd_i16(one)
+                    sum += h.sum().to_float() * sc[8 * i + g]
+                acc += d.f16_le(q) * (sum + d.f16_le(q + 2) * xs[i])
+            ys.push(acc)
+    ys
+
+## `m` times each of `ins`, its rows in parallel parts; each row plus its
+## bias.
+fn fq4_matvecs(d bytes, m QLin, ins List[List[float]]) List[List[float]]
+    p := tr_pack(ins, m)
+    xs := fq4_sums(p, m.cols)
+    step := if p.n > 4 then 16 else 64
+    n := (m.rows + step - 1) / step
+    parts := [fq4_rows(d, m, p, xs, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+    tr_apart(parts, m, p.n, 0)
+
+## Rows `r0` to `r1 - 1` of `m` times each of `ins`, on this thread.
+fn fq4_seq(d bytes, m QLin, ins List[List[float]], r0 int, r1 int) List[List[float]]
+    p := tr_pack(ins, m)
+    tr_apart([fq4_rows(d, m, p, fq4_sums(p, m.cols), r0, r1)], m, p.n, r0)
+
+@test fn fq4_products_match_the_rows()
+    mut raw := List[u8]()
+    for k in 0..6
+        raw.push_f16_le((k + 1).to_float() / 64.0)
+        raw.push_f16_le(-7.25 + k.to_float() / 4.0)
+        for j in 0..128
+            raw.push(((j * 73 + k * 151 + j * j * 7) & 255).to_u8())
+    d := bytes.from_list(raw)
+    assert_eq(d.len(), gguf_nbytes("FQ4_G256", 6 * 256))
+    mut w0 := List[float]()
+    fq4_row(mut w0, d, 0, 256)
+    assert_eq(w0[0], ((d.u8(4) & 15).to_float() - 7.25) / 64.0)
+    assert_eq(w0[1], ((d.u8(4) >> 4).to_float() - 7.25) / 64.0)
+    for act8 in [false, true]
+        mut m := test_glin(0, 3, 512, FMT_FQ4, 0, 0)
+        m.act8 = act8
+        m.bias = [0.5, -0.25, 0.0]
+        xs := [[((j * 37 + n * 11) % 101 - 40).to_float() / 7.0 for j in 0..512] for n in 0..5]
+        ys := dq_matvecs(d, m, xs)
+        for n in 0..5
+            assert_eq(dq_matvec(d, m, xs[n]), ys[n])
+            assert_eq(dq_rows(d, m, xs[n], 0, 3), ys[n])
+            x := if act8 then llama_input(xs[n], FMT_Q8_0) else xs[n]
+            for r in 0..3
+                w := dq_row(d, m, r)
+                mut size := 0.0
+                for j in 0..512
+                    size += (w[j] * x[j]).abs()
+                # `llama_input`'s scales are halves, `tr_pack`'s are not.
+                tol := if act8 then 5e-4 else 1e-12
+                assert((ys[n][r] - x.dot(w) - m.bias[r]).abs() <= tol * size)
