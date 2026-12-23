@@ -579,7 +579,7 @@ their main model through `--helper` ([USAGE](USAGE.md), "A helper model drafts")
 `dflash` runs the plain DFlash graph only; its DSpark, DFlash2 and LiliCorr variants are
 refused.
 
-## Decision models (3)
+## Decision models (4)
 
 `clef` answers the questions of a request in one pass and writes no text
 (`ail-llm decide`, or `serve` answering `POST /v1/systemone`, [USAGE](USAGE.md#decision-models-decide)): its Qwen 3.5 backbone runs as
@@ -603,6 +603,16 @@ input (llama.cpp's mmproj) not yet. No published GGUF fits the machine, so
 `tools/tiny_clef.py` puts a random Clef head on a `tools/tiny_gguf.py qwen3vlmoe` backbone
 with Clef-Flash's tokenizer and template: two seeds, both requests, the same tokens and
 answers as llama-server, every probability and score within 0.0003.
+
+`clef2` (Cloudflare's Clef 2, 256 experts using 8) puts it on Qwen4-Exp, run as `qwen4exp`
+(`src/llm/q4x.ail`); text requests only. The block picker's keys stay whole here, where text
+generation rounds them to half precision with the rest of the cache: a decision pass keeps
+none, and llama.cpp's graph for it has no memory. The published files start at 33 GB, so the
+check is the tiny random Qwen4-Exp checkpoint of the table below with new random weights
+(PLE rows of 8, `ple_key` 64 by 32) and Clef 2's own tokenizer and template (read from the
+first 30 MB of ggml-org's file), with a random head from `tools/tiny_clef.py`: two seeds, both
+requests, the same tokens (329 and 247) and answers as llama-server, every probability and
+score within 0.000001 (0.00002 with `--kv f64`), the same with `--act 8`.
 
 ## Checked on the PC
 

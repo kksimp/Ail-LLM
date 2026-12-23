@@ -1625,7 +1625,7 @@ them at offsets; on Vulkan, whose built-in kernels ignore those offsets at this 
 ## Decision models (`decide`)
 
 `decide` answers a request of llama.cpp's `/v1/systemone` API with a decision model
-(GGUF `{arch}.decision.type` `clef` or `vllm-decision2`; architectures `clef`, `clef-omni`, `vllm-decision2`) and prints the response JSON: for each question
+(GGUF `{arch}.decision.type` `clef` or `vllm-decision2`; architectures `clef`, `clef-omni`, `clef2`, `vllm-decision2`) and prints the response JSON: for each question
 its choice, score or `noul` probability, with the probabilities of the options and a
 confidence, as llama-server gives them. No text is generated: the file's `systemone`
 template lays out the state and every question in one prompt, each question and option a
