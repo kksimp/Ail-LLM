@@ -885,9 +885,14 @@ fn widens(d bytes, t TensorInfo, wide_iq bool) bool
     (wide.contains(t.dtype) and t.shape.len() == 2)
         or (q8 and t.dtype == "IQ4_NL" and t.shape.len() == 3)
         or (t.dtype == "TQ1_0" and t.shape.len() == 3)
-        or t.dtype == "PTQ1_0"
+        or wide_must(t)
         or (t.dtype == "TQ2_0" and tq2_widen())
         or (((wide_iq and t.dtype == "IQ3_S" and not iq_widen_off() and iq3s_widens()) or iq_widen_on()) and iq_widens(d, t))
+
+## Whether `t` is in a format nothing reads in place, so that it widens
+## whatever the size.
+fn wide_must(t TensorInfo) bool
+    t.wide != "" or ["PTQ1_0", "Q1_0", "Q2_0"].contains(t.dtype)
 
 ## Whether IQ3_S widens to Q6_K under `--act 8` at this thread count: below `IQ3S_INPLACE_THREADS`, where Q6_K's
 ## kernels decode faster, or with `AIL_LLM_WIDEN=iq3s` at any count. From that many threads decode is bound by memory
@@ -939,7 +944,7 @@ fn wide_set(d bytes, g Gguf, max int, wide_iq bool) Set[str]
     for n in g.names
         t := g.tensors[n]
         if widens(d, t, wide_iq) and not table_stays(n, t.dtype)
-            if t.shape.len() == 3
+            if t.shape.len() == 3 and not wide_must(t)
                 experts.push(n)
             else
                 wide.add(n)
@@ -1099,10 +1104,11 @@ fn widen_parts(d bytes, g Gguf, wide Set[str], batch List[str])(List[int], List[
     mut j1 := List[int]()
     for k in 0..batch.len()
         t := g.tensors[batch[k]]
-        unit := widen_unit(t.dtype)
+        # A small-float matrix in rows (`nv_part`).
+        unit := if t.wide != "" then nv_cols(t) else widen_unit(t.dtype)
         if wide.contains(batch[k]) and unit > 0
-            n := t.nbytes / gguf_nbytes(t.dtype, unit)
-            step := IQ_Q6_PART * 256 / unit
+            n := if t.wide != "" then nv_rows(t) else t.nbytes / gguf_nbytes(t.dtype, unit)
+            step := (IQ_Q6_PART * 256 / unit).max(1)
             mut s := 0
             while s < n
                 jk.push(k)
@@ -1123,7 +1129,9 @@ fn widen_parts(d bytes, g Gguf, wide Set[str], batch List[str])(List[int], List[
 fn widen_unit(dtype str) int
     if IQ_AS_Q6.contains(dtype)
         return 256
-    if dtype == "Q5_0" or dtype == "IQ4_NL" then 32 else 0
+    if dtype == "Q2_0"
+        return 64
+    if dtype == "Q5_0" or dtype == "IQ4_NL" or dtype == "Q1_0" then 32 else 0
 
 ## `g` with the tensors `wide` widened (their types and sizes from
 ## `wide_dtype` and `wide_nbytes`) and every tensor moved to its place in
@@ -1141,7 +1149,7 @@ fn wide_layout(g Gguf, wide Set[str])(Gguf, int)
         nb := if w then wide_nbytes(t) else t.nbytes
         out.tensors[n] = TensorInfo(
             dtype: if w then wide_dtype(t) else t.dtype,
-            shape: t.shape,
+            shape: if w and t.wide != "" then t.shape[0..t.shape.len() - 1].concat([nv_wide_cols(t)]) else t.shape,
             off: at,
             nbytes: nb,
         )
@@ -1150,6 +1158,10 @@ fn wide_layout(g Gguf, wide Set[str])(Gguf, int)
 
 ## The type a `widens` matrix becomes.
 fn wide_dtype(t TensorInfo) str
+    if t.wide != ""
+        return t.wide
+    if t.dtype == "Q1_0" or t.dtype == "Q2_0"
+        return "Q4_0"
     if t.dtype == "TQ1_0" and not tq2_widen()
         return "TQ2_0"
     if t.dtype.starts_with("TQ")
@@ -1164,6 +1176,12 @@ fn wide_dtype(t TensorInfo) str
 ## 32 as Q8_0, 66 (TQ2_0), 144 (8 Q4_0 blocks) or 84 (Q2_K) a ternary 256,
 ## 210 a Q6_K 256.
 fn wide_nbytes(t TensorInfo) int
+    if t.wide != ""
+        return nv_rows(t) * gguf_nbytes(t.wide, nv_wide_cols(t))
+    if t.dtype == "Q1_0"
+        return t.nbytes * 3
+    if t.dtype == "Q2_0"
+        return t.nbytes * 2
     if t.dtype == "Q5_0"
         return (t.nbytes / 22) * 34
     if t.dtype == "IQ4_NL"
@@ -1272,6 +1290,8 @@ fn widen_pays(g Gguf, wide Set[str]) bool
     for n in g.names
         all += g.tensors[n].nbytes
         if wide.contains(n)
+            if wide_must(g.tensors[n])
+                return true
             w += g.tensors[n].nbytes
     w * WIDEN_SHARE >= all
 
@@ -1317,6 +1337,10 @@ fn widen_batch_end(g Gguf, order List[str], i int) int
 fn widen_job(d bytes, t TensorInfo, wide bool, tq2w bool, s0 int, s1 int) bytes
     if s0 < 0
         return widen_part(d, t, wide, tq2w)
+    if t.wide != ""
+        return bytes.from_list(nv_part(d, t, s0, s1))
+    if t.dtype == "Q1_0" or t.dtype == "Q2_0"
+        return bytes.from_list(bits_q4_0(d, t, s0, s1))
     if t.dtype == "Q5_0"
         return bytes.from_list(q5_0_q8_range(d, t, s0, s1))
     if t.dtype == "IQ4_NL"
@@ -1547,12 +1571,12 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
             # The sum keeps the reads from being dropped as unused.
             if gguf_touch(d0) < 0
                 return Fail(msg: "{path}: cannot read the file")
-    mut g0 := read_gguf(d0)?
+    mut g0 := nv_prepare(d0, read_gguf(d0)?)?
     g0.d_map = not read
     widen_temp_sweep("{fs.temp_dir()}/ail-llm-wide")
     # `widen_gguf` copies the file where it widens any tensor.
     d, gw, mapped := widen_gguf(d0, g0, path, wide_iq)
-    mut g := gw
+    mut g := nv_done(gw, g0)
     # A copy read into memory is not a view `fs.drop` may let go.
     g.d_map = mapped and not read
     g.act8 = wide_iq
