@@ -399,6 +399,13 @@ positions read those a lightning indexer picks. The MLPs are the square of `relu
 dense, absent, or experts in a latent width whose router and input read the streams before the
 attention. The multi-token prediction block is left out. The 8-bit mode keeps the recurrent state
 in doubles; `--kv i8` needs heads of a multiple of 32 numbers.
+NemoChonk files under the name `mistral5` load as the same model (`src/llm/mistral5.ail` renames the
+header). Two writers made them before llama.cpp had it. One keeps the layers (`*_wide_res_*`); the
+other names the delta net's parts `gdp_*`, counts a dense MLP as a block of its own
+(`hybrid_layer_pattern`) and has neither merges nor token types: its merges are made from the order
+of the tokens, which gives the converter's list. In both the streams' weights are logits, a
+stream's `retain` is the diagonal of the mix, and the keys, values and rates go head by head. The
+draft block (`mtp.*`) is left out.
 Quark (`quark`, `src/llm/quark.ail`) norms its embedding, then runs two kinds of layer by
 `attention.sliding_window_pattern` (every fourth full where the file has none). A window layer's
 attention has a sink a head and rotates plainly; its output is blended by learned weights
@@ -1227,6 +1234,7 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | Olala 1.0 mini 7A1B (llama.cpp has no graph for it: compared with tools/ref/olala_ref.py, written from the model's code in NumPy); two tiny random (`tools/tiny_gguf.py olala`, a window of 24) | `olala` | Q5_K_M, F32 | real file: logits after 1, 2, 3 and 6 tokens within 0.008 (range 21) of the reference, 4e-4 with `--kv f64`, the same top token on all, also with `--act 8`; every tensor equals the original weights. Random files: within 0.01 (range 37) after 7 prompts of 1 to 40 tokens, 1e-5 with `--kv f64`, the same top token on all, also with `--act 8` and `--kv i8`; prefix files same |
 | ERNIE 5.5 Flash 512x10B (llama.cpp has no graph for it: compared with tools/ref/ernie5_ref.py, written in NumPy from SGLang's Apache-2.0 model); two tiny random (`tools/tiny_gguf.py ernie5_5`) with every tensor name of the real file | `ernie5_5` | F32, Q8_0, Q4_0 | random files: after 7 prompts within 0.026 (range 46) of the reference, 1e-13 with `--kv f64`, the same top token on all, also with `--act 8` on F32 and Q8_0; prefix files same. Tokenizer: ids equal to Hugging Face's on 3,105 texts. ail-llm itself was not run on the real file (its smallest is 73 GB); the reference on the real IQ2_XXS weights continues a sentence sensibly ("France": " is" 0.96, "The capital of France is": " Paris" the top token) |
 | tiny random (the published files are 44 GB and more; `tools/tiny_gguf.py nemochonk`, also with `--logit-bias`): 5 layers of 64, recurrent layers of 2 heads and two attention layers of 4 heads that pick 8 positions, a dense MLP, none, then 8 experts of 32 (3 used) in a latent width of 32 | `nemochonk` | F32 | all match (both files); 40 tokens after a 20-token and a 420-token prompt equal llama.cpp's on both; next-token log probabilities within 0.013 of llama.cpp's on 7 texts; prefix files same |
+| the same two files in the two `mistral5` layouts (`tools/nemo_layouts.py`) | `mistral5` | F32 | logits within 1.3e-6 of the `nemochonk` file's (range 42), default and `--kv f64`; the published files (antirez Nano and Flash, mrfakename, danil-van, Contour C1) were loaded with their headers and empty data, and 5,100 texts give the ids of the converter's file |
 | Aion 1.0 Instruct 2.3B | `aion` | Q8_0 | all match; the prompt ids equal llama.cpp's; on a 2,424-token prompt (past the window of 2,048) the tokens up to the end equal llama.cpp's with `--act llama`; on short prompts the texts part at near ties (0.08 between the two log probabilities) |
 
 ### CPU decode of the newer architectures
