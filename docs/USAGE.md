@@ -424,15 +424,15 @@ The gated delta net's value heads stay in Hugging Face's order (value head `h` r
 not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
 prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 
-Qwen 3's (`qwen3`) goes the same way, and OLMoE's (`olmoe`), a mixture of experts: stacked
-(`switch_mlp`) or one tensor an expert, its 4-bit experts run as a GGUF mixture's do
-(`src/llm/moemlx.ail`; prompts in passes of 128 tokens or more, each expert once for its
-tokens). Qwen 2's, Llama's and Mistral's (`qwen2`, `llama`, `mistral`) have the plain decoder's
-layout and its own loader (`load_model`), with Llama 3's rotation scaling (`rope_scaling` of
-type `llama3`). Every other `model_type`, another scaling (`linear`, `yarn`), a sliding window
-or an activation other than `silu` is refused by name when the model loads, since its tensors
-may have the plain decoder's names and need more than it does with them; a GGUF file of the
-model may still run.
+Qwen 3's (`qwen3`) and Granite's (`granite`) go the same way, and mixtures of experts: OLMoE's
+(`olmoe`), Qwen 3 MoE's (`qwen3_moe`) and Granite MoE's (`granitemoe`). Stacked (`switch_mlp`)
+or one tensor an expert, their 4-bit experts run as a GGUF mixture's do (`src/llm/moemlx.ail`;
+prompts in passes of 128 tokens or more, each expert once for its tokens). Qwen 2's, Llama's
+and Mistral's (`qwen2`, `llama`, `mistral`) have the plain decoder's layout and its own loader
+(`load_model`), with Llama 3's rotation scaling (`rope_scaling` of type `llama3`). Every other
+`model_type`, another scaling (`linear`, `yarn`), a sliding window or an activation other than
+`silu` is refused by name when the model loads, since its tensors may have the plain decoder's
+names and need more than it does with them; a GGUF file of the model may still run.
 
 **ACE-Step's planner.** `ail-llm ace-lm --models DIR --request JSON` is acestep.cpp's `ace-lm`
 (`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
@@ -1239,6 +1239,7 @@ A model can be one GGUF file in place of a model directory, in every command:
 ./run.sh FILE.gguf "Write hello world in AIL" --chat
 ./run.sh serve FILE.gguf
 ./run.sh join FIRST.gguf OUT.gguf  # one file from a model split into parts (NAME-00001-of-00005.gguf)
+./run.sh join MLX_MODEL_DIR         # an MLX directory's model-0000N-of-0000M.safetensors as one model.safetensors in it
 ./run.sh gguf FILE.gguf            # print the metadata and the tensors by type
 ./run.sh align MODEL_DIR [OUT_DIR] # MLX directory: pad the weight file's header so the GPU can map it (below)
 tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
