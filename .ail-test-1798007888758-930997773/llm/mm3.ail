@@ -1,0 +1,276 @@
+# MiniMax-M3 (`minimax-m3`) as llama.cpp's graph runs it
+# (src/models/minimax-m3.cpp): MiniMax-M2's attention (each head's query and
+# key RMS-normed with one weight, then the first `rope.dimension_count`
+# features turned, NEOX) and DeepSeek's experts (sigmoid router with a
+# bias, a shared expert, the first `leading_dense_block_count` layers
+# dense), every SwiGLU in gpt-oss's clamped form (`swiglu_oai`, alpha 1.702,
+# limit 7).
+#
+# MiniMax Sparse Attention (MSA) on the layers `attention.indexer.types`
+# marks (all but the dense ones where the file has none): the indexer's
+# key `rms(indexer.k_proj x)` of each position is kept (in the cache's
+# precision, `Cache.conv`); its queries `rms(indexer.q_proj x)`, one a key
+# head, score every position by `q . k`, the positions in blocks of
+# `attention.indexer.block_size` score their best, the last
+# `attention.indexer.local_blocks` blocks always count, and each key head's
+# query heads attend over the positions of its `attention.indexer.top_k`
+# best blocks. Queries and keys of the indexer turn as the attention's do.
+# Past the top blocks every key head picks its own positions; while they
+# cover every block, the attention is the plain one. A token runs alone
+# (`mm3_step`), or a pass of tokens together (`mm3_steps`).
+
+pub struct Mm3Layer
+    q QLin
+    k QLin
+    qn List[float]
+    kn List[float]
+
+pub struct Mm3
+    ## Each layer's indexer, `none` for plain attention.
+    layers List[Mm3Layer?]
+    nih int
+    idim int
+    blk int
+    top int
+    local int
+
+## Whether `m` is MiniMax-M3.
+fn is_mm3(m Model) bool
+    m.mm3 != none
+
+## Feeds token `tok` at position `c.pos` through MiniMax-M3 and returns the
+## last hidden state (before the final norm).
+fn mm3_step(m Model, m3 Mm3, mut c Cache, tok int) List[float]
+    pos := c.pos
+    cfg := m.cfg
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    mut x := embed_at(m, tok, pos)
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        h := rms(x, l.ln1, cfg.eps)
+        a := mm3_att(m, m3, l, li, h, mut c.kv[li], c.conv[li], c.f16, pos, cs, sn)
+        x1 := [x[i] + a[i] for i in 0..cfg.dim]
+        h2 := rms(x1, l.ln2, cfg.eps)
+        mut f := List[float]()
+        if l.moe == none
+            gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
+            f = matvec(m.d, l.down, m.bf, oai_act(gu[0], gu[1]))
+        else
+            f = mlp_one(m, l, h2, h2)
+        x = [x1[i] + f[i] for i in 0..cfg.dim]
+    c.pos += 1
+    x
+
+## The attention of layer `li` for normed input `h` at position `pos`; the
+## indexer's key joins `hc`.
+fn mm3_att(
+    m Model,
+    m3 Mm3,
+    l Layer,
+    li int,
+    h List[float],
+    mut kv List[ref KvBlock],
+    hc ref ConvHist,
+    f16 bool,
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[float]
+    cfg := m.cfg
+    mut qkv := layer_qkv(m, l, h)
+    mut v := qkv.pop() else []
+    mut k := qkv.pop() else []
+    mut q := qkv.pop() else []
+    lc, ls := layer_rot(m, l, pos, cs, sn)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, lc, ls)
+    kv_add1(mut kv, k, v, m)
+    n := pos + 1
+    ix := m3.layers[li] else return mm3_out(m, l, q, kv, n)
+    mut ik := rms(matvec(m.d, ix.k, m.bf, h), ix.kn, cfg.eps)
+    rope_part(mut ik, 1, m3.idim, cfg.n_rot.min(m3.idim), lc, ls)
+    hc.v.extend(if f16 then f16_vals(ik, 0, ik.len()) else ik)
+    nblk := (n + m3.blk - 1) / m3.blk
+    if nblk <= m3.top
+        return mm3_out(m, l, q, kv, n)
+    mut iq := matvec(m.d, ix.q, m.bf, h)
+    iq = [rms(iq[g * m3.idim..(g + 1) * m3.idim], ix.qn, cfg.eps) for g in 0..m3.nih].flatten()
+    rope_part(mut iq, m3.nih, m3.idim, cfg.n_rot.min(m3.idim), lc, ls)
+    sels := [mm3_pick(m3, iq[g * m3.idim..(g + 1) * m3.idim], hc, n) for g in 0..m3.nih]
+    out := [mm3_group(m, l, q, kv, sels[g], g) par for g in 0..cfg.n_kv].flatten()
+    matvec(m.d, l.o, m.bf, out)
+
+## The heads of KV head `g` over its positions `sel` alone, on that head's
+## columns picked from `kv` (every head's for a `q8_0` cache whose heads
+## are not whole blocks).
+fn mm3_group(
+    m Model,
+    l Layer,
+    q List[float],
+    kv List[ref KvBlock],
+    sel List[int],
+    g int,
+) List[float]
+    cfg := m.cfg
+    hd := cfg.hd
+    w := cfg.n_kv * hd
+    gh := cfg.n_heads / cfg.n_kv
+    ns := sel.len()
+    ao := att_opt(cfg, l, ns)
+    whole := kv_q8(kv[0]) and hd % 32 != 0
+    pk := if whole then kv_pick(kv, sel, w) else kv_pick_cols(kv, sel, w, g * hd, hd)
+    # Head h reads KV head h / rep of the picked `nkv`.
+    rep := if whole then gh else cfg.n_heads
+    nkv := if whole then cfg.n_kv else 1
+    if att_kernels(pk) and ao.sinks.is_empty()
+        return att_heads(q, pk, ns, g * gh, gh, rep, nkv, hd, ao)
+    [head_out(q, pk, ns, h, rep, nkv, hd, ao) for h in g * gh..(g + 1) * gh].flatten()
+
+## The attention of queries `q` over the `n` positions of `kv`, through
+## `attn_output`.
+fn mm3_out(m Model, l Layer, q List[float], kv List[ref KvBlock], n int) List[float]
+    matvec(m.d, l.o, m.bf, mm3_heads(m, l, q, kv, n))
+
+## Every head's attention of queries `q` over the `n` positions of `kv`.
+fn mm3_heads(m Model, l Layer, q List[float], kv List[ref KvBlock], n int) List[float]
+    cfg := m.cfg
+    attention_ao(q, kv, n, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, n))
+
+## The positions (in order) of the `top` best blocks of the `n` positions
+## for indexer query `iq` over the keys `hc` (a block's score its best
+## position's `iq . key`; the last `local` blocks first; ties to the
+## earlier block).
+fn mm3_pick(m3 Mm3, iq List[float], hc ref ConvHist, n int) List[int]
+    d := m3.idim
+    keys := hc.v
+    nblk := (n + m3.blk - 1) / m3.blk
+    mut bs := List[float]()
+    for b in 0..nblk
+        mut best := 0.0
+        for t in b * m3.blk..(n.min((b + 1) * m3.blk))
+            mut s := 0.0
+            for i in 0..d
+                s += iq[i] * keys[t * d + i]
+            if t == b * m3.blk or s > best
+                best = s
+        bs.push(best)
+    # The last `local` blocks rank first (llama.cpp adds 1e30 to them).
+    last := (n - 1) / m3.blk
+    bf := [if b > last - m3.local then bs[b] + 1e30 else bs[b] for b in 0..nblk]
+    picked := top_of(bf, m3.top)
+    mut out := List[int]()
+    for b in picked
+        for t in b * m3.blk..(n.min((b + 1) * m3.blk))
+            out.push(t)
+    out
+
+## MiniMax-M3's indexers in `arch`'s file with `n_layers` layers (`lead` of
+## them dense).
+fn gload_mm3(d bytes, g Gguf, arch str, n_layers int, lead int) Mm3 ! Fail
+    dflt := [if i >= lead then 1 else 0 for i in 0..n_layers]
+    full := meta_layers(d, g, "{arch}.attention.indexer.types", n_layers, dflt)?
+    mut ls := List[Mm3Layer?]()
+    for i in 0..n_layers
+        p := "blk.{i}.indexer"
+        if full[i] == 0
+            ls.push(none)
+            continue
+        ls.push(Mm3Layer(
+            q: glin(d, g, "{p}.q_proj")?,
+            k: glin(d, g, "{p}.k_proj")?,
+            qn: gvec(d, g, "{p}.q_norm.weight")?,
+            kn: gvec(d, g, "{p}.k_norm.weight")?,
+        ))
+    nih := meta_int(g, "{arch}.attention.indexer.head_count")?
+    if nih != meta_int(g, "{arch}.attention.head_count_kv")?
+        return Fail(msg: "{arch}: {nih} indexer heads, expected one a key head")
+    blk := meta_int(g, "{arch}.attention.indexer.block_size")?
+    if blk <= 0
+        return Fail(msg: "{arch}.attention.indexer.block_size: {blk}")
+    Mm3(
+        layers: ls,
+        nih: nih,
+        idim: meta_int(g, "{arch}.attention.indexer.key_length")?,
+        blk: blk,
+        top: meta_int(g, "{arch}.attention.indexer.top_k")?,
+        local: if v := g.meta.get("{arch}.attention.indexer.local_blocks") then v.i else 0,
+    )
+
+## Feeds `toks` at `c.pos..` through MiniMax-M3 together and returns each
+## token's last hidden state: the numbers `mm3_step` gives for each in turn,
+## each product run once for all the tokens (`matvecs_k`, `mlp_tokens`).
+## Every token's key and indexer key join the cache first; a token's
+## attention and its indexer's blocks read the positions up to its own.
+fn mm3_steps(m Model, m3 Mm3, mut c Cache, toks List[int]) List[List[float]]
+    cfg := m.cfg
+    nt := toks.len()
+    p0 := c.pos
+    cs := [[((p0 + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
+    sn := [[((p0 + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
+    mut xs := [embed_at(m, toks[t], p0 + t) for t in 0..nt]
+    mut no := List[int]()
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        hs := [rms(xs[ti], l.ln1, cfg.eps) par for ti in 0..xs.len()]
+        mut qkv := layer_qkv_k(m, l, hs, mut no)
+        vs := qkv.pop() else []
+        ks0 := qkv.pop() else []
+        qs0 := qkv.pop() else []
+        qks := [glim_qk(m, l, qs0[t], ks0[t], p0 + t, cs[t], sn[t]) par for t in 0..nt]
+        for t in 0..nt
+            kv_add1(mut c.kv[li], qks[t].1, vs[t], m)
+        kv := c.kv[li]
+        mut pre := List[List[float]]()
+        if ix := m3.layers[li]
+            hc := c.conv[li]
+            iks := matvecs_k(m.d, [ix.k], m.bf, hs)[0]
+            for t in 0..nt
+                lc, ls := layer_rot(m, l, p0 + t, cs[t], sn[t])
+                mut ik := rms(iks[t], ix.kn, cfg.eps)
+                rope_part(mut ik, 1, m3.idim, cfg.n_rot.min(m3.idim), lc, ls)
+                hc.v.extend(if c.f16 then f16_vals(ik, 0, ik.len()) else ik)
+            # The indexer's queries only where a token's blocks outnumber
+            # `top` (as `mm3_att` makes them).
+            sparse := [((p0 + t + 1) + m3.blk - 1) / m3.blk > m3.top for t in 0..nt]
+            mut si := List[int]()
+            for t in 0..nt
+                if sparse[t]
+                    si.push(t)
+            iqs := if si.is_empty() then List[List[float]]() else matvecs_k(
+                m.d,
+                [ix.q],
+                m.bf,
+                [hs[t] for t in si],
+            )[0]
+            mut at := 0
+            for t in 0..nt
+                n := p0 + t + 1
+                if not sparse[t]
+                    pre.push(mm3_heads(m, l, qks[t].0, kv, n))
+                    continue
+                lc, ls := layer_rot(m, l, p0 + t, cs[t], sn[t])
+                mut iq := [
+                    rms(iqs[at][g * m3.idim..(g + 1) * m3.idim], ix.qn, cfg.eps)
+                    for g in 0..m3.nih
+                ].flatten()
+                at += 1
+                rope_part(mut iq, m3.nih, m3.idim, cfg.n_rot.min(m3.idim), lc, ls)
+                sels := [mm3_pick(m3, iq[g * m3.idim..(g + 1) * m3.idim], hc, n) for g in 0..m3.nih]
+                q := qks[t].0
+                pre.push([mm3_group(m, l, q, kv, sels[g], g) par for g in 0..cfg.n_kv].flatten())
+        else
+            pre = [mm3_heads(m, l, qks[t].0, kv, p0 + t + 1) for t in 0..nt]
+        os := matvecs_k(m.d, [l.o], m.bf, pre)[0]
+        x1s := [glim_add(xs[t], os[t], cfg.dim) par for t in 0..nt]
+        h2s := [rms(x1s[ti], l.ln2, cfg.eps) par for ti in 0..x1s.len()]
+        mut fs := List[List[float]]()
+        if l.moe == none
+            gu := matvecs_k(m.d, [l.gate, l.up], m.bf, h2s)
+            acts := [oai_act(gu[0][t], gu[1][t]) par for t in 0..nt]
+            fs = matvecs_k(m.d, [l.down], m.bf, acts)[0]
+        else
+            fs = mlp_tokens(m, l, h2s, h2s, mut no)
+        xs = [glim_add(x1s[t], fs[t], cfg.dim) par for t in 0..nt]
+    c.pos += nt
+    xs

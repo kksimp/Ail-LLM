@@ -1,0 +1,196 @@
+# One token through a mixture's picked experts with the products in the
+# scratch (`Scratch`): `moe_run` without its lists. The gate and up rows stay
+# in their tasks' buffers, down's tasks make the activations from there, and
+# the experts' outputs are weighed and summed from down's buffers, so no
+# product is copied into a list of its own on the calling thread (24 lists a
+# layer of OLMoE, about 4% of the main thread's time at 4 threads).
+use std.env
+use std.task
+
+## Whether `moe_run_s` takes the experts of `mo` whose gate and up products
+## are `ms` and down products `downs`: GGUF block formats on the CPU's integer
+## kernels, no biases, every expert the same input. `AIL_LLM_MOE_STEP=0` turns
+## it off (timing).
+fn moe_step_ok(m Model, mo Moe, ms List[QLin], downs List[QLin]) bool
+    m.xmoe == none
+        and not mo.weight_before
+        and not mo.ungated
+        and (mo.sh.is_empty() or not mo.sh_ungated)
+        and ms.all(|q| moe_step_mat(q))
+        and downs.all(|q| moe_step_mat(q) and not is_q6f(q))
+        and (env.get("AIL_LLM_MOE_STEP") else "") != "0"
+
+fn moe_step_mat(q QLin) bool
+    q.dv == none
+        and not q.accel
+        and q.bias.is_empty()
+        and q.fmt != FMT_MLX
+        and not is_dq(q.fmt)
+        and not iq_kernel(q)
+
+## `moe_run`'s output (before `grove_adj`) for the picked experts of weights
+## `w` and the shared expert: `ms` their gate and up matrices in `moe_gu`'s
+## order, `downs` their down matrices, `x` their input. The same packing, rows
+## and order of sums, so the same numbers.
+fn moe_run_s(
+    m Model,
+    mo Moe,
+    ms List[QLin],
+    downs List[QLin],
+    w List[float],
+    x List[float],
+) List[float]
+    # The experts' inputs turned for folded gate and up (`Moe.xin`), the
+    # shared expert's not.
+    k := w.len()
+    turned := if mo.xin == none then 0 else 2 * k
+    mut ps := List[GPack]()
+    for i in 0..ms.len()
+        mut j := 0
+        while j < i and not (same_gpack(ms[j], ms[i]) and (j < turned) == (i < turned))
+            j += 1
+        if j < i
+            ps.push(ps[j])
+        elif i < turned
+            ps.push(pack(exp_in(mo, x), ms[i]).pg)
+        else
+            ps.push(pack(x, ms[i]).pg)
+    mut total := 0
+    for q in ms
+        total += q.rows
+    rs := task_rows(ms[0], total)
+    n1 := (total + rs - 1) / rs
+    cuts := moe_down_cuts(
+        task_rows(downs[0], downs.len() * mo.dim),
+        downs.len(),
+        mo.dim,
+        task.threads(),
+    )
+    n2 := cuts.len() - 1
+    bs := scr_bufs(m.scr, n1 + n2)
+    _ := [
+        gstack_rows_s(bs[i], m.d, ms, m.bf, i * rs, total.min((i + 1) * rs), ps) par
+        for i in 0..n1
+    ]
+    _ := [moe_down_s(bs, n1 + i, m, mo, ms, downs, rs, cuts[i], cuts[i + 1]) par for i in 0..n2]
+    mut out := [0.0 for _i in 0..mo.dim]
+    mut gt := 1.0
+    if downs.len() > k
+        gt = moe_sh_gate(mo, x)
+    for i in 0..n2
+        mut r := cuts[i]
+        while r < cuts[i + 1]
+            j := r / mo.dim
+            e := cuts[i + 1].min((j + 1) * mo.dim)
+            weigh_buf(
+                mut out,
+                bs[n1 + i],
+                r - cuts[i],
+                r - j * mo.dim,
+                e - r,
+                if j < k then w[j] else gt,
+                j == 0,
+            )
+            r = e
+    if downs.len() > k and mo.sh_scale != 1.0
+        for i in 0..mo.dim
+            out[i] *= mo.sh_scale
+    out
+
+## Where down's tasks start and end over the stacked rows of `n` matrices of
+## `dim` rows, for tasks of about `rs` rows: whole matrices, so an activation
+## is made once; with more threads than matrices, equal parts of each, as many
+## as let every thread of `th` take the same number (at most `DOWN_PARTS`).
+fn moe_down_cuts(rs int, n int, dim int, th int) List[int]
+    mut out := [0]
+    mut p := 1
+    while th > n and p < DOWN_PARTS and n * p % th != 0
+        p += 1
+    if p > 1
+        for j in 0..n
+            for q in 1..p
+                out.push(j * dim + dim * q / p / 16 * 16)
+            out.push((j + 1) * dim)
+        return out
+    k := (rs + dim - 1) / dim
+    mut j := 0
+    while j < n
+        j = n.min(j + k)
+        out.push(j * dim)
+    out
+
+## The most parts `moe_down_cuts` makes of a matrix.
+DOWN_PARTS := 4
+
+## Rows `a` to `e - 1` of the stacked down matrices into buffer `at`: the
+## activation of each matrix they reach, made from the gate and up rows in the
+## first buffers (`rs` rows each), turned for a
+## folded down matrix, packed, then its rows (`moe_down_task`).
+fn moe_down_s(
+    bs List[ref TaskBuf],
+    at int,
+    m Model,
+    mo Moe,
+    ms List[QLin],
+    downs List[QLin],
+    rs int,
+    a int,
+    e int,
+) int
+    b := bs[at]
+    b.ys.clear()
+    mut base := 0
+    for j in 0..downs.len()
+        n := ms[2 * j].rows
+        lo := a.max(j * mo.dim) - j * mo.dim
+        hi := e.min((j + 1) * mo.dim) - j * mo.dim
+        if lo < hi
+            g := buf_rows(bs, rs, base, n)
+            u := buf_rows(bs, rs, base + n, n)
+            mut act := List[float]()
+            if j < downs.len() - mo.sh.len() / 3
+                act = moe_act(mo, g, u)
+                exp_turn(mo, mut act)
+            else
+                act = sh_act(mo, g, u)
+                sh_turn(mo, mut act)
+            gfmt_rows(mut b.ys, m.d, downs[j], m.bf, lo, hi, gpack(act, downs[j]))
+        base += 2 * n
+    b.ys.len()
+
+## Rows `base` to `base + n - 1` of the parts in `bs` (`rs` rows each).
+fn buf_rows(bs List[ref TaskBuf], rs int, base int, n int) List[float]
+    mut y := List[float]()
+    y.reserve(n)
+    mut r := base
+    while r < base + n
+        pi := r / rs
+        e := (base + n).min((pi + 1) * rs)
+        y.extend(bs[pi].ys[r - pi * rs..e - pi * rs])
+        r = e
+    y
+
+## `weigh_rows` of the rows in `b`.
+fn weigh_buf(mut out List[float], b ref TaskBuf, at int, r0 int, n int, w float, first bool)
+    weigh_rows(mut out, mut b.ys, at, r0, n, w, first)
+
+## Adds `n` rows of `ys` from `at`, each times `w`, to `out` from `r0`; with
+## `first` it sets them (`moe_sum`'s first expert, whose -0.0 stays). `ys` is
+## `mut` only so that the scratch's list is not copied.
+fn weigh_rows(mut out List[float], mut ys List[float], at int, r0 int, n int, w float, first bool)
+    if first
+        for i in 0..n
+            out[r0 + i] = ys[at + i] * w
+        return
+    for i in 0..n
+        out[r0 + i] += ys[at + i] * w
+
+fn down_cuts_cover_every_row_once() !
+    assert_eq(moe_down_cuts(4096, 8, 2048, 4), [0, 4096, 8192, 12288, 16384])
+    assert_eq(moe_down_cuts(128, 2, 2048, 2), [0, 2048, 4096])
+    assert_eq(moe_down_cuts(688, 8, 2048, 12).len(), 25)
+    assert_eq(moe_down_cuts(688, 2, 2048, 6), [0, 672, 1360, 2048, 2720, 3408, 4096])
+
+pub fn ail_run_down_cuts_cover_every_row_once()
+    down_cuts_cover_every_row_once() else err
+        assert_eq("{err}", "")

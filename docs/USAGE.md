@@ -1153,7 +1153,7 @@ input in the region's tasks (measured level). A mixture's token
 keeps its experts' products in reused buffers (`AIL_LLM_MOE_STEP=0` makes lists of them, the
 same numbers). A CPU run on a machine
 whose cores are all alike keeps AIL's workers awake with its parallel loops
-(`task.hold`), with one run of rows a worker: BLOOM 560M and GPT-2 decode +2 to 6% from 4
+while it decodes (`task.hold`; the prompt is read without), with one run of rows a worker: BLOOM 560M and GPT-2 decode +2 to 6% from 4
 threads, six larger models level (5900X, Windows). `AIL_LLM_HOLD=0` turns it off, `AIL_LLM_HOLD=1` on where some
 cores are slower. With the workers held, one token's
 attention goes to the pool from 24 positions, else from 128 (`AIL_LLM_ATT_PAR=N`). Gemma 4's token

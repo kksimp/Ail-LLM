@@ -1,0 +1,136 @@
+## The Q8_0 products of the `qwen3-enc` stacks (enc.ail) in single precision, on AIL's `mm32_panels` (type.bytes.100).
+##
+## The exact mode's integer products cost more than the 8-bit activation mode's, and the 8-bit mode's rounding (about
+## 30 dB from exact) moves the song that the conditions steer. Here each band of weight rows is unpacked to `f32` by
+## the task that uses it, once for all the tokens, and never kept: no input is rounded to 8 bits and no second copy of
+## the weights stays in memory.
+
+## Tokens a pack holds: the kernel passes a band of weights over one pack at a time.
+EPAN_TOKS := 48
+
+## The fewest tokens for which unpacking a band is worth it.
+EPAN_MIN := 8
+
+## Bytes of `f32` weights in a task's band, at most (a second-level cache's share).
+EPAN_BAND := 393216
+
+## Whether `qs` over `nt` tokens can run here: Q8_0 rows in whole panels of 16, the exact mode asked for.
+fn epan_ok(qs List[QLin], nt int) bool
+    nt >= EPAN_MIN
+        and qs.all(|q| q.fmt == FMT_Q8_0 and not q.act8 and q.rows % 16 == 0 and q.cols == qs[0].cols)
+
+## Rows `r0..r0 + n` of the Q8_0 matrix `q` in panels of 16 rows: number `p` of row `16 j + r` at
+## `4 * (16 * cols * j + 16 * p + r)`.
+fn epan_band(d bytes, q QLin, r0 int, n int) List[u8]
+    nb := q.cols / 32
+    mut o := List[u8]()
+    o.reserve(4 * n * q.cols)
+    for j in 0..n / 16
+        base := q.woff + (r0 + 16 * j) * nb * 34
+        for b in 0..nb
+            at := [base + (r * nb + b) * 34 for r in 0..16]
+            s := [d.f16_le(a) for a in at]
+            for p in 0..32
+                for r in 0..16
+                    o.push_f32_le(d.i8(at[r] + 2 + p).to_float() * s[r])
+    o
+
+## Tokens `t0..t1` of `xs` packed for `mm32_panels_packed`.
+fn epan_pack(xs List[List[float]], t0 int, t1 int, cols int) List[f32]
+    mut x := List[float]()
+    x.reserve((t1 - t0) * cols)
+    for t in t0..t1
+        x.extend(xs[t])
+    mut pk := List[f32]()
+    pk.mm32_pack(x, 0, t1 - t0, cols)
+    pk
+
+## Band `r0..r0 + n` of `q` times every pack: `n` numbers a token, token after token.
+fn epan_rows(d bytes, q QLin, pks List[List[f32]], nt int, r0 int, n int) List[float]
+    w := epan_band(d, q, r0, n)
+    mut out := List[float]()
+    out.reserve(nt * n)
+    for i in 0..pks.len()
+        out.mm32_panels_packed(pks[i], 0, EPAN_TOKS.min(nt - i * EPAN_TOKS), q.cols, w, 0, n)
+    out
+
+## Token `t`'s row of a product from its bands (`bs`: each band's first row and rows).
+fn epan_join(parts List[List[float]], ns List[int], t int, rows int) List[float]
+    mut o := List[float]()
+    o.reserve(rows)
+    for i in 0..parts.len()
+        n := ns[i]
+        o.extend(parts[i][t * n..(t + 1) * n])
+    o
+
+## `matvecs_k(d, qs, bf, xs)` in single precision (`epan_ok`): `[mi][t]` is `qs[mi]` times `xs[t]`, plus its bias. The
+## same bits on every machine and for any number of tokens beside `t`.
+fn epan_mms(d bytes, qs List[QLin], xs List[List[float]]) List[List[List[float]]]
+    nt := xs.len()
+    cols := qs[0].cols
+    np := (nt + EPAN_TOKS - 1) / EPAN_TOKS
+    pks := [epan_pack(xs, i * EPAN_TOKS, ((i + 1) * EPAN_TOKS).min(nt), cols) par for i in 0..np]
+    band := (EPAN_BAND / (64 * cols)).max(1) * 16
+    mut jobs := List[(int, int, int)]()
+    for mi in 0..qs.len()
+        mut r := 0
+        while r < qs[mi].rows
+            jobs.push((mi, r, band.min(qs[mi].rows - r)))
+            r += band
+    parts := [epan_rows(d, qs[jobs[i].0], pks, nt, jobs[i].1, jobs[i].2) par for i in 0..jobs.len()]
+    mut out := List[List[List[float]]]()
+    for mi in 0..qs.len()
+        q := qs[mi]
+        mine := [i for i in 0..jobs.len() if jobs[i].0 == mi]
+        ps := [parts[i] for i in mine]
+        ns := [jobs[i].2 for i in mine]
+        out.push([add_bias(q, epan_join(ps, ns, t, q.rows)) par for t in 0..nt])
+    out
+
+fn epan_products_are_the_weights_times_the_inputs() !
+    # 48 rows of 64 columns in Q8_0 blocks, 50 tokens (two packs): each number against its sum in double precision.
+    rows := 48
+    cols := 64
+    mut b := List[u8]()
+    for r in 0..rows
+        for g in 0..cols / 32
+            # The half-precision scale 0.5 or 0.25, then 32 weights of both signs.
+            b.push(0.to_u8())
+            b.push((if (r + g) % 2 == 0 then 56 else 52).to_u8())
+            for p in 0..32
+                b.push(((r * 7 + g * 5 + p * 11) % 256).to_u8())
+    d := bytes.from_list(b)
+    q := QLin(
+        woff: 0,
+        soff: 0,
+        boff: 0,
+        rows: rows,
+        cols: cols,
+        bits: 8,
+        group: 32,
+        bias: [],
+        accel: false,
+        act8: false,
+        act16: 0,
+        tasks: 0,
+        fmt: FMT_Q8_0,
+        aux: [],
+    )
+    xs := [[((t * 13 + c * 3) % 29).to_float() * 0.125 - 1.5 for c in 0..cols] for t in 0..50]
+    assert(epan_ok([q, q], 50))
+    got := epan_mms(d, [q, q], xs)
+    assert_eq(got.len(), 2)
+    for t in 0..50
+        for r in 0..rows
+            mut want := 0.0
+            for c in 0..cols
+                at := (r * 2 + c / 32) * 34
+                want += d.f16_le(at) * d.i8(at + 2 + c % 32).to_float() * xs[t][c]
+            assert((got[0][t][r] - want).abs() < 0.01)
+            assert_eq(got[1][t][r], got[0][t][r])
+    # A token's numbers do not depend on the tokens beside it.
+    assert_eq(epan_mms(d, [q], xs[3..12])[0][0], got[0][3])
+
+pub fn ail_run_epan_products_are_the_weights_times_the_inputs()
+    epan_products_are_the_weights_times_the_inputs() else err
+        assert_eq("{err}", "")

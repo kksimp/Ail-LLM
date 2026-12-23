@@ -1,0 +1,238 @@
+# Text to image with the 4-step image model (`ail-llm flux`): a text encoder, a transformer run as
+# a flow-matching Euler sampler, and a VAE decoder, from the reference runner's 4-bit MLX folder
+# (text_encoder/, transformer/, vae/, tokenizer/), on the CPU.
+
+use llm
+
+## The flow-matching schedule of `steps` steps for `seq` image tokens: sigmas from 1 down, shifted
+## by the empirical mu of the model's sampler, then 0.
+pub fn flux_sigmas(seq int, steps int) List[float]
+    a1 := 0.0000873809524
+    b1 := 1.89833333
+    a2 := 0.00016927
+    b2 := 0.45666666
+    n := seq.to_float()
+    mut mu := a2 * n + b2
+    if seq <= 4300
+        m200 := a2 * n + b2
+        m10 := a1 * n + b1
+        a := (m200 - m10) / 190.0
+        b := m200 - 200.0 * a
+        mu = a * steps.to_float() + b
+    em := mu.to_f32().to_float().exp().to_f32()
+    mut out := List[float]()
+    for i in 0..steps
+        # linspace(1, 1/steps, steps) in f32
+        t := if steps
+            == 1 then 1.0 else 1.0 + i.to_float() * ((1.0 / steps.to_float() - 1.0) / (steps - 1).to_float())
+        tf := t.to_f32()
+        out.push((em / (em + (1.0.to_f32() / tf - 1.0.to_f32()))).to_float())
+    out.push(0.0)
+    out
+
+## Every stage from the token ids (`nreal` of them the prompt, the rest padding) and the noise
+## (token-major, `lh * lh` tokens of 128): the image, pixel-major RGB.
+pub fn flux_run(
+    model str,
+    ids List[int],
+    nreal int,
+    noise List[f32],
+    lh int,
+    lw int,
+    steps int,
+    verbose bool,
+    gpu bool,
+) List[f32] ! Fail
+    # Each stage in its own function, so its weights are garbage once it returns (an 8 GB machine
+    # holds one stage's matrices at a time).
+    t0 := time.mono_ns()
+    pe := flux_encode(model, ids, nreal)?
+    t1 := time.mono_ns()
+    lat := flux_denoise(model, pe, ids.len(), noise, lh, lw, steps, gpu)?
+    t2 := time.mono_ns()
+    img := flux_decode(model, lat, lh, lw)?
+    t3 := time.mono_ns()
+    if verbose
+        print("text encoder {(t1 - t0) / 1000000} ms, transformer {steps} steps {(t2 - t1) / 1000000} ms, VAE {(t3 - t2) / 1000000} ms")
+    img
+
+pub fn flux_pipe_check(model str, refdir str, size int) ! Fail
+    idf := flux_read_npy_f32("{refdir}/ids.npy")?
+    mk := flux_read_npy_f32("{refdir}/mask.npy")?
+    ids := [v.to_float().to_int() for v in idf]
+    mut nreal := 0
+    for v in mk
+        if v > 0.5.to_f32()
+            nreal += 1
+    lh := size / 16
+    nz := flux_read_npy_f32("{refdir}/noise_bf16.npy")?
+    nimg := lh * lh
+    noise := [nz[c * nimg + t] for t in 0..nimg for c in 0..128]
+    img := flux_run(
+        model,
+        ids,
+        nreal,
+        noise,
+        lh,
+        lh,
+        4,
+        true,
+        (env.get("AIL_FLUX_GPU") else "") == "1",
+    )?
+    flux_write_npy_f32("{refdir}/ail_pipe.npy", img, [size, size, 3])?
+
+fn flux_encode(model str, ids List[int], nreal int) List[f32] ! Fail
+    flux_te_forward(flux_load_te("{model}/text_encoder")?, ids, nreal)
+
+fn flux_denoise(
+    model str,
+    pe List[f32],
+    ntxt int,
+    noise List[f32],
+    lh int,
+    lw int,
+    steps int,
+    gpu bool,
+) List[f32] ! Fail
+    nimg := lh * lw
+    cs, sn := flux_rope_tables(flux_ids(ntxt, lh, lw), ntxt + nimg)
+    if gpu
+        return flux_gdenoise(model, pe, ntxt, noise, nimg, steps, cs, sn)
+    m := flux_load_dit("{model}/transformer")?
+    ctx := flux_dit_context(m, pe, ntxt)
+    sig := flux_sigmas(nimg, steps)
+    mut lat := noise
+    for i in 0..steps
+        v := flux_dit_forward(m, lat, nimg, ctx, ntxt, sig[i].to_f32().to_float() * 1000.0, cs, sn)
+        dt := (sig[i + 1].to_f32() - sig[i].to_f32())
+        lat = [lat[j] + dt * v[j] for j in 0..lat.len()]
+    lat
+
+## `flux_denoise` with the transformer's blocks on the GPU (`--gpu`).
+fn flux_gdenoise(
+    model str,
+    pe List[f32],
+    ntxt int,
+    noise List[f32],
+    nimg int,
+    steps int,
+    cs List[f32],
+    sn List[f32],
+) List[f32] ! Fail
+    g := flux_gdit_open("{model}/transformer", ntxt, nimg, cs, sn)?
+    ctx := flux_dit_context(g.m, pe, ntxt)
+    sig := flux_sigmas(nimg, steps)
+    mut lat := noise
+    for i in 0..steps
+        v := flux_gdit_forward(g, lat, nimg, ctx, sig[i].to_f32().to_float() * 1000.0)?
+        dt := (sig[i + 1].to_f32() - sig[i].to_f32())
+        lat = [lat[j] + dt * v[j] for j in 0..lat.len()]
+    lat
+
+fn flux_decode(model str, lat List[f32], lh int, lw int) List[f32] ! Fail
+    flux_vae_decode(flux_load_vae("{model}/vae")?, lat, lh, lw)
+
+## Tokens the text encoder takes: the prompt in the chat form, then padding.
+FLUX_TOKENS := 512
+
+## The token ids of `prompt` as the reference runner gives them to the text encoder: the user turn
+## of the chat template with thinking off, cut at `FLUX_TOKENS`, then the padding token up to it.
+## Returns the ids and how many are the prompt's.
+pub fn flux_tokens(model str, prompt str)(List[int], int) ! Fail
+    tk := llm.load_tokenizer("{model}/tokenizer/tokenizer.json")?
+    text := "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    mut ids := llm.encode(tk, text)
+    if ids.len() > FLUX_TOKENS
+        ids = ids[0..FLUX_TOKENS]
+    nreal := ids.len()
+    pad := llm.encode(tk, "<|endoftext|>")
+    if pad.len() != 1
+        return Fail(msg: "{model}: the tokenizer has no <|endoftext|> token to pad with")
+    while ids.len() < FLUX_TOKENS
+        ids.push(pad[0])
+    (ids, nreal)
+
+## Pixel-major RGB in -1..1 as an opaque PNG image: `(x + 1) / 2` clipped, times 255, rounded.
+pub fn flux_png(img List[f32], h int, w int) bytes ! Fail
+    mut px := List[u8]()
+    px.reserve(4 * h * w)
+    for p in 0..h * w
+        for c in 0..3
+            v := ((img[3 * p + c].to_float() / 2.0 + 0.5).max(0.0).min(1.0) * 255.0)
+                .round()
+                .to_int()
+            px.push(v.to_u8())
+        px.push(255.to_u8())
+    pic := image.image(w, h, bytes.from_list(px)) else err
+        return Fail(msg: "image: {err.why}")
+    png.encode(pic) else return Fail(msg: "cannot encode the PNG")
+
+## `ail-llm flux MODEL_DIR PROMPT [-o OUT.png] [--seed N] [--width W] [--height H] [--steps N] [--verbose]`.
+pub fn flux_cmd(args List[str]) List[str] ! Fail
+    if args.len() < 3
+        return Fail(msg: "flux needs MODEL_DIR and PROMPT")
+    model := args[1]
+    prompt := args[2]
+    mut out := "image.png"
+    mut seed := 0
+    mut w := 1024
+    mut h := 1024
+    mut steps := 4
+    mut verbose := false
+    mut gpu := false
+    mut i := 3
+    while i < args.len()
+        a := args[i]
+        v := if i + 1 < args.len() then args[i + 1] else ""
+        if a == "-o"
+            out = v
+            i += 1
+        elif a == "--seed"
+            seed = v.to_int() else return Fail(msg: "--seed N")
+            i += 1
+        elif a == "--width"
+            w = v.to_int() else return Fail(msg: "--width N")
+            i += 1
+        elif a == "--height"
+            h = v.to_int() else return Fail(msg: "--height N")
+            i += 1
+        elif a == "--size"
+            w = v.to_int() else return Fail(msg: "--size N")
+            h = w
+            i += 1
+        elif a == "--steps"
+            steps = v.to_int() else return Fail(msg: "--steps N")
+            i += 1
+        elif a == "--verbose"
+            verbose = true
+        elif a == "--gpu"
+            gpu = true
+        else
+            return Fail(msg: "flux: unknown option {a}")
+        i += 1
+    if w % 16 != 0 or h % 16 != 0 or w < 16 or h < 16
+        return Fail(msg: "flux: --width and --height must be multiples of 16")
+    if steps < 1
+        return Fail(msg: "flux: --steps must be 1 or more")
+    t0 := time.mono_ns()
+    toks := flux_tokens(model, prompt)?
+    lh := h / 16
+    lw := w / 16
+    n := lh * lw
+    # The noise is drawn channel-major (128 x lh x lw) and the transformer reads it token-major.
+    nz := flux_noise(seed, 128 * n)
+    noise := [nz[c * n + t] for t in 0..n for c in 0..128]
+    img := flux_run(model, toks.0, toks.1, noise, lh, lw, steps, verbose, gpu)?
+    fs.write_bytes(out, flux_png(img, h, w)?) else return Fail(msg: "cannot write {out}")
+    ["{out}: {w}x{h}, seed {seed}, {steps} steps, {(time.mono_ns() - t0) / 1000000} ms"]
+
+## The shifted schedule of 4 steps for 256 image tokens, as the reference runner prints it.
+fn flux_sigmas_256() !
+    s := flux_sigmas(256, 4)
+    want := [1.0, 0.95539075, 0.8771342, 0.70411164, 0.0]
+    for i in 0..5
+        assert((s[i] - want[i]).abs() < 0.0000001)
+
+pub fn ail_run_flux_sigmas_256()
+    flux_sigmas_256() else err
+        assert_eq("{err}", "")

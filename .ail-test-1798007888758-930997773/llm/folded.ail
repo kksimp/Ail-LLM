@@ -1,0 +1,388 @@
+# Files with Hadamard-folded weights (`prism.hadamard.*`, llama.cpp's
+# `load_hparams_hadamard`; their matrices are usually PTQ1_0). A folded
+# matrix holds `W D H` in place of `W`: `D` a sign a column and `H` the
+# normalized Walsh-Hadamard matrix (Sylvester's order) on each block of
+# `block` columns. Both undo themselves, so `W x` is the folded matrix times
+# `H (D x)`: each input of a product turns that way first (`fold_in`), after
+# the norm where one comes before (`pre_norm`, `sub_norm`, `final_norm`). An
+# embedding table stored turned gives rows to turn back, `D (H z)`
+# (`fold_out`).
+
+## A model's folding.
+pub struct Folded
+    block int
+    ## The signs of each input width, and those widths; none for all +1.
+    widths List[int]
+    signs List[List[float]]
+    ## Whether the head's matrix is folded, and whether the embedding's rows
+    ## are stored turned.
+    head bool
+    embed bool
+    ## Whether a delta net's outputs reach its folded output matrix with the
+    ## value heads of a key head side by side (`gdn_v_grouped`).
+    grouped bool = false
+
+## The architectures llama.cpp reads folded matrices of
+## (`load_hparams_hadamard`).
+FOLD_ARCHS := ["lfm3", "llama", "qwen3", "qwen35", "qwen35moe", "qwen3moe", "qwen3next", "qwen4exp"]
+
+## The matrices of a layer that a file may fold.
+FOLD_MATS := [
+    "attn_q",
+    "attn_k",
+    "attn_v",
+    "attn_qkv",
+    "attn_gate",
+    "attn_output",
+    "ffn_gate",
+    "ffn_up",
+    "ffn_down",
+    "ffn_gate_shexp",
+    "ffn_up_shexp",
+    "ffn_down_shexp",
+    "ssm_out",
+    "shortconv.in_proj",
+    "shortconv.out_proj",
+]
+FOLD_EXPS := ["ffn_gate_exps", "ffn_up_exps", "ffn_gate_up_exps", "ffn_down_exps"]
+
+## The other matrices that read the input of a folded one (a delta net's
+## step sizes, a router, an indexer).
+FOLD_LEFT := [
+    "ssm_alpha",
+    "ssm_beta",
+    "ssm_beta_alpha",
+    "ssm_ba",
+    "ffn_gate_inp",
+    "ffn_gate_inp_shexp",
+    "indexer.q_proj",
+    "indexer.k_proj",
+]
+
+## `blk.3.attn_q.weight` as `attn_q`; empty for a tensor that is not a
+## layer's matrix.
+fn fold_kind(n str) str
+    if not n.starts_with("blk.") or not n.ends_with(".weight")
+        return ""
+    ps := n.split(".")
+    if ps.len() < 4
+        return ""
+    ps[2..ps.len() - 1].join(".")
+
+## The names of the matrices a folded file folds, each one a file may fold.
+fn fold_names(d bytes, g Gguf) List[str] ! Fail
+    names := gguf_strings(d, meta_of(g, "prism.hadamard.weight_names")?)?
+    for n in names
+        k := fold_kind(n)
+        if n != "output.weight" and not FOLD_MATS.contains(k) and not FOLD_EXPS.contains(k)
+            return Fail(msg: "prism.hadamard: a folded {n} is not supported")
+    names
+
+## Whether a file folds nothing but experts: every other matrix then takes
+## its input as it is, and only the experts' are turned (`Moe.xin`, `xdn`).
+fn fold_exps_only(names List[str]) bool
+    names.all(|n| FOLD_EXPS.contains(fold_kind(n)))
+
+## `g` with the matrices of a folded file that are not folded, but read the
+## input of one that is, marked to be folded as the file is widened: each row
+## `w` becomes `H (D w)`, whose product with the turned input `H (D x)` is
+## `w x`.
+fn fold_prepare(d bytes, g Gguf) Gguf ! Fail
+    if not g.meta.contains("prism.hadamard.version")
+        return g
+    f := fold_turn(d, g)?
+    names := fold_names(d, g)?
+    only := fold_exps_only(names)
+    # Layers of a draft block (mtp.ail) that has no folded matrix stay plain.
+    plain := fold_plain_blocks(g, names)
+    mut out := g
+    for n in g.names
+        k := fold_kind(n)
+        if k == "" or names.contains(n) or plain.any(|b| n.starts_with(b))
+            continue
+        if only
+            # The gate or up of experts whose other one is folded.
+            mate := if k == "ffn_gate_exps" then "ffn_up_exps" elif k == "ffn_up_exps" then "ffn_gate_exps" else ""
+            if mate == "" or not names.contains(n.replace(".{k}.", ".{mate}."))
+                continue
+        elif not FOLD_MATS.contains(k) and not FOLD_EXPS.contains(k) and not FOLD_LEFT.contains(k)
+            continue
+        mut t := g.tensors[n]
+        if gguf_fmt(t.dtype) < 0 or t.shape.len() < 2 or t.shape[t.shape.len() - 1] % f.block != 0
+            return Fail(msg: "prism.hadamard: {n} in {t.dtype} beside folded matrices is not supported yet")
+        t.wide = "F32"
+        t.turn = f
+        out.tensors[n] = t
+    out
+
+## The prefixes (`blk.64.`) of the draft blocks after a file's layers
+## (`nextn_predict_layers`) that have none of the matrices `names`.
+fn fold_plain_blocks(g Gguf, names List[str]) List[str]
+    arch := if v := g.meta.get("general.architecture") then v.s else ""
+    n := if v := g.meta.get("{arch}.block_count") then v.i else 0
+    nx := if v := g.meta.get("{arch}.nextn_predict_layers") then v.i else 0
+    ps := ["blk.{i}." for i in n - nx..n]
+    [p for p in ps if not names.any(|w| w.starts_with(p))]
+
+## `t` as a matrix that `dequant_row` reads.
+fn turn_lin(t TensorInfo) QLin
+    fmt := gguf_fmt(t.dtype)
+    QLin(
+        woff: t.off,
+        soff: 0,
+        boff: 0,
+        rows: nv_rows(t),
+        cols: nv_cols(t),
+        bits: if fmt == FMT_Q8_0 then 8 else 4,
+        group: ggroup(fmt),
+        bias: [],
+        accel: false,
+        act8: false,
+        act16: 0,
+        tasks: 0,
+        fmt: fmt,
+        aux: [],
+    )
+
+## Turns `m`'s inputs for a folded file: those of whole layers (`Model.fold`)
+## or of the experts alone.
+fn gload_folded(d bytes, g Gguf, arch str, mut m Model) ! Fail
+    if not g.meta.contains("prism.hadamard.version")
+        return
+    p := "prism.hadamard"
+    if not FOLD_ARCHS.contains(arch)
+        return Fail(msg: "{p}: folded weights are not supported for {arch} ({FOLD_ARCHS.join(", ")} are, as in llama.cpp)")
+    mut f := fold_turn(d, g)?
+    names := fold_names(d, g)?
+    for n in names
+        t := need(g.tensors, n)?
+        # Experts' down rows may have zeros past their own width by now
+        # (`Moe.dpad`).
+        if t.shape[t.shape.len() - 1] % f.block != 0
+            return Fail(msg: "{p}: blocks of {f.block} do not fit {n}")
+    inv := if v := g.meta.get("{p}.inverse_weight_names") then gguf_strings(d, v)? else []
+    tied := meta_bool(g, "{p}.tied_output")
+    f.embed = inv.contains("token_embd.weight")
+    f.head = tied or names.contains("output.weight")
+    own_head := g.tensors.contains("output.weight")
+    if inv.len() > 1 or inv.len() == 1 and not f.embed
+        return Fail(msg: "{p}: a turned table other than the embedding is not supported")
+    if own_head and tied or f.embed and not own_head and not tied or tied and not f.embed
+        return Fail(msg: "{p}: the tied head and the embedding's folding do not agree")
+    if fold_exps_only(names)
+        for i in 0..m.layers.len()
+            if mo := m.layers[i].moe
+                mut o := mo
+                if FOLD_EXPS[0..3].any(|k| names.contains("blk.{i}.{k}.weight"))
+                    o.xin = f
+                if names.contains("blk.{i}.ffn_down_exps.weight")
+                    o.xdn = f
+                m.layers[i].moe = o
+        if f.embed
+            return Fail(msg: "{p}: a turned embedding beside plain layers is not supported yet")
+        return
+    m.fold = f
+    for i in 0..m.layers.len()
+        fold_layer(f, mut m.layers[i])?
+    plain := fold_plain_blocks(g, names)
+    for i in 0..m.mtp.len()
+        if not plain.contains("blk.{m.layers.len() + i}.")
+            fold_layer(f, mut m.mtp[i].layer)?
+
+## Sets layer `l` to turn the inputs of all its matrices: those with an input
+## to turn before `o` and down take the paths of layers with norms there
+## (`sub_norm`).
+fn fold_layer(f Folded, mut l Layer) ! Fail
+    if has_sub(l)
+        return Fail(msg: "prism.hadamard: folded weights after sub norms are not supported yet")
+    l.sub1 = [1.0]
+    l.sub2 = [1.0]
+    if mo := l.moe
+        mut o := mo
+        o.xdn = f
+        o.shdn = f
+        l.moe = o
+
+## The transform and the signs of a folded file.
+fn fold_turn(d bytes, g Gguf) Folded ! Fail
+    p := "prism.hadamard"
+    text := |k str| if v := g.meta.get("{p}.{k}") then v.s else ""
+    ver := meta_int(g, "{p}.version")?
+    tied := meta_bool(g, "{p}.tied_output")
+    if ver != 1 and ver != 2 or (ver == 2) != tied
+        return Fail(msg: "{p}: version {ver} is not supported")
+    if text("transform") != "normalized-sylvester-walsh-hadamard"
+        or text("axis") != "input-last-dimension"
+        return Fail(msg: "{p}: the transform {text("transform")} on {text("axis")} is not supported")
+    block := meta_int(g, "{p}.block_size")?
+    if block < 1 or (block & (block - 1)) != 0
+        return Fail(msg: "{p}.block_size: {block} is not a power of two")
+    mut widths := List[int]()
+    mut signs := List[List[float]]()
+    if text("sign_mode") == "explicit"
+        widths = gguf_ints(d, meta_of(g, "{p}.sign_widths")?)?
+        vals := gguf_ints(d, meta_of(g, "{p}.sign_values")?)?
+        mut at := 0
+        for w in widths
+            if w < 1 or w % block != 0 or at + w > vals.len()
+                return Fail(msg: "{p}.sign_widths: {w} does not fit")
+            signs.push([vals[at + i].to_float() for i in 0..w])
+            at += w
+        if at == 0 or at != vals.len() or vals.any(|v| v != 1 and v != -1)
+            return Fail(msg: "{p}.sign_values: not a sign for each column of the widths")
+    elif text("sign_mode") != "identity"
+        return Fail(msg: "{p}.sign_mode: {text("sign_mode")} is not supported")
+    Folded(block: block, widths: widths, signs: signs, head: false, embed: false, grouped: meta_bool(g, "{p}.gdn_v_grouped"))
+
+## The metadata value `k` of `g`, or why there is none.
+fn meta_of(g Gguf, k str) GVal ! Fail
+    if v := g.meta.get(k)
+        return v
+    Fail(msg: "missing metadata {k}")
+
+## The `n` numbers of `x` from `at` times the signs of that width, in place.
+fn fold_signs(f Folded, mut x List[float], at int, n int)
+    for k in 0..f.widths.len()
+        if f.widths[k] == n
+            for i in 0..n
+                x[at + i] *= f.signs[k][i]
+
+## The normalized Walsh-Hadamard transform of each `block` numbers of the
+## `n` of `x` from `at`, in place.
+fn hadamard(mut x List[float], at int, n int, block int)
+    for b in 0..n / block
+        wht_in(mut x, at + b * block, block)
+
+## The input `x` of a folded matrix, turned: `H (D x)`.
+fn fold_in(f Folded, mut x List[float])
+    n := x.len()
+    turn_part(f, mut x, 0, n)
+
+## `fold_in` of the `n` numbers of `x` from `at`.
+fn turn_part(f Folded, mut x List[float], at int, n int)
+    fold_signs(f, mut x, at, n)
+    hadamard(mut x, at, n, f.block)
+
+## A turned row `z` turned back: `D (H z)`.
+fn fold_out(f Folded, mut z List[float])
+    n := z.len()
+    hadamard(mut z, 0, n, f.block)
+    fold_signs(f, mut z, 0, n)
+
+## What a layer reads, `x`, turned as its matrices take it in a model of
+## folded layers.
+fn layer_in(m Model, mut x List[float])
+    f := m.fold else return
+    fold_in(f, mut x)
+
+fn layer_ins(m Model, mut xs List[List[float]])
+    for t in 0..xs.len()
+        layer_in(m, mut xs[t])
+
+## The outputs `y` of the delta net `g` as its output matrix takes them.
+fn fold_gdn_out(m Model, g Gdn, mut y List[float])
+    f := m.fold else return
+    rep := g.nv / g.nk
+    if f.grouped and rep > 1
+        x := y
+        y.clear()
+        for k in 0..g.nk
+            for r in 0..rep
+                at := (r * g.nk + k) * g.hv
+                y.extend(x[at..at + g.hv])
+    fold_in(f, mut y)
+
+## `fold_gdn_out` of layer `l`'s outputs for several tokens.
+fn fold_gdn_outs(m Model, l Layer, ys List[List[float]]) List[List[float]]
+    if m.fold == none
+        return ys
+    g := l.gdn else return ys
+    mut out := ys
+    for t in 0..out.len()
+        fold_gdn_out(m, g, mut out[t])
+    out
+
+# ---- Tests ----
+
+## A row folded at load gives the turned input the product of the plain one.
+fn a_plain_row_is_folded_for_the_turned_input() !
+    f := Folded(block: 8, widths: [8], signs: [[if i % 3 == 0 then -1.0 else 1.0 for i in 0..8]], head: false, embed: false)
+    mut w := [((i * 7) % 5).to_float() - 1.5 for i in 0..8]
+    mut x := [((i * 5) % 7).to_float() - 2.5 for i in 0..8]
+    mut want := 0.0
+    for i in 0..8
+        want += w[i] * x[i]
+    fold_in(f, mut w)
+    fold_in(f, mut x)
+    mut got := 0.0
+    for i in 0..8
+        got += w[i] * x[i]
+    assert((got - want).abs() < 1e-12)
+
+## The transform is Sylvester's matrix over the root of its size, block by
+## block, and `fold_out` undoes `fold_in`.
+fn hadamard_is_sylvester() !
+    n := 8
+    x := [((i * 5) % 7).to_float() - 2.5 for i in 0..2 * n]
+    mut y := x
+    hadamard(mut y, 0, 2 * n, n)
+    for b in 0..2
+        for r in 0..n
+            mut s := 0.0
+            for c in 0..n
+                mut bits := r & c
+                mut odd := false
+                while bits != 0
+                    odd = odd != ((bits & 1) == 1)
+                    bits = bits >> 1
+                s += if odd then -x[b * n + c] else x[b * n + c]
+            assert((y[b * n + r] - s / 8.0.sqrt()).abs() < 1e-12)
+    f := Folded(
+        block: n,
+        widths: [2 * n],
+        signs: [[if i % 3 == 0 then -1.0 else 1.0 for i in 0..2 * n]],
+        head: true,
+        embed: true,
+    )
+    mut z := x
+    fold_in(f, mut z)
+    fold_out(f, mut z)
+    for i in 0..2 * n
+        assert((z[i] - x[i]).abs() < 1e-12)
+
+## What a file folds: the experts alone or whole layers, and which draft
+## blocks stay plain.
+fn folded_kinds() !
+    assert_eq(fold_kind("blk.12.attn_q.weight"), "attn_q")
+    assert_eq(fold_kind("blk.3.indexer.q_proj.weight"), "indexer.q_proj")
+    assert_eq(fold_kind("blk.3.attn_q.bias"), "")
+    assert_eq(fold_kind("output.weight"), "")
+    assert(fold_exps_only(["blk.0.ffn_down_exps.weight", "blk.1.ffn_gate_up_exps.weight"]))
+    assert(not fold_exps_only(["blk.0.ffn_down_exps.weight", "blk.0.ffn_down_shexp.weight"]))
+
+## The part of a list that is folded stands alone: an expert's activation
+## before the zeros its padded down matrix reads.
+fn a_part_is_folded_alone() !
+    f := Folded(block: 4, widths: [8], signs: [[if i % 3 == 0 then -1.0 else 1.0 for i in 0..8]], head: false, embed: false)
+    x := [((i * 5) % 7).to_float() - 2.5 for i in 0..8]
+    mut one := x
+    fold_in(f, mut one)
+    mut two := [9.0, 9.0].concat(x).concat([0.0, 0.0])
+    turn_part(f, mut two, 2, 8)
+    assert_eq(two, [9.0, 9.0].concat(one).concat([0.0, 0.0]))
+
+pub fn ail_run_a_plain_row_is_folded_for_the_turned_input()
+    a_plain_row_is_folded_for_the_turned_input() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_hadamard_is_sylvester()
+    hadamard_is_sylvester() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_folded_kinds()
+    folded_kinds() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_a_part_is_folded_alone()
+    a_part_is_folded_alone() else err
+        assert_eq("{err}", "")

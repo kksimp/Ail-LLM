@@ -1,0 +1,418 @@
+# An MLX model directory read as a GGUF file: `config.json` becomes the
+# metadata llama.cpp's converter would write, and each tensor of
+# `model.safetensors` gets the GGUF name of the same weights. The 4- and
+# 8-bit matrices stay in the mapped file (`Gguf.mlx`, `FMT_MLX`); the small
+# tensors are read once as floats, after the converter's changes
+# (`Gguf.vecs`). So the generic GGUF loader (`load_gguf_with`) runs an MLX
+# directory of an architecture it knows with no copy of the weights.
+#
+# Qwen 3.5 (`model_type` `qwen3_5`, MLX's `Qwen3_5ForConditionalGeneration`)
+# runs as `qwen35`. Its value heads stay in Hugging Face's order
+# (`Gguf.hf_heads`); the vision tower is not read.
+
+## The architectures `mlx_gguf` reads: MLX `model_type` to GGUF
+## `general.architecture`.
+pub fn mlx_arch(model_type str) str
+    match model_type
+        "qwen3_5" => "qwen35"
+        "qwen3_5_text" => "qwen35"
+        "qwen3" => "qwen3"
+        "olmoe" => "olmoe"
+        "qwen3_moe" => "qwen3moe"
+        "granite" => "granite"
+        "granitemoe" => "granitemoe"
+        _ => ""
+
+## The MLX `model_type`s of the plain decoder's own loader (`load_model`):
+## Qwen 2's and Llama's layout, nothing more in a layer.
+MLX_PLAIN := ["qwen2", "llama", "mistral"]
+
+## Why this build does not run an MLX directory of the configuration `c`
+## (`config.json`), "" where it does. A type it does not know is refused by
+## name: its tensors may have the plain decoder's names and need more than it
+## does with them (Qwen 3's query and key norms, a Granite's multipliers).
+## A directory with no `model_type` counts as the plain decoder's.
+pub fn mlx_why(c Json) str
+    mt := c.str("model_type") else ""
+    if mlx_arch(mt) != ""
+        if c.num("clip_qkv") != none
+            return "this build does not run an MLX {mt} with clip_qkv"
+        return if mlx_arch(mt) == "qwen35" then "" else mlx_rope_why(c)
+    if mt != "" and not MLX_PLAIN.contains(mt)
+        return "this build does not run MLX model_type {mt} yet (a GGUF file of the model may run)"
+    act := c.str("hidden_act") else "silu"
+    if act != "silu"
+        return "this build does not run an MLX {mt} with the activation {act}"
+    if c.flag("use_sliding_window", false)
+        return "this build does not run an MLX {mt} with a sliding window"
+    mlx_rope_why(c)
+
+## The rotation's scaling in `c`: `rope_scaling`, or `rope_parameters` in
+## newer files; null where there is none.
+fn mlx_rope(c Json) Json
+    if rs := c.get("rope_scaling")
+        if rs.get("factor") != none or rs.get("rope_type") != none or rs.get("type") != none
+            return rs
+    c.get("rope_parameters") else Json.Null
+
+fn mlx_rope_kind(c Json) str
+    rs := mlx_rope(c)
+    rs.str("rope_type") else (rs.str("type") else "default")
+
+fn mlx_rope_why(c Json) str
+    k := mlx_rope_kind(c)
+    if k == "default" or (k == "llama3" and mlx_arch(c.str("model_type") else "") == "")
+        return ""
+    "this build does not run an MLX model with {k} rope scaling yet (a GGUF file of the model may run)"
+
+## The plain decoder's frequencies `inv` with the scaling of `c`: Llama 3's
+## (`rope_type` `llama3`) divides those of wavelengths past the original
+## context by `factor`, leaves the short ones and mixes between, as Hugging
+## Face and mlx-lm compute it; others as they are.
+fn mlx_rope_scaled(c Json, inv List[float]) List[float]
+    if mlx_rope_kind(c) != "llama3"
+        return inv
+    rs := mlx_rope(c)
+    factor := rs.num("factor") else 8.0
+    low := rs.num("low_freq_factor") else 1.0
+    high := rs.num("high_freq_factor") else 4.0
+    old := rs.num("original_max_position_embeddings") else 8192.0
+    [llama3_freq(f, factor, low, high, old) for f in inv]
+
+fn llama3_freq(f float, factor float, low float, high float, old float) float
+    wl := 2.0 * float.PI / f
+    if wl < old / high
+        return f
+    if wl > old / low
+        return f / factor
+    s := (old / wl - low) / (high - low)
+    (1.0 - s) * f / factor + s * f
+
+## Whether `dir` is an MLX directory that `mlx_gguf` reads (its
+## `model_type` is in `mlx_arch`).
+pub fn is_mlx_gguf(dir str) bool
+    text := fs.read_text("{dir}/config.json") else return false
+    c := parse_json(text) else return false
+    mt := c.str("model_type") else return false
+    mlx_arch(mt) != ""
+
+## The weights of the MLX directory `dir` (mapped) and a GGUF header for them.
+pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
+    text := fs.read_text("{dir}/config.json") else return Fail(msg: "cannot read {dir}/config.json")
+    top := parse_json(text) else return Fail(msg: "{dir}/config.json is not JSON")
+    mt := top.str("model_type") else return Fail(msg: "{dir}/config.json: no model_type")
+    arch := mlx_arch(mt)
+    if arch == ""
+        return Fail(msg: "{dir}: MLX model_type {mt} is not read as a GGUF file")
+    why := mlx_why(top)
+    if why != ""
+        return Fail(msg: "{dir}: {why}")
+    c := top.get("text_config") else top
+    q := top.get("quantization") else return Fail(msg: "the model is not MLX-quantized (no \"quantization\")")
+    group := q.int("group_size") else 64
+    d := fs.map("{dir}/model.safetensors") else return Fail(msg: mlx_unmapped(dir))
+    h := read_header(d)?
+    # The language model's tensors, under any of MLX's prefixes.
+    pre := mlx_prefix(h)?
+    ft := need(h, "{pre}norm.weight")?.dtype
+    if ft != "BF16" and ft != "F16"
+        return Fail(msg: "{pre}norm.weight: expected BF16 or F16, found {ft}")
+    bf := if ft == "F16" then f16_table() else bf16_table()
+    mut g := Gguf(version: 3, meta: Map[str, GVal](), tensors: Map[str, TensorInfo](), names: [])
+    g.bf16 = ft == "BF16"
+    g.hf_heads = true
+    g.d_map = true
+    g.d_path = "{dir}/model.safetensors"
+    n_layers := c.int("num_hidden_layers") else return Fail(msg: "config: no num_hidden_layers")
+    dim := c.int("hidden_size") else return Fail(msg: "config: no hidden_size")
+    heads := c.int("num_attention_heads") else return Fail(msg: "config: no num_attention_heads")
+    hd := c.int("head_dim") else (dim / heads)
+    rp := c.get("rope_parameters") else c
+    theta := rp.num("rope_theta") else (c.num("rope_theta") else 10000.0)
+    partial := rp.num("partial_rotary_factor") else (c.num("partial_rotary_factor") else 1.0)
+    set_str(mut g, "general.architecture", arch)
+    set_int(mut g, "{arch}.block_count", n_layers)
+    set_int(mut g, "{arch}.embedding_length", dim)
+    set_int(mut g, "{arch}.feed_forward_length", c.int("intermediate_size") else 0)
+    set_int(mut g, "{arch}.attention.head_count", heads)
+    set_int(mut g, "{arch}.attention.head_count_kv", c.int("num_key_value_heads") else heads)
+    set_int(mut g, "{arch}.attention.key_length", hd)
+    set_int(mut g, "{arch}.attention.value_length", hd)
+    set_float(mut g, "{arch}.attention.layer_norm_rms_epsilon", c.num("rms_norm_eps") else 0.000001)
+    set_float(mut g, "{arch}.rope.freq_base", theta)
+    set_int(mut g, "{arch}.rope.dimension_count", (hd.to_float() * partial).to_int())
+    set_int(mut g, "{arch}.context_length", c.int("max_position_embeddings") else 0)
+    mut secs := List[int]()
+    for e in rp.arr("mrope_section") else []
+        secs.push(e.as_int() else 0)
+    if not secs.is_empty()
+        while secs.len() < 4
+            secs.push(0)
+        set_ints(mut g, "{arch}.rope.dimension_sections", secs)
+    if ne := mlx_expert_count(c)
+        set_int(mut g, "{arch}.expert_count", ne)
+        set_int(mut g, "{arch}.expert_used_count", c.int("num_experts_per_tok") else 0)
+        set_int(mut g, "{arch}.expert_weights_norm", if arch == "granitemoe" or c.flag("norm_topk_prob", false) then 1 else 0)
+    # Granite's multipliers.
+    for kv in [
+        ("embedding_multiplier", "embedding_scale"),
+        ("residual_multiplier", "residual_scale"),
+        ("attention_multiplier", "attention.scale"),
+        ("logits_scaling", "logit_scale"),
+    ]
+        if v := c.num(kv.0)
+            set_float(mut g, "{arch}.{kv.1}", v)
+    if arch == "qwen35"
+        mlx_gdn_shape(mut g, c, arch)
+    eos := c.int("eos_token_id") else (top.int("eos_token_id") else -1)
+    if eos >= 0
+        set_int(mut g, "tokenizer.ggml.eos_token_id", eos)
+    # The tensors: one table from MLX's names to the converter's.
+    mut ts := List[(str, str)]()
+    ts.push(("{pre}embed_tokens", "token_embd"))
+    ts.push(("{pre}norm.weight", "output_norm.weight"))
+    lmh := "{pre.replace("model.", "")}lm_head"
+    if h.contains("{lmh}.weight")
+        ts.push((lmh, "output"))
+    for i in 0..n_layers
+        a := "{pre}layers.{i}."
+        b := "blk.{i}."
+        ts.extend([
+            ("{a}input_layernorm.weight", "{b}attn_norm.weight"),
+            (
+                "{a}post_attention_layernorm.weight",
+                if arch == "qwen35" then "{b}post_attention_norm.weight" else "{b}ffn_norm.weight",
+            ),
+            ("{a}mlp.gate_proj", "{b}ffn_gate"),
+            ("{a}mlp.up_proj", "{b}ffn_up"),
+            ("{a}mlp.down_proj", "{b}ffn_down"),
+            ("{a}mlp.gate", "{b}ffn_gate_inp"),
+            ("{a}block_sparse_moe.router.layer", "{b}ffn_gate_inp"),
+            ("{a}self_attn.q_proj", "{b}attn_q"),
+            ("{a}self_attn.k_proj", "{b}attn_k"),
+            ("{a}self_attn.v_proj", "{b}attn_v"),
+            ("{a}self_attn.o_proj", "{b}attn_output"),
+            ("{a}self_attn.q_norm.weight", "{b}attn_q_norm.weight"),
+            ("{a}self_attn.k_norm.weight", "{b}attn_k_norm.weight"),
+            ("{a}linear_attn.in_proj_qkv", "{b}attn_qkv"),
+            ("{a}linear_attn.in_proj_z", "{b}attn_gate"),
+            ("{a}linear_attn.in_proj_b", "{b}ssm_beta"),
+            ("{a}linear_attn.in_proj_a", "{b}ssm_alpha"),
+            ("{a}linear_attn.out_proj", "{b}ssm_out"),
+            ("{a}linear_attn.conv1d.weight", "{b}ssm_conv1d.weight"),
+            ("{a}linear_attn.dt_bias", "{b}ssm_dt.bias"),
+            ("{a}linear_attn.A_log", "{b}ssm_a"),
+            ("{a}linear_attn.norm.weight", "{b}ssm_norm.weight"),
+        ])
+    for t in ts
+        src := t.0
+        name := t.1
+        if h.contains("{src}.scales")
+            m := mlx_qlin(d, bf, h, src, group, ft)?
+            g.mlx[name] = m
+            g.tensors["{name}.weight"] = TensorInfo(dtype: "MLX", shape: [m.rows, m.cols], off: m.woff, nbytes: 0)
+            g.names.push("{name}.weight")
+        elif w := h.get(src)
+            mut v := floats_of(d, bf, w, src)?
+            # llama.cpp's converter writes `ssm_a` as `-exp(A_log)`.
+            if src.ends_with(".A_log")
+                v = [-(x.exp()) for x in v]
+            g.vecs[name] = v
+            g.tensors[name] = TensorInfo(dtype: "F32", shape: [v.len()], off: -1, nbytes: 4 * v.len())
+            g.names.push(name)
+    for i in 0..n_layers
+        for s in ["mlp", "block_sparse_moe"]
+            mlx_experts(d, bf, h, mut g, "{pre}layers.{i}.{s}", "blk.{i}", mlx_expert_count(c) else 0, group, ft)?
+    (d, g)
+
+## The experts of a mixture's layer, none for other models.
+fn mlx_expert_count(c Json) int?
+    c.int("num_experts") else return c.int("num_local_experts")
+
+## The `n` experts of the layer whose MLP is `src` as `{p}.ffn_gate_exps`, up
+## and down: one stacked tensor of each (`switch_mlp`), or each expert's own
+## (`experts.3.gate_proj`); nothing for a layer without experts.
+fn mlx_experts(
+    d bytes,
+    bf List[float],
+    h Map[str, TensorInfo],
+    mut g Gguf,
+    src str,
+    p str,
+    n int,
+    group int,
+    half str,
+) ! Fail
+    stacked := h.contains("{src}.switch_mlp.down_proj.weight")
+    if not stacked and not h.contains("{src}.experts.0.down_proj.weight")
+        return
+    mut xo := [0 for _i in 0..9 * n]
+    kinds := ["gate", "up", "down"]
+    for k in 0..3
+        name := "{p}.ffn_{kinds[k]}_exps"
+        mut m0 := List[QLin]()
+        for e in 0..n
+            m := if stacked
+                mlx_qlin_at(d, bf, h, "{src}.switch_mlp.{kinds[k]}_proj", group, half, e, n)?
+            else
+                mlx_qlin(d, bf, h, "{src}.experts.{e}.{kinds[k]}_proj", group, half)?
+            if m.bias.len() > 0
+                return Fail(msg: "{src}: experts with biases are not supported")
+            if m0.len() > 0
+                if m0[0].bits != m.bits or m0[0].rows != m.rows or m0[0].cols != m.cols
+                    return Fail(msg: "{src}: experts of different shapes or bits")
+            else
+                m0.push(m)
+            at := 3 * (3 * e + k)
+            xo[at] = m.woff
+            xo[at + 1] = m.soff
+            xo[at + 2] = m.boff
+        mut q := m0.pop() else return Fail(msg: "{src}: no experts")
+        # The rows of all the experts, for the loader's checks; a product
+        # takes an expert's from `Moe.xo`.
+        q.rows = n * q.rows
+        g.mlx[name] = q
+        g.tensors["{name}.weight"] = TensorInfo(dtype: "MLX", shape: [q.rows, q.cols], off: q.woff, nbytes: 0)
+        g.names.push("{name}.weight")
+    g.mlx_xo[p] = xo
+
+## Expert `e` of the `n` in the stacked matrix `name` (`mlx_qlin`).
+fn mlx_qlin_at(
+    d bytes,
+    bf List[float],
+    h Map[str, TensorInfo],
+    name str,
+    group int,
+    half str,
+    e int,
+    n int,
+) QLin ! Fail
+    mut one := Map[str, TensorInfo]()
+    for part in ["weight", "scales", "biases"]
+        t := need(h, "{name}.{part}")?
+        if t.shape.len() != 3 or t.shape[0] != n
+            return Fail(msg: "{name}.{part}: expected {n} stacked matrices")
+        sz := t.nbytes / n
+        one["{name}.{part}"] = TensorInfo(
+            dtype: t.dtype,
+            shape: [t.shape[1], t.shape[2]],
+            off: t.off + e * sz,
+            nbytes: sz,
+        )
+    if h.contains("{name}.bias")
+        return Fail(msg: "{name}: experts with biases are not supported")
+    mlx_qlin(d, bf, one, name, group, half)?
+
+## The prefix of the language model's tensors: `language_model.model.`
+## (a vision-language directory), else `model.`.
+## The gated delta net's shape (llama.cpp's `ssm.*` keys).
+fn mlx_gdn_shape(mut g Gguf, c Json, arch str)
+    nk := c.int("linear_num_key_heads") else 0
+    nv := c.int("linear_num_value_heads") else 0
+    set_int(mut g, "{arch}.ssm.state_size", c.int("linear_key_head_dim") else 0)
+    set_int(mut g, "{arch}.ssm.group_count", nk)
+    set_int(mut g, "{arch}.ssm.time_step_rank", nv)
+    set_int(mut g, "{arch}.ssm.inner_size", nv * (c.int("linear_value_head_dim") else 0))
+    set_int(mut g, "{arch}.ssm.conv_kernel", c.int("linear_conv_kernel_dim") else 4)
+    set_int(mut g, "{arch}.full_attention_interval", c.int("full_attention_interval") else 4)
+
+fn mlx_prefix(h Map[str, TensorInfo]) str ! Fail
+    for p in ["language_model.model.", "model.language_model.", "model."]
+        if h.contains("{p}norm.weight")
+            return p
+    Fail(msg: "model.safetensors: no final norm (model.norm.weight)")
+
+## The matrix `name` of an MLX file: its bits from the shapes of its weights
+## and scales (a file may mix 4 and 8 bits), read in place.
+fn mlx_qlin(d bytes, bf List[float], h Map[str, TensorInfo], name str, group int, half str) QLin ! Fail
+    w := need(h, "{name}.weight")?
+    s := need(h, "{name}.scales")?
+    if w.shape.len() != 2 or s.shape.len() != 2
+        return Fail(msg: "{name}: expected 2-D weights and scales")
+    cols := s.shape[1] * group
+    bits := w.shape[1] * 32 / cols
+    if bits != 4 and bits != 8
+        return Fail(msg: "{name}: {bits}-bit weights are not supported (4 or 8)")
+    qlin(d, bf, h, name, bits, group, false, half)?
+
+## A small tensor's numbers: F32, or BF16 or F16 by `bf`.
+fn floats_of(d bytes, bf List[float], t TensorInfo, name str) List[float] ! Fail
+    if t.dtype == "F32"
+        return [d.f32_le(t.off + 4 * i) for i in 0..t.nbytes / 4]
+    if t.dtype == "BF16" or t.dtype == "F16"
+        if (t.dtype == "F16") != (bf[0x3c00] == 1.0)
+            # The other half type than the file's norms: its own table.
+            tb := if t.dtype == "F16" then f16_table() else bf16_table()
+            return bf16_list(d, tb, t.off, t.nbytes / 2)
+        return bf16_list(d, bf, t.off, t.nbytes / 2)
+    Fail(msg: "{name}: expected F32, BF16 or F16, found {t.dtype}")
+
+fn set_int(mut g Gguf, key str, v int)
+    g.meta[key] = GVal(ty: 4, i: v, f: 0.0, s: "", ety: 0, n: 0, off: 0)
+
+fn set_float(mut g Gguf, key str, v float)
+    g.meta[key] = GVal(ty: 6, i: 0, f: v, s: "", ety: 0, n: 0, off: 0)
+
+fn set_str(mut g Gguf, key str, v str)
+    g.meta[key] = GVal(ty: GGUF_STR, i: 0, f: 0.0, s: v, ety: 0, n: 0, off: 0)
+
+fn set_ints(mut g Gguf, key str, v List[int])
+    g.meta[key] = GVal(ty: GGUF_ARR, i: 0, f: 0.0, s: "", ety: 4, n: v.len(), off: -1, ints: v)
+
+fn mlx_arch_names() !
+    assert_eq(mlx_arch("qwen3_5"), "qwen35")
+    assert_eq(mlx_arch("qwen2"), "")
+
+## Types this build does not know, and scalings it does not have, are refused.
+fn mlx_types_refused() !
+    why := |text str| mlx_why(parse_json(text) else unreachable("json"))
+    for ok in [
+        "\{}",
+        "\{\"model_type\": \"qwen2\", \"hidden_act\": \"silu\", \"rope_scaling\": null}",
+        "\{\"model_type\": \"llama\", \"rope_scaling\": \{\"rope_type\": \"llama3\", \"factor\": 32.0}}",
+        "\{\"model_type\": \"qwen3\", \"rope_parameters\": \{\"rope_type\": \"default\", \"rope_theta\": 1e6}}",
+        "\{\"model_type\": \"qwen3_5\"}",
+    ]
+        assert_eq(why(ok), "")
+    for no in [
+        "\{\"model_type\": \"dbrx\"}",
+        "\{\"model_type\": \"granitemoehybrid\"}",
+        "\{\"model_type\": \"llama\", \"rope_scaling\": \{\"type\": \"linear\", \"factor\": 2.0}}",
+        "\{\"model_type\": \"qwen3\", \"rope_scaling\": \{\"type\": \"yarn\", \"factor\": 4.0}}",
+        "\{\"model_type\": \"qwen2\", \"use_sliding_window\": true}",
+        "\{\"model_type\": \"llama\", \"hidden_act\": \"gelu\"}",
+    ]
+        assert(why(no) != "")
+
+## Llama 3.2's frequencies: the short wavelengths stay, the long ones are
+## divided by the factor, those between are mixed.
+fn llama3_frequencies() !
+    f := |v float| llama3_freq(v, 32.0, 1.0, 4.0, 8192.0)
+    assert_eq(f(1.0), 1.0)
+    assert_eq(f(0.0001), 0.0001 / 32.0)
+    # A wavelength of 4,096: `s` is 1/3.
+    v := 2.0 * float.PI / 4096.0
+    assert((f(v) / v - (2.0 / 3.0 / 32.0 + 1.0 / 3.0)).abs() < 1e-12)
+
+fn made_arrays_read_back() !
+    mut g := Gguf(version: 3, meta: Map[str, GVal](), tensors: Map[str, TensorInfo](), names: [])
+    set_ints(mut g, "a", [11, 11, 10, 0])
+    d := bytes.from_list([0.to_u8()])
+    xs := gguf_ints(d, g.meta["a"]) else unreachable("ints")
+    assert_eq(xs, [11, 11, 10, 0])
+
+pub fn ail_run_mlx_arch_names()
+    mlx_arch_names() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_mlx_types_refused()
+    mlx_types_refused() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_llama3_frequencies()
+    llama3_frequencies() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_made_arrays_read_back()
+    made_arrays_read_back() else err
+        assert_eq("{err}", "")

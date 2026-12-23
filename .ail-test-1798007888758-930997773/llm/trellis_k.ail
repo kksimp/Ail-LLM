@@ -1,0 +1,241 @@
+# The trellis formats' products in the 8-bit mode (`--act 8`), written on
+# `std.lane`. The inputs are Q8_0's: `i8` with one scale for 32. A state's
+# four weights are one 64-bit word of `TRELLIS_WORDS`, each weight times 8192
+# as an `i16` (what the fork's own CPU product rounds them to), so 32 weights
+# are two vectors of eight states and their product with the inputs an exact
+# 32-bit sum. A row is read once for all the tokens of a run, and a token's
+# numbers are the same alone or in a run. The exact mode keeps the
+# dequantized rows (`trellis_row`).
+
+## Whether `m`'s products are this file's.
+fn tr_kernel(m QLin) bool
+    m.act8 and is_trellis(m.fmt)
+
+TRELLIS_SCALE := 8192.0
+
+## The four weights of each of the 32768 states: the pair the TQP formats
+## take in the low 32 bits.
+TRELLIS_WORDS := [tr_word(s) for s in 0..32768]
+
+fn tr_word(s int) int
+    x := trellis_hash(s)
+    p := 2 * (x >> 21)
+    r := 2 * ((x >> 10) & 2047)
+    tr_i16(p) | (tr_i16(p + 1) << 16) | (tr_i16(r) << 32) | (tr_i16(r + 1) << 48)
+
+## Entry `i` of the codebook times 8192, rounded half away from 0, as the 16
+## bits of an `i16`.
+fn tr_i16(i int) int
+    v := TRELLIS_PAIRS[i] * TRELLIS_SCALE
+    q := (v.abs() + 0.5).floor().to_int()
+    (if v < 0.0 then -q else q) & 65535
+
+## Tokens' inputs: `i8` values, token after token, and their scales, one for
+## 32 inputs.
+struct TrX
+    b bytes
+    s List[float]
+    n int
+
+fn tr_pack(xs List[List[float]], m QLin) TrX
+    mut b := List[u8]()
+    mut s := List[float]()
+    b.reserve(xs.len() * m.cols)
+    for x in xs
+        mut t := List[float]()
+        b.push_bytes(t.pack_i8_rows_block(llama_in(x, m), GBLOCK, 0.0, 1))
+        s.extend(t[0..m.cols / GBLOCK])
+    TrX(b: bytes.from_list(b), s: s, n: xs.len())
+
+## The top 8 steps of the ring of `nb` bytes at `q`, `k` bits a step: its last
+## `k` bytes and, above them, its first two. The 64 bits from byte
+## `nb - k * (g + 1)` on are those of the 8 steps of group `g` after that.
+fn tr_top(d bytes, q int, nb int, k int) int
+    ((d.i64_le(q + nb - 8) >> (8 * (8 - k))) & ((1 << (8 * k)) - 1)) | (d.u16_le(q) << (8 * k))
+
+## The weights of a row of TQK blocks from byte `at` on, 8192 times each
+## without its block's `d`, as `i16` in `w` (2 bytes a weight).
+fn tr_row_k(mut w List[u8], d bytes, at int, blocks int, k int, tw List[int])
+    nb := 4 * k
+    k2 := 2 * k
+    k3 := 3 * k
+    for b in 0..blocks
+        q := at + b * (nb + 2) + 2
+        for g in 0..4
+            v := if g == 0 then tr_top(d, q, nb, k) else d.i64_le(q + nb - k * (g + 1))
+            u := v >> (4 * k)
+            o := 256 * b + 64 * g
+            lane.I16x16
+                .from_words(
+                    tw[(u >> k3) & 32767],
+                    tw[(u >> k2) & 32767],
+                    tw[(u >> k) & 32767],
+                    tw[u & 32767],
+                )
+                .store_u8(mut w, o)
+            lane.I16x16
+                .from_words(
+                    tw[(v >> k3) & 32767],
+                    tw[(v >> k2) & 32767],
+                    tw[(v >> k) & 32767],
+                    tw[v & 32767],
+                )
+                .store_u8(mut w, o + 32)
+
+## `tr_row_k` of TQ2_T blocks: a step's state is its byte and, above it, the
+## byte before, the first step's the last.
+fn tr_row_b(mut w List[u8], d bytes, at int, blocks int, tw List[int])
+    for b in 0..blocks
+        q := at + b * 34 + 2
+        for g in 0..4
+            t := q + 8 * g
+            # The bytes from the one before the group's first on.
+            mut v := d.i64_be(t - 1)
+            if g == 0
+                v = (v & 0x00ffffffffffffff) | (d.u8(q + 31) << 56)
+            o := 256 * b + 64 * g
+            lane.I16x16
+                .from_words(
+                    tw[(v >> 48) & 32767],
+                    tw[(v >> 40) & 32767],
+                    tw[(v >> 32) & 32767],
+                    tw[(v >> 24) & 32767],
+                )
+                .store_u8(mut w, o)
+            lane.I16x16
+                .from_words(
+                    tw[(v >> 16) & 32767],
+                    tw[(v >> 8) & 32767],
+                    tw[v & 32767],
+                    tw[d.u16_be(t + 6) & 32767],
+                )
+                .store_u8(mut w, o + 32)
+
+## `tr_row_k` of TQP blocks: 64 steps of a pair each.
+fn tr_row_p(mut w List[u8], d bytes, at int, blocks int, k int, tw List[int])
+    nb := 8 * k
+    k2 := 2 * k
+    k3 := 3 * k
+    lo := 0xffffffff
+    for b in 0..blocks
+        q := at + b * (nb + 2) + 2
+        for g in 0..8
+            v := if g == 0 then tr_top(d, q, nb, k) else d.i64_le(q + nb - k * (g + 1))
+            u := v >> (4 * k)
+            lane.I16x16
+                .from_words(
+                    (tw[(u >> k3) & 32767] & lo) | (tw[(u >> k2) & 32767] << 32),
+                    (tw[(u >> k) & 32767] & lo) | (tw[u & 32767] << 32),
+                    (tw[(v >> k3) & 32767] & lo) | (tw[(v >> k2) & 32767] << 32),
+                    (tw[(v >> k) & 32767] & lo) | (tw[v & 32767] << 32),
+                )
+                .store_u8(mut w, 256 * b + 32 * g)
+
+## The weights `w` of a row (`tr_row_k`) with the scales `ds` of its blocks,
+## times the token whose inputs are at `at` of `p.b` and scales at `sat` of
+## `p.s`.
+fn tr_dot(w List[u8], ds List[float], b bytes, s List[float], at int, sat int) float
+    mut acc := 0.0
+    for i in 0..ds.len()
+        o := 256 * i
+        a := at + 128 * i
+        mut sum := 0.0
+        for g in 0..4
+            x := lane.I8x32.load(b, a + 32 * g)
+            h := lane.I16x16.load_u8(w, o + 64 * g).madd_i16(x.widen(0))
+            v := h.wrapping_add(lane.I16x16.load_u8(w, o + 64 * g + 32).madd_i16(x.widen(1)))
+            sum += v.sum().to_float() * s[sat + 4 * i + g]
+        acc += sum * ds[i]
+    acc
+
+## Rows `r0` to `r1 - 1` of `m` against each token of `p`, pushed to `ys` row
+## by row (`(r - r0) * n + t`), with no bias. `tw` is `TRELLIS_WORDS`, passed
+## on so that it is not copied.
+fn tr_rows(mut ys List[float], d bytes, m QLin, p TrX, r0 int, r1 int, tw List[int])
+    bs := trellis_bytes(m.fmt)
+    blocks := m.cols / TRELLIS_BLOCK
+    ng := m.cols / GBLOCK
+    mut w := [0.to_u8() for _ in 0..2 * m.cols]
+    mut ds := [0.0 for _ in 0..blocks]
+    for r in r0..r1
+        at := m.woff + r * blocks * bs
+        for b in 0..blocks
+            ds[b] = d.f16_le(at + b * bs) / TRELLIS_SCALE
+        if m.fmt == FMT_TQ2_T
+            tr_row_b(mut w, d, at, blocks, tw)
+        elif m.fmt < FMT_TQP5
+            tr_row_k(mut w, d, at, blocks, (bs - 2) / 4, tw)
+        else
+            tr_row_p(mut w, d, at, blocks, (bs - 2) / 8, tw)
+        for t in 0..p.n
+            ys.push(tr_dot(w, ds, p.b, p.s, t * m.cols, t * ng))
+
+## `m` times each of `xs0`, its rows in parallel parts; each row plus its
+## bias.
+fn tr_matvecs(d bytes, m QLin, xs0 List[List[float]]) List[List[float]]
+    p := tr_pack(xs0, m)
+    step := if p.n > 4 then 16 else 64
+    n := (m.rows + step - 1) / step
+    parts := [tr_part(d, m, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+    tr_apart(parts, m, p.n, 0)
+
+fn tr_part(d bytes, m QLin, p TrX, r0 int, r1 int) List[float]
+    mut ys := List[float]()
+    ys.reserve((r1 - r0) * p.n)
+    tr_rows(mut ys, d, m, p, r0, r1, TRELLIS_WORDS)
+    ys
+
+## The rows of `parts`, from row `r0` on, as each token's list with the
+## biases added.
+fn tr_apart(parts List[List[float]], m QLin, n int, r0 int) List[List[float]]
+    mut out := List[List[float]]()
+    for t in 0..n
+        mut y := List[float]()
+        y.reserve(m.rows)
+        for q in parts
+            for i in 0..q.len() / n
+                y.push(q[i * n + t])
+        if m.bias.len() > 0
+            for i in 0..y.len()
+                y[i] += m.bias[r0 + i]
+        out.push(y)
+    out
+
+## Rows `r0` to `r1 - 1` of `m` times each of `xs`, on this thread.
+fn tr_seq(d bytes, m QLin, xs List[List[float]], r0 int, r1 int) List[List[float]]
+    p := tr_pack(xs, m)
+    tr_apart([tr_part(d, m, p, r0, r1)], m, p.n, r0)
+
+fn trellis_products_match_the_rows() !
+    # Three rows of each format from the fork's test blocks: the products
+    # are the dequantized rows' with the inputs rounded as Q8_0 rounds them,
+    # and a token's are the same alone and in a run.
+    for t in TRELLIS_TESTS
+        raw := bytes.from_hex(t.1) else b""
+        mut all := List[u8]()
+        for i in 0..6
+            # Other states and scales in each block.
+            all.push_f16_le((i + 1).to_float() / 8.0)
+            for j in 2..raw.len()
+                all.push(((raw.u8(j) + 37 * i * j) & 255).to_u8())
+        d := bytes.from_list(all)
+        mut m := test_glin(0, 3, 256, t.0, 0, 0)
+        m.act8 = true
+        m.bias = [0.5, -0.25, 0.0]
+        assert(tr_kernel(m))
+        xs := [[((j * 37 + n * 11) % 101 - 50).to_float() / 7.0 for j in 0..256] for n in 0..5]
+        ys := dq_matvecs(d, m, xs)
+        for n in 0..5
+            assert_eq(dq_matvec(d, m, xs[n]), ys[n])
+            assert_eq(dq_rows(d, m, xs[n], 0, 3), ys[n])
+            x8 := llama_input(xs[n], FMT_Q8_0)
+            for r in 0..3
+                w := dq_row(d, m, r)
+                mut size := 0.0
+                for j in 0..256
+                    size += (w[j] * x8[j]).abs()
+                assert((ys[n][r] - x8.dot(w) - m.bias[r]).abs() <= 2e-4 * size)
+
+pub fn ail_run_trellis_products_match_the_rows()
+    trellis_products_match_the_rows() else err
+        assert_eq("{err}", "")
