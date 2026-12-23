@@ -158,7 +158,7 @@ def damage_gguf(rng, f):
     elif kind == "dims":
         t[1] = rng.choice([[], [0], t[1] + [1], t[1] + [2], [1] + t[1], t[1][:1], [1] * 1000, t[1] + [0]])
     elif kind == "ttype":
-        t[2] = rng.choice([0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 26, 27, 28, 30, 34, 35, 39, 40, 41, 42, 43, 100, 101, 103, 142, 999])
+        t[2] = rng.choice([0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 26, 27, 28, 30, 34, 35, 39, 40, 41, 42, 43, 100, 101, 103, 114, 116, 117, 129, 130, 131, 142, 155, 999])
     elif kind == "offset":
         t[4:] = [rng.choice([*INTS, 1, 16, 64])]
     elif kind == "tdrop":
@@ -246,11 +246,11 @@ def damage_json(rng, s):
 
 
 # The families of `mlx_dir`: qwen2 and Llama have a loader of their own, the others are read as GGUF.
-MLX_KINDS = ["qwen2", "llama", "qwen3", "gemma2", "phi3", "hunyuan_v1_dense", "lfm2", "minimax_m3_vl"]
+MLX_KINDS = ["qwen2", "llama", "qwen3", "gemma2", "phi3", "hunyuan_v1_dense", "lfm2", "lfm3", "minimax_m3_vl"]
 # What a matrix is made of: bits, or one of MLX's small floats.
 MLX_BITS = [4, 4, 8, 2, 3, 5, 6, "mxfp4", "mxfp8", "nvfp4"]
 
-QK_NORMS = {"minimax_m3_vl": ("q_norm", "k_norm"), "qwen3": ("q_norm", "k_norm"), "hunyuan_v1_dense": ("query_layernorm", "key_layernorm"), "lfm2": ("q_layernorm", "k_layernorm")}
+QK_NORMS = {"minimax_m3_vl": ("q_norm", "k_norm"), "qwen3": ("q_norm", "k_norm"), "hunyuan_v1_dense": ("query_layernorm", "key_layernorm"), "lfm2": ("q_layernorm", "k_layernorm"), "lfm3": ("q_norm", "k_norm")}
 
 
 def mlx_dir(seed=1, kind="qwen2", bits=4):
@@ -288,7 +288,7 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
     def vec(name, m, v):
         ts[name] = ("F16", m if isinstance(m, list) else [m], struct.pack("<e", v) * (math.prod(m) if isinstance(m, list) else m))
 
-    lfm = kind == "lfm2"
+    lfm = kind in ("lfm2", "lfm3")
     m3 = kind == "minimax_m3_vl"
     one = 0.0 if kind == "gemma2" or m3 else 1.0
     q("model.embed_tokens", n, dim)
@@ -296,7 +296,7 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
     for i in range(2):
         p = f"model.layers.{i}"
         if lfm:
-            norms = ["operator_norm", "ffn_norm"]
+            norms = ["operator_norm", "ffn_norm"] + (["post_operator_norm", "post_ffn_norm"] if kind == "lfm3" else [])
         elif kind == "gemma2":
             norms = ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"]
         else:
@@ -316,6 +316,8 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
                     if kind == "qwen2":
                         vec(f"{p}.self_attn.{k}_proj.bias", rows, 0.1)
             q(f"{p}.self_attn." + ("out_proj" if lfm else "o_proj"), dim, dim)
+            if kind == "lfm3":
+                q(f"{p}.self_attn.gate_proj", dim, dim)
             for x in QK_NORMS.get(kind, ()):
                 vec(f"{p}.self_attn.{x}.weight", dim // heads, 0.0 if m3 else 1.0)
             if m3 and i == 1:
@@ -358,6 +360,9 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
     if lfm:
         config.update(layer_types=["conv", "full_attention"], block_ff_dim=192, block_auto_adjust_ff_dim=True, block_ffn_dim_multiplier=1.0,
                       block_multiple_of=64, conv_L_cache=3, norm_eps=1e-5)
+    if kind == "lfm3":
+        config.update(intermediate_size=ffn, layer_types=["conv", "sliding_attention"], sliding_window=4, conv_L_cache=3,
+                      rope_parameters={"full_attention": {"rope_theta": 1e6, "partial_rotary_factor": 0.5}, "sliding_attention": {"rope_theta": 1e4}})
     special = [{"id": i, "content": t, "special": types[i] == 3, "normalized": False, "lstrip": False, "rstrip": False, "single_word": False}
                for i, t in enumerate(toks) if types[i] != 1]
     tj = {"version": "1.0", "added_tokens": special, "normalizer": {"type": "NFC"},
@@ -534,7 +539,8 @@ def main():
             sys.exit(1 if kept(a, tmp) else 0)
         bases = {"qwen2-f32": gf.small(), "qwen2-q4_0": gf.small(ty=2), "qwen2-q8_0": gf.small(ty=8), "llama-spm": gf.small("llama", 8, spm=True),
                  "moe-q4_0": gf.small("qwen3moe", 2, moe=True), "qwen2-q4_k": gf.small(ty=12), "qwen2-rocm4": gf.small(ty=101), "qwen2-rocm4_2": gf.small(ty=100),
-                 "qwen2-rocm8": gf.small(ty=103)}
+                 "qwen2-rocm8": gf.small(ty=103),
+                 "moe-atx4": gf.small("qwen3moe", 117, moe=True), "qwen3-atx6": gf.small("qwen3", 131), "qwen3-atx2h": gf.small("qwen3", 155)}
         bases = {k: v.to_bytes() for k, v in bases.items()}
         for f in a.base:
             with open(f, "rb") as h:
