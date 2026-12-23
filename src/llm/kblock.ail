@@ -27,7 +27,7 @@ fn kblock_ok(ms List[QLin], bf List[float], nt int) bool
     m0 := ms[0]
     (m0.act8 or nt < KEXACT_MAX or fused())
         and m0.act16 == 0
-        and ms.all(|m| m.fmt == FMT_MLX and m.bits == 4 and not m.accel and m.group == m0.group)
+        and ms.all(|m| m.fmt == FMT_MLX and four(m) and not m.accel and mlx_alike(m, m0))
         and (rows_kernel(bf) or ms.all(|m| has_halves(m) or in_place(m, bf)))
 
 ## Exact blocks of fewer tokens go through `kmatmuls`. `ail-llm prefill`, ms
@@ -65,7 +65,7 @@ fn krows(
         lo := a.max(base) - base
         hi := b.min(base + m.rows) - base
         if lo < hi
-            rb := m.cols / 2
+            rb := m.cols * m.bits / 8
             # The fused kernels take four rows at a time; rows past the
             # last four of a call run their definition in AIL, which is slow.
             step := if fused() then (rowb / rb / 4 * 4).max(4) else (rowb / rb).max(1)
@@ -205,7 +205,7 @@ fn layer_block_t(
 ) List[List[float]]
     cfg := m.cfg
     nt := x[0].len()
-    k := kblock_ok([l.q], m.bf, nt)
+    k := kblock_ok([l.q, l.k, l.v], m.bf, nt) and kblock_ok([l.gate, l.up], m.bf, nt)
     t0 := time.mono_ns()
     h := rms_cols(x, l.ln1, cfg.eps)
     t1 := time.mono_ns()
@@ -398,7 +398,7 @@ pub fn bench_prefill(m Model, sizes List[int], reps int) List[str]
         assert_eq(a[i].vh, b[i].vh)
     assert_eq(held.kh.len(), 2 * 6 * w)
 
-## A layer in `attend_f16_t`'s layout (`KvBlock.t`): the blocks the usual
+## A layer in `attend_f16_t`'s layout (`KV_LAY_T`): the blocks the usual
 ## layout gets with keys and values swapped, from pushes one by one, together
 ## and after a cut; the same file bytes (`layer_bytes`); and the
 ## single-precision attention gives the same bits over both, by token
@@ -414,22 +414,22 @@ pub fn bench_prefill(m Model, sizes List[int], reps int) List[str]
     mut b := List[ref KvBlock]()
     mut s := List[ref KvBlock]()
     for t in 0..20
-        kv_push_t(mut a, ks[t], vs[t], w, true, false)
-        kv_push_t(mut s, vs[t], ks[t], w, true, false)
-    kv_push_all_t(mut b, ks[0..20], vs[0..20], w, true, true)
+        kv_push_lay(mut a, ks[t], vs[t], w, true, 0)
+        kv_push_lay(mut s, vs[t], ks[t], w, true, 0)
+    kv_push_all_lay(mut b, ks[0..20], vs[0..20], w, true, KV_LAY_T)
     a[1] = block_head(a[1], 2, w)
     b[1] = block_head(b[1], 2, w)
     s[1] = block_head(s[1], 2, w)
     for t in 20..53
-        kv_push_t(mut a, ks[t], vs[t], w, true, false)
-        kv_push_t(mut s, vs[t], ks[t], w, true, false)
+        kv_push_lay(mut a, ks[t], vs[t], w, true, 0)
+        kv_push_lay(mut s, vs[t], ks[t], w, true, 0)
     # The layout follows the layer's first block: a push asking for the usual one keeps it.
-    kv_push_all_t(mut b, ks[20..40], vs[20..40], w, true, false)
+    kv_push_all_lay(mut b, ks[20..40], vs[20..40], w, true, 0)
     for t in 40..53
         kv_push(mut b, ks[t], vs[t], w, true)
     assert_eq(s.len(), b.len())
     for i in 0..b.len()
-        assert(b[i].t)
+        assert(b[i].lay == KV_LAY_T)
         assert_eq(s[i].kh, b[i].kh)
         assert_eq(s[i].vh, b[i].vh)
     assert_eq(layer_bytes(a, w), layer_bytes(b, w))
@@ -447,6 +447,87 @@ pub fn bench_prefill(m Model, sizes List[int], reps int) List[str]
         va := [x.vh for x in a]
         kb := [x.vh for x in b]
         vb := [x.kh for x in b]
-        want := pf_att32_tile_o(qt, ka, va, 45, 0, 6, kvh, rep, nkv, hd, ao, false, false)
-        got := pf_att32_tile_o(qt, kb, vb, 45, 0, 6, kvh, rep, nkv, hd, ao, false, true)
+        want := pf_att32_tile_o(qt, ka, va, 45, 0, 6, kvh, rep, nkv, hd, ao, false, 0)
+        got := pf_att32_tile_o(qt, kb, vb, 45, 0, 6, kvh, rep, nkv, hd, ao, false, KV_LAY_T)
         assert_eq(want, got)
+
+## A layer whose keys are kept head by head (`KvBlock.lay`): the same file
+## bytes as position by position after pushes one by one, together, after a
+## cut and with the cut block still held elsewhere; the same block loaded from
+## the file; and the same bits from every attention: exact, single precision,
+## in chunks, with sinks, windows and ALiBi, by token and by tile.
+@test fn kv_by_head_matches()
+    hd := 32
+    nkv := 4
+    rep := 2
+    nh := nkv * rep
+    w := nkv * hd
+    ks := [[(0.017 * (t * w + j).to_float()).cos() * 3.0 for j in 0..w] for t in 0..331]
+    vs := [[(0.023 * (t * w + j).to_float()).sin() - 0.25 for j in 0..w] for t in 0..331]
+    mut a := List[ref KvBlock]()
+    mut b := List[ref KvBlock]()
+    mut n := 0
+    # One, some, a whole block, many blocks; then a cut into a block and on.
+    for p in [(3, true), (5, false), (8, true), (2, true), (14, false), (1, false), (40, false), (20, true)]
+        cnt, one := p
+        if one
+            for t in n..n + cnt
+                kv_push_lay(mut a, ks[t], vs[t], w, true, 0)
+                kv_push_lay(mut b, ks[t], vs[t], w, true, hd)
+        else
+            kv_push_all_lay(mut a, ks[n..n + cnt], vs[n..n + cnt], w, true, 0)
+            kv_push_all_lay(mut b, ks[n..n + cnt], vs[n..n + cnt], w, true, hd)
+        n += cnt
+        assert_eq(b.len(), (n + KV_BLOCK - 1) / KV_BLOCK)
+        assert_eq(f16_count(b[b.len() - 1], w), (n - 1) % KV_BLOCK + 1)
+        assert_eq(layer_bytes(a, w), layer_bytes(b, w))
+    held := b[b.len() - 1]
+    was := keys_by_pos(held, w)
+    a = a[0..6]
+    b = b[0..6]
+    a[5] = block_head(a[5], 7, w)
+    b[5] = block_head(b[5], 7, w)
+    n = 87
+    kv_push(mut a, ks[n], vs[n], w, true)
+    kv_push(mut b, ks[n], vs[n], w, true)
+    kv_push_all(mut a, ks[n + 1..331], vs[n + 1..331], w, true)
+    kv_push_all(mut b, ks[n + 1..331], vs[n + 1..331], w, true)
+    n = 331
+    assert_eq(keys_by_pos(held, w), was)
+    assert(b.all(|x| x.lay == hd and x.kh.len() == 2 * KV_BLOCK * w))
+    d := layer_bytes(b, w)
+    assert_eq(layer_bytes(a, w), d)
+    for j in 0..b.len()
+        p := j * KV_BLOCK
+        e := n.min(p + KV_BLOCK)
+        x := f16_block_at(d, 0, 2 * n * w, p, e, w, hd)
+        assert_eq(x.n, e - p)
+        assert_eq(keys_by_pos(x, w), keys_by_pos(b[j], w))
+        assert_eq(x.vh, b[j].vh)
+    # The indexer's selection of whole positions and of one head's columns.
+    sel := [i for i in 0..n if i % 3 != 1]
+    assert_eq(layer_bytes(kv_pick(a, sel, w), w), layer_bytes(kv_pick(b, sel, w), w))
+    assert_eq(layer_bytes(kv_pick_cols(a, sel, w, hd, hd), hd), layer_bytes(kv_pick_cols(b, sel, w, hd, hd), hd))
+    qt := [[(0.37 * (i + 13 * t).to_float()).sin() * 2.0 for i in 0..nh * hd] for t in 0..9]
+    pos := n - 9
+    for f32 in [false, true]
+        for kind in 0..5
+            mut ao := att_plain(hd)
+            ao.f32 = f32
+            if kind == 1
+                ao.sinks = [0.5 * h.to_float() for h in 0..nh]
+            elif kind == 2
+                ao.win = 100
+            elif kind == 3
+                ao.split = 256
+            elif kind == 4
+                ao.alibi = 8.0
+                ao.nh = nh
+            ao.from = att_from(ao, n)
+            if pf_att_ok(a, ao, rep, nh, nkv)
+                assert_eq(pf_att_flat(qt, a, pos, nh, nkv, hd, ao), pf_att_flat(qt, b, pos, nh, nkv, hd, ao))
+            for m in [1, 16, 47, n]
+                ao.from = att_from(ao, m)
+                for k in 0..nkv
+                    assert_eq(att_task(qt[0], a, m, k, nkv, nh, nkv, hd, ao), att_task(qt[0], b, m, k, nkv, nh, nkv, hd, ao))
+                assert_eq(head_out(qt[1], a, m, 3, rep, nkv, hd, ao), head_out(qt[1], b, m, 3, rep, nkv, hd, ao))

@@ -118,6 +118,10 @@ pub struct Config
     ## Llama 4's temperature: the queries of the layers that do not rotate
     ## are scaled by `l4_temp` of their position.
     pub attn_temp bool = false
+    ## Mistral 3's temperature (`m3_temp_at`): its scale, 0 for none, and the
+    ## positions of a step of it.
+    pub temp_scale float = 0.0
+    pub temp_floor int = 1
     ## The context the model was trained for, in positions (config.json
     ## `max_position_embeddings`, GGUF `{arch}.context_length`); 0 when the
     ## file does not say. `--gpu-ctx` may not pass it.
@@ -295,9 +299,12 @@ pub struct Model
     ## `kf16`, the default).
     pub kv8 int = 4
     ## New layers of a half-precision cache take `attend_f16_t`'s layout
-    ## (`KvBlock.t`, `kv_t_on`): `AIL_LLM_KV_T=1` with the single-precision
+    ## (`KV_LAY_T`, `kv_lay_on`): `AIL_LLM_KV_T=1` with the single-precision
     ## attention in every query (`kv_t_mode`).
     pub kv_t bool = false
+    ## New layers of a half-precision cache keep their keys head by head
+    ## (`KvBlock.lay`, `kv_lay_on`): on unless `AIL_LLM_KV_HEAD=0`.
+    pub kv_head bool = false
     ## The 8-bit activation mode is on (`set_act8`).
     pub act8 bool
     ## What passes of a few tokens cost on this machine, timed while drafting
@@ -444,13 +451,20 @@ pub struct KvBlock
     ## writer, `kv_push_all`, or a block `block_head` made).
     kl List[u8] = []
     vl List[u8] = []
-    ## A half-precision block in `attend_f16_t`'s layout (AIL type.bytes.99,
-    ## `Model.kv_t`): `kh` holds the values position by position and `vh` the
-    ## keys feature by feature (`KV_BLOCK` positions a feature), the kernel's
-    ## own layouts, so the attention transposes nothing. The writers are
-    ## those of the usual layout with keys and values swapped. Every block of
-    ## a layer has its first block's layout (`kv_lay_t`).
-    t bool = false
+    ## A half-precision block's layout. 0: as above. A head size `hd`: the
+    ## keys head by head, `KV_BLOCK` positions of `hd` numbers a head (zero
+    ## where there is no position yet), so a head's keys are read from one
+    ## run of memory instead of a stride of `w` numbers; `kh` has its full
+    ## size from the start and `n` counts the positions. `KV_LAY_T`:
+    ## `attend_f16_t`'s layout (AIL type.bytes.99, `Model.kv_t`): `kh` holds
+    ## the values position by position and `vh` the keys feature by feature
+    ## (`KV_BLOCK` positions a feature), the kernel's own layouts, so the
+    ## attention transposes nothing; its writers are those of layout 0 with
+    ## keys and values swapped. Every block of a layer has its first block's
+    ## layout (`kv_lay`).
+    lay int = 0
+    ## The positions held by a block whose keys are head by head.
+    n int = 0
 
 ## The KV cache of one generation: per layer, `pos` positions of `w = n_kv * hd`
 ## keys and values, in blocks of `KV_BLOCK` positions.
@@ -566,22 +580,89 @@ fn f16_block(kh bytes, vh bytes) ref KvBlock
         vs: b"",
     )
 
-## `f16_block` in `attend_f16_t`'s layout when `t` (`KvBlock.t`).
-fn f16_block_t(kh bytes, vh bytes, t bool) ref KvBlock
+## `KvBlock.lay` of a block in `attend_f16_t`'s layout.
+KV_LAY_T := -1
+
+## The fewest KV heads whose keys are kept head by head: with one or two the
+## stride is short and the attention takes the same time either way.
+KV_HEAD_MIN := 4
+
+## A block of `n` positions in layout `lay` (`KvBlock.lay`) from its bytes,
+## `kh` already in that layout.
+fn f16_block_lay(kh bytes, vh bytes, lay int, n int) ref KvBlock
     b := f16_block(kh, vh)
-    b.t = t
+    b.lay = lay
+    if lay > 0
+        b.n = n
     b
 
-## Whether a layer's blocks `bs` are in `attend_f16_t`'s layout: its first
-## block's, else `t` for a layer with none.
-fn kv_lay_t(bs List[ref KvBlock], t bool) bool
-    if bs.is_empty() then t else bs[0].t
+## Pushes the keys of positions `a..e` of `ks` (`w` numbers each, at most
+## `KV_BLOCK` positions) as a new block's `kh`: position by position, or head
+## by head with zeros past the last (`lay` a head size).
+fn push_keys(mut kh List[u8], ks List[List[float]], a int, e int, w int, lay int)
+    if lay <= 0
+        kh.reserve(2 * (e - a) * w)
+        # Rounded to halves 8 at a time (`push_f16s_le`, AIL type.bytes.27): one
+        # number at a time this was ~4% of a GPT-2 prompt.
+        for t in a..e
+            kh.push_f16s_le(ks[t])
+        return
+    kh.reserve(2 * KV_BLOCK * w)
+    for h in 0..w / lay
+        for t in a..e
+            kh.push_f16s_le(ks[t][h * lay..(h + 1) * lay])
+        for _z in 0..(KV_BLOCK - (e - a)) * lay
+            kh.push_u16_le(0)
 
-## Whether model `m` writes new layers of its cache in `attend_f16_t`'s layout:
-## `Model.kv_t` on a half-precision cache that stays on the CPU (no 8-bit
-## cache, no GPU layers or token).
-fn kv_t_on(m Model) bool
-    m.kv_t and m.kv_f16 and not m.kv_i8 and m.dlay == none and m.dtok == none
+## Pushes position `t`'s bytes of `kh` in block `b` (`w` numbers a position),
+## numbers `c0..c0 + cw`: whole heads where the keys are head by head.
+fn push_key_row(mut out List[u8], b ref KvBlock, t int, w int, c0 int, cw int)
+    if b.lay <= 0
+        o := 2 * (t * w + c0)
+        out.push_bytes(b.kh[o..o + 2 * cw])
+        return
+    hd := b.lay
+    assert(c0 % hd == 0 and cw % hd == 0)
+    for h in c0 / hd..(c0 + cw) / hd
+        o := 2 * hd * (h * KV_BLOCK + t)
+        out.push_bytes(b.kh[o..o + 2 * hd])
+
+## The `kh` of block `b` position by position, its held positions alone.
+fn keys_by_pos(b ref KvBlock, w int) bytes
+    if b.lay <= 0
+        return b.kh
+    mut out := List[u8]()
+    out.reserve(2 * KV_BLOCK * w)
+    for t in 0..b.n
+        push_key_row(mut out, b, t, w, 0, w)
+    bytes.from_list(out)
+
+## The positions held by a half-precision block of `w` numbers a position.
+fn f16_count(b ref KvBlock, w int) int
+    if b.lay > 0 then b.n else b.kh.len() / (2 * w)
+
+## Where KV head `kvh`'s keys start in a block's `kh` and the bytes from one
+## position to the next, in layout `lay` (not `KV_LAY_T`).
+fn key_at(lay int, kvh int, nkv int, hd int)(int, int)
+    if lay > 0
+        return (2 * kvh * KV_BLOCK * hd, 2 * hd)
+    (2 * kvh * hd, 2 * nkv * hd)
+
+## The layout of a layer's blocks `bs`: its first block's, else `lay` for a
+## layer with none.
+fn kv_lay(bs List[ref KvBlock], lay int) int
+    if bs.is_empty() then lay else bs[0].lay
+
+## The layout model `m` gives new layers of its cache, `nkv` heads of `hd`
+## numbers: on a half-precision cache that stays on the CPU (no 8-bit cache,
+## no GPU layers or token) `KV_LAY_T` with `Model.kv_t`, else the keys head by
+## head from `KV_HEAD_MIN` heads with `Model.kv_head`.
+fn kv_lay_on(m Model, nkv int, hd int) int
+    if not m.kv_f16 or m.kv_i8 or m.dlay != none or m.dtok != none
+        return 0
+    if m.kv_t
+        return KV_LAY_T
+    if m.kv_head and nkv >= KV_HEAD_MIN then hd else 0
 
 ## `Model.kv_t` from the environment: `AIL_LLM_KV_T=1` where every query of
 ## `m` takes the single-precision attention (`Config.att32`) on its kernel
@@ -591,12 +672,17 @@ pub fn kv_t_mode(m Model) bool
         return false
     m.cfg.alibi == 0.0 and not m.cfg.swa_chunked and m.layers.all(|l| l.sinks.is_empty())
 
+## `Model.kv_head` from the environment: `AIL_LLM_KV_HEAD=0` keeps the keys
+## position by position.
+pub fn kv_head_mode() bool
+    (env.get("AIL_LLM_KV_HEAD") else "") != "0"
+
 ## Bytes per feature in `vh`: `KV_BLOCK` half-precision numbers.
 VH_ROW := 2 * KV_BLOCK
 
 ## `kh` and `vh` with one more position (number `t` of its block) holding
 ## `k` and `v`. The block's lists `kl` and `vl` take the position in place
-## (`kl` grows by the keys, `vl` has the values' 2 bytes set at `t` in each
+## (`kl` grows by the keys, or has them set in each head's run, `vl` has the values' 2 bytes set at `t` in each
 ## feature's row), then each becomes the bytes once: the bytes, number for
 ## number, that rebuilding both from slices gave, with one copy of each
 ## instead of three and no allocation a feature.
@@ -609,7 +695,13 @@ fn f16_push(b ref KvBlock, k List[float], v List[float], t int)
         vl.push_bytes(b.vh)
         b.kl = kl
         b.vl = vl
-    b.kl.push_f16s_le(k)
+    if b.lay > 0
+        for h in 0..k.len() / b.lay
+            for j in 0..b.lay
+                b.kl.set_f16_le(2 * (b.lay * (h * KV_BLOCK + t) + j), k[h * b.lay + j])
+        b.n = t + 1
+    else
+        b.kl.push_f16s_le(k)
     for j in 0..v.len()
         b.vl.set_f16_le(j * VH_ROW + 2 * t, v[j])
     b.kh = bytes.from_list(b.kl)
@@ -622,36 +714,41 @@ fn f16_push(b ref KvBlock, k List[float], v List[float], t int)
 ## Appends one position's keys `k` and values `v` (`w` floats each) to a
 ## layer's blocks.
 fn kv_push(mut bs List[ref KvBlock], k List[float], v List[float], w int, f16 bool)
-    kv_push_t(mut bs, k, v, w, f16, false)
+    kv_push_lay(mut bs, k, v, w, f16, 0)
 
-## `kv_push` that starts an empty layer in `attend_f16_t`'s layout when `t`
-## (`kv_lay_t`): there the keys go where the values go, and the values where
-## the keys go.
-fn kv_push_t(mut bs List[ref KvBlock], k List[float], v List[float], w int, f16 bool, t bool)
-    if f16 and kv_lay_t(bs, t)
-        kv_push16(mut bs, v, k, w, true)
-        return
+## `kv_push` that starts an empty layer in layout `lay` (`kv_lay`). In
+## `KV_LAY_T` the keys go where the values go, and the values where the keys
+## go.
+fn kv_push_lay(mut bs List[ref KvBlock], k List[float], v List[float], w int, f16 bool, lay int)
     if f16
-        kv_push16(mut bs, k, v, w, false)
+        l := kv_lay(bs, lay)
+        if l == KV_LAY_T
+            kv_push16(mut bs, v, k, w, l)
+        else
+            kv_push16(mut bs, k, v, w, l)
         return
     kv_push64(mut bs, k, v, w)
 
-## `kv_push` of a half-precision layer, `t` its layout (new blocks take it).
-fn kv_push16(mut bs List[ref KvBlock], k List[float], v List[float], w int, t bool)
-    if bs.is_empty() or bs[bs.len() - 1].kh.len() == 2 * KV_BLOCK * w
+## `kv_push` of a half-precision layer, `lay` its layout (new blocks take it).
+fn kv_push16(mut bs List[ref KvBlock], k List[float], v List[float], w int, lay int)
+    if bs.is_empty() or f16_count(bs[bs.len() - 1], w) == KV_BLOCK
         mut z := List[u8]()
         for _i in 0..w * KV_BLOCK
             z.push_u16_le(0)
-        nb := f16_block_t(b"", bytes.from_list(z), t)
-        # The zeros are the new block's `vl` as they are, and `kl` has
-        # room for the whole block (`f16_push`).
-        nb.vl = z
+        z0 := bytes.from_list(z)
+        nb := f16_block_lay(if lay > 0 then z0 else b"", z0, lay, 0)
+        # The zeros are the new block's `vl` as they are (and its `kl`, keys
+        # head by head), and `kl` has room for the whole block (`f16_push`).
         mut kl := List[u8]()
-        kl.reserve(2 * KV_BLOCK * w)
+        if lay > 0
+            kl = z
+        else
+            kl.reserve(2 * KV_BLOCK * w)
+        nb.vl = z
         nb.kl = kl
         bs.push(nb)
     b := bs[bs.len() - 1]
-    f16_push(b, k, v, b.kh.len() / (2 * w))
+    f16_push(b, k, v, f16_count(b, w))
 
 ## `kv_push` of an exact (double) layer.
 fn kv_push64(mut bs List[ref KvBlock], k List[float], v List[float], w int)
@@ -680,76 +777,52 @@ fn kv_push_all(
     w int,
     f16 bool,
 )
-    kv_push_all_t(mut bs, ks, vs, w, f16, false)
+    kv_push_all_lay(mut bs, ks, vs, w, f16, 0)
 
-## `kv_push_all` that starts an empty layer in `attend_f16_t`'s layout when
-## `t` (`kv_push_t`).
-fn kv_push_all_t(
+## `kv_push_all` that starts an empty layer in layout `lay` (`kv_push_lay`).
+fn kv_push_all_lay(
     mut bs List[ref KvBlock],
     ks List[List[float]],
     vs List[List[float]],
     w int,
     f16 bool,
-    t bool,
+    lay int,
 )
     if not f16
         for i in 0..ks.len()
             kv_push64(mut bs, ks[i], vs[i], w)
         return
-    if kv_lay_t(bs, t)
-        kv_push_all16(mut bs, vs, ks, w, true)
+    l := kv_lay(bs, lay)
+    if l == KV_LAY_T
+        kv_push_all16(mut bs, vs, ks, w, l)
     else
-        kv_push_all16(mut bs, ks, vs, w, false)
+        kv_push_all16(mut bs, ks, vs, w, l)
 
-## `kv_push_all` of a half-precision layer, `lt` its layout (new blocks take it).
-fn kv_push_all16(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], w int, lt bool)
+## `kv_push_all` of a half-precision layer, `lay` its layout (new blocks take it).
+fn kv_push_all16(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], w int, lay int)
     mut i := 0
     # The open block filled first; the new blocks after it each built on a
     # task (`f16_new`: the bytes that filling a block of zeros gives).
-    if not bs.is_empty() and bs[bs.len() - 1].kh.len() < 2 * KV_BLOCK * w
+    if not bs.is_empty() and f16_count(bs[bs.len() - 1], w) < KV_BLOCK
         i = f16_fill(mut bs, ks, vs, w)
     if i < ks.len() and ks.len() - i > KV_BLOCK
         starts := [a for a in i..ks.len() if (a - i) % KV_BLOCK == 0]
-        nbs := [f16_new(ks, vs, a, (ks.len() - a).min(KV_BLOCK), w) par for a in starts]
-        for nb in nbs
-            kh, vh := nb
-            bs.push(f16_block_t(bytes.from_list(kh), bytes.from_list(vh), lt))
+        nbs := [f16_new(ks, vs, a, (ks.len() - a).min(KV_BLOCK), w, lay) par for a in starts]
+        for j in 0..nbs.len()
+            kh, vh := nbs[j]
+            bs.push(f16_block_lay(bytes.from_list(kh), bytes.from_list(vh), lay, (ks.len() - starts[j]).min(KV_BLOCK)))
         return
-    while i < ks.len()
-        if bs.is_empty() or bs[bs.len() - 1].kh.len() == 2 * KV_BLOCK * w
-            mut z := List[u8]()
-            for _z in 0..w * KV_BLOCK
-                z.push_u16_le(0)
-            bs.push(f16_block_t(b"", bytes.from_list(z), lt))
-        b := bs[bs.len() - 1]
-        t0 := b.kh.len() / (2 * w)
-        n := (KV_BLOCK - t0).min(ks.len() - i)
-        mut kh := List[u8]()
-        kh.push_bytes(b.kh)
-        for t in i..i + n
-            for x in ks[t]
-                kh.push_f16_le(x)
-        mut vh := List[u8]()
-        for j in 0..w
-            vh.push_bytes(b.vh[j * VH_ROW..j * VH_ROW + 2 * t0])
-            for t in i..i + n
-                vh.push_f16_le(vs[t][j])
-            vh.push_bytes(b.vh[j * VH_ROW + 2 * (t0 + n)..(j + 1) * VH_ROW])
-        b.kh = bytes.from_list(kh)
-        b.vh = bytes.from_list(vh)
-        b.kl = List[u8]()
-        b.vl = List[u8]()
-        i += n
+    if i < ks.len()
+        # At most one block more.
+        kh, vh := f16_new(ks, vs, i, ks.len() - i, w, lay)
+        bs.push(f16_block_lay(bytes.from_list(kh), bytes.from_list(vh), lay, ks.len() - i))
 
 ## Positions `a..a + n` of `ks` and `vs` as a new half-precision block's
 ## `kh` and `vh` (`n` at most `KV_BLOCK`; the rest of each feature's row
-## zero).
-fn f16_new(ks List[List[float]], vs List[List[float]], a int, n int, w int)(List[u8], List[u8])
+## zero), in layout `lay`.
+fn f16_new(ks List[List[float]], vs List[List[float]], a int, n int, w int, lay int)(List[u8], List[u8])
     mut kh := List[u8]()
-    kh.reserve(2 * n * w)
-    for t in a..a + n
-        for x in ks[t]
-            kh.push_f16_le(x)
+    push_keys(mut kh, ks, a, a + n, w, lay)
     mut vh := List[u8]()
     vh.reserve(w * VH_ROW)
     for j in 0..w
@@ -763,10 +836,10 @@ fn f16_new(ks List[List[float]], vs List[List[float]], a int, n int, w int)(List
 ## and `vs` it takes, their number returned.
 fn f16_fill(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], w int) int
     b := bs[bs.len() - 1]
-    t0 := b.kh.len() / (2 * w)
+    t0 := f16_count(b, w)
     n := (KV_BLOCK - t0).min(ks.len())
     mut kh := List[u8]()
-    kh.push_bytes(b.kh)
+    kh.push_bytes(keys_by_pos(b, w))
     for t in 0..n
         for x in ks[t]
             kh.push_f16_le(x)
@@ -776,7 +849,20 @@ fn f16_fill(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]]
         for t in 0..n
             vh.push_f16_le(vs[t][j])
         vh.push_bytes(b.vh[j * VH_ROW + 2 * (t0 + n)..(j + 1) * VH_ROW])
-    b.kh = bytes.from_list(kh)
+    if b.lay > 0
+        kp := bytes.from_list(kh)
+        mut kn := List[u8]()
+        kn.reserve(2 * KV_BLOCK * w)
+        for h in 0..w / b.lay
+            for t in 0..t0 + n
+                o := 2 * (t * w + h * b.lay)
+                kn.push_bytes(kp[o..o + 2 * b.lay])
+            for _z in 0..(KV_BLOCK - t0 - n) * b.lay
+                kn.push_u16_le(0)
+        b.kh = bytes.from_list(kn)
+        b.n = t0 + n
+    else
+        b.kh = bytes.from_list(kh)
     b.vh = bytes.from_list(vh)
     b.kl = List[u8]()
     b.vl = List[u8]()
@@ -787,7 +873,10 @@ fn f16_fill(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]]
 ## them the weight zero) and the next push writes over them.
 fn block_head(b ref KvBlock, n int, w int) ref KvBlock
     if b.vh.len() > 0
-        return f16_block_t(b.kh[0..2 * n * w], b.vh, b.t)
+        if b.lay > 0
+            # Keys head by head: later positions keep their numbers, as in `vh`.
+            return f16_block_lay(b.kh, b.vh, b.lay, n)
+        return f16_block_lay(b.kh[0..2 * n * w], b.vh, b.lay, n)
     if b.vi.len() > 0
         return i8_head(b, n, w)
     ref KvBlock(
@@ -901,6 +990,7 @@ fn qlin(
         tasks: 0,
         fmt: FMT_MLX,
         aux: [],
+        w8: bits == 8 and not accel and w8_on(),
     )
 
 ## `qlin`, with the Q8_0 copy of an 8-bit matrix's weights (q8.ail).
@@ -1219,6 +1309,7 @@ pub fn set_act8(mut m Model, on bool)
     m.cfg.att32_from = att32_from(on, m.cfg.hd)
     m.cfg.att_split = att32_split_env()
     m.kv_t = kv_t_mode(m)
+    m.kv_head = kv_head_mode()
     if m.kv_t
         # `attend_f16_t` has no chunked form (`att32_split`): one pass over the positions.
         m.cfg.att_split = 0
@@ -1416,8 +1507,8 @@ pub fn set_tasks(mut m Model, rows int)
 ## copy replaces the mapped file's matrices (14 groups: 1/7 more bytes than
 ## those matrices). A line on what was done.
 pub fn pad_groups(mut m Model) str
-    if not fused() or m.head.fmt != FMT_MLX or m.head.bits != 4 or m.head.accel
-        return "padded groups: not an MLX 4-bit model on the fused kernels"
+    if not fused() or m.head.fmt != FMT_MLX or not four(m.head) or m.head.accel
+        return "padded groups: not an MLX 4 or 8-bit model on the fused kernels"
     gpr := m.cfg.dim / m.cfg.group
     if gpr % 4 == 0 or m.cfg.dim % m.cfg.group != 0
         return "padded groups: none needed"
@@ -1462,8 +1553,8 @@ fn fit(x List[float], n int) List[float]
 fn pad_qlin(mut raw List[u8], d bytes, q QLin) QLin
     gpr := q.cols / q.group
     gp := (gpr + 3) / 4 * 4
-    rb := q.cols / 2
-    rbp := gp * q.group / 2
+    rb := q.cols * q.bits / 8
+    rbp := gp * q.group * q.bits / 8
     zw := bytes.from_list([0.to_u8() for _ in 0..rbp - rb])
     zs := bytes.from_list([0.to_u8() for _ in 0..2 * (gp - gpr)])
     mut o := q
@@ -1515,9 +1606,6 @@ pub fn shape_from_env(mut m Model)
     if t.starts_with("w") and t.len() > 1
         # `wN`: a run for each of N workers (`set_workers`).
         set_workers(mut m, (t.chars()[1..].join("").to_int() else 1).max(1))
-    elif t == "" and fused() and (env.get("AIL_LLM_HOLD") else "") == "1"
-        # The workers are held (`fit_hold`): one run each.
-        set_workers(mut m, task.threads())
     elif t == "w" or (t == "" and fused())
         set_tasks(mut m, -1)
     elif n := t.to_int()
@@ -1533,6 +1621,7 @@ pub fn shape_from_env(mut m Model)
     m.cfg.att32_from = att32_from(m.act8, m.cfg.hd)
     m.cfg.att_split = att32_split_env()
     m.kv_t = kv_t_mode(m)
+    m.kv_head = kv_head_mode()
     if m.kv_t
         # `attend_f16_t` has no chunked form (`att32_split`): one pass over the positions.
         m.cfg.att_split = 0
@@ -1568,20 +1657,28 @@ pub fn fit_threads(args List[str])
         task.set_threads(p)
 
 ## Keeps AIL's workers with this run's parallel regions (`task.hold`, AIL
-## conc.par.30), and gives each worker one run of a one-token product
-## (`shape_from_env`). A small model's token is about 50 regions of a few
-## microseconds each, and a held region needs no queue and no wake. Decode on
-## a 5900X (Windows, `--act 8`), 4, 8 and 12 threads: BLOOM 560M +6, +5, +5%,
-## GPT-2 +8, +5, +9%, one thread level. Off where some cores are slower
-## (`task.cores_slow`): a held region gives each thread a fixed share.
-## `AIL_LLM_HOLD=0` turns it off, `1` on everywhere. The same bits. Called on
-## the main thread before the model loads.
-pub fn fit_hold()
+## conc.par.30) while it decodes, and gives each worker one run of a one-token
+## product. A small model's token is about 50 regions of a few microseconds
+## each, and a held region needs no queue and no wake. Decode on a 5900X
+## (Windows, `--act 8`), 4, 8 and 12 threads: BLOOM 560M +6, +5, +5%, GPT-2
+## +8, +5, +9%, one thread level. Called once the prompt is read: its regions
+## are long, and a held region's fixed shares made them up to 10% slower where
+## another program takes a core (4 cloud cores). Off where some cores are
+## slower (`task.cores_slow`), for the same reason. `AIL_LLM_HOLD=0` turns it
+## off, `1` on everywhere. The same bits. On the main thread; `end_hold` ends it.
+pub fn hold_decode(mut m Model)
     h := env.get("AIL_LLM_HOLD") else ""
     if h == "0" or task.threads() < 2 or (h != "1" and task.cores_slow() > 0)
         return
-    env.set("AIL_LLM_HOLD", "1")
+    if (env.get("AIL_LLM_TASKS") else "") == "" and fused()
+        set_workers(mut m, task.threads())
+    env.set("AIL_LLM_HELD", "1")
     task.hold(true)
+
+## Gives the workers back to the pool's queue (`hold_decode`).
+pub fn end_hold()
+    env.set("AIL_LLM_HELD", "0")
+    task.hold(false)
 
 ## `--act llama` anywhere in `args`: every product rounds its inputs as
 ## llama.cpp's CPU products do (`llama_rounding`), by `AIL_LLM_ROUND=llama`.
@@ -1609,7 +1706,9 @@ fn mlp_fusable(m Model, l Layer) bool
             g,
             l.up,
             dn,
-        ].all(|q| q.fmt == FMT_MLX and q.bits == 4 and not q.accel and q.bias.len() == 0)
+        ].all(|q| q.fmt == FMT_MLX and four(q) and not q.accel and q.bias.len() == 0)
+        and mlx_alike(g, l.up)
+        and not (dn.w8 and (m.fuse_parts or dn.act16 > 0))
         and l.up.rows == g.rows
         and dn.cols == g.rows
         and g.rows % dn.group == 0
@@ -1951,6 +2050,7 @@ fn arch_tm(m Model, tm bool) bool
     (c.act == ACT_SILU or tm and (c.act == ACT_GELU_TANH or c.act == ACT_GELU_ERF))
         and (tm or c.n_rot == 0 or c.n_rot == c.hd)
         and (tm or c.rope_mscale == 1.0)
+        and (tm or c.temp_scale == 0.0)
         and (tm or c.residual_scale == 1.0)
         and (tm or c.logit_scale == 1.0)
         and m.layers.all(|ly| (tm or ly.rope) and (tm or not ly.ln1.is_empty() and not ly.ln2.is_empty()))
@@ -2124,13 +2224,13 @@ fn block_scores16(
     qb int,
     kc bytes,
     n int,
-    kvh int,
-    nkv int,
+    kb int,
+    step int,
     hd int,
     scale float,
 )
     for t in 0..n
-        b := 2 * (t * nkv + kvh) * hd
+        b := kb + t * step
         sc.push(q[qb..qb + hd].dot_f16_le(kc[b..b + 2 * hd]) * scale)
 
 ## Adds to `out` a half-precision block's values weighted by `wt[t0..t0 +
@@ -2160,10 +2260,11 @@ fn heads16(
     ao AttOpt,
 ) List[float]
     # A cache in `attend_f16_t`'s layout is read only by `heads32` (`kv_t_mode`).
-    assert(not bs[0].t)
+    assert(bs[0].lay != KV_LAY_T)
     kvh := h0 / rep
     scale := ao.scale
     nb := (n + KV_BLOCK - 1) / KV_BLOCK
+    kb, step := key_at(bs[0].lay, kvh, nkv, hd)
     w := nb * KV_BLOCK
     mut sc := List[float]()
     if cnt == 1
@@ -2175,8 +2276,8 @@ fn heads16(
                 h0 * hd,
                 1,
                 bs[j].kh,
-                2 * kvh * hd,
-                2 * nkv * hd,
+                kb,
+                step,
                 hd,
                 KV_BLOCK.min(n - j * KV_BLOCK),
                 scale,
@@ -2190,7 +2291,7 @@ fn heads16(
         for j in 0..nb
             nj := KV_BLOCK.min(n - j * KV_BLOCK)
             tmp.clear()
-            tmp.scores_f16(q, h0 * hd, cnt, bs[j].kh, 2 * kvh * hd, 2 * nkv * hd, hd, nj, scale)
+            tmp.scores_f16(q, h0 * hd, cnt, bs[j].kh, kb, step, hd, nj, scale)
             for r in 0..cnt
                 for t in 0..nj
                     sc[r * w + j * KV_BLOCK + t] = tmp[r * nj + t]
@@ -2284,12 +2385,12 @@ fn step_heads(rep int, nkv int, threads int) int
     best
 
 ## The positions from which one token's attention goes to the pool: 128, or
-## fewer where the workers are held (`fit_hold`), whose regions need no queue
+## fewer while the workers are held (`hold_decode`), whose regions need no queue
 ## and no wake. `AIL_LLM_ATT_PAR` sets it (timing).
 fn att_par_from() int
     if v := (env.get("AIL_LLM_ATT_PAR") else "").to_int()
         return v
-    if (env.get("AIL_LLM_HOLD") else "") == "1" then 24 else 128
+    if (env.get("AIL_LLM_HELD") else "") == "1" then 24 else 128
 
 ## The attention of query `q` (`nh` heads of `hd`) over positions `0..n` of a
 ## layer's cache, the heads' outputs in turn.
@@ -2344,7 +2445,7 @@ fn head_out(
     ao AttOpt,
 ) List[float]
     # A cache in `attend_f16_t`'s layout is read only by `heads32` (`kv_t_mode`).
-    assert(not bs[0].t)
+    assert(bs[0].lay != KV_LAY_T)
     if bs[0].vi.len() > 0
         return head_out8(q, bs, n, h, rep, nkv, hd, ao)
     kvh := h / rep
@@ -2354,6 +2455,7 @@ fn head_out(
     f16 := bs[0].vh.len() > 0
     mut sc := List[float]()
     if f16
+        kb, step := key_at(bs[0].lay, kvh, nkv, hd)
         for j in 0..nb
             block_scores16(
                 mut sc,
@@ -2361,8 +2463,8 @@ fn head_out(
                 qb,
                 bs[j].kh,
                 KV_BLOCK.min(n - j * KV_BLOCK),
-                kvh,
-                nkv,
+                kb,
+                step,
                 hd,
                 scale,
             )
@@ -3640,7 +3742,8 @@ fn swiglu_part(g List[float], u List[float], a int, b int, f32 bool) List[float]
 ## over MLX 4-bit weights (`one_pass_k`) with as many rows in each, and
 ## down's inputs whole groups of them.
 fn mlp_k_ok(l Layer, nt int) bool
-    one_pass_k([l.gate, l.up, l.down], nt)
+    one_pass_k([l.gate, l.up], nt)
+        and one_pass_k([l.down], nt)
         and l.gate.rows == l.up.rows
         and l.down.cols == l.gate.rows
         and l.gate.rows % l.down.group == 0
@@ -3683,7 +3786,7 @@ fn q_token(m Model, l Layer, q0 List[float], pos int, cs List[float], sn List[fl
 ## True where `q_token` (`queries`) or `k_token` of layer `l` gives its list
 ## back as it is: no norm `nw`, no rotation or reordering, no temperature.
 fn qk_idle(m Model, l Layer, nw List[float], queries bool) bool
-    nw.is_empty() and not l.rope and not m.cfg.rope_perm and not (queries and m.cfg.attn_temp)
+    nw.is_empty() and not l.rope and not m.cfg.rope_perm and not (queries and (m.cfg.attn_temp or m.cfg.temp_scale != 0.0))
 
 ## A token's keys normed and rotated, as `q_token` its queries.
 fn k_token(m Model, l Layer, k0 List[float], pos int, cs List[float], sn List[float]) List[float]

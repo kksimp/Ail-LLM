@@ -1,0 +1,146 @@
+use std.gpu
+use std.gpu.conv
+use std.proc
+
+## The pitch tracker on the GPU (`seedvc_pitch_gpu.ail`) against the CPU's, on a small random one, with a plain product in
+## place of std.gpu.conv's SIMD-group one, so that it is checked on any device. Passes with nothing run where there is no
+## GPU that takes std.gpu's MSL kernels.
+
+fn svpt_block(p str, ci int, co int) List[(str, List[int])]
+    mut all := [("{p}.conv.0.weight", [co, ci, 3, 3]), ("{p}.conv.3.weight", [co, co, 3, 3])]
+    for b in ["1", "4"]
+        all.extend([("{p}.conv.{b}.{t}", [co]) for t in [
+            "weight",
+            "bias",
+            "running_mean",
+            "running_var",
+        ]])
+    if ci != co
+        all.extend([("{p}.shortcut.weight", [co, ci, 1, 1]), ("{p}.shortcut.bias", [co])])
+    all
+
+## Two levels of 5 and 8 channels, two blocks each, and a middle of 12.
+fn svpt_shapes() List[(str, List[int])]
+    u := "pitch.unet"
+    mut all := [("{u}.encoder.bn.{t}", [1]) for t in [
+        "weight",
+        "bias",
+        "running_mean",
+        "running_var",
+    ]]
+    cs := [1, 5, 8, 12]
+    for l in 0..2
+        all.extend(svpt_block("{u}.encoder.layers.{l}.conv.0", cs[l], cs[l + 1]))
+        all.extend(svpt_block("{u}.encoder.layers.{l}.conv.1", cs[l + 1], cs[l + 1]))
+    all.extend(svpt_block("{u}.intermediate.layers.0.conv.0", 8, 12))
+    all.extend(svpt_block("{u}.intermediate.layers.1.conv.0", 12, 12))
+    for l in 0..2
+        p := "{u}.decoder.layers.{l}"
+        ci := cs[3 - l]
+        co := cs[2 - l]
+        all.push(("{p}.conv1.0.weight", [ci, co, 3, 3]))
+        all.extend([("{p}.conv1.1.{t}", [co]) for t in [
+            "weight",
+            "bias",
+            "running_mean",
+            "running_var",
+        ]])
+        all.extend(svpt_block("{p}.conv2.0", 2 * co, co))
+    all.extend([("pitch.cnn.weight", [3, 5, 3, 3]), ("pitch.cnn.bias", [3])])
+    hd := 16
+    for sfx in ["", "_reverse"]
+        g := "pitch.fc.0.gru"
+        all.extend([
+            ("{g}.weight_ih_l0{sfx}", [3 * hd, 3 * 128]),
+            ("{g}.weight_hh_l0{sfx}", [3 * hd, hd]),
+            ("{g}.bias_ih_l0{sfx}", [3 * hd]),
+            ("{g}.bias_hh_l0{sfx}", [3 * hd]),
+        ])
+    all.extend([("pitch.fc.1.weight", [40, 2 * hd]), ("pitch.fc.1.bias", [40])])
+    all
+
+## std.gpu.conv's 2-D product with the plain kernel `SVPT_MSL`.
+fn svpt_product(dev gpu.Device) conv.Conv2 ! Fail
+    wide := dev.pipeline("#define BM 32\n#define BN 64\n{SVPT_MSL}", "svpt_conv") else e
+        return Fail(msg: e.why)
+    narrow := dev.pipeline("#define BM 64\n#define BN 32\n{SVPT_MSL}", "svpt_conv") else e
+        return Fail(msg: e.why)
+    conv.Conv2(
+        tiles: [
+            conv.Tile2(p: narrow, bm: 64, bn: 32, threads: 128, upto: 32),
+            conv.Tile2(p: wide, bm: 32, bn: 64, threads: 128, upto: 2147483647),
+        ],
+        kind: conv.Kind2(f16: true),
+    )
+
+@needs(fs) @test fn sv_pitch_gpu_matches_the_cpu() !
+    if not svt_has_gpu()
+        return
+    file := "{fs.temp_dir()}/ail-llm-svpitch-{proc.pid()}.bin"
+    wt := svt_weights(file, svpt_shapes())?
+    dev := sv_gpu_dev()?
+    g := svp_open(dev, wt, svpt_product(dev)?)?
+    p := sv_pitch(wt)
+    # A length that needs padding, then a longer one and one that needs none.
+    for nf in [21, 50, 8]
+        mel := svt_nums(nf * 128, 37)
+        want := p.salience(mel, nf)
+        got := g.salience(wt, mel, nf)?
+        assert(got.len() == nf * 40 and want.len() == got.len())
+        _mx, snr := sv_compare(got, want)
+        assert(snr > 60.0, "{nf} frames: {snr} dB")
+    g.close()
+    fs.remove(file) else return
+
+SVPT_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void svpt_conv(device const half *w [[buffer(0)]], device const float *x [[buffer(1)]], device const float *bias [[buffer(2)]],
+        device const float *res [[buffer(3)]], device float *out [[buffer(4)]], constant int &h [[buffer(5)]], constant int &wd [[buffer(6)]],
+        constant int &ci [[buffer(7)]], constant int &xs [[buffer(8)]], constant int &xat [[buffer(9)]], constant int &co [[buffer(10)]],
+        constant int &kh [[buffer(11)]], constant int &kw [[buffer(12)]], constant int &sh [[buffer(13)]], constant int &sw [[buffer(14)]],
+        constant int &ph [[buffer(15)]], constant int &pw [[buffer(16)]], constant int &dh [[buffer(17)]], constant int &dw [[buffer(18)]],
+        constant int &oh [[buffer(19)]], constant int &ow [[buffer(20)]], constant int &os [[buffer(21)]], constant int &oat [[buffer(22)]],
+        constant int &wat [[buffer(23)]], constant int &flags [[buffer(24)]], constant int &slope [[buffer(25)]], constant int &scale [[buffer(26)]],
+        uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{
+        bool tr = (flags & 8) != 0;
+        // A transposed product's tokens are whole steps, each `sh * sw` outputs of every filter; its padding here is less than a step.
+        int ny = tr ? sh : 1;
+        int nx = tr ? sw : 1;
+        int nkx = tr ? (pw + ow - 1) / sw + 1 : ow;
+        int rows = co * ny * nx;
+        int nrt = (rows + BN - 1) / BN;
+        for (int e = int(tid); e < BM * BN; e += 128) \{
+            int t = (int(tg) / nrt) * BM + e / BN;
+            int r = (int(tg) % nrt) * BN + e % BN;
+            if (r >= rows) continue;
+            int o = r % co;
+            int ph2 = r / co;
+            int y = t / nkx * ny + ph2 / nx - (tr ? ph : 0);
+            int z = t % nkx * nx + ph2 % nx - (tr ? pw : 0);
+            if (y < 0 || y >= oh || z < 0 || z >= ow) continue;
+            float s = 0.0f;
+            for (int a = 0; a < kh; a++) \{
+                for (int b = 0; b < kw; b++) \{
+                    int iy = y * sh - ph + a * dh;
+                    int ix = z * sw - pw + b * dw;
+                    if (tr) \{
+                        int ty = y + ph - a;
+                        int tx = z + pw - b;
+                        if (ty < 0 || tx < 0 || ty % sh != 0 || tx % sw != 0) continue;
+                        iy = ty / sh;
+                        ix = tx / sw;
+                    }
+                    if (iy < 0 || iy >= h || ix < 0 || ix >= wd) continue;
+                    for (int c = 0; c < ci; c++)
+                        s += float(w[wat + ((o * kh + a) * kw + b) * ci + c]) * x[xat + (iy * wd + ix) * xs + c];
+                }
+            }
+            if ((flags & 1) != 0) s += bias[o];
+            if (s < 0.0f) s *= as_type<float>(slope);
+            int at = (y * ow + z) * os + oat + o;
+            if ((flags & 2) != 0) s = res[at] + as_type<float>(scale) * s;
+            out[at] = s;
+        }
+    }
+"""
