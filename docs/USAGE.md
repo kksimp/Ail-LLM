@@ -482,6 +482,11 @@ groups are chosen otherwise, is refused. Laguna's files (`laguna`) with a gate a
 `src/llm/mlx_laguna.ail`. Their full layers rotate with YaRN's own magnitude, as mlx-lm and llama.cpp
 have it, whatever `attention_factor` says.
 
+Nemotron-H's files (`nemotron_h`, dense and its mixtures) and Granite 4.0's (`granitemoehybrid`) are
+described in `src/llm/mlx_ssm.ail`. mlx-lm limits the step of Granite's Mamba layers to at least 0.001
+where the configuration gives no limit; Hugging Face, llama.cpp and this program do not, so its text
+may differ.
+
 Inkling 2's files (`inkling2`, `inkling2_loop`) run as llama.cpp's graphs of the same names do
 (`src/llm/mlx_inkling.ail`, `src/llm/inkling.ail`), from a directory of one file or several (no
 `ail-llm join` needed), in the three layouts they come in: mlx-vlm's, Hugging Face's names, and the
