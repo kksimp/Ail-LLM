@@ -25,6 +25,7 @@
 #   of the others), and 26 times 16 words for columns 128 to 255. Word `16 i
 #   + r` is word `i` of row `r`, whose bits are 64 pairs of 13: two of
 #   `ATX6_LEVELS`, a number under 45 * 45 or one of 23 more, and two signs.
+# - Type 155 (`ATX2H`): atx2h.ail.
 #
 # The experts run from the file as they are (`atx_rows`). The other matrices
 # become Q8_0 as the file loads, value for value.
@@ -33,10 +34,10 @@ FMT_ATX3 := 38
 FMT_ATX4 := 39
 FMT_ATX5 := 40
 
-ATX_TYPES := ["ATX3", "ATX4", "ATX5", "ATX3_W", "ATX4_W", "ATX6"]
+ATX_TYPES := ["ATX3", "ATX4", "ATX5", "ATX3_W", "ATX4_W", "ATX6", "ATX2H"]
 
 ## The GGUF numbers of the types, in their order.
-ATX_NUMS := [116, 117, 114, 129, 130, 131]
+ATX_NUMS := [116, 117, 114, 129, 130, 131, 155]
 
 ## The hash of the states of `k` bits a weight: `ATX_MUL[k - 3]`.
 ATX_MUL := [0x87d8d12d, 0xaa73876b, 0xaa73876b]
@@ -104,7 +105,12 @@ ATX6_EVEN := [
 
 ## The columns that one scale of type `dtype` is for.
 fn atx_run(dtype str) int
-    if dtype.ends_with("_W") then 512 else 128
+    if dtype.ends_with("_W") then 512 elif dtype == "ATX2H" then 256 else 128
+
+## What the scales of type `dtype` in the file are times, for the whole
+## numbers of `atx_ints`.
+fn atx_unit(dtype str) float
+    if dtype == "ATX2H" then 0.5 else 1.0
 
 ## The turned row `r` of the matrix of type `dtype` and `cols` columns at
 ## byte `at`: its numbers to `q`, and to `s` where the scale of each
@@ -112,6 +118,9 @@ fn atx_run(dtype str) int
 fn atx_ints(mut q List[int], mut s List[int], d bytes, dtype str, at int, cols int, r int)
     q.clear()
     s.clear()
+    if dtype == "ATX2H"
+        atx2h_ints(mut q, mut s, d, at, cols, r)
+        return
     i := r % 16
     rows := at + r / 16 * (16 * gguf_nbytes(dtype, cols))
     if dtype == "ATX6"
@@ -152,7 +161,7 @@ fn atx_row(mut w List[float], d bytes, dtype str, at int, cols int, r int)
     atx_ints(mut q, mut s, d, dtype, at, cols, r)
     run := atx_run(dtype)
     for t in 0..s.len()
-        x := d.f16_le(s[t])
+        x := d.f16_le(s[t]) * atx_unit(dtype)
         for j in run * t..run * t + run
             w.push(q[j].to_float() * x)
 
@@ -171,8 +180,7 @@ fn atx_part(d bytes, t TensorInfo, r0 int, r1 int) List[u8]
             atx_ints(mut q, mut s, d, t.dtype, t.off, cols, r)
             for g in 0..cols / 32
                 p := s[g * 32 / run]
-                out.push(d.u8(p).to_u8())
-                out.push(d.u8(p + 1).to_u8())
+                out.push_f16_le(d.f16_le(p) * atx_unit(t.dtype))
                 for j in 32 * g..32 * g + 32
                     out.push((q[j] & 255).to_u8())
         else
@@ -216,10 +224,10 @@ fn atx_prepare(g Gguf) Gguf ! Fail
     if v := g.meta.get("ait.format_version")
         if v.i != 2
             return Fail(msg: "ait.format_version {v.i}: only version 2 of the ATX types can be read")
-    for i in 0..ATX_NUMS.len() - 1
-        want := ATX_MUL[(if ATX_TYPES[i].starts_with("ATX3") then 0 else 1)]
+    for i in 0..ATX_NUMS.len()
+        want := if ATX_TYPES[i] == "ATX2H" then ATX2H_MUL else ATX_MUL[(if ATX_TYPES[i].starts_with("ATX3") then 0 else 1)]
         if v := g.meta.get("ait.multiplier.{ATX_NUMS[i]}")
-            if (v.i & 0xffffffff) != want
+            if ATX_TYPES[i] != "ATX6" and (v.i & 0xffffffff) != want
                 return Fail(msg: "ait.multiplier.{ATX_NUMS[i]}: codes made with the constant {v.i} can't be read")
     q8 := (env.get("AIL_LLM_ATX") else "") == "q8_0"
     mut out := g
@@ -230,7 +238,7 @@ fn atx_prepare(g Gguf) Gguf ! Fail
             or nv_rows(t) % 16 != 0
             or nv_cols(t) % 128 != 0
             or t.dtype.ends_with("_W") and nv_cols(t) % 512 != 0
-            or t.dtype == "ATX6" and nv_cols(t) % 256 != 0
+            or (t.dtype == "ATX6" or t.dtype == "ATX2H") and nv_cols(t) % 256 != 0
             return Fail(msg: "{n}: {t.dtype} does not fit {nv_rows(t)} rows of {nv_cols(t)}")
         kind := fold_kind(n)
         if n == "output.weight" or FOLD_MATS.contains(kind) or FOLD_EXPS.contains(kind)
@@ -410,9 +418,14 @@ fn atx_matvecs(d bytes, m QLin, xs List[List[float]]) List[List[float]]
     mut a := 0
     while a < xs.len()
         e := xs.len().min(a + ATX_TOKENS)
-        p := atx_pack(xs[a..e], m)
-        parts := [atx_rows(d, m, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
-        out.extend(tr_apart(parts, m, e - a, 0))
+        if m.fmt == FMT_ATX2H
+            p := atx2h_pack(xs[a..e], m)
+            parts := [atx2h_rows(d, m, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+            out.extend(tr_apart(parts, m, e - a, 0))
+        else
+            p := atx_pack(xs[a..e], m)
+            parts := [atx_rows(d, m, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+            out.extend(tr_apart(parts, m, e - a, 0))
         a = e
     out
 
@@ -422,7 +435,8 @@ fn atx_seq(d bytes, m QLin, xs List[List[float]], r0 int, r1 int) List[List[floa
     mut a := 0
     while a < xs.len()
         e := xs.len().min(a + ATX_TOKENS)
-        out.extend(tr_apart([atx_rows(d, m, atx_pack(xs[a..e], m), r0, r1)], m, e - a, r0))
+        ys := if m.fmt == FMT_ATX2H then atx2h_rows(d, m, atx2h_pack(xs[a..e], m), r0, r1) else atx_rows(d, m, atx_pack(xs[a..e], m), r0, r1)
+        out.extend(tr_apart([ys], m, e - a, r0))
         a = e
     out
 
@@ -477,19 +491,20 @@ fn atx_test_matrix(dtype str, rows int, cols int) bytes
     assert_eq(atx6_pair(2047), (127, 127))
 
 @test fn atx_products_match_the_rows()
-    for fmt in [FMT_ATX3, FMT_ATX4, FMT_ATX5]
-        d := atx_test_matrix(ATX_TYPES[fmt - FMT_ATX3], 48, 384)
-        mut m := test_glin(0, 48, 384, fmt, 0, 0)
+    for fmt in [FMT_ATX3, FMT_ATX4, FMT_ATX5, FMT_ATX2H]
+        cols := if fmt == FMT_ATX2H then 512 else 384
+        d := atx_test_matrix(if fmt == FMT_ATX2H then "ATX2H" else ATX_TYPES[fmt - FMT_ATX3], 48, cols)
+        mut m := test_glin(0, 48, cols, fmt, 0, 0)
         m.bias = [i.to_float() / 8.0 for i in 0..48]
         assert(tr_kernel(m))
-        xs := [[((j * 37 + n * 11) % 101 - 50).to_float() / 7.0 for j in 0..384] for n in 0..19]
+        xs := [[((j * 37 + n * 11) % 101 - 50).to_float() / 7.0 for j in 0..cols] for n in 0..19]
         ys := dq_matvecs(d, m, xs)
         for n in 0..19
             assert_eq(dq_rows(d, m, xs[n], 5, 37), ys[n][5..37])
             for r in 0..48
                 w := dq_row(d, m, r)
                 mut size := 0.0
-                for j in 0..384
+                for j in 0..cols
                     size += (w[j] * xs[n][j]).abs()
                 assert((ys[n][r] - xs[n].dot(w) - m.bias[r]).abs() <= 2e-5 * size)
         assert_eq(dq_matvec(d, m, xs[3]), ys[3])
