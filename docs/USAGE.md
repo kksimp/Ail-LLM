@@ -1557,12 +1557,17 @@ against the Q4_0 widening: `--act 8` 9.1-9.8 -> 20.3-20.6 and 6.1-6.2 -> 18.0-19
 -> 8.2-8.6 and 3.5-3.9 -> 6.1, peak memory 3.85 -> 2.48 GB; llama.cpp on the same box: pp64 36,
 tg48 20.5. `tools/check.sh` all match; the tokens equal llama.cpp's.
 
-PTQ1_0 matrices (28 bytes for 128 weights, a scale each) are rewritten as Q4_0, value for value
-(`ptq1_as_q4_0`), 72 bytes for the 28.
+PTQ1_0 matrices (28 bytes for 128 weights, a scale each) are rewritten value for value as TQ2_H,
+a form only for memory: 2-bit codes and the same scale, 34 bytes for the 28 (`src/llm/tq2h.ail`),
+so that a 27B file of 6 GB takes about 7. So are PQ2_0 ones (34 bytes, also a 2-bit code a weight),
+which only PrismML's fork of llama.cpp has (its Ternary Bonsai files). With `--act 8` they become
+Q4_0 instead (`ptq1_as_q4_0`, `bits_q4_0`), 72 bytes, whose kernels read a prompt about twice as
+fast, as long as the weights then fill no more than three quarters of the memory available
+(8 GiB where the system doesn't say). `AIL_LLM_PTQ=small` or `AIL_LLM_PTQ=q4_0` picks one of the
+two always; a run with weights on a GPU has Q4_0.
 
-The 1- and 2-bit types Q1_0 (18 bytes for 128 weights) and Q2_0 (18 bytes for 64) become Q4_0 the
-same way (`bits_q4_0`), 72 bytes for the 18 and 36 for the 18, and so does PQ2_0 (34 bytes for 128,
-72 as Q4_0), which only PrismML's fork of llama.cpp has (its Ternary Bonsai files). NVFP4 matrices (36 bytes for 64
+The 1- and 2-bit types Q1_0 (18 bytes for 128 weights) and Q2_0 (18 bytes for 64) become Q4_0,
+value for value (`bits_q4_0`), 72 bytes for the 18 and 36 for the 18. NVFP4 matrices (36 bytes for 64
 weights) become Q6_K, 210 bytes for the 144 of 256 weights, value for value, and F8_E4M3 ones
 F16 (`src/llm/smallfp.ail`). The `.scale` tensor beside either (one number, one an expert or one a
 row) is multiplied into each block's scale (or F8_E4M3's weights) as they are rewritten, rounded to
