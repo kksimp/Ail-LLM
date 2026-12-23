@@ -449,6 +449,10 @@ own, as mlx-vlm writes it (norms stored less 1, the n-gram table in equal shards
 (`mtp.*`) and the vision tower are not read; every weight must have 4 or 8 bits. Checked against
 mlx-vlm 0.8.6 on tiny random models only: no published file fits the machine it was checked on.
 
+Gemma 4's files (`gemma4`, `gemma4_unified`, `gemma4_text`), with or without experts, run as
+llama.cpp's `gemma4` does (`src/llm/mlx_gemma4.ail`); their vision and audio parts are not read.
+The table of per-layer embeddings (E2B, E4B) stays in the mapped file, a row read at a time.
+
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
 router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
 (`src/llm/wide8.ail`): a byte is a low and a high half, so the matrix is a 4-bit one of twice
