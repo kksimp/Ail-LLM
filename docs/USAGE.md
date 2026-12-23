@@ -1131,7 +1131,9 @@ always do (`mlp_k`, 128 rows of gate and of up a task). Where AIL's fused kernel
 (`bytes.rows_fused()`: every x86-64, AVX-VNNI or AVX2 (AIL #2370), ARM64 with `sdot`; `AIL_ROWS4=0` turns them
 off) `w` and the fused region are the default (`AIL_LLM_TASKS=0`, `AIL_LLM_FUSE=0` turn
 them off), else 128-row tasks and no fused region. `AIL_LLM_FUSE_PARTS=1` packs down's
-input in the region's tasks (measured level). A CPU run on a machine
+input in the region's tasks (measured level). A mixture's token
+keeps its experts' products in reused buffers (`AIL_LLM_MOE_STEP=0` makes lists of them, the
+same numbers). A CPU run on a machine
 whose cores are all alike keeps AIL's workers awake with its parallel loops
 (`task.hold`), with one run of rows a worker: BLOOM 560M and GPT-2 decode +2 to 6% from 4
 threads, six larger models level (5900X, Windows). `AIL_LLM_HOLD=0` turns it off, `AIL_LLM_HOLD=1` on where some
