@@ -500,8 +500,9 @@ folded at load, in `F32`, so one turned input serves the layer. In a file that f
 experts, only their inputs are turned and the rest of the file stays as it is. A draft block
 (`--helper mtp`) that is not folded takes its inputs plain.
 
-Tensor types past llama.cpp's own (142 and 144 to 149 are in popular Bonsai and Gyro files) belong
-to forks and are refused by number.
+PQ2_0 (GGUF type 142), in the Ternary Bonsai files made for PrismML's fork of llama.cpp
+(https://github.com/PrismML-Eng/llama.cpp, MIT), is read as well: Q2_0's 2-bit weights with one scale
+for 128 of them. Other tensor types past llama.cpp's own belong to forks and are refused by number.
 
 ## Runs (159)
 
