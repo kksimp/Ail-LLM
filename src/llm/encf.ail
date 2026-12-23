@@ -11,6 +11,9 @@
 ## few enough for a group's numbers to stay in a core's own cache.
 EF_GROUP := 128
 
+## See `ef_deal`.
+EF_FAIR := 190
+
 ## Tokens of a run of single-precision inputs (`half32_shared`'s chunk).
 EF_SINGLES := 64
 
@@ -20,6 +23,9 @@ EF_GC_MB := 32
 ## Rows a task takes at a time against every run of a group: they stay in the
 ## first cache.
 EF_TILE := 128
+
+## The same for the half formats, whose kernels take rows by three.
+EF_HTILE := 192
 
 ## A chunk's part of an `EfIn`.
 struct EfPart
@@ -98,14 +104,14 @@ fn ef_shared(qs List[QLin]) List[int]
 fn ef_pack(x List[float], n int, q QLin) EfPart
     c := q.cols
     mut runs := List[GRun]()
-    mut sg := List[List[f32]]()
     if ef_half(q)
-        mut a := 0
-        while a < n
-            e := n.min(a + EF_SINGLES)
-            sg.push([v.to_f32() for v in x[a * c..e * c]])
-            a = e
-        return EfPart(runs: runs, sg: sg, gb: ef_no_gb())
+        return EfPart(runs: runs, sg: [[x[i].to_f32() for i in 0..n * c]], gb: ef_no_gb())
+    runs = ef_runs(x, n, c, q)
+    EfPart(runs: runs, sg: [], gb: gblock_join(runs, n, c, q))
+
+## The `n` tokens of `x`, `c` numbers each, packed for `q` 16 a run.
+fn ef_runs(x List[float], n int, c int, q QLin) List[GRun]
+    mut runs := List[GRun]()
     mut a := 0
     while a < n
         e := n.min(a + 16)
@@ -117,7 +123,7 @@ fn ef_pack(x List[float], n int, q QLin) EfPart
             b = s.pack_i8_rows_block(x[a * c..e * c], agroup(q), gmid(q.fmt), e - a)
         runs.push(GRun(b: b, s: s))
         a = e
-    EfPart(runs: runs, sg: sg, gb: gblock_join(runs, n, c, q))
+    runs
 
 ## The activation `a` of `x` (`enc_act` without its tables), in vector lanes.
 fn ef_act(a int, x List[float]) List[float]
@@ -187,20 +193,33 @@ fn ef_rot(inv List[float], n int) EfRot
 fn ef_turn(m EncModel, l EncLayer, z List[float], w int, n int, t0 int, pos List[int], rt EfRot) List[float]
     qd := m.n_heads * m.hd
     kd := m.n_kv * m.hd
+    # A head's norm each, and one rotation for all heads.
+    own := l.qn.is_empty() or m.rms and l.qn.len() == m.hd and l.kn.len() == m.hd
     mut o := List[float]()
     o.reserve(z.len())
     for t in 0..n
         a := t * w
+        p := pos[t0 + t]
+        if own and 2 * l.inv.len() == m.hd
+            mut r := z[a..a + qd + kd]
+            if not l.qn.is_empty()
+                for h in 0..m.n_heads
+                    rms_in(mut r, h * m.hd, m.hd, l.qn, 0, m.eps)
+                for h in 0..m.n_kv
+                    rms_in(mut r, qd + h * m.hd, m.hd, l.kn, 0, m.eps)
+            r.rope(m.n_heads + m.n_kv, m.hd, rt.cs[p], rt.sn[p])
+            o.extend(r)
+            for i in a + qd + kd..a + w
+                o.push(z[i])
+            continue
         mut q := head_norm(m, z[a..a + qd], l.qn, l.qnb)
         mut k := head_norm(m, z[a + qd..a + qd + kd], l.kn, l.knb)
-        if not l.inv.is_empty()
-            p := pos[t0 + t]
-            if 2 * l.inv.len() == m.hd
-                q.rope(m.n_heads, m.hd, rt.cs[p], rt.sn[p])
-                k.rope(m.n_kv, m.hd, rt.cs[p], rt.sn[p])
-            else
-                q = rope_halves(q, m.n_heads, m.hd, l.inv, p)
-                k = rope_halves(k, m.n_kv, m.hd, l.inv, p)
+        if 2 * l.inv.len() == m.hd
+            q.rope(m.n_heads, m.hd, rt.cs[p], rt.sn[p])
+            k.rope(m.n_kv, m.hd, rt.cs[p], rt.sn[p])
+        elif not l.inv.is_empty()
+            q = rope_halves(q, m.n_heads, m.hd, l.inv, p)
+            k = rope_halves(k, m.n_kv, m.hd, l.inv, p)
         o.extend(q)
         o.extend(k)
         o.extend(z[a + qd + kd..a + w])
@@ -227,7 +246,8 @@ fn ef_block(c List[List[float]], ch int, w int, st int, len int, a int, n int, j
 
 ## Head `h` of a text's attention (`len` tokens from `st`): `hd` numbers a
 ## token. `c` holds q, k and v by chunks of `ch` tokens, `ks` the text's keys
-## and values in blocks of 16, `rs` the same back to front for a window.
+## and values in blocks of 16, `rs` the same back to front for a window;
+## `nh` heads of queries and `nk` of keys and values.
 fn ef_head(
     m EncModel,
     l EncLayer,
@@ -239,11 +259,13 @@ fn ef_head(
     h int,
     ks List[bytes],
     rs List[bytes],
+    nh int,
+    nk int,
 ) List[float]
     hd := m.hd
-    kvw := 2 * m.n_kv * hd
-    kb := 4 * (h / (m.n_heads / m.n_kv)) * hd
-    vb := kb + 4 * m.n_kv * hd
+    kvw := 2 * nk * hd
+    kb := 4 * (h / (nh / nk)) * hd
+    vb := kb + 4 * nk * hd
     mut q := List[float]()
     q.reserve(len * hd)
     for t in 0..len
@@ -323,13 +345,15 @@ struct EfBuf
     ys List[float]
     gs List[float]
     h List[float]
+    ## `h` as singles, for a half down.
+    hf List[f32]
     tile int
     ## More than 1 to split a product's rows over that many cores (a text too
     ## short for a block a core).
     th int
 
 fn ef_buf(tile int, th int) EfBuf
-    mut b := EfBuf(ys: [], gs: [], h: [], tile: tile, th: th)
+    mut b := EfBuf(ys: [], gs: [], h: [], hf: [], tile: tile, th: th)
     b.ys.reserve(tile * EF_SINGLES)
     b
 
@@ -339,24 +363,37 @@ fn ef_buf(tile int, th int) EfBuf
 struct EfOpt
     blk int
     tile int
+    ## Most tokens for `ef_own`.
+    own int
 
 fn ef_opt(m EncModel) EfOpt
-    blk := if ef_half(m.layers[0].up) then EF_SINGLES else 16
+    half := ef_half(m.layers[0].up)
+    blk := if half then EF_SINGLES else 16
     EfOpt(
         blk: (env.get("AIL_LLM_EF_BLK") else "").to_int() else blk,
-        tile: (env.get("AIL_LLM_EF_TILE") else "").to_int() else EF_TILE,
+        tile: (env.get("AIL_LLM_EF_TILE") else "").to_int() else if half then EF_HTILE else EF_TILE,
+        own: (env.get("AIL_LLM_EF_OWN") else "").to_int() else 1000,
     )
 
-## `q` times the `n` tokens packed in `pk`, plus its bias, into `y`
-## (`q.rows` a token); with `add` the numbers of `x` added.
-fn ef_prod(mut y List[float], mut u EfBuf, d bytes, q QLin, pk EfPart, n int, x List[float], add bool)
-    if u.th > 1
-        ef_split(mut y, u, d, [q], [pk], [0], n)
+## `q` times the `n` tokens packed in `pk`, plus its bias (`q.rows` a token);
+## with `add` the numbers of `x` added.
+fn ef_prod(mut u EfBuf, d bytes, q QLin, pk EfPart, n int, x List[float], add bool) List[float]
+    mut y := List[float]()
+    if u.th == 1 and ef_half(q) and pk.sg.len() == 1
+        # The half kernels leave the numbers in the order wanted.
+        y.reserve(n * q.rows)
+        _ := ef_run(mut y, d, q, pk, 0, 0, q.rows)
+        ef_row_bias(mut y, q.bias, 0, q.rows, n, true)
     else
-        ef_rows_to(mut y, q.rows, 0, mut u, d, q, pk, 0, q.rows)
+        y = [0.0 for _i in 0..n * q.rows]
+        if u.th > 1
+            ef_split(mut y, u, d, [q], [pk], [0], n)
+        else
+            ef_rows_to(mut y, q.rows, 0, mut u, d, q, pk, 0, q.rows)
     if add
         for i in 0..n * q.rows
             y[i] = y[i] + x[i]
+    y
 
 ## Rows `a..b` of `q` against the tokens of `pk`, plus their biases, into the
 ## columns from `at` of `y`, `w` a token.
@@ -380,7 +417,7 @@ fn ef_split(mut y List[float], u EfBuf, d bytes, qs List[QLin], pks List[EfPart]
     mut w := 0
     for q in qs
         w += q.rows
-    each := ef_each(w, u.th)
+    each := ef_each(w, u.th, qs[0])
     mut js := List[(int, int, int, int)]()
     mut off := 0
     for i, q in qs.enumerate()
@@ -390,16 +427,25 @@ fn ef_split(mut y List[float], u EfBuf, d bytes, qs List[QLin], pks List[EfPart]
             a += each
         off += q.rows
     tile := u.tile
-    parts := [ef_split_part(tile, d, qs[js[k].0], pks[at[js[k].0]], n, js[k].1, js[k].2) par for k in 0..js.len()]
+    # One run and tile: a task's numbers as the kernel leaves them.
+    flat := [each <= tile and ef_nruns(qs[i], pks[at[i]]) == 1 for i in 0..qs.len()]
+    parts := [ef_split_part(tile, d, qs[js[k].0], pks[at[js[k].0]], n, js[k].1, js[k].2, flat[js[k].0]) par for k in 0..js.len()]
     for k in 0..js.len()
-        ef_place(mut y, parts[k], true, w, 0, n, js[k].3, js[k].2 - js[k].1)
+        ef_place(mut y, parts[k], ef_half(qs[js[k].0]) or not flat[js[k].0], w, 0, n, js[k].3, js[k].2 - js[k].1)
 
-## Rows a task of `ef_split` takes of `w`: two tasks a core, so one that is
-## held up costs less.
-fn ef_each(w int, th int) int
-    ((w + 2 * th - 1) / (2 * th) + 15) / 16 * 16
+## Rows a task of `ef_split` takes of `w`: one task a core. (Two were 0 to 8%
+## slower on texts of 9 tokens.) The half kernels take rows by three.
+fn ef_each(w int, th int, q QLin) int
+    r := if ef_half(q) then 48 else 16
+    ((w + th - 1) / th + r - 1) / r * r
 
-fn ef_split_part(tile int, d bytes, q QLin, pk EfPart, n int, a int, b int) List[float]
+fn ef_split_part(tile int, d bytes, q QLin, pk EfPart, n int, a int, b int, flat bool) List[float]
+    if flat
+        mut ys := List[float]()
+        ys.reserve((b - a) * 16)
+        c := ef_run(mut ys, d, q, pk, 0, a, b)
+        ef_row_bias(mut ys, q.bias, a, b - a, c, ef_half(q))
+        return ys
     mut u := ef_buf(tile, 1)
     mut y := [0.0 for _i in 0..n * (b - a)]
     ef_rows_to(mut y, b - a, 0, mut u, d, q, pk, a, b)
@@ -437,31 +483,91 @@ fn ef_place(mut y List[float], ys List[float], half bool, w int, t0 int, c int, 
             for r in 0..nr
                 y[at + r] = ys[r * c + t]
 
-## The MLP's activations of the `n` tokens packed in `pk` (gate's, up's):
-## down's inputs, in `u.h`.
-fn ef_act_rows(mut u EfBuf, m EncModel, l EncLayer, pk List[EfPart], n int)
+## `ef_place` into `f` for `single`, else into `y`.
+fn ef_put(
+    mut y List[float],
+    mut f List[f32],
+    single bool,
+    ys List[float],
+    half bool,
+    w int,
+    t0 int,
+    c int,
+    a int,
+    nr int,
+)
+    if not single
+        ef_place(mut y, ys, half, w, t0, c, a, nr)
+        return
+    for t in 0..c
+        at := (t0 + t) * w + a
+        if half
+            p := t * nr
+            for r in 0..nr
+                f[at + r] = ys[p + r].to_f32()
+        else
+            for r in 0..nr
+                f[at + r] = ys[r * c + t].to_f32()
+
+## The MLP's activations of the `n` tokens packed in `pk` (gate's, up's),
+## packed for down.
+fn ef_act_rows(mut u EfBuf, m EncModel, l EncLayer, pk List[EfPart], n int) EfPart
     w := l.down.cols
-    if u.h.len() != n * w
+    if u.th > 1 and not ef_half(l.down)
+        return ef_act_split(m, l, pk, n, u.tile, u.th)
+    half := ef_half(l.down)
+    if half and u.hf.len() != n * w
+        u.hf = [0.0.to_f32() for _i in 0..n * w]
+    elif not half and u.h.len() != n * w
         u.h = [0.0 for _i in 0..n * w]
     if u.th == 1
-        ef_act_to(mut u.h, w, mut u.ys, mut u.gs, u.tile, m, l, pk, 0, w)
-        return
-    each := ef_each(w, u.th)
-    tile := u.tile
-    parts := [ef_act_part(tile, m, l, pk, n, k * each, w.min((k + 1) * each)) par for k in 0..(w + each - 1) / each]
-    for k in 0..parts.len()
-        ef_place(mut u.h, parts[k], true, w, 0, n, k * each, w.min((k + 1) * each) - k * each)
+        ef_act_to(mut u.h, mut u.hf, half, w, mut u.ys, mut u.gs, u.tile, m, l, pk, 0, w)
+    else
+        each := ef_each(w, u.th, l.up)
+        tile := u.tile
+        parts := [ef_act_part(tile, m, l, pk, n, k * each, w.min((k + 1) * each)) par for k in 0..(w + each - 1) / each]
+        for k in 0..parts.len()
+            ef_put(mut u.h, mut u.hf, half, parts[k], true, w, 0, n, k * each, w.min((k + 1) * each) - k * each)
+    if half
+        return EfPart(runs: [], sg: [u.hf], gb: ef_no_gb())
+    ef_pack(u.h, n, l.down)
 
 fn ef_act_part(tile int, m EncModel, l EncLayer, pk List[EfPart], n int, a int, b int) List[float]
     mut ys := List[float]()
     mut gs := List[float]()
     mut h := [0.0 for _i in 0..n * (b - a)]
-    ef_act_to(mut h, b - a, mut ys, mut gs, tile, m, l, pk, a, b)
+    mut hf := List[f32]()
+    ef_act_to(mut h, mut hf, false, b - a, mut ys, mut gs, tile, m, l, pk, a, b)
     h
 
-## Activations `a0..b0` into `h`, `w` a token.
+## `ef_act_rows` over `th` cores, each task's activations (whole groups of
+## down's inputs) packed where they are made. A packed run holds its groups
+## one after the other, so the tasks' bytes join end to end.
+fn ef_act_split(m EncModel, l EncLayer, pk List[EfPart], n int, tile int, th int) EfPart
+    w := l.down.cols
+    g := agroup(l.down).max(16)
+    each := (ef_each(w, th, l.up) + g - 1) / g * g
+    parts := [ef_act_runs(tile, m, l, pk, n, k * each, w.min((k + 1) * each)) par for k in 0..(w + each - 1) / each]
+    mut runs := List[GRun]()
+    for j in 0..parts[0].len()
+        mut b := List[u8]()
+        mut s := List[float]()
+        for p in parts
+            b.push_bytes(p[j].b)
+            s.extend(p[j].s[..p[j].s.len() / 2])
+        for p in parts
+            s.extend(p[j].s[p[j].s.len() / 2..])
+        runs.push(GRun(b: bytes.from_list(b), s: s))
+    EfPart(runs: runs, sg: [], gb: gblock_join(runs, n, w, l.down))
+
+fn ef_act_runs(tile int, m EncModel, l EncLayer, pk List[EfPart], n int, a int, b int) List[GRun]
+    ef_runs(ef_act_part(tile, m, l, pk, n, a, b), n, b - a, l.down)
+
+## Activations `a0..b0` into `h` (or `hf` for `single`), `w` a token.
 fn ef_act_to(
     mut h List[float],
+    mut hf List[f32],
+    single bool,
     w int,
     mut ys List[float],
     mut gs List[float],
@@ -494,9 +600,9 @@ fn ef_act_to(
                 else
                     _ := ef_run(mut gs, m.d, l.up, pk[0], j, a, b)
                     ef_row_bias(mut gs, l.up.bias, a, b - a, c, half)
-                ef_place(mut h, ef_glu(m.act, gs, ys), half, w, t, c, a - a0, b - a)
+                ef_put(mut h, mut hf, single, ef_glu(m.act, gs, ys), half, w, t, c, a - a0, b - a)
             else
-                ef_place(mut h, ef_act(m.act, ys), half, w, t, c, a - a0, b - a)
+                ef_put(mut h, mut hf, single, ef_act(m.act, ys), half, w, t, c, a - a0, b - a)
             t += c
         a = b
 
@@ -549,9 +655,9 @@ fn ef_norm_in(m EncModel, mut x List[float], w List[float], b List[float])
             for i in 0..dim
                 x[o + i] = (r[i] - mean) * k * w[i] + b[i]
 
-## The queries, keys and values (`ef_qkv`) of a block's inputs `x`, tokens
-## `t0..`.
-fn ef_blk_qkv(mut u EfBuf, m EncModel, l EncLayer, x List[float], t0 int, pos List[int], rt EfRot) List[float]
+## The queries, keys and values of a block's inputs `x`, tokens `t0..`; with
+## `turn` through their norms and the rotation (`ef_turn`).
+fn ef_blk_qkv(mut u EfBuf, m EncModel, l EncLayer, x List[float], t0 int, pos List[int], rt EfRot, turn bool) List[float]
     n := x.len() / m.dim
     pk := ef_att_in(m, l, x)
     qs := [l.q, l.k, l.v]
@@ -565,7 +671,7 @@ fn ef_blk_qkv(mut u EfBuf, m EncModel, l EncLayer, x List[float], t0 int, pos Li
         for i in 0..3
             ef_rows_to(mut y, w, off, mut u, m.d, qs[i], pk[at[i]], 0, qs[i].rows)
             off += qs[i].rows
-    if l.inv.is_empty() and l.qn.is_empty()
+    if not turn or l.inv.is_empty() and l.qn.is_empty()
         return y
     ef_turn(m, l, y, w, n, t0, pos, rt)
 
@@ -574,9 +680,8 @@ fn ef_blk_qkv(mut u EfBuf, m EncModel, l EncLayer, x List[float], t0 int, pos Li
 fn ef_blk_rest(mut u EfBuf, m EncModel, l EncLayer, x List[float], f List[float], last bool) List[float]
     n := x.len() / m.dim
     dim := m.dim
-    mut o := [0.0 for _i in 0..n * dim]
     post := m.style == ENC_POST
-    ef_prod(mut o, mut u, m.d, l.o, ef_pack(f, n, l.o), n, x, post)
+    mut o := ef_prod(mut u, m.d, l.o, ef_pack(f, n, l.o), n, x, post)
     if post
         ef_norm_in(m, mut o, l.na, l.nab)
         if not l.na2.is_empty()
@@ -588,9 +693,8 @@ fn ef_blk_rest(mut u EfBuf, m EncModel, l EncLayer, x List[float], f List[float]
         for i in 0..o.len()
             o[i] = o[i] + x[i]
     pk := if post then ef_ffn_in(m, l, o) else ef_ffn_in(m, l, ef_norm(m, o, l.nf, l.nfb))
-    ef_act_rows(mut u, m, l, pk, n)
-    mut y := [0.0 for _i in 0..n * dim]
-    ef_prod(mut y, mut u, m.d, l.down, ef_pack(u.h, n, l.down), n, o, post)
+    h := ef_act_rows(mut u, m, l, pk, n)
+    mut y := ef_prod(mut u, m.d, l.down, h, n, o, post)
     if post
         ef_norm_in(m, mut y, l.nf, l.nfb)
     else
@@ -612,6 +716,21 @@ fn ef_heads(hd int, nh int, hs List[List[float]], tx List[int], st List[int], t0
             for k in p..p + hd
                 f.push(hs[i * nh + h][k])
     f
+
+## Tokens a block for `nt` tokens over `th` cores, `most` at most and two
+## blocks a core or more: the size that leaves the core with the most blocks
+## the fewest tokens (502 tokens on 4 cores: 32, where 48 is an eighth more).
+fn ef_rb(nt int, th int, most int) int
+    mut best := 16
+    mut least := nt * th
+    mut rb := 16
+    while rb <= most.min(nt / (2 * th))
+        n := ((nt + rb - 1) / rb + th - 1) / th * rb
+        if n <= least
+            best = rb
+            least = n
+        rb += 16
+    best
 
 ## The texts' last hidden states, token after token (`dim` each), with `th`
 ## threads: 1 inside a task of the pool.
@@ -654,7 +773,7 @@ fn ef_group(m EncModel, texts List[List[int]], opt EfOpt, th int) List[float]
         rot_of.push(k)
     # Too few tokens for two blocks of 16 a core: one block, its rows split.
     few := th > 1 and nt < 32 * th
-    rb := if few then nt elif th == 1 then opt.blk else opt.blk.min(nt / (2 * th) / 16 * 16)
+    rb := if few then nt elif th == 1 then opt.blk else ef_rb(nt, th, opt.blk)
     nc := (nt + rb - 1) / rb
     nh := m.n_heads
     hd := m.hd
@@ -674,14 +793,15 @@ fn ef_group(m EncModel, texts List[List[int]], opt EfOpt, th int) List[float]
     for li in 0..nl
         l := m.layers[li]
         rt := rots[rot_of[li]]
+        own := few and nt <= opt.own and ef_own_ok(m, l)
         mut z := List[List[float]]()
         if ser
             for c in 0..nc
-                z.push(ef_blk_qkv(mut u, m, l, xs[c], c * rb, pos, rt))
+                z.push(ef_blk_qkv(mut u, m, l, xs[c], c * rb, pos, rt, not own))
         else
             z = [ef_task_qkv(tile, m, l, xs[c], c * rb, pos, rt) par for c in 0..nc]
         wide := l.swa and m.swa > 0
-        ks := if ser then [ef_block(z, rb, w, st[bt[b]], lens[bt[b]], qd, w - qd, bj[b], false) for b in 0..nb] else [
+        ks := if ser then [ef_block(z, rb, w, st[bt[b]], lens[bt[b]], qd, w - qd, bj[b], false) for b in 0..(if own then 0 else nb)] else [
             ef_block(z, rb, w, st[bt[b]], lens[bt[b]], qd, w - qd, bj[b], false) par
             for b in 0..nb
         ]
@@ -690,10 +810,14 @@ fn ef_group(m EncModel, texts List[List[int]], opt EfOpt, th int) List[float]
             rs = [ef_block(z, rb, w, st[bt[b]], lens[bt[b]], qd, w - qd, bj[b], true) for b in 0..nb]
         elif wide
             rs = [ef_block(z, rb, w, st[bt[b]], lens[bt[b]], qd, w - qd, bj[b], true) par for b in 0..nb]
-        hs := if satt then [ef_head_of(m, l, z, rb, w, st, lens, b0, ks, rs, a) for a in 0..na] else [
-            ef_head_of(m, l, z, rb, w, st, lens, b0, ks, rs, a) par
-            for a in 0..na
-        ]
+        mut hs := List[List[float]]()
+        if own
+            for o in [ef_own(m, l, z, w, st, lens, rt, a) par for a in 0..lens.len() * m.n_kv]
+                hs.extend(o)
+        elif satt
+            hs = [ef_head_of(m, l, z, rb, w, st, lens, b0, ks, rs, a) for a in 0..na]
+        else
+            hs = [ef_head_of(m, l, z, rb, w, st, lens, b0, ks, rs, a) par for a in 0..na]
         last := li + 1 == nl
         if ser
             for c in 0..nc
@@ -713,11 +837,60 @@ fn ef_group(m EncModel, texts List[List[int]], opt EfOpt, th int) List[float]
 
 fn ef_task_qkv(tile int, m EncModel, l EncLayer, x List[float], t0 int, pos List[int], rt EfRot) List[float]
     mut u := ef_buf(tile, 1)
-    ef_blk_qkv(mut u, m, l, x, t0, pos, rt)
+    ef_blk_qkv(mut u, m, l, x, t0, pos, rt, true)
 
 fn ef_task_rest(tile int, m EncModel, l EncLayer, x List[float], f List[float], last bool) List[float]
     mut u := ef_buf(tile, 1)
     ef_blk_rest(mut u, m, l, x, f, last)
+
+## Whether `ef_own` does the layer's attention: norms a head at a time, whole
+## rotations and no bias.
+fn ef_own_ok(m EncModel, l EncLayer) bool
+    if m.alibi > 0.0 or not l.rel.is_empty() or l.swa and m.swa > 0
+        return false
+    if not l.qn.is_empty() and (l.qn.len() != m.hd or l.kn.len() != m.hd)
+        return false
+    l.inv.is_empty() or 2 * l.inv.len() == m.hd
+
+## The attention of the heads that share keys and values `a % n_kv` in text
+## `a / n_kv`, from the products in `z` (one chunk): their norms, rotation
+## and blocks here too, so few tokens leave nothing of it to one core.
+fn ef_own(m EncModel, l EncLayer, z List[List[float]], w int, st List[int], lens List[int], rt EfRot, a int) List[List[float]]
+    i := a / m.n_kv
+    g := a % m.n_kv
+    n := lens[i]
+    hd := m.hd
+    nh := m.n_heads / m.n_kv
+    qd := nh * hd
+    mut c := List[float]()
+    c.reserve(n * (qd + 2 * hd))
+    for t in 0..n
+        o := (st[i] + t) * w
+        q0 := o + g * qd
+        k0 := o + (m.n_heads + g) * hd
+        v0 := k0 + m.n_kv * hd
+        mut r := List[float]()
+        r.reserve(qd + hd)
+        for x in q0..q0 + qd
+            r.push(z[0][x])
+        for x in k0..k0 + hd
+            r.push(z[0][x])
+        if not l.qn.is_empty()
+            mut e := List[float]()
+            e.reserve(qd + hd)
+            for h in 0..nh
+                e.extend(enc_norm(m, r[h * hd..(h + 1) * hd], l.qn, l.qnb))
+            e.extend(enc_norm(m, r[qd..qd + hd], l.kn, l.knb))
+            r = e
+        if not l.inv.is_empty()
+            r.rope(nh + 1, hd, rt.cs[t], rt.sn[t])
+        c.extend(r)
+        for x in v0..v0 + hd
+            c.push(z[0][x])
+    lw := qd + 2 * hd
+    cs := [c]
+    ks := [ef_block(cs, n, lw, 0, n, qd, 2 * hd, j, false) for j in 0..(n + 15) / 16]
+    [ef_head(m, l, cs, n, lw, 0, n, h, ks, [], nh, 1) for h in 0..nh]
 
 ## Head `a % n_heads` of text `a / n_heads` (`ef_head`).
 fn ef_head_of(
@@ -736,7 +909,7 @@ fn ef_head_of(
     i := a / m.n_heads
     n := lens[i]
     back := if rs.len() > 0 and n > m.swa / 2 + 1 then rs[b0[i]..b0[i + 1]] else []
-    ef_head(m, l, z, ch, w, st[i], n, a % m.n_heads, ks[b0[i]..b0[i + 1]], back)
+    ef_head(m, l, z, ch, w, st[i], n, a % m.n_heads, ks[b0[i]..b0[i + 1]], back, m.n_heads, m.n_kv)
 
 ## The inputs of tokens `t0..t1`.
 fn ef_in(m EncModel, ids List[int], pos List[int], t0 int, t1 int) List[float]
@@ -780,10 +953,8 @@ fn ef_pooled(m EncModel, x List[float], lens List[int], asked int) List[List[Lis
             flat.extend(v)
             n += 1
     for q in m.dense
-        mut y := [0.0 for _i in 0..n * q.rows]
         mut u := ef_buf(EF_TILE, 1)
-        ef_prod(mut y, mut u, m.d, q, ef_pack(flat, n, q), n, [], false)
-        flat = y
+        flat = ef_prod(mut u, m.d, q, ef_pack(flat, n, q), n, [], false)
     od := flat.len() / n
     mut k := 0
     for i in 0..out.len()
@@ -794,6 +965,27 @@ fn ef_pooled(m EncModel, x List[float], lens List[int], asked int) List[List[Lis
 
 fn ef_one(m EncModel, texts List[List[int]], pooling int, opt EfOpt, th int) List[List[List[float]]]
     ef_pooled(m, ef_group(m, texts, opt, th), [t.len() for t in texts], pooling)
+
+## Texts of `lens` tokens (longest first) dealt to `th` cores, each to the
+## one with the least so far; none when the fullest core would then work
+## `EF_FAIR` percent of an even share or more.
+fn ef_deal(lens List[int], th int, most int) List[List[int]]?
+    if lens.is_empty()
+        return none
+    mut out := [List[int]() for _k in 0..th]
+    mut sum := [0 for _k in 0..th]
+    for i, n in lens.enumerate()
+        mut k := 0
+        for c in 1..th
+            if sum[c] < sum[k]
+                k = c
+        out[k].push(i)
+        sum[k] += n
+    top := sum.max() else 0
+    fair := (env.get("AIL_LLM_EF_FAIR") else "").to_int() else EF_FAIR
+    if top * th * 100 > lens.sum() * fair
+        return none
+    out.filter(|s| not s.is_empty())
 
 ## Each text's vectors (one, or one a token for `POOL_NONE`) before the
 ## normalization, in the order of `texts`.
@@ -815,9 +1007,20 @@ pub fn ef_embed(m EncModel, texts List[List[int]], pooling int) List[List[List[f
         groups.push(cur)
     opt := ef_opt(m)
     # The groups a task each, but for the last few when they would leave
-    # cores idle: those one after the other over all the cores.
+    # cores idle: their texts are dealt out again, a share a core, or when
+    # no fair deal exists go one group after the other over all the cores.
+    mut whole := groups.len()
+    if th > 1 and whole < 4 * th
+        whole = whole / th * th
+        mut left := List[int]()
+        for g in groups[whole..]
+            left.extend(g)
+        if shares := ef_deal([texts[i].len() for i in left], th, most)
+            groups = groups[..whole]
+            for s in shares
+                groups.push([left[i] for i in s])
+            whole = groups.len()
     ng := groups.len()
-    whole := if th == 1 or ng >= 4 * th then ng else ng / th * th
     parts := [ef_one(m, [texts[i] for i in groups[g]], pooling, opt, 1) par for g in 0..whole]
     mut rest := List[List[List[List[float]]]]()
     for g in whole..ng
