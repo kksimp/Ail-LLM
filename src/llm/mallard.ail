@@ -1,0 +1,324 @@
+# Obit Mallard (`mallard`): Qwen 3.5 whose attention layers keep a compressed
+# cache and read a selection of it.
+#
+# A token's keys and values come from a latent `c` of its normed input
+# (`attn_kv_a_mqa`'s first rows): the values are `attn_v_b c`, the keys'
+# unrotated features `attn_k_b c`, their rotated ones the later rows of
+# `attn_kv_a_mqa`. The key norm divides by the RMS of another product,
+# `attn_k`. The model's own cache holds `c` and the rotated features in
+# 4 bits (ggml's Q4_1 blocks of 32) and makes the keys and values again when
+# they are read. Here they are rounded the same way once and the keys and
+# values kept, so the numbers are the same and the cache is Qwen 3.5's size.
+#
+# Past `attention.indexer.top_k` positions a token reads only the `top_k`
+# best by `sum_h relu(q_h . k)`: `q` its `indexer.attn_q_b` heads and `k`
+# the position's `indexer.attn_k`, both rotated as the attention's, `k` kept
+# in FP8 E4M3 (`Cache.conv`).
+#
+# Queries, output gate, delta nets and MLPs are Qwen 3.5's.
+
+## The architecture's name in a GGUF file.
+MALLARD := "mallard"
+
+## The largest E4M3 number.
+E4M3_MAX := 448.0
+
+pub struct MalLayer
+    ## `attn_k` (the RMS's product) and `attn_kv_a_mqa`.
+    ks QLin
+    kva QLin
+    ## `attn_k_b` as numbers (a group's `rank` rows of `nope`), and `attn_v_b`.
+    kb List[float]
+    vb QLin
+    rank int
+    ## The indexer's key and query matrices.
+    ik QLin
+    iq QLin
+
+pub struct Mal
+    ## Each attention layer's part; none on the delta nets.
+    layers List[MalLayer?]
+    ## The positions read, the indexer's heads, their width and how many of
+    ## its features turn.
+    top_k int
+    nih int
+    idim int
+    irot int
+
+fn is_mallard(m Model) bool
+    m.mal != none
+
+## Mallard's own parts of `arch`'s file.
+fn gload_mallard(d bytes, bf List[float], g Gguf, arch str, n_layers int, cfg Config) Mal ! Fail
+    ranks := meta_layers(d, g, "{arch}.attention.kv_lora_rank", n_layers, [])?
+    ix := "{arch}.attention.indexer"
+    idim := meta_int(g, "{ix}.key_length")?
+    irot := meta_int(g, "{ix}.rope_dimension_count")?
+    if irot != cfg.n_rot
+        return Fail(msg: "{ix}.rope_dimension_count: {irot}, expected the attention's {cfg.n_rot}")
+    nih := meta_int(g, "{ix}.head_count")?
+    nkv := cfg.n_kv
+    nope := cfg.hd - cfg.n_rot
+    mut ls := List[MalLayer?]()
+    for i in 0..n_layers
+        p := "blk.{i}"
+        if not g.tensors.contains("{p}.attn_kv_a_mqa.weight")
+            ls.push(none)
+            continue
+        r := if i < ranks.len() then ranks[i] else 0
+        kb := glin(d, g, "{p}.attn_k_b")?
+        l := MalLayer(
+            ks: glin(d, g, "{p}.attn_k")?,
+            kva: glin(d, g, "{p}.attn_kv_a_mqa")?,
+            kb: [dequant_row(d, kb, bf, j) for j in 0..kb.rows].flatten(),
+            vb: glin(d, g, "{p}.attn_v_b")?,
+            rank: r,
+            ik: glin(d, g, "{p}.indexer.attn_k")?,
+            iq: glin(d, g, "{p}.indexer.attn_q_b")?,
+        )
+        if r < 1
+            or r % 32 != 0
+            or l.kva.rows != r + nkv * cfg.n_rot
+            or l.kb.len() != nkv * r * nope
+            or l.vb.rows != nkv * cfg.hd
+            or l.vb.cols != r
+            or l.ks.rows != nkv * cfg.hd
+            or l.ik.rows != idim
+            or l.iq.rows != nih * idim
+            return Fail(msg: "{p}: compressed attention's shapes do not match {nkv} key heads of {cfg.hd} (rotating {cfg.n_rot}), a latent of {r} and an indexer of {nih} heads of {idim}")
+        ls.push(l)
+    Mal(layers: ls, top_k: meta_int(g, "{ix}.top_k")?, nih: nih, idim: idim, irot: irot)
+
+## `ml` with its products in the 8-bit mode or not, as `Model.set_act8`: one
+## pass takes them beside the layer's queries.
+fn mallard_set_act8(ml Mal, on bool) Mal
+    mut out := ml
+    for i in 0..ml.layers.len()
+        if e0 := ml.layers[i]
+            mut e := e0
+            e.ks = act8_of(e0.ks, on)
+            e.kva = act8_of(e0.kva, on)
+            e.vb = act8_of(e0.vb, on)
+            e.ik = act8_of(e0.ik, on)
+            e.iq = act8_of(e0.iq, on)
+            out.layers[i] = e
+    out
+
+## `x` as Q4_1 keeps it: each 32 numbers on 16 even steps from their least
+## to their largest, the step and the least in half precision.
+fn mal_q41(x List[float]) List[float]
+    mut out := List[float]()
+    out.reserve(x.len())
+    mut b := 0
+    while b < x.len()
+        mut lo := x[b]
+        mut hi := x[b]
+        for i in b..b + 32
+            lo = lo.min(x[i])
+            hi = hi.max(x[i])
+        d := if hi > lo then (hi - lo) / 15.0 else 1.0
+        h := f16_vals([d, lo], 0, 2)
+        for i in b..b + 32
+            out.push(mal_even((x[i] - lo) / d).max(0.0).min(15.0) * h[0] + h[1])
+        b += 32
+    out
+
+## `x` to the nearest whole number, halves to the even one.
+fn mal_even(x float) float
+    f := x.floor()
+    r := x - f
+    if r > 0.5 or (r == 0.5 and (f / 2.0).floor() * 2.0 != f) then f + 1.0 else f
+
+## `x` as FP8 E4M3 keeps it over a half-precision scale that takes the
+## largest to `E4M3_MAX`.
+fn mal_fp8(x List[float]) List[float]
+    mut mx := 0.0
+    for v in x
+        mx = mx.max(v.abs())
+    s0 := f16_vals([mx / E4M3_MAX], 0, 1)[0]
+    s := if s0 == 0.0 then 1.0 else s0
+    [mal_e4m3(v / s) * s for v in x]
+
+## The nearest E4M3 number to `v`: 3 bits after the leading one, down to
+## steps of 2^-9.
+fn mal_e4m3(v float) float
+    a := v.abs().min(E4M3_MAX)
+    mut step := 1.0 / 512.0
+    while a >= 16.0 * step
+        step = step * 2.0
+    q := (mal_even(a / step) * step).min(E4M3_MAX)
+    if v < 0.0 then -q else q
+
+## A token's keys (rotated) and latent from its products `sk` (`attn_k`)
+## and `kva`: the keys, then the latent as the cache keeps it.
+fn mal_keys(
+    m Model,
+    l Layer,
+    e MalLayer,
+    sk List[float],
+    kva List[float],
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[List[float]]
+    cfg := m.cfg
+    hd := cfg.hd
+    rot := cfg.n_rot
+    nope := hd - rot
+    c := mal_q41(kva[..e.rank])
+    # Each group's scale, one over the RMS of its product.
+    ss := [
+        1.0
+            / ([sk[h * hd + i] * sk[h * hd + i] for i in 0..hd].sum() / hd.to_float() + cfg.eps).sqrt()
+        for h in 0..cfg.n_kv
+    ]
+    mut k := [0.0 for _i in 0..cfg.n_kv * hd]
+    for h in 0..cfg.n_kv
+        for i in 0..rot
+            k[h * hd + i] = kva[e.rank + h * rot + i] * ss[h] * l.kn[i]
+    lc, ls := layer_rot(m, l, pos, cs, sn)
+    qk_ready(m, l, mut k, cfg.n_kv, [], [], lc, ls)
+    mut turned := List[float]()
+    for h in 0..cfg.n_kv
+        turned.extend(k[h * hd..h * hd + rot])
+    tq := mal_q41(turned)
+    for h in 0..cfg.n_kv
+        mut u := [0.0 for _i in 0..nope]
+        for j in 0..e.rank
+            mal_axpy(mut u, e.kb, (h * e.rank + j) * nope, c[j])
+        for i in 0..rot
+            k[h * hd + i] = tq[h * rot + i]
+        for i in 0..nope
+            k[h * hd + rot + i] = u[i] * ss[h] * l.kn[rot + i]
+    [k, c]
+
+## `u += w[at..] * a`.
+fn mal_axpy(mut u List[float], w List[float], at int, a float)
+    for i in 0..u.len()
+        u[i] = u[i] + w[at + i] * a
+
+## The indexer's `n` heads `v` turned as the attention's queries.
+fn mal_turn(m Model, e Mal, v0 List[float], n int, cs List[float], sn List[float]) List[float]
+    mut v := v0
+    rope_part(mut v, n, e.idim, e.irot, cs, sn)
+    v
+
+## The positions the token at `pos` reads: the `top_k` best of the rows
+## `rows` for the indexer's queries `q`, in order.
+fn mal_pick(e Mal, q List[float], rows List[float], pos int) List[int]
+    ones := [1.0 for _h in 0..e.nih]
+    sc := [dsa_score(q, ones, rows, j * e.idim, e.idim) par for j in 0..pos + 1]
+    top_of(sc, e.top_k)
+
+## The compressed attention of layer `li` for the tokens of a pass, normed
+## inputs `hs`: its output before the residual.
+fn mal_att(
+    m Model,
+    ml Mal,
+    e MalLayer,
+    l Layer,
+    hs List[List[float]],
+    mut caches List[Cache],
+    li int,
+    owner List[int],
+    at List[int],
+    cs List[List[float]],
+    sn List[List[float]],
+    mut ns List[int],
+) List[List[float]]
+    cfg := m.cfg
+    nt := hs.len()
+    w := cfg.n_kv * cfg.hd
+    p := matvecs_k_ns(m.d, [l.q, e.ks, e.kva, e.ik], m.bf, hs, mut ns)
+    gs := [qgate_half(p[0][j], cfg.n_heads, cfg.hd, 1) par for j in 0..nt]
+    qs := [
+        q_token(m, l, qgate_half(p[0][j], cfg.n_heads, cfg.hd, 0), at[j], cs[j], sn[j]) par
+        for j in 0..nt
+    ]
+    kc := [mal_keys(m, l, e, p[1][j], p[2][j], at[j], cs[j], sn[j]) par for j in 0..nt]
+    vs := matvecs_k_ns(m.d, [e.vb], m.bf, [x[1] for x in kc], mut ns)[0]
+    ks := [x[0] for x in kc]
+    iks := [mal_fp8(mal_turn(m, ml, p[3][j], 1, cs[j], sn[j])) par for j in 0..nt]
+    far := [j for j in 0..nt if at[j] >= ml.top_k]
+    iqs := if far.is_empty() then List[List[float]]() else matvecs_k_ns(
+        m.d,
+        [e.iq],
+        m.bf,
+        [hs[j] for j in far],
+        mut ns,
+    )[0]
+    mut atts := List[List[float]]()
+    mut fi := 0
+    mut j0 := 0
+    while j0 < nt
+        # One stream's tokens, which come one after the other.
+        mut j1 := j0 + 1
+        while j1 < nt and owner[j1] == owner[j0]
+            j1 += 1
+        s := owner[j0]
+        glue_kv_add(mut caches[s].kv[li], ks[j0..j1], vs[j0..j1], m)
+        for j in j0..j1
+            caches[s].conv[li].v.extend(iks[j])
+        near := [j for j in j0..j1 if at[j] < ml.top_k]
+        atts.extend(heads_k(m, l, qs, caches[s].kv[li], near, at[j0] - j0, false))
+        for j in j0 + near.len()..j1
+            q := mal_turn(m, ml, iqs[fi], ml.nih, cs[j], sn[j])
+            fi += 1
+            sel := mal_pick(ml, q, caches[s].conv[li].v, at[j])
+            atts.push(attention_ao(
+                qs[j],
+                kv_pick(caches[s].kv[li], sel, w),
+                sel.len(),
+                cfg.n_heads,
+                cfg.n_kv,
+                cfg.hd,
+                att_opt(cfg, l, sel.len()),
+            ))
+        j0 = j1
+    os := [apply_qgate(atts[j], gs[j]) par for j in 0..nt]
+    matvecs_k_ns(m.d, [l.o], m.bf, os, mut ns)[0]
+
+## `layer_fwd_multi` for a layer with compressed attention.
+fn mallard_multi(
+    m Model,
+    ml Mal,
+    e MalLayer,
+    xs List[List[float]],
+    mut caches List[Cache],
+    li int,
+    owner List[int],
+    at List[int],
+    cs List[List[float]],
+    sn List[List[float]],
+    mut ns List[int],
+) List[List[float]]
+    l := m.layers[li]
+    hs := pre_norms(m, xs, l.ln1, l.ln1b)
+    ys := mal_att(m, ml, e, l, hs, mut caches, li, owner, at, cs, sn, mut ns)
+    x2 := res_sums(xs, ys, m.cfg.dim)
+    h2 := pre_norms(m, x2, l.ln2, l.ln2b)
+    res_sums(x2, mlp_tokens(m, l, h2, x2, mut ns), m.cfg.dim)
+
+# ---- Tests ----
+
+## Sixteen even steps and halves to the even one, as the model's code rounds.
+@test fn latents_round_to_sixteen_steps()
+    x := [i.to_float() * 0.5 for i in 0..32]
+    y := mal_q41(x)
+    assert_eq(y[0], 0.0)
+    assert((y[31] - 15.5).abs() < 0.01)
+    for i in 0..32
+        assert((y[i] - x[i]).abs() <= 0.52)
+    assert_eq(
+        [mal_even(v) for v in [0.5, 1.5, 2.5, -0.5, 2.4, 2.6]],
+        [0.0, 2.0, 2.0, 0.0, 2.0, 3.0],
+    )
+
+@test fn index_keys_round_to_e4m3()
+    assert_eq(
+        [mal_e4m3(v) for v in [448.0, 500.0, 1.0, 1.0625, 1.1, -3.3]],
+        [448.0, 448.0, 1.0, 1.0, 1.125, -3.25],
+    )
+    # Below 2^-6 the steps stay 2^-9.
+    assert_eq(mal_e4m3(0.003), 1.0 / 512.0 * 2.0)
+    assert_eq(mal_e4m3(0.0009), 0.0)

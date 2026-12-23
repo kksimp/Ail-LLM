@@ -17,7 +17,7 @@ Against [mlx-lm](https://github.com/ml-explore/mlx-lm), MLX 4-bit files:
 | model | measure | ail-llm | mlx-lm |
 |---|---|---|---|
 | Qwen2.5-Coder-1.5B | decode | **96.0 to 96.8** | 83.0 |
-| Qwen2.5-Coder-1.5B | prompt | 409 to 489 | **621** |
+| Qwen2.5-Coder-1.5B | prompt | **737 to 738** | 679 to 695 |
 | Qwen2.5-Coder-7B | decode | **21.7 to 22.4** | 18.5 to 21.5 |
 | Qwen2.5-Coder-7B | prompt | 77 to 82 | **88 to 90** |
 
@@ -29,6 +29,13 @@ Against [llama.cpp](https://github.com/ggml-org/llama.cpp), Q4_K_M GGUF files:
 | Qwen2.5-Coder-1.5B | prompt | 316 to 460 | **701** |
 | Qwen2.5-Coder-7B | decode | 19.9 to 20.1 | 19.8 to 19.9 |
 | Qwen2.5-Coder-7B | prompt | 82 to 85 | 52 to 117 |
+
+On the CPU alone, the same Q4_K_M file, 4 threads:
+
+| model | measure | ail-llm | llama.cpp |
+|---|---|---|---|
+| Qwen2.5-Coder-1.5B | decode | 47.9 to 51.5 | 47.4 to 49.4 |
+| Qwen2.5-Coder-1.5B | prompt | **216 to 220** | 87 to 96 |
 
 Peak memory on the GPU:
 

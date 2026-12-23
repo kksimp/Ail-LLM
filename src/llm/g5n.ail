@@ -47,7 +47,8 @@
 # with `attention.latent_norm_rms_epsilon`) in streams whose mix is a chart
 # of doubly stochastic matrices, not a Sinkhorn (`G5.ra`, `g5_chart`): read
 # and write weights `sigmoid` and `magnitude * sigmoid`, and the MLPs and
-# experts SiTU (kimik3.ail).
+# experts SiTU (kimik3.ail). Raon-1 nano (`raon1nano`) is the same streams
+# with a plain SwiGLU and per-layer inputs (rnano.ail).
 #
 # A token runs alone in `g5_step`; a pass's tokens together in `g5_steps`,
 # the same numbers.
@@ -96,6 +97,11 @@ pub struct G5
     ra bool = false
     beta float = 1.0
     lbeta float = 0.0
+    ## ERNIE 5.5's stream norms add the epsilon to the root mean square, not
+    ## under the root (ernie5.ail).
+    eout bool = false
+    ## Raon-1 nano's per-layer inputs (rnano.ail), its MLP a plain SwiGLU.
+    nano RNano? = none
 
 ## The read of streams `xs` by map `mp`, `base`, `sc`: the weighted sum the
 ## sublayer reads, then each stream's write weight, then the mix
@@ -146,6 +152,16 @@ fn g5_parts(g5 G5, base List[float], sc List[float], mx List[float]) List[List[f
             mix = [sk[j / hc + (j % hc) * hc] for j in 0..hc * hc]
     [pre, post, mix]
 
+## The Helmert basis of `hc` streams, `hc` rows of `hc - 1` (`g5_chart`).
+fn g5_helmert(hc int) List[float]
+    [
+        (if i <= j then 1.0 elif i == j + 1 then -(j + 1).to_float() else 0.0) / ((j + 1) * (j + 2))
+            .to_float()
+            .sqrt()
+        for i in 0..hc
+        for j in 0..hc - 1
+    ]
+
 ## Raon-1's mix (`mix[dst + src * hc]`) from the `(hc - 1)^2` chart
 ## coordinates `z` (`Z[r][c]` at `r + c * (hc - 1)`) and the mix's step
 ## logit `eta`: `E = H Z H^T` with H the Helmert basis, `B = I / 2 +
@@ -153,13 +169,7 @@ fn g5_parts(g5 G5, base List[float], sc List[float], mx List[float]) List[List[f
 ## (B + E / rho - I)`; `mix[dst + src * hc]` is `C[src][dst]`.
 fn g5_chart(z List[float], hc int, eta float) List[float]
     nm := hc - 1
-    hm := [
-        (if i <= j then 1.0 elif i == j + 1 then -(j + 1).to_float() else 0.0) / ((j + 1) * (j + 2))
-            .to_float()
-            .sqrt()
-        for i in 0..hc
-        for j in 0..nm
-    ]
+    hm := g5_helmert(hc)
     # H Z (hc by nm), then (H Z) H^T.
     mut a := [0.0 for _x in 0..hc * nm]
     for i in 0..hc
@@ -295,6 +305,7 @@ fn g5_step(m Model, g5 G5, mut c Cache, tok int) List[float]
     sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
     e := embed_row(m, tok)
     mut xs := [e for _s in 0..g5.hc]
+    pli := if rn := g5.nano then rn_inputs1(m, rn, tok, e) else List[float]()
     # The positions the last indexer picked.
     mut sel := List[int]()
     for li in 0..cfg.n_layers
@@ -316,7 +327,7 @@ fn g5_step(m Model, g5 G5, mut c Cache, tok int) List[float]
         cur2, post2, mix2 := g5_pre(m, g5, gl.ffn, gl.fb, gl.fsc, xs)
         h2 := rms(cur2, l.ln2, eps)
         mut f := List[float]()
-        if g5.ra
+        if g5.ra and g5.nano == none
             f = g5_situ_mlp(m, g5, l, h2)
         elif l.moe == none and gl.lim > 0.0
             gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
@@ -324,6 +335,8 @@ fn g5_step(m Model, g5 G5, mut c Cache, tok int) List[float]
         else
             f = mlp_one(m, l, h2, h2)
         xs = g5_post(f, xs, post2, mix2)
+        if rn := g5.nano
+            xs = rn_add(m, rn, li, xs, pli)
     c.pos += 1
     g5_out(m, g5, xs)
 
@@ -332,7 +345,7 @@ fn g5_step(m Model, g5 G5, mut c Cache, tok int) List[float]
 fn g5_out(m Model, g5 G5, xs List[List[float]]) List[float]
     if hd := g5.head
         flat := xs.flatten()
-        mx := matvec(m.d, hd, m.bf, rms(flat, [1.0 for _i in 0..flat.len()], m.cfg.eps))
+        mx := matvec(m.d, hd, m.bf, if g5.eout then rms_eout(flat, m.cfg.eps) else rms(flat, [1.0 for _i in 0..flat.len()], m.cfg.eps))
         return g5_head_read(m, g5, xs, mx)
     g5_mean(m, g5, xs)
 
@@ -483,14 +496,15 @@ fn g5_pick_of(g5 G5, d Dsa, iq List[float], iw0 List[float], rows List[float], p
     out
 
 ## GLM-5.3-Flash's own parts, layer by layer, and its numbers.
-fn gload_g5(d bytes, g Gguf, arch str, n_layers int) G5 ! Fail
+fn gload_g5(d bytes, g Gguf, arch str, n_layers int, dim int) G5 ! Fail
     hc := meta_int(g, "{arch}.hyper_connection.count")?
     # Hy4's independent streams: no mix, no pools.
     ihc := arch == "hy_v4" or arch == "hy_v4_flash"
     # Xing 4.0's attention reads every position: no pools.
     xt := arch == "xing4_0"
     # Raon-1's attention reads every position, its streams mix by a chart.
-    ra := arch == "raon1"
+    nano := arch == "raon1nano"
+    ra := arch == "raon1" or nano
     kp := if ihc or xt or ra then 0 else meta_int(g, "{arch}.attention.indexer.kpool")?
     if not ihc and not xt and not ra and kp < 2
         return Fail(msg: "{arch}.attention.indexer.kpool: {kp}, expected 2 or more")
@@ -506,10 +520,10 @@ fn gload_g5(d bytes, g Gguf, arch str, n_layers int) G5 ! Fail
         ls.push(G5Layer(
             afn: glin(d, g, "{p}.hc_attn_fn")?,
             ab: gvec(d, g, "{p}.hc_attn_base.weight")?,
-            asc: gvec(d, g, "{p}.hc_attn_scale.weight")?,
+            asc: if nano then rn_scales(d, g, "{p}.hc_attn_chart.weight", hc)? else gvec(d, g, "{p}.hc_attn_scale.weight")?,
             ffn: glin(d, g, "{p}.hc_ffn_fn")?,
             fb: gvec(d, g, "{p}.hc_ffn_base.weight")?,
-            fsc: gvec(d, g, "{p}.hc_ffn_scale.weight")?,
+            fsc: if nano then rn_scales(d, g, "{p}.hc_ffn_chart.weight", hc)? else gvec(d, g, "{p}.hc_ffn_scale.weight")?,
             pg: if has_pg then glin(d, g, "{p}.indexer_compressor_gate")? else none,
             ape: if has_pg then gvec(d, g, "{p}.indexer_compressor_ape.weight")? else [],
             lim: meta_layer_float(d, g, "{arch}.swiglu_clamp_shexp", i)?,
@@ -532,6 +546,7 @@ fn gload_g5(d bytes, g Gguf, arch str, n_layers int) G5 ! Fail
         ra: ra,
         beta: meta_float(g, "{arch}.activation.situ_beta", 1.0),
         lbeta: meta_float(g, "{arch}.activation.situ_linear_beta", 0.0),
+        nano: if nano then gload_rnano(d, g, n_layers, dim)? else none,
     )
 
 ## `g5_pre` of each token's streams `xss[t]` in a pass: the maps' product
@@ -572,11 +587,21 @@ fn g5_mix_k(
 ## RMS-normed with no weight.
 fn g5_in(m Model, g5 G5, xs List[List[float]]) List[float]
     flat := xs.flatten()
+    if g5.eout
+        return rms_eout(flat, m.cfg.eps)
     rms(flat, [1.0 for _i in 0..flat.len()], if g5.ra then g5.heps else m.cfg.eps)
 
-## `rms` of a token's streams `xs` joined.
-fn rms_flat(xs List[List[float]], w List[float], eps float) List[float]
-    rms(xs.flatten(), w, eps)
+## `x` over its root mean square plus `eps` (`G5.eout`).
+fn rms_eout(x List[float], eps float) List[float]
+    mut ss := 0.0
+    for v in x
+        ss += v * v
+    k := 1.0 / ((ss / x.len().to_float()).sqrt() + eps)
+    [v * k for v in x]
+
+## `rms` of a token's streams `xs` joined, or `rms_eout` where `out`.
+fn rms_flat(xs List[List[float]], w List[float], eps float, out bool) List[float]
+    if out then rms_eout(xs.flatten(), eps) else rms(xs.flatten(), w, eps)
 
 ## `g5_out` of each token's streams in a pass: the output read's product
 ## once for all the tokens.
@@ -584,7 +609,8 @@ fn g5_out_k(m Model, g5 G5, xss List[List[List[float]]]) List[List[float]]
     hd := g5.head else return [g5_mean(m, g5, xss[ti]) par for ti in 0..xss.len()]
     nt := xss.len()
     ones := [1.0 for _i in 0..g5.hc * m.cfg.dim]
-    ins := [rms_flat(xss[ti], ones, m.cfg.eps) par for ti in 0..xss.len()]
+    out := g5.eout
+    ins := [rms_flat(xss[ti], ones, m.cfg.eps, out) par for ti in 0..xss.len()]
     mxs := matvecs_k(m.d, [hd], m.bf, ins)[0]
     [g5_head_read(m, g5, xss[t], mxs[t]) par for t in 0..nt]
 
@@ -605,9 +631,10 @@ fn g5_steps(m Model, g5 G5, mut c Cache, toks List[int]) List[List[float]]
     cs := [[((p0 + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
     sn := [[((p0 + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
     mut xss := List[List[List[float]]]()
+    es := [embed_row(m, toks[t]) for t in 0..nt]
     for t in 0..nt
-        e := embed_row(m, toks[t])
-        xss.push([e for _s in 0..g5.hc])
+        xss.push([es[t] for _s in 0..g5.hc])
+    plis := if rn := g5.nano then rn_inputs_k(m, rn, toks, es) else List[List[float]]()
     mut sels := [List[int]() for _t in 0..nt]
     mut no := List[int]()
     for li in 0..cfg.n_layers
@@ -636,7 +663,7 @@ fn g5_steps(m Model, g5 G5, mut c Cache, toks List[int]) List[List[float]]
         curs2, posts2, mixes2 := g5_pre_k(m, g5, gl.ffn, gl.fb, gl.fsc, xss)
         h2s := [rms(curs2[ti], l.ln2, eps) par for ti in 0..curs2.len()]
         mut fs := List[List[float]]()
-        if g5.ra
+        if g5.ra and g5.nano == none
             fs = [g5_situ_mlp(m, g5, l, h) for h in h2s]
         elif l.moe == none and gl.lim > 0.0
             gu := matvecs_k(m.d, [l.gate, l.up], m.bf, h2s)
@@ -645,6 +672,8 @@ fn g5_steps(m Model, g5 G5, mut c Cache, toks List[int]) List[List[float]]
         else
             fs = mlp_tokens(m, l, h2s, h2s, mut no)
         xss = [g5_post(fs[t], xss[t], posts2[t], mixes2[t]) par for t in 0..nt]
+        if rn := g5.nano
+            xss = rn_add_k(m, rn, li, xss, plis)
     c.pos += nt
     g5_out_k(m, g5, xss)
 
