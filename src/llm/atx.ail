@@ -25,7 +25,7 @@
 #   of the others), and 26 times 16 words for columns 128 to 255. Word `16 i
 #   + r` is word `i` of row `r`, whose bits are 64 pairs of 13: two of
 #   `ATX6_LEVELS`, a number under 45 * 45 or one of 23 more, and two signs.
-# - Type 155 (`ATX2H`): atx2h.ail.
+# - Type 155 (`ATX2H`): atx2h.ail. The types of Qwen 3.8 27B: atx_dense.ail.
 #
 # The experts run from the file as they are (`atx_rows`). The other matrices
 # become Q8_0 as the file loads, value for value.
@@ -34,10 +34,13 @@ FMT_ATX3 := 38
 FMT_ATX4 := 39
 FMT_ATX5 := 40
 
-ATX_TYPES := ["ATX3", "ATX4", "ATX5", "ATX3_W", "ATX4_W", "ATX6", "ATX2H"]
+FMT_ATX2H := 41
 
-## The GGUF numbers of the types, in their order.
-ATX_NUMS := [116, 117, 114, 129, 130, 131, 155]
+## The first of the two woven formats, which are the last.
+FMT_ATX3_1024 := 51
+
+## The types this file reads.
+ATX_TYPES := [f.0 for f in ATX_FORMS].concat(["ATX6"])
 
 ## The hash of the states of `k` bits a weight: `ATX_MUL[k - 3]`.
 ATX_MUL := [0x87d8d12d, 0xaa73876b, 0xaa73876b]
@@ -54,15 +57,12 @@ ATX6_LEVELS := [
 ATX6_MORE := [4, 11, 19, 27, 35, 43, 55, 62, 75, 88, 105]
 
 fn is_atx(fmt int) bool
-    fmt >= FMT_ATX3 and fmt <= FMT_ATX5
+    fmt >= FMT_ATX3 and fmt < FMT_ATX3 + ATX_FORMS.len()
 
-## The bits of a weight of format `fmt`.
-fn atx_bits(fmt int) int
-    fmt - FMT_ATX3 + 3
-
-## The bytes of 128 weights of a row of format `fmt`.
-fn atx_bytes(fmt int) int
-    2 + 16 * atx_bits(fmt)
+## The bytes of a row of `cols` weights of format `fmt`.
+fn atx_row_bytes(fmt int, cols int) int
+    f := ATX_FORMS[fmt - FMT_ATX3]
+    cols / f.3 * atx_run_bytes(f.2, f.3)
 
 ## The 16-bit states of row `r` in the group of words at `q`: the first in
 ## the low bits, each `k` bits above the last (the bits past the eighth's end
@@ -105,12 +105,12 @@ ATX6_EVEN := [
 
 ## The columns that one scale of type `dtype` is for.
 fn atx_run(dtype str) int
-    if dtype.ends_with("_W") then 512 elif dtype == "ATX2H" then 256 else 128
+    if dtype == "ATX6" then 128 else ATX_FORMS[atx_form(dtype)].3
 
 ## What the scales of type `dtype` in the file are times, for the whole
 ## numbers of `atx_ints`.
 fn atx_unit(dtype str) float
-    if dtype == "ATX2H" then 0.5 else 1.0
+    if dtype == "ATX2H" then 0.5 elif atx_woven(dtype) then 1.0 / 64.0 else 1.0
 
 ## The turned row `r` of the matrix of type `dtype` and `cols` columns at
 ## byte `at`: its numbers to `q`, and to `s` where the scale of each
@@ -120,6 +120,14 @@ fn atx_ints(mut q List[int], mut s List[int], d bytes, dtype str, at int, cols i
     s.clear()
     if dtype == "ATX2H"
         atx2h_ints(mut q, mut s, d, at, cols, r)
+        return
+    if atx_woven(dtype)
+        k := ATX_FORMS[atx_form(dtype)].2 / 4
+        for b in 0..cols / 1024
+            p, o := atx_block(at, cols, k, b, r)
+            s.push(o)
+            atx_woven_ints(mut q, d, p, k, r % 32)
+            atx_woven_ints(mut q, d, p + 2048 * k + 64, k, r % 32)
         return
     i := r % 16
     rows := at + r / 16 * (16 * gguf_nbytes(dtype, cols))
@@ -144,12 +152,16 @@ fn atx_ints(mut q List[int], mut s List[int], d bytes, dtype str, at int, cols i
                     q.push(even[x])
                     q.push(odd[x])
         return
-    k := if dtype.starts_with("ATX3") then 3 elif dtype == "ATX5" then 5 else 4
+    k4 := ATX_FORMS[atx_form(dtype)].2
     run := atx_run(dtype)
     for t in 0..cols / run
-        o := rows + t * (32 + 2 * run * k)
+        o := rows + t * (16 * atx_run_bytes(k4, run))
         s.push(o + 2 * i)
         for g in 0..run / 8
+            if k4 < 12
+                atx_eight(mut q, d, o + 32 + 4 * k4 * g, k4, i)
+                continue
+            k := k4 / 4
             v := atx_window(d, o + 32 + 16 * k * g, k, i)
             for j in 0..8
                 q.push(atx_value(v >> (k * j), k))
@@ -198,17 +210,30 @@ fn atx_fold(cols int) Folded
     signs := [if text.u8(i % block) == 43 then 1.0 else -1.0 for i in 0..cols]
     Folded(block: block, widths: [cols], signs: [signs], head: false, embed: false)
 
-## The turn of whole layers with the turned matrices `names`.
+## The turn of whole layers with the turned matrices `names`. It has the signs
+## of every width of `g`'s layers: a matrix that is not an ATX one is turned at
+## load too, and its input has to be turned with the same signs.
 fn atx_turn(names List[str], g Gguf) Folded ! Fail
+    exps := fold_exps_only(names)
     mut f := atx_fold(256)
     for n in names
-        cols := nv_cols(g.tensors[n])
-        if cols % 256 != 0 and not fold_exps_only(names)
+        t := need(g.tensors, n)?
+        if t.shape.is_empty()
+            return Fail(msg: "{n}: a turned matrix of no dimensions")
+        cols := nv_cols(t)
+        if cols % 256 != 0 and not exps
             return Fail(msg: "{n}: ATX layers of {cols} columns are not supported yet")
-        if not f.widths.contains(cols)
-            f.widths.push(cols)
-            f.signs.push(atx_fold(cols).signs[0])
+        atx_width(mut f, cols)
+    if not exps
+        for n in g.names
+            if FOLD_MATS.contains(fold_kind(n)) and g.tensors[n].shape.len() == 2
+                atx_width(mut f, nv_cols(g.tensors[n]))
     f
+
+fn atx_width(mut f Folded, cols int)
+    if not f.widths.contains(cols)
+        f.widths.push(cols)
+        f.signs.push(atx_fold(cols).signs[0])
 
 ## The metadata name under which `atx_prepare` leaves the names of the turned
 ## matrices.
@@ -224,26 +249,30 @@ fn atx_prepare(g Gguf) Gguf ! Fail
     if v := g.meta.get("ait.format_version")
         if v.i != 2
             return Fail(msg: "ait.format_version {v.i}: only version 2 of the ATX types can be read")
-    for i in 0..ATX_NUMS.len()
-        want := if ATX_TYPES[i] == "ATX2H" then ATX2H_MUL else ATX_MUL[(if ATX_TYPES[i].starts_with("ATX3") then 0 else 1)]
-        if v := g.meta.get("ait.multiplier.{ATX_NUMS[i]}")
-            if ATX_TYPES[i] != "ATX6" and (v.i & 0xffffffff) != want
-                return Fail(msg: "ait.multiplier.{ATX_NUMS[i]}: codes made with the constant {v.i} can't be read")
-    q8 := (env.get("AIL_LLM_ATX") else "") == "q8_0"
+    for f in ATX_FORMS
+        if v := g.meta.get("ait.multiplier.{f.1}")
+            if (v.i & 0xffffffff) != atx_mul(f.2)
+                return Fail(msg: "ait.multiplier.{f.1}: codes made with the constant {v.i} can't be read")
+    how := env.get("AIL_LLM_ATX") else ""
+    q8 := how == "q8_0"
+    # Whole layers run from the file too where Q8_0 would take over 4 GiB.
+    mut big := 0
+    for n in names
+        if g.tensors[n].shape.len() == 2
+            big += gguf_nbytes("Q8_0", nv_rows(g.tensors[n]) * nv_cols(g.tensors[n]))
+    stay := how == "file" or not q8 and big > (4 << 30)
     mut out := g
     mut turned := List[str]()
     for n in names
         mut t := g.tensors[n]
         if t.shape.len() < 2
-            or nv_rows(t) % 16 != 0
-            or nv_cols(t) % 128 != 0
-            or t.dtype.ends_with("_W") and nv_cols(t) % 512 != 0
-            or (t.dtype == "ATX6" or t.dtype == "ATX2H") and nv_cols(t) % 256 != 0
+            or nv_rows(t) % (if atx_woven(t.dtype) then 32 else 16) != 0
+            or nv_cols(t) % (if t.dtype == "ATX6" then 256 else atx_run(t.dtype)) != 0
             return Fail(msg: "{n}: {t.dtype} does not fit {nv_rows(t)} rows of {nv_cols(t)}")
         kind := fold_kind(n)
         if n == "output.weight" or FOLD_MATS.contains(kind) or FOLD_EXPS.contains(kind)
             turned.push(n)
-            if q8 or gguf_fmt(t.dtype) < 0 or t.shape.len() == 2
+            if q8 or gguf_fmt(t.dtype) < 0 or t.shape.len() == 2 and not stay
                 t.wide = "Q8_0"
         else
             t.wide = "F32"
@@ -282,8 +311,16 @@ fn atx_pack(xs List[List[float]], m QLin) AtxX
         x := llama_in(x0, m)
         for g in 0..m.cols / 128
             mut big := 0.0
+            mut bad := 0.0
             for j in 128 * g..128 * g + 128
                 big = big.max(x[j].abs())
+                bad += x[j] * 0.0
+            if bad != 0.0
+                # Broken weights: no numbers in, none out.
+                for _ in 0..64
+                    p.push(0)
+                s.push(bad)
+                continue
             k := if big > 0.0 then ATX_MAX.to_float() / big else 0.0
             for j in 0..64
                 a := (x[128 * g + 2 * j] * k).round().to_int()
@@ -385,20 +422,28 @@ fn atx_sums(mut out List[u8], w List[u8], at int, px List[int], a int)
 ## (`(r - r0) * n + t`), with no bias. The tiles are read whole.
 fn atx_rows(d bytes, m QLin, p AtxX, r0 int, r1 int) List[float]
     n := p.n
-    k := atx_bits(m.fmt)
-    tb := 16 * atx_bytes(m.fmt)
+    f := ATX_FORMS[m.fmt - FMT_ATX3]
+    k4 := f.2
+    each := f.3 / 128
+    tb := 16 * atx_run_bytes(k4, f.3)
     tiles := m.cols / 128
+    low := k4 < 12
+    moves := if low then atx_all_moves(k4) else []
     px := p.p
     sc := p.s
-    order := ATX_ROWS
+    order := if low then ATX_LOW_ROWS else ATX_ROWS
     mut ys := [0.0 for _ in 0..(r1 - r0) * n]
     mut w := [0.to_u8() for _ in 0..4096]
-    mut u := [0.to_u8() for _ in 0..128]
+    mut u := [0.to_u8() for _ in 0..1312]
     mut sums := [0.to_u8() for _ in 0..64]
     for i in r0 / 16..(r1 + 15) / 16
         for b in 0..tiles
-            q := m.woff + (i * tiles + b) * tb
-            atx_tile(mut w, mut u, d, q + 32, k)
+            q := m.woff + (i * (tiles / each) + b / each) * tb
+            c := q + 32 + b % each * (64 * k4)
+            if low
+                atx_low_tile(mut w, mut u, d, c, k4, moves)
+            else
+                atx_tile(mut w, mut u, d, c, k4 / 4)
             for t in 0..n
                 a := (t * tiles + b) * 64
                 atx_sums(mut sums, w, 0, px, a)
@@ -418,7 +463,11 @@ fn atx_matvecs(d bytes, m QLin, xs List[List[float]]) List[List[float]]
     mut a := 0
     while a < xs.len()
         e := xs.len().min(a + ATX_TOKENS)
-        if m.fmt == FMT_ATX2H
+        if m.fmt >= FMT_ATX3_1024
+            p := atx_woven_pack(xs[a..e], m)
+            parts := [atx_woven_rows(d, m, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+            out.extend(tr_apart(parts, m, e - a, 0))
+        elif m.fmt == FMT_ATX2H
             p := atx2h_pack(xs[a..e], m)
             parts := [atx2h_rows(d, m, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
             out.extend(tr_apart(parts, m, e - a, 0))
@@ -435,7 +484,7 @@ fn atx_seq(d bytes, m QLin, xs List[List[float]], r0 int, r1 int) List[List[floa
     mut a := 0
     while a < xs.len()
         e := xs.len().min(a + ATX_TOKENS)
-        ys := if m.fmt == FMT_ATX2H then atx2h_rows(d, m, atx2h_pack(xs[a..e], m), r0, r1) else atx_rows(d, m, atx_pack(xs[a..e], m), r0, r1)
+        ys := if m.fmt >= FMT_ATX3_1024 then atx_woven_rows(d, m, atx_woven_pack(xs[a..e], m), r0, r1) elif m.fmt == FMT_ATX2H then atx2h_rows(d, m, atx2h_pack(xs[a..e], m), r0, r1) else atx_rows(d, m, atx_pack(xs[a..e], m), r0, r1)
         out.extend(tr_apart([ys], m, e - a, r0))
         a = e
     out
@@ -453,6 +502,12 @@ fn atx_test_matrix(dtype str, rows int, cols int) bytes
         b.push_u16_le((x >> 8) & 65535)
     # Scales are halves without a sign, about 1.
     run := atx_run(dtype)
+    if atx_woven(dtype)
+        k := ATX_FORMS[atx_form(dtype)].2 / 4
+        for r in 0..rows
+            for c in 0..cols / 1024
+                b.set_u16_le(atx_block(0, cols, k, c, r).1, 0x4c00 + 37 * r + 11 * c)
+        return bytes.from_list(b)
     tile := 16 * gguf_nbytes(dtype, if dtype == "ATX6" then 256 else run)
     for t in 0..n / tile
         for i in 0..16
@@ -491,17 +546,18 @@ fn atx_test_matrix(dtype str, rows int, cols int) bytes
     assert_eq(atx6_pair(2047), (127, 127))
 
 @test fn atx_products_match_the_rows()
-    for fmt in [FMT_ATX3, FMT_ATX4, FMT_ATX5, FMT_ATX2H]
-        cols := if fmt == FMT_ATX2H then 512 else 384
-        d := atx_test_matrix(if fmt == FMT_ATX2H then "ATX2H" else ATX_TYPES[fmt - FMT_ATX3], 48, cols)
-        mut m := test_glin(0, 48, cols, fmt, 0, 0)
-        m.bias = [i.to_float() / 8.0 for i in 0..48]
+    for f in ATX_FORMS
+        fmt := gguf_fmt(f.0)
+        cols := if f.3 == 128 then 384 else 2 * f.3
+        d := atx_test_matrix(f.0, 64, cols)
+        mut m := test_glin(0, 64, cols, fmt, 0, 0)
+        m.bias = [i.to_float() / 8.0 for i in 0..64]
         assert(tr_kernel(m))
         xs := [[((j * 37 + n * 11) % 101 - 50).to_float() / 7.0 for j in 0..cols] for n in 0..19]
         ys := dq_matvecs(d, m, xs)
         for n in 0..19
             assert_eq(dq_rows(d, m, xs[n], 5, 37), ys[n][5..37])
-            for r in 0..48
+            for r in 0..64
                 w := dq_row(d, m, r)
                 mut size := 0.0
                 for j in 0..cols
@@ -511,22 +567,39 @@ fn atx_test_matrix(dtype str, rows int, cols int) bytes
 
 @test fn atx_matrices_become_q8_0() !
     for dtype in ATX_TYPES
-        d := atx_test_matrix(dtype, 32, 1024)
+        cols := if atx_run(dtype) == 640 then 1280 else 1024
+        d := atx_test_matrix(dtype, 32, cols)
         for name in ["blk.0.attn_q.weight", "blk.0.nextn.eh_proj.weight"]
             mut ts := Map[str, TensorInfo]()
-            ts[name] = TensorInfo(dtype: dtype, shape: [32, 1024], off: 0, nbytes: d.len())
+            ts[name] = TensorInfo(dtype: dtype, shape: [32, cols], off: 0, nbytes: d.len())
             g := atx_prepare(Gguf(version: 3, meta: Map[str, GVal](), tensors: ts, names: [name]))?
             t := g.tensors[name]
             turned := name.contains("attn_q")
             assert_eq(t.wide, if turned then "Q8_0" else "F32")
             assert_eq(is_folded(g), turned)
             out := bytes.from_list(atx_part(d, t, 0, 5).concat(atx_part(d, t, 5, 32)))
-            m := test_glin(0, 32, 1024, if turned then FMT_Q8_0 else FMT_F32, 0, 0)
+            m := test_glin(0, 32, cols, if turned then FMT_Q8_0 else FMT_F32, 0, 0)
             for r in 0..32
                 mut want := List[float]()
-                atx_row(mut want, d, dtype, 0, 1024, r)
+                atx_row(mut want, d, dtype, 0, cols, r)
                 if not turned
-                    fold_out(atx_fold(1024), mut want)
+                    fold_out(atx_fold(cols), mut want)
                 got := dequant_row(out, m, f16_table(), r)
-                for j in 0..1024
+                for j in 0..cols
                     assert((got[j] - want[j]).abs() <= (if turned then 0.0 else 1e-5))
+
+## A matrix that is not an ATX one, of a width that no ATX matrix has, is
+## turned at load with that width's signs: so is its input.
+@test fn atx_turns_every_width() !
+    t := |ty str, cols int| TensorInfo(dtype: ty, shape: [16, cols], off: 0, nbytes: 0)
+    mut ts := Map[str, TensorInfo]()
+    ts["blk.0.ffn_up.weight"] = t("ATX4", 256)
+    ts["blk.0.ffn_down.weight"] = t("Q8_0", 512)
+    g := Gguf(version: 3, meta: Map[str, GVal](), tensors: ts, names: ["blk.0.ffn_up.weight", "blk.0.ffn_down.weight"])
+    f := atx_turn(["blk.0.ffn_up.weight"], g)?
+    x := [(i * 37 % 101).to_float() - 50.0 for i in 0..512]
+    mut a := x
+    fold_in(f, mut a)
+    mut b := x
+    fold_in(atx_fold(512), mut b)
+    assert(a == b)

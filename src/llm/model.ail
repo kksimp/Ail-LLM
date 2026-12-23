@@ -266,6 +266,12 @@ pub struct Model
     ## MoE layers past the current one whose likely experts decode asks the
     ## system to read ahead (`moe_prefetch`, moepf.ail); 0 off.
     moe_pf int = 0
+    ## Whether a layer asks the system for its picked experts at once
+    ## (`moe_ask_on`, moeread.ail).
+    moe_ask bool = false
+    ## The tokens a prompt pass takes at least then (`moe_ask_pass`), 0 for
+    ## the usual number.
+    moe_long_pass int = 0
     ## Whether decode prints its expert guesses and picks (moepf.ail).
     pf_probe bool = false
     bf List[float]
@@ -1079,12 +1085,16 @@ fn qlin(
     b := need(h, "{name}.biases")?
     if w.dtype != "U32" or s.dtype != half or b.dtype != half
         return Fail(msg: "{name}: expected U32 weights and {half} scales and biases")
+    if w.shape.len() != 2
+        return Fail(msg: "{name}.weight: expected a matrix")
     rows := w.shape[0]
     cols := w.shape[1] * (32 / bits)
+    if cols % group != 0 or s.shape != [rows, cols / group] or b.shape != s.shape
+        return Fail(msg: "{name}: {rows} rows of {cols} weights do not go with the shapes of its scales and biases in groups of {group}")
     mut bias := List[float]()
     if lb := h.get("{name}.bias")
-        if lb.dtype != half
-            return Fail(msg: "{name}.bias: expected {half}")
+        if lb.dtype != half or lb.shape != [rows]
+            return Fail(msg: "{name}.bias: expected {rows} values of {half}")
         bias = bf16_list(d, bf, lb.off, rows)
     QLin(
         woff: w.off,
@@ -1117,7 +1127,7 @@ fn qlin8(
 ) QLin ! Fail
     bits := mlx_bits(h, name, gs)
     if bits != 4 and bits != 8
-        return Fail(msg: "{name}: {bits}-bit weights are not supported (2 to 6, or 8)")
+        return Fail(msg: "{name}: {bits}-bit weights are not supported (1 to 6, or 8)")
     group := gs.by.get(name) else gs.group
     mut m := qlin(d, bf, h, name, bits, group, accel, half)?
     m.low = gs.low.get(name) else 4
@@ -1134,34 +1144,39 @@ fn vec(d bytes, bf List[float], h Map[str, TensorInfo], name str, half str) List
 fn read_config(dir str) Config ! Fail
     text := fs.read_text("{dir}/config.json") else return Fail(msg: "cannot read {dir}/config.json")
     c := parse_json(text) else return Fail(msg: "config.json is not JSON")
+    fit_config(c)?
     q := c.get("quantization") else return Fail(msg: "the model is not MLX-quantized (no \"quantization\")")
     why := mlx_why(c)
     if why != ""
         return Fail(msg: "{dir}: {why}")
-    dim := c.int("hidden_size") else return Fail(msg: "config: no hidden_size")
-    heads := c.int("num_attention_heads") else return Fail(msg: "config: no num_attention_heads")
+    dim := member_int(c, "hidden_size") else return Fail(msg: "config: no hidden_size")
+    heads := member_int(c, "num_attention_heads") else return Fail(msg: "config: no num_attention_heads")
+    for k in ["hidden_size", "num_attention_heads", "num_hidden_layers", "num_key_value_heads", "head_dim", "intermediate_size", "vocab_size"]
+        if n := member_int(c, k)
+            if n < 1 or n > (if k == "num_hidden_layers" then MAX_LAYERS else MAX_WIDTH)
+                return Fail(msg: "config: {k} {n}")
     mut theta := c.num("rope_theta") else 10000.0
     if rp := c.get("rope_parameters")
         theta = rp.num("rope_theta") else theta
     mut eos := List[int]()
-    if one := c.int("eos_token_id")
+    if one := member_int(c, "eos_token_id")
         eos.push(one)
     for e in c.arr("eos_token_id") else []
-        eos.push(e.as_int() else -1)
+        eos.push(json_int(e) else -1)
     Config(
         dim: dim,
-        n_layers: c.int("num_hidden_layers") else 0,
+        n_layers: member_int(c, "num_hidden_layers") else 0,
         n_heads: heads,
-        n_kv: c.int("num_key_value_heads") else heads,
-        hd: c.int("head_dim") else (dim / heads),
-        ffn: c.int("intermediate_size") else 0,
-        vocab: c.int("vocab_size") else 0,
+        n_kv: member_int(c, "num_key_value_heads") else heads,
+        hd: member_int(c, "head_dim") else (dim / heads),
+        ffn: member_int(c, "intermediate_size") else 0,
+        vocab: member_int(c, "vocab_size") else 0,
         eps: c.num("rms_norm_eps") else 0.000001,
         theta: theta,
-        bits: q.int("bits") else 4,
-        group: q.int("group_size") else 64,
+        bits: member_int(q, "bits") else 4,
+        group: member_int(q, "group_size") else 64,
         eos: eos,
-        ctx: c.int("max_position_embeddings") else 0,
+        ctx: (member_int(c, "max_position_embeddings") else 0).max(0).min(MAX_CTX),
     )
 
 ## The group sizes of the MLX directory `dir`'s matrices.
@@ -1195,10 +1210,10 @@ fn load_model(dir str, act8 bool) Model ! Fail
     if is_gguf(dir) or is_mlx_gguf(dir)
         return load_gguf(dir, act8)
     mut cfg := read_config(dir)?
-    if cfg.group % 16 != 0 or cfg.group > 128
+    if cfg.group % 16 != 0 or cfg.group < 16 or cfg.group > 128
         return Fail(msg: "group size {cfg.group} is not supported (a multiple of 16, at most 128)")
     mut gs := config_groups(dir)?
-    # Matrices of 2, 3, 5 and 6 bits widened (mlx_wide.ail).
+    # Matrices of 1, 2, 3, 5 and 6 bits widened (mlx_wide.ail).
     mw := mlx_weights(dir, gs)?
     d := mw.d
     h := mw.h
@@ -1269,6 +1284,8 @@ fn load_model(dir str, act8 bool) Model ! Fail
         _ := set_bf16_fold(mut model, true, HEAD_HALVES)
         _ := split_folds(mut model)
     shape_from_env(mut model)
+    fit_model(model) else err
+        return Fail(msg: "{dir}: {err.msg}")
     model
 
 ## Whether a bf16 model's output head also gets half-precision copies of its
@@ -3210,6 +3227,11 @@ pub fn pos_room(lim int, n int, max int) int ! Fail
 ## a prompt of megabytes held up every other request.
 pub fn request_fit(m Model, ids List[int], max int) int ! Fail
     ids_room(ids, m.embed.rows, m.cfg.ctx, pos_fit(m, ids.len(), max)?)
+
+## Says no where the model has no embedding for one of the prompt's tokens
+## `ids`: a tokenizer of another model, or a damaged one.
+pub fn tokens_fit(m Model, ids List[int]) ! Fail
+    _n := ids_room(ids, m.embed.rows, 0, 0)?
 
 ## `request_fit` for `rows` embeddings and a context of `ctx` tokens (0: the
 ## file does not say).
