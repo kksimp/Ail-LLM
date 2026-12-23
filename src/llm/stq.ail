@@ -1,0 +1,274 @@
+# STQ1_0, the ternary type of Tencent's Hy4 files (AngelSlim): 256 weights
+# in 42 bytes, 1.31 bits each. llama.cpp itself has no such type. The layout
+# is from the patch published with the Hy4 preview's files (Apache-2.0,
+# Copyright (C) 2026 Tencent); this code is written from that description.
+#
+# A block is 32 bytes of slots (one nibble each), 8 bytes of flips (one bit
+# each) and a half `d`. Slot and flip `g` (of 64) give four weights, one 0
+# and three `d` or `-d`: bits 2 and 3 of the slot say which of the four is 0,
+# bits 0 and 1 are the signs of the second and the third of the others (the
+# first is `d`), and the flip turns all three. The four lie 16 apart: those
+# of `g` are `64 * (g / 16) + g % 16 + 16 * p`.
+#
+# Products are TQ2_0's: a few rows at a time are rewritten as TQ2_0 blocks,
+# value for value, which `rows_tq2_0` takes, so the file's bytes stay mapped
+# and the numbers are those of the same weights in TQ2_0.
+
+FMT_STQ1_0 := 32
+
+STQ_BLOCK := 42
+
+## The codes (the weight's sign plus 1) of slot `s`, two bits each, in the
+## order 0, 2, 1, 3: the low nibble has the first and the third of the four.
+fn stq_codes(s int) int
+    mut c := List[int]()
+    mut seen := 0
+    for p in 0..4
+        if p == (s >> 2)
+            c.push(1)
+        else
+            c.push(if seen > 0 and ((s >> (seen - 1)) & 1) == 1 then 0 else 2)
+            seen += 1
+    c[0] | (c[2] << 2) | (c[1] << 4) | (c[3] << 6)
+
+## `stq_codes` of the 16 slots, then of the 16 slots flipped.
+STQ_CODES := [if i < 16 then stq_codes(i) else 0xaa - stq_codes(i - 16) for i in 0..32]
+
+## The `cols` weights at byte `at` of `d`, pushed to `w`.
+fn stq_row(mut w List[float], d bytes, at int, cols int)
+    for b in 0..cols / 256
+        q := at + b * STQ_BLOCK
+        s := d.f16_le(q + 40)
+        for c in 0..4
+            for p in 0..4
+                for i in 0..16
+                    g := 16 * c + i
+                    slot := (d.u8(q + g / 2) >> (4 * (g % 2))) & 15
+                    flip := (d.u8(q + 32 + g / 8) >> (g % 8)) & 1
+                    code := STQ_CODES[slot + 16 * flip] >> [0, 4, 2, 6][p]
+                    w.push(((code & 3) - 1).to_float() * s)
+
+## `STQ_CODES`' tables for `U8x32.tbl`, and what spreads a flip's bits.
+struct StqTab
+    plain lane.U8x32
+    flipped lane.U8x32
+    spread lane.U8x32
+    bit lane.U8x32
+    room lane.U8x32
+
+## Made once: making it costs more than a row.
+STQ_TAB := stq_tab()
+
+fn stq_tab() StqTab
+    StqTab(
+        plain: lane.U8x32.from_list([STQ_CODES[i % 16] for i in 0..32]),
+        flipped: lane.U8x32.from_list([STQ_CODES[16 + i % 16] for i in 0..32]),
+        spread: lane.U8x32.from_list([i / 8 for i in 0..32]),
+        bit: lane.U8x32.from_list([1 << (i % 8) for i in 0..32]),
+        room: lane.U8x32.from_list([128 - (1 << (i % 8)) for i in 0..32]),
+    )
+
+## `blocks` blocks at byte `at` of `d` as TQ2_0 blocks from byte `o` of
+## `out`: byte `32 h + 16 e + i` there holds the weights `128 h + 16 e + i +
+## 32 l` in bits `2 l`, so the four codes of slot `32 h + i` and of slot
+## `32 h + 16 + i` are its two halves.
+fn stq_as_tq2(mut out List[u8], o int, d bytes, at int, blocks int, t StqTab)
+    low := lane.U8x32.splat(0x0f)
+    top := lane.U8x32.splat(0x80)
+    plain := t.plain
+    flipped := t.flipped
+    spread := t.spread
+    bit := t.bit
+    room := t.room
+    for b in 0..blocks
+        q := at + b * STQ_BLOCK
+        p := o + b * 66
+        for h in 0..2
+            # A slot a byte: the low nibble, then the high one.
+            v := lane.U8x32.bcast16(d, q + 16 * h).widen(0)
+            slots := v.as_u8x32().bit_or(v.shl(4).as_u8x32()).bit_and(low)
+            # 128 where the flip is set: there `tbl` gives 0.
+            fl := lane.I32x8.splat(d.i32_le(q + 32 + 4 * h)).as_u8x32().tbl(spread).bit_and(bit)
+            on := fl.wrapping_add(room).bit_and(top)
+            c := plain.tbl(slots.bit_or(on)).bit_or(flipped.tbl(slots.bit_or(on.bit_xor(top))))
+            lo := c.bit_and(low)
+            hi := c.shr(4).bit_and(low)
+            lo
+                .pick128(hi, 0, 2)
+                .bit_or(lo.pick128(hi, 1, 3).shl(4))
+                .as_i16x16()
+                .store_u8(mut out, p + 32 * h)
+        out[p + 64] = d.u8(q + 40).to_u8()
+        out[p + 65] = d.u8(q + 41).to_u8()
+
+## The rows of a product that are rewritten together.
+STQ_ROWS := 16
+
+## Rows `r0` to `r1 - 1` of `m` times each of `xs` (at most 16) on this
+## thread, each plus its bias: `[t][r - r0]`. `ps` and `gb` are the inputs
+## packed as TQ2_0's (`stq_pack`).
+fn stq_rows(d bytes, m QLin, p StqX, r0 int, r1 int) List[List[float]]
+    blocks := m.cols / 256
+    mut raw := [0.to_u8() for _ in 0..STQ_ROWS.min(r1 - r0) * blocks * 66]
+    mut ys := [List[float]() for _ in 0..p.n]
+    mut at := r0
+    while at < r1
+        n := (r1 - at).min(STQ_ROWS)
+        for r in 0..n
+            stq_as_tq2(
+                mut raw,
+                r * blocks * 66,
+                d,
+                m.woff + (at + r) * blocks * STQ_BLOCK,
+                blocks,
+                STQ_TAB,
+            )
+        b := bytes.from_list(raw)
+        mut v := p.m
+        v.rows = n
+        if gb := p.gb
+            all := gstack_k(b, [v], [], 0, n, [gb])
+            for t in 0..p.n
+                for r in 0..n
+                    ys[t].push(all[r * p.n + t])
+        else
+            for t in 0..p.n
+                gfmt_rows(mut ys[t], b, v, [], 0, n, p.ps[t])
+        at += n
+    if m.bias.len() > 0
+        for t in 0..p.n
+            for r in r0..r1
+                ys[t][r - r0] += m.bias[r]
+    ys
+
+## Tokens' inputs for `stq_rows`: together in `gb` where the kernels take
+## several, else one by one in `ps`; `m` is the matrix as TQ2_0's.
+struct StqX
+    m QLin
+    n int
+    ps List[GPack]
+    gb GBlock?
+
+fn stq_pack(xs List[List[float]], m QLin) StqX
+    mut v := m
+    v.fmt = FMT_TQ2_0
+    v.group = ggroup(FMT_TQ2_0)
+    v.woff = 0
+    v.bias = []
+    if xs.len() > 1 and gguf_k([v], xs.len())
+        return StqX(m: v, n: xs.len(), ps: [], gb: gkblock_seq(xs, v))
+    StqX(m: v, n: xs.len(), ps: [gpack(x, v) for x in xs], gb: none)
+
+## `m` times each of `xs`, its rows in parallel parts.
+fn stq_matvecs(d bytes, m QLin, xs List[List[float]]) List[List[float]]
+    mut out := List[List[float]]()
+    step := if xs.len() > 4 then 16 else 64
+    n := (m.rows + step - 1) / step
+    mut a := 0
+    while a < xs.len()
+        e := xs.len().min(a + 16)
+        p := stq_pack(xs[a..e], m)
+        parts := [stq_rows(d, m, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+        out.extend(join_rows_k(parts, e - a, m.rows))
+        a = e
+    out
+
+## Rows `r0` to `r1 - 1` of `m` times each of `xs`, on this thread.
+fn stq_seq(d bytes, m QLin, xs List[List[float]], r0 int, r1 int) List[List[float]]
+    mut out := List[List[float]]()
+    mut a := 0
+    while a < xs.len()
+        e := xs.len().min(a + 16)
+        out.extend(stq_rows(d, m, stq_pack(xs[a..e], m), r0, r1))
+        a = e
+    out
+
+## Two numbers name the type: 44, and 43 in files from before llama.cpp gave
+## 43 to F8_E4M3, a byte a weight. The data tells those apart: each tensor
+## ends before the next begins (or at `size`, the end of the data), and what
+## is too little for bytes is STQ1_0.
+fn stq_retype(mut ts Map[str, TensorInfo], names List[str], size int)
+    if not names.any(|n| ts[n].dtype == "F8_E4M3")
+        return
+    mut offs := [ts[n].off for n in names]
+    offs.sort()
+    mut next := Map[int, int]()
+    for i in 1..offs.len()
+        next[offs[i - 1]] = offs[i]
+    for n in names
+        mut t := ts[n]
+        room := (next.get(t.off) else size) - t.off
+        nb := gguf_nbytes("STQ1_0", t.nbytes)
+        if t.dtype == "F8_E4M3"
+            and room < t.nbytes
+            and nb > 0
+            and nb <= room
+            and t.shape[t.shape.len() - 1] % 256 == 0
+            t.dtype = "STQ1_0"
+            t.nbytes = nb
+            ts[n] = t
+
+## One block of any slots and flips, `d` 0.5 for block 0, 1.0 for block 1, ...
+fn stq_test_blocks(n int) bytes
+    mut b := List[u8]()
+    for k in 0..n
+        for j in 0..40
+            b.push(((j * 73 + k * 151 + j * j * 7) & 255).to_u8())
+        b.push_f16_le((k + 1).to_float() / 2.0)
+    bytes.from_list(b)
+
+@test fn stq_codebook()
+    # Slot 0: the first of the four is 0, the others `d`; slot 14: the last
+    # is 0, the third `-d`.
+    fours := |s int| [((STQ_CODES[s] >> k) & 3) - 1 for k in [0, 4, 2, 6]]
+    assert_eq(fours(0), [0, 1, 1, 1])
+    assert_eq(fours(16), [0, -1, -1, -1])
+    assert_eq(fours(1), [0, 1, -1, 1])
+    assert_eq(fours(14), [1, 1, -1, 0])
+    assert_eq(fours(6), [1, 0, 1, -1])
+    mut all := [fours(s) for s in 0..32]
+    # 4 places for the 0 and 8 signs, each once.
+    for i in 0..32
+        for j in 0..i
+            assert(all[i] != all[j])
+
+@test fn stq_blocks_are_the_same_in_tq2_0()
+    d := stq_test_blocks(7)
+    mut raw := [0.to_u8() for _ in 0..7 * 66]
+    stq_as_tq2(mut raw, 0, d, 0, 7, STQ_TAB)
+    mut w := List[float]()
+    stq_row(mut w, d, 0, 7 * 256)
+    assert_eq(w, tq_row(bytes.from_list(raw), FMT_TQ2_0, 0, 7 * 256))
+
+@test fn stq_products_match_the_rows()
+    # 40 rows of 512: more than one group of rows, in both modes.
+    d := stq_test_blocks(80)
+    for act8 in [false, true]
+        mut m := test_glin(0, 40, 512, FMT_STQ1_0, 0, 0)
+        m.act8 = act8
+        m.bias = [r.to_float() / 8.0 for r in 0..40]
+        assert(tr_kernel(m))
+        xs := [[((j * 37 + n * 11) % 101 - 50).to_float() / 7.0 for j in 0..512] for n in 0..19]
+        ys := dq_matvecs(d, m, xs)
+        for n in 0..19
+            assert_eq(dq_matvec(d, m, xs[n]), ys[n])
+            assert_eq(dq_rows(d, m, xs[n], 3, 40), ys[n][3..40])
+            for r in 0..40
+                w := dq_row(d, m, r)
+                mut size := 0.0
+                for j in 0..512
+                    size += (w[j] * xs[n][j]).abs()
+                tol := if act8 then 1e-2 else 1e-5
+                assert((ys[n][r] - xs[n].dot(w) - m.bias[r]).abs() <= tol * size)
+
+@test fn stq_told_from_bytes_by_room()
+    mk := |ty str, off int, n int| TensorInfo(dtype: ty, shape: [1, n], off: off, nbytes: n)
+    mut ts := Map[str, TensorInfo]()
+    ts["a"] = mk("F8_E4M3", 0, 512)
+    ts["b"] = mk("F8_E4M3", 96, 256)
+    ts["c"] = mk("F8_E4M3", 352, 512)
+    stq_retype(mut ts, ["a", "b", "c"], 352 + 84)
+    assert_eq(ts["a"].dtype, "STQ1_0")
+    assert_eq(ts["a"].nbytes, 84)
+    assert_eq(ts["b"].dtype, "F8_E4M3")
+    assert_eq(ts["c"].dtype, "STQ1_0")
