@@ -109,17 +109,22 @@ fn nv_prepare(d bytes, g Gguf) Gguf ! Fail
             if t.scale.is_empty() or nv_rows(t) % t.scale.len() != 0
                 return Fail(msg: "{sn}: {t.scale.len()} scales for {nv_rows(t)} rows")
         ts.push(t)
-    kinds := [nv_kind(d, names[i], ts[i]) par for i in 0..names.len()]
+    # ZAYA's experts have a loader of their own that takes no padding.
+    arch := if v := g.meta.get("general.architecture") then v.s else ""
+    pads := arch != "zaya1"
+    kinds := [nv_kind(d, names[i], ts[i], pads) par for i in 0..names.len()]
     for i in 0..names.len()
         mut t := ts[i]
         t.wide = kinds[i]
         out.tensors[names[i]] = t
     out
 
-fn nv_kind(d bytes, name str, t TensorInfo) str
+fn nv_kind(d bytes, name str, t TensorInfo, pads bool) str
     if t.dtype == "F8_E4M3"
         return if t.scale.all(|s| s.abs() < 146.0) then "F16" else "F32"
-    whole := nv_cols(t) % 256 == 0 or name.ends_with(".ffn_down_exps.weight")
+    # A layer of one expert loads as a dense MLP, whose inputs stay as they are.
+    experts := pads and name.ends_with(".ffn_down_exps.weight") and t.shape.len() == 3 and t.shape[0] > 1
+    whole := nv_cols(t) % 256 == 0 or experts
     if whole and nv_fits(d, t) then "Q6_K" else "F32"
 
 ## `g` (widened) without the scales that `nv_prepare` found in `g0` and
@@ -148,7 +153,15 @@ fn nv_part(d bytes, t TensorInfo, r0 int, r1 int) List[u8]
     for r in r0..r1
         s := nv_scale(t, rows, r)
         at := t.off + r * rb
-        if t.dtype == "F8_E4M3"
+        if f := t.turn
+            mut w := match t.dtype
+                "F16" => d.f16s_le(at, cols)
+                "BF16" => d.bf16s_le(at, cols)
+                _ => [v.to_float() for v in d.f32s_le(at, cols)]
+            fold_in(f, mut w)
+            for v in w
+                out.push_f32_le(v)
+        elif t.dtype == "F8_E4M3"
             for c in 0..cols
                 v := s * E4M3[d.u8(at + c)]
                 if t.wide == "F16"
@@ -190,22 +203,23 @@ fn nv_run(mut q List[int], d bytes, at int, i int, m int)
 fn nv_wide_cols(t TensorInfo) int
     if t.wide == "Q6_K" then (nv_cols(t) + 255) / 256 * 256 else nv_cols(t)
 
-## Blocks `b0` to `b1 - 1` of a Q1_0 matrix (32 weights `d` or `-d`, a bit
+## Blocks `b0` to `b1 - 1` of a Q1_0 matrix (128 weights `d` or `-d`, a bit
 ## each) or a Q2_0 one (64 of -1, 0, 1 and 2 times `d`) as Q4_0, value for
 ## value: the same `d`, the nibble the value plus 8.
 fn bits_q4_0(d bytes, t TensorInfo, b0 int, b1 int) List[u8]
     mut out := List[u8]()
     one := t.dtype == "Q1_0"
-    out.reserve((b1 - b0) * (if one then 18 else 36))
+    hn := if one then 4 else 2
+    out.reserve((b1 - b0) * 18 * hn)
     for b in b0..b1
-        at := t.off + b * (if one then 6 else 18)
-        for h in 0..(if one then 1 else 2)
+        at := t.off + b * 18
+        for h in 0..hn
             out.push(d.u8(at).to_u8())
             out.push(d.u8(at + 1).to_u8())
             for j in 0..16
                 if one
-                    lo := (d.u8(at + 2 + j / 8) >> (j % 8)) & 1
-                    hi := (d.u8(at + 4 + j / 8) >> (j % 8)) & 1
+                    lo := (d.u8(at + 2 + 4 * h + j / 8) >> (j % 8)) & 1
+                    hi := (d.u8(at + 4 + 4 * h + j / 8) >> (j % 8)) & 1
                     out.push((0x77 + 2 * lo + 32 * hi).to_u8())
                 else
                     lo := (d.u8(at + 2 + 8 * h + j / 4) >> (2 * (j % 4))) & 3
@@ -269,10 +283,11 @@ fn nv_test_rows(d bytes, g Gguf)(str, List[float]) ! Fail
 
 @test fn one_and_two_bit_matrices_are_read_as_q4_0() !
     # d = 1.0 (0x3c00).
-    d, g := nv_test_file("Q1_0", [1, 32], [x.to_u8() for x in [0, 0x3c, 1, 0, 0, 0x80]], [1.0])
+    bits := [x.to_u8() for x in [0, 0x3c, 1]].concat([0.to_u8() for _ in 0..14]).concat([0x80.to_u8()])
+    d, g := nv_test_file("Q1_0", [1, 128], bits, [1.0])
     dt, got := nv_test_rows(d, g)?
     assert_eq(dt, "Q4_0")
-    assert(got == [if i == 0 or i == 31 then 1.0 else -1.0 for i in 0..32])
+    assert(got == [if i == 0 or i == 127 then 1.0 else -1.0 for i in 0..128])
     raw := [x.to_u8() for x in [0, 0x3c]].concat([0xe4.to_u8() for _ in 0..16])
     d2, g2 := nv_test_file("Q2_0", [1, 64], raw, [1.0])
     _dt, got2 := nv_test_rows(d2, g2)?
