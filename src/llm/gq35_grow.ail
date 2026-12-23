@@ -1,0 +1,105 @@
+use std.env
+use std.gpu
+use std.os
+
+# The q35 device cache made larger when a request needs it (`tok_fit`): a prompt of
+# 3,300 tokens and its output pass the default 4,096 positions (`TOK_CTX`), and the
+# whole request then ran on the CPU, many times slower.
+
+## The most bytes of keys and values the cache grows to: an eighth of the machine's
+## memory, 1 GiB where that is unknown (Qwen3.5 4B: 32 KiB a position, so
+## 32,768 positions on 8 GB).
+fn q35_grow_room() int
+    m := os.memory()
+    if m <= 0 then 1073741824 else m / 8
+
+## The positions of a cache of `have` once a request needs `need`: a whole number of
+## `TOK_CTX`, at most the trained context `trained` (0: unknown) and what `room` bytes
+## hold at `per` bytes a position. `have` when it is enough already, or when even the
+## largest would not do.
+fn q35_grown_to(have int, need int, trained int, per int, room int) int
+    if need <= have
+        return have
+    mut n := (need + TOK_CTX - 1) / TOK_CTX * TOK_CTX
+    if trained > 0
+        n = n.min(trained)
+    n = n.min(room / per / CTX_ROUND * CTX_ROUND)
+    if n < need then have else n
+
+## Makes the device cache of `m` hold `need` positions, when it can: only for
+## `--gpu-token q35`, and not where `--gpu-ctx` or `AIL_LLM_GPU_CTX` set its size. What
+## the cache holds stays. When it does not grow, the request runs on the CPU as before.
+pub fn tok_fit(mut m Model, need int)
+    dt := m.dtok else return
+    qd := dt.q35 else return
+    if need <= dt.maxn or m.gpu_ctx != 0 or (env.get("AIL_LLM_GPU_CTX") else "") != ""
+        return
+    atts := qd.layers.filter(|l| not l.gdn).len()
+    n := q35_grown_to(dt.maxn, need, m.cfg.ctx, 2 * atts * qd.keys_size(1), q35_grow_room())
+    if n == dt.maxn
+        return
+    big, why := qd.grown(n, dt.st.ids.len())
+    mut d := dt
+    d.q35 = big
+    d.maxn = big.maxn
+    m.dtok = d
+    if why != ""
+        io.eprint("--gpu-token q35: no room for a cache of {n} positions: {why}")
+    else
+        io.eprint("--gpu-token q35: the cache now holds {n} positions")
+
+## The plan with room for `n` positions, its first `held` kept, and why not when the
+## device has no memory for it. The buffers are replaced one at a time, so only one
+## exists twice; one that has grown when the next one fails is good for the old size too.
+fn Q35Dev.grown(self, n int, held int)(Q35Dev, str)
+    mut d := self
+    for i in 0..d.layers.len()
+        if d.layers[i].gdn
+            continue
+        k := q35_longer(d.dev, d.layers[i].s0, d.keys_size(n), d.keys_size(held)) else err
+            return (d, err.msg)
+        d.layers[i].s0 = k
+        v := q35_longer(d.dev, d.layers[i].s1, d.keys_size(n), d.keys_size(held)) else err
+            return (d, err.msg)
+        d.layers[i].s1 = v
+    if d.att == 0
+        # The plain attention's scores, a row of every position for each query.
+        sc := d.dev.buffer(4 * d.tmax * d.nh * n) else err
+            return (d, "{err}")
+        d.sc.release()
+        d.sc = sc
+    d.maxn = n
+    (d, "")
+
+## A buffer of `size` bytes that starts with the first `keep` of `b`, which is released.
+fn q35_longer(dev gpu.Device, b gpu.Buffer, size int, keep int) gpu.Buffer ! Fail
+    out := dev.buffer(size) else err
+        return Fail(msg: "{err}")
+    if keep > 0
+        out.put_range(0, b.take(keep), 0, keep)
+    b.release()
+    out
+
+@test fn the_cache_grows_by_whole_steps()
+    # have, need, trained, bytes a position, room, the size
+    for c in [
+        [4096, 4096, 262144, 10, 1000000, 4096],
+        [4096, 4097, 262144, 10, 1000000, 8192],
+        [4096, 9000, 262144, 10, 1000000, 12288],
+        [4096, 9000, 10000, 10, 1000000, 10000],
+        [4096, 9000, 0, 10, 100000, 9984],
+        [4096, 9990, 0, 10, 100000, 4096],
+        [4096, 11000, 10000, 10, 1000000, 4096],
+    ]
+        assert_eq(q35_grown_to(c[0], c[1], c[2], c[3], c[4]), c[5])
+
+## Skipped where there is no GPU.
+@needs(fs) @test fn a_longer_buffer_keeps_its_start()
+    dev := gpu.open() else return
+    a := dev.buffer(64) else return
+    a.write_f32([i.to_float() for i in 0..16])
+    b := q35_longer(dev, a, 256, 40) else err
+        assert(false, err.msg)
+        return
+    assert_eq(b.size(), 256)
+    assert_eq(b.read_f32(10), [i.to_float() for i in 0..10])
