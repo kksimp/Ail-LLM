@@ -1564,6 +1564,12 @@ row) is multiplied into each block's scale (or F8_E4M3's weights) as they are re
 half precision. A matrix whose scales half precision can't hold becomes F32 instead, which takes
 more memory at load.
 
+The types of ROCmFPX and Super Roc files (`src/llm/rocmfp.ail`), which llama.cpp doesn't have, are
+rewritten the same way, value for value, with their `.scale` tensors: ROCmFP4 (GGUF type 101, 17
+bytes for 32 4-bit floats) as Q5_0, 22 bytes; its form with two scales (type 100, 18 bytes) as Q6_K,
+26.25 bytes, or F16 where Q6_K can't hold the scales; and the 8-bit one (type 103, 33 bytes) as Q8_0,
+34 bytes. So a 30B ROCmFP4 file of 15 GB takes about 20.
+
 Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
 value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
 and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
