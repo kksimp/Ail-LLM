@@ -1633,7 +1633,7 @@ span tokenized alone, one pass reads it from an empty cache, and the head
 (`src/llm/decide.ail`) scores the options. A choice's options go in the order of their keys,
 a `noul` has "true" before "false", a score has 2 to 10 levels. The file's
 `{arch}.decision.temperature.*` keys set the softmax temperature where it has them.
-Images, audio and video in the request are not supported yet.
+Images, audio and video in the request are refused: not supported yet.
 
 vLLM Decision 2 takes a prompt and a pass a question (the same template machinery), reads
 each option's last token and the question's, keeps a choice's options in the request's
@@ -1641,6 +1641,15 @@ order, puts a `noul`'s "false" first unless its criteria name "true" first, acce
 texts, objects and arrays as the state, instructions and descriptions, adds the file's
 `{arch}.decision.score_bias.N.L` offsets to a score question of N levels, and gives the
 normalized entropy as the confidence.
+
+The label kinds are text models trained to answer with an option's label
+(`src/llm/decide_lab.ail`): `openjev`, `granite-switch`, `nimble`, `pplx-decider`, `vllm-d3`,
+`lev`, `h2o-lightning`, `lfm2-d1` and `kev`, on whatever architecture the file names. Each
+question is a prompt and a pass of its own, and an option's score is the logit of its label
+after it. `lev` asks a choice twice, with the options in both orders, and rates a `noul` from
+0 to 8; `kev` compares hidden states through the file's `cls.output` instead of reading a
+label. The kinds llama.cpp has and this does not: `laya`, `lfm2-d1-omni`, `lfm3-d1`,
+`lfm3-d1-omni`, `nvidia-nemotron-decision` and `openbmb-minicpm-ocr-jev`.
 
 ```sh
 ./run.sh decide Clef-Flash-Q4_K_M.gguf request.json            # {"model":...,"answers":{...},"usage":{...}}
@@ -1665,7 +1674,10 @@ is the file's Q8_0 matrices, which still go through `gk_rows`.
 (`src/serve/serve_decide.ail`): with `--http ADDR` as llama-server does, `POST /v1/systemone`
 with the same body and answer (other paths are 404); over standard input one request a
 line, the answer line adding the request's `id` and `ms_total`, or `{"id", "error"}`.
-`--act 8` and `--hello` work as for text models; the answers are those of `decide`.
+`--act 8` and `--hello` work as for text models; the answers are those of `decide`. A label
+model writes text too, so `serve` loads it as a text model and `--http` answers
+`/v1/completions` and `/v1/systemone` (on the CPU: not with `--gpu-token`); vLLM D3, whose
+attention is not causal, answers `/v1/systemone` only.
 
 ```sh
 ./run.sh serve Clef-Flash-Q4_K_M.gguf --http 127.0.0.1:8080
@@ -3205,6 +3217,7 @@ src/llm/tok_wpm.ail    WordPiece (GGUF `bert`)
 src/llm/tok_plamo.ail  PLaMo 2 and 3's tokenizer (Viterbi by scores, byte fallback)
 src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder, EmbeddingGemma
 src/llm/decide.ail     `ail-llm decide`: decision models (Clef's joint head, vLLM Decision 2's, the `/v1/systemone` request and answer)
+src/llm/decide_lab.ail label decision models: a prompt a question, the logit of each option's label (OpenJev, Lev, Kev and others)
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
 src/llm/genc.ail       the encoders' and T5's products on the GPU (`--gpu-layers exact`), the CPU's bits
