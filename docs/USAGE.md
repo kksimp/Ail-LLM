@@ -2839,7 +2839,12 @@ each; the waveform against the CPU path's):
 | `--gpu`, `SV_GPU_W=f32` | 36.6-36.9 s | 49.6-50.2 s | 1.65 GB | 50.7 dB |
 | CPU | 134.6-139.7 s | 157-165 s | 2.9 GB | |
 
-These are from before the content encoder went to the GPU. The rest of the 33-34 s was the
+With the packed products and the encoder, the pitch tracker and the length regulator on the GPU
+(2026-12-23, quiet, medians of three runs): 24.0 s a conversion (34.2 s the build before), diffusion 15.5 s,
+vocoder 5.4 s, content 1.0 s, loading 1.1 s, pitch 0.7 s, 1.32 GB. `run` on a 180 s vocal in 19
+pieces: 401-415 s (642 s before), 1.65 GB (1.46 GB before).
+
+The table is from before all of that. The rest of the 33-34 s was the
 vocoder (5.5 s), the content encoder (3.3-3.7 s, now 1.7-1.8 s), loading
 (1.0-1.9 s) and the pitch tracker (1.0-1.2 s). PyTorch on the same
 clip is in [BENCHMARKS.md](BENCHMARKS.md).
