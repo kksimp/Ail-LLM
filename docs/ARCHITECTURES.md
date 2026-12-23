@@ -43,7 +43,7 @@ same limit become Q2_K (scales 1, `d` and `dmin` the block's scale: exact) and r
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
 routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
 GroveMoE's chunk experts (on the experts' input, as llama.cpp since December 2026). On the CPU a pass's tokens are grouped by expert, each picked expert
-running once for its tokens, and a prompt of a mixture goes in passes of up to 128 tokens (below,
+running once for its tokens, and a prompt of a mixture goes in passes of up to 256 tokens (below,
 [USAGE.md](USAGE.md#mixtures-of-experts-on-the-cpu)); DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with
 `attn_kv_b` and the absorbed form with `attn_k_b` and `attn_v_b`. LFM2's short convolutions (`src/llm/lfm.ail`) and Qwen3-Next's gated
 delta net and gated attention (`src/llm/gdn.ail`) keep their state beside the KV cache and
@@ -478,6 +478,15 @@ equal the CPU exact path's, 24 tokens of "The capital of France is" and "def fib
 The prompts are shorter than the windows, so the window itself is not exercised here. A
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
+
+The trellis formats of agentionai's Gyro files (TQ2_T, TQK6, TQK7, TQP5, TQP6 and TQP7, GGUF types
+144 to 149, 1.6 to 3.6 bits a weight) are read too (`src/llm/trellis.ail`). llama.cpp itself does not
+have them: the layouts and the codebook (`src/llm/trellis_table.ail`, written by
+`tools/gen_trellis.py`) are those of its fork at https://gitlab.com/agentionai-group/llama.cpp (MIT,
+Copyright (c) 2023-2026 The ggml authors), and the tests hold the fork's own test vectors. Products are
+dequantized rows. Files made for states of another width than 15 bits (`agention.trellis.state_bits`,
+or none named) are refused, as the fork refuses them. In Gyro files the experts alone have these types,
+and are folded.
 
 Files with Hadamard-folded weights (`prism.hadamard.*`, `src/llm/folded.ail`; usually PTQ1_0 or
 another ternary format) hold `W D H` for each matrix `W`, with `D` a sign a column and `H` the
