@@ -1,3 +1,5 @@
+use std.gpu
+use std.gpu.kquant
 use std.gpu.token as gtk
 
 # The dense families on std.gpu.token (`--gpu-token stdf|stdh`, gstd.ail):
@@ -60,12 +62,14 @@ fn std_pre2(c Config, l Layer) bool
 fn std_norm_ws(m Model, w List[float]) List[float]
     if w.is_empty() then [1.0 for _ in 0..m.cfg.dim] else w
 
-## `TokenCfg.act`: the gate's activation, or a plain MLP's (std.gpu.64: 1
-## GELU in its tanh form, 2 ReLU squared).
+## `TokenCfg.act`: the gate's activation, or a plain MLP's (std.gpu.64: 0
+## SiLU, 1 GELU in its tanh form, 2 ReLU squared, 3 GELU in its erf form, 4
+## ReLU).
 fn std_act(m Model) int
     c := m.cfg
     if not m.layers[0].gated
-        return if c.act_plain == PLAIN_RELU_SQR then 2 else 1
+        # By PLAIN_GELU, PLAIN_RELU_SQR, PLAIN_GELU_ERF, PLAIN_SILU, PLAIN_RELU.
+        return [1, 2, 3, 0, 4][c.act_plain]
     if c.act == ACT_GELU_TANH then 1 else 0
 
 ## How model `m` runs on std.gpu.token: the order of each head's q and k
@@ -152,8 +156,6 @@ fn std_plan(m Model) StdPlan ! Fail
         return Fail(msg: "LayerNorm and parallel blocks are not on std.gpu.token yet (AIL's std.gpu.64, kksimp/ail#2472)")
     if c.act != ACT_SILU and c.act != ACT_GELU_TANH
         return Fail(msg: "the activation is not on std.gpu.token yet")
-    if not m.layers[0].gated and c.act_plain != PLAIN_GELU and c.act_plain != PLAIN_RELU_SQR
-        return Fail(msg: "the exact GELU is not on std.gpu.token yet (its plain MLPs take the tanh form or ReLU squared)")
     if c.residual_scale != 1.0 and not std_has_63()
         return Fail(msg: "a residual scale is not on std.gpu.token yet (AIL's std.gpu.63, kksimp/ail#2467)")
     if c.norm_groups > 1
@@ -161,11 +163,13 @@ fn std_plan(m Model) StdPlan ! Fail
     if c.qk_norm_after or c.swa_chunked or c.attn_temp
         return Fail(msg: "norms after the rotation, chunked windows and attention temperature are not on std.gpu.token yet")
     for l in m.layers
-        if has_moe(l) or has_mla(l) or has_ssm(l) or is_rec(l) or has_vheads(l)
-            return Fail(msg: "experts, latent attention, recurrent layers and per-layer heads are not on std.gpu.token yet")
-        if l.up.rows != c.ffn or not l.xielu.is_empty()
-            return Fail(msg: "per-layer widths and xIELU are not on std.gpu.token yet")
-        if l.gated != m.layers[0].gated
+        if why := nonempty(std_moe_why(c, l))
+            return Fail(msg: "{why} not on std.gpu.token yet")
+        if has_mla(l) or has_ssm(l) or is_rec(l) or has_vheads(l)
+            return Fail(msg: "latent attention, recurrent layers and per-layer heads are not on std.gpu.token yet")
+        if (not has_moe(l) and l.up.rows > c.ffn) or not l.xielu.is_empty()
+            return Fail(msg: "an MLP wider than the file says and xIELU are not on std.gpu.token yet")
+        if not has_moe(l) and l.gated != m.layers[0].gated
             return Fail(msg: "plain and gated MLPs in one model are not on std.gpu.token")
         if not l.gated and not std_has_64()
             return Fail(msg: "plain MLPs are not on std.gpu.token yet (AIL's std.gpu.64, kksimp/ail#2472)")
@@ -257,6 +261,150 @@ fn std_plan_opt(m Model) StdPlan?
         return none
     p
 
+## The widest feed-forward of `m` the device's buffers hold: the file's, or a
+## shared expert's (`Moe.sh`).
+fn std_ffn(m Model) int
+    mut w := m.cfg.ffn
+    for l in m.layers
+        if mo := l.moe
+            if mo.sh.len() == 3
+                w = w.max(mo.sh[1].rows)
+    w
+
+## What of layer `l`'s experts is beyond std.gpu.token's (AIL's std.gpu.62,
+## `TokenLayer.moe`), with its verb, or "".
+fn std_moe_why(c Config, l Layer) str
+    if not has_moe(l)
+        return ""
+    if mo := l.moe
+        if mo.gating == GATE_SQRT_SOFTPLUS or mo.sel_logits or mo.groups > 1
+            return "this router's scores and groups are"
+        if mo.ungated or mo.sh_ungated or mo.act == MOE_RELU_SQR
+            return "experts with no gate are"
+        if mo.clamp > 0.0 or mo.sh_clamp > 0.0
+            return "clamped experts are"
+        if not mo.lat.is_empty()
+            or not mo.lat_sh.is_empty()
+            or not mo.dense.is_empty()
+            or not mo.ch.is_empty()
+            return "latent experts, chunk experts and a dense MLP beside the experts are"
+        if mo.weight_before or mo.sh_scale != 1.0
+            return "weights on the experts' input and a mean of the experts are"
+        if mo.n > 512 or mo.dim != c.dim or mo.ffn % 32 != 0
+            return "experts of this number or width are"
+        if mo.gate.fmt != mo.up.fmt or mo.gate.bias.is_empty() != mo.up.bias.is_empty()
+            return "a gate and an up in different formats are"
+        if mo.sh.len() == 3
+            # The shared expert runs as the layer's own MLP, by the model's
+            # activation; `sh_act` is SiLU or, with `MOE_GELU`, GELU.
+            want := if mo.act == MOE_GELU then ACT_GELU_TANH else ACT_SILU
+            if mo.act == MOE_OAI or c.act != want or mo.sh[2].cols % 32 != 0
+                return "this shared expert's activation or width is"
+    ""
+
+## Layer `l`'s gate and up on the device, or its down (`down`): the MLP's, the
+## shared expert's where it has experts, or none (`no_mat`).
+fn std_ff(dev gpu.Device, m Model, l Layer, down bool, parts bool) gtk.QMat ! Fail
+    if not has_moe(l)
+        if down
+            return std_mat(dev, m, l.down.cols, [l.down], parts)
+        return std_mat(dev, m, m.cfg.dim, if l.gated then [l.gate, l.up] else [l.up], parts)
+    if mo := l.moe
+        if mo.sh.len() == 3
+            if down
+                return std_mat(dev, m, mo.sh[2].cols, [mo.sh[2]], parts)
+            return std_mat(dev, m, m.cfg.dim, [mo.sh[0], mo.sh[1]], parts)
+    q := gtk.no_mat(dev) else err
+        return gerr(err)
+    q
+
+## Layer `l`'s experts on the device: the stacked matrices as the file holds
+## them; empty for a layer without.
+fn std_moe(dev gpu.Device, m Model, l Layer, parts bool) List[gtk.TokenMoe] ! Fail
+    if not has_moe(l)
+        return List[gtk.TokenMoe]()
+    mo := l.moe else
+        return List[gtk.TokenMoe]()
+    c := m.cfg
+    gate := std_mat(dev, m, c.dim, [mo.gate], parts)?
+    [gtk.TokenMoe(
+            shape: kquant.ExpertShape(
+                n: mo.n,
+                used: mo.used,
+                dim: c.dim,
+                ffn: mo.ffn,
+                gating: if mo.gating == GATE_SOFTMAX then 0 elif mo.gating == GATE_SIGMOID then 1 else 2,
+                norm: mo.norm,
+                scale: if mo.scale == 0.0 then 1.0 else mo.scale,
+                # By MOE_SILU, MOE_OAI, MOE_RELU and MOE_GELU.
+                act: [0, 5, 4, 1][mo.act],
+                stride: mo.gstride,
+                goff: mo.goff,
+                uoff: mo.uoff,
+            ),
+            router: std_router(dev, m, mo.router, parts)?,
+            gate: gate,
+            up: if mo.up.woff == mo.gate.woff then gate else std_mat(dev, m, c.dim, [mo.up], parts)?,
+            down: std_mat(dev, m, mo.ffn, [mo.down], parts)?,
+            sel_bias: mo.sel_bias,
+            sh_gate: mo.sh_inp,
+            raw: mo.router_raw,
+        )]
+
+## A router's matrix on the device: a quantized one, or F32 or F16 rows.
+fn std_router(dev gpu.Device, m Model, r Router, parts bool) gtk.QMat ! Fail
+    if r.q.len() > 0
+        return std_mat(dev, m, r.cols, [r.q[0]], parts)
+    f32 := r.dtype == "F32"
+    n := r.rows * r.cols * (if f32 then 4 else 2)
+    q := gtk.upload_kmat(dev, r.cols, [gtk.KPart(
+        fmt: if f32 then 32 else 16,
+        rows: r.rows,
+        w: m.d[r.off..r.off + n],
+        bias: r.bias,
+    )]) else err
+        return gerr(err)
+    q
+
+## What the device's experts take and what keeps a layer on the CPU.
+@test fn std_moe_why_names_the_rest()
+    m := test_model32s(64, 1, 4, 2, 128, 96, false)
+    mut l := m.layers[0]
+    assert_eq(std_moe_why(m.cfg, l), "")
+    q := l.up
+    mut mo := Moe(
+        n: 4,
+        used: 2,
+        ffn: 32,
+        dim: 64,
+        router: Router(off: 0, dtype: "F32", rows: 4, cols: 64, q: [], bias: []),
+        gate: q,
+        up: q,
+        down: l.down,
+        gate_dt: "Q4_K",
+        up_dt: "Q4_K",
+        down_dt: "Q4_K",
+        gstride: 32,
+        goff: 0,
+        uoff: 0,
+        gating: GATE_SOFTMAX,
+        norm: false,
+        scale: 0.0,
+        act: MOE_SILU,
+        sel_bias: [],
+        sh: [],
+        sh_inp: [],
+    )
+    l.moe = mo
+    assert_eq(std_moe_why(m.cfg, l), "")
+    mo.clamp = 7.0
+    l.moe = mo
+    assert_eq(std_moe_why(m.cfg, l), "clamped experts are")
+    mo.clamp = 0.0
+    mo.n = 513
+    l.moe = mo
+    assert_eq(std_moe_why(m.cfg, l), "experts of this number or width are")
+
 ## The device rows of a q or k matrix of `heads` heads: row `h * hd + j` is
 ## the file's row `h * hd + perm[j]`.
 fn std_rows(p StdPlan, heads int) List[int]
@@ -277,9 +425,9 @@ fn std_norm_w(p StdPlan, w List[float], heads int) List[float]
 ## `std_kpart` with the rows `src` of the file's matrix, in that order (and
 ## its bias): a K-quant row is whole super-blocks, so rows move as they are.
 fn std_kpart_rows(m Model, q QLin, src List[int]) gtk.KPart
-    rb := (q.cols / 256) * kblock_bytes(q.fmt)
+    rb := std_rb(q)
     gtk.KPart(
-        fmt: if q.fmt == FMT_Q4_K then 4 else 6,
+        fmt: std_fmt(q.fmt),
         rows: q.rows,
         w: join_pairs([m.d[q.woff + s * rb..q.woff + (s + 1) * rb] for s in src]),
         bias: if q.bias.is_empty() then q.bias else [q.bias[s] for s in src],
@@ -383,14 +531,24 @@ fn ssim_step(m Model, s SSim, x0 List[float], pos int) List[float]
         fin := if c.parallel then x else x2
         h2 := if std_pre2(c, l) then ssim_pre(m, fin, l.ln2, l.ln2b) elif c.parallel then h else fin
         mut a := List[float]()
-        if l.gated
+        mut dn := List[float]()
+        if has_moe(l)
+            if mo := l.moe
+                dn = moe_fwd(m, mo, h2, x)
+        elif l.gated
             gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
-            a = act_mul(c, gu[0], gu[1], 0, c.ffn)
+            a = act_mul(c, gu[0], gu[1], 0, l.up.rows)
         else
             u := matvec(m.d, l.up, m.bf, h2)
-            kind := std_act(m)
-            a = [if kind == 2 then (if g > 0.0 then g * g else 0.0) else gelu_tanh(g) for g in u]
-        mut dn := matvec(m.d, l.down, m.bf, a)
+            a = if c.act_plain == PLAIN_GELU then [gelu_tanh(g) for g in u] else act_plain(
+                c,
+                l,
+                u,
+                0,
+                l.up.rows,
+            )
+        if not has_moe(l)
+            dn = matvec(m.d, l.down, m.bf, a)
         if not l.post2.is_empty()
             dn = rms(dn, l.post2, c.eps)
         x = [x2[i] + p.res_scale * dn[i] for i in 0..c.dim]
