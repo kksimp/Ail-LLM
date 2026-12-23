@@ -82,7 +82,7 @@ have() {
     dereverb) link dereverb/dereverb-room.fp16.onnx '/dereverb-room\.fp16\.onnx$' ;;
     whisper) link whisper/weights.safetensors '/[^/]*whisper[^/]*/(.*/)?weights\.safetensors$' && link whisper/config.json 'whisper-large-v3-turbo.*/config\.json$|/whisper/config\.json$' &&
         link whisper/multilingual.tiktoken '/multilingual\.tiktoken$' ;;
-    fa) link w2v/model.safetensors 'wav2vec2[^/]*/(.*/)?model\.safetensors$|/w2v/model\.safetensors$|/wav2vec2[^/]*\.safetensors$' ;;
+    fa) link w2v/model.safetensors 'wav2vec2[^/]*/(.*/)?model\.safetensors$|/w2v/model\.safetensors$|/wav2vec2[^/]*\.safetensors$|/aligner-mac/model\.safetensors$' ;;
     esrgan) link esrgan/realesrgan-x4plus.param '/realesrgan-x4plus\.param$' && link esrgan/realesrgan-x4plus.bin '/realesrgan-x4plus\.bin$' ;;
     ace-lm) link ace/acestep-5Hz-lm-0.6B-Q8_0.gguf '/acestep-5Hz-lm-0\.6B-Q8_0\.gguf$' ;;
     ace-synth) link ace/Qwen3-Embedding-0.6B-Q8_0.gguf '/Qwen3-Embedding-0\.6B-Q8_0\.gguf$' && link ace/vae-BF16.gguf '/vae-BF16\.gguf$' &&

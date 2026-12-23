@@ -1,0 +1,1160 @@
+use std.file
+use std.fs
+
+# Inkling 2 from an MLX directory (`model_type` `inkling2`, `inkling2_loop`
+# and their `_text` forms), run as llama.cpp's graphs of the same names
+# (inkling.ail). Three ways of writing the file are read, told apart by their
+# names: mlx-vlm's own (`language_model.model.layers.0.self_attn`), the
+# Hugging Face names (`model.language_model.layers.0.self_attn`) and the
+# fused one of oMLX's quantizer (`model.layers.0.attn.in_proj`: the rows of
+# several products in one matrix).
+#
+# None holds what the graph reads as it stands: an expert's gate and up rows
+# may take turns in one matrix, the experts may be small floats (NVFP4 and
+# MXFP8, below), and small tensors are turned around. So the weights are
+# written once more as the model loads, in the names and the order of a GGUF
+# file (`ink_write`), where the widened weights of other files go
+# (`mlx_wide_put`). The parts of a split directory are read as they are.
+#
+# MLX's NVFP4: a row's 4-bit floats (E2M1), the first in the low half of a
+# byte, a scale byte (unsigned E4M3) for 16 of them, and a number an expert:
+# `global_scale`, over 2688 (the largest scale, 448, times the largest weight,
+# 6), or `weight_scale_2`, as it is. They become Q6_K as a GGUF file's do
+# (smallfp.ail), value for value but for the rounding of its scale. MXFP8: a
+# byte a weight (E4M3), and for 32 of them a power of two `2^(s - 127)`; every
+# weight is a BF16 number.
+
+## What `ink_rows` does to a source row.
+INK_COPY := 0
+## Each 16-bit number of the row `rep` times: a scale for a group of 128
+## becomes two for 64.
+INK_REP := 1
+INK_NV := 2
+INK_MX := 3
+## `own` holds the bytes.
+INK_OWN := 4
+## MXFP4, a number of which is 4 bits (E2M1), as the MXFP4 blocks of a GGUF
+## file: the scale byte of 32 numbers, then their bytes, number `i` in the low
+## half of byte `i` and number `i + 16` in the high half. No value changes.
+INK_M4 := 5
+
+## A tensor of a directory's part `d`.
+struct InkSrc
+    d int
+    t TensorInfo
+
+## A tensor of the file to write: row `r` comes from row
+## `r / per * stride + base + r % per * step` of the source (`rb` bytes a row).
+## Where `tu` is not 1, `r` goes through `ink_turn` before that.
+struct InkOut
+    name str
+    dtype str
+    shape List[int]
+    op int
+    rows int
+    ## Bytes of a row written.
+    out int
+    rb int = 0
+    ## Where the source rows start: a part of the directory, and there.
+    wd int = 0
+    wo int = 0
+    ## The same of the scales of `INK_NV` and `INK_MX`, `sb` bytes a row.
+    sd int = 0
+    so int = 0
+    sb int = 0
+    rep int = 1
+    per int = 1
+    stride int = 1
+    base int = 0
+    step int = 1
+    tw int = 1
+    th int = 1
+    tu int = 1
+    ## The numbers of the experts (`rows / gs.len()` rows each).
+    gs List[float] = []
+    own List[u8] = []
+
+## The directory's tensors by name, the ones read so far, and the tensors to
+## write.
+struct InkFile
+    ds List[bytes]
+    h Map[str, InkSrc]
+    used Set[str]
+    outs List[InkOut]
+    ## The group sizes that are not 64, by the graph's names.
+    by Map[str, int]
+
+fn InkOut.src_row(self, r0 int) int
+    r := if self.tu == 1 then r0 else ink_turn(r0, self.tw, self.th, self.tu)
+    r / self.per * self.stride + self.base + r % self.per * self.step
+
+## Where row `r` of a matrix of `u` times `h` heads of `w` rows is in one that
+## keeps the `u` of a head together.
+fn ink_turn(r int, w int, h int, u int) int
+    ((r / w % h) * u + r / (w * h)) * w + r % w
+
+fn InkOut.nbytes(self) int
+    if self.op == INK_OWN then self.own.len() else self.rows * self.out
+
+## The E4M3 byte `b` as the upper half of its single-precision number, 0 for
+## a zero.
+fn ink_bf16(b int) int
+    a := b & 127
+    if a == 0
+        return 0
+    if a == 127
+        return 0x7fc0
+    sign := (b >> 7) << 15
+    if a >= 8
+        return sign | (((a >> 3) + 120) << 7) | ((a & 7) << 4)
+    # Subnormal: M / 512.
+    top := if a >= 4 then 2 elif a >= 2 then 1 else 0
+    sign | ((118 + top) << 7) | ((a << (7 - top)) & 127)
+
+INK_BF16 := [ink_bf16(b) for b in 0..256]
+
+## `INK_BF16`'s `x` times `2^p`: 0 below BF16's normal numbers, else an
+## infinity above them.
+fn ink_times(x int, p int) int
+    if x == 0 or x == 0x7fc0
+        return x
+    e := ((x >> 7) & 255) + p
+    if e < 1
+        return 0
+    if e > 254
+        return (x & 0x8000) | 0x7f80
+    (x & 0x807f) | (e << 7)
+
+## The number of the experts that row `r` of `o` is times.
+fn InkOut.scale(self, r int) float
+    if self.gs.is_empty() then 1.0 else self.gs[r / (self.rows / self.gs.len())]
+
+## Rows `r0` to `r1 - 1` of `o`.
+fn ink_rows(ds List[bytes], o InkOut, r0 int, r1 int) bytes
+    d := ds[o.wd]
+    at := o.wo
+    if o.op == INK_COPY and o.step == 1 and o.tu == 1 and r0 / o.per == (r1 - 1) / o.per
+        a := at + o.src_row(r0) * o.rb
+        return d[a..a + (r1 - r0) * o.rb]
+    mut out := List[u8]()
+    out.reserve((r1 - r0) * o.out)
+    mut u := List[int]()
+    mut q := List[int]()
+    for r in r0..r1
+        k := o.src_row(r)
+        a := at + k * o.rb
+        if o.op == INK_COPY
+            out.push_bytes(d[a..a + o.rb])
+        elif o.op == INK_REP
+            for i in 0..o.rb / 2
+                v := d.u16_le(a + 2 * i)
+                for _j in 0..o.rep
+                    out.push_u16_le(v)
+        elif o.op == INK_M4
+            sd := ds[o.sd]
+            for g in 0..o.sb
+                out.push(sd[o.so + k * o.sb + g])
+                x := d.u64_le(a + 16 * g)
+                y := d.u64_le(a + 16 * g + 8)
+                # The even numbers' bytes, then the odd ones'.
+                e := (x & LOW_NIBS) | ((y & LOW_NIBS) << 4)
+                f := ((x >> 4) & LOW_NIBS) | (((y >> 4) & LOW_NIBS) << 4)
+                out.push_u64_le(ink_spread(e & 0xffffffff) | (ink_spread(f & 0xffffffff) << 8))
+                out.push_u64_le(ink_spread(e >> 32) | (ink_spread(f >> 32) << 8))
+        elif o.op == INK_MX
+            sd := ds[o.sd]
+            for g in 0..o.sb
+                p := sd.u8(o.so + k * o.sb + g) - 127
+                for i in 0..32
+                    out.push_u16_le(ink_times(INK_BF16[d.u8(a + 32 * g + i)], p))
+        else
+            sd := ds[o.sd]
+            sa := o.so + k * o.sb
+            s := o.scale(r)
+            if o.dtype == "F32"
+                for g in 0..o.sb
+                    f := s * NV_UNITS[sd.u8(sa + g)].to_float() / 1024.0
+                    for i in 0..8
+                        b := d.u8(a + 8 * g + i)
+                        out.push_f32_le(f * NV_VALUES[b & 15].to_float())
+                        out.push_f32_le(f * NV_VALUES[b >> 4].to_float())
+                continue
+            for sb in 0..(o.sb + 15) / 16
+                have := (o.sb - 16 * sb).min(16)
+                z := nv_shift(mut u, sd, sa + 16 * sb, have / 4, 4)
+                q.clear()
+                for i in 0..16
+                    if i >= have
+                        for _j in 0..16
+                            q.push(0)
+                        continue
+                    # As `nv_part`: a scale of 8 bits is even.
+                    v := u[i] >> z
+                    m := if v > 127 then 2 else 1
+                    u[i] = v / m
+                    for j in 0..8
+                        b := d.u8(a + 128 * sb + 8 * i + j)
+                        q.push(m * NV_VALUES[b & 15])
+                        q.push(m * NV_VALUES[b >> 4])
+                push_q6_k(mut out, s * (1 << z).to_float() / 1024.0, u, q)
+    bytes.from_list(out)
+
+## The four bytes `x`, each with a zero byte after it.
+fn ink_spread(x u64) u64
+    y := (x | (x << 16)) & 0x0000ffff0000ffff
+    (y | (y << 8)) & 0x00ff00ff00ff00ff
+
+## Whether rows `r0` to `r1 - 1` of the NVFP4 matrix `o` are Q6_K value for
+## value (`nv_fits`).
+fn ink_nv_fits(ds List[bytes], o InkOut, r0 int, r1 int) bool
+    mut u := List[int]()
+    for r in r0..r1
+        s := o.scale(r).abs()
+        sa := o.so + o.src_row(r) * o.sb
+        for sb in 0..(o.sb + 15) / 16
+            if not nv_block_fits(ds[o.sd], sa + 16 * sb, (o.sb - 16 * sb).min(16) / 4, 4, s, mut u)
+                return false
+    true
+
+## A tensor of any of the names `names`, none where the file has none.
+fn InkFile.find(mut self, names List[str]) InkSrc?
+    for n in names
+        if t := self.h.get(n)
+            self.used.add(n)
+            return t
+    none
+
+fn ink_no(names List[str]) Fail
+    Fail(msg: "model.safetensors: no {names.join(" or ")}")
+
+## A small tensor's numbers.
+fn InkFile.nums(mut self, names List[str], n int) List[float] ! Fail
+    t := self.find(names) else return ink_no(names)
+    v := floats_of(self.ds[t.d], bf16_table(), t.t, names[0])?
+    if v.len() != n
+        return Fail(msg: "{names[0]}: {v.len()} numbers, expected {n}")
+    v
+
+fn InkFile.put(mut self, name str, shape List[int], v List[float])
+    mut raw := List[u8]()
+    raw.reserve(4 * v.len())
+    for x in v
+        raw.push_f32_le(x)
+    self.outs.push(InkOut(
+        name: name,
+        dtype: "F32",
+        shape: shape,
+        op: INK_OWN,
+        rows: 1,
+        out: 4 * v.len(),
+        own: raw,
+    ))
+
+## A small tensor written as it is.
+fn InkFile.same(mut self, name str, names List[str], shape List[int]) ! Fail
+    mut n := 1
+    for s in shape
+        n *= s
+    v := self.nums(names, n)?
+    self.put(name, shape, v)
+
+## The rows by `cols` numbers `v` turned to columns, the last row first
+## where `flip`.
+fn ink_turned(v List[float], cols int, flip bool) List[float]
+    rows := v.len() / cols
+    [v[(if flip then rows - 1 - r else r) * cols + c] for c in 0..cols for r in 0..rows]
+
+## The matrix `to` of `rows` by `cols`: the first of `from` (name, first row)
+## that the file has, quantized (`NAME.weight` with scales) or plain
+## (`NAME.weight` or `NAME`).
+fn InkFile.mat(mut self, to str, from List[(str, int)], rows int, cols int) ! Fail
+    for f in from
+        name := f.0
+        w := self.find(["{name}.weight", name]) else continue
+        if w.t.shape.len() != 2 or w.t.shape[0] < f.1 + rows
+            return Fail(msg: "{name}: shape {w.t.shape.join(" by ")}, expected {rows} rows from {f.1} on")
+        self.slice(to, name, w, w.t.shape[0], rows, cols, InkOut(
+            name: "",
+            dtype: "",
+            shape: [],
+            op: INK_COPY,
+            rows: rows,
+            out: 0,
+            per: rows,
+            base: f.1,
+        ))?
+        return
+    ink_no([f.0 for f in from])
+
+## The rows that `o` picks from the matrix `name` (`w`, `all` rows of `cols`)
+## as the tensors of `to`.
+fn InkFile.slice(mut self, to str, name str, w InkSrc, all int, rows int, cols int, o InkOut) ! Fail
+    rb := w.t.nbytes / all
+    mut a := o
+    a.wd = w.d
+    a.wo = w.t.off
+    a.rb = rb
+    a.rows = rows
+    s := self.find(["{name}.scales"]) else
+        half := w.t.dtype == "BF16" or w.t.dtype == "F16"
+        if not half and w.t.dtype != "F32"
+            return Fail(msg: "{name}: {w.t.dtype} weights without scales")
+        if rb != cols * (if half then 2 else 4)
+            return Fail(msg: "{name}: rows of {rb} bytes, expected {cols} numbers")
+        a.name = "{to}.weight"
+        a.dtype = w.t.dtype
+        a.shape = [rows, cols]
+        a.out = rb
+        self.outs.push(a)
+        return
+    b := self.find(["{name}.biases"]) else return Fail(msg: "{name}: scales without biases")
+    bits := rb * 8 / cols
+    n := (s.t.shape.last() else 0).max(1)
+    group := cols / n
+    if (bits != 4 and bits != 8) or rb * 8 != bits * cols
+        return Fail(msg: "{name}: {bits}-bit weights are not supported in this model (4 or 8)")
+    if not [
+        32, 64, 128,
+    ].contains(group) or n * group != cols or s.t.nbytes != 2 * n * all or b.t.nbytes != s.t.nbytes
+        return Fail(msg: "{name}: {n} scales a row of {cols} weights are not supported")
+    a.name = "{to}.weight"
+    a.dtype = "U32"
+    a.shape = [rows, rb / 4]
+    a.out = rb
+    self.outs.push(a)
+    rep := if group == 128 then 2 else 1
+    if group / rep != 64
+        self.by[to] = group / rep
+    for p in [("scales", s), ("biases", b)]
+        mut c := o
+        c.name = "{to}.{p.0}"
+        c.dtype = p.1.t.dtype
+        c.shape = [rows, n * rep]
+        c.wd = p.1.d
+        c.wo = p.1.t.off
+        c.rb = 2 * n
+        c.out = 2 * n * rep
+        c.rep = rep
+        c.op = if rep > 1 then INK_REP else INK_COPY
+        self.outs.push(c)
+
+## The experts' matrix `to` (`n` experts of `rows` by `cols`) from the first
+## of `from` (name, first row, rows from one to the next) that the file has.
+fn InkFile.experts(mut self, to str, from List[(str, int, int)], n int, rows int, cols int) ! Fail
+    for f in from
+        name := f.0
+        w := self.find(["{name}.weight"]) else continue
+        all := n * rows * f.2
+        if w.t.shape.len() != 3 or w.t.shape[0] != n or w.t.shape[1] != rows * f.2
+            return Fail(msg: "{name}.weight: shape {w.t.shape.join(" by ")}, expected {n} matrices of {rows * f.2} rows")
+        mut o := InkOut(
+            name: "",
+            dtype: "",
+            shape: [],
+            op: INK_COPY,
+            rows: n * rows,
+            out: 0,
+            per: rows,
+            stride: rows * f.2,
+            base: f.1,
+            step: f.2,
+        )
+        s := self.h.get("{name}.scales") else
+            self.slice(to, name, w, all, n * rows, cols, o)?
+            return
+        if s.t.dtype != "U8" and s.t.dtype != "F8_E4M3"
+            self.slice(to, name, w, all, n * rows, cols, o)?
+            return
+        self.used.add("{name}.scales")
+        o.name = "{to}.weight"
+        o.wd = w.d
+        o.wo = w.t.off
+        o.rb = w.t.nbytes / all
+        o.sd = s.d
+        o.so = s.t.off
+        o.sb = s.t.nbytes / all
+        o.shape = [n, rows, cols]
+        if o.rb == cols and o.sb * 32 == cols
+            o.op = INK_MX
+            o.dtype = "BF16"
+            o.out = 2 * cols
+            self.outs.push(o)
+            return
+        if o.rb * 2 == cols and o.sb * 32 == cols
+            o.op = INK_M4
+            o.dtype = "MXFP4"
+            o.out = 17 * o.sb
+            self.outs.push(o)
+            return
+        if o.rb * 2 != cols or o.sb * 16 != cols or cols % 64 != 0
+            return Fail(msg: "{name}: rows of {o.rb} bytes with {o.sb} scales for {cols} weights are not NVFP4, MXFP4 or MXFP8")
+        o.op = INK_NV
+        if g := self.find(["{name}.global_scale"])
+            o.gs = [v / 2688.0 for v in floats_of(self.ds[g.d], bf16_table(), g.t, name)?]
+        elif g := self.find(["{name}.weight_scale_2"])
+            o.gs = floats_of(self.ds[g.d], bf16_table(), g.t, name)?
+        if not o.gs.is_empty() and o.gs.len() != n
+            return Fail(msg: "{name}: {o.gs.len()} scales for {n} experts")
+        # Rows that are not whole super-blocks: the down matrices' alone take
+        # zeros after them (`Moe.dpad`).
+        whole := cols % 256 == 0 or to.ends_with("ffn_down_exps")
+        ds := self.ds
+        o1 := o
+        parts := [ink_nv_fits(ds, o1, e * rows, (e + 1) * rows) par for e in 0..n]
+        if whole and parts.all(|x| x)
+            o.dtype = "Q6_K"
+            o.shape = [n, rows, (cols + 255) / 256 * 256]
+            o.out = (cols + 255) / 256 * 210
+        else
+            o.dtype = "F32"
+            o.out = 4 * cols
+        self.outs.push(o)
+        return
+    ink_no([f.0 for f in from])
+
+## The configuration's number `key`, mlx-vlm's default where it has none.
+fn ink_int(c Json, key str, dflt int) int
+    c.int(key) else dflt
+
+fn ink_num(c Json, key str, dflt float) float
+    c.num(key) else dflt
+
+## The loop of the configuration, none for plain Inkling 2.
+fn ink_loop(c Json) Json?
+    l := c.get("loop_config") else return none
+    if l.int("core_start") == none then none else l
+
+fn is_ink_arch(arch str) bool
+    arch == "inkling2" or arch == "inkling2_loop"
+
+## Why this build does not run the Inkling 2 configuration `c`, "" where it
+## does.
+fn mlx_ink_why(c Json, mt str) str
+    if l := ink_loop(c)
+        if l.flag("is_varloop", false)
+            return "this build does not run an MLX {mt} with loops of varying length yet"
+    elif mt.starts_with("inkling2_loop")
+        return "this build does not run an MLX {mt} without loop_config"
+    for kv in [
+        ("q_bias", false),
+        ("o_bias", false),
+        ("use_value_norm_no_gamma", true),
+        ("attn_res_normalize_values", true),
+    ]
+        if c.flag(kv.0, kv.1) != kv.1
+            return "this build does not run an MLX {mt} with {kv.0} {not kv.1}"
+    if ink_int(c, "n_shared_experts", 0) != 0
+        return "this build does not run an MLX {mt} with shared experts"
+    if ink_int(c, "swa_num_attention_heads", 48) != ink_int(c, "num_attention_heads", 48)
+        or ink_int(c, "swa_num_key_value_heads", 8) != ink_int(c, "num_key_value_heads", 8)
+        or ink_int(c, "swa_head_dim", 128) != ink_int(c, "head_dim", 128)
+        return "this build does not run an MLX {mt} whose window layers have heads of their own"
+    ""
+
+## Which layers read a window: as the configuration lists them, else all but
+## every sixth.
+fn ink_window(c Json, n int) List[bool]
+    kinds := c.arr("layer_types") else []
+    if not kinds.is_empty()
+        return [i < kinds.len() and kinds[i].as_str() == "hybrid_sliding" for i in 0..n]
+    ids := c.arr("local_layer_ids") else return [(i + 1) % 6 != 0 for i in 0..n]
+    ns := [v.as_int() else -1 for v in ids]
+    [ns.contains(i) for i in 0..n]
+
+## The metadata llama.cpp's converter writes (conversion/inkling2.py).
+fn ink_meta(mut g Gguf, c Json, top Json, a str)
+    n := ink_int(c, "num_hidden_layers", 48)
+    hd := ink_int(c, "head_dim", 128)
+    set_str(mut g, "general.architecture", a)
+    for kv in [
+        ("block_count", n),
+        ("context_length", ink_int(c, "max_position_embeddings", ink_int(c, "model_max_length", 1048576))),
+        ("embedding_length", ink_int(c, "hidden_size", 4608)),
+        ("feed_forward_length", ink_int(c, "intermediate_size", 2304)),
+        ("expert_feed_forward_length", ink_int(c, "intermediate_size", 2304)),
+        ("attention.head_count", ink_int(c, "num_attention_heads", 48)),
+        ("attention.head_count_kv", ink_int(c, "num_key_value_heads", 8)),
+        ("attention.key_length", hd),
+        ("attention.value_length", hd),
+        ("attention.sliding_window", ink_int(c, "sliding_window_size", 1024)),
+        ("attention.relative_length", ink_int(c, "d_rel", 16)),
+        ("attention.relative_extent", ink_int(c, "rel_extent", 1024)),
+        ("attention.log_scale_floor", ink_int(c, "log_scaling_n_floor", 128000)),
+        ("attn_res.block_size", ink_int(c, "n_layers_per_attn_res_block", 6)),
+        ("shortconv.l_cache", ink_int(c, "conv_kernel_size", ink_int(c, "sconv_kernel_size", 4))),
+        ("expert_count", ink_int(c, "n_routed_experts", 384)),
+        ("expert_used_count", ink_int(c, "num_experts_per_tok", 8)),
+        ("expert_weights_norm", 1),
+        ("rope.dimension_count", 0),
+        ("vocab_size", ink_int(c, "vocab_size", 201024)),
+        ("vocab_size_unpadded", ink_int(c, "unpadded_vocab_size", 200058)),
+    ]
+        set_int(mut g, "{a}.{kv.0}", kv.1)
+    for kv in [
+        ("attention.layer_norm_rms_epsilon", ink_num(c, "rms_norm_eps", 0.000001)),
+        ("attention.qk_clip", ink_num(c, "qk_l2_clip_threshold", 22.627416997969522)),
+        ("attention.relative_clip", ink_num(c, "rel_l2_clip_threshold", 8.0)),
+        ("attention.log_scale_alpha", ink_num(c, "log_scaling_alpha", 0.1)),
+        ("expert_weights_scale", ink_num(c, "route_scale", 8.0)),
+        ("activation.situ_beta", ink_num(c, "mlp_gate_softcap", 4.0)),
+        ("activation.situ_linear_beta", ink_num(c, "mlp_up_softcap", 25.0)),
+        ("final_logit_softcapping", ink_num(c, "final_logit_softcapping", 30.0)),
+    ]
+        set_float(mut g, "{a}.{kv.0}", kv.1)
+    set_ints(
+        mut g,
+        "{a}.attention.sliding_window_pattern",
+        [if w then 1 else 0 for w in ink_window(c, n)],
+    )
+    if l := ink_loop(c)
+        set_int(mut g, "{a}.loop.start", ink_int(l, "core_start", 0))
+        set_int(mut g, "{a}.loop.end", ink_int(l, "core_end", 0))
+        set_int(mut g, "{a}.loop.count", ink_int(l, "num_passes", 1))
+        set_int(mut g, "{a}.loop.gate_rank", ink_int(l, "gate_rank", 1))
+        set_int(mut g, "{a}.loop.varying", 0)
+    eos := c.int("eos_token_id") else (top.int("eos_token_id") else 200006)
+    set_int(mut g, "tokenizer.ggml.eos_token_id", eos)
+
+## Every tensor of the graph of the configuration `c`, from `f`'s.
+fn InkFile.plan(mut self, c Json) ! Fail
+    n := ink_int(c, "num_hidden_layers", 48)
+    dim := ink_int(c, "hidden_size", 4608)
+    nh := ink_int(c, "num_attention_heads", 48)
+    nk := ink_int(c, "num_key_value_heads", 8)
+    hd := ink_int(c, "head_dim", 128)
+    nr := ink_int(c, "d_rel", 16)
+    nc := ink_int(c, "conv_kernel_size", ink_int(c, "sconv_kernel_size", 4))
+    ne := ink_int(c, "n_routed_experts", 384)
+    ffn := ink_int(c, "intermediate_size", 2304)
+    vocab := ink_int(c, "vocab_size", 201024)
+    window := ink_window(c, n)
+    q := nh * hd
+    k := nk * hd
+    tops := ["language_model.model.", "model.language_model.", "model."]
+    tn := |s str| ["{t}{s}" for t in tops]
+    self.mat(
+        "token_embd",
+        [(x, 0) for x in tn("embed_tokens").concat(["model.embed"])],
+        vocab,
+        dim,
+    )?
+    self.mat("output", [("language_model.lm_head", 0), ("lm_head", 0)], vocab, dim)?
+    self.same("token_embd_norm.weight", tn("embed_norm.weight"), [dim])?
+    self.same("output_norm.weight", tn("norm.weight"), [dim])?
+    self.same("output_res_query.weight", tn("final_input.query"), [dim])?
+    mut start := 0
+    mut end := 0
+    mut rank := 0
+    if l := ink_loop(c)
+        start = ink_int(l, "core_start", 0)
+        end = ink_int(l, "core_end", 0)
+        rank = ink_int(l, "gate_rank", 1)
+    # One tensor for all the loop's layers, or one a layer.
+    mut msgs := List[float]()
+    many := tn("message_queries").concat(tn("message_input.query"))
+    if many.any(|x| self.h.contains(x))
+        msgs = self.nums(many, (end - start) * 4 * dim)?
+    for i in 0..n
+        b := "blk.{i}."
+        p := |s str| ["{t}layers.{i}.{s}" for t in tops]
+        # The three writers' names of a tensor of the layer.
+        any3 := |v str, h str, o str| p(v).concat(p(h)).concat(p(o))
+        full := not window[i]
+        # The fused matrix that holds the queries' rows, and the rows before
+        # each product's: queries, keys and values of a window layer,
+        # biases, gate, sink.
+        fused := if full then "attn.q_proj" else "attn.in_proj"
+        kv := if full then 0 else 2 * k
+        at := |s str, o str, r int| [
+            (x, 0)
+            for x in p("self_attn.{s}")
+        ].concat([(x, r) for x in p(o)])
+        self.mat("{b}attn_q", at("q_proj", fused, 0), q, dim)?
+        self.mat(
+            "{b}attn_k",
+            at("k_proj", if full then "attn.k_proj" else fused, if full then 0 else q),
+            k,
+            dim,
+        )?
+        self.mat(
+            "{b}attn_v",
+            at("v_proj", if full then "attn.v_proj" else fused, if full then 0 else q + k),
+            k,
+            dim,
+        )?
+        self.mat("{b}attn_rel", at("r_proj", fused, q + kv), nh * nr, dim)?
+        self.mat("{b}attn_gate", at("gate_proj", fused, q + kv + nh * nr), q, dim)?
+        self.mat("{b}attn_sink_proj", at("sink_proj", fused, 2 * q + kv + nh * nr), nh, dim)?
+        self.mat("{b}attn_output", at("o_proj", "attn.o_proj", 0), dim, q)?
+        self.same(
+            "{b}attn_q_clip.weight",
+            any3("self_attn.q_scale", "self_attn.q_l2_clip.scale", "attn.q_scale"),
+            [nh, hd],
+        )?
+        self.same(
+            "{b}attn_rel_clip.weight",
+            any3("self_attn.rel_scale", "self_attn.rel_l2_clip.scale", "attn.r_scale"),
+            [nh, nr],
+        )?
+        # The table's distances: the window's, or `rel_extent`.
+        rel := any3("self_attn.rel_proj", "self_attn.rel_logits_proj.proj", "attn.rel_proj")
+        ext := if full then ink_int(c, "rel_extent", 1024) else ink_int(
+            c,
+            "sliding_window_size",
+            1024,
+        )
+        self.put(
+            "{b}attn_rel_bias.weight",
+            [ext, nr],
+            ink_turned(self.nums(rel, nr * ext)?, ext, false),
+        )
+        for s in ["k", "v"]
+            sc := "self_attn.{s}_sconv"
+            if full
+                st := self.nums(p("{sc}.static_weight").concat(p("attn.{s}_static")), nc * k)?
+                self.put("{b}attn_{s}_conv.weight", [k, nc], ink_turned(st, k, true))
+                self.mat(
+                    "{b}attn_{s}_conv_proj",
+                    at("{s}_sconv.weight_proj", "attn.{s}_proj", k),
+                    nk * nc,
+                    dim,
+                )?
+                self.same(
+                    "{b}attn_{s}_inp_norm.weight",
+                    p("{s}_input_layernorm.weight").concat(p("{s}_input_norm.weight")),
+                    [dim],
+                )?
+            else
+                self.same(
+                    "{b}attn_{s}_conv.weight",
+                    any3("{sc}.conv.weight", "{sc}.conv1d.weight", "attn.{s}_conv"),
+                    [k, nc],
+                )?
+        if full
+            self.same(
+                "{b}attn_q_inp_norm.weight",
+                p("q_input_layernorm.weight").concat(p("q_input_norm.weight")),
+                [dim],
+            )?
+        else
+            self.same(
+                "{b}attn_norm.weight",
+                p("input_layernorm.weight").concat(p("attn_norm.weight")),
+                [dim],
+            )?
+        self.same(
+            "{b}attn_post_conv.weight",
+            any3("attn_sconv.conv.weight", "post_attention_convolution.conv1d.weight", "attn_conv"),
+            [dim, nc],
+        )?
+        self.same(
+            "{b}ffn_post_conv.weight",
+            any3("mlp_sconv.conv.weight", "post_mlp_convolution.conv1d.weight", "mlp_conv"),
+            [dim, nc],
+        )?
+        self.same(
+            "{b}ffn_norm.weight",
+            p("post_attention_layernorm.weight").concat(p("mlp_norm.weight")),
+            [dim],
+        )?
+        if i > 0
+            self.same(
+                "{b}attn_res_query.weight",
+                p("attention_input.query").concat(p("attn_input.query")),
+                [if full then 3 else 1, dim],
+            )?
+        self.same("{b}ffn_res_query.weight", p("mlp_input.query"), [dim])?
+        self.same(
+            "{b}ffn_gate_inp.weight",
+            any3("mlp.gate_weight", "mlp.gate.weight", "mlp.router_weight"),
+            [ne, dim],
+        )?
+        self.same(
+            "{b}exp_probs_b.bias",
+            any3(
+                "mlp.e_score_correction_bias",
+                "mlp.gate.e_score_correction_bias",
+                "mlp.router_bias",
+            ),
+            [ne],
+        )?
+        # Gate and up in one matrix take turns, a row each.
+        both := p("mlp.experts.gate_up_proj").concat(p("mlp.experts.w13"))
+        self.experts(
+            "{b}ffn_gate_exps",
+            [(x, 0, 1) for x in p("mlp.switch_mlp.gate_proj")].concat([(x, 0, 2) for x in both]),
+            ne,
+            ffn,
+            dim,
+        )?
+        self.experts(
+            "{b}ffn_up_exps",
+            [(x, 0, 1) for x in p("mlp.switch_mlp.up_proj")].concat([(x, 1, 2) for x in both]),
+            ne,
+            ffn,
+            dim,
+        )?
+        self.experts(
+            "{b}ffn_down_exps",
+            [
+                (x, 0, 1)
+                for x in p("mlp.switch_mlp.down_proj")
+                    .concat(p("mlp.experts.down_proj"))
+                    .concat(p("mlp.experts.w2"))
+            ],
+            ne,
+            dim,
+            ffn,
+        )?
+        if i >= start and i < end
+            self.loop(b, p(""), i - start, dim, rank, msgs)?
+
+## The gates and message queries of the loop's layer `i`, `b` in the graph,
+## in the order queries, keys, values, MLP.
+fn InkFile.loop(mut self, b str, ps List[str], i int, dim int, rank int, msgs List[float]) ! Fail
+    p := |s str| ["{x}{s}" for x in ps]
+    if msgs.is_empty()
+        self.same("{b}loop_msg_query.weight", p("loop_message.query"), [4, dim])?
+    else
+        self.put("{b}loop_msg_query.weight", [4, dim], msgs[4 * dim * i..4 * dim * (i + 1)])
+    kinds := [("q", "attn"), ("k", "k"), ("v", "v"), ("ffn", "mlp")]
+    fused := p("loop_down").any(|x| self.h.contains(x))
+    if fused
+        # Four of [2, dim, rank], the input's part and the message's; four of
+        # [rank, 2 dim], the gain and the forget gate side by side, turned.
+        down := self.nums(p("loop_down"), 8 * dim * rank)?
+        gf := self.nums(p("loop_gain_forget"), 8 * dim * rank)?
+        for j in 0..4
+            c := "{b}loop_{kinds[j].0}_ctrl"
+            m := 2 * dim * rank
+            self.put(
+                "{c}_down.weight",
+                [rank, 2 * dim],
+                ink_turned(down[j * m..(j + 1) * m], rank, false),
+            )
+            t := ink_turned(gf[j * m..(j + 1) * m], 2 * dim, false)
+            self.put("{c}_gain.weight", [dim, rank], t[0..dim * rank])
+            self.put("{c}_forget.weight", [dim, rank], t[dim * rank..])
+        return
+    for kd in kinds
+        c := "{b}loop_{kd.0}_ctrl"
+        g := if kd.0 == "q" or kd.0 == "ffn" then (if kd.0 == "q" then "q" else "mlp") else kd.0
+        names := |v str, h str| p("controllers.{kd.1}.{v}").concat(p("{g}_message_gate.{h}.weight"))
+        self.same("{c}_down.weight", names("down_weight", "down_proj"), [rank, 2 * dim])?
+        self.same("{c}_gain.weight", names("gain_weight", "message_gate_proj"), [dim, rank])?
+        self.same("{c}_forget.weight", names("forget_weight", "forget_gate_proj"), [dim, rank])?
+
+## The first tensor of the language model that no part of the graph read, ""
+## for none: the vision tower and the draft heads are left out.
+fn InkFile.unread(self) str
+    for name, _t in self.h
+        if self.used.contains(name)
+            continue
+        if ["visual", "vision_", "multi_modal", "mtp.", "markov"].any(|s| name.contains(s))
+            continue
+        return name
+    ""
+
+## A piece of the file: rows `a` to `b - 1` of tensor `i`.
+struct InkPiece
+    i int
+    a int
+    b int
+
+## Bytes of a piece, and the pieces made at once.
+INK_PIECE := 4194304
+
+INK_PIECES := 32
+
+fn ink_pieces(outs List[InkOut]) List[InkPiece]
+    mut ps := List[InkPiece]()
+    for i in 0..outs.len()
+        o := outs[i]
+        step := (INK_PIECE / o.out.max(1)).max(1)
+        mut a := 0
+        while a < o.rows
+            ps.push(InkPiece(i: i, a: a, b: (a + step).min(o.rows)))
+            a += step
+    ps
+
+## Pieces `k` to `e - 1` of the file.
+fn ink_batch(ds List[bytes], outs List[InkOut], ps List[InkPiece], k int, e int) List[bytes]
+    [
+        if outs[ps[j].i].op == INK_OWN then bytes.from_list(outs[ps[j].i].own) else ink_rows(
+            ds,
+            outs[ps[j].i],
+            ps[j].a,
+            ps[j].b,
+        ) par
+        for j in k..e
+    ]
+
+## The file of the header `head` and the tensors `outs` at `path`; whether it
+## could be written.
+fn ink_write(path str, ds List[bytes], outs List[InkOut], head bytes) bool
+    mut f := file.create(path) else return false
+    f.write_bytes(head) else return false
+    ps := ink_pieces(outs)
+    mut k := 0
+    while k < ps.len()
+        e := (k + INK_PIECES).min(ps.len())
+        for x in ink_batch(ds, outs, ps, k, e)
+            f.write_bytes(x) else return false
+        k = e
+    f.close() else return false
+    true
+
+## The tensors of the directory `dir`, over its parts.
+fn ink_open(dir str)(InkFile, str) ! Fail
+    whole := "{dir}/model.safetensors"
+    names := if fs.exists(whole) then ["model.safetensors"] else mlx_parts(dir)
+    if names.is_empty()
+        return Fail(msg: "cannot map {whole}")
+    mut f := InkFile(ds: [], h: Map[str, InkSrc](), used: Set[str](), outs: [], by: Map[str, int]())
+    # What a kept copy is named by: the parts' sizes and times.
+    mut size := 0
+    mut time := 0
+    for n in names
+        d := fs.map("{dir}/{n}") else return Fail(msg: "cannot read {dir}/{n}")
+        m := fs.metadata("{dir}/{n}") else return Fail(msg: "cannot read {dir}/{n}")
+        size += m.size
+        time = time.max(m.modified_ms)
+        for k, t in read_header(d)?
+            f.h[k] = InkSrc(d: f.ds.len(), t: t)
+        f.ds.push(d)
+    (f, "{size}-{time}")
+
+## The weights of the Inkling 2 directory `dir` and a GGUF header for them.
+fn mlx_ink_gguf(dir str, top Json)(bytes, Gguf) ! Fail
+    c := top.get("text_config") else top
+    mut f, key := ink_open(dir)?
+    mut g := Gguf(version: 3, meta: Map[str, GVal](), tensors: Map[str, TensorInfo](), names: [])
+    ink_meta(mut g, c, top, if ink_loop(c) == none then "inkling2" else "inkling2_loop")
+    f.plan(c)?
+    d, mapped := ink_file(f, "ink", key)?
+    ink_fill(mut g, d, f.by, ink_int(c, "n_routed_experts", 384))?
+    g.d_map = mapped
+    (d, g)
+
+## The file of `f`'s planned weights as the graph reads them (`kind` starts a
+## kept one's name), and whether it is a file's mapping.
+fn ink_file(f InkFile, kind str, key str)(bytes, bool) ! Fail
+    odd := f.unread()
+    if odd != ""
+        return Fail(msg: "this build does not read {odd}")
+    infos := [
+        TensorInfo(dtype: o.dtype, shape: o.shape, off: 0, nbytes: o.nbytes())
+        for o in f.outs
+    ]
+    mut size := 0
+    for t in infos
+        size += t.nbytes
+    head := mlx_join_head([MlxPart(names: [o.name for o in f.outs], infos: infos)])?
+    total := head.len() + size
+    ds := f.ds
+    outs := f.outs
+    if key != ""
+        if v := mlx_wide_put(
+            "{kind}{total}-{key}.wide",
+            total,
+            |path str| ink_write(path, ds, outs, head),
+        )
+            return (v, true)
+        if total > widen_mem_max() and (env.get("AIL_LLM_WIDEN_MEM") else "") == ""
+            return Fail(msg: "the weights are written once more as the model loads, {total / 1000000} MB, and {fs.temp_dir()} has no room for them: AIL_LLM_WIDEN_CACHE=DIR names another place (kept for later loads), AIL_LLM_WIDEN_MEM=1 takes memory")
+    mut buf := List[u8]()
+    buf.reserve(total)
+    buf.push_bytes(head)
+    ps := ink_pieces(outs)
+    mut k := 0
+    while k < ps.len()
+        e := (k + INK_PIECES).min(ps.len())
+        for x in ink_batch(ds, outs, ps, k, e)
+            buf.push_bytes(x)
+        k = e
+    (bytes.from_list(buf), false)
+
+## The tensors of the file `d` in the header `g`, `n` experts a layer; `by`
+## is `InkFile.by`.
+fn ink_fill(mut g Gguf, d bytes, by Map[str, int], n int) ! Fail
+    h := read_header(d)?
+    mut half := "BF16"
+    for name, t in h
+        if name.ends_with(".scales")
+            half = t.dtype
+    bf := if half == "F16" then f16_table() else bf16_table()
+    g.bf16 = half == "BF16"
+    g.hf_heads = true
+    gs := MlxGroups(group: 64, by: by, low: Map[str, int]())
+    mut names := h.keys()
+    names.sort(by: |k| h[k].off)
+    for name in names
+        if name.ends_with(".scales") or name.ends_with(".biases")
+            continue
+        t := h[name]
+        base := name.strip_suffix(".weight") else name
+        if not h.contains("{base}.scales")
+            g.tensors[name] = t
+            g.names.push(name)
+            continue
+        m := mlx_qlin(d, bf, h, base, gs, half)?
+        g.mlx[base] = m
+        g.tensors[name] = TensorInfo(dtype: "MLX", shape: [m.rows, m.cols], off: m.woff, nbytes: 0)
+        g.names.push(name)
+        if not base.ends_with("_exps")
+            continue
+        # Where each expert's rows start (`Moe.xo`).
+        p := base.split(".ffn_")[0]
+        kind := if base.ends_with("gate_exps") then 0 elif base.ends_with("up_exps") then 1 else 2
+        mut xo := g.mlx_xo.get(p) else [0 for _i in 0..9 * n]
+        for e in 0..n
+            r := qlin_rows(m, e * m.rows / n, (e + 1) * m.rows / n)
+            at := 3 * (3 * e + kind)
+            xo[at] = r.woff
+            xo[at + 1] = r.soff
+            xo[at + 2] = r.boff
+        g.mlx_xo[p] = xo
+
+## The tensors `ts` (name, type, shape, bytes) as an open directory (tests).
+fn ink_test_dir(ts List[(str, str, List[int], List[u8])]) InkFile
+    mut f := InkFile(ds: [], h: Map[str, InkSrc](), used: Set[str](), outs: [], by: Map[str, int]())
+    mut raw := List[u8]()
+    for t in ts
+        f.h[t.0] = InkSrc(d: 0, t: TensorInfo(
+            dtype: t.1,
+            shape: t.2,
+            off: raw.len(),
+            nbytes: t.3.len(),
+        ))
+        raw.push_bytes(bytes.from_list(t.3))
+    f.ds.push(bytes.from_list(raw))
+    f
+
+## The bytes of `f`'s tensor `i` to write, in pieces of `n` rows.
+fn ink_test_out(f InkFile, i int, n int) bytes
+    o := f.outs[i]
+    mut a := 0
+    mut parts := List[bytes]()
+    while a < o.rows
+        parts.push(ink_rows(f.ds, o, a, (a + n).min(o.rows)))
+        a += n
+    bytes.concat(parts)
+
+@test fn e4m3_bytes_times_powers_of_two_are_bf16_numbers()
+    bf := bf16_table()
+    for b in 0..256
+        if (b & 127) == 127
+            continue
+        assert_eq(bf[INK_BF16[b]], E4M3[b])
+        assert_eq(bf[ink_times(INK_BF16[b], -20)], E4M3[b] / 1048576.0)
+        assert_eq(bf[ink_times(INK_BF16[b], 3)], 8.0 * E4M3[b])
+    assert_eq(ink_times(INK_BF16[1], -127), 0)
+
+## Two experts of 3 gate and 3 up rows that take turns: each matrix gets its
+## own rows, as Q6_K where a row's scales allow it.
+@test fn experts_that_take_turns_come_apart() !
+    n := 2
+    ffn := 3
+    cols := 256
+    mut w := List[u8]()
+    mut s := List[u8]()
+    for r in 0..n * 2 * ffn
+        for i in 0..cols / 2
+            w.push(((37 * i + 11 * r + i * i) % 256).to_u8())
+        for i in 0..cols / 16
+            s.push((60 + (3 * i + 5 * r) % 24).to_u8())
+    mut gs := List[u8]()
+    for v in [2688.0, 672.0]
+        gs.push_f32_le(v)
+    mut mx := List[u8]()
+    mut ms := List[u8]()
+    for r in 0..n * 2 * ffn
+        for i in 0..cols
+            mx.push(((29 * i + 7 * r) % 127).to_u8())
+        for i in 0..cols / 32
+            ms.push((120 + (i + r) % 9).to_u8())
+    mut f := ink_test_dir([
+        ("a.weight", "U32", [n, 2 * ffn, cols / 8], w),
+        ("a.scales", "U8", [n, 2 * ffn, cols / 16], s),
+        ("a.global_scale", "F32", [n], gs),
+        ("b.weight", "U32", [n, 2 * ffn, cols / 4], mx),
+        ("b.scales", "U8", [n, 2 * ffn, cols / 32], ms),
+    ])
+    for k in ["a", "b"]
+        f.experts("{k}_gate", [("none", 0, 1), (k, 0, 2)], n, ffn, cols)?
+        f.experts("{k}_up", [(k, 1, 2)], n, ffn, cols)?
+    assert_eq([o.dtype for o in f.outs], ["Q6_K", "Q6_K", "BF16", "BF16"])
+    assert_eq(f.unread(), "")
+    ht := f16_table()
+    for up in 0..2
+        for step in [1, 4]
+            d := ink_test_out(f, up, step)
+            assert_eq(d.len(), f.outs[up].nbytes())
+            mut g := Gguf(
+                version: 3,
+                meta: Map[str, GVal](),
+                tensors: Map[str, TensorInfo](),
+                names: ["w.weight"],
+            )
+            g.tensors["w.weight"] = TensorInfo(
+                dtype: "Q6_K",
+                shape: [n * ffn, cols],
+                off: 0,
+                nbytes: d.len(),
+            )
+            q := glin(d, g, "w")?
+            x := ink_test_out(f, 2 + up, step)
+            bf := bf16_table()
+            for r in 0..n * ffn
+                k := r / ffn * 2 * ffn + r % ffn * 2 + up
+                scale := if r < ffn then 1.0 else 0.25
+                got := dequant_row(d, q, ht, r)
+                for i in 0..cols
+                    b := w[k * cols / 2 + i / 2].to_int()
+                    v := NV_VALUES[(b >> (4 * (i % 2))) & 15].to_float() / 2.0
+                    assert_eq(got[i], scale * v * E4M3[s[k * cols / 16 + i / 16].to_int()])
+                    p := ms[k * cols / 32 + i / 32].to_int() - 127
+                    e := E4M3[mx[k * cols + i].to_int()] * 2.0.pow(p.to_float())
+                    assert_eq(bf[x.u16_le(2 * (r * cols + i))], e)
+
+## Rows 2 to 4 of a fused matrix with a scale for 128 weights: the weights of
+## those rows, with scales for 64.
+@test fn a_fused_matrix_gives_its_rows() !
+    cols := 256
+    bf := bf16_table()
+    d0, m0 := test_layer(6, cols, 8)
+    code := d0[m0.woff..m0.woff + 6 * cols].to_list()
+    mut sc := List[u8]()
+    mut bi := List[u8]()
+    for i in 0..12
+        sc.push_u16_le(0x3c00 + 5 * i)
+        bi.push_u16_le(0xbd00 + 3 * i)
+    mut f := ink_test_dir([
+        ("a.weight", "U32", [6, cols / 4], code),
+        ("a.scales", "BF16", [6, 2], sc),
+        ("a.biases", "BF16", [6, 2], bi),
+    ])
+    f.mat("b", [("none", 0), ("a", 2)], 3, cols)?
+    assert_eq([o.name for o in f.outs], ["b.weight", "b.scales", "b.biases"])
+    assert_eq(f.outs[1].shape, [3, 4])
+    w := ink_test_out(f, 0, 2)
+    s := ink_test_out(f, 1, 2)
+    b := ink_test_out(f, 2, 3)
+    for r in 0..3
+        for i in 0..cols
+            assert_eq(w[r * cols + i], code[(r + 2) * cols + i])
+        for g in 0..4
+            assert_eq(bf[s.u16_le(2 * (4 * r + g))], bf[0x3c00 + 5 * (2 * (r + 2) + g / 2)])
+            assert_eq(bf[b.u16_le(2 * (4 * r + g))], bf[0xbd00 + 3 * (2 * (r + 2) + g / 2)])
+
+## MXFP4 rows as GGUF blocks hold the numbers they held, and the rows of a
+## head's three updates go one update after the other.
+@test fn mxfp4_rows_and_turned_rows() !
+    cols := 64
+    code := [((i * 37 + 11) % 256).to_u8() for i in 0..2 * 3 * cols / 2]
+    sc := [(120 + i).to_u8() for i in 0..12]
+    mut f := ink_test_dir([("a.weight", "U32", [2, 3, cols / 8], code), ("a.scales", "U8", [2, 3, 2], sc)])
+    f.experts("b", [("a", 0, 1)], 2, 3, cols)?
+    assert_eq(f.outs[0].dtype, "MXFP4")
+    w := ink_test_out(f, 0, 4)
+    assert_eq(w.len(), 6 * 2 * 17)
+    for r in 0..6
+        for i in 0..cols
+            b := 17 * (2 * r + i / 32)
+            c := code[(r * cols + i) / 2].to_int()
+            assert_eq(w.u8(b), 120 + 2 * r + i / 32)
+            assert_eq((w.u8(b + 1 + i % 16) >> (i % 32 / 16 * 4)) & 15, (c >> (i % 2 * 4)) & 15)
+    # Two heads of two rows, three updates each.
+    assert_eq([ink_turn(r, 2, 2, 3) for r in 0..12], [0, 1, 6, 7, 2, 3, 8, 9, 4, 5, 10, 11])
+
+## A tensor of numbers that look random (tests).
+fn ink_test_f32(name str, shape List[int], k int)(str, str, List[int], List[u8])
+    mut raw := List[u8]()
+    mut n := 1
+    for s in shape
+        n *= s
+    for i in 0..n
+        raw.push_f32_le((((i + 3) * (i + k) * 7919 + k * 104729) % 2001 - 1000).to_float() / 2500.0)
+    (name, "F32", shape, raw)
+
+## A looped model of random numbers with mlx-vlm's names: the file's layers
+## are the loop's whatever the pass, and tokens together give the numbers of
+## one after the other.
+@test fn a_looped_model_runs() !
+    c := parse_json("\{\"model_type\":\"inkling2_loop\",\"hidden_size\":32,\"num_hidden_layers\":6,\"vocab_size\":40,\"unpadded_vocab_size\":32,\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":16,\"swa_num_attention_heads\":2,\"swa_num_key_value_heads\":1,\"swa_head_dim\":16,\"sliding_window_size\":4,\"local_layer_ids\":[0,2,4,5],\"d_rel\":2,\"rel_extent\":6,\"log_scaling_n_floor\":2,\"intermediate_size\":8,\"n_routed_experts\":4,\"num_experts_per_tok\":2,\"n_layers_per_attn_res_block\":2,\"loop_config\":\{\"core_start\":2,\"core_end\":4,\"num_passes\":2,\"gate_rank\":3,\"is_varloop\":false}}") else unreachable("json")
+    assert_eq(mlx_why(c), "")
+    mut ts := List[(str, str, List[int], List[u8])]()
+    mut seed := 7
+    t := "language_model.model."
+    mut all := [
+        ("{t}embed_tokens.weight", [40, 32]),
+        ("language_model.lm_head.weight", [40, 32]),
+        ("{t}embed_norm.weight", [32]),
+        ("{t}norm.weight", [32]),
+        ("{t}final_input.query", [32]),
+        ("{t}message_queries", [2, 4, 32]),
+    ]
+    for i in 0..6
+        full := i == 1 or i == 3
+        l := "{t}layers.{i}."
+        a := "{l}self_attn."
+        for kv in [("q", 32), ("k", 16), ("v", 16), ("r", 4), ("o", 32), ("gate", 32), ("sink", 2)]
+            all.push(("{a}{kv.0}_proj.weight", [kv.1, 32]))
+        all.push(("{a}q_scale", [2, 16]))
+        all.push(("{a}rel_scale", [2, 2]))
+        all.push(("{a}rel_proj", [2, if full then 6 else 4]))
+        for s in ["k", "v"]
+            if full
+                all.push(("{a}{s}_sconv.static_weight", [4, 16]))
+                all.push(("{a}{s}_sconv.weight_proj.weight", [4, 32]))
+            else
+                all.push(("{a}{s}_sconv.conv.weight", [16, 4, 1]))
+        norms := if full then [
+            "q_input",
+            "k_input",
+            "v_input",
+            "post_attention",
+        ] else ["input", "post_attention"]
+        for s in norms
+            all.push(("{l}{s}_layernorm.weight", [32]))
+        for s in ["attn", "mlp"]
+            all.push(("{l}{s}_sconv.conv.weight", [32, 4, 1]))
+        if i > 0
+            all.push(("{l}attention_input.query", if full then [3, 32] else [32]))
+        all.push(("{l}mlp_input.query", [32]))
+        all.push(("{l}mlp.gate_weight", [4, 32]))
+        all.push(("{l}mlp.e_score_correction_bias", [4]))
+        for kv in [("gate", 8, 32), ("up", 8, 32), ("down", 32, 8)]
+            all.push(("{l}mlp.switch_mlp.{kv.0}_proj.weight", [4, kv.1, kv.2]))
+        if i == 2 or i == 3
+            for s in ["attn", "k", "v", "mlp"]
+                all.push(("{l}controllers.{s}.down_weight", [3, 64]))
+                all.push(("{l}controllers.{s}.gain_weight", [32, 3]))
+                all.push(("{l}controllers.{s}.forget_weight", [32, 3]))
+    for x in all
+        seed += 13
+        ts.push(ink_test_f32(x.0, x.1, seed))
+    mut whole := ink_test_dir(ts)
+    whole.plan(c)?
+    d, mapped := ink_file(whole, "ink", "")?
+    assert(not mapped)
+    mut g := Gguf(version: 3, meta: Map[str, GVal](), tensors: Map[str, TensorInfo](), names: [])
+    ink_meta(mut g, c, c, "inkling2_loop")
+    ink_fill(mut g, d, whole.by, 4)?
+    m := load_gguf_with("a test", d, g, false, LOAD_TEXT)?
+    toks := [3, 17, 9, 30, 5, 11, 2, 28]
+    mut c1 := new_cache(m)
+    mut c2 := new_cache(m)
+    one := [step_hidden(m, mut c1, x) for x in toks]
+    many := steps_hidden(m, mut c2, toks)
+    for i in 0..toks.len()
+        assert(one[i].all(|v| v.abs() < 1000.0))
+        assert(one[i].enumerate().all(|p| (p.1 - many[i][p.0]).abs() < 1.0e-9))
+    # A tensor that no part of the graph reads is an error.
+    ts.push(ink_test_f32("{t}layers.0.odd", [2], 1))
+    mut more := ink_test_dir(ts)
+    more.plan(c)?
+    _ := ink_file(more, "ink", "") else err
+        assert(err.msg.contains("layers.0.odd"))
+        return
+    unreachable("an odd tensor")
