@@ -469,10 +469,14 @@ Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run 
 `muse-glimmer` does (`src/llm/mlx_glimmer.ail`, `src/llm/glimmer.ail`).
 
 Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`) and LFM2's (`lfm2`,
-its mixture `lfm2_moe`, and the text of `lfm2_vl`) are described in `src/llm/mlx_small.ail`. Phi's
-long-context files rotate by their short factors at every position: Hugging Face and llama.cpp do so up to the
-original context (4,096 tokens) and take the long ones past it, mlx-lm takes the long ones
-always, so its text may differ.
+its mixture `lfm2_moe`, and the text of `lfm2_vl`) are described in `src/llm/mlx_small.ail`.
+Files with LongRoPE (Phi 3's, 3.5's and 4's long-context ones, GGUF and MLX; `src/llm/longrope.ail`) have two sets
+of rotation factors. A text of up to the original context (4,096 tokens) takes the short ones, a longer one the long
+ones at every position, as in Hugging Face. When a chat or an output grows past that length its text is read
+again once, so the next token waits for that; its numbers are then those of the whole text read at once, also for
+`serve`'s kept prompts. llama.cpp chooses by the size of its context instead (`-c`): it gives the same numbers with
+a context of 4,096 for short texts and a larger one for long texts. mlx-lm always takes the long ones, so its short texts
+may differ. `--gpu-token` holds at most the original context for these files; past it the CPU goes on.
 
 GLM 4.7 Flash's files (`glm4_moe_lite`) and DeepSeek 2's and 3's (`deepseek_v2`, `deepseek_v3`) run as
 llama.cpp's `deepseek2` does, with the heads' matrices stacked (`embed_q`, `unembed_out`) or in one
@@ -486,6 +490,11 @@ Nemotron-H's files (`nemotron_h`, dense and its mixtures) and Granite 4.0's (`gr
 described in `src/llm/mlx_ssm.ail`. mlx-lm limits the step of Granite's Mamba layers to at least 0.001
 where the configuration gives no limit; Hugging Face, llama.cpp and this program do not, so its text
 may differ.
+
+MiniMax M3's files (`minimax_m3_vl`, the text part) run as llama.cpp's `minimax-m3` does
+(`src/llm/mlx_mm3.ail`, `src/llm/mm3.ail`), its sparse attention among it. The vision tower and the
+projectors are not read. Join the published files' parts with `ail-llm join` first. Checked against
+mlx-lm 0.32.2 on tiny random models, and the published files' layouts; no published file has been run.
 
 Inkling 2's files (`inkling2`, `inkling2_loop`) run as llama.cpp's graphs of the same names do
 (`src/llm/mlx_inkling.ail`, `src/llm/inkling.ail`), from a directory of one file or several (no
@@ -519,7 +528,9 @@ MLX's small floats (`quantization.mode` `mxfp4`, `mxfp8` or `nvfp4`) run in ever
 loads, where the widened files above go and kept in the same way, every value the same: MXFP4 as
 GGUF's MXFP4 (1.0 times the file), NVFP4 as Q6_K (1.46 times) and MXFP8 as BF16 (1.94 times). Q6_K
 takes rows of whole blocks of 256; an NVFP4 matrix whose rows are not (Nemotron's 2,688) becomes BF16
-too, 3.5 times the file. Experts have to be stacked, as mlx-lm writes them.
+too, 3.5 times the file. Experts have to be stacked, as mlx-lm writes them. A file may also hold
+matrices of the usual kind, of 2 to 6 or 8 bits, widened as above; beside Q6_K their bf16 scales and
+biases become F16, and those below 2^-17 are rounded to a multiple of 2^-24.
 
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
 router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
@@ -1589,6 +1600,16 @@ bytes for 32 4-bit floats) as Q5_0, 22 bytes; its form with two scales (type 100
 26.25 bytes, or F16 where Q6_K can't hold the scales; and the 8-bit one (type 103, 33 bytes) as Q8_0,
 34 bytes. So a 30B ROCmFP4 file of 15 GB takes about 20.
 
+ATX files (`src/llm/atx.ail`), made for the llamAmpere fork, store 16 rows together with their
+columns turned by a Hadamard matrix: GGUF types 116, 117 and 114 (3, 4 and 5 bits a weight) and 129
+and 130 (3 and 4 bits with fewer scales) are read from overlapping 16-bit states, type 131 (6.5
+bits) from pairs of levels. The experts run from the file as they are, in both modes on the same
+kernels. The other matrices become Q8_0 as the file loads, value for value, and what reads the same
+inputs is turned with them, so a file with such matrices (Qwen 4's, not Inkling 2's) is written out
+once at each load. `AIL_LLM_ATX=q8_0` makes the experts Q8_0 too: about twice as fast to decode, for
+twice the memory or more. The files' types 151 and 155 and those of Qwen 3.8 (110 to 112, 118 to
+128) can't be read yet.
+
 Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
 value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
 and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
@@ -1694,7 +1715,8 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
   the scan of each state-space layer, each gated delta net and RWKV's wkv run a run at a
   time, a part of the heads a task over every token, with the state changed in place and
   only the states the cache can go back to kept (the run's last few, and its marks or
-  checkpoints). The same numbers as token by token. RWKV's and the gated delta net's
+  checkpoints). A prompt with a Mamba-2 layer goes so from 2 tokens, one with a Mamba-1
+  layer from 5, the others past one pass (`rec_run_min`, src/llm/prefill.ail). The same numbers as token by token. RWKV's and the gated delta net's
   states (and LFM2's histories) are cells the cache hands on, not copied each pass: before,
   every pass copied every layer's history of every position, so Qwen3.5 0.8B decoded 2.4
   tok/s after a 400-token prompt (14.4 now). Cloud x86-64, 4 cores, `--act 8`, prompts of
@@ -2829,6 +2851,7 @@ Its five networks are read from one single-precision safetensors file that
 ./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0] [--gpu]
 ./run.sh seedvc run seedvc.safetensors jobs.json [--gpu]   # the engine's worker (vc_run.py's jobs file)
 ./run.sh seedvc sim seedvc.safetensors reference.wav a.wav [b.wav ...]   # voice match (vc_sim.py): {"sims": [...]}
+./run.sh seedvc train seedvc.safetensors job.json [--gpu]   # fine-tuning on one voice (vc_train.py's job file)
 ```
 
 `DIT.pth` is the converter's checkpoint (`net.cfm`, `net.length_regulator`; a fine-tuned one
@@ -2915,6 +2938,26 @@ A whole step of a 6 s clip takes 4.5 s there (10.5 s before 2026-12-22): 1.7 s f
 the content encoder, which always runs a whole 30 s window, and 1.3 s for the trainer. The training loads no vocoder,
 packs the diffusion transformer once, lets the pitch tracker go after the clips are read and keeps the content
 encoder's packed weights between steps: a run peaks at 3.9 GB (4.7 GB before). `SV_PROF=1` prints each step's parts.
+
+With the real weights and 12 clips of 5 to 29 s (one LibriSpeech speaker, 10.9 s on average; 2026-12-23, the same 4
+cores) a step takes 7.8 s on average: 2.9 s for the other voice's sound, 1.6 s for its content, 1.5 s forward, 1.5 s
+backward. `tools/media/seedvc_step_ref.py` times the reference's step in PyTorch on the same clips with the real
+weights, all but the tone-color converter: 4.0 s (the speech encoder twice, 0.9 s each, since the reference reads the
+clip's own content, pitch and speaker style again every step; pitch 0.4 s; forward 0.9 s; backward 0.6 s; the update
+0.1 s). A product alone is close: `mm32_conv` over 1,600 tokens of 768 by 2,048 rows runs at 205-230 GMAC/s on the
+four cores, PyTorch's at 240-270.
+
+`ail-llm seedvc train WEIGHTS JOB.json --gpu` (or `"gpu": true` in the job) runs two parts on the system's GPU, as the
+reference trains on it: the speech encoder (`seedvc_content_gpu.ail`, up once for the run: the clips' own content
+and every step's other voice) and the estimator's frozen layers (`SvGpu.low`: the layers below the trainable ones
+in one pass, their last state and the skips the trainable layers take read back). The tone-color converter, the
+trainable layers, their gradients and the update stay on the CPU. A device that cannot run them, or a pass that fails
+(`SV_GPU_FAIL=content`, `SV_GPU_FAIL=dit` to try it), goes back to the CPU with a line on stderr; the last line says
+`"gpu": true` when either part ran there. The device's sums are f32 in its own order, over half-precision weights where
+its products read those, so the losses are not the CPU run's bits. On Mesa's lavapipe (single precision, real
+weights, one 5 s clip, 11 steps) the smoothed loss is 0.43428455 against the CPU's 0.43428460, and no trained weight
+ends more than 1.5e-5 from the CPU run's (the largest move in 11 steps is 1.1e-4). `SV_GPU_CHECK=1` prints how far
+each window's content is from the CPU's (114-116 dB there). Not timed on a real GPU yet.
 `tools/media/seedvc_random.py` writes random checkpoints of every part at the real
 shapes for testing where the real ones are not at hand.
 
