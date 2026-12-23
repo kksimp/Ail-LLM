@@ -137,7 +137,15 @@ CASES = [
     ("strings", "{{ 'it\\'s' }} {{ \"say \\\"hi\\\"\" }} {{ 'a\\tb' }} {{ 'x' 'y' }}", {}),
     ("loop in macro", "{% macro row(xs) %}{% for x in xs %}<{{ x }}>{% endfor %}{% endmacro %}{{ row([1, 2]) }}{{ row('ab') }}", {}),
     ("nested loops", "{% for a in [1, 2] %}{% for b in [3, 4] %}{{ loop.index }}{{ a }}{{ b }} {% endfor %}{{ loop.index }};{% endfor %}", {}),
+    ("spread filter-block format", "{{ dict(a=2, **{'b': 1}) }}{% filter trim | upper %}  a b {% endfilter %}|{{ '<{}|{}>'.format(1, 'a') }}{{ [3, 1, 2] | min }}{{ [3, 1, 2] | max }}{{ dict([('x', 1)]).x }}", {}),
+    ("int keys", "{% for k, v in {16: 'x', 2: 'y'} | dictsort %}{{ k + 1 }}{{ v }}{% endfor %}{{ {0: 'z'}[0] }}{{ {0: 'z'} }}", {}),
+    ("tojson options", "{{ d | tojson(separators=(',', ':')) }}{{ s | tojson(ensure_ascii=True) }}{{ d | tojson(False, 1) }}", {"d": {"b": 1}, "s": "é😀"}),
     ("chatml", "{%- for message in messages %}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}{%- endfor %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}", {"messages": MSGS, "add_generation_prompt": True}),
+]
+
+TOOLS = [
+    {"type": "function", "function": {"name": "get_weather", "description": "Get the \"weather\" in a city.", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["C", "F"]}}, "required": ["city"]}}},
 ]
 
 CONVERSATIONS = [
@@ -150,6 +158,19 @@ CONVERSATIONS = [
         {"role": "user", "content": "  And 3+3?  "},
     ]),
     ("unicode", [{"role": "user", "content": "Ünïcödé — 日本語 \"quotes\" and \\back\\slashes\n\ttabs"}]),
+]
+
+# Conversations with tools and calls, compared with llama-server only: jinja2 alone does not say
+# how a template wants a call's arguments.
+CALL = {"type": "function", "id": "call00001", "function": {"name": "get_weather", "arguments": "{\"city\": \"São Paulo\"}"}}
+TOOL_CONVERSATIONS = [
+    ("tools", {"messages": [{"role": "user", "content": "Weather in Rome?"}], "tools": TOOLS}),
+    ("tool call and result", {"messages": [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "Weather?"},
+        {"role": "assistant", "content": None, "tool_calls": [CALL]},
+        {"role": "tool", "tool_call_id": "call00001", "name": "get_weather", "content": "{\"temp\": 21}"},
+    ], "tools": TOOLS}),
 ]
 
 
@@ -260,7 +281,7 @@ class Server:
         raise RuntimeError("llama-server did not start")
 
     def render(self, msgs):
-        req = urllib.request.Request(self.url + "/apply-template", data=json.dumps({"messages": msgs}).encode(),
+        req = urllib.request.Request(self.url + "/apply-template", data=json.dumps(msgs if isinstance(msgs, dict) else {"messages": msgs}).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
             return json.load(urllib.request.urlopen(req, timeout=60))["prompt"]
@@ -301,12 +322,12 @@ def main():
                 # A model llama.cpp cannot load (an encoder-decoder, say) is compared with jinja2 only.
                 print(f"--  {os.path.basename(model)}: llama-server did not start; jinja2 only")
         try:
-            for cname, msgs in CONVERSATIONS:
+            for cname, msgs in CONVERSATIONS + (TOOL_CONVERSATIONS if srv else []):
                 mp = os.path.join(tmp, "m.json")
                 with open(mp, "w", encoding="utf-8") as f:
                     json.dump(msgs, f)
                 got = run([exe, "template", model, "--messages", mp])
-                refs = [("jinja2", py_chat(meta, msgs))]
+                refs = [("jinja2", py_chat(meta, msgs))] if isinstance(msgs, list) else []
                 if srv:
                     refs.append(("llama.cpp", srv.render(msgs)))
                 for rname, want in refs:

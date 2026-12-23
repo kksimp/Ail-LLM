@@ -68,6 +68,13 @@ pub struct SvGpuRun
     out gpu.Buffer
     all List[gpu.Buffer]
     jobs List[List[gpu.Job]]
+    ## What each job is, for `SV_PROF=gpu`.
+    names List[List[str]]
+
+## Names the jobs of `js` that have no name in `names` yet.
+fn svg_name(mut names List[str], js List[gpu.Job], name str)
+    while names.len() < js.len()
+        names.push(name)
 
 fn svg_err(e gpu.GpuError) Fail
     Fail(msg: "seedvc --gpu: {e.why}")
@@ -331,12 +338,14 @@ pub fn SvGpu.begin(
     mut head := [dk.cols(x, xin, SV_MELS, 0, SV_MELS, iw, 0, n)]
     head.extend(self.lin(self.merge, xin, 0, 1, iw, h, 0, false, 0, n))
     mut chunks := [head]
+    mut names := [["mels", "merge"]]
     # The slot of the state under way.
     mut cur := 0
     sc := svg_fbits(1.0 / hd.to_float().sqrt())
     for l in 0..nl
         L := self.layers[l]
         mut js := List[gpu.Job]()
+        mut nm := List[str]()
         # The layer reads slot `i` and leaves its state in slot `o`: the next one below the middle (its skip), else slot 0
         # or, where std.gpu.dense adds in place, the slot its skip product wrote, 0 and `half + 1` in turn.
         mut i := cur
@@ -355,12 +364,15 @@ pub fn SvGpu.begin(
                 0,
                 n,
             ))
+            svg_name(mut nm, js, "skip")
             if not self.dn.is_empty()
                 o = i
         cur = o
         mo := 4 * hid * l
         js.push(dk.rms_mod(h, L.an, md, a, hid, 0.00001, mo, mo + hid, n, [i * sb]))
+        svg_name(mut nm, js, "norm")
         js.extend(self.lin(L.qkv, a, 0, 1, hid, qkv, 0, false, 0, n))
+        svg_name(mut nm, js, "qkv")
         if self.flash.is_empty()
             js.push(gpu.Job(
                 p: self.turn,
@@ -375,6 +387,7 @@ pub fn SvGpu.begin(
                 consts: [hid, hd, nt, n * hid],
                 n: n * hid,
             ))
+        svg_name(mut nm, js, "turn")
         for b in 0..nb
             at := b * nt * hid
             if self.flash.is_empty()
@@ -410,18 +423,28 @@ pub fn SvGpu.begin(
                     tg: 32 * fm.nsg,
                     offs: [4 * at, 2 * at, 2 * at, 4 * at],
                 ))
+        svg_name(mut nm, js, "attention")
         js.extend(self.lin(L.wo, a, 0, 1, hid, h, o * sb, true, i * sb, n))
+        if js.len() - nm.len() == 2
+            nm.push("copy")
+        svg_name(mut nm, js, "wo")
         js.push(dk.rms_mod(h, L.fnw, md, a, hid, 0.00001, mo + 2 * hid, mo + 3 * hid, n, [o * sb]))
+        svg_name(mut nm, js, "norm")
         js.extend(self.lin(L.gu, a, 0, 1, hid, gu, 0, false, 0, n))
+        svg_name(mut nm, js, "w1 w3")
         js.push(dk.swiglu(gu, f, 2 * self.ffn, 0, self.ffn, self.ffn, 0, n))
+        svg_name(mut nm, js, "swiglu")
         js.extend(self.lin(L.w2, f, 0, 1, self.ffn, h, o * sb, true, o * sb, n))
+        svg_name(mut nm, js, "w2")
         chunks.push(js)
+        names.push(nm)
     mo := 4 * hid * nl
     mut tail := [dk.rms_mod(h, self.norm, md, a, hid, 0.00001, mo, mo + hid, n, [cur * sb])]
     tail.extend(self.lin(self.f0, a, 0, 1, hid, qf, 0, false, 0, n))
     tail.push(gpu.Job(p: self.silu, bufs: [qf], consts: [n * self.f0.rows], n: n * self.f0.rows))
     tail.extend(self.lin(self.f2, qf, 0, 1, self.f2.k, out, 0, false, 0, n))
     chunks.push(tail)
+    names.push(["tail" for _j in tail])
     SvGpuRun(
         nt: nt,
         nb: nb,
@@ -430,6 +453,7 @@ pub fn SvGpu.begin(
         out: out,
         all: [h, x, xin, md, a, qkv, qf, kf, vh, gu, f, out, csb, snb],
         jobs: chunks,
+        names: names,
     )
 
 ## One estimator pass of the run `r` over the mels `x` (every sequence's), `mods` the scale and shift of each layer's two
@@ -452,6 +476,33 @@ pub fn SvGpu.pass(
     self.dev.run_chunks(r.jobs) else e
         return svg_err(e)
     r.out.read_f32(r.nt * r.nb * SV_MELS)
+
+## Runs the jobs of `r` over the buffers its last pass left, each in a command buffer of its own, and prints the device
+## time of each kind beside the whole pass's (`SV_PROF=gpu`). Alone, a job costs more than in its chunk: for the shares.
+pub fn SvGpu.prof(self, r SvGpuRun) ! Fail
+    mut whole := List[int]()
+    for _i in 0..5
+        t := time.mono_ns()
+        self.dev.run_chunks(r.jobs) else e
+            return svg_err(e)
+        whole.push(time.mono_ns() - t)
+    mut ns := Map[str, int]()
+    mut nj := Map[str, int]()
+    for c, js in r.jobs.enumerate()
+        for i, j in js.enumerate()
+            t := time.mono_ns()
+            p := self.dev.submit_chunks([[j]], 0) else e
+                return svg_err(e)
+            self.dev.wait_prepared(p, 0) else e
+                return svg_err(e)
+            own := self.dev.prepared_ns(p)
+            k := r.names[c][i]
+            ns[k] = (ns.get(k) else 0) + (if own > 0 then own else time.mono_ns() - t)
+            nj[k] = (nj.get(k) else 0) + 1
+    all := ns.values().sum()
+    io.eprint("seedvc --gpu: a pass of {r.nb} x {r.nt} frames: {whole.sorted()[2] / 1000} us (median of 5); each job alone {all / 1000} us:")
+    for k, v in ns
+        io.eprint("  {k}: {nj.get(k) else 0} jobs, {v / 1000} us, {100 * v / all}%")
 
 ## Frees a run's buffers (device buffers are freed only by `release`, std.gpu.3).
 pub fn SvGpuRun.close(self)
