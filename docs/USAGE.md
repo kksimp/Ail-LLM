@@ -447,7 +447,7 @@ Qwen 4 MoE's (`qwen4_moe`) and Qwen4-Exp's (`qwen4_exp`) files run as llama.cpp'
 does (`src/llm/mlx_q4.ail`, `src/llm/q4x.ail`), in either layout they come in: the checkpoint's
 own, as mlx-vlm writes it (norms stored less 1, the n-gram table in equal shards), and mlx-lm's
 (a table a head). The n-gram table stays in the mapped file, a row read at a time. The predictor
-(`mtp.*`) and the vision tower are not read; weights may have 2 to 6 or 8 bits (below). Checked against
+(`mtp.*`) and the vision tower are not read; weights may have 1 to 6 or 8 bits (below). Checked against
 mlx-vlm 0.8.6 on tiny random models only: no published file fits the machine it was checked on.
 
 Gemma 2's files (`gemma2`) run with the window of every other layer (4,096 tokens), as in llama.cpp and
@@ -467,6 +467,10 @@ from MLX and GGUF files alike. Only the CPU does that, so `--gpu-ctx` may not pa
 
 Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run as llama.cpp's
 `muse-glimmer` does (`src/llm/mlx_glimmer.ail`, `src/llm/glimmer.ail`).
+
+Flint's files (`flint`, its own int4 export too, whose codes are stored as bytes), Nanbeige 4's (`nanbeige`, its
+layers run `num_loops` times over), Spark X2.5's and 2.6's (`spark2_5`), Mellum 2's (`mellum`) and Apertus'
+(`apertus`) are described in `src/llm/mlx_next.ail`. Qwen 3's files may have a YaRN rotation (Bonsai's 1-bit ones do).
 
 Directories with no quantization load as well, with every matrix in BF16, F16 or F32, read in place and run
 with the products of a GGUF file's F16 matrices: mlx-lm's `convert` without `-q`, and Hugging Face's original files
@@ -531,13 +535,13 @@ are not read. Experts of 3 bits and other quantizers' tensor names are refused b
 against the GGUF path on tiny random models, and the published 4-bit file's layout against the
 original release's numbers; no published file has been run.
 
-MLX weights of 2, 3, 5 and 6 bits, in any model type but those two and mixed freely in a file, are widened as the
-model loads (`src/llm/mlx_wide.ail`): 2 and 3 bits to 4, 5 and 6 to 8, every value kept. The widened
+MLX weights of 1, 2, 3, 5 and 6 bits, in any model type but those two and mixed freely in a file, are widened as the
+model loads (`src/llm/mlx_wide.ail`): 1, 2 and 3 bits to 4, 5 and 6 to 8, every value kept. The widened
 file takes the disk and the memory of a 4- or 8-bit one. It is a temporary file, or one kept for later loads
 in the directory `AIL_LLM_WIDEN_CACHE` names, or in memory with `AIL_LLM_WIDEN_MEM=1` or where the
 disk has no room. 5- and 6-bit weights keep their lowest 1 or 2 bits apart from the other 4, so
 `--act 8` rounds them about as it does 8-bit ones.
-Leave `--act 8` off for 2-bit weights (it is off unless given, in `serve` and the chat window too): their
+Leave `--act 8` off for 1- and 2-bit weights (it is off unless given, in `serve` and the chat window too): their
 scales are large, so rounding the inputs shows; on a 2-bit file it changed the first token of 3 of 4 prompts.
 
 MLX's small floats (`quantization.mode` `mxfp4`, `mxfp8` or `nvfp4`) run in every model type whose
@@ -546,7 +550,7 @@ loads, where the widened files above go and kept in the same way, every value th
 GGUF's MXFP4 (1.0 times the file), NVFP4 as Q6_K (1.46 times) and MXFP8 as BF16 (1.94 times). Q6_K
 takes rows of whole blocks of 256; an NVFP4 matrix whose rows are not (Nemotron's 2,688) becomes BF16
 too, 3.5 times the file. Experts have to be stacked, as mlx-lm writes them. A file may also hold
-matrices of the usual kind, of 2 to 6 or 8 bits, widened as above; beside Q6_K their bf16 scales and
+matrices of the usual kind, of 1 to 6 or 8 bits, widened as above; beside Q6_K their bf16 scales and
 biases become F16, and those below 2^-17 are rounded to a multiple of 2^-24.
 
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
