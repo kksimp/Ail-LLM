@@ -83,8 +83,9 @@ Spark-X 2.5 (`spark2_5`) is a decoder with the same per-head gate, a window arra
 Maincoder (`maincoder`) norms q and k after the NORM-order rotation, so the norm weights are
 reordered with the features. PaddleOCR-VL (`paddleocr`) runs as a text decoder with the M-RoPE text
 positions, as Qwen2-VL. K2-Horizon (`k2-horizon`) is a dense decoder whose RMSNorms work on equal
-groups of the features (`attention.group_norm_groups`); its files with output gates, routed
-values or experts are refused for now. PLaMo 3 (`plamo3`) has window layers (7 of every 8) that
+groups of the features (`attention.group_norm_groups`); in its files with output gates
+(`log2(1 + 2^x)` of `attn_gate`), routed values (a mixture of `attn_v_exps`, SiLU outputs summed by
+the router `attn_v_gate`) or experts, `src/llm/k2h.ail` runs the layers. PLaMo 3 (`plamo3`) has window layers (7 of every 8) that
 rotate with their own base and no YaRN, and its post norms are named without `.weight`; its
 tokenizer (`tokenizer.ggml.model` `plamo3`, also `plamo2`; `src/llm/tok_plamo.ail`) is a
 Viterbi over the vocabulary's scores with byte tokens as the fallback, after llama.cpp's cuts
