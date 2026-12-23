@@ -1367,8 +1367,8 @@ a token, and its gate, up, activation and down are one task of a parallel loop o
 summed in its own order, so the bits are those of feeding the tokens one at a time
 (`AIL_LLM_MOE_BATCH=0` runs each token alone, for comparing). Where every layer is attention
 and an MLP whose experts take this path (GGUF or dequantized-row experts, no `--accel`,
-`--q6 fast`, `--gpu-moe` or recurrent layers), a prompt goes in passes of up to 128 tokens
-(`AIL_LLM_MOE_PASS=N` for timing); the dense products still take `steps_max` tokens at a time.
+`--q6 fast`, `--gpu-moe` or recurrent layers), a prompt goes in passes of up to 128 tokens (256 with `--act 8`,
+`AIL_LLM_MOE_PASS=N` for timing); the dense products still take `steps_max` tokens at a time.
 `--act 8` applies to the experts too (before 2026-12-12 it reached only the dense matrices), so
 it moves a mixture's output as it moves a dense model's: on the OLMoE Q4_K_M file below, two of
 `tools/check.py`'s three prompts kept the reference's tokens with `--act 8` and one left them at
