@@ -2895,19 +2895,13 @@ The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/s
 Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
 thread) across every piece at once, so the narrow late stages keep every thread busy too, and a
 part's activation (2x upsample, Snake-beta, downsample, in vector lanes), taps, product and
-bias or residual adds run in one task that reads its input rows in place. `SV_VOC_OLD=1` runs
-the pieces one at a time through the old path (the waveforms agree to 2e-5). `SV_PROF=2` times
-one part of each convolution step by step (activation, taps, product, end).
-
-The activation runs in single precision, as PyTorch does (`SV_ACT32=0` runs it in doubles): on
-4 cloud cores pieces take about 10% less time and the whole window about 5% less, at 98 dB
-against PyTorch.
+bias or residual adds run in one task. Everything from the mels to the samples is in single precision, as
+in PyTorch. `SV_VOC_OLD=1` runs the pieces one at a time through the old path, in doubles.
 
 Convolutions with 16 output channels or more (all but the last one) run on AIL's register-blocked
-product `mm32_panels_at` (`src/media/seedvc_vocn.ail`). Their weights are packed at load in panels
-of 16 rows. A product reads an output token's taps straight from the activation: in place at
-dilation 1, and from one copy of the rows in phase order at a larger dilation, so no taps are
-gathered. `SV_PROF=2` does not time these convolutions. On Eva's PC (Ryzen 9 5900X, WSL2, 2026-12-20,
+product `mm32_conv` (`src/media/seedvc_vocn.ail`), the upsampling ones too. Their weights are packed at load in panels
+of 16 rows. A product reads an output token's taps where they are in the activation, so no taps are
+gathered. On Eva's PC (Ryzen 9 5900X, WSL2, 2026-12-20,
 10 s clip, both builds with a 2,048 MB heap goal, branch 40c9b5c, 94.0 dB against PyTorch):
 
 | vocoder, 10 s clip | ail-llm | before (main 98abbd1) | PyTorch AVX2 |
@@ -2926,15 +2920,14 @@ More settings, for timing only:
 |---|---|---|
 | `SV_VTK` | numbers in a part | 49,152 (the PC: 24,576-49,152 best, 12,288 3x slower) |
 | `SV_VBATCH` | pieces in one pass | 0, all of them |
-| `SV_GC_MB` | heap goal around the vocoder (`gc.tune`); 0 leaves the collector automatic | 0 (2,048: the PC 14-15% faster, a conversion's peak +1.8 GB) |
-| `SV_TT`, `SV_TC`, `SV_TH` | late stages in tiles of `SV_TT / c` tokens, at least `SV_TH` halos | 0, off (slower on 4 cores) |
+| `SV_KEEP_MB` | megabytes of free pages the heap keeps while the vocoder runs (`gc.reserve`) | 1.2 a frame, at most 1,024 |
 
-At the automatic heap goal a 10 s clip took 5.65 million page faults on Eva's PC; the vocoder's
-2,048 MB goal (`SV_GC_MB=2048`, opt-in: it sets a whole conversion's peak, 5.8 against 4.0 GB on cloud) cuts them to 0.9 million. `AIL_HUGE_PAGES=1` adds nothing on top. 12 threads beat
+Each step makes new lists, and the collector used to give their pages back to the system: 5.65 million page
+faults for a 10 s clip on Eva's PC (0.9 million with a 2,048 MB heap goal, a setting the kept pages replace). 12 threads beat
 24 by 14-15% in every setting on the PC (Ryzen 9 5900X, WSL2), PC job 4 at 4b7099b (100.7 dB
 whole, 100.4 dB pieces against PyTorch `float32`):
 
-| vocoder, 10 s clip, t12 | ail-llm, `SV_GC_MB` 2,048 | heap automatic | PyTorch AVX2 |
+| vocoder, 10 s clip, t12 | ail-llm, 2,048 MB heap goal | heap automatic | PyTorch AVX2 |
 |---|---|---|---|
 | 96-frame pieces (the worker's) | 15.0-15.3 s | 17.65 s | 11.5-12.4 s |
 | whole window | 12.66-12.68 s | 14.72 s | 21.9-22.3 s |
