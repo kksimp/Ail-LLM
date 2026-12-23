@@ -901,6 +901,7 @@ fn qlin(
         tasks: 0,
         fmt: FMT_MLX,
         aux: [],
+        w8: bits == 8 and not accel and w8_on(),
     )
 
 ## `qlin`, with the Q8_0 copy of an 8-bit matrix's weights (q8.ail).
@@ -929,6 +930,9 @@ fn read_config(dir str) Config ! Fail
     text := fs.read_text("{dir}/config.json") else return Fail(msg: "cannot read {dir}/config.json")
     c := parse_json(text) else return Fail(msg: "config.json is not JSON")
     q := c.get("quantization") else return Fail(msg: "the model is not MLX-quantized (no \"quantization\")")
+    why := mlx_why(c)
+    if why != ""
+        return Fail(msg: "{dir}: {why}")
     dim := c.int("hidden_size") else return Fail(msg: "config: no hidden_size")
     heads := c.int("num_attention_heads") else return Fail(msg: "config: no num_attention_heads")
     mut theta := c.num("rope_theta") else 10000.0
@@ -944,7 +948,7 @@ fn read_config(dir str) Config ! Fail
         n_layers: c.int("num_hidden_layers") else 0,
         n_heads: heads,
         n_kv: c.int("num_key_value_heads") else heads,
-        hd: dim / heads,
+        hd: c.int("head_dim") else (dim / heads),
         ffn: c.int("intermediate_size") else 0,
         vocab: c.int("vocab_size") else 0,
         eps: c.num("rms_norm_eps") else 0.000001,
@@ -983,7 +987,7 @@ fn load_model(dir str, act8 bool) Model ! Fail
         return Fail(msg: "{cfg.bits}-bit weights are not supported (4 or 8)")
     if cfg.group % 16 != 0 or cfg.group > 128
         return Fail(msg: "group size {cfg.group} is not supported (a multiple of 16, at most 128)")
-    d := fs.map("{dir}/model.safetensors") else return Fail(msg: "cannot map {dir}/model.safetensors")
+    d := fs.map("{dir}/model.safetensors") else return Fail(msg: mlx_unmapped(dir))
     h := read_header(d)?
     # The 16-bit float type of the file's scales, biases and norms: BF16 or
     # F16, the one of the final norm. One table turns either into floats.
@@ -1012,7 +1016,9 @@ fn load_model(dir str, act8 bool) Model ! Fail
     if h.contains("lm_head.weight")
         head = qlin8(d, bf, h, "lm_head", cfg.bits, cfg.group, accel, ft)?
     half := cfg.hd / 2
-    inv := [1.0 / cfg.theta.pow(2.0 * i.to_float() / cfg.hd.to_float()) for i in 0..half]
+    text := fs.read_text("{dir}/config.json") else return Fail(msg: "cannot read {dir}/config.json")
+    cj := parse_json(text) else return Fail(msg: "config.json is not JSON")
+    inv := mlx_rope_scaled(cj, [1.0 / cfg.theta.pow(2.0 * i.to_float() / cfg.hd.to_float()) for i in 0..half])
     mut model := Model(
         cfg: cfg,
         d: d,
@@ -1240,6 +1246,8 @@ pub fn set_act8(mut m Model, on bool)
             g.layers[i].inp_gate.q8f = on and q8f_on()
             g.layers[i].proj.act8 = on
             g.layers[i].proj.q8f = on and q8f_on()
+        if on
+            g4_halves(mut g, m.d)
         m.g4 = g
     if g0 := m.g3n
         mut g := g0
@@ -1409,8 +1417,8 @@ pub fn set_tasks(mut m Model, rows int)
 ## copy replaces the mapped file's matrices (14 groups: 1/7 more bytes than
 ## those matrices). A line on what was done.
 pub fn pad_groups(mut m Model) str
-    if not fused() or m.head.fmt != FMT_MLX or m.head.bits != 4 or m.head.accel
-        return "padded groups: not an MLX 4-bit model on the fused kernels"
+    if not fused() or m.head.fmt != FMT_MLX or not four(m.head) or m.head.accel
+        return "padded groups: not an MLX 4 or 8-bit model on the fused kernels"
     gpr := m.cfg.dim / m.cfg.group
     if gpr % 4 == 0 or m.cfg.dim % m.cfg.group != 0
         return "padded groups: none needed"
@@ -1455,8 +1463,8 @@ fn fit(x List[float], n int) List[float]
 fn pad_qlin(mut raw List[u8], d bytes, q QLin) QLin
     gpr := q.cols / q.group
     gp := (gpr + 3) / 4 * 4
-    rb := q.cols / 2
-    rbp := gp * q.group / 2
+    rb := q.cols * q.bits / 8
+    rbp := gp * q.group * q.bits / 8
     zw := bytes.from_list([0.to_u8() for _ in 0..rbp - rb])
     zs := bytes.from_list([0.to_u8() for _ in 0..2 * (gp - gpr)])
     mut o := q
@@ -1508,9 +1516,6 @@ pub fn shape_from_env(mut m Model)
     if t.starts_with("w") and t.len() > 1
         # `wN`: a run for each of N workers (`set_workers`).
         set_workers(mut m, (t.chars()[1..].join("").to_int() else 1).max(1))
-    elif t == "" and fused() and (env.get("AIL_LLM_HOLD") else "") == "1"
-        # The workers are held (`fit_hold`): one run each.
-        set_workers(mut m, task.threads())
     elif t == "w" or (t == "" and fused())
         set_tasks(mut m, -1)
     elif n := t.to_int()
@@ -1561,20 +1566,28 @@ pub fn fit_threads(args List[str])
         task.set_threads(p)
 
 ## Keeps AIL's workers with this run's parallel regions (`task.hold`, AIL
-## conc.par.30), and gives each worker one run of a one-token product
-## (`shape_from_env`). A small model's token is about 50 regions of a few
-## microseconds each, and a held region needs no queue and no wake. Decode on
-## a 5900X (Windows, `--act 8`), 4, 8 and 12 threads: BLOOM 560M +6, +5, +5%,
-## GPT-2 +8, +5, +9%, one thread level. Off where some cores are slower
-## (`task.cores_slow`): a held region gives each thread a fixed share.
-## `AIL_LLM_HOLD=0` turns it off, `1` on everywhere. The same bits. Called on
-## the main thread before the model loads.
-pub fn fit_hold()
+## conc.par.30) while it decodes, and gives each worker one run of a one-token
+## product. A small model's token is about 50 regions of a few microseconds
+## each, and a held region needs no queue and no wake. Decode on a 5900X
+## (Windows, `--act 8`), 4, 8 and 12 threads: BLOOM 560M +6, +5, +5%, GPT-2
+## +8, +5, +9%, one thread level. Called once the prompt is read: its regions
+## are long, and a held region's fixed shares made them up to 10% slower where
+## another program takes a core (4 cloud cores). Off where some cores are
+## slower (`task.cores_slow`), for the same reason. `AIL_LLM_HOLD=0` turns it
+## off, `1` on everywhere. The same bits. On the main thread; `end_hold` ends it.
+pub fn hold_decode(mut m Model)
     h := env.get("AIL_LLM_HOLD") else ""
     if h == "0" or task.threads() < 2 or (h != "1" and task.cores_slow() > 0)
         return
-    env.set("AIL_LLM_HOLD", "1")
+    if (env.get("AIL_LLM_TASKS") else "") == "" and fused()
+        set_workers(mut m, task.threads())
+    env.set("AIL_LLM_HELD", "1")
     task.hold(true)
+
+## Gives the workers back to the pool's queue (`hold_decode`).
+pub fn end_hold()
+    env.set("AIL_LLM_HELD", "0")
+    task.hold(false)
 
 ## `--act llama` anywhere in `args`: every product rounds its inputs as
 ## llama.cpp's CPU products do (`llama_rounding`), by `AIL_LLM_ROUND=llama`.
@@ -1602,7 +1615,9 @@ fn mlp_fusable(m Model, l Layer) bool
             g,
             l.up,
             dn,
-        ].all(|q| q.fmt == FMT_MLX and q.bits == 4 and not q.accel and q.bias.len() == 0)
+        ].all(|q| q.fmt == FMT_MLX and four(q) and not q.accel and q.bias.len() == 0)
+        and mlx_alike(g, l.up)
+        and not (dn.w8 and (m.fuse_parts or dn.act16 > 0))
         and l.up.rows == g.rows
         and dn.cols == g.rows
         and g.rows % dn.group == 0
@@ -1771,14 +1786,23 @@ fn norm_of(m Model, x List[float], w List[float], b List[float]) List[float]
 
 ## A hidden state through the final norm, for the head.
 pub fn final_norm(m Model, x List[float]) List[float]
+    if m.fold != none
+        return head_in(m, state_norm(m, x))
+    state_norm(m, x)
+
+## A hidden state through the final norm, not turned for a folded head.
+fn state_norm(m Model, x List[float]) List[float]
     if m.cfg.no_out_norm
         return x
-    if f := m.fold
-        mut y := norm_of(m, x, m.norm, m.norm_b)
-        if f.head
-            fold_in(f, mut y)
-        return y
     norm_of(m, x, m.norm, m.norm_b)
+
+## A normed state `x` as the head takes it: turned for a folded head.
+fn head_in(m Model, x List[float]) List[float]
+    f := m.fold else return x
+    mut y := x
+    if f.head
+        fold_in(f, mut y)
+    y
 
 ## ALiBi's slope of head `h` of `nh` for the largest bias `mb` (llama.cpp's
 ## `soft_max` with `max_bias`): heads below the largest power of two `p` in
@@ -1993,7 +2017,8 @@ fn att_plain(hd int) AttOpt
 ## `0..n`.
 fn att_opt(cfg Config, l Layer, n int) AttOpt
     AttOpt(
-        f32: att32_at(cfg, n),
+        # Sinks past `att32_from` in the exact mode stay on `head_out`: the exact tiles take none.
+        f32: if l.sinks.is_empty() then att32_at(cfg, n) else cfg.att32,
         split: cfg.att_split,
         scale: if cfg.att_scale > 0.0 then cfg.att_scale else 1.0 / cfg.hd.to_float().sqrt(),
         cap: cfg.att_softcap,
@@ -2235,7 +2260,7 @@ fn att_task(
     if att_kernels(bs)
         per := (rep + g - 1) / g
         p := g * (k % per)
-        if not ao.sinks.is_empty()
+        if not ao.sinks.is_empty() and not att32_ok(bs, ao)
             h0 := k / per * rep + p
             return [
                 head_out(q, bs, n, h0 + j, rep, nkv, hd, ao)
@@ -2266,6 +2291,14 @@ fn step_heads(rep int, nkv int, threads int) int
             cost = c
     best
 
+## The positions from which one token's attention goes to the pool: 128, or
+## fewer while the workers are held (`hold_decode`), whose regions need no queue
+## and no wake. `AIL_LLM_ATT_PAR` sets it (timing).
+fn att_par_from() int
+    if v := (env.get("AIL_LLM_ATT_PAR") else "").to_int()
+        return v
+    if (env.get("AIL_LLM_HELD") else "") == "1" then 24 else 128
+
 ## The attention of query `q` (`nh` heads of `hd`) over positions `0..n` of a
 ## layer's cache, the heads' outputs in turn.
 fn attention(q List[float], bs List[ref KvBlock], n int, nh int, nkv int, hd int) List[float]
@@ -2282,13 +2315,13 @@ fn attention_ao(
     ao AttOpt,
 ) List[float]
     # Below about 128 positions a pool dispatch costs more than the heads.
-    if n < 128
-        if att_kernels(bs) and ao.sinks.is_empty()
+    if n < 128 and n < att_par_from()
+        if att_kernels(bs) and (ao.sinks.is_empty() or att32_ok(bs, ao))
             rep := nh / nkv
             return [att_heads(q, bs, n, g * rep, rep, rep, nkv, hd, ao) for g in 0..nkv].flatten()
         return [att_task(q, bs, n, k, 1, nh, nkv, hd, ao) for k in 0..nh].flatten()
     sp := att32_split(ao, kv_q8(bs[0]))
-    if sp > 0 and n > sp and att_kernels(bs) and ao.sinks.is_empty() and att32_ok(bs, ao)
+    if sp > 0 and n > sp and att_kernels(bs) and att32_ok(bs, ao)
         return att32_split_step(q, bs, n, nh, nkv, hd, ao, sp)
     g := if ao.heads > 0 then ao.heads.min(nh / nkv) else step_heads(nh / nkv, nkv, task.threads())
     [att_task(q, bs, n, k, g, nh, nkv, hd, ao) par for k in 0..att_tasks(bs, nh, nkv, g)].flatten()
@@ -3020,6 +3053,15 @@ fn no_cap(m Model) bool
         and m.cfg.ban_to <= m.cfg.ban_from
         and m.cfg.ban_ids.is_empty()
 
+## Whether `cap_logits` is `c * tanh(y / c)` of each logit and nothing else
+## (Gemma 2 and 4), which keeps their order (`argmax_cap_s`).
+fn only_softcap(m Model) bool
+    m.cfg.final_softcap > 0.0
+        and m.cfg.logit_scale == 1.0
+        and m.cfg.sig_cap.is_empty()
+        and m.cfg.ban_to <= m.cfg.ban_from
+        and m.cfg.ban_ids.is_empty()
+
 ## Whether `cap_logits` does no more than divide by `Config.logit_scale`.
 fn only_scaled(m Model) bool
     m.cfg.final_softcap == 0.0
@@ -3606,7 +3648,8 @@ fn swiglu_part(g List[float], u List[float], a int, b int, f32 bool) List[float]
 ## over MLX 4-bit weights (`one_pass_k`) with as many rows in each, and
 ## down's inputs whole groups of them.
 fn mlp_k_ok(l Layer, nt int) bool
-    one_pass_k([l.gate, l.up, l.down], nt)
+    one_pass_k([l.gate, l.up], nt)
+        and one_pass_k([l.down], nt)
         and l.gate.rows == l.up.rows
         and l.down.cols == l.gate.rows
         and l.gate.rows % l.down.group == 0

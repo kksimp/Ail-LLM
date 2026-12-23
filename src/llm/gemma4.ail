@@ -26,6 +26,10 @@ pub struct G4Layer
     out_scale float
     ## The norms around a layer's experts; `none` for a dense layer.
     mix G4Mix? = none
+    ## `inp_gate` and `proj` as bf16 in the 8-bit mode (`g4_halves`), empty
+    ## where they are read from the file.
+    gate_b bytes = b""
+    proj_b bytes = b""
 
 ## A layer with experts (`Layer.moe`) beside its dense MLP: both read the
 ## attention's output, each through a norm of its own, and their normed
@@ -139,12 +143,12 @@ fn g4_step(m Model, g G4, mut c Cache, tok int) List[float]
         lc := if l.swa then cw else cs
         ls := if l.swa then sw else sn
         h := rms(x, l.ln1, eps)
-        mut q := heads_norm(matvec(m.d, l.q, m.bf, h), cfg.n_heads, hd, l.qn, eps)
+        mut q := heads_norm(matvec_s(m.scr, m.d, l.q, m.bf, h), cfg.n_heads, hd, l.qn, eps)
         if l.rope
             rope_part(mut q, cfg.n_heads, hd, hd, lc, ls)
         src := g4_kv_layer(m, g, li)
         if src == li
-            kv := matvecs(m.d, [l.k, l.v], m.bf, h)
+            kv := matvecs_s(m.scr, m.d, [l.k, l.v], m.bf, h)
             mut k := heads_norm(kv[0], nkv, hd, l.kn, eps)
             if l.rope
                 rope_part(mut k, nkv, hd, hd, lc, ls)
@@ -157,9 +161,18 @@ fn g4_step(m Model, g G4, mut c Cache, tok int) List[float]
         if cfg.att_scale <= 0.0
             ao_opt.scale = 1.0 / hd.to_float().sqrt()
         att := attention_ao(q, c.kv[src], pos + 1, cfg.n_heads, nkv, hd, ao_opt)
-        o := rms_or(matvec(m.d, l.o, m.bf, att), l.post1, eps)
-        ao := [o[i] + x[i] for i in 0..dim]
+        # The output, its norm and the residual in one list (`g4_res_in`).
+        mut ao := matvec_s(m.scr, m.d, l.o, m.bf, att)
+        g4_res_in(mut ao, l.post1, x, eps)
         h2 := rms(ao, l.ln2, eps)
+        # Gate, up, GeGLU and down's packing in one region where the MLP's
+        # formats allow (`mlp_fused_s`), as other models' tokens run.
+        if gl.mix == none and mlp_fusable(m, l) and g4_step_ok(g, gl, l)
+            mut y1 := mlp_fused_s(m.scr, m, l, h2)
+            g4_res_in(mut y1, l.post2, ao, eps)
+            g4_step_tail(m, gl, mut y1, pli, li, eps)
+            x = y1
+            continue
         gu := matvecs(m.d, [l.gate, l.up], m.bf, h2)
         a := if cfg.act == ACT_SILU then silu_mul_k(
             gu[0],
@@ -189,6 +202,103 @@ fn g4_step(m Model, g G4, mut c Cache, tok int) List[float]
             m.taps.kv = [c.kv[s] for s in m.taps.kvl]
     c.pos += 1
     x
+
+## Whether a token's per-layer part can work in place (`g4_step_tail`): no
+## padded norm weights, and the MLP on the CPU.
+## `AIL_LLM_G4_STEP=0` keeps `g4_step`'s separate stages (timing).
+fn g4_step_ok(g G4, gl G4Layer, l Layer) bool
+    l.gate.dv == none
+        and l.post2.len() <= l.down.rows
+        and (g.pl == 0 or (gl.post_norm.len() <= gl.proj.rows and gl.proj.rows == l.down.rows and gl.proj.bias.is_empty()))
+        and (env.get("AIL_LLM_G4_STEP") else "") != "0"
+
+## The end of `g4_step`'s layer `li` in place: the layer's output `y` gates
+## its per-layer input `pli[li]`, whose projection is normed and added, and
+## the sum is scaled. The numbers `g4_step`'s own lines give.
+fn g4_step_tail(m Model, gl G4Layer, mut y List[float], pli List[List[float]], li int, eps float)
+    if pli.is_empty()
+        if gl.out_scale != 1.0
+            for i in 0..y.len()
+                y[i] = y[i] * gl.out_scale
+        return
+    mut gt := g4_small(m, gl.inp_gate, gl.gate_b, y)
+    g4_gate_pl_at(mut gt, 0, pli[li])
+    pp := g4_small(m, gl.proj, gl.proj_b, gt)
+    g4_res_add_at(mut y, pp, 0, gl.post_norm, eps, gl.out_scale)
+
+## `matvec` of `q`, from its bf16 numbers `b` where there are any
+## (`g4_halves`): the same numbers from half the bytes.
+fn g4_small(m Model, q QLin, b bytes, x List[float]) List[float]
+    if b.len() == 0 or q.dv != none
+        return matvec(m.d, q, m.bf, x)
+    matvec(b, g4_half_of(q), m.bf, x)
+
+## `q` as the matrix `g4_bf16` wrote.
+fn g4_half_of(q QLin) QLin
+    mut v := q
+    v.fmt = FMT_BF16
+    v.woff = 0
+    v
+
+## Sets `gate_b` and `proj_b` of each layer: Gemma 4's files keep both small
+## matrices as f32 (110 MB of the 1,475 a token of E2B reads) though every
+## number in them is a bf16, and the single-precision products widen a bf16
+## to the same f32. So a token reads half the bytes and gets the same bits.
+## A matrix with any other number keeps its f32.
+## `AIL_LLM_G4_BF16=0` keeps them all (timing).
+fn g4_halves(mut g G4, d bytes)
+    if g.pl == 0 or half32_mm() or (env.get("AIL_LLM_G4_BF16") else "") == "0"
+        return
+    n := g.layers.len()
+    mut qs := List[QLin]()
+    for l in g.layers
+        qs.push(l.inp_gate)
+        qs.push(l.proj)
+    bs := [g4_bf16(d, q) par for q in qs]
+    for i in 0..n
+        g.layers[i].gate_b = bs[2 * i]
+        g.layers[i].proj_b = bs[2 * i + 1]
+
+## The f32 matrix `q` as bf16, empty when it is none or a number would change.
+fn g4_bf16(d bytes, q QLin) bytes
+    if q.fmt != FMT_F32
+        return b""
+    n := q.rows * q.cols
+    mut low := 0
+    for i in 0..n
+        low = low.bit_or(d.u16_le(q.woff + 4 * i))
+    if low != 0
+        return b""
+    mut o := List[u8]()
+    o.reserve(2 * n)
+    for r in 0..n
+        o.push(d[q.woff + 4 * r + 2])
+        o.push(d[q.woff + 4 * r + 3])
+    bytes.from_list(o)
+
+@test fn f32_that_is_bf16_halves()
+    d := b"\x00\x00\x80\x3f\x00\x00\x20\xc0"
+    mut q := QLin(
+        woff: 0,
+        soff: 0,
+        boff: 0,
+        rows: 1,
+        cols: 2,
+        bits: 32,
+        group: 32,
+        bias: [],
+        accel: false,
+        act8: true,
+        act16: 0,
+        tasks: 0,
+        fmt: FMT_F32,
+        aux: [],
+        q6f: false,
+    )
+    assert(g4_bf16(d, q) == b"\x80\x3f\x20\xc0")
+    assert(g4_bf16(b"\x01\x00\x80\x3f\x00\x00\x20\xc0", q) == b"")
+    q.fmt = FMT_BF16
+    assert(g4_bf16(d, q) == b"")
 
 ## `g4_step` on each of `toks` in turn at `c.pos..`, as one pass: each
 ## layer's products read their matrices once for all the tokens (`matvecs_k`,
@@ -681,10 +791,24 @@ fn g4_tail_part(
     pl := gl.inp_gate.rows
     for j in 0..n
         g4_res_in(mut ys[j], l.post2, ao[a + j], eps)
-    mut gp := half32_s32l(m.d, gl.inp_gate, ys, 0, pl)
+    # From their bf16 numbers where they have them (`g4_halves`), the same.
+    mut gp := if gl.gate_b.len() == 0 then half32_s32l(m.d, gl.inp_gate, ys, 0, pl) else half32_s32l(
+        gl.gate_b,
+        g4_half_of(gl.inp_gate),
+        ys,
+        0,
+        pl,
+    )
     for j in 0..n
         g4_gate_pl_at(mut gp, j * pl, pli[a + j][li])
-    pp := half32_s32(m.d, gl.proj, gp, n, 0, gl.proj.rows)
+    pp := if gl.proj_b.len() == 0 then half32_s32(m.d, gl.proj, gp, n, 0, gl.proj.rows) else half32_s32(
+        gl.proj_b,
+        g4_half_of(gl.proj),
+        gp,
+        n,
+        0,
+        gl.proj.rows,
+    )
     for j in 0..n
         g4_res_add_at(mut ys[j], pp, j * gl.proj.rows, gl.post_norm, eps, gl.out_scale)
     ys
@@ -941,6 +1065,8 @@ fn gload_g4(d bytes, g Gguf, arch str, n_layers int, swa List[bool]) G4 ! Fail
         if arch == "gemma4" then 10000.0 else meta_float(g, "{arch}.rope.freq_base", 10000.0),
     )
     has_pl := g.tensors.contains("per_layer_token_embd.weight")
+    if not has_pl and (if v := g.meta.get("{arch}.embedding_length_per_layer_input") then v.i else 0) > 0
+        return Fail(msg: "the file is not the whole model: its table of per-layer embeddings (per_layer_token_embd.weight) is missing")
     pl_norm := if has_pl then gvec(d, g, "per_layer_proj_norm.weight")? else List[float]()
     mut ls := List[G4Layer]()
     for i in 0..n_layers
