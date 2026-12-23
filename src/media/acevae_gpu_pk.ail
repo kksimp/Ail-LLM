@@ -1,11 +1,12 @@
-# The music VAE's decoder on Metal over packed weights (pconv_gpu.ail). Two things set it apart from acevae_gpu.ail:
+# The music VAE on Metal over packed weights (pconv_gpu.ail). Two things set it apart from acevae_gpu.ail:
 #
 # - A conv writes the snake of its sums for the next conv to read, so each is computed once.
 # - A block runs in windows of its rows (`pconv_cut`) whose layers stay in the GPU's cache, over one set of three small
 #   layers; only the snaked output of a block is ever whole. A window's first and last rows are wrong by the reach of the
 #   block's convs, so it makes that many more than it keeps: 39 rows a side of some 8,000.
 #
-# The audio is the same as with whole layers, to the bit.
+# The audio is the same as with whole layers, to the bit. The encoder works the same way: a window starts at the conv that
+# makes a block's rows and ends at the snake its downsampler reads.
 use llm
 use std.env
 use std.gpu
@@ -15,15 +16,15 @@ use std.time
 ## Rows a block's residual units reach: 3 taps a side at dilations 1, 3 and 9.
 AVAE_GPU_REACH := 39
 
-## `avae_gpu_kit` for the decoder of `g`: over packed weights where they are BF16 and Metal has SIMD-group matrices, unless
-## `AIL_VAE_GPU_MM` names a tile of `av_mm` or `conv`.
-fn avae_gpu_dec_kit(g llm.Gguf) AvaeGpuKit ! Fail
+## `avae_gpu_kit` for the half of `g` whose tensors start with `half`: over packed weights where they are BF16 and Metal has
+## SIMD-group matrices, unless `AIL_VAE_GPU_MM` names a tile of `av_mm` or `conv`.
+fn avae_gpu_pk_kit(g llm.Gguf, half str) AvaeGpuKit ! Fail
     kit := avae_gpu_kit()?
     knob := env.get("AIL_VAE_GPU_MM") else ""
     if (knob != "" and not knob.starts_with("packed")) or not pconv_ok(kit.dev, knob)
         return kit
     for name, t in g.tensors
-        if name.starts_with("decoder.") and name.ends_with(".weight_v") and t.dtype != "BF16"
+        if name.starts_with(half) and name.ends_with(".weight_v") and t.dtype != "BF16"
             return kit
     pk := pconv_open(kit.dev, 0, true, knob) else err
         io.eprint("the packed products do not compile here: {err.why}")
@@ -49,7 +50,8 @@ fn AvaeGpuRows.byte(self, row int) int
     (self.at + row) * self.ch * 4
 
 ## The job of conv `c` for keys `0..n`, key 0 at row `from` of `x`: sums plus `res` to `raw`, their snake `sn` to `act`, each from
-## its row 0; `s` the stride of an upsampler, 0 for a conv.
+## its row 0; `s` the stride of an upsampler, 0 for a conv, minus the stride of a downsampler (`from` is then its first row of
+## `x` read).
 fn avae_gpu_pk_job(
     pk Pconv,
     c AvaeGpuConv,
@@ -64,9 +66,11 @@ fn avae_gpu_pk_job(
     act AvaeGpuRows?,
     sn AvaeGpuSnake,
 ) gpu.Job
+    # The audio's two channels are no whole fragment, so all its taps are one of 16 channels.
+    ch := if x.ch % 8 == 0 then x.ch else c.hd
     taps := c.hd / x.ch
     out := if s > 0 then c.heads / s else c.heads
-    first := if s > 0 then from - 1 else from - (taps - 1) / 2 * dil
+    first := if s > 0 then from - 1 elif s < 0 then from else from - (taps - 1) / 2 * dil
     # A buffer the job has no use for is bound to one it reads.
     rs := res else AvaeGpuRows(b: x.b, at: 0, ch: x.ch)
     rw := raw else AvaeGpuRows(b: (act else x).b, at: 0, ch: x.ch)
@@ -89,14 +93,14 @@ fn avae_gpu_pk_job(
         PconvShape(
             n: if s > 0 then n + 1 else n,
             heads: c.heads,
-            taps: taps,
-            ch: x.ch,
-            step: x.ch,
+            taps: c.hd / ch,
+            ch: ch,
+            step: x.ch * (-s).max(1),
             xbase: (x.at + first) * x.ch,
             rj: dil * x.ch,
             ostride: out,
             om: s.max(1),
-            oa: -s / 2,
+            oa: if s > 0 then -s / 2 else 0,
             orows: n * s.max(1),
             pw: out,
             flags: c.norm
@@ -107,11 +111,39 @@ fn avae_gpu_pk_job(
         ),
     )
 
+## The jobs of a block's residual units `ru` over a window of `rows` rows: `y` holds the window's sums and `a` their snake, `z`
+## is scratch. The snake `sn` of the last sums goes to `to`, for the `n` rows from `from` on.
+fn avae_gpu_pk_units(
+    pk Pconv,
+    ru List[AvaeGpuRes],
+    y AvaeGpuRows,
+    a AvaeGpuRows,
+    z AvaeGpuRows,
+    rows int,
+    from int,
+    n int,
+    to AvaeGpuRows,
+    sn AvaeGpuSnake,
+) List[gpu.Job]
+    mut jobs := List[gpu.Job]()
+    for j in 0..ru.len()
+        u := ru[j]
+        jobs.push(avae_gpu_pk_job(pk, u.c1, a, 0, rows, u.dil, 0, true, none, none, z, u.s2))
+        if j + 1 < ru.len()
+            jobs.push(avae_gpu_pk_job(pk, u.c2, z, 0, rows, 1, 0, true, y, y, a, ru[j + 1].s1))
+        else
+            keep := AvaeGpuRows(b: y.b, at: y.at + from, ch: y.ch)
+            jobs.push(avae_gpu_pk_job(pk, u.c2, z, from, n, 1, 0, true, keep, none, to, sn))
+    jobs
+
+fn avae_gpu_slice() int
+    (env.get("AIL_VAE_GPU_SLICE") else "4000000").to_int() else 4000000
+
 ## `vae_gpu_decode` over packed weights. `AIL_VAE_GPU_SLICE` is the bytes of a layer in a window of a block (0: whole layers).
 fn avae_gpu_decode_packed(g AvaeGpu, pk Pconv, lat List[f32], nt int)(List[f32], List[f32]) ! Fail
     show := env.get("AIL_VAE_TIME") != none
     tm := time.mono_ns()
-    size := (env.get("AIL_VAE_GPU_SLICE") else "4000000").to_int() else 4000000
+    size := avae_gpu_slice()
     p := AVAE_GPU_PAD
     dev := g.kit.dev
     mut xs := [0.0 for _i in 0..p * 64]
@@ -157,19 +189,13 @@ fn avae_gpu_decode_packed(g AvaeGpu, pk Pconv, lat List[f32], nt int)(List[f32],
             w := cut.at(k)
             # Key q reads input rows q - 1 and q; phase r of an output channel goes to row q s + r - s / 2.
             jobs.push(avae_gpu_pk_job(pk, bl.ct, xr, w.0 / s, cut.rows / s, 1, s, true, none, yr, ar, bl.ru[0].s1))
-            for j in 0..bl.ru.len()
-                u := bl.ru[j]
-                jobs.push(avae_gpu_pk_job(pk, u.c1, ar, 0, cut.rows, u.dil, 0, true, none, none, zr, u.s2))
-                if j + 1 < bl.ru.len()
-                    jobs.push(avae_gpu_pk_job(pk, u.c2, zr, 0, cut.rows, 1, 0, true, yr, yr, ar, bl.ru[j + 1].s1))
-                elif last
-                    jobs.push(avae_gpu_pk_job(pk, u.c2, zr, 0, cut.rows, 1, 0, true, yr, none, ar, sn))
-                    out := AvaeGpuRows(b: next, at: w.1, ch: 2)
-                    jobs.push(avae_gpu_pk_job(pk, g.c2, ar, w.1 - w.0, w.2 - w.1, 1, 0, false, none, out, none, sn))
-                else
-                    keep := AvaeGpuRows(b: y, at: p + w.1 - w.0, ch: oc)
-                    to := AvaeGpuRows(b: next, at: p + w.1, ch: oc)
-                    jobs.push(avae_gpu_pk_job(pk, u.c2, zr, w.1 - w.0, w.2 - w.1, 1, 0, true, keep, none, to, sn))
+            if last
+                jobs.extend(avae_gpu_pk_units(pk, bl.ru, yr, ar, zr, cut.rows, 0, cut.rows, ar, sn))
+                out := AvaeGpuRows(b: next, at: w.1, ch: 2)
+                jobs.push(avae_gpu_pk_job(pk, g.c2, ar, w.1 - w.0, w.2 - w.1, 1, 0, false, none, out, none, sn))
+            else
+                to := AvaeGpuRows(b: next, at: p + w.1, ch: oc)
+                jobs.extend(avae_gpu_pk_units(pk, bl.ru, yr, ar, zr, cut.rows, w.1 - w.0, w.2 - w.1, to, sn))
         dev.run_all(jobs) else err
             return Fail(msg: "GPU decode: {err.why}")
         nj += jobs.len()
@@ -192,3 +218,65 @@ fn avae_gpu_decode_packed(g AvaeGpu, pk Pconv, lat List[f32], nt int)(List[f32],
         l.push(ys[2 * t].to_f32())
         r.push(ys[2 * t + 1].to_f32())
     (l, r)
+
+## `vae_gpu_encode` over packed weights, in windows as `avae_gpu_decode_packed`.
+fn avae_gpu_encode_packed(g AvaeGpuEnc, pk Pconv, au List[f32], nt int)(List[f32], int) ! Fail
+    show := env.get("AIL_VAE_TIME") != none
+    tm := time.mono_ns()
+    size := avae_gpu_slice()
+    p := AVAE_GPU_PAD
+    dev := g.kit.dev
+    xin := avae_gpu_layer(dev, nt, 2)?
+    avae_gpu_put(xin, p * 2, au[0..nt * 2])
+    mut x := xin
+    mut xch := 2
+    mut rows := nt
+    mut nj := 0
+    for i in 0..g.blocks.len()
+        bl := g.blocks[i]
+        ch := bl.ic
+        # The conv that makes this block's rows: the first one, or the downsampler before it.
+        cv := if i == 0 then g.c1 else g.blocks[i - 1].cv
+        s := if i == 0 then 0 else g.blocks[i - 1].stride
+        n := if i == 0 then nt else avae_conv_len(rows, s, (s + 1) / 2, 2 * s)
+        cut := pconv_cut(n, ch, AVAE_GPU_REACH, 1, size)
+        y := avae_gpu_layer(dev, cut.rows, ch)?
+        a := avae_gpu_layer(dev, cut.rows, ch)?
+        z := avae_gpu_layer(dev, cut.rows, ch)?
+        next := avae_gpu_layer(dev, n, ch)?
+        xr := AvaeGpuRows(b: x, at: p, ch: xch)
+        yr := AvaeGpuRows(b: y, at: p, ch: ch)
+        ar := AvaeGpuRows(b: a, at: p, ch: ch)
+        zr := AvaeGpuRows(b: z, at: p, ch: ch)
+        mut jobs := List[gpu.Job]()
+        for k in 0..cut.windows()
+            w := cut.at(k)
+            from := if i == 0 then w.0 else w.0 * s - (s + 1) / 2
+            jobs.push(avae_gpu_pk_job(pk, cv, xr, from, cut.rows, 1, -s, true, none, yr, ar, bl.ru[0].s1))
+            to := AvaeGpuRows(b: next, at: p + w.1, ch: ch)
+            jobs.extend(avae_gpu_pk_units(pk, bl.ru, yr, ar, zr, cut.rows, w.1 - w.0, w.2 - w.1, to, bl.s))
+        avae_gpu_enc_run(dev, jobs)?
+        nj += jobs.len()
+        for b in [x, y, a, z]
+            b.release()
+        x = next
+        xch = ch
+        rows = n
+    bl := g.blocks[g.blocks.len() - 1]
+    s := bl.stride
+    n := avae_conv_len(rows, s, (s + 1) / 2, 2 * s)
+    ch := bl.cv.heads
+    y := avae_gpu_layer(dev, n, ch)?
+    out := avae_gpu_wbuf(dev, n * 64)?
+    xr := AvaeGpuRows(b: x, at: p, ch: xch)
+    yr := AvaeGpuRows(b: y, at: p, ch: ch)
+    avae_gpu_enc_run(dev, [
+        avae_gpu_pk_job(pk, bl.cv, xr, -((s + 1) / 2), n, 1, -s, true, none, none, yr, g.s),
+        avae_gpu_pk_job(pk, g.c2, yr, 0, n, 1, 0, true, none, AvaeGpuRows(b: out, at: 0, ch: 64), none, g.s),
+    ])?
+    lat := [v.to_f32() for v in out.read_f32(n * 64)]
+    for b in [x, y, out]
+        b.release()
+    if show
+        io.eprint("gpu encode window {nt} samples ({nj + 2} jobs): {time.since_ms(tm)} ms")
+    (lat, n)

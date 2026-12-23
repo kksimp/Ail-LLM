@@ -3318,14 +3318,16 @@ On an RTX 3070 (CUDA, Linux under WSL2) with AIL's 128 x 128 conv tiles (kksimp/
 decodes in 5.48 s (acestep.cpp's CUDA build: 5.84 s for the whole run, load included; our CPU path on 12 cores:
 64 s), 106 dB from the CPU path.
 
-On Metal the decoder's product is `av_pk` (`src/media/pconv_gpu.ail`): 8 x 8 SIMD-group fragments, 32 keys by 32 heads a
+On Metal the product is `av_pk` (`src/media/pconv_gpu.ail`): 8 x 8 SIMD-group fragments, 32 keys by 32 heads a
 SIMD group, over weights packed once at load, with no threadgroup memory. A conv writes the snake of its sums, so each is
 computed once (`src/media/acevae_gpu_pk.ail`). And a block runs in windows of its rows whose layers take about 4 MB each
 (`AIL_VAE_GPU_SLICE` sets the bytes, 0 for whole layers) and stay in the GPU's cache; only a block's output is ever whole. A
 window makes 39 rows a side more than it keeps, the reach of the block's convs, so the audio is the same to the bit.
+The encoder does the same: a window starts at the conv that makes a block's rows and ends at the snake its downsampler reads,
+and of the last conv's 128 heads only the 64 of the mean are computed.
 `tools/media/pconv_gpu_sim.sh` checks the kernels as C++ against double precision on any host.
 
-The encoder's product, and the decoder's with `AIL_VAE_GPU_MM` set to a tile, is `av_mm`
+With `AIL_VAE_GPU_MM` set to a tile the product is `av_mm`
 (`src/media/acevae_gpu_simd.ail`): the same jobs over whole layers, 32 keys by 128 heads a tile (64 by 16 for the last conv).
 With either the weights stay the file's own BF16 numbers, half the device memory
 (162 instead of 322 MB), and the weight norm's scale is a factor beside them: of a head's sum, or for a transposed conv
