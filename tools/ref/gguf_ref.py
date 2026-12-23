@@ -1560,6 +1560,9 @@ def main():
     elif arch == "raon1":
         from raon_ref import RaonModel
         m = RaonModel(path)
+    elif arch == "raon1nano":
+        from rnano_ref import RNanoModel
+        m = RNanoModel(path)
     elif arch == "xing4_0":
         from xing_ref import XingModel
         m = XingModel(path)
@@ -1572,6 +1575,15 @@ def main():
     elif arch == "minimax-01":
         from mm01_ref import Mm01Model
         m = Mm01Model(path)
+    elif arch == "sensenova_loop":
+        from snloop_ref import SnLoopModel
+        m = SnLoopModel(path)
+    elif arch in ("quokka", "mallard"):
+        from q35ext_ref import MallardModel, QuokkaModel
+        m = (QuokkaModel if arch == "quokka" else MallardModel)(path)
+    elif arch == "olala":
+        from olala_ref import OlalaModel
+        m = OlalaModel(path)
     elif arch == "nemochonk":
         from nemo_ref import NemoModel
         m = NemoModel(path)

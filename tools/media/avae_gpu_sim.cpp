@@ -25,7 +25,7 @@ static int one(const Case &c, double &worst) {
     for (size_t e = 0; e < size_t(heads) * wst; e++) {
         float v = int(e % wst) < kk ? rnd() : 0.0f;
 #if AV_WF
-        w[e] = v;
+        w[e] = AV_W(v);
 #else
         w[e] = ushort(as_type<uint>(v) >> 16);
 #endif
@@ -42,6 +42,11 @@ static int one(const Case &c, double &worst) {
     std::vector<float> bias(heads), out(size_t(orows) * ost, NAN);
     for (float &b : bias) b = rnd();
     std::vector<float> was(out.size(), 0.0f);
+    std::vector<float4> resa(flags & 32 ? out.size() / 4 + 1 : 0);
+    if (flags & 32) {
+        sc = (float *)resa.data();
+        for (size_t e = 0; e < out.size(); e++) was[e] = sc[e] = rnd();
+    }
     if (flags & 2) for (size_t e = 0; e < out.size(); e++) was[e] = out[e] = rnd();
     body = [&](uint g, uint t) {
         av_mm(w, x, bias.data(), sa, sib, sc, out.data(), n, heads, kk, step, xbase, ch, rj, ost, om, oa, orows, flags, pw, wst, g, t, t / 32, t % 32);
@@ -94,6 +99,9 @@ int main() {
         {"down by 10", 64, 130, 20, 10, 1, 700, 0, 1 + 4 + 8},
         {"latents out", 256, 64, 3, 1, 1, 70, 0, 1 + 4 + 8},
         {"no scales", 64, 64, 3, 1, 1, 70, 0, 1 + 4},
+        {"vocoder, 24 wide", 24, 24, 11, 1, 5, 90, 0, 4 + 32},
+        {"vocoder, 96 wide", 96, 96, 7, 1, 3, 70, 0, 4 + 32},
+        {"vocoder, up by 2", 96, 48, 0, 1, 1, 66, 2, 4},
     };
     int bad = 0;
     double worst = 0.0;
