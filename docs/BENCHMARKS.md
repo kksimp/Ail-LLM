@@ -226,7 +226,7 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
 
 ## Windows
 
-Kaleb's desktop PC: Ryzen 9 5900X (12 cores, 24 threads), RTX 3070, Windows. AIL seed
+Kaleb's desktop PC: Ryzen 9 5900X (12 cores, 24 threads), RTX 3070, Windows. The GPU tables: AIL seed
 12.05a (code 04f4f2a21), llama.cpp b12973, Qwen2.5-Coder-1.5B, 96 tokens, greedy, median of 3
 cold runs. llama.cpp runs the Q4_K_M GGUF file; ail-llm runs that file and the MLX 4-bit copy.
 ail-llm's GPU rows use `--gpu-token stdh` (`AIL_GPU=cuda` or `AIL_GPU=vulkan`).
@@ -245,17 +245,34 @@ GPU, reading the prompt (tok/s):
 | 21 tokens | 363 | **2,826** |
 | 824 tokens | 499 | **7,190** |
 
-CPU (Q4_K_M file):
+CPU, reading the prompt with `--act 8` (tok/s, medians of 5 runs taken in turn, 2026-12-20 and 22):
 
-| | ail-llm | llama.cpp |
-|---|---|---|
-| decode, exact / `--act 8` | 14.4 / 16.1 | **37.2** |
-| prompt, exact / `--act 8` | 49 / 62 | **370** |
-| peak memory | **1.2 GB** | 2.5 GB |
+| model (Q4_K_M) | prompt | threads | ail-llm | llama.cpp |
+|---|---|---|---|---|
+| Qwen2.5 1.5B | 548 tokens | 8 | **492** | 415 |
+| Qwen2.5 1.5B | 548 tokens | 12 | **663** | 542 |
+| Gemma 4 E2B | ~450 tokens | 1 | **159** | 119 |
+| Gemma 4 E2B | ~450 tokens | 8 | **861** | 781 |
+| Gemma 4 E2B | ~450 tokens | 12 | **1,063** | 996 |
+| BLOOM 560M | ~430 tokens | 12 | 1,739 | **1,891** |
+| GPT-2 | ~430 tokens | 12 | 5,107 | **6,269** |
+
+CPU, generating text with `--act 8` after a ~430-token prompt (tok/s, medians of 5, 2026-12-22):
+
+| model (Q4_K_M) | threads | ail-llm | llama.cpp |
+|---|---|---|---|
+| BLOOM 560M | 1 | **33.3** | 29.1 |
+| BLOOM 560M | 4 | **72.1** | 67.9 |
+| BLOOM 560M | 12 | 73.8 | **84.5** |
+| GPT-2 | 1 | **155.8** | 111.8 |
+| GPT-2 | 4 | **337.8** | 276.0 |
+| GPT-2 | 12 | 328.4 | **429.7** |
+
+The commits are in [REFERENCE.md](REFERENCE.md). These runs compared speed only. The GPU tables above are from
+2026-12-05 and have not been timed again.
 
 Every GPU run gives the same tokens as the CPU run here, and `.\run.ps1 samebits` gives the
-same bits as macOS and Linux. The CPU decoded at 2.1 tok/s on seed 12.03a (thread wake-up,
-[kksimp/ail#2196](https://github.com/kksimp/ail/issues/2196), fixed in 12.04b). On the GPU, Vulkan
+same bits as macOS and Linux. On the GPU, Vulkan
 on Windows runs well behind CUDA on the same card
 ([kksimp/ail#2319](https://github.com/kksimp/ail/issues/2319)), and both are about 5x behind
 llama.cpp ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
