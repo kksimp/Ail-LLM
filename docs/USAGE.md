@@ -1349,6 +1349,13 @@ of a mapping is a round trip of its own and is not kept between runs, which made
 times slower (issue 424). The same numbers either way. A file over three quarters of the available
 memory is still mapped. `AIL_LLM_READ=1` always reads, `AIL_LLM_READ=0` always maps.
 
+A model file larger than the free memory (on Linux; `MemAvailable`, or less under a container's memory limit) still
+runs, slower: each token reads part of it from the disk. As many layers as fit are held in memory (locked, or as a copy
+where the system refuses that), the others are read ahead of their turn and leave memory after it, and held layers are
+given back as a long text needs the room. The numbers are the same. A mixture of experts is left to the system, which
+keeps the experts in use by itself. `AIL_LLM_KEEP=0` holds nothing, `AIL_LLM_KEEP=N` holds up to N MB whatever is free:
+the way to have it on macOS, where free memory is not read yet. On Windows nothing can be held.
+
 The config, the tokenizer and the chat template come from the file's metadata, and the
 weights are read in place from the mapped file. What is there:
 
