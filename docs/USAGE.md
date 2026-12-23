@@ -434,6 +434,14 @@ and Mistral's (`qwen2`, `llama`, `mistral`) have the plain decoder's layout and 
 `silu` is refused by name when the model loads, since its tensors may have the plain decoder's
 names and need more than it does with them; a GGUF file of the model may still run.
 
+8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
+router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
+(`src/llm/wide8.ail`): a byte is a low and a high half, so the matrix is a 4-bit one of twice
+the columns whose inputs are `x` and `16 * x`. They take the multi-token passes, the blocks and
+`--act 8` as 4-bit matrices do (a router's inputs stay exact there). `AIL_LLM_W8=0` runs them on
+the older scalar rows, for comparing; the two round the inputs differently, both far finer than
+the weights.
+
 **ACE-Step's planner.** `ail-llm ace-lm --models DIR --request JSON` is acestep.cpp's `ace-lm`
 (`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
 metadata the request lacks under the same constraint machine (phase 1), writes the audio
@@ -936,7 +944,7 @@ form fast (2026-12-12, tables above); it stays the default for heads that `q8_0`
 
 ## 8-bit activations, an opt-in mode (`--act 8`)
 
-By default the inputs of every 4-bit layer are rounded to 22-bit integers, which keeps the
+By default the inputs of every 4-bit layer (and 8-bit MLX one) are rounded to 22-bit integers, which keeps the
 output on the reference's numbers. `--act 8` (also `serve ... --act 8`) rounds each group
 of 64 inputs to `i8` by its largest magnitude instead. One token is then one lane of AIL's
 `block_u4i8` kernel instead of three, in decode and in prefill. That covers every layer's
@@ -3231,6 +3239,7 @@ src/llm/mlxg.ail       an MLX directory read as a GGUF file (Qwen 3.5): metadata
 src/llm/gmoe.ail       the mixtures' experts on the GPU (`--gpu-moe exact`): block kernels, folds, a pass's tokens batched
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
+src/llm/wide8.ail      8-bit MLX matrices read as 4-bit ones of twice the columns
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/ssm.ail        state-space layers (Mamba, Mamba 2 and the hybrids): convolution, selective scan, the recurrent state in the cache
 src/llm/lfm.ail        LFM2's short convolutions (`lfm2`, `lfm2moe`) and their state beside the KV cache
