@@ -370,13 +370,18 @@ worst-case term is two to three times the top logit.
 
 `--chat` renders the prompt with the model's chat template (`chat_template.jinja`, or
 `chat_template` in `tokenizer_config.json`), with `--system TEXT` as the system message.
-There is no Jinja engine: the ChatML family (a template that writes `<|im_start|>`) is
-rendered by hand, with a default system text the template spells out as one literal, and
-a model with no template whose tokenizer has `<|im_start|>` and `<|im_end|>` is taken as
-ChatML. Any other template is an error.
+A Jinja engine in AIL (`src/llm/jinja.ail`) runs the template, whatever the model. The prompt
+is the one llama.cpp's chat endpoint makes (checked against its tag b13638 on 247 templates and
+13 conversations each): a template that shows no system message gets its text in the next one;
+contents go as text or as lists of parts, and a call's arguments as an object or as JSON text, as
+the template takes them. Where Hugging Face's Jinja and llama.cpp's differ by a defect of the
+latter (a dict printed as nothing, a macro's keyword argument lost), it is Hugging Face's. A model
+with no template whose tokenizer has `<|im_start|>` and `<|im_end|>` is taken as ChatML.
 
 `--messages FILE.json` (with `--chat`) is the whole conversation instead, a list of
-`{"role", "content"}` (system, user and assistant turns), and `--no-think` sets the template's
+OpenAI messages (`role`, `content` as text or text parts, `tool_calls`, `tool_call_id`, `name`,
+`reasoning_content`), or an object with `messages` and maybe `tools` (the functions the model may
+call) and `chat_template_kwargs` (more template variables). `--no-think` sets the template's
 `enable_thinking` to false, as Hugging Face's `apply_chat_template(..., enable_thinking=False)`
 does (Qwen 3 and 3.5 then open the answer with an empty `<think>` block). `--prefill TEXT` is
 the start of the answer: it goes after the rendered prompt, and the output is what follows it.
@@ -423,7 +428,8 @@ prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 (`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
 metadata the request lacks under the same constraint machine (phase 1), writes the audio
 codes with classifier-free guidance (phase 2), and writes `request0.json` beside the request
-with the same progress lines on standard error. Its model files (`acestep-5Hz-lm-*.gguf`,
+with the same progress lines on standard error. `--dump-tokens PATH` writes phase 2's prompt ids and
+`--dump-logits PATH` the scores after that prompt (single precision), as acestep.cpp's options do, to compare the two. Its model files (`acestep-5Hz-lm-*.gguf`,
 architecture `acestep-lm`) load as Qwen3 (`src/llm/acestep.ail` renames the header). Generate
 mode only; `--device`, `--max-seq`, `--no-fa`, `--no-batch-cfg` and `--clamp-fp16` are taken
 and ignored. Against ace-lm on the CPU (0.6B Q8_0, 2026-12-19): phase 2's prompt ids are the
@@ -1131,8 +1137,8 @@ tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_REC_PASS=N` s
 long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
 off). A dense model whose prompts do not go in blocks (q/k norms, post norms, GELU,
 windows, LayerNorm, biases: Qwen3, Gemma 2 and 3, OLMo 2, Granite, EXAONE 4, Phi, StableLM,
-StarCoder 2, GPT-2, BLOOM...) feeds them in passes of up to 128 tokens (`DENSE_PASS`,
-`AIL_LLM_WIDE=N`, 0 for passes of `steps_max`), each pass's products reading every matrix
+StarCoder 2, GPT-2, BLOOM...) feeds them in passes of up to 256 tokens (`DENSE_PASS`,
+128 for Q4_1 and Q5_1, whose passes hold more; `AIL_LLM_WIDE=N`, 0 for passes of `steps_max`), each pass's products reading every matrix
 once for its tokens: the same bits, prompts 1.2 to 1.9 times faster with `--act 8` (cloud
 x86, 4 threads, 425 tokens). `AIL_LLM_TIME_PROMPT=1`
 prints where the time of a GGUF prompt's blocks went, by stage, and of its passes (`passes:`,
@@ -1385,6 +1391,9 @@ against the Q4_0 widening: `--act 8` 9.1-9.8 -> 20.3-20.6 and 6.1-6.2 -> 18.0-19
 -> 8.2-8.6 and 3.5-3.9 -> 6.1, peak memory 3.85 -> 2.48 GB; llama.cpp on the same box: pp64 36,
 tg48 20.5. `tools/check.sh` all match; the tokens equal llama.cpp's.
 
+PTQ1_0 matrices (28 bytes for 128 weights, a scale each) are rewritten as Q4_0, value for value
+(`ptq1_as_q4_0`), 72 bytes for the 28.
+
 Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
 value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
 and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
@@ -1616,7 +1625,7 @@ them at offsets; on Vulkan, whose built-in kernels ignore those offsets at this 
 ## Decision models (`decide`)
 
 `decide` answers a request of llama.cpp's `/v1/systemone` API with a decision model
-(GGUF `{arch}.decision.type` `clef` or `vllm-decision2`; architectures `clef`, `clef-omni`, `vllm-decision2`) and prints the response JSON: for each question
+(GGUF `{arch}.decision.type` `clef` or `vllm-decision2`; architectures `clef`, `clef-omni`, `clef2`, `vllm-decision2`) and prints the response JSON: for each question
 its choice, score or `noul` probability, with the probabilities of the options and a
 confidence, as llama-server gives them. No text is generated: the file's `systemone`
 template lays out the state and every question in one prompt, each question and option a
@@ -1624,7 +1633,7 @@ span tokenized alone, one pass reads it from an empty cache, and the head
 (`src/llm/decide.ail`) scores the options. A choice's options go in the order of their keys,
 a `noul` has "true" before "false", a score has 2 to 10 levels. The file's
 `{arch}.decision.temperature.*` keys set the softmax temperature where it has them.
-Images, audio and video in the request are not supported yet.
+Images, audio and video in the request are refused: not supported yet.
 
 vLLM Decision 2 takes a prompt and a pass a question (the same template machinery), reads
 each option's last token and the question's, keeps a choice's options in the request's
@@ -1632,6 +1641,15 @@ order, puts a `noul`'s "false" first unless its criteria name "true" first, acce
 texts, objects and arrays as the state, instructions and descriptions, adds the file's
 `{arch}.decision.score_bias.N.L` offsets to a score question of N levels, and gives the
 normalized entropy as the confidence.
+
+The label kinds are text models trained to answer with an option's label
+(`src/llm/decide_lab.ail`): `openjev`, `granite-switch`, `nimble`, `pplx-decider`, `vllm-d3`,
+`lev`, `h2o-lightning`, `lfm2-d1` and `kev`, on whatever architecture the file names. Each
+question is a prompt and a pass of its own, and an option's score is the logit of its label
+after it. `lev` asks a choice twice, with the options in both orders, and rates a `noul` from
+0 to 8; `kev` compares hidden states through the file's `cls.output` instead of reading a
+label. The kinds llama.cpp has and this does not: `laya`, `lfm2-d1-omni`, `lfm3-d1`,
+`lfm3-d1-omni`, `nvidia-nemotron-decision` and `openbmb-minicpm-ocr-jev`.
 
 ```sh
 ./run.sh decide Clef-Flash-Q4_K_M.gguf request.json            # {"model":...,"answers":{...},"usage":{...}}
@@ -1656,7 +1674,10 @@ is the file's Q8_0 matrices, which still go through `gk_rows`.
 (`src/serve/serve_decide.ail`): with `--http ADDR` as llama-server does, `POST /v1/systemone`
 with the same body and answer (other paths are 404); over standard input one request a
 line, the answer line adding the request's `id` and `ms_total`, or `{"id", "error"}`.
-`--act 8` and `--hello` work as for text models; the answers are those of `decide`.
+`--act 8` and `--hello` work as for text models; the answers are those of `decide`. A label
+model writes text too, so `serve` loads it as a text model and `--http` answers
+`/v1/completions` and `/v1/systemone` (on the CPU: not with `--gpu-token`); vLLM D3, whose
+attention is not causal, answers `/v1/systemone` only.
 
 ```sh
 ./run.sh serve Clef-Flash-Q4_K_M.gguf --http 127.0.0.1:8080
@@ -2045,22 +2066,19 @@ RMS-normed, joined, through `eh_proj`, then its one layer with a cache of its ow
 norm; its state gives the logits through the head, and the next drafted position reads it.
 It runs in turn with the main model (CPU decode). A draft scores the head's first 32,768
 rows (`MTP_ROWS`; BPE vocabularies keep their frequent tokens first) and the prefix's
-tokens past them, or the whole head where more than one token of the prefix in ten is past
-them (Chinese, say); `--helper-head N` sets the rows. The drafts go through the usual
+tokens past them, or the whole head while more than about one in six of the last tokens
+was new to both (Chinese, say); `--helper-head N` sets the rows. A proposal ends when the
+chance that all of it is chosen falls under 60% (`MTP_ALL`). The drafts go through the usual
 checked pass and the self-check, so output is the main model's alone.
 
-Measured (cloud x86, 4 threads, greedy, `--act 8`, 6 prompts of
-`tools/draftbench/mtp/mtpbench.py`, 96 tokens, best of 2): output the same as plain
-decoding, and where the two runs had the same prefix the drafts were llama.cpp's
-`draft-mtp` ones (Qwen 3.5 0.8B: `311 198 1445` after 37 tokens in both). Qwen 3.5 4B
-Q4_K_M with ggml-org's Q4_0 sidecar: 8.0 tok/s plain, 7.9 with `--helper mtp-...gguf`
-(65-80% of drafted tokens chosen), llama.cpp 8.6 plain and 11.3 with `draft-mtp`. The
-drafts are good; what does not pay here is the check: a pass of 2 tokens costs 1.2-1.5 steps
-and of 4 tokens 1.8-2.3 (products 1.8 times one token's), llama.cpp's about 1.3, so the
-self-check keeps it off most of the time. Qwen 3.5 0.8B Q8_0 (blocks in the file): plain
-27.8, with the blocks 23.7 (whole head), llama.cpp 41.2 plain and 38.8 with `draft-mtp` (its head is a
-third of a step). It is kept for machines where a pass of a few tokens is cheap (bandwidth-
-bound ones) and for when the few-token kernels are.
+What decides whether it pays is the check: a pass of 3 tokens has to cost well under the
+2 to 2.5 tokens it brings. Three things keep it cheap for Qwen 3.5. A refused draft goes back
+to the state the pass started from (`GdnState.un`), not to a copy up to 31 positions back.
+Between the products each value head's work over the pass is one task (`gdn_run32`), written
+into lists of the pass before. And with an AIL whose `rows_q8_0_s` has the kernels for 2 to 7
+tokens (`rt.vec_rows4q8t_*`, x86-64), a Q8_0 product of 2 tokens costs about 1.7 of one
+token's instead of 4. Compare plain and drafted runs with `tools/draftbench/mtp/mtpbench.py`.
+Where a pass costs more than it brings, the self-check turns the blocks off.
 
 ## The checker gate, an opt-in mode (`--gate`)
 
@@ -2204,6 +2222,9 @@ until the answer runs out. The cache is kept in blocks of 16 positions, and cach
 full blocks of the prefix they have in common, so a saved cache costs only the positions
 after the point where it differs. Greedy output is identical to a fresh run (`./run.sh trace`
 checks it).
+A hybrid model (gated delta nets) also keeps copies of its recurrent state with each cache, about 0.5 GB with a 4B
+model: beside the active cache these may take an eighth of the machine's memory, at least 1 GiB, and the newest is
+always kept.
 
 With `--http`, the engine works ahead between requests (`--ahead N`, 64 tokens by default,
 `--ahead 0` off). It keeps decoding the last greedy answer past its end, and it prefetches
@@ -2617,8 +2638,10 @@ the frozen layers run forward only. `seedvc gradcheck WEIGHTS DUMPDIR` runs step
 `tools/media/seedvc_train_ref.py` dumps from PyTorch (random weights of the real shapes; nothing downloaded): on 160
 and 517 frames, with and without the condition dropout, the loss agrees to 7 digits, the velocity to 126 dB, every
 gradient of the 72 trainable tensors to 124 dB or better, and after each AdamW step no weight is more than 0.001 of
-a step from PyTorch's. One step of a 6 s clip (517 frames) takes 1.5 s forward and 2.0-2.3 s backward on 4 cloud
-cores.
+a step from PyTorch's. One step of a 6 s clip (517 frames) takes 0.7-0.9 s forward, 0.5-0.6 s backward and 0.08 s for
+the update on 4 cloud cores (2026-12-22; PyTorch with AVX-512 there 0.44-0.51, 0.26-0.32 and 0.10 s). The trainable
+tensors, their gradients and AdamW's moments stay in the panels the products read, 48 frames go through a layer's steps
+in one task, and a weight's gradient comes out of the product in the panels' order.
 
 `ail-llm seedvc train WEIGHTS JOB.json` is the whole run (`src/media/seedvc_fit.ail`), with the engine's job file:
 `{"data": DIR, "out": DIR, "steps": 600, "train_layers": 5}` (and `"seed"`). Every `.wav` under `data` of 1 to 30 s
@@ -2635,9 +2658,14 @@ each clip (`S_alt`): every step, the clip at 22.05 kHz goes through OpenVoice V2
 --openvoice converter/checkpoint.pth --se-db se_db.pt` (`ov.`, `ov.se_db`); without them `S_alt` is the clip's own
 content and the last line says `"alt": false`. `seedvc ovcheck WEIGHTS DUMPDIR` compares the converter with
 `tools/media/seedvc_ov_ref.py`'s PyTorch dumps (random weights of the real shapes): spectrogram 136 dB, speaker vector
-141 dB, posterior 124 dB, flow 144 dB, audio 128 dB. Its decoder is about 5x slower than PyTorch on the 4 cloud
-cores (2.0 s against 0.4 s for 2.5 s of audio; PyTorch uses AVX-512 there, AIL's products AVX2), and the content
-encoder always runs a whole 30 s window, so a step of a few seconds of audio takes about 11 s on those cores.
+141 dB, posterior 124 dB, flow 144 dB, audio 128 dB. A task takes a stretch of about 40 frames through the whole
+decoder, and what a clip gives every conversion (the posterior's statistics, its speaker vector) is computed once. A
+conversion of 2.5 s of audio takes 0.75-0.95 s on the 4 cloud cores, PyTorch 0.6 s (AVX-512; AIL's products are AVX2).
+
+A whole step of a 6 s clip takes 4.5 s there (10.5 s before 2026-12-22): 1.7 s for the other voice's sound, 1.4 s for
+the content encoder, which always runs a whole 30 s window, and 1.3 s for the trainer. The training loads no vocoder,
+packs the diffusion transformer once, lets the pitch tracker go after the clips are read and keeps the content
+encoder's packed weights between steps: a run peaks at 3.9 GB (4.7 GB before). `SV_PROF=1` prints each step's parts.
 `tools/media/seedvc_random.py` writes random checkpoints of every part at the real
 shapes for testing where the real ones are not at hand.
 
@@ -3138,7 +3166,24 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `q35-serve-starts` | `serve --gpu-token q35` goes on from where two prompts part, and keeps the starts of several kinds |
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
+| `chat-tools` | `--messages` and `serve`: `tools`, `tool_calls` and `chat_template_kwargs` in chat prompts |
 | `whisper-gpu` | `whisper --gpu`: the audio encoder and decoder on the GPU |
+
+## Checking the audio and picture commands (`tools/media/accept/accept.sh`)
+
+`tools/media/accept/accept.sh` runs `demucs`, `clap`, `pt2st`, `dereverb`, `whisper`, `fa-serve`, `ace-lm`, `ace-synth`, `seedvc`,
+`flux`, `esrgan` and a lyric assistant's `--chat` with the arguments Lyric Studio gives them, on the real models, and compares each
+output with the reference program's (PyTorch, onnxruntime, ncnn, acestep.cpp, mlx-lm). It is for Linux and sets itself up: about
+35 GB of models and packages in `WORK` (default `~/ail-llm-accept`), fetched only for the commands asked for.
+
+| option | meaning |
+|---|---|
+| `--only demucs,clap` | only these commands |
+| `--edge` | odd inputs instead: silence, mono, other rates and sample formats, 50 ms, one sample, empty, clipped, damaged and compressed files. Where the reference takes the input, the outputs are compared; where it does not, the command must fail with a message and no output |
+| `--long` | ten minutes of input |
+
+The references' answers stay in `WORK/ref`, so a second run only runs `ail-llm`. `WORK/results.jsonl` keeps every result. Song
+planner codes are sampled, so only their count, the prompt's ids and the first code's scores are compared.
 
 ## Layout
 
@@ -3172,6 +3217,7 @@ src/llm/gemma3n.ail    Gemma 3n: AltUp streams, LAuReL, per-layer inputs, sparsi
 src/llm/gemma4.ail     Gemma 4's dense decoders: heads of two widths, per-layer inputs, shared KV (`gemma4`; also Domyn-Edge)
 src/llm/limite.ail     Limite: value embeddings, exclusive self attention, MUDD connections (`limite`)
 src/llm/quark.ail      Quark: value residuals, short convolutions beside the window attention (`quark`)
+src/llm/folded.ail     Hadamard-folded weights (`prism.hadamard.*`): the inputs' turn before each product
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
@@ -3192,6 +3238,7 @@ src/llm/tok_wpm.ail    WordPiece (GGUF `bert`)
 src/llm/tok_plamo.ail  PLaMo 2 and 3's tokenizer (Viterbi by scores, byte fallback)
 src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder, EmbeddingGemma
 src/llm/decide.ail     `ail-llm decide`: decision models (Clef's joint head, vLLM Decision 2's, the `/v1/systemone` request and answer)
+src/llm/decide_lab.ail label decision models: a prompt a question, the logit of each option's label (OpenJev, Lev, Kev and others)
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
 src/llm/genc.ail       the encoders' and T5's products on the GPU (`--gpu-layers exact`), the CPU's bits
@@ -3199,7 +3246,7 @@ src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
 src/llm/sample.ail     the sampling chain and its seeded random generator
 src/llm/stop.ail       stop rules on the generated text
-src/llm/chat.ail       chat templates (the ChatML family)
+src/llm/chat.ail       chat templates: messages, tools and calls as each template takes them
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
