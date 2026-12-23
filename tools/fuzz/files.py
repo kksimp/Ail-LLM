@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Loads damaged model files and reports every load that does not end well.
+
+    tools/fuzz/files.py BIN [--runs N] [--seed S] [--jobs N] [--base FILE.gguf...]
+                        [--only gguf|bytes|dir] [--corpus DIR] [--out DIR]
+
+Starts from small valid models made here (gguf_file.py: qwen2, llama and a mixture, in
+several weight types, with byte-level and SentencePiece vocabularies; an MLX directory)
+and from the --base files, damages one or a few places of each (lengths, counts, types,
+shapes, offsets, settings, tokens, the chat template, JSON values, raw bytes, a cut) and
+runs `info`, `gguf`, `tokenize`, `template` or a short generation on it. A run is a
+finding when it traps, dies of a signal, takes over TIME seconds or over MEM bytes; an
+error message of our own and an answer both pass, since damage can leave a file valid.
+
+Run number I of seed S is the same file and command each time (`--runs 1 --first I`).
+Findings go to --out (default build/fuzz), one of each trap site: the file, the command
+and what it printed. --corpus runs the kept files of tools/fuzz/corpus instead. Exits 1
+with findings. Standard library only.
+"""
+import argparse
+import collections
+import concurrent.futures
+import json
+import math
+import os
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gguf_file as gf  # noqa: E402
+
+TIME = 20
+MEM = 1 << 30
+INTS = [0, 1, 2, 3, 5, 7, 8, 31, 33, 255, 256, 65535, 65536, 1 << 20, (1 << 31) - 1, 1 << 31, (1 << 32) - 1, 1 << 32, 1 << 40,
+        1 << 61, 1 << 62, (1 << 63) - 1, 1 << 63, (1 << 64) - 1, -1, -2, -7]
+FLOATS = [0.0, -0.0, -1.0, 1.0, 1e-45, 1e-9, 1e30, -1e30, math.inf, -math.inf, math.nan]
+TEXTS = ["", " ", "\0", "x", "é", "🎉", "a" * 5000, "%s", "../../x", "{{", "<|im_end|>", b"\xff\xfe", b"\xe2\x96", "general", "qwen2", "llama",
+         "gemma3", "gpt2", "bert", "t5", "rwkv", "mamba", "none", "default", "-1", "9" * 40]
+TEMPLATES = [
+    "{% for m in messages %}", "{{", "{%", "{{ messages[99].content }}", "{{ messages[0]['x'].y.z }}", "{{ 1/0 }}", "{{ 1 // 0 }}", "{{ 1 % 0 }}",
+    "{% macro f(x) %}{{ f(x) }}{% endmacro %}{{ f(1) }}", "{% for i in range(1000000000000) %}x{% endfor %}",
+    "{% for i in range(100000) %}{% for j in range(100000) %}{% endfor %}{% endfor %}", "{{ 'x' * 100000000000 }}", "{{ 'x' * -1 }}",
+    "{{ range(0, 9, 0) | list }}", "{{ 9223372036854775807 + 1 }}", "{{ -9223372036854775807 - 9 }}", "{{ 9999999999999999999999 }}", "{{ 9 ** 9 ** 9 ** 9 }}", "{{ 2 ** -1 }}",
+    "{{ " + "(" * 20000 + "1" + ")" * 20000 + " }}", "{{ " + "[" * 5000 + "]" * 5000 + " }}", "{{ " + "not " * 50000 + "1 }}", "{{ " + "-" * 50000 + "1 }}",
+    "{% if 1 %}" * 5000 + "{% endif %}" * 5000, "{% set ns = namespace() %}{% set ns.a = ns %}{{ ns }}{{ ns | tojson }}",
+    "{% set l = [] %}{% set _ = l.append(l) %}{{ l }}", "{% set l = [1] %}{% for x in l %}{% set _ = l.append(x) %}{% endfor %}",
+    "{% set ns = namespace(s='x') %}{% for i in range(60) %}{% set ns.s = ns.s + ns.s %}{% endfor %}{{ ns.s }}", "{{ messages[::0] }}", "{{ 'abc'[5:2:-1] }}",
+    "{{ 'abc'[9223372036854775807:] }}", "{{ 'abc'[-9223372036854775808:] }}", "{{ 'a'.split('') }}", "{{ 'é'[0] }}{{ 'é🎉'[1:] }}", "{{ ''.join(5) }}", "{{ messages | tojson(indent=1000000000) }}",
+    "{{ messages | tojson(indent=-5) }}", "{{ 'x'.ljust(99999999999) }}", "{{ 'x' | indent(99999999999) }}", "{{ raise_exception('no') }}", "{{ x.y }}", "{{ none.x }}", "{{ [] | first }}{{ [] | last }}{{ [] | max }}",
+    "{{ strftime_now('%') }}{{ strftime_now('%Q%E') }}", "{{ 'a' ~ 1 ~ none ~ [1] ~ {'a': 1} }}", "{{ 1.5 | int }}{{ 'nan' | float | int }}", "{{ ('nan' | float) | round(999999999999) }}", "{{ 1e999 | int }}",
+    "{% call f() %}{% endcall %}", "{% filter nope %}{% endfilter %}", "{% generation %}", "{# ", "{% raw %}", "{{ 'a' in 5 }}", "{{ 1 < 'a' }}", "{{ [1,'a'] | sort }}", "{{ 'x' | replace('', 'y') }}",
+    "{{ caller() }}", "{{ loop.index }}", "{{ self.x() }}", "{% include 'x' %}", "{{ 'x'.format(1) }}", "{{ '%d' % 'x' }}", "{{ '\\ud800' }}{{ '\\x' }}", "{{ 'abc'.replace('', 'x', -1) }}",
+]
+
+
+def pick_value(rng, old):
+    if isinstance(old, float):
+        return rng.choice(FLOATS)
+    if isinstance(old, int):
+        return rng.choice([*INTS, old + 1, old - 1, old * 2, old // 2])
+    if rng.random() < 0.5 and isinstance(old, str) and old:
+        i = rng.randrange(len(old))
+        return rng.choice([old[:i], old[i:], old[:i] + rng.choice("{}%()[]'\"\\|~é\0") + old[i:], old + old])
+    return rng.choice(TEXTS)
+
+
+def damage_gguf(rng, f):
+    """Changes one part of the File `f`; says what."""
+    kind = rng.choice(["set", "set", "set", "set", "type", "drop", "array", "array", "array", "arraylen", "template", "template",
+                       "shape", "shape", "ttype", "offset", "tdrop", "tname", "tdata", "count", "dims", "align", "version", "key"])
+    if kind in ("set", "type", "drop", "key", "array", "arraylen") and f.meta:
+        arrays = kind.startswith("array")
+        some = [x for x in f.meta if (x[1] == gf.ARR) == arrays or kind in ("type", "drop", "key")]
+        if not some:
+            return "nothing"
+        e = rng.choice(some)
+        if kind == "drop":
+            f.meta.remove(e)
+        elif kind == "key":
+            f.meta.append([e[0], *rng.choice(f.meta)[1:]])
+        elif kind == "type":
+            t = rng.choice([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 1000])
+            e[1] = t
+            e[2] = "x" if t == 8 else [rng.choice([4, 5, 6, 8, 9, 13]), []] if t == 9 else 1
+        elif kind == "set":
+            e[2] = pick_value(rng, e[2])
+        elif kind == "array":
+            xs = e[2][1]
+            for _ in range(rng.choice([1, 1, 3])):
+                if xs:
+                    i = rng.randrange(len(xs))
+                    xs[i] = rng.choice([pick_value(rng, xs[i]), rng.choice(xs)])
+        else:
+            xs = e[2][1]
+            how = rng.randrange(4)
+            if how == 0:
+                del xs[rng.randrange(len(xs) + 1):]
+            elif how == 1 and xs:
+                xs.extend(rng.choice(xs) for _ in range(rng.choice([1, 100])))
+            elif how == 2:
+                e[2].append(rng.choice(INTS))
+            else:
+                e[2][0] = rng.choice([0, 1, 4, 6, 7, 10, 12])
+                e[2][1] = [1] * rng.choice([0, 1, len(xs)])
+        return f"{kind} {e[0]} {str(e[2])[:60]}"
+    if kind == "template":
+        t = rng.choice(TEMPLATES)
+        for e in f.meta:
+            if e[0] == "tokenizer.chat_template":
+                old = e[2] if isinstance(e[2], str) else ""
+                e[1], e[2] = 8, t if rng.random() < 0.7 else pick_value(rng, old)
+        return f"template {t[:60]}"
+    if kind == "count":
+        n = rng.choice(INTS)
+        if rng.random() < 0.5:
+            f.n_meta = n
+        else:
+            f.n_tensors = n
+        return f"count {n}"
+    if kind == "align":
+        n = rng.choice(INTS)
+        for e in f.meta:
+            if e[0] == "general.alignment":
+                e[1], e[2] = rng.choice([4, 10, 11, 6, 8]), n
+                if e[1] == 8:
+                    e[2] = "x"
+        return f"align {n}"
+    if kind == "version":
+        f.version = rng.choice([0, 1, 2, 4, 1 << 24])
+        return f"version {f.version}"
+    if not f.tensors:
+        return "nothing"
+    t = rng.choice(f.tensors)
+    if kind == "shape" and t[1]:
+        i = rng.randrange(len(t[1]))
+        how = rng.randrange(3)
+        if how == 0:
+            t[1][i] = pick_value(rng, t[1][i])
+        elif how == 1:
+            t[1].reverse()
+        else:
+            # Shapes that hold the same number of values.
+            if t[1][i] % 2 == 0:
+                t[1][i] //= 2
+                t[1][rng.randrange(len(t[1]))] *= 2
+    elif kind == "dims":
+        t[1] = rng.choice([[], [0], t[1] + [1], t[1] + [2], [1] + t[1], t[1][:1], [1] * 1000, t[1] + [0]])
+    elif kind == "ttype":
+        t[2] = rng.choice([0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 26, 27, 28, 30, 34, 35, 39, 40, 41, 142, 999])
+    elif kind == "offset":
+        t[4:] = [rng.choice([*INTS, 1, 16, 64])]
+    elif kind == "tdrop":
+        f.tensors.remove(t)
+    elif kind == "tname":
+        t[0] = rng.choice([rng.choice(f.tensors)[0], "", "blk.0.x", "blk.99.attn_q.weight", t[0] + ".x"])
+    elif kind == "tdata" and t[3]:
+        b = bytearray(t[3])
+        for _ in range(rng.choice([1, 20])):
+            at = rng.randrange(len(b))
+            b[at:at + 4] = rng.choice([b"\xff\xff\xff\xff", b"\0\0\0\0", b"\0\0\x80\x7f", b"\0\0\xc0\xff", b"\0\x7c\0\x7c"])
+        t[3] = bytes(b[:len(t[3])])
+    return f"{kind} {t[0]} {str(t[1])[:60]} type {t[2]} {t[4:]}"
+
+
+def damage_bytes(rng, b, head):
+    """Changes raw bytes among the first `head` of `b`, or cuts it."""
+    b = bytearray(b)
+    kind = rng.choice(["cut", "flip", "flip", "int", "int", "insert", "delete", "copy"])
+    at = rng.randrange(max(1, min(head, len(b))))
+    if kind == "cut":
+        del b[rng.choice([at, rng.randrange(len(b) + 1), rng.randrange(40)]):]
+    elif kind == "flip":
+        for _ in range(rng.choice([1, 1, 4, 30])):
+            i = rng.randrange(max(1, min(head, len(b))))
+            b[i] ^= 1 << rng.randrange(8)
+    elif kind == "int":
+        n = rng.choice([1, 2, 4, 8])
+        b[at:at + n] = (rng.choice(INTS) & (1 << 8 * n) - 1).to_bytes(n, "little")
+    elif kind == "insert":
+        b[at:at] = rng.randbytes(rng.choice([1, 4, 8, 100]))
+    elif kind == "delete":
+        del b[at:at + rng.choice([1, 4, 8, 100])]
+    else:
+        b[at:at + 40] = b[(at * 7) % len(b):][:40]
+    return bytes(b), f"{kind} at {at}"
+
+
+def nodes(x, out):
+    """Every (container, key) of the JSON value `x`."""
+    if isinstance(x, (dict, list)):
+        for k in (list(x) if isinstance(x, dict) else range(len(x))):
+            out.append((x, k))
+            nodes(x[k], out)
+    return out
+
+
+def deep(n):
+    return "[" * n + "]" * n
+
+
+def damage_json(rng, s):
+    """The JSON text `s` with a value or its text changed."""
+    if rng.random() < 0.25:
+        b, what = damage_bytes(rng, s.encode(), len(s))
+        return b, what
+    x = json.loads(s)
+    # Seldom an entry of a long list or vocabulary, which all are alike.
+    where = nodes(x, [])
+    top = [w for w in where if len(w[0]) < 60] or where
+    at, k = rng.choice(top if rng.random() < 0.8 else where)
+    how = rng.randrange(8)
+    mark = None
+    if how == 0:
+        del at[k]
+    elif how == 1:
+        at[k] = rng.choice([None, True, False, [], {}, "", "x", 0, -1, 1.5, [[]], [None], {"a": 1}, [1, "x"]])
+    elif how == 2 and not isinstance(at[k], (dict, list)):
+        at[k] = pick_value(rng, at[k]) if at[k] is not None and not isinstance(at[k], bool) else 7
+        if isinstance(at[k], bytes):
+            at[k] = "\ud800"
+        if isinstance(at[k], float) and not math.isfinite(at[k]):
+            at[k] = 1e308
+    elif how == 3:
+        at[k] = mark = "@@"
+    elif isinstance(at[k], (int, float, str)) and not isinstance(at[k], bool):
+        v = pick_value(rng, at[k])
+        at[k] = v if not isinstance(v, bytes) and not (isinstance(v, float) and not math.isfinite(v)) else 0
+    elif isinstance(at[k], list) and at[k]:
+        del at[k][rng.randrange(len(at[k])):]
+    t = json.dumps(x)
+    if mark:
+        t = t.replace('"@@"', rng.choice([deep(200000), "1e400", "-1e400", "9" * 400, "01", "NaN", '"\\ud800"', '"\\u12"', "[" * 1000, '{"a":' * 1000, '"\0"']), 1)
+    return t.encode("utf-8", "surrogatepass"), f"json {how} {str(k)[:40]}"
+
+
+def mlx_dir(seed=1):
+    """The files of a small 4-bit MLX directory: a 2-layer qwen2, 64 wide."""
+    rng = random.Random(seed)
+    dim, heads, kv, ffn = 64, 4, 2, 128
+    toks, types, merges = gf.bpe_vocab()
+    n = len(toks)
+    ts = {}
+
+    def q(name, rows, cols):
+        ts[name + ".weight"] = ("U32", [rows, cols // 8], rng.randbytes(rows * cols // 2))
+        for k, v in (("scales", 0.02), ("biases", -0.15)):
+            ts[f"{name}.{k}"] = ("F16", [rows, cols // 64], struct.pack("<e", v) * (rows * cols // 64))
+
+    def vec(name, m, v):
+        ts[name] = ("F16", [m], struct.pack("<e", v) * m)
+
+    q("model.embed_tokens", n, dim)
+    vec("model.norm.weight", dim, 1.0)
+    for i in range(2):
+        p = f"model.layers.{i}"
+        vec(f"{p}.input_layernorm.weight", dim, 1.0)
+        vec(f"{p}.post_attention_layernorm.weight", dim, 1.0)
+        for k, rows in (("q", dim), ("k", dim // 2), ("v", dim // 2)):
+            q(f"{p}.self_attn.{k}_proj", rows, dim)
+            vec(f"{p}.self_attn.{k}_proj.bias", rows, 0.1)
+        q(f"{p}.self_attn.o_proj", dim, dim)
+        q(f"{p}.mlp.gate_proj", ffn, dim)
+        q(f"{p}.mlp.up_proj", ffn, dim)
+        q(f"{p}.mlp.down_proj", dim, ffn)
+    head, body = {"__metadata__": {"format": "mlx"}}, b""
+    for k, (ty, shape, b) in ts.items():
+        head[k] = {"dtype": ty, "shape": shape, "data_offsets": [len(body), len(body) + len(b)]}
+        body += b
+    config = {"model_type": "qwen2", "architectures": ["Qwen2ForCausalLM"], "hidden_size": dim, "num_hidden_layers": 2, "intermediate_size": ffn,
+              "num_attention_heads": heads, "num_key_value_heads": kv, "vocab_size": n, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+              "max_position_embeddings": 512, "tie_word_embeddings": True, "eos_token_id": toks.index("<|im_end|>"), "torch_dtype": "bfloat16",
+              "quantization": {"group_size": 64, "bits": 4}}
+    special = [{"id": i, "content": t, "special": types[i] == 3, "normalized": False, "lstrip": False, "rstrip": False, "single_word": False}
+               for i, t in enumerate(toks) if types[i] != 1]
+    tj = {"version": "1.0", "added_tokens": special, "normalizer": {"type": "NFC"},
+          "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": True},
+          "post_processor": None, "decoder": {"type": "ByteLevel"},
+          "model": {"type": "BPE", "vocab": {t: i for i, t in enumerate(toks) if types[i] == 1}, "merges": merges}}
+    return {"config.json": json.dumps(config), "tokenizer.json": json.dumps(tj),
+            "tokenizer_config.json": json.dumps({"eos_token": "<|im_end|>", "bos_token": None, "chat_template": gf.CHAT}),
+            "generation_config.json": json.dumps({"temperature": 0.7, "top_p": 0.8, "top_k": 20, "eos_token_id": [n - 1, 3]}),
+            "head": json.dumps(head), "body": body}
+
+
+def write_dir(d, files):
+    os.makedirs(d, exist_ok=True)
+    head = files["head"] if isinstance(files["head"], bytes) else files["head"].encode()
+    head += b" " * (-len(head) % 8)
+    for k, v in files.items():
+        if k not in ("head", "body", "n"):
+            with open(f"{d}/{k}", "wb") as f:
+                f.write(v if isinstance(v, bytes) else v.encode())
+    with open(f"{d}/model.safetensors", "wb") as f:
+        f.write(struct.pack("<Q", files.get("n", len(head)) & (1 << 64) - 1) + head + files["body"])
+
+
+def run(cmd, work, stdin=None):
+    """(what went wrong or "", output) of one run of `cmd`."""
+    env = dict(os.environ, XDG_CACHE_HOME=f"{work}/cache", TMPDIR=f"{work}/tmp", AIL_THREADS="2")
+    os.makedirs(f"{work}/tmp", exist_ok=True)
+    out = open(f"{work}/out", "w+b")
+    p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
+    t0, why = time.time(), ""
+    while True:
+        try:
+            p.wait(0.02 if time.time() - t0 < 1 else 0.1)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            with open(f"/proc/{p.pid}/statm") as f:
+                rss = int(f.read().split()[1]) * 4096
+        except (OSError, IndexError):
+            rss = 0
+        size = out.seek(0, 2)
+        if rss > MEM or size > MEM or time.time() - t0 > TIME:
+            why = f"over {MEM >> 20} MiB of memory" if rss > MEM else "endless output" if size > MEM else f"over {TIME} s"
+            p.kill()
+            p.wait()
+            break
+    out.seek(0)
+    text = out.read(1 << 20).decode("utf-8", "replace")
+    out.close()
+    if not why:
+        if p.returncode < 0:
+            why = f"signal {-p.returncode}"
+        elif m := re.search(r"trap\[[^\]]*\]", text):
+            why = m.group()
+        elif p.returncode not in (0, 1, 2):
+            why = f"exit {p.returncode}"
+    return why, text
+
+
+def site(why, text):
+    """What tells one finding from another: the kind and the innermost line of ours."""
+    m = re.search(r"(src/\S+?:\d+)", text)
+    return f"{why} {m.group(1) if m else ''}".strip()
+
+
+def commands(rng, model, words):
+    c = rng.choice(["info", "gguf", "tokenize", "template", "run", "run", "run", "run", "act8", "chat"])
+    if c == "gguf" and not model.endswith(".gguf"):
+        c = "run"
+    return {"info": ["info", model], "gguf": ["gguf", model], "tokenize": ["tokenize", model, words], "template": ["template", model],
+            "run": [model, "hello the end", "-n", "3"], "act8": [model, "hello the end", "-n", "3", "--act", "8"],
+            "chat": [model, "hello", "-n", "3", "--chat", "--sample"]}[c]
+
+
+def one(a, bases, i, work):
+    """Run number `i`: (site or "", what was damaged, command, output)."""
+    rng = random.Random(f"{a.seed}/{i}")
+    kind = a.only or rng.choice(["gguf", "gguf", "gguf", "bytes", "dir"])
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    words = f"{work}/words.txt"
+    with open(words, "w") as f:
+        f.write("hello the end, 123 naïve 日本 🎉\n<|im_start|>x<|im_end|>  \t")
+    did = []
+    if kind == "dir":
+        files = mlx_dir()
+        for _ in range(rng.choice([1, 1, 2])):
+            k = rng.choice(["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "head", "head", "body", "n"])
+            if k == "n":
+                files["n"] = rng.choice(INTS)
+                did.append(f"n {files['n']}")
+            elif k == "body":
+                files[k], w = damage_bytes(rng, files[k], len(files[k]))
+                did.append(f"body {w}")
+            else:
+                s = files[k]
+                files[k], w = damage_bytes(rng, s, len(s)) if isinstance(s, bytes) else damage_json(rng, s)
+                did.append(f"{k} {w}")
+        model = f"{work}/model"
+        write_dir(model, files)
+    else:
+        name = rng.choice(sorted(bases))
+        did.append(name)
+        if kind == "bytes":
+            b = bases[name]
+            b, w = damage_bytes(rng, b, rng.choice([200, 2000, 20000]))
+            did.append(w)
+        else:
+            f = gf.parse(bases[name])
+            for _ in range(rng.choice([1, 1, 1, 2, 4])):
+                did.append(damage_gguf(rng, f))
+            b = f.to_bytes()
+        model = f"{work}/model.gguf"
+        with open(model, "wb") as f:
+            f.write(b)
+    cmd = commands(rng, model, words)
+    why, text = run([a.bin, *cmd], work)
+    return (site(why, text) if why else ""), "; ".join(did), cmd, text
+
+
+def corpus(a, tmp):
+    """Runs every kept file: DIR/*.gguf and DIR/*/ with each command."""
+    bad = n = 0
+    for name in sorted(os.listdir(a.corpus)):
+        p = os.path.join(a.corpus, name)
+        if not (name.endswith(".gguf") or os.path.isdir(p)):
+            continue
+        for c in (["info", p], ["template", p], [p, "hello the end", "-n", "3"], [p, "hello the end", "-n", "3", "--act", "8"]):
+            n += 1
+            why, text = run([a.bin, *c], tmp)
+            if why:
+                bad += 1
+                print(f"{' '.join(c)}: {site(why, text)}")
+    print(f"files.py: {n - bad} of {n} runs over the kept files end well")
+    return bad
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("bin")
+    p.add_argument("--runs", type=int, default=2000)
+    p.add_argument("--first", type=int, default=0)
+    p.add_argument("--seed", default="1")
+    p.add_argument("--jobs", type=int, default=os.cpu_count())
+    p.add_argument("--base", nargs="*", default=[])
+    p.add_argument("--only", choices=["gguf", "bytes", "dir"])
+    p.add_argument("--corpus")
+    p.add_argument("--out", default="build/fuzz")
+    a = p.parse_args()
+    a.bin = os.path.abspath(a.bin)
+    tmp = tempfile.mkdtemp(prefix="ail-fuzz-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
+    try:
+        if a.corpus:
+            sys.exit(1 if corpus(a, tmp) else 0)
+        bases = {"qwen2-f32": gf.small(), "qwen2-q4_0": gf.small(ty=2), "qwen2-q8_0": gf.small(ty=8), "llama-spm": gf.small("llama", 8, spm=True),
+                 "moe-q4_0": gf.small("qwen3moe", 2, moe=True), "qwen2-q4_k": gf.small(ty=12)}
+        bases = {k: v.to_bytes() for k, v in bases.items()}
+        for f in a.base:
+            with open(f, "rb") as h:
+                bases[os.path.basename(f)] = h.read()
+        os.makedirs(a.out, exist_ok=True)
+        found = collections.Counter()
+        lock = threading.Lock()
+
+        def job(i):
+            work = f"{tmp}/{threading.get_ident()}"
+            s, did, cmd, text = one(a, bases, i, work)
+            if not s:
+                return
+            with lock:
+                found[s] += 1
+                if found[s] > 1:
+                    return
+                d = f"{a.out}/{re.sub(r'[^A-Za-z0-9.]+', '_', s)}"
+                shutil.rmtree(d, ignore_errors=True)
+                shutil.copytree(work, d, ignore=shutil.ignore_patterns("cache", "tmp"))
+                with open(f"{d}/what.txt", "w") as f:
+                    f.write(f"run {i} seed {a.seed}\n{did}\n{' '.join(cmd).replace(work, d)}\n{text[-3000:]}")
+                print(f"{i}: {s}\n    {did[:200]}  [{cmd[0] if not cmd[0].startswith('/') else 'run'}]", flush=True)
+
+        with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
+            list(pool.map(job, range(a.first, a.first + a.runs)))
+        print(f"files.py: {a.runs - sum(found.values())} of {a.runs} runs end well, {len(found)} different findings")
+        for s, n in found.most_common():
+            print(f"  {n:5} {s}")
+        sys.exit(1 if found else 0)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
