@@ -1908,6 +1908,8 @@ learns what the model wrote instead, so later drafts from there carry the new na
 `ail-llm replay MODEL_DIR PROMPT --out "IDS" [--draft-file FILE]... [--trace]` replays
 drafting over the ids of a plain run without the model: passes, drafted and chosen tokens,
 and an estimate of the passes' cost (`--no-resync`: drafting as before the index).
+`AIL_LLM_PASS_COSTS=2:138,4:215,8:345,16:590` weighs a machine's own costs, as a run's
+`pass costs:` line gives them, in place of the table's.
 
 How much of a guess from repeats to feed is an expected gain: draft `d` tokens when
 `(1 + p + ... + p^d)` beats the cost of a pass of `1 + d` tokens in steps, where `p` comes
