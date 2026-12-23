@@ -176,7 +176,7 @@ def damage_gguf(rng, f):
 
 def damage_bytes(rng, b, head):
     """Changes raw bytes among the first `head` of `b`, or cuts it."""
-    b = bytearray(b)
+    b = bytearray(b or b"\0")
     kind = rng.choice(["cut", "flip", "flip", "int", "int", "insert", "delete", "copy"])
     at = rng.randrange(max(1, min(head, len(b))))
     if kind == "cut":
@@ -245,8 +245,14 @@ def damage_json(rng, s):
     return t.encode("utf-8", "surrogatepass"), f"json {how} {str(k)[:40]}"
 
 
-def mlx_dir(seed=1):
-    """The files of a small 4-bit MLX directory: a 2-layer qwen2, 64 wide."""
+# The families of `mlx_dir`: qwen2 and Llama have a loader of their own, the others are read as GGUF.
+MLX_KINDS = ["qwen2", "llama", "qwen3", "gemma2", "phi3", "hunyuan_v1_dense", "lfm2"]
+
+QK_NORMS = {"qwen3": ("q_norm", "k_norm"), "hunyuan_v1_dense": ("query_layernorm", "key_layernorm"), "lfm2": ("q_layernorm", "k_layernorm")}
+
+
+def mlx_dir(seed=1, kind="qwen2", bits=4):
+    """The files of a small MLX directory of `bits` bits: 2 layers, 64 wide."""
     rng = random.Random(seed)
     dim, heads, kv, ffn = 64, 4, 2, 128
     toks, types, merges = gf.bpe_vocab()
@@ -254,34 +260,65 @@ def mlx_dir(seed=1):
     ts = {}
 
     def q(name, rows, cols):
-        ts[name + ".weight"] = ("U32", [rows, cols // 8], rng.randbytes(rows * cols // 2))
+        ts[name + ".weight"] = ("U32", [rows, cols * bits // 32], rng.randbytes(rows * cols * bits // 8))
         for k, v in (("scales", 0.02), ("biases", -0.15)):
             ts[f"{name}.{k}"] = ("F16", [rows, cols // 64], struct.pack("<e", v) * (rows * cols // 64))
 
     def vec(name, m, v):
-        ts[name] = ("F16", [m], struct.pack("<e", v) * m)
+        ts[name] = ("F16", m if isinstance(m, list) else [m], struct.pack("<e", v) * (math.prod(m) if isinstance(m, list) else m))
 
+    lfm = kind == "lfm2"
+    one = 0.0 if kind == "gemma2" else 1.0
     q("model.embed_tokens", n, dim)
-    vec("model.norm.weight", dim, 1.0)
+    vec("model.embedding_norm.weight" if lfm else "model.norm.weight", dim, one)
     for i in range(2):
         p = f"model.layers.{i}"
-        vec(f"{p}.input_layernorm.weight", dim, 1.0)
-        vec(f"{p}.post_attention_layernorm.weight", dim, 1.0)
-        for k, rows in (("q", dim), ("k", dim // 2), ("v", dim // 2)):
-            q(f"{p}.self_attn.{k}_proj", rows, dim)
-            vec(f"{p}.self_attn.{k}_proj.bias", rows, 0.1)
-        q(f"{p}.self_attn.o_proj", dim, dim)
-        q(f"{p}.mlp.gate_proj", ffn, dim)
-        q(f"{p}.mlp.up_proj", ffn, dim)
-        q(f"{p}.mlp.down_proj", dim, ffn)
+        if lfm:
+            norms = ["operator_norm", "ffn_norm"]
+        elif kind == "gemma2":
+            norms = ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"]
+        else:
+            norms = ["input_layernorm", "post_attention_layernorm"]
+        for x in norms:
+            vec(f"{p}.{x}.weight", dim, one)
+        if lfm and i == 0:
+            q(f"{p}.conv.in_proj", 3 * dim, dim)
+            q(f"{p}.conv.out_proj", dim, dim)
+            vec(f"{p}.conv.conv.weight", [dim, 3, 1], 0.3)
+        else:
+            if kind == "phi3":
+                q(f"{p}.self_attn.qkv_proj", 2 * dim, dim)
+            else:
+                for k, rows in (("q", dim), ("k", dim // 2), ("v", dim // 2)):
+                    q(f"{p}.self_attn.{k}_proj", rows, dim)
+                    if kind == "qwen2":
+                        vec(f"{p}.self_attn.{k}_proj.bias", rows, 0.1)
+            q(f"{p}.self_attn." + ("out_proj" if lfm else "o_proj"), dim, dim)
+            for x in QK_NORMS.get(kind, ()):
+                vec(f"{p}.self_attn.{x}.weight", dim // heads, 1.0)
+        if kind == "phi3":
+            q(f"{p}.mlp.gate_up_proj", 2 * ffn, dim)
+        else:
+            q(f"{p}.feed_forward.w1" if lfm else f"{p}.mlp.gate_proj", ffn, dim)
+            q(f"{p}.feed_forward.w3" if lfm else f"{p}.mlp.up_proj", ffn, dim)
+        q(f"{p}.feed_forward.w2" if lfm else f"{p}.mlp.down_proj", dim, ffn)
     head, body = {"__metadata__": {"format": "mlx"}}, b""
     for k, (ty, shape, b) in ts.items():
         head[k] = {"dtype": ty, "shape": shape, "data_offsets": [len(body), len(body) + len(b)]}
         body += b
-    config = {"model_type": "qwen2", "architectures": ["Qwen2ForCausalLM"], "hidden_size": dim, "num_hidden_layers": 2, "intermediate_size": ffn,
+    config = {"model_type": kind, "architectures": ["Qwen2ForCausalLM"], "hidden_size": dim, "num_hidden_layers": 2, "intermediate_size": ffn,
               "num_attention_heads": heads, "num_key_value_heads": kv, "vocab_size": n, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
               "max_position_embeddings": 512, "tie_word_embeddings": True, "eos_token_id": toks.index("<|im_end|>"), "torch_dtype": "bfloat16",
-              "quantization": {"group_size": 64, "bits": 4}}
+              "quantization": {"group_size": 64, "bits": bits}}
+    if kind == "gemma2":
+        config.update(head_dim=dim // heads, query_pre_attn_scalar=16, sliding_window=64, attn_logit_softcapping=50.0, final_logit_softcapping=30.0)
+    if kind == "hunyuan_v1_dense":
+        config.update(head_dim=dim // heads, use_qk_norm=True, rope_scaling={"type": "dynamic", "alpha": 1000.0, "factor": 1.0})
+    if kind == "phi3":
+        config.update(original_max_position_embeddings=128, rope_scaling={"type": "longrope", "short_factor": [1.0] * 8, "long_factor": [2.0] * 8})
+    if lfm:
+        config.update(layer_types=["conv", "full_attention"], block_ff_dim=192, block_auto_adjust_ff_dim=True, block_ffn_dim_multiplier=1.0,
+                      block_multiple_of=64, conv_L_cache=3, norm_eps=1e-5)
     special = [{"id": i, "content": t, "special": types[i] == 3, "normalized": False, "lstrip": False, "rstrip": False, "single_word": False}
                for i, t in enumerate(toks) if types[i] != 1]
     tj = {"version": "1.0", "added_tokens": special, "normalizer": {"type": "NFC"},
@@ -369,7 +406,9 @@ def one(a, bases, i, work):
         f.write("hello the end, 123 naïve 日本 🎉\n<|im_start|>x<|im_end|>  \t")
     did = []
     if kind == "dir":
-        files = mlx_dir()
+        family, bits = rng.choice(MLX_KINDS), rng.choice([4, 4, 8, 2, 3, 5, 6])
+        files = mlx_dir(1, family, bits)
+        did.append(f"{family} {bits} bits")
         for _ in range(rng.choice([1, 1, 2])):
             k = rng.choice(["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "head", "head", "body", "n"])
             if k == "n":

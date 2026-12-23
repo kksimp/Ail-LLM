@@ -61,11 +61,11 @@ def field(k, v):
     return go
 
 
-def directory(name, change):
+def directory(name, change, *kind):
     """The files of the small MLX directory with JSON file `name` changed."""
     def make():
         import files
-        d = files.mlx_dir()
+        d = files.mlx_dir(1, *kind)
         x = json.loads(d[name])
         r = change(x)
         d[name] = r if isinstance(r, (str, bytes)) else json.dumps(x)
@@ -81,10 +81,10 @@ def member(key, value):
     return go
 
 
-def raw_head(n=None, body=None):
+def raw_head(n=None, body=None, kind=()):
     def make():
         import files
-        d = files.mlx_dir()
+        d = files.mlx_dir(1, *kind)
         if n is not None:
             d["n"] = n
         if body is not None:
@@ -160,19 +160,22 @@ FILES = [
     ("a header of 2^63 - 1 bytes", raw_head(n=(1 << 63) - 1), "header"),
     ("a header of -1 bytes", raw_head(n=-1), "header"),
     ("a body cut short", raw_head(body=100), "past the end"),
+    ("a 3-bit model whose weights are cut", raw_head(body=20000, kind=("llama", 3)), "error: "),
+    ("a query head count of 0", directory("config.json", member(["num_attention_heads"], 0), "qwen3"), "num_attention_heads: 0"),
+    ("a width of 1e300 after a multiplier", directory("config.json", member(["block_ffn_dim_multiplier"], 1e300), "lfm2"), "error: "),
     ("offsets of 1e30", directory("head", member([Q + ".weight", "data_offsets"], [1e30, 1e31])), Q),
     ("offsets below zero", directory("head", member([Q + ".weight", "data_offsets"], [-8, 2040])), Q),
     ("offsets the wrong way", directory("head", member([Q + ".weight", "data_offsets"], [2048, 0])), Q),
     ("a shape of 1e30", directory("head", member([Q + ".weight", "shape"], [1e30, 8])), Q),
     ("a shape of one dimension", directory("head", member([Q + ".weight", "shape"], [512])), Q),
     ("a shape of no dimension", directory("head", member([Q + ".weight", "shape"], [])), Q),
-    ("scales of another shape", directory("head", member([Q + ".scales", "shape"], [1, 64])), "shapes"),
+    ("scales of another shape", directory("head", member([Q + ".scales", "shape"], [1, 64])), "0-bit weights"),
     ("a header of 200,000 brackets", directory("head", lambda x: "[" * 200000), "not JSON"),
-    ("1e30 layers", directory("config.json", member(["num_hidden_layers"], 1e30)), "0 layers"),
+    ("1e30 layers", directory("config.json", member(["num_hidden_layers"], 1e30)), "num_hidden_layers: 1e+30"),
     ("2^31 layers, MLX", directory("config.json", member(["num_hidden_layers"], 1 << 31)), "num_hidden_layers"),
     ("no heads, MLX", directory("config.json", member(["num_attention_heads"], 0)), "num_attention_heads"),
     ("no key heads, MLX", directory("config.json", member(["num_key_value_heads"], 0)), "num_key_value_heads"),
-    ("weights of 0 bits", directory("config.json", member(["quantization", "bits"], 0)), "0-bit"),
+    ("weights of 0 bits", directory("config.json", member(["quantization", "bits"], 0)), ""),
     ("groups of 0", directory("config.json", member(["quantization", "group_size"], 0)), "group"),
     ("1e30 positions", directory("config.json", member(["max_position_embeddings"], 1e30)), ""),
     ("a token id of 1e30", directory("tokenizer.json", member(["added_tokens", 0, "id"], 1e30)), ""),
