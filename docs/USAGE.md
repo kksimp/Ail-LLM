@@ -1846,7 +1846,9 @@ own pages, no copy). Where a device cannot run those kernels (a Vulkan device wi
 groups of 32 or 64 lanes), or with `AIL_LLM_WHISPER_GPU_W=f32`, the weights are widened to
 single precision at load, twice their size in the file (2.5 GB for 32 layers of 1,280).
 `AIL_LLM_WHISPER_GPU_W=half` reads them where they lie and also rounds the activations a product
-reads to half precision. Sums are
+reads to half precision. On an NVIDIA card the
+products run on the tensor cores with each activation as two halves, 22 of single precision's 24 bits;
+`AIL_LLM_WHISPER_GPU_W=f16` keeps all 24 and is slower. Sums are
 single precision in the GPU's order, so the numbers are not the CPU encoder's bits. A window the
 GPU fails runs on the CPU, with a line on standard error. `AIL_LLM_WHISPER_GPU_CHECK=1` also
 runs the CPU encoder on every window and prints how far apart they are. The attention
