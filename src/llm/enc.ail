@@ -19,6 +19,7 @@ pub EACT_GELU := 0
 pub EACT_GELU_ERF := 1
 pub EACT_SILU := 2
 pub EACT_RELU := 3
+pub EACT_TANH := 4
 
 ## The pooling of the token states into one vector (GGUF
 ## `{arch}.pooling_type`, llama.cpp's `llama_pooling_type`).
@@ -26,6 +27,9 @@ pub POOL_NONE := 0
 pub POOL_MEAN := 1
 pub POOL_CLS := 2
 pub POOL_LAST := 3
+## A reranker's score: the first token's state through the file's `cls`
+## head (rerank.ail).
+pub POOL_RANK := 4
 
 struct EncLayer
     q QLin
@@ -116,6 +120,17 @@ pub struct EncModel
     pub causal bool = false
     ## The whole stack on the GPU (enc_gpu.ail, `qwen3-enc` only); none for the CPU.
     pub stack EncGpu? = none
+    ## The layers run as encf.ail runs them (`enc_fast`).
+    pub fast bool = false
+    ## A reranker's head (`cls`, then `cls.output`; either may be missing),
+    ## the norm between them (ModernBERT) and its activation; empty for none.
+    cls List[QLin] = []
+    cls_out List[QLin] = []
+    cls_norm List[float] = []
+    cls_act int = 4
+    ## The token whose state the head reads (`POOL_CLS`, `POOL_LAST`), or their
+    ## mean.
+    rank_pool int = 2
 
 fn mint(g Gguf, key str, dflt int) int
     v := g.meta.get(key) else return dflt
@@ -161,6 +176,11 @@ pub ENC_ARCHS := [
     "gemma-embedding",
 ]
 
+## The decoder stacks `embed` and `rerank` also run through this file, each
+## token attending to those before it: Qwen3-Embedding and Qwen3-Reranker,
+## and Qwen2's kind (gte-Qwen2).
+pub ENC_CAUSAL := ["qwen2", "qwen3"]
+
 ## The rotation frequencies for base `theta` over `n_rot` features.
 fn inv_freqs(theta float, n_rot int) List[float]
     [1.0 / theta.pow(2.0 * i.to_float() / n_rot.to_float()) for i in 0..n_rot / 2]
@@ -169,8 +189,9 @@ fn inv_freqs(theta float, n_rot int) List[float]
 ## architecture in `ENC_ARCHS`. For `t5` it is the encoder half (`enc.`).
 pub fn load_encoder(path str, d bytes, g Gguf) EncModel ! Fail
     arch := mstr(g, "general.architecture", "")
-    if not ENC_ARCHS.contains(arch)
-        return Fail(msg: "{path}: architecture {arch} is not an encoder this build runs ({ENC_ARCHS.join(", ")} are)")
+    causal := ENC_CAUSAL.contains(arch)
+    if not causal and not ENC_ARCHS.contains(arch)
+        return Fail(msg: "{path}: architecture {arch} is not an encoder this build runs ({ENC_ARCHS.concat(ENC_CAUSAL).join(", ")} are)")
     fit_meta(d, g, arch) else err
         return Fail(msg: "{path}: {err.msg}")
     dim := meta_int(g, "{arch}.embedding_length")?
@@ -183,14 +204,14 @@ pub fn load_encoder(path str, d bytes, g Gguf) EncModel ! Fail
     t5 := arch == "t5" or arch == "t5encoder"
     gemma := arch == "gemma-embedding"
     modern := arch == "modern-bert"
-    rms := t5 or gemma
+    rms := t5 or gemma or causal
     eps := if rms then meta_float(
         g,
         "{arch}.attention.layer_norm_rms_epsilon",
         0.000001,
     ) else meta_float(g, "{arch}.attention.layer_norm_epsilon", 0.000000000001)
     mut act := EACT_GELU
-    if arch == "nomic-bert"
+    if arch == "nomic-bert" or causal
         act = EACT_SILU
     # T5's MLP: gated GELU where it has a gate (T5 1.1, Flan), else ReLU.
     if t5 and not g.tensors.contains("enc.blk.0.ffn_gate.weight")
@@ -201,8 +222,8 @@ pub fn load_encoder(path str, d bytes, g Gguf) EncModel ! Fail
             "silu" | "swish" | "swiglu" => EACT_SILU
             "relu" | "reglu" => EACT_RELU
             _ => EACT_GELU_ERF
-    # Rotation (NeoX's halves): nomic-bert, modern-bert, gemma-embedding.
-    roped := arch == "nomic-bert" or modern or gemma
+    # Rotation (NeoX's halves): nomic-bert, modern-bert, gemma-embedding, Qwen.
+    roped := arch == "nomic-bert" or modern or gemma or causal
     n_rot := mint(g, "{arch}.rope.dimension_count", hd)
     n_bkts := if t5 then mint(g, "{arch}.attention.relative_buckets_count", 32) else 0
     fit_enc_nums(heads, n_kv, hd, if roped then n_rot else 0, n_bkts) else err
@@ -293,7 +314,7 @@ pub fn load_encoder(path str, d bytes, g Gguf) EncModel ! Fail
             l.rel = gfloats_opt(d, g, "{p}.attn_rel_b.weight")?
             if l.rel.is_empty() and i > 0
                 l.rel = layers[0].rel
-        elif modern or gemma
+        elif modern or gemma or causal
             l.na = gfloats_opt(d, g, "{p}.attn_norm.weight")?
             l.nf = gfloats(d, g, "{p}.ffn_norm.weight")?
             if gemma
@@ -318,10 +339,16 @@ pub fn load_encoder(path str, d bytes, g Gguf) EncModel ! Fail
     for nm in ["dense_2", "dense_3"]
         if g.tensors.contains("{nm}.weight")
             dense.push(glin(d, g, nm)?)
+    mut cls := List[QLin]()
+    mut cls_out := List[QLin]()
+    if g.tensors.contains("cls.weight")
+        cls.push(glin(d, g, "cls")?)
+    if g.tensors.contains("cls.output.weight")
+        cls_out.push(glin(d, g, "cls.output")?)
     mut eos := List[int]()
     if e := g.meta.get("tokenizer.ggml.eos_token_id")
         eos.push(e.i)
-    onorm := if t5 then "enc.output_norm" elif modern or gemma then "output_norm" else ""
+    onorm := if t5 then "enc.output_norm" elif modern or gemma or causal then "output_norm" else ""
     m := EncModel(
         arch: arch,
         d: d,
@@ -332,7 +359,7 @@ pub fn load_encoder(path str, d bytes, g Gguf) EncModel ! Fail
         hd: hd,
         eps: eps,
         rms: rms,
-        style: if t5 or modern or gemma then ENC_PRE else ENC_POST,
+        style: if t5 or modern or gemma or causal then ENC_PRE else ENC_POST,
         act: act,
         embed: glin(d, g, "token_embd")?,
         emb_scale: if gemma then dim.to_float().sqrt() else 1.0,
@@ -350,6 +377,12 @@ pub fn load_encoder(path str, d bytes, g Gguf) EncModel ! Fail
         pooling: mint(g, "{arch}.pooling_type", POOL_NONE),
         dense: dense,
         eos: eos,
+        causal: causal,
+        cls: cls,
+        cls_out: cls_out,
+        cls_norm: gfloats_opt(d, g, "cls.norm.weight")?,
+        cls_act: if modern then EACT_GELU_ERF else EACT_TANH,
+        rank_pool: if causal then POOL_LAST else mint(g, "{arch}.classifier.pooling_type", if modern then POOL_MEAN else POOL_CLS),
     )
     fit_enc(m) else err
         return Fail(msg: "{path}: {err.msg}")
