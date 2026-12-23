@@ -3353,7 +3353,7 @@ four steps 82 s, VAE 5 s), peak 3.1 GB; PyTorch with bfloat16 weights limited to
 `--gpu` (`src/media/flux_gk.ail` and the `flux_*gpu.ail` files) runs every stage on the GPU, on Metal with std.gpu's
 MLX-shaped 4-bit product (`gemm_x`) and flash attention, each stage's weights there only while it runs. The text encoder
 uses a layer once, so two sets of buffers take turns: one is filled from the file while the other computes. The
-transformer runs its MLPs 512 tokens at a time and the VAE its convolutions (Winograd F(4x4, 3x3), as `esrgan --gpu`) in
+transformer's first step loads each block while the ones before it compute. The transformer runs its MLPs 512 tokens at a time and the VAE its convolutions (Winograd F(4x4, 3x3), as `esrgan --gpu`) in
 strips, so at 1024x1024 the buffers beside the weights stay near half a gigabyte for the transformer and 1.2 GB for
 the VAE. On an NVIDIA card's tensor cores the transformer unpacks each 4-bit matrix once a product and takes all tokens at
 once, with about 0.1 GB more of buffers. Where no GPU can be opened, or a stage fails on it, a line on standard error says so and the CPU makes the

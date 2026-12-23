@@ -3,7 +3,8 @@
 # them on 16 bytes, else they are copied once. The products and the attention are flux_gk.ail's; the norms, rotations and
 # gates std.gpu.dit's. Every step's modulations are made at once, before the first. A block's MLP and its output product go
 # in runs of `FLUX_GCT` tokens, so no buffer holds the wide middle of all tokens. Where `FluxGk.whole` says so (tensor cores)
-# each product takes all its tokens, from halves, and unpacks its matrix once (`FluxGk.wide`).
+# each product takes all its tokens, from halves, and unpacks its matrix once (`FluxGk.wide`). The first step loads the blocks,
+# each while the device runs those before it.
 use std.gpu
 use std.time
 
@@ -47,8 +48,12 @@ struct FluxGEnds
 pub struct FluxGDit
     k FluxGk
     e FluxGEnds
+    ## The blocks loaded so far, of `nd` and `ns`: the first step loads them from `d`, each while the ones before it run.
     blocks List[FluxGDBlock]
     singles List[FluxGSBlock]
+    d FluxDir
+    nd int
+    ns int
     s int
     ntxt int
     ## The latent tokens, 128 numbers each, and their velocity.
@@ -89,7 +94,39 @@ FLUX_GCT := 512
 ## Queries, keys and values of a token.
 FLUX_QKV := 3 * FLUX_DIM
 
-## Maps the transformer of `dir` for `steps` steps of `ntxt` text and `nimg` image tokens, with the rotation tables `cs` and `sn` of
+## Double-stream block `i` of `d`.
+fn flux_gdouble(k FluxGk, d FluxDir, i int) FluxGDBlock ! Fail
+    p := "transformer_blocks.{i}"
+    FluxGDBlock(
+        q: k.mat(d.lin("{p}.attn.to_q")?)?,
+        k: k.mat(d.lin("{p}.attn.to_k")?)?,
+        v: k.mat(d.lin("{p}.attn.to_v")?)?,
+        o: k.mat(d.lin("{p}.attn.to_out")?)?,
+        aq: k.mat(d.lin("{p}.attn.add_q_proj")?)?,
+        ak: k.mat(d.lin("{p}.attn.add_k_proj")?)?,
+        av: k.mat(d.lin("{p}.attn.add_v_proj")?)?,
+        ao: k.mat(d.lin("{p}.attn.to_add_out")?)?,
+        nq: k.vec(d.vec("{p}.attn.norm_q.weight")?)?,
+        nk: k.vec(d.vec("{p}.attn.norm_k.weight")?)?,
+        naq: k.vec(d.vec("{p}.attn.norm_added_q.weight")?)?,
+        nak: k.vec(d.vec("{p}.attn.norm_added_k.weight")?)?,
+        ffi: k.mat(d.lin("{p}.ff.linear_in")?)?,
+        ffo: k.mat(d.lin("{p}.ff.linear_out")?)?,
+        fci: k.mat(d.lin("{p}.ff_context.linear_in")?)?,
+        fco: k.mat(d.lin("{p}.ff_context.linear_out")?)?,
+    )
+
+## Single-stream block `i` of `d`.
+fn flux_gsingle(k FluxGk, d FluxDir, i int) FluxGSBlock ! Fail
+    p := "single_transformer_blocks.{i}.attn"
+    FluxGSBlock(
+        qkvm: k.mat(d.lin("{p}.to_qkv_mlp_proj")?)?,
+        o: k.mat(d.lin("{p}.to_out")?)?,
+        nq: k.vec(d.vec("{p}.norm_q.weight")?)?,
+        nk: k.vec(d.vec("{p}.norm_k.weight")?)?,
+    )
+
+## Maps the transformer of `dir`, all but its blocks, for `steps` steps of `ntxt` text and `nimg` image tokens, with the rotation tables `cs` and `sn` of
 ## all positions.
 pub fn flux_gdit_open(
     k FluxGk,
@@ -103,40 +140,7 @@ pub fn flux_gdit_open(
     t0 := time.now_ms()
     s := ntxt + nimg
     d := flux_open_dir(dir)?
-    mut blocks := List[FluxGDBlock]()
-    mut i := 0
-    while d.t.contains("transformer_blocks.{i}.attn.to_q.weight") and i < flux_layers()
-        p := "transformer_blocks.{i}"
-        blocks.push(FluxGDBlock(
-            q: k.mat(d.lin("{p}.attn.to_q")?)?,
-            k: k.mat(d.lin("{p}.attn.to_k")?)?,
-            v: k.mat(d.lin("{p}.attn.to_v")?)?,
-            o: k.mat(d.lin("{p}.attn.to_out")?)?,
-            aq: k.mat(d.lin("{p}.attn.add_q_proj")?)?,
-            ak: k.mat(d.lin("{p}.attn.add_k_proj")?)?,
-            av: k.mat(d.lin("{p}.attn.add_v_proj")?)?,
-            ao: k.mat(d.lin("{p}.attn.to_add_out")?)?,
-            nq: k.vec(d.vec("{p}.attn.norm_q.weight")?)?,
-            nk: k.vec(d.vec("{p}.attn.norm_k.weight")?)?,
-            naq: k.vec(d.vec("{p}.attn.norm_added_q.weight")?)?,
-            nak: k.vec(d.vec("{p}.attn.norm_added_k.weight")?)?,
-            ffi: k.mat(d.lin("{p}.ff.linear_in")?)?,
-            ffo: k.mat(d.lin("{p}.ff.linear_out")?)?,
-            fci: k.mat(d.lin("{p}.ff_context.linear_in")?)?,
-            fco: k.mat(d.lin("{p}.ff_context.linear_out")?)?,
-        ))
-        i += 1
-    mut singles := List[FluxGSBlock]()
-    i = 0
-    while d.t.contains("single_transformer_blocks.{i}.attn.to_out.weight") and i < flux_layers()
-        p := "single_transformer_blocks.{i}.attn"
-        singles.push(FluxGSBlock(
-            qkvm: k.mat(d.lin("{p}.to_qkv_mlp_proj")?)?,
-            o: k.mat(d.lin("{p}.to_out")?)?,
-            nq: k.vec(d.vec("{p}.norm_q.weight")?)?,
-            nk: k.vec(d.vec("{p}.norm_k.weight")?)?,
-        ))
-        i += 1
+    count := |form str| [i for i in 0..flux_layers().min(1000) if d.t.contains(form.replace("#", "{i}"))].len()
     e := FluxGEnds(
         xe: k.mat(d.lin("x_embedder")?)?,
         ce: k.mat(d.lin("context_embedder")?)?,
@@ -157,8 +161,11 @@ pub fn flux_gdit_open(
     FluxGDit(
         k: k,
         e: e,
-        blocks: blocks,
-        singles: singles,
+        blocks: [],
+        singles: [],
+        d: d,
+        nd: count("transformer_blocks.#.attn.to_q.weight"),
+        ns: count("single_transformer_blocks.#.attn.to_out.weight"),
         s: s,
         ntxt: ntxt,
         lat: k.buf(nimg * 128)?,
@@ -463,8 +470,8 @@ fn FluxGDit.single_jobs(self, b FluxGSBlock, ms FluxGMod, t0 int) List[gpu.Job]
     js
 
 ## The velocity of the latent tokens `lat` at timestep number `i` of `condition` into `vel`, then with `dt` not 0
-## `lat += dt * vel`.
-pub fn FluxGDit.step(self, i int, dt float) ! Fail
+## `lat += dt * vel`. The first step also loads the blocks: one is copied from the file while the device runs those before.
+pub fn FluxGDit.step(mut self, i int, dt float) ! Fail
     k := self.k
     nt := self.ntxt
     ni := self.s - nt
@@ -472,20 +479,39 @@ pub fn FluxGDit.step(self, i int, dt float) ! Fail
     mi := FluxGMod(b: self.mi, at: 4 * i * e.mi.rows)
     mt := FluxGMod(b: self.mt, at: 4 * i * e.mt.rows)
     ms := FluxGMod(b: self.ms, at: 4 * i * e.ms.rows)
-    mut chunks := [[
+    head := [
         k.dk.cols(self.ctx, self.h, FLUX_DIM, 0, FLUX_DIM, FLUX_DIM, 0, nt),
         k.prod(e.xe, FluxAt(b: self.lat), ni, flux_gtok(self.h, nt), FLUX_DIM, 0),
-    ]]
-    for b in self.blocks
-        chunks.push(self.double_jobs(b, mi, mt))
-    end := self.singles.len() - 1
-    for j in 0..self.singles.len()
-        chunks.push(self.single_jobs(self.singles[j], ms, if j == end then nt else 0))
+    ]
     mut last := [
         self.ln_mod(FluxGMod(b: self.no, at: 4 * i * e.no.rows), 0, 1, nt, ni),
         k.prod(e.po, flux_gtok(self.n, nt), ni, FluxAt(b: self.vel), 128, 0),
     ]
     if dt != 0.0
         last.push(k.axpy(self.lat, self.vel, dt, ni * 128))
-    chunks.push(last)
-    k.run(chunks)?
+    if self.blocks.len() == self.nd and self.singles.len() == self.ns
+        mut chunks := [head]
+        for j in 0..self.nd + self.ns
+            chunks.push(self.block_jobs(j, mi, mt, ms))
+        chunks.push(last)
+        k.run(chunks)?
+        return
+    mut going := k.start(head)?
+    for j in 0..self.nd + self.ns
+        if j < self.nd
+            self.blocks.push(flux_gdouble(k, self.d, j)?)
+        else
+            self.singles.push(flux_gsingle(k, self.d, j - self.nd)?)
+        # two blocks on the device: one runs, the next is there when it is done
+        while going.len() > 1
+            k.finish(going.remove_at(0))?
+        going.extend(k.start(self.block_jobs(j, mi, mt, ms))?)
+    going.extend(k.start(last)?)
+    for p in going
+        k.finish(p)?
+
+## The jobs of block `j`, the single-stream blocks after the double-stream ones.
+fn FluxGDit.block_jobs(self, j int, mi FluxGMod, mt FluxGMod, ms FluxGMod) List[gpu.Job]
+    if j < self.nd
+        return self.double_jobs(self.blocks[j], mi, mt)
+    self.single_jobs(self.singles[j - self.nd], ms, if j == self.nd + self.ns - 1 then self.ntxt else 0)
