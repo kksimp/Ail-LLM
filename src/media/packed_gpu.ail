@@ -2,13 +2,17 @@
 # with the weights rearranged once into the order the SIMD groups read them. Each threadgroup is one SIMD group that makes
 # 32 tokens by 32 rows from 8 x 8 fragments, its activations and weights straight from the device: no threadgroup
 # memory and no barriers. On an M2 the products of the voice converter's diffusion took 265 ms a pass in place of 526, with
-# the same output. `tools/media/packed_gpu_sim.sh` runs both kernels as C++ against a double-precision reference.
+# the same output. `PkWin` is the same product over windows of its input (convolutions, some of them in groups), GELU
+# included. `tools/media/packed_gpu_sim.sh` runs both kernels as C++ against a double-precision reference.
 use std.gpu
 use std.gpu.dense
 
 pub struct PkKernels
     pack gpu.Pipeline
     mul gpu.Pipeline
+    ## Fragments of windows and of rows a SIMD group makes.
+    ni int = 4
+    nj int = 4
 
 ## A packed matrix holds whole strips of this many rows, the last one filled with zeros.
 PK_ROWS := 32
@@ -20,6 +24,30 @@ pub fn pk_ok(dev gpu.Device) bool
 pub fn pk_open(dev gpu.Device) PkKernels ! gpu.GpuError
     lib := dev.library(PK_MSL)?
     PkKernels(pack: lib.pipeline(dev, "pk_pack")?, mul: lib.pipeline(dev, "pk_gemm")?)
+
+## The kernels for `PkWin`, in strips of `8 * nj` rows and `8 * ni` windows a SIMD group.
+pub fn pk_open_win(dev gpu.Device, ni int, nj int) PkKernels ! gpu.GpuError
+    lib := dev.library("#define PK_WIN 1\n#define PK_NI {ni}\n#define PK_NJ {nj}\n{PK_MSL}")?
+    PkKernels(pack: lib.pipeline(dev, "pk_pack")?, mul: lib.pipeline(dev, "pk_gemm")?, ni: ni, nj: nj)
+
+## A product over windows of `x`: window `t` starts at number `xbase + t * step` and is `cols` numbers, `ch` side by side in
+## rows `rj` apart (`ch` a multiple of 8). Strip `g` of the matrix, `8 * nj` rows, reads `g * xgap` numbers further on and its
+## row `r` goes to `t * ostride + obase + g * ogap + r`: with gaps, each strip is a group of a grouped convolution.
+pub struct PkWin
+    pub rows int
+    pub cols int
+    pub n int
+    pub step int
+    pub xbase int = 0
+    pub ch int
+    pub rj int
+    pub xgap int = 0
+    pub ostride int
+    pub obase int = 0
+    pub ogap int
+    pub biased bool
+    pub add bool = false
+    pub gelu bool = false
 
 ## The f16 numbers a packed matrix of `rows` x `cols` takes (`cols` a multiple of 8).
 pub fn pk_len(rows int, cols int) int
@@ -35,7 +63,8 @@ pub fn PkKernels.pack_job(
     rows int,
     cols int,
 ) gpu.Job
-    n := pk_len(rows, cols)
+    strip := 8 * self.nj
+    n := (rows + strip - 1) / strip * strip * cols
     gpu.Job(p: self.pack, bufs: [w, out], consts: [rows, cols, wat, at, n], n: n)
 
 ## std.gpu.dense's `Product.job` over a packed matrix, `s.wat` its first number; no GELU.
@@ -68,13 +97,50 @@ pub fn PkKernels.job(
         offs: s.offs,
     )
 
+## The product `s` over a matrix packed by these kernels (`pk_open_win`).
+pub fn PkKernels.win_job(self, w gpu.Buffer, x gpu.Buffer, b gpu.Buffer, out gpu.Buffer, s PkWin) gpu.Job
+    assert(s.ch % 8 == 0 and s.cols % s.ch == 0, "a packed window's rows are whole fragments")
+    bit := |v bool| if v then 1 else 0
+    tiles := ((s.n + 8 * self.ni - 1) / (8 * self.ni)) * ((s.rows + 8 * self.nj - 1) / (8 * self.nj))
+    gpu.Job(
+        p: self.mul,
+        bufs: [w, x, b, out],
+        consts: [
+            s.rows,
+            s.cols,
+            s.n,
+            0,
+            bit(s.biased),
+            s.ostride,
+            s.obase,
+            bit(s.add),
+            s.step,
+            s.xbase,
+            s.ch,
+            s.rj,
+            s.xgap,
+            s.ogap,
+            bit(s.gelu),
+        ],
+        n: tiles * 32,
+        tg: 32,
+    )
+
 PK_MSL := """
     #include <metal_stdlib>
     #include <metal_simdgroup_matrix>
     using namespace metal;
 
-    // The matrix w, `rows` x `cols` from number `wat`, as strips of 32 rows: 8 columns after another, each the transposed 8 x 8
-    // fragments of the strip's 4 x 8 rows, a fragment's 32 pairs of numbers in the order of the lanes that hold them.
+    // A SIMD group makes PK_NI x PK_NJ fragments: 8 * PK_NI tokens by 8 * PK_NJ rows, a strip of the matrix.
+    #ifndef PK_NJ
+    #define PK_NI 4
+    #define PK_NJ 4
+    #endif
+    #define PK_T (8 * PK_NI)
+    #define PK_R (8 * PK_NJ)
+
+    // The matrix w, `rows` x `cols` from number `wat`, as strips of PK_R rows: 8 columns after another, each the transposed 8 x 8
+    // fragments of the strip's PK_NJ x 8 rows, a fragment's 32 pairs of numbers in the order of the lanes that hold them.
     kernel void pk_pack(device const half *w [[buffer(0)]], device half *o [[buffer(1)]], constant int &rows [[buffer(2)]],
         constant int &cols [[buffer(3)]], constant int &wat [[buffer(4)]], constant int &at [[buffer(5)]], constant int &n [[buffer(6)]],
         uint i [[thread_position_in_grid]]) \{
@@ -82,64 +148,106 @@ PK_MSL := """
         int e = int(i) % 2;
         int lane = int(i) / 2 % 32;
         int f = int(i) / 64;
-        int c = f / 4 % (cols / 8);
-        int r = f / 4 / (cols / 8) * 32 + f % 4 * 8 + (lane / 4 & 2) * 2 + lane % 2 * 2 + e;
+        int c = f / PK_NJ % (cols / 8);
+        int r = f / PK_NJ / (cols / 8) * PK_R + f % PK_NJ * 8 + (lane / 4 & 2) * 2 + lane % 2 * 2 + e;
         int k = c * 8 + (lane / 4 & 4) + lane / 2 % 4;
         half v = half(0.0f);
         if (r < rows) v = w[long(wat) + long(r) * long(cols) + long(k)];
         o[long(at) + long(i)] = v;
     }
 
+    #ifdef PK_WIN
+    // The exact GELU, its erf to about 1.2e-7 (Numerical Recipes' erfc).
+    static inline float pk_gelu(float v) \{
+        float x = v * 0.70710678118654752f;
+        float z = fabs(x);
+        float t = 1.0f / (1.0f + 0.5f * z);
+        float r = t * exp(-z * z - 1.26551223f + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f + t * (-0.18628806f
+            + t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f)))))))));
+        return 0.5f * v * (1.0f + (x >= 0.0f ? 1.0f - r : r - 1.0f));
+    }
+    #endif
+
     // Row r of token t, the sum over k of w[r][k] * x[t][k], to out[t * ostride + obase + r], plus bias[r] and, with `add`, what is
-    // there. A SIMD group's lane holds numbers (fm, fn) and (fm, fn + 1) of each fragment.
+    // there. A SIMD group's lane holds numbers (fm, fn) and (fm, fn + 1) of each fragment. With PK_WIN a token is a window of x
+    // (`PkWin`), and `gelu` goes through the sum before `add`.
     #define PK_UN _Pragma("clang loop unroll(full)")
     kernel void pk_gemm(device const half *w [[buffer(0)]], device const float *x [[buffer(1)]], device const float *bias [[buffer(2)]],
         device float *out [[buffer(3)]], constant int &rows [[buffer(4)]], constant int &cols [[buffer(5)]], constant int &ntok [[buffer(6)]],
         constant int &wat [[buffer(7)]], constant int &hasb [[buffer(8)]], constant int &ostride [[buffer(9)]],
-        constant int &obase [[buffer(10)]], constant int &add [[buffer(11)]], uint tg [[threadgroup_position_in_grid]],
+        constant int &obase [[buffer(10)]], constant int &add [[buffer(11)]],
+    #ifdef PK_WIN
+        constant int &step [[buffer(12)]], constant int &xbase [[buffer(13)]], constant int &ch [[buffer(14)]],
+        constant int &rj [[buffer(15)]], constant int &xgap [[buffer(16)]], constant int &ogap [[buffer(17)]],
+        constant int &gelu [[buffer(18)]],
+    #endif
+        uint tg [[threadgroup_position_in_grid]],
         uint lane [[thread_index_in_simdgroup]]) \{
         int fm = (int(lane) / 4 & 4) + int(lane) / 2 % 4;
         int fn = (int(lane) / 4 & 2) * 2 + int(lane) % 2 * 2;
-        int nrt = (rows + 31) / 32;
-        int r0 = int(tg) % nrt * 32;
-        int t0 = int(tg) / nrt * 32;
-        simdgroup_float8x8 acc[4][4];
+        int nrt = (rows + PK_R - 1) / PK_R;
+        int strip = int(tg) % nrt;
+        int r0 = strip * PK_R;
+        int t0 = int(tg) / nrt * PK_T;
+    #ifdef PK_WIN
+        long x0 = long(xbase) + long(strip) * long(xgap);
+        long o0 = long(obase) + long(strip) * long(ogap);
+        int jump = rj - ch;
+        int kx = 0;
+    #else
+        long x0 = 0;
+        long o0 = long(obase + r0);
+        int step = cols;
+    #endif
+        simdgroup_float8x8 acc[PK_NI][PK_NJ];
         PK_UN
-        for (int i = 0; i < 4; i++) \{
+        for (int i = 0; i < PK_NI; i++) \{
             PK_UN
-            for (int j = 0; j < 4; j++) acc[i][j] = simdgroup_float8x8(0.0f);
+            for (int j = 0; j < PK_NJ; j++) acc[i][j] = simdgroup_float8x8(0.0f);
         }
-        device const packed_half2 *wp = (device const packed_half2 *)(w + long(wat)) + long(r0 / 32) * long(cols / 8) * 128L + long(lane);
-        device const packed_float2 *xp = (device const packed_float2 *)(x + long(t0 + fm) * long(cols) + long(fn));
+        device const packed_half2 *wp = (device const packed_half2 *)(w + long(wat)) + long(strip) * long(cols / 8) * long(32 * PK_NJ) + long(lane);
+        device const packed_float2 *xp = (device const packed_float2 *)(x + x0 + long(t0 + fm) * long(step) + long(fn));
         int left = ntok - (t0 + fm);
         for (int k = 0; k < cols; k += 8) \{
-            simdgroup_float8x8 a[4];
-            simdgroup_float8x8 b[4];
+            simdgroup_float8x8 a[PK_NI];
+            simdgroup_float8x8 b[PK_NJ];
+    #ifndef PK_WIN
+            int kx = k;
+    #endif
             PK_UN
-            for (int i = 0; i < 4; i++) \{
+            for (int i = 0; i < PK_NI; i++) \{
                 float2 v = float2(0.0f, 0.0f);
-                if (8 * i < left) v = float2(xp[long(i) * long(4 * cols) + long(k / 2)]);
+                if (8 * i < left) v = float2(xp[long(i) * long(4 * step) + long(kx / 2)]);
                 reinterpret_cast<thread float2 &>(a[i].thread_elements()) = v;
             }
             PK_UN
-            for (int j = 0; j < 4; j++) reinterpret_cast<thread float2 &>(b[j].thread_elements()) = float2(half2(wp[(k / 8 * 4 + j) * 32]));
+            for (int j = 0; j < PK_NJ; j++) reinterpret_cast<thread float2 &>(b[j].thread_elements()) = float2(half2(wp[(k / 8 * PK_NJ + j) * 32]));
             PK_UN
-            for (int i = 0; i < 4; i++) \{
+            for (int i = 0; i < PK_NI; i++) \{
                 PK_UN
-                for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                for (int j = 0; j < PK_NJ; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
             }
+    #ifdef PK_WIN
+            kx += 8;
+            if (jump != 0 && (k + 8) % ch == 0) kx += jump;
+    #endif
         }
         PK_UN
-        for (int i = 0; i < 4; i++) \{
+        for (int i = 0; i < PK_NI; i++) \{
             int t = t0 + 8 * i + fm;
             if (t >= ntok) continue;
             PK_UN
-            for (int j = 0; j < 4; j++) \{
+            for (int j = 0; j < PK_NJ; j++) \{
                 int r = r0 + 8 * j + fn;
                 float2 s = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
-                device float *o = out + (long(t) * long(ostride) + long(obase + r));
-                if (r < rows) o[0] = s.x + (hasb != 0 ? bias[r] : 0.0f) + (add != 0 ? o[0] : 0.0f);
-                if (r + 1 < rows) o[1] = s.y + (hasb != 0 ? bias[r + 1] : 0.0f) + (add != 0 ? o[1] : 0.0f);
+                device float *o = out + (long(t) * long(ostride) + o0 + long(8 * j + fn));
+                if (hasb != 0 && r < rows) s.x = s.x + bias[r];
+                if (hasb != 0 && r + 1 < rows) s.y = s.y + bias[r + 1];
+    #ifdef PK_WIN
+                if (gelu != 0) s = float2(pk_gelu(s.x), pk_gelu(s.y));
+    #endif
+                if (r < rows) o[0] = s.x + (add != 0 ? o[0] : 0.0f);
+                if (r + 1 < rows) o[1] = s.y + (add != 0 ? o[1] : 0.0f);
             }
         }
     }
