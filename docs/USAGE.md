@@ -2823,8 +2823,7 @@ shapes for testing where the real ones are not at hand.
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
 a reference's raw `f32` dumps. Attention (diffusion transformer and content encoder) runs
 AIL's `attend_f32`: single-precision keys and values in one pass, as fast as half precision.
-`SV_ATT=f16` runs the diffusion transformer's with half-precision keys and values (AIL's
-`attend_f16`; 30 steps 91 dB). Queries are turned straight into the order attention reads them
+Queries are turned straight into the order attention reads them
 in, keys straight into their blocks. `SV_PROF=1` times the vocoder's parts, the estimator's parts each step and the pitch tracker's
 levels;
 `seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
