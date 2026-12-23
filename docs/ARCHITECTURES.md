@@ -12,8 +12,8 @@ matrices a float kernel in software binary64, the rest of the layer on the CPU, 
 the CPU; Q4_1, Q5_1 and MXFP4 matrices stay on the CPU, and a mixture's experts too unless
 `--gpu-moe exact` puts them on the GPU (below, "Mixtures of experts on the GPU"), with the same
 bits as the CPU. `--gpu-head exact` takes the same product for any head of a kernel format.
-`--gpu-token stdf` and `stdh` run the dense families of a GGUF file of Q4_K and Q6_K matrices
-as a whole token on the GPU (see [On the GPU](#on-the-gpu)). The recurrent and hybrid families' state updates (RWKV's too) also run on the GPU with
+`--gpu-token stdf` and `stdh` run the dense families and many mixtures of experts of a GGUF
+file as a whole token on the GPU (see [On the GPU](#on-the-gpu)). The recurrent and hybrid families' state updates (RWKV's too) also run on the GPU with
 `--gpu-layers exact` (below, "On the GPU: the recurrent layers"). Beyond those, the whole-token GPU
 and Neural Engine options refuse other architectures with a note. The encoders (`embed`) and
 T5 put their Q8_0 and Q4_0 products on the GPU with `--gpu-layers exact`, the CPU's bits
@@ -432,21 +432,32 @@ prompt runs in passes, each token with its step's numbers.
 ## On the GPU
 
 `--gpu-token stdf` and `stdh` (std.gpu.token, the whole token on the device) run a GGUF file
-whose matrices are all Q4_K or Q6_K, with every width a multiple of 256, for the dense
-decoders whose graph std.gpu.token's options carry (`src/llm/gstd_dense.ail`, [USAGE.md](USAGE.md)):
+whose matrices are in a format std.gpu.53 has (Q2_K to Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+MXFP4, F16, BF16, F32), with every width a multiple of its block, for the dense and
+mixture-of-experts decoders whose graph std.gpu.token's options carry (`src/llm/gstd_dense.ail`, [USAGE.md](USAGE.md)):
 `llama` (with `rope_freqs`), `qwen2`, `qwen3`, `qwen2vl`, `qwen3vl`, `gemma2`, `gemma3`, `phi3`
 (with LongRoPE), `mistral3` (YaRN), `smollm3` (layers without positions), `chatglm`,
 `exaone` and `ernie4_5` (checked below); other architectures whose layers are of the same
-kind pass the same plan, unchecked; a file with Q5_K, Q8_0 or Q5_0
-matrices stays on the CPU (std.gpu.53 has Q4_K and Q6_K products only). `granite`,
+kind pass the same plan, unchecked; a file with a matrix in any other format stays on the CPU,
+and the message names the format. `granite`,
 `minicpm` (a residual scale), `olmo2` and `exaone4` (no norm before the attention and the
 MLP) run through AIL's std.gpu.63; `stablelm`, `phi2`, `gptneox` and the other LayerNorm,
 parallel-block and plain-MLP decoders through std.gpu.64; `bloom` and the other ALiBi decoders
 through std.gpu.65. Learned positions (`gpt2`) are added to the embedding row on the CPU.
-Experts, latent attention and the recurrent families stay on the CPU.
+Experts (`TokenLayer.moe`, `std_moe`) take softmax, sigmoid or picked-softmax routing, a
+selection bias, a scale and a shared expert; latent experts, group-limited routing, clamped or
+ungated experts and those weighed before the product stay on the CPU (`std_moe_why` says which),
+as do latent attention and the recurrent families.
+
+Checked 2026-12-22 on the device path itself, on Mesa's CPU Vulkan driver (`AIL_GPU_VK_SPLIT=1`,
+which runs the 32-lane kernels there): 10 greedy tokens of a short and a long prompt with `stdf`
+and `stdh` equal the CPU's for Qwen3 0.6B, SmolLM2 360M, Llama 3.2 1B, Gemma 2 2B, Gemma 3 1B,
+OLMo 2 1B, StableLM 2 1.6B, Granite 3.3 2B, GPT-2 124M, BLOOM 560M, Pythia 160M and the experts
+model Granite 3.1 1B A400M. The long prompts went a token at a time (`AIL_LLM_GPU_PREFILL=0`).
+No GPU hardware was used.
 
 Checked 2026-12-07 in the cloud (x86-64, no GPU; lavapipe's subgroups are 8 or 16 lanes, too
-few for std.gpu.token's kernels): `AIL_LLM_TOKEN_CPU=1 --gpu-token stdf` runs the device's plan
+few for std.gpu.token's kernels without that split): `AIL_LLM_TOKEN_CPU=1 --gpu-token stdf` runs the device's plan
 (the same rows, tables, scale and window `std_open` uploads) on the CPU, and its greedy tokens
 equal the CPU exact path's, 24 tokens of "The capital of France is" and "def fibonacci(n):"
 (16 for the 3B and 4B files). The device's own numbers are to be checked on the Mac and the PC.
@@ -469,7 +480,7 @@ equal the CPU exact path's, 24 tokens of "The capital of France is" and "def fib
 | OLMo 2 0425 1B Instruct | `olmo2` | Q4_K_M | no pre-norms, norms over all heads (std.gpu.63) | yes |
 | EXAONE 4.0 1.2B | `exaone4` | Q4_K_M | no pre-norms, window layers, global layers without positions (std.gpu.63) | yes (and on a chat prompt) |
 | Granite 3.3 2B Instruct | `granite` | Q4_K_M | residual scale (std.gpu.63) | yes |
-| Pythia 410M | `gptneox` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP (then run in its tanh form), rotation of 16 of 64 (std.gpu.64) | yes; refused since the exact GELU (`neox_act`) |
+| Pythia 410M | `gptneox` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP (then run in its tanh form), rotation of 16 of 64 (std.gpu.64) | yes in that form; the exact GELU it runs now was checked with Pythia 160M (above) |
 | StableLM 2 Zephyr 1.6B | `stablelm` | Q4_K_M | LayerNorm with biases, qkv bias, rotation of 16 of 64 (std.gpu.64) | yes |
 | Phi-2 | `phi2` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP with biases, rotation of 32 of 80 (std.gpu.64) | yes |
 | GPT-2 124M | `gpt2` | Q4_K_M made pure Q4_K | learned positions, LayerNorm with biases, plain GELU MLP (std.gpu.64) | yes |
