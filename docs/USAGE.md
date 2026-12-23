@@ -2345,7 +2345,22 @@ names `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` or `seed`; the 
 come from `generation_config.json`; `"sample": true` samples with those defaults alone (the
 command line's `--sample`). `"stepwise": true` feeds the prompt one token at a time (the same
 cache and logits; the default is the server's `--stepwise`), and `"helper": false` keeps the
-`--helper` model out of the request. With `--http ADDR` the same engine answers
+`--helper` model out of the request.
+
+OpenAI's and llama.cpp's sampling members work too, and each makes the request sample unless
+`temperature` is 0: `presence_penalty` and `frequency_penalty` come off a token's logit once and
+once a use, over the last `repeat_last_n` tokens (64; 20 with `"sample_order": "mlx"`; -1 for
+all), and `logit_bias` adds to the logits of the tokens it names, by id or by text (`{"id": bias}`
+or `[[id or text, bias], ..]`, `false` bans one). `"ignore_eos": true` goes on to `max_tokens`. A
+member that is null counts as not named.
+
+`"logprobs": N` (chat: `"logprobs": true, "top_logprobs": N`) gives each output token's
+`{"id", "token", "bytes", "logprob"}` and those of the N likeliest in `choices[0].logprobs.content`,
+of the model's own probabilities (before bias, penalties and temperature); a stream has them in the
+event of the text they made. Such a request computes every logit, on the CPU, and drafts as others
+do.
+
+With `--http ADDR` the same engine answers
 `POST /v1/completions` (the same members, `prompt` text or token ids) with
 `{"choices": [{"text", "ids", "finish_reason"}], "usage": {..}}`, whole.
 
@@ -3252,6 +3267,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `q35-serve-starts` | `serve --gpu-token q35` goes on from where two prompts part, and keeps the starts of several kinds |
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
+| `serve-logprobs` | `serve`: `logprobs`, `top_logprobs`, `frequency_penalty`, `logit_bias`, `repeat_last_n` and `ignore_eos` |
 | `serve-tokenize` | `serve --http`: `/health`, `/v1/models`, `/tokenize`, `/detokenize` and `/apply-template` |
 | `chat-completions` | `serve --http`: `POST /v1/chat/completions`, with thoughts and tool calls taken out of the answer |
 | `chat-tools` | `--messages` and `serve`: `tools`, `tool_calls` and `chat_template_kwargs` in chat prompts |

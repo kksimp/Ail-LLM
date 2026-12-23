@@ -6,8 +6,11 @@
 Starts both servers on the same file and sends each the same requests to the
 routes that need no pass of the model: `/health`, `/v1/models`, `/tokenize`,
 `/detokenize` and `/apply-template`. The answers have to be equal, and a
-request one refuses the other has to refuse. Takes seconds with a 0.5B model.
-Exits 1 on a difference.
+request one refuses the other has to refuse. Then both answer the same greedy
+completions and chats with `logprobs`, `logit_bias` and the penalties: the
+same tokens, each probability within NEAR (the two round their products
+differently), and a streamed answer has to be the whole one. Takes about a
+minute with a 0.5B model. Exits 1 on a difference.
 """
 import http.client
 import json
@@ -75,6 +78,58 @@ def requests():
     yield "GET", "/no/such/route", None
 
 
+# Largest difference of two logarithms of a probability, for the output's own
+# tokens and the likeliest one beside it.
+NEAR = 0.35
+
+
+def generations():
+    """Greedy requests: (path, body)."""
+    count = {"prompt": "Count: 1, 2, 3,", "max_tokens": 12, "temperature": 0}
+    sea = {"prompt": "The sea is", "max_tokens": 24, "temperature": 0}
+    hi = {"messages": [{"role": "user", "content": "Name three colors."}], "max_tokens": 16, "temperature": 0}
+    yield "/v1/completions", dict(count, logprobs=3)
+    yield "/v1/completions", dict(count, logprobs=1, stop=["7"])
+    yield "/v1/completions", dict(sea, logprobs=1, presence_penalty=1.0)
+    yield "/v1/completions", dict(sea, logprobs=1, frequency_penalty=0.8)
+    yield "/v1/completions", dict(sea, logprobs=1, frequency_penalty=0.5, presence_penalty=0.5, repeat_last_n=8)
+    yield "/v1/completions", dict(count, logprobs=1, logit_bias={"19": -100})
+    yield "/v1/completions", dict(count, logprobs=1, logit_bias=[[" and", 30], [19, False]])
+    yield "/v1/chat/completions", dict(hi, logprobs=True, top_logprobs=2)
+    yield "/v1/chat/completions", dict(hi, logprobs=True, top_logprobs=1, logit_bias={" blue": False, " Blue": False})
+
+
+def answer(j):
+    c = j["choices"][0]
+    text = c["text"] if "text" in c else c["message"].get("content") or ""
+    return text, c["finish_reason"], (c.get("logprobs") or {}).get("content")
+
+
+def streamed(port, path, body):
+    """The same three of the answer sent as events."""
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    text, why, probs = "", None, []
+    try:
+        c.request("POST", path, json.dumps(dict(body, stream=True)))
+        for line in c.getresponse():
+            if line.startswith(b"data: {"):
+                x = json.loads(line[6:])["choices"][0]
+                text += x["text"] if "text" in x else x["delta"].get("content") or ""
+                why = x["finish_reason"] or why
+                probs += (x.get("logprobs") or {}).get("content") or []
+    finally:
+        c.close()
+    return text, why, probs
+
+
+def close(x, y):
+    """Whether the tokens and probabilities `x` and `y` are the same."""
+    if [t["id"] for t in x] != [t["id"] for t in y] or [t["bytes"] for t in x] != [t["bytes"] for t in y]:
+        return False
+    return all(abs(a["logprob"] - b["logprob"]) < NEAR and len(a["top_logprobs"]) == len(b["top_logprobs"])
+               and abs(a["top_logprobs"][0]["logprob"] - b["top_logprobs"][0]["logprob"]) < NEAR for a, b in zip(x, y))
+
+
 def main():
     if len(sys.argv) != 4:
         sys.exit(__doc__)
@@ -98,10 +153,20 @@ def main():
         if x["object"] != y["object"] or not my["id"].endswith(mx["id"]) or any(my["meta"].get(k) != v for k, v in mx["meta"].items()):
             bad += 1
             print(f"GET /v1/models\n  ours   {mx}\n  theirs {my}")
+        for path, body in generations():
+            n += 2
+            x, y = (answer(call(p, "POST", path, body)[1]) for p in (at, at + 1))
+            if x[:2] != y[:2] or not close(x[2], y[2]):
+                bad += 1
+                show = lambda v: (v[0], v[1], [(t["token"], round(t["logprob"], 3)) for t in v[2] or []])
+                print(f"POST {path} {json.dumps(body)}\n  ours   {show(x)}\n  theirs {show(y)}")
+            if streamed(at, path, body) != x:
+                bad += 1
+                print(f"POST {path} {json.dumps(body)}: the stream is not the whole answer")
     finally:
         a.kill()
         b.kill()
-    print(f"apicheck: {n - bad} of {n} answers equal llama.cpp's")
+    print(f"apicheck: {n - bad} of {n} answers as llama.cpp's")
     sys.exit(bad > 0)
 
 
