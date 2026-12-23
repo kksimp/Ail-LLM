@@ -190,16 +190,16 @@ with more memory the gap may be smaller. Our result is as close to PyTorch's as 
 
 | GPU | ail-llm | mlx-lm |
 |---|---|---|
-| prompt of 198 tokens | **0.83 s** | 1.01 s |
-| prompt of 1,043 tokens | 4.25 s | 4.24 s |
-| loading and a prompt of 198 tokens | **3.3 s** | 3.4 s |
-| loading and a prompt of 1,043 tokens | 6.7 s | **6.5 s** |
-| decode after 198 tokens, tok/s | **34.7** | 32.9 |
-| decode after 1,043 tokens, tok/s | **33.6** | 32.1 |
-| peak memory footprint | **2.6 GB** | 3.5 to 4.1 GB |
+| prompt of 198 tokens | **0.83 s** | 1.02 s |
+| prompt of 1,043 tokens | **4.03 s** | 4.24 s |
+| loading and a prompt of 198 tokens | **3.2 s** | 3.5 s |
+| loading and a prompt of 1,043 tokens | **6.4 s** | 6.6 s |
+| decode after 198 tokens, tok/s | **35.0** | 33.0 |
+| decode after 1,043 tokens, tok/s | **33.7** | 32.1 |
+| peak memory footprint | **2.6 to 2.7 GB** | 3.5 to 4.1 GB |
 | peak resident memory | 2.0 to 2.4 GB | **1.7 to 2.0 GB** |
 
-The two write the same 256 tokens after the short prompt. After the long one they agree for 102 tokens, up to a near tie.
+Measured on 2026-12-23, resident memory on 2026-12-22 with an earlier build. The two write the same 256 tokens after the short prompt. After the long one they agree for 102 tokens, up to a near tie.
 
 Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-voice-models-m2-2026-12-22).
 
