@@ -32,7 +32,7 @@ reference, its codebooks in `src/llm/iq_grids.ail` generated from ggml's `ggml-c
 (`AIL_LLM_WIDEN=0` keeps them in place, the low-memory form; from 8 threads they stay in place, where decode is bound
 by memory; `AIL_LLM_WIDEN=iq3s` widens at any count), and with
 `AIL_LLM_WIDEN=1` (for the GPU options) all IQ3 and IQ1 ones load as Q6_K instead, value for value, where every super-block's
-Q6_K scale is an exact half (experts within `AIL_LLM_WIDEN_MAX`), at 4 to 6 times the memory. An IQ3_S matrix that widens
+Q6_K scale is an exact half (experts within `AIL_LLM_WIDEN_MAX`), at 4 to 6 times the memory. An IQ3_S matrix (or experts) that widens
 for the CPU becomes Q4_K super-blocks (144 bytes for 256 weights, not Q6_K's 210): its weights are a scale times the odd
 numbers -15 to 15, so nibbles with a minimum of 7.5 times the scale, which AIL's `rows_q4_k_odd` takes exactly
 (`QLin.q4o`; the same bits as Q6_K's products; `AIL_LLM_IQ3S=q6_k` keeps Q6_K, and so does a run with a `--gpu-` option). IQ4_XS
