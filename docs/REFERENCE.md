@@ -367,6 +367,10 @@ other engine ran in the same session.
 | song of 30 s, SFT Q8_0, 50 steps, guidance 7 | 57.27, 56.31 s (DiT 47.0, 46.8; decode 6.1) | f7e737e9, two runs | acestep.cpp 5212e209: 84.71, 83.70, 85.76 s (DiT 50.5; decode 20.1 to 20.2) | same session, alternating |
 | song of 180 s, the same | 334.23 s (DiT 294.1, decode 33.2) | f7e737e9, one run | acestep.cpp 461.71 s (DiT 317.7, decode 127.9), one run | same session |
 | final songs with less memory in the decode (#587), 30 s and 180 s | 55.33, 56.02 s (DiT 46.3, 46.5; decode 5.8, 5.5) and 331.09 s (DiT 292.1, decode 32.5) | 3e6b654, two runs and one | as above | earlier the same day |
+| plan of a 180 s song, 0.6B Q8_0 planner (#502), each program's own total, `--max-seq 4096`, 2026-12-23 | 17.50, 17.23, 18.72 s; footprint 845 MB | 9154238d | acestep.cpp 17.79, 17.77, 17.76 s; 1,792 MB (program on an external drive, so not wall time) | same session, alternating |
+| the same before #502 | 20.27, 19.64, 20.68 s; 996 MB | 2c1b4f00 | as above | same session |
+| plan of a 30 s song | 5.33, 5.25, 5.28 s; 721 MB | 9154238d | acestep.cpp 7.31, 7.30, 7.39 s; 1,792 MB | same session, alternating |
+| the two plans with #684 | 14.36, 14.25, 14.14 s and 4.30, 4.20, 4.21 s; 846 and 722 MB | de1d1e14, the kernels of #684 | as above | same session, alternating |
 | stems of 180 s | 9.77 s | the options 8ff581be makes the default, median of 4 | demucs-mlx 10.6 s, one run | earlier the same day |
 | the same | 10.47 s | a69483f4, one run | as above | as above |
 | the same | 10.20, 10.22, 10.43, 10.19, 9.99 s | f7e737e9 | demucs-mlx 1.6.1: 10.90, 11.43, 10.97 s | same session, alternating |
@@ -383,11 +387,15 @@ other engine ran in the same session.
 | voice conversion, 10 s clip, 30 steps | 33.0 to 34.3 s | 25c5a20, two runs | loading not timed | - |
 | the same, loading left out | 31.2 to 36.8 s (diffusion 21.4 to 25.6 s) | 032b84a (#578), three runs | PyTorch 2.5.1, MPS, half precision: 70.7, 75.2 s (diffusion 51.5, 54.7 s) | same day, same clips and settings |
 | the same, loading included | 34.85, 32.79, 32.55 s (35.84, 34.59, 35.03 before #578) | 2c1b4f00 and ce095770, alternating | loading not timed | - |
+| the same with #592 | 24.04, 24.09, 23.73 s (diffusion 15.5 s); footprint 1,290 to 1,323 MB | 58beb65, main 923390e in turn: 35.19, 34.18, 33.14 s | PyTorch as above | the day before |
+| voice conversion, 180 s vocal in 19 pieces | 414.7, 401.0 s; 1,635 and 1,646 MB | 58beb65; main 923390e 641.7 s, one run | not timed | - |
 | song planner, Draft / Final, 3 min | 19.6 / 85.1 to 85.8 s | 2026-12-20 | acestep.cpp 17.7 to 17.8 / 79.4 to 80.6 s | 2026-12-20 |
 | lyric assistant, decode | 35.5 tok/s | a69483f4, two runs | mlx-lm 0.32.2: 32.8 tok/s | earlier the same day |
 | lyric assistant, prompt of 198 tokens | 1,249 and 1,211 ms | a69483f4 | mlx-lm 1,010 to 1,024 ms | earlier the same day |
 | lyric assistant, prompt of 198 tokens | 834, 828, 825 ms; load 2,345, 2,437, 2,441 ms; 34.4, 34.7, 35.0 tok/s | ce095770 | mlx-lm 0.32.2: 1,021, 1,012, 1,009 ms; 2,345, 2,318, 2,560 ms; 32.9, 32.8, 32.9 tok/s | same session, alternating |
 | lyric assistant, prompt of 1,043 tokens | 4,254, 4,249, 4,295 ms; load 2,495, 2,247, 2,595 ms; 33.7, 33.6, 33.1 tok/s | ce095770 | mlx-lm 0.32.2: 4,241, 4,265, 4,227 ms; 2,257, 2,148, 2,565 ms; 32.4, 32.1, 32.1 tok/s | same session, alternating |
+| lyric assistant, prompt of 198 tokens | 830, 829, 829 ms; load 2,293, 2,473, 2,381 ms; 35.0, 35.2, 35.0 tok/s; footprint 2,660 MB | 548c68b2, 2026-12-23 | mlx-lm 0.32.2: 1,029, 1,024, 1,007 ms; 2,492, 2,324, 2,568 ms; 32.8, 33.0, 33.0 tok/s; 3,451 MB | same session, alternating |
+| lyric assistant, prompt of 1,043 tokens | 4,031, 4,024, 4,025 ms; load 2,399, 2,378, 2,349 ms; 33.7, 33.7, 33.6 tok/s; footprint 2,647 MB | 548c68b2, 2026-12-23 | mlx-lm 0.32.2: 4,345, 4,235, 4,231 ms; 2,278, 2,238, 2,509 ms; 32.0, 32.1, 32.4 tok/s; 4,136 MB | same session, alternating |
 
 acestep.cpp runs with `--vae-chunk 256 --vae-overlap 32` on this machine (its default decode does not fit in 8 GB). Whole
 commands are timed, start and load included. Two more demucs-mlx runs were
@@ -472,6 +480,20 @@ llama.cpp's CPU build. Tok/s. Speed only: the outputs were not compared in these
 | GPT-2, 200 tokens generated | 1, 4, 8, 12 | 155.8, 337.8, 344.8, 328.4 | 111.8, 276.0, 394.8, 429.7 | the same |
 
 For Gemma 4 llama.cpp's faster of two settings (with and without `--repack 0`) is shown.
+
+Decode of 128 tokens after a ~430-token prompt, 2026-12-23, ail-llm ef819816 (the branch of #632) on AIL 9e15c9f5, medians of 3
+interleaved runs, small downloads beside them (1 to 2% noise). 4, 8 and 12 threads:
+
+| model (Q4_K_M) | workers held (default since #632) | not held | llama.cpp |
+|---|---|---|---|
+| BLOOM 560M | 77.9, 80.3, 78.7 | 74.9, 78.2, 77.1 | 70.1, 79.4, 85.5 |
+| GPT-2 | 373.2, 369.9, 362.6 | 357.5, 363.6, 343.2 | 294.8, 405.3, 444.1 |
+| Llama 3.2 1B | 50.7, 49.8, 49.2 | 50.1, 50.5, 48.1 | 46.6, 49.8, 49.8 |
+| Qwen2.5 1.5B | 39.1, 39.4, 38.8 | 39.0, 38.5, 38.0 | 40.1, 40.3, 40.0 |
+| Gemma 2 2B | 22.4, 22.3, 22.2 | 22.4, 22.1, 21.9 | 22.3, 23.2, 22.9 |
+| Gemma 4 E2B | 23.4, 23.3, 23.0 | 23.4, 23.3, 22.9 | 25.4, 26.1, 26.1 |
+| Granite 4.0 H 350M | 119.2, 113.0, 110.1 | 118.6, 113.2, 110.6 | 130.3, 144.1, 139.9 |
+| OLMoE 1B-7B | 43.7, 44.5, 43.5 | 43.2, 44.7, 43.3 | 48.8, 49.9, 49.6 |
 
 ## Cloud box (4-core x86, noisy by about 10%)
 
