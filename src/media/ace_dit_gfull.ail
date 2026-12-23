@@ -8,7 +8,9 @@
 # On Metal the products are the MLX-shaped one (`gemm_x`, `AIL_ACE_GPU_GEMM`: a shape ending in `q8`,
 # or `k` for `gemm_k`) and one windowed flash kernel serves every attention (`AIL_ACE_GPU_FLASH`: a
 # `FlashMx` text ending in `win`, or `old` for the unwindowed kernel with `dit.attn` on the windowed
-# layers). proj_in and proj_out (bf16) are std.gpu.dense's product, so a pass takes the latents up and brings a velocity
+# layers). `AIL_ACE_GPU_GEMM="own 4 4"` takes the products without threadgroup memory of packed_q8_gpu.ail instead (`own ST SR`,
+# then `packed` for weights rearranged once, `hf` for half fragments), joined with what follows them (`AIL_ACE_GPU_JOIN`: any of
+# `glu`, `gate` and `half`, or `none`). proj_in and proj_out (bf16) are std.gpu.dense's product, so a pass takes the latents up and brings a velocity
 # back; the timestep embeddings (made once a song), the guidance and the sampler stay on the CPU.
 use std.env
 use std.time
@@ -36,6 +38,11 @@ pub struct AditGFull
     fm quant.FlashMx
     mx quant.GemmX
     mp gpu.Pipeline?
+    ## The products of packed_q8_gpu.ail in place of `mp`'s, what is joined to them, and the packed matrices in the order of
+    ## `AditGpu.ws` (an MLP's gate and up together in the gate's where `glu` is joined).
+    pq PqKernels?
+    join str
+    packs List[gpu.Buffer]
     ## The attention on tensor cores (ace_dit_gpu_attn.ail), where the device has them.
     coop gpu.Pipeline?
     ## Whether the attention reads the keys and values as halves.
@@ -143,7 +150,7 @@ pub fn adit_gpu_full(m AditModel) AditModel
     out.gpu = gg
     if (env.get("AIL_ACE_GPU") else "") == "products"
         return out
-    f := adit_gfull_open(g.dev, m) else err
+    f := adit_gfull_open(gg, m) else err
         io.eprint("[ace-dit] whole step on the GPU unavailable, products only: {err.msg}")
         return out
     gg.full = f
@@ -151,7 +158,8 @@ pub fn adit_gpu_full(m AditModel) AditModel
     io.eprint("[ace-dit] whole step on the GPU ({if f.flash then "flash attention" elif f.halves then "tensor cores" else "plain attention"})")
     out
 
-fn adit_gfull_open(dev gpu.Device, m AditModel) AditGFull ! Fail
+fn adit_gfull_open(g AditGpu, m AditModel) AditGFull ! Fail
+    dev := g.dev
     dk := dit.open(dev) else err
         return adit_gerr(err)
     flash := dev.msl() and not dev.spirv() and quant.flash_mx_on() and m.hd % 8 == 0 and m.hd <= 128
@@ -164,7 +172,15 @@ fn adit_gfull_open(dev gpu.Device, m AditModel) AditGFull ! Fail
     shape := env.get("AIL_ACE_GPU_GEMM") else "64 64 32 hmma nopf q8"
     mx := quant.gemm_x_parse(shape)
     mut mp := none
-    if dev.msl() and not dev.spirv() and shape != "k" and mx.fmt == 8
+    mut pq := none
+    if shape.starts_with("own ")
+        kind := pq_parse(shape.replace("own ", "")) else
+            return Fail(msg: "ace-dit --gpu: AIL_ACE_GPU_GEMM is not \"own ST SR [packed] [hf]\"")
+        if not pq_ok(dev, kind)
+            return Fail(msg: "ace-dit --gpu: AIL_ACE_GPU_GEMM=\"{shape}\" needs Metal")
+        pq = pq_open(dev, kind) else err
+            return adit_gerr(err)
+    elif dev.msl() and not dev.spirv() and shape != "k" and mx.fmt == 8
         mp = quant.gemm_x_pipeline(dev, mx) else err
             return adit_gerr(err)
     mut coop := none
@@ -182,6 +198,11 @@ fn adit_gfull_open(dev gpu.Device, m AditModel) AditGFull ! Fail
             mln: adit_gvec(dev, l.mlp_norm)?,
         ))
     io := adit_gio(dev)?
+    join := env.get("AIL_ACE_GPU_JOIN") else "glu gate half"
+    mut packs := List[gpu.Buffer]()
+    if k := pq
+        if k.kind.packed
+            packs = adit_gpacks(g, k, m, join.contains("glu"))?
     AditGFull(
         dk: dk,
         flash: flash,
@@ -189,6 +210,9 @@ fn adit_gfull_open(dev gpu.Device, m AditModel) AditGFull ! Fail
         fm: fm,
         mx: mx,
         mp: mp,
+        pq: pq,
+        join: join,
+        packs: packs,
         coop: coop,
         halves: flash or coop != none,
         norms: norms,
@@ -199,6 +223,44 @@ fn adit_gfull_open(dev gpu.Device, m AditModel) AditGFull ! Fail
         pout: adit_gbf16(dev, m.pout)?,
         pout_b: adit_gvec(dev, [m.pout_b[k % m.out_ch] for k in 0..m.out_ch * m.patch])?,
     )
+
+## The matrices of `g` packed for `k`, with `glu` each layer's gate and up as one in the gate's place (the up's is empty).
+fn adit_gpacks(g AditGpu, k PqKernels, m AditModel, glu bool) List[gpu.Buffer] ! Fail
+    mut out := [g.zero for _w in g.ws]
+    for l in m.layers
+        for q in [l.q, l.k, l.v, l.o, l.cq, l.ck, l.cv, l.co, l.down]
+            adit_gpack(g, k, q, none, mut out)?
+        adit_gpack(g, k, l.gate, if glu then l.up else none, mut out)?
+        if not glu
+            adit_gpack(g, k, l.up, none, mut out)?
+    adit_gpack(g, k, m.cond, none, mut out)?
+    out
+
+fn adit_gpack(g AditGpu, k PqKernels, q llm.QLin, up llm.QLin?, mut out List[gpu.Buffer]) ! Fail
+    i := g.woffs.index_of(q.woff) else
+        return Fail(msg: "ace-dit --gpu: a matrix that was not mapped")
+    mut second := none
+    if u := up
+        j := g.woffs.index_of(u.woff) else
+            return Fail(msg: "ace-dit --gpu: a matrix that was not mapped")
+        second = g.ws[j]
+    b := g.dev.buffer(k.len(q.rows, q.cols, up != none)) else err
+        return adit_gerr(err)
+    g.dev.run_all([k.pack_job(g.ws[i], second, b, q.rows, q.cols)]) else err
+        return adit_gerr(err)
+    out[i] = b
+
+## The weights of matrix `i` of `g` as the product reads them.
+fn adit_gw(g AditGpu, f AditGFull, i int) gpu.Buffer
+    if f.packs.is_empty() then g.ws[i] else f.packs[i]
+
+## The product of `q` and the `ntok` tokens of `x` by packed_q8_gpu.ail, ended as `end` says; `none` where another kernel makes it.
+fn adit_gown(g AditGpu, q llm.QLin, x gpu.Buffer, out gpu.Buffer, ntok int, os int, ob int, end PqEnd) gpu.Job?
+    f := g.full else return none
+    k := f.pq else return none
+    i := g.woffs.index_of(q.woff) else return none
+    b := if q.bias.is_empty() then none else g.bs[i]
+    k.job(adit_gw(g, f, i), x, b, g.zero, out, q.rows, q.cols, ntok, os, ob, end)
 
 ## The width of the stacked q, k and v product.
 fn adit_gqw(m AditModel) int
@@ -239,7 +301,7 @@ fn adit_gprods(g AditGpu, qs List[llm.QLin], x gpu.Buffer, out gpu.Buffer, ntok 
             return Fail(msg: "ace-dit --gpu: a matrix that was not mapped")
         hasb := not q.bias.is_empty()
         b := if hasb then g.bs[i] else g.zero
-        mut job := none
+        mut job := adit_gown(g, q, x, out, ntok, os, ob, PqEnd.Plain)
         if f := g.full
             if p := f.mp
                 job = quant.gemm_x_job_q8(p, f.mx, g.ws[i], x, b, out, q.rows, q.cols, ntok, hasb, os, ob, [])
@@ -378,6 +440,9 @@ pub fn adit_gpu_close(g AditGpu)
                 x.release()
         for x in [f.pin, f.pin_b, f.norm_out, f.pout, f.pout_b]
             x.release()
+        for b in f.packs
+            if not b.same(g.zero)
+                b.release()
     for b in g.bs
         if not b.same(g.zero)
             b.release()
@@ -423,6 +488,41 @@ fn adit_gattn(
                 tg: 32 * f.fm.nsg,
             )]
     [f.dk.attn(b.qf, k, v, b.att, s, nk, m.nkv, rep, m.hd, scale, if windowed then win else 0, m.nh * m.hd, 0, kw, 0, vs, vc0)]
+
+## `adit_gown` where `AIL_ACE_GPU_JOIN` names `what`.
+fn adit_gjoin(g AditGpu, what str, q llm.QLin, x gpu.Buffer, out gpu.Buffer, ntok int, os int, end PqEnd) gpu.Job?
+    f := g.full else return none
+    if not f.join.contains(what)
+        return none
+    adit_gown(g, q, x, out, ntok, os, 0, end)
+
+## Adds the product of `q` and `x`, times the gate of `md` from `go` on, to the hidden states: one job, or the product into
+## `b.y` and the sum.
+fn adit_gadd(
+    m AditModel,
+    g AditGpu,
+    f AditGFull,
+    mut js List[gpu.Job],
+    q llm.QLin,
+    x gpu.Buffer,
+    b AditGStep,
+    md gpu.Buffer,
+    go int,
+) ! Fail
+    if j := adit_gjoin(g, "gate", q, x, b.h, b.s, m.dim, PqEnd.Gate(md: md, go: go))
+        js.push(j)
+        return
+    adit_gmm(m, g, mut js, [q], x, b.y, b.s, m.dim, 0)?
+    js.push(f.dk.add_gated(b.h, b.y, md, m.dim, go, b.s, []))
+
+## A layer's gate and up products of `b.n` with their SwiGLU, into `b.f`, as one job.
+fn adit_gglu(g AditGpu, f AditGFull, l AditLayer, b AditGStep) gpu.Job?
+    k := f.pq else return none
+    if not f.join.contains("glu") or not l.gate.bias.is_empty() or not l.up.bias.is_empty()
+        return none
+    i := g.woffs.index_of(l.gate.woff) else return none
+    j := g.woffs.index_of(l.up.woff) else return none
+    k.glu_job(adit_gw(g, f, i), adit_gw(g, f, j), b.n, g.zero, b.f, l.gate.rows, l.gate.cols, b.s)
 
 ## A step's velocities on the device from the latents and context `xin` (as `adit_velocities`), one for each of `xs`.
 fn adit_gvelocities(m AditModel, g AditGpu, f AditGFull, xs List[AditGX], xin List[float], te AditTime) List[List[float]] ! Fail
@@ -476,16 +576,22 @@ fn adit_gpass(m AditModel, g AditGpu, f AditGFull, x AditGX, first bool) List[gp
         mo := li * 6 * dim
         # self-attention
         js.push(f.dk.rms_mod(b.h, nr.san, b.md, b.n, dim, m.eps, mo + dim, mo, s, []))
-        adit_gmm(m, g, mut js, [l.q, l.k, l.v], b.n, b.qkv, s, qw, 0)?
+        win := if l.sliding then m.win else 0
+        halves := f.coop != none or f.flash and (f.fm.win or not (win > 0 and s > win))
+        vj := if halves then adit_gjoin(g, "half", l.v, b.n, b.vh, s, kw, PqEnd.Half) else none
+        if j := vj
+            adit_gmm(m, g, mut js, [l.q, l.k], b.n, b.qkv, s, qw, 0)?
+            js.push(j)
+        else
+            adit_gmm(m, g, mut js, [l.q, l.k, l.v], b.n, b.qkv, s, qw, 0)?
         js.push(f.dk.norm_rope_h(b.qkv, nr.qn, b.cs, b.sn, b.qf, qw, 0, m.nh, m.hd, m.eps, 0, s, []))
         js.push(f.dk.norm_rope_h(b.qkv, nr.kn, b.cs, b.sn, b.kf, qw, m.nh * m.hd, m.nkv, m.hd, m.eps, 0, s, []))
-        win := if l.sliding then m.win else 0
-        if f.coop != none or f.flash and (f.fm.win or not (win > 0 and s > win))
+        if halves
             js.push(f.dk.half(b.kf, b.kh, kw, 0, kw, s))
-            js.push(f.dk.half(b.qkv, b.vh, qw, m.nh * m.hd + kw, kw, s))
+            if vj == none
+                js.push(f.dk.half(b.qkv, b.vh, qw, m.nh * m.hd + kw, kw, s))
         js.extend(adit_gattn(m, f, b, b.kf, b.qkv, qw, m.nh * m.hd + kw, b.kh, b.vh, s, win))
-        adit_gmm(m, g, mut js, [l.o], b.att, b.y, s, dim, 0)?
-        js.push(f.dk.add_gated(b.h, b.y, b.md, dim, mo + 2 * dim, s, []))
+        adit_gadd(m, g, f, mut js, l.o, b.att, b, b.md, mo + 2 * dim)?
         # cross-attention (no gate)
         if x.cst
             js.push(f.dk.add_gated(b.h, b.ones, x.cbuf, dim, li * dim, s, []))
@@ -496,14 +602,15 @@ fn adit_gpass(m AditModel, g AditGpu, f AditGFull, x AditGX, first bool) List[gp
             kh := if f.halves then x.ckh[li] else b.kh
             vh := if f.halves then x.cvh[li] else b.vh
             js.extend(adit_gattn(m, f, b, x.ck[li], x.cv[li], kw, 0, kh, vh, x.enc_n, 0))
-            adit_gmm(m, g, mut js, [l.co], b.att, b.y, s, dim, 0)?
-            js.push(f.dk.add_gated(b.h, b.y, b.ones, dim, 0, s, []))
+            adit_gadd(m, g, f, mut js, l.co, b.att, b, b.ones, 0)?
         # MLP
         js.push(f.dk.rms_mod(b.h, nr.mln, b.md, b.n, dim, m.eps, mo + 4 * dim, mo + 3 * dim, s, []))
-        adit_gmm(m, g, mut js, [l.gate, l.up], b.n, b.gu, s, 2 * m.ffn, 0)?
-        js.push(f.dk.swiglu(b.gu, b.f, 2 * m.ffn, 0, m.ffn, m.ffn, 0, s))
-        adit_gmm(m, g, mut js, [l.down], b.f, b.y, s, dim, 0)?
-        js.push(f.dk.add_gated(b.h, b.y, b.md, dim, mo + 5 * dim, s, []))
+        if j := adit_gglu(g, f, l, b)
+            js.push(j)
+        else
+            adit_gmm(m, g, mut js, [l.gate, l.up], b.n, b.gu, s, 2 * m.ffn, 0)?
+            js.push(f.dk.swiglu(b.gu, b.f, 2 * m.ffn, 0, m.ffn, m.ffn, 0, s))
+        adit_gadd(m, g, f, mut js, l.down, b.f, b, b.md, mo + 5 * dim)?
     # The final norm (its shift and scale after the layers' in `md`) and proj_out.
     mo := m.layers.len() * 6 * dim
     js.push(f.dk.rms_mod(b.h, f.norm_out, b.md, b.n, dim, m.eps, mo + dim, mo, s, []))

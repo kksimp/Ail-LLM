@@ -1,0 +1,354 @@
+# Matrix products over Q8_0 weights for Metal in the form of packed_gpu.ail: a threadgroup is one SIMD group that makes
+# `8 st` tokens by `8 sr` rows from 8 x 8 fragments in f32, its activations and weights straight from the device: no threadgroup
+# memory and no barriers. The weights are read where the file has them (blocks of 32 columns of a row: a half scale, 32 bytes),
+# or rearranged once into the order the lanes read them (`packed`), which takes a second copy of them. The product can also do
+# what comes next, so that its output is not written and read again: the gated residual (`gate`), rounding to half precision
+# (`half`) and, over two matrices, the SwiGLU (`glu`). `tools/media/packed_q8_sim.sh` runs the kernels as C++ against a
+# double-precision reference.
+use std.gpu
+
+## The shape of a product: `8 st` tokens by `8 sr` rows a SIMD group; `packed` weights; `hf`: fragments in half precision,
+## summed in f32. `plain`: number by number, for checking the jobs on a device without SIMD-group matrices (slow).
+pub struct PqKind
+    pub st int = 4
+    pub sr int = 4
+    pub packed bool = false
+    pub hf bool = false
+    pub plain bool = false
+
+pub struct PqKernels
+    pub kind PqKind
+    mul gpu.Pipeline
+    glu gpu.Pipeline
+    pack gpu.Pipeline
+
+## What happens to a sum (plus its bias) `v` of row `r`.
+pub enum PqEnd
+    ## `out[..] = v`
+    Plain
+    ## `out[..] = v` in half precision
+    Half
+    ## `out[..] += md[go + r] * v`
+    Gate(md gpu.Buffer, go int)
+
+## The kind of a text "ST SR", then any of `packed`, `hf` and `plain`; `none` for another text.
+pub fn pq_parse(text str) PqKind?
+    ws := text.split(" ")
+    if ws.len() < 2
+        return none
+    st := ws[0].to_int() else return none
+    sr := ws[1].to_int() else return none
+    if st < 1 or st > 8 or sr < 2 or sr > 8 or sr % 2 != 0
+        return none
+    for w in ws[2..]
+        if w != "packed" and w != "hf" and w != "plain"
+            return none
+    PqKind(st: st, sr: sr, packed: ws.contains("packed"), hf: ws.contains("hf"), plain: ws.contains("plain"))
+
+## Whether the kernels of `k` run on `dev`: Metal, or any device that runs Metal kernels for a `plain` one.
+pub fn pq_ok(dev gpu.Device, k PqKind) bool
+    if k.plain then dev.msl() else dev.msl_simd() and not dev.spirv()
+
+pub fn pq_open(dev gpu.Device, k PqKind) PqKernels ! gpu.GpuError
+    bit := |v bool| if v then 1 else 0
+    body := if k.plain then "{PQ_HEAD}{PQ_PLAIN}" else "{PQ_HEAD}{PQ_MSL}"
+    text := |glu bool| "#define PQ_ST {k.st}\n#define PQ_SR {k.sr}\n#define PQ_PACKED {bit(k.packed)}\n#define PQ_HF {bit(k.hf)}\n#define PQ_GLU {bit(glu)}\n{body}"
+    PqKernels(
+        kind: k,
+        mul: dev.pipeline(text(false), "pq_gemm")?,
+        glu: dev.pipeline(text(true), "pq_gemm")?,
+        pack: dev.pipeline(text(false), "pq_pack")?,
+    )
+
+## Rows a strip of a packed matrix holds.
+fn PqKernels.strip(self) int
+    8 * self.kind.sr
+
+## The bytes a packed matrix of `rows` x `cols` takes; for `glu` a pair of them.
+pub fn PqKernels.len(self, rows int, cols int, glu bool) int
+    own := if glu then self.strip() / 2 else self.strip()
+    (rows + own - 1) / own * self.strip() * (cols / 32) * 34
+
+## Packs the `rows` x `cols` Q8_0 matrix `w` into `out`; with `up`, each strip half of `w`'s rows, then half of `up`'s.
+pub fn PqKernels.pack_job(self, w gpu.Buffer, up gpu.Buffer?, out gpu.Buffer, rows int, cols int) gpu.Job
+    n := self.len(rows, cols, up != none) / 2
+    gpu.Job(
+        p: self.pack,
+        bufs: [w, up else w, out],
+        consts: [rows, cols, if up != none then 1 else 0, n],
+        n: n,
+    )
+
+fn PqKernels.tiles(self, ntok int, rows int, own int) int
+    (ntok + 8 * self.kind.st - 1) / (8 * self.kind.st) * ((rows + own - 1) / own) * 32
+
+## For each token `t` and row `r`: the sum over k of `w[r][k] * x[t][k]`, plus `bias[r]` where there is one, ended as `end` says
+## at `out[t * ostride + obase + r]`. `w` from `pack_job` for a packed kind. `none` as the bias: `zero` is bound in its place.
+pub fn PqKernels.job(
+    self,
+    w gpu.Buffer,
+    x gpu.Buffer,
+    bias gpu.Buffer?,
+    zero gpu.Buffer,
+    out gpu.Buffer,
+    rows int,
+    cols int,
+    ntok int,
+    ostride int,
+    obase int,
+    end PqEnd,
+) gpu.Job
+    assert(cols % 32 == 0, "a Q8_0 product's rows are whole blocks")
+    mut md := zero
+    mut go := 0
+    mut kind := 0
+    match end
+        Plain => kind = 0
+        Half => kind = 2
+        Gate(b, at) =>
+            md = b
+            go = at
+            kind = 1
+    gpu.Job(
+        p: self.mul,
+        bufs: [w, w, x, bias else zero, out, md],
+        consts: [rows, cols, ntok, if bias != none then 1 else 0, ostride, obase, kind, go],
+        n: self.tiles(ntok, rows, self.strip()),
+        tg: 32,
+    )
+
+## `out[t * rows + r] = silu(g) * u`, `g` and `u` the products of `gate` and `up` (both `rows` x `cols`, no bias). For a packed
+## kind `gate` holds both (`pack_job` with `up`).
+pub fn PqKernels.glu_job(
+    self,
+    gate gpu.Buffer,
+    up gpu.Buffer,
+    x gpu.Buffer,
+    zero gpu.Buffer,
+    out gpu.Buffer,
+    rows int,
+    cols int,
+    ntok int,
+) gpu.Job
+    assert(cols % 32 == 0, "a Q8_0 product's rows are whole blocks")
+    gpu.Job(
+        p: self.glu,
+        bufs: [gate, up, x, zero, out, zero],
+        consts: [rows, cols, ntok, 0, rows, 0, 0, 0],
+        n: self.tiles(ntok, rows, self.strip() / 2),
+        tg: 32,
+    )
+
+@test fn pq_kinds()
+    assert(pq_parse("4 4") == PqKind())
+    assert(pq_parse("6 4 packed hf") == PqKind(st: 6, sr: 4, packed: true, hf: true))
+    for t in ["", "4", "4 3", "9 4", "64 64 32 hmma nopf q8", "4 4 pack"]
+        assert(pq_parse(t) == none)
+
+## The packing and what both products use.
+PQ_HEAD := """
+    #include <metal_stdlib>
+    using namespace metal;
+    // a matrix's rows in a strip
+    #define PQ_OWN (PQ_GLU ? 4 * PQ_SR : 8 * PQ_SR)
+    // bytes of 32 columns of a packed strip
+    #define PQ_BLK (8 * PQ_SR * 34)
+
+    // A packed matrix: strips of 8 PQ_SR rows, each 32 columns after another: the rows' scales, then for each 8 columns the
+    // transposed 8 x 8 fragments, each the 32 lanes' pairs of rows. With `two` a strip holds half its rows from each matrix.
+    kernel void pq_pack(device const uchar *w [[buffer(0)]], device const uchar *up [[buffer(1)]], device ushort *o [[buffer(2)]],
+        constant int &rows [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &two [[buffer(5)]], constant int &n [[buffer(6)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int own = two != 0 ? 4 * PQ_SR : 8 * PQ_SR;
+        int nb = cols / 32;
+        int blk = int(i) / (PQ_BLK / 2);
+        int e = int(i) % (PQ_BLK / 2);
+        int at = blk % nb * 34;
+        if (e < 8 * PQ_SR) \{
+            int r = blk / nb * own + e % own;
+            device const uchar *p = (e < own ? w : up) + long(r) * long(nb * 34) + long(at);
+            o[i] = r < rows ? *(device const ushort *)p : ushort(0);
+            return;
+        }
+        e -= 8 * PQ_SR;
+        int lane = e % 32;
+        int f = e / 32;
+        int q = f % PQ_SR * 8 + (lane / 4 & 2) * 2 + lane % 2 * 2;
+        int k = f / PQ_SR * 8 + (lane / 4 & 4) + lane / 2 % 4;
+        int r = blk / nb * own + q % own;
+        device const uchar *p = (q < own ? w : up) + long(r) * long(nb * 34) + long(at + 2 + k);
+        uint a = r < rows ? uint(p[0]) : 0u;
+        uint b = r + 1 < rows ? uint(p[nb * 34]) : 0u;
+        o[i] = ushort(a | b << 8u);
+    }
+
+"""
+
+PQ_MSL := """
+    #include <metal_simdgroup_matrix>
+    #define PQ_UN _Pragma("clang loop unroll(full)")
+    #if PQ_HF
+    #define PQ_M simdgroup_half8x8
+    #define PQ_E half
+    #define PQ_E2 half2
+    #else
+    #define PQ_M simdgroup_float8x8
+    #define PQ_E float
+    #define PQ_E2 float2
+    #endif
+    // A lane holds two numbers of each fragment, (fm, fn) and (fm, fn + 1). Packed: activations (token fm, column fn), weights
+    // (column fm, row fn), sums (token fm, row fn). In place, where a row's columns lie together, the same product transposed:
+    // weights (row fm, column fn), activations (column fm, token fn), sums (row fm, token fn).
+    kernel void pq_gemm(device const uchar *w [[buffer(0)]], device const uchar *up [[buffer(1)]], device const float *x [[buffer(2)]],
+        device const float *bias [[buffer(3)]], device float *out [[buffer(4)]], device const float *md [[buffer(5)]],
+        constant int &rows [[buffer(6)]], constant int &cols [[buffer(7)]], constant int &ntok [[buffer(8)]],
+        constant int &hasb [[buffer(9)]], constant int &ostride [[buffer(10)]], constant int &obase [[buffer(11)]],
+        constant int &end [[buffer(12)]], constant int &go [[buffer(13)]], uint tg [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) \{
+        int fm = (int(lane) / 4 & 4) + int(lane) / 2 % 4;
+        int fn = (int(lane) / 4 & 2) * 2 + int(lane) % 2 * 2;
+        int nrt = (rows + PQ_OWN - 1) / PQ_OWN;
+        int r0 = int(tg) % nrt * PQ_OWN;
+        int t0 = int(tg) / nrt * (8 * PQ_ST);
+        simdgroup_float8x8 acc[PQ_ST][PQ_SR];
+        PQ_UN
+        for (int i = 0; i < PQ_ST; i++) \{
+            PQ_UN
+            for (int j = 0; j < PQ_SR; j++) acc[i][j] = simdgroup_float8x8(0.0f);
+        }
+    #if PQ_PACKED
+        device const uchar *wp = w + long(r0 / PQ_OWN) * long(cols / 32 * PQ_BLK);
+        device const packed_float2 *xp = (device const packed_float2 *)(x + long(t0 + fm) * long(cols) + long(fn));
+        int left = ntok - (t0 + fm);
+    #else
+        int rb = cols / 32 * 34;
+        device const uchar *wp = w + long(r0) * long(rb);
+        device const uchar *up2 = up + long(r0) * long(rb);
+        device const float *xp = x + long(t0 + fn) * long(cols) + long(fm);
+        int left = ntok - (t0 + fn);
+    #endif
+        for (int c = 0; c < cols / 32; c++) \{
+    #if PQ_PACKED
+            float2 d[PQ_SR];
+            PQ_UN
+            for (int j = 0; j < PQ_SR; j++) d[j] = float2(half2(*(device const packed_half2 *)(wp + c * PQ_BLK + (8 * j + fn) * 2)));
+    #else
+            float d[PQ_SR];
+            PQ_UN
+            for (int j = 0; j < PQ_SR; j++) \{
+                int q = 8 * j + fm;
+                int r = q % PQ_OWN;
+                d[j] = r0 + r < rows ? float(*(device const half *)((q < PQ_OWN ? wp : up2) + r * rb + c * 34)) : 0.0f;
+            }
+    #endif
+            PQ_UN
+            for (int kk = 0; kk < 4; kk++) \{
+                PQ_M a[PQ_ST];
+                PQ_M b[PQ_SR];
+                int k = c * 32 + kk * 8;
+                PQ_UN
+                for (int i = 0; i < PQ_ST; i++) \{
+                    float2 v = float2(0.0f, 0.0f);
+    #if PQ_PACKED
+                    if (8 * i < left) v = float2(xp[i * 4 * cols + k / 2]);
+    #else
+                    if (8 * i < left) v.x = xp[8 * i * cols + k];
+                    if (8 * i + 1 < left) v.y = xp[(8 * i + 1) * cols + k];
+    #endif
+                    reinterpret_cast<thread PQ_E2 &>(a[i].thread_elements()) = PQ_E2(v);
+                }
+                PQ_UN
+                for (int j = 0; j < PQ_SR; j++) \{
+    #if PQ_PACKED
+                    float2 v = float2(char2(*(device const packed_char2 *)(wp + c * PQ_BLK + 16 * PQ_SR + ((kk * PQ_SR + j) * 32 + int(lane)) * 2)));
+                    v = v * d[j];
+    #else
+                    int q = 8 * j + fm;
+                    int r = q % PQ_OWN;
+                    // a row past the last one has the scale 0 and reads the strip's first row
+                    int at = r0 + r < rows ? r * rb : 0;
+                    float2 v = float2(char2(*(device const packed_char2 *)((q < PQ_OWN ? wp : up2) + at + c * 34 + 2 + kk * 8 + fn)));
+                    v = v * d[j];
+    #endif
+                    reinterpret_cast<thread PQ_E2 &>(b[j].thread_elements()) = PQ_E2(v);
+                }
+                PQ_UN
+                for (int i = 0; i < PQ_ST; i++) \{
+                    PQ_UN
+    #if PQ_PACKED
+                    for (int j = 0; j < PQ_SR; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+    #else
+                    for (int j = 0; j < PQ_SR; j++) simdgroup_multiply_accumulate(acc[i][j], b[j], a[i], acc[i][j]);
+    #endif
+                }
+            }
+        }
+        PQ_UN
+        for (int i = 0; i < PQ_ST; i++) \{
+            PQ_UN
+            for (int j = 0; j < (PQ_GLU ? PQ_SR / 2 : PQ_SR); j++) \{
+                float2 s = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
+    #if PQ_GLU
+                float2 u = reinterpret_cast<thread float2 &>(acc[i][j + PQ_SR / 2].thread_elements());
+                s.x = s.x / (1.0f + exp(-s.x)) * u.x;
+                s.y = s.y / (1.0f + exp(-s.y)) * u.y;
+    #endif
+                PQ_UN
+                for (int e = 0; e < 2; e++) \{
+                    int t = t0 + 8 * i + (PQ_PACKED ? fm : fn + e);
+                    int r = r0 + 8 * j + (PQ_PACKED ? fn + e : fm);
+                    if (t >= ntok || r >= rows) continue;
+                    float v = (e == 0 ? s.x : s.y) + (hasb != 0 ? bias[r] : 0.0f);
+                    long o = long(t) * long(ostride) + long(obase + r);
+                    if (end == 2) ((device half *)out)[o] = half(v);
+                    else if (end == 1) out[o] += md[go + r] * v;
+                    else out[o] = v;
+                }
+            }
+        }
+    }
+"""
+
+## `pq_gemm`'s results number by number, a tile of a threadgroup's 32 threads a row of tokens each.
+PQ_PLAIN := """
+    static inline float pq_num(device const uchar *w, device const uchar *up, int r, int k, int cols, int glu) \{
+        int nb = cols / 32;
+    #if PQ_PACKED
+        int q = r % PQ_OWN + glu * PQ_OWN;
+        device const uchar *p = w + (r / PQ_OWN * nb + k / 32) * PQ_BLK;
+        int lane = k % 4 * 2 + q % 4 / 2 + k % 8 / 4 * 16 + q % 8 / 4 * 8;
+        float d = float(*(device const half *)(p + 2 * q));
+        return d * float(as_type<char>(p[16 * PQ_SR + ((k % 32 / 8 * PQ_SR + q / 8) * 32 + lane) * 2 + q % 2]));
+    #else
+        device const uchar *p = (glu != 0 ? up : w) + (r * nb + k / 32) * 34;
+        return float(*(device const half *)p) * float(as_type<char>(p[2 + k % 32]));
+    #endif
+    }
+    kernel void pq_gemm(device const uchar *w [[buffer(0)]], device const uchar *up [[buffer(1)]], device const float *x [[buffer(2)]],
+        device const float *bias [[buffer(3)]], device float *out [[buffer(4)]], device const float *md [[buffer(5)]],
+        constant int &rows [[buffer(6)]], constant int &cols [[buffer(7)]], constant int &ntok [[buffer(8)]],
+        constant int &hasb [[buffer(9)]], constant int &ostride [[buffer(10)]], constant int &obase [[buffer(11)]],
+        constant int &end [[buffer(12)]], constant int &go [[buffer(13)]], uint tg [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_threadgroup]]) \{
+        int nrt = (rows + PQ_OWN - 1) / PQ_OWN;
+        for (int e = int(lane); e < 8 * PQ_ST * PQ_OWN; e += 32) \{
+            int t = int(tg) / nrt * (8 * PQ_ST) + e / PQ_OWN;
+            int r = int(tg) % nrt * PQ_OWN + e % PQ_OWN;
+            if (t >= ntok || r >= rows) continue;
+            float s = 0.0f;
+            float u = 0.0f;
+            for (int k = 0; k < cols; k++) \{
+                float v = x[t * cols + k];
+                s += pq_num(w, up, r, k, cols, 0) * v;
+                if (PQ_GLU != 0) u += pq_num(w, up, r, k, cols, 1) * v;
+            }
+            if (PQ_GLU != 0) s = s / (1.0f + exp(-s)) * u;
+            if (hasb != 0) s += bias[r];
+            int o = t * ostride + obase + r;
+            if (end == 2) ((device half *)out)[o] = half(s);
+            else if (end == 1) out[o] += md[go + r] * s;
+            else out[o] = s;
+        }
+    }
+"""
