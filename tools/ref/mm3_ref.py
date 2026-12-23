@@ -24,12 +24,15 @@ def oai(g, u):
 
 
 class Mm3Model:
+    arch = "minimax-m3"
+    act = staticmethod(oai)
+
     def __init__(self, path):
         from gguf_ref import GModel
         data, meta, t = read_gguf(path)
         self.data, self.t = data, t
-        g = lambda k, d=None: meta.get(f"minimax-m3.{k}", d)
-        self.n_layers = g("block_count")
+        g = lambda k, d=None: meta.get(f"{self.arch}.{k}", d)
+        self.n_layers = g("block_count") - g("nextn_predict_layers", 0)
         self.dim, self.nh = g("embedding_length"), g("attention.head_count")
         self.nkv = g("attention.head_count_kv", self.nh)
         self.hd = g("attention.key_length", self.dim // self.nh)
@@ -102,9 +105,9 @@ class Mm3Model:
         out = np.zeros(len(h))
         for j, e in enumerate(ids):
             wg, wu, wd = (self.expert(info, e) for info in L["exps"])
-            out += w[j] * (wd @ oai(wg @ h, wu @ h))
+            out += w[j] * (wd @ self.act(wg @ h, wu @ h))
         sg, su, sd = L["sh"]
-        return out + sd @ oai(sg @ h, su @ h)
+        return out + sd @ self.act(sg @ h, su @ h)
 
     def blocks(self, iq, keys, n):
         nblk = (n + self.blk - 1) // self.blk
@@ -114,6 +117,9 @@ class Mm3Model:
         bs = bs + np.array([1e30 if b > last - self.local else 0.0 for b in range(nblk)])
         picked = sorted(sorted(range(nblk), key=lambda b: (-bs[b], b))[:self.top])
         return [t for b in picked for t in range(b * self.blk, min(n, (b + 1) * self.blk))]
+
+    def sparse(self, n):
+        return (n + self.blk - 1) // self.blk > self.top
 
     def att(self, L, h, pos):
         nh, nkv, hd = self.nh, self.nkv, self.hd
@@ -126,7 +132,7 @@ class Mm3Model:
         sel = [list(range(n))] * nkv
         if "iq" in L:
             L["IK"].append(self.rope(self.rms((L["ik"] @ h)[None], L["ikn"]), pos)[0])
-            if (n + self.blk - 1) // self.blk > self.top:
+            if self.sparse(n):
                 iq = self.rope(self.rms((L["iq"] @ h).reshape(self.nih, -1), L["iqn"]), pos)
                 keys = np.stack(L["IK"])
                 sel = [self.blocks(iq[g], keys, n) for g in range(nkv)]
@@ -145,7 +151,7 @@ class Mm3Model:
             h2 = self.rms(x, L["fn"])
             if L["dense"] is not None:
                 gt, u, dn = L["dense"]
-                x = x + dn @ oai(gt @ h2, u @ h2)
+                x = x + dn @ self.act(gt @ h2, u @ h2)
             else:
                 x = x + self.moe(L, h2)
         return self.head @ self.rms(x, self.out_norm)

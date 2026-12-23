@@ -33,6 +33,10 @@ INK_NV := 2
 INK_MX := 3
 ## `own` holds the bytes.
 INK_OWN := 4
+## MXFP4, a number of which is 4 bits (E2M1), as the MXFP4 blocks of a GGUF
+## file: the scale byte of 32 numbers, then their bytes, number `i` in the low
+## half of byte `i` and number `i + 16` in the high half. No value changes.
+INK_M4 := 5
 
 ## A tensor of a directory's part `d`.
 struct InkSrc
@@ -41,6 +45,7 @@ struct InkSrc
 
 ## A tensor of the file to write: row `r` comes from row
 ## `r / per * stride + base + r % per * step` of the source (`rb` bytes a row).
+## Where `tu` is not 1, `r` goes through `ink_turn` before that.
 struct InkOut
     name str
     dtype str
@@ -62,6 +67,9 @@ struct InkOut
     stride int = 1
     base int = 0
     step int = 1
+    tw int = 1
+    th int = 1
+    tu int = 1
     ## The numbers of the experts (`rows / gs.len()` rows each).
     gs List[float] = []
     own List[u8] = []
@@ -73,9 +81,17 @@ struct InkFile
     h Map[str, InkSrc]
     used Set[str]
     outs List[InkOut]
+    ## The group sizes that are not 64, by the graph's names.
+    by Map[str, int]
 
-fn InkOut.src_row(self, r int) int
+fn InkOut.src_row(self, r0 int) int
+    r := if self.tu == 1 then r0 else ink_turn(r0, self.tw, self.th, self.tu)
     r / self.per * self.stride + self.base + r % self.per * self.step
+
+## Where row `r` of a matrix of `u` times `h` heads of `w` rows is in one that
+## keeps the `u` of a head together.
+fn ink_turn(r int, w int, h int, u int) int
+    ((r / w % h) * u + r / (w * h)) * w + r % w
 
 fn InkOut.nbytes(self) int
     if self.op == INK_OWN then self.own.len() else self.rows * self.out
@@ -117,7 +133,7 @@ fn InkOut.scale(self, r int) float
 fn ink_rows(ds List[bytes], o InkOut, r0 int, r1 int) bytes
     d := ds[o.wd]
     at := o.wo
-    if o.op == INK_COPY and o.step == 1 and r0 / o.per == (r1 - 1) / o.per
+    if o.op == INK_COPY and o.step == 1 and o.tu == 1 and r0 / o.per == (r1 - 1) / o.per
         a := at + o.src_row(r0) * o.rb
         return d[a..a + (r1 - r0) * o.rb]
     mut out := List[u8]()
@@ -134,6 +150,17 @@ fn ink_rows(ds List[bytes], o InkOut, r0 int, r1 int) bytes
                 v := d.u16_le(a + 2 * i)
                 for _j in 0..o.rep
                     out.push_u16_le(v)
+        elif o.op == INK_M4
+            sd := ds[o.sd]
+            for g in 0..o.sb
+                out.push(sd[o.so + k * o.sb + g])
+                x := d.u64_le(a + 16 * g)
+                y := d.u64_le(a + 16 * g + 8)
+                # The even numbers' bytes, then the odd ones'.
+                e := (x & LOW_NIBS) | ((y & LOW_NIBS) << 4)
+                f := ((x >> 4) & LOW_NIBS) | (((y >> 4) & LOW_NIBS) << 4)
+                out.push_u64_le(ink_spread(e & 0xffffffff) | (ink_spread(f & 0xffffffff) << 8))
+                out.push_u64_le(ink_spread(e >> 32) | (ink_spread(f >> 32) << 8))
         elif o.op == INK_MX
             sd := ds[o.sd]
             for g in 0..o.sb
@@ -171,6 +198,11 @@ fn ink_rows(ds List[bytes], o InkOut, r0 int, r1 int) bytes
                         q.push(m * NV_VALUES[b >> 4])
                 push_q6_k(mut out, s * (1 << z).to_float() / 1024.0, u, q)
     bytes.from_list(out)
+
+## The four bytes `x`, each with a zero byte after it.
+fn ink_spread(x u64) u64
+    y := (x | (x << 16)) & 0x0000ffff0000ffff
+    (y | (y << 8)) & 0x00ff00ff00ff00ff
 
 ## Whether rows `r0` to `r1 - 1` of the NVFP4 matrix `o` are Q6_K value for
 ## value (`nv_fits`).
@@ -291,6 +323,8 @@ fn InkFile.slice(mut self, to str, name str, w InkSrc, all int, rows int, cols i
     a.out = rb
     self.outs.push(a)
     rep := if group == 128 then 2 else 1
+    if group / rep != 64
+        self.by[to] = group / rep
     for p in [("scales", s), ("biases", b)]
         mut c := o
         c.name = "{to}.{p.0}"
@@ -346,8 +380,14 @@ fn InkFile.experts(mut self, to str, from List[(str, int, int)], n int, rows int
             o.out = 2 * cols
             self.outs.push(o)
             return
+        if o.rb * 2 == cols and o.sb * 32 == cols
+            o.op = INK_M4
+            o.dtype = "MXFP4"
+            o.out = 17 * o.sb
+            self.outs.push(o)
+            return
         if o.rb * 2 != cols or o.sb * 16 != cols or cols % 64 != 0
-            return Fail(msg: "{name}: rows of {o.rb} bytes with {o.sb} scales for {cols} weights are not NVFP4 or MXFP8")
+            return Fail(msg: "{name}: rows of {o.rb} bytes with {o.sb} scales for {cols} weights are not NVFP4, MXFP4 or MXFP8")
         o.op = INK_NV
         if g := self.find(["{name}.global_scale"])
             o.gs = [v / 2688.0 for v in floats_of(self.ds[g.d], bf16_table(), g.t, name)?]
@@ -710,7 +750,7 @@ fn InkFile.unread(self) str
     for name, _t in self.h
         if self.used.contains(name)
             continue
-        if ["visual", "vision_", "mtp.", "markov"].any(|s| name.contains(s))
+        if ["visual", "vision_", "multi_modal", "mtp.", "markov"].any(|s| name.contains(s))
             continue
         return name
     ""
@@ -770,7 +810,7 @@ fn ink_open(dir str)(InkFile, str) ! Fail
     names := if fs.exists(whole) then ["model.safetensors"] else mlx_parts(dir)
     if names.is_empty()
         return Fail(msg: "cannot map {whole}")
-    mut f := InkFile(ds: [], h: Map[str, InkSrc](), used: Set[str](), outs: [])
+    mut f := InkFile(ds: [], h: Map[str, InkSrc](), used: Set[str](), outs: [], by: Map[str, int]())
     # What a kept copy is named by: the parts' sizes and times.
     mut size := 0
     mut time := 0
@@ -787,19 +827,18 @@ fn ink_open(dir str)(InkFile, str) ! Fail
 ## The weights of the Inkling 2 directory `dir` and a GGUF header for them.
 fn mlx_ink_gguf(dir str, top Json)(bytes, Gguf) ! Fail
     c := top.get("text_config") else top
-    f, key := ink_open(dir)?
+    mut f, key := ink_open(dir)?
     mut g := Gguf(version: 3, meta: Map[str, GVal](), tensors: Map[str, TensorInfo](), names: [])
     ink_meta(mut g, c, top, if ink_loop(c) == none then "inkling2" else "inkling2_loop")
-    d, mapped := ink_file(f, c, key)?
-    ink_fill(mut g, d, ink_int(c, "n_routed_experts", 384))?
+    f.plan(c)?
+    d, mapped := ink_file(f, "ink", key)?
+    ink_fill(mut g, d, f.by, ink_int(c, "n_routed_experts", 384))?
     g.d_map = mapped
     (d, g)
 
-## The file of `f`'s weights as the graph reads them, and whether it is a
-## file's mapping.
-fn ink_file(f0 InkFile, c Json, key str)(bytes, bool) ! Fail
-    mut f := f0
-    f.plan(c)?
+## The file of `f`'s planned weights as the graph reads them (`kind` starts a
+## kept one's name), and whether it is a file's mapping.
+fn ink_file(f InkFile, kind str, key str)(bytes, bool) ! Fail
     odd := f.unread()
     if odd != ""
         return Fail(msg: "this build does not read {odd}")
@@ -816,7 +855,7 @@ fn ink_file(f0 InkFile, c Json, key str)(bytes, bool) ! Fail
     outs := f.outs
     if key != ""
         if v := mlx_wide_put(
-            "ink{total}-{key}.wide",
+            "{kind}{total}-{key}.wide",
             total,
             |path str| ink_write(path, ds, outs, head),
         )
@@ -835,8 +874,9 @@ fn ink_file(f0 InkFile, c Json, key str)(bytes, bool) ! Fail
         k = e
     (bytes.from_list(buf), false)
 
-## The tensors of the file `d` in the header `g`, `n` experts a layer.
-fn ink_fill(mut g Gguf, d bytes, n int) ! Fail
+## The tensors of the file `d` in the header `g`, `n` experts a layer; `by`
+## is `InkFile.by`.
+fn ink_fill(mut g Gguf, d bytes, by Map[str, int], n int) ! Fail
     h := read_header(d)?
     mut half := "BF16"
     for name, t in h
@@ -845,7 +885,7 @@ fn ink_fill(mut g Gguf, d bytes, n int) ! Fail
     bf := if half == "F16" then f16_table() else bf16_table()
     g.bf16 = half == "BF16"
     g.hf_heads = true
-    gs := MlxGroups(group: 64, by: ink_groups(h, g), low: Map[str, int]())
+    gs := MlxGroups(group: 64, by: by, low: Map[str, int]())
     mut names := h.keys()
     names.sort(by: |k| h[k].off)
     for name in names
@@ -875,25 +915,9 @@ fn ink_fill(mut g Gguf, d bytes, n int) ! Fail
             xo[at + 2] = r.boff
         g.mlx_xo[p] = xo
 
-## The group sizes of the quantized matrices of `h` that are not 64: the rows
-## are the model's width, or the experts' or the heads' for two of them.
-fn ink_groups(h Map[str, TensorInfo], g Gguf) Map[str, int]
-    mut by := Map[str, int]()
-    a := g.meta["general.architecture"].s
-    dim := g.meta["{a}.embedding_length"].i
-    ffn := g.meta["{a}.feed_forward_length"].i
-    q := g.meta["{a}.attention.head_count"].i * g.meta["{a}.attention.key_length"].i
-    for name, t in h
-        base := name.strip_suffix(".scales") else continue
-        cols := if base.ends_with("attn_output") then q elif base.ends_with("ffn_down_exps") then ffn else dim
-        n := t.shape.last() else 1
-        if cols / n != 64
-            by[base] = cols / n
-    by
-
 ## The tensors `ts` (name, type, shape, bytes) as an open directory (tests).
 fn ink_test_dir(ts List[(str, str, List[int], List[u8])]) InkFile
-    mut f := InkFile(ds: [], h: Map[str, InkSrc](), used: Set[str](), outs: [])
+    mut f := InkFile(ds: [], h: Map[str, InkSrc](), used: Set[str](), outs: [], by: Map[str, int]())
     mut raw := List[u8]()
     for t in ts
         f.h[t.0] = InkSrc(d: 0, t: TensorInfo(
@@ -1023,6 +1047,26 @@ fn ink_test_out(f InkFile, i int, n int) bytes
             assert_eq(bf[s.u16_le(2 * (4 * r + g))], bf[0x3c00 + 5 * (2 * (r + 2) + g / 2)])
             assert_eq(bf[b.u16_le(2 * (4 * r + g))], bf[0xbd00 + 3 * (2 * (r + 2) + g / 2)])
 
+## MXFP4 rows as GGUF blocks hold the numbers they held, and the rows of a
+## head's three updates go one update after the other.
+@test fn mxfp4_rows_and_turned_rows() !
+    cols := 64
+    code := [((i * 37 + 11) % 256).to_u8() for i in 0..2 * 3 * cols / 2]
+    sc := [(120 + i).to_u8() for i in 0..12]
+    mut f := ink_test_dir([("a.weight", "U32", [2, 3, cols / 8], code), ("a.scales", "U8", [2, 3, 2], sc)])
+    f.experts("b", [("a", 0, 1)], 2, 3, cols)?
+    assert_eq(f.outs[0].dtype, "MXFP4")
+    w := ink_test_out(f, 0, 4)
+    assert_eq(w.len(), 6 * 2 * 17)
+    for r in 0..6
+        for i in 0..cols
+            b := 17 * (2 * r + i / 32)
+            c := code[(r * cols + i) / 2].to_int()
+            assert_eq(w.u8(b), 120 + 2 * r + i / 32)
+            assert_eq((w.u8(b + 1 + i % 16) >> (i % 32 / 16 * 4)) & 15, (c >> (i % 2 * 4)) & 15)
+    # Two heads of two rows, three updates each.
+    assert_eq([ink_turn(r, 2, 2, 3) for r in 0..12], [0, 1, 6, 7, 2, 3, 8, 9, 4, 5, 10, 11])
+
 ## A tensor of numbers that look random (tests).
 fn ink_test_f32(name str, shape List[int], k int)(str, str, List[int], List[u8])
     mut raw := List[u8]()
@@ -1090,11 +1134,13 @@ fn ink_test_f32(name str, shape List[int], k int)(str, str, List[int], List[u8])
     for x in all
         seed += 13
         ts.push(ink_test_f32(x.0, x.1, seed))
-    d, mapped := ink_file(ink_test_dir(ts), c, "")?
+    mut whole := ink_test_dir(ts)
+    whole.plan(c)?
+    d, mapped := ink_file(whole, "ink", "")?
     assert(not mapped)
     mut g := Gguf(version: 3, meta: Map[str, GVal](), tensors: Map[str, TensorInfo](), names: [])
     ink_meta(mut g, c, c, "inkling2_loop")
-    ink_fill(mut g, d, 4)?
+    ink_fill(mut g, d, whole.by, 4)?
     m := load_gguf_with("a test", d, g, false, LOAD_TEXT)?
     toks := [3, 17, 9, 30, 5, 11, 2, 28]
     mut c1 := new_cache(m)
@@ -1106,7 +1152,9 @@ fn ink_test_f32(name str, shape List[int], k int)(str, str, List[int], List[u8])
         assert(one[i].enumerate().all(|p| (p.1 - many[i][p.0]).abs() < 1.0e-9))
     # A tensor that no part of the graph reads is an error.
     ts.push(ink_test_f32("{t}layers.0.odd", [2], 1))
-    _ := ink_file(ink_test_dir(ts), c, "") else err
+    mut more := ink_test_dir(ts)
+    more.plan(c)?
+    _ := ink_file(more, "ink", "") else err
         assert(err.msg.contains("layers.0.odd"))
         return
     unreachable("an odd tensor")
