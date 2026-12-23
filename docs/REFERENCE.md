@@ -373,6 +373,9 @@ other engine ran in the same session.
 | words of a 10.4 s clip | 3.89, 2.78 s | 3dfe958a | mlx-whisper 0.4.3: 8.24, 8.31 s | same session |
 | words of a 90 s song | 26.5, 26.8 s | a7d24c74 | mlx-whisper 29.2, 26.5 s | same session |
 | the same, no fallback | 13.9 s | a7d24c74, one run | mlx-whisper 18.2 s | same session |
+| words of the song, decoder on the GPU too (#580), no previous text | 14.49, 14.15, 14.51 s (without loading 14.09, 13.94, 14.17); footprint 620 to 624 MB | cfc6d752 | mlx-whisper 0.4.3, mlx 0.32.4: 28.12, 28.58, 28.48 s (transcribing 23.51, 24.09, 23.85); 3,148 to 3,211 MB | same session, alternating |
+| the same, decoder on the CPU | 21.72, 21.71, 22.16 s; 832 to 856 MB | cfc6d752, `AIL_LLM_WHISPER_GPU_DEC=0` | as above | same session |
+| the song at temperature 0 | 10.51 s | cfc6d752, one run | not timed | - |
 | align 180 s of speech, 427 words | 2.88 s | 76aa2c80, median of 3 | PyTorch 2.10, CPU: 4.91 s | same session |
 | the same | 3.09 s | a69483f4, one run | as above | as above |
 | align 139 s of singing, 265 words | 2.20 s | 76aa2c80, median of 3 | PyTorch 4.10 s | same session |
@@ -385,6 +388,8 @@ other engine ran in the same session.
 | lyric assistant, prompt of 198 tokens | 1,249 and 1,211 ms | a69483f4 | mlx-lm 1,010 to 1,024 ms | earlier the same day |
 | lyric assistant, prompt of 198 tokens | 834, 828, 825 ms; load 2,345, 2,437, 2,441 ms; 34.4, 34.7, 35.0 tok/s | ce095770 | mlx-lm 0.32.2: 1,021, 1,012, 1,009 ms; 2,345, 2,318, 2,560 ms; 32.9, 32.8, 32.9 tok/s | same session, alternating |
 | lyric assistant, prompt of 1,043 tokens | 4,254, 4,249, 4,295 ms; load 2,495, 2,247, 2,595 ms; 33.7, 33.6, 33.1 tok/s | ce095770 | mlx-lm 0.32.2: 4,241, 4,265, 4,227 ms; 2,257, 2,148, 2,565 ms; 32.4, 32.1, 32.1 tok/s | same session, alternating |
+| lyric assistant, prompt of 198 tokens | 830, 829, 829 ms; load 2,293, 2,473, 2,381 ms; 35.0, 35.2, 35.0 tok/s; footprint 2,660 MB | 548c68b2, 2026-12-23 | mlx-lm 0.32.2: 1,029, 1,024, 1,007 ms; 2,492, 2,324, 2,568 ms; 32.8, 33.0, 33.0 tok/s; 3,451 MB | same session, alternating |
+| lyric assistant, prompt of 1,043 tokens | 4,031, 4,024, 4,025 ms; load 2,399, 2,378, 2,349 ms; 33.7, 33.7, 33.6 tok/s; footprint 2,647 MB | 548c68b2, 2026-12-23 | mlx-lm 0.32.2: 4,345, 4,235, 4,231 ms; 2,278, 2,238, 2,509 ms; 32.0, 32.1, 32.4 tok/s; 4,136 MB | same session, alternating |
 
 acestep.cpp runs with `--vae-chunk 256 --vae-overlap 32` on this machine (its default decode does not fit in 8 GB). Whole
 commands are timed, start and load included. Two more demucs-mlx runs were
@@ -416,6 +421,73 @@ each loading. Its first transcription then took 4.48 and 4.99 s; in a
 process that had already transcribed, with its fallback on, 2.30 and 2.33 s (speech) and 2.81 s twice (song, encoder
 1.04 s). ail-llm's words and word times on the GPU are its CPU path's. Against openai-whisper the words of the speech are
 the same, and 113 of the song's 116.
+
+With the decoder on the GPU and the faster attention (#580, timed at 793e9074, same day, PC idle, one run each):
+
+| clip | engine | whole command | loading | transcribing | encoder | decoder |
+|---|---|---|---|---|---|---|
+| 60 s of speech | ail-llm CUDA | 4.87 | 0.86 | 3.73 | 2.65 | 0.88 |
+| 60 s of speech | ail-llm Vulkan | 5.19 | 1.06 | 3.77 | 2.67 | 0.91 |
+| 90 s song | ail-llm CUDA | 5.96 | 0.88 | 4.77 | 3.54 | 1.01 |
+| 90 s song | ail-llm Vulkan | 6.22 | 1.03 | 4.81 | 3.55 | 1.04 |
+
+openai-whisper in that session: loading 8.03 and 8.15 s, transcribing 5.33 and 5.86 s; in a process that had already
+transcribed, 2.34 and 2.85 s. All of ail-llm's words and word times are its CPU path's.
+
+With the encoder's attention on the tensor cores (#626, 2026-12-23, same PC, the song's first of three runs):
+
+| clip | engine | loading | transcribing | encoder | decoder |
+|---|---|---|---|---|---|
+| 90 s song | ail-llm CUDA | 0.93 | 4.06 | 3.37 | 0.54 |
+| 90 s song | ail-llm Vulkan | 1.05 | 3.82 | 3.09 | 0.58 |
+
+openai-whisper in that session, in a process that had already transcribed: 2.83 and 2.78 s. ail-llm's words and word times
+are its CPU path's again (22 of 22 and 116 of 116).
+
+## Cold starts (Ryzen 9 5900X, 2026-12-23)
+
+Native Windows, ail-llm 8167af79, medians of 3, the file out of the system's cache. Seconds to the first token, with the file
+read ahead (the default for a cold file on Windows and Linux) and without (`AIL_LLM_AHEAD=0`). Same output in every run;
+llama.cpp was not timed.
+
+| model | file | read ahead | not |
+|---|---|---|---|
+| Qwen2.5 1.5B Q4_K_M | 1,066 MB | 15.8 | 30.9 |
+| Mistral 7B v0.3 Q2_K | 2,597 MB | 44.3 | 89.2 |
+
+With the file already in memory the two take 3.3 to 3.4 s and 28.7 to 28.9 s either way.
+
+## Windows CPU (Ryzen 9 5900X, December 2026)
+
+Kaleb's desktop PC, native Windows, PC quiet, `--act 8 --no-lookup`, Q4_K_M files, medians of 5 runs taken in turn with
+llama.cpp's CPU build. Tok/s. Speed only: the outputs were not compared in these runs.
+
+| what | threads | ail-llm | llama.cpp | ail-llm commit |
+|---|---|---|---|---|
+| Qwen2.5 1.5B, prompt of 123 | 8, 12 | 480, 618 | 414, 552 | 5376d33, 2026-12-20, llama.cpp b12973 |
+| Qwen2.5 1.5B, prompt of 548 | 8, 12 | 492, 663 | 415, 542 | the same |
+| Gemma 4 E2B, prompt of ~450 | 1, 8, 12 | 158.9, 860.7, 1063.3 | 118.5, 780.9, 996.0 | d80a1b9b, the branch of #602, 2026-12-22 |
+| the same before #602 | 1, 8, 12 | 144.6, 701.2, 828.4 | as above | 92b9dd05, same session |
+| BLOOM 560M, prompt of ~430 | 8, 12 | 1388.0, 1739.1 | 1498.4, 1891.0 | 92b9dd05, 2026-12-22 |
+| GPT-2, prompt of ~430 | 8, 12 | 3972.2, 5107.1 | 4840.1, 6268.6 | the same |
+| BLOOM 560M, 200 tokens generated | 1, 4, 8, 12 | 33.3, 72.1, 75.3, 73.8 | 29.1, 67.9, 78.3, 84.5 | 891f32ee, 2026-12-22 |
+| GPT-2, 200 tokens generated | 1, 4, 8, 12 | 155.8, 337.8, 344.8, 328.4 | 111.8, 276.0, 394.8, 429.7 | the same |
+
+For Gemma 4 llama.cpp's faster of two settings (with and without `--repack 0`) is shown.
+
+Decode of 128 tokens after a ~430-token prompt, 2026-12-23, ail-llm ef819816 (the branch of #632) on AIL 9e15c9f5, medians of 3
+interleaved runs, small downloads beside them (1 to 2% noise). 4, 8 and 12 threads:
+
+| model (Q4_K_M) | workers held (default since #632) | not held | llama.cpp |
+|---|---|---|---|
+| BLOOM 560M | 77.9, 80.3, 78.7 | 74.9, 78.2, 77.1 | 70.1, 79.4, 85.5 |
+| GPT-2 | 373.2, 369.9, 362.6 | 357.5, 363.6, 343.2 | 294.8, 405.3, 444.1 |
+| Llama 3.2 1B | 50.7, 49.8, 49.2 | 50.1, 50.5, 48.1 | 46.6, 49.8, 49.8 |
+| Qwen2.5 1.5B | 39.1, 39.4, 38.8 | 39.0, 38.5, 38.0 | 40.1, 40.3, 40.0 |
+| Gemma 2 2B | 22.4, 22.3, 22.2 | 22.4, 22.1, 21.9 | 22.3, 23.2, 22.9 |
+| Gemma 4 E2B | 23.4, 23.3, 23.0 | 23.4, 23.3, 22.9 | 25.4, 26.1, 26.1 |
+| Granite 4.0 H 350M | 119.2, 113.0, 110.1 | 118.6, 113.2, 110.6 | 130.3, 144.1, 139.9 |
+| OLMoE 1B-7B | 43.7, 44.5, 43.5 | 43.2, 44.7, 43.3 | 48.8, 49.9, 49.6 |
 
 ## Cloud box (4-core x86, noisy by about 10%)
 

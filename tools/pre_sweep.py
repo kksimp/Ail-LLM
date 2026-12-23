@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every llama.cpp pre-tokenizer against llama.cpp itself, on one vocabulary.
 
-    python3 tools/pre_sweep.py MODEL.gguf [--names a,b,...] [--texts FILE.json] [--work DIR] [--jobs N]
+    python3 tools/pre_sweep.py MODEL.gguf [--raw RAW.gguf] [--names a,b,...] [--texts FILE.json] [--work DIR] [--jobs N]
 
 For each `tokenizer.ggml.pre` name llama.cpp knows (src/llm/pre_data.ail), this
 writes a vocabulary-only copy of MODEL.gguf (its metadata, no tensors) with that
@@ -9,12 +9,8 @@ name, tokenizes every text of the texts file (tools/unicode/pre_texts.json, a
 JSON list of strings) with llama.cpp's llama-tokenize ($LLAMA_TOKENIZE, --no-escape: the text as is) and with
 ail-llm ($AIL_LLM, else build/ail-llm or build/ail-llm.exe), and compares the
 ids. Prints one line a name and the first differing text; exits 1 on a mismatch.
-Names whose pieces are raw UTF-8 (not byte-level) are skipped. Needs no packages.
-
-llama.cpp's Windows build has a 16-bit wchar_t: a regex with no Unicode class runs on
-std::wregex with code points above U+FFFF cut to 16 bits, so afmoe (its CJK
-range 8C48-FAFF) splits some emoji off there and nowhere else. Take a Linux or
-macOS llama-tokenize as the reference for that name.
+Names whose pieces are raw UTF-8 (not byte-level) run on RAW.gguf's vocabulary (Gemma 4's,
+llama.cpp's models/ggml-vocab-gemma-4.gguf), and are skipped without it. Needs no packages.
 """
 import concurrent.futures
 import json
@@ -87,6 +83,12 @@ def write_vocab(path, version, kvs, pre):
         f.write(data)
 
 
+def as_bpe(version, kvs):
+    """`kvs` with the tokenizer model `gpt2`, so that `tokenizer.ggml.pre` counts."""
+    model = gguf_string("tokenizer.ggml.model") + struct.pack("<I", STRING) + gguf_string("gpt2")
+    return version, [kv for kv in kvs if kv[0] != "tokenizer.ggml.model"] + [("tokenizer.ggml.model", model)]
+
+
 def pre_names():
     src = open(os.path.join(ROOT, "src/llm/pre_data.ail"), encoding="utf-8").read()
     raw = set(re.findall(r'"(\w+)"', src[src.index("PRE_RAW_TYPES"):src.index("PRE_NAMES")]))
@@ -131,6 +133,7 @@ def main():
             f.write(t.encode("utf-8"))
         tfiles.append(p)
     version, kvs = read_meta(model)
+    raw_meta = as_bpe(*read_meta(opt["--raw"])) if "--raw" in opt else None
     names = pre_names()
     if "--names" in opt:
         want = opt["--names"].split(",")
@@ -139,10 +142,10 @@ def main():
 
     def sweep(entry):
         name, raw = entry
-        if raw:
-            return False, [f"skip  {name}: raw UTF-8 pieces (not byte-level)"]
+        if raw and not raw_meta:
+            return False, [f"skip  {name}: raw UTF-8 pieces (name a vocabulary with --raw)"]
         vocab = os.path.join(work, f"vocab-{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}.gguf")
-        write_vocab(vocab, version, kvs, name)
+        write_vocab(vocab, *(raw_meta if raw else (version, kvs)), name)
         fails = []
         for i, tf in enumerate(tfiles):
             want = ids_of([llama, "-m", vocab, "-f", tf, "--ids", "--no-escape", "--log-disable"])
