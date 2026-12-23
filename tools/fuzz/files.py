@@ -61,6 +61,9 @@ TEMPLATES = [
     "{{ caller() }}", "{{ loop.index }}", "{{ self.x() }}", "{% include 'x' %}", "{{ 'x'.format(1) }}", "{{ '%d' % 'x' }}", "{{ '\\ud800' }}{{ '\\x' }}", "{{ 'abc'.replace('', 'x', -1) }}",
 ]
 
+# The architectures `embed` runs (src/llm/enc.ail).
+ENCODERS = [b"bert", b"t5encoder", b"gemma-embedding"]
+
 
 def pick_value(rng, old):
     if isinstance(old, float):
@@ -397,6 +400,8 @@ def one(a, bases, i, work):
         with open(model, "wb") as f:
             f.write(b)
     cmd = commands(rng, model, words)
+    if kind != "dir" and any(e in bases[name][:400] for e in ENCODERS):
+        cmd = ["embed", model, "hello the end", *rng.choice([[], ["--pooling", "cls"], ["--raw"], ["--exact"]])]
     why, text = run([a.bin, *cmd], work)
     return (site(why, text) if why else ""), "; ".join(did), cmd, text
 
