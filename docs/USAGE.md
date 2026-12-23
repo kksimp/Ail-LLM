@@ -434,7 +434,7 @@ of their rotation by the same position, so their layers are Qwen 2's and Qwen 3'
 
 Qwen 3's (`qwen3`), Granite's (`granite`) and Gemma 3's (`gemma3`, its vision tower not read,
 and `gemma3_text`) go the same way, and mixtures of experts: OLMoE's (`olmoe`), Qwen 3 MoE's
-(`qwen3_moe`), Qwen 3.5 MoE's (`qwen3_5_moe`) and Granite MoE's (`granitemoe`). Stacked (`switch_mlp`)
+(`qwen3_moe`), Qwen 3.5 MoE's (`qwen3_5_moe`), Qwen3-Next's (`qwen3_next`) and Granite MoE's (`granitemoe`). Stacked (`switch_mlp`)
 or one tensor an expert, their 4-bit experts run as a GGUF mixture's do (`src/llm/moemlx.ail`;
 prompts in passes of 128 tokens or more, each expert once for its tokens). Qwen 2's, Llama's
 and Mistral's (`qwen2`, `llama`, `mistral`) have the plain decoder's layout and its own loader
