@@ -9,8 +9,9 @@ routes that need no pass of the model: `/health`, `/v1/models`, `/tokenize`,
 request one refuses the other has to refuse. Then both answer the same greedy
 completions and chats with `logprobs`, `logit_bias` and the penalties: the
 same tokens, each probability within NEAR (the two round their products
-differently), and a streamed answer has to be the whole one. Takes about a
-minute with a 0.5B model. Exits 1 on a difference.
+differently), and a streamed answer has to be the whole one. Last, six
+requests at once have to get the answers they got alone. Takes about a minute
+with a 0.5B model. Exits 1 on a difference.
 """
 import http.client
 import json
@@ -18,6 +19,7 @@ import random
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 TEXTS = ["Hello é <|im_end|>", "", " ", "  two  spaces\n\n", "🎉🫠 a\u200db", "<s>[INST]x</s>", "naïve 1234 fn main()\n    print(1)",
          "<|im_start|>user\nhi<|im_end|>", "日本語 и русский", "a" * 300]
@@ -28,6 +30,15 @@ CHATS = [
      "tools": [{"type": "function", "function": {"name": "get_weather", "description": "The weather.",
                 "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]},
 ]
+
+
+def unnamed(answer):
+    """An answer's choices without its calls' ids, which are new each time."""
+    choices = json.loads(json.dumps(answer.get("choices")))
+    for c in choices or []:
+        for t in (c.get("message") or {}).get("tool_calls") or []:
+            t.pop("id", None)
+    return choices
 
 
 def call(port, method, path, body=None):
@@ -233,10 +244,20 @@ def main():
             if not same_shape(x, y, body):
                 bad += 1
                 print(f"POST {path} {json.dumps(body)[:300]}\n  ours   {shaped(x)}\n  theirs {shaped(y)}")
+        # The same requests, six at once: the answers they have alone.
+        asked = list(generations()) + list(shapes())
+        alone = [call(at, "POST", path, body) for path, body in asked]
+        with ThreadPoolExecutor(6) as pool:
+            together = list(pool.map(lambda q: call(at, "POST", *q), asked))
+        for (path, body), x, y in zip(asked, alone, together):
+            n += 1
+            if x[0] != 200 or unnamed(x[1]) != unnamed(y[1]):
+                bad += 1
+                print(f"POST {path} {json.dumps(body)[:300]}: not the same with others at once\n  alone    {str(x)[:400]}\n  together {str(y)[:400]}")
     finally:
         a.kill()
         b.kill()
-    print(f"apicheck: {n - bad} of {n} answers as llama.cpp's")
+    print(f"apicheck: {n - bad} of {n} answers as they should be")
     sys.exit(bad > 0)
 
 
