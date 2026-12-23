@@ -284,6 +284,9 @@ takes only such a cache) and refused, before anything goes to the device, below 
 context the model was trained for when its file gives one (config.json
 `max_position_embeddings`, GGUF `{arch}.context_length`). The load line names the size. AIL's
 batched pass takes any position up to the cache's quickly (kksimp/ail#2468).
+With `--gpu-token q35` and neither the flag nor the variable, the cache grows by 4096 positions at a time when a prompt
+and its `-n` need more, up to the trained context and an eighth of the machine's memory; what it holds stays, and a
+line names the new size. A 4B model's takes 32 KiB a position.
 
 The device memory grows with N. The cache is N x layers x 2 x n_kv x hd x 2 bytes (keys and
 values as halves). The `std` forms' batched pass (`Prefiller`) adds an attention scratch of
