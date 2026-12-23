@@ -314,6 +314,11 @@ fn iq_q6_range(d bytes, t TensorInfo, s0 int, s1 int) List[u8]
     bs := gguf_nbytes(t.dtype, 256)
     mut out := List[u8]()
     out.reserve(210 * (s1 - s0))
+    if t.dtype == "IQ3_S" or t.dtype == "IQ3_XXS"
+        mut w := [0.to_u64() for _ in 0..32]
+        for sb in s0..s1
+            iq3_push_q6(mut out, mut w, d, t.dtype == "IQ3_S", t.off + sb * bs)
+        return out
     mut sc := List[int]()
     mut q := List[int]()
     sc.reserve(16)
@@ -325,6 +330,70 @@ fn iq_q6_range(d bytes, t TensorInfo, s0 int, s1 int) List[u8]
         iq_q6_into(mut sc, mut q, d, t.dtype, b)
         push_q6_k(mut out, iq_q6_d(d, t, b), sc, q)
     out
+
+## `IQ3S_IGRID` (512 entries) as bytes ready to pack: entry `16 * g + sg` holds grid entry `g`'s
+## four values with sign bits `sg`, each plus 32 (Q6_K's 6-bit form), low byte first.
+IQ3S_Q6 := [iq3_q6_word(IQ3S_IGRID, 1, e) for e in 0..8192]
+
+## The same of `IQ3XXS_IGRID` (256 entries), halved.
+IQ3XXS_Q6 := [iq3_q6_word(IQ3XXS_IGRID, 2, e) for e in 0..4096]
+
+fn iq3_q6_word(grid List[int], half int, e int) u64
+    mut w := 0
+    for j in 0..4
+        v := grid[4 * (e >> 4) + j] / half
+        w = w | ((32 + (if ((e >> j) & 1) == 1 then -v else v)) << (8 * j))
+    w.to_u64()
+
+## IQ3_S (`is_s`) or IQ3_XXS super-block `b` as a Q6_K super-block pushed to `out`: `iq_q6_into` and
+## `push_q6_k` eight values at a time. `w` is the caller's 32 words of scratch, eight values each.
+fn iq3_push_q6(mut out List[u8], mut w List[u64], d bytes, is_s bool, b int)
+    mut dq := d.f16_le(b)
+    mut sc0 := 0
+    mut sc1 := 0
+    if is_s
+        for ib in 0..8
+            s := 2 * ((d.u8(b + 106 + ib / 2) >> (4 * (ib % 2))) & 15) + 1
+            if ib < 4
+                sc0 = sc0 | ((s * 257) << (16 * ib))
+            else
+                sc1 = sc1 | ((s * 257) << (16 * (ib - 4)))
+            qh := d.u8(b + 66 + ib)
+            for l in 0..4
+                sg := d.u8(b + 74 + 4 * ib + l)
+                g := d.u16_le(b + 2 + 8 * ib + 2 * l)
+                g0 := (g & 255) | ((qh << (8 - 2 * l)) & 256)
+                g1 := (g >> 8) | ((qh << (7 - 2 * l)) & 256)
+                w[4 * ib + l] = IQ3S_Q6[16 * g0 + (sg & 15)] | (IQ3S_Q6[16 * g1 + (sg >> 4)] << 32)
+    else
+        dq = dq / 2.0
+        for ib in 0..8
+            a := d.u32_le(b + 66 + 4 * ib)
+            s := 2 * (a >> 28) + 1
+            if ib < 4
+                sc0 = sc0 | ((s * 257) << (16 * ib))
+            else
+                sc1 = sc1 | ((s * 257) << (16 * (ib - 4)))
+            for l in 0..4
+                sg := ksign((a >> (7 * l)) & 127)
+                g := d.u16_le(b + 2 + 8 * ib + 2 * l)
+                w[4 * ib + l] = IQ3XXS_Q6[16 * (g & 255) + (sg & 15)] | (IQ3XXS_Q6[16 * (g >> 8) + (sg >> 4)] << 32)
+    for n in 0..2
+        for i in 0..8
+            k := 16 * n + i
+            out.push_u64_le((w[k] & Q6_LOW) | ((w[k + 8] & Q6_LOW) << 4))
+    for n in 0..2
+        for i in 0..4
+            k := 16 * n + i
+            out.push_u64_le(((w[k] >> 4) & Q6_HIGH) | (((w[k + 4] >> 4) & Q6_HIGH) << 2) | (((w[k + 8] >> 4) & Q6_HIGH) << 4) | (((w[k + 12] >> 4) & Q6_HIGH) << 6))
+    out.push_u64_le(sc0.to_u64())
+    out.push_u64_le(sc1.to_u64())
+    out.push_f16_le(dq)
+
+## The low four bits, and the low two, of each byte of a word.
+Q6_LOW := 0x0F0F0F0F0F0F0F0F.to_u64()
+
+Q6_HIGH := 0x0303030303030303.to_u64()
 
 ## The 16 scales and 256 values of IQ super-block `b` as Q6_K's (`IQ_AS_Q6`).
 fn iq_q6_parts(d bytes, dtype str, b int)(List[int], List[int])
@@ -458,6 +527,25 @@ IQ_TEST_BLOCKS := [
         assert(q6.len() == 210)
         got := q6_row(q6, test_glin(0, 1, 256, FMT_Q6_K, 0, 0), f16_table(), 0)
         assert(got == iq_row(b, fmts[i], 0, 256))
+
+@test fn iq3_words_pack_as_the_values_do()
+    # Every grid index, sign and scale of IQ3_S and IQ3_XXS, from a fixed byte sequence.
+    for t in [("IQ3_S", 110), ("IQ3_XXS", 98)]
+        dtype, bs := t
+        mut raw := List[u8]()
+        mut x := 12345
+        for _ in 0..64
+            raw.push_f16_le(0.75)
+            for _ in 2..bs
+                x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+                raw.push(((x >> 16) & 255).to_u8())
+        b := bytes.from_list(raw)
+        ti := TensorInfo(dtype: dtype, shape: [1, 64 * 256], off: 0, nbytes: b.len())
+        mut want := List[u8]()
+        for sb in 0..64
+            sc, q := iq_q6_parts(b, dtype, sb * bs)
+            push_q6_k(mut want, iq_q6_d(b, ti, sb * bs), sc, q)
+        assert(iq_q6_range(b, ti, 0, 64) == want)
 
 @test fn iq_dot_is_the_row_dotted()
     x := [((j * 37) % 11 - 5).to_float() / 4.0 for j in 0..256]
