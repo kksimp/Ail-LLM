@@ -1423,7 +1423,8 @@ PTQ1_0 matrices (28 bytes for 128 weights, a scale each) are rewritten as Q4_0, 
 (`ptq1_as_q4_0`), 72 bytes for the 28.
 
 The 1- and 2-bit types Q1_0 (18 bytes for 128 weights) and Q2_0 (18 bytes for 64) become Q4_0 the
-same way (`bits_q4_0`), 72 bytes for the 18 and 36 for the 18. NVFP4 matrices (36 bytes for 64
+same way (`bits_q4_0`), 72 bytes for the 18 and 36 for the 18, and so does PQ2_0 (34 bytes for 128,
+72 as Q4_0), which only PrismML's fork of llama.cpp has (its Ternary Bonsai files). NVFP4 matrices (36 bytes for 64
 weights) become Q6_K, 210 bytes for the 144 of 256 weights, value for value, and F8_E4M3 ones
 F16 (`src/llm/smallfp.ail`). The `.scale` tensor beside either (one number, one an expert or one a
 row) is multiplied into each block's scale (or F8_E4M3's weights) as they are rewritten, rounded to
@@ -3241,6 +3242,7 @@ src/llm/limite.ail     Limite: value embeddings, exclusive self attention, MUDD 
 src/llm/quark.ail      Quark: value residuals, short convolutions beside the window attention (`quark`)
 src/llm/folded.ail     Hadamard-folded weights (`prism.hadamard.*`): the inputs' turn before each product
 src/llm/trellis.ail    the trellis formats of Gyro files (TQ2_T, TQK6 to TQP7), their codebook in `trellis_table.ail`
+src/llm/trellis_k.ail  their products for `--act 8`
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)

@@ -483,9 +483,10 @@ The trellis formats of agentionai's Gyro files (TQ2_T, TQK6, TQK7, TQP5, TQP6 an
 144 to 149, 1.6 to 3.6 bits a weight) are read too (`src/llm/trellis.ail`). llama.cpp itself does not
 have them: the layouts and the codebook (`src/llm/trellis_table.ail`, written by
 `tools/gen_trellis.py`) are those of its fork at https://gitlab.com/agentionai-group/llama.cpp (MIT,
-Copyright (c) 2023-2026 The ggml authors), and the tests hold the fork's own test vectors. Products are
-dequantized rows. Files made for states of another width than 15 bits (`agention.trellis.state_bits`,
-or none named) are refused, as the fork refuses them. In Gyro files the experts alone have these types,
+Copyright (c) 2023-2026 The ggml authors), and the tests hold the fork's own test vectors. The exact
+mode's products are dequantized rows; `--act 8` has its own (`src/llm/trellis_k.ail`): the weights as
+16-bit numbers, as in the fork's CPU product, and a row read once for all the tokens of a run. Files made
+for states of another width than 15 bits (`agention.trellis.state_bits`, or none named) are refused, as the fork refuses them. In Gyro files the experts alone have these types,
 and are folded.
 
 Files with Hadamard-folded weights (`prism.hadamard.*`, `src/llm/folded.ail`; usually PTQ1_0 or
@@ -499,8 +500,9 @@ folded at load, in `F32`, so one turned input serves the layer. In a file that f
 experts, only their inputs are turned and the rest of the file stays as it is. A draft block
 (`--helper mtp`) that is not folded takes its inputs plain.
 
-Tensor types past llama.cpp's own (142 and 144 to 149 are in popular Bonsai and Gyro files) belong
-to forks and are refused by number.
+PQ2_0 (GGUF type 142), in the Ternary Bonsai files made for PrismML's fork of llama.cpp
+(https://github.com/PrismML-Eng/llama.cpp, MIT), is read as well: Q2_0's 2-bit weights with one scale
+for 128 of them. Other tensor types past llama.cpp's own belong to forks and are refused by number.
 
 ## Runs (159)
 
