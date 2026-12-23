@@ -7,7 +7,7 @@ STR, ARR = 8, 9
 FMT = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "B", 10: "Q", 11: "q", 12: "d"}
 # Bytes a block and values a block, by GGUF type number.
 BLOCK = {0: (4, 1), 1: (2, 1), 2: (18, 32), 3: (20, 32), 8: (34, 32), 12: (144, 256), 14: (210, 256), 30: (2, 1),
-         100: (18, 32), 101: (17, 32), 103: (33, 32),
+         142: (34, 128), 143: (28, 128), 100: (18, 32), 101: (17, 32), 103: (33, 32),
          114: (1312, 2048), 116: (800, 2048), 117: (1056, 2048), 129: (3104, 8192), 130: (4128, 8192), 131: (3392, 4096), 155: (1312, 4096)}
 
 
@@ -176,6 +176,8 @@ def weights(rng, ty, dims):
             b[at:at + 2 * k] = struct.pack("<e", 0.002) * k
             return bytes(b)
         return b"".join(tile() for _ in range(n // block))
+    if ty in (142, 143):
+        return b"".join(rng.randbytes(per - 2) + struct.pack("<e", 0.01) for _ in range(n // block))
     if ty >= 100:
         # ROCmFP: the codes, then the scale bytes (rocmfp.ail).
         tail = {100: 2, 101: 1, 103: 1}[ty]
@@ -188,20 +190,23 @@ def weights(rng, ty, dims):
     return b"".join(rng.randbytes(per - len(tail)) + tail if ty == 14 else tail + rng.randbytes(per - 4) for _ in range(n // block))
 
 
-def small(arch="qwen2", ty=0, spm=False, moe=False, seed=1):
+def small(arch="qwen2", ty=0, spm=False, moe=False, seed=1, pooling=0):
     """A File of architecture `arch` with random weights of GGUF type `ty`: 2 layers,
-    64 wide (256 for the types of 256 values a block)."""
+    64 wide (256 for the types of 256 values a block). `pooling`: an embedding model (3: a text's last token)
+    or a reranker (4)."""
     rng = random.Random(seed)
-    dim = 512 if ty in (129, 130) else 256 if ty in (12, 14, 100, *ATX) else 64
+    dim = 512 if ty in (129, 130) else 256 if ty in (12, 14, 100, 142, 143, *ATX) else 64
     heads, kv = 4, 2
     hd, ffn = dim // heads, dim * 2
-    m = [["general.architecture", STR, arch], ["general.name", STR, "small"], ["general.alignment", 4, 32]]
+    m = [["general.architecture", STR, arch], ["general.name", STR, "small-embed" if pooling else "small"], ["general.alignment", 4, 32]]
     num = {"block_count": 2, "context_length": 512, "embedding_length": dim, "feed_forward_length": ffn,
            "attention.head_count": heads, "attention.head_count_kv": kv}
     if moe:
         num.update({"expert_count": 4, "expert_used_count": 2, "expert_feed_forward_length": dim})
     m += [[f"{arch}.{k}", 4, v] for k, v in num.items()]
     m += [[f"{arch}.attention.layer_norm_rms_epsilon", 6, 1e-6], [f"{arch}.rope.freq_base", 6, 10000.0]]
+    if pooling:
+        m += [[f"{arch}.pooling_type", 4, pooling]]
     if spm:
         toks, types, scores = spm_vocab()
         m += [["tokenizer.ggml.model", STR, "llama"], ["tokenizer.ggml.scores", ARR, [6, scores]]]
@@ -223,6 +228,8 @@ def small(arch="qwen2", ty=0, spm=False, moe=False, seed=1):
     t("token_embd.weight", dim, len(toks), ty=tab)
     t("output_norm.weight", dim, ty=0)
     t("output.weight", dim, len(toks), ty=tab)
+    if pooling == 4:
+        t("cls.output.weight", dim, 2, ty=0)
     for i in range(2):
         p = f"blk.{i}"
         t(f"{p}.attn_norm.weight", dim, ty=0)

@@ -361,6 +361,55 @@ def bases():
     ]
 
 
+EMBED, RERANK = "/v1/embeddings", "/v1/rerank"
+
+
+def embed_bases():
+    return [
+        (EMBED, {"input": "hello the end", "encoding_format": "float", "model": "m"}),
+        (EMBED, {"input": ["hello", "the end"], "encoding_format": "base64"}),
+        (EMBED, {"input": [5, 6, 7]}),
+        ("/embedding", {"content": ["hello", [5, "the", 6]], "embd_normalize": 2}),
+        ("/tokenize", {"content": "hello", "add_special": True, "with_pieces": True}),
+    ]
+
+
+def rerank_bases():
+    return [
+        (RERANK, {"query": "hello", "documents": ["the end", {"text": "an"}, {"text": ["a", "b"]}], "top_n": 2, "model": "m"}),
+        (RERANK, {"query": {"text": "hello"}, "texts": ["the", "end"], "return_text": True}),
+    ]
+
+
+def embed_cases():
+    """(name, path, body): what an embedding model's server has to stand."""
+    out = []
+    for v in VALUES:
+        out += [("input", EMBED, {"input": v}), ("input in a list", EMBED, {"input": [v]}), ("input beside a text", EMBED, {"input": ["a", v]}),
+                ("content", "/embedding", {"content": v}), ("embd_normalize", "/embedding", {"content": "a b", "embd_normalize": v}),
+                ("encoding_format", EMBED, {"input": "a", "encoding_format": v})]
+    return out + [
+        ("2 million texts", EMBED, {"input": ["a"] * 2000000}),
+        ("a text of 8 MB", EMBED, {"input": "a " * 4000000}),
+        ("3 million ids", EMBED, {"input": [5] * 3000000}),
+        ("20,000 long texts", EMBED, {"input": ["the end " * 50] * 20000}),
+        ("nested lists", EMBED, b'{"input": ' + b"[" * 100000 + b"]" * 100000 + b"}"),
+    ]
+
+
+def rerank_cases():
+    out = []
+    for v in VALUES:
+        out += [("query", RERANK, {"query": v, "documents": ["a"]}), ("documents", RERANK, {"query": "a", "documents": v}),
+                ("a document", RERANK, {"query": "a", "documents": [v, "b"]}), ("top_n", RERANK, {"query": "a", "documents": ["a", "b"], "top_n": v}),
+                ("return_text", RERANK, {"query": "a", "texts": ["a", "b"], "return_text": v}), ("a document's text", RERANK, {"query": "a", "documents": [{"text": v}]})]
+    return out + [
+        ("2 million documents", RERANK, {"query": "a", "documents": ["a"] * 2000000}),
+        ("a long query, a million documents", RERANK, {"query": "the end " * 100, "documents": ["a"] * 1000000}),
+        ("a query of 8 MB", RERANK, {"query": "a " * 4000000, "documents": ["a"] * 1000}),
+    ]
+
+
 def places(v, at=()):
     out = [at]
     if isinstance(v, dict):
@@ -372,10 +421,10 @@ def places(v, at=()):
     return out
 
 
-def damaged(seed, i):
+def damaged(seed, i, bases):
     """(path, bytes) of random request `i`."""
     r = random.Random(f"{seed}/{i}")
-    path, body = copy.deepcopy(r.choice(bases()))
+    path, body = copy.deepcopy(r.choice(bases))
     body["stream"] = r.random() < 0.3
     for _ in range(r.choice([1, 1, 2, 3])):
         at = r.choice(places(body)[1:] or [()])
@@ -404,14 +453,15 @@ def damaged(seed, i):
 
 
 class Run:
-    def __init__(self, server, out):
+    def __init__(self, server, out, ask=(TEXT, PLAIN)):
         self.s = server
+        self.ask = ask
         self.out = out
         self.found = 0
         self.plain = self.answer()
 
     def answer(self):
-        status, body = self.s.send(request("POST", TEXT, PLAIN))
+        status, body = self.s.send(request("POST", *self.ask))
         try:
             return status, json.loads(body)["choices"][0]["text"]
         except (ValueError, KeyError, IndexError, TypeError):
@@ -531,12 +581,12 @@ class Run:
         """Hundreds of requests at once: each gets the answer it gets alone."""
         for n, limit in ((64, 60), (400, 120)):
             got = []
-            raw = request("POST", TEXT, PLAIN)
+            raw = request("POST", *self.ask)
 
             def go():
                 try:
                     status, body = self.s.send(raw, limit)
-                    got.append((status, json.loads(body)["choices"][0]["text"]) if status == 200 else (status, ""))
+                    got.append((status, json.loads(body)["choices"][0]["text"] if self.ask[0] == TEXT else body[:300]))
                 except (OSError, ValueError) as e:
                     got.append((type(e).__name__, ""))
             t = time.time()
@@ -550,6 +600,40 @@ class Run:
             if bad:
                 self.finding(f"{n} requests at once", f"{len(bad)} answers differ, first {bad[0]!r}", raw)
             self.check(f"{n} requests at once", raw)
+
+
+def encoders(o, tmp):
+    """The same for the servers of an embedding model and of a reranker: (cases, findings)."""
+    n = found = 0
+    for name, pooling, ask, cases, some in (("embed", 3, embed_bases()[1], embed_cases(), embed_bases()), ("rerank", 4, rerank_bases()[0], rerank_cases(), rerank_bases())):
+        print(name, flush=True)
+        model = os.path.join(tmp, f"{name}.gguf")
+        with open(model, "wb") as f:
+            f.write(gf.small("qwen3", 8, pooling=pooling).to_bytes())
+        out = os.path.join(o.out, name)
+        os.makedirs(out, exist_ok=True)
+        s = Server(os.path.abspath(o.bin), model, os.path.join(out, "server.log"))
+        s.start()
+        try:
+            r = Run(s, out, ask)
+            if r.plain[0] != 200:
+                r.finding(name, f"a plain request gives {r.plain!r}", b"")
+            for what, path, body in cases:
+                if o.case in what:
+                    r.one(what, request("POST", path, body))
+                    n += 1
+            r.same("the cases")
+            for i in range(o.first, o.first + o.runs // 4):
+                path, raw = damaged(o.seed, i, some)
+                r.one(f"random {name} {o.seed}/{i}", request("POST", path, raw))
+                n += 1
+            r.same("random")
+            r.many()
+            n += 1
+        finally:
+            s.stop()
+        found += r.found
+    return n, found
 
 
 def main():
@@ -570,6 +654,10 @@ def main():
             model = os.path.join(tmp, "tiny.gguf")
             with open(model, "wb") as f:
                 f.write(gf.small("qwen2").to_bytes())
+        if o.only == "embed":
+            n, found = encoders(o, tmp)
+            print(f"{n} cases, {found} findings")
+            sys.exit(1 if found else 0)
         s = Server(os.path.abspath(o.bin), model, os.path.join(o.out, "server.log"))
         s.start()
         try:
@@ -589,7 +677,7 @@ def main():
                             n += 1
                 elif part == "random":
                     for i in range(o.first, o.first + o.runs):
-                        path, raw = damaged(o.seed, i)
+                        path, raw = damaged(o.seed, i, bases())
                         r.one(f"random {o.seed}/{i}", request("POST", path, raw))
                         n += 1
                 elif part == "slow":
@@ -601,8 +689,12 @@ def main():
                 r.same(part)
         finally:
             s.stop()
-    print(f"{n} cases, {r.found} findings")
-    sys.exit(1 if r.found else 0)
+        found = r.found
+        if not o.only and not o.model:
+            k, more = encoders(o, tmp)
+            n, found = n + k, found + more
+    print(f"{n} cases, {found} findings")
+    sys.exit(1 if found else 0)
 
 
 if __name__ == "__main__":

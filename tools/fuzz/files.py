@@ -62,7 +62,7 @@ TEMPLATES = [
 ]
 
 # The architectures `embed` runs (src/llm/enc.ail).
-ENCODERS = [b"bert", b"t5encoder", b"gemma-embedding"]
+ENCODERS = [b"bert", b"t5encoder", b"gemma-embedding", b"small-embed"]
 
 
 def pick_value(rng, old):
@@ -484,7 +484,8 @@ def one(a, bases, i, work):
             f.write(b)
     cmd = commands(rng, model, words)
     if kind != "dir" and any(e in bases[name][:400] for e in ENCODERS):
-        cmd = ["embed", model, "hello the end", *rng.choice([[], ["--pooling", "cls"], ["--raw"], ["--exact"]])]
+        cmd = rng.choice([["embed", model, "hello the end", *rng.choice([[], ["--pooling", "cls"], ["--raw"], ["--exact"]])],
+                          ["rerank", model, "the end", "hello the end\nan", *rng.choice([[], ["--exact"]])]])
     why, text = run([a.bin, *cmd], work)
     return (site(why, text) if why else ""), "; ".join(did), cmd, text
 
@@ -540,7 +541,9 @@ def main():
         bases = {"qwen2-f32": gf.small(), "qwen2-q4_0": gf.small(ty=2), "qwen2-q8_0": gf.small(ty=8), "llama-spm": gf.small("llama", 8, spm=True),
                  "moe-q4_0": gf.small("qwen3moe", 2, moe=True), "qwen2-q4_k": gf.small(ty=12), "qwen2-rocm4": gf.small(ty=101), "qwen2-rocm4_2": gf.small(ty=100),
                  "qwen2-rocm8": gf.small(ty=103),
-                 "moe-atx4": gf.small("qwen3moe", 117, moe=True), "qwen3-atx6": gf.small("qwen3", 131), "qwen3-atx2h": gf.small("qwen3", 155)}
+                 "moe-atx4": gf.small("qwen3moe", 117, moe=True), "qwen3-atx6": gf.small("qwen3", 131), "qwen3-atx2h": gf.small("qwen3", 155),
+                 "rank-q8_0": gf.small("qwen3", 8, pooling=4), "embed-f16": gf.small("qwen3", 1, pooling=3),
+                 "qwen2-ptq1": gf.small(ty=143), "qwen2-pq2": gf.small(ty=142)}
         bases = {k: v.to_bytes() for k, v in bases.items()}
         for f in a.base:
             with open(f, "rb") as h:
