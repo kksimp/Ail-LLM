@@ -16,6 +16,7 @@
 #   ./run.sh trace MODEL_DIR               keystroke trace: prefix reuse against fresh runs
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   ./run.sh prefixcheck [MODEL...]          prefix files (recurrent states too) against fresh runs
+#   ./run.sh servecheck MODEL [FLAGS...]    serve under load: several clients against one-shot runs, memory mappings
 #   ./run.sh parcheck                      fails when AIL runs a `par for` of src on one thread (conc.par.13)
 #   ./run.sh q6check MODEL.gguf [-n N]     --act 8 --q6 fast against --act 8: greedy tokens, first difference
 #   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
@@ -231,6 +232,11 @@ case "$cmd" in
             exit 1
         fi
         echo "parcheck: every par loop runs on the pool"
+        ;;
+    servecheck)
+        build
+        shift
+        exec python3 tools/servecheck.py "$exe" "$@"
         ;;
     prefixcheck)
         build

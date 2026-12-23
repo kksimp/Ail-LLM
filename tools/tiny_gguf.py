@@ -209,6 +209,8 @@ def main():
     seed = int(sys.argv[sys.argv.index("--seed") + 1]) if "--seed" in sys.argv else 1
     if arch in ("inkling2", "inkling2_loop"):
         return inkling(arch, out, vocab_from, seed)
+    if arch == "nemochonk":
+        return nemochonk(out, vocab_from, seed, "logit" if "--logit-bias" in sys.argv else "score")
     s = dict(BASE)
     s.update(SPECS[arch])
     # --size KEY=N,...: sizes of BASE in place of the tiny ones (dim, heads, kv, hd, layers, ffn,
@@ -615,6 +617,113 @@ def inkling(arch, out, vocab_from, seed):
                 t(f"{p}.loop_{c}_ctrl_down.weight", 8, 2 * dim)
                 t(f"{p}.loop_{c}_ctrl_gain.weight", dim, 8)
                 t(f"{p}.loop_{c}_ctrl_forget.weight", dim, 8)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def nemochonk(out, vocab_from, seed, bias):
+    """NemoChonk: 64 wide, recurrent layers of 2 heads and, second and last, attention layers of 4
+    query heads and an indexer that picks 8 positions; a dense MLP, none, then 8 experts of 32 (3
+    used) in a latent width of 32."""
+    rng = np.random.default_rng(seed)
+    src = gguf.GGUFReader(vocab_from)
+    vocab = len(src.fields["tokenizer.ggml.tokens"].data)
+    arch = "nemochonk"
+    dim, nh, hd, nl, ih, idim, h, d, v, r, ne, fe, lat = 64, 4, 16, 5, 2, 32, 2, 128, 64, 3, 8, 32, 32
+    att = [i in (1, 4) for i in range(nl)]
+    ffn = [96, 0, 0, 0, 0]
+    exps = [0, 0, fe, fe, fe]
+    w = gguf.GGUFWriter(out, arch)
+    k = lambda name, x: w.add_key_value(f"{arch}.{name}", x, kind(x))
+    arr = lambda name, x: w.add_key_value(f"{arch}.{name}", x, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.UINT32)
+    for name, x in [("context_length", 4096), ("embedding_length", dim), ("block_count", nl),
+                    ("attention.head_count", nh), ("attention.key_length", hd), ("attention.value_length", hd),
+                    ("attention.layer_norm_rms_epsilon", 1e-6), ("attention.layer_norm_epsilon", 1e-5),
+                    ("attention.indexer.head_count", ih), ("attention.indexer.key_length", idim),
+                    ("attention.indexer.top_k", 8), ("ssm.conv_kernel", 4), ("ssm.inner_size", v * h),
+                    ("ssm.state_size", d), ("ssm.time_step_rank", h), ("ssm.group_count", h),
+                    ("ssm.decay_min", -0.4), ("hyper_connection.count", 3), ("moe_latent_size", lat),
+                    ("expert_count", ne), ("expert_used_count", 3), ("expert_shared_count", 1),
+                    ("expert_weights_scale", 1.5), ("expert_weights_norm", True), ("expert_gating_func", 2),
+                    ("router_bias_space", bias)]:
+        k(name, x)
+    arr("attention.head_count_kv", [int(a) for a in att])
+    arr("feed_forward_length", ffn)
+    arr("expert_feed_forward_length", exps)
+    for name, f in src.fields.items():
+        if name.startswith("tokenizer."):
+            x = f.contents()
+            if f.types[0] == gguf.GGUFValueType.ARRAY:
+                w.add_key_value(name, x, gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
+            else:
+                w.add_key_value(name, x, f.types[0])
+
+    def t(name, *shape, sd=None, one=False):
+        if one:
+            a = 1.0 + 0.1 * rng.standard_normal(shape)
+        else:
+            a = rng.standard_normal(shape) * (sd if sd is not None else 1.0 / np.sqrt(shape[-1]))
+        w.add_tensor(name, a.astype(np.float32))
+
+    def hc(p, name):
+        t(f"{p}.hc_{name}_read.weight", 3, sd=0.6)
+        t(f"{p}.hc_{name}_write.weight", 3, sd=0.6)
+        w.add_tensor(f"{p}.hc_{name}_mix.weight", (np.eye(3) + 0.1 * rng.standard_normal((3, 3))).astype(np.float32))
+
+    t("token_embd.weight", vocab, dim, sd=1.0)
+    t("output.weight", vocab, dim, sd=0.6)
+    t("output_norm.weight", dim, one=True)
+    t("hc_head_read.weight", 3, one=True)
+    for i in range(nl):
+        p = f"blk.{i}"
+        t(f"{p}.attn_norm.weight", dim, one=True)
+        hc(p, "attn")
+        if att[i]:
+            t(f"{p}.attn_q.weight", nh * hd, dim)
+            t(f"{p}.attn_k.weight", hd, dim)
+            t(f"{p}.attn_v.weight", hd, dim)
+            t(f"{p}.attn_output.weight", dim, nh * hd)
+            t(f"{p}.indexer.q_norm.weight", dim, one=True)
+            t(f"{p}.indexer.q_norm.bias", dim, sd=0.1)
+            t(f"{p}.indexer.k_norm.weight", idim, one=True)
+            t(f"{p}.indexer.k_norm.bias", idim, sd=0.1)
+            t(f"{p}.indexer.attn_q_b.weight", idim * ih, dim)
+            t(f"{p}.indexer.attn_k.weight", idim, dim)
+            t(f"{p}.indexer.proj.weight", ih, dim)
+        else:
+            t(f"{p}.attn_q.weight", d * h, dim)
+            t(f"{p}.attn_k.weight", d * h * r, dim)
+            t(f"{p}.attn_v.weight", v * h * r, dim)
+            t(f"{p}.attn_output.weight", dim, v * h)
+            t(f"{p}.attn_gate.weight", v * h, dim)
+            t(f"{p}.ssm_conv1d.weight", h * (d + r * (d + v)), 4, sd=0.5)
+            t(f"{p}.ssm_alpha.weight", h, dim)
+            t(f"{p}.ssm_beta.weight", h * r, dim)
+            w.add_tensor(f"{p}.ssm_a.weight", -np.abs(0.3 * rng.standard_normal(h)).astype(np.float32))
+            t(f"{p}.ssm_dt.bias", h, sd=0.3)
+            t(f"{p}.ssm_norm.weight", v * h, one=True)
+        if not ffn[i] and not exps[i]:
+            continue
+        t(f"{p}.ffn_norm.weight", dim, one=True)
+        hc(p, "ffn")
+        if ffn[i]:
+            t(f"{p}.ffn_up.weight", ffn[i], dim, sd=0.3)
+            t(f"{p}.ffn_down.weight", dim, ffn[i])
+            continue
+        t(f"{p}.hc_moe_read.weight", 3, sd=0.6)
+        t(f"{p}.ffn_pre_exp_norm.weight", dim, one=True)
+        # A router of moderate weights: sigmoids away from 1, so that the picks are not near ties.
+        t(f"{p}.ffn_gate_inp.weight", ne, dim, sd=0.2)
+        t(f"{p}.exp_probs_b.bias", ne, sd=0.1)
+        t(f"{p}.ffn_latent_down.weight", lat, dim)
+        t(f"{p}.ffn_latent_up.weight", dim, lat)
+        t(f"{p}.ffn_routed_norm.weight", lat, one=True)
+        t(f"{p}.ffn_up_exps.weight", ne, fe, lat, sd=0.5)
+        t(f"{p}.ffn_down_exps.weight", ne, lat, fe)
+        t(f"{p}.ffn_up_shexp.weight", fe, dim, sd=0.3)
+        t(f"{p}.ffn_down_shexp.weight", dim, fe)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
