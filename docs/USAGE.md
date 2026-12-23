@@ -424,6 +424,13 @@ The gated delta net's value heads stay in Hugging Face's order (value head `h` r
 not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
 prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 
+Qwen 3's (`qwen3`) goes the same way. Qwen 2's, Llama's and Mistral's (`qwen2`, `llama`,
+`mistral`) have the plain decoder's layout and its own loader (`load_model`), with Llama 3's
+rotation scaling (`rope_scaling` of type `llama3`). Every other `model_type`, another scaling
+(`linear`, `yarn`), a sliding window or an activation other than `silu` is refused by name when
+the model loads, since its tensors may have the plain decoder's names and need more than it
+does with them; a GGUF file of the model may still run.
+
 **ACE-Step's planner.** `ail-llm ace-lm --models DIR --request JSON` is acestep.cpp's `ace-lm`
 (`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
 metadata the request lacks under the same constraint machine (phase 1), writes the audio
