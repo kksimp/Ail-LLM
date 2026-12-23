@@ -1,0 +1,379 @@
+use std.env
+use std.gpu
+use std.io
+
+## The song planner's steps on Metal (gq3.ail's plan, one or two streams of a token each): products compiled for the model's
+## one format and for the step's tokens, and attention in one walk of the caches. The kernels use SIMD groups of 32 lanes,
+## so software Vulkan cannot run them: `tools/media/g3_gpu_sim.sh` checks their numbers on any host.
+
+## The products of a step, the order of `AIL_LLM_G3_ROWS`: q, k and v; o; gate and up; down; the head.
+G3_ROLES := ["qkv", "o", "gu", "down", "head"]
+
+## The kernels of the steps: `ps` a role and its tokens ("qkv 2"), `nr` the rows a SIMD group makes of each role, `rms` the
+## norm in the precision of the products' inputs, `walk` the attention (none: gq3.ail's).
+pub struct G3Step
+    ps Map[str, gpu.Pipeline]
+    nr List[int]
+    rms gpu.Pipeline
+    walk gpu.Pipeline?
+    wsg int
+
+## `AIL_LLM_G3_ROWS=QKV,O,GU,DOWN,HEAD`: rows a SIMD group, each 1, 2 or 4 (gate and up together: 2 or 4).
+fn g3_step_rows(text str) List[int]
+    mut r := [1, 1, 2, 1, 4]
+    ps := text.split(",")
+    if ps.len() == r.len()
+        for i in 0..r.len()
+            n := ps[i].to_int() else 0
+            if n == 4 or n == 2 or (n == 1 and i != 2)
+                r[i] = n
+    r
+
+## The most a normed activation can be: a row's numbers after the RMS norm are at most sqrt(n) times its largest weight.
+fn g3_norm_top(w List[float]) float
+    mut top := 0.0
+    for v in w
+        top = top.max(v.abs())
+    top * w.len().to_float().sqrt()
+
+## The kernels for a model whose layers and head are all in `fmt` (Q8_0 or Q6_K), `nq` query heads of `hd` numbers a key
+## head; `norms` the layers' and last norm's weights. None where they do not fit or do not compile: gq3.ail's kernels run.
+## `AIL_LLM_G3_MV=0`: gq3.ail's products; `AIL_LLM_G3_HALF=1`: the normed activations in half precision;
+## `AIL_LLM_G3_ATTN=walk|walk8`: 16 or 8 SIMD groups a threadgroup.
+fn g3_step_open(dev gpu.Device, fmt int, nq int, hd int, kv16 bool, norms List[List[float]]) G3Step?
+    if fmt != FMT_Q8_0 and fmt != FMT_Q6_K
+        return none
+    nr := g3_step_rows(env.get("AIL_LLM_G3_ROWS") else "")
+    half := (env.get("AIL_LLM_G3_HALF") else "") == "1" and norms.all(|w| g3_norm_top(w) < 60000.0)
+    r := g3_step_build(dev, fmt, nq, hd, kv16, nr, half) else err
+        io.eprint("[Ace-LM] step kernels not used: {err}")
+        return none
+    r
+
+fn g3_step_build(
+    dev gpu.Device,
+    fmt int,
+    nq int,
+    hd int,
+    kv16 bool,
+    nr List[int],
+    half bool,
+) G3Step ! gpu.GpuError
+    mut ps := Map[str, gpu.Pipeline]()
+    mut libs := Map[str, gpu.Library]()
+    f := if fmt == FMT_Q6_K then 3 else 2
+    for i in 0..G3_ROLES.len()
+        # Down and o read numbers that no norm bounds, so in f32.
+        xt := if half and i != 1 and i != 3 then "half" else "float"
+        for nt in [1, 2]
+            key := "{nr[i]} {nt} {xt}"
+            if not libs.contains(key)
+                libs[key] = dev.library("#define G3M_FMT {f}\n#define G3M_NT {nt}\n#define G3M_NR {nr[i]}\n#define G3M_XT {xt}\n#define G3M_XT4 {xt}4\n{G3_MV_MSL}")?
+            e := if i == 0 then "g3m_qkv" else if i == 2 then "g3m_gu" else "g3m_mv"
+            lib := libs[key]
+            ps["{G3_ROLES[i]} {nt}"] = lib.pipeline(dev, e)?
+    hx := if half then "half" else "float"
+    sw := env.get("AIL_LLM_G3_ATTN") else ""
+    sg := if sw == "walk8" then 8 else 16
+    mut walk := List[gpu.Pipeline]()
+    if (sw == "" or sw == "walk" or sw == "walk8") and nq >= 2 and nq <= 4 and hd % 64 == 0
+        kt := if kv16 then "half" else "float"
+        wl := dev.library("#define G3W_NQ {nq}\n#define G3W_SG {sg}\n#define G3W_HP {hd / 32}\n#define G3W_KT {kt}\n{G3_WALK_MSL}")?
+        walk.push(wl.pipeline(dev, "g3w_attn")?)
+    rl := libs["{nr[0]} 2 {hx}"]
+    G3Step(ps: ps, nr: nr, rms: rl.pipeline(dev, "g3m_rms")?, walk: walk.get(0), wsg: sg)
+
+## The threads of `rows` rows at `per` a SIMD group, four groups a threadgroup.
+fn g3_step_n(rows int, per int) int
+    (rows + 4 * per - 1) / (4 * per) * 128
+
+## `out[t * ostride + r] (+)= w[r0 + r] . x[t]` for the `nt` tokens and `rows` rows (`role` 1 o, 3 down, 4 the head).
+fn G3Step.mv(
+    self,
+    role int,
+    w gpu.Buffer,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    cols int,
+    rbytes int,
+    r0 int,
+    rows int,
+    nt int,
+    add bool,
+) gpu.Job
+    gpu.Job(
+        p: self.ps["{G3_ROLES[role]} {nt}"],
+        bufs: [w, x, out],
+        consts: [cols, rbytes, r0, rows, if add then 1 else 0, rows],
+        n: g3_step_n(rows, self.nr[role]),
+        tg: 128,
+    )
+
+@test fn g3_step_rows_and_threads()
+    assert(g3_step_rows("") == [1, 1, 2, 1, 4])
+    assert(g3_step_rows("2,1,4,2,8") == [2, 1, 4, 2, 4])
+    # gate and up share a SIMD group: never one row
+    assert(g3_step_rows("4,4,1,4,1") == [4, 4, 2, 4, 1])
+    # 65,559 rows, four a SIMD group and 16 a threadgroup of 128
+    assert(g3_step_n(65559, 4) == 4098 * 128)
+    assert(g3_step_n(4, 1) == 128)
+    assert(g3_norm_top([3.0, -4.0, 0.0, 1.0]) == 8.0)
+
+G3_MV_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    // One lane's sums of G3M_NR rows (the pointers rb) by the G3M_NT tokens of x: acc[r * G3M_NT + t]. A lane unpacks each
+    // piece of weights once for all tokens and reads each piece of a token once for all rows; the scales multiply the
+    // pieces' sums. Q8_0: 8 weights a piece; Q6_K: 16, four of each of the scales k of a half block (ggml's layouts).
+    #define G3M_UNROLL _Pragma("clang loop unroll(full)")
+    static inline void g3m_lane(device const uchar *thread *rb, device const G3M_XT *x, int cols, int lane, thread float *acc) \{
+        for (int i = 0; i < G3M_NR * G3M_NT; i++) acc[i] = 0.0f;
+    #if G3M_FMT == 3
+        int ni = cols / 16;
+        for (int i = lane; i < ni; i += 32) \{
+            int b = i / 16;
+            int n = (i / 8) & 1;
+            int l0 = 4 * (i & 7);
+            float4 wv[G3M_NR][4];
+            float ds[G3M_NR][4];
+            G3M_UNROLL for (int r = 0; r < G3M_NR; r++) \{
+                device const uchar *p = rb[r] + b * 210;
+                device const uchar *ql = p + 64 * n + l0;
+                ushort4 lo = ushort4(uchar4(*(device const packed_uchar4 *)ql));
+                ushort4 hi = ushort4(uchar4(*(device const packed_uchar4 *)(ql + 32)));
+                ushort4 h = ushort4(uchar4(*(device const packed_uchar4 *)(p + 128 + 32 * n + l0)));
+                device const char *s = (device const char *)(p + 192 + 8 * n + l0 / 16);
+                float d = float(*(device const half *)(p + 208));
+                G3M_UNROLL for (int k = 0; k < 4; k++) ds[r][k] = d * float(s[2 * k]);
+                wv[r][0] = float4((lo & ushort(15)) | ((h & ushort(3)) << ushort(4))) - 32.0f;
+                wv[r][1] = float4((hi & ushort(15)) | ((h & ushort(12)) << ushort(2))) - 32.0f;
+                wv[r][2] = float4((lo >> ushort(4)) | (h & ushort(48))) - 32.0f;
+                wv[r][3] = float4((hi >> ushort(4)) | ((h & ushort(192)) >> ushort(2))) - 32.0f;
+            }
+            G3M_UNROLL for (int t = 0; t < G3M_NT; t++) \{
+                device const G3M_XT4 *xp = (device const G3M_XT4 *)(x + t * cols + b * 256 + 128 * n + l0);
+                G3M_UNROLL for (int k = 0; k < 4; k++) \{
+                    float4 a = float4(xp[8 * k]);
+                    G3M_UNROLL for (int r = 0; r < G3M_NR; r++) acc[r * G3M_NT + t] = fma(ds[r][k], dot(wv[r][k], a), acc[r * G3M_NT + t]);
+                }
+            }
+        }
+    #else
+        int np = cols / 8;
+        for (int c = lane; c < np; c += 32) \{
+            float4 w0[G3M_NR];
+            float4 w1[G3M_NR];
+            float d[G3M_NR];
+            G3M_UNROLL for (int r = 0; r < G3M_NR; r++) \{
+                device const uchar *p = rb[r] + (c / 4) * 34;
+                device const packed_char4 *q = (device const packed_char4 *)(p + 2 + 8 * (c & 3));
+                d[r] = float(*(device const half *)p);
+                w0[r] = float4(char4(q[0]));
+                w1[r] = float4(char4(q[1]));
+            }
+            G3M_UNROLL for (int t = 0; t < G3M_NT; t++) \{
+                device const G3M_XT4 *xp = (device const G3M_XT4 *)(x + t * cols + 8 * c);
+                float4 a0 = float4(xp[0]);
+                float4 a1 = float4(xp[1]);
+                G3M_UNROLL for (int r = 0; r < G3M_NR; r++) acc[r * G3M_NT + t] = fma(d[r], dot(w0[r], a0) + dot(w1[r], a1), acc[r * G3M_NT + t]);
+            }
+        }
+    #endif
+    }
+
+    // out[t * ostride + r] (+)= row r0 + r . x[t]: four SIMD groups a threadgroup of 128, each G3M_NR rows.
+    kernel void g3m_mv(device const uchar *w [[buffer(0)]], device const G3M_XT *x [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &cols [[buffer(3)]], constant int &rbytes [[buffer(4)]], constant int &r0 [[buffer(5)]],
+        constant int &ostride [[buffer(6)]], constant int &has_res [[buffer(7)]], constant int &rows [[buffer(8)]],
+        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        int row0 = (int(g) * 4 + int(sg)) * G3M_NR;
+        if (row0 >= rows) return;
+        device const uchar *rb[G3M_NR];
+        for (int r = 0; r < G3M_NR; r++) rb[r] = w + long(r0 + min(row0 + r, rows - 1)) * long(rbytes);
+        float acc[G3M_NR * G3M_NT];
+        g3m_lane(rb, x, cols, int(lane), acc);
+        for (int i = 0; i < G3M_NR * G3M_NT; i++) \{
+            float v = simd_sum(acc[i]);
+            int r = row0 + i / G3M_NT;
+            if (lane == 0 && r < rows) \{
+                int o = (i % G3M_NT) * ostride + r;
+                out[o] = (has_res != 0 ? out[o] : 0.0f) + v;
+            }
+        }
+    }
+
+    // q, k and v in one dispatch: rows 0 .. nq of wq, then nk of wk, then nk of wv (nq and nk multiples of G3M_NR).
+    kernel void g3m_qkv(device const uchar *wq [[buffer(0)]], device const uchar *wk [[buffer(1)]], device const uchar *wv [[buffer(2)]],
+        device const G3M_XT *x [[buffer(3)]], device float *oq [[buffer(4)]], device float *ok [[buffer(5)]], device float *ov [[buffer(6)]],
+        constant int &cols [[buffer(7)]], constant int &rbytes [[buffer(8)]], constant int &nq [[buffer(9)]], constant int &nk [[buffer(10)]],
+        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        int rr = (int(g) * 4 + int(sg)) * G3M_NR;
+        if (rr >= nq + 2 * nk) return;
+        int m = rr < nq ? 0 : (rr < nq + nk ? 1 : 2);
+        int row0 = m == 0 ? rr : (m == 1 ? rr - nq : rr - nq - nk);
+        int rows = m == 0 ? nq : nk;
+        device const uchar *w = m == 0 ? wq : (m == 1 ? wk : wv);
+        device float *out = m == 0 ? oq : (m == 1 ? ok : ov);
+        device const uchar *rb[G3M_NR];
+        for (int r = 0; r < G3M_NR; r++) rb[r] = w + long(row0 + r) * long(rbytes);
+        float acc[G3M_NR * G3M_NT];
+        g3m_lane(rb, x, cols, int(lane), acc);
+        for (int i = 0; i < G3M_NR * G3M_NT; i++) \{
+            float v = simd_sum(acc[i]);
+            if (lane == 0) out[(i % G3M_NT) * rows + row0 + i / G3M_NT] = v;
+        }
+    }
+
+    #if G3M_NR % 2 == 0
+    // gate, up and their SwiGLU in one dispatch: a SIMD group makes G3M_NR / 2 rows of each, silu(gate) * up.
+    kernel void g3m_gu(device const uchar *wg [[buffer(0)]], device const uchar *wu [[buffer(1)]], device const G3M_XT *x [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rbytes [[buffer(5)]], constant int &rows [[buffer(6)]],
+        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        const int half_ = G3M_NR / 2;
+        int row0 = (int(g) * 4 + int(sg)) * half_;
+        if (row0 >= rows) return;
+        device const uchar *rb[G3M_NR];
+        for (int r = 0; r < half_; r++) \{
+            long at = long(min(row0 + r, rows - 1)) * long(rbytes);
+            rb[r] = wg + at;
+            rb[half_ + r] = wu + at;
+        }
+        float acc[G3M_NR * G3M_NT];
+        g3m_lane(rb, x, cols, int(lane), acc);
+        for (int i = 0; i < half_ * G3M_NT; i++) \{
+            float a = simd_sum(acc[i]);
+            float b = simd_sum(acc[half_ * G3M_NT + i]);
+            int r = row0 + i / G3M_NT;
+            if (lane == 0 && r < rows) out[(i % G3M_NT) * rows + r] = a / (1.0f + exp(-a)) * b;
+        }
+    }
+    #endif
+
+    // The RMS norm (weights w) of each token of n numbers, a threadgroup of 256 a token, in the products' precision.
+    kernel void g3m_rms(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device G3M_XT *out [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &epsb [[buffer(4)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        x += int(g) * n;
+        out += int(g) * n;
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 256) s = fma(x[i], x[i], s);
+        s = simd_sum(s);
+        if (lane == 0) sh[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int k = 0; k < 8; k++) a += sh[k];
+        float r = rsqrt(a / float(n) + as_type<float>(epsb));
+        for (int i = int(t); i < n; i += 256) out[i] = G3M_XT(x[i] * r * w[i]);
+    }
+"""
+
+G3_WALK_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    // A step's norms, rotation, cache writes and attention (each token its own stream) in one dispatch and one walk of the
+    // caches: a threadgroup of G3W_SG SIMD groups a (token, key head) makes the key head's G3W_NQ query heads. A head has
+    // 32 G3W_HP numbers, G3W_HP a lane (even, so a number and its partner half a head on share a lane). SIMD group sg takes
+    // positions sg, sg + G3W_SG, .., keeps its largest score so far and rescales its sums when that grows, so no score is
+    // stored; the groups' sums then meet in threadgroup memory. The new key and value are read there too, not from the
+    // caches this dispatch writes.
+    typedef vec<float, G3W_NQ> g3w_v;
+    kernel void g3w_attn(device const float *qb [[buffer(0)]], device const float *kb [[buffer(1)]], device const float *vb [[buffer(2)]],
+        device const float *qn [[buffer(3)]], device const float *kn [[buffer(4)]], device const float *rope [[buffer(5)]],
+        device const int *tp [[buffer(6)]], device G3W_KT *kc [[buffer(7)]], device G3W_KT *vc [[buffer(8)]], device float *out [[buffer(9)]],
+        constant int &nkv [[buffer(10)]], constant int &maxn [[buffer(11)]], constant int &scaleb [[buffer(12)]], constant int &epsb [[buffer(13)]],
+        uint gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        const int hd = 32 * G3W_HP;
+        threadgroup float nw[(G3W_NQ + 1) * 32 * G3W_HP];
+        threadgroup g3w_v to[G3W_SG * 32];
+        threadgroup g3w_v tm[G3W_SG];
+        threadgroup g3w_v ts[G3W_SG];
+        int tt = int(gid) / nkv;
+        int kh = int(gid) % nkv;
+        int pos = tp[2 * tt + 1];
+        int w = nkv * hd;
+        long base = long(tp[2 * tt]) * long(maxn) * long(w) + long(kh * hd + int(lane));
+        device const float *vnew = vb + tt * w + kh * hd + int(lane);
+        // SIMD groups 0 .. G3W_NQ - 1 norm and rotate a query head each, the next one the key head.
+        if (int(sg) <= G3W_NQ) \{
+            bool isk = int(sg) == G3W_NQ;
+            device const float *src = isk ? kb + tt * w + kh * hd + int(lane) : qb + (tt * nkv + kh) * G3W_NQ * hd + int(sg) * hd + int(lane);
+            device const float *nm = (isk ? kn : qn) + int(lane);
+            float y[G3W_HP];
+            float s = 0.0f;
+            for (int r = 0; r < G3W_HP; r++) \{
+                y[r] = src[32 * r];
+                s = fma(y[r], y[r], s);
+            }
+            float inv = rsqrt(simd_sum(s) / float(hd) + as_type<float>(epsb));
+            for (int r = 0; r < G3W_HP; r++) y[r] = y[r] * inv * nm[32 * r];
+            device const float *cs = rope + pos * hd + int(lane);
+            device const float *sn = cs + hd / 2;
+            for (int r = 0; r < G3W_HP / 2; r++) \{
+                float c = cs[32 * r];
+                float z = sn[32 * r];
+                float a = y[r];
+                float b = y[r + G3W_HP / 2];
+                y[r] = a * c - b * z;
+                y[r + G3W_HP / 2] = b * c + a * z;
+            }
+            for (int r = 0; r < G3W_HP; r++) nw[int(sg) * hd + 32 * r + int(lane)] = y[r];
+            if (isk) \{
+                for (int r = 0; r < G3W_HP; r++) \{
+                    kc[base + long(pos) * long(w) + 32 * r] = G3W_KT(y[r]);
+                    vc[base + long(pos) * long(w) + 32 * r] = G3W_KT(vnew[32 * r]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float scale = as_type<float>(scaleb);
+        g3w_v qv[G3W_HP];
+        g3w_v o[G3W_HP];
+        for (int r = 0; r < G3W_HP; r++) \{
+            for (int e = 0; e < G3W_NQ; e++) qv[r][e] = nw[e * hd + 32 * r + int(lane)] * scale;
+            o[r] = g3w_v(0.0f);
+        }
+        g3w_v m = g3w_v(-1e30f);
+        g3w_v sum = g3w_v(0.0f);
+        device const G3W_KT *k = kc + base + long(sg) * long(w);
+        device const G3W_KT *v = vc + base + long(sg) * long(w);
+        long hop = long(G3W_SG) * long(w);
+        for (int p = int(sg); p <= pos; p += G3W_SG) \{
+            bool last = p == pos;
+            g3w_v d = g3w_v(0.0f);
+            for (int r = 0; r < G3W_HP; r++) d += qv[r] * (last ? nw[G3W_NQ * hd + 32 * r + int(lane)] : float(k[32 * r]));
+            d = simd_sum(d);
+            g3w_v nm = max(m, d);
+            g3w_v f = exp(m - nm);
+            g3w_v x = exp(d - nm);
+            m = nm;
+            sum = sum * f + x;
+            for (int r = 0; r < G3W_HP; r++) o[r] = o[r] * f + x * (last ? vnew[32 * r] : float(v[32 * r]));
+            k += hop;
+            v += hop;
+        }
+        if (lane == 0) \{ tm[sg] = m; ts[sg] = sum; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        g3w_v top = tm[0];
+        for (int i = 1; i < G3W_SG; i++) top = max(top, tm[i]);
+        g3w_v all = g3w_v(0.0f);
+        for (int i = 0; i < G3W_SG; i++) all += ts[i] * exp(tm[i] - top);
+        g3w_v fac = g3w_v(0.0f);
+        if (int(lane) < G3W_SG) fac = exp(tm[lane] - top) / all;
+        device float *oh = out + (tt * nkv + kh) * G3W_NQ * hd;
+        for (int r = 0; r < G3W_HP; r++) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            to[int(sg) * 32 + int(lane)] = o[r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = int(sg); j < 32; j += G3W_SG) \{
+                g3w_v a = g3w_v(0.0f);
+                if (int(lane) < G3W_SG) a = to[int(lane) * 32 + j] * fac;
+                a = simd_sum(a);
+                if (lane == 0)
+                    for (int e = 0; e < G3W_NQ; e++) oh[e * hd + j + 32 * r] = a[e];
+            }
+        }
+    }
+"""
