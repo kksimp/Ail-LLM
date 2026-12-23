@@ -44,7 +44,7 @@ def checks(acc):
         r, g, w = ace("ace-synth", name, req, list(extra) + VAE, "request0.wav")
         if w is None or r.rc != 0 or not os.path.exists(g):
             made = os.path.exists(g)
-            return acc.report(f"ace-synth {label}", (not made) == (w is None) and (r.rc != 0) == (w is None) and "panic" not in r.err,
+            return acc.report(f"ace-synth {label}", (not made) == (w is None) and (r.rc != 0) == (w is None) and not acc.crashed(r),
                               f"exit {r.rc}, song {'made' if made else 'not made'}, reference {'made one' if w else 'made none'}: {acc.tail(r)}", r.secs, r.mb)
         (x, sr), (y, sy) = acc.read(g), acc.read(w)
         if sr != sy or x.shape != y.shape or not np.isfinite(x).all():
@@ -71,7 +71,7 @@ def checks(acc):
         dump = lambda d: ["--dump-logits", os.path.join(d, "logits.f32"), "--dump-tokens", os.path.join(d, "tokens.csv")]
         r, g, w = ace("ace-lm", name, req, ["--device", "MTL0", "--max-seq", "4096"], "request0.json", dump)
         if r.rc != 0 or not os.path.exists(g):
-            return acc.report(f"ace-lm {label}", w is None and "panic" not in r.err, f"exit {r.rc}, reference {'wrote a plan' if w else 'wrote none'}: {acc.tail(r)}", r.secs, r.mb)
+            return acc.report(f"ace-lm {label}", w is None and not acc.crashed(r), f"exit {r.rc}, reference {'wrote a plan' if w else 'wrote none'}: {acc.tail(r)}", r.secs, r.mb)
         p, q = json.load(open(g)), json.load(open(w)) if w else {}
         n = lambda j: [int(c) for c in str(j.get("audio_codes", "")).split(",") if c.strip()]
         a, b = n(p), n(q)
@@ -175,7 +175,7 @@ def checks(acc):
         done = [e.get("done") for e in ev if e.get("event") == "chunk"]
         names = [sorted(os.listdir(c[1])) if os.path.isdir(c[1]) else [] for c in chunks]
         if r.rc != 0 or done != list(range(1, len(srcs) + 1)) or not all(names):
-            return acc.report(f"seedvc run {label}", not want and r.rc != 0 and "panic" not in r.err, f"exit {r.rc}, chunk events {done}, files {names}: {acc.tail(r)}", r.secs, r.mb)
+            return acc.report(f"seedvc run {label}", not want and r.rc != 0 and not acc.crashed(r), f"exit {r.rc}, chunk events {done}, files {names}: {acc.tail(r)}", r.secs, r.mb)
         note, ok = "", True
         for (src, out), n in zip(chunks, names):
             x, sr = acc.read(os.path.join(out, n[0]))
@@ -203,7 +203,7 @@ def checks(acc):
             q = acc.run([os.path.join(acc.HERE, "refs.py"), "sims", w, voice] + files, exe=acc.sys.executable)
         g = [json.loads(l)["sims"] for l in r.out.splitlines() if l.startswith("{")]
         if not os.path.exists(w) or not g:
-            return acc.report(f"seedvc sim {label}", not g and not os.path.exists(w) and "panic" not in r.err, f"exit {r.rc}, reference {'ran' if os.path.exists(w) else 'failed'}: {acc.tail(r)}", r.secs, r.mb)
+            return acc.report(f"seedvc sim {label}", not g and not os.path.exists(w) and not acc.crashed(r), f"exit {r.rc}, reference {'ran' if os.path.exists(w) else 'failed'}: {acc.tail(r)}", r.secs, r.mb)
         w = json.load(open(w))["sims"]
         off = max((abs(a - b) if np.isfinite(b) else 0 for a, b in zip(g[0], w)), default=0)
         acc.report(f"seedvc sim {label}", r.rc == 0 and len(g[0]) == len(w) and off < 0.002, f"{[round(x, 4) for x in g[0]]} against {[round(x, 4) for x in w]}", r.secs, r.mb)
@@ -244,7 +244,7 @@ def checks(acc):
             for n, m in {"an empty message": [{"role": "user", "content": ""}], "no messages": [], "quotes, tabs and emoji": [{"role": "user", "content": "Say \"hi\"\t\ud83c\udfb5\n\n\\ and </think> <|im_end|>".encode("utf-16", "surrogatepass").decode("utf-16")}],
                          "an earlier answer": [{"role": "user", "content": "Pick a colour."}, {"role": "assistant", "content": "Blue."}, {"role": "user", "content": "Another."}]}.items():
                 r = ask({"messages": m, "n": 12})
-                acc.report(f"chat {n}", "panic" not in r.err and (r.rc == 0) == bool(m), f"exit {r.rc}, {r.out.strip()[:80]!r} {acc.tail(r) if r.rc else ''}", r.secs, r.mb)
+                acc.report(f"chat {n}", not acc.crashed(r) and (r.rc == 0) == bool(m), f"exit {r.rc}, {r.out.strip()[:80]!r} {acc.tail(r) if r.rc else ''}", r.secs, r.mb)
             return
         rows = [json.loads(l) for l in open(want)] if want else [None] * len(asks)
         for i, (a, w) in enumerate(zip(asks, rows)):
@@ -273,7 +273,7 @@ def checks(acc):
                     os.remove(out)
                 r = paint(p, w, h, out, 1)
                 size = Image.open(out).size if os.path.exists(out) else None
-                ok = "panic" not in r.err and (r.rc == 0) == (size is not None) and (size == (w, h) or w % 16 != 0)
+                ok = not acc.crashed(r) and (r.rc == 0) == (size is not None) and (size == (w, h) or w % 16 != 0)
                 acc.report(f"flux {n}", ok, f"exit {r.rc}, picture {size} {acc.tail(r) if r.rc else ''}", r.secs, r.mb)
             return
         r = paint("a red fox sitting in snow, album cover", 256, 256, out)
