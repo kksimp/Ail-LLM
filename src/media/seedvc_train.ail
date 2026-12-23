@@ -1,4 +1,6 @@
 use std.fs
+use std.gpu
+use std.io
 use std.time
 
 ## Teaching the voice converter one voice (`ail-llm seedvc train`), the reference's fine-tuning as the music engine
@@ -94,8 +96,10 @@ pub struct SvTrainer
     g List[f32]
     m List[f32]
     v List[f32]
-    ## the frozen layers and input network
+    ## the frozen layers (packed when the CPU first runs them) and input network
     low List[SvLayer]
+    ## The estimator on the GPU for the frozen layers (`on_gpu`), else empty.
+    est List[SvGpu]
     cproj SvPan
     cproj_b List[float]
     merge SvPan
@@ -162,7 +166,8 @@ pub fn sv_trainer(wt SvWeights, keep int) SvTrainer
         g: [0.0.to_f32() for _i in 0..off],
         m: [0.0.to_f32() for _i in 0..off],
         v: [0.0.to_f32() for _i in 0..off],
-        low: [sv_layer(wt, "{e}.transformer.layers.{l}", dit.hid) for l in 0..first],
+        low: List[SvLayer](),
+        est: List[SvGpu](),
         cproj: wt.panels("{e}.cond_projection.weight"),
         cproj_b: wt.vec("{e}.cond_projection.bias"),
         merge: wt.panels("{e}.cond_x_merge_linear.weight"),
@@ -173,6 +178,49 @@ pub fn sv_trainer(wt SvWeights, keep int) SvTrainer
         sn: List[float](),
         maxpos: 0,
     )
+
+## Runs the frozen layers on the device `dev` from here on (said on stderr where it can't; a pass that fails there is
+## done on the CPU, and every one after it). Their sums are the device's: f32 in its order, over half-precision weights
+## where its products read those.
+pub fn SvTrainer.on_gpu(mut self, dev gpu.Device)
+    if g := sv_gpu_open(dev, dit.wt)
+        est = [g]
+    else err
+        io.eprint("seedvc train: {err.msg}; the frozen layers run on the CPU")
+
+## Whether the frozen layers run on the GPU.
+pub fn SvTrainer.gpu_on(self) bool
+    not est.is_empty()
+
+## The frozen layers on the device: the state after the last of them and the skips the trainable layers take (a stack),
+## each `nt` frames of `hid`.
+fn SvTrainer.gpu_low(self, g SvGpu, x List[float], prompt List[float], cond List[float], style List[float], c List[float], nt int, drop bool) (List[float], List[List[float]]) ! Fail
+    hid := dit.hid
+    e := ST_EST
+    # class dropout zeroes the prompt, the projected condition (not only its input) and the speaker vector
+    z := [0.0 for _i in 0..nt * hid]
+    cp := if drop then z else sv_pan_mul(self.cproj, self.cproj_b, cond, 0, nt)
+    hd := hid / SV_HEADS
+    ang := [t.to_float() * sv_rope_freq(j, hd) for t in 0..nt for j in 0..hd / 2]
+    r := g.begin(
+        if drop then z[0..nt * SV_MELS] else prompt,
+        cp,
+        if drop then z[0..style.len()] else style,
+        [sv_r(sv_r(a).cos()) for a in ang],
+        [sv_r(sv_r(a).sin()) for a in ang],
+        nt,
+        1,
+    )?
+    mut mods := List[(List[float], List[float])]()
+    for l in 0..dit.layers
+        mods.push(dit.ada("{e}.transformer.layers.{l}.attention_norm", c))
+        mods.push(dit.ada("{e}.transformer.layers.{l}.ffn_norm", c))
+    mods.push(dit.ada("{e}.transformer.norm", c))
+    got := g.low(r, x, mods, first) else err
+        r.close()
+        return err
+    r.close()
+    got
 
 ## Where number `c` of row `r` of a tensor is.
 fn StPar.idx(self, r int, c int) int
@@ -492,12 +540,27 @@ fn SvTrainer.forward(mut self, x List[float], prompt List[float], cond List[floa
     rs := sv_sg(dit.sn)
     tc := cs
     ts := sn
-    mut h := [st_embed(cp, cpb, mg, mgb, x, prompt, cond, style, hid, ch[i], drop) par for i in 0..nc]
-    # The frozen layers run in singles, as the estimator does; the trained ones and their tape in doubles.
-    mut hs := [sv_sg(h[i]) par for i in 0..nc]
-    mut low_skips := List[List[List[f32]]]()
     half := dit.layers / 2
-    for l in 0..first
+    mut h := List[List[float]]()
+    mut skips := List[List[List[float]]]()
+    if not est.is_empty()
+        if got := self.gpu_low(est[0], x, prompt, cond, style, c, nt, drop)
+            h = [got.0[k.s * hid..(k.s + k.n) * hid] for k in ch]
+            skips = [[s[k.s * hid..(k.s + k.n) * hid] for k in ch] for s in got.1]
+        else err
+            io.eprint("seedvc train: {err.msg}; the frozen layers run on the CPU from here")
+            est = List[SvGpu]()
+    on_dev := not h.is_empty()
+    if not on_dev
+        h = [st_embed(cp, cpb, mg, mgb, x, prompt, cond, style, hid, ch[i], drop) par for i in 0..nc]
+        if low.is_empty()
+            wt := dit.wt
+            n0 := first
+            low = [sv_layer(wt, "{e}.transformer.layers.{l}", hid) for l in 0..n0]
+    # The frozen layers run in singles, as the estimator does; the trained ones and their tape in doubles.
+    mut hs := if on_dev then List[List[f32]]() else [sv_sg(h[i]) par for i in 0..nc]
+    mut low_skips := List[List[List[f32]]]()
+    for l in 0..(if on_dev then 0 else first)
         p := "{e}.transformer.layers.{l}"
         sa := sv_ada_sg(dit.ada("{p}.attention_norm", c))
         sf := sv_ada_sg(dit.ada("{p}.ffn_norm", c))
@@ -510,9 +573,10 @@ fn SvTrainer.forward(mut self, x List[float], prompt List[float], cond List[floa
         hs = [sv_ffn_chunk(L, sf, st[i].h, o[i], ch[i].n, hid) par for i in 0..nc]
         if l < half
             low_skips.push(hs)
-    if first > 0
+    if first > 0 and not on_dev
         h = [sv_sg_floats(hs[i]) par for i in 0..nc]
-    mut skips := [[sv_sg_floats(x) for x in s] for s in low_skips]
+    if not on_dev
+        skips = [[sv_sg_floats(x) for x in s] for s in low_skips]
     mut ta := List[List[StA]]()
     mut tb := List[List[StB]]()
     mut lw := List[StW]()
