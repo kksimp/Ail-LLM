@@ -533,11 +533,12 @@ def site(why, text):
 
 
 def commands(rng, model, words):
-    c = rng.choice(["info", "gguf", "tokenize", "template", "run", "run", "run", "run", "act8", "chat"])
+    c = rng.choice(["info", "gguf", "tokenize", "template", "run", "run", "run", "act8", "kv8", "chat"])
     if c == "gguf" and not model.endswith(".gguf"):
         c = "run"
     return {"info": ["info", model], "gguf": ["gguf", model], "tokenize": ["tokenize", model, words], "template": ["template", model],
             "run": [model, "hello the end", "-n", "3"], "act8": [model, "hello the end", "-n", "3", "--act", "8"],
+            "kv8": [model, "hello the end", "-n", "3", "--kv", "i8"],
             "chat": [model, "hello", "-n", "3", "--chat", "--sample"]}[c]
 
 
