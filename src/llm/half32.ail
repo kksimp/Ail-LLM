@@ -34,6 +34,9 @@ HALF32_PASS := 256
 fn half32_matvecs(d bytes, m QLin, xs List[List[float]]) List[List[float]]
     if half32_mm() and m.fmt != FMT_F32
         return half32_matvecs_mm(d, m, xs)
+    if half32_shared_ok([m], xs.len())
+        mut r := half32_shared(d, [m], xs)
+        return r.pop() else []
     if xs.len() >= 2 * HALF32_TOKS and m.cols <= HALF32_CHUNK_COLS
         return half32_chunks(d, m, xs)
     half32_lists(d, m, xs)
@@ -71,6 +74,101 @@ fn half32_chunks(d bytes, m QLin, xs List[List[float]]) List[List[float]]
         for j in 0..n * nc
     ]
     [half32_chunk_join(parts, t, nc, step, m.rows) par for t in 0..nt]
+
+## Whether `half32_shared` takes the products of `ms` with `nt` tokens: rows
+## narrow enough for a chunk of tokens to fit the kernel's block, and two
+## chunks or more. `AIL_LLM_HALF32_SHARED=0` keeps `half32_chunks` and
+## `half32_lists`.
+fn half32_shared_ok(ms List[QLin], nt int) bool
+    nt >= 2 * HALF32_TOKS
+        and ms.all(|m| m.cols == ms[0].cols and m.cols <= HALF32_CHUNK_COLS)
+        and (env.get("AIL_LLM_HALF32_SHARED") else "") != "0"
+
+## Each of `ms` (same inputs, `half32_on`) times the tokens `xs`: `[mi][t]`.
+## Each chunk of `HALF32_TOKS` tokens is rounded to singles once, end to end,
+## and every task reads it where it is (`scores32_*_singles`, type.bytes.77);
+## a task takes a part of one matrix's rows times one chunk, about four tasks
+## a worker over all of `ms`, so a slow core holds the others up by a quarter
+## of its share at most. The same numbers: a token's product does not depend
+## on the tokens or rows beside it.
+fn half32_shared(d bytes, ms List[QLin], xs List[List[float]]) List[List[List[float]]]
+    nt := xs.len()
+    nc := (nt + HALF32_TOKS - 1) / HALF32_TOKS
+    qs := [half32_singles(xs, c * HALF32_TOKS, nt.min((c + 1) * HALF32_TOKS)) par for c in 0..nc]
+    mut total := 0
+    for m in ms
+        total += m.rows
+    want := (half32_per() * task.threads().max(1) + nc - 1) / nc
+    step := ((total + want - 1) / want + 2) / 3 * 3
+    # Row parts: matrix, first row; a matrix's parts start at `at[mi]`.
+    mut pm := List[int]()
+    mut pr := List[int]()
+    mut at := List[int]()
+    for i in 0..ms.len()
+        at.push(pm.len())
+        mut r := 0
+        while r < ms[i].rows
+            pm.push(i)
+            pr.push(r)
+            r += step
+    parts := [
+        half32_singles_part(d, ms[pm[j / nc]], qs[j % nc], pr[j / nc], ms[pm[j / nc]].rows.min(pr[j / nc] + step)) par
+        for j in 0..pm.len() * nc
+    ]
+    mut out := List[List[List[float]]]()
+    for i in 0..ms.len()
+        out.push([half32_shared_join(parts, at[i], t, nc, step, ms[i].rows) par for t in 0..nt])
+    out
+
+## Numbers before the first token in `half32_singles`' list: a large list's
+## data starts 8 bytes past a 32-byte boundary, and with six numbers more the
+## kernel's 32-byte loads of the tokens do not straddle two cache lines
+## (products about 14% faster).
+HALF32_PAD := 6
+
+## Tokens `a` to `b - 1` of `xs` end to end, rounded to singles, after
+## `HALF32_PAD` zeros.
+fn half32_singles(xs List[List[float]], a int, b int) List[f32]
+    mut q := List[f32]()
+    q.reserve(HALF32_PAD + (b - a) * xs[a].len())
+    for _i in 0..HALF32_PAD
+        q.push(0.0.to_f32())
+    for t in a..b
+        for i in 0..xs[t].len()
+            q.push(xs[t][i].to_f32())
+    q
+
+## `half32_s32` of the tokens in `q`, singles already.
+fn half32_singles_part(d bytes, m QLin, q List[f32], r0 int, r1 int) List[float]
+    nt := (q.len() - HALF32_PAD) / m.cols
+    rb := (if m.fmt == FMT_F32 then 4 else 2) * m.cols
+    n := r1 - r0
+    mut sc := List[float]()
+    if m.fmt == FMT_F32
+        sc.scores32_f32_singles(q, HALF32_PAD, nt, d, m.woff + r0 * rb, rb, m.cols, n, 1.0)
+    elif m.fmt == FMT_BF16
+        sc.scores32_bf16_singles(q, HALF32_PAD, nt, d, m.woff + r0 * rb, rb, m.cols, n, 1.0)
+    else
+        sc.scores32_f16_singles(q, HALF32_PAD, nt, d, m.woff + r0 * rb, rb, m.cols, n, 1.0)
+    if not m.bias.is_empty()
+        for t in 0..nt
+            for i in 0..n
+                sc[t * n + i] = sc[t * n + i] + m.bias[r0 + i]
+    sc
+
+## Token `t`'s `rows` numbers of the matrix whose parts start at row part
+## `p0` of `half32_shared`'s.
+fn half32_shared_join(parts List[List[float]], p0 int, t int, nc int, step int, rows int) List[float]
+    c := t / HALF32_TOKS
+    lt := t - c * HALF32_TOKS
+    mut y := List[float]()
+    y.reserve(rows)
+    mut i := 0
+    while i * step < rows
+        w := rows.min((i + 1) * step) - i * step
+        y.extend(parts[(p0 + i) * nc + c][lt * w..(lt + 1) * w])
+        i += 1
+    y
 
 ## `half32_chunks` with each part flattening its own tokens
 ## (`AIL_LLM_HALF32_SHARE=0`): the same numbers.
@@ -175,9 +273,13 @@ fn half32_s32(d bytes, m QLin, q List[float], nt int, r0 int, r1 int) List[float
 
 ## Rows a task of `half32_matvecs` takes (a multiple of 3: the kernel's groups).
 fn half32_rows(rows int) int
-    per := (env.get("AIL_LLM_HALF32_PER") else "").to_int() else 1
+    per := half32_per()
     each := (rows + per * task.threads().max(1) - 1) / (per * task.threads().max(1))
     (env.get("AIL_LLM_HALF32_ROWS") else "").to_int() else ((each + 2) / 3 * 3)
+
+## Tasks a worker of a product (`AIL_LLM_HALF32_PER` overrides).
+fn half32_per() int
+    (env.get("AIL_LLM_HALF32_PER") else "").to_int() else 4
 
 fn half32_mm() bool
     (env.get("AIL_LLM_HALF32") else "") == "mm"
@@ -242,3 +344,47 @@ fn half32_part(d bytes, m QLin, xt tensor.Tensor[f32], r0 int, r1 int) List[floa
             want := [dq_dot(d, m, xs[t], r) for r in 0..40]
             for r in 0..40
                 assert((got[t][r] - want[r]).abs() <= 0.000001 * (1.0 + want[r].abs()))
+
+## A number of the test below.
+fn half32_num(i int) float
+    (0.7 * i.to_float()).sin()
+
+@test fn half32_shared_matches_one_token()
+    # 150 tokens (two chunks and a short one) through three matrices of
+    # 7, 64 and 129 rows: the numbers of each token alone.
+    for fmt in [FMT_F16, FMT_BF16, FMT_F32]
+        mut raw := List[u8]()
+        for i in 0..200 * 32
+            if fmt == FMT_F32
+                raw.push_f32_le(half32_num(i))
+            else
+                raw.push_u16_le(if fmt == FMT_BF16 then 0x3e00 + i * 37 % 512 else 0x3400 + i * 37 % 2048)
+        d := bytes.from_list(raw)
+        wb := if fmt == FMT_F32 then 4 else 2
+        mut ms := List[QLin]()
+        mut at := 0
+        for rows in [7, 64, 129]
+            bias := if rows == 64 then [half32_num(r) for r in 0..rows] else List[float]()
+            ms.push(QLin(
+                woff: at,
+                soff: 0,
+                boff: 0,
+                rows: rows,
+                cols: 32,
+                bits: 16,
+                group: 0,
+                bias: bias,
+                accel: false,
+                act8: true,
+                act16: 0,
+                tasks: 0,
+                fmt: fmt,
+                aux: [],
+            ))
+            at += rows * 32 * wb
+        xs := [[half32_num(t * 32 + c) for c in 0..32] for t in 0..150]
+        assert(half32_shared_ok(ms, 150))
+        ys := half32_shared(d, ms, xs)
+        for i in 0..3
+            for t in 0..150
+                assert_eq(ys[i][t], half32_lists(d, ms[i], [xs[t]])[0])

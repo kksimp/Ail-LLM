@@ -17,6 +17,10 @@ pub fn mlx_arch(model_type str) str
         "qwen3_5" => "qwen35"
         "qwen3_5_text" => "qwen35"
         "qwen3" => "qwen3"
+        "olmoe" => "olmoe"
+        "qwen3_moe" => "qwen3moe"
+        "granite" => "granite"
+        "granitemoe" => "granitemoe"
         _ => ""
 
 ## The MLX `model_type`s of the plain decoder's own loader (`load_model`):
@@ -31,7 +35,9 @@ MLX_PLAIN := ["qwen2", "llama", "mistral"]
 pub fn mlx_why(c Json) str
     mt := c.str("model_type") else ""
     if mlx_arch(mt) != ""
-        return if mt == "qwen3" then mlx_rope_why(c) else ""
+        if c.num("clip_qkv") != none
+            return "this build does not run an MLX {mt} with clip_qkv"
+        return if mlx_arch(mt) == "qwen35" then "" else mlx_rope_why(c)
     if mt != "" and not MLX_PLAIN.contains(mt)
         return "this build does not run MLX model_type {mt} yet (a GGUF file of the model may run)"
     act := c.str("hidden_act") else "silu"
@@ -104,7 +110,7 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     c := top.get("text_config") else top
     q := top.get("quantization") else return Fail(msg: "the model is not MLX-quantized (no \"quantization\")")
     group := q.int("group_size") else 64
-    d := fs.map("{dir}/model.safetensors") else return Fail(msg: "cannot map {dir}/model.safetensors")
+    d := fs.map("{dir}/model.safetensors") else return Fail(msg: mlx_unmapped(dir))
     h := read_header(d)?
     # The language model's tensors, under any of MLX's prefixes.
     pre := mlx_prefix(h)?
@@ -143,6 +149,19 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
         while secs.len() < 4
             secs.push(0)
         set_ints(mut g, "{arch}.rope.dimension_sections", secs)
+    if ne := mlx_expert_count(c)
+        set_int(mut g, "{arch}.expert_count", ne)
+        set_int(mut g, "{arch}.expert_used_count", c.int("num_experts_per_tok") else 0)
+        set_int(mut g, "{arch}.expert_weights_norm", if arch == "granitemoe" or c.flag("norm_topk_prob", false) then 1 else 0)
+    # Granite's multipliers.
+    for kv in [
+        ("embedding_multiplier", "embedding_scale"),
+        ("residual_multiplier", "residual_scale"),
+        ("attention_multiplier", "attention.scale"),
+        ("logits_scaling", "logit_scale"),
+    ]
+        if v := c.num(kv.0)
+            set_float(mut g, "{arch}.{kv.1}", v)
     if arch == "qwen35"
         mlx_gdn_shape(mut g, c, arch)
     eos := c.int("eos_token_id") else (top.int("eos_token_id") else -1)
@@ -167,6 +186,8 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
             ("{a}mlp.gate_proj", "{b}ffn_gate"),
             ("{a}mlp.up_proj", "{b}ffn_up"),
             ("{a}mlp.down_proj", "{b}ffn_down"),
+            ("{a}mlp.gate", "{b}ffn_gate_inp"),
+            ("{a}block_sparse_moe.router.layer", "{b}ffn_gate_inp"),
             ("{a}self_attn.q_proj", "{b}attn_q"),
             ("{a}self_attn.k_proj", "{b}attn_k"),
             ("{a}self_attn.v_proj", "{b}attn_v"),
@@ -199,7 +220,88 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
             g.vecs[name] = v
             g.tensors[name] = TensorInfo(dtype: "F32", shape: [v.len()], off: -1, nbytes: 4 * v.len())
             g.names.push(name)
+    for i in 0..n_layers
+        for s in ["mlp", "block_sparse_moe"]
+            mlx_experts(d, bf, h, mut g, "{pre}layers.{i}.{s}", "blk.{i}", mlx_expert_count(c) else 0, group, ft)?
     (d, g)
+
+## The experts of a mixture's layer, none for other models.
+fn mlx_expert_count(c Json) int?
+    c.int("num_experts") else return c.int("num_local_experts")
+
+## The `n` experts of the layer whose MLP is `src` as `{p}.ffn_gate_exps`, up
+## and down: one stacked tensor of each (`switch_mlp`), or each expert's own
+## (`experts.3.gate_proj`); nothing for a layer without experts.
+fn mlx_experts(
+    d bytes,
+    bf List[float],
+    h Map[str, TensorInfo],
+    mut g Gguf,
+    src str,
+    p str,
+    n int,
+    group int,
+    half str,
+) ! Fail
+    stacked := h.contains("{src}.switch_mlp.down_proj.weight")
+    if not stacked and not h.contains("{src}.experts.0.down_proj.weight")
+        return
+    mut xo := [0 for _i in 0..9 * n]
+    kinds := ["gate", "up", "down"]
+    for k in 0..3
+        name := "{p}.ffn_{kinds[k]}_exps"
+        mut m0 := List[QLin]()
+        for e in 0..n
+            m := if stacked
+                mlx_qlin_at(d, bf, h, "{src}.switch_mlp.{kinds[k]}_proj", group, half, e, n)?
+            else
+                mlx_qlin(d, bf, h, "{src}.experts.{e}.{kinds[k]}_proj", group, half)?
+            if m.bias.len() > 0
+                return Fail(msg: "{src}: experts with biases are not supported")
+            if m0.len() > 0
+                if m0[0].bits != m.bits or m0[0].rows != m.rows or m0[0].cols != m.cols
+                    return Fail(msg: "{src}: experts of different shapes or bits")
+            else
+                m0.push(m)
+            at := 3 * (3 * e + k)
+            xo[at] = m.woff
+            xo[at + 1] = m.soff
+            xo[at + 2] = m.boff
+        mut q := m0.pop() else return Fail(msg: "{src}: no experts")
+        # The rows of all the experts, for the loader's checks; a product
+        # takes an expert's from `Moe.xo`.
+        q.rows = n * q.rows
+        g.mlx[name] = q
+        g.tensors["{name}.weight"] = TensorInfo(dtype: "MLX", shape: [q.rows, q.cols], off: q.woff, nbytes: 0)
+        g.names.push("{name}.weight")
+    g.mlx_xo[p] = xo
+
+## Expert `e` of the `n` in the stacked matrix `name` (`mlx_qlin`).
+fn mlx_qlin_at(
+    d bytes,
+    bf List[float],
+    h Map[str, TensorInfo],
+    name str,
+    group int,
+    half str,
+    e int,
+    n int,
+) QLin ! Fail
+    mut one := Map[str, TensorInfo]()
+    for part in ["weight", "scales", "biases"]
+        t := need(h, "{name}.{part}")?
+        if t.shape.len() != 3 or t.shape[0] != n
+            return Fail(msg: "{name}.{part}: expected {n} stacked matrices")
+        sz := t.nbytes / n
+        one["{name}.{part}"] = TensorInfo(
+            dtype: t.dtype,
+            shape: [t.shape[1], t.shape[2]],
+            off: t.off + e * sz,
+            nbytes: sz,
+        )
+    if h.contains("{name}.bias")
+        return Fail(msg: "{name}: experts with biases are not supported")
+    mlx_qlin(d, bf, one, name, group, half)?
 
 ## The prefix of the language model's tensors: `language_model.model.`
 ## (a vision-language directory), else `model.`.
@@ -273,8 +375,8 @@ fn set_ints(mut g Gguf, key str, v List[int])
     ]
         assert_eq(why(ok), "")
     for no in [
-        "\{\"model_type\": \"olmoe\"}",
-        "\{\"model_type\": \"granite\"}",
+        "\{\"model_type\": \"dbrx\"}",
+        "\{\"model_type\": \"granitemoehybrid\"}",
         "\{\"model_type\": \"llama\", \"rope_scaling\": \{\"type\": \"linear\", \"factor\": 2.0}}",
         "\{\"model_type\": \"qwen3\", \"rope_scaling\": \{\"type\": \"yarn\", \"factor\": 4.0}}",
         "\{\"model_type\": \"qwen2\", \"use_sliding_window\": true}",
