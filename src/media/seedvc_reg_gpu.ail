@@ -1,0 +1,265 @@
+# The voice converter's length regulator on the GPU (`seedvc convert|run --gpu`): `SvDit.regulate` with the activations on
+# the device from the content features to the conditions. The products are std.gpu.conv's 2-D one, over pictures one
+# position wide, with half-precision weights. A group norm's mean and deviation, over every number of the clip, are sums
+# of each frame's sum. f32 sums in the GPU's order: not the CPU path's bits.
+use std.env
+use std.gpu
+use std.gpu.conv
+use std.io
+use std.time
+
+## One clip for the regulator: `ns` content features, the output frames `nf`, and the pitch `f0` (empty for none).
+pub struct SvClip
+    s List[float]
+    ns int
+    nf int
+    f0 List[float]
+
+## A convolution over the frames, `kk` taps: `rows` filters of `kk` x `cols` f16 numbers.
+struct SvrLin
+    w gpu.Buffer
+    b gpu.Buffer
+    rows int
+    cols int
+    kk int
+
+## The regulator's weights and kernels on the device.
+pub struct SvRegGpu
+    dev gpu.Device
+    cv conv.Conv2
+    up gpu.Pipeline
+    sum gpu.Pipeline
+    tot gpu.Pipeline
+    norm gpu.Pipeline
+    first SvrLin
+    ## The convolutions between, each with its group norm's scale and shift.
+    mids List[(SvrLin, gpu.Buffer)]
+    last SvrLin
+    ## The pitch bins' vectors, then the one for no pitch.
+    emb gpu.Buffer
+    bins int
+    hid int
+
+## The matrix or convolution `p` on the device, through `fold`.
+fn svr_lin(dev gpu.Device, fold gpu.Pipeline, wt SvWeights, p str) SvrLin ! Fail
+    t := wt.w.get("{p}.weight") else return Fail(msg: "seedvc --gpu: no tensor {p}.weight")
+    rows := t.shape[0]
+    cols := t.shape[1]
+    kk := if t.shape.len() == 3 then t.shape[2] else 1
+    n := rows * cols * kk
+    if t.nbytes != 4 * n or kk % 2 == 0
+        return Fail(msg: "seedvc --gpu: unsupported matrix {p}")
+    raw := svg_buf(dev, n)?
+    svg_put(wt, raw, 0, t.off, t.nbytes)
+    one := svg_vec(dev, [1.0 for _i in 0..rows])?
+    w := svg_buf(dev, (n + 1) / 2)?
+    dev.run_all([gpu.Job(
+        p: fold,
+        bufs: [raw, one, w],
+        consts: [rows, cols, kk, 0, 0, n],
+        n: n,
+    )]) else e
+        return svg_err(e)
+    raw.release()
+    one.release()
+    wt.let_go("{p}.weight")
+    SvrLin(w: w, b: svg_vec(dev, wt.vec("{p}.bias"))?, rows: rows, cols: cols, kk: kk)
+
+## The regulator of `wt` on the device `dev`.
+pub fn sv_reg_gpu(dev gpu.Device, wt SvWeights) SvRegGpu ! Fail
+    cv := conv.open2(dev, conv.Kind2(f16: true)) else e
+        return svg_err(e)
+    svr_open(dev, wt, cv)
+
+## `sv_reg_gpu` with the product `cv`.
+fn svr_open(dev gpu.Device, wt SvWeights, cv conv.Conv2) SvRegGpu ! Fail
+    fl := dev.library(SVP_MSL) else e
+        return svg_err(e)
+    fold := fl.pipeline(dev, "svp_fold") else e
+        return svg_err(e)
+    lib := dev.library(SVR_MSL) else e
+        return svg_err(e)
+    up := lib.pipeline(dev, "svr_up") else e
+        return svg_err(e)
+    sum := lib.pipeline(dev, "svr_sum") else e
+        return svg_err(e)
+    tot := lib.pipeline(dev, "svr_tot") else e
+        return svg_err(e)
+    norm := lib.pipeline(dev, "svr_norm") else e
+        return svg_err(e)
+    hid := wt.shape("lr.content_in_proj.weight")[0]
+    mut mids := List[(SvrLin, gpu.Buffer)]()
+    mut i := 0
+    while wt.has("lr.model.{i + 1}.weight")
+        mut sc := wt.vec("lr.model.{i + 1}.weight")
+        sc.extend(wt.vec("lr.model.{i + 1}.bias"))
+        if sc.len() != 2 * hid
+            return Fail(msg: "seedvc --gpu: unsupported length regulator")
+        mids.push((svr_lin(dev, fold, wt, "lr.model.{i}")?, svg_vec(dev, sc)?))
+        i += 3
+    mut emb := wt.vec("lr.f0_embedding.weight")
+    bins := emb.len() / hid
+    emb.extend(wt.vec("lr.f0_mask"))
+    SvRegGpu(
+        dev: dev,
+        cv: cv,
+        up: up,
+        sum: sum,
+        tot: tot,
+        norm: norm,
+        first: svr_lin(dev, fold, wt, "lr.content_in_proj")?,
+        mids: mids,
+        last: svr_lin(dev, fold, wt, "lr.model.{i}")?,
+        emb: svg_vec(dev, emb)?,
+        bins: bins,
+        hid: hid,
+    )
+
+## `a` over `n` frames of `x` into `y`.
+fn SvRegGpu.lin(self, a SvrLin, n int, x gpu.Buffer, y gpu.Buffer) gpu.Job ! Fail
+    self.cv.job(a.w, x, a.b, y, y, conv.Shape2(
+        h: n,
+        w: 1,
+        cin: a.cols,
+        heads: a.rows,
+        kh: a.kk,
+        kw: 1,
+        ph: a.kk / 2,
+    )) else e
+        return svg_err(e)
+
+## `SvDit.regulate` of the clip `c`.
+pub fn SvRegGpu.run(self, c SvClip) List[float] ! Fail
+    hid := self.hid
+    n := c.nf * hid
+    src := [sv_nearest(f, c.ns, c.nf) for f in 0..c.nf]
+    q := if c.f0.is_empty() then [self.bins for _f in 0..c.nf] else [
+        sv_f0_coarse(c.f0[sv_nearest(f, c.f0.len(), c.nf)], self.bins)
+        for f in 0..c.nf
+    ]
+    s := svg_vec(self.dev, c.s)?
+    x := svg_buf(self.dev, c.ns * hid)?
+    a := svg_buf(self.dev, n)?
+    b := svg_buf(self.dev, n)?
+    ps := svg_buf(self.dev, c.nf)?
+    st := svg_buf(self.dev, 2)?
+    ix := svg_buf(self.dev, 2 * c.nf)?
+    mut both := src
+    both.extend(q)
+    ix.write_i32(both)
+    mut js := [self.lin(self.first, c.ns, s, x)?]
+    js.push(gpu.Job(p: self.up, bufs: [x, self.emb, ix, a], consts: [c.nf, hid, n], n: n))
+    mut from := a
+    mut to := b
+    for m in self.mids
+        js.push(self.lin(m.0, c.nf, from, to)?)
+        for k in 0..2
+            js.push(gpu.Job(p: self.sum, bufs: [to, st, ps], consts: [hid, k, c.nf], n: c.nf))
+            js.push(gpu.Job(p: self.tot, bufs: [ps, st], consts: [c.nf, k], n: 1))
+        js.push(gpu.Job(p: self.norm, bufs: [to, st, m.1], consts: [hid, n], n: n))
+        t := from
+        from = to
+        to = t
+    js.push(self.lin(self.last, c.nf, from, to)?)
+    self.dev.run_all(js) else e
+        for u in [s, x, a, b, ps, st, ix]
+            u.release()
+        return svg_err(e)
+    y := to.read_f32(c.nf * self.last.rows)
+    for u in [s, x, a, b, ps, st, ix]
+        u.release()
+    y
+
+## Frees the regulator's buffers.
+pub fn SvRegGpu.close(self)
+    mut ls := [self.first, self.last]
+    for m in self.mids
+        ls.push(m.0)
+        m.1.release()
+    for a in ls
+        a.w.release()
+        a.b.release()
+    self.emb.release()
+
+## The conditions of each of `clips` on the device `dev`: the regulator goes up for them and is let go after.
+fn sv_regulate_gpu(dev gpu.Device, wt SvWeights, clips List[SvClip]) List[List[float]] ! Fail
+    if (env.get("SV_GPU_FAIL") else "") == "regulator"
+        return Fail(msg: "SV_GPU_FAIL")
+    t0 := time.mono_ns()
+    g := sv_reg_gpu(dev, wt)?
+    up := time.since_ms(t0)
+    mut out := List[List[float]]()
+    for c in clips
+        y := g.run(c) else err
+            g.close()
+            return err
+        out.push(y)
+    g.close()
+    if (env.get("SV_PROF") else "") != ""
+        io.eprint("regulator --gpu: weights up in {up} ms, {clips.len()} clips in {time.since_ms(t0) - up} ms")
+    out
+
+## `SvDit.regulate` of each of `clips`, on `dev` where there is one and it can; the CPU otherwise (said on stderr).
+## `SV_GPU_CHECK=1` prints how far the GPU's are from the CPU's.
+fn sv_regulate_on(dev List[SvDev], d SvDit, clips List[SvClip]) List[List[float]]
+    if dev.is_empty()
+        return clips.map(|c| d.regulate(c.s, c.ns, c.nf, c.f0))
+    out := sv_regulate_gpu(dev[0].dev, d.wt, clips) else err
+        io.eprint("seedvc: {err.msg}; the length regulator runs on the CPU")
+        return sv_regulate_on(List[SvDev](), d, clips)
+    if (env.get("SV_GPU_CHECK") else "") == "1"
+        for i, want in sv_regulate_on(List[SvDev](), d, clips).enumerate()
+            _mx, snr := sv_compare(out[i], want)
+            io.eprint("regulator --gpu check: against the CPU {snr:.1} dB")
+    out
+
+SVR_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // Frame f is row ix[f] of x plus row ix[nf + f] of the table e.
+    kernel void svr_up(device const float *x [[buffer(0)]], device const float *e [[buffer(1)]], device const int *ix [[buffer(2)]],
+        device float *y [[buffer(3)]], constant int &nf [[buffer(4)]], constant int &hid [[buffer(5)]], constant int &n [[buffer(6)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int f = int(i) / hid;
+        int c = int(i) % hid;
+        y[i] = x[ix[f] * hid + c] + e[ix[nf + f] * hid + c];
+    }
+
+    // p[t] = the sum of frame t's numbers, or with k = 1 of the squares of their distances from the mean st[0].
+    kernel void svr_sum(device const float *x [[buffer(0)]], device const float *st [[buffer(1)]], device float *p [[buffer(2)]],
+        constant int &hid [[buffer(3)]], constant int &k [[buffer(4)]], constant int &nt [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= nt) return;
+        float m = k == 1 ? st[0] : 0.0f;
+        float s = 0.0f;
+        for (int c = 0; c < hid; c++) \{
+            float v = x[int(i) * hid + c] - m;
+            s += k == 1 ? v * v : v;
+        }
+        p[i] = s / float(hid);
+    }
+
+    // st[0] = the mean of every number, then st[1] = 1 / sqrt(variance + 1e-5).
+    kernel void svr_tot(device const float *p [[buffer(0)]], device float *st [[buffer(1)]], constant int &nt [[buffer(2)]],
+        constant int &k [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= 1) return;
+        float s = 0.0f;
+        for (int t = 0; t < nt; t++) s += p[t];
+        s = s / float(nt);
+        st[k] = k == 1 ? 1.0f / sqrt(s + 1e-5f) : s;
+    }
+
+    // The group norm with the scales and shifts w, then Mish, in place.
+    kernel void svr_norm(device float *x [[buffer(0)]], device const float *st [[buffer(1)]], device const float *w [[buffer(2)]],
+        constant int &hid [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int c = int(i) % hid;
+        float v = (x[i] - st[0]) * st[1] * w[c] + w[hid + c];
+        float e = exp(min(v, 20.0f));
+        float m = e * (e + 2.0f);
+        x[i] = v * (m / (m + 2.0f));
+    }
+"""
