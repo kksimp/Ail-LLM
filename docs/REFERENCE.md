@@ -473,6 +473,20 @@ llama.cpp's CPU build. Tok/s. Speed only: the outputs were not compared in these
 
 For Gemma 4 llama.cpp's faster of two settings (with and without `--repack 0`) is shown.
 
+Decode of 128 tokens after a ~430-token prompt, 2026-12-23, ail-llm ef819816 (the branch of #632) on AIL 9e15c9f5, medians of 3
+interleaved runs, small downloads beside them (1 to 2% noise). 4, 8 and 12 threads:
+
+| model (Q4_K_M) | workers held (default since #632) | not held | llama.cpp |
+|---|---|---|---|
+| BLOOM 560M | 77.9, 80.3, 78.7 | 74.9, 78.2, 77.1 | 70.1, 79.4, 85.5 |
+| GPT-2 | 373.2, 369.9, 362.6 | 357.5, 363.6, 343.2 | 294.8, 405.3, 444.1 |
+| Llama 3.2 1B | 50.7, 49.8, 49.2 | 50.1, 50.5, 48.1 | 46.6, 49.8, 49.8 |
+| Qwen2.5 1.5B | 39.1, 39.4, 38.8 | 39.0, 38.5, 38.0 | 40.1, 40.3, 40.0 |
+| Gemma 2 2B | 22.4, 22.3, 22.2 | 22.4, 22.1, 21.9 | 22.3, 23.2, 22.9 |
+| Gemma 4 E2B | 23.4, 23.3, 23.0 | 23.4, 23.3, 22.9 | 25.4, 26.1, 26.1 |
+| Granite 4.0 H 350M | 119.2, 113.0, 110.1 | 118.6, 113.2, 110.6 | 130.3, 144.1, 139.9 |
+| OLMoE 1B-7B | 43.7, 44.5, 43.5 | 43.2, 44.7, 43.3 | 48.8, 49.9, 49.6 |
+
 ## Cloud box (4-core x86, noisy by about 10%)
 
 | | reference | current | change |
