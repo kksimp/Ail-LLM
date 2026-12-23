@@ -1713,7 +1713,8 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
   the scan of each state-space layer, each gated delta net and RWKV's wkv run a run at a
   time, a part of the heads a task over every token, with the state changed in place and
   only the states the cache can go back to kept (the run's last few, and its marks or
-  checkpoints). The same numbers as token by token. RWKV's and the gated delta net's
+  checkpoints). A prompt with a Mamba-2 layer goes so from 2 tokens, one with a Mamba-1
+  layer from 5, the others past one pass (`rec_run_min`, src/llm/prefill.ail). The same numbers as token by token. RWKV's and the gated delta net's
   states (and LFM2's histories) are cells the cache hands on, not copied each pass: before,
   every pass copied every layer's history of every position, so Qwen3.5 0.8B decoded 2.4
   tok/s after a 400-token prompt (14.4 now). Cloud x86-64, 4 cores, `--act 8`, prompts of
