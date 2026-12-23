@@ -176,7 +176,7 @@ Peak memory of the same runs:
 | final song of 180 s (memory footprint) | **1.65 GB** | acestep.cpp 1.73 GB |
 | final song of 30 s (resident memory) | **1.6 GB** | acestep.cpp 2.9 to 3.0 GB |
 | song plan, 0.6B planner (memory footprint) | **0.85 GB** | acestep.cpp 1.8 GB |
-| split into stems | **1.9 GB** | demucs-mlx 5.3 GB |
+| split into stems (memory footprint) | **1.5 GB** | demucs-mlx 5.3 GB |
 | transcribe the song (memory footprint) | **0.62 GB** | mlx-whisper 3.1 to 3.2 GB |
 | align 180 s of speech | **0.67 GB** | PyTorch 1.36 GB |
 | voice conversion (memory footprint) | **1.3 GB** | PyTorch 6.1 GB |
