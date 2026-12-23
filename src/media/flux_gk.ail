@@ -1,9 +1,9 @@
 # What the stages of `ail-llm flux --gpu` share: the device, the 4-bit matrices on it, the product of a run of a matrix's
 # rows by tokens, and the attention. On Metal the product is std.gpu's MLX-shaped one (`gemm_x`, half fragments; `AIL_FLUX_GEMM`
-# is another shape, or `u4f` for the older product) and the attention std.gpu's flash attention (`attn_flash_mx`). On a card with
+# is another shape, `u4f` for the older product, or `packed` for flux_packed.ail's, with the kilobytes of a panel after it) and the attention std.gpu's flash attention (`attn_flash_mx`). On a card with
 # tensor cores (NVIDIA's) they are std.gpu's `gemm_c16` (tiles of 64 tokens, `AIL_FLUX_GEMM=32` of 32) and flux_coop.ail's
 # attention (`AIL_FLUX_ATT=half` rounds more, for speed). Where the device has neither tensor cores nor 32-lane SIMD groups (a software Vulkan, say), or with AIL_FLUX_GPU_PLAIN=1, plain kernels of `FLUX_MSL` do
-# both instead: slow, for checking. AIL_FLUX_GPU_HALF=1 has them round weights and activations to half precision, as the
+# both instead: slow, for checking (AIL_FLUX_GPU_PLAIN=whole: with the order of the work that tensor cores get). AIL_FLUX_GPU_HALF=1 has them round weights and activations to half precision, as the
 # MLX-shaped product does.
 use std.env
 use std.file
@@ -11,7 +11,9 @@ use std.fs
 use std.gpu
 use std.gpu.dit
 use std.gpu.quant
+use std.io
 use std.safetensors
+use std.time
 
 ## The device and the kernels every stage uses.
 pub struct FluxGk
@@ -23,6 +25,10 @@ pub struct FluxGk
     pub flash bool
     ## Tensor cores: `gemm_c16` with tiles of `coop` tokens, and `flux_coop_attn`. 0: none.
     pub coop int
+    ## The transformer's products take all tokens at once, from halves, over matrices unpacked once a use (`wide`): on tensor
+    ## cores, or with the kernels of `packed` (none or one) on Metal.
+    pub whole bool
+    packed List[FluxPacked]
     mx quant.GemmX
     ## `gemm_u4f` in place of the MLX-shaped product.
     old bool
@@ -45,13 +51,17 @@ pub fn flux_gerr(e gpu.GpuError) Fail
 ## The shape of the product on Metal: the fastest measured on an M2 for prompts of 512 tokens (std.gpu's `GemmX`).
 FLUX_GEMM := "64 64 32 hmma nopf"
 
+## Kilobytes of the tokens in a panel of flux_packed.ail's product.
+FLUX_PANEL := 2048
+
 ## Opens the GPU for steps whose attention spans up to `span` tokens.
 pub fn flux_gk_open(span int) FluxGk ! Fail
     dev := gpu.open() else err
         return Fail(msg: "flux --gpu: no GPU ({err.why})")
     if not dev.msl()
         return Fail(msg: "flux --gpu: {dev.name()} does not run std.gpu's MSL kernels")
-    plain := (env.get("AIL_FLUX_GPU_PLAIN") else "") == "1"
+    slow := env.get("AIL_FLUX_GPU_PLAIN") else ""
+    plain := slow == "1" or slow == "whole"
     simd := dev.msl_simd() and not dev.spirv() and not plain
     mut coop := if dev.coop_matrix() and not simd and not plain then 64 else 0
     half := if (env.get("AIL_FLUX_GPU_HALF") else "") == "1" then 1 else 0
@@ -60,14 +70,23 @@ pub fn flux_gk_open(span int) FluxGk ! Fail
     dk := dit.open(dev) else err
         return Fail(msg: "flux --gpu: std.gpu.dit: {err.why}")
     mut ps := Map[str, gpu.Pipeline]()
-    for e in ["flux_g_gemm", "flux_g_attn", "flux_g_silu", "flux_g_axpy", "flux_g_open", "flux_g_halves"]
+    for e in ["flux_g_gemm", "flux_g_attn", "flux_g_silu", "flux_g_axpy", "flux_g_open", "flux_g_halves", "flux_g_wide"]
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "flux --gpu: {e}: {err.why}")
     want := env.get("AIL_FLUX_GEMM") else FLUX_GEMM
     old := want == "u4f"
+    words := want.split(" ")
+    mut packed := List[FluxPacked]()
+    if simd and words[0] == "packed"
+        kb := (if words.len() > 1 then words[1] else "{FLUX_PANEL}").to_int() else 0
+        if kb < 1
+            return Fail(msg: "AIL_FLUX_GEMM={want}: not \"packed KILOBYTES\"")
+        pk := flux_packed_open(dev, kb) else err
+            return Fail(msg: "flux --gpu: flux_packed: {err.why}")
+        packed.push(pk)
     if coop > 0 and want == "32"
         coop = 32
-    mx := quant.gemm_x_parse(if old or coop > 0 then FLUX_GEMM else want)
+    mx := quant.gemm_x_parse(if old or coop > 0 or not packed.is_empty() then FLUX_GEMM else want)
     fm := quant.flash_mx_knob(span)
     if simd
         if old
@@ -94,7 +113,20 @@ pub fn flux_gk_open(span int) FluxGk ! Fail
     zero := dev.buffer(256) else err
         return flux_gerr(err)
     zero.write_f32([0.0 for _ in 0..64])
-    FluxGk(dev: dev, dk: dk, ps: ps, simd: simd, flash: simd, coop: coop, mx: mx, old: old, fm: fm, zero: zero)
+    FluxGk(
+        dev: dev,
+        dk: dk,
+        ps: ps,
+        simd: simd,
+        flash: simd,
+        coop: coop,
+        whole: coop > 0 or not packed.is_empty() or slow == "whole",
+        packed: packed,
+        mx: mx,
+        old: old,
+        fm: fm,
+        zero: zero,
+    )
 
 ## What the device runs the products and the attention with, for the reports.
 pub fn FluxGk.how(self) str
@@ -102,7 +134,9 @@ pub fn FluxGk.how(self) str
         return "{self.dev.name()}, tensor cores, tiles of {self.coop} tokens"
     if not self.simd
         return "{self.dev.name()}, plain kernels"
-    p := if self.old then "gemm_u4f" else "gemm_x {self.mx.name()}"
+    mut p := if self.old then "gemm_u4f" else "gemm_x {self.mx.name()}"
+    for x in self.packed
+        p = "packed products in panels of {x.panel} KB, {p} for the rest"
     "{self.dev.name()}, {p}, flash {self.fm.name(FLUX_HD)}"
 
 ## A buffer of `n` singles.
@@ -313,37 +347,59 @@ pub fn FluxGk.prod_glu(
     j.offs = [0, 4 * out.off]
     [self.prod_rows(a, r0, 2 * hw, x, nt, FluxAt(b: tmp), 2 * hw, 0), j]
 
-## The products of many tokens on tensor cores unpack a matrix to halves once a use; `gemm_c16` unpacks each row again for every
-## 64 tokens, which was most of its time. `w` takes the unpacked rows.
+## The products of many tokens unpack a matrix to halves once a use; `gemm_c16` and `gemm_x` unpack each row again for every 64
+## tokens, which on tensor cores was most of the time. `w` takes the unpacked rows.
 pub struct FluxWide
     pub w gpu.Buffer
 
-## Rows `r0..r0 + rows` of `a` into `u.w` as halves.
-pub fn FluxGk.open_rows(self, u FluxWide, a FluxGMat, r0 int, rows int) gpu.Job
+## Rows `r0..r0 + rows` of `a` into `u.w` as halves, for the product of `glu` or the plain one (one order but on Metal).
+pub fn FluxGk.open_rows(self, u FluxWide, a FluxGMat, r0 int, rows int, glu bool) gpu.Job
     g := a.cols / 64
+    offs := [r0 * a.cols / 2, 2 * r0 * g, 2 * r0 * g, 0]
+    for p in self.packed
+        return p.open_job([a.w, a.sc, a.bi, u.w], offs, rows, a.cols, glu)
     gpu.Job(
         p: self.ps["flux_g_open"],
         bufs: [a.w, a.sc, a.bi, u.w],
         consts: [rows * a.cols / 8],
         n: rows * a.cols / 8,
         tg: 64,
-        offs: [r0 * a.cols / 2, 2 * r0 * g, 2 * r0 * g, 0],
+        offs: offs,
     )
 
 ## `out[t * os + ob + r]` (f32) the product of row `r0 + r` (`r < rows`) of `a` by token `t` of `x`, which are halves (`x.off`
 ## counts them), as `prod_rows` for a matrix without a bias.
 pub fn FluxGk.wide(self, u FluxWide, a FluxGMat, r0 int, rows int, x FluxAt, nt int, out FluxAt, os int, ob int) List[gpu.Job]
-    [
-        self.open_rows(u, a, r0, rows),
-        flux_coop_prod_job(self.ps["wide"], [u.w, x.b, out.b], rows, a.cols, nt, os, ob, [0, 2 * x.off, 4 * out.off]),
-    ]
+    bufs := [u.w, x.b, out.b]
+    offs := [0, 2 * x.off, 4 * out.off]
+    first := self.open_rows(u, a, r0, rows, false)
+    for p in self.packed
+        return [first, p.job(false, bufs, rows, a.cols, nt, os, ob, offs)]
+    if self.coop == 0
+        return [first, self.plain_wide(bufs, rows, rows, a.cols, nt, os, ob, offs)]
+    [first, flux_coop_prod_job(self.ps["wide"], bufs, rows, a.cols, nt, os, ob, offs)]
 
 ## `prod_glu` of halves into halves: `out[t * os + ob + i]`.
 pub fn FluxGk.wide_glu(self, u FluxWide, a FluxGMat, r0 int, hw int, x FluxAt, nt int, out gpu.Buffer, os int, ob int) List[gpu.Job]
-    [
-        self.open_rows(u, a, r0, 2 * hw),
-        flux_coop_glu_job(self.ps["wide_glu"], [u.w, x.b, out], hw, a.cols, nt, os, ob, [0, 2 * x.off, 0]),
-    ]
+    bufs := [u.w, x.b, out]
+    offs := [0, 2 * x.off, 0]
+    first := self.open_rows(u, a, r0, 2 * hw, true)
+    for p in self.packed
+        return [first, p.job(true, bufs, 2 * hw, a.cols, nt, os, ob, offs)]
+    if self.coop == 0
+        return [first, self.plain_wide(bufs, hw, 2 * hw, a.cols, nt, os, ob, offs)]
+    [first, flux_coop_glu_job(self.ps["wide_glu"], bufs, hw, a.cols, nt, os, ob, offs)]
+
+## The plain kernel of `wide` (`rows` is `nw`) and `wide_glu` (twice `nw`): `nw` numbers a token.
+fn FluxGk.plain_wide(self, bufs List[gpu.Buffer], nw int, rows int, cols int, nt int, os int, ob int, offs List[int]) gpu.Job
+    gpu.Job(
+        p: self.ps["flux_g_wide"],
+        bufs: [bufs[0], bufs[1], bufs[2], bufs[2]],
+        consts: [nw, rows, cols, nt, os, ob],
+        n: nt * nw,
+        tg: 64,
+        offs: [offs[0], offs[1], offs[2], offs[2]],
+    )
 
 ## Columns `c0..c0 + w` of `nt` tokens of `c` numbers of `x` into `out[t * os ..]`, rounded to halves; all multiples of 4.
 pub fn FluxGk.halves(self, x FluxAt, c int, c0 int, w int, nt int, out gpu.Buffer, os int) gpu.Job
@@ -406,6 +462,9 @@ pub fn FluxGk.axpy(self, x gpu.Buffer, y gpu.Buffer, a float, n int) gpu.Job
 ## Runs `chunks` in order, a command buffer each, so the screen gets its turns. On Vulkan std.gpu would put them all into one
 ## submission, and Windows resets the driver when one runs for 2 seconds: there each chunk is a run of its own.
 pub fn FluxGk.run(self, chunks List[List[gpu.Job]]) ! Fail
+    if (env.get("AIL_FLUX_PROF") else "") == "gpu"
+        self.prof(chunks)?
+        return
     if self.dev.spirv() and not self.dev.cuda()
         for c in chunks
             self.dev.run_all(c) else err
@@ -413,6 +472,38 @@ pub fn FluxGk.run(self, chunks List[List[gpu.Job]]) ! Fail
         return
     self.dev.run_chunks(chunks) else err
         return flux_gerr(err)
+
+## Runs `chunks` a job at a time and says what each kind took on the device (`AIL_FLUX_PROF=gpu`): slower than a normal run, for
+## the shares. The time is the CPU's where the device reports none.
+fn FluxGk.prof(self, chunks List[List[gpu.Job]]) ! Fail
+    names := ["attention", "4-bit products", "unpacking", "products of unpacked rows", "norms", "gated sums", "the rest"]
+    mut ns := [0 for _ in names]
+    mut count := [0 for _ in names]
+    for js in chunks
+        for j in js
+            t := time.mono_ns()
+            p := self.dev.submit_chunks([[j]], 0) else err
+                return flux_gerr(err)
+            self.dev.wait_prepared(p, 0) else err
+                return flux_gerr(err)
+            took := self.dev.prepared_ns(p)
+            # by its buffers and constants
+            k := match (j.bufs.len(), j.consts.len())
+                (5, 8) => 0
+                (4, 6) => 0
+                (6, _) => 1
+                (4, 4) => 2
+                (4, 1) => 2
+                (3, 5) => 3
+                (3, 6) => 3
+                (5, 6) => 4
+                (3, 4) => 4
+                (3, 3) => 5
+                _ => 6
+            ns[k] = ns[k] + (if took > 0 then took else time.mono_ns() - t)
+            count[k] = count[k] + 1
+    parts := ["{names[i]} {ns[i] / 1000000} ms ({count[i]})" for i in 0..names.len()].join(", ")
+    io.eprint("[flux] on the device: {parts}")
 
 ## Layers and blocks a check runs: AIL_FLUX_LAYERS, or all.
 pub fn flux_layers() int
@@ -550,6 +641,29 @@ FLUX_MSL := """
                 uint u = v >> (16 * k);
                 out[2u * i + uint(k)] = half4(half(fma(a, float(u & 15u), c)), half(fma(a, float((u >> 4) & 15u), c)),
                     half(fma(a, float((u >> 8) & 15u), c)), half(fma(a, float((u >> 12) & 15u), c)));
+            }
+        }
+    }
+
+    // the plain product over halves: number r of token t, with rows == 2 nw the gated one, whose output is halves
+    kernel void flux_g_wide(device const half *w [[buffer(0)]], device const half *x [[buffer(1)]], device float *out [[buffer(2)]],
+        device half *outh [[buffer(3)]], constant int &nw [[buffer(4)]], constant int &rows [[buffer(5)]], constant int &cols [[buffer(6)]],
+        constant int &nt [[buffer(7)]], constant int &os [[buffer(8)]], constant int &ob [[buffer(9)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < nt * nw) \{
+            int t = int(i) / nw;
+            int r = int(i) % nw;
+            long xo = long(t) * long(cols);
+            long wo = long(r) * long(cols);
+            float g = 0.0f;
+            for (int k = 0; k < cols; k++) g += float(w[wo + k]) * float(x[xo + k]);
+            long o = long(t) * long(os) + long(ob + r);
+            if (rows == nw) \{
+                out[o] = g;
+            } else \{
+                wo += long(nw) * long(cols);
+                float v = 0.0f;
+                for (int k = 0; k < cols; k++) v += float(w[wo + k]) * float(x[xo + k]);
+                outh[o] = half(g / (1.0f + exp(-g)) * v);
             }
         }
     }
