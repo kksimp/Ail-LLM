@@ -1578,6 +1578,9 @@ def main():
     elif arch == "sensenova_loop":
         from snloop_ref import SnLoopModel
         m = SnLoopModel(path)
+    elif arch in ("quokka", "mallard"):
+        from q35ext_ref import MallardModel, QuokkaModel
+        m = (QuokkaModel if arch == "quokka" else MallardModel)(path)
     elif arch == "nemochonk":
         from nemo_ref import NemoModel
         m = NemoModel(path)

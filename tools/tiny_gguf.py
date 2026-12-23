@@ -211,6 +211,8 @@ def main():
         return inkling(arch, out, vocab_from, seed)
     if arch == "sensenova_loop":
         return snloop(out, vocab_from, seed, "--fixed" in sys.argv)
+    if arch in ("quokka", "mallard"):
+        return qwen35_kin(arch, out, vocab_from, seed)
     if arch == "raon1nano":
         return rnano(out, vocab_from, seed)
     if arch == "nemochonk":
@@ -808,6 +810,94 @@ def snloop(out, vocab_from, seed, fixed):
             for n in ("attn", "ffn"):
                 t(f"{p}.hc_{n}_fn.weight", rows, hc * dim)
                 t(f"{p}.hc_{n}_fn.bias", rows, sd=1.0)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def qwen35_kin(arch, out, vocab_from, seed):
+    """Qwen 3.5's layout with 6 layers of 64: attention of 4 heads and 2 key heads of 48 (16 features turned) on
+    layers 2 and 5, delta nets on the others. `quokka` maps the state after layer 3; `mallard` keeps latents of
+    64 and 32 in place of the keys and values, and past 6 positions reads 6."""
+    rng = np.random.default_rng(seed)
+    src = gguf.GGUFReader(vocab_from)
+    vocab = len(src.fields["tokenizer.ggml.tokens"].data)
+    dim, nl, hd, rot = 64, 6, 48, 16
+    att = [i in (2, 5) for i in range(nl)]
+    ranks = [{2: 64, 5: 32}.get(i, 0) for i in range(nl)]
+    w = gguf.GGUFWriter(out, arch)
+    k = lambda name, x: w.add_key_value(f"{arch}.{name}", x, kind(x))
+    for name, x in [("context_length", 4096), ("embedding_length", dim), ("block_count", nl),
+                    ("feed_forward_length", 128), ("attention.head_count", 4), ("attention.head_count_kv", 2),
+                    ("attention.key_length", hd), ("attention.value_length", hd),
+                    ("attention.layer_norm_rms_epsilon", 1e-6), ("rope.dimension_count", rot),
+                    ("rope.freq_base", 10000.0), ("ssm.conv_kernel", 4), ("ssm.state_size", 16),
+                    ("ssm.group_count", 4), ("ssm.time_step_rank", 8), ("ssm.inner_size", 128),
+                    ("full_attention_interval", 3)]:
+        k(name, x)
+    w.add_key_value(f"{arch}.rope.dimension_sections", [3, 3, 2, 0], gguf.GGUFValueType.ARRAY,
+                    sub_type=gguf.GGUFValueType.INT32)
+    if arch == "quokka":
+        k("relay_after_layer", 3)
+        w.add_key_value(f"{arch}.attention.recurrent_layers", [not a for a in att], gguf.GGUFValueType.ARRAY,
+                        sub_type=gguf.GGUFValueType.BOOL)
+    else:
+        w.add_key_value(f"{arch}.attention.kv_lora_rank", ranks, gguf.GGUFValueType.ARRAY,
+                        sub_type=gguf.GGUFValueType.INT32)
+        for name, x in [("rope_group_count", 2), ("indexer.head_count", 2), ("indexer.key_length", 32),
+                        ("indexer.rope_dimension_count", rot), ("indexer.head_weight", 0.5), ("indexer.top_k", 6)]:
+            k(f"attention.{name}", x)
+    for name, f in src.fields.items():
+        if name.startswith("tokenizer."):
+            x = f.contents()
+            if f.types[0] == gguf.GGUFValueType.ARRAY:
+                w.add_key_value(name, x, gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
+            else:
+                w.add_key_value(name, x, f.types[0])
+
+    def t(name, *shape, sd=None, one=False):
+        if one:
+            a = 1.0 + 0.1 * rng.standard_normal(shape)
+        else:
+            a = rng.standard_normal(shape) * (sd if sd is not None else 1.0 / np.sqrt(shape[-1]))
+        w.add_tensor(name, a.astype(np.float32))
+
+    t("token_embd.weight", vocab, dim, sd=1.0)
+    t("output.weight", vocab, dim, sd=0.6)
+    t("output_norm.weight", dim, one=True)
+    if arch == "quokka":
+        t("relay.weight", dim, dim)
+        t("relay.bias", dim, sd=0.3)
+    for i in range(nl):
+        p = f"blk.{i}"
+        t(f"{p}.attn_norm.weight", dim, one=True)
+        t(f"{p}.post_attention_norm.weight", dim, one=True)
+        for n, a, b in (("gate", 128, dim), ("up", 128, dim), ("down", dim, 128)):
+            t(f"{p}.ffn_{n}.weight", a, b)
+        if att[i]:
+            t(f"{p}.attn_q.weight", 2 * 4 * hd, dim)
+            t(f"{p}.attn_k.weight", 2 * hd, dim)
+            t(f"{p}.attn_output.weight", dim, 4 * hd)
+            t(f"{p}.attn_q_norm.weight", hd, one=True)
+            t(f"{p}.attn_k_norm.weight", hd, one=True)
+            if arch == "quokka":
+                t(f"{p}.attn_v.weight", 2 * hd, dim)
+            else:
+                t(f"{p}.attn_kv_a_mqa.weight", ranks[i] + 2 * rot, dim)
+                t(f"{p}.attn_k_b.weight", 2, ranks[i], hd - rot, sd=1.0 / np.sqrt(ranks[i]))
+                t(f"{p}.attn_v_b.weight", 2, hd, ranks[i])
+                t(f"{p}.indexer.attn_k.weight", 32, dim)
+                t(f"{p}.indexer.attn_q_b.weight", 64, dim)
+        else:
+            t(f"{p}.attn_qkv.weight", 256, dim)
+            t(f"{p}.attn_gate.weight", 128, dim)
+            t(f"{p}.ssm_beta_alpha.weight", 16, dim)
+            t(f"{p}.ssm_conv1d.weight", 256, 4, sd=0.5)
+            t(f"{p}.ssm_out.weight", dim, 128)
+            t(f"{p}.ssm_dt.bias", 8, sd=0.5)
+            w.add_tensor(f"{p}.ssm_a", -(0.05 + 4.0 * rng.random(8)).astype(np.float32))
+            t(f"{p}.ssm_norm.weight", 16, one=True)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
