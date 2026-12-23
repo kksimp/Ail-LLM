@@ -1600,6 +1600,16 @@ bytes for 32 4-bit floats) as Q5_0, 22 bytes; its form with two scales (type 100
 26.25 bytes, or F16 where Q6_K can't hold the scales; and the 8-bit one (type 103, 33 bytes) as Q8_0,
 34 bytes. So a 30B ROCmFP4 file of 15 GB takes about 20.
 
+ATX files (`src/llm/atx.ail`), made for the llamAmpere fork, store 16 rows together with their
+columns turned by a Hadamard matrix: GGUF types 116, 117 and 114 (3, 4 and 5 bits a weight) and 129
+and 130 (3 and 4 bits with fewer scales) are read from overlapping 16-bit states, type 131 (6.5
+bits) from pairs of levels. The experts run from the file as they are, in both modes on the same
+kernels. The other matrices become Q8_0 as the file loads, value for value, and what reads the same
+inputs is turned with them, so a file with such matrices (Qwen 4's, not Inkling 2's) is written out
+once at each load. `AIL_LLM_ATX=q8_0` makes the experts Q8_0 too: about twice as fast to decode, for
+twice the memory or more. The files' types 151 and 155 and those of Qwen 3.8 (110 to 112, 118 to
+128) can't be read yet.
+
 Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
 value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
 and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
