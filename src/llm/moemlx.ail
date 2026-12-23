@@ -1,0 +1,143 @@
+# The experts of an MLX mixture (mlxg.ail) through moe.ail: 4-bit matrices in
+# groups with a scale and a bias each, one after the other as mlx-lm writes
+# them (`switch_mlp`), or each expert's tensors on their own (older files).
+# So a matrix of an expert is not a cut of one tensor: `Moe.xo` says where its
+# weights, scales and biases start. The products are quant.ail's
+# (`pack_k_from`, `rows4_k`), so each number is `matvec`'s.
+
+## Expert `e`'s matrix of `q` (its first expert's place, the settings of all
+## of them): `kind` 0 gate, 1 up, 2 down; `rows` of it.
+fn mlx_expert(mo Moe, q QLin, e int, kind int, rows int) QLin
+    at := 3 * (3 * e + kind)
+    QLin(
+        woff: mo.xo[at],
+        soff: mo.xo[at + 1],
+        boff: mo.xo[at + 2],
+        rows: rows,
+        cols: q.cols,
+        bits: q.bits,
+        group: q.group,
+        bias: [],
+        accel: q.accel,
+        act8: q.act8,
+        act16: q.act16,
+        tasks: q.tasks,
+        fmt: q.fmt,
+        aux: [],
+    )
+
+## Whether the matrices `ms` run on one thread through `mlx_seq`: MLX 4-bit
+## on the CPU, no biases.
+fn mlx_seq_ok(ms List[QLin]) bool
+    ms.all(|q| q.fmt == FMT_MLX and q.bits == 4 and not q.accel and q.bias.len() == 0)
+
+## Whether `b` takes its inputs packed as `a` does.
+fn mlx_packs_alike(a QLin, b QLin) bool
+    a.cols == b.cols and a.group == b.group and a.act8 == b.act8 and a.act16 == b.act16
+
+## The tokens `ts` packed for the matrix `q`: `pack_k_from`, but one exact
+## token's planes as they are where the kernels are fused, as `rows4` gives
+## them (the lanes of `block_i8` took a slower kernel).
+fn mlx_pack(ts List[PackTok], q QLin, bf List[float]) PackedK
+    mut p := pack_k_from(ts, q, q.cols)
+    if ts.len() == 1
+        and not q.act8
+        and q.act16 == 0
+        and fused()
+        and (rows_kernel(bf) or in_place(q, bf))
+        p.xt = part_bytes(ts[0].p, 3)
+    p
+
+## `matvecs_each` for `mlx_seq_ok` matrices: each input packed in a task of
+## one parallel loop, then all the rows in one, where a matrix at a time took
+## two loops for each expert.
+fn mlx_matvecs_each(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) List[List[float]]
+    ps := [mlx_pack([pack_tok(xs[i], ms[i], ms[i].cols)], ms[i], bf) par for i in 0..ms.len()]
+    mut total := 0
+    for q in ms
+        total += q.rows
+    rs := task_rows(ms[0], total)
+    parts := [
+        mlx_rows_each(d, ms, bf, i * rs, total.min((i + 1) * rs), ps) par
+        for i in 0..(total + rs - 1) / rs
+    ]
+    split_1(parts, ms)
+
+## Rows `a` to `b - 1` of `ms` stacked, matrix `i` against `ps[i]`.
+fn mlx_rows_each(d bytes, ms List[QLin], bf List[float], a int, b int, ps List[PackedK]) List[float]
+    mut out := List[float]()
+    out.reserve(b - a)
+    mut base := 0
+    for i in 0..ms.len()
+        lo := a.max(base) - base
+        hi := b.min(base + ms[i].rows) - base
+        if lo < hi
+            rows4_k(mut out, d, ms[i], bf, lo, hi, ps[i])
+        base += ms[i].rows
+    out
+
+## `matvecs_k` on this thread (`seq_products`) for `mlx_seq_ok` matrices.
+fn mlx_seq(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) List[List[List[float]]]
+    nt := xs.len()
+    mut p := mlx_pack([pack_tok(x, ms[0], ms[0].cols) for x in xs], ms[0], bf)
+    mut outs := List[List[List[float]]]()
+    for i in 0..ms.len()
+        if i > 0 and not mlx_packs_alike(ms[i - 1], ms[i])
+            p = mlx_pack([pack_tok(x, ms[i], ms[i].cols) for x in xs], ms[i], bf)
+        ys := stack_rows_k(d, [ms[i]], bf, 0, ms[i].rows, p)
+        outs.push([od_col(ys, t, nt, ms[i].rows) for t in 0..nt])
+    outs
+
+## Each token of `he` packed once for all of its experts (`mlx_expert_task`),
+## or nothing where the experts do not take it so.
+fn mlx_toks(mo Moe, he List[List[float]]) List[PackTok]
+    if mo.xo.is_empty() or mo.weight_before or mo.ungated
+        return []
+    g := expert_gate(mo, 0)
+    u := expert_up(mo, 0)
+    if not mlx_seq_ok([g, u, expert_down(mo, 0)]) or not mlx_packs_alike(g, u)
+        return []
+    [pack_tok(he[j], g, g.cols) par for j in 0..he.len()]
+
+## `expert_task` for the tokens `tj` from `mlx_toks`: the same numbers. The
+## activation runs over the outputs of gate and up as the kernel leaves them,
+## a row's tokens side by side.
+fn mlx_expert_task(m Model, mo Moe, e int, pts List[PackTok], tj List[int]) List[List[float]]
+    g := expert_gate(mo, e)
+    u := expert_up(mo, e)
+    dn := expert_down(mo, e)
+    nt := tj.len()
+    p := mlx_pack([pts[j] for j in tj], g, m.bf)
+    acts := moe_act(
+        mo,
+        stack_rows_k(m.d, [g], m.bf, 0, g.rows, p),
+        stack_rows_k(m.d, [u], m.bf, 0, u.rows, p),
+    )
+    q := mlx_pack([pack_tok(od_col(acts, t, nt, g.rows), dn, dn.cols) for t in 0..nt], dn, m.bf)
+    od := stack_rows_k(m.d, [dn], m.bf, 0, dn.rows, q)
+    [od_col(od, t, nt, dn.rows) for t in 0..nt]
+
+## The products of both ways are `matvec`'s, exact and in the 8-bit mode.
+@test fn mlx_experts_match_one_at_a_time()
+    bf := f16_table()
+    d, m0 := test_layer(37, 128, 4)
+    for act8 in [false, true]
+        mut m := m0
+        m.act8 = act8
+        # An expert has no biases (`mlx_seq_ok`).
+        m.bias = []
+        for nt in [1, 2, steps_max(act8)]
+            xs := [
+                [
+                    (1.3 * c.to_float() + 0.41 * t.to_float()).sin() * (1.0 + t.to_float())
+                    for c in 0..128
+                ]
+                for t in 0..nt
+            ]
+            ys := mlx_seq(d, [m, m], bf, xs)
+            zs := mlx_matvecs_each(d, [m for _t in 0..nt], bf, xs)
+            for t in 0..nt
+                y := matvec(d, m, bf, xs[t])
+                assert_eq(ys[0][t], y)
+                assert_eq(ys[1][t], y)
+                assert_eq(zs[t], y)
