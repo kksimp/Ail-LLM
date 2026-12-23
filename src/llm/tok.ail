@@ -43,6 +43,8 @@ pub struct Tokenizer
     ## Special tokens that take the white space after them (llama.cpp's
     ## RSTRIP attribute).
     rstrip List[int] = []
+    ## Special tokens that take the white space before them (LSTRIP).
+    lstrip List[int] = []
     ## The token put after a prompt (`encode_prompt`), -1 for none.
     pub eos_add int = -1
     ## The unknown token, -1 for none.
@@ -52,6 +54,18 @@ pub struct Tokenizer
     ## runs of white space as one (`remove_extra_whitespaces`), and NFC first.
     pub add_space bool = false
     pub prepend_first bool = false
+    ## Metaspace's prepend scheme "always" (BPE): each piece starts with a
+    ## U+2581, and each U+2581 starts a word.
+    pub prepend_always bool = false
+    ## The model "whitespace": white space is dropped, the rest in lowercase
+    ## when `ws_lower`.
+    ws_drop bool = false
+    ws_lower bool = false
+    ## The hybrid DNA tokenizer (tok_dna.ail): the ids of `<dna>`, `</dna>`
+    ## and `<oov>`, none for another model; `dna_tags` finds DNA outside the
+    ## tags too.
+    dna_ids List[int] = []
+    dna_tags bool = false
     pub remove_ws bool = false
     pub nfc bool = false
     ## A Metaspace pre-tokenizer's `split`: each word (from a U+2581 on)
@@ -59,6 +73,9 @@ pub struct Tokenizer
     pub split_words bool = false
     ## The score of an unknown character in a UGM model.
     unk_score float = 0.0
+    ## The ids of a UGM model's byte tokens `<0x00>` to `<0xFF>` when it has
+    ## all of them, for unknown characters; else none.
+    ugm_bytes List[int] = []
     ## WordPiece's normalizer (tok_wpm.ail): lowercase, and accents taken off.
     pub wpm_lower bool = true
     pub wpm_strip bool = true
@@ -92,11 +109,27 @@ EOG_TEXTS := [
     "<|ifm|im_end|>",
 ]
 
-## Fills `t.eog` from its special tokens (`EOG_TEXTS`).
+## Fills `t.eog` from its special tokens (`EOG_TEXTS`), then takes out the
+## two that some vocabularies use inside an answer, as llama.cpp does:
+## `<|end|>` beside `<|return|>` and `<|call|>` (gpt-oss: the end of a
+## message, not of the answer) or `<|flush|>` and `<|calls|>` (Solar Open),
+## and `</s>` where it is a normal token.
 fn set_eog(mut t Tokenizer)
     for sp in t.specials
         if EOG_TEXTS.contains(sp.0) and not t.eog.contains(sp.1)
             t.eog.push(sp.1)
+    texts := [t.text_of(id).text() for id in t.eog if id >= 0 and id < t.size]
+    call := texts.contains("<|call|>") or texts.contains("<|calls|>")
+    if call and (texts.contains("<|return|>") or texts.contains("<|flush|>"))
+        t.eog = [id for id in t.eog if t.text_of(id) != b"<|end|>"]
+    if texts.contains("<|tool_response>")
+        or texts.contains("<|plamo:eos|>")
+        or t.vocab_has(b"<rfl:parameter name=\"")
+        t.eog = [id for id in t.eog if t.text_of(id) != b"</s>"]
+
+## Whether a token of the vocabulary has the text `b`.
+fn Tokenizer.vocab_has(self, b bytes) bool
+    self.find(b, 0, b.len()) >= 0
 
 ## The tokenizer's pre-tokenizer: its own, else Qwen2's (llama.cpp's
 ## `qwen2`), the default of the tables made before a file named one.
@@ -119,109 +152,122 @@ fn whole_piece_id(t Tokenizer, b bytes) int
     e := bytes.from_list(enc)
     t.find(e, 0, e.len())
 
-## BPE over ids: start from the piece's byte tokens and merge the adjacent
-## pair of lowest rank, every occurrence left to right, until none merges.
-## A byte with no token (HunyuanOCR's `\r`) is dropped, as llama.cpp drops
-## a symbol whose bytes have no tokens.
+## The text of raw UTF-8 BPE's token for byte `x`.
+fn hex_token(t Tokenizer, x u8) int
+    hx := "<0x{bytes.from_list([x]).hex().to_upper()}>".to_bytes()
+    t.find(hx, 0, hx.len())
+
+## BPE over the bytes of a piece: the adjacent pair of lowest rank merges
+## first, the leftmost of equals, until none merges. A byte with no token
+## (HunyuanOCR's `\r`) is dropped, and a merged text that is no token becomes
+## its bytes' tokens, as in llama.cpp.
 fn bpe(t Tokenizer, piece bytes) List[int]
-    mut syms := [t.byte_ids[x.to_int()] for x in piece]
-    while syms.len() > 1
-        mut best := -1
-        mut best_rank := 0
-        mut merged := 0
-        for i in 0..syms.len() - 1
-            m := t.merge(syms[i], syms[i + 1])
-            if m >= 0 and (best < 0 or m / ID_LIMIT < best_rank)
-                best = i
-                best_rank = m / ID_LIMIT
-                merged = m % ID_LIMIT
-        if best < 0
-            break
-        a := syms[best]
-        b := syms[best + 1]
-        mut next := syms[..best]
-        mut i := best
-        while i < syms.len()
-            if i + 1 < syms.len() and syms[i] == a and syms[i + 1] == b
-                next.push(merged)
-                i += 2
-            else
-                next.push(syms[i])
-                i += 1
-        syms = next
-    [x for x in syms if x >= 0]
+    n := piece.len()
+    mut y := Syms(
+        st: [i for i in 0..n],
+        ln: [1 for _i in 0..n],
+        pv: [i - 1 for i in 0..n],
+        nx: [if i + 1 == n then -1 else i + 1 for i in 0..n],
+        ids: [t.byte_ids[x.to_int()] for x in piece],
+    )
+    merge_syms(t, piece, false, mut y)
+    mut out := List[int]()
+    for k in 0..n
+        if y.ln[k] == 0
+            continue
+        if y.ids[k] < t.size
+            if y.ids[k] >= 0
+                out.push(y.ids[k])
+            continue
+        for x in piece[y.st[k]..y.st[k] + y.ln[k]]
+            id := t.byte_ids[x.to_int()]
+            if id >= 0
+                out.push(id)
+    out
 
 ## BPE over a raw UTF-8 piece (Gemma 4, llama.cpp's BPE session without
 ## byte encoding): each character's token to start, merged as `bpe` merges;
-## a character with no token never merges and becomes its bytes' `<0xNN>`
-## tokens. A piece of newlines alone that is a token is that token.
-fn bpe_raw(t Tokenizer, piece bytes) List[int]
-    if piece.len() > 0 and not piece.to_list().any(|c| c.to_int() != 10)
+## what ends as no token becomes its bytes' `<0xNN>` tokens, or the unknown
+## token (`unk`, Soprano). With `lines` (Gemma 4, mmBERT) a piece of
+## newlines alone that is a token is that token.
+fn bpe_raw(t Tokenizer, piece bytes, lines bool, unk bool) List[int]
+    if lines and piece.len() > 0 and not piece.to_list().any(|c| c.to_int() != 10)
         id := t.find(piece, 0, piece.len())
         if id >= 0
             return [id]
-    # Each character: its id, or -1 with its bytes kept beside.
-    mut syms := List[int]()
-    mut chars := List[bytes]()
-    mut i := 0
-    while i < piece.len()
-        c := piece[i].to_int()
-        w := if c >= 0xF0 then 4 elif c >= 0xE0 then 3 elif c >= 0xC0 then 2 else 1
-        e := (i + w).min(piece.len())
-        syms.push(t.find(piece, i, e))
-        chars.push(piece[i..e])
-        i = e
-    while syms.len() > 1
-        mut best := -1
-        mut best_rank := 0
-        mut merged := 0
-        for k in 0..syms.len() - 1
-            if syms[k] >= 0 and syms[k + 1] >= 0
-                m := t.merge(syms[k], syms[k + 1])
-                if m >= 0 and (best < 0 or m / ID_LIMIT < best_rank)
-                    best = k
-                    best_rank = m / ID_LIMIT
-                    merged = m % ID_LIMIT
-        if best < 0
-            break
-        a := syms[best]
-        b := syms[best + 1]
-        mut next := syms[..best]
-        mut nchars := chars[..best]
-        mut k := best
-        while k < syms.len()
-            if k + 1 < syms.len() and syms[k] == a and syms[k + 1] == b
-                next.push(merged)
-                nchars.push(chars[k].concat(chars[k + 1]))
-                k += 2
-            else
-                next.push(syms[k])
-                nchars.push(chars[k])
-                k += 1
-        syms = next
-        chars = nchars
+    mut y := char_syms(t, piece)
+    merge_syms(t, piece, false, mut y)
     mut out := List[int]()
-    for k in 0..syms.len()
-        if syms[k] >= 0
-            out.push(syms[k])
+    for k in 0..y.st.len()
+        if y.ln[k] == 0
+            continue
+        if y.ids[k] >= 0 and y.ids[k] < t.size
+            out.push(y.ids[k])
+        elif unk
+            out.push(t.unk)
         else
-            for c in chars[k]
-                hx := "<0x{bytes.from_list([c]).hex().to_upper()}>".to_bytes()
-                id := t.find(hx, 0, hx.len())
+            for x in piece[y.st[k]..y.st[k] + y.ln[k]]
+                id := hex_token(t, x)
                 if id >= 0
                     out.push(id)
     out
 
-fn encode_plain(t Tokenizer, pre Pre, s str, mut out List[int], mut seen Map[str, List[int]])
-    for p in pre_split(pre, s)
+## `words` for Metaspace's prepend scheme "always": a U+2581 before each that
+## has none, then cut before every U+2581; runs of newlines stay.
+fn metaspace_words(words List[str]) List[str]
+    mut out := List[str]()
+    for w in words
+        if not w.chars().any(|c| c != '\n')
+            out.push(w)
+            continue
+        parts := w.split("\u{2581}")
+        for k, part in parts.enumerate()
+            if k > 0 or part != ""
+                out.push("\u{2581}{part}")
+    out
+
+## The words BPE runs on in the text `s` (`first`: at the start of the input).
+fn bpe_words(t Tokenizer, pre Pre, s str, first bool) List[str]
+    if t.ws_drop
+        x := if t.ws_lower then codes_text([cpt_lower(c.code()) for c in s.chars()]) else s
+        return [w for w in pre_split(pre, x) if not w.chars().any(|c| is_white(c.code()))]
+    mut x := s
+    if first and t.prepend_first and not s.starts_with(" ") and not s.starts_with("\u{2581}")
+        x = "\u{2581}{s}"
+    words := pre_split(pre, x)
+    if t.prepend_always then metaspace_words(words) else words
+
+fn encode_plain(
+    t Tokenizer,
+    pre Pre,
+    s str,
+    first bool,
+    mut out List[int],
+    mut seen Map[str, List[int]],
+)
+    lines := pre.kind == "GEMMA4" or pre.kind == "MMBERT"
+    unk := pre.kind == "SOPRANO"
+    for p in bpe_words(t, pre, s, first)
         if known := seen.get(p)
             out.extend(known)
         else
             pb := p.to_bytes()
             whole := if t.ignore_merges then whole_piece_id(t, pb) else -1
-            ids := if whole >= 0 then [whole] elif pre.raw then bpe_raw(t, pb) else bpe(t, pb)
+            ids := if whole >= 0 then [whole] elif pre.raw then bpe_raw(
+                t,
+                pb,
+                lines,
+                unk,
+            ) else bpe(t, pb)
             out.extend(ids)
             seen[p] = ids
+
+## `encode_plain` for one text on its own.
+fn plain_ids(t Tokenizer, pre Pre, s bytes) List[int]
+    mut out := List[int]()
+    mut seen := Map[str, List[int]]()
+    encode_plain(t, pre, s.text(), false, mut out, mut seen)
+    out
 
 ## Whether byte `c` is white space to C's `isspace`.
 fn is_c_space(c int) bool
@@ -231,7 +277,8 @@ fn is_c_space(c int) bool
 ## (`tokenizer_st_partition`): each piece is (id, from, to), a special token's
 ## id or -1 for the text `s[from..to]`. Each special token in turn, the
 ## longest texts first, is cut out of every text piece left, left to right;
-## one with the RSTRIP attribute takes the white space after it.
+## one with the RSTRIP attribute takes the white space after it, one with
+## LSTRIP the white space before it.
 fn partition(t Tokenizer, s bytes) List[(int, int, int)]
     mut frags := List[(int, int, int)]()
     if s.len() > 0
@@ -242,6 +289,7 @@ fn partition(t Tokenizer, s bytes) List[(int, int, int)]
         if text.len() == 0
             continue
         rs := t.rstrip.contains(id)
+        ls := t.lstrip.contains(id)
         mut next := List[(int, int, int)]()
         for f in frags
             if f.0 >= 0
@@ -252,8 +300,11 @@ fn partition(t Tokenizer, s bytes) List[(int, int, int)]
             while true
                 if at := s[from..end].find(text)
                     m := from + at
-                    if m > from
-                        next.push((-1, from, m))
+                    mut e := m
+                    while ls and e > from and is_c_space(s[e - 1].to_int())
+                        e -= 1
+                    if e > from
+                        next.push((-1, from, e))
                     next.push((id, m, m + text.len()))
                     from = m + text.len()
                     if rs
@@ -279,11 +330,13 @@ pub fn encode(t Tokenizer, s str) List[int]
     if t.kind == KIND_BPE
         mut seen := Map[str, List[int]]()
         pre := t.pre_tokenizer()
-        for f in frags
+        for k, f in frags.enumerate()
             if f.0 >= 0
                 out.push(f.0)
+            elif t.dna_ids.len() == 3
+                out.extend(dna_encode(t, b[f.1..f.2], |x| plain_ids(t, pre, x)))
             else
-                encode_plain(t, pre, b[f.1..f.2].text(), mut out, mut seen)
+                encode_plain(t, pre, b[f.1..f.2].text(), k == 0, mut out, mut seen)
     elif t.kind == KIND_WPM
         for f in frags
             if f.0 >= 0

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A tiny random Clef decision file on another backbone, for checking `ail-llm decide`
 against llama-server's /v1/systemone where no real checkpoint fits the machine (clef-omni
-is a 30B mixture of experts). The backbone comes from tools/tiny_gguf.py; this adds a
+is a 30B mixture of experts, clef2 larger still). The backbone comes from tools/tiny_gguf.py
+(clef2's from tools/reinit_gguf.py on a tiny Qwen4-Exp checkpoint); this adds a
 random Clef head (2 routing and 2 joint blocks, 32 wide, 4 heads), the `{arch}.decision.*`
 keys and the `systemone` template of a real Clef file, and renames the architecture.
 
