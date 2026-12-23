@@ -2443,7 +2443,7 @@ Models are picked from `--models` by each file's `general.architecture`, as aces
 | `--src-audio WAV` | source audio (cover, repaint, lego...): PCM 16/24 bit or float, any rate (resampled to 48 kHz) |
 | `--ref-audio WAV` | reference audio for the timbre |
 | `--vae-chunk N`, `--vae-overlap N` | the VAE's tiles in latent frames (1024, 64) |
-| `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`) |
+| `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`); where no GPU can be opened, or it lacks the kernels, a line on standard error says so and the song is made on the CPU |
 | `--dump DIR` | acestep.cpp's dumps: `noise.bin`, `context.bin`, `enc_hidden.bin`, `dit_output.bin` |
 | `--act f32\|8` | the text side's products (encoders, detokenizer): `f32`, the default, in single precision, near what acestep.cpp's Metal build does; `8` rounds their inputs to 8 bits as its CPU build does. The DiT is not changed by it: 8-bit activations on the CPU, single precision on the GPU. `--exact`, the old name of `f32`, is still accepted |
 
@@ -3124,7 +3124,7 @@ largest ctc difference.
 
 `--gpu` ([src/media/w2v_gpu.ail](../src/media/w2v_gpu.ail)) runs the whole model on the system's GPU
 through `std.gpu` (Metal, Vulkan or CUDA), from the 16 kHz samples to the letters' scores; the softmax and
-the alignment stay on the CPU. The first convolution's output is made in parts and never held whole, since
+the alignment stay on the CPU. Where no GPU can be opened, a line on standard error says so and the CPU does it all. The first convolution's output is made in parts and never held whole, since
 its norm is over the window. On Metal the products, the convolutions but the first, and the attention run on
 the SIMD-group kernels of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gpu_simd.ail), with the weights in
 half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
@@ -3267,6 +3267,7 @@ gives the reference runner's picture.
 | `--size N` | a square picture N wide (1024); `--width W --height H` for others, multiples of 16 |
 | `--steps N` | sampler steps (4, the model's) |
 | `--verbose` | each stage's time |
+| `--gpu` | the transformer's steps on the GPU; where no GPU can be opened, a line on standard error says so and the CPU does them |
 
 The 4-bit matrices are repacked once at load as Q4_0 blocks (MLX's `s * q + b` is
 `s * (q - 8) + (b + 8 * s)`; the second part is a product of the inputs' group sums), so the
@@ -3347,9 +3348,16 @@ output with the reference program's (PyTorch, onnxruntime, ncnn, acestep.cpp, ml
 | `--only demucs,clap` | only these commands |
 | `--edge` | odd inputs instead: silence, mono, other rates and sample formats, 50 ms, one sample, empty, clipped, damaged and compressed files. Where the reference takes the input, the outputs are compared; where it does not, the command must fail with a message and no output |
 | `--long` | ten minutes of input |
+| `--quick` | short inputs, 3 to 11 s |
+| `--gpu` | each command three times: on the CPU, on the GPU (against the reference, and against the CPU's output), and with a GPU that cannot be opened, where the CPU has to do the work and standard error has to say so, or the command stops with a message and runs again without `--gpu` as Lyric Studio does. The lyric assistant also runs as `serve`: pieces over standard input, and `"stream": true` over HTTP |
 
 The references' answers stay in `WORK/ref`, so a second run only runs `ail-llm`. `WORK/results.jsonl` keeps every result. Song
 planner codes are sampled, so only their count, the prompt's ids and the first code's scores are compared.
+
+`tools/media/accept/accept-mac.sh` is `--gpu` for a Mac: short inputs (`SIZES="quick main"`: then the main cases), Metal against
+the CPU path only, so no reference program is installed. It uses the models it finds on the internal disk, skips the other
+commands, copies and deletes no model, and stops with under 10 GB free or with Discord open. On Linux without a GPU,
+`VK_ICD_FILENAMES` naming Mesa's lavapipe runs the plain kernels; the SIMD-group and half-precision ones need a real GPU.
 
 ## Layout
 
