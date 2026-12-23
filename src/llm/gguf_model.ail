@@ -1510,11 +1510,70 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
     g.act8 = wide_iq
     load_gguf_with(path, d, g, mapped, mode)
 
+## Architectures whose llama.cpp graph reads a cap of the logits.
+CAP_ARCHS := [
+    "beam",
+    "gemma2",
+    "gemma3",
+    "gemma3n",
+    "gemma4",
+    "grok",
+    "inkling2",
+    "mistral-large4",
+    "muse-glimmer",
+    "muse-spark",
+]
+
+## Whether layer `p` names its two norms the other way round, as Falcon 40B
+## does: `attn_norm` is the MLP's (`ln_mlp`), `attn_norm_2` the attention's
+## (`ln_attn`).
+fn norms_swapped(g Gguf, arch str, p str) bool
+    arch == "falcon" and g.tensors.contains("{p}.attn_norm_2.weight")
+
+## Whether llama.cpp's own saver wrote the file (`llama_model_save_to_file`,
+## as llama-finetune does): it writes every setting it knows, so also those
+## of other architectures, here the hybrid RWKV's and Swin's.
+fn saver_file(g Gguf, arch str) bool
+    g.meta.contains("{arch}.swin_norm") and g.meta.contains("{arch}.time_mix_extra_dim")
+
+## `g` without the settings its saver wrote as 0 because they are unset
+## (`saver_file`): numbers and arrays of zeros, which would otherwise read as
+## settings (an epsilon of 0, streams written with a weight of 0). Two
+## switches and the rotated width keep their 0: a missing one means another
+## value. The
+## logit caps are written as 30 and 50 where the architecture has none.
+fn drop_unset(d bytes, g Gguf, arch str) Gguf ! Fail
+    keep := ["{arch}.attention.causal", "{arch}.use_parallel_residual", "{arch}.rope.dimension_count"]
+    caps := ["{arch}.final_logit_softcapping", "{arch}.attn_logit_softcapping"]
+    mut meta := Map[str, GVal]()
+    for k, v in g.meta
+        own := k.starts_with("{arch}.") or k.starts_with("xielu.")
+        if own and not keep.contains(k) and val_unset(d, v)?
+            continue
+        if caps.contains(k) and not CAP_ARCHS.contains(arch)
+            continue
+        meta[k] = v
+    mut out := g
+    out.meta = meta
+    out
+
+## Whether the value `v` is 0, false or an array of only those.
+fn val_unset(d bytes, v GVal) bool ! Fail
+    if v.ty == GGUF_STR
+        return false
+    if v.ty != GGUF_ARR
+        return v.i == 0 and v.f == 0.0
+    if v.ety == GGUF_STR
+        return false
+    gguf_floats(d, v)?.all(|x| x == 0.0)
+
 ## `load_gguf_as` of the bytes `d` with the header `g` (a GGUF file's, or an
 ## MLX directory's made by `mlx_gguf`); `mapped` whether `d` is a mapping.
 fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fail
     mut g := g0
     mut arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
+    if saver_file(g, arch)
+        g = drop_unset(d, g, arch)?
     base := decision_base(g, arch)
     if base != ""
         if mode != LOAD_DECIDE
@@ -1539,6 +1598,9 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             |n| n.ends_with(".scale") and g.tensors.contains(n.replace(".scale", ".weight")),
         )
             return Fail(msg: "{path}: weight scales ({sc}) are not supported yet for {arch}")
+    # MPT's AWQ files divide the MLP's activations by a scale each.
+    if g.names.any(|n| n.ends_with(".ffn.act.scales"))
+        return Fail(msg: "{path}: MPT's activation scales (AWQ files) are not supported yet")
     if arch == "bailingmoe3" and g.meta.contains("{arch}.rope.dimension_sections")
         return Fail(msg: "{path}: Ling 3's M-RoPE (vision) files are not supported yet")
     dim := meta_int(g, "{arch}.embedding_length")?
@@ -1558,8 +1620,9 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         return Fail(msg: "the GGUF metadata has no {arch}.attention.head_count")
     kvl := meta_layers(d, g, "{arch}.attention.head_count_kv", n_layers, hl)?
     # A KV head count of 0 marks a layer without attention (LFM2's short
-    # convolutions, lfm.ail).
+    # convolutions, lfm.ail), and so may a head count of 0 beside it.
     akv := [c for c in kvl if c != 0]
+    ahl := [hl[i] for i in 0..n_layers if hl[i] != 0 or kvl[i] != 0]
     # Values narrower than the keys run as per-layer heads (vheads.ail).
     vd0 := if v := g.meta.get("{arch}.attention.value_length") then v.i else 0
     kd0 := if k := g.meta.get("{arch}.attention.key_length") then k.i else 0
@@ -1569,8 +1632,12 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     # (`kv_lora_rank_swa` and the other `*_swa` keys on the window layers):
     # each runs them itself (mla.ail `Mla.tail`), not as per-layer heads.
     mla_own := g.meta.contains("{arch}.attention.kv_lora_rank_swa")
-    vheads := (arch == "quark" or hl.any(|x| x != hl[0]) or akv.any(|x| x != akv[0]) or narrow_v)
+    # The absorbed form (`attn_k_b`) runs as one key and value head for all,
+    # each layer with its own query heads (`Mla.nh`).
+    absorbed := [i for i in 0..n_layers].any(|i| g.tensors.contains("blk.{i}.attn_k_b.weight"))
+    vheads := (arch == "quark" or ahl.any(|x| x != ahl[0]) or akv.any(|x| x != akv[0]) or narrow_v)
         and not mla_own
+        and not absorbed
     if vheads
         and (hl.any(|x| x == 0) or kvl.any(|x| x == 0) or [i for i in 0..n_layers].any(|i| hl[i] % kvl[i] != 0))
         return Fail(msg: "{path}: layers without attention or with uneven head groups are not supported yet")
@@ -1622,8 +1689,6 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             return Fail(msg: "{path}: layers without an MLP are not supported yet")
     # Latent attention runs as one key and value head a query head.
     mut n_kv := if akv.is_empty() then heads else akv[0]
-    # The absorbed form (`attn_k_b`) runs as one key and value head for all.
-    absorbed := [i for i in 0..n_layers].any(|i| g.tensors.contains("blk.{i}.attn_k_b.weight"))
     if (mla and not absorbed) or vheads
         n_kv = heads
     gemma := arch == "gemma"
@@ -1650,6 +1715,10 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     # SmallThinker's window is 4096 whatever its file says (llama.cpp).
     if arch == "smallthinker" and swa > 0
         swa = 4096
+    # LFM2's window, where its file has one, is every attention layer's.
+    lfm_swa := arch == "lfm2" and g.meta.contains("lfm2.attention.sliding_window")
+    if lfm_swa
+        swa = meta_int(g, "lfm2.attention.sliding_window")?
     mut pattern := swa_pattern(arch)
     if pt := g.meta.get("{arch}.attention.sliding_window_pattern")
         if pt.ty != 9
@@ -1668,6 +1737,8 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         if pt.ty == 9
             flags := gguf_ints(d, pt)?
             swa_layer = [swa > 0 and i < flags.len() and flags[i] != 0 for i in 0..n_layers]
+    if lfm_swa
+        swa_layer = [swa > 0 for _i in 0..n_layers]
     # EXAONE 4 with no window layer has no window, and every layer rotates
     # (llama.cpp's exaone4 loader).
     if arch == "exaone4" and not swa_layer.any(|x| x)
@@ -1732,6 +1803,12 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
                 nz := gd.nv * gd.hv
                 lq = glin_rows(both, dt, 0, both.rows - nz)
                 lk = glin_rows(both, dt, both.rows - nz, both.rows)
+            elif gd.fused
+                lq = glin(d, g, "{p}.ssm_in")?
+                lk = lq
+                nz := gd.nv * gd.hv
+                if lq.rows != gdn_conv(gd) + nz
+                    return Fail(msg: "{p}.ssm_in: {lq.rows} rows, expected {gdn_conv(gd) + nz}")
             else
                 lq = glin(d, g, "{p}.attn_qkv")?
                 lk = glin(d, g, "{p}.attn_gate")?
@@ -1814,7 +1891,7 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             lg = gu.0
             lu = gu.1
             ld = glin(d, g, "{p}.ffn_down")?
-        # The MLP's norm: `ffn_norm`, else Falcon 40B's `attn_norm_2`, else
+        # The MLP's norm: `ffn_norm`, else `attn_norm_2`, else
         # (gpt-oss, Seed-OSS) `post_attention_norm`, which is then not a post
         # norm.
         mut n2 := if g.tensors.contains("{p}.ffn_norm.weight") then "{p}.ffn_norm" else "{p}.attn_norm_2"
@@ -1840,6 +1917,10 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             or arch == "glm4moe"
             n2 = "{p}.post_attention_norm"
             p1 = "{p}.no_post_attention_norm.weight"
+        swapped := norms_swapped(g, arch, p)
+        n1 := if swapped then "{p}.attn_norm_2" else "{p}.attn_norm"
+        if swapped
+            n2 = "{p}.attn_norm"
         layers.push(Layer(
                 q: lq,
                 k: lk,
@@ -1849,11 +1930,11 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
                 up: lu,
                 down: ld,
                 # HRM-Text's and Talkie's norms have no weights: ones.
-                ln1: if NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec_opt(d, g, "{p}.attn_norm.weight")?,
+                ln1: if NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec_opt(d, g, "{n1}.weight")?,
                 ln2: if NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec_opt(d, g, "{n2}.weight")?,
-                ln1b: norm_bias(d, g, "{p}.attn_norm.bias", arch)?,
+                ln1b: norm_bias(d, g, "{n1}.bias", arch)?,
                 ln2b: norm_bias(d, g, "{n2}.bias", arch)?,
-                qk_each: (if t := g.tensors.get("{p}.attn_q_norm.weight") then t.shape.len() == 2 else false),
+                qk_each: (if t := g.tensors.get("{p}.attn_q_norm.weight") then t.shape.len() == 2 and t.shape[0] > 1 else false),
                 gated: g.tensors.contains("{p}.ffn_gate.weight")
                 or lu.rows != (if ffl.is_empty() then ffn else ffl[i])
                 or lg.woff != lu.woff,
@@ -2311,6 +2392,40 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     assert_eq(tb.dtype, "Q8_0")
     assert_eq(tb.off, 64)
     assert(w[64..98] == bytes.from_list(q5_0_as_q8_0(d, ts["b"])))
+
+## A setting of one number, of GGUF type `ty`.
+fn test_val(ty int, i int, f float) GVal
+    GVal(ty: ty, i: i, f: f, s: "", ety: 0, n: 0, off: 0)
+
+@test fn a_saved_file_loses_the_settings_its_saver_left_unset() !
+    # Arrays of u32: two zeros at 0, a zero and a 3 at 8.
+    d := bytes.from_list([(if i == 12 then 3 else 0).to_u8() for i in 0..16])
+    mut meta := Map[str, GVal]()
+    meta["olmo.block_count"] = test_val(4, 2, 0.0)
+    meta["olmo.attention.group_norm_epsilon"] = test_val(6, 0, 0.0)
+    meta["olmo.attention.causal"] = test_val(7, 0, 0.0)
+    meta["olmo.final_logit_softcapping"] = test_val(6, 0, 30.0)
+    meta["xielu.alpha_n"] = test_val(6, 0, 0.0)
+    meta["tokenizer.ggml.bos_token_id"] = test_val(4, 0, 0.0)
+    meta["olmo.none"] = GVal(ty: GGUF_ARR, i: 0, f: 0.0, s: "", ety: 4, n: 2, off: 0)
+    meta["olmo.some"] = GVal(ty: GGUF_ARR, i: 0, f: 0.0, s: "", ety: 4, n: 2, off: 8)
+    mut g := Gguf(version: 3, meta: meta, tensors: Map[str, TensorInfo](), names: [])
+    assert(not saver_file(g, "olmo"))
+    g.meta["olmo.swin_norm"] = test_val(7, 0, 0.0)
+    g.meta["olmo.time_mix_extra_dim"] = test_val(4, 0, 0.0)
+    assert(saver_file(g, "olmo"))
+    kept := drop_unset(d, g, "olmo")?.meta
+    assert_eq(kept.len(), 4)
+    assert(kept.contains("olmo.block_count") and kept.contains("olmo.attention.causal"))
+    assert(kept.contains("tokenizer.ggml.bos_token_id") and kept.contains("olmo.some"))
+
+@test fn falcon_40b_names_its_two_norms_the_other_way_round()
+    mut ts := Map[str, TensorInfo]()
+    ts["blk.0.attn_norm_2.weight"] = TensorInfo(dtype: "F32", shape: [4], off: 0, nbytes: 16)
+    g := Gguf(version: 3, meta: Map[str, GVal](), tensors: ts, names: ["blk.0.attn_norm_2.weight"])
+    assert(norms_swapped(g, "falcon", "blk.0"))
+    assert(not norms_swapped(g, "falcon", "blk.1"))
+    assert(not norms_swapped(g, "gptneox", "blk.0"))
 
 @test fn a_widened_file_needs_room_on_its_disk()
     assert(disk_has(fs.temp_dir(), 0))

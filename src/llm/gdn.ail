@@ -98,6 +98,10 @@ pub struct Gdn
     ## The state in single precision (`GdnState.s32`), as llama.cpp keeps
     ## it: under `--act 8` unless `AIL_LLM_GDN_F32=0` (`gdn_f32_mode`).
     f32 bool = false
+    ## The older form of Qwen3-Next's files: the layer's `q` is `ssm_in`,
+    ## the query, key, value and z rows of each key head together
+    ## (`gdn_unfuse`), and its `k` the same matrix, not used.
+    fused bool = false
 
 ## `g` with its own matrices (`alpha`, KDA's) in the 8-bit activation mode
 ## or not (`set_act8`; `q` to `o` are the layer's).
@@ -1813,7 +1817,10 @@ fn rec_layer_fwd(m Model, l Layer, x List[float], mut c Cache, li int) List[floa
     if g := l.gdn
         cfg := m.cfg
         h := pre_norm(m, x, l.ln1, l.ln1b)
-        mut p0 := matvecs(m.d, [l.q, l.k, l.v], m.bf, h)
+        mut p0 := matvecs(m.d, if g.fused then [l.q, l.v] else [l.q, l.k, l.v], m.bf, h)
+        if g.fused
+            qkv, z := gdn_unfuse(g, p0[0])
+            p0 = [qkv, z, p0[1]]
         if al := g.alpha
             p0[2] = p0[2].concat(matvec(m.d, al, m.bf, h))
         p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
@@ -1843,7 +1850,10 @@ fn rec_layer_multi(
         cfg := m.cfg
         nt := xs.len()
         hs := pre_norms(m, xs, l.ln1, l.ln1b)
-        mut p := matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns)
+        mut p := matvecs_k_ns(m.d, if g.fused then [l.q, l.v] else [l.q, l.k, l.v], m.bf, hs, mut ns)
+        if g.fused
+            cut := [gdn_unfuse(g, x) for x in p[0]]
+            p = [[c.0 for c in cut], [c.1 for c in cut], p[1]]
         pa := if al := g.alpha then matvecs_k_ns(
             m.d,
             [al],
@@ -1883,6 +1893,19 @@ fn rec_layer_multi(
                 ys.push(gdn_token(g, pjs[j], caches[owner[j]].gdn[li], cfg.eps))
         return gdn_tail(m, l, xs, ys, mut ns)
     xs
+
+## The products `qkv` (queries, keys, values, each head after head) and `z`
+## of the older form's one product `x` (`Gdn.fused`): each key head's query,
+## key, values and gates.
+fn gdn_unfuse(g Gdn, x List[float])(List[float], List[float])
+    nv := g.nv / g.nk * g.hv
+    w := 2 * (g.hk + nv)
+    mut qkv := List[float]()
+    qkv.reserve(gdn_conv(g))
+    for at, n in [(0, g.hk), (g.hk, g.hk), (2 * g.hk, nv)]
+        for h in 0..g.nk
+            qkv.extend(x[h * w + at..h * w + at + n])
+    (qkv, [x[h * w + w - nv..(h + 1) * w] for h in 0..g.nk].flatten())
 
 ## The rest of a gated-delta-net layer after its net's outputs `ys`: the
 ## output product and norm into the residual, then the MLP.
@@ -1925,10 +1948,13 @@ fn qgate_half(q List[float], nh int, hd int, half int) List[float]
 fn apply_qgate(att List[float], gate List[float]) List[float]
     [att[i] / (1.0 + (-gate[i]).exp()) for i in 0..gate.len()]
 
+## Whether layer `p` has the older form of Qwen3-Next's delta net, one
+## `ssm_in` for its queries, keys, values and gates (`Gdn.fused`).
+fn gdn_fused(g Gguf, p str) bool
+    g.tensors.contains("{p}.ssm_in.weight") and not g.tensors.contains("{p}.attn_qkv.weight")
+
 ## The gated delta net of layer prefix `p` of a GGUF file.
 fn ggdn(d bytes, g Gguf, arch str, p str) Gdn ! Fail
-    if g.tensors.contains("{p}.ssm_in.weight")
-        return Fail(msg: "{p}: the older ssm_in form of Qwen3-Next's linear attention is not supported yet (convert again)")
     hk := meta_int(g, "{arch}.ssm.state_size")?
     nk := meta_int(g, "{arch}.ssm.group_count")?
     nv := meta_int(g, "{arch}.ssm.time_step_rank")?
@@ -1955,6 +1981,7 @@ fn ggdn(d bytes, g Gguf, arch str, p str) Gdn ! Fail
         tiled: arch == "qwen35" or arch == "qwen35moe" or arch == "clover_moe" or arch == "qwen4exp",
         kdiv: g.hf_heads,
         sig: arch == "qwen4exp",
+        fused: gdn_fused(g, p),
     )
 
 ## Kimi Linear's delta attention of layer prefix `p` (`nh` heads): the
@@ -2023,6 +2050,17 @@ fn gdn_test_layer(g Gdn) Layer
 ## A cut state (`gdn_truncate`) replays to the numbers of a run that never
 ## went back: past a copy (40 to 35, from the copy at 32) and before any (to
 ## 10, from zeros; to 3, 2 and 1, fewer than the convolution's taps).
+@test fn the_older_forms_one_product_is_cut_into_the_nets_two()
+    # Two key heads of 2 and four value heads of 2: a key head's query (2),
+    # key (2), two value heads (4) and their gates (4).
+    g := Gdn(w: [], dc: 1, dt: [], a: [], norm: [], nk: 2, nv: 4, hk: 2, hv: 2, fused: true)
+    qkv, z := gdn_unfuse(g, [i.to_float() for i in 0..24])
+    assert_eq(
+        qkv,
+        [0.0, 1.0, 12.0, 13.0, 2.0, 3.0, 14.0, 15.0, 4.0, 5.0, 6.0, 7.0, 16.0, 17.0, 18.0, 19.0],
+    )
+    assert_eq(z, [8.0, 9.0, 10.0, 11.0, 20.0, 21.0, 22.0, 23.0])
+
 @test fn gdn_rewind_replays_exactly()
     g := Gdn(
         w: [0.1 * (i % 7).to_float() - 0.3 for i in 0..8 * 4],
