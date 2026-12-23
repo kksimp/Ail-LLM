@@ -2436,7 +2436,7 @@ Models are picked from `--models` by each file's `general.architecture`, as aces
 | `--src-audio WAV` | source audio (cover, repaint, lego...): PCM 16/24 bit or float, any rate (resampled to 48 kHz) |
 | `--ref-audio WAV` | reference audio for the timbre |
 | `--vae-chunk N`, `--vae-overlap N` | the VAE's tiles in latent frames (1024, 64) |
-| `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`) |
+| `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`); where no GPU can be opened, or it lacks the kernels, a line on standard error says so and the song is made on the CPU |
 | `--dump DIR` | acestep.cpp's dumps: `noise.bin`, `context.bin`, `enc_hidden.bin`, `dit_output.bin` |
 | `--act f32\|8` | the text side's products (encoders, detokenizer): `f32`, the default, in single precision, near what acestep.cpp's Metal build does; `8` rounds their inputs to 8 bits as its CPU build does. The DiT is not changed by it: 8-bit activations on the CPU, single precision on the GPU. `--exact`, the old name of `f32`, is still accepted |
 
@@ -3221,6 +3221,7 @@ gives the reference runner's picture.
 | `--size N` | a square picture N wide (1024); `--width W --height H` for others, multiples of 16 |
 | `--steps N` | sampler steps (4, the model's) |
 | `--verbose` | each stage's time |
+| `--gpu` | the transformer's steps on the GPU; where no GPU can be opened, a line on standard error says so and the CPU does them |
 
 The 4-bit matrices are repacked once at load as Q4_0 blocks (MLX's `s * q + b` is
 `s * (q - 8) + (b + 8 * s)`; the second part is a product of the inputs' group sums), so the
