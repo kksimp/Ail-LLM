@@ -1,7 +1,7 @@
 # The voice converter's diffusion transformer on the GPU (`seedvc ... --gpu`): every step's estimator, both guidance
 # halves in one batch, with the activations on the device from the mels to the velocity. The time network and the
 # adaptive norms' scales (small) stay on the CPU, as does the sampler. Where SIMD-group kernels run (Metal), every product
-# is std.gpu.dense's over weights in half precision; elsewhere, or with `SV_GPU_W=f32`, std.gpu.conv's windowed product with
+# is packed_gpu.ail's over weights in half precision (`SV_GPU_PACK=0`: std.gpu.dense's, the same output); elsewhere, or with `SV_GPU_W=f32`, std.gpu.conv's windowed product with
 # `step` = the row (a dense f32 product). The norms, SwiGLU and plain attention are std.gpu.dit's, and on Metal the
 # attention is std.gpu's flash attention over half-precision keys and values (`SV_GPU_ATT=f32` for the plain one).
 # `SVG_MSL` holds what std has no job for: the rotary turn without a norm, and SiLU. f32 sums in the GPU's order: not
@@ -20,9 +20,10 @@ use std.gpu.quant
 use std.time
 
 ## A matrix (`rows` outputs of `k` numbers), and its bias. In f32; or, for std.gpu.dense, in f16, a matrix of `parts` parts
-## as `parts` blocks of `rows` rows of `k / parts` numbers.
+## as `parts` blocks of `rows` rows of `k / parts` numbers; or `packed`, each block as packed_gpu.ail packs it.
 struct SvgLin
     w gpu.Buffer
+    packed bool
     b gpu.Buffer
     rows int
     k int
@@ -45,6 +46,8 @@ pub struct SvGpu
     cv conv.Conv
     ## std.gpu.dense's product over half-precision weights, else empty: `cv` over single-precision ones.
     dn List[dense.Product]
+    ## The product over packed matrices, else empty.
+    pk List[PkKernels]
     dk dit.DitKernels
     turn gpu.Pipeline
     turn_h gpu.Pipeline
@@ -108,11 +111,13 @@ fn svg_put(wt SvWeights, b gpu.Buffer, at int, off int, n int)
     b.put_range(at, wt.d, off, n)
 
 ## The matrices `names` of the file, one under the other (the same `k`), and the bias of the first. The file's pages are
-## let go once copied. With `half` the device rounds them to f16, each of the `parts` parts of a row in a block of its own.
+## let go once copied. With `half` the device rounds them to f16, each of the `parts` parts of a row in a block of its own,
+## and packs those for `pk` where there is one and their rows are whole fragments.
 fn svg_lin(
     dev gpu.Device,
     dk dit.DitKernels,
     half bool,
+    pk List[PkKernels],
     wt SvWeights,
     names List[str],
     parts int,
@@ -138,9 +143,18 @@ fn svg_lin(
             return svg_err(e)
         w.release()
         w = hw
+    packed := half and not pk.is_empty() and k / parts % 8 == 0
+    if packed
+        ch := k / parts
+        len := pk_len(rows, ch)
+        pw := svg_buf(dev, (parts * len + 1) / 2)?
+        dev.run_all([pk[0].pack_job(w, p * rows * ch, pw, p * len, rows, ch) for p in 0..parts]) else e
+            return svg_err(e)
+        w.release()
+        w = pw
     hb := wt.has("{names[0]}.bias")
     b := svg_vec(dev, if hb then wt.vec("{names[0]}.bias") else List[float]())?
-    SvgLin(w: w, b: b, rows: rows, k: k, has_b: hb)
+    SvgLin(w: w, packed: packed, b: b, rows: rows, k: k, has_b: hb)
 
 ## The system's GPU, for the diffusion and the vocoder alike.
 pub fn sv_gpu_dev() gpu.Device ! Fail
@@ -165,10 +179,15 @@ pub fn sv_gpu_open(dev gpu.Device, wt SvWeights) SvGpu ! Fail
         p := dense.open(dev, dense.Kind(half: (env.get("SV_GPU_HALF") else "") == "1")) else e
             return svg_err(e)
         dn.push(p)
-    svg_open(dev, wt, dn)
+    mut pk := List[PkKernels]()
+    if not dn.is_empty() and pk_ok(dev) and (env.get("SV_GPU_PACK") else "") != "0" and (env.get("SV_GPU_HALF") else "") != "1"
+        k := pk_open(dev) else e
+            return svg_err(e)
+        pk.push(k)
+    svg_open(dev, wt, dn, pk)
 
-## `sv_gpu_open` with the product `dn` (empty: std.gpu.conv's).
-fn svg_open(dev gpu.Device, wt SvWeights, dn List[dense.Product]) SvGpu ! Fail
+## `sv_gpu_open` with the product `dn` (empty: std.gpu.conv's), and `pk` for the matrices it can pack.
+fn svg_open(dev gpu.Device, wt SvWeights, dn List[dense.Product], pk List[PkKernels]) SvGpu ! Fail
     t0 := time.mono_ns()
     cv := conv.open(dev) else e
         return svg_err(e)
@@ -202,13 +221,13 @@ fn svg_open(dev gpu.Device, wt SvWeights, dn List[dense.Product]) SvGpu ! Fail
         p := "{e}.transformer.layers.{l}"
         # The file has a skip matrix for every layer; only those above the middle use theirs.
         hs := l > nl / 2
-        wo := svg_lin(dev, dk, half, wt, ["{p}.attention.wo"], 1)?
+        wo := svg_lin(dev, dk, half, pk, wt, ["{p}.attention.wo"], 1)?
         layers.push(SvgLayer(
-            qkv: svg_lin(dev, dk, half, wt, ["{p}.attention.wqkv"], 1)?,
+            qkv: svg_lin(dev, dk, half, pk, wt, ["{p}.attention.wqkv"], 1)?,
             wo: wo,
-            gu: svg_lin(dev, dk, half, wt, ["{p}.feed_forward.w1", "{p}.feed_forward.w3"], 1)?,
-            w2: svg_lin(dev, dk, half, wt, ["{p}.feed_forward.w2"], 1)?,
-            skip: if hs then svg_lin(dev, dk, half, wt, ["{p}.skip_in_linear"], 2)? else wo,
+            gu: svg_lin(dev, dk, half, pk, wt, ["{p}.feed_forward.w1", "{p}.feed_forward.w3"], 1)?,
+            w2: svg_lin(dev, dk, half, pk, wt, ["{p}.feed_forward.w2"], 1)?,
+            skip: if hs then svg_lin(dev, dk, half, pk, wt, ["{p}.skip_in_linear"], 2)? else wo,
             has_skip: hs,
             an: svg_vec(dev, wt.vec("{p}.attention_norm.norm.weight"))?,
             fnw: svg_vec(dev, wt.vec("{p}.ffn_norm.norm.weight"))?,
@@ -219,15 +238,16 @@ fn svg_open(dev gpu.Device, wt SvWeights, dn List[dense.Product]) SvGpu ! Fail
         dev: dev,
         cv: cv,
         dn: dn,
+        pk: pk,
         dk: dk,
         turn: turn,
         turn_h: turn_h,
         silu: silu,
         flash: flash,
         layers: layers,
-        merge: svg_lin(dev, dk, half, wt, ["{e}.cond_x_merge_linear"], 1)?,
-        f0: svg_lin(dev, dk, half, wt, ["{e}.final_mlp.0"], 1)?,
-        f2: svg_lin(dev, dk, half, wt, ["{e}.final_mlp.2"], 1)?,
+        merge: svg_lin(dev, dk, half, pk, wt, ["{e}.cond_x_merge_linear"], 1)?,
+        f0: svg_lin(dev, dk, half, pk, wt, ["{e}.final_mlp.0"], 1)?,
+        f2: svg_lin(dev, dk, half, pk, wt, ["{e}.final_mlp.2"], 1)?,
         norm: svg_vec(dev, wt.vec("{e}.transformer.norm.norm.weight"))?,
         zero: svg_vec(dev, [0.0 for _i in 0..64])?,
         hid: hid,
@@ -235,7 +255,7 @@ fn svg_open(dev gpu.Device, wt SvWeights, dn List[dense.Product]) SvGpu ! Fail
     )
     if (env.get("SV_PROF") else "") != ""
         att := if flash.is_empty() then "f32" else "flash"
-        io.eprint("seedvc --gpu: {dev.name()}, {layers.len()} layers up in {time.since_ms(t0)} ms, attention {att}, weights {if half then "f16" else "f32"}")
+        io.eprint("seedvc --gpu: {dev.name()}, {layers.len()} layers up in {time.since_ms(t0)} ms, attention {att}, weights {if half then "f16" else "f32"}{if pk.is_empty() then "" else ", packed"}")
     g
 
 fn svg_flash() quant.FlashMx
@@ -265,15 +285,16 @@ fn SvGpu.lin(
             j.offs = [ro, oo]
             js.push(j)
         for p in 0..parts
-            js.push(self.dn[0].job(a.w, x, a.b, out, dense.Shape(
+            d := dense.Shape(
                 rows: a.rows,
                 cols: ch,
                 ntok: n,
-                wat: p * a.rows * ch,
+                wat: p * (if a.packed then pk_len(a.rows, ch) else a.rows * ch),
                 biased: a.has_b and p == 0,
                 add: res or p > 0,
                 offs: [0, xo + 4 * far * p, 0, oo],
-            )))
+            )
+            js.push(if a.packed then self.pk[0].job(a.w, x, a.b, out, d) else self.dn[0].job(a.w, x, a.b, out, d))
         return js
     s := conv.Shape(
         n: n,
