@@ -2,7 +2,8 @@
 # sampler's step, a block a command buffer. The 4-bit matrices stay in the files' own pages on Metal where the files keep
 # them on 16 bytes, else they are copied once. The products and the attention are flux_gk.ail's; the norms, rotations and
 # gates std.gpu.dit's. Every step's modulations are made at once, before the first. A block's MLP and its output product go
-# in runs of `FLUX_GCT` tokens, so no buffer holds the wide middle of all tokens.
+# in runs of `FLUX_GCT` tokens, so no buffer holds the wide middle of all tokens. On tensor cores each product takes all its
+# tokens, from halves, and unpacks its matrix once (`FluxGk.wide`).
 use std.gpu
 use std.time
 
@@ -69,6 +70,9 @@ pub struct FluxGDit
     gu gpu.Buffer
     jo gpu.Buffer
     y gpu.Buffer
+    ## On tensor cores the products take all tokens at once: the room for a matrix's rows as halves, and the norm as halves.
+    wide FluxWide
+    nh gpu.Buffer
     ## Every step's modulations.
     mi gpu.Buffer
     mt gpu.Buffer
@@ -143,7 +147,10 @@ pub fn flux_gdit_open(
         no: k.mat(d.lin("norm_out.linear")?)?,
         po: k.mat(d.lin("proj_out")?)?,
     )
-    ct := FLUX_GCT.min(s)
+    # with tensor cores the output product's input is halves of all tokens, and nothing needs the gate and up products
+    on := k.coop > 0
+    ct := if on then 1 else FLUX_GCT.min(s)
+    jw := FLUX_DIM + FLUX_MLP
     FluxGDit(
         k: k,
         e: e,
@@ -162,8 +169,10 @@ pub fn flux_gdit_open(
         kh: k.buf(s * FLUX_DIM / 2)?,
         vh: k.buf(s * FLUX_DIM / 2)?,
         gu: k.buf(ct * 2 * FLUX_MLP)?,
-        jo: k.buf(ct * (FLUX_DIM + FLUX_MLP))?,
+        jo: k.buf(if on then s * jw / 2 else ct * jw)?,
         y: k.buf(s * FLUX_DIM)?,
+        wide: FluxWide(w: k.buf(if on then 2 * FLUX_MLP * FLUX_DIM / 2 else 1)?),
+        nh: k.buf(if on then s * FLUX_DIM / 2 else 1)?,
         mi: k.buf(steps * e.mi.rows)?,
         mt: k.buf(steps * e.mt.rows)?,
         ms: k.buf(steps * e.ms.rows)?,
@@ -202,6 +211,8 @@ pub fn FluxGDit.release(self)
         self.gu,
         self.jo,
         self.y,
+        self.wide.w,
+        self.nh,
         self.mi,
         self.mt,
         self.ms,
@@ -289,9 +300,26 @@ fn FluxGDit.norm_rope(self, w gpu.Buffer, c0 int, out gpu.Buffer, t0 int, nt int
 ## The attention of every token over every token, from `qf`, `kf` and the values in `pr`, into `kf`.
 fn FluxGDit.attention(self) List[gpu.Job]
     dk := self.k.dk
+    on := self.k.coop > 0
     [
-        dk.half(self.kf, self.kh, FLUX_DIM, 0, FLUX_DIM, self.s),
-        dk.half(self.pr, self.vh, FLUX_QKV, 2 * FLUX_DIM, FLUX_DIM, self.s),
+        if on then self.k.halves(
+            flux_gtok(self.kf, 0),
+            FLUX_DIM,
+            0,
+            FLUX_DIM,
+            self.s,
+            self.kh,
+            FLUX_DIM,
+        ) else dk.half(self.kf, self.kh, FLUX_DIM, 0, FLUX_DIM, self.s),
+        if on then self.k.halves(
+            FluxAt(b: self.pr),
+            FLUX_QKV,
+            2 * FLUX_DIM,
+            FLUX_DIM,
+            self.s,
+            self.vh,
+            FLUX_DIM,
+        ) else dk.half(self.pr, self.vh, FLUX_QKV, 2 * FLUX_DIM, FLUX_DIM, self.s),
         self.k.attend(
             self.qf,
             self.kh,
@@ -309,9 +337,27 @@ fn FluxGDit.attention(self) List[gpu.Job]
 fn flux_gtok(b gpu.Buffer, t int) FluxAt
     FluxAt(b: b, off: t * FLUX_DIM)
 
+## The product of `a` by tokens `t0..t0 + nt` of `x` (`FLUX_DIM` numbers each), from their halves in `nh` on tensor cores.
+fn FluxGDit.tokens(self, a FluxGMat, x gpu.Buffer, t0 int, nt int, out FluxAt, os int, ob int) List[gpu.Job]
+    k := self.k
+    if k.coop > 0 and not a.has_bias
+        return k.wide(self.wide, a, 0, a.rows, flux_gtok(self.nh, t0), nt, out, os, ob)
+    [k.prod(a, flux_gtok(x, t0), nt, out, os, ob)]
+
+## The halves of all tokens of `x`, for `tokens`: nothing without tensor cores.
+fn FluxGDit.round(self, x gpu.Buffer) List[gpu.Job]
+    if self.k.coop > 0
+        return [self.k.halves(flux_gtok(x, 0), FLUX_DIM, 0, FLUX_DIM, self.s, self.nh, FLUX_DIM)]
+    []
+
 ## The MLP of a double-stream block's tokens `t0..t0 + nt` from `n` onto `h`, in runs.
 fn FluxGDit.mlp(self, mut js List[gpu.Job], up FluxGMat, down FluxGMat, md FluxGMod, t0 int, nt int)
     k := self.k
+    if k.coop > 0
+        js.extend(k.wide_glu(self.wide, up, 0, FLUX_MLP, flux_gtok(self.nh, t0), nt, self.jo, FLUX_MLP, 0))
+        js.extend(k.wide(self.wide, down, 0, FLUX_DIM, FluxAt(b: self.jo), nt, FluxAt(b: self.y), FLUX_DIM, 0))
+        js.push(self.add_gated(0, md, 5, t0, nt))
+        return
     mut t := t0
     while t < t0 + nt
         m := (t0 + nt - t).min(FLUX_GCT)
@@ -335,33 +381,33 @@ fn FluxGDit.double_jobs(self, b FluxGDBlock, mi FluxGMod, mt FluxGMod) List[gpu.
     k := self.k
     nt := self.ntxt
     ni := self.s - nt
-    txt := flux_gtok(self.n, 0)
-    img := flux_gtok(self.n, nt)
     pt := FluxAt(b: self.pr)
     pi := FluxAt(b: self.pr, off: nt * FLUX_QKV)
-    mut js := [
-        self.ln_mod(mt, 1, 0, 0, nt),
-        self.ln_mod(mi, 1, 0, nt, ni),
-        k.prod(b.aq, txt, nt, pt, FLUX_QKV, 0),
-        k.prod(b.ak, txt, nt, pt, FLUX_QKV, FLUX_DIM),
-        k.prod(b.av, txt, nt, pt, FLUX_QKV, 2 * FLUX_DIM),
-        k.prod(b.q, img, ni, pi, FLUX_QKV, 0),
-        k.prod(b.k, img, ni, pi, FLUX_QKV, FLUX_DIM),
-        k.prod(b.v, img, ni, pi, FLUX_QKV, 2 * FLUX_DIM),
+    mut js := [self.ln_mod(mt, 1, 0, 0, nt), self.ln_mod(mi, 1, 0, nt, ni)]
+    js.extend(self.round(self.n))
+    js.extend(self.tokens(b.aq, self.n, 0, nt, pt, FLUX_QKV, 0))
+    js.extend(self.tokens(b.ak, self.n, 0, nt, pt, FLUX_QKV, FLUX_DIM))
+    js.extend(self.tokens(b.av, self.n, 0, nt, pt, FLUX_QKV, 2 * FLUX_DIM))
+    js.extend(self.tokens(b.q, self.n, nt, ni, pi, FLUX_QKV, 0))
+    js.extend(self.tokens(b.k, self.n, nt, ni, pi, FLUX_QKV, FLUX_DIM))
+    js.extend(self.tokens(b.v, self.n, nt, ni, pi, FLUX_QKV, 2 * FLUX_DIM))
+    js.extend([
         self.norm_rope(b.naq, 0, self.qf, 0, nt),
         self.norm_rope(b.nak, FLUX_DIM, self.kf, 0, nt),
         self.norm_rope(b.nq, 0, self.qf, nt, ni),
         self.norm_rope(b.nk, FLUX_DIM, self.kf, nt, ni),
-    ]
+    ])
     js.extend(self.attention())
+    js.extend(self.round(self.kf))
+    js.extend(self.tokens(b.ao, self.kf, 0, nt, flux_gtok(self.y, 0), FLUX_DIM, 0))
+    js.extend(self.tokens(b.o, self.kf, nt, ni, flux_gtok(self.y, nt), FLUX_DIM, 0))
     js.extend([
-        k.prod(b.ao, flux_gtok(self.kf, 0), nt, flux_gtok(self.y, 0), FLUX_DIM, 0),
-        k.prod(b.o, flux_gtok(self.kf, nt), ni, flux_gtok(self.y, nt), FLUX_DIM, 0),
         self.add_gated(0, mt, 2, 0, nt),
         self.add_gated(nt, mi, 2, nt, ni),
         self.ln_mod(mt, 4, 3, 0, nt),
         self.ln_mod(mi, 4, 3, nt, ni),
     ])
+    js.extend(self.round(self.n))
     self.mlp(mut js, b.fci, b.fco, mt, 0, nt)
     self.mlp(mut js, b.ffi, b.ffo, mi, nt, ni)
     js
@@ -371,13 +417,24 @@ fn FluxGDit.single_jobs(self, b FluxGSBlock, ms FluxGMod) List[gpu.Job]
     k := self.k
     s := self.s
     jw := FLUX_DIM + FLUX_MLP
-    mut js := [
-        self.ln_mod(ms, 1, 0, 0, s),
-        k.prod_rows(b.qkvm, 0, FLUX_QKV, flux_gtok(self.n, 0), s, FluxAt(b: self.pr), FLUX_QKV, 0),
+    mut js := [self.ln_mod(ms, 1, 0, 0, s)]
+    js.extend(self.round(self.n))
+    pr := FluxAt(b: self.pr)
+    if k.coop > 0
+        js.extend(k.wide(self.wide, b.qkvm, 0, FLUX_QKV, flux_gtok(self.nh, 0), s, pr, FLUX_QKV, 0))
+    else
+        js.push(k.prod_rows(b.qkvm, 0, FLUX_QKV, flux_gtok(self.n, 0), s, pr, FLUX_QKV, 0))
+    js.extend([
         self.norm_rope(b.nq, 0, self.qf, 0, s),
         self.norm_rope(b.nk, FLUX_DIM, self.kf, 0, s),
-    ]
+    ])
     js.extend(self.attention())
+    if k.coop > 0
+        js.push(k.halves(flux_gtok(self.kf, 0), FLUX_DIM, 0, FLUX_DIM, s, self.jo, jw))
+        js.extend(k.wide_glu(self.wide, b.qkvm, FLUX_QKV, FLUX_MLP, flux_gtok(self.nh, 0), s, self.jo, jw, FLUX_DIM))
+        js.extend(k.wide(self.wide, b.o, 0, FLUX_DIM, FluxAt(b: self.jo), s, FluxAt(b: self.y), FLUX_DIM, 0))
+        js.push(self.add_gated(0, ms, 2, 0, s))
+        return js
     mut t := 0
     while t < s
         m := (s - t).min(FLUX_GCT)

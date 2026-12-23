@@ -59,6 +59,48 @@ static int product(int points, int nb, int ic, int oc, int vs) {
     return bad;
 }
 
+static int matrix(int rows, int cols, int nt, int os, int ob) {
+    int wr = FP_GLU ? 2 * rows : rows;
+    Arr<half4> w(size_t(wr) * cols), x(size_t(nt) * cols);
+    for (size_t e = 0; e < w.d.size() * 4; e++) w.p()[e] = half(0.2f * rnd());
+    for (size_t e = 0; e < x.d.size() * 4; e++) x.p()[e] = half(rnd());
+#if FP_GLU
+    Arr<half4> out(size_t(nt) * os);
+#else
+    Arr<float4> out(size_t(nt) * os);
+#endif
+    for (size_t e = 0; e < out.d.size() * 4; e++) out.p()[e] = NAN;
+    body = [&](uint g, uint t) { flux_coop_prod(w.d.data(), x.d.data(), out.d.data(), rows, cols, nt, os, ob, g, t, t / 32); };
+    if (!dispatch(((nt + 127) / 128) * ((wr + 63) / 64))) return 1 << 20;
+    int bad = 0;
+    auto dot = [&](int t, int r, double &a) {
+        double s = 0.0;
+        for (int c = 0; c < cols; c++) {
+            double y = double(w.p()[size_t(r) * cols + c]) * double(x.p()[size_t(t) * cols + c]);
+            s += y;
+            a += std::fabs(y);
+        }
+        return s;
+    };
+    for (int t = 0; t < nt; t++) for (int r = 0; r < os; r++) {
+        double got = out.p()[size_t(t) * os + r], a = 0.0;
+        if (r < ob || r >= ob + rows) {
+            if (!std::isnan(got)) bad++;
+            continue;
+        }
+        double s = dot(t, r - ob, a);
+        double lim = 1e-6 + 4e-6 * a;
+        if (FP_GLU) {
+            double b = 0.0, f = dot(t, rows + r - ob, b);
+            s = s / (1.0 + std::exp(-s)) * f;
+            lim = 1e-3 * std::fabs(s) + 1e-5 * (a + 1.0) * (b + 1.0);
+        }
+        if (!(std::fabs(got - s) <= lim)) bad++;
+    }
+    printf("matrix glu %d: %d x %d by %d tokens at %d of %d: %d wrong\n", FP_GLU, rows, cols, nt, ob, os, bad);
+    return bad;
+}
+
 static int attention(int nkv, int rep, int nq, int pos, int span) {
     int nh = nkv * rep, keys = min(span, pos + nq);
     Arr<float4> q(size_t(nq) * nh * 128), out(size_t(nq) * nh * 128);
@@ -68,7 +110,7 @@ static int attention(int nkv, int rep, int nq, int pos, int span) {
     float sc = 1.0f / std::sqrt(128.0f);
     int sb = as_type<int>(sc);
     body = [&](uint g, uint t) { flux_coop_attn(q.p(), k.p(), v.p(), out.p(), nkv, rep, nq, pos, span, sb, g, t, t / 32); };
-    if (!dispatch(nh * ((nq + 15) / 16))) return 1 << 20;
+    if (!dispatch(nh * ((nq + 31) / 32))) return 1 << 20;
     int bad = 0;
     double worst = 0.0;
     for (int t = 0; t < nq; t++) for (int h = 0; h < nh; h++) {
@@ -98,6 +140,9 @@ int main() {
     // the upscaler's dense block, its ends, and the image decoder's convolutions (a 1x1 one is a single point)
     int prods[][5] = {{2, 130, 64, 32, 192}, {1, 65, 192, 64, 192}, {2, 9, 4, 64, 4}, {1, 70, 64, 4, 64}, {1, 129, 160, 32, 192}, {1, 64, 32, 256, 32}, {1, 1, 32, 32, 32}};
     for (auto &c : prods) bad += product(c[0], c[1], c[2], c[3], c[4]);
+    // rows and tokens that fill their tiles or not, more than one panel, and outputs beside others
+    int mats[][5] = {{64, 32, 128, 64, 0}, {100, 96, 130, 228, 64}, {4, 64, 1, 4, 0}, {544, 32, 257, 548, 4}, {32, 64, 65, 40, 8}};
+    for (auto &c : mats) bad += matrix(c[0], c[1], c[2], c[3], c[4]);
     // every query sees every key (the transformer), a causal prompt, and padding that sees the prompt only
     int atts[][5] = {{2, 1, 37, 149, 150}, {1, 4, 21, 0, 21}, {2, 2, 5, 69, 70}, {1, 1, 1, 0, 1}, {1, 2, 80, 0, 80}, {1, 1, 16, 63, 64}};
     for (auto &c : atts) bad += attention(c[0], c[1], c[2], c[3], c[4]);

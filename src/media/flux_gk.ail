@@ -60,7 +60,7 @@ pub fn flux_gk_open(span int) FluxGk ! Fail
     dk := dit.open(dev) else err
         return Fail(msg: "flux --gpu: std.gpu.dit: {err.why}")
     mut ps := Map[str, gpu.Pipeline]()
-    for e in ["flux_g_gemm", "flux_g_attn", "flux_g_silu", "flux_g_axpy"]
+    for e in ["flux_g_gemm", "flux_g_attn", "flux_g_silu", "flux_g_axpy", "flux_g_open", "flux_g_halves"]
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "flux --gpu: {e}: {err.why}")
     want := env.get("AIL_FLUX_GEMM") else FLUX_GEMM
@@ -87,6 +87,10 @@ pub fn flux_gk_open(span int) FluxGk ! Fail
             return Fail(msg: "flux --gpu: gemm_c16: {err.why}")
         ps["attn"] = flux_coop_attn_open(dev, (env.get("AIL_FLUX_ATT") else "") != "half") else err
             return Fail(msg: "flux --gpu: attention: {err.why}")
+        ps["wide"] = flux_coop_prod_open(dev, false) else err
+            return Fail(msg: "flux --gpu: flux_coop_prod: {err.why}")
+        ps["wide_glu"] = flux_coop_prod_open(dev, true) else err
+            return Fail(msg: "flux --gpu: flux_coop_glu: {err.why}")
     zero := dev.buffer(256) else err
         return flux_gerr(err)
     zero.write_f32([0.0 for _ in 0..64])
@@ -309,6 +313,49 @@ pub fn FluxGk.prod_glu(
     j.offs = [0, 4 * out.off]
     [self.prod_rows(a, r0, 2 * hw, x, nt, FluxAt(b: tmp), 2 * hw, 0), j]
 
+## The products of many tokens on tensor cores unpack a matrix to halves once a use; `gemm_c16` unpacks each row again for every
+## 64 tokens, which was most of its time. `w` takes the unpacked rows.
+pub struct FluxWide
+    pub w gpu.Buffer
+
+## Rows `r0..r0 + rows` of `a` into `u.w` as halves.
+pub fn FluxGk.open_rows(self, u FluxWide, a FluxGMat, r0 int, rows int) gpu.Job
+    g := a.cols / 64
+    gpu.Job(
+        p: self.ps["flux_g_open"],
+        bufs: [a.w, a.sc, a.bi, u.w],
+        consts: [rows * a.cols / 8],
+        n: rows * a.cols / 8,
+        tg: 64,
+        offs: [r0 * a.cols / 2, 2 * r0 * g, 2 * r0 * g, 0],
+    )
+
+## `out[t * os + ob + r]` (f32) the product of row `r0 + r` (`r < rows`) of `a` by token `t` of `x`, which are halves (`x.off`
+## counts them), as `prod_rows` for a matrix without a bias.
+pub fn FluxGk.wide(self, u FluxWide, a FluxGMat, r0 int, rows int, x FluxAt, nt int, out FluxAt, os int, ob int) List[gpu.Job]
+    [
+        self.open_rows(u, a, r0, rows),
+        flux_coop_prod_job(self.ps["wide"], [u.w, x.b, out.b], rows, a.cols, nt, os, ob, [0, 2 * x.off, 4 * out.off]),
+    ]
+
+## `prod_glu` of halves into halves: `out[t * os + ob + i]`.
+pub fn FluxGk.wide_glu(self, u FluxWide, a FluxGMat, r0 int, hw int, x FluxAt, nt int, out gpu.Buffer, os int, ob int) List[gpu.Job]
+    [
+        self.open_rows(u, a, r0, 2 * hw),
+        flux_coop_glu_job(self.ps["wide_glu"], [u.w, x.b, out], hw, a.cols, nt, os, ob, [0, 2 * x.off, 0]),
+    ]
+
+## Columns `c0..c0 + w` of `nt` tokens of `c` numbers of `x` into `out[t * os ..]`, rounded to halves; all multiples of 4.
+pub fn FluxGk.halves(self, x FluxAt, c int, c0 int, w int, nt int, out gpu.Buffer, os int) gpu.Job
+    gpu.Job(
+        p: self.ps["flux_g_halves"],
+        bufs: [x.b, out],
+        consts: [c / 4, c0 / 4, w / 4, os / 4, nt * w / 4],
+        n: nt * w / 4,
+        tg: 64,
+        offs: [4 * x.off, 0],
+    )
+
 ## The attention of query tokens `t0..t0 + nq` of `q` (f32, `nkv * rep` heads of `FLUX_HD` side by side) over `k`, `v` (halves,
 ## `nkv` heads a token) into the same tokens of `out`: query `t0 + t` sees positions `0..min(pos + t + 1, span)`.
 pub fn FluxGk.attend(
@@ -356,8 +403,14 @@ pub fn FluxGk.silu(self, x gpu.Buffer, out gpu.Buffer, n int) gpu.Job
 pub fn FluxGk.axpy(self, x gpu.Buffer, y gpu.Buffer, a float, n int) gpu.Job
     gpu.Job(p: self.ps["flux_g_axpy"], bufs: [x, y], consts: [n, flux_fbits(a)], n: n, tg: 64)
 
-## Runs `chunks` in order, a command buffer each, so the screen gets its turns.
+## Runs `chunks` in order, a command buffer each, so the screen gets its turns. On Vulkan std.gpu would put them all into one
+## submission, and Windows resets the driver when one runs for 2 seconds: there each chunk is a run of its own.
 pub fn FluxGk.run(self, chunks List[List[gpu.Job]]) ! Fail
+    if self.dev.spirv() and not self.dev.cuda()
+        for c in chunks
+            self.dev.run_all(c) else err
+                return flux_gerr(err)
+        return
     self.dev.run_chunks(chunks) else err
         return flux_gerr(err)
 
@@ -484,6 +537,31 @@ FLUX_MSL := """
     kernel void flux_g_silu(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant int &n [[buffer(2)]],
         uint i [[thread_position_in_grid]]) \{
         if (int(i) < n) out[i] = x[i] / (1.0f + exp(-x[i]));
+    }
+
+    // rows of a 4-bit matrix as halves, 8 columns a thread; the rows are whole groups of 64, so the groups count through them
+    kernel void flux_g_open(device const uint *w [[buffer(0)]], device const ushort *sc [[buffer(1)]], device const ushort *bi [[buffer(2)]],
+        device half4 *out [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) \{
+            uint v = w[i];
+            float a = flux_g_bf(sc[i / 8u]);
+            float c = flux_g_bf(bi[i / 8u]);
+            for (int k = 0; k < 2; k++) \{
+                uint u = v >> (16 * k);
+                out[2u * i + uint(k)] = half4(half(fma(a, float(u & 15u), c)), half(fma(a, float((u >> 4) & 15u), c)),
+                    half(fma(a, float((u >> 8) & 15u), c)), half(fma(a, float((u >> 12) & 15u), c)));
+            }
+        }
+    }
+
+    kernel void flux_g_halves(device const float4 *x [[buffer(0)]], device half4 *out [[buffer(1)]], constant int &c [[buffer(2)]],
+        constant int &c0 [[buffer(3)]], constant int &w [[buffer(4)]], constant int &os [[buffer(5)]], constant int &n [[buffer(6)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) \{
+            long t = long(int(i) / w);
+            long e = long(int(i) % w);
+            out[t * long(os) + e] = half4(x[t * long(c) + long(c0) + e]);
+        }
     }
 
     kernel void flux_g_axpy(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], constant int &n [[buffer(2)]],
