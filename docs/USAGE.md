@@ -20,7 +20,7 @@ default on NVIDIA) or Vulkan (`$env:AIL_GPU='vulkan'`); `--gpu-token stdh` is th
 ./run.sh MODEL_DIR "Write hello world in AIL" --chat --sample --seed 7
 ./run.sh check MODEL_DIR                         # compare with the NumPy reference
 ./run.sh serve MODEL_DIR                         # resident engine: JSON lines on stdin/stdout
-./run.sh serve MODEL_DIR --http 127.0.0.1:8080   # POST /v1/completions
+./run.sh serve MODEL_DIR --http 127.0.0.1:8080   # POST /v1/completions, /v1/chat/completions
 ./run.sh info MODEL_DIR                          # one JSON line: arch, name, quant, layers, params, ok
 ./run.sh MODEL_DIR "$(cat system.txt)" --save-cache sys.kv   # keep the prompt's KV cache in a file
 ./run.sh MODEL_DIR "$(cat system.txt) fn main" --load-cache sys.kv   # feed only what follows it
@@ -284,6 +284,9 @@ takes only such a cache) and refused, before anything goes to the device, below 
 context the model was trained for when its file gives one (config.json
 `max_position_embeddings`, GGUF `{arch}.context_length`). The load line names the size. AIL's
 batched pass takes any position up to the cache's quickly (kksimp/ail#2468).
+With `--gpu-token q35` and neither the flag nor the variable, the cache grows by 4096 positions at a time when a prompt
+and its `-n` need more, up to the trained context and an eighth of the machine's memory; what it holds stays, and a
+line names the new size. A 4B model's takes 32 KiB a position.
 
 The device memory grows with N. The cache is N x layers x 2 x n_kv x hd x 2 bytes (keys and
 values as halves). The `std` forms' batched pass (`Prefiller`) adds an attention scratch of
@@ -424,12 +427,31 @@ The gated delta net's value heads stay in Hugging Face's order (value head `h` r
 not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
 prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 
-Qwen 3's (`qwen3`) goes the same way. Qwen 2's, Llama's and Mistral's (`qwen2`, `llama`,
-`mistral`) have the plain decoder's layout and its own loader (`load_model`), with Llama 3's
-rotation scaling (`rope_scaling` of type `llama3`). Every other `model_type`, another scaling
-(`linear`, `yarn`), a sliding window or an activation other than `silu` is refused by name when
-the model loads, since its tensors may have the plain decoder's names and need more than it
-does with them; a GGUF file of the model may still run.
+Qwen 3's (`qwen3`), Granite's (`granite`) and Gemma 3's (`gemma3`, its vision tower not read,
+and `gemma3_text`) go the same way, and mixtures of experts: OLMoE's (`olmoe`), Qwen 3 MoE's
+(`qwen3_moe`), Qwen 3.5 MoE's (`qwen3_5_moe`) and Granite MoE's (`granitemoe`). Stacked (`switch_mlp`)
+or one tensor an expert, their 4-bit experts run as a GGUF mixture's do (`src/llm/moemlx.ail`;
+prompts in passes of 128 tokens or more, each expert once for its tokens). Qwen 2's, Llama's
+and Mistral's (`qwen2`, `llama`, `mistral`) have the plain decoder's layout and its own loader
+(`load_model`), with Llama 3's rotation scaling (`rope_scaling` of type `llama3`). Every other
+`model_type`, another scaling (`linear`, `yarn`), a sliding window or an activation other than
+`silu` is refused by name when the model loads, since its tensors may have the plain decoder's
+names and need more than it does with them; a GGUF file of the model may still run.
+
+Qwen 4 MoE's (`qwen4_moe`) and Qwen4-Exp's (`qwen4_exp`) files run as llama.cpp's `qwen4exp`
+does (`src/llm/mlx_q4.ail`, `src/llm/q4x.ail`), in either layout they come in: the checkpoint's
+own, as mlx-vlm writes it (norms stored less 1, the n-gram table in equal shards), and mlx-lm's
+(a table a head). The n-gram table stays in the mapped file, a row read at a time. The predictor
+(`mtp.*`) and the vision tower are not read; every weight must have 4 or 8 bits. Checked against
+mlx-vlm 0.8.6 on tiny random models only: no published file fits the machine it was checked on.
+
+8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
+router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
+(`src/llm/wide8.ail`): a byte is a low and a high half, so the matrix is a 4-bit one of twice
+the columns whose inputs are `x` and `16 * x`. They take the multi-token passes, the blocks and
+`--act 8` as 4-bit matrices do (a router's inputs stay exact there). `AIL_LLM_W8=0` runs them on
+the older scalar rows, for comparing; the two round the inputs differently, both far finer than
+the weights.
 
 **ACE-Step's planner.** `ail-llm ace-lm --models DIR --request JSON` is acestep.cpp's `ace-lm`
 (`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
@@ -465,6 +487,41 @@ costs outside the model).
 Same request and seeds (tempo, key and metre left to the planner): every run plans 115 BPM in
 C# major. acestep.cpp's planner takes half the logical cores (2 here: 172.3 s for the 3-min song); these
 rows give it 4 (a one-line local patch of `backend_cpu_n_threads`).
+
+`--device` other than `CPU` (the engine passes `MTL0`) runs the planner on the GPU
+(`src/llm/gq3.ail`: std.gpu, Metal on macOS, CUDA or Vulkan elsewhere): the guided and the
+unguided stream in one pass a step, the GGUF blocks (Q8_0, Q6_K, Q4_K, F16, F32) read in place,
+phase 2's head over the end and code rows only. Its forms, each with a switch to the older one:
+
+| Part | Default | Switch |
+|---|---|---|
+| Q6_K rows | CUDA and Vulkan: two rows a 32-lane group, the quants read once for every token of the pass (`g3_q6b`; the fused and split rows below build on it); Metal: a row a SIMD group (faster there) | `AIL_LLM_G3_Q6=item\|b` |
+| q, k, v and gate, up, SwiGLU | one dispatch each group (Q6_K) | `AIL_LLM_G3_FUSE=0` |
+| o and down in steps | a row pair's columns over four SIMD groups, up to 4,096 rows | `AIL_LLM_G3_SPLIT=0` (`=N` rows) |
+| fused products' SIMD groups a row pair | 1 | `AIL_LLM_G3_SPQKV=2\|4`, `AIL_LLM_G3_SPGU=2\|4` |
+| prompt passes | tensor-core tiles (`gemm_c`) of 256 tokens where the device has them, else std.gpu.quant's tiled products of 64 | `AIL_LLM_G3_COOP=0\|nodown`, `AIL_LLM_G3_PT=N`, `AIL_LLM_G3_PREFILL=rows` |
+| attention | a threadgroup a query head, in steps with the norms and rotation in the same dispatch (`g3_attn_f`) | `AIL_LLM_G3_ATTN=head\|kv\|split`, `AIL_LLM_G3_FATTN=0` |
+| norms and rotation | SIMD sums, the rotation from a host table | `AIL_LLM_G3_SMALL=tree`, `AIL_LLM_G3_ROPE=trig` |
+| caches | f32 | `AIL_LLM_G3_KV=f16` (half precision, opt-in) |
+
+Metal's steps (`src/llm/gq3_step.ail`) replace the rows of that table for products, attention and norms; a model
+in one format (Q8_0 or Q6_K) takes them:
+
+| Part | Default | Switch |
+|---|---|---|
+| products | compiled for the format and for one or two streams; q, k, v in one dispatch, gate, up and SwiGLU in another | `AIL_LLM_G3_MV=0` |
+| rows a SIMD group (q/k/v, o, gate with up, down, head) | `1,1,2,1,4` | `AIL_LLM_G3_ROWS=1,1,2,1,4` (each 1, 2 or 4) |
+| normed activations | f32 | `AIL_LLM_G3_HALF=1` (half precision, where the norms' weights keep them in range) |
+| attention | norms, rotation and one walk of the caches in one dispatch, 16 SIMD groups a key head | `AIL_LLM_G3_ATTN=walk8\|head` |
+| command buffers | each step is encoded while the one before it runs | `AIL_LLM_G3_ENC=spin` (not ahead), `wait` (one buffer, a sleeping wait) |
+
+`tools/media/g3_gpu_sim.sh` checks these kernels' numbers on any host. `AIL_LLM_G3_SKIP` does not apply to them.
+
+`AIL_LLM_G3_SKIP=g3_rms_s,..` leaves those kernels out of every run, to time what each costs (the
+logits are then wrong). `AIL_LLM_ACE_CHECK=N` prints the largest CPU/GPU logit difference over the
+first `N` prompt tokens and over steps of one and two streams; `AIL_LLM_ACE_BENCH=N` times a
+256-token prompt and `N` steps from positions 0 and 1000, of two streams (phase 2) and of one with the
+whole head (phase 1).
 
 **The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8]` runs
 acestep.cpp's `ace-synth` text side (`src/media/ace_front.ail`, ported from its MIT sources):
@@ -933,7 +990,7 @@ form fast (2026-12-12, tables above); it stays the default for heads that `q8_0`
 
 ## 8-bit activations, an opt-in mode (`--act 8`)
 
-By default the inputs of every 4-bit layer are rounded to 22-bit integers, which keeps the
+By default the inputs of every 4-bit layer (and 8-bit MLX one) are rounded to 22-bit integers, which keeps the
 output on the reference's numbers. `--act 8` (also `serve ... --act 8`) rounds each group
 of 64 inputs to `i8` by its largest magnitude instead. One token is then one lane of AIL's
 `block_u4i8` kernel instead of three, in decode and in prefill. That covers every layer's
@@ -1142,7 +1199,7 @@ input in the region's tasks (measured level). A mixture's token
 keeps its experts' products in reused buffers (`AIL_LLM_MOE_STEP=0` makes lists of them, the
 same numbers). A CPU run on a machine
 whose cores are all alike keeps AIL's workers awake with its parallel loops
-(`task.hold`), with one run of rows a worker: BLOOM 560M and GPT-2 decode +2 to 6% from 4
+while it decodes (`task.hold`; the prompt is read without), with one run of rows a worker: BLOOM 560M and GPT-2 decode +2 to 6% from 4
 threads, six larger models level (5900X, Windows). `AIL_LLM_HOLD=0` turns it off, `AIL_LLM_HOLD=1` on where some
 cores are slower. With the workers held, one token's
 attention goes to the pool from 24 positions, else from 128 (`AIL_LLM_ATT_PAR=N`). Gemma 4's token
@@ -1207,8 +1264,8 @@ Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
 token give the same bits as each other, inside the mode, but not the default path's (outputs within
-about 5e-6 relative; greedy tokens may part where two are close). The options that reshape scores (a
-cap, a window, ALiBi, sinks) keep the default path. Measured on 4 cloud threads, `--act 8`: 993 tokens
+about 5e-6 relative; greedy tokens may part where two are close). Attention sinks (gpt-oss) take their
+share after each head: `attend_f16` also gives a row's largest score and sum. ALiBi keeps the default path. Measured on 4 cloud threads, `--act 8`: 993 tokens
 71.6 to 88.8 tok/s, 4,452 tokens 49.2 to 80.3 tok/s (processor time 290 s to 181 s; attention 41.3 s to
 9.2 s); 2026-12-13, 1.5B Q4_K_M `--act 8` on 4 cloud threads, single precision as the 8-bit default:
 2,042 tokens 81 to 111 tok/s, 4,086 tokens 57 to 80 (decode at that length 14.6 to 18.8), the same greedy
@@ -1236,6 +1293,7 @@ A model can be one GGUF file in place of a model directory, in every command:
 ./run.sh FILE.gguf "Write hello world in AIL" --chat
 ./run.sh serve FILE.gguf
 ./run.sh join FIRST.gguf OUT.gguf  # one file from a model split into parts (NAME-00001-of-00005.gguf)
+./run.sh join MLX_MODEL_DIR         # an MLX directory's model-0000N-of-0000M.safetensors as one model.safetensors in it
 ./run.sh gguf FILE.gguf            # print the metadata and the tensors by type
 ./run.sh align MODEL_DIR [OUT_DIR] # MLX directory: pad the weight file's header so the GPU can map it (below)
 tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
@@ -2283,8 +2341,9 @@ AIL fix (a task blocked in `io.read_line` stalls the garbage collector).
 `--http` decodes concurrent requests together. Between passes the engine takes every request
 waiting and feeds its prompt (the first one takes the active cache with the prefix logic and
 the memo; the others get a sealed copy of the saved or live cache that shares the most with
-their prompt; while others are live a long prompt is fed 64 ids at a time between their
-passes), then runs one pass over the weights for all live requests (`steps_streams`:
+their prompt; while others are live, prompts are fed between their passes, 64 ids for each
+live request in all: 64 of the prompt that came first and the rest of the shortest, so that
+short prompts are answered before the last long one is read), then runs one pass over the weights for all live requests (`steps_streams`:
 up to 5 tokens exact, 16 with `--act 8`, each request on its own cache and with its own
 seeded sampler). Spare token slots of a pass go to drafts from repeats, one at a time to the
 request whose next drafted token is likeliest to be chosen, while that raises the tokens a
@@ -2292,6 +2351,12 @@ pass is expected to give for its cost. A request alone is decoded exactly as bef
 passes and drafts), work ahead runs only when no request is live, and every answer is token
 for token the one the request gets alone (`./run.sh samebits` checks it; `tools/share.py`
 measures K clients, solo against shared).
+
+With `"stream": true` the answer comes as Server-Sent Events, in the OpenAI form: a `data:`
+line with the next piece of `choices[0].text` after each pass, a last one with
+`finish_reason`, `ids` and `usage`, then `data: [DONE]`. A request whose client leaves is
+stopped at the next piece, and a client that reads nothing for 2 seconds while its socket is
+full is dropped.
 
 One JSON object per line on standard input:
 
@@ -2311,6 +2376,18 @@ cache and logits; the default is the server's `--stepwise`), and `"helper": fals
 `--helper` model out of the request. With `--http ADDR` the same engine answers
 `POST /v1/completions` (the same members, `prompt` text or token ids) with
 `{"choices": [{"text", "ids", "finish_reason"}], "usage": {..}}`, whole.
+
+`POST /v1/chat/completions` takes OpenAI's chat request (`messages`, `tools`, `max_tokens` or
+`max_completion_tokens`, 4096 without either, and the members above) and answers with the message
+taken apart: `content`, the model's thoughts in `reasoning_content`, and `tool_calls`, with
+`finish_reason` `tool_calls`. How a model writes its calls and thoughts is learned from its chat
+template, by rendering a turn whose parts are known (`src/llm/calls.ail`), so a new model needs no
+code. A call of a tool the request doesn't have stays in `content`. With `"stream": true` thoughts
+and content come as `chat.completion.chunk` events while they are written, held back only where a
+marker may have begun, and each call whole at the end (`--gpu-token` sends all of it at the end).
+`tool_choice` may be `auto` or `none`: nothing makes the model call a tool. Send the message back
+in `messages` with the tool's result (`{"role": "tool", "tool_call_id", "content"}`) for the next
+turn.
 
 The server takes the command line's model flags, at startup, for every request:
 
@@ -2646,7 +2723,12 @@ windows of at most 30 s with the reference's mels as the prompt (16 frames of cr
 between windows), and the vocoder (anti-aliased Snake-beta) in pieces of 96 frames with 12
 frames of context each side, as the worker vocodes. `run` reads the worker's `jobs.json`
 (`ref`, `steps`, `shift`, `chunks`), writes `OUT_DIR/vc_SRC_REF_1.0_STEPS_0.7.wav` (32-bit
-float) per chunk and prints `{"event": "chunk", "done": k, "of": n}` after each. The noise
+float) per chunk and prints `{"event": "chunk", "done": k, "of": n}` after each. Every chunk goes
+through one network before the next is loaded, and the reference is read once, so a song in
+many chunks loads each network once; the first event comes after all of that. The zeros a chunk ends
+with (the engine pads each to 12 s) are not converted but for a quarter of a second: the
+output has zeros there. The shorter clip changes the sounding part a little (log-mel correlation 0.994
+over a 3 min vocal, other phases); `SV_TRIM=0` converts the zeros too. The noise
 is ail-llm's own (seeded; `--seed`, chunk `k` uses seed `k` in `run`), so a conversion is
 not the reference's sample for sample, only the same model under other noise.
 
@@ -2742,13 +2824,15 @@ residual before it hands the strip back; no step joins the image.
 With `--gpu` (`convert`, `run` and `check`; `src/media/seedvc_gpu.ail`) the diffusion network
 runs on the device: both guidance halves in one batch, one command buffer a layer, and only the
 mels, the norms' scales and the velocity cross between the CPU and the GPU at each step. The
-norms and SwiGLU are `std.gpu.dit`'s. On Metal the products are `std.gpu.dense`'s over weights
-rounded to half precision on the device (240 MB; `SV_GPU_HALF=1` rounds their inputs too);
+norms and SwiGLU are `std.gpu.dit`'s. On Metal the products are those of `src/media/packed_gpu.ail` over
+weights rounded to half precision and rearranged on the device (240 MB). On an M2 a pass over a 10 s clip
+takes 508 ms with them and 704 ms with `std.gpu.dense`'s (`SV_GPU_PACK=0`), with the same output
+(2026-12-22). `SV_GPU_HALF=1` takes `std.gpu.dense`'s with inputs in half precision too;
 elsewhere, or with `SV_GPU_W=f32`, they are `std.gpu.conv`'s over single-precision ones (480 MB).
 On Metal the attention is `std.gpu`'s flash attention over half-precision keys and values;
 `SV_GPU_ATT=f32` takes the single-precision one, which other devices always use. `convert` and
-`run` put the vocoder (below) and the content encoder on the same device; every other stage
-stays on the CPU. `SV_PROF=gpu` runs the last pass again with each job alone and prints the
+`run` put the vocoder (below), the content encoder, the pitch tracker and the length regulator on
+the same device. `SV_PROF=gpu` runs the last pass again with each job alone and prints the
 device time of each kind of job. A window
 whose diffusion fails on the device is done on the CPU, with a line on stderr. On Mesa's lavapipe
 (a CPU Vulkan driver, `AIL_GPU=vulkan`), which takes the single-precision products and attention,
@@ -2756,12 +2840,22 @@ one estimator pass of 1,722 frames is 119.3 dB from PyTorch's (the CPU path 119.
 
 The content encoder on the GPU (`src/media/seedvc_content_gpu.ail`) is `whisper --gpu`'s encoder
 over the converter's weights, rounded to half precision on the device where the products read
-that. It goes up for its stage and is let go before the diffusion. `SV_GPU_CHECK=1` prints how
+that. It goes up for its stage and is let go before the diffusion. Its weights and the
+diffusion's are read from the file by four tasks (`SV_READ=0`: through the file's mapping). `SV_GPU_CHECK=1` prints how
 far its features are from the CPU's (on lavapipe, in single precision, 110-116 dB), and
 `SV_GPU_FAIL=content` fails it, to try the way back to the CPU. On an M2 its stage takes
 1.7-1.8 s for a 10 s clip and a 10 s reference, against 3.4-4.5 s on the CPU (three runs each, in
 turn): 0.48 s for the two clips and about 1.25 s to bring the weights up. Its features are
 73-74 dB from the CPU's there, and the whole conversion is 43.1 dB from the CPU path's.
+
+The pitch tracker's convolutions (`src/media/seedvc_pitch_gpu.ail`) and the length regulator
+(`src/media/seedvc_reg_gpu.ail`) run there too, each up for its stage only, on `std.gpu.conv`'s
+2-D product over half-precision weights; on a device without that product (its SIMD-group
+operations of 32 lanes) they stay on the CPU, with a line on stderr. The tracker's GRU, a frame at a time, is the CPU's. While the
+device runs the content encoder the CPU makes the mels and the speaker vector, so those take no time of
+their own. With the real weights on lavapipe the saliences are 64-66 dB from the CPU's, the same frames are voiced and the pitch is
+within 0.04%; the regulator is 79 dB from the CPU's. `SV_GPU_CHECK=1` prints these, and
+`SV_GPU_FAIL=pitch` or `=regulator` fails one.
 
 A whole conversion on a quiet Mac M2 (2026-12-22, 10 s clip, 10 s reference, 30 steps, two runs
 each; the waveform against the CPU path's):
@@ -2773,9 +2867,15 @@ each; the waveform against the CPU path's):
 | `--gpu`, `SV_GPU_W=f32` | 36.6-36.9 s | 49.6-50.2 s | 1.65 GB | 50.7 dB |
 | CPU | 134.6-139.7 s | 157-165 s | 2.9 GB | |
 
-These are from before the content encoder went to the GPU. The rest of the 33-34 s was the
+With the packed products and the encoder, the pitch tracker and the length regulator on the GPU
+(2026-12-23, quiet, medians of three runs): 24.0 s a conversion (34.2 s the build before), diffusion 15.5 s,
+vocoder 5.4 s, content 1.0 s, loading 1.1 s, pitch 0.7 s, 1.32 GB. `run` on a 180 s vocal in 19
+pieces: 401-415 s (642 s before), 1.65 GB (1.46 GB before).
+
+The table is from before all of that. The rest of the 33-34 s was the
 vocoder (5.5 s), the content encoder (3.3-3.7 s, now 1.7-1.8 s), loading
-(1.0-1.9 s) and the pitch tracker (1.0-1.2 s). PyTorch has not been timed on this clip.
+(1.0-1.9 s) and the pitch tracker (1.0-1.2 s). PyTorch on the same
+clip is in [BENCHMARKS.md](BENCHMARKS.md).
 
 The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/seedvc_vocb.ail`).
 Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
@@ -3192,6 +3292,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `q35-serve-starts` | `serve --gpu-token q35` goes on from where two prompts part, and keeps the starts of several kinds |
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
+| `chat-completions` | `serve --http`: `POST /v1/chat/completions`, with thoughts and tool calls taken out of the answer |
 | `chat-tools` | `--messages` and `serve`: `tools`, `tool_calls` and `chat_template_kwargs` in chat prompts |
 | `whisper-gpu` | `whisper --gpu`: the audio encoder and decoder on the GPU |
 
@@ -3216,6 +3317,7 @@ planner codes are sampled, so only their count, the prompt's ids and the first c
 ```
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
+src/serve/serve_chat.ail /v1/chat/completions
 src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
 src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
@@ -3234,6 +3336,8 @@ src/llm/mlxg.ail       an MLX directory read as a GGUF file (Qwen 3.5): metadata
 src/llm/gmoe.ail       the mixtures' experts on the GPU (`--gpu-moe exact`): block kernels, folds, a pass's tokens batched
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
+src/llm/mlx_gemma.ail  Gemma 3's configuration from an MLX directory
+src/llm/wide8.ail      8-bit MLX matrices read as 4-bit ones of twice the columns
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/ssm.ail        state-space layers (Mamba, Mamba 2 and the hybrids): convolution, selective scan, the recurrent state in the cache
 src/llm/lfm.ail        LFM2's short convolutions (`lfm2`, `lfm2moe`) and their state beside the KV cache
@@ -3277,12 +3381,16 @@ src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mappe
 src/llm/sample.ail     the sampling chain and its seeded random generator
 src/llm/stop.ail       stop rules on the generated text
 src/llm/chat.ail       chat templates: messages, tools and calls as each template takes them
+src/llm/calls.ail      an answer taken apart: thoughts, content and tool calls, in the form learned from the chat template
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
 src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
 src/media/seedvc_gpu.ail `seedvc --gpu`: the voice converter's diffusion network on the GPU
 src/media/seedvc_content_gpu.ail its speech encoder there, on whisper_gpu.ail's
+src/media/packed_gpu.ail Metal's products over packed half-precision weights (`tools/media/packed_gpu_sim.sh` checks them)
+src/media/seedvc_pitch_gpu.ail its pitch tracker's convolutions there
+src/media/seedvc_reg_gpu.ail its length regulator there
 src/media/ace_dit_gpu.ail the DiT's Q8_0 products on the GPU (`--gpu`)
 src/media/demucs.ail   `ail-llm demucs`: the source splitter, its segments and shifts
 src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products, convolutions, norms
