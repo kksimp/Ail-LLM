@@ -406,6 +406,15 @@ other names the delta net's parts `gdp_*`, counts a dense MLP as a block of its 
 of the tokens, which gives the converter's list. In both the streams' weights are logits, a
 stream's `retain` is the diagonal of the mix, and the keys, values and rates go head by head. The
 draft block (`mtp.*`) is left out.
+Ergo (`ergo`) files also come in a layout made for another runner (`src/llm/ergo_logits.ail`): the
+same layers under other names, each residual kept as the logits `r` it was learned as. With
+`g = sigmoid(r)` llama.cpp's converter writes the scale `sqrt(1 - g^2)` and folds `g` into the post
+norm. Its tokenizer `bpe` is llama.cpp's SentencePiece one with the scores left out: they follow
+the order of the tokens.
+DeepSeek V4.1 (`deepseek41`) files come in such a layout too (`src/llm/ds41_config.ail`): llama.cpp's
+tensors with the keys of DeepSeek's config.json. Engram's gate is the product of two norms there, and
+its table one tensor a layer in DeepSeek's own bytes: 256 E4M3 numbers and 8 powers of two a row.
+DeepSeek's marks, typed as normal tokens there, get llama.cpp's types. The file has no chat template.
 Quark (`quark`, `src/llm/quark.ail`) norms its embedding, then runs two kinds of layer by
 `attention.sliding_window_pattern` (every fourth full where the file has none). A window layer's
 attention has a sink a head and rotates plainly; its output is blended by learned weights
@@ -1185,6 +1194,8 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | tiny random (Flint's smallest published file is 11 GB; `tools/tiny_gguf.py flint`: 4 layers of 64, one dense then experts with a shared one, window 8 and rotation on three of four, sinks, Qwen2.5's tokenizer) | `flint` | F32 | all match with `--kv f64`; the default cache leaves it at token 1 of "# Sum the even numbers" (reference margin 0.38), where llama.cpp's f16 cache gives the same tokens as ours and its f32 cache those of `--kv f64`; 32 tokens equal llama.cpp's on both prompts |
 | tiny random (Ricursive is a 65B model; `tools/tiny_gguf.py ricursive`: 5 dense layers of 64, window 8 and rotation on four, output gate, value mix, SwiGLU limits 0.8, 0, 1.5, 0.8, 0, Qwen2.5's tokenizer) | `ricursive` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window) |
 | tiny random (Ergo's published files are hundreds of GB; `tools/tiny_gguf.py ergo`: 4 layers of 64, one dense then 8 experts with a shared one, window 8 and rotation on three of four, Qwen2.5's tokenizer) | `ergo` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window) |
+| a tiny random Ergo in the layout with the residuals' logits (`tools/ergo_layout.py`) | `ergo` | F32 | logits within 6.4e-5 (range 43) of the converter's layout, 1.4e-6 with `--kv f64`, 1.9e-4 with `--act 8`; the published file's scales and post norms, computed from its logits, are the converter's within 1.5e-6 in 13 of its 64 layers; 5,142 texts give the same ids |
+| a tiny random DeepSeek V4.1 with the keys of config.json (`tools/ds41_layout.py`) | `deepseek41` | F32 | logits within 1.3e-9 (range 1.3) of llama.cpp's layout, also with `--kv f64`, 2.3e-7 with `--act 8`; of the published file, 84 tensors of three layers match the BF16 file's, Engram's gates and six rows of its table exactly; its header loads, 5,142 texts give the same ids |
 | tiny random (Muse Glimmer's smallest published file is 11 GB; `tools/tiny_gguf.py muse-glimmer`: 4 dense layers of 64, window 8 and rotation on three of four, output gate, logit scale 0.5 and cap 15, Qwen2.5's tokenizer) | `muse-glimmer` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window) |
 | tiny random (SenseNova U1's published files carry its image weights too, 12 GB and more; `tools/tiny_gguf.py sensenova_u1`: 4 dense layers of 64, Qwen2.5's tokenizer) | `sensenova_u1` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 | tiny random (Beam 1.0 is 501B; `tools/tiny_gguf.py beam`: 4 layers of 64, one dense then 8 experts, window 8 and rotation on three of four, temperature length 4, Qwen2.5's tokenizer) | `beam` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window) |
