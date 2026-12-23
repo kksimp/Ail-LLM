@@ -427,6 +427,10 @@ The gated delta net's value heads stay in Hugging Face's order (value head `h` r
 not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
 prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 
+Qwen 2 VL's, 2.5 VL's and 3 VL's files (`qwen2_vl`, `qwen2_5_vl`, `qwen3_vl`, `qwen3_vl_moe`) run
+as text models: the vision tower is not read, and an image is not taken. Text turns every section
+of their rotation by the same position, so their layers are Qwen 2's and Qwen 3's.
+
 Qwen 3's (`qwen3`), Granite's (`granite`) and Gemma 3's (`gemma3`, its vision tower not read,
 and `gemma3_text`) go the same way, and mixtures of experts: OLMoE's (`olmoe`), Qwen 3 MoE's
 (`qwen3_moe`), Qwen 3.5 MoE's (`qwen3_5_moe`) and Granite MoE's (`granitemoe`). Stacked (`switch_mlp`)
