@@ -1665,6 +1665,23 @@ over 4 GiB as Q8_0 they run from the file as they are, which needs only the file
 about four times slower; under that they become Q8_0 as above. `AIL_LLM_ATX=file` or `q8_0` chooses
 one for any size. Types 110 and 151 can't be read yet.
 
+VTQ and FITQ files (`src/llm/vtq.ail`), also of a fork of llama.cpp, keep 128 weights of a row with a
+half-precision scale, their columns turned by signs and a Hadamard matrix:
+
+| Bits a weight | 2 | 2.5 | 3 | 3.5 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| FITQ, GGUF type | 58 | 59 | 60 | 61 | 62 | 63 |
+| VTQ, GGUF type | 64 | 65 | 66 | 67 | 68 | 69 |
+| Bytes for 128 weights | 34 | 42 | 50 | 58 | 66 | 82 |
+
+Each product turns its own input, so nothing else in the model changes. The experts run from the file;
+the 2-D matrices are turned back and become Q8_0 as the file loads (rounded to 8 bits) unless they
+would take over 4 GiB, when they run from the file too, several times slower. `AIL_LLM_VTQ=file` or
+`q8_0` chooses for all of them. The layouts were worked out from the files against the models they
+were made from, not from the fork's code. These files also name some things in their own way, which
+`src/llm/vtq_names.ail` reads: Muse Glimmer's, Gemma 4's and Llama's settings, and NVFP4 scales called
+`.weight.scale2`.
+
 Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
 value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
 and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
