@@ -42,8 +42,9 @@
 #
 # With `--http ADDR`, it answers `POST /v1/completions` in the OpenAI form
 # instead: {"prompt", "max_tokens", "stop"} in, {"choices": [{"text"}],
-# "usage": {..}} out, the whole response at once. A decision model (Clef,
-# vLLM Decision 2) answers `POST /v1/systemone` instead (serve_decide.ail).
+# "usage": {..}} out, the whole response at once, or as Server-Sent Events
+# with `"stream": true` (events.ail). A decision model (Clef, vLLM Decision 2)
+# answers `POST /v1/systemone` instead (serve_decide.ail).
 
 use llm
 
@@ -390,11 +391,12 @@ fn http_error(status int, msg str) net.Response
     json_response(status, r)
 
 ## A completion request being decoded: the engine's id for it, the exchange
-## to answer, the request (with `ids` when the prompt was token ids) and its
-## prompt ids.
+## to answer, its events (none or one: `"stream": true`), the request (with
+## `ids` when the prompt was token ids) and its prompt ids.
 struct Pending
     id int
     ex net.Exchange
+    ev List[Events]
     req Json
     ids List[int]
 
@@ -420,17 +422,50 @@ fn start_completion(
     if e.model.dtok != none
         # `--gpu-token` decodes on the device one request at a time
         # (`Engine.complete`); it has no shared passes.
+        if req.flag("stream", false)
+            ev := open_events(ex) else return
+            conn := ev.conn
+            c := e.complete_linked(job.ids, job.opts, |piece| write_all(conn, piece_event(piece)), link)
+            ev.end(last_event(e, c, ""))
+            return
         c := e.complete_linked(job.ids, job.opts, drop_text, link)
         ex.respond(completion_json(e, c)) else return
         return
+    mut ev := List[Events]()
+    if req.flag("stream", false)
+        opened := open_events(ex) else return
+        ev.push(opened)
     id := e.start_linked(job.ids, job.opts, link)
-    pend.push(Pending(id: id, ex: ex, req: req, ids: job.ids))
+    pend.push(Pending(id: id, ex: ex, ev: ev, req: req, ids: job.ids))
+
+## Sends the text the engine has generated since to each request answered as
+## events, and stops those whose client is gone.
+fn send_pieces(mut e llm.Engine, mut pend List[Pending])
+    mut left := List[int]()
+    for i in 0..pend.len()
+        if pend[i].ev.is_empty()
+            continue
+        piece := e.text_from(pend[i].id, pend[i].ev[0].sent)
+        if piece.len() > 0 and not pend[i].ev[0].put(piece)
+            left.push(i)
+    for i in left.reversed()
+        p := pend.remove_at(i)
+        p.ev[0].conn.close()
+        e.cancel(p.id)
+
+## The last events of a completion: `tail`, the text not sent yet, with why it
+## ended, the ids and the usage, then `[DONE]`.
+fn last_event(e llm.Engine, c llm.Completion, tail str) str
+    "{data_line(completion_obj(e, c, tail))}data: [DONE]\n\n"
 
 ## The OpenAI-style answer to a completion, generated whole.
 fn completion_json(e llm.Engine, c llm.Completion) net.Response
+    json_response(200, completion_obj(e, c, c.gen.text))
+
+fn completion_obj(e llm.Engine, c llm.Completion, text str) Json
     n := c.gen.ids.len()
     mut choice := Json.Obj([])
-    choice.set("text", Json.Str(c.gen.text))
+    choice.set("text", Json.Str(text))
     choice.set("ids", Json.Arr([num(t) for t in c.gen.ids]))
     choice.set("index", num(0))
     choice.set("finish_reason", Json.Str(if c.gen.finish == Length then "length" else "stop"))
@@ -453,7 +488,7 @@ fn completion_json(e llm.Engine, c llm.Completion) net.Response
     r.set("object", Json.Str("text_completion"))
     r.set("choices", Json.Arr([choice]))
     r.set("usage", usage)
-    json_response(200, r)
+    r
 
 ## Answers one exchange that is not a completion, or starts the completion.
 fn take_exchange(
@@ -521,7 +556,13 @@ fn serve_http(mut e llm.Engine, srv net.Server, f Flags)
             p := pend.remove_at(k[0])
             if ahead > 0 and e.live_count() == 0
                 e.plan_ahead(accept_ids(e, p.req, p.ids, d.c), ahead)
-            p.ex.respond(completion_json(e, d.c)) else continue
+            if p.ev.is_empty()
+                p.ex.respond(completion_json(e, d.c)) else continue
+            else
+                rest := d.c.gen.text.to_bytes()
+                tail := rest[p.ev[0].sent.min(rest.len())..].text()
+                p.ev[0].end(last_event(e, d.c, tail))
+        send_pieces(mut e, mut pend)
     for sh in link
         sh.stop()
     spent := hg.wait_all() else List[llm.HelperSpent]()
@@ -550,7 +591,7 @@ fn usage(why str) never
 ## does (src/main.ail): KV cache, activations, the fold, the head, the GPU,
 ## then the server's reference texts, memo, prefix caches and helper.
 fn open(f Flags) llm.Engine
-    mut m := llm.load(f.dir) else err
+    mut m := llm.load_for(f.dir, f.act8) else err
         fail(err.msg)
     m.kv_f16 = f.kv != "f64"
     m.kv_i8 = f.kv == "i8"
