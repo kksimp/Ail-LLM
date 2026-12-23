@@ -465,6 +465,9 @@ pub struct KvBlock
     lay int = 0
     ## The positions held by a block whose keys are head by head.
     n int = 0
+    ## Where the values start in `vh`: 0, or past the keys when `kh` and `vh`
+    ## are one piece of memory that holds both (`val_off`).
+    vo int = 0
 
 ## The KV cache of one generation: per layer, `pos` positions of `w = n_kv * hd`
 ## keys and values, in blocks of `KV_BLOCK` positions.
@@ -587,6 +590,29 @@ KV_LAY_T := -1
 ## stride is short and the attention takes the same time either way.
 KV_HEAD_MIN := 4
 
+## The bytes AIL's heap takes for `n` bytes and their header: about a
+## quarter over a power of two up to 8 KB, whole pages past 16 KB.
+fn heap_bytes(n int) int
+    need := n + 8
+    if need > 14336
+        return (need + HEAP_PAGE - 1) / HEAP_PAGE * HEAP_PAGE
+    mut step := 16
+    while need > 8 * step
+        step *= 2
+    (need + step - 1) / step * step
+
+## A page of AIL's heap (compiler/rt/native/heap.ail).
+HEAP_PAGE := 16960
+
+## Where a block's values start in `vh` (`KvBlock.vo`) in layout `lay` with
+## `w` numbers a position. Keys head by head and values are `2 * KV_BLOCK * w`
+## bytes each, a power of two for most models, which the heap rounds up by a
+## quarter below 16 KB: they share one piece of memory where that takes less
+## (256 numbers a position: 16,960 bytes instead of 20,480).
+fn val_off(lay int, w int) int
+    n := 2 * KV_BLOCK * w
+    if lay > 0 and heap_bytes(2 * n) < 2 * heap_bytes(n) then n else 0
+
 ## A block of `n` positions in layout `lay` (`KvBlock.lay`) from its bytes,
 ## `kh` already in that layout.
 fn f16_block_lay(kh bytes, vh bytes, lay int, n int) ref KvBlock
@@ -594,6 +620,15 @@ fn f16_block_lay(kh bytes, vh bytes, lay int, n int) ref KvBlock
     b.lay = lay
     if lay > 0
         b.n = n
+        # Both hold `KV_BLOCK` positions of `w` numbers.
+        b.vo = val_off(lay, vh.len() / VH_ROW)
+        if b.vo > 0
+            mut kv := List[u8]()
+            kv.reserve(2 * b.vo)
+            kv.push_bytes(kh)
+            kv.push_bytes(vh)
+            b.kh = bytes.from_list(kv)
+            b.vh = b.kh
     b
 
 ## Pushes the keys of positions `a..e` of `ks` (`w` numbers each, at most
@@ -656,13 +691,14 @@ fn kv_lay(bs List[ref KvBlock], lay int) int
 ## The layout model `m` gives new layers of its cache, `nkv` heads of `hd`
 ## numbers: on a half-precision cache that stays on the CPU (no 8-bit cache,
 ## no GPU layers or token) `KV_LAY_T` with `Model.kv_t`, else the keys head by
-## head from `KV_HEAD_MIN` heads with `Model.kv_head`.
+## head with `Model.kv_head`, from `KV_HEAD_MIN` heads or where that lets keys
+## and values share memory (`val_off`).
 fn kv_lay_on(m Model, nkv int, hd int) int
     if not m.kv_f16 or m.kv_i8 or m.dlay != none or m.dtok != none
         return 0
     if m.kv_t
         return KV_LAY_T
-    if m.kv_head and nkv >= KV_HEAD_MIN then hd else 0
+    if m.kv_head and (nkv >= KV_HEAD_MIN or val_off(hd, nkv * hd) > 0) then hd else 0
 
 ## `Model.kv_t` from the environment: `AIL_LLM_KV_T=1` where every query of
 ## `m` takes the single-precision attention (`Config.att32`) on its kernel
@@ -687,12 +723,13 @@ VH_ROW := 2 * KV_BLOCK
 ## number, that rebuilding both from slices gave, with one copy of each
 ## instead of three and no allocation a feature.
 fn f16_push(b ref KvBlock, k List[float], v List[float], t int)
-    if b.kl.len() != b.kh.len() or b.vl.len() != b.vh.len()
+    if b.kl.len() != b.kh.len() or (b.vo == 0 and b.vl.len() != b.vh.len())
         mut kl := List[u8]()
         kl.reserve(2 * KV_BLOCK * k.len())
         kl.push_bytes(b.kh)
         mut vl := List[u8]()
-        vl.push_bytes(b.vh)
+        if b.vo == 0
+            vl.push_bytes(b.vh)
         b.kl = kl
         b.vl = vl
     if b.lay > 0
@@ -702,10 +739,16 @@ fn f16_push(b ref KvBlock, k List[float], v List[float], t int)
         b.n = t + 1
     else
         b.kl.push_f16s_le(k)
-    for j in 0..v.len()
-        b.vl.set_f16_le(j * VH_ROW + 2 * t, v[j])
-    b.kh = bytes.from_list(b.kl)
-    b.vh = bytes.from_list(b.vl)
+    if b.vo > 0
+        for j in 0..v.len()
+            b.kl.set_f16_le(b.vo + j * VH_ROW + 2 * t, v[j])
+        b.kh = bytes.from_list(b.kl)
+        b.vh = b.kh
+    else
+        for j in 0..v.len()
+            b.vl.set_f16_le(j * VH_ROW + 2 * t, v[j])
+        b.kh = bytes.from_list(b.kl)
+        b.vh = bytes.from_list(b.vl)
     if t + 1 == KV_BLOCK
         # Full: never written again (`kv_push` opens the next block).
         b.kl = List[u8]()
@@ -744,8 +787,10 @@ fn kv_push16(mut bs List[ref KvBlock], k List[float], v List[float], w int, lay 
             kl = z
         else
             kl.reserve(2 * KV_BLOCK * w)
-        nb.vl = z
-        nb.kl = kl
+        if nb.vo == 0
+            # Else `f16_push` starts one list from the block's bytes.
+            nb.vl = z
+            nb.kl = kl
         bs.push(nb)
     b := bs[bs.len() - 1]
     f16_push(b, k, v, f16_count(b, w))
@@ -845,10 +890,11 @@ fn f16_fill(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]]
             kh.push_f16_le(x)
     mut vh := List[u8]()
     for j in 0..w
-        vh.push_bytes(b.vh[j * VH_ROW..j * VH_ROW + 2 * t0])
+        o := b.vo + j * VH_ROW
+        vh.push_bytes(b.vh[o..o + 2 * t0])
         for t in 0..n
             vh.push_f16_le(vs[t][j])
-        vh.push_bytes(b.vh[j * VH_ROW + 2 * (t0 + n)..(j + 1) * VH_ROW])
+        vh.push_bytes(b.vh[o + 2 * (t0 + n)..o + VH_ROW])
     if b.lay > 0
         kp := bytes.from_list(kh)
         mut kn := List[u8]()
@@ -859,11 +905,13 @@ fn f16_fill(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]]
                 kn.push_bytes(kp[o..o + 2 * b.lay])
             for _z in 0..(KV_BLOCK - t0 - n) * b.lay
                 kn.push_u16_le(0)
-        b.kh = bytes.from_list(kn)
+        nb := f16_block_lay(bytes.from_list(kn), bytes.from_list(vh), b.lay, t0 + n)
+        b.kh = nb.kh
+        b.vh = nb.vh
         b.n = t0 + n
     else
         b.kh = bytes.from_list(kh)
-    b.vh = bytes.from_list(vh)
+        b.vh = bytes.from_list(vh)
     b.kl = List[u8]()
     b.vl = List[u8]()
     n
@@ -875,7 +923,11 @@ fn block_head(b ref KvBlock, n int, w int) ref KvBlock
     if b.vh.len() > 0
         if b.lay > 0
             # Keys head by head: later positions keep their numbers, as in `vh`.
-            return f16_block_lay(b.kh, b.vh, b.lay, n)
+            nb := f16_block(b.kh, b.vh)
+            nb.lay = b.lay
+            nb.n = n
+            nb.vo = b.vo
+            return nb
         return f16_block_lay(b.kh[0..2 * n * w], b.vh, b.lay, n)
     if b.vi.len() > 0
         return i8_head(b, n, w)
@@ -2235,9 +2287,9 @@ fn block_scores16(
 
 ## Adds to `out` a half-precision block's values weighted by `wt[t0..t0 +
 ## KV_BLOCK]`, the weights of its positions (zero for those not attended).
-fn block_mix16(mut out List[float], wt List[float], t0 int, vc bytes, kvh int, hd int)
+fn block_mix16(mut out List[float], wt List[float], t0 int, vc bytes, vo int, kvh int, hd int)
     for i in 0..hd
-        b := (kvh * hd + i) * VH_ROW
+        b := vo + (kvh * hd + i) * VH_ROW
         out[i] += wt[t0..t0 + KV_BLOCK].dot_f16_le(vc[b..b + VH_ROW])
 
 ## Heads `h0..h0 + cnt` of query `q` (one KV head's, `cnt` from 1) over a
@@ -2300,7 +2352,7 @@ fn heads16(
     sc.softmax_rows(w)
     mut out := [0.0 for _i in 0..cnt * hd]
     for j in 0..nb
-        out.mix_f16(sc, j * KV_BLOCK, w, cnt, bs[j].vh, kvh * hd * VH_ROW, KV_BLOCK)
+        out.mix_f16(sc, j * KV_BLOCK, w, cnt, bs[j].vh, bs[j].vo + kvh * hd * VH_ROW, KV_BLOCK)
     out
 
 ## `heads16`, `heads_q8` for a cache in the `q8_0` form, or `heads32` in the
@@ -2493,7 +2545,7 @@ fn head_out(
         while wt.len() < nb * KV_BLOCK
             wt.push(0.0)
         for j in 0..nb
-            block_mix16(mut out, wt, j * KV_BLOCK, bs[j].vh, kvh, hd)
+            block_mix16(mut out, wt, j * KV_BLOCK, bs[j].vh, bs[j].vo, kvh, hd)
         return out
     for j in 0..nb
         block_mix(
