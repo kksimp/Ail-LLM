@@ -462,6 +462,9 @@ Mistral 3's files (`mistral3`, its vision tower not read, and `ministral3`) run 
 (16,384 tokens for Ministral 3) the model scales its queries by a temperature of the position,
 from MLX and GGUF files alike. Only the CPU does that, so `--gpu-ctx` may not pass it.
 
+Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run as llama.cpp's
+`muse-glimmer` does (`src/llm/mlx_glimmer.ail`, `src/llm/glimmer.ail`).
+
 Inkling 2's files (`inkling2`, `inkling2_loop`) run as llama.cpp's graphs of the same names do
 (`src/llm/mlx_inkling.ail`, `src/llm/inkling.ail`), from a directory of one file or several (no
 `ail-llm join` needed), in the three layouts they come in: mlx-vlm's, Hugging Face's names, and the
