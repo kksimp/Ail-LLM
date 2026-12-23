@@ -471,6 +471,10 @@ Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run 
 Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`), LFM2's (`lfm2`,
 its mixture `lfm2_moe`, and the text of `lfm2_vl`) and LFM3's (`lfm3`, and the text of `lfm3_vl`) are described in
 `src/llm/mlx_small.ail`.
+Seed-OSS's files (`seed_oss`), OLMo 2's and 3's (`olmo2`, `olmo3`), ERNIE 4.5's and its mixture's (`ernie4_5`,
+`ernie4_5_moe`), SmolLM 3's (`smollm3`), GLM 4.5's to 4.7's (`glm4_moe`) and MiniMax M2's (`minimax`, `minimax_m2`)
+are described in `src/llm/mlx_plain.ail`. A directory with no `tokenizer.json` and a BPE `tokenizer.model` (ERNIE's)
+takes its tokens from that (`src/llm/tok_spm_file.ail`).
 Files with LongRoPE (Phi 3's, 3.5's and 4's long-context ones, GGUF and MLX; `src/llm/longrope.ail`) have two sets
 of rotation factors. A text of up to the original context (4,096 tokens) takes the short ones, a longer one the long
 ones at every position, as in Hugging Face. When a chat or an output grows past that length its text is read

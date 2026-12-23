@@ -1,0 +1,192 @@
+# Quantized MLX matrices whose scales and biases are F32 in a file whose others
+# are BF16 or F16, as MiniMax M2's routers are. The products read one kind of
+# scale a file, and rounding these would change the numbers, so such a matrix
+# becomes dense F32 at load: 3 MB for a router of 256 experts. The dense ones go
+# into a widened copy where the load writes one (mlx_wide.ail), else into a
+# file of their own mapped behind the model's.
+
+## The largest such matrix, in bytes of F32.
+LOUD_MAX := 67108864
+
+## The matrices of `h` that become dense.
+fn mlx_loud_names(h Map[str, TensorInfo], gs MlxGroups) List[str]
+    mut out := List[str]()
+    mut half := false
+    for k, t in h
+        n := k.strip_suffix(".scales") else continue
+        if t.dtype == "BF16" or t.dtype == "F16"
+            half = true
+        if t.dtype != "F32" or t.shape.len() != 2
+            continue
+        b := h.get("{n}.biases") else continue
+        w := h.get("{n}.weight") else continue
+        bits := mlx_bits(h, n, gs)
+        if bits < 2
+            or bits > 8
+            or b.dtype != "F32"
+            or b.shape != t.shape
+            or w.shape.len() != 2
+            or w.shape[0] != t.shape[0]
+            continue
+        if mlx_loud_info(h, n, gs, 0).nbytes <= LOUD_MAX
+            out.push(n)
+    if not half
+        return []
+    out.sort()
+    out
+
+## The matrix `n` as dense F32 at `off`.
+fn mlx_loud_info(h Map[str, TensorInfo], n str, gs MlxGroups, off int) TensorInfo
+    t := h["{n}.scales"]
+    cols := t.shape[1] * (gs.by.get(n) else gs.group)
+    TensorInfo(dtype: "F32", shape: [t.shape[0], cols], off: off, nbytes: 4 * t.shape[0] * cols)
+
+## Its numbers: `scale * code + bias`, row by row.
+fn mlx_loud_rows(d bytes, h Map[str, TensorInfo], n str, gs MlxGroups) List[bytes]
+    s := h["{n}.scales"]
+    b := h["{n}.biases"]
+    w := h["{n}.weight"]
+    bits := mlx_bits(h, n, gs)
+    group := gs.by.get(n) else gs.group
+    [mlx_loud_row(d, s, b, w, bits, group, r) par for r in 0..s.shape[0]]
+
+fn mlx_loud_row(d bytes, s TensorInfo, b TensorInfo, w TensorInfo, bits int, group int, r int) bytes
+    per := s.shape[1]
+    rb := w.nbytes / w.shape[0]
+    at := w.off + r * rb
+    mask := (1 << bits) - 1
+    mut out := List[u8]()
+    for g in 0..per
+        sc := d.f32_le(s.off + 4 * (r * per + g))
+        bi := d.f32_le(b.off + 4 * (r * per + g))
+        for i in g * group..(g + 1) * group
+            q := i * bits / 8
+            hi := if q + 1 < rb then d[at + q + 1].to_int() << 8 else 0
+            code := ((d[at + q].to_int() | hi) >> (i * bits % 8)) & mask
+            out.push_f32_le(sc * code.to_float() + bi)
+    bytes.from_list(out)
+
+## The header `h` with the matrices `names` dense from `at` on, in turn.
+fn mlx_loud_header(
+    h Map[str, TensorInfo],
+    names List[str],
+    gs MlxGroups,
+    at int,
+) Map[str, TensorInfo]
+    mut out := h
+    mut off := at
+    for n in names
+        t := mlx_loud_info(h, n, gs, off)
+        off += t.nbytes
+        out["{n}.weight"] = t
+        out.remove("{n}.scales")
+        out.remove("{n}.biases")
+    out
+
+## The weights of the file at `path` (`d`, `h`) with its loud matrices dense
+## behind it; `none` where it has none, or no place to write them.
+fn mlx_loud_beside(path str, d bytes, h Map[str, TensorInfo], gs MlxGroups) MlxWeights?
+    names := mlx_loud_names(h, gs)
+    if names.is_empty()
+        return none
+    sub := "{fs.temp_dir()}/ail-llm-wide/{proc.pid()}"
+    f := "{sub}/mlx-dense.wide"
+    fs.make_dir(sub) else return none
+    v := mlx_loud_file(f, path, d, h, names, gs)
+    # The mapping outlives its name; a system that refuses leaves both to a later load.
+    mlx_loud_tidy(f, sub)
+    x := v else return none
+    MlxWeights(
+        d: x,
+        h: mlx_loud_header(h, names, gs, next_part(d.len())),
+        mapped: true,
+        own: false,
+        low: Map[str, int](),
+    )
+
+fn mlx_loud_tidy(f str, sub str)
+    fs.remove(f) else return
+    fs.remove(sub) else return
+
+fn mlx_loud_file(
+    f str,
+    path str,
+    d bytes,
+    h Map[str, TensorInfo],
+    names List[str],
+    gs MlxGroups,
+) bytes?
+    mut o := file.create(f) else return none
+    mut total := 0
+    for n in names
+        for r in mlx_loud_rows(d, h, n, gs)
+            total += r.len()
+            o.write_bytes(r) else return none
+    o.close() else return none
+    v := fs.map_all([path, f]) else return none
+    if v.len() == next_part(d.len()) + total then v else none
+
+@test fn loud_matrices_become_dense() !
+    # Two rows of 32 codes in groups of 16, of 4 and of 6 bits.
+    for bits in [4, 6, 8]
+        code := |i int| (i * 13 + 5) % (1 << bits)
+        mut raw := List[u8]()
+        for x in [0.5, 2.0, -0.25, 1.0, -1.0, 3.0, 0.125, 0.0]
+            raw.push_f32_le(x)
+        mut acc := 0
+        mut have := 0
+        for i in 0..64
+            acc = acc | (code(i) << have)
+            have += bits
+            while have >= 8
+                raw.push((acc & 255).to_u8())
+                acc = acc >> 8
+                have -= 8
+        d := bytes.from_list(raw)
+        mut h := Map[str, TensorInfo]()
+        h["r.scales"] = TensorInfo(dtype: "F32", shape: [2, 2], off: 0, nbytes: 16)
+        h["r.biases"] = TensorInfo(dtype: "F32", shape: [2, 2], off: 16, nbytes: 16)
+        h["r.weight"] = TensorInfo(dtype: "U32", shape: [2, bits], off: 32, nbytes: 8 * bits)
+        gs := MlxGroups(group: 16, by: Map[str, int](), low: Map[str, int]())
+        # A file with no scales of 16 bits is left as it is.
+        assert_eq(mlx_loud_names(h, gs), [])
+        h["q.scales"] = TensorInfo(dtype: "BF16", shape: [1, 1], off: 0, nbytes: 2)
+        assert_eq(mlx_loud_names(h, gs), ["r"])
+        rows := mlx_loud_rows(d, h, "r", gs)
+        sc := [0.5, 2.0, -0.25, 1.0]
+        bi := [-1.0, 3.0, 0.125, 0.0]
+        for i in 0..64
+            assert_eq(
+                rows[i / 32].f32_le(4 * (i % 32)),
+                sc[i / 16] * code(i).to_float() + bi[i / 16],
+            )
+        o := mlx_loud_header(h, ["r"], gs, 1000)
+        assert_eq(o["r.weight"], TensorInfo(dtype: "F32", shape: [2, 32], off: 1000, nbytes: 256))
+        assert(not o.contains("r.scales"))
+
+## A widened copy writes them dense too, at the places its header gives.
+@test fn a_widened_copy_holds_them_dense() !
+    mut raw := List[u8]()
+    for x in [0.5, 2.0]
+        raw.push_f32_le(x)
+    for i in 0..32
+        raw.push((i * 11 % 256).to_u8())
+    for i in 0..4
+        raw.push((i + 1).to_u8())
+    d := bytes.from_list(raw)
+    mut h := Map[str, TensorInfo]()
+    h["r.scales"] = TensorInfo(dtype: "F32", shape: [1, 1], off: 0, nbytes: 4)
+    h["r.biases"] = TensorInfo(dtype: "F32", shape: [1, 1], off: 4, nbytes: 4)
+    h["r.weight"] = TensorInfo(dtype: "U32", shape: [1, 8], off: 8, nbytes: 32)
+    h["q.scales"] = TensorInfo(dtype: "BF16", shape: [1, 2], off: 40, nbytes: 4)
+    gs := MlxGroups(group: 32, by: Map[str, int](), low: Map[str, int]())
+    mut w := mlx_wide_plan(h, gs, false)? else return Fail(msg: "no plan")
+    w.map = false
+    v := mlx_wide_mem(d, w)
+    assert_eq(v.len(), w.total)
+    o := read_header(v)?
+    assert(not o.contains("r.scales") and not o.contains("r.biases"))
+    assert_eq(o["r.weight"].shape, [1, 32])
+    for i in 0..32
+        assert_eq(v.f32_le(o["r.weight"].off + 4 * i), 0.5 * (i * 11 % 256).to_float() + 2.0)
+    assert_eq(v[o["q.scales"].off + 3].to_int(), 4)
