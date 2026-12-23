@@ -984,6 +984,10 @@ mode (the default with `--act 8`, `AIL_LLM_CPU_ATT=f32`) it runs on AIL's `atten
 block's tiles alike (the same bits); in the exact mode a prompt block's tiles use `scores_q8_0` and
 `mix_q8_0` with the same bits as one token at a time.
 
+In memory each run of 31 full `q8_0` blocks (496 positions) of a layer lies in one piece for its keys and one for its
+values (`q8_join`): a block alone leaves 22 to 30% of AIL's 16,960-byte heap pages empty at 256 and 512 numbers a
+position, 31 of them under 1%. The file forms are unchanged.
+
 A model with sliding-window layers (Gemma 2, 3 and 4, gpt-oss, EXAONE and others) keeps, on those layers,
 only the prompt's first 1,024 positions (4,096 in `serve`) and its last ones: the window and 256 before it. A
 query never reads the ones between, so the output is the same, in every form of the cache.
