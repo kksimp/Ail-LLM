@@ -475,7 +475,15 @@ the file (NVFP4 by 1.46 times, MXFP8 by 1.94). The vision tower and the draft he
 Checked against mlx-vlm 0.8.6 on tiny random models only, and the published files' layouts against
 the original checkpoint's numbers.
 
-MLX weights of 2, 3, 5 and 6 bits, in any model type and mixed freely in a file, are widened as the
+NemoChonk's files (`mistral_large5`) as oMLX's quantizer writes them run as llama.cpp's graph does
+(`src/llm/mlx_nemo.ail`, `src/llm/nemo.ail`): a trunk of 4 or 8 bits and experts in MXFP4, whose
+values are kept, or in 4 or 8 bits. They too are written once more as the model loads, in about the
+file's size, and `AIL_LLM_WIDEN_CACHE` keeps that copy. The vision tower and the predictor (`mtp.*`)
+are not read. Experts of 3 bits and other quantizers' tensor names are refused by name. Checked
+against the GGUF path on tiny random models, and the published 4-bit file's layout against the
+original release's numbers; no published file has been run.
+
+MLX weights of 2, 3, 5 and 6 bits, in any model type but those two and mixed freely in a file, are widened as the
 model loads (`src/llm/mlx_wide.ail`): 2 and 3 bits to 4, 5 and 6 to 8, every value kept. The widened
 file takes the disk and the memory of a 4- or 8-bit one. It is a temporary file, or one kept for later loads
 in the directory `AIL_LLM_WIDEN_CACHE` names, or in memory with `AIL_LLM_WIDEN_MEM=1` or where the
