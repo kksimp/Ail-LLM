@@ -504,10 +504,24 @@ phase 2's head over the end and code rows only. Its forms, each with a switch to
 | norms and rotation | SIMD sums, the rotation from a host table | `AIL_LLM_G3_SMALL=tree`, `AIL_LLM_G3_ROPE=trig` |
 | caches | f32 | `AIL_LLM_G3_KV=f16` (half precision, opt-in) |
 
+Metal's steps (`src/llm/gq3_step.ail`) replace the rows of that table for products, attention and norms; a model
+in one format (Q8_0 or Q6_K) takes them:
+
+| Part | Default | Switch |
+|---|---|---|
+| products | compiled for the format and for one or two streams; q, k, v in one dispatch, gate, up and SwiGLU in another | `AIL_LLM_G3_MV=0` |
+| rows a SIMD group (q/k/v, o, gate with up, down, head) | `1,1,2,1,4` | `AIL_LLM_G3_ROWS=1,1,2,1,4` (each 1, 2 or 4) |
+| normed activations | f32 | `AIL_LLM_G3_HALF=1` (half precision, where the norms' weights keep them in range) |
+| attention | norms, rotation and one walk of the caches in one dispatch, 16 SIMD groups a key head | `AIL_LLM_G3_ATTN=walk8\|head` |
+| command buffers | each step is encoded while the one before it runs | `AIL_LLM_G3_ENC=spin` (not ahead), `wait` (one buffer, a sleeping wait) |
+
+`tools/media/g3_gpu_sim.sh` checks these kernels' numbers on any host. `AIL_LLM_G3_SKIP` does not apply to them.
+
 `AIL_LLM_G3_SKIP=g3_rms_s,..` leaves those kernels out of every run, to time what each costs (the
 logits are then wrong). `AIL_LLM_ACE_CHECK=N` prints the largest CPU/GPU logit difference over the
 first `N` prompt tokens and over steps of one and two streams; `AIL_LLM_ACE_BENCH=N` times a
-256-token prompt and `N` two-stream steps from positions 0 and 1000.
+256-token prompt and `N` steps from positions 0 and 1000, of two streams (phase 2) and of one with the
+whole head (phase 1).
 
 **The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8]` runs
 acestep.cpp's `ace-synth` text side (`src/media/ace_front.ail`, ported from its MIT sources):
