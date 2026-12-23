@@ -146,7 +146,23 @@ fn dr_load(path str) Dereverb ! Fail
     for b in bands
         for c in b.cols
             nc = nc.max(c)
-    Dereverb(frames: frames, ncols: nc, bands: bands, layers: layers, masks: masks, gamma: gamma, mc: mc, md: md, me: me)
+    dr_panels(Dereverb(frames: frames, ncols: nc, bands: bands, layers: layers, masks: masks, gamma: gamma, mc: mc, md: md, me: me))
+
+## `m` with every product's weights in panels (`sa_panel`).
+fn dr_panels(m Dereverb) Dereverb
+    mut out := m
+    out.bands = [DrBand(cols: b.cols, lin: sa_panel(b.lin)) par for b in m.bands]
+    out.layers = [dr_layer_panels(l) par for l in m.layers]
+    out.masks = [DrMask(w: k.w, l1: sa_panel(k.l1), l2: sa_panel(k.l2), l3: sa_panel(k.l3)) par for k in m.masks]
+    out
+
+fn dr_layer_panels(l DrLayer) DrLayer
+    mut o := l
+    o.qkvg = sa_panel(l.qkvg)
+    o.out = sa_panel(l.out)
+    o.ff1 = sa_panel(l.ff1)
+    o.ff2 = sa_panel(l.ff2)
+    o
 
 ## The first node from `i` on with operator `op` whose input `k` is `name`.
 fn dr_next(g SaOnnxGraph, i int, op str, name str, k int) str
@@ -228,32 +244,39 @@ fn dr_is_half_rotation(r List[float]) bool
     true
 
 ## The network on one piece: `spec` is `[frame][2 * bin + re/im]`
-## (`frames * 2050` numbers); the result has the same layout. With a device in
-## `gp` the bands, blocks and mask layers run there, and on the CPU if it fails.
+## (`frames * 2050` numbers); the result has the same layout.
 fn dr_net(m Dereverb, spec List[float], mut gp List[DrGpu]) List[float]
     nt := m.frames
+    nb := m.bands.len()
     nin := spec.len() / nt
     prof := env.get("AIL_DR_PROF") != none
     dump := env.get("AIL_DR_DUMP") else ""
     mut t0 := time.mono_ns()
-    mut raw := List[List[float]]()
+    # each band's gated mask
+    mut outs := List[List[float]]()
     if not gp.is_empty()
-        cols := [dr_band_cols(m.bands[b], spec, nt, nin) par for b in 0..m.bands.len()]
-        raw = gp[0].run(cols) else e
+        cols := [dr_band_cols(m.bands[b], spec, nt, nin) par for b in 0..nb]
+        raw := gp[0].run(cols) else e
             io.eprint("{e.msg}; on the CPU")
             gp.clear()
             List[List[float]]()
+        if not raw.is_empty()
+            outs = [dr_gate(m.masks[b].w, raw[b], nt) par for b in 0..nb]
         t0 = dr_lap(prof, "gpu", t0)
-    if raw.is_empty()
-        raw = dr_net_cpu(m, spec, prof, dump)
+    if outs.is_empty()
+        outs = dr_net_cpu(m, spec, prof, dump)
         t0 = time.mono_ns()
-    outs := [dr_gate(m.masks[b].w, raw[b], nt) par for b in 0..m.masks.len()]
     # the bands' outputs side by side by frame, then the padding zero
     mut offs := List[int]()
     mut width := 0
     for mk in m.masks
         offs.push(width)
         width += mk.w
+    # the band of each of those columns
+    mut of := List[int]()
+    for b in 0..nb
+        for _ in 0..m.masks[b].w
+            of.push(b)
     mut out := [0.0 for _ in 0..nt * nin]
     par for t in 0..nt
         for k in 0..m.mc.len()
@@ -261,9 +284,9 @@ fn dr_net(m Dereverb, spec List[float], mut gp List[DrGpu]) List[float]
             c := m.md[k]
             mut v := 0.0
             if a < width
-                v = dr_cat(outs, offs, m.masks, a, t)
+                v = dr_cat(outs, offs, m.masks, of[a], a, t)
             if c < width
-                v = v + dr_cat(outs, offs, m.masks, c, t)
+                v = v + dr_cat(outs, offs, m.masks, of[c], c, t)
             v = v * m.me[k]
             out[t * nin + k] = v
     dr_dump(dump, "mask", out)
@@ -281,7 +304,7 @@ fn dr_net(m Dereverb, spec List[float], mut gp List[DrGpu]) List[float]
             y[j + 1] = sr * mi + si * mr
     y
 
-## Each band's mask layers' output (`[t][2 w]`) on the CPU.
+## Each band's gated mask (`[t][w]`) on the CPU.
 fn dr_net_cpu(m Dereverb, spec List[float], prof bool, dump str) List[List[float]]
     nt := m.frames
     nb := m.bands.len()
@@ -289,33 +312,26 @@ fn dr_net_cpu(m Dereverb, spec List[float], prof bool, dump str) List[List[float
     # the band split: tokens band by band, frame by frame ([b][t][DR_DIM])
     mut t0 := time.mono_ns()
     parts := [dr_band(m.bands[b], spec, nt, nin) par for b in 0..nb]
-    flat := parts.flatten()
-    dr_dump(dump, "i0", flat)
-    nx := nb * nt
-    mut x := [flat[c * DR_TOKS * DR_DIM..nx.min((c + 1) * DR_TOKS) * DR_DIM] for c in 0..(nx + DR_TOKS - 1) / DR_TOKS]
+    dr_dump(dump, "i0", parts.flatten())
+    mut x := DrFeat(by_band: true, parts: parts)
     t0 = dr_lap(prof, "band split", t0)
     mut li := 0
     for l in m.layers
-        x = dr_block(l, x, nb, nt, prof)
+        x = dr_block(l, x, nb, nt)
         if li == 0
-            dr_dump(dump, "zq", x.flatten())
+            dr_dump(dump, "zq", dr_bands(x, nb, nt).flatten())
         if li == 1
-            dr_dump(dump, "f114", x.flatten())
+            dr_dump(dump, "f114", dr_bands(x, nb, nt).flatten())
         li += 1
     t0 = dr_lap(prof, "blocks", t0)
     # the masks of each band
-    mut xn := sa_l2rows(x.flatten(), DR_DIM, DR_EPS)
-    for i in 0..xn.len()
-        xn[i] = xn[i] * m.gamma[i % DR_DIM]
-    [dr_mask(m.masks[b], xn, b, nt) par for b in 0..nb]
+    outs := [dr_mask(m.masks[b], dr_take(x, true, b, 1, nb, nt), m.gamma) par for b in 0..nb]
+    t0 = dr_lap(prof, "band masks", t0)
+    outs
 
-## Column `c` of the bands' outputs side by side, at frame `t`.
-fn dr_cat(outs List[List[float]], offs List[int], masks List[DrMask], c int, t int) float
-    mut b := 0
-    while b + 1 < offs.len() and offs[b + 1] <= c
-        b += 1
-    w := masks[b].w
-    outs[b][t * w + c - offs[b]]
+## Column `c` of the bands' outputs side by side (band `b`'s), at frame `t`.
+fn dr_cat(outs List[List[float]], offs List[int], masks List[DrMask], b int, c int, t int) float
+    outs[b][t * masks[b].w + c - offs[b]]
 
 ## Band `b` of the split: its columns of every frame, normalized, mapped.
 fn dr_band(b DrBand, spec List[float], nt int, nin int) List[float]
@@ -332,16 +348,35 @@ fn dr_band_cols(b DrBand, spec List[float], nt int, nin int) List[float]
                 v[t * wd + i] = spec[t * nin + c]
     v
 
-## The mask layers of band `b` over the final features: `2 w` numbers a frame.
-fn dr_mask(mk DrMask, xn List[float], b int, nt int) List[float]
-    x := xn[b * nt * DR_DIM..(b + 1) * nt * DR_DIM]
-    mut h1 := sa_hlin(x, nt, mk.l1)
-    act_tanh_in(mut h1, 0, h1.len())
-    mut h2 := sa_hlin(h1, nt, mk.l2)
-    act_tanh_in(mut h2, 0, h2.len())
-    sa_hlin(h2, nt, mk.l3)
+## The mask of a band from its features (`[t][DR_DIM]`), normed and scaled by `gamma`: `w` numbers a frame.
+fn dr_mask(mk DrMask, x List[float], gamma List[float]) List[float]
+    nt := x.len() / DR_DIM
+    w := mk.w
+    mut out := [0.0 for _ in 0..nt * w]
+    mut nr := [0.0 for _ in 0..DR_TOKS * DR_DIM]
+    mut h := List[float]()
+    mut g := List[float]()
+    mut c := 0
+    while c < nt
+        n := DR_TOKS.min(nt - c)
+        dr_norm(x, c * DR_DIM, n, mut nr)
+        for t in 0..n
+            for i in 0..DR_DIM
+                nr[t * DR_DIM + i] = nr[t * DR_DIM + i] * gamma[i]
+        dr_lin(nr, n, mk.l1, mut h)
+        act_tanh_in(mut h, 0, h.len())
+        dr_lin(h, n, mk.l2, mut g)
+        act_tanh_in(mut g, 0, g.len())
+        dr_lin(g, n, mk.l3, mut h)
+        for t in 0..n
+            for i in 0..w
+                a := h[t * 2 * w + i]
+                k := h[t * 2 * w + w + i]
+                out[(c + t) * w + i] = a * (1.0 / (1.0 + (-k).exp()))
+        c += n
+    out
 
-## The gated mask of `w` numbers a frame from the layers' `2 w`.
+## The gated mask of `w` numbers a frame from the mask layers' `2 w` (the GPU's).
 fn dr_gate(w int, o List[float], nt int) List[float]
     mut out := [0.0 for _ in 0..nt * w]
     for t in 0..nt
@@ -351,6 +386,13 @@ fn dr_gate(w int, o List[float], nt int) List[float]
             out[t * w + i] = a * (1.0 / (1.0 + (-g).exp()))
     out
 
+## The first `n` rows of `x` times `l` (made ready by `sa_panel`), plus its bias, in place of what `o` held.
+fn dr_lin(x List[float], n int, l SaLin, mut o List[float])
+    o.clear()
+    o.mm32_panels(x, 0, n, l.cols, l.kt, 0, l.rows)
+    if not l.bias.is_empty()
+        sa_add_bias(mut o, l.bias)
+
 ## GELU with `act_gelu` (Eigen's single-precision rational erf in doubles,
 ## within 6.5e-8 of `erf`, in vector lanes: no `min` or `max`).
 fn dr_gelu_poly(f List[float]) List[float]
@@ -358,67 +400,96 @@ fn dr_gelu_poly(f List[float]) List[float]
     act_gelu_in(mut out, 0, f.len())
     out
 
-## Tokens a task of a block's token-wise steps takes.
-DR_TOKS := 256
+## Tokens a product of a block takes at a time: their inputs and outputs stay in a core's cache.
+DR_TOKS := 64
 
-## One block over `x` (chunks of `DR_TOKS` tokens of `nb` bands of `nt`
-## frames of `DR_DIM`, band by band): attention (along time when `l.seq` is
-## the frames, else along the bands) and the feed-forward, each with its
-## residual. Token-wise steps run a chunk a task, attention a range of
-## sequences a worker.
-fn dr_block(l DrLayer, x List[List[float]], nb int, nt int, prof bool) List[List[float]]
-    n := nb * nt
-    mut t0 := time.mono_ns()
-    qkvg := [dr_qkvg_part(l, x[c]) par for c in 0..x.len()]
-    t0 = dr_lap(prof, "  qkvg", t0)
-    time_axis := l.seq == nt
-    seqs := if time_axis then nb else nt
-    len := l.seq
-    nw := task.threads().max(1).min(seqs)
-    mut att := [0.0 for _ in 0..n * DR_DIM]
-    # one task a worker over a range of sequences, its buffers reused (no large list per sequence)
-    par for w in 0..nw
-        s0 := seqs * w / nw
-        s1 := seqs * (w + 1) / nw
-        nbk := (len + 15) / 16
-        mut q := [0.0 for _ in 0..DR_HEADS * len * DR_HD]
-        mut k := [0.0.to_f32() for _ in 0..DR_HEADS * nbk * 16 * DR_HD]
-        mut v := [0.0.to_f32() for _ in 0..DR_HEADS * nbk * 16 * DR_HD]
-        mut g := [0.0 for _ in 0..DR_HEADS * len]
-        for s in s0..s1
-            # token of position p: band s, frame p (time) or band p, frame s (bands)
-            b0 := if time_axis then s * nt else s
-            st := if time_axis then 1 else nt
-            dr_gather(l, qkvg, b0, st, len, mut q, mut k, mut v, mut g)
-            for h in 0..DR_HEADS
-                o := dr_head(q, k, v, h, len)
-                for p in 0..len
-                    gt := g[h * len + p]
-                    tk := (b0 + p * st) * DR_DIM + h * DR_HD
-                    for d in 0..DR_HD
-                        att[tk + d] = o[p * DR_HD + d] * gt
-    t0 = dr_lap(prof, "  attention {l.seq}", t0)
-    z := [dr_ffn_part(l, x[c], att, c) par for c in 0..x.len()]
-    t0 = dr_lap(prof, "  out+ffn", t0)
-    z
+## Frames a task of a frequency block takes.
+DR_FRAMES := 8
 
-## A chunk's queries, keys, values and gates: `[t][3 * DR_DIM + DR_HEADS]`.
-fn dr_qkvg_part(l DrLayer, xc List[float]) List[float]
-    sa_hlin_part(sa_l2rows_part(xc, DR_DIM, DR_EPS, 0, xc.len() / DR_DIM), l.qkvg, 0, xc.len() / DR_DIM)
+## The features between two blocks: `[t][DR_DIM]` of one band a part (`by_band`), or `[t][b][DR_DIM]`
+## of `DR_FRAMES` frames a part. A block writes its own order and the next one gathers from it.
+struct DrFeat
+    by_band bool
+    parts List[List[float]]
 
-## Chunk `c`: the attention's output map and residual, then the feed-forward
-## (norm, map, GELU, map) and its residual.
-fn dr_ffn_part(l DrLayer, xc List[float], att List[float], c int) List[float]
-    nt := xc.len() / DR_DIM
-    a := c * DR_TOKS * DR_DIM
-    mut y := sa_hlin_part(att[a..a + nt * DR_DIM], l.out, 0, nt)
-    for i in 0..y.len()
-        y[i] = y[i] + xc[i]
-    f := sa_hlin_part(sa_l2rows_part(y, DR_DIM, DR_EPS, 0, nt), l.ff1, 0, nt)
-    mut z := sa_hlin_part(dr_gelu_poly(f), l.ff2, 0, nt)
-    for i in 0..z.len()
-        z[i] = z[i] + y[i]
-    z
+## `x` with one band a part.
+fn dr_bands(x DrFeat, nb int, nt int) List[List[float]]
+    if x.by_band
+        return x.parts
+    [dr_take(x, true, b, 1, nb, nt) par for b in 0..nb]
+
+## `n` sequences of `x` from `s` on, end to end: bands along time, or frames along the bands.
+fn dr_take(x DrFeat, time_axis bool, s int, n int, nb int, nt int) List[float]
+    if x.by_band and time_axis
+        return x.parts[s]
+    len := if time_axis then nt else nb
+    mut o := [0.0 for _ in 0..n * len * DR_DIM]
+    for p in 0..len
+        for j in 0..n
+            t := if time_axis then p else s + j
+            b := if time_axis then s + j else p
+            at := if x.by_band then t * DR_DIM else ((t % DR_FRAMES) * nb + b) * DR_DIM
+            pt := if x.by_band then b else t / DR_FRAMES
+            to := (j * len + p) * DR_DIM
+            for d in 0..DR_DIM
+                o[to + d] = x.parts[pt][at + d]
+    o
+
+## One block over `x` (`nb` bands of `nt` frames of `DR_DIM`): attention (along time when `l.seq` is
+## the frames, else along the bands) and the feed-forward, each with its residual. A task takes whole
+## sequences through all of it, so nothing but its features leaves its core's cache.
+fn dr_block(l DrLayer, x DrFeat, nb int, nt int) DrFeat
+    if l.seq == nt
+        return DrFeat(by_band: true, parts: [dr_seqs(l, dr_take(x, true, b, 1, nb, nt)) par for b in 0..nb])
+    ng := (nt + DR_FRAMES - 1) / DR_FRAMES
+    DrFeat(by_band: false, parts: [dr_seqs(l, dr_take(x, false, g * DR_FRAMES, DR_FRAMES.min(nt - g * DR_FRAMES), nb, nt)) par for g in 0..ng])
+
+## Block `l` over the sequences `x0` holds end to end (`[s][p][DR_DIM]`).
+fn dr_seqs(l DrLayer, x0 List[float]) List[float]
+    mut x := x0
+    nt := x.len() / DR_DIM
+    ns := nt / l.seq
+    mut att := [0.0 for _ in 0..x.len()]
+    mut nr := [0.0 for _ in 0..DR_TOKS * DR_DIM]
+    mut sc := List[float]()
+    for s in 0..ns
+        dr_attend(l, x, s * l.seq, mut nr, mut sc, mut att)
+    # the attention's output map and residual, then norm, map, GELU, map and residual
+    mut f := List[float]()
+    mut c := 0
+    while c < nt
+        n := DR_TOKS.min(nt - c)
+        a := c * DR_DIM
+        sc.clear()
+        sc.mm32_panels(att, a, n, DR_DIM, l.out.kt, 0, DR_DIM)
+        for i in 0..n * DR_DIM
+            x[a + i] = x[a + i] + sc[i]
+        dr_norm(x, a, n, mut nr)
+        dr_lin(nr, n, l.ff1, mut f)
+        act_gelu_in(mut f, 0, f.len())
+        dr_lin(f, n, l.ff2, mut sc)
+        for i in 0..n * DR_DIM
+            x[a + i] = x[a + i] + sc[i]
+        c += n
+    x
+
+## The `n` rows of `DR_DIM` numbers from `x[a]` on over their lengths (at least `DR_EPS`), into `o`.
+fn dr_norm(x List[float], a int, n int, mut o List[float])
+    for t in 0..n
+        b := a + t * DR_DIM
+        mut s0 := 0.0
+        mut s1 := 0.0
+        mut s2 := 0.0
+        mut s3 := 0.0
+        for i in 0..DR_DIM / 4
+            j := b + 4 * i
+            s0 += x[j] * x[j]
+            s1 += x[j + 1] * x[j + 1]
+            s2 += x[j + 2] * x[j + 2]
+            s3 += x[j + 3] * x[j + 3]
+        k := 1.0 / (s0 + s1 + s2 + s3).sqrt().max(DR_EPS)
+        for i in 0..DR_DIM
+            o[t * DR_DIM + i] = x[b + i] * k
 
 fn dr_lap(prof bool, what str, t0 int) int
     t := time.mono_ns()
@@ -434,53 +505,65 @@ fn dr_dump(dir str, name str, x List[float])
         ob.push_f32_le(v)
     fs.write_bytes("{dir}/{name}.f32", bytes.from_list(ob)) else return
 
-## One sequence of `len` tokens (`base + p * stride`) of a block's attention,
-## gathered from the tokens' rows for all heads at once: rotary queries `q`
-## (`[h][p][d]`), keys and values `k`, `v` in single precision (`[h][block of 16
-## positions][d]`, the last block's padding left as it is, past the count) and
-## gates `g` (`[h][p]`).
-fn dr_gather(l DrLayer, qkvg List[List[float]], base int, stride int, len int, mut q List[float], mut k List[f32], mut v List[f32], mut g List[float])
+## The attention of the sequence of `l.seq` tokens from token `at` of `x` on: normed queries, keys,
+## values and gates, rotary queries and keys, keys and values in blocks of 16 positions with all heads
+## side by side, each head's softmax over the whole sequence (`attend_full_f32`) times its gates,
+## into the tokens' rows of `att`. `nr` and `sc` are scratch.
+fn dr_attend(l DrLayer, x List[float], at int, mut nr List[float], mut sc List[float], mut att List[float])
+    len := l.seq
     row := 3 * DR_DIM + DR_HEADS
     half := DR_HD / 2
-    n := len * DR_HD
-    hs := k.len() / DR_HEADS
-    for p in 0..len
-        tok := base + p * stride
-        c := tok / DR_TOKS
-        r := (tok % DR_TOKS) * row
-        for h in 0..DR_HEADS
-            a := r + h * DR_HD
-            oq := h * n + p * DR_HD
-            ok := h * hs + p * DR_HD
-            for d in 0..DR_HD
-                cs := l.cos[p * DR_HD + d]
-                sn := l.sin[p * DR_HD + d]
-                rq := if d < half then -qkvg[c][a + d + half] else qkvg[c][a + d - half]
-                q[oq + d] = qkvg[c][a + d] * cs + rq * sn
-                rk := if d < half then -qkvg[c][a + DR_DIM + d + half] else qkvg[c][a + DR_DIM + d - half]
-                k[ok + d] = (qkvg[c][a + DR_DIM + d] * cs + rk * sn).to_f32()
-                v[ok + d] = qkvg[c][a + 2 * DR_DIM + d].to_f32()
-            g[h * len + p] = 1.0 / (1.0 + (-(qkvg[c][r + 3 * DR_DIM + h] + l.gate_b[h])).exp())
-
-## Head `h` of a gathered sequence: the softmax of its queries' products with
-## the keys, times the values (`attend_f32`, keys and values read in place a
-## block of 16 positions at a time): `[p][d]`.
-fn dr_head(q List[float], k List[f32], v List[f32], h int, len int) List[float]
-    hs := k.len() / DR_HEADS
-    nbk := hs / (16 * DR_HD)
+    mut q := [0.0 for _ in 0..DR_DIM * len]
+    mut g := [0.0 for _ in 0..DR_HEADS * len]
+    mut k := [0.0.to_f32() for _ in 0..16 * DR_DIM]
+    mut v := [0.0.to_f32() for _ in 0..16 * DR_DIM]
     mut ks := List[bytes]()
     mut vs := List[bytes]()
-    for j in 0..nbk
-        a := h * hs + j * 16 * DR_HD
-        mut kb := List[u8]()
-        kb.push_f32s_le(k[a..a + 16 * DR_HD])
-        ks.push(bytes.from_list(kb))
-        mut vb := List[u8]()
-        vb.push_f32s_le(v[a..a + 16 * DR_HD])
-        vs.push(bytes.from_list(vb))
-    mut o := List[float]()
-    o.attend_f32(q, h * len * DR_HD, len, DR_HD, len, 1 << 40, 0, ks, 0, 4 * DR_HD, vs, 0, 4 * DR_HD, 1.0, 0.0, 0.0)
-    o
+    for p in 0..len
+        c := p % DR_TOKS
+        if c == 0
+            n := DR_TOKS.min(len - p)
+            dr_norm(x, (at + p) * DR_DIM, n, mut nr)
+            dr_lin(nr, n, l.qkvg, mut sc)
+        r := c * row
+        for h in 0..DR_HEADS
+            a := r + h * DR_HD
+            oq := (h * len + p) * DR_HD
+            ok := (p % 16) * DR_DIM + h * DR_HD
+            tb := p * DR_HD
+            for d in 0..half
+                cs := l.cos[tb + d]
+                sn := l.sin[tb + d]
+                c2 := l.cos[tb + half + d]
+                s2 := l.sin[tb + half + d]
+                qa := sc[a + d]
+                qb := sc[a + half + d]
+                ka := sc[a + DR_DIM + d]
+                kb := sc[a + DR_DIM + half + d]
+                q[oq + d] = qa * cs - qb * sn
+                q[oq + half + d] = qb * c2 + qa * s2
+                k[ok + d] = (ka * cs - kb * sn).to_f32()
+                k[ok + half + d] = (kb * c2 + ka * s2).to_f32()
+            for d in 0..DR_HD
+                v[ok + d] = sc[a + 2 * DR_DIM + d].to_f32()
+            g[h * len + p] = 1.0 / (1.0 + (-(sc[r + 3 * DR_DIM + h] + l.gate_b[h])).exp())
+        if p % 16 == 15 or p == len - 1
+            mut b := List[u8]()
+            b.push_f32s_le(k)
+            ks.push(bytes.from_list(b))
+            mut e := List[u8]()
+            e.push_f32s_le(v)
+            vs.push(bytes.from_list(e))
+    step := 4 * DR_DIM
+    for h in 0..DR_HEADS
+        sc.clear()
+        sc.attend_full_f32(q, h * len * DR_HD, len, DR_HD, len, ks, 4 * h * DR_HD, step, vs, 4 * h * DR_HD, step, 1.0)
+        for p in 0..len
+            gt := g[h * len + p]
+            a := p * DR_HD
+            tk := (at + p) * DR_DIM + h * DR_HD
+            for d in 0..DR_HD
+                att[tk + d] = sc[a + d] * gt
 
 ## The engine's pipeline over one channel of 44.1 kHz samples.
 fn dr_channel(m Dereverb, x List[float], mut secs List[float], mut gp List[DrGpu]) List[float]
@@ -504,7 +587,8 @@ fn dr_channel(m Dereverb, x List[float], mut secs List[float], mut gp List[DrGpu
         if len < DR_SEG
             seg = if len > DR_SEG / 2 + 1 then sa_pad_reflect(seg, 0, DR_SEG - len) else dr_pad_zero(seg, 0, DR_SEG - len)
         t0 := time.mono_ns()
-        y := dr_piece(m, seg, hw, mut gp)
+        # a mask leaves silence silent
+        y := if dr_silent(seg) then seg else dr_piece(m, seg, hw, mut gp)
         secs.push((time.mono_ns() - t0).to_float() / 1e9)
         for k in 0..len
             mut w := win[k]
@@ -516,6 +600,12 @@ fn dr_channel(m Dereverb, x List[float], mut secs List[float], mut gp List[DrGpu
             cnt[i + k] = cnt[i + k] + w
         i += DR_STEP
     [out[border + k] / cnt[border + k].max(0.000001) for k in 0..n0]
+
+fn dr_silent(x List[float]) bool
+    for v in x
+        if v != 0.0
+            return false
+    true
 
 fn dr_pad_zero(x List[float], before int, after int) List[float]
     mut out := [0.0 for _ in 0..x.len() + before + after]
@@ -574,8 +664,12 @@ pub fn dereverb_run(argv List[str]) str ! Fail
         return Fail(msg: "{args[2]}: the model takes 44.1 kHz, not {au.rate} Hz")
     mut secs := List[float]()
     mut outs := List[List[float]]()
-    for x in au.chans
-        outs.push(dr_channel(m, x, mut secs, mut gp))
+    for c in 0..au.chans.len()
+        # a mono take saved as stereo needs one pass
+        if c > 0 and au.chans[c] == au.chans[0]
+            outs.push(outs[0])
+        else
+            outs.push(dr_channel(m, au.chans[c], mut secs, mut gp))
     fs.write_bytes(args[3], dm_wav_bytes(DmAudio(rate: au.rate, chans: outs), true)) else err
         return Fail(msg: "{args[3]}: {err}")
     t4 := time.mono_ns()
@@ -592,3 +686,19 @@ fn dr_try_gpu(m Dereverb) List[DrGpu]
 
 fn dr_ms(a int, b int) int
     (b - a) / 1000000
+
+@test fn dr_take_reads_both_orders()
+    # 3 bands of 19 frames (more than two parts of DR_FRAMES), number d of (b, t) is 1000 b + t + d / 256
+    nb := 3
+    nt := 19
+    want := [[1000.0 * b.to_float() + (i / DR_DIM).to_float() + (i % DR_DIM).to_float() / 256.0 for i in 0..nt * DR_DIM] for b in 0..nb]
+    x := DrFeat(by_band: true, parts: want)
+    y := DrFeat(by_band: false, parts: [dr_take(x, false, g * DR_FRAMES, DR_FRAMES.min(nt - g * DR_FRAMES), nb, nt) for g in 0..3])
+    assert(y.parts[2].len() == 3 * nb * DR_DIM)
+    assert(y.parts[1][nb * DR_DIM + DR_DIM + 5] == 1009.0 + 5.0 / 256.0)
+    assert(dr_bands(y, nb, nt) == want)
+    assert(dr_bands(x, nb, nt) == want)
+
+@test fn dr_silent_finds_any_sample()
+    assert(dr_silent([0.0, 0.0, -0.0]))
+    assert(not dr_silent([0.0, 0.0, 0.0000001]))

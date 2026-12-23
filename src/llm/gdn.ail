@@ -346,8 +346,9 @@ fn gdn_cut(st ref GdnState, n int)
             _t := st.ckt.pop()
             gdn_ck32_pop(st)
     last := st.ckp.len() - 1
-    if n < st.h0 + st.tl
-        # Before the history: `n` is 0 or a copy (`gdn_reach`).
+    if n == 0 or st.h0 > 0 and n < st.h0 + st.tl
+        # Before the history: `n` is 0 or a copy (`gdn_reach`). A history that
+        # holds every position (`h0` 0) replays from its start.
         if n == 0
             gdn_hset(st, [])
             st.gb = []
@@ -1072,8 +1073,124 @@ fn gdn_catch_up(g Gdn, st ref GdnState, eps float)
 ## the result is `ssm_out`'s input.
 fn gdn_token(g Gdn, p List[List[float]], st ref GdnState, eps float) List[float]
     gdn_catch_up(g, st, eps)
+    if gdn_fuses(g, st)
+        return gdn_token32(g, p, st, eps)
     t := gdn_push(g, p, st)
     gdn_gate_out(g, gdn_advance(g, st, t, eps), p[1], eps)
+
+## Whether a token's whole net can run as one task a value head
+## (`gdn_token32`): the state in singles, one gate a head and the SiLU
+## output gate, and all four taps of the convolution in the history.
+fn gdn_fuses(g Gdn, st ref GdnState) bool
+    g.f32
+        and g.kda == none
+        and not g.sig
+        and g.dc == 4
+        and not g.wt.is_empty()
+        and g.norm.len() == g.hv
+        and gdn_hlen(st) >= 3
+
+## `gdn_token` in one parallel loop: each value head's task convolves its
+## own queries, keys and values from the history where it is, takes its step
+## and gates its outputs (`gdn_head_tok`), so between the layer's products
+## only the inputs' push is left to one thread. The numbers are those of
+## `gdn_advance` and `gdn_gate_out`.
+fn gdn_token32(g Gdn, p List[List[float]], st ref GdnState, eps float) List[float]
+    gdn_hmode(g, st)
+    # As `gdn_r32` and `gdn_hpush` round it.
+    st.hist32.push([x.to_f32() for x in p[0]])
+    st.gb.extend(gdn_gb(g, p[2]))
+    gdn_to32(g, st)
+    at := (st.n - st.h0) * gdn_gbw(g)
+    gb := st.gb[at..at + 2 * g.nv]
+    ys := gdn_heads_tok(g, mut st.s32, mut st.hist32, st.n - st.h0, gb, p[1], eps)
+    st.n += 1
+    if gdn_copy_due(st, st.n)
+        gdn_keep_s(st, st.n, g.dc - 1)
+    ys
+
+## `gdn_head_tok` of every value head on the pool, position `i` of the
+## history `hist` (both lent out of their cell, no copy), its gates and then
+## its rates in `gb`; the heads' outputs in order.
+fn gdn_heads_tok(
+    g Gdn,
+    mut heads List[List[f32]],
+    mut hist List[List[f32]],
+    i int,
+    gb List[float],
+    z List[float],
+    eps float,
+) List[float]
+    le := if g.l2 > 0.0 then g.l2 else eps
+    scale := 1.0 / g.hv.to_float().sqrt()
+    mut outs := [List[float]() for _h in 0..g.nv]
+    par for h in 0..g.nv
+        outs[h] = gdn_head_tok(
+            g,
+            mut heads[h],
+            hist[i - 3],
+            hist[i - 2],
+            hist[i - 1],
+            hist[i],
+            h,
+            gb[h],
+            gb[g.nv + h],
+            z,
+            le,
+            eps,
+            scale,
+        )
+    outs.flatten()
+
+## Value head `h` at one position: its convolved query, key and value from
+## the inputs `x0` (the oldest) to `x3`, its state `s` one step on
+## (`gdn_head32_in`) and its outputs normed and gated by `z`
+## (`gdn_gate_head`).
+fn gdn_head_tok(
+    g Gdn,
+    mut s List[f32],
+    x0 List[f32],
+    x1 List[f32],
+    x2 List[f32],
+    x3 List[f32],
+    h int,
+    gate float,
+    beta float,
+    z List[float],
+    le float,
+    eps float,
+    scale float,
+) List[float]
+    w := gdn_conv(g)
+    kd := g.nk * g.hk
+    kh := if g.tiled and not g.kdiv then h % g.nk else h / (g.nv / g.nk)
+    q := l2n(silus(gdn_conv4_32(x0, x1, x2, x3, g.wt, w, kh * g.hk, g.hk), false), le)
+    k := l2n(silus(gdn_conv4_32(x0, x1, x2, x3, g.wt, w, kd + kh * g.hk, g.hk), false), le)
+    v := silus(gdn_conv4_32(x0, x1, x2, x3, g.wt, w, 2 * kd + h * g.hv, g.hv), false)
+    ge := gate.exp()
+    gdn_head32_in(mut s, q, k, v, 0, [ge for _i in 0..g.hk], beta, g.hv, g.hk, scale)
+    hs := g.hv * g.hk
+    gdn_gate_head([s[hs + j].to_float() for j in 0..g.hv], g.norm, z, h * g.hv, eps)
+
+## `gdn_conv4` of the `n` channels from `at`, the inputs in singles.
+fn gdn_conv4_32(
+    a List[f32],
+    b List[f32],
+    c List[f32],
+    d List[f32],
+    wt List[float],
+    w int,
+    at int,
+    n int,
+) List[float]
+    w1 := w + at
+    w2 := 2 * w + at
+    w3 := 3 * w + at
+    [
+        (((0.0 + a[at + i].to_float() * wt[at + i]) + b[at + i].to_float() * wt[w1 + i]) + c[at + i].to_float() * wt[w2 + i])
+            + d[at + i].to_float() * wt[w3 + i]
+        for i in 0..n
+    ]
 
 ## Appends a token's `qkv` and its gates and rates (`p`, as `gdn_token`'s)
 ## to the histories of `st`; its position.
@@ -1888,9 +2005,24 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
         l2: if arch == "glm5-next" or arch == "raon1" then 0.000001 else 0.0,
     )
 
+## A layer that is only the gated delta net `g`, for the tests.
+fn gdn_test_layer(g Gdn) Layer
+    Layer(
+        q: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        k: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        v: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        o: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        gate: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        up: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        down: test_glin(0, 1, 32, FMT_F32, 0, 0),
+        ln1: [],
+        ln2: [],
+        gdn: g,
+    )
+
 ## A cut state (`gdn_truncate`) replays to the numbers of a run that never
 ## went back: past a copy (40 to 35, from the copy at 32) and before any (to
-## 10, from zeros).
+## 10, from zeros; to 3, 2 and 1, fewer than the convolution's taps).
 @test fn gdn_rewind_replays_exactly()
     g := Gdn(
         w: [0.1 * (i % 7).to_float() - 0.3 for i in 0..8 * 4],
@@ -1903,18 +2035,7 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
         hk: 2,
         hv: 2,
     )
-    l := Layer(
-        q: test_glin(0, 1, 32, FMT_F32, 0, 0),
-        k: test_glin(0, 1, 32, FMT_F32, 0, 0),
-        v: test_glin(0, 1, 32, FMT_F32, 0, 0),
-        o: test_glin(0, 1, 32, FMT_F32, 0, 0),
-        gate: test_glin(0, 1, 32, FMT_F32, 0, 0),
-        up: test_glin(0, 1, 32, FMT_F32, 0, 0),
-        down: test_glin(0, 1, 32, FMT_F32, 0, 0),
-        ln1: [],
-        ln2: [],
-        gdn: g,
-    )
+    l := gdn_test_layer(g)
     inp := |t int| [
         [((t * 13 + i * 5) % 11).to_float() / 5.0 - 1.0 for i in 0..8],
         [((t * 7 + i) % 5).to_float() / 3.0 - 0.5 for i in 0..4],
@@ -1935,7 +2056,7 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
         want.push(gdn_token(g, inp(t), c.gdn[0], 0.000001))
         c.pos += 1
     assert_eq(c.gdn[0].ck.len(), 1)
-    for cut in [35, 10]
+    for cut in [35, 10, 3, 2, 1]
         truncate(mut c, cut)
         for t in cut..40
             assert_eq(gdn_token(g, inp(t), c.gdn[0], 0.000001), want[t])
@@ -1982,6 +2103,45 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
         for t in k..700
             assert_eq(gdn_token(g, inp(t), c.gdn[0], 0.000001), want[t])
             c.pos += 1
+
+## A token's net as one task a head (`gdn_token32`) gives the numbers of
+## `gdn_advance` and `gdn_gate_out`, and leaves the same state, histories and
+## copies; key heads shared by value heads both ways (`tiled` or not).
+@test fn gdn_token32_is_the_net_in_steps()
+    for tiled in [false, true]
+        w := [0.1 * (i % 7).to_float() - 0.3 for i in 0..40 * 4]
+        g := Gdn(
+            w: w,
+            dc: 4,
+            wt: gdn_taps(w, 4),
+            dt: [0.2, -0.1, 0.3, 0.05],
+            a: [-0.5, -1.5, -0.7, -0.2],
+            norm: [1.0, 0.5, 0.25, 1.5, 0.75, 1.25],
+            nk: 2,
+            nv: 4,
+            hk: 4,
+            hv: 6,
+            tiled: tiled,
+            f32: true,
+        )
+        l := gdn_test_layer(g)
+        a := ref new_gdn_state(l)
+        b := ref new_gdn_state(l)
+        for t in 0..70
+            p := [
+                [((t * 13 + i * 5) % 11).to_float() / 5.3 - 1.0 for i in 0..40],
+                [((t * 7 + i) % 5).to_float() / 3.0 - 0.5 for i in 0..24],
+                [((t * 3 + i * 2) % 9).to_float() / 4.0 - 1.0 for i in 0..8],
+            ]
+            assert_eq(gdn_fuses(g, a), t >= 3)
+            ya := gdn_token(g, p, a, 0.000001)
+            gdn_catch_up(g, b, 0.000001)
+            n := gdn_push(g, p, b)
+            assert_eq(ya, gdn_gate_out(g, gdn_advance(g, b, n, 0.000001), p[1], 0.000001))
+        assert_eq(gdn_s(a), gdn_s(b))
+        assert_eq(gdn_flat(a, 0, gdn_hlen(a)), gdn_flat(b, 0, gdn_hlen(b)))
+        assert(a.gb == b.gb and a.n == b.n and a.h0 == b.h0 and a.ckp == b.ckp)
+        assert_eq(gdn_ck_at(a, 1), gdn_ck_at(b, 1))
 
 ## KDA with every key feature of a head given its head's gate input is the
 ## gated delta net with one gate a head: the same states, token after token.
