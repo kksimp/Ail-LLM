@@ -143,6 +143,12 @@ pub struct Moe
     ## Zeros after each activation: the down matrices' columns past `ffn`
     ## (an NVFP4 matrix as whole Q6_K super-blocks, smallfp.ail).
     dpad int = 0
+    ## A folded file's turn of the experts' input where the layer's other
+    ## matrices take it plain (gate and up), and of the activations that the
+    ## experts' and the shared expert's down matrices read (folded.ail).
+    xin Folded? = none
+    xdn Folded? = none
+    shdn Folded? = none
 
 ## Whether `l` is a mixture-of-experts layer.
 fn has_moe(l Layer) bool
@@ -175,17 +181,33 @@ fn sh_gu(mo Moe) List[QLin]
 
 ## The activation of picked expert `j` from the products `gu` of `moe_gu`.
 fn gu_act(mo Moe, gu List[List[float]], j int) List[float]
-    if mo.ungated
-        return moe_act(mo, gu[j], gu[j])
-    moe_act(mo, gu[2 * j], gu[2 * j + 1])
+    mut a := if mo.ungated then moe_act(mo, gu[j], gu[j]) else moe_act(mo, gu[2 * j], gu[2 * j + 1])
+    exp_turn(mo, mut a)
+    a
+
+## The activations `a` of an expert, one token after the other, turned for a
+## folded down matrix (`Moe.xdn`): each token's `ffn` numbers, not the zeros
+## after them (`Moe.dpad`).
+fn exp_turn(mo Moe, mut a List[float])
+    f := mo.xdn else return
+    w := mo.ffn + mo.dpad
+    for t in 0..a.len() / w
+        turn_part(f, mut a, t * w, mo.ffn)
+
 
 ## The shared expert's activation from the products `gu` of `moe_gu` for `k`
 ## picked experts.
 fn gu_sh_act(mo Moe, gu List[List[float]], k int) List[float]
     at := if mo.ungated then k else 2 * k
-    if mo.sh_ungated
-        return sh_act(mo, gu[at], gu[at])
-    sh_act(mo, gu[at], gu[at + 1])
+    mut a := sh_act(mo, gu[at], gu[(if mo.sh_ungated then at else at + 1)])
+    sh_turn(mo, mut a)
+    a
+
+## The shared expert's activation `a` turned for a folded down matrix
+## (`Moe.shdn`).
+fn sh_turn(mo Moe, mut a List[float])
+    f := mo.shdn else return
+    fold_in(f, mut a)
 
 ## The router's logits for `x`, one an expert.
 fn router_logits(m Model, r Router, x List[float]) List[float]
@@ -386,7 +408,9 @@ fn oai_act(g List[float], u List[float]) List[float]
 ## `sh_act` of token `j` of the shared expert's gate and up products `gu`
 ## (gate first, up last), as a helper so a `par` loop reads `gu` in place.
 fn sh_act_of(mo Moe, gu List[List[List[float]]], j int) List[float]
-    sh_act(mo, gu[0][j], gu[gu.len() - 1][j])
+    mut a := sh_act(mo, gu[0][j], gu[gu.len() - 1][j])
+    sh_turn(mo, mut a)
+    a
 
 ## The activation of the shared expert's gate `g` and up `u`.
 fn sh_act(mo Moe, g List[float], u List[float]) List[float]
@@ -460,7 +484,7 @@ fn moe_run(m Model, mo Moe, lg List[float], ids List[int], w List[float], x List
     # Every picked expert's gate and up, and the shared expert's, in one
     # parallel loop over their rows; then every down in a second.
     ms, xs := moe_gu(mo, ids, w, x)
-    gu := if mo.weight_before then moe_mvs_each(m, ms, xs) else moe_mvs(m, ms, x)
+    gu := if xs.is_empty() then moe_mvs(m, ms, x) else moe_mvs_each(m, ms, xs)
     ys := moe_down_all(m, mo, ids, gu)
     out := moe_sum(mo, w, ys, x)
     if mo.ch.len() == 3
@@ -468,8 +492,9 @@ fn moe_run(m Model, mo Moe, lg List[float], ids List[int], w List[float], x List
     out
 
 ## The gate and up products of the picked experts `ids` (weights `w`) and the
-## shared expert's for input `x`, and for `Moe.weight_before` each one's input,
-## the input times the expert's weight (empty otherwise: every input is `x`).
+## shared expert's for input `x`, and each one's input where they differ (empty
+## otherwise: every input is `x`): times the expert's weight for
+## `Moe.weight_before`, turned for `Moe.xin`.
 fn moe_gu(mo Moe, ids List[int], w List[float], x List[float])(List[QLin], List[List[float]])
     k := ids.len()
     sh := mo.sh.len() == 3
@@ -481,9 +506,10 @@ fn moe_gu(mo Moe, ids List[int], w List[float], x List[float])(List[QLin], List[
     # Each product's own input only where the inputs differ (Llama 4): else
     # `moe_fwd` takes `x` for all of them, and copies of it would be waste.
     mut xs := List[List[float]]()
-    if mo.weight_before
+    if mo.weight_before or mo.xin != none
+        xe := exp_in(mo, x)
         for j in 0..k
-            xw := [a * w[j] for a in x]
+            xw := if mo.weight_before then [a * w[j] for a in xe] else xe
             xs.push(xw)
             if not mo.ungated
                 xs.push(xw)
@@ -492,6 +518,13 @@ fn moe_gu(mo Moe, ids List[int], w List[float], x List[float])(List[QLin], List[
             if not mo.sh_ungated
                 xs.push(x)
     (ms, xs)
+
+## The input `x` as the experts' gate and up take it (`Moe.xin`).
+fn exp_in(mo Moe, x List[float]) List[float]
+    f := mo.xin else return x
+    mut y := x
+    fold_in(f, mut y)
+    y
 
 ## The down products of the picked experts and the shared expert, and their
 ## inputs: the activations of the gate and up products `gu` (`moe_gu`).
@@ -757,6 +790,18 @@ fn moe_tokens_picked(
     picks List[(List[int], List[float])],
     h2 List[List[float]],
 ) List[List[float]]
+    if mo.xin == none
+        return moe_tokens_in(m, mo, picks, h2, h2)
+    moe_tokens_in(m, mo, picks, h2, [exp_in(mo, h2[j]) par for j in 0..h2.len()])
+
+## `moe_tokens_picked` with the experts' own inputs `he` (`exp_in` of `h2`).
+fn moe_tokens_in(
+    m Model,
+    mo Moe,
+    picks List[(List[int], List[float])],
+    h2 List[List[float]],
+    he List[List[float]],
+) List[List[float]]
     nt := h2.len()
     # Each expert's tokens and the place of the expert in each token's picks.
     mut toks := [List[int]() for _e in 0..mo.n]
@@ -787,7 +832,7 @@ fn moe_tokens_picked(
     # In the 8-bit mode each token's input is packed once for every expert's
     # gate and up (`pk`), not once a pick.
     pk := if packed_ok(mo, h2.len()) then [
-        tok_pack(h2[j], expert_gate(mo, 0)) par
+        tok_pack(he[j], expert_gate(mo, 0)) par
         for j in 0..nt
     ] else []
     ys := [
@@ -797,7 +842,7 @@ fn moe_tokens_picked(
             te[i],
             pk,
             picks,
-            h2,
+            he,
             toks[te[i]][ta[i]..tb[i]],
             slots[te[i]][ta[i]..tb[i]],
         ) par
@@ -947,6 +992,7 @@ fn expert_task_pk(m Model, mo Moe, e int, pk List[TokPack], tj List[int]) List[L
     flat.reserve(n)
     for t in 0..nt
         flat_col(mut flat, acts, t, nt, dn.cols)
+    exp_turn(mo, mut flat)
     db := gkblock_flat_one(flat, nt, dn)
     od := gstack_k(m.d, [dn], m.bf, 0, dn.rows, [db])
     [od_col(od, t, nt, dn.rows) for t in 0..nt]
@@ -987,7 +1033,9 @@ fn gkblock_flat_one(flat List[float], nt int, q QLin) GBlock
 ## thread: gate and up, the activation, down.
 fn expert_task(m Model, mo Moe, e int, xs List[List[float]]) List[List[float]]
     gu := seq_products(m.d, expert_gu(mo, e), m.bf, xs)
-    acts := [moe_act(mo, gu[0][t], gu[gu.len() - 1][t]) for t in 0..xs.len()]
+    mut acts := [moe_act(mo, gu[0][t], gu[gu.len() - 1][t]) for t in 0..xs.len()]
+    for t in 0..acts.len()
+        exp_turn(mo, mut acts[t])
     seq_products(m.d, [expert_down(mo, e)], m.bf, acts)[0]
 
 ## `matvecs_k` on this thread for the GGUF or dequantized-row matrices `ms`
