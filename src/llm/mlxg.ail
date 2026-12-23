@@ -53,6 +53,8 @@ pub fn mlx_arch(model_type str) str
         "inkling2_loop" => "inkling2_loop"
         "inkling2_loop_text" => "inkling2_loop"
         "laguna" => "laguna"
+        "minimax_m3_vl" => "minimax-m3"
+        "bailing_hybrid" => "bailingmoe3"
         # Phi 3 and 4, Hunyuan, LFM2 (mlx_small.ail); DeepSeek 2 and 3 and
         # GLM 4.7 Flash (mlx_mla.ail); Nemotron-H and Granite 4.0
         # (mlx_ssm.ail).
@@ -81,6 +83,10 @@ pub fn mlx_why(c Json) str
             return mlx_mla_why(tc, mt)
         if mt == "laguna"
             return mlx_lag_why(tc, mt)
+        if mt == "bailing_hybrid"
+            return mlx_ling_why(tc, mt)
+        if mt == "minimax_m3_vl"
+            return mlx_mm3_why(tc, mt)
         if MLX_SSM.contains(mt)
             return mlx_ssm_why(tc, mt)
         if mlx_arch(mt) == "mistral3"
@@ -163,7 +169,13 @@ pub fn is_mlx_gguf(dir str) bool
     text := fs.read_text("{dir}/config.json") else return false
     c := parse_json(text) else return false
     mt := c.str("model_type") else return false
-    mlx_arch(mt) != ""
+    mlx_arch(mt) != "" or mlx_fp_plain(c)
+
+## Whether `c` is a plain decoder's with small floats (mlx_fp.ail), which run
+## as a GGUF file's.
+fn mlx_fp_plain(c Json) bool
+    q := c.get("quantization") else return false
+    MLX_PLAIN.contains(c.str("model_type") else "") and mlx_fp_mode(q)
 
 ## The weights of the MLX directory `dir` (mapped) and a GGUF header for them.
 pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
@@ -171,7 +183,8 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     top := parse_json(text) else return Fail(msg: "{dir}/config.json is not JSON")
     mt := top.str("model_type") else return Fail(msg: "{dir}/config.json: no model_type")
     ssm := MLX_SSM.contains(mt)
-    arch := if ssm then mlx_ssm_arch(top, mt) else mlx_arch(mt)
+    plain := mlx_fp_plain(top)
+    arch := if ssm then mlx_ssm_arch(top, mt) elif plain then (if mt == "qwen2" then "qwen2" else "llama") else mlx_arch(mt)
     if arch == ""
         return Fail(msg: "{dir}: MLX model_type {mt} is not read as a GGUF file")
     why := mlx_why(top)
@@ -187,6 +200,7 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     gemma4 := arch == "gemma4"
     glim := arch == "muse-glimmer"
     next := arch == "qwen3next"
+    mm3 := arch == "minimax-m3"
     q4 := arch == MLX_Q4
     gdn := arch == "qwen35" or arch == "qwen35moe" or q4
     c := if gemma3 then gemma3_config(top, mt) else (top.get("text_config") else top)
@@ -199,15 +213,24 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     if mla
         mlx_mla_flat(mut h)
     group.low = mw.low
+    ling := arch == "bailingmoe3"
+    mut fps := mw.fp
+    if ling
+        mlx_ling_named(mut h, mut group, c.int("num_hidden_layers") else 0)
+        fps = mlx_ling_set(mw.fp)
     # The language model's tensors, under any of MLX's prefixes.
     pre := mlx_prefix(h)?
     last := if q4 then "{pre}hyper_connection_mixer.hc_norm.weight" elif is_lfm(arch) then "{pre}embedding_norm.weight" elif mt == "nemotron_h" then "{pre}norm_f.weight" else "{pre}norm.weight"
     ft := need(h, last)?.dtype
     if ft != "BF16" and ft != "F16"
         return Fail(msg: "{last}: expected BF16 or F16, found {ft}")
+    # The vectors' type and that of the matrices' scales: Q6_K's are F16
+    # whatever the file's own numbers are (`mlx_fp_plan`).
+    half := if h.keys().any(|k| h[k].dtype == "Q6_K") then "F16" else ft
     bf := if ft == "F16" then f16_table() else bf16_table()
+    mf := if half == ft then bf else f16_table()
     mut g := Gguf(version: 3, meta: Map[str, GVal](), tensors: Map[str, TensorInfo](), names: [])
-    g.bf16 = ft == "BF16"
+    g.bf16 = half == "BF16"
     g.hf_heads = true
     g.d_map = mw.mapped
     g.d_path = if mw.own then "{dir}/model.safetensors" else ""
@@ -252,6 +275,10 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     ]
         if v := c.num(kv.0)
             set_float(mut g, "{arch}.{kv.1}", v)
+    if plain and mlx_rope_kind(c) == "llama3"
+        # What each frequency is divided by, as a converted file has it.
+        inv := [1.0 / theta.pow(2.0 * i.to_float() / hd.to_float()) for i in 0..hd / 2]
+        put_vec(mut g, "rope_freqs.weight", inv.zip(mlx_rope_scaled(c, inv)).map(|p| p.0 / p.1))
     if gdn or next
         mlx_gdn_shape(mut g, c, arch)
     if gemma2
@@ -269,6 +296,10 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
         mlx_mla_meta(mut g, c, mla_split(h, pre))
     if arch == "laguna"
         mlx_lag_meta(mut g, c, hd)
+    if ling
+        mlx_ling_meta(mut g, c, n_layers, h.keys().any(|k| k.ends_with(".self_attn.embed_q.weight")))
+    if mm3
+        mlx_mm3_meta(mut g, c, n_layers)
     if ssm
         mlx_ssm_meta(mut g, c, arch)
     if glim
@@ -315,10 +346,14 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
         if q4
             ts.extend(mlx_q4_names(a, b, own))
         ts.extend(mlx_small_names(a, b, arch))
-        if mla
+        if mla or ling
             ts.extend(mlx_mla_names(a, b))
+        if ling
+            ts.extend(mlx_ling_names(a, b, mlx_ling_full(c, i, n_layers)))
         if arch == "laguna"
             ts.extend(mlx_lag_names(a, b))
+        if mm3
+            ts.extend(mlx_mm3_names(a, b))
         if ssm
             ts.extend(mlx_ssm_names(a, b, mt, experts))
         ts.extend([
@@ -365,11 +400,13 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     for t in ts
         src := t.0
         name := t.1
-        if h.contains("{src}.scales")
-            m := mlx_qlin(d, bf, h, src, group, ft)?
+        if fps.contains(src)
+            mlx_fp_put(mut g, d, bf, h, src, name)?
+        elif h.contains("{src}.scales")
+            m := mlx_qlin(d, mf, h, src, group, half)?
             if m.rows == 1
                 # The shared expert's gate: one row, read as a vector.
-                g.vecs["{name}.weight"] = dequant_row(d, m, bf, 0)
+                g.vecs["{name}.weight"] = dequant_row(d, m, mf, 0)
                 g.tensors["{name}.weight"] = TensorInfo(dtype: "F32", shape: [m.cols], off: -1, nbytes: 4 * m.cols)
                 g.names.push("{name}.weight")
                 continue
@@ -377,18 +414,19 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
             g.tensors["{name}.weight"] = TensorInfo(dtype: "MLX", shape: [m.rows, m.cols], off: m.woff, nbytes: 0)
             g.names.push("{name}.weight")
         elif r := h.get("{src}.weight")
-            # A router left dense: read in place.
-            if name.ends_with(".ffn_gate_inp") and r.shape.len() == 2
+            # A matrix left dense (a router, a head): read in place.
+            if r.shape.len() == 2 and ["BF16", "F16", "F32"].contains(r.dtype)
                 g.tensors["{name}.weight"] = r
                 g.names.push("{name}.weight")
         elif w := h.get(src)
             mut v := floats_of(d, bf, w, src)?
-            # llama.cpp's converter writes `ssm_a` as `-exp(A_log)`.
+            # llama.cpp's converter writes `ssm_a` as `-exp(A_log)`, but Ling's
+            # as `exp(A_log)`.
             if src.ends_with(".A_log")
-                v = [-(x.exp()) for x in v]
+                v = [if ling then x.exp() else -(x.exp()) for x in v]
             # Gemma's norms scale by `1 + weight`, Qwen 4's and the four of
             # a Muse Glimmer layer; the converter adds the 1.
-            if ((gemma2 or gemma3) and src.ends_with("norm.weight"))
+            if ((gemma2 or gemma3 or (mm3 and c.flag("use_gemma_norm", true))) and src.ends_with("norm.weight"))
                 or (glim and src.ends_with("layernorm.weight"))
                 or (own and mlx_q4_less1(src))
                 v = [1.0 + x for x in v]
@@ -397,11 +435,13 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
             g.names.push(name)
     for i in 0..n_layers
         for s in [("mlp", "switch_mlp"), ("block_sparse_moe", "switch_mlp"), ("experts", "switch_glu"), ("feed_forward", "switch_mlp"), ("mixer", "switch_mlp")]
-            mlx_experts(d, bf, h, mut g, "{pre}layers.{i}.{s.0}", s.1, "blk.{i}", mlx_expert_count(c) else 0, group, ft)?
+            if mlx_fp_experts(mut g, h, fps, "{pre}layers.{i}.{s.0}", s.1, "blk.{i}", mlx_expert_count(c) else 0)?
+                continue
+            mlx_experts(d, mf, h, mut g, "{pre}layers.{i}.{s.0}", s.1, "blk.{i}", mlx_expert_count(c) else 0, group, half)?
     if ssm
         mlx_ssm_cut(mut g, n_layers, experts)
     if q4
-        mlx_q4_rest(d, bf, h, mut g, pre, n_layers, group, ft)?
+        mlx_q4_rest(d, mf, h, mut g, pre, n_layers, group, half)?
     (d, g)
 
 ## The experts of a mixture's layer, none for other models.
