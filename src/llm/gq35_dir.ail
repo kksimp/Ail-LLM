@@ -1,0 +1,170 @@
+# `serve --prefix-dir DIR` with `--gpu-token q35`: the starts prompts share, kept on disk, so a server started again
+# does not read an app's instructions again. A file has the form of `--prefix-file` (gq35_keep.ail) with one mark, at
+# its end. One is written once two prompts have parted, up to that place; prompts of another kind (that share less
+# than three quarters of it) get files of their own, and the one used longest ago goes when there are more than
+# `Q35_DIR_FILES`. A directory is for one model: files made with other weights or another precision are removed.
+
+use std.fs
+use std.hash
+use std.path
+use std.time
+
+## A file of the directory: its path, its tokens, and when it was last used (ms).
+struct Q35File
+    path str
+    ids List[int]
+    used int
+
+## Files kept: 0.1 to 0.3 GB each with a 4B model and some thousand tokens.
+Q35_DIR_FILES := 6
+
+## A start shorter than this is not worth a file: two passes read it.
+Q35_DIR_MIN := 512
+
+Q35_DIR_END := ".q35prefix"
+
+## Reads which starts `dir` has (made when it isn't there) and uses it from now on. Only `--gpu-token q35` can.
+pub fn use_prefix_dir(m Model, dir str) str ! Fail
+    dt := m.dtok else return Fail(msg: "--prefix-dir is for --gpu-token q35")
+    qd := dt.q35 else return Fail(msg: "--prefix-dir is for --gpu-token q35")
+    fs.make_dir(dir) else err
+        return Fail(msg: "cannot make {dir}: {err}")
+    names := fs.list_dir(dir) else err
+        return Fail(msg: "cannot read {dir}: {err}")
+    mut files := List[Q35File]()
+    for name in names
+        p := path.join(dir, name)
+        if name.contains(Q35_DIR_END) and name.ends_with(".tmp")
+            # left by a server that was stopped while it wrote
+            q35_forget(p)
+        elif name.ends_with(Q35_DIR_END)
+            if ids := q35_file_ids(m, qd, p)
+                used := if i := fs.metadata(p) then i.modified_ms else 0
+                files.push(Q35File(path: p, ids: ids, used: used))
+            else
+                # other weights, another precision, or damaged
+                q35_forget(p)
+    dt.st.dir = dir
+    dt.st.files = files
+    "--prefix-dir {dir}: {files.len()} starts of {[f.ids.len() for f in files]} tokens"
+
+fn q35_forget(p str)
+    fs.remove(p) else return
+
+## The tokens of the prefix file `p`, none when it isn't one for this model.
+fn q35_file_ids(m Model, qd Q35Dev, p str) List[int]?
+    d := fs.map(p) else return none
+    if d.len() < Q35_FILE_HEAD or d[0..8] != Q35_FILE_MAGIC
+        return none
+    f := [d.i64_le(8 + 8 * i) for i in 0..9]
+    if f[..3] != q35_file_key(m, qd) or f[3] < 1 or f[8] < f[3] or f[8] > d.len() / 4
+        return none
+    [d.i32_le(Q35_FILE_HEAD + 4 * i) for i in 0..f[3]]
+
+## The file whose whole start the request `ids` has, the longest; -1 for none.
+fn q35_file_for(files List[Q35File], ids List[int]) int
+    mut at := -1
+    for i, f in files.enumerate()
+        if f.ids.len() < ids.len() and common_prefix(f.ids, ids) == f.ids.len() and (at < 0 or f.ids.len() > files[at].ids.len())
+            at = i
+    at
+
+## Before the request `ids`: puts the start a file has on the device when that saves more than what is in memory.
+fn q35_from_dir(m Model, dt DTok, qd Q35Dev, ids List[int])
+    at := q35_file_for(dt.st.files, ids)
+    if at < 0
+        return
+    f := dt.st.files[at]
+    mut have := q35_reach(dt.st.ids, [k.n for k in dt.st.marks], ids)
+    for o in dt.st.saves
+        have = have.max(q35_reach(o.ids, [k.n for k in o.marks], ids))
+    dt.st.files[at] = Q35File(path: f.path, ids: f.ids, used: time.now_ms())
+    if f.ids.len() < have + Q35_DIR_MIN
+        return
+    q35_stash(dt, qd)
+    _ := q35_prefix_open(m, dt, f.path) else err
+        io.eprint("--prefix-dir: {err.msg}")
+        dt.st.files = [x for x in dt.st.files if x.path != f.path]
+        # the device may hold half of the file's numbers
+        dt.st.ids = []
+        dt.st.marks = []
+        return
+
+## Where a file for the prompt the device holds would end: the first place two prompts of its kind parted after
+## `Q35_DIR_MIN` tokens. 0 for none, or when a file has its start already.
+fn q35_dir_len(files List[Q35File], ids List[int], marks List[int], parted List[bool]) int
+    for i, n in marks.enumerate()
+        if not parted[i] or n < Q35_DIR_MIN
+            continue
+        if files.any(|f| f.ids.len() <= n and common_prefix(f.ids, ids) == f.ids.len())
+            return 0
+        # Two kinds that begin alike part here, and one has its file: this one's own start comes later.
+        if files.any(|f| 4 * n < 3 * f.ids.len() and common_prefix(f.ids, ids) >= n)
+            continue
+        return n
+    0
+
+## After a request was answered: writes the start its prompt shares with another when no file has it. What it did, "" for
+## nothing.
+pub fn keep_prefix(m Model) str
+    dt := m.dtok else return ""
+    qd := dt.q35 else return ""
+    if dt.st.dir == ""
+        return ""
+    marks := dt.st.marks
+    n := q35_dir_len(dt.st.files, dt.st.ids, [k.n for k in marks], [k.parted for k in marks])
+    if n == 0
+        return ""
+    t0 := time.mono_ns()
+    ids := dt.st.ids[..n]
+    mut key := List[u8]()
+    for t in ids
+        key.push_i32_le(t)
+    p := path.join(dt.st.dir, "start{hash.hash64(bytes.from_list(key))}{Q35_DIR_END}")
+    tmp := "{p}.{proc.pid()}.tmp"
+    q35_prefix_write(m, dt, qd, tmp, n, ids, [k for k in marks if k.n == n]) else err
+        q35_forget(tmp)
+        return "--prefix-dir: cannot write {p}: {err}"
+    fs.rename(tmp, p) else err
+        q35_forget(tmp)
+        return "--prefix-dir: cannot write {p}: {err}"
+    # in place of those that are nearly the same start: an app's instructions changed a little
+    mut left := List[Q35File]()
+    for f in dt.st.files
+        if f.path == p
+            continue
+        if q35_same_kind(f.ids, ids) then q35_forget(f.path) else left.push(f)
+    left.push(Q35File(path: p, ids: ids, used: time.now_ms()))
+    left.sort(by: |f| -f.used)
+    for f in left[Q35_DIR_FILES.min(left.len())..]
+        q35_forget(f.path)
+    dt.st.files = left[..Q35_DIR_FILES.min(left.len())]
+    "--prefix-dir: a start of {n} tokens saved in {time.since_ms(t0)} ms"
+
+## Whether two starts share three quarters of the longer.
+fn q35_same_kind(a List[int], b List[int]) bool
+    4 * common_prefix(a, b) >= 3 * a.len().max(b.len())
+
+@test fn a_directory_keeps_a_start_for_each_kind()
+    seq := |from int, n int| [from + i for i in 0..n]
+    a := seq(0, 4000)
+    # nothing parted yet, or too early
+    assert_eq(q35_dir_len([], a, [1024, 2048], [false, false]), 0)
+    assert_eq(q35_dir_len([], a, [100, 1024], [true, false]), 0)
+    # the first place, not a later one of this song only
+    assert_eq(q35_dir_len([], a, [100, 1024, 3000, 3900], [true, false, true, true]), 3000)
+    had := [Q35File(path: "a", ids: a[..3000], used: 1)]
+    assert_eq(q35_dir_len(had, a, [3000, 3900], [true, true]), 0)
+    # prompts now part a little earlier; and another kind, alike for its first half
+    assert_eq(q35_dir_len(had, a, [2500], [true]), 2500)
+    assert(q35_same_kind(a[..3000], a[..2500]))
+    b := a[..1500].concat(seq(9000, 3000))
+    assert_eq(q35_dir_len(had, b, [4000], [true]), 4000)
+    assert(not q35_same_kind(a[..3000], b[..4000]))
+    # the other kind's first prompt parts from the first kind's: no file for that, the next parting is its own
+    assert_eq(q35_dir_len(had, b, [1500], [true]), 0)
+    assert_eq(q35_dir_len(had, b, [1500, 4000, 4400], [true, true, true]), 4000)
+    # a request that ends with the start itself still needs its last token read
+    assert_eq(q35_file_for(had, a), 0)
+    assert_eq(q35_file_for(had, a[..3000]), -1)
+    assert_eq(q35_file_for(had, b), -1)

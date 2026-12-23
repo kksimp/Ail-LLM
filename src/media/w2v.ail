@@ -135,47 +135,59 @@ fn w2_load_at(path str) W2v ! Fail
     b := m.vec("encoder.pos_conv_embed.conv.bias")
     each := 48 * 48 * 128
     m.pos = [w2_conv_mat(wn[gi * each..(gi + 1) * each], b[gi * 48..(gi + 1) * 48], 48, 48, 128) par for gi in 0..16]
-    names := w2_lin_names()
-    # A few weights at a time, so the file's pages of one batch are gone before the next is read.
+    mats := w2_lin_mats()
+    # A few products at a time, so the file's pages of one batch are gone before the next is read.
     nb := task.threads().max(1).min(8)
-    for bi in 0..(names.len() + nb - 1) / nb
+    for bi in 0..(mats.len() + nb - 1) / nb
         lo := bi * nb
-        packs := [w2_mat(m, names[i]) par for i in lo..(lo + nb).min(names.len())]
+        packs := [w2_mat(m, mats[i]) par for i in lo..(lo + nb).min(mats.len())]
         for i in 0..packs.len()
-            m.mats[names[lo + i]] = packs[i]
-            wt := m.ten("{names[lo + i]}.weight")
-            fs.drop(m.d, wt.off, wt.nbytes)
+            m.mats[mats[lo + i][0]] = packs[i]
+            for name in mats[lo + i]
+                wt := m.ten("{name}.weight")
+                fs.drop(m.d, wt.off, wt.nbytes)
     m
 
-fn w2_mat(m W2v, name str) W2Mat
-    w := m.ten("{name}.weight")
-    W2Mat(w: w2_panels(m.d, w), b: w2_f32s(m.vec("{name}.bias")), k: w.shape[1], n: w.shape[0])
+## The weights of `names`, products of the same input, as one: its rows are theirs one after another.
+fn w2_mat(m W2v, names List[str]) W2Mat
+    mut o := List[u8]()
+    mut b := List[f32]()
+    mut n := 0
+    mut k := 0
+    for name in names
+        w := m.ten("{name}.weight")
+        k = w.shape[1]
+        n += w.shape[0]
+        o.reserve(names.len() * w.nbytes)
+        w2_panels(mut o, m.d, w)
+        b.extend(w2_f32s(m.vec("{name}.bias")))
+    W2Mat(w: bytes.from_list(o), b: b, k: k, n: n)
 
 fn w2_f32s(x List[float]) List[f32]
     [v.to_f32() for v in x]
 
-## The names of the projections and the layers' products.
-fn w2_lin_names() List[str]
-    mut out := ["feature_projection.projection", "lm_head"]
+## The projections' and the layers' products, each the names it joins and known by the first: a layer's queries, keys and
+## values are one product.
+fn w2_lin_mats() List[List[str]]
+    mut out := [["feature_projection.projection"], ["lm_head"]]
     for li in 0..12
-        for nm in ["attention.q_proj", "attention.k_proj", "attention.v_proj", "attention.out_proj", "feed_forward.intermediate_dense", "feed_forward.output_dense"]
-            out.push("encoder.layers.{li}.{nm}")
+        pre := "encoder.layers.{li}"
+        out.push(["{pre}.attention.q_proj", "{pre}.attention.k_proj", "{pre}.attention.v_proj"])
+        for nm in ["attention.out_proj", "feed_forward.intermediate_dense", "feed_forward.output_dense"]
+            out.push(["{pre}.{nm}"])
     out
 
-## The `f32` weight `w` (rows of `cin`) in panels of 16 rows: number `p` of row
+## Adds the `f32` weight `w` (rows of `cin`) in panels of 16 rows: number `p` of row
 ## `16 j + r` at `4 * (16 * cin * j + 16 * p + r)`. `w2_load` then gives the
 ## file's pages of `w` back (`fs.drop`): only the panels are read after that,
 ## so the weights are in memory once.
-fn w2_panels(d bytes, w DmTensor) bytes
+fn w2_panels(mut o List[u8], d bytes, w DmTensor)
     rows := w.shape[0]
     cin := w.nbytes / 4 / rows.max(1)
-    mut o := List[u8]()
-    o.reserve(w.nbytes)
     for j in 0..rows / 16
         for p in 0..cin
             for r in 0..16
                 o.push_f32_le(d.f32_le(w.off + 4 * ((16 * j + r) * cin + p)))
-    bytes.from_list(o)
 
 ## `[output][input][tap]` weights as a matrix over windows whose taps' inputs lie side by side.
 fn w2_conv_mat(w List[float], b List[float], oc int, ic int, k int) W2Mat
@@ -192,37 +204,43 @@ fn w2_conv_mat(w List[float], b List[float], oc int, ic int, k int) W2Mat
 fn W2v.mat(self, name str) W2Mat
     self.mats.get(name) else unreachable("no matrix {name}")
 
-## Heads and outputs a task takes.
-W2_PT := 96
+## Heads a task takes (a multiple of the kernels' six), and its outputs, or half of those where that makes few tasks.
+W2_PT := 48
 W2_PO := 256
 
+## Makes `out` at least `n` numbers long.
+fn w2_room(mut out List[f32], n int)
+    if out.len() < n
+        out.extend([0.0.to_f32() for _ in 0..n - out.len()])
+
 ## `nt` heads of `m.k` numbers of `x`, the first at `base` and each `step` further, times `m`, plus its bias and `res` (or
-## none), with `gelu` through it: `nt` rows of `m.n`.
-fn w2_prod(x List[f32], base int, step int, nt int, m W2Mat, gelu bool, res List[f32]) List[f32]
+## none), with `gelu` through it: `nt` rows of `m.n` at the start of `out`, which keeps its length when that is enough.
+fn w2_prod(mut out List[f32], x List[f32], base int, step int, nt int, m W2Mat, gelu bool, res List[f32])
     n := m.n
-    ow := W2_PO.min(n)
     nto := (nt + W2_PT - 1) / W2_PT
+    pt := ((nt + nto - 1) / nto + 5) / 6 * 6
+    ow := (if nto * n < 32 * W2_PO then W2_PO / 2 else W2_PO).min(n)
     nou := (n + ow - 1) / ow
-    mut out := [0.0.to_f32() for _ in 0..nt * n]
+    w2_room(mut out, nt * n)
     hasr := res.len() > 0
     par for i in 0..nto * nou
-        r0 := i / nou * W2_PT
-        rows := W2_PT.min(nt - r0)
+        r0 := i / nou * pt
+        rows := pt.min(nt - r0)
         j0 := i % nou * ow
         nj := ow.min(n - j0)
-        mut tl := w2_tile(x, base + r0 * step, step, rows, m, j0, nj)
-        if gelu
-            w2_gelu_in(mut tl)
-        for p in 0..rows
-            q := (r0 + p) * n + j0
-            t := p * nj
-            if hasr
-                for j in 0..nj
-                    out[q + j] = (tl[t + j].to_float() + res[q + j].to_float()).to_f32()
-            else
-                for j in 0..nj
-                    out[q + j] = tl[t + j]
-    out
+        if rows > 0
+            mut tl := w2_tile(x, base + r0 * step, step, rows, m, j0, nj)
+            if gelu
+                w2_gelu_in(mut tl)
+            for p in 0..rows
+                q := (r0 + p) * n + j0
+                t := p * nj
+                if hasr
+                    for j in 0..nj
+                        out[q + j] = (tl[t + j].to_float() + res[q + j].to_float()).to_f32()
+                else
+                    for j in 0..nj
+                        out[q + j] = tl[t + j]
 
 ## Outputs `j0..j0 + nj` of `rows` heads from `at`, plus the bias.
 fn w2_tile(x List[f32], at int, step int, rows int, m W2Mat, j0 int, nj int) List[f32]
@@ -247,12 +265,11 @@ fn w2_gelu_in(mut xs List[f32])
     for i in 0..n
         xs[i] = d[i].to_f32()
 
-## Layer norm of each row of `n` numbers (eps 1e-5), sums in doubles.
-fn W2v.norm(self, x List[f32], n int, name str) List[f32]
+## Layer norm of the first `rows` rows of `n` numbers of `x` (eps 1e-5) into `out`, sums in doubles.
+fn W2v.norm(self, mut out List[f32], x List[f32], rows int, n int, name str)
     g := self.vec("{name}.weight")
     b := self.vec("{name}.bias")
-    rows := x.len() / n
-    mut out := [0.0.to_f32() for _ in 0..x.len()]
+    w2_room(mut out, rows * n)
     par for r in 0..rows
         base := r * n
         mut m := 0.0
@@ -266,37 +283,35 @@ fn W2v.norm(self, x List[f32], n int, name str) List[f32]
         sc := 1.0 / (v / n.to_float() + 1e-5).sqrt()
         for i in 0..n
             out[base + i] = ((x[base + i].to_float() - m) * sc * g[i] + b[i]).to_f32()
-    out
 
-## Every query over every key (`attend_full_f32`), a head a task.
-fn w2_attend(q List[f32], k List[f32], v List[f32], nt int) List[f32]
+## Every query over every key (`attend_full_f32`), a head a task: `qkv` has a frame's queries, keys and values side by side.
+fn w2_attend(mut out List[f32], qkv List[f32], nt int)
     dim := W2_DIM
     hd := dim / W2_HEADS
-    ks := [w2_block(k, nt, j) par for j in 0..(nt + 15) / 16]
-    vs := [w2_block(v, nt, j) par for j in 0..(nt + 15) / 16]
-    mut out := [0.0.to_f32() for _ in 0..nt * dim]
+    kv := [w2_block(qkv, nt, j) par for j in 0..(nt + 15) / 16]
+    w2_room(mut out, nt * dim)
     par for h in 0..W2_HEADS
         mut qh := List[float]()
         qh.reserve(nt * hd)
         for t in 0..nt
             for i in 0..hd
-                qh.push(q[t * dim + h * hd + i].to_float())
+                qh.push(qkv[3 * t * dim + h * hd + i].to_float())
         mut o := List[float]()
         o.reserve(nt * hd)
-        o.attend_full_f32(qh, 0, nt, hd, nt, ks, 4 * h * hd, 4 * dim, vs, 4 * h * hd, 4 * dim, 1.0 / hd.to_float().sqrt())
+        at := 4 * (dim + h * hd)
+        o.attend_full_f32(qh, 0, nt, hd, nt, kv, at, 12 * dim, kv, at + 4 * dim, 12 * dim, 1.0 / hd.to_float().sqrt())
         for t in 0..nt
             for i in 0..hd
                 out[t * dim + h * hd + i] = o[t * hd + i].to_f32()
-    out
 
-## Rows `16 j..` of `x` as bytes, zeros past the end.
-fn w2_block(x List[f32], nt int, j int) bytes
-    a := 16 * j * W2_DIM
+## Frames `16 j..` of `qkv` as bytes, zeros past the end.
+fn w2_block(qkv List[f32], nt int, j int) bytes
+    each := 48 * W2_DIM
     mut o := List[u8]()
-    o.reserve(64 * W2_DIM)
-    o.push_f32s_le(x[a..(a + 16 * W2_DIM).min(nt * W2_DIM)])
-    if o.len() < 64 * W2_DIM
-        o.push_f32s_le([0.0.to_f32() for _ in 0..16 * W2_DIM - o.len() / 4])
+    o.reserve(4 * each)
+    o.push_f32s_le(qkv[j * each..((j + 1) * each).min(3 * nt * W2_DIM)])
+    if o.len() < 4 * each
+        o.push_f32s_le([0.0.to_f32() for _ in 0..each - o.len() / 4])
     bytes.from_list(o)
 
 W2_C0 := 256
@@ -312,7 +327,7 @@ fn w2_front(w W2v, x List[f32], n int, n1 int) List[f32]
     mu := w2_chan_mean([w2_chan_sums(w2_tile(x, 5 * r * W2_C0, 5, W2_C0.min(n - r * W2_C0), m, 0, 512), []) par for r in 0..nb], n)
     va := w2_chan_mean([w2_chan_sums(w2_tile(x, 5 * r * W2_C0, 5, W2_C0.min(n - r * W2_C0), m, 0, 512), mu) par for r in 0..nb], n)
     sc := [g[c] / (va[c] + 1e-5).sqrt() for c in 0..512]
-    each := W2_C0 / 2
+    each := 48 # frames a task: its numbers stay in a core's second cache
     m1 := w.convs[1]
     mut out := [0.0.to_f32() for _ in 0..n1 * 512]
     par for r in 0..(n1 + each - 1) / each
@@ -394,36 +409,47 @@ pub fn W2v.emission(self, audio List[float]) (List[float], int) ! Fail
     f := w2g_frames(audio.len())
     nt := f[6]
     dim := W2_DIM
-    mut x := w2_front(self, w2_f32s(audio), f[0], f[1])
+    # Two lists take every step's numbers in turn, and the layers have four more: a fresh list a step is time one thread
+    # spends clearing it while the others wait.
+    mut x := List[f32]()
+    mut y := w2_front(self, w2_f32s(audio), f[0], f[1])
     for i in 2..7
-        x = w2_prod(x, 0, 1024, f[i], self.convs[i], true, [])
+        if i % 2 == 0
+            w2_prod(mut x, y, 0, 1024, f[i], self.convs[i], true, [])
+        else
+            w2_prod(mut y, x, 0, 1024, f[i], self.convs[i], true, [])
     t0 = dr_lap(prof, "w2v convs ({nt} frames)", t0)
-    x = self.norm(x, 512, "feature_projection.layer_norm")
-    mut h := w2_prod(x, 0, 512, nt, self.mat("feature_projection.projection"), false, [])
+    mut h := List[f32]()
+    mut a := List[f32]()
+    self.norm(mut y, x, nt, 512, "feature_projection.layer_norm")
+    w2_prod(mut a, y, 0, 512, nt, self.mat("feature_projection.projection"), false, [])
     # the positional conv, a group of 48 channels a task, added on
     ps := self.pos
-    parts := [w2_pos_group(ps[gi], h, nt, gi) par for gi in 0..16]
+    parts := [w2_pos_group(ps[gi], a, nt, gi) par for gi in 0..16]
     for t in 0..nt
         for gi in 0..16
             for c in 0..48
                 q := t * dim + gi * 48 + c
-                h[q] = (h[q].to_float() + parts[gi][t * 48 + c].to_float()).to_f32()
-    h = self.norm(h, dim, "encoder.layer_norm")
+                a[q] = (a[q].to_float() + parts[gi][t * 48 + c].to_float()).to_f32()
+    self.norm(mut h, a, nt, dim, "encoder.layer_norm")
     t0 = dr_lap(prof, "w2v projection + positions", t0)
+    mut ctx := List[f32]()
+    mut s := List[f32]()
     mut ta := 0
     for li in 0..12
         pre := "encoder.layers.{li}"
-        q := w2_prod(h, 0, dim, nt, self.mat("{pre}.attention.q_proj"), false, [])
-        k := w2_prod(h, 0, dim, nt, self.mat("{pre}.attention.k_proj"), false, [])
-        v := w2_prod(h, 0, dim, nt, self.mat("{pre}.attention.v_proj"), false, [])
+        w2_prod(mut x, h, 0, dim, nt, self.mat("{pre}.attention.q_proj"), false, [])
         t1 := time.mono_ns()
-        ctx := w2_attend(q, k, v, nt)
+        w2_attend(mut ctx, x, nt)
         ta += time.mono_ns() - t1
-        a := self.norm(w2_prod(ctx, 0, dim, nt, self.mat("{pre}.attention.out_proj"), false, h), dim, "{pre}.layer_norm")
-        ff := w2_prod(a, 0, dim, nt, self.mat("{pre}.feed_forward.intermediate_dense"), true, [])
-        h = self.norm(w2_prod(ff, 0, 4 * dim, nt, self.mat("{pre}.feed_forward.output_dense"), false, a), dim, "{pre}.final_layer_norm")
+        w2_prod(mut s, ctx, 0, dim, nt, self.mat("{pre}.attention.out_proj"), false, h)
+        self.norm(mut a, s, nt, dim, "{pre}.layer_norm")
+        w2_prod(mut y, a, 0, dim, nt, self.mat("{pre}.feed_forward.intermediate_dense"), true, [])
+        w2_prod(mut s, y, 0, 4 * dim, nt, self.mat("{pre}.feed_forward.output_dense"), false, a)
+        self.norm(mut h, s, nt, dim, "{pre}.final_layer_norm")
     t0 = dr_lap(prof, "w2v layers (attention {ta / 1000000} ms)", t0)
-    z := w2_prod(h, 0, dim, nt, self.mat("lm_head"), false, [])
+    mut z := List[f32]()
+    w2_prod(mut z, h, 0, dim, nt, self.mat("lm_head"), false, [])
     (w2_logp([v.to_float() for v in z], nt), nt)
 
 ## The head's rows 0 and 4..31 (`logits`, 32 a frame), then log-softmax, in singles.
