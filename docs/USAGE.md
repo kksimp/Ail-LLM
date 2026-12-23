@@ -438,6 +438,13 @@ and Mistral's (`qwen2`, `llama`, `mistral`) have the plain decoder's layout and 
 `silu` is refused by name when the model loads, since its tensors may have the plain decoder's
 names and need more than it does with them; a GGUF file of the model may still run.
 
+Qwen 4 MoE's (`qwen4_moe`) and Qwen4-Exp's (`qwen4_exp`) files run as llama.cpp's `qwen4exp`
+does (`src/llm/mlx_q4.ail`, `src/llm/q4x.ail`), in either layout they come in: the checkpoint's
+own, as mlx-vlm writes it (norms stored less 1, the n-gram table in equal shards), and mlx-lm's
+(a table a head). The n-gram table stays in the mapped file, a row read at a time. The predictor
+(`mtp.*`) and the vision tower are not read; every weight must have 4 or 8 bits. Checked against
+mlx-vlm 0.8.6 on tiny random models only: no published file fits the machine it was checked on.
+
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
 router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
 (`src/llm/wide8.ail`): a byte is a low and a high half, so the matrix is a 4-bit one of twice
