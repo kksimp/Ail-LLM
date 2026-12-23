@@ -2084,10 +2084,13 @@ load after they are written, or after a restart, compiled for 11 s on the M2 and
 the main model's decode all that time. With none of these units, stderr says so in one line and decoding goes on without a helper, which is then
 not loaded. `--helper-force` runs it on the main model's cores anyway (tests).
 
-**Self-check.** Over each window of 48 output tokens the time is set against what plain
-decoding would take; when the helper does not pay it is switched off for the next 192
-tokens and drafts nothing meanwhile. A window ends early once it has lost a quarter of a
-window's tokens of time, so a slow helper costs about 12 tokens' time, not 48.
+**Self-check.** Over each window of 48 output tokens the time is set against passes
+without the helper; under a gain of 5% it is switched off for the next 192 tokens and
+drafts nothing meanwhile, twice as long each time it loses again (up to 6,144). A window
+ends early once it has lost a quarter of a window's tokens of time, so a slow helper costs
+about 12 tokens' time, not 48. In `serve` the windows and the rests span requests. A
+helper in turn with the main model reads a prompt only when the answer may be long enough
+to win that time back, and stays out while other requests are live.
 
 **What it measured** (M2, a 1.5B main model with a 0.5B helper, CPU decode, 100 tokens,
 the wait for the helper's first token taken off): the helper on the Neural Engine takes
