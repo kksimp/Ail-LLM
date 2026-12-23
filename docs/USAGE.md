@@ -2263,8 +2263,10 @@ same prompt on every keystroke. Each request keeps the longest common prefix of 
 with what the cache holds, cuts the cache back to it and feeds only the rest, so a typed
 character costs one or two tokens instead of the whole prompt. Up to six new tokens go
 through the one-token path, which is faster for so few than a block. The engine also keeps
-up to four earlier caches (at most 4096 positions together, 112 KiB per position for a
-28-layer model with two 128-wide KV heads), saved whenever a request would throw away 32
+up to 32 earlier caches (four for a model with state-space, RWKV, convolution or lightning
+layers), so that many chats go on without reading their history again. Together they hold at most
+4,096 positions or a sixteenth of the machine's memory, whichever is more (28 KiB a position in
+half precision, 112 KiB with `--kv f64`, for a 28-layer model with two 128-wide KV heads). They are saved whenever a request would throw away 32
 positions or more, so an undo after a mid-prompt edit, or a request from another file,
 reuses its old prefix. Greedy output is a function of the ids before it, so the engine
 also remembers its last greedy answer: a request that is the same prompt plus some of that
@@ -2293,7 +2295,8 @@ waiting and feeds its prompt (the first one takes the active cache with the pref
 the memo; the others get a sealed copy of the saved or live cache that shares the most with
 their prompt; while others are live, prompts are fed between their passes, 64 ids for each
 live request in all: 64 of the prompt that came first and the rest of the shortest, so that
-short prompts are answered before the last long one is read), then runs one pass over the weights for all live requests (`steps_streams`:
+short prompts are answered before the last long one is read; a beginning that several waiting
+prompts share is read once), then runs one pass over the weights for all live requests (`steps_streams`:
 up to 5 tokens exact, 16 with `--act 8`, each request on its own cache and with its own
 seeded sampler). Spare token slots of a pass go to drafts from repeats, one at a time to the
 request whose next drafted token is likeliest to be chosen, while that raises the tokens a
