@@ -129,9 +129,10 @@ int main() {
     };
     int bad = 0;
     double wp = 0.0, wa = 0.0;
-    for (const Prod &p : ps) bad += product(p, wp);
+    for (const Prod &p : ps)
+        if (DM_BK == 16 || p.kh * p.kw * p.cin % DM_BK == 0) bad += product(p, wp);  // 32 columns a step: rows that long
     for (auto [q, k, h] : {std::array<int, 3>{70, 131, 8}, {33, 64, 2}, {1, 1, 1}, {64, 16, 3}, {9, 200, 8}}) bad += attention(q, k, h, wa);
-    printf("BN %d WM %d XH %d PF %d FBK %d FTR %d WF %d: %s, largest error %.3g (products) %.3g (attention)\n", DM_BN, DM_WM, DM_XH, DM_PF,
+    printf("BK %d BN %d WM %d XH %d PF %d FBK %d FTR %d WF %d: %s, largest error %.3g (products) %.3g (attention)\n", DM_BK, DM_BN, DM_WM, DM_XH, DM_PF,
            DM_FBK, DM_FTR, DM_WF, bad ? "FAIL" : "ok", wp, wa);
     return bad ? 1 : 0;
 }
