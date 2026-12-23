@@ -583,7 +583,7 @@ def inkling(arch, out, vocab_from, seed):
     nk = nkv * hd
     for i in range(nl):
         p = f"blk.{i}"
-        nhi = s["heads_arr"][i] if s["heads_arr"] else nh
+        nhi = nh
         nq = nhi * hd
         t(f"{p}.attn_q.weight", nq, dim)
         t(f"{p}.attn_k.weight", nk, dim)
