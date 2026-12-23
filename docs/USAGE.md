@@ -977,6 +977,14 @@ mode (the default with `--act 8`, `AIL_LLM_CPU_ATT=f32`) it runs on AIL's `atten
 block's tiles alike (the same bits); in the exact mode a prompt block's tiles use `scores_q8_0` and
 `mix_q8_0` with the same bits as one token at a time.
 
+A model with sliding-window layers (Gemma 2, 3 and 4, gpt-oss, EXAONE and others) keeps, on those layers,
+only the prompt's first 1,024 positions (4,096 in `serve`) and its last ones: the window and 256 before it. A
+query never reads the ones between, so the output is the same, in every form of the cache.
+`AIL_LLM_WIN_HEAD=N` sets the first positions kept, for `serve` with texts that share a longer beginning, and
+`AIL_LLM_WIN_HEAD=-1` keeps everything. In `serve`, a request that shares only a middle part of an earlier long text
+reads again from the first positions on. `--save-cache`, `--prefix-dir` and the GPU forms `--gpu-token`,
+`--gpu-layers` and `--gpu-moe` keep everything (`src/llm/winkv.ail`).
+
 Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
 
 | prompt | f16 cache | `kf16` | `q8_0` |
