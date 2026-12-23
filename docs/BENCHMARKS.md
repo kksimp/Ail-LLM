@@ -187,7 +187,7 @@ sound; the music model itself is 7 to 8% faster. The outputs are the other engin
 words and word times from the aligner (one word with a score of 0.0 aside), and the transcripts
 and stems of ail-llm's own CPU path (stems within one 16-bit step).
 
-A 180 s vocal in 19 pieces takes 401 to 415 s to convert, 1.65 GB (not timed in PyTorch yet). A 10 s conversion on ail-llm's CPU path takes 157 to 165 s. PyTorch's 6 GB may have swapped on this 8 GB Mac, so on one
+A 180 s vocal in 19 pieces takes 401 to 415 s to convert, 1.65 GB. Part of that speed comes from not converting the silence each piece is padded with, and PyTorch has not been timed on it yet. A 10 s conversion on ail-llm's CPU path takes 157 to 165 s. PyTorch's 6 GB may have swapped on this 8 GB Mac, so on one
 with more memory the gap may be smaller. Our result is as close to PyTorch's as a second PyTorch run with other noise is.
 
 **Lyric assistant.** Qwen3.5 4B, MLX 4-bit, `--gpu-token q35`, medians of 3, ail-llm and mlx-lm in turn:
