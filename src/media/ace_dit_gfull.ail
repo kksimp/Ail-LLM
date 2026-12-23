@@ -3,7 +3,8 @@
 # std.gpu's Q8_0 batched product on the matrices mapped in place (ace_dit_gpu.ail); the adaptive RMS
 # norms, per-head norms with the half-split rotation, gated residuals and SwiGLU are std.gpu.dit's; the
 # attention is std.gpu's flash attention (`attn_flash_mx`, Metal) where every position is seen, and
-# `dit.attn` for the windowed layers (and everywhere on a device without the flash kernel). The
+# `dit.attn` for the windowed layers (and everywhere on a device without the flash kernel). On an NVIDIA card the products and
+# the attention (ace_dit_gpu_attn.ail) run on the tensor cores (`AIL_ACE_GPU_COOP`).
 # On Metal the products are the MLX-shaped one (`gemm_x`, `AIL_ACE_GPU_GEMM`: a shape ending in `q8`,
 # or `k` for `gemm_k`) and one windowed flash kernel serves every attention (`AIL_ACE_GPU_FLASH`: a
 # `FlashMx` text ending in `win`, or `old` for the unwindowed kernel with `dit.attn` on the windowed
@@ -35,6 +36,10 @@ pub struct AditGFull
     fm quant.FlashMx
     mx quant.GemmX
     mp gpu.Pipeline?
+    ## The attention on tensor cores (ace_dit_gpu_attn.ail), where the device has them.
+    coop gpu.Pipeline?
+    ## Whether the attention reads the keys and values as halves.
+    halves bool
     norms List[AditGNorms]
     ## proj_in, the final norm and proj_out: a bf16 product, its weights a row after the other, and biases.
     io dense.Product
@@ -143,7 +148,7 @@ pub fn adit_gpu_full(m AditModel) AditModel
         return out
     gg.full = f
     out.gpu = gg
-    io.eprint("[ace-dit] whole step on the GPU ({if f.flash then "flash attention" else "plain attention"})")
+    io.eprint("[ace-dit] whole step on the GPU ({if f.flash then "flash attention" elif f.halves then "tensor cores" else "plain attention"})")
     out
 
 fn adit_gfull_open(dev gpu.Device, m AditModel) AditGFull ! Fail
@@ -162,6 +167,9 @@ fn adit_gfull_open(dev gpu.Device, m AditModel) AditGFull ! Fail
     if dev.msl() and not dev.spirv() and shape != "k" and mx.fmt == 8
         mp = quant.gemm_x_pipeline(dev, mx) else err
             return adit_gerr(err)
+    mut coop := none
+    if m.hd == ADIT_COOP_HD and adit_coop_on(dev, "attn")
+        coop = adit_coop(dev)?
     mut norms := List[AditGNorms]()
     for l in m.layers
         norms.push(AditGNorms(
@@ -181,6 +189,8 @@ fn adit_gfull_open(dev gpu.Device, m AditModel) AditGFull ! Fail
         fm: fm,
         mx: mx,
         mp: mp,
+        coop: coop,
+        halves: flash or coop != none,
         norms: norms,
         io: io,
         pin: adit_gbf16(dev, m.pin)?,
@@ -330,7 +340,7 @@ pub fn adit_gx_prepare(
         adit_gmm(m, g, mut js, [l.ck, l.cv], e, kv, ne, 2 * kw, 0)?
         js.push(f.dk.norm_rope_h(kv, f.norms[li].ckn, one, zer, k, 2 * kw, 0, m.nkv, m.hd, m.eps, 0, ne, []))
         js.push(f.dk.cols(kv, v, 2 * kw, kw, kw, kw, 0, ne))
-        if f.flash
+        if f.halves
             kh := adit_gbuf(dev, (ne * kw + 1) / 2)?
             vh := adit_gbuf(dev, (ne * kw + 1) / 2)?
             js.push(f.dk.half(k, kh, kw, 0, kw, ne))
@@ -398,6 +408,8 @@ fn adit_gattn(
     windowed := win > 0 and nk > win
     if (env.get("AIL_ACE_GPU_SKIP") else "").contains("attn")
         return []
+    if p := f.coop
+        return [adit_coop_job(p, b.qf, kh, vh, b.att, m.nh, rep, s, nk, adit_gfbits(scale), if windowed then win else 0)]
     if f.flash and (f.fm.win or not windowed)
         if p := f.fp
             mut consts := [nk - 1, s, m.nkv, rep, adit_gfbits(scale), m.nh * m.hd, 1, nk]
@@ -468,7 +480,7 @@ fn adit_gpass(m AditModel, g AditGpu, f AditGFull, x AditGX, first bool) List[gp
         js.push(f.dk.norm_rope_h(b.qkv, nr.qn, b.cs, b.sn, b.qf, qw, 0, m.nh, m.hd, m.eps, 0, s, []))
         js.push(f.dk.norm_rope_h(b.qkv, nr.kn, b.cs, b.sn, b.kf, qw, m.nh * m.hd, m.nkv, m.hd, m.eps, 0, s, []))
         win := if l.sliding then m.win else 0
-        if f.flash and (f.fm.win or not (win > 0 and s > win))
+        if f.coop != none or f.flash and (f.fm.win or not (win > 0 and s > win))
             js.push(f.dk.half(b.kf, b.kh, kw, 0, kw, s))
             js.push(f.dk.half(b.qkv, b.vh, qw, m.nh * m.hd + kw, kw, s))
         js.extend(adit_gattn(m, f, b, b.kf, b.qkv, qw, m.nh * m.hd + kw, b.kh, b.vh, s, win))
@@ -481,8 +493,8 @@ fn adit_gpass(m AditModel, g AditGpu, f AditGFull, x AditGX, first bool) List[gp
             js.push(f.dk.rms_mod(b.h, nr.can, b.zeros, b.n, dim, m.eps, 0, 0, s, []))
             adit_gmm(m, g, mut js, [l.cq], b.n, b.qkv, s, m.nh * m.hd, 0)?
             js.push(f.dk.norm_rope_h(b.qkv, nr.cqn, b.ones, b.zeros, b.qf, m.nh * m.hd, 0, m.nh, m.hd, m.eps, 0, s, []))
-            kh := if f.flash then x.ckh[li] else b.kh
-            vh := if f.flash then x.cvh[li] else b.vh
+            kh := if f.halves then x.ckh[li] else b.kh
+            vh := if f.halves then x.cvh[li] else b.vh
             js.extend(adit_gattn(m, f, b, x.ck[li], x.cv[li], kw, 0, kh, vh, x.enc_n, 0))
             adit_gmm(m, g, mut js, [l.co], b.att, b.y, s, dim, 0)?
             js.push(f.dk.add_gated(b.h, b.y, b.ones, dim, 0, s, []))
