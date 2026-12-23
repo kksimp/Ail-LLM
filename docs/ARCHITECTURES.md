@@ -612,8 +612,8 @@ Nine more kinds are text models whose answer is one label (`src/llm/decide_lab.a
 Granite Switch, Nimble, pplx-decider, vLLM D3, Lev, H2O Lightning, LFM2 D1 and Kev. Checked
 against llama-server with ggml-org's tiny random test file of each kind, three requests a
 file: the same prompt tokens and answers for the unquantized copies, every probability and
-score within 0.00002 with either cache's default and `--kv f64`. The Q4_0 files as published are
-within 0.052, and five of their thirty answers name another option than llama.cpp's where
+score within 0.00002 by default and with `--kv f64`. The Q4_0 files as published are
+within 0.052, and in four of the 27 requests one question names another option than llama.cpp's where
 the random weights leave two within that distance (8-bit rounding differs between the two
 programs). No real weights of these kinds were run. `serve` gives the answers of `decide`.
 
