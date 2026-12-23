@@ -1,3 +1,4 @@
+use std.audio.fft
 use std.env
 use std.task
 
@@ -5,7 +6,8 @@ use std.task
 ## (`sv_fbank`), less their mean over time, through a 2-D convolutional front (residual blocks over frequency and
 ## time), a time-delay layer, three densely connected blocks of context-aware layers, statistics pooling (mean and
 ## standard deviation over time) and a last projection: one vector of 192. Batch norms use their running statistics.
-## The front's activations are `[frame][freq][channel]`; the rest is token-major `[frame][channel]`.
+## The front runs on the pitch tracker's strips (`seedvc_img.ail`), frames as rows and frequencies as columns; the rest
+## is token-major `[frame][channel]` in singles, `SV_SPK_TK` frames a task.
 
 ## The speaker encoder's tensors.
 pub struct SvSpk
@@ -14,199 +16,253 @@ pub struct SvSpk
 pub fn sv_spk(wt SvWeights) SvSpk
     SvSpk(wt: wt)
 
-## Batch norm `p` (running statistics, eps 1e-5; scale and shift when the file has them) over the last axis (`c`
-## channels) of `xs`, then ReLU when `relu`.
-fn SvSpk.bn(self, p str, xs List[float], c int, relu bool) List[float]
-    m := wt.vec("{p}.running_mean")
-    v := wt.vec("{p}.running_var")
-    g := if wt.has("{p}.weight") then wt.vec("{p}.weight") else [1.0 for _i in 0..c]
-    b := if wt.has("{p}.bias") then wt.vec("{p}.bias") else [0.0 for _i in 0..c]
-    k := [sv_r(g[i] / (v[i] + 0.00001).sqrt()) for i in 0..c]
-    n := xs.len()
-    parts := [sv_bn_part(xs, c, m, k, b, relu, s * SV_EW, n.min(s * SV_EW + SV_EW)) par for s in 0..(n + SV_EW - 1) / SV_EW]
-    parts.flatten()
+## Batch norm `p` as each channel's factor and shift.
+fn SvSpk.norm(self, p str) SvNorm
+    k, b := sv_bn_fold(self.wt, p, self.wt.shape("{p}.running_mean")[0])
+    SvNorm(k: sv_sg(k), b: sv_sg(b))
 
-fn sv_bn_part(xs List[float], c int, m List[float], k List[float], b List[float], relu bool, a int, e int) List[float]
-    # Whole rows of `c` channels as plain arithmetic (vector lanes); a part that starts or ends inside a row (chunks of
-    # `SV_EW` numbers over few channels) takes those numbers one at a time.
-    mut out := List[float]()
-    out.reserve(e - a)
-    mut i := a
-    while i < e and i % c != 0
-        out.push(sv_bn1(xs[i], m[i % c], k[i % c], b[i % c], relu))
-        i += 1
-    while i + c <= e
-        o := i
-        if relu
-            out.extend([((xs[o + j] - m[j]) * k[j] + b[j] + ((xs[o + j] - m[j]) * k[j] + b[j]).abs()) * 0.5 for j in 0..c])
-        else
-            out.extend([(xs[o + j] - m[j]) * k[j] + b[j] for j in 0..c])
-        i += c
-    while i < e
-        out.push(sv_bn1(xs[i], m[i % c], k[i % c], b[i % c], relu))
-        i += 1
+struct SvNorm
+    k List[f32]
+    b List[f32]
+
+## Batch norm `m`, then ReLU, of the tokens in `x`.
+fn sv_norm_relu(x List[f32], m SvNorm) List[f32]
+    c := m.k.len()
+    mut out := List[f32]()
+    out.reserve(x.len())
+    for t in 0..x.len() / c
+        out.extend(sv_norm_relu1(x, t * c, m.k, m.b, c, 0.5.to_f32()))
     out
 
-fn sv_bn1(x float, m float, k float, b float, relu bool) float
-    y := (x - m) * k + b
-    if relu then y.max(0.0) else y
+## ReLU as `(v + |v|) / 2`, exact, in vector lanes.
+fn sv_norm_relu1(x List[f32], o int, k List[f32], b List[f32], n int, half f32) List[f32]
+    [(x[o + i] * k[i] + b[i] + (x[o + i] * k[i] + b[i]).abs()) * half for i in 0..n]
 
-## A 2-D convolution `name` (`[out][in][kh][kw]`, no bias) over `nt` frames of `nf` frequencies of `c` channels,
-## padding `(kh - 1) / 2` on both axes, stride `sf` over frequency and 1 over time: `nt` frames of `(nf + 2p - kh) / sf
-## + 1` frequencies of `out`.
-fn SvSpk.conv2d(self, name str, xs List[float], nt int, nf int, c int, sf int) List[float]
-    sh := wt.shape(name)
-    kh := sh[2]
-    kw := sh[3]
-    p := (kh - 1) / 2
-    fo := (nf + 2 * p - kh) / sf + 1
-    m := wt.mat(name)
-    # Two runs of frames a thread, each run's patches gathered and multiplied in one task.
-    tk := (nt + 2 * task.threads().max(1) - 1) / (2 * task.threads().max(1))
-    parts := [sv_spk_conv_part(m, xs, nt, nf, c, kh, kw, p, sf, fo, i * tk, nt.min((i + 1) * tk)) par for i in 0..(nt + tk - 1) / tk]
-    parts.flatten()
+## Convolution `name` of the front with batch norm `bn` folded in, stride `sf` over frequency. The file's kernels are
+## `[freq][time]`, the strips' `[time][freq]`.
+fn SvSpk.conv(self, name str, bn str, sf int, relu bool) SvImgConv
+    sh := self.wt.shape(name)
+    k, b := sv_bn_fold(self.wt, bn, sh[0])
+    xs := self.wt.singles(name)
+    ts := [xs[i / 9 * 9 + i % 3 * 3 + i % 9 / 3] for i in 0..xs.len()]
+    SvImgConv(pn: sv_img_w(ts, sv_sg(k), sh[0], sh[1]), b: b, relu: relu, sw: sf)
 
-## Frames `a` to `e - 1` of `SvSpk.conv2d`.
-fn sv_spk_conv_part(m SvMat, xs List[float], nt int, nf int, c int, kh int, kw int, p int, sf int, fo int, a int, e int) List[float]
-    mut out := List[float]()
-    out.reserve((e - a) * fo * m.rows)
-    for t in a..e
-        g := sv_patches(xs, nt, nf, c, kh, kw, p, sf, fo, t, m.cols)
-        out.scores32_f32(g, 0, fo, m.d, m.off, 4 * m.cols, m.cols, m.rows, 1.0)
-    out
+## A residual block of the front: two 3x3 convolutions (the first of frequency stride `sf`), plus the input (through a
+## 1x1 convolution when the stride or width changes), then ReLU.
+fn SvSpk.res(self, p str, im SvImg, sf int) SvImg
+    a := sv_img_conv(self.conv("{p}.conv1.weight", "{p}.bn1", sf, true), im, List[List[f32]]())
+    y := sv_img_conv(self.conv("{p}.conv2.weight", "{p}.bn2", 1, false), a, List[List[f32]]())
+    mut sh := SvPan(d: b"", rows: 0, k: 0)
+    mut bias := List[f32]()
+    if self.wt.has("{p}.shortcut.0.weight")
+        s := self.wt.shape("{p}.shortcut.0.weight")
+        k, b := sv_bn_fold(self.wt, "{p}.shortcut.1", s[0])
+        sh = sv_conv_panels(self.wt.singles("{p}.shortcut.0.weight"), sv_sg(k), s[0], s[1], 1)
+        bias = sv_sg(b)
+    s := [sv_spk_sum(y.s[i], im.s[i], im.w, sf, sh, bias) par for i in 0..y.s.len()]
+    SvImg(s: s, sr: y.sr, h: y.h, w: y.w, c: y.c)
 
-## The patches of frame `t`'s `fo` output frequencies: `[in][kh][kw]`, zeros outside, padded to `width`.
-fn sv_patches(xs List[float], nt int, nf int, c int, kh int, kw int, p int, sf int, fo int, t int, width int) List[float]
-    mut g := List[float]()
-    g.reserve(fo * width)
-    for f in 0..fo
-        for ch in 0..c
-            for dh in 0..kh
-                fi := f * sf + dh - p
-                for dw in 0..kw
-                    ti := t + dw - p
-                    g.push(if fi < 0 or fi >= nf or ti < 0 or ti >= nt then 0.0 else xs[(ti * nf + fi) * c + ch])
-        for _i in c * kh * kw..width
-            g.push(0.0)
-    g
+## ReLU of a strip `y` plus the block's input `x` (rows of `w` pixels), every `sf`-th pixel through `sh` when it has rows.
+fn sv_spk_sum(y List[f32], x List[f32], w int, sf int, sh SvPan, bias List[f32]) List[f32]
+    if sh.rows == 0
+        return sv_relu_sum(y, x, 0.5.to_f32())
+    rw := w * sh.k
+    np := (w - 1) / sf + 1
+    mut sc := List[f32]()
+    sc.reserve(y.len())
+    for r in 0..x.len() / rw
+        sc.mm32_conv(x, [r * rw], np, sf * sh.k, sh.k, sh.d, 0, sh.rows)
+    sv_relu_sum(y, sv_sg_bias(sc, bias, sc.len() / sh.rows), 0.5.to_f32())
 
-## A residual block of the front: two 3x3 convolutions (the first of frequency stride `sf`) with batch norms, plus the
-## input (through a 1x1 convolution and batch norm when the stride or width changes), then ReLU.
-fn SvSpk.res(self, p str, xs List[float], nt int, nf int, c int, sf int) (List[float], int)
-    h := self.bn("{p}.bn1", self.conv2d("{p}.conv1.weight", xs, nt, nf, c, sf), c, true)
-    fo := (nf + 2 - 3) / sf + 1
-    y := self.bn("{p}.bn2", self.conv2d("{p}.conv2.weight", h, nt, fo, c, 1), c, false)
-    s := if wt.has("{p}.shortcut.0.weight") then self.bn("{p}.shortcut.1", self.conv2d("{p}.shortcut.0.weight", xs, nt, nf, c, sf), c, false) else xs
-    out := sv_add(y, s)
-    n := out.len()
-    parts := [sv_relu_part(out, i * SV_EW, n.min(i * SV_EW + SV_EW)) par for i in 0..(n + SV_EW - 1) / SV_EW]
-    (parts.flatten(), fo)
+fn sv_relu_sum(y List[f32], x List[f32], half f32) List[f32]
+    [(y[i] + x[i] + (y[i] + x[i]).abs()) * half for i in 0..y.len()]
 
-## ReLU of `xs[a..e]` (`(v + |v|) / 2`, exact, in vector lanes).
-fn sv_relu_part(xs List[float], a int, e int) List[float]
-    [(xs[i] + xs[i].abs()) * 0.5 for i in a..e]
+## Frames of a context segment, and frames a task of the dense blocks takes (a segment is a whole number of tasks).
+SV_SPK_SEG := 100
+SV_SPK_TK := 25
 
-## A 1x1 convolution `name` (no bias unless the file has one) of `nt` tokens.
-fn SvSpk.lin(self, name str, xs List[float], nt int) List[float]
-    b := name.strip_suffix(".weight") else name
-    bias := if wt.has("{b}.bias") then wt.vec("{b}.bias") else List[float]()
-    sv_mm(wt.mat(name), bias, xs, nt)
+## One context-aware layer's weights: batch norm, 1x1 convolution, batch norm, the dilated convolution, and the gate's
+## two 1x1 convolutions.
+struct SvCam
+    n1 SvNorm
+    l1 SvPan
+    n2 SvNorm
+    local SvPan
+    g1 SvPan
+    b1 List[f32]
+    g2 SvPan
+    b2 List[f32]
 
-## One context-aware layer of a dense block over `nt` tokens of `c`: its 32 new channels.
-fn SvSpk.cam(self, p str, xs List[float], nt int, c int, dil int) List[float]
-    h := self.bn("{p}.nonlinear1.batchnorm", xs, c, true)
-    bc := wt.shape("{p}.linear1.weight")[0]
-    h2 := self.bn("{p}.nonlinear2.batchnorm", self.lin("{p}.linear1.weight", h, nt), bc, true)
+fn SvSpk.cam(self, p str) SvCam
     q := "{p}.cam_layer"
-    oc := wt.shape("{q}.linear_local.weight")[0]
-    y := sv_conv1d(wt.conv("{q}.linear_local.weight"), List[float](), h2, nt, bc, 3, dil, dil)
-    # The context: the mean over all frames plus the mean over the frame's segment of 100 (the last one shorter).
-    ns := (nt + 99) / 100
-    mut seg := [0.0 for _i in 0..ns * bc]
+    SvCam(
+        n1: self.norm("{p}.nonlinear1.batchnorm"),
+        l1: self.wt.conv_panels("{p}.linear1.weight"),
+        n2: self.norm("{p}.nonlinear2.batchnorm"),
+        local: self.wt.conv_panels("{q}.linear_local.weight"),
+        g1: self.wt.conv_panels("{q}.linear1.weight"),
+        b1: self.wt.singles("{q}.linear1.bias"),
+        g2: self.wt.conv_panels("{q}.linear2.weight"),
+        b2: self.wt.singles("{q}.linear2.bias"),
+    )
+
+## A layer on the `nt` tokens in `hs` (`SV_SPK_TK` a part): each part with its new channels after each token's own.
+fn SvCam.run(self, hs List[List[f32]], nt int, dil int) List[List[f32]]
+    parts := [sv_cam_in(self, h) par for h in hs]
+    bc := self.local.k / 3
+    # The context: the mean over all frames plus the mean over the frame's segment (the last one shorter).
+    ps := SV_SPK_SEG / SV_SPK_TK
+    ns := (nt + SV_SPK_SEG - 1) / SV_SPK_SEG
+    mut seg := [[0.0 for _i in 0..bc] for _s in 0..ns]
     mut all := [0.0 for _i in 0..bc]
-    for t in 0..nt
-        for i in 0..bc
-            seg[(t / 100) * bc + i] += h2[t * bc + i]
-            all[i] += h2[t * bc + i]
+    for i, x in parts.enumerate()
+        seg[i / ps] = sv_plus(seg[i / ps], x.1)
+        all = sv_plus(all, x.1)
+    mut ctx := List[f32]()
     for s in 0..ns
-        cnt := (nt - 100 * s).min(100).to_float()
-        for i in 0..bc
-            seg[s * bc + i] = sv_r(seg[s * bc + i] / cnt)
-    mean := all.map(|v| sv_r(v / nt.to_float()))
-    ctx := [sv_r(mean[i] + seg[s * bc + i]) for s in 0..ns for i in 0..bc]
-    r := self.lin("{q}.linear1.weight", ctx, ns).map(|v| v.max(0.0))
-    gate := self.lin("{q}.linear2.weight", r, ns).map(|v| sv_r(1.0 / (1.0 + (-v).exp())))
-    [sv_r(y[t * oc + i] * gate[(t / 100) * oc + i]) for t in 0..nt for i in 0..oc]
+        n := (nt - SV_SPK_SEG * s).min(SV_SPK_SEG).to_float()
+        ctx.extend([(all[i] / nt.to_float() + seg[s][i] / n).to_f32() for i in 0..bc])
+    r := sv_sg_bias(
+        sv_sg_mul(self.g1, ctx, bc, 0, ns),
+        self.b1,
+        ns,
+    ).map(|v| (v + v.abs()) * 0.5.to_f32())
+    gate := sv_sg_bias(
+        sv_sg_mul(self.g2, r, self.g1.rows, 0, ns),
+        self.b2,
+        ns,
+    ).map(|v| (1.0 / (1.0 + (-v.to_float()).exp())).to_f32())
+    # Zeros around the tokens for the dilated convolution.
+    zs := sv_img_zeros(dil * bc)
+    mut x := List[f32]()
+    x.reserve((nt + 2 * dil) * bc)
+    x.extend(zs)
+    for y in parts
+        x.extend(y.0)
+    x.extend(zs)
+    [sv_cam_out(self, hs[i], x, i * SV_SPK_TK, dil, gate, i / ps) par for i in 0..hs.len()]
+
+## The first half of a layer on the tokens `h`: batch norm, 1x1 convolution, batch norm; and its sum over the tokens.
+fn sv_cam_in(m SvCam, h List[f32])(List[f32], List[float])
+    n := h.len() / m.l1.k
+    y := sv_norm_relu(sv_sg_mul(m.l1, sv_norm_relu(h, m.n1), m.l1.k, 0, n), m.n2)
+    bc := m.l1.rows
+    mut s := [0.0 for _i in 0..bc]
+    for t in 0..n
+        s = sv_plus_row(s, y, t * bc)
+    (y, s)
+
+fn sv_plus(a List[float], b List[float]) List[float]
+    [a[i] + b[i] for i in 0..a.len()]
+
+fn sv_plus_row(a List[float], x List[f32], o int) List[float]
+    [a[i] + x[o + i].to_float() for i in 0..a.len()]
+
+## The second half: the dilated convolution of tokens `a` on (`x` starts `dil` tokens early) times segment `seg`'s
+## gate, after each token of `h`.
+fn sv_cam_out(m SvCam, h List[f32], x List[f32], a int, dil int, gate List[f32], seg int) List[f32]
+    c := m.l1.k
+    bc := m.local.k / 3
+    oc := m.local.rows
+    n := h.len() / c
+    mut sc := List[f32]()
+    sc.reserve(n * oc)
+    sc.mm32_conv(x, [a * bc, (a + dil) * bc, (a + 2 * dil) * bc], n, bc, bc, m.local.d, 0, oc)
+    g := gate[seg * oc..(seg + 1) * oc]
+    mut out := List[f32]()
+    out.reserve(n * (c + oc))
+    for t in 0..n
+        out.extend(h[t * c..(t + 1) * c])
+        out.extend(sv_times_row(sc, t * oc, g))
+    out
+
+fn sv_times_row(x List[f32], o int, g List[f32]) List[f32]
+    [x[o + i] * g[i] for i in 0..g.len()]
+
+## Batch norm, ReLU and a 1x1 convolution of the tokens `h`.
+fn sv_spk_lin(h List[f32], m SvNorm, l SvPan) List[f32]
+    sv_sg_mul(l, sv_norm_relu(h, m), l.k, 0, h.len() / l.k)
+
+## A strip's frames `[freq][channel]` as `[channel][freq]`.
+fn sv_spk_turn(x List[f32], f int, c int) List[f32]
+    w := f * c
+    [x[t * w + fi * c + ch] for t in 0..x.len() / w for ch in 0..c for fi in 0..f]
 
 ## The speaker vector of `fb` (`nt` frames of 80 filter-bank energies, mean already taken off).
 pub fn SvSpk.embed(self, fb List[float], nt int) List[float]
-    nf := wt.shape("spk.xvector.tdnn.linear.weight")[1] / wt.shape("spk.head.conv1.weight")[0] * 8
-    c := wt.shape("spk.head.conv1.weight")[0]
-    mut x := self.bn("spk.head.bn1", self.conv2d("spk.head.conv1.weight", fb, nt, nf, 1, 1), c, true)
-    sv_dbg("conv1", x)
-    mut f := nf
+    tw := self.wt.shape("spk.xvector.tdnn.linear.weight")
+    nf := tw[1] / self.wt.shape("spk.head.conv1.weight")[0] * 8
+    alone := List[List[f32]]()
+    mut im := sv_img_conv(
+        self.conv("spk.head.conv1.weight", "spk.head.bn1", 1, true),
+        sv_img(fb, sv_img_rows(nt, 1), nt, nf, 1),
+        alone,
+    )
+    sv_dbg("conv1", im.s)
     for layer in ["layer1", "layer2"]
         mut b := 0
-        while wt.has("spk.head.{layer}.{b}.conv1.weight")
-            r := self.res("spk.head.{layer}.{b}", x, nt, f, c, if b == 0 then 2 else 1)
-            x = r.0
-            f = r.1
+        while self.wt.has("spk.head.{layer}.{b}.conv1.weight")
+            im = self.res("spk.head.{layer}.{b}", im, if b == 0 then 2 else 1)
             b += 1
-        sv_dbg(layer, x)
-    x = self.bn("spk.head.bn2", self.conv2d("spk.head.conv2.weight", x, nt, f, c, 2), c, true)
-    f = (f + 2 - 3) / 2 + 1
-    # `[frame][freq][channel]` to `[frame][channel * freq + freq]`.
-    mut h := [x[(t * f + fi) * c + ch] for t in 0..nt for ch in 0..c for fi in 0..f]
-    w := c * f
-    sv_dbg("head", h)
+        sv_dbg(layer, im.s)
+    im = sv_img_conv(self.conv("spk.head.conv2.weight", "spk.head.bn2", 2, true), im, alone)
+    w := im.c * im.w
+    head := [sv_spk_turn(s, im.w, im.c) par for s in im.s]
+    sv_dbg("head", head)
     # The time-delay layer: kernel 5, stride 2, padding 2.
-    tw := wt.shape("spk.xvector.tdnn.linear.weight")
     kk := tw[2]
     n := (nt + 2 * (kk / 2) - kk) / 2 + 1
-    m := wt.conv("spk.xvector.tdnn.linear.weight")
-    g := [sv_taps(h, nt, w, kk, 1, kk / 2, 2 * t, 2 * t + 1, m.cols) par for t in 0..n].flatten()
-    mut ch := tw[0]
-    h = self.bn("spk.xvector.tdnn.nonlinear.batchnorm", sv_mm(m, List[float](), g, n), ch, true)
-    sv_dbg("tdnn", h)
+    zs := sv_img_zeros(kk / 2 * w)
+    mut x := zs
+    x.reserve((nt + kk) * w)
+    for h in head
+        x.extend(h)
+    x.extend(zs)
+    td := self.wt.conv_panels("spk.xvector.tdnn.linear.weight")
+    tn := self.norm("spk.xvector.tdnn.nonlinear.batchnorm")
+    mut hs := [
+        sv_norm_relu(sv_sg_mul(td, x, 2 * w, c * SV_SPK_TK, n.min((c + 1) * SV_SPK_TK)), tn) par
+        for c in 0..(n + SV_SPK_TK - 1) / SV_SPK_TK
+    ]
+    sv_dbg("tdnn", hs)
     mut bi := 1
-    while wt.has("spk.xvector.block{bi}.tdnnd1.linear1.weight")
+    while self.wt.has("spk.xvector.block{bi}.tdnnd1.linear1.weight")
         p := "spk.xvector.block{bi}"
         dil := if bi == 1 then 1 else 2
         mut l := 1
-        while wt.has("{p}.tdnnd{l}.linear1.weight")
-            y := self.cam("{p}.tdnnd{l}", h, n, ch, dil)
-            oc := y.len() / n
-            mut hy := List[float]()
-            hy.reserve(n * (ch + oc))
-            for t in 0..n
-                hy.extend(h[t * ch..(t + 1) * ch])
-                hy.extend(y[t * oc..(t + 1) * oc])
-            h = hy
-            ch += oc
+        while self.wt.has("{p}.tdnnd{l}.linear1.weight")
+            hs = self.cam("{p}.tdnnd{l}").run(hs, n, dil)
             l += 1
-        sv_dbg("block{bi}", h)
+        sv_dbg("block{bi}", hs)
         q := "spk.xvector.transit{bi}"
-        h = self.lin("{q}.linear.weight", self.bn("{q}.nonlinear.batchnorm", h, ch, true), n)
-        ch = h.len() / n
-        sv_dbg("transit{bi}", h)
+        tm := self.norm("{q}.nonlinear.batchnorm")
+        tl := self.wt.conv_panels("{q}.linear.weight")
+        hs = [sv_spk_lin(h, tm, tl) par for h in hs]
+        sv_dbg("transit{bi}", hs)
         bi += 1
-    h = self.bn("spk.xvector.out_nonlinear.batchnorm", h, ch, true)
-    # Mean and (unbiased) standard deviation over time.
-    mut st := List[float]()
-    for i in 0..ch
-        mut s := 0.0
-        for t in 0..n
-            s += h[t * ch + i]
-        st.push(sv_r(s / n.to_float()))
-    for i in 0..ch
-        mut s := 0.0
-        for t in 0..n
-            d := h[t * ch + i] - st[i]
-            s += d * d
-        st.push(sv_r((s / (n - 1).to_float()).sqrt()))
-    sv_dbg("stats", st)
-    e := self.lin("spk.xvector.dense.linear.weight", st, 1)
-    self.bn("spk.xvector.dense.nonlinear.batchnorm", e, e.len(), false)
+    on := self.norm("spk.xvector.out_nonlinear.batchnorm")
+    st := sv_spk_stats(sv_norm_relu(hs.flatten(), on), on.k.len())
+    sv_dbg("stats", [sv_sg(st)])
+    dense := self.wt.conv_panels("spk.xvector.dense.linear.weight")
+    e := sv_sg_mul(dense, sv_sg(st), dense.k, 0, 1)
+    sv_bn(self.wt, "spk.xvector.dense.nonlinear.batchnorm", sv_sg_floats(e), dense.rows, false)
+
+## Mean and (unbiased) standard deviation over time of the tokens `h` of `c`.
+fn sv_spk_stats(h List[f32], c int) List[float]
+    n := h.len() / c
+    mut s := [0.0 for _i in 0..c]
+    for t in 0..n
+        s = sv_plus_row(s, h, t * c)
+    mean := [v / n.to_float() for v in s]
+    mut d := [0.0 for _i in 0..c]
+    for t in 0..n
+        d = sv_plus_sq(d, h, t * c, mean)
+    mut out := mean
+    out.extend([(v / (n - 1).to_float()).sqrt() for v in d])
+    out
+
+fn sv_plus_sq(a List[float], x List[f32], o int, m List[float]) List[float]
+    [a[i] + (x[o + i].to_float() - m[i]) * (x[o + i].to_float() - m[i]) for i in 0..a.len()]
 
 ## Kaldi's mel scale.
 fn sv_kmel(f float) float
@@ -221,8 +277,10 @@ pub fn sv_fbank(audio List[float], nb int) List[float]
     sh := 160
     nfft := 512
     nt := if audio.len() < fl then 0 else 1 + (audio.len() - fl) / sh
-    win := [(0.5 - 0.5 * (float.TAU * i.to_float() / (fl - 1).to_float()).cos()).pow(0.85) for i in 0..fl]
-    db := sv_dft_rows(nfft, [1.0 for _i in 0..nfft])
+    win := [
+        (0.5 - 0.5 * (float.TAU * i.to_float() / (fl - 1).to_float()).cos()).pow(0.85)
+        for i in 0..fl
+    ]
     lo := sv_kmel(20.0)
     hi := sv_kmel(8000.0)
     delta := (hi - lo) / (nb + 1).to_float()
@@ -237,8 +295,17 @@ pub fn sv_fbank(audio List[float], nb int) List[float]
             up := (mk - left) / (center - left)
             down := (right - mk) / (right - center)
             fbm.push(if k == nfft / 2 then 0.0 else up.min(down).max(0.0))
-    parts := [sv_fbank_part(audio, win, db, fbm, nb, c * 64, nt.min(c * 64 + 64)) par for c in 0..(nt + 63) / 64]
-    out := parts.flatten()
+    # The frames side by side, each its own hop.
+    fr := [
+        sv_fbank_frames(audio, win, nfft, c * 64, nt.min(c * 64 + 64)) par
+        for c in 0..(nt + 63) / 64
+    ].flatten()
+    sp := fft.stft(fr, [1.0 for _i in 0..nfft], nfft, fft.Pad.Off)
+    fbb := sv_f32_bytes(fbm)
+    out := [
+        sv_fbank_part(sp, fbb, nb, c * 64, nt.min(c * 64 + 64)) par
+        for c in 0..(nt + 63) / 64
+    ].flatten()
     mut mean := [0.0 for _i in 0..nb]
     for t in 0..nt
         for b in 0..nb
@@ -246,38 +313,32 @@ pub fn sv_fbank(audio List[float], nb int) List[float]
     m := mean.map(|v| sv_r(v / nt.to_float()))
     [sv_r(out[t * nb + b] - m[b]) for t in 0..nt for b in 0..nb]
 
-fn sv_fbank_part(audio List[float], win List[float], db bytes, fbm List[float], nb int, a int, e int) List[float]
-    fl := 400
-    nfft := 512
-    nbin := nfft / 2 + 1
+## Frames `a` to `e - 1`, windowed, `nfft` numbers each.
+fn sv_fbank_frames(audio List[float], win List[float], nfft int, a int, e int) List[float]
+    fl := win.len()
     mut fr := List[float]()
+    fr.reserve((e - a) * nfft)
     for t in a..e
         x := audio[t * 160..t * 160 + fl]
-        mut s := 0.0
-        for v in x
-            s += v
-        mean := s / fl.to_float()
-        y := x.map(|v| v - mean)
-        for i in 0..fl
-            pe := if i == 0 then y[0] - 0.97 * y[0] else y[i] - 0.97 * y[i - 1]
-            fr.push(pe * win[i])
-        for _i in fl..nfft
-            fr.push(0.0)
-    mut re := List[float]()
-    re.scores32_f32(fr, 0, e - a, db, 0, 4 * nfft, nfft, 2 * nbin, 1.0)
-    mut out := List[float]()
-    for t in 0..e - a
-        pw := [re[(t * nbin + k) * 2] * re[(t * nbin + k) * 2] + re[(t * nbin + k) * 2 + 1] * re[(t * nbin + k) * 2 + 1] for k in 0..nbin]
-        for b in 0..nb
-            mut s := 0.0
-            for k in 0..nbin
-                s += fbm[b * nbin + k] * pw[k]
-            out.push(s.max(0.00000011920928955078125).ln())
-    out
+        mean := x.sum() / fl.to_float()
+        # The first sample's own neighbour is itself.
+        fr.push((x[0] - mean) * (1.0 - 0.97) * win[0])
+        fr.extend([(x[i] - mean - 0.97 * (x[i - 1] - mean)) * win[i] for i in 1..fl])
+        fr.extend([0.0 for _i in fl..nfft])
+    fr
 
-## With `SV_SPK_DUMP=DIR`, `xs` against `DIR/NAME.f32` (a debugging aid).
-fn sv_dbg(name str, xs List[float])
+## The log energies of frames `a` to `e - 1` of `sp`: their power spectra times the filters `fbb`.
+fn sv_fbank_part(sp fft.Stft, fbb bytes, nb int, a int, e int) List[float]
+    nbin := sp.bins
+    pw := [sp.re[i] * sp.re[i] + sp.im[i] * sp.im[i] for i in a * nbin..e * nbin]
+    mut out := List[float]()
+    out.scores32_f32(pw, 0, e - a, fbb, 0, 4 * nbin, nbin, nb, 1.0)
+    [v.max(0.00000011920928955078125).ln() for v in out]
+
+## With `SV_SPK_DUMP=DIR`, the parts `xs` side by side against `DIR/NAME.f32` (a debugging aid).
+fn sv_dbg(name str, xs List[List[f32]])
     dir := env.get("SV_SPK_DUMP") else return
     want := sv_read_f32("{dir}/{name}.f32") else return
-    mx, snr := sv_compare(xs, want)
-    print("  {name}: {xs.len()} vs {want.len()}, max abs err {mx:e}, SNR {snr:.1} dB")
+    got := sv_sg_floats(xs.flatten())
+    mx, snr := sv_compare(got, want)
+    print("  {name}: {got.len()} vs {want.len()}, max abs err {mx:e}, SNR {snr:.1} dB")

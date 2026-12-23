@@ -73,6 +73,8 @@ def checks(acc):
         r, g, w = ace("ace-lm", name, req, ["--device", "MTL0", "--max-seq", "4096"], "request0.json", dump)
         if r.rc != 0 or not os.path.exists(g):
             return acc.report(f"ace-lm {label}", w is None and not acc.crashed(r), f"exit {r.rc}, reference {'wrote a plan' if w else 'wrote none'}: {acc.tail(r)}", r.secs, r.mb)
+        if A.no_ref:
+            return
         p, q = json.load(open(g)), json.load(open(w)) if w else {}
         n = lambda j: [int(c) for c in str(j.get("audio_codes", "")).split(",") if c.strip()]
         a, b = n(p), n(q)

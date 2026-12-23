@@ -17,7 +17,7 @@ Against [mlx-lm](https://github.com/ml-explore/mlx-lm), MLX 4-bit files:
 | model | measure | ail-llm | mlx-lm |
 |---|---|---|---|
 | Qwen2.5-Coder-1.5B | decode | **96.0 to 96.8** | 83.0 |
-| Qwen2.5-Coder-1.5B | prompt | 409 to 489 | **621** |
+| Qwen2.5-Coder-1.5B | prompt | **737 to 738** | 679 to 695 |
 | Qwen2.5-Coder-7B | decode | **21.7 to 22.4** | 18.5 to 21.5 |
 | Qwen2.5-Coder-7B | prompt | 77 to 82 | **88 to 90** |
 
@@ -29,6 +29,13 @@ Against [llama.cpp](https://github.com/ggml-org/llama.cpp), Q4_K_M GGUF files:
 | Qwen2.5-Coder-1.5B | prompt | 316 to 460 | **701** |
 | Qwen2.5-Coder-7B | decode | 19.9 to 20.1 | 19.8 to 19.9 |
 | Qwen2.5-Coder-7B | prompt | 82 to 85 | 52 to 117 |
+
+On the CPU alone, the same Q4_K_M file, 4 threads:
+
+| model | measure | ail-llm | llama.cpp |
+|---|---|---|---|
+| Qwen2.5-Coder-1.5B | decode | 47.9 to 51.5 | 47.4 to 49.4 |
+| Qwen2.5-Coder-1.5B | prompt | **216 to 220** | 87 to 96 |
 
 Peak memory on the GPU:
 
@@ -53,7 +60,7 @@ Music, speech and voice models on the same M2, on the GPU (seconds, lower is bet
 | transcribe a 10.4 s clip | **2.8 to 3.9** | mlx-whisper 8.2 to 8.3 |
 | transcribe a 90 s song | **14.1 to 14.5** | mlx-whisper 28.1 to 28.6 |
 | align words, 180 s of speech | **2.9 to 3.1** | PyTorch (CPU) 4.9 |
-| convert a voice, 10 s clip | **23.7 to 24.1** | PyTorch 71 to 75 |
+| convert a voice, 10 s clip | **20.7 to 21.1** | PyTorch 71 to 75 |
 | lyric assistant (Qwen3.5 4B), load and read 198 tokens | **3.2** | mlx-lm 3.5 |
 
 More rows and memory:
