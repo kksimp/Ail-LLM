@@ -315,6 +315,13 @@ are a 45-token prompt and 96 tokens, drafts off; that prompt ran at 27.1 tok/s e
 39.4 with `--act 8` (not the 161-token prompt of the table, so those rows are kept). The
 Q4_0 file in the same run: decode 12.4 and 18.6 tok/s, prompt 18.7 and 28.4.
 
+CPU, 2026-12-23, main 922d0eb3, `--act 8`, 4 threads, a prompt of 425 tokens then 128 generated, three rounds in turn
+with Homebrew's llama.cpp (build 12359, b1b770d90, `-ngl 0 -dev none`, with Accelerate): prompt 216.1, 219.5, 218.7 tok/s
+against 95.4, 96.1, 86.7; decode 51.5, 49.5, 47.9 against 49.4, 47.4, 47.6. Load 3.1 at the start. In batches of 31
+(too small for its BLAS path) llama.cpp gave 84.0 and 46.6 in one run. Before, on 2026-12-04 (9f60205, AIL 39acac4c):
+prompt of 74 tokens 97.9, decode 43.0 to 44.0, and with `--q6 fast` 101.8 to 106.8 and 44.8 to 48.0; llama.cpp 75.0 to
+80.9 (53 tokens) and 48.2 to 48.6.
+
 ## Mac (M2, 8 GB), the other engines
 
 `./run.sh bench MODEL_DIR 96`, 161-token prompt, median of 3 cold runs, 2026-11-29.
@@ -389,6 +396,8 @@ other engine ran in the same session.
 | the same, loading included | 34.85, 32.79, 32.55 s (35.84, 34.59, 35.03 before #578) | 2c1b4f00 and ce095770, alternating | loading not timed | - |
 | the same with #592 | 24.04, 24.09, 23.73 s (diffusion 15.5 s); footprint 1,290 to 1,323 MB | 58beb65, main 923390e in turn: 35.19, 34.18, 33.14 s | PyTorch as above | the day before |
 | voice conversion, 180 s vocal in 19 pieces | 414.7, 401.0 s; 1,635 and 1,646 MB | 58beb65; main 923390e 641.7 s, one run | not timed | - |
+| voice conversion, 10 s clip, with #614's vocoder too | 20.67, 21.05, 20.97 s (diffusion 15.5 to 15.7, vocoder 2.55 to 2.58 s); footprint 1,293 to 1,321 MB | 922d0eb3; 548c68b2 in turn: 34.85, 34.66, 34.60 s (vocoder 5.34 to 5.37 s) | PyTorch as above | 2026-12-22 |
+| the same, 180 s vocal in 19 pieces | 345.46, 345.02, 345.14 s; 1,631 to 1,644 MB | 922d0eb3; 548c68b2 638.69 s, 1,468 MB, one run | not timed | - |
 | song planner, Draft / Final, 3 min | 19.6 / 85.1 to 85.8 s | 2026-12-20 | acestep.cpp 17.7 to 17.8 / 79.4 to 80.6 s | 2026-12-20 |
 | lyric assistant, decode | 35.5 tok/s | a69483f4, two runs | mlx-lm 0.32.2: 32.8 tok/s | earlier the same day |
 | lyric assistant, prompt of 198 tokens | 1,249 and 1,211 ms | a69483f4 | mlx-lm 1,010 to 1,024 ms | earlier the same day |

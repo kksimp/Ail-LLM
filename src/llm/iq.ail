@@ -331,6 +331,59 @@ fn iq_q6_range(d bytes, t TensorInfo, s0 int, s1 int) List[u8]
         push_q6_k(mut out, iq_q6_d(d, t, b), sc, q)
     out
 
+## Super-blocks `s0` to `s1 - 1` of the IQ3_S matrix `t` as Q4_K ones (`QLin.q4o`). An IQ3_S weight is `d * s * v`, `v`
+## odd from -15 to 15 and `s = 2 k + 1` a scale a block of 32, so `q = (v + 15) / 2` is a nibble and the weight is
+## `2 d * s * (q - 7.5)`: Q4_K's with `s` for scale and minimum and `dmin` 7.5 times `2 d`. A half can't hold that product
+## (11 bits), so `rows_q4_k_odd` makes it itself; `dmin` here is the nearest half, which nothing on the CPU reads.
+fn iq3s_q4_range(d bytes, t TensorInfo, s0 int, s1 int) List[u8]
+    mut out := List[u8]()
+    out.reserve(144 * (s1 - s0))
+    mut w := [0.to_u64() for _ in 0..32]
+    for sb in s0..s1
+        iq3s_push_q4(mut out, mut w, d, t.off + sb * 110)
+    out
+
+## Super-block `b` of `iq3s_q4_range`; `w` is the caller's 32 words of scratch, eight nibbles each.
+fn iq3s_push_q4(mut out List[u8], mut w List[u64], d bytes, b int)
+    dq := d.f16_le(b)
+    out.push_f16_le(2.0 * dq)
+    out.push_f16_le(15.0 * dq)
+    # Q4_K's fields: the low six bits of scales 0 to 3 (and of the equal minima), the high two bits of scales 4 to 7
+    # above them, then the low four bits of 4 to 7.
+    mut lo := 0
+    mut hi := 0
+    for ib in 0..8
+        s := 2 * ((d.u8(b + 106 + ib / 2) >> (4 * (ib % 2))) & 15) + 1
+        if ib < 4
+            lo = lo | (s << (8 * ib))
+        else
+            lo = lo | ((s >> 4) << (8 * (ib - 4) + 6))
+            hi = hi | ((s & 15) << (8 * (ib - 4)))
+        qh := d.u8(b + 66 + ib)
+        for l in 0..4
+            sg := d.u8(b + 74 + 4 * ib + l)
+            g := d.u16_le(b + 2 + 8 * ib + 2 * l)
+            g0 := (g & 255) | ((qh << (8 - 2 * l)) & 256)
+            g1 := (g >> 8) | ((qh << (7 - 2 * l)) & 256)
+            w[4 * ib + l] = IQ3S_Q4[16 * g0 + (sg & 15)] | (IQ3S_Q4[16 * g1 + (sg >> 4)] << 32)
+    out.push_u32_le(lo)
+    out.push_u32_le(lo)
+    out.push_u32_le(hi | (hi << 4))
+    for c in 0..4
+        for l in 0..4
+            out.push_u64_le(w[8 * c + l] | (w[8 * c + 4 + l] << 4))
+
+## `IQ3S_IGRID` (512 entries) as nibbles in bytes: entry `16 * g + sg` holds grid entry `g`'s four values `v` with sign
+## bits `sg` as `(v + 15) / 2`, low byte first.
+IQ3S_Q4 := [iq3s_q4_word(e) for e in 0..8192]
+
+fn iq3s_q4_word(e int) u64
+    mut w := 0
+    for j in 0..4
+        v := IQ3S_IGRID[4 * (e >> 4) + j]
+        w = w | (((15 + (if ((e >> j) & 1) == 1 then -v else v)) / 2) << (8 * j))
+    w.to_u64()
+
 ## `IQ3S_IGRID` (512 entries) as bytes ready to pack: entry `16 * g + sg` holds grid entry `g`'s
 ## four values with sign bits `sg`, each plus 32 (Q6_K's 6-bit form), low byte first.
 IQ3S_Q6 := [iq3_q6_word(IQ3S_IGRID, 1, e) for e in 0..8192]
@@ -527,6 +580,46 @@ IQ_TEST_BLOCKS := [
         assert(q6.len() == 210)
         got := q6_row(q6, test_glin(0, 1, 256, FMT_Q6_K, 0, 0), f16_table(), 0)
         assert(got == iq_row(b, fmts[i], 0, 256))
+
+## `n` IQ3_S super-blocks of a fixed byte sequence, `d` 0.75 in each.
+fn test_iq3s(n int) bytes
+    mut raw := List[u8]()
+    mut x := 12345
+    for _ in 0..n
+        raw.push_f16_le(0.75)
+        for _ in 2..110
+            x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+            raw.push(((x >> 16) & 255).to_u8())
+    bytes.from_list(raw)
+
+@test fn iq3s_as_q4_k_keeps_every_value_and_product()
+    # Six rows of two super-blocks as Q4_K with the 7.5 minimum, and as Q6_K: the weights, and the 8-bit products of one
+    # token, of a few in lanes and of more than 16, are the same bits; with exact activations they agree to rounding.
+    b := test_iq3s(12)
+    t := TensorInfo(dtype: "IQ3_S", shape: [6, 512], off: 0, nbytes: b.len())
+    q4 := bytes.from_list(iq3s_q4_range(b, t, 0, 12))
+    q6 := bytes.from_list(iq_as_q6_k(b, t))
+    assert_eq(q4.len(), 12 * 144)
+    bf := f16_table()
+    for mode in [3, 0]
+        mut m4 := test_glin(0, 6, 512, FMT_Q4_K, mode, 0)
+        m4.q4o = true
+        m6 := test_glin(0, 6, 512, FMT_Q6_K, mode, 0)
+        for r in 0..6
+            want := iq_row(b, FMT_IQ3_S, r * 220, 512)
+            assert(q4k_row(q4, m4, bf, r) == want and q6_row(q6, m6, bf, r) == want)
+        for nt in [1, 2, 3, 5, 8, 21]
+            # Exact activations go in blocks of 16 tokens at most (`steps_max`).
+            if nt > steps_max(m4.act8)
+                continue
+            xs := [[((j * 37 + 11 * k) % 101 - 50).to_float() / 7.0 for j in 0..512] for k in 0..nt]
+            got := if nt == 1 then [matvec(q4, m4, bf, xs[0])] else gmatvecs_k(q4, [m4], bf, xs)[0]
+            want := if nt == 1 then [matvec(q6, m6, bf, xs[0])] else gmatvecs_k(q6, [m6], bf, xs)[0]
+            assert_eq(got.len(), nt)
+            assert(mode == 0 or got == want)
+            for k in 0..nt
+                for r in 0..6
+                    assert((got[k][r] - want[k][r]).abs() < 0.5)
 
 @test fn iq3_words_pack_as_the_values_do()
     # Every grid index, sign and scale of IQ3_S and IQ3_XXS, from a fixed byte sequence.

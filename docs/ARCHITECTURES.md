@@ -12,8 +12,8 @@ matrices a float kernel in software binary64, the rest of the layer on the CPU, 
 the CPU; Q4_1, Q5_1 and MXFP4 matrices stay on the CPU, and a mixture's experts too unless
 `--gpu-moe exact` puts them on the GPU (below, "Mixtures of experts on the GPU"), with the same
 bits as the CPU. `--gpu-head exact` takes the same product for any head of a kernel format.
-`--gpu-token stdf` and `stdh` run the dense families of a GGUF file of Q4_K and Q6_K matrices
-as a whole token on the GPU (see [On the GPU](#on-the-gpu)). The recurrent and hybrid families' state updates (RWKV's too) also run on the GPU with
+`--gpu-token stdf` and `stdh` run the dense families and many mixtures of experts of a GGUF
+file as a whole token on the GPU (see [On the GPU](#on-the-gpu)). The recurrent and hybrid families' state updates (RWKV's too) also run on the GPU with
 `--gpu-layers exact` (below, "On the GPU: the recurrent layers"). Beyond those, the whole-token GPU
 and Neural Engine options refuse other architectures with a note. The encoders (`embed`) and
 T5 put their Q8_0 and Q4_0 products on the GPU with `--gpu-layers exact`, the CPU's bits
@@ -28,11 +28,14 @@ experts widen to Q8_0 within `AIL_LLM_WIDEN_MAX`). The I-quants IQ1_S, IQ1_M, IQ
 IQ3_XXS and IQ3_S, matrices and experts, run on AIL's `rows_iq1_*`, `rows_iq2_*` and `rows_iq3_*`
 kernels, read in place (`src/llm/iqk.ail`; the dequantized rows of `src/llm/iq.ail` are the
 reference, its codebooks in `src/llm/iq_grids.ail` generated from ggml's `ggml-common.h` by
-`tools/gen_iq_grids.py`). With `--act 8` on fewer than 8 threads IQ3_S matrices, where Q6_K prompts are about twice as fast
+`tools/gen_iq_grids.py`). With `--act 8` on fewer than 8 threads IQ3_S matrices, where unpacked prompts are about twice as fast
 (`AIL_LLM_WIDEN=0` keeps them in place, the low-memory form; from 8 threads they stay in place, where decode is bound
 by memory; `AIL_LLM_WIDEN=iq3s` widens at any count), and with
 `AIL_LLM_WIDEN=1` (for the GPU options) all IQ3 and IQ1 ones load as Q6_K instead, value for value, where every super-block's
-Q6_K scale is an exact half (experts within `AIL_LLM_WIDEN_MAX`), at 4 to 6 times the memory. IQ4_XS
+Q6_K scale is an exact half (experts within `AIL_LLM_WIDEN_MAX`), at 4 to 6 times the memory. An IQ3_S matrix (or experts) that widens
+for the CPU becomes Q4_K super-blocks (144 bytes for 256 weights, not Q6_K's 210): its weights are a scale times the odd
+numbers -15 to 15, so nibbles with a minimum of 7.5 times the scale, which AIL's `rows_q4_k_odd` takes exactly
+(`QLin.q4o`; the same bits as Q6_K's products; `AIL_LLM_IQ3S=q6_k` keeps Q6_K, and so does a run with a `--gpu-` option). IQ4_XS
 matrices run in place on AIL's `rows_iq4_xs` (`qmoe_rows`). With `AIL_LLM_IQ2=copy` they and their
 experts keep a Q8_0 copy instead (`src/llm/iqq8.ail`): each weight's `q`, the IQ4_NL value of
 its nibble, as Q8_0 blocks (about 1.06 bytes a weight beside the file) and `d * (ls - 32)` the
@@ -280,6 +283,13 @@ adds a hashed n-gram lookup (EOS from the first EOS or missing token on): a gate
 and SiLU of a causal depthwise convolution `ngram_size` positions apart over its normed rows. Raw
 and pooled keys stay in the cache (in its precision), and the PLE rows in lists after the layers'.
 Tokens run one at a time; `--kv i8` needs its q8_0 form; MTP layers are not read.
+SenseNova Loop (`sensenova_loop`, `src/llm/snloop.ail`) is Qwen 3.5 with some layers run more than
+once: the file's layers `loop.start` to `loop.end` run `loop.count` times over, each run with its own
+cache and the weights shared (`block_count` counts the runs). From layer `hyper_connection.start` to
+`hyper_connection.end` the state is `hyper_connection.count` streams, equal on entering and averaged on
+leaving; each half of a layer reads them by the sigmoids of a router over all of them (`hc_attn_fn`,
+`hc_ffn_fn`) and mixes them through a Sinkhorn matrix of the same router as it adds its output. On the
+CPU only; the vision file is not read yet.
 Granite Switch (`graniteswitch`, `src/llm/gsw.ail`) is Granite with LoRA adapters on all seven
 matrices of every layer (`NAME.lora_a`, `NAME.lora_b`, one slice a slot, slot 0 included), switched
 by control tokens (`adapter_token_ids`): each token's slot is the router's rounded softmax mean
@@ -432,21 +442,32 @@ prompt runs in passes, each token with its step's numbers.
 ## On the GPU
 
 `--gpu-token stdf` and `stdh` (std.gpu.token, the whole token on the device) run a GGUF file
-whose matrices are all Q4_K or Q6_K, with every width a multiple of 256, for the dense
-decoders whose graph std.gpu.token's options carry (`src/llm/gstd_dense.ail`, [USAGE.md](USAGE.md)):
+whose matrices are in a format std.gpu.53 has (Q2_K to Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+MXFP4, F16, BF16, F32), with every width a multiple of its block, for the dense and
+mixture-of-experts decoders whose graph std.gpu.token's options carry (`src/llm/gstd_dense.ail`, [USAGE.md](USAGE.md)):
 `llama` (with `rope_freqs`), `qwen2`, `qwen3`, `qwen2vl`, `qwen3vl`, `gemma2`, `gemma3`, `phi3`
 (with LongRoPE), `mistral3` (YaRN), `smollm3` (layers without positions), `chatglm`,
 `exaone` and `ernie4_5` (checked below); other architectures whose layers are of the same
-kind pass the same plan, unchecked; a file with Q5_K, Q8_0 or Q5_0
-matrices stays on the CPU (std.gpu.53 has Q4_K and Q6_K products only). `granite`,
+kind pass the same plan, unchecked; a file with a matrix in any other format stays on the CPU,
+and the message names the format. `granite`,
 `minicpm` (a residual scale), `olmo2` and `exaone4` (no norm before the attention and the
 MLP) run through AIL's std.gpu.63; `stablelm`, `phi2`, `gptneox` and the other LayerNorm,
 parallel-block and plain-MLP decoders through std.gpu.64; `bloom` and the other ALiBi decoders
 through std.gpu.65. Learned positions (`gpt2`) are added to the embedding row on the CPU.
-Experts, latent attention and the recurrent families stay on the CPU.
+Experts (`TokenLayer.moe`, `std_moe`) take softmax, sigmoid or picked-softmax routing, a
+selection bias, a scale and a shared expert; latent experts, group-limited routing, clamped or
+ungated experts and those weighed before the product stay on the CPU (`std_moe_why` says which),
+as do latent attention and the recurrent families.
+
+Checked 2026-12-22 on the device path itself, on Mesa's CPU Vulkan driver (`AIL_GPU_VK_SPLIT=1`,
+which runs the 32-lane kernels there): 10 greedy tokens of a short and a long prompt with `stdf`
+and `stdh` equal the CPU's for Qwen3 0.6B, SmolLM2 360M, Llama 3.2 1B, Gemma 2 2B, Gemma 3 1B,
+OLMo 2 1B, StableLM 2 1.6B, Granite 3.3 2B, GPT-2 124M, BLOOM 560M, Pythia 160M and the experts
+model Granite 3.1 1B A400M. The long prompts went a token at a time (`AIL_LLM_GPU_PREFILL=0`).
+No GPU hardware was used.
 
 Checked 2026-12-07 in the cloud (x86-64, no GPU; lavapipe's subgroups are 8 or 16 lanes, too
-few for std.gpu.token's kernels): `AIL_LLM_TOKEN_CPU=1 --gpu-token stdf` runs the device's plan
+few for std.gpu.token's kernels without that split): `AIL_LLM_TOKEN_CPU=1 --gpu-token stdf` runs the device's plan
 (the same rows, tables, scale and window `std_open` uploads) on the CPU, and its greedy tokens
 equal the CPU exact path's, 24 tokens of "The capital of France is" and "def fibonacci(n):"
 (16 for the 3B and 4B files). The device's own numbers are to be checked on the Mac and the PC.
@@ -469,7 +490,7 @@ equal the CPU exact path's, 24 tokens of "The capital of France is" and "def fib
 | OLMo 2 0425 1B Instruct | `olmo2` | Q4_K_M | no pre-norms, norms over all heads (std.gpu.63) | yes |
 | EXAONE 4.0 1.2B | `exaone4` | Q4_K_M | no pre-norms, window layers, global layers without positions (std.gpu.63) | yes (and on a chat prompt) |
 | Granite 3.3 2B Instruct | `granite` | Q4_K_M | residual scale (std.gpu.63) | yes |
-| Pythia 410M | `gptneox` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP (then run in its tanh form), rotation of 16 of 64 (std.gpu.64) | yes; refused since the exact GELU (`neox_act`) |
+| Pythia 410M | `gptneox` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP (then run in its tanh form), rotation of 16 of 64 (std.gpu.64) | yes in that form; the exact GELU it runs now was checked with Pythia 160M (above) |
 | StableLM 2 Zephyr 1.6B | `stablelm` | Q4_K_M | LayerNorm with biases, qkv bias, rotation of 16 of 64 (std.gpu.64) | yes |
 | Phi-2 | `phi2` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP with biases, rotation of 32 of 80 (std.gpu.64) | yes |
 | GPT-2 124M | `gpt2` | Q4_K_M made pure Q4_K | learned positions, LayerNorm with biases, plain GELU MLP (std.gpu.64) | yes |
@@ -504,9 +525,9 @@ PQ2_0 (GGUF type 142), in the Ternary Bonsai files made for PrismML's fork of ll
 (https://github.com/PrismML-Eng/llama.cpp, MIT), is read as well: Q2_0's 2-bit weights with one scale
 for 128 of them. Other tensor types past llama.cpp's own belong to forks and are refused by number.
 
-## Runs (159)
+## Runs (160)
 
-`llama`, `falcon`, `gpt2`, `gptneox`, `gptj`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`, `deepseek32`, `glm-dsa`, `mistral-large4`, `dots3note`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `minimax-01`, `minimax-m3`, `deepseek4`, `deepseek41`, `qwen4exp`, `xing4_0`, `graniteswitch`, `raon1`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `pangu-embedded`, `aion`, `quark`, `nemochonk`
+`llama`, `falcon`, `gpt2`, `gptneox`, `gptj`, `mpt`, `baichuan`, `starcoder`, `refact`, `bloom`, `stablelm`, `qwen`, `qwen2`, `qwen3`, `phi2`, `phi3`, `plamo`, `codeshell`, `orion`, `internlm2`, `minicpm`, `gemma`, `gemma2`, `gemma3`, `starcoder2`, `xverse`, `command-r`, `cohere2`, `olmo`, `olmo2`, `glm4`, `jais`, `nemotron`, `exaone`, `exaone4`, `granite`, `arcee`, `hunyuan-dense`, `smollm3`, `seed_oss`, `mistral3`, `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `gpt-oss`, `deepseek2`, `ernie4_5`, `rwkv6`, `rwkv7`, `arwkv7`, `t5`, `lfm2`, `lfm2moe`, `qwen3next`, `smallthinker`, `afmoe`, `minicpm5_moe`, `bailingmoe`, `bailingmoe2`, `deepseek`, `ernie4_5-moe`, `dots1`, `hunyuan-moe`, `exaone-moe`, `glm4moe`, `phimoe`, `dbrx`, `llama4`, `grovemoe`, `openelm`, `chatglm`, `plm`, `minicpm3`, `bitnet`, `deci`, `jais2`, `nanbeige`, `apertus`, `mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`, `qwen2vl`, `qwen3vl`, `hunyuan_vl`, `gemma3n`, `qwen35`, `gemma4`, `granite_swa`, `rwkv6qwen2`, `kimi-linear`, `lfm3`, `spark2_5`, `maincoder`, `paddleocr`, `k2-horizon`, `plamo3`, `domynedge`, `limite`, `hrm_text`, `deepseek2-ocr`, `zaya1`, `mellum`, `bailingmoe3`, `maple`, `talkie`, `metis16`, `bienenelfe1`, `kolibri1`, `maion-coder`, `flint`, `ricursive`, `ergo`, `muse-glimmer`, `sensenova_u1`, `beam`, `chameleon`, `muse-spark`, `cogvlm`, `inkling2`, `inkling2_loop`, `sensenova_loop`, `laguna`, `mimo2`, `step35`, `hy_v3`, `qwen35moe`, `qwen3vlmoe`, `minimax-m2`, `cohere2moe`, `grok`, `clover_moe`, `kimi-k3`, `kimi-k31`, `arctic`, `mistral4`, `deepseek32`, `glm-dsa`, `mistral-large4`, `dots3note`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `minimax-01`, `minimax-m3`, `deepseek4`, `deepseek41`, `qwen4exp`, `xing4_0`, `graniteswitch`, `raon1`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `pangu-embedded`, `aion`, `quark`, `nemochonk`
 
 `t5` is an encoder-decoder (`src/llm/t5.ail`): the prompt goes through the encoder once,
 then the decoder makes the tokens from `decoder_start_token_id`, with cross-attention
@@ -1163,6 +1184,7 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | Quark 150M 1M RL | `quark` | F32, Q8_0, Q4_K_M | F32 and Q4_K_M: all match; on 7 texts, one of 2,149 tokens (past the window of 256), the F32 file's next-token log probabilities are within 0.002 of llama.cpp's; Q8_0 and Q4_K_M pick llama.cpp's token on all 6 short texts |
 | Tritfold 0.6B (folded weights) | `qwen3` | PTQ1_0 | all match; on 6 short texts the next token is llama.cpp's and the log probabilities of its four likeliest are within 0.051; 40 greedy tokens equal llama.cpp's |
 | Ternary Bonsai 2 2B (folded weights) | `qwen35` | PTQ1_0 | on 6 short texts the next token is llama.cpp's and the log probabilities of its four likeliest are within 0.080; exact, `--act 8` and `--stepwise` write the same 24 tokens |
+| SenseNova Loop 9B (llama.cpp has no graph for it: compared with PyTorch, the file's weights in transformers' Qwen 3.5 modules and the model's own streams); tiny random (`tools/tiny_gguf.py sensenova_loop`, also with `--fixed`) | `sensenova_loop` | Q4_K_M, F32 | all match; the 9B file's logits after 7 prompts of 1 to 40 tokens are within 0.003 of PyTorch's (their range is 40), the same top token on all; three more random files are within 0.011 of PyTorch's, and the reference (tools/ref/snloop_ref.py) picks the same tokens |
 | tiny random (the published files are 44 GB and more; `tools/tiny_gguf.py nemochonk`, also with `--logit-bias`): 5 layers of 64, recurrent layers of 2 heads and two attention layers of 4 heads that pick 8 positions, a dense MLP, none, then 8 experts of 32 (3 used) in a latent width of 32 | `nemochonk` | F32 | all match (both files); 40 tokens after a 20-token and a 420-token prompt equal llama.cpp's on both; next-token log probabilities within 0.013 of llama.cpp's on 7 texts; prefix files same |
 | Aion 1.0 Instruct 2.3B | `aion` | Q8_0 | all match; the prompt ids equal llama.cpp's; on a 2,424-token prompt (past the window of 2,048) the tokens up to the end equal llama.cpp's with `--act llama`; on short prompts the texts part at near ties (0.08 between the two log probabilities) |
 

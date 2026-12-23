@@ -731,12 +731,14 @@ struct Spec
     helper Helper
     hseq List[int]
     hprobs List[int]
-    ## The self-check (`Spec.helper_check`): the start of the window
-    ## (clock, ns, 0: none; tokens out then) and the output count until which
-    ## the helper is off.
-    h_t0 int
+    ## For the self-check (`Spec.helper_check`): the time of the last pass
+    ## alone, drafting included, and the output count before it (-1: none).
+    h_ns int
     h_n0 int
-    h_off_until int
+    ## Whether the helper stood still in the last pass alone.
+    h_quiet bool
+    ## Other requests are live: a helper in turn is left out.
+    h_busy bool
 
 ## A guess not fed, followed as the model chooses: its tokens, how many were
 ## chosen, whether one was refused, its class.
@@ -812,9 +814,10 @@ fn new_spec(o GenOpts, prompt List[int], tk Tokenizer?) Spec
         helper: o.helper,
         hseq: if o.helper.on() then prompt else [],
         hprobs: [],
-        h_t0: 0,
-        h_n0: 0,
-        h_off_until: 0,
+        h_ns: 0,
+        h_n0: -1,
+        h_quiet: false,
+        h_busy: false,
     )
 
 ## The source `src` of a lookup draft.
@@ -1037,6 +1040,7 @@ fn Spec.take(mut self, nxt int) bool
         self.hist.add(nxt)
     if self.helper.on()
         self.hseq.push(nxt)
+        self.helper.rec.toks += 1
     if tk := self.tk
         self.forms.see(nxt, token_bytes(tk, nxt), true)
     for mut a in self.alts
@@ -1252,7 +1256,10 @@ fn Spec.feed_linked(
     pick bool,
     link List[Shared],
 ) Next
-    helped := self.helper.on()
+    helped := self.helper.on() and not self.h_busy
+    t0 := time.mono_ns()
+    read0 := self.helper.rec.read_ns
+    asked0 := self.helper.rec.asked
     self.recurrent = not c.ss.is_empty()
     if self.short_cap == 0
         self.short_cap = short_max(m)
@@ -1277,55 +1284,146 @@ fn Spec.feed_linked(
     # self-check has it off: an idle helper leaves its core alone, and
     # catches up from the exact prefix when it is tried again.
     for sh in link
-        if self.n_out < self.h_off_until
+        if self.helper.rec.resting()
             continue
         self.helper.rec.ahead_runs += 1
         sh.aim(self.hseq.concat(d))
-    self.pass(m, mut c, nxt, d, short, pick)
+    out := self.pass(m, mut c, nxt, d, short, pick)
+    if helped
+        # What it read is weighed before, by `helper_reads`.
+        self.h_ns = time.mono_ns() - t0 - (self.helper.rec.read_ns - read0)
+        self.h_n0 = self.n_out
+        # A pass right after the helper's own finds its caches cold.
+        quiet := self.helper.rec.asked == asked0 and self.helper.rec.read_ns == read0
+        if quiet and self.h_quiet and d.is_empty()
+            self.helper.rec.plain.push(self.h_ns)
+            if self.helper.rec.plain.len() > PLAIN_KEEP
+                _ := self.helper.rec.plain.remove_at(0)
+        self.h_quiet = quiet
+    else
+        self.h_n0 = -1
+        self.h_quiet = false
+    out
 
 ## Tokens a window of the helper's self-check spans, and tokens it stays off
 ## after a window that lost.
 HELPER_CHECK := 48
 HELPER_OFF := 192
 
+## One-token passes without the helper that `HelperRecord.plain` keeps, and
+## how many of them the helper is weighed against at least.
+PLAIN_KEEP := 8
+PLAIN_LEAST := 4
+
+## The time of a one-token pass without the helper, ns (0: not known yet): the
+## median of those kept, or, with a helper on its own task, which may run
+## beside any pass, of the recent ones.
+fn Spec.plain_step(self, m Model) int
+    mode := if m.act8 then 1 else 0
+    own := self.helper.ahead
+    rs := (if own then m.costs.recent[mode] else self.helper.rec.plain).sorted()
+    if rs.len() < (if own then 2 else PLAIN_LEAST)
+        return 0
+    (rs[(rs.len() - 1) / 2] + rs[rs.len() / 2]) / 2
+
 ## The helper's self-check, true when it may draft now: over a window of
-## `HELPER_CHECK` output tokens with the helper on, the wall-clock time
-## against what plain decoding would take (the median of the recent
-## one-token passes a token); a gain under 1.0 turns the helper off for
-## `HELPER_OFF` tokens, then it is tried again. So `--helper` costs at most a
-## window's loss in `HELPER_OFF` tokens on a machine where it does not pay;
-## a window ends early once it has lost a quarter of a window.
+## `HELPER_CHECK` output tokens with the helper on, the time of the passes
+## alone (drafting included) against what plain decoding would take
+## (`plain_step` a token); a gain under `HELPER_GAIN` turns the helper off
+## for a while (`rest_after`), then it is tried again. Windows and rests span
+## requests (`HelperRecord`): one that starts just after a loss does not lose
+## again, and a server where the helper does not pay soon hardly tries it. A
+## window ends early once it has lost a quarter of a window.
 fn Spec.helper_check(mut self, m Model) bool
+    r := self.helper.rec
     # For tests: `AIL_LLM_HELPER_ALWAYS=1` keeps it on (acceptance counts).
     if (env.get("AIL_LLM_HELPER_ALWAYS") else "") == "1"
         return true
-    if self.n_out < self.h_off_until
+    if r.resting()
         return false
-    now := time.mono_ns()
-    if self.h_t0 == 0
-        self.h_t0 = now
-        self.h_n0 = self.n_out
-        return true
-    n := self.n_out - self.h_n0
-    mode := if m.act8 then 1 else 0
-    rs := m.costs.recent[mode].sorted()
-    step := if rs.is_empty() then 0 else (rs[(rs.len() - 1) / 2] + rs[rs.len() / 2]) / 2
+    step := self.plain_step(m)
+    # Nothing to weigh the helper against yet.
+    if step == 0
+        return false
+    if self.h_n0 >= 0
+        r.win_n += self.n_out - self.h_n0
+        r.win_ns += self.h_ns
+        self.h_n0 = -1
     # A window ends early once it has lost a quarter of a window's tokens
     # of time against plain decoding: a slow helper (a DFlash draft on the
     # CPU) costs that, not a whole window.
-    if n < HELPER_CHECK and (step == 0 or now - self.h_t0 < (n + HELPER_CHECK / 4) * step)
+    if r.win_n < HELPER_CHECK and r.win_ns < (r.win_n + HELPER_CHECK / 4) * step
         return true
-    t0 := self.h_t0
-    self.h_t0 = 0
-    if rs.is_empty()
-        return true
-    gain := n * step * 100 / (now - t0).max(1)
-    self.helper.rec.checks += 1
-    self.helper.rec.last_gain = gain
-    if gain < 100
-        self.helper.rec.offs += 1
-        self.h_off_until = self.n_out + HELPER_OFF
+    gain := r.win_n * step * 100 / r.win_ns.max(1)
+    r.win_n = 0
+    r.win_ns = 0
+    r.checks += 1
+    r.last_gain = gain
+    if gain < HELPER_GAIN
+        r.offs += 1
+        r.off_until = r.toks + rest_after(r.lost)
+        r.lost += 1
         return false
+    r.lost = 0
+    # A few passes without it, so that the next window is weighed against
+    # the machine as it is then.
+    r.plain = []
+    true
+
+## The least gain in percent a window must show: less is within the noise,
+## and one-token passes beside a helper on its own task are slower, so one
+## that gives nothing reads as level.
+HELPER_GAIN := 105
+
+## Tokens the helper is off after a window that lost, `lost` windows in a
+## row having lost before it: twice as long each time, up to 32 times.
+fn rest_after(lost int) int
+    mut n := HELPER_OFF
+    for _i in 0..lost.min(5)
+        n *= 2
+    n
+
+@test fn a_helper_that_keeps_losing_rests_longer()
+    assert_eq([rest_after(n) for n in [0, 1, 5, 9]], [192, 384, 6144, 6144])
+
+## Tokens a helper in turn may be behind without weighing it: a draft
+## refused, a few plain passes.
+HELPER_BEHIND := 16
+
+## The gain in percent expected of a helper no window has judged, and the
+## least one is given when it is tried again after a rest.
+HELPER_HOPE := 130
+HELPER_LEAST := 110
+
+## Whether reading `n` tokens at `rate` ns each, while the main model stands
+## still, is won back over the `left` tokens a request may still put out, at
+## a gain of `gain` percent over plain decoding at `step` ns a token.
+fn read_pays(n int, rate int, left int, step int, gain int) bool
+    n * rate < left * step * (gain - 100) / gain
+
+@test fn a_helper_reads_only_what_it_wins_back()
+    # 400 tokens at 2 ms cost 0.8 s: 64 tokens of 40 ms win back 0.6 s of
+    # it at 130%, 256 tokens 2.4 s, and no rate known yet reads.
+    assert(not read_pays(400, 2000000, 64, 40000000, 130))
+    assert(read_pays(400, 2000000, 256, 40000000, 130))
+    assert(read_pays(400, 0, 64, 40000000, 130))
+
+## Brings a helper in turn up to the exact prefix when it is behind (the
+## prompt, or what came out while it was off), false when that costs more
+## than it can win back in the `left` tokens to come (`read_pays`).
+fn Spec.helper_reads(mut self, m Model, left int) bool
+    e := self.helper.eng[0]
+    n := e.behind(self.hseq)
+    if n <= HELPER_BEHIND
+        return true
+    r := self.helper.rec
+    gain := if r.checks == 0 then HELPER_HOPE else r.last_gain.max(HELPER_LEAST)
+    if not read_pays(n, r.read_ns / r.read_n.max(1), left, self.plain_step(m), gain)
+        return false
+    t0 := time.mono_ns()
+    _p := e.propose(self.hseq, 0, self.helper.min_p, Atomic(false))
+    r.read_ns += time.mono_ns() - t0
+    r.read_n += n
     true
 
 ## Drafts from the helper model after the exact prefix (`hseq`): its
@@ -1333,6 +1431,8 @@ fn Spec.helper_check(mut self, m Model) bool
 ## its probability as the record calibrates it (`HelperRecord.chance`).
 fn Spec.helper_draft(mut self, m Model, left int, link List[Shared]) List[int]
     h := self.helper
+    if link.is_empty() and not self.helper_reads(m, left)
+        return []
     t0 := time.mono_ns()
     # On its own task the helper's proposal is taken as far as it has got.
     p := if link.is_empty() then h.eng[0].propose(
