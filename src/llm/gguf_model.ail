@@ -169,6 +169,7 @@ fn gguf_fmt(dtype str) int
         "PTQ1_S" => FMT_PTQ1_S
         "PTQ1_0" => FMT_PTQ1_0
         "FQ4_G256" => FMT_FQ4
+        "TQ2_H" => FMT_TQ2_H
         _ => -1
 
 ## `glin_t`, with the copies some formats keep for products where `copies`.
@@ -181,7 +182,9 @@ fn glin_tc(d bytes, g Gguf, name str, wn str, copies bool) QLin ! Fail
     if fmt < 0
         return Fail(msg: "{wn}: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, IQ1_S to IQ4_XS, TQ1_0, TQ2_0 and Q2_K to Q6_K are)")
     mut per := GBLOCK
-    if is_kfmt(fmt) or is_iq(fmt) or fmt == FMT_IQ4_XS or fmt == FMT_TQ2_0 or fmt == FMT_TQ1_0 or as_tq2(fmt) or fmt == FMT_FQ4
+    if fmt == FMT_TQ2_H
+        per = 128
+    elif is_kfmt(fmt) or is_iq(fmt) or fmt == FMT_IQ4_XS or fmt == FMT_TQ2_0 or fmt == FMT_TQ1_0 or as_tq2(fmt) or fmt == FMT_FQ4
         per = 256
     elif is_trellis(fmt)
         per = TRELLIS_BLOCK
@@ -963,6 +966,34 @@ fn widens(d bytes, t TensorInfo, wide_iq bool) bool
         or (t.dtype == "TQ2_0" and tq2_widen())
         or (((wide_iq and t.dtype == "IQ3_S" and not iq_widen_off() and iq3s_widens()) or iq_widen_on()) and iq_widens(d, t))
 
+## `g` with its PTQ1_0 and PQ2_0 matrices marked to become TQ2_H (tq2h.ail),
+## 34 bytes for 128 weights, rather than Q4_0, 72 (`TensorInfo.small`). In
+## the exact mode that is the faster of the two as well. With `--act 8` Q4_0
+## is about twice as fast on AIL's kernels, so there it is for a model that
+## would fill the memory (`small_room`). `AIL_LLM_PTQ` is `q4_0` or `small`
+## for one of them always; the devices' kernels take Q4_0 (`gpu_widening`).
+fn ptq_small(g Gguf, act8 bool) Gguf
+    how := if tq2_widen() then "q4_0" else env.get("AIL_LLM_PTQ") else ""
+    names := g.names.filter(|n| ["PTQ1_0", "PQ2_0"].contains(g.tensors[n].dtype))
+    if names.is_empty() or how == "q4_0"
+        return g
+    if act8 and how != "small"
+        mut need := 0
+        for n in g.names
+            t := g.tensors[n]
+            need += if names.contains(n) then wide_nbytes(t) else t.nbytes
+        if need <= small_room(mem_available())
+            return g
+    mut out := g
+    for n in names
+        out.tensors[n].small = true
+    out
+
+## The most bytes of weights that leave a run its room when `free` bytes are
+## available, which is 0 where the system doesn't say.
+fn small_room(free int) int
+    if free > 0 then free / 4 * 3 else 8 << 30
+
 ## Whether `t` is in a format nothing reads in place, so that it widens
 ## whatever the size.
 fn wide_must(t TensorInfo) bool
@@ -1080,7 +1111,8 @@ WIDEN_FILE_MAX := 8589934592
 ## it is a file there instead (`widen_to_file`), written a batch at a time
 ## and mapped, kept for later loads of the same file, and the experts widen
 ## whatever `widen_max` says.
-fn widen_gguf(d bytes, g Gguf, path str, wide_iq bool)(bytes, Gguf, bool)
+fn widen_gguf(d bytes, g0 Gguf, path str, wide_iq bool)(bytes, Gguf, bool)
+    g := ptq_small(g0, wide_iq)
     dir := env.get("AIL_LLM_WIDEN_CACHE") else ""
     wide := if dir == "" then wide_set(d, g, widen_max(), wide_iq) else wide_set(d, g, -1, wide_iq)
     if not widen_pays(g, wide)
@@ -1172,6 +1204,7 @@ fn widen_parts(d bytes, g Gguf, wide Set[str], batch List[str])(List[int], List[
     tw := tq2_widen()
     # Asked here: a parallel loop's elements can't read the environment.
     q4 := [iq3s_as_q4(g.tensors[n]) for n in batch]
+    half := [g.tensors[n].small for n in batch]
     # One region over the tensors and the parts of the large ones: a task
     # that waited on a region of its own would make the pool start a worker
     # in its place, which then stays for the whole run, one runnable thread
@@ -1182,7 +1215,7 @@ fn widen_parts(d bytes, g Gguf, wide Set[str], batch List[str])(List[int], List[
     for k in 0..batch.len()
         t := g.tensors[batch[k]]
         # A small-float matrix in rows (`nv_part`).
-        unit := if t.wide != "" then nv_cols(t) else widen_unit(t.dtype)
+        unit := if t.wide != "" then nv_cols(t) elif t.small then 128 else widen_unit(t.dtype)
         if wide.contains(batch[k]) and unit > 0
             n := if t.wide != "" then nv_rows(t) else t.nbytes / gguf_nbytes(t.dtype, unit)
             step := (IQ_Q6_PART * 256 / unit).max(1)
@@ -1197,7 +1230,7 @@ fn widen_parts(d bytes, g Gguf, wide Set[str], batch List[str])(List[int], List[
             j0.push(-1)
             j1.push(-1)
     parts := [
-        widen_job(d, g.tensors[batch[jk[j]]], wide.contains(batch[jk[j]]), tw, q4[jk[j]], j0[j], j1[j]) par
+        widen_job(d, g.tensors[batch[jk[j]]], wide.contains(batch[jk[j]]), tw, q4[jk[j]], half[jk[j]], j0[j], j1[j]) par
         for j in 0..jk.len()
     ]
     (jk, parts)
@@ -1239,6 +1272,8 @@ fn wide_layout(g Gguf, wide Set[str])(Gguf, int)
 fn wide_dtype(t TensorInfo) str
     if t.wide != ""
         return t.wide
+    if t.small
+        return "TQ2_H"
     if ["Q1_0", "Q2_0", "PQ2_0"].contains(t.dtype)
         return "Q4_0"
     if t.dtype == "I2_S" or t.dtype == "TQ1_0" and not tq2_widen()
@@ -1260,9 +1295,10 @@ fn iq3s_as_q4(t TensorInfo) bool
     t.dtype == "IQ3_S" and not iq_widen_on() and (env.get("AIL_LLM_IQ3S") else "") != "q6_k"
 
 ## For a run with weights on a GPU, called before the model loads: IQ3_S widens to Q6_K, since the GPU's Q4_K kernels
-## read `dmin` (`iq3s_as_q4`).
+## read `dmin` (`iq3s_as_q4`), and PTQ1_0 and PQ2_0 to Q4_0 (`ptq_small`).
 pub fn gpu_widening()
     env.set("AIL_LLM_IQ3S", "q6_k")
+    env.set("AIL_LLM_PTQ", "q4_0")
 
 ## The bytes of `widens` matrix `t` widened (`wide_dtype`): 34 a block of
 ## 32 as Q8_0, 66 (TQ2_0), 144 (8 Q4_0 blocks) or 84 (Q2_K) a ternary 256,
@@ -1270,6 +1306,8 @@ pub fn gpu_widening()
 fn wide_nbytes(t TensorInfo) int
     if t.wide != ""
         return nv_rows(t) * gguf_nbytes(t.wide, nv_wide_cols(t))
+    if t.small
+        return t.nbytes / gguf_nbytes(t.dtype, 128) * TQ2H_BLOCK
     if t.dtype == "Q1_0"
         return t.nbytes * 4
     if t.dtype == "Q2_0"
@@ -1430,12 +1468,14 @@ fn widen_batch_end(g Gguf, order List[str], i int) int
 ## Tensor `t` of `d` widened (to Q8_0; TQ1_0 to TQ2_0, or where `tq2w` (`tq2_widen`) both ternary types to Q4_0) where `wide`, else nothing (`widen_gguf`
 ## copies it from the file).
 ## Blocks `s0` to `s1 - 1` (`widen_unit` weights each) of a tensor widened, or
-## the whole tensor (`widen_part`) where `s0` is -1. `q4`: IQ3_S as Q4_K (`iq3s_as_q4`).
-fn widen_job(d bytes, t TensorInfo, wide bool, tq2w bool, q4 bool, s0 int, s1 int) bytes
+## the whole tensor (`widen_part`) where `s0` is -1. `q4`: IQ3_S as Q4_K (`iq3s_as_q4`); `half`: as TQ2_H.
+fn widen_job(d bytes, t TensorInfo, wide bool, tq2w bool, q4 bool, half bool, s0 int, s1 int) bytes
     if s0 < 0
         return widen_part(d, t, wide, tq2w)
     if t.wide != ""
         return bytes.from_list(nv_part(d, t, s0, s1))
+    if half
+        return bytes.from_list(tq2h_part(d, t, s0, s1))
     if ["Q1_0", "Q2_0", "PQ2_0"].contains(t.dtype)
         return bytes.from_list(bits_q4_0(d, t, s0, s1))
     if t.dtype == "Q5_0"
