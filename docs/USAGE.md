@@ -447,7 +447,7 @@ Qwen 4 MoE's (`qwen4_moe`) and Qwen4-Exp's (`qwen4_exp`) files run as llama.cpp'
 does (`src/llm/mlx_q4.ail`, `src/llm/q4x.ail`), in either layout they come in: the checkpoint's
 own, as mlx-vlm writes it (norms stored less 1, the n-gram table in equal shards), and mlx-lm's
 (a table a head). The n-gram table stays in the mapped file, a row read at a time. The predictor
-(`mtp.*`) and the vision tower are not read; every weight must have 4 or 8 bits. Checked against
+(`mtp.*`) and the vision tower are not read; weights may have 2 to 6 or 8 bits (below). Checked against
 mlx-vlm 0.8.6 on tiny random models only: no published file fits the machine it was checked on.
 
 Gemma 4's files (`gemma4`, `gemma4_unified`, `gemma4_text`), with or without experts, run as
@@ -458,6 +458,13 @@ Mistral 3's files (`mistral3`, its vision tower not read, and `ministral3`) run 
 `mistral3` does (`src/llm/mlx_mistral3.ail`), with YaRN's rotation. Past the original context
 (16,384 tokens for Ministral 3) the model scales its queries by a temperature of the position,
 from MLX and GGUF files alike. Only the CPU does that, so `--gpu-ctx` may not pass it.
+
+MLX weights of 2, 3, 5 and 6 bits, in any model type and mixed freely in a file, are widened as the
+model loads (`src/llm/mlx_wide.ail`): 2 and 3 bits to 4, 5 and 6 to 8, every value kept. The widened
+file takes the disk and the memory of a 4- or 8-bit one. It is a temporary file, or one kept for later loads
+in the directory `AIL_LLM_WIDEN_CACHE` names, or in memory with `AIL_LLM_WIDEN_MEM=1` or where the
+disk has no room. 5- and 6-bit weights keep their lowest 1 or 2 bits apart from the other 4, so
+`--act 8` rounds them about as it does 8-bit ones.
 
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
 router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
@@ -1277,7 +1284,9 @@ are the same, and so are the prefix files. It needs single precision with no win
 Measured on cloud x86-64 it is level with the default (Qwen2.5 3B, 18,149 tokens, 4 threads).
 The half cache keeps a layer's keys head by head inside each block of 16 positions when the model has four or more
 key heads and runs on the CPU, so a head reads one run of memory instead of 16 short ones; `AIL_LLM_KV_HEAD=0` keeps
-them position by position. The numbers, the prefix files and the memory are the same.
+them position by position. Where a block's keys and values together fit AIL's heap better than apart (256 numbers a
+position, as in Qwen 2.5 1.5B and Gemma 3 1B), they share one piece of memory, whatever the number of key heads:
+16,960 bytes instead of 20,480. The numbers and the prefix files are the same.
 Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
@@ -1535,8 +1544,9 @@ to 4 GiB.
 `AIL_LLM_WIDEN_MEM=1` widens and copies in memory instead (a peak of about twice the widened
 file). IQ1_M runs in place under `--act 8` (0.5 GB; its kernel decodes as fast as the widened
 Q6_K). IQ3_S still widens there on fewer than 8 threads, since its prompts run about twice as fast
-as Q6_K; `AIL_LLM_WIDEN=0` keeps it in place (0.8 GB instead of 1.5, decode about 20% and prompts
-about half as fast on the cloud box). From 8 threads it stays in place: decode is bound by memory
+unpacked, into Q4_K super-blocks (144 bytes for 256 weights against the file's 110 and Q6_K's 210, the
+same output): an IQ3_M 1.5B peaks at 1.05 GB instead of 1.36. `AIL_LLM_IQ3S=q6_k` widens it to Q6_K as before;
+`AIL_LLM_WIDEN=0` keeps it in place (decode about 20% and prompts about half as fast as Q6_K on the cloud box). From 8 threads it stays in place: decode is bound by memory
 there and the widened copy is twice the bytes (Ryzen 9 5900X, 12 threads: 31.1 tok/s in place, 36.5 with AIL's
 AMD kernel without the gather, 28.7 widened; prompts 3-8% slower in place). `AIL_LLM_WIDEN=iq3s` widens it at any thread count.
 
@@ -2825,8 +2835,7 @@ shapes for testing where the real ones are not at hand.
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
 a reference's raw `f32` dumps. Attention (diffusion transformer and content encoder) runs
 AIL's `attend_f32`: single-precision keys and values in one pass, as fast as half precision.
-`SV_ATT=f16` runs the diffusion transformer's with half-precision keys and values (AIL's
-`attend_f16`; 30 steps 91 dB). Queries are turned straight into the order attention reads them
+Queries are turned straight into the order attention reads them
 in, keys straight into their blocks. `SV_PROF=1` times the vocoder's parts, the estimator's parts each step and the pitch tracker's
 levels;
 `seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
@@ -3423,6 +3432,7 @@ src/llm/quark.ail      Quark: value residuals, short convolutions beside the win
 src/llm/folded.ail     Hadamard-folded weights (`prism.hadamard.*`): the inputs' turn before each product
 src/llm/trellis.ail    the trellis formats of Gyro files (TQ2_T, TQK6 to TQP7), their codebook in `trellis_table.ail`
 src/llm/trellis_k.ail  their products for `--act 8`
+src/llm/snloop.ail     SenseNova Loop: Qwen 3.5's layers, some run twice, with residual streams (`sensenova_loop`)
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)
