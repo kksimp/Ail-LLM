@@ -3430,6 +3430,7 @@ gives the reference runner's picture.
 | `--seed N` | the noise's seed (0) |
 | `--size N` | a square picture N wide (1024); `--width W --height H` for others, multiples of 16 |
 | `--steps N` | sampler steps (4, the model's) |
+| `--text-tokens N` | pad the prompt to N tokens and no fewer than it needs, in steps of 32 (512, the reference's): less work a step, another picture |
 | `--gpu` | the whole model on the GPU (below) |
 | `--verbose` | each stage's time |
 | `--gpu` | every stage on the GPU; where no GPU can be opened, a line on standard error says so and the CPU does them |
