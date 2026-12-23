@@ -2200,6 +2200,9 @@ until the answer runs out. The cache is kept in blocks of 16 positions, and cach
 full blocks of the prefix they have in common, so a saved cache costs only the positions
 after the point where it differs. Greedy output is identical to a fresh run (`./run.sh trace`
 checks it).
+A hybrid model (gated delta nets) also keeps copies of its recurrent state with each cache, about 0.5 GB with a 4B
+model: beside the active cache these may take an eighth of the machine's memory, at least 1 GiB, and the newest is
+always kept.
 
 With `--http`, the engine works ahead between requests (`--ahead N`, 64 tokens by default,
 `--ahead 0` off). It keeps decoding the last greedy answer past its end, and it prefetches
