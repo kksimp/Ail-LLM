@@ -449,6 +449,15 @@ own, as mlx-vlm writes it (norms stored less 1, the n-gram table in equal shards
 (`mtp.*`) and the vision tower are not read; every weight must have 4 or 8 bits. Checked against
 mlx-vlm 0.8.6 on tiny random models only: no published file fits the machine it was checked on.
 
+Gemma 4's files (`gemma4`, `gemma4_unified`, `gemma4_text`), with or without experts, run as
+llama.cpp's `gemma4` does (`src/llm/mlx_gemma4.ail`); their vision and audio parts are not read.
+The table of per-layer embeddings (E2B, E4B) stays in the mapped file, a row read at a time.
+
+Mistral 3's files (`mistral3`, its vision tower not read, and `ministral3`) run as llama.cpp's
+`mistral3` does (`src/llm/mlx_mistral3.ail`), with YaRN's rotation. Past the original context
+(16,384 tokens for Ministral 3) the model scales its queries by a temperature of the position,
+from MLX and GGUF files alike. Only the CPU does that, so `--gpu-ctx` may not pass it.
+
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
 router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
 (`src/llm/wide8.ail`): a byte is a low and a high half, so the matrix is a 4-bit one of twice
@@ -1211,7 +1220,8 @@ runs its MLP as one region too (`AIL_LLM_G4_STEP=0` keeps the separate stages), 
 8-bit mode its two small matrices a layer are read as bf16, the same numbers in half the
 bytes (`AIL_LLM_G4_BF16=0` keeps the file's f32). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
-tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_REC_PASS=N` sets the
+tokens, in blocks, or passes for runs of up to N tokens). Two or three tokens of Q8_0, Q4_0,
+IQ4_NL and IQ4_XS (two of Q5_0) go one at a time (`AIL_LLM_FEW=N`, 0 for one call; timing only). `AIL_LLM_REC_PASS=N` sets the
 long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
 off). A dense model whose prompts do not go in blocks (q/k norms, post norms, GELU,
 windows, LayerNorm, biases: Qwen3, Gemma 2 and 3, OLMo 2, Granite, EXAONE 4, Phi, StableLM,
