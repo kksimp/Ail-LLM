@@ -6,6 +6,7 @@
 ## `src/sampling.h`; `ail-llm ace-lm` takes its command line and writes the
 ## same `request0.json`, and its progress lines are the same.
 
+use std.gpu
 use std.env
 use std.fs
 use std.time
@@ -834,6 +835,9 @@ pub struct AceLm
     pos List[int]
     ## The time in the model (feeds and steps).
     model_ns int
+    ## The next step, encoded while the one before it ran (`G3Dev.ahead`), and the rows of the head it makes.
+    nxt gpu.Prepared? = none
+    nxt_rows List[int] = []
 
 ## The model with caches for `streams` streams of `maxn` positions (on the
 ## GPU: `close` gives them back).
@@ -843,8 +847,18 @@ pub fn ace_lm(m Model, g G3Dev?, streams int, maxn int) AceLm ! Fail
     AceLm(m: m, cs: [], g: none, pos: [], model_ns: 0)
 
 fn AceLm.close(self)
+    self.finish()
     if d := self.g
         d.drop_kv()
+
+## Ends the step encoded ahead.
+fn AceLm.finish(self)
+    if d := self.g
+        # The step encoded ahead holds the caches: it runs once more, its numbers unread.
+        if p := self.nxt
+            d.start(p)
+            d.wait(p) else err
+                io.eprint("[Ace-LM] {err.msg}")
 
 ## Opens stream `len(pos)` and feeds it `toks` (rows `r0 .. r0 + n` of the
 ## last token's logits).
@@ -872,7 +886,21 @@ fn AceLm.steps(mut self, tok int, r0 int, n int) List[List[float]] ! Fail
 fn AceLm.steps_in(mut self, tok int, r0 int, n int) List[List[float]] ! Fail
     ns := self.pos.len()
     if g := self.g
-        r := g.run(self.m, [tok for _i in 0..ns], [i for i in 0..ns], self.pos, true, r0, n)?
+        toks := [tok for _i in 0..ns]
+        st := [i for i in 0..ns]
+        mut r := List[List[float]]()
+        if g.ahead
+            g.put(self.m, toks, st, self.pos)?
+            key := [r0, n]
+            cur := if self.nxt_rows == key then self.nxt else none
+            p := cur else g.encode(ns, r0, n)?
+            g.start(p)
+            self.nxt = g.encode(ns, r0, n)?
+            self.nxt_rows = key
+            g.wait(p)?
+            r = g.take(ns, n)
+        else
+            r = g.run(self.m, toks, st, self.pos, true, r0, n)?
         for i in 0..ns
             self.pos[i] += 1
         return r
@@ -1195,21 +1223,20 @@ fn ace_bench(m Model, g G3Dev, n int) ! Fail
     io.eprint("[Ace-LM] bench: prompt of 256 tokens {dp:.1} ms ({256000.0 / dp:.1} tok/s), passes of {gk.pt}")
     r0 := ACE_IM_END
     rows := ACE_CODE_BASE + ACE_CODE_COUNT - r0
-    for p0 in [0, far]
-        _w := gk.run(m, [ACE_CODE_BASE, ACE_CODE_BASE], [0, 1], [p0, p0], true, r0, rows)?
-        t0 := time.mono_ns()
-        for i in 1..n
-            _r := gk.run(
-                m,
-                [ACE_CODE_BASE + i, ACE_CODE_BASE + i],
-                [0, 1],
-                [p0 + i, p0 + i],
-                true,
-                r0,
-                rows,
-            )?
-        dt := (time.mono_ns() - t0).to_float() / 1000000.0 / (n - 1).max(1).to_float()
-        io.eprint("[Ace-LM] bench: {n - 1} steps of two streams from position {p0}, {dt:.2} ms a step ({1000.0 / dt:.1} steps/s), products {env.get("AIL_LLM_G3_GEMV") else "row"}, Q6_K {if g.q6b then "b" else "item"}")
+    # Two streams and the code rows (phase 2), then one stream and the whole head (phase 1).
+    for sn in [2, 1]
+        a := if sn == 2 then r0 else 0
+        k := if sn == 2 then rows else m.cfg.vocab
+        mut lm := AceLm(m: m, cs: [], g: gk, pos: [], model_ns: 0)
+        for p0 in [0, far]
+            lm.pos = [p0 for _s in 0..sn]
+            _w := lm.steps(ACE_CODE_BASE, a, k)?
+            t0 := time.mono_ns()
+            for i in 1..n
+                _r := lm.steps(ACE_CODE_BASE + i, a, k)?
+            dt := (time.mono_ns() - t0).to_float() / 1000000.0 / (n - 1).max(1).to_float()
+            io.eprint("[Ace-LM] bench: {n - 1} steps of {sn} streams from position {p0}, {dt:.2} ms a step ({1000.0 / dt:.1} steps/s)")
+        lm.finish()
     # The host's part of a phase-2 step: guidance mix and sampling over the end and code rows.
     ls := gk.run(m, [ACE_CODE_BASE, ACE_CODE_BASE], [0, 1], [far + n, far + n], true, r0, rows)?
     mut rng := Mt.seeded(42)

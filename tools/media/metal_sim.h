@@ -1,5 +1,5 @@
 // The parts of Metal that ail-llm's SIMD-group kernels use, as C++, for the simulators that check them without a GPU
-// (demucs_gpu_sim.cpp, q35_gpu_sim.cpp): the threads of a threadgroup, the barriers and Apple's fragment layout are those
+// (demucs_gpu_sim.cpp, q35_gpu_sim.cpp, avae_gpu_sim.cpp): the threads of a threadgroup, the barriers and Apple's fragment layout are those
 // of AIL's tools/gpu/test_flashmx.cpp. Before it, `THREADS` may set the most threads a threadgroup has (128).
 #pragma once
 #include <algorithm>
@@ -37,6 +37,8 @@ struct alignas(16) uint4 {
     uint x, y, z, w;
     uint4() {}
     explicit uint4(uint a) : x(a), y(a), z(a), w(a) {}
+    template <class V> explicit uint4(V o) : x(o[0]), y(o[1]), z(o[2]), w(o[3]) {}
+    uint4 operator<<(uint s) const { uint4 r; r.x = x << s; r.y = y << s; r.z = z << s; r.w = w << s; return r; }
 };
 template <class T> struct alignas(4 * sizeof(T)) V4 {
     T v[4];
@@ -44,9 +46,14 @@ template <class T> struct alignas(4 * sizeof(T)) V4 {
     explicit V4(T a) { for (T &e : v) e = a; }
     template <class U> explicit V4(const V4<U> &o) { for (int i = 0; i < 4; i++) v[i] = T(o.v[i]); }
     T &operator[](int i) { return v[i]; }
+    V4 operator+(V4 o) const { V4 r; for (int i = 0; i < 4; i++) r.v[i] = v[i] + o.v[i]; return r; }
+    V4 operator*(V4 o) const { V4 r; for (int i = 0; i < 4; i++) r.v[i] = v[i] * o.v[i]; return r; }
 };
 typedef V4<float> float4;
 typedef V4<half> half4;
+typedef V4<ushort> ushort4;
+using std::sin;
+static inline float4 sin(float4 a) { for (float &e : a.v) e = std::sin(e); return a; }
 struct ulong2 {
     ulong x, y;
     ulong2(ulong a, ulong b) : x(a), y(b) {}
@@ -54,15 +61,19 @@ struct ulong2 {
 using std::exp2;
 using std::exp;
 using std::fabs;
+#ifndef THREADS
+#define THREADS 128
+#endif
+#define SGS (THREADS / 32 > 8 ? THREADS / 32 : 8)
 namespace mem_flags { enum { mem_none, mem_threadgroup }; }
 
 // The threads of a threadgroup are fibers on one OS thread (ucontext), switched round-robin at each barrier: a barrier holds a
 // fiber until all of its group have arrived. A pass of the fibers with no barrier opened and none finished is a deadlock.
 struct Bar { int size = 0, count = 0, gen = 0; };
-static Bar tgbar, sgbar[8];
-static ucontext_t sched_ctx, fib_ctx[256];
+static Bar tgbar, sgbar[SGS];
+static ucontext_t sched_ctx, fib_ctx[THREADS > 256 ? THREADS : 256];
 static int cur_fiber, progress;
-static float xa[8][64], xb[8][64], xc[8][64], xs[8][32];
+static float xa[SGS][64], xb[SGS][64], xc[SGS][64], xs[SGS][32];
 static int my_sg, my_lane;
 static void wait(Bar &b) {
     int g = b.gen;
@@ -136,9 +147,6 @@ template <class A, class B, class C> static void simdgroup_multiply_accumulate(S
     d.e.x = r[0];
     d.e.y = r[1];
 }
-#ifndef THREADS
-#define THREADS 128
-#endif
 static std::function<void(uint, uint)> body;
 static bool done[THREADS];
 
@@ -149,7 +157,7 @@ static bool dispatch(int groups) {
         static int group;
         group = g;
         tgbar = Bar{THREADS};
-        for (int s = 0; s < 4; s++) sgbar[s] = Bar{32};
+        for (int s = 0; s < THREADS / 32; s++) sgbar[s] = Bar{32};
         for (int tid = 0; tid < THREADS; tid++) {
             done[tid] = false;
             getcontext(&fib_ctx[tid]);

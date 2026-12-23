@@ -19,9 +19,7 @@ def checks(acc):
     def have(*names):
         return all(os.path.exists(os.path.join(ace_models, n)) for n in names)
 
-    def logmel(x, sr):
-        import librosa
-        return np.log(librosa.feature.melspectrogram(y=x.mean(1).astype(np.float32), sr=sr, n_fft=2048, hop_length=1024, n_mels=80) + 1e-4)
+    logmel = acc.logmel
 
     def ace(tool, name, req, extra, out, own=lambda d: []):
         """The request through ail-llm and acestep.cpp: (ours, reference's output path or None when it failed)."""
@@ -31,6 +29,8 @@ def checks(acc):
         p = os.path.join(d, "request.json")
         json.dump(req, open(p, "w"), indent=1)
         r = acc.run([tool, "--models", ace_models, "--request", p] + extra + own(d))
+        if A.no_ref:
+            return r, os.path.join(d, out), None
         rd = os.path.join(REF, name)
         if not os.path.exists(rd):
             os.makedirs(rd)
@@ -73,6 +73,8 @@ def checks(acc):
         r, g, w = ace("ace-lm", name, req, ["--device", "MTL0", "--max-seq", "4096"], "request0.json", dump)
         if r.rc != 0 or not os.path.exists(g):
             return acc.report(f"ace-lm {label}", w is None and not acc.crashed(r), f"exit {r.rc}, reference {'wrote a plan' if w else 'wrote none'}: {acc.tail(r)}", r.secs, r.mb)
+        if A.no_ref:
+            return
         p, q = json.load(open(g)), json.load(open(w)) if w else {}
         n = lambda j: [int(c) for c in str(j.get("audio_codes", "")).split(",") if c.strip()]
         a, b = n(p), n(q)
@@ -107,6 +109,8 @@ def checks(acc):
             lm("nothing set but the words", "lm-bare", {**DRAFT, "caption": SONG["caption"], "lyrics": SONG["lyrics"], "duration": 10, "bpm": 0, "keyscale": "", "timesignature": "", "seed": 1, "lm_seed": 7})
             lm("words with accents and emoji", "lm-utf8", {**SONG, **DRAFT, "lyrics": "[Verse 1]\nCorazón, señor 🎵 “hey” — déjà vu\n", "vocal_language": "es", "lm_seed": 7})
             return lm("one second", "lm-1s", {**SONG, **DRAFT, "duration": 1, "lm_seed": 7})
+        if A.quick:
+            return lm("Draft, 5 s", "lm-quick", {**SONG, **DRAFT, "duration": 5, "lm_seed": 7})
         lm("Draft", "lm-draft", {**SONG, **DRAFT, "lm_seed": 7})
         if have(FINAL["lm_model"]):
             lm("Final", "lm-final", {**SONG, **FINAL, "lm_seed": 7})
@@ -114,6 +118,8 @@ def checks(acc):
     def ace_synth():
         base = plan("draft") or {**SONG, **DRAFT}
         song = os.path.join(REF, "synth-draft", "request0.wav")
+        if A.no_ref:      # the CPU's own song
+            song = os.path.join(acc.STAMPED, "cpu", "ace-synth", "synth-draft", "request0.wav")
         cover = {**SONG, "task_type": "cover-nofsq", "lyrics": "", "audio_cover_strength": 1.0, "cover_noise_strength": 0.5}
         cut = lambda x, sr, a, b: x[int(a * sr):int(b * sr)]
         if A.long:
@@ -129,6 +135,8 @@ def checks(acc):
             synth("one second", "synth-1s", {**SONG, **DRAFT, "duration": 1}, least=0.9)
             synth("no caption", "synth-nocap", {**SONG, **DRAFT, "duration": 3, "caption": ""}, least=0.9)
             return
+        if A.quick:
+            return synth("Draft, 5 s", "synth-quick", {**(plan("quick") or {**SONG, "duration": 5}), **DRAFT})
         synth("Draft song", "synth-draft", base)
         if not os.path.exists(song):
             return
@@ -143,7 +151,9 @@ def checks(acc):
                                               "repainting_start": 2.0, "repainting_end": 8.0, "seed": 3}, ["--src-audio", song], 0.9, [(0, 1.9), (8.1, 10)], song)
 
     CK = os.path.join(M, "seedvc")
-    vc_weights = os.path.join(OUT, "voice.ail.safetensors")
+    vc_weights = os.path.join(acc.W, "out", "voice.ail.safetensors")
+    if os.path.exists(os.path.join(M, "voice.ail.safetensors")):      # made before (accept-mac.sh links it)
+        vc_weights = os.path.join(M, "voice.ail.safetensors")
 
     def voices():
         """A singer (44.1 kHz mono, 8 s) and the voice to take (a reader, 10 s)."""
@@ -152,7 +162,7 @@ def checks(acc):
         return acc.write("singer.wav", v[12 * sr:20 * sr].mean(1), sr), acc.write("voice.wav", s[30 * sr:40 * sr].mean(1), sr)
 
     def weights():
-        if os.path.exists(vc_weights) and not A.edge and not A.long:
+        if os.path.exists(vc_weights) and not (A.edge or A.long or A.gpu or A.quick) and vc_weights.startswith(acc.OUT):
             os.remove(vc_weights)
         if not os.path.exists(vc_weights):
             r = acc.run(["seedvc", "weights", vc_weights, "--dit", os.path.join(CK, "DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema_v2.pth"), "--speaker", os.path.join(CK, "campplus_cn_common.bin"),
@@ -177,6 +187,8 @@ def checks(acc):
         names = [sorted(os.listdir(c[1])) if os.path.isdir(c[1]) else [] for c in chunks]
         if r.rc != 0 or done != list(range(1, len(srcs) + 1)) or not all(names):
             return acc.report(f"seedvc run {label}", not want and r.rc != 0 and not acc.crashed(r), f"exit {r.rc}, chunk events {done}, files {names}: {acc.tail(r)}", r.secs, r.mb)
+        if A.no_ref:
+            want = False
         note, ok = "", True
         for (src, out), n in zip(chunks, names):
             x, sr = acc.read(os.path.join(out, n[0]))
@@ -225,9 +237,30 @@ def checks(acc):
             convert("a 50 ms voice", "voice50", odd["50 ms"], [s], steps=2, want=False)
             convert("48 kHz stereo", "sr48", v, [acc.write("take.wav", acc.base(), 48000)], steps=2, want=False)
             return sim("odd clips", v, [odd[k] for k in ("mono", "quiet", "stereo")] + [acc.write("take.wav", acc.base(), 48000)], "odd")
+        if A.quick:
+            x, sr = acc.read(s)
+            return convert("3 s of singing", "quick", v, [acc.write("singer3.wav", x[:3 * sr], sr)], steps=4)
         sim("three clips", v, [s, v, acc.write("take.wav", acc.base(), 48000)], "main")
         convert("8 s of singing", "singer", v, [s])
         convert("two chunks, up 12", "two", v, [s, v], steps=4, want=False, shift=12)
+
+    def kept(asks, rows):
+        """The loaded assistant, `serve`: the same answers as the app reads them, a line a piece over standard input, and
+        streamed over HTTP ("stream": true) against the whole answer."""
+        model = os.path.join(M, "q35")
+        here = f" [{acc.PASS.mode}]" if acc.PASS else ""
+        lines = [json.dumps({"id": i, "messages": a["messages"], "think": False, "max_tokens": a["n"], "temperature": 0, **({"prefill": a["prefill"]} if a.get("prefill") else {})}) for i, a in enumerate(asks)]
+        r = acc.run(["serve", model], stdin="".join(l + "\n" for l in lines))
+        ev = [json.loads(l) for l in r.out.splitlines() if l.startswith("{")]
+        for i, w in enumerate(rows):
+            pieces = "".join(e["token"] for e in ev if e.get("id") == i and "token" in e)
+            text = next((e.get("text", "") for e in ev if e.get("id") == i and e.get("done")), None)
+            if A.no_ref:
+                w = {"text": text or "?"}
+            ok = r.rc == 0 and text is not None and w is not None and text.rstrip("\n") == w["text"].rstrip("\n") and pieces.startswith(text.rstrip("\n"))
+            acc.report(f"serve answer {i + 1}{here}", ok, f"{(text or '')[:80]!r}, {sum(e.get('id') == i and 'token' in e for e in ev)} pieces" + ("" if ok else f", pieces {pieces[:120]!r}, mlx-lm's {w and w['text'][:120]!r} {acc.tail(r)}"), r.secs, r.mb)
+        got = acc.serve_http(["serve", model, "--http", "127.0.0.1:0"], [{"prompt": p, "max_tokens": n, "temperature": 0} for p, n in (("The night city", 12), ("Count: 1, 2, 3, 4,", 16))])
+        acc.report("serve --http, streamed" + here, *got)
 
     def chat():
         model = os.path.join(M, "q35")
@@ -251,11 +284,16 @@ def checks(acc):
                 r = ask({"messages": m, "n": 12})
                 acc.report(f"chat {n}", not acc.crashed(r) and (r.rc == 0) == bool(m), f"exit {r.rc}, {r.out.strip()[:80]!r} {acc.tail(r) if r.rc else ''}", r.secs, r.mb)
             return
+        if A.quick:
+            asks = asks[:1]
         rows = [json.loads(l) for l in open(want)] if want else [None] * len(asks)
         for i, (a, w) in enumerate(zip(asks, rows)):
             r = ask(a)
             same = w is not None and r.rc == 0 and r.out.rstrip("\n") == w["text"].rstrip("\n")
             acc.report(f"chat greedy {i + 1}", same, f"{r.out.strip()[:120]!r}, {'the same as' if same else 'not'} mlx-lm's" + ("" if same or w is None else f" {w['text'].strip()[:200]!r} {acc.tail(r)}"), r.secs, r.mb)
+        kept(asks, rows[:len(asks)])
+        if A.quick:
+            return
         for n, flags in {"varied": "--temp 0.7 --top-p 0.8 --top-k 20 --min-p 0 --repeat-penalty 1 --presence-penalty 1.2 --sample-order mlx",
                          "lyrics": "--temp 0.7 --top-p 0.9 --top-k 0 --min-p 0 --repeat-penalty 1 --presence-penalty 0 --sample-order mlx"}.items():
             r = ask(asks[2], flags.split())
@@ -281,15 +319,18 @@ def checks(acc):
                 ok = not acc.crashed(r) and (r.rc == 0) == (size is not None) and (size == (w, h) or w % 16 != 0)
                 acc.report(f"flux {n}", ok, f"exit {r.rc}, picture {size} {acc.tail(r) if r.rc else ''}", r.secs, r.mb)
             return
-        r = paint("a red fox sitting in snow, album cover", 256, 256, out)
+        size = 128 if A.quick else 256
+        r = paint("a red fox sitting in snow, album cover", size, size, out)
         if r.rc != 0:
-            return acc.report("flux 256 x 256", False, f"exit {r.rc}: {acc.tail(r)}", r.secs, r.mb)
-        w = acc.ref("flux", "flux.npy", model)
+            return acc.report(f"flux {size} x {size}", False, f"exit {r.rc}: {acc.tail(r)}", r.secs, r.mb)
+        w = acc.ref("flux", "flux-128.npy" if A.quick else "flux.npy", model, str(size))
+        if A.no_ref:
+            return
         if w is None:
-            return acc.report("flux 256 x 256", False, "the reference failed: " + open(os.path.join(REF, "flux.npy.failed")).read()[-300:])
+            return acc.report(f"flux {size} x {size}", False, "the reference failed: " + open(os.path.join(REF, ("flux-128.npy" if A.quick else "flux.npy") + ".failed")).read()[-300:])
         w = np.load(w).transpose(1, 2, 0).astype(np.float64)
         w = ((w / 2 + 0.5 if w.min() < -0.1 else w).clip(0, 1) * 255).round()
         psnr = 10 * np.log10(255 ** 2 / ((look(out) - w) ** 2).mean())
-        acc.report("flux 256 x 256", psnr > 28, f"{psnr:.1f} dB PSNR from PyTorch in single precision (8 bits a colour)", r.secs, r.mb)
+        acc.report(f"flux {size} x {size}", psnr > 28, f"{psnr:.1f} dB PSNR from PyTorch in single precision (8 bits a colour)", r.secs, r.mb)
 
     return {"ace-lm": ace_lm, "ace-synth": ace_synth, "seedvc": seedvc, "chat": chat, "flux": flux}

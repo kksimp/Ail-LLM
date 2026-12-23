@@ -49,16 +49,6 @@ pub fn sv_models_fit(file str) SvModels ! Fail
             return Fail(msg: "{file}: no {p}; convert the checkpoints with tools/media/seedvc_convert.py")
     SvModels(wt: wt, dit: sv_dit_bare(wt), voc: sv_no_voc(), content: sv_content_model(wt), spk: sv_spk(wt), pitch: sv_pitch(wt), gpu: List[SvVocGpu](), dev: List[SvDev]())
 
-## Pitch of the reference and the source (`r16`, `s16`), with the loaded tracker or, in lean models, one packed here
-## and dropped on return.
-fn SvModels.f0s(self, r16 List[float], s16 List[float]) (List[float], List[float])
-    p := if pitch.packed() then pitch else sv_pitch(wt)
-    pm_r := sv_pitch_mel(r16)
-    f0_ori := sv_decode_f0(p.salience(pm_r, pm_r.len() / 128), pm_r.len() / 128, 0.03)
-    pm_s := sv_pitch_mel(s16)
-    f0_alt := sv_decode_f0(p.salience(pm_s, pm_s.len() / 128), pm_s.len() / 128, 0.03)
-    (f0_ori, f0_alt)
-
 ## Settings of one conversion.
 pub struct SvOpts
     pub steps int
@@ -202,41 +192,93 @@ fn sv_median(xs List[float]) float
     s := xs.sorted()
     s[(s.len() - 1) / 2]
 
-## Converts `src` (44.1 kHz) to the voice of `ref0` (44.1 kHz). `log` gets each stage's time in ms.
-pub fn SvModels.convert(mut self, src List[float], ref0 List[float], o SvOpts, mut log Map[str, int]) List[float] ! Fail
+## What the diffusion takes of the reference: its mels (`nf` frames), its conditions and its speaker vector.
+pub struct SvVoice
+    mel List[float]
+    nf int
+    cond List[float]
+    style List[float]
+
+## What the diffusion takes of a source clip: its conditions, `nf` frames.
+pub struct SvTake
+    cond List[float]
+    nf int
+
+## Everything before the diffusion, for each of the clips `srcs` and the reference `ref0` (44.1 kHz): a network goes over
+## them all before the next one is loaded, and the reference is read once. `log` gets each stage's time in ms.
+pub fn SvModels.fronts(self, srcs List[List[float]], ref0 List[float], shift int, mut log Map[str, int]) (SvVoice, List[SvTake])
     refa := ref0[0..ref0.len().min(SV_SR * 25)]
     mut t0 := time.mono_ns()
-    s16 := sv_resample(src, SV_SR, 16000)
-    r16 := sv_resample(refa, SV_SR, 16000)
+    # The clips, then the reference.
+    mut all := srcs
+    all.push(refa)
+    a16 := all.map(|a| sv_resample(a, SV_SR, 16000))
+    n := srcs.len()
     log["resample"] = time.since_ms(t0)
     t0 = time.mono_ns()
-    mut ws := sv_windows(s16)
-    ws.push(r16)
+    mut ws := List[List[float]]()
+    mut at := [0]
+    for i in 0..n
+        ws.extend(sv_windows(a16[i]))
+        at.push(ws.len())
+    ws.push(a16[n])
+    # With the encoder on the GPU the processor makes the mels and the speaker vector meanwhile.
+    side := TaskGroup[SvSide]()
+    if not dev.is_empty()
+        side.add(spawn sv_side(spk, all, a16))
     fs := sv_contents_on(dev, content, ws)
-    s_alt := sv_unwindow(fs[0..fs.len() - 1], content.hid)
-    s_ori := fs[fs.len() - 1]
     log["content"] = time.since_ms(t0)
     t0 = time.mono_ns()
-    mel := sv_voc_mel(src)
-    mel2 := sv_voc_mel(refa)
-    nf := mel.len() / SV_MELS
-    nf2 := mel2.len() / SV_MELS
-    log["mel"] = time.since_ms(t0)
+    made := side.wait_all() else List[SvSide]()
+    sd := if made.is_empty() then sv_side(spk, all, a16) else made[0]
+    log["mels, speaker"] = time.since_ms(t0)
     t0 = time.mono_ns()
-    fb := sv_fbank(r16, 80)
-    style := spk.embed(fb, fb.len() / 80)
-    log["speaker"] = time.since_ms(t0)
-    t0 = time.mono_ns()
-    f0_ori, f0_alt := self.f0s(r16, s16)
+    sals := sv_saliences_on(dev, pitch, wt, sd.pmels)
+    # A source's pitch, rounded through single precision as the reference's log and exp, shifted when asked.
+    k := 2.0.pow(shift.to_float() / 12.0)
+    mut f0 := List[List[float]]()
+    for i in 0..n + 1
+        f := sv_decode_f0(sals[i], sd.pmels[i].len() / 128, 0.03)
+        if i == n
+            f0.push(f)
+        else
+            f0.push([if h > 1.0 and shift != 0 then sv_r(sv_r(sv_r(h + 0.00001).ln().exp()) * k) else sv_r(sv_r(h + 0.00001).ln().exp()) for h in f])
     log["pitch"] = time.since_ms(t0)
-    # The source's pitch, rounded through single precision as the reference's log and exp, shifted when asked.
-    k := 2.0.pow(o.shift.to_float() / 12.0)
-    f0s := [if f > 1.0 and o.shift != 0 then sv_r(sv_r(sv_r(f + 0.00001).ln().exp()) * k) else sv_r(sv_r(f + 0.00001).ln().exp()) for f in f0_alt]
     t0 = time.mono_ns()
     hid := dit.hid
-    cond := dit.regulate(s_alt, s_alt.len() / hid, nf, f0s)
-    pcond := dit.regulate(s_ori, s_ori.len() / hid, nf2, f0_ori)
+    mut clips := List[SvClip]()
+    for i in 0..n + 1
+        c := if i == n then fs[at[n]] else sv_unwindow(fs[at[i]..at[i + 1]], content.hid)
+        clips.push(SvClip(s: c, ns: c.len() / hid, nf: sd.mels[i].len() / SV_MELS, f0: f0[i]))
+    rs := sv_regulate_on(dev, dit, clips)
     log["regulator"] = time.since_ms(t0)
+    (
+        SvVoice(mel: sd.mels[n], nf: clips[n].nf, cond: rs[n], style: sd.style),
+        [SvTake(cond: rs[i], nf: clips[i].nf) for i in 0..n],
+    )
+
+## What the networks take of the clips beside their content features: each one's mels for the diffusion and for the
+## pitch tracker, and the speaker vector of the last, the reference.
+struct SvSide
+    mels List[List[float]]
+    pmels List[List[float]]
+    style List[float]
+
+## `all` the clips at 44.1 kHz, `a16` at 16 kHz.
+fn sv_side(spk SvSpk, all List[List[float]], a16 List[List[float]]) SvSide
+    fb := sv_fbank(a16[a16.len() - 1], 80)
+    SvSide(mels: all.map(|a| sv_voc_mel(a)), pmels: a16.map(|a| sv_pitch_mel(a)), style: spk.embed(fb, fb.len() / 80))
+
+## Converts `src` (44.1 kHz) to the voice of `ref0` (44.1 kHz). `log` gets each stage's time in ms.
+pub fn SvModels.convert(mut self, src List[float], ref0 List[float], o SvOpts, mut log Map[str, int]) List[float] ! Fail
+    v, ts := self.fronts([src], ref0, o.shift, mut log)
+    self.sing(v, ts[0], o, mut log)
+
+## The clip `t` in the voice `v`: the diffusion window by window, and the vocoder. Adds their times to `log`.
+pub fn SvModels.sing(mut self, v SvVoice, t SvTake, o SvOpts, mut log Map[str, int]) List[float] ! Fail
+    hid := dit.hid
+    nf := t.nf
+    nf2 := v.nf
     # Windows of at most 30 s of frames, the prompt included.
     maxw := SV_SR / SV_HOP * 30 - nf2
     ov := 16
@@ -249,14 +291,14 @@ pub fn SvModels.convert(mut self, src List[float], ref0 List[float], o SvOpts, m
     while done < nf
         n := maxw.min(nf - done)
         last := done + maxw >= nf
-        mut c := pcond
-        c.extend(cond[done * hid..(done + n) * hid])
+        mut c := v.cond
+        c.extend(t.cond[done * hid..(done + n) * hid])
         nt := nf2 + n
         z := sv_normal(nt * SV_MELS, o.seed + win)
-        mut prompt := mel2
+        mut prompt := v.mel
         prompt.extend([0.0 for _i in 0..n * SV_MELS])
         t1 := time.mono_ns()
-        x := self.diffuse(z, prompt, nf2, c, style, o, nt)?
+        x := self.diffuse(z, prompt, nf2, c, v.style, o, nt)?
         tc += time.since_ms(t1)
         t2 := time.mono_ns()
         wave := self.vocode(x[nf2 * SV_MELS..], n, o)
@@ -276,8 +318,8 @@ pub fn SvModels.convert(mut self, src List[float], ref0 List[float], o SvOpts, m
             prev = wave[wave.len() - ow..]
         done += n - ov
         win += 1
-    log["diffusion"] = tc
-    log["vocoder"] = tv
+    log["diffusion"] = (log.get("diffusion") else 0) + tc
+    log["vocoder"] = (log.get("vocoder") else 0) + tv
     out
 
 ## The reference's cross-fade: the first `ov` samples of `b` fade in (cos^2) as the last of `a` fade out.
@@ -305,9 +347,20 @@ fn SvModels.diffuse(mut self, z List[float], prompt List[float], np int, cond Li
 pub fn SvModels.vocode(self, mel List[float], nf int, o SvOpts) List[float]
     if gpu.is_empty()
         return sv_vocode(voc, mel, nf, o)
-    sv_vocode_gpu(gpu[0], mel, nf, o) else err
+    sv_vocode_gpu(gpu[0], mel, nf, sv_gpu_piece(o)) else err
         io.eprint("seedvc: {err.msg}; this window's vocoder runs on the CPU")
         return sv_vocode(sv_voc(wt), mel, nf, o)
+
+## `o` with the GPU's pieces: `SV_GPU_PIECE` frames (default 384) where `o` asks for shorter ones. A piece's context is
+## worked out twice, a fifth of the time at the engine's 96 frames, and its ends differ from the whole window's samples,
+## so longer pieces are both faster and nearer to the network's own output.
+fn sv_gpu_piece(o SvOpts) SvOpts
+    n := (env.get("SV_GPU_PIECE") else "384").to_int() else 384
+    if o.piece == 0 or n <= o.piece
+        return o
+    mut q := o
+    q.piece = n
+    q
 
 ## `SvModels.vocode` with the vocoder `voc`.
 pub fn sv_vocode(voc SvVoc, mel List[float], nf int, o SvOpts) List[float]
