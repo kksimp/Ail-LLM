@@ -469,10 +469,14 @@ Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run 
 `muse-glimmer` does (`src/llm/mlx_glimmer.ail`, `src/llm/glimmer.ail`).
 
 Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`) and LFM2's (`lfm2`,
-its mixture `lfm2_moe`, and the text of `lfm2_vl`) are described in `src/llm/mlx_small.ail`. Phi's
-long-context files rotate by their short factors at every position: Hugging Face and llama.cpp do so up to the
-original context (4,096 tokens) and take the long ones past it, mlx-lm takes the long ones
-always, so its text may differ.
+its mixture `lfm2_moe`, and the text of `lfm2_vl`) are described in `src/llm/mlx_small.ail`.
+Files with LongRoPE (Phi 3's, 3.5's and 4's long-context ones, GGUF and MLX; `src/llm/longrope.ail`) have two sets
+of rotation factors. A text of up to the original context (4,096 tokens) takes the short ones, a longer one the long
+ones at every position, as in Hugging Face. When a chat or an output grows past that length its text is read
+again once, so the next token waits for that; its numbers are then those of the whole text read at once, also for
+`serve`'s kept prompts. llama.cpp chooses by the size of its context instead (`-c`): it gives the same numbers with
+a context of 4,096 for short texts and a larger one for long texts. mlx-lm always takes the long ones, so its short texts
+may differ. `--gpu-token` holds at most the original context for these files; past it the CPU goes on.
 
 GLM 4.7 Flash's files (`glm4_moe_lite`) and DeepSeek 2's and 3's (`deepseek_v2`, `deepseek_v3`) run as
 llama.cpp's `deepseek2` does, with the heads' matrices stacked (`embed_q`, `unembed_out`) or in one
@@ -486,6 +490,11 @@ Nemotron-H's files (`nemotron_h`, dense and its mixtures) and Granite 4.0's (`gr
 described in `src/llm/mlx_ssm.ail`. mlx-lm limits the step of Granite's Mamba layers to at least 0.001
 where the configuration gives no limit; Hugging Face, llama.cpp and this program do not, so its text
 may differ.
+
+MiniMax M3's files (`minimax_m3_vl`, the text part) run as llama.cpp's `minimax-m3` does
+(`src/llm/mlx_mm3.ail`, `src/llm/mm3.ail`), its sparse attention among it. The vision tower and the
+projectors are not read. Join the published files' parts with `ail-llm join` first. Checked against
+mlx-lm 0.32.2 on tiny random models, and the published files' layouts; no published file has been run.
 
 Inkling 2's files (`inkling2`, `inkling2_loop`) run as llama.cpp's graphs of the same names do
 (`src/llm/mlx_inkling.ail`, `src/llm/inkling.ail`), from a directory of one file or several (no
@@ -511,6 +520,17 @@ file takes the disk and the memory of a 4- or 8-bit one. It is a temporary file,
 in the directory `AIL_LLM_WIDEN_CACHE` names, or in memory with `AIL_LLM_WIDEN_MEM=1` or where the
 disk has no room. 5- and 6-bit weights keep their lowest 1 or 2 bits apart from the other 4, so
 `--act 8` rounds them about as it does 8-bit ones.
+Leave `--act 8` off for 2-bit weights (it is off unless given, in `serve` and the chat window too): their
+scales are large, so rounding the inputs shows; on a 2-bit file it changed the first token of 3 of 4 prompts.
+
+MLX's small floats (`quantization.mode` `mxfp4`, `mxfp8` or `nvfp4`) run in every model type whose
+4-bit files do, but for Qwen 4 (`src/llm/mlx_fp.ail`). The weights are written once more as the model
+loads, where the widened files above go and kept in the same way, every value the same: MXFP4 as
+GGUF's MXFP4 (1.0 times the file), NVFP4 as Q6_K (1.46 times) and MXFP8 as BF16 (1.94 times). Q6_K
+takes rows of whole blocks of 256; an NVFP4 matrix whose rows are not (Nemotron's 2,688) becomes BF16
+too, 3.5 times the file. Experts have to be stacked, as mlx-lm writes them. A file may also hold
+matrices of the usual kind, of 2 to 6 or 8 bits, widened as above; beside Q6_K their bf16 scales and
+biases become F16, and those below 2^-17 are rounded to a multiple of 2^-24.
 
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
 router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
@@ -1580,6 +1600,12 @@ F16 (`src/llm/smallfp.ail`). The `.scale` tensor beside either (one number, one 
 row) is multiplied into each block's scale (or F8_E4M3's weights) as they are rewritten, rounded to
 half precision. A matrix whose scales half precision can't hold becomes F32 instead, which takes
 more memory at load.
+
+The types of ROCmFPX and Super Roc files (`src/llm/rocmfp.ail`), which llama.cpp doesn't have, are
+rewritten the same way, value for value, with their `.scale` tensors: ROCmFP4 (GGUF type 101, 17
+bytes for 32 4-bit floats) as Q5_0, 22 bytes; its form with two scales (type 100, 18 bytes) as Q6_K,
+26.25 bytes, or F16 where Q6_K can't hold the scales; and the 8-bit one (type 103, 33 bytes) as Q8_0,
+34 bytes. So a 30B ROCmFP4 file of 15 GB takes about 20.
 
 Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
 value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
