@@ -319,7 +319,7 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
             for x in QK_NORMS.get(kind, ()):
                 vec(f"{p}.self_attn.{x}.weight", dim // heads, 0.0 if m3 else 1.0)
             if m3 and i == 1:
-                for k, rows in (("q", 2 * 16), ("k", 2 * 16)):
+                for k, rows in (("q", 2 * 16), ("k", 16)):
                     q(f"{p}.self_attn.index_{k}_proj", rows, dim)
                     vec(f"{p}.self_attn.index_{k}_norm.weight", 16, 0.0)
         if m3 and i == 1:
@@ -354,7 +354,7 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
     if kind == "hunyuan_v1_dense":
         config.update(head_dim=dim // heads, use_qk_norm=True, rope_scaling={"type": "dynamic", "alpha": 1000.0, "factor": 1.0})
     if kind == "phi3":
-        config.update(original_max_position_embeddings=128, rope_scaling={"type": "longrope", "short_factor": [1.0] * 8, "long_factor": [2.0] * 8})
+        config.update(original_max_position_embeddings=128, rope_scaling={"type": "longrope", "short_factor": [1.0] * (dim // heads // 2), "long_factor": [2.0] * (dim // heads // 2)})
     if lfm:
         config.update(layer_types=["conv", "full_attention"], block_ff_dim=192, block_auto_adjust_ff_dim=True, block_ffn_dim_multiplier=1.0,
                       block_multiple_of=64, conv_L_cache=3, norm_eps=1e-5)

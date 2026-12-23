@@ -93,6 +93,17 @@ def raw_head(n=None, body=None, kind=()):
     return make
 
 
+def not_numbers(name, *kind):
+    """The files of the small MLX directory with tensor `name` full of F16 NaNs."""
+    def make():
+        import files
+        d = files.mlx_dir(1, *kind)
+        a, b = json.loads(d["head"])[name]["data_offsets"]
+        d["body"] = d["body"][:a] + b"\0\x7e" * ((b - a) // 2) + d["body"][b:]
+        return d
+    return make
+
+
 NAN, INF = struct.pack("<f", math.nan), struct.pack("<f", math.inf)
 Q = "model.layers.0.self_attn.q_proj"
 
@@ -171,6 +182,10 @@ FILES = [
     ("a shape of no dimension", directory("head", member([Q + ".weight", "shape"], [])), Q),
     ("scales of another shape", directory("head", member([Q + ".scales", "shape"], [1, 64])), "0-bit weights"),
     ("a header of 200,000 brackets", directory("head", lambda x: "[" * 200000), "not JSON"),
+    # MiniMax M3: blocks picked by scores, a shared expert beside the others.
+    ("NVFP4 experts and a shared one", directory("config.json", lambda x: None, "minimax_m3_vl", "nvfp4"), ""),
+    ("an indexer that is not a number", not_numbers("model.layers.1.self_attn.index_q_proj.scales", "minimax_m3_vl"), ""),
+    ("an indexer that picks nothing", directory("config.json", member(["text_config", "sparse_attention_config", "sparse_topk_blocks"], 0), "minimax_m3_vl"), "indexer"),
     ("1e30 layers", directory("config.json", member(["num_hidden_layers"], 1e30)), "num_hidden_layers: 1e+30"),
     ("2^31 layers, MLX", directory("config.json", member(["num_hidden_layers"], 1 << 31)), "num_hidden_layers"),
     ("no heads, MLX", directory("config.json", member(["num_attention_heads"], 0)), "num_attention_heads"),
