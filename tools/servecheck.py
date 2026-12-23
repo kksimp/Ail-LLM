@@ -61,6 +61,28 @@ class Server:
         finally:
             c.close()
 
+    def stream(self, body, leave=False):
+        """(status, answer) of the same request with "stream": true, the text
+        joined from its events; None when the client leaves after two."""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=300)
+        try:
+            c.request("POST", "/v1/completions", json.dumps(dict(body, stream=True)))
+            r = c.getresponse()
+            text, last, n = "", None, 0
+            for line in r:
+                if line.startswith(b"data: {"):
+                    last = json.loads(line[6:])
+                    text += last["choices"][0]["text"]
+                    n += 1
+                    if leave and n == 2:
+                        return None
+                elif line.startswith(b"data: [DONE]"):
+                    last["choices"][0]["text"] = text
+                    return r.status, last
+            return r.status, f"the stream ended after {n} events with no [DONE]"
+        finally:
+            c.close()
+
     def mappings(self):
         with open(f"/proc/{self.p.pid}/maps") as f:
             return sum(1 for _ in f)
@@ -80,12 +102,16 @@ def check_answers(s, cases, want):
             i = r.randrange(len(cases))
             p, n = cases[i]
             leave = r.random() < 0.2
+            body = {"prompt": p, "max_tokens": n}
             try:
-                got = s.post({"prompt": p, "max_tokens": n}, wait=not leave)
+                if r.random() < 0.5:
+                    got = s.stream(body, leave)
+                else:
+                    got = s.post(body, wait=not leave)
             except (OSError, http.client.HTTPException) as e:
                 bad.append(f"no answer to {p[-40:]!r}: {e!r}")
                 return
-            if not leave and (got[0] != 200 or got[1]["choices"][0]["text"].strip("\n") != want[i]):
+            if not leave and (got is None or got[0] != 200 or isinstance(got[1], str) or got[1]["choices"][0]["text"].strip("\n") != want[i]):
                 bad.append(f"{p[-40:]!r}: {got}, one-shot {want[i]!r}")
 
     ts = [threading.Thread(target=client, args=(k,)) for k in range(3)]
