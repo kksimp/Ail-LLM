@@ -246,11 +246,13 @@ def damage_json(rng, s):
 
 
 # The families of `mlx_dir`: qwen2 and Llama have a loader of their own, the others are read as GGUF.
-MLX_KINDS = ["qwen2", "llama", "qwen3", "gemma2", "phi3", "hunyuan_v1_dense", "lfm2", "lfm3", "minimax_m3_vl", "olmo3", "seed_oss", "minimax_m2", "ernie4_5_moe"]
-# What a matrix is made of: bits, or one of MLX's small floats.
-MLX_BITS = [4, 4, 8, 2, 3, 5, 6, "mxfp4", "mxfp8", "nvfp4"]
+MLX_KINDS = ["qwen2", "llama", "qwen3", "gemma2", "phi3", "hunyuan_v1_dense", "lfm2", "lfm3", "minimax_m3_vl", "olmo3", "seed_oss", "minimax_m2", "ernie4_5_moe",
+             "flint", "nanbeige", "spark2_5", "mellum", "apertus"]
+# What a matrix is made of: bits, one of MLX's small floats, or numbers of 16 bits (no quantization).
+MLX_BITS = [4, 4, 8, 1, 2, 3, 5, 6, "mxfp4", "mxfp8", "nvfp4", "f16", "bf16"]
 
-QK_NORMS = {"minimax_m3_vl": ("q_norm", "k_norm"), "qwen3": ("q_norm", "k_norm"), "hunyuan_v1_dense": ("query_layernorm", "key_layernorm"), "lfm2": ("q_layernorm", "k_layernorm"), "lfm3": ("q_norm", "k_norm"), "olmo3": ("q_norm", "k_norm"), "minimax_m2": ("q_norm", "k_norm")}
+QK_NORMS = {"minimax_m3_vl": ("q_norm", "k_norm"), "qwen3": ("q_norm", "k_norm"), "hunyuan_v1_dense": ("query_layernorm", "key_layernorm"), "lfm2": ("q_layernorm", "k_layernorm"), "lfm3": ("q_norm", "k_norm"), "olmo3": ("q_norm", "k_norm"), "minimax_m2": ("q_norm", "k_norm"),
+            "flint": ("q_norm", "k_norm"), "mellum": ("q_norm", "k_norm"), "apertus": ("q_norm", "k_norm")}
 
 
 def spm_file():
@@ -279,6 +281,10 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
     ts = {}
 
     def q(name, rows, cols, stack=(), loud=False):
+        if bits in ("f16", "bf16"):
+            some = (b"\0\x2e", b"\0\xae", b"\0\x30") if bits == "f16" else (b"\0\x3e", b"\0\xbe", b"\x80\x3d")
+            ts[name + ".weight"] = (bits.upper(), [*stack, rows, cols], b"".join(rng.choices(some, k=math.prod(stack) * rows * cols)))
+            return
         if isinstance(bits, str):
             wide = 8 if bits == "mxfp8" else 4
             n = math.prod(stack) * rows
@@ -306,13 +312,15 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
             ts[f"{name}.{k}"] = ("F16", [rows, cols // 64], struct.pack("<e", v) * (rows * cols // 64))
 
     def vec(name, m, v):
-        ts[name] = ("F16", m if isinstance(m, list) else [m], struct.pack("<e", v) * (math.prod(m) if isinstance(m, list) else m))
+        one = struct.pack("<f", v)[2:] if bits == "bf16" else struct.pack("<e", v)
+        ts[name] = ("BF16" if bits == "bf16" else "F16", m if isinstance(m, list) else [m], one * (math.prod(m) if isinstance(m, list) else m))
 
     lfm = kind in ("lfm2", "lfm3")
     m3 = kind == "minimax_m3_vl"
+    flint, apertus, spark = kind == "flint", kind == "apertus", kind == "spark2_5"
     ernie, m2 = kind == "ernie4_5_moe", kind == "minimax_m2"
     one = 0.0 if kind == "gemma2" or m3 else 1.0
-    q("model.embed_tokens", n, dim)
+    q("model.embedding" if spark else "model.embed_tokens", n, dim)
     vec("model.embedding_norm.weight" if lfm else "model.norm.weight", dim, one)
     for i in range(2):
         p = f"model.layers.{i}"
@@ -322,6 +330,8 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
             norms = ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"]
         elif kind == "olmo3":
             norms = ["post_attention_layernorm", "post_feedforward_layernorm"]
+        elif apertus:
+            norms = ["attention_layernorm", "feedforward_layernorm"]
         else:
             norms = ["input_layernorm", "post_attention_layernorm"]
         for x in norms:
@@ -331,16 +341,20 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
             q(f"{p}.conv.out_proj", dim, dim)
             vec(f"{p}.conv.conv.weight", [dim, 3, 1], 0.3)
         else:
-            if kind == "phi3":
-                q(f"{p}.self_attn.qkv_proj", 2 * dim, dim)
+            if kind == "phi3" or spark:
+                q(f"{p}.self_attn." + ("q_k_v_proj" if spark else "qkv_proj"), 2 * dim, dim)
             else:
                 for k, rows in (("q", dim), ("k", dim // 2), ("v", dim // 2)):
                     q(f"{p}.self_attn.{k}_proj", rows, dim)
                     if kind == "qwen2":
                         vec(f"{p}.self_attn.{k}_proj.bias", rows, 0.1)
-            q(f"{p}.self_attn." + ("out_proj" if lfm else "o_proj"), dim, dim)
+            q(f"{p}.self_attn." + ("out_proj" if lfm or spark else "o_proj"), dim, dim)
             if kind == "lfm3":
                 q(f"{p}.self_attn.gate_proj", dim, dim)
+            if spark:
+                q(f"{p}.self_attn.g_proj", heads, dim)
+            if flint:
+                vec(f"{p}.self_attn.softmax_offset", heads, 0.5)
             for x in QK_NORMS.get(kind, ()):
                 wide = kind in ("olmo3", "minimax_m2")
                 vec(f"{p}.self_attn.{x}.weight", (dim if x[0] == "q" else dim // 2) if wide else dim // heads, 0.0 if m3 else 1.0)
@@ -356,18 +370,24 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
                 q(f"{s}.switch_mlp.{k}_proj", rows, cols, (4,))
                 q(f"{s}.shared_experts.{k}_proj", rows, cols)
             continue
-        if m2 or ernie and i == 1:
+        if apertus:
+            for k, v in (("alpha_n", 0.3), ("alpha_p", 0.2), ("beta", 0.5), ("eps", -0.1)):
+                vec(f"{p}.mlp.act_fn.{k}", 1, v)
+        if m2 or kind == "mellum" or (ernie or flint) and i == 1:
             s = f"{p}.block_sparse_moe" if m2 else f"{p}.mlp"
             q(f"{s}.gate", 4, dim, loud=m2)
+            if flint:
+                vec(f"{s}.expert_bias", 4, 0.1)
             for k, rows, cols in (("gate", ffn, dim), ("up", ffn, dim), ("down", dim, ffn)):
                 q(f"{s}.switch_mlp.{k}_proj", rows, cols, (4,))
-                if ernie:
-                    q(f"{s}.shared_experts.{k}_proj", rows, cols)
+                if ernie or flint:
+                    q(f"{s}.shared_expert" + ("s" if ernie else "") + f".{k}_proj", rows, cols)
             continue
         if kind == "phi3":
             q(f"{p}.mlp.gate_up_proj", 2 * ffn, dim)
-        else:
+        elif not apertus:
             q(f"{p}.feed_forward.w1" if lfm else f"{p}.mlp.gate_proj", ffn, dim)
+        if kind != "phi3":
             q(f"{p}.feed_forward.w3" if lfm else f"{p}.mlp.up_proj", ffn, dim)
         q(f"{p}.feed_forward.w2" if lfm else f"{p}.mlp.down_proj", dim, ffn)
     head, body = {"__metadata__": {"format": "mlx"}}, b""
@@ -378,11 +398,13 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
               "num_attention_heads": heads, "num_key_value_heads": kv, "vocab_size": n, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
               "max_position_embeddings": 512, "tie_word_embeddings": True, "eos_token_id": toks.index("<|im_end|>"), "torch_dtype": "bfloat16",
               "quantization": {"group_size": 32, "bits": 4, "mode": bits} if isinstance(bits, str) else {"group_size": 64, "bits": bits}}
+    if bits in ("f16", "bf16"):
+        del config["quantization"]
     if m3:
         config.update(head_dim=dim // heads, rotary_dim=8, dense_intermediate_size=ffn, num_local_experts=4, num_experts_per_tok=2, moe_layer_freq=[0, 1],
                       sparse_attention_config={"sparse_index_dim": 16, "sparse_num_index_heads": 2, "sparse_topk_blocks": 1, "sparse_block_size": 2,
                                                "sparse_local_block": 1, "sparse_attention_freq": [0, 1]})
-        config = {"model_type": kind, "text_config": config, "quantization": config["quantization"]}
+        config = {"model_type": kind, "text_config": config, **{k: config[k] for k in ("quantization",) if k in config}}
     if kind == "olmo3":
         config.update(sliding_window=4, layer_types=["sliding_attention", "full_attention"])
     if m2:
@@ -401,6 +423,22 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
     if kind == "lfm3":
         config.update(intermediate_size=ffn, layer_types=["conv", "sliding_attention"], sliding_window=4, conv_L_cache=3,
                       rope_parameters={"full_attention": {"rope_theta": 1e6, "partial_rotary_factor": 0.5}, "sliding_attention": {"rope_theta": 1e4}})
+    window = {"sliding_window": 4, "layer_types": ["sliding_attention", "full_attention"]}
+    if flint:
+        config.update(window, head_dim=dim // heads, mlp_only_layers=[0], no_rope_layer_indices=[1], num_experts=4, num_experts_per_tok=2,
+                      moe_intermediate_size=ffn, shared_expert_intermediate_size=ffn, router_score_function="sigmoid", softmax_type="learnable")
+    if kind == "nanbeige":
+        config.update(num_loops=2, skip_loop_final_norm=False)
+    if spark:
+        config.update(window, head_dim=dim // heads, hidden_act="gelu",
+                      rope_parameters={"full_attention": {"rope_theta": 5e6, "partial_rotary_factor": 0.5}, "sliding_attention": {"rope_theta": 1e4}})
+    if kind == "mellum":
+        config.update(window, head_dim=dim // heads, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=ffn, mlp_layer_types=["sparse", "sparse"],
+                      rope_parameters={"full_attention": {"rope_type": "yarn", "factor": 16.0, "rope_theta": 5e5, "original_max_position_embeddings": 128,
+                                                          "attention_factor": 1.2772588722239782}, "sliding_attention": {"rope_theta": 5e5}})
+    if apertus:
+        config.update(hidden_act="xielu", qk_norm=True, post_norm=False,
+                      rope_scaling={"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 128})
     special = [{"id": i, "content": t, "special": types[i] == 3, "normalized": False, "lstrip": False, "rstrip": False, "single_word": False}
                for i, t in enumerate(toks) if types[i] != 1]
     tj = {"version": "1.0", "added_tokens": special, "normalizer": {"type": "NFC"},
