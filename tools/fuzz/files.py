@@ -247,12 +247,13 @@ def damage_json(rng, s):
 
 # The families of `mlx_dir`: qwen2 and Llama have a loader of their own, the others are read as GGUF.
 MLX_KINDS = ["qwen2", "llama", "qwen3", "gemma2", "phi3", "hunyuan_v1_dense", "lfm2", "lfm3", "minimax_m3_vl", "olmo3", "seed_oss", "minimax_m2", "ernie4_5_moe",
-             "flint", "nanbeige", "spark2_5", "mellum", "apertus"]
+             "flint", "nanbeige", "spark2_5", "mellum", "apertus", "qwen3_5_text", "prism_hadamard_qwen35"]
 # What a matrix is made of: bits, one of MLX's small floats, or numbers of 16 bits (no quantization).
 MLX_BITS = [4, 4, 8, 1, 2, 3, 5, 6, "mxfp4", "mxfp8", "nvfp4", "f16", "bf16"]
 
 QK_NORMS = {"minimax_m3_vl": ("q_norm", "k_norm"), "qwen3": ("q_norm", "k_norm"), "hunyuan_v1_dense": ("query_layernorm", "key_layernorm"), "lfm2": ("q_layernorm", "k_layernorm"), "lfm3": ("q_norm", "k_norm"), "olmo3": ("q_norm", "k_norm"), "minimax_m2": ("q_norm", "k_norm"),
-            "flint": ("q_norm", "k_norm"), "mellum": ("q_norm", "k_norm"), "apertus": ("q_norm", "k_norm")}
+            "flint": ("q_norm", "k_norm"), "mellum": ("q_norm", "k_norm"), "apertus": ("q_norm", "k_norm"),
+            "qwen3_5_text": ("q_norm", "k_norm"), "prism_hadamard_qwen35": ("q_norm", "k_norm")}
 
 
 def spm_file():
@@ -280,7 +281,14 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
     n = len(toks)
     ts = {}
 
+    lfm = kind in ("lfm2", "lfm3")
+    folded = kind == "prism_hadamard_qwen35"
+    delta = folded or kind == "qwen3_5_text"
+
     def q(name, rows, cols, stack=(), loud=False):
+        if folded:
+            # Each matrix with the signs its input is turned with (src/llm/mlx_fold.ail).
+            ts[name + ".signs"] = ("F32", [cols], b"".join(struct.pack("<f", -1.0 if i % 3 == 0 else 1.0) for i in range(cols)))
         if bits in ("f16", "bf16"):
             some = (b"\0\x2e", b"\0\xae", b"\0\x30") if bits == "f16" else (b"\0\x3e", b"\0\xbe", b"\x80\x3d")
             ts[name + ".weight"] = (bits.upper(), [*stack, rows, cols], b"".join(rng.choices(some, k=math.prod(stack) * rows * cols)))
@@ -315,7 +323,6 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
         one = struct.pack("<f", v)[2:] if bits == "bf16" else struct.pack("<e", v)
         ts[name] = ("BF16" if bits == "bf16" else "F16", m if isinstance(m, list) else [m], one * (math.prod(m) if isinstance(m, list) else m))
 
-    lfm = kind in ("lfm2", "lfm3")
     m3 = kind == "minimax_m3_vl"
     flint, apertus, spark = kind == "flint", kind == "apertus", kind == "spark2_5"
     ernie, m2 = kind == "ernie4_5_moe", kind == "minimax_m2"
@@ -340,11 +347,24 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
             q(f"{p}.conv.in_proj", 3 * dim, dim)
             q(f"{p}.conv.out_proj", dim, dim)
             vec(f"{p}.conv.conv.weight", [dim, 3, 1], 0.3)
+        elif delta and i == 0:
+            s = f"{p}.linear_attn"
+            for k, rows in (("in_proj_qkv", 3 * dim), ("in_proj_z", dim), ("out_proj", dim)):
+                q(f"{s}.{k}", rows, dim)
+            for k in ("in_proj_a", "in_proj_b"):
+                if folded:
+                    ts[f"{s}.{k}.weight"] = ("F32", [2, dim], b"".join(struct.pack("<f", rng.uniform(-0.2, 0.2)) for _ in range(2 * dim)))
+                else:
+                    q(f"{s}.{k}", 2, dim)
+            vec(f"{s}.conv1d.weight", [3 * dim, 4, 1], 0.25)
+            vec(f"{s}.norm.weight", dim // 2, one)
+            vec(f"{s}.dt_bias", 2, 0.1)
+            vec(f"{s}.A_log", 2, 0.5)
         else:
             if kind == "phi3" or spark:
                 q(f"{p}.self_attn." + ("q_k_v_proj" if spark else "qkv_proj"), 2 * dim, dim)
             else:
-                for k, rows in (("q", dim), ("k", dim // 2), ("v", dim // 2)):
+                for k, rows in (("q", 2 * dim if delta else dim), ("k", dim // 2), ("v", dim // 2)):
                     q(f"{p}.self_attn.{k}_proj", rows, dim)
                     if kind == "qwen2":
                         vec(f"{p}.self_attn.{k}_proj.bias", rows, 0.1)
@@ -427,6 +447,12 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
     if flint:
         config.update(window, head_dim=dim // heads, mlp_only_layers=[0], no_rope_layer_indices=[1], num_experts=4, num_experts_per_tok=2,
                       moe_intermediate_size=ffn, shared_expert_intermediate_size=ffn, router_score_function="sigmoid", softmax_type="learnable")
+    if delta:
+        config.update(head_dim=dim // heads, linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=dim // 2, linear_value_head_dim=dim // 2,
+                      linear_conv_kernel_dim=4, full_attention_interval=2, layer_types=["linear_attention", "full_attention"],
+                      rope_parameters={"rope_theta": 1e4, "partial_rotary_factor": 0.5, "mrope_section": [2, 1, 1], "rope_type": "default"})
+    if folded:
+        config.update(schema_version=2, modules=[{"block": 32}, {"block": 32}])
     if kind == "nanbeige":
         config.update(num_loops=2, skip_loop_final_norm=False)
     if spark:
