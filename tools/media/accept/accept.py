@@ -254,8 +254,9 @@ def dereverb():
         return dereverb_case("ten minutes", ten_minutes(44100, 1, "FLOAT"), "long")
     if A.edge:
         for n, p in odd_inputs(44100, "FLOAT").items():
-            if n != "stereo":
-                dereverb_case(n, p, "odd-" + n.replace(" ", "-"))
+            if n != "stereo":      # one channel, as the app sends: the reference mixes first, ail-llm cleans each
+                x, sr = read(p)
+                dereverb_case(n, write("one-" + os.path.basename(p), x.mean(1), sr, "FLOAT"), "odd-" + n.replace(" ", "-"))
         return
     v, sr = read(os.path.join(AUDIO, "carol44.wav"))
     dereverb_case("15 s of singing", write("voice15-f.wav", v[10 * sr:25 * sr].mean(1), sr, "FLOAT"), "voice15")
