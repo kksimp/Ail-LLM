@@ -8,7 +8,9 @@ FMT = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "B", 10: "Q", 
 # Bytes a block and values a block, by GGUF type number.
 BLOCK = {0: (4, 1), 1: (2, 1), 2: (18, 32), 3: (20, 32), 8: (34, 32), 12: (144, 256), 14: (210, 256), 30: (2, 1),
          142: (34, 128), 143: (28, 128), 100: (18, 32), 101: (17, 32), 103: (33, 32),
-         114: (1312, 2048), 116: (800, 2048), 117: (1056, 2048), 129: (3104, 8192), 130: (4128, 8192), 131: (3392, 4096), 155: (1312, 4096)}
+         114: (1312, 2048), 116: (800, 2048), 117: (1056, 2048), 129: (3104, 8192), 130: (4128, 8192), 131: (3392, 4096), 155: (1312, 4096),
+         118: (672, 2048), 122: (2592, 10240), 123: (3872, 10240), 124: (5152, 10240), 125: (3232, 10240), 126: (1824, 8192),
+         128: (2080, 8192), 111: (12416, 32768), 112: (16512, 32768)}
 
 
 def pack(fmt, x):
@@ -156,7 +158,7 @@ def spm_vocab():
     return toks, types, [0.0] * 259 + [-float(i) for i in range(len(toks) - 259)]
 
 
-ATX = (114, 116, 117, 129, 130, 131, 155)
+ATX = (111, 112, 114, 116, 117, 118, 122, 123, 124, 125, 126, 128, 129, 130, 131, 155)
 
 
 def weights(rng, ty, dims):
@@ -170,8 +172,13 @@ def weights(rng, ty, dims):
     per, block = BLOCK[ty]
     if ty in ATX:
         # Tiles of 16 rows: 16 halves (ATX6: 32 after its first words), then codes (atx.ail).
+        # Types 111 and 112: two parts for 32 rows, each its words, 16 halves 64 times as large and 16 near 1 (atx_dense.ail).
         def tile():
             b = bytearray(rng.randbytes(per))
+            if ty in (111, 112):
+                for end in (per // 2, per):
+                    b[end - 64:end] = struct.pack("<e", 0.128) * 16 + struct.pack("<e", 1.0) * 16
+                return bytes(b)
             at, k = (1664, 32) if ty == 131 else (0, 16)
             b[at:at + 2 * k] = struct.pack("<e", 0.002) * k
             return bytes(b)
@@ -195,7 +202,7 @@ def small(arch="qwen2", ty=0, spm=False, moe=False, seed=1, pooling=0):
     64 wide (256 for the types of 256 values a block). `pooling`: an embedding model (3: a text's last token)
     or a reranker (4)."""
     rng = random.Random(seed)
-    dim = 512 if ty in (129, 130) else 256 if ty in (12, 14, 100, 142, 143, *ATX) else 64
+    dim = 1280 if ty in (122, 123, 124, 125) else 1024 if ty in (111, 112) else 512 if ty in (126, 128, 129, 130) else 256 if ty in (12, 14, 100, 142, 143, *ATX) else 64
     heads, kv = 4, 2
     hd, ffn = dim // heads, dim * 2
     m = [["general.architecture", STR, arch], ["general.name", STR, "small-embed" if pooling else "small"], ["general.alignment", 4, 32]]
