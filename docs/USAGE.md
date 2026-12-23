@@ -2622,8 +2622,10 @@ the frozen layers run forward only. `seedvc gradcheck WEIGHTS DUMPDIR` runs step
 `tools/media/seedvc_train_ref.py` dumps from PyTorch (random weights of the real shapes; nothing downloaded): on 160
 and 517 frames, with and without the condition dropout, the loss agrees to 7 digits, the velocity to 126 dB, every
 gradient of the 72 trainable tensors to 124 dB or better, and after each AdamW step no weight is more than 0.001 of
-a step from PyTorch's. One step of a 6 s clip (517 frames) takes 1.5 s forward and 2.0-2.3 s backward on 4 cloud
-cores.
+a step from PyTorch's. One step of a 6 s clip (517 frames) takes 0.7-0.9 s forward, 0.5-0.6 s backward and 0.08 s for
+the update on 4 cloud cores (2026-12-22; PyTorch with AVX-512 there 0.44-0.51, 0.26-0.32 and 0.10 s). The trainable
+tensors, their gradients and AdamW's moments stay in the panels the products read, 48 frames go through a layer's steps
+in one task, and a weight's gradient comes out of the product in the panels' order.
 
 `ail-llm seedvc train WEIGHTS JOB.json` is the whole run (`src/media/seedvc_fit.ail`), with the engine's job file:
 `{"data": DIR, "out": DIR, "steps": 600, "train_layers": 5}` (and `"seed"`). Every `.wav` under `data` of 1 to 30 s
@@ -2640,9 +2642,14 @@ each clip (`S_alt`): every step, the clip at 22.05 kHz goes through OpenVoice V2
 --openvoice converter/checkpoint.pth --se-db se_db.pt` (`ov.`, `ov.se_db`); without them `S_alt` is the clip's own
 content and the last line says `"alt": false`. `seedvc ovcheck WEIGHTS DUMPDIR` compares the converter with
 `tools/media/seedvc_ov_ref.py`'s PyTorch dumps (random weights of the real shapes): spectrogram 136 dB, speaker vector
-141 dB, posterior 124 dB, flow 144 dB, audio 128 dB. Its decoder is about 5x slower than PyTorch on the 4 cloud
-cores (2.0 s against 0.4 s for 2.5 s of audio; PyTorch uses AVX-512 there, AIL's products AVX2), and the content
-encoder always runs a whole 30 s window, so a step of a few seconds of audio takes about 11 s on those cores.
+141 dB, posterior 124 dB, flow 144 dB, audio 128 dB. A task takes a stretch of about 40 frames through the whole
+decoder, and what a clip gives every conversion (the posterior's statistics, its speaker vector) is computed once. A
+conversion of 2.5 s of audio takes 0.75-0.95 s on the 4 cloud cores, PyTorch 0.6 s (AVX-512; AIL's products are AVX2).
+
+A whole step of a 6 s clip takes 4.5 s there (10.5 s before 2026-12-22): 1.7 s for the other voice's sound, 1.4 s for
+the content encoder, which always runs a whole 30 s window, and 1.3 s for the trainer. The training loads no vocoder,
+packs the diffusion transformer once, lets the pitch tracker go after the clips are read and keeps the content
+encoder's packed weights between steps: a run peaks at 3.9 GB (4.7 GB before). `SV_PROF=1` prints each step's parts.
 `tools/media/seedvc_random.py` writes random checkpoints of every part at the real
 shapes for testing where the real ones are not at hand.
 
