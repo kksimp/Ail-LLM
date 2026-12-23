@@ -2024,22 +2024,19 @@ RMS-normed, joined, through `eh_proj`, then its one layer with a cache of its ow
 norm; its state gives the logits through the head, and the next drafted position reads it.
 It runs in turn with the main model (CPU decode). A draft scores the head's first 32,768
 rows (`MTP_ROWS`; BPE vocabularies keep their frequent tokens first) and the prefix's
-tokens past them, or the whole head where more than one token of the prefix in ten is past
-them (Chinese, say); `--helper-head N` sets the rows. The drafts go through the usual
+tokens past them, or the whole head while more than about one in six of the last tokens
+was new to both (Chinese, say); `--helper-head N` sets the rows. A proposal ends when the
+chance that all of it is chosen falls under 60% (`MTP_ALL`). The drafts go through the usual
 checked pass and the self-check, so output is the main model's alone.
 
-Measured (cloud x86, 4 threads, greedy, `--act 8`, 6 prompts of
-`tools/draftbench/mtp/mtpbench.py`, 96 tokens, best of 2): output the same as plain
-decoding, and where the two runs had the same prefix the drafts were llama.cpp's
-`draft-mtp` ones (Qwen 3.5 0.8B: `311 198 1445` after 37 tokens in both). Qwen 3.5 4B
-Q4_K_M with ggml-org's Q4_0 sidecar: 8.0 tok/s plain, 7.9 with `--helper mtp-...gguf`
-(65-80% of drafted tokens chosen), llama.cpp 8.6 plain and 11.3 with `draft-mtp`. The
-drafts are good; what does not pay here is the check: a pass of 2 tokens costs 1.2-1.5 steps
-and of 4 tokens 1.8-2.3 (products 1.8 times one token's), llama.cpp's about 1.3, so the
-self-check keeps it off most of the time. Qwen 3.5 0.8B Q8_0 (blocks in the file): plain
-27.8, with the blocks 23.7 (whole head), llama.cpp 41.2 plain and 38.8 with `draft-mtp` (its head is a
-third of a step). It is kept for machines where a pass of a few tokens is cheap (bandwidth-
-bound ones) and for when the few-token kernels are.
+What decides whether it pays is the check: a pass of 3 tokens has to cost well under the
+2 to 2.5 tokens it brings. Three things keep it cheap for Qwen 3.5. A refused draft goes back
+to the state the pass started from (`GdnState.un`), not to a copy up to 31 positions back.
+Between the products each value head's work over the pass is one task (`gdn_run32`), written
+into lists of the pass before. And with an AIL whose `rows_q8_0_s` has the kernels for 2 to 7
+tokens (`rt.vec_rows4q8t_*`, x86-64), a Q8_0 product of 2 tokens costs about 1.7 of one
+token's instead of 4. Compare plain and drafted runs with `tools/draftbench/mtp/mtpbench.py`.
+Where a pass costs more than it brings, the self-check turns the blocks off.
 
 ## The checker gate, an opt-in mode (`--gate`)
 
