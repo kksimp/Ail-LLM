@@ -158,8 +158,8 @@ settings of the other engine.
 | song of 180 s, final | **331.1** (one run) | acestep.cpp 461.7 (one run) |
 | split 180 s into stems (`demucs`) | **10.0 to 10.4** (5 runs) | demucs-mlx 10.9 to 11.4 (3 runs) |
 | transcribe a 10.4 s clip, word times (`whisper`) | **2.8 to 3.9** | mlx-whisper 8.2 to 8.3 |
-| transcribe a 90 s song, with fallback | 26.5 to 26.8 | mlx-whisper 26.5 to 29.2 |
-| transcribe a 90 s song, `--no-fallback` | **13.9** | mlx-whisper 18.2 |
+| transcribe a 90 s song, with fallback, no previous text | **14.1 to 14.5** (3 runs) | mlx-whisper 28.1 to 28.6 (3 runs) |
+| the same, loading left out | **13.9 to 14.2** | mlx-whisper 23.5 to 24.1 |
 | align words, 180 s of speech (`fa-serve`) | **2.9 to 3.1** | PyTorch on the CPU 4.9 |
 | align words, 139 s of singing | **2.2** | PyTorch on the CPU 4.1 |
 | voice conversion, 10 s clip, 30 steps, loading left out (`seedvc`) | **31.2 to 36.8** | PyTorch on the GPU 70.7 to 75.2 |
@@ -172,12 +172,12 @@ Peak memory of the same runs:
 | final song of 180 s (memory footprint) | **1.65 GB** | acestep.cpp 1.73 GB |
 | final song of 30 s (resident memory) | **1.6 GB** | acestep.cpp 2.9 to 3.0 GB |
 | split into stems | **1.9 GB** | demucs-mlx 5.3 GB |
-| transcribe the song | **0.9 GB** | mlx-whisper 4.0 GB |
+| transcribe the song (memory footprint) | **0.62 GB** | mlx-whisper 3.1 to 3.2 GB |
 | align 180 s of speech | **0.67 GB** | PyTorch 1.36 GB |
 | voice conversion (memory footprint) | **1.4 GB** | PyTorch 6.1 GB |
 | voice converter's vocoder | **0.88 GB** | PyTorch 2.8 GB |
 
-demucs-mlx pushed this 8 GB Mac into swap in every run, which may cost it time; with more memory the two may be
+mlx-whisper loaded its Python from an external drive in the song's runs, so the row without loading is the fairer one. demucs-mlx pushed this 8 GB Mac into swap in every run, which may cost it time; with more memory the two may be
 closer. A draft song's peak is 1.7 GB. In a final song most of the lead is in loading and in turning the result into
 sound; the music model itself is 7 to 8% faster. The outputs are the other engine's where they can be compared: the same
 words and word times from the aligner (one word with a score of 0.0 aside), and the transcripts
@@ -217,8 +217,8 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
   llama.cpp; the exact mode reads it slower.
 - **Memory on the MLX file on the GPU.** More resident memory than mlx-lm: an MLX matrix
   is stored in several parts, which ail-llm copies once into one device buffer.
-- **Speech recognition on an NVIDIA card.** Once loaded, a 90 s song takes 10.4 to 11.2 s on an RTX 3070, where
-  openai-whisper takes 2.8 s ([Windows](#windows)).
+- **Speech recognition on an NVIDIA card.** Once loaded, a 90 s song takes 3.8 to 4.1 s on an RTX 3070, where
+  openai-whisper takes 2.8 s in a process that has already transcribed ([Windows](#windows)).
 - **The song planner.** 19.6 s for a Draft plan of 3 min against 17.7 to 17.8 s in acestep.cpp, and 85.1 to
   85.8 s against 79.4 to 80.6 s for a Final one (2026-12-20).
 - **Breadth on the GPU.** Most of llama.cpp's architectures run from GGUF files on the CPU
@@ -226,7 +226,7 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
 
 ## Windows
 
-Kaleb's desktop PC: Ryzen 9 5900X (12 cores, 24 threads), RTX 3070, Windows. AIL seed
+Kaleb's desktop PC: Ryzen 9 5900X (12 cores, 24 threads), RTX 3070, Windows. The GPU tables: AIL seed
 12.05a (code 04f4f2a21), llama.cpp b12973, Qwen2.5-Coder-1.5B, 96 tokens, greedy, median of 3
 cold runs. llama.cpp runs the Q4_K_M GGUF file; ail-llm runs that file and the MLX 4-bit copy.
 ail-llm's GPU rows use `--gpu-token stdh` (`AIL_GPU=cuda` or `AIL_GPU=vulkan`).
@@ -245,17 +245,34 @@ GPU, reading the prompt (tok/s):
 | 21 tokens | 363 | **2,826** |
 | 824 tokens | 499 | **7,190** |
 
-CPU (Q4_K_M file):
+CPU, reading the prompt with `--act 8` (tok/s, medians of 5 runs taken in turn, 2026-12-20 and 22):
 
-| | ail-llm | llama.cpp |
-|---|---|---|
-| decode, exact / `--act 8` | 14.4 / 16.1 | **37.2** |
-| prompt, exact / `--act 8` | 49 / 62 | **370** |
-| peak memory | **1.2 GB** | 2.5 GB |
+| model (Q4_K_M) | prompt | threads | ail-llm | llama.cpp |
+|---|---|---|---|---|
+| Qwen2.5 1.5B | 548 tokens | 8 | **492** | 415 |
+| Qwen2.5 1.5B | 548 tokens | 12 | **663** | 542 |
+| Gemma 4 E2B | ~450 tokens | 1 | **159** | 119 |
+| Gemma 4 E2B | ~450 tokens | 8 | **861** | 781 |
+| Gemma 4 E2B | ~450 tokens | 12 | **1,063** | 996 |
+| BLOOM 560M | ~430 tokens | 12 | 1,739 | **1,891** |
+| GPT-2 | ~430 tokens | 12 | 5,107 | **6,269** |
+
+CPU, generating text with `--act 8` after a ~430-token prompt (tok/s, medians of 5, 2026-12-22):
+
+| model (Q4_K_M) | threads | ail-llm | llama.cpp |
+|---|---|---|---|
+| BLOOM 560M | 1 | **33.3** | 29.1 |
+| BLOOM 560M | 4 | **72.1** | 67.9 |
+| BLOOM 560M | 12 | 73.8 | **84.5** |
+| GPT-2 | 1 | **155.8** | 111.8 |
+| GPT-2 | 4 | **337.8** | 276.0 |
+| GPT-2 | 12 | 328.4 | **429.7** |
+
+The commits are in [REFERENCE.md](REFERENCE.md). These runs compared speed only. The GPU tables above are from
+2026-12-05 and have not been timed again.
 
 Every GPU run gives the same tokens as the CPU run here, and `.\run.ps1 samebits` gives the
-same bits as macOS and Linux. The CPU decoded at 2.1 tok/s on seed 12.03a (thread wake-up,
-[kksimp/ail#2196](https://github.com/kksimp/ail/issues/2196), fixed in 12.04b). On the GPU, Vulkan
+same bits as macOS and Linux. On the GPU, Vulkan
 on Windows runs well behind CUDA on the same card
 ([kksimp/ail#2319](https://github.com/kksimp/ail/issues/2319)), and both are about 5x behind
 llama.cpp ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
@@ -265,13 +282,15 @@ on CUDA:
 
 | clip | ail-llm Vulkan | ail-llm CUDA | openai-whisper |
 |---|---|---|---|
-| 60 s of speech, whole command | **9.4** | 9.8 | 13.3 |
-| 90 s song, whole command | **11.7** | 12.3 | 13.8 |
-| 90 s song, loading left out | 10.4 | 11.2 | **2.8** |
-| GPU memory | **1.5 GB** | 1.7 GB | 5.4 GB |
+| 60 s of speech, whole command | 5.2 | **4.9** | 13.4 |
+| 90 s song, whole command | 6.2 | **6.0** | 14.0 |
+| 90 s song, loading left out | 3.8 | 4.1 | **2.8** |
+| GPU memory | **1.9 GB** | 2.0 GB | 5.4 GB |
 
-The last speed row is openai-whisper's second transcription in a process; its first took 5.0 s. The whole command is shorter only because openai-whisper spends 8 s on loading. Once loaded it is about four times as
-fast: its encoder takes 1.0 s where ail-llm's takes 8.0 to 8.9 s. ail-llm's own CPU path takes 20.2 s for the song.
+One run each. The row without loading is from 2026-12-23, with the encoder's attention on the tensor cores (#626); the
+whole commands were timed before it. That row's openai-whisper time is of a process that had already transcribed; its first
+transcription took 5.9 s. The whole command is shorter because openai-whisper spends 8 s on loading. Once both are warm it
+is still 1.3 to 1.5 times as fast: its encoder takes 1.0 s where ail-llm's takes 3.1 to 3.4 s. ail-llm's own CPU path takes 20.3 s for the song.
 
 ## How it was measured
 

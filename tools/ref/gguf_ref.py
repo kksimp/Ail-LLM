@@ -9,6 +9,7 @@ the output has ref.py's lines. Formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, 
 and (through gguf-py, llama.cpp's own Python package, MIT) IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
 IQ2_S, IQ3_XXS and IQ3_S.
 """
+import math
 import os
 import struct
 import sys
@@ -19,10 +20,10 @@ from ref import Model
 import ssm_ref
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4", 26: "I32",
+TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 143: "PTQ1_0", 39: "MXFP4", 26: "I32",
          16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 21: "IQ3_S", 22: "IQ2_S", 29: "IQ1_M"}
 BLOCK = {"I32": (1, 4), "MXFP4": (32, 17), "IQ4_NL": (32, 18), "IQ4_XS": (256, 136), "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q4_K": (256, 144), "Q6_K": (256, 210),
-         "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176), "TQ1_0": (256, 54), "TQ2_0": (256, 66),
+         "Q2_K": (256, 84), "Q3_K": (256, 110), "Q5_K": (256, 176), "TQ1_0": (256, 54), "TQ2_0": (256, 66), "PTQ1_0": (128, 28),
          "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74), "IQ2_S": (256, 82), "IQ3_XXS": (256, 98), "IQ3_S": (256, 110), "IQ1_S": (256, 50), "IQ1_M": (256, 56)}
 
 
@@ -47,6 +48,9 @@ def read_gguf(path):
             return text()
         if t == 9:
             et, n = take("I"), take("Q")
+            if key[0].startswith("prism.hadamard."):
+                # The folded matrices' names and signs (`unfolder`).
+                return [text() if et == 8 else take(SCALAR[et]) for _ in range(n)]
             if et == 8:
                 # Strings are skipped, but for the vocabulary's end-of-turn texts (stop_ids).
                 found = {}
@@ -194,6 +198,14 @@ def dequant(data, info):
         qh = b[:, 48:52].astype(np.int64)
         q = np.concatenate([digits(qa, 5), digits(qb, 5), digits(qh, 4)], axis=1)
         return ((q - 1).astype(np.float32) * d).reshape(shape)
+    if kind == "PTQ1_0":
+        # ggml's dequantize_row_ptq1_0: TQ1_0's digits in blocks of 128.
+        d = b[:, 26:28].copy().view(np.float16).astype(np.float32)
+        out = []
+        for lo, hi, n in ((0, 16, 5), (16, 24, 5), (24, 26, 4)):
+            qb = b[:, None, lo:hi].astype(np.int64) * 3 ** np.arange(n)[:, None]
+            out.append((((qb & 255) * 3) >> 8).reshape(len(b), -1))
+        return ((np.concatenate(out, axis=1) - 1).astype(np.float32) * d).reshape(shape)
     if kind == "Q8_0":
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
         q = b[:, 2:].copy().view(np.int8).astype(np.float32)
@@ -311,7 +323,7 @@ def get_opt(data, t, name):
 
 
 ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
-SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4, "mimo2": 0, "step35": 0, "dots3note": 0, "cohere2moe": 4}
+SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4, "mimo2": 0, "step35": 0, "dots3note": 0, "cohere2moe": 4, "aion": 0}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
 PARALLEL = {"phi2", "falcon", "command-r", "cohere2", "cohere2moe", "plamo"}
@@ -339,6 +351,37 @@ def mrope_rotates(secs, imrope, half):
 
 
 NO_ROPE = {"gpt2", "starcoder", "bloom", "mpt", "refact", "jais", "kimi-linear"}
+
+
+def unfolder(meta):
+    """Turns the Hadamard-folded matrices of a file (`prism.hadamard.*`) back into the plain
+    ones: a folded row is the plain row times the signs of its columns, then transformed
+    in blocks (the transform undoes itself), and so is a row of a folded embedding. A function
+    of a tensor's name and value."""
+    m = lambda k, d=None: meta.get(f"prism.hadamard.{k}", d)
+    if m("version") is None:
+        return lambda name, w: w
+    names, block = set(m("weight_names")) | set(m("inverse_weight_names", [])), m("block_size")
+    if m("tied_output"):
+        names.add("token_embd.weight")
+    signs, at = {}, 0
+    if m("sign_mode") == "explicit":
+        for n in m("sign_widths"):
+            signs[n] = np.array(m("sign_values")[at:at + n], dtype=np.float32)
+            at += n
+
+    def f(name, w):
+        if name not in names:
+            return w
+        x = w.reshape(-1, block).copy()
+        s = 1
+        while s < block:
+            y = x.reshape(len(x), -1, 2, s)
+            x = np.stack([y[:, :, 0] + y[:, :, 1], y[:, :, 0] - y[:, :, 1]], axis=2)
+            s *= 2
+        x = x.reshape(w.shape) / np.sqrt(block).astype(np.float32)
+        return x * signs[w.shape[-1]] if w.shape[-1] in signs else x
+    return f
 
 
 class GModel(Model):
@@ -376,6 +419,11 @@ class GModel(Model):
         self.alibi = g("attention.max_alibi_bias",
                        8.0 if arch in ("bloom", "refact") or (arch == "baichuan" and self.n_layers == 40) else 0.0)
         self.relu_sqr = arch in RELU_SQR
+        # GPT-NeoX: the file's activation, else the exact GELU (llama.cpp; the 20B says gelu_fast).
+        self.neox_act = None
+        if arch == "gptneox":
+            big = self.n_layers == 44 and self.ffn_l[0] == 24576
+            self.neox_act = g("hidden_activation", "gelu_fast" if big else "gelu")
         self.clamp = g("attention.clamp_kqv", 0.0)
         self.theta = g("rope.freq_base", 10000.0)
         if arch == "hunyuan_vl" and g("rope.scaling.alpha", 0.0) > 0.0:
@@ -385,7 +433,8 @@ class GModel(Model):
         # GLM 4 rotates pairs too, unless the file has M-RoPE sections (rows in NeoX order).
         self.rope_norm = arch in ROPE_NORM or (arch in ("glm4", "bailingmoe3")
                                                and f"{arch}.rope.dimension_sections" not in meta)
-        self.gelu = gemma or arch == "spark2_5"
+        self.gelu = gemma
+        self.gelu_erf = arch == "spark2_5"
         self.emb_scale = float(np.sqrt(self.dim)) if gemma or arch == "afmoe" else g("embedding_scale", 78.38367176906169 if arch == "grok" else 1.0)
         scale = g("attention.scale", 0.0)
         if arch == "grok":
@@ -458,7 +507,8 @@ class GModel(Model):
         if isinstance(rp, list):
             # llama.cpp's per-layer rope_pattern (Granite SWA, Domyn-Edge).
             self.rope_on = [i < len(rp) and bool(rp[i]) for i in range(self.n_layers)]
-        get = lambda name: self.cached(path, data, t[name])
+        unfold = unfolder(meta)
+        get = lambda name: unfold(name, self.cached(path, data, t[name]))
         opt = lambda name: get(name).astype(np.float64) if name in t else None
         # A post norm named NAME.weight, or NAME alone (PLaMo 3's files).
         post = lambda name: opt(name + ".weight") if name + ".weight" in t else opt(name)
@@ -522,8 +572,8 @@ class GModel(Model):
             if arch in ("plamo3", "laguna") and swa:
                 # PLaMo 3, Laguna: the window layers' frequency scale stays 1 (their own base, plain).
                 self.swa_plain = True
-            if arch == "mellum" and swa:
-                # Mellum: so do its window layers, by the global base where the file has none.
+            if arch in ("mellum", "aion") and swa:
+                # Mellum, Aion: so do their window layers, by the global base where the file has none.
                 if self.inv_swa is None:
                     self.inv_swa = self.inv.copy()
                 self.swa_plain = True
@@ -580,7 +630,10 @@ class GModel(Model):
                     continue
                 bias = f"blk.{i}.{names[ours]}.bias"
                 L[ours + ".b"] = get(bias) if bias in t else 0.0
-            L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
+            # Falcon 40B: attn_norm is the MLP's (ln_mlp), attn_norm_2 the attention's (ln_attn).
+            swapped = arch == "falcon" and f"blk.{i}.attn_norm_2.weight" in t
+            n1 = "attn_norm_2" if swapped else "attn_norm"
+            L["ln1"] = opt(f"blk.{i}.{n1}.weight")
             n2 = "ffn_norm" if f"blk.{i}.ffn_norm.weight" in t else (
                 "post_attention_norm" if arch in ("seed_oss", "glm4moe", "qwen3next", "qwen35", "qwen35moe", "clover_moe") else "attn_norm_2")
             grok_post = f"blk.{i}.attn_output_norm.weight" in t and n2 == "ffn_norm"  # Grok's post norm
@@ -589,10 +642,12 @@ class GModel(Model):
             oss = arch in ("gpt-oss", "openai-moe")
             if oss:
                 n2 = "post_attention_norm"
+            if swapped:
+                n2 = "attn_norm"
             L["ln2"] = opt(f"blk.{i}.{n2}.weight")
             if f"blk.{i}.ffn_norm" in t:
                 L["ln2"] = get(f"blk.{i}.ffn_norm").astype(np.float64)  # Falcon-H1's name
-            L["ln1b"] = opt(f"blk.{i}.attn_norm.bias")
+            L["ln1b"] = opt(f"blk.{i}.{n1}.bias")
             L["ln2b"] = opt(f"blk.{i}.{n2}.bias")
             L["qn"] = opt(f"blk.{i}.attn_q_norm.weight")
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
@@ -980,7 +1035,7 @@ class GModel(Model):
                 y = y / np.sqrt(np.mean(y * y) + self.post_eps)
             out = out + (y if M["before"] else y * w[j])
         if M["ch"] is not None:
-            # llama.cpp's GroveMoE graph: chunk experts on the experts' output, picked by
+            # llama.cpp's GroveMoE graph: chunk experts on the experts' input, picked by
             # the top logits (expert e standing for chunk e // group), weighed by the
             # softmax at the chunk's index, normed and scaled.
             cg, cu, cd = M["ch"]
@@ -995,7 +1050,7 @@ class GModel(Model):
                 cw = cw * M["scale"]
             adj = np.zeros(dim)
             for j, c in enumerate(cs):
-                gt, u = cg[c] @ out, cu[c] @ out
+                gt, u = cg[c] @ h, cu[c] @ h
                 adj = adj + (cd[c] @ (gt / (1.0 + np.exp(-gt)) * u)) * cw[j]
             out = out + adj * M["ch_scale"]
         if M["sh"] is not None:
@@ -1119,6 +1174,12 @@ class GModel(Model):
             a = np.where(u > 0.0, ap * u * u + be * u, np.expm1(np.minimum(u, ep)) * an - u * an + be * u)
         elif L["gate_proj"] is None and self.relu_sqr:
             a = np.maximum(u, 0.0) ** 2
+        elif L["gate_proj"] is None and self.neox_act in ("gelu", "gelu_python"):
+            a = 0.5 * u * np.array([math.erfc(-x * 0.7071067811865476) for x in u.tolist()])
+        elif L["gate_proj"] is None and self.neox_act in ("silu", "swish"):
+            a = u / (1.0 + np.exp(-u))
+        elif L["gate_proj"] is None and self.neox_act == "relu":
+            a = np.maximum(u, 0.0)
         elif L["gate_proj"] is None:
             a = 0.5 * u * (1.0 + np.tanh(0.7978845608028654 * (u + 0.044715 * u ** 3)))
         else:
@@ -1127,6 +1188,8 @@ class GModel(Model):
                 lim = L["swclamp"]
                 gc = np.minimum(gt, lim)
                 a = gc / (1.0 + np.exp(-gc)) * np.clip(u, -lim, lim)
+            elif self.gelu_erf:
+                a = 0.5 * gt * (1.0 + np.vectorize(math.erf)(gt * math.sqrt(0.5))) * u
             elif self.gelu:
                 a = 0.5 * gt * (1.0 + np.tanh(0.7978845608028654 * (gt + 0.044715 * gt ** 3))) * u
             else:
@@ -1509,6 +1572,9 @@ def main():
     elif arch == "minimax-01":
         from mm01_ref import Mm01Model
         m = Mm01Model(path)
+    elif arch == "quark":
+        from quark_ref import QuarkModel
+        m = QuarkModel(path)
     elif arch == "limite":
         from limite_ref import LimModel
         m = LimModel(path)
