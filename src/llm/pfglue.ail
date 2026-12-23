@@ -412,7 +412,7 @@ fn glue_qkv_tok(
     cs List[float],
     sn List[float],
 ) List[List[float]]
-    q := glue_rope(m, l, y, t, w, 0, m.cfg.n_heads, l.qn, l.qnb, p, cs, sn)
+    q := glue_rope_q(m, l, y, t, w, p, cs, sn)
     k := glue_rope(m, l, y, t, w, qd, m.cfg.n_kv, l.kn, l.knb, p, cs, sn)
     v := y[t * w + qd + kvd..(t + 1) * w]
     mut r := List[List[float]]()
@@ -457,8 +457,11 @@ fn glue_rope_kv(
     if n0 > 0
         mut ks := List[List[float]]()
         mut vs := List[List[float]]()
-        for t in 0..n0
-            mut e := glue_qkv_tok(m, l, y, t, w, qd, kvd, pos + t, cs[t], sn[t])
+        # A task a token: a short prompt (at most the open block's room) has all its tokens here.
+        mut es := [glue_qkv_tok(m, l, y, t, w, qd, kvd, pos + t, cs[t], sn[t]) par for t in 0..n0]
+        es.reverse()
+        while not es.is_empty()
+            mut e := es.pop() else break
             vs.push(e.pop() else [])
             ks.push(e.pop() else [])
             qt.push(e.pop() else [])
@@ -533,7 +536,7 @@ fn glue_qkv_run(
     mut kh := List[u8]()
     kh.reserve(2 * (e - a) * kvd)
     for t in a..e
-        qs.push(glue_rope(m, l, y, t, w, 0, m.cfg.n_heads, l.qn, l.qnb, pos + t, cs[t], sn[t]))
+        qs.push(glue_rope_q(m, l, y, t, w, pos + t, cs[t], sn[t]))
         k := glue_rope(m, l, y, t, w, qd, m.cfg.n_kv, l.kn, l.knb, pos + t, cs[t], sn[t])
         for x in k
             kh.push_f16_le(x)
@@ -568,7 +571,7 @@ fn glue_qkv_run_t(
     mut kh := List[u8]()
     kh.reserve(2 * (e - a) * kvd)
     for t in a..e
-        qs.push(glue_rope(m, l, y, t, w, 0, m.cfg.n_heads, l.qn, l.qnb, pos + t, cs[t], sn[t]))
+        qs.push(glue_rope_q(m, l, y, t, w, pos + t, cs[t], sn[t]))
         ks.push(glue_rope(m, l, y, t, w, qd, m.cfg.n_kv, l.kn, l.knb, pos + t, cs[t], sn[t]))
         for j in 0..kvd
             kh.push_f16_le(y[t * w + qd + kvd + j])
@@ -604,6 +607,13 @@ fn glue_rope(
     lc, ls := layer_rot(m, l, p, cs, sn)
     qk_ready(m, l, mut v, nh, nw, nb, lc, ls)
     v
+
+## Token `t`'s queries (`glue_rope`) times the model's temperature at
+## position `p` (`l4_temp`).
+fn glue_rope_q(m Model, l Layer, y List[float], t int, w int, p int, cs List[float], sn List[float]) List[float]
+    mut q := glue_rope(m, l, y, t, w, 0, m.cfg.n_heads, l.qn, l.qnb, p, cs, sn)
+    l4_temp(m.cfg, l, mut q, p)
+    q
 
 ## The gate/up tasks' row bounds (`cuts[i]..cuts[i + 1]` task `i`), whether
 ## each packs its part of down's input (`glue_ffn_part`), and the rows a
@@ -990,7 +1000,7 @@ fn glue_layer(
     # The whole block in the single-precision tiles and its outputs packed as they are (`glue_att_tiles`): each token's
     # heads read straight from the tiles, with no list a token between. The same numbers as `pf_att_modes`.
     fo := po and glue_att_flat(cfg, aol, pos, l.sub1)
-    qb := pf_att32_qb()
+    qb := pf_att32_qb_few(nt, cfg.n_kv)
     mut lo := aol
     lo.f32 = true
     tiles := if fo then pf_att32_raw(qt, kv, pos, cfg.n_heads, cfg.n_kv, cfg.hd, lo, qb) else List[List[float]]()
@@ -1296,7 +1306,7 @@ pub fn gc_policy(m Model)
     if (env.get("AIL_GC_GOAL_MB") else "") != "" or (env.get("AIL_GC_GROWTH") else "") != ""
         return
     own := (env.get("AIL_LLM_GC_GOAL_MB") else "") != ""
-    gc.tune(if rec_heavy(m) and not own then GC_GOAL_CAP else gc_goal_mb(m), gc_growth())
+    gc.tune(if rec_heavy(m) and not own then GC_GOAL_CAP else gc_goal_mb(m), gc_growth(m))
 
 ## Whether `m`'s prompts leave the least goal to the collector (`gc_goal_mb`) because they go in recurrent long runs. The
 ## tokens after a prompt do not need it: held to `GC_GOAL_CAP` there, the peak of Qwen3.5 0.8B Q8_0 (428-token prompt and
@@ -1308,8 +1318,14 @@ fn rec_heavy(m Model) bool
 fn rec_gc_start(m Model) bool
     if not rec_heavy(m) or (env.get("AIL_GC_GOAL_MB") else "") != "" or (env.get("AIL_GC_GROWTH") else "") != ""
         return false
-    gc.tune(gc_goal_mb(m), gc_growth())
+    own := gc_goal_mb(m)
+    gc.tune(if own > 0 then own else REC_GC_THREAD * task.threads().min(8), gc_growth(m))
     true
+
+## Megabytes a thread that a prompt of a `rec_heavy` model may allocate between two collections.
+## The automatic least goal's own most (mem.gc.5), said here: going from a goal set (`gc_policy`) to an automatic one makes
+## the next goal up to three times the live bytes, whatever the growth, so a server's Qwen3.5 0.8B peaked at 2.2 GB.
+REC_GC_THREAD := 32
 
 ## `AIL_LLM_GC_GROWTH`, else 100: the bytes allowed between collections are
 ## the live bytes times this many percent. The automatic goal widens to three
@@ -1319,8 +1335,27 @@ fn rec_gc_start(m Model) bool
 ## from 1035 to 945 MiB on Qwen3.5 0.8B, 670 to 617 on Falcon-H1 0.5B, 530 to
 ## 501 on Granite 4.0 H 350M and 500 to 465 on LFM2 350M, at the same speed
 ## (5 runs each, within the box's noise). 0 leaves the growth automatic.
-fn gc_growth() int
-    ((env.get("AIL_LLM_GC_GROWTH") else "").to_int() else 100).max(0).min(100000)
+## 25 for a model whose live bytes are a cache of small blocks (`gc_lean`): the
+## collector counts blocks of up to `GC_SMALL` bytes in full and larger ones at
+## an eighth (mem.gc.5), so at 100 the garbage between two collections grew as
+## large as the cache. At 8,000 tokens (4 threads, cloud x86) the peak fell
+## from 1669 to 1350 MiB on Granite 3.0 1B A400M, 1562 to 1364 on Qwen2.5 1.5B,
+## at the same speed. The least goal still holds, so nothing changes below
+## about 250 MB of live bytes. OLMoE's cache has larger blocks: 25 saved it 50
+## of 5775 MiB and its prompt was about 7% slower, so it keeps 100.
+fn gc_growth(m Model) int
+    ((env.get("AIL_LLM_GC_GROWTH") else "").to_int() else if gc_lean(m) then 25 else 100).max(0).min(100000)
+
+## Whether `m`'s live bytes are its attention cache and little else (a least
+## goal of its own and no recurrent state), in blocks the collector counts in
+## full (`gc_growth`).
+fn gc_lean(m Model) bool
+    gc_goal_mb(m) > 0
+        and 2 * KV_BLOCK * m.cfg.n_kv * m.cfg.hd <= GC_SMALL
+        and not (model_has_ssm(m) or has_rwkv(m) or m.layers.any(|l| has_gdn(l) or has_conv(l)))
+
+## The largest block the collector counts in full: its largest size class, 16,944 bytes with a 16-byte header.
+GC_SMALL := 16928
 
 ## The least megabytes between collections for `m` (`gc_policy`): a quarter
 ## of its weights file, from `GC_GOAL_MIN` to `GC_GOAL_CAP`, not the

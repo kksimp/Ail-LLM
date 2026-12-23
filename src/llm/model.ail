@@ -118,6 +118,10 @@ pub struct Config
     ## Llama 4's temperature: the queries of the layers that do not rotate
     ## are scaled by `l4_temp` of their position.
     pub attn_temp bool = false
+    ## Mistral 3's temperature (`m3_temp_at`): its scale, 0 for none, and the
+    ## positions of a step of it.
+    pub temp_scale float = 0.0
+    pub temp_floor int = 1
     ## The context the model was trained for, in positions (config.json
     ## `max_position_embeddings`, GGUF `{arch}.context_length`); 0 when the
     ## file does not say. `--gpu-ctx` may not pass it.
@@ -901,6 +905,7 @@ fn qlin(
         tasks: 0,
         fmt: FMT_MLX,
         aux: [],
+        w8: bits == 8 and not accel and w8_on(),
     )
 
 ## `qlin`, with the Q8_0 copy of an 8-bit matrix's weights (q8.ail).
@@ -986,7 +991,7 @@ fn load_model(dir str, act8 bool) Model ! Fail
         return Fail(msg: "{cfg.bits}-bit weights are not supported (4 or 8)")
     if cfg.group % 16 != 0 or cfg.group > 128
         return Fail(msg: "group size {cfg.group} is not supported (a multiple of 16, at most 128)")
-    d := fs.map("{dir}/model.safetensors") else return Fail(msg: "cannot map {dir}/model.safetensors")
+    d := fs.map("{dir}/model.safetensors") else return Fail(msg: mlx_unmapped(dir))
     h := read_header(d)?
     # The 16-bit float type of the file's scales, biases and norms: BF16 or
     # F16, the one of the final norm. One table turns either into floats.
@@ -1416,8 +1421,8 @@ pub fn set_tasks(mut m Model, rows int)
 ## copy replaces the mapped file's matrices (14 groups: 1/7 more bytes than
 ## those matrices). A line on what was done.
 pub fn pad_groups(mut m Model) str
-    if not fused() or m.head.fmt != FMT_MLX or m.head.bits != 4 or m.head.accel
-        return "padded groups: not an MLX 4-bit model on the fused kernels"
+    if not fused() or m.head.fmt != FMT_MLX or not four(m.head) or m.head.accel
+        return "padded groups: not an MLX 4 or 8-bit model on the fused kernels"
     gpr := m.cfg.dim / m.cfg.group
     if gpr % 4 == 0 or m.cfg.dim % m.cfg.group != 0
         return "padded groups: none needed"
@@ -1462,8 +1467,8 @@ fn fit(x List[float], n int) List[float]
 fn pad_qlin(mut raw List[u8], d bytes, q QLin) QLin
     gpr := q.cols / q.group
     gp := (gpr + 3) / 4 * 4
-    rb := q.cols / 2
-    rbp := gp * q.group / 2
+    rb := q.cols * q.bits / 8
+    rbp := gp * q.group * q.bits / 8
     zw := bytes.from_list([0.to_u8() for _ in 0..rbp - rb])
     zs := bytes.from_list([0.to_u8() for _ in 0..2 * (gp - gpr)])
     mut o := q
@@ -1515,9 +1520,6 @@ pub fn shape_from_env(mut m Model)
     if t.starts_with("w") and t.len() > 1
         # `wN`: a run for each of N workers (`set_workers`).
         set_workers(mut m, (t.chars()[1..].join("").to_int() else 1).max(1))
-    elif t == "" and fused() and (env.get("AIL_LLM_HOLD") else "") == "1"
-        # The workers are held (`fit_hold`): one run each.
-        set_workers(mut m, task.threads())
     elif t == "w" or (t == "" and fused())
         set_tasks(mut m, -1)
     elif n := t.to_int()
@@ -1568,20 +1570,28 @@ pub fn fit_threads(args List[str])
         task.set_threads(p)
 
 ## Keeps AIL's workers with this run's parallel regions (`task.hold`, AIL
-## conc.par.30), and gives each worker one run of a one-token product
-## (`shape_from_env`). A small model's token is about 50 regions of a few
-## microseconds each, and a held region needs no queue and no wake. Decode on
-## a 5900X (Windows, `--act 8`), 4, 8 and 12 threads: BLOOM 560M +6, +5, +5%,
-## GPT-2 +8, +5, +9%, one thread level. Off where some cores are slower
-## (`task.cores_slow`): a held region gives each thread a fixed share.
-## `AIL_LLM_HOLD=0` turns it off, `1` on everywhere. The same bits. Called on
-## the main thread before the model loads.
-pub fn fit_hold()
+## conc.par.30) while it decodes, and gives each worker one run of a one-token
+## product. A small model's token is about 50 regions of a few microseconds
+## each, and a held region needs no queue and no wake. Decode on a 5900X
+## (Windows, `--act 8`), 4, 8 and 12 threads: BLOOM 560M +6, +5, +5%, GPT-2
+## +8, +5, +9%, one thread level. Called once the prompt is read: its regions
+## are long, and a held region's fixed shares made them up to 10% slower where
+## another program takes a core (4 cloud cores). Off where some cores are
+## slower (`task.cores_slow`), for the same reason. `AIL_LLM_HOLD=0` turns it
+## off, `1` on everywhere. The same bits. On the main thread; `end_hold` ends it.
+pub fn hold_decode(mut m Model)
     h := env.get("AIL_LLM_HOLD") else ""
     if h == "0" or task.threads() < 2 or (h != "1" and task.cores_slow() > 0)
         return
-    env.set("AIL_LLM_HOLD", "1")
+    if (env.get("AIL_LLM_TASKS") else "") == "" and fused()
+        set_workers(mut m, task.threads())
+    env.set("AIL_LLM_HELD", "1")
     task.hold(true)
+
+## Gives the workers back to the pool's queue (`hold_decode`).
+pub fn end_hold()
+    env.set("AIL_LLM_HELD", "0")
+    task.hold(false)
 
 ## `--act llama` anywhere in `args`: every product rounds its inputs as
 ## llama.cpp's CPU products do (`llama_rounding`), by `AIL_LLM_ROUND=llama`.
@@ -1609,7 +1619,9 @@ fn mlp_fusable(m Model, l Layer) bool
             g,
             l.up,
             dn,
-        ].all(|q| q.fmt == FMT_MLX and q.bits == 4 and not q.accel and q.bias.len() == 0)
+        ].all(|q| q.fmt == FMT_MLX and four(q) and not q.accel and q.bias.len() == 0)
+        and mlx_alike(g, l.up)
+        and not (dn.w8 and (m.fuse_parts or dn.act16 > 0))
         and l.up.rows == g.rows
         and dn.cols == g.rows
         and g.rows % dn.group == 0
@@ -1951,6 +1963,7 @@ fn arch_tm(m Model, tm bool) bool
     (c.act == ACT_SILU or tm and (c.act == ACT_GELU_TANH or c.act == ACT_GELU_ERF))
         and (tm or c.n_rot == 0 or c.n_rot == c.hd)
         and (tm or c.rope_mscale == 1.0)
+        and (tm or c.temp_scale == 0.0)
         and (tm or c.residual_scale == 1.0)
         and (tm or c.logit_scale == 1.0)
         and m.layers.all(|ly| (tm or ly.rope) and (tm or not ly.ln1.is_empty() and not ly.ln2.is_empty()))
@@ -2284,12 +2297,12 @@ fn step_heads(rep int, nkv int, threads int) int
     best
 
 ## The positions from which one token's attention goes to the pool: 128, or
-## fewer where the workers are held (`fit_hold`), whose regions need no queue
+## fewer while the workers are held (`hold_decode`), whose regions need no queue
 ## and no wake. `AIL_LLM_ATT_PAR` sets it (timing).
 fn att_par_from() int
     if v := (env.get("AIL_LLM_ATT_PAR") else "").to_int()
         return v
-    if (env.get("AIL_LLM_HOLD") else "") == "1" then 24 else 128
+    if (env.get("AIL_LLM_HELD") else "") == "1" then 24 else 128
 
 ## The attention of query `q` (`nh` heads of `hd`) over positions `0..n` of a
 ## layer's cache, the heads' outputs in turn.
@@ -3640,7 +3653,8 @@ fn swiglu_part(g List[float], u List[float], a int, b int, f32 bool) List[float]
 ## over MLX 4-bit weights (`one_pass_k`) with as many rows in each, and
 ## down's inputs whole groups of them.
 fn mlp_k_ok(l Layer, nt int) bool
-    one_pass_k([l.gate, l.up, l.down], nt)
+    one_pass_k([l.gate, l.up], nt)
+        and one_pass_k([l.down], nt)
         and l.gate.rows == l.up.rows
         and l.down.cols == l.gate.rows
         and l.gate.rows % l.down.group == 0
@@ -3683,7 +3697,7 @@ fn q_token(m Model, l Layer, q0 List[float], pos int, cs List[float], sn List[fl
 ## True where `q_token` (`queries`) or `k_token` of layer `l` gives its list
 ## back as it is: no norm `nw`, no rotation or reordering, no temperature.
 fn qk_idle(m Model, l Layer, nw List[float], queries bool) bool
-    nw.is_empty() and not l.rope and not m.cfg.rope_perm and not (queries and m.cfg.attn_temp)
+    nw.is_empty() and not l.rope and not m.cfg.rope_perm and not (queries and (m.cfg.attn_temp or m.cfg.temp_scale != 0.0))
 
 ## A token's keys normed and rotated, as `q_token` its queries.
 fn k_token(m Model, l Layer, k0 List[float], pos int, cs List[float], sn List[float]) List[float]
