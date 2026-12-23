@@ -1135,7 +1135,10 @@ input in the region's tasks (measured level). A CPU run on a machine
 whose cores are all alike keeps AIL's workers awake with its parallel loops
 (`task.hold`), with one run of rows a worker: BLOOM 560M and GPT-2 decode +2 to 6% from 4
 threads, six larger models level (5900X, Windows). `AIL_LLM_HOLD=0` turns it off, `AIL_LLM_HOLD=1` on where some
-cores are slower. `AIL_LLM_FEED=passes|blocks|N` and
+cores are slower. Gemma 4's token
+runs its MLP as one region too (`AIL_LLM_G4_STEP=0` keeps the separate stages), and in the
+8-bit mode its two small matrices a layer are read as bf16, the same numbers in half the
+bytes (`AIL_LLM_G4_BF16=0` keeps the file's f32). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
 tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_REC_PASS=N` sets the
 long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
@@ -1404,6 +1407,14 @@ tg48 20.5. `tools/check.sh` all match; the tokens equal llama.cpp's.
 
 PTQ1_0 matrices (28 bytes for 128 weights, a scale each) are rewritten as Q4_0, value for value
 (`ptq1_as_q4_0`), 72 bytes for the 28.
+
+The 1- and 2-bit types Q1_0 (18 bytes for 128 weights) and Q2_0 (18 bytes for 64) become Q4_0 the
+same way (`bits_q4_0`), 72 bytes for the 18 and 36 for the 18. NVFP4 matrices (36 bytes for 64
+weights) become Q6_K, 210 bytes for the 144 of 256 weights, value for value, and F8_E4M3 ones
+F16 (`src/llm/smallfp.ail`). The `.scale` tensor beside either (one number, one an expert or one a
+row) is multiplied into each block's scale (or F8_E4M3's weights) as they are rewritten, rounded to
+half precision. A matrix whose scales half precision can't hold becomes F32 instead, which takes
+more memory at load.
 
 Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
 value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale

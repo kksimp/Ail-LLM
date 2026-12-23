@@ -482,8 +482,16 @@ CPU's tokens at the fifth token of "def fibonacci(n):".
 Files with Hadamard-folded weights (`prism.hadamard.*`, `src/llm/folded.ail`; usually PTQ1_0 or
 another ternary format) hold `W D H` for each matrix `W`, with `D` a sign a column and `H` the
 normalized Walsh-Hadamard matrix of each block of columns: every product's input is turned by the
-same signs and matrix first, and a turned embedding row is turned back. `llama` and `qwen3` files
-whose every layer matrix is folded run, on the CPU only; others are refused with the reason.
+same signs and matrix first, and a turned embedding row is turned back. They run on the CPU, for
+the architectures llama.cpp reads them of: `llama`, `lfm3`, `qwen3`, `qwen3moe`, `qwen35`,
+`qwen35moe`, `qwen3next` and `qwen4exp`. In a file that folds matrices of whole layers, a matrix
+left as it is that reads the same input (a delta net's small gates, a router, or any other) is
+folded at load, in `F32`, so one turned input serves the layer. In a file that folds only the
+experts, only their inputs are turned and the rest of the file stays as it is. A draft block
+(`--helper mtp`) that is not folded takes its inputs plain.
+
+Tensor types past llama.cpp's own (142 and 144 to 149 are in popular Bonsai and Gyro files) belong
+to forks and are refused by number.
 
 ## Runs (159)
 
@@ -1143,6 +1151,7 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | tiny random (Mistral Small 4 is 119B; `tools/tiny_gguf.py mistral4`: absorbed latent attention, YaRN factor 32 over 64 positions with log multiplier 0.0707, softmax experts with a shared expert, Mistral Small 4's tokenizer) | `mistral4` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 | Quark 150M 1M RL | `quark` | F32, Q8_0, Q4_K_M | F32 and Q4_K_M: all match; on 7 texts, one of 2,149 tokens (past the window of 256), the F32 file's next-token log probabilities are within 0.002 of llama.cpp's; Q8_0 and Q4_K_M pick llama.cpp's token on all 6 short texts |
 | Tritfold 0.6B (folded weights) | `qwen3` | PTQ1_0 | all match; on 6 short texts the next token is llama.cpp's and the log probabilities of its four likeliest are within 0.051; 40 greedy tokens equal llama.cpp's |
+| Ternary Bonsai 2 2B (folded weights) | `qwen35` | PTQ1_0 | on 6 short texts the next token is llama.cpp's and the log probabilities of its four likeliest are within 0.080; exact, `--act 8` and `--stepwise` write the same 24 tokens |
 | tiny random (the published files are 44 GB and more; `tools/tiny_gguf.py nemochonk`, also with `--logit-bias`): 5 layers of 64, recurrent layers of 2 heads and two attention layers of 4 heads that pick 8 positions, a dense MLP, none, then 8 experts of 32 (3 used) in a latent width of 32 | `nemochonk` | F32 | all match (both files); 40 tokens after a 20-token and a 420-token prompt equal llama.cpp's on both; next-token log probabilities within 0.013 of llama.cpp's on 7 texts; prefix files same |
 | Aion 1.0 Instruct 2.3B | `aion` | Q8_0 | all match; the prompt ids equal llama.cpp's; on a 2,424-token prompt (past the window of 2,048) the tokens up to the end equal llama.cpp's with `--act llama`; on short prompts the texts part at near ties (0.08 between the two log probabilities) |
 
