@@ -30,6 +30,8 @@ struct G3Mat
     fmt int
     rows int
     cols int
+    ## In gq3_nv.ail's layout, not the file's.
+    packed bool = false
 
 struct G3Layer
     q G3Mat
@@ -73,6 +75,8 @@ pub struct G3Dev
     vcs List[gpu.Buffer] = []
     sc List[gpu.Buffer] = []
     maxn int = 0
+    ## The positions the caches were made for (`recut`).
+    room int = 0
     pub streams int = 0
     eps float
     pub vocab int
@@ -111,7 +115,8 @@ pub struct G3Dev
     ## Attention a threadgroup a key head (`g3_attn_g`: its query heads read the cache once); `AIL_LLM_G3_ATTN=head`
     ## for a threadgroup a query head (`g3_attn`).
     attn_g bool = true
-    ## The caches in half precision (`AIL_LLM_G3_KV=f16`, with `attn_g`).
+    ## The caches in half precision: gq3_nv.ail's kernels unless `AIL_LLM_G3_KV=f32`; else with `AIL_LLM_G3_KV=f16` and
+    ## `attn_g`.
     kv16 bool = false
     ## Prompt passes of more than two tokens: std.gpu.quant's tiled products of the file's blocks (`gemm_k`, SIMD-group
     ## matrices, Metal) by format, the residual added by `g3_add` from `tmp`; empty (`AIL_LLM_G3_PREFILL=rows`, or a device
@@ -133,6 +138,10 @@ pub struct G3Dev
     ## each step encoded while the one before it runs (`spin` for not).
     parts bool = false
     pub ahead bool = false
+    ## The part of `upload_ms` before the first weight: the device and the kernels.
+    pub kernels_ms int = 0
+    ## The steps' kernels on NVIDIA cards, for weights repacked at load (gq3_nv.ail).
+    nv G3Nv? = none
 
 fn g3_fmt_ok(fmt int) bool
     fmt == FMT_Q8_0 or fmt == FMT_Q6_K or fmt == FMT_Q4_K or fmt == FMT_F16 or fmt == FMT_F32
@@ -200,9 +209,13 @@ fn g3_weights(dev gpu.Device, d bytes, off int, n int, copy bool) gpu.Buffer ! g
         return dev.upload_range(d, off, n)?
     dev.map_range(d, off, n)?
 
-fn g3_mat(dev gpu.Device, m Model, q QLin) G3Mat ! Fail
+fn g3_mat(dev gpu.Device, m Model, q QLin, nv G3Nv?) G3Mat ! Fail
     if not g3_fmt_ok(q.fmt)
         return Fail(msg: "--gpu-token g3: a matrix in format {q.fmt}, not Q8_0, Q6_K, Q4_K, F16 or F32")
+    if v := nv
+        b := v.pack(dev, m.d, q.woff, q.rows, q.cols) else err
+            return Fail(msg: "--gpu-token g3: {err}")
+        return G3Mat(w: b, fmt: q.fmt, rows: q.rows, cols: q.cols, packed: true)
     n := q.rows * g3_row_bytes(q.fmt, q.cols)
     # The file's own pages (no copy), or with AIL_LLM_G3_COPY=1 a copy the
     # system cannot page out.
@@ -210,6 +223,18 @@ fn g3_mat(dev gpu.Device, m Model, q QLin) G3Mat ! Fail
     w := g3_weights(dev, m.d, q.woff, n, copy) else err
         return Fail(msg: "--gpu-token g3: {err}")
     G3Mat(w: w, fmt: q.fmt, rows: q.rows, cols: q.cols)
+
+## Whether every matrix of `m` is Q6_K in whole groups of four rows, as gq3_nv.ail's kernels take them, with at least two
+## query heads of 64 or 128 numbers a key head (a power of two of them).
+fn g3_nv_fits(m Model) bool
+    c := m.cfg
+    ok := |q QLin| q.fmt == FMT_Q6_K and q.rows % 4 == 0 and q.cols % 256 == 0
+    c.hd % 64 == 0
+        and c.hd <= 128
+        and c.n_heads % c.n_kv == 0
+        and [1, 2, 4, 8].contains(c.n_heads / c.n_kv)
+        and ok(m.head)
+        and m.layers.all(|l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down].all(ok))
 
 ## The plan for `m` (a dense Qwen3 with per-head q and k norms), with no
 ## caches yet (`with_kv`).
@@ -229,6 +254,17 @@ pub fn g3_open(m Model) G3Dev ! Fail
     if not ["row", "tg"].contains(form)
         return Fail(msg: "--gpu-token g3: AIL_LLM_G3_GEMV={form}: row or tg")
     fast := dev.msl_simd() and form != "tg"
+    # All-Q6_K models on NVIDIA cards run on gq3_nv.ail's kernels; where those make the prompts' products too (`lean`), only
+    # the norm, rotation, attention and SwiGLU of prompt passes are taken from here, and the rest is not compiled.
+    kv := env.get("AIL_LLM_G3_KV") else ""
+    nv := if fast and g3_nv_on(dev) and g3_nv_fits(m) then g3_nv_open(
+        dev,
+        c.n_heads / c.n_kv,
+        c.hd,
+        c.ffn.max(c.n_heads * c.hd) * c.dim / 256 * 210,
+        kv != "f32",
+    ) else none
+    lean := if v := nv then v.raw == none else false
     gm := if fast then G3_SIMD_MSL else G3_GEMV_MSL
     g16 := gm.replace("G3_NT", G3_T.to_str())
     g2 := gm.replace("G3_NT", "2")
@@ -236,22 +272,12 @@ pub fn g3_open(m Model) G3Dev ! Fail
     q16 := qb.replace("G3_NT", G3_T.to_str())
     q2 := qb.replace("G3_NT", "2")
     sm := if fast and (env.get("AIL_LLM_G3_SMALL") else "") != "tree" then G3_SMALL_SIMD_MSL else ""
-    lib := dev.library("{G3_MSL}\n{g16}\n{g2}\n{q16}\n{q2}\n{sm}") else err
+    src := if lean then "{G3_MSL}\n{sm}" else "{G3_MSL}\n{g16}\n{g2}\n{q16}\n{q2}\n{sm}"
+    lib := dev.library(src) else err
         return Fail(msg: "--gpu-token g3: kernels: {err}")
     mut ps := Map[str, gpu.Pipeline]()
-    for e in [
-        "g3_rms",
-        "g3_prep",
-        "g3_prep_h",
-        "g3_attn",
-        "g3_attn_g",
-        "g3_attn_gh",
-        "g3_attn_p",
-        "g3_attn_f",
-        "g3_attn_c",
-        "g3_swiglu",
-        "g3_add",
-    ]
+    few := ["g3_rms", "g3_prep", "g3_prep_h", "g3_swiglu"]
+    for e in (if lean then few else few.concat(["g3_attn", "g3_attn_g", "g3_attn_gh", "g3_attn_p", "g3_attn_f", "g3_attn_c", "g3_add"]))
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "--gpu-token g3: {e}: {err}")
     if sm != ""
@@ -259,7 +285,7 @@ pub fn g3_open(m Model) G3Dev ! Fail
             ps[e] = lib.pipeline(dev, e) else err
                 return Fail(msg: "--gpu-token g3: {e}: {err}")
     stem := if fast then "g3_gemv_simd" else "g3_gemv"
-    for nt in [G3_T, 2]
+    for nt in (if lean then List[int]() else [G3_T, 2])
         ps["g3_gemv_{nt}"] = lib.pipeline(dev, "{stem}_{nt}") else err
             return Fail(msg: "--gpu-token g3: {stem}_{nt}: {err}")
         qs := if fast then "g3_q6b_simd" else "g3_q6b_tg"
@@ -272,26 +298,9 @@ pub fn g3_open(m Model) G3Dev ! Fail
             fs := if fast then "g3_q6b_{e}_simd" else "g3_q6b_{e}_tg"
             ps["g3_q6b_{e}_{nt}"] = lib.pipeline(dev, "{fs}_{nt}") else err
                 return Fail(msg: "--gpu-token g3: {fs}_{nt}: {err}")
-    mut layers := List[G3Layer]()
-    for l in m.layers
-        if l.qn.len() != c.hd or l.kn.len() != c.hd or l.moe != none
-            return Fail(msg: "--gpu-token g3: dense layers with q and k norms of one head only")
-        layers.push(G3Layer(
-            q: g3_mat(dev, m, l.q)?,
-            k: g3_mat(dev, m, l.k)?,
-            v: g3_mat(dev, m, l.v)?,
-            o: g3_mat(dev, m, l.o)?,
-            gate: g3_mat(dev, m, l.gate)?,
-            up: g3_mat(dev, m, l.up)?,
-            down: g3_mat(dev, m, l.down)?,
-            ln1: g3_buf(dev, l.ln1)?,
-            ln2: g3_buf(dev, l.ln2)?,
-            qn: g3_buf(dev, l.qn)?,
-            kn: g3_buf(dev, l.kn)?,
-        ))
     # The tiled products of prompt passes where the device makes them (Metal): every format of the layers.
     mut gks := Map[int, gpu.Pipeline]()
-    if fast and (env.get("AIL_LLM_G3_PREFILL") else "") != "rows"
+    if fast and not lean and (env.get("AIL_LLM_G3_PREFILL") else "") != "rows"
         for f in [FMT_Q6_K, FMT_Q8_0, FMT_Q4_K]
             k := if f == FMT_Q6_K then 6 else if f == FMT_Q8_0 then 8 else 4
             # A device that cannot make them keeps the row products.
@@ -299,6 +308,28 @@ pub fn g3_open(m Model) G3Dev ! Fail
                 gks[f] = pl
             else
                 break
+    # For `AIL_LLM_G3_SKIP`, as "nv attn", "nv mv 2" and so on.
+    if v := nv
+        for k in v.ps.keys()
+            ps["nv {k}"] = v.ps[k]
+    t_kernels := time.now_ms() - t0
+    mut layers := List[G3Layer]()
+    for l in m.layers
+        if l.qn.len() != c.hd or l.kn.len() != c.hd or l.moe != none
+            return Fail(msg: "--gpu-token g3: dense layers with q and k norms of one head only")
+        layers.push(G3Layer(
+            q: g3_mat(dev, m, l.q, nv)?,
+            k: g3_mat(dev, m, l.k, nv)?,
+            v: g3_mat(dev, m, l.v, nv)?,
+            o: g3_mat(dev, m, l.o, nv)?,
+            gate: g3_mat(dev, m, l.gate, nv)?,
+            up: g3_mat(dev, m, l.up, nv)?,
+            down: g3_mat(dev, m, l.down, nv)?,
+            ln1: g3_buf(dev, l.ln1)?,
+            ln2: g3_buf(dev, l.ln2)?,
+            qn: g3_buf(dev, l.qn)?,
+            kn: g3_buf(dev, l.kn)?,
+        ))
     mut gcs := Map[int, gpu.Pipeline]()
     coop := env.get("AIL_LLM_G3_COOP") else ""
     if gks.len() > 0 and coop != "0" and dev.coop_matrix()
@@ -308,10 +339,9 @@ pub fn g3_open(m Model) G3Dev ! Fail
                 gcs[f] = pl
             else
                 break
-    t := g3_pass(gks.len() > 0, gcs.len() > 0)
     metal := fast and not dev.spirv()
     enc := env.get("AIL_LLM_G3_ENC") else ""
-    kv16 := (env.get("AIL_LLM_G3_KV") else "") == "f16"
+    kv16 := if nv == none then kv == "f16" else kv != "f32"
     f0 := m.layers[0].q.fmt
     whole := m.head.fmt == f0 and m.layers.all(
         |l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down].all(|q| q.fmt == f0),
@@ -320,11 +350,15 @@ pub fn g3_open(m Model) G3Dev ! Fail
     for l in m.layers
         norms.push(l.ln1)
         norms.push(l.ln2)
+    t := g3_pass(lean or gks.len() > 0, lean or gcs.len() > 0)
+    head := g3_mat(dev, m, m.head, nv)?
+    if v := nv
+        v.loaded()
     G3Dev(
         dev: dev,
         ps: ps,
         layers: layers,
-        head: g3_mat(dev, m, m.head)?,
+        head: head,
         lnf: g3_buf(dev, m.norm)?,
         inv: g3_buf(dev, m.inv_freq)?,
         x: g3_zero(dev, t * c.dim)?,
@@ -370,6 +404,7 @@ pub fn g3_open(m Model) G3Dev ! Fail
         parts: metal and enc != "wait",
         ahead: metal and enc != "wait" and enc != "spin",
         upload_ms: time.now_ms() - t0,
+        kernels_ms: t_kernels,
         skip: g3_skip(ps),
         invf: m.inv_freq,
         split: (env.get("AIL_LLM_G3_SPLIT") else "").to_int() else 4096,
@@ -381,6 +416,7 @@ pub fn g3_open(m Model) G3Dev ! Fail
             and c.n_heads % c.n_kv == 0
             and c.n_heads / c.n_kv <= 8
             and c.n_heads / c.n_kv * c.hd <= 1024,
+        nv: nv,
     )
 
 ## The plan with new caches for `streams` streams of `maxn` positions (any
@@ -395,17 +431,17 @@ pub fn G3Dev.with_kv(self, streams int, maxn int) G3Dev ! Fail
         cn := if self.half_kv() then (n + 1) / 2 else n
         d.kcs.push(g3_zero(self.dev, cn)?)
         d.vcs.push(g3_zero(self.dev, cn)?)
-    d.sc = [g3_zero(self.dev, self.pt * self.nh * maxn)?]
+    d.room = streams * maxn
+    d.sc = if self.nv == none then [g3_zero(self.dev, self.pt * self.nh * maxn)?] else []
     d.streams = streams
     d.maxn = maxn
     if (env.get("AIL_LLM_G3_ROPE") else "") != "trig"
         half := self.hd / 2
+        inv := self.invf
+        rows := [g3_turns(inv, half, p) par for p in 0..maxn]
         mut tb := List[float]()
-        for p in 0..maxn
-            for i in 0..half
-                tb.push((p.to_float() * self.invf[i]).cos())
-            for i in 0..half
-                tb.push((p.to_float() * self.invf[i]).sin())
+        for r in rows
+            tb.extend(r)
         d.rope = g3_buf(self.dev, tb)?
     if self.attn_s
         d.nch = (maxn + G3_CH - 1) / G3_CH
@@ -421,7 +457,23 @@ fn G3Dev.walk(self) gpu.Pipeline?
 
 ## Whether the caches are in half precision.
 fn G3Dev.half_kv(self) bool
-    self.kv16 and (self.attn_g or self.walk() != none)
+    self.kv16 and (self.nv != none or self.attn_g or self.walk() != none)
+
+## The cosines, then the sines, of position `p`'s rotation.
+fn g3_turns(inv List[float], half int, p int) List[float]
+    mut r := [(p.to_float() * inv[i]).cos() for i in 0..half]
+    r.extend([(p.to_float() * inv[i]).sin() for i in 0..half])
+    r
+
+## The plan with its caches, made as one stream, cut anew for `streams` streams of `maxn` positions, all empty: none where they
+## do not fit.
+pub fn G3Dev.recut(self, streams int, maxn int) G3Dev?
+    if self.kcs.is_empty() or self.streams != 1 or self.sc.len() > 0 or self.attn_s or streams * maxn > self.room
+        return none
+    mut d := self
+    d.streams = streams
+    d.maxn = maxn
+    d
 
 ## Gives the caches' memory back.
 pub fn G3Dev.drop_kv(self)
@@ -563,25 +615,60 @@ fn G3Dev.gk_bt(self, a G3Mat) int
     if self.coop(a) then G3_PT else 32
 
 ## Whether `a`'s product for `nt` tokens goes into the fused Q6_K dispatches (`g3_q6b_qkv`, `g3_q6b_gu`): rows by
-## `g3_q6b`, where the tiled products do not take the pass; `AIL_LLM_G3_FUSE=0` keeps one dispatch a matrix.
+## `g3_q6b`, where the tiled products do not take the pass; `AIL_LLM_G3_FUSE=0` keeps one dispatch a matrix. Those read the
+## file's layout, so never a repacked matrix.
 fn G3Dev.fuse(self, a G3Mat, nt int) bool
     a.fmt == FMT_Q6_K
+        and not a.packed
         and self.q6b
         and self.fused
         and a.rows % 2 == 0
         and not (nt > 2 and self.gks.contains(a.fmt))
 
+## The tensor-core product of a repacked matrix (gq3_nv.ail), added onto `out` with `add`, where the device makes it.
+fn G3Dev.nv_gemm(self, a G3Mat, x gpu.Buffer, out gpu.Buffer, nt int, add bool) gpu.Job?
+    if v := self.nv
+        if a.packed and v.raw == none
+            return v.gemm(a.w, x, out, a.rows, a.cols, nt, add)
+    none
+
+## `prod`, after unpacking a repacked matrix (gq3_nv.ail) into the plan's scratch for it.
+fn G3Dev.prods(self, a G3Mat, x gpu.Buffer, out gpu.Buffer, nt int, rows int) List[gpu.Job]
+    if j := self.nv_gemm(a, x, out, nt, false)
+        return [j]
+    mut js := self.unpacked(a)
+    js.push(self.prod(self.filed(a), x, out, false, nt, 0, rows, rows))
+    js
+
+## `a` in the file's layout, once `unpacked(a)` ran.
+fn G3Dev.filed(self, a G3Mat) G3Mat
+    if v := self.nv
+        if a.packed and v.raw != none
+            return G3Mat(w: v.raw else a.w, fmt: a.fmt, rows: a.rows, cols: a.cols)
+    a
+
+## The job that unpacks `a`, if it is repacked.
+fn G3Dev.unpacked(self, a G3Mat) List[gpu.Job]
+    if v := self.nv
+        if a.packed
+            if raw := v.raw
+                return [v.unpack(raw, a.w, a.rows, a.cols)]
+    List[gpu.Job]()
+
 ## `x += mat . in` for the `nt` tokens: the tiled product into `tmp` and `g3_add` where prompt passes have it, else the
 ## row product adding in place.
 fn G3Dev.prod_res(self, a G3Mat, inp gpu.Buffer, nt int) List[gpu.Job]
+    if j := self.nv_gemm(a, inp, self.x, nt, true)
+        return [j]
+    mut js := self.unpacked(a)
     if nt > 2
         if gp := self.gk(a)
             if tb := self.tmp
                 n := nt * self.dim
-                return [
+                js.extend([
                     gquant.gemm_k_job(
                         gp,
-                        a.w,
+                        self.filed(a).w,
                         inp,
                         inp,
                         tb,
@@ -595,8 +682,10 @@ fn G3Dev.prod_res(self, a G3Mat, inp gpu.Buffer, nt int) List[gpu.Job]
                         [],
                     ),
                     gpu.Job(p: self.ps["g3_add"], bufs: [self.x, tb], consts: [n], n: n),
-                ]
-    [self.prod(a, inp, self.x, true, nt, 0, self.dim, self.dim)]
+                ])
+                return js
+    js.push(self.prod(self.filed(a), inp, self.x, true, nt, 0, self.dim, self.dim))
+    js
 
 ## Runs the tokens `toks` (at most `pt`), token `t` of stream `st[t]` at
 ## position `pos[t]`; with `head`, the logits of rows `r0 .. r0 + nrows` of
@@ -612,6 +701,47 @@ pub fn G3Dev.run(
     nrows int,
 ) List[List[float]] ! Fail
     self.run_last(m, toks, st, pos, head, false, r0, nrows)
+
+## The logits of stream 0 with guidance against stream 1, u + cfg (c - u) in single precision, for a step of `tok` on both.
+pub fn G3Dev.guided(
+    self,
+    m Model,
+    tok int,
+    pos List[int],
+    r0 int,
+    nrows int,
+    cfg float,
+) List[float] ! Fail
+    if v := self.nv
+        self.put(m, [tok, tok], [0, 1], pos)?
+        mut js := self.nv_jobs(v, 2, true, false, r0, nrows)
+        js.push(gpu.Job(
+            p: v.ps["mix"],
+            bufs: [self.logits],
+            consts: [nrows, g3_bits(cfg)],
+            n: nrows,
+        ))
+        self.dev_run(js)?
+        return self.take(1, nrows)[0]
+    ls := self.run(m, [tok, tok], [0, 1], pos, true, r0, nrows)?
+    c := cfg.to_f32().to_float()
+    f := |x float| x.to_f32().to_float()
+    [f(ls[1][i] + f(c * f(ls[0][i] - ls[1][i]))) for i in 0..nrows]
+
+## The tokens' embeddings, streams and positions, for a pass's jobs to read.
+fn G3Dev.put(self, m Model, toks List[int], st List[int], pos List[int]) ! Fail
+    mut xs := List[float]()
+    mut tpv := List[int]()
+    for t in 0..toks.len()
+        if pos[t] >= self.maxn or st[t] >= self.streams
+            return Fail(msg: "--gpu-token g3: past the {self.maxn} positions of a stream's cache")
+        xs.extend(embed_row(m, toks[t]))
+        tpv.push(st[t])
+        tpv.push(pos[t])
+    self.x.write_f32(xs)
+    self.tp.write_i32(tpv)
+    if self.kcs.len() != self.layers.len()
+        return Fail(msg: "--gpu-token g3: no caches (with_kv)")
 
 ## `run`; with `last`, the logits of the last token alone (a prompt pass).
 pub fn G3Dev.run_last(
@@ -633,7 +763,8 @@ pub fn G3Dev.run_last(
     self.take(if last then 1 else toks.len(), nrows)
 
 ## Runs `js` and waits: on Metal in four command buffers, so the device starts while the last are encoded.
-fn G3Dev.dev_run(self, js List[gpu.Job]) ! Fail
+fn G3Dev.dev_run(self, all List[gpu.Job]) ! Fail
+    js := if self.skip.len() == 0 then all else [j for j in all if not self.skip.contains(j.p)]
     if not self.parts
         self.dev.run_all(js) else err
             return Fail(msg: "--gpu-token g3: {err}")
@@ -659,30 +790,17 @@ pub fn G3Dev.take(self, n int, nrows int) List[List[float]]
     all := self.logits.read_f32(n * nrows)
     [all[t * nrows..(t + 1) * nrows] for t in 0..n]
 
-## Writes a pass's tokens (`toks[t]` of stream `st[t]` at `pos[t]`) for its jobs to read.
-pub fn G3Dev.put(self, m Model, toks List[int], st List[int], pos List[int]) ! Fail
-    nt := toks.len()
-    mut xs := List[float]()
-    mut tpv := List[int]()
-    for t in 0..nt
-        if pos[t] >= self.maxn or st[t] >= self.streams
-            return Fail(msg: "--gpu-token g3: past the {self.maxn} positions of a stream's cache")
-        xs.extend(embed_row(m, toks[t]))
-        tpv.push(st[t])
-        tpv.push(pos[t])
-    self.x.write_f32(xs)
-    self.tp.write_i32(tpv)
-
 ## The jobs of a pass of `nt` tokens, the same for every position (`run_last` for the rest).
 fn G3Dev.jobs(self, nt int, head bool, last bool, r0 int, nrows int) List[gpu.Job] ! Fail
     if s := self.st
         if nt <= 2 and not last
             return self.step_jobs(s, nt, head, r0, nrows)
+    if v := self.nv
+        if nt <= 2
+            return self.nv_jobs(v, nt, head, last, r0, nrows)
     mut js := List[gpu.Job]()
     qd := self.nh * self.hd
     kd := self.nkv * self.hd
-    if self.kcs.len() != self.layers.len()
-        return Fail(msg: "--gpu-token g3: no caches (with_kv)")
     for li in 0..self.layers.len()
         l := self.layers[li]
         fq := self.fuse(l.q, nt) and self.fuse(l.k, nt) and self.fuse(l.v, nt)
@@ -723,9 +841,9 @@ fn G3Dev.jobs(self, nt int, head bool, last bool, r0 int, nrows int) List[gpu.Jo
                 tg: if self.fast then 128 else 32,
             ))
         else
-            js.push(self.prod(l.q, self.h, self.qb, false, nt, 0, qd, qd))
-            js.push(self.prod(l.k, self.h, self.kb, false, nt, 0, kd, kd))
-            js.push(self.prod(l.v, self.h, self.vb, false, nt, 0, kd, kd))
+            js.extend(self.prods(l.q, self.h, self.qb, nt, qd))
+            js.extend(self.prods(l.k, self.h, self.kb, nt, kd))
+            js.extend(self.prods(l.v, self.h, self.vb, nt, kd))
         js.extend(self.attn_jobs(li, nt))
         js.extend(self.prod_res(l.o, self.o2, nt))
         fg := self.fuse(l.gate, nt) and self.fuse(l.up, nt)
@@ -764,8 +882,8 @@ fn G3Dev.jobs(self, nt int, head bool, last bool, r0 int, nrows int) List[gpu.Jo
                 tg: if self.fast then 128 else 32,
             ))
         else
-            js.push(self.prod(l.gate, self.h, self.gb, false, nt, 0, self.ffn, self.ffn))
-            js.push(self.prod(l.up, self.h, self.ub, false, nt, 0, self.ffn, self.ffn))
+            js.extend(self.prods(l.gate, self.h, self.gb, nt, self.ffn))
+            js.extend(self.prods(l.up, self.h, self.ub, nt, self.ffn))
             js.push(gpu.Job(
                 p: self.ps["g3_swiglu"],
                 bufs: [self.gb, self.ub],
@@ -776,19 +894,22 @@ fn G3Dev.jobs(self, nt int, head bool, last bool, r0 int, nrows int) List[gpu.Jo
     # The head of every token of a step; of the last token alone in a prompt pass (`last`).
     hn := if last then 1 else nt
     if head
-        if last
-            js.push(gpu.Job(
-                p: self.ps["g3_rms"],
-                bufs: [self.x, self.lnf, self.h],
-                consts: [self.dim, g3_bits(self.eps)],
-                n: 256,
-                tg: 256,
-                offs: [(nt - 1) * self.dim * 4],
-            ))
+        if v := self.nv
+            js.push(self.nv_head(v, hn, (nt - hn) * self.dim * 4, r0, nrows))
         else
-            js.push(self.rms(self.x, self.lnf, self.h, nt))
-        js.push(self.prod(self.head, self.h, self.logits, false, hn, r0, nrows, nrows))
-    if self.skip.len() == 0 then js else [j for j in js if not self.skip.contains(j.p)]
+            if last
+                js.push(gpu.Job(
+                    p: self.ps["g3_rms"],
+                    bufs: [self.x, self.lnf, self.h],
+                    consts: [self.dim, g3_bits(self.eps)],
+                    n: 256,
+                    tg: 256,
+                    offs: [(nt - 1) * self.dim * 4],
+                ))
+            else
+                js.push(self.rms(self.x, self.lnf, self.h, nt))
+            js.push(self.prod(self.head, self.h, self.logits, false, hn, r0, nrows, nrows))
+    js
 
 ## The norms, rotation, cache writes and attention of layer `li`'s `nt` tokens.
 fn G3Dev.attn_jobs(self, li int, nt int) List[gpu.Job]
@@ -878,6 +999,14 @@ fn G3Dev.attn_jobs(self, li int, nt int) List[gpu.Job]
                 consts: [self.hd, self.nch],
                 n: nt * self.nh * 128,
                 tg: 128,
+            ))
+        elif v := self.nv
+            js.push(gpu.Job(
+                p: v.ps["attn pass"],
+                bufs: [self.q2, self.tp, kc, vc, self.o2],
+                consts: [self.nkv, self.maxn, g3_bits(1.0 / self.hd.to_float().sqrt())],
+                n: nt * self.nkv * G3N_SGP * 32,
+                tg: G3N_SGP * 32,
             ))
         else
             js.push(gpu.Job(
@@ -1005,6 +1134,97 @@ fn G3Dev.step_rms(self, s G3Step, w gpu.Buffer, nt int) gpu.Job
         n: 256 * nt,
         tg: 256,
     )
+
+## The logits of `hn` tokens of `x`, from byte `at` on: the last norm and the head's rows in one dispatch.
+fn G3Dev.nv_head(self, v G3Nv, hn int, at int, r0 int, nrows int) gpu.Job
+    v.mv(
+        "head {hn}",
+        self.head.w,
+        self.x,
+        at,
+        self.lnf,
+        self.logits,
+        self.dim,
+        self.head.rows,
+        r0,
+        nrows,
+        false,
+        g3_bits(self.eps),
+    )
+
+## A pass of one or two tokens by gq3_nv.ail's kernels: five dispatches a layer, each product with the norm before it.
+fn G3Dev.nv_jobs(self, v G3Nv, nt int, head bool, last bool, r0 int, nrows int) List[gpu.Job]
+    mut js := List[gpu.Job]()
+    qd := self.nh * self.hd
+    kd := self.nkv * self.hd
+    eps := g3_bits(self.eps)
+    nb := self.dim / 256
+    for li in 0..self.layers.len()
+        l := self.layers[li]
+        js.push(gpu.Job(
+            p: v.ps["qkv {nt}"],
+            bufs: [l.q.w, l.k.w, l.v.w, self.x, l.ln1, self.qb, self.kb, self.vb],
+            consts: [nb, qd / 4, kd / 4, G3N_ONE, eps],
+            n: g3_nv_n(qd / 4 + kd / 2),
+            tg: 128,
+        ))
+        js.push(gpu.Job(
+            p: v.ps["attn"],
+            bufs: [
+                self.qb,
+                self.kb,
+                self.vb,
+                l.qn,
+                l.kn,
+                self.rope else self.inv,
+                self.tp,
+                self.kcs[li],
+                self.vcs[li],
+                self.o2,
+            ],
+            consts: [self.nkv, self.maxn, g3_bits(1.0 / self.hd.to_float().sqrt()), eps],
+            n: nt * self.nkv * G3N_SG * 32,
+            tg: G3N_SG * 32,
+        ))
+        js.push(v.mv(
+            "mv {nt}",
+            l.o.w,
+            self.o2,
+            0,
+            l.ln2,
+            self.x,
+            qd,
+            self.dim,
+            0,
+            self.dim,
+            true,
+            0,
+        ))
+        js.push(gpu.Job(
+            p: v.ps["gu {nt}"],
+            bufs: [l.gate.w, l.up.w, self.x, l.ln2, self.gb],
+            consts: [nb, self.ffn / 4, G3N_ONE, eps],
+            n: g3_nv_n(self.ffn / 2),
+            tg: 128,
+        ))
+        js.push(v.mv(
+            "mv {nt}",
+            l.down.w,
+            self.gb,
+            0,
+            l.ln2,
+            self.x,
+            self.ffn,
+            self.dim,
+            0,
+            self.dim,
+            true,
+            0,
+        ))
+    if head
+        hn := if last then 1 else nt
+        js.push(self.nv_head(v, hn, (nt - hn) * self.dim * 4, r0, nrows))
+    js
 
 ## Feeds `toks` to stream `s` from position `pos0` in passes of `pt`; the
 ## logits of rows `r0 .. r0 + nrows` after the last.
