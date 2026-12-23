@@ -2463,8 +2463,12 @@ by role. A segment that fails on the device runs on the CPU.
 - `AIL_DEMUCS_GPU` takes words, to compare: `plain` (the kernels without SIMD groups), `half`
   (the products' keys rounded to halves in the tile), `pf` (a step's loads ahead of the
   step before's products), `ftr1` (attention's rows a SIMD group: 8, not 16), `fbk16`, `fbk64`
-  (its positions a block, not 32; `fbk64` is too big for an M2). On an M2 (four rounds, 180 s) `pf ftr1`,
+  (its positions a block, not 32; `fbk64` is too big for an M2), `dense` (the transformer's linear
+  layers on AIL's `std.gpu.dense` products), `bk32` (those layers in `dmg_mm` with 32 columns a step,
+  not 16; neither is timed on an M2 yet). On an M2 (four rounds, 180 s) `pf ftr1`,
   the default until 2026-12-22, takes a median of 10.7 s, the default now 9.8 s, `fbk16 ftr1` 9.7 s.
+- The activations share as few device buffers as their lifetimes allow: 265 MB a segment in place of
+  658 MB, the same output bytes.
 - `DM_PROF=1` prints the load's parts, each segment's times (input, device, wait, output) and the
   stems' writing, `DM_PROF=kernels` also the device time of one segment by kernel, each job run alone.
 - `tools/media/demucs_gpu_sim.sh` runs the two Metal kernels as C++ against a
