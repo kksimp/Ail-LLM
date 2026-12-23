@@ -284,6 +284,9 @@ takes only such a cache) and refused, before anything goes to the device, below 
 context the model was trained for when its file gives one (config.json
 `max_position_embeddings`, GGUF `{arch}.context_length`). The load line names the size. AIL's
 batched pass takes any position up to the cache's quickly (kksimp/ail#2468).
+With `--gpu-token q35` and neither the flag nor the variable, the cache grows by 4096 positions at a time when a prompt
+and its `-n` need more, up to the trained context and an eighth of the machine's memory; what it holds stays, and a
+line names the new size. A 4B model's takes 32 KiB a position.
 
 The device memory grows with N. The cache is N x layers x 2 x n_kv x hd x 2 bytes (keys and
 values as halves). The `std` forms' batched pass (`Prefiller`) adds an attention scratch of
@@ -424,15 +427,24 @@ The gated delta net's value heads stay in Hugging Face's order (value head `h` r
 not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
 prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 
-Qwen 3's (`qwen3`) goes the same way, and OLMoE's (`olmoe`), a mixture of experts: stacked
-(`switch_mlp`) or one tensor an expert, its 4-bit experts run as a GGUF mixture's do
-(`src/llm/moemlx.ail`; prompts in passes of 128 tokens or more, each expert once for its
-tokens). Qwen 2's, Llama's and Mistral's (`qwen2`, `llama`, `mistral`) have the plain decoder's
-layout and its own loader (`load_model`), with Llama 3's rotation scaling (`rope_scaling` of
-type `llama3`). Every other `model_type`, another scaling (`linear`, `yarn`), a sliding window
-or an activation other than `silu` is refused by name when the model loads, since its tensors
-may have the plain decoder's names and need more than it does with them; a GGUF file of the
-model may still run.
+Qwen 3's (`qwen3`), Granite's (`granite`) and Gemma 3's (`gemma3`, its vision tower not read,
+and `gemma3_text`) go the same way, and mixtures of experts: OLMoE's (`olmoe`), Qwen 3 MoE's
+(`qwen3_moe`), Qwen 3.5 MoE's (`qwen3_5_moe`) and Granite MoE's (`granitemoe`). Stacked (`switch_mlp`)
+or one tensor an expert, their 4-bit experts run as a GGUF mixture's do (`src/llm/moemlx.ail`;
+prompts in passes of 128 tokens or more, each expert once for its tokens). Qwen 2's, Llama's
+and Mistral's (`qwen2`, `llama`, `mistral`) have the plain decoder's layout and its own loader
+(`load_model`), with Llama 3's rotation scaling (`rope_scaling` of type `llama3`). Every other
+`model_type`, another scaling (`linear`, `yarn`), a sliding window or an activation other than
+`silu` is refused by name when the model loads, since its tensors may have the plain decoder's
+names and need more than it does with them; a GGUF file of the model may still run.
+
+8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
+router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
+(`src/llm/wide8.ail`): a byte is a low and a high half, so the matrix is a 4-bit one of twice
+the columns whose inputs are `x` and `16 * x`. They take the multi-token passes, the blocks and
+`--act 8` as 4-bit matrices do (a router's inputs stay exact there). `AIL_LLM_W8=0` runs them on
+the older scalar rows, for comparing; the two round the inputs differently, both far finer than
+the weights.
 
 **ACE-Step's planner.** `ail-llm ace-lm --models DIR --request JSON` is acestep.cpp's `ace-lm`
 (`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
@@ -468,6 +480,27 @@ costs outside the model).
 Same request and seeds (tempo, key and metre left to the planner): every run plans 115 BPM in
 C# major. acestep.cpp's planner takes half the logical cores (2 here: 172.3 s for the 3-min song); these
 rows give it 4 (a one-line local patch of `backend_cpu_n_threads`).
+
+`--device` other than `CPU` (the engine passes `MTL0`) runs the planner on the GPU
+(`src/llm/gq3.ail`: std.gpu, Metal on macOS, CUDA or Vulkan elsewhere): the guided and the
+unguided stream in one pass a step, the GGUF blocks (Q8_0, Q6_K, Q4_K, F16, F32) read in place,
+phase 2's head over the end and code rows only. Its forms, each with a switch to the older one:
+
+| Part | Default | Switch |
+|---|---|---|
+| Q6_K rows | CUDA and Vulkan: two rows a 32-lane group, the quants read once for every token of the pass (`g3_q6b`; the fused and split rows below build on it); Metal: a row a SIMD group (faster there) | `AIL_LLM_G3_Q6=item\|b` |
+| q, k, v and gate, up, SwiGLU | one dispatch each group (Q6_K) | `AIL_LLM_G3_FUSE=0` |
+| o and down in steps | a row pair's columns over four SIMD groups, up to 4,096 rows | `AIL_LLM_G3_SPLIT=0` (`=N` rows) |
+| fused products' SIMD groups a row pair | 1 | `AIL_LLM_G3_SPQKV=2\|4`, `AIL_LLM_G3_SPGU=2\|4` |
+| prompt passes | tensor-core tiles (`gemm_c`) of 256 tokens where the device has them, else std.gpu.quant's tiled products of 64 | `AIL_LLM_G3_COOP=0\|nodown`, `AIL_LLM_G3_PT=N`, `AIL_LLM_G3_PREFILL=rows` |
+| attention | a threadgroup a query head, in steps with the norms and rotation in the same dispatch (`g3_attn_f`) | `AIL_LLM_G3_ATTN=head\|kv\|split`, `AIL_LLM_G3_FATTN=0` |
+| norms and rotation | SIMD sums, the rotation from a host table | `AIL_LLM_G3_SMALL=tree`, `AIL_LLM_G3_ROPE=trig` |
+| caches | f32 | `AIL_LLM_G3_KV=f16` (half precision, opt-in) |
+
+`AIL_LLM_G3_SKIP=g3_rms_s,..` leaves those kernels out of every run, to time what each costs (the
+logits are then wrong). `AIL_LLM_ACE_CHECK=N` prints the largest CPU/GPU logit difference over the
+first `N` prompt tokens and over steps of one and two streams; `AIL_LLM_ACE_BENCH=N` times a
+256-token prompt and `N` two-stream steps from positions 0 and 1000.
 
 **The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8]` runs
 acestep.cpp's `ace-synth` text side (`src/media/ace_front.ail`, ported from its MIT sources):
@@ -936,7 +969,7 @@ form fast (2026-12-12, tables above); it stays the default for heads that `q8_0`
 
 ## 8-bit activations, an opt-in mode (`--act 8`)
 
-By default the inputs of every 4-bit layer are rounded to 22-bit integers, which keeps the
+By default the inputs of every 4-bit layer (and 8-bit MLX one) are rounded to 22-bit integers, which keeps the
 output on the reference's numbers. `--act 8` (also `serve ... --act 8`) rounds each group
 of 64 inputs to `i8` by its largest magnitude instead. One token is then one lane of AIL's
 `block_u4i8` kernel instead of three, in decode and in prefill. That covers every layer's
@@ -1145,7 +1178,7 @@ input in the region's tasks (measured level). A mixture's token
 keeps its experts' products in reused buffers (`AIL_LLM_MOE_STEP=0` makes lists of them, the
 same numbers). A CPU run on a machine
 whose cores are all alike keeps AIL's workers awake with its parallel loops
-(`task.hold`), with one run of rows a worker: BLOOM 560M and GPT-2 decode +2 to 6% from 4
+while it decodes (`task.hold`; the prompt is read without), with one run of rows a worker: BLOOM 560M and GPT-2 decode +2 to 6% from 4
 threads, six larger models level (5900X, Windows). `AIL_LLM_HOLD=0` turns it off, `AIL_LLM_HOLD=1` on where some
 cores are slower. With the workers held, one token's
 attention goes to the pool from 24 positions, else from 128 (`AIL_LLM_ATT_PAR=N`). Gemma 4's token
@@ -1210,8 +1243,8 @@ Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
 token give the same bits as each other, inside the mode, but not the default path's (outputs within
-about 5e-6 relative; greedy tokens may part where two are close). The options that reshape scores (a
-cap, a window, ALiBi, sinks) keep the default path. Measured on 4 cloud threads, `--act 8`: 993 tokens
+about 5e-6 relative; greedy tokens may part where two are close). Attention sinks (gpt-oss) take their
+share after each head: `attend_f16` also gives a row's largest score and sum. ALiBi keeps the default path. Measured on 4 cloud threads, `--act 8`: 993 tokens
 71.6 to 88.8 tok/s, 4,452 tokens 49.2 to 80.3 tok/s (processor time 290 s to 181 s; attention 41.3 s to
 9.2 s); 2026-12-13, 1.5B Q4_K_M `--act 8` on 4 cloud threads, single precision as the 8-bit default:
 2,042 tokens 81 to 111 tok/s, 4,086 tokens 57 to 80 (decode at that length 14.6 to 18.8), the same greedy
@@ -1239,6 +1272,7 @@ A model can be one GGUF file in place of a model directory, in every command:
 ./run.sh FILE.gguf "Write hello world in AIL" --chat
 ./run.sh serve FILE.gguf
 ./run.sh join FIRST.gguf OUT.gguf  # one file from a model split into parts (NAME-00001-of-00005.gguf)
+./run.sh join MLX_MODEL_DIR         # an MLX directory's model-0000N-of-0000M.safetensors as one model.safetensors in it
 ./run.sh gguf FILE.gguf            # print the metadata and the tensors by type
 ./run.sh align MODEL_DIR [OUT_DIR] # MLX directory: pad the weight file's header so the GPU can map it (below)
 tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
@@ -2279,8 +2313,9 @@ AIL fix (a task blocked in `io.read_line` stalls the garbage collector).
 `--http` decodes concurrent requests together. Between passes the engine takes every request
 waiting and feeds its prompt (the first one takes the active cache with the prefix logic and
 the memo; the others get a sealed copy of the saved or live cache that shares the most with
-their prompt; while others are live a long prompt is fed 64 ids at a time between their
-passes), then runs one pass over the weights for all live requests (`steps_streams`:
+their prompt; while others are live, prompts are fed between their passes, 64 ids for each
+live request in all: 64 of the prompt that came first and the rest of the shortest, so that
+short prompts are answered before the last long one is read), then runs one pass over the weights for all live requests (`steps_streams`:
 up to 5 tokens exact, 16 with `--act 8`, each request on its own cache and with its own
 seeded sampler). Spare token slots of a pass go to drafts from repeats, one at a time to the
 request whose next drafted token is likeliest to be chosen, while that raises the tokens a
@@ -2288,6 +2323,12 @@ pass is expected to give for its cost. A request alone is decoded exactly as bef
 passes and drafts), work ahead runs only when no request is live, and every answer is token
 for token the one the request gets alone (`./run.sh samebits` checks it; `tools/share.py`
 measures K clients, solo against shared).
+
+With `"stream": true` the answer comes as Server-Sent Events, in the OpenAI form: a `data:`
+line with the next piece of `choices[0].text` after each pass, a last one with
+`finish_reason`, `ids` and `usage`, then `data: [DONE]`. A request whose client leaves is
+stopped at the next piece, and a client that reads nothing for 2 seconds while its socket is
+full is dropped.
 
 One JSON object per line on standard input:
 
@@ -3230,6 +3271,8 @@ src/llm/mlxg.ail       an MLX directory read as a GGUF file (Qwen 3.5): metadata
 src/llm/gmoe.ail       the mixtures' experts on the GPU (`--gpu-moe exact`): block kernels, folds, a pass's tokens batched
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
+src/llm/mlx_gemma.ail  Gemma 3's configuration from an MLX directory
+src/llm/wide8.ail      8-bit MLX matrices read as 4-bit ones of twice the columns
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/ssm.ail        state-space layers (Mamba, Mamba 2 and the hybrids): convolution, selective scan, the recurrent state in the cache
 src/llm/lfm.ail        LFM2's short convolutions (`lfm2`, `lfm2moe`) and their state beside the KV cache

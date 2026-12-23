@@ -367,6 +367,9 @@ other engine ran in the same session.
 | song of 30 s, SFT Q8_0, 50 steps, guidance 7 | 57.27, 56.31 s (DiT 47.0, 46.8; decode 6.1) | f7e737e9, two runs | acestep.cpp 5212e209: 84.71, 83.70, 85.76 s (DiT 50.5; decode 20.1 to 20.2) | same session, alternating |
 | song of 180 s, the same | 334.23 s (DiT 294.1, decode 33.2) | f7e737e9, one run | acestep.cpp 461.71 s (DiT 317.7, decode 127.9), one run | same session |
 | final songs with less memory in the decode (#587), 30 s and 180 s | 55.33, 56.02 s (DiT 46.3, 46.5; decode 5.8, 5.5) and 331.09 s (DiT 292.1, decode 32.5) | 3e6b654, two runs and one | as above | earlier the same day |
+| plan of a 180 s song, 0.6B Q8_0 planner (#502), each program's own total, `--max-seq 4096`, 2026-12-23 | 17.50, 17.23, 18.72 s; footprint 845 MB | 9154238d | acestep.cpp 17.79, 17.77, 17.76 s; 1,792 MB (program on an external drive, so not wall time) | same session, alternating |
+| the same before #502 | 20.27, 19.64, 20.68 s; 996 MB | 2c1b4f00 | as above | same session |
+| plan of a 30 s song | 5.33, 5.25, 5.28 s; 721 MB | 9154238d | acestep.cpp 7.31, 7.30, 7.39 s; 1,792 MB | same session, alternating |
 | stems of 180 s | 9.77 s | the options 8ff581be makes the default, median of 4 | demucs-mlx 10.6 s, one run | earlier the same day |
 | the same | 10.47 s | a69483f4, one run | as above | as above |
 | the same | 10.20, 10.22, 10.43, 10.19, 9.99 s | f7e737e9 | demucs-mlx 1.6.1: 10.90, 11.43, 10.97 s | same session, alternating |
@@ -388,6 +391,8 @@ other engine ran in the same session.
 | lyric assistant, prompt of 198 tokens | 1,249 and 1,211 ms | a69483f4 | mlx-lm 1,010 to 1,024 ms | earlier the same day |
 | lyric assistant, prompt of 198 tokens | 834, 828, 825 ms; load 2,345, 2,437, 2,441 ms; 34.4, 34.7, 35.0 tok/s | ce095770 | mlx-lm 0.32.2: 1,021, 1,012, 1,009 ms; 2,345, 2,318, 2,560 ms; 32.9, 32.8, 32.9 tok/s | same session, alternating |
 | lyric assistant, prompt of 1,043 tokens | 4,254, 4,249, 4,295 ms; load 2,495, 2,247, 2,595 ms; 33.7, 33.6, 33.1 tok/s | ce095770 | mlx-lm 0.32.2: 4,241, 4,265, 4,227 ms; 2,257, 2,148, 2,565 ms; 32.4, 32.1, 32.1 tok/s | same session, alternating |
+| lyric assistant, prompt of 198 tokens | 830, 829, 829 ms; load 2,293, 2,473, 2,381 ms; 35.0, 35.2, 35.0 tok/s; footprint 2,660 MB | 548c68b2, 2026-12-23 | mlx-lm 0.32.2: 1,029, 1,024, 1,007 ms; 2,492, 2,324, 2,568 ms; 32.8, 33.0, 33.0 tok/s; 3,451 MB | same session, alternating |
+| lyric assistant, prompt of 1,043 tokens | 4,031, 4,024, 4,025 ms; load 2,399, 2,378, 2,349 ms; 33.7, 33.7, 33.6 tok/s; footprint 2,647 MB | 548c68b2, 2026-12-23 | mlx-lm 0.32.2: 4,345, 4,235, 4,231 ms; 2,278, 2,238, 2,509 ms; 32.0, 32.1, 32.4 tok/s; 4,136 MB | same session, alternating |
 
 acestep.cpp runs with `--vae-chunk 256 --vae-overlap 32` on this machine (its default decode does not fit in 8 GB). Whole
 commands are timed, start and load included. Two more demucs-mlx runs were
