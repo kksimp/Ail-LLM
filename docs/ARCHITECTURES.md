@@ -485,8 +485,8 @@ have them: the layouts and the codebook (`src/llm/trellis_table.ail`, written by
 `tools/gen_trellis.py`) are those of its fork at https://gitlab.com/agentionai-group/llama.cpp (MIT,
 Copyright (c) 2023-2026 The ggml authors), and the tests hold the fork's own test vectors. The exact
 mode's products are dequantized rows; `--act 8` has its own (`src/llm/trellis_k.ail`): the weights as
-16-bit numbers, as in the fork's CPU product, and a row read once for all the tokens of a run. Files made for states of another width than 15 bits (`agention.trellis.state_bits`,
-or none named) are refused, as the fork refuses them. In Gyro files the experts alone have these types,
+16-bit numbers, as in the fork's CPU product, and a row read once for all the tokens of a run. Files made
+for states of another width than 15 bits (`agention.trellis.state_bits`, or none named) are refused, as the fork refuses them. In Gyro files the experts alone have these types,
 and are folded.
 
 Files with Hadamard-folded weights (`prism.hadamard.*`, `src/llm/folded.ail`; usually PTQ1_0 or
