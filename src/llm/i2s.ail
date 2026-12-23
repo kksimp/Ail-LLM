@@ -1,0 +1,252 @@
+# I2_S, the ternary type of Microsoft's bitnet.cpp, and its BitNet files
+# (`general.architecture` is `bitnet-b1.58`). llama.cpp has neither. The
+# layout was read off the published file, whose weights are those of the
+# packed checkpoint (microsoft/bitnet-b1.58-2B-4T, MIT licensed).
+#
+# A matrix is 64 bytes for 256 weights and, after all of them, one scale for
+# the whole matrix, an f32 (padded to 32 bytes). Byte `j` of each 32 holds
+# the codes (the weight's sign plus 1) of weights `j`, `32 + j`, `64 + j` and
+# `96 + j` of 128, from its top bits down: TQ2_0's order with the four pairs
+# of bits the other way round. Products are stq.ail's, on TQ2_0 blocks whose
+# `d` is 1, times the scale: TQ2_0's half could not hold it exactly. The
+# input is put in the codes' order, not the codes in the input's.
+
+FMT_I2_S := 33
+
+## The bytes of the scale and its padding.
+I2S_TAIL := 32
+
+## The types whose products run on TQ2_0 blocks made as they are needed (`stq_rows`).
+fn as_tq2(fmt int) bool
+    fmt == FMT_STQ1_0 or fmt == FMT_I2_S
+
+## The `cols` weights at byte `at` of `d`, scale `s`, pushed to `w`.
+fn i2s_row(mut w List[float], d bytes, at int, cols int, s float)
+    for b in 0..cols / 128
+        for l in 0..4
+            for j in 0..32
+                w.push((((d.u8(at + 32 * b + j) >> (6 - 2 * l)) & 3) - 1).to_float() * s)
+
+## `blocks` times 256 weights at byte `at` of `d` as TQ2_0 blocks from byte
+## `o` of `out`, `d` 1, for inputs in `i2s_order`: the codes as they are.
+fn i2s_as_tq2(mut out List[u8], o int, d bytes, at int, blocks int)
+    for b in 0..blocks
+        p := o + 66 * b
+        lane.U8x32.load(d, at + 64 * b).as_i16x16().store_u8(mut out, p)
+        lane.U8x32.load(d, at + 64 * b + 32).as_i16x16().store_u8(mut out, p + 32)
+        # 1.0 as a half.
+        out[p + 64] = 0.to_u8()
+        out[p + 65] = 0x3c.to_u8()
+
+## An input in the order in which I2_S codes are TQ2_0's: of each 128
+## numbers, the four runs of 32 backwards.
+fn i2s_order(x List[float]) List[float]
+    mut y := List[float]()
+    y.reserve(x.len())
+    for b in 0..x.len() / 128
+        for l in 0..4
+            a := 128 * b + 32 * (3 - l)
+            y.extend(x[a..a + 32])
+    y
+
+## The I2_S matrices of a `bitnet` block with its gate squared, whose scales
+## can move into the block's norms.
+I2S_FOLDED := ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"]
+
+## Whether the matrix `n` of `g` becomes TQ2_0 at load (two to three times as
+## fast as `stq_rows`, which copies the blocks every time; `AIL_LLM_WIDEN=0`:
+## no). TQ2_0's `d` is the scale rounded to a half, as in the TQ2_0 files
+## llama.cpp makes: up to 0.05% off. Exact mode allows that only where
+## `i2s_fold` makes up for it; `--act 8`, which rounds each input to 8 bits,
+## everywhere.
+fn i2s_widens(g Gguf, n str, act8 bool) bool
+    i2s_is(g, n) and not iq_widen_off() and (act8 or i2s_folds(g, n))
+
+## Whether what the half lost of `n`'s scale can go into the norms around the
+## matrix (`i2s_fold`), so nothing may stand between the two: all seven
+## matrices of the block are I2_S, without biases, with both inner norms, and
+## the gate's activation is ReLU squared.
+fn i2s_folds(g Gguf, n str) bool
+    p := i2s_block(n) else return false
+    m5_text(g, "general.architecture") == "bitnet"
+        and bitnet_act(g) == ACT_RELU_SQR
+        and [
+            "attn_norm",
+            "attn_sub_norm",
+            "ffn_sub_norm",
+        ].all(|v| g.tensors.contains("{p}.{v}.weight"))
+        and I2S_FOLDED.all(
+            |m| i2s_is(g, "{p}.{m}.weight") and not g.tensors.contains("{p}.{m}.bias"),
+        )
+
+fn i2s_is(g Gguf, n str) bool
+    t := g.tensors.get(n) else return false
+    t.dtype == "I2_S" and t.shape.len() == 2
+
+## `blk.7` of `blk.7.attn_q.weight` where the matrix is one of `I2S_FOLDED`.
+fn i2s_block(n str) str?
+    ps := n.split(".")
+    if ps.len() == 4 and ps[0] == "blk" and I2S_FOLDED.contains(ps[2]) and ps[3] == "weight"
+        return "blk.{ps[1]}"
+    none
+
+fn i2s_scale(d bytes, t TensorInfo) float
+    d.f32_le(t.off + t.nbytes - I2S_TAIL)
+
+## `s` as the half a TQ2_0 block has for it.
+fn i2s_half(s float) bytes
+    mut h := List[u8]()
+    h.push_f16_le(s)
+    bytes.from_list(h)
+
+## The matrix `t` as TQ2_0: each byte's four codes the other way round, and
+## the scale's half.
+fn i2s_tq2(d bytes, t TensorInfo) List[u8]
+    blocks := (t.nbytes - I2S_TAIL) / 64
+    h := i2s_half(i2s_scale(d, t))
+    low := lane.U8x32.splat(0x03)
+    mid := lane.U8x32.splat(0x0c)
+    mut out := [0.to_u8() for _ in 0..blocks * 66]
+    for b in 0..blocks
+        for k in 0..2
+            x := lane.U8x32.load(d, t.off + 64 * b + 32 * k)
+            outer := x.shr(6).bit_and(low).bit_or(x.bit_and(low).shl(6))
+            inner := x.shr(2).bit_and(mid).bit_or(x.bit_and(mid).shl(2))
+            outer.bit_or(inner).as_i16x16().store_u8(mut out, 66 * b + 32 * k)
+        out[66 * b + 64] = h[0]
+        out[66 * b + 65] = h[1]
+    out
+
+## Gives the norms of `g`, whose I2_S matrices in `g0` (bytes `d0`) became
+## TQ2_0, what the halves lost: `r` is a scale over its half. The output's
+## and the down matrix's go into the inner norm before them. The product of
+## q's and k's goes into the norm before both, half to each (its square
+## root); that norm also feeds v, and a factor on v, the gate or up is one on
+## the whole input of an inner RMSNorm, which takes it out again.
+fn i2s_fold(mut g Gguf, d0 bytes, g0 Gguf) ! Fail
+    for n in g0.names
+        p := i2s_block(n) else continue
+        if not n.ends_with(".attn_q.weight") or not i2s_folds(
+            g0,
+            n,
+        ) or g.tensors[n].dtype != "TQ2_0"
+            continue
+        r := |m str| i2s_lost(d0, g0.tensors["{p}.{m}.weight"])
+        for v, k in {
+            "attn_norm": (r("attn_q") * r("attn_k")).sqrt(),
+            "attn_sub_norm": r("attn_output"),
+            "ffn_sub_norm": r("ffn_down"),
+        }
+            w := gvec(d0, g0, "{p}.{v}.weight")?
+            g.vecs["{p}.{v}.weight"] = [x * k for x in w]
+
+fn i2s_lost(d bytes, t TensorInfo) float
+    s := i2s_scale(d, t)
+    h := i2s_half(s).f16_le(0)
+    if h == 0.0 then 1.0 else s / h
+
+## Renames a `bitnet-b1.58` header, or one of bitnet.cpp's later name
+## `bitnet-25`, in place to llama.cpp's `bitnet`; any
+## other header is left alone. The model's gate goes through the square of
+## ReLU (`hidden_act` relu2), where llama.cpp's `bitnet` has SiLU: that stays
+## under a key of its own (`bitnet_act`). Its writer named no pre-tokenizer;
+## a vocabulary with Llama 3's start token has Llama 3's.
+fn bitnet158_alias(mut g Gguf)
+    arch := m5_text(g, "general.architecture")
+    if arch != "bitnet-b1.58" and arch != "bitnet-25"
+        return
+    mut meta := Map[str, GVal]()
+    for k, v in g.meta
+        tail := k.strip_prefix("{arch}.") else
+            meta[k] = v
+            continue
+        meta["bitnet.{tail}"] = v
+    g.meta = meta
+    set_str(mut g, "general.architecture", "bitnet")
+    set_str(mut g, "bitnet.gate_act", "relu2")
+    bos := if v := meta.get("tokenizer.ggml.bos_token_id") then v.i else -1
+    if m5_text(
+        g,
+        "tokenizer.ggml.model",
+    ) == "gpt2" and not meta.contains("tokenizer.ggml.pre") and bos == 128000
+        set_str(mut g, "tokenizer.ggml.pre", "llama-bpe")
+
+## The gate's activation of a `bitnet` file (`Config.act`).
+fn bitnet_act(g Gguf) int
+    if m5_text(g, "bitnet.gate_act") == "relu2" then ACT_RELU_SQR else ACT_SILU
+
+## Two rows of 512 of any codes 0 to 2, and the scale.
+fn i2s_test_matrix(s float) bytes
+    mut b := List[u8]()
+    for j in 0..256
+        x := j * 37 + j * j
+        b.push(((x % 3) | ((x / 3 % 3) << 2) | ((x / 9 % 3) << 4) | ((x / 27 % 3) << 6)).to_u8())
+    b.push_f32_le(s)
+    for _ in 0..28
+        b.push(7.to_u8())
+    bytes.from_list(b)
+
+@test fn i2s_blocks_are_the_same_in_tq2_0()
+    d := i2s_test_matrix(1.0)
+    assert_eq(d.len(), gguf_nbytes("I2_S", 1024))
+    mut raw := [0.to_u8() for _ in 0..4 * 66]
+    i2s_as_tq2(mut raw, 0, d, 0, 4)
+    mut w := List[float]()
+    i2s_row(mut w, d, 0, 1024, 1.0)
+    assert_eq(i2s_order(w), tq_row(bytes.from_list(raw), FMT_TQ2_0, 0, 1024))
+    # Byte 0: codes of weights 96, 64, 32 and 0 from its low bits up.
+    assert_eq(w[0], ((d.u8(0) >> 6) - 1).to_float())
+    assert_eq(w[96], ((d.u8(0) & 3) - 1).to_float())
+
+@test fn i2s_matrix_as_tq2_0()
+    s := 1.2188547849655151
+    d := i2s_test_matrix(s)
+    t := TensorInfo(dtype: "I2_S", shape: [2, 512], off: 0, nbytes: d.len())
+    mut w := List[float]()
+    i2s_row(mut w, d, 0, 1024, s)
+    v := tq_row(bytes.from_list(i2s_tq2(d, t)), FMT_TQ2_0, 0, 1024)
+    r := i2s_lost(d, t)
+    assert(r != 1.0 and (r - 1.0).abs() < 0.0005)
+    for j in 0..1024
+        assert((v[j] * r - w[j]).abs() < 1e-12)
+
+@test fn i2s_products_match_the_rows()
+    s := 1.2188547849655151
+    d := i2s_test_matrix(s)
+    for act8 in [false, true]
+        mut m := test_glin(0, 2, 512, FMT_I2_S, 0, 0)
+        m.soff = 256
+        m.act8 = act8
+        m.bias = [0.5, -0.25]
+        xs := [[((j * 37 + n * 11) % 101 - 50).to_float() / 7.0 for j in 0..512] for n in 0..5]
+        ys := dq_matvecs(d, m, xs)
+        for n in 0..5
+            assert_eq(dq_matvec(d, m, xs[n]), ys[n])
+            for r in 0..2
+                w := dq_row(d, m, r)
+                assert(w.all(|v| v == 0.0 or v.abs() == s))
+                mut size := 0.0
+                for j in 0..512
+                    size += (w[j] * xs[n][j]).abs()
+                tol := if act8 then 1e-2 else 1e-5
+                assert((ys[n][r] - xs[n].dot(w) - m.bias[r]).abs() <= tol * size)
+
+@test fn bitnet158_header_renamed()
+    for arch in ["bitnet-b1.58", "bitnet-25"]
+        mut g := Gguf(
+            version: 3,
+            meta: Map[str, GVal](),
+            tensors: Map[str, TensorInfo](),
+            names: [],
+        )
+        set_str(mut g, "general.architecture", arch)
+        set_str(mut g, "tokenizer.ggml.model", "gpt2")
+        set_int(mut g, "tokenizer.ggml.bos_token_id", 128000)
+        set_int(mut g, "{arch}.block_count", 2)
+        bitnet158_alias(mut g)
+        assert_eq(m5_text(g, "general.architecture"), "bitnet")
+        assert_eq(m5_text(g, "tokenizer.ggml.pre"), "llama-bpe")
+        assert_eq(meta_float(g, "bitnet.block_count", 0.0), 2.0)
+        assert_eq(bitnet_act(g), ACT_RELU_SQR)
+        set_str(mut g, "bitnet.gate_act", "")
+        assert_eq(bitnet_act(g), ACT_SILU)

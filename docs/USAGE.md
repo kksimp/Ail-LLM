@@ -457,6 +457,9 @@ Gemma 4's files (`gemma4`, `gemma4_unified`, `gemma4_text`), with or without exp
 llama.cpp's `gemma4` does (`src/llm/mlx_gemma4.ail`); their vision and audio parts are not read.
 The table of per-layer embeddings (E2B, E4B) stays in the mapped file, a row read at a time.
 
+Gemma 3n's files (`gemma3n`) run as llama.cpp's `gemma3n` does (`src/llm/mlx_gemma3n.ail`,
+`src/llm/gemma3n.ail`); their vision and audio parts are not read.
+
 Mistral 3's files (`mistral3`, its vision tower not read, and `ministral3`) run as llama.cpp's
 `mistral3` does (`src/llm/mlx_mistral3.ail`), with YaRN's rotation. Past the original context
 (16,384 tokens for Ministral 3) the model scales its queries by a temperature of the position,
@@ -466,10 +469,38 @@ Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run 
 `muse-glimmer` does (`src/llm/mlx_glimmer.ail`, `src/llm/glimmer.ail`).
 
 Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`) and LFM2's (`lfm2`,
-its mixture `lfm2_moe`, and the text of `lfm2_vl`) are described in `src/llm/mlx_small.ail`. Phi's
-long-context files rotate by their short factors at every position: Hugging Face and llama.cpp do so up to the
-original context (4,096 tokens) and take the long ones past it, mlx-lm takes the long ones
-always, so its text may differ.
+its mixture `lfm2_moe`, and the text of `lfm2_vl`) are described in `src/llm/mlx_small.ail`.
+Files with LongRoPE (Phi 3's, 3.5's and 4's long-context ones, GGUF and MLX; `src/llm/longrope.ail`) have two sets
+of rotation factors. A text of up to the original context (4,096 tokens) takes the short ones, a longer one the long
+ones at every position, as in Hugging Face. When a chat or an output grows past that length its text is read
+again once, so the next token waits for that; its numbers are then those of the whole text read at once, also for
+`serve`'s kept prompts. llama.cpp chooses by the size of its context instead (`-c`): it gives the same numbers with
+a context of 4,096 for short texts and a larger one for long texts. mlx-lm always takes the long ones, so its short texts
+may differ. `--gpu-token` holds at most the original context for these files; past it the CPU goes on.
+
+GLM 4.7 Flash's files (`glm4_moe_lite`) and DeepSeek 2's and 3's (`deepseek_v2`, `deepseek_v3`) run as
+llama.cpp's `deepseek2` does, with the heads' matrices stacked (`embed_q`, `unembed_out`) or in one
+(`kv_b_proj`); see `src/llm/mlx_mla.ail`. Unlike llama.cpp's graph, DeepSeek 3's picks its experts
+from its best groups (`n_group`), as mlx-lm and Hugging Face do; DeepSeek 2's larger model, whose
+groups are chosen otherwise, is refused. Laguna's files (`laguna`) with a gate a head are described in
+`src/llm/mlx_laguna.ail`. Their full layers rotate with YaRN's own magnitude, as mlx-lm and llama.cpp
+have it, whatever `attention_factor` says.
+
+Nemotron-H's files (`nemotron_h`, dense and its mixtures) and Granite 4.0's (`granitemoehybrid`) are
+described in `src/llm/mlx_ssm.ail`. mlx-lm limits the step of Granite's Mamba layers to at least 0.001
+where the configuration gives no limit; Hugging Face, llama.cpp and this program do not, so its text
+may differ.
+
+Ling 3's files (`bailing_hybrid`, the ones with `short_conv_kernel_size`) run as llama.cpp's
+`bailingmoe3` does (`src/llm/mlx_ling.ail`), in both layouts they come in: mlx-lm's names, and the older
+ones with `kv_b_proj` whole. The limits of the SwiGLU (`expert_swiglu_limit_list`, which Ling 3.1 flash has) are applied
+as llama.cpp does; mlx-lm 0.32.2 and the model's published code leave them out, so their text may differ. The draft layers (`mtp.*`)
+are not read. Ling 2.5, which has the same type and another attention, is refused.
+
+MiniMax M3's files (`minimax_m3_vl`, the text part) run as llama.cpp's `minimax-m3` does
+(`src/llm/mlx_mm3.ail`, `src/llm/mm3.ail`), its sparse attention among it. The vision tower and the
+projectors are not read. Join the published files' parts with `ail-llm join` first. Checked against
+mlx-lm 0.32.2 on tiny random models, and the published files' layouts; no published file has been run.
 
 Inkling 2's files (`inkling2`, `inkling2_loop`) run as llama.cpp's graphs of the same names do
 (`src/llm/mlx_inkling.ail`, `src/llm/inkling.ail`), from a directory of one file or several (no
@@ -495,6 +526,17 @@ file takes the disk and the memory of a 4- or 8-bit one. It is a temporary file,
 in the directory `AIL_LLM_WIDEN_CACHE` names, or in memory with `AIL_LLM_WIDEN_MEM=1` or where the
 disk has no room. 5- and 6-bit weights keep their lowest 1 or 2 bits apart from the other 4, so
 `--act 8` rounds them about as it does 8-bit ones.
+Leave `--act 8` off for 2-bit weights (it is off unless given, in `serve` and the chat window too): their
+scales are large, so rounding the inputs shows; on a 2-bit file it changed the first token of 3 of 4 prompts.
+
+MLX's small floats (`quantization.mode` `mxfp4`, `mxfp8` or `nvfp4`) run in every model type whose
+4-bit files do, but for Qwen 4 (`src/llm/mlx_fp.ail`). The weights are written once more as the model
+loads, where the widened files above go and kept in the same way, every value the same: MXFP4 as
+GGUF's MXFP4 (1.0 times the file), NVFP4 as Q6_K (1.46 times) and MXFP8 as BF16 (1.94 times). Q6_K
+takes rows of whole blocks of 256; an NVFP4 matrix whose rows are not (Nemotron's 2,688) becomes BF16
+too, 3.5 times the file. Experts have to be stacked, as mlx-lm writes them. A file may also hold
+matrices of the usual kind, of 2 to 6 or 8 bits, widened as above; beside Q6_K their bf16 scales and
+biases become F16, and those below 2^-17 are rounded to a multiple of 2^-24.
 
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
 router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
@@ -651,6 +693,10 @@ read from a copy goes in other passes than one read from the start, so a near ti
 other way. On an M2, a 4B model and prompts of about 3,076 tokens that share 3,057 (2026-12-22): in `serve` the first
 token came after 12.4 s, 4.5 s for the second prompt and 0.11 to 0.16 s from the third on; started anew with
 `--prefix-file` (174 MB) a whole reply took 4.1 to 4.5 s from the third on, 16.1 s without.
+`serve --prefix-dir DIR` keeps such files for a server that is started again: once two prompts have parted after
+512 tokens or more, what they share is written after the answer (`src/llm/gq35_dir.ail`), and a new `serve` reads it
+from there at the first prompt that starts with it. Each kind of prompt has a file, six at most (the one used longest ago
+goes); use one directory for each model, since files made with other weights or `--gpu-token` precision are removed. It only saves time: without the directory the answers are the same.
 In greedy runs the device picks the next token's embedding row itself, so each step is
 committed while the one before it runs (`AIL_LLM_Q35_PIPE=0`: one at a time, as `chat` does).
 `AIL_LLM_Q35_STREAM="GU=8,4,4,1 HEAD=8,4,4,4"` sets `gemv_s`'s shape for some kinds of product
@@ -1537,17 +1583,38 @@ against the Q4_0 widening: `--act 8` 9.1-9.8 -> 20.3-20.6 and 6.1-6.2 -> 18.0-19
 -> 8.2-8.6 and 3.5-3.9 -> 6.1, peak memory 3.85 -> 2.48 GB; llama.cpp on the same box: pp64 36,
 tg48 20.5. `tools/check.sh` all match; the tokens equal llama.cpp's.
 
-PTQ1_0 matrices (28 bytes for 128 weights, a scale each) are rewritten as Q4_0, value for value
-(`ptq1_as_q4_0`), 72 bytes for the 28.
+PTQ1_0 matrices (28 bytes for 128 weights, a scale each) are rewritten value for value as TQ2_H,
+a form only for memory: 2-bit codes and the same scale, 34 bytes for the 28 (`src/llm/tq2h.ail`),
+so that a 27B file of 6 GB takes about 7. So are PQ2_0 ones (34 bytes, also a 2-bit code a weight),
+which only PrismML's fork of llama.cpp has (its Ternary Bonsai files). With `--act 8` they become
+Q4_0 instead (`ptq1_as_q4_0`, `bits_q4_0`), 72 bytes, whose kernels read a prompt about twice as
+fast, as long as the weights then fill no more than three quarters of the memory available
+(8 GiB where the system doesn't say). `AIL_LLM_PTQ=small` or `AIL_LLM_PTQ=q4_0` picks one of the
+two always; a run with weights on a GPU has Q4_0.
 
-The 1- and 2-bit types Q1_0 (18 bytes for 128 weights) and Q2_0 (18 bytes for 64) become Q4_0 the
-same way (`bits_q4_0`), 72 bytes for the 18 and 36 for the 18, and so does PQ2_0 (34 bytes for 128,
-72 as Q4_0), which only PrismML's fork of llama.cpp has (its Ternary Bonsai files). NVFP4 matrices (36 bytes for 64
+The 1- and 2-bit types Q1_0 (18 bytes for 128 weights) and Q2_0 (18 bytes for 64) become Q4_0,
+value for value (`bits_q4_0`), 72 bytes for the 18 and 36 for the 18. NVFP4 matrices (36 bytes for 64
 weights) become Q6_K, 210 bytes for the 144 of 256 weights, value for value, and F8_E4M3 ones
 F16 (`src/llm/smallfp.ail`). The `.scale` tensor beside either (one number, one an expert or one a
 row) is multiplied into each block's scale (or F8_E4M3's weights) as they are rewritten, rounded to
 half precision. A matrix whose scales half precision can't hold becomes F32 instead, which takes
 more memory at load.
+
+The types of ROCmFPX and Super Roc files (`src/llm/rocmfp.ail`), which llama.cpp doesn't have, are
+rewritten the same way, value for value, with their `.scale` tensors: ROCmFP4 (GGUF type 101, 17
+bytes for 32 4-bit floats) as Q5_0, 22 bytes; its form with two scales (type 100, 18 bytes) as Q6_K,
+26.25 bytes, or F16 where Q6_K can't hold the scales; and the 8-bit one (type 103, 33 bytes) as Q8_0,
+34 bytes. So a 30B ROCmFP4 file of 15 GB takes about 20.
+
+ATX files (`src/llm/atx.ail`), made for the llamAmpere fork, store 16 rows together with their
+columns turned by a Hadamard matrix: GGUF types 116, 117 and 114 (3, 4 and 5 bits a weight) and 129
+and 130 (3 and 4 bits with fewer scales) are read from overlapping 16-bit states, type 131 (6.5
+bits) from pairs of levels. The experts run from the file as they are, in both modes on the same
+kernels. The other matrices become Q8_0 as the file loads, value for value, and what reads the same
+inputs is turned with them, so a file with such matrices (Qwen 4's, not Inkling 2's) is written out
+once at each load. `AIL_LLM_ATX=q8_0` makes the experts Q8_0 too: about twice as fast to decode, for
+twice the memory or more. The files' types 151 and 155 and those of Qwen 3.8 (110 to 112, 118 to
+128) can't be read yet.
 
 Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
 value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
@@ -1566,6 +1633,8 @@ read are let go, so a load never holds much more than the widened weights. A 1.5
 box (400-token prompt, 64 tokens): IQ3_S peaks at 1.5 GB instead of 4.2, IQ1_M 1.5 instead of
 3.7, Q5_0 1.8 instead of 5.6, TQ2_0 1.1 instead of 2.6, Q4_1 1.2 instead of 3.0, and the output
 is the same. Where a mapped file cannot be removed (Windows) the next load removes it.
+The file holds only the tensors that change; it is mapped behind the model's own file and the others
+stay there. On Windows, and with `AIL_LLM_WIDEN_WHOLE=1`, it holds the whole model as rewritten.
 So a load may write up to `AIL_LLM_WIDEN_MAX` MiB to that directory for a mixture's experts, and more
 for a larger file whose matrices widen: `TMPDIR` (`TEMP` on Windows) moves it to another disk, and
 `AIL_LLM_WIDEN=0` turns off the widening of IQ3_S, IQ4_NL and Q5_0. The file is written only when it
@@ -1652,7 +1721,8 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
   the scan of each state-space layer, each gated delta net and RWKV's wkv run a run at a
   time, a part of the heads a task over every token, with the state changed in place and
   only the states the cache can go back to kept (the run's last few, and its marks or
-  checkpoints). The same numbers as token by token. RWKV's and the gated delta net's
+  checkpoints). A prompt with a Mamba-2 layer goes so from 2 tokens, one with a Mamba-1
+  layer from 5, the others past one pass (`rec_run_min`, src/llm/prefill.ail). The same numbers as token by token. RWKV's and the gated delta net's
   states (and LFM2's histories) are cells the cache hands on, not copied each pass: before,
   every pass copied every layer's history of every position, so Qwen3.5 0.8B decoded 2.4
   tok/s after a 400-token prompt (14.4 now). Cloud x86-64, 4 cores, `--act 8`, prompts of
@@ -2824,6 +2894,7 @@ Its five networks are read from one single-precision safetensors file that
 ./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0] [--gpu]
 ./run.sh seedvc run seedvc.safetensors jobs.json [--gpu]   # the engine's worker (vc_run.py's jobs file)
 ./run.sh seedvc sim seedvc.safetensors reference.wav a.wav [b.wav ...]   # voice match (vc_sim.py): {"sims": [...]}
+./run.sh seedvc train seedvc.safetensors job.json [--gpu]   # fine-tuning on one voice (vc_train.py's job file)
 ```
 
 `DIT.pth` is the converter's checkpoint (`net.cfm`, `net.length_regulator`; a fine-tuned one
@@ -2910,6 +2981,26 @@ A whole step of a 6 s clip takes 4.5 s there (10.5 s before 2026-12-22): 1.7 s f
 the content encoder, which always runs a whole 30 s window, and 1.3 s for the trainer. The training loads no vocoder,
 packs the diffusion transformer once, lets the pitch tracker go after the clips are read and keeps the content
 encoder's packed weights between steps: a run peaks at 3.9 GB (4.7 GB before). `SV_PROF=1` prints each step's parts.
+
+With the real weights and 12 clips of 5 to 29 s (one LibriSpeech speaker, 10.9 s on average; 2026-12-23, the same 4
+cores) a step takes 7.8 s on average: 2.9 s for the other voice's sound, 1.6 s for its content, 1.5 s forward, 1.5 s
+backward. `tools/media/seedvc_step_ref.py` times the reference's step in PyTorch on the same clips with the real
+weights, all but the tone-color converter: 4.0 s (the speech encoder twice, 0.9 s each, since the reference reads the
+clip's own content, pitch and speaker style again every step; pitch 0.4 s; forward 0.9 s; backward 0.6 s; the update
+0.1 s). A product alone is close: `mm32_conv` over 1,600 tokens of 768 by 2,048 rows runs at 205-230 GMAC/s on the
+four cores, PyTorch's at 240-270.
+
+`ail-llm seedvc train WEIGHTS JOB.json --gpu` (or `"gpu": true` in the job) runs two parts on the system's GPU, as the
+reference trains on it: the speech encoder (`seedvc_content_gpu.ail`, up once for the run: the clips' own content
+and every step's other voice) and the estimator's frozen layers (`SvGpu.low`: the layers below the trainable ones
+in one pass, their last state and the skips the trainable layers take read back). The tone-color converter, the
+trainable layers, their gradients and the update stay on the CPU. A device that cannot run them, or a pass that fails
+(`SV_GPU_FAIL=content`, `SV_GPU_FAIL=dit` to try it), goes back to the CPU with a line on stderr; the last line says
+`"gpu": true` when either part ran there. The device's sums are f32 in its own order, over half-precision weights where
+its products read those, so the losses are not the CPU run's bits. On Mesa's lavapipe (single precision, real
+weights, one 5 s clip, 11 steps) the smoothed loss is 0.43428455 against the CPU's 0.43428460, and no trained weight
+ends more than 1.5e-5 from the CPU run's (the largest move in 11 steps is 1.1e-4). `SV_GPU_CHECK=1` prints how far
+each window's content is from the CPU's (114-116 dB there). Not timed on a real GPU yet.
 `tools/media/seedvc_random.py` writes random checkpoints of every part at the real
 shapes for testing where the real ones are not at hand.
 
@@ -3440,6 +3531,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `q35-prefix-file` | `--prefix-file` with `--gpu-token q35`, to keep a prompt's start between runs |
 | `q35-serve-starts` | `serve --gpu-token q35` goes on from where two prompts part, and keeps the starts of several kinds |
 | `seedvc-gpu` | `seedvc run --gpu` |
+| `serve-prefix-dir` | `serve --gpu-token q35 --prefix-dir DIR`, to keep the starts of prompts between runs of `serve` |
 | `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
 | `chat-completions` | `serve --http`: `POST /v1/chat/completions`, with thoughts and tool calls taken out of the answer |
 | `chat-tools` | `--messages` and `serve`: `tools`, `tool_calls` and `chat_template_kwargs` in chat prompts |
@@ -3506,7 +3598,11 @@ src/llm/quark.ail      Quark: value residuals, short convolutions beside the win
 src/llm/folded.ail     Hadamard-folded weights (`prism.hadamard.*`): the inputs' turn before each product
 src/llm/trellis.ail    the trellis formats of Gyro files (TQ2_T, TQK6 to TQP7), their codebook in `trellis_table.ail`
 src/llm/trellis_k.ail  their products for `--act 8`
+src/llm/ptq1s.ail      PTQ1_S, the ternary type of Pack of Pups' experts, and PTQ1_0 tables read in place
+src/llm/fq4.ail        FQ4_G256, the 4-bit type of Betelgeuse's Muse Glimmer file
+src/llm/forktypes.ail  type numbers with several meanings, told apart by the tensors' sizes
 src/llm/stq.ail        STQ1_0, the ternary type of AngelSlim's Hy4 files, its products by `rows_tq2_0`
+src/llm/i2s.ail        I2_S, bitnet.cpp's ternary type, and its BitNet files (`bitnet-b1.58`, `bitnet-25`)
 src/llm/hyv4.ail       Hy4 preview files under the name `hyv4`: the header renamed to `hy_v4`
 src/llm/snloop.ail     SenseNova Loop: Qwen 3.5's layers, some run twice, with residual streams (`sensenova_loop`)
 src/llm/rnano.ail      Raon-1 nano: per-layer inputs and its folded files (`raon1nano`), beside g5n.ail

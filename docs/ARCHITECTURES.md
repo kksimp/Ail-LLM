@@ -570,12 +570,36 @@ mode's products are dequantized rows; `--act 8` has its own (`src/llm/trellis_k.
 for states of another width than 15 bits (`agention.trellis.state_bits`, or none named) are refused, as the fork refuses them. In Gyro files the experts alone have these types,
 and are folded.
 
+PTQ1_S, the ternary type of the experts in the Pack of Pups and Ternberry files, is read too
+(`src/llm/ptq1s.ail`, written from the llama.cpp patch beside the files, Apache 2.0): a PTQ1_0 block of 128
+weights and a step of 2 bits for each four of them, 36 bytes. Its number is 146, the same as TQK7's.
+The products are the trellis formats': dequantized rows, and 16-bit weights with `--act 8`. These
+files fold their experts with the signs after the transform (`sign_mode` `explicit-post`). A PTQ1_0
+`per_layer_token_embd` table stays as it is in the file and is read a row at a time. The Gyro files of NemoChonk fold their experts
+too, the only layers `nemochonk` may have folded.
+
+FQ4_G256, the 4-bit type of Betelgeuse's Muse Glimmer file, is read too (`src/llm/fq4.ail`): 256 weights
+`d (q + z)` with `d` and `z` halves, 132 bytes. Its number is 44, the same as STQ1_0's.
+
+Numbers that llama.cpp has not given out mean different types in different forks' files. `fork_types`
+(`src/llm/forktypes.ail`) gives such a number the type whose size fits the room that its largest tensor has
+in the file, and where none does (the Ingot files' 146, AitherCore's 145) the file is refused with the number.
+
 STQ1_0, the ternary type of AngelSlim's Hy4 files, is read too (`src/llm/stq.ail`; llama.cpp itself
 does not have it): 42 bytes for 256 weights, a slot of 4 bits and a flip of one for each four of them,
 one always 0. The matrices stay mapped, and each product rewrites a few rows at a time as TQ2_0
 blocks for `rows_tq2_0`, so the numbers are those of the same weights in TQ2_0. The type is 44 in Hy4's
 files and 43 in the preview's, a number llama.cpp has since given to F8_E4M3: a type 43 tensor with too
 little room for a byte a weight is STQ1_0.
+
+I2_S, the ternary type of Microsoft's bitnet.cpp (GGUF type 36, a number llama.cpp has retired), is read
+too (`src/llm/i2s.ail`): 64 bytes for 256 weights and one f32 scale for the whole matrix. At load it
+becomes TQ2_0, whose scale is a half, up to 0.05% off: exact mode does so only where the difference
+can go into the norms around the matrix (Microsoft's BitNet: the inner norms take out or carry every
+factor) and otherwise runs the matrices where they are, with the f32 scale. `--act 8` always
+turns them into TQ2_0, two to three times as fast; `AIL_LLM_WIDEN=0` never does. The layout is that of
+files made on x86 machines, as all those tried are (Microsoft's own file, whose weights equal the
+packed checkpoint's, and Falcon 3's).
 
 Files with Hadamard-folded weights (`prism.hadamard.*`, `src/llm/folded.ail`; usually PTQ1_0 or
 another ternary format) hold `W D H` for each matrix `W`, with `D` a sign a column and `H` the
@@ -1121,7 +1145,11 @@ against `llama-tokenize` (`tools/tokcheck.py`, 60 texts), and 32 greedy tokens a
 
 llama.cpp's `bitnet` graph gates its MLP with SiLU, which this file's model (trained with
 ReLU squared) did not use, so both programs write the same poor text; `ail-llm` follows
-llama.cpp.
+llama.cpp. Microsoft's own file (`microsoft/bitnet-b1.58-2B-4T-gguf`, I2_S) names itself
+`bitnet-b1.58`, and later bitnet.cpp files `bitnet-25`; llama.cpp knows neither. `ail-llm` runs both with
+ReLU squared: logits within 0.002 of `transformers`' BitNet on the file's weights (its rounding of
+activations to 8 bits left out), same top ten, and the same ids as `tokenizer.json` on 5,142 texts. With
+`--act 8` the inputs are rounded by blocks of 256, where the model's own code rounds each whole input.
 
 Apertus leaves llama.cpp only through llama.cpp's rounding of each CPU product's input to 8
 bits (`Q8_K`: blocks of 256 by their largest magnitude, for K-quant weights). Proven with a
