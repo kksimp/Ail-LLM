@@ -217,6 +217,8 @@ def main():
         return olala(out, vocab_from, seed)
     if arch == "ernie5_5":
         return ernie5(out, vocab_from, seed)
+    if arch == "maxwell-moe":
+        return maxwell(out, vocab_from, seed)
     if arch == "raon1nano":
         return rnano(out, vocab_from, seed)
     if arch == "nemochonk":
@@ -1074,6 +1076,92 @@ def olala(out, vocab_from, seed):
         t(f"{p}.ffn_down_exps.weight", ne, lat, fe)
         t(f"{p}.ffn_up_shexp.weight", 96, dim, sd=4.0)
         t(f"{p}.ffn_down_shexp.weight", dim, 96)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def maxwell(out, vocab_from, seed):
+    """Maxwell V1's tensors, tiny: blocks of 4 positions, one first, two last and two picked. An odd seed is
+    sparse from the first token on, an even one from the 25th and with an MTP layer at the end."""
+    rng, src = np.random.default_rng(seed), gguf.GGUFReader(vocab_from)
+    vocab = len(src.fields["tokenizer.ggml.tokens"].data)
+    arch, dim, nh, nkv, hd, hc, n = "maxwell-moe", 64, 8, 4, 32, 4, 4
+    ne, fe, mtp = 12, 32, 1 - seed % 2
+    w = gguf.GGUFWriter(out, arch)
+    for name, x in [("context_length", 4096), ("embedding_length", dim), ("block_count", n + mtp),
+                    ("feed_forward_length", 96), ("attention.head_count", nh), ("attention.head_count_kv", nkv),
+                    ("rope.freq_base", 20000000.0), ("attention.layer_norm_rms_epsilon", 1e-6),
+                    ("expert_count", ne), ("expert_used_count", 3), ("expert_gating_func", 2),
+                    ("attention.key_length", hd), ("attention.value_length", hd), ("rope.dimension_count", hd),
+                    ("leading_dense_block_count", 1), ("expert_feed_forward_length", fe),
+                    ("expert_shared_feed_forward_length", 2 * fe), ("expert_shared_count", 1),
+                    ("expert_weights_norm", True), ("expert_weights_scale", 1.0), ("hyper_connection.count", hc),
+                    ("hyper_connection.sinkhorn_iterations", 20), ("hyper_connection.epsilon", 1e-6),
+                    ("attention.indexer.head_count", nkv), ("attention.indexer.key_length", hd),
+                    ("attention.indexer.top_k", 2), ("attention.indexer.block_size", 4),
+                    ("attention.indexer.local_blocks", 2), ("attention.indexer.prefix_blocks", 1),
+                    ("attention.indexer.dense_prefix_tokens", 24 * mtp), ("nextn_predict_layers", mtp)]:
+        w.add_key_value(f"{arch}.{name}", x, kind(x))
+    if mtp:
+        w.add_array(f"{arch}.attention.indexer.types", [True] * n)
+    else:
+        w.add_array(f"{arch}.attention.indexer.types", [1] * n)
+    for name, f in src.fields.items():
+        if name.startswith("tokenizer."):
+            x = f.contents()
+            if f.types[0] == gguf.GGUFValueType.ARRAY:
+                w.add_key_value(name, x, gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
+            else:
+                w.add_key_value(name, x, f.types[0])
+
+    def t(name, *shape, sd=None, one=False):
+        a = 1.0 + 0.3 * rng.standard_normal(shape) if one else rng.standard_normal(shape) * (
+            sd if sd is not None else 1.0 / np.sqrt(shape[-1]))
+        w.add_tensor(name, a.astype(np.float32))
+
+    def streams(p, k):
+        t(f"{p}_fn.weight", k, hc * dim)
+        t(f"{p}_base.weight", k, sd=1.0)
+        t(f"{p}_scale.weight", 1 if k == hc else 3, one=True)
+
+    t("token_embd.weight", vocab, dim, sd=1.0)
+    t("output.weight", vocab, dim, sd=0.5)
+    t("output_norm.weight", dim, one=True)
+    streams("output_hc", hc)
+    for i in range(n + mtp):
+        p = f"blk.{i}"
+        for s in ("attn", "ffn"):
+            t(f"{p}.{s}_norm.weight", dim, one=True)
+            streams(f"{p}.hc_{s}", hc * (2 + hc))
+        t(f"{p}.attn_q.weight", nh * hd, dim)
+        t(f"{p}.attn_k.weight", nkv * hd, dim)
+        t(f"{p}.attn_v.weight", nkv * hd, dim)
+        t(f"{p}.attn_output.weight", dim, nh * hd)
+        t(f"{p}.attn_q_norm.weight", hd, one=True)
+        t(f"{p}.attn_k_norm.weight", hd, one=True)
+        if i < n:
+            t(f"{p}.indexer.q_proj.weight", nkv * hd, dim)
+            t(f"{p}.indexer.k_proj.weight", hd, dim)
+            t(f"{p}.indexer.q_norm.weight", hd, one=True)
+            t(f"{p}.indexer.k_norm.weight", hd, one=True)
+        else:
+            t(f"{p}.nextn.eh_proj.weight", dim, 2 * dim)
+            for s in ("nextn.enorm", "nextn.hnorm", "layer_output_norm"):
+                t(f"{p}.{s}.weight", dim, one=True)
+            streams(f"{p}.nextn.hc_head", hc)
+        if i < 1:
+            t(f"{p}.ffn_gate.weight", 96, dim)
+            t(f"{p}.ffn_up.weight", 96, dim)
+            t(f"{p}.ffn_down.weight", dim, 96)
+            continue
+        t(f"{p}.ffn_gate_inp.weight", ne, dim, sd=0.3)
+        t(f"{p}.exp_probs_b.bias", ne, sd=0.1)
+        for s, x, m in (("exps", fe, (ne,)), ("shexp", 2 * fe, ())):
+            t(f"{p}.ffn_gate_{s}.weight", *m, x, dim)
+            t(f"{p}.ffn_up_{s}.weight", *m, x, dim)
+            t(f"{p}.ffn_down_{s}.weight", *m, dim, x)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
