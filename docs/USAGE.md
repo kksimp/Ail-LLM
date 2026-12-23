@@ -1614,8 +1614,14 @@ columns turned by a Hadamard matrix: GGUF types 116, 117 and 114 (3, 4 and 5 bit
 kernels. The other matrices become Q8_0 as the file loads, value for value, and what reads the same
 inputs is turned with them, so a file with such matrices (Qwen 4's, not Inkling 2's) is written out
 once at each load. `AIL_LLM_ATX=q8_0` makes the experts Q8_0 too: about twice as fast to decode, for
-twice the memory or more. The files' type 151 and those of Qwen 3.8 (110 to 112, 118 to 128)
-can't be read yet.
+twice the memory or more.
+
+The dense Qwen 3.8 files (`src/llm/atx_dense.ail`) use types of 640, 512 or 128 columns a block: 126
+(1.75 bits a weight), 122 and 128 (2 bits), 118 and 125 (2.5 bits), 123 (3 bits) and 124 (4 bits), and
+111 and 112 (3 and 4 bits, 32 rows of 1024 columns a block). Where a file's 2-D ATX matrices would take
+over 4 GiB as Q8_0 they run from the file as they are, which needs only the file's own memory and is
+about four times slower; under that they become Q8_0 as above. `AIL_LLM_ATX=file` or `q8_0` chooses
+one for any size. Types 110 and 151 can't be read yet.
 
 Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
 value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
