@@ -432,6 +432,29 @@ With the decoder on the GPU and the faster attention (#580, timed at 793e9074, s
 openai-whisper in that session: loading 8.03 and 8.15 s, transcribing 5.33 and 5.86 s; in a process that had already
 transcribed, 2.34 and 2.85 s. All of ail-llm's words and word times are its CPU path's.
 
+With the encoder's attention on the tensor cores (#626, 2026-12-23, same PC, the song's first of three runs):
+
+| clip | engine | loading | transcribing | encoder | decoder |
+|---|---|---|---|---|---|
+| 90 s song | ail-llm CUDA | 0.93 | 4.06 | 3.37 | 0.54 |
+| 90 s song | ail-llm Vulkan | 1.05 | 3.82 | 3.09 | 0.58 |
+
+openai-whisper in that session, in a process that had already transcribed: 2.83 and 2.78 s. ail-llm's words and word times
+are its CPU path's again (22 of 22 and 116 of 116).
+
+## Cold starts (Ryzen 9 5900X, 2026-12-23)
+
+Native Windows, ail-llm 8167af79, medians of 3, the file out of the system's cache. Seconds to the first token, with the file
+read ahead (the default for a cold file on Windows and Linux) and without (`AIL_LLM_AHEAD=0`). Same output in every run;
+llama.cpp was not timed.
+
+| model | file | read ahead | not |
+|---|---|---|---|
+| Qwen2.5 1.5B Q4_K_M | 1,066 MB | 15.8 | 30.9 |
+| Mistral 7B v0.3 Q2_K | 2,597 MB | 44.3 | 89.2 |
+
+With the file already in memory the two take 3.3 to 3.4 s and 28.7 to 28.9 s either way.
+
 ## Windows CPU (Ryzen 9 5900X, December 2026)
 
 Kaleb's desktop PC, native Windows, PC quiet, `--act 8 --no-lookup`, Q4_K_M files, medians of 5 runs taken in turn with
