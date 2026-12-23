@@ -9,7 +9,8 @@ use std.time
 #
 # Clef (`clef`, GGUF `{arch}.decision.type` "clef"): a Qwen 3.5 backbone and
 # a joint head (llama.cpp's src/models/clef.cpp); `clef-omni` puts the same
-# head on a Qwen 3 VL mixture of experts (text requests only). All the questions go in one
+# head on a Qwen 3 VL mixture of experts and `clef2` on Qwen4-Exp (text
+# requests only for both). All the questions go in one
 # prompt; each question and each option is a span of it, tokenized alone.
 
 ## The decoder a decision model's backbone is, by its GGUF architecture and
@@ -18,8 +19,10 @@ fn decision_base(g Gguf, arch str) str
     t := g.meta.get("{arch}.decision.type") else return ""
     if t.s == "clef" and arch == "clef"
         return "qwen35"
-    if t.s == "clef" and arch == "clef-omni"
+    if (t.s == "clef" or t.s == "cloudflare-clef-omni") and arch == "clef-omni"
         return "qwen3vlmoe"
+    if t.s == "clef" and arch == "clef2"
+        return "qwen4exp"
     if t.s == "vllm-decision2" and arch == "vllm-decision2"
         return "qwen3"
     ""
@@ -352,13 +355,16 @@ struct DQuestion
     descs List[Json]
 
 ## The questions of a request body, as llama.cpp's `parse_questions` reads
-## them for Clef: a choice's options sorted by key, a score's levels "0" up,
-## a noul's "true" then "false".
+## them for decision type `dtype`: a choice's options in the request's order
+## (sorted by key for Clef), a score's levels "0" up, a noul's "true" and
+## "false" in the order the type was trained with.
 fn parse_questions(body Json, dtype str) List[DQuestion] ! Fail
     # vLLM Decision 2: texts, objects or arrays only, at least two options, a
     # choice's in the request's order, a noul's in the order of its criteria.
     strict := dtype == "vllm-decision2"
-    if body.get("state") == none or body.get("state") == Json.Null
+    h2o := dtype == "h2o-lightning"
+    d3 := dtype == "vllm-d3"
+    if body.get("state") == none or body.get("state") == Json.Null and not d3 and dtype != "lfm2-d1"
         return Fail(msg: "\"state\" must be provided")
     if strict and not is_payload(body.get("state") else Json.Null)
         return Fail(msg: "\"state\" must be text, an object or an array")
@@ -371,12 +377,12 @@ fn parse_questions(body Json, dtype str) List[DQuestion] ! Fail
         q := mem.value
         if q.as_obj() == none
             return Fail(msg: "questions.{id}: must be an object")
-        ins := q.get("instructions") else return Fail(msg: "questions.{id}: \"instructions\" must be provided")
-        if ins == Json.Null
+        ins := q.get("instructions") else (if h2o then Json.Str("") else Json.Null)
+        if ins == Json.Null and not d3 and not h2o
             return Fail(msg: "questions.{id}: \"instructions\" must be provided")
         if strict and (not is_payload(ins) or ins == Json.Str(""))
             return Fail(msg: "questions.{id}: \"instructions\" must be non-empty text, an object or an array")
-        kind := q.text("type", "")
+        kind := q.text("type", if h2o then "choice" else "")
         crit := q.get("criteria") else Json.Null
         mut keys := List[str]()
         mut descs := List[Json]()
@@ -384,7 +390,7 @@ fn parse_questions(body Json, dtype str) List[DQuestion] ! Fail
             ms := crit.as_obj() else return Fail(msg: "questions.{id}: \"criteria\" must be a non-empty object")
             if ms.is_empty()
                 return Fail(msg: "questions.{id}: \"criteria\" must be a non-empty object")
-            for x in (if strict then ms else ms.sorted(by: |x| x.key))
+            for x in (if dtype == "clef" then ms.sorted(by: |x| x.key) else ms)
                 if strict and (x.key == "" or not (x.value == Json.Null or is_payload(x.value)))
                     return Fail(msg: "questions.{id}: option keys must be non-empty, descriptions must be null, text, an object or an array")
                 keys.push(x.key)
@@ -393,7 +399,7 @@ fn parse_questions(body Json, dtype str) List[DQuestion] ! Fail
                 return Fail(msg: "questions.{id}: \"criteria\" must have at least 2 options")
         elif kind == "score"
             ls := crit.as_arr() else return Fail(msg: "questions.{id}: \"criteria\" must be an array of 2 to 10 levels")
-            if ls.len() < 2 or ls.len() > 10
+            if ls.len() < (if h2o then 1 else 2) or ls.len() > 10 and not h2o
                 return Fail(msg: "questions.{id}: \"criteria\" must be an array of 2 to 10 levels")
             for i, x in ls.enumerate()
                 if strict and not is_payload(x)
@@ -408,12 +414,13 @@ fn parse_questions(body Json, dtype str) List[DQuestion] ! Fail
                 for x in cm
                     if (x.key != "false" and x.key != "true") or not is_payload(x.value)
                         return Fail(msg: "questions.{id}: \"criteria\" may only describe \"false\" and \"true\" with text, an object or an array")
-            # Clef: "true" first; Decision 2: "false" first unless the
-            # criteria name "true" first.
-            first_true := not strict or (cm.len() == 2 and cm[0].key == "true")
+            # Decision 2: "false" first unless the criteria name "true" first.
+            first_true := if strict then cm.len() == 2 and cm[0].key == "true" else ["clef", "openjev", "granite-switch", "lfm2-d1", "h2o-lightning"].contains(dtype)
             for key in (if first_true then ["true", "false"] else ["false", "true"])
                 keys.push(key)
-                descs.push(crit.get(key) else Json.Null)
+                # H2O Lightning also reads them under "yes" and "no".
+                alias := if key == "true" then "yes" else "no"
+                descs.push(crit.get(key) else (if h2o then crit.get(alias) else Json.Null) else Json.Null)
         else
             return Fail(msg: "questions.{id}: \"type\" must be one of: choice, score, noul")
         if keys.len() > 255
@@ -523,12 +530,9 @@ fn clef_prompt(
             return Fail(msg: "unexpected layout of the decision prompt")
     (toks, qspans, ospans)
 
-## A question's answer from its options' scores (`format_answer`): the
-## softmax of the scores (temperature `temp`), and for a choice the best key,
-## the probabilities and the confidence, for a score the expected level, the
-## legend, the probabilities and the confidence, for a noul the probability
-## of "true".
-fn clef_answer(q DQuestion, scores0 List[float], temp float, f DFormat) Json
+## The options' probabilities: the softmax of their scores at temperature
+## `temp`.
+fn option_probs(q DQuestion, scores0 List[float], temp float, f DFormat) List[float]
     n := scores0.len()
     # A score question's offsets by its number of levels (`score_bias`).
     bias := if q.kind == "score" then f.bias.get("{n}") else none
@@ -536,7 +540,18 @@ fn clef_answer(q DQuestion, scores0 List[float], temp float, f DFormat) Json
     mx := scores.fold(scores[0], |a, v| a.max(v))
     e := [((s - mx) / temp).exp() for s in scores]
     sum := e.fold(0.0, |a, v| a + v)
-    probs := [v / sum for v in e]
+    [v / sum for v in e]
+
+## A question's answer from its options' scores (`format_answer`).
+fn clef_answer(q DQuestion, scores List[float], temp float, f DFormat) Json
+    answer_of(q, option_probs(q, scores, temp, f), f)
+
+## A question's answer from its options' probabilities: for a choice the best
+## key, the probabilities and the confidence, for a score the expected level,
+## the legend, the probabilities and the confidence, for a noul the
+## probability of "true".
+fn answer_of(q DQuestion, probs List[float], f DFormat) Json
+    n := probs.len()
     mut ans := Json.Obj([])
     ans.set("type", Json.Str(q.kind))
     if q.kind == "noul"
@@ -604,7 +619,7 @@ fn decision_format(g Gguf, arch str, dtype str) DFormat
                     mut b := bias.get(parts[0]) else [0.0 for _i in 0..n]
                     b[l] = v.f
                     bias[parts[0]] = b
-    vd2 := dtype == "vllm-decision2"
+    vd2 := dtype == "vllm-decision2" or dtype == "vllm-d3"
     DFormat(bias: bias, entropy: vd2, canonical: vd2)
 
 ## One less the entropy of `probs` over that of a uniform choice, in 0..1.
@@ -679,7 +694,8 @@ fn clef_temp(g Gguf, arch str, q DQuestion) float
 ## timings on stderr.
 ## A decision model loaded once: its file, template, decision type, model,
 ## tokenizer, format and head (Clef's joint head or Decision 2's), for
-## `decide_json` to answer one request after another.
+## `decide_json` to answer one request after another; or what a label
+## decision model adds to its text model (decide_lab.ail).
 pub struct Decider
     path str
     g Gguf
@@ -691,15 +707,64 @@ pub struct Decider
     fmt DFormat
     clef Clef? = none
     vd2 Vd2? = none
+    lab DLab? = none
 
-## True when `path` is a GGUF decision model (Clef, vLLM Decision 2), which
-## `ail-llm serve` answers with `POST /v1/systemone` instead of completions.
+## True when `path` is a GGUF decision model that writes no text (Clef, vLLM
+## Decision 2, vLLM D3), which `ail-llm serve` answers with
+## `POST /v1/systemone` instead of completions.
 pub fn is_decision(path str) bool
     if not is_gguf(path)
         return false
     d := fs.map(path) else return false
     g := read_gguf(d) else return false
-    decision_base(g, mstr(g, "general.architecture", "")) != ""
+    arch := mstr(g, "general.architecture", "")
+    decision_base(g, arch) != "" or lab_type(g, arch) == "vllm-d3"
+
+## What a text model that is a label decision model too (decide_lab.ail) needs
+## beside its weights to answer `POST /v1/systemone` while `ail-llm serve`
+## writes text with it.
+pub struct LabHead
+    path str
+    g Gguf
+    arch str
+    tpl str
+    fmt DFormat
+    lab DLab
+
+## The label head of the model at `path`, None where it is no such model.
+pub fn lab_head(path str, tk Tokenizer) LabHead? ! Fail
+    if not is_gguf(path)
+        return none
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := read_gguf(d)?
+    arch := mstr(g, "general.architecture", "")
+    kind := lab_type(g, arch)
+    if kind == ""
+        return none
+    tpl := g.meta.get("tokenizer.chat_template.systemone") else return none
+    LabHead(
+        path: path,
+        g: g,
+        arch: arch,
+        tpl: tpl.s,
+        fmt: decision_format(g, arch, kind),
+        lab: load_lab(d, g, arch, kind, tk)?,
+    )
+
+## Answers one `/v1/systemone` request body with the engine's own model.
+pub fn Engine.decide(self, h LabHead, body Json) Json ! Fail
+    dc := Decider(
+        path: h.path,
+        g: h.g,
+        arch: h.arch,
+        tpl: h.tpl,
+        dtype: h.lab.kind,
+        m: self.model,
+        tk: self.tok,
+        fmt: h.fmt,
+        lab: h.lab,
+    )
+    decide_json(dc, body)
 
 ## Loads the decision model `path` (`act8`: 8-bit activations, `--act 8`; `kv`: the attention cache, `--kv f16|f64|i8`,
 ## f16 by default as for text models and llama-server).
@@ -709,19 +774,29 @@ pub fn load_decider(path str, act8 bool, kv str) Decider ! Fail
     d := fs.map(path) else return Fail(msg: "cannot map {path}")
     g := read_gguf(d)?
     arch := mstr(g, "general.architecture", "")
-    if decision_base(g, arch) == ""
-        return Fail(msg: "{path}: not a decision model this runs (Clef, vLLM Decision 2)")
+    lab := lab_type(g, arch)
+    if decision_base(g, arch) == "" and lab == ""
+        return Fail(msg: "{path}: not a decision model this runs ({arch}.decision.type clef, vllm-decision2, {LAB_TYPES.join(", ")})")
     tpl := (g.meta.get("tokenizer.chat_template.systemone") else return Fail(msg: "decision model has no \"systemone\" template")).s
-    dtype := (g.meta.get("{arch}.decision.type") else return Fail(msg: "{path}: no decision type")).s
-    mut m := load_gguf_as(path, LOAD_DECIDE, act8)?
+    dtype0 := (g.meta.get("{arch}.decision.type") else return Fail(msg: "{path}: no decision type")).s
+    # Clef Omni's files name its type apart; it asks and answers as Clef.
+    dtype := if dtype0 == "cloudflare-clef-omni" then "clef" else dtype0
+    mut m := load_gguf_as(path, if lab != "" then LOAD_LABELS else LOAD_DECIDE, act8)?
     m.kv_f16 = kv != "f64"
     m.kv_i8 = kv == "i8"
     if m.kv_i8
         m.kv8 = kv8_from_env(m.cfg.hd)?
         kv8_fits_model(m)?
+    if q := m.q4x
+        mut q2 := q
+        q2.whole_keys = true
+        m.q4x = q2
     set_act8(mut m, act8)
     tk := load_gguf_tokenizer(path, d, g)?
     fmt := decision_format(g, arch, dtype)
+    if lab != ""
+        h := load_lab(d, g, arch, lab, tk)?
+        return Decider(path: path, g: g, arch: arch, tpl: tpl, dtype: dtype, m: m, tk: tk, fmt: fmt, lab: h)
     if dtype == "clef"
         head := load_clef(path, arch)?
         return Decider(
@@ -738,12 +813,27 @@ pub fn load_decider(path str, act8 bool, kv str) Decider ! Fail
     head := load_vd2(path, arch)?
     Decider(path: path, g: g, arch: arch, tpl: tpl, dtype: dtype, m: m, tk: tk, fmt: fmt, vd2: head)
 
+## Refuses a request with images or audio, which no decision model reads here
+## yet.
+fn no_media(body Json) ! Fail
+    for key in ["files", "images", "audio", "videos"]
+        if xs := (body.get(key) else Json.Null).as_arr()
+            if not xs.is_empty()
+                return Fail(msg: "\"{key}\": images, audio and video are not supported yet")
+    state := body.get("state") else Json.Null
+    msgs := (state.get("messages") else state).as_arr() else return
+    for msg in msgs
+        for part in (msg.get("content") else Json.Null).as_arr() else []
+            if ["image_url", "input_audio", "video_url"].contains(part.text("type", ""))
+                return Fail(msg: "\"state\": images, audio and video are not supported yet")
+
 ## Answers one `/v1/systemone` request body (state, questions) with
 ## llama-server's answer: the model, an answer per question and the usage.
 ## `AIL_LLM_DECIDE_IDS` and `AIL_LLM_DECIDE_SCORES` print the prompt ids and
 ## the head's scores on standard error.
 pub fn decide_json(dc Decider, body Json) Json ! Fail
     qs := parse_questions(body, dc.dtype)?
+    no_media(body)?
     state := body.get("state") else Json.Null
     show_ids := env.get("AIL_LLM_DECIDE_IDS") != none
     show_scores := env.get("AIL_LLM_DECIDE_SCORES") != none
@@ -778,6 +868,10 @@ pub fn decide_json(dc Decider, body Json) Json ! Fail
                 io.eprint("scores {scores.map(|s| "{s:.6}").join(" ")}")
             ntok += toks.len()
             answers.set(q.id, clef_answer(q, scores, clef_temp(dc.g, dc.arch, q), dc.fmt))
+    elif h := dc.lab
+        got, nt := lab_answers(dc, h, state, qs)?
+        answers = got
+        ntok = nt
     mut res := Json.Obj([])
     res.set("model", Json.Str(dc.path.split("/").last() else dc.path))
     res.set("answers", answers)

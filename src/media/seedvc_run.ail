@@ -1,4 +1,5 @@
 use std.env
+use std.io
 use std.task
 use std.time
 
@@ -16,26 +17,42 @@ pub struct SvModels
     pub content SvContent
     pub spk SvSpk
     pub pitch SvPitch
+    # The vocoder on the GPU (`--gpu`, seedvc_voc_gpu.ail), or empty: the CPU. With it `voc` holds no weights.
+    pub gpu List[SvVocGpu]
+    # The device of `--gpu`, or empty: the speech encoder goes up for its stage (seedvc_content_gpu.ail).
+    pub dev List[SvDev]
 
 pub fn sv_models(file str) SvModels ! Fail
-    mut m := sv_models_lean(file)?
+    mut m := sv_models_lean(file, false)?
     m.pitch = sv_pitch(m.wt)
     m
 
 ## `sv_models` without the pitch tracker's packed weights (about 340 MB): `convert` packs them for its pitch stage
 ## and drops them before the diffusion, so they are not live beside the transformer's and the vocoder's.
-pub fn sv_models_lean(file str) SvModels ! Fail
+## `on_gpu` puts the diffusion transformer and the vocoder on the GPU (one device), where there is one they can run on.
+pub fn sv_models_lean(file str, on_gpu bool) SvModels ! Fail
     wt := sv_open(file)?
     for p in ["dit.estimator.x_embedder.weight", "lr.content_in_proj.weight", "voc.conv_pre.weight", "content.encoder.conv1.weight", "spk.head.conv1.weight", "pitch.cnn.weight"]
         if not wt.has(p)
             return Fail(msg: "{file}: no {p}; convert the checkpoints with tools/media/seedvc_convert.py")
-    no_p := SvPitch(wt: wt, c2: Map[str, SvMat](), c2r: Map[str, SvMat](), c2t: Map[str, SvMat](), fb: Map[str, List[float]](), fbr: Map[str, List[float]](), fbt: Map[str, List[float]]())
-    SvModels(wt: wt, dit: sv_dit(wt), voc: sv_voc(wt), content: sv_content_model(wt), spk: sv_spk(wt), pitch: no_p)
+    dev := if on_gpu then sv_try_gpu() else none
+    g := if d := dev then sv_try_voc_gpu(d, wt) else List[SvVocGpu]()
+    voc := if g.is_empty() then sv_voc(wt) else sv_no_voc()
+    SvModels(wt: wt, dit: if d := dev then sv_try_dit_gpu(d, wt) else sv_dit(wt), voc: voc, content: sv_content_model(wt), spk: sv_spk(wt), pitch: sv_pitch_none(wt), gpu: g, dev: if d := dev then [SvDev(dev: d)] else List[SvDev]())
+
+## The models the training runs, for the clips' analysis and the "other voice": no vocoder, and the diffusion transformer
+## without packed weights (the trainer packs its own).
+pub fn sv_models_fit(file str) SvModels ! Fail
+    wt := sv_open(file)?
+    for p in ["dit.estimator.x_embedder.weight", "lr.content_in_proj.weight", "content.encoder.conv1.weight", "spk.head.conv1.weight", "pitch.cnn.weight"]
+        if not wt.has(p)
+            return Fail(msg: "{file}: no {p}; convert the checkpoints with tools/media/seedvc_convert.py")
+    SvModels(wt: wt, dit: sv_dit_bare(wt), voc: sv_no_voc(), content: sv_content_model(wt), spk: sv_spk(wt), pitch: sv_pitch(wt), gpu: List[SvVocGpu](), dev: List[SvDev]())
 
 ## Pitch of the reference and the source (`r16`, `s16`), with the loaded tracker or, in lean models, one packed here
 ## and dropped on return.
 fn SvModels.f0s(self, r16 List[float], s16 List[float]) (List[float], List[float])
-    p := if pitch.c2.is_empty() then sv_pitch(wt) else pitch
+    p := if pitch.packed() then pitch else sv_pitch(wt)
     pm_r := sv_pitch_mel(r16)
     f0_ori := sv_decode_f0(p.salience(pm_r, pm_r.len() / 128), pm_r.len() / 128, 0.03)
     pm_s := sv_pitch_mel(s16)
@@ -111,13 +128,7 @@ pub fn sv_voc_mel(audio List[float]) List[float]
     n := audio.len()
     nf := (n + 2 * pad - nfft) / SV_HOP + 1
     win := [0.5 - 0.5 * (float.TAU * i.to_float() / nfft.to_float()).cos() for i in 0..nfft]
-    mut dft := List[float]()
-    for kk in 0..nbin
-        for i in 0..nfft
-            dft.push(win[i] * (float.TAU * ((kk * i) % nfft).to_float() / nfft.to_float()).cos())
-        for i in 0..nfft
-            dft.push(-win[i] * (float.TAU * ((kk * i) % nfft).to_float() / nfft.to_float()).sin())
-    db := sv_f32_bytes(dft)
+    db := sv_dft_rows(nfft, win)
     lo := sv_slaney(0.0)
     hi := sv_slaney(SV_SR.to_float() / 2.0)
     pts := [sv_slaney_hz(lo + (hi - lo) * i.to_float() / (nm + 1).to_float()) for i in 0..nm + 2]
@@ -192,15 +203,18 @@ fn sv_median(xs List[float]) float
     s[(s.len() - 1) / 2]
 
 ## Converts `src` (44.1 kHz) to the voice of `ref0` (44.1 kHz). `log` gets each stage's time in ms.
-pub fn SvModels.convert(mut self, src List[float], ref0 List[float], o SvOpts, mut log Map[str, int]) List[float]
+pub fn SvModels.convert(mut self, src List[float], ref0 List[float], o SvOpts, mut log Map[str, int]) List[float] ! Fail
     refa := ref0[0..ref0.len().min(SV_SR * 25)]
     mut t0 := time.mono_ns()
     s16 := sv_resample(src, SV_SR, 16000)
     r16 := sv_resample(refa, SV_SR, 16000)
     log["resample"] = time.since_ms(t0)
     t0 = time.mono_ns()
-    s_alt := sv_content_long(content, s16)
-    s_ori := sv_content(content, r16)
+    mut ws := sv_windows(s16)
+    ws.push(r16)
+    fs := sv_contents_on(dev, content, ws)
+    s_alt := sv_unwindow(fs[0..fs.len() - 1], content.hid)
+    s_ori := fs[fs.len() - 1]
     log["content"] = time.since_ms(t0)
     t0 = time.mono_ns()
     mel := sv_voc_mel(src)
@@ -242,7 +256,7 @@ pub fn SvModels.convert(mut self, src List[float], ref0 List[float], o SvOpts, m
         mut prompt := mel2
         prompt.extend([0.0 for _i in 0..n * SV_MELS])
         t1 := time.mono_ns()
-        x := dit.sample(z, prompt, nf2, c, style, o.steps, o.cfg, nt)
+        x := self.diffuse(z, prompt, nf2, c, style, o, nt)?
         tc += time.since_ms(t1)
         t2 := time.mono_ns()
         wave := self.vocode(x[nf2 * SV_MELS..], n, o)
@@ -277,26 +291,29 @@ fn sv_crossfade(a List[float], b0 List[float], ov int) List[float]
         b[i] = sv_r(b[i] * fi + a[a.len() - ov + i] * fo)
     b
 
+## One window's diffusion (`SvDit.sample`); where it fails on the GPU, said on stderr, the CPU does the window.
+fn SvModels.diffuse(mut self, z List[float], prompt List[float], np int, cond List[float], style List[float], o SvOpts, nt int) List[float] ! Fail
+    dit.sample(z, prompt, np, cond, style, o.steps, o.cfg, nt) else err
+        if not dit.on_gpu()
+            return err
+        io.eprint("seedvc: {err.msg}; this window's diffusion runs on the CPU")
+        mut d := sv_dit(wt)
+        return d.sample(z, prompt, np, cond, style, o.steps, o.cfg, nt)
+
 ## `nf` frames of mels to samples in pieces of `o.piece` frames with `o.piece_ctx` frames of context on each side,
 ## keeping each piece's middle (as the engine's worker vocodes).
 pub fn SvModels.vocode(self, mel List[float], nf int, o SvOpts) List[float]
-    sv_vocode(voc, mel, nf, o)
+    if gpu.is_empty()
+        return sv_vocode(voc, mel, nf, o)
+    sv_vocode_gpu(gpu[0], mel, nf, o) else err
+        io.eprint("seedvc: {err.msg}; this window's vocoder runs on the CPU")
+        return sv_vocode(sv_voc(wt), mel, nf, o)
 
 ## `SvModels.vocode` with the vocoder `voc`.
 pub fn sv_vocode(voc SvVoc, mel List[float], nf int, o SvOpts) List[float]
-    if o.piece == 0 or nf <= o.piece + 2 * o.piece_ctx
+    if sv_one_piece(nf, o)
         return voc.run(mel, nf)
-    mut out := List[float]()
-    mut segs := List[List[float]]()
-    mut ns := List[int]()
-    mut a := 0
-    while a < nf
-        b := nf.min(a + o.piece)
-        lo := (a - o.piece_ctx).max(0)
-        hi := nf.min(b + o.piece_ctx)
-        segs.push(mel[lo * SV_MELS..hi * SV_MELS])
-        ns.push(hi - lo)
-        a = b
+    segs, ns := sv_pieces(mel, nf, o)
     # The pieces in groups of `SV_VBATCH` (default all), each group in one pass (`SvVoc.run_many`); SV_VOC_OLD=1 runs
     # them one by one on the old path.
     old := (env.get("SV_VOC_OLD") else "") == "1"
@@ -312,7 +329,37 @@ pub fn sv_vocode(voc SvVoc, mel List[float], nf int, o SvOpts) List[float]
             e := ns.len().min(g + nbat)
             ws.extend(voc.run_many(segs[g..e], ns[g..e]))
             g = e
-    a = 0
+    sv_middles(ws, nf, o)
+
+## `sv_vocode` on the GPU.
+pub fn sv_vocode_gpu(voc SvVocGpu, mel List[float], nf int, o SvOpts) List[float] ! Fail
+    if sv_one_piece(nf, o)
+        return voc.run_many([mel], [nf])?[0]
+    segs, ns := sv_pieces(mel, nf, o)
+    sv_middles(voc.run_many(segs, ns)?, nf, o)
+
+## Whether `nf` frames go through the vocoder whole.
+fn sv_one_piece(nf int, o SvOpts) bool
+    o.piece == 0 or nf <= o.piece + 2 * o.piece_ctx
+
+## The pieces of `nf` frames of mels with their context, and each one's frames.
+fn sv_pieces(mel List[float], nf int, o SvOpts) (List[List[float]], List[int])
+    mut segs := List[List[float]]()
+    mut ns := List[int]()
+    mut a := 0
+    while a < nf
+        b := nf.min(a + o.piece)
+        lo := (a - o.piece_ctx).max(0)
+        hi := nf.min(b + o.piece_ctx)
+        segs.push(mel[lo * SV_MELS..hi * SV_MELS])
+        ns.push(hi - lo)
+        a = b
+    (segs, ns)
+
+## The samples of each piece's own frames, joined.
+fn sv_middles(ws List[List[float]], nf int, o SvOpts) List[float]
+    mut out := List[float]()
+    mut a := 0
     mut i := 0
     while a < nf
         b := nf.min(a + o.piece)
@@ -322,28 +369,33 @@ pub fn sv_vocode(voc SvVoc, mel List[float], nf int, o SvOpts) List[float]
         i += 1
     out
 
-## Content features of 16 kHz audio of any length: 30 s windows overlapping by 5 s, each later window's first 5 s of
-## features dropped (the reference's long-source path).
-pub fn sv_content_long(m SvContent, audio List[float]) List[float]
-    if audio.len() <= 16000 * 30
-        return sv_content(m, audio)
-    mut out := List[float]()
-    mut buf := List[float]()
-    mut at := 0
+## The windows the content encoder takes 16 kHz audio of any length in: 30 s each, overlapping by 5 s (the reference's
+## long-source path).
+fn sv_windows(audio List[float]) List[List[float]]
+    s30 := 16000 * 30
+    mut out := [audio[0..audio.len().min(s30)]]
+    mut at := s30
     while at < audio.len()
-        mut chunk := buf
-        if at == 0
-            chunk = audio[0..audio.len().min(16000 * 30)]
-        else
-            chunk.extend(audio[at..audio.len().min(at + 16000 * 25)])
-        f := sv_content(m, chunk)
-        if at == 0
-            out.extend(f)
-        else
-            out.extend(f[50 * 5 * m.hid..])
-        buf = chunk[chunk.len() - 16000 * 5..]
-        at += if at == 0 then 30 * 16000 else chunk.len() - 16000 * 5
+        e := audio.len().min(at + 16000 * 25)
+        out.push(audio[at - 16000 * 5..e])
+        at = e
     out
+
+## The windows' features as one sequence: each later window's first 5 s dropped.
+fn sv_unwindow(fs List[List[float]], hid int) List[float]
+    mut out := fs[0]
+    for f in fs[1..]
+        out.extend(f[50 * 5 * hid..])
+    out
+
+@test fn sv_windows_overlap_by_five_seconds()
+    a := [i.to_float() for i in 0..16000 * 60]
+    ws := sv_windows(a)
+    assert(ws.len() == 3)
+    assert(ws[0].len() == 480000 and ws[1].len() == 480000 and ws[2].len() == 160000)
+    assert(ws[1][0] == 400000.0 and ws[2][0] == 800000.0)
+    assert(sv_windows(a[0..480000]).len() == 1)
+    assert(sv_unwindow([[1.0, 2.0], [0.0 for _i in 0..250].concat([3.0])], 1) == [1.0, 2.0, 3.0])
 
 @test fn sv_resample_lengths_and_dc()
     xs := [0.25 for _i in 0..4410]

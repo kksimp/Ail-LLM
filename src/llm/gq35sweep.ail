@@ -1,0 +1,133 @@
+use std.gpu
+use std.gpu.quant
+
+# `AIL_LLM_Q35_SWEEP=1 ail-llm q35 MODEL_DIR x`: how fast each kind of product
+# of the `--gpu-token q35` plan (gq35.ail) runs in several shapes of std's
+# kernels, on the model's own matrices, to pick `q35_stream_shape` and
+# `q35_mx_shape` for a device. A line a shape on standard error; no tokens.
+
+## The stream shapes tried (`gemv_s`: bytes a load, rows a SIMD group, SIMD
+## groups a threadgroup, SIMD groups splitting a row).
+SWEEP_ONE := [
+    [4, 4, 8, 1],
+    [4, 4, 4, 1],
+    [4, 2, 8, 1],
+    [8, 1, 8, 1],
+    [8, 2, 8, 1],
+    [8, 4, 4, 1],
+    [8, 4, 8, 1],
+    [8, 4, 4, 4],
+    [8, 2, 8, 2],
+    [8, 4, 8, 2],
+    [16, 2, 8, 2],
+    [16, 2, 8, 4],
+    [16, 2, 8, 8],
+    [16, 4, 8, 4],
+    [16, 4, 8, 8],
+]
+
+## The batched tiles tried (`gemm_mx`, as `AIL_GPU_GEMM_MX` writes them).
+SWEEP_BATCH := [
+    "32 64 32",
+    "32 64 32 wm1",
+    "32 32 32",
+    "32 128 32 hmma",
+    "64 64 32 hmma",
+    "64 32 32 hmma",
+]
+
+pub fn Q35Dev.sweep(self, m Model) ! Fail
+    if not (self.fast and self.half)
+        return Fail(msg: "AIL_LLM_Q35_SWEEP times Metal's half-precision products only")
+    sfmt := if m.bf[0x3f80] == 1.0 then 1 else 0
+    nt := self.tmax.min(64)
+    for kind in Q35_KINDS
+        mats := self.kind_mats(kind)
+        mut bytes := 0
+        for a in mats
+            bytes += a.rows * a.cols / 2 + a.rows * a.cols / 16
+        x := if kind == "O" then self.o2 elif kind == "DOWN" then self.gb else self.h
+        out := if kind == "HEAD" then self.logits else self.raw
+        for sh in SWEEP_ONE
+            p := quant.gemv_s_pipeline(self.dev, sh[0], sh[1], sh[2], sh[3]) else err
+                return Fail(msg: "sweep: {err}")
+            js := [
+                quant.gemv_s_job(
+                    p,
+                    a.m.w,
+                    x,
+                    a.m.sc,
+                    a.m.bi,
+                    out,
+                    out,
+                    a.rows,
+                    a.cols / 64,
+                    a.cols / 2,
+                    sfmt,
+                    false,
+                    sh[1],
+                    sh[2],
+                    sh[3],
+                )
+                for a in mats
+            ]
+            ns := self.sweep_ns(js)?
+            io.eprint("q35 sweep: 1 tok {kind} {sh[0]},{sh[1]},{sh[2]},{sh[3]}: {ns / 1000} us, {bytes.to_float() / ns.to_float():.1} GB/s")
+        if kind == "HEAD" or nt < 2
+            continue
+        for text in SWEEP_BATCH
+            mut g := quant.gemm_x_parse(text)
+            g.xh = kind != "DOWN"
+            g.glu = kind == "GU"
+            g.res = kind == "O" or kind == "DOWN"
+            if g.glu and (g.bn * g.wm / 32) % 2 != 0
+                continue
+            p := quant.gemm_x_pipeline(self.dev, g) else err
+                return Fail(msg: "sweep: {err}")
+            mut js := List[gpu.Job]()
+            for a in mats
+                rows := if g.glu then a.rows / 2 else a.rows
+                js.push(quant.gemm_x_job_ex(
+                    p,
+                    g,
+                    a.m.w,
+                    a.m.sc,
+                    a.m.bi,
+                    x,
+                    a.m.bias,
+                    self.raw,
+                    self.raw,
+                    rows,
+                    a.cols,
+                    nt,
+                    64,
+                    sfmt,
+                    false,
+                    rows,
+                    0,
+                    [],
+                ))
+            ns := self.sweep_ns(js)?
+            io.eprint("q35 sweep: {nt} tok {kind} {g.name()}: {ns / 1000} us, {(1.8 * (nt * bytes).to_float() / ns.to_float()):.0} G multiply-adds a second")
+
+## The matrices of a kind, one a layer.
+fn Q35Dev.kind_mats(self, kind str) List[Q35Mat]
+    if kind == "HEAD"
+        return [self.head]
+    mut out := List[Q35Mat]()
+    for l in self.layers
+        out.push(if kind == "QKV" then l.mats[0] elif kind == "O" then l.mats[1] elif kind == "GU" then l.gate else l.down)
+    out
+
+## The device's shortest time of five for `js`, in nanoseconds.
+fn Q35Dev.sweep_ns(self, js List[gpu.Job]) int ! Fail
+    mut best := 0
+    for i in 0..5
+        p := self.dev.submit_chunks([js], 0) else err
+            return Fail(msg: "sweep: {err}")
+        self.dev.wait_prepared(p, 0) else err
+            return Fail(msg: "sweep: {err}")
+        ns := self.dev.prepared_ns(p)
+        if i == 0 or ns < best
+            best = ns
+    best.max(1)

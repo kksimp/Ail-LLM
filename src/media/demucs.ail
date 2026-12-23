@@ -154,9 +154,9 @@ fn dm_tlayer(d bytes, h Map[str, DmTensor], p str, cross bool) DmTLayer ! Fail
     n3 := if cross then "{p}.norm3" else "{p}.norm2"
     DmTLayer(
         cross: cross,
-        q: DmW(d: d, off: ip.off, rows: c, cols: c, bias: ib[0..c]),
-        k: DmW(d: d, off: ip.off + 2 * c * c, rows: c, cols: c, bias: ib[c..2 * c]),
-        v: DmW(d: d, off: ip.off + 4 * c * c, rows: c, cols: c, bias: ib[2 * c..3 * c]),
+        q: dm_w(d, ip.off, c, c, ib[0..c]),
+        k: dm_w(d, ip.off + 2 * c * c, c, c, ib[c..2 * c]),
+        v: dm_w(d, ip.off + 4 * c * c, c, c, ib[2 * c..3 * c]),
         out: dm_cw(d, h, "{a}.out_proj")?,
         lin1: dm_cw(d, h, "{p}.linear1")?,
         lin2: dm_cw(d, h, "{p}.linear2")?,
@@ -460,33 +460,28 @@ fn dm_mean_std(x List[float])(float, float)
 ## `f * t1 + t` at frequency row `f`, frame `t`).
 fn dm_pos2d(c int, fr int, t1 int) List[float]
     half := c / 2
-    mut out := List[float]()
-    out.reserve(c * fr * t1)
     div := [((2 * i).to_float() * -(10000.0.ln() / half.to_float())).exp() for i in 0..half / 2]
-    for f in 0..fr
-        for t in 0..t1
-            for ch in 0..c
-                v := if ch < half
-                    i := ch / 2
-                    if ch % 2
-                        == 0 then (t.to_float() * div[i]).sin() else (t.to_float() * div[i]).cos()
-                else
-                    i := (ch - half) / 2
-                    if ch % 2
-                        == 0 then (f.to_float() * div[i]).sin() else (f.to_float() * div[i]).cos()
-                out.push(v)
+    mut out := [0.0 for _ in 0..c * fr * t1]
+    par for tok in 0..fr * t1
+        f := (tok / t1).to_float()
+        t := (tok % t1).to_float()
+        for i in 0..half / 2
+            out[tok * c + 2 * i] = (t * div[i]).sin()
+            out[tok * c + 2 * i + 1] = (t * div[i]).cos()
+            out[tok * c + half + 2 * i] = (f * div[i]).sin()
+            out[tok * c + half + 2 * i + 1] = (f * div[i]).cos()
     out
 
 ## The 1-D sine embedding of the waveform tokens: cosines then sines.
 fn dm_pos1d(c int, n int) List[float]
     half := c / 2
-    mut out := List[float]()
-    out.reserve(c * n)
-    for t in 0..n
-        for ch in 0..c
-            i := ch % half
-            ph := t.to_float() / 10000.0.pow(i.to_float() / (half - 1).to_float())
-            out.push(if ch < half then ph.cos() else ph.sin())
+    div := [10000.0.pow(i.to_float() / (half - 1).to_float()) for i in 0..half]
+    mut out := [0.0 for _ in 0..c * n]
+    par for t in 0..n
+        for i in 0..half
+            ph := t.to_float() / div[i]
+            out[t * c + i] = ph.cos()
+            out[t * c + half + i] = ph.sin()
     out
 
 ## Multi-head attention (8 heads) of the `nq` tokens `qx` over the `nk`
@@ -494,7 +489,7 @@ fn dm_pos1d(c int, n int) List[float]
 ## Keys and values go to `attend_f32` (AIL type.bytes.65) as blocks of 16
 ## positions of little-endian `f32` (all heads of a position together), read
 ## in place; the softmax runs inside the kernel, block by block.
-fn dm_attn(qx List[float], nq int, kx List[float], nk int, l DmTLayer) List[float]
+fn dm_attn(qx List[float], nq int, kx List[float], nk int, l DmTLayer) DmParts
     c := l.q.rows
     heads := 8
     hd := c / heads
@@ -511,15 +506,24 @@ fn dm_attn(qx List[float], nq int, kx List[float], nk int, l DmTLayer) List[floa
         dm_attn_head(q, ks, vs, nk, c, hd, i / nr, ((i % nr) * per).min(nq), ((i % nr + 1) * per).min(nq)) par
         for i in 0..heads * nr
     ]
+    # The heads back together, position by position, in the parts the output
+    # product splits `nq` into (each task gathers its own).
+    lp := dm_per(nq)
+    os := [dm_attn_gather(parts, nr, per, heads, hd, (i * lp).min(nq), ((i + 1) * lp).min(nq)) par for i in 0..dm_tasks(nq)]
+    dm_lin_parts_of(DmParts(parts: os, per: lp, width: c), nq, l.out, Plain)
+
+## Positions `a..b` of the attention outputs (all heads) from the parts of
+## `dm_attn`'s tasks (head `hh`, range `r` at `hh * nr + r`).
+fn dm_attn_gather(parts List[List[float]], nr int, per int, heads int, hd int, a int, b int) List[float]
     mut o := List[float]()
-    o.reserve(nq * c)
-    for t in 0..nq
+    o.reserve((b - a) * heads * hd)
+    for t in a..b
         r := t / per
         for hh in 0..heads
             pt := parts[hh * nr + r]
             at := (t - r * per) * hd
             o.extend(pt[at..at + hd])
-    dm_lin(o, nq, l.out)
+    o
 
 ## Block `j` of 16 positions of the parts `x` (`c` numbers a position) as
 ## little-endian `f32`; positions past `n` are zeros (no row reaches them).
@@ -571,10 +575,10 @@ fn dm_tlayer_run(mut x List[float], n int, kv List[float], nk int, l DmTLayer)
         dm_attn(y, n, dm_layer_norm(kv, nk, c, l.n2g, l.n2b), nk, l)
     else
         dm_attn(y, n, y, n, l)
-    dm_add_scaled(mut x, a, l.gamma1, c)
+    dm_add_scaled_parts(mut x, a, l.gamma1, c)
     y2 := dm_layer_norm(x, n, c, l.n3g, l.n3b)
-    f := dm_lin(dm_lin_act(y2, n, l.lin1, Gelu), n, l.lin2)
-    dm_add_scaled(mut x, f, l.gamma2, c)
+    f := dm_lin_parts_of(dm_lin_parts(y2, n, l.lin1, Gelu), n, l.lin2, Plain)
+    dm_add_scaled_parts(mut x, f, l.gamma2, c)
     dm_group_norm(mut x, 1, n, c, l.nog, l.nob, 0.00001, false)
 
 ## The model on one segment: `mix` is 2 channels of `DM_SEG` samples; the
@@ -583,7 +587,7 @@ pub fn dm_forward(m Demucs, p DmFft, win List[float], mix List[List[float]]) Lis
     if m.gpu.len() > 0
         r := dmg_forward(m.gpu[0], p, win, mix) else err
             io.eprint("{err.msg}; this segment runs on the CPU")
-            return dm_forward(dm_cpu(m), p, win, mix)
+            return dm_forward(dm_panels(m), p, win, mix)
         return r
     prof := env.get("DM_PROF") != none
     mut tp := time.mono_ns()
@@ -700,10 +704,55 @@ fn dm_try_gpu(m Demucs) List[DmGpu]
         return []
     [g]
 
-fn dm_cpu(m Demucs) Demucs
-    mut c := m
-    c.gpu = []
-    c
+## The model for the CPU: no GPU, and every weight with its panels
+## (`dm_panel`, about 250 MB). Built only when the CPU runs the network.
+fn dm_panels(m Demucs) Demucs
+    mut o := m
+    o.gpu = []
+    o.enc = [dm_panels_enc(e) for e in m.enc]
+    o.tenc = [dm_panels_enc(e) for e in m.tenc]
+    o.dec = [dm_panels_dec(e) for e in m.dec]
+    o.tdec = [dm_panels_dec(e) for e in m.tdec]
+    o.up = dm_panel(m.up)
+    o.down = dm_panel(m.down)
+    o.up_t = dm_panel(m.up_t)
+    o.down_t = dm_panel(m.down_t)
+    o.layers = [dm_panels_tlayer(l) for l in m.layers]
+    o.layers_t = [dm_panels_tlayer(l) for l in m.layers_t]
+    o
+
+fn dm_panels_dconv(ls List[DmDLayer]) List[DmDLayer]
+    mut out := List[DmDLayer]()
+    for l in ls
+        mut o := l
+        o.conv1.w = dm_panel(l.conv1.w)
+        o.w2 = dm_panel(l.w2)
+        out.push(o)
+    out
+
+fn dm_panels_enc(e DmEnc) DmEnc
+    mut o := e
+    o.conv.w = dm_panel(e.conv.w)
+    o.dconv = dm_panels_dconv(e.dconv)
+    o.rewrite = dm_panel(e.rewrite)
+    o
+
+fn dm_panels_dec(e DmDec) DmDec
+    mut o := e
+    o.rewrite.w = dm_panel(e.rewrite.w)
+    o.dconv = dm_panels_dconv(e.dconv)
+    o.convtr = dm_panel(e.convtr)
+    o
+
+fn dm_panels_tlayer(l DmTLayer) DmTLayer
+    mut o := l
+    o.q = dm_panel(l.q)
+    o.k = dm_panel(l.k)
+    o.v = dm_panel(l.v)
+    o.out = dm_panel(l.out)
+    o.lin1 = dm_panel(l.lin1)
+    o.lin2 = dm_panel(l.lin2)
+    o
 
 ## The spectrogram input [F][T][4] (channel 0 re, 0 im, 1 re, 1 im),
 ## normalized, with its mean and deviation.
@@ -780,7 +829,9 @@ fn dm_dump(name str, xs List[float])
 ## attention projections joined into `in_proj`, `attn` as `self_attn`) and layouts (convolutions
 ## `(out, k.., in)` back to `(out, in, k..)`, transposed ones to `(in, out, k..)`).
 pub fn dm_from_mlx(d bytes, h Map[str, DmTensor])(bytes, Map[str, DmTensor]) ! Fail
-    mut o := List[u8]()
+    # The file's tensors in the order of the new file, each a part of its own, so they are turned in parallel.
+    mut parts := List[(DmTensor, bool)]()
+    mut size := 0
     mut out := Map[str, DmTensor]()
     for k, t in h
         if t.dtype != "F32"
@@ -801,9 +852,10 @@ pub fn dm_from_mlx(d bytes, h Map[str, DmTensor])(bytes, Map[str, DmTensor]) ! F
             base := name.slice(0, name.len() - 10)
             name = "{base}.bias"
         name = name.replace(".attn.out_proj.", ".self_attn.out_proj.")
-        off := o.len()
-        shape := dm_mlx_put(mut o, d, t, name.contains("conv_tr"))
-        out[name] = DmTensor(dtype: "F16", shape: shape, off: off, nbytes: o.len() - off)
+        tr := name.contains("conv_tr")
+        out[name] = DmTensor(dtype: "F16", shape: dm_mlx_shape(t.shape, tr), off: size, nbytes: t.nbytes / 2)
+        parts.push((t, tr))
+        size += t.nbytes / 2
     # in_proj: the query, key and value projections one after the other.
     for k in h.keys()
         if not k.contains("attn.query_proj.")
@@ -814,48 +866,58 @@ pub fn dm_from_mlx(d bytes, h Map[str, DmTensor])(bytes, Map[str, DmTensor]) ! F
         cross := k.contains(".cross_attn.")
         pre := base.split(if cross then ".cross_attn." else ".attn.")[0]
         att := if cross then "cross_attn" else "self_attn"
-        off := o.len()
+        off := size
         mut rows := 0
         for part in ["query", "key", "value"]
             t := h.get(k.replace("query", part)) else return Fail(msg: "{k}: no {part} projection")
             rows += t.shape[0]
-            for i in 0..t.nbytes / 4
-                o.push_f16_le(d.f32_le(t.off + 4 * i))
+            parts.push((t, false))
+            size += t.nbytes / 2
         t0 := h.get(k) else return Fail(msg: "{k}")
         shape := if what == "weight" then [rows, t0.shape[1]] else [rows]
         out["{pre}.{att}.in_proj_{what}"] = DmTensor(
             dtype: "F16",
             shape: shape,
             off: off,
-            nbytes: o.len() - off,
+            nbytes: size - off,
         )
-    (bytes.from_list(o), out)
+    turned := [dm_mlx_part(d, p.0, p.1) par for p in parts]
+    (bytes.from_list(turned.flatten()), out)
 
-## Tensor `t` (F32) appended to `o` as halves in PyTorch's layout; its shape.
-fn dm_mlx_put(mut o List[u8], d bytes, t DmTensor, transposed bool) List[int]
+## The PyTorch shape of a tensor of the MLX shape `sh`.
+fn dm_mlx_shape(sh List[int], transposed bool) List[int]
+    if sh.len() < 3
+        return sh
+    ks := sh[1..sh.len() - 1]
+    co := sh[0]
+    ci := sh[sh.len() - 1]
+    (if transposed then [ci, co] else [co, ci]).concat(ks)
+
+## Tensor `t` (F32) as halves in PyTorch's layout.
+fn dm_mlx_part(d bytes, t DmTensor, transposed bool) List[u8]
+    n := t.nbytes / 4
+    mut o := List[u8]()
+    o.reserve(2 * n)
     sh := t.shape
     if sh.len() < 3
-        for i in 0..t.nbytes / 4
+        for i in 0..n
             o.push_f16_le(d.f32_le(t.off + 4 * i))
-        return sh
+        return o
     # (out, k.., in) with `kn` kernel positions.
     co := sh[0]
     ci := sh[sh.len() - 1]
-    mut kn := 1
-    for j in 1..sh.len() - 1
-        kn *= sh[j]
-    ks := sh[1..sh.len() - 1]
+    kn := n / (co * ci)
     if transposed
         for i in 0..ci
             for r in 0..co
                 for q in 0..kn
                     o.push_f16_le(d.f32_le(t.off + 4 * ((r * kn + q) * ci + i)))
-        return [ci, co].concat(ks)
+        return o
     for r in 0..co
         for i in 0..ci
             for q in 0..kn
                 o.push_f16_le(d.f32_le(t.off + 4 * ((r * kn + q) * ci + i)))
-    [co, ci].concat(ks)
+    o
 
 ## Python's `random.Random(seed)` (MT19937 seeded by `init_by_array`), as far
 ## as `randint` needs it.
@@ -952,8 +1014,28 @@ pub fn dm_separate(m Demucs, mix List[List[float]], o DmOpts) List[List[f32]]
                 out[ch][i] = (out[ch][i].to_float() * k).to_f32()
     out
 
-## The segments of the view `mix[off..off + sl]` (zeros outside the mix),
-## cross-faded and added into `out`, whose sample `i` is view sample `i + skip`.
+## A segment of the view `mix[off..off + sl]` (zeros outside the mix) and where it goes: the network reads `mix` from
+## `start`; its samples from `delta / 2` are view samples `so .. so + clen`.
+struct DmSpan
+    so int
+    clen int
+    start int
+    delta int
+
+fn dm_span(so int, off int, sl int) DmSpan
+    clen := DM_SEG.min(sl - so)
+    delta := DM_SEG - clen
+    DmSpan(so: so, clen: clen, start: off + so - delta / 2, delta: delta)
+
+fn dm_window(mix List[List[float]], s DmSpan) List[List[float]]
+    total := mix[0].len()
+    [
+        [(if s.start + i >= 0 and s.start + i < total then ch[s.start + i] else 0.0) for i in 0..DM_SEG]
+        for ch in mix
+    ]
+
+## The segments of the view `mix[off..off + sl]`, cross-faded and added into `out`, whose sample `i` is view sample
+## `i + skip`.
 fn dm_split(
     m Demucs,
     p DmFft,
@@ -965,36 +1047,99 @@ fn dm_split(
     skip int,
     o DmOpts,
 )
-    seg := DM_SEG
-    stride := ((1.0 - o.overlap) * seg.to_float()).to_int()
-    half := seg / 2
+    stride := ((1.0 - o.overlap) * DM_SEG.to_float()).to_int()
+    half := DM_SEG / 2
     weight := [
-        (if i < half then (i + 1).to_float() else (seg - i).to_float()) / half.to_float()
-        for i in 0..seg
+        (if i < half then (i + 1).to_float() else (DM_SEG - i).to_float()) / half.to_float()
+        for i in 0..DM_SEG
     ]
-    total := mix[0].len()
-    length := out[0].len()
-    mut so := 0
-    while so < sl
-        clen := seg.min(sl - so)
-        delta := seg - clen
-        start := off + so - delta / 2
-        win_mix := [
-            [(if start + i >= 0 and start + i < total then ch[start + i] else 0.0) for i in 0..seg]
-            for ch in mix
-        ]
+    spans := [dm_span(k * stride, off, sl) for k in 0..(sl + stride - 1) / stride]
+    if m.gpu.len() > 0
+        dm_split_gpu(m, p, win, mix, mut out, spans, weight, sl, skip, stride, o)
+        return
+    for s in spans
         t0 := time.mono_ns()
-        y := dm_forward(m, p, win, win_mix)
+        y := dm_forward(m, p, win, dm_window(mix, s))
         if o.verbose
-            io.eprint("segment at {so}: {(time.mono_ns() - t0) / 1000000} ms")
-        lo := (skip - so).max(0)
-        hi := clen.min(length + skip - so)
-        par for i in lo..hi
-            v := so + i
-            sum := dm_wsum(weight, v, sl, stride)
-            for k in 0..8
-                out[k][v - skip] = (out[k][v - skip].to_float() + weight[i] * y[k][delta / 2 + i] / sum).to_f32()
-        so += stride
+            io.eprint("segment at {s.so}: {(time.mono_ns() - t0) / 1000000} ms")
+        dm_fade(mut out, y, s, weight, sl, skip, stride)
+
+## Adds a segment's stems `y` into `out` with their share of the cross-fade.
+fn dm_fade(
+    mut out List[List[f32]],
+    y List[List[float]],
+    s DmSpan,
+    weight List[float],
+    sl int,
+    skip int,
+    stride int,
+)
+    lo := (skip - s.so).max(0)
+    hi := s.clen.min(out[0].len() + skip - s.so)
+    par for i in lo..hi
+        v := s.so + i
+        sum := dm_wsum(weight, v, sl, stride)
+        for k in 0..8
+            out[k][v - skip] = (out[k][v - skip].to_float() + weight[i] * y[k][s.delta / 2 + i] / sum).to_f32()
+
+## The segments on the device, two under way at a time: while one runs, the CPU makes the next one's input and puts it
+## in line, then turns the one before's output into samples. A segment the device fails on runs on the CPU.
+fn dm_split_gpu(
+    m Demucs,
+    p DmFft,
+    win List[float],
+    mix List[List[float]],
+    mut out List[List[f32]],
+    spans List[DmSpan],
+    weight List[float],
+    sl int,
+    skip int,
+    stride int,
+    o DmOpts,
+)
+    g := m.gpu[0]
+    mut before := List[DmgRun]()
+    # The CPU's model, made at the first segment the device fails on.
+    mut cpu := List[Demucs]()
+    for i in 0..spans.len() + 1
+        mut now := List[DmgRun]()
+        if i < spans.len()
+            now = dm_gpu_start(g, i % 2, p, win, dm_window(mix, spans[i]))
+        if i > 0
+            s := spans[i - 1]
+            t0 := time.mono_ns()
+            y := dm_gpu_finish(m, mut cpu, before, p, win, mix, s)
+            if o.verbose
+                io.eprint("segment at {s.so}: {(time.mono_ns() - t0) / 1000000} ms")
+            dm_fade(mut out, y, s, weight, sl, skip, stride)
+        before = now
+
+## The segment started in slot `slot`; none where the device refuses it.
+fn dm_gpu_start(g DmGpu, slot int, p DmFft, win List[float], mix List[List[float]]) List[DmgRun]
+    r := dmg_start(g, slot, p, win, mix) else err
+        io.eprint(err.msg)
+        return []
+    [r]
+
+## The stems of the segment `s` that `r` runs, on the CPU where the device refused or failed it. `cpu` keeps the model
+## with its panels for the next such segment.
+fn dm_gpu_finish(
+    m Demucs,
+    mut cpu List[Demucs],
+    r List[DmgRun],
+    p DmFft,
+    win List[float],
+    mix List[List[float]],
+    s DmSpan,
+) List[List[float]]
+    if r.len() > 0
+        y := dmg_finish(m.gpu[0], r[0], p, win) else err
+            io.eprint("{err.msg}; this segment runs on the CPU")
+            return dm_gpu_finish(m, mut cpu, [], p, win, mix, s)
+        return y
+    if cpu.len() == 0
+        cpu.push(dm_panels(m))
+    dm_forward(cpu[0], p, win, dm_window(mix, s))
 
 ## The cross-fade weights' sum at view sample `v`: those of the segments (every
 ## `stride` samples, the last cut at the view's end `sl`) that cover it, in order.
@@ -1016,7 +1161,10 @@ fn dm_input(path str) List[List[float]] ! Fail
     wb := fs.read_bytes(path) else return Fail(msg: "cannot read {path}")
     au := dm_read_wav(wb)?
     ch2 := if au.chans.len() == 1 then [au.chans[0], au.chans[0]] else au.chans[0..2]
-    if au.rate == DM_RATE then ch2 else [dm_resample(c, au.rate, DM_RATE) for c in ch2]
+    got := if au.rate == DM_RATE then ch2 else [dm_resample(c, au.rate, DM_RATE) for c in ch2]
+    if got[0].len() == 0
+        return Fail(msg: "{path} holds no audio")
+    got
 
 ## `ail-llm demucs MODEL.safetensors IN.wav [-o DIR] [--f32] [--raw FILE]
 ## [--shifts N] [--seed S] [--overlap F] [--verbose]`: writes DIR/STEM.wav.
@@ -1058,15 +1206,22 @@ pub fn demucs_run(args List[str]) List[str] ! Fail
         i += 1
     t0 := time.mono_ns()
     d := fs.map(args[1]) else return Fail(msg: "cannot map {args[1]}")
+    fs.will_need(d, 0, d.len())
     mut m := dm_load(d)?
+    ta := time.mono_ns()
     if gpu
         m.gpu = dm_try_gpu(m)
+    if m.gpu.len() == 0
+        m = dm_panels(m)
     # The MLX file was copied into the PyTorch form: its mapping is not read again.
     if dm_st_header(d)?.get("model_0.encoder.0.conv.conv.weight") != none
         fs.unmap(d)
+    tb := time.mono_ns()
     mix := dm_input(args[2])?
     secs := mix[0].len().to_float() / DM_RATE.to_float()
     t1 := time.mono_ns()
+    if env.get("DM_PROF") != none
+        io.eprint("load: weights {(ta - t0) / 1000000} ms, device or panels {(tb - ta) / 1000000} ms, audio {(t1 - tb) / 1000000} ms")
     stems := dm_separate(m, mix, o)
     t2 := time.mono_ns()
     fs.make_dir(dir) else return Fail(msg: "cannot make {dir}")
@@ -1078,20 +1233,13 @@ pub fn demucs_run(args List[str]) List[str] ! Fail
                 rb.push_f32_le(v.to_float())
         fs.write_bytes(raw, bytes.from_list(rb)) else return Fail(msg: "cannot write {raw}")
     mut lines := List[str]()
+    files := [dm_stem_wav(stems[2 * s], stems[2 * s + 1], f32) par for s in 0..4]
     for s in 0..4
-        a := stems[2 * s]
-        b := stems[2 * s + 1]
-        mut peak := 0.0
-        for v in a
-            peak = peak.max(v.to_float().abs())
-        for v in b
-            peak = peak.max(v.to_float().abs())
-        # The reference's "rescale": divide by max(1.01 * peak, 1).
-        k := 1.0 / (1.01 * peak).max(1.0)
         path := "{dir}/{DM_SOURCES[s]}.wav"
-        au2 := DmAudio(rate: DM_RATE, chans: [[v.to_float() * k for v in a], [v.to_float() * k for v in b]])
-        fs.write_bytes(path, dm_wav_bytes(au2, f32)) else return Fail(msg: "cannot write {path}")
+        fs.write_bytes(path, files[s]) else return Fail(msg: "cannot write {path}")
         lines.push(path)
+    if env.get("DM_PROF") != none
+        io.eprint("stems written: {(time.mono_ns() - t2) / 1000000} ms")
     lines.push("demucs: {secs:.1} s of audio in {(t2 - t1).to_float() / 1000000000.0:.2} s (load {(t1 - t0) / 1000000} ms), {task.threads()} threads")
     lines
 

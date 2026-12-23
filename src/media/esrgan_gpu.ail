@@ -1,0 +1,675 @@
+# Real-ESRGAN x4 on the GPU (`ail-llm esrgan --gpu`): the network of esrgan.ail's model files with every step on the
+# device, from the picture's bytes to the large picture's. The CPU runs any ncnn graph of the layers it knows; this file
+# runs the one network those files hold (RRDBNet: 64 channels, dense blocks of 32) and says so when a file is another.
+#
+# Every 3x3 convolution is Winograd's F(4x4, 3x3), at the points 0, +-1/sqrt(2), +-sqrt(2) and infinity (the least
+# rounding for halves): a 6x6 window of the map becomes 36 numbers a channel (`eg_fwd`), each of the 36 is one plain
+# product over the channels (`eg_mul`), and 36 results become 4x4 pixels (`eg_inv`), so a pixel costs 2.25 products of a
+# channel pair, not 9. A dense block's convolutions read the same maps again and again: each map is transformed once,
+# beside the ones before it in one buffer of 192 channels, and a convolution's product reads the first 64, 96, ... of
+# them, so no concatenation is made. The doublings are read by index in `eg_fwd`. The two large maps' convolutions go
+# in strips of blocks, so they need no larger buffers than the small ones.
+#
+# Maps, transformed maps and weights are halves (the files' weights are); products and the results waiting for
+# `eg_inv` are f32. `AIL_ESRGAN_GPU_F32=1` keeps everything in f32, to compare.
+use std.env
+use std.gpu
+use std.time
+
+# Keys and heads of a tile of `eg_mul`, and its threads.
+EG_TM := 128
+EG_TN := 32
+EG_TT := 128
+
+## A convolution on the device: transformed weights `w` (36 x `icp` x `ocp`, the channels rounded up to 4) and where
+## its bias is in the model file's floats.
+struct EgConv
+    w gpu.Buffer
+    oc int
+    icp int
+    ocp int
+    bat int
+    leaky float
+
+## The network on the device, with buffers for tiles of up to `side` pixels a side (margin counted).
+struct EsrGpu
+    dev gpu.Device
+    ps Map[str, gpu.Pipeline]
+    raw gpu.Buffer
+    convs List[EgConv]
+    ## Dense blocks of three.
+    nb int
+    side int
+    ## Blocks of 4x4 pixels the transformed buffers hold.
+    cap int
+    v gpu.Buffer
+    m gpu.Buffer
+    s gpu.Buffer
+    first gpu.Buffer
+    p gpu.Buffer
+    q gpu.Buffer
+    u1 gpu.Buffer
+    u2 gpu.Buffer
+    u3 gpu.Buffer
+    mb int
+
+## One map on the device: `h` by `w` pixels of `c` channels.
+struct EgMap
+    b gpu.Buffer
+    h int
+    w int
+    c int
+
+fn eg_buf(dev gpu.Device, bytes int) gpu.Buffer ! Fail
+    dev.buffer(bytes.max(16)) else err
+        return Fail(msg: "esrgan --gpu: buffer of {bytes} bytes: {err.why}")
+
+fn eg_blocks(n int) int
+    (n + 3) / 4
+
+fn eg_ew(p gpu.Pipeline, bufs List[gpu.Buffer], consts List[int], n int) gpu.Job
+    gpu.Job(p: p, bufs: bufs, consts: consts.concat([n]), n: n, tg: 64)
+
+## Whether `layers` is RRDBNet: the kinds in order, the inputs of every sum and of every concatenation by count, and the
+## convolutions' sizes (`cs`, in order). Returns the number of blocks of three dense blocks.
+fn eg_is_rrdb(layers List[NcnnLayer], cs List[NcnnConv]) int?
+    mut kinds := List[str]()
+    for l in layers
+        if l.kind != "Split" and l.kind != "Input"
+            kinds.push("{l.kind}{l.ins.len()}")
+    if cs.len() < 21 or (cs.len() - 6) % 15 != 0
+        return none
+    nb := (cs.len() - 6) / 15
+    mut want := ["Convolution1"]
+    mut sizes := [(3, 64)]
+    for _ in 0..nb
+        for _ in 0..3
+            for i in 0..5
+                if i > 0
+                    want.push("Concat{i + 1}")
+                want.push("Convolution1")
+                sizes.push((64 + 32 * i, if i == 4 then 64 else 32))
+            want.push("Eltwise2")
+        want.push("Eltwise2")
+    want.extend([
+        "Convolution1",
+        "BinaryOp2",
+        "Interp1",
+        "Convolution1",
+        "Interp1",
+        "Convolution1",
+        "Convolution1",
+        "Convolution1",
+    ])
+    sizes.extend([(64, 64), (64, 64), (64, 64), (64, 64), (64, 3)])
+    if kinds != want
+        return none
+    for i in 0..cs.len()
+        if (cs[i].ic, cs[i].oc) != sizes[i]
+            return none
+    # every scaled sum is 0.2 of the branch and 1 of the way round it
+    for l in layers
+        if l.kind == "Eltwise"
+            cf := (l.ps.get(-23301) else "").split(",")
+            if pint(
+                l,
+                0,
+                1,
+            ) != 1 or cf.len() != 3 or (pfloat(cf[1]) - 0.2).abs() > 1e-6 or pfloat(cf[2]) != 1.0
+                return none
+        if l.kind == "BinaryOp" and pint(l, 0, 0) != 0
+            return none
+    nb
+
+## Loads the model `path` for tiles of `side` pixels.
+fn esrgan_gpu_load(path str, side int) EsrGpu ! Fail
+    f := ncnn_open(path)?
+    mut cs := List[NcnnConv]()
+    mut at := 0
+    for l in f.layers
+        if l.kind == "Convolution"
+            c := ncnn_conv_at(l, f.d, at)?
+            cs.push(c)
+            at = c.past
+    nb := eg_is_rrdb(f.layers, cs) else
+        return Fail(msg: "esrgan --gpu runs RRDBNet x4 models only (realesrgan-x4plus); run {f.base} without --gpu")
+    if at != f.d.len()
+        return Fail(msg: "esrgan: {f.base}.bin has {f.d.len()} bytes, the graph reads {at}")
+    dev := gpu.open() else err
+        return Fail(msg: "esrgan --gpu: no GPU ({err.why})")
+    single := (env.get("AIL_ESRGAN_GPU_F32") else "") == "1"
+    ty := if single then "float" else "half"
+    num := if single then 4 else 2
+    lib := dev.library("#define EG_T {ty}\n#define EG_T4 {ty}4\n{EG_MSL}") else err
+        return Fail(msg: "esrgan --gpu: kernels: {err.why}")
+    mut ps := Map[str, gpu.Pipeline]()
+    for e in ["eg_weight", "eg_in", "eg_fwd", "eg_mul", "eg_inv", "eg_out"]
+        ps[e] = lib.pipeline(dev, e) else err
+            return Fail(msg: "esrgan --gpu: {e}: {err.why}")
+    raw := dev.upload(f.d) else err
+        return Fail(msg: "esrgan --gpu: weights: {err.why}")
+    mut convs := List[EgConv]()
+    mut jobs := List[gpu.Job]()
+    mut total := 0
+    for c in cs
+        icp := (c.ic + 3) / 4 * 4
+        ocp := (c.oc + 3) / 4 * 4
+        w := eg_buf(dev, num * 36 * icp * ocp)?
+        total += num * 36 * icp * ocp
+        jobs.push(eg_ew(
+            ps["eg_weight"],
+            [raw, raw, w],
+            [if c.half then c.wat / 2 else c.wat / 4, if c.half then 0 else 1, c.oc, c.ic, ocp, icp],
+            ocp * icp,
+        ))
+        convs.push(EgConv(w: w, oc: c.oc, icp: icp, ocp: ocp, bat: c.bat / 4, leaky: c.leaky))
+        if c.bat < 0
+            return Fail(msg: "esrgan --gpu: a convolution without a bias")
+    dev.run_all(jobs) else err
+        return Fail(msg: "esrgan --gpu: weights: {err.why}")
+    cap := eg_blocks(side) * eg_blocks(side)
+    px := side * side
+    sizes := [
+        num * 36 * cap * 192,
+        4 * 36 * cap * 64,
+        num * px * 32,
+        num * px * 64,
+        num * px * 64,
+        num * px * 64,
+        num * 4 * px * 64,
+        num * 16 * px * 64,
+        num * 16 * px * 64,
+    ]
+    mut bs := List[gpu.Buffer]()
+    for n in sizes
+        bs.push(eg_buf(dev, n)?)
+        total += n
+    EsrGpu(
+        dev: dev,
+        ps: ps,
+        raw: raw,
+        convs: convs,
+        nb: nb,
+        side: side,
+        cap: cap,
+        v: bs[0],
+        m: bs[1],
+        s: bs[2],
+        first: bs[3],
+        p: bs[4],
+        q: bs[5],
+        u1: bs[6],
+        u2: bs[7],
+        u3: bs[8],
+        mb: (total + f.d.len()) / 1048576,
+    )
+
+## `x` (doubled first when `up` is 1), block rows from `by0`, `n` blocks, into `v` from channel `at` of `stride`.
+fn EsrGpu.fwd(self, x EgMap, up int, by0 int, n int, at int, stride int) gpu.Job
+    bw := eg_blocks(x.w << up)
+    eg_ew(
+        self.ps["eg_fwd"],
+        [x.b, self.v],
+        [x.h, x.w, x.c / 4, up, by0, bw, n, stride / 4, at / 4],
+        n * x.c / 4,
+    )
+
+## The products of convolution `c` over `n` blocks of `v` (`stride` channels a block) into `m`.
+fn EsrGpu.mul(self, c EgConv, n int, stride int) gpu.Job
+    tiles := 36 * ((n + EG_TM - 1) / EG_TM) * ((c.ocp + EG_TN - 1) / EG_TN)
+    gpu.Job(
+        p: self.ps["eg_mul"],
+        bufs: [self.v, c.w, self.m],
+        consts: [n, c.icp, c.ocp / 4, stride / 4],
+        n: tiles * EG_TT,
+        tg: EG_TT,
+    )
+
+## `m` back to pixels of `out`: `v` with the bias and the slope of `c`; with `mode` 1 `r1 + s v`, with 2
+## `r2 + s (r1 + s v)`. `out` may be `r1` or `r2`.
+fn EsrGpu.inv(
+    self,
+    c EgConv,
+    out EgMap,
+    by0 int,
+    n int,
+    mode int,
+    s float,
+    r1 gpu.Buffer,
+    r2 gpu.Buffer,
+) gpu.Job
+    eg_ew(
+        self.ps["eg_inv"],
+        [self.m, self.raw, r1, r2, out.b],
+        [
+            out.h,
+            out.w,
+            c.ocp / 4,
+            by0,
+            eg_blocks(out.w),
+            n,
+            c.bat,
+            c.oc,
+            dmg_f32_bits(c.leaky),
+            mode,
+            dmg_f32_bits(s),
+        ],
+        n * c.ocp / 4,
+    )
+
+## A whole convolution of `x` (doubled first when `up` is 1) into `out`, in strips the buffers hold.
+fn EsrGpu.conv(
+    self,
+    mut jobs List[gpu.Job],
+    c EgConv,
+    x EgMap,
+    up int,
+    out EgMap,
+    mode int,
+    r1 gpu.Buffer,
+)
+    bw := eg_blocks(out.w)
+    bh := eg_blocks(out.h)
+    rows := (self.cap / bw).max(1)
+    mut y := 0
+    while y < bh
+        n := (bh - y).min(rows) * bw
+        jobs.push(self.fwd(x, up, y, n, 0, c.icp))
+        jobs.push(self.mul(c, n, c.icp))
+        jobs.push(self.inv(c, out, y, n, mode, 1.0, r1, r1))
+        y += rows
+
+## The jobs of one tile, in chunks: `pic` (`ph` by `pw` pixels of RGBA bytes) at (`x0`, `y0`), `w` by `h` pixels inside its margin,
+## into the picture `big`, 4 times as large.
+fn EsrGpu.tile(
+    self,
+    pic gpu.Buffer,
+    ph int,
+    pw int,
+    x0 int,
+    y0 int,
+    w int,
+    h int,
+    big gpu.Buffer,
+) List[List[gpu.Job]]
+    th := h + 2 * ESR_PREPAD
+    tw := w + 2 * ESR_PREPAD
+    n := eg_blocks(th) * eg_blocks(tw)
+    first := EgMap(b: self.first, h: th, w: tw, c: 64)
+    s := EgMap(b: self.s, h: th, w: tw, c: 32)
+    p := EgMap(b: self.p, h: th, w: tw, c: 64)
+    q := EgMap(b: self.q, h: th, w: tw, c: 64)
+    inp := EgMap(b: self.s, h: th, w: tw, c: 4)
+    mut chunks := List[List[gpu.Job]]()
+    mut jobs := [eg_ew(
+        self.ps["eg_in"],
+        [pic, inp.b],
+        [ph, pw, y0 - ESR_PREPAD, x0 - ESR_PREPAD, tw],
+        th * tw,
+    )]
+    self.conv(mut jobs, self.convs[0], inp, 0, first, 0, inp.b)
+    for b in 0..self.nb
+        # the block's input is `p` (the first block's is `first`), `q` the map between its dense blocks
+        x := if b == 0 then first else p
+        for d in 0..3
+            k := 1 + 15 * b + 5 * d
+            from := if d == 0 then x else q
+            jobs.push(self.fwd(from, 0, 0, n, 0, 192))
+            for i in 0..4
+                jobs.push(self.mul(self.convs[k + i], n, 192))
+                jobs.push(self.inv(self.convs[k + i], s, 0, n, 0, 1.0, s.b, s.b))
+                jobs.push(self.fwd(s, 0, 0, n, 64 + 32 * i, 192))
+            jobs.push(self.mul(self.convs[k + 4], n, 192))
+            if d < 2
+                jobs.push(self.inv(self.convs[k + 4], q, 0, n, 1, 0.2, from.b, from.b))
+            else
+                jobs.push(self.inv(self.convs[k + 4], p, 0, n, 2, 0.2, q.b, x.b))
+        chunks.push(jobs)
+        jobs = []
+    k := 1 + 15 * self.nb
+    self.conv(mut jobs, self.convs[k], p, 0, q, 1, first.b)
+    u1 := EgMap(b: self.u1, h: 2 * th, w: 2 * tw, c: 64)
+    u2 := EgMap(b: self.u2, h: 4 * th, w: 4 * tw, c: 64)
+    u3 := EgMap(b: self.u3, h: 4 * th, w: 4 * tw, c: 64)
+    self.conv(mut jobs, self.convs[k + 1], q, 1, u1, 0, q.b)
+    chunks.push(jobs)
+    jobs = []
+    self.conv(mut jobs, self.convs[k + 2], u1, 1, u2, 0, u1.b)
+    chunks.push(jobs)
+    jobs = []
+    self.conv(mut jobs, self.convs[k + 3], u2, 0, u3, 0, u2.b)
+    chunks.push(jobs)
+    jobs = []
+    last := EgMap(b: self.u2, h: 4 * th, w: 4 * tw, c: 4)
+    self.conv(mut jobs, self.convs[k + 4], u3, 0, last, 0, u3.b)
+    jobs.push(eg_ew(
+        self.ps["eg_out"],
+        [last.b, big],
+        [4 * tw, 4 * ESR_PREPAD, 4 * w, 4 * pw, 4 * x0, 4 * y0],
+        16 * w * h,
+    ))
+    chunks.push(jobs)
+    chunks
+
+## `esrgan_picture` on the GPU: the model at `path`, the whole picture `px` (RGBA bytes, `h` by `w`) in tiles of `tile`
+## pixels with the same mirrored margin. Returns RGBA bytes 4 times larger.
+pub fn esrgan_picture_gpu(path str, px bytes, h int, w int, tile int, verbose bool) bytes ! Fail
+    t0 := time.mono_ns()
+    side := tile.min(h.max(w)) + 2 * ESR_PREPAD
+    g := esrgan_gpu_load(path, side)?
+    pic := g.dev.upload(px) else err
+        return Fail(msg: "esrgan --gpu: picture: {err.why}")
+    big := eg_buf(g.dev, 64 * h * w)?
+    if verbose
+        io.eprint("esrgan: {g.dev.name()}, {g.nb} blocks, {g.mb + (68 * h * w) / 1048576} MB on the device, loaded in {(time.mono_ns() - t0) / 1000000} ms")
+    ty := (h + tile - 1) / tile
+    tx := (w + tile - 1) / tile
+    for yi in 0..ty
+        for xi in 0..tx
+            t1 := time.mono_ns()
+            x0 := xi * tile
+            y0 := yi * tile
+            tw := tile.min(w - x0)
+            th := tile.min(h - y0)
+            g.dev.run_chunks(g.tile(pic, h, w, x0, y0, tw, th, big)) else err
+                return Fail(msg: "esrgan --gpu: {err.why}")
+            if verbose
+                io.eprint("esrgan: tile {yi * tx + xi + 1} of {ty * tx} ({tw}x{th}) in {(time.mono_ns() - t1) / 1000000} ms")
+    big.take(64 * h * w)
+
+EG_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    #define EG_R2 1.41421356237309505f
+    #define EG_H2 0.70710678118654752f
+
+    // Six numbers of a line at the six points.
+    #define EG_FWD(T, a, b, c, d, e, f, o0, o1, o2, o3, o4, o5) \{ \\
+        T s1 = e - 2.0f * c; T d1 = EG_H2 * d - EG_R2 * b; \\
+        T s2 = e - 0.5f * c; T d2 = EG_R2 * d - EG_H2 * b; \\
+        o0 = a - 2.5f * c + e; o1 = s1 + d1; o2 = s1 - d1; o3 = s2 + d2; o4 = s2 - d2; o5 = b - 2.5f * d + f; }
+
+    // A 3x3 kernel at the 36 points: out[(f * icp + c) * ocp + o].
+    kernel void eg_weight(device const half *wh [[buffer(0)]], device const float *wf [[buffer(1)]], device EG_T *out [[buffer(2)]],
+        constant int &at [[buffer(3)]], constant int &single [[buffer(4)]], constant int &oc [[buffer(5)]], constant int &ic [[buffer(6)]],
+        constant int &ocp [[buffer(7)]], constant int &icp [[buffer(8)]], constant int &n [[buffer(9)]],
+        uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        int o = i / icp;
+        int c = i % icp;
+        float k[9];
+        for (int j = 0; j < 9; j++) \{
+            k[j] = 0.0f;
+            if (o < oc && c < ic) \{
+                int p = at + (o * ic + c) * 9 + j;
+                k[j] = single != 0 ? wf[p] : float(wh[p]);
+            }
+        }
+        float t[18];
+        for (int x = 0; x < 3; x++) \{
+            float a = k[x];
+            float b = k[3 + x];
+            float d = k[6 + x];
+            t[x] = a;
+            t[3 + x] = -(2.0f * a + EG_R2 * b + d) / 3.0f;
+            t[6 + x] = -(2.0f * a - EG_R2 * b + d) / 3.0f;
+            t[9 + x] = (a + EG_R2 * b + 2.0f * d) / 6.0f;
+            t[12 + x] = (a - EG_R2 * b + 2.0f * d) / 6.0f;
+            t[15 + x] = d;
+        }
+        for (int y = 0; y < 6; y++) \{
+            float a = t[3 * y];
+            float b = t[3 * y + 1];
+            float d = t[3 * y + 2];
+            float r[6];
+            r[0] = a;
+            r[1] = -(2.0f * a + EG_R2 * b + d) / 3.0f;
+            r[2] = -(2.0f * a - EG_R2 * b + d) / 3.0f;
+            r[3] = (a + EG_R2 * b + 2.0f * d) / 6.0f;
+            r[4] = (a - EG_R2 * b + 2.0f * d) / 6.0f;
+            r[5] = d;
+            for (int x = 0; x < 6; x++) out[((6 * y + x) * icp + c) * ocp + o] = EG_T(r[x]);
+        }
+    }
+
+    // A tile of the picture with its margin, pixels past the border mirrored, as RGB0 in 0..1.
+    kernel void eg_in(device const uint *pic [[buffer(0)]], device EG_T4 *out [[buffer(1)]],
+        constant int &ph [[buffer(2)]], constant int &pw [[buffer(3)]], constant int &y0 [[buffer(4)]], constant int &x0 [[buffer(5)]],
+        constant int &tw [[buffer(6)]], constant int &n [[buffer(7)]], uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        int y = y0 + i / tw;
+        int x = x0 + i % tw;
+        if (y < 0) y = min(-y, ph - 1);
+        if (y >= ph) y = max(2 * ph - 2 - y, 0);
+        if (x < 0) x = min(-x, pw - 1);
+        if (x >= pw) x = max(2 * pw - 2 - x, 0);
+        uint p = pic[y * pw + x];
+        out[i] = EG_T4(float4(float(p & 255u), float((p >> 8) & 255u), float((p >> 16) & 255u), 0.0f) / 255.0f);
+    }
+
+    // A block's 6x6 window (4 channels a thread; zeros outside, the map doubled when up is 1) at the 36 points.
+    kernel void eg_fwd(device const EG_T4 *x [[buffer(0)]], device EG_T4 *v [[buffer(1)]],
+        constant int &h [[buffer(2)]], constant int &w [[buffer(3)]], constant int &cq [[buffer(4)]], constant int &up [[buffer(5)]],
+        constant int &by0 [[buffer(6)]], constant int &bw [[buffer(7)]], constant int &nb [[buffer(8)]], constant int &vs [[buffer(9)]],
+        constant int &vo [[buffer(10)]], constant int &n [[buffer(11)]], uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        int c = i % cq;
+        int b = i / cq;
+        int py = 4 * (by0 + b / bw) - 1;
+        int px = 4 * (b % bw) - 1;
+        int hh = h << up;
+        int ww = w << up;
+        float4 t[36];
+        for (int r = 0; r < 6; r++) \{
+            int yy = py + r;
+            float4 d[6];
+            for (int k = 0; k < 6; k++) \{
+                int xx = px + k;
+                d[k] = float4(0.0f);
+                if (yy >= 0 && yy < hh && xx >= 0 && xx < ww) d[k] = float4(x[((yy >> up) * w + (xx >> up)) * cq + c]);
+            }
+            EG_FWD(float4, d[0], d[1], d[2], d[3], d[4], d[5], t[6 * r], t[6 * r + 1], t[6 * r + 2], t[6 * r + 3], t[6 * r + 4], t[6 * r + 5])
+        }
+        for (int k = 0; k < 6; k++) \{
+            float4 o[6];
+            EG_FWD(float4, t[k], t[6 + k], t[12 + k], t[18 + k], t[24 + k], t[30 + k], o[0], o[1], o[2], o[3], o[4], o[5])
+            for (int r = 0; r < 6; r++) v[((6 * r + k) * nb + b) * vs + vo + c] = EG_T4(o[r]);
+        }
+    }
+
+    // One point's product of 128 blocks by 32 heads, 16 channels a step: 128 threads of 8 blocks by 4 heads.
+    kernel void eg_mul(device const EG_T4 *v [[buffer(0)]], device const EG_T4 *w [[buffer(1)]], device float4 *m [[buffer(2)]],
+        constant int &nb [[buffer(3)]], constant int &ic [[buffer(4)]], constant int &oq [[buffer(5)]], constant int &vs [[buffer(6)]],
+        uint gid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) \{
+        threadgroup float4 xs[4 * 128];
+        threadgroup float4 ws[16 * 8];
+        int th = (oq + 7) / 8;
+        int tt = (nb + 127) / 128;
+        int g = int(gid);
+        int h0 = (g % th) * 8;
+        int t0 = (g / th % tt) * 128;
+        int f = g / th / tt;
+        int li = int(lid);
+        int tx = li % 8;
+        int ty = li / 8;
+        device const EG_T4 *vf = v + f * nb * vs;
+        device const EG_T4 *wf = w + f * ic * oq;
+        float4 acc[8];
+        for (int j = 0; j < 8; j++) acc[j] = float4(0.0f);
+        for (int k0 = 0; k0 < ic; k0 += 16) \{
+            for (int q = 0; q < 4; q++) \{
+                float4 a = float4(0.0f);
+                if (t0 + li < nb && k0 + 4 * q < ic) a = float4(vf[(t0 + li) * vs + k0 / 4 + q]);
+                xs[li * 4 + q] = a;
+            }
+            float4 u = float4(0.0f);
+            int k = k0 + li / 8;
+            int hq = h0 + li % 8;
+            if (k < ic && hq < oq) u = float4(wf[k * oq + hq]);
+            ws[li] = u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int q = 0; q < 4; q++) \{
+                float4 b0 = ws[(4 * q) * 8 + tx];
+                float4 b1 = ws[(4 * q + 1) * 8 + tx];
+                float4 b2 = ws[(4 * q + 2) * 8 + tx];
+                float4 b3 = ws[(4 * q + 3) * 8 + tx];
+                for (int j = 0; j < 8; j++) \{
+                    float4 a = xs[(ty * 8 + j) * 4 + q];
+                    acc[j] = fma(float4(a.x), b0, acc[j]);
+                    acc[j] = fma(float4(a.y), b1, acc[j]);
+                    acc[j] = fma(float4(a.z), b2, acc[j]);
+                    acc[j] = fma(float4(a.w), b3, acc[j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (h0 + tx < oq) \{
+            for (int j = 0; j < 8; j++) \{
+                int t = t0 + ty * 8 + j;
+                if (t < nb) m[(f * nb + t) * oq + h0 + tx] = acc[j];
+            }
+        }
+    }
+
+    // 36 results of a block to its 4x4 pixels (4 channels a thread), with the bias and the activation or the sums.
+    kernel void eg_inv(device const float4 *m [[buffer(0)]], device const float *raw [[buffer(1)]], device const EG_T4 *r1 [[buffer(2)]],
+        device const EG_T4 *r2 [[buffer(3)]], device EG_T4 *out [[buffer(4)]],
+        constant int &h [[buffer(5)]], constant int &w [[buffer(6)]], constant int &cq [[buffer(7)]], constant int &by0 [[buffer(8)]],
+        constant int &bw [[buffer(9)]], constant int &nb [[buffer(10)]], constant int &bat [[buffer(11)]], constant int &oc [[buffer(12)]],
+        constant float &leaky [[buffer(13)]], constant int &mode [[buffer(14)]], constant float &s [[buffer(15)]], constant int &n [[buffer(16)]],
+        uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        int c = i % cq;
+        int b = i / cq;
+        int py = 4 * (by0 + b / bw);
+        int px = 4 * (b % bw);
+        float bi[4];
+        for (int k = 0; k < 4; k++) \{
+            bi[k] = 0.0f;
+            if (4 * c + k < oc) bi[k] = raw[bat + 4 * c + k];
+        }
+        float4 bias = float4(bi[0], bi[1], bi[2], bi[3]);
+        float4 t[24];
+        for (int k = 0; k < 6; k++) \{
+            float4 d[6];
+            for (int r = 0; r < 6; r++) d[r] = m[((6 * r + k) * nb + b) * cq + c];
+            float4 p = d[1] + d[2];
+            float4 q = d[1] - d[2];
+            float4 u = d[3] + d[4];
+            float4 z = d[3] - d[4];
+            t[k] = d[0] + p + u;
+            t[6 + k] = EG_H2 * q + EG_R2 * z;
+            t[12 + k] = 0.5f * p + 2.0f * u;
+            t[18 + k] = 0.5f * EG_H2 * q + 2.0f * EG_R2 * z + d[5];
+        }
+        for (int r = 0; r < 4; r++) \{
+            if (py + r >= h) continue;
+            float4 p = t[6 * r + 1] + t[6 * r + 2];
+            float4 q = t[6 * r + 1] - t[6 * r + 2];
+            float4 u = t[6 * r + 3] + t[6 * r + 4];
+            float4 z = t[6 * r + 3] - t[6 * r + 4];
+            float4 y[4];
+            y[0] = t[6 * r] + p + u;
+            y[1] = EG_H2 * q + EG_R2 * z;
+            y[2] = 0.5f * p + 2.0f * u;
+            y[3] = 0.5f * EG_H2 * q + 2.0f * EG_R2 * z + t[6 * r + 5];
+            for (int k = 0; k < 4; k++) \{
+                if (px + k >= w) continue;
+                int at = ((py + r) * w + px + k) * cq + c;
+                float4 e = y[k] + bias;
+                if (mode == 0) e = max(e, float4(0.0f)) + leaky * min(e, float4(0.0f));
+                if (mode >= 1) e = float4(r1[at]) + s * e;
+                if (mode == 2) e = float4(r2[at]) + s * e;
+                out[at] = EG_T4(e);
+            }
+        }
+    }
+
+    // The tile inside its margin as RGBA bytes of the large picture.
+    kernel void eg_out(device const EG_T4 *x [[buffer(0)]], device uint *pic [[buffer(1)]],
+        constant int &w [[buffer(2)]], constant int &pad [[buffer(3)]], constant int &cw [[buffer(4)]], constant int &pw [[buffer(5)]],
+        constant int &x0 [[buffer(6)]], constant int &y0 [[buffer(7)]], constant int &n [[buffer(8)]], uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        int yy = i / cw;
+        int xx = i % cw;
+        float4 v = float4(x[(yy + pad) * w + xx + pad]);
+        v = floor(clamp(v * 255.0f, 0.0f, 255.0f) + 0.5f);
+        pic[(y0 + yy) * pw + x0 + xx] = uint(v.x) | (uint(v.y) << 8) | (uint(v.z) << 16) | (255u << 24);
+    }
+    """
+
+## Skipped where there is no GPU that runs the kernels.
+@needs(fs) @test fn a_gpu_convolution_is_the_cpus()
+    dev := gpu.open() else return
+    if not dev.msl()
+        return
+    # 5 channels to 3 over 9 x 11 pixels: rounded-up channels, blocks that end past the map, zeros outside
+    ic := 5
+    oc := 3
+    h := 9
+    w := 11
+    raw := [
+        ((i * 37 % 101).to_float() - 50.0) / 128.0
+        for i in 0..9 * ic * oc
+    ].concat([0.25, -0.5, 1.0])
+    mut file := List[u8]()
+    for v in raw
+        file.push_f32_le(v)
+    d := bytes.from_list(file)
+    x := [((i * 53 % 97).to_float() - 48.0) / 64.0 for i in 0..h * w * ic]
+    c := NcnnConv(oc: oc, ic: ic, half: false, wat: 0, bat: 4 * 9 * ic * oc, leaky: 0.2, past: 0)
+    want := esr_conv(ncnn_conv(c, d), esr_one([v.to_f32() for v in x], ic, h, w))
+    lib := dev.library("#define EG_T float\n#define EG_T4 float4\n{EG_MSL}")?
+    icp := 8
+    nb := eg_blocks(h) * eg_blocks(w)
+    fb := dev.upload(d)?
+    wb := eg_buf(dev, 4 * 36 * icp * 4)?
+    xb := eg_buf(dev, 4 * h * w * icp)?
+    mut padded := List[float]()
+    for i in 0..h * w
+        padded.extend(x[i * ic..(i + 1) * ic])
+        padded.extend([0.0 for _ in ic..icp])
+    xb.write_f32(padded)
+    v := eg_buf(dev, 4 * 36 * nb * icp)?
+    m := eg_buf(dev, 4 * 36 * nb * 4)?
+    out := eg_buf(dev, 4 * h * w * 4)?
+    bw := eg_blocks(w)
+    dev.run_all([
+        eg_ew(lib.pipeline(dev, "eg_weight")?, [fb, fb, wb], [0, 1, oc, ic, 4, icp], 4 * icp),
+        eg_ew(
+            lib.pipeline(dev, "eg_fwd")?,
+            [xb, v],
+            [h, w, icp / 4, 0, 0, bw, nb, icp / 4, 0],
+            nb * icp / 4,
+        ),
+        gpu.Job(
+            p: lib.pipeline(dev, "eg_mul")?,
+            bufs: [v, wb, m],
+            consts: [nb, icp, 1, icp / 4],
+            n: 36 * EG_TT,
+            tg: EG_TT,
+        ),
+        eg_ew(
+            lib.pipeline(dev, "eg_inv")?,
+            [m, fb, xb, xb, out],
+            [h, w, 1, 0, bw, nb, 9 * ic * oc, oc, dmg_f32_bits(0.2), 0, dmg_f32_bits(1.0)],
+            nb,
+        ),
+    ])?
+    got := out.read_f32(h * w * 4)
+    for i in 0..h * w
+        for o in 0..oc
+            assert((got[4 * i + o] - want[i * oc + o].to_float()).abs() < 1e-4)
+
+@test fn only_rrdbnet_runs_on_the_gpu()
+    ls := ncnn_parse("7767517\n2 2\nInput in 0 1 data\nConvolution c1 1 1 data a 0=4 1=3 4=1 5=1 6=108\n")?
+    c := NcnnConv(oc: 4, ic: 3, half: true, wat: 4, bat: -1, leaky: 1.0, past: 0)
+    assert(eg_is_rrdb(ls, [c]) == none)

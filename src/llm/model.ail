@@ -26,7 +26,8 @@ pub struct Config
     ## products, so every path rotates halves (`v.rope`) as for other models.
     pub rope_perm bool = false
     ## The MLP's activation of the gate: `ACT_SILU` (SwiGLU) or
-    ## `ACT_GELU_TANH` (GeGLU with the tanh form, Gemma).
+    ## `ACT_GELU_TANH` (GeGLU with the tanh form, Gemma) or `ACT_GELU_ERF`
+    ## (the erf form, Spark-X 2.5).
     pub act int = 0
     ## The embedding rows times this (Gemma: the square root of `dim`).
     pub emb_scale float = 1.0
@@ -78,8 +79,9 @@ pub struct Config
     ## The queries, keys and values clamped to plus or minus this (MPT's
     ## `clamp_kqv`); 0.0 for none.
     pub clamp_kqv float = 0.0
-    ## The plain MLP's activation (`Layer.gated` false): `PLAIN_GELU` or
-    ## `PLAIN_RELU_SQR` (Arcee, Nemotron).
+    ## The plain MLP's activation (`Layer.gated` false): `PLAIN_GELU`,
+    ## `PLAIN_RELU_SQR` (Arcee, Nemotron), or a GPT-NeoX file's own
+    ## (`neox_act`).
     pub act_plain int = 0
     ## The q/k norms come after the rotation (Hunyuan), not before.
     pub qk_norm_after bool = false
@@ -93,6 +95,8 @@ pub struct Config
     ## The attention's output gate (`Layer.att_gate`) goes through softplus,
     ## not the sigmoid (Laguna).
     pub gate_softplus bool = false
+    ## That gate is `log2(1 + 2^x)` (K2-Horizon).
+    pub gate_log2 bool = false
     ## The attention's output times this (`attention.value_scale`, MiMo-V2).
     pub v_scale float = 1.0
     ## The logits of tokens `ban_from` to `ban_to - 1` set to the lowest
@@ -225,13 +229,18 @@ struct Layer
     lone int = 0
 
 ## The plain MLP's activations (`Config.act_plain`): llama.cpp's `ggml_gelu`
-## and the square of ReLU.
+## (the tanh form), the square of ReLU, `ggml_gelu_erf` (the exact form),
+## SiLU and ReLU.
 pub PLAIN_GELU := 0
 pub PLAIN_RELU_SQR := 1
+pub PLAIN_GELU_ERF := 2
+pub PLAIN_SILU := 3
+pub PLAIN_RELU := 4
 
 ## The gate's activations (`Config.act`).
 pub ACT_SILU := 0
 pub ACT_GELU_TANH := 1
+pub ACT_GELU_ERF := 2
 
 pub struct Model
     pub cfg Config
@@ -240,6 +249,8 @@ pub struct Model
     ## `fs.drop` may let go and the file gives back; false for a copy in
     ## memory (`widen_gguf`, `pad_groups`), which a drop would zero.
     d_map bool = false
+    ## The file `d` maps, "" where unknown (only MLX folders say it).
+    d_path str = ""
     ## MoE layers past the current one whose likely experts decode asks the
     ## system to read ahead (`moe_prefetch`, moepf.ail); 0 off.
     moe_pf int = 0
@@ -266,6 +277,8 @@ pub struct Model
     ## `token_embd_norm`) and its bias; empty for none.
     embd_norm List[float] = []
     embd_norm_b List[float] = []
+    ## The folding of a file with Hadamard-folded weights (folded.ail).
+    fold Folded? = none
     ## The half-precision KV cache (the programs' default; `--kv f64` turns it
     ## off): keys and values are kept in half precision, a quarter of the
     ## bytes. Its numbers are its own: the same on every machine and for a
@@ -353,6 +366,13 @@ pub struct Model
     ergo Ergo? = none
     ## Muse Glimmer's post norm epsilon (glimmer.ail), else `none`.
     glim Glimmer? = none
+    ## K2-Horizon's routed values (k2h.ail), for its files with output
+    ## gates, value experts or a mixture, else `none`.
+    k2h K2h? = none
+    ## Quark's value residuals and short convolutions (quark.ail), else `none`.
+    quark Quark? = none
+    ## NemoChonk's residual streams (nemo.ail), else `none`.
+    nemo Nemo? = none
     ## Muse Spark's residual scales and expert norms (spark.ail), else `none`.
     spark Spark? = none
     ## Inkling 2's own parts (inkling.ail), else `none`.
@@ -517,13 +537,16 @@ pub fn new_cache(m Model) Cache
         la: mm01_states(m),
     )
 
-## Each layer's keys a position where the layers differ (Gemma 4), else
+## Each layer's keys a position where the layers differ (Gemma 4, Quark), else
 ## empty.
 fn kv_widths(m Model) List[int]
     if g := m.g4
-        ws := [m.cfg.n_kv * l.hd for l in g.layers]
-        if ws.any(|w| w != ws[0])
+        ws := [g4_nkv(m, m.layers[i]) * g.layers[i].hd for i in 0..g.layers.len()]
+        if ws.any(|w| w != m.cfg.n_kv * m.cfg.hd)
             return ws
+    # Quark's full layers have fewer KV heads than its window layers.
+    if m.quark != none
+        return [l.nkv * m.cfg.hd for l in m.layers]
     List[int]()
 
 ## The keys a position of layer `li` of `c`.
@@ -1206,6 +1229,8 @@ pub fn set_act8(mut m Model, on bool)
     m.head.sb = on and q6sb_on()
     rwkv_set_act8(mut m, on)
     metis_set_act8(mut m, on)
+    if nk := m.nemo
+        m.nemo = nemo_set_act8(nk, on)
     if g0 := m.g4
         mut g := g0
         g.pl_proj.act8 = on
@@ -1475,13 +1500,17 @@ pub fn set_workers(mut m Model, n int)
 ## measured fastest at 1, 2 and 4 threads (4-core x86-64: exact level to 10%,
 ## 8-bit 9% at 4 threads; the M2: 10 to 12%); else `ROWS_STEP` rows a task.
 ## For timing on a machine without a rebuild: `AIL_LLM_TASKS` (rows a task,
-## `0` for `ROWS_STEP`, or `w` for a run a worker) and `AIL_LLM_FUSE` (`0`
+## `0` for `ROWS_STEP`, `w` for a run a worker, two from `RUNS2_THREADS`
+## threads, or `wN` for N runs) and `AIL_LLM_FUSE` (`0`
 ## off, `1` on everywhere). The same bits for every setting.
 pub fn shape_from_env(mut m Model)
     t := env.get("AIL_LLM_TASKS") else ""
     if t.starts_with("w") and t.len() > 1
         # `wN`: a run for each of N workers (`set_workers`).
         set_workers(mut m, (t.chars()[1..].join("").to_int() else 1).max(1))
+    elif t == "" and fused() and (env.get("AIL_LLM_HOLD") else "") == "1"
+        # The workers are held (`fit_hold`): one run each.
+        set_workers(mut m, task.threads())
     elif t == "w" or (t == "" and fused())
         set_tasks(mut m, -1)
     elif n := t.to_int()
@@ -1530,6 +1559,22 @@ pub fn fit_threads(args List[str])
     p := task.cores_physical()
     if p >= 1 and p < task.threads()
         task.set_threads(p)
+
+## Keeps AIL's workers with this run's parallel regions (`task.hold`, AIL
+## conc.par.30), and gives each worker one run of a one-token product
+## (`shape_from_env`). A small model's token is about 50 regions of a few
+## microseconds each, and a held region needs no queue and no wake. Decode on
+## a 5900X (Windows, `--act 8`), 4, 8 and 12 threads: BLOOM 560M +6, +5, +5%,
+## GPT-2 +8, +5, +9%, one thread level. Off where some cores are slower
+## (`task.cores_slow`): a held region gives each thread a fixed share.
+## `AIL_LLM_HOLD=0` turns it off, `1` on everywhere. The same bits. Called on
+## the main thread before the model loads.
+pub fn fit_hold()
+    h := env.get("AIL_LLM_HOLD") else ""
+    if h == "0" or task.threads() < 2 or (h != "1" and task.cores_slow() > 0)
+        return
+    env.set("AIL_LLM_HOLD", "1")
+    task.hold(true)
 
 ## `--act llama` anywhere in `args`: every product rounds its inputs as
 ## llama.cpp's CPU products do (`llama_rounding`), by `AIL_LLM_ROUND=llama`.
@@ -1728,6 +1773,11 @@ fn norm_of(m Model, x List[float], w List[float], b List[float]) List[float]
 pub fn final_norm(m Model, x List[float]) List[float]
     if m.cfg.no_out_norm
         return x
+    if f := m.fold
+        mut y := norm_of(m, x, m.norm, m.norm_b)
+        if f.head
+            fold_in(f, mut y)
+        return y
     norm_of(m, x, m.norm, m.norm_b)
 
 ## ALiBi's slope of head `h` of `nh` for the largest bias `mb` (llama.cpp's
@@ -1809,7 +1859,13 @@ fn has_dq(m Model) bool
 ## The embedding is a row lookup, not a product, so it goes by the model's mode.
 fn has_dq_cpu(m Model) bool
     (no_kernel(m.embed.fmt) and not (is_qmoe(m.embed.fmt) and m.act8)) or no_block(m.head) or m.layers.any(
-        |l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down].any(|q| no_block(q)),
+        |l| no_block(l.q)
+            or no_block(l.k)
+            or no_block(l.v)
+            or no_block(l.o)
+            or no_block(l.gate)
+            or no_block(l.up)
+            or no_block(l.down),
     )
 
 fn no_block(q QLin) bool
@@ -1829,7 +1885,7 @@ pub fn arch_blocks(m Model) bool
 ## rotation (SmolLM3), norms after attention and the MLP, GeGLU, attention
 ## scales, caps and windows (Gemma 2 and 3), residual and logit scales
 ## (Granite), no norm before attention or the MLP (OLMo 2, EXAONE 4),
-## partial or scaled rotation (Phi 4 mini):
+## partial or scaled rotation (Phi 4 mini), ALiBi (BLOOM):
 ## each as the passes apply it (`qk_ready`, `att_opt`,
 ## `post_norm_in`, `act_mul`).
 pub fn arch_glue(m Model) bool
@@ -1862,15 +1918,21 @@ fn glue_ln_kind(m Model) bool
 
 ## Models wide enough for the token-major path to pay with `glue_ln_kind`:
 ## StarCoder2 3B (3072) 6% faster at 1 and 4 threads, GPT-2 (768) 5% slower
-## (its small products go faster in the passes' row tasks; cloud x86).
+## (its small products go faster in the passes' row tasks; cloud x86). From
+## `WIDE_THREADS` threads on, every width: the passes copy each product out of
+## the cores that made it, which stops scaling there. GPT-2, Ryzen 9 5900X,
+## Windows, 429 tokens: level at 6 threads, +19%, +17% and +32% at 8, 10 and
+## 12. `AIL_LLM_GLUE_MIN=N` sets the width at any thread count (timing).
 fn glue_wide(m Model) bool
-    m.cfg.dim >= 2048
+    if n := (env.get("AIL_LLM_GLUE_MIN") else "").to_int()
+        return m.cfg.dim >= n
+    m.cfg.dim >= 2048 or task.threads() >= WIDE_THREADS
 
 ## `arch_blocks`, with what `arch_glue` adds allowed where `tm`.
 fn arch_tm(m Model, tm bool) bool
     c := m.cfg
     l := m.layers[0]
-    (c.act == ACT_SILU or tm and c.act == ACT_GELU_TANH)
+    (c.act == ACT_SILU or tm and (c.act == ACT_GELU_TANH or c.act == ACT_GELU_ERF))
         and (tm or c.n_rot == 0 or c.n_rot == c.hd)
         and (tm or c.rope_mscale == 1.0)
         and (tm or c.residual_scale == 1.0)
@@ -1886,7 +1948,8 @@ fn arch_tm(m Model, tm bool) bool
         and not m.layers.any(|ly| has_moe(ly) or has_mla(ly) or is_rec(ly) or ly.qgate or has_vheads(ly) or ly.up.rows != c.ffn or (not tm and has_sub(ly)) or ly.loop_norm or not ly.xielu.is_empty() or has_ssm(ly))
         and (tm or not c.norm_ln)
         and not c.parallel
-        and c.alibi == 0.0
+        and m.fold == none
+        and (tm or c.alibi == 0.0)
         and c.clamp_kqv == 0.0
         and c.norm_groups <= 1
         and (tm or m.pos.is_empty())
@@ -2346,18 +2409,26 @@ fn silu_mul32(g List[float], u List[float], a int, b int) List[float]
 fn act_mul(cfg Config, g List[float], u List[float], a int, b int) List[float]
     if cfg.act == ACT_SILU
         return silu_mul_k(g, u, a, b, cfg.act32)
+    if cfg.act == ACT_GELU_ERF
+        return [gelu_erf(g[i]) * u[i] for i in a..b]
     mut ys := [0.0 for _i in a..b]
     geglu_k(mut ys, g, u, a, geglu_mode(cfg))
     ys
 
 ## The plain MLP's activation (`Layer.gated` false, `Config.act_plain`) of
-## `u`'s features `a` to `b - 1`: GELU in its tanh form (llama.cpp's
-## `ggml_gelu`), ReLU squared, or layer `l`'s xIELU (apertus.ail).
+## `u`'s features `a` to `b - 1`: layer `l`'s xIELU (apertus.ail), or the
+## one of `PLAIN_GELU` ... `cfg` names.
 fn act_plain(cfg Config, l Layer, u List[float], a int, b int) List[float]
     if not l.xielu.is_empty()
         return [xielu(l.xielu, u[i]) for i in a..b]
     if cfg.act_plain == PLAIN_RELU_SQR
         return [if u[i] > 0.0 then u[i] * u[i] else 0.0 for i in a..b]
+    if cfg.act_plain == PLAIN_GELU_ERF
+        return [gelu_erf(u[i]) for i in a..b]
+    if cfg.act_plain == PLAIN_SILU
+        return [u[i] / (1.0 + (-u[i]).exp()) for i in a..b]
+    if cfg.act_plain == PLAIN_RELU
+        return [if u[i] > 0.0 then u[i] else 0.0 for i in a..b]
     mut ys := [0.0 for _i in a..b]
     if cfg.act32
         gelu_fast_into32(mut ys, u, a)
@@ -2655,6 +2726,10 @@ fn pre_norm(m Model, x List[float], w List[float], b List[float]) List[float]
     # have the norm's new list copied too (own.val.1).
     if w.is_empty() and not m.cfg.norm_ln
         return x
+    if f := m.fold
+        mut y := norm_of(m, x, w, b)
+        fold_in(f, mut y)
+        return y
     norm_of(m, x, w, b)
 
 ## The queries, keys and values of a layer clamped to plus or minus
@@ -2764,6 +2839,9 @@ pub fn embed_row(m Model, tok int) List[float]
     # `scale_emb` and the cut as statements: an `if` value with a branch
     # giving a name or slice is copied whichever branch runs.
     mut x := dequant_row(m.d, m.embed, m.bf, tok)
+    if f := m.fold
+        if f.embed
+            fold_out(f, mut x)
     s := m.cfg.emb_scale
     if s != 1.0
         x = [v * s for v in x]
@@ -2792,6 +2870,31 @@ pub fn pos_room(lim int, n int, max int) int ! Fail
     if n > lim
         return Fail(msg: "the prompt is {n} tokens, past the {lim} positions this model learned (its position table): shorten it")
     max.min(lim - n + 1)
+
+## What a server's request for up to `max` tokens after the prompt `ids` may
+## generate on model `m` (`pos_fit`), or why it is refused: a token the model
+## has no embedding for, which would stop the program, or a prompt that fills
+## the context it was made for (`Config.ctx`), where its text is no use and
+## a prompt of megabytes held up every other request.
+pub fn request_fit(m Model, ids List[int], max int) int ! Fail
+    ids_room(ids, m.embed.rows, m.cfg.ctx, pos_fit(m, ids.len(), max)?)
+
+## `request_fit` for `rows` embeddings and a context of `ctx` tokens (0: the
+## file does not say).
+fn ids_room(ids List[int], rows int, ctx int, max int) int ! Fail
+    if ctx > 0 and ids.len() >= ctx
+        return Fail(msg: "the prompt is {ids.len()} tokens and this model's context {ctx}: shorten it")
+    for t in ids
+        if t < 0 or t >= rows
+            return Fail(msg: "token {t} is not one of this model's {rows}")
+    if ctx > 0 then max.min(ctx - ids.len()) else max
+
+@test fn a_request_that_does_not_fit_is_refused()
+    assert((ids_room([0, 9], 10, 0, 64) else -1) == 64)
+    assert((ids_room([0, 10], 10, 0, 64) else -1) == -1)
+    assert((ids_room([-1], 10, 0, 64) else -1) == -1)
+    assert((ids_room([1, 2, 3], 10, 4, 64) else -1) == 1)
+    assert((ids_room([1, 2, 3, 4], 10, 4, 64) else -1) == -1)
 
 @test fn pos_room_cuts_at_the_table()
     assert((pos_room(0, 5000, 64) else -1) == 64)
@@ -2882,6 +2985,10 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         return g4_step(m, g, mut c, tok)
     if lm := m.lim
         return lim_step(m, lm, mut c, tok)
+    if qk := m.quark
+        return quark_steps(m, qk, mut c, [tok])[0]
+    if nk := m.nemo
+        return nemo_steps(m, nk, mut c, [tok])[0]
     if hr := m.hrm
         return hrm_step(m, hr, mut c, tok)
     if zy := m.zaya
@@ -2896,6 +3003,8 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         return ergo_step(m, er, mut c, tok)
     if gl := m.glim
         return glim_step(m, gl, mut c, tok)
+    if kh := m.k2h
+        return k2h_step(m, kh, mut c, tok)
     if sp := m.spark
         return spark_step(m, sp, mut c, tok)
     if ik := m.ink
@@ -3256,7 +3365,7 @@ fn gelu8_post(m Model, l Layer, nt int) bool
         and nt >= ACT_PARTS
         and m.cfg.act8
         and l.xielu.is_empty()
-        and m.cfg.act_plain != PLAIN_RELU_SQR
+        and m.cfg.act_plain == PLAIN_GELU
 
 ## True where the residual add after the product `o` (`post` the norm after
 ## it) is `res_in` in `gk_out_p`'s tasks (`POST_RES`): no norm, no scale, `o`'s
@@ -3378,11 +3487,25 @@ fn mlp_glue_tok(m Model, l Layer, h2 List[List[float]]) List[List[float]]
     rs0 := [grun_toks(h2, r * 16, nt.min((r + 1) * 16), gate) par for r in 0..nr]
     gg := gblock_join(rs0, nt, gate.cols, gate)
     cuts, pk, tile := glue_ffn_cuts(l, gg)
+    nc := cuts.len() - 1
+    nj := gg.runs.len()
+    h := glue_ffn_groups(nc, nj, pk)
     parts := [
-        glue_ffn_part(m.d, m.cfg, l, cuts[i], cuts[i + 1], tile, gg, pk) par
-        for i in 0..cuts.len() - 1
+        glue_ffn_part(
+            m.d,
+            m.cfg,
+            l,
+            cuts[i % nc],
+            cuts[i % nc + 1],
+            tile,
+            gg,
+            pk,
+            i / nc * nj / h,
+            (i / nc + 1) * nj / h,
+        ) par
+        for i in 0..nc * h
     ]
-    rs := if pk then [glue_ffn_run(parts, j) par for j in 0..nr] else [
+    rs := if pk then [glue_ffn_run_in(parts, j, nj, h, nc) par for j in 0..nj] else [
         glue_ffn_pack(parts, j, gg.n[j], dn, l.sub2, m.cfg.eps) par
         for j in 0..nr
     ]
@@ -3561,6 +3684,8 @@ fn step_only(m Model) bool
     is_g3n(m)
         or is_g4(m)
         or is_lim(m)
+        or is_quark(m)
+        or is_nemo(m)
         or is_hrm(m)
         or is_zaya(m)
         or is_talkie(m)
@@ -3568,6 +3693,7 @@ fn step_only(m Model) bool
         or is_ric(m)
         or is_ergo(m)
         or is_glim(m)
+        or is_k2h(m)
         or is_spark(m)
         or is_ink(m)
         or is_k3(m)
@@ -3634,6 +3760,14 @@ fn streams_pass(
                 if not toks[s].is_empty()
                     hs.extend(glim_steps(m, gl, mut caches[s], toks[s]))
             return hs
+    if kh := m.k2h
+        if not m.q6_fast and m.dlay == none
+            # K2-Horizon (k2h.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(k2h_steps(m, kh, mut caches[s], toks[s]))
+            return hs
     if rc := m.ric
         if not m.q6_fast and m.dlay == none
             # Ricursive (ricursive.ail): each stream's tokens as one pass.
@@ -3690,6 +3824,21 @@ fn streams_pass(
                 if not toks[s].is_empty()
                     hs.extend(spark_steps(m, sp, mut caches[s], toks[s]))
             return hs
+    if qk := m.quark
+        if not m.q6_fast and m.dlay == none
+            # Quark (quark.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(quark_steps(m, qk, mut caches[s], toks[s]))
+            return hs
+    if nk := m.nemo
+        # NemoChonk (nemo.ail): each stream's tokens as one pass.
+        mut hs := List[List[float]]()
+        for s in 0..toks.len()
+            if not toks[s].is_empty()
+                hs.extend(nemo_steps(m, nk, mut caches[s], toks[s]))
+        return hs
     if lm := m.lim
         if not m.q6_fast and m.dlay == none
             # Limite (limite.ail): each stream's tokens as one pass.

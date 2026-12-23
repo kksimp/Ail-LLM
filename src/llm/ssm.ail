@@ -1894,8 +1894,8 @@ fn heads_mid(m Model, s Ssm, st ref SsmState, proj List[float])(List[float], ref
     di := s.d_inner
     ds := s.d_state
     hd := di / s.rank
-    xin := [proj[i / hd * 2 * hd + hd + i % hd] for i in 0..di]
-    z := [proj[i / hd * 2 * hd + i % hd] for i in 0..di]
+    xin := heads_half(proj, di, hd, hd)
+    z := heads_half(proj, di, hd, 0)
     x, conv := ssm_conv(s, st, xin, 0)
     bcd := matvec(m.d, s.xproj, m.bf, x)
     bv := rms_opt(bcd[..ds], s.b_norm, m.cfg.eps)
@@ -1907,6 +1907,75 @@ fn heads_mid(m Model, s Ssm, st ref SsmState, proj List[float])(List[float], ref
     bc.extend(cv)
     y0, nst := scan2_all(s, st, bc, sp, conv)
     (silu_gate(z, 0, y0, s.act32), nst)
+
+## The `di` numbers of PLaMo 2's input projection `proj` that are the heads'
+## inputs (`o` = `hd`) or gates (`o` = 0): `hd` of each in turn a head.
+fn heads_half(proj List[float], di int, hd int, o int) List[float]
+    mut out := List[float]()
+    out.reserve(di)
+    for h in 0..di / hd
+        out.extend(proj[h * 2 * hd + o..h * 2 * hd + o + hd])
+    out
+
+## One token's scan input in `heads_run`: its convolved channels `x`, then B
+## and C from its `xproj` product `bcd`, normed.
+fn heads_bc(m Model, s Ssm, x List[float], bcd List[float]) List[float]
+    ds := s.d_state
+    mut bc := joined(x, rms_opt(bcd[..ds], s.b_norm, m.cfg.eps))
+    bc.extend(rms_opt(bcd[ds..2 * ds], s.c_norm, m.cfg.eps))
+    bc
+
+## The time step's normed input from one token's `xproj` product.
+fn heads_dt(m Model, s Ssm, bcd List[float]) List[float]
+    rms_opt(bcd[2 * s.d_state..], s.dt_norm, m.cfg.eps)
+
+## PLaMo 2's mixer over the tokens of a long prompt run (`heads_mid` token
+## after token, as `ssm1_run` and `ssm2_run`): `xproj` and `dt` for every
+## token at once, the scan with each part of the heads over every token on
+## the pool. The gated outputs and the states after the tokens `keep` names
+## (`st` for the others): the bits `heads_mid` gives.
+fn heads_run(
+    m Model,
+    s Ssm,
+    st ref SsmState,
+    projs List[List[float]],
+    keep List[bool],
+    mut ns List[int],
+)(List[List[float]], List[ref SsmState])
+    di := s.d_inner
+    nh := s.rank
+    hd := di / nh
+    nt := projs.len()
+    xins := [heads_half(projs[t], di, hd, hd) par for t in 0..nt]
+    zs := [heads_half(projs[t], di, hd, 0) par for t in 0..nt]
+    wt := conv_taps(s)
+    xs := [conv_at4(s, st, xins, 0, t, wt) par for t in 0..nt]
+    bcds := matvecs_k_ns(m.d, [s.xproj], m.bf, xs, mut ns)[0]
+    bcs := [heads_bc(m, s, xs[t], bcds[t]) par for t in 0..nt]
+    dts := [heads_dt(m, s, bcds[t]) par for t in 0..nt]
+    dtws := matvecs_k_ns(m.d, [s.dt], m.bf, dts, mut ns)[0]
+    sps := [softpluses(dtws[t]) for t in 0..nt]
+    np := ssm_parts().min(nh)
+    parts := [
+        scan2_run_part(s, st, bcs, sps, keep, p, p * nh / np, (p + 1) * nh / np) par
+        for p in 0..np
+    ]
+    outs := [silu_gate_parts(zs[t], 0, parts, t, di, s.act32) par for t in 0..nt]
+    mut sts := List[ref SsmState]()
+    mut k := 0
+    for t in 0..nt
+        if keep[t]
+            sts.push(ref SsmState(
+                conv: conv_state_at(s, st, xins, 0, t),
+                s: [],
+                rows: [pt.sts[k] for pt in parts],
+                rd: s.d_state,
+                cols: hd,
+            ))
+            k += 1
+        else
+            sts.push(st)
+    (outs, sts)
 
 ## The attention of layer `l` beside its mixer (`Ssm.attn`) for one token's
 ## normed input `h` at position `pos`, as `layer_fwd` runs it.
@@ -1967,7 +2036,7 @@ fn ssm_att_multi(
     if one and nt > 1
         # One stream's keys and values at once, the half-precision blocks
         # built on the pool (`g4_kv_add`): the cache `kv_add1` a token gives.
-        g4_kv_add(mut caches[owner[0]].kv[li], ks, qkv[2], m, cfg.hd)
+        g4_kv_add(mut caches[owner[0]].kv[li], ks, qkv[2], m, cfg.n_kv, cfg.hd)
     else
         for j in 0..nt
             kv_add1(mut caches[owner[j]].kv[li], ks[j], qkv[2][j], m)
@@ -2155,11 +2224,18 @@ fn ssm_layer_multi(
         for t in 0..nt
             caches[owner[t]].ss[li] = nsts[t]
             pend[t][li] = nsts[t]
-    elif not keep.is_empty() and not s.heads
+    elif not keep.is_empty()
         # A long prompt run, one stream (`steps_hidden_long`).
         # Bound in each branch: an `if` value of the two runs copies every
         # token's outputs and states.
-        if s.v2
+        if s.heads
+            runs, nsts := heads_run(m, s, caches[0].ss[li], projs, keep, mut ns)
+            ys = runs
+            caches[0].ss[li] = nsts[nt - 1]
+            for t in 0..nt
+                if keep[t]
+                    pend[t][li] = nsts[t]
+        elif s.v2
             runs, nsts := ssm2_run(m, s, caches[0].ss[li], projs, keep)
             ys = runs
             caches[0].ss[li] = nsts[nt - 1]
@@ -2200,7 +2276,8 @@ fn ssm_layer_multi(
 ## none where the layer has none (an attention layer of a hybrid). `mlp`:
 ## the layer has an MLP after it.
 fn gssm(d bytes, g Gguf, arch str, p str, mlp bool) Ssm? ! Fail
-    if not g.tensors.contains("{p}.ssm_in.weight")
+    # Qwen3-Next's older files name a delta net's input so (gdn.ail).
+    if not g.tensors.contains("{p}.ssm_in.weight") or g.tensors.contains("{p}.ssm_ba.weight")
         return none
     dconv := meta_int(g, "{arch}.ssm.conv_kernel")?
     di := meta_int(g, "{arch}.ssm.inner_size")?

@@ -25,7 +25,8 @@
 # "reused_tokens", "drafted_tokens", "accepted_tokens", "memo_tokens", "ms_first", "ms_total"}, or {"id": 1, "error": "..."}.
 # `"messages": [{"role", "content"}..]` instead of `"prompt"` is a chat: the
 # prompt is the model's chat template over them, with the assistant's turn
-# opened. With `--hello`, the first line out is {"ready": true, "ms_load",
+# opened; `"think": false` turns thinking off (`--no-think`) and `"prefill":
+# "TEXT"` starts the answer (`--prefill`; `"text"` is what follows it). With `--hello`, the first line out is {"ready": true, "ms_load",
 # "layers", "dim", "vocab", "bits", "helper", "gpu"} once the model is loaded (`ail-llm chat`
 # waits for it). With `--cancel-file PATH`, a request stops (finish
 # `cancelled`) at the next piece of text once PATH exists; the engine removes
@@ -131,7 +132,7 @@ fn sample_opts(e llm.Engine, j Json) llm.SampleOpts
     keys := ["temperature", "top_k", "top_p", "min_p", "repeat_penalty", "presence_penalty", "sample_order", "seed"]
     if not j.flag("sample", false) and not keys.any(|k| j.get(k) != none)
         return llm.greedy_opts()
-    mut o := llm.gen_defaults(e.dir)
+    mut o := e.sampling
     o.temp = j.num("temperature") else o.temp
     o.top_k = j.int("top_k") else o.top_k
     o.top_p = j.num("top_p") else o.top_p
@@ -145,15 +146,16 @@ fn sample_opts(e llm.Engine, j Json) llm.SampleOpts
 ## Reads a request: `ids` (token ids) or `prompt` (text), `max_tokens`, the
 ## stop rules (`stop`, `stop_line`, `stop_block`), the sampling members,
 ## `stepwise` (default: the server's `--stepwise`, `f`) and `helper`.
-fn read_job(e llm.Engine, f Flags, j Json) Job ! Fail
+fn read_job(mut e llm.Engine, f Flags, j Json) Job ! Fail
     mut ids := List[int]()
     if arr := j.arr("ids")
         for v in arr
             ids.push(v.as_int() else return Fail(msg: "ids: expected integers"))
     elif p := j.str("prompt")
         ids = llm.encode_prompt(e.tok, p)
-    elif arr := j.arr("messages")
-        ids = llm.encode_prompt(e.tok, chat_prompt(e, arr)?)
+    elif _ := j.arr("messages")
+        # `"think": false` is `--no-think`, `"prefill"` the start of the answer (`--prefill`).
+        ids = llm.encode_prompt(e.tok, "{chat_prompt(mut e, j, not j.flag("think", true))?}{j.str("prefill") else ""}")
     else
         return Fail(msg: "expected \"prompt\", \"messages\" or \"ids\"")
     if ids.is_empty()
@@ -161,9 +163,10 @@ fn read_job(e llm.Engine, f Flags, j Json) Job ! Fail
     max := j.int("max_tokens") else DEFAULT_MAX
     if max < 1
         return Fail(msg: "max_tokens must be at least 1")
-    # A prompt past learned positions (GPT-2's table) is refused; the output
-    # stops at the table's end.
-    mut o := llm.gen_opts(e.model, e.dir, llm.pos_fit(e.model, ids.len(), max)?)
+    # A prompt with a token the model doesn't have, or that fills its context
+    # or its learned positions (GPT-2's table), is refused; the output stops
+    # where they end.
+    mut o := llm.eos_opts(e.eos, llm.request_fit(e.model, ids, max)?)
     o.sample = sample_opts(e, j)
     o.stops = llm.StopRules(
         strs: stop_list(j),
@@ -221,20 +224,12 @@ fn gate_text(f Flags, j Json, o llm.GenOpts) str?
         return none
     j.str("prompt") else ""
 
-## The prompt text of a chat request's `messages`: the model's chat template
-## over them, the assistant's turn opened.
-fn chat_prompt(e llm.Engine, arr List[Json]) str ! Fail
-    tpl := llm.load_chat_template(e.dir, e.tok)?
-    mut msgs := List[llm.Message]()
-    for m in arr
-        role := m.str("role") else return Fail(msg: "messages: each needs a \"role\"")
-        if role != "system" and role != "user" and role != "assistant"
-            return Fail(msg: "messages: role {role} is not system, user or assistant")
-        content := m.str("content") else return Fail(msg: "messages: each needs a \"content\"")
-        msgs.push(llm.Message(role: role, content: content))
-    if msgs.is_empty()
-        return Fail(msg: "messages: empty")
-    llm.render_chat(tpl, msgs)?
+## The prompt text of the chat request `j` (`messages`, `tools`): the model's
+## chat template over them, the assistant's turn opened.
+fn chat_prompt(mut e llm.Engine, j Json, no_think bool) str ! Fail
+    tpl := e.chat_template()?
+    chat := llm.chat_of_json(j, no_think)?
+    llm.render_chat_with(tpl, chat.0, chat.1)?
 
 ## The final line of a request answered over standard output.
 fn done_json(id Json, c llm.Completion) Json
@@ -275,7 +270,7 @@ fn serve_line(mut e llm.Engine, line str, f Flags, link List[llm.Shared])
         send(error_json(Json.Null, "bad JSON: {err}"))
         return
     id := j.get("id") else Json.Null
-    job := read_job(e, f, j) else err
+    job := read_job(mut e, f, j) else err
         send(error_json(id, err.msg))
         return
     idt := id.to_text()
@@ -419,7 +414,7 @@ fn start_completion(
     mut req := j
     if ids := j.arr("prompt")
         req.set("ids", Json.Arr(ids))
-    job := read_job(e, f, req) else err
+    job := read_job(mut e, f, req) else err
         ex.respond(http_error(400, err.msg)) else return
         return
     if e.model.dtok != none
@@ -467,8 +462,13 @@ fn take_exchange(
     ex net.Exchange,
     f Flags,
     link List[llm.Shared],
+    lab llm.LabHead?,
 )
     rq := ex.request
+    if h := lab
+        if rq.path == "/v1/systemone"
+            text_decide(e, h, ex)
+            return
     if rq.path != "/v1/completions"
         ex.respond(http_error(404, "not found: {rq.path}")) else return
     elif rq.method != "POST"
@@ -499,18 +499,20 @@ fn serve_http(mut e llm.Engine, srv net.Server, f Flags)
     g.add(spawn accept_all(srv, ch))
     h := e.helper
     link := helper_link(h)
+    lab := llm.lab_head(f.dir, e.tok) else err
+        fail(err.msg)
     hg := TaskGroup[llm.HelperSpent]()
     for sh in link
         hg.add(spawn llm.helper_task(sh, h.task[0], h.k, h.min_p))
     mut pend := List[Pending]()
     while true
         while got := ch.try_recv()
-            take_exchange(mut e, mut pend, got, f, link)
+            take_exchange(mut e, mut pend, got, f, link, lab)
         if e.live_count() == 0
             if ahead > 0 and e.idle_pass()
                 continue
             ex := ch.recv() else continue
-            take_exchange(mut e, mut pend, ex, f, link)
+            take_exchange(mut e, mut pend, ex, f, link, lab)
             continue
         for d in e.work_linked(drop_text, link)
             k := [i for i in 0..pend.len() if pend[i].id == d.id]
@@ -705,6 +707,11 @@ pub fn run(argv List[str]) never
         serve_t5(f, switches.contains("--hello"))
     if llm.is_decision(f.dir)
         serve_decide(f, switches.contains("--hello"))
+    # The model's file comes in beside the load and the first prompt; not for
+    # a GPU, whose loads read it their own way. `io.exit` ends the task.
+    ahead := TaskGroup[int]()
+    if f.gpu_token == "" and f.gpu_layers == "" and f.gpu_moe == ""
+        ahead.add(spawn llm.read_ahead(f.dir))
     if f.addr == ""
         t0 := time.mono_ns()
         mut e := open(f)

@@ -1397,6 +1397,11 @@ struct TDev
 struct TokState
     ids List[int]
     kv K32
+    ## `--gpu-token q35`: the places the cache can go back to (gq35_keep.ail).
+    marks List[Q35Mark] = []
+    ## The ids of a saved prefix and of the prompt it came from, until the next prompt is read.
+    before List[int] = []
+    saves List[Q35Save] = []
 
 ## `--gpu-token f32`: the form, the device (`none`: the CPU reference runs in
 ## its place, `AIL_LLM_TOKEN_CPU=1`) and what its cache holds.
@@ -1557,6 +1562,17 @@ struct TokOut
     tok int
     t TTimes
 
+## `n` logits that choose token `tok`: 0.0 there, `-inf` elsewhere (`want` 1).
+fn only_logit(n int, tok int) List[float]
+    mut ys := [-float.INF for _i in 0..n]
+    ys[tok] = 0.0
+    ys
+
+@test fn only_logit_picks_its_token()
+    ys := only_logit(5, 3)
+    assert_eq(ys.len(), 5)
+    assert_eq(argmax(ys), 3)
+
 ## The logits or the token of the plan's head after a run (`want` as in `TokOut`).
 fn tdev_read(td TDev, want int, t0 int, t1 int, t2 int) TokOut ! Fail
     p := td.plan
@@ -1662,15 +1678,13 @@ fn dtok_token(m Model, dt DTok, tok int, pos int, want int) TokOut ! Fail
 fn dtok_prefill(m Model, dt DTok, toks List[int], pos0 int, want int) TokOut ! Fail
     if qd := dt.q35
         if pos0 == 0
+            dt.st.marks = []
             qd.reset()
         mut out := TokOut(logits: [], tok: -1, t: no_times())
         mut i := 0
         while i < toks.len()
-            nt := (toks.len() - i).min(qd.tmax)
-            mut xs := List[float]()
-            for j in i..i + nt
-                xs.extend(embed_row(m, toks[j]))
-            out = q35_tok(m, qd, xs, pos0 + i, nt, if i + nt == toks.len() then want else 0)?
+            nt := q35_pass(toks.len() - i, qd.tmax)
+            out = q35_read(m, qd, toks[i..i + nt], pos0 + i, if i + nt == toks.len() then want else 0)?
             i += nt
         return out
     if sd := dt.sd
@@ -1690,12 +1704,16 @@ fn dtok_prefill(m Model, dt DTok, toks List[int], pos0 int, want int) TokOut ! F
     TokOut(logits: ys, tok: argmax(ys), t: TTimes(up: 0, gpu: t1 - t0, read: 0))
 
 ## `nt` tokens through the Qwen 3.5 plan (`xs` their embedding rows, the
-## first at `pos`): the greedy token, and the logits when `want` is 2.
+## first at `pos`): the greedy token, and the logits as `TokOut` has them
+## (`want` 3: the token alone, as in `sdev_token`).
 fn q35_tok(m Model, qd Q35Dev, xs List[float], pos int, nt int, want int) TokOut ! Fail
     t0 := time.mono_ns()
     tok := qd.run(m, xs, pos, nt)?
     t1 := time.mono_ns()
-    ls := if want == 2 then qd.read_logits() else []
+    ls := match want
+        2 => qd.read_logits()
+        1 => only_logit(qd.head.rows, tok)
+        _ => []
     TokOut(logits: ls, tok: tok, t: TTimes(up: 0, gpu: t1 - t0, read: time.mono_ns() - t1))
 
 ## `--gpu-token q35`: the Qwen 3.5 MLX plan (gq35.ail) for `m`, or why not.
@@ -1710,7 +1728,7 @@ fn use_q35_token(mut m Model, ctx int) str
         st: ref TokState(ids: [], kv: new_k32(m)),
         maxn: ctx,
     )
-    "--gpu-token q35 on {qd.dev.name()}: {qd.layers.len()} layers uploaded in {qd.upload_ms} ms, products by {if qd.fast then "gemv_u4f and gemm_u4f" else "q35_gemv"}, prompts in passes of up to {qd.tmax} tokens, a cache of {ctx} positions; greedy tokens match the CPU's on the checked prompts, not its bits"
+    "--gpu-token q35 on {qd.dev.name()}: {qd.layers.len()} layers uploaded in {qd.upload_ms} ms, products by {qd.products()}, prompts in passes of up to {qd.tmax} tokens, a cache of {ctx} positions; greedy tokens match the CPU's on the checked prompts, not its bits"
 
 ## `a` and `b`'s numbers as `f32` bits are equal.
 fn same32(a List[float], b List[f32]) bool
@@ -1842,14 +1860,14 @@ pub fn use_gpu_token(mut m Model, name str) str
 ## `TokOut`. Returns the logits after the last and how many ids were reused.
 pub fn tok_feed(m Model, dt DTok, ids List[int], want int)(List[float], int) ! Fail
     requires ids.len() > 0
+    if ids.len() > dt.maxn
+        return Fail(msg: "the prompt is longer than the device cache ({dt.maxn} positions; --gpu-ctx sets it)")
+    if qd := dt.q35
+        out, kept := q35_feed(m, dt, qd, ids, want)?
+        return (out.logits, kept)
     mut keep := common_prefix(dt.st.ids, ids)
     if keep == ids.len()
         keep -= 1
-    if dt.q35 != none and keep < dt.st.ids.len()
-        # The recurrent state cannot go back: only a pure extension reuses.
-        keep = 0
-    if ids.len() > dt.maxn
-        return Fail(msg: "the prompt is longer than the device cache ({dt.maxn} positions; --gpu-ctx sets it)")
     dt.st.ids = ids[0..keep]
     out := dtok_prefill(m, dt, ids[keep..], keep, want)?
     dt.st.ids = ids
@@ -1929,9 +1947,9 @@ pub fn tok_generate_after(
     mut trees := 0
     mut b_fed := 0
     mut b_got := 0
-    # On a std form a greedy step asks for the device's pick alone (`want` 3):
+    # On a std form or q35 a greedy step asks for the device's pick alone (`want` 3):
     # no list of the vocabulary's size is built or scanned a token.
-    step_want := if want == 1 and is_std then 3 else want
+    step_want := if want == 1 and (is_std or dt.q35 != none) then 3 else want
     mut have := -1
     while out.len() < o.max_tokens
         known := ready.len() > 0
