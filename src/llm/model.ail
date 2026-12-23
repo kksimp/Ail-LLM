@@ -26,7 +26,8 @@ pub struct Config
     ## products, so every path rotates halves (`v.rope`) as for other models.
     pub rope_perm bool = false
     ## The MLP's activation of the gate: `ACT_SILU` (SwiGLU) or
-    ## `ACT_GELU_TANH` (GeGLU with the tanh form, Gemma).
+    ## `ACT_GELU_TANH` (GeGLU with the tanh form, Gemma) or `ACT_GELU_ERF`
+    ## (the erf form, Spark-X 2.5).
     pub act int = 0
     ## The embedding rows times this (Gemma: the square root of `dim`).
     pub emb_scale float = 1.0
@@ -94,6 +95,8 @@ pub struct Config
     ## The attention's output gate (`Layer.att_gate`) goes through softplus,
     ## not the sigmoid (Laguna).
     pub gate_softplus bool = false
+    ## That gate is `log2(1 + 2^x)` (K2-Horizon).
+    pub gate_log2 bool = false
     ## The attention's output times this (`attention.value_scale`, MiMo-V2).
     pub v_scale float = 1.0
     ## The logits of tokens `ban_from` to `ban_to - 1` set to the lowest
@@ -237,6 +240,7 @@ pub PLAIN_RELU := 4
 ## The gate's activations (`Config.act`).
 pub ACT_SILU := 0
 pub ACT_GELU_TANH := 1
+pub ACT_GELU_ERF := 2
 
 pub struct Model
     pub cfg Config
@@ -273,6 +277,8 @@ pub struct Model
     ## `token_embd_norm`) and its bias; empty for none.
     embd_norm List[float] = []
     embd_norm_b List[float] = []
+    ## The folding of a file with Hadamard-folded weights (folded.ail).
+    fold Folded? = none
     ## The half-precision KV cache (the programs' default; `--kv f64` turns it
     ## off): keys and values are kept in half precision, a quarter of the
     ## bytes. Its numbers are its own: the same on every machine and for a
@@ -360,8 +366,13 @@ pub struct Model
     ergo Ergo? = none
     ## Muse Glimmer's post norm epsilon (glimmer.ail), else `none`.
     glim Glimmer? = none
+    ## K2-Horizon's routed values (k2h.ail), for its files with output
+    ## gates, value experts or a mixture, else `none`.
+    k2h K2h? = none
     ## Quark's value residuals and short convolutions (quark.ail), else `none`.
     quark Quark? = none
+    ## NemoChonk's residual streams (nemo.ail), else `none`.
+    nemo Nemo? = none
     ## Muse Spark's residual scales and expert norms (spark.ail), else `none`.
     spark Spark? = none
     ## Inkling 2's own parts (inkling.ail), else `none`.
@@ -530,8 +541,8 @@ pub fn new_cache(m Model) Cache
 ## empty.
 fn kv_widths(m Model) List[int]
     if g := m.g4
-        ws := [m.cfg.n_kv * l.hd for l in g.layers]
-        if ws.any(|w| w != ws[0])
+        ws := [g4_nkv(m, m.layers[i]) * g.layers[i].hd for i in 0..g.layers.len()]
+        if ws.any(|w| w != m.cfg.n_kv * m.cfg.hd)
             return ws
     # Quark's full layers have fewer KV heads than its window layers.
     if m.quark != none
@@ -890,6 +901,7 @@ fn qlin(
         tasks: 0,
         fmt: FMT_MLX,
         aux: [],
+        w8: bits == 8 and not accel and w8_on(),
     )
 
 ## `qlin`, with the Q8_0 copy of an 8-bit matrix's weights (q8.ail).
@@ -918,6 +930,9 @@ fn read_config(dir str) Config ! Fail
     text := fs.read_text("{dir}/config.json") else return Fail(msg: "cannot read {dir}/config.json")
     c := parse_json(text) else return Fail(msg: "config.json is not JSON")
     q := c.get("quantization") else return Fail(msg: "the model is not MLX-quantized (no \"quantization\")")
+    why := mlx_why(c)
+    if why != ""
+        return Fail(msg: "{dir}: {why}")
     dim := c.int("hidden_size") else return Fail(msg: "config: no hidden_size")
     heads := c.int("num_attention_heads") else return Fail(msg: "config: no num_attention_heads")
     mut theta := c.num("rope_theta") else 10000.0
@@ -933,7 +948,7 @@ fn read_config(dir str) Config ! Fail
         n_layers: c.int("num_hidden_layers") else 0,
         n_heads: heads,
         n_kv: c.int("num_key_value_heads") else heads,
-        hd: dim / heads,
+        hd: c.int("head_dim") else (dim / heads),
         ffn: c.int("intermediate_size") else 0,
         vocab: c.int("vocab_size") else 0,
         eps: c.num("rms_norm_eps") else 0.000001,
@@ -972,7 +987,7 @@ fn load_model(dir str, act8 bool) Model ! Fail
         return Fail(msg: "{cfg.bits}-bit weights are not supported (4 or 8)")
     if cfg.group % 16 != 0 or cfg.group > 128
         return Fail(msg: "group size {cfg.group} is not supported (a multiple of 16, at most 128)")
-    d := fs.map("{dir}/model.safetensors") else return Fail(msg: "cannot map {dir}/model.safetensors")
+    d := fs.map("{dir}/model.safetensors") else return Fail(msg: mlx_unmapped(dir))
     h := read_header(d)?
     # The 16-bit float type of the file's scales, biases and norms: BF16 or
     # F16, the one of the final norm. One table turns either into floats.
@@ -1001,7 +1016,9 @@ fn load_model(dir str, act8 bool) Model ! Fail
     if h.contains("lm_head.weight")
         head = qlin8(d, bf, h, "lm_head", cfg.bits, cfg.group, accel, ft)?
     half := cfg.hd / 2
-    inv := [1.0 / cfg.theta.pow(2.0 * i.to_float() / cfg.hd.to_float()) for i in 0..half]
+    text := fs.read_text("{dir}/config.json") else return Fail(msg: "cannot read {dir}/config.json")
+    cj := parse_json(text) else return Fail(msg: "config.json is not JSON")
+    inv := mlx_rope_scaled(cj, [1.0 / cfg.theta.pow(2.0 * i.to_float() / cfg.hd.to_float()) for i in 0..half])
     mut model := Model(
         cfg: cfg,
         d: d,
@@ -1218,6 +1235,8 @@ pub fn set_act8(mut m Model, on bool)
     m.head.sb = on and q6sb_on()
     rwkv_set_act8(mut m, on)
     metis_set_act8(mut m, on)
+    if nk := m.nemo
+        m.nemo = nemo_set_act8(nk, on)
     if g0 := m.g4
         mut g := g0
         g.pl_proj.act8 = on
@@ -1227,6 +1246,8 @@ pub fn set_act8(mut m Model, on bool)
             g.layers[i].inp_gate.q8f = on and q8f_on()
             g.layers[i].proj.act8 = on
             g.layers[i].proj.q8f = on and q8f_on()
+        if on
+            g4_halves(mut g, m.d)
         m.g4 = g
     if g0 := m.g3n
         mut g := g0
@@ -1396,8 +1417,8 @@ pub fn set_tasks(mut m Model, rows int)
 ## copy replaces the mapped file's matrices (14 groups: 1/7 more bytes than
 ## those matrices). A line on what was done.
 pub fn pad_groups(mut m Model) str
-    if not fused() or m.head.fmt != FMT_MLX or m.head.bits != 4 or m.head.accel
-        return "padded groups: not an MLX 4-bit model on the fused kernels"
+    if not fused() or m.head.fmt != FMT_MLX or not four(m.head) or m.head.accel
+        return "padded groups: not an MLX 4 or 8-bit model on the fused kernels"
     gpr := m.cfg.dim / m.cfg.group
     if gpr % 4 == 0 or m.cfg.dim % m.cfg.group != 0
         return "padded groups: none needed"
@@ -1442,8 +1463,8 @@ fn fit(x List[float], n int) List[float]
 fn pad_qlin(mut raw List[u8], d bytes, q QLin) QLin
     gpr := q.cols / q.group
     gp := (gpr + 3) / 4 * 4
-    rb := q.cols / 2
-    rbp := gp * q.group / 2
+    rb := q.cols * q.bits / 8
+    rbp := gp * q.group * q.bits / 8
     zw := bytes.from_list([0.to_u8() for _ in 0..rbp - rb])
     zs := bytes.from_list([0.to_u8() for _ in 0..2 * (gp - gpr)])
     mut o := q
@@ -1487,7 +1508,8 @@ pub fn set_workers(mut m Model, n int)
 ## measured fastest at 1, 2 and 4 threads (4-core x86-64: exact level to 10%,
 ## 8-bit 9% at 4 threads; the M2: 10 to 12%); else `ROWS_STEP` rows a task.
 ## For timing on a machine without a rebuild: `AIL_LLM_TASKS` (rows a task,
-## `0` for `ROWS_STEP`, or `w` for a run a worker) and `AIL_LLM_FUSE` (`0`
+## `0` for `ROWS_STEP`, `w` for a run a worker, two from `RUNS2_THREADS`
+## threads, or `wN` for N runs) and `AIL_LLM_FUSE` (`0`
 ## off, `1` on everywhere). The same bits for every setting.
 pub fn shape_from_env(mut m Model)
     t := env.get("AIL_LLM_TASKS") else ""
@@ -1543,6 +1565,30 @@ pub fn fit_threads(args List[str])
     if p >= 1 and p < task.threads()
         task.set_threads(p)
 
+## Keeps AIL's workers with this run's parallel regions (`task.hold`, AIL
+## conc.par.30) while it decodes, and gives each worker one run of a one-token
+## product. A small model's token is about 50 regions of a few microseconds
+## each, and a held region needs no queue and no wake. Decode on a 5900X
+## (Windows, `--act 8`), 4, 8 and 12 threads: BLOOM 560M +6, +5, +5%, GPT-2
+## +8, +5, +9%, one thread level. Called once the prompt is read: its regions
+## are long, and a held region's fixed shares made them up to 10% slower where
+## another program takes a core (4 cloud cores). Off where some cores are
+## slower (`task.cores_slow`), for the same reason. `AIL_LLM_HOLD=0` turns it
+## off, `1` on everywhere. The same bits. On the main thread; `end_hold` ends it.
+pub fn hold_decode(mut m Model)
+    h := env.get("AIL_LLM_HOLD") else ""
+    if h == "0" or task.threads() < 2 or (h != "1" and task.cores_slow() > 0)
+        return
+    if (env.get("AIL_LLM_TASKS") else "") == "" and fused()
+        set_workers(mut m, task.threads())
+    env.set("AIL_LLM_HELD", "1")
+    task.hold(true)
+
+## Gives the workers back to the pool's queue (`hold_decode`).
+pub fn end_hold()
+    env.set("AIL_LLM_HELD", "0")
+    task.hold(false)
+
 ## `--act llama` anywhere in `args`: every product rounds its inputs as
 ## llama.cpp's CPU products do (`llama_rounding`), by `AIL_LLM_ROUND=llama`.
 pub fn fit_round(args List[str])
@@ -1569,7 +1615,9 @@ fn mlp_fusable(m Model, l Layer) bool
             g,
             l.up,
             dn,
-        ].all(|q| q.fmt == FMT_MLX and q.bits == 4 and not q.accel and q.bias.len() == 0)
+        ].all(|q| q.fmt == FMT_MLX and four(q) and not q.accel and q.bias.len() == 0)
+        and mlx_alike(g, l.up)
+        and not (dn.w8 and (m.fuse_parts or dn.act16 > 0))
         and l.up.rows == g.rows
         and dn.cols == g.rows
         and g.rows % dn.group == 0
@@ -1738,9 +1786,23 @@ fn norm_of(m Model, x List[float], w List[float], b List[float]) List[float]
 
 ## A hidden state through the final norm, for the head.
 pub fn final_norm(m Model, x List[float]) List[float]
+    if m.fold != none
+        return head_in(m, state_norm(m, x))
+    state_norm(m, x)
+
+## A hidden state through the final norm, not turned for a folded head.
+fn state_norm(m Model, x List[float]) List[float]
     if m.cfg.no_out_norm
         return x
     norm_of(m, x, m.norm, m.norm_b)
+
+## A normed state `x` as the head takes it: turned for a folded head.
+fn head_in(m Model, x List[float]) List[float]
+    f := m.fold else return x
+    mut y := x
+    if f.head
+        fold_in(f, mut y)
+    y
 
 ## ALiBi's slope of head `h` of `nh` for the largest bias `mb` (llama.cpp's
 ## `soft_max` with `max_bias`): heads below the largest power of two `p` in
@@ -1894,7 +1956,7 @@ fn glue_wide(m Model) bool
 fn arch_tm(m Model, tm bool) bool
     c := m.cfg
     l := m.layers[0]
-    (c.act == ACT_SILU or tm and c.act == ACT_GELU_TANH)
+    (c.act == ACT_SILU or tm and (c.act == ACT_GELU_TANH or c.act == ACT_GELU_ERF))
         and (tm or c.n_rot == 0 or c.n_rot == c.hd)
         and (tm or c.rope_mscale == 1.0)
         and (tm or c.residual_scale == 1.0)
@@ -1910,6 +1972,7 @@ fn arch_tm(m Model, tm bool) bool
         and not m.layers.any(|ly| has_moe(ly) or has_mla(ly) or is_rec(ly) or ly.qgate or has_vheads(ly) or ly.up.rows != c.ffn or (not tm and has_sub(ly)) or ly.loop_norm or not ly.xielu.is_empty() or has_ssm(ly))
         and (tm or not c.norm_ln)
         and not c.parallel
+        and m.fold == none
         and (tm or c.alibi == 0.0)
         and c.clamp_kqv == 0.0
         and c.norm_groups <= 1
@@ -1954,7 +2017,8 @@ fn att_plain(hd int) AttOpt
 ## `0..n`.
 fn att_opt(cfg Config, l Layer, n int) AttOpt
     AttOpt(
-        f32: att32_at(cfg, n),
+        # Sinks past `att32_from` in the exact mode stay on `head_out`: the exact tiles take none.
+        f32: if l.sinks.is_empty() then att32_at(cfg, n) else cfg.att32,
         split: cfg.att_split,
         scale: if cfg.att_scale > 0.0 then cfg.att_scale else 1.0 / cfg.hd.to_float().sqrt(),
         cap: cfg.att_softcap,
@@ -2196,7 +2260,7 @@ fn att_task(
     if att_kernels(bs)
         per := (rep + g - 1) / g
         p := g * (k % per)
-        if not ao.sinks.is_empty()
+        if not ao.sinks.is_empty() and not att32_ok(bs, ao)
             h0 := k / per * rep + p
             return [
                 head_out(q, bs, n, h0 + j, rep, nkv, hd, ao)
@@ -2227,6 +2291,14 @@ fn step_heads(rep int, nkv int, threads int) int
             cost = c
     best
 
+## The positions from which one token's attention goes to the pool: 128, or
+## fewer while the workers are held (`hold_decode`), whose regions need no queue
+## and no wake. `AIL_LLM_ATT_PAR` sets it (timing).
+fn att_par_from() int
+    if v := (env.get("AIL_LLM_ATT_PAR") else "").to_int()
+        return v
+    if (env.get("AIL_LLM_HELD") else "") == "1" then 24 else 128
+
 ## The attention of query `q` (`nh` heads of `hd`) over positions `0..n` of a
 ## layer's cache, the heads' outputs in turn.
 fn attention(q List[float], bs List[ref KvBlock], n int, nh int, nkv int, hd int) List[float]
@@ -2243,13 +2315,13 @@ fn attention_ao(
     ao AttOpt,
 ) List[float]
     # Below about 128 positions a pool dispatch costs more than the heads.
-    if n < 128
-        if att_kernels(bs) and ao.sinks.is_empty()
+    if n < 128 and n < att_par_from()
+        if att_kernels(bs) and (ao.sinks.is_empty() or att32_ok(bs, ao))
             rep := nh / nkv
             return [att_heads(q, bs, n, g * rep, rep, rep, nkv, hd, ao) for g in 0..nkv].flatten()
         return [att_task(q, bs, n, k, 1, nh, nkv, hd, ao) for k in 0..nh].flatten()
     sp := att32_split(ao, kv_q8(bs[0]))
-    if sp > 0 and n > sp and att_kernels(bs) and ao.sinks.is_empty() and att32_ok(bs, ao)
+    if sp > 0 and n > sp and att_kernels(bs) and att32_ok(bs, ao)
         return att32_split_step(q, bs, n, nh, nkv, hd, ao, sp)
     g := if ao.heads > 0 then ao.heads.min(nh / nkv) else step_heads(nh / nkv, nkv, task.threads())
     [att_task(q, bs, n, k, g, nh, nkv, hd, ao) par for k in 0..att_tasks(bs, nh, nkv, g)].flatten()
@@ -2370,6 +2442,8 @@ fn silu_mul32(g List[float], u List[float], a int, b int) List[float]
 fn act_mul(cfg Config, g List[float], u List[float], a int, b int) List[float]
     if cfg.act == ACT_SILU
         return silu_mul_k(g, u, a, b, cfg.act32)
+    if cfg.act == ACT_GELU_ERF
+        return [gelu_erf(g[i]) * u[i] for i in a..b]
     mut ys := [0.0 for _i in a..b]
     geglu_k(mut ys, g, u, a, geglu_mode(cfg))
     ys
@@ -2676,6 +2750,57 @@ fn res_sums(xs List[List[float]], ys List[List[float]], dim int) List[List[float
 fn res_sum(x List[float], y List[float], dim int) List[float]
     [x[i] + y[i] for i in 0..dim]
 
+## The residual `x` plus a block's output `o` through `post_norm` (`w`), in
+## one loop where that only scales it: the numbers of the two one by one.
+fn res_post(m Model, x List[float], o List[float], w List[float]) List[float]
+    dim := m.cfg.dim
+    rs := m.cfg.residual_scale
+    if not w.is_empty()
+        return res_sum(x, post_norm_of(m, o, w), dim)
+    if rs == 1.0
+        return res_sum(x, o, dim)
+    [x[i] + o[i] * rs for i in 0..dim]
+
+## `res_post`, and its `pre_norm` (`w2`, `b2`) after it.
+fn res_post_norm(
+    m Model,
+    x List[float],
+    o List[float],
+    w List[float],
+    w2 List[float],
+    b2 List[float],
+) List[List[float]]
+    x2 := res_post(m, x, o, w)
+    h2 := pre_norm(m, x2, w2, b2)
+    [x2, h2]
+
+## `res_post` of each token, each on its task.
+fn res_posts(m Model, xs List[List[float]], os List[List[float]], w List[float]) List[List[float]]
+    [res_post(m, xs[t], os[t], w) par for t in 0..xs.len()]
+
+## `res_post_norm` of each token, each on its task while its numbers are in
+## that core's cache: the residuals, and the normed inputs into `h2`.
+fn res_post_norms(
+    m Model,
+    xs List[List[float]],
+    os List[List[float]],
+    w List[float],
+    w2 List[float],
+    b2 List[float],
+    mut h2 List[List[float]],
+) List[List[float]]
+    mut rn := [res_post_norm(m, xs[t], os[t], w, w2, b2) par for t in 0..xs.len()]
+    mut x2 := List[List[float]]()
+    h2.clear()
+    # Moved off the ends (`pop`, last first): an index would copy each list.
+    while true
+        mut two := rn.pop() else break
+        h2.push(two.pop() else [])
+        x2.push(two.pop() else [])
+    x2.reverse()
+    h2.reverse()
+    x2
+
 ## `x` through a layer's norm `w` before attention or the MLP; `x` itself
 ## where the layer has none there (OLMo 2 and EXAONE 4 norm only after).
 fn pre_norm(m Model, x List[float], w List[float], b List[float]) List[float]
@@ -2685,6 +2810,10 @@ fn pre_norm(m Model, x List[float], w List[float], b List[float]) List[float]
     # have the norm's new list copied too (own.val.1).
     if w.is_empty() and not m.cfg.norm_ln
         return x
+    if f := m.fold
+        mut y := norm_of(m, x, w, b)
+        fold_in(f, mut y)
+        return y
     norm_of(m, x, w, b)
 
 ## The queries, keys and values of a layer clamped to plus or minus
@@ -2794,6 +2923,9 @@ pub fn embed_row(m Model, tok int) List[float]
     # `scale_emb` and the cut as statements: an `if` value with a branch
     # giving a name or slice is copied whichever branch runs.
     mut x := dequant_row(m.d, m.embed, m.bf, tok)
+    if f := m.fold
+        if f.embed
+            fold_out(f, mut x)
     s := m.cfg.emb_scale
     if s != 1.0
         x = [v * s for v in x]
@@ -2921,6 +3053,22 @@ fn no_cap(m Model) bool
         and m.cfg.ban_to <= m.cfg.ban_from
         and m.cfg.ban_ids.is_empty()
 
+## Whether `cap_logits` is `c * tanh(y / c)` of each logit and nothing else
+## (Gemma 2 and 4), which keeps their order (`argmax_cap_s`).
+fn only_softcap(m Model) bool
+    m.cfg.final_softcap > 0.0
+        and m.cfg.logit_scale == 1.0
+        and m.cfg.sig_cap.is_empty()
+        and m.cfg.ban_to <= m.cfg.ban_from
+        and m.cfg.ban_ids.is_empty()
+
+## Whether `cap_logits` does no more than divide by `Config.logit_scale`.
+fn only_scaled(m Model) bool
+    m.cfg.final_softcap == 0.0
+        and m.cfg.sig_cap.is_empty()
+        and m.cfg.ban_to <= m.cfg.ban_from
+        and m.cfg.ban_ids.is_empty()
+
 ## Feeds token `tok` at position `c.pos` and returns its last hidden state,
 ## which `head_logits` turns into the next token's logits.
 ## With the layers on the GPU (`--gpu-layers`) a failed step runs on the CPU
@@ -2939,6 +3087,8 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         return lim_step(m, lm, mut c, tok)
     if qk := m.quark
         return quark_steps(m, qk, mut c, [tok])[0]
+    if nk := m.nemo
+        return nemo_steps(m, nk, mut c, [tok])[0]
     if hr := m.hrm
         return hrm_step(m, hr, mut c, tok)
     if zy := m.zaya
@@ -2953,6 +3103,8 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         return ergo_step(m, er, mut c, tok)
     if gl := m.glim
         return glim_step(m, gl, mut c, tok)
+    if kh := m.k2h
+        return k2h_step(m, kh, mut c, tok)
     if sp := m.spark
         return spark_step(m, sp, mut c, tok)
     if ik := m.ink
@@ -3496,7 +3648,8 @@ fn swiglu_part(g List[float], u List[float], a int, b int, f32 bool) List[float]
 ## over MLX 4-bit weights (`one_pass_k`) with as many rows in each, and
 ## down's inputs whole groups of them.
 fn mlp_k_ok(l Layer, nt int) bool
-    one_pass_k([l.gate, l.up, l.down], nt)
+    one_pass_k([l.gate, l.up], nt)
+        and one_pass_k([l.down], nt)
         and l.gate.rows == l.up.rows
         and l.down.cols == l.gate.rows
         and l.gate.rows % l.down.group == 0
@@ -3633,6 +3786,7 @@ fn step_only(m Model) bool
         or is_g4(m)
         or is_lim(m)
         or is_quark(m)
+        or is_nemo(m)
         or is_hrm(m)
         or is_zaya(m)
         or is_talkie(m)
@@ -3640,6 +3794,7 @@ fn step_only(m Model) bool
         or is_ric(m)
         or is_ergo(m)
         or is_glim(m)
+        or is_k2h(m)
         or is_spark(m)
         or is_ink(m)
         or is_k3(m)
@@ -3706,6 +3861,14 @@ fn streams_pass(
                 if not toks[s].is_empty()
                     hs.extend(glim_steps(m, gl, mut caches[s], toks[s]))
             return hs
+    if kh := m.k2h
+        if not m.q6_fast and m.dlay == none
+            # K2-Horizon (k2h.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(k2h_steps(m, kh, mut caches[s], toks[s]))
+            return hs
     if rc := m.ric
         if not m.q6_fast and m.dlay == none
             # Ricursive (ricursive.ail): each stream's tokens as one pass.
@@ -3770,6 +3933,13 @@ fn streams_pass(
                 if not toks[s].is_empty()
                     hs.extend(quark_steps(m, qk, mut caches[s], toks[s]))
             return hs
+    if nk := m.nemo
+        # NemoChonk (nemo.ail): each stream's tokens as one pass.
+        mut hs := List[List[float]]()
+        for s in 0..toks.len()
+            if not toks[s].is_empty()
+                hs.extend(nemo_steps(m, nk, mut caches[s], toks[s]))
+        return hs
     if lm := m.lim
         if not m.q6_fast and m.dlay == none
             # Limite (limite.ail): each stream's tokens as one pass.
