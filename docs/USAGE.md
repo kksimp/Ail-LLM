@@ -471,6 +471,10 @@ Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run 
 Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`), LFM2's (`lfm2`,
 its mixture `lfm2_moe`, and the text of `lfm2_vl`) and LFM3's (`lfm3`, and the text of `lfm3_vl`) are described in
 `src/llm/mlx_small.ail`.
+Seed-OSS's files (`seed_oss`), OLMo 2's and 3's (`olmo2`, `olmo3`), ERNIE 4.5's and its mixture's (`ernie4_5`,
+`ernie4_5_moe`), SmolLM 3's (`smollm3`), GLM 4.5's to 4.7's (`glm4_moe`) and MiniMax M2's (`minimax`, `minimax_m2`)
+are described in `src/llm/mlx_plain.ail`. A directory with no `tokenizer.json` and a BPE `tokenizer.model` (ERNIE's)
+takes its tokens from that (`src/llm/tok_spm_file.ail`).
 Files with LongRoPE (Phi 3's, 3.5's and 4's long-context ones, GGUF and MLX; `src/llm/longrope.ail`) have two sets
 of rotation factors. A text of up to the original context (4,096 tokens) takes the short ones, a longer one the long
 ones at every position, as in Hugging Face. When a chat or an output grows past that length its text is read
@@ -1811,10 +1815,16 @@ projections where it has them (`dense_2`, `dense_3`), then normalized.
 | `--gpu-layers exact` | the products on the GPU, the same bits as the CPU (below) |
 
 Each line of TEXT is embedded on its own (llama-embedding's default separator); with more
-than one, the lines show the first 16 numbers. Every text's tokens go through each product of
-a layer together (each text attends only within itself, at its own positions), so many texts
-in one call cost one pass over the weights per layer. The ids of each text go to standard error.
-Architectures: `bert` (MiniLM, BGE), `nomic-bert`, `jina-bert-v2` (ALiBi, GeGLU), `modern-bert`
+than one, the lines show the first 16 numbers. The ids of each text go to standard error.
+Texts are sorted by length and packed into groups of about 128 tokens, a group a core
+(`src/llm/encf.ail`), so 100 texts in one call take far less time than 100 calls; the last
+few groups are dealt out evenly, or split over all cores when there are too few texts for
+that. Each text attends only within itself, at its own positions, so its vector does not
+depend on the others. A text of more tokens than the file's `context_length` is refused.
+`--exact` and `--gpu-layers` keep the older layer by layer path (`src/llm/enc.ail`), as does
+a matrix the fast one has no kernel for.
+Architectures: `qwen3` and `qwen2` files run as encoders (Qwen3-Embedding: causal, last
+token), `bert` (MiniLM, BGE), `nomic-bert`, `jina-bert-v2` (ALiBi, GeGLU), `modern-bert`
 (alternating local windows, its own rotation base for them), `t5encoder` and
 `gemma-embedding` (`src/llm/enc.ail`: one encoder with the norms after or before each block,
 LayerNorm or RMSNorm, learned positions, rotation, ALiBi or relative buckets, by the file's
@@ -1827,9 +1837,10 @@ and each vector against `llama-embedding`'s (cosine at least 0.9999), with
 
 llama.cpp rounds each product's inputs to its weights' format on the CPU (Q8_0 blocks for
 Q8_0 and the 4- and 5-bit formats, Q8_K for the K-quants, half precision for F16) and
-looks GELU up in a half-precision table; `embed` does the same by default
-([src/llm/llround.ail](../src/llm/llround.ail)), and `--exact` keeps the products exact.
-For a quantized file that rounding alone moves the vector by about 1e-4 in cosine, and
+looks GELU up in a half-precision table; `embed` rounds to 8 bits by default too, with this
+program's own `--act 8` rounding, and `--exact` keeps the products exact.
+For a quantized file that rounding alone moves the vector by 1e-4 to 5e-4 in cosine (a Q8_0
+file's vectors are as near its F16 file's as llama.cpp's own: nomic 0.99799 and 0.99800), and
 llama-embedding's own vectors move as much between its flash-attention settings, so
 the graph is checked exactly on the file's weights: `llama-quantize --allow-requantize
 IN OUT F32` writes them out as F32 for llama.cpp, and `LLAMA_MODEL=OUT
@@ -1855,6 +1866,21 @@ A batch is one upload of every token's packed inputs and one output buffer, the 
 them at offsets; on Vulkan, whose built-in kernels ignore those offsets at this AIL
 (kksimp/ail#2471), each chunk of five tokens has buffers of its own instead
 (`AIL_LLM_GPU_OFFS=1` takes the offsets there, for an AIL with the fix).
+
+### Reranking (`rerank`)
+
+`rerank` scores each line of a text as an answer to a query, best first, with a cross-encoder
+(`bge-reranker`, Jina's and ModernBERT's rerankers, Qwen3-Reranker): the score, the line's
+number from 0 and the line. The numbers are those of llama.cpp's rank pooling: the query and
+the document as one text, joined as llama-server joins them (or by the file's own `rerank`
+template), one token's state through the file's classification head.
+
+```sh
+./run.sh rerank bge-reranker-v2-m3-Q8_0.gguf "what is a panda?" "hi
+The giant panda is a bear species endemic to China."
+```
+
+`serve` answers both over HTTP and standard input: [Serve](#serve).
 
 ## Decision models (`decide`)
 
@@ -2544,6 +2570,21 @@ marker may have begun, and each call whole at the end (`--gpu-token` sends all o
 in `messages` with the tool's result (`{"role": "tool", "tool_call_id", "content"}`) for the next
 turn.
 
+An embedding model or a reranker gets a server of its own (`src/serve/serve_embed.ail`), with
+llama-server's routes, answers and errors:
+
+| route | request | answer |
+|---|---|---|
+| `POST /v1/embeddings` | `input`: a text, token ids, or a list of either; `encoding_format`: `float` or `base64` | `data[].embedding`, `usage` |
+| `POST /embedding`, `/embeddings` | `input` or `content`, `embd_normalize` | `[{index, embedding: [[..]]}]` |
+| `POST /v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking` | `query`, `documents` (or `texts`), `top_n` | `results[].index`, `relevance_score`, best first |
+| `GET /health` | | `{"status": "ok"}` |
+
+The texts of all waiting requests go through the model together, up to 16,384 tokens a pass.
+Over standard input a line is the body of `/v1/embeddings` (or `/v1/rerank` for a reranker)
+with an `id`, and its answer is `{"id", "answer"}`. Of the flags below it takes `--http`,
+`--hello` and `--act exact` (exact products, as `embed --exact`).
+
 The server takes the command line's model flags, at startup, for every request:
 
 ```
@@ -2599,8 +2640,24 @@ Models are picked from `--models` by each file's `general.architecture`, as aces
 | `--ref-audio WAV` | reference audio for the timbre |
 | `--vae-chunk N`, `--vae-overlap N` | the VAE's tiles in latent frames (1024, 64) |
 | `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`); where no GPU can be opened, or it lacks the kernels, a line on standard error says so and the song is made on the CPU |
+| `--parts` | each window of audio written as the VAE decodes it, so it can be played before the song is finished (below) |
 | `--dump DIR` | acestep.cpp's dumps: `noise.bin`, `context.bin`, `enc_hidden.bin`, `dit_output.bin` |
 | `--act f32\|8` | the text side's products (encoders, detokenizer): `f32`, the default, in single precision, near what acestep.cpp's Metal build does; `8` rounds their inputs to 8 bits as its CPU build does. The DiT is not changed by it: 8-bit activations on the CPU, single precision on the GPU. `--exact`, the old name of `f32`, is still accepted |
+
+With `--parts`, `NAME0.part0.wav`, `NAME0.part1.wav`... are written beside the request while the
+VAE decodes, and each has a line on standard error once the file is whole:
+
+```
+[Part] 0 start=0 samples=245760 gain=1.000000 ms=21043 path=NAME0.part0.wav
+[Parts] final gain 0.997719
+```
+
+`start` and `samples` are in frames at 48 kHz; the parts follow each other with no overlap and cover
+the song. The first part is about 5 s of audio. `NAME0.wav` is the same bytes as without `--parts`. Its
+level is set from the whole song, which the early parts can't know: each part has the gain of the audio
+decoded so far, never above 1 and never above the part before. A part times `final gain / gain` has the
+finished file's level (within one 16-bit step, where nothing clips). Lines and files come once a
+request and batch entry; a song the GPU fails on is decoded again on the CPU and writes its parts again.
 
 `--no-fa`, `--no-batch-cfg`, `--clamp-fp16` and `--adapters` are accepted and ignored. Not
 yet: MP3 output (`output_format` must be `wav16`, `wav24` or `wav32`), adapters, solvers
@@ -3493,6 +3550,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | name | meaning |
 |---|---|
 | `ace-synth-gpu` | `ace-synth --device MTL0` runs the whole step and the decoder on the GPU and gives its buffers back (#498: a 30 s and a 180 s Draft both peaked at 1.7 GB on an M2). Earlier builds take `--device MTL0` too, but a 30 s Draft peaked at 12 GB |
+| `ace-synth-parts` | `ace-synth --parts` writes each decoded window as it is made, with a `[Part]` line for each |
 | `demucs-gpu` | `demucs --gpu` |
 | `esrgan-gpu` | `esrgan --gpu` |
 | `esrgan-stored` | `esrgan --stored` |
