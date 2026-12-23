@@ -447,7 +447,7 @@ Qwen 4 MoE's (`qwen4_moe`) and Qwen4-Exp's (`qwen4_exp`) files run as llama.cpp'
 does (`src/llm/mlx_q4.ail`, `src/llm/q4x.ail`), in either layout they come in: the checkpoint's
 own, as mlx-vlm writes it (norms stored less 1, the n-gram table in equal shards), and mlx-lm's
 (a table a head). The n-gram table stays in the mapped file, a row read at a time. The predictor
-(`mtp.*`) and the vision tower are not read; every weight must have 4 or 8 bits. Checked against
+(`mtp.*`) and the vision tower are not read; weights may have 2 to 6 or 8 bits (below). Checked against
 mlx-vlm 0.8.6 on tiny random models only: no published file fits the machine it was checked on.
 
 Gemma 4's files (`gemma4`, `gemma4_unified`, `gemma4_text`), with or without experts, run as
@@ -458,6 +458,13 @@ Mistral 3's files (`mistral3`, its vision tower not read, and `ministral3`) run 
 `mistral3` does (`src/llm/mlx_mistral3.ail`), with YaRN's rotation. Past the original context
 (16,384 tokens for Ministral 3) the model scales its queries by a temperature of the position,
 from MLX and GGUF files alike. Only the CPU does that, so `--gpu-ctx` may not pass it.
+
+MLX weights of 2, 3, 5 and 6 bits, in any model type and mixed freely in a file, are widened as the
+model loads (`src/llm/mlx_wide.ail`): 2 and 3 bits to 4, 5 and 6 to 8, every value kept. The widened
+file takes the disk and the memory of a 4- or 8-bit one. It is a temporary file, or one kept for later loads
+in the directory `AIL_LLM_WIDEN_CACHE` names, or in memory with `AIL_LLM_WIDEN_MEM=1` or where the
+disk has no room. 5- and 6-bit weights keep their lowest 1 or 2 bits apart from the other 4, so
+`--act 8` rounds them about as it does 8-bit ones.
 
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
 router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
@@ -537,7 +544,7 @@ first `N` prompt tokens and over steps of one and two streams; `AIL_LLM_ACE_BENC
 256-token prompt and `N` steps from positions 0 and 1000, of two streams (phase 2) and of one with the
 whole head (phase 1).
 
-**The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8]` runs
+**The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8] [--device MTL0]` runs
 acestep.cpp's `ace-synth` text side (`src/media/ace_front.ail`, ported from its MIT sources):
 its byte-level BPE with its own pre-tokenizer (`bpe.h`), the causal text encoder whose last
 hidden states are kept (the file of architecture `acestep-text-enc` in `DIR`, `qwen3-enc.h`),
@@ -1221,8 +1228,8 @@ runs its MLP as one region too (`AIL_LLM_G4_STEP=0` keeps the separate stages), 
 8-bit mode its two small matrices a layer are read as bf16, the same numbers in half the
 bytes (`AIL_LLM_G4_BF16=0` keeps the file's f32). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
-tokens, in blocks, or passes for runs of up to N tokens). Two or three tokens of Q8_0, Q4_0,
-IQ4_NL and IQ4_XS (two of Q5_0) go one at a time (`AIL_LLM_FEW=N`, 0 for one call; timing only). `AIL_LLM_REC_PASS=N` sets the
+tokens, in blocks, or passes for runs of up to N tokens). Two or three tokens of IQ4_NL
+and IQ4_XS (two of Q5_0) go one at a time (`AIL_LLM_FEW=N` for up to `N`, Q8_0 and Q4_0 too, 0 for one call; timing only). `AIL_LLM_REC_PASS=N` sets the
 long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
 off). A dense model whose prompts do not go in blocks (q/k norms, post norms, GELU,
 windows, LayerNorm, biases: Qwen3, Gemma 2 and 3, OLMo 2, Granite, EXAONE 4, Phi, StableLM,
@@ -1277,7 +1284,9 @@ are the same, and so are the prefix files. It needs single precision with no win
 Measured on cloud x86-64 it is level with the default (Qwen2.5 3B, 18,149 tokens, 4 threads).
 The half cache keeps a layer's keys head by head inside each block of 16 positions when the model has four or more
 key heads and runs on the CPU, so a head reads one run of memory instead of 16 short ones; `AIL_LLM_KV_HEAD=0` keeps
-them position by position. The numbers, the prefix files and the memory are the same.
+them position by position. Where a block's keys and values together fit AIL's heap better than apart (256 numbers a
+position, as in Qwen 2.5 1.5B and Gemma 3 1B), they share one piece of memory, whatever the number of key heads:
+16,960 bytes instead of 20,480. The numbers and the prefix files are the same.
 Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
@@ -1318,9 +1327,16 @@ tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (
 CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```
 
-A model that comes in parts (llama.cpp's `gguf-split`) is one file first: `join` takes the path of the
-first part, finds the others beside it and writes OUT.gguf, which must not exist; a model command
-given a part says so. It needs room on the disk for a second copy, and the parts can go afterwards.
+A model that comes in parts (llama.cpp's `gguf-split`) opens by the path of any of them: the others must
+lie beside it under their own names. The parts are mapped as one view; on Windows they are read into memory
+instead, so join them there. `join` takes the path of the first part and writes OUT.gguf, which must not exist;
+it needs room on the disk for a second copy, and the parts can go afterwards.
+
+`--shard FILE,...` (or `--ple FILE,...`, the same option as in llama.cpp, any number of times) adds files
+from anywhere to the model, in every command: their tensors join the model's. A file whose only tensor is the table of
+per-layer embeddings (`per_layer_token_embd.weight`: Gemma 4's and Gemma 3n's `-PLE` files) takes the place of the
+model's own table, and the part of a split model that holds the table may then be missing. A tensor
+that is in two files otherwise is an error.
 
 The file is mapped, and its pages come in as the first prompt touches them. On Linux and Windows a file
 that is not in memory yet is also read from start to end, by a task beside the load and the prompt, up to
@@ -1528,8 +1544,9 @@ to 4 GiB.
 `AIL_LLM_WIDEN_MEM=1` widens and copies in memory instead (a peak of about twice the widened
 file). IQ1_M runs in place under `--act 8` (0.5 GB; its kernel decodes as fast as the widened
 Q6_K). IQ3_S still widens there on fewer than 8 threads, since its prompts run about twice as fast
-as Q6_K; `AIL_LLM_WIDEN=0` keeps it in place (0.8 GB instead of 1.5, decode about 20% and prompts
-about half as fast on the cloud box). From 8 threads it stays in place: decode is bound by memory
+unpacked, into Q4_K super-blocks (144 bytes for 256 weights against the file's 110 and Q6_K's 210, the
+same output): an IQ3_M 1.5B peaks at 1.05 GB instead of 1.36. `AIL_LLM_IQ3S=q6_k` widens it to Q6_K as before;
+`AIL_LLM_WIDEN=0` keeps it in place (decode about 20% and prompts about half as fast as Q6_K on the cloud box). From 8 threads it stays in place: decode is bound by memory
 there and the widened copy is twice the bytes (Ryzen 9 5900X, 12 threads: 31.1 tok/s in place, 36.5 with AIL's
 AMD kernel without the gather, 28.7 widened; prompts 3-8% slower in place). `AIL_LLM_WIDEN=iq3s` widens it at any thread count.
 
@@ -2077,10 +2094,13 @@ load after they are written, or after a restart, compiled for 11 s on the M2 and
 the main model's decode all that time. With none of these units, stderr says so in one line and decoding goes on without a helper, which is then
 not loaded. `--helper-force` runs it on the main model's cores anyway (tests).
 
-**Self-check.** Over each window of 48 output tokens the time is set against what plain
-decoding would take; when the helper does not pay it is switched off for the next 192
-tokens and drafts nothing meanwhile. A window ends early once it has lost a quarter of a
-window's tokens of time, so a slow helper costs about 12 tokens' time, not 48.
+**Self-check.** Over each window of 48 output tokens the time is set against passes
+without the helper; under a gain of 5% it is switched off for the next 192 tokens and
+drafts nothing meanwhile, twice as long each time it loses again (up to 6,144). A window
+ends early once it has lost a quarter of a window's tokens of time, so a slow helper costs
+about 12 tokens' time, not 48. In `serve` the windows and the rests span requests. A
+helper in turn with the main model reads a prompt only when the answer may be long enough
+to win that time back, and stays out while other requests are live.
 
 **What it measured** (M2, a 1.5B main model with a 0.5B helper, CPU decode, 100 tokens,
 the wait for the helper's first token taken off): the helper on the Neural Engine takes
@@ -2503,6 +2523,12 @@ the text encoder computes, and a small GPU job takes the DiT's pages over before
 one song to the next, so without it the condition encoder and the first step wait for the disk page by page.
 M2, medians of 5 runs each: a 30 s song 15.4 -> 13.0 s, first step 2.1-2.4 -> 0.53-0.55 s, same bytes, peak memory 1.69 GB. `AIL_ACE_GPU_WARM=off` turns it off.
 
+With `--device MTL0` the text, lyric and timbre encoders and the detokenizer run on the GPU too, each stack whole
+([src/llm/enc_gpu.ail](../src/llm/enc_gpu.ail)); `ace-front --device MTL0` runs them alone. Products are in single
+precision. `--act 8`, a GPU without the kernels or a failed run leaves them on the CPU, with a note.
+`AIL_ACE_ENC_GPU` takes words: `off` (the CPU), `x` (products with half-precision inputs), `plain` (attention with
+keys and values in single precision), `prof` (each stack's time).
+
 ## The music DiT (`ace-dit`)
 
 `ace-dit` runs the music engine's 2B diffusion transformer, the flow-matching model that
@@ -2807,8 +2833,7 @@ shapes for testing where the real ones are not at hand.
 `ail-llm seedvc check|front|content|spk|pitch|voc WEIGHTS DUMPDIR` compare each stage with
 a reference's raw `f32` dumps. Attention (diffusion transformer and content encoder) runs
 AIL's `attend_f32`: single-precision keys and values in one pass, as fast as half precision.
-`SV_ATT=f16` runs the diffusion transformer's with half-precision keys and values (AIL's
-`attend_f16`; 30 steps 91 dB). Queries are turned straight into the order attention reads them
+Queries are turned straight into the order attention reads them
 in, keys straight into their blocks. `SV_PROF=1` times the vocoder's parts, the estimator's parts each step and the pitch tracker's
 levels;
 `seedvc prof WEIGHTS [TOKENS]` and `seedvc profconv WEIGHTS` time single layers.
@@ -3398,6 +3423,7 @@ src/llm/quark.ail      Quark: value residuals, short convolutions beside the win
 src/llm/folded.ail     Hadamard-folded weights (`prism.hadamard.*`): the inputs' turn before each product
 src/llm/trellis.ail    the trellis formats of Gyro files (TQ2_T, TQK6 to TQP7), their codebook in `trellis_table.ail`
 src/llm/trellis_k.ail  their products for `--act 8`
+src/llm/snloop.ail     SenseNova Loop: Qwen 3.5's layers, some run twice, with residual streams (`sensenova_loop`)
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)
@@ -3423,6 +3449,7 @@ src/llm/decide.ail     `ail-llm decide`: decision models (Clef's joint head, vLL
 src/llm/decide_lab.ail label decision models: a prompt a question, the logit of each option's label (OpenJev, Lev, Kev and others)
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
+src/llm/enc_gpu.ail    the song encoders' stacks whole on the GPU (`ace-synth --device MTL0`)
 src/llm/genc.ail       the encoders' and T5's products on the GPU (`--gpu-layers exact`), the CPU's bits
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped

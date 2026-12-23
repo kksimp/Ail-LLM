@@ -209,6 +209,8 @@ def main():
     seed = int(sys.argv[sys.argv.index("--seed") + 1]) if "--seed" in sys.argv else 1
     if arch in ("inkling2", "inkling2_loop"):
         return inkling(arch, out, vocab_from, seed)
+    if arch == "sensenova_loop":
+        return snloop(out, vocab_from, seed, "--fixed" in sys.argv)
     if arch == "nemochonk":
         return nemochonk(out, vocab_from, seed, "logit" if "--logit-bias" in sys.argv else "score")
     s = dict(BASE)
@@ -724,6 +726,86 @@ def nemochonk(out, vocab_from, seed, bias):
         t(f"{p}.ffn_down_exps.weight", ne, lat, fe)
         t(f"{p}.ffn_up_shexp.weight", fe, dim, sd=0.3)
         t(f"{p}.ffn_down_shexp.weight", dim, fe)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def snloop(out, vocab_from, seed, fixed):
+    """SenseNova Loop: 7 layers of 64 (attention of 4 heads and 2 key heads of 32 on layers 3 and 6,
+    delta nets of 4 key and 8 value heads of 16 on the others). Layers 1 to 4 run twice, 2 and 3 of
+    them with 4 streams, a mix of 20 rounds and a read scale of 0.7; with `fixed`, layers 5 and 6
+    have 2 streams that do not mix."""
+    rng = np.random.default_rng(seed)
+    src = gguf.GGUFReader(vocab_from)
+    vocab = len(src.fields["tokenizer.ggml.tokens"].data)
+    arch, dim, nl, s0, e0, runs = "sensenova_loop", 64, 7, 1, 5, 2
+    hs, he, hc = (5, 7, 2) if fixed else (2, 4, 4)
+    att = [i in (3, 6) for i in range(nl)]
+    plan = [*range(s0), *(list(range(s0, e0)) * runs), *range(e0, nl)]
+    w = gguf.GGUFWriter(out, arch)
+    k = lambda name, x: w.add_key_value(f"{arch}.{name}", x, kind(x))
+    for name, x in [("context_length", 4096), ("embedding_length", dim), ("block_count", len(plan)),
+                    ("feed_forward_length", 128), ("attention.head_count", 4), ("attention.head_count_kv", 2),
+                    ("attention.key_length", 32), ("attention.value_length", 32),
+                    ("attention.layer_norm_rms_epsilon", 1e-6), ("rope.dimension_count", 8),
+                    ("rope.freq_base", 10000.0), ("rope.scaling.type", "yarn"), ("rope.scaling.factor", 2.0),
+                    ("rope.scaling.original_context_length", 64), ("ssm.conv_kernel", 4), ("ssm.state_size", 16),
+                    ("ssm.group_count", 4), ("ssm.time_step_rank", 8), ("ssm.inner_size", 128),
+                    ("loop.start", s0), ("loop.end", e0), ("loop.count", runs), ("hyper_connection.start", hs),
+                    ("hyper_connection.end", he), ("hyper_connection.count", hc),
+                    ("hyper_connection.sinkhorn_iterations", 20), ("hyper_connection.fixed_identity", fixed),
+                    ("hyper_connection.pre_scale", 0.7)]:
+        k(name, x)
+    w.add_key_value(f"{arch}.rope.dimension_sections", [2, 1, 1, 0], gguf.GGUFValueType.ARRAY,
+                    sub_type=gguf.GGUFValueType.INT32)
+    w.add_key_value(f"{arch}.attention.recurrent_layers", [not att[i] for i in plan], gguf.GGUFValueType.ARRAY,
+                    sub_type=gguf.GGUFValueType.BOOL)
+    for name, f in src.fields.items():
+        if name.startswith("tokenizer."):
+            x = f.contents()
+            if f.types[0] == gguf.GGUFValueType.ARRAY:
+                w.add_key_value(name, x, gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
+            else:
+                w.add_key_value(name, x, f.types[0])
+
+    def t(name, *shape, sd=None, one=False):
+        if one:
+            a = 1.0 + 0.1 * rng.standard_normal(shape)
+        else:
+            a = rng.standard_normal(shape) * (sd if sd is not None else 1.0 / np.sqrt(shape[-1]))
+        w.add_tensor(name, a.astype(np.float32))
+
+    t("token_embd.weight", vocab, dim, sd=1.0)
+    t("output.weight", vocab, dim, sd=0.6)
+    t("output_norm.weight", dim, one=True)
+    for i in range(nl):
+        p = f"blk.{i if i < e0 else i + (runs - 1) * (e0 - s0)}"
+        t(f"{p}.attn_norm.weight", dim, one=True)
+        t(f"{p}.post_attention_norm.weight", dim, one=True)
+        for n, a, b in (("gate", 128, dim), ("up", 128, dim), ("down", dim, 128)):
+            t(f"{p}.ffn_{n}.weight", a, b)
+        if att[i]:
+            t(f"{p}.attn_q.weight", 256, dim)
+            t(f"{p}.attn_k.weight", 64, dim)
+            t(f"{p}.attn_v.weight", 64, dim)
+            t(f"{p}.attn_output.weight", dim, 128)
+            t(f"{p}.attn_q_norm.weight", 32, one=True)
+            t(f"{p}.attn_k_norm.weight", 32, one=True)
+        else:
+            t(f"{p}.attn_qkv_gate.weight", 384, dim)
+            t(f"{p}.ssm_beta_alpha.weight", 16, dim)
+            t(f"{p}.ssm_conv1d.weight", 256, 4, sd=0.5)
+            t(f"{p}.ssm_out.weight", dim, 128)
+            t(f"{p}.ssm_dt.bias", 8, sd=0.5)
+            w.add_tensor(f"{p}.ssm_a", -(0.05 + 4.0 * rng.random(8)).astype(np.float32))
+            t(f"{p}.ssm_norm.weight", 16, one=True)
+        if hs <= i < he:
+            rows = 2 * hc + (0 if fixed else hc * hc)
+            for n in ("attn", "ffn"):
+                t(f"{p}.hc_{n}_fn.weight", rows, hc * dim)
+                t(f"{p}.hc_{n}_fn.bias", rows, sd=1.0)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
