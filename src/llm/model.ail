@@ -248,6 +248,8 @@ pub PLAIN_RELU := 4
 pub ACT_SILU := 0
 pub ACT_GELU_TANH := 1
 pub ACT_GELU_ERF := 2
+## The square of ReLU (Microsoft's BitNet file, i2s.ail).
+pub ACT_RELU_SQR := 3
 
 pub struct Model
     pub cfg Config
@@ -272,6 +274,8 @@ pub struct Model
     head QLin
     norm List[float]
     inv_freq List[float]
+    ## The frequencies of a text past the original context (longrope.ail).
+    long LongRope? = none
     ## The rotation frequencies of the sliding-window layers where they
     ## differ (Gemma 3's local layers); empty for `inv_freq`.
     inv_swa List[float] = []
@@ -546,6 +550,12 @@ pub struct Cache
     ## Each lightning-attention layer's state (mm01.ail); empty for models
     ## without. Cells, as `gdn`'s.
     pub la List[ref ConvHist] = []
+    ## With LongRoPE (longrope.ail): whether the keys have the long factors
+    ## and from what length they should, the length announced for the text, and the text.
+    lr_long bool = false
+    lr_orig int = 0
+    lr_aim int = 0
+    lr_toks List[int] = []
 
 ## The bytes of the caches kept beside those in use, which the collector's
 ## growth allows for (`gc_growth`).
@@ -998,6 +1008,7 @@ pub fn truncate(mut c Cache, n0 int)
     requires n0 >= 0 and n0 <= c.pos
     n := conv_reach(c, gdn_reach(c, n0))
     ssm_cut(mut c, n)
+    c.lr_aim = 0
     if n == c.pos
         return
     if not c.rwkv.is_empty()
@@ -1389,6 +1400,11 @@ pub fn q6sb_model(m Model) bool
     r := m.rwkv else return false
     r.layers.any(|l| [l.r, l.k, l.v, l.o, l.gate, l.c_k, l.c_v, l.c_r, l.f_gate, l.f_up, l.f_down].any(|q| q6sb(q) or q3sb(q)))
 
+## Whether a prefix file made with dense Q6_K at one scale a super-block serves `m`, which has none: `m`'s IQ3_S
+## matrices are held as Q4_K (`QLin.q4o`), and an earlier build held them as Q6_K, with the same bits in the products.
+pub fn q6sb_same(m Model) bool
+    m.act8 and q6sb_on() and m.layers.any(|l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down].any(|q| q.q4o))
+
 ## Whether any product of `m` folds in singles (`QLin.q8f` on a Q8_0, Q4_0,
 ## Q5_0, MXFP4 or IQ4_NL matrix, `q8f_uses`): the 8-bit mode's numbers then
 ## differ from the double fold's, so a prefix file records it.
@@ -1704,7 +1720,18 @@ pub fn cut_head(mut m Model, n int)
 ## Products split in one contiguous run for each of `n` workers (a helper
 ## model running beside the main one, helper.ail). Only the time changes.
 pub fn set_workers(mut m Model, n int)
-    set_tasks(mut m, -(n.max(1) + 1))
+    rows := -(n.max(1) + 1)
+    set_tasks(mut m, rows)
+    # The mixer's products of a state-space layer, else in tasks of `ROWS_STEP`
+    # rows: 6 for Granite-H 350M's output product, whatever the threads.
+    for i in 0..m.layers.len()
+        if ssm := m.layers[i].ssm
+            mut s := ssm
+            s.inp.tasks = rows
+            s.xproj.tasks = rows
+            s.dt.tasks = rows
+            s.out.tasks = rows
+            m.layers[i].ssm = s
 
 ## The task shape: where the kernels are fused (`fused`) one contiguous run
 ## of rows a worker and the one-token MLP as one region (`mlp_fused`), which
@@ -2651,6 +2678,8 @@ fn act_mul(cfg Config, g List[float], u List[float], a int, b int) List[float]
         return silu_mul_k(g, u, a, b, cfg.act32)
     if cfg.act == ACT_GELU_ERF
         return [gelu_erf(g[i]) * u[i] for i in a..b]
+    if cfg.act == ACT_RELU_SQR
+        return [if g[i] > 0.0 then g[i] * g[i] * u[i] else 0.0 for i in a..b]
     mut ys := [0.0 for _i in a..b]
     geglu_k(mut ys, g, u, a, geglu_mode(cfg))
     ys
@@ -3350,9 +3379,11 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         return gsw_step(m, gw, mut c, tok)
     if r := m.rwkv
         return rwkv_steps(m, r, mut c, [tok])[0]
+    lr_fit(m, mut c, [tok])
     pos := c.pos
-    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
-    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    inv := lr_inv(m, c)
+    cs := [(pos.to_float() * f).cos() for f in inv]
+    sn := [(pos.to_float() * f).sin() for f in inv]
     mut x := embed_at(m, tok, pos)
     grec_adopt(m, mut c)
     ip := ssm_inplace(m)
@@ -4012,6 +4043,9 @@ pub fn steps_hidden_long(m Model, mut c Cache, toks List[int]) List[List[float]]
 fn steps_hidden_long_ns(m Model, mut c Cache, toks List[int], mut ns List[int]) List[List[float]]
     requires toks.len() > 0 and toks.len() <= REC_PASS
     mut caches := [c]
+    # `c`'s own list would hold every layer's old states until the pass ends.
+    c.ss = []
+    c.ss_snaps = []
     hs := streams_pass(m, mut caches, [toks], mut ns, true, true)
     c = caches[0]
     hs
@@ -4303,11 +4337,24 @@ fn streams_pass(
                     kept.push(caches[s].ss_snaps[n - 1])
                     caches[s].ss_snaps = kept
         return hs
+    if m.long != none and caches.enumerate().any(|c| lr_crosses(m, c.1, toks[c.0].len()))
+        # Each stream alone, one that crosses in two passes.
+        mut hs := List[List[float]]()
+        for s in 0..toks.len()
+            n := lr_room(m, caches[s], toks[s].len())
+            for part in [toks[s][..n], toks[s][n..]]
+                if part.is_empty()
+                    continue
+                mut one := [caches[s]]
+                hs.extend(streams_pass(m, mut one, [part], mut ns, long, last))
+                caches[s] = one[0]
+        return hs
     mut t := clock(ns)
     mut owner := List[int]()
     mut at := List[int]()
     mut flat := List[int]()
     for s in 0..toks.len()
+        lr_fit(m, mut caches[s], toks[s])
         for j in 0..toks[s].len()
             owner.push(s)
             at.push(caches[s].pos + j)
@@ -4315,20 +4362,26 @@ fn streams_pass(
     nt := flat.len()
     # A diffusion model's pass is its whole text at once (diffuse.ail).
     assert(nt > 0 and (nt <= (if long then REC_PASS else pass_max(m)) or (long and m.cfg.noncausal)))
-    cs := [[(at[j].to_float() * f).cos() for f in m.inv_freq] for j in 0..nt]
-    sn := [[(at[j].to_float() * f).sin() for f in m.inv_freq] for j in 0..nt]
+    invs := [lr_inv(m, c) for c in caches]
+    cs := [[(at[j].to_float() * f).cos() for f in invs[owner[j]]] for j in 0..nt]
+    sn := [[(at[j].to_float() * f).sin() for f in invs[owner[j]]] for j in 0..nt]
     mut xs := [embed_at(m, flat[j], at[j]) for j in 0..nt]
     t = lap(mut ns, ST_SETUP, t)
     for s in 0..toks.len()
         grec_adopt(m, mut caches[s])
-    # Each token's state-space states after the layers (ssm.ail).
-    mut pend := [caches[owner[j]].ss for j in 0..nt]
     # Whose states the state-space layers keep: every token's, or in a long
     # run those `ssm_kept` names (the others' would hold a state a layer a
     # token for nothing).
     keep := if long then ssm_kept(caches[0], nt) else List[bool]()
+    # Each token's state-space states after the layers (ssm.ail): none for a
+    # token a long run does not keep, whose list would hold the states from
+    # before the pass.
+    mut pend := [if long and m.grec == none and not keep[j] then List[ref SsmState]() else caches[owner[j]].ss for j in 0..nt]
     for s in 0..toks.len()
-        ssm_begin(mut caches[s])
+        if long and m.grec == none
+            ssm_begin_long(mut caches[s])
+        else
+            ssm_begin(mut caches[s])
     if r := m.grec
         grec_pass(r, caches, owner) else err
             unreachable("--gpu-layers: {err.msg}")

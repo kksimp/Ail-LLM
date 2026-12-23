@@ -219,7 +219,9 @@ rotated features last, turned in pairs) with a sink logit a head and the output 
 `sigmoid(attn_gate x)`, then DeepSeek's sparse attention (`dsa.ail`) where the file has
 `attention.indexer.top_k`: the indexer turns the last `rope.dimension_count` features of each
 head, has no Walsh-Hadamard transform and norms its keys with the RMS epsilon. The routed experts'
-limit clamps the gate first; the dense and shared MLPs have none.
+limit clamps the gate first; the dense and shared MLPs have none. The preview's own files, made
+before llama.cpp had the model, say `hyv4` (`src/llm/hyv4.ail`): the same tensors under another key
+prefix, `attention.indexer.is_full` for `attention.indexer.types`, and the pre-tokenizer `hyv4`.
 Hy4-Flash (`hy_v4_flash`, `src/llm/hy4f.ail`) is Hy4 with window layers
 (`attention.sliding_window_pattern`, turned by `rope.freq_base_swa`), a pool indexer on the full
 layers, n-gram memory (Engram) and experts in a latent width. The indexer keeps a value and a gate
@@ -412,6 +414,15 @@ other names the delta net's parts `gdp_*`, counts a dense MLP as a block of its 
 of the tokens, which gives the converter's list. In both the streams' weights are logits, a
 stream's `retain` is the diagonal of the mix, and the keys, values and rates go head by head. The
 draft block (`mtp.*`) is left out.
+Ergo (`ergo`) files also come in a layout made for another runner (`src/llm/ergo_logits.ail`): the
+same layers under other names, each residual kept as the logits `r` it was learned as. With
+`g = sigmoid(r)` llama.cpp's converter writes the scale `sqrt(1 - g^2)` and folds `g` into the post
+norm. Its tokenizer `bpe` is llama.cpp's SentencePiece one with the scores left out: they follow
+the order of the tokens.
+DeepSeek V4.1 (`deepseek41`) files come in such a layout too (`src/llm/ds41_config.ail`): llama.cpp's
+tensors with the keys of DeepSeek's config.json. Engram's gate is the product of two norms there, and
+its table one tensor a layer in DeepSeek's own bytes: 256 E4M3 numbers and 8 powers of two a row.
+DeepSeek's marks, typed as normal tokens there, get llama.cpp's types. The file has no chat template.
 Quark (`quark`, `src/llm/quark.ail`) norms its embedding, then runs two kinds of layer by
 `attention.sliding_window_pattern` (every fourth full where the file has none). A window layer's
 attention has a sink a head and rotates plainly; its output is blended by learned weights
@@ -558,6 +569,37 @@ mode's products are dequantized rows; `--act 8` has its own (`src/llm/trellis_k.
 16-bit numbers, as in the fork's CPU product, and a row read once for all the tokens of a run. Files made
 for states of another width than 15 bits (`agention.trellis.state_bits`, or none named) are refused, as the fork refuses them. In Gyro files the experts alone have these types,
 and are folded.
+
+PTQ1_S, the ternary type of the experts in the Pack of Pups and Ternberry files, is read too
+(`src/llm/ptq1s.ail`, written from the llama.cpp patch beside the files, Apache 2.0): a PTQ1_0 block of 128
+weights and a step of 2 bits for each four of them, 36 bytes. Its number is 146, the same as TQK7's.
+The products are the trellis formats': dequantized rows, and 16-bit weights with `--act 8`. These
+files fold their experts with the signs after the transform (`sign_mode` `explicit-post`). A PTQ1_0
+`per_layer_token_embd` table stays as it is in the file and is read a row at a time. The Gyro files of NemoChonk fold their experts
+too, the only layers `nemochonk` may have folded.
+
+FQ4_G256, the 4-bit type of Betelgeuse's Muse Glimmer file, is read too (`src/llm/fq4.ail`): 256 weights
+`d (q + z)` with `d` and `z` halves, 132 bytes. Its number is 44, the same as STQ1_0's.
+
+Numbers that llama.cpp has not given out mean different types in different forks' files. `fork_types`
+(`src/llm/forktypes.ail`) gives such a number the type whose size fits the room that its largest tensor has
+in the file, and where none does (the Ingot files' 146, AitherCore's 145) the file is refused with the number.
+
+STQ1_0, the ternary type of AngelSlim's Hy4 files, is read too (`src/llm/stq.ail`; llama.cpp itself
+does not have it): 42 bytes for 256 weights, a slot of 4 bits and a flip of one for each four of them,
+one always 0. The matrices stay mapped, and each product rewrites a few rows at a time as TQ2_0
+blocks for `rows_tq2_0`, so the numbers are those of the same weights in TQ2_0. The type is 44 in Hy4's
+files and 43 in the preview's, a number llama.cpp has since given to F8_E4M3: a type 43 tensor with too
+little room for a byte a weight is STQ1_0.
+
+I2_S, the ternary type of Microsoft's bitnet.cpp (GGUF type 36, a number llama.cpp has retired), is read
+too (`src/llm/i2s.ail`): 64 bytes for 256 weights and one f32 scale for the whole matrix. At load it
+becomes TQ2_0, whose scale is a half, up to 0.05% off: exact mode does so only where the difference
+can go into the norms around the matrix (Microsoft's BitNet: the inner norms take out or carry every
+factor) and otherwise runs the matrices where they are, with the f32 scale. `--act 8` always
+turns them into TQ2_0, two to three times as fast; `AIL_LLM_WIDEN=0` never does. The layout is that of
+files made on x86 machines, as all those tried are (Microsoft's own file, whose weights equal the
+packed checkpoint's, and Falcon 3's).
 
 Files with Hadamard-folded weights (`prism.hadamard.*`, `src/llm/folded.ail`; usually PTQ1_0 or
 another ternary format) hold `W D H` for each matrix `W`, with `D` a sign a column and `H` the
@@ -1103,7 +1145,11 @@ against `llama-tokenize` (`tools/tokcheck.py`, 60 texts), and 32 greedy tokens a
 
 llama.cpp's `bitnet` graph gates its MLP with SiLU, which this file's model (trained with
 ReLU squared) did not use, so both programs write the same poor text; `ail-llm` follows
-llama.cpp.
+llama.cpp. Microsoft's own file (`microsoft/bitnet-b1.58-2B-4T-gguf`, I2_S) names itself
+`bitnet-b1.58`, and later bitnet.cpp files `bitnet-25`; llama.cpp knows neither. `ail-llm` runs both with
+ReLU squared: logits within 0.002 of `transformers`' BitNet on the file's weights (its rounding of
+activations to 8 bits left out), same top ten, and the same ids as `tokenizer.json` on 5,142 texts. With
+`--act 8` the inputs are rounded by blocks of 256, where the model's own code rounds each whole input.
 
 Apertus leaves llama.cpp only through llama.cpp's rounding of each CPU product's input to 8
 bits (`Q8_K`: blocks of 256 by their largest magnitude, for K-quant weights). Proven with a
@@ -1191,6 +1237,8 @@ Maion-Coder's, Flint's, Ricursive's, Ergo's, Muse Glimmer's, SenseNova U1's and 
 | tiny random (Flint's smallest published file is 11 GB; `tools/tiny_gguf.py flint`: 4 layers of 64, one dense then experts with a shared one, window 8 and rotation on three of four, sinks, Qwen2.5's tokenizer) | `flint` | F32 | all match with `--kv f64`; the default cache leaves it at token 1 of "# Sum the even numbers" (reference margin 0.38), where llama.cpp's f16 cache gives the same tokens as ours and its f32 cache those of `--kv f64`; 32 tokens equal llama.cpp's on both prompts |
 | tiny random (Ricursive is a 65B model; `tools/tiny_gguf.py ricursive`: 5 dense layers of 64, window 8 and rotation on four, output gate, value mix, SwiGLU limits 0.8, 0, 1.5, 0.8, 0, Qwen2.5's tokenizer) | `ricursive` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window) |
 | tiny random (Ergo's published files are hundreds of GB; `tools/tiny_gguf.py ergo`: 4 layers of 64, one dense then 8 experts with a shared one, window 8 and rotation on three of four, Qwen2.5's tokenizer) | `ergo` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window) |
+| a tiny random Ergo in the layout with the residuals' logits (`tools/ergo_layout.py`) | `ergo` | F32 | logits within 6.4e-5 (range 46) of the converter's layout, 2.3e-6 with `--kv f64`, 5e-4 with `--act 8`; the published file's scales and post norms, computed from its logits, are the converter's within 1.5e-6 in 13 of its 64 layers; 5,142 texts give the same ids |
+| a tiny random DeepSeek V4.1 with the keys of config.json (`tools/ds41_layout.py`) | `deepseek41` | F32 | logits within 1.3e-9 (range 1.3) of llama.cpp's layout, also with `--kv f64`, 2.3e-7 with `--act 8`; of the published file, 84 tensors of three layers match the BF16 file's, Engram's gates and six rows of its table exactly; its header loads, 5,142 texts give the same ids |
 | tiny random (Muse Glimmer's smallest published file is 11 GB; `tools/tiny_gguf.py muse-glimmer`: 4 dense layers of 64, window 8 and rotation on three of four, output gate, logit scale 0.5 and cap 15, Qwen2.5's tokenizer) | `muse-glimmer` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window) |
 | tiny random (SenseNova U1's published files carry its image weights too, 12 GB and more; `tools/tiny_gguf.py sensenova_u1`: 4 dense layers of 64, Qwen2.5's tokenizer) | `sensenova_u1` | F32 | all match; 32 tokens equal llama.cpp's on both prompts |
 | tiny random (Beam 1.0 is 501B; `tools/tiny_gguf.py beam`: 4 layers of 64, one dense then 8 experts, window 8 and rotation on three of four, temperature length 4, Qwen2.5's tokenizer) | `beam` | F32 | all match; 32 tokens equal llama.cpp's on both prompts (past the window) |
