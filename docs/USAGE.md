@@ -2687,9 +2687,7 @@ by role. A segment that fails on the device runs on the CPU.
 - `AIL_DEMUCS_GPU` takes words, to compare: `plain` (the kernels without SIMD groups), `half`
   (the products' keys rounded to halves in the tile), `pf` (a step's loads ahead of the
   step before's products), `ftr1` (attention's rows a SIMD group: 8, not 16), `fbk16`, `fbk64`
-  (its positions a block, not 32; `fbk64` is too big for an M2), `dense` (the transformer's linear
-  layers on AIL's `std.gpu.dense` products: on an M2 2% quicker, inside the spread of runs, and at
-  most one 16-bit step from the default's stems). On an M2 (four rounds, 180 s) `pf ftr1`,
+  (its positions a block, not 32; `fbk64` is too big for an M2). On an M2 (four rounds, 180 s) `pf ftr1`,
   the default until 2026-12-22, takes a median of 10.7 s, the default now 9.8 s, `fbk16 ftr1` 9.7 s.
 - The activations share as few device buffers as their lifetimes allow: 265 MB a segment in place of
   658 MB, the same output bytes (on an M2 the peak memory footprint falls from 1.93 to 1.53 GB).
@@ -2724,7 +2722,7 @@ time and then across the bands (8 heads of 16, rotary positions, gated output, G
 feed-forward), a final norm, and a mask per band that multiplies the input spectrum.
 
 ```sh
-./run.sh dereverb MODEL.onnx voice.wav dry.wav [--gpu]
+./run.sh dereverb MODEL.onnx voice.wav dry.wav
 ```
 
 The audio is processed as the engine does (`neural_dereverb`): each channel padded by 4.35 s
@@ -2744,14 +2742,6 @@ Speed on 4 x86-64 cores (AVX-512, a shared cloud machine, 2026-12-22), a 6 s voi
 4 pieces, whole runs, four pairs one after the other: 17.3-19.5 s and 0.6 GB, against
 21.8-30.7 s and 2.2 GB for the engine on onnxruntime. Most of what is left is the dense
 product kernel, which works in 256-bit registers.
-
-`--gpu` (`src/media/dereverb_gpu.ail`) runs the network on the GPU, from each band's columns of
-the spectrum to each band's mask; the STFT, the mask and the inverse STFT stay on the CPU, and
-without a GPU that takes the kernels (or when it fails) the CPU path runs, with a line on standard
-error. On Metal the products are `std.gpu.dense` on the file's half-precision weights; elsewhere,
-or with `AIL_AUDIO_GPU=plain`, they are `std.gpu.conv`'s plain product in single precision. The sums
-are in the GPU's order: on Mesa's lavapipe (a CPU Vulkan driver) a 6 s voice comes out at 110 dB
-SNR against the CPU path. Its speed on Metal is not measured yet.
 
 
 ## Voice conversion (`seedvc`)
@@ -3098,7 +3088,7 @@ from its PyTorch file by `pt2st` (below; no Python); the tokenizer is the folder
 
 ```sh
 ./run.sh pt2st MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once
-./run.sh clap MODEL_DIR song.wav [--prompts prompts.json] [--gpu]
+./run.sh clap MODEL_DIR song.wav [--prompts prompts.json]
 ```
 
 It prints the engine's JSON line: up to three 10 s clips (at 20, 45 and 70 % of a song longer
@@ -3123,13 +3113,6 @@ Speed on 4 x86-64 cores (AVX-512), three clips: the whole run 2.3-2.5 s, PyTorch
 (1.3 s limited to AVX2); the audio side 1.2 s, PyTorch 0.49-0.64 s (0.62-0.76 s with AVX2),
 where the gap is the thin products of the first stages (128 and 256 inputs a token). Peak
 memory 0.97 GB, PyTorch 1.25 GB.
-
-`--gpu` (`src/media/clap_gpu.ail`) runs both encoders on the GPU; the features, the embeddings and
-the two projection heads stay on the CPU, and it falls back to the CPU path as `dereverb --gpu` does.
-Metal takes the products in half precision (`std.gpu.dense`), elsewhere and with `AIL_AUDIO_GPU=plain`
-in single. On lavapipe (single precision) every score is within 7e-7 of the CPU path's and the JSON
-is the same on two test songs. Its speed on Metal, and its scores there in half precision, are not
-measured yet.
 ## Word alignment (`fa-serve`)
 
 `fa-serve` is the music engine's fine word aligner (`engine/fa.py`; `src/media/w2v.ail`,
@@ -3383,9 +3366,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | name | meaning |
 |---|---|
 | `ace-synth-gpu` | `ace-synth --device MTL0` runs the whole step and the decoder on the GPU and gives its buffers back (#498: a 30 s and a 180 s Draft both peaked at 1.7 GB on an M2). Earlier builds take `--device MTL0` too, but a 30 s Draft peaked at 12 GB |
-| `clap-gpu` | `clap --gpu` |
 | `demucs-gpu` | `demucs --gpu` |
-| `dereverb-gpu` | `dereverb --gpu` |
 | `esrgan-gpu` | `esrgan --gpu` |
 | `esrgan-stored` | `esrgan --stored` |
 | `fa-serve-gpu` | `fa-serve --gpu` |
