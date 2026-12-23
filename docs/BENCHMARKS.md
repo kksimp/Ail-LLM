@@ -31,14 +31,14 @@ GPU, reading the prompt:
 
 | model | file | ail-llm | other engine |
 |---|---|---|---|
-| 1.5B | MLX 4-bit | 409 to 489 | **mlx-lm 621** |
+| 1.5B | MLX 4-bit | **737 to 738** | mlx-lm 679 to 695 |
 | 1.5B | Q4_K_M GGUF | 316 to 460 | **llama.cpp 701** |
 | 7B | MLX 4-bit | 77 to 82 | **mlx-lm 88 to 90** |
 | 7B | Q4_K_M GGUF | 82 to 85 | llama.cpp 52 to 117 |
 
 ail-llm generates faster on three of the four files and level with llama.cpp on the 7B
-GGUF file. The other engines read prompts faster on the 1.5B files and the 7B MLX file; on
-the 7B GGUF file the two ranges overlap.
+GGUF file. It reads prompts faster than mlx-lm on the 1.5B MLX file; the other engines are ahead on the 1.5B GGUF file
+and the 7B MLX file, and on the 7B GGUF file the two ranges overlap.
 
 ## 1.5B model
 
@@ -49,10 +49,12 @@ Qwen2.5-Coder-1.5B-Instruct. ail-llm's GPU rows use `--gpu-token stdh`.
 | GPU | ail-llm | mlx-lm |
 |---|---|---|
 | decode | **96.0 to 96.8** | 83.0 |
-| prompt, 74 tokens | 409 to 413 | **621** (161 tokens) |
-| prompt, 696 tokens | 488 to 489 | not measured |
+| prompt, about 800 tokens | **737 to 738** | 679 to 695 |
+| prompt, about 4,000 tokens | **691 to 693** | 660 to 664 |
+| decode after about 4,000 tokens | 68.3 | 68.5 to 68.6 |
 | peak resident memory | 1.9 GB | **1.2 GB** |
 
+The rows with longer prompts are from 2026-12-10 (two runs each, mlx-lm 0.32.2), the others from early December.
 ail-llm loads this file in 1.5 s, and its peak footprint (the memory the process owns) is
 1,154 to 1,163 MB.
 
@@ -209,8 +211,8 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
 
 ## Where it is behind
 
-- **Prompts on the GPU.** ail-llm reads a 1.5B prompt at 409 to 489 tok/s on the MLX file
-  and 316 to 460 on the GGUF file, where mlx-lm reads 621 and llama.cpp 701. Short prompts
+- **GGUF prompts on the GPU.** ail-llm reads a 1.5B prompt at 316 to 460 tok/s on the Q4_K_M file, where llama.cpp
+  reads 701: these formats don't use the faster product of the MLX files yet. Short prompts
   are slowest, since a short checked pass still costs about 33 ms
   ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
 - **Starting a 7B model.** 26 to 28 s on the GGUF file and 42 to 47 s to load the aligned MLX file,

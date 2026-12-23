@@ -293,6 +293,12 @@ exact and 32.1 ms with `--act 8`. The run before it ("chain 42", AIL 48ec4a51) h
 19.6 and 27.7 tok/s, prompts 23.0, 32.4, 27.5 and 38.4. Exact prompts are still under the
 seed 29b run (27.4 and 33.6 tok/s), reported on kksimp/ail issue 1698.
 
+GPU, longer prompts, 2026-12-10 (AIL ca3ce57e3, ail-llm da93911, `--gpu-token stdh --gpu-ctx 8192`, load 2.2 to 2.7): about
+800 tokens 737.3 and 738.0 tok/s, decode 90.8 and 90.8, footprint 1,433 MB; about 4,000 tokens 692.6 and 692.8, decode
+68.3 and 68.3. The day's earlier build 7ef290342 in one window with mlx-lm 0.32.2: 736.7 and 738.0 against 678.9 and 695.3
+at 800 tokens, 666.9 and 691.1 against 660.3 and 664.2 at 4,000, where mlx-lm's decode was 68.6 and 68.5 over 21 tokens;
+657.6 and 657.5 at 6,000 (mlx-lm not run).
+
 ## Mac (M2, 8 GB), Q4_K_M file
 
 The public 1.5B coder model as a Q4_K_M GGUF file (no GGUF of the trained model exists).
