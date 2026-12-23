@@ -35,7 +35,7 @@ by memory; `AIL_LLM_WIDEN=iq3s` widens at any count), and with
 Q6_K scale is an exact half (experts within `AIL_LLM_WIDEN_MAX`), at 4 to 6 times the memory. An IQ3_S matrix that widens
 for the CPU becomes Q4_K super-blocks (144 bytes for 256 weights, not Q6_K's 210): its weights are a scale times the odd
 numbers -15 to 15, so nibbles with a minimum of 7.5 times the scale, which AIL's `rows_q4_k_odd` takes exactly
-(`QLin.q4o`; the same bits as Q6_K's products; `AIL_LLM_IQ3S=q6_k` keeps Q6_K). IQ4_XS
+(`QLin.q4o`; the same bits as Q6_K's products; `AIL_LLM_IQ3S=q6_k` keeps Q6_K, and so does a run with a `--gpu-` option). IQ4_XS
 matrices run in place on AIL's `rows_iq4_xs` (`qmoe_rows`). With `AIL_LLM_IQ2=copy` they and their
 experts keep a Q8_0 copy instead (`src/llm/iqq8.ail`): each weight's `q`, the IQ4_NL value of
 its nibble, as Q8_0 blocks (about 1.06 bytes a weight beside the file) and `d * (ls - 32)` the
