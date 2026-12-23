@@ -1113,12 +1113,15 @@ fn widen_gguf(d bytes, g0 Gguf, path str, wide_iq bool)(bytes, Gguf, bool)
     wide := if dir == "" then wide_set(d, g, widen_max(), wide_iq) else wide_set(d, g, -1, wide_iq)
     if not widen_pays(g, wide)
         return (d, g, path != "")
+    if g.d_map and path != "" and (env.get("AIL_LLM_WIDEN_MEM") else "") == "" and widen_beside()
+        if b := widen_onto(dir, path, d, g, wide)
+            return (b.d, b.g, true)
     out, total := wide_layout(g, wide)
     if dir != "" and path != ""
-        if w := widen_to_file(dir, path, d, g, wide, out, total)
+        if w := widen_to_file(dir, path, d, g, wide, out, total, false)
             return (w, out, true)
     if dir == "" and path != "" and (env.get("AIL_LLM_WIDEN_MEM") else "") == ""
-        if w := widen_to_temp(path, d, g, wide, out, total)
+        if w := widen_to_temp(path, d, g, wide, out, total, false)
             return (w, out, true)
     # No room for the file (or none asked for): in memory, where fewer experts may fit.
     if total > widen_mem_max()
@@ -1128,6 +1131,64 @@ fn widen_gguf(d bytes, g0 Gguf, path str, wide_iq bool)(bytes, Gguf, bool)
         o, n := wide_layout(g, less)
         return (widen_mem(d, g, less, o, n), o, false)
     (widen_mem(d, g, wide, out, total), out, false)
+
+## Whether a file of the widened tensors alone is mapped behind the model
+## (`widen_onto`): not on Windows, where `fs.map_all` copies the files, nor
+## with `AIL_LLM_WIDEN_WHOLE=1`.
+fn widen_beside() bool
+    (env.get("AIL_LLM_WIDEN_WHOLE") else "") != "1" and (env.get("OS") else "") != "Windows_NT"
+
+struct Beside
+    d bytes
+    g Gguf
+
+## The model at `path` (`d`, `g`) with a file of the tensors `wide`, widened,
+## mapped behind its own files as one view: only those are written, and the
+## other tensors stay where they are. The file goes to `dir`, or with "" to
+## the temporary directory.
+fn widen_onto(dir str, path str, d bytes, g Gguf, wide Set[str]) Beside?
+    mut some := g
+    some.names = g.names.filter(|n| wide.contains(n))
+    part, total := wide_layout_at(some, wide, 0)
+    w := (if dir != "" then widen_to_file(
+        dir,
+        path,
+        d,
+        some,
+        wide,
+        part,
+        total,
+        true,
+    ) else widen_to_temp(
+        path,
+        d,
+        some,
+        wide,
+        part,
+        total,
+        true,
+    )) else return none
+    # The model's pages in the view that only the load reads go.
+    fs.drop(d, 0, d.len())
+    mut out := g
+    for n in some.names
+        mut t := part.tensors[n]
+        t.off += next_part(d.len())
+        out.tensors[n] = t
+    Beside(d: w, g: out)
+
+## The widened file `f` of `total` bytes, mapped: alone, or behind the files
+## of the model at `path`, `size` bytes, where `beside`.
+fn wide_map(f str, total int, path str, size int, beside bool) bytes?
+    if not beside
+        v := fs.map(f) else return none
+        return if v.len() == total then v else none
+    mut files := split_parts(path)
+    if files.is_empty()
+        files.push(path)
+    files.push(f)
+    v := fs.map_all(files) else return none
+    if v.len() == next_part(size) + total then v else none
 
 ## The widened file of `wide_layout`'s `out` and `total` in memory, `WIDEN_BATCH` tensors at a time.
 fn widen_mem(d bytes, g Gguf, wide Set[str], out Gguf, total int) bytes
@@ -1246,9 +1307,16 @@ fn widen_unit(dtype str) int
 ## the widened file: file order, each at a multiple of 32 after the header.
 ## Also the widened file's size.
 fn wide_layout(g Gguf, wide Set[str])(Gguf, int)
+    mut at := g.tensors[g.names[0]].off
+    for n in g.names
+        at = at.min(g.tensors[n].off)
+    wide_layout_at(g, wide, at)
+
+## `wide_layout` with the first tensor at `start`.
+fn wide_layout_at(g Gguf, wide Set[str], start int)(Gguf, int)
     order := g.names.sorted(by: |n| g.tensors[n].off)
     mut out := g
-    mut at := g.tensors[order[0]].off
+    mut at := start
     for n in order
         t := g.tensors[n]
         while at % 32 != 0
@@ -1329,15 +1397,15 @@ fn wide_nbytes(t TensorInfo) int
 ## of tensors at a time (`push_batch`, each appended to a `.part` file that is
 ## renamed when whole), or the one a load made before, named by the source
 ## file's name, size and time and the widened size. `none` (memory then) when
-## the directory cannot take it.
-fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, total int) bytes?
+## the directory cannot take it. `beside`: the tensors of `g` alone, mapped
+## behind the model's own files (`widen_onto`).
+fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, total int, beside bool) bytes?
     first := first_file(path)
     m := fs.metadata(first) else return none
     base := first.replace("\\", "/").split("/").last() else first
-    f := "{dir}/{base}.w{total}-{m.size}-{m.modified_ms}.wide"
+    f := "{dir}/{base}.{(if beside then "b" else "w")}{total}-{m.size}-{m.modified_ms}.wide"
     if fs.exists(f)
-        v := fs.map(f) else return none
-        if v.len() == total
+        if v := wide_map(f, total, path, d.len(), beside)
             return v
     if not fs.exists(dir)
         fs.make_dir(dir) else return none
@@ -1352,8 +1420,7 @@ fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, to
         fs.remove(part) else return none
         return none
     fs.rename(part, f) else return none
-    v := fs.map(f) else return none
-    if v.len() == total then v else none
+    wide_map(f, total, path, d.len(), beside)
 
 ## Whether the disk of `dir` has `n` bytes free, as far as the system says.
 fn disk_has(dir str, n int) bool
@@ -1366,7 +1433,8 @@ WIDEN_DISK_SPARE := 1073741824
 ## The widened file written to `part` a batch at a time; whether all of it was.
 fn widen_write(part str, d bytes, g Gguf, wide Set[str], out Gguf, order List[str]) bool
     mut w := file.create(part) else return false
-    w.write_bytes(d[0..g.tensors[order[0]].off]) else return false
+    if out.tensors[order[0]].off > 0
+        w.write_bytes(d[0..g.tensors[order[0]].off]) else return false
     mut i := 0
     while i < order.len()
         e := widen_batch_end(g, order, i)
@@ -1390,9 +1458,9 @@ fn widen_write(part str, d bytes, g Gguf, wide Set[str], out Gguf, order List[st
 ## (`bytes.from_list`). Where a mapped file cannot be removed
 ## (Windows), it is removed by a later load (`widen_temp_sweep`).
 ## `AIL_LLM_WIDEN_MEM=1` widens in memory as before.
-fn widen_to_temp(path str, d bytes, g Gguf, wide Set[str], out Gguf, total int) bytes?
+fn widen_to_temp(path str, d bytes, g Gguf, wide Set[str], out Gguf, total int, beside bool) bytes?
     sub := "{fs.temp_dir()}/ail-llm-wide/{proc.pid()}"
-    w := widen_to_file(sub, path, d, g, wide, out, total) else return none
+    w := widen_to_file(sub, path, d, g, wide, out, total, beside) else return none
     for f in fs.list_dir(sub) else []
         fs.remove("{sub}/{f}") else continue
     fs.remove(sub) else return w
@@ -2787,6 +2855,33 @@ fn test_val(ty int, i int, f float) GVal
     assert(disk_has(fs.temp_dir(), 0))
     assert(not disk_has(fs.temp_dir(), 1 << 60))
     assert(disk_has("{fs.temp_dir()}/ail-llm-no-such-directory", 1 << 60))
+
+@needs(fs)
+@test fn widened_tensors_lie_behind_the_file() !
+    # A file of an F32 vector and a Q2_0 matrix: the vector stays in it, the matrix comes after it as Q4_0.
+    dir := "{fs.temp_dir()}/ail-llm-beside-test"
+    if not fs.exists(dir)
+        fs.make_dir(dir)?
+    path := "{dir}/m.gguf"
+    mut raw := [(i * 7 % 251).to_u8() for i in 0..64]
+    for i in 0..4 * 18
+        raw.push((if i % 18 == 1 then 0x38 else i * 37 % 256).to_u8())
+    raw.push(9.to_u8())
+    fs.write_bytes(path, bytes.from_list(raw))?
+    d := fs.map(path)?
+    mut ts := Map[str, TensorInfo]()
+    ts["v"] = TensorInfo(dtype: "F32", shape: [8], off: 32, nbytes: 32)
+    ts["w"] = TensorInfo(dtype: "Q2_0", shape: [2, 128], off: 64, nbytes: 72)
+    g := Gguf(version: 3, meta: Map[str, GVal](), tensors: ts, names: ["v", "w"])
+    want, wg := widen_some(d, g, {"w"})
+    b := widen_onto("", path, d, g, {"w"}) else unreachable("no room for the test's file")
+    fs.remove(path)?
+    fs.remove(dir)?
+    v := b.g.tensors["v"]
+    w := b.g.tensors["w"]
+    assert_eq((v.off, w.off, w.dtype, w.nbytes), (32, 65536, "Q4_0", 144))
+    assert_eq(b.d[32..64], d[32..64])
+    assert_eq(b.d[w.off..w.off + w.nbytes], want[wg.tensors["w"].off..wg.tensors["w"].off + 144])
 
 @test fn widening_in_parts_is_widening_whole()
     # 70,000 blocks of each: more than one part. The values against the plain reading of a block.
