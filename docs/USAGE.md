@@ -1133,9 +1133,12 @@ off) `w` and the fused region are the default (`AIL_LLM_TASKS=0`, `AIL_LLM_FUSE=
 them off), else 128-row tasks and no fused region. `AIL_LLM_FUSE_PARTS=1` packs down's
 input in the region's tasks (measured level). A CPU run on a machine
 whose cores are all alike keeps AIL's workers awake with its parallel loops
-(`task.hold`), with one run of rows a worker: BLOOM 560M and GPT-2 decode +5 to 9% from 4
-threads (5900X, Windows). `AIL_LLM_HOLD=0` turns it off, `AIL_LLM_HOLD=1` on where some
-cores are slower. `AIL_LLM_FEED=passes|blocks|N` and
+(`task.hold`), with one run of rows a worker: BLOOM 560M and GPT-2 decode +2 to 6% from 4
+threads, six larger models level (5900X, Windows). `AIL_LLM_HOLD=0` turns it off, `AIL_LLM_HOLD=1` on where some
+cores are slower. Gemma 4's token
+runs its MLP as one region too (`AIL_LLM_G4_STEP=0` keeps the separate stages), and in the
+8-bit mode its two small matrices a layer are read as bf16, the same numbers in half the
+bytes (`AIL_LLM_G4_BF16=0` keeps the file's f32). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
 tokens, in blocks, or passes for runs of up to N tokens). `AIL_LLM_REC_PASS=N` sets the
 long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
@@ -1222,11 +1225,16 @@ A model can be one GGUF file in place of a model directory, in every command:
 ```sh
 ./run.sh FILE.gguf "Write hello world in AIL" --chat
 ./run.sh serve FILE.gguf
+./run.sh join FIRST.gguf OUT.gguf  # one file from a model split into parts (NAME-00001-of-00005.gguf)
 ./run.sh gguf FILE.gguf            # print the metadata and the tensors by type
 ./run.sh align MODEL_DIR [OUT_DIR] # MLX directory: pad the weight file's header so the GPU can map it (below)
 tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
 CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```
+
+A model that comes in parts (llama.cpp's `gguf-split`) is one file first: `join` takes the path of the
+first part, finds the others beside it and writes OUT.gguf, which must not exist; a model command
+given a part says so. It needs room on the disk for a second copy, and the parts can go afterwards.
 
 The file is mapped, and its pages come in as the first prompt touches them. On Linux and Windows a file
 that is not in memory yet is also read from start to end, by a task beside the load and the prompt, up to
@@ -1400,6 +1408,14 @@ tg48 20.5. `tools/check.sh` all match; the tokens equal llama.cpp's.
 PTQ1_0 matrices (28 bytes for 128 weights, a scale each) are rewritten as Q4_0, value for value
 (`ptq1_as_q4_0`), 72 bytes for the 28.
 
+The 1- and 2-bit types Q1_0 (18 bytes for 128 weights) and Q2_0 (18 bytes for 64) become Q4_0 the
+same way (`bits_q4_0`), 72 bytes for the 18 and 36 for the 18. NVFP4 matrices (36 bytes for 64
+weights) become Q6_K, 210 bytes for the 144 of 256 weights, value for value, and F8_E4M3 ones
+F16 (`src/llm/smallfp.ail`). The `.scale` tensor beside either (one number, one an expert or one a
+row) is multiplied into each block's scale (or F8_E4M3's weights) as they are rewritten, rounded to
+half precision. A matrix whose scales half precision can't hold becomes F32 instead, which takes
+more memory at load.
+
 Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
 value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
 and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
@@ -1497,7 +1513,8 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
 - A prompt goes in long runs of up to 256 tokens (`steps_hidden_long`, src/llm/model.ail;
   `AIL_LLM_REC_PASS`; LFM2 too): the products of a run's 16-token passes go in one
   parallel loop, each task taking its rows through every pass while they are in cache
-  (`gmatvecs_k_runs`, src/llm/gq.ail; the same kernel calls, so the same numbers), and
+  (`gmatvecs_k_runs`, src/llm/gq.ail, and `krun`, src/llm/krun.ail, for MLX 4-bit files;
+  the same kernel calls, so the same numbers), and
   the scan of each state-space layer, each gated delta net and RWKV's wkv run a run at a
   time, a part of the heads a task over every token, with the state changed in place and
   only the states the cache can go back to kept (the run's last few, and its marks or
@@ -3213,6 +3230,7 @@ src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of th
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
+src/llm/krun.ail       long prompt runs of MLX 4-bit recurrent and hybrid models
 src/llm/kblock.ail     prompt blocks of the 8-bit mode on the pass kernels; `ail-llm prefill` stage timer
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
 src/llm/ahead.ail      work ahead while idle: continue the last answer, prefetch the accepted one
