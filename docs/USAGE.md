@@ -480,6 +480,27 @@ Same request and seeds (tempo, key and metre left to the planner): every run pla
 C# major. acestep.cpp's planner takes half the logical cores (2 here: 172.3 s for the 3-min song); these
 rows give it 4 (a one-line local patch of `backend_cpu_n_threads`).
 
+`--device` other than `CPU` (the engine passes `MTL0`) runs the planner on the GPU
+(`src/llm/gq3.ail`: std.gpu, Metal on macOS, CUDA or Vulkan elsewhere): the guided and the
+unguided stream in one pass a step, the GGUF blocks (Q8_0, Q6_K, Q4_K, F16, F32) read in place,
+phase 2's head over the end and code rows only. Its forms, each with a switch to the older one:
+
+| Part | Default | Switch |
+|---|---|---|
+| Q6_K rows | CUDA and Vulkan: two rows a 32-lane group, the quants read once for every token of the pass (`g3_q6b`; the fused and split rows below build on it); Metal: a row a SIMD group (faster there) | `AIL_LLM_G3_Q6=item\|b` |
+| q, k, v and gate, up, SwiGLU | one dispatch each group (Q6_K) | `AIL_LLM_G3_FUSE=0` |
+| o and down in steps | a row pair's columns over four SIMD groups, up to 4,096 rows | `AIL_LLM_G3_SPLIT=0` (`=N` rows) |
+| fused products' SIMD groups a row pair | 1 | `AIL_LLM_G3_SPQKV=2\|4`, `AIL_LLM_G3_SPGU=2\|4` |
+| prompt passes | tensor-core tiles (`gemm_c`) of 256 tokens where the device has them, else std.gpu.quant's tiled products of 64 | `AIL_LLM_G3_COOP=0\|nodown`, `AIL_LLM_G3_PT=N`, `AIL_LLM_G3_PREFILL=rows` |
+| attention | a threadgroup a query head, in steps with the norms and rotation in the same dispatch (`g3_attn_f`) | `AIL_LLM_G3_ATTN=head\|kv\|split`, `AIL_LLM_G3_FATTN=0` |
+| norms and rotation | SIMD sums, the rotation from a host table | `AIL_LLM_G3_SMALL=tree`, `AIL_LLM_G3_ROPE=trig` |
+| caches | f32 | `AIL_LLM_G3_KV=f16` (half precision, opt-in) |
+
+`AIL_LLM_G3_SKIP=g3_rms_s,..` leaves those kernels out of every run, to time what each costs (the
+logits are then wrong). `AIL_LLM_ACE_CHECK=N` prints the largest CPU/GPU logit difference over the
+first `N` prompt tokens and over steps of one and two streams; `AIL_LLM_ACE_BENCH=N` times a
+256-token prompt and `N` two-stream steps from positions 0 and 1000.
+
 **The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8]` runs
 acestep.cpp's `ace-synth` text side (`src/media/ace_front.ail`, ported from its MIT sources):
 its byte-level BPE with its own pre-tokenizer (`bpe.h`), the causal text encoder whose last
