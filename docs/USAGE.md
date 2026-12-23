@@ -427,8 +427,9 @@ The gated delta net's value heads stay in Hugging Face's order (value head `h` r
 not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
 prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 
-Qwen 3's (`qwen3`) and Granite's (`granite`) go the same way, and mixtures of experts: OLMoE's
-(`olmoe`), Qwen 3 MoE's (`qwen3_moe`) and Granite MoE's (`granitemoe`). Stacked (`switch_mlp`)
+Qwen 3's (`qwen3`), Granite's (`granite`) and Gemma 3's (`gemma3`, its vision tower not read,
+and `gemma3_text`) go the same way, and mixtures of experts: OLMoE's (`olmoe`), Qwen 3 MoE's
+(`qwen3_moe`), Qwen 3.5 MoE's (`qwen3_5_moe`) and Granite MoE's (`granitemoe`). Stacked (`switch_mlp`)
 or one tensor an expert, their 4-bit experts run as a GGUF mixture's do (`src/llm/moemlx.ail`;
 prompts in passes of 128 tokens or more, each expert once for its tokens). Qwen 2's, Llama's
 and Mistral's (`qwen2`, `llama`, `mistral`) have the plain decoder's layout and its own loader
@@ -3270,6 +3271,7 @@ src/llm/mlxg.ail       an MLX directory read as a GGUF file (Qwen 3.5): metadata
 src/llm/gmoe.ail       the mixtures' experts on the GPU (`--gpu-moe exact`): block kernels, folds, a pass's tokens batched
 src/llm/gq.ail         GGUF formats: Q4_0, Q8_0 and Q2_K to Q6_K rows read in place; one token or a block
 src/llm/quant.ail      bf16 table, 4- and 8-bit quantized matrix-vector and matrix kernels
+src/llm/mlx_gemma.ail  Gemma 3's configuration from an MLX directory
 src/llm/wide8.ail      8-bit MLX matrices read as 4-bit ones of twice the columns
 src/llm/model.ail      config, loading, the decoder and its KV cache
 src/llm/ssm.ail        state-space layers (Mamba, Mamba 2 and the hybrids): convolution, selective scan, the recurrent state in the cache
