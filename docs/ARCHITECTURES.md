@@ -42,7 +42,7 @@ of the machine's memory up to 8 GiB for widened experts). Ternary TQ2_0 and TQ1_
 same limit become Q2_K (scales 1, `d` and `dmin` the block's scale: exact) and run on its kernels (in place on `rows_tq2_0` otherwise). Mixtures of experts (`src/llm/moe.ail`) follow
 llama.cpp's `build_moe_ffn`: softmax, sigmoid or gpt-oss gating, selection bias, group-limited
 routing, shared experts, ReLU experts (SmallThinker), weights before the experts (Llama 4) and
-GroveMoE's chunk experts. On the CPU a pass's tokens are grouped by expert, each picked expert
+GroveMoE's chunk experts (on the experts' input, as llama.cpp since December 2026). On the CPU a pass's tokens are grouped by expert, each picked expert
 running once for its tokens, and a prompt of a mixture goes in passes of up to 128 tokens (below,
 [USAGE.md](USAGE.md#mixtures-of-experts-on-the-cpu)); DeepSeek 2's latent attention (`src/llm/mla.ail`) runs files with
 `attn_kv_b` and the absorbed form with `attn_k_b` and `attn_v_b`. LFM2's short convolutions (`src/llm/lfm.ail`) and Qwen3-Next's gated
@@ -75,7 +75,8 @@ experts weigh by the sigmoid with selection bias, normalized. RWKV6Qwen2 (`rwkv6
 `src/llm/rwkv.ail`) is RWKV 6's time mix in a Qwen 2 model: ggml's `gated_linear_attn` in place
 of the wkv (keys times `1 - w`, scale `head_size^-0.5`, no group norm), a sigmoid gate, grouped
 key and value heads, RMSNorm and the SwiGLU MLP.
-LFM3 (`lfm3`) is LFM2 with sandwich norms on every layer (`post_attention_norm` after the
+An LFM2 file with
+`attention.sliding_window` windows every attention layer. LFM3 (`lfm3`) is LFM2 with sandwich norms on every layer (`post_attention_norm` after the
 short convolutions too), a window on the layers its `sliding_window_pattern` array marks and a
 sigmoid output gate of one value a head (`attn_gate` with a row a head, `src/llm/att_gate.ail`);
 Spark-X 2.5 (`spark2_5`) is a decoder with the same per-head gate, a window array and the exact GELU (erf), as in llama.cpp since Dec 2026 (`ACT_GELU_ERF`).

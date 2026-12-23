@@ -432,6 +432,24 @@ With the decoder on the GPU and the faster attention (#580, timed at 793e9074, s
 openai-whisper in that session: loading 8.03 and 8.15 s, transcribing 5.33 and 5.86 s; in a process that had already
 transcribed, 2.34 and 2.85 s. All of ail-llm's words and word times are its CPU path's.
 
+## Windows CPU (Ryzen 9 5900X, December 2026)
+
+Kaleb's desktop PC, native Windows, PC quiet, `--act 8 --no-lookup`, Q4_K_M files, medians of 5 runs taken in turn with
+llama.cpp's CPU build. Tok/s. Speed only: the outputs were not compared in these runs.
+
+| what | threads | ail-llm | llama.cpp | ail-llm commit |
+|---|---|---|---|---|
+| Qwen2.5 1.5B, prompt of 123 | 8, 12 | 480, 618 | 414, 552 | 5376d33, 2026-12-20, llama.cpp b12973 |
+| Qwen2.5 1.5B, prompt of 548 | 8, 12 | 492, 663 | 415, 542 | the same |
+| Gemma 4 E2B, prompt of ~450 | 1, 8, 12 | 158.9, 860.7, 1063.3 | 118.5, 780.9, 996.0 | d80a1b9b, the branch of #602, 2026-12-22 |
+| the same before #602 | 1, 8, 12 | 144.6, 701.2, 828.4 | as above | 92b9dd05, same session |
+| BLOOM 560M, prompt of ~430 | 8, 12 | 1388.0, 1739.1 | 1498.4, 1891.0 | 92b9dd05, 2026-12-22 |
+| GPT-2, prompt of ~430 | 8, 12 | 3972.2, 5107.1 | 4840.1, 6268.6 | the same |
+| BLOOM 560M, 200 tokens generated | 1, 4, 8, 12 | 33.3, 72.1, 75.3, 73.8 | 29.1, 67.9, 78.3, 84.5 | 891f32ee, 2026-12-22 |
+| GPT-2, 200 tokens generated | 1, 4, 8, 12 | 155.8, 337.8, 344.8, 328.4 | 111.8, 276.0, 394.8, 429.7 | the same |
+
+For Gemma 4 llama.cpp's faster of two settings (with and without `--repack 0`) is shown.
+
 ## Cloud box (4-core x86, noisy by about 10%)
 
 | | reference | current | change |
