@@ -1,0 +1,205 @@
+# The headers of VTQ and FITQ files (vtq.ail). Their writer names some
+# models' settings and the NVFP4 matrices' scales otherwise than llama.cpp's
+# converter does, leaves the kind of tokenizer out, and keeps Hugging Face's order of the heads' rows.
+# `vtq_alias` turns such a header into llama.cpp's.
+
+## The pre-tokenizer of an architecture whose files here name none.
+VTQ_PRES := [("qwen3", "qwen2"), ("muse-glimmer", "llama4"), ("llama", "llama-bpe")]
+
+fn vtq_alias(d bytes, mut g Gguf) ! Fail
+    vtq_scales(mut g)
+    arch := m5_text(g, "general.architecture")
+    glim := arch == "muse_glimmer"
+    if glim
+        vtq_glimmer(d, mut g)?
+    elif arch == "gemma4" and g.meta.contains("gemma4.rope.proportion")
+        vtq_gemma4(d, mut g)?
+    elif arch == "llama" and (if v := g.meta.get("llama.rope.is_neox") then v.i else 0) != 0
+        vtq_llama(mut g)?
+    if m5_text(g, "tokenizer.ggml.model") != "gpt2" or g.meta.contains("tokenizer.ggml.pre")
+        return
+    # Other writers' files without the name keep llama.cpp's default.
+    if not glim and not g.names.any(|n| VTQ_TYPES.contains(g.tensors[n].dtype))
+        return
+    for a, pre in VTQ_PRES
+        if a == m5_text(g, "general.architecture")
+            set_str(mut g, "tokenizer.ggml.pre", pre)
+
+## The scale of an NVFP4 matrix, `X.weight.scale2`, under llama.cpp's name
+## `X.scale`.
+fn vtq_scales(mut g Gguf)
+    tail := ".weight.scale2"
+    for i in 0..g.names.len()
+        n := g.names[i]
+        if not n.ends_with(tail)
+            continue
+        m := "{n.slice(0, n.len() - tail.len())}.scale"
+        g.names[i] = m
+        g.tensors[m] = g.tensors[n]
+        g.tensors.remove(n)
+
+## A vector that the file does not have. It is not among the names, whose
+## bytes a widened copy of the file takes over (`wide_layout`).
+fn vtq_vec(mut g Gguf, name str, v List[float])
+    g.vecs[name] = v
+    g.tensors[name] = TensorInfo(dtype: "F32", shape: [v.len()], off: -1, nbytes: 4 * v.len())
+
+## A window for each layer, 0 where it sees everything, as llama.cpp's list of
+## the layers with one.
+fn vtq_window(d bytes, mut g Gguf, arch str) List[int] ! Fail
+    key := "{arch}.attention.sliding_window_pattern"
+    v := g.meta.get(key) else return Fail(msg: "the file has no {key}")
+    on := [if w > 0 then 1 else 0 for w in gguf_ints(d, v)?]
+    set_ints(mut g, key, on)
+    on
+
+fn vtq_glimmer(d bytes, mut g Gguf) ! Fail
+    a := "muse-glimmer"
+    mut meta := Map[str, GVal]()
+    for k, v in g.meta
+        if k == "muse_glimmer.output_multiplier"
+            meta["{a}.logit_scale"] = v
+        elif k.starts_with("muse_glimmer.")
+            meta["{a}.{k.slice("muse_glimmer.".len())}"] = v
+        else
+            meta[k] = v
+    g.meta = meta
+    set_str(mut g, "general.architecture", a)
+    g.hf_heads = true
+    on := vtq_window(d, mut g, a)?
+    v := g.meta.get("{a}.rope.freq_base") else return Fail(msg: "the file has no muse_glimmer.rope.freq_base")
+    bases := gguf_floats(d, v)?
+    base := bases.fold(0.0, |x, y| x.max(y))
+    # Only the layers with a window rotate.
+    for i in 0..on.len()
+        if i >= bases.len() or bases[i] != (if on[i] == 1 then base else 0.0)
+            return Fail(msg: "muse_glimmer.rope.freq_base: layer {i} does not rotate as its window says")
+    set_float(mut g, "{a}.rope.freq_base", base)
+
+## Llama's rows in Hugging Face's order, and Llama 3.1's scaling as settings
+## instead of llama.cpp's table of the frequencies' divisors.
+fn vtq_llama(mut g Gguf) ! Fail
+    g.hf_heads = true
+    kind := m5_text(g, "llama.rope.scaling.type")
+    if kind == "" or kind == "none" or g.tensors.contains("rope_freqs.weight")
+        return
+    if kind != "llama3"
+        return Fail(msg: "llama.rope.scaling.type {kind} is not supported yet with llama.rope.is_neox")
+    get := |k str, v float| meta_float(g, "llama.rope.scaling.{k}", v)
+    factor := get("factor", 8.0)
+    low := get("low_freq_factor", 1.0)
+    high := get("high_freq_factor", 4.0)
+    old := (if v := g.meta.get("llama.rope.scaling.original_context_length") then v.i else 8192).to_float()
+    base := meta_float(g, "llama.rope.freq_base", 10000.0)
+    hd := meta_int(g, "llama.attention.key_length")?
+    mut by := List[float]()
+    for i in 0..hd / 2
+        f := 1.0 / base.pow(2.0 * i.to_float() / hd.to_float())
+        by.push(f / llama3_freq(f, factor, low, high, old))
+    vtq_vec(mut g, "rope_freqs.weight", by)
+    for k in ["type", "factor", "low_freq_factor", "high_freq_factor", "original_context_length"]
+        g.meta.remove("llama.rope.scaling.{k}")
+
+fn vtq_gemma4(d bytes, mut g Gguf) ! Fail
+    a := "gemma4"
+    on := vtq_window(d, mut g, a)?
+    # The heads' widths from the query norms; keys and values by layer.
+    mut swa := 0
+    mut full := 0
+    mut kv := List[int]()
+    for i in 0..on.len()
+        hd := need(g.tensors, "blk.{i}.attn_q_norm.weight")?.shape[0]
+        if on[i] == 1
+            swa = hd
+        else
+            full = hd
+        kv.push(need(g.tensors, "blk.{i}.attn_k.weight")?.shape[0] / hd)
+    if swa == 0 or full == 0
+        return Fail(msg: "gemma4: a file without both kinds of layers is not supported yet")
+    set_ints(mut g, "{a}.attention.head_count_kv", kv)
+    for k, v in [("key_length", full), ("value_length", full), ("key_length_swa", swa), ("value_length_swa", swa)]
+        set_int(mut g, "{a}.attention.{k}", v)
+    set_int(mut g, "{a}.rope.dimension_count", full)
+    set_int(mut g, "{a}.rope.dimension_count_swa", swa)
+    # The full layers turn this share of a whole head's frequencies.
+    turned := (full.to_float() * meta_float(g, "{a}.rope.proportion", 1.0)).to_int() / 2
+    vtq_vec(mut g, "rope_freqs.weight", [if i < turned then 1.0 else 1.0e30 for i in 0..full / 2])
+    # Gemma 4's words are merges, not SentencePiece's scores.
+    if m5_text(g, "tokenizer.ggml.model") == "llama" and not g.meta.contains("tokenizer.ggml.scores")
+        set_str(mut g, "tokenizer.ggml.model", "gemma4")
+
+# ---- Tests ----
+
+## An array of `v` as `ety` (5 = i32, 6 = f32) appended to `b`.
+fn vtq_test_array(mut b List[u8], ety int, v List[float]) GVal
+    at := b.len()
+    for x in v
+        if ety == 6
+            b.push_f32_le(x)
+        else
+            b.push_u32_le(x.to_int())
+    GVal(ty: GGUF_ARR, i: 0, f: 0.0, s: "", ety: ety, n: v.len(), off: at)
+
+fn vtq_test_file(arch str, tensors List[(str, List[int])]) Gguf
+    mut ts := Map[str, TensorInfo]()
+    for n, shape in tensors
+        ts[n] = TensorInfo(dtype: "VTQ4", shape: shape, off: 0, nbytes: 0)
+    mut g := Gguf(version: 3, meta: Map[str, GVal](), tensors: ts, names: [t.0 for t in tensors])
+    set_str(mut g, "general.architecture", arch)
+    set_str(mut g, "tokenizer.ggml.model", "gpt2")
+    g
+
+@test fn vtq_headers_of_muse_glimmer() !
+    mut b := List[u8]()
+    mut g := vtq_test_file("muse_glimmer", [("blk.0.attn_q.weight", [4096, 6656])])
+    g.meta["muse_glimmer.attention.sliding_window_pattern"] = vtq_test_array(mut b, 5, [2048.0, 0.0])
+    g.meta["muse_glimmer.rope.freq_base"] = vtq_test_array(mut b, 6, [500000.0, 0.0])
+    set_float(mut g, "muse_glimmer.output_multiplier", 0.25)
+    d := bytes.from_list(b)
+    vtq_alias(d, mut g)?
+    a := "muse-glimmer"
+    assert_eq(m5_text(g, "general.architecture"), a)
+    assert_eq(m5_text(g, "tokenizer.ggml.pre"), "llama4")
+    assert_eq(gguf_ints(d, g.meta["{a}.attention.sliding_window_pattern"])?, [1, 0])
+    assert_eq(g.meta["{a}.rope.freq_base"].f, 500000.0)
+    assert_eq(g.meta["{a}.logit_scale"].f, 0.25)
+    assert(g.hf_heads)
+
+@test fn vtq_headers_of_gemma4() !
+    mut b := List[u8]()
+    mut g := vtq_test_file("gemma4", [
+        ("blk.0.attn_q_norm.weight", [256]),
+        ("blk.0.attn_k.weight", [2048, 3840]),
+        ("blk.1.attn_q_norm.weight", [512]),
+        ("blk.1.attn_k.weight", [512, 3840]),
+    ])
+    set_str(mut g, "tokenizer.ggml.model", "llama")
+    set_float(mut g, "gemma4.rope.proportion", 0.25)
+    g.meta["gemma4.attention.sliding_window_pattern"] = vtq_test_array(mut b, 5, [1024.0, 0.0])
+    d := bytes.from_list(b)
+    vtq_alias(d, mut g)?
+    assert_eq(gguf_ints(d, g.meta["gemma4.attention.head_count_kv"])?, [8, 1])
+    assert_eq([g.meta["gemma4.attention.key_length"].i, g.meta["gemma4.attention.key_length_swa"].i], [512, 256])
+    assert_eq(g.vecs["rope_freqs.weight"][63..65], [1.0, 1.0e30])
+    assert_eq(m5_text(g, "tokenizer.ggml.model"), "gemma4")
+
+@test fn vtq_headers_of_llama() !
+    mut g := vtq_test_file("llama", [("blk.0.attn_q.weight", [2048, 2048])])
+    set_int(mut g, "llama.rope.is_neox", 1)
+    set_int(mut g, "llama.attention.key_length", 64)
+    set_float(mut g, "llama.rope.freq_base", 500000.0)
+    set_str(mut g, "llama.rope.scaling.type", "llama3")
+    set_float(mut g, "llama.rope.scaling.factor", 32.0)
+    vtq_alias(b"", mut g)?
+    assert(g.hf_heads)
+    f := g.vecs["rope_freqs.weight"]
+    assert_eq(f.len(), 32)
+    assert((f[0] - 1.0).abs() < 1e-9 and (f[31] - 32.0).abs() < 1e-9)
+    assert(not g.meta.contains("llama.rope.scaling.type"))
+    assert_eq(m5_text(g, "tokenizer.ggml.pre"), "llama-bpe")
+
+@test fn vtq_scales_of_nvfp4() !
+    mut g := vtq_test_file("gemma4", [("blk.0.attn_q.weight", [8, 256]), ("blk.0.attn_q.weight.scale2", [1])])
+    vtq_alias(b"", mut g)?
+    assert_eq(g.names, ["blk.0.attn_q.weight", "blk.0.attn_q.scale"])
+    assert(g.tensors.contains("blk.0.attn_q.scale"))
