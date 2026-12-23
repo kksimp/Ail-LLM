@@ -1,0 +1,115 @@
+# Probe, not for main: how fast this machine can read the weights one token needs.
+use std.fs
+use std.env
+use std.task
+use std.time
+use std.io
+
+## A run of rows a token reads: `n` bytes at `off`, rows of `rb`.
+struct BwSeg
+    off int
+    n int
+    rb int
+
+## One 8-byte number of each 64-byte line of `d[a..b]`.
+fn bw_lines(d bytes, a int, b int) int
+    mut s := 0
+    mut i := a
+    while i < b
+        s = s.bit_xor(d.i64_le(i))
+        i += 64
+    s
+
+## The same lines, four rows of `rb` bytes side by side as the kernels read them, in bands of rows.
+fn bw_four(d bytes, a int, b int, rb int) int
+    mut s := 0
+    mut r := a
+    while r + 4 * rb <= b
+        mut i := r
+        while i < r + rb
+            s = s.bit_xor(d.i64_le(i)).bit_xor(d.i64_le(i + rb)).bit_xor(d.i64_le(i + 2 * rb)).bit_xor(d.i64_le(i + 3 * rb))
+            i += 64
+        r += 4 * rb
+    s.bit_xor(bw_lines(d, r, b))
+
+## The part of the token's bytes from `lo` to `hi` (counted through `segs` end to end).
+fn bw_span(d bytes, segs List[BwSeg], lo int, hi int) int
+    mut s := 0
+    mut at := 0
+    for g in segs
+        a := lo.max(at)
+        b := hi.min(at + g.n)
+        if a < b
+            s = s.bit_xor(bw_lines(d, g.off + a - at, g.off + b - at))
+        at += g.n
+    s
+
+fn bw_whole(d bytes, segs List[BwSeg], tot int, th int) int
+    ps := [bw_span(d, segs, tot / 64 * t / th * 64, if t + 1 == th then tot else tot / 64 * (t + 1) / th * 64) par for t in 0..th]
+    ps.fold(0, |a, b| a.bit_xor(b))
+
+fn bw_part(d bytes, g BwSeg, t int, th int, four bool) int
+    rows := g.n / g.rb
+    a := g.off + rows * t / th * g.rb
+    b := g.off + rows * (t + 1) / th * g.rb
+    if four then bw_four(d, a, b, g.rb) else bw_lines(d, a, b)
+
+fn bw_split(d bytes, segs List[BwSeg], th int, four bool) int
+    mut s := 0
+    for g in segs
+        ps := [bw_part(d, g, t, th, four) par for t in 0..th]
+        s = s.bit_xor(ps.fold(0, |a, b| a.bit_xor(b)))
+    s
+
+## The rows token `k` reads, in the order the layers run; of a mixture's experts a fixed choice a token and layer.
+fn bw_segs(g Gguf, k int) List[BwSeg]
+    arch := if v := g.meta.get("general.architecture") then v.s else ""
+    nx := if v := g.meta.get("{arch}.expert_count") then v.i else 0
+    used := if v := g.meta.get("{arch}.expert_used_count") then v.i else 0
+    nl := if v := g.meta.get("{arch}.block_count") then v.i else 0
+    mut out := List[BwSeg]()
+    for li in 0..nl
+        for s in ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate_inp", "ffn_gate", "ffn_up", "ffn_down", "inp_gate", "proj"]
+            if t := g.tensors.get("blk.{li}.{s}.weight")
+                if t.shape.len() == 2
+                    out.push(BwSeg(off: t.off, n: t.nbytes, rb: t.nbytes / t.shape[0]))
+        for e in 0..used
+            x := (e * (nx / used.max(1)) + k * 7 + li * 5) % nx
+            for s in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]
+                if t := g.tensors.get("blk.{li}.{s}.weight")
+                    n := t.nbytes / nx
+                    out.push(BwSeg(off: t.off + x * n, n: n, rb: n / t.shape[1]))
+    if t := g.tensors.get("per_layer_model_proj.weight")
+        out.push(BwSeg(off: t.off, n: t.nbytes, rb: t.nbytes / t.shape[0]))
+    if t := g.tensors.get(if g.tensors.contains("output.weight") then "output.weight" else "token_embd.weight")
+        out.push(BwSeg(off: t.off, n: t.nbytes, rb: t.nbytes / t.shape[0]))
+    out
+
+## `membw FILE`: the median time of `AIL_BW_REPS` tokens' reads for each way of reading, from the mapped file and from a copy
+## in private memory.
+pub fn membw(path str)
+    m := fs.map(path) else return
+    g := read_gguf(m) else return
+    reps := (env.get("AIL_BW_REPS") else "").to_int() else 12
+    th := task.threads()
+    p := fs.read_bytes(path) else return
+    for w in 0..2
+        d := if w == 0 then m else p
+        for way in 0..3
+            mut ts := List[float]()
+            mut mb := 0.0
+            mut x := 0
+            for k in 0..reps + 2
+                segs := bw_segs(g, k % 8)
+                mut tot := 0
+                for s in segs
+                    tot += s.n
+                t0 := time.mono_ns()
+                x = x.bit_xor(if way == 0 then bw_whole(d, segs, tot, th) else bw_split(d, segs, th, way == 2))
+                if k >= 2
+                    ts.push((time.mono_ns() - t0).to_float() / 1.0e6)
+                mb = tot.to_float() / 1.0e6
+            ts.sort()
+            ms := ts[ts.len() / 2]
+            nm := if way == 0 then "one region" elif way == 1 then "a region a matrix" else "a region a matrix, 4 rows at once"
+            print("membw t{th} {if w == 0 then "mapped" else "private"} | {nm} | {mb:.0} MB a token | {ms:.2} ms | {mb / ms:.1} GB/s | {1000.0 / ms:.1} tok/s at most{if x == 1 then "." else ""}")
