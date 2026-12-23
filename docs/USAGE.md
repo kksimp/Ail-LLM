@@ -457,6 +457,9 @@ Gemma 4's files (`gemma4`, `gemma4_unified`, `gemma4_text`), with or without exp
 llama.cpp's `gemma4` does (`src/llm/mlx_gemma4.ail`); their vision and audio parts are not read.
 The table of per-layer embeddings (E2B, E4B) stays in the mapped file, a row read at a time.
 
+Gemma 3n's files (`gemma3n`) run as llama.cpp's `gemma3n` does (`src/llm/mlx_gemma3n.ail`,
+`src/llm/gemma3n.ail`); their vision and audio parts are not read.
+
 Mistral 3's files (`mistral3`, its vision tower not read, and `ministral3`) run as llama.cpp's
 `mistral3` does (`src/llm/mlx_mistral3.ail`), with YaRN's rotation. Past the original context
 (16,384 tokens for Ministral 3) the model scales its queries by a temperature of the position,
@@ -470,6 +473,14 @@ its mixture `lfm2_moe`, and the text of `lfm2_vl`) are described in `src/llm/mlx
 long-context files rotate by their short factors at every position: Hugging Face and llama.cpp do so up to the
 original context (4,096 tokens) and take the long ones past it, mlx-lm takes the long ones
 always, so its text may differ.
+
+GLM 4.7 Flash's files (`glm4_moe_lite`) and DeepSeek 2's and 3's (`deepseek_v2`, `deepseek_v3`) run as
+llama.cpp's `deepseek2` does, with the heads' matrices stacked (`embed_q`, `unembed_out`) or in one
+(`kv_b_proj`); see `src/llm/mlx_mla.ail`. Unlike llama.cpp's graph, DeepSeek 3's picks its experts
+from its best groups (`n_group`), as mlx-lm and Hugging Face do; DeepSeek 2's larger model, whose
+groups are chosen otherwise, is refused. Laguna's files (`laguna`) with a gate a head are described in
+`src/llm/mlx_laguna.ail`. Their full layers rotate with YaRN's own magnitude, as mlx-lm and llama.cpp
+have it, whatever `attention_factor` says.
 
 Inkling 2's files (`inkling2`, `inkling2_loop`) run as llama.cpp's graphs of the same names do
 (`src/llm/mlx_inkling.ail`, `src/llm/inkling.ail`), from a directory of one file or several (no
@@ -3525,7 +3536,11 @@ src/llm/quark.ail      Quark: value residuals, short convolutions beside the win
 src/llm/folded.ail     Hadamard-folded weights (`prism.hadamard.*`): the inputs' turn before each product
 src/llm/trellis.ail    the trellis formats of Gyro files (TQ2_T, TQK6 to TQP7), their codebook in `trellis_table.ail`
 src/llm/trellis_k.ail  their products for `--act 8`
+src/llm/ptq1s.ail      PTQ1_S, the ternary type of Pack of Pups' experts, and PTQ1_0 tables read in place
+src/llm/fq4.ail        FQ4_G256, the 4-bit type of Betelgeuse's Muse Glimmer file
+src/llm/forktypes.ail  type numbers with several meanings, told apart by the tensors' sizes
 src/llm/stq.ail        STQ1_0, the ternary type of AngelSlim's Hy4 files, its products by `rows_tq2_0`
+src/llm/i2s.ail        I2_S, bitnet.cpp's ternary type, and its BitNet files (`bitnet-b1.58`, `bitnet-25`)
 src/llm/hyv4.ail       Hy4 preview files under the name `hyv4`: the header renamed to `hy_v4`
 src/llm/snloop.ail     SenseNova Loop: Qwen 3.5's layers, some run twice, with residual streams (`sensenova_loop`)
 src/llm/rnano.ail      Raon-1 nano: per-layer inputs and its folded files (`raon1nano`), beside g5n.ail
