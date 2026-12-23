@@ -468,8 +468,9 @@ from MLX and GGUF files alike. Only the CPU does that, so `--gpu-ctx` may not pa
 Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run as llama.cpp's
 `muse-glimmer` does (`src/llm/mlx_glimmer.ail`, `src/llm/glimmer.ail`).
 
-Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`) and LFM2's (`lfm2`,
-its mixture `lfm2_moe`, and the text of `lfm2_vl`) are described in `src/llm/mlx_small.ail`.
+Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`), LFM2's (`lfm2`,
+its mixture `lfm2_moe`, and the text of `lfm2_vl`) and LFM3's (`lfm3`, and the text of `lfm3_vl`) are described in
+`src/llm/mlx_small.ail`.
 Files with LongRoPE (Phi 3's, 3.5's and 4's long-context ones, GGUF and MLX; `src/llm/longrope.ail`) have two sets
 of rotation factors. A text of up to the original context (4,096 tokens) takes the short ones, a longer one the long
 ones at every position, as in Hugging Face. When a chat or an output grows past that length its text is read
