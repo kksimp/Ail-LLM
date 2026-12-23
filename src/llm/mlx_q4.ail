@@ -1,0 +1,253 @@
+# Qwen4-Exp from an MLX directory (`model_type` `qwen4_moe`, `qwen4_exp` and
+# their `_text` forms), run as llama.cpp's `qwen4exp` graph (q4x.ail) through
+# `mlx_gguf`.
+#
+# The files come in two layouts of the same numbers, told apart by
+# `block_inject_weight`:
+# - mlx-vlm's, the checkpoint's own: norms stored less 1, a stream write's
+#   inject a matrix of its own, the n-gram table in equal shards of rows
+#   (`ngram_embedding.shards.3`), its hash constants beside it.
+# - mlx-lm's: the 1 added to the norms, the inject rows after the low-rank
+#   ones, a table for each head (`ngram_embedding.3`), and no constants: they
+#   follow from the configuration.
+
+MLX_Q4 := "qwen4exp"
+
+## Why this build does not run the Qwen4-Exp configuration `c`, "" where it
+## does.
+fn mlx_q4_why(c Json, mt str) str
+    gate := c.str("output_gate_type") else (c.str("hidden_act") else "silu")
+    if gate != "sigmoid"
+        return "this build does not run an MLX {mt} with the output gate {gate}"
+    kv := c.int("indexer_kv_heads") else 1
+    if kv != 1
+        return "this build does not run an MLX {mt} with more than one indexer key head"
+    if ps := c.get("ple_storage")
+        if ps.get("manifest") != none
+            return "this build does not run an MLX {mt} with its n-gram table outside the model (ple_storage)"
+    ""
+
+## Whether the directory is in the checkpoint's own layout (mlx-vlm's).
+fn mlx_q4_own(h Map[str, TensorInfo]) bool
+    for name, _t in h
+        if name.contains(".block_inject_weight.")
+            return true
+    false
+
+## Qwen4-Exp's own metadata, as llama.cpp's converter names it.
+fn mlx_q4_meta(mut g Gguf, d bytes, h Map[str, TensorInfo], pre str, c Json, n_layers int) ! Fail
+    a := MLX_Q4
+    r := c.int("indexer_compress_ratio") else 4
+    kinds := c.arr("layer_types") else []
+    every := c.int("full_attention_interval") else 4
+    mut ratios := List[int]()
+    for i in 0..n_layers
+        full := if i < kinds.len() then kinds[i].as_str()
+            != "linear_attention" else (i + 1) % every
+            == 0
+        ratios.push(if full then r else 0)
+    set_ints(mut g, "{a}.attention.compress_ratios", ratios)
+    set_int(mut g, "{a}.hyper_connection.count", c.int("hc_count") else 4)
+    set_int(mut g, "{a}.hyper_connection.low_rank", c.int("hc_lowrank") else 320)
+    set_int(mut g, "{a}.attention.indexer.head_count", c.int("indexer_n_heads") else 4)
+    set_int(mut g, "{a}.attention.indexer.key_length", c.int("indexer_head_dim") else 128)
+    set_int(mut g, "{a}.attention.indexer.top_k", c.int("indexer_budget") else 2048)
+    # The configuration counts layers from 1.
+    mut at := List[int]()
+    for e in c.arr("ple_layer_ids") else []
+        at.push((e.as_int() else 0) - 1)
+    set_ints(mut g, "{a}.ple.layers", at)
+    if at.is_empty()
+        return
+    if at.len() > 1 or at[0] < 0 or at[0] >= n_layers
+        return Fail(msg: "config: ple_layer_ids names other than one of the {n_layers} layers")
+    ng := c.int("ngram_size") else 3
+    nh := c.int("heads_per_ngram") else 8
+    if ng < 2 or nh < 1
+        return Fail(msg: "config: ngram_size {ng}, heads_per_ngram {nh}")
+    set_int(mut g, "{a}.ple.ngram_size", ng)
+    set_int(mut g, "{a}.ple.heads_per_ngram", nh)
+    set_int(mut g, "{a}.ple.conv_kernel", c.int("ple_conv_kernel_size") else 4)
+    mut eos := c.int("eos_token_id") else -1
+    for e in c.arr("eos_token_id") else []
+        if eos < 0
+            eos = e.as_int() else -1
+    if eos < 0
+        return Fail(msg: "config: no eos_token_id for the n-gram table")
+    set_int(mut g, "{a}.ple.eos_token_id", eos)
+    p := "{pre}layers.{at[0]}.ple.ple_embedding."
+    mut mult := i64s(d, h, "{p}layer_multipliers")?
+    mut sizes := i64s(d, h, "{p}ngram_heads_vocab_sizes")?
+    mut offs := i64s(d, h, "{p}ngram_heads_offsets")?
+    if mult.is_empty()
+        mult = q4_multipliers(c.int("vocab_size") else 1, ng, c.int("seed") else 1234)
+    if sizes.is_empty()
+        sizes = primes_from(c.int("ngram_vocab_size_base") else 20_000_000, (ng - 1) * nh)
+    if offs.is_empty()
+        mut o := 0
+        for s in sizes
+            offs.push(o)
+            o += s
+    set_ints(mut g, "{a}.ple.layer_multipliers", mult)
+    set_ints(mut g, "{a}.ple.head_vocab_sizes", sizes)
+    set_ints(mut g, "{a}.ple.head_offsets", offs)
+
+## The numbers of the I64 tensor `name`, empty where the file has none.
+fn i64s(d bytes, h Map[str, TensorInfo], name str) List[int] ! Fail
+    t := h.get(name) else return List[int]()
+    if t.dtype != "I64"
+        return Fail(msg: "{name}: expected I64, found {t.dtype}")
+    [d.u64_le(t.off + 8 * i).to_int() for i in 0..t.nbytes / 8]
+
+## The multipliers of the n-gram hash, one a position: odd numbers under
+## `2^63 / vocab`, from SplitMix64 of the seed.
+fn q4_multipliers(vocab int, n int, seed int) List[int]
+    half := (9223372036854775807 / vocab.max(1) / 2).max(1)
+    mut out := List[int]()
+    mut v := seed
+    for _i in 0..n
+        v = v.wrapping_add(GOLDEN)
+        out.push(2 * umod(splitmix(v), half) + 1)
+    out
+
+## `x`, read as an unsigned 64-bit number, modulo `m` (under 2^62).
+fn umod(x int, m int) int
+    (lsr(x, 1) % m * 2 + (x & 1)) % m
+
+## The first `n` primes not under `from`.
+fn primes_from(from int, n int) List[int]
+    mut out := List[int]()
+    mut p := from
+    while out.len() < n
+        if is_prime(p)
+            out.push(p)
+        p += 1
+    out
+
+fn is_prime(p int) bool
+    if p < 4
+        return p > 1
+    if p % 2 == 0
+        return false
+    mut q := 3
+    while q * q <= p
+        if p % q == 0
+            return false
+        q += 2
+    true
+
+## The names of a layer's own parts beside Qwen 3.5's (prefix `a` in the
+## file, `b` in GGUF), `own` for the checkpoint's own layout.
+fn mlx_q4_names(a str, b str, own bool) List[(str, str)]
+    mut ts := List[(str, str)]()
+    for kv in [("attn", "attn"), ("mlp", "ffn")]
+        s := "{a}{kv.0}_hyper_connection."
+        t := "{b}hc_{kv.1}_"
+        ts.push(("{s}hc_norm.weight", "{t}norm.weight"))
+        ts.push(("{s}input_mix_weight_down", if own then "{t}down" else "{t}down_inject"))
+        ts.push(("{s}input_mix_weight_up", "{t}up"))
+        ts.push(("{s}block_inject_weight", "{t}inject"))
+    ts.extend([
+        ("{a}self_attn.indexer.q_layernorm.weight", "{b}indexer.q_norm.weight"),
+        ("{a}self_attn.indexer.k_layernorm.weight", "{b}indexer.k_norm.weight"),
+        ("{a}ple.key_proj", "{b}ple_key"),
+        ("{a}ple.value_proj", "{b}ple_value"),
+        ("{a}ple.norm_key.weight", "{b}ple_norm_key.weight"),
+        ("{a}ple.norm_query.weight", "{b}ple_norm_query.weight"),
+        ("{a}ple.norm_conv.weight", "{b}ple_norm_conv.weight"),
+        ("{a}ple.conv1d.weight", "{b}ple_conv1d.weight"),
+    ])
+    ts
+
+## Whether the tensor `name` is read by `mlx_q4_rest` or `mlx_q4_meta`, or is
+## a number that the shards already carry (`weight_scale`).
+fn mlx_q4_apart(name str) bool
+    name.contains(".ple.ple_embedding.") or name.contains(".indexer.index_qk_proj.")
+
+## Whether the checkpoint stores the norm `name` less 1: all but the gated
+## delta net's.
+fn mlx_q4_less1(name str) bool
+    if name.ends_with(".linear_attn.norm.weight")
+        return false
+    name.ends_with("norm.weight") or name.contains(".ple.norm_")
+
+## The indexers' queries and keys, one matrix in the file, and the n-gram
+## table's parts: `per_layer_token_embd.{k}` in `Gguf.mlx`, whose first rows
+## `{arch}.ple.table_starts` lists.
+fn mlx_q4_rest(
+    d bytes,
+    bf List[float],
+    h Map[str, TensorInfo],
+    mut g Gguf,
+    pre str,
+    n_layers int,
+    gs MlxGroups,
+    half str,
+) ! Fail
+    nq := (g.meta["{MLX_Q4}.attention.indexer.head_count"].i)
+        * g.meta["{MLX_Q4}.attention.indexer.key_length"].i
+    for i in 0..n_layers
+        ix := "{pre}layers.{i}.self_attn.indexer.index_qk_proj"
+        if not h.contains("{ix}.weight")
+            continue
+        m := mlx_qlin(d, bf, h, ix, gs, half)?
+        if m.rows <= nq or m.bias.len() > 0
+            return Fail(msg: "{ix}: {m.rows} rows for {nq} of queries")
+        put_mlx(mut g, "blk.{i}.indexer.q_proj", qlin_rows(m, 0, nq))
+        put_mlx(mut g, "blk.{i}.indexer.k_proj", qlin_rows(m, nq, m.rows))
+    at := gguf_ints(d, g.meta["{MLX_Q4}.ple.layers"])?
+    if at.is_empty()
+        return
+    mut p := "{pre}layers.{at[0]}.ple.ple_embedding.ngram_embedding."
+    if h.contains("{p}shards.0.weight")
+        p = "{p}shards."
+    mut starts := List[int]()
+    mut row := 0
+    while h.contains("{p}{starts.len()}.weight")
+        k := starts.len()
+        m := mlx_qlin(d, bf, h, "{p}{k}", gs, half)?
+        put_mlx(mut g, "per_layer_token_embd.{k}", m)
+        starts.push(row)
+        row += m.rows
+    sizes := gguf_ints(d, g.meta["{MLX_Q4}.ple.head_vocab_sizes"])?
+    offs := gguf_ints(d, g.meta["{MLX_Q4}.ple.head_offsets"])?
+    if offs.len() != sizes.len() or offs[offs.len() - 1] + sizes[sizes.len() - 1] > row
+        return Fail(msg: "{p}: {row} rows of n-grams, fewer than the configuration's")
+    set_ints(mut g, "{MLX_Q4}.ple.table_starts", starts)
+
+fn put_mlx(mut g Gguf, name str, m QLin)
+    g.mlx[name] = m
+    g.tensors["{name}.weight"] = TensorInfo(
+        dtype: "MLX",
+        shape: [m.rows, m.cols],
+        off: m.woff,
+        nbytes: 0,
+    )
+    g.names.push("{name}.weight")
+
+## Rows `a..b` of the MLX matrix `m`, in place.
+fn qlin_rows(m QLin, a int, b int) QLin
+    mut r := m
+    r.woff = m.woff + a * m.cols * m.bits / 8
+    r.soff = m.soff + a * m.cols / m.group * 2
+    r.boff = m.boff + a * m.cols / m.group * 2
+    r.rows = b - a
+    r
+
+## The numbers mlx-vlm computes for the configuration's defaults.
+@test fn q4_hash_numbers()
+    assert_eq(primes_from(10_000_000, 3), [10000019, 10000079, 10000103])
+    assert_eq(primes_from(2, 4), [2, 3, 5, 7])
+    assert_eq(q4_multipliers(248320, 3, 1234), [23703573157769, 20109073645365, 8052911324071])
+
+@test fn q4_norms_and_layouts()
+    assert(mlx_q4_less1("model.layers.0.attn_hyper_connection.hc_norm.weight"))
+    assert(mlx_q4_less1("model.layers.0.self_attn.indexer.k_layernorm.weight"))
+    assert(mlx_q4_less1("model.layers.1.ple.norm_conv.weight"))
+    assert(not mlx_q4_less1("model.layers.0.linear_attn.norm.weight"))
+    t := TensorInfo(dtype: "U32", shape: [1], off: 0, nbytes: 4)
+    mut h := Map[str, TensorInfo]()
+    h["model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight"] = t
+    assert(not mlx_q4_own(h))
+    h["model.layers.0.mlp_hyper_connection.block_inject_weight.weight"] = t
+    assert(mlx_q4_own(h))
