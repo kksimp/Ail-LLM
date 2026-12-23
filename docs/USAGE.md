@@ -370,13 +370,18 @@ worst-case term is two to three times the top logit.
 
 `--chat` renders the prompt with the model's chat template (`chat_template.jinja`, or
 `chat_template` in `tokenizer_config.json`), with `--system TEXT` as the system message.
-There is no Jinja engine: the ChatML family (a template that writes `<|im_start|>`) is
-rendered by hand, with a default system text the template spells out as one literal, and
-a model with no template whose tokenizer has `<|im_start|>` and `<|im_end|>` is taken as
-ChatML. Any other template is an error.
+A Jinja engine in AIL (`src/llm/jinja.ail`) runs the template, whatever the model. The prompt
+is the one llama.cpp's chat endpoint makes (checked against its tag b13638 on 247 templates and
+13 conversations each): a template that shows no system message gets its text in the next one;
+contents go as text or as lists of parts, and a call's arguments as an object or as JSON text, as
+the template takes them. Where Hugging Face's Jinja and llama.cpp's differ by a defect of the
+latter (a dict printed as nothing, a macro's keyword argument lost), it is Hugging Face's. A model
+with no template whose tokenizer has `<|im_start|>` and `<|im_end|>` is taken as ChatML.
 
 `--messages FILE.json` (with `--chat`) is the whole conversation instead, a list of
-`{"role", "content"}` (system, user and assistant turns), and `--no-think` sets the template's
+OpenAI messages (`role`, `content` as text or text parts, `tool_calls`, `tool_call_id`, `name`,
+`reasoning_content`), or an object with `messages` and maybe `tools` (the functions the model may
+call) and `chat_template_kwargs` (more template variables). `--no-think` sets the template's
 `enable_thinking` to false, as Hugging Face's `apply_chat_template(..., enable_thinking=False)`
 does (Qwen 3 and 3.5 then open the answer with an empty `<think>` block). `--prefill TEXT` is
 the start of the answer: it goes after the rendered prompt, and the output is what follows it.
@@ -423,7 +428,8 @@ prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 (`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
 metadata the request lacks under the same constraint machine (phase 1), writes the audio
 codes with classifier-free guidance (phase 2), and writes `request0.json` beside the request
-with the same progress lines on standard error. Its model files (`acestep-5Hz-lm-*.gguf`,
+with the same progress lines on standard error. `--dump-tokens PATH` writes phase 2's prompt ids and
+`--dump-logits PATH` the scores after that prompt (single precision), as acestep.cpp's options do, to compare the two. Its model files (`acestep-5Hz-lm-*.gguf`,
 architecture `acestep-lm`) load as Qwen3 (`src/llm/acestep.ail` renames the header). Generate
 mode only; `--device`, `--max-seq`, `--no-fa`, `--no-batch-cfg` and `--clamp-fp16` are taken
 and ignored. Against ace-lm on the CPU (0.6B Q8_0, 2026-12-19): phase 2's prompt ids are the
@@ -2534,16 +2540,20 @@ feed-forward), a final norm, and a mask per band that multiplies the input spect
 The audio is processed as the engine does (`neural_dereverb`): each channel padded by 4.35 s
 (reflect), cut into 8.7 s pieces every 4.35 s, the pieces cross-faded over 0.87 s and
 averaged. The input must be 44.1 kHz (the model's rate); the output is a 32-bit float WAV.
-`AIL_DR_PROF=1` times each stage of a piece. Attention runs in single precision throughout
-(`attend_f32`, keys and values read in place): each sequence's rotary queries, keys and values
-are gathered once for its 8 heads.
+A silent piece is copied, and a second channel equal to the first takes the first's result.
+`AIL_DR_PROF=1` times each stage of a piece. A task takes a band's 751 frames (or 8 frames'
+63 bands) through a whole block, so its features stay in one core's cache: products over the
+weights as singles in panels of 16 rows (`mm32_panels`), attention over the whole sequence
+(`attend_full_f32`).
 
 Against onnxruntime on the same spectrum a piece's network output is at 113 dB SNR. End to
 end against the engine (onnxruntime, NumPy STFT) on a 14.8 s reverberant voice, 29 dB SNR,
 max error 0.0033: onnxruntime itself moves by 26 dB when its input STFT changes by one
-rounding, so this is the model's sensitivity, not a mismatch. Speed on 4 x86-64 cores
-(AVX-512): 10.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in the dense products (about
-half the time) and the attention kernel at 16 numbers a head.
+rounding, so this is the model's sensitivity, not a mismatch.
+Speed on 4 x86-64 cores (AVX-512, a shared cloud machine, 2026-12-22), a 6 s voice of
+4 pieces, whole runs, four pairs one after the other: 17.3-19.5 s and 0.6 GB, against
+21.8-30.7 s and 2.2 GB for the engine on onnxruntime. Most of what is left is the dense
+product kernel, which works in 256-bit registers.
 
 
 ## Voice conversion (`seedvc`)
@@ -3121,7 +3131,24 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `q35-serve-starts` | `serve --gpu-token q35` goes on from where two prompts part, and keeps the starts of several kinds |
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
+| `chat-tools` | `--messages` and `serve`: `tools`, `tool_calls` and `chat_template_kwargs` in chat prompts |
 | `whisper-gpu` | `whisper --gpu`: the audio encoder and decoder on the GPU |
+
+## Checking the audio and picture commands (`tools/media/accept/accept.sh`)
+
+`tools/media/accept/accept.sh` runs `demucs`, `clap`, `pt2st`, `dereverb`, `whisper`, `fa-serve`, `ace-lm`, `ace-synth`, `seedvc`,
+`flux`, `esrgan` and a lyric assistant's `--chat` with the arguments Lyric Studio gives them, on the real models, and compares each
+output with the reference program's (PyTorch, onnxruntime, ncnn, acestep.cpp, mlx-lm). It is for Linux and sets itself up: about
+35 GB of models and packages in `WORK` (default `~/ail-llm-accept`), fetched only for the commands asked for.
+
+| option | meaning |
+|---|---|
+| `--only demucs,clap` | only these commands |
+| `--edge` | odd inputs instead: silence, mono, other rates and sample formats, 50 ms, one sample, empty, clipped, damaged and compressed files. Where the reference takes the input, the outputs are compared; where it does not, the command must fail with a message and no output |
+| `--long` | ten minutes of input |
+
+The references' answers stay in `WORK/ref`, so a second run only runs `ail-llm`. `WORK/results.jsonl` keeps every result. Song
+planner codes are sampled, so only their count, the prompt's ids and the first code's scores are compared.
 
 ## Layout
 
@@ -3182,7 +3209,7 @@ src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
 src/llm/sample.ail     the sampling chain and its seeded random generator
 src/llm/stop.ail       stop rules on the generated text
-src/llm/chat.ail       chat templates (the ChatML family)
+src/llm/chat.ail       chat templates: messages, tools and calls as each template takes them
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
