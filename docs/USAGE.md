@@ -2781,20 +2781,29 @@ so the two compare file by file.
 | `--cover-steps N` | cover mode's switch: from step N on, the context `context_switch.bin` (and the encoder states `enc_switch.bin` where the dump has it) in place of the cover ones, the null pass unchanged (`AditSwitch`) |
 | `--exact` | activations in single precision (default: 8-bit, as acestep.cpp's Q8_0 products quantize them): 30 s turbo result within 40.9 dB of the f32 forward (8-bit and acestep.cpp: 15.8 dB), about 4x slower |
 | `--gpu` | a step's passes on the GPU from the latents to the velocity (`src/media/ace_dit_gfull.ail`: matrices mapped from the file, f32 activations); the timestep embeddings (made once a song), the guidance and the sampler stay on the CPU. Where those kernels don't build, the layers' Q8_0 products alone (`ace_dit_gpu.ail`). `AIL_ACE_GPU_SPLIT=1` prints each step's time before, in and after the GPU's work. `AIL_ACE_GPU_GEMM="own 4 4"` (Metal) takes the Q8_0 products of `src/media/packed_q8_gpu.ail`, joined with what follows them (`AIL_ACE_GPU_JOIN`); not timed yet |
-| `--predict-steps` | of a schedule of 20 steps or more, run the model for the first quarter of the steps, then for fewer and fewer (22 of 50), and take the others' velocities from the last two runs (`src/media/ace_dit_predict.ail`); see below |
+| `--predict-steps` | of a schedule of 20 steps or more, run the model for the first third of the steps, then for fewer and fewer (25 of 50), and take the others' velocities from the last two runs (`src/media/ace_dit_predict.ail`); see below |
 
-**Predicted steps.** With guidance 7 and 50 steps, 22 runs of the model in place of 50. Between runs the velocity follows
+**Predicted steps.** With guidance 7 and 50 steps, 25 runs of the model in place of 50. Between runs the velocity follows
 the line through the last two; the part guidance multiplies follows its own line less far. After each run the steps
 predicted before it are taken again with velocities between the two runs, which costs no run. How far the final latents
-are from the same song with every step run, computed with a PyTorch forward of the same weights (bf16 products); the 30 s
-songs from three different starting noises each:
+are from the same song with every step run, computed with a PyTorch forward of the same weights (bf16 products; 30 s
+songs, some from three different starting noises):
 
 | song | predicted steps |
 |---|---|
-| pop, 30 s | 27.5, 22.7, 23.5 dB |
-| rap, 30 s | 29.9, 21.7, 28.0 dB |
-| ambient piano, 30 s | 32.6, 33.6, 31.5 dB |
-| punk rock, 60 s | 28.1 dB |
+| pop | 31.0, 28.3, 29.3 dB |
+| rap | 32.1, 27.3, 30.9 dB |
+| ambient piano | 33.6, 35.3, 32.7 dB |
+| jazz trio, string quartet | 32.6, 34.1 dB |
+| house, reggae | 31.3, 33.9 dB |
+| country, metal | 25.9, 22.8 dB |
+| punk rock, 60 s | 32.4 dB |
+| country, 3 min | 30.4 dB |
+| covers: folk from pop, metal from rap (with a switch halfway) | 32.2, 28.3 dB |
+| repaints: 10 s of pop, 10 s of ambient piano | 22.2, 21.2 dB |
+
+A list of 22 runs that left out more of the early steps averaged 25.9 dB on the 20 shorter songs, 16.5 on the worst. A list
+that follows each song's own prediction errors did about as well as this one for the same number of runs (29.0 dB, 22.1 on the worst; this one 29.9 and 21.2).
 
 For scale: changing the starting noise by one part in a thousand moves the rap song to 26.7 dB and the ambient one to
 37.6; single precision in place of bf16 products moves the pop song to 15.2. Fewer steps in place of predicted ones make
