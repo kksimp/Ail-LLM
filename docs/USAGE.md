@@ -2018,7 +2018,8 @@ and an estimate of the passes' cost (`--no-resync`: drafting as before the index
 `pass costs:` line gives them, in place of the table's.
 
 How much of a guess from repeats to feed is an expected gain: draft `d` tokens when
-`(1 + p + ... + p^d)` beats the cost of a pass of `1 + d` tokens in steps, where `p` comes
+`(1 + p + ... + p^d)` beats the cost of a pass of `1 + d` tokens in steps by 15% (less is
+within the error of the chances, and plain prose then loses nothing), where `p` comes
 from the match length (a match of 16 tokens is a copy) and the record of recent guesses,
 drafted or not, and the costs are timed on the machine as it runs, from the passes fed
 (a table is only the prior; the costs are cached by model, mode and threads; a size not
