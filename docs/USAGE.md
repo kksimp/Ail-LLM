@@ -992,6 +992,12 @@ query never reads the ones between, so the output is the same, in every form of 
 reads again from the first positions on. `--save-cache`, `--prefix-dir` and the GPU forms `--gpu-token`,
 `--gpu-layers` and `--gpu-moe` keep everything (`src/llm/winkv.ail`).
 
+DeepSeek V4 and V4.1 keep a history of their own, which takes `--kv i8` too where the keys and the indexer's keys
+are a multiple of 32 numbers (8 bits and one half-precision scale for each 32). On these the positions behind the
+window leave after each part of a prompt, and of every compressed block only its keys stay, packed in the cache's form
+(`src/llm/dshist.ail`). The output is the same. A request that goes back further than about 256 positions before the
+window reads its text again from the start; `AIL_LLM_WIN_HEAD=-1` keeps everything here too.
+
 Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
 
 | prompt | f16 cache | `kf16` | `q8_0` |
@@ -1763,6 +1769,10 @@ are for comparison within a row only:
 | OLMoE 1B-7B Q4_K_M | 4.2 / 2.2 GB | 4.1 | 5.9 | 2.4 |
 | gpt-oss 20B MXFP4 | 12.1 / 6 GB | 2.4 | 2.8 | 1.0 |
 | Qwen3 30B A3B Q4_K_M | 18.6 / 9.2 GB | 2.7 | 4.9 | 1.3 |
+
+MLX mixtures ask for each picked matrix's weights, scales and biases. OLMoE 1B-7B in MLX 4-bit
+(3.9 GB, the same limit of 2.2 GB, 32 tokens, medians of 3): decode 5.1 tok/s before, 8.0 now, a prompt of 223
+tokens 54 and 65 tok/s.
 
 OLMoE's prompt of 1,339 tokens took 41 and 24 s before, 22 and 17 s now (two pairs), and about
 300 MB more memory of its own.
