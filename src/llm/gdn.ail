@@ -53,6 +53,8 @@ pub struct Kda
     ## the convolution times `exp(softplus(-b) - softplus(-(b + d)))` of its
     ## rate's logit `b` and this `d`; `none` for none.
     rda QLin? = none
+    ## Whether `rda`'s product is `b + d` already (Raon-1 nano's files).
+    rsum bool = false
     ## Raon-1's decay without a lower bound: `-softplus(-(f + dt) * a)`, not
     ## Kimi Linear's `softplus(f + dt) * a`.
     spa bool = false
@@ -1376,6 +1378,7 @@ fn gdn_gb(g Gdn, ba List[float]) List[float]
         # Kimi K3's sign (`Kda.neg`); times 1.0 the same bits.
         sg := if kd := g.kda then (if kd.neg then -1.0 else 1.0) else 1.0
         spa := if kd := g.kda then kd.spa else false
+        rsum := if kd := g.kda then kd.rsum else false
         gs = if lb != 0.0 then [
             lb / (1.0 + (-(ba[c] + g.dt[c]) * g.a[c / g.hk] * sg).exp())
             for c in 0..ng
@@ -1387,7 +1390,8 @@ fn gdn_gb(g Gdn, ba List[float]) List[float]
             # The values' scales after the rates (`Kda.rda`).
             for h in 0..g.nv
                 b := ba[ng + h]
-                bs.push((softplus1(-b) - softplus1(-(b + ba[ng + g.nv + h]))).exp())
+                w := if rsum then ba[ng + g.nv + h] else b + ba[ng + g.nv + h]
+                bs.push((softplus1(-b) - softplus1(-w)).exp())
     for h in 0..(if kda then 0 else g.nv)
         gi := h / r
         j := h % r
@@ -2177,7 +2181,7 @@ fn rec_layer_fwd(m Model, l Layer, x List[float], mut c Cache, li int) List[floa
     if g := l.gdn
         cfg := m.cfg
         h := pre_norm(m, x, l.ln1, l.ln1b)
-        mut p0 := matvecs(m.d, if g.fused then [l.q, l.v] else [l.q, l.k, l.v], m.bf, h)
+        mut p0 := matvecs_s(m.scr, m.d, if g.fused then [l.q, l.v] else [l.q, l.k, l.v], m.bf, h)
         if g.fused
             qkv, z := gdn_unfuse(g, p0[0])
             p0 = [qkv, z, p0[1]]
@@ -2186,7 +2190,7 @@ fn rec_layer_fwd(m Model, l Layer, x List[float], mut c Cache, li int) List[floa
         p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
         mut y := gdn_token(g, p, c.gdn[li], cfg.eps)
         fold_gdn_out(m, g, mut y)
-        x2 := res_post(m, x, matvec(m.d, l.o, m.bf, y), l.post1)
+        x2 := res_post(m, x, matvec_s(m.scr, m.d, l.o, m.bf, y), l.post1)
         h2 := pre_norm(m, x2, l.ln2, l.ln2b)
         return res_post(m, x2, mlp_one(m, l, h2, x), l.post2)
     x
@@ -2358,13 +2362,16 @@ fn kda_bound(g Gguf, arch str) float
 fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
     hk := meta_int(g, "{arch}.kda.head_dim")?
     dc := meta_int(g, "{arch}.ssm.conv_kernel")?
-    mut w := gvec(d, g, "{p}.ssm_conv1d_q.weight")?
-    w.extend(gvec(d, g, "{p}.ssm_conv1d_k.weight")?)
-    w.extend(gvec(d, g, "{p}.ssm_conv1d_v.weight")?)
+    # Raon-1 nano's files keep the three in one, and so its small matrices.
+    nano := arch == "raon1nano"
+    mut w := gvec(d, g, if nano then "{p}.ssm_conv1d.weight" else "{p}.ssm_conv1d_q.weight")?
+    if not nano
+        w.extend(gvec(d, g, "{p}.ssm_conv1d_k.weight")?)
+        w.extend(gvec(d, g, "{p}.ssm_conv1d_v.weight")?)
     if w.len() != 3 * nh * hk * dc
         return Fail(msg: "{p}: {w.len()} convolution taps, expected 3 times {nh} heads of {hk} of {dc}")
     dt := gvec(d, g, "{p}.ssm_dt.bias")?
-    a := gvec(d, g, "{p}.ssm_a")?
+    a := if nano then [1.0 for _h in 0..nh] else gvec(d, g, "{p}.ssm_a")?
     if dt.len() != nh * hk or a.len() != nh
         return Fail(msg: "{p}: ssm_dt.bias of {dt.len()} and ssm_a of {a.len()} for {nh} heads of {hk}")
     Gdn(
@@ -2378,7 +2385,7 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
         nv: nh,
         hk: hk,
         hv: hk,
-        kda: Kda(
+        kda: if nano then rn_kda(d, g, arch, p, nh, nh * hk)? else Kda(
             fa: glin(d, g, "{p}.ssm_f_a")?,
             fb: if g.tensors.contains("{p}.ssm_f_b.weight") then glin(d, g, "{p}.ssm_f_b")? else none,
             # Kimi K3's one full-rank gate `ssm_g`.
@@ -2390,8 +2397,9 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
             rda: if g.tensors.contains("{p}.ssm_rda.weight") then glin(d, g, "{p}.ssm_rda")? else none,
             spa: arch == "raon1",
         ),
-        # llama.cpp's GLM-5.3-Flash and Raon-1 graphs norm them with 1e-6.
-        l2: if arch == "glm5-next" or arch == "raon1" then 0.000001 else 0.0,
+        # llama.cpp's GLM-5.3-Flash and Raon-1 graphs norm them with 1e-6;
+        # Raon-1 nano's code divides by the length, 1e-6 or more.
+        l2: if nano then 1e-12 elif arch == "glm5-next" or arch == "raon1" then 0.000001 else 0.0,
     )
 
 ## A layer that is only the gated delta net `g`, for the tests.

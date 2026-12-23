@@ -1,0 +1,212 @@
+use std.lane
+
+# The 2.5-bit type of ATX files (atx.ail), GGUF type 155, called `ATX2H`
+# here. Its rows are turned as those of the other ATX types.
+#
+# A tile is 16 rows by 256 columns: 16 halves, a scale a row; then, for
+# columns 0 to 127, 10 words of 32 bits a row, and the same for columns 128
+# to 255. A row's words are one ring of 320 bits, and step `i` of its 64 has
+# the 16 bits from bit `5 i` on as its state, which shares 11 of them with
+# the next. The state times `ATX2H_MUL`, kept to 32 bits, has eight digits
+# of 4 bits, the lowest first: the weight of the step's even column is the
+# sum of digits 3, 4 and 5, that of the odd one the sum of digits 2, 6 and
+# 7, each less 22.5 and times the scale. The numbers here are twice that, so
+# whole, and the scale is halved.
+
+FMT_ATX2H := 41
+
+ATX2H_MUL := 0x87d8d12d
+
+## The bytes of 256 weights of a row, and of a tile.
+ATX2H_BLOCK := 82
+ATX2H_TILE := 1312
+
+## The pair of columns (of 64) that each step is for.
+ATX2H_PAIRS := [i % 16 / 2 * 8 + [3, 1, 7, 5][i / 16] - i % 2 for i in 0..64]
+
+## The numbers of state `s`: of the even column and of the odd one.
+fn atx2h_value(s int)(int, int)
+    z := (s * ATX2H_MUL) & 0xffffffff
+    n := |k int| (z >> (4 * k)) & 15
+    (2 * (n(3) + n(4) + n(5)) - 45, 2 * (n(2) + n(6) + n(7)) - 45)
+
+## Where the scale of row `r` (of 16) and block `b` is in the tiles at `at`,
+## and its words for half `h` of the block's columns.
+fn atx2h_at(at int, b int, r int, h int)(int, int)
+    t := at + b * ATX2H_TILE
+    (t + 2 * r, t + 32 + 640 * h + 40 * r)
+
+## Row `r` of the matrix of `cols` columns at byte `at`: its numbers pushed
+## to `q`, and to `s` where the scale of each 256 is.
+fn atx2h_ints(mut q List[int], mut s List[int], d bytes, at int, cols int, r int)
+    pairs := ATX2H_PAIRS
+    rows := at + r / 16 * (16 * (cols / 256) * ATX2H_BLOCK)
+    for b in 0..cols / 256
+        s.push(atx2h_at(rows, b, r % 16, 0).0)
+        for h in 0..2
+            p := atx2h_at(rows, b, r % 16, h).1
+            o := q.len()
+            for _ in 0..128
+                q.push(0)
+            for i in 0..64
+                x := 5 * i
+                w := d.u32_le(p + 4 * (x / 32)) | (d.u32_le(p + 4 * ((x / 32 + 1) % 10)) << 32)
+                even, odd := atx2h_value((w >> (x % 32)) & 65535)
+                q[o + 2 * pairs[i]] = even
+                q[o + 2 * pairs[i] + 1] = odd
+
+## Tokens' inputs in the order of the steps, as 16-bit numbers, and for each
+## 256 columns their scale.
+struct Atx2hX
+    p List[u8]
+    s List[float]
+    n int
+
+fn atx2h_pack(xs List[List[float]], m QLin) Atx2hX
+    pairs := ATX2H_PAIRS
+    mut p := List[u8]()
+    mut s := List[float]()
+    p.reserve(2 * xs.len() * m.cols)
+    for x0 in xs
+        x := llama_in(x0, m)
+        for g in 0..m.cols / 256
+            mut big := 0.0
+            for j in 256 * g..256 * g + 256
+                big = big.max(x[j].abs())
+            # 256 numbers of 32767 times 45 are under 2^31.
+            k := if big > 0.0 then 32767.0 / big else 0.0
+            for h in 0..2
+                for i in 0..64
+                    j := 256 * g + 128 * h + 2 * pairs[i]
+                    p.push_u16_le((x[j] * k).round().to_int() & 65535)
+                    p.push_u16_le((x[j + 1] * k).round().to_int() & 65535)
+            s.push(big * 0.5 / 32767.0)
+    Atx2hX(p: p, s: s, n: xs.len())
+
+## The 128 numbers of the ring at `q`, in the order of its steps, to `w` from
+## `at` on as 16-bit numbers. `u` has room for the ring.
+fn atx2h_ring(mut w List[u8], at int, mut u List[u8], d bytes, q int)
+    # The ring and its start again.
+    a := lane.U8x32.load(d, q).as_i16x16()
+    a.store_u8(mut u, 0)
+    lane.U8x32.load(d, q + 8).as_i16x16().store_u8(mut u, 8)
+    a.store_u8(mut u, 40)
+    # The four bytes with each step's state, moved up to end at bit 31.
+    pick := lane.U8x32.from_words(
+        0x0302010003020100,
+        0x0403020104030201,
+        0x0605040305040302,
+        0x0706050406050403,
+    )
+    up := lane.I32x8.from_words(
+        0x0000080000010000,
+        0x0000020000004000,
+        0x0000800000001000,
+        0x0000200000000400,
+    )
+    mul := lane.I32x8.splat(ATX2H_MUL - 0x100000000)
+    low := lane.U8x32.splat(15)
+    lows := lane.U8x32.from_words(
+        0x0705040603010002,
+        0x0f0d0c0e0b09080a,
+        0x0705040603010002,
+        0x0f0d0c0e0b09080a,
+    )
+    highs := lane.U8x32.from_words(
+        0x0407060500030201,
+        0x0c0f0e0d080b0a09,
+        0x0407060500030201,
+        0x0c0f0e0d080b0a09,
+    )
+    low2 := lane.I8x32.from_words(
+        0x0202000202020002,
+        0x0202000202020002,
+        0x0202000202020002,
+        0x0202000202020002,
+    )
+    high2 := lane.I8x32.from_words(
+        0x0002020200020202,
+        0x0002020200020202,
+        0x0002020200020202,
+        0x0002020200020202,
+    )
+    mid := lane.I16x16.splat(45)
+    for h in 0..8
+        z := lane.I16x16
+            .load_u8(u, 5 * h)
+            .as_u8x32()
+            .permute64(0, 0, 0, 0)
+            .tbl(pick)
+            .as_i32x8()
+            .wrapping_mul(up)
+            .as_u8x32()
+            .shr32(16)
+            .as_i32x8()
+            .wrapping_mul(mul)
+            .as_u8x32()
+        z
+            .bit_and(low)
+            .tbl(lows)
+            .madd_u8i8(low2)
+            .wrapping_add(z.shr32(4).bit_and(low).tbl(highs).madd_u8i8(high2))
+            .wrapping_sub(mid)
+            .store_u8(mut w, at + 32 * h)
+
+## The sum of the 256 numbers in `w` times the inputs from `a` on.
+fn atx2h_sum(w List[u8], p List[u8], a int) int
+    mut s := lane.I32x8.splat(0)
+    for j in 0..16
+        s = s.wrapping_add(
+            lane.I16x16.load_u8(w, 32 * j).madd_i16(lane.I16x16.load_u8(p, a + 32 * j)),
+        )
+    s.sum()
+
+## Rows `r0` to `r1 - 1` of `m` against each token of `x`, row by row
+## (`(r - r0) * n + t`), with no bias.
+fn atx2h_rows(d bytes, m QLin, x Atx2hX, r0 int, r1 int) List[float]
+    n := x.n
+    blocks := m.cols / 256
+    p := x.p
+    sc := x.s
+    mut ys := [0.0 for _ in 0..(r1 - r0) * n]
+    mut w := [0.to_u8() for _ in 0..512]
+    mut u := [0.to_u8() for _ in 0..72]
+    for r in r0..r1
+        rows := m.woff + r / 16 * blocks * ATX2H_TILE
+        for b in 0..blocks
+            s, q := atx2h_at(rows, b, r % 16, 0)
+            atx2h_ring(mut w, 0, mut u, d, q)
+            atx2h_ring(mut w, 256, mut u, d, q + 640)
+            f := d.f16_le(s)
+            for t in 0..n
+                i := t * blocks + b
+                ys[(r - r0) * n + t] += atx2h_sum(w, p, 512 * i).to_float() * (f * sc[i])
+    ys
+
+# ---- Tests ----
+
+@test fn atx2h_values()
+    # 0x87d8d12d: digits d, 2, 1, d, 8, d, 7 and 8 from the lowest.
+    assert_eq(atx2h_value(0), (-45, -45))
+    assert_eq(atx2h_value(1), (2 * (13 + 8 + 13) - 45, 2 * (1 + 7 + 8) - 45))
+    mut seen := ATX2H_PAIRS
+    seen.sort()
+    assert_eq(seen, [i for i in 0..64])
+    assert_eq(ATX2H_PAIRS[0..4], [3, 2, 11, 10])
+    assert_eq(ATX2H_PAIRS[62..64], [61, 60])
+
+@test fn atx2h_ring_is_the_plain_reading()
+    d := atx_test_matrix("ATX2H", 16, 256)
+    mut w := [0.to_u8() for _ in 0..256]
+    mut u := [0.to_u8() for _ in 0..72]
+    pairs := ATX2H_PAIRS
+    for r in 0..16
+        mut q := List[int]()
+        mut s := List[int]()
+        atx2h_ints(mut q, mut s, d, 0, 256, r)
+        assert_eq(s, [2 * r])
+        for h in 0..2
+            atx2h_ring(mut w, 0, mut u, d, 32 + 640 * h + 40 * r)
+            for i in 0..64
+                assert_eq(w.i16_le(4 * i), q[128 * h + 2 * pairs[i]])
+                assert_eq(w.i16_le(4 * i + 2), q[128 * h + 2 * pairs[i] + 1])
