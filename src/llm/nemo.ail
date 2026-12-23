@@ -1,0 +1,414 @@
+# NemoChonk's decoder as llama.cpp's `nemochonk` graph runs it
+# (src/models/nemochonk.cpp). The residual is three streams: a sublayer reads
+# their weighted sum (`hc_*_read`), normed, and its output goes back to
+# them, `s = mix s + write y` (`hc_*_mix`, `hc_*_write`), one weight a
+# stream for every feature.
+#
+# An attention layer has one key and value head and no rotation, and past
+# `attention.indexer.top_k` positions reads those its lightning indexer picks
+# (dsa.ail; the indexer's queries come from a LayerNorm of the layer's input).
+#
+# A recurrent layer (`attention.head_count_kv` 0) is a gated delta net
+# (gdn.ail) that learns `NEMO_HH` keys and values a token instead of one,
+# decays before the first and reads after the last (`nemo_advance`). Each
+# head's outputs times SiLU of the gate are then RMS-normed (gdn.ail's norm
+# comes before its gate).
+#
+# The MLP is `relu(16 tanh(u / 16))^2` of the up product alone (`nemo_act`),
+# or experts of that kind in a latent width, which with their router read
+# the streams as the attention found them (`hc_moe_read`); their sum is
+# normed, projected back and added to a shared expert's. A layer may have
+# no MLP. The multi-token prediction block is left out.
+
+## The updates a token of a recurrent layer, and the limit of the MLPs'
+## activation (llama.cpp's loader sets both).
+NEMO_HH := 3
+
+NEMO_CLAMP := 16.0
+
+## A sublayer's part of the residual streams: its reading weights, its
+## writing weights and the streams' mix, row by row.
+struct NemoHc
+    read List[float]
+    write List[float]
+    mix List[float]
+
+pub struct NemoLayer
+    att NemoHc
+    ## Of the MLP; empty where the layer has none.
+    mlp NemoHc
+    ## The experts' reading weights, their input's norm and their sum's;
+    ## empty for a dense MLP.
+    moe_read List[float]
+    pre_norm List[float]
+    routed_norm List[float]
+    ## A recurrent layer's `attn_gate`, `ssm_beta` and `ssm_alpha`, in this order;
+    ## empty for an attention layer.
+    rec List[QLin]
+
+pub struct Nemo
+    layers List[NemoLayer]
+    head_read List[float]
+    ## The lowest log decay a token (`ssm.decay_min`), 0 for none.
+    decay_min float
+
+## Whether `m` is NemoChonk.
+fn is_nemo(m Model) bool
+    m.nemo != none
+
+## The streams `s` (a list each) read by the weights `w`.
+fn nemo_read(s List[List[float]], w List[float]) List[float]
+    [s[0][i] * w[0] + s[1][i] * w[1] + s[2][i] * w[2] for i in 0..s[0].len()]
+
+## The streams after a sublayer's output `y`: `mix s + write y`.
+fn nemo_write(s List[List[float]], hc NemoHc, y List[float]) List[List[float]]
+    mut out := List[List[float]]()
+    for r in 0..3
+        mut x := nemo_read(s, hc.mix[3 * r..3 * r + 3])
+        for i in 0..y.len()
+            x[i] += hc.write[r] * y[i]
+        out.push(x)
+    out
+
+## The MLPs' activation: the square of ReLU of `16 tanh(u / 16)`.
+fn nemo_act(u List[float]) List[float]
+    [if a > 0.0 then (NEMO_CLAMP * (a / NEMO_CLAMP).tanh()).pow(2.0) else 0.0 for a in u]
+
+## Each matrix of `qs` times each of `xs`: by matrix, then token.
+fn nemo_prods(m Model, qs List[QLin], xs List[List[float]]) List[List[List[float]]]
+    if xs.len() == 1
+        return [[y] for y in matvecs(m.d, qs, m.bf, xs[0])]
+    matvecs_k(m.d, qs, m.bf, xs)
+
+## Feeds position `t` of `st`'s history to its state (`gdn_advance` for
+## `NEMO_HH` updates a token): the heads' outputs. A position's channels are
+## the queries, then every update's keys, then every update's values; its
+## numbers in `gb` are the decays (logs), then every update's rates.
+fn nemo_advance(g Gdn, st ref GdnState, t int) List[float]
+    c := gdn_conv_at(g, st, t)
+    nh := g.nv
+    kd := nh * g.hk
+    at := (t - st.h0) * gdn_gbw(g)
+    gb := st.gb[at..at + gdn_gbw(g)]
+    # ggml's state is square: its scale is the key's width's.
+    scale := 1.0 / g.hk.to_float().sqrt()
+    heads := [nemo_head(g, st.s[h], c, gb, h, kd, scale) par for h in 0..nh]
+    st.s = heads
+    st.n = t + 1
+    if gdn_copy_due(st, st.n)
+        gdn_keep_s(st, st.n, g.dc - 1)
+    hs := g.hv * g.hk
+    [heads[h][hs + j] for h in 0..nh for j in 0..g.hv]
+
+## Head `h`'s next state, with its outputs last (`gdn_head`).
+fn nemo_head(
+    g Gdn,
+    s0 List[float],
+    c List[float],
+    gb List[float],
+    h int,
+    kd int,
+    scale float,
+) List[float]
+    q := l2n(c[h * g.hk..(h + 1) * g.hk], g.l2)
+    mut s := s0
+    for r in 0..g.hh
+        kb := kd * (1 + r) + h * g.hk
+        k := l2n(c[kb..kb + g.hk], g.l2)
+        dec := if r == 0 then gb[h].exp() else 1.0
+        s = gdn_head(
+            s,
+            q,
+            k,
+            c,
+            kd * (1 + g.hh) + (r * g.nv + h) * g.hv,
+            [dec for _i in 0..g.hk],
+            gb[g.nv * (1 + r) + h],
+            g.hv,
+            g.hk,
+            scale,
+        )
+    s
+
+## A token's decays and rates (`GdnState.gb`) from its `ssm_alpha` and
+## `ssm_beta` products.
+fn nemo_gb(g Gdn, decay_min float, al List[float], be List[float]) List[float]
+    mut out := [softplus1(al[h] + g.dt[h]) * g.a[h] for h in 0..g.nv]
+    if decay_min < 0.0
+        out = [x.max(decay_min).min(0.0) for x in out]
+    out.extend([1.0 / (1.0 + (-b).exp()) for b in be])
+    out
+
+## A recurrent layer's outputs for the normed inputs `hs` of a pass's tokens.
+fn nemo_rec(m Model, nk Nemo, li int, hs List[List[float]], st ref GdnState) List[List[float]]
+    l := m.layers[li]
+    g := l.gdn else unreachable("nemochonk: a recurrent layer without its delta net")
+    rec := nk.layers[li].rec
+    # A state read from a prefix file is by rows; positions after a cut are
+    # not yet replayed (`gdn_catch_up`).
+    gdn_by_cols(g, st)
+    while st.n < gdn_hend(st)
+        _o := nemo_advance(g, st, st.n)
+    ps := nemo_prods(m, [l.q, l.k, l.v, rec[0], rec[1], rec[2]], hs)
+    mut ins := List[List[float]]()
+    for t in 0..hs.len()
+        gdn_hpush(st, ps[0][t].concat(ps[1][t]).concat(ps[2][t]))
+        st.gb.extend(nemo_gb(g, nk.decay_min, ps[5][t], ps[4][t]))
+        o := nemo_advance(g, st, gdn_hend(st) - 1)
+        mut y := List[float]()
+        for h in 0..g.nv
+            b := h * g.hv
+            x := [o[b + j] * silu1(ps[3][t][b + j]) for j in 0..g.hv]
+            y.extend(rms(x, g.norm[b..b + g.hv], m.cfg.eps))
+        ins.push(y)
+    nemo_prods(m, [l.o], ins)[0]
+
+## An attention layer's outputs for the normed inputs `hs` of a pass's
+## tokens.
+fn nemo_att(m Model, d Dsa, li int, hs List[List[float]], mut c Cache) List[List[float]]
+    l := m.layers[li]
+    ix := d.layers[li] else unreachable("nemochonk: an attention layer without an indexer")
+    no := List[float]()
+    ps := nemo_prods(m, [l.q, l.k, l.v], hs)
+    mut atts := List[List[float]]()
+    for t in 0..hs.len()
+        n := c.pos + t + 1
+        kv_add1(mut c.kv[li], ps[1][t], ps[2][t], m)
+        c.conv[li].v.extend(dsa_key(m, d, ix, hs[t], no, no, c.f16))
+        sel := if n > d.top_k then dsa_pick(
+            m,
+            d,
+            ix,
+            layer_norm(hs[t], ix.qn, ix.qnb, d.eps),
+            hs[t],
+            no,
+            no,
+            c.conv[li].v,
+            n,
+        ) else List[int]()
+        atts.push(dsa_attend(m, d.top_k, l, ps[0][t], c.kv[li], sel, n))
+    nemo_prods(m, [l.o], atts)[0]
+
+## The MLP's outputs: `hs` its normed inputs, `rs` the experts' (empty for
+## a dense MLP).
+fn nemo_mlp(
+    m Model,
+    nl NemoLayer,
+    l Layer,
+    hs List[List[float]],
+    rs List[List[float]],
+) List[List[float]]
+    mo := l.moe else
+        us := nemo_prods(m, [l.up], hs)[0]
+        return nemo_prods(m, [l.down], [nemo_act(u) for u in us])[0]
+    lats := nemo_prods(m, [mo.lat[0]], rs)[0]
+    ys := [rms(moe_fwd(m, mo, lats[t], rs[t]), nl.routed_norm, m.cfg.eps) for t in 0..rs.len()]
+    mut out := nemo_prods(m, [mo.lat[1]], ys)[0]
+    lat_sh_in(m, mo, hs, mut out)
+    out
+
+## Feeds `toks` at `c.pos..` through NemoChonk together and returns each
+## token's last hidden state (the head's reading of the streams, not normed).
+fn nemo_steps(m Model, nk Nemo, mut c Cache, toks List[int]) List[List[float]]
+    eps := m.cfg.eps
+    nt := toks.len()
+    d := m.dsa else unreachable("nemochonk: no indexer")
+    mut ss := List[List[List[float]]]()
+    for tok in toks
+        x := embed_row(m, tok)
+        ss.push([x, x, x])
+    for li in 0..m.cfg.n_layers
+        l := m.layers[li]
+        nl := nk.layers[li]
+        hs := [rms(nemo_read(ss[t], nl.att.read), l.ln1, eps) par for t in 0..nt]
+        moe := not nl.moe_read.is_empty()
+        rs := if moe then [
+            rms(nemo_read(ss[t], nl.moe_read), nl.pre_norm, eps) par
+            for t in 0..nt
+        ] else List[List[float]]()
+        ys := if has_gdn(l) then nemo_rec(
+            m,
+            nk,
+            li,
+            hs,
+            c.gdn[li],
+        ) else nemo_att(m, d, li, hs, mut c)
+        ss = [nemo_write(ss[t], nl.att, ys[t]) par for t in 0..nt]
+        if nl.mlp.read.is_empty()
+            continue
+        h2 := [rms(nemo_read(ss[t], nl.mlp.read), l.ln2, eps) par for t in 0..nt]
+        dn := nemo_mlp(m, nl, l, h2, rs)
+        ss = [nemo_write(ss[t], nl.mlp, dn[t]) par for t in 0..nt]
+    c.pos += nt
+    [nemo_read(ss[t], nk.head_read) par for t in 0..nt]
+
+## `nk` in the 8-bit activation mode or not (`set_act8`; the layers' own
+## matrices are set with the others').
+fn nemo_set_act8(nk Nemo, on bool) Nemo
+    mut out := nk
+    for i in 0..out.layers.len()
+        out.layers[i].rec = [act8_of(q, on) for q in nk.layers[i].rec]
+    out
+
+## Layer `i` of a NemoChonk file of architecture `arch`, `fill` in the
+## places of the matrices it lacks.
+fn gnemo_layer(d bytes, g Gguf, arch str, i int, dim int, fill QLin) Layer ! Fail
+    p := "blk.{i}"
+    mut l := Layer(
+        q: glin(d, g, "{p}.attn_q")?,
+        k: glin(d, g, "{p}.attn_k")?,
+        v: glin(d, g, "{p}.attn_v")?,
+        o: glin(d, g, "{p}.attn_output")?,
+        gate: fill,
+        up: fill,
+        down: fill,
+        ln1: gvec(d, g, "{p}.attn_norm.weight")?,
+        ln2: gvec_opt(d, g, "{p}.ffn_norm.weight")?,
+        gated: false,
+        rope: false,
+    )
+    if g.tensors.contains("{p}.ssm_alpha.weight")
+        l.gdn = gnemo_gdn(d, g, arch, p, l)?
+    if g.tensors.contains("{p}.ffn_gate_inp.weight")
+        l.moe = gmoe(d, g, arch, p, i, dim)?
+    elif not l.ln2.is_empty()
+        l.up = glin(d, g, "{p}.ffn_up")?
+        l.down = glin(d, g, "{p}.ffn_down")?
+    l
+
+## The delta net of the recurrent layer `l` of prefix `p`.
+fn gnemo_gdn(d bytes, g Gguf, arch str, p str, l Layer) Gdn ! Fail
+    nh := meta_int(g, "{arch}.ssm.group_count")?
+    hk := meta_int(g, "{arch}.ssm.state_size")?
+    inner := meta_int(g, "{arch}.ssm.inner_size")?
+    dc := meta_int(g, "{arch}.ssm.conv_kernel")?
+    if nh < 1 or hk < 1 or dc < 1 or inner % nh != 0
+        return Fail(msg: "{p}: {nh} heads of {inner} values are not supported")
+    gd := Gdn(
+        w: gvec(d, g, "{p}.ssm_conv1d.weight")?,
+        dc: dc,
+        dt: gvec(d, g, "{p}.ssm_dt.bias")?,
+        a: gvec(d, g, "{p}.ssm_a.weight")?,
+        norm: gvec(d, g, "{p}.ssm_norm.weight")?,
+        nk: nh,
+        nv: nh,
+        hk: hk,
+        hv: inner / nh,
+        l2: 0.000001,
+        hh: NEMO_HH,
+    )
+    if gd.w.len() != gdn_conv(gd) * dc
+        return Fail(msg: "{p}.ssm_conv1d: {gd.w.len()} taps, expected {gdn_conv(gd)} channels of {dc}")
+    if l.q.rows != nh * hk or l.k.rows != NEMO_HH * nh * hk or l.v.rows != NEMO_HH * inner
+        return Fail(msg: "{p}: queries, keys and values of {l.q.rows}, {l.k.rows} and {l.v.rows} for {nh} heads")
+    if gd.dt.len() != nh or gd.a.len() != nh or gd.norm.len() != inner
+        return Fail(msg: "{p}: decays and norm of {gd.dt.len()}, {gd.a.len()} and {gd.norm.len()} numbers for {nh} heads")
+    mut out := gd
+    out.wt = gdn_taps(gd.w, dc)
+    out
+
+## The streams' weights of sublayer `k` (`attn`, `ffn`) of prefix `p`.
+fn gnemo_hc(d bytes, g Gguf, p str, k str) NemoHc ! Fail
+    hc := NemoHc(
+        read: gvec(d, g, "{p}.hc_{k}_read.weight")?,
+        write: gvec(d, g, "{p}.hc_{k}_write.weight")?,
+        mix: gvec(d, g, "{p}.hc_{k}_mix.weight")?,
+    )
+    if hc.read.len() != 3 or hc.write.len() != 3 or hc.mix.len() != 9
+        return Fail(msg: "{p}.hc_{k}: not the weights of three streams")
+    hc
+
+## NemoChonk's own tensors of a GGUF file.
+fn gload_nemo(d bytes, g Gguf, arch str, layers List[Layer]) Nemo ! Fail
+    if meta_int(g, "{arch}.hyper_connection.count")? != 3
+        return Fail(msg: "{arch}: only three residual streams are supported")
+    mut ls := List[NemoLayer]()
+    for i in 0..layers.len()
+        p := "blk.{i}"
+        l := layers[i]
+        mut nl := NemoLayer(
+            att: gnemo_hc(d, g, p, "attn")?,
+            mlp: NemoHc(read: [], write: [], mix: []),
+            moe_read: [],
+            pre_norm: [],
+            routed_norm: [],
+            rec: [],
+        )
+        if not l.ln2.is_empty()
+            nl.mlp = gnemo_hc(d, g, p, "ffn")?
+        if has_moe(l)
+            nl.moe_read = gvec(d, g, "{p}.hc_moe_read.weight")?
+            nl.pre_norm = gvec(d, g, "{p}.ffn_pre_exp_norm.weight")?
+            nl.routed_norm = gvec(d, g, "{p}.ffn_routed_norm.weight")?
+        if gd := l.gdn
+            nl.rec = [
+                glin(d, g, "{p}.attn_gate")?,
+                glin(d, g, "{p}.ssm_beta")?,
+                glin(d, g, "{p}.ssm_alpha")?,
+            ]
+            if nl.rec[0].rows != gd.nv * gd.hv
+                or nl.rec[1].rows != gd.hh * gd.nv
+                or nl.rec[2].rows != gd.nv
+                return Fail(msg: "{p}: a gate, rates and decays of {nl.rec[0].rows}, {nl.rec[1].rows} and {nl.rec[2].rows} for {gd.nv} heads")
+        ls.push(nl)
+    Nemo(
+        layers: ls,
+        head_read: gvec(d, g, "hc_head_read.weight")?,
+        decay_min: meta_float(g, "{arch}.ssm.decay_min", 0.0),
+    )
+
+# ---- Tests ----
+
+@test fn nemo_streams_mix_and_take_the_output()
+    s := [[1.0, 2.0], [10.0, 20.0], [100.0, 200.0]]
+    assert_eq(nemo_read(s, [1.0, 0.5, 0.0]), [6.0, 12.0])
+    hc := NemoHc(
+        read: [],
+        write: [1.0, 0.0, 2.0],
+        mix: [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+    )
+    assert_eq(nemo_write(s, hc, [3.0, 4.0]), [[13.0, 24.0], [1.0, 2.0], [106.0, 208.0]])
+
+@test fn nemo_act_is_bounded()
+    y := nemo_act([-3.0, 0.5, 1000.0])
+    assert_eq(y[0], 0.0)
+    assert((y[1] - 0.25).abs() < 0.001)
+    assert((y[2] - 256.0).abs() < 1e-9)
+
+## A state of one head after a cut is that of a run that never went past
+## it.
+@test fn nemo_state_replays()
+    g := Gdn(
+        w: [1.0 for _i in 0..11],
+        dc: 1,
+        wt: gdn_taps([1.0 for _i in 0..11], 1),
+        dt: [0.0],
+        a: [-0.5],
+        norm: [1.0],
+        nk: 1,
+        nv: 1,
+        hk: 2,
+        hv: 1,
+        l2: 0.000001,
+        hh: 3,
+    )
+    a := nemo_test_state()
+    want := nemo_test_run(g, [0, 1, 2], a)
+    b := nemo_test_state()
+    _o := nemo_test_run(g, [0, 1, 4, 5], b)
+    gdn_cut(b, 2)
+    while b.n < gdn_hend(b)
+        _r := nemo_advance(g, b, b.n)
+    assert_eq(nemo_test_run(g, [2], b), want)
+
+fn nemo_test_state() ref GdnState
+    ref GdnState(hist: [], gb: [], s: [[0.0, 0.0, 0.0]], n: 0, ck: [], w: 11, nv2: 4, cols: 1)
+
+## Feeds rows made of the numbers `ts` to `st`: the last outputs.
+fn nemo_test_run(g Gdn, ts List[int], st ref GdnState) List[float]
+    mut o := List[float]()
+    for t in ts
+        gdn_hpush(st, [((t * 7 + i * 3) % 5).to_float() - 1.5 for i in 0..11])
+        st.gb.extend(nemo_gb(g, -1.0, [0.3], [0.1, 0.2, 5.0]))
+        o = nemo_advance(g, st, gdn_hend(st) - 1)
+    o

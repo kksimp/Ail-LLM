@@ -102,6 +102,9 @@ pub struct Gdn
     ## the query, key, value and z rows of each key head together
     ## (`gdn_unfuse`), and its `k` the same matrix, not used.
     fused bool = false
+    ## The keys and values a token learns, one after the other (NemoChonk's
+    ## Householder updates, nemo.ail, whose layers alone have more than one).
+    hh int = 1
 
 ## `g` with its own matrices (`alpha`, KDA's) in the 8-bit activation mode
 ## or not (`set_act8`; `q` to `o` are the layer's).
@@ -124,7 +127,7 @@ fn gdn_set_act8(g Gdn, on bool) Gdn
         if rd := k0.rda
             k.rda = act8_of(rd, on)
         out.kda = k
-    out.f32 = gdn_f32_mode(on)
+    out.f32 = gdn_f32_mode(on) and g.hh == 1
     out
 
 ## Whether gated delta nets keep their state in single precision under
@@ -233,7 +236,7 @@ GDN_FOLD := 8
 GDN_REPLAY := 32
 
 fn gdn_conv(g Gdn) int
-    2 * g.nk * g.hk + g.nv * g.hv
+    (1 + g.hh) * g.nk * g.hk + g.hh * g.nv * g.hv
 
 ## Whether `l` is a gated-delta-net layer.
 fn has_gdn(l Layer) bool
@@ -338,7 +341,7 @@ fn gdn_rda(g Gdn) bool
 ## The numbers a position of `GdnState.gb`: the gates, the rates, and the
 ## value scales where `gdn_rda`.
 fn gdn_gbw(g Gdn) int
-    gdn_gates(g) + (if gdn_rda(g) then 2 * g.nv else g.nv)
+    gdn_gates(g) + (if gdn_rda(g) then 2 * g.nv else g.hh * g.nv)
 
 ## The value channels of `c` (after the queries' and keys' `kd`) times
 ## their heads' scales `vs`, `hv` a head.
@@ -402,7 +405,7 @@ fn gdn_cut(st ref GdnState, n int)
             gdn_hpop(st)
         st.gb = st.gb[0..(n - st.h0) * st.nv2]
     if st.n > n
-        if gdn_un_ok(st, n) and (last < 0 or st.un > st.ckp[last])
+        if gdn_un_ok(st, n) and (last < 0 or st.un >= st.ckp[last])
             # The last run's start (moved, no copy).
             st.n = st.un
             st.s = gdn_moved(mut st.us)
@@ -558,8 +561,9 @@ fn gdn_kept(st ref GdnState, pos int, tl int, real bool, qkv List[List[float]], 
             _t := st.ckt.remove_at(j)
             if j < st.ck32.len()
                 _d := st.ck32.remove_at(j)
-    if st.ckp.len() >= 2
-        gdn_drop(st, st.ckp[st.ckp.len() - 2] - tl, qkv, t0)
+    from := st.ckp.len() - (if st.ckmax == 1 then 1 else 2)
+    if from >= 0
+        gdn_drop(st, st.ckp[from] - tl, qkv, t0)
 
 ## Which of the copies at `ps` (oldest first, the last at `now`) stay: the
 ## oldest of each `gdn_ck_bucket`, then at most `max` of them, the newest,
@@ -585,16 +589,19 @@ fn gdn_thin(ps List[int], now int, s int, max int) List[bool]
 
 ## A one-shot run's states (`ssm_no_marks`): its cuts (drafts the model did
 ## not choose, the prompt's last token fed again) stay within its last pass,
-## so each state keeps its last two copies (one may fall inside the pass) and
-## the history from the older of them, not about log2(pos) copies and up to
-## `GDN_DROP` positions more (Qwen3.5 0.8B: 38 MB a copy, 0.9 MB a position).
+## so each state keeps few copies and the history from the oldest of them, not
+## about log2(pos) copies and up to `GDN_DROP` positions more (Qwen3.5 0.8B:
+## 38 MB a copy, 0.9 MB a position; half that in singles). A state in singles
+## keeps one, from no later than the pass's start or, in a long pass, from
+## before its end (`gdn_start_copy`, `gdn_ck_inner`); the others their last two
+## (one may fall inside the pass).
 ## Only how much is kept changes, never the numbers.
 pub fn gdn_one_shot(mut c Cache)
     for li in 0..c.gdn.len()
         gdn_one_shot_st(c.gdn[li])
 
 fn gdn_one_shot_st(st ref GdnState)
-    st.ckmax = 2
+    st.ckmax = if st.s32.is_empty() then 2 else 1
 
 ## The end of the positions on the history of `st`.
 fn gdn_hend(st ref GdnState) int
@@ -733,6 +740,9 @@ pub fn gdn_rest(c Cache)
         gdn_rest_st(c.gdn[li])
 
 fn gdn_rest_st(st ref GdnState)
+    # The last pass's start and the lists kept for the next one: only drafts
+    # in flight go back to it, and a copy serves a later cut.
+    gdn_un_drop(st)
     if st.w == 0 or st.ckp.is_empty()
         return
     p := st.ckp[st.ckp.len() - 1] - st.tl
@@ -747,6 +757,12 @@ pub fn gdn_bytes(c Cache) int
             n += st.s[i].len() * 8
         for i in 0..st.s32.len()
             n += st.s32[i].len() * 4
+        for i in 0..st.us.len()
+            n += st.us[i].len() * 8
+        for i in 0..st.us32.len()
+            n += st.us32[i].len() * 4
+        for i in 0..st.sp32.len()
+            n += st.sp32[i].len() * 4
         for i in 0..st.ck.len()
             for k in 0..st.ck[i].len()
                 n += st.ck[i][k].len() * 8
@@ -765,7 +781,24 @@ GDN_DROP_ONE := 32
 ## Whether `st` keeps a copy after `n` positions (a multiple of `GDN_CK`
 ## past every copy it has).
 fn gdn_copy_due(st ref GdnState, n int) bool
-    n % GDN_CK == 0 and (st.ckp.is_empty() or st.ckp[st.ckp.len() - 1] < n)
+    st.ckmax != 1 and n % GDN_CK == 0 and (st.ckp.is_empty() or st.ckp[st.ckp.len() - 1] < n)
+
+## The copy of a state that keeps one (`gdn_one_shot`), taken before a pass of `nt` positions once `GDN_CK` have gone by since
+## the last: every cut the pass can see then goes back to its start or later. A pass of more than `GDN_CK` makes its own
+## inside (`gdn_ck_inner`).
+fn gdn_start_copy(g Gdn, st ref GdnState, nt int)
+    if st.ckmax != 1 or nt > GDN_CK
+        return
+    last := if st.ckp.is_empty() then 0 else st.ckp[st.ckp.len() - 1]
+    if st.n - last >= GDN_CK
+        gdn_keep_s(st, st.n, g.dc - 1)
+
+## Whether a run of `nt` positions makes a copy after `n`, its `t`-th: `gdn_copy_due`, or for a state that keeps one, those
+## of a long run before its end (its last token may be fed again).
+fn gdn_ck_inner(st ref GdnState, n int, t int, nt int) bool
+    if st.ckmax != 1
+        return gdn_copy_due(st, n)
+    nt > GDN_CK and t < nt and n % GDN_CK == 0 and (st.ckp.is_empty() or st.ckp[st.ckp.len() - 1] < n)
 
 ## SiLU.
 fn silu1(x float) float
@@ -1187,6 +1220,7 @@ fn gdn_token(g Gdn, p List[List[float]], st ref GdnState, eps float) List[float]
         mut one := [p[0]]
         return gdn_run(g, mut one, [p[1]], [p[2]], [], st, eps)[0]
     gdn_by_cols(g, st)
+    gdn_start_copy(g, st, 1)
     if gdn_fuses(g, st)
         return gdn_token32(g, p, st, eps)
     t := gdn_push(g, p, st)
@@ -1418,6 +1452,7 @@ fn gdn_run32(
     nn := qkv.len()
     nt := nr + nn
     t0 := st.n
+    gdn_start_copy(g, st, nt)
     gdn_hmode(g, st)
     st.hist32.reserve(nn)
     for t in 0..nn
@@ -1522,6 +1557,7 @@ fn gdn_run_on(
     nr int,
 ) List[List[float]]
     t0 := st.n
+    gdn_start_copy(g, st, nr + qkv.len())
     # Positions past the `nr` (a replay in parts) go back on the history
     # after the run.
     mut rest := List[List[float]]()
@@ -1576,10 +1612,10 @@ fn gdn_run_on(
     ks := [gdn_l2s_at(g, cs[t], kd, eps) par for t in 0..nt]
     ges := [exps(gbs[t], ng) par for t in 0..nt]
     # The copies the run makes: after the positions `GDN_CK` divides past
-    # every copy kept (`gdn_copy_due`).
+    # every copy kept (`gdn_ck_inner`).
     mut cks := List[int]()
     for t in 0..nt
-        if gdn_copy_due(st, t0 + t + 1)
+        if gdn_ck_inner(st, t0 + t + 1, t + 1, nt)
             cks.push(t)
     # Only the copies the thinning keeps past the run's end are made; the
     # others stand in empty, so the kept positions are those of one by one.
@@ -2134,12 +2170,11 @@ fn rec_layer_fwd(m Model, l Layer, x List[float], mut c Cache, li int) List[floa
         if al := g.alpha
             p0[2] = p0[2].concat(matvec(m.d, al, m.bf, h))
         p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
-        y := gdn_token(g, p, c.gdn[li], cfg.eps)
-        o := post_norm(m, matvec(m.d, l.o, m.bf, y), l.post1)
-        x2 := [x[i] + o[i] for i in 0..cfg.dim]
+        mut y := gdn_token(g, p, c.gdn[li], cfg.eps)
+        fold_gdn_out(m, g, mut y)
+        x2 := res_post(m, x, matvec(m.d, l.o, m.bf, y), l.post1)
         h2 := pre_norm(m, x2, l.ln2, l.ln2b)
-        dn := post_norm(m, mlp_one(m, l, h2, x), l.post2)
-        return [x2[i] + dn[i] for i in 0..cfg.dim]
+        return res_post(m, x2, mlp_one(m, l, h2, x), l.post2)
     x
 
 ## `layer_fwd_multi` for a recurrent layer: the products of every token at
@@ -2223,18 +2258,15 @@ fn gdn_tail(
     m Model,
     l Layer,
     xs List[List[float]],
-    ys List[List[float]],
+    ys0 List[List[float]],
     mut ns List[int],
 ) List[List[float]]
-    cfg := m.cfg
-    nt := xs.len()
-    mut os := matvecs_k_ns(m.d, [l.o], m.bf, ys, mut ns)[0]
-    post_norms(m, mut os, l.post1)
-    x2 := res_sums(xs, os, cfg.dim)
-    h2 := pre_norms(m, x2, l.ln2, l.ln2b)
-    mut dn := mlp_tokens(m, l, h2, xs, mut ns)
-    post_norms(m, mut dn, l.post2)
-    res_sums(x2, dn, cfg.dim)
+    ys := if m.fold != none then fold_gdn_outs(m, l, ys0) else ys0
+    os := matvecs_k_ns(m.d, [l.o], m.bf, ys, mut ns)[0]
+    mut h2 := List[List[float]]()
+    x2 := res_post_norms(m, xs, os, l.post1, l.ln2, l.ln2b, mut h2)
+    dn := mlp_tokens(m, l, h2, xs, mut ns)
+    res_posts(m, x2, dn, l.post2)
 
 ## Qwen3-Next's gated attention: the query rows of each head are its query
 ## then its gate (`hd` each); the queries alone, and the gates.
@@ -2585,6 +2617,45 @@ fn gdn_test_layer(g Gdn) Layer
             if i % 7 == 0
                 assert_eq(gdn_token(g, [qkv(at), z(at), ba(at)], b, 0.000001), want[at])
                 at += 1
+        # A one-shot run keeps one copy (`gdn_one_shot`): passes of 1 to 9 tokens cut back to all but the first, after a
+        # long one whose last token is fed again.
+        for long in [31, 32, 33, 64, 65, 96, 100]
+            o := ref new()
+            gdn_one_shot_st(o)
+            mut p := [qkv(j) for j in 0..long]
+            _l := gdn_run(g, mut p, [z(j) for j in 0..long], [ba(j) for j in 0..long], [], o, 0.000001)
+            gdn_cut(o, long - 1)
+            mut oa := long - 1
+            mut k := 0
+            while oa < 200
+                n := 1 + k * 5 % 9
+                kept := 1 + k * 3 % n
+                k += 1
+                mut q := [qkv(oa + j) for j in 0..n]
+                ys := gdn_run(g, mut q, [z(oa + j) for j in 0..n], [ba(oa + j) for j in 0..n], [], o, 0.000001)
+                assert_eq(ys, want[oa..oa + n])
+                oa += kept
+                gdn_cut(o, oa)
+                assert(o.ckp.len() <= (if f32 then 1 else 2))
+                assert(o.n > oa - 2 * GDN_CK and gdn_hlen(o) <= (if f32 then 3 * GDN_CK else 5 * GDN_CK))
+        # Set aside (`gdn_rest`): what the passes keep for the next one is
+        # counted (`gdn_bytes`) and dropped, and a cut into the last pass
+        # still replays to the same numbers.
+        for refused in [false, true]
+            mut q := [qkv(at + j) for j in 0..3]
+            _y := gdn_run(g, mut q, [z(at + j) for j in 0..3], [ba(at + j) for j in 0..3], [], b, 0.000001)
+            if refused
+                gdn_cut(b, at + 1)
+            c := Cache(kv: [], w: 0, pos: b.n, f16: false, i8: false, act8: false, act16: false, gdn: [b])
+            full := gdn_bytes(c)
+            kept := b.us.len() + b.us32.len() + b.sp32.len()
+            assert(kept > 0 or not f32 and refused)
+            gdn_rest(c)
+            assert(b.us.is_empty() and b.us32.is_empty() and b.sp32.is_empty() and b.un < 0)
+            assert(full - gdn_bytes(c) >= kept * 6 * 4)
+            gdn_cut(b, at + 1)
+            assert_eq(gdn_token(g, [qkv(at + 1), z(at + 1), ba(at + 1)], b, 0.000001), want[at + 1])
+            at += 2
 
 ## KDA with every key feature of a head given its head's gate input is the
 ## gated delta net with one gate a head: the same states, token after token.

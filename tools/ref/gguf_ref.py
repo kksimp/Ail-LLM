@@ -1572,6 +1572,9 @@ def main():
     elif arch == "minimax-01":
         from mm01_ref import Mm01Model
         m = Mm01Model(path)
+    elif arch == "nemochonk":
+        from nemo_ref import NemoModel
+        m = NemoModel(path)
     elif arch == "quark":
         from quark_ref import QuarkModel
         m = QuarkModel(path)
