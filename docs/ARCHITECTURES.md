@@ -78,7 +78,7 @@ key and value heads, RMSNorm and the SwiGLU MLP.
 LFM3 (`lfm3`) is LFM2 with sandwich norms on every layer (`post_attention_norm` after the
 short convolutions too), a window on the layers its `sliding_window_pattern` array marks and a
 sigmoid output gate of one value a head (`attn_gate` with a row a head, `src/llm/att_gate.ail`);
-Spark-X 2.5 (`spark2_5`) is a decoder with the same per-head gate, a window array and GELU.
+Spark-X 2.5 (`spark2_5`) is a decoder with the same per-head gate, a window array and the exact GELU (erf), as in llama.cpp since Dec 2026 (`ACT_GELU_ERF`).
 Maincoder (`maincoder`) norms q and k after the NORM-order rotation, so the norm weights are
 reordered with the features. PaddleOCR-VL (`paddleocr`) runs as a text decoder with the M-RoPE text
 positions, as Qwen2-VL. K2-Horizon (`k2-horizon`) is a dense decoder whose RMSNorms work on equal

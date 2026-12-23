@@ -391,7 +391,8 @@ class GModel(Model):
         # GLM 4 rotates pairs too, unless the file has M-RoPE sections (rows in NeoX order).
         self.rope_norm = arch in ROPE_NORM or (arch in ("glm4", "bailingmoe3")
                                                and f"{arch}.rope.dimension_sections" not in meta)
-        self.gelu = gemma or arch == "spark2_5"
+        self.gelu = gemma
+        self.gelu_erf = arch == "spark2_5"
         self.emb_scale = float(np.sqrt(self.dim)) if gemma or arch == "afmoe" else g("embedding_scale", 78.38367176906169 if arch == "grok" else 1.0)
         scale = g("attention.scale", 0.0)
         if arch == "grok":
@@ -1139,6 +1140,8 @@ class GModel(Model):
                 lim = L["swclamp"]
                 gc = np.minimum(gt, lim)
                 a = gc / (1.0 + np.exp(-gc)) * np.clip(u, -lim, lim)
+            elif self.gelu_erf:
+                a = 0.5 * gt * (1.0 + np.vectorize(math.erf)(gt * math.sqrt(0.5))) * u
             elif self.gelu:
                 a = 0.5 * gt * (1.0 + np.tanh(0.7978845608028654 * (gt + 0.044715 * gt ** 3))) * u
             else:
