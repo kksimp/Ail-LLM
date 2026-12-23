@@ -123,7 +123,7 @@ clamped both ways), which any architecture's file may carry (after the SiLU for 
 Ling 3 (`bailingmoe3`, Moon-Beam 2) is Kimi Linear's layout with three changes, each read from the
 file: the delta attention's decay is the safe gate `gate_lower_bound * sigmoid((f + dt) * A)`
 (`kda.safe_gate`) and its decay and output gates are full matrices (`ssm_f_a`, `ssm_g_a`, no `_b`);
-the latent attention layers rotate (NORM order) and gate each head's output by a sigmoid
+the latent attention layers rotate (NORM order; a vision file's text, with M-RoPE sections, NeoX) and gate each head's output by a sigmoid
 (`attn_gate`); the MoE is sigmoid-gated by groups with a shared expert after a dense first layer.
 Kimi K3 and K3.1 (`kimi-k3`, `kimi-k31`, `src/llm/kimik3.ail`) are Kimi Linear's layers with the
 decay `gate_lower_bound * sigmoid(-(f + dt) * A)`, one full-rank output gate (`ssm_g`), latent
