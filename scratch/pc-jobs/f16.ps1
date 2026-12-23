@@ -11,9 +11,9 @@ param(
     [int]$Reps = 5,
     [int[]]$Threads = @(1, 8, 12),
     [string]$Branch = 'claude/project-thread-8camsg',
-    [string]$Commit = 'bec80910d661af680b89df5868ca8da34628964f',
+    [string]$Commit = 'd52e3438fe39514cb73fd28e4f3e2eb41456856b',
     [string]$Main = '13e2990e9e88e447a47a98b83d812a92994481fe',
-    [string]$Kernel = 'e718a6919429a49a8f0db45bf0b14b1a8c742673',
+    [string]$Kernel = 'dc68d0ce621d2d16070e0b243e5e9fa583b15487',
     [string]$LlamaBench = '',
     [string]$Work = 'E:\AIL\f16pp'
 )
