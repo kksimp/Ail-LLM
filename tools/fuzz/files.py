@@ -158,7 +158,7 @@ def damage_gguf(rng, f):
     elif kind == "dims":
         t[1] = rng.choice([[], [0], t[1] + [1], t[1] + [2], [1] + t[1], t[1][:1], [1] * 1000, t[1] + [0]])
     elif kind == "ttype":
-        t[2] = rng.choice([0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 26, 27, 28, 30, 34, 35, 39, 40, 41, 142, 999])
+        t[2] = rng.choice([0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 26, 27, 28, 30, 34, 35, 39, 40, 41, 42, 43, 100, 101, 103, 142, 999])
     elif kind == "offset":
         t[4:] = [rng.choice([*INTS, 1, 16, 64])]
     elif kind == "tdrop":
@@ -246,20 +246,41 @@ def damage_json(rng, s):
 
 
 # The families of `mlx_dir`: qwen2 and Llama have a loader of their own, the others are read as GGUF.
-MLX_KINDS = ["qwen2", "llama", "qwen3", "gemma2", "phi3", "hunyuan_v1_dense", "lfm2"]
+MLX_KINDS = ["qwen2", "llama", "qwen3", "gemma2", "phi3", "hunyuan_v1_dense", "lfm2", "minimax_m3_vl"]
+# What a matrix is made of: bits, or one of MLX's small floats.
+MLX_BITS = [4, 4, 8, 2, 3, 5, 6, "mxfp4", "mxfp8", "nvfp4"]
 
-QK_NORMS = {"qwen3": ("q_norm", "k_norm"), "hunyuan_v1_dense": ("query_layernorm", "key_layernorm"), "lfm2": ("q_layernorm", "k_layernorm")}
+QK_NORMS = {"minimax_m3_vl": ("q_norm", "k_norm"), "qwen3": ("q_norm", "k_norm"), "hunyuan_v1_dense": ("query_layernorm", "key_layernorm"), "lfm2": ("q_layernorm", "k_layernorm")}
 
 
 def mlx_dir(seed=1, kind="qwen2", bits=4):
-    """The files of a small MLX directory of `bits` bits: 2 layers, 64 wide."""
+    """The files of a small MLX directory of `bits` bits or that kind of small floats:
+    2 layers, 64 wide (256 for NVFP4)."""
     rng = random.Random(seed)
-    dim, heads, kv, ffn = 64, 4, 2, 128
+    dim, heads, kv, ffn = 256 if bits == "nvfp4" else 64, 4, 2, 128
+    if bits == "nvfp4":
+        ffn = 512
     toks, types, merges = gf.bpe_vocab()
     n = len(toks)
     ts = {}
 
-    def q(name, rows, cols):
+    def q(name, rows, cols, stack=()):
+        if isinstance(bits, str):
+            wide = 8 if bits == "mxfp8" else 4
+            n = math.prod(stack) * rows
+            data = rng.randbytes(n * cols * wide // 8)
+            if wide == 8:
+                data = bytes(b & 0xB7 for b in data)
+            per, at = (16, 24) if bits == "nvfp4" else (32, 124)
+            ts[name + ".weight"] = ("U32", [*stack, rows, cols * wide // 32], data)
+            ts[name + ".scales"] = ("U8", [*stack, rows, cols // per], bytes(at + rng.randrange(4) for _ in range(n * cols // per)))
+            return
+        if stack:
+            n = math.prod(stack) * rows
+            ts[name + ".weight"] = ("U32", [*stack, rows, cols * bits // 32], rng.randbytes(n * cols * bits // 8))
+            for k, v in (("scales", 0.02), ("biases", -0.15)):
+                ts[f"{name}.{k}"] = ("F16", [*stack, rows, cols // 64], struct.pack("<e", v) * (n * cols // 64))
+            return
         ts[name + ".weight"] = ("U32", [rows, cols * bits // 32], rng.randbytes(rows * cols * bits // 8))
         for k, v in (("scales", 0.02), ("biases", -0.15)):
             ts[f"{name}.{k}"] = ("F16", [rows, cols // 64], struct.pack("<e", v) * (rows * cols // 64))
@@ -268,7 +289,8 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
         ts[name] = ("F16", m if isinstance(m, list) else [m], struct.pack("<e", v) * (math.prod(m) if isinstance(m, list) else m))
 
     lfm = kind == "lfm2"
-    one = 0.0 if kind == "gemma2" else 1.0
+    m3 = kind == "minimax_m3_vl"
+    one = 0.0 if kind == "gemma2" or m3 else 1.0
     q("model.embed_tokens", n, dim)
     vec("model.embedding_norm.weight" if lfm else "model.norm.weight", dim, one)
     for i in range(2):
@@ -295,7 +317,19 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
                         vec(f"{p}.self_attn.{k}_proj.bias", rows, 0.1)
             q(f"{p}.self_attn." + ("out_proj" if lfm else "o_proj"), dim, dim)
             for x in QK_NORMS.get(kind, ()):
-                vec(f"{p}.self_attn.{x}.weight", dim // heads, 1.0)
+                vec(f"{p}.self_attn.{x}.weight", dim // heads, 0.0 if m3 else 1.0)
+            if m3 and i == 1:
+                for k, rows in (("q", 2 * 16), ("k", 2 * 16)):
+                    q(f"{p}.self_attn.index_{k}_proj", rows, dim)
+                    vec(f"{p}.self_attn.index_{k}_norm.weight", 16, 0.0)
+        if m3 and i == 1:
+            s = f"{p}.block_sparse_moe"
+            q(f"{s}.gate", 4, dim)
+            vec(f"{s}.e_score_correction_bias", 4, 0.1)
+            for k, rows, cols in (("gate", ffn, dim), ("up", ffn, dim), ("down", dim, ffn)):
+                q(f"{s}.switch_mlp.{k}_proj", rows, cols, (4,))
+                q(f"{s}.shared_experts.{k}_proj", rows, cols)
+            continue
         if kind == "phi3":
             q(f"{p}.mlp.gate_up_proj", 2 * ffn, dim)
         else:
@@ -309,7 +343,12 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
     config = {"model_type": kind, "architectures": ["Qwen2ForCausalLM"], "hidden_size": dim, "num_hidden_layers": 2, "intermediate_size": ffn,
               "num_attention_heads": heads, "num_key_value_heads": kv, "vocab_size": n, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
               "max_position_embeddings": 512, "tie_word_embeddings": True, "eos_token_id": toks.index("<|im_end|>"), "torch_dtype": "bfloat16",
-              "quantization": {"group_size": 64, "bits": bits}}
+              "quantization": {"group_size": 32, "bits": 4, "mode": bits} if isinstance(bits, str) else {"group_size": 64, "bits": bits}}
+    if m3:
+        config.update(head_dim=dim // heads, rotary_dim=8, dense_intermediate_size=ffn, num_local_experts=4, num_experts_per_tok=2, moe_layer_freq=[0, 1],
+                      sparse_attention_config={"sparse_index_dim": 16, "sparse_num_index_heads": 2, "sparse_topk_blocks": 1, "sparse_block_size": 2,
+                                               "sparse_local_block": 1, "sparse_attention_freq": [0, 1]})
+        config = {"model_type": kind, "text_config": config, "quantization": config["quantization"]}
     if kind == "gemma2":
         config.update(head_dim=dim // heads, query_pre_attn_scalar=16, sliding_window=64, attn_logit_softcapping=50.0, final_logit_softcapping=30.0)
     if kind == "hunyuan_v1_dense":
@@ -406,7 +445,7 @@ def one(a, bases, i, work):
         f.write("hello the end, 123 naïve 日本 🎉\n<|im_start|>x<|im_end|>  \t")
     did = []
     if kind == "dir":
-        family, bits = rng.choice(MLX_KINDS), rng.choice([4, 4, 8, 2, 3, 5, 6])
+        family, bits = rng.choice(MLX_KINDS), rng.choice(MLX_BITS)
         files = mlx_dir(1, family, bits)
         did.append(f"{family} {bits} bits")
         for _ in range(rng.choice([1, 1, 2])):
@@ -494,7 +533,8 @@ def main():
         if a.kept:
             sys.exit(1 if kept(a, tmp) else 0)
         bases = {"qwen2-f32": gf.small(), "qwen2-q4_0": gf.small(ty=2), "qwen2-q8_0": gf.small(ty=8), "llama-spm": gf.small("llama", 8, spm=True),
-                 "moe-q4_0": gf.small("qwen3moe", 2, moe=True), "qwen2-q4_k": gf.small(ty=12)}
+                 "moe-q4_0": gf.small("qwen3moe", 2, moe=True), "qwen2-q4_k": gf.small(ty=12), "qwen2-rocm4": gf.small(ty=101), "qwen2-rocm4_2": gf.small(ty=100),
+                 "qwen2-rocm8": gf.small(ty=103)}
         bases = {k: v.to_bytes() for k, v in bases.items()}
         for f in a.base:
             with open(f, "rb") as h:

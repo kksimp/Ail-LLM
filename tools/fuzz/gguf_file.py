@@ -6,7 +6,8 @@ import struct
 STR, ARR = 8, 9
 FMT = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "B", 10: "Q", 11: "q", 12: "d"}
 # Bytes a block and values a block, by GGUF type number.
-BLOCK = {0: (4, 1), 1: (2, 1), 2: (18, 32), 3: (20, 32), 8: (34, 32), 12: (144, 256), 14: (210, 256), 30: (2, 1)}
+BLOCK = {0: (4, 1), 1: (2, 1), 2: (18, 32), 3: (20, 32), 8: (34, 32), 12: (144, 256), 14: (210, 256), 30: (2, 1),
+         100: (18, 32), 101: (17, 32), 103: (33, 32)}
 
 
 def pack(fmt, x):
@@ -163,6 +164,10 @@ def weights(rng, ty, dims):
     if ty in (1, 30):
         return struct.pack("<H", 0x3000 if ty == 1 else 0x3E00) * n
     per, block = BLOCK[ty]
+    if ty >= 100:
+        # ROCmFP: the codes, then the scale bytes (rocmfp.ail).
+        tail = {100: 2, 101: 1, 103: 1}[ty]
+        return b"".join(rng.randbytes(per - tail) + bytes([rng.randrange(20, 28)] * tail) for _ in range(n // block))
     # Blocks of random codes; the scales have to be small numbers.
     one = {2: b"\0\x2e", 8: b"\0\x20"}.get(ty)
     if one:
@@ -175,7 +180,7 @@ def small(arch="qwen2", ty=0, spm=False, moe=False, seed=1):
     """A File of architecture `arch` with random weights of GGUF type `ty`: 2 layers,
     64 wide (256 for the types of 256 values a block)."""
     rng = random.Random(seed)
-    dim = 256 if ty in (12, 14) else 64
+    dim = 256 if ty in (12, 14, 100) else 64
     heads, kv = 4, 2
     hd, ffn = dim // heads, dim * 2
     m = [["general.architecture", STR, arch], ["general.name", STR, "small"], ["general.alignment", 4, 32]]
