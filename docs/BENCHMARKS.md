@@ -65,15 +65,13 @@ ail-llm loads this file in 1.5 s, and its peak footprint (the memory the process
 | prompt, 696 tokens | 442 to 460 | not measured |
 | peak resident memory | **1.04 GB** | 2.1 GB |
 
-| CPU only | ail-llm, exact | ail-llm, `--act 8` | ail-llm, `--act 8 --q6 fast` | llama.cpp |
-|---|---|---|---|---|
-| decode | 26.3 to 28.2 | 43.0 to 44.0 | 44.8 to 48.0 | **48.2 to 48.6** |
-| prompt, 74 tokens | 43.0 to 44.5 | 97.9 | **101.8 to 106.8** | 75.0 to 80.9 (53 tokens) |
+| CPU only | ail-llm, `--act 8` | llama.cpp |
+|---|---|---|
+| prompt, 425 tokens | **216 to 220** | 87 to 96 |
+| decode, 128 tokens | 47.9 to 51.5 | 47.4 to 49.4 |
 
-The CPU rows ran in one session on 2026-12-04 (ail-llm 9f60205, AIL 39acac4c), with 4
-threads for both engines and a warm-up run first. `--q6 fast` gives its own tokens (one input scale
-per 256 for the Q6_K matrices); the other two ail-llm modes give the same tokens as each
-other on this prompt.
+The CPU rows are from 2026-12-23, three rounds in turn with 4 threads each. The two are level at decode: the
+difference is within the spread between rounds.
 
 ### 1.5B, ail-llm's CPU modes
 
@@ -85,6 +83,8 @@ No other engine in this table: these are ail-llm's two CPU modes on both files.
 | MLX 4-bit | `--act 8` | 51.6 to 51.9 | 152.6 | 129.5 to 133.2 |
 | Q4_K_M GGUF | exact | 26.3 to 28.2 | 43.0 to 44.5 | 36.8 to 38.7 |
 | Q4_K_M GGUF | `--act 8` | 43.0 to 44.0 | 97.9 | 87.8 to 94.9 |
+
+Measured in early December; the Q4_K_M file with `--act 8` is about twice as fast at prompts since (the table above).
 
 On the CPU ail-llm reads the weights in place from the mapped file, so the memory it owns
 stays under 100 MB on this model.
@@ -216,9 +216,8 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
 - **Starting a 7B model.** 26 to 28 s on the GGUF file and 42 to 47 s to load the aligned MLX file,
   against 5 to 17 s for the other engines. The MLX file's stacked matrices are still copied to the
   device ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
-- **CPU decode on GGUF files.** The exact mode runs at 55 to 58% of llama.cpp's speed,
-  `--act 8` at about 90%, and `--act 8 --q6 fast` 1 to 7% behind. Both 8-bit modes read the prompt faster than
-  llama.cpp; the exact mode reads it slower.
+- **The exact CPU mode on GGUF files.** At 55 to 58% of llama.cpp's decode speed in early December, and slower at
+  prompts; not timed again since. `--act 8` is level at decode and more than twice as fast at prompts.
 - **Memory on the MLX file on the GPU.** More resident memory than mlx-lm: an MLX matrix
   is stored in several parts, which ail-llm copies once into one device buffer.
 - **Speech recognition on an NVIDIA card.** Once loaded, a 90 s song takes 3.8 to 4.1 s on an RTX 3070, where

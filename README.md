@@ -30,6 +30,13 @@ Against [llama.cpp](https://github.com/ggml-org/llama.cpp), Q4_K_M GGUF files:
 | Qwen2.5-Coder-7B | decode | 19.9 to 20.1 | 19.8 to 19.9 |
 | Qwen2.5-Coder-7B | prompt | 82 to 85 | 52 to 117 |
 
+On the CPU alone, the same Q4_K_M file, 4 threads:
+
+| model | measure | ail-llm | llama.cpp |
+|---|---|---|---|
+| Qwen2.5-Coder-1.5B | decode | 47.9 to 51.5 | 47.4 to 49.4 |
+| Qwen2.5-Coder-1.5B | prompt | **216 to 220** | 87 to 96 |
+
 Peak memory on the GPU:
 
 | model | file | ail-llm | other engine |

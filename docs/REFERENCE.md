@@ -315,6 +315,13 @@ are a 45-token prompt and 96 tokens, drafts off; that prompt ran at 27.1 tok/s e
 39.4 with `--act 8` (not the 161-token prompt of the table, so those rows are kept). The
 Q4_0 file in the same run: decode 12.4 and 18.6 tok/s, prompt 18.7 and 28.4.
 
+CPU, 2026-12-23, main 922d0eb3, `--act 8`, 4 threads, a prompt of 425 tokens then 128 generated, three rounds in turn
+with Homebrew's llama.cpp (build 12359, b1b770d90, `-ngl 0 -dev none`, with Accelerate): prompt 216.1, 219.5, 218.7 tok/s
+against 95.4, 96.1, 86.7; decode 51.5, 49.5, 47.9 against 49.4, 47.4, 47.6. Load 3.1 at the start. In batches of 31
+(too small for its BLAS path) llama.cpp gave 84.0 and 46.6 in one run. Before, on 2026-12-04 (9f60205, AIL 39acac4c):
+prompt of 74 tokens 97.9, decode 43.0 to 44.0, and with `--q6 fast` 101.8 to 106.8 and 44.8 to 48.0; llama.cpp 75.0 to
+80.9 (53 tokens) and 48.2 to 48.6.
+
 ## Mac (M2, 8 GB), the other engines
 
 `./run.sh bench MODEL_DIR 96`, 161-token prompt, median of 3 cold runs, 2026-11-29.
