@@ -219,7 +219,9 @@ rotated features last, turned in pairs) with a sink logit a head and the output 
 `sigmoid(attn_gate x)`, then DeepSeek's sparse attention (`dsa.ail`) where the file has
 `attention.indexer.top_k`: the indexer turns the last `rope.dimension_count` features of each
 head, has no Walsh-Hadamard transform and norms its keys with the RMS epsilon. The routed experts'
-limit clamps the gate first; the dense and shared MLPs have none.
+limit clamps the gate first; the dense and shared MLPs have none. The preview's own files, made
+before llama.cpp had the model, say `hyv4` (`src/llm/hyv4.ail`): the same tensors under another key
+prefix, `attention.indexer.is_full` for `attention.indexer.types`, and the pre-tokenizer `hyv4`.
 Hy4-Flash (`hy_v4_flash`, `src/llm/hy4f.ail`) is Hy4 with window layers
 (`attention.sliding_window_pattern`, turned by `rope.freq_base_swa`), a pool indexer on the full
 layers, n-gram memory (Engram) and experts in a latent width. The indexer keeps a value and a gate
@@ -558,6 +560,13 @@ mode's products are dequantized rows; `--act 8` has its own (`src/llm/trellis_k.
 16-bit numbers, as in the fork's CPU product, and a row read once for all the tokens of a run. Files made
 for states of another width than 15 bits (`agention.trellis.state_bits`, or none named) are refused, as the fork refuses them. In Gyro files the experts alone have these types,
 and are folded.
+
+STQ1_0, the ternary type of AngelSlim's Hy4 files, is read too (`src/llm/stq.ail`; llama.cpp itself
+does not have it): 42 bytes for 256 weights, a slot of 4 bits and a flip of one for each four of them,
+one always 0. The matrices stay mapped, and each product rewrites a few rows at a time as TQ2_0
+blocks for `rows_tq2_0`, so the numbers are those of the same weights in TQ2_0. The type is 44 in Hy4's
+files and 43 in the preview's, a number llama.cpp has since given to F8_E4M3: a type 43 tensor with too
+little room for a byte a weight is STQ1_0.
 
 Files with Hadamard-folded weights (`prism.hadamard.*`, `src/llm/folded.ail`; usually PTQ1_0 or
 another ternary format) hold `W D H` for each matrix `W`, with `D` a sign a column and `H` the
