@@ -156,6 +156,8 @@ settings of the other engine.
 | song of 180 s, draft | **63.2** | acestep.cpp 168.0 |
 | song of 30 s, final (SFT model, 50 steps) | **55.3 to 56.0** | acestep.cpp 83.7 to 85.8 |
 | song of 180 s, final | **331.1** (one run) | acestep.cpp 461.7 (one run) |
+| plan a 180 s song, 0.6B planner, loading left out (`ace-lm`) | 17.2 to 18.7, level | acestep.cpp 17.8 |
+| plan a 30 s song, the same | **5.3** | acestep.cpp 7.3 to 7.4 |
 | split 180 s into stems (`demucs`) | **10.0 to 10.4** (5 runs) | demucs-mlx 10.9 to 11.4 (3 runs) |
 | transcribe a 10.4 s clip, word times (`whisper`) | **2.8 to 3.9** | mlx-whisper 8.2 to 8.3 |
 | transcribe a 90 s song, with fallback, no previous text | **14.1 to 14.5** (3 runs) | mlx-whisper 28.1 to 28.6 (3 runs) |
@@ -171,6 +173,7 @@ Peak memory of the same runs:
 |---|---|---|
 | final song of 180 s (memory footprint) | **1.65 GB** | acestep.cpp 1.73 GB |
 | final song of 30 s (resident memory) | **1.6 GB** | acestep.cpp 2.9 to 3.0 GB |
+| song plan, 0.6B planner (memory footprint) | **0.85 GB** | acestep.cpp 1.8 GB |
 | split into stems | **1.9 GB** | demucs-mlx 5.3 GB |
 | transcribe the song (memory footprint) | **0.62 GB** | mlx-whisper 3.1 to 3.2 GB |
 | align 180 s of speech | **0.67 GB** | PyTorch 1.36 GB |
@@ -178,7 +181,8 @@ Peak memory of the same runs:
 | voice converter's vocoder | **0.88 GB** | PyTorch 2.8 GB |
 
 mlx-whisper loaded its Python from an external drive in the song's runs, so the row without loading is the fairer one. demucs-mlx pushed this 8 GB Mac into swap in every run, which may cost it time; with more memory the two may be
-closer. A draft song's peak is 1.7 GB. In a final song most of the lead is in loading and in turning the result into
+closer. A draft song's peak is 1.7 GB. The planner's rows are from 2026-12-23, three rounds in turn; the two programs draw
+different plans of nearly the same length (899 and 898 codes for 180 s, 151 and 149 for 30 s). In a final song most of the lead is in loading and in turning the result into
 sound; the music model itself is 7 to 8% faster. The outputs are the other engine's where they can be compared: the same
 words and word times from the aligner (one word with a score of 0.0 aside), and the transcripts
 and stems of ail-llm's own CPU path (stems within one 16-bit step).
@@ -219,8 +223,8 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
   is stored in several parts, which ail-llm copies once into one device buffer.
 - **Speech recognition on an NVIDIA card.** Once loaded, a 90 s song takes 3.8 to 4.1 s on an RTX 3070, where
   openai-whisper takes 2.8 s in a process that has already transcribed ([Windows](#windows)).
-- **The song planner.** 19.6 s for a Draft plan of 3 min against 17.7 to 17.8 s in acestep.cpp, and 85.1 to
-  85.8 s against 79.4 to 80.6 s for a Final one (2026-12-20).
+- **The 4B song planner.** 85.1 to 85.8 s for the plan of a 3 min Final song against 79.4 to 80.6 s in acestep.cpp
+  (2026-12-20). Its prompts are faster since; the whole plan is not timed again yet.
 - **Breadth on the GPU.** Most of llama.cpp's architectures run from GGUF files on the CPU
   ([ARCHITECTURES.md](ARCHITECTURES.md)); the fast whole-token GPU path covers fewer. Windows: see [Windows](#windows).
 

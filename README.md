@@ -47,6 +47,8 @@ Music, speech and voice models on the same M2, on the GPU (seconds, lower is bet
 | song of 180 s, draft quality | **63.2** | acestep.cpp 168.0 |
 | song of 30 s, final quality | **55.3 to 56.0** | acestep.cpp 83.7 to 85.8 |
 | song of 180 s, final quality | **331** | acestep.cpp 462 |
+| plan a 30 s song | **5.3** | acestep.cpp 7.3 to 7.4 |
+| plan a 180 s song | 17.2 to 18.7 | acestep.cpp 17.8 |
 | split 180 s into stems | **10.0 to 10.4** | demucs-mlx 10.9 to 11.4 |
 | transcribe a 10.4 s clip | **2.8 to 3.9** | mlx-whisper 8.2 to 8.3 |
 | transcribe a 90 s song | **14.1 to 14.5** | mlx-whisper 28.1 to 28.6 |
