@@ -1275,6 +1275,9 @@ same bits alone, in a draft pass, in a prompt block or after a prefix file.
 are the same, and so are the prefix files. It needs single precision with no window chunks, ALiBi, sinks,
 8-bit cache or GPU forms, and it turns the chunked split of long attention (`AIL_LLM_ATT_SPLIT`) off.
 Measured on cloud x86-64 it is level with the default (Qwen2.5 3B, 18,149 tokens, 4 threads).
+The half cache keeps a layer's keys head by head inside each block of 16 positions when the model has four or more
+key heads and runs on the CPU, so a head reads one run of memory instead of 16 short ones; `AIL_LLM_KV_HEAD=0` keeps
+them position by position. The numbers, the prefix files and the memory are the same.
 Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
