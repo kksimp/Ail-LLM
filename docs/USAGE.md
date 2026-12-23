@@ -468,8 +468,9 @@ from MLX and GGUF files alike. Only the CPU does that, so `--gpu-ctx` may not pa
 Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run as llama.cpp's
 `muse-glimmer` does (`src/llm/mlx_glimmer.ail`, `src/llm/glimmer.ail`).
 
-Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`) and LFM2's (`lfm2`,
-its mixture `lfm2_moe`, and the text of `lfm2_vl`) are described in `src/llm/mlx_small.ail`.
+Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`), LFM2's (`lfm2`,
+its mixture `lfm2_moe`, and the text of `lfm2_vl`) and LFM3's (`lfm3`, and the text of `lfm3_vl`) are described in
+`src/llm/mlx_small.ail`.
 Files with LongRoPE (Phi 3's, 3.5's and 4's long-context ones, GGUF and MLX; `src/llm/longrope.ail`) have two sets
 of rotation factors. A text of up to the original context (4,096 tokens) takes the short ones, a longer one the long
 ones at every position, as in Hugging Face. When a chat or an output grows past that length its text is read
@@ -1633,8 +1634,6 @@ read are let go, so a load never holds much more than the widened weights. A 1.5
 box (400-token prompt, 64 tokens): IQ3_S peaks at 1.5 GB instead of 4.2, IQ1_M 1.5 instead of
 3.7, Q5_0 1.8 instead of 5.6, TQ2_0 1.1 instead of 2.6, Q4_1 1.2 instead of 3.0, and the output
 is the same. Where a mapped file cannot be removed (Windows) the next load removes it.
-The file holds only the tensors that change; it is mapped behind the model's own file and the others
-stay there. On Windows, and with `AIL_LLM_WIDEN_WHOLE=1`, it holds the whole model as rewritten.
 So a load may write up to `AIL_LLM_WIDEN_MAX` MiB to that directory for a mixture's experts, and more
 for a larger file whose matrices widen: `TMPDIR` (`TEMP` on Windows) moves it to another disk, and
 `AIL_LLM_WIDEN=0` turns off the widening of IQ3_S, IQ4_NL and Q5_0. The file is written only when it
