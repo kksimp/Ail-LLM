@@ -257,16 +257,22 @@ CPU, reading the prompt with `--act 8` (tok/s, medians of 5 runs taken in turn, 
 | BLOOM 560M | ~430 tokens | 12 | 1,739 | **1,891** |
 | GPT-2 | ~430 tokens | 12 | 5,107 | **6,269** |
 
-CPU, generating text with `--act 8` after a ~430-token prompt (tok/s, medians of 5, 2026-12-22):
+CPU, generating 128 tokens with `--act 8` after a ~430-token prompt (tok/s, medians of 3 runs taken in turn, 2026-12-23):
 
-| model (Q4_K_M) | threads | ail-llm | llama.cpp |
-|---|---|---|---|
-| BLOOM 560M | 1 | **33.3** | 29.1 |
-| BLOOM 560M | 4 | **72.1** | 67.9 |
-| BLOOM 560M | 12 | 73.8 | **84.5** |
-| GPT-2 | 1 | **155.8** | 111.8 |
-| GPT-2 | 4 | **337.8** | 276.0 |
-| GPT-2 | 12 | 328.4 | **429.7** |
+| model (Q4_K_M) | ail-llm, 4 threads | llama.cpp, 4 threads | ail-llm, 12 threads | llama.cpp, 12 threads |
+|---|---|---|---|---|
+| GPT-2 | **373** | 295 | 363 | **444** |
+| BLOOM 560M | **77.9** | 70.1 | 78.7 | **85.5** |
+| Llama 3.2 1B | **50.7** | 46.6 | 49.2 | **49.8** |
+| Qwen2.5 1.5B | 39.1 | **40.1** | 38.8 | **40.0** |
+| Gemma 2 2B | **22.4** | 22.3 | 22.2 | **22.9** |
+| Gemma 4 E2B | 23.4 | **25.4** | 23.0 | **26.1** |
+| OLMoE 1B-7B | 43.7 | **48.8** | 43.5 | **49.6** |
+| Granite 4.0 H 350M | 119 | **130** | 110 | **140** |
+
+On this machine llama.cpp generates faster at 12 threads on all eight. Small downloads ran beside these runs, so read
+differences of 1 to 2% as level. With one thread, timed the day before, ail-llm leads on BLOOM (33.3 against 29.1) and GPT-2
+(155.8 against 111.8).
 
 The commits are in [REFERENCE.md](REFERENCE.md). These runs compared speed only. The GPU tables above are from
 2026-12-05 and have not been timed again.
