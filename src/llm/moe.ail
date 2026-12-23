@@ -781,7 +781,7 @@ fn moe_tokens_picked(
     # In the 8-bit mode each token's input is packed once for every expert's
     # gate and up (`pk`), not once a pick.
     pk := if packed_ok(mo, h2.len()) then [
-        tok_pack(h2[j], expert_gate(mo, 0)) par
+        tok_pack(h2[j], pack_form(expert_gate(mo, 0))) par
         for j in 0..nt
     ] else []
     ys := [
@@ -889,11 +889,12 @@ fn tok_pack(x List[float], q QLin) TokPack
 
 ## Whether `moe_tokens` packs each token once (`expert_task_pk`): the 8-bit
 ## mode packing one plane (`gpack_rows`), the experts' inputs not weighted,
-## gate, up and down GGUF block matrices without biases that pack alike.
+## gate, up and down GGUF block matrices or I-quants (`iq_lanes_ok`) without
+## biases that pack alike.
 fn packed_ok(mo Moe, nt int) bool
-    g := expert_gate(mo, 0)
-    u := expert_up(mo, 0)
-    dn := expert_down(mo, 0)
+    g := pack_form(expert_gate(mo, 0))
+    u := pack_form(expert_up(mo, 0))
+    dn := pack_form(expert_down(mo, 0))
     nt > 1
         and not mo.weight_before
         and gpack_rows(g)
@@ -907,6 +908,20 @@ fn packed_ok(mo Moe, nt int) bool
         and dn.bias.len() == 0
         and steps_max(g.act8) <= 16
 
+## Whether several tokens of `q` go in lanes on AIL's I-quant kernels: the
+## 8-bit mode's one plane, the input as it is.
+fn iq_lanes_ok(q QLin) bool
+    iq_kernel(q) and q.act8 and not q.llr and not q.accel
+
+## `q` as its inputs are packed: an I-quant's as Q8_0's (`iqk_as_q8`).
+fn pack_form(q QLin) QLin
+    if iq_lanes_ok(q) then iqk_as_q8(q) else q
+
+## All of `q`'s rows against the tokens of the one-plane block `gb` on this
+## thread, a row's tokens side by side, no bias.
+fn lanes_rows(d bytes, q QLin, bf List[float], gb GBlock) List[float]
+    if iq_lanes_ok(q) then iqk_call(d, q, gb.runs[0], gb.sx[0], 0, q.rows) else gstack_k(d, [q], bf, 0, q.rows, [gb])
+
 ## `expert_task` for the tokens `tj` from their packed inputs `pk`: the same
 ## numbers. The block of gate and up is the tokens' bytes side by side in the
 ## lanes (`block_i8`, type.bytes.24) with their scales and corrections at
@@ -919,7 +934,7 @@ fn expert_task_pk(m Model, mo Moe, e int, pk List[TokPack], tj List[int]) List[L
     u := expert_up(mo, e)
     dn := expert_down(mo, e)
     nt := tj.len()
-    groups := g.cols / agroup(g)
+    groups := g.cols / agroup(pack_form(g))
     mut buf := List[u8]()
     buf.reserve(nt * g.cols)
     for j in tj
@@ -936,13 +951,13 @@ fn expert_task_pk(m Model, mo Moe, e int, pk List[TokPack], tj List[int]) List[L
     # Gate's and up's outputs each a list of its own (one `gstack_k` call a
     # matrix, the same rows' numbers): no slices of a joined list.
     n := dn.cols * nt
-    acts := moe_act(mo, gstack_k(m.d, [g], m.bf, 0, rows, [gb]), gstack_k(m.d, [u], m.bf, 0, rows, [gb]))
+    acts := moe_act(mo, lanes_rows(m.d, g, m.bf, gb), lanes_rows(m.d, u, m.bf, gb))
     mut flat := List[float]()
     flat.reserve(n)
     for t in 0..nt
         flat_col(mut flat, acts, t, nt, dn.cols)
-    db := gkblock_flat_one(flat, nt, dn)
-    od := gstack_k(m.d, [dn], m.bf, 0, dn.rows, [db])
+    db := gkblock_flat_one(flat, nt, pack_form(dn))
+    od := lanes_rows(m.d, dn, m.bf, db)
     [od_col(od, t, nt, dn.rows) for t in 0..nt]
 
 ## The numbers of the tokens `tj` from their packs `pk` at `at..at + groups`,
@@ -1016,6 +1031,15 @@ fn seq_products(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) Li
             outs.push(mo)
             at += q.rows
         return outs
+    if nt > 1 and nt <= 16 and ms.any(|q| iq_lanes_ok(q))
+        if ms.len() > 1
+            return [seq_products(d, [q], bf, xs)[0] for q in ms]
+        q := ms[0]
+        all := lanes_rows(d, q, bf, gkblock_seq(xs, pack_form(q)))
+        return [[
+            [all[r * nt + t] + (if q.bias.len() > 0 then q.bias[r] else 0.0) for r in 0..q.rows]
+            for t in 0..nt
+        ]]
     mut outs := [List[List[float]]() for _i in 0..ms.len()]
     # F16, BF16 and F32 matrices in the 8-bit mode: `dq_matvec`'s single-precision
     # product (`half32_matvecs`), for all the tokens at once (a token's numbers
