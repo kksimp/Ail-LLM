@@ -465,6 +465,9 @@ pub struct KvBlock
     lay int = 0
     ## The positions held by a block whose keys are head by head.
     n int = 0
+    ## Where the values start in `vh`: 0, or past the keys when `kh` and `vh`
+    ## are one piece of memory that holds both (`val_off`).
+    vo int = 0
 
 ## The KV cache of one generation: per layer, `pos` positions of `w = n_kv * hd`
 ## keys and values, in blocks of `KV_BLOCK` positions.
@@ -587,6 +590,29 @@ KV_LAY_T := -1
 ## stride is short and the attention takes the same time either way.
 KV_HEAD_MIN := 4
 
+## The bytes AIL's heap takes for `n` bytes and their header: about a
+## quarter over a power of two up to 8 KB, whole pages past 16 KB.
+fn heap_bytes(n int) int
+    need := n + 8
+    if need > 14336
+        return (need + HEAP_PAGE - 1) / HEAP_PAGE * HEAP_PAGE
+    mut step := 16
+    while need > 8 * step
+        step *= 2
+    (need + step - 1) / step * step
+
+## A page of AIL's heap (compiler/rt/native/heap.ail).
+HEAP_PAGE := 16960
+
+## Where a block's values start in `vh` (`KvBlock.vo`) in layout `lay` with
+## `w` numbers a position. Keys head by head and values are `2 * KV_BLOCK * w`
+## bytes each, a power of two for most models, which the heap rounds up by a
+## quarter below 16 KB: they share one piece of memory where that takes less
+## (256 numbers a position: 16,960 bytes instead of 20,480).
+fn val_off(lay int, w int) int
+    n := 2 * KV_BLOCK * w
+    if lay > 0 and heap_bytes(2 * n) < 2 * heap_bytes(n) then n else 0
+
 ## A block of `n` positions in layout `lay` (`KvBlock.lay`) from its bytes,
 ## `kh` already in that layout.
 fn f16_block_lay(kh bytes, vh bytes, lay int, n int) ref KvBlock
@@ -594,6 +620,15 @@ fn f16_block_lay(kh bytes, vh bytes, lay int, n int) ref KvBlock
     b.lay = lay
     if lay > 0
         b.n = n
+        # Both hold `KV_BLOCK` positions of `w` numbers.
+        b.vo = val_off(lay, vh.len() / VH_ROW)
+        if b.vo > 0
+            mut kv := List[u8]()
+            kv.reserve(2 * b.vo)
+            kv.push_bytes(kh)
+            kv.push_bytes(vh)
+            b.kh = bytes.from_list(kv)
+            b.vh = b.kh
     b
 
 ## Pushes the keys of positions `a..e` of `ks` (`w` numbers each, at most
@@ -656,13 +691,14 @@ fn kv_lay(bs List[ref KvBlock], lay int) int
 ## The layout model `m` gives new layers of its cache, `nkv` heads of `hd`
 ## numbers: on a half-precision cache that stays on the CPU (no 8-bit cache,
 ## no GPU layers or token) `KV_LAY_T` with `Model.kv_t`, else the keys head by
-## head from `KV_HEAD_MIN` heads with `Model.kv_head`.
+## head with `Model.kv_head`, from `KV_HEAD_MIN` heads or where that lets keys
+## and values share memory (`val_off`).
 fn kv_lay_on(m Model, nkv int, hd int) int
     if not m.kv_f16 or m.kv_i8 or m.dlay != none or m.dtok != none
         return 0
     if m.kv_t
         return KV_LAY_T
-    if m.kv_head and nkv >= KV_HEAD_MIN then hd else 0
+    if m.kv_head and (nkv >= KV_HEAD_MIN or val_off(hd, nkv * hd) > 0) then hd else 0
 
 ## `Model.kv_t` from the environment: `AIL_LLM_KV_T=1` where every query of
 ## `m` takes the single-precision attention (`Config.att32`) on its kernel
@@ -687,12 +723,13 @@ VH_ROW := 2 * KV_BLOCK
 ## number, that rebuilding both from slices gave, with one copy of each
 ## instead of three and no allocation a feature.
 fn f16_push(b ref KvBlock, k List[float], v List[float], t int)
-    if b.kl.len() != b.kh.len() or b.vl.len() != b.vh.len()
+    if b.kl.len() != b.kh.len() or (b.vo == 0 and b.vl.len() != b.vh.len())
         mut kl := List[u8]()
         kl.reserve(2 * KV_BLOCK * k.len())
         kl.push_bytes(b.kh)
         mut vl := List[u8]()
-        vl.push_bytes(b.vh)
+        if b.vo == 0
+            vl.push_bytes(b.vh)
         b.kl = kl
         b.vl = vl
     if b.lay > 0
@@ -702,10 +739,16 @@ fn f16_push(b ref KvBlock, k List[float], v List[float], t int)
         b.n = t + 1
     else
         b.kl.push_f16s_le(k)
-    for j in 0..v.len()
-        b.vl.set_f16_le(j * VH_ROW + 2 * t, v[j])
-    b.kh = bytes.from_list(b.kl)
-    b.vh = bytes.from_list(b.vl)
+    if b.vo > 0
+        for j in 0..v.len()
+            b.kl.set_f16_le(b.vo + j * VH_ROW + 2 * t, v[j])
+        b.kh = bytes.from_list(b.kl)
+        b.vh = b.kh
+    else
+        for j in 0..v.len()
+            b.vl.set_f16_le(j * VH_ROW + 2 * t, v[j])
+        b.kh = bytes.from_list(b.kl)
+        b.vh = bytes.from_list(b.vl)
     if t + 1 == KV_BLOCK
         # Full: never written again (`kv_push` opens the next block).
         b.kl = List[u8]()
@@ -744,8 +787,10 @@ fn kv_push16(mut bs List[ref KvBlock], k List[float], v List[float], w int, lay 
             kl = z
         else
             kl.reserve(2 * KV_BLOCK * w)
-        nb.vl = z
-        nb.kl = kl
+        if nb.vo == 0
+            # Else `f16_push` starts one list from the block's bytes.
+            nb.vl = z
+            nb.kl = kl
         bs.push(nb)
     b := bs[bs.len() - 1]
     f16_push(b, k, v, f16_count(b, w))
@@ -845,10 +890,11 @@ fn f16_fill(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]]
             kh.push_f16_le(x)
     mut vh := List[u8]()
     for j in 0..w
-        vh.push_bytes(b.vh[j * VH_ROW..j * VH_ROW + 2 * t0])
+        o := b.vo + j * VH_ROW
+        vh.push_bytes(b.vh[o..o + 2 * t0])
         for t in 0..n
             vh.push_f16_le(vs[t][j])
-        vh.push_bytes(b.vh[j * VH_ROW + 2 * (t0 + n)..(j + 1) * VH_ROW])
+        vh.push_bytes(b.vh[o + 2 * (t0 + n)..o + VH_ROW])
     if b.lay > 0
         kp := bytes.from_list(kh)
         mut kn := List[u8]()
@@ -859,11 +905,13 @@ fn f16_fill(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]]
                 kn.push_bytes(kp[o..o + 2 * b.lay])
             for _z in 0..(KV_BLOCK - t0 - n) * b.lay
                 kn.push_u16_le(0)
-        b.kh = bytes.from_list(kn)
+        nb := f16_block_lay(bytes.from_list(kn), bytes.from_list(vh), b.lay, t0 + n)
+        b.kh = nb.kh
+        b.vh = nb.vh
         b.n = t0 + n
     else
         b.kh = bytes.from_list(kh)
-    b.vh = bytes.from_list(vh)
+        b.vh = bytes.from_list(vh)
     b.kl = List[u8]()
     b.vl = List[u8]()
     n
@@ -875,7 +923,11 @@ fn block_head(b ref KvBlock, n int, w int) ref KvBlock
     if b.vh.len() > 0
         if b.lay > 0
             # Keys head by head: later positions keep their numbers, as in `vh`.
-            return f16_block_lay(b.kh, b.vh, b.lay, n)
+            nb := f16_block(b.kh, b.vh)
+            nb.lay = b.lay
+            nb.n = n
+            nb.vo = b.vo
+            return nb
         return f16_block_lay(b.kh[0..2 * n * w], b.vh, b.lay, n)
     if b.vi.len() > 0
         return i8_head(b, n, w)
@@ -993,18 +1045,23 @@ fn qlin(
         w8: bits == 8 and not accel and w8_on(),
     )
 
-## `qlin`, with the Q8_0 copy of an 8-bit matrix's weights (q8.ail).
+## The matrix `name` of a plain MLX file, of its own bits and group, with the
+## Q8_0 copy of an 8-bit one's weights (q8.ail).
 fn qlin8(
     d bytes,
     bf List[float],
     h Map[str, TensorInfo],
     name str,
-    bits int,
-    group int,
+    gs MlxGroups,
     accel bool,
     half str,
 ) QLin ! Fail
+    bits := mlx_bits(h, name, gs)
+    if bits != 4 and bits != 8
+        return Fail(msg: "{name}: {bits}-bit weights are not supported (2 to 6, or 8)")
+    group := gs.by.get(name) else gs.group
     mut m := qlin(d, bf, h, name, bits, group, accel, half)?
+    m.low = gs.low.get(name) else 4
     if bits == 8 and not accel and q8_copy()
         m.aux = q8_aux(d, m)
     m
@@ -1048,6 +1105,13 @@ fn read_config(dir str) Config ! Fail
         ctx: c.int("max_position_embeddings") else 0,
     )
 
+## The group sizes of the MLX directory `dir`'s matrices.
+fn config_groups(dir str) MlxGroups ! Fail
+    text := fs.read_text("{dir}/config.json") else return Fail(msg: "cannot read {dir}/config.json")
+    c := parse_json(text) else return Fail(msg: "config.json is not JSON")
+    q := c.get("quantization") else return Fail(msg: "the model is not MLX-quantized (no \"quantization\")")
+    mlx_groups(q)
+
 ## Maps `dir/model.safetensors` and reads its config. Nothing is copied but the
 ## small vectors (norms, biases). `AIL_LLM_ACCEL=1` picks the float kernels
 ## that a build with `--accel` offloads to the GPU (`./run.sh --accel`).
@@ -1071,13 +1135,15 @@ fn load_model(dir str, act8 bool) Model ! Fail
     # An MLX directory of an architecture the GGUF loader runs (mlxg.ail).
     if is_gguf(dir) or is_mlx_gguf(dir)
         return load_gguf(dir, act8)
-    cfg := read_config(dir)?
-    if cfg.bits != 4 and cfg.bits != 8
-        return Fail(msg: "{cfg.bits}-bit weights are not supported (4 or 8)")
+    mut cfg := read_config(dir)?
     if cfg.group % 16 != 0 or cfg.group > 128
         return Fail(msg: "group size {cfg.group} is not supported (a multiple of 16, at most 128)")
-    d := fs.map("{dir}/model.safetensors") else return Fail(msg: mlx_unmapped(dir))
-    h := read_header(d)?
+    mut gs := config_groups(dir)?
+    # Matrices of 2, 3, 5 and 6 bits widened (mlx_wide.ail).
+    mw := mlx_weights(dir, gs)?
+    d := mw.d
+    h := mw.h
+    gs.low = mw.low
     # The 16-bit float type of the file's scales, biases and norms: BF16 or
     # F16, the one of the final norm. One table turns either into floats.
     ft := need(h, "model.norm.weight")?.dtype
@@ -1090,20 +1156,25 @@ fn load_model(dir str, act8 bool) Model ! Fail
     for i in 0..cfg.n_layers
         p := "model.layers.{i}"
         layers.push(Layer(
-            q: qlin8(d, bf, h, "{p}.self_attn.q_proj", cfg.bits, cfg.group, accel, ft)?,
-            k: qlin8(d, bf, h, "{p}.self_attn.k_proj", cfg.bits, cfg.group, accel, ft)?,
-            v: qlin8(d, bf, h, "{p}.self_attn.v_proj", cfg.bits, cfg.group, accel, ft)?,
-            o: qlin8(d, bf, h, "{p}.self_attn.o_proj", cfg.bits, cfg.group, accel, ft)?,
-            gate: qlin8(d, bf, h, "{p}.mlp.gate_proj", cfg.bits, cfg.group, accel, ft)?,
-            up: qlin8(d, bf, h, "{p}.mlp.up_proj", cfg.bits, cfg.group, accel, ft)?,
-            down: qlin8(d, bf, h, "{p}.mlp.down_proj", cfg.bits, cfg.group, accel, ft)?,
+            q: qlin8(d, bf, h, "{p}.self_attn.q_proj", gs, accel, ft)?,
+            k: qlin8(d, bf, h, "{p}.self_attn.k_proj", gs, accel, ft)?,
+            v: qlin8(d, bf, h, "{p}.self_attn.v_proj", gs, accel, ft)?,
+            o: qlin8(d, bf, h, "{p}.self_attn.o_proj", gs, accel, ft)?,
+            gate: qlin8(d, bf, h, "{p}.mlp.gate_proj", gs, accel, ft)?,
+            up: qlin8(d, bf, h, "{p}.mlp.up_proj", gs, accel, ft)?,
+            down: qlin8(d, bf, h, "{p}.mlp.down_proj", gs, accel, ft)?,
             ln1: vec(d, bf, h, "{p}.input_layernorm.weight", ft)?,
             ln2: vec(d, bf, h, "{p}.post_attention_layernorm.weight", ft)?,
         ))
-    embed := qlin8(d, bf, h, "model.embed_tokens", cfg.bits, cfg.group, accel, ft)?
+    embed := qlin8(d, bf, h, "model.embed_tokens", gs, accel, ft)?
     mut head := embed
     if h.contains("lm_head.weight")
-        head = qlin8(d, bf, h, "lm_head", cfg.bits, cfg.group, accel, ft)?
+        head = qlin8(d, bf, h, "lm_head", gs, accel, ft)?
+    # What the GPU forms go by: 4 only where every matrix is.
+    cfg.bits = 4
+    for l in layers
+        if [l.q, l.k, l.v, l.o, l.gate, l.up, l.down, embed, head].any(|m| m.bits != 4)
+            cfg.bits = 8
     half := cfg.hd / 2
     text := fs.read_text("{dir}/config.json") else return Fail(msg: "cannot read {dir}/config.json")
     cj := parse_json(text) else return Fail(msg: "config.json is not JSON")
@@ -2235,9 +2306,9 @@ fn block_scores16(
 
 ## Adds to `out` a half-precision block's values weighted by `wt[t0..t0 +
 ## KV_BLOCK]`, the weights of its positions (zero for those not attended).
-fn block_mix16(mut out List[float], wt List[float], t0 int, vc bytes, kvh int, hd int)
+fn block_mix16(mut out List[float], wt List[float], t0 int, vc bytes, vo int, kvh int, hd int)
     for i in 0..hd
-        b := (kvh * hd + i) * VH_ROW
+        b := vo + (kvh * hd + i) * VH_ROW
         out[i] += wt[t0..t0 + KV_BLOCK].dot_f16_le(vc[b..b + VH_ROW])
 
 ## Heads `h0..h0 + cnt` of query `q` (one KV head's, `cnt` from 1) over a
@@ -2300,7 +2371,7 @@ fn heads16(
     sc.softmax_rows(w)
     mut out := [0.0 for _i in 0..cnt * hd]
     for j in 0..nb
-        out.mix_f16(sc, j * KV_BLOCK, w, cnt, bs[j].vh, kvh * hd * VH_ROW, KV_BLOCK)
+        out.mix_f16(sc, j * KV_BLOCK, w, cnt, bs[j].vh, bs[j].vo + kvh * hd * VH_ROW, KV_BLOCK)
     out
 
 ## `heads16`, `heads_q8` for a cache in the `q8_0` form, or `heads32` in the
@@ -2493,7 +2564,7 @@ fn head_out(
         while wt.len() < nb * KV_BLOCK
             wt.push(0.0)
         for j in 0..nb
-            block_mix16(mut out, wt, j * KV_BLOCK, bs[j].vh, kvh, hd)
+            block_mix16(mut out, wt, j * KV_BLOCK, bs[j].vh, bs[j].vo, kvh, hd)
         return out
     for j in 0..nb
         block_mix(

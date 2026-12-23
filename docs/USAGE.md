@@ -447,7 +447,7 @@ Qwen 4 MoE's (`qwen4_moe`) and Qwen4-Exp's (`qwen4_exp`) files run as llama.cpp'
 does (`src/llm/mlx_q4.ail`, `src/llm/q4x.ail`), in either layout they come in: the checkpoint's
 own, as mlx-vlm writes it (norms stored less 1, the n-gram table in equal shards), and mlx-lm's
 (a table a head). The n-gram table stays in the mapped file, a row read at a time. The predictor
-(`mtp.*`) and the vision tower are not read; every weight must have 4 or 8 bits. Checked against
+(`mtp.*`) and the vision tower are not read; weights may have 2 to 6 or 8 bits (below). Checked against
 mlx-vlm 0.8.6 on tiny random models only: no published file fits the machine it was checked on.
 
 Gemma 4's files (`gemma4`, `gemma4_unified`, `gemma4_text`), with or without experts, run as
@@ -458,6 +458,13 @@ Mistral 3's files (`mistral3`, its vision tower not read, and `ministral3`) run 
 `mistral3` does (`src/llm/mlx_mistral3.ail`), with YaRN's rotation. Past the original context
 (16,384 tokens for Ministral 3) the model scales its queries by a temperature of the position,
 from MLX and GGUF files alike. Only the CPU does that, so `--gpu-ctx` may not pass it.
+
+MLX weights of 2, 3, 5 and 6 bits, in any model type and mixed freely in a file, are widened as the
+model loads (`src/llm/mlx_wide.ail`): 2 and 3 bits to 4, 5 and 6 to 8, every value kept. The widened
+file takes the disk and the memory of a 4- or 8-bit one. It is a temporary file, or one kept for later loads
+in the directory `AIL_LLM_WIDEN_CACHE` names, or in memory with `AIL_LLM_WIDEN_MEM=1` or where the
+disk has no room. 5- and 6-bit weights keep their lowest 1 or 2 bits apart from the other 4, so
+`--act 8` rounds them about as it does 8-bit ones.
 
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
 router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
@@ -1277,7 +1284,9 @@ are the same, and so are the prefix files. It needs single precision with no win
 Measured on cloud x86-64 it is level with the default (Qwen2.5 3B, 18,149 tokens, 4 threads).
 The half cache keeps a layer's keys head by head inside each block of 16 positions when the model has four or more
 key heads and runs on the CPU, so a head reads one run of memory instead of 16 short ones; `AIL_LLM_KV_HEAD=0` keeps
-them position by position. The numbers, the prefix files and the memory are the same.
+them position by position. Where a block's keys and values together fit AIL's heap better than apart (256 numbers a
+position, as in Qwen 2.5 1.5B and Gemma 3 1B), they share one piece of memory, whatever the number of key heads:
+16,960 bytes instead of 20,480. The numbers and the prefix files are the same.
 Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one

@@ -1,0 +1,398 @@
+use std.file
+use std.fs
+use std.proc
+
+# MLX weights of 2, 3, 5 and 6 bits. The kernels read 4- and 8-bit codes, so
+# such a matrix is widened as the model loads: 2 and 3 bits to 4, 5 and 6 to
+# 8. A weight is `scale * code + bias` whatever its bits, so the codes keep
+# their values and the scales and biases stay: the same model, to the bit.
+# Where the 4-bit kernels read 8-bit weights as pairs of halves (wide8.ail), a
+# 5- or 6-bit code's low half takes only its lowest 1 or 2 bits, the high half
+# the other 4 (`QLin.low`): the pair of inputs is then `x`, `2x` or `4x`, not
+# `16x`. The 8-bit mode rounds both at one scale, and beside `16x` the input
+# `x` lost 4 bits: logits off by 1 to 3 (rms) where 4-bit weights give 0.14.
+# MLX packs the codes of a row one after the other, the first in the lowest
+# bits, with no gap at a byte or word.
+
+## The weights of an MLX directory: `d` with its header `h`. `mapped`: `d` is
+## a file's mapping; `own`: of the directory's own file, not a widened copy.
+struct MlxWeights
+    d bytes
+    h Map[str, TensorInfo]
+    mapped bool
+    own bool
+    ## `QLin.low` of the matrices whose bytes are not plain 8-bit codes.
+    low Map[str, int]
+
+## The bits of the matrix `name`, from the shapes of its weights and scales
+## (a file may mix them); 0 for a tensor that is no quantized matrix.
+fn mlx_bits(h Map[str, TensorInfo], name str, gs MlxGroups) int
+    w := h.get("{name}.weight") else return 0
+    s := h.get("{name}.scales") else return 0
+    group := gs.by.get(name) else gs.group
+    cols := (s.shape.last() else 0) * group
+    if w.dtype != "U32" or cols <= 0
+        return 0
+    (w.shape.last() else 0) * 32 / cols
+
+## The bits that codes of `bits` widen to; 0 where they stay as they are.
+fn mlx_wide_bits(bits int) int
+    match bits
+        2 => 4
+        3 => 4
+        5 => 8
+        6 => 8
+        _ => 0
+
+## Codes of `from` bits packed one after the other, spread in one 64-bit
+## word to 4 or 8 bits each: the word's codes are halved into two lanes, each
+## lane again, down to one code a lane. `lo*` picks the lower half of every
+## lane, `hi*` the upper, which moves up by `s*`.
+struct Spread
+    ## Source bytes a word takes.
+    step int
+    lo0 int
+    hi0 int
+    s0 int
+    lo1 int
+    hi1 int
+    s1 int
+    lo2 int
+    hi2 int
+    s2 int
+    lo3 int
+    hi3 int
+    s3 int
+
+## The masks of one halving: lanes of `lane` bits that hold `n` codes of
+## `from` bits each, for codes that end in `to` bits.
+fn spread_step(from int, to int, n int)(int, int, int)
+    if n < 2
+        return (-1, 0, 0)
+    lane := n * to
+    half := n / 2 * from
+    one := (1 << half) - 1
+    mut lo := 0
+    mut hi := 0
+    for i in 0..64 / lane
+        lo = lo | (one << (i * lane))
+        hi = hi | (one << (i * lane + half))
+    (lo, hi, lane / 2 - half)
+
+## `low` below 4: an 8-bit lane's code cut into its lowest `low` bits and,
+## from bit 4 on, the others, as the last step.
+fn spread_of(from int, to int, low int) Spread
+    n := 64 / to
+    a := spread_step(from, to, n)
+    b := spread_step(from, to, n / 2)
+    c := spread_step(from, to, n / 4)
+    mut e := spread_step(from, to, n / 8)
+    if to == 8 and low < 4
+        bytes1 := 0x0101010101010101
+        e = (((1 << low) - 1) * bytes1, ((((1 << from) - 1) >> low) << low) * bytes1, 4 - low)
+    Spread(
+        step: n * from / 8,
+        lo0: a.0,
+        hi0: a.1,
+        s0: a.2,
+        lo1: b.0,
+        hi1: b.1,
+        s1: b.2,
+        lo2: c.0,
+        hi2: c.1,
+        s2: c.2,
+        lo3: e.0,
+        hi3: e.1,
+        s3: e.2,
+    )
+
+## Words `a` to `b - 1` of the codes at `off` in `d`, spread.
+fn spread_words(d bytes, off int, p Spread, a int, b int) bytes
+    mut out := List[u8]()
+    out.reserve(8 * (b - a))
+    for i in a..b
+        at := off + i * p.step
+        mut x := if at + 8 <= d.len() then d.i64_le(at) else spread_tail(d, at)
+        x = (x & p.lo0) | ((x & p.hi0) << p.s0)
+        x = (x & p.lo1) | ((x & p.hi1) << p.s1)
+        x = (x & p.lo2) | ((x & p.hi2) << p.s2)
+        x = (x & p.lo3) | ((x & p.hi3) << p.s3)
+        out.push_i64_le(x)
+    bytes.from_list(out)
+
+## The last bytes of `d` from `at` on, fewer than eight, as a word.
+fn spread_tail(d bytes, at int) int
+    mut x := 0
+    for k in 0..d.len() - at
+        x = x | (d[at + k].to_int() << (8 * k))
+    x
+
+## Words a task spreads, and the tasks whose words are held at once.
+SPREAD_WORDS := 131072
+
+SPREAD_TASKS := 32
+
+## The widened directory: its tensors in file order, the bits each matrix
+## widens from (0: copied as it is), and the header of the widened file.
+struct MlxWide
+    names List[str]
+    src List[TensorInfo]
+    from List[int]
+    head bytes
+    total int
+    ## Whether 5- and 6-bit codes are cut into halves (`mlx_low`).
+    cut bool
+    ## Whether the source is a file's mapping.
+    map bool = true
+
+## `QLin.low` for a code of `bits` bits.
+fn mlx_low(bits int, cut bool) int
+    if cut and (bits == 5 or bits == 6) then bits - 4 else 4
+
+## How the matrices of `h` widen; `none` when none has to.
+fn mlx_wide_plan(h Map[str, TensorInfo], gs MlxGroups, cut bool) MlxWide? ! Fail
+    mut names := h.keys()
+    names.sort(by: |k| h[k].off)
+    mut src := List[TensorInfo]()
+    mut out := List[TensorInfo]()
+    mut from := List[int]()
+    mut some_ := false
+    mut total := 0
+    for k in names
+        t := h[k]
+        base := k.strip_suffix(".weight") else ""
+        bits := if base == "" then 0 else mlx_bits(h, base, gs)
+        to := mlx_wide_bits(bits)
+        mut o := t
+        if to > 0
+            some_ = true
+            last := t.shape.len() - 1
+            o.shape[last] = t.shape[last] * to / bits
+            o.nbytes = t.nbytes / bits * to
+            if t.shape[last] % bits != 0 or t.nbytes % (64 / to * bits / 8) != 0
+                return Fail(msg: "{k}: rows of {t.shape[last]} words do not hold whole groups of {bits}-bit weights")
+        src.push(t)
+        out.push(o)
+        from.push(if to > 0 then bits else 0)
+        total += o.nbytes
+    if not some_
+        return none
+    head := mlx_join_head([MlxPart(names: names, infos: out)])?
+    MlxWide(names: names, src: src, from: from, head: head, total: head.len() + total, cut: cut)
+
+## The next piece of the widened file from word `a` of tensor `i` on: its
+## bytes, and where the piece after it starts.
+fn mlx_wide_next(d bytes, w MlxWide, i int, a int)(List[bytes], int, int)
+    t := w.src[i]
+    if w.from[i] == 0
+        e := (a + PUSH_CHUNK).min(t.nbytes)
+        piece := d[t.off + a..t.off + e]
+        return if e == t.nbytes then ([piece], i + 1, 0) else ([piece], i, e)
+    p := spread_of(w.from[i], mlx_wide_bits(w.from[i]), mlx_low(w.from[i], w.cut))
+    words := t.nbytes / p.step
+    b := (a + SPREAD_WORDS * SPREAD_TASKS).min(words)
+    n := (b - a + SPREAD_WORDS - 1) / SPREAD_WORDS
+    parts := [
+        spread_words(d, t.off, p, a + j * SPREAD_WORDS, (a + (j + 1) * SPREAD_WORDS).min(b)) par
+        for j in 0..n
+    ]
+    if b < words
+        return (parts, i, b)
+    # Not read again: the source's pages leave memory (std.fs.43), where `d`
+    # is a file's mapping (a drop empties a copy in memory).
+    if w.map
+        fs.drop(d, t.off, t.nbytes)
+    (parts, i + 1, 0)
+
+fn mlx_wide_write(part str, d bytes, w MlxWide) bool
+    mut f := file.create(part) else return false
+    f.write_bytes(w.head) else return false
+    mut i := 0
+    mut a := 0
+    while i < w.src.len()
+        parts, i1, a1 := mlx_wide_next(d, w, i, a)
+        for x in parts
+            f.write_bytes(x) else return false
+        i = i1
+        a = a1
+    f.close() else return false
+    true
+
+fn mlx_wide_mem(d bytes, w MlxWide) bytes
+    mut buf := List[u8]()
+    buf.reserve(w.total)
+    buf.push_bytes(w.head)
+    mut i := 0
+    mut a := 0
+    while i < w.src.len()
+        parts, i1, a1 := mlx_wide_next(d, w, i, a)
+        for x in parts
+            buf.push_bytes(x)
+        i = i1
+        a = a1
+    bytes.from_list(buf)
+
+## The widened file of `path` in the directory `dir`, mapped: the one a load
+## made before (named as `widen_to_file` names a GGUF model's), or made now.
+## `none` where the directory cannot take it.
+fn mlx_wide_file(dir str, path str, d bytes, w MlxWide) bytes?
+    m := fs.metadata(path) else return none
+    f := "{dir}/mlx.{if w.cut then "h" else "w"}{w.total}-{m.size}-{m.modified_ms}.wide"
+    if fs.exists(f)
+        v := fs.map(f) else return none
+        if v.len() == w.total
+            return v
+    if not fs.exists(dir)
+        fs.make_dir(dir) else return none
+    if not disk_has(dir, w.total + WIDEN_DISK_SPARE)
+        return none
+    part := "{f}.part"
+    if not mlx_wide_write(part, d, w)
+        fs.remove(part) else return none
+        return none
+    fs.rename(part, f) else return none
+    v := fs.map(f) else return none
+    if v.len() == w.total then v else none
+
+## The weights of the MLX directory `dir`: its file mapped, or, where that
+## holds matrices of 2, 3, 5 or 6 bits, a widened copy. The copy goes where a
+## GGUF model's does (`widen_gguf`): the directory `AIL_LLM_WIDEN_CACHE`
+## names, kept for later loads; else a temporary file, removed once mapped;
+## else memory (`AIL_LLM_WIDEN_MEM=1` picks that).
+fn mlx_weights(dir str, gs MlxGroups) MlxWeights ! Fail
+    path := "{dir}/model.safetensors"
+    d := fs.map(path) else return Fail(msg: mlx_unmapped(dir))
+    h := read_header(d)?
+    cut := w8_on() and (env.get("AIL_LLM_ACCEL") else "") != "1"
+    w := mlx_wide_plan(h, gs, cut)? else return MlxWeights(
+        d: d,
+        h: h,
+        mapped: true,
+        own: true,
+        low: Map[str, int](),
+    )
+    mut low := Map[str, int]()
+    for i in 0..w.names.len()
+        if w.from[i] > 0 and mlx_low(w.from[i], cut) != 4
+            low[(w.names[i].strip_suffix(".weight") else "")] = mlx_low(w.from[i], cut)
+    cache := env.get("AIL_LLM_WIDEN_CACHE") else ""
+    if cache != ""
+        if v := mlx_wide_file(cache, path, d, w)
+            return MlxWeights(d: v, h: read_header(v)?, mapped: true, own: false, low: low)
+    elif (env.get("AIL_LLM_WIDEN_MEM") else "") == ""
+        tmp := "{fs.temp_dir()}/ail-llm-wide"
+        widen_temp_sweep(tmp)
+        sub := "{tmp}/{proc.pid()}"
+        if v := mlx_wide_file(sub, path, d, w)
+            for f in fs.list_dir(sub) else []
+                fs.remove("{sub}/{f}") else continue
+            fs.remove(sub) else
+                return MlxWeights(d: v, h: read_header(v)?, mapped: true, own: false, low: low)
+            return MlxWeights(d: v, h: read_header(v)?, mapped: true, own: false, low: low)
+    v := mlx_wide_mem(d, w)
+    MlxWeights(d: v, h: read_header(v)?, mapped: false, own: false, low: low)
+
+## Every code keeps its value, from the start of a row to the last bytes of
+## the file, where a word is read byte by byte.
+@test fn codes_keep_their_values() !
+    for bits in [2, 3, 5, 6]
+        to := mlx_wide_bits(bits)
+        # Two stacked matrices of 3 rows of 64 weights, group 32.
+        n := 2 * 3 * 64
+        code := |i int| (i * i * 7 + i / 5 + 3) % (1 << bits)
+        mut packed := List[u8]()
+        mut acc := 0
+        mut have := 0
+        for i in 0..n
+            acc = acc | (code(i) << have)
+            have += bits
+            while have >= 8
+                packed.push((acc & 255).to_u8())
+                acc = acc >> 8
+                have -= 8
+        assert_eq(have, 0)
+        mut h := Map[str, TensorInfo]()
+        nw := packed.len()
+        h["a.scales"] = TensorInfo(dtype: "BF16", shape: [2, 3, 2], off: 4, nbytes: 24)
+        h["n.weight"] = TensorInfo(dtype: "BF16", shape: [2], off: 0, nbytes: 4)
+        h["a.weight"] = TensorInfo(dtype: "U32", shape: [2, 3, 2 * bits], off: 28, nbytes: nw)
+        mut all := [i.to_u8() for i in 0..28]
+        all.push_bytes(bytes.from_list(packed))
+        d := bytes.from_list(all)
+        mut by := Map[str, int]()
+        by["a"] = 32
+        gs := MlxGroups(group: 64, by: by, low: Map[str, int]())
+        assert_eq(mlx_bits(h, "a", gs), bits)
+        for cut in [false, true]
+            mut w := mlx_wide_plan(h, gs, cut)? else unreachable("a plan")
+            w.map = false
+            v := mlx_wide_mem(d, w)
+            assert_eq(v.len(), w.total)
+            o := read_header(v)?
+            assert_eq(o["a.weight"].shape, [2, 3, 2 * to])
+            assert_eq(mlx_bits(o, "a", gs), to)
+            assert_eq(v[o["a.scales"].off], 4.to_u8())
+            assert_eq(v[o["n.weight"].off + 3], 3.to_u8())
+            at := o["a.weight"].off
+            low := mlx_low(bits, cut)
+            for i in 0..n
+                x := v[at + i * to / 8].to_int()
+                if to == 4
+                    assert_eq((x >> (4 * (i % 2))) & 15, code(i))
+                else
+                    assert((x & 15) < (1 << low) or low == 4)
+                    assert_eq((x & 15) + ((x >> 4) << low), code(i))
+    # Nothing to widen: the file stays as it is.
+    mut h := Map[str, TensorInfo]()
+    h["a.scales"] = TensorInfo(dtype: "BF16", shape: [3, 1], off: 0, nbytes: 6)
+    h["a.weight"] = TensorInfo(dtype: "U32", shape: [3, 8], off: 6, nbytes: 96)
+    assert(
+        mlx_wide_plan(
+            h,
+            MlxGroups(group: 64, by: Map[str, int](), low: Map[str, int]()),
+            true,
+        )? == none,
+    )
+
+## A 6-bit matrix cut into halves of 2 and 4 bits: the products of the plain
+## 8-bit bytes' weights.
+@test fn cut_codes_multiply_alike()
+    if not fused()
+        return
+    bf := f16_table()
+    d0, m0 := test_layer(24, 128, 8)
+    # The same scales and biases, every code below 64.
+    mut plain := List[u8]()
+    mut cut := List[u8]()
+    for i in 0..d0.len()
+        q := d0[i].to_int() & 63
+        code := i >= m0.woff and i < m0.woff + 24 * 128
+        plain.push(if code then q.to_u8() else d0[i])
+        cut.push(if code then ((q & 3) | ((q >> 2) << 4)).to_u8() else d0[i])
+    d1 := bytes.from_list(plain)
+    d2 := bytes.from_list(cut)
+    xs := [[(1.3 * c.to_float() + 0.4 * t.to_float()).sin() for c in 0..128] for t in 0..3]
+    mut errs := List[float]()
+    for act8 in [false, true]
+        mut a := m0
+        a.w8 = true
+        mut b := a
+        b.low = 2
+        b.act8 = act8
+        for r in [0, 23]
+            assert_eq(dequant_row(d2, b, bf, r), dequant_row(d1, a, bf, r))
+        ys := matvecs_k(d2, [b], bf, xs)[0]
+        mut far := 0.0
+        for t in 0..3
+            # The sums in plain floats.
+            want := [
+                b.bias[r] + dequant_row(d1, a, bf, r).enumerate().map(|p| p.1 * xs[t][p.0]).sum()
+                for r in 0..24
+            ]
+            assert_eq(matvec(d2, b, bf, xs[t]), ys[t])
+            size := want.fold(0.0, |m, v| m.max(v.abs()))
+            for r in 0..24
+                far = far.max((ys[t][r] - want[r]).abs() / size)
+        errs.push(far)
+    assert(errs[0] < 0.00002)
+    assert(errs[1] < 0.02)
