@@ -2643,8 +2643,10 @@ residual before it hands the strip back; no step joins the image.
 With `--gpu` (`convert`, `run` and `check`; `src/media/seedvc_gpu.ail`) the diffusion network
 runs on the device: both guidance halves in one batch, one command buffer a layer, and only the
 mels, the norms' scales and the velocity cross between the CPU and the GPU at each step. The
-norms and SwiGLU are `std.gpu.dit`'s. On Metal the products are `std.gpu.dense`'s over weights
-rounded to half precision on the device (240 MB; `SV_GPU_HALF=1` rounds their inputs too);
+norms and SwiGLU are `std.gpu.dit`'s. On Metal the products are those of `src/media/packed_gpu.ail` over
+weights rounded to half precision and rearranged on the device (240 MB). On an M2 a pass over a 10 s clip
+takes 508 ms with them and 704 ms with `std.gpu.dense`'s (`SV_GPU_PACK=0`), with the same output
+(2026-12-22). `SV_GPU_HALF=1` takes `std.gpu.dense`'s with inputs in half precision too;
 elsewhere, or with `SV_GPU_W=f32`, they are `std.gpu.conv`'s over single-precision ones (480 MB).
 On Metal the attention is `std.gpu`'s flash attention over half-precision keys and values;
 `SV_GPU_ATT=f32` takes the single-precision one, which other devices always use. `convert` and
@@ -3171,6 +3173,7 @@ src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completio
 src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
 src/media/seedvc_gpu.ail `seedvc --gpu`: the voice converter's diffusion network on the GPU
 src/media/seedvc_content_gpu.ail its speech encoder there, on whisper_gpu.ail's
+src/media/packed_gpu.ail Metal's products over packed half-precision weights (`tools/media/packed_gpu_sim.sh` checks them)
 src/media/seedvc_pitch_gpu.ail its pitch tracker's convolutions there
 src/media/seedvc_reg_gpu.ail its length regulator there
 src/media/ace_dit_gpu.ail the DiT's Q8_0 products on the GPU (`--gpu`)
