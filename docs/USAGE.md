@@ -1158,7 +1158,9 @@ one list (`src/llm/pfglue.ail`): each norm packs as it scales, the products writ
 straight into the block with the bias or the residual added, the gate/up tasks pack down's
 input themselves, new half-precision KV blocks are built on the pool, and the collector may
 allocate 128 MB between collections while the prompt's blocks run (`AIL_LLM_PF_GC_MB=N`, 0
-leaves it automatic; peak memory about 110 MB higher). `AIL_LLM_CPU_GLUE=0` keeps the
+leaves it automatic; peak memory about 110 MB higher). For recurrent models that take long prompt
+runs (Qwen3.5) only a run of more than 32 tokens leaves the goal automatic; between prompts it is 64 MB
+(`AIL_LLM_GC_GOAL_MB=N` sets one goal for both). `AIL_LLM_CPU_GLUE=0` keeps the
 feature-major path and the collector as it is; `AIL_LLM_GLUE_PARTS=N` sets the parts a run of 16
 tokens is packed in. The token-major passes of models that don't take the block (hybrids such as Granite 4.0 H,
 Falcon-H1, Qwen3.5 and LFM2, and their dense layers) run a gated SiLU MLP on the same gate/up tasks:
@@ -1216,11 +1218,16 @@ A model can be one GGUF file in place of a model directory, in every command:
 ```sh
 ./run.sh FILE.gguf "Write hello world in AIL" --chat
 ./run.sh serve FILE.gguf
+./run.sh join FIRST.gguf OUT.gguf  # one file from a model split into parts (NAME-00001-of-00005.gguf)
 ./run.sh gguf FILE.gguf            # print the metadata and the tensors by type
 ./run.sh align MODEL_DIR [OUT_DIR] # MLX directory: pad the weight file's header so the GPU can map it (below)
 tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
 CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```
+
+A model that comes in parts (llama.cpp's `gguf-split`) is one file first: `join` takes the path of the
+first part, finds the others beside it and writes OUT.gguf, which must not exist; a model command
+given a part says so. It needs room on the disk for a second copy, and the parts can go afterwards.
 
 The file is mapped, and its pages come in as the first prompt touches them. On Linux and Windows a file
 that is not in memory yet is also read from start to end, by a task beside the load and the prompt, up to

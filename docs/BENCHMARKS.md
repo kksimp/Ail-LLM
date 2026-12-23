@@ -217,7 +217,7 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
   llama.cpp; the exact mode reads it slower.
 - **Memory on the MLX file on the GPU.** More resident memory than mlx-lm: an MLX matrix
   is stored in several parts, which ail-llm copies once into one device buffer.
-- **Speech recognition on an NVIDIA card.** Once loaded, a 90 s song takes 4.8 s on an RTX 3070, where
+- **Speech recognition on an NVIDIA card.** Once loaded, a 90 s song takes 3.8 to 4.1 s on an RTX 3070, where
   openai-whisper takes 2.8 s in a process that has already transcribed ([Windows](#windows)).
 - **The song planner.** 19.6 s for a Draft plan of 3 min against 17.7 to 17.8 s in acestep.cpp, and 85.1 to
   85.8 s against 79.4 to 80.6 s for a Final one (2026-12-20).
@@ -284,12 +284,13 @@ on CUDA:
 |---|---|---|---|
 | 60 s of speech, whole command | 5.2 | **4.9** | 13.4 |
 | 90 s song, whole command | 6.2 | **6.0** | 14.0 |
-| 90 s song, loading left out | 4.8 | 4.8 | **2.8** |
+| 90 s song, loading left out | 3.8 | 4.1 | **2.8** |
 | GPU memory | **1.9 GB** | 2.0 GB | 5.4 GB |
 
-One run each. The last speed row is openai-whisper's second transcription in a process; its first took 5.9 s. The whole
-command is shorter because openai-whisper spends 8 s on loading. Once both are warm it is 1.7 times as fast: its encoder
-takes 1.0 s where ail-llm's takes 3.5 s. ail-llm's own CPU path takes 20.3 s for the song.
+One run each. The row without loading is from 2026-12-23, with the encoder's attention on the tensor cores (#626); the
+whole commands were timed before it. That row's openai-whisper time is of a process that had already transcribed; its first
+transcription took 5.9 s. The whole command is shorter because openai-whisper spends 8 s on loading. Once both are warm it
+is still 1.3 to 1.5 times as fast: its encoder takes 1.0 s where ail-llm's takes 3.1 to 3.4 s. ail-llm's own CPU path takes 20.3 s for the song.
 
 ## How it was measured
 
