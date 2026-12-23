@@ -1493,7 +1493,8 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
 - A prompt goes in long runs of up to 256 tokens (`steps_hidden_long`, src/llm/model.ail;
   `AIL_LLM_REC_PASS`; LFM2 too): the products of a run's 16-token passes go in one
   parallel loop, each task taking its rows through every pass while they are in cache
-  (`gmatvecs_k_runs`, src/llm/gq.ail; the same kernel calls, so the same numbers), and
+  (`gmatvecs_k_runs`, src/llm/gq.ail, and `krun`, src/llm/krun.ail, for MLX 4-bit files;
+  the same kernel calls, so the same numbers), and
   the scan of each state-space layer, each gated delta net and RWKV's wkv run a run at a
   time, a part of the heads a task over every token, with the state changed in place and
   only the states the cache can go back to kept (the run's last few, and its marks or
@@ -3208,6 +3209,7 @@ src/llm/folded.ail     Hadamard-folded weights (`prism.hadamard.*`): the inputs'
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together
+src/llm/krun.ail       long prompt runs of MLX 4-bit recurrent and hybrid models
 src/llm/kblock.ail     prompt blocks of the 8-bit mode on the pass kernels; `ail-llm prefill` stage timer
 src/llm/engine.ail     resident engine: KV prefix reuse across requests, saved caches
 src/llm/ahead.ail      work ahead while idle: continue the last answer, prefetch the accepted one
