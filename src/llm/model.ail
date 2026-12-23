@@ -95,6 +95,8 @@ pub struct Config
     ## The attention's output gate (`Layer.att_gate`) goes through softplus,
     ## not the sigmoid (Laguna).
     pub gate_softplus bool = false
+    ## That gate is `log2(1 + 2^x)` (K2-Horizon).
+    pub gate_log2 bool = false
     ## The attention's output times this (`attention.value_scale`, MiMo-V2).
     pub v_scale float = 1.0
     ## The logits of tokens `ban_from` to `ban_to - 1` set to the lowest
@@ -364,8 +366,13 @@ pub struct Model
     ergo Ergo? = none
     ## Muse Glimmer's post norm epsilon (glimmer.ail), else `none`.
     glim Glimmer? = none
+    ## K2-Horizon's routed values (k2h.ail), for its files with output
+    ## gates, value experts or a mixture, else `none`.
+    k2h K2h? = none
     ## Quark's value residuals and short convolutions (quark.ail), else `none`.
     quark Quark? = none
+    ## NemoChonk's residual streams (nemo.ail), else `none`.
+    nemo Nemo? = none
     ## Muse Spark's residual scales and expert norms (spark.ail), else `none`.
     spark Spark? = none
     ## Inkling 2's own parts (inkling.ail), else `none`.
@@ -534,8 +541,8 @@ pub fn new_cache(m Model) Cache
 ## empty.
 fn kv_widths(m Model) List[int]
     if g := m.g4
-        ws := [m.cfg.n_kv * l.hd for l in g.layers]
-        if ws.any(|w| w != ws[0])
+        ws := [g4_nkv(m, m.layers[i]) * g.layers[i].hd for i in 0..g.layers.len()]
+        if ws.any(|w| w != m.cfg.n_kv * m.cfg.hd)
             return ws
     # Quark's full layers have fewer KV heads than its window layers.
     if m.quark != none
@@ -1222,6 +1229,8 @@ pub fn set_act8(mut m Model, on bool)
     m.head.sb = on and q6sb_on()
     rwkv_set_act8(mut m, on)
     metis_set_act8(mut m, on)
+    if nk := m.nemo
+        m.nemo = nemo_set_act8(nk, on)
     if g0 := m.g4
         mut g := g0
         g.pl_proj.act8 = on
@@ -1491,13 +1500,17 @@ pub fn set_workers(mut m Model, n int)
 ## measured fastest at 1, 2 and 4 threads (4-core x86-64: exact level to 10%,
 ## 8-bit 9% at 4 threads; the M2: 10 to 12%); else `ROWS_STEP` rows a task.
 ## For timing on a machine without a rebuild: `AIL_LLM_TASKS` (rows a task,
-## `0` for `ROWS_STEP`, or `w` for a run a worker) and `AIL_LLM_FUSE` (`0`
+## `0` for `ROWS_STEP`, `w` for a run a worker, two from `RUNS2_THREADS`
+## threads, or `wN` for N runs) and `AIL_LLM_FUSE` (`0`
 ## off, `1` on everywhere). The same bits for every setting.
 pub fn shape_from_env(mut m Model)
     t := env.get("AIL_LLM_TASKS") else ""
     if t.starts_with("w") and t.len() > 1
         # `wN`: a run for each of N workers (`set_workers`).
         set_workers(mut m, (t.chars()[1..].join("").to_int() else 1).max(1))
+    elif t == "" and fused() and (env.get("AIL_LLM_HOLD") else "") == "1"
+        # The workers are held (`fit_hold`): one run each.
+        set_workers(mut m, task.threads())
     elif t == "w" or (t == "" and fused())
         set_tasks(mut m, -1)
     elif n := t.to_int()
@@ -1546,6 +1559,22 @@ pub fn fit_threads(args List[str])
     p := task.cores_physical()
     if p >= 1 and p < task.threads()
         task.set_threads(p)
+
+## Keeps AIL's workers with this run's parallel regions (`task.hold`, AIL
+## conc.par.30), and gives each worker one run of a one-token product
+## (`shape_from_env`). A small model's token is about 50 regions of a few
+## microseconds each, and a held region needs no queue and no wake. Decode on
+## a 5900X (Windows, `--act 8`), 4, 8 and 12 threads: BLOOM 560M +6, +5, +5%,
+## GPT-2 +8, +5, +9%, one thread level. Off where some cores are slower
+## (`task.cores_slow`): a held region gives each thread a fixed share.
+## `AIL_LLM_HOLD=0` turns it off, `1` on everywhere. The same bits. Called on
+## the main thread before the model loads.
+pub fn fit_hold()
+    h := env.get("AIL_LLM_HOLD") else ""
+    if h == "0" or task.threads() < 2 or (h != "1" and task.cores_slow() > 0)
+        return
+    env.set("AIL_LLM_HOLD", "1")
+    task.hold(true)
 
 ## `--act llama` anywhere in `args`: every product rounds its inputs as
 ## llama.cpp's CPU products do (`llama_rounding`), by `AIL_LLM_ROUND=llama`.
@@ -2958,6 +2987,8 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         return lim_step(m, lm, mut c, tok)
     if qk := m.quark
         return quark_steps(m, qk, mut c, [tok])[0]
+    if nk := m.nemo
+        return nemo_steps(m, nk, mut c, [tok])[0]
     if hr := m.hrm
         return hrm_step(m, hr, mut c, tok)
     if zy := m.zaya
@@ -2972,6 +3003,8 @@ fn cpu_step_hidden(m Model, mut c Cache, tok int) List[float]
         return ergo_step(m, er, mut c, tok)
     if gl := m.glim
         return glim_step(m, gl, mut c, tok)
+    if kh := m.k2h
+        return k2h_step(m, kh, mut c, tok)
     if sp := m.spark
         return spark_step(m, sp, mut c, tok)
     if ik := m.ink
@@ -3652,6 +3685,7 @@ fn step_only(m Model) bool
         or is_g4(m)
         or is_lim(m)
         or is_quark(m)
+        or is_nemo(m)
         or is_hrm(m)
         or is_zaya(m)
         or is_talkie(m)
@@ -3659,6 +3693,7 @@ fn step_only(m Model) bool
         or is_ric(m)
         or is_ergo(m)
         or is_glim(m)
+        or is_k2h(m)
         or is_spark(m)
         or is_ink(m)
         or is_k3(m)
@@ -3725,6 +3760,14 @@ fn streams_pass(
                 if not toks[s].is_empty()
                     hs.extend(glim_steps(m, gl, mut caches[s], toks[s]))
             return hs
+    if kh := m.k2h
+        if not m.q6_fast and m.dlay == none
+            # K2-Horizon (k2h.ail): each stream's tokens as one pass.
+            mut hs := List[List[float]]()
+            for s in 0..toks.len()
+                if not toks[s].is_empty()
+                    hs.extend(k2h_steps(m, kh, mut caches[s], toks[s]))
+            return hs
     if rc := m.ric
         if not m.q6_fast and m.dlay == none
             # Ricursive (ricursive.ail): each stream's tokens as one pass.
@@ -3789,6 +3832,13 @@ fn streams_pass(
                 if not toks[s].is_empty()
                     hs.extend(quark_steps(m, qk, mut caches[s], toks[s]))
             return hs
+    if nk := m.nemo
+        # NemoChonk (nemo.ail): each stream's tokens as one pass.
+        mut hs := List[List[float]]()
+        for s in 0..toks.len()
+            if not toks[s].is_empty()
+                hs.extend(nemo_steps(m, nk, mut caches[s], toks[s]))
+        return hs
     if lm := m.lim
         if not m.q6_fast and m.dlay == none
             # Limite (limite.ail): each stream's tokens as one pass.
