@@ -25,20 +25,20 @@ pub fn sv_content_model(wt SvWeights) SvContent
 pub fn SvContent.hold(mut self)
     ly = [sv_enc_layer(wt, "content.encoder.blocks.{l}") for l in 0..layers]
 
-## One transformer block's weights: query, key and value rows in one matrix, everything in panels.
+## One transformer block's weights: query, key and value rows in one matrix, everything in panels, the rest in singles.
 struct SvEncLayer
-    ln1 List[float]
-    ln1_b List[float]
+    ln1 List[f32]
+    ln1_b List[f32]
     qkv SvPan
-    qkv_b List[float]
+    qkv_b List[f32]
     wo SvPan
-    wo_b List[float]
-    ln2 List[float]
-    ln2_b List[float]
+    wo_b List[f32]
+    ln2 List[f32]
+    ln2_b List[f32]
     m1 SvPan
-    m1_b List[float]
+    m1_b List[f32]
     m2 SvPan
-    m2_b List[float]
+    m2_b List[f32]
 
 fn sv_enc_layer(wt SvWeights, b str) SvEncLayer
     ps := [wt.panels("{b}.attn.{n}.weight") for n in ["query", "key", "value"]]
@@ -47,64 +47,78 @@ fn sv_enc_layer(wt SvWeights, b str) SvEncLayer
     qb.extend([0.0 for _i in 0..ps[1].rows])
     qb.extend(wt.vec("{b}.attn.value.bias"))
     SvEncLayer(
-        ln1: wt.vec("{b}.attn_ln.weight"),
-        ln1_b: wt.vec("{b}.attn_ln.bias"),
-        qkv: SvPan(d: bytes.concat([p.d for p in ps]), rows: ps[0].rows + ps[1].rows + ps[2].rows, k: ps[0].k),
-        qkv_b: qb,
+        ln1: sv_sg(wt.vec("{b}.attn_ln.weight")),
+        ln1_b: sv_sg(wt.vec("{b}.attn_ln.bias")),
+        qkv: SvPan(
+            d: bytes.concat([p.d for p in ps]),
+            rows: ps[0].rows + ps[1].rows + ps[2].rows,
+            k: ps[0].k,
+        ),
+        qkv_b: sv_sg(qb),
         wo: wt.panels("{b}.attn.out.weight"),
-        wo_b: wt.vec("{b}.attn.out.bias"),
-        ln2: wt.vec("{b}.mlp_ln.weight"),
-        ln2_b: wt.vec("{b}.mlp_ln.bias"),
+        wo_b: sv_sg(wt.vec("{b}.attn.out.bias")),
+        ln2: sv_sg(wt.vec("{b}.mlp_ln.weight")),
+        ln2_b: sv_sg(wt.vec("{b}.mlp_ln.bias")),
         m1: wt.panels("{b}.mlp1.weight"),
-        m1_b: wt.vec("{b}.mlp1.bias"),
+        m1_b: sv_sg(wt.vec("{b}.mlp1.bias")),
         m2: wt.panels("{b}.mlp2.weight"),
-        m2_b: wt.vec("{b}.mlp2.bias"),
+        m2_b: sv_sg(wt.vec("{b}.mlp2.bias")),
     )
 
-## Layer norm of the first `n` tokens of `x`.
-fn sv_enc_ln(x List[float], n int, hid int, w List[float], b List[float]) List[float]
-    mut out := List[float]()
-    out.reserve(n * hid)
-    for t in 0..n
-        out.extend(wh_ln_one(x, t * hid, hid, w, b))
-    out
-
 ## A strided convolution with GELU: output tokens `a` to `b - 1`, token `t` over the `m.k` numbers at `xs[t * qs..]`.
-fn sv_enc_conv(m SvPan, bias List[float], xs List[float], qs int, a int, b int) List[float]
-    mut sc := List[float]()
-    sc.reserve((b - a) * m.rows)
-    sc.mm32_panels_at(xs, a * qs, b - a, qs, m.k, m.d, 0, m.rows)
-    sv_post_rows(sc, bias, 0, m.rows, b - a, true)
+fn sv_enc_conv(m SvPan, bias List[f32], xs List[f32], qs int, a int, b int) List[f32]
+    sv_sg_gelu(sv_sg_mul(m, xs, qs, a, b), bias, b - a)
 
 ## A block up to attention on one chunk of a clip, with queries for its first `nq` tokens: `sv_qkv_chunk` with a layer
 ## norm and no rotary turn.
-fn sv_enc_qkv(L SvEncLayer, h List[float], n int, nq int, hid int, nh int) SvQkv
+fn sv_enc_qkv(L SvEncLayer, h List[f32], n int, nq int, hid int, nh int) SvQkv
     hd := hid / nh
-    qkv := sv_pan_mul(L.qkv, L.qkv_b, sv_enc_ln(h, n, hid, L.ln1, L.ln1_b), 0, n)
-    mut q := List[float]()
+    qkv := sv_sg_bias(sv_sg_mul(L.qkv, sv_sg_ln(h, n, L.ln1, L.ln1_b), hid, 0, n), L.qkv_b, n)
+    mut q := List[f32]()
     q.reserve(nq * hid)
     for i in 0..nh
         for t in 0..nq
             q.extend(qkv[t * 3 * hid + i * hd..t * 3 * hid + (i + 1) * hd])
-    nr := sv_no_rope()
-    kv := [sv_kv32_block(qkv, 3 * hid, hid, qkv, 3 * hid, 2 * hid, n, hid, nr, j) for j in 0..(n + 15) / 16]
-    SvQkv(h: h, q: q, ks: kv, vs: List[bytes]())
+    kv := [sv_enc_kv(qkv, n, hid, j) for j in 0..(n + 15) / 16]
+    SvQkv(h: List[float](), q: sv_sg_floats(q), ks: kv, vs: List[bytes]())
+
+## Block `j` of the keys and values (`sv_kv32_block`'s layout) from the query-key-value rows, zeros past token `n`.
+fn sv_enc_kv(qkv List[f32], n int, hid int, j int) bytes
+    mut row := List[f32]()
+    row.reserve(32 * hid)
+    for t in 16 * j..n.min(16 * j + 16)
+        row.extend(qkv[(3 * t + 1) * hid..(3 * t + 3) * hid])
+    if row.len() < 32 * hid
+        row.extend([0.0.to_f32() for _i in 0..32 * hid - row.len()])
+    mut out := List[u8]()
+    out.reserve(128 * hid)
+    out.push_f32s_le(row)
+    bytes.from_list(out)
+
+## Tokens the MLP takes at a time: its inner rows (four times as wide) stay in the second level of the cache.
+SV_ENC_MLP := 96
 
 ## The rest of a block on one chunk: the attention's output product added to `h0`, the layer norm, the MLP, added.
-fn sv_enc_mlp(L SvEncLayer, h0 List[float], o List[float], hid int) List[float]
+fn sv_enc_mlp(L SvEncLayer, h0 List[f32], o List[float], hid int) List[f32]
     n := o.len() / hid
     if n == 0
-        return List[float]()
-    h := sv_add_part(h0, sv_pan_mul(L.wo, L.wo_b, o, 0, n), 0, n * hid)
-    g := sv_pan_gelu(L.m1, L.m1_b, sv_enc_ln(h, n, hid, L.ln2, L.ln2_b), n)
-    sv_add_part(h, sv_pan_mul(L.m2, L.m2_b, g, 0, n), 0, n * hid)
-
-## `n` tokens of `xs` times `m` plus `bias`, then GELU.
-fn sv_pan_gelu(m SvPan, bias List[float], xs List[float], n int) List[float]
-    mut sc := List[float]()
-    sc.reserve(n * m.rows)
-    sc.mm32_panels(xs, 0, n, m.k, m.d, 0, m.rows)
-    sv_post_rows(sc, bias, 0, m.rows, n, true)
+        return List[f32]()
+    h := sv_sg_bias_add(sv_sg_mul(L.wo, sv_sg(o), hid, 0, n), L.wo_b, h0, n)
+    x := sv_sg_ln(h, n, L.ln2, L.ln2_b)
+    mut out := List[f32]()
+    out.reserve(n * hid)
+    mut a := 0
+    while a < n
+        e := n.min(a + SV_ENC_MLP)
+        g := sv_sg_gelu(sv_sg_mul(L.m1, x, hid, a, e), L.m1_b, e - a)
+        out.extend(sv_sg_bias_add(
+            sv_sg_mul(L.m2, g, L.m2.k, 0, e - a),
+            L.m2_b,
+            h[a * hid..e * hid],
+            e - a,
+        ))
+        a = e
+    out
 
 ## The encoder over clips of `nf` mel frames each (`mels[c]`: `[frame][mel]`): the first `keep[c]` of clip `c`'s `nf / 2`
 ## tokens of `hid` (all when `keep[c]` is 0). The last block's keys and values take every token, its queries, MLP and the
@@ -124,39 +138,50 @@ pub fn SvContent.encode(self, mels List[List[float]], nf int, keep List[int]) Li
     nc := mels.len()
     ch := sv_chunks(n, nc)
     c1 := sv_panels(wt.conv("{p}.conv1.weight"))
-    c1b := wt.vec("{p}.conv1.bias")
+    c1b := sv_sg(wt.vec("{p}.conv1.bias"))
     c2 := sv_panels(wt.conv("{p}.conv2.weight"))
-    c2b := wt.vec("{p}.conv2.bias")
+    c2b := sv_sg(wt.vec("{p}.conv2.bias"))
     # The checkpoint's positions (sinusoids as stored, which differ from computed ones by up to 2.4e-4).
-    pos := wt.vec("{p}.embed_positions.weight")
-    mut hs := List[List[float]]()
+    pos := sv_sg(wt.vec("{p}.embed_positions.weight"))
+    mut hs := List[List[f32]]()
     for c in 0..nc
         # A token of zeros before and after, so both convolutions (3 taps, padding 1) read their inputs in place.
-        mut x := [0.0 for _i in 0..n_mels]
-        x.extend(mels[c][0..nf * n_mels])
-        x.extend([0.0 for _i in 0..n_mels])
-        mut h1 := [0.0 for _i in 0..hid]
-        parts := [sv_enc_conv(c1, c1b, x, nm, 64 * i, nf.min(64 * i + 64)) par for i in 0..(nf + 63) / 64]
+        z := 0.0.to_f32()
+        mut x := [z for _i in 0..nm]
+        x.extend(sv_sg(mels[c][0..nf * nm]))
+        x.extend([z for _i in 0..nm])
+        mut h1 := [z for _i in 0..dim]
+        parts := [
+            sv_enc_conv(c1, c1b, x, nm, 64 * i, nf.min(64 * i + 64)) par
+            for i in 0..(nf + 63) / 64
+        ]
         for q in parts
             h1.extend(q)
-        h1.extend([0.0 for _i in 0..hid])
+        h1.extend([z for _i in 0..dim])
         my := [k for k in ch if k.seq == c]
-        hs.extend([sv_add_part(sv_enc_conv(c2, c2b, h1, 2 * dim, k.s, k.s + k.n), pos[k.s * dim..(k.s + k.n) * dim], 0, k.n * dim) par for k in my])
+        hs.extend([
+            sv_sg_add(sv_enc_conv(c2, c2b, h1, 2 * dim, k.s, k.s + k.n), pos, k.s * dim) par
+            for k in my
+        ])
     t0 = sv_tick(mut tm, 0, t0)
-    nh := hid / 64
+    nh := dim / 64
     for l in 0..layers
         L := if ly.is_empty() then sv_enc_layer(wt, "{p}.blocks.{l}") else ly[l]
         t0 = sv_tick(mut tm, 1, t0)
-        nq := [if l == layers - 1 and keep[k.seq] > 0 then (keep[k.seq] - k.s).max(0).min(k.n) else k.n for k in ch]
+        nq := [
+            if l == layers - 1
+                and keep[k.seq] > 0 then (keep[k.seq] - k.s).max(0).min(k.n) else k.n
+            for k in ch
+        ]
         st := [sv_enc_qkv(L, hs[i], ch[i].n, nq[i], dim, nh) par for i in 0..ch.len()]
         t0 = sv_tick(mut tm, 2, t0)
         o := [sv_attend_chunk(st, ch, i, false, dim, nh) par for i in 0..ch.len()]
         t0 = sv_tick(mut tm, 3, t0)
-        hs = [sv_enc_mlp(L, st[i].h, o[i], dim) par for i in 0..ch.len()]
+        hs = [sv_enc_mlp(L, hs[i], o[i], dim) par for i in 0..ch.len()]
         t0 = sv_tick(mut tm, 4, t0)
-    w := wt.vec("{p}.ln_post.weight")
-    b := wt.vec("{p}.ln_post.bias")
-    ys := [sv_enc_ln(hs[i], hs[i].len() / dim, dim, w, b) par for i in 0..ch.len()]
+    w := sv_sg(wt.vec("{p}.ln_post.weight"))
+    b := sv_sg(wt.vec("{p}.ln_post.bias"))
+    ys := [sv_sg_floats(sv_sg_ln(hs[i], hs[i].len() / dim, w, b)) par for i in 0..ch.len()]
     mut outs := List[List[float]]()
     for c in 0..nc
         mut y := List[float]()
