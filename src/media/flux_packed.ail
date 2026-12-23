@@ -10,17 +10,19 @@ pub struct FluxPacked
     open gpu.Pipeline
     prod gpu.Pipeline
     glu gpu.Pipeline
+    sum gpu.Pipeline
     ## Kilobytes of a panel's tokens.
     pub panel int
     pub half bool
 
 ## `half`: the fragments that are multiplied stay halves, not widened to singles first; the same numbers.
 pub fn flux_packed_open(dev gpu.Device, panel int, half bool) FluxPacked ! gpu.GpuError
-    text := |glu int| "#define FK_GLU {glu}\n#define FK_HALF {if half then 1 else 0}\n{FLUX_PACKED_MSL}"
+    text := |form int| "#define FK_FORM {form}\n#define FK_HALF {if half then 1 else 0}\n{FLUX_PACKED_MSL}"
     FluxPacked(
         open: dev.pipeline(text(0), "flux_pk_open")?,
         prod: dev.pipeline(text(0), "flux_pk_prod")?,
         glu: dev.pipeline(text(1), "flux_pk_prod")?,
+        sum: dev.pipeline(text(2), "flux_pk_prod")?,
         panel: panel,
         half: half,
     )
@@ -45,6 +47,12 @@ pub fn FluxPacked.job(self, glu bool, bufs List[gpu.Buffer], rows int, cols int,
         tg: 32,
         offs: offs,
     )
+
+## `job` with every row, added onto tokens of `rows` numbers: `h[t * rows + r] += gate[r] * product`. `bufs`: the matrix, `x`, `h`, `gate`.
+pub fn FluxPacked.sum_job(self, bufs List[gpu.Buffer], rows int, cols int, nt int, offs List[int]) gpu.Job
+    mut j := self.job(false, bufs, rows, cols, nt, rows, 0, offs)
+    j.p = self.sum
+    j
 
 FLUX_PACKED_MSL := """
     #include <metal_stdlib>
@@ -86,8 +94,8 @@ FLUX_PACKED_MSL := """
         }
     }
 
-    // out[t * os + ob + r]: row r of the packed matrix by token t of x (halves). With FK_GLU rows / 2 numbers a token,
-    // silu(row r) * (row rows / 2 + r), as halves. A lane holds numbers (fm, fn) and (fm, fn + 1) of each fragment.
+    // out[t * os + ob + r]: row r of the packed matrix by token t of x (halves). FK_FORM 1, the gated form: rows / 2 numbers a
+    // token, silu(row r) * (row rows / 2 + r), as halves. FK_FORM 2: `out` += gate[r] * the product. A lane holds numbers (fm, fn) and (fm, fn + 1) of each fragment.
     #define FK_UN _Pragma("clang loop unroll(full)")
     #if FK_HALF
     #define FK_MAT simdgroup_half8x8
@@ -97,13 +105,19 @@ FLUX_PACKED_MSL := """
     #define FK_PAIR float2
     #endif
     kernel void flux_pk_prod(device const half2 *w [[buffer(0)]], device const half2 *x [[buffer(1)]],
-    #if FK_GLU
+    #if FK_FORM == 1
         device half2 *out [[buffer(2)]],
     #else
         device float2 *out [[buffer(2)]],
     #endif
-        constant int &rows [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &nt [[buffer(5)]], constant int &os [[buffer(6)]],
-        constant int &ob [[buffer(7)]], constant int &pan [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+    #if FK_FORM == 2
+        device const float2 *gate [[buffer(3)]],
+    #define FK_C(i) i + 1
+    #else
+    #define FK_C(i) i
+    #endif
+        constant int &rows [[buffer(FK_C(3))]], constant int &cols [[buffer(FK_C(4))]], constant int &nt [[buffer(FK_C(5))]],
+        constant int &os [[buffer(FK_C(6))]], constant int &ob [[buffer(FK_C(7))]], constant int &pan [[buffer(FK_C(8))]], uint tg [[threadgroup_position_in_grid]],
         uint lane [[thread_index_in_simdgroup]]) \{
         int fm = (int(lane) / 4 & 4) + int(lane) / 2 % 4;
         int fn = (int(lane) / 4 & 2) * 2 + int(lane) % 2 * 2;
@@ -146,12 +160,19 @@ FLUX_PACKED_MSL := """
             int t = t0 + 8 * i + fm;
             if (t >= nt) continue;
             long o = long(t) * long(os / 2) + long(ob / 2 + fn / 2);
-    #if FK_GLU
+    #if FK_FORM == 1
             FK_UN
             for (int j = 0; j < 2; j++) \{
                 float2 g = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
                 float2 v = reinterpret_cast<thread float2 &>(acc[i][j + 2].thread_elements());
                 out[o + long(s * 8 + 4 * j)] = half2(half(g.x / (1.0f + exp(-g.x)) * v.x), half(g.y / (1.0f + exp(-g.y)) * v.y));
+            }
+    #elif FK_FORM == 2
+            FK_UN
+            for (int j = 0; j < 4; j++) \{
+                int r = s * 16 + 4 * j;
+                float2 v = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
+                out[o + long(r)] += float2(gate[r + fn / 2]) * v;
             }
     #else
             FK_UN

@@ -30,6 +30,8 @@ template <class T> struct V2 {
     template <class U> explicit V2(V2<U> o) : x(T(o.x)), y(T(o.y)) {}
     T &operator[](int i) { return (&x)[i]; }
     V2 operator*(T s) const { return V2(x * s, y * s); }
+    V2 operator*(V2 o) const { return V2(x * o.x, y * o.y); }
+    V2 &operator+=(V2 o) { x += o.x; y += o.y; return *this; }
 };
 typedef V2<float> float2;
 typedef V2<half> half2;

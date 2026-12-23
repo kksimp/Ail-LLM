@@ -70,7 +70,7 @@ pub fn flux_gk_open(span int) FluxGk ! Fail
     dk := dit.open(dev) else err
         return Fail(msg: "flux --gpu: std.gpu.dit: {err.why}")
     mut ps := Map[str, gpu.Pipeline]()
-    for e in ["flux_g_gemm", "flux_g_attn", "flux_g_silu", "flux_g_axpy", "flux_g_open", "flux_g_halves", "flux_g_wide"]
+    for e in ["flux_g_gemm", "flux_g_attn", "flux_g_silu", "flux_g_axpy", "flux_g_open", "flux_g_halves", "flux_g_wide", "flux_g_ln", "flux_g_rope"]
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "flux --gpu: {e}: {err.why}")
     want := env.get("AIL_FLUX_GEMM") else FLUX_GEMM
@@ -379,6 +379,19 @@ pub fn FluxGk.wide(self, u FluxWide, a FluxGMat, r0 int, rows int, x FluxAt, nt 
         return [first, self.plain_wide(bufs, rows, rows, a.cols, nt, os, ob, offs)]
     [first, flux_coop_prod_job(self.ps["wide"], bufs, rows, a.cols, nt, os, ob, offs)]
 
+## `wide` with every row of `a` for `nt` tokens, added onto those of `h`: `h[t * a.rows + r] += gate[r] * product`; `y` has room for
+## the products where the device takes two steps.
+pub fn FluxGk.wide_onto(self, u FluxWide, a FluxGMat, x FluxAt, nt int, h FluxAt, gate FluxAt, y gpu.Buffer) List[gpu.Job]
+    for p in self.packed
+        offs := [0, 2 * x.off, 4 * h.off, 4 * gate.off]
+        return [
+            self.open_rows(u, a, 0, a.rows, false),
+            p.sum_job([u.w, x.b, h.b, gate.b], a.rows, a.cols, nt, offs),
+        ]
+    mut js := self.wide(u, a, 0, a.rows, x, nt, FluxAt(b: y), a.rows, 0)
+    js.push(self.dk.add_gated(h.b, y, gate.b, a.rows, 0, nt, [4 * h.off, 0, 4 * gate.off]))
+    js
+
 ## `prod_glu` of halves into halves: `out[t * os + ob + i]`.
 pub fn FluxGk.wide_glu(self, u FluxWide, a FluxGMat, r0 int, hw int, x FluxAt, nt int, out gpu.Buffer, os int, ob int) List[gpu.Job]
     bufs := [u.w, x.b, out]
@@ -411,6 +424,15 @@ pub fn FluxGk.halves(self, x FluxAt, c int, c0 int, w int, nt int, out gpu.Buffe
         tg: 64,
         offs: [4 * x.off, 0],
     )
+
+## std.gpu.dit's `ln_mod` or `norm_rope` job `j` with its output as halves from byte `off` of `out`.
+pub fn FluxGk.to_halves(self, j gpu.Job, norm bool, out gpu.Buffer, off int) gpu.Job
+    mut h := j
+    last := j.bufs.len() - 1
+    h.p = self.ps[(if norm then "flux_g_ln" else "flux_g_rope")]
+    h.bufs = [if i == last then out else j.bufs[i] for i in 0..=last]
+    h.offs = [if i == last then off else j.offs[i] for i in 0..=last]
+    h
 
 ## The attention of query tokens `t0..t0 + nq` of `q` (f32, `nkv * rep` heads of `FLUX_HD` side by side) over `k`, `v` (halves,
 ## `nkv` heads a token) into the same tokens of `out`: query `t0 + t` sees positions `0..min(pos + t + 1, span)`.
@@ -503,7 +525,7 @@ fn FluxGk.prof(self, chunks List[List[gpu.Job]]) ! Fail
             # by its buffers and constants
             k := match (j.bufs.len(), j.consts.len())
                 (5, 8) => 0
-                (4, 6) => 0
+                (4, 6) => if self.packed.is_empty() then 0 else 3
                 (6, _) => 1
                 (4, 4) => 2
                 (4, 1) => 2
@@ -689,6 +711,63 @@ FLUX_MSL := """
             long e = long(int(i) % w);
             out[t * long(os) + e] = half4(x[t * long(c) + long(c0) + e]);
         }
+    }
+
+    // std.gpu.dit's `dit_ln_mod` and `dit_norm_rope` with halves out
+    kernel void flux_g_ln(device const float *x [[buffer(0)]], device const float *md [[buffer(1)]], device half *out [[buffer(2)]],
+        constant int &c [[buffer(3)]], constant int &epsb [[buffer(4)]], constant int &sc [[buffer(5)]], constant int &sh [[buffer(6)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float red[256];
+        x += long(g) * long(c);
+        out += long(g) * long(c);
+        float s = 0.0f;
+        for (int i = int(t); i < c; i += 256) s += x[i];
+        red[t] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (t < k) red[t] += red[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float mean = red[0] / float(c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float v = 0.0f;
+        for (int i = int(t); i < c; i += 256) \{ float d = x[i] - mean; v += d * d; }
+        red[t] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (t < k) red[t] += red[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float r = 1.0f / sqrt(red[0] / float(c) + as_type<float>(epsb));
+        for (int i = int(t); i < c; i += 256) out[i] = half((x[i] - mean) * r * (1.0f + md[sc + i]) + md[sh + i]);
+    }
+
+    kernel void flux_g_rope(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *cs [[buffer(2)]],
+        device const float *sn [[buffer(3)]], device half *out [[buffer(4)]], constant int &c [[buffer(5)]], constant int &c0 [[buffer(6)]],
+        constant int &nh [[buffer(7)]], constant int &hd [[buffer(8)]], constant int &epsb [[buffer(9)]], constant int &p0 [[buffer(10)]],
+        uint k [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float red[256];
+        int half_ = hd / 2;
+        int t = int(g) / nh;
+        int h = int(g) % nh;
+        device const float *xp = x + long(t) * long(c) + long(c0 + hd * h);
+        float a = xp[2 * k];
+        float b = xp[2 * k + 1];
+        red[k] = a * a + b * b;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint q = uint(half_) / 2; q > 0; q >>= 1) \{
+            if (k < q) red[k] += red[k + q];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float r = 1.0f / sqrt(red[0] / float(hd) + as_type<float>(epsb));
+        float x0 = (a * r) * w[2 * k];
+        float x1 = (b * r) * w[2 * k + 1];
+        int rt = (p0 + t) * half_ + int(k);
+        float co = cs[rt];
+        float si = sn[rt];
+        device half *op = out + long(t) * long(hd * nh) + long(hd * h + 2 * int(k));
+        op[0] = half(x0 * co - x1 * si);
+        op[1] = half(x1 * co + x0 * si);
     }
 
     kernel void flux_g_axpy(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], constant int &n [[buffer(2)]],
