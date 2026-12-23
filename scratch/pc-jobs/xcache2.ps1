@@ -1,13 +1,13 @@
 # PC job (prefix-state, 2026-12-22): Ail-LLM draft PR 452 (--gpu-moe cache:MIB, a mixture's most-used experts on the RTX 3070)
-# again, now that AIL has the CUDA launch fix (kksimp/ail#2881, in AIL d2a59896). On 2026-12-20 it was exact but 13 times
+# again, now that AIL has the CUDA launch fix (kksimp/ail#2881, in main's own AIL pin). On 2026-12-20 it was exact but 13 times
 # slower than the CPU, because of that. One build: the PR's head, which has main merged in, on AIL -Ail.
 # Checks that the logits equal the CPU's, then times CPU, cache and OLMoE whole on the card, median of -Reps in turn.
 # Native Windows, everything under E:\AIL, models already there. No installs, no downloads but git. About 30 minutes.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File xcache.ps1
 # Writes E:\AIL\xcache\xcache-STAMP.md (and prints it).
 param(
-    [string]$Commit = '1900fe959d292484051115dd92272fb749c97c44',
-    [string]$Ail = 'd2a5989607c1624512db3b57563507e2ca4326ac',
+    [string]$Commit = '73ba6255aa2a6bad4d2add79ae96180c141574ec',
+    [string]$Ail = '8a8aa55c58197f36536c136cd487a5d1b94ab907',
     [string]$Work = 'E:\AIL\xcache',
     [int]$Reps = 3,
     [int]$N = 64
