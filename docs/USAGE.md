@@ -1414,6 +1414,13 @@ tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (
 CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```
 
+A file whose parts do not fit each other or its settings is refused as it loads, with the name of the part
+(`layer 1's ffn_down: 512 rows of 384, expected 256 of 384`), before anything is computed (src/llm/fit.ail).
+`python3 tools/fuzz/files.py BIN` damages small valid files at random and reports every load that ends in
+anything but an answer or such a message (`--base FILE.gguf...` starts from files of your own, `--kept` runs
+the smallest input of each thing it found); `python3 tools/fuzz/server.py BIN` sends a server malformed
+requests, stalled connections and requests written to hurt.
+
 A model that comes in parts (llama.cpp's `gguf-split`) opens by the path of any of them: the others must
 lie beside it under their own names. The parts are mapped as one view; on Windows they are read into memory
 instead, so join them there. `join` takes the path of the first part and writes OUT.gguf, which must not exist;
@@ -2594,7 +2601,22 @@ names `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` or `seed`; the 
 come from `generation_config.json`; `"sample": true` samples with those defaults alone (the
 command line's `--sample`). `"stepwise": true` feeds the prompt one token at a time (the same
 cache and logits; the default is the server's `--stepwise`), and `"helper": false` keeps the
-`--helper` model out of the request. With `--http ADDR` the same engine answers
+`--helper` model out of the request.
+
+OpenAI's and llama.cpp's sampling members work too, and each makes the request sample unless
+`temperature` is 0: `presence_penalty` and `frequency_penalty` come off a token's logit once and
+once a use, over the last `repeat_last_n` tokens (64; 20 with `"sample_order": "mlx"`; -1 for
+all), and `logit_bias` adds to the logits of the tokens it names, by id or by text (`{"id": bias}`
+or `[[id or text, bias], ..]`, `false` bans one). `"ignore_eos": true` goes on to `max_tokens`. A
+member that is null counts as not named.
+
+`"logprobs": N` (chat: `"logprobs": true, "top_logprobs": N`) gives each output token's
+`{"id", "token", "bytes", "logprob"}` and those of the N likeliest in `choices[0].logprobs.content`,
+of the model's own probabilities (before bias, penalties and temperature); a stream has them in the
+event of the text they made. Such a request computes every logit, on the CPU, and drafts as others
+do.
+
+With `--http ADDR` the same engine answers
 `POST /v1/completions` (the same members, `prompt` text or token ids) with
 `{"choices": [{"text", "ids", "finish_reason"}], "usage": {..}}`, whole.
 
@@ -2606,9 +2628,38 @@ template, by rendering a turn whose parts are known (`src/llm/calls.ail`), so a 
 code. A call of a tool the request doesn't have stays in `content`. With `"stream": true` thoughts
 and content come as `chat.completion.chunk` events while they are written, held back only where a
 marker may have begun, and each call whole at the end (`--gpu-token` sends all of it at the end).
-`tool_choice` may be `auto` or `none`: nothing makes the model call a tool. Send the message back
-in `messages` with the tool's result (`{"role": "tool", "tool_call_id", "content"}`) for the next
+`tool_choice` may be `auto`, `none`, `required` (the answer must call a tool), a function or
+`allowed_tools`; `"parallel_tool_calls": false` allows a forced answer one call only. Send the
+message back in `messages` with the tool's result (`{"role": "tool", "tool_call_id", "content"}`) for the next
 turn.
+
+An answer can be bound to a form, and then every token follows it (`src/llm/grammar.ail`):
+
+| Member | The output is |
+|---|---|
+| `"response_format": {"type": "json_object"}` | a JSON object |
+| `"response_format": {"type": "json_schema", "json_schema": {"schema": {..}}}` | JSON of that schema (`src/llm/schema.ail`): objects with their keys in the schema's order, arrays and tuples, `enum`, `const`, `anyOf`, `oneOf`, `allOf`, `$ref` in the same document, the lengths of strings and arrays, the bounds of integers, `pattern`, and the formats `date`, `time`, `date-time` and `uuid` |
+| `"json_schema": {..}` | the same, llama-server's name for it |
+| `"grammar": "root ::= .."` | what a GBNF grammar allows (llama.cpp's notation, without its rules on token ids) |
+| `"tool_choice": "required"` | a call of one of the `tools`, its arguments of the tool's schema, in the markers of the model's own chat template |
+
+In a chat the model may think first, and the form binds what comes after the thought; `grammar`
+binds the whole text. The model picks as always and picks again only when the form refuses the
+token, so a bound answer decodes about as fast as a free one, with drafts, sampling and shared
+passes. An answer cut off by `max_tokens` is not whole JSON. What a schema says beyond the list
+above (the bounds of a `number`, `multipleOf`, `uniqueItems`, a `pattern` with a look-ahead) is not
+enforced, as in llama.cpp.
+
+These routes answer as llama.cpp's server does (`tools/apicheck.py BIN LLAMA_SERVER MODEL.gguf`
+compares the two), all but the last at once, also while a prompt is being read:
+
+| Route | Answer |
+|---|---|
+| `GET /health` | `{"status": "ok"}` once the model is loaded |
+| `GET /v1/models` | the model's name, with its vocabulary, context and width in `meta` |
+| `POST /tokenize` | `{"tokens": [..]}` of `content` (a text, or a list of texts and token ids). `"add_special": true` adds the tokens the model's prompts start and end with, `"parse_special": false` takes a control token's text as plain text, `"with_pieces": true` gives `{"id", "piece"}`, the piece as bytes when they are not whole characters |
+| `POST /detokenize` | `{"content": ".."}` of `tokens` |
+| `POST /apply-template` | `{"prompt": ".."}`, the text a chat request's `messages` and `tools` make |
 
 An embedding model or a reranker gets a server of its own (`src/serve/serve_embed.ail`), with
 llama-server's routes, answers and errors:
@@ -2618,9 +2669,11 @@ llama-server's routes, answers and errors:
 | `POST /v1/embeddings` | `input`: a text, token ids, or a list of either; `encoding_format`: `float` or `base64` | `data[].embedding`, `usage` |
 | `POST /embedding`, `/embeddings` | `input` or `content`, `embd_normalize` | `[{index, embedding: [[..]]}]` |
 | `POST /v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking` | `query`, `documents` (or `texts`), `top_n` | `results[].index`, `relevance_score`, best first |
-| `GET /health` | | `{"status": "ok"}` |
+| `GET /health`, `GET /v1/models`, `POST /tokenize`, `/detokenize` | as below | as below |
 
 The texts of all waiting requests go through the model together, up to 16,384 tokens a pass.
+One request may ask for 4,194,304 tokens and for vectors of 33,554,432 numbers together (32,768
+vectors of 1,024); a larger one gets status 400 and has to come in parts.
 Over standard input a line is the body of `/v1/embeddings` (or `/v1/rerank` for a reranker)
 with an `id`, and its answer is `{"id", "answer"}`. Of the flags below it takes `--http`,
 `--hello` and `--act exact` (exact products, as `embed --exact`).
@@ -3601,6 +3654,9 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `serve-prefix-dir` | `serve --gpu-token q35 --prefix-dir DIR`, to keep the starts of prompts between runs of `serve` |
 | `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
+| `serve-grammar` | `serve`: `response_format`, `json_schema`, `grammar`, and `tool_choice` `required` or a function |
+| `serve-logprobs` | `serve`: `logprobs`, `top_logprobs`, `frequency_penalty`, `logit_bias`, `repeat_last_n` and `ignore_eos` |
+| `serve-tokenize` | `serve --http`: `/health`, `/v1/models`, `/tokenize`, `/detokenize` and `/apply-template` |
 | `chat-completions` | `serve --http`: `POST /v1/chat/completions`, with thoughts and tool calls taken out of the answer |
 | `chat-tools` | `--messages` and `serve`: `tools`, `tool_calls` and `chat_template_kwargs` in chat prompts |
 | `whisper-gpu` | `whisper --gpu`: the audio encoder and decoder on the GPU |
@@ -3634,6 +3690,8 @@ commands, copies and deletes no model, and stops with under 10 GB free or with D
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/serve/serve_chat.ail /v1/chat/completions
+src/serve/serve_shape.ail response_format, grammar and tool_choice of a request
+src/serve/serve_api.ail /health, /v1/models, /tokenize, /detokenize and /apply-template
 src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
 src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
@@ -3715,6 +3773,9 @@ src/llm/sample.ail     the sampling chain and its seeded random generator
 src/llm/stop.ail       stop rules on the generated text
 src/llm/chat.ail       chat templates: messages, tools and calls as each template takes them
 src/llm/calls.ail      an answer taken apart: thoughts, content and tool calls, in the form learned from the chat template
+src/llm/grammar.ail    GBNF grammars followed a byte at a time, which bind an output (`GenOpts.grammar`)
+src/llm/schema.ail     JSON schemas and regular expressions as grammars
+src/llm/forced.ail     the grammar of a whole chat answer: a tool call, or JSON after a thought
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
@@ -3745,6 +3806,7 @@ tools/trace-prompt.txt the trace's fixed prompt text
 tools/ahead.py         work ahead over --http: paced sessions, off against on, equality
 tools/share.py         concurrent requests over --http: K clients, solo against shared, tok/s, latency, equality
 tools/servecheck.py    serve under load: 3 clients against one-shot runs, memory mappings left behind
+tools/apicheck.py      serve against llama.cpp's server: the same requests to both, equal answers
 tools/modecheck.py     how far an opt-in mode moves tokens and logits from the default, and the speeds
 tools/kvcheck.py       `--kv i8` against f16: exactness, tokens, long prompts' memory and speed
 tools/samebits.py      same-bits test: logits and tokens of a tiny built-in model, hashed (samebits.expect)
