@@ -2607,7 +2607,8 @@ float) per chunk and prints `{"event": "chunk", "done": k, "of": n}` after each.
 through one network before the next is loaded, and the reference is read once, so a song in
 many chunks loads each network once; the first event comes after all of that. The zeros a chunk ends
 with (the engine pads each to 12 s) are not converted but for a quarter of a second: the
-output has zeros there. The noise
+output has zeros there. The shorter clip changes the sounding part a little (log-mel correlation 0.994
+over a 3 min vocal, other phases); `SV_TRIM=0` converts the zeros too. The noise
 is ail-llm's own (seeded; `--seed`, chunk `k` uses seed `k` in `run`), so a conversion is
 not the reference's sample for sample, only the same model under other noise.
 
