@@ -3045,11 +3045,14 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 
 `--gpu` on `convert` and `run` puts the vocoder on the GPU too (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
-upsampling ones included, is one job of a windowed product. On Metal that is the music VAE's SIMD-group kernel
-([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, which every
-width of the network fills. `SV_GPU_MM` changes it: `96` for 96-channel tiles, `pf` to issue loads early (slower on an M2),
-`half` for weights rounded to half precision (59 dB from PyTorch instead of 95, and no faster on an M2; half their memory),
-`conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
+upsampling ones included, is one job of a windowed product. On Metal that is `av_pk`
+([pconv_gpu.ail](../src/media/pconv_gpu.ail)) over weights packed once at load, and each of the six stages runs in
+windows of its rows whose layers take about 1.5 MB each, so that they stay in the GPU's cache from one job to the next
+(`SV_GPU_SLICE` sets the bytes, 0 for whole layers; the samples are the same). `SV_GPU_MM` changes the product: `packed` and
+a tile in 8 x 8 fragments (`packed 3x6`; 4 rows by 4 of channels otherwise) or `half` for weights rounded to half precision
+(59 dB from PyTorch instead of 95; half their memory), `mm` for the music VAE encoder's kernel
+([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, `96` for that with
+96-channel tiles, `conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
 64 x 64 tiles). A small kernel does the anti-aliased activation. Four tasks read the weights from the file and the
 device puts them in the product's order; the CPU's copy is not loaded,
 and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
@@ -3315,8 +3318,16 @@ On an RTX 3070 (CUDA, Linux under WSL2) with AIL's 128 x 128 conv tiles (kksimp/
 decodes in 5.48 s (acestep.cpp's CUDA build: 5.84 s for the whole run, load included; our CPU path on 12 cores:
 64 s), 106 dB from the CPU path.
 
-On Metal the product is `av_mm` (`src/media/acevae_gpu_simd.ail`) instead: the same jobs in 8 x 8 SIMD-group fragments,
-32 keys by 128 heads a tile (64 by 16 for the last conv). The weights stay the file's own BF16 numbers, half the device memory
+On Metal the decoder's product is `av_pk` (`src/media/pconv_gpu.ail`): 8 x 8 SIMD-group fragments, 32 keys by 32 heads a
+SIMD group, over weights packed once at load, with no threadgroup memory. A conv writes the snake of its sums, so each is
+computed once (`src/media/acevae_gpu_pk.ail`). And a block runs in windows of its rows whose layers take about 4 MB each
+(`AIL_VAE_GPU_SLICE` sets the bytes, 0 for whole layers) and stay in the GPU's cache; only a block's output is ever whole. A
+window makes 39 rows a side more than it keeps, the reach of the block's convs, so the audio is the same to the bit.
+`tools/media/pconv_gpu_sim.sh` checks the kernels as C++ against double precision on any host.
+
+The encoder's product, and the decoder's with `AIL_VAE_GPU_MM` set to a tile, is `av_mm`
+(`src/media/acevae_gpu_simd.ail`): the same jobs over whole layers, 32 keys by 128 heads a tile (64 by 16 for the last conv).
+With either the weights stay the file's own BF16 numbers, half the device memory
 (162 instead of 322 MB), and the weight norm's scale is a factor beside them: of a head's sum, or for a transposed conv
 of the input channel, so nothing is rounded. `AIL_VAE_GPU_MM` takes another tile (`64x64`, `64x128`, `32x64`; with `pf` a
 step's loads are issued early, 15-32% slower there) or `conv` for `std.gpu.conv`. `tools/media/avae_gpu_sim.sh` checks the kernel as C++
@@ -3565,6 +3576,7 @@ src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completio
 src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
 src/media/seedvc_gpu.ail `seedvc --gpu`: the voice converter's diffusion network on the GPU
 src/media/seedvc_content_gpu.ail its speech encoder there, on whisper_gpu.ail's
+src/media/pconv_gpu.ail Metal's convolutions over packed weights, and the windows of a stage (`tools/media/pconv_gpu_sim.sh` checks them)
 src/media/packed_gpu.ail Metal's products over packed half-precision weights (`tools/media/packed_gpu_sim.sh` checks them)
 src/media/seedvc_pitch_gpu.ail its pitch tracker's convolutions there
 src/media/seedvc_reg_gpu.ail its length regulator there
