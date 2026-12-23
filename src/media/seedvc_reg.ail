@@ -1,0 +1,141 @@
+use std.task
+
+## The voice converter's length regulator on the CPU (`lr.` tensors): content features to mel frames, with the pitch
+## added; convolutions of three taps, each with a group norm of one group and Mish, then a projection. In singles, each
+## layer's frames in parts of whole frames, one a task.
+
+struct SvReg
+    first SvPan
+    fb List[f32]
+    mids List[SvRegMid]
+    last SvPan
+    lb List[f32]
+    # The bins' vectors, and the one of a clip with no pitch.
+    emb List[f32]
+    mask List[f32]
+
+## A middle layer: the convolution, its bias, and the norm's scale and shift.
+struct SvRegMid
+    pn SvPan
+    bias List[f32]
+    w List[f32]
+    b List[f32]
+
+fn sv_reg(wt SvWeights) SvReg
+    p := "lr.model"
+    mut mids := List[SvRegMid]()
+    mut i := 0
+    while wt.has("{p}.{i}.weight")
+        and wt.shape("{p}.{i}.weight").len() == 3
+        and wt.has("{p}.{i + 1}.weight")
+        mids.push(SvRegMid(
+            pn: wt.conv_panels("{p}.{i}.weight"),
+            bias: wt.singles("{p}.{i}.bias"),
+            w: wt.singles("{p}.{i + 1}.weight"),
+            b: wt.singles("{p}.{i + 1}.bias"),
+        ))
+        i += 3
+    SvReg(
+        first: wt.conv_panels("lr.content_in_proj.weight"),
+        fb: wt.singles("lr.content_in_proj.bias"),
+        mids: mids,
+        last: wt.conv_panels("{p}.{i}.weight"),
+        lb: wt.singles("{p}.{i}.bias"),
+        emb: wt.singles("lr.f0_embedding.weight"),
+        mask: wt.singles("lr.f0_mask"),
+    )
+
+## The length regulator: content features (`ns` tokens of `hid`) to `nf` frames, with the pitch `f0` (one number a
+## frame of its own rate; none when empty): `[frame][channel]`.
+pub fn SvDit.regulate(self, s List[float], ns int, nf int, f0 List[float]) List[float]
+    sv_reg(wt).run(SvClip(s: s, ns: ns, nf: nf, f0: f0))
+
+## `SvDit.regulate` of the clip `c`.
+fn SvReg.run(self, c SvClip) List[float]
+    hid := self.first.k
+    nf := c.nf
+    x := sv_reg_lin(self.first, self.fb, sv_sg(c.s), c.ns)
+    # Out of the structs once: a field handed to a function in the loop is copied each time.
+    e := self.emb
+    f0 := c.f0
+    bins := e.len() / hid
+    mut y := List[f32]()
+    y.reserve(nf * hid)
+    for f in 0..nf
+        src := sv_nearest(f, c.ns, nf) * hid
+        if f0.is_empty()
+            y.extend(sv_reg_sum(x, src, self.mask, 0, hid))
+        else
+            y.extend(sv_reg_sum(
+                x,
+                src,
+                e,
+                sv_f0_coarse(f0[sv_nearest(f, f0.len(), nf)], bins) * hid,
+                hid,
+            ))
+    for m in self.mids
+        y = m.run(y, nf)
+    sv_sg_floats(sv_reg_lin(self.last, self.lb, y, nf))
+
+fn sv_reg_sum(a List[f32], ao int, b List[f32], bo int, n int) List[f32]
+    [a[ao + i] + b[bo + i] for i in 0..n]
+
+## Frames a task of `n` takes: about two tasks a thread, at most 64 frames.
+fn sv_reg_tk(n int) int
+    th := 2 * task.threads().max(1)
+    ((n + th - 1) / th).max(1).min(64)
+
+## The `n` tokens of `x` times `m`, plus `bias`.
+fn sv_reg_lin(m SvPan, bias List[f32], x List[f32], n int) List[f32]
+    tk := sv_reg_tk(n)
+    [
+        sv_reg_lin1(m, bias, x, c * tk, n.min(c * tk + tk)) par
+        for c in 0..(n + tk - 1) / tk
+    ].flatten()
+
+fn sv_reg_lin1(m SvPan, bias List[f32], x List[f32], a int, b int) List[f32]
+    sv_sg_bias(sv_sg_mul(m, x, m.k, a, b), bias, b - a)
+
+## The layer on `n` frames `y`.
+fn SvRegMid.run(self, y List[f32], n int) List[f32]
+    hid := self.bias.len()
+    zs := sv_img_zeros(hid)
+    mut x := zs
+    x.reserve(y.len() + 2 * hid)
+    x.extend(y)
+    x.extend(zs)
+    tk := sv_reg_tk(n)
+    ps := [sv_reg_conv(self, x, hid, c * tk, n.min(c * tk + tk)) par for c in 0..(n + tk - 1) / tk]
+    # One group: the mean and variance of every number of the clip.
+    cnt := (n * hid).to_float()
+    mut s := 0.0
+    mut q := 0.0
+    for p in ps
+        s += p.1
+        q += p.2
+    mean := s / cnt
+    k := 1.0 / (q / cnt - mean * mean + 0.00001).sqrt()
+    [sv_reg_norm(p.0, self, mean, k) par for p in ps].flatten()
+
+## Frames `a` to `b - 1` of the convolution (`x` has a frame of zeros before and after), their sum and their squares'.
+fn sv_reg_conv(m SvRegMid, x List[f32], hid int, a int, b int)(List[f32], float, float)
+    y := sv_sg_bias(sv_sg_mul(m.pn, x, hid, a, b), m.bias, b - a)
+    ones := [1.0 for _i in 0..hid]
+    mut s := 0.0
+    mut q := 0.0
+    for t in 0..b - a
+        r := sv_sg_row(y, t * hid, hid)
+        s += r.dot(ones)
+        q += r.dot(r)
+    (y, s, q)
+
+fn sv_reg_norm(y List[f32], m SvRegMid, mean float, k float) List[f32]
+    hid := m.w.len()
+    mut out := List[f32]()
+    out.reserve(y.len())
+    for t in 0..y.len() / hid
+        out.extend(sv_reg_mish(sv_sg_ln1(y, t * hid, m.w, m.b, hid, mean.to_f32(), k.to_f32())))
+    out
+
+fn sv_reg_mish(x List[f32]) List[f32]
+    [act_mish(v.to_float()).to_f32() for v in x]

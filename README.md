@@ -17,7 +17,7 @@ Against [mlx-lm](https://github.com/ml-explore/mlx-lm), MLX 4-bit files:
 | model | measure | ail-llm | mlx-lm |
 |---|---|---|---|
 | Qwen2.5-Coder-1.5B | decode | **96.0 to 96.8** | 83.0 |
-| Qwen2.5-Coder-1.5B | prompt | 409 to 489 | **621** |
+| Qwen2.5-Coder-1.5B | prompt | **737 to 738** | 679 to 695 |
 | Qwen2.5-Coder-7B | decode | **21.7 to 22.4** | 18.5 to 21.5 |
 | Qwen2.5-Coder-7B | prompt | 77 to 82 | **88 to 90** |
 
