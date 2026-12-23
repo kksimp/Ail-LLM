@@ -1,0 +1,201 @@
+use llm
+
+# `serve`'s chat answers: a `messages` request whose answer is taken apart
+# into its content, the model's thoughts and its tool calls (llm/calls.ail).
+# `POST /v1/chat/completions` answers in OpenAI's form.
+
+## Tokens a chat answer may have when its request names no limit.
+CHAT_MAX := 4096
+
+## A request over `/v1/chat/completions` as the engine's members (`read_job`):
+## `max_completion_tokens` is `max_tokens`, `enable_thinking` in
+## `chat_template_kwargs` is the template's own, and `tool_choice` "none"
+## takes the tools out. An error for what this server can't do.
+fn chat_request(j Json) Json ! Fail
+    if j.arr("messages") == none
+        return Fail(msg: "expected \"messages\"")
+    if (j.int("n") else 1) != 1
+        return Fail(msg: "n: only 1 answer a request")
+    mut req := j
+    if j.int("max_tokens") == none
+        req.set("max_tokens", num(j.int("max_completion_tokens") else CHAT_MAX))
+    if c := j.get("tool_choice")
+        match c
+            Str(s) =>
+                if s == "none"
+                    req.set("tools", Json.Arr([]))
+                elif s != "auto"
+                    return Fail(msg: "tool_choice: only \"auto\" and \"none\"")
+            Null => _ := 0
+            _ => return Fail(msg: "tool_choice: only \"auto\" and \"none\"")
+    req
+
+## A chat request being answered: how its answer is read, whole (`form`,
+## `prompt`, `tools`) and as it comes (`stream`), what the prompt's `prefill`
+## already said of it, and what names it in the answer.
+struct Chat
+    form llm.AnswerForm
+    stream llm.AnswerStream
+    prompt str
+    prefill str
+    tools List[llm.JV]
+    seq int
+    model str
+    created int
+
+fn new_chat(mut e llm.Engine, mut forms List[llm.AnswerForm], j Json) Chat ! Fail
+    form := form_of(mut e, mut forms)?
+    no_think := not j.flag("think", true)
+    prompt := chat_prompt(mut e, j, no_think)?
+    tools := llm.chat_of_json(j, no_think)?.1.tools
+    now := time.now_ms()
+    Chat(
+        form: form,
+        stream: llm.new_answer_stream(form, prompt, tools),
+        prompt: prompt,
+        prefill: j.str("prefill") else "",
+        tools: tools,
+        seq: now,
+        model: e.dir.split("/").last() else e.dir,
+        created: now / 1000,
+    )
+
+## The form of the served model's answers, learned from its chat template at
+## the first chat request (`forms`: none yet, or that one).
+fn form_of(mut e llm.Engine, mut forms List[llm.AnswerForm]) llm.AnswerForm ! Fail
+    if forms.is_empty()
+        forms.push(llm.learn_answers(e.chat_template()?))
+    forms[0]
+
+## The assistant's message in OpenAI's form. A call the model gave no id gets
+## one of nine letters and digits, the form every template takes; `seq`: the
+## number of the request, so that a conversation's ids differ.
+fn message_json(a llm.Answer, seq int) Json
+    mut m := Json.Obj([])
+    m.set("role", Json.Str("assistant"))
+    m.set(
+        "content",
+        if a.content == "" and a.calls.len() > 0 then Json.Null else Json.Str(a.content),
+    )
+    if a.reasoning != ""
+        m.set("reasoning_content", Json.Str(a.reasoning))
+    if a.calls.len() > 0
+        m.set("tool_calls", Json.Arr([call_json(c, i, seq) for i, c in a.calls.enumerate()]))
+    m
+
+fn call_json(c llm.ToolCall, i int, seq int) Json
+    mut f := Json.Obj([])
+    f.set("name", Json.Str(c.name))
+    f.set("arguments", Json.Str(c.args))
+    mut r := Json.Obj([])
+    # A bare number is the call's place in the answer, not an id.
+    own := c.id != "" and c.id.to_int() == none
+    r.set("id", Json.Str(if own then c.id else "c{(seq * 100 + i) % 100000000:08}"))
+    r.set("type", Json.Str("function"))
+    r.set("function", f)
+    r
+
+fn why_json(a llm.Answer, c llm.Completion) Json
+    why := if c.gen.finish == Length
+        "length"
+    elif a.calls.len() > 0
+        "tool_calls"
+    else
+        "stop"
+    Json.Str(why)
+
+fn Chat.obj(self, kind str, choice Json) Json
+    mut r := Json.Obj([])
+    r.set("id", Json.Str("chatcmpl-{self.seq}"))
+    r.set("object", Json.Str(kind))
+    r.set("created", num(self.created))
+    r.set("model", Json.Str(self.model))
+    r.set("choices", Json.Arr([choice]))
+    r
+
+fn Chat.answer(self, c llm.Completion) llm.Answer
+    llm.read_answer(self.form, self.prompt, "{self.prefill}{c.gen.text}", self.tools)
+
+## The answer to a chat request, generated whole: `chat.completion`.
+fn chat_obj(e llm.Engine, chat Chat, c llm.Completion) Json
+    a := chat.answer(c)
+    mut choice := Json.Obj([])
+    choice.set("index", num(0))
+    choice.set("message", message_json(a, chat.seq))
+    choice.set("finish_reason", why_json(a, c))
+    mut r := chat.obj("chat.completion", choice)
+    r.set("usage", usage_json(e, c))
+    r
+
+fn Chat.chunk(self, delta Json, why Json) Json
+    mut choice := Json.Obj([])
+    choice.set("index", num(0))
+    choice.set("delta", delta)
+    choice.set("finish_reason", why)
+    self.obj("chat.completion.chunk", choice)
+
+## The event of new thoughts and new content, "" for none.
+fn Chat.said(self, got (str, str)) str
+    if got.0 == "" and got.1 == ""
+        return ""
+    mut d := Json.Obj([])
+    if got.0 != ""
+        d.set("reasoning_content", Json.Str(got.0))
+    if got.1 != ""
+        d.set("content", Json.Str(got.1))
+    data_line(self.chunk(d, Json.Null))
+
+## The first events of an answer sent as it comes.
+fn Chat.open(mut self) str
+    mut d := Json.Obj([])
+    d.set("role", Json.Str("assistant"))
+    first := data_line(self.chunk(d, Json.Null))
+    "{first}{self.piece(self.prefill)}"
+
+## The events of the next `piece` of the text: only what no marker of a
+## thought or a call can still take back.
+fn Chat.piece(mut self, piece str) str
+    self.said(self.stream.feed(piece))
+
+## The last events: what the text still had (`tail` was not sent), the calls,
+## why it ended and the usage.
+fn Chat.close(mut self, e llm.Engine, c llm.Completion, tail str) str
+    mut out := self.piece(tail)
+    a := self.answer(c)
+    out = "{out}{self.said(self.stream.rest(a))}"
+    if a.calls.len() > 0
+        mut calls := List[Json]()
+        for i, call in a.calls.enumerate()
+            mut n := call_json(call, i, self.seq)
+            n.set("index", num(i))
+            calls.push(n)
+        mut d := Json.Obj([])
+        d.set("tool_calls", Json.Arr(calls))
+        out = "{out}{data_line(self.chunk(d, Json.Null))}"
+    mut last := self.chunk(Json.Obj([]), why_json(a, c))
+    last.set("usage", usage_json(e, c))
+    "{out}{data_line(last)}data: [DONE]\n\n"
+
+@test fn chat_requests_read_openais_members()
+    j := parse_json("\{\"messages\": [], \"max_completion_tokens\": 5, \"tools\": [1], \"tool_choice\": \"none\"}")?
+    r := chat_request(j)?
+    assert_eq(r.int("max_tokens"), 5)
+    assert_eq((r.arr("tools") else []).len(), 0)
+    assert_eq(chat_request(parse_json("\{\"messages\": []}")?)?.int("max_tokens"), CHAT_MAX)
+    bad := parse_json("\{\"messages\": [], \"tool_choice\": \"required\"}")?
+    r2 := chat_request(bad) else err
+        assert(err.msg.contains("tool_choice"))
+        return
+    assert(r2.int("max_tokens") == none)
+
+@test fn an_answers_message_has_calls_and_ids()
+    call := |id str| llm.ToolCall(name: "f", args: "\{\"a\": 1}", id: id)
+    a := llm.Answer(content: "", reasoning: "r", calls: [call(""), call("x9"), call("1")])
+    assert_eq(
+        message_json(a, 7).to_text(),
+        "\{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"r\",\"tool_calls\":[\{\"id\":\"c00000700\",\"type\":\"function\",\"function\":\{\"name\":\"f\",\"arguments\":\"\{\\\"a\\\": 1}\"}},\{\"id\":\"x9\",\"type\":\"function\",\"function\":\{\"name\":\"f\",\"arguments\":\"\{\\\"a\\\": 1}\"}},\{\"id\":\"c00000702\",\"type\":\"function\",\"function\":\{\"name\":\"f\",\"arguments\":\"\{\\\"a\\\": 1}\"}}]}",
+    )
+    assert_eq(
+        message_json(llm.Answer(content: "Hi"), 1).to_text(),
+        "\{\"role\":\"assistant\",\"content\":\"Hi\"}",
+    )

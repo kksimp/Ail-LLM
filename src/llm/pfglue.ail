@@ -44,8 +44,15 @@ fn glue_ok(m Model, nt int) bool
 
 fn glue_layer_ok(l Layer, ns List[int], dim int, nt int) bool
     fl := glue_ffn_in(l)
-    ms := if l.gated then [l.q, l.k, l.v, l.o, l.gate, l.up, l.down] else [l.q, l.k, l.v, l.o, l.up, l.down]
-    ms.all(|q| glue_mat_ok(q, ns))
+    # Not a list of the matrices with `all`: it would copy their biases, in
+    # every layer of every check.
+    glue_mat_ok(l.q, ns)
+        and glue_mat_ok(l.k, ns)
+        and glue_mat_ok(l.v, ns)
+        and glue_mat_ok(l.o, ns)
+        and (not l.gated or glue_mat_ok(l.gate, ns))
+        and glue_mat_ok(l.up, ns)
+        and glue_mat_ok(l.down, ns)
         and glue_ffn_ok(l, ns, nt)
         and gsame_pack(l.q, l.k)
         and l.q.cols == dim
@@ -57,8 +64,11 @@ fn glue_layer_ok(l Layer, ns List[int], dim int, nt int) bool
 
 ## The matrix the MLP's input is packed for and whose rows its tasks split:
 ## gate, or up for a plain (ungated) MLP (GPT-2).
+## Without its bias (`q_bare`): only its shape and format are read.
 fn glue_ffn_in(l Layer) QLin
-    if l.gated then l.gate else l.up
+    if l.gated
+        return q_bare(l.gate)
+    q_bare(l.up)
 
 ## Whether the MLP takes `glue_ffn_part`: `pf_ffn_ok` and `pf_ffn_runs` for
 ## gate and up; a plain MLP's up (its bias added before the activation, as
@@ -1065,15 +1075,17 @@ fn glue_block_tm(m Model, mut c Cache, toks List[int], mut tm List[int]) List[fl
     nt := toks.len()
     cfg := m.cfg
     dim := cfg.dim
-    cs := [[((pos + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
-    sn := [[((pos + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
+    cs := [[((pos + t).to_float() * f).cos() for f in m.inv_freq] par for t in 0..nt]
+    sn := [[((pos + t).to_float() * f).sin() for f in m.inv_freq] par for t in 0..nt]
     # `embed_at`: the learned position rows and the embedding norm where the
-    # model has them (GPT-2, BLOOM), as the passes take them.
-    rows := [embed_at(m, toks[t], pos + t) for t in 0..nt]
-    mut x := List[float]()
-    x.reserve(nt * dim)
-    for r in rows
-        x.extend(r)
+    # model has them (GPT-2, BLOOM), as the passes take them. On the pool: one
+    # token after the other they were 6% of GPT-2's 429-token prompt on 12
+    # threads.
+    mut x := [0.0 for _i in 0..nt * dim]
+    par for t in 0..nt
+        r := embed_at(m, toks[t], pos + t)
+        for f in 0..dim
+            x[t * dim + f] = r[f]
     mut qkv := [0.0 for _i in 0..nt * ((cfg.n_heads + 2 * cfg.n_kv) * cfg.hd)]
     for li in 0..cfg.n_layers
         glue_layer(m, m.layers[li], mut x, mut qkv, nt, mut c.kv[li], pos, cs, sn, mut tm)
@@ -1283,7 +1295,27 @@ fn heap_warm_mb(m Model) int
 pub fn gc_policy(m Model)
     if (env.get("AIL_GC_GOAL_MB") else "") != "" or (env.get("AIL_GC_GROWTH") else "") != ""
         return
-    gc.tune(gc_goal_mb(m), gc_growth())
+    own := (env.get("AIL_LLM_GC_GOAL_MB") else "") != ""
+    gc.tune(if rec_heavy(m) and not own then GC_GOAL_CAP else gc_goal_mb(m), gc_growth(m))
+
+## Whether `m`'s prompts leave the least goal to the collector (`gc_goal_mb`) because they go in recurrent long runs. The
+## tokens after a prompt do not need it: held to `GC_GOAL_CAP` there, the peak of Qwen3.5 0.8B Q8_0 (428-token prompt and
+## 64 more, `--act 8`, 4 threads, cloud x86) fell from about 1310 to 1205 MiB.
+fn rec_heavy(m Model) bool
+    m.d.len() / 4 / 1048576 >= GC_GOAL_MAX and rec_long(m)
+
+## The collector's settings for a prompt of a `rec_heavy` model; whether it set them, for `glue_gc_end`.
+fn rec_gc_start(m Model) bool
+    if not rec_heavy(m) or (env.get("AIL_GC_GOAL_MB") else "") != "" or (env.get("AIL_GC_GROWTH") else "") != ""
+        return false
+    own := gc_goal_mb(m)
+    gc.tune(if own > 0 then own else REC_GC_THREAD * task.threads().min(8), gc_growth(m))
+    true
+
+## Megabytes a thread that a prompt of a `rec_heavy` model may allocate between two collections.
+## The automatic least goal's own most (mem.gc.5), said here: going from a goal set (`gc_policy`) to an automatic one makes
+## the next goal up to three times the live bytes, whatever the growth, so a server's Qwen3.5 0.8B peaked at 2.2 GB.
+REC_GC_THREAD := 32
 
 ## `AIL_LLM_GC_GROWTH`, else 100: the bytes allowed between collections are
 ## the live bytes times this many percent. The automatic goal widens to three
@@ -1293,8 +1325,27 @@ pub fn gc_policy(m Model)
 ## from 1035 to 945 MiB on Qwen3.5 0.8B, 670 to 617 on Falcon-H1 0.5B, 530 to
 ## 501 on Granite 4.0 H 350M and 500 to 465 on LFM2 350M, at the same speed
 ## (5 runs each, within the box's noise). 0 leaves the growth automatic.
-fn gc_growth() int
-    ((env.get("AIL_LLM_GC_GROWTH") else "").to_int() else 100).max(0).min(100000)
+## 25 for a model whose live bytes are a cache of small blocks (`gc_lean`): the
+## collector counts blocks of up to `GC_SMALL` bytes in full and larger ones at
+## an eighth (mem.gc.5), so at 100 the garbage between two collections grew as
+## large as the cache. At 8,000 tokens (4 threads, cloud x86) the peak fell
+## from 1669 to 1350 MiB on Granite 3.0 1B A400M, 1562 to 1364 on Qwen2.5 1.5B,
+## at the same speed. The least goal still holds, so nothing changes below
+## about 250 MB of live bytes. OLMoE's cache has larger blocks: 25 saved it 50
+## of 5775 MiB and its prompt was about 7% slower, so it keeps 100.
+fn gc_growth(m Model) int
+    ((env.get("AIL_LLM_GC_GROWTH") else "").to_int() else if gc_lean(m) then 25 else 100).max(0).min(100000)
+
+## Whether `m`'s live bytes are its attention cache and little else (a least
+## goal of its own and no recurrent state), in blocks the collector counts in
+## full (`gc_growth`).
+fn gc_lean(m Model) bool
+    gc_goal_mb(m) > 0
+        and 2 * KV_BLOCK * m.cfg.n_kv * m.cfg.hd <= GC_SMALL
+        and not (model_has_ssm(m) or has_rwkv(m) or m.layers.any(|l| has_gdn(l) or has_conv(l)))
+
+## The largest block the collector counts in full: its largest size class, 16,944 bytes with a 16-byte header.
+GC_SMALL := 16928
 
 ## The least megabytes between collections for `m` (`gc_policy`): a quarter
 ## of its weights file, from `GC_GOAL_MIN` to `GC_GOAL_CAP`, not the
