@@ -388,6 +388,8 @@ other engine ran in the same session.
 | lyric assistant, prompt of 198 tokens | 1,249 and 1,211 ms | a69483f4 | mlx-lm 1,010 to 1,024 ms | earlier the same day |
 | lyric assistant, prompt of 198 tokens | 834, 828, 825 ms; load 2,345, 2,437, 2,441 ms; 34.4, 34.7, 35.0 tok/s | ce095770 | mlx-lm 0.32.2: 1,021, 1,012, 1,009 ms; 2,345, 2,318, 2,560 ms; 32.9, 32.8, 32.9 tok/s | same session, alternating |
 | lyric assistant, prompt of 1,043 tokens | 4,254, 4,249, 4,295 ms; load 2,495, 2,247, 2,595 ms; 33.7, 33.6, 33.1 tok/s | ce095770 | mlx-lm 0.32.2: 4,241, 4,265, 4,227 ms; 2,257, 2,148, 2,565 ms; 32.4, 32.1, 32.1 tok/s | same session, alternating |
+| lyric assistant, prompt of 198 tokens | 830, 829, 829 ms; load 2,293, 2,473, 2,381 ms; 35.0, 35.2, 35.0 tok/s; footprint 2,660 MB | 548c68b2, 2026-12-23 | mlx-lm 0.32.2: 1,029, 1,024, 1,007 ms; 2,492, 2,324, 2,568 ms; 32.8, 33.0, 33.0 tok/s; 3,451 MB | same session, alternating |
+| lyric assistant, prompt of 1,043 tokens | 4,031, 4,024, 4,025 ms; load 2,399, 2,378, 2,349 ms; 33.7, 33.7, 33.6 tok/s; footprint 2,647 MB | 548c68b2, 2026-12-23 | mlx-lm 0.32.2: 4,345, 4,235, 4,231 ms; 2,278, 2,238, 2,509 ms; 32.0, 32.1, 32.4 tok/s; 4,136 MB | same session, alternating |
 
 acestep.cpp runs with `--vae-chunk 256 --vae-overlap 32` on this machine (its default decode does not fit in 8 GB). Whole
 commands are timed, start and load included. Two more demucs-mlx runs were
