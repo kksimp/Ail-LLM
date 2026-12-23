@@ -1766,6 +1766,10 @@ are for comparison within a row only:
 | gpt-oss 20B MXFP4 | 12.1 / 6 GB | 2.4 | 2.8 | 1.0 |
 | Qwen3 30B A3B Q4_K_M | 18.6 / 9.2 GB | 2.7 | 4.9 | 1.3 |
 
+MLX mixtures ask for each picked matrix's weights, scales and biases. OLMoE 1B-7B in MLX 4-bit
+(3.9 GB, the same limit of 2.2 GB, 32 tokens, medians of 3): decode 5.1 tok/s before, 8.0 now, a prompt of 223
+tokens 54 and 65 tok/s.
+
 OLMoE's prompt of 1,339 tokens took 41 and 24 s before, 22 and 17 s now (two pairs), and about
 300 MB more memory of its own.
 
