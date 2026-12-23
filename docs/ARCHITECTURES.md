@@ -572,11 +572,18 @@ and are folded.
 
 PTQ1_S, the ternary type of the experts in the Pack of Pups and Ternberry files, is read too
 (`src/llm/ptq1s.ail`, written from the llama.cpp patch beside the files, Apache 2.0): a PTQ1_0 block of 128
-weights and a step of 2 bits for each four of them, 36 bytes. Its number is 146, the same as TQK7's; the room
-a tensor has in the file tells them apart, and other sizes under that number (the Ingot files') are refused.
+weights and a step of 2 bits for each four of them, 36 bytes. Its number is 146, the same as TQK7's.
 The products are the trellis formats': dequantized rows, and 16-bit weights with `--act 8`. These
 files fold their experts with the signs after the transform (`sign_mode` `explicit-post`). A PTQ1_0
-`per_layer_token_embd` table stays as it is in the file and is read a row at a time.
+`per_layer_token_embd` table stays as it is in the file and is read a row at a time. The Gyro files of NemoChonk fold their experts
+too, the only layers `nemochonk` may have folded.
+
+FQ4_G256, the 4-bit type of Betelgeuse's Muse Glimmer file, is read too (`src/llm/fq4.ail`): 256 weights
+`d (q + z)` with `d` and `z` halves, 132 bytes. Its number is 44, the same as STQ1_0's.
+
+Numbers that llama.cpp has not given out mean different types in different forks' files. `fork_types`
+(`src/llm/forktypes.ail`) gives such a number the type whose size fits the room that its largest tensor has
+in the file, and where none does (the Ingot files' 146, AitherCore's 145) the file is refused with the number.
 
 STQ1_0, the ternary type of AngelSlim's Hy4 files, is read too (`src/llm/stq.ail`; llama.cpp itself
 does not have it): 42 bytes for 256 weights, a slot of 4 bits and a flip of one for each four of them,
