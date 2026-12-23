@@ -1560,6 +1560,9 @@ def main():
     elif arch == "raon1":
         from raon_ref import RaonModel
         m = RaonModel(path)
+    elif arch == "raon1nano":
+        from rnano_ref import RNanoModel
+        m = RNanoModel(path)
     elif arch == "xing4_0":
         from xing_ref import XingModel
         m = XingModel(path)
