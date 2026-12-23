@@ -246,11 +246,25 @@ def damage_json(rng, s):
 
 
 # The families of `mlx_dir`: qwen2 and Llama have a loader of their own, the others are read as GGUF.
-MLX_KINDS = ["qwen2", "llama", "qwen3", "gemma2", "phi3", "hunyuan_v1_dense", "lfm2", "lfm3", "minimax_m3_vl"]
+MLX_KINDS = ["qwen2", "llama", "qwen3", "gemma2", "phi3", "hunyuan_v1_dense", "lfm2", "lfm3", "minimax_m3_vl", "olmo3", "seed_oss", "minimax_m2", "ernie4_5_moe"]
 # What a matrix is made of: bits, or one of MLX's small floats.
 MLX_BITS = [4, 4, 8, 2, 3, 5, 6, "mxfp4", "mxfp8", "nvfp4"]
 
-QK_NORMS = {"minimax_m3_vl": ("q_norm", "k_norm"), "qwen3": ("q_norm", "k_norm"), "hunyuan_v1_dense": ("query_layernorm", "key_layernorm"), "lfm2": ("q_layernorm", "k_layernorm"), "lfm3": ("q_norm", "k_norm")}
+QK_NORMS = {"minimax_m3_vl": ("q_norm", "k_norm"), "qwen3": ("q_norm", "k_norm"), "hunyuan_v1_dense": ("query_layernorm", "key_layernorm"), "lfm2": ("q_layernorm", "k_layernorm"), "lfm3": ("q_norm", "k_norm"), "olmo3": ("q_norm", "k_norm"), "minimax_m2": ("q_norm", "k_norm")}
+
+
+def spm_file():
+    """A SentencePiece `tokenizer.model` of gguf_file.spm_vocab()'s 300 tokens."""
+    def num(k, v):
+        out = bytes([k << 3])
+        while v > 127:
+            out, v = out + bytes([v & 127 | 128]), v >> 7
+        return out + bytes([v])
+
+    def msg(k, b):
+        return bytes([k << 3 | 2]) + num(0, len(b))[1:] + b
+    toks, types, scores = gf.spm_vocab()
+    return b"".join(msg(1, msg(1, t.encode()) + b"\x15" + struct.pack("<f", x) + num(3, ty)) for t, ty, x in zip(toks, types, scores)) + msg(2, num(3, 2)) + msg(3, num(3, 0))
 
 
 def mlx_dir(seed=1, kind="qwen2", bits=4):
@@ -264,7 +278,7 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
     n = len(toks)
     ts = {}
 
-    def q(name, rows, cols, stack=()):
+    def q(name, rows, cols, stack=(), loud=False):
         if isinstance(bits, str):
             wide = 8 if bits == "mxfp8" else 4
             n = math.prod(stack) * rows
@@ -274,6 +288,12 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
             per, at = (16, 24) if bits == "nvfp4" else (32, 124)
             ts[name + ".weight"] = ("U32", [*stack, rows, cols * wide // 32], data)
             ts[name + ".scales"] = ("U8", [*stack, rows, cols // per], bytes(at + rng.randrange(4) for _ in range(n * cols // per)))
+            return
+        if loud:
+            # Scales of 32 bits among others of 16 (src/llm/mlx_loud.ail).
+            ts[name + ".weight"] = ("U32", [rows, cols * bits // 32], rng.randbytes(rows * cols * bits // 8))
+            for k, v in (("scales", 0.02), ("biases", -0.15)):
+                ts[f"{name}.{k}"] = ("F32", [rows, cols // 64], struct.pack("<f", v) * (rows * cols // 64))
             return
         if stack:
             n = math.prod(stack) * rows
@@ -290,6 +310,7 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
 
     lfm = kind in ("lfm2", "lfm3")
     m3 = kind == "minimax_m3_vl"
+    ernie, m2 = kind == "ernie4_5_moe", kind == "minimax_m2"
     one = 0.0 if kind == "gemma2" or m3 else 1.0
     q("model.embed_tokens", n, dim)
     vec("model.embedding_norm.weight" if lfm else "model.norm.weight", dim, one)
@@ -299,6 +320,8 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
             norms = ["operator_norm", "ffn_norm"] + (["post_operator_norm", "post_ffn_norm"] if kind == "lfm3" else [])
         elif kind == "gemma2":
             norms = ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"]
+        elif kind == "olmo3":
+            norms = ["post_attention_layernorm", "post_feedforward_layernorm"]
         else:
             norms = ["input_layernorm", "post_attention_layernorm"]
         for x in norms:
@@ -319,7 +342,8 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
             if kind == "lfm3":
                 q(f"{p}.self_attn.gate_proj", dim, dim)
             for x in QK_NORMS.get(kind, ()):
-                vec(f"{p}.self_attn.{x}.weight", dim // heads, 0.0 if m3 else 1.0)
+                wide = kind in ("olmo3", "minimax_m2")
+                vec(f"{p}.self_attn.{x}.weight", (dim if x[0] == "q" else dim // 2) if wide else dim // heads, 0.0 if m3 else 1.0)
             if m3 and i == 1:
                 for k, rows in (("q", 2 * 16), ("k", 16)):
                     q(f"{p}.self_attn.index_{k}_proj", rows, dim)
@@ -331,6 +355,14 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
             for k, rows, cols in (("gate", ffn, dim), ("up", ffn, dim), ("down", dim, ffn)):
                 q(f"{s}.switch_mlp.{k}_proj", rows, cols, (4,))
                 q(f"{s}.shared_experts.{k}_proj", rows, cols)
+            continue
+        if m2 or ernie and i == 1:
+            s = f"{p}.block_sparse_moe" if m2 else f"{p}.mlp"
+            q(f"{s}.gate", 4, dim, loud=m2)
+            for k, rows, cols in (("gate", ffn, dim), ("up", ffn, dim), ("down", dim, ffn)):
+                q(f"{s}.switch_mlp.{k}_proj", rows, cols, (4,))
+                if ernie:
+                    q(f"{s}.shared_experts.{k}_proj", rows, cols)
             continue
         if kind == "phi3":
             q(f"{p}.mlp.gate_up_proj", 2 * ffn, dim)
@@ -351,6 +383,12 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
                       sparse_attention_config={"sparse_index_dim": 16, "sparse_num_index_heads": 2, "sparse_topk_blocks": 1, "sparse_block_size": 2,
                                                "sparse_local_block": 1, "sparse_attention_freq": [0, 1]})
         config = {"model_type": kind, "text_config": config, "quantization": config["quantization"]}
+    if kind == "olmo3":
+        config.update(sliding_window=4, layer_types=["sliding_attention", "full_attention"])
+    if m2:
+        config.update(num_local_experts=4, num_experts_per_tok=2, rotary_dim=8, head_dim=dim // heads)
+    if ernie:
+        config.update(moe_num_experts=4, moe_k=2, moe_layer_start_index=1, moe_layer_end_index=1, moe_layer_interval=1, moe_intermediate_size=ffn, moe_num_shared_experts=1)
     if kind == "gemma2":
         config.update(head_dim=dim // heads, query_pre_attn_scalar=16, sliding_window=64, attn_logit_softcapping=50.0, final_logit_softcapping=30.0)
     if kind == "hunyuan_v1_dense":
@@ -369,7 +407,7 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
           "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": True},
           "post_processor": None, "decoder": {"type": "ByteLevel"},
           "model": {"type": "BPE", "vocab": {t: i for i, t in enumerate(toks) if types[i] == 1}, "merges": merges}}
-    return {"config.json": json.dumps(config), "tokenizer.json": json.dumps(tj),
+    return {"config.json": json.dumps(config), **({"tokenizer.model": spm_file()} if ernie else {"tokenizer.json": json.dumps(tj)}),
             "tokenizer_config.json": json.dumps({"eos_token": "<|im_end|>", "bos_token": None, "chat_template": gf.CHAT}),
             "generation_config.json": json.dumps({"temperature": 0.7, "top_p": 0.8, "top_k": 20, "eos_token_id": [n - 1, 3]}),
             "head": json.dumps(head), "body": body}
@@ -462,6 +500,7 @@ def one(a, bases, i, work):
                 files[k], w = damage_bytes(rng, files[k], len(files[k]))
                 did.append(f"body {w}")
             else:
+                k = k if k in files else "tokenizer.model"
                 s = files[k]
                 files[k], w = damage_bytes(rng, s, len(s)) if isinstance(s, bytes) else damage_json(rng, s)
                 did.append(f"{k} {w}")
