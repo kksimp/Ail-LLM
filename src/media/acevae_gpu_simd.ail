@@ -1,0 +1,171 @@
+# The music VAE's product on Metal (`ace vae decode --gpu`, `ace vae encode --gpu`, `ace-synth --device MTL0`): `av_mm`,
+# std.gpu.conv's windowed product (std.gpu.67, the same job) in 8 x 8 SIMD-group fragments. A device without them runs
+# std.gpu.conv, which makes the same numbers up to the order of the sums. `tools/media/avae_gpu_sim.sh` runs it as C++
+# against a double-precision reference.
+#
+# The tile is `dmg_mm`'s (demucs_gpu_simd.ail), MLX's `BlockMMA` (https://github.com/ml-explore/mlx, MIT licence,
+# Copyright © 2023-2024 Apple Inc.; mlx/backend/metal/kernels/steel/gemm/mma.h). What is ours: a key is a window of rows
+# read with the snake applied, and the weights are the file's own 16-bit numbers. The weight norm's scale is a factor of a
+# head's sum (flag 8) or, for a transposed conv, whose norm is over the input channels, of the activation (flag 16).
+#
+# Defines in front of the source: AV_BM keys by AV_BN heads a tile, AV_WM SIMD groups along the keys (4 / AV_WM along the
+# heads), AV_WF 1 weights in single precision (BF16 otherwise), AV_PF 1 a step's loads issued before the step before's
+# products. Weight rows are `wst` numbers apart, a multiple of 16, zeros past `kk`. Flags as std.gpu.conv's: 1 snake,
+# 2 adds the output's own numbers, 4 bias.
+AVAE_SIMD_MSL := """
+    #include <metal_stdlib>
+    #include <metal_simdgroup_matrix>
+    using namespace metal;
+
+    #define AV_UNROLL _Pragma("clang loop unroll(full)")
+    #define AV_BK 16
+    #define AV_LD (AV_BK + 8)
+    #define AV_WN (4 / AV_WM)
+    #define AV_TM (AV_BM / (8 * AV_WM))
+    #define AV_TN (AV_BN / (8 * AV_WN))
+    // groups of four numbers a thread loads a step
+    #define AV_NX (AV_BM * AV_BK / 4 / 128)
+    #define AV_NW ((AV_BN * AV_BK / 4 + 127) / 128)
+    #if AV_WF
+    #define AV_W float
+    static inline float4 av_w(device const float *p) \{ return *(device const float4 *)p; }
+    #else
+    #define AV_W ushort
+    static inline float4 av_w(device const ushort *p) \{ return as_type<float4>(uint4(*(device const ushort4 *)p) << 16u); }
+    #endif
+    #define AV_EL(m) reinterpret_cast<thread float2 &>((m).thread_elements())
+
+    // The step at number `k0` of a key into this thread's registers: four numbers of a key (`u`), four of a head (`wv`).
+    // `k0` is channel `kc0` of tap `tp0`.
+    #define AV_LOAD                                                                                                      \\
+        do \{                                                                                                             \\
+            AV_UNROLL for (int q = 0; q < AV_NX; q++) \{                                                                  \\
+                int c4 = (int(tid) + 128 * q) % (AV_BK / 4) * 4;                                                         \\
+                float4 v = float4(0.0f);                                                                                 \\
+                if (tq[q] < n && k0 + c4 < kk) \{                                                                         \\
+                    int kc = kc0 + c4;                                                                                   \\
+                    int tp = tp0;                                                                                        \\
+                    while (kc >= ch) \{ kc -= ch; tp++; }                                                                 \\
+                    if (ch % 4 == 0) \{                                                                                   \\
+                        v = *(device const float4 *)(x + (xbase + tq[q] * step + tp * rj + kc));                         \\
+                        if ((flags & 1) != 0) \{                                                                          \\
+                            float4 s = sin(*(device const float4 *)(sa + kc) * v);                                       \\
+                            v = v + *(device const float4 *)(sib + kc) * (s * s);                                        \\
+                        }                                                                                                \\
+                        if ((flags & 16) != 0) v = v * *(device const float4 *)(sc + kc);                                \\
+                    } else \{                                                                                             \\
+                        for (int j = 0; j < 4 && k0 + c4 + j < kk; j++) \{                                                \\
+                            float a = x[xbase + tq[q] * step + tp * rj + kc];                                            \\
+                            if ((flags & 1) != 0) \{                                                                      \\
+                                float s = sin(sa[kc] * a);                                                               \\
+                                a = a + sib[kc] * (s * s);                                                               \\
+                            }                                                                                            \\
+                            if ((flags & 16) != 0) a = a * sc[kc];                                                       \\
+                            v[j] = a;                                                                                    \\
+                            if (++kc == ch) \{ kc = 0; tp++; }                                                            \\
+                        }                                                                                                \\
+                    }                                                                                                    \\
+                }                                                                                                        \\
+                u[q] = v;                                                                                                \\
+            }                                                                                                            \\
+            AV_UNROLL for (int q = 0; q < AV_NW; q++) \{                                                                  \\
+                int e = int(tid) + 128 * q;                                                                              \\
+                int h = h0 + e / (AV_BK / 4);                                                                            \\
+                wv[q] = float4(0.0f);                                                                                    \\
+                if (e < AV_BN * AV_BK / 4 && h < heads) wv[q] = av_w(w + (h * wst + k0 + e % (AV_BK / 4) * 4));          \\
+            }                                                                                                            \\
+        } while (0)
+
+    kernel void av_mm(device const AV_W *w [[buffer(0)]], device const float *x [[buffer(1)]],
+        device const float *bias [[buffer(2)]], device const float *sa [[buffer(3)]],
+        device const float *sib [[buffer(4)]], device const float *sc [[buffer(5)]], device float *out [[buffer(6)]],
+        constant int &n [[buffer(7)]], constant int &heads [[buffer(8)]], constant int &kk [[buffer(9)]],
+        constant int &step [[buffer(10)]], constant int &xbase [[buffer(11)]], constant int &ch [[buffer(12)]],
+        constant int &rj [[buffer(13)]], constant int &ostride [[buffer(14)]], constant int &om [[buffer(15)]],
+        constant int &oa [[buffer(16)]], constant int &orows [[buffer(17)]], constant int &flags [[buffer(18)]],
+        constant int &pw [[buffer(19)]], constant int &wst [[buffer(20)]],
+        uint gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float xt[AV_BM * AV_LD];
+        threadgroup float wt[AV_BN * AV_LD];
+        int tiles_n = (heads + AV_BN - 1) / AV_BN;
+        int t0 = (int(gid) / tiles_n) * AV_BM;
+        int h0 = (int(gid) % tiles_n) * AV_BN;
+        // this lane's two numbers of a fragment: row `fm`, columns `fn` and `fn + 1` (MLX `BaseMMAFrag::get_coord`)
+        int qid = int(lane) / 4;
+        int fm = (qid & 4) + (int(lane) / 2) % 4;
+        int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+        int bm = int(sg) / AV_WN * 8 * AV_TM;
+        int bn = int(sg) % AV_WN * 8 * AV_TN;
+        int tq[AV_NX];
+        AV_UNROLL for (int q = 0; q < AV_NX; q++) tq[q] = t0 + (int(tid) + 128 * q) / (AV_BK / 4);
+        simdgroup_float8x8 acc[AV_TM][AV_TN];
+        AV_UNROLL for (int i = 0; i < AV_TM; i++)
+            AV_UNROLL for (int j = 0; j < AV_TN; j++) AV_EL(acc[i][j]) = float2(0.0f);
+        float4 u[AV_NX];
+        float4 wv[AV_NW];
+        int k0 = 0;
+        int kc0 = 0;
+        int tp0 = 0;
+    #if AV_PF
+        AV_LOAD;
+    #endif
+        for (int ks = 0; ks < kk; ks += AV_BK) \{
+    #if !AV_PF
+            k0 = ks;
+            AV_LOAD;
+    #endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            AV_UNROLL for (int q = 0; q < AV_NX; q++) \{
+                int e = int(tid) + 128 * q;
+                *(threadgroup float4 *)(xt + e / (AV_BK / 4) * AV_LD + e % (AV_BK / 4) * 4) = u[q];
+            }
+            AV_UNROLL for (int q = 0; q < AV_NW; q++) \{
+                int e = int(tid) + 128 * q;
+                if (e < AV_BN * AV_BK / 4) *(threadgroup float4 *)(wt + e / (AV_BK / 4) * AV_LD + e % (AV_BK / 4) * 4) = wv[q];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            kc0 += AV_BK;
+            while (kc0 >= ch) \{ kc0 -= ch; tp0++; }
+    #if AV_PF
+            k0 = ks + AV_BK;
+            if (k0 < kk) AV_LOAD;
+    #endif
+            AV_UNROLL for (int k = 0; k < AV_BK / 8; k++) \{
+                simdgroup_float8x8 xf[AV_TM];
+                simdgroup_float8x8 wf[AV_TN];
+                AV_UNROLL for (int i = 0; i < AV_TM; i++) \{
+                    threadgroup const float *p = xt + (bm + 8 * i + fm) * AV_LD + 8 * k + fn;
+                    AV_EL(xf[i]) = float2(p[0], p[1]);
+                }
+                // the heads' rows transposed: row `fm` is number 8 k + fm, column `fn` is head 8 j + fn
+                AV_UNROLL for (int j = 0; j < AV_TN; j++) \{
+                    threadgroup const float *p = wt + (bn + 8 * j + fn) * AV_LD + 8 * k + fm;
+                    AV_EL(wf[j]) = float2(p[0], p[AV_LD]);
+                }
+                AV_UNROLL for (int i = 0; i < AV_TM; i++)
+                    AV_UNROLL for (int j = 0; j < AV_TN; j++) simdgroup_multiply_accumulate(acc[i][j], xf[i], wf[j], acc[i][j]);
+            }
+        }
+        AV_UNROLL for (int i = 0; i < AV_TM; i++) \{
+            int t = t0 + bm + 8 * i + fm;
+            if (t >= n) continue;
+            AV_UNROLL for (int j = 0; j < AV_TN; j++) \{
+                float2 v2 = AV_EL(acc[i][j]);
+                AV_UNROLL for (int e = 0; e < 2; e++) \{
+                    int h = h0 + bn + 8 * j + fn + e;
+                    if (h >= heads) continue;
+                    int phase = h >= pw ? h / pw : 0;
+                    int row = t * om + oa + phase;
+                    if (row < 0 || row >= orows) continue;
+                    float v = e == 0 ? v2.x : v2.y;
+                    if ((flags & 8) != 0) v = v * sc[h];
+                    if ((flags & 4) != 0) v = v + bias[h];
+                    int at = row * ostride + h - phase * pw;
+                    if ((flags & 2) != 0) v = out[at] + v;
+                    out[at] = v;
+                }
+            }
+        }
+    }
+"""

@@ -1,5 +1,5 @@
 // The parts of Metal that ail-llm's SIMD-group kernels use, as C++, for the simulators that check them without a GPU
-// (demucs_gpu_sim.cpp, q35_gpu_sim.cpp): the threads of a threadgroup, the barriers and Apple's fragment layout are those
+// (demucs_gpu_sim.cpp, q35_gpu_sim.cpp, avae_gpu_sim.cpp): the threads of a threadgroup, the barriers and Apple's fragment layout are those
 // of AIL's tools/gpu/test_flashmx.cpp. Before it, `THREADS` may set the most threads a threadgroup has (128).
 #pragma once
 #include <algorithm>
@@ -37,6 +37,8 @@ struct alignas(16) uint4 {
     uint x, y, z, w;
     uint4() {}
     explicit uint4(uint a) : x(a), y(a), z(a), w(a) {}
+    template <class V> explicit uint4(V o) : x(o[0]), y(o[1]), z(o[2]), w(o[3]) {}
+    uint4 operator<<(uint s) const { uint4 r; r.x = x << s; r.y = y << s; r.z = z << s; r.w = w << s; return r; }
 };
 template <class T> struct alignas(4 * sizeof(T)) V4 {
     T v[4];
@@ -44,9 +46,14 @@ template <class T> struct alignas(4 * sizeof(T)) V4 {
     explicit V4(T a) { for (T &e : v) e = a; }
     template <class U> explicit V4(const V4<U> &o) { for (int i = 0; i < 4; i++) v[i] = T(o.v[i]); }
     T &operator[](int i) { return v[i]; }
+    V4 operator+(V4 o) const { V4 r; for (int i = 0; i < 4; i++) r.v[i] = v[i] + o.v[i]; return r; }
+    V4 operator*(V4 o) const { V4 r; for (int i = 0; i < 4; i++) r.v[i] = v[i] * o.v[i]; return r; }
 };
 typedef V4<float> float4;
 typedef V4<half> half4;
+typedef V4<ushort> ushort4;
+using std::sin;
+static inline float4 sin(float4 a) { for (float &e : a.v) e = std::sin(e); return a; }
 struct ulong2 {
     ulong x, y;
     ulong2(ulong a, ulong b) : x(a), y(b) {}
