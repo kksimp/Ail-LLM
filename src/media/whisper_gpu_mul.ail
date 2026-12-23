@@ -1,0 +1,243 @@
+# Metal products over half-precision weights where they lie in the file, for `whisper --gpu` in place of std.gpu.dense's:
+# `wm_few` for a decoder step of 2 to `WM_MOST` tokens and `wm_wide` for the encoder's windows. std.gpu.dense makes tiles
+# through threadgroup memory; these do without. `tools/media/whisper_mul_sim.sh` runs both as C++ against sums in double precision.
+use std.env
+use std.gpu
+use std.gpu.dense
+
+## The most tokens of `wm_few`, and the sizes it is compiled for: a product takes the first that holds its tokens.
+WM_MOST := 8
+WM_SIZES := [2, 3, 5, 8]
+
+pub struct WhgMul
+    ## `wm_few`, without and with the GELU, a pipeline each of `WM_SIZES`; `rows` rows a threadgroup.
+    few List[gpu.Pipeline]
+    fewg List[gpu.Pipeline]
+    rows int
+    ## `wm_wide`, tiles of `tm` tokens by `tn` rows.
+    wide List[gpu.Pipeline]
+    wideg List[gpu.Pipeline]
+    tm int
+    tn int
+    ## `wm_wide` over matrices that `wm_pack` has put in the order it reads them, and `wm_pack`; empty: it reads the file's order.
+    packed List[gpu.Pipeline]
+    packedg List[gpu.Pipeline]
+    pack List[gpu.Pipeline]
+
+## The kernels for `dev`, or none off Metal. AIL_LLM_WHISPER_GPU_MUL=R,TMxTN sets the shapes, a 0 in place of either leaves
+## those products to std.gpu.dense; TMxTNp packs the encoder's matrices.
+fn whg_mul_open(dev gpu.Device) List[WhgMul] ! gpu.GpuError
+    want := env.get("AIL_LLM_WHISPER_GPU_MUL") else "4,32x32"
+    if dev.spirv() or not dev.msl_simd() or want == "0"
+        return List[WhgMul]()
+    parts := want.split(",")
+    r := parts[0].to_int() else 4
+    shape := if parts.len() > 1 then parts[1] else "32x32"
+    pack := shape.ends_with("p")
+    tile := shape.replace("p", "").split("x")
+    tm := tile[0].to_int() else 32
+    tn := if tile.len() > 1 then (tile[1].to_int() else 32) else 32
+    fn few(g int) List[gpu.Pipeline] ! gpu.GpuError
+        mut ps := List[gpu.Pipeline]()
+        if r > 0
+            for n in WM_SIZES
+                ps.push(dev.pipeline("#define WM_WIDE 0\n#define WM_GELU {g}\n#define WM_NT {n}\n#define WM_R {r}\n{WM_MSL}", "wm_few")?)
+        ps
+    fn wide(g int, pk int, entry str) List[gpu.Pipeline] ! gpu.GpuError
+        if tm == 0 or (pk == 1 and not pack)
+            return List[gpu.Pipeline]()
+        [dev.pipeline("#define WM_WIDE 1\n#define WM_PACK {pk}\n#define WM_GELU {g}\n#define WM_TM {tm / 8}\n#define WM_TN {tn / 8}\n{WM_MSL}", entry)?]
+    [WhgMul(few: few(0)?, fewg: few(1)?, rows: r, wide: wide(0, 0, "wm_wide")?, wideg: wide(1, 0, "wm_wide")?, tm: tm, tn: tn,
+        packed: wide(0, 1, "wm_wide")?, packedg: wide(1, 1, "wm_wide")?, pack: wide(0, 1, "wm_pack")?)]
+
+## The f16 numbers a packed matrix of `rows` x `cols` takes: whole strips of `tn` rows, the last one filled with zeros.
+fn WhgMul.pack_len(self, rows int, cols int) int
+    (rows + self.tn - 1) / self.tn * self.tn * cols
+
+## Packs the `rows` x `cols` matrix from number `wat` of `w` into `out`.
+fn WhgMul.pack_job(self, w gpu.Buffer, wat int, out gpu.Buffer, rows int, cols int) gpu.Job
+    n := self.pack_len(rows, cols)
+    gpu.Job(p: self.pack[0], bufs: [w, out], consts: [rows, cols, wat, n], n: n)
+
+## std.gpu.dense's `Product.job` for f16 weights, or none where these kernels are not for `s`. A `packed` matrix has no other.
+fn WhgMul.job(self, gelu bool, packed bool, w gpu.Buffer, x gpu.Buffer, b gpu.Buffer, out gpu.Buffer, s dense.Shape) gpu.Job?
+    bit := |v bool| if v then 1 else 0
+    consts := [s.rows, s.cols, s.ntok, s.wat, bit(s.biased), if s.ostride == 0 then s.rows else s.ostride, s.obase, bit(s.add)]
+    if not packed and (s.ntok < 2 or s.cols % 8 != 0)
+        return none
+    if not packed and s.ntok <= WM_MOST and not self.few.is_empty()
+        mut i := 0
+        while WM_SIZES[i] < s.ntok
+            i += 1
+        return gpu.Job(p: if gelu then self.fewg[i] else self.few[i], bufs: [w, x, b, out], consts: consts,
+            n: (s.rows + self.rows - 1) / self.rows * 256, tg: 256, offs: s.offs)
+    if not packed and (s.ntok <= WM_MOST or self.wide.is_empty())
+        return none
+    tiles := ((s.ntok + self.tm - 1) / self.tm) * ((s.rows + self.tn - 1) / self.tn)
+    p := if packed then (if gelu then self.packedg[0] else self.packed[0]) else (if gelu then self.wideg[0] else self.wide[0])
+    gpu.Job(p: p, bufs: [w, x, b, out], consts: consts, n: tiles * 32, tg: 32, offs: s.offs)
+
+WM_MSL := """
+    #include <metal_stdlib>
+    #include <metal_simdgroup_matrix>
+    using namespace metal;
+    #define WM_UN _Pragma("clang loop unroll(full)")
+    #ifndef WM_PACK
+    #define WM_PACK 0
+    #endif
+
+    // std.gpu.dense's GELU: x Phi(x), Phi(-a) = exp(-a a / 2) t P(t) with t = 1 / (1 + 0.19 a).
+    static inline float wm_gelu(float x) \{
+        float a = fabs(x);
+        float t = 1.0f / (1.0f + 0.19f * a);
+        float p = -8.815015852e-02f;
+        p = p * t + 4.198145866e-01f;
+        p = p * t + -6.891824603e-01f;
+        p = p * t + 7.964210510e-01f;
+        p = p * t + -4.683788717e-01f;
+        p = p * t + 2.969620824e-01f;
+        p = p * t + -4.734616727e-03f;
+        p = p * t + 8.716190606e-02f;
+        p = p * t + 7.420854270e-02f;
+        p = p * t + 7.587796450e-02f;
+        float q = p * t * exp(-0.5f * a * a);
+        return (x > 0.0f ? x : 0.0f) - a * q;
+    }
+    static inline void wm_put(device float *o, float s, float b, int add) \{
+        s = s + b;
+    #if WM_GELU
+        s = wm_gelu(s);
+    #endif
+        if (add != 0) s = o[0] + s;
+        o[0] = s;
+    }
+    #define WM_PUT(t, r, s) wm_put(out + (long(t) * long(ostride) + long(obase + (r))), s, hasb != 0 ? bias[r] : 0.0f, add)
+    #define WM_ARGS device const half *w [[buffer(0)]], device const float *x [[buffer(1)]], device const float *bias [[buffer(2)]], \\
+        device float *out [[buffer(3)]], constant int &rows [[buffer(4)]], constant int &cols [[buffer(5)]], constant int &ntok [[buffer(6)]], \\
+        constant int &wat [[buffer(7)]], constant int &hasb [[buffer(8)]], constant int &ostride [[buffer(9)]], \\
+        constant int &obase [[buffer(10)]], constant int &add [[buffer(11)]]
+
+    #if WM_WIDE
+    #if WM_PACK
+    // The matrix w, `rows` x `cols` from number `wat`, as strips of 8 WM_TN rows: 8 columns after another, each the strip's WM_TN
+    // fragments of 8 x 8, a fragment's 32 pairs of numbers in the order of the lanes that hold them.
+    kernel void wm_pack(device const half *w [[buffer(0)]], device half *o [[buffer(1)]], constant int &rows [[buffer(2)]],
+        constant int &cols [[buffer(3)]], constant int &wat [[buffer(4)]], constant int &n [[buffer(5)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int lane = int(i) / 2 % 32;
+        int f = int(i) / 64;
+        int c = f / WM_TN % (cols / 8);
+        int r = f / WM_TN / (cols / 8) * (8 * WM_TN) + f % WM_TN * 8 + (lane / 4 & 4) + lane / 2 % 4;
+        int k = c * 8 + (lane / 4 & 2) * 2 + lane % 2 * 2 + int(i) % 2;
+        half v = half(0.0f);
+        if (r < rows) v = w[long(wat) + long(r) * long(cols) + long(k)];
+        o[i] = v;
+    }
+    #endif
+
+    // One SIMD group a threadgroup: 8 WM_TN rows by 8 WM_TM tokens, weights and activations straight from the device. An 8 x 8 fragment
+    // of the sums is rows by tokens: the weights' fragments lie in the file as they are read, an activation's two numbers are two tokens'.
+    kernel void wm_wide(WM_ARGS, uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int fm = (int(lane) / 4 & 4) + int(lane) / 2 % 4;
+        int fn = (int(lane) / 4 & 2) * 2 + int(lane) % 2 * 2;
+        int nrt = (rows + 8 * WM_TN - 1) / (8 * WM_TN);
+        int r0 = int(tg) % nrt * (8 * WM_TN);
+        int t0 = int(tg) / nrt * (8 * WM_TM);
+        simdgroup_float8x8 acc[WM_TN][WM_TM];
+        WM_UN
+        for (int j = 0; j < WM_TN; j++) \{
+            WM_UN
+            for (int i = 0; i < WM_TM; i++) acc[j][i] = simdgroup_float8x8(0.0f);
+        }
+    #if WM_PACK
+        device const packed_half2 *wp = (device const packed_half2 *)(w + long(wat)) + long(r0) * long(cols / 2) + long(lane);
+    #else
+        device const half *wp = w + long(wat) + long(r0 + fm) * long(cols) + long(fn);
+        int lr = rows - (r0 + fm);
+    #endif
+        device const float *xp = x + long(t0 + fn) * long(cols) + long(fm);
+        int lt = ntok - (t0 + fn);
+        for (int k = 0; k < cols; k += 8) \{
+            simdgroup_float8x8 a[WM_TM];
+            simdgroup_float8x8 b[WM_TN];
+            WM_UN
+            for (int i = 0; i < WM_TM; i++) \{
+                float2 v = float2(0.0f, 0.0f);
+                if (8 * i < lt) v.x = xp[long(8 * i) * long(cols) + long(k)];
+                if (8 * i + 1 < lt) v.y = xp[long(8 * i + 1) * long(cols) + long(k)];
+                reinterpret_cast<thread float2 &>(a[i].thread_elements()) = v;
+            }
+            WM_UN
+            for (int j = 0; j < WM_TN; j++) \{
+    #if WM_PACK
+                float2 v = float2(half2(wp[(k / 8 * WM_TN + j) * 32]));
+    #else
+                float2 v = float2(0.0f, 0.0f);
+                if (8 * j < lr) v = float2(half2(*(device const packed_half2 *)(wp + long(8 * j) * long(cols) + long(k))));
+    #endif
+                reinterpret_cast<thread float2 &>(b[j].thread_elements()) = v;
+            }
+            WM_UN
+            for (int j = 0; j < WM_TN; j++) \{
+                WM_UN
+                for (int i = 0; i < WM_TM; i++) simdgroup_multiply_accumulate(acc[j][i], b[j], a[i], acc[j][i]);
+            }
+        }
+        WM_UN
+        for (int j = 0; j < WM_TN; j++) \{
+            int r = r0 + 8 * j + fm;
+            if (r >= rows) continue;
+            WM_UN
+            for (int i = 0; i < WM_TM; i++) \{
+                int t = t0 + 8 * i + fn;
+                float2 s = reinterpret_cast<thread float2 &>(acc[j][i].thread_elements());
+                if (t < ntok) WM_PUT(t, r, s.x);
+                if (t + 1 < ntok) WM_PUT(t + 1, r, s.y);
+            }
+        }
+    }
+    #else
+    // At most WM_NT tokens, the weights read once (std.gpu.dense's `dense_gemv` for several tokens): a threadgroup is 8 SIMD groups that
+    // share WM_R rows, and a lane sums 8 columns of each at a step.
+    kernel void wm_few(WM_ARGS, uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float red[8 * WM_R * WM_NT];
+        int r0 = int(tg) * WM_R;
+        device const half *wp = w + long(wat) + long(r0) * long(cols);
+        float s[WM_NT * WM_R];
+        WM_UN
+        for (int i = 0; i < WM_NT * WM_R; i++) s[i] = 0.0f;
+        for (int c = (int(sg) * 32 + int(lane)) * 8; c < cols; c += 2048) \{
+            float4 u[WM_NT];
+            float4 v[WM_NT];
+            WM_UN
+            for (int t = 0; t < WM_NT; t++) \{
+                device const float *xp = x + (min(t, ntok - 1) * cols + c);
+                u[t] = *(device const packed_float4 *)xp;
+                v[t] = *(device const packed_float4 *)(xp + 4);
+            }
+            WM_UN
+            for (int r = 0; r < WM_R; r++) \{
+                int q = min(r, rows - 1 - r0) * cols + c;
+                float4 a = float4(half4(*(device const packed_half4 *)(wp + q)));
+                float4 b = float4(half4(*(device const packed_half4 *)(wp + q + 4)));
+                WM_UN
+                for (int t = 0; t < WM_NT; t++) s[t * WM_R + r] += dot(a, u[t]) + dot(b, v[t]);
+            }
+        }
+        WM_UN
+        for (int i = 0; i < WM_NT * WM_R; i++) \{
+            float z = simd_sum(s[i]);
+            if (lane == 0) red[int(sg) * WM_NT * WM_R + i] = z;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = int(sg) * 32 + int(lane); i < WM_NT * WM_R; i += 256) \{
+            float z = 0.0f;
+            for (int g = 0; g < 8; g++) z += red[g * WM_NT * WM_R + i];
+            int r = r0 + i % WM_R;
+            if (r < rows && i / WM_R < ntok) WM_PUT(i / WM_R, r, z);
+        }
+    }
+    #endif
+"""

@@ -2052,6 +2052,21 @@ whose decoder fails on the GPU is decoded on the CPU, with a line on standard er
 half-precision products cannot run: the single-precision product works through 128 tokens however
 few there are (`=1` runs it anyway). `AIL_LLM_WHISPER_GPU_ENC=0` keeps the encoder on the CPU.
 
+A step also checks guesses of the next tokens. Where a decode's last tokens (two or more, a time
+counting as any other time) were already in this window's text, in the window before or in an
+earlier try at this window, the tokens that followed there go into the same pass, as many as matched and at
+most 7. Those the decode picks itself save a step each, the rest are dropped, so the text is
+the one a token a step gives. It pays where a chorus or a loop repeats and
+does nothing for plain speech. `AIL_LLM_WHISPER_DRAFT=N` allows at most N guesses, 0 none.
+On Metal the GPU does not wait for the CPU between steps: it picks the likeliest token itself and
+starts on it while the CPU applies Whisper's rules to the same numbers; where the CPU picks another, that pass
+is run again. `AIL_LLM_WHISPER_AHEAD=0` turns this off, `=1` turns it on elsewhere.
+On Metal the products of the encoder and of a step with several tokens run on kernels of their own
+([src/media/whisper_gpu_mul.ail](../src/media/whisper_gpu_mul.ail));
+`AIL_LLM_WHISPER_GPU_MUL=0` takes `std.gpu.dense`'s, `=R,TMxTN` sets their shapes (`4,32x32`: 4 rows
+a threadgroup for a few tokens, tiles of 32 tokens by 32 rows for a window), and `=4,32x32p` also puts the
+encoder's matrices in the order its tiles read them, a second copy of them in memory (1.2 GB for 32 layers of 1,280).
+
 Greedy decoding takes one token a step through `decode_tok1`
 ([src/media/whisper_dec.ail](../src/media/whisper_dec.ail)): each decoder layer's matrices,
 biases and norms are looked up once at load, query, key and value run as one parallel region,
@@ -3543,6 +3558,7 @@ src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
 src/media/whisper_ops.ail  products over half-precision rows, layer norm, GELU, attention, log-mel, WAV input
 src/media/whisper_gpu.ail  the audio encoder on the GPU (`whisper --gpu`)
 src/media/whisper_gpu_dec.ail  the decoder on the GPU: up to six decodes of a window a pass, the word times' pass
+src/media/whisper_gpu_mul.ail  the two's matrix products on Metal (tools/media/whisper_mul_sim.sh checks them as C++)
 src/media/whisper_dec.ail  the decoder's one-token step: weights looked up once, q/k/v in one region
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
