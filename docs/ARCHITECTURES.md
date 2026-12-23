@@ -266,9 +266,9 @@ block before). Ratio-128 layers read every complete block, ratio-4 layers the `a
 blocks a lightning indexer (its own compressor, Walsh-Hadamard rotated as llama.cpp keeps it) scores
 best. The output is turned back, split into `output_group_count` groups each through its rows of
 `attn_output_a`, then `attn_output_b`. Experts take `sqrt(softplus)` probabilities; the first
-`hash_layer_count` layers take each token's experts from `ffn_gate_tid2eid`. Every position's key,
-compressor rows and compressed keys stay in the cache (keys in its precision, compressor rows in
-full, as llama.cpp's float state). Tokens run one at a time; `--kv i8` is refused.
+`hash_layer_count` layers take each token's experts from `ffn_gate_tid2eid`. The cache keeps the compressed
+keys, and of the last positions the key and the compressor rows (keys in its precision, `--kv i8` too where they and
+the indexer's are a multiple of 32 numbers; compressor rows in full, as llama.cpp's float state; `src/llm/dshist.ail`).
 DeepSeek V4.1 (`deepseek41`, `src/llm/ds41.ail`) is DeepSeek V4 where each sublayer reads the
 streams with the read weights of the sublayer before it (the attention with the last MLP's, the MLP
 with its attention's, the output norm with the last MLP's; no `output_hc_*`) and the query has no
@@ -280,7 +280,7 @@ norm a head. Compression ratios are 1 or 2, and a layer reads the compressed row
 them. Engram layers (`ple.layers`) add, before the layer, a hashed n-gram lookup in
 `per_layer_token_embd` (the pad id from the first missing or unmapped token on): `engram_kv` gives
 each stream a key and all of them a value, added times a gate from each stream's normed product with
-its key. Tokens run one at a time; `--kv i8` is refused.
+its key. The cache is DeepSeek V4's, in the same forms.
 Qwen4-Exp (`qwen4exp`, `src/llm/q4x.ail`) keeps `hyper_connection.count` streams read and
 written through a low-rank map: each stream RMS-normed with its own row, `hc_*_down` over the
 stream count, SiLU and `hc_*_up` gate every feature of every stream, the sublayer reads the mean of
