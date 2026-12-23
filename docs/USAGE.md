@@ -1221,8 +1221,8 @@ runs its MLP as one region too (`AIL_LLM_G4_STEP=0` keeps the separate stages), 
 8-bit mode its two small matrices a layer are read as bf16, the same numbers in half the
 bytes (`AIL_LLM_G4_BF16=0` keeps the file's f32). `AIL_LLM_FEED=passes|blocks|N` and
 `AIL_LLM_PASS=k` set how a prompt is fed (timing only: runs in passes of up to `k`
-tokens, in blocks, or passes for runs of up to N tokens). Two or three tokens of Q8_0, Q4_0,
-IQ4_NL and IQ4_XS (two of Q5_0) go one at a time (`AIL_LLM_FEW=N`, 0 for one call; timing only). `AIL_LLM_REC_PASS=N` sets the
+tokens, in blocks, or passes for runs of up to N tokens). Two or three tokens of IQ4_NL
+and IQ4_XS (two of Q5_0) go one at a time (`AIL_LLM_FEW=N` for up to `N`, Q8_0 and Q4_0 too, 0 for one call; timing only). `AIL_LLM_REC_PASS=N` sets the
 long runs of a recurrent model's prompt (State-space models below; default 256, 0 turns them
 off). A dense model whose prompts do not go in blocks (q/k norms, post norms, GELU,
 windows, LayerNorm, biases: Qwen3, Gemma 2 and 3, OLMo 2, Granite, EXAONE 4, Phi, StableLM,
