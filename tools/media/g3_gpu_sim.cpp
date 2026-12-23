@@ -15,8 +15,8 @@ typedef Q4<uchar> uchar4;
 typedef Q4<uchar> packed_uchar4;
 typedef Q4<signed char> char4;
 typedef Q4<signed char> packed_char4;
-typedef Q4<ushort> q4_ushort4;
-#define ushort4 q4_ushort4  // not metal_sim.h's, which has no conversion from uchar4
+#define ushort4 Ushort4  // metal_sim.h's has no shifts
+typedef Q4<ushort> ushort4;
 #define OP(o)                                                                                                              \
     static ushort4 operator o(ushort4 a, ushort b) { for (ushort &e : a.v) e = ushort(e o b); return a; }                  \
     static ushort4 operator o(ushort4 a, ushort4 b) { for (int i = 0; i < 4; i++) a.v[i] = ushort(a.v[i] o b.v[i]); return a; }

@@ -427,6 +427,10 @@ The gated delta net's value heads stay in Hugging Face's order (value head `h` r
 not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
 prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 
+Qwen 2 VL's, 2.5 VL's and 3 VL's files (`qwen2_vl`, `qwen2_5_vl`, `qwen3_vl`, `qwen3_vl_moe`) run
+as text models: the vision tower is not read, and an image is not taken. Text turns every section
+of their rotation by the same position, so their layers are Qwen 2's and Qwen 3's.
+
 Qwen 3's (`qwen3`), Granite's (`granite`) and Gemma 3's (`gemma3`, its vision tower not read,
 and `gemma3_text`) go the same way, and mixtures of experts: OLMoE's (`olmoe`), Qwen 3 MoE's
 (`qwen3_moe`), Qwen 3.5 MoE's (`qwen3_5_moe`) and Granite MoE's (`granitemoe`). Stacked (`switch_mlp`)
@@ -2306,8 +2310,10 @@ same prompt on every keystroke. Each request keeps the longest common prefix of 
 with what the cache holds, cuts the cache back to it and feeds only the rest, so a typed
 character costs one or two tokens instead of the whole prompt. Up to six new tokens go
 through the one-token path, which is faster for so few than a block. The engine also keeps
-up to four earlier caches (at most 4096 positions together, 112 KiB per position for a
-28-layer model with two 128-wide KV heads), saved whenever a request would throw away 32
+up to 32 earlier caches (four for a model with state-space, RWKV, convolution or lightning
+layers), so that many chats go on without reading their history again. Together they hold at most
+4,096 positions or a sixteenth of the machine's memory, whichever is more (28 KiB a position in
+half precision, 112 KiB with `--kv f64`, for a 28-layer model with two 128-wide KV heads). They are saved whenever a request would throw away 32
 positions or more, so an undo after a mid-prompt edit, or a request from another file,
 reuses its old prefix. Greedy output is a function of the ids before it, so the engine
 also remembers its last greedy answer: a request that is the same prompt plus some of that
@@ -2336,7 +2342,8 @@ waiting and feeds its prompt (the first one takes the active cache with the pref
 the memo; the others get a sealed copy of the saved or live cache that shares the most with
 their prompt; while others are live, prompts are fed between their passes, 64 ids for each
 live request in all: 64 of the prompt that came first and the rest of the shortest, so that
-short prompts are answered before the last long one is read), then runs one pass over the weights for all live requests (`steps_streams`:
+short prompts are answered before the last long one is read; a beginning that several waiting
+prompts share is read once), then runs one pass over the weights for all live requests (`steps_streams`:
 up to 5 tokens exact, 16 with `--act 8`, each request on its own cache and with its own
 seeded sampler). Spare token slots of a pass go to drafts from repeats, one at a time to the
 request whose next drafted token is likeliest to be chosen, while that raises the tokens a
@@ -2944,11 +2951,28 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 
 `--gpu` on `convert` and `run` puts the vocoder on the GPU too (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
-upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with AIL's 64 x 128 tiles on Metal for the widths that fill them and 64 x 64 for the rest (M2, 10 s clip: 4.14 s, against 4.30 s with 64 x 64 for all, `SV_GPU_TILE=64`, and 4.61 s with AIL's for all),
-and a small kernel does the anti-aliased activation. The weights go from the file straight to the device, the CPU's
-copy is not loaded, and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
+upsampling ones included, is one job of a windowed product. On Metal that is the music VAE's SIMD-group kernel
+([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, which every
+width of the network fills. `SV_GPU_MM` changes it: `96` for 96-channel tiles, `pf` to issue loads early (slower on an M2),
+`half` for weights rounded to half precision (59 dB from PyTorch instead of 95, and no faster on an M2; half their memory),
+`conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
+64 x 64 tiles). A small kernel does the anti-aliased activation. Four tasks read the weights from the file and the
+device puts them in the product's order; the CPU's copy is not loaded,
+and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
 job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
-(`SV_FRAMES=N` takes the first N frames, `SV_GPU_ONLY=1` leaves the CPU out; `SV_GPU_FAIL=1` fails the last piece and `SV_GPU_FAIL=diffusion` the last diffusion step, to try the way back to the CPU). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip.
+(`SV_FRAMES=N` takes the first N frames, `SV_PROF=gpu` runs each job alone and prints its time, `SV_GPU_ONLY=1` leaves the CPU out; `SV_GPU_FAIL=1` fails the last piece and `SV_GPU_FAIL=diffusion` the last diffusion step, to try the way back to the CPU). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip. `convert --gpu`
+gives the vocoder pieces of 384 frames (`SV_GPU_PIECE`, 100 MB of layers) in place of the engine's 96: less context is
+worked out twice, and the seams are fewer (in PyTorch, 96-frame pieces are 51 dB from the clip vocoded whole, 288 are 58
+and 432 are 64).
+
+| vocoder, 10 s clip, Apple M2 (10 GPU cores) | `av_mm` | `std.gpu.conv` before |
+|---|---|---|
+| the clip whole | 2.25 s | 4.14 s |
+| in 96-frame pieces | 2.91 s | 5.34 s |
+| inside `convert --gpu`, 30 steps | 2.55 s | 5.35 s |
+| peak of that conversion | 1,398 MB | 1,388 MB |
+
+(Medians of 3; 94.7 dB from PyTorch. Inside a conversion the pieces are of 384 frames now, 96 before.)
 
 The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip; the GPU column at a69483f4 with today's tiles, medians of 3 runs; the others at 25b95f41; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
 
