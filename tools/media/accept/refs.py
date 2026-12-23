@@ -298,15 +298,15 @@ def seedvc(src, voice, steps, out):
     sf.write(out, torch.cat(w, dim=-1)[0, 0].numpy(), 44100, subtype="FLOAT")
 
 
-def flux(model, out):
-    """The 256 x 256 cover of accept_songs.py by flux_ref.py in single precision, a stage at a time, from MLX's noise for seed 7."""
+def flux(model, size, out):
+    """The square cover of accept_songs.py by flux_ref.py in single precision, a stage at a time, from MLX's noise for seed 7."""
     import subprocess
     here, d = os.path.dirname(os.path.abspath(__file__)), out + ".stages"
     os.makedirs(d, exist_ok=True)
     noise = os.path.join(d, "noise.npy")
-    subprocess.run([os.environ["MLX_PYTHON"], os.path.join(here, "flux_noise.py"), "7", "256", noise], check=True)
+    subprocess.run([os.environ["MLX_PYTHON"], os.path.join(here, "flux_noise.py"), "7", size, noise], check=True)
     for s in ("te", "dit", "vae"):
-        subprocess.run([sys.executable, os.path.join(here, "flux_ref.py"), model, "256", d, "a red fox sitting in snow, album cover", "--latents", noise.replace(".npy", "_bf16.npy"), "--stages", s], check=True)
+        subprocess.run([sys.executable, os.path.join(here, "flux_ref.py"), model, size, d, "a red fox sitting in snow, album cover", "--latents", noise[:-4] + "_bf16.npy", "--stages", s], check=True)
     os.rename(os.path.join(d, "image.npy"), out)
 
 
