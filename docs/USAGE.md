@@ -472,6 +472,9 @@ Flint's files (`flint`, its own int4 export too, whose codes are stored as bytes
 layers run `num_loops` times over), Spark X2.5's and 2.6's (`spark2_5`), Mellum 2's (`mellum`) and Apertus'
 (`apertus`) are described in `src/llm/mlx_next.ail`. Qwen 3's files may have a YaRN rotation (Bonsai's 1-bit ones do).
 
+Qwen 3.5 files with Hadamard-folded 2-bit weights (`prism_hadamard_qwen35`: Ternary Bonsai 2 and 2.5) run as the
+folded GGUF files do (`src/llm/mlx_fold.ail`), with one block size and one list of signs for each width.
+
 Directories with no quantization load as well, with every matrix in BF16, F16 or F32, read in place and run
 with the products of a GGUF file's F16 matrices: mlx-lm's `convert` without `-q`, and Hugging Face's original files
 of the plain decoders above and of Qwen 3.5 (several files: `join` first). They are larger and slower than 4-bit
