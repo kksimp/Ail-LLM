@@ -1,0 +1,345 @@
+use std.task
+
+## Images for the voice converter's pitch tracker (`seedvc_pitch.ail`) as strips of whole rows, one a task, and its
+## convolutions on AIL's `mm32_panels_at` (type.bytes.101): a task gathers its strip's taps, multiplies, adds the bias
+## (the batch norm folded in), applies ReLU and adds the residual, and hands back its output strip, so no step joins
+## the image.
+
+## An `h` by `w` image of `c` channels: strip `i` holds rows `i * sr` to `(i + 1) * sr - 1` (the last strip what is
+## left), `[row][column][channel]`.
+pub struct SvImg
+    pub s List[List[float]]
+    pub sr int
+    pub h int
+    pub w int
+    pub c int
+
+## A 3x3 convolution (or a stride-2 transposed one, `sv_img_up_w`): its weights in panels, and per output channel (per
+## output phase and channel when transposed) the bias; ReLU follows when `relu`.
+pub struct SvImgConv
+    pn SvPan
+    b List[float]
+    relu bool
+
+## `xs` (`[row][column][channel]`) in strips of `sr` rows.
+pub fn sv_img(xs List[float], sr int, h int, w int, c int) SvImg
+    rw := w * c
+    SvImg(
+        s: [xs[i * sr * rw..h.min((i + 1) * sr) * rw] for i in 0..(h + sr - 1) / sr],
+        sr: sr,
+        h: h,
+        w: w,
+        c: c,
+    )
+
+## Rows a strip of an `h`-row image takes when each strip must be a multiple of `m` rows: about two strips a thread.
+pub fn sv_img_rows(h int, m int) int
+    n := h / m
+    ((n + 2 * task.threads().max(1) - 1) / (2 * task.threads().max(1))).max(1) * m
+
+## 3x3 weights `[out][in][3][3]` (`xs`), each output channel's times `k[out]` rounded to single (none when `k` is
+## empty), as panels of rows `[column][row][in]`: the order `sv_img_conv` gathers taps in, one image column after
+## another.
+fn sv_img_w(xs List[float], k List[float], co int, ci int) SvPan
+    parts := [
+        sv_img_panel(xs, if k.is_empty() then [1.0 for _o in 0..co] else k, co, ci, j)
+        for j in 0..(co + 15) / 16
+    ]
+    SvPan(d: bytes.concat(parts), rows: co, k: 9 * ci)
+
+fn sv_img_panel(xs List[float], k List[float], co int, ci int, j int) bytes
+    # Each lane's row of the file, and its scale: zero past the last output channel.
+    os := [(16 * j + l).min(co - 1) * 9 * ci for l in 0..16]
+    ks := [if 16 * j + l < co then k[16 * j + l] else 0.0 for l in 0..16]
+    mut out := List[u8]()
+    out.reserve(576 * ci)
+    for dx in 0..3
+        for dy in 0..3
+            out.push_f32s_le(sv_img_tap_rows(xs, os, ks, 3 * dy + dx, 16 * ci))
+    bytes.from_list(out)
+
+## One tap of a panel: for each input channel, the sixteen lanes' weights.
+fn sv_img_tap_rows(xs List[float], os List[int], ks List[float], tap int, n int) List[f32]
+    [(xs[os[q % 16] + q / 16 * 9 + tap] * ks[q % 16]).to_f32() for q in 0..n]
+
+## Transposed 3x3 weights `[in][out][3][3]` (stride 2, padding 1, output padding 1), scaled as `sv_img_w`, as panels of
+## rows `(py, px, out)` (output phase and channel) over a 2x2 input patch `[column][row][in]`: output row `2a + py`
+## takes input row `a` with tap 1 when `py` is 0, and rows `a` (tap 2) and `a + 1` (tap 0) when it is 1; columns alike.
+## Zero where a phase does not use an input.
+fn sv_img_up_w(xs List[float], k List[float], co int, ci int) SvPan
+    parts := [sv_img_up_panel(xs, k, co, ci, j) for j in 0..(4 * co + 15) / 16]
+    SvPan(d: bytes.concat(parts), rows: 4 * co, k: 4 * ci)
+
+fn sv_img_up_panel(xs List[float], k List[float], co int, ci int, j int) bytes
+    mut out := List[u8]()
+    out.reserve(256 * ci)
+    for dj in 0..2
+        for di in 0..2
+            mut row := List[f32]()
+            row.reserve(16 * ci)
+            for i in 0..ci
+                for l in 0..16
+                    r := 16 * j + l
+                    o := r % co
+                    dy := sv_img_tap(r / co / 2, di)
+                    dx := sv_img_tap(r / co % 2, dj)
+                    zero := r >= 4 * co or dy < 0 or dx < 0
+                    row.push(if zero then 0.0.to_f32() else (xs[((i * co + o) * 3 + dy) * 3 + dx] * k[o]).to_f32())
+            out.push_f32s_le(row)
+    bytes.from_list(out)
+
+## The kernel tap that output phase `p` takes from input offset `d` (-1 for none).
+fn sv_img_tap(p int, d int) int
+    if p == 0
+        return if d == 0 then 1 else -1
+    if d == 0 then 2 else 0
+
+## `n` copies of `b` one after another.
+fn sv_img_rep(b List[float], n int) List[float]
+    mut out := List[float]()
+    out.reserve(n * b.len())
+    for _i in 0..n
+        out.extend(b)
+    out
+
+## 3x3 convolution `cv` (stride 1, padding 1) of `im`. With `res` not empty, `res[i]` (the output's shape) is added to
+## strip `i` after the ReLU.
+pub fn sv_img_conv(cv SvImgConv, im SvImg, res List[List[float]]) SvImg
+    bw := sv_img_rep(cv.b, im.w)
+    s := [sv_img_part_of(cv, bw, im, res, i) par for i in 0..im.s.len()]
+    SvImg(s: s, sr: im.sr, h: im.h, w: im.w, c: cv.pn.rows)
+
+## `sv_img_part` with strip `i` of `res`, if any (a choice written inside the `par` comprehension makes it run in order).
+fn sv_img_part_of(cv SvImgConv, bw List[float], im SvImg, res List[List[float]], i int) List[float]
+    if res.is_empty()
+        return sv_img_part(cv, bw, im, List[float](), i)
+    sv_img_part(cv, bw, im, res[i], i)
+
+## A residual block: two convolutions, and the input (through the 1x1 convolution `sh` with bias `shb` when `sh` has
+## rows) added to the second's output.
+pub fn sv_img_block(c0 SvImgConv, c1 SvImgConv, sh SvPan, shb List[float], im SvImg) SvImg
+    a := sv_img_conv(c0, im, List[List[float]]())
+    if sh.rows == 0
+        return sv_img_conv(c1, a, im.s)
+    bw := sv_img_rep(c1.b, a.w)
+    s := [
+        sv_img_part(c1, bw, a, sv_pan_mul(sh, shb, im.s[i], 0, im.s[i].len() / im.c), i) par
+        for i in 0..a.s.len()
+    ]
+    SvImg(s: s, sr: a.sr, h: a.h, w: a.w, c: c1.pn.rows)
+
+## Widest image whose taps are gathered pixel by pixel: each pixel's nine inputs side by side let one product take many
+## rows, where the overlapping form's products are one image row of heads (the kernel takes six heads at a time).
+SV_IMG_NARROW := 16
+
+fn sv_img_part(cv SvImgConv, bw List[float], im SvImg, res List[float], i int) List[float]
+    y0 := i * im.sr
+    y1 := im.h.min(y0 + im.sr)
+    w := im.w
+    c := im.c
+    co := cv.pn.rows
+    mut out := List[float]()
+    out.reserve((y1 - y0) * w * co)
+    if w <= SV_IMG_NARROW
+        mut g := List[float]()
+        g.reserve((y1 - y0) * w * 9 * c)
+        for y in y0..y1
+            for x in 0..w
+                for dx in 0..3
+                    sv_img_col(mut g, im, y, x + dx - 1)
+        mut sc := List[float]()
+        sc.reserve((y1 - y0) * w * co)
+        sc.mm32_panels(g, 0, (y1 - y0) * w, 9 * c, cv.pn.d, 0, co)
+        sv_img_post(mut out, sc, bw, w * co, y1 - y0, cv.relu, res, 0)
+        return out
+    for y in y0..y1
+        mut g := List[float]()
+        g.reserve((w + 2) * 3 * c)
+        for x in -1..w + 1
+            sv_img_col(mut g, im, y, x)
+        mut sc := List[float]()
+        sc.reserve(w * co)
+        sc.mm32_panels_at(g, 0, w, 3 * c, 9 * c, cv.pn.d, 0, co)
+        sv_img_post(mut out, sc, bw, w * co, 1, cv.relu, res, (y - y0) * w * co)
+    out
+
+## Appends rows `y - 1`, `y` and `y + 1` of column `x`, zeros outside the image.
+fn sv_img_col(mut g List[float], im SvImg, y int, x int)
+    c := im.c
+    for r in y - 1..y + 2
+        if r < 0 or r >= im.h or x < 0 or x >= im.w
+            g.extend([0.0 for _c in 0..c])
+        else
+            at := (r % im.sr * im.w + x) * c
+            g.extend(im.s[r / im.sr][at..at + c])
+
+## Appends `nr` rows of `n` products `sc` plus `bs`, then ReLU (`(v + |v|) / 2`, exact; `max` does not run in vector
+## lanes) and `res[ro..]` when there is one. `bs` a parameter so the loops run in vector lanes (kksimp/ail#2846).
+fn sv_img_post(
+    mut out List[float],
+    sc List[float],
+    bs List[float],
+    n int,
+    nr int,
+    relu bool,
+    res List[float],
+    ro int,
+)
+    for t in 0..nr
+        o := t * n
+        q := ro + o
+        if not relu
+            out.extend([sv_r(sc[o + r] + bs[r]) for r in 0..n])
+        elif res.is_empty()
+            out.extend([(sc[o + r] + bs[r] + (sc[o + r] + bs[r]).abs()) * 0.5 for r in 0..n])
+        else
+            out.extend([
+                (sc[o + r] + bs[r] + (sc[o + r] + bs[r]).abs()) * 0.5 + res[q + r]
+                for r in 0..n
+            ])
+
+## 2x2 average pooling of `im` (`sr`, `h` and `w` even).
+pub fn sv_img_pool(im SvImg) SvImg
+    SvImg(
+        s: [sv_img_pool_part(im.s[i], im.w, im.c) par for i in 0..im.s.len()],
+        sr: im.sr / 2,
+        h: im.h / 2,
+        w: im.w / 2,
+        c: im.c,
+    )
+
+fn sv_img_pool_part(xs List[float], w int, c int) List[float]
+    rw := w * c
+    mut out := List[float]()
+    out.reserve(xs.len() / 4)
+    for y in 0..xs.len() / (2 * rw)
+        for x in 0..w / 2
+            a := 2 * y * rw + 2 * x * c
+            b := a + c
+            d := a + rw
+            e := d + c
+            out.extend([sv_r((xs[a + i] + xs[b + i] + xs[d + i] + xs[e + i]) * 0.25) for i in 0..c])
+    out
+
+## The stride-2 transposed convolution `cv` (`sv_img_up_w`) of `im`, with the channels of `skip` (twice `im`'s rows and
+## columns, strips of twice its rows) after its own on each pixel.
+pub fn sv_img_up(cv SvImgConv, im SvImg, skip SvImg) SvImg
+    bw := sv_img_rep(cv.b, 4 * im.w)
+    s := [sv_img_up_part(cv, bw, im, skip.s[i], skip.c, i) par for i in 0..im.s.len()]
+    SvImg(s: s, sr: 2 * im.sr, h: 2 * im.h, w: 2 * im.w, c: cv.pn.rows / 4 + skip.c)
+
+fn sv_img_up_part(
+    cv SvImgConv,
+    bw List[float],
+    im SvImg,
+    skip List[float],
+    sc0 int,
+    i int,
+) List[float]
+    y0 := i * im.sr
+    y1 := im.h.min(y0 + im.sr)
+    w := im.w
+    c := im.c
+    co := cv.pn.rows / 4
+    n := w * 4 * co
+    zs := [0.0 for _c in 0..c]
+    mut out := List[float]()
+    out.reserve((y1 - y0) * 4 * w * (co + sc0))
+    for y in y0..y1
+        mut g := List[float]()
+        g.reserve((w + 1) * 2 * c)
+        for x in 0..w + 1
+            for r in y..y + 2
+                if r >= im.h or x >= w
+                    g.extend(zs)
+                else
+                    at := (r % im.sr * w + x) * c
+                    g.extend(im.s[r / im.sr][at..at + c])
+        mut sc := List[float]()
+        sc.reserve(n)
+        sc.mm32_panels_at(g, 0, w, 2 * c, 4 * c, cv.pn.d, 0, 4 * co)
+        mut u := List[float]()
+        u.reserve(n)
+        sv_img_post(mut u, sc, bw, n, 1, cv.relu, List[float](), 0)
+        for py in 0..2
+            for x in 0..2 * w
+                at := (x / 2 * 4 + py * 2 + x % 2) * co
+                out.extend(u[at..at + co])
+                sk := ((2 * (y - y0) + py) * 2 * w + x) * sc0
+                out.extend(skip[sk..sk + sc0])
+    out
+
+## A test image's number.
+fn sv_img_tv(i int) float
+    ((i * 37) % 23 - 11).to_float() * 0.125
+
+## Convolutions, the residual block's sum, pooling and the transposed convolution against plain loops, on a narrow and a
+## wide image whose strips do not divide its rows, with output channels that do not fill a panel. The numbers are small
+## multiples of powers of two, so every form gives the exact sums.
+fn sv_img_matches_plain_loops() !
+    for hw in [(6, 4), (10, 20)]
+        h, w := hw
+        ci := 3
+        co := 5
+        xs := [sv_img_tv(i) for i in 0..h * w * ci]
+        ws := [((i * 53) % 31 - 15).to_float() * 0.0625 for i in 0..co * ci * 9]
+        k := [if o % 2 == 0 then 0.5 else 2.0 for o in 0..co]
+        b := [o.to_float() * 0.25 - 0.5 for o in 0..co]
+        im := sv_img(xs, 4, h, w, ci)
+        res := sv_img([sv_img_tv(i + 5) for i in 0..h * w * co], 4, h, w, co)
+        cv := SvImgConv(pn: sv_img_w(ws, k, co, ci), b: b, relu: true)
+        plain := sv_img_conv(
+            SvImgConv(pn: cv.pn, b: b, relu: false),
+            im,
+            List[List[float]](),
+        ).s.flatten()
+        got := sv_img_conv(cv, im, res.s).s.flatten()
+        assert(got.len() == h * w * co)
+        for y in 0..h
+            for x in 0..w
+                for o in 0..co
+                    mut s := b[o]
+                    for dy in 0..3
+                        for dx in 0..3
+                            if y + dy >= 1 and y + dy <= h and x + dx >= 1 and x + dx <= w
+                                for i in 0..ci
+                                    s += ws[((o * ci + i) * 3 + dy) * 3 + dx]
+                                        * k[o]
+                                        * xs[((y + dy - 1) * w + x + dx - 1) * ci + i]
+                    at := (y * w + x) * co + o
+                    assert(plain[at] == s)
+                    assert(got[at] == s.max(0.0) + sv_img_tv(at + 5))
+        pl := sv_img_pool(im)
+        assert(pl.sr == 2 and pl.h == h / 2 and pl.w == w / 2)
+        assert(pl.s.flatten()[ci + 1] == (xs[2 * ci + 1] + xs[3 * ci + 1] + xs[(w + 2) * ci + 1] + xs[(w + 3) * ci + 1]) * 0.25)
+        # The transposed convolution: input pixel (y, x) adds to output pixels (2y + dy - 1, 2x + dx - 1).
+        tw := [((i * 29) % 31 - 15).to_float() * 0.0625 for i in 0..co * ci * 9]
+        sk := sv_img([sv_img_tv(i + 9) for i in 0..4 * h * w * 2], 8, 2 * h, 2 * w, 2)
+        up := sv_img_up(
+            SvImgConv(pn: sv_img_up_w(tw, k, co, ci), b: sv_img_rep(b, 4), relu: false),
+            im,
+            sk,
+        )
+        assert(up.h == 2 * h and up.w == 2 * w and up.c == co + 2 and up.sr == 8)
+        mut want := [0.0 for _i in 0..4 * h * w * co]
+        for y in 0..h
+            for x in 0..w
+                for dy in 0..3
+                    for dx in 0..3
+                        oy := 2 * y + dy - 1
+                        ox := 2 * x + dx - 1
+                        if oy >= 0 and oy < 2 * h and ox >= 0 and ox < 2 * w
+                            for o in 0..co
+                                for i in 0..ci
+                                    want[(oy * 2 * w + ox) * co + o] += tw[((i * co + o) * 3 + dy) * 3 + dx]
+                                        * k[o]
+                                        * xs[(y * w + x) * ci + i]
+        u := up.s.flatten()
+        for q in 0..4 * h * w
+            for o in 0..co
+                assert(u[q * (co + 2) + o] == want[q * co + o] + b[o])
+            assert(u[q * (co + 2) + co] == sv_img_tv(2 * q + 9))
+
+pub fn ail_run_sv_img_matches_plain_loops()
+    sv_img_matches_plain_loops() else err
+        assert_eq("{err}", "")

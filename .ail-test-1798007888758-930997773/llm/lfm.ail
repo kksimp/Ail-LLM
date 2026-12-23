@@ -1,0 +1,371 @@
+# LFM2's short convolutions, as llama.cpp's `build_lfm_shortconv` computes
+# them: a layer without attention (`head_count_kv` 0 for it) projects its
+# normed input into `b`, `c` and `x` (`shortconv.in_proj`, `Layer.q` here),
+# runs `b * x` through a causal depthwise convolution of `l` taps over the
+# last `l` positions (zeros before the first), multiplies by `c` and projects
+# back (`shortconv.out_proj`, `Layer.o`). Its MLP, norms and residuals are
+# the attention layers'.
+#
+# The state beside the KV cache is `Cache.conv`: for each such layer the
+# `b * x` of the positions from `ConvHist.h0` on, `Cache.conv_w` numbers a
+# position. Only the last `l - 1` are read; the history from the mark before
+# the last one (`conv_mark`) makes `truncate` exact there, so drafts and
+# short rewinds replay nothing, and a cut further back feeds again from a
+# mark, which keeps its `l - 1` inputs (`conv_reach`). Cache files
+# (`--save-cache`, kvfile.ail) hold it (format 2, kvstate.ail).
+
+pub struct ShortConv
+    ## The taps, `l` a channel: tap `k` of channel `ch` at `ch * l + k`, tap
+    ## `l - 1` on the newest position.
+    w List[float]
+    l int
+
+## A short-convolution layer's history (`Cache.conv`): `b * x` of every
+## position from `h0` on, a cell changed in place. (Other families keep
+## their own rows here, every position, `h0` 0 and no marks.)
+pub struct ConvHist
+    v List[float]
+    h0 int = 0
+    ## Marks (`conv_mark`): `mp[i]` a position, `mt[i]` the `tl` rows
+    ## before it.
+    mp List[int] = []
+    mt List[List[float]] = []
+    tl int = 0
+
+## Whether `l` is a short-convolution layer.
+fn has_conv(l Layer) bool
+    if cv := l.conv
+        return cv.l > 0
+    false
+
+## Whether any layer of `m` is a short convolution.
+pub fn model_has_conv(m Model) bool
+    m.layers.any(|l| has_conv(l))
+
+## The empty convolution state of a new cache: one history a layer.
+fn conv_lists(m Model) List[ref ConvHist]
+    # On the GPU the states are `Cache.ss`'s (grec.ail).
+    # ZAYA1 keeps its raw queries, keys and delayed values there (zaya.ail).
+    if ik := m.ink
+        return [ref ConvHist(v: []) for _l in 0..ink_slots(ik)]
+    # Sparse attention keeps its indexer keys there (dsa.ail).
+    if m.dsa != none
+        return [ref ConvHist(v: []) for _l in 0..m.cfg.n_layers]
+    # MiniMax-Text-01 keeps its lightning layers' keys and values there,
+    # MiniMax-M3 its indexer keys, DeepSeek V4 its keys and compressors.
+    if qx := m.q4x
+        return [ref ConvHist(v: []) for _l in 0..q4x_slots(qx, m.cfg.n_layers, m.cfg.dim)]
+    # Granite Switch keeps its tokens there (gsw.ail).
+    if m.gsw != none
+        return [ref ConvHist(v: [])]
+    if m.mm01 != none or m.mm3 != none or m.ds4 != none or m.ds41 != none
+        return [ref ConvHist(v: []) for _l in 0..m.cfg.n_layers]
+    if (not model_has_conv(m) and m.zaya == none and m.quark == none) or m.grec != none
+        return []
+    [ref ConvHist(v: []) for _l in 0..m.cfg.n_layers]
+
+## The numbers a position of each history of `conv_lists`.
+fn conv_row(m Model) int
+    if m.zaya != none
+        return zy_row(m.cfg)
+    if m.ink != none
+        return ink_row(m.cfg)
+    if m.mm01 != none
+        return mm01_row(m)
+    if m3 := m.mm3
+        return m3.idim
+    if d4 := m.ds4
+        return ds4_row(d4, m.cfg.hd)
+    if d41 := m.ds41
+        return ds41_row(d41, m.cfg.hd)
+    if qx := m.q4x
+        return q4x_row(qx, m.cfg.dim)
+    if m.gsw != none
+        return 1
+    if d := m.dsa
+        # GLM-5.3-Flash keeps key, pool gate and pooled key (g5n.ail).
+        if g5 := m.g5
+            if hf := g5.hf
+                return hy4f_row(hf)
+            if g5.kpool > 0
+                return 3 * d.idim
+        return d.idim
+    m.cfg.dim
+
+## Cuts each layer's convolution history back to its first `n` positions
+## (`truncate`): `n` is one `conv_reach` gives, so before the history it is
+## 0 or a mark, whose rows become the history.
+fn conv_truncate(mut c Cache, n int)
+    w := c.conv_w
+    for h in c.conv
+        while not h.mp.is_empty() and h.mp[h.mp.len() - 1] > n
+            _p := h.mp.pop()
+            _t := h.mt.pop()
+        if h.h0 == 0
+            if h.v.len() > n * w
+                h.v = h.v[0..n * w]
+            continue
+        if n - h.tl >= h.h0
+            if h.v.len() > (n - h.h0) * w
+                h.v = h.v[0..(n - h.h0) * w]
+            continue
+        if n == 0
+            h.v = []
+            h.h0 = 0
+            h.mp = []
+            h.mt = []
+            continue
+        last := h.mp.len() - 1
+        if last < 0 or h.mp[last] != n
+            unreachable("a short-convolution cache cut back to {n}, before its history (conv_reach)")
+        h.v = h.mt[last]
+        h.h0 = n - h.tl
+
+## The furthest position at most `n` that `c`'s short-convolution histories
+## can be cut back to: `n` where the history holds the `tl` rows before it,
+## else the last mark at or before `n`, else 0.
+pub fn conv_reach(c Cache, n int) int
+    mut k := n
+    for h in c.conv
+        if h.h0 == 0 or k - h.tl >= h.h0
+            continue
+        mut i := h.mp.len() - 1
+        while i >= 0 and h.mp[i] > k
+            i -= 1
+        k = if i >= 0 then h.mp[i] else 0
+    k
+
+## Positions between the marks of a short-convolution history.
+CONV_MARK := 32
+
+## Positions of history `conv_mark` drops at once.
+CONV_DROP := 256
+
+## How far back every mark is kept (each is `l - 1` rows a layer, a small
+## part of the history it stands for); further back, one a power-of-two
+## span.
+CONV_DENSE := 2048
+
+## Marks position `pos` of `hc` (its `tl` rows before it, `w` numbers a
+## row), then thins the marks more than `CONV_DENSE` back as `ssm_mark` does
+## (of the marks `d` back, one for each `d` from 2^k to 2^(k+1) - 1, the
+## oldest), then drops the history
+## before the mark before this one, `CONV_DROP` positions at a time.
+fn conv_mark(hc ref ConvHist, pos int, tl int, w int)
+    hc.tl = tl
+    if hc.mp.is_empty() and hc.h0 == 0
+        # A history read from a prefix file without marks: its earlier ones.
+        mut q := CONV_MARK
+        while q < pos
+            hc.mp.push(q)
+            hc.mt.push(hc.v[(q - tl).max(0) * w..q * w])
+            q += CONV_MARK
+    a := (pos - tl - hc.h0).max(0) * w
+    hc.mp.push(pos)
+    hc.mt.push(hc.v[a..(pos - hc.h0) * w])
+    mut drop := List[int]()
+    mut last := -2
+    for i in 0..hc.mp.len()
+        d := pos - hc.mp[i]
+        b := if d > CONV_DENSE then log2_floor(d) else -3 - i
+        if b == last
+            drop.push(i)
+        else
+            last = b
+    mut j := drop.len()
+    while j > 0
+        j -= 1
+        _p := hc.mp.remove_at(drop[j])
+        _t := hc.mt.remove_at(drop[j])
+    if hc.mp.len() >= 2
+        p := hc.mp[hc.mp.len() - 2] - tl
+        if p - hc.h0 >= CONV_DROP
+            # Room for the positions until the next drop: the history grew
+            # from an exact-size slice before, copying itself at each doubling.
+            cut := (p - hc.h0) * w
+            mut nv := List[float]()
+            nv.reserve(hc.v.len() - cut + (CONV_DROP + 2 * CONV_MARK) * w)
+            nv.extend(hc.v[cut..])
+            hc.v = nv
+            hc.h0 = p
+
+## The convolution of one token: `bcx` is `in_proj` of its normed input;
+## `b * x` joins the layer's history `hist`, and the result is `c` times the
+## convolution of the last `l` positions, ready for `out_proj`.
+fn conv_mix(cv ShortConv, dim int, bcx List[float], hc ref ConvHist) List[float]
+    hc.v.extend([bcx[i] * bcx[2 * dim + i] for i in 0..dim])
+    n := hc.v.len() / dim
+    mut y := [0.0 for _i in 0..dim]
+    for k in 0..cv.l
+        j := n - cv.l + k
+        if j >= 0
+            at := j * dim
+            for i in 0..dim
+                y[i] += hc.v[at + i] * cv.w[i * cv.l + k]
+    if (hc.h0 + n) % CONV_MARK == 0
+        conv_mark(hc, hc.h0 + n, cv.l - 1, dim)
+    [bcx[dim + i] * y[i] for i in 0..dim]
+
+## `conv_mix` of each of `bcx` in turn, one stream's tokens: the history
+## and its marks as `conv_mix` leaves them, each token's convolution on its
+## own task from the history's last `l - 1` rows and the run's `b * x`,
+## the sums in `conv_mix`'s order (the same numbers).
+fn conv_mix_run(cv ShortConv, dim int, bcx List[List[float]], hc ref ConvHist) List[List[float]]
+    nt := bcx.len()
+    n0 := hc.v.len() / dim
+    t0 := (n0 - (cv.l - 1)).max(0)
+    tail := hc.v[t0 * dim..n0 * dim]
+    bx := [conv_bx(bcx[t], dim) par for t in 0..nt]
+    if hc.v.is_empty()
+        hc.v.reserve((nt + CONV_DROP + 2 * CONV_MARK) * dim)
+    ys := [conv_tok(cv, dim, bcx[t], tail, t0, n0, bx, t) par for t in 0..nt]
+    for t in 0..nt
+        hc.v.extend(bx[t])
+        n := hc.v.len() / dim
+        if (hc.h0 + n) % CONV_MARK == 0
+            conv_mark(hc, hc.h0 + n, cv.l - 1, dim)
+    ys
+
+## The `b * x` a token's `bcx` adds to the history (`conv_mix`).
+fn conv_bx(bcx List[float], dim int) List[float]
+    [bcx[i] * bcx[2 * dim + i] for i in 0..dim]
+
+## `conv_mix`'s result for token `t` of a run: history row `j` is `tail`'s
+## row `j - t0` below `n0`, else the run's `bx[j - n0]`.
+fn conv_tok(
+    cv ShortConv,
+    dim int,
+    bcx List[float],
+    tail List[float],
+    t0 int,
+    n0 int,
+    bx List[List[float]],
+    t int,
+) List[float]
+    n := n0 + t + 1
+    mut y := [0.0 for _i in 0..dim]
+    for k in 0..cv.l
+        j := n - cv.l + k
+        if j >= 0
+            if j < n0
+                at := (j - t0) * dim
+                for i in 0..dim
+                    y[i] += tail[at + i] * cv.w[i * cv.l + k]
+            else
+                r := bx[j - n0]
+                for i in 0..dim
+                    y[i] += r[i] * cv.w[i * cv.l + k]
+    [bcx[dim + i] * y[i] for i in 0..dim]
+
+## `layer_fwd` for a short-convolution layer `l`: the convolution in place
+## of attention, then the MLP as every layer has it.
+fn conv_layer_fwd(m Model, l Layer, x List[float], hist ref ConvHist) List[float]
+    if cv := l.conv
+        cfg := m.cfg
+        h := pre_norm(m, x, l.ln1, l.ln1b)
+        mut y := conv_mix(cv, cfg.dim, matvec(m.d, l.q, m.bf, h), hist)
+        sub_norm_in(m, mut y, l.sub1)
+        o := post_norm(m, matvec(m.d, l.o, m.bf, y), l.post1)
+        x2 := [x[i] + o[i] for i in 0..cfg.dim]
+        h2 := pre_norm(m, x2, l.ln2, l.ln2b)
+        dn := post_norm(m, mlp_one(m, l, h2, x), l.post2)
+        return [x2[i] + dn[i] for i in 0..cfg.dim]
+    x
+
+## `layer_fwd_multi` for a short-convolution layer: the products of every
+## token at once, the convolution token by token in order (a stream's tokens
+## come one after the other), each the numbers `conv_layer_fwd` gives it.
+fn conv_layer_multi(
+    m Model,
+    l Layer,
+    xs List[List[float]],
+    mut caches List[Cache],
+    li int,
+    owner List[int],
+    mut ns List[int],
+) List[List[float]]
+    if cv := l.conv
+        cfg := m.cfg
+        nt := xs.len()
+        hs := pre_norms(m, xs, l.ln1, l.ln1b)
+        bcx := matvecs_k_ns(m.d, [l.q], m.bf, hs, mut ns)[0]
+        mut ys := List[List[float]]()
+        if nt > 1 and owner.all(|o| o == owner[0])
+            ys = conv_mix_run(cv, cfg.dim, bcx, caches[owner[0]].conv[li])
+        else
+            for j in 0..nt
+                ys.push(conv_mix(cv, cfg.dim, bcx[j], caches[owner[j]].conv[li]))
+        if m.fold != none
+            for j in 0..ys.len()
+                sub_norm_in(m, mut ys[j], l.sub1)
+        mut os := matvecs_k_ns(m.d, [l.o], m.bf, ys, mut ns)[0]
+        post_norms(m, mut os, l.post1)
+        x2 := res_sums(xs, os, cfg.dim)
+        h2 := pre_norms(m, x2, l.ln2, l.ln2b)
+        mut dn := mlp_tokens(m, l, h2, xs, mut ns)
+        post_norms(m, mut dn, l.post2)
+        return res_sums(x2, dn, cfg.dim)
+    xs
+
+## The short convolution of layer prefix `p` of a GGUF file: its taps
+## (`shortconv.conv`, `dim` rows of `l`).
+fn gshortconv(d bytes, g Gguf, arch str, p str, dim int) ShortConv ! Fail
+    l := meta_int(g, "{arch}.shortconv.l_cache")?
+    w := gvec(d, g, "{p}.shortconv.conv.weight")?
+    if w.len() != dim * l
+        return Fail(msg: "{p}.shortconv.conv: {w.len()} taps, expected {dim} channels of {l}")
+    ShortConv(w: w, l: l)
+
+## The final norm's tensor: LFM2 files name it `token_embd_norm` (llama.cpp's
+## `LLM_TENSOR_OUTPUT_NORM_LFM2`), which is then no embedding norm.
+fn out_norm_name(arch str) str
+    if arch == "lfm2" or arch == "lfm2moe" then "token_embd_norm" else "output_norm"
+
+fn conv_mix_is_causal_over_l_taps() !
+    # One channel, three taps 1, 10, 100 (oldest first); b = 1, c = 2.
+    cv := ShortConv(w: [1.0, 10.0, 100.0], l: 3)
+    hist := ref ConvHist(v: [])
+    assert_eq(conv_mix(cv, 1, [1.0, 2.0, 3.0], hist), [600.0])
+    assert_eq(conv_mix(cv, 1, [1.0, 2.0, 5.0], hist), [2.0 * (30.0 + 500.0)])
+    assert_eq(conv_mix(cv, 1, [1.0, 2.0, 7.0], hist), [2.0 * (3.0 + 50.0 + 700.0)])
+    assert_eq(hist.v, [3.0, 5.0, 7.0])
+
+## A long history keeps only its end and marks (`conv_mark`): a cut after
+## the mark before the last replays nothing, one before it goes back to a
+## mark (`conv_reach`), and feeding on from there gives the same numbers.
+fn conv_history_cut_before_its_start_feeds_from_a_mark() !
+    cv := ShortConv(w: [0.5, -1.0, 2.0], l: 3)
+    inp := |t int| [1.0 + (t % 3).to_float(), 0.5 - (t % 5).to_float() / 4.0, ((t * 7) % 11).to_float() / 3.0]
+    mut c := Cache(
+        kv: [],
+        w: 0,
+        pos: 0,
+        f16: false,
+        i8: false,
+        act8: false,
+        act16: false,
+        conv: [ref ConvHist(v: [])],
+        conv_w: 1,
+    )
+    mut want := List[List[float]]()
+    for t in 0..700
+        want.push(conv_mix(cv, 1, inp(t), c.conv[0]))
+        c.pos += 1
+    assert(c.conv[0].h0 > 0)
+    assert_eq(conv_reach(c, 695), 695)
+    for cut in [695, 600, 300, 33, 10]
+        k := conv_reach(c, cut)
+        assert(k <= cut)
+        truncate(mut c, k)
+        assert_eq(c.pos, k)
+        for t in k..700
+            assert_eq(conv_mix(cv, 1, inp(t), c.conv[0]), want[t])
+            c.pos += 1
+
+pub fn ail_run_conv_mix_is_causal_over_l_taps()
+    conv_mix_is_causal_over_l_taps() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_conv_history_cut_before_its_start_feeds_from_a_mark()
+    conv_history_cut_before_its_start_feeds_from_a_mark() else err
+        assert_eq("{err}", "")

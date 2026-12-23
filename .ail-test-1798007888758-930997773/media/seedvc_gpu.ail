@@ -1,0 +1,562 @@
+# The voice converter's diffusion transformer on the GPU (`seedvc ... --gpu`): every step's estimator, both guidance
+# halves in one batch, with the activations on the device from the mels to the velocity. The time network and the
+# adaptive norms' scales (small) stay on the CPU, as does the sampler. Where SIMD-group kernels run (Metal), every product
+# is std.gpu.dense's over weights in half precision; elsewhere, or with `SV_GPU_W=f32`, std.gpu.conv's windowed product with
+# `step` = the row (a dense f32 product). The norms, SwiGLU and plain attention are std.gpu.dit's, and on Metal the
+# attention is std.gpu's flash attention over half-precision keys and values (`SV_GPU_ATT=f32` for the plain one).
+# `SVG_MSL` holds what std has no job for: the rotary turn without a norm, and SiLU. f32 sums in the GPU's order: not
+# the CPU path's bits.
+#
+# The hidden states live in one buffer of slots, `n` frames each: a layer below the middle leaves its output in its own
+# slot, which is its skip, so nothing is copied, and the upper layers' skip product reads the state and the skip as one
+# token, `ch` numbers from each slot.
+use std.env
+use std.gpu
+use std.gpu.conv
+use std.gpu.dense
+use std.gpu.dit
+use std.gpu.quant
+use std.time
+
+## A matrix (`rows` outputs of `k` numbers), and its bias. In f32; or, for std.gpu.dense, in f16, a matrix of `parts` parts
+## as `parts` blocks of `rows` rows of `k / parts` numbers.
+struct SvgLin
+    w gpu.Buffer
+    b gpu.Buffer
+    rows int
+    k int
+    has_b bool
+
+struct SvgLayer
+    qkv SvgLin
+    wo SvgLin
+    ## w1's rows, then w3's.
+    gu SvgLin
+    w2 SvgLin
+    skip SvgLin
+    has_skip bool
+    an gpu.Buffer
+    fnw gpu.Buffer
+
+## The estimator's weights and kernels on the device.
+pub struct SvGpu
+    dev gpu.Device
+    cv conv.Conv
+    ## std.gpu.dense's product over half-precision weights, else empty: `cv` over single-precision ones.
+    dn List[dense.Product]
+    dk dit.DitKernels
+    turn gpu.Pipeline
+    turn_h gpu.Pipeline
+    silu gpu.Pipeline
+    ## The flash attention, else empty: `dit_attn`.
+    flash List[gpu.Pipeline]
+    layers List[SvgLayer]
+    merge SvgLin
+    f0 SvgLin
+    f2 SvgLin
+    norm gpu.Buffer
+    zero gpu.Buffer
+    hid int
+    ffn int
+
+## The buffers of `nb` sequences of `nt` frames and the jobs of one estimator pass over them.
+pub struct SvGpuRun
+    nt int
+    nb int
+    x gpu.Buffer
+    md gpu.Buffer
+    out gpu.Buffer
+    all List[gpu.Buffer]
+    jobs List[List[gpu.Job]]
+    ## What each job is, for `SV_PROF=gpu`.
+    names List[List[str]]
+
+## Names the jobs of `js` that have no name in `names` yet.
+fn svg_name(mut names List[str], js List[gpu.Job], name str)
+    while names.len() < js.len()
+        names.push(name)
+
+fn svg_err(e gpu.GpuError) Fail
+    Fail(msg: "seedvc --gpu: {e.why}")
+
+## A buffer of `n` singles.
+fn svg_buf(dev gpu.Device, n int) gpu.Buffer ! Fail
+    dev.buffer(4 * n.max(1)) else e
+        return svg_err(e)
+
+fn svg_vec(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
+    b := svg_buf(dev, xs.len())?
+    if xs.len() > 0
+        b.write_f32(xs)
+    b
+
+## The matrices `names` of the file, one under the other (the same `k`), and the bias of the first. The file's pages are
+## let go once copied. With `half` the device rounds them to f16, each of the `parts` parts of a row in a block of its own.
+fn svg_lin(
+    dev gpu.Device,
+    dk dit.DitKernels,
+    half bool,
+    wt SvWeights,
+    names List[str],
+    parts int,
+) SvgLin ! Fail
+    k := wt.shape("{names[0]}.weight")[1]
+    rows := names.map(|n| wt.shape("{n}.weight")[0]).sum()
+    mut w := svg_buf(dev, rows * k)?
+    mut at := 0
+    for n in names
+        t := wt.w.get("{n}.weight") else return Fail(msg: "seedvc --gpu: no tensor {n}.weight")
+        w.put_range(at, wt.d, t.off, t.nbytes)
+        at += t.nbytes
+        wt.let_go("{n}.weight")
+    if half
+        hw := svg_buf(dev, (rows * k + 1) / 2)?
+        ch := k / parts
+        mut js := List[gpu.Job]()
+        for p in 0..parts
+            mut j := dk.half(w, hw, k, p * ch, ch, rows)
+            j.offs = [0, 2 * p * rows * ch]
+            js.push(j)
+        dev.run_all(js) else e
+            return svg_err(e)
+        w.release()
+        w = hw
+    hb := wt.has("{names[0]}.bias")
+    b := svg_vec(dev, if hb then wt.vec("{names[0]}.bias") else List[float]())?
+    SvgLin(w: w, b: b, rows: rows, k: k, has_b: hb)
+
+## The system's GPU, for the diffusion and the vocoder alike.
+pub fn sv_gpu_dev() gpu.Device ! Fail
+    dev := gpu.open() else e
+        return Fail(msg: "no GPU: {e.why}")
+    if not dev.msl()
+        return Fail(msg: "{dev.name()} does not run std.gpu's MSL kernels")
+    dev
+
+## `sv_gpu_dev`, or `none` (said on stderr).
+pub fn sv_try_gpu() gpu.Device?
+    dev := sv_gpu_dev() else err
+        io.eprint("seedvc: {err.msg}; everything runs on the CPU")
+        return none
+    dev
+
+## The estimator of `wt` on the device `dev`: with std.gpu.dense's products over f16 weights where the device runs them
+## (`SV_GPU_W=f32` for the f32 ones), which with `SV_GPU_HALF=1` round the activations to half precision too.
+pub fn sv_gpu_open(dev gpu.Device, wt SvWeights) SvGpu ! Fail
+    mut dn := List[dense.Product]()
+    if dev.msl_simd() and (env.get("SV_GPU_W") else "") != "f32"
+        p := dense.open(dev, dense.Kind(half: (env.get("SV_GPU_HALF") else "") == "1")) else e
+            return svg_err(e)
+        dn.push(p)
+    svg_open(dev, wt, dn)
+
+## `sv_gpu_open` with the product `dn` (empty: std.gpu.conv's).
+fn svg_open(dev gpu.Device, wt SvWeights, dn List[dense.Product]) SvGpu ! Fail
+    t0 := time.mono_ns()
+    cv := conv.open(dev) else e
+        return svg_err(e)
+    dk := dit.open(dev) else e
+        return svg_err(e)
+    lib := dev.library(SVG_MSL) else e
+        return svg_err(e)
+    turn := lib.pipeline(dev, "svg_turn") else e
+        return svg_err(e)
+    turn_h := lib.pipeline(dev, "svg_turn_h") else e
+        return svg_err(e)
+    silu := lib.pipeline(dev, "svg_silu") else e
+        return svg_err(e)
+    e := "dit.estimator"
+    hid := wt.shape("{e}.x_embedder.weight")[0]
+    half := not dn.is_empty()
+    hd := hid / SV_HEADS
+    if hd * SV_HEADS != hid or hd > 128 or hid % 64 != 0
+        return Fail(msg: "seedvc --gpu: unsupported width {hid}")
+    mut flash := List[gpu.Pipeline]()
+    if not dev.spirv() and quant.flash_mx_on() and (env.get("SV_GPU_ATT") else "") != "f32"
+        # The long shape for every length: windows are 1,000 to 2,600 frames.
+        fp := quant.attn_flash_mx_pipeline(dev, hd, svg_flash()) else e2
+            return svg_err(e2)
+        flash.push(fp)
+    mut layers := List[SvgLayer]()
+    mut nl := 0
+    while wt.has("{e}.transformer.layers.{nl}.attention.wqkv.weight")
+        nl += 1
+    for l in 0..nl
+        p := "{e}.transformer.layers.{l}"
+        # The file has a skip matrix for every layer; only those above the middle use theirs.
+        hs := l > nl / 2
+        wo := svg_lin(dev, dk, half, wt, ["{p}.attention.wo"], 1)?
+        layers.push(SvgLayer(
+            qkv: svg_lin(dev, dk, half, wt, ["{p}.attention.wqkv"], 1)?,
+            wo: wo,
+            gu: svg_lin(dev, dk, half, wt, ["{p}.feed_forward.w1", "{p}.feed_forward.w3"], 1)?,
+            w2: svg_lin(dev, dk, half, wt, ["{p}.feed_forward.w2"], 1)?,
+            skip: if hs then svg_lin(dev, dk, half, wt, ["{p}.skip_in_linear"], 2)? else wo,
+            has_skip: hs,
+            an: svg_vec(dev, wt.vec("{p}.attention_norm.norm.weight"))?,
+            fnw: svg_vec(dev, wt.vec("{p}.ffn_norm.norm.weight"))?,
+        ))
+    if layers.is_empty()
+        return Fail(msg: "seedvc --gpu: no layers")
+    g := SvGpu(
+        dev: dev,
+        cv: cv,
+        dn: dn,
+        dk: dk,
+        turn: turn,
+        turn_h: turn_h,
+        silu: silu,
+        flash: flash,
+        layers: layers,
+        merge: svg_lin(dev, dk, half, wt, ["{e}.cond_x_merge_linear"], 1)?,
+        f0: svg_lin(dev, dk, half, wt, ["{e}.final_mlp.0"], 1)?,
+        f2: svg_lin(dev, dk, half, wt, ["{e}.final_mlp.2"], 1)?,
+        norm: svg_vec(dev, wt.vec("{e}.transformer.norm.norm.weight"))?,
+        zero: svg_vec(dev, [0.0 for _i in 0..64])?,
+        hid: hid,
+        ffn: layers[0].w2.k,
+    )
+    if (env.get("SV_PROF") else "") != ""
+        att := if flash.is_empty() then "f32" else "flash"
+        io.eprint("seedvc --gpu: {dev.name()}, {layers.len()} layers up in {time.since_ms(t0)} ms, attention {att}, weights {if half then "f16" else "f32"}")
+    g
+
+fn svg_flash() quant.FlashMx
+    quant.flash_mx_knob(quant.FLASH_MX_LONG)
+
+## `n` rows of `x` (from byte `xo`) times `a`, plus its bias, into `out` from byte `oo`; with `res`, plus the numbers of
+## `out`'s buffer from byte `ro`. A row is `k / parts` numbers, the next part of its token `far` numbers on (it may be behind).
+fn SvGpu.lin(
+    self,
+    a SvgLin,
+    x gpu.Buffer,
+    xo int,
+    parts int,
+    far int,
+    out gpu.Buffer,
+    oo int,
+    res bool,
+    ro int,
+    n int,
+) List[gpu.Job]
+    ch := a.k / parts
+    if not self.dn.is_empty()
+        mut js := List[gpu.Job]()
+        if res and ro != oo
+            # The product only adds to what is there.
+            mut j := self.dk.cols(out, out, a.rows, 0, a.rows, a.rows, 0, n)
+            j.offs = [ro, oo]
+            js.push(j)
+        for p in 0..parts
+            js.push(self.dn[0].job(a.w, x, a.b, out, dense.Shape(
+                rows: a.rows,
+                cols: ch,
+                ntok: n,
+                wat: p * a.rows * ch,
+                biased: a.has_b and p == 0,
+                add: res or p > 0,
+                offs: [0, xo + 4 * far * p, 0, oo],
+            )))
+        return js
+    s := conv.Shape(
+        n: n,
+        heads: a.rows,
+        k: a.k,
+        step: ch,
+        xbase: 0,
+        ch: ch,
+        rj: far,
+        ostride: a.rows,
+        om: 1,
+        oa: 0,
+        orows: n,
+        pw: a.rows,
+        snake: false,
+        res: res,
+        bias: a.has_b,
+    )
+    z := self.zero
+    mut j := self.cv.job(a.w, x, a.b, z, z, out, out, s)
+    j.offs = [0, xo, 0, 0, 0, ro, oo]
+    [j]
+
+fn svg_fbits(x float) int
+    mut l := List[u8]()
+    l.push_f32_le(x)
+    bytes.from_list(l).i32_le(0)
+
+## Buffers and jobs for `nb` sequences of `nt` frames: `prompt` their mels, `cp` their projected conditions (`hid` a
+## frame), `style` their speaker vectors; `cs` and `sn` the rotary tables, `hd / 2` a frame.
+pub fn SvGpu.begin(
+    self,
+    prompt List[float],
+    cp List[float],
+    style List[float],
+    cs List[float],
+    sn List[float],
+    nt int,
+    nb int,
+) SvGpuRun ! Fail
+    dev := self.dev
+    hid := self.hid
+    nh := SV_HEADS
+    hd := hid / nh
+    n := nt * nb
+    nl := self.layers.len()
+    half := nl / 2
+    sd := style.len() / nb
+    iw := 2 * SV_MELS + hid + sd
+    if iw != self.merge.k
+        return Fail(msg: "seedvc --gpu: a speaker vector of {sd} numbers")
+    # Slot 0: the state under way; 1 to `half`: the skips; `half + 1`: a layer's state after its skip product.
+    slot := n * hid
+    h := svg_buf(dev, (half + 2) * slot)?
+    x := svg_buf(dev, n * SV_MELS)?
+    mut xs := List[float]()
+    xs.reserve(n * iw)
+    for f in 0..n
+        for _i in 0..SV_MELS
+            xs.push(0.0)
+        xs.extend(prompt[f * SV_MELS..(f + 1) * SV_MELS])
+        xs.extend(cp[f * hid..(f + 1) * hid])
+        xs.extend(style[f / nt * sd..(f / nt + 1) * sd])
+    xin := svg_vec(dev, xs)?
+    md := svg_buf(dev, (2 * nl + 1) * 2 * hid)?
+    a := svg_buf(dev, slot)?
+    qkv := svg_buf(dev, 3 * slot)?
+    qf := svg_buf(dev, slot)?
+    # The turned keys (and, for the flash attention, the values) in the precision attention reads.
+    kf := svg_buf(dev, slot)?
+    vh := svg_buf(dev, if self.flash.is_empty() then 1 else slot / 2)?
+    gu := svg_buf(dev, n * 2 * self.ffn)?
+    f := svg_buf(dev, n * self.ffn)?
+    out := svg_buf(dev, n * SV_MELS)?
+    csb := svg_vec(dev, cs)?
+    snb := svg_vec(dev, sn)?
+    dk := self.dk
+    sb := 4 * slot
+    mut head := [dk.cols(x, xin, SV_MELS, 0, SV_MELS, iw, 0, n)]
+    head.extend(self.lin(self.merge, xin, 0, 1, iw, h, 0, false, 0, n))
+    mut chunks := [head]
+    mut names := [["mels", "merge"]]
+    # The slot of the state under way.
+    mut cur := 0
+    sc := svg_fbits(1.0 / hd.to_float().sqrt())
+    for l in 0..nl
+        L := self.layers[l]
+        mut js := List[gpu.Job]()
+        mut nm := List[str]()
+        # The layer reads slot `i` and leaves its state in slot `o`: the next one below the middle (its skip), else slot 0
+        # or, where std.gpu.dense adds in place, the slot its skip product wrote, 0 and `half + 1` in turn.
+        mut i := cur
+        mut o := if l < half then l + 1 else 0
+        if L.has_skip
+            i = if cur == 0 then half + 1 else 0
+            js.extend(self.lin(
+                L.skip,
+                h,
+                cur * sb,
+                2,
+                (nl - l - cur) * slot,
+                h,
+                i * sb,
+                false,
+                0,
+                n,
+            ))
+            svg_name(mut nm, js, "skip")
+            if not self.dn.is_empty()
+                o = i
+        cur = o
+        mo := 4 * hid * l
+        js.push(dk.rms_mod(h, L.an, md, a, hid, 0.00001, mo, mo + hid, n, [i * sb]))
+        svg_name(mut nm, js, "norm")
+        js.extend(self.lin(L.qkv, a, 0, 1, hid, qkv, 0, false, 0, n))
+        svg_name(mut nm, js, "qkv")
+        if self.flash.is_empty()
+            js.push(gpu.Job(
+                p: self.turn,
+                bufs: [qkv, csb, snb, qf, kf],
+                consts: [hid, hd, nt, n * hid],
+                n: n * hid,
+            ))
+        else
+            js.push(gpu.Job(
+                p: self.turn_h,
+                bufs: [qkv, csb, snb, qf, kf, vh],
+                consts: [hid, hd, nt, n * hid],
+                n: n * hid,
+            ))
+        svg_name(mut nm, js, "turn")
+        for b in 0..nb
+            at := b * nt * hid
+            if self.flash.is_empty()
+                mut j := dk.attn(
+                    qf,
+                    kf,
+                    qkv,
+                    a,
+                    nt,
+                    nt,
+                    nh,
+                    1,
+                    hd,
+                    1.0 / hd.to_float().sqrt(),
+                    0,
+                    hid,
+                    0,
+                    hid,
+                    0,
+                    3 * hid,
+                    2 * hid,
+                )
+                j.offs = [4 * at, 4 * at, 12 * at, 4 * at]
+                js.push(j)
+            else
+                # Every query at a position past the last key, in one part: nothing is masked (as flux_gpu.ail).
+                fm := svg_flash()
+                js.push(gpu.Job(
+                    p: self.flash[0],
+                    bufs: [qf, kf, vh, a, self.zero],
+                    consts: [nt - 1, nt, nh, 1, sc, hid, 1, nt],
+                    n: quant.attn_flash_mx_tgs(fm, nt, nh, 1, 1) * 32 * fm.nsg,
+                    tg: 32 * fm.nsg,
+                    offs: [4 * at, 2 * at, 2 * at, 4 * at],
+                ))
+        svg_name(mut nm, js, "attention")
+        js.extend(self.lin(L.wo, a, 0, 1, hid, h, o * sb, true, i * sb, n))
+        if js.len() - nm.len() == 2
+            nm.push("copy")
+        svg_name(mut nm, js, "wo")
+        js.push(dk.rms_mod(h, L.fnw, md, a, hid, 0.00001, mo + 2 * hid, mo + 3 * hid, n, [o * sb]))
+        svg_name(mut nm, js, "norm")
+        js.extend(self.lin(L.gu, a, 0, 1, hid, gu, 0, false, 0, n))
+        svg_name(mut nm, js, "w1 w3")
+        js.push(dk.swiglu(gu, f, 2 * self.ffn, 0, self.ffn, self.ffn, 0, n))
+        svg_name(mut nm, js, "swiglu")
+        js.extend(self.lin(L.w2, f, 0, 1, self.ffn, h, o * sb, true, o * sb, n))
+        svg_name(mut nm, js, "w2")
+        chunks.push(js)
+        names.push(nm)
+    mo := 4 * hid * nl
+    mut tail := [dk.rms_mod(h, self.norm, md, a, hid, 0.00001, mo, mo + hid, n, [cur * sb])]
+    tail.extend(self.lin(self.f0, a, 0, 1, hid, qf, 0, false, 0, n))
+    tail.push(gpu.Job(p: self.silu, bufs: [qf], consts: [n * self.f0.rows], n: n * self.f0.rows))
+    tail.extend(self.lin(self.f2, qf, 0, 1, self.f2.k, out, 0, false, 0, n))
+    chunks.push(tail)
+    names.push(["tail" for _j in tail])
+    SvGpuRun(
+        nt: nt,
+        nb: nb,
+        x: x,
+        md: md,
+        out: out,
+        all: [h, x, xin, md, a, qkv, qf, kf, vh, gu, f, out, csb, snb],
+        jobs: chunks,
+        names: names,
+    )
+
+## One estimator pass of the run `r` over the mels `x` (every sequence's), `mods` the scale and shift of each layer's two
+## norms and of the final one: the velocities, as `SvDit.estimate_n`.
+pub fn SvGpu.pass(
+    self,
+    r SvGpuRun,
+    x List[float],
+    mods List[(List[float], List[float])],
+) List[float] ! Fail
+    r.x.write_f32(x)
+    mut md := List[float]()
+    md.reserve(mods.len() * 2 * self.hid)
+    for m in mods
+        w, b := m
+        # `rms_mod` scales by 1 plus its number.
+        md.extend([v - 1.0 for v in w])
+        md.extend(b)
+    r.md.write_f32(md)
+    self.dev.run_chunks(r.jobs) else e
+        return svg_err(e)
+    r.out.read_f32(r.nt * r.nb * SV_MELS)
+
+## Runs the jobs of `r` over the buffers its last pass left, each in a command buffer of its own, and prints the device
+## time of each kind beside the whole pass's (`SV_PROF=gpu`). Alone, a job costs more than in its chunk: for the shares.
+pub fn SvGpu.prof(self, r SvGpuRun) ! Fail
+    mut whole := List[int]()
+    for _i in 0..5
+        t := time.mono_ns()
+        self.dev.run_chunks(r.jobs) else e
+            return svg_err(e)
+        whole.push(time.mono_ns() - t)
+    mut ns := Map[str, int]()
+    mut nj := Map[str, int]()
+    for c, js in r.jobs.enumerate()
+        for i, j in js.enumerate()
+            t := time.mono_ns()
+            p := self.dev.submit_chunks([[j]], 0) else e
+                return svg_err(e)
+            self.dev.wait_prepared(p, 0) else e
+                return svg_err(e)
+            own := self.dev.prepared_ns(p)
+            k := r.names[c][i]
+            ns[k] = (ns.get(k) else 0) + (if own > 0 then own else time.mono_ns() - t)
+            nj[k] = (nj.get(k) else 0) + 1
+    all := ns.values().sum()
+    io.eprint("seedvc --gpu: a pass of {r.nb} x {r.nt} frames: {whole.sorted()[2] / 1000} us (median of 5); each job alone {all / 1000} us:")
+    for k, v in ns
+        io.eprint("  {k}: {nj.get(k) else 0} jobs, {v / 1000} us, {100 * v / all}%")
+
+## Frees a run's buffers (device buffers are freed only by `release`, std.gpu.3).
+pub fn SvGpuRun.close(self)
+    for b in self.all
+        b.release()
+
+SVG_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // Number i % hid of token i / hid from column c0 of the q, k, v rows, turned with its pair (2k, 2k + 1) of its head by
+    // the angle of row (token % nt) of the tables, hd / 2 a row.
+    static inline float svg_turned(device const float *x, float co, float si, long o, int j) \{
+        // The partner's place first: a choice between two loads may do both, and one would be out of range.
+        int d = 1 - 2 * (j & 1);
+        return x[o] * co - float(d) * x[o + long(d)] * si;
+    }
+
+    // Queries and keys turned, f32.
+    kernel void svg_turn(device const float *x [[buffer(0)]], device const float *cs [[buffer(1)]], device const float *sn [[buffer(2)]],
+        device float *q [[buffer(3)]], device float *k [[buffer(4)]], constant int &hid [[buffer(5)]], constant int &hd [[buffer(6)]],
+        constant int &nt [[buffer(7)]], constant int &n [[buffer(8)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int t = int(i) / hid;
+        int j = int(i) % hid;
+        int a = (t % nt) * (hd / 2) + (j % hd) / 2;
+        float co = cs[a];
+        float si = sn[a];
+        long o = long(t) * long(3 * hid) + long(j);
+        q[i] = svg_turned(x, co, si, o, j);
+        k[i] = svg_turned(x, co, si, o + long(hid), j);
+    }
+
+    // The same with the keys, and the values as they are, in half precision (the flash attention).
+    kernel void svg_turn_h(device const float *x [[buffer(0)]], device const float *cs [[buffer(1)]], device const float *sn [[buffer(2)]],
+        device float *q [[buffer(3)]], device half *k [[buffer(4)]], device half *v [[buffer(5)]], constant int &hid [[buffer(6)]],
+        constant int &hd [[buffer(7)]], constant int &nt [[buffer(8)]], constant int &n [[buffer(9)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int t = int(i) / hid;
+        int j = int(i) % hid;
+        int a = (t % nt) * (hd / 2) + (j % hd) / 2;
+        float co = cs[a];
+        float si = sn[a];
+        long o = long(t) * long(3 * hid) + long(j);
+        q[i] = svg_turned(x, co, si, o, j);
+        k[i] = half(svg_turned(x, co, si, o + long(hid), j));
+        v[i] = half(x[o + long(2 * hid)]);
+    }
+
+    // x[i] = silu(x[i]).
+    kernel void svg_silu(device float *x [[buffer(0)]], constant int &n [[buffer(1)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        x[i] = x[i] / (1.0f + exp(-x[i]));
+    }
+"""

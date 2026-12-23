@@ -1,0 +1,169 @@
+# Ricursive as llama.cpp's `ricursive` graph runs it (src/models/ricursive.cpp):
+# pre-norm layers with query and key norms, post norms after the attention and
+# the MLP, rotation on the sliding-window layers only, and two things of its
+# own. The values of a layer may read a mix of the scaled token embedding and
+# the layer's normed input (`attn_vres_lambda`: the embedding plus sigmoid of
+# the number times their difference), and each layer's SwiGLU may be clamped
+# (`swiglu_clamp`, one number or one a layer: llama.cpp's `ggml_swiglu_clamp`,
+# the gate at most the limit before the SiLU and the up product within plus
+# or minus it). An output gate (`attn_gate`) is the generic one (att_gate.ail).
+# A token runs alone (`ric_step`), or a pass of tokens together (`ric_steps`).
+
+pub struct Ricursive
+    ## Each layer's sigmoid of `attn_vres_lambda`; empty where the file has
+    ## none.
+    mix List[float]
+    ## Each layer's SwiGLU limit, 0 for none.
+    clamp List[float]
+
+## Whether `m` is Ricursive.
+fn is_ric(m Model) bool
+    m.ric != none
+
+## Feeds token `tok` at position `c.pos` through Ricursive and returns the
+## last hidden state (before the final norm).
+fn ric_step(m Model, rc Ricursive, mut c Cache, tok int) List[float]
+    pos := c.pos
+    cs := [(pos.to_float() * f).cos() for f in m.inv_freq]
+    sn := [(pos.to_float() * f).sin() for f in m.inv_freq]
+    x0 := embed_at(m, tok, pos)
+    mut x := x0
+    for li in 0..m.layers.len()
+        x = ric_layer(m, rc, li, x, x0, mut c.kv[li], pos, cs, sn)
+    c.pos += 1
+    x
+
+## Layer `li` of Ricursive on `x`, the token's scaled embedding `x0`.
+fn ric_layer(
+    m Model,
+    rc Ricursive,
+    li int,
+    x List[float],
+    x0 List[float],
+    mut kv List[ref KvBlock],
+    pos int,
+    cs List[float],
+    sn List[float],
+) List[float]
+    cfg := m.cfg
+    l := m.layers[li]
+    h := pre_norm(m, x, l.ln1, l.ln1b)
+    mut v := List[float]()
+    if rc.mix.is_empty()
+        v = matvec(m.d, l.v, m.bf, h)
+    else
+        s := rc.mix[li]
+        v = matvec(m.d, l.v, m.bf, [x0[i] + (h[i] - x0[i]) * s for i in 0..h.len()])
+    mut qk := matvecs_s(m.scr, m.d, [l.q, l.k], m.bf, h)
+    mut k := qk.pop() else []
+    mut q := qk.pop() else []
+    lc, ls := layer_rot(m, l, pos, cs, sn)
+    qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, lc, ls)
+    qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, lc, ls)
+    kv_add1(mut kv, k, v, m)
+    mut att := attention_ao(q, kv, pos + 1, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, pos + 1))
+    att_gated_in(m, l, h, mut att)
+    mut o := matvec(m.d, l.o, m.bf, att)
+    post_norm_in(m, mut o, l.post1)
+    x2 := [x[i] + o[i] for i in 0..cfg.dim]
+    h2 := pre_norm(m, x2, l.ln2, l.ln2b)
+    lim := rc.clamp[li]
+    mut dn := List[float]()
+    if lim > 0.0
+        gu := matvecs_s(m.scr, m.d, [l.gate, l.up], m.bf, h2)
+        a := [ric_swiglu(gu[0][i], gu[1][i], lim) for i in 0..gu[0].len()]
+        dn = matvec(m.d, l.down, m.bf, a)
+    else
+        dn = mlp_one(m, l, h2, x)
+    post_norm_in(m, mut dn, l.post2)
+    [x2[i] + dn[i] for i in 0..cfg.dim]
+
+## llama.cpp's `ggml_swiglu_clamp` of gate `g` and up `u` at limit `lim`.
+fn ric_swiglu(g float, u float, lim float) float
+    gc := if g > lim then lim else g
+    uc := if u > lim then lim elif u < -lim then -lim else u
+    gc / (1.0 + (-gc).exp()) * uc
+
+## Ricursive's per-layer value mixes and SwiGLU limits.
+fn gload_ric(d bytes, g Gguf, n_layers int) Ricursive ! Fail
+    mut mix := List[float]()
+    mut cl := List[float]()
+    # The value mix is a switch of the whole model: in every layer or none.
+    vres := g.tensors.contains("blk.0.attn_vres_lambda.weight")
+    for i in 0..n_layers
+        name := "blk.{i}.attn_vres_lambda.weight"
+        if g.tensors.contains(name) != vres
+            return Fail(msg: "{name}: in some layers and not others")
+        if vres
+            lv := gvec(d, g, name)?
+            if lv.len() != 1
+                return Fail(msg: "{name}: {lv.len()} numbers, expected 1")
+            mix.push(sigmoid(lv[0]))
+        lim := meta_layer_float(d, g, "ricursive.swiglu_clamp", i)?
+        if lim < 0.0
+            return Fail(msg: "ricursive.swiglu_clamp: layer {i} has {lim}, expected 0 or more")
+        cl.push(lim)
+    Ricursive(mix: mix, clamp: cl)
+
+## Feeds `toks` at `c.pos..` through Ricursive together and returns each
+## token's last hidden state: the numbers `ric_step` gives for each in turn,
+## each product run once for all the tokens (`matvecs_k`, `mlp_tokens`).
+fn ric_steps(m Model, rc Ricursive, mut c Cache, toks List[int]) List[List[float]]
+    cfg := m.cfg
+    nt := toks.len()
+    p0 := c.pos
+    cs := [[((p0 + t).to_float() * f).cos() for f in m.inv_freq] for t in 0..nt]
+    sn := [[((p0 + t).to_float() * f).sin() for f in m.inv_freq] for t in 0..nt]
+    x0s := [embed_at(m, toks[t], p0 + t) for t in 0..nt]
+    mut xs := x0s
+    mut no := List[int]()
+    for li in 0..m.layers.len()
+        l := m.layers[li]
+        hs := [pre_norm(m, xs[ti], l.ln1, l.ln1b) par for ti in 0..xs.len()]
+        vins := if rc.mix.is_empty() then hs else [
+            ric_mix(x0s[t], hs[t], rc.mix[li]) par
+            for t in 0..nt
+        ]
+        vs := matvecs_k(m.d, [l.v], m.bf, vins)[0]
+        qk := matvecs_k(m.d, [l.q, l.k], m.bf, hs)
+        qks := [glim_qk(m, l, qk[0][t], qk[1][t], p0 + t, cs[t], sn[t]) par for t in 0..nt]
+        for t in 0..nt
+            kv_add1(mut c.kv[li], qks[t].1, vs[t], m)
+        atts := [
+            attention_ao(
+                qks[t].0,
+                c.kv[li],
+                p0 + t + 1,
+                cfg.n_heads,
+                cfg.n_kv,
+                cfg.hd,
+                att_opt(cfg, l, p0 + t + 1),
+            )
+            for t in 0..nt
+        ]
+        mut os := matvecs_k(m.d, [l.o], m.bf, att_gated_k(m, l, hs, atts))[0]
+        for t in 0..nt
+            post_norm_in(m, mut os[t], l.post1)
+        x2s := [glim_add(xs[t], os[t], cfg.dim) par for t in 0..nt]
+        h2s := [pre_norm(m, x2s[ti], l.ln2, l.ln2b) par for ti in 0..x2s.len()]
+        lim := rc.clamp[li]
+        mut dns := List[List[float]]()
+        if lim > 0.0
+            gu := matvecs_k(m.d, [l.gate, l.up], m.bf, h2s)
+            acts := [
+                [ric_swiglu(gu[0][t][i], gu[1][t][i], lim) for i in 0..gu[0][t].len()] par
+                for t in 0..nt
+            ]
+            dns = matvecs_k(m.d, [l.down], m.bf, acts)[0]
+        else
+            dns = mlp_tokens(m, l, h2s, xs, mut no)
+        for t in 0..nt
+            post_norm_in(m, mut dns[t], l.post2)
+        xs = [glim_add(x2s[t], dns[t], cfg.dim) par for t in 0..nt]
+    c.pos += nt
+    xs
+
+## The value input of a token: its embedding `x0` plus `s` times the
+## difference of the normed input `h` from it.
+fn ric_mix(x0 List[float], h List[float], s float) List[float]
+    [x0[i] + (h[i] - x0[i]) * s for i in 0..h.len()]

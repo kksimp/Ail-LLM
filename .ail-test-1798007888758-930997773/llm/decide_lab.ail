@@ -1,0 +1,468 @@
+# Decision models whose answer is one token: text models trained to reply to a
+# question with the label of an option, as llama.cpp's server runs them at
+# `/v1/systemone` (tools/server/server-decision.cpp). The GGUF keeps the
+# backbone's own architecture and names the kind in `{arch}.decision.type`.
+#
+# Each question gets a prompt of its own from the file's `systemone` template
+# and a pass from an empty cache; an option's score is the logit of its label
+# after the prompt. What differs between the kinds is the labels, the order of
+# a `noul`'s options and how the request is written into the template:
+#
+# - `openjev`: letters A to Z, a to z.
+# - `granite-switch`, `nimble`, `pplx-decider`, `vllm-d3`: A to Z and AA to ZZ
+#   where the code is one token. Nimble's prompt lists every question.
+# - `lev`: the same codes, objects with sorted keys; a choice is asked twice,
+#   its options in both orders, and averaged; a `noul` is a rating of 0 to 8.
+# - `h2o-lightning`: the labels of `decision.labels`; values written as
+#   Python's `json.dumps` does, special tokens in them quoted.
+# - `lfm2-d1`: yes and no in three spellings, digits, or option codes.
+# - `kev`: no label. `cls.output` of the hidden state at each option's end
+#   token gives a key, that of the last token a query; the score is their
+#   scaled product.
+
+LAB_TYPES := [
+    "openjev",
+    "granite-switch",
+    "lev",
+    "nimble",
+    "pplx-decider",
+    "vllm-d3",
+    "h2o-lightning",
+    "lfm2-d1",
+    "kev",
+]
+
+## The most tokens of an H2O Lightning state; a longer one keeps its first and
+## last halves of this.
+H2O_STATE_MAX := 32000
+
+## The ratings of a Lev `noul`.
+LEV_RATINGS := 9
+
+## The parts of a label decision model that are not its backbone's.
+struct DLab
+    kind str
+    ## A token an option, and the code each is written as in the prompt (empty
+    ## for OpenJev, whose template has them).
+    labels List[int] = []
+    texts List[str] = []
+    ## Special tokens' texts, longest first, and their first characters
+    ## (H2O Lightning quotes them in the request).
+    quoted List[List[str]] = []
+    first List[str] = []
+    ## Kev: the token that ends an option, and `cls.output`.
+    marker int = -1
+    head QLin? = none
+
+## `{arch}.decision.type` of a file this file's code answers with, else "".
+fn lab_type(g Gguf, arch str) str
+    t := g.meta.get("{arch}.decision.type") else return ""
+    if LAB_TYPES.contains(t.s) then t.s else ""
+
+## The token of `s` where it is just one, else -1.
+fn one_token(tk Tokenizer, s str) int
+    ids := encode(tk, s)
+    if ids.len() == 1 then ids[0] else -1
+
+## AA to ZZ of the letters `ls`.
+fn two_letters(ls List[str]) List[str]
+    ls.map(|a| ls.map(|b| "{a}{b}")).flatten()
+
+fn load_lab(d bytes, g Gguf, arch str, kind str, tk Tokenizer) DLab ! Fail
+    upper := "ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().map(|c| "{c}")
+    mut out := DLab(kind: kind)
+    if kind == "openjev"
+        for c in upper.concat(upper.map(|c| c.to_lower()))
+            t := one_token(tk, c)
+            if t < 0
+                return Fail(msg: "decision label '{c}' is not a single token")
+            out.labels.push(t)
+    elif kind == "kev"
+        out.marker = one_token(tk, "<|box_end|>")
+        if out.marker < 0
+            return Fail(msg: "decision model has no <|box_end|> token")
+        out.head = glin(d, g, "cls.output")?
+    elif kind == "h2o-lightning"
+        ls := g.meta.get("{arch}.decision.labels") else return Fail(msg: "decision model has no labels")
+        for s in gguf_strings(d, ls)?
+            t := one_token(tk, s)
+            if t < 0 or out.labels.contains(t)
+                return Fail(msg: "decision label \"{s}\" is not a single distinct token")
+            out.labels.push(t)
+            out.texts.push(s)
+        for s in tk.specials.map(|p| p.0).filter(|s| s != "").sorted(by: |s| -s.len())
+            cs := s.chars().map(|c| "{c}")
+            out.quoted.push(cs)
+            if not out.first.contains(cs[0])
+                out.first.push(cs[0])
+    elif kind != "lfm2-d1"
+        for s in upper.concat(two_letters(upper))
+            t := one_token(tk, s)
+            if t >= 0 and out.labels.len() < 255
+                out.labels.push(t)
+                out.texts.push(s)
+    out
+
+## `j` with every object's keys sorted.
+fn sorted_keys(j Json) Json
+    match j
+        Arr(xs) => Json.Arr([sorted_keys(x) for x in xs])
+        Obj(ms) => Json.Obj([
+            JsonMember(key: x.key, value: sorted_keys(x.value))
+            for x in ms.sorted(by: |x| x.key)
+        ])
+        _ => j
+
+## Kev's text of a JSON value (`kev/api.py`'s `render`): an object's keys as
+## labels, a list's items behind dashes, two spaces a level.
+fn kev_render(j Json, indent int) str
+    pad := "  ".repeat(indent)
+    match j
+        Null => ""
+        Str(s) => s
+        Bool(b) => if b then "True" else "False"
+        Arr(xs) => ["{pad}- {kev_render(x, indent + 1).trim_start()}" for x in xs].join("\n")
+        Obj(ms) => [
+            if x.value.as_obj() != none
+                or x.value.as_arr() != none then "{pad}{x.key}:\n{kev_render(x.value, indent + 1)}" else "{pad}{x.key}: {kev_render(x.value, 0)}"
+            for x in ms
+        ].join("\n")
+        Num(_) => jn_json(jn_from_json(j), -1, 0)
+
+## `s` with each `<|name|>` written `<¦name¦>`, so no text of the request is
+## read as a special token.
+fn break_specials(s str) str
+    parts := s.split("<|")
+    mut out := parts[0]
+    for i in 1..parts.len()
+        p := parts[i]
+        n := p.find("|>") else 0
+        name := p.split("|>")[0]
+        if n > 0 and name
+            .chars()
+            .all(|c| c == '_' or c.code() < 128 and (c.is_alpha() or c.is_digit()))
+            out = "{out}<¦{name}¦>{p.split("|>")[1..].join("|>")}"
+        else
+            out = "{out}<|{p}"
+    out
+
+fn kev_text(j Json) str
+    break_specials(kev_render(j, 0))
+
+## Whether Python's `str.isspace` holds for `c`.
+fn py_space(c char) bool
+    c.is_space() or c.code() >= 28 and c.code() <= 31
+
+fn py_lstrip(s str) str
+    cs := s.chars()
+    mut a := 0
+    while a < cs.len() and py_space(cs[a])
+        a += 1
+    if a == 0 then s else cs[a..].map(|c| "{c}").join("")
+
+fn py_rstrip(s str) str
+    cs := s.chars()
+    mut n := cs.len()
+    while n > 0 and py_space(cs[n - 1])
+        n -= 1
+    if n == cs.len() then s else cs[0..n].map(|c| "{c}").join("")
+
+## A JSON text with its characters past ASCII as `\u` escapes (`json.dumps`'s
+## `ensure_ascii`).
+fn ascii_json(s str) str
+    mut out := List[str]()
+    for c in s.chars()
+        n := c.code()
+        if n < 127
+            out.push("{c}")
+        elif n < 65536
+            out.push("\\u{n.to_hex().pad_left(4, '0')}")
+        else
+            hi := 55296 + (n - 65536) / 1024
+            lo := 56320 + (n - 65536) % 1024
+            out.push("\\u{hi.to_hex()}\\u{lo.to_hex()}")
+    out.join("")
+
+## `s` with the special tokens written in it quoted by JSON escapes.
+fn h2o_quote(h DLab, s str) str
+    cs := s.chars().map(|c| "{c}")
+    mut out := List[str]()
+    mut i := 0
+    while i < cs.len()
+        mut n := 0
+        if h.first.contains(cs[i])
+            for q in h.quoted
+                if i + q.len() <= cs.len() and cs[i..i + q.len()] == q
+                    out.push(q.join("").replace("<", "\\u003c").replace(">", "\\u003e"))
+                    n = q.len()
+                    break
+        if n == 0
+            out.push(cs[i])
+            n = 1
+        i += n
+    out.join("")
+
+## H2O Lightning's text of the request's state: compact JSON where it is not a
+## text, cut to `H2O_STATE_MAX` tokens, quoted.
+fn h2o_state(h DLab, tk Tokenizer, state Json) str
+    s := state.as_str() else jn_json_sep(jn_from_json(state), -1, 0, ",", ":", false)
+    if s.to_bytes().len() <= H2O_STATE_MAX
+        return h2o_quote(h, s)
+    ids := encode(tk, s)
+    if ids.len() <= H2O_STATE_MAX
+        return h2o_quote(h, s)
+    half := H2O_STATE_MAX / 2
+    h2o_quote(h, "{decode(tk, ids[0..half])}\n...\n{decode(tk, ids[ids.len() - half..])}")
+
+## The options of `q` as the template reads them, `rev` in reverse order.
+fn lab_options(h DLab, q DQuestion, texts List[str], rev bool) JV
+    n := q.keys.len()
+    mut opts := List[JV]()
+    for i in 0..n
+        k := if rev then n - 1 - i else i
+        mut key := q.keys[k]
+        mut desc := jn_from_json(q.descs[k])
+        if h.kind == "kev"
+            key = kev_text(Json.Str(key))
+            if q.descs[k] != Json.Null
+                desc = JV.Str(kev_text(q.descs[k]))
+        elif h.kind == "h2o-lightning"
+            key = h2o_quote(h, key)
+            if q.descs[k] == Json.Null
+                desc = if q.kind == "score" then JV.Str("null") else JV.Nil
+            else
+                desc = JV.Str(h2o_quote(h, q.descs[k].as_str() else jn_json(desc, -1, 0)))
+            if i + 1 == n
+                desc = h2o_last(q, key, desc)
+        opts.push(JV.Dict(keys: ["description", "key", "label"], vals: [
+            desc,
+            JV.Str(key),
+            if i < texts.len() then JV.Str(texts[i]) else JV.Undef,
+        ]))
+    JV.Arr(opts)
+
+## The last option's description with the white space that ends the user's turn
+## taken off (the reference strips the turn).
+fn h2o_last(q DQuestion, key str, desc JV) JV
+    bare := q.kind == "choice" and jn_none(desc)
+    text := if bare then key else (jn_text(desc) else return desc)
+    s := py_rstrip(text)
+    if s == text
+        return desc
+    JV.Str(if s == "" then " " else s)
+
+fn jn_none(v JV) bool
+    match v
+        Nil => true
+        _ => false
+
+fn jn_text(v JV) str?
+    match v
+        Str(s) => s
+        _ => none
+
+## A question's codes and the tokens that count for each option (LFM2 d1's
+## `d1_labels`): yes and no in three spellings, a level's digit, or a code of
+## one token an option and the same after a space.
+fn d1_labels(tk Tokenizer, q DQuestion)(List[str], List[List[int]]) ! Fail
+    mut texts := List[str]()
+    mut groups := List[List[int]]()
+    if q.kind != "choice"
+        for key in q.keys
+            forms := if q.kind
+                == "score" then [key] else (if key == "true" then ["yes", "Yes", "YES"] else ["no", "No", "NO"])
+            mut gr := List[int]()
+            for s in forms
+                t := one_token(tk, s)
+                if t >= 0 and not gr.contains(t)
+                    gr.push(t)
+            if gr.is_empty()
+                return Fail(msg: "decision label is not a single token: {key}")
+            texts.push(key)
+            groups.push(gr)
+        return (texts, groups)
+    n := q.keys.len()
+    upper := "ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().map(|c| "{c}")
+    two := ["{i}".pad_left(2, '0') for i in 0..100]
+    letters := q.keys.all(|k| k.len() == 1 and upper.contains(k.to_upper()))
+    mut pool := upper.concat(two).concat(upper.map(|c| c.to_lower()))
+    pool.extend(["#{i}" for i in 0..200])
+    pool.extend(two_letters(upper))
+    mut used := List[int]()
+    for i in 0..n
+        code := if letters then q.keys[i] else (if n <= 26 then upper[i] else "{i}".pad_left(2, '0'))
+        mut got := false
+        for s in [code].concat(pool)
+            t := one_token(tk, s)
+            if t < 0 or used.contains(t)
+                continue
+            used.push(t)
+            sp := one_token(tk, " {s}")
+            texts.push(s)
+            groups.push(if sp >= 0 and sp != t then [t, sp] else [t])
+            got = true
+            break
+        if not got
+            return Fail(msg: "no single-token label left for {n} options")
+    (texts, groups)
+
+## The prompt of question `q` of `qs`.
+fn lab_prompt(
+    h DLab,
+    tpl str,
+    state JV,
+    qs List[DQuestion],
+    q DQuestion,
+    texts List[str],
+    rev bool,
+) str ! Fail
+    mut vars := Map[str, JV]()
+    vars["id"] = JV.Str(q.id)
+    vars["type"] = JV.Str(q.kind)
+    vars["state"] = state
+    vars["images"] = JV.Arr([])
+    vars["options"] = lab_options(h, q, texts, rev)
+    vars["instructions"] = if h.kind == "kev"
+        JV.Str(kev_text(q.instructions))
+    elif h.kind == "h2o-lightning"
+        ins := q.instructions.as_str() else ascii_json(jn_json(jn_from_json(q.instructions), 1, 0))
+        JV.Str(h2o_quote(h, py_lstrip(ins)))
+    else
+        jn_from_json(q.instructions)
+    if h.kind == "nimble"
+        vars["questions"] = JV.Arr([
+            JV.Dict(keys: ["id", "instructions", "options", "type"], vals: [
+                JV.Str(x.id),
+                jn_from_json(x.instructions),
+                lab_options(h, x, texts, false),
+                JV.Str(x.kind),
+            ])
+            for x in qs
+        ])
+    render_jinja(tpl, vars)
+
+## Kev's scores of the options of prompt `toks`.
+fn kev_scores(h DLab, m Model, toks List[int], n int) List[float] ! Fail
+    at := [i for i in 0..toks.len() if toks[i] == h.marker]
+    if at.len() != n
+        return Fail(msg: "unexpected layout of the decision prompt")
+    w := h.head else unreachable("kev without its head")
+    mut c := new_cache(m)
+    hs := feed_hidden(m, mut c, toks)
+    half := w.rows / 2
+    qv := matvec(m.d, w, m.bf, final_norm(m, hs[toks.len() - 1]))
+    sc := half.to_float().sqrt()
+    mut out := List[float]()
+    for i in at
+        k := matvec(m.d, w, m.bf, final_norm(m, hs[i]))
+        out.push(vdot(qv[0..half], k[half..2 * half]) / sc)
+    out
+
+## The temperature of a question of kind `h.kind`.
+fn lab_temp(h DLab, g Gguf, arch str, q DQuestion) float
+    if h.kind == "lev"
+        n := q.keys.len()
+        size := if n <= 8 then "small" else (if n <= 26 then "mid" else "large")
+        if v := g.meta.get("{arch}.decision.temperature.{q.kind}.{size}")
+            return v.f
+        if v := g.meta.get("{arch}.decision.temperature.{q.kind}")
+            return v.f
+        return 1.0
+    clef_temp(g, arch, q)
+
+## The logits after the last token of `toks`. A model whose attention is not
+## causal (vLLM D3) reads the whole prompt in one pass.
+fn lab_logits(m Model, toks List[int]) List[float]
+    if m.cfg.noncausal
+        rows := rows_logits(m, diffuse_hidden(m, toks), [toks.len() - 1])
+        return rows[toks.len() - 1]
+    mut c := new_cache(m)
+    prefill(m, mut c, toks)
+
+## Answers every question of a request with label model `h`: the answers and
+## the prompts' tokens.
+fn lab_answers(dc Decider, h DLab, state0 Json, qs0 List[DQuestion])(Json, int) ! Fail
+    show_ids := env.get("AIL_LLM_DECIDE_IDS") != none
+    show_scores := env.get("AIL_LLM_DECIDE_SCORES") != none
+    lev := h.kind == "lev"
+    mut qs := qs0
+    if lev
+        for i in 0..qs.len()
+            qs[i].instructions = sorted_keys(qs[i].instructions)
+            qs[i].descs = qs[i].descs.map(|x| sorted_keys(x))
+    state := if h.kind
+        == "kev" then JV.Str(kev_text(state0)) elif h.kind
+        == "h2o-lightning" then JV.Str(h2o_state(
+            h,
+            dc.tk,
+            state0,
+        )) else jn_from_json(if lev then sorted_keys(state0) else state0)
+    if not h.labels.is_empty()
+        for q in qs
+            if q.keys.len() > h.labels.len()
+                return Fail(msg: "questions.{q.id}: too many options ({q.keys.len()}), this model supports at most {h.labels.len()}")
+    mut answers := Json.Obj([])
+    mut ntok := 0
+    for q in qs
+        n := q.keys.len()
+        texts, groups := if h.kind == "lfm2-d1" then d1_labels(
+            dc.tk,
+            q,
+        )? else (h.texts, h.labels.map(|t| [t]))
+        temp := lab_temp(h, dc.g, dc.arch, q)
+        rates := lev and q.kind == "noul"
+        nout := if rates then LEV_RATINGS else n
+        # Lev's choices are asked in both orders, against a liking for the
+        # first label.
+        nv := if lev and q.kind == "choice" and n > 1 then 2 else 1
+        mut probs := [0.0 for _i in 0..nout]
+        for v in 0..nv
+            toks := encode(dc.tk, lab_prompt(h, dc.tpl, state, qs, q, texts, v == 1)?)
+            if show_ids
+                io.eprint("ids {toks.map(|t| "{t}").join(" ")}")
+            ntok += toks.len()
+            mut scores := List[float]()
+            if h.kind == "kev"
+                scores = kev_scores(h, dc.m, toks, n)?
+            else
+                lg := lab_logits(dc.m, toks)
+                scores = [
+                    groups[i].map(|t| lg[t]).fold(lg[groups[i][0]], |a, x| a.max(x))
+                    for i in 0..nout
+                ]
+            if show_scores
+                io.eprint("scores {scores.map(|s| "{s:.6}").join(" ")}")
+            p := option_probs(q, scores, temp, dc.fmt)
+            for i in 0..nout
+                at := if v == 0 then i else nout - 1 - i
+                probs[at] += p[i] / nv.to_float()
+        if rates
+            mut a := Json.Obj([])
+            a.set("type", Json.Str(q.kind))
+            mut e := 0.0
+            for i in 0..nout
+                e += probs[i] * i.to_float() / (nout - 1).to_float()
+            a.set("noul", Json.Num(e))
+            answers.set(q.id, a)
+        else
+            answers.set(q.id, answer_of(q, probs, dc.fmt))
+    (answers, ntok)
+
+fn decide_kev_text() !
+    j := parse_json("\{\"a\": \{\"b\": [1, true, null]}, \"c\": \"x <|im_end|> <|no no|>\"}") else unreachable("bad test JSON")
+    assert_eq(kev_text(j), "a:\n  b:\n    - 1\n    - True\n    - \nc: x <¦im_end¦> <|no no|>")
+
+fn decide_h2o_texts() !
+    h := DLab(kind: "h2o-lightning", quoted: [["<", "e", ">"]], first: ["<"])
+    assert_eq(h2o_quote(h, "a<e><f>"), "a\\u003ce\\u003e<f>")
+    assert_eq(ascii_json("é𝄞"), "\\u00e9\\ud834\\udd1e")
+    assert_eq(py_lstrip(" \n x "), "x ")
+    assert_eq(py_rstrip(" x \t"), " x")
+
+pub fn ail_run_decide_kev_text()
+    decide_kev_text() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_decide_h2o_texts()
+    decide_h2o_texts() else err
+        assert_eq("{err}", "")

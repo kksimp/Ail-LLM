@@ -1,0 +1,199 @@
+use std.file
+use std.fs
+use std.proc
+
+# A GGUF model split over files (`NAME-00001-of-00003.gguf`, llama.cpp's
+# `llama-gguf-split`) made one file, as `llama-gguf-split --merge` makes it:
+# the first part's metadata without its `split.*` keys, every part's
+# tensors, and the parts' data one after the other. A model is read through
+# one map of one file (`Model.d`), so the parts are joined once, on disk.
+
+## The parts' data is copied in pieces of this many bytes.
+JOIN_STEP := 64 * 1024 * 1024
+
+## A part's name taken apart: what is before `-00001-of-00003.gguf`, its
+## number and the parts there are; none for another name.
+fn split_name(path str)(str, int, int)?
+    if not path.ends_with(".gguf")
+        return none
+    cs := path.chars()
+    # "-00001-of-00003.gguf"
+    n := cs.len() - 20
+    if n < 0 or cs[n..n + 1].join("") != "-" or cs[n + 6..n + 10].join("") != "-of-"
+        return none
+    i := cs[n + 1..n + 6].join("").to_int() else return none
+    of := cs[n + 10..n + 15].join("").to_int() else return none
+    (cs[..n].join(""), i, of)
+
+fn part_no(i int) str
+    s := "{i}"
+    "{"00000".slice(0, (5 - s.len()).max(0))}{s}"
+
+## Why the file at `path` with header `g` can't be loaded alone; "" for a
+## whole model.
+fn split_why(path str, g Gguf) str
+    n := if v := g.meta.get("split.count") then v.i else 0
+    if n < 2
+        return ""
+    first := if p := split_name(path) then "{p.0}-00001-of-{part_no(p.2)}.gguf" else path
+    "{path} is one of a model's {n} parts; make them one file first: `ail-llm join {first} OUT.gguf`"
+
+## What `join_head` takes of one part.
+struct JoinPart
+    ## Its metadata as the file has it, without the `split.*` keys, and how
+    ## many keys that is.
+    meta bytes
+    keys int
+    ## Each tensor's name, shape and type as the file has them, and its
+    ## offset in the part's data.
+    infos List[bytes]
+    offs List[int]
+    ## Where the data starts.
+    base int
+    align int
+
+fn join_part(d bytes) JoinPart ! Fail
+    g := read_gguf(d)?
+    mut r := Rd(d: d, at: 8)
+    nt := r.i64()?
+    nkv := r.i64()?
+    mut meta := List[u8]()
+    mut keys := 0
+    for _k in 0..nkv
+        a := r.at
+        key := r.text()?
+        t := r.u32()?
+        _v := r.value(t)?
+        if not key.starts_with("split.")
+            meta.push_bytes(d[a..r.at])
+            keys += 1
+    mut infos := List[bytes]()
+    mut offs := List[int]()
+    for _t in 0..nt
+        a := r.at
+        r.skip_text()?
+        nd := r.u32()?
+        for _d in 0..nd
+            _n := r.i64()?
+        _ty := r.u32()?
+        infos.push(d[a..r.at])
+        offs.push(r.i64()?)
+    align := if v := g.meta.get("general.alignment") then v.i else 32
+    JoinPart(
+        meta: bytes.from_list(meta),
+        keys: keys,
+        infos: infos,
+        offs: offs,
+        base: (r.at + align - 1) / align * align,
+        align: align,
+    )
+
+## The header of the joined file, up to its data.
+fn join_head(parts List[JoinPart], lens List[int]) bytes ! Fail
+    align := parts[0].align
+    mut nt := 0
+    for p in parts
+        if p.align != align
+            return Fail(msg: "the parts have different alignments ({align} and {p.align})")
+        nt += p.infos.len()
+    mut h := List[u8]()
+    h.push_bytes(b"GGUF")
+    h.push_u32_le(3)
+    h.push_i64_le(nt)
+    h.push_i64_le(parts[0].keys)
+    h.push_bytes(parts[0].meta)
+    mut at := 0
+    for i in 0..parts.len()
+        for j in 0..parts[i].infos.len()
+            h.push_bytes(parts[i].infos[j])
+            h.push_i64_le(at + parts[i].offs[j])
+        at += join_pad(lens[i] - parts[i].base, align)
+    while h.len() % align != 0
+        h.push_u8(0)
+    bytes.from_list(h)
+
+fn join_pad(n int, align int) int
+    (n.max(0) + align - 1) / align * align
+
+## Joins the parts of the model whose first part is `first` into the new
+## file `out`; returns what it wrote, for a person.
+pub fn gguf_join(first str, out str) str ! Fail
+    pre, i, of := split_name(first) else return Fail(msg: "{first}: not the first part of a split model (NAME-00001-of-0000N.gguf)")
+    if i != 1
+        return Fail(msg: "{first} is part {i}: give the first part")
+    if fs.exists(out)
+        return Fail(msg: "{out} exists already")
+    mut ds := List[bytes]()
+    for k in 1..of + 1
+        p := "{pre}-{part_no(k)}-of-{part_no(of)}.gguf"
+        ds.push(fs.map(p) else return Fail(msg: "cannot read {p}, part {k} of {of}"))
+    mut parts := List[JoinPart]()
+    for d in ds
+        parts.push(join_part(d)?)
+    want := if v := read_gguf(ds[0])?.meta.get("split.tensors.count") then v.i else 0
+    mut nt := 0
+    for p in parts
+        nt += p.infos.len()
+    if want > 0 and want != nt
+        return Fail(msg: "{first}: the parts hold {nt} tensors, the model has {want}")
+    head := join_head(parts, [d.len() for d in ds])?
+    tmp := "{out}.{proc.pid()}.tmp"
+    join_write(tmp, head, ds, parts) else err
+        fs.remove(tmp) else return Fail(msg: "cannot write {tmp}: {err}")
+        return Fail(msg: "cannot write {tmp}: {err}")
+    fs.rename(tmp, out) else err
+        return Fail(msg: "cannot write {out}: {err}")
+    "{out}: {of} parts, {nt} tensors"
+
+fn join_write(tmp str, head bytes, ds List[bytes], parts List[JoinPart]) ! fs.IoError
+    mut w := file.create(tmp)?
+    w.write_bytes(head)?
+    for i in 0..ds.len()
+        n := ds[i].len()
+        mut at := parts[i].base
+        while at < n
+            to := (at + JOIN_STEP).min(n)
+            w.write_bytes(ds[i][at..to])?
+            at = to
+        pad := join_pad(n - parts[i].base, parts[i].align) - (n - parts[i].base).max(0)
+        w.write_bytes(bytes.from_list([0.to_u8() for _j in 0..pad]))?
+    w.close()?
+
+fn a_parts_name_is_taken_apart() !
+    a := split_name("/m/x-00002-of-00013.gguf") else ("", 0, 0)
+    assert_eq(a, ("/m/x", 2, 13))
+    assert(split_name("/m/x.gguf") == none)
+    assert(split_name("x-of-3.gguf") == none)
+    assert_eq(part_no(13), "00013")
+
+fn joined_parts_read_as_one_file() !
+    d := test_gguf()
+    p := join_part(d) else err
+        unreachable(err.msg)
+    # The same part again as the second, its tensors `w` and `n` named `x` and
+    # `o`: they come after the first part's data.
+    mut q := p
+    q.infos = [b[0..8].concat(bytes.from_list([(b.u8(8) + 1).to_u8()])).concat(b[9..]) for b in p.infos]
+    h := join_head([p, q], [d.len(), d.len()]) else err
+        unreachable(err.msg)
+    body := d[p.base..]
+    n := join_pad(body.len(), p.align)
+    mut x := List[u8]()
+    x.push_bytes(h)
+    x.push_bytes(body)
+    while x.len() < h.len() + n
+        x.push_u8(0)
+    x.push_bytes(body)
+    j := join_part(bytes.from_list(x)) else err
+        unreachable(err.msg)
+    assert_eq(j.keys, p.keys)
+    assert_eq(j.base, h.len())
+    assert_eq(j.offs, p.offs.concat([o + n for o in p.offs]))
+
+pub fn ail_run_a_parts_name_is_taken_apart()
+    a_parts_name_is_taken_apart() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_joined_parts_read_as_one_file()
+    joined_parts_read_as_one_file() else err
+        assert_eq("{err}", "")
