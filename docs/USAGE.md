@@ -1390,10 +1390,9 @@ value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into 
 and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
 the TQ weight `d * (q - 1)` exactly and the experts run on the Q2_K kernels, a pass's tokens
 together. That costs 84 bytes a 256 weights (TQ2_0 is 66, TQ1_0 54), so it happens only while
-the widened file stays within `AIL_LLM_WIDEN_MAX` MiB (4096 by default, the load's peak about
-twice that); past it the experts stay dequantized rows, about a hundred times slower. Maple's
-preview file needs `AIL_LLM_WIDEN_MAX=8000`, which fits a 32 GB machine, or the widening cache
-below. The TQ2_0 rows above are the OLMoE file requantized to TQ2_0, widened (`tools/check.py` all
+the widened file stays within `AIL_LLM_WIDEN_MAX` MiB (by default half of the machine's memory, at most 8192);
+past it the experts stay dequantized rows, about a hundred times slower. Maple's preview file
+needs about 8000, which a machine of 16 GB or more allows by default, or the widening cache below. The TQ2_0 rows above are the OLMoE file requantized to TQ2_0, widened (`tools/check.py` all
 match, in place too).
 
 Widening and the load-time copies (Q4_1/Q5_1 as Q4_0/Q5_0, the I-quant Q8_0 copies) go through a
@@ -1403,6 +1402,11 @@ read are let go, so a load never holds much more than the widened weights. A 1.5
 box (400-token prompt, 64 tokens): IQ3_S peaks at 1.5 GB instead of 4.2, IQ1_M 1.5 instead of
 3.7, Q5_0 1.8 instead of 5.6, TQ2_0 1.1 instead of 2.6, Q4_1 1.2 instead of 3.0, and the output
 is the same. Where a mapped file cannot be removed (Windows) the next load removes it.
+So a load may write up to `AIL_LLM_WIDEN_MAX` MiB to that directory for a mixture's experts, and more
+for a larger file whose matrices widen: `TMPDIR` (`TEMP` on Windows) moves it to another disk, and
+`AIL_LLM_WIDEN=0` turns off the widening of IQ3_S, IQ4_NL and Q5_0. The file is written only when it
+leaves 1 GiB of that disk free. Otherwise the load goes on in memory, with experts widened only up
+to 4 GiB.
 `AIL_LLM_WIDEN_MEM=1` widens and copies in memory instead (a peak of about twice the widened
 file). IQ1_M runs in place under `--act 8` (0.5 GB; its kernel decodes as fast as the widened
 Q6_K). IQ3_S still widens there on fewer than 8 threads, since its prompts run about twice as fast
@@ -2528,16 +2532,20 @@ feed-forward), a final norm, and a mask per band that multiplies the input spect
 The audio is processed as the engine does (`neural_dereverb`): each channel padded by 4.35 s
 (reflect), cut into 8.7 s pieces every 4.35 s, the pieces cross-faded over 0.87 s and
 averaged. The input must be 44.1 kHz (the model's rate); the output is a 32-bit float WAV.
-`AIL_DR_PROF=1` times each stage of a piece. Attention runs in single precision throughout
-(`attend_f32`, keys and values read in place): each sequence's rotary queries, keys and values
-are gathered once for its 8 heads.
+A silent piece is copied, and a second channel equal to the first takes the first's result.
+`AIL_DR_PROF=1` times each stage of a piece. A task takes a band's 751 frames (or 8 frames'
+63 bands) through a whole block, so its features stay in one core's cache: products over the
+weights as singles in panels of 16 rows (`mm32_panels`), attention over the whole sequence
+(`attend_full_f32`).
 
 Against onnxruntime on the same spectrum a piece's network output is at 113 dB SNR. End to
 end against the engine (onnxruntime, NumPy STFT) on a 14.8 s reverberant voice, 29 dB SNR,
 max error 0.0033: onnxruntime itself moves by 26 dB when its input STFT changes by one
-rounding, so this is the model's sensitivity, not a mismatch. Speed on 4 x86-64 cores
-(AVX-512): 10.4 s a piece; onnxruntime 5.5-5.9 s. The gap is in the dense products (about
-half the time) and the attention kernel at 16 numbers a head.
+rounding, so this is the model's sensitivity, not a mismatch.
+Speed on 4 x86-64 cores (AVX-512, a shared cloud machine, 2026-12-22), a 6 s voice of
+4 pieces, whole runs, four pairs one after the other: 17.3-19.5 s and 0.6 GB, against
+21.8-30.7 s and 2.2 GB for the engine on onnxruntime. Most of what is left is the dense
+product kernel, which works in 256-bit registers.
 
 
 ## Voice conversion (`seedvc`)
