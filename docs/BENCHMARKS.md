@@ -31,14 +31,14 @@ GPU, reading the prompt:
 
 | model | file | ail-llm | other engine |
 |---|---|---|---|
-| 1.5B | MLX 4-bit | 409 to 489 | **mlx-lm 621** |
+| 1.5B | MLX 4-bit | **737 to 738** | mlx-lm 679 to 695 |
 | 1.5B | Q4_K_M GGUF | 316 to 460 | **llama.cpp 701** |
 | 7B | MLX 4-bit | 77 to 82 | **mlx-lm 88 to 90** |
 | 7B | Q4_K_M GGUF | 82 to 85 | llama.cpp 52 to 117 |
 
 ail-llm generates faster on three of the four files and level with llama.cpp on the 7B
-GGUF file. The other engines read prompts faster on the 1.5B files and the 7B MLX file; on
-the 7B GGUF file the two ranges overlap.
+GGUF file. It reads prompts faster than mlx-lm on the 1.5B MLX file; the other engines are ahead on the 1.5B GGUF file
+and the 7B MLX file, and on the 7B GGUF file the two ranges overlap.
 
 ## 1.5B model
 
@@ -49,10 +49,12 @@ Qwen2.5-Coder-1.5B-Instruct. ail-llm's GPU rows use `--gpu-token stdh`.
 | GPU | ail-llm | mlx-lm |
 |---|---|---|
 | decode | **96.0 to 96.8** | 83.0 |
-| prompt, 74 tokens | 409 to 413 | **621** (161 tokens) |
-| prompt, 696 tokens | 488 to 489 | not measured |
+| prompt, about 800 tokens | **737 to 738** | 679 to 695 |
+| prompt, about 4,000 tokens | **691 to 693** | 660 to 664 |
+| decode after about 4,000 tokens | 68.3 | 68.5 to 68.6 |
 | peak resident memory | 1.9 GB | **1.2 GB** |
 
+The rows with longer prompts are from 2026-12-10 (two runs each, mlx-lm 0.32.2), the others from early December.
 ail-llm loads this file in 1.5 s, and its peak footprint (the memory the process owns) is
 1,154 to 1,163 MB.
 
@@ -65,15 +67,13 @@ ail-llm loads this file in 1.5 s, and its peak footprint (the memory the process
 | prompt, 696 tokens | 442 to 460 | not measured |
 | peak resident memory | **1.04 GB** | 2.1 GB |
 
-| CPU only | ail-llm, exact | ail-llm, `--act 8` | ail-llm, `--act 8 --q6 fast` | llama.cpp |
-|---|---|---|---|---|
-| decode | 26.3 to 28.2 | 43.0 to 44.0 | 44.8 to 48.0 | **48.2 to 48.6** |
-| prompt, 74 tokens | 43.0 to 44.5 | 97.9 | **101.8 to 106.8** | 75.0 to 80.9 (53 tokens) |
+| CPU only | ail-llm, `--act 8` | llama.cpp |
+|---|---|---|
+| prompt, 425 tokens | **216 to 220** | 87 to 96 |
+| decode, 128 tokens | 47.9 to 51.5 | 47.4 to 49.4 |
 
-The CPU rows ran in one session on 2026-12-04 (ail-llm 9f60205, AIL 39acac4c), with 4
-threads for both engines and a warm-up run first. `--q6 fast` gives its own tokens (one input scale
-per 256 for the Q6_K matrices); the other two ail-llm modes give the same tokens as each
-other on this prompt.
+The CPU rows are from 2026-12-23, three rounds in turn with 4 threads each. The two are level at decode: the
+difference is within the spread between rounds.
 
 ### 1.5B, ail-llm's CPU modes
 
@@ -85,6 +85,8 @@ No other engine in this table: these are ail-llm's two CPU modes on both files.
 | MLX 4-bit | `--act 8` | 51.6 to 51.9 | 152.6 | 129.5 to 133.2 |
 | Q4_K_M GGUF | exact | 26.3 to 28.2 | 43.0 to 44.5 | 36.8 to 38.7 |
 | Q4_K_M GGUF | `--act 8` | 43.0 to 44.0 | 97.9 | 87.8 to 94.9 |
+
+Measured in early December; the Q4_K_M file with `--act 8` is about twice as fast at prompts since (the table above).
 
 On the CPU ail-llm reads the weights in place from the mapped file, so the memory it owns
 stays under 100 MB on this model.
@@ -164,8 +166,8 @@ settings of the other engine.
 | the same, loading left out | **13.9 to 14.2** | mlx-whisper 23.5 to 24.1 |
 | align words, 180 s of speech (`fa-serve`) | **2.9 to 3.1** | PyTorch on the CPU 4.9 |
 | align words, 139 s of singing | **2.2** | PyTorch on the CPU 4.1 |
-| voice conversion, 10 s clip, 30 steps (`seedvc`) | **23.7 to 24.1** | PyTorch on the GPU, loading left out 70.7 to 75.2 |
-| voice converter's vocoder, 10 s in pieces | **5.3** | PyTorch on the GPU 10.0 |
+| voice conversion, 10 s clip, 30 steps (`seedvc`) | **20.7 to 21.1** | PyTorch on the GPU, loading left out 70.7 to 75.2 |
+| voice converter's vocoder, 10 s in pieces | **2.5 to 2.6** | PyTorch on the GPU 10.0 |
 
 Peak memory of the same runs:
 
@@ -174,7 +176,7 @@ Peak memory of the same runs:
 | final song of 180 s (memory footprint) | **1.65 GB** | acestep.cpp 1.73 GB |
 | final song of 30 s (resident memory) | **1.6 GB** | acestep.cpp 2.9 to 3.0 GB |
 | song plan, 0.6B planner (memory footprint) | **0.85 GB** | acestep.cpp 1.8 GB |
-| split into stems | **1.9 GB** | demucs-mlx 5.3 GB |
+| split into stems (memory footprint) | **1.5 GB** | demucs-mlx 5.3 GB |
 | transcribe the song (memory footprint) | **0.62 GB** | mlx-whisper 3.1 to 3.2 GB |
 | align 180 s of speech | **0.67 GB** | PyTorch 1.36 GB |
 | voice conversion (memory footprint) | **1.3 GB** | PyTorch 6.1 GB |
@@ -187,7 +189,7 @@ sound; the music model itself is 7 to 8% faster. The outputs are the other engin
 words and word times from the aligner (one word with a score of 0.0 aside), and the transcripts
 and stems of ail-llm's own CPU path (stems within one 16-bit step).
 
-A 180 s vocal in 19 pieces takes 401 to 415 s to convert, 1.65 GB. Part of that speed comes from not converting the silence each piece is padded with, and PyTorch has not been timed on it yet. A 10 s conversion on ail-llm's CPU path takes 157 to 165 s. PyTorch's 6 GB may have swapped on this 8 GB Mac, so on one
+A 180 s vocal in 19 pieces takes 345 s to convert, 1.64 GB. The voice converter's times are from 2026-12-23, PyTorch's from the day before; the vocoder's 0.88 GB is from before its last speedup. Part of that speed comes from not converting the silence each piece is padded with, and PyTorch has not been timed on it yet. A 10 s conversion on ail-llm's CPU path takes 157 to 165 s. PyTorch's 6 GB may have swapped on this 8 GB Mac, so on one
 with more memory the gap may be smaller. Our result is as close to PyTorch's as a second PyTorch run with other noise is.
 
 **Lyric assistant.** Qwen3.5 4B, MLX 4-bit, `--gpu-token q35`, medians of 3, ail-llm and mlx-lm in turn:
@@ -209,16 +211,15 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
 
 ## Where it is behind
 
-- **Prompts on the GPU.** ail-llm reads a 1.5B prompt at 409 to 489 tok/s on the MLX file
-  and 316 to 460 on the GGUF file, where mlx-lm reads 621 and llama.cpp 701. Short prompts
+- **GGUF prompts on the GPU.** ail-llm reads a 1.5B prompt at 316 to 460 tok/s on the Q4_K_M file, where llama.cpp
+  reads 701: these formats don't use the faster product of the MLX files yet. Short prompts
   are slowest, since a short checked pass still costs about 33 ms
   ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
 - **Starting a 7B model.** 26 to 28 s on the GGUF file and 42 to 47 s to load the aligned MLX file,
   against 5 to 17 s for the other engines. The MLX file's stacked matrices are still copied to the
   device ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
-- **CPU decode on GGUF files.** The exact mode runs at 55 to 58% of llama.cpp's speed,
-  `--act 8` at about 90%, and `--act 8 --q6 fast` 1 to 7% behind. Both 8-bit modes read the prompt faster than
-  llama.cpp; the exact mode reads it slower.
+- **The exact CPU mode on GGUF files.** At 55 to 58% of llama.cpp's decode speed in early December, and slower at
+  prompts; not timed again since. `--act 8` is level at decode and more than twice as fast at prompts.
 - **Memory on the MLX file on the GPU.** More resident memory than mlx-lm: an MLX matrix
   is stored in several parts, which ail-llm copies once into one device buffer.
 - **Speech recognition on an NVIDIA card.** Once loaded, a 90 s song takes 3.8 to 4.1 s on an RTX 3070, where
