@@ -1780,7 +1780,9 @@ single precision in the GPU's order, so the numbers are not the CPU encoder's bi
 GPU fails runs on the CPU, with a line on standard error. `AIL_LLM_WHISPER_GPU_CHECK=1` also
 runs the CPU encoder on every window and prints how far apart they are. The attention
 reads its keys and values in half precision (a flash attention) on Metal and wherever the
-half-precision products run; `AIL_LLM_WHISPER_GPU_ATT=f32` takes the single-precision one. `AIL_LLM_WHISPER_PROF=1` prints the time the weights took. On an M2 a
+half-precision products run; `AIL_LLM_WHISPER_GPU_ATT=f32` takes the single-precision one. On an
+NVIDIA card it runs on the tensor cores ([src/media/whisper_gpu_attn.ail](../src/media/whisper_gpu_attn.ail)): 1.5 ms
+a layer on an RTX 3070 instead of 2.3 (CUDA) and 5.1 (Vulkan); `AIL_LLM_WHISPER_GPU_ATT=flash` leaves them out. `AIL_LLM_WHISPER_PROF=1` prints the time the weights took. On an M2 a
 window encodes in 2.0-2.1 s (10-14 s on the CPU), and a 10.4 s clip with word times takes 2.8 s
 in all, 8.3 s with mlx-whisper (both with the decoder still on the CPU).
 
