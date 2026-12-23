@@ -475,7 +475,15 @@ the file (NVFP4 by 1.46 times, MXFP8 by 1.94). The vision tower and the draft he
 Checked against mlx-vlm 0.8.6 on tiny random models only, and the published files' layouts against
 the original checkpoint's numbers.
 
-MLX weights of 2, 3, 5 and 6 bits, in any model type and mixed freely in a file, are widened as the
+NemoChonk's files (`mistral_large5`) as oMLX's quantizer writes them run as llama.cpp's graph does
+(`src/llm/mlx_nemo.ail`, `src/llm/nemo.ail`): a trunk of 4 or 8 bits and experts in MXFP4, whose
+values are kept, or in 4 or 8 bits. They too are written once more as the model loads, in about the
+file's size, and `AIL_LLM_WIDEN_CACHE` keeps that copy. The vision tower and the predictor (`mtp.*`)
+are not read. Experts of 3 bits and other quantizers' tensor names are refused by name. Checked
+against the GGUF path on tiny random models, and the published 4-bit file's layout against the
+original release's numbers; no published file has been run.
+
+MLX weights of 2, 3, 5 and 6 bits, in any model type but those two and mixed freely in a file, are widened as the
 model loads (`src/llm/mlx_wide.ail`): 2 and 3 bits to 4, 5 and 6 to 8, every value kept. The widened
 file takes the disk and the memory of a 4- or 8-bit one. It is a temporary file, or one kept for later loads
 in the directory `AIL_LLM_WIDEN_CACHE` names, or in memory with `AIL_LLM_WIDEN_MEM=1` or where the
@@ -2704,6 +2712,8 @@ by role. A segment that fails on the device runs on the CPU.
   step before's products), `ftr1` (attention's rows a SIMD group: 8, not 16), `fbk16`, `fbk64`
   (its positions a block, not 32; `fbk64` is too big for an M2). On an M2 (four rounds, 180 s) `pf ftr1`,
   the default until 2026-12-22, takes a median of 10.7 s, the default now 9.8 s, `fbk16 ftr1` 9.7 s.
+- The activations share as few device buffers as their lifetimes allow: 265 MB a segment in place of
+  658 MB, the same output bytes (on an M2 the peak memory footprint falls from 1.93 to 1.53 GB).
 - `DM_PROF=1` prints the load's parts, each segment's times (input, device, wait, output) and the
   stems' writing, `DM_PROF=kernels` also the device time of one segment by kernel, each job run alone.
 - `tools/media/demucs_gpu_sim.sh` runs the two Metal kernels as C++ against a
@@ -3458,7 +3468,11 @@ src/llm/rnano.ail      Raon-1 nano: per-layer inputs and its folded files (`raon
 src/llm/relay.ail      Matilda Quokka: Qwen 3.5's layers with an affine map between two of them (`quokka`)
 src/llm/mallard.ail    Obit Mallard: Qwen 3.5 with attention from compressed latents and an indexer (`mallard`)
 src/llm/olala.ail      Olala: Mamba-3 and tensor-product attention over states of one length (`olala`)
+src/llm/ds41_config.ail DeepSeek V4.1 files with the keys of config.json and Engram's tables in 8-bit floats
+src/llm/ergo_logits.ail Ergo files that keep the logits of their residual scales: the header renamed, the scales made from them
+src/llm/mistral5.ail   NemoChonk files under the name `mistral5`: the header renamed to `nemochonk`, merges from the token order
 src/llm/ernie5.ail     ERNIE 5.5 Flash: DeepSeek V4's streams and compressed attention beside picked latent attention (`ernie5_5`)
+src/llm/maxwell.ail    Maxwell V1 Flash: MiniMax M3's block-sparse attention in DeepSeek V4's streams (`maxwell-moe`)
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)
