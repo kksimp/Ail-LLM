@@ -1,0 +1,231 @@
+# WAV output and the `ace vae` command (latent files of acestep.cpp's neural codec: flat `[T, 64]` f32).
+
+## acestep.cpp's loudness normalisation: the gain that puts the absolute value at percentile
+## 1 - clip / 1e6 (of both channels' samples) at 1.0, samples then clipped to -1..1; no gain under 1e-6.
+pub fn avae_normalize(l List[f32], r List[f32], clip int)(List[f32], List[f32])
+    n := l.len() + r.len()
+    if n == 0
+        return (l, r)
+    mut a := List[float]()
+    a.reserve(n)
+    for x in l
+        a.push(x.to_float().abs())
+    for x in r
+        a.push(x.to_float().abs())
+    a.sort()
+    pct := 1.0 - clip.to_float() / 1000000.0
+    idx := ((n - 1).to_float() * pct).to_int()
+    top := a[idx].to_f32()
+    if top < 0.000001.to_f32()
+        return (l, r)
+    gain := 1.0.to_f32() / top
+    ([avae_clamp1(x * gain) for x in l], [avae_clamp1(x * gain) for x in r])
+
+fn avae_sane(x f32) f32
+    if x.to_float().is_finite() then x else 0.0.to_f32()
+
+fn avae_clamp1(x f32) f32
+    v := x.to_float()
+    if v > 1.0 then 1.0.to_f32() elif v < -1.0 then (-1.0).to_f32() else x
+
+## A stereo 48 kHz WAV of planar channels: `bits` 32 (IEEE float, as given) or 16 (each sample clamped to
+## -1..1, times 32767, truncated).
+pub fn avae_wav_bytes(l List[f32], r List[f32], rate int, bits int) bytes
+    t := l.len()
+    bps := bits / 8
+    size := t * 2 * bps
+    mut o := List[u8]()
+    o.reserve(44 + size)
+    o.push_bytes(b"RIFF")
+    o.push_u32_le((36 + size))
+    o.push_bytes(b"WAVEfmt ")
+    o.push_u32_le(16)
+    o.push_u16_le((if bits == 32 then 3 else 1))
+    o.push_u16_le(2)
+    o.push_u32_le(rate)
+    o.push_u32_le((rate * 2 * bps))
+    o.push_u16_le((2 * bps))
+    o.push_u16_le(bits)
+    o.push_bytes(b"data")
+    o.push_u32_le(size)
+    for i in 0..t
+        if bits == 32
+            o.push_f32_le(avae_sane(l[i]).to_float())
+            o.push_f32_le(avae_sane(r[i]).to_float())
+        else
+            a := (avae_clamp1(avae_sane(l[i])) * 32767.0.to_f32()).to_float().to_int()
+            b := (avae_clamp1(avae_sane(r[i])) * 32767.0.to_f32()).to_float().to_int()
+            o.push_u16_le(a.bit_and(65535))
+            o.push_u16_le(b.bit_and(65535))
+    bytes.from_list(o)
+
+## `ail-llm ace vae decode VAE.gguf IN.vae OUT.wav [--chunk N] [--overlap N] [--format wav16|wav32]`:
+## latents (flat `[T, 64]` f32) to a 48 kHz stereo WAV, tiled as acestep.cpp's `neural-codec --decode`
+## (`wav32` is the raw output, `wav16` is normalised first). The times go to standard error.
+pub fn vae_run(args List[str]) str ! Fail
+    if args.len() >= 4 and args[0] == "encode"
+        return vae_encode_run(args)
+    vae_gc()
+    if args.len() < 4 or args[0] != "decode"
+        return Fail(msg: "ace vae decode VAE.gguf IN.vae OUT.wav [--chunk N] [--overlap N] [--format wav16|wav32] [--gpu]\n       ace vae encode VAE.gguf IN.wav OUT.vae [--chunk N] [--overlap N] [--gpu]")
+    mut chunk := 1024
+    mut overlap := 64
+    mut bits := 16
+    mut on_gpu := false
+    mut i := 4
+    while i < args.len() and args[i] == "--gpu" or i + 1 < args.len()
+        f := args[i]
+        if f == "--gpu"
+            on_gpu = true
+            i += 1
+            continue
+        v := args[i + 1]
+        if f == "--chunk"
+            chunk = v.to_int() else return Fail(msg: "--chunk needs a number")
+        elif f == "--overlap"
+            overlap = v.to_int() else return Fail(msg: "--overlap needs a number")
+        elif f == "--format"
+            if v == "wav32"
+                bits = 32
+            elif v == "wav16"
+                bits = 16
+            else
+                return Fail(msg: "--format is wav16 or wav32")
+        else
+            return Fail(msg: "unknown option {f}")
+        i += 2
+    if i < args.len()
+        return Fail(msg: "{args[i]} needs a value")
+    raw := fs.read_bytes(args[2]) else return Fail(msg: "cannot read {args[2]}")
+    nt := raw.len() / 256
+    if nt == 0 or raw.len() % 256 != 0
+        return Fail(msg: "{args[2]} is not whole frames of 64 f32 avae_numbers")
+    lat := raw.f32s_le(0, nt * 64)
+    l, r, load_ms, dec_ms := avae_decode_on(args[1], on_gpu, lat, nt, chunk, overlap)?
+    out := if bits == 16 then avae_normalize(l, r, 10) else (l, r)
+    fs.write_bytes(args[3], avae_wav_bytes(
+        out.0,
+        out.1,
+        48000,
+        bits,
+    )) else return Fail(msg: "cannot write {args[3]}")
+    secs := l.len().to_float() / 48000.0
+    "load {load_ms} ms | decode {nt} frames ({secs} s of audio) in {dec_ms} ms | wrote {args[3]}"
+
+## Loads the decoder of `path` and decodes `lat` tiled: on the CPU, or with `gpu` on the system's GPU (acevae_gpu.ail,
+## weights read from the file straight into device buffers). Returns the audio and the load and decode times in ms.
+fn avae_decode_on(
+    path str,
+    gpu bool,
+    lat List[f32],
+    nt int,
+    chunk int,
+    overlap int,
+)(List[f32], List[f32], int, int) ! Fail
+    t0 := time.mono_ns()
+    if not gpu
+        dec := vae_load(path)?
+        load_ms := time.since_ms(t0)
+        t1 := time.mono_ns()
+        l, r := vae_decode_tiled(dec, lat, nt, chunk, overlap)
+        return (l, r, load_ms, time.since_ms(t1))
+    g := vae_gpu_open(path)?
+    load_ms := time.since_ms(t0)
+    io.eprint("gpu {g.kit.dev.name()}: weights up in {load_ms} ms")
+    afront_mem("VAE weights up")
+    t1 := time.mono_ns()
+    l, r := vae_gpu_decode_tiled(g, lat, nt, chunk, overlap)?
+    dec_ms := time.since_ms(t1)
+    afront_mem("VAE decoded")
+    vae_gpu_close(g)
+    (l, r, load_ms, dec_ms)
+
+## The encoder on the CPU or on the system's GPU (acevae_gpu_enc.ail).
+pub enum AvaeAnyEnc
+    Cpu(e VaeEnc)
+    Gpu(g AvaeGpuEnc)
+
+fn avae_enc_open(path str, gpu bool) AvaeAnyEnc ! Fail
+    if gpu
+        return AvaeAnyEnc.Gpu(vae_gpu_enc_open(path)?)
+    AvaeAnyEnc.Cpu(vae_enc_load(path)?)
+
+fn avae_enc_tiled(
+    enc AvaeAnyEnc,
+    au List[f32],
+    nt int,
+    chunk int,
+    overlap int,
+)(List[f32], int) ! Fail
+    match enc
+        Cpu(e) => vae_encode_tiled(e, au, nt, chunk, overlap)
+        Gpu(g) => vae_gpu_encode_tiled(g, au, nt, chunk, overlap)?
+
+fn avae_enc_close(enc AvaeAnyEnc)
+    match enc
+        Cpu(_) => return
+        Gpu(g) => vae_gpu_enc_close(g)
+
+## `ail-llm ace vae encode VAE.gguf IN.wav OUT.vae [--chunk N] [--overlap N] [--gpu]`: a 48 kHz WAV (mono is
+## doubled) to latents (flat `[T, 64]` f32, the mean), tiled as acestep.cpp's `neural-codec --encode`.
+fn vae_encode_run(args List[str]) str ! Fail
+    mut chunk := 1024
+    mut overlap := 64
+    mut on_gpu := false
+    mut i := 4
+    while i < args.len() and args[i] == "--gpu" or i + 1 < args.len()
+        f := args[i]
+        if f == "--gpu"
+            on_gpu = true
+            i += 1
+            continue
+        v := args[i + 1]
+        if f == "--chunk"
+            chunk = v.to_int() else return Fail(msg: "--chunk needs a number")
+        elif f == "--overlap"
+            overlap = v.to_int() else return Fail(msg: "--overlap needs a number")
+        else
+            return Fail(msg: "unknown option {f}")
+        i += 2
+    if i < args.len()
+        return Fail(msg: "{args[i]} needs a value")
+    wb := fs.read_bytes(args[2]) else return Fail(msg: "cannot read {args[2]}")
+    w := dm_read_wav(wb)?
+    if w.rate != 48000
+        return Fail(msg: "{args[2]} is {w.rate} Hz; the encoder takes 48000 Hz")
+    if w.chans.len() == 0
+        return Fail(msg: "{args[2]} has no channels")
+    l := w.chans[0]
+    r := if w.chans.len() > 1 then w.chans[1] else w.chans[0]
+    nt := l.len()
+    mut au := List[f32]()
+    au.reserve(2 * nt)
+    for t in 0..nt
+        au.push(l[t].to_f32())
+        au.push(r[t].to_f32())
+    t0 := time.mono_ns()
+    enc := avae_enc_open(args[1], on_gpu)?
+    load_ms := time.since_ms(t0)
+    t1 := time.mono_ns()
+    lat, nf := avae_enc_tiled(enc, au, nt, chunk, overlap)?
+    enc_ms := time.since_ms(t1)
+    mut o := List[u8]()
+    o.reserve(lat.len() * 4)
+    for x in lat
+        o.push_f32_le(x.to_float())
+    fs.write_bytes(args[3], bytes.from_list(o)) else return Fail(msg: "cannot write {args[3]}")
+    secs := nt.to_float() / 48000.0
+    "load {load_ms} ms | encode {secs} s of audio to {nf} frames in {enc_ms} ms | wrote {args[3]}"
+
+## The collector's settings for the decoder (`gc.tune`, mem.gc.9): between collections the live bytes times
+## `AIL_VAE_GC_GROWTH` percent (else 25; 0 leaves the collector automatic), at least 64 MB. The weights are most of the live bytes and the
+## layers' lists die within a few calls, so the automatic growth (to 3 times the live bytes, and 32 MB a
+## pool thread) only held garbage (12 threads: 1401 to 1327 MB, same time). The encoder keeps the
+## automatic goal: at 25 it was 17% slower on 12 threads over 4 cores. Settings in the environment
+## (`AIL_GC_GOAL_MB`, `AIL_GC_GROWTH`) win.
+fn vae_gc()
+    if (env.get("AIL_GC_GOAL_MB") else "") != "" or (env.get("AIL_GC_GROWTH") else "") != ""
+        return
+    g := ((env.get("AIL_VAE_GC_GROWTH") else "").to_int() else 25).max(0)
+    if g > 0
+        gc.tune(64, g)

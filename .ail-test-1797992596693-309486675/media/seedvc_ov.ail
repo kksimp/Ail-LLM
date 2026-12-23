@@ -1,0 +1,617 @@
+use std.fs
+use std.path
+use std.task
+use std.time
+
+## The tone-color converter Seed-VC's training uses to make the "other voice" copy of each clip (OpenVoice V2's
+## `ToneColorConverter`, weights under `ov.` from `seedvc weights --openvoice`): 22.05 kHz audio, its linear
+## spectrogram (1024-point Hann frames every 256, reflected padding of 384, not centered, `sqrt(power + 1e-6)`), the
+## speaker vector of a clip (`extract_se`: layer norm, six stride-2 3x3 convolutions with ReLU, a GRU, a linear map
+## to 256), and `convert` (`voice_conversion`, tau 0.3): the posterior encoder (WaveNet of 16 layers, no speaker
+## since the model sets `zero_g`) samples `z`, the flow (four mean-only couplings of 4-layer WaveNets, each followed
+## by a channel flip) takes it to the speaker-free `z_p` with the source's vector and back with the target's, and the
+## HiFi-GAN decoder makes `256` samples a frame. Activations are token-major: `[frame][channel]`.
+
+## A clip's own part of a conversion: the posterior's mean and log deviation (`2 * inter` a frame) and its speaker vector,
+## the same for every target and noise.
+pub struct OvSrc
+    pub nf int
+    st List[float]
+    pub se List[float]
+
+pub struct SvOv
+    pub wt SvWeights
+    hid int
+    pub inter int
+    # The speaker table (`se_db.pt`): `ndb` vectors of 256.
+    db List[float]
+    pub ndb int
+    enc_pre SvConv
+    enc OvWn
+    enc_proj SvConv
+    flows List[OvFlow]
+    dec OvDec
+
+## A WaveNet stack: per layer its 5-tap convolution and its 1x1; the map from a speaker vector to every layer's offsets.
+struct OvWn
+    cv List[SvConv]
+    rs List[SvConv]
+    cond str
+
+## A coupling of the flow.
+struct OvFlow
+    pre SvConv
+    wn OvWn
+    post SvConv
+
+## The decoder: per stage the transposed convolution as one product (`ov_up`), its rate and output channels, and three
+## residual blocks of three pairs of convolutions.
+struct OvDec
+    pre SvConv
+    cb List[float]
+    ups List[SvPan]
+    ubias List[List[float]]
+    rates List[int]
+    chans List[int]
+    c1 List[List[SvConv]]
+    c2 List[List[SvConv]]
+    post SvConv
+
+## Convolution `p` with its weights in panels.
+fn ov_conv(wt SvWeights, p str) SvConv
+    sh := wt.shape("{p}.weight")
+    b := if wt.has("{p}.bias") then wt.vec("{p}.bias") else [0.0 for _i in 0..sh[0]]
+    no_w := SvMat(d: bytes.from_list(List[u8]()), off: 0, rows: 0, cols: 0, k: 0)
+    SvConv(m: no_w, g: no_w, bias: b, bt: List[float](), ci: sh[1], co: sh[0], kk: sh[2], pn: sv_vn_panels(wt.conv("{p}.weight"), sh[0]))
+
+fn ov_wn(wt SvWeights, p str) OvWn
+    mut n := 0
+    while wt.has("{p}.in_layers.{n}.weight")
+        n += 1
+    OvWn(
+        cv: [ov_conv(wt, "{p}.in_layers.{i}") for i in 0..n],
+        rs: [ov_conv(wt, "{p}.res_skip_layers.{i}") for i in 0..n],
+        cond: "{p}.cond_layer",
+    )
+
+## A transposed convolution `[in][out][2u]` with stride `u` and padding `u / 2` as one product: the `u` outputs that end
+## with input `q`'s first taps are rows `r * out + o` over `[x[q - 1], x[q]]`, side by side in `x`.
+fn ov_up(wt SvWeights, name str) SvPan
+    sh := wt.shape(name)
+    ci := sh[0]
+    co := sh[1]
+    k := sh[2]
+    u := k / 2
+    sv_panels(wt.pack(name, u * co, 2 * ci, |rr, c| if c < ci then (c * co + rr % co) * k + rr / co + u else ((c - ci) * co + rr % co) * k + rr / co))
+
+fn ov_dec(wt SvWeights) OvDec
+    p := "ov.dec"
+    mut nu := 0
+    while wt.has("{p}.ups.{nu}.weight")
+        nu += 1
+    OvDec(
+        pre: ov_conv(wt, "{p}.conv_pre"),
+        cb: wt.vec("{p}.cond.bias"),
+        ups: [ov_up(wt, "{p}.ups.{u}.weight") for u in 0..nu],
+        ubias: [wt.vec("{p}.ups.{u}.bias") for u in 0..nu],
+        rates: [wt.shape("{p}.ups.{u}.weight")[2] / 2 for u in 0..nu],
+        chans: [wt.shape("{p}.ups.{u}.weight")[1] for u in 0..nu],
+        c1: [[ov_conv(wt, "{p}.resblocks.{k}.convs1.{j}") for j in 0..3] for k in 0..3 * nu],
+        c2: [[ov_conv(wt, "{p}.resblocks.{k}.convs2.{j}") for j in 0..3] for k in 0..3 * nu],
+        post: ov_conv(wt, "{p}.conv_post"),
+    )
+
+pub fn sv_ov(wt SvWeights) SvOv
+    db := if wt.has("ov.se_db") then wt.vec("ov.se_db") else List[float]()
+    mut flows := List[OvFlow]()
+    while wt.has("ov.flow.flows.{2 * flows.len()}.pre.weight")
+        f := "ov.flow.flows.{2 * flows.len()}"
+        flows.push(OvFlow(pre: ov_conv(wt, "{f}.pre"), wn: ov_wn(wt, "{f}.enc"), post: ov_conv(wt, "{f}.post")))
+    SvOv(
+        wt: wt,
+        hid: wt.shape("ov.enc_q.pre.weight")[0],
+        inter: wt.shape("ov.enc_q.proj.weight")[0] / 2,
+        db: db,
+        ndb: db.len() / 256,
+        enc_pre: ov_conv(wt, "ov.enc_q.pre"),
+        enc: ov_wn(wt, "ov.enc_q.enc"),
+        enc_proj: ov_conv(wt, "ov.enc_q.proj"),
+        flows: flows,
+        dec: ov_dec(wt),
+    )
+
+pub fn SvOv.has_db(self) bool
+    self.ndb > 0
+
+## Speaker vector `k` of the table.
+pub fn SvOv.db_se(self, k int) List[float]
+    self.db[k * 256..(k + 1) * 256]
+
+OV_NFFT := 1024
+OV_HOP := 256
+
+## Frames of `ov_spec` of `n` samples.
+pub fn ov_spec_frames(n int) int
+    (n + OV_NFFT - OV_HOP - OV_NFFT) / OV_HOP + 1
+
+## The linear spectrogram of 22.05 kHz audio: `[frame][513]`, `len / 256` frames.
+pub fn ov_spec(audio List[float]) List[float]
+    nbin := OV_NFFT / 2 + 1
+    pad := (OV_NFFT - OV_HOP) / 2
+    nf := (audio.len() + 2 * pad - OV_NFFT) / OV_HOP + 1
+    win := [0.5 - 0.5 * (float.TAU * i.to_float() / OV_NFFT.to_float()).cos() for i in 0..OV_NFFT]
+    mut dft := List[float]()
+    for kk in 0..nbin
+        for i in 0..OV_NFFT
+            dft.push(win[i] * (float.TAU * ((kk * i) % OV_NFFT).to_float() / OV_NFFT.to_float()).cos())
+        for i in 0..OV_NFFT
+            dft.push(-win[i] * (float.TAU * ((kk * i) % OV_NFFT).to_float() / OV_NFFT.to_float()).sin())
+    db := sv_f32_bytes(dft)
+    parts := [
+        ov_spec_part(audio, db, pad, c * 32, nf.min(c * 32 + 32)) par
+        for c in 0..(nf + 31) / 32
+    ]
+    parts.flatten()
+
+fn ov_spec_part(audio List[float], db bytes, pad int, a int, b int) List[float]
+    nbin := OV_NFFT / 2 + 1
+    n := audio.len()
+    mut fr := List[float]()
+    fr.reserve((b - a) * OV_NFFT)
+    for f in a..b
+        for i in 0..OV_NFFT
+            p := f * OV_HOP + i - pad
+            j := if p < 0 then -p elif p >= n then 2 * (n - 1) - p else p
+            fr.push(audio[j])
+    mut re := List[float]()
+    re.scores32_f32(fr, 0, b - a, db, 0, 4 * OV_NFFT, OV_NFFT, 2 * nbin, 1.0)
+    [
+        sv_r((sv_r(re[2 * i] * re[2 * i] + re[2 * i + 1] * re[2 * i + 1]) + 0.000001).sqrt())
+        for i in 0..(b - a) * nbin
+    ]
+
+# ---------------------------------------------------------------- the speaker vector
+
+## A 3x3 convolution with stride 2 and padding 1 of an `h` by `w` image of `c` channels (`[y][x][c]`), weights
+## `[out][in][3][3]` as `SvWeights.mat` gives them; ReLU after. Gives the image and its size.
+fn ov_conv2s(m SvMat, bias List[float], xs List[float], h int, w int, c int)(List[float], int, int)
+    oh := (h - 1) / 2 + 1
+    ow := (w - 1) / 2 + 1
+    nt := oh * ow
+    tk := (1572864 / (4 * m.cols)).max(32).min(1024)
+    parts := [
+        ov_conv2s_part(m, bias, xs, h, w, c, ow, j * tk, nt.min((j + 1) * tk)) par
+        for j in 0..(nt + tk - 1) / tk
+    ]
+    (parts.flatten(), oh, ow)
+
+fn ov_conv2s_part(
+    m SvMat,
+    bias List[float],
+    xs List[float],
+    h int,
+    w int,
+    c int,
+    ow int,
+    a int,
+    b int,
+) List[float]
+    mut g := List[float]()
+    g.reserve((b - a) * m.cols)
+    for t in a..b
+        oy := t / ow
+        ox := t % ow
+        for ci in 0..c
+            for ky in 0..3
+                y := 2 * oy + ky - 1
+                for kx in 0..3
+                    x := 2 * ox + kx - 1
+                    g.push(if y < 0 or y >= h or x < 0 or x >= w then 0.0 else xs[(y * w + x) * c + ci])
+        for _c in 9 * c..m.cols
+            g.push(0.0)
+    rb := 4 * m.cols
+    mut sc := List[float]()
+    sc.reserve((b - a) * m.rows)
+    sc.scores32_f32(g, 0, b - a, m.d, m.off, rb, m.cols, m.rows, 1.0)
+    for t in 0..b - a
+        for r in 0..m.rows
+            sc[t * m.rows + r] = sv_r(sc[t * m.rows + r] + bias[r]).max(0.0)
+    sc
+
+## The speaker vector (256) of a clip's spectrogram (`nf` frames of 513).
+pub fn SvOv.se(self, spec List[float], nf int) List[float]
+    p := "ov.ref_enc"
+    nb := spec.len() / nf.max(1)
+    lw := self.wt.vec("{p}.layernorm.weight")
+    lb := self.wt.vec("{p}.layernorm.bias")
+    ln := sv_ln_rows(spec, nf, nb, 0.00001)
+    mut x := [sv_r(sv_r(ln[i] * lw[i % nb]) + lb[i % nb]) for i in 0..ln.len()]
+    mut h := nf
+    mut w := nb
+    mut c := 1
+    mut i := 0
+    while self.wt.has("{p}.convs.{i}.weight")
+        m := self.wt.mat("{p}.convs.{i}.weight")
+        y, oh, ow := ov_conv2s(m, self.wt.vec("{p}.convs.{i}.bias"), x, h, w, c)
+        x = y
+        h = oh
+        w = ow
+        c = m.rows
+        i += 1
+    # [frame][channel][width] for the GRU
+    seq := [x[(t * w + xx) * c + ch] for t in 0..h for ch in 0..c for xx in 0..w]
+    gi := sv_mm(self.wt.mat("{p}.gru.weight_ih_l0"), self.wt.vec("{p}.gru.bias_ih_l0"), seq, h)
+    hs := sv_gru(self.wt, "{p}.gru", "", gi, h, false)
+    hd := hs.len() / h.max(1)
+    sv_mm(self.wt.mat("{p}.proj.weight"), self.wt.vec("{p}.proj.bias"), hs[(h - 1) * hd..h * hd], 1)
+
+# ---------------------------------------------------------------- posterior encoder and flow
+
+## Rows `a` to `b - 1` of convolution `c` (dilation `dil`) with its bias, over rows `lo` to `hi - 1` of an input of `n`
+## rows, which must hold every row the taps read (`sv_vn_conv`, a few rows a product).
+fn ov_conv_rows(c SvConv, x List[float], a int, b int, lo int, hi int, dil int) List[float]
+    r0 := a - dil * (c.kk / 2)
+    mut y := List[float]()
+    if dil == 1 and r0 >= lo and b + c.kk / 2 <= hi
+        y.reserve((b - a) * c.co)
+        ov_prod(mut y, c, x, (r0 - lo) * c.ci, b - a)
+    elif dil == 1
+        y.reserve((b - a) * c.co)
+        ov_prod(mut y, c, sv_vn_rows(x, c.ci, r0, 1, b - a + c.kk - 1, lo, hi), 0, b - a)
+    else
+        y = sv_vn_zeros((b - a) * c.co)
+        for p in 0..dil.min(b - a)
+            np := (b - a - p + dil - 1) / dil
+            mut sc := List[float]()
+            sc.reserve(np * c.co)
+            ov_prod(mut sc, c, sv_vn_rows(x, c.ci, r0 + p, dil, np + c.kk - 1, lo, hi), 0, np)
+            sv_vn_place(mut y, sc, c.co, np, p, dil)
+    ov_bias(mut y, c.bias)
+    y
+
+## Numbers a product packs at a time (32 rows at least): the pack stays in the first caches.
+OV_PACK := 65536
+
+## The products of `n` rows of taps from `x[at]` on, a row `ci` numbers after the last, onto `y`.
+fn ov_prod(mut y List[float], c SvConv, x List[float], at int, n int)
+    k := c.kk * c.ci
+    step := (OV_PACK / k).max(32) / 8 * 8
+    mut t := 0
+    while t < n
+        m := step.min(n - t)
+        y.mm32_panels_at(x, at + t * c.ci, m, c.ci, k, c.pn, 0, c.co)
+        t += m
+
+fn ov_bias(mut y List[float], b List[float])
+    n := b.len()
+    for t in 0..y.len() / n
+        for i in 0..n
+            y[t * n + i] = sv_r(y[t * n + i] + b[i])
+
+## The stretches of `nt` frames the tasks take: about `per` frames each, as many as whole rounds of the threads.
+fn ov_segs(nt int, per int) List[(int, int)]
+    th := task.threads().max(1)
+    n := (th * ((nt + th * per - 1) / (th * per))).min(nt).max(1)
+    [(i * nt / n, (i + 1) * nt / n) for i in 0..n]
+
+## Rows `a` to `b - 1` of a WaveNet's output (the sum of its layers' skips) from rows `lo` to `hi - 1` of its input, two
+## rows a layer more on each side (`nt` in all); `gc` the speaker's offsets: per layer a 5-tap convolution,
+## `tanh(a + g_a) * sigmoid(b + g_b)`, a 1x1 to the residual and skip halves.
+fn ov_wn_rows(w OvWn, x0 List[float], gc List[float], a int, b int, lo0 int, hi0 int, nt int) List[float]
+    hc := w.cv[0].ci
+    nl := w.cv.len()
+    mut out := [0.0 for _i in 0..(b - a) * hc]
+    mut x := x0
+    mut lo := lo0
+    mut hi := hi0
+    for i in 0..nl
+        la := (a - 2 * (nl - 1 - i)).max(0)
+        lb := (b + 2 * (nl - 1 - i)).min(nt)
+        n := lb - la
+        xin := ov_conv_rows(w.cv[i], x, la, lb, lo, hi, 1)
+        rs := ov_conv_rows(w.rs[i], ov_gate(xin, gc, 2 * i * hc, n, hc), 0, n, 0, n, 1)
+        last := i == nl - 1
+        rw := if last then hc else 2 * hc
+        so := if last then 0 else hc
+        for t in 0..b - a
+            r := (t + a - la) * rw + so
+            for c in 0..hc
+                out[t * hc + c] = sv_r(out[t * hc + c] + rs[r + c])
+        if not last
+            d := (la - lo) * hc
+            mut y := [0.0 for _i in 0..n * hc]
+            for t in 0..n
+                for c in 0..hc
+                    y[t * hc + c] = sv_r(x[d + t * hc + c] + rs[t * rw + c])
+            x = y
+            lo = la
+            hi = lb
+    out
+
+fn ov_gate(xin List[float], gc List[float], off int, n int, hc int) List[float]
+    mut o := [0.0 for _i in 0..n * hc]
+    for t in 0..n
+        for c in 0..hc
+            a := sv_r(xin[t * 2 * hc + c] + gc[off + c])
+            b := sv_r(xin[t * 2 * hc + hc + c] + gc[off + hc + c])
+            o[t * hc + c] = sv_r(sv_r(a.tanh()) * sv_r(1.0 / (1.0 + (-b).exp())))
+    o
+
+fn SvOv.wn_cond(self, w OvWn, g List[float]) List[float]
+    sv_mm(self.wt.mat("{w.cond}.weight"), self.wt.vec("{w.cond}.bias"), g, 1)
+
+## Frames a task takes through a WaveNet, and through the decoder.
+OV_WN_SEG := 96
+OV_DEC_SEG := 40
+
+## A clip's part of a conversion from its 22.05 kHz audio.
+pub fn SvOv.source(self, w22 List[float]) OvSrc
+    spec := ov_spec(w22)
+    nf := spec.len() / (OV_NFFT / 2 + 1)
+    OvSrc(nf: nf, st: self.stats(spec, nf), se: self.se(spec, nf))
+
+## The posterior's mean and log deviation of a spectrogram (no speaker: the model sets `zero_g`).
+fn SvOv.stats(self, spec List[float], nf int) List[float]
+    gc := self.wn_cond(self.enc, [0.0 for _i in 0..256])
+    sg := ov_segs(nf, OV_WN_SEG)
+    pre := self.enc_pre
+    w := self.enc
+    proj := self.enc_proj
+    parts := [ov_stats_rows(pre, w, proj, spec, gc, s.0, s.1, nf) par for s in sg]
+    parts.flatten()
+
+fn ov_stats_rows(pre SvConv, w OvWn, proj SvConv, spec List[float], gc List[float], a int, b int, nt int) List[float]
+    lo := (a - 2 * w.cv.len()).max(0)
+    hi := (b + 2 * w.cv.len()).min(nt)
+    h := ov_wn_rows(w, ov_conv_rows(pre, spec, lo, hi, 0, nt, 1), gc, a, b, lo, hi, nt)
+    ov_conv_rows(proj, h, 0, b - a, 0, b - a, 1)
+
+## The posterior's `z` of statistics `st`: mean plus `eps * tau * exp(logs)`.
+fn SvOv.sample(self, st List[float], nf int, eps List[float], tau float) List[float]
+    n := self.inter
+    [
+        sv_r(st[t * 2 * n + c] + sv_r(sv_r(eps[t * n + c] * tau) * st[t * 2 * n + n + c].exp()))
+        for t in 0..nf
+        for c in 0..n
+    ]
+
+## The posterior's `z` of a spectrogram.
+pub fn SvOv.posterior(self, spec List[float], nf int, eps List[float], tau float) List[float]
+    self.sample(self.stats(spec, nf), nf, eps, tau)
+
+## The flow with speaker `g`: forward (to `z_p`) or reverse.
+pub fn SvOv.flow(self, z List[float], nf int, g List[float], reverse bool) List[float]
+    n := self.inter
+    half := n / 2
+    sg := ov_segs(nf, OV_WN_SEG)
+    mut x := z
+    for i in 0..self.flows.len()
+        f := self.flows[(if reverse then self.flows.len() - 1 - i else i)]
+        gc := self.wn_cond(f.wn, g)
+        if reverse
+            x = ov_flip(x, nf, n)
+        ms := [ov_flow_rows(f, x, gc, s.0, s.1, nf, n) par for s in sg]
+        m := ms.flatten()
+        for t in 0..nf
+            for c in 0..half
+                v := x[t * n + half + c]
+                x[t * n + half + c] = if reverse then sv_r(v - m[t * half + c]) else sv_r(m[t * half + c] + v)
+        if not reverse
+            x = ov_flip(x, nf, n)
+    x
+
+## Rows `a` to `b - 1` of a coupling's shift from the first halves of `x`'s rows.
+fn ov_flow_rows(f OvFlow, x List[float], gc List[float], a int, b int, nt int, n int) List[float]
+    half := n / 2
+    lo := (a - 2 * f.wn.cv.len()).max(0)
+    hi := (b + 2 * f.wn.cv.len()).min(nt)
+    mut x0 := List[float]()
+    x0.reserve((hi - lo) * half)
+    for t in lo..hi
+        x0.extend(x[t * n..t * n + half])
+    h := ov_wn_rows(f.wn, ov_conv_rows(f.pre, x0, 0, hi - lo, 0, hi - lo, 1), gc, a, b, lo, hi, nt)
+    ov_conv_rows(f.post, h, 0, b - a, 0, b - a, 1)
+
+fn ov_flip(x List[float], nf int, n int) List[float]
+    [x[t * n + n - 1 - c] for t in 0..nf for c in 0..n]
+
+# ---------------------------------------------------------------- decoder
+
+## Leaky ReLU of slope `s` (below 1) of singles.
+fn ov_lrelu(xs List[float], s float) List[float]
+    [sv_r(xs[i].max(xs[i] * s)) for i in 0..xs.len()]
+
+## `nf` frames of `z` to `256 * nf` samples (the decoder's speaker input is zero: `zero_g`). A task takes a stretch of
+## frames through every stage, so its activations stay in its cache; the few rows beside the stretch that the taps
+## reach are made again.
+pub fn SvOv.decode(self, z List[float], nf int) List[float]
+    d := self.dec
+    mut hop := 1
+    for r in d.rates
+        hop *= r
+    sg := ov_segs(nf, OV_DEC_SEG)
+    parts := [ov_wave(d, z, nf, s.0 * hop, s.1 * hop, nf * hop) par for s in sg]
+    parts.flatten()
+
+fn ov_wave(d OvDec, z List[float], nf int, a int, b int, n int) List[float]
+    h := d.post.kk / 2
+    lo := (a - h).max(0)
+    hi := (b + h).min(n)
+    x := ov_lrelu(ov_stage(d, z, nf, d.ups.len() - 1, lo, hi, n), 0.01)
+    y := ov_conv_rows(d.post, x, a, b, lo, hi, 1)
+    [sv_r(v.tanh()) for v in y]
+
+## Rows `a` to `b - 1` of stage `u`'s output (`n` rows in all): the upsampling, then the mean of the three residual blocks.
+## Stage -1 is the first convolution plus the speaker input's bias.
+fn ov_stage(d OvDec, z List[float], nf int, u int, a int, b int, n int) List[float]
+    if u < 0
+        mut y := ov_conv_rows(d.pre, z, a, b, 0, nf, 1)
+        ov_bias(mut y, d.cb)
+        return y
+    mut h := 0
+    for j in 0..3
+        h = h.max(ov_reach(d.c1[3 * u + j][0].kk))
+    lo := (a - h).max(0)
+    hi := (b + h).min(n)
+    # output `o` is number `(o + r / 2) % r` of the group of input `(o + r / 2) / r`
+    r := d.rates[u]
+    co := d.chans[u]
+    m := d.ups[u]
+    ci := m.k / 2
+    np := n / r
+    g0 := (lo + r / 2) / r
+    g1 := (hi - 1 + r / 2) / r + 1
+    xa := (g0 - 1).max(0)
+    xb := g1.min(np)
+    x := ov_lrelu(ov_stage(d, z, nf, u - 1, xa, xb, np), 0.1)
+    xp := sv_vn_rows(x, ci, g0 - 1, 1, g1 - g0 + 1, xa, xb)
+    mut raw := List[float]()
+    raw.reserve((g1 - g0) * m.rows)
+    raw.mm32_panels_at(xp, 0, g1 - g0, ci, m.k, m.d, 0, m.rows)
+    o := (lo + r / 2 - g0 * r) * co
+    mut up := raw[o..o + (hi - lo) * co]
+    ov_bias(mut up, d.ubias[u])
+    mut acc := ov_resblock(d.c1[3 * u], d.c2[3 * u], up, a, b, lo, hi, n)
+    for j in 1..3
+        y := ov_resblock(d.c1[3 * u + j], d.c2[3 * u + j], up, a, b, lo, hi, n)
+        for i in 0..acc.len()
+            acc[i] = sv_r(acc[i] + y[i])
+    [sv_r(v * (1.0 / 3.0)) for v in acc]
+
+## Dilations of a residual block's first convolutions.
+OV_DILS := [1, 3, 5]
+
+## Rows a residual block of kernel `kk` reads on each side.
+fn ov_reach(kk int) int
+    (OV_DILS.sum() + OV_DILS.len()) * (kk / 2)
+
+## Rows `a` to `b - 1` of a residual block from rows `lo0` to `hi0 - 1` of its input (`ov_reach` more on each side).
+fn ov_resblock(c1 List[SvConv], c2 List[SvConv], x0 List[float], a int, b int, lo0 int, hi0 int, n int) List[float]
+    h := c1[0].kk / 2
+    co := c1[0].co
+    mut left := ov_reach(c1[0].kk)
+    mut lo := (a - left).max(0)
+    mut hi := (b + left).min(n)
+    mut x := x0[(lo - lo0) * co..(hi - lo0) * co]
+    for j in 0..OV_DILS.len()
+        dil := OV_DILS[j]
+        left -= dil * h
+        l1 := (a - left).max(0)
+        h1 := (b + left).min(n)
+        t := ov_conv_rows(c1[j], ov_lrelu(x, 0.1), l1, h1, lo, hi, dil)
+        left -= h
+        l2 := (a - left).max(0)
+        h2 := (b + left).min(n)
+        mut y := ov_conv_rows(c2[j], ov_lrelu(t, 0.1), l2, h2, l1, h1, 1)
+        o := (l2 - lo) * co
+        for i in 0..y.len()
+            y[i] = sv_r(y[i] + x[o + i])
+        x = y
+        lo = l2
+        hi = h2
+    x
+
+## A clip (`source`) in the voice of `tgt` (a speaker vector), as the reference's `convert` with tau 0.3: the source
+## vector is the clip's own; `eps` the posterior's noise (`frames * inter`).
+pub fn SvOv.convert_src(self, c OvSrc, tgt List[float], eps List[float]) List[float]
+    z := self.sample(c.st, c.nf, eps, 0.3)
+    zp := self.flow(z, c.nf, c.se, false)
+    self.decode(self.flow(zp, c.nf, tgt, true), c.nf)
+
+pub fn SvOv.convert(self, w22 List[float], tgt List[float], eps List[float]) List[float]
+    self.convert_src(self.source(w22), tgt, eps)
+
+# ---------------------------------------------------------------- check against PyTorch
+
+## `ail-llm seedvc ovcheck WEIGHTS DUMPDIR`: each stage against tools/media/seedvc_ov_ref.py's dumps.
+pub fn sv_ovcheck(weights str, dir str) ! Fail
+    wt := sv_open(weights)?
+    ov := sv_ov(wt)
+    wave := sv_dump(dir, "wave")?
+    mut t0 := time.mono_ns()
+    spec := ov_spec(wave)
+    nf := spec.len() / (OV_NFFT / 2 + 1)
+    print("spec: {nf} frames, {time.since_ms(t0)} ms")
+    sv_report("spec", spec, sv_dump(dir, "spec")?)
+    t0 = time.mono_ns()
+    se := ov.se(sv_dump(dir, "spec")?, nf)
+    print("se: {time.since_ms(t0)} ms")
+    sv_report("se", se, sv_dump(dir, "se")?)
+    eps := sv_dump(dir, "eps")?
+    wse := sv_dump(dir, "se")?
+    t0 = time.mono_ns()
+    z := ov.posterior(sv_dump(dir, "spec")?, nf, eps, 0.3)
+    print("posterior: {time.since_ms(t0)} ms")
+    sv_report("z", z, sv_dump(dir, "z")?)
+    t0 = time.mono_ns()
+    zp := ov.flow(sv_dump(dir, "z")?, nf, wse, false)
+    sv_report("zp", zp, sv_dump(dir, "zp")?)
+    zh := ov.flow(sv_dump(dir, "zp")?, nf, ov.db_se(3), true)
+    print("flow both ways: {time.since_ms(t0)} ms")
+    sv_report("zhat", zh, sv_dump(dir, "zhat")?)
+    t0 = time.mono_ns()
+    audio := ov.decode(sv_dump(dir, "zhat")?, nf)
+    print("decoder: {time.since_ms(t0)} ms")
+    sv_report("audio", audio, sv_dump(dir, "audio")?)
+    t0 = time.mono_ns()
+    whole := ov.convert(wave, ov.db_se(3), eps)
+    print("convert end to end: {time.since_ms(t0)} ms")
+    sv_report("convert", whole, sv_dump(dir, "audio")?)
+
+# ---------------------------------------------------------------- tests
+
+## A random convolution of `ci` to `co` channels and `kk` taps.
+fn ov_test_conv(ci int, co int, kk int, m int) SvConv
+    ws := [((i * m) % 31 - 15).to_float() * 0.0625 for i in 0..co * kk * ci]
+    g := sv_pack(ws, co, kk * ci, |r, c| r * kk * ci + c)
+    no_w := SvMat(d: bytes.from_list(List[u8]()), off: 0, rows: 0, cols: 0, k: 0)
+    SvConv(m: no_w, g: no_w, bias: [i.to_float() * 0.125 for i in 0..co], bt: List[float](), ci: ci, co: co, kk: kk, pn: sv_vn_panels(g, co))
+
+## Stretches of the residual block, the WaveNet and a convolution over more rows than one pack are the rows of the whole.
+fn ov_stretches_match_the_whole() !
+    n := 90
+    c := 6
+    x := [((i * 37) % 101).to_float() * 0.01 - 0.5 for i in 0..n * c]
+    c1 := [ov_test_conv(c, c, 7, 17 + j) for j in 0..3]
+    c2 := [ov_test_conv(c, c, 7, 23 + j) for j in 0..3]
+    whole := ov_resblock(c1, c2, x, 0, n, 0, n, n)
+    w := OvWn(cv: [ov_test_conv(c, 2 * c, 5, 11 + j) for j in 0..3], rs: [ov_test_conv(c, if j == 2 then c else 2 * c, 1, 7 + j) for j in 0..3], cond: "")
+    gc := [i.to_float() * 0.01 for i in 0..6 * c]
+    wn := ov_wn_rows(w, x, gc, 0, n, 0, n, n)
+    for ab in [(0, 30), (30, 61), (61, 90)]
+        a := ab.0
+        b := ab.1
+        lo := (a - ov_reach(7)).max(0)
+        hi := (b + ov_reach(7)).min(n)
+        assert(ov_resblock(c1, c2, x[lo * c..hi * c], a, b, lo, hi, n) == whole[a * c..b * c])
+        l := (a - 6).max(0)
+        h := (b + 6).min(n)
+        assert(ov_wn_rows(w, x[l * c..h * c], gc, a, b, l, h, n) == wn[a * c..b * c])
+    for dil in [1, 3]
+        y := ov_conv_rows(c1[0], x, 0, n, 0, n, dil)
+        for t in [0, 1, 40, 89]
+            for o in 0..c
+                mut s := 0.0
+                for q in 0..7
+                    r := t + (q - 3) * dil
+                    if r >= 0 and r < n
+                        s += [((((o * 7 + q) * c + i) * 17) % 31 - 15).to_float() * 0.0625 * x[r * c + i] for i in 0..c].sum()
+                assert((y[t * c + o] - s - o.to_float() * 0.125).abs() < 0.00001)
+
+## The stretches cover the frames once, in order.
+fn ov_segs_cover_the_frames() !
+    for nt in [1, 3, 215, 2584]
+        mut at := 0
+        for s in ov_segs(nt, 40)
+            assert(s.0 == at)
+            assert(s.1 > at)
+            at = s.1
+        assert(at == nt)
+
+pub fn ail_run_ov_stretches_match_the_whole()
+    ov_stretches_match_the_whole() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_ov_segs_cover_the_frames()
+    ov_segs_cover_the_frames() else err
+        assert_eq("{err}", "")

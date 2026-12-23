@@ -1,0 +1,331 @@
+use std.env
+use std.time
+
+# A Gemma 4 assistant as the helper (`--helper FILE.gguf` of architecture
+# `gemma4-assistant`), as llama.cpp's graph (src/models/gemma4-assistant.cpp)
+# and its drafting (common/speculative.cpp `draft-mtp` with shared memory)
+# run it.
+#
+# The assistant keeps no cache of its own: its layers' queries attend over
+# the main model's keys and values, those of the main model's last window
+# layer and last global layer (each where the main model's shared layers read
+# them, `g4_kv_layer`). Its input at a step is the main model's embedding of
+# a token, scaled by the square root of the main model's width, joined with a
+# hidden state of the main model's width, through `nextn.pre_projection`.
+# Each layer: RMSNorm, a query (per-head norm, rotated at the step's
+# position), attention with scale 1, the output projection and its norm, the
+# residual, a GeGLU MLP between its norms, the residual, the layer's scale.
+# The last norm gives the logits (through the tied embedding) and, through
+# `nextn.post_projection`, the hidden state of the next step.
+#
+# Where the file has the assistant's ordered embedding (`masked_embd_centroids`
+# and `masked_embd_ordering`, Hugging Face's `use_ordered_embeddings`, which
+# llama.cpp's converter leaves out and `tools/g4a_centroids.py` adds), the
+# logits are those of Hugging Face's `Gemma4AssistantMaskedEmbedder`: the
+# centroids score the state, and only the tokens of the `CENTROID_TOP_K` best
+# clusters get a logit through the embedding, the others the smallest of those
+# less one. A step then reads a few thousand rows of the embedding instead of
+# all of them.
+#
+# To draft after an exact prefix of N tokens (the main model's cache holding
+# positions 0 to N-2), the first step reads token N-1 and the main model's
+# last hidden state at N-2 after its final norm (kept by `Model.taps`), the
+# next steps each drafted token and the hidden state the step before gave,
+# all at position N-1 (llama.cpp's shared-memory drafting).
+#
+# The helper only proposes: the main model chooses every token, so the
+# output is that of plain decoding whatever the assistant guesses.
+
+pub struct G4aLayer
+    an List[float]
+    q QLin
+    qn List[float]
+    o QLin
+    pan List[float]
+    fn_ List[float]
+    fg QLin
+    fu QLin
+    fd QLin
+    fpn List[float]
+    os float
+    swa bool
+    hd int
+
+pub struct G4Assist
+    d bytes
+    bf List[float]
+    embed QLin
+    norm List[float]
+    pre QLin
+    post QLin
+    ls List[G4aLayer]
+    nh int
+    eps float
+    inv List[float]
+    inv_swa List[float]
+    ## The main model's layers whose caches the window and global layers
+    ## read.
+    pub src_swa int
+    pub src_full int
+    ## The ordered embedding's centroids and each cluster's tokens, cluster
+    ## after cluster (none: the whole embedding gives the logits), and the
+    ## embedding's rows copied in that order (`pd`, read by `pe`), so that a
+    ## cluster's rows are one run of them.
+    cent QLin? = none
+    order List[int] = []
+    pd bytes? = none
+    pe QLin? = none
+
+## Loads the Gemma 4 assistant at `path` for main model `m` (Gemma 4).
+pub fn load_g4assist(path str, m Model) G4Assist ! Fail
+    g4 := m.g4 else return Fail(msg: "a Gemma 4 assistant drafts for Gemma 4, not {m.cfg.arch}")
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := read_gguf(d)?
+    a := "gemma4-assistant"
+    nb := m.cfg.n_layers
+    if nb < 2
+        return Fail(msg: "{path}: the main model has {nb} layers")
+    out := meta_int(g, "{a}.embedding_length_out")?
+    if out != m.cfg.dim
+        return Fail(msg: "{path}: the assistant reads hidden states of {out}, the main model's are {m.cfg.dim}")
+    nl := meta_int(g, "{a}.block_count")?
+    nh := meta_int(g, "{a}.attention.head_count")?
+    hd := meta_int(g, "{a}.attention.key_length")?
+    hd_swa := if v := g.meta.get("{a}.attention.key_length_swa") then v.i else hd
+    swa := meta_bools(d, g, "{a}.attention.sliding_window_pattern", nl)?
+    nr := if v := g.meta.get("{a}.rope.dimension_count") then v.i else hd
+    nr_swa := if v := g.meta.get("{a}.rope.dimension_count_swa") then v.i else hd_swa
+    if nr != hd or nr_swa != hd_swa
+        return Fail(msg: "{path}: a partial rotation is not supported for the assistant")
+    base := meta_float(g, "{a}.rope.freq_base", 10000.0)
+    base_swa := meta_float(g, "{a}.rope.freq_base_swa", 10000.0)
+    mut inv := [base.pow(-(2 * i).to_float() / nr.to_float()) for i in 0..nr / 2]
+    if g.tensors.contains("rope_freqs.weight")
+        rf := gvec(d, g, "rope_freqs.weight")?
+        inv = [inv[i] / rf[i] for i in 0..inv.len()]
+    mut ls := List[G4aLayer]()
+    for i in 0..nl
+        p := "blk.{i}"
+        ls.push(G4aLayer(
+            an: gvec(d, g, "{p}.attn_norm.weight")?,
+            q: glin(d, g, "{p}.attn_q")?,
+            qn: gvec(d, g, "{p}.attn_q_norm.weight")?,
+            o: glin(d, g, "{p}.attn_output")?,
+            pan: gvec(d, g, "{p}.post_attention_norm.weight")?,
+            fn_: gvec(d, g, "{p}.ffn_norm.weight")?,
+            fg: glin(d, g, "{p}.ffn_gate")?,
+            fu: glin(d, g, "{p}.ffn_up")?,
+            fd: glin(d, g, "{p}.ffn_down")?,
+            fpn: gvec(d, g, "{p}.post_ffw_norm.weight")?,
+            os: gvec(d, g, "{p}.layer_output_scale.weight")?[0],
+            swa: swa[i],
+            hd: if swa[i] then hd_swa else hd,
+        ))
+    ss := g4_kv_layer(m, g4, nb - 2)
+    sf := g4_kv_layer(m, g4, nb - 1)
+    if not m.layers[ss].swa or m.layers[sf].swa
+        return Fail(msg: "{path}: the main model's last two layers are not a window layer and a global one")
+    for l in ls
+        hm := if l.swa then g4.layers[ss].hd else g4.layers[sf].hd
+        if hm != l.hd or nh % m.cfg.n_kv != 0
+            return Fail(msg: "{path}: heads of {l.hd} over the main model's of {hm}")
+    e := G4Assist(
+        d: d,
+        bf: f16_table(),
+        embed: glin(d, g, "token_embd")?,
+        norm: gvec(d, g, "output_norm.weight")?,
+        pre: glin(d, g, "nextn.pre_projection")?,
+        post: glin(d, g, "nextn.post_projection")?,
+        ls: ls,
+        nh: nh,
+        eps: meta_float(g, "{a}.attention.layer_norm_rms_epsilon", 0.000001),
+        inv: inv,
+        inv_swa: [base_swa.pow(-(2 * i).to_float() / nr_swa.to_float()) for i in 0..nr_swa / 2],
+        src_swa: ss,
+        src_full: sf,
+    )
+    if e.embed.rows < m.cfg.vocab
+        return Fail(msg: "{path}: {e.embed.rows} tokens for the main model's {m.cfg.vocab}")
+    if g.tensors.contains("masked_embd_centroids.weight")
+        and g.tensors.contains("masked_embd_ordering")
+        cent := glin(d, g, "masked_embd_centroids")?
+        order := gints(d, g, "masked_embd_ordering")?
+        if cent.cols != e.embed.cols or order.len() != e.embed.rows or order.len() % cent.rows != 0
+            return Fail(msg: "{path}: an ordered embedding of {cent.rows} clusters over {order.len()} tokens")
+        if order.any(|t| t < 0 or t >= e.embed.rows)
+            return Fail(msg: "{path}: masked_embd_ordering names a token past the vocabulary")
+        rb := need(g.tensors, "token_embd.weight")?.nbytes / e.embed.rows
+        chunks := order.len() / ORDER_CHUNK
+        parts := [order_rows(d, e.embed, rb, order, i * ORDER_CHUNK) par for i in 0..chunks]
+        mut all := List[u8]()
+        for part in parts
+            all.push_bytes(part)
+        mut pe := e.embed
+        pe.woff = 0
+        mut ec := e
+        ec.cent = cent
+        ec.order = order
+        ec.pd = bytes.from_list(all)
+        ec.pe = pe
+        return ec
+    e
+
+## Clusters of the ordered embedding whose tokens get logits (Hugging Face's
+## `centroid_intermediate_top_k`).
+CENTROID_TOP_K := 32
+
+## `m`'s `n` rows from byte `woff`.
+fn sub_rows(m QLin, woff int, n int) QLin
+    mut r := m
+    r.woff = woff
+    r.rows = n
+    r
+
+## Tokens of the ordered embedding a task of its copy takes.
+ORDER_CHUNK := 4096
+
+## The rows of `m` (`rb` bytes each) of tokens `order[at..at + ORDER_CHUNK]`,
+## one after the other.
+fn order_rows(d bytes, m QLin, rb int, order List[int], at int) bytes
+    mut out := List[u8]()
+    for t in order[at..(at + ORDER_CHUNK).min(order.len())]
+        out.push_bytes(d[m.woff + t * rb..m.woff + (t + 1) * rb])
+    bytes.from_list(out)
+
+## An integer tensor (I32 or I64) of the file.
+fn gints(d bytes, g Gguf, name str) List[int] ! Fail
+    t := need(g.tensors, name)?
+    if t.dtype == "I32"
+        return [d.i32_le(t.off + 4 * i) for i in 0..t.nbytes / 4]
+    if t.dtype == "I64"
+        return [d.i64_le(t.off + 8 * i) for i in 0..t.nbytes / 8]
+    Fail(msg: "{name}: expected I32 or I64, found {t.dtype}")
+
+## The logits of the last norm's state `xn`: through the whole embedding, or
+## the ordered embedding's (Hugging Face's `Gemma4AssistantMaskedEmbedder`).
+fn g4a_logits(e G4Assist, xn List[float]) List[float]
+    cent := e.cent else return matvec(e.d, e.embed, e.bf, xn)
+    pe := e.pe else return matvec(e.d, e.embed, e.bf, xn)
+    pd := e.pd else return matvec(e.d, e.embed, e.bf, xn)
+    cl := matvec(e.d, cent, e.bf, xn)
+    per := e.order.len() / cl.len()
+    k := CENTROID_TOP_K.min(cl.len())
+    best := [i for i in 0..cl.len()].sorted(by: |i| -cl[i])[..k]
+    # The chosen clusters' runs of the copied rows, as one product.
+    rb := pd.len() / e.order.len()
+    subs := [sub_rows(pe, c * per * rb, per) for c in best]
+    yss := matvecs(pd, subs, e.bf, xn)
+    mut lo := yss[0][0]
+    for ys in yss
+        for y in ys
+            lo = lo.min(y)
+    mut out := [lo - 1.0 for _t in 0..e.embed.rows]
+    for i in 0..k
+        base := best[i] * per
+        for j in 0..per
+            out[e.order[base + j]] = yss[i][j]
+    out
+
+## A list of booleans of the metadata, `n` of them.
+fn meta_bools(d bytes, g Gguf, key str, n int) List[bool] ! Fail
+    v := g.meta.get(key) else return Fail(msg: "no {key}")
+    xs := gguf_ints(d, v)?
+    if xs.len() != n
+        return Fail(msg: "{key}: {xs.len()} values for {n} layers")
+    [x != 0 for x in xs]
+
+## The assistant's state: the main model (its taps, embedding and cache) and
+## what it spent.
+pub struct G4aState
+    e G4Assist
+    m Model
+    ns int
+    fed int
+    passes int
+    trace bool = false
+
+## The Gemma 4 assistant engine (`Drafter`).
+pub struct G4aDrafter
+    st ref G4aState
+
+pub fn g4a_drafter(e G4Assist, m Model) G4aDrafter
+    G4aDrafter(st: ref G4aState(
+        e: e,
+        m: m,
+        ns: 0,
+        fed: 0,
+        passes: 0,
+        trace: (env.get("AIL_LLM_E3_TRACE") else "") == "1",
+    ))
+
+## One step at position `pos` over the main model's first `n` positions:
+## token `tok` and hidden state `h`; gives the logits and the next `h`.
+fn g4a_step(e G4Assist, m Model, tok int, h List[float], pos int, n int)(List[float], List[float])
+    dim := m.cfg.dim
+    sc := dim.to_float().sqrt()
+    emb := dequant_row(m.d, m.embed, m.bf, tok)
+    x0 := [emb[i] * sc for i in 0..dim]
+    mut x := matvec(e.d, e.pre, e.bf, x0.concat(h))
+    p := pos.to_float()
+    for l in e.ls
+        hn := rms(x, l.an, e.eps)
+        mut q := heads_norm(matvec(e.d, l.q, e.bf, hn), e.nh, l.hd, l.qn, e.eps)
+        inv := if l.swa then e.inv_swa else e.inv
+        cs := [(p * f).cos() for f in inv]
+        sn := [(p * f).sin() for f in inv]
+        rope_part(mut q, e.nh, l.hd, l.hd, cs, sn)
+        li := if l.swa then 0 else 1
+        src := if l.swa then e.src_swa else e.src_full
+        # The query sits at `pos`, after the `n` cached positions.
+        mut ao := att_opt(m.cfg, m.layers[src], n + 1)
+        ao.scale = 1.0
+        att := attention_ao(q, m.taps.kv[li], n, e.nh, m.cfg.n_kv, l.hd, ao)
+        o := rms(matvec(e.d, l.o, e.bf, att), l.pan, e.eps)
+        r := [o[i] + x[i] for i in 0..x.len()]
+        fin := rms(r, l.fn_, e.eps)
+        gu := matvecs(e.d, [l.fg, l.fu], e.bf, fin)
+        dn := rms(matvec(e.d, l.fd, e.bf, gelu_mul(gu[0], gu[1], GG_EXACT)), l.fpn, e.eps)
+        x = [(dn[i] + r[i]) * l.os for i in 0..r.len()]
+    xn := rms(x, e.norm, e.eps)
+    (g4a_logits(e, xn), matvec(e.d, e.post, e.bf, xn))
+
+impl Drafter for G4aDrafter
+    fn propose(self, seq List[int], k int, min_p int, stop Atomic[bool]) Proposal
+        st := self.st
+        t0 := time.mono_ns()
+        mut out := Proposal(toks: [], probs: [])
+        nn := seq.len()
+        e := st.e
+        m := st.m
+        # The main model's state at N - 2 and its cache up to there.
+        if nn < 2 or nn - 2 >= m.taps.f.len() or m.taps.kv.len() != 2
+            return out
+        if m.taps.f[nn - 2].len() != m.cfg.dim
+            return out
+        mut h := final_norm(m, m.taps.f[nn - 2])
+        mut tok := seq[nn - 1]
+        vocab := m.cfg.vocab
+        while out.toks.len() < k and not stop.load()
+            lg, hx := g4a_step(e, m, tok, h, nn - 1, nn - 1)
+            st.fed += 1
+            t, pr := top(lg[..vocab])
+            if pr < min_p
+                break
+            out.toks.push(t)
+            out.probs.push(pr)
+            tok = t
+            h = hx
+        st.passes += 1
+        if st.trace
+            io.eprint("gemma4-assistant: after {nn} tokens: {out.toks.map(|t| t.to_str()).join(" ")}")
+        st.ns += time.mono_ns() - t0
+        out
+
+    fn accept(self, seq List[int])
+        _n := seq.len()
+
+    fn reset(self)
+        self.st.passes += 0
+
+    fn spent(self) HelperSpent
+        HelperSpent(ns: self.st.ns, fed: self.st.fed, passes: self.st.passes)

@@ -1,0 +1,1769 @@
+use std.env
+use std.gpu
+use std.gpu.token as gtk
+use std.time
+
+# `--gpu-token std` and `--gpu-token std1`: a whole decode token through AIL's
+# standard module `std.gpu.token` (std.gpu.45 to std.gpu.49, ADR 1438 of AIL)
+# instead of ail-llm's own plan (gtok.ail). The module owns the jobs, the
+# caches and the scratch; ail-llm gives it the model's bytes (`QPart`s sliced
+# from the weights file), the norms, and for each token the embedding row,
+# which it makes on the CPU. A token is one `Decoder.step`: one command buffer
+# and a read of four bytes (the argmax); `read_logits` when sampling needs
+# them. A prompt goes through the module's `Prefiller` (std.gpu.51) in batches.
+#
+# The numbers are std.gpu.49's: the f32 profile in its fused form (RMSNorm in
+# mode 1, `attn_softmax16`, the device trees, and with one digit the packing's
+# rounding correction of std.gpu.44). These are the numbers of ail-llm's own
+# CPU twin of the fused forms (`tok32_cpu` with `fused` and the form's planes),
+# so the load check compares the logits bit for bit.
+
+## The `planes` of `--gpu-token NAME` through std.gpu.token: `std` three (the
+## exact packing), `std1` one (std.gpu.44's packing and correction), and the
+## float modes of std.gpu.52, which are not bit exact: `stdf` 0 (the weights
+## dequantised in registers, `f32` activations, fused multiply-adds, no
+## packing) and `stdh` -1 (the same with half-precision activations).
+pub fn std_planes(name str) int?
+    if name == "std"
+        return 3
+    if name == "std1"
+        return 1
+    if name == "stdf"
+        return 0
+    if name == "stdh"
+        return -1
+    none
+
+## The digit planes of the CPU twin that stands for std.gpu.token's `planes`:
+## the float modes have no twin of their own and are compared with, and where
+## there is no device replaced by, the three-digit one.
+fn twin_planes(planes int) int
+    if planes <= 0 then 3 else planes
+
+## The std.gpu.token decoder (`dec`), or `none` where the CPU twin stands in
+## for it (`AIL_LLM_TOKEN_CPU=1`): the same calls, the twin's numbers.
+pub struct SDev
+    dec gtk.Decoder?
+    ## The batched prompt pass over `dec` (std.gpu.51), batches of up to
+    ## `std_batch()` tokens.
+    pf gtk.Prefiller?
+    ## The decoder's `planes` (`std_planes`).
+    planes int
+    dev_name str
+    upload_ms int
+    ## The CPU stand-in of the device's plan for a K-quant file
+    ## (`AIL_LLM_TOKEN_CPU=1`, gstd_dense.ail), else `none`.
+    sim SSim? = none
+
+## The decoder's config for model `m` with `planes` digits and `maxn` cached
+## positions: `sfmt` 1 for bfloat16 scales and biases, 0 for halves; the MLX
+## middle weight 7.5 (std.gpu.44); the vocabulary is the head's rows.
+fn std_cfg(m Model, planes int, maxn int) gtk.TokenCfg
+    c := m.cfg
+    if std_kq(m)
+        if p := std_plan_opt(m)
+            return std_cfg_plan(m, p, planes, maxn)
+    gtk.TokenCfg(
+        dim: c.dim,
+        nh: c.n_heads,
+        nkv: c.n_kv,
+        hd: c.hd,
+        ffn: c.ffn,
+        layers: c.n_layers,
+        vocab: m.head.rows,
+        group: if std_kq(m) then 64 else c.group,
+        maxn: maxn,
+        planes: planes,
+        sfmt: if not std_kq(m) and m.bf[0x3f80] == 1.0 then 1 else 0,
+        eps: c.eps,
+        theta: c.theta,
+        mid: TOK_MID,
+        freqs: if std_plain_freqs(m) then [] else m.inv_freq,
+        act: if c.act == ACT_GELU_TANH then 1 else 0,
+        att_scale: c.att_scale,
+        att_cap: c.att_softcap,
+        swa: c.swa,
+        freqs_swa: m.inv_swa,
+    )
+
+## `std_cfg` of a K-quant file by its plan (gstd_dense.ail): the plan's
+## tables, window and scale.
+fn std_cfg_plan(m Model, p StdPlan, planes int, maxn int) gtk.TokenCfg
+    c := m.cfg
+    gtk.TokenCfg(
+        dim: c.dim,
+        nh: c.n_heads,
+        nkv: c.n_kv,
+        hd: c.hd,
+        ffn: c.ffn,
+        layers: c.n_layers,
+        vocab: m.head.rows,
+        group: 64,
+        maxn: maxn,
+        planes: planes,
+        sfmt: 0,
+        eps: c.eps,
+        theta: c.theta,
+        mid: TOK_MID,
+        freqs: p.freqs,
+        act: std_act(m),
+        att_scale: p.att_scale,
+        att_cap: c.att_softcap,
+        swa: p.swa,
+        freqs_swa: p.freqs_swa,
+        res_scale: p.res_scale,
+        norm_ln: c.norm_ln,
+        lnf_b: m.norm_b,
+        parallel: c.parallel,
+        alibi: std_slopes(m),
+    )
+
+## Matrix `q` of the weights file as a `QPart` (std.gpu.45): `rows * cols / 2`
+## bytes of packed 4-bit weights, `rows * cols / group` two-byte scales and as
+## many biases, in the file's format, and the output bias.
+fn std_part(m Model, q QLin) gtk.QPart
+    gpr := q.cols / q.group
+    gtk.QPart(
+        rows: q.rows,
+        w: m.d[q.woff..q.woff + q.rows * (q.cols / 2)],
+        sc: m.d[q.soff..q.soff + q.rows * gpr * 2],
+        bi: m.d[q.boff..q.boff + q.rows * gpr * 2],
+        bias: q.bias,
+    )
+
+## Whether every matrix of `m` is a GGUF Q4_K or Q6_K one: the K-quant
+## products of std.gpu.53 (the float modes only), the blocks as the file
+## holds them.
+fn std_kq(m Model) bool
+    if m.head.fmt != FMT_Q4_K and m.head.fmt != FMT_Q6_K
+        return false
+    for l in m.layers
+        for q in [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
+            if q.fmt != FMT_Q4_K and q.fmt != FMT_Q6_K
+                return false
+    true
+
+## Matrix `q` of a GGUF file as a `KPart` (std.gpu.53): `rows * cols / 256`
+## super-blocks of 144 (Q4_K) or 210 (Q6_K) bytes, and the output bias.
+fn std_kpart(m Model, q QLin) gtk.KPart
+    gtk.KPart(
+        fmt: if q.fmt == FMT_Q4_K then 4 else 6,
+        rows: q.rows,
+        w: m.d[q.woff..q.woff + q.rows * (q.cols / 256) * kblock_bytes(q.fmt)],
+        bias: q.bias,
+    )
+
+## The file row that row `r` of a query or key matrix comes from in
+## Hugging Face's order, the file in llama.cpp's (`Config.rope_perm`): in each
+## head of `hd` rows, row `i` of the first half is the file's row `2 i` and row
+## `half + i` its row `2 i + 1` (`unperm` on the rows).
+fn hf_row(r int, hd int) int
+    j := r % hd
+    half := hd / 2
+    r - j + (if j < half then 2 * j else 2 * (j - half) + 1)
+
+## `std_kpart` of a query or key matrix of a file in llama.cpp's rotation
+## order, its rows (and bias) put in Hugging Face's (`hf_row`): the device's
+## rotation then turns the pairs the CPU's turns after `unperm`. A K-quant row
+## is whole super-blocks, so the rows move as they are, value for value.
+fn std_kpart_hf(m Model, q QLin) gtk.KPart
+    rb := (q.cols / 256) * kblock_bytes(q.fmt)
+    src := [hf_row(r, m.cfg.hd) for r in 0..q.rows]
+    gtk.KPart(
+        fmt: if q.fmt == FMT_Q4_K then 4 else 6,
+        rows: q.rows,
+        w: join_pairs([m.d[q.woff + s * rb..q.woff + (s + 1) * rb] for s in src]),
+        bias: if q.bias.is_empty() then q.bias else [q.bias[s] for s in src],
+    )
+
+## A layer's q, k and v stacked on the device (`std_mat`); with the file in
+## llama.cpp's rotation order the q and k rows are copied in Hugging Face's
+## (`std_kpart_hf`), and v stays as the file holds it.
+fn std_qkv(dev gpu.Device, m Model, l Layer, parts bool) gtk.QMat ! Fail
+    if std_kq(m)
+        if p := std_plan_opt(m)
+            if std_plan_same(p)
+                return std_mat(dev, m, m.cfg.dim, [l.q, l.k, l.v], parts)
+            # The plan's order (gstd_dense.ail): llama.cpp's rotation order
+            # and a partial rotation's still features moved.
+            k := gtk.upload_kmat(dev, m.cfg.dim, [
+                std_kpart_rows(m, l.q, std_rows(p, m.cfg.n_heads)),
+                std_kpart_rows(m, l.k, std_rows(p, m.cfg.n_kv)),
+                std_kpart(m, l.v),
+            ]) else err
+                return gerr(err)
+            return k
+    if not m.cfg.rope_perm
+        return std_mat(dev, m, m.cfg.dim, [l.q, l.k, l.v], parts)
+    k := gtk.upload_kmat(dev, m.cfg.dim, [
+        std_kpart_hf(m, l.q),
+        std_kpart_hf(m, l.k),
+        std_kpart(m, l.v),
+    ]) else err
+        return gerr(err)
+    k
+
+## The matrices `qs` stacked on the device as one product of `cols` columns:
+## MLX parts (std.gpu.45) or K-quant ones (std.gpu.53).
+fn std_mat(dev gpu.Device, m Model, cols int, qs List[QLin], parts bool) gtk.QMat ! Fail
+    if std_map_off()
+        if qs[0].fmt == FMT_MLX
+            return qmat(dev, cols, [std_part(m, q) for q in qs])
+        k := gtk.upload_kmat(dev, cols, [std_kpart(m, q) for q in qs]) else err
+            return gerr(err)
+        return k
+    # From the mapped file (std.gpu.54): on Metal every part is the file's own
+    # pages, with no copy, when its offset is a multiple of 16 (`ail-llm
+    # align`). A stacked MLX matrix (q, k, v; gate, up) is copied once into one
+    # buffer (one product); `AIL_LLM_GPU_PARTS=1` keeps it in its mapped parts
+    # instead, a product a part (`upload_qmat_parts_at`): on an M2 the 7B
+    # owns 0.64 GB rather than 3.05 and loads in 16 s rather than 25 to 30,
+    # and decodes 2 to 4% slower. Parts run only in the float modes with
+    # groups of a multiple of 32 (`parts`).
+    if qs[0].fmt == FMT_MLX
+        spans := [std_span(q) for q in qs]
+        mut ok64 := true
+        for i in 0..qs.len() - 1
+            ok64 = ok64 and qs[i].rows % 64 == 0
+        if not std_parts_on() or not ok64 or not parts
+            q := gtk.upload_qmat_at(dev, m.d, cols, spans) else err
+                return gerr(err)
+            return q
+        q := gtk.upload_qmat_parts_at(dev, m.d, cols, spans) else err
+            return gerr(err)
+        return q
+    k := gtk.upload_kmat_at(dev, m.d, cols, [std_kspan(q) for q in qs]) else err
+        return gerr(err)
+    k
+
+## `AIL_LLM_GPU_PARTS=1`: a stacked MLX matrix kept as mapped parts (a
+## product a part, no copy) rather than copied into one buffer: the memory
+## mode for a model near the machine's memory.
+fn std_parts_on() bool
+    (env.get("AIL_LLM_GPU_PARTS") else "") == "1"
+
+## `AIL_LLM_GPU_MAP=0`: the matrices copied to the device through `bytes`, as
+## before std.gpu.54 (to time the two against each other).
+fn std_map_off() bool
+    (env.get("AIL_LLM_GPU_MAP") else "") == "0"
+
+## `std_part` as ranges of the mapped model file (std.gpu.54).
+fn std_span(q QLin) gtk.QSpan
+    gpr := q.cols / q.group
+    gtk.QSpan(
+        rows: q.rows,
+        w: gtk.Span(off: q.woff, len: q.rows * (q.cols / 2)),
+        sc: gtk.Span(off: q.soff, len: q.rows * gpr * 2),
+        bi: gtk.Span(off: q.boff, len: q.rows * gpr * 2),
+        bias: q.bias,
+    )
+
+## `std_kpart` as a range of the mapped model file (std.gpu.54).
+fn std_kspan(q QLin) gtk.KSpan
+    gtk.KSpan(
+        fmt: if q.fmt == FMT_Q4_K then 4 else 6,
+        rows: q.rows,
+        w: gtk.Span(off: q.woff, len: q.rows * (q.cols / 256) * kblock_bytes(q.fmt)),
+        bias: q.bias,
+    )
+
+## The parts of each of a layer's four products as the decoder stacks them:
+## q, k and v; o; gate and up; down.
+fn std_layer_parts(m Model, li int) List[List[gtk.QPart]]
+    l := m.layers[li]
+    [
+        [std_part(m, l.q), std_part(m, l.k), std_part(m, l.v)],
+        [std_part(m, l.o)],
+        [std_part(m, l.gate), std_part(m, l.up)],
+        [std_part(m, l.down)],
+    ]
+
+## Why model `m` cannot run through std.gpu.token, or "": the fused forms'
+## limits (`tok_fits`) and a row of at most 512 groups (std.gpu.47, which the
+## module asserts).
+fn std_fits(m Model, v TokVar) str
+    if std_kq(m)
+        return std_fits_kq(m)
+    why := tok_fits(m, v)
+    if why != ""
+        return why
+    c := m.cfg
+    if c.dim / c.group > 512 or c.ffn / c.group > 512
+        return "a row of more than 512 groups (std.gpu.47)"
+    if m.head.fmt != FMT_MLX or m.head.bits != 4
+        return "only 4-bit MLX weights run in std.gpu.token"
+    for l in m.layers
+        for q in [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
+            if q.fmt != FMT_MLX or q.bits != 4 or q.group != c.group
+                return "only 4-bit MLX weights of the model's group run in std.gpu.token"
+    ""
+
+## `std_fits` for a GGUF file of Q4_K and Q6_K matrices (std.gpu.53): whole
+## super-blocks of 256 columns, the heads as std.gpu.46 takes them.
+fn std_fits_kq(m Model) str
+    c := m.cfg
+    if c.hd % 4 != 0 or (c.n_heads * c.hd) % 256 != 0
+        return "a head must be a multiple of 4 wide and the heads whole K-quant blocks"
+    if c.n_heads % c.n_kv != 0
+        return "the query heads must share the KV heads evenly"
+    if c.dim % 256 != 0 or c.ffn % 256 != 0
+        return "a K-quant row is whole blocks of 256 columns (std.gpu.53)"
+    std_dense_why(m)
+
+## Whether `m`'s rotation frequencies are `theta`'s alone, as std.gpu.token
+## builds its tables: not where the file scales them (Llama 3's
+## `rope_freqs`, YaRN).
+fn std_plain_freqs(m Model) bool
+    c := m.cfg
+    half := c.hd / 2
+    if m.inv_freq.len() != half
+        return false
+    for i in 0..half
+        if m.inv_freq[i] != 1.0 / c.theta.pow(2.0 * i.to_float() / c.hd.to_float())
+            return false
+    true
+
+## The embedded input of token `tok` at position `pos` as the device takes
+## it: the dequantized row times the model's embedding scale (`scale_emb`),
+## with the learned position row and the embedding norm where the model has
+## them (`embed_at`), rounded to `f32` (the twin's `x`).
+fn std_embed(m Model, tok int, pos int) List[float]
+    to64(to32(embed_at(m, tok, pos)))
+
+fn qmat(dev gpu.Device, cols int, parts List[gtk.QPart]) gtk.QMat ! Fail
+    q := gtk.upload_qmat(dev, cols, parts) else err
+        return gerr(err)
+    q
+
+fn f32buf(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
+    b := gtk.upload_f32(dev, xs) else err
+        return gerr(err)
+    b
+
+## Opens the device and the decoder of model `m`: the matrices uploaded as the
+## file holds them, then `open_decoder` (the kernels and the caches).
+fn std_open(m Model, planes int, maxn int) SDev ! Fail
+    dev := gpu.open() else err
+        return gerr(err)
+    t0 := time.mono_ns()
+    c := m.cfg
+    parts := planes <= 0 and c.group % 32 == 0
+    plan := if std_kq(m) then std_plan_opt(m) else none
+    mut ls := List[gtk.TokenLayer]()
+    for li in 0..c.n_layers
+        l := m.layers[li]
+        if p := plan
+            ls.push(gtk.TokenLayer(
+                qkv: std_qkv(dev, m, l, parts)?,
+                o: std_mat(dev, m, c.n_heads * c.hd, [l.o], parts)?,
+                gu: std_mat(dev, m, c.dim, if l.gated then [l.gate, l.up] else [l.up], parts)?,
+                down: std_mat(dev, m, c.ffn, [l.down], parts)?,
+                ln1: f32buf(dev, std_norm_ws(m, l.ln1))?,
+                ln2: f32buf(dev, std_norm_ws(m, l.ln2))?,
+                pre1: std_pre1(c, l),
+                pre2: std_pre2(c, l),
+                ln1b: l.ln1b,
+                ln2b: l.ln2b,
+                gated: l.gated,
+                qn: std_norm_w(p, l.qn, c.n_heads),
+                kn: std_norm_w(p, l.kn, c.n_kv),
+                post1: l.post1,
+                post2: l.post2,
+                swa: p.alt[li],
+            ))
+            continue
+        ls.push(gtk.TokenLayer(
+            qkv: std_qkv(dev, m, l, parts)?,
+            o: std_mat(dev, m, c.n_heads * c.hd, [l.o], parts)?,
+            gu: std_mat(dev, m, c.dim, [l.gate, l.up], parts)?,
+            down: std_mat(dev, m, c.ffn, [l.down], parts)?,
+            ln1: f32buf(dev, l.ln1)?,
+            ln2: f32buf(dev, l.ln2)?,
+            qn: l.qn,
+            kn: l.kn,
+            post1: l.post1,
+            post2: l.post2,
+            swa: l.swa and c.swa > 0,
+        ))
+    lnf := f32buf(dev, if plan != none then std_norm_ws(m, m.norm) else m.norm)?
+    head := std_mat(dev, m, c.dim, [m.head], parts)?
+    dec := gtk.open_decoder(dev, std_cfg(m, planes, maxn), ls, lnf, head) else err
+        return gerr(err)
+    # `AIL_LLM_GPU_PREFILL=0` keeps a float mode's prompt a step a token (its
+    # batches are the float batched product, std.gpu.55, K-quant matrices
+    # included: the steps' tokens within the float mode's error).
+    if planes <= 0 and std_prefill_off()
+        return SDev(
+            dec: dec,
+            pf: none,
+            planes: planes,
+            dev_name: "{dev.name()} ({gpu_host(dev)})",
+            upload_ms: (time.mono_ns() - t0) / 1000000,
+        )
+    pf := gtk.open_prefiller(dec, std_batch()) else err
+        return gerr(err)
+    SDev(
+        dec: dec,
+        pf: pf,
+        planes: planes,
+        dev_name: "{dev.name()} ({gpu_host(dev)})",
+        upload_ms: (time.mono_ns() - t0) / 1000000,
+    )
+
+## `AIL_LLM_GPU_PREFILL=0`: the float modes' prompts a step a token.
+fn std_prefill_off() bool
+    (env.get("AIL_LLM_GPU_PREFILL") else "") == "0"
+
+## `AIL_LLM_GPU_FLOAT_DRAFT=1`: lookup drafts in the float forms too, checked
+## by a batched pass (std.gpu.55). A pass's numbers are a step's within the
+## float mode's error, so the tokens are not promised to be those of steps.
+fn std_float_draft() bool
+    (env.get("AIL_LLM_GPU_FLOAT_DRAFT") else "") == "1"
+
+## Token `tok` at position `pos` through std.gpu.token: the embedding on the
+## CPU (`up`), one `step` (`gpu`: the write, the command buffer, the four
+## bytes) and with `want` 2 `read_logits` (`read`). `want` as in `TokOut`, and 3
+## gives the token alone (no logits list). With
+## no decoder the CPU twin runs in its place from the same input, its cache cut
+## back to `pos` (std's `step` overwrites the cache at `pos` the same way).
+fn sdev_token(m Model, dt DTok, sd SDev, tok int, pos int, want int) TokOut ! Fail
+    if pos < 0 or pos >= dt.maxn
+        return Fail(msg: "the device cache holds {dt.maxn} positions")
+    vocab := m.head.rows
+    t0 := time.mono_ns()
+    x := std_embed(m, tok, pos)
+    t1 := time.mono_ns()
+    mut r := -1
+    mut ys := List[float]()
+    mut t2 := t1
+    if dec := sd.dec
+        r = sd_step(sd, dec, x, pos)?
+        t2 = time.mono_ns()
+        if want == 2
+            ys = sd_logits(m, sd, dec)?
+    elif sim := sd.sim
+        lg := ssim_step(m, sim, x, pos)
+        r = argmax(lg)
+        t2 = time.mono_ns()
+        if want == 2
+            ys = lg
+    else
+        mut kv := dt.st.kv
+        if kv.n > pos
+            k32_cut(mut kv, pos, m.cfg.n_kv * m.cfg.hd)
+        if kv.n != pos
+            return Fail(msg: "the CPU twin's cache holds {kv.n} positions, not {pos}")
+        o := tok32_cpu_x(m, dt.var, mut kv, to32(x), true)
+        dt.st.kv = kv
+        r = argmax32(o.logits)
+        t2 = time.mono_ns()
+        if want == 2
+            ys = to64(o.logits)
+    t3 := time.mono_ns()
+    t := TTimes(up: t1 - t0, gpu: t2 - t1, read: t3 - t2)
+    if want == 0
+        return TokOut(logits: [], tok: -1, t: t)
+    if r < 0 or r >= vocab
+        return Fail(msg: "the device's argmax {r} is out of range")
+    if want == 1
+        mut only := [-float.INF for _i in 0..vocab]
+        only[r] = 0.0
+        return TokOut(logits: only, tok: r, t: t)
+    TokOut(logits: ys, tok: r, t: t)
+
+## One token through the device's `Decoder.step` (a model with options
+## runs the step's own plan, std.gpu.62).
+fn sd_step(sd SDev, dec gtk.Decoder, x List[float], pos int) int ! Fail
+    r := dec.step(x, pos) else err
+        return gerr(err)
+    r
+
+## The logits of the token `sd_step` ran last, through the model's logit
+## scale and final soft cap (`cap_logits`; the device's argmax is the same).
+fn sd_logits(m Model, sd SDev, dec gtk.Decoder) List[float] ! Fail
+    lg := dec.read_logits() else err
+        return gerr(err)
+    cap_logits(m, lg)
+
+## Tokens a batch of the prompt pass by default (std.gpu.51 allows up to
+## 1024; past 64 the products take the whole batch and the attention runs in
+## sub-batches of 64).
+STD_BATCH := 512
+
+## Tokens a batch of the prompt pass: `AIL_LLM_PREFILL_BATCH=N` (1 to 1024;
+## 64 is the old size), else `STD_BATCH`. The device memory grows by about
+## 156 KiB a token of the batch on the 1.5B shape (docs/USAGE.md).
+fn std_batch() int
+    n := (env.get("AIL_LLM_PREFILL_BATCH") else "").to_int() else 0
+    if n >= 1 and n <= 1024 then n else STD_BATCH
+
+## Tokens a draft pass holds at most (the chosen token and its drafts): small,
+## so a draft never takes the big batches' path.
+STD_DRAFT_BATCH := 64
+
+## Prompt tokens `toks` at positions `pos0 ..`, `want` on the last. On the
+## device they go through std.gpu.token's `Prefiller` in batches of up to
+## `std_batch()` (the weights read once a batch; the numbers of `step` at
+## every position, std.gpu.51), the head only on the last batch and only when
+## the pass chooses the next token; the batches before it are submitted with no
+## head, so the CPU embeds the next one while the device runs. The pass gives
+## the chosen token and no logits, so with `want` 2 the last token goes as a
+## `step`. The CPU twin, standing in, takes a step a token.
+fn sdev_prefill(m Model, dt DTok, sd SDev, toks List[int], pos0 int, want int) TokOut ! Fail
+    requires toks.len() >= 1
+    if pos0 + toks.len() > dt.maxn
+        return Fail(msg: "the device cache holds {dt.maxn} positions")
+    mut t := no_times()
+    mut out := TokOut(logits: [], tok: -1, t: no_times())
+    mut done := 0
+    if pf0 := sd.pf
+        mut pf := pf0
+        # With every logit wanted the last token is a step; else the pass ends on
+        # it. In a float mode the last token is a step too, so the token after
+        # the prompt is chosen from the float numbers, as every later one.
+        upto := if want == 2 or sd.planes <= 0 then toks.len() - 1 else toks.len()
+        batch := pf.nmax
+        mut last := -1
+        # The batches whose next token is not wanted run with no head and are
+        # only submitted, so the next batch is embedded while the device runs
+        # (std.gpu.51's `submit`); `AIL_LLM_GPU_PREFILL_SUBMIT=0` runs every
+        # batch with its head and waits, as before.
+        sub := (env.get("AIL_LLM_GPU_PREFILL_SUBMIT") else "") != "0"
+        while done < upto
+            n := (upto - done).min(batch)
+            head := not sub or (done + n == toks.len() and want != 0)
+            t0 := time.mono_ns()
+            # `embed_at` as is: the pass rounds to `f32` as `std_embed` does
+            xs := [embed_at(m, toks[done + i], pos0 + done + i) for i in 0..n]
+            t1 := time.mono_ns()
+            if head
+                got := pf.run(xs, pos0 + done, false) else err
+                    return gerr(err)
+                last = got.last() else -1
+            else
+                pf.submit(xs, pos0 + done) else err
+                    return gerr(err)
+            t2 := time.mono_ns()
+            t = TTimes(up: t.up + t1 - t0, gpu: t.gpu + t2 - t1, read: t.read)
+            done += n
+        t3 := time.mono_ns()
+        pf.finish() else err
+            return gerr(err)
+        t = TTimes(up: t.up, gpu: t.gpu + time.mono_ns() - t3, read: t.read)
+        if done == toks.len()
+            if want == 0
+                return TokOut(logits: [], tok: -1, t: t)
+            vocab := m.head.rows
+            if last < 0 or last >= vocab
+                return Fail(msg: "the device's argmax {last} is out of range")
+            mut only := [-float.INF for _i in 0..vocab]
+            only[last] = 0.0
+            return TokOut(logits: only, tok: last, t: t)
+    for i in done..toks.len()
+        out = sdev_token(m, dt, sd, toks[i], pos0 + i, if i + 1 == toks.len() then want else 0)?
+        t = TTimes(up: t.up + out.t.up, gpu: t.gpu + out.t.gpu, read: t.read + out.t.read)
+    TokOut(logits: out.logits, tok: out.tok, t: t)
+
+## A draft pass: `toks` (the chosen token, then drafted ones) at positions
+## `pos0 ..` in one batch of std.gpu.token's `Prefiller` with `all`, the
+## weights read once for all of them: the token the model chooses after each.
+## The numbers at every position are those of `step` (std.gpu.49, std.gpu.51),
+## so the picks are those of feeding the same tokens a step each; the caches
+## past a refused draft are written again by whatever is fed there next. The
+## CPU twin, standing in, takes a step a token.
+fn sdev_draft(m Model, dt DTok, sd SDev, toks List[int], pos0 int) List[int] ! Fail
+    requires toks.len() >= 1 and toks.len() <= STD_DRAFT_BATCH
+    if pos0 + toks.len() > dt.maxn
+        return Fail(msg: "the device cache holds {dt.maxn} positions")
+    vocab := m.head.rows
+    mut picks := List[int]()
+    if pf0 := sd.pf
+        mut pf := pf0
+        # `embed_at` as is: the pass rounds to `f32` as `std_embed` does
+        xs := [embed_at(m, toks[i], pos0 + i) for i in 0..toks.len()]
+        got := pf.run(xs, pos0, true) else err
+            return gerr(err)
+        picks = got
+    else
+        for i in 0..toks.len()
+            o := sdev_token(m, dt, sd, toks[i], pos0 + i, 1)?
+            picks.push(o.tok)
+    if picks.len() != toks.len()
+        return Fail(msg: "the draft pass gave {picks.len()} tokens for {toks.len()}")
+    for r in picks
+        if r < 0 or r >= vocab
+            return Fail(msg: "the device's argmax {r} is out of range")
+    picks
+
+## `AIL_LLM_GPU_TREE`: lookup drafts with two candidates checked as one
+## token tree (`Prefiller.run_tree`, std.gpu.51) in the half-precision float
+## mode (`stdh`; `tree_ok`), which turns the float forms' drafts on as
+## `AIL_LLM_GPU_FLOAT_DRAFT=1` does. `1`: the chooser adds the second
+## candidate's tokens where they raise the tokens a second
+## (`DraftPol.branch_size`); `force` (testing only): wherever there is a
+## second candidate, as long as the first. Unset or anything else: 0, none.
+fn std_tree_mode() int
+    v := env.get("AIL_LLM_GPU_TREE") else ""
+    if v == "force"
+        return 2
+    if v == "1" then 1 else 0
+
+## Whether the float forms draft: `AIL_LLM_GPU_FLOAT_DRAFT=1` or a tree mode.
+fn std_float_drafts() bool
+    std_float_draft() or std_tree_mode() > 0
+
+## Whether a tree of `ntok` tokens at `pos0 ..` can be checked in one pass:
+## the batched pass's `tree_ok` (half-precision activations, positions inside
+## the cache, no model options). Where the CPU twin or a lone decoder stands
+## in, every branch is stepped on its own (`sdev_tree`), in `stdh` only, as
+## on the device.
+fn sdev_tree_ok(sd SDev, pos0 int, ntok int) bool
+    if ntok > STD_BATCH
+        return false
+    if pf := sd.pf
+        return pf.tree_ok(pos0, ntok)
+    sd.planes < 0 and sd.sim == none
+
+## A tree pass: the tokens `toks` (node 0 the chosen token, at `pos0`; each
+## node's parent in `up`, -1 for node 0, a parent before its children, as
+## `tree_of` makes them) in one `Prefiller.run_tree`: the token the model
+## chooses after each node, the node at `pos0` plus its depth and attending
+## to the cache and its ancestors (std.gpu.51; within the float mode's error
+## of stepping its branch). The cache slots `pos0 ..` then hold every node:
+## `sdev_keep` puts the chosen branch in place. With no batched pass (the CPU
+## twin standing in) each node's branch is stepped from `pos0`, so the picks
+## are those of steps.
+fn sdev_tree(m Model, dt DTok, sd SDev, toks List[int], up List[int], pos0 int) List[int] ! Fail
+    requires toks.len() >= 1 and toks.len() == up.len()
+    if not sdev_tree_ok(sd, pos0, toks.len())
+        return Fail(msg: "a tree of {toks.len()} tokens at {pos0} does not fit the batched pass")
+    vocab := m.head.rows
+    mut picks := List[int]()
+    if pf0 := sd.pf
+        mut pf := pf0
+        depth := tree_depths(up)
+        xs := [std_embed(m, toks[i], pos0 + depth[i]) for i in 0..toks.len()]
+        got := pf.run_tree(xs, pos0, up) else err
+            return gerr(err)
+        picks = got
+    else
+        for i in 0..toks.len()
+            path := tree_path(up, i)
+            # The twin's cache holds node i - 1's branch: a child of it takes one
+            # step, any other node its branch again from `pos0`.
+            from := if i > 0 and up[i] == i - 1 then path.len() - 1 else 0
+            mut o := TokOut(logits: [], tok: -1, t: no_times())
+            for j in from..path.len()
+                o = sdev_token(
+                    m,
+                    dt,
+                    sd,
+                    toks[path[j]],
+                    pos0 + j,
+                    if j + 1 == path.len() then 1 else 0,
+                )?
+            picks.push(o.tok)
+    if picks.len() != toks.len()
+        return Fail(msg: "the tree pass gave {picks.len()} tokens for {toks.len()}")
+    for r in picks
+        if r < 0 or r >= vocab
+            return Fail(msg: "the device's argmax {r} is out of range")
+    picks
+
+## After `sdev_tree` at `pos0`: the chosen branch `path` (node indices from 0,
+## `tree_walk`) moved into the cache slots `pos0 ..` (`Prefiller.keep`; free
+## when it is nodes `0, 1, ..` already). The twin standing in steps the branch
+## again.
+fn sdev_keep(m Model, dt DTok, sd SDev, toks List[int], path List[int], pos0 int) ! Fail
+    if pf0 := sd.pf
+        mut pf := pf0
+        pf.keep(pos0, path) else err
+            return gerr(err)
+        return
+    for j in 0..path.len()
+        _ := sdev_token(m, dt, sd, toks[path[j]], pos0 + j, 0)?
+
+## What a tree pass chose: the branch (`tree_walk`), now in the cache, and
+## the tokens known to come next.
+struct TreeOut
+    path List[int]
+    got List[int]
+
+## A tree pass (`sdev_tree`), its walk (`tree_walk`) and the chosen branch
+## kept (`sdev_keep`).
+fn sdev_tree_keep(m Model, dt DTok, sd SDev, toks List[int], up List[int], pos0 int) TreeOut ! Fail
+    picks := sdev_tree(m, dt, sd, toks, up, pos0)?
+    path, got := tree_walk(toks, up, picks)
+    sdev_keep(m, dt, sd, toks, path, pos0)?
+    TreeOut(path: path, got: got)
+
+## The depth of every node of a tree given by its parents (`tree_of`).
+fn tree_depths(up List[int]) List[int]
+    mut d := List[int]()
+    for i in 0..up.len()
+        d.push(if up[i] < 0 then 0 else d[up[i]] + 1)
+    d
+
+## The nodes from the root to node `i`, root first.
+fn tree_path(up List[int], i int) List[int]
+    mut p := List[int]()
+    mut at := i
+    while at >= 0
+        p.push(at)
+        at = up[at]
+    p.reverse()
+    p
+
+## The token tree of the drafts `ds` behind the token `root` (node 0): each
+## draft a path from the root, a prefix drafts share made once. For each node
+## its token and its parent (-1 for the root); a parent comes before its
+## children, and the first draft's nodes are `1..` in order (so when its
+## branch is chosen `keep` moves nothing).
+fn tree_of(root int, ds List[List[int]])(List[int], List[int])
+    mut toks := [root]
+    mut up := [-1]
+    for d in ds
+        mut at := 0
+        for t in d
+            mut nx := -1
+            for i in at + 1..toks.len()
+                if up[i] == at and toks[i] == t
+                    nx = i
+                    break
+            if nx < 0
+                toks.push(t)
+                up.push(at)
+                nx = toks.len() - 1
+            at = nx
+    (toks, up)
+
+## What a tree pass's `picks` (the model's token after each node) choose: from
+## node 0, the child of the node reached that holds the model's pick, while
+## there is one. Returns the branch (node indices, 0 first) and the tokens
+## known to come next (the pick after each of its nodes), which are those of
+## stepping the branch a token at a time.
+fn tree_walk(toks List[int], up List[int], picks List[int])(List[int], List[int])
+    mut path := [0]
+    mut got := [picks[0]]
+    mut node := 0
+    while true
+        mut child := -1
+        for i in node + 1..toks.len()
+            if child < 0 and up[i] == node and toks[i] == picks[node]
+                child = i
+        if child < 0
+            break
+        node = child
+        path.push(node)
+        got.push(picks[node])
+    (path, got)
+
+## Drafted tokens a draft pass may carry behind the chosen one.
+STD_DRAFT_MAX := 15
+
+## Drafted tokens of a pass tried before any was timed, and of the pass tried
+## again after `DRAFT_RETRY` drafts were left unfed.
+DRAFT_TRY := 4
+DRAFT_RETRY := 8
+
+## The draft size tried, once a draft pays, while fewer than two sizes are
+## timed (`DraftPol.est`).
+DRAFT_PROBE := 8
+
+## How long a draft pays, from what this generation has measured: the time of
+## a step, the time each further token adds to a pass, and how often a drafted
+## token was the model's choice.
+struct DraftPol
+    ## `AIL_LLM_GPU_DRAFT`: -1 unset (the policy decides), 0 no drafts, else
+    ## every draft at up to this many tokens.
+    fixed int
+    step_ns float
+    more_ns float
+    tried int
+    hit int
+    ## Draft passes run (the first of each size is not timed, `seen`) and
+    ## drafts left unfed since the last one.
+    passes int
+    skipped int
+    ## The time of a pass by its drafted tokens, where one of that size was
+    ## timed (0: not yet): batches are not linear in their size (AIL's
+    ## matrix-unit product starts at 4 tokens).
+    cost List[float]
+    ## The sizes passed once (a tree of `n` drafted nodes as `-n`): the first
+    ## pass of a size is not timed.
+    seen Set[int]
+    ## Trees (`AIL_LLM_GPU_TREE`): the mode (`std_tree_mode`); passes where a
+    ## second candidate was there and those where its first token was the
+    ## model's choice; tree passes run (the first not timed: it pays for the
+    ## tree attention's pipeline) and the time of one by its drafted nodes.
+    tree int
+    b_tried int
+    b_hit int
+    tpasses int
+    tcost List[float]
+    # The fitted sizes (`est`, a probe while one size is timed, each size's
+    # first pass untimed); false keeps the exact forms' older chooser, which
+    # measured faster there (M2, 1.5B std: 1.17 against 1.14 a step).
+    fit bool
+
+fn new_draft_pol() DraftPol
+    f := (env.get("AIL_LLM_GPU_DRAFT") else "").to_int() else -1
+    DraftPol(
+        fixed: f.min(STD_DRAFT_MAX),
+        step_ns: 0.0,
+        more_ns: 0.0,
+        tried: 0,
+        hit: 0,
+        passes: 0,
+        skipped: 0,
+        cost: [0.0 for _ in 0..STD_DRAFT_MAX + 1],
+        seen: Set[int](),
+        tree: std_tree_mode(),
+        b_tried: 0,
+        b_hit: 0,
+        tpasses: 0,
+        tcost: [0.0 for _ in 0..2 * STD_DRAFT_MAX + 1],
+        fit: true,
+    )
+
+## The prior chance that a second candidate's first token is the model's
+## choice, as `BRANCH_PRIOR_HIT` of `BRANCH_PRIOR_TRIED`: the record soon
+## decides.
+BRANCH_PRIOR_HIT := 1
+BRANCH_PRIOR_TRIED := 5
+
+## How many of a second candidate's first `avail` tokens to check beside a
+## draft of `k` (`size`), as a tree in the same pass: the count with the most
+## expected tokens a second, when that beats the draft alone. The draft
+## yields `1 + p + .. + p^k` tokens; the branch, taken only when the model
+## refuses the draft's first token for the branch's, adds
+## `q (1 + p + .. + p^(j-1))`, `q` the branch record's chance, for a pass of
+## `k + j` drafted tokens (a tree of that size already timed costs what it
+## took, else a pass of that size, else the linear estimate). `force` (2):
+## all of them up to `k`. 0 with trees off.
+fn DraftPol.branch_size(self, k int, avail int) int
+    if self.tree == 0 or k <= 0 or avail <= 0
+        return 0
+    top := avail.min(STD_DRAFT_MAX)
+    if self.tree >= 2
+        return top.min(k)
+    if self.step_ns <= 0.0 or self.more_ns <= 0.0
+        return 0
+    p := (self.hit + 2).to_float() / (self.tried + 3).to_float()
+    q := (self.b_hit + BRANCH_PRIOR_HIT).to_float() / (self.b_tried + BRANCH_PRIOR_TRIED).to_float()
+    mut e := 1.0
+    mut pk := 1.0
+    for _ in 0..k
+        pk *= p
+        e += pk
+    mut best := 0
+    mut rate := e / self.tree_cost(k)
+    mut qk := q
+    for j in 1..top + 1
+        if j > 1
+            qk *= p
+        e += qk
+        r := e / self.tree_cost(k + j)
+        if r > rate
+            rate = r
+            best = j
+    best
+
+## The time of a pass of `n` drafted tokens as a tree: measured for trees,
+## else for chains (`cost`), else the linear estimate.
+fn DraftPol.tree_cost(self, n int) float
+    if n < self.tcost.len() and self.tcost[n] > 0.0
+        return self.tcost[n]
+    self.est(n)
+
+## Where a second candidate was there, whether its first token was the
+## model's choice (whether it was checked or not).
+fn DraftPol.note_branch(mut self, took bool)
+    self.b_tried += 1
+    if took
+        self.b_hit += 1
+
+## A tree pass of a draft of `k` and a branch of `j` took `ns`; the model
+## chose `a` drafted tokens, on the branch when `on_branch`. The draft's
+## record counts its first token refused when the branch was taken, and the
+## branch's later tokens as drafted ones (`p`).
+fn DraftPol.note_tree(mut self, k int, j int, a int, on_branch bool, ns int)
+    if on_branch
+        self.tried += 1 + a.min(j - 1)
+        self.hit += a - 1
+    else
+        self.tried += (a + 1).min(k)
+        self.hit += a
+    self.tpasses += 1
+    n := k + j
+    if not self.seen.contains(-n)
+        self.seen.add(-n)
+        return
+    if n < self.tcost.len()
+        self.tcost[n] = if self.tcost[n]
+            <= 0.0 then ns.to_float() else 0.75 * self.tcost[n] + 0.25 * ns.to_float()
+
+## The number of drafted tokens (0 to `avail`) with the most expected tokens
+## a second: a pass with k drafted tokens costs a step and `more_ns` for each
+## of the k and yields 1 + p + p^2 + .. + p^k tokens (a size already timed costs what it
+## took), `p` the share of drafted
+## tokens chosen so far among those reached (2 of 3 before any). Before a step
+## was timed: none. Until a pass was timed, and again after `DRAFT_RETRY`
+## drafts in a row were left unfed (a cost measured on a busy moment, or text
+## that started to repeat): `DRAFT_TRY`.
+fn DraftPol.size(mut self, avail int) int
+    if avail <= 0 or self.fixed == 0
+        return 0
+    if self.fixed > 0
+        return avail.min(self.fixed)
+    if self.step_ns <= 0.0
+        return 0
+    if self.more_ns <= 0.0
+        return avail.min(DRAFT_TRY)
+    p := (self.hit + 2).to_float() / (self.tried + 3).to_float()
+    top := avail.min(STD_DRAFT_MAX)
+    mut best := 0
+    mut rate := 1.0 / self.step_ns
+    mut e := 1.0
+    mut pk := 1.0
+    for k in 1..top + 1
+        pk *= p
+        e += pk
+        c := if self.fit then self.est(k) elif self.cost[k] > 0.0 then self.cost[k] else self.step_ns
+            + self.more_ns * k.to_float()
+        r := e / c
+        if r > rate
+            rate = r
+            best = k
+    if best > 0
+        self.skipped = 0
+        # One size timed says nothing of how a pass grows: a larger one is
+        # tried until it is timed too (`est`).
+        if self.fit and self.timed() < 2
+            probe := top.min((2 * best).max(DRAFT_PROBE))
+            if probe > best and self.cost[probe] <= 0.0
+                return probe
+        return best
+    self.skipped += 1
+    if self.skipped >= DRAFT_RETRY
+        self.skipped = 0
+        return avail.min(DRAFT_TRY)
+    0
+
+## The sizes of a draft pass timed so far.
+fn DraftPol.timed(self) int
+    mut n := 0
+    for c in self.cost
+        if c > 0.0
+            n += 1
+    n
+
+## The time of a pass of `n` drafted tokens: as measured where one of that
+## size was timed; else the straight line through the sizes timed (least
+## squares, never falling with the size), or with one size timed that time
+## and `more_ns` for each token past it; at least a step. Passes are far from
+## linear in their size from a step (M2, 1.5B `stdh`: a step 10.4 ms, passes
+## of 2, 4 and 8 tokens 33.1, 33.6 and 34.5 ms), so a step and `more_ns` a
+## token would price an untimed long pass at nearly twice what it takes.
+fn DraftPol.est(self, n int) float
+    if n < self.cost.len() and self.cost[n] > 0.0
+        return self.cost[n]
+    mut sx := 0.0
+    mut sy := 0.0
+    mut sxx := 0.0
+    mut sxy := 0.0
+    mut cnt := 0
+    mut last := 0
+    for k in 1..self.cost.len()
+        c := self.cost[k]
+        if c > 0.0
+            x := k.to_float()
+            sx += x
+            sy += c
+            sxx += x * x
+            sxy += x * c
+            cnt += 1
+            last = k
+    if cnt == 0
+        return self.step_ns + self.more_ns * n.to_float()
+    if cnt == 1
+        c1 := self.cost[last]
+        if n < last
+            return c1.min(self.step_ns + self.more_ns * n.to_float()).max(self.step_ns)
+        return c1 + self.more_ns * (n - last).to_float()
+    fc := cnt.to_float()
+    b := ((fc * sxy - sx * sy) / (fc * sxx - sx * sx)).max(0.0)
+    a := (sy - b * sx) / fc
+    (a + b * n.to_float()).max(self.step_ns)
+
+## The measured pass times as stderr's `pass costs:` line gives them: for each
+## size timed, the pass's tokens (the chosen one and the drafted) and its time
+## in 1/100ths of a step, a tree's marked `t` (`2:318 5:325 9t:331`).
+fn DraftPol.costs_text(self) str
+    if self.step_ns <= 0.0
+        return "-"
+    mut out := List[str]()
+    for k in 1..self.cost.len()
+        if self.cost[k] > 0.0
+            out.push("{k + 1}:{(100.0 * self.cost[k] / self.step_ns).round().to_int()}")
+    for n in 1..self.tcost.len()
+        if self.tcost[n] > 0.0
+            out.push("{n + 1}t:{(100.0 * self.tcost[n] / self.step_ns).round().to_int()}")
+    if out.is_empty() then "-" else out.join(" ")
+
+fn DraftPol.note_step(mut self, ns int)
+    x := ns.to_float()
+    self.step_ns = if self.step_ns <= 0.0 then x else 0.75 * self.step_ns + 0.25 * x
+
+## A draft pass of `k` drafted tokens took `ns`; the model chose the first `a`.
+fn DraftPol.note_pass(mut self, k int, a int, ns int)
+    self.tried += (a + 1).min(k)
+    self.hit += a
+    self.passes += 1
+    # The first pass of each size is not timed: it pays for that batch
+    # shape's pipelines.
+    if not self.fit
+        if self.passes == 1
+            return
+    elif k > STD_DRAFT_MAX or not self.seen.contains(k)
+        self.seen.add(k)
+        return
+    if k <= STD_DRAFT_MAX
+        self.cost[k] = if self.cost[k]
+            <= 0.0 then ns.to_float() else 0.75 * self.cost[k] + 0.25 * ns.to_float()
+    # What each drafted token added to a step; a pass faster than a step still
+    # counts a little, so the estimate stays above zero.
+    x := ((ns.to_float() - self.step_ns) / k.to_float()).max(0.02 * self.step_ns)
+    self.more_ns = if self.more_ns <= 0.0 then x else 0.75 * self.more_ns + 0.25 * x
+
+## The ids of the load check, fed one step each from position 0.
+STD_CHECK_IDS := [1, 2, 3, 4, 5, 6]
+
+## The CPU time a float mode's load check may spend, in nanoseconds: after a
+## position that takes the sum past it the check stops (one position at
+## least). A file larger than free memory pages in for every CPU token, and
+## the check would otherwise take minutes. The exact modes check every
+## position whatever it costs.
+STD_CHECK_NS := 5000000000
+
+## What a load check found: "" or what differed, and the positions compared.
+struct Chk
+    bad str
+    n int
+
+## `AIL_LLM_GPU_CHECK=0`: no load check at all (the load line says so).
+fn std_check_off() bool
+    (env.get("AIL_LLM_GPU_CHECK") else "") == "0"
+
+## "6 positions", or "the first 2 of 6 positions (the CPU side passed 5 s)".
+fn std_check_span(n int) str
+    if n >= STD_CHECK_IDS.len()
+        return "{n} positions"
+    "the first {n} of {STD_CHECK_IDS.len()} positions (the CPU side passed {STD_CHECK_NS / 1000000000} s)"
+
+## The load check: `STD_CHECK_IDS` (modulo the vocabulary) through the decoder
+## from position 0 and through the CPU twin (`tok32_cpu`, the fused form with
+## the decoder's planes): at every position the logits bit for bit and the
+## token the decoder chose equal to the twin's argmax. The decoder gives no
+## layer's output, so only the logits and the token are compared. "" when equal,
+## else what differed.
+fn sdev_check(m Model, sd SDev, v TokVar) str
+    sdev_check_n(m, sd, v, 0).bad
+
+## `sdev_check` with a limit on the CPU side's time for the float modes
+## (`budget` nanoseconds, 0: none), and the positions it compared.
+fn sdev_check_n(m Model, sd SDev, v TokVar, budget int) Chk
+    dec := sd.dec else
+        return Chk(bad: "", n: 0)
+    if std_kq(m)
+        return sdev_check_kq(m, sd, dec, budget)
+    mut n := 0
+    bad := sdev_check_run(m, sd, dec, v, budget, mut n)
+    Chk(bad: bad, n: n)
+
+fn sdev_check_run(m Model, sd SDev, dec gtk.Decoder, v TokVar, budget int, mut n int) str
+    exact := sd.planes > 0
+    mut kv := new_k32(m)
+    mut steps := List[int]()
+    mut spent := 0
+    for pos in 0..STD_CHECK_IDS.len()
+        if not exact and budget > 0 and spent > budget
+            break
+        id := STD_CHECK_IDS[pos] % m.head.rows
+        t0 := time.mono_ns()
+        want := tok32_cpu(m, v, mut kv, id, true)
+        spent += time.mono_ns() - t0
+        n = pos + 1
+        got := sd_step(sd, dec, std_embed(m, id, pos), pos) else err
+            return err.msg
+        lg := sd_logits(m, sd, dec) else err
+            return err.msg
+        if exact and not same32(lg, want.logits)
+            mut worst := 0.0
+            for i in 0..lg.len().min(want.logits.len())
+                worst = worst.max((lg[i] - want.logits[i].to_float()).abs())
+            return "the logits differ from the CPU twin's at position {pos} (largest difference {worst:.6}; token {got}, twin {argmax32(want.logits)})"
+        if exact and got != argmax32(want.logits)
+            return "the token differs from the CPU twin's argmax at position {pos} ({got} against {argmax32(want.logits)})"
+        if not exact
+            # A float mode: near the twin, and the token it chose its own argmax.
+            if lg.len() != want.logits.len()
+                return "the device gave {lg.len()} logits, not {want.logits.len()}"
+            mut worst := 0.0
+            mut top := 0.0
+            for i in 0..lg.len()
+                if lg[i].is_nan()
+                    return "a logit is not a number at position {pos}"
+                worst = worst.max((lg[i] - want.logits[i].to_float()).abs())
+                top = top.max(want.logits[i].to_float().abs())
+            if worst > FLOAT_TOL * top
+                return "the logits are far from the three-digit CPU twin's at position {pos} (largest difference {worst:.4} of {top:.4})"
+            if got != argmax(lg)
+                return "the token {got} is not the argmax {argmax(lg)} of the device's logits at position {pos}"
+        steps.push(got)
+    # The same ids as one batch of the prompt pass from position 0 (it rewrites
+    # the caches): the token after each must be the step's. A float mode's
+    # batches run the one-digit integer product (std.gpu.52), other numbers.
+    if pf0 := sd.pf
+        mut pf := pf0
+        xs := [std_embed(m, STD_CHECK_IDS[i] % m.head.rows, i) for i in 0..STD_CHECK_IDS.len()]
+        got := pf.run(xs, 0, true) else err
+            return "{err}"
+        if exact and got != steps
+            return "the prompt pass's tokens {got} differ from the steps' {steps}"
+        if got.len() != xs.len()
+            return "the prompt pass gave {got.len()} tokens for {xs.len()}"
+    ""
+
+## The load check of a K-quant file (float modes only, no twin): each step's
+## logits near the CPU exact path's at the same ids, and the token the device
+## chose the argmax of its own logits.
+fn sdev_check_kq(m Model, sd SDev, dec gtk.Decoder, budget int) Chk
+    mut n := 0
+    bad := sdev_check_kq_run(m, sd, dec, budget, mut n)
+    Chk(bad: bad, n: n)
+
+fn sdev_check_kq_run(m Model, sd SDev, dec gtk.Decoder, budget int, mut n int) str
+    mut c := new_cache(m)
+    mut spent := 0
+    for pos in 0..STD_CHECK_IDS.len()
+        if budget > 0 and spent > budget
+            break
+        id := STD_CHECK_IDS[pos] % m.head.rows
+        t0 := time.mono_ns()
+        want := step(m, mut c, id)
+        spent += time.mono_ns() - t0
+        n = pos + 1
+        got := sd_step(sd, dec, std_embed(m, id, pos), pos) else err
+            return err.msg
+        lg := sd_logits(m, sd, dec) else err
+            return err.msg
+        if lg.len() != want.len()
+            return "the device gave {lg.len()} logits, not {want.len()}"
+        mut worst := 0.0
+        mut top := 0.0
+        for i in 0..lg.len()
+            if lg[i].is_nan()
+                return "a logit is not a number at position {pos}"
+            worst = worst.max((lg[i] - want[i]).abs())
+            top = top.max(want[i].abs())
+        if worst > FLOAT_TOL * top
+            return "the logits are far from the CPU exact path's at position {pos} (largest difference {worst:.4} of {top:.4})"
+        if got != argmax(lg)
+            return "the token {got} is not the argmax {argmax(lg)} of the device's logits at position {pos}"
+    ""
+
+## The largest logit difference a float mode may show against the three-digit
+## twin at the load check, as a share of the largest logit: a broken kernel
+## shows far more, the modes' rounding far less.
+FLOAT_TOL := 0.1
+
+## Turns `--gpu-token std` or `std1` on for `m` (`use_gpu_token`), its device
+## cache `ctx` positions (`tok_ctx`).
+fn use_std_token(mut m Model, name str, planes int, ctx int) str
+    v := TokVar(name: name, fused: true, planes: twin_planes(planes))
+    digits := if planes == 3
+        "three digits"
+    elif planes == 1
+        "one digit with the rounding correction of std.gpu.44"
+    elif planes == 0
+        "the float mode of std.gpu.52 (f32 activations)"
+    else
+        "the float mode of std.gpu.52 with half-precision activations"
+    kq := std_kq(m)
+    mut why := std_fits(m, v)
+    if why == "" and kq and planes > 0
+        why = "Q4_K and Q6_K matrices run in the float modes (`stdf`, `stdh`; std.gpu.53)"
+    if why == "" and not kq and planes == -1 and m.cfg.group != 64
+        why = "group size {m.cfg.group}: half-precision activations take a group of 64 (std.gpu.52)"
+    if why != ""
+        return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
+    if kq and (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
+        sim := new_ssim(m) else err
+            return "--gpu-token {name}: not run: {err.msg}; decoding stays on the CPU's exact path"
+        sd := SDev(dec: none, pf: none, planes: planes, dev_name: "", upload_ms: 0, sim: sim)
+        m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: ctx)
+        return "--gpu-token {name}: the device's plan for this file (gstd_dense.ail) on the CPU in double precision, no device (AIL_LLM_TOKEN_CPU=1); not the exact path's numbers"
+    if (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
+        sd := SDev(dec: none, pf: none, planes: planes, dev_name: "", upload_ms: 0)
+        m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: ctx)
+        stand := if planes > 0 then "" else " (the three-digit twin stands in for the float mode)"
+        return "--gpu-token {name}: std.gpu.token's numbers (std.gpu.49, {digits}) on the CPU reference in the device's place, no device (AIL_LLM_TOKEN_CPU=1){stand}; not the exact path's numbers"
+    sd := std_open(m, planes, ctx) else err
+        return "--gpu-token {name}: not run: {err.msg}; decoding stays on the CPU's exact path"
+    off := std_check_off()
+    chk := if off then Chk(bad: "", n: 0) else sdev_check_n(m, sd, v, STD_CHECK_NS)
+    if chk.bad != ""
+        return "--gpu-token {name}: {chk.bad}; decoding stays on the CPU's exact path"
+    span := std_check_span(chk.n)
+    m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: ctx)
+    fd := if std_tree_mode() > 0 and not std_prefill_off()
+        "drafts checked by a batched pass, a second candidate beside them as a tree where `tree_ok` holds (AIL_LLM_GPU_TREE)"
+    elif std_float_draft() and not std_prefill_off()
+        "drafts checked by a batched pass (AIL_LLM_GPU_FLOAT_DRAFT=1)"
+    else
+        "no drafts"
+    if kq
+        kpr := if std_prefill_off()
+            "prompts a step a token (AIL_LLM_GPU_PREFILL=0)"
+        else
+            "prompts in batches of up to {std_batch()} tokens through the float batched product over the K-quant blocks (std.gpu.55), the last prompt token a step"
+        kcheck := if off
+            "none (AIL_LLM_GPU_CHECK=0)"
+        else
+            "the logits of {span} within {FLOAT_TOL} of the largest logit of the CPU exact path, each token the argmax of the device's own logits"
+        return "--gpu-token {name} on {sd.dev_name}: AIL's std.gpu.token, {digits}, the file's Q4_K and Q6_K blocks as they are (std.gpu.53), a device cache of {ctx} positions, uploaded and compiled in {sd.upload_ms} ms; load check: {kcheck}; not bit exact, {fd}; {kpr}; not the exact path's numbers"
+    _ := set_bf16_fold(mut m, false, false)
+    sf := if m.bf[0x3f80] == 1.0 then "bfloat16" else "half-precision"
+    check := if off and planes > 0
+        "none (AIL_LLM_GPU_CHECK=0)"
+    elif off
+        "none (AIL_LLM_GPU_CHECK=0); not bit exact, {fd}"
+    elif planes > 0
+        "the logits of {span} bit for bit and each token equal to the argmax of ail-llm's CPU twin of the profile, the prompt pass's tokens equal to the steps'"
+    else
+        "the logits of {span} within {FLOAT_TOL} of the largest logit of ail-llm's three-digit CPU twin, each token the argmax of the device's own logits; not bit exact, {fd}"
+    pr := if planes > 0
+        "prompts in batches of up to {std_batch()} tokens (std.gpu.51)"
+    elif std_prefill_off()
+        "prompts a step a token (AIL_LLM_GPU_PREFILL=0)"
+    else
+        "prompts in batches of up to {std_batch()} tokens through the float batched product (std.gpu.51, std.gpu.55), the last prompt token a step"
+    off16 := (8 + m.d.i64_le(0)) % 16
+    al := if off16 != 0 and not std_map_off()
+        "; the file's data starts {off16} past a multiple of 16, so its weights are copied to the device: `ail-llm align MODEL_DIR` once lets them map"
+    else
+        ""
+    "--gpu-token {name} on {sd.dev_name}: AIL's std.gpu.token, {digits}, {sf} scales read as the file holds them, a device cache of {ctx} positions, uploaded and compiled in {sd.upload_ms} ms; load check: {check}; {pr}; not the exact path's numbers{al}"
+
+## `ail-llm kernels MODEL --gpu-token std|std1` on the device: the time of a
+## greedy token (embedding, `step`) and of one with every logit read back at
+## positions 64, 255 and 1023 (the cache's earlier positions hold whatever is
+## there), beside the CPU's exact token; then prompts of 16, 64 and 128 tokens
+## one step a token from position 0.
+fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
+    dec := sd.dec else
+        return ["std token on the device: not run (the CPU reference runs in its place)"]
+    c := m.cfg
+    kind := if sd.planes > 0 then "{sd.planes} digit planes" elif sd.planes
+        == 0 then "float" else "float, half activations"
+    mut lines := ["std token ({dt.var.name}, {kind}) on {sd.dev_name}: std.gpu.token's jobs, uploaded and compiled in {sd.upload_ms} ms"]
+    for pos in [64, 255, 1023]
+        if pos >= dt.maxn
+            continue
+        mut best := [
+            TTimes(up: 0, gpu: 1000000000000, read: 0),
+            TTimes(up: 0, gpu: 1000000000000, read: 0),
+        ]
+        for want in [1, 2]
+            for _r in 0..reps.min(5).max(2)
+                r := sdev_token(m, dt, sd, 100 % m.head.rows, pos, want) else err
+                    return lines.concat(["std token at position {pos}: failed: {err.msg}"])
+                b := best[want - 1]
+                if r.t.up + r.t.gpu + r.t.read < b.up + b.gpu + b.read
+                    best[want - 1] = r.t
+        g := best[0]
+        a := best[1]
+        mut cc := made_up_cache(m, pos)
+        t0 := time.mono_ns()
+        _ := step(m, mut cc, 100 % m.head.rows)
+        cpu := time.mono_ns() - t0
+        total := g.up + g.gpu + g.read
+        tps := 1000000000.0 / total.max(1).to_float()
+        lines.push("std token at position {pos}: greedy {ms3(total)} ms = embedding {ms3(g.up)} + step (write, GPU, 4 bytes back) {ms3(g.gpu)} ({tps:.1} tok/s); every logit read back {ms3(a.up + a.gpu + a.read)} ms (read back {ms3(a.read)}); CPU exact token {ms3(cpu)} ms")
+        # Where the step goes: std.gpu.token's own profile, each job of one
+        # layer and of the head alone, back to back.
+        if prof := dec.profile(pos, 20)
+            mut parts := List[str]()
+            mut layer_us := 0.0
+            mut tail_us := 0.0
+            mut in_tail := false
+            for e in prof
+                name, us := e
+                parts.push("{name} {us:.1}")
+                if name == "final_norm"
+                    in_tail = true
+                if in_tail
+                    tail_us += us
+                else
+                    layer_us += us
+            all_ms := (layer_us * c.n_layers.to_float() + tail_us) / 1000.0
+            lines.push("std jobs at position {pos}, microseconds a run (a layer's jobs run {c.n_layers} times a token): {parts.join(", ")}; a layer {layer_us:.1}, the token's jobs alone {all_ms:.3} ms")
+        else err
+            lines.push("std jobs at position {pos}: no profile: {gerr(err).msg}")
+    for n in [16, 64, 128, 512, 2048]
+        if n > dt.maxn
+            continue
+        toks := [(100 + (7 * i) % 1000) % m.head.rows for i in 0..n]
+        mut best := 1000000000000
+        mut first := 0
+        for ri in 0..reps.min(5).max(2)
+            r := sdev_prefill(m, dt, sd, toks, 0, 1) else err
+                return lines.concat(["std prompt of {n} tokens: failed: {err.msg}"])
+            took := r.t.up + r.t.gpu + r.t.read
+            if ri == 0
+                first = took
+            best = best.min(took)
+        lines.push("std prompt of {n} tokens from position 0, batches of up to {std_batch()} (std.gpu.51): {ms3(best)} ms ({n.to_float() * 1000000000.0 / best.max(1).to_float():.1} prompt tok/s); the first run {ms3(first)} ms")
+    # A checked pass of a few tokens (what a draft costs) against a step.
+    for n in [2, 4, 8]
+        toks := [(100 + (7 * i) % 1000) % m.head.rows for i in 0..n]
+        mut best := 1000000000000
+        mut first := 0
+        for ri in 0..reps.min(5).max(2)
+            t0 := time.mono_ns()
+            _ := sdev_draft(m, dt, sd, toks, 64) else err
+                return lines.concat(["std pass of {n} tokens: failed: {err.msg}"])
+            took := time.mono_ns() - t0
+            if ri == 0
+                first = took
+            best = best.min(took)
+        # a pass and a step in turn, as a draft loop runs them (each evicted the other's graph before std.gpu.58 kept 4)
+        mut turn := 1000000000000
+        for _r in 0..reps.min(5).max(2)
+            t0 := time.mono_ns()
+            _ := sdev_draft(m, dt, sd, toks, 64) else err
+                return lines.concat(["std pass of {n} tokens: failed: {err.msg}"])
+            turn = turn.min(time.mono_ns() - t0)
+            _ := sdev_token(m, dt, sd, toks[0], 64 + n, 1) else err
+                return lines.concat(["std step after a pass: failed: {err.msg}"])
+        lines.push("std pass of {n} tokens at position 64, the token after each (a draft's check): {ms3(best)} ms; the first run {ms3(first)} ms; between steps {ms3(turn)} ms")
+    dt.st.ids = []
+    lines
+
+# ---- Tests (no device: the CPU-side pieces and the twin standing in) ----
+
+## The config follows the model: its shape, the head's rows as the
+## vocabulary, `sfmt` from the scales' format, MLX's middle weight.
+fn std_cfg_follows_the_model() !
+    for bf16 in [false, true]
+        m := test_model32s(64, 2, 4, 2, 128, 96, bf16)
+        for planes in [3, 1]
+            c := std_cfg(m, planes, 77)
+            assert_eq(c.dim, 64)
+            assert_eq(c.nh, 4)
+            assert_eq(c.nkv, 2)
+            assert_eq(c.hd, 16)
+            assert_eq(c.ffn, 128)
+            assert_eq(c.layers, 2)
+            assert_eq(c.vocab, 96)
+            assert_eq(c.group, 32)
+            assert_eq(c.maxn, 77)
+            assert_eq(c.planes, planes)
+            assert_eq(c.sfmt, if bf16 then 1 else 0)
+            assert_eq(c.mid, 7.5)
+    assert_eq(std_planes("std"), 3)
+    assert_eq(std_planes("std1"), 1)
+    assert(std_planes("f32") == none)
+    assert(tok_variant_ok("std") and tok_variant_ok("std1") and tok_variant_ok("f32"))
+
+## The parts are the file's bytes of each matrix: their lengths are std.gpu.45's,
+## and the rows of a stack, read back with the stack's own offsets, are the
+## rows of the matrices it joins (q, k and v; gate and up).
+fn std_parts_are_the_matrices() !
+    for bf16 in [false, true]
+        m := test_model32s(64, 2, 4, 2, 128, 96, bf16)
+        for li in 0..2
+            l := m.layers[li]
+            ps := std_layer_parts(m, li)
+            mats := [[l.q, l.k, l.v], [l.o], [l.gate, l.up], [l.down]]
+            for k in 0..4
+                mut w := b""
+                mut sc := b""
+                mut bi := b""
+                mut rows := 0
+                for i in 0..mats[k].len()
+                    q := mats[k][i]
+                    p := ps[k][i]
+                    assert_eq(p.rows, q.rows)
+                    assert_eq(p.w.len(), q.rows * q.cols / 2)
+                    assert_eq(p.sc.len(), q.rows * q.cols / q.group * 2)
+                    assert_eq(p.bi.len(), p.sc.len())
+                    assert_eq(p.bias.len(), q.bias.len())
+                    w = w.concat(p.w)
+                    sc = sc.concat(p.sc)
+                    bi = bi.concat(p.bi)
+                    rows += p.rows
+                d := w.concat(sc).concat(bi)
+                q0 := mats[k][0]
+                mut st := q0
+                st.woff = 0
+                st.soff = w.len()
+                st.boff = w.len() + sc.len()
+                st.rows = rows
+                mut r := 0
+                for q in mats[k]
+                    for i in [0, q.rows / 2, q.rows - 1]
+                        assert(same_bits(
+                            dequant_row(d, st, m.bf, r + i),
+                            dequant_row(m.d, q, m.bf, i),
+                        ))
+                    r += q.rows
+        hp := std_part(m, m.head)
+        assert_eq(hp.rows, 96)
+        assert_eq(hp.w.len(), 96 * 32)
+
+## The embedded input is the twin's: the dequantized row rounded to `f32`.
+fn std_embed_is_the_twins() !
+    m := test_model32(64, 2, 4, 2, 128, 96)
+    for tok in [0, 5, 95]
+        x := std_embed(m, tok, 3)
+        assert_eq(x.len(), 64)
+        assert(same32(x, to32(dequant_row(m.d, m.embed, m.bf, tok))))
+
+## The rotation tables std.gpu.token's `step` writes (`rope_tables` of
+## std/gpu/token.ail: `1 / theta^(2 i / hd)` in `float`, `cos` and `sin` of
+## `pos` times it, rounded to `f32`) are the twin's (`rope_tables32` over the
+## model's `inv_freq`). Written out here: the module's function is private.
+fn std_rope_tables_are_the_twins() !
+    m := test_model32(64, 2, 4, 2, 128, 96)
+    c := std_cfg(m, 3, 64)
+    half := c.hd / 2
+    inv := [1.0 / c.theta.pow(2.0 * i.to_float() / c.hd.to_float()) for i in 0..half]
+    for pos in [0, 1, 17, 255, 4095]
+        cs, sn := rope_tables32(m, pos)
+        assert(same32([(pos.to_float() * f).cos().to_f32().to_float() for f in inv], cs))
+        assert(same32([(pos.to_float() * f).sin().to_f32().to_float() for f in inv], sn))
+
+## A model with a row of more than 512 groups does not run (std.gpu.47 would
+## trap); the made-up models do.
+fn std_fits_rows() !
+    m := test_model32(64, 2, 4, 2, 128, 96)
+    assert_eq(std_fits(m, TokVar(name: "std", fused: true, planes: 3)), "")
+    mut wide := m
+    wide.cfg.ffn = 513 * 32
+    assert(std_fits(wide, TokVar(name: "std", fused: true, planes: 3)).contains("512 groups"))
+
+## Through the std forms' calls with the CPU twin standing in for the decoder:
+## a greedy token is the argmax of the logits read back; a request that
+## extends an earlier one and its output reuses every position and gets the
+## bits of a fresh run; a position past the cache fails instead of trapping.
+fn std_feed_reuse_matches_fresh() !
+    m := test_model32(64, 2, 4, 2, 128, 96)
+    first := [5, 9, 13, 2, 7, 30, 31, 32, 33]
+    for name in ["std", "std1"]
+        planes := std_planes(name) else 3
+        v := TokVar(name: name, fused: true, planes: planes)
+        sd := SDev(dec: none, pf: none, planes: planes, dev_name: "", upload_ms: 0)
+        dt := DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 32)
+        r0 := tok_feed(m, dt, first, 2) else err
+            assert_eq(err.msg, "")
+            return
+        l0, k0 := r0
+        assert_eq(k0, 0)
+        mut ids := first
+        mut nxt := argmax(l0)
+        for _i in 0..3
+            g := dtok_token(m, dt, nxt, ids.len(), 1) else err
+                assert_eq(err.msg, "")
+                return
+            a := dtok_token(m, dt, nxt, ids.len(), 2) else err
+                assert_eq(err.msg, "")
+                return
+            assert_eq(g.tok, argmax(a.logits))
+            assert_eq(g.logits[g.tok], 0.0)
+            dt.st.ids.push(nxt)
+            ids.push(nxt)
+            nxt = g.tok
+        ids.extend([50, 51])
+        r1 := tok_feed(m, dt, ids, 2) else err
+            assert_eq(err.msg, "")
+            return
+        got, kept := r1
+        assert_eq(kept, first.len() + 3)
+        fresh := DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 32)
+        r2 := tok_feed(m, fresh, ids, 2) else err
+            assert_eq(err.msg, "")
+            return
+        want, _ := r2
+        assert(same_bits(got, want))
+        # The std forms' twin is the fused forms' (std is f32-fused's, std1 is f32's).
+        other := tok_variant(if planes == 3 then "f32-fused" else "f32") else v
+        ot := DTok(
+            var: other,
+            g: none,
+            sd: none,
+            st: ref TokState(ids: [], kv: new_k32(m)),
+            maxn: 32,
+        )
+        r3 := tok_feed(m, ot, ids, 2) else err
+            assert_eq(err.msg, "")
+            return
+        o3, _ := r3
+        assert(same_bits(got, o3))
+        _over := dtok_token(m, dt, 1, 32, 1) else err
+            assert(err.msg.contains("32 positions"))
+            continue
+        assert(false, "a position past the cache must fail")
+
+## On a Metal device the decoder gives the CPU twin's logits and tokens bit
+## for bit on the made-up models (half and bfloat16 scales, both planes); with
+## no device, or a Vulkan one, the reason is given.
+fn std_device_matches_cpu() !
+    for bf16 in [false, true]
+        m := test_model32s(64, 2, 4, 2, 128, 96, bf16)
+        for planes in [3, 1]
+            if sd := std_open(m, planes, 64)
+                assert_eq(sdev_check(m, sd, TokVar(name: "t", fused: true, planes: planes)), "")
+            else err
+                assert(err.msg.len() > 0)
+
+fn draft_pol_sizes() !
+    mut p := new_draft_pol()
+    p.fixed = -1
+    # No step timed yet: no draft.
+    assert_eq(p.size(8), 0)
+    p.note_step(40000000)
+    # No pass timed yet: a try.
+    assert_eq(p.size(8), DRAFT_TRY)
+    assert_eq(p.size(2), 2)
+    assert_eq(p.size(0), 0)
+    # The first pass is not timed.
+    p.note_pass(4, 4, 900000000)
+    assert_eq(p.size(8), DRAFT_TRY)
+    # Drafts that hold at a cheap batch: as long as there is room.
+    for _ in 0..10
+        p.note_pass(4, 4, 50000000)
+    assert_eq(p.size(8), 8)
+    assert_eq(p.size(40), STD_DRAFT_MAX)
+    # Drafts that never hold: none, but one more try after DRAFT_RETRY.
+    mut q := new_draft_pol()
+    q.fixed = -1
+    q.note_step(40000000)
+    for _ in 0..10
+        q.note_pass(2, 0, 60000000)
+    for _ in 1..DRAFT_RETRY
+        assert_eq(q.size(8), 0)
+    assert_eq(q.size(8), DRAFT_TRY)
+    assert_eq(q.size(8), 0)
+    mut off := new_draft_pol()
+    off.fixed = 0
+    off.step_ns = 1.0
+    assert_eq(off.size(8), 0)
+    mut fix := new_draft_pol()
+    fix.fixed = 4
+    assert_eq(fix.size(8), 4)
+
+## A query or key row in Hugging Face's order is the file's row `hf_row`:
+## the rows `unperm` gives.
+fn hf_row_is_unperm() !
+    v := [i.to_float() for i in 0..24]
+    u := unperm(v, 3, 8, 0)
+    for r in 0..24
+        assert_eq(u[r], v[hf_row(r, 8)])
+
+fn tree_of_shares_prefixes() !
+    toks, up := tree_of(9, [[1, 2, 3], [1, 4], [5, 6]])
+    assert_eq(toks, [9, 1, 2, 3, 4, 5, 6])
+    assert_eq(up, [-1, 0, 1, 2, 1, 0, 5])
+    assert_eq(tree_depths(up), [0, 1, 2, 3, 2, 1, 2])
+    assert_eq(tree_path(up, 4), [0, 1, 4])
+    assert_eq(tree_path(up, 0), [0])
+
+## A made-up greedy model over 6 tokens: the token after the context `ctx`.
+fn oracle_next(ctx List[int]) int
+    mut h := 7
+    for t in ctx[(ctx.len() - 3).max(0)..]
+        h = (h * 31 + t * 17 + 3) % 1009
+    h % 6
+
+## A tree pass's walk gives the tokens of stepping the chosen branch a token at
+## a time: on made-up trees (two drafts behind the chosen token, from a model
+## of 6 tokens) the walk's tokens are the greedy tokens, its branch is in the
+## tree, and no branch of the tree matches more of them.
+fn tree_walk_is_stepping_the_branch() !
+    mut seed := 12345
+    for _case in 0..300
+        mut ctx := List[int]()
+        for _ in 0..5
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            ctx.push(seed / 65536 % 6)
+        root := oracle_next(ctx)
+        mut ds := List[List[int]]()
+        for _ in 0..2
+            mut d := List[int]()
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            n := 1 + seed / 65536 % 6
+            for _ in 0..n
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                d.push(seed / 65536 % 6)
+            ds.push(d)
+        toks, up := tree_of(root, ds)
+        # The model's pick after each node, from its branch alone.
+        mut picks := List[int]()
+        for i in 0..toks.len()
+            picks.push(oracle_next(ctx.concat([toks[p] for p in tree_path(up, i)])))
+        path, got := tree_walk(toks, up, picks)
+        # Stepping: the greedy tokens after the chosen token.
+        mut seq := ctx.concat([root])
+        mut greedy := List[int]()
+        for _ in 0..got.len()
+            g := oracle_next(seq)
+            greedy.push(g)
+            seq.push(g)
+        assert_eq(got, greedy)
+        assert_eq(path[0], 0)
+        for k in 1..path.len()
+            assert_eq(up[path[k]], path[k - 1])
+            assert_eq(toks[path[k]], got[k - 1])
+        # The longest run of the greedy tokens any draft holds.
+        mut best := 0
+        for d in ds
+            mut a := 0
+            mut s2 := ctx.concat([root])
+            while a < d.len() and d[a] == oracle_next(s2)
+                s2.push(d[a])
+                a += 1
+            best = best.max(a)
+        assert_eq(path.len() - 1, best)
+
+fn branch_sizes() !
+    mut p := new_draft_pol()
+    p.fixed = -1
+    p.tree = 1
+    # Trees off, or nothing to add to: none.
+    mut off := new_draft_pol()
+    off.tree = 0
+    assert_eq(off.branch_size(4, 4), 0)
+    assert_eq(p.branch_size(0, 4), 0)
+    # Nothing timed yet: none.
+    assert_eq(p.branch_size(4, 4), 0)
+    # M2 today: a step 10.4 ms, a pass of 2 to 8 tokens about 33 ms. A draft
+    # that holds half the time is not worth a pass, so there is no tree; a
+    # pass's size costs next to nothing, so beside a draft that is (one that
+    # holds 95% of the time) a branch chosen a third of the time is added.
+    p.note_step(10400000)
+    p.note_pass(4, 0, 33000000)
+    for k in 1..9
+        p.cost[k] = 33000000.0 + 175000.0 * k.to_float()
+    p.more_ns = 3000000.0
+    p.tried = 100
+    p.hit = 50
+    p.b_tried = 30
+    p.b_hit = 10
+    assert_eq(p.size(4), 0)
+    p.hit = 95
+    assert_eq(p.size(4), 4)
+    assert_eq(p.branch_size(4, 4), 4)
+    # Where every drafted token costs a share of a step (0.4 here), a branch
+    # chosen a third of the time does not pay beside a draft that holds.
+    for k in 1..9
+        p.cost[k] = 10400000.0 * (1.0 + 0.4 * k.to_float())
+    assert_eq(p.branch_size(4, 4), 0)
+    # Cheap passes: a step and a little.
+    for k in 1..9
+        p.cost[k] = 11000000.0 + 250000.0 * k.to_float()
+    assert(p.branch_size(4, 4) > 0)
+    # A branch that is never the model's choice: none.
+    p.b_tried = 200
+    p.b_hit = 0
+    assert_eq(p.branch_size(4, 4), 0)
+    # `force`: as long as the draft, within the room.
+    mut f := new_draft_pol()
+    f.tree = 2
+    assert_eq(f.branch_size(4, 6), 4)
+    assert_eq(f.branch_size(4, 2), 2)
+    # The tree's own times, once measured, decide.
+    p.b_tried = 30
+    p.b_hit = 10
+    p.note_tree(4, 4, 1, true, 30000000)
+    p.note_tree(4, 4, 1, true, 30000000)
+    assert_eq(p.tcost[8], 30000000.0)
+    for n in 5..8
+        p.tcost[n] = 30000000.0
+    assert_eq(p.branch_size(4, 4), 0)
+
+## An untimed pass size is priced from the sizes timed, not from a step and
+## `more_ns` a token (which put a pass of 8 at 55 ms where the M2 takes 34.5),
+## so longer drafts are chosen where passes barely grow; with one size timed a
+## larger one is tried first.
+fn draft_pol_prices_untimed_sizes() !
+    mut p := new_draft_pol()
+    p.fixed = -1
+    p.note_step(10400000)
+    p.tried = 100
+    p.hit = 90
+    # The first pass of a size is not timed; the second is.
+    p.note_pass(4, 4, 90000000)
+    assert_eq(p.cost[4], 0.0)
+    p.note_pass(4, 4, 33600000)
+    assert_eq(p.cost[4], 33600000.0)
+    # One size timed: a pass of 8 is tried.
+    assert_eq(p.size(15), DRAFT_PROBE)
+    p.cost[8] = 34500000.0
+    assert(p.est(15) < 37000000.0)
+    assert(p.est(15) > 34500000.0)
+    assert_eq(p.size(15), 15)
+    assert(p.est(1) >= p.step_ns)
+
+pub fn ail_run_std_cfg_follows_the_model()
+    std_cfg_follows_the_model() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_std_parts_are_the_matrices()
+    std_parts_are_the_matrices() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_std_embed_is_the_twins()
+    std_embed_is_the_twins() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_std_rope_tables_are_the_twins()
+    std_rope_tables_are_the_twins() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_std_fits_rows()
+    std_fits_rows() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_std_feed_reuse_matches_fresh()
+    std_feed_reuse_matches_fresh() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_std_device_matches_cpu()
+    std_device_matches_cpu() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_draft_pol_sizes()
+    draft_pol_sizes() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_hf_row_is_unperm()
+    hf_row_is_unperm() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_tree_of_shares_prefixes()
+    tree_of_shares_prefixes() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_tree_walk_is_stepping_the_branch()
+    tree_walk_is_stepping_the_branch() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_branch_sizes()
+    branch_sizes() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_draft_pol_prices_untimed_sizes()
+    draft_pol_prices_untimed_sizes() else err
+        assert_eq("{err}", "")

@@ -1,0 +1,889 @@
+# The music VAE decoder on the GPU (`ace vae decode --gpu`): the same network as acevae.ail, every conv one
+# job of std.gpu.conv's windowed product (std.gpu.66), which takes the snake as it reads and adds the bias and
+# the residual as it writes. A window's activations stay on the device from the latents to the audio (two batches a block): each
+# layer is a buffer of time-major rows with `AVAE_GPU_PAD` zero rows a side, so a conv of any dilation reads
+# its padding from the buffer, and outputs are bound past the leading pad rows so those stay zero.
+#
+# On Metal the product is `av_mm` (acevae_gpu_simd.ail), on an NVIDIA card's tensor cores `av_coop` (acevae_gpu_coop.ail),
+# both over the file's own BF16 weights, half the memory, with the weight norm's scale a channel beside them; elsewhere it is std.gpu.conv's over weights folded and rounded to f32 at load.
+use llm
+use std.env
+use std.fs
+use std.gpu
+use std.gpu.conv
+use std.task
+use std.time
+
+AVAE_GPU_PAD := 32
+
+## A conv's weights: `heads` rows of `hd` numbers, `wst` apart. `norm` 0: f32 with the weight norm folded in. Otherwise
+## BF16 as in the file, with the norm's scale in `sc`: 8 one a head, 16 one an input channel (`av_mm`'s flags).
+pub struct AvaeGpuConv
+    pub w gpu.Buffer
+    pub b gpu.Buffer
+    pub sc gpu.Buffer
+    pub heads int
+    pub hd int
+    pub wst int
+    pub norm int
+
+## A product's kernel for tiles of `bm` keys by `bn` heads, a threadgroup of `threads` each.
+pub struct AvaeGpuTile
+    pub p gpu.Pipeline
+    pub bm int
+    pub bn int
+    pub threads int
+
+## `av_mm` or `av_coop`, products over the file's own 16-bit weights: `thin` for a conv of at most 16 heads.
+pub struct AvaeGpuMm
+    pub wide AvaeGpuTile
+    pub thin AvaeGpuTile
+
+pub struct AvaeGpuSnake
+    pub a gpu.Buffer
+    pub ib gpu.Buffer
+
+pub struct AvaeGpuRes
+    pub s1 AvaeGpuSnake
+    pub c1 AvaeGpuConv
+    pub s2 AvaeGpuSnake
+    pub c2 AvaeGpuConv
+    pub dil int
+
+pub struct AvaeGpuBlock
+    pub s AvaeGpuSnake
+    pub ct AvaeGpuConv
+    pub stride int
+    pub ic int
+    pub oc int
+    pub ru List[AvaeGpuRes]
+
+## A device and its compiled products: std.gpu.conv's where there is no `mm`.
+pub struct AvaeGpuKit
+    pub dev gpu.Device
+    pub cv conv.Conv?
+    pub mm AvaeGpuMm?
+
+pub struct AvaeGpu
+    pub kit AvaeGpuKit
+    pub c1 AvaeGpuConv
+    pub blocks List[AvaeGpuBlock]
+    pub s AvaeGpuSnake
+    pub c2 AvaeGpuConv
+
+fn avae_gpu_floats(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
+    b := dev.buffer(xs.len().max(1) * 4) else err
+        return Fail(msg: "GPU buffer: {err.why}")
+    if xs.len() > 0
+        b.write_f32(xs)
+    b
+
+fn avae_gpu_snake(dev gpu.Device, s VaeSnake) AvaeGpuSnake ! Fail
+    AvaeGpuSnake(a: avae_gpu_floats(dev, s.a)?, ib: avae_gpu_floats(dev, s.ib)?)
+
+# ---- Loading straight from the file ----
+#
+# `vae_gpu_open` reads each conv's weights from the GGUF file 64 output channels a task on every core, folds the weight
+# norm in f64, rounds to f32 and copies each batch of tasks into the conv's device buffer: the host holds a few MB of
+# weights at a time, never the decoder (`vae_load`'s f64 lists, 0.7 GB) nor a whole conv (up to 168 MB).
+
+AVAE_GPU_ROWS := 64
+
+fn avae_gpu_wbuf(dev gpu.Device, n int) gpu.Buffer ! Fail
+    dev.buffer(n.max(1) * 4) else err
+        return Fail(msg: "GPU buffer of {n} weights: {err.why}")
+
+## Writes `xs` into `b` from float `at`.
+fn avae_gpu_put(b gpu.Buffer, at int, xs List[f32])
+    mut u := List[u8]()
+    u.reserve(xs.len() * 4)
+    u.push_f32s_le(xs)
+    d := bytes.from_list(u)
+    b.put_range(at * 4, d, 0, d.len())
+
+## Chunks of output channels read at once: a few per thread, so the host holds a few MB of a conv at a time.
+fn avae_gpu_batch() int
+    (task.threads() * 2).max(4)
+
+## The kernels of acevae_gpu_simd.ail for `dev` on Metal, of acevae_gpu_coop.ail on a device with cooperative matrices, or
+## none where neither runs or `AIL_VAE_GPU_MM` is `conv`. Otherwise that names the wide tile, on Metal "64x64" (default),
+## "64x128", "32x128" or "32x64", with `pf` in it to issue a step's loads early; on tensor cores "64x128" (default) or
+## "128x128", with `half` in it to round the activations to half precision.
+fn avae_gpu_mm(dev gpu.Device) AvaeGpuMm?
+    knob := env.get("AIL_VAE_GPU_MM") else ""
+    if knob.contains("conv")
+        return none
+    if dev.spirv()
+        if not dev.coop_matrix()
+            return none
+        half := knob.contains("half")
+        bm := if knob.contains("128x128") then 128 else 64
+        wide := avae_gpu_coop(dev, bm, 128, 4, 32, 0, half) else return none
+        thin := avae_gpu_coop(dev, 128, 16, 1, 16, 0, half) else return none
+        return AvaeGpuMm(wide: wide, thin: thin)
+    bm := if knob.contains("32x") then 32 else 64
+    bn := if knob.contains("x128") then 128 else 64
+    pf := knob.contains("pf")
+    wide := avae_gpu_simd(
+        dev,
+        bm,
+        bn,
+        if bm == 32 and bn == 64 then 1 else 2,
+        0,
+        pf,
+    ) else return none
+    thin := avae_gpu_simd(dev, 64, 16, 4, 0, pf) else return none
+    AvaeGpuMm(wide: wide, thin: thin)
+
+## `av_mm` in tiles of `bm` by `bn`, `wm` SIMD groups along the keys, for weights `wf` (0 BF16, 1 f32, 2 half). Nothing, said
+## on stderr, where it does not compile.
+fn avae_gpu_simd(dev gpu.Device, bm int, bn int, wm int, wf int, pf bool) AvaeGpuTile?
+    p := dev.pipeline(
+        "#define AV_BM {bm}\n#define AV_BN {bn}\n#define AV_WM {wm}\n#define AV_WF {wf}\n#define AV_PF {if pf then 1 else 0}\n{AVAE_SIMD_MSL}",
+        "av_mm",
+    ) else err
+        io.eprint("av_mm does not compile here, std.gpu.conv instead: {err.why}")
+        return none
+    AvaeGpuTile(p: p, bm: bm, bn: bn, threads: 128)
+
+## `av_coop` in tiles of `bm` by `bn`, `wn` SIMD groups along the heads, `ck` numbers a step, for weights `wf` (0 BF16, 2
+## half); with `half` the activations are rounded.
+fn avae_gpu_coop(dev gpu.Device, bm int, bn int, wn int, ck int, wf int, half bool) AvaeGpuTile?
+    p := dev.pipeline(
+        "#define AC_BM {bm}\n#define AC_BN {bn}\n#define AC_WN {wn}\n#define AC_CK {ck}\n#define AC_WF {wf}\n#define AC_SPLIT {if half then 0 else 1}\n{AVAE_COOP_MSL}",
+        "av_coop",
+    ) else err
+        io.eprint("av_coop does not compile here, std.gpu.conv instead: {err.why}")
+        return none
+    AvaeGpuTile(p: p, bm: bm, bn: bn, threads: 256)
+
+## The threads of a product of `n` keys by `heads` in tiles `t`.
+fn avae_gpu_threads(t AvaeGpuTile, n int, heads int) int
+    (n + t.bm - 1) / t.bm * ((heads + t.bn - 1) / t.bn) * t.threads
+
+## Runs `jobs`; with `AIL_VAE_TIME=gpu` each alone, with a line of its time.
+fn avae_gpu_run(dev gpu.Device, jobs List[gpu.Job]) ! gpu.GpuError
+    if (env.get("AIL_VAE_TIME") else "") != "gpu"
+        return dev.run_all(jobs)
+    for j in jobs
+        t := time.mono_ns()
+        dev.run_all([j])?
+        c := j.consts
+        io.eprint("vaejob {(time.mono_ns() - t) / 1000} us {c[1]} heads {c[2]} numbers {c[0]} keys")
+
+## BF16 numbers for the device as bytes, and the weight norm's scales of their heads.
+pub struct AvaeGpuRaw
+    pub w List[u8]
+    pub sc List[float]
+
+## `avae_gpu_rows` with the numbers left as in the file (BF16), rows padded with zeros to `wst` numbers, and the scale of
+## each apart.
+fn avae_gpu_raw_rows(
+    d bytes,
+    off int,
+    gg List[float],
+    o0 int,
+    n int,
+    ic int,
+    k int,
+    wst int,
+) AvaeGpuRaw
+    fan := ic * k
+    mut out := List[u8]()
+    out.reserve(n * wst * 2)
+    mut sc := List[float]()
+    for o in o0..o0 + n
+        v := d.bf16s_le(off + 2 * o * fan, fan)
+        sc.push(gg[o] / v.dot(v).sqrt())
+        for kk in 0..k
+            for c in 0..ic
+                out.push_u16_le(d.u16_le(off + 2 * (o * fan + c * k + kk)))
+        for _i in fan..wst
+            out.push_u16_le(0)
+    AvaeGpuRaw(w: out, sc: sc)
+
+## `avae_gpu_trows` with the numbers left as in the file (BF16), as bytes.
+fn avae_gpu_raw_trows(d bytes, off int, o0 int, n int, ic int, oc int, s int) List[List[u8]]
+    k := 2 * s
+    mut ph := [[0.to_u8() for _ in 0..n * 4 * ic] for _ in 0..s]
+    for i in 0..ic
+        for ol in 0..n
+            from := off + 2 * (i * oc + o0 + ol) * k
+            to := 2 * (ol * 2 * ic + i)
+            for r in 0..s
+                ph[r][to] = d[from + 2 * (r + s)]
+                ph[r][to + 1] = d[from + 2 * (r + s) + 1]
+                ph[r][to + 2 * ic] = d[from + 2 * r]
+                ph[r][to + 2 * ic + 1] = d[from + 2 * r + 1]
+    ph
+
+fn avae_gpu_put_bytes(b gpu.Buffer, at int, xs List[u8])
+    d := bytes.from_list(xs)
+    b.put_range(at, d, 0, d.len())
+
+## Rows `o0..o0 + n` of a conv of weight `[oc, ic, k]`, normed and in key order (tap-major), as `avae_conv_of` makes them.
+fn avae_gpu_rows(d bytes, dt str, off int, gg List[float], o0 int, n int, ic int, k int) List[f32]
+    fan := ic * k
+    mut out := List[f32]()
+    out.reserve(n * fan)
+    for o in o0..o0 + n
+        v := avae_numbers(d, dt, off, o * fan, fan)
+        sc := gg[o] / v.dot(v).sqrt()
+        for kk in 0..k
+            for c in 0..ic
+                out.push((v[c * k + kk] * sc).to_f32())
+    out
+
+## The conv `pfx`: with `raw` the BF16 weights of a BF16 tensor as they are.
+fn avae_gpu_conv_file(
+    dev gpu.Device,
+    raw bool,
+    d bytes,
+    g llm.Gguf,
+    pfx str,
+    bias bool,
+) AvaeGpuConv ! Fail
+    vt := g.tensors.get("{pfx}.weight_v") else return Fail(msg: "missing tensor {pfx}.weight_v")
+    avae_tensor_at(g, "{pfx}.weight_v")?
+    gg := avae_tensor_floats(d, g, "{pfx}.weight_g")?
+    oc := vt.shape[0]
+    ic := vt.shape[1]
+    k := vt.shape[2]
+    per := (oc + AVAE_GPU_ROWS - 1) / AVAE_GPU_ROWS
+    fan := ic * k
+    b := if bias then avae_tensor_floats(d, g, "{pfx}.bias")? else List[float]()
+    if raw and vt.dtype == "BF16"
+        wst := (fan + 15) / 16 * 16
+        w := avae_gpu_wbuf(dev, (oc * wst + 1) / 2)?
+        mut sc := List[float]()
+        mut p0 := 0
+        while p0 < per
+            p1 := (p0 + avae_gpu_batch()).min(per)
+            parts := [
+                avae_gpu_raw_rows(
+                    d,
+                    vt.off,
+                    gg,
+                    p * AVAE_GPU_ROWS,
+                    (oc - p * AVAE_GPU_ROWS).min(AVAE_GPU_ROWS),
+                    ic,
+                    k,
+                    wst,
+                ) par
+                for p in p0..p1
+            ]
+            for i in 0..parts.len()
+                avae_gpu_put_bytes(w, (p0 + i) * AVAE_GPU_ROWS * wst * 2, parts[i].w)
+                sc.extend(parts[i].sc)
+            p0 = p1
+        return AvaeGpuConv(
+            w: w,
+            b: avae_gpu_floats(dev, b)?,
+            sc: avae_gpu_floats(dev, sc)?,
+            heads: oc,
+            hd: fan,
+            wst: wst,
+            norm: 8,
+        )
+    w := avae_gpu_wbuf(dev, oc * fan)?
+    mut p0 := 0
+    while p0 < per
+        p1 := (p0 + avae_gpu_batch()).min(per)
+        parts := [
+            avae_gpu_rows(
+                d,
+                vt.dtype,
+                vt.off,
+                gg,
+                p * AVAE_GPU_ROWS,
+                (oc - p * AVAE_GPU_ROWS).min(AVAE_GPU_ROWS),
+                ic,
+                k,
+            ) par
+            for p in p0..p1
+        ]
+        for i in 0..parts.len()
+            avae_gpu_put(w, (p0 + i) * AVAE_GPU_ROWS * fan, parts[i])
+        p0 = p1
+    AvaeGpuConv(
+        w: w,
+        b: avae_gpu_floats(dev, b)?,
+        sc: avae_gpu_floats(dev, [])?,
+        heads: oc,
+        hd: fan,
+        wst: fan,
+        norm: 0,
+    )
+
+## The norm scale of input channels `i0..i0 + n` of a transposed conv of weight `[ic, oc, k]` (normed over ic).
+fn avae_gpu_tscale(d bytes, dt str, off int, gg List[float], i0 int, n int, fan int) List[float]
+    mut out := List[float]()
+    for i in i0..i0 + n
+        v := avae_numbers(d, dt, off, i * fan, fan)
+        out.push(gg[i] / v.dot(v).sqrt())
+    out
+
+## Output channels `o0..o0 + n` of a transposed conv by `s` (kernel `2 s`) as `avae_convt_of` lays them out, one list per
+## phase `r`: head `r * oc + o` pairs input row q - 1 with tap r + s and row q with tap r.
+fn avae_gpu_trows(
+    d bytes,
+    dt str,
+    off int,
+    sc List[float],
+    o0 int,
+    n int,
+    ic int,
+    oc int,
+    s int,
+) List[List[f32]]
+    k := 2 * s
+    fan := oc * k
+    mut ph := [[0.0.to_f32() for _ in 0..n * 2 * ic] for _ in 0..s]
+    for i in 0..ic
+        seg := avae_numbers(d, dt, off, i * fan + o0 * k, n * k)
+        for ol in 0..n
+            for r in 0..s
+                ph[r][ol * 2 * ic + i] = (seg[ol * k + r + s] * sc[i]).to_f32()
+                ph[r][ol * 2 * ic + ic + i] = (seg[ol * k + r] * sc[i]).to_f32()
+    ph
+
+fn avae_gpu_convt_file(
+    dev gpu.Device,
+    raw bool,
+    d bytes,
+    g llm.Gguf,
+    pfx str,
+    s int,
+) AvaeGpuConv ! Fail
+    vt := g.tensors.get("{pfx}.weight_v") else return Fail(msg: "missing tensor {pfx}.weight_v")
+    avae_tensor_at(g, "{pfx}.weight_v")?
+    gg := avae_tensor_floats(d, g, "{pfx}.weight_g")?
+    ic := vt.shape[0]
+    oc := vt.shape[1]
+    if vt.shape[2] != 2 * s
+        return Fail(msg: "{pfx}: kernel {vt.shape[2]} is not twice the stride {s}")
+    fan := oc * 2 * s
+    pi := (ic + AVAE_GPU_ROWS - 1) / AVAE_GPU_ROWS
+    scs := [
+        avae_gpu_tscale(
+            d,
+            vt.dtype,
+            vt.off,
+            gg,
+            p * AVAE_GPU_ROWS,
+            (ic - p * AVAE_GPU_ROWS).min(AVAE_GPU_ROWS),
+            fan,
+        ) par
+        for p in 0..pi
+    ]
+    mut sc := List[float]()
+    for x in scs
+        sc.extend(x)
+    po := (oc + AVAE_GPU_ROWS - 1) / AVAE_GPU_ROWS
+    mut b := List[float]()
+    bo := avae_tensor_floats(d, g, "{pfx}.bias")?
+    for r in 0..s
+        b.extend(bo)
+    if raw and vt.dtype == "BF16" and ic % 8 == 0
+        w := avae_gpu_wbuf(dev, s * oc * ic)?
+        mut p0 := 0
+        while p0 < po
+            p1 := (p0 + avae_gpu_batch()).min(po)
+            parts := [
+                avae_gpu_raw_trows(
+                    d,
+                    vt.off,
+                    p * AVAE_GPU_ROWS,
+                    (oc - p * AVAE_GPU_ROWS).min(AVAE_GPU_ROWS),
+                    ic,
+                    oc,
+                    s,
+                ) par
+                for p in p0..p1
+            ]
+            for i in 0..parts.len()
+                for r in 0..s
+                    avae_gpu_put_bytes(w, (r * oc + (p0 + i) * AVAE_GPU_ROWS) * 4 * ic, parts[i][r])
+            p0 = p1
+        return AvaeGpuConv(
+            w: w,
+            b: avae_gpu_floats(dev, b)?,
+            sc: avae_gpu_floats(dev, sc)?,
+            heads: s * oc,
+            hd: 2 * ic,
+            wst: 2 * ic,
+            norm: 16,
+        )
+    w := avae_gpu_wbuf(dev, s * oc * 2 * ic)?
+    mut p0 := 0
+    while p0 < po
+        p1 := (p0 + avae_gpu_batch()).min(po)
+        parts := [
+            avae_gpu_trows(
+                d,
+                vt.dtype,
+                vt.off,
+                sc,
+                p * AVAE_GPU_ROWS,
+                (oc - p * AVAE_GPU_ROWS).min(AVAE_GPU_ROWS),
+                ic,
+                oc,
+                s,
+            ) par
+            for p in p0..p1
+        ]
+        # Phase r of output channels o0.. is heads r * oc + o0..: rows of 2 ic numbers.
+        for i in 0..parts.len()
+            for r in 0..s
+                avae_gpu_put(w, (r * oc + (p0 + i) * AVAE_GPU_ROWS) * 2 * ic, parts[i][r])
+        p0 = p1
+    AvaeGpuConv(
+        w: w,
+        b: avae_gpu_floats(dev, b)?,
+        sc: avae_gpu_floats(dev, [])?,
+        heads: s * oc,
+        hd: 2 * ic,
+        wst: 2 * ic,
+        norm: 0,
+    )
+
+fn avae_gpu_snake_file(dev gpu.Device, d bytes, g llm.Gguf, pfx str) AvaeGpuSnake ! Fail
+    avae_gpu_snake(dev, avae_snake_of(d, g, pfx)?)
+
+## The system's GPU (std.gpu.1) with the VAE's products compiled.
+fn avae_gpu_kit() AvaeGpuKit ! Fail
+    dev := gpu.open() else err
+        return Fail(msg: "no GPU: {err.why}")
+    if not dev.msl()
+        return Fail(msg: "{dev.name()} does not run std.gpu's MSL kernels")
+    if mm := avae_gpu_mm(dev)
+        return AvaeGpuKit(dev: dev, cv: none, mm: mm)
+    cv := conv.open(dev) else err
+        return Fail(msg: "std.gpu.conv: {err.why}")
+    AvaeGpuKit(dev: dev, cv: cv, mm: none)
+
+## Residual unit `pfx` of dilation `dil`.
+fn avae_gpu_res_file(kit AvaeGpuKit, d bytes, g llm.Gguf, pfx str, dil int) AvaeGpuRes ! Fail
+    dev := kit.dev
+    raw := kit.mm != none
+    AvaeGpuRes(
+        s1: avae_gpu_snake_file(dev, d, g, "{pfx}.snake1")?,
+        c1: avae_gpu_conv_file(dev, raw, d, g, "{pfx}.conv1", true)?,
+        s2: avae_gpu_snake_file(dev, d, g, "{pfx}.snake2")?,
+        c2: avae_gpu_conv_file(dev, raw, d, g, "{pfx}.conv2", true)?,
+        dil: dil,
+    )
+
+## The decoder of the VAE GGUF file `path` on the system's GPU, read straight into device buffers.
+pub fn vae_gpu_open(path str) AvaeGpu ! Fail
+    kit := avae_gpu_kit()?
+    dev := kit.dev
+    raw := kit.mm != none
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := llm.read_gguf(d)?
+    strides := [10, 6, 4, 4, 2]
+    dils := [1, 3, 9]
+    mut blocks := List[AvaeGpuBlock]()
+    mut ic := 2048
+    for i in 0..5
+        p := "decoder.block.{i}"
+        mut ru := List[AvaeGpuRes]()
+        for r in 0..3
+            ru.push(avae_gpu_res_file(kit, d, g, "{p}.res_unit{r + 1}", dils[r])?)
+        ct := avae_gpu_convt_file(dev, raw, d, g, "{p}.conv_t1", strides[i])?
+        oc := ct.heads / strides[i]
+        blocks.push(AvaeGpuBlock(
+            s: avae_gpu_snake_file(dev, d, g, "{p}.snake1")?,
+            ct: ct,
+            stride: strides[i],
+            ic: ic,
+            oc: oc,
+            ru: ru,
+        ))
+        ic = oc
+    AvaeGpu(
+        kit: kit,
+        c1: avae_gpu_conv_file(dev, raw, d, g, "decoder.conv1", true)?,
+        blocks: blocks,
+        s: avae_gpu_snake_file(dev, d, g, "decoder.snake1")?,
+        c2: avae_gpu_conv_file(dev, raw, d, g, "decoder.conv2", false)?,
+    )
+
+## Releases weights: device buffers are freed only by `release` (std.gpu.3).
+fn avae_gpu_free(convs List[AvaeGpuConv], snakes List[AvaeGpuSnake])
+    for c in convs
+        c.w.release()
+        c.b.release()
+        c.sc.release()
+    for s in snakes
+        s.a.release()
+        s.ib.release()
+
+## Releases the decoder's weights.
+pub fn vae_gpu_close(g AvaeGpu)
+    mut convs := [g.c1, g.c2]
+    mut snakes := [g.s]
+    for bl in g.blocks
+        convs.push(bl.ct)
+        snakes.push(bl.s)
+        for u in bl.ru
+            convs.extend([u.c1, u.c2])
+            snakes.extend([u.s1, u.s2])
+    avae_gpu_free(convs, snakes)
+
+## A layer of `rows` rows of `ch` channels with `AVAE_GPU_PAD` zero rows a side.
+fn avae_gpu_layer(dev gpu.Device, rows int, ch int) gpu.Buffer ! Fail
+    dev.buffer((rows + 2 * AVAE_GPU_PAD) * ch * 4) else err
+        return Fail(msg: "GPU buffer of {rows} x {ch}: {err.why}")
+
+## The job of a conv over layer `x` (`ch` channels, `n` keys, `taps` taps `dil` rows apart from row
+## `first - (taps - 1) / 2 * dil`) into layer `out` past its pad rows (`ost` numbers a row, output row
+## `t * om + oa + h / pw`, rows `0..orows`); `res` adds `out`'s own numbers.
+fn avae_gpu_job(
+    g AvaeGpuKit,
+    c AvaeGpuConv,
+    sn AvaeGpuSnake,
+    snake bool,
+    x gpu.Buffer,
+    xbase int,
+    ch int,
+    step int,
+    dil int,
+    n int,
+    out gpu.Buffer,
+    ost int,
+    om int,
+    oa int,
+    orows int,
+    pw int,
+    res bool,
+    bias bool,
+    padded bool,
+) gpu.Job
+    off := if padded then AVAE_GPU_PAD * ost * 4 else 0
+    if c.norm != 0
+        if m := g.mm
+            t := if c.heads <= 16 then m.thin else m.wide
+            flags := (if snake then 1 else 0)
+                + (if res then 2 else 0)
+                + (if bias then 4 else 0)
+                + c.norm
+            return gpu.Job(
+                p: t.p,
+                bufs: [c.w, x, c.b, sn.a, sn.ib, c.sc, out],
+                consts: [
+                    n,
+                    c.heads,
+                    c.hd,
+                    step,
+                    xbase,
+                    ch,
+                    dil * ch,
+                    ost,
+                    om,
+                    oa,
+                    orows,
+                    flags,
+                    pw,
+                    c.wst,
+                ],
+                n: avae_gpu_threads(t, n, c.heads),
+                tg: t.threads,
+                offs: [0, 0, 0, 0, 0, 0, off],
+            )
+    s := conv.Shape(
+        n: n,
+        heads: c.heads,
+        k: c.hd,
+        step: step,
+        xbase: xbase,
+        ch: ch,
+        rj: dil * ch,
+        ostride: ost,
+        om: om,
+        oa: oa,
+        orows: orows,
+        pw: pw,
+        snake: snake,
+        res: res,
+        bias: bias,
+    )
+    cv := g.cv else unreachable("the kit has a product")
+    j := cv.job(c.w, x, c.b, sn.a, sn.ib, out, out, s)
+    gpu.Job(
+        p: j.p,
+        bufs: j.bufs,
+        consts: j.consts,
+        n: j.n,
+        tg: j.tg,
+        offs: [0, 0, 0, 0, 0, off, off],
+    )
+
+## Residual unit `u` over layer `y` (`rows` rows of `ch` channels), in place, with the scratch layer `z`.
+fn avae_gpu_res_jobs(
+    g AvaeGpuKit,
+    u AvaeGpuRes,
+    y gpu.Buffer,
+    z gpu.Buffer,
+    rows int,
+    ch int,
+) List[gpu.Job]
+    p := AVAE_GPU_PAD
+    wide := avae_gpu_job(
+        g,
+        u.c1,
+        u.s1,
+        true,
+        y,
+        (p - 3 * u.dil) * ch,
+        ch,
+        ch,
+        u.dil,
+        rows,
+        z,
+        ch,
+        1,
+        0,
+        rows,
+        ch,
+        false,
+        true,
+        true,
+    )
+    one := avae_gpu_job(
+        g,
+        u.c2,
+        u.s2,
+        true,
+        z,
+        p * ch,
+        ch,
+        ch,
+        1,
+        rows,
+        y,
+        ch,
+        1,
+        0,
+        rows,
+        ch,
+        true,
+        true,
+        true,
+    )
+    [wide, one]
+
+## One window of `nt` latent frames (time-major, 64 a frame) to planar stereo audio, `nt * 1920` samples a
+## channel, every layer on the device, one batch of jobs a block.
+pub fn vae_gpu_decode(g AvaeGpu, lat List[f32], nt int)(List[f32], List[f32]) ! Fail
+    show := env.get("AIL_VAE_TIME") != none
+    tm := time.mono_ns()
+    p := AVAE_GPU_PAD
+    dev := g.kit.dev
+    mut xs := List[float]()
+    xs.reserve((nt + 2 * p) * 64)
+    for i in 0..p * 64
+        xs.push(0.0)
+    for v in lat[0..nt * 64]
+        xs.push(v.to_float())
+    for i in 0..p * 64
+        xs.push(0.0)
+    xin := avae_gpu_floats(dev, xs)?
+    none_ := AvaeGpuSnake(a: xin, ib: xin)
+    mut x := avae_gpu_layer(dev, nt, 2048)?
+    mut jobs := [avae_gpu_job(
+        g.kit,
+        g.c1,
+        none_,
+        false,
+        xin,
+        (p - 3) * 64,
+        64,
+        64,
+        1,
+        nt,
+        x,
+        2048,
+        1,
+        0,
+        nt,
+        2048,
+        false,
+        true,
+        true,
+    )]
+    mut rows := nt
+    mut ch := 2048
+    mut nj := 0
+    for bl in g.blocks
+        s := bl.stride
+        oc := bl.oc
+        orows := rows * s
+        y := avae_gpu_layer(dev, orows, oc)?
+        # Key q (0..rows) reads input rows q - 1 and q; phase r of output channel o goes to row q s + r - s / 2.
+        jobs.push(avae_gpu_job(
+            g.kit,
+            bl.ct,
+            bl.s,
+            true,
+            x,
+            (p - 1) * ch,
+            ch,
+            ch,
+            1,
+            rows + 1,
+            y,
+            oc,
+            s,
+            -s / 2,
+            orows,
+            oc,
+            false,
+            true,
+            true,
+        ))
+        # The upsampled layer first, so the block's input goes back before the scratch layer is made: the last
+        # block's input is a quarter of a GB at 512 frames.
+        avae_gpu_run(dev, jobs) else err
+            return Fail(msg: "GPU decode: {err.why}")
+        nj += jobs.len()
+        jobs = []
+        x.release()
+        z := avae_gpu_layer(dev, orows, oc)?
+        for u in bl.ru
+            jobs.extend(avae_gpu_res_jobs(g.kit, u, y, z, orows, oc))
+        # Then the residual units, and their scratch goes back: at most two layers of a block's size are held.
+        avae_gpu_run(dev, jobs) else err
+            return Fail(msg: "GPU decode: {err.why}")
+        nj += jobs.len()
+        jobs = []
+        z.release()
+        x = y
+        rows = orows
+        ch = oc
+    out := dev.buffer(rows * 2 * 4) else err
+        return Fail(msg: "GPU buffer: {err.why}")
+    jobs.push(avae_gpu_job(
+        g.kit,
+        g.c2,
+        g.s,
+        true,
+        x,
+        (p - 3) * ch,
+        ch,
+        ch,
+        1,
+        rows,
+        out,
+        2,
+        1,
+        0,
+        rows,
+        2,
+        false,
+        false,
+        false,
+    ))
+    avae_gpu_run(dev, jobs) else err
+        return Fail(msg: "GPU decode: {err.why}")
+    ys := out.read_f32(rows * 2)
+    x.release()
+    out.release()
+    xin.release()
+    if show
+        io.eprint("gpu window {nt} frames ({nj + jobs.len()} jobs): {time.since_ms(tm)} ms")
+    mut l := List[f32]()
+    mut r := List[f32]()
+    l.reserve(rows)
+    r.reserve(rows)
+    for t in 0..rows
+        l.push(ys[2 * t].to_f32())
+        r.push(ys[2 * t + 1].to_f32())
+    (l, r)
+
+## Tiled decode on the GPU, as `vae_decode_tiled`: windows of at least `AIL_VAE_GPU_CHUNK` frames (default
+## 512; the output does not depend on the window past the reach), context capped at `AVAE_DEC_REACH`.
+pub fn vae_gpu_decode_tiled(
+    g AvaeGpu,
+    lat List[f32],
+    nt int,
+    chunk0 int,
+    overlap0 int,
+)(List[f32], List[f32]) ! Fail
+    gc := (env.get("AIL_VAE_GPU_CHUNK") else "512").to_int() else 512
+    chunk := chunk0.max(gc)
+    mut overlap := overlap0
+    while chunk - 2 * overlap <= 0 and overlap > 0
+        overlap /= 2
+    overlap = overlap.min(AVAE_DEC_REACH)
+    if nt <= chunk
+        return vae_gpu_decode(g, lat, nt)
+    stride := chunk - 2 * overlap
+    steps := (nt + stride - 1) / stride
+    mut l := List[f32]()
+    mut r := List[f32]()
+    for i in 0..steps
+        cs := i * stride
+        ce := (cs + stride).min(nt)
+        ws := (cs - overlap).max(0)
+        we := (ce + overlap).min(nt)
+        a, b := vae_gpu_decode(g, lat[ws * 64..we * 64], we - ws)?
+        ts := (cs - ws) * 1920
+        e := a.len() - (we - ce) * 1920
+        if e > ts
+            l.extend(a[ts..e])
+            r.extend(b[ts..e])
+    (l, r)
+
+# ---- Tests ----
+
+## The f32 numbers of BF16 bytes.
+fn avae_test_bf16(b List[u8]) List[float]
+    d := bytes.from_list(b)
+    d.bf16s_le(0, d.len() / 2)
+
+## `n` BF16 numbers, none zero.
+fn avae_test_file(n int) bytes
+    mut u := List[u8]()
+    for i in 0..n
+        u.push_u16_le(0x3e00 + (i * 37) % 509 + (if i % 3 == 0 then 0x8000 else 0))
+    bytes.from_list(u)
+
+fn avae_gpu_raw_weights_times_their_scales_are_the_normed_ones() !
+    oc := 5
+    ic := 6
+    k := 3
+    d := avae_test_file(oc * ic * k)
+    gg := [0.5 + i.to_float() for i in 0..oc]
+    want := avae_gpu_rows(d, "BF16", 0, gg, 1, 3, ic, k)
+    got := avae_gpu_raw_rows(d, 0, gg, 1, 3, ic, k, 32)
+    w := avae_test_bf16(got.w)
+    assert(w.len() == 3 * 32)
+    for o in 0..3
+        for j in 0..32
+            v := if j < ic * k then want[o * ic * k + j].to_float() else 0.0
+            assert((w[o * 32 + j] * got.sc[o] - v).abs() <= v.abs() * 0.0000001)
+
+fn avae_gpu_raw_transposed_weights_times_their_scales_are_the_normed_ones() !
+    ic := 8
+    oc := 5
+    s := 2
+    d := avae_test_file(ic * oc * 2 * s)
+    gg := [0.5 + i.to_float() for i in 0..ic]
+    sc := avae_gpu_tscale(d, "BF16", 0, gg, 0, ic, oc * 2 * s)
+    want := avae_gpu_trows(d, "BF16", 0, sc, 1, 3, ic, oc, s)
+    got := avae_gpu_raw_trows(d, 0, 1, 3, ic, oc, s)
+    for r in 0..s
+        w := avae_test_bf16(got[r])
+        assert(w.len() == want[r].len())
+        for j in 0..w.len()
+            v := want[r][j].to_float()
+            assert((w[j] * sc[j % ic] - v).abs() <= v.abs() * 0.0000001)
+
+pub fn ail_run_avae_gpu_raw_weights_times_their_scales_are_the_normed_ones()
+    avae_gpu_raw_weights_times_their_scales_are_the_normed_ones() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_avae_gpu_raw_transposed_weights_times_their_scales_are_the_normed_ones()
+    avae_gpu_raw_transposed_weights_times_their_scales_are_the_normed_ones() else err
+        assert_eq("{err}", "")

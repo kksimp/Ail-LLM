@@ -1,0 +1,151 @@
+# Files with Hadamard-folded weights (`prism.hadamard.*`, llama.cpp's
+# `load_hparams_hadamard`; their matrices are usually PTQ1_0). A folded
+# matrix holds `W D H` in place of `W`: `D` a sign a column and `H` the
+# normalized Walsh-Hadamard matrix (Sylvester's order) on each block of
+# `block` columns. Both undo themselves, so `W x` is the folded matrix times
+# `H (D x)`: each input of a product turns that way first (`fold_in`), after
+# the norm where one comes before (`pre_norm`, `sub_norm`, `final_norm`). An
+# embedding table stored turned gives rows to turn back, `D (H z)`
+# (`fold_out`).
+
+## A model's folding.
+pub struct Folded
+    block int
+    ## The signs of each input width, and those widths; none for all +1.
+    widths List[int]
+    signs List[List[float]]
+    ## Whether the head's matrix is folded, and whether the embedding's rows
+    ## are stored turned.
+    head bool
+    embed bool
+
+## The architectures whose every folded matrix this reader turns the input
+## of: those with one dense MLP and one attention a layer.
+FOLD_ARCHS := ["llama", "qwen3"]
+
+## The matrices of a layer that a folded file folds.
+FOLD_MATS := ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"]
+
+## The folding of a file of `n` layers, or `none` where it has none.
+fn gload_folded(d bytes, g Gguf, arch str, n int) Folded? ! Fail
+    if not g.meta.contains("prism.hadamard.version")
+        return none
+    p := "prism.hadamard"
+    text := |k str| if v := g.meta.get("{p}.{k}") then v.s else ""
+    ver := meta_int(g, "{p}.version")?
+    tied := meta_bool(g, "{p}.tied_output")
+    if ver != 1 and ver != 2 or (ver == 2) != tied
+        return Fail(msg: "{p}: version {ver} is not supported")
+    if not FOLD_ARCHS.contains(arch)
+        return Fail(msg: "{p}: folded weights are not supported for {arch} yet ({FOLD_ARCHS.join(", ")} are)")
+    if text("transform") != "normalized-sylvester-walsh-hadamard"
+        or text("axis") != "input-last-dimension"
+        return Fail(msg: "{p}: the transform {text("transform")} on {text("axis")} is not supported")
+    block := meta_int(g, "{p}.block_size")?
+    if block < 1 or (block & (block - 1)) != 0
+        return Fail(msg: "{p}.block_size: {block} is not a power of two")
+    mut widths := List[int]()
+    mut signs := List[List[float]]()
+    if text("sign_mode") == "explicit"
+        widths = gguf_ints(d, meta_of(g, "{p}.sign_widths")?)?
+        vals := gguf_ints(d, meta_of(g, "{p}.sign_values")?)?
+        mut at := 0
+        for w in widths
+            if w < 1 or w % block != 0 or at + w > vals.len()
+                return Fail(msg: "{p}.sign_widths: {w} does not fit")
+            signs.push([vals[at + i].to_float() for i in 0..w])
+            at += w
+        if at == 0 or at != vals.len() or vals.any(|v| v != 1 and v != -1)
+            return Fail(msg: "{p}.sign_values: not a sign for each column of the widths")
+    elif text("sign_mode") != "identity"
+        return Fail(msg: "{p}.sign_mode: {text("sign_mode")} is not supported")
+    names := gguf_strings(d, meta_of(g, "{p}.weight_names")?)?
+    inv := if v := g.meta.get("{p}.inverse_weight_names") then gguf_strings(d, v)? else []
+    embed := inv.contains("token_embd.weight")
+    own_head := g.tensors.contains("output.weight")
+    # Every matrix of every layer, or none that a turned input would reach
+    # wrongly.
+    mut rest := names.len()
+    for i in 0..n
+        for k in FOLD_MATS
+            name := "blk.{i}.{k}.weight"
+            if not names.contains(name)
+                return Fail(msg: "{p}: a file that folds only some of its layers' matrices ({name} is not) is not supported yet")
+            t := need(g.tensors, name)?
+            if t.shape[1] % block != 0
+                return Fail(msg: "{p}: blocks of {block} do not fit {name}")
+            rest -= 1
+    head := tied or names.contains("output.weight")
+    if names.contains("output.weight")
+        rest -= 1
+    if rest != 0 or inv.len() > 1 or inv.len() == 1 and not embed
+        return Fail(msg: "{p}: a folded matrix outside the layers and the head is not supported yet")
+    if own_head and tied or embed and not own_head and not tied or tied and not embed
+        return Fail(msg: "{p}: the tied head and the embedding's folding do not agree")
+    Folded(block: block, widths: widths, signs: signs, head: head, embed: embed)
+
+## The metadata value `k` of `g`, or why there is none.
+fn meta_of(g Gguf, k str) GVal ! Fail
+    if v := g.meta.get(k)
+        return v
+    Fail(msg: "missing metadata {k}")
+
+## `x` times the signs of its width, in place.
+fn fold_signs(f Folded, mut x List[float])
+    for k in 0..f.widths.len()
+        if f.widths[k] == x.len()
+            for i in 0..x.len()
+                x[i] *= f.signs[k][i]
+
+## The normalized Walsh-Hadamard transform of each `block` numbers of `x`,
+## in place.
+fn hadamard(mut x List[float], block int)
+    for b in 0..x.len() / block
+        wht_in(mut x, b * block, block)
+
+## The input `x` of a folded matrix, turned: `H (D x)`.
+fn fold_in(f Folded, mut x List[float])
+    fold_signs(f, mut x)
+    hadamard(mut x, f.block)
+
+## A turned row `z` turned back: `D (H z)`.
+fn fold_out(f Folded, mut z List[float])
+    hadamard(mut z, f.block)
+    fold_signs(f, mut z)
+
+# ---- Tests ----
+
+## The transform is Sylvester's matrix over the root of its size, block by
+## block, and `fold_out` undoes `fold_in`.
+fn hadamard_is_sylvester() !
+    n := 8
+    x := [((i * 5) % 7).to_float() - 2.5 for i in 0..2 * n]
+    mut y := x
+    hadamard(mut y, n)
+    for b in 0..2
+        for r in 0..n
+            mut s := 0.0
+            for c in 0..n
+                mut bits := r & c
+                mut odd := false
+                while bits != 0
+                    odd = odd != ((bits & 1) == 1)
+                    bits = bits >> 1
+                s += if odd then -x[b * n + c] else x[b * n + c]
+            assert((y[b * n + r] - s / 8.0.sqrt()).abs() < 1e-12)
+    f := Folded(
+        block: n,
+        widths: [2 * n],
+        signs: [[if i % 3 == 0 then -1.0 else 1.0 for i in 0..2 * n]],
+        head: true,
+        embed: true,
+    )
+    mut z := x
+    fold_in(f, mut z)
+    fold_out(f, mut z)
+    for i in 0..2 * n
+        assert((z[i] - x[i]).abs() < 1e-12)
+
+pub fn ail_run_hadamard_is_sylvester()
+    hadamard_is_sylvester() else err
+        assert_eq("{err}", "")

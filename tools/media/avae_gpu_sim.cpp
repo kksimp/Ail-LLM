@@ -1,10 +1,25 @@
-// Runs `av_mm` of src/media/acevae_gpu_simd.ail as C++ and compares it with a double-precision reference written from the
+// Runs `av_mm` of src/media/acevae_gpu_simd.ail, or with AC_BM defined `av_coop` of acevae_gpu_coop.ail, as C++ and compares it with a double-precision reference written from the
 // definition of the job (std.gpu.67 with the weight norm's scales apart), on the shapes of the music VAE's layers. Inputs
 // have exactly the numbers the kernel may read, so the address sanitizer catches a read past them, and outputs start as
 // NaN, so a number not written fails. Exit status 1 above the bound.
+#ifdef AC_BM
+#define THREADS 256
+#define AV_BM AC_BM
+#define AV_BN AC_BN
+#define AV_WF AC_WF
+#endif
 #include "metal_sim.h"
 #include "kernels.h"
+#ifdef AC_BM
+typedef ushort AV_W;
+#endif
 
+// the error allowed, of the sum of a number's terms' magnitudes
+#if defined(AC_BM) && !AC_SPLIT
+#define BOUND 3e-4
+#else
+#define BOUND 6e-7
+#endif
 static std::mt19937 rng(2026);
 static float rnd() { return std::uniform_real_distribution<float>(-1.0f, 1.0f)(rng); }
 
@@ -24,14 +39,18 @@ static int one(const Case &c, double &worst) {
     for (int e = 0; e < c.rows * ch; e++) x[pad * ch + e] = 2.0f * rnd();
     for (size_t e = 0; e < size_t(heads) * wst; e++) {
         float v = int(e % wst) < kk ? rnd() : 0.0f;
-#if AV_WF
+#if AV_WF == 2
+        w[e] = as_type<AV_W>(half(v));
+#elif AV_WF
         w[e] = AV_W(v);
 #else
         w[e] = ushort(as_type<uint>(v) >> 16);
 #endif
     }
     auto wv = [&](size_t e) {
-#if AV_WF
+#if AV_WF == 2
+        return double(as_type<half>(w[e]));
+#elif AV_WF
         return double(w[e]);
 #else
         return double(as_type<float>(uint(w[e]) << 16));
@@ -49,7 +68,11 @@ static int one(const Case &c, double &worst) {
     }
     if (flags & 2) for (size_t e = 0; e < out.size(); e++) was[e] = out[e] = rnd();
     body = [&](uint g, uint t) {
+#ifdef AC_BM
+        av_coop(w, x, bias.data(), sa, sib, sc, out.data(), n, heads, kk, step, xbase, ch, rj, ost, om, oa, orows, flags, pw, wst, g, t, t / 32);
+#else
         av_mm(w, x, bias.data(), sa, sib, sc, out.data(), n, heads, kk, step, xbase, ch, rj, ost, om, oa, orows, flags, pw, wst, g, t, t / 32, t % 32);
+#endif
     };
     if (!dispatch(((n + AV_BM - 1) / AV_BM) * ((heads + AV_BN - 1) / AV_BN))) return 1 << 20;
     std::vector<double> want(out.size(), NAN), mag(out.size(), 0.0);
@@ -76,7 +99,7 @@ static int one(const Case &c, double &worst) {
     int bad = 0;
     for (size_t e = 0; e < out.size(); e++) {
         double err = std::fabs(out[e] - want[e]);
-        if (!(err <= 1e-6 + 6e-7 * mag[e])) bad++;
+        if (!(err <= 1e-6 + BOUND * mag[e])) bad++;
         if (!(err <= worst)) worst = std::isnan(err) ? INFINITY : err;
     }
     if (bad) printf("%s: %d of %zu wrong\n", c.name, bad, out.size());
@@ -106,6 +129,10 @@ int main() {
     int bad = 0;
     double worst = 0.0;
     for (const Case &c : cs) bad += one(c, worst);
+#ifdef AC_BM
+    printf("tensor cores: BM %d BN %d WN %d CK %d WF %d SPLIT %d: %s, largest error %.3g\n", AC_BM, AC_BN, AC_WN, AC_CK, AC_WF, AC_SPLIT, bad ? "FAIL" : "ok", worst);
+#else
     printf("BM %d BN %d WM %d WF %d PF %d: %s, largest error %.3g\n", AV_BM, AV_BN, AV_WM, AV_WF, AV_PF, bad ? "FAIL" : "ok", worst);
+#endif
     return bad ? 1 : 0;
 }

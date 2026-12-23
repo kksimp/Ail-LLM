@@ -2792,8 +2792,10 @@ upsampling ones included, is one job of a windowed product. On Metal that is the
 ([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 96, 48 or 24 channels, which every
 width of the network fills, over weights rounded to half precision (59 dB against single precision's, in PyTorch; half the
 memory). `SV_GPU_MM` changes it: `64` for 64-channel tiles, `pf` to issue loads early (`64pf`), `f32` for
-single-precision weights, `conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
-64 x 64 tiles). A small kernel does the anti-aliased activation. Four tasks read the weights from the file and the
+single-precision weights, `conv` for AIL's `std.gpu.conv`, which other devices run (`SV_GPU_TILE=64` picks its
+64 x 64 tiles). An NVIDIA card with cooperative matrices runs the music VAE's tensor-core kernel
+([acevae_gpu_coop.ail](../src/media/acevae_gpu_coop.ail)) in tiles of 16 to 96 channels over the same weights; there
+`SV_GPU_MM` takes `128` for a 128-channel tile too, `half` for half-precision activations, and `conv`. A small kernel does the anti-aliased activation. Four tasks read the weights from the file and the
 device puts them in the product's order; the CPU's copy is not loaded,
 and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
 job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
@@ -3062,6 +3064,12 @@ of the input channel, so nothing is rounded. `AIL_VAE_GPU_MM` takes another tile
 step's loads are issued early) or `conv` for `std.gpu.conv`. `tools/media/avae_gpu_sim.sh` checks the kernel as C++
 against double precision on any host.
 
+On an NVIDIA card whose driver has cooperative matrices it is `av_coop` (`src/media/acevae_gpu_coop.ail`): the same jobs
+and weights in 16 x 16 products on the card's tensor cores (CUDA's `mma.sync`), 64 keys by 128 heads a tile. Those cores
+take half-precision numbers and add in f32, so an activation goes in as two halves (its rounded value and what that lost, 22
+of its 24 bits) and costs two products. `AIL_VAE_GPU_MM=half` leaves the second one out, `128x128` is a larger tile and
+`conv` is `std.gpu.conv`.
+
 On the same latents acestep.cpp's output is 58 dB from an f32 reference on
 the CPU and about 43 dB on CUDA (half-precision convs); ours is 116 dB.
 
@@ -3083,7 +3091,7 @@ latents are at 25 dB (the same f32 reference with the convs' inputs and weights 
 precision gives the same 25 dB).
 
 With `--gpu` (`src/media/acevae_gpu_enc.ail`) the encoder runs on the system's GPU with the decoder's products, layers
-and weights, in windows of at least `AIL_VAE_GPU_ECHUNK` frames (256, about 0.5 GB of activations). `ace-synth
+and weights, in windows of at least `AIL_VAE_GPU_ECHUNK` frames (512; 256 on Metal, about 0.5 GB of activations). `ace-synth
 --device MTL0` uses it for the source of a cover or repaint and for a reference recording.
 
 ## Text to image (`flux`)

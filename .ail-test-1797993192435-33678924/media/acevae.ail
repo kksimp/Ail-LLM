@@ -1,0 +1,762 @@
+# The music VAE decoder (an Oobleck audio autoencoder): latents of 64 avae_numbers at 25 frames a second
+# to 48 kHz stereo. conv1 (64 to 2048, k 7), five blocks (snake, transposed conv up by 10, 6, 4, 4 and 2,
+# three residual units of snake, conv k 7 with dilation 1, 3 or 9, snake, conv k 1), then snake and conv2
+# (128 to 2, k 7). Weights are weight-normed (w = g v / |v|) and fused at load in f64.
+#
+# Activations are time-major `List[f32]` (row t holds the C channels). Every conv is one product of
+# f32 dot avae_products (`scores32_f32`, type.bytes.77): the weights are the queries (one head per output
+# channel, laid out in key order) and the keys are windows of K snake'd rows that sit side by side in a
+# byte buffer, so a key is K * C avae_numbers from row t - K/2 and the next key starts one row later. A
+# dilated conv first sorts the rows of a block by their residue modulo the dilation, so that its taps
+# are adjacent rows too. A transposed conv by stride s is s phases of a two-tap conv over the input rows.
+use llm
+
+pub struct VaeConv
+    ## The queries: `oc` heads of `hd` avae_numbers each, in key order.
+    pub w List[float]
+    pub b List[float]
+    pub oc int
+    pub hd int
+
+pub struct VaeSnake
+    ## exp(alpha) and 1 / (exp(beta) + 1e-9), per channel.
+    pub a List[float]
+    pub ib List[float]
+
+pub struct VaeRes
+    pub s1 VaeSnake
+    pub c1 VaeConv
+    pub s2 VaeSnake
+    pub c2 VaeConv
+    pub dil int
+
+pub struct VaeBlock
+    pub s VaeSnake
+    ## Heads `r * oc + c` (phase r of the stride, output channel c) over keys of two input rows.
+    pub ct VaeConv
+    pub stride int
+    pub ic int
+    pub oc int
+    pub ru List[VaeRes]
+
+pub struct VaeDec
+    pub c1 VaeConv
+    pub blocks List[VaeBlock]
+    pub s VaeSnake
+    pub c2 VaeConv
+
+fn avae_tensor_floats(d bytes, g llm.Gguf, name str) List[float] ! Fail
+    t := g.tensors.get(name) else return Fail(msg: "missing tensor {name}")
+    mut n := 1
+    for x in t.shape
+        n *= x
+    if t.dtype == "BF16"
+        return d.bf16s_le(t.off, n)
+    if t.dtype == "F16"
+        return d.f16s_le(t.off, n)
+    if t.dtype == "F32"
+        return [y.to_float() for y in d.f32s_le(t.off, n)]
+    Fail(msg: "{name}: type {t.dtype} is not supported")
+
+fn avae_tensor_shape(g llm.Gguf, name str) List[int] ! Fail
+    t := g.tensors.get(name) else return Fail(msg: "missing tensor {name}")
+    t.shape
+
+fn avae_snake_of(d bytes, g llm.Gguf, pfx str) VaeSnake ! Fail
+    al := avae_tensor_floats(d, g, "{pfx}.alpha")?
+    be := avae_tensor_floats(d, g, "{pfx}.beta")?
+    VaeSnake(a: [x.exp() for x in al], ib: [1.0 / (x.exp() + 0.000000001) for x in be])
+
+## Where the avae_numbers of tensor `name` start, how many bytes each takes (2 for BF16 and F16, 4 for F32) and
+## its shape.
+fn avae_tensor_at(g llm.Gguf, name str)(int, int, List[int]) ! Fail
+    t := g.tensors.get(name) else return Fail(msg: "missing tensor {name}")
+    if t.dtype == "BF16" or t.dtype == "F16"
+        return (t.off, 2, t.shape)
+    if t.dtype == "F32"
+        return (t.off, 4, t.shape)
+    Fail(msg: "{name}: type {t.dtype} is not supported")
+
+## `n` avae_numbers of a tensor from number `i`, widened (`dt` "BF16", "F16" or "F32").
+fn avae_numbers(d bytes, dt str, off int, i int, n int) List[float]
+    if dt == "BF16"
+        return d.bf16s_le(off + 2 * i, n)
+    if dt == "F16"
+        return d.f16s_le(off + 2 * i, n)
+    [y.to_float() for y in d.f32s_le(off + 4 * i, n)]
+
+## A conv of weight `[oc, ic, k]` as `oc` heads of `k * ic` avae_numbers: tap k of every input channel, then
+## tap k + 1 (the order of `k` rows side by side in a key). Read a row at a time from the file.
+fn avae_conv_of(d bytes, g llm.Gguf, pfx str, bias bool) VaeConv ! Fail
+    vt := g.tensors.get("{pfx}.weight_v") else return Fail(msg: "missing tensor {pfx}.weight_v")
+    avae_tensor_at(g, "{pfx}.weight_v")?
+    gg := avae_tensor_floats(d, g, "{pfx}.weight_g")?
+    sh := vt.shape
+    oc := sh[0]
+    ic := sh[1]
+    k := sh[2]
+    fan := ic * k
+    mut w := List[float]()
+    w.reserve(oc * fan)
+    for o in 0..oc
+        v := avae_numbers(d, vt.dtype, vt.off, o * fan, fan)
+        s := gg[o] / v.dot(v).sqrt()
+        for kk in 0..k
+            for c in 0..ic
+                w.push(v[c * k + kk] * s)
+    b := if bias then avae_tensor_floats(d, g, "{pfx}.bias")? else List[float]()
+    VaeConv(w: w, b: b, oc: oc, hd: fan)
+
+## A transposed conv of weight `[ic, oc, 2 s]` (normed over ic) as `s * oc` heads of `2 * ic` avae_numbers:
+## head `r * oc + o` pairs input row q - 1 with tap r + s and row q with tap r, for output q * s + r - s / 2.
+fn avae_convt_of(d bytes, g llm.Gguf, pfx str, s int) VaeConv ! Fail
+    vt := g.tensors.get("{pfx}.weight_v") else return Fail(msg: "missing tensor {pfx}.weight_v")
+    avae_tensor_at(g, "{pfx}.weight_v")?
+    gg := avae_tensor_floats(d, g, "{pfx}.weight_g")?
+    sh := vt.shape
+    ic := sh[0]
+    oc := sh[1]
+    k := sh[2]
+    if k != 2 * s
+        return Fail(msg: "{pfx}: kernel {k} is not twice the stride {s}")
+    fan := oc * k
+    mut sc := List[float]()
+    for i in 0..ic
+        v := avae_numbers(d, vt.dtype, vt.off, i * fan, fan)
+        sc.push(gg[i] / v.dot(v).sqrt())
+    # Tap `kk` of output channel `o` for every input channel, gathered one input channel's row at a time.
+    mut w := [0.0 for _ in 0..s * oc * 2 * ic]
+    for i in 0..ic
+        v := avae_numbers(d, vt.dtype, vt.off, i * fan, fan)
+        for r in 0..s
+            for o in 0..oc
+                h := (r * oc + o) * 2 * ic
+                w[h + i] = v[o * k + r + s] * sc[i]
+                w[h + ic + i] = v[o * k + r] * sc[i]
+    b := avae_tensor_floats(d, g, "{pfx}.bias")?
+    VaeConv(w: w, b: b, oc: s * oc, hd: 2 * ic)
+
+## The decoder of a VAE GGUF file (tensors `decoder.*`).
+pub fn vae_load(path str) VaeDec ! Fail
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := llm.read_gguf(d)?
+    strides := [10, 6, 4, 4, 2]
+    dils := [1, 3, 9]
+    mut blocks := List[VaeBlock]()
+    for i in 0..5
+        p := "decoder.block.{i}"
+        mut ru := List[VaeRes]()
+        for r in 0..3
+            q := "{p}.res_unit{r + 1}"
+            ru.push(VaeRes(
+                s1: avae_snake_of(d, g, "{q}.snake1")?,
+                c1: avae_conv_of(d, g, "{q}.conv1", true)?,
+                s2: avae_snake_of(d, g, "{q}.snake2")?,
+                c2: avae_conv_of(d, g, "{q}.conv2", true)?,
+                dil: dils[r],
+            ))
+        ct := avae_convt_of(d, g, "{p}.conv_t1", strides[i])?
+        blocks.push(VaeBlock(
+            s: avae_snake_of(d, g, "{p}.snake1")?,
+            ct: ct,
+            stride: strides[i],
+            ic: ct.hd / 2,
+            oc: ct.oc / strides[i],
+            ru: ru,
+        ))
+    VaeDec(
+        c1: avae_conv_of(d, g, "decoder.conv1", true)?,
+        blocks: blocks,
+        s: avae_snake_of(d, g, "decoder.snake1")?,
+        c2: avae_conv_of(d, g, "decoder.conv2", false)?,
+    )
+
+## Pushes the `rep * n` dot avae_products of heads `w` (each `hd` avae_numbers) with `n` keys of `kc` from byte
+## `kb`, `step` bytes apart: head-major. At most 1024 heads a call (type.bytes.38).
+fn avae_products(
+    mut out List[float],
+    w List[float],
+    rep int,
+    hd int,
+    kc List[u8],
+    kb int,
+    step int,
+    n int,
+)
+    mut h := 0
+    while h < rep
+        m := (rep - h).min(1024)
+        out.scores32_f32(w, h * hd, m, kc, kb, step, hd, n, 1.0)
+        h += m
+
+AVAE_INV_PI := 0.3183098861837907
+AVAE_PI_HI := 3.141592653589793
+AVAE_PI_LO := 1.2246467991473532e-16
+AVAE_ROUND := 6755399441055744.0
+
+## sin(x) squared: x reduced by the nearest multiple of pi (pi in two parts), then the Taylor sine to
+## degree 13 on -pi/2..pi/2 (error under 2e-9 there; f32 needs 6e-8).
+fn avae_sin2(x float) float
+    k := (x * AVAE_INV_PI + AVAE_ROUND) - AVAE_ROUND
+    r := (x - k * AVAE_PI_HI) - k * AVAE_PI_LO
+    r2 := r * r
+    s := r
+        * (1.0 + r2 * (-0.16666666666666666 + r2 * (0.008333333333333333 + r2 * (-0.0001984126984126984 + r2 * (0.0000027557319223985893 + r2 * (-0.00000002505210838544172 + r2 * 0.00000000016059043836821613))))))
+    s * s
+
+## An activation of `nt` rows of `c` channels, held in parts so that blocks of rows are written by
+## separate tasks with no join: row `t` is in part `(t % d) * per + t / d / nj`, from `(t / d % nj) * c`.
+pub struct AvaeAct
+    pub parts List[List[f32]]
+    pub nt int
+    pub c int
+    pub d int
+    pub nj int
+    pub per int
+
+fn avae_part_of(x AvaeAct, t int) int
+    (t % x.d) * x.per + t / x.d / x.nj
+
+fn avae_base_of(x AvaeAct, t int) int
+    (t / x.d % x.nj) * x.c
+
+## Pushes row `t` of `x` through the snake `s` as `f32` bytes, or `c` zeros outside 0..nt.
+fn avae_push_row(mut keys List[u8], x AvaeAct, t int, s VaeSnake, snake bool)
+    c := x.c
+    if t < 0 or t >= x.nt
+        for _i in 0..c
+            keys.push_f32_le(0.0)
+        return
+    p := avae_part_of(x, t)
+    b := avae_base_of(x, t)
+    if not snake
+        for i in 0..c
+            keys.push_f32_le(x.parts[p][b + i].to_float())
+        return
+    for i in 0..c
+        v := x.parts[p][b + i].to_float()
+        keys.push_f32_le(v + s.ib[i] * avae_sin2(s.a[i] * v))
+
+## Positions a task takes of each of `d` residues of `nt` rows: a part of `parts` (at least 16 tasks in
+## all where the rows allow), from 16 to 512 positions.
+fn avae_task_rows(nt int, d int) int
+    j := (nt + d - 1) / d
+    want := (16 + d - 1) / d
+    ((j + want - 1) / want).max(16).min(512)
+
+## Outputs `t = r + (j0 + i) * dl`, `i < nj`, of a residual unit (`t` below nt): the conv k 7 (dilation dl)
+## of the snake, the snake, the conv k 1, added to the input. Rows in order of `i`.
+fn avae_res_task(x AvaeAct, u VaeRes, r int, j0 int, nj int) List[f32]
+    c := x.c
+    dl := u.dil
+    mut keys := List[u8]()
+    keys.reserve((nj + 6) * c * 4)
+    for j in 0..nj + 6
+        avae_push_row(mut keys, x, r + (j0 + j - 3) * dl, u.s1, true)
+    mut y1 := List[float]()
+    avae_products(mut y1, u.c1.w, c, u.c1.hd, keys, 0, 4 * c, nj)
+    mut k2 := List[u8]()
+    k2.reserve(nj * c * 4)
+    for i in 0..nj
+        for o in 0..c
+            v := y1[o * nj + i] + u.c1.b[o]
+            k2.push_f32_le(v + u.s2.ib[o] * avae_sin2(u.s2.a[o] * v))
+    mut y2 := List[float]()
+    avae_products(mut y2, u.c2.w, c, c, k2, 0, 4 * c, nj)
+    nv := ((x.nt - r + dl - 1) / dl - j0).min(nj).max(0)
+    mut out := List[f32]()
+    out.reserve(nv * c)
+    for i in 0..nv
+        t := r + (j0 + i) * dl
+        p := avae_part_of(x, t)
+        b := avae_base_of(x, t)
+        for o in 0..c
+            out.push((x.parts[p][b + o].to_float() + (y2[o * nj + i] + u.c2.b[o])).to_f32())
+    out
+
+fn avae_res_unit(x AvaeAct, u VaeRes) AvaeAct
+    dl := u.dil
+    nj := avae_task_rows(x.nt, dl)
+    per := ((x.nt + dl - 1) / dl + nj - 1) / nj
+    parts := [avae_res_task(x, u, p / per, (p % per) * nj, nj) par for p in 0..dl * per]
+    AvaeAct(parts: parts, nt: x.nt, c: x.c, d: dl, nj: nj, per: per)
+
+## Output rows `p * nq * s` to `(p + 1) * nq * s` (below nt * s) of the transposed conv: output
+## `o = q * s + r - s / 2` takes keys q (input rows q - 1 and q through the snake).
+fn avae_convt_task(x AvaeAct, bl VaeBlock, p int, nq int) List[f32]
+    s := bl.stride
+    ic := bl.ic
+    oc := bl.oc
+    q0 := p * nq
+    mut keys := List[u8]()
+    keys.reserve((nq + 2) * ic * 4)
+    for j in 0..nq + 2
+        avae_push_row(mut keys, x, q0 - 1 + j, bl.s, true)
+    mut y := List[float]()
+    avae_products(mut y, bl.ct.w, bl.ct.oc, bl.ct.hd, keys, 0, 4 * ic, nq + 1)
+    pad := s / 2
+    lo := q0 * s
+    hi := ((q0 + nq) * s).min(x.nt * s)
+    mut out := List[f32]()
+    if hi <= lo
+        return out
+    out.reserve((hi - lo) * oc)
+    for o in lo..hi
+        q := (o + pad) / s - q0
+        rr := (o + pad) % s
+        for c in 0..oc
+            out.push((y[(rr * oc + c) * (nq + 1) + q] + bl.ct.b[c]).to_f32())
+    out
+
+## The avae_products of phase `r` (heads `r * oc` to `(r + 1) * oc`) of the transposed conv over all `nt + 1` keys.
+fn avae_convt_phase(keys List[u8], bl VaeBlock, r int, nk int) List[float]
+    mut y := List[float]()
+    oc := bl.oc
+    hd := bl.ct.hd
+    mut h := 0
+    while h < oc
+        m := (oc - h).min(1024)
+        y.scores32_f32(bl.ct.w, (r * oc + h) * hd, m, keys, 0, 4 * bl.ic, hd, nk, 1.0)
+        h += m
+    y
+
+## Output rows `p * n` to `(p + 1) * n` (below nt) gathered from the phases' avae_products `ys`.
+fn avae_convt_gather(ys List[List[float]], bl VaeBlock, nk int, nt int, p int, n int) List[f32]
+    s := bl.stride
+    oc := bl.oc
+    pad := s / 2
+    lo := p * n
+    hi := (lo + n).min(nt)
+    mut out := List[f32]()
+    out.reserve((hi - lo).max(0) * oc)
+    for o in lo..hi
+        q := (o + pad) / s
+        rr := (o + pad) % s
+        for c in 0..oc
+            out.push((ys[rr][c * nk + q] + bl.ct.b[c]).to_f32())
+    out
+
+fn avae_convt(x AvaeAct, bl VaeBlock) AvaeAct
+    # Weights over 8 MB: one task per phase over every key, so the weights are read once.
+    if bl.ct.oc * bl.ct.hd > 2097152
+        nk := x.nt + 1
+        mut keys := List[u8]()
+        keys.reserve((nk + 1) * bl.ic * 4)
+        for j in 0..nk + 1
+            avae_push_row(mut keys, x, j - 1, bl.s, true)
+        ys := [avae_convt_phase(keys, bl, r, nk) par for r in 0..bl.stride]
+        nt := x.nt * bl.stride
+        n := avae_task_rows(nt, 1)
+        per := (nt + n - 1) / n
+        parts := [avae_convt_gather(ys, bl, nk, nt, p, n) par for p in 0..per]
+        return AvaeAct(parts: parts, nt: nt, c: bl.oc, d: 1, nj: n, per: per)
+    nq := (x.nt / 16).max(4).min(256)
+    per := (x.nt + nq - 1) / nq
+    parts := [avae_convt_task(x, bl, p, nq) par for p in 0..per]
+    AvaeAct(parts: parts, nt: x.nt * bl.stride, c: bl.oc, d: 1, nj: nq * bl.stride, per: per)
+
+## conv1 of the latents (64 to 2048, k 7): rows `t0..t0 + n` time-major.
+fn avae_conv_in_task(lat AvaeAct, cv VaeConv, t0 int, n int) List[f32]
+    mut keys := List[u8]()
+    for j in 0..n + 6
+        avae_push_row(mut keys, lat, t0 + j - 3, VaeSnake(a: [], ib: []), false)
+    mut y := List[float]()
+    avae_products(mut y, cv.w, cv.oc, cv.hd, keys, 0, 4 * 64, n)
+    nv := (lat.nt - t0).min(n)
+    mut out := List[f32]()
+    out.reserve(nv * cv.oc)
+    for i in 0..nv
+        for o in 0..cv.oc
+            out.push((y[o * n + i] + cv.b[o]).to_f32())
+    out
+
+## The final snake and conv2 (to 2 channels) of rows `t0..t0 + n`: `[2][nv]`.
+fn avae_conv_out_task(x AvaeAct, dec VaeDec, t0 int, n int) List[f32]
+    mut keys := List[u8]()
+    keys.reserve((n + 6) * x.c * 4)
+    for j in 0..n + 6
+        avae_push_row(mut keys, x, t0 + j - 3, dec.s, true)
+    mut y := List[float]()
+    avae_products(mut y, dec.c2.w, 2, dec.c2.hd, keys, 0, 4 * x.c, n)
+    nv := (x.nt - t0).min(n)
+    mut out := List[f32]()
+    for ch in 0..2
+        for i in 0..nv
+            out.push(y[ch * n + i].to_f32())
+    out
+
+# ---- The last blocks by segments ----
+#
+# From block `AVAE_SEG_FROM` on, each task takes one segment of the output audio and runs the rest of the
+# decoder for it alone, on its own thread, from the rows of the block before that it needs (the segment
+# and the reach of the convs a side, worked out backwards). No activation of the long blocks is ever
+# held whole, and a task's rows stay in its core's cache.
+
+AVAE_SEG_FROM := 2
+
+## Rows `lo..hi` of a layer of `nt` rows of `c` channels, time-major.
+pub struct AvaeSeg
+    pub data List[f32]
+    pub lo int
+    pub hi int
+    pub nt int
+    pub c int
+
+## Pushes row `t` of `x` through the snake `s` as f32 bytes, or zeros outside 0..nt.
+fn avae_push_seg_row(mut keys List[u8], x AvaeSeg, t int, s VaeSnake)
+    c := x.c
+    if t < 0 or t >= x.nt
+        for _i in 0..c
+            keys.push_f32_le(0.0)
+        return
+    b := (t - x.lo) * c
+    for i in 0..c
+        v := x.data[b + i].to_float()
+        keys.push_f32_le(v + s.ib[i] * avae_sin2(s.a[i] * v))
+
+## Rows `lo..hi` of a layer as a `AvaeSeg`, copied from the parts of `x`.
+fn avae_seg_of(x AvaeAct, lo int, hi int) AvaeSeg
+    c := x.c
+    mut data := List[f32]()
+    data.reserve((hi - lo) * c)
+    for t in lo..hi
+        p := avae_part_of(x, t)
+        b := avae_base_of(x, t)
+        for i in 0..c
+            data.push(x.parts[p][b + i])
+    AvaeSeg(data: data, lo: lo, hi: hi, nt: x.nt, c: c)
+
+## Rows `lo..lo + n` of a residual unit's output, pushed to `out` (the input holds rows
+## `lo - 3 dil..lo + n + 3 dil` within 0..nt).
+fn avae_res_rows(mut out List[f32], x AvaeSeg, u VaeRes, lo int, n int)
+    c := x.c
+    dl := u.dil
+    mut ys := List[List[float]]()
+    mut counts := List[int]()
+    for r0 in 0..dl
+        # outputs t = lo + r0 + j * dl
+        nj := ((n - r0 + dl - 1) / dl).max(0)
+        mut keys := List[u8]()
+        keys.reserve((nj + 6) * c * 4)
+        for j in 0..nj + 6
+            avae_push_seg_row(mut keys, x, lo + r0 + (j - 3) * dl, u.s1)
+        mut y := List[float]()
+        if nj > 0
+            avae_products(mut y, u.c1.w, c, u.c1.hd, keys, 0, 4 * c, nj)
+        ys.push(y)
+        counts.push(nj)
+    mut k2 := List[u8]()
+    k2.reserve(n * c * 4)
+    for i in 0..n
+        r0 := i % dl
+        j := i / dl
+        nj := counts[r0]
+        for o in 0..c
+            v := ys[r0][o * nj + j] + u.c1.b[o]
+            k2.push_f32_le(v + u.s2.ib[o] * avae_sin2(u.s2.a[o] * v))
+    mut y2 := List[float]()
+    avae_products(mut y2, u.c2.w, c, c, k2, 0, 4 * c, n)
+    for i in 0..n
+        b := (lo + i - x.lo) * c
+        for o in 0..c
+            out.push((x.data[b + o].to_float() + (y2[o * n + i] + u.c2.b[o])).to_f32())
+
+## Rows a product call takes at `c` channels: `chunk_numbers / c` rows (a multiple of 9), so the avae_products
+## of a block stay in the core's second-level cache.
+fn avae_chunk_rows(c int, k int) int
+    (k / c / 9 * 9).max(36)
+
+## Rows `lo..hi` of a residual unit's output (the input holds rows `lo - 3 dil..hi + 3 dil` within 0..nt).
+fn avae_res_seg(x AvaeSeg, u VaeRes, lo int, hi int, ck int) AvaeSeg
+    mut out := List[f32]()
+    out.reserve((hi - lo) * x.c)
+    mut t := lo
+    while t < hi
+        n := (hi - t).min(avae_chunk_rows(x.c, ck))
+        avae_res_rows(mut out, x, u, t, n)
+        t += n
+    AvaeSeg(data: out, lo: lo, hi: hi, nt: x.nt, c: x.c)
+
+## The input rows the transposed conv's outputs `lo..hi` need: `(q_lo - 1, q_hi + 1)` within 0..nt.
+fn avae_convt_need(lo int, hi int, s int, nt int)(int, int)
+    pad := s / 2
+    (((lo + pad) / s - 1).max(0), ((hi - 1 + pad) / s + 1).min(nt))
+
+## Rows `lo..hi` of the transposed conv's output, pushed to `out`.
+fn avae_convt_rows(mut out List[f32], x AvaeSeg, bl VaeBlock, lo int, hi int)
+    s := bl.stride
+    oc := bl.oc
+    pad := s / 2
+    q0 := (lo + pad) / s
+    q1 := (hi - 1 + pad) / s
+    nk := q1 - q0 + 1
+    mut keys := List[u8]()
+    keys.reserve((nk + 1) * bl.ic * 4)
+    for j in 0..nk + 1
+        avae_push_seg_row(mut keys, x, q0 - 1 + j, bl.s)
+    mut y := List[float]()
+    avae_products(mut y, bl.ct.w, bl.ct.oc, bl.ct.hd, keys, 0, 4 * bl.ic, nk)
+    for o in lo..hi
+        q := (o + pad) / s - q0
+        rr := (o + pad) % s
+        for c in 0..oc
+            out.push((y[(rr * oc + c) * nk + q] + bl.ct.b[c]).to_f32())
+
+## Rows `lo..hi` of the transposed conv's output.
+fn avae_convt_seg(x AvaeSeg, bl VaeBlock, lo int, hi int, ck int) AvaeSeg
+    mut out := List[f32]()
+    out.reserve((hi - lo) * bl.oc)
+    mut t := lo
+    while t < hi
+        e := (t + avae_chunk_rows(bl.oc, ck)).min(hi)
+        avae_convt_rows(mut out, x, bl, t, e)
+        t = e
+    AvaeSeg(data: out, lo: lo, hi: hi, nt: x.nt * bl.stride, c: bl.oc)
+
+## Output samples `a..b` (`[2][b - a]`) from `x`, the output of block `AVAE_SEG_FROM - 1` (`nt` rows).
+fn avae_seg_task(dec VaeDec, x AvaeAct, a int, b int, ck int) List[f32]
+    # The ranges, backwards: each block's convT output range and its res units' output ranges.
+    nb := dec.blocks.len()
+    mut nts := List[int]()
+    mut t := x.nt
+    for k in AVAE_SEG_FROM..nb
+        t *= dec.blocks[k].stride
+        nts.push(t)
+    # Per block from the last: res3 out, res2 out, res1 out, convT out.
+    mut ranges := List[List[(int, int)]]()
+    mut lo := (a - 3).max(0)
+    mut hi := (b + 3).min(t)
+    mut k := nb - 1
+    while k >= AVAE_SEG_FROM
+        bl := dec.blocks[k]
+        ntk := nts[k - AVAE_SEG_FROM]
+        mut rs := List[(int, int)]()
+        for ri in 0..3
+            u := bl.ru[2 - ri]
+            rs.push((lo, hi))
+            lo = (lo - 3 * u.dil).max(0)
+            hi = (hi + 3 * u.dil).min(ntk)
+        rs.push((lo, hi))
+        ranges.push(rs)
+        ntin := ntk / bl.stride
+        need := avae_convt_need(lo, hi, bl.stride, ntin)
+        lo = need.0
+        hi = need.1
+        k -= 1
+    mut sg := avae_seg_of(x, lo, hi)
+    for k2 in AVAE_SEG_FROM..nb
+        bl := dec.blocks[k2]
+        rs := ranges[nb - 1 - k2]
+        sg = avae_convt_seg(sg, bl, rs[3].0, rs[3].1, ck)
+        for ri in 0..3
+            r := rs[2 - ri]
+            sg = avae_res_seg(sg, bl.ru[ri], r.0, r.1, ck)
+    # The final snake and conv2 (k 7) of rows a..b, `[2][b - a]`.
+    mut l := List[f32]()
+    mut r := List[f32]()
+    mut t0 := a
+    while t0 < b
+        n := (b - t0).min(avae_chunk_rows(sg.c, ck))
+        mut keys := List[u8]()
+        keys.reserve((n + 6) * sg.c * 4)
+        for j in 0..n + 6
+            avae_push_seg_row(mut keys, sg, t0 + j - 3, dec.s)
+        mut y := List[float]()
+        avae_products(mut y, dec.c2.w, 2, dec.c2.hd, keys, 0, 4 * sg.c, n)
+        for i in 0..n
+            l.push(y[i].to_f32())
+        for i in 0..n
+            r.push(y[n + i].to_f32())
+        t0 += n
+    l.extend(r)
+    l
+
+## Decodes `nt` latent frames (`lat` time-major, 64 a frame): the two channels, `[2][nt * 1920]`.
+pub fn vae_decode(dec VaeDec, lat List[f32], nt int)(List[f32], List[f32])
+    show := env.get("AIL_VAE_TIME") != none
+    mut tm := time.mono_ns()
+    la := AvaeAct(parts: [lat], nt: nt, c: 64, d: 1, nj: nt, per: 1)
+    n0 := (nt / 8).max(4).min(64)
+    per0 := (nt + n0 - 1) / n0
+    mut x := AvaeAct(
+        parts: [avae_conv_in_task(la, dec.c1, p * n0, n0) par for p in 0..per0],
+        nt: nt,
+        c: 2048,
+        d: 1,
+        nj: n0,
+        per: per0,
+    )
+    for k in 0..AVAE_SEG_FROM
+        bl := dec.blocks[k]
+        x = avae_convt(x, bl)
+        if show
+            io.eprint("avae_convt to {x.c} x {x.nt}: {time.since_ms(tm)} ms")
+            tm = time.mono_ns()
+        for u in bl.ru
+            x = avae_res_unit(x, u)
+            if show
+                io.eprint("res {x.c} x {x.nt} dil {u.dil}: {time.since_ms(tm)} ms")
+                tm = time.mono_ns()
+    mut t := x.nt
+    for k in AVAE_SEG_FROM..dec.blocks.len()
+        t *= dec.blocks[k].stride
+    # About 64 Ki samples of segments in flight, whatever the thread count (a task holds ~3 KB a sample).
+    seg0 := (65536 / task.threads().max(1) / 1024 * 1024).max(4096).min(16384)
+    seg := (env.get("AIL_VAE_SEG") else "").to_int() else seg0
+    per := (t + seg - 1) / seg
+    ck := (env.get("AIL_VAE_CHUNK") else "147456").to_int() else 147456
+    parts := [avae_seg_task(dec, x, p * seg, (p * seg + seg).min(t), ck) par for p in 0..per]
+    mut l := List[f32]()
+    mut rr := List[f32]()
+    l.reserve(t)
+    rr.reserve(t)
+    for p in parts
+        h := p.len() / 2
+        l.extend(p[0..h])
+        rr.extend(p[h..])
+    if show
+        io.eprint("segments ({per} of {seg}): {time.since_ms(tm)} ms")
+    (l, rr)
+
+AVAE_DEC_REACH := 16
+
+## Tiled decode as acestep.cpp's `vae_ggml_decode_tiled`: windows of `chunk` frames that keep
+## `chunk - 2 overlap` of them, each decoded with `overlap` frames of context a side, the context's audio cut. The context is at most
+## `AVAE_DEC_REACH` frames, the decoder's reach and a margin, so the output is the same with less work.
+pub fn vae_decode_tiled(
+    dec VaeDec,
+    lat List[f32],
+    nt int,
+    chunk int,
+    overlap0 int,
+)(List[f32], List[f32])
+    mut overlap := overlap0
+    while chunk - 2 * overlap <= 0 and overlap > 0
+        overlap /= 2
+    # An output sample reads at most 12 frames a side (checked: a context of 12 gives the bits of the
+    # whole song, 8 does not), so context past AVAE_DEC_REACH changes no bit and only costs work.
+    overlap = overlap.min(AVAE_DEC_REACH)
+    if nt <= chunk
+        return vae_decode(dec, lat, nt)
+    stride := chunk - 2 * overlap
+    steps := (nt + stride - 1) / stride
+    mut l := List[f32]()
+    mut r := List[f32]()
+    for i in 0..steps
+        cs := i * stride
+        ce := (cs + stride).min(nt)
+        ws := (cs - overlap).max(0)
+        we := (ce + overlap).min(nt)
+        a, b := vae_decode(dec, lat[ws * 64..we * 64], we - ws)
+        tile := a.len()
+        up := tile.to_float() / (we - ws).to_float()
+        ts := ((cs - ws).to_float() * up).round().to_int()
+        te := ((we - ce).to_float() * up).round().to_int()
+        e := if te > 0 then tile - te else tile
+        if e > ts
+            l.extend(a[ts..e])
+            r.extend(b[ts..e])
+    (l, r)
+
+fn avae_sin2_matches_the_sine() !
+    for i in 0..20001
+        x := (i - 10000).to_float() * 0.0213
+        s := x.sin()
+        assert((avae_sin2(x) - s * s).abs() < 0.00000001)
+
+fn avae_test_snake(v float, s VaeSnake, i int) float
+    sn := (s.a[i] * v).sin()
+    v + s.ib[i] * sn * sn
+
+fn avae_test_conv(c int, k int, seed int) VaeConv
+    VaeConv(
+        w: [((j * seed + 3) % 17).to_float() * 0.0625 - 0.5 for j in 0..c * k * c],
+        b: [((j * 7) % 5).to_float() * 0.1 - 0.2 for j in 0..c],
+        oc: c,
+        hd: k * c,
+    )
+
+fn avae_res_seg_matches_plain_loops() !
+    # 40 rows of 8 channels through a residual unit of dilation 3; the output rows 5..33 from input rows 0..40.
+    c := 8
+    nt := 40
+    x := [((i * 13) % 29).to_f32() * 0.0625.to_f32() - 0.75.to_f32() for i in 0..nt * c]
+    s := VaeSnake(
+        a: [0.5 + j.to_float() * 0.25 for j in 0..c],
+        ib: [1.5 - j.to_float() * 0.125 for j in 0..c],
+    )
+    u := VaeRes(s1: s, c1: avae_test_conv(c, 7, 5), s2: s, c2: avae_test_conv(c, 1, 3), dil: 3)
+    y := avae_res_seg(AvaeSeg(data: x, lo: 0, hi: nt, nt: nt, c: c), u, 5, 33, 72)
+    for t in 5..33
+        mut h := List[float]()
+        for o in 0..c
+            mut acc := u.c1.b[o]
+            for kk in 0..7
+                tt := t + (kk - 3) * 3
+                if tt >= 0 and tt < nt
+                    for i in 0..c
+                        acc += u.c1.w[o * 7 * c + kk * c + i] * avae_test_snake(
+                            x[tt * c + i].to_float(),
+                            s,
+                            i,
+                        )
+            h.push(avae_test_snake(acc, s, o))
+        for o in 0..c
+            mut acc := u.c2.b[o]
+            for i in 0..c
+                acc += u.c2.w[o * c + i] * h[i]
+            want := x[t * c + o].to_float() + acc
+            assert((y.data[(t - 5) * c + o].to_float() - want).abs() < 0.0001)
+
+fn avae_convt_seg_matches_a_plain_transposed_conv() !
+    # 9 input rows of 4 channels, up by 4 (kernel 8, padding 2) to 6 channels: output rows 3..30.
+    ic := 4
+    oc := 6
+    st := 4
+    nt := 9
+    x := [((i * 11) % 23).to_f32() * 0.0625.to_f32() - 0.5.to_f32() for i in 0..nt * ic]
+    s := VaeSnake(a: [0.75 + j.to_float() * 0.25 for j in 0..ic], ib: [1.25 for _ in 0..ic])
+    # PyTorch weight [ic, oc, 2 st] and its heads (avae_convt_of's layout).
+    wt := [((j * 7 + 1) % 19).to_float() * 0.0625 - 0.5 for j in 0..ic * oc * 2 * st]
+    mut w := [0.0 for _ in 0..st * oc * 2 * ic]
+    for i in 0..ic
+        for r in 0..st
+            for o in 0..oc
+                h := (r * oc + o) * 2 * ic
+                w[h + i] = wt[(i * oc + o) * 2 * st + r + st]
+                w[h + ic + i] = wt[(i * oc + o) * 2 * st + r]
+    bias := [j.to_float() * 0.1 for j in 0..oc]
+    bl := VaeBlock(
+        s: s,
+        ct: VaeConv(w: w, b: bias, oc: st * oc, hd: 2 * ic),
+        stride: st,
+        ic: ic,
+        oc: oc,
+        ru: [],
+    )
+    y := avae_convt_seg(AvaeSeg(data: x, lo: 0, hi: nt, nt: nt, c: ic), bl, 3, 30, 64)
+    for o in 3..30
+        for c in 0..oc
+            mut acc := bias[c]
+            for t in 0..nt
+                kk := o + st / 2 - t * st
+                if kk >= 0 and kk < 2 * st
+                    for i in 0..ic
+                        acc += wt[(i * oc + c) * 2 * st + kk] * avae_test_snake(
+                            x[t * ic + i].to_float(),
+                            s,
+                            i,
+                        )
+            assert((y.data[(o - 3) * oc + c].to_float() - acc).abs() < 0.0001)
+
+pub fn ail_run_avae_sin2_matches_the_sine()
+    avae_sin2_matches_the_sine() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_avae_res_seg_matches_plain_loops()
+    avae_res_seg_matches_plain_loops() else err
+        assert_eq("{err}", "")
+
+pub fn ail_run_avae_convt_seg_matches_a_plain_transposed_conv()
+    avae_convt_seg_matches_a_plain_transposed_conv() else err
+        assert_eq("{err}", "")

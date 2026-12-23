@@ -1,0 +1,321 @@
+# The two SIMD-group kernels of `ail-llm demucs --gpu` on Metal: `dmg_mm`, every product of the network with weights,
+# and `dmg_fl`, attention. A device without 32-lane SIMD groups or `simdgroup_matrix` types runs demucs_gpu.ail's plain
+# kernels, which make the same numbers up to the order of the sums. `tools/media/demucs_gpu_sim.sh` runs both as C++
+# against a double-precision reference.
+#
+# The shapes are MLX's (https://github.com/ml-explore/mlx, MIT licence, Copyright © 2023-2024 Apple Inc.): the tiles in
+# threadgroup memory with rows padded by 8 numbers and the 8 x 8 fragments loaded element by element of `BlockMMA`
+# (mlx/backend/metal/kernels/steel/gemm/mma.h), and the block walk with its online softmax of `steel_attention.h`,
+# here as std.gpu's `attn_flash_mx` has it, over every position and with the heads side by side in rows of f32.
+# What is ours: a key of `dmg_mm` is an output position whose taps are read with zero padding out of a channels-last
+# map (the counters of `dmg_conv`, moved on a step at a time so no thread divides), and a result goes to its phase's
+# position.
+#
+# Defines in front of the source: DM_BN the heads of a tile (16, 32 or 64), DM_WM SIMD groups along the keys (4 /
+# DM_WM along the heads), DM_XH 1 the keys' tile in half precision, DM_WF 1 weights in single precision, DM_PF 1 a step's loads issued before the step
+# before's products, DM_FBK the positions of an attention block (16, 32 or 64), DM_FTR its fragments of rows a SIMD
+# group (1 or 2).
+DMG_SIMD_MSL := """
+    #include <metal_stdlib>
+    #include <metal_simdgroup_matrix>
+    using namespace metal;
+
+    #define DM_UNROLL _Pragma("clang loop unroll(full)")
+    #define DM_BM 64
+    #define DM_BK 16
+    #define DM_LD (DM_BK + 8)
+    #define DM_WN (4 / DM_WM)
+    #define DM_TM (DM_BM / (8 * DM_WM))
+    #define DM_TN (DM_BN / (8 * DM_WN))
+    // groups of four numbers a thread loads a step
+    #define DM_NX (DM_BM * DM_BK / 4 / 128)
+    #define DM_NW ((DM_BN * DM_BK / 4 + 127) / 128)
+    #if DM_XH
+    #define DM_XT half
+    #define DM_XT4 half4
+    #else
+    #define DM_XT float
+    #define DM_XT4 float4
+    #endif
+    #if DM_WF
+    #define DM_WT float
+    #define DM_WT4 float4
+    #else
+    #define DM_WT half
+    #define DM_WT4 half4
+    #endif
+    #define DM_EL(m) reinterpret_cast<thread float2 &>((m).thread_elements())
+
+    static inline float dms_erf(float x) \{
+        float z = fabs(x);
+        float t = 1.0f / (1.0f + 0.5f * z);
+        float r = t * exp(-z * z - 1.26551223f + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f + t * (-0.18628806f
+            + t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f)))))))));
+        return x >= 0.0f ? 1.0f - r : r - 1.0f;
+    }
+    static inline float dms_gelu(float v) \{ return 0.5f * v * (1.0f + dms_erf(v * 0.70710678118654752f)); }
+
+    // The step at column `k0` into this thread's registers: four numbers of a key (`u`), four of a head (`wv`). The
+    // column's tap is (`ti0`, `tj0`), its channel `kc0`.
+    #define DM_LOAD                                                                                                   \\
+        do \{                                                                                                          \\
+            DM_UNROLL for (int q = 0; q < DM_NX; q++) \{                                                               \\
+                int c4 = (int(tid) + 128 * q) % (DM_BK / 4) * 4;                                                      \\
+                float4 v = float4(0.0f);                                                                              \\
+                if (tq[q] < n && k0 + c4 < kk) \{                                                                      \\
+                    int kc = kc0 + c4;                                                                                \\
+                    int ti = ti0;                                                                                     \\
+                    int tj = tj0;                                                                                     \\
+                    while (kc >= cin) \{ kc -= cin; if (++tj == kw) \{ tj = 0; ti++; } }                                \\
+                    if (cin % 4 == 0) \{                                                                               \\
+                        int hi = hq[q] + ti * dh;                                                                     \\
+                        int wi = wq[q] + tj * dw;                                                                     \\
+                        if (hi >= 0 && hi < hin && wi >= 0 && wi < win)                                               \\
+                            v = *(device const float4 *)(x + (long(hi) * long(win) + long(wi)) * long(xs) + long(kc)); \\
+                    } else \{                                                                                          \\
+                        for (int j = 0; j < 4 && k0 + c4 + j < kk; j++) \{                                             \\
+                            int hi = hq[q] + ti * dh;                                                                 \\
+                            int wi = wq[q] + tj * dw;                                                                 \\
+                            if (hi >= 0 && hi < hin && wi >= 0 && wi < win)                                           \\
+                                v[j] = x[(long(hi) * long(win) + long(wi)) * long(xs) + long(kc)];                   \\
+                            if (++kc == cin) \{ kc = 0; if (++tj == kw) \{ tj = 0; ti++; } }                            \\
+                        }                                                                                             \\
+                    }                                                                                                 \\
+                }                                                                                                     \\
+                u[q] = DM_XT4(v);                                                                                     \\
+            }                                                                                                         \\
+            DM_UNROLL for (int q = 0; q < DM_NW; q++) \{                                                               \\
+                int e = int(tid) + 128 * q;                                                                           \\
+                int h = h0 + e / (DM_BK / 4);                                                                         \\
+                wv[q] = e < DM_BN * DM_BK / 4 && h < heads                                                            \\
+                    ? *(device const DM_WT4 *)(w + long(h) * long(wst) + long(k0 + e % (DM_BK / 4) * 4)) : DM_WT4(DM_WT(0)); \\
+            }                                                                                                         \\
+        } while (0)
+
+    // The product of `dmg_conv` (same constants) with weights in half precision, their rows padded with zeros to
+    // `wst`, a multiple of 16. The input's positions are `xs` numbers apart. Flag 32
+    // adds the output's own numbers. DM_WF 1: the weights are singles.
+    kernel void dmg_mm(device const DM_WT *w [[buffer(0)]], device const float *x [[buffer(1)]],
+        device const float *bias [[buffer(2)]], device float *out [[buffer(3)]],
+        constant int &n [[buffer(4)]], constant int &heads [[buffer(5)]], constant int &kk [[buffer(6)]],
+        constant int &cin [[buffer(7)]], constant int &kw [[buffer(8)]], constant int &wo [[buffer(9)]],
+        constant int &hin [[buffer(10)]], constant int &win [[buffer(11)]], constant int &sh [[buffer(12)]],
+        constant int &sw [[buffer(13)]], constant int &ph [[buffer(14)]], constant int &pw [[buffer(15)]],
+        constant int &dh [[buffer(16)]], constant int &dw [[buffer(17)]], constant int &xs [[buffer(18)]],
+        constant int &wst [[buffer(19)]], constant int &ostride [[buffer(20)]], constant int &pwid [[buffer(21)]],
+        constant int &omy [[buffer(22)]], constant int &oay [[buffer(23)]], constant int &omx [[buffer(24)]],
+        constant int &oax [[buffer(25)]], constant int &oh [[buffer(26)]], constant int &ow [[buffer(27)]],
+        constant int &flags [[buffer(28)]],
+        uint gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup DM_XT xt[DM_BM * DM_LD];
+        threadgroup DM_WT wt[DM_BN * DM_LD];
+        int tiles_n = (heads + DM_BN - 1) / DM_BN;
+        int t0 = (int(gid) / tiles_n) * DM_BM;
+        int h0 = (int(gid) % tiles_n) * DM_BN;
+        // this lane's two numbers of a fragment: row `fm`, columns `fn` and `fn + 1` (MLX `BaseMMAFrag::get_coord`)
+        int qid = int(lane) / 4;
+        int fm = (qid & 4) + (int(lane) / 2) % 4;
+        int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+        int bm = int(sg) / DM_WN * 8 * DM_TM;
+        int bn = int(sg) % DM_WN * 8 * DM_TN;
+        // the keys this thread loads: index, and the input row and column of their first tap
+        int tq[DM_NX];
+        int hq[DM_NX];
+        int wq[DM_NX];
+        DM_UNROLL for (int q = 0; q < DM_NX; q++) \{
+            int t = t0 + (int(tid) + 128 * q) / (DM_BK / 4);
+            int r = t / wo;
+            tq[q] = t;
+            hq[q] = r * sh - ph;
+            wq[q] = (t - r * wo) * sw - pw;
+        }
+        simdgroup_float8x8 acc[DM_TM][DM_TN];
+        DM_UNROLL for (int i = 0; i < DM_TM; i++)
+            DM_UNROLL for (int j = 0; j < DM_TN; j++) DM_EL(acc[i][j]) = float2(0.0f);
+        DM_XT4 u[DM_NX];
+        DM_WT4 wv[DM_NW];
+        int k0 = 0;
+        int kc0 = 0;
+        int ti0 = 0;
+        int tj0 = 0;
+    #if DM_PF
+        DM_LOAD;
+    #endif
+        for (int ks = 0; ks < kk; ks += DM_BK) \{
+    #if !DM_PF
+            k0 = ks;
+            DM_LOAD;
+    #endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            DM_UNROLL for (int q = 0; q < DM_NX; q++) \{
+                int e = int(tid) + 128 * q;
+                *(threadgroup DM_XT4 *)(xt + e / (DM_BK / 4) * DM_LD + e % (DM_BK / 4) * 4) = u[q];
+            }
+            DM_UNROLL for (int q = 0; q < DM_NW; q++) \{
+                int e = int(tid) + 128 * q;
+                if (e < DM_BN * DM_BK / 4) *(threadgroup DM_WT4 *)(wt + e / (DM_BK / 4) * DM_LD + e % (DM_BK / 4) * 4) = wv[q];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            kc0 += DM_BK;
+            while (kc0 >= cin) \{ kc0 -= cin; if (++tj0 == kw) \{ tj0 = 0; ti0++; } }
+    #if DM_PF
+            k0 = ks + DM_BK;
+            if (k0 < kk) DM_LOAD;
+    #endif
+            DM_UNROLL for (int k = 0; k < DM_BK / 8; k++) \{
+                simdgroup_float8x8 xf[DM_TM];
+                simdgroup_float8x8 wf[DM_TN];
+                DM_UNROLL for (int i = 0; i < DM_TM; i++) \{
+                    threadgroup const DM_XT *p = xt + (bm + 8 * i + fm) * DM_LD + 8 * k + fn;
+                    DM_EL(xf[i]) = float2(float(p[0]), float(p[1]));
+                }
+                // the heads' rows transposed: row `fm` is number 8 k + fm, column `fn` is head 8 j + fn
+                DM_UNROLL for (int j = 0; j < DM_TN; j++) \{
+                    threadgroup const DM_WT *p = wt + (bn + 8 * j + fn) * DM_LD + 8 * k + fm;
+                    DM_EL(wf[j]) = float2(float(p[0]), float(p[DM_LD]));
+                }
+                DM_UNROLL for (int i = 0; i < DM_TM; i++)
+                    DM_UNROLL for (int j = 0; j < DM_TN; j++) simdgroup_multiply_accumulate(acc[i][j], xf[i], wf[j], acc[i][j]);
+            }
+        }
+        bool py = (flags & 8) != 0;
+        DM_UNROLL for (int i = 0; i < DM_TM; i++) \{
+            int t = t0 + bm + 8 * i + fm;
+            if (t >= n) continue;
+            int orow = t / wo;
+            int y0 = orow * omy + oay;
+            int x0 = (t - orow * wo) * omx + oax;
+            DM_UNROLL for (int j = 0; j < DM_TN; j++) \{
+                float2 v2 = DM_EL(acc[i][j]);
+                DM_UNROLL for (int e = 0; e < 2; e++) \{
+                    int h = h0 + bn + 8 * j + fn + e;
+                    if (h >= heads) continue;
+                    int phase = h >= pwid ? h / pwid : 0;
+                    int y = y0 + (py ? phase : 0);
+                    int xo = x0 + (py ? 0 : phase);
+                    if (y < 0 || y >= oh || xo < 0 || xo >= ow) continue;
+                    float v = e == 0 ? v2.x : v2.y;
+                    if ((flags & 1) != 0) v = v + bias[h];
+                    if ((flags & 4) != 0) v = dms_gelu(v);
+                    long at = (long(y) * long(ow) + long(xo)) * long(ostride) + long(h - phase * pwid);
+                    if ((flags & 32) != 0) v = out[at] + v;
+                    out[at] = v;
+                }
+            }
+        }
+    }
+
+    #define DM_FD 64
+    #define DM_FND (DM_FD / 8)
+    #define DM_FNB (DM_FBK / 8)
+    #define DM_FLD (DM_FD + 8)
+    #define DM_FRPT (32 * DM_FTR)
+    // groups of four numbers of a tile, and those a thread copies
+    #define DM_FCH (DM_FBK * DM_FD / 4)
+    #define DM_FPFN (DM_FCH / 128)
+    // a masked score (finite, so no infinity meets the fast-math `exp2`)
+    #define DM_FNEG (-1.0e30f)
+
+    // Attention of `nq` queries over `nk` keys and values, `heads` heads of 64 numbers side by side in rows of all
+    // three and of `out`. Threadgroup `g` is rows `g / heads * DM_FRPT ..` of head `g % heads`.
+    kernel void dmg_fl(device const float *qs [[buffer(0)]], device const float *ks [[buffer(1)]],
+        device const float *vs [[buffer(2)]], device float *out [[buffer(3)]],
+        constant int &nq [[buffer(4)]], constant int &nk [[buffer(5)]], constant int &heads [[buffer(6)]],
+        constant int &sb [[buffer(7)]],
+        uint gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float kt[DM_FBK * DM_FLD];
+        threadgroup float vt[DM_FBK * DM_FLD];
+        int hh = int(gid) % heads;
+        long wd = long(heads) * long(DM_FD);
+        int sr0 = int(gid) / heads * DM_FRPT + int(sg) * 8 * DM_FTR;
+        int qid = int(lane) / 4;
+        int fm = (qid & 4) + (int(lane) / 2) % 4;
+        int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+        // the scale with log2(e), for `exp2`
+        float scale = as_type<float>(sb) * 1.4426950408889634f;
+        simdgroup_float8x8 mq[DM_FTR][DM_FND];
+        simdgroup_float8x8 mo[DM_FTR][DM_FND];
+        float m[DM_FTR];
+        float l[DM_FTR];
+        DM_UNROLL for (int i = 0; i < DM_FTR; i++) \{
+            int r = sr0 + 8 * i + fm;
+            device const float *qr = qs + long(r < nq ? r : 0) * wd + long(hh * DM_FD + fn);
+            DM_UNROLL for (int k = 0; k < DM_FND; k++) \{
+                DM_EL(mq[i][k]) = r < nq ? float2(qr[8 * k], qr[8 * k + 1]) * scale : float2(0.0f);
+                DM_EL(mo[i][k]) = float2(0.0f);
+            }
+            m[i] = DM_FNEG;
+            l[i] = 0.0f;
+        }
+        for (int kb = 0; kb < nk; kb += DM_FBK) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            DM_UNROLL for (int q = 0; q < DM_FPFN; q++) \{
+                int e = int(tid) + 128 * q;
+                int p = e / (DM_FD / 4);
+                int d = e % (DM_FD / 4) * 4;
+                long o = long(kb + p) * wd + long(hh * DM_FD + d);
+                bool ok = kb + p < nk;
+                *(threadgroup float4 *)(kt + p * DM_FLD + d) = ok ? *(device const float4 *)(ks + o) : float4(0.0f);
+                *(threadgroup float4 *)(vt + p * DM_FLD + d) = ok ? *(device const float4 *)(vs + o) : float4(0.0f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 s[DM_FTR][DM_FNB];
+            DM_UNROLL for (int i = 0; i < DM_FTR; i++)
+                DM_UNROLL for (int j = 0; j < DM_FNB; j++) DM_EL(s[i][j]) = float2(0.0f);
+            DM_UNROLL for (int k = 0; k < DM_FND; k++) \{
+                DM_UNROLL for (int j = 0; j < DM_FNB; j++) \{
+                    simdgroup_float8x8 mk;
+                    threadgroup const float *kp = kt + (8 * j + fn) * DM_FLD + 8 * k + fm;
+                    DM_EL(mk) = float2(kp[0], kp[DM_FLD]);
+                    DM_UNROLL for (int i = 0; i < DM_FTR; i++) simdgroup_multiply_accumulate(s[i][j], mq[i][k], mk, s[i][j]);
+                }
+            }
+            // the row's largest score so far, the weights against it, the sums so far rescaled
+            DM_UNROLL for (int i = 0; i < DM_FTR; i++) \{
+                float mx = DM_FNEG;
+                DM_UNROLL for (int j = 0; j < DM_FNB; j++) \{
+                    int p = kb + 8 * j + fn;
+                    float2 sv = DM_EL(s[i][j]);
+                    sv.x = p < nk ? sv.x : DM_FNEG;
+                    sv.y = p + 1 < nk ? sv.y : DM_FNEG;
+                    DM_EL(s[i][j]) = sv;
+                    mx = max(mx, max(sv.x, sv.y));
+                }
+                mx = max(mx, simd_shuffle_xor(mx, ushort(1)));
+                mx = max(mx, simd_shuffle_xor(mx, ushort(8)));
+                float mn = max(m[i], mx);
+                float a = exp2(m[i] - mn);
+                float ps = 0.0f;
+                DM_UNROLL for (int j = 0; j < DM_FNB; j++) \{
+                    float2 sv = DM_EL(s[i][j]);
+                    sv.x = sv.x > 0.5f * DM_FNEG ? exp2(sv.x - mn) : 0.0f;
+                    sv.y = sv.y > 0.5f * DM_FNEG ? exp2(sv.y - mn) : 0.0f;
+                    DM_EL(s[i][j]) = sv;
+                    ps += sv.x + sv.y;
+                }
+                ps += simd_shuffle_xor(ps, ushort(1));
+                ps += simd_shuffle_xor(ps, ushort(8));
+                l[i] = l[i] * a + ps;
+                m[i] = mn;
+                DM_UNROLL for (int k = 0; k < DM_FND; k++) DM_EL(mo[i][k]) = DM_EL(mo[i][k]) * a;
+            }
+            DM_UNROLL for (int k = 0; k < DM_FND; k++) \{
+                DM_UNROLL for (int j = 0; j < DM_FNB; j++) \{
+                    simdgroup_float8x8 mv;
+                    threadgroup const float *vp = vt + (8 * j + fm) * DM_FLD + 8 * k + fn;
+                    DM_EL(mv) = float2(vp[0], vp[1]);
+                    DM_UNROLL for (int i = 0; i < DM_FTR; i++) simdgroup_multiply_accumulate(mo[i][k], s[i][j], mv, mo[i][k]);
+                }
+            }
+        }
+        DM_UNROLL for (int i = 0; i < DM_FTR; i++) \{
+            int r = sr0 + 8 * i + fm;
+            if (r >= nq) continue;
+            float inv = 1.0f / l[i];
+            device float *op = out + long(r) * wd + long(hh * DM_FD + fn);
+            DM_UNROLL for (int k = 0; k < DM_FND; k++) *(device float2 *)(op + 8 * k) = DM_EL(mo[i][k]) * inv;
+        }
+    }
+"""

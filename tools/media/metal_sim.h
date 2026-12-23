@@ -17,6 +17,7 @@ typedef unsigned short ushort;
 typedef _Float16 half;
 using std::max;
 using std::min;
+using std::clamp;
 #define kernel
 #define device
 #define constant const
@@ -38,15 +39,22 @@ struct alignas(16) uint4 {
     uint4() {}
     explicit uint4(uint a) : x(a), y(a), z(a), w(a) {}
     template <class V> explicit uint4(V o) : x(o[0]), y(o[1]), z(o[2]), w(o[3]) {}
+    uint operator[](int i) const { return (&x)[i]; }
+    uint4 operator&(uint4 o) const { uint4 r; r.x = x & o.x; r.y = y & o.y; r.z = z & o.z; r.w = w & o.w; return r; }
     uint4 operator<<(uint s) const { uint4 r; r.x = x << s; r.y = y << s; r.z = z << s; r.w = w << s; return r; }
 };
 template <class T> struct alignas(4 * sizeof(T)) V4 {
-    T v[4];
+    union {
+        T v[4];
+        struct { T x, y, z, w; };
+    };
     V4() {}
     explicit V4(T a) { for (T &e : v) e = a; }
+    V4(T a, T b, T c, T d) : v{a, b, c, d} {}
     template <class U> explicit V4(const V4<U> &o) { for (int i = 0; i < 4; i++) v[i] = T(o.v[i]); }
     T &operator[](int i) { return v[i]; }
     V4 operator+(V4 o) const { V4 r; for (int i = 0; i < 4; i++) r.v[i] = v[i] + o.v[i]; return r; }
+    V4 operator-(V4 o) const { V4 r; for (int i = 0; i < 4; i++) r.v[i] = v[i] - o.v[i]; return r; }
     V4 operator*(V4 o) const { V4 r; for (int i = 0; i < 4; i++) r.v[i] = v[i] * o.v[i]; return r; }
 };
 typedef V4<float> float4;
@@ -143,6 +151,34 @@ template <class A, class B, class C> static void simdgroup_multiply_accumulate(S
     d.e.x = r[0];
     d.e.y = r[1];
 }
+
+// 16 x 16 cooperative matrices (AIL's std.gpu.61): every lane holds the whole matrix, and makes and
+// stores its 32nd of a sum.
+template <class T> struct Coop {
+    T e[16][16];
+    Coop() {}
+    explicit Coop(T v) {
+        for (auto &r : e)
+            for (T &x : r) x = v;
+    }
+};
+typedef Coop<half> coop_half16x16_a;
+typedef Coop<half> coop_half16x16_b;
+typedef Coop<float> coop_float16x16_acc;
+template <class T> static void coop_load(Coop<T> &m, const T *p, int ld, int cm) {
+    for (int r = 0; r < 16; r++)
+        for (int c = 0; c < 16; c++) m.e[r][c] = cm ? p[c * ld + r] : p[r * ld + c];
+}
+template <class T> static void coop_store(const Coop<T> &m, T *p, int ld, int cm) {
+    for (int i = my_lane; i < 256; i += 32) p[cm ? i % 16 * ld + i / 16 : i / 16 * ld + i % 16] = m.e[i / 16][i % 16];
+}
+static void coop_multiply_accumulate(Coop<float> &d, const Coop<half> &a, const Coop<half> &b, const Coop<float> &c) {
+    for (int e = my_lane; e < 256; e += 32) {
+        float s = c.e[e / 16][e % 16];
+        for (int k = 0; k < 16; k++) s = std::fma(float(a.e[e / 16][k]), float(b.e[k][e % 16]), s);
+        d.e[e / 16][e % 16] = s;
+    }
+}
 #ifndef THREADS
 #define THREADS 128
 #endif
@@ -156,7 +192,7 @@ static bool dispatch(int groups) {
         static int group;
         group = g;
         tgbar = Bar{THREADS};
-        for (int s = 0; s < 4; s++) sgbar[s] = Bar{32};
+        for (int s = 0; s < THREADS / 32; s++) sgbar[s] = Bar{32};
         for (int tid = 0; tid < THREADS; tid++) {
             done[tid] = false;
             getcontext(&fib_ctx[tid]);

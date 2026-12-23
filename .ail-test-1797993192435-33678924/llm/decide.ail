@@ -1,0 +1,931 @@
+use std.fs
+use std.time
+
+# `ail-llm decide MODEL.gguf REQUEST.json`: a decision model's answers to the
+# questions of a request, as llama.cpp's server gives them at `/v1/systemone`
+# (tools/server/server-decision.cpp). The model writes no text: one pass over
+# a prompt made from the request by the file's `systemone` template reads
+# every question and option, and a head scores each option.
+#
+# Clef (`clef`, GGUF `{arch}.decision.type` "clef"): a Qwen 3.5 backbone and
+# a joint head (llama.cpp's src/models/clef.cpp); `clef-omni` puts the same
+# head on a Qwen 3 VL mixture of experts and `clef2` on Qwen4-Exp (text
+# requests only for both). All the questions go in one
+# prompt; each question and each option is a span of it, tokenized alone.
+
+## The decoder a decision model's backbone is, by its GGUF architecture and
+## `{arch}.decision.type`; "" for a file that is not one this runs.
+fn decision_base(g Gguf, arch str) str
+    t := g.meta.get("{arch}.decision.type") else return ""
+    if t.s == "clef" and arch == "clef"
+        return "qwen35"
+    if (t.s == "clef" or t.s == "cloudflare-clef-omni") and arch == "clef-omni"
+        return "qwen3vlmoe"
+    if t.s == "clef" and arch == "clef2"
+        return "qwen4exp"
+    if t.s == "vllm-decision2" and arch == "vllm-decision2"
+        return "qwen3"
+    ""
+
+## `g` with its `{arch}.` keys renamed `{base}.`, and `base` its architecture.
+fn meta_as(g Gguf, arch str, base str) Gguf
+    mut meta := Map[str, GVal]()
+    for k, v in g.meta
+        if k.starts_with("{arch}.")
+            meta["{base}.{k.chars()[arch.len() + 1..].join("")}"] = v
+        else
+            meta[k] = v
+    mut a := meta["general.architecture"]
+    a.s = base
+    meta["general.architecture"] = a
+    mut out := g
+    out.meta = meta
+    out
+
+## A LayerNorm's weight and bias.
+struct DNorm
+    w List[float]
+    b List[float]
+
+## The head's attention: biased projections, `nh` heads.
+struct DAttn
+    q QLin
+    k QLin
+    v QLin
+    o QLin
+
+## A layer of the head: the routing layers read the prompt from the options
+## (`cross_norm_kv`), the joint ones also have the questions read each other.
+struct DLayer
+    cross_norm_kv DNorm
+    self_norm DNorm
+    self_attn DAttn?
+    cross_norm DNorm
+    cross_attn DAttn
+    ffn_norm DNorm
+    up QLin
+    down QLin
+
+## Clef's joint head (llama.cpp `llama_clef_head`, after the reference's
+## `JointSchemaHead`).
+struct Clef
+    d bytes
+    bf List[float]
+    n_routing int
+    nh int
+    eps float
+    layers List[DLayer]
+    hidden_norm DNorm
+    option_summary_norm DNorm
+    field_norm DNorm
+    option_norm DNorm
+    lexical QLin
+    proj_memory QLin
+    proj_question QLin
+    proj_option_question QLin
+    proj_global QLin
+    proj_option_context QLin
+    proj_option_lexical QLin
+    scales List[float]
+    type_embd List[List[float]]
+    scorer QLin
+    scorer_out List[float]
+    scorer_out_b float
+
+## A vector of any float type (F32, F16, BF16).
+fn dvec(d bytes, g Gguf, name str) List[float] ! Fail
+    t := need(g.tensors, name)?
+    n := t.shape.fold(1, |a, x| a * x)
+    match t.dtype
+        "F32" => [d.f32_le(t.off + 4 * i) for i in 0..n]
+        "F16" =>
+            tb := f16_table()
+            [tb[d.u16_le(t.off + 2 * i)] for i in 0..n]
+        "BF16" =>
+            tb := bf16_table()
+            [tb[d.u16_le(t.off + 2 * i)] for i in 0..n]
+        _ => Fail(msg: "{name}: expected a float vector, found {t.dtype}")
+
+fn dnorm(d bytes, g Gguf, name str) DNorm ! Fail
+    DNorm(w: dvec(d, g, "{name}.weight")?, b: dvec(d, g, "{name}.bias")?)
+
+fn dattn(d bytes, g Gguf, p str, pre str) DAttn ! Fail
+    DAttn(
+        q: glin(d, g, "{p}.{pre}q")?,
+        k: glin(d, g, "{p}.{pre}k")?,
+        v: glin(d, g, "{p}.{pre}v")?,
+        o: glin(d, g, "{p}.{pre}o")?,
+    )
+
+## Clef's head from the GGUF file at `path` (`arch` its architecture).
+fn load_clef(path str, arch str) Clef ! Fail
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := read_gguf(d)?
+    nr := meta_int(g, "{arch}.decision.routing_block_count")?
+    nj := meta_int(g, "{arch}.decision.block_count")?
+    nh := meta_int(g, "{arch}.decision.head_count")?
+    if nh < 1 or nr < 0 or nj < 0
+        return Fail(msg: "{path}: invalid size of the decision head")
+    eps := meta_float(g, "{arch}.attention.layer_norm_epsilon", 0.00001)
+    mut ls := List[DLayer]()
+    for i in 0..nr + nj
+        p := "dec.blk.{i}"
+        none_norm := DNorm(w: [], b: [])
+        ls.push(DLayer(
+            cross_norm_kv: if i < nr then dnorm(d, g, "{p}.cross_attn_norm_kv")? else none_norm,
+            self_norm: if i < nr then none_norm else dnorm(d, g, "{p}.attn_norm")?,
+            self_attn: if i < nr then none else dattn(d, g, p, "attn_")?,
+            cross_norm: dnorm(d, g, "{p}.cross_attn_norm")?,
+            cross_attn: dattn(d, g, p, "cross_attn_")?,
+            ffn_norm: dnorm(d, g, "{p}.ffn_norm")?,
+            up: glin(d, g, "{p}.ffn_up")?,
+            down: glin(d, g, "{p}.ffn_down")?,
+        ))
+    hm := glin(d, g, "decision.proj_memory")?
+    if hm.rows % nh != 0
+        return Fail(msg: "{path}: invalid width of the decision head")
+    te := dvec(d, g, "token_types.weight")?
+    w := hm.rows
+    so := dvec(d, g, "decision.scorer_out.weight")?
+    sob := dvec(d, g, "decision.scorer_out.bias")?
+    Clef(
+        d: d,
+        bf: f16_table(),
+        n_routing: nr,
+        nh: nh,
+        eps: eps,
+        layers: ls,
+        hidden_norm: dnorm(d, g, "decision.hidden_norm")?,
+        option_summary_norm: dnorm(d, g, "decision.option_summary_norm")?,
+        field_norm: dnorm(d, g, "decision.field_norm")?,
+        option_norm: dnorm(d, g, "decision.option_norm")?,
+        # The output embeddings of the options' tokens: `output`, else the
+        # input embeddings.
+        lexical: if g.tensors.contains("output.weight") then glin(d, g, "output")? else glin(d, g, "token_embd")?,
+        proj_memory: hm,
+        proj_question: glin(d, g, "decision.proj_question")?,
+        proj_option_question: glin(d, g, "decision.proj_option_question")?,
+        proj_global: glin(d, g, "decision.proj_global")?,
+        proj_option_context: glin(d, g, "decision.proj_option_context")?,
+        proj_option_lexical: glin(d, g, "decision.proj_option_lexical")?,
+        scales: dvec(d, g, "decision.scales")?,
+        type_embd: [te[t * w..(t + 1) * w] for t in 0..te.len() / w],
+        scorer: glin(d, g, "decision.scorer")?,
+        scorer_out: so,
+        scorer_out_b: sob[0],
+    )
+
+fn dln(x List[float], n DNorm, eps float) List[float]
+    layer_norm(x, n.w, n.b, eps)
+
+fn dmv(c Clef, q QLin, x List[float]) List[float]
+    matvec(c.d, q, c.bf, x)
+
+fn vadd(a List[float], b List[float]) List[float]
+    [a[i] + b[i] for i in 0..a.len()]
+
+fn vdot(a List[float], b List[float]) float
+    mut s := 0.0
+    for i in 0..a.len()
+        s += a[i] * b[i]
+    s
+
+## `x` over its Euclidean length (at least `eps`), as `ggml_l2_norm`.
+fn dl2n(x List[float], eps float) List[float]
+    k := 1.0 / vdot(x, x).sqrt().max(eps)
+    [v * k for v in x]
+
+## The mean of the rows `xs[a..b]`.
+fn span_mean(xs List[List[float]], a int, b int) List[float]
+    mut s := [0.0 for _i in 0..xs[a].len()]
+    for t in a..b
+        for i in 0..s.len()
+            s[i] += xs[t][i]
+    k := 1.0 / (b - a).to_float()
+    [v * k for v in s]
+
+## Softmax of `x` (no entries -infinite).
+fn dsoftmax(x List[float]) List[float]
+    mx := x.fold(x[0], |a, v| a.max(v))
+    e := [(v - mx).exp() for v in x]
+    s := e.fold(0.0, |a, v| a + v)
+    [v / s for v in e]
+
+## The head's attention of queries `qs` over `kvs`; `allow[i][j]` false
+## hides key `j` from query `i` (none: all keys).
+fn hattn(
+    c Clef,
+    a DAttn,
+    qs List[List[float]],
+    kvs List[List[float]],
+    allow List[List[bool]],
+) List[List[float]]
+    w := a.q.rows
+    dh := w / c.nh
+    sc := 1.0 / dh.to_float().sqrt()
+    q := [dmv(c, a.q, x) for x in qs]
+    k := [dmv(c, a.k, x) for x in kvs]
+    v := [dmv(c, a.v, x) for x in kvs]
+    mut out := List[List[float]]()
+    for i in 0..qs.len()
+        mut o := [0.0 for _j in 0..w]
+        for h in 0..c.nh
+            mut s := List[float]()
+            mut idx := List[int]()
+            for j in 0..kvs.len()
+                if allow.is_empty() or allow[i][j]
+                    s.push(vdot(q[i][h * dh..(h + 1) * dh], k[j][h * dh..(h + 1) * dh]) * sc)
+                    idx.push(j)
+            p := dsoftmax(s)
+            for n, j in idx.enumerate()
+                for e in 0..dh
+                    o[h * dh + e] += p[n] * v[j][h * dh + e]
+        out.push(dmv(c, a.o, o))
+    out
+
+fn hffn(c Clef, l DLayer, x List[float]) List[float]
+    u := dmv(c, l.up, dln(x, l.ffn_norm, c.eps))
+    dmv(c, l.down, [gelu_erf(v) for v in u])
+
+## A question's span and type (0 noul, 1 choice, 2 score, llama.cpp's order
+## of the span types), and an option's span and its question.
+struct DSpan
+    start int
+    end int
+    kind int
+    owner int
+
+## The scores of every option (in the order of `options`), from the final
+## hidden states `hs` of the prompt `toks` (before the final norm).
+fn clef_scores(
+    c Clef,
+    m Model,
+    hs List[List[float]],
+    toks List[int],
+    qs List[DSpan],
+    os List[DSpan],
+) List[float]
+    n := hs.len()
+    hidden := [dln(final_norm(m, h), c.hidden_norm, c.eps) for h in hs]
+    memory := [dmv(c, c.proj_memory, h) for h in hidden]
+    global := hidden[n - 1]
+    question := [span_mean(hidden, q.start, q.end) for q in qs]
+    opt_ctx := [span_mean(hidden, o.start, o.end) for o in os]
+    lexical := [
+        span_mean(
+            [dequant_row(c.d, c.lexical, c.bf, toks[t]) for t in o.start..o.end],
+            0,
+            o.end - o.start,
+        )
+        for o in os
+    ]
+    pq := [dmv(c, c.proj_option_question, q) for q in question]
+    mut options := [
+        vadd(
+            vadd(
+                dmv(c, c.proj_option_context, opt_ctx[i]),
+                dmv(c, c.proj_option_lexical, lexical[i]),
+            ),
+            pq[os[i].owner],
+        )
+        for i in 0..os.len()
+    ]
+    # The options read the prompt.
+    for li in 0..c.n_routing
+        l := c.layers[li]
+        mem := [dln(x, l.cross_norm_kv, c.eps) for x in memory]
+        at := hattn(c, l.cross_attn, [dln(x, l.cross_norm, c.eps) for x in options], mem, [])
+        options = [vadd(options[i], at[i]) for i in 0..options.len()]
+        options = [vadd(x, hffn(c, l, x)) for x in options]
+    # One vector a question: its text, a summary of its options, the end of
+    # the prompt and its type.
+    wd := c.proj_memory.rows
+    pg := dmv(c, c.proj_global, global)
+    mut fields := List[List[float]]()
+    for qi in 0..qs.len()
+        f := dmv(c, c.proj_question, question[qi])
+        mine := [i for i in 0..os.len() if os[i].owner == qi]
+        wts := dsoftmax([vdot(options[i], f) / wd.to_float().sqrt() for i in mine])
+        mut sum := [0.0 for _j in 0..wd]
+        for k, i in mine.enumerate()
+            for e in 0..wd
+                sum[e] += wts[k] * options[i][e]
+        fields.push(vadd(
+            vadd(vadd(f, dln(sum, c.option_summary_norm, c.eps)), pg),
+            c.type_embd[qs[qi].kind],
+        ))
+    # The questions read each other and the prompt.
+    for li in c.n_routing..c.layers.len()
+        l := c.layers[li]
+        sa := l.self_attn else unreachable("a joint layer without its self-attention")
+        cur := [dln(x, l.self_norm, c.eps) for x in fields]
+        s1 := hattn(c, sa, cur, cur, [])
+        fields = [vadd(fields[i], s1[i]) for i in 0..fields.len()]
+        cur2 := [dln(x, l.cross_norm, c.eps) for x in fields]
+        s2 := hattn(c, l.cross_attn, cur2, memory, [])
+        fields = [vadd(fields[i], s2[i]) for i in 0..fields.len()]
+        fields = [vadd(x, hffn(c, l, x)) for x in fields]
+    fields = [dln(x, c.field_norm, c.eps) for x in fields]
+    eps := 0.000000000001
+    anchor := [dl2n(vadd(q, global), eps) for q in question]
+    mut out := List[float]()
+    for i in 0..os.len()
+        prior := vdot(dl2n(lexical[i], eps), anchor[os[i].owner])
+        o := dln(options[i], c.option_norm, c.eps)
+        f := fields[os[i].owner]
+        cosine := vdot(dl2n(f, eps), dl2n(o, eps))
+        mut feat := List[float]()
+        feat.extend(f)
+        feat.extend(o)
+        feat.extend([f[e] * o[e] for e in 0..wd])
+        feat.extend([(f[e] - o[e]).abs() for e in 0..wd])
+        r := [gelu_erf(v) for v in dmv(c, c.scorer, feat)]
+        residual := vdot(c.scorer_out, r) + c.scorer_out_b
+        joint := cosine * c.scales[1] + residual
+        out.push(prior * c.scales[0] + joint * c.scales[2])
+    out
+
+## A question of a request: its id, type ("choice", "score", "noul"), its
+## instructions, and its options (key, description) in the model's order.
+struct DQuestion
+    id str
+    kind str
+    instructions Json
+    keys List[str]
+    descs List[Json]
+
+## The questions of a request body, as llama.cpp's `parse_questions` reads
+## them for decision type `dtype`: a choice's options in the request's order
+## (sorted by key for Clef), a score's levels "0" up, a noul's "true" and
+## "false" in the order the type was trained with.
+fn parse_questions(body Json, dtype str) List[DQuestion] ! Fail
+    # vLLM Decision 2: texts, objects or arrays only, at least two options, a
+    # choice's in the request's order, a noul's in the order of its criteria.
+    strict := dtype == "vllm-decision2"
+    h2o := dtype == "h2o-lightning"
+    d3 := dtype == "vllm-d3"
+    if body.get("state") == none or body.get("state") == Json.Null and not d3 and dtype != "lfm2-d1"
+        return Fail(msg: "\"state\" must be provided")
+    if strict and not is_payload(body.get("state") else Json.Null)
+        return Fail(msg: "\"state\" must be text, an object or an array")
+    qobj := (body.get("questions") else Json.Null).as_obj() else return Fail(msg: "\"questions\" must be a non-empty object")
+    if qobj.is_empty()
+        return Fail(msg: "\"questions\" must be a non-empty object")
+    mut out := List[DQuestion]()
+    for mem in qobj
+        id := mem.key
+        q := mem.value
+        if q.as_obj() == none
+            return Fail(msg: "questions.{id}: must be an object")
+        ins := q.get("instructions") else (if h2o then Json.Str("") else Json.Null)
+        if ins == Json.Null and not d3 and not h2o
+            return Fail(msg: "questions.{id}: \"instructions\" must be provided")
+        if strict and (not is_payload(ins) or ins == Json.Str(""))
+            return Fail(msg: "questions.{id}: \"instructions\" must be non-empty text, an object or an array")
+        kind := q.text("type", if h2o then "choice" else "")
+        crit := q.get("criteria") else Json.Null
+        mut keys := List[str]()
+        mut descs := List[Json]()
+        if kind == "choice"
+            ms := crit.as_obj() else return Fail(msg: "questions.{id}: \"criteria\" must be a non-empty object")
+            if ms.is_empty()
+                return Fail(msg: "questions.{id}: \"criteria\" must be a non-empty object")
+            for x in (if dtype == "clef" then ms.sorted(by: |x| x.key) else ms)
+                if strict and (x.key == "" or not (x.value == Json.Null or is_payload(x.value)))
+                    return Fail(msg: "questions.{id}: option keys must be non-empty, descriptions must be null, text, an object or an array")
+                keys.push(x.key)
+                descs.push(x.value)
+            if strict and keys.len() < 2
+                return Fail(msg: "questions.{id}: \"criteria\" must have at least 2 options")
+        elif kind == "score"
+            ls := crit.as_arr() else return Fail(msg: "questions.{id}: \"criteria\" must be an array of 2 to 10 levels")
+            if ls.len() < (if h2o then 1 else 2) or ls.len() > 10 and not h2o
+                return Fail(msg: "questions.{id}: \"criteria\" must be an array of 2 to 10 levels")
+            for i, x in ls.enumerate()
+                if strict and not is_payload(x)
+                    return Fail(msg: "questions.{id}: level descriptions must be text, an object or an array")
+                keys.push("{i}")
+                descs.push(x)
+        elif kind == "noul"
+            if crit != Json.Null and crit.as_obj() == none
+                return Fail(msg: "questions.{id}: \"criteria\" must be an object")
+            cm := crit.as_obj() else List[JsonMember]()
+            if strict
+                for x in cm
+                    if (x.key != "false" and x.key != "true") or not is_payload(x.value)
+                        return Fail(msg: "questions.{id}: \"criteria\" may only describe \"false\" and \"true\" with text, an object or an array")
+            # Decision 2: "false" first unless the criteria name "true" first.
+            first_true := if strict then cm.len() == 2 and cm[0].key == "true" else ["clef", "openjev", "granite-switch", "lfm2-d1", "h2o-lightning"].contains(dtype)
+            for key in (if first_true then ["true", "false"] else ["false", "true"])
+                keys.push(key)
+                # H2O Lightning also reads them under "yes" and "no".
+                alias := if key == "true" then "yes" else "no"
+                descs.push(crit.get(key) else (if h2o then crit.get(alias) else Json.Null) else Json.Null)
+        else
+            return Fail(msg: "questions.{id}: \"type\" must be one of: choice, score, noul")
+        if keys.len() > 255
+            return Fail(msg: "questions.{id}: too many options ({keys.len()}), this model supports at most 255")
+        out.push(DQuestion(id: id, kind: kind, instructions: ins, keys: keys, descs: descs))
+    out
+
+## A text, an object or an array.
+fn is_payload(j Json) bool
+    match j
+        Str(_) => true
+        Arr(_) => true
+        Obj(_) => true
+        _ => false
+
+## `j` with every object's keys sorted and `<<clef:` in its texts written
+## `<<clef ` (no marker of the prompt can come from the request).
+fn clef_clean(j Json) Json
+    match j
+        Str(s) => Json.Str(s.replace("<<clef:", "<<clef "))
+        Arr(xs) => Json.Arr([clef_clean(x) for x in xs])
+        Obj(ms) => Json.Obj([
+            JsonMember(key: x.key, value: clef_clean(x.value))
+            for x in ms.sorted(by: |x| x.key)
+        ])
+        _ => j
+
+CLEF_SEP := "<<clef:sep>>"
+CLEF_MARK_QUESTION := "<<clef:question>>"
+CLEF_MARK_OPTION := "<<clef:option>>"
+
+## The prompt of all the questions (`fill_task_joint`): its tokens, and the
+## spans of the questions and of the options.
+fn clef_prompt(
+    tpl str,
+    tk Tokenizer,
+    state Json,
+    qs List[DQuestion],
+)(List[int], List[DSpan], List[DSpan]) ! Fail
+    mut jq := List[JV]()
+    for q in qs
+        mut opts := List[JV]()
+        for i in 0..q.keys.len()
+            opts.push(JV.Dict(keys: ["description", "key"], vals: [
+                jn_from_json(clef_clean(q.descs[i])),
+                JV.Str(q.keys[i].replace("<<clef:", "<<clef ")),
+            ]))
+        jq.push(JV.Dict(keys: ["id", "instructions", "options", "type"], vals: [
+            JV.Str(q.id.replace("<<clef:", "<<clef ")),
+            jn_from_json(clef_clean(q.instructions)),
+            JV.Arr(opts),
+            JV.Str(q.kind),
+        ]))
+    mut vars := Map[str, JV]()
+    vars["state"] = jn_from_json(clef_clean(state))
+    vars["questions"] = JV.Arr(jq)
+    vars["images"] = JV.Arr([])
+    vars["sep"] = JV.Str(CLEF_SEP)
+    vars["mark_question"] = JV.Str(CLEF_MARK_QUESTION)
+    vars["mark_option"] = JV.Str(CLEF_MARK_OPTION)
+    prompt := render_jinja(tpl, vars)?
+    mut toks := List[int]()
+    mut qspans := List[DSpan]()
+    mut ospans := List[DSpan]()
+    for piece0 in prompt.split(CLEF_SEP)
+        mut piece := piece0
+        mut kind := ""
+        if piece.starts_with(CLEF_MARK_QUESTION)
+            piece = piece.chars()[CLEF_MARK_QUESTION.len()..].join("")
+            kind = "q"
+        elif piece.starts_with(CLEF_MARK_OPTION)
+            piece = piece.chars()[CLEF_MARK_OPTION.len()..].join("")
+            kind = "o"
+        ids := encode(tk, piece)
+        if kind != "" and ids.is_empty()
+            return Fail(msg: "the instructions and the options of a question must not be empty")
+        a := toks.len()
+        toks.extend(ids)
+        if kind == "q"
+            if qspans.len() >= qs.len()
+                return Fail(msg: "unexpected layout of the decision prompt")
+            t := qs[qspans.len()].kind
+            qspans.push(DSpan(
+                start: a,
+                end: toks.len(),
+                kind: if t == "noul" then 0 else (if t == "choice" then 1 else 2),
+                owner: -1,
+            ))
+        elif kind == "o"
+            # Clef's options follow their question; a prompt of one question
+            # (Decision 2) may list them first.
+            if qspans.is_empty() and qs.len() != 1
+                return Fail(msg: "unexpected layout of the decision prompt")
+            ospans.push(DSpan(
+                start: a,
+                end: toks.len(),
+                kind: -1,
+                owner: (qspans.len() - 1).max(0),
+            ))
+    mut no := 0
+    for q in qs
+        no += q.keys.len()
+    if qspans.len() != qs.len() or ospans.len() != no
+        return Fail(msg: "unexpected layout of the decision prompt")
+    for qi in 0..qs.len()
+        if [o for o in ospans if o.owner == qi].len() != qs[qi].keys.len()
+            return Fail(msg: "unexpected layout of the decision prompt")
+    (toks, qspans, ospans)
+
+## The options' probabilities: the softmax of their scores at temperature
+## `temp`.
+fn option_probs(q DQuestion, scores0 List[float], temp float, f DFormat) List[float]
+    n := scores0.len()
+    # A score question's offsets by its number of levels (`score_bias`).
+    bias := if q.kind == "score" then f.bias.get("{n}") else none
+    scores := if b := bias then [scores0[i] + b[i] for i in 0..n] else scores0
+    mx := scores.fold(scores[0], |a, v| a.max(v))
+    e := [((s - mx) / temp).exp() for s in scores]
+    sum := e.fold(0.0, |a, v| a + v)
+    [v / sum for v in e]
+
+## A question's answer from its options' scores (`format_answer`).
+fn clef_answer(q DQuestion, scores List[float], temp float, f DFormat) Json
+    answer_of(q, option_probs(q, scores, temp, f), f)
+
+## A question's answer from its options' probabilities: for a choice the best
+## key, the probabilities and the confidence, for a score the expected level,
+## the legend, the probabilities and the confidence, for a noul the
+## probability of "true".
+fn answer_of(q DQuestion, probs List[float], f DFormat) Json
+    n := probs.len()
+    mut ans := Json.Obj([])
+    ans.set("type", Json.Str(q.kind))
+    if q.kind == "noul"
+        for i in 0..n
+            if q.keys[i] == "true"
+                ans.set("noul", Json.Num(probs[i]))
+        return ans
+    mut pj := Json.Obj([])
+    for i in 0..n
+        pj.set(q.keys[i], Json.Num(probs[i]))
+    mut best := 0
+    for i in 0..n
+        if probs[i] > probs[best]
+            best = i
+    if q.kind == "choice"
+        ans.set("choice", Json.Str(q.keys[best]))
+        ans.set("probabilities", pj)
+        u := 1.0 / n.to_float()
+        conf := if f.entropy then entropy_conf(probs) else (if n < 2 then 1.0 else ((probs[best] - u) / (1.0 - u)).max(0.0))
+        ans.set("confidence", Json.Num(conf))
+        return ans
+    mut expected := 0.0
+    mut legend := Json.Obj([])
+    for i in 0..n
+        expected += i.to_float() * probs[i]
+        # Decision 2 gives a description that is not a text as its JSON.
+        legend.set(
+            q.keys[i],
+            if f.canonical
+                and q.descs[i].as_str() == none then Json.Str(clef_clean(q.descs[i]).to_text()) else q.descs[i],
+        )
+    mut dist := 0.0
+    mut du := 0.0
+    for i in 0..n
+        dist += probs[i] * (i - best).to_float().abs()
+        du += (i.to_float() - (n - 1).to_float() / 2.0).abs() / n.to_float()
+    ans.set("score", Json.Num(expected))
+    ans.set("legend", legend)
+    ans.set("probabilities", pj)
+    ans.set(
+        "confidence",
+        Json.Num(if f.entropy then entropy_conf(probs) else (if n < 2 then 1.0 else (1.0 - dist / du).max(0.0))),
+    )
+    ans
+
+## How a decision type writes its answers: score offsets by number of levels
+## ("5" -> 5 offsets), the normalized entropy as the confidence, and
+## descriptions that are not texts as JSON texts in the legend.
+struct DFormat
+    bias Map[str, List[float]]
+    entropy bool
+    canonical bool
+
+## The file's `{arch}.decision.score_bias.N.L` offsets.
+fn decision_format(g Gguf, arch str, dtype str) DFormat
+    pre := "{arch}.decision.score_bias."
+    mut bias := Map[str, List[float]]()
+    for k, v in g.meta
+        if k.starts_with(pre)
+            parts := k.chars()[pre.len()..].join("").split(".")
+            if parts.len() == 2
+                n := parts[0].to_int() else 0
+                l := parts[1].to_int() else -1
+                if n >= 2 and n <= 255 and l >= 0 and l < n
+                    mut b := bias.get(parts[0]) else [0.0 for _i in 0..n]
+                    b[l] = v.f
+                    bias[parts[0]] = b
+    vd2 := dtype == "vllm-decision2" or dtype == "vllm-d3"
+    DFormat(bias: bias, entropy: vd2, canonical: vd2)
+
+## One less the entropy of `probs` over that of a uniform choice, in 0..1.
+fn entropy_conf(probs List[float]) float
+    if probs.len() < 2
+        return 1.0
+    mut h := 0.0
+    for p in probs
+        if p > 0.0
+            h -= p * p.ln()
+    (1.0 - h / probs.len().to_float().ln()).max(0.0).min(1.0)
+
+## vLLM Decision 2's head (llama.cpp `llama_model_vllm_decision2`): each
+## option's last token and the question's last token, normed, scored by a
+## scaled bilinear product plus an MLP.
+struct Vd2
+    d bytes
+    bf List[float]
+    eps float
+    option_norm DNorm
+    query_norm DNorm
+    key QLin
+    query QLin
+    option_mlp QLin
+    query_mlp QLin
+    scorer_out List[float]
+
+fn load_vd2(path str, arch str) Vd2 ! Fail
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := read_gguf(d)?
+    Vd2(
+        d: d,
+        bf: f16_table(),
+        eps: meta_float(g, "{arch}.attention.layer_norm_epsilon", 0.00001),
+        option_norm: dnorm(d, g, "decision.option_norm")?,
+        query_norm: dnorm(d, g, "decision.query_norm")?,
+        key: glin(d, g, "decision.key")?,
+        query: glin(d, g, "decision.query")?,
+        option_mlp: glin(d, g, "decision.option_mlp")?,
+        query_mlp: glin(d, g, "decision.query_mlp")?,
+        scorer_out: dvec(d, g, "decision.scorer_out.weight")?,
+    )
+
+## The scores of a question's options from its prompt's hidden states `hs`
+## (before the final norm).
+fn vd2_scores(h Vd2, m Model, hs List[List[float]], q DSpan, os List[DSpan]) List[float]
+    qn := layer_norm(final_norm(m, hs[q.end - 1]), h.query_norm.w, h.query_norm.b, h.eps)
+    qv := matvec(h.d, h.query, h.bf, qn)
+    qm := matvec(h.d, h.query_mlp, h.bf, qn)
+    sc := 1.0 / qv.len().to_float().sqrt()
+    mut out := List[float]()
+    for o in os
+        on := layer_norm(final_norm(m, hs[o.end - 1]), h.option_norm.w, h.option_norm.b, h.eps)
+        k := matvec(h.d, h.key, h.bf, on)
+        om := matvec(h.d, h.option_mlp, h.bf, on)
+        mlp := [gelu_erf(om[i] + qm[i]) for i in 0..om.len()]
+        out.push(vdot(k, qv) * sc + vdot(h.scorer_out, mlp))
+    out
+
+## The temperature of a question (`get_temperature`): the file's
+## `{arch}.decision.temperature.{type}.{bucket}`, else `.{type}`, else 1.
+fn clef_temp(g Gguf, arch str, q DQuestion) float
+    n := q.keys.len()
+    bucket := if n <= 2 then "2" else (if n <= 5 then "3_5" else (if n <= 10 then "6_10" else "11"))
+    for name in ["{q.kind}.{bucket}", q.kind]
+        if v := g.meta.get("{arch}.decision.temperature.{name}")
+            if v.f > 0.0
+                return v.f
+    1.0
+
+## `ail-llm decide MODEL.gguf REQUEST.json`: the response JSON, then a line of
+## timings on stderr.
+## A decision model loaded once: its file, template, decision type, model,
+## tokenizer, format and head (Clef's joint head or Decision 2's), for
+## `decide_json` to answer one request after another; or what a label
+## decision model adds to its text model (decide_lab.ail).
+pub struct Decider
+    path str
+    g Gguf
+    pub arch str
+    tpl str
+    pub dtype str
+    m Model
+    tk Tokenizer
+    fmt DFormat
+    clef Clef? = none
+    vd2 Vd2? = none
+    lab DLab? = none
+
+## True when `path` is a GGUF decision model that writes no text (Clef, vLLM
+## Decision 2, vLLM D3), which `ail-llm serve` answers with
+## `POST /v1/systemone` instead of completions.
+pub fn is_decision(path str) bool
+    if not is_gguf(path)
+        return false
+    d := fs.map(path) else return false
+    g := read_gguf(d) else return false
+    arch := mstr(g, "general.architecture", "")
+    decision_base(g, arch) != "" or lab_type(g, arch) == "vllm-d3"
+
+## What a text model that is a label decision model too (decide_lab.ail) needs
+## beside its weights to answer `POST /v1/systemone` while `ail-llm serve`
+## writes text with it.
+pub struct LabHead
+    path str
+    g Gguf
+    arch str
+    tpl str
+    fmt DFormat
+    lab DLab
+
+## The label head of the model at `path`, None where it is no such model.
+pub fn lab_head(path str, tk Tokenizer) LabHead? ! Fail
+    if not is_gguf(path)
+        return none
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := read_gguf(d)?
+    arch := mstr(g, "general.architecture", "")
+    kind := lab_type(g, arch)
+    if kind == ""
+        return none
+    tpl := g.meta.get("tokenizer.chat_template.systemone") else return none
+    LabHead(
+        path: path,
+        g: g,
+        arch: arch,
+        tpl: tpl.s,
+        fmt: decision_format(g, arch, kind),
+        lab: load_lab(d, g, arch, kind, tk)?,
+    )
+
+## Answers one `/v1/systemone` request body with the engine's own model.
+pub fn Engine.decide(self, h LabHead, body Json) Json ! Fail
+    dc := Decider(
+        path: h.path,
+        g: h.g,
+        arch: h.arch,
+        tpl: h.tpl,
+        dtype: h.lab.kind,
+        m: self.model,
+        tk: self.tok,
+        fmt: h.fmt,
+        lab: h.lab,
+    )
+    decide_json(dc, body)
+
+## Loads the decision model `path` (`act8`: 8-bit activations, `--act 8`; `kv`: the attention cache, `--kv f16|f64|i8`,
+## f16 by default as for text models and llama-server).
+pub fn load_decider(path str, act8 bool, kv str) Decider ! Fail
+    if not is_gguf(path)
+        return Fail(msg: "decide takes a GGUF file")
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := read_gguf(d)?
+    arch := mstr(g, "general.architecture", "")
+    lab := lab_type(g, arch)
+    if decision_base(g, arch) == "" and lab == ""
+        return Fail(msg: "{path}: not a decision model this runs ({arch}.decision.type clef, vllm-decision2, {LAB_TYPES.join(", ")})")
+    tpl := (g.meta.get("tokenizer.chat_template.systemone") else return Fail(msg: "decision model has no \"systemone\" template")).s
+    dtype0 := (g.meta.get("{arch}.decision.type") else return Fail(msg: "{path}: no decision type")).s
+    # Clef Omni's files name its type apart; it asks and answers as Clef.
+    dtype := if dtype0 == "cloudflare-clef-omni" then "clef" else dtype0
+    mut m := load_gguf_as(path, if lab != "" then LOAD_LABELS else LOAD_DECIDE, act8)?
+    m.kv_f16 = kv != "f64"
+    m.kv_i8 = kv == "i8"
+    if m.kv_i8
+        m.kv8 = kv8_from_env(m.cfg.hd)?
+        kv8_fits_model(m)?
+    if q := m.q4x
+        mut q2 := q
+        q2.whole_keys = true
+        m.q4x = q2
+    set_act8(mut m, act8)
+    tk := load_gguf_tokenizer(path, d, g)?
+    fmt := decision_format(g, arch, dtype)
+    if lab != ""
+        h := load_lab(d, g, arch, lab, tk)?
+        return Decider(path: path, g: g, arch: arch, tpl: tpl, dtype: dtype, m: m, tk: tk, fmt: fmt, lab: h)
+    if dtype == "clef"
+        head := load_clef(path, arch)?
+        return Decider(
+            path: path,
+            g: g,
+            arch: arch,
+            tpl: tpl,
+            dtype: dtype,
+            m: m,
+            tk: tk,
+            fmt: fmt,
+            clef: head,
+        )
+    head := load_vd2(path, arch)?
+    Decider(path: path, g: g, arch: arch, tpl: tpl, dtype: dtype, m: m, tk: tk, fmt: fmt, vd2: head)
+
+## Refuses a request with images or audio, which no decision model reads here
+## yet.
+fn no_media(body Json) ! Fail
+    for key in ["files", "images", "audio", "videos"]
+        if xs := (body.get(key) else Json.Null).as_arr()
+            if not xs.is_empty()
+                return Fail(msg: "\"{key}\": images, audio and video are not supported yet")
+    state := body.get("state") else Json.Null
+    msgs := (state.get("messages") else state).as_arr() else return
+    for msg in msgs
+        for part in (msg.get("content") else Json.Null).as_arr() else []
+            if ["image_url", "input_audio", "video_url"].contains(part.text("type", ""))
+                return Fail(msg: "\"state\": images, audio and video are not supported yet")
+
+## Answers one `/v1/systemone` request body (state, questions) with
+## llama-server's answer: the model, an answer per question and the usage.
+## `AIL_LLM_DECIDE_IDS` and `AIL_LLM_DECIDE_SCORES` print the prompt ids and
+## the head's scores on standard error.
+pub fn decide_json(dc Decider, body Json) Json ! Fail
+    qs := parse_questions(body, dc.dtype)?
+    no_media(body)?
+    state := body.get("state") else Json.Null
+    show_ids := env.get("AIL_LLM_DECIDE_IDS") != none
+    show_scores := env.get("AIL_LLM_DECIDE_SCORES") != none
+    mut answers := Json.Obj([])
+    mut ntok := 0
+    if head := dc.clef
+        # All the questions in one prompt, one pass and the joint head.
+        toks, qspans, ospans := clef_prompt(dc.tpl, dc.tk, state, qs)?
+        if show_ids
+            io.eprint("ids {toks.map(|t| "{t}").join(" ")}")
+        mut c := new_cache(dc.m)
+        hs := feed_hidden(dc.m, mut c, toks)
+        scores := clef_scores(head, dc.m, hs, toks, qspans, ospans)
+        if show_scores
+            io.eprint("scores {scores.map(|s| "{s:.6}").join(" ")}")
+        ntok = toks.len()
+        mut i := 0
+        for q in qs
+            n := q.keys.len()
+            answers.set(q.id, clef_answer(q, scores[i..i + n], clef_temp(dc.g, dc.arch, q), dc.fmt))
+            i += n
+    elif head := dc.vd2
+        # Decision 2: a prompt and a pass a question.
+        for q in qs
+            toks, qspans, ospans := clef_prompt(dc.tpl, dc.tk, state, [q])?
+            if show_ids
+                io.eprint("ids {toks.map(|t| "{t}").join(" ")}")
+            mut c := new_cache(dc.m)
+            hs := feed_hidden(dc.m, mut c, toks)
+            scores := vd2_scores(head, dc.m, hs, qspans[0], ospans)
+            if show_scores
+                io.eprint("scores {scores.map(|s| "{s:.6}").join(" ")}")
+            ntok += toks.len()
+            answers.set(q.id, clef_answer(q, scores, clef_temp(dc.g, dc.arch, q), dc.fmt))
+    elif h := dc.lab
+        got, nt := lab_answers(dc, h, state, qs)?
+        answers = got
+        ntok = nt
+    mut res := Json.Obj([])
+    res.set("model", Json.Str(dc.path.split("/").last() else dc.path))
+    res.set("answers", answers)
+    mut usage := Json.Obj([])
+    usage.set("input_tokens", Json.Num(ntok.to_float()))
+    usage.set("output_tokens", Json.Num(0.0))
+    res.set("usage", usage)
+    res
+
+pub fn decide_run(args List[str]) str ! Fail
+    if args.len() < 3
+        return Fail(msg: "decide takes MODEL.gguf REQUEST.json [--act 8] [--kv f16|f64|i8] (a /v1/systemone request: state, questions)")
+    path := args[1]
+    mut act8 := false
+    mut kv := "f16"
+    mut ai := 3
+    while ai < args.len()
+        if args[ai] == "--act" and ai + 1 < args.len() and args[ai + 1] == "8"
+            act8 = true
+            ai += 2
+        elif args[ai] == "--act" and ai + 1 < args.len() and args[ai + 1] == "exact"
+            ai += 2
+        elif args[ai] == "--kv" and ai + 1 < args.len() and ["f16", "f64", "i8"].contains(args[ai + 1])
+            kv = args[ai + 1]
+            ai += 2
+        else
+            return Fail(msg: "decide: unknown option {args[ai]} (--act 8|exact, --kv f16|f64|i8)")
+    t0 := time.mono_ns()
+    text := fs.read_text(args[2]) else return Fail(msg: "cannot read {args[2]}")
+    body := parse_json(text) else return Fail(msg: "{args[2]} is not JSON")
+    dc := load_decider(path, act8, kv)?
+    load_ms := time.since_ms(t0)
+    t1 := time.mono_ns()
+    res := decide_json(dc, body)?
+    ntok := ((res.get("usage") else Json.Null).num("input_tokens") else 0.0).to_int()
+    io.eprint("load {load_ms} ms | {ntok} prompt tokens and the head in {time.since_ms(t1)} ms")
+    res.to_text()
+
+fn decide_questions_and_answers() !
+    body := parse_json("\{\"state\": \"s\", \"questions\": \{\"b\": \{\"type\": \"choice\", \"instructions\": \"i\", \"criteria\": \{\"z\": null, \"a\": \"A\"}}, \"a\": \{\"type\": \"noul\", \"instructions\": \"j\"}, \"c\": \{\"type\": \"score\", \"instructions\": \"k\", \"criteria\": [\"lo\", \"hi\"]}}}") else unreachable("bad test JSON")
+    qs := parse_questions(body, "clef") else unreachable("bad questions")
+    assert_eq(qs.map(|q| q.id).join(" "), "b a c")
+    assert_eq(qs[0].keys.join(" "), "a z")
+    assert_eq(qs[1].keys.join(" "), "true false")
+    assert_eq(qs[2].keys.join(" "), "0 1")
+    nf := DFormat(bias: Map[str, List[float]](), entropy: false, canonical: false)
+    a := clef_answer(qs[0], [1.0, 0.0], 1.0, nf)
+    assert_eq(a.text("choice", ""), "a")
+    n := clef_answer(qs[1], [0.0, 0.0], 1.0, nf)
+    assert_eq((n.num("noul") else 0.0), 0.5)
+    s := clef_answer(qs[2], [0.0, 0.0], 1.0, nf)
+    assert_eq((s.num("score") else 0.0), 0.5)
+    assert_eq((s.num("confidence") else 1.0), 0.0)
+
+pub fn ail_run_decide_questions_and_answers()
+    decide_questions_and_answers() else err
+        assert_eq("{err}", "")

@@ -1,0 +1,107 @@
+# The music models' weights in memory by the time they are used (`ace-synth --device MTL0`). They are the files' own pages,
+# more than a small Mac keeps in memory from one song to the next, so a song reads them from disk again: the condition
+# encoder a page at a time as its products meet them, and the DiT all at once inside its first step, where the GPU waits for
+# 2.4 GB (on an M2 with 8 GB that step took 2.5 s and the next 0.9). Here one task reads the files from end to end, in the
+# order the song uses them, while the text encoder computes, and a small GPU job then takes the DiT's pages over before the
+# first step: a 30 s song there takes 15.9 s in place of 18.6 (medians of 5), with the same bytes. Asking the system for the
+# pages (`fs.will_need`) gave 17.8. `AIL_ACE_GPU_WARM=off` leaves both out.
+use std.env
+use std.file
+use std.fs
+use std.gpu
+use std.time
+use llm
+
+## Bytes the task reads at a time.
+ADIT_AHEAD := 4194304
+
+## A stretch of a file that will be used.
+pub struct AditSpan
+    pub path str
+    pub off int
+    pub n int
+
+## Whether the models' files are read ahead.
+pub fn adit_warm_on() bool
+    (env.get("AIL_ACE_GPU_WARM") else "") != "off"
+
+## What a song reads: the text encoder's file, then of the DiT's the condition encoder and the DiT. Empty where a file can't
+## be read; loading it then says why.
+pub fn adit_ahead_spans(te_path str, dit_path str) List[AditSpan]
+    mut out := List[AditSpan]()
+    td := fs.map(te_path) else return out
+    out.push(AditSpan(path: te_path, off: 0, n: td.len()))
+    d := fs.map(dit_path) else return out
+    g := llm.read_gguf(d) else return out
+    for pre in ["encoder.", "decoder."]
+        for name in g.names
+            if not name.starts_with(pre)
+                continue
+            t := g.tensors[name]
+            k := out.len() - 1
+            # Tensors that follow each other (with their padding) are one stretch.
+            if out[k].path == dit_path
+                and t.off >= out[k].off + out[k].n
+                and t.off - out[k].off - out[k].n < 4096
+                out[k].n = t.off + t.nbytes - out[k].off
+            else
+                out.push(AditSpan(path: dit_path, off: t.off, n: t.nbytes))
+    out
+
+## Reads `spans` in order and forgets the bytes: the system keeps the files' pages. A read that fails ends it; whoever uses
+## the pages then reads them. The milliseconds it took.
+pub fn adit_read_ahead(spans List[AditSpan]) int
+    t0 := time.mono_ns()
+    mut buf := List[u8]()
+    for s in spans
+        mut r := file.open(s.path) else return time.since_ms(t0)
+        mut at := 0
+        while at < s.n
+            r.seek(s.off + at)
+            got := r.read_into(mut buf, ADIT_AHEAD.min(s.n - at)) else 0
+            if got == 0
+                return time.since_ms(t0)
+            at += got
+        r.close()
+    time.since_ms(t0)
+
+## Reads a number of each page of `m`'s matrices on its GPU, and waits. Nothing where they are no mapped pages (not Metal)
+## or the device refuses: the first step then waits, or fails, as it did.
+pub fn adit_warm(m AditModel)
+    g := m.gpu else return
+    if g.dev.spirv()
+        return
+    t0 := time.mono_ns()
+    p := g.dev.pipeline(ADIT_WARM_MSL, "adit_warm") else return
+    # The kernel's write, which never happens, goes to a buffer of its own.
+    mark := g.dev.buffer(16) else return
+    js := [
+        gpu.Job(p: p, bufs: [w, mark], consts: [w.size() / 4], n: w.size() / 16384 + 1)
+        for w in g.ws
+    ]
+    g.dev.run_all(js) else return
+    mark.release()
+    io.eprint("[ace-dit] weights on the GPU: {time.since_ms(t0)} ms")
+
+ADIT_WARM_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    // Reads a number a page of `b`; the write keeps the reads.
+    kernel void adit_warm(device const uint *b [[buffer(0)]], device uint *mark [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        long at = long(i) * 4096;
+        if (at < long(n) && b[at] == 0x9e3779b9u) mark[0] = i;
+    }
+"""
+
+fn ahead_reads_what_there_is() !
+    # No such files: nothing to read, nothing fails.
+    assert(adit_ahead_spans("/nonexistent/a", "/nonexistent/b").is_empty(), "no spans")
+    assert(
+        adit_read_ahead([AditSpan(path: "/nonexistent/a", off: 0, n: 10)]) >= 0,
+        "a missing file ends it",
+    )
+
+pub fn ail_run_ahead_reads_what_there_is()
+    ahead_reads_what_there_is() else err
+        assert_eq("{err}", "")
