@@ -1,0 +1,207 @@
+# Raon-1 nano (`raon1nano`): Raon-1's streams (g5n.ail, `G5.ra`) over delta
+# attention with a write gate and latent attention with neither rotation nor
+# experts, a plain SwiGLU MLP, and Gemma 3n's per-layer inputs.
+#
+# What its files keep folded, and is read here:
+#
+# - `attn_qkv` of a delta attention layer is the queries', keys', values'
+#   and output gate's rows; `ssm_conv1d` the three convolutions' taps;
+#   `ssm_f_a` the decay's first matrix, then the rates' and the rates' plus
+#   the write gate's rows (gdn.ail `Kda.rsum`). `ssm_f_b` and `ssm_dt` have
+#   the heads' scales already (no `ssm_a`).
+# - `hc_*_chart` is a site's stream mix as a table: `E` from the selector's
+#   numbers, `-1 / (gamma B)`, and the mix where `E` is 0. The mix is
+#   Raon-1's, so `gamma` is taken from the table (`rn_gamma`), which must
+#   then be the table of that `gamma`.
+# - `inp_gate` reads the streams' sum (the mean's 1 / count is in it).
+#
+# After a layer's MLP every stream gets `post_norm` of `proj` of
+# `gelu(inp_gate . sum) * p`, with `p` the token's input for that layer
+# (`rn_inputs`).
+
+pub struct RNano
+    ## The width of a layer's input, their table and the embedding's
+    ## projection to all of them, with its norm.
+    pl int
+    embd QLin
+    proj QLin
+    norm List[float]
+    ## Each layer's `inp_gate`, `proj` and `post_norm`.
+    gates List[QLin]
+    projs List[QLin]
+    norms List[List[float]]
+
+## The per-layer inputs of token `tok` (one row of all the layers) from the
+## projection `pj` of its embedding: each layer's part normed, plus its part
+## of the table's row times the root of the width, over the root of 2.
+fn rn_inputs(m Model, r RNano, tok int, pj List[float]) List[float]
+    row := dequant_row(m.d, r.embd, m.bf, tok)
+    rs := r.pl.to_float().sqrt()
+    is2 := 1.0 / 2.0.sqrt()
+    mut out := List[float]()
+    for li in 0..m.cfg.n_layers
+        pn := rms(pj[li * r.pl..(li + 1) * r.pl], r.norm, m.cfg.eps)
+        for j in 0..r.pl
+            out.push((pn[j] + row[li * r.pl + j] * rs) * is2)
+    out
+
+## `rn_inputs` of token `tok` of embedding `e`.
+fn rn_inputs1(m Model, r RNano, tok int, e List[float]) List[float]
+    rn_inputs(m, r, tok, matvec(m.d, r.proj, m.bf, e))
+
+## `rn_inputs` of each of `toks`, the projection's product once for all.
+fn rn_inputs_k(m Model, r RNano, toks List[int], es List[List[float]]) List[List[float]]
+    pjs := matvecs_k(m.d, [r.proj], m.bf, es)[0]
+    [rn_inputs(m, r, toks[t], pjs[t]) par for t in 0..toks.len()]
+
+## The gate's product `g` through GELU, times layer `li`'s part of `p`.
+fn rn_gated(r RNano, li int, g List[float], p List[float]) List[float]
+    [gelu_tanh(g[j]) * p[li * r.pl + j] for j in 0..r.pl]
+
+## Every stream of `xs` plus `y`.
+fn rn_plus(xs List[List[float]], y List[float]) List[List[float]]
+    [[x[i] + y[i] for i in 0..y.len()] for x in xs]
+
+## The sum of the streams `xs`.
+fn rn_sum(xs List[List[float]], dim int) List[float]
+    g5_read(xs, [1.0 for _h in 0..xs.len()], dim)
+
+## Layer `li`'s input `p` into the streams `xs` after its MLP.
+fn rn_add(m Model, r RNano, li int, xs List[List[float]], p List[float]) List[List[float]]
+    g := matvec(m.d, r.gates[li], m.bf, rn_sum(xs, m.cfg.dim))
+    y := matvec(m.d, r.projs[li], m.bf, rn_gated(r, li, g, p))
+    rn_plus(xs, rms(y, r.norms[li], m.cfg.eps))
+
+## `rn_add` of each token's streams `xss[t]` in a pass.
+fn rn_add_k(
+    m Model,
+    r RNano,
+    li int,
+    xss List[List[List[float]]],
+    ps List[List[float]],
+) List[List[List[float]]]
+    nt := xss.len()
+    gs := matvecs_k(m.d, [r.gates[li]], m.bf, [rn_sum(xss[t], m.cfg.dim) par for t in 0..nt])[0]
+    ys := matvecs_k(m.d, [r.projs[li]], m.bf, [rn_gated(r, li, gs[t], ps[t]) par for t in 0..nt])[0]
+    [rn_plus(xss[t], rms(ys[t], r.norms[li], m.cfg.eps)) par for t in 0..nt]
+
+## The stream mix's table (`hc_*_chart`) of `hc` streams and step `gm`: for
+## each destination and source a row of `2 hc + (hc - 1)^2` weights of the
+## selector's numbers (zeros, then `gm` times `E`'s), then `-1 / (gm B)`,
+## then `(1 - gm) I + gm B`.
+fn rn_table(hc int, gm float) List[float]
+    nm := hc - 1
+    hm := g5_helmert(hc)
+    mut out := List[float]()
+    # `E` of a source and a destination, as `g5_chart` has it: the
+    # table's rows go by the source first.
+    for i in 0..hc
+        for j in 0..hc
+            for _z in 0..2 * hc
+                out.push(0.0)
+            for c in 0..nm
+                for r in 0..nm
+                    out.push(gm * hm[i * nm + r] * hm[j * nm + c])
+    bs := [(if i == j then 0.5 else 0.0) + 0.5 / hc.to_float() for i in 0..hc for j in 0..hc]
+    for b in bs
+        out.push(-1.0 / (gm * b))
+    for i in 0..hc
+        for j in 0..hc
+            out.push((if i == j then 1.0 - gm else 0.0) + gm * bs[i * hc + j])
+    out
+
+## The step `gamma` of the table `t` of layer prefix `p` (its last part is
+## `gamma / (2 hc)` off the diagonal), checked against `rn_table`.
+fn rn_gamma(t List[float], hc int, p str) float ! Fail
+    nm := hc - 1
+    want := hc * hc * (2 * hc + nm * nm) + 2 * hc * hc
+    if hc < 2 or t.len() != want
+        return Fail(msg: "{p}: {t.len()} numbers, expected {want} for {hc} streams")
+    gm := t[t.len() - hc * hc + 1] * 2.0 * hc.to_float()
+    if gm <= 0.0 or gm >= 1.0
+        return Fail(msg: "{p}: a step of {gm}, expected one between 0 and 1")
+    ex := rn_table(hc, gm)
+    for i in 0..want
+        if (t[i] - ex[i]).abs() > 0.0001 * (1.0 + ex[i].abs())
+            return Fail(msg: "{p}: number {i} is {t[i]}, expected {ex[i]}: another stream mix than Raon-1's")
+    gm
+
+## The scales of a stream map (`G5Layer.asc`): 1 for its three parts (the
+## file's rows have them), then the mix's step as a logit.
+fn rn_scales(d bytes, g Gguf, name str, hc int) List[float] ! Fail
+    gm := rn_gamma(gvec(d, g, name)?, hc, name)?
+    [1.0, 1.0, 1.0, (gm / (1.0 - gm)).ln()]
+
+## The delta attention's matrices of layer prefix `p` (`nh` heads, `n`
+## features): the output gate from `attn_qkv`'s last rows, the rates and the
+## write gate from `ssm_f_a`'s.
+fn rn_kda(d bytes, g Gguf, arch str, p str, nh int, n int) Kda ! Fail
+    qkv := glin(d, g, "{p}.attn_qkv")?
+    fa := glin(d, g, "{p}.ssm_f_a")?
+    fb := glin(d, g, "{p}.ssm_f_b")?
+    rk := fb.cols
+    if qkv.rows != 4 * n or fa.rows != rk + 2 * nh or fb.rows != n
+        return Fail(msg: "{p}: attn_qkv of {qkv.rows} rows, ssm_f_a of {fa.rows} and ssm_f_b of {fb.rows}, expected {4 * n}, {rk + 2 * nh} and {n}")
+    lb := kda_bound(g, arch)
+    if lb == 0.0
+        return Fail(msg: "{arch}.kda.gate_lower_bound: a decay without a bound is not supported")
+    qt := need(g.tensors, "{p}.attn_qkv.weight")?.dtype
+    ft := need(g.tensors, "{p}.ssm_f_a.weight")?.dtype
+    Kda(
+        fa: glin_rows(fa, ft, 0, rk),
+        fb: fb,
+        ga: glin_rows(qkv, qt, 3 * n, 4 * n),
+        gb: none,
+        beta: glin_rows(fa, ft, rk, rk + nh),
+        lb: lb,
+        rda: glin_rows(fa, ft, rk + nh, rk + 2 * nh),
+        rsum: true,
+    )
+
+## Raon-1 nano's per-layer inputs.
+fn gload_rnano(d bytes, g Gguf, n_layers int, dim int) RNano ! Fail
+    norm := gvec(d, g, "per_layer_proj_norm.weight")?
+    pl := norm.len()
+    embd := glin_table(d, g, "per_layer_token_embd")?
+    proj := glin(d, g, "per_layer_model_proj")?
+    if embd.cols != n_layers * pl or proj.rows != n_layers * pl or proj.cols != dim
+        return Fail(msg: "per_layer_token_embd: rows of {embd.cols} and a projection to {proj.rows}, expected {n_layers} layers of {pl}")
+    mut gates := List[QLin]()
+    mut projs := List[QLin]()
+    mut norms := List[List[float]]()
+    for i in 0..n_layers
+        gates.push(glin(d, g, "blk.{i}.inp_gate")?)
+        projs.push(glin(d, g, "blk.{i}.proj")?)
+        norms.push(gvec(d, g, "blk.{i}.post_norm.weight")?)
+        if gates[i].rows != pl or projs[i].rows != dim
+            return Fail(msg: "blk.{i}: inp_gate of {gates[i].rows} rows and proj of {projs[i].rows}, expected {pl} and {dim}")
+    RNano(pl: pl, embd: embd, proj: proj, norm: norm, gates: gates, projs: projs, norms: norms)
+
+## The table a file keeps gives the mix Raon-1's chart does, and one of
+## another mix is refused.
+@test fn the_stream_table_is_raon_1s_chart() !
+    hc := 4
+    gm := 0.3
+    t := rn_table(hc, gm)
+    assert_eq(t.len(), 304)
+    got := rn_gamma(t, hc, "t")?
+    assert((got - gm).abs() < 1e-12)
+    z := [0.7, -2.1, 0.4, 1.9, -0.3, 0.8, -1.2, 0.05, 2.6]
+    # The table as it is meant: `e = A m`, then the base plus `e / rho`.
+    m := [9.0 for _i in 0..2 * hc].concat(z)
+    w := m.len()
+    mut e := List[float]()
+    mut rho := 1.0
+    for r in 0..hc * hc
+        mut s := 0.0
+        for k in 0..w
+            s += t[r * w + k] * m[k]
+        e.push(s)
+        rho = rho.max(1.0 + s * t[hc * hc * w + r])
+    want := g5_chart(z, hc, (gm / (1.0 - gm)).ln())
+    for r in 0..hc * hc
+        assert((t[hc * hc * (w + 1) + r] + e[r] / rho - want[r]).abs() < 1e-12)
+    mut bad := t
+    bad[20] = bad[20] + 0.1
+    refused := if _g := rn_gamma(bad, hc, "t") then false else true
+    assert(refused)
