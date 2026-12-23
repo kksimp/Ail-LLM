@@ -1572,6 +1572,9 @@ def main():
     elif arch == "minimax-01":
         from mm01_ref import Mm01Model
         m = Mm01Model(path)
+    elif arch == "sensenova_loop":
+        from snloop_ref import SnLoopModel
+        m = SnLoopModel(path)
     elif arch == "nemochonk":
         from nemo_ref import NemoModel
         m = NemoModel(path)
