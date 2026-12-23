@@ -537,7 +537,7 @@ first `N` prompt tokens and over steps of one and two streams; `AIL_LLM_ACE_BENC
 256-token prompt and `N` steps from positions 0 and 1000, of two streams (phase 2) and of one with the
 whole head (phase 1).
 
-**The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8]` runs
+**The music model's front end.** `ail-llm ace-front --models DIR --request JSON [--act 8] [--device MTL0]` runs
 acestep.cpp's `ace-synth` text side (`src/media/ace_front.ail`, ported from its MIT sources):
 its byte-level BPE with its own pre-tokenizer (`bpe.h`), the causal text encoder whose last
 hidden states are kept (the file of architecture `acestep-text-enc` in `DIR`, `qwen3-enc.h`),
@@ -2503,6 +2503,12 @@ the text encoder computes, and a small GPU job takes the DiT's pages over before
 one song to the next, so without it the condition encoder and the first step wait for the disk page by page.
 M2, medians of 5 runs each: a 30 s song 15.4 -> 13.0 s, first step 2.1-2.4 -> 0.53-0.55 s, same bytes, peak memory 1.69 GB. `AIL_ACE_GPU_WARM=off` turns it off.
 
+With `--device MTL0` the text, lyric and timbre encoders and the detokenizer run on the GPU too, each stack whole
+([src/llm/enc_gpu.ail](../src/llm/enc_gpu.ail)); `ace-front --device MTL0` runs them alone. Products are in single
+precision. `--act 8`, a GPU without the kernels or a failed run leaves them on the CPU, with a note.
+`AIL_ACE_ENC_GPU` takes words: `off` (the CPU), `x` (products with half-precision inputs), `plain` (attention with
+keys and values in single precision), `prof` (each stack's time).
+
 ## The music DiT (`ace-dit`)
 
 `ace-dit` runs the music engine's 2B diffusion transformer, the flow-matching model that
@@ -3430,6 +3436,7 @@ src/llm/decide.ail     `ail-llm decide`: decision models (Clef's joint head, vLL
 src/llm/decide_lab.ail label decision models: a prompt a question, the logit of each option's label (OpenJev, Lev, Kev and others)
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
+src/llm/enc_gpu.ail    the song encoders' stacks whole on the GPU (`ace-synth --device MTL0`)
 src/llm/genc.ail       the encoders' and T5's products on the GPU (`--gpu-layers exact`), the CPU's bits
 src/llm/tok_json.ail   reads vocab, merges and added tokens from tokenizer.json
 src/llm/tok_table.ail  the tokenizer as one flat table, cached on disk and mapped
