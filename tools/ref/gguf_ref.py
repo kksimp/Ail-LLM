@@ -322,7 +322,7 @@ def get_opt(data, t, name):
     return dequant(data, t[name]).astype(np.float64) if name in t else None
 
 
-ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4"}
+ROPE_NORM = {"llama", "llada", "llama4", "deci", "baichuan", "internlm2", "minicpm", "xverse", "command-r", "cohere2", "cohere2moe", "olmo", "arctic", "deepseek", "deepseek2", "deepseek32", "deepseek4", "deepseek41", "muse-glimmer", "xing4_0", "muse-spark", "plm", "chatglm", "granite", "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa", "chameleon", "bailingmoe", "neo-bert", "smollm3", "arcee", "ernie4_5", "ernie4_5-moe", "mistral3", "eagle3", "mistral4", "mistral-large4", "llama-embed", "maincoder", "glm-dsa", "dots3note", "nanbeige", "pockettts", "moshi", "zonos3", "limite", "tiny-voca", "ergo", "hy_v4", "ernie5_5"}
 SWA_PATTERN = {"llama4": 4, "exaone-moe": 4, "afmoe": 4, "smallthinker": 4, "gpt-oss": 2, "openai-moe": 2, "gemma2": 2, "gemma3": 6, "olmo2": 4, "exaone4": 4, "cohere2": 4, "gemma3n": 5, "gemma4": 5, "granite_swa": 0, "lfm3": 0, "spark2_5": 0, "plamo3": 8, "domynedge": 0, "limite": 4, "mellum": 4, "maple": 0, "bienenelfe1": 0, "kolibri1": 0, "maion-coder": 0, "flint": 0, "ricursive": 5, "ergo": 4, "muse-glimmer": 4, "beam": 0, "muse-spark": 0, "laguna": 4, "mimo2": 0, "step35": 0, "dots3note": 0, "cohere2moe": 4, "aion": 0}
 LN_ARCHS = {"jais", "jais2", "gpt2", "gptneox", "phi2", "stablelm", "starcoder", "starcoder2", "falcon", "bloom", "mpt", "command-r",
             "cohere2", "orion", "nemotron", "codeshell", "olmo", "dbrx"}
@@ -1560,6 +1560,9 @@ def main():
     elif arch == "raon1":
         from raon_ref import RaonModel
         m = RaonModel(path)
+    elif arch == "raon1nano":
+        from rnano_ref import RNanoModel
+        m = RNanoModel(path)
     elif arch == "xing4_0":
         from xing_ref import XingModel
         m = XingModel(path)
@@ -1572,6 +1575,18 @@ def main():
     elif arch == "minimax-01":
         from mm01_ref import Mm01Model
         m = Mm01Model(path)
+    elif arch == "sensenova_loop":
+        from snloop_ref import SnLoopModel
+        m = SnLoopModel(path)
+    elif arch in ("quokka", "mallard"):
+        from q35ext_ref import MallardModel, QuokkaModel
+        m = (QuokkaModel if arch == "quokka" else MallardModel)(path)
+    elif arch == "olala":
+        from olala_ref import OlalaModel
+        m = OlalaModel(path)
+    elif arch == "ernie5_5":
+        from ernie5_ref import Ernie5Model
+        m = Ernie5Model(path)
     elif arch == "nemochonk":
         from nemo_ref import NemoModel
         m = NemoModel(path)

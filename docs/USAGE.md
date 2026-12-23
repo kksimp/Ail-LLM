@@ -434,7 +434,7 @@ of their rotation by the same position, so their layers are Qwen 2's and Qwen 3'
 
 Qwen 3's (`qwen3`), Granite's (`granite`) and Gemma 3's (`gemma3`, its vision tower not read,
 and `gemma3_text`) go the same way, and mixtures of experts: OLMoE's (`olmoe`), Qwen 3 MoE's
-(`qwen3_moe`), Qwen 3.5 MoE's (`qwen3_5_moe`) and Granite MoE's (`granitemoe`). Stacked (`switch_mlp`)
+(`qwen3_moe`), Qwen 3.5 MoE's (`qwen3_5_moe`), Qwen3-Next's (`qwen3_next`) and Granite MoE's (`granitemoe`). Stacked (`switch_mlp`)
 or one tensor an expert, their 4-bit experts run as a GGUF mixture's do (`src/llm/moemlx.ail`;
 prompts in passes of 128 tokens or more, each expert once for its tokens). Qwen 2's, Llama's
 and Mistral's (`qwen2`, `llama`, `mistral`) have the plain decoder's layout and its own loader
@@ -450,6 +450,9 @@ own, as mlx-vlm writes it (norms stored less 1, the n-gram table in equal shards
 (`mtp.*`) and the vision tower are not read; weights may have 2 to 6 or 8 bits (below). Checked against
 mlx-vlm 0.8.6 on tiny random models only: no published file fits the machine it was checked on.
 
+Gemma 2's files (`gemma2`) run with the window of every other layer (4,096 tokens), as in llama.cpp and
+Hugging Face; mlx-lm leaves it out, so past the window its text may differ.
+
 Gemma 4's files (`gemma4`, `gemma4_unified`, `gemma4_text`), with or without experts, run as
 llama.cpp's `gemma4` does (`src/llm/mlx_gemma4.ail`); their vision and audio parts are not read.
 The table of per-layer embeddings (E2B, E4B) stays in the mapped file, a row read at a time.
@@ -458,6 +461,19 @@ Mistral 3's files (`mistral3`, its vision tower not read, and `ministral3`) run 
 `mistral3` does (`src/llm/mlx_mistral3.ail`), with YaRN's rotation. Past the original context
 (16,384 tokens for Ministral 3) the model scales its queries by a temperature of the position,
 from MLX and GGUF files alike. Only the CPU does that, so `--gpu-ctx` may not pass it.
+
+Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run as llama.cpp's
+`muse-glimmer` does (`src/llm/mlx_glimmer.ail`, `src/llm/glimmer.ail`).
+
+Inkling 2's files (`inkling2`, `inkling2_loop`) run as llama.cpp's graphs of the same names do
+(`src/llm/mlx_inkling.ail`, `src/llm/inkling.ail`), from a directory of one file or several (no
+`ail-llm join` needed), in the three layouts they come in: mlx-vlm's, Hugging Face's names, and the
+fused matrices of oMLX's quantizer. Their experts may be NVFP4 or MXFP8 as well as 4- or 8-bit. The
+weights are written once more as the model loads, NVFP4 as Q6_K and MXFP8 as BF16, where the widened
+files below go: with `AIL_LLM_WIDEN_CACHE` set only the first load does it. The copy is larger than
+the file (NVFP4 by 1.46 times, MXFP8 by 1.94). The vision tower and the draft head (`mtp.*`) are not read.
+Checked against mlx-vlm 0.8.6 on tiny random models only, and the published files' layouts against
+the original checkpoint's numbers.
 
 MLX weights of 2, 3, 5 and 6 bits, in any model type and mixed freely in a file, are widened as the
 model loads (`src/llm/mlx_wide.ail`): 2 and 3 bits to 4, 5 and 6 to 8, every value kept. The widened
@@ -2351,10 +2367,12 @@ same prompt on every keystroke. Each request keeps the longest common prefix of 
 with what the cache holds, cuts the cache back to it and feeds only the rest, so a typed
 character costs one or two tokens instead of the whole prompt. Up to six new tokens go
 through the one-token path, which is faster for so few than a block. The engine also keeps
-up to 32 earlier caches (four for a model with state-space, RWKV, convolution or lightning
-layers), so that many chats go on without reading their history again. Together they hold at most
-4,096 positions or a sixteenth of the machine's memory, whichever is more (28 KiB a position in
-half precision, 112 KiB with `--kv f64`, for a 28-layer model with two 128-wide KV heads). They are saved whenever a request would throw away 32
+up to 32 earlier caches (four where recurrent states are kept on the GPU), so that many
+chats go on without reading their history again. Together they hold at most 4,096 positions
+or a sixteenth of the machine's memory, whichever is more (28 KiB a position in half
+precision, 112 KiB with `--kv f64`, for a 28-layer model with two 128-wide KV heads), and at
+most an eighth of it (at least 256 MiB) in recurrent states. `AIL_LLM_MEM_MB` gives the
+memory to go by where a container has less than the machine. They are saved whenever a request would throw away 32
 positions or more, so an undo after a mid-prompt edit, or a request from another file,
 reuses its old prefix. Greedy output is a function of the ids before it, so the engine
 also remembers its last greedy answer: a request that is the same prompt plus some of that
@@ -2681,6 +2699,8 @@ by role. A segment that fails on the device runs on the CPU.
   step before's products), `ftr1` (attention's rows a SIMD group: 8, not 16), `fbk16`, `fbk64`
   (its positions a block, not 32; `fbk64` is too big for an M2). On an M2 (four rounds, 180 s) `pf ftr1`,
   the default until 2026-12-22, takes a median of 10.7 s, the default now 9.8 s, `fbk16 ftr1` 9.7 s.
+- The activations share as few device buffers as their lifetimes allow: 265 MB a segment in place of
+  658 MB, the same output bytes (on an M2 the peak memory footprint falls from 1.93 to 1.53 GB).
 - `DM_PROF=1` prints the load's parts, each segment's times (input, device, wait, output) and the
   stems' writing, `DM_PROF=kernels` also the device time of one segment by kernel, each job run alone.
 - `tools/media/demucs_gpu_sim.sh` runs the two Metal kernels as C++ against a
@@ -2927,19 +2947,13 @@ The vocoder runs all the pieces of a clip in one pass (`sv_vocode`, `src/media/s
 Each convolution is cut into parts of about 49,152 numbers (`SV_VTK`, at least three parts a
 thread) across every piece at once, so the narrow late stages keep every thread busy too, and a
 part's activation (2x upsample, Snake-beta, downsample, in vector lanes), taps, product and
-bias or residual adds run in one task that reads its input rows in place. `SV_VOC_OLD=1` runs
-the pieces one at a time through the old path (the waveforms agree to 2e-5). `SV_PROF=2` times
-one part of each convolution step by step (activation, taps, product, end).
-
-The activation runs in single precision, as PyTorch does (`SV_ACT32=0` runs it in doubles): on
-4 cloud cores pieces take about 10% less time and the whole window about 5% less, at 98 dB
-against PyTorch.
+bias or residual adds run in one task. Everything from the mels to the samples is in single precision, as
+in PyTorch. `SV_VOC_OLD=1` runs the pieces one at a time through the old path, in doubles.
 
 Convolutions with 16 output channels or more (all but the last one) run on AIL's register-blocked
-product `mm32_panels_at` (`src/media/seedvc_vocn.ail`). Their weights are packed at load in panels
-of 16 rows. A product reads an output token's taps straight from the activation: in place at
-dilation 1, and from one copy of the rows in phase order at a larger dilation, so no taps are
-gathered. `SV_PROF=2` does not time these convolutions. On Eva's PC (Ryzen 9 5900X, WSL2, 2026-12-20,
+product `mm32_conv` (`src/media/seedvc_vocn.ail`), the upsampling ones too. Their weights are packed at load in panels
+of 16 rows. A product reads an output token's taps where they are in the activation, so no taps are
+gathered. On Eva's PC (Ryzen 9 5900X, WSL2, 2026-12-20,
 10 s clip, both builds with a 2,048 MB heap goal, branch 40c9b5c, 94.0 dB against PyTorch):
 
 | vocoder, 10 s clip | ail-llm | before (main 98abbd1) | PyTorch AVX2 |
@@ -2958,15 +2972,14 @@ More settings, for timing only:
 |---|---|---|
 | `SV_VTK` | numbers in a part | 49,152 (the PC: 24,576-49,152 best, 12,288 3x slower) |
 | `SV_VBATCH` | pieces in one pass | 0, all of them |
-| `SV_GC_MB` | heap goal around the vocoder (`gc.tune`); 0 leaves the collector automatic | 0 (2,048: the PC 14-15% faster, a conversion's peak +1.8 GB) |
-| `SV_TT`, `SV_TC`, `SV_TH` | late stages in tiles of `SV_TT / c` tokens, at least `SV_TH` halos | 0, off (slower on 4 cores) |
+| `SV_KEEP_MB` | megabytes of free pages the heap keeps while the vocoder runs (`gc.reserve`) | 1.2 a frame, at most 1,024 |
 
-At the automatic heap goal a 10 s clip took 5.65 million page faults on Eva's PC; the vocoder's
-2,048 MB goal (`SV_GC_MB=2048`, opt-in: it sets a whole conversion's peak, 5.8 against 4.0 GB on cloud) cuts them to 0.9 million. `AIL_HUGE_PAGES=1` adds nothing on top. 12 threads beat
+Each step makes new lists, and the collector used to give their pages back to the system: 5.65 million page
+faults for a 10 s clip on Eva's PC (0.9 million with a 2,048 MB heap goal, a setting the kept pages replace). 12 threads beat
 24 by 14-15% in every setting on the PC (Ryzen 9 5900X, WSL2), PC job 4 at 4b7099b (100.7 dB
 whole, 100.4 dB pieces against PyTorch `float32`):
 
-| vocoder, 10 s clip, t12 | ail-llm, `SV_GC_MB` 2,048 | heap automatic | PyTorch AVX2 |
+| vocoder, 10 s clip, t12 | ail-llm, 2,048 MB heap goal | heap automatic | PyTorch AVX2 |
 |---|---|---|---|
 | 96-frame pieces (the worker's) | 15.0-15.3 s | 17.65 s | 11.5-12.4 s |
 | whole window | 12.66-12.68 s | 14.72 s | 21.9-22.3 s |
@@ -3149,7 +3162,7 @@ On the CPU every number between two steps is a single, and every product is one 
 (type.bytes.103) that reads its input where it lies. The convolutions are the same product: a
 window's taps are one row of it, so no window is copied out. The weights are packed once at load
 into panels of 16 rows, a few at a time, and their file pages given back (`fs.drop`), so they are
-in memory once. A task takes 96 rows by 256 outputs. The first convolution's group norm is over
+in memory once. A task takes 48 rows by 256 outputs. The first convolution's group norm is over
 time, so its blocks of 256 frames are made again for each pass of the norm instead of keeping the
 whole output, and the last pass takes a block straight through the second convolution. Attention
 is one fused pass a head (`attend_full_f32`). GELU uses a rational erf in vector lanes (Eigen's
@@ -3437,6 +3450,13 @@ src/llm/quark.ail      Quark: value residuals, short convolutions beside the win
 src/llm/folded.ail     Hadamard-folded weights (`prism.hadamard.*`): the inputs' turn before each product
 src/llm/trellis.ail    the trellis formats of Gyro files (TQ2_T, TQK6 to TQP7), their codebook in `trellis_table.ail`
 src/llm/trellis_k.ail  their products for `--act 8`
+src/llm/snloop.ail     SenseNova Loop: Qwen 3.5's layers, some run twice, with residual streams (`sensenova_loop`)
+src/llm/rnano.ail      Raon-1 nano: per-layer inputs and its folded files (`raon1nano`), beside g5n.ail
+src/llm/relay.ail      Matilda Quokka: Qwen 3.5's layers with an affine map between two of them (`quokka`)
+src/llm/mallard.ail    Obit Mallard: Qwen 3.5 with attention from compressed latents and an indexer (`mallard`)
+src/llm/olala.ail      Olala: Mamba-3 and tensor-product attention over states of one length (`olala`)
+src/llm/mistral5.ail   NemoChonk files under the name `mistral5`: the header renamed to `nemochonk`, merges from the token order
+src/llm/ernie5.ail     ERNIE 5.5 Flash: DeepSeek V4's streams and compressed attention beside picked latent attention (`ernie5_5`)
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)

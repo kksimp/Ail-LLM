@@ -316,7 +316,9 @@ fn gqkv(d bytes, g Gguf, p str, nq int, nk int)(QLin, QLin, QLin) ! Fail
         same := g4 and not g.tensors.contains("{p}.attn_v.weight")
         return (glin(d, g, "{p}.attn_q")?, glin(d, g, "{p}.attn_k")?, glin(d, g, if same then "{p}.attn_k" else "{p}.attn_v")?)
     w := glin(d, g, "{p}.attn_qkv")?
-    if w.rows != nq + 2 * nk
+    # Raon-1 nano's delta attention keeps its output gate after them.
+    extra := if g.tensors.contains("{p}.ssm_f_a.weight") then nk else 0
+    if w.rows != nq + 2 * nk and w.rows != nq + 2 * nk + extra
         return Fail(msg: "{p}.attn_qkv: {w.rows} rows, expected {nq + 2 * nk}")
     dt := need(g.tensors, "{p}.attn_qkv.weight")?.dtype
     (glin_rows(w, dt, 0, nq), glin_rows(w, dt, nq, nq + nk), glin_rows(w, dt, nq + nk, nq + 2 * nk))
@@ -363,6 +365,7 @@ ROPE_NORM_ARCHS := [
     "deepseek41",
     "muse-glimmer",
     "xing4_0",
+    "ernie5_5",
     "muse-spark",
     "plm",
     "chatglm",
@@ -581,11 +584,17 @@ ARCHS := [
     "deepseek4",
     "deepseek41",
     "qwen4exp",
+    "sensenova_loop",
+    "quokka",
+    "mallard",
     "xing4_0",
     "graniteswitch",
     "raon1",
+    "raon1nano",
     "quark",
     "nemochonk",
+    "olala",
+    "ernie5_5",
     "aion",
 ]
 
@@ -654,6 +663,7 @@ NO_ROPE_ARCHS := [
     "kimi-k31",
     "glm5-next",
     "raon1",
+    "raon1nano",
 ]
 
 ## Architectures whose rotation is llama.cpp's M-RoPE (sections of the
@@ -1763,6 +1773,16 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         arch = base
     if RWKV_ARCHS.contains(arch)
         return load_rwkv(path, d, g, arch)
+    # SenseNova Loop's layers are Qwen 3.5's, some run more than once
+    # (snloop.ail).
+    snloop := arch == SNLOOP
+    # So are Matilda Quokka's, with a map between two of them (relay.ail).
+    quokka := arch == QUOKKA
+    # And Obit Mallard's, their attention apart (mallard.ail).
+    mallard := arch == MALLARD
+    if snloop or quokka or mallard
+        g = meta_as(g, arch, "qwen35")
+        arch = "qwen35"
     if not ARCHS.contains(arch)
         return Fail(msg: "{path}: architecture {arch} is not supported yet ({ARCHS.join(", ")} are)")
     # Every token attends to every position (`attention.causal` false: the
@@ -1815,7 +1835,7 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     mla_own := g.meta.contains("{arch}.attention.kv_lora_rank_swa")
     # The absorbed form (`attn_k_b`) runs as one key and value head for all,
     # each layer with its own query heads (`Mla.nh`).
-    absorbed := [i for i in 0..n_layers].any(|i| g.tensors.contains("blk.{i}.attn_k_b.weight"))
+    absorbed := not mallard and [i for i in 0..n_layers].any(|i| g.tensors.contains("blk.{i}.attn_k_b.weight"))
     vheads := (arch == "quark" or ahl.any(|x| x != ahl[0]) or akv.any(|x| x != akv[0]) or narrow_v)
         and not mla_own
         and not absorbed
@@ -1831,10 +1851,11 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     # dots.llm3's cache rows are its widest layer's.
     hd := if mla_own then hd0.max(kd_swa) else hd0
     # Window layers with heads of their own width (Gemma 4, Domyn-Edge: gemma4.ail).
-    two_widths := kd_swa != hd and not mla_own
+    # ERNIE 5.5's `*_swa` keys are its compressed layers' (ernie5.ail).
+    two_widths := kd_swa != hd and not mla_own and arch != "ernie5_5"
     # Latent attention (mla.ail) has values narrower than its keys.
     # (Kimi Linear's only in its attention layers, after delta-attention ones.)
-    mla := [i for i in 0..n_layers].any(|i| g.tensors.contains("blk.{i}.attn_kv_a_mqa.weight"))
+    mla := not mallard and [i for i in 0..n_layers].any(|i| g.tensors.contains("blk.{i}.attn_kv_a_mqa.weight"))
     # llama.cpp's value width without the key: dim / heads (MiniCPM 3's
     # latent attention); other files have kept the key's.
     vd := if v := g.meta.get("{arch}.attention.value_length") then v.i else (if mla then dim / heads else hd)
@@ -1957,9 +1978,18 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     for ii in 0..n_layers + n_mtp
         i := if ii < n_layers then ii else n_layers - 1
         p := if ii < n_layers then "blk.{i % n_phys}" else "blk.{ii}"
+        if snloop and ii < n_layers and snloop_src(g, arch, ii) < ii
+            # A layer's later run (snloop.ail); Inkling 2's loop has the same
+            # settings, but its layers are the file's (inkling.ail).
+            layers.push(layers[snloop_src(g, arch, ii)])
+            continue
         if arch == "nemochonk"
             # Its layers' streams, recurrences and experts are nemo.ail's.
             layers.push(gnemo_layer(d, g, arch, i, dim, embed0)?)
+            continue
+        if arch == "olala"
+            # Its mixers are olala.ail's.
+            layers.push(gola_layer(d, g, arch, i, dim, embed0)?)
             continue
         if sl := gssm_layer(d, g, arch, p, i, dim, ffn, embed0, heads * hd, n_kv * hd)?
             layers.push(sl)
@@ -1971,6 +2001,9 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         mut lconv := none
         mut lgdn := none
         mut lo := embed0
+        own_att := arch == "deepseek4"
+            or arch == "deepseek41"
+            or (arch == "ernie5_5" and g.tensors.contains("{p}.attn_output_a.weight"))
         if g.tensors.contains("{p}.ssm_ba.weight")
             or g.tensors.contains("{p}.ssm_beta_alpha.weight")
             or g.tensors.contains("{p}.ssm_alpha.weight")
@@ -2004,7 +2037,7 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             lgdn = gd
         elif g.tensors.contains("{p}.ssm_f_a.weight")
             # Kimi Linear's delta attention (gdn.ail `Kda`): its own q, k and v.
-            gd := gkda(d, g, arch, p, heads)?
+            gd := gkda(d, g, arch, p, hl[i])?
             qkv := gqkv(d, g, p, gd.nk * gd.hk, gd.nk * gd.hk)?
             lq = qkv.0
             lk = qkv.1
@@ -2022,10 +2055,15 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             lv = lq
             lconv = gshortconv(d, g, arch, p, dim)?
             lo = glin(d, g, "{p}.shortconv.out_proj")?
-        elif arch == "deepseek4" or arch == "deepseek41"
+        elif own_att
             # DeepSeek V4's and V4.1's attention is their own (ds4.ail,
-            # ds41.ail).
+            # ds41.ail), as ERNIE 5.5's compressed layers' (ernie5.ail).
             lo = embed0
+        elif mallard
+            # Its keys and values are its own (`Mal`).
+            lq = glin(d, g, "{p}.attn_q")?
+            lk = lq
+            lv = lq
         elif mla
             # A layer that does not rotate (`rope_pattern`) keeps zeros in
             # place of the rotated features.
@@ -2121,7 +2159,7 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
                 q: lq,
                 k: lk,
                 v: lv,
-                o: if lconv != none or lgdn != none or arch == "deepseek4" or arch == "deepseek41" then lo else attn_out(d, g, p, arch)?,
+                o: if lconv != none or lgdn != none or own_att then lo else attn_out(d, g, p, arch)?,
                 gate: lg,
                 up: lu,
                 down: ld,
@@ -2253,7 +2291,8 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     # OLMo 3's window layers rotate with plain RoPE, without YaRN's
     # frequencies or magnitude (llama.cpp's olmo2 `get_rope_params`).
     mut swa_plain := arch == "quark"
-    if stype == "yarn" and factor != 0.0 and factor != 1.0
+    # ERNIE 5.5's YaRN is its compressed layers' alone (ernie5.ail).
+    if stype == "yarn" and factor != 0.0 and factor != 1.0 and arch != "ernie5_5"
         yr := yarn_of(g, arch, n_rot, theta, factor)
         if arch == "olmo2" and swa > 0
             inv_swa = inv
@@ -2322,8 +2361,8 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     if att_scale == 0.0 and arch == "bailingmoe"
         # Ling scales by the rotated features, not the head (llama.cpp).
         att_scale = 1.0 / n_rot.to_float().sqrt()
-    if att_scale == 0.0 and arch == "jais"
-        # Jais scales by 1 / hd, not its root (llama.cpp's graph).
+    if att_scale == 0.0 and (arch == "jais" or arch == "olala")
+        # Jais (llama.cpp's graph) and Olala scale by 1 / hd, not its root.
         att_scale = 1.0 / hd.to_float()
     # Gemma 2's caps default to llama.cpp's 50 and 30; Gemma 3 has none.
     att_cap := meta_float(
@@ -2338,6 +2377,11 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             cap3 := gguf_floats(d, v)?
             if cap3.len() == 3 and cap3[0] != 0.0 and cap3[2] != 0.0
                 sig_cap = cap3
+    mut mmax := List[float]()
+    if v := g.meta.get("{arch}.logit_multimax")
+        mmax = gguf_floats(d, v)?
+        if mmax.len() != 8
+            return Fail(msg: "{arch}.logit_multimax: {mmax.len()} numbers, expected 8")
     fin_cap := meta_float(
         g,
         "{arch}.final_logit_softcapping",
@@ -2404,8 +2448,9 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         att_softcap: att_cap,
         final_softcap: fin_cap,
         sig_cap: sig_cap,
+        multimax: mmax,
         kv_slots: if arch == "hrm_text" then slots else 0,
-        no_out_norm: arch == "hrm_text" or arch == "qwen4exp",
+        no_out_norm: arch == "hrm_text" or arch == "qwen4exp" or arch == "olala",
         swa: swa,
         n_rot: n_rot,
         rope_mscale: mscale,
@@ -2467,7 +2512,7 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         embed: embed,
         head: head,
         # Limite's final norm has no weight: ones.
-        norm: if ln then gvec_opt(d, g, "output_norm.weight")? else (if arch == "limite" or arch == "qwen4exp" or NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec(d, g, "{out_norm_name(arch)}.weight")?),
+        norm: if ln then gvec_opt(d, g, "output_norm.weight")? else (if arch == "limite" or arch == "qwen4exp" or arch == "olala" or NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec(d, g, "{out_norm_name(arch)}.weight")?),
         norm_b: norm_bias(d, g, "output_norm.bias", arch)?,
         pos: pos,
         embd_norm: if out_norm_name(arch) == "output_norm" then gvec_opt(
@@ -2486,6 +2531,7 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         kv_f16: false,
         act8: false,
         costs: ref new_pass_costs(),
+        kept: ref Kept(bytes: 0),
         taps: ref no_taps(),
         tight: ref tight_new(g, cfg.n_layers, mapped),
         scr: new_scratch(),
@@ -2513,6 +2559,8 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         model.lim = gload_lim(d, g, n_layers)?
     if arch == "nemochonk"
         model.nemo = gload_nemo(d, g, arch, model.layers)?
+    if arch == "olala"
+        model.olala = gload_olala(d, g, cfg)?
     if arch == "quark"
         model.quark = gload_quark(d, g, model.layers, dim)?
     if arch == "hrm_text"
@@ -2530,12 +2578,23 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         model.mm3 = gload_mm3(d, g, arch, n_layers, lead)?
     if arch == "deepseek4"
         model.ds4 = gload_ds4(d, g, arch, n_layers, hd, n_rot)?
+    if arch == "ernie5_5"
+        model.ern = gload_ern(d, g, arch, n_layers, heads, n_rot)?
     if arch == "deepseek41"
         model.ds41 = gload_ds41(d, g, arch, n_layers, hd, n_rot)?
     if arch == "graniteswitch"
         model.gsw = gload_gsw(d, g, arch, n_layers)?
     if arch == "qwen4exp"
         model.q4x = gload_q4x(d, g, arch, n_layers, dim, n_rot)?
+    if snloop
+        model.snl = gload_snloop(d, g, arch, n_layers, dim)?
+        model.cfg.arch = SNLOOP
+    if quokka
+        model.relay = gload_relay(d, g, arch, n_layers, dim)?
+        model.cfg.arch = QUOKKA
+    if mallard
+        model.mal = gload_mallard(d, model.bf, g, arch, n_layers, model.cfg)?
+        model.cfg.arch = MALLARD
     if arch == "muse-glimmer"
         model.glim = Glimmer(post_eps: 1e-8)
     if arch == "k2-horizon" and k2h_file(g)
@@ -2546,8 +2605,8 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         model.ink = gload_ink(d, g, arch, n_layers)?
     if arch == "kimi-k3" or arch == "kimi-k31"
         model.k3 = gload_k3(d, g, arch, n_layers)?
-    if ["glm5-next", "hy_v4", "hy_v4_flash", "xing4_0", "raon1"].contains(arch)
-        model.g5 = gload_g5(d, g, arch, n_layers)?
+    if ["glm5-next", "hy_v4", "hy_v4_flash", "xing4_0", "raon1", "raon1nano"].contains(arch)
+        model.g5 = gload_g5(d, g, arch, n_layers, dim)?
     # Hy4-Flash picks with its own indexer (hy4f.ail); attention reads the
     # pick through `dsa_att`.
     if g5 := model.g5
