@@ -1762,7 +1762,7 @@ standardized, median-filtered, averaged, then dynamic time warping, as the refer
 
 The input is a RIFF/WAVE file: 16-bit, 24-bit or 32-bit PCM or 32-bit float, channels
 averaged; at 16 kHz the samples are the reference's exactly (16-bit), other rates are
-resampled by a windowed-sinc filter (not ffmpeg's, so the numbers differ slightly).
+resampled with ffmpeg's default filter (the samples are within one 16-bit step of `ffmpeg -ar 16000`).
 Every product is computed in single precision (`scores32_f16` over the half-precision
 weights); the encoder's attention reads its keys and values in half precision, in one fused
 pass a head (scores, online softmax and weighted values in single precision, `attend_f16`),
