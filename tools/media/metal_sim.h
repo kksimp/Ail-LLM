@@ -42,6 +42,7 @@ template <class T> struct alignas(4 * sizeof(T)) V4 {
     T v[4];
     V4() {}
     explicit V4(T a) { for (T &e : v) e = a; }
+    V4(T a, T b, T c, T d) : v{a, b, c, d} {}
     template <class U> explicit V4(const V4<U> &o) { for (int i = 0; i < 4; i++) v[i] = T(o.v[i]); }
     T &operator[](int i) { return v[i]; }
 };

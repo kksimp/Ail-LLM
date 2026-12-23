@@ -3111,8 +3111,9 @@ matrices on 16 bytes Metal reads the file's own pages; where not, they are copie
 
 | variable | what it does |
 |---|---|
-| `AIL_FLUX_GEMM` | the 4-bit product: a shape of std.gpu's `GemmX` (`64 64 32 hmma nopf`), or `u4f` for the older one |
-| `AIL_WINO_MUL` | the convolutions' product here and in `esrgan --gpu`: `plain`, or a SIMD-group tile such as `64 32 16` (`src/media/wino_simd.ail`) |
+| `AIL_FLUX_GEMM` | the 4-bit product: a shape of std.gpu's `GemmX` (`64 64 32 hmma nopf`), or `u4f` for the older one; on tensor cores `32` for tiles of 32 tokens, not 64 |
+| `AIL_FLUX_ATT=half` | on tensor cores, the attention's queries and weights rounded to half precision: faster, less exact |
+| `AIL_WINO_MUL` | the convolutions' product here and in `esrgan --gpu`: `plain`, or a SIMD-group tile such as `64 32 16` (`src/media/wino_simd.ail`); an NVIDIA card takes tensor cores unless it is `plain` |
 | `AIL_FLUX_GPU_PLAIN=1` | plain kernels for the products and the attention, as on a device without 32-lane SIMD groups; slow, for checking |
 | `AIL_FLUX_PROF=1` | the VAE's memory |
 
@@ -3196,6 +3197,7 @@ src/llm/st.ail         safetensors header
 src/media/esrgan.ail   `ail-llm esrgan`: Real-ESRGAN x4 from ncnn's model files, in tiles
 src/media/esrgan_gpu.ail  the same network on the GPU (`--gpu`)
 src/media/wino_simd.ail  its product on Metal's SIMD-group matrices, also the image decoder's (`AIL_WINO_MUL`)
+src/media/flux_coop.ail  the same product and `flux --gpu`'s attention on NVIDIA's tensor cores
 src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder with cross-attention
 src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
 src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words

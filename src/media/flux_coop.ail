@@ -1,0 +1,260 @@
+# The kernels of `flux --gpu` and `esrgan --gpu` for a card with tensor cores (16 x 16 cooperative matrices: NVIDIA's, with
+# CUDA or Vulkan): the attention over heads of 128 numbers, and the product of Winograd's transformed maps. Both are made of
+# threadgroups of 128 threads, 4 SIMD groups of 32. The 4-bit products there are std.gpu's `gemm_c16` (flux_gk.ail).
+# `tools/media/coop_gpu_sim.sh` runs these kernels as C++ against double-precision references.
+use std.gpu
+
+## Compiles the attention. `split`: the queries and the exponentials are multiplied as two halves each, their first 11 bits
+## and the rest, so that they keep nearly all of f32's digits; else each is rounded to a half, as the keys and values are.
+pub fn flux_coop_attn_open(dev gpu.Device, split bool) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(flux_coop_attn_msl(split), "flux_coop_attn")
+
+pub fn flux_coop_attn_msl(split bool) str
+    "#define FC_SPLIT {if split then 1 else 0}\n{FLUX_COOP_ATTN_MSL}"
+
+## The attention of `nq` queries `q` (f32, `nkv * rep` heads of 128 a token) over `k`, `v` (halves, `nkv` heads a token), as
+## `FluxGk.attend` says; `scb` the bits of the scores' scale, `offs` the buffers' byte offsets.
+pub fn flux_coop_attn_job(p gpu.Pipeline, bufs List[gpu.Buffer], nkv int, rep int, nq int, pos int, span int, scb int, offs List[int]) gpu.Job
+    gpu.Job(
+        p: p,
+        bufs: bufs,
+        consts: [nkv, rep, nq, pos, span, scb],
+        n: nkv * rep * ((nq + 15) / 16) * 128,
+        tg: 128,
+        offs: offs,
+    )
+
+## Compiles the Winograd product with tiles of 64 blocks by `bn` outputs, 32 or 64: `eg_mul`'s buffers and constants, halves
+## in, and the sums in f32.
+pub fn wn_coop_open(dev gpu.Device, bn int) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(wn_coop_msl(bn), "wn_coop")
+
+pub fn wn_coop_msl(bn int) str
+    "#define WC_BN {bn}\n{WN_COOP_MSL}"
+
+FLUX_COOP_ATTN_MSL := """
+    #define FC_PUT4(arr, i, q) \\
+        arr[(i)] = q[0]; \\
+        arr[(i) + 1] = q[1]; \\
+        arr[(i) + 2] = q[2]; \\
+        arr[(i) + 3] = q[3];
+    // four numbers into the first tile, and with FC_SPLIT their first 11 bits there and the rest into the second (by bits: a
+    // compiler may take a half of a single and back for the single)
+    #if FC_SPLIT
+    #define FC_CUT(i, val) \\
+        \{ \\
+            float4 top11 = as_type<float4>(as_type<uint4>(val) & uint4(0xFFFFE000u)); \\
+            half4 h0 = half4(top11); \\
+            half4 h1 = half4(val - top11); \\
+            FC_PUT4(hi, i, h0) \\
+            FC_PUT4(lo, i, h1) \\
+        }
+    #else
+    #define FC_CUT(i, val) \\
+        \{ \\
+            half4 h0 = half4(val); \\
+            FC_PUT4(hi, i, h0) \\
+        }
+    #endif
+    // 64 rows of the keys or the values from position `p0`, zeros past the last one any query sees
+    #define FC_ROWS(src, p0) \\
+        for (int j = 0; j < 4; j++) \{ \\
+            for (int i = 0; i < 4; i++) \{ \\
+                half4 r = half4(half(0.0f)); \\
+                if ((p0) + lr + 16 * j < top) r = *(device const half4 *)((src) + (long((p0) + lr + 16 * j) * long(nkv * 128) + long(kg * 128 + 16 * e + 4 * i))); \\
+                FC_PUT4(kv, (lr + 16 * j) * 128 + 16 * e + 4 * i, r) \\
+            } \\
+        }
+
+    // A threadgroup makes 16 queries of one head, 64 positions at a time: the scores, their exponentials against the largest
+    // score so far, and the exponentials times the values; a query's sums so far are scaled when its largest score grows. Query
+    // `t` of the batch sees the positions 0 .. min(pos + t + 1, span). Thread `tid` has query `tid / 8` and, `e = tid % 8`, its
+    // columns `16 e ..` and of a block the positions `8 e ..`; SIMD group `s` makes the scores of the positions `16 s ..` and the
+    // sums' columns `32 s ..`. Keys and values pass through the same tile.
+    kernel void flux_coop_attn(device const float *q [[buffer(0)]], device const half *k [[buffer(1)]], device const half *v [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &nkv [[buffer(4)]], constant int &rep [[buffer(5)]], constant int &nq [[buffer(6)]],
+        constant int &pos [[buffer(7)]], constant int &span [[buffer(8)]], constant int &scb [[buffer(9)]],
+        uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup half kv[8192];
+        threadgroup half hi[2048];
+    #if FC_SPLIT
+        threadgroup half lo[2048];
+    #endif
+        threadgroup float ss[2048];
+        int nh = nkv * rep;
+        int nqt = (nq + 15) / 16;
+        int h = int(tg) / nqt;
+        int kg = h / rep;
+        int t0 = int(tg) % nqt * 16;
+        int lr = int(tid / 8u);
+        int e = int(tid % 8u);
+        int t = t0 + lr;
+        int cell = int(tid) * 8;
+        int wide = int(tid) * 16;
+        int sn = int(sg) * 16;
+        float sc = as_type<float>(scb);
+        int top = min(span, pos + min(t0 + 16, nq));
+        int seen = t < nq ? min(span, pos + t + 1) : 0;
+        long at = long(t) * long(nh * 128) + long(h * 128 + 16 * e);
+        for (int i = 0; i < 4; i++) \{
+            float4 a = float4(0.0f);
+            if (t < nq) a = *(device const float4 *)(q + (at + long(4 * i))) * sc;
+            FC_CUT(wide + 4 * i, a)
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        coop_half16x16_a qh[8];
+        for (int c = 0; c < 8; c++) coop_load(qh[c], hi + 16 * c, 128, 0);
+    #if FC_SPLIT
+        coop_half16x16_a ql[8];
+        for (int c = 0; c < 8; c++) coop_load(ql[c], lo + 16 * c, 128, 0);
+    #endif
+        float m = -1e30f;
+        float l = 0.0f;
+        float4 o[4];
+        for (int i = 0; i < 4; i++) o[i] = float4(0.0f);
+        FC_ROWS(k, 0)
+        for (int p0 = 0; p0 < top; p0 += 64) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            coop_float16x16_acc s = coop_float16x16_acc(0.0f);
+            for (int c = 0; c < 8; c++) \{
+                coop_half16x16_b b;
+                coop_load(b, kv + sn * 128 + 16 * c, 128, 1);
+                coop_multiply_accumulate(s, qh[c], b, s);
+    #if FC_SPLIT
+                coop_multiply_accumulate(s, ql[c], b, s);
+    #endif
+            }
+            coop_store(s, ss + sn, 64, 0);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float x[8];
+            float big = -1e30f;
+            for (int i = 0; i < 8; i++) \{
+                x[i] = p0 + 8 * e + i < seen ? ss[cell + i] : -1e30f;
+                big = max(big, x[i]);
+            }
+            big = max(big, simd_shuffle_xor(big, 1u));
+            big = max(big, simd_shuffle_xor(big, 2u));
+            big = max(max(big, simd_shuffle_xor(big, 4u)), m);
+            float f = exp(m - big);
+            m = big;
+            l = l * f;
+            for (int i = 0; i < 8; i++) \{
+                x[i] = exp(x[i] - big);
+                l += x[i];
+            }
+            float4 xa = float4(x[0], x[1], x[2], x[3]);
+            float4 xb = float4(x[4], x[5], x[6], x[7]);
+            FC_CUT(cell, xa)
+            FC_CUT(cell + 4, xb)
+            FC_ROWS(v, p0)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            coop_float16x16_acc u[2];
+            for (int j = 0; j < 2; j++) u[j] = coop_float16x16_acc(0.0f);
+            for (int c = 0; c < 4; c++) \{
+                coop_half16x16_a a;
+                coop_load(a, hi + 16 * c, 64, 0);
+    #if FC_SPLIT
+                coop_half16x16_a al;
+                coop_load(al, lo + 16 * c, 64, 0);
+    #endif
+                for (int j = 0; j < 2; j++) \{
+                    coop_half16x16_b b;
+                    coop_load(b, kv + 16 * c * 128 + 2 * sn + 16 * j, 128, 0);
+                    coop_multiply_accumulate(u[j], a, b, u[j]);
+    #if FC_SPLIT
+                    coop_multiply_accumulate(u[j], al, b, u[j]);
+    #endif
+                }
+            }
+            for (int j = 0; j < 2; j++) coop_store(u[j], ss + 2 * sn + 16 * j, 128, 0);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int i = 0; i < 4; i++) \{
+                int w = wide + 4 * i;
+                o[i] = o[i] * f + float4(ss[w], ss[w + 1], ss[w + 2], ss[w + 3]);
+            }
+            FC_ROWS(k, p0 + 64)
+        }
+        l += simd_shuffle_xor(l, 1u);
+        l += simd_shuffle_xor(l, 2u);
+        l += simd_shuffle_xor(l, 4u);
+        if (t < nq) \{
+            for (int i = 0; i < 4; i++) *(device float4 *)(out + (at + long(4 * i))) = o[i] / l;
+        }
+    }
+"""
+
+WN_COOP_MSL := """
+    // tiles of 64 blocks by WC_BN outputs, 32 channels a step; a SIMD group makes 16 WC_TM blocks by 32 outputs
+    #define WC_TM (WC_BN / 32)
+    #define WC_NW (WC_BN / 16)
+    #define WC_PUT4(arr, i, q) \\
+        arr[(i)] = q[0]; \\
+        arr[(i) + 1] = q[1]; \\
+        arr[(i) + 2] = q[2]; \\
+        arr[(i) + 3] = q[3];
+
+    kernel void wn_coop(device const half4 *v [[buffer(0)]], device const half4 *w [[buffer(1)]], device float4 *m [[buffer(2)]],
+        constant int &nb [[buffer(3)]], constant int &ic [[buffer(4)]], constant int &oq [[buffer(5)]], constant int &vs [[buffer(6)]],
+        uint gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup half xt[2048];
+        threadgroup half wt[32 * WC_BN];
+        threadgroup float cs[64 * WC_BN];
+        int th = (4 * oq + WC_BN - 1) / WC_BN;
+        int tt = (nb + 63) / 64;
+        int g = int(gid);
+        int h0 = (g % th) * (WC_BN / 4);
+        int t0 = (g / th % tt) * 64;
+        int f = g / th / tt;
+        device const half4 *vf = v + long(f) * long(nb) * long(vs);
+        device const half4 *wf = w + long(f) * long(ic) * long(oq);
+        int st = int(sg) % (4 / WC_TM) * (16 * WC_TM);
+        int sn = int(sg) / (4 / WC_TM) * 32;
+        coop_float16x16_acc acc[WC_TM][2];
+        for (int i = 0; i < WC_TM; i++)
+            for (int j = 0; j < 2; j++) acc[i][j] = coop_float16x16_acc(0.0f);
+        for (int k0 = 0; k0 < ic; k0 += 32) \{
+            half4 u[4];
+            half4 y[WC_NW];
+            for (int q = 0; q < 4; q++) \{
+                int e = int(tid) + 128 * q;
+                int t = t0 + e / 8;
+                int k = k0 / 4 + e % 8;
+                u[q] = half4(half(0.0f));
+                if (t < nb && 4 * k < ic) u[q] = vf[long(t) * long(vs) + long(k)];
+            }
+            for (int q = 0; q < WC_NW; q++) \{
+                int e = int(tid) + 128 * q;
+                int k = k0 + e / (WC_BN / 4);
+                int h = h0 + e % (WC_BN / 4);
+                y[q] = half4(half(0.0f));
+                if (k < ic && h < oq) y[q] = wf[long(k) * long(oq) + long(h)];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int q = 0; q < 4; q++) \{
+                int e = int(tid) + 128 * q;
+                WC_PUT4(xt, 4 * e, u[q])
+            }
+            for (int q = 0; q < WC_NW; q++) \{
+                int e = int(tid) + 128 * q;
+                WC_PUT4(wt, 4 * e, y[q])
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int kk = 0; kk < 32; kk += 16) \{
+                coop_half16x16_a a[WC_TM];
+                coop_half16x16_b b[2];
+                for (int i = 0; i < WC_TM; i++) coop_load(a[i], xt + (st + 16 * i) * 32 + kk, 32, 0);
+                for (int j = 0; j < 2; j++) coop_load(b[j], wt + kk * WC_BN + sn + 16 * j, WC_BN, 0);
+                for (int i = 0; i < WC_TM; i++)
+                    for (int j = 0; j < 2; j++) coop_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+            }
+        }
+        for (int i = 0; i < WC_TM; i++)
+            for (int j = 0; j < 2; j++) coop_store(acc[i][j], cs + (st + 16 * i) * WC_BN + sn + 16 * j, WC_BN, 0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int e = int(tid); e < 16 * WC_BN; e += 128) \{
+            int t = t0 + e / (WC_BN / 4);
+            int h = h0 + e % (WC_BN / 4);
+            if (t < nb && h < oq) m[(long(f) * long(nb) + long(t)) * long(oq) + long(h)] = float4(cs[4 * e], cs[4 * e + 1], cs[4 * e + 2], cs[4 * e + 3]);
+        }
+    }
+"""

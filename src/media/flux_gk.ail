@@ -1,7 +1,8 @@
 # What the stages of `ail-llm flux --gpu` share: the device, the 4-bit matrices on it, the product of a run of a matrix's
 # rows by tokens, and the attention. On Metal the product is std.gpu's MLX-shaped one (`gemm_x`, half fragments; `AIL_FLUX_GEMM`
-# is another shape, or `u4f` for the older product) and the attention std.gpu's flash attention (`attn_flash_mx`). Where the
-# device has no 32-lane SIMD groups (a software Vulkan, say), or with AIL_FLUX_GPU_PLAIN=1, plain kernels of `FLUX_MSL` do
+# is another shape, or `u4f` for the older product) and the attention std.gpu's flash attention (`attn_flash_mx`). On a card with
+# tensor cores (NVIDIA's) they are std.gpu's `gemm_c16` (tiles of 64 tokens, `AIL_FLUX_GEMM=32` of 32) and flux_coop.ail's
+# attention (`AIL_FLUX_ATT=half` rounds more, for speed). Where the device has neither tensor cores nor 32-lane SIMD groups (a software Vulkan, say), or with AIL_FLUX_GPU_PLAIN=1, plain kernels of `FLUX_MSL` do
 # both instead: slow, for checking. AIL_FLUX_GPU_HALF=1 has them round weights and activations to half precision, as the
 # MLX-shaped product does.
 use std.env
@@ -20,6 +21,8 @@ pub struct FluxGk
     ## The products and the attention on SIMD groups, else the plain kernels.
     pub simd bool
     pub flash bool
+    ## Tensor cores: `gemm_c16` with tiles of `coop` tokens, and `flux_coop_attn`. 0: none.
+    pub coop int
     mx quant.GemmX
     ## `gemm_u4f` in place of the MLX-shaped product.
     old bool
@@ -48,7 +51,9 @@ pub fn flux_gk_open(span int) FluxGk ! Fail
         return Fail(msg: "flux --gpu: no GPU ({err.why})")
     if not dev.msl()
         return Fail(msg: "flux --gpu: {dev.name()} does not run std.gpu's MSL kernels")
-    simd := dev.msl_simd() and not dev.spirv() and (env.get("AIL_FLUX_GPU_PLAIN") else "") != "1"
+    plain := (env.get("AIL_FLUX_GPU_PLAIN") else "") == "1"
+    simd := dev.msl_simd() and not dev.spirv() and not plain
+    mut coop := if dev.coop_matrix() and not simd and not plain then 64 else 0
     half := if (env.get("AIL_FLUX_GPU_HALF") else "") == "1" then 1 else 0
     lib := dev.library("#define FG_HALF {half}\n{FLUX_MSL}") else err
         return Fail(msg: "flux --gpu: kernels: {err.why}")
@@ -60,7 +65,9 @@ pub fn flux_gk_open(span int) FluxGk ! Fail
             return Fail(msg: "flux --gpu: {e}: {err.why}")
     want := env.get("AIL_FLUX_GEMM") else FLUX_GEMM
     old := want == "u4f"
-    mut mx := quant.gemm_x_parse(if old then FLUX_GEMM else want)
+    if coop > 0 and want == "32"
+        coop = 32
+    mx := quant.gemm_x_parse(if old or coop > 0 then FLUX_GEMM else want)
     fm := quant.flash_mx_knob(span)
     if simd
         if old
@@ -75,13 +82,20 @@ pub fn flux_gk_open(span int) FluxGk ! Fail
                 return Fail(msg: "flux --gpu: gemm_x glu: {err.why}")
         ps["flash"] = quant.attn_flash_mx_pipeline(dev, FLUX_HD, fm) else err
             return Fail(msg: "flux --gpu: attn_flash_mx: {err.why}")
+    if coop > 0
+        ps["gemm"] = quant.gemm_c_pipeline(dev, 0, coop) else err
+            return Fail(msg: "flux --gpu: gemm_c16: {err.why}")
+        ps["attn"] = flux_coop_attn_open(dev, (env.get("AIL_FLUX_ATT") else "") != "half") else err
+            return Fail(msg: "flux --gpu: attention: {err.why}")
     zero := dev.buffer(256) else err
         return flux_gerr(err)
     zero.write_f32([0.0 for _ in 0..64])
-    FluxGk(dev: dev, dk: dk, ps: ps, simd: simd, flash: simd, mx: mx, old: old, fm: fm, zero: zero)
+    FluxGk(dev: dev, dk: dk, ps: ps, simd: simd, flash: simd, coop: coop, mx: mx, old: old, fm: fm, zero: zero)
 
 ## What the device runs the products and the attention with, for the reports.
 pub fn FluxGk.how(self) str
+    if self.coop > 0
+        return "{self.dev.name()}, tensor cores, tiles of {self.coop} tokens"
     if not self.simd
         return "{self.dev.name()}, plain kernels"
     p := if self.old then "gemm_u4f" else "gemm_x {self.mx.name()}"
@@ -176,6 +190,29 @@ pub fn FluxGk.prod_rows(
 ) gpu.Job
     g := a.cols / 64
     offs := [r0 * a.cols / 2, 2 * r0 * g, 2 * r0 * g, 4 * x.off, 4 * r0, 4 * out.off]
+    at := if a.has_bias then offs else [offs[0], offs[1], offs[2], offs[3], 0, offs[5]]
+    if self.coop > 0 and (ob == 0 or not a.has_bias)
+        return quant.gemm_f_job_threads(
+            self.ps["gemm"],
+            a.w,
+            a.sc,
+            a.bi,
+            x.b,
+            a.bias,
+            out.b,
+            rows,
+            a.cols,
+            nt,
+            64,
+            1,
+            a.has_bias,
+            self.coop,
+            64,
+            128,
+            os,
+            ob,
+            at,
+        )
     if not self.simd
         return gpu.Job(
             p: self.ps["flux_g_gemm"],
@@ -183,9 +220,8 @@ pub fn FluxGk.prod_rows(
             consts: [rows, g, os, ob, if a.has_bias then 1 else 0],
             n: nt * rows * 64,
             tg: 64,
-            offs: if a.has_bias then offs else [offs[0], offs[1], offs[2], offs[3], 0, offs[5]],
+            offs: at,
         )
-    at := if a.has_bias then offs else [offs[0], offs[1], offs[2], offs[3], 0, offs[5]]
     if self.old
         return quant.gemm_f_job_threads(
             self.ps["gemm"],
@@ -301,6 +337,8 @@ pub fn FluxGk.attend(
             tg: 32 * f.nsg,
             offs: [at, 0, 0, at, 0],
         )
+    if self.coop > 0
+        return flux_coop_attn_job(self.ps["attn"], [q, k, v, out], nkv, rep, nq, pos, span, sb, [at, 0, 0, at])
     gpu.Job(
         p: self.ps["flux_g_attn"],
         bufs: [q, k, v, out],
