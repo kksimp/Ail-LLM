@@ -491,6 +491,11 @@ described in `src/llm/mlx_ssm.ail`. mlx-lm limits the step of Granite's Mamba la
 where the configuration gives no limit; Hugging Face, llama.cpp and this program do not, so its text
 may differ.
 
+MiniMax M3's files (`minimax_m3_vl`, the text part) run as llama.cpp's `minimax-m3` does
+(`src/llm/mlx_mm3.ail`, `src/llm/mm3.ail`), its sparse attention among it. The vision tower and the
+projectors are not read. Join the published files' parts with `ail-llm join` first. Checked against
+mlx-lm 0.32.2 on tiny random models, and the published files' layouts; no published file has been run.
+
 Inkling 2's files (`inkling2`, `inkling2_loop`) run as llama.cpp's graphs of the same names do
 (`src/llm/mlx_inkling.ail`, `src/llm/inkling.ail`), from a directory of one file or several (no
 `ail-llm join` needed), in the three layouts they come in: mlx-vlm's, Hugging Face's names, and the
@@ -523,7 +528,9 @@ MLX's small floats (`quantization.mode` `mxfp4`, `mxfp8` or `nvfp4`) run in ever
 loads, where the widened files above go and kept in the same way, every value the same: MXFP4 as
 GGUF's MXFP4 (1.0 times the file), NVFP4 as Q6_K (1.46 times) and MXFP8 as BF16 (1.94 times). Q6_K
 takes rows of whole blocks of 256; an NVFP4 matrix whose rows are not (Nemotron's 2,688) becomes BF16
-too, 3.5 times the file. Experts have to be stacked, as mlx-lm writes them.
+too, 3.5 times the file. Experts have to be stacked, as mlx-lm writes them. A file may also hold
+matrices of the usual kind, of 2 to 6 or 8 bits, widened as above; beside Q6_K their bf16 scales and
+biases become F16, and those below 2^-17 are rounded to a multiple of 2^-24.
 
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
 router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
