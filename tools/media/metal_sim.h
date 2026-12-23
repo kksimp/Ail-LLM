@@ -1,5 +1,5 @@
 // The parts of Metal that ail-llm's SIMD-group kernels use, as C++, for the simulators that check them without a GPU
-// (demucs_gpu_sim.cpp, q35_gpu_sim.cpp): the threads of a threadgroup, the barriers and Apple's fragment layout are those
+// (demucs_gpu_sim.cpp, q35_gpu_sim.cpp, ace_dit_attn_sim.cpp): the threads of a threadgroup, the barriers and Apple's fragment layout are those
 // of AIL's tools/gpu/test_flashmx.cpp. Before it, `THREADS` may set the most threads a threadgroup has (128).
 #pragma once
 #include <algorithm>
@@ -39,11 +39,12 @@ struct alignas(16) uint4 {
     explicit uint4(uint a) : x(a), y(a), z(a), w(a) {}
 };
 template <class T> struct alignas(4 * sizeof(T)) V4 {
-    T v[4];
+    T x, y, z, w;
     V4() {}
-    explicit V4(T a) { for (T &e : v) e = a; }
-    template <class U> explicit V4(const V4<U> &o) { for (int i = 0; i < 4; i++) v[i] = T(o.v[i]); }
-    T &operator[](int i) { return v[i]; }
+    explicit V4(T a) : x(a), y(a), z(a), w(a) {}
+    V4(T a, T b, T c, T d) : x(a), y(b), z(c), w(d) {}
+    template <class U> explicit V4(const V4<U> &o) : x(T(o.x)), y(T(o.y)), z(T(o.z)), w(T(o.w)) {}
+    T &operator[](int i) { return (&x)[i]; }
 };
 typedef V4<float> float4;
 typedef V4<half> half4;
@@ -149,7 +150,7 @@ static bool dispatch(int groups) {
         static int group;
         group = g;
         tgbar = Bar{THREADS};
-        for (int s = 0; s < 4; s++) sgbar[s] = Bar{32};
+        for (int s = 0; s < THREADS / 32; s++) sgbar[s] = Bar{32};
         for (int tid = 0; tid < THREADS; tid++) {
             done[tid] = false;
             getcontext(&fib_ctx[tid]);
