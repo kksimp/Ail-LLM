@@ -1,0 +1,657 @@
+# Grammars that constrain an answer: GBNF, the notation of llama.cpp's
+# `grammar` member, read into rules over bytes and followed one byte at a time.
+# schema.ail writes such grammars from JSON schemas and from a model's form of
+# a tool call.
+#
+# A state is the set of places the text so far may have led to, each a stack of
+# the rules it is inside. States are numbered as they are met, and what a byte
+# does to a state is kept, so that following a text is a table lookup a byte: a
+# token is checked in well under a microsecond and a whole vocabulary in
+# milliseconds. The rules are over bytes, not characters, so a token that ends
+# inside a character needs no care.
+#
+# Decoding (`Stream.choose`) picks as it always does and asks for another token
+# only when the grammar doesn't allow the pick, so that a constrained answer
+# costs what a free one does.
+
+## Repeats a rule may ask for (`{m,n}`), as in llama.cpp.
+REP_MAX := 2000
+
+E_END := 0
+E_RULE := 1
+E_SET := 2
+
+UNSEEN := -2
+DEAD := -1
+
+## A grammar with the states met so far.
+pub struct Grammar
+    ## Of a rule, where its alternatives start among the elements.
+    alts List[List[int]]
+    ## The elements: an alternative's end, a rule, or one byte of a set.
+    kind List[int]
+    arg List[int]
+    sets List[List[bool]]
+    set_ix Map[str, int]
+    ## Bytes that every set has or lacks together are one class.
+    class_of List[int]
+    ## A byte of each class.
+    byte_of List[int]
+    ## Stacks as (place, the rest of the stack); 0 is the empty one.
+    node_at List[int]
+    node_up List[int]
+    node_ix Map[int, int]
+    states List[List[int]]
+    state_ix Map[str, int]
+    ## By state and class: the next state, `DEAD` or `UNSEEN`.
+    next List[int]
+
+struct Gbnf
+    src List[char]
+    at int
+    ids Map[str, int]
+    names List[str]
+    ## Of a rule, its alternatives' elements as (kind, argument); none yet for
+    ## a rule only named so far.
+    rules List[List[List[(int, int)]]]
+    known List[bool]
+    sets List[List[bool]]
+    set_ix Map[str, int]
+
+fn Gbnf.rule(mut self, name str) int
+    if i := self.ids.get(name)
+        return i
+    i := self.names.len()
+    self.ids[name] = i
+    self.names.push(name)
+    self.rules.push([])
+    self.known.push(false)
+    i
+
+fn Gbnf.fresh(mut self, alts List[List[(int, int)]]) int
+    i := self.names.len()
+    self.names.push("")
+    self.rules.push(alts)
+    self.known.push(true)
+    i
+
+fn Gbnf.set(mut self, lo int, hi int)(int, int)
+    key := "{lo}-{hi}"
+    if i := self.set_ix.get(key)
+        return (E_SET, i)
+    i := self.sets.len()
+    self.sets.push([b >= lo and b <= hi for b in 0..256])
+    self.set_ix[key] = i
+    (E_SET, i)
+
+fn Gbnf.peek(self) char
+    if self.at < self.src.len() then self.src[self.at] else '\0'
+
+fn Gbnf.space(mut self, lines bool)
+    while self.at < self.src.len()
+        c := self.src[self.at]
+        if c == '#'
+            while self.at < self.src.len() and self.src[self.at] != '\n'
+                self.at += 1
+        elif c == ' ' or c == '\t' or (lines and (c == '\n' or c == '\r'))
+            self.at += 1
+        else
+            return
+
+fn word_char(c char) bool
+    c.is_alnum() or c == '-' or c == '_'
+
+fn Gbnf.name(mut self) str ! Fail
+    from := self.at
+    while self.at < self.src.len() and word_char(self.src[self.at])
+        self.at += 1
+    if self.at == from
+        return self.wrong("expected a rule's name")
+    self.src[from..self.at].join("")
+
+fn Gbnf.wrong(self, why str) Fail
+    mut line := 1
+    for i in 0..self.at.min(self.src.len())
+        if self.src[i] == '\n'
+            line += 1
+    Fail(msg: "grammar: {why} in line {line}")
+
+## One character of a literal or a class, with its escapes.
+fn Gbnf.letter(mut self) int ! Fail
+    if self.at >= self.src.len()
+        return self.wrong("unexpected end")
+    c := self.src[self.at]
+    self.at += 1
+    if c != '\\'
+        return c.code()
+    if self.at >= self.src.len()
+        return self.wrong("unexpected end")
+    e := self.src[self.at]
+    self.at += 1
+    digits := if e == 'x'
+        2
+    elif e == 'u'
+        4
+    elif e == 'U'
+        8
+    else
+        0
+    if digits > 0
+        mut v := 0
+        for _ in 0..digits
+            d := hex_digit(self.peek())
+            if d < 0
+                return self.wrong("expected {digits} hexadecimal digits")
+            v = v * 16 + d
+            self.at += 1
+        return v
+    if e == 't'
+        return 9
+    if e == 'r'
+        return 13
+    if e == 'n'
+        return 10
+    if e == '\\' or e == '"' or e == '[' or e == ']'
+        return e.code()
+    self.wrong("unknown escape \\{e}")
+
+fn hex_digit(c char) int
+    n := c.code()
+    if n >= 48 and n <= 57
+        return n - 48
+    if n >= 97 and n <= 102
+        return n - 87
+    if n >= 65 and n <= 70
+        return n - 55
+    -1
+
+## `a | b | ...`, up to a `)` when `nested`.
+fn Gbnf.alternatives(mut self, nested bool) List[List[(int, int)]] ! Fail
+    mut out := List[List[(int, int)]]()
+    while true
+        out.push(self.sequence(nested)?)
+        self.space(nested)
+        if self.peek() != '|'
+            return out
+        self.at += 1
+        self.space(true)
+
+fn Gbnf.sequence(mut self, nested bool) List[(int, int)] ! Fail
+    mut out := List[(int, int)]()
+    # Where the last symbol starts, which a repeat after it takes.
+    mut last := 0
+    while self.at < self.src.len()
+        c := self.src[self.at]
+        if c == '"'
+            self.at += 1
+            last = out.len()
+            while self.peek() != '"'
+                n := self.letter()?
+                for b in utf8_of(n)
+                    out.push(self.set(b, b))
+            self.at += 1
+        elif c == '['
+            self.at += 1
+            last = out.len()
+            out.push(self.class()?)
+        elif c == '.'
+            self.at += 1
+            last = out.len()
+            out.push(self.chars_of([(0, 0x10FFFF)]))
+        elif c == '('
+            self.at += 1
+            self.space(true)
+            alts := self.alternatives(true)?
+            self.space(true)
+            if self.peek() != ')'
+                return self.wrong("expected )")
+            self.at += 1
+            last = out.len()
+            out.push((E_RULE, self.fresh(alts)))
+        elif c == '*' or c == '+' or c == '?' or c == '\{'
+            self.at += 1
+            mut lo := 0
+            mut hi := -1
+            if c == '+'
+                lo = 1
+            elif c == '?'
+                hi = 1
+            elif c == '\{'
+                n, m := self.counts()?
+                lo = n
+                hi = m
+            if last == out.len()
+                return self.wrong("nothing to repeat before {c}")
+            if lo > REP_MAX or hi > REP_MAX or (hi >= 0 and hi < lo)
+                return self.wrong("a repeat of more than {REP_MAX}, or of less than none,")
+            unit := if out.len() - last == 1 then out[last] else (E_RULE, self.fresh([out[last..]]))
+            out = out[..last]
+            for _ in 0..lo
+                out.push(unit)
+            if hi < 0
+                r := self.fresh([])
+                self.rules[r] = [[unit, (E_RULE, r)], []]
+                out.push((E_RULE, r))
+            else
+                # At most so many: each may be the last.
+                mut r := -1
+                for _ in lo..hi
+                    r = self.fresh([if r < 0 then [unit] else [unit, (E_RULE, r)], []])
+                if r >= 0
+                    out.push((E_RULE, r))
+            last = out.len()
+        elif word_char(c)
+            # A name with `::=` after it is the next rule.
+            from := self.at
+            name := self.name()?
+            self.space(nested)
+            if self.src[self.at..(self.at + 3).min(self.src.len())].join("") == "::="
+                self.at = from
+                return out
+            last = out.len()
+            out.push((E_RULE, self.rule(name)))
+        else
+            return out
+        self.space(nested)
+    out
+
+## The counts of `{m}`, `{m,}` and `{m,n}`, -1 for no most.
+fn Gbnf.counts(mut self)(int, int) ! Fail
+    self.space(true)
+    lo := self.digits()?
+    self.space(true)
+    mut hi := lo
+    if self.peek() == ','
+        self.at += 1
+        self.space(true)
+        hi = if self.peek() == '}' then -1 else self.digits()?
+        self.space(true)
+    if self.peek() != '}'
+        return self.wrong("expected }")
+    self.at += 1
+    (lo, hi)
+
+fn Gbnf.digits(mut self) int ! Fail
+    from := self.at
+    mut n := 0
+    while self.peek() >= '0' and self.peek() <= '9'
+        n = (n * 10 + self.peek().code() - 48).min(1000000000)
+        self.at += 1
+    if self.at == from
+        return self.wrong("expected a number")
+    n
+
+fn Gbnf.class(mut self)(int, int) ! Fail
+    not_in := self.peek() == '^'
+    if not_in
+        self.at += 1
+    mut rs := List[(int, int)]()
+    while self.peek() != ']'
+        lo := self.letter()?
+        mut hi := lo
+        if self.peek() == '-' and self.at + 1 < self.src.len() and self.src[self.at + 1] != ']'
+            self.at += 1
+            hi = self.letter()?
+        if hi < lo
+            return self.wrong("a range that ends before it starts")
+        rs.push((lo, hi))
+    self.at += 1
+    self.chars_of(if not_in then outside(rs) else rs)
+
+## The ranges of characters in none of `rs`.
+fn outside(rs List[(int, int)]) List[(int, int)]
+    mut out := List[(int, int)]()
+    mut from := 0
+    for r in rs.sorted()
+        if r.0 > from
+            out.push((from, r.0 - 1))
+        from = from.max(r.1 + 1)
+    if from <= 0x10FFFF
+        out.push((from, 0x10FFFF))
+    out
+
+fn utf8_of(c int) List[int]
+    if c < 0x80
+        return [c]
+    if c < 0x800
+        return [0xC0 + c / 64, 0x80 + c % 64]
+    if c < 0x10000
+        return [0xE0 + c / 4096, 0x80 + c / 64 % 64, 0x80 + c % 64]
+    [0xF0 + c / 262144, 0x80 + c / 4096 % 64, 0x80 + c / 64 % 64, 0x80 + c % 64]
+
+## One character of the ranges `rs`: a set of bytes when they are all below
+## 128, else a rule with the byte sequences of UTF-8.
+fn Gbnf.chars_of(mut self, rs List[(int, int)])(int, int)
+    mut low := [false for _ in 0..256]
+    mut some := false
+    mut alts := List[List[(int, int)]]()
+    for r in rs
+        for b in r.0..(r.1 + 1).min(128)
+            low[b] = true
+            some = true
+        for w in [(0x80, 0x7FF), (0x800, 0xFFFF), (0x10000, 0x10FFFF)]
+            lo := r.0.max(w.0)
+            hi := r.1.min(w.1)
+            if lo <= hi
+                self.spans(utf8_of(lo), utf8_of(hi), [], mut alts)
+    key := low.enumerate().filter(|p| p.1).map(|p| p.0).join(",")
+    mut set := -1
+    if some or alts.is_empty()
+        set = if i := self.set_ix.get(key) then i else self.sets.len()
+        if set == self.sets.len()
+            self.sets.push(low)
+            self.set_ix[key] = set
+        if alts.is_empty()
+            return (E_SET, set)
+        alts.push([(E_SET, set)])
+    (E_RULE, self.fresh(alts))
+
+## The sequences from `a` to `b`, of one length, as runs of byte ranges.
+fn Gbnf.spans(
+    mut self,
+    a List[int],
+    b List[int],
+    head List[(int, int)],
+    mut out List[List[(int, int)]],
+)
+    if a.is_empty()
+        out.push(head)
+        return
+    if a[0] == b[0]
+        mut h := head
+        h.push(self.set(a[0], a[0]))
+        self.spans(a[1..], b[1..], h, mut out)
+        return
+    n := a.len() - 1
+    least := [0x80 for _ in 0..n]
+    most := [0xBF for _ in 0..n]
+    mut lo := a[0]
+    mut hi := b[0]
+    if a[1..] != least
+        mut h := head
+        h.push(self.set(lo, lo))
+        self.spans(a[1..], most, h, mut out)
+        lo += 1
+    if b[1..] != most
+        mut h := head
+        h.push(self.set(hi, hi))
+        self.spans(least, b[1..], h, mut out)
+        hi -= 1
+    if lo <= hi
+        mut h := head
+        h.push(self.set(lo, hi))
+        for _ in 0..n
+            h.push(self.set(0x80, 0xBF))
+        out.push(h)
+
+## The grammar written in `text`, which starts at its rule `root`.
+pub fn read_grammar(text str) Grammar ! Fail
+    mut p := Gbnf(
+        src: text.chars(),
+        at: 0,
+        ids: Map[str, int](),
+        names: [],
+        rules: [],
+        known: [],
+        sets: [],
+        set_ix: Map[str, int](),
+    )
+    p.space(true)
+    while p.at < p.src.len()
+        name := p.name()?
+        p.space(false)
+        if p.src[p.at..(p.at + 3).min(p.src.len())].join("") != "::="
+            return p.wrong("expected ::= after {name}")
+        p.at += 3
+        p.space(true)
+        id := p.rule(name)
+        alts := p.alternatives(false)?
+        if p.at < p.src.len() and p.peek() != '\n' and p.peek() != '\r'
+            return p.wrong("unexpected {p.peek()}")
+        p.rules[id] = alts
+        p.known[id] = true
+        p.space(true)
+    root := p.ids.get("root") else return Fail(msg: "grammar: no rule root")
+    for i, k in p.known.enumerate()
+        if not k
+            return Fail(msg: "grammar: no rule {p.names[i]}")
+    if name := left_recursive(p.rules, p.names)
+        return Fail(msg: "grammar: rule {name} starts with itself")
+    mut g := Grammar(
+        alts: [],
+        kind: [],
+        arg: [],
+        sets: p.sets,
+        set_ix: Map[str, int](),
+        class_of: [0 for _ in 0..256],
+        byte_of: [0],
+        node_at: [-1],
+        node_up: [-1],
+        node_ix: Map[int, int](),
+        states: [],
+        state_ix: Map[str, int](),
+        next: [],
+    )
+    for alts in p.rules
+        mut at := List[int]()
+        for alt in alts
+            at.push(g.kind.len())
+            for e in alt
+                g.kind.push(e.0)
+                g.arg.push(e.1)
+            g.kind.push(E_END)
+            g.arg.push(0)
+        g.alts.push(at)
+    g.classes()
+    # State 0: nothing yet.
+    mut tops := Set[int]()
+    mut been := Set[int]()
+    for a in g.alts[root]
+        g.reach(a, 0, mut tops, mut been)
+    _ := g.state_of(tops)
+    g
+
+## A rule whose text may start with the rule itself and then go on, so that
+## its stack would grow without end; none for none.
+fn left_recursive(rules List[List[List[(int, int)]]], names List[str]) str?
+    n := rules.len()
+    mut empty := [false for _ in 0..n]
+    mut more := true
+    while more
+        more = false
+        for i in 0..n
+            if not empty[i] and rules[i].any(|alt| alt.all(|e| e.0 == E_RULE and empty[e.1]))
+                empty[i] = true
+                more = true
+    # The rules a rule may start with, and of those the ones it goes on after.
+    mut firsts := List[List[int]]()
+    mut held := List[(int, int)]()
+    for i in 0..n
+        mut fs := List[int]()
+        for alt in rules[i]
+            for k, e in alt.enumerate()
+                if e.0 == E_RULE
+                    fs.push(e.1)
+                    if k + 1 < alt.len()
+                        held.push((i, e.1))
+                if e.0 != E_RULE or not empty[e.1]
+                    break
+        firsts.push(fs)
+    for h in held
+        mut been := {h.1}
+        mut left := [h.1]
+        while not left.is_empty()
+            r := left.pop() else break
+            if r == h.0
+                return if names[r] != "" then names[r] else "root"
+            for t in firsts[r]
+                if not been.contains(t)
+                    been.add(t)
+                    left.push(t)
+    none
+
+## Splits the bytes into the classes the sets tell apart.
+fn Grammar.classes(mut self)
+    mut n := 1
+    for s in self.sets
+        mut to := [-1 for _ in 0..2 * n]
+        mut m := 0
+        for b in 0..256
+            k := 2 * self.class_of[b] + (if s[b] then 1 else 0)
+            if to[k] < 0
+                to[k] = m
+                m += 1
+            self.class_of[b] = to[k]
+        n = m
+    self.byte_of = [self.class_of.index_of(c) else 0 for c in 0..n]
+
+## Adds to `tops` the stacks that wait for a byte, from the element at `at`
+## with the stack `up` under it.
+fn Grammar.reach(mut self, at int, up int, mut tops Set[int], mut been Set[int])
+    key := at * 0x100000000 + up
+    if been.contains(key)
+        return
+    been.add(key)
+    k := self.kind[at]
+    if k == E_SET
+        tops.add(self.node(at, up))
+    elif k == E_END
+        if up == 0
+            tops.add(0)
+        else
+            self.reach(self.node_at[up], self.node_up[up], mut tops, mut been)
+    else
+        # The last thing of an alternative leaves nothing to come back to.
+        back := if self.kind[at + 1] == E_END then up else self.node(at + 1, up)
+        for a in self.alts[self.arg[at]]
+            self.reach(a, back, mut tops, mut been)
+
+fn Grammar.node(mut self, at int, up int) int
+    key := at * 0x100000000 + up
+    if i := self.node_ix.get(key)
+        return i
+    i := self.node_at.len()
+    self.node_at.push(at)
+    self.node_up.push(up)
+    self.node_ix[key] = i
+    i
+
+fn Grammar.state_of(mut self, tops Set[int]) int
+    if tops.is_empty()
+        return DEAD
+    xs := tops.to_list().sorted()
+    key := xs.join(",")
+    if i := self.state_ix.get(key)
+        return i
+    i := self.states.len()
+    self.states.push(xs)
+    self.state_ix[key] = i
+    for _ in self.byte_of
+        self.next.push(UNSEEN)
+    i
+
+## The state after byte `b` in state `s`, `DEAD` when it can't follow.
+pub fn Grammar.after(mut self, s int, b int) int
+    if s < 0
+        return DEAD
+    c := self.class_of[b]
+    slot := s * self.byte_of.len() + c
+    t := self.next[slot]
+    if t != UNSEEN
+        return t
+    mut tops := Set[int]()
+    mut been := Set[int]()
+    byte := self.byte_of[c]
+    for n in self.states[s]
+        if n > 0 and self.sets[self.arg[self.node_at[n]]][byte]
+            self.reach(self.node_at[n] + 1, self.node_up[n], mut tops, mut been)
+    to := self.state_of(tops)
+    self.next[slot] = to
+    to
+
+## Whether the text may end in state `s`.
+pub fn Grammar.may_end(self, s int) bool
+    s >= 0 and self.states[s][0] == 0
+
+## Whether nothing can follow in state `s`.
+pub fn Grammar.is_over(self, s int) bool
+    s < 0 or (self.states[s].len() == 1 and self.states[s][0] == 0)
+
+## The state after the whole of `text` from state `s`.
+pub fn Grammar.after_text(mut self, s int, text str) int
+    mut at := s
+    for b in text.to_bytes()
+        at = self.after(at, b.to_int())
+        if at < 0
+            return DEAD
+    at
+
+## The state after token `id` in state `s`, `DEAD` when it can't follow.
+fn Grammar.after_token(mut self, tk Tokenizer, s int, id int) int
+    mut at := s
+    if id < 0 or id >= tk.size
+        return DEAD
+    lo := tk.data.u32_le(tk.at_idx + 4 * id)
+    hi := tk.data.u32_le(tk.at_idx + 4 * id + 4)
+    if lo >= hi or tk.at_raw + hi > tk.data.len()
+        return DEAD
+    for i in tk.at_raw + lo..tk.at_raw + hi
+        at = self.after(at, tk.data[i].to_int())
+        if at < 0
+            return DEAD
+    at
+
+## Whether token `id` may follow in state `s`; one of `eos` ends the text.
+fn Grammar.takes(mut self, tk Tokenizer, s int, id int, eos List[int]) bool
+    if eos.contains(id) then self.may_end(s) else self.after_token(tk, s, id) >= 0
+
+fn takes(g str, text str) str ! Fail
+    mut x := read_grammar(g)?
+    s := x.after_text(0, text)
+    if s < 0 then "no" elif x.may_end(s) then "yes" else "more"
+
+@test fn literals_classes_and_repeats()
+    g := "root ::= \"a\" [b-d]+ x? # a comment\nx ::= (\"e\" | \"fg\")\{2,3} \"\\n\""
+    for c in [
+        ("a", "more"),
+        ("ab", "yes"),
+        ("abdcb", "yes"),
+        ("abe", "more"),
+        ("abefg\n", "yes"),
+        ("abefge\n", "yes"),
+        ("abefgee", "no"),
+        ("abe\n", "no"),
+        ("b", "no"),
+        ("abefg\nb", "no"),
+    ]
+        assert_eq(takes(g, c.0)?, c.1)
+    assert_eq(takes("root ::= [^\"\\\\é]* \"\\\"\"", "ü€😀\"")?, "yes")
+    assert_eq(takes("root ::= [^\"\\\\é]* \"\\\"\"", "é")?, "no")
+    assert_eq(takes("root ::= [α-ωЀ-Я]", "β")?, "yes")
+    assert_eq(takes("root ::= [α-ωЀ-Я]", "я")?, "no")
+    assert_eq(takes("root ::= .\{3}", "aé€")?, "yes")
+
+@test fn nested_rules_keep_their_stack()
+    g := "root ::= v\nv ::= \"[\" (v (\",\" v)*)? \"]\" | [0-9]+"
+    assert_eq(takes(g, "[[1,2],[],[[33]]]")?, "yes")
+    assert_eq(takes(g, "[[1,2],[],[[33]]")?, "more")
+    assert_eq(takes(g, "[1]]")?, "no")
+    assert_eq(takes(g, "[,")?, "no")
+
+@test fn wrong_grammars_are_refused()
+    for g in [
+        "a ::= \"x\"",
+        "root ::= y",
+        "root ::= root \"a\" | \"b\"",
+        "root ::= a? root",
+        "root ::= \"a",
+        "root ::= (\"a\"",
+        "root ::= *",
+        "root ::= \"a\"\{3,2}",
+        "root ::= [z-a]",
+        "root = \"a\"",
+    ]
+        _ := read_grammar(g) else err
+            assert(err.msg.starts_with("grammar: "))
+            continue
+        assert(false, "{g} was read")

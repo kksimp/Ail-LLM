@@ -2372,9 +2372,27 @@ template, by rendering a turn whose parts are known (`src/llm/calls.ail`), so a 
 code. A call of a tool the request doesn't have stays in `content`. With `"stream": true` thoughts
 and content come as `chat.completion.chunk` events while they are written, held back only where a
 marker may have begun, and each call whole at the end (`--gpu-token` sends all of it at the end).
-`tool_choice` may be `auto` or `none`: nothing makes the model call a tool. Send the message back
-in `messages` with the tool's result (`{"role": "tool", "tool_call_id", "content"}`) for the next
+`tool_choice` may be `auto`, `none`, `required` (the answer must call a tool), a function or
+`allowed_tools`; `"parallel_tool_calls": false` allows a forced answer one call only. Send the
+message back in `messages` with the tool's result (`{"role": "tool", "tool_call_id", "content"}`) for the next
 turn.
+
+An answer can be bound to a form, and then every token follows it (`src/llm/grammar.ail`):
+
+| Member | The output is |
+|---|---|
+| `"response_format": {"type": "json_object"}` | a JSON object |
+| `"response_format": {"type": "json_schema", "json_schema": {"schema": {..}}}` | JSON of that schema (`src/llm/schema.ail`): objects with their keys in the schema's order, arrays and tuples, `enum`, `const`, `anyOf`, `oneOf`, `allOf`, `$ref` in the same document, the lengths of strings and arrays, the bounds of integers, `pattern`, and the formats `date`, `time`, `date-time` and `uuid` |
+| `"json_schema": {..}` | the same, llama-server's name for it |
+| `"grammar": "root ::= .."` | what a GBNF grammar allows (llama.cpp's notation, without its rules on token ids) |
+| `"tool_choice": "required"` | a call of one of the `tools`, its arguments of the tool's schema, in the markers of the model's own chat template |
+
+In a chat the model may think first, and the form binds what comes after the thought; `grammar`
+binds the whole text. The model picks as always and picks again only when the form refuses the
+token, so a bound answer decodes about as fast as a free one, with drafts, sampling and shared
+passes. An answer cut off by `max_tokens` is not whole JSON. What a schema says beyond the list
+above (the bounds of a `number`, `multipleOf`, `uniqueItems`, a `pattern` with a look-ahead) is not
+enforced, as in llama.cpp.
 
 These routes answer as llama.cpp's server does (`tools/apicheck.py BIN LLAMA_SERVER MODEL.gguf`
 compares the two), all but the last at once, also while a prompt is being read:
@@ -3267,6 +3285,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `q35-serve-starts` | `serve --gpu-token q35` goes on from where two prompts part, and keeps the starts of several kinds |
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
+| `serve-grammar` | `serve`: `response_format`, `json_schema`, `grammar`, and `tool_choice` `required` or a function |
 | `serve-logprobs` | `serve`: `logprobs`, `top_logprobs`, `frequency_penalty`, `logit_bias`, `repeat_last_n` and `ignore_eos` |
 | `serve-tokenize` | `serve --http`: `/health`, `/v1/models`, `/tokenize`, `/detokenize` and `/apply-template` |
 | `chat-completions` | `serve --http`: `POST /v1/chat/completions`, with thoughts and tool calls taken out of the answer |
@@ -3295,6 +3314,7 @@ planner codes are sampled, so only their count, the prompt's ids and the first c
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/serve/serve_chat.ail /v1/chat/completions
+src/serve/serve_shape.ail response_format, grammar and tool_choice of a request
 src/serve/serve_api.ail /health, /v1/models, /tokenize, /detokenize and /apply-template
 src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
 src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
@@ -3360,6 +3380,9 @@ src/llm/sample.ail     the sampling chain and its seeded random generator
 src/llm/stop.ail       stop rules on the generated text
 src/llm/chat.ail       chat templates: messages, tools and calls as each template takes them
 src/llm/calls.ail      an answer taken apart: thoughts, content and tool calls, in the form learned from the chat template
+src/llm/grammar.ail    GBNF grammars followed a byte at a time, which bind an output (`GenOpts.grammar`)
+src/llm/schema.ail     JSON schemas and regular expressions as grammars
+src/llm/forced.ail     the grammar of a whole chat answer: a tool call, or JSON after a thought
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
