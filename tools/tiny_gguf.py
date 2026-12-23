@@ -215,6 +215,8 @@ def main():
         return qwen35_kin(arch, out, vocab_from, seed)
     if arch == "olala":
         return olala(out, vocab_from, seed)
+    if arch == "ernie5_5":
+        return ernie5(out, vocab_from, seed)
     if arch == "raon1nano":
         return rnano(out, vocab_from, seed)
     if arch == "nemochonk":
@@ -1072,6 +1074,119 @@ def olala(out, vocab_from, seed):
         t(f"{p}.ffn_down_exps.weight", ne, lat, fe)
         t(f"{p}.ffn_up_shexp.weight", 96, dim, sd=4.0)
         t(f"{p}.ffn_down_shexp.weight", dim, 96)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def ernie5(out, vocab_from, seed):
+    """ERNIE 5.5: 5 layers of 64 on 4 streams, 8 heads; layers 1 and 4 latent attention (nope 16, rope 8, value
+    24, latent 24) with an indexer that picks 5 (3 for an even seed), the others compressed attention (heads of
+    32, a window of 6, blocks of 8, 5 for an even seed); a dense layer, then 12 experts of 32 (3 used) in a
+    latent width of 40 behind two routers."""
+    rng = np.random.default_rng(seed)
+    src = gguf.GGUFReader(vocab_from)
+    vocab = len(src.fields["tokenizer.ggml.tokens"].data)
+    arch, dim, nh, hc, n = "ernie5_5", 64, 8, 4, 5
+    r = 8 if seed % 2 else 5
+    ratios = [r, 0, r, r, 0]
+    hd, qr, rank, nope, rope, vd, groups, orank = 32, 48, 24, 16, 8, 24, 4, 16
+    nih, ihd, ne, fe, lat = 4, 16, 12, 32, 40
+    w = gguf.GGUFWriter(out, arch)
+    for name, x in [("context_length", 4096), ("embedding_length", dim), ("block_count", n),
+                    ("feed_forward_length", 96), ("attention.head_count", nh), ("attention.head_count_kv", 1),
+                    ("rope.scaling.type", "yarn"), ("rope.scaling.factor", 16.0),
+                    ("rope.scaling.original_context_length", 256), ("rope.scaling.yarn_beta_fast", 32.0),
+                    ("rope.scaling.yarn_beta_slow", 1.0), ("rope.freq_base", 8000000.0),
+                    ("attention.layer_norm_rms_epsilon", 1e-6), ("expert_count", ne), ("expert_used_count", 3),
+                    ("expert_group_count", 1), ("expert_group_used_count", 1), ("expert_gating_func", 2),
+                    ("attention.key_length", rank + rope), ("attention.value_length", hd),
+                    ("attention.key_length_swa", hd), ("attention.value_length_swa", hd),
+                    ("rope.dimension_count", rope), ("attention.kv_lora_rank", rank),
+                    ("attention.key_length_mla", nope + rope), ("attention.value_length_mla", vd),
+                    ("attention.q_lora_rank", qr), ("attention.sliding_window", 6),
+                    ("attention.output_group_count", groups), ("attention.output_lora_rank", orank),
+                    ("attention.compress_rope_freq_base", 160000.0), ("attention.indexer.head_count", nih),
+                    ("attention.indexer.key_length", ihd), ("attention.indexer.top_k", 5 if seed % 2 else 3),
+                    ("hyper_connection.count", hc), ("hyper_connection.sinkhorn_iterations", 20),
+                    ("hyper_connection.epsilon", 1e-6), ("leading_dense_block_count", 1),
+                    ("expert_feed_forward_length", fe), ("expert_shared_count", 1), ("expert_weights_norm", True),
+                    ("expert_latent_length", lat), ("activation.situ_beta", 4.0),
+                    ("activation.situ_linear_beta", 25.0)]:
+        w.add_key_value(f"{arch}.{name}", x, kind(x))
+    w.add_array(f"{arch}.attention.compress_ratios", ratios)
+    # Ranges that random logits (about 4 wide) cross.
+    w.add_array(f"{arch}.logit_multimax", [-2.0, 3.0, -5.0, 6.0, 0.25, -0.125, -0.03125, 0.0625])
+    for name, f in src.fields.items():
+        if name.startswith("tokenizer."):
+            x = f.contents()
+            if f.types[0] == gguf.GGUFValueType.ARRAY:
+                w.add_key_value(name, x, gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
+            else:
+                w.add_key_value(name, x, f.types[0])
+
+    def t(name, *shape, sd=None, one=False):
+        a = 1.0 + 0.3 * rng.standard_normal(shape) if one else rng.standard_normal(shape) * (
+            sd if sd is not None else 1.0 / np.sqrt(shape[-1]))
+        w.add_tensor(name, a.astype(np.float32))
+
+    t("token_embd.weight", vocab, dim, sd=1.0)
+    t("output.weight", vocab, dim, sd=0.5)
+    t("output_norm.weight", dim, one=True)
+    t("output_hc_fn.weight", hc, hc * dim)
+    t("output_hc_base.weight", hc, sd=1.0)
+    t("output_hc_scale.weight", 1, one=True)
+    for i in range(n):
+        p = f"blk.{i}"
+        for s in ("attn", "ffn"):
+            t(f"{p}.{s}_norm.weight", dim, one=True)
+            t(f"{p}.hc_{s}_fn.weight", hc * (2 + hc), hc * dim)
+            t(f"{p}.hc_{s}_base.weight", hc * (2 + hc), sd=1.0)
+            t(f"{p}.hc_{s}_scale.weight", 3, one=True)
+        t(f"{p}.attn_q_a.weight", qr, dim)
+        t(f"{p}.attn_q_a_norm.weight", qr, one=True)
+        t(f"{p}.attn_sinks.weight", nh, sd=1.0)
+        w.add_tensor(f"{p}.attn_vha.weight", (np.eye(nh) + 0.2 * rng.standard_normal((nh, nh))).astype(np.float32))
+        if ratios[i]:
+            t(f"{p}.attn_q_b.weight", nh * hd, qr)
+            t(f"{p}.attn_kv.weight", hd, dim)
+            t(f"{p}.attn_kv_a_norm.weight", hd, sd=2.0)
+            t(f"{p}.attn_gate.weight", groups * orank, qr, sd=0.3)
+            t(f"{p}.attn_output_a.weight", groups * orank, nh * hd // groups)
+            t(f"{p}.attn_output_b.weight", dim, groups * orank)
+            t(f"{p}.attn_compressor_kv.weight", hd, dim)
+            t(f"{p}.attn_compressor_gate.weight", hd, dim)
+            t(f"{p}.attn_compressor_ape.weight", r, hd, sd=1.0)
+            t(f"{p}.attn_compressor_norm.weight", hd, sd=2.0)
+        else:
+            t(f"{p}.attn_q_b.weight", nh * (nope + rope), qr)
+            t(f"{p}.attn_kv_a_mqa.weight", rank + rope, dim)
+            t(f"{p}.attn_kv_a_norm.weight", rank, one=True)
+            t(f"{p}.attn_k_b.weight", nh, rank, nope)
+            t(f"{p}.attn_v_b.weight", nh, vd, rank)
+            t(f"{p}.attn_gate.weight", nh * vd, qr, sd=0.3)
+            t(f"{p}.attn_output.weight", dim, nh * vd)
+            t(f"{p}.indexer.attn_q_b.weight", nih * ihd, qr)
+            t(f"{p}.indexer.attn_k.weight", ihd, dim)
+            t(f"{p}.indexer.k_norm.weight", ihd, one=True)
+            t(f"{p}.indexer.k_norm.bias", ihd, sd=0.2)
+            t(f"{p}.indexer.proj.weight", nih, dim)
+        if i == 0:
+            t(f"{p}.ffn_gate.weight", 96, dim)
+            t(f"{p}.ffn_up.weight", 96, dim)
+            t(f"{p}.ffn_down.weight", dim, 96)
+            continue
+        t(f"{p}.ffn_gate_inp.weight", 2 * ne, dim)
+        t(f"{p}.exp_probs_b.bias", ne, sd=0.1)
+        t(f"{p}.exp_scale.weight", ne, one=True)
+        t(f"{p}.ffn_routed_down.weight", lat, dim)
+        t(f"{p}.ffn_routed_up.weight", dim, lat)
+        t(f"{p}.ffn_routed_norm.weight", lat, one=True)
+        for s, shape in (("gate", (fe, lat)), ("up", (fe, lat)), ("down", (lat, fe))):
+            t(f"{p}.ffn_{s}_exps.weight", ne, *shape)
+        for s, shape in (("gate", (fe, dim)), ("up", (fe, dim)), ("down", (dim, fe))):
+            t(f"{p}.ffn_{s}_shexp.weight", *shape)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
