@@ -630,7 +630,10 @@ class GModel(Model):
                     continue
                 bias = f"blk.{i}.{names[ours]}.bias"
                 L[ours + ".b"] = get(bias) if bias in t else 0.0
-            L["ln1"] = opt(f"blk.{i}.attn_norm.weight")
+            # Falcon 40B: attn_norm is the MLP's (ln_mlp), attn_norm_2 the attention's (ln_attn).
+            swapped = arch == "falcon" and f"blk.{i}.attn_norm_2.weight" in t
+            n1 = "attn_norm_2" if swapped else "attn_norm"
+            L["ln1"] = opt(f"blk.{i}.{n1}.weight")
             n2 = "ffn_norm" if f"blk.{i}.ffn_norm.weight" in t else (
                 "post_attention_norm" if arch in ("seed_oss", "glm4moe", "qwen3next", "qwen35", "qwen35moe", "clover_moe") else "attn_norm_2")
             grok_post = f"blk.{i}.attn_output_norm.weight" in t and n2 == "ffn_norm"  # Grok's post norm
@@ -639,10 +642,12 @@ class GModel(Model):
             oss = arch in ("gpt-oss", "openai-moe")
             if oss:
                 n2 = "post_attention_norm"
+            if swapped:
+                n2 = "attn_norm"
             L["ln2"] = opt(f"blk.{i}.{n2}.weight")
             if f"blk.{i}.ffn_norm" in t:
                 L["ln2"] = get(f"blk.{i}.ffn_norm").astype(np.float64)  # Falcon-H1's name
-            L["ln1b"] = opt(f"blk.{i}.attn_norm.bias")
+            L["ln1b"] = opt(f"blk.{i}.{n1}.bias")
             L["ln2b"] = opt(f"blk.{i}.{n2}.bias")
             L["qn"] = opt(f"blk.{i}.attn_q_norm.weight")
             L["kn"] = opt(f"blk.{i}.attn_k_norm.weight")
@@ -1030,7 +1035,7 @@ class GModel(Model):
                 y = y / np.sqrt(np.mean(y * y) + self.post_eps)
             out = out + (y if M["before"] else y * w[j])
         if M["ch"] is not None:
-            # llama.cpp's GroveMoE graph: chunk experts on the experts' output, picked by
+            # llama.cpp's GroveMoE graph: chunk experts on the experts' input, picked by
             # the top logits (expert e standing for chunk e // group), weighed by the
             # softmax at the chunk's index, normed and scaled.
             cg, cu, cd = M["ch"]
@@ -1045,7 +1050,7 @@ class GModel(Model):
                 cw = cw * M["scale"]
             adj = np.zeros(dim)
             for j, c in enumerate(cs):
-                gt, u = cg[c] @ out, cu[c] @ out
+                gt, u = cg[c] @ h, cu[c] @ h
                 adj = adj + (cd[c] @ (gt / (1.0 + np.exp(-gt)) * u)) * cw[j]
             out = out + adj * M["ch_scale"]
         if M["sh"] is not None:
