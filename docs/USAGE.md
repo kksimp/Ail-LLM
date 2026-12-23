@@ -2886,10 +2886,10 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 `--gpu` on `convert` and `run` puts the vocoder on the GPU too (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
 upsampling ones included, is one job of a windowed product. On Metal that is the music VAE's SIMD-group kernel
-([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 96, 48 or 24 channels, which every
-width of the network fills, over weights rounded to half precision (59 dB against single precision's, in PyTorch; half the
-memory). `SV_GPU_MM` changes it: `64` for 64-channel tiles, `pf` to issue loads early (`64pf`), `f32` for
-single-precision weights, `conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
+([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, which every
+width of the network fills. `SV_GPU_MM` changes it: `96` for 96-channel tiles, `pf` to issue loads early (slower on an M2),
+`half` for weights rounded to half precision (59 dB from PyTorch instead of 95, and no faster on an M2; half their memory),
+`conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
 64 x 64 tiles). A small kernel does the anti-aliased activation. Four tasks read the weights from the file and the
 device puts them in the product's order; the CPU's copy is not loaded,
 and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
