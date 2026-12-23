@@ -988,6 +988,12 @@ query never reads the ones between, so the output is the same, in every form of 
 reads again from the first positions on. `--save-cache`, `--prefix-dir` and the GPU forms `--gpu-token`,
 `--gpu-layers` and `--gpu-moe` keep everything (`src/llm/winkv.ail`).
 
+DeepSeek V4 and V4.1 keep a history of their own, which takes `--kv i8` too where the keys and the indexer's keys
+are a multiple of 32 numbers (8 bits and one half-precision scale for each 32). On these the positions behind the
+window leave after each part of a prompt, and of every compressed block only its keys stay, packed in the cache's form
+(`src/llm/dshist.ail`). The output is the same. A request that goes back further than about 256 positions before the
+window reads its text again from the start; `AIL_LLM_WIN_HEAD=-1` keeps everything here too.
+
 Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
 
 | prompt | f16 cache | `kf16` | `q8_0` |
