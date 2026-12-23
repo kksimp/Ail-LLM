@@ -1229,9 +1229,10 @@ tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (
 CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```
 
-A model that comes in parts (llama.cpp's `gguf-split`) is one file first: `join` takes the path of the
-first part, finds the others beside it and writes OUT.gguf, which must not exist; a model command
-given a part says so. It needs room on the disk for a second copy, and the parts can go afterwards.
+A model that comes in parts (llama.cpp's `gguf-split`) opens by the path of any of them: the others must
+lie beside it under their own names. The parts are mapped as one view; on Windows they are read into memory
+instead, so join them there. `join` takes the path of the first part and writes OUT.gguf, which must not exist;
+it needs room on the disk for a second copy, and the parts can go afterwards.
 
 The file is mapped, and its pages come in as the first prompt touches them. On Linux and Windows a file
 that is not in memory yet is also read from start to end, by a task beside the load and the prompt, up to
