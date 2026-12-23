@@ -1,0 +1,126 @@
+# Times Q6_K products of two streams on an NVIDIA card: the planner's kernels against the repacked form.
+use std.gpu
+use std.fs
+use std.env
+use std.time
+
+fn die(s str) Fail
+    Fail(msg: s)
+
+fn main() ! Fail
+    a := env.args()
+    src := fs.read_text(a[0]) else e
+        return die("{e}")
+    nl := if a.len() > 1 then (a[1].to_int() else 36) else 36
+    reps := if a.len() > 2 then (a[2].to_int() else 20) else 20
+    dev := gpu.open() else e
+        return die("{e}")
+    print("device {dev.name()}, layers {nl}, runs {reps}")
+    lib := dev.library(src) else e
+        return die("{e}")
+    mut ps := Map[str, gpu.Pipeline]()
+    for k in ["nq6_pack", "nq6_read", "nq6_p", "g3_q6b_simd_2", "g3_q6b_sk_2", "g3_q6b_gu_simd_2", "g3_q6b_qkv_simd_2"]
+        ps[k] = lib.pipeline(dev, k) else e
+            return die("{k}: {e}")
+    rd := dev.buffer(262144) else e
+        return die("{e}")
+    # name, rows, columns
+    ms := [("o", 2560, 4096), ("down", 2560, 9728), ("gate+up", 19456, 2560), ("q+k+v", 6144, 2560)]
+    for mt in ms
+        name := mt.0
+        rows := mt.1
+        cols := mt.2
+        nb := cols / 256
+        size := rows * nb * 210
+        raw := dev.buffer(size + 64) else e
+            return die("{e}")
+        # any bits are weights; block scales near 1e-3 and small group scales keep the sums finite
+        mut seed := 12345
+        mut bs := List[int]()
+        for _i in 0..size / 4 + 1
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            bs.push(seed / 7)
+        raw.write_i32(bs)
+        fixd := lib.pipeline(dev, "nq6_fix") else e
+            return die("fix: {e}")
+        dev.run_all([gpu.Job(p: fixd, bufs: [raw], consts: [], n: rows * nb)]) else e
+            return die("{e}")
+        mut xs := List[float]()
+        mut xi := List[float]()
+        for t in 0..2
+            for i in 0..cols
+                xs.push((((i * 7919 + t * 104729) % 2003).to_float() - 1001.0) / 700.0)
+        for i in 0..cols
+            xi.push(xs[i])
+            xi.push(xs[cols + i])
+        x := dev.buffer(8 * cols) else e
+            return die("{e}")
+        x.write_f32(xs)
+        x2 := dev.buffer(8 * cols) else e
+            return die("{e}")
+        x2.write_f32(xi)
+        o1 := dev.buffer(8 * rows) else e
+            return die("{e}")
+        o2 := dev.buffer(8 * rows) else e
+            return die("{e}")
+        mut pk := List[gpu.Buffer]()
+        for _l in 0..nl
+            b := dev.buffer(size + 64) else e
+                return die("{e}")
+            pk.push(b)
+        gr := rows / 4
+        dev.run_all([
+            gpu.Job(p: ps["nq6_pack"], bufs: [raw, b], consts: [nb, gr], n: gr * nb * 8)
+            for b in pk
+        ]) else e
+            return die("{e}")
+        one := 1065353216
+        fresh := [
+            gpu.Job(p: ps["nq6_p"], bufs: [b, x2, o2], consts: [nb, 0, gr, gr, one], n: (gr + 3) / 4 * 128, tg: 128)
+            for b in pk
+        ]
+        dev.run_all(fresh[0..1]) else e
+            return die("{e}")
+        dev.run_all([
+            gpu.Job(p: ps["g3_q6b_simd_2"], bufs: [raw, x, o1], consts: [cols, 0, 2, rows, 0, rows], n: (rows + 7) / 8 * 128, tg: 128),
+        ]) else e
+            return die("{e}")
+        va := o1.read_f32(2 * rows)
+        vb := o2.read_f32(2 * rows)
+        mut big := 0.0
+        mut dif := 0.0
+        for i in 0..2 * rows
+            big = big.max(va[i].abs())
+            dif = dif.max((va[i] - vb[i]).abs())
+        print("{name} {rows} x {cols}, {size.to_float() / 1.0e6:.1} MB: largest sum {big:.3}, largest difference {dif:.7}")
+        g := size.to_float() * nl.to_float()
+        sets := [
+            ("read", [gpu.Job(p: ps["nq6_read"], bufs: [b, rd], consts: [size / 16], n: (65536).min(size / 16)) for b in pk]),
+            ("packed", fresh),
+            ("simd", [
+                gpu.Job(p: ps["g3_q6b_simd_2"], bufs: [b, x, o1], consts: [cols, 0, 2, rows, 0, rows], n: (rows + 7) / 8 * 128, tg: 128)
+                for b in pk
+            ]),
+            ("split", [
+                gpu.Job(p: ps["g3_q6b_sk_2"], bufs: [b, x, o1], consts: [cols, 0, 2, rows, 0, rows], n: (rows + 1) / 2 * 128, tg: 128)
+                for b in pk
+            ]),
+        ]
+        for st in sets
+            what := st.0
+            js := st.1
+            for _w in 0..3
+                dev.run_all(js) else e
+                    return die("{what}: {e}")
+            mut best := 1.0e9
+            t0 := time.mono_ns()
+            for _r in 0..reps
+                t1 := time.mono_ns()
+                dev.run_all(js) else e
+                    return die("{what}: {e}")
+                best = best.min((time.mono_ns() - t1).to_float() / 1.0e6)
+            mean := (time.mono_ns() - t0).to_float() / 1.0e6 / reps.to_float()
+            print("  {what}: {mean:.3} ms a run of {nl} (best {best:.3}), {1000.0 * mean / nl.to_float():.1} us a job, {g / mean / 1.0e6:.0} GB/s")
+        for b in pk
+            b.release()
+        raw.release()
