@@ -1890,7 +1890,8 @@ only change the time. On the synthetic 1.5B-shaped model (4 cloud cores, under l
 tokens with a right draft took 12.6 s against 30.9 s, and 25.2 s with a draft right for
 the first half. A block has a fixed cost of several steps today, so a caller's draft goes
 in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of one pass
-over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
+over the weights: the chosen token and up to 4 drafted ones (15 with `--act 8`, 31 for a
+mixture of experts there), with one
 head pass for all of them ([src/llm/spec.ail](../src/llm/spec.ail)). With half-precision
 scales (or a bf16 file's copies, above) such a pass folds every matrix's sums in AIL's
 `rows_u4i8` for all its tokens in one call (the expressions and order of the fold it
@@ -1914,7 +1915,8 @@ from the match length (a match of 16 tokens is a copy) and the record of recent 
 drafted or not, and the costs are timed on the machine as it runs, from the passes fed
 (a table is only the prior; the costs are cached by model, mode and threads; a size not
 timed twice in the run, or not for 64 passes, is weighed 15% cheaper, so a size read too
-dear is fed and timed again; every 64th likely guess left out for dear passes is fed too).
+dear is fed and timed again; with `--act 8` a reading of one size moves those that share
+its lanes, 5 to 8, 9 to 16 and 17 to 32, and stderr shows the largest of each; every 64th likely guess left out for dear passes is fed too).
 `AIL_LLM_TIME_PASSES=new` starts from the table, `0` also keeps no cache, `bench` times
 every size up front. Drafts from shorter matches may lose at most 2% of the tokens chosen
 and two steps, net, over a generation. `./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]` runs 14 editor
@@ -1938,7 +1940,7 @@ the best decode tok/s counts; the drafted and plain runs must give the same ids.
 | 1.5B Q8_0 | 23.5-25.8 | 23.6-24.6 | 13.9-14.6 | 14.7-20.8 |
 | 1B Q4_K_M | 39.0-46.6 | 39.6-40.2 | 23.8-25.4 | 24.8-29.0 |
 
-Drafts add up to 16% (new code) and lose at most 3% (chat). That box is compute-bound at
+(Older than the longer passes below.) Drafts add up to 16% (new code) and lose at most 3% (chat). That box is compute-bound at
 decode (llama.cpp: 6.2, 11.0 and 20.7 tok/s at 1, 2 and 4 threads), so a drafted token
 costs its share of the kernels' integer work: a pass of 2 tokens costs 1.56 steps, 4
 tokens 2.2-2.3, 5 to 8 about 3.2 (the kernels' lanes come in 4, 8 and 16), against
@@ -1948,6 +1950,11 @@ mode a pass of 2 costs 2 to 3 steps (Q4_K_M) and 4.5 (Q8_0, whose three planes h
 multi-token kernel), so the timed costs keep drafts to long copies there. A history of
 earlier outputs as reference text, replayed over the 18 draftbench and defaultbench prompts
 with the other 17 outputs, came out level (-4% to +10% a prompt), so it is not kept.
+
+`python3 tools/draftbench/taskbench.py BIN MODEL.gguf --template chatml --server LLAMA_SERVER -- --act 8`
+compares the default task by task (edits, summaries with quotes, JSON from a table, prose as
+the control; `tools/draftbench/tasks/`) with `--no-lookup` and with `llama-server`'s n-gram
+settings; `--base OLD_BIN` adds an older build.
 
 Drafts also come from the output's form ([src/llm/forms.ail](../src/llm/forms.ail)), with
 the same policy and a record and loss budget of their own, and only with drafts on
