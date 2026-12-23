@@ -8,7 +8,8 @@
 #
 # Qwen 3.5 (`model_type` `qwen3_5`, MLX's `Qwen3_5ForConditionalGeneration`)
 # runs as `qwen35`. Its value heads stay in Hugging Face's order
-# (`Gguf.hf_heads`); the vision tower is not read.
+# (`Gguf.hf_heads`); the vision tower is not read. Qwen 4's own parts are in
+# mlx_q4.ail.
 
 ## The architectures `mlx_gguf` reads: MLX `model_type` to GGUF
 ## `general.architecture`.
@@ -17,12 +18,22 @@ pub fn mlx_arch(model_type str) str
         "qwen3_5" => "qwen35"
         "qwen3_5_text" => "qwen35"
         "qwen3" => "qwen3"
+        # Text alone turns every section of these models' rotation by the
+        # same position: the plain rotation of the model below.
+        "qwen3_vl" => "qwen3"
+        "qwen3_vl_moe" => "qwen3moe"
+        "qwen2_vl" => "qwen2"
+        "qwen2_5_vl" => "qwen2"
         "olmoe" => "olmoe"
         "qwen3_moe" => "qwen3moe"
         "qwen3_5_moe" => "qwen35moe"
         "qwen3_5_moe_text" => "qwen35moe"
         "granite" => "granite"
         "granitemoe" => "granitemoe"
+        "qwen4_moe" => "qwen4exp"
+        "qwen4_moe_text" => "qwen4exp"
+        "qwen4_exp" => "qwen4exp"
+        "qwen4_exp_text" => "qwen4exp"
         "gemma3" => "gemma3"
         "gemma3_text" => "gemma3"
         _ => ""
@@ -44,8 +55,13 @@ pub fn mlx_why(c Json) str
         if mlx_arch(mt).starts_with("qwen35")
             return ""
         tc := c.get("text_config") else c
+        if mlx_arch(mt) == MLX_Q4
+            why := mlx_q4_why(tc, mt)
+            return if why != "" then why else mlx_rope_why(tc, mt)
         if mlx_arch(mt) == "gemma3" and (tc.int("sliding_window_pattern") else 6) != 6
             return "this build does not run an MLX {mt} with a sliding_window_pattern other than 6"
+        if tc.flag("use_sliding_window", false)
+            return "this build does not run an MLX {mt} with a sliding window"
         return mlx_rope_why(tc, mt)
     if mt != "" and not MLX_PLAIN.contains(mt)
         return "this build does not run MLX model_type {mt} yet (a GGUF file of the model may run)"
@@ -68,9 +84,13 @@ fn mlx_rope_kind(c Json) str
     rs := mlx_rope(c)
     rs.str("rope_type") else (rs.str("type") else "default")
 
+## Whether `mt` is a vision-language model whose text runs as a plain one's.
+fn mlx_vl(mt str) bool
+    ["qwen3_vl", "qwen3_vl_moe", "qwen2_vl", "qwen2_5_vl"].contains(mt)
+
 fn mlx_rope_why(c Json, mt str) str
     k := mlx_rope_kind(c)
-    if k == "default" or (k == "llama3" and mlx_arch(mt) == "") or (k == "linear" and mlx_arch(mt) == "gemma3")
+    if k == "default" or (k == "mrope" and mlx_vl(mt)) or (k == "llama3" and mlx_arch(mt) == "") or (k == "linear" and mlx_arch(mt) == "gemma3")
         return ""
     "this build does not run an MLX model with {k} rope scaling yet (a GGUF file of the model may run)"
 
@@ -117,7 +137,8 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     if why != ""
         return Fail(msg: "{dir}: {why}")
     gemma3 := arch == "gemma3"
-    gdn := arch == "qwen35" or arch == "qwen35moe"
+    q4 := arch == MLX_Q4
+    gdn := arch == "qwen35" or arch == "qwen35moe" or q4
     c := if gemma3 then gemma3_config(top, mt) else (top.get("text_config") else top)
     q := top.get("quantization") else return Fail(msg: "the model is not MLX-quantized (no \"quantization\")")
     group := mlx_groups(q)
@@ -125,9 +146,10 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     h := read_header(d)?
     # The language model's tensors, under any of MLX's prefixes.
     pre := mlx_prefix(h)?
-    ft := need(h, "{pre}norm.weight")?.dtype
+    last := if q4 then "{pre}hyper_connection_mixer.hc_norm.weight" else "{pre}norm.weight"
+    ft := need(h, last)?.dtype
     if ft != "BF16" and ft != "F16"
-        return Fail(msg: "{pre}norm.weight: expected BF16 or F16, found {ft}")
+        return Fail(msg: "{last}: expected BF16 or F16, found {ft}")
     bf := if ft == "F16" then f16_table() else bf16_table()
     mut g := Gguf(version: 3, meta: Map[str, GVal](), tensors: Map[str, TensorInfo](), names: [])
     g.bf16 = ft == "BF16"
@@ -144,7 +166,9 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     set_str(mut g, "general.architecture", arch)
     set_int(mut g, "{arch}.block_count", n_layers)
     set_int(mut g, "{arch}.embedding_length", dim)
-    set_int(mut g, "{arch}.feed_forward_length", c.int("intermediate_size") else 0)
+    # A mixture's file may name its experts' width alone.
+    wide := c.int("intermediate_size") else 0
+    set_int(mut g, "{arch}.feed_forward_length", if wide > 0 then wide else (c.int("moe_intermediate_size") else 0))
     set_int(mut g, "{arch}.attention.head_count", heads)
     set_int(mut g, "{arch}.attention.head_count_kv", c.int("num_key_value_heads") else heads)
     set_int(mut g, "{arch}.attention.key_length", hd)
@@ -156,7 +180,7 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     mut secs := List[int]()
     for e in rp.arr("mrope_section") else []
         secs.push(e.as_int() else 0)
-    if not secs.is_empty()
+    if gdn and not secs.is_empty()
         while secs.len() < 4
             secs.push(0)
         set_ints(mut g, "{arch}.rope.dimension_sections", secs)
@@ -177,6 +201,10 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
         mlx_gdn_shape(mut g, c, arch)
     if gemma3
         gemma3_meta(mut g, c, dim)
+    if q4
+        mlx_q4_meta(mut g, d, h, pre, c, n_layers)?
+    # Norms stored less 1, which the converter adds.
+    own := q4 and mlx_q4_own(h)
     eos := c.int("eos_token_id") else (top.int("eos_token_id") else -1)
     if eos >= 0
         set_int(mut g, "tokenizer.ggml.eos_token_id", eos)
@@ -189,7 +217,13 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     # The tensors: one table from MLX's names to the converter's.
     mut ts := List[(str, str)]()
     ts.push(("{pre}embed_tokens", "token_embd"))
-    ts.push(("{pre}norm.weight", "output_norm.weight"))
+    if q4
+        hm := "{pre}hyper_connection_mixer."
+        ts.push(("{hm}hc_norm.weight", "output_hc_norm.weight"))
+        ts.push(("{hm}input_mix_weight_down", "output_hc_down"))
+        ts.push(("{hm}input_mix_weight_up", "output_hc_up"))
+    else
+        ts.push(("{pre}norm.weight", "output_norm.weight"))
     if lmh := mlx_head(h, pre)
         ts.push((lmh, "output"))
     elif (c.get("tie_word_embeddings") else (top.get("tie_word_embeddings") else Json.Null)).as_bool() == false
@@ -197,6 +231,8 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     for i in 0..n_layers
         a := "{pre}layers.{i}."
         b := "blk.{i}."
+        if q4
+            ts.extend(mlx_q4_names(a, b, own))
         ts.extend([
             ("{a}input_layernorm.weight", "{b}attn_norm.weight"),
             (
@@ -257,8 +293,9 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
             # llama.cpp's converter writes `ssm_a` as `-exp(A_log)`.
             if src.ends_with(".A_log")
                 v = [-(x.exp()) for x in v]
-            # Gemma's norms scale by `1 + weight`; the converter adds the 1.
-            if gemma3 and src.ends_with("norm.weight")
+            # Gemma's norms scale by `1 + weight`, and Qwen 4's; the
+            # converter adds the 1.
+            if (gemma3 and src.ends_with("norm.weight")) or (own and mlx_q4_less1(src))
                 v = [1.0 + x for x in v]
             g.vecs[name] = v
             g.tensors[name] = TensorInfo(dtype: "F32", shape: [v.len()], off: -1, nbytes: 4 * v.len())
@@ -266,6 +303,8 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     for i in 0..n_layers
         for s in ["mlp", "block_sparse_moe"]
             mlx_experts(d, bf, h, mut g, "{pre}layers.{i}.{s}", "blk.{i}", mlx_expert_count(c) else 0, group, ft)?
+    if q4
+        mlx_q4_rest(d, bf, h, mut g, pre, n_layers, group, ft)?
     (d, g)
 
 ## The experts of a mixture's layer, none for other models.
@@ -376,7 +415,7 @@ fn mlx_unread(h Map[str, TensorInfo], pre str, ts List[(str, str)]) str
     for name, _t in h
         if not name.starts_with(pre) or name.ends_with(".inv_freq")
             continue
-        if name.contains(".switch_mlp.") or name.contains(".experts.")
+        if name.contains(".switch_mlp.") or name.contains(".experts.") or mlx_q4_apart(name)
             continue
         mut base := name
         for s in [".weight", ".scales", ".biases", ".bias"]
@@ -399,7 +438,7 @@ fn mlx_unread(h Map[str, TensorInfo], pre str, ts List[(str, str)]) str
 
 fn mlx_prefix(h Map[str, TensorInfo]) str ! Fail
     for p in ["language_model.model.", "model.language_model.", "model."]
-        if h.contains("{p}norm.weight")
+        if h.contains("{p}norm.weight") or h.contains("{p}hyper_connection_mixer.hc_norm.weight")
             return p
     Fail(msg: "model.safetensors: no final norm (model.norm.weight)")
 
@@ -472,10 +511,13 @@ fn set_ints(mut g Gguf, key str, v List[int])
         "\{\"model_type\": \"llama\", \"rope_scaling\": \{\"rope_type\": \"llama3\", \"factor\": 32.0}}",
         "\{\"model_type\": \"qwen3\", \"rope_parameters\": \{\"rope_type\": \"default\", \"rope_theta\": 1e6}}",
         "\{\"model_type\": \"qwen3_5\"}",
+        "\{\"model_type\": \"qwen2_5_vl\", \"rope_scaling\": \{\"type\": \"mrope\", \"mrope_section\": [16, 24, 24]}}",
     ]
         assert_eq(why(ok), "")
     for no in [
         "\{\"model_type\": \"dbrx\"}",
+        "\{\"model_type\": \"qwen3\", \"rope_scaling\": \{\"type\": \"mrope\", \"mrope_section\": [16, 24, 24]}}",
+        "\{\"model_type\": \"qwen3_vl\", \"text_config\": \{\"use_sliding_window\": true}}",
         "\{\"model_type\": \"granitemoehybrid\"}",
         "\{\"model_type\": \"llama\", \"rope_scaling\": \{\"type\": \"linear\", \"factor\": 2.0}}",
         "\{\"model_type\": \"qwen3\", \"rope_scaling\": \{\"type\": \"yarn\", \"factor\": 4.0}}",
