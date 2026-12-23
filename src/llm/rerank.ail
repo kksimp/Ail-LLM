@@ -1,0 +1,169 @@
+use std.time
+
+# Reranking: how well a document answers a query, by a cross-encoder
+# (`bge-reranker`, Jina's and ModernBERT's rerankers, Qwen3-Reranker) as
+# llama.cpp's rank pooling scores it: the query and the document as one text,
+# one token's last state through the file's classification head.
+
+## Whether the file has a classification head.
+pub fn can_rank(m EncModel) bool
+    not m.cls.is_empty() or not m.cls_out.is_empty()
+
+## `v` through the head: the score, or for Qwen3-Reranker the probability of
+## its first label ("yes").
+pub fn rank_score(m EncModel, v List[float]) float
+    mut x := v
+    if q := m.cls.first()
+        x = [rank_act(m.cls_act, y) for y in rank_mul(m, q, x)]
+        if not m.cls_norm.is_empty()
+            x = layer_norm(x, m.cls_norm, [], m.eps)
+    if q := m.cls_out.first()
+        x = rank_mul(m, q, x)
+    if m.causal
+        x.softmax_rows(x.len())
+    x[0]
+
+fn rank_act(a int, y float) float
+    if a == EACT_TANH then y.tanh() else enc_act(a, y, false)
+
+fn rank_mul(m EncModel, q QLin, x List[float]) List[float]
+    matvecs_k(m.d, [q], m.bf, [x])[0][0]
+
+## An embedding or reranking model with its tokenizer, for `embed`, `rerank`
+## and `serve` (serve/serve_embed.ail).
+pub struct Embedder
+    pub m EncModel
+    pub tk Tokenizer
+    ## `tk` with no special tokens: the text of a query or a document is only
+    ## text.
+    plain Tokenizer
+    pub arch str
+    pub name str
+    ## `POOL_RANK` for a reranker.
+    pub pooling int
+    ## The file's "rerank" template ("" for none), its separator token between
+    ## a query and a document (-1 for none), and whether the query has the end
+    ## token too.
+    tmpl str
+    sep int
+    q_end bool
+    ## The most tokens a text may have (GGUF `{arch}.context_length`; 0: any).
+    ctx int
+
+## The model of the GGUF file `path`: `pooling` as asked, or -1 for the
+## file's own; `exact` for enc.ail's own numbers (`EncModel.fast` off).
+pub fn load_embedder(path str, pooling int, exact bool) Embedder ! Fail
+    if not is_gguf(path)
+        return Fail(msg: "{path}: embeddings need a GGUF file")
+    d := map_model(path)?
+    g := read_gguf(d)?
+    arch := mstr(g, "general.architecture", "")
+    if arch == "t5"
+        return Fail(msg: "{path}: computing embeddings in encoder-decoder models is not supported (as llama-embedding)")
+    mut m := load_encoder(path, d, g)?
+    m.llama_acts = not exact
+    if not exact
+        _fast := enc_fast(mut m)
+    tk := load_gguf_tokenizer(path, d, g)?
+    mut plain := tk
+    plain.order = []
+    wpm := mstr(g, "tokenizer.ggml.model", "") == "bert"
+    pre := mstr(g, "tokenizer.ggml.pre", "")
+    # llama.cpp's defaults (llama-vocab.cpp).
+    sep_dflt := if wpm or ["jina-v1-en", "jina-v2-code", "roberta-bpe"].contains(pre) then 1 else 0
+    sep := if mint(g, "tokenizer.ggml.add_sep_token", sep_dflt) == 0 then -1 else mint(
+        g,
+        "tokenizer.ggml.seperator_token_id",
+        if wpm then 102 else tk.eos_add,
+    )
+    mut pl := if pooling < 0 then m.pooling else pooling
+    if pooling < 0 and can_rank(m) and pl == POOL_NONE
+        pl = POOL_RANK
+    Embedder(
+        m: m,
+        tk: tk,
+        plain: plain,
+        arch: arch,
+        name: mstr(g, "general.name", path.split("/").last() else path),
+        pooling: pl,
+        tmpl: mstr(g, "tokenizer.chat_template.rerank", ""),
+        sep: sep,
+        q_end: not wpm,
+        ctx: mint(g, "{arch}.context_length", 0),
+    )
+
+## Fails for a text of more tokens than the model has positions for.
+pub fn check_len(e Embedder, ids List[int]) ! Fail
+    if e.ctx > 0 and ids.len() > e.ctx
+        return Fail(msg: "input ({ids.len()} tokens) is too large to process: {e.name} reads {e.ctx} at most")
+
+## Whether `serve` answers embeddings or scores for the file `path`: an
+## encoder, or a decoder whose file names a pooling (Qwen3-Embedding) or has a
+## classification head (Qwen3-Reranker).
+pub fn is_embedder(path str) bool
+    if not is_gguf(path)
+        return false
+    d := map_head(path) else return false
+    g := read_gguf(d) else return false
+    arch := mstr(g, "general.architecture", "")
+    is := (ENC_ARCHS.contains(arch) and arch != "t5")
+        or (ENC_CAUSAL.contains(arch) and (g.meta.contains("{arch}.pooling_type") or g.tensors.contains("cls.output.weight")))
+    let_go(d)
+    is
+
+## The scores of the texts `ids` (`rank_ids`), any number of them at once.
+pub fn doc_scores(e Embedder, ids List[List[int]]) List[float] ! Fail
+    if not can_rank(e.m)
+        return Fail(msg: "{e.name} is not a reranker: the file has no classification head (cls)")
+    for t in ids
+        check_len(e, t)?
+    [rank_score(e.m, vs[0]) for vs in embed_texts(e.m, ids, POOL_RANK)]
+
+## The tokens of `query` and `doc` as llama.cpp joins them: the file's
+## "rerank" template where it has one, else the query and the document, each
+## closed by the end token, the separator between them. (A BERT file's end is
+## its separator: one after each text, as the model was trained;
+## llama-server leaves out the last one, llama-embedding does not.)
+pub fn rank_ids(e Embedder, query str, doc str) List[int]
+    if e.tmpl != ""
+        return encode(e.tk, rank_fill(e.tmpl, query, doc))
+    mut ids := List[int]()
+    if e.tk.bos >= 0
+        ids.push(e.tk.bos)
+    ids.extend(encode(e.plain, query))
+    if e.q_end and e.tk.eos_add >= 0
+        ids.push(e.tk.eos_add)
+    if e.sep >= 0
+        ids.push(e.sep)
+    ids.extend(encode(e.plain, doc))
+    if e.tk.eos_add >= 0
+        ids.push(e.tk.eos_add)
+    ids
+
+## `ail-llm rerank MODEL.gguf QUERY DOCS [--exact]`: the score of each line
+## of DOCS for QUERY, best first (`score`, its line's number and text).
+pub fn rerank_run(args List[str]) List[str] ! Fail
+    exact := args.contains("--exact")
+    words := args.filter(|a| a != "--exact")
+    if words.len() != 4
+        return Fail(msg: "rerank takes MODEL.gguf QUERY DOCS [--exact], a document a line")
+    e := load_embedder(words[1], POOL_RANK, exact)?
+    docs := words[3].split("\n")
+    t := time.mono_ns()
+    ids := [rank_ids(e, words[2], x) for x in docs]
+    ss := doc_scores(e, ids)?
+    ms := time.since_ms(t)
+    io.eprint("rerank: {e.arch}, {docs.len()} documents, {ids.map(|x| x.len()).sum()} tokens in {ms} ms")
+    ord := [i for i in 0..docs.len()].sorted(by: |i| -ss[i])
+    ord.map(|i| "{ss[i]:>8.3}  {i}  {docs[i]}")
+
+## `tmpl` with `{query}` and `{document}` filled in: braces in the query or
+## the document stay as they are.
+fn rank_fill(tmpl str, query str, doc str) str
+    [part.replace("\{document}", doc) for part in tmpl.split("\{query}")].join(query)
+
+@test fn rank_fill_keeps_the_texts_as_they_are()
+    assert_eq(
+        rank_fill("q \{query} d \{document}.", "a \{document}", "b \{query}"),
+        "q a \{document} d b \{query}.",
+    )
