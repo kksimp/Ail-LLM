@@ -261,7 +261,7 @@ def dereverb():
     dereverb_case("15 s of singing", write("voice15-f.wav", v[10 * sr:25 * sr].mean(1), sr, "FLOAT"), "voice15")
 
 
-def whisper_case(name, src, stem, mode, temperature=None, exact=True):
+def whisper_case(name, src, stem, mode, temperature=None):
     d, vocab = os.path.join(M, "whisper"), os.path.join(M, "whisper/multilingual.tiktoken")
     a = ["whisper", d, src, "--json", "--vocab", vocab, "--language", "en", "--no-condition"]
     a += ["--words", "--hallucination-silence", "2.0"] if mode == "words" else ["--no-speech-threshold", "0.6"]
@@ -278,33 +278,32 @@ def whisper_case(name, src, stem, mode, temperature=None, exact=True):
         return report(label, False, f"not JSON: {e}: {r.out[:200]}", r.secs, r.mb)
     open(os.path.join(OUT, f"whisper-{stem}-{mode}{t}.json"), "w").write(r.out)
     w = json.load(open(want))
-    sampled = any(s["temperature"] > 0 for s in w["segments"])
-    gw, ww = ([x for s in j["segments"] for x in s.get("words", [])] for j in (g, w))
-    same = g["text"].strip() == w["text"].strip()
+    ok, detail = same_words(g, w)
+    report(label, ok, detail, r.secs, r.mb)
+
+
+def same_words(g, w):
+    """Transcript `g` against the reference's `w`. A segment the reference sampled (its fallback) differs from draw to
+    draw, so the two are compared up to the first of those."""
+    end = min((s["start"] for s in w["segments"] if s["temperature"] > 0), default=None)
+    segs = [[s for s in j["segments"] if end is None or s["start"] < end - 0.05] for j in (g, w)]
+    gw, ww = ([x for s in j for x in s.get("words", [])] for j in segs)
+    gt, wt = (" ".join(s["text"].strip() for s in j) for j in segs)
     late = max((max(abs(a[1] - b[1]), abs(a[2] - b[2])) for a, b in zip(gw, ww)), default=0)
-    ok = same and len(gw) == len(ww) and late <= 0.0401
-    if not ok and not exact:     # ail-llm's resampler is not ffmpeg's: the app's words, and nearly all of the times
-        near = [abs(a[1] - b[1]) <= 0.0601 and abs(a[2] - b[2]) <= 0.0601 for a, b in zip(gw, ww)]
-        plain = lambda t: [letters(x) for x in t.split() if letters(x)]
-        same = plain(g["text"]) == plain(w["text"])
-        ok = same and len(gw) == len(ww) and sum(near) >= len(near) - max(1, len(near) // 20)
-        if ok:
-            return report(label, True, f"{len(gw) or len(plain(g['text']))} words the same but for punctuation, {sum(near)} of {len(near)} times within 60 ms (resampled here, by ffmpeg there)", r.secs, r.mb)
-    note = " (the reference fell back to sampling, so the draws may differ)" if sampled else ""
-    detail = f"{len(g['text'].split())} words, same text, times within {late * 1000:.0f} ms" if ok else \
-        f"text {'same' if same else 'differs'}, {len(gw)} against {len(ww)} timed words, times within {late * 1000:.0f} ms\n       ours {g['text'].strip()[:300]!r}\n       ref  {w['text'].strip()[:300]!r}"
-    report(label, ok or sampled, detail + note, r.secs, r.mb)
+    note = "" if end is None else f" up to {end:.1f} s, where the reference fell back to sampling"
+    if gt == wt and [a[0] for a in gw] == [b[0] for b in ww] and late <= 0.0401:
+        return True, f"{len(wt.split())} words, same text, times within {late * 1000:.0f} ms{note}"
+    k = next((i for i, (a, b) in enumerate(zip(gt, wt)) if a != b), min(len(gt), len(wt)))
+    return False, f"text {'same' if gt == wt else 'differs'}, {len(gw)} against {len(ww)} timed words, times within {late * 1000:.0f} ms{note}\n       ours ...{gt[max(0, k - 60):k + 100]!r}\n       ref  ...{wt[max(0, k - 60):k + 100]!r}"
 
 
 def whisper():
     if A.long:
-        whisper_case("ten minutes of speech", os.path.join(AUDIO, "speech600.wav"), "long", "words", exact=False)
+        whisper_case("ten minutes of speech", os.path.join(AUDIO, "speech600.wav"), "long", "words")
         return
     if A.edge:
         for n, p in odd_inputs(None).items():
-            if n == "quiet":       # at 16 kHz: ffmpeg rounds what it resamples to 16 bits, which is much of so quiet a voice
-                n, p = "quiet, 16 kHz", odd_inputs(16000)["quiet"]
-            whisper_case(n, p, "odd-" + n.replace(",", "").replace(" ", "-"), "words", exact=n.startswith("quiet"))
+            whisper_case(n, p, "odd-" + n.replace(" ", "-"), "words")
         for n in ("silence", "empty", "50 ms"):
             whisper_case(n, odd_inputs(None)[n], "odd-" + n.replace(" ", "-"), "text")
         return
@@ -312,8 +311,8 @@ def whisper():
     carol = write("carol60.wav", np.repeat(v[:60 * sr], 2, 1), sr)
     at16 = write("carol60-16k.wav", resampled(v[:60 * sr], sr, 16000), 16000)
     whisper_case("60 s of singing at 16 kHz", at16, "carol60-16k", "words")
-    whisper_case("60 s of singing", carol, "carol60", "words", exact=False)
-    whisper_case("60 s of singing", carol, "carol60", "text", exact=False)
+    whisper_case("60 s of singing", carol, "carol60", "words")
+    whisper_case("60 s of singing", carol, "carol60", "text")
     whisper_case("11 s of speech", os.path.join(AUDIO, "jfk.wav"), "jfk", "words")
     whisper_case("11 s of speech", os.path.join(AUDIO, "jfk.wav"), "jfk", "text", 0.0)
 
