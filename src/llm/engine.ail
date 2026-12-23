@@ -12,11 +12,16 @@
 # alone (`step`) or in a block (`prefill`) fills the cache identically and a
 # few new tokens can take the faster multi-token pass (`steps_hidden`).
 
-## Earlier caches kept, at most, and the most positions they may hold together
-## (each position holds `n_layers * 2 * n_kv * hd` floats: 112 KiB for a
-## 28-layer model with two 128-wide KV heads). Positions in full blocks that
-## caches share (`KvBlock`) are held once but counted for each.
-SAVED_MAX := 4
+## Earlier caches kept, at most: the chats of that many clients go on without
+## reading their history again. Recurrent states outside `gdn_bytes` are not
+## counted in bytes, so caches that hold them keep to `SAVED_MAX_REC`.
+SAVED_MAX := 32
+SAVED_MAX_REC := 4
+
+## Positions the kept caches may hold in any case, whatever their bytes; past
+## them, a sixteenth of the machine's memory (`saved_fit`). A position in a
+## full block that a newer kept cache shares (`KvBlock`) counts once
+## (`own_positions`): chats with one system text cost only what differs.
 SAVED_POSITIONS := 4096
 
 ## Bytes of recurrent states (`gdn_bytes`) the saved caches may hold together: an eighth
@@ -25,19 +30,58 @@ SAVED_POSITIONS := 4096
 fn saved_room() int
     (os.memory() / 8).max(1073741824)
 
-## How many of the caches kept for later stay: newest first, the positions and the
-## bytes of recurrent states of each, `room` bytes for all.
-fn saved_fit(pos List[int], state List[int], room int) int
+## What a kept cache costs: positions no newer one holds, their bytes, and the
+## bytes of its recurrent states.
+struct SavedCost
+    pos int
+    kv int
+    state int
+
+## How many of the caches kept for later stay, newest first: at most `most`
+## of them, `room` bytes of recurrent states, and `SAVED_POSITIONS` positions
+## or, where that is more, `kv_room` bytes of them. The newest always stays.
+fn saved_fit(cost List[SavedCost], most int, kv_room int, room int) int
     mut n := 0
     mut p := 0
+    mut k := 0
     mut b := 0
-    while n < pos.len().min(SAVED_MAX)
-        p += pos[n]
-        b += state[n]
-        if n > 0 and (p > SAVED_POSITIONS or b > room)
+    while n < cost.len() and n < most
+        p += cost[n].pos
+        k += cost[n].kv
+        b += cost[n].state
+        if n > 0 and ((p > SAVED_POSITIONS and k > kv_room) or b > room)
             break
         n += 1
     n
+
+## The positions of `c` in blocks that none of `newer` holds too.
+fn own_positions(c Cache, newer List[Saved]) int
+    li := [i for i in 0..c.kv.len() if not c.kv[i].is_empty()]
+    if li.is_empty()
+        return c.pos
+    mut most := 0
+    for o in newer
+        a := c.kv[li[0]]
+        b := o.cache.kv[li[0]]
+        mut n := 0
+        while n < a.len() and n < b.len() and a[n] == b[n]
+            n += 1
+        most = most.max(n)
+    (c.pos - most * KV_BLOCK).max(0)
+
+## The bytes of a position's keys and values in `c`, over its layers.
+fn position_bytes(c Cache) int
+    mut n := 0
+    for bs in c.kv
+        if not bs.is_empty()
+            b := bs[0]
+            n += 8 * (b.k.len() + b.v.len()) + b.kh.len() + b.vh.len()
+            n += b.ki.len() + b.ks.len() + b.vi.len() + b.vs.len()
+    n / c.pos.min(KV_BLOCK).max(1)
+
+## Whether `c` holds recurrent states whose bytes `gdn_bytes` does not count.
+fn uncounted_states(c Cache) bool
+    c.ss.len() + c.rwkv.len() + c.conv.len() + c.la.len() > 0
 
 ## The prompt ids a new request feeds at a time while others are live, between
 ## their passes (`Engine.feed_slices`): a block of 65 costs about 25 steps on
@@ -238,7 +282,7 @@ fn common_prefix(a List[int], b List[int]) int
 
 ## Puts `sv` first among the saved caches. A saved cache whose ids start
 ## `sv`'s is dropped (it is no help beside `sv`), then the oldest past
-## `SAVED_MAX` entries, `SAVED_POSITIONS` positions or `saved_room` bytes.
+## what `saved_fit` allows.
 fn Engine.save(mut self, sv Saved)
     if sv.cache.pos == 0
         return
@@ -248,8 +292,13 @@ fn Engine.save(mut self, sv Saved)
         if common_prefix(o.ids, sv.ids) == o.ids.len()
             continue
         out.push(o)
-    n := saved_fit([o.cache.pos for o in out], [gdn_bytes(o.cache) for o in out], saved_room())
-    self.saved = out[0..n]
+    mut cost := List[SavedCost]()
+    for i in 0..out.len()
+        c := out[i].cache
+        own := own_positions(c, out[0..i])
+        cost.push(SavedCost(pos: own, kv: own * position_bytes(c), state: gdn_bytes(c)))
+    most := if out.any(|o| uncounted_states(o.cache)) then SAVED_MAX_REC else SAVED_MAX
+    self.saved = out[0..saved_fit(cost, most, os.memory() / 16, saved_room())]
 
 ## Makes the active cache the one, of it and the saved ones, that shares the
 ## longest prefix with `ids`, saving the active one when switching away from
@@ -580,7 +629,7 @@ pub fn Engine.work_linked(mut self, on_text fn(bytes) bool, link List[Shared]) L
 fn Engine.feed_slices(mut self)
     mut lives := self.live
     self.live = []
-    plan := slice_plan([lv.pending.len() for lv in lives], PROMPT_SLICE * lives.len())
+    plan := slice_plan(share_prompts(mut lives), PROMPT_SLICE * lives.len())
     for i in 0..lives.len()
         n := plan[i]
         if n == 0
@@ -594,6 +643,53 @@ fn Engine.feed_slices(mut self)
             lives[i].s.ls = ls
             lives[i].ms_first = time.since_ms(lives[i].t0)
     self.live = lives
+
+## Before `lives` are fed: the ids each still has to feed, 0 for a prompt that
+## waits for an earlier one to feed what they share, so that a beginning
+## several requests bring at once (one system text) is read once. When it is
+## read, the waiting prompt takes a copy of that cache and goes on from there.
+fn share_prompts(mut lives List[Live]) List[int]
+    # A memo hit's cache may be ahead of the tokens given out so far.
+    held := [
+        lv.ids.concat(lv.s.out)[0..lv.cache.pos.min(lv.ids.len() + lv.s.out.len())]
+        for lv in lives
+    ]
+    mut left := [lv.pending.len() for lv in lives]
+    for i in 0..lives.len()
+        if left[i] == 0
+            continue
+        ids := lives[i].ids
+        # At least the last id is fed, for its logits.
+        last := ids.len() - 1
+        gain := lives[i].cache.pos + SAVE_MIN
+        mut from := -1
+        mut best := gain - 1
+        mut wait := false
+        for j in 0..lives.len()
+            if j == i
+                continue
+            if j < i and not lives[j].pending.is_empty()
+                n := common_prefix(lives[j].ids, ids).min(last)
+                if n >= gain and n > lives[j].cache.pos
+                    # The earlier prompt stops where they part: a recurrent
+                    # state can be copied there, but hardly from further on.
+                    wait = true
+                    left[j] = left[j].min(n - lives[j].cache.pos)
+            n := common_prefix(held[j], ids).min(last)
+            if n > best
+                best = n
+                from = j
+        if wait
+            left[i] = 0
+        elif from >= 0
+            mut c := sealed(lives[from].cache)
+            truncate(mut c, rec_reach(c, best))
+            if c.pos > lives[i].cache.pos
+                lives[i].pending = ids[c.pos..]
+                lives[i].reused = c.pos
+                left[i] = lives[i].pending.len()
+                lives[i].cache = c
+    left
 
 ## How many ids of each prompt to feed before the next pass, at most `most` in
 ## all, where `left[i]` are not fed yet. One slice goes to the prompt that came
@@ -684,8 +780,8 @@ fn Engine.advance_all(mut self, on_text fn(bytes) bool) List[Done]
 ## One pass over the weights for the waiting streams `group` of `lives` (at
 ## most `steps_max`): each feeds its chosen token, and the spare slots of the
 ## pass go to drafts, one at a time to the stream whose next drafted token is
-## the likeliest to be chosen, while that raises the tokens a pass is
-## expected to give per its cost (`Spec.chances`, `share_cost`). Every stream
+## the likeliest to be chosen, as many as give the most tokens for the pass's
+## cost (`share_plan`, `Spec.chances`, `share_cost`). Every stream
 ## gets the bits it gets alone (`steps_streams`).
 fn Engine.share_pass(mut self, mut lives List[Live], group List[int])
     m := self.model
@@ -702,29 +798,8 @@ fn Engine.share_pass(mut self, mut lives List[Live], group List[int])
         d, _gl := lives[i].s.sp.offer(left, cap.min(spare), true, m.costs, m.act8)
         chances.push(lives[i].s.sp.chances(d))
         offers.push(d)
-    mut take := [0 for _i in 0..g]
-    mut pv := [1.0 for _i in 0..g]
-    mut e := g.to_float()
-    mut k := g
-    while k < width
-        mut best := -1
-        mut bv := 0.0
-        for i in 0..g
-            if take[i] < offers[i].len()
-                v := pv[i] * chances[i][take[i]].to_float() / 100.0
-                if v > bv
-                    best = i
-                    bv = v
-        if best < 0
-            break
-        c0 := share_cost(m.costs, k, m.act8).to_float()
-        c1 := share_cost(m.costs, k + 1, m.act8).to_float()
-        if (e + bv) * c0 <= e * c1
-            break
-        take[best] += 1
-        pv[best] = bv
-        e += bv
-        k += 1
+    take := share_plan(offers, chances, [share_cost(m.costs, k, m.act8) for k in 0..width + 1])
+    k := g + take.sum()
     slot := if k > g then (share_cost(m.costs, k, m.act8) - share_cost(m.costs, g, m.act8))
         / (k - g) else 0
     mut toks := List[List[int]]()
@@ -759,6 +834,50 @@ fn Engine.share_pass(mut self, mut lives List[Live], group List[int])
         lives[i].s.passes += 1
         lives[i].waiting = false
         at += n
+
+## How many tokens of each stream's draft ride in a shared pass, one chosen
+## token a stream being in it anyway: `chances[i][n]` is the chance in
+## 1/100ths that token `n` of stream `i`'s draft is chosen if those before it
+## are, `costs[k]` the cost of a pass of `k` tokens. Tokens join likeliest
+## first, and the pass keeps as many as promise the most tokens for its cost.
+## Every size is weighed, not only the next: the cost goes up in steps (5
+## tokens cost a third more than 4, but 8 hardly more than 5), so one more
+## token may not pay where four more do.
+fn share_plan(offers List[List[int]], chances List[List[int]], costs List[int]) List[int]
+    g := offers.len()
+    mut take := [0 for _i in 0..g]
+    mut plan := take
+    mut pv := [1.0 for _i in 0..g]
+    mut e := g.to_float()
+    mut rate := e / costs[g].to_float()
+    for k in g + 1..costs.len()
+        mut best := -1
+        mut bv := 0.0
+        for i in 0..g
+            if take[i] < offers[i].len()
+                v := pv[i] * chances[i][take[i]].to_float() / 100.0
+                if v > bv
+                    best = i
+                    bv = v
+        if best < 0
+            break
+        take[best] += 1
+        pv[best] = bv
+        e += bv
+        if e / costs[k].to_float() > rate
+            rate = e / costs[k].to_float()
+            plan = take
+    plan
+
+@test fn shared_drafts_pass_a_step_in_the_cost()
+    costs := [0, 100, 149, 223, 225, 301, 318, 338, 331, 379]
+    sure := [97, 97, 97]
+    d := [1, 2, 3]
+    assert_eq(share_plan([d, d, d, d], [sure, sure, sure, sure], costs).sum(), 4)
+    # A pass of 5 to 8 does not pay for guesses as likely as not.
+    assert_eq(share_plan([d, d, d, d], [[30], [30], [30], [30]].map(|c| c.concat([30, 30])), costs), [0, 0, 0, 0])
+    assert_eq(share_plan([d, []], [sure, []], [0, 100, 150, 160, 170, 180]), [3, 0])
+    assert_eq(share_plan([[], []], [[], []], [0, 100, 150]), [0, 0])
 
 ## Ends request `lv`: its cache becomes the active one when no other request
 ## holds that (as a request alone leaves it, with the greedy memo), else it is
@@ -832,11 +951,28 @@ fn Engine.complete_tok(self, dt DTok, ids List[int], o GenOpts, on_text fn(bytes
     )
 
 @test fn saved_caches_have_a_room()
-    assert_eq(saved_fit([5000, 1], [0, 0], 10), 1)
-    assert_eq(saved_fit([1000, 3096, 1], [0, 0, 0], 10), 2)
-    assert_eq(saved_fit([1, 1, 1, 1, 1], [0, 0, 0, 0, 0], 10), SAVED_MAX)
-    assert_eq(saved_fit([1, 1, 1], [20, 1, 1], 10), 1)
-    assert_eq(saved_fit([1, 1, 1], [4, 6, 1], 10), 2)
+    fit := |pos List[int], state List[int], kv_room int| saved_fit(
+        [SavedCost(pos: pos[i], kv: pos[i] * 2, state: state[i]) for i in 0..pos.len()],
+        5,
+        kv_room,
+        10,
+    )
+    assert_eq(fit([5000, 1], [0, 0], 10), 1)
+    assert_eq(fit([5000, 1], [0, 0], 10002), 2)
+    assert_eq(fit([1000, 3096, 1], [0, 0, 0], 10), 2)
+    assert_eq(fit([1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0], 10), 5)
+    assert_eq(fit([1, 1, 1], [20, 1, 1], 10), 1)
+    assert_eq(fit([1, 1, 1], [4, 6, 1], 10), 2)
+
+@test fn shared_positions_count_once()
+    c := test_cache(40)
+    mut a := sealed(c)
+    truncate(mut a, 20)
+    assert_eq(own_positions(c, []), 40)
+    assert_eq(own_positions(a, [Saved(ids: [], cache: c)]), 4)
+    assert_eq(own_positions(c, [Saved(ids: [], cache: a)]), 24)
+    assert_eq(own_positions(c, [Saved(ids: [], cache: test_cache(40))]), 40)
+    assert_eq(position_bytes(c), 32)
 
 @test fn prefix_lengths()
     assert_eq(common_prefix([1, 2, 3], [1, 2, 4, 5]), 2)
