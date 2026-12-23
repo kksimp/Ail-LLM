@@ -471,6 +471,10 @@ Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run 
 Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`), LFM2's (`lfm2`,
 its mixture `lfm2_moe`, and the text of `lfm2_vl`) and LFM3's (`lfm3`, and the text of `lfm3_vl`) are described in
 `src/llm/mlx_small.ail`.
+Seed-OSS's files (`seed_oss`), OLMo 2's and 3's (`olmo2`, `olmo3`), ERNIE 4.5's and its mixture's (`ernie4_5`,
+`ernie4_5_moe`), SmolLM 3's (`smollm3`), GLM 4.5's to 4.7's (`glm4_moe`) and MiniMax M2's (`minimax`, `minimax_m2`)
+are described in `src/llm/mlx_plain.ail`. A directory with no `tokenizer.json` and a BPE `tokenizer.model` (ERNIE's)
+takes its tokens from that (`src/llm/tok_spm_file.ail`).
 Files with LongRoPE (Phi 3's, 3.5's and 4's long-context ones, GGUF and MLX; `src/llm/longrope.ail`) have two sets
 of rotation factors. A text of up to the original context (4,096 tokens) takes the short ones, a longer one the long
 ones at every position, as in Hugging Face. When a chat or an output grows past that length its text is read
@@ -2681,8 +2685,24 @@ Models are picked from `--models` by each file's `general.architecture`, as aces
 | `--ref-audio WAV` | reference audio for the timbre |
 | `--vae-chunk N`, `--vae-overlap N` | the VAE's tiles in latent frames (1024, 64) |
 | `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`); where no GPU can be opened, or it lacks the kernels, a line on standard error says so and the song is made on the CPU |
+| `--parts` | each window of audio written as the VAE decodes it, so it can be played before the song is finished (below) |
 | `--dump DIR` | acestep.cpp's dumps: `noise.bin`, `context.bin`, `enc_hidden.bin`, `dit_output.bin` |
 | `--act f32\|8` | the text side's products (encoders, detokenizer): `f32`, the default, in single precision, near what acestep.cpp's Metal build does; `8` rounds their inputs to 8 bits as its CPU build does. The DiT is not changed by it: 8-bit activations on the CPU, single precision on the GPU. `--exact`, the old name of `f32`, is still accepted |
+
+With `--parts`, `NAME0.part0.wav`, `NAME0.part1.wav`... are written beside the request while the
+VAE decodes, and each has a line on standard error once the file is whole:
+
+```
+[Part] 0 start=0 samples=245760 gain=1.000000 ms=21043 path=NAME0.part0.wav
+[Parts] final gain 0.997719
+```
+
+`start` and `samples` are in frames at 48 kHz; the parts follow each other with no overlap and cover
+the song. The first part is about 5 s of audio. `NAME0.wav` is the same bytes as without `--parts`. Its
+level is set from the whole song, which the early parts can't know: each part has the gain of the audio
+decoded so far, never above 1 and never above the part before. A part times `final gain / gain` has the
+finished file's level (within one 16-bit step, where nothing clips). Lines and files come once a
+request and batch entry; a song the GPU fails on is decoded again on the CPU and writes its parts again.
 
 `--no-fa`, `--no-batch-cfg`, `--clamp-fp16` and `--adapters` are accepted and ignored. Not
 yet: MP3 output (`output_format` must be `wav16`, `wav24` or `wav32`), adapters, solvers
@@ -3575,6 +3595,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | name | meaning |
 |---|---|
 | `ace-synth-gpu` | `ace-synth --device MTL0` runs the whole step and the decoder on the GPU and gives its buffers back (#498: a 30 s and a 180 s Draft both peaked at 1.7 GB on an M2). Earlier builds take `--device MTL0` too, but a 30 s Draft peaked at 12 GB |
+| `ace-synth-parts` | `ace-synth --parts` writes each decoded window as it is made, with a `[Part]` line for each |
 | `demucs-gpu` | `demucs --gpu` |
 | `esrgan-gpu` | `esrgan --gpu` |
 | `esrgan-stored` | `esrgan --stored` |
