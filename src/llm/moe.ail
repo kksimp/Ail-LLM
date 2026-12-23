@@ -820,7 +820,8 @@ fn moe_tokens_in(
     # The tasks: an expert and a chunk of its tokens; `at[j][k]` is where
     # token `j`'s `k`-th pick's output lands, task `at / MOE_SLOT` and its
     # token `at % MOE_SLOT`.
-    per := steps_max(mo.gate.act8)
+    packed := packed_ok(mo, nt)
+    per := if packed and long_ok(mo) then moe_long() else steps_max(mo.gate.act8)
     mut te := List[int]()
     mut ta := List[int]()
     mut tb := List[int]()
@@ -837,7 +838,7 @@ fn moe_tokens_in(
             a = b
     # In the 8-bit mode each token's input is packed once for every expert's
     # gate and up (`pk`), not once a pick.
-    pk := if packed_ok(mo, h2.len()) then [
+    pk := if packed then [
         tok_pack(he[j], pack_form(expert_gate(mo, 0))) par
         for j in 0..nt
     ] else []
@@ -863,6 +864,20 @@ fn moe_tokens_in(
 
 ## The tokens a task of `moe_tokens` takes at most, as a stride.
 MOE_SLOT := 64
+
+## The tokens of an expert that a task takes where its kernels take runs of 16 end to end (`long_ok`): AIL then makes
+## each super-block of the weights once for all of them. Granite MoE, 506-token prompt, 4 cloud x86 cores, ms with 16,
+## 32 and 48 tokens (medians of 5): IQ1_S 1742, 1523, 1621, IQ2_XXS 1768, 1579, 1661, IQ3_XS 1701, 1614, 1662.
+MOE_LONG := 32
+
+## `MOE_LONG`, or `AIL_LLM_MOE_LONG` for timing (16 to `MOE_SLOT`).
+fn moe_long() int
+    ((env.get("AIL_LLM_MOE_LONG") else "").to_int() else MOE_LONG).max(16).min(MOE_SLOT)
+
+## Whether `mo`'s experts, packed once a token (`packed_ok`), are all on kernels that take more than 16 tokens a call:
+## the I-quants' (type.bytes.73, type.bytes.74), and Q6_K's at one scale a super-block (type.bytes.80).
+fn long_ok(mo Moe) bool
+    [mo.gate, mo.up, mo.down].all(|q| iq_lanes_ok(q) or q6sb(q))
 
 ## `moe_sum` for token `j` of `moe_tokens`: its picks' outputs from the
 ## tasks' `ys` (`at`), the shared expert's `sh[j]` where there is one.
@@ -992,12 +1007,25 @@ fn expert_task_pk(m Model, mo Moe, e int, pk List[TokPack], tj List[int]) List[L
     dn := expert_down(mo, e)
     nt := tj.len()
     groups := g.cols / agroup(pack_form(g))
-    mut buf := List[u8]()
-    buf.reserve(nt * g.cols)
-    for j in tj
-        buf.push_bytes(pk[j].b)
+    # Runs of 16 tokens end to end, each in the lanes of its tokens.
+    mut xt := b""
+    mut all := List[u8]()
+    for a in 0..(nt + 15) / 16
+        mut buf := List[u8]()
+        buf.reserve(16 * g.cols)
+        for t in a * 16..nt.min(a * 16 + 16)
+            buf.push_bytes(pk[tj[t]].b)
+        run := bytes.from_list(buf).block_i8(g.cols)
+        if nt <= 16
+            xt = run
+        else
+            if a == 0
+                all.reserve((nt + 15) / 16 * 16 * g.cols)
+            all.push_bytes(run)
+    if nt > 16
+        xt = bytes.from_list(all)
     gb := GBlock(
-        runs: [bytes.from_list(buf).block_i8(g.cols)],
+        runs: [xt],
         n: [nt],
         sx: [pk_numbers(pk, tj, 0, groups)],
         cx: [pk_numbers(pk, tj, groups, groups)],
@@ -1039,8 +1067,10 @@ fn od_col(od List[float], t int, nt int, rows int) List[float]
 
 ## `gkblock_seq` of `nt` tokens one after the other in `flat`.
 fn gkblock_flat_one(flat List[float], nt int, q QLin) GBlock
-    r := grun_all(flat, nt, q)
     groups := q.cols / agroup(q)
+    if nt > 16
+        return gkblock_flat_long(flat, nt, q)
+    r := grun_all(flat, nt, q)
     GBlock(
         runs: [r.b],
         n: [nt],
@@ -1049,6 +1079,24 @@ fn gkblock_flat_one(flat List[float], nt int, q QLin) GBlock
         planes: 1,
         nt: nt,
     )
+
+## `gkblock_flat_one` of more than 16 tokens: runs of 16 end to end, the scales `group * nt + token`. The kernels that
+## take it (`long_ok`) have no corrections.
+fn gkblock_flat_long(flat List[float], nt int, q QLin) GBlock
+    groups := q.cols / agroup(q)
+    rs := [grun(flat, a * 16, nt.min(a * 16 + 16), q.cols, q) for a in 0..(nt + 15) / 16]
+    mut all := List[u8]()
+    all.reserve((nt + 15) / 16 * 16 * q.cols)
+    for r in rs
+        all.push_bytes(r.b)
+    mut sx := List[float]()
+    sx.reserve(groups * nt)
+    for g in 0..groups
+        for a in 0..rs.len()
+            n := nt.min(a * 16 + 16) - a * 16
+            for t in 0..n
+                sx.push(rs[a].s[g * n + t])
+    GBlock(runs: [bytes.from_list(all)], n: [nt], sx: [sx], cx: [List[float]()], planes: 1, nt: nt)
 
 ## Expert `e`'s outputs for the inputs `xs` (at most `steps_max`) on this
 ## thread: gate and up, the activation, down.
@@ -1551,7 +1599,7 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, wd int) Moe ! Fail
 
 @test fn i_quant_experts_give_a_token_its_numbers_in_any_company()
     # One row of each I-quant format in the 8-bit mode: 1 to 16 tokens in lanes, as `seq_products` packs them and as
-    # `expert_task_pk` lays packed tokens, against each token alone.
+    # `expert_task_pk` lays packed tokens, against each token alone; and 17 to 41 in runs.
     for blk in IQ_TEST_BLOCKS
         d := bytes.from_hex(blk.1) else b""
         mut m := test_glin(0, 1, 256, blk.0, 1, 0)
@@ -1575,3 +1623,8 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, wd int) Moe ! Fail
                 nt: nt,
             )
             assert_eq(lanes_rows(d, m, [], gb), want.flatten())
+        # Runs of 16 end to end (`gkblock_flat_long`).
+        for nt in [17, 32, 41]
+            xs := [[((j * 37 + 11 * k) % 101 - 50).to_float() / 7.0 for j in 0..256] for k in 0..nt]
+            want := [iqk_matvec(d, m, x) for x in xs]
+            assert_eq(lanes_rows(d, m, [], gkblock_flat_one(xs.flatten(), nt, pack_form(m))), want.flatten())
